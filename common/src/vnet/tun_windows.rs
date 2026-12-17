@@ -49,10 +49,13 @@
 //! 代价是每条 TUN 多一个线程 —— VirtualNet 每个进程只有**一个** TUN，
 //! 这个代价可以接受，换来的是整条读路径没有 unsafe 并发。
 use std::ffi::c_void;
+use std::future::Future;
 use std::io;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::mpsc;
@@ -73,6 +76,25 @@ const ERROR_NO_MORE_ITEMS: Dword = 259;
 const ERROR_BUFFER_OVERFLOW: Dword = 111;
 const INFINITE: Dword = 0xFFFF_FFFF;
 const LOAD_WITH_ALTERED_SEARCH_PATH: Dword = 0x0000_0008;
+const WAIT_OBJECT_0: Dword = 0;
+
+/// Wintun 会话环形缓冲的大小（4 MiB，WireGuard 官方示例的量级）。
+const SESSION_RING_BYTES: u32 = 0x40_0000;
+
+/// RX 队列的**字节**预算，而不是条目数。
+///
+/// 旧实现是 `mpsc::channel(256)`：默认 MTU 1400 时只能排队 358,400 B，
+/// 仅为 4 MiB 环的 8.5%；读线程一次把环里约 2,900 个包取空时，后 2,600+
+/// 个会静默丢掉。预算取整环大小，保证"从空队列开始排空整个环"不会丢包；
+/// 同时仍严格封顶，避免旧实现按条数算时最坏 256×64 KiB = 16 MiB 的内存。
+const RX_QUEUE_BYTES: usize = SESSION_RING_BYTES as usize;
+
+/// 发送环满（`ERROR_BUFFER_OVERFLOW`）后多久重试。
+///
+/// 配合 [`TimerResolutionGuard`] 的 `timeBeginPeriod(1)`，实测 Tokio 的
+/// 1 ms sleep 约 2 ms 返回；没有它时 Windows 默认计时器粒度会把 1 ms
+/// 拉到约 15 ms（见 round 11 的 timer_probe2）。
+const OVERFLOW_RETRY_DELAY: Duration = Duration::from_millis(1);
 
 /// `GUID`（16 字节）。传全零给 Wintun 表示"自己生成一个"。
 #[repr(C)]
@@ -91,6 +113,12 @@ extern "system" {
     fn CloseHandle(handle: Handle) -> Bool;
 }
 
+#[link(name = "winmm")]
+extern "system" {
+    fn timeBeginPeriod(period: u32) -> u32;
+    fn timeEndPeriod(period: u32) -> u32;
+}
+
 fn last_error() -> io::Error {
     io::Error::from_raw_os_error(unsafe { GetLastError() } as i32)
 }
@@ -98,6 +126,163 @@ fn last_error() -> io::Error {
 /// 把 Rust 字符串转成以 0 结尾的 UTF-16。
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+// ---------------------------------------------------------------------------
+// RX 字节预算
+// ---------------------------------------------------------------------------
+
+/// 读线程与 `poll_read` 之间共享的、按字节计费的 RX 队列预算。
+///
+/// `queued` 只记录"已经成功预留、尚未被 `poll_read` 取走"的字节数。
+/// 读线程先 [`try_reserve`](Self::try_reserve) 再拷贝；`poll_read` 从通道
+/// 取到包后 [`release`](Self::release)。满预算时读线程丢**新**包并计数，
+/// 绝不阻塞（阻塞读线程会让整个 Wintun 会话停摆）。
+#[derive(Debug)]
+struct RxBudget {
+    queued: AtomicUsize,
+    dropped_packets: AtomicU64,
+    dropped_bytes: AtomicU64,
+    limit: usize,
+}
+
+impl RxBudget {
+    fn new(limit: usize) -> Self {
+        Self {
+            queued: AtomicUsize::new(0),
+            dropped_packets: AtomicU64::new(0),
+            dropped_bytes: AtomicU64::new(0),
+            limit,
+        }
+    }
+
+    /// 尝试为 `bytes` 字节的包预留预算。超过上限返回 `false`，不做任何修改。
+    fn try_reserve(&self, bytes: usize) -> bool {
+        let mut cur = self.queued.load(Ordering::Acquire);
+        loop {
+            let Some(next) = cur.checked_add(bytes) else {
+                return false;
+            };
+            if next > self.limit {
+                return false;
+            }
+            match self
+                .queued
+                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => return true,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    /// 包被 `poll_read` 取走（或发送失败）后归还预算。
+    fn release(&self, bytes: usize) {
+        let prev = self.queued.fetch_sub(bytes, Ordering::AcqRel);
+        debug_assert!(
+            prev >= bytes,
+            "RX 预算归还多于预留：prev={prev}, bytes={bytes}, limit={}",
+            self.limit
+        );
+    }
+
+    /// 记一次丢包并返回累计丢包数（用于限频告警）。
+    fn record_drop(&self, bytes: usize) -> u64 {
+        self.dropped_bytes
+            .fetch_add(bytes as u64, Ordering::Relaxed);
+        self.dropped_packets.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    fn queued(&self) -> usize {
+        self.queued.load(Ordering::Acquire)
+    }
+
+    fn dropped_packets(&self) -> u64 {
+        self.dropped_packets.load(Ordering::Relaxed)
+    }
+
+    fn dropped_bytes(&self) -> u64 {
+        self.dropped_bytes.load(Ordering::Relaxed)
+    }
+
+    fn limit(&self) -> usize {
+        self.limit
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 满环重试的计时器
+// ---------------------------------------------------------------------------
+
+/// 把进程计时器分辨率抬到 1 ms 的 RAII 守卫。
+///
+/// Tokio 的定时器在 Windows 上走 mio 的 `GetQueuedCompletionStatusEx`
+/// 超时，默认按 ~15.6 ms 的系统 tick 取整；不抬分辨率时 `sleep(1ms)`
+/// 实际约 15.3 ms（round 11 实测）。`timeBeginPeriod(1)` 后约 2.1 ms。
+/// Windows 10 2004+ 这是**进程级**设置；守卫在 `Tun` 生命周期内持有，
+/// `Drop` 时配对 `timeEndPeriod(1)`，不会全局永久生效。
+struct TimerResolutionGuard {
+    period: u32,
+}
+
+impl TimerResolutionGuard {
+    fn acquire() -> Option<Self> {
+        const PERIOD_MS: u32 = 1;
+        // TIMERR_NOERROR == 0。
+        if unsafe { timeBeginPeriod(PERIOD_MS) } == 0 {
+            Some(Self { period: PERIOD_MS })
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for TimerResolutionGuard {
+    fn drop(&mut self) {
+        unsafe {
+            timeEndPeriod(self.period);
+        }
+    }
+}
+
+/// 可复用的满环重试定时器。
+///
+/// 旧实现在每次 `ERROR_BUFFER_OVERFLOW` 时 `handle.spawn(sleep(1ms) + wake)`：
+/// 每次重试都新建一个 Tokio 任务和定时器条目。这里保留一个 `Sleep` 并按需
+/// `reset`，重试期间不再分配任务；`armed` 防止同一轮等待里反复重置 deadline
+/// 把重试越推越晚。
+#[derive(Default)]
+struct OverflowRetry {
+    sleep: Option<Pin<Box<tokio::time::Sleep>>>,
+    armed: bool,
+}
+
+impl OverflowRetry {
+    /// 在当前 task 上登记一次（或继续等待已登记的）重试唤醒。
+    ///
+    /// 必须只在 Tokio runtime 上下文中调用；调用方先检查 `Handle::try_current`。
+    fn arm(&mut self, cx: &mut Context<'_>) {
+        let sleep = self
+            .sleep
+            .get_or_insert_with(|| Box::pin(tokio::time::sleep(OVERFLOW_RETRY_DELAY)));
+        if !self.armed {
+            sleep
+                .as_mut()
+                .reset(tokio::time::Instant::now() + OVERFLOW_RETRY_DELAY);
+            self.armed = true;
+        }
+        if sleep.as_mut().poll(cx).is_ready() {
+            // 定时器已到点：允许下一次 `poll_write` 重新设定 deadline，并主动
+            // 再唤醒一次，否则本次 poll 返回 Pending 后任务可能没人再唤醒。
+            self.armed = false;
+            cx.waker().wake_by_ref();
+        }
+    }
+
+    /// 发送成功后解除等待。保留 `Sleep` 分配以便下次满环复用。
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -230,9 +415,13 @@ pub struct Tun {
     name: String,
     mtu: u32,
     /// 读方向：后台线程把包推进来。
-    rx: mpsc::Receiver<Vec<u8>>,
-    /// 拆包用（一次 `poll_read` 只交一个包，剩下的留着）。
-    pending: Option<Vec<u8>>,
+    rx: mpsc::UnboundedReceiver<Vec<u8>>,
+    /// RX 队列的字节预算（与读线程共享）。
+    rx_budget: Arc<RxBudget>,
+    /// 满环重试的可复用定时器。
+    retry: OverflowRetry,
+    /// 只在 `Tun` 存活期间生效的 1 ms 计时器分辨率守卫。
+    _timer_resolution: Option<TimerResolutionGuard>,
     /// 后台读线程；Drop 时必须先 join 再结束 Wintun session，避免线程
     /// 继续在已释放的 session 上调用 WintunReceivePacket。
     reader: Option<std::thread::JoinHandle<()>>,
@@ -275,7 +464,7 @@ impl Tun {
         }
 
         // 4 MiB 环形缓冲（WireGuard 官方示例用的量级）
-        let session = unsafe { (api.start_session)(adapter, 0x40_0000) };
+        let session = unsafe { (api.start_session)(adapter, SESSION_RING_BYTES) };
         if session.is_null() {
             let e = last_error();
             unsafe { (api.close_adapter)(adapter) };
@@ -303,10 +492,19 @@ impl Tun {
             return Err(anyhow::anyhow!("创建停止事件失败：{e}"));
         }
 
+        // 只在 Wintun 设备存活期间抬高计时器分辨率，满环重试才能拿到 ~2ms
+        // 的唤醒而不是默认 ~15ms 的 tick；失败不致命（只是退避更慢）。
+        let timer_resolution = TimerResolutionGuard::acquire();
+        if timer_resolution.is_none() {
+            tracing::debug!("timeBeginPeriod(1) 不可用，Wintun 满环重试按系统计时器粒度退避");
+        }
+
         // 读线程：等事件 → 取包 → 推通道
-        let (tx, rx) = mpsc::channel::<Vec<u8>>(256);
+        let (tx, rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let rx_budget = Arc::new(RxBudget::new(RX_QUEUE_BYTES));
         let reader = {
             let api = api.clone();
+            let budget = rx_budget.clone();
             let session_raw = session as usize;
             let read_raw = read_event as usize;
             let stop_raw = stop_event as usize;
@@ -332,7 +530,7 @@ impl Tun {
                             )
                         };
                         // WAIT_OBJECT_0 + 0 = stop_event
-                        if r == 0 {
+                        if r == WAIT_OBJECT_0 {
                             break;
                         }
                         if r == u32::MAX {
@@ -341,6 +539,11 @@ impl Tun {
                         }
                         // 把环形缓冲里现有的包全部取走
                         loop {
+                            // 仍有流量时也要能及时退出（旧实现只在 wait 返回后看
+                            // stop_event，连续收包时 teardown 可能等很久）。
+                            if unsafe { WaitForSingleObject(stop_event, 0) } == WAIT_OBJECT_0 {
+                                break;
+                            }
                             let mut size: Dword = 0;
                             let pkt = unsafe { (api.receive_packet)(session, &mut size) };
                             if pkt.is_null() {
@@ -351,12 +554,36 @@ impl Tun {
                                 // 其它错误（会话已结束）也退出
                                 return;
                             }
-                            let data =
-                                unsafe { std::slice::from_raw_parts(pkt, size as usize).to_vec() };
+                            let len = size as usize;
+                            if len == 0 {
+                                unsafe { (api.release_receive_packet)(session, pkt) };
+                                continue;
+                            }
+                            if !budget.try_reserve(len) {
+                                let dropped = budget.record_drop(len);
+                                unsafe { (api.release_receive_packet)(session, pkt) };
+                                // 限频告警：第 1 个、2 的幂（≤4096）以及每 4096 个。
+                                if dropped == 1
+                                    || (dropped.is_power_of_two() && dropped <= 4096)
+                                    || dropped.is_multiple_of(4096)
+                                {
+                                    tracing::warn!(
+                                        dropped_packets = dropped,
+                                        dropped_bytes = budget.dropped_bytes(),
+                                        queued_bytes = budget.queued(),
+                                        limit_bytes = budget.limit(),
+                                        "Wintun 接收队列达到字节预算，丢弃新包（不阻塞读线程）"
+                                    );
+                                }
+                                continue;
+                            }
+                            let data = unsafe { std::slice::from_raw_parts(pkt, len).to_vec() };
                             unsafe { (api.release_receive_packet)(session, pkt) };
-                            // 通道满了就丢包 —— UDP/IP 语义下这是正常的，
-                            // 阻塞读线程会让整个 TUN 停摆，那更糟。
-                            let _ = tx.try_send(data);
+                            if tx.send(data).is_err() {
+                                // 接收端已 Drop：归还预算并退出。
+                                budget.release(len);
+                                return;
+                            }
                         }
                     }
                 })
@@ -372,7 +599,9 @@ impl Tun {
             name: dev_name,
             mtu,
             rx,
-            pending: None,
+            rx_budget,
+            retry: OverflowRetry::default(),
+            _timer_resolution: timer_resolution,
             reader: Some(reader),
         })
     }
@@ -551,6 +780,26 @@ impl Tun {
     pub fn mtu(&self) -> u32 {
         self.mtu
     }
+
+    /// 因 RX 队列达到字节预算而丢弃的包数（诊断/性能测试用）。
+    pub fn rx_dropped_packets(&self) -> u64 {
+        self.rx_budget.dropped_packets()
+    }
+
+    /// 因 RX 队列达到字节预算而丢弃的字节数。
+    pub fn rx_dropped_bytes(&self) -> u64 {
+        self.rx_budget.dropped_bytes()
+    }
+
+    /// 当前已入队但尚未被 `poll_read` 取走的字节数。
+    pub fn rx_queued_bytes(&self) -> usize {
+        self.rx_budget.queued()
+    }
+
+    /// RX 队列的字节预算上限。
+    pub fn rx_queue_limit_bytes(&self) -> usize {
+        self.rx_budget.limit()
+    }
 }
 
 impl Drop for Tun {
@@ -581,20 +830,18 @@ impl AsyncRead for Tun {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        // 已有拆出来的包就用它，否则从通道取
-        let pkt = match this.pending.take() {
-            Some(p) => p,
-            None => match this.rx.poll_recv(cx) {
-                Poll::Ready(Some(p)) => p,
-                Poll::Ready(None) => {
-                    return Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::BrokenPipe,
-                        "Wintun 读线程已退出",
-                    )))
-                }
-                Poll::Pending => return Poll::Pending,
-            },
+        let pkt = match this.rx.poll_recv(cx) {
+            Poll::Ready(Some(p)) => p,
+            Poll::Ready(None) => {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "Wintun 读线程已退出",
+                )))
+            }
+            Poll::Pending => return Poll::Pending,
         };
+        // 包已经离开队列，立即归还字节预算，读线程才能继续入队。
+        this.rx_budget.release(pkt.len());
 
         let n = pkt.len().min(buf.remaining());
         if n < pkt.len() {
@@ -630,21 +877,17 @@ impl AsyncWrite for Tun {
             )));
         }
 
-        let api = self.api.clone();
-        let session = self.session;
-        let pkt = unsafe { (api.allocate_send_packet)(session, buf.len() as Dword) };
+        let this = self.get_mut();
+        let pkt = unsafe { (this.api.allocate_send_packet)(this.session, buf.len() as Dword) };
         if pkt.is_null() {
             let e = unsafe { GetLastError() };
             // 发送环形缓冲暂时满了：按 WouldBlock 处理，让 async 侧稍后再试
             if e == ERROR_BUFFER_OVERFLOW {
                 // 不能立即 self-wake：环形缓冲满时会在同一 worker 上空转。
-                // 延后 1ms 再唤醒（有 tokio runtime 时），否则退回立即唤醒。
-                let waker = cx.waker().clone();
-                if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                    handle.spawn(async move {
-                        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
-                        waker.wake();
-                    });
+                // 在 Tokio runtime 里复用 `Sleep`（不再每次 spawn 一个任务）；
+                // 没有 runtime 时退回立即唤醒（与旧实现一致）。
+                if tokio::runtime::Handle::try_current().is_ok() {
+                    this.retry.arm(cx);
                 } else {
                     cx.waker().wake_by_ref();
                 }
@@ -655,8 +898,9 @@ impl AsyncWrite for Tun {
         // SAFETY：Wintun 保证 AllocateSendPacket 返回的缓冲至少有 buf.len() 字节可写
         unsafe {
             std::ptr::copy_nonoverlapping(buf.as_ptr(), pkt, buf.len());
-            (api.send_packet)(session, pkt);
+            (this.api.send_packet)(this.session, pkt);
         }
+        this.retry.disarm();
         Poll::Ready(Ok(buf.len()))
     }
 
@@ -696,6 +940,7 @@ extern "system" {
         ms: Dword,
         alertable: Bool,
     ) -> Dword;
+    fn WaitForSingleObject(handle: Handle, ms: Dword) -> Dword;
 }
 
 /// 打开一个 Wintun 设备。签名与 Linux 版一致，便于上层平台无关。
@@ -731,6 +976,155 @@ mod tests {
         // 非法
         assert!(prefix_to_mask("33").is_none());
         assert!(prefix_to_mask("abc").is_none());
+    }
+
+    /// Wintun C ABI 的布局/错误码必须与官方 `wintun.h` 一致：这些值没有
+    /// 类型系统保护，传错一个就会变成难查的读写错误或死循环。
+    #[test]
+    fn wintun_abi_布局与错误码固定() {
+        assert_eq!(std::mem::size_of::<Guid>(), 16);
+        assert_eq!(std::mem::align_of::<Guid>(), 1);
+        assert_eq!(std::mem::size_of::<Dword>(), 4);
+        assert_eq!(
+            std::mem::size_of::<Handle>(),
+            std::mem::size_of::<*mut c_void>()
+        );
+        assert_eq!(ERROR_NO_MORE_ITEMS, 259);
+        assert_eq!(ERROR_BUFFER_OVERFLOW, 111);
+        assert_eq!(INFINITE, 0xFFFF_FFFF);
+        assert_eq!(WAIT_OBJECT_0, 0);
+        assert_eq!(SESSION_RING_BYTES, 4 * 1024 * 1024);
+        assert_eq!(RX_QUEUE_BYTES, SESSION_RING_BYTES as usize);
+
+        // `from_module` 用 GetProcAddress 按这些精确名字取符号；写错大小写
+        // 会在真机上变成"缺少导出"。这里锁住清单本身。
+        let required_exports = [
+            "WintunCreateAdapter",
+            "WintunCloseAdapter",
+            "WintunStartSession",
+            "WintunEndSession",
+            "WintunGetReadWaitEvent",
+            "WintunReceivePacket",
+            "WintunReleaseReceivePacket",
+            "WintunAllocateSendPacket",
+            "WintunSendPacket",
+        ];
+        assert_eq!(required_exports.len(), 9);
+
+        // 设备名要转成以 NUL 结尾的 UTF-16（含 ASCII 与中文）。
+        assert_eq!(wide("NFRP"), vec![0x4E, 0x46, 0x52, 0x50, 0]);
+        let w = wide("虚拟网卡");
+        assert_eq!(w.last(), Some(&0));
+        assert_eq!(&w[..4], &[0x865A, 0x62DF, 0x7F51, 0x5361]);
+    }
+
+    /// 字节预算：预留到正好上限可以，再多 1 字节就拒绝；释放后可复用。
+    #[test]
+    fn rx_字节预算满额后拒绝且可回收() {
+        let budget = RxBudget::new(100);
+        assert!(budget.try_reserve(60));
+        assert!(budget.try_reserve(40));
+        assert!(!budget.try_reserve(1), "100 字节预算必须严格封顶");
+        assert_eq!(budget.queued(), 100);
+        assert_eq!(budget.limit(), 100);
+
+        budget.release(60);
+        assert_eq!(budget.queued(), 40);
+        assert!(budget.try_reserve(60));
+        assert!(!budget.try_reserve(1));
+
+        budget.release(100);
+        assert_eq!(budget.queued(), 0);
+        assert!(budget.try_reserve(100));
+    }
+
+    /// 单个包本身超过预算时必须拒绝，并计入丢包/丢字节统计。
+    #[test]
+    fn rx_超大单包被拒并计数() {
+        let budget = RxBudget::new(100);
+        assert!(!budget.try_reserve(101));
+        assert_eq!(budget.queued(), 0, "拒绝时不能改动已用预算");
+        assert_eq!(budget.record_drop(101), 1);
+        assert_eq!(budget.record_drop(7), 2);
+        assert_eq!(budget.dropped_packets(), 2);
+        assert_eq!(budget.dropped_bytes(), 108);
+        assert_eq!(budget.queued(), 0);
+    }
+
+    /// 多个线程同时预留时，成功字节总和也不能超过预算（CAS 循环）。
+    #[test]
+    fn rx_预算并发预留不超限() {
+        use std::sync::Barrier;
+
+        let budget = Arc::new(RxBudget::new(1000));
+        let barrier = Arc::new(Barrier::new(16));
+        let handles: Vec<_> = (0..16)
+            .map(|_| {
+                let b = budget.clone();
+                let bar = barrier.clone();
+                std::thread::spawn(move || {
+                    bar.wait();
+                    b.try_reserve(100)
+                })
+            })
+            .collect();
+        let accepted = handles
+            .into_iter()
+            .map(|h| h.join().expect("预留线程不能 panic"))
+            .filter(|ok| *ok)
+            .count();
+        assert_eq!(accepted, 10, "1000/100 必须恰好接受 10 个线程");
+        assert_eq!(budget.queued(), 1000);
+        assert!(!budget.try_reserve(1));
+    }
+
+    /// 满环重试必须复用同一个 `Sleep`，到点后真正再唤醒一次（不是把
+    /// deadline 反复往后推、也不是永久 Pending）。用真实时钟跑约 2ms。
+    #[test]
+    fn 满环重试定时器可复用并反复唤醒() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("建 tokio runtime");
+        rt.block_on(async {
+            let mut retry = OverflowRetry::default();
+            let start = std::time::Instant::now();
+            let mut polls = 0usize;
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                std::future::poll_fn(|cx| {
+                    polls += 1;
+                    retry.arm(cx);
+                    if polls < 4 {
+                        Poll::Pending
+                    } else {
+                        Poll::Ready(())
+                    }
+                }),
+            )
+            .await
+            .expect("满环重试定时器必须在 2s 内唤醒");
+            assert!(polls >= 4, "两次到期+重试至少应 poll 4 次，实际 {polls}");
+            assert!(
+                start.elapsed() >= Duration::from_millis(1),
+                "重试等待不应退化成同步空转：{:?}",
+                start.elapsed()
+            );
+        });
+    }
+
+    /// `timeBeginPeriod(1)` 的 RAII 守卫可以重复获取并按相反顺序释放；
+    /// 若系统不支持也应优雅返回 None，不能 panic。
+    #[test]
+    fn 计时器分辨率守卫可获取并释放() {
+        let first = TimerResolutionGuard::acquire();
+        let second = TimerResolutionGuard::acquire();
+        assert!(
+            first.is_some(),
+            "Windows 上 timeBeginPeriod(1) 应可用（不可用只会让满环重试退回 ~15ms）"
+        );
+        drop(second);
+        drop(first);
     }
 
     /// 两个测试都会改进程级的 `NFRP_WINTUN_DLL`，cargo test 默认并行跑，

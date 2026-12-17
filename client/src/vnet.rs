@@ -25,17 +25,20 @@
 //! **绝不**设默认路由 —— 一个默默把你全部流量劫走的内网穿透工具是灾难。
 //! 想让整机流量走虚拟网络，请用户自己 `ip route add default via <网关>`。
 
+use std::io;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::Poll;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use nfrp_common::auth::oidc::TokenSource;
 use nfrp_common::config::ClientConfig;
 use nfrp_common::vnet::{
-    encode_frame, open_tun, read_json_line, take_frame, Subnet, Tun, VnetRegister,
-    VnetRegisterResp, MAX_IP_PACKET,
+    open_tun, read_json_line, take_frame, Subnet, Tun, VnetRegister, VnetRegisterResp, MAX_FRAME,
+    MAX_IP_PACKET,
 };
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 use tracing::{debug, error, info, warn};
 
@@ -47,6 +50,17 @@ const TUN_NAME: &str = "nfrp%d";
 
 /// 注册响应的行上限。
 const MAX_RESP_LINE: usize = 8 * 1024;
+
+/// TUN → socket 方向每次攒够这么多字节就立刻 `write_all`。
+///
+/// round 11 的回环测量里，1400 B 一帧、每帧一次 `write_all` 只有 ~58–64 MiB/s，
+/// 而 64 KiB 一批能到 ~240–275 MiB/s。这里只在**已有就绪包**时继续攒，
+/// 不等待凑满，所以单包延迟不会变差。
+const TUN_BATCH_BYTES: usize = 64 * 1024;
+
+/// 每批最多包数：极小包（比如 40 B TCP ACK）时按字节阈值能攒上千个，
+/// 用包数上限保证一次 select 分支不会长时间独占，socket → TUN 方向仍能及时被调度。
+const TUN_BATCH_MAX_PACKETS: usize = 64;
 
 /// 连续失败时的最大重连间隔。
 ///
@@ -246,10 +260,97 @@ async fn connect_vnet_server(cfg: &ClientConfig, server: &str) -> Result<TcpStre
 /// `AsyncFd`，分成两个任务就得拿锁，而"持锁等待可读"会把另一个方向的写
 /// 一起卡住 —— 那正是最难查的一类问题。
 async fn relay(stream: TcpStream, tun: &mut Tun) -> Result<()> {
-    let (mut sock_rd, mut sock_wr) = stream.into_split();
+    let (sock_rd, sock_wr) = stream.into_split();
+    relay_io(sock_rd, sock_wr, tun).await
+}
+
+/// 把 socket 的帧攒进一个复用的 64 KiB 批次缓冲，再一次性写到 socket。
+struct FrameBatch {
+    buf: Vec<u8>,
+    packets: usize,
+}
+
+impl FrameBatch {
+    fn new() -> Self {
+        // 最多是一个未满阈值 + 一个最大 IP 包（再加 4 字节长度头）。
+        Self {
+            buf: Vec::with_capacity(TUN_BATCH_BYTES + MAX_IP_PACKET + 4),
+            packets: 0,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.buf.clear();
+        self.packets = 0;
+    }
+
+    /// 是否已经达到"该发一批了"的字节或包数上限。
+    fn is_full(&self) -> bool {
+        self.len() >= TUN_BATCH_BYTES || self.packets() >= TUN_BATCH_MAX_PACKETS
+    }
+
+    /// 按线格式 `[len: u32 LE][payload]` 直接追加，避免 `encode_frame` 的临时分配。
+    fn push(&mut self, payload: &[u8]) -> Result<()> {
+        if payload.is_empty() {
+            anyhow::bail!("vnet 帧长度不能为 0");
+        }
+        if payload.len() > MAX_FRAME {
+            anyhow::bail!("vnet 帧过大：{} > {MAX_FRAME}", payload.len());
+        }
+        self.buf
+            .extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        self.buf.extend_from_slice(payload);
+        self.packets += 1;
+        Ok(())
+    }
+
+    fn bytes(&self) -> &[u8] {
+        &self.buf
+    }
+
+    fn len(&self) -> usize {
+        self.buf.len()
+    }
+
+    fn packets(&self) -> usize {
+        self.packets
+    }
+}
+
+/// 只 poll 一次 TUN：队列里已有包就返回它，否则立刻返回 `None`（不等待）。
+///
+/// 第一次 `tun.read` 已经等到至少一个包；这里只把**已经就绪**的包补进当前
+/// 批次，不会为了凑满 64 KiB 引入额外延迟。返回 `None` 时底层已经登记了
+/// 当前任务的 waker，下一轮 `select!` 会继续等它。
+async fn try_read_packet<T: AsyncRead + Unpin>(
+    tun: &mut T,
+    buf: &mut [u8],
+) -> io::Result<Option<usize>> {
+    let mut read_buf = ReadBuf::new(buf);
+    std::future::poll_fn(
+        |cx| match Pin::new(&mut *tun).poll_read(cx, &mut read_buf) {
+            Poll::Ready(Ok(())) => {
+                let n = read_buf.filled().len();
+                Poll::Ready(Ok(Some(n)))
+            }
+            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+            Poll::Pending => Poll::Ready(Ok(None)),
+        },
+    )
+    .await
+}
+
+/// 与 `Tun` 解耦的转发核心，便于用内存 Mock 做批量/分帧单元测试。
+async fn relay_io<R, W, T>(mut sock_rd: R, mut sock_wr: W, tun: &mut T) -> Result<()>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+    T: AsyncRead + AsyncWrite + Unpin,
+{
     let mut tun_buf = vec![0u8; MAX_IP_PACKET];
     let mut sock_buf = vec![0u8; MAX_IP_PACKET];
     let mut pending: Vec<u8> = Vec::new();
+    let mut batch = FrameBatch::new();
 
     loop {
         tokio::select! {
@@ -259,9 +360,24 @@ async fn relay(stream: TcpStream, tun: &mut Tun) -> Result<()> {
                 if n == 0 {
                     anyhow::bail!("TUN 返回 0 字节（设备被删除？）");
                 }
-                let frame = encode_frame(&tun_buf[..n])?;
-                sock_wr.write_all(&frame).await.context("写 VirtualNet socket 失败")?;
+                batch.push(&tun_buf[..n])?;
+                // 趁 TUN 队列里还有已经就绪的包，继续攒到 64 KiB 或 64 个包。
+                // 队列空了就立刻写，绝不为了凑批而等待。
+                while !batch.is_full() {
+                    match try_read_packet(tun, &mut tun_buf).await.context("读 TUN 失败")? {
+                        Some(0) => anyhow::bail!("TUN 返回 0 字节（设备被删除？）"),
+                        Some(m) => batch.push(&tun_buf[..m])?,
+                        None => break,
+                    }
+                }
+                // 整批只发一次 write_all（旧实现每个 IP 包一次 write_all + 一次
+                // encode_frame 临时分配）。write_all 会处理部分写。
+                sock_wr
+                    .write_all(batch.bytes())
+                    .await
+                    .context("写 VirtualNet socket 失败")?;
                 sock_wr.flush().await.ok();
+                batch.clear();
             }
             // 虚拟网络 → 本机
             n = sock_rd.read(&mut sock_buf) => {
@@ -318,6 +434,266 @@ mod tests {
             reconnect_delay(Duration::from_secs(3600), 1),
             MAX_RECONNECT_DELAY
         );
+    }
+
+    /// 复用的批次缓冲必须与逐帧 `encode_frame` 的线格式逐字节一致（长度前缀
+    /// 小端 + 载荷），并拒绝空帧/超大帧。
+    #[test]
+    fn 批量组帧与_encode_frame_逐字节一致() {
+        let payloads: Vec<Vec<u8>> =
+            vec![vec![0x11; 20], vec![0x22; 1400], vec![0x33; MAX_IP_PACKET]];
+        let mut batch = FrameBatch::new();
+        let mut expected = Vec::new();
+        for p in &payloads {
+            batch.push(p).unwrap();
+            expected.extend_from_slice(&nfrp_common::vnet::encode_frame(p).unwrap());
+        }
+        assert_eq!(batch.bytes(), expected.as_slice());
+        assert_eq!(batch.len(), expected.len());
+        assert_eq!(batch.packets(), payloads.len());
+
+        let mut bad = FrameBatch::new();
+        assert!(bad.push(&[]).is_err(), "空帧必须被拒绝");
+        assert!(
+            bad.push(&vec![0u8; MAX_FRAME + 1]).is_err(),
+            "超过 MAX_FRAME 的帧必须被拒绝"
+        );
+        assert_eq!(bad.packets(), 0);
+        assert_eq!(bad.len(), 0);
+    }
+
+    /// 批次有两个上限：≥64 KiB 或 64 个包；小包靠包数上限，避免一个分支
+    /// 长时间占用调度。clear 后必须完全复位并可继续复用容量。
+    #[test]
+    fn 批量阈值按字节或包数封顶() {
+        let payload = vec![0u8; 1400];
+        let mut batch = FrameBatch::new();
+        for i in 0..46 {
+            batch.push(&payload).unwrap();
+            assert!(
+                !batch.is_full(),
+                "第 {} 帧只有 {} B，不应提前满批",
+                i + 1,
+                batch.len()
+            );
+        }
+        batch.push(&payload).unwrap();
+        assert_eq!(batch.len(), 47 * 1404);
+        assert!(batch.len() > TUN_BATCH_BYTES);
+        assert!(batch.is_full(), "超过 64 KiB 必须结束攒批");
+
+        let tiny = [1u8; 1];
+        let mut small = FrameBatch::new();
+        for _ in 0..TUN_BATCH_MAX_PACKETS - 1 {
+            small.push(&tiny).unwrap();
+            assert!(!small.is_full());
+        }
+        small.push(&tiny).unwrap();
+        assert_eq!(small.packets(), TUN_BATCH_MAX_PACKETS);
+        assert!(
+            small.len() < TUN_BATCH_BYTES,
+            "1B 小包还没到字节阈值，必须由包数上限截住"
+        );
+        assert!(small.is_full());
+        small.clear();
+        assert_eq!(small.len(), 0);
+        assert_eq!(small.packets(), 0);
+        assert!(!small.is_full());
+    }
+
+    struct MockTun {
+        incoming: std::collections::VecDeque<Vec<u8>>,
+        written: Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
+    }
+
+    impl AsyncRead for MockTun {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            let this = self.get_mut();
+            match this.incoming.pop_front() {
+                Some(pkt) => {
+                    assert!(pkt.len() <= buf.remaining(), "测试缓冲应容得下整包");
+                    buf.put_slice(&pkt);
+                    Poll::Ready(Ok(()))
+                }
+                None => Poll::Pending,
+            }
+        }
+    }
+
+    impl AsyncWrite for MockTun {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            self.get_mut().written.lock().unwrap().push(buf.to_vec());
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(
+            self: Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    struct RecordingWriter {
+        writes: Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
+    }
+
+    impl AsyncWrite for RecordingWriter {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            self.writes.lock().unwrap().push(buf.to_vec());
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(
+            self: Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    /// 端到端锁住批量路径：100 个 1400 B 的已就绪 TUN 包必须攒成
+    /// 47 + 47 + 6 三次 `write_all`，而不是 100 次；线格式保持完整。
+    #[tokio::test]
+    async fn relay_批量写_socket_每批只触发一次_write_all() {
+        const PACKET: usize = 1400;
+        const FRAME: usize = PACKET + 4;
+        const PACKETS: usize = 100;
+
+        let payload = vec![0xABu8; PACKET];
+        let mut mock = MockTun {
+            incoming: (0..PACKETS).map(|_| payload.clone()).collect(),
+            written: Arc::new(std::sync::Mutex::new(Vec::new())),
+        };
+        let writes = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let writer = RecordingWriter {
+            writes: writes.clone(),
+        };
+        let (sock_rd, _peer_writer) = tokio::io::duplex(1024);
+        let task = tokio::spawn(async move { relay_io(sock_rd, writer, &mut mock).await });
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let total: usize = writes.lock().unwrap().iter().map(Vec::len).sum();
+                if total >= PACKETS * FRAME {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("三批应在一个超时预算内写完");
+        task.abort();
+        let _ = task.await;
+
+        let writes = writes.lock().unwrap();
+        let sizes: Vec<usize> = writes.iter().map(Vec::len).collect();
+        assert_eq!(
+            sizes,
+            vec![47 * FRAME, 47 * FRAME, 6 * FRAME],
+            "100 个 1400B 包必须按 64KiB 上限攒成 47+47+6 三批"
+        );
+        let got: Vec<u8> = writes.iter().flatten().copied().collect();
+        let expected: Vec<u8> = (0..PACKETS)
+            .flat_map(|_| nfrp_common::vnet::encode_frame(&payload).unwrap())
+            .collect();
+        assert_eq!(got, expected, "批量写出的线格式必须与逐帧一致");
+    }
+
+    /// 只有一个就绪包时必须立刻写出，不能为了凑 64 KiB 批次而等下一包。
+    #[tokio::test]
+    async fn relay_单个就绪包立即写出() {
+        let payload = vec![0x5Au8; 1400];
+        let mut mock = MockTun {
+            incoming: std::collections::VecDeque::from(vec![payload.clone()]),
+            written: Arc::new(std::sync::Mutex::new(Vec::new())),
+        };
+        let writes = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let writer = RecordingWriter {
+            writes: writes.clone(),
+        };
+        let (sock_rd, _peer_writer) = tokio::io::duplex(1024);
+        let task = tokio::spawn(async move { relay_io(sock_rd, writer, &mut mock).await });
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if !writes.lock().unwrap().is_empty() {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("单包应立即写出，不能等凑满批次");
+        task.abort();
+        let _ = task.await;
+
+        let writes = writes.lock().unwrap();
+        assert_eq!(writes.len(), 1);
+        assert_eq!(
+            writes[0],
+            nfrp_common::vnet::encode_frame(&payload).unwrap()
+        );
+    }
+
+    /// 反向（socket → TUN）回归：一段字节流里拆开的半帧要能重组，
+    /// 且每个完整帧仍作为一个 IP 包、内容不变地交给 TUN。
+    #[tokio::test]
+    async fn relay_socket_到_tun_保留每个_ip_包() {
+        let payloads: Vec<Vec<u8>> = (0..8).map(|i| vec![i as u8 + 1; 64 + i * 37]).collect();
+        let mut wire = Vec::new();
+        for p in &payloads {
+            wire.extend_from_slice(&nfrp_common::vnet::encode_frame(p).unwrap());
+        }
+
+        let written = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut mock = MockTun {
+            incoming: std::collections::VecDeque::new(),
+            written: written.clone(),
+        };
+        let (mut peer, sock_rd) = tokio::io::duplex(64 * 1024);
+        let task =
+            tokio::spawn(async move { relay_io(sock_rd, tokio::io::sink(), &mut mock).await });
+
+        // 故意在帧中间切开，验证 pending 的跨 read 重组。
+        let split = wire.len() / 2;
+        peer.write_all(&wire[..split]).await.unwrap();
+        tokio::task::yield_now().await;
+        peer.write_all(&wire[split..]).await.unwrap();
+        drop(peer);
+
+        let res = tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("对端 EOF 后 relay 应退出")
+            .expect("relay 任务不能 panic");
+        assert!(res.is_ok(), "relay 应返回 Ok：{:?}", res.err());
+        assert_eq!(*written.lock().unwrap(), payloads);
     }
 
     /// 最小 UDP DNS 应答器：任意 A 查询都回 127.0.0.1，AAAA 回空。
