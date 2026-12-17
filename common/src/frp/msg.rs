@@ -161,6 +161,17 @@ pub struct NfrpCaps {
     /// v1（也就是**默认**协议）下正是最需要省这几个字节的场景。
     #[serde(default, skip_serializing_if = "is_false")]
     pub udp_binary: bool,
+    /// v1 线协议下把单条消息长度上限放宽到
+    /// [`crate::frp::v1::LARGE_UDP_MAX_MSG_LENGTH`]（66,060 B），让二进制
+    /// UDP 报文也能承载完整的 65,507 B 数据报。
+    ///
+    /// 官方 v1 的 `defaultMaxMsgLength` 是 10,240：纯二进制 UDP 最大只能发
+    /// 10,229 B（IPv4 remote-only），JSON 更是只有 7,638 B 左右。这个私有
+    /// 能力位**只对 v1 生效**（v2 走自己的 64 KiB 帧上限，不经过 `take_msg`），
+    /// 并且必须由服务端在 `LoginResp` 里回显；官方 / 老版 NFrp 对端不回显
+    /// 时上限保持 10,240，发送方会按该上限安全截断并告警（见 `conn::send_msg`）。
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub udp_large: bool,
     /// 支持服务端下发管理命令（面板上增删代理 / 踢人）。
     #[serde(default, skip_serializing_if = "is_false")]
     pub server_cmd: bool,
@@ -193,7 +204,7 @@ pub struct NfrpCaps {
 impl NfrpCaps {
     /// 有没有任何一项被打开；没有就整个字段都不往报文里写。
     pub fn any(&self) -> bool {
-        self.udp_binary || self.server_cmd || self.work_conn_cred
+        self.udp_binary || self.udp_large || self.server_cmd || self.work_conn_cred
     }
 }
 
@@ -842,6 +853,19 @@ impl UdpPacket {
     pub fn payload(&self) -> &[u8] {
         self.content.as_deref().unwrap_or(&[])
     }
+
+    /// 返回一个载荷被截断到 `max_payload` 字节的副本（其余字段不变）。
+    ///
+    /// 仅在载荷确实超过当前链路消息上限时由 `conn::send_msg` 使用；
+    /// 正常（不超限）路径不复制报文，仍走零拷贝的 headroom 编码。
+    pub fn with_payload_truncated(&self, max_payload: usize) -> Self {
+        let n = max_payload.min(self.payload().len());
+        Self {
+            content: Some(self.payload()[..n].to_vec()),
+            local_addr: self.local_addr.clone(),
+            remote_addr: self.remote_addr.clone(),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -866,6 +890,18 @@ const UDP_BINARY_FLAG_LOCAL: u8 = 1 << 0;
 const UDP_BINARY_FLAG_REMOTE: u8 = 1 << 1;
 /// 单个 UDP 载荷上限（Go `MaxUDPPayloadSize`）。
 pub const MAX_UDP_PAYLOAD_SIZE: usize = 65507;
+/// 一个 UDP 地址在二进制编码里的**最坏**字节数：
+/// family(1) + IPv6(16) + port(2) + zoneLen(1) + zone(255) = 275。
+pub const MAX_UDP_ADDR_WIRE_LEN: usize = 1 + 16 + 2 + 1 + 255;
+/// 二进制 UDP 报文体的最大合法长度（不含 v1 的 9 字节帧头 / v2 的类型号）：
+/// flags(1) + 两个最坏 IPv6 地址(2 × 275) + 载荷长度(2) + 最大载荷(65,507)
+/// = **66,060**。
+///
+/// v1 的 `udp_large` 能力把单条消息上限放宽到这个值；它与 65,507 B 的最大
+/// 数据报严格对齐：正常的 IPv4 remote-only 报文 body 只有 65,518 B，只有
+/// 同时带两个 255 字节 zone 的 IPv6 地址这种极端形态才会刚好顶到 66,060 B。
+pub const MAX_UDP_BINARY_BODY_SIZE: usize =
+    1 + 2 * MAX_UDP_ADDR_WIRE_LEN + 2 + MAX_UDP_PAYLOAD_SIZE;
 
 /// 编码二进制 UDP 报文体（不含 type 前缀）。
 pub fn encode_udp_binary(pkt: &UdpPacket) -> Result<Vec<u8>, crate::error::Error> {
@@ -884,19 +920,6 @@ pub fn encode_udp_binary_with_headroom(
     pkt: &UdpPacket,
     headroom: usize,
 ) -> Result<Vec<u8>, crate::error::Error> {
-    use crate::error::Error;
-    let remote = pkt
-        .remote_addr
-        .as_ref()
-        .ok_or_else(|| Error::Protocol("UDP 报文缺少远端地址".into()))?;
-    if pkt.payload().len() > MAX_UDP_PAYLOAD_SIZE {
-        return Err(Error::Protocol(format!(
-            "UDP 载荷 {} 字节超过上限 {}",
-            pkt.payload().len(),
-            MAX_UDP_PAYLOAD_SIZE
-        )));
-    }
-
     let mut flags = UDP_BINARY_FLAG_REMOTE;
     if pkt.local_addr.is_some() {
         flags |= UDP_BINARY_FLAG_LOCAL;
@@ -906,12 +929,7 @@ pub fn encode_udp_binary_with_headroom(
     // 旧实现按 8 + payload 预留：IPv4 实际至少 11 + payload，IPv6 至少
     // 24 + payload，导致最后追加 payload 时几乎每个包都触发 realloc 和
     // 整块拷贝（65 KiB 载荷时尤其明显）。
-    let local_len = match &pkt.local_addr {
-        Some(local) => udp_addr_wire_len(local)?,
-        None => 0,
-    };
-    let remote_len = udp_addr_wire_len(remote)?;
-    let body_len = 1 + local_len + remote_len + 2 + pkt.payload().len();
+    let body_len = udp_binary_body_len(pkt)?;
     let mut body = Vec::with_capacity(headroom + body_len);
     if headroom != 0 {
         body.resize(headroom, 0);
@@ -920,11 +938,81 @@ pub fn encode_udp_binary_with_headroom(
     if let Some(local) = &pkt.local_addr {
         put_udp_addr(&mut body, local)?;
     }
+    let remote = pkt
+        .remote_addr
+        .as_ref()
+        .expect("udp_binary_body_len 已校验远端地址");
     put_udp_addr(&mut body, remote)?;
     body.extend_from_slice(&(pkt.payload().len() as u16).to_be_bytes());
     body.extend_from_slice(pkt.payload());
     debug_assert_eq!(body.len(), headroom + body_len);
     Ok(body)
+}
+
+/// 二进制 UDP 报文体在载荷之外的开销：`flags + [local addr] + remote addr + 长度`。
+///
+/// 只校验地址（与编码器同口径）；载荷长度由调用方另行限制。
+fn udp_binary_overhead(pkt: &UdpPacket) -> Result<usize, crate::error::Error> {
+    use crate::error::Error;
+    let remote = pkt
+        .remote_addr
+        .as_ref()
+        .ok_or_else(|| Error::Protocol("UDP 报文缺少远端地址".into()))?;
+    let local_len = match &pkt.local_addr {
+        Some(local) => udp_addr_wire_len(local)?,
+        None => 0,
+    };
+    let remote_len = udp_addr_wire_len(remote)?;
+    Ok(1 + local_len + remote_len + 2)
+}
+
+/// 二进制 UDP 报文体的精确长度（不含 headroom），同时校验地址与载荷上限。
+pub fn udp_binary_body_len(pkt: &UdpPacket) -> Result<usize, crate::error::Error> {
+    use crate::error::Error;
+    if pkt.payload().len() > MAX_UDP_PAYLOAD_SIZE {
+        return Err(Error::Protocol(format!(
+            "UDP 载荷 {} 字节超过上限 {}",
+            pkt.payload().len(),
+            MAX_UDP_PAYLOAD_SIZE
+        )));
+    }
+    Ok(udp_binary_overhead(pkt)? + pkt.payload().len())
+}
+
+/// 在 `limit` 字节的 v1 消息体上限下，这个包的**二进制**编码最多能承载多少载荷。
+///
+/// `Ok(None)` 表示连空载荷都放不下（地址开销已经超过上限）；`Err` 表示地址
+/// 非法（与编码器同口径）。返回值不会超过 [`MAX_UDP_PAYLOAD_SIZE`]。
+pub fn max_udp_binary_payload(
+    pkt: &UdpPacket,
+    limit: usize,
+) -> Result<Option<usize>, crate::error::Error> {
+    let overhead = udp_binary_overhead(pkt)?;
+    Ok(limit
+        .checked_sub(overhead)
+        .map(|max| max.min(MAX_UDP_PAYLOAD_SIZE)))
+}
+
+/// 在 `limit` 字节的 v1 消息体上限下，这个包的 **JSON**（官方 v1 / 未协商
+/// 二进制时的编码）最多能承载多少载荷。
+///
+/// JSON 版把载荷做 base64：固定字段之外每 3 字节变成 4 个字符，且 padding
+/// 也占满 4 个字符。这里用空载荷序列化结果作基线，按 `4 * ceil(n / 3)`
+/// 反推，与逐字节试出来的边界一致：上限 10,240 时 IPv4 remote-only 为
+/// 7,638 B、`[2001:db8::1]:65535`（zone `"0"`）为 7,635 B、完整长度 IPv6
+/// 为 7,614 B（与 round-11 探针输出完全一致）。`None` 表示连空载荷都放不下。
+pub fn max_json_udp_payload(pkt: &UdpPacket, limit: usize) -> Option<usize> {
+    // 不能直接 clone 整个 pkt：那会把 65,507 B 的载荷也复制一遍（JSON 发送
+    // 热路径上每个包都要算一次上限）。只复制地址，载荷留空测固定字段长度。
+    let probe = UdpPacket {
+        content: Some(Vec::new()),
+        local_addr: pkt.local_addr.clone(),
+        remote_addr: pkt.remote_addr.clone(),
+    };
+    let base = serde_json::to_vec(&probe).ok()?.len();
+    let budget = limit.checked_sub(base)?;
+    // base64 每组 4 字符最多装 3 字节；不足一组也要占满 4 字符（含 padding）。
+    Some(((budget / 4) * 3).min(MAX_UDP_PAYLOAD_SIZE))
 }
 
 /// 解码二进制 UDP 报文体（不含 type 前缀）。
@@ -1453,6 +1541,114 @@ mod tests {
         };
         assert!(encode_udp_binary(&bad).is_err());
         assert!(encode_udp_binary_with_headroom(&bad, 9).is_err());
+    }
+
+    /// Round 12：`_nfrp.udp_large` 只在 true 时序列化；老版 JSON 按 false 解析。
+    #[test]
+    fn nfrp_caps_udp_large_只在开启时序列化() {
+        let off = NfrpCaps::default();
+        assert!(!off.any(), "全关时不应把 _nfrp 写进报文");
+        assert_eq!(serde_json::to_string(&off).unwrap(), "{}");
+
+        let on = NfrpCaps {
+            udp_large: true,
+            ..Default::default()
+        };
+        assert!(on.any());
+        let json = serde_json::to_value(&on).unwrap();
+        assert_eq!(json["udp_large"], serde_json::json!(true));
+        assert!(json.get("udp_binary").is_none(), "false 字段应被省略");
+
+        let back: NfrpCaps = serde_json::from_str(r#"{"udp_large":true}"#).unwrap();
+        assert!(back.udp_large);
+        // 老版 NFrp 的 Login/LoginResp 没有这个键 ⇒ 默认 false。
+        let old: NfrpCaps = serde_json::from_str(r#"{"udp_binary":true}"#).unwrap();
+        assert!(old.udp_binary && !old.udp_large);
+        // 前向兼容：未知键忽略（和 Go encoding/json 一样）。
+        let extra: NfrpCaps = serde_json::from_str(r#"{"udp_large":true,"future":1}"#).unwrap();
+        assert!(extra.udp_large);
+    }
+
+    /// Round 12：v1 消息上限下 UDP 载荷的精确边界 —— 与 round-11 探针实测值一致。
+    #[test]
+    fn v1_udp_载荷上限边界与_round11_探针一致() {
+        assert_eq!(MAX_UDP_PAYLOAD_SIZE, 65_507);
+        assert_eq!(MAX_UDP_BINARY_BODY_SIZE, 66_060);
+        assert_eq!(crate::frp::v1::LARGE_UDP_MAX_MSG_LENGTH, 66_060);
+
+        let v4 = UdpPacket::new(b"", &"127.0.0.1:65535".parse().unwrap());
+        assert_eq!(max_udp_binary_payload(&v4, 10240).unwrap(), Some(10_229));
+        assert_eq!(max_json_udp_payload(&v4, 10240), Some(7_638));
+
+        let v6 = UdpPacket::new(b"", &"[2001:db8::1]:65535".parse().unwrap());
+        assert_eq!(v6.remote_addr.as_ref().unwrap().zone, "0");
+        assert_eq!(max_udp_binary_payload(&v6, 10240).unwrap(), Some(10_216));
+        assert_eq!(max_json_udp_payload(&v6, 10240), Some(7_635));
+
+        let v6_full_remote = "[ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff]:65535";
+        let v6_max = UdpPacket::new(b"", &v6_full_remote.parse().unwrap());
+        assert_eq!(max_json_udp_payload(&v6_max, 10240), Some(7_614));
+
+        // 与直接序列化核对：预测值放得下、+1 字节放不下。
+        for (remote, max) in [
+            ("127.0.0.1:65535", 7_638usize),
+            ("[2001:db8::1]:65535", 7_635),
+            (v6_full_remote, 7_614),
+        ] {
+            let addr = remote.parse().unwrap();
+            let ok = serde_json::to_vec(&UdpPacket::new(&vec![0x5au8; max], &addr)).unwrap();
+            let too = serde_json::to_vec(&UdpPacket::new(&vec![0x5au8; max + 1], &addr)).unwrap();
+            assert!(ok.len() <= 10240, "{remote}: {max} 字节应放得下");
+            assert!(too.len() > 10240, "{remote}: {} 字节应超限", max + 1);
+            assert_eq!(
+                max_json_udp_payload(&UdpPacket::new(b"", &addr), 10240),
+                Some(max)
+            );
+        }
+
+        // 65,507 B 满载荷在 udp_large 的 66,060 上限下放得下（IPv4 / IPv6 都不截断）。
+        for pkt in [&v4, &v6] {
+            assert_eq!(
+                max_udp_binary_payload(pkt, 66_060).unwrap(),
+                Some(MAX_UDP_PAYLOAD_SIZE)
+            );
+        }
+
+        // 最坏形态：local + remote 都是 255 字节 zone 的 IPv6 ⇒ body 正好 66,060 B。
+        let worst = UdpPacket {
+            content: Some(vec![0u8; MAX_UDP_PAYLOAD_SIZE]),
+            local_addr: Some(UdpAddr {
+                ip: "2001:db8::1".into(),
+                port: 1,
+                zone: "l".repeat(255),
+            }),
+            remote_addr: Some(UdpAddr {
+                ip: "2001:db8::2".into(),
+                port: 65535,
+                zone: "r".repeat(255),
+            }),
+        };
+        assert_eq!(udp_binary_body_len(&worst).unwrap(), 66_060);
+        assert_eq!(
+            max_udp_binary_payload(&worst, 66_060).unwrap(),
+            Some(MAX_UDP_PAYLOAD_SIZE)
+        );
+        assert_eq!(encode_udp_binary(&worst).unwrap().len(), 66_060);
+        // 上限再小 1 字节就放不下满载荷：最多 65,506 B。
+        assert_eq!(
+            max_udp_binary_payload(&worst, 66_059).unwrap(),
+            Some(MAX_UDP_PAYLOAD_SIZE - 1)
+        );
+
+        // 地址开销本身超过上限时返回 None（调用方丢弃并告警，绝不发超限帧）。
+        assert_eq!(max_udp_binary_payload(&v4, 10).unwrap(), None);
+        assert_eq!(max_json_udp_payload(&v4, 10), None);
+
+        // 截断副本只改 content，其它字段原样保留。
+        let cut = worst.with_payload_truncated(7);
+        assert_eq!(cut.payload().len(), 7);
+        assert_eq!(cut.local_addr, worst.local_addr);
+        assert_eq!(cut.remote_addr, worst.remote_addr);
     }
 
     /// v1 binary UDP 的零拷贝整帧：body 预留 9 字节后原地补头，容量与

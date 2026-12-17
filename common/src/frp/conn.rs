@@ -18,6 +18,7 @@
 
 use super::stream::BoxStream;
 use anyhow::{anyhow, bail, Result};
+use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::util::now_unix_secs;
@@ -132,6 +133,12 @@ pub struct FrpConn {
     udp_binary: bool,
     /// v1 下也用二进制 UDP 编码（私有能力协商结果），默认 JSON。
     v1_udp_binary: bool,
+    /// v1 单条入站消息的长度上限。
+    ///
+    /// 默认是官方 `golib/msg/json` 的 10,240；协商 `NfrpCaps.udp_large` 后
+    /// 放宽到 [`v1::LARGE_UDP_MAX_MSG_LENGTH`]（66,060），以承载 65,507 B
+    /// 的二进制 UDP 数据报。**v2 不用它**（v2 帧上限是 `wire::MAX_FRAME_PAYLOAD`）。
+    v1_max_msg_len: i64,
     /// NLink 扩展状态：**只有协商成功（服务端在 LoginResp 里回显）才存在**。
     nlink: Option<NLinkState>,
     /// `detect_version` 吃到的 preamble，等握手阶段取走。
@@ -198,6 +205,7 @@ impl FrpConn {
             crypto: ControlCrypto::None,
             udp_binary: false,
             v1_udp_binary: false,
+            v1_max_msg_len: v1::DEFAULT_MAX_MSG_LENGTH,
             nlink: None,
             nlink_pending: None,
         }
@@ -356,6 +364,34 @@ impl FrpConn {
         }
     }
 
+    /// v1 入站单条消息的长度上限（默认 10,240；协商 `udp_large` 后 66,060）。
+    pub fn v1_max_msg_len(&self) -> i64 {
+        self.v1_max_msg_len
+    }
+
+    /// 直接设置 v1 入站消息上限（测试 / 内部用；正常路径走 [`Self::set_udp_large`]）。
+    pub fn set_v1_max_msg_len(&mut self, max_len: i64) {
+        self.v1_max_msg_len = max_len;
+    }
+
+    /// 本连接是否启用了 v1 `udp_large` 大报文上限。
+    pub fn udp_large_cap(&self) -> bool {
+        self.v1_max_msg_len == v1::LARGE_UDP_MAX_MSG_LENGTH
+    }
+
+    /// 设置 v1 `udp_large` 大报文上限（只有双方协商成功后才调用）。
+    ///
+    /// 只影响 **v1** 的 `take_msg` 入站上限；v2 的帧上限是协议常量
+    /// `wire::MAX_FRAME_PAYLOAD`，与它无关。`false` 会把上限还原为官方
+    /// 10,240，因此新建的工作 / visitor 连接必须显式继承本会话协商结果。
+    pub fn set_udp_large(&mut self, large: bool) {
+        self.v1_max_msg_len = if large {
+            v1::LARGE_UDP_MAX_MSG_LENGTH
+        } else {
+            v1::DEFAULT_MAX_MSG_LENGTH
+        };
+    }
+
     /// 写入 v2 魔术字（客户端在 v2 下必须先发）。v1 下什么都不做。
     pub async fn write_magic(&mut self) -> Result<()> {
         if self.version.is_v2() {
@@ -442,6 +478,15 @@ impl FrpConn {
         if self.version != WireVersion::V2 {
             bail!("v1 协议没有帧结构，请用 send_msg");
         }
+        // 发送端先按协议硬上限拦下来：`take_frame` 在接收端也会拒收超过
+        // `MAX_FRAME_PAYLOAD` 的帧，若不先拦，对端会直接断开整条连接。
+        if payload.len() > wire::MAX_FRAME_PAYLOAD {
+            bail!(
+                "v2 帧负载 {} 字节超过上限 {}",
+                payload.len(),
+                wire::MAX_FRAME_PAYLOAD
+            );
+        }
         let raw = wire::encode_frame(frame_type, payload);
         self.write_bytes(&raw).await
     }
@@ -465,37 +510,111 @@ impl FrpConn {
         }
     }
 
+    /// 按当前链路的消息上限裁剪 `UdpPacket` 的载荷。
+    ///
+    /// 只有真的超限才克隆并截断（`Cow::Owned`）；未超限时返回
+    /// `Cow::Borrowed`，保留 v1 `udp_large` / v2 的 headroom 零拷贝快路径。
+    ///
+    /// 为什么是"截断 + 告警"而不是直接发或直接报错：
+    /// * 对端是官方 v1 / 旧版 NFrp 时消息上限固定 10,240，发 65,507 B 的帧会让
+    ///   对端 `take_msg` 报超限并断开整条 UDP 工作连接（每包重连）；
+    /// * 本端在 `send_msg` 里已知道当前连接（含 codec / 是否协商 `udp_large`）
+    ///   的实际上限，截断到能收下的最大载荷是唯一不打断连接的安全回退。
+    ///
+    /// 返回 `Ok(None)` = 连空载荷都放不下（地址开销本身超上限），调用方丢弃该帧。
+    fn fit_udp_payload<'a>(
+        &self,
+        pkt: &'a msg::UdpPacket,
+        limit: usize,
+        binary: bool,
+        wire: WireVersion,
+    ) -> Result<Option<std::borrow::Cow<'a, msg::UdpPacket>>> {
+        let max = if binary {
+            msg::max_udp_binary_payload(pkt, limit)?
+        } else {
+            msg::max_json_udp_payload(pkt, limit)
+        };
+        let original = pkt.payload().len();
+        let Some(max) = max else {
+            warn_udp_payload_dropped(wire, binary, original, limit);
+            return Ok(None);
+        };
+        if original <= max {
+            return Ok(Some(std::borrow::Cow::Borrowed(pkt)));
+        }
+        warn_udp_payload_clamped(wire, binary, original, max, limit);
+        Ok(Some(std::borrow::Cow::Owned(
+            pkt.with_payload_truncated(max),
+        )))
+    }
+
     /// 发送一条消息（两套协议共用入口）。
     ///
     /// UDP 报文（`UdpPacket`）在 **v2** 协商为 binary codec 时会改用二进制编码，
-    /// 与官方 frp 的 `V2BinaryUDPPacketReadWriter` 保持一致；v1 没有这套协商，
-    /// 永远走 JSON。
+    /// 与官方 frp 的 `V2BinaryUDPPacketReadWriter` 保持一致；v1 是否用二进制由
+    /// `_nfrp.udp_binary` 决定。
+    ///
+    /// **v1 上限**：默认 10,240（官方 `defaultMaxMsgLength`），只有服务端回显
+    /// `_nfrp.udp_large` 的 NFRP-v1 会话才放宽到 66,060。**v2 上限**：帧负载
+    /// `MAX_FRAME_PAYLOAD`（65,536，含 2 字节消息号）。UDP 载荷超过当前上限时
+    /// 截断并 `warn!`，绝不让对端因为长度检查失败而断开工作连接。
     pub async fn send_msg(&mut self, m: &FrpMessage) -> Result<()> {
         match self.version {
             WireVersion::V2 => {
-                if self.udp_binary {
-                    if let FrpMessage::UdpPacket(pkt) = m {
+                if let FrpMessage::UdpPacket(pkt) = m {
+                    // v2 帧 payload = 2 字节消息号 + body。
+                    let fitted = self.fit_udp_payload(
+                        pkt,
+                        wire::MAX_FRAME_PAYLOAD - 2,
+                        self.udp_binary,
+                        WireVersion::V2,
+                    )?;
+                    let Some(pkt) = fitted else { return Ok(()) };
+                    if self.udp_binary {
                         // 预留 2 字节消息号，body 直接在最终 payload 缓冲中编码：
                         // 旧实现先编码 body 再分配 payload 拷贝一遍。
-                        let mut payload = msg::encode_udp_binary_with_headroom(pkt, 2)?;
+                        let mut payload = msg::encode_udp_binary_with_headroom(&pkt, 2)?;
                         payload[..2].copy_from_slice(&msg::TYPE_UDP_PACKET_BINARY.to_be_bytes());
+                        debug_assert!(payload.len() <= wire::MAX_FRAME_PAYLOAD);
                         return self.write_frame(FRAME_MESSAGE, &payload).await;
                     }
+                    // JSON codec（对端没选 binary）：与 `FrpMessage::encode` 同形，
+                    // 但少一次整包 clone。
+                    let body = serde_json::to_vec(&*pkt)?;
+                    let mut payload = Vec::with_capacity(2 + body.len());
+                    payload.extend_from_slice(&msg::TYPE_UDP_PACKET.to_be_bytes());
+                    payload.extend_from_slice(&body);
+                    debug_assert!(payload.len() <= wire::MAX_FRAME_PAYLOAD);
+                    return self.write_frame(FRAME_MESSAGE, &payload).await;
                 }
                 let payload = m.encode()?;
                 self.write_frame(FRAME_MESSAGE, &payload).await
             }
             WireVersion::V1 => {
-                if self.v1_udp_binary {
-                    if let FrpMessage::UdpPacket(pkt) = m {
+                if let FrpMessage::UdpPacket(pkt) = m {
+                    let fitted = self.fit_udp_payload(
+                        pkt,
+                        self.v1_max_msg_len as usize,
+                        self.v1_udp_binary,
+                        WireVersion::V1,
+                    )?;
+                    let Some(pkt) = fitted else { return Ok(()) };
+                    if self.v1_udp_binary {
                         // 类型字节仍然是官方的 'u'，只是**消息体**换成二进制。
                         // 两端都只在协商成功后才这么做，官方 frps 永远走下面的 JSON 分支。
                         // 预留 9 字节 v1 帧头，body 直接编码在最终帧缓冲里，
                         // 再原地补头：省掉旧路径的 body realloc 与 encode_msg 拷贝。
-                        let mut frame = msg::encode_udp_binary_with_headroom(pkt, 9)?;
+                        let mut frame = msg::encode_udp_binary_with_headroom(&pkt, 9)?;
                         v1::finish_msg(&mut frame, v1::TYPE_UDP_PACKET);
+                        debug_assert!(frame.len() - 9 <= self.v1_max_msg_len as usize);
                         return self.write_bytes(&frame).await;
                     }
+                    // 官方 v1 的 JSON 路径：上限仍是 10,240，载荷已被截断到
+                    // 能放下的最大值（IPv4 7,638 / IPv6 7,635 / 最长 IPv6 7,614）。
+                    let body = serde_json::to_vec(&*pkt)?;
+                    debug_assert!(body.len() <= self.v1_max_msg_len as usize);
+                    let frame = v1::encode_msg(v1::TYPE_UDP_PACKET, &body);
+                    return self.write_bytes(&frame).await;
                 }
                 let byte = v1::type_byte(m.type_id()).ok_or_else(|| {
                     anyhow!(
@@ -568,9 +687,10 @@ impl FrpConn {
                     )?)));
                 }
                 WireVersion::V1 => {
+                    let max_len = self.v1_max_msg_len;
                     let taken = {
                         let buf = self.read_buf();
-                        v1::take_msg(buf)?
+                        v1::take_msg_with_limit(buf, max_len)?
                     };
                     let Some((byte, body)) = taken else {
                         if !self.fill().await? {
@@ -712,6 +832,77 @@ impl FrpConn {
         } else {
             self.raw.extend_from_slice(&leftover);
         }
+    }
+}
+
+/// UDP 载荷被截断 / 丢弃的告警计数（进程级）。
+///
+/// 65 KB 大包被高频截断时不能每个包都打一条 warn（会刷爆日志）；这里只在
+/// 第 1、2 次以及之后 2 的幂次（4/8/16/…）打日志，并带上累计次数。
+static UDP_CLAMP_WARN_COUNT: AtomicU64 = AtomicU64::new(0);
+
+fn next_udp_clamp_warn() -> u64 {
+    UDP_CLAMP_WARN_COUNT.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+fn should_warn_udp_clamp(n: u64) -> bool {
+    n <= 2 || n.is_power_of_two()
+}
+
+/// "UDP 载荷被截断"的告警正文（纯字符串，便于单测；日志字段另带数值）。
+fn udp_clamp_warning(original: usize, clamped: usize, limit: usize) -> String {
+    format!(
+        "UDP 载荷 {original} 字节超过当前对端可收的单条消息上限（消息体上限 {limit} 字节），\
+         已截断为 {clamped} 字节后继续发送；官方 v1 对端 / 未协商 udp_large 的旧版 NFrp \
+         对端上限是 10,240 字节，要完整发送 65,507 字节请两端升级到支持 \
+         _nfrp.udp_large 的版本，或使用 wireProtocol = \"v2\""
+    )
+}
+
+/// "UDP 报文被丢弃"的告警正文。
+fn udp_drop_warning(original: usize, limit: usize) -> String {
+    format!(
+        "UDP 报文（{original} 字节载荷）的地址编码开销已经超过当前单条消息上限 {limit} 字节，\
+         无法安全发送，已丢弃该帧（不会发超限帧去打死对端连接）"
+    )
+}
+
+/// 载荷超过当前链路单条消息上限，已截断到 `clamped` 后发送。
+fn warn_udp_payload_clamped(
+    wire: WireVersion,
+    binary: bool,
+    original: usize,
+    clamped: usize,
+    limit: usize,
+) {
+    let n = next_udp_clamp_warn();
+    if should_warn_udp_clamp(n) {
+        tracing::warn!(
+            wire = %wire,
+            codec = if binary { "binary" } else { "json" },
+            original_payload = original,
+            clamped_payload = clamped,
+            message_limit = limit,
+            occurrences = n,
+            "{}",
+            udp_clamp_warning(original, clamped, limit)
+        );
+    }
+}
+
+/// 连空载荷都放不进当前上限（地址本身把上限吃完了）：告警并丢弃这一帧。
+fn warn_udp_payload_dropped(wire: WireVersion, binary: bool, original: usize, limit: usize) {
+    let n = next_udp_clamp_warn();
+    if should_warn_udp_clamp(n) {
+        tracing::warn!(
+            wire = %wire,
+            codec = if binary { "binary" } else { "json" },
+            original_payload = original,
+            message_limit = limit,
+            occurrences = n,
+            "{}",
+            udp_drop_warning(original, limit)
+        );
     }
 }
 
@@ -867,6 +1058,8 @@ pub async fn client_handshake_with_run_id(
         // 它不会回这个字段，于是这里拿到 default()，行为与以前完全一致。
         let accepted = login_resp.nfrp.clone().unwrap_or_default();
         conn.set_v1_udp_binary(accepted.udp_binary);
+        // v1 大报文上限同样只认服务端回显（官方 / 旧版 NFrp 不回显 ⇒ 保持 10,240）。
+        conn.set_udp_large(accepted.udp_large);
         apply_nlink_ack(&mut conn, &login_resp);
         return Ok((conn, login_resp.run_id, accepted.udp_binary, accepted));
     }
@@ -1437,6 +1630,13 @@ where
     if version == WireVersion::V1 && declared.udp_binary {
         caps.udp_binary = true;
         conn.set_v1_udp_binary(true);
+    }
+    // v1 大报文上限：与 udp_binary 一样只对 v1 协商，且必须由客户端声明、
+    // 服务端回显才生效（旧版 NFrp 客户端不会声明 ⇒ 仍按 10,240 收）。
+    // v2 有自己的 64 KiB 帧上限，不参与这个能力位。
+    if version == WireVersion::V1 && declared.udp_large {
+        caps.udp_large = true;
+        conn.set_udp_large(true);
     }
 
     // LoginResp 必须明文发送（客户端此时还没升级加密）。
@@ -2294,6 +2494,7 @@ mod tests {
         let (client, mut server) = tokio::io::duplex(64 * 1024);
         let declared = msg::NfrpCaps {
             udp_binary: true,
+            udp_large: true,
             server_cmd: true,
             work_conn_cred: true,
         };
@@ -2321,6 +2522,7 @@ mod tests {
             login.nfrp,
             Some(msg::NfrpCaps {
                 udp_binary: true,
+                udp_large: true,
                 server_cmd: true,
                 work_conn_cred: true
             }),
@@ -2340,12 +2542,17 @@ mod tests {
             .unwrap();
         server.flush().await.unwrap();
 
-        let (_conn, run_id, udp_binary, caps) = client_task.await.unwrap();
+        let (conn, run_id, udp_binary, caps) = client_task.await.unwrap();
         assert_eq!(run_id, RUN_ID);
         assert!(!udp_binary, "服务端没回显，v1 下必须继续走 JSON");
         assert!(
-            !caps.udp_binary && !caps.server_cmd,
+            !caps.udp_binary && !caps.udp_large && !caps.server_cmd,
             "没回显的能力一律当作未启用：{caps:?}"
+        );
+        assert_eq!(
+            conn.v1_max_msg_len(),
+            v1::DEFAULT_MAX_MSG_LENGTH,
+            "官方 v1 对端不回显 udp_large 时上限必须保持 10,240"
         );
     }
 
@@ -2363,6 +2570,7 @@ mod tests {
                 0,
                 msg::NfrpCaps {
                     udp_binary: true,
+                    udp_large: true,
                     server_cmd: true,
                     work_conn_cred: true,
                 },
@@ -2377,6 +2585,7 @@ mod tests {
             run_id: RUN_ID.to_string(),
             nfrp: Some(msg::NfrpCaps {
                 udp_binary: true,
+                udp_large: true,
                 server_cmd: true,
                 work_conn_cred: true,
             }),
@@ -2391,8 +2600,10 @@ mod tests {
 
         let (conn, _run_id, udp_binary, caps) = client_task.await.unwrap();
         assert!(udp_binary, "服务端回显后 v1 必须走二进制 UDP");
-        assert!(caps.udp_binary && caps.server_cmd);
+        assert!(caps.udp_binary && caps.udp_large && caps.server_cmd);
         assert!(conn.udp_is_binary());
+        assert!(conn.udp_large_cap());
+        assert_eq!(conn.v1_max_msg_len(), v1::LARGE_UDP_MAX_MSG_LENGTH);
     }
 
     /// v1 协商成功之后，UDP 报文的**消息体**必须是二进制，类型字节仍是官方的 `'u'`。
@@ -2447,6 +2658,391 @@ mod tests {
             v1::TYPE_UDP_PACKET,
             &msg::encode_udp_binary(pkt).expect("二进制编码"),
         )
+    }
+
+    /// Round 12：v1 `udp_large` 协商 —— 只在 v1 生效、必须服务端回显；
+    /// 两端上限都放宽到 66,060，65,507 B 的二进制 UDP 帧可以经加密控制连接往返。
+    #[tokio::test]
+    async fn v1_udp_large_协商后_65507_往返_且_v2_不回显() {
+        use crate::security::AuthProvider;
+
+        // ---- v1：声明 udp_binary + udp_large → 服务端回显并放宽两端上限 ----
+        let (client_io, server_io) = tokio::io::duplex(256 * 1024);
+        let declared = msg::NfrpCaps {
+            udp_binary: true,
+            udp_large: true,
+            ..Default::default()
+        };
+        let client_task = tokio::spawn(async move {
+            client_handshake(
+                Box::pin(client_io),
+                WireVersion::V1,
+                &crate::security::Credential::Token(TOKEN.to_string()),
+                "cid",
+                "alice",
+                &empty_metas(),
+                0,
+                declared,
+            )
+            .await
+        });
+        let auth = AuthProvider::Token(TOKEN.to_string());
+        let accept = server_handshake(Box::pin(server_io), &auth, "server-run", 0)
+            .await
+            .expect("v1 登录应成功");
+        let ServerAccept::Control {
+            conn: mut server_conn,
+            caps: server_caps,
+            udp_binary,
+            ..
+        } = accept
+        else {
+            panic!("期望 Control");
+        };
+        let (mut client_conn, _run_id, client_udp_binary, client_caps) =
+            client_task.await.unwrap().expect("客户端握手应成功");
+        assert!(udp_binary && client_udp_binary);
+        assert!(
+            server_caps.udp_large && client_caps.udp_large,
+            "v1 协商成功必须回显 udp_large：server={server_caps:?} client={client_caps:?}"
+        );
+        assert!(server_conn.udp_large_cap() && client_conn.udp_large_cap());
+        assert_eq!(server_conn.v1_max_msg_len(), v1::LARGE_UDP_MAX_MSG_LENGTH);
+        assert_eq!(client_conn.v1_max_msg_len(), v1::LARGE_UDP_MAX_MSG_LENGTH);
+
+        // 协商后的连接（控制通道是 CFB 密文）本身就能收 65,507 B 的二进制 UDP 帧。
+        let payload: Vec<u8> = (0..msg::MAX_UDP_PAYLOAD_SIZE)
+            .map(|i| (i % 251) as u8)
+            .collect();
+        let pkt = msg::UdpPacket::new(&payload, &"[2001:db8::1]:65535".parse().unwrap());
+        client_conn
+            .send_msg(&FrpMessage::UdpPacket(pkt.clone()))
+            .await
+            .expect("v1 udp_large 发 65,507 B 不应报错");
+        let got = tokio::time::timeout(std::time::Duration::from_secs(10), server_conn.recv_msg())
+            .await
+            .expect("v1 udp_large 收 65,507 B 超时")
+            .expect("v1 udp_large 解密 / 解析失败")
+            .expect("应收到 UdpPacket");
+        match got {
+            FrpMessage::UdpPacket(got) => {
+                assert_eq!(got.payload().len(), msg::MAX_UDP_PAYLOAD_SIZE);
+                assert_eq!(got, pkt);
+            }
+            other => panic!("期望 UdpPacket，收到 {}", other.name()),
+        }
+
+        // ---- v2：声明同一个位也不协商（v2 走 64 KiB 帧上限）----
+        let (client_io, server_io) = tokio::io::duplex(256 * 1024);
+        let declared = msg::NfrpCaps {
+            udp_binary: true,
+            udp_large: true,
+            ..Default::default()
+        };
+        let client_task = tokio::spawn(async move {
+            client_handshake(
+                Box::pin(client_io),
+                WireVersion::V2,
+                &crate::security::Credential::Token(TOKEN.to_string()),
+                "cid",
+                "alice",
+                &empty_metas(),
+                0,
+                declared,
+            )
+            .await
+        });
+        let accept = server_handshake(Box::pin(server_io), &auth, "server-run-v2", 0)
+            .await
+            .expect("v2 登录应成功");
+        let ServerAccept::Control {
+            conn: server_conn,
+            caps: server_caps,
+            ..
+        } = accept
+        else {
+            panic!("期望 Control");
+        };
+        let (client_conn, _run_id, _udp, client_caps) =
+            client_task.await.unwrap().expect("v2 客户端握手应成功");
+        assert!(
+            !server_caps.udp_large && !client_caps.udp_large,
+            "udp_large 只在 v1 协商，v2 不回显：server={server_caps:?} client={client_caps:?}"
+        );
+        assert_eq!(
+            server_conn.v1_max_msg_len(),
+            v1::DEFAULT_MAX_MSG_LENGTH,
+            "v2 不使用 v1 消息上限"
+        );
+        assert_eq!(client_conn.v1_max_msg_len(), v1::DEFAULT_MAX_MSG_LENGTH);
+    }
+
+    /// Round 12：未协商 `udp_large` 的 v1 入站上限仍是官方 10,240 ——
+    /// 65,507 B 的原始帧必须被拒；协商后同一帧放行。
+    #[tokio::test]
+    async fn v1_未协商_large_入站仍按_10240_拒绝() {
+        for remote in ["127.0.0.1:65535", "[2001:db8::1]:65535"] {
+            let payload = vec![0x5au8; msg::MAX_UDP_PAYLOAD_SIZE];
+            let pkt = msg::UdpPacket::new(&payload, &remote.parse().unwrap());
+            let raw = sender_side_bytes(&pkt);
+            assert!(raw.len() > 9 + v1::DEFAULT_MAX_MSG_LENGTH as usize);
+
+            // 默认（未协商）：接收端在取帧阶段报超限。
+            {
+                let (mut peer, io) = tokio::io::duplex(256 * 1024);
+                peer.write_all(&raw).await.unwrap();
+                let mut receiver = FrpConn::new(Box::pin(io), WireVersion::V1);
+                receiver.set_v1_udp_binary(true);
+                let err = receiver
+                    .recv_msg()
+                    .await
+                    .expect_err("未协商 udp_large 时 65,507 B 帧必须被拒");
+                assert!(
+                    err.to_string().contains("10240"),
+                    "{remote}: 错误应说明默认上限 10,240：{err:#}"
+                );
+            }
+            // 协商 udp_large 后：同一帧正常解出。
+            {
+                let (mut peer, io) = tokio::io::duplex(256 * 1024);
+                peer.write_all(&raw).await.unwrap();
+                let mut receiver = FrpConn::new(Box::pin(io), WireVersion::V1);
+                receiver.set_v1_udp_binary(true);
+                receiver.set_udp_large(true);
+                let got =
+                    tokio::time::timeout(std::time::Duration::from_secs(5), receiver.recv_msg())
+                        .await
+                        .expect("udp_large 接收超时")
+                        .expect("udp_large 应能解出 65,507 B 帧")
+                        .expect("应收到 UdpPacket");
+                match got {
+                    FrpMessage::UdpPacket(got) => {
+                        assert_eq!(got.payload().len(), msg::MAX_UDP_PAYLOAD_SIZE)
+                    }
+                    other => panic!("期望 UdpPacket，收到 {}", other.name()),
+                }
+            }
+        }
+    }
+
+    /// Round 12：v1 二进制 UDP 未协商 `udp_large`（旧版 NFrp 对端）时，
+    /// 发送端按 10,240 消息上限截断载荷（IPv4 10,229 / IPv6 10,216），
+    /// 接收端正常解出截断后的包 —— 不再因为超限而断开工作连接。
+    #[tokio::test]
+    async fn v1_二进制_旧对端按_10240_安全截断() {
+        for (remote, want) in [
+            ("127.0.0.1:65535", 10_229usize),
+            ("[2001:db8::1]:65535", 10_216),
+        ] {
+            let (a, b) = tokio::io::duplex(256 * 1024);
+            let mut sender = FrpConn::new(Box::pin(a), WireVersion::V1);
+            let mut receiver = FrpConn::new(Box::pin(b), WireVersion::V1);
+            sender.set_v1_udp_binary(true);
+            receiver.set_v1_udp_binary(true);
+            let payload: Vec<u8> = (0..msg::MAX_UDP_PAYLOAD_SIZE)
+                .map(|i| (i % 253) as u8)
+                .collect();
+            let pkt = msg::UdpPacket::new(&payload, &remote.parse().unwrap());
+            assert_eq!(
+                msg::max_udp_binary_payload(&pkt, v1::DEFAULT_MAX_MSG_LENGTH as usize).unwrap(),
+                Some(want)
+            );
+            sender
+                .send_msg(&FrpMessage::UdpPacket(pkt.clone()))
+                .await
+                .expect("超限载荷应安全截断而不是报错");
+            let got = tokio::time::timeout(std::time::Duration::from_secs(5), receiver.recv_msg())
+                .await
+                .expect("旧对端截断接收超时")
+                .expect("旧对端应能解出截断帧")
+                .expect("应收到 UdpPacket");
+            match got {
+                FrpMessage::UdpPacket(got) => {
+                    assert_eq!(got.payload().len(), want, "{remote}");
+                    assert_eq!(got.payload(), &payload[..want]);
+                    assert_eq!(got.remote_addr, pkt.remote_addr);
+                }
+                other => panic!("期望 UdpPacket，收到 {}", other.name()),
+            }
+        }
+    }
+
+    /// Round 12：v1 JSON（官方 frp 对端 / 未协商二进制）按 10,240 消息上限
+    /// 截断载荷：IPv4 7,638 / IPv6(zone "0") 7,635 / 最长 IPv6 7,614。
+    #[tokio::test]
+    async fn v1_json_官方对端按_10240_安全截断() {
+        for (remote, want) in [
+            ("127.0.0.1:65535", 7_638usize),
+            ("[2001:db8::1]:65535", 7_635),
+            ("[ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff]:65535", 7_614),
+        ] {
+            let (a, b) = tokio::io::duplex(256 * 1024);
+            let mut sender = FrpConn::new(Box::pin(a), WireVersion::V1);
+            let mut receiver = FrpConn::new(Box::pin(b), WireVersion::V1);
+            let payload: Vec<u8> = (0..msg::MAX_UDP_PAYLOAD_SIZE)
+                .map(|i| (i % 251) as u8)
+                .collect();
+            let pkt = msg::UdpPacket::new(&payload, &remote.parse().unwrap());
+            assert_eq!(
+                msg::max_json_udp_payload(&pkt, v1::DEFAULT_MAX_MSG_LENGTH as usize),
+                Some(want),
+                "{remote}"
+            );
+            sender
+                .send_msg(&FrpMessage::UdpPacket(pkt.clone()))
+                .await
+                .expect("v1 JSON 超限载荷应安全截断而不是报错");
+            let got = tokio::time::timeout(std::time::Duration::from_secs(5), receiver.recv_msg())
+                .await
+                .expect("v1 JSON 截断接收超时")
+                .expect("v1 JSON 截断帧应能解出")
+                .expect("应收到 UdpPacket");
+            match got {
+                FrpMessage::UdpPacket(got) => {
+                    assert_eq!(got.payload().len(), want, "{remote}");
+                    assert_eq!(got.payload(), &payload[..want]);
+                }
+                other => panic!("期望 UdpPacket，收到 {}", other.name()),
+            }
+            // 截断后的 JSON 体确实不超过 10,240，再多 1 字节就超。
+            let addr = remote.parse().unwrap();
+            let body = serde_json::to_vec(&msg::UdpPacket::new(&payload[..want], &addr)).unwrap();
+            let next =
+                serde_json::to_vec(&msg::UdpPacket::new(&payload[..want + 1], &addr)).unwrap();
+            assert!(
+                body.len() <= v1::DEFAULT_MAX_MSG_LENGTH as usize,
+                "{remote}: {}",
+                body.len()
+            );
+            assert!(
+                next.len() > v1::DEFAULT_MAX_MSG_LENGTH as usize,
+                "{remote}: {}",
+                next.len()
+            );
+        }
+    }
+
+    /// Round 12：截断 / 丢弃告警的文案与限频口径（首两次 + 2 的幂次）。
+    #[test]
+    fn udp_clamp_告警文案与限频口径() {
+        let msg = udp_clamp_warning(65_507, 7_638, 10_240);
+        assert!(
+            msg.contains("65507") && msg.contains("7638") && msg.contains("10240"),
+            "{msg}"
+        );
+        assert!(
+            msg.contains("_nfrp.udp_large") && msg.contains("wireProtocol = \"v2\""),
+            "告警必须给出可操作的解决路径：{msg}"
+        );
+        let dropped = udp_drop_warning(65_507, 10);
+        assert!(
+            dropped.contains("65507") && dropped.contains("已丢弃"),
+            "{dropped}"
+        );
+
+        for n in [1u64, 2, 4, 8, 1024] {
+            assert!(should_warn_udp_clamp(n), "n={n} 应告警");
+        }
+        for n in [3u64, 5, 6, 7, 9, 15, 1023] {
+            assert!(!should_warn_udp_clamp(n), "n={n} 应限频跳过");
+        }
+    }
+
+    /// Round 12：v2 帧上限 65,536（含 2 字节消息号）。IPv4 / IPv6 remote-only
+    /// 的 65,507 B 二进制 UDP 恰好放得下；带 local_addr 的 IPv6 大包超出 16 B，
+    /// 发送端按帧预算安全截断，而不是写出对端必拒的帧。
+    #[tokio::test]
+    async fn v2_udp_65507_往返_且超帧上限按预算截断() {
+        for remote in ["127.0.0.1:65535", "[2001:db8::1]:65535"] {
+            let (a, b) = tokio::io::duplex(256 * 1024);
+            let mut sender = FrpConn::new(Box::pin(a), WireVersion::V2);
+            let mut receiver = FrpConn::new(Box::pin(b), WireVersion::V2);
+            sender.set_udp_codec(true);
+            receiver.set_udp_codec(true);
+            let payload = vec![0x5au8; msg::MAX_UDP_PAYLOAD_SIZE];
+            let pkt = msg::UdpPacket::new(&payload, &remote.parse().unwrap());
+            let frame_len = 2 + msg::encode_udp_binary(&pkt).unwrap().len();
+            assert!(
+                frame_len <= wire::MAX_FRAME_PAYLOAD,
+                "{remote}: 合法帧不应超过 65,536：{frame_len}"
+            );
+            sender
+                .send_msg(&FrpMessage::UdpPacket(pkt.clone()))
+                .await
+                .unwrap();
+            let got = tokio::time::timeout(std::time::Duration::from_secs(5), receiver.recv_msg())
+                .await
+                .expect("v2 收 65,507 超时")
+                .expect("v2 解 65,507 失败")
+                .expect("应收到帧");
+            match got {
+                FrpMessage::UdpPacket(got) => assert_eq!(got, pkt),
+                other => panic!("期望 UdpPacket，收到 {}", other.name()),
+            }
+        }
+
+        // IPv6 local + remote 各带 zone "0"：body 65,552 + 2 = 65,554 > 65,536。
+        let (a, b) = tokio::io::duplex(256 * 1024);
+        let mut sender = FrpConn::new(Box::pin(a), WireVersion::V2);
+        let mut receiver = FrpConn::new(Box::pin(b), WireVersion::V2);
+        sender.set_udp_codec(true);
+        receiver.set_udp_codec(true);
+        let payload = vec![0x5au8; msg::MAX_UDP_PAYLOAD_SIZE];
+        let mut pkt = msg::UdpPacket::new(&payload, &"[2001:db8::2]:65535".parse().unwrap());
+        pkt.local_addr = Some(msg::UdpAddr::from_socket(
+            &"[2001:db8::1]:1234".parse().unwrap(),
+        ));
+        let limit = wire::MAX_FRAME_PAYLOAD - 2;
+        let want = msg::max_udp_binary_payload(&pkt, limit).unwrap().unwrap();
+        assert_eq!(want, msg::MAX_UDP_PAYLOAD_SIZE - 18);
+        sender
+            .send_msg(&FrpMessage::UdpPacket(pkt.clone()))
+            .await
+            .expect("v2 超帧上限应按预算截断，而不是写出必被拒的帧");
+        let got = tokio::time::timeout(std::time::Duration::from_secs(5), receiver.recv_msg())
+            .await
+            .expect("v2 截断接收超时")
+            .expect("v2 截断帧应能解出")
+            .expect("应收到截断帧");
+        match got {
+            FrpMessage::UdpPacket(got) => {
+                assert_eq!(got.payload().len(), want);
+                assert_eq!(got.payload(), &payload[..want]);
+                assert_eq!(got.local_addr, pkt.local_addr);
+            }
+            other => panic!("期望 UdpPacket，收到 {}", other.name()),
+        }
+    }
+
+    /// Round 12：`write_frame` 自身按 `wire::MAX_FRAME_PAYLOAD` 硬拦，
+    /// 不再静默写出接收端 `take_frame` 必拒的帧。
+    #[tokio::test]
+    async fn v2_write_frame_拒绝超过_max_frame_payload() {
+        let (_peer, io) = tokio::io::duplex(256 * 1024);
+        let mut conn = FrpConn::new(Box::pin(io), WireVersion::V2);
+        let err = conn
+            .write_frame(FRAME_MESSAGE, &vec![0xABu8; wire::MAX_FRAME_PAYLOAD + 1])
+            .await
+            .expect_err("超过 65,536 的帧负载必须被拒");
+        assert!(err.to_string().contains("超过上限"), "{err}");
+        drop(conn);
+
+        // 恰好 65,536 放行，且线上帧头的长度字段就是 65,536。
+        let (mut peer, io) = tokio::io::duplex(256 * 1024);
+        let mut conn = FrpConn::new(Box::pin(io), WireVersion::V2);
+        conn.write_frame(FRAME_MESSAGE, &vec![0xABu8; wire::MAX_FRAME_PAYLOAD])
+            .await
+            .expect("恰好 65,536 的帧负载应放行");
+        let mut head = [0u8; 8];
+        peer.read_exact(&mut head).await.unwrap();
+        assert_eq!(u16::from_be_bytes([head[0], head[1]]), FRAME_MESSAGE);
+        assert_eq!(
+            u32::from_be_bytes([head[4], head[5], head[6], head[7]]) as usize,
+            wire::MAX_FRAME_PAYLOAD
+        );
+        let mut body = vec![0u8; wire::MAX_FRAME_PAYLOAD];
+        peer.read_exact(&mut body).await.unwrap();
+        assert!(body.iter().all(|b| *b == 0xAB));
     }
 
     /// （M6）：解密缓冲（`plain`）必须有硬顶。

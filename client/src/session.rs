@@ -317,6 +317,8 @@ async fn handshake_once(
     // 连官方 frps / 第三方 frps 时对方不会回显，行为与不开完全一致。
     let declared = msg::NfrpCaps {
         udp_binary: cfg.private_caps,
+        // v1 大报文上限只在 v1 声明：v2 有自己的 64 KiB 帧上限，不参与协商。
+        udp_large: cfg.private_caps && link.wire == nfrp_common::frp::WireVersion::V1,
         server_cmd: cfg.private_caps,
         // **无条件**声明"我的工作连接会带凭证"。
         //
@@ -546,8 +548,14 @@ pub(crate) async fn run_session(deps: SessionDeps) -> Result<()> {
         })??;
     link.udp_binary
         .store(udp_binary, std::sync::atomic::Ordering::Relaxed);
+    // v1 大报文上限同样只认服务端回显（官方 frps / 旧版 NFrp 不回显 ⇒ false）。
+    link.udp_large
+        .store(caps.udp_large, std::sync::atomic::Ordering::Relaxed);
     if udp_binary {
         debug!("服务端选择了二进制 UDP 报文编码");
+    }
+    if caps.udp_large {
+        debug!("服务端已启用 v1 UDP 大报文（单条消息上限 66,060 字节，支持 65,507 B 载荷）");
     }
     if caps.server_cmd {
         debug!("服务端已启用私有管理命令（面板可增删本端代理）");

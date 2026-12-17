@@ -379,7 +379,8 @@ async fn work_conn_flow(
             );
         }
         let mut udp_conn = FrpConn::new(udp_stream, link.wire);
-        udp_conn.set_udp_codec(link.udp_binary.load(std::sync::atomic::Ordering::Relaxed));
+        // 继承控制会话协商出的 UDP 能力：二进制 codec + v1 `udp_large` 上限。
+        link.apply_udp_caps(&mut udp_conn);
         return udp_proxy::run(
             udp_conn,
             proxy.local_addr.clone(),
@@ -1028,5 +1029,62 @@ mod tests {
             String::from_utf8(head).unwrap(),
             "PROXY TCP4 127.0.0.1 127.0.0.1 1234 443\r\n"
         );
+    }
+
+    /// Round 12：控制会话协商出的 UDP 能力（binary codec + v1 `udp_large`）
+    /// 必须原样落到 UDP 工作连接上，65,507 B 载荷才能完整收发。
+    #[tokio::test]
+    async fn udp_work_conn_inherits_v1_udp_large_cap() {
+        let cfg = Arc::new(nfrp_common::config::ClientConfig {
+            tcp_mux: false,
+            ..Default::default()
+        });
+        let link = crate::link::ServerLink::open(cfg, None)
+            .await
+            .expect("tcpMux=false 时 open 不连网");
+        link.udp_binary
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        link.udp_large
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+
+        // 模拟 `work_conn_flow`：新建 FrpConn 后应用 link 上协商好的能力。
+        let (peer, io) = tokio::io::duplex(256 * 1024);
+        let mut conn = FrpConn::new(Box::pin(io), WireVersion::V1);
+        assert_eq!(conn.v1_max_msg_len(), v1::DEFAULT_MAX_MSG_LENGTH);
+        link.apply_udp_caps(&mut conn);
+        assert!(conn.udp_is_binary());
+        assert!(conn.udp_large_cap());
+        assert_eq!(conn.v1_max_msg_len(), v1::LARGE_UDP_MAX_MSG_LENGTH);
+
+        // 未协商时的默认值也要传播：false 不能把已开的开关留着。
+        let cfg2 = Arc::new(nfrp_common::config::ClientConfig {
+            tcp_mux: false,
+            ..Default::default()
+        });
+        let link2 = crate::link::ServerLink::open(cfg2, None).await.unwrap();
+        let mut conn2 = FrpConn::new(Box::pin(tokio::io::duplex(1024).1), WireVersion::V1);
+        link2.apply_udp_caps(&mut conn2);
+        assert!(!conn2.udp_is_binary());
+        assert!(!conn2.udp_large_cap());
+        assert_eq!(conn2.v1_max_msg_len(), v1::DEFAULT_MAX_MSG_LENGTH);
+
+        // 协商后的工作连接上 65,507 B 载荷完整往返（IPv6 帧 65,540 B）。
+        let mut receiver = FrpConn::new(Box::pin(peer), WireVersion::V1);
+        receiver.set_v1_udp_binary(true);
+        receiver.set_udp_large(true);
+        let payload = vec![0x5au8; msg::MAX_UDP_PAYLOAD_SIZE];
+        let pkt = msg::UdpPacket::new(&payload, &"[2001:db8::1]:65535".parse().unwrap());
+        conn.send_msg(&FrpMessage::UdpPacket(pkt.clone()))
+            .await
+            .expect("v1 udp_large 应能发 65,507 B 载荷");
+        let got = tokio::time::timeout(Duration::from_secs(5), receiver.recv_msg())
+            .await
+            .expect("接收 65,507 B 超时")
+            .expect("接收 65,507 B 失败")
+            .expect("应收到 UdpPacket");
+        match got {
+            FrpMessage::UdpPacket(got) => assert_eq!(got, pkt),
+            other => panic!("期望 UdpPacket，收到 {}", other.name()),
+        }
     }
 }

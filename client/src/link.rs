@@ -43,6 +43,11 @@ pub(crate) struct ServerLink {
     quic: Option<(quinn::Endpoint, quinn::Connection)>,
     /// 本次会话协商出的 UDP 报文编码（true = 二进制），工作连接要跟着用。
     pub(crate) udp_binary: std::sync::atomic::AtomicBool,
+    /// 本次会话协商出的 v1 UDP 大报文能力（`_nfrp.udp_large`，只对 v1 生效）。
+    ///
+    /// 工作连接与 SUDP visitor 新建的 `FrpConn` 必须继承它：否则对端发来的
+    /// 65,507 B 二进制 UDP 帧会被本端 10,240 的入站上限拒掉。
+    pub(crate) udp_large: std::sync::atomic::AtomicBool,
     /// 本会话协商出来的 NLink 能力位（0 = 没协商）。
     ///
     /// 放在 `ServerLink` 而不是 `FrpConn` 上，是因为工作连接、visitor、
@@ -181,9 +186,21 @@ impl ServerLink {
             mux,
             quic,
             udp_binary: std::sync::atomic::AtomicBool::new(false),
+            udp_large: std::sync::atomic::AtomicBool::new(false),
             nlink_caps: AtomicU64::new(0),
             token_source,
         })
+    }
+
+    /// 把本会话协商出的 UDP 能力（二进制 codec + v1 `udp_large` 大报文上限）
+    /// 应用到新建的数据面 `FrpConn`（UDP / SUDP 工作连接、SUDP visitor 连接）。
+    ///
+    /// 必须在 `FrpConn::new` 之后、任何消息收发之前调用；若连接因加解密 /
+    /// 压缩 / 限流被重新包装，重建出的 `FrpConn` 还要再调用一次。
+    pub(crate) fn apply_udp_caps(&self, conn: &mut frp::conn::FrpConn) {
+        let ord = std::sync::atomic::Ordering::Relaxed;
+        conn.set_udp_codec(self.udp_binary.load(ord));
+        conn.set_udp_large(self.udp_large.load(ord));
     }
 
     /// 本会话协商出来的 NLink 能力位。

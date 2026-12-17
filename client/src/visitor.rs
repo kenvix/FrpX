@@ -758,13 +758,8 @@ async fn open_sudp_work_conn(
     if !leftover.is_empty() {
         udp_conn.push_leftover(leftover, false);
     }
-    // UDP 编码要跟控制会话协商值走
-    udp_conn.set_udp_codec(
-        session
-            .link
-            .udp_binary
-            .load(std::sync::atomic::Ordering::Relaxed),
-    );
+    // UDP 编码（v1 下是否 binary）与 v1 大报文上限都要跟控制会话协商值走。
+    session.link.apply_udp_caps(&mut udp_conn);
     Ok(udp_conn)
 }
 

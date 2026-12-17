@@ -110,6 +110,19 @@ pub const TYPE_NLINK: u8 = crate::nlink::V1_TYPE_BYTE;
 /// 超过它的**入站**消息会被直接判为 `ErrMaxMsgLength`。
 pub const DEFAULT_MAX_MSG_LENGTH: i64 = 10240;
 
+/// 协商 `NfrpCaps.udp_large` 之后 v1 单条消息的长度上限。
+///
+/// 取二进制 UDP 报文体的最坏合法长度（见
+/// [`crate::frp::msg::MAX_UDP_BINARY_BODY_SIZE`]）：`flags(1) + 两个
+/// 255 字节 zone 的 IPv6 地址(2 × 275) + 载荷长度(2) + 最大载荷(65,507)`
+/// = 66,060 B。这样 65,507 B 的完整数据报加上任意合法地址编码都放得下；
+/// 同时这个上限仍然远小于 `conn::MAX_BUFFER`（8 MiB），不会放大内存攻击面。
+///
+/// **只有 v1 需要它**（v2 的帧负载上限是 `wire::MAX_FRAME_PAYLOAD` 64 KiB），
+/// 且只有服务端在 `LoginResp._nfrp` 里回显 `udp_large` 的会话才启用；
+/// 官方 v1 对端 / 旧版 NFrp 对端仍是 10,240。
+pub const LARGE_UDP_MAX_MSG_LENGTH: i64 = crate::frp::msg::MAX_UDP_BINARY_BODY_SIZE as i64;
+
 /// v2 的 u16 消息号 → v1 的类型字节。
 ///
 /// 两套协议的消息**体是同一份 JSON**（字段名都是 snake_case，见 `msg.rs`），
@@ -207,6 +220,16 @@ pub fn finish_msg(buf: &mut [u8], type_byte: u8) -> &mut [u8] {
 /// 对应 Go 的 `readMsg`，包括它的两个错误分支：
 /// 未知类型字节 → 报错；长度超过 [`DEFAULT_MAX_MSG_LENGTH`] → 报错。
 pub fn take_msg(buf: &mut Vec<u8>) -> Result<Option<(u8, Vec<u8>)>> {
+    take_msg_with_limit(buf, DEFAULT_MAX_MSG_LENGTH)
+}
+
+/// 同 [`take_msg`]，但把消息体长度上限参数化。
+///
+/// 官方 v1 的 `readMsg` 用硬编码的 10,240；NFRP 在双方协商 `udp_large` 后
+/// 用 [`LARGE_UDP_MAX_MSG_LENGTH`]（66,060）接收 UDP 大帧。其余行为与
+/// `take_msg` 完全一致：未知类型 / 负长度 / 超过 `max_len` 报错，数据不足
+/// 返回 `Ok(None)`；长度恰好等于 `max_len` 放行（官方判据是 `>` 而不是 `>=`）。
+pub fn take_msg_with_limit(buf: &mut Vec<u8>, max_len: i64) -> Result<Option<(u8, Vec<u8>)>> {
     if buf.is_empty() {
         return Ok(None);
     }
@@ -223,8 +246,8 @@ pub fn take_msg(buf: &mut Vec<u8>) -> Result<Option<(u8, Vec<u8>)>> {
     let mut len_bytes = [0u8; 8];
     len_bytes.copy_from_slice(&buf[1..9]);
     let len = i64::from_be_bytes(len_bytes);
-    if len > DEFAULT_MAX_MSG_LENGTH {
-        bail!("frp v1 消息长度 {len} 超过上限 {DEFAULT_MAX_MSG_LENGTH}");
+    if len > max_len {
+        bail!("frp v1 消息长度 {len} 超过上限 {max_len}");
     }
     if len < 0 {
         bail!("frp v1 消息长度为负：{len}");
@@ -689,6 +712,48 @@ mod tests {
         buf.extend_from_slice(&(-1i64).to_be_bytes());
         let err = take_msg(&mut buf).unwrap_err().to_string();
         assert!(err.contains("为负"), "{err}");
+    }
+
+    /// Round 12：协商 `udp_large` 后的参数化上限；默认 `take_msg` 仍是官方 10,240。
+    #[test]
+    fn take_msg_with_limit_边界与_udp_large_上限() {
+        assert_eq!(LARGE_UDP_MAX_MSG_LENGTH, 66_060);
+        assert_eq!(
+            LARGE_UDP_MAX_MSG_LENGTH,
+            crate::frp::msg::MAX_UDP_BINARY_BODY_SIZE as i64
+        );
+
+        // 默认 take_msg 仍然拒绝 10,241（官方硬行为，不能因为加了能力位就放宽）。
+        let mut over_default = encode_msg(TYPE_UDP_PACKET, &vec![b'x'; 10_241]);
+        assert!(take_msg(&mut over_default).is_err());
+
+        // 66,060 恰好通过；66,061 报错（错误文案带本次上限，而不是 10240）。
+        let mut at_limit = encode_msg(TYPE_UDP_PACKET, &vec![b'x'; 66_060]);
+        let (ty, body) = take_msg_with_limit(&mut at_limit, LARGE_UDP_MAX_MSG_LENGTH)
+            .unwrap()
+            .expect("66,060 字节应放行");
+        assert_eq!(ty, TYPE_UDP_PACKET);
+        assert_eq!(body.len(), 66_060);
+        assert!(at_limit.is_empty());
+
+        let mut over = encode_msg(TYPE_UDP_PACKET, &vec![b'x'; 66_061]);
+        let err = take_msg_with_limit(&mut over, LARGE_UDP_MAX_MSG_LENGTH)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("66061") && err.contains("66060"), "{err}");
+
+        // 非 UDP 消息在 large 连接上同样按 66,060 收。
+        let mut big_ping = encode_msg(TYPE_PING, &vec![b' '; 20_000]);
+        assert!(take_msg_with_limit(&mut big_ping, LARGE_UDP_MAX_MSG_LENGTH)
+            .unwrap()
+            .is_some());
+
+        // 参数化不会绕过类型 / 负长度检查。
+        let mut bad = vec![0xff, 0, 0, 0, 0, 0, 0, 0, 0];
+        assert!(take_msg_with_limit(&mut bad, LARGE_UDP_MAX_MSG_LENGTH).is_err());
+        let mut neg = vec![TYPE_PING];
+        neg.extend_from_slice(&(-1i64).to_be_bytes());
+        assert!(take_msg_with_limit(&mut neg, LARGE_UDP_MAX_MSG_LENGTH).is_err());
     }
 
     // -----------------------------------------------------------------------

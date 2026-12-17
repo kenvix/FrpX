@@ -413,10 +413,13 @@ async fn handle_work_inner(
             client.wire_version()
         );
     }
-    // 工作连接继承控制连接协商出的 UDP 报文编码
-    conn.as_mut()
-        .expect("工作连接已被取走")
-        .set_udp_codec(client.udp_codec_is_binary());
+    // 工作连接继承控制连接协商出的 UDP 能力：二进制 codec 与 v1 `udp_large`
+    // 大报文上限（66,060）。官方 v1 客户端不回显 udp_large ⇒ 仍是 10,240。
+    {
+        let work_conn = conn.as_mut().expect("工作连接已被取走");
+        work_conn.set_udp_codec(client.udp_codec_is_binary());
+        work_conn.set_udp_large(client.caps().udp_large);
+    }
     let work = WorkItem::new(conn.take().expect("工作连接已被取走"));
     match client.submit_work(work) {
         Some(p) => {
@@ -648,9 +651,10 @@ pub(super) async fn handle_visitor(
     }
 
     // 6) 先回成功（官方 frps 也是先 PutConn 再回 ok，之后才去池里取工作连接）
-    // Visitor 的 visitor 连接继承其控制会话协商出的 UDP 报文编码（SUDP
-    // 二进制 codec 是 v2 握手协商 / v1 私有能力回显的结果）。
+    // Visitor 的 visitor 连接继承其控制会话协商出的 UDP 能力（SUDP 二进制
+    // codec 是 v2 握手协商 / v1 私有能力回显的结果；v1 `udp_large` 同理）。
     conn.set_udp_codec(session.udp_codec_is_binary());
+    conn.set_udp_large(session.caps().udp_large);
     conn.send_msg(&FrpMessage::NewVisitorConnResp(NewVisitorConnResp {
         proxy_name: proxy_name.clone(),
         error: String::new(),
@@ -662,6 +666,7 @@ pub(super) async fn handle_visitor(
     if msg.use_encryption || msg.use_compression {
         let wire = conn.version();
         let codec = conn.udp_codec_is_binary();
+        let udp_large = conn.udp_large_cap();
         let (stream, leftover) = conn.into_stream();
         let key = msg
             .use_encryption
@@ -673,6 +678,8 @@ pub(super) async fn handle_visitor(
         );
         conn = FrpConn::new(Box::pin(wrapped), wire);
         conn.set_udp_codec(codec);
+        // 重建 FrpConn 会丢上限状态，必须按重包前的值恢复。
+        conn.set_udp_large(udp_large);
     }
     // 这里**不再** inc —— `bridge` / `spawn_sudp_bridge`
     //   里的守卫会各自在配对成功那一刻 +1，并在离开作用域时 -1。
@@ -770,6 +777,22 @@ mod tests {
     };
 
     fn test_client(run_id: &str, user: &str, registry: &Registry) -> Arc<ClientState> {
+        test_client_with_caps(
+            run_id,
+            user,
+            registry,
+            nfrp_common::frp::msg::NfrpCaps::default(),
+            false,
+        )
+    }
+
+    fn test_client_with_caps(
+        run_id: &str,
+        user: &str,
+        registry: &Registry,
+        caps: nfrp_common::frp::msg::NfrpCaps,
+        udp_binary: bool,
+    ) -> Arc<ClientState> {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         std::mem::forget(rx);
         let (conn_limit, backlog, proxy_limit) = registry.limits().per_client();
@@ -780,8 +803,8 @@ mod tests {
             tx,
             Duration::from_secs(60),
             Duration::from_secs(10),
-            Default::default(),
-            false,
+            caps,
+            udp_binary,
             WireVersion::V1,
             conn_limit,
             backlog,
@@ -850,8 +873,38 @@ mod tests {
         registry: Arc<Registry>,
         provider: Arc<ClientState>,
     ) -> VisitorRun {
+        drive_visitor_with_caps(
+            proxy_type,
+            peer,
+            registry,
+            provider,
+            nfrp_common::frp::msg::NfrpCaps::default(),
+            false,
+            false,
+        )
+        .await
+    }
+
+    /// [`drive_visitor`] 的参数化版本：可指定 visitor 控制会话协商到的 UDP
+    /// 能力（`udp_binary` / `udp_large`）以及 visitor 连接是否加密。
+    #[allow(clippy::too_many_arguments)]
+    async fn drive_visitor_with_caps(
+        proxy_type: &str,
+        peer: SocketAddr,
+        registry: Arc<Registry>,
+        provider: Arc<ClientState>,
+        visitor_caps: nfrp_common::frp::msg::NfrpCaps,
+        visitor_udp_binary: bool,
+        use_encryption: bool,
+    ) -> VisitorRun {
         let visitor_run_id = "visitor-run";
-        let visitor = test_client(visitor_run_id, "bob", &registry);
+        let visitor = test_client_with_caps(
+            visitor_run_id,
+            "bob",
+            &registry,
+            visitor_caps.clone(),
+            visitor_udp_binary,
+        );
         let _ = registry.insert(visitor);
 
         let wire_name = format!("bob.{proxy_type}");
@@ -869,7 +922,10 @@ mod tests {
 
         // provider 侧预放一条空闲工作连接（handle_visitor 会从池里取走）。
         let (work_srv, work_peer) = tokio::io::duplex(256 * 1024);
-        let work_conn = FrpConn::new(Box::pin(work_srv), WireVersion::V1);
+        let mut work_conn = FrpConn::new(Box::pin(work_srv), WireVersion::V1);
+        // 模拟 `handle_work` 已把 provider 控制会话协商出的 UDP 能力落到工作连接上。
+        work_conn.set_udp_codec(provider.udp_codec_is_binary());
+        work_conn.set_udp_large(provider.caps().udp_large);
         assert!(
             provider.submit_work(WorkItem::new(work_conn)).is_none(),
             "没有用户排队时工作连接应进入空闲池"
@@ -887,6 +943,7 @@ mod tests {
             proxy_name: wire_name,
             sign_key: auth_key("visitor-secret", ts),
             timestamp: ts,
+            use_encryption,
             ..Default::default()
         };
 
@@ -912,6 +969,22 @@ mod tests {
                 assert_eq!(error, "", "visitor 鉴权/校验应成功")
             }
             other => panic!("期望 NewVisitorConnResp，收到 {}", other.name()),
+        }
+
+        // visitor 连接在 Resp 之后才包 ProxyStream（与真实客户端一致）：
+        // 测试侧同样要在读完明文 Resp 后包一层，才能与服务端解出的字节对齐。
+        if use_encryption {
+            let (stream, leftover) = visitor_conn.into_stream();
+            let key = nfrp_common::frp::v1::derive_key(b"visitor-secret");
+            let wrapped = nfrp_common::frp::proxy_stream::ProxyStream::new(
+                nfrp_common::frp::stream::PrefixedStream::new(leftover, stream),
+                Some(key),
+                false,
+            );
+            let mut wrapped_conn = FrpConn::new(Box::pin(wrapped), WireVersion::V1);
+            wrapped_conn.set_udp_codec(visitor_udp_binary);
+            wrapped_conn.set_udp_large(visitor_caps.udp_large);
+            visitor_conn = wrapped_conn;
         }
 
         // 2) provider 侧第一条消息必须是带真实来源地址的 StartWorkConn。
@@ -1236,5 +1309,172 @@ mod tests {
                 other => panic!("期望 StartWorkConn，收到 {}", other.name()),
             }
         }
+    }
+
+    /// Round 12：控制会话协商出的 v1 `udp_large` 必须落到服务端工作连接上，
+    /// 否则 65,507 B 的二进制 UDP 帧会被 10,240 的入站上限拒掉。
+    #[tokio::test]
+    async fn work_conn_inherits_v1_udp_large_cap() {
+        let registry = Arc::new(Registry::unlimited());
+        let caps = nfrp_common::frp::msg::NfrpCaps {
+            udp_binary: true,
+            udp_large: true,
+            ..Default::default()
+        };
+        let provider = test_client_with_caps("udp-large-run", "bob", &registry, caps, true);
+        assert!(registry.insert(provider.clone()).is_some(), "登记客户端");
+
+        let (server_io, peer_io) = tokio::io::duplex(256 * 1024);
+        let server_conn = FrpConn::new(Box::pin(server_io), WireVersion::V1);
+        handle_work(
+            server_conn,
+            NewWorkConn {
+                run_id: "udp-large-run".into(),
+                ..Default::default()
+            },
+            &registry.security(),
+            registry.clone(),
+            "127.0.0.1:40000".parse().unwrap(),
+            &ServerConfig::default(),
+        )
+        .await
+        .expect("工作连接应进入空闲池");
+
+        let mut work = provider.acquire_work_conn().await.expect("应取到工作连接");
+        assert!(work.conn.udp_is_binary(), "工作连接应继承 udp_binary");
+        assert!(work.conn.udp_large_cap(), "工作连接应继承 udp_large");
+        assert_eq!(
+            work.conn.v1_max_msg_len(),
+            nfrp_common::frp::v1::LARGE_UDP_MAX_MSG_LENGTH
+        );
+
+        // 对端发 65,507 B 的二进制 UDP 帧：服务端工作连接必须完整收到。
+        let mut peer = FrpConn::new(Box::pin(peer_io), WireVersion::V1);
+        peer.set_v1_udp_binary(true);
+        peer.set_udp_large(true);
+        let payload: Vec<u8> = (0..nfrp_common::frp::msg::MAX_UDP_PAYLOAD_SIZE)
+            .map(|i| (i % 251) as u8)
+            .collect();
+        let pkt = nfrp_common::frp::msg::UdpPacket::new(
+            &payload,
+            &"[2001:db8::1]:65535".parse().unwrap(),
+        );
+        peer.send_msg(&FrpMessage::UdpPacket(pkt.clone()))
+            .await
+            .unwrap();
+        let got = tokio::time::timeout(Duration::from_secs(5), work.conn.recv_msg())
+            .await
+            .expect("等待 65,507 B 工作帧超时")
+            .expect("读取 65,507 B 工作帧失败")
+            .expect("应收到 UdpPacket");
+        match got {
+            FrpMessage::UdpPacket(got) => assert_eq!(got, pkt),
+            other => panic!("期望 UdpPacket，收到 {}", other.name()),
+        }
+    }
+
+    /// Round 12：SUDP 的 visitor 连接与 provider 工作连接都要继承 v1
+    /// `udp_large`；65,507 B 的 UdpPacket 能经 `handle_visitor` +
+    /// `spawn_sudp_bridge` 完整中继（两端各 66,060 的消息上限）。
+    #[tokio::test]
+    async fn sudp_conns_inherit_v1_udp_large_and_relay_65507() {
+        let registry = Arc::new(Registry::unlimited());
+        let caps = nfrp_common::frp::msg::NfrpCaps {
+            udp_binary: true,
+            udp_large: true,
+            ..Default::default()
+        };
+        let provider =
+            test_client_with_caps("provider-large-run", "bob", &registry, caps.clone(), true);
+        let peer: SocketAddr = "198.51.100.7:45678".parse().unwrap();
+        let run =
+            drive_visitor_with_caps("sudp", peer, registry, provider, caps, true, false).await;
+
+        let mut visitor_conn = run.visitor_conn;
+        let mut provider_conn = run.provider_conn;
+        for c in [&mut visitor_conn, &mut provider_conn] {
+            c.set_v1_udp_binary(true);
+            c.set_udp_large(true);
+        }
+        let payload: Vec<u8> = (0..nfrp_common::frp::msg::MAX_UDP_PAYLOAD_SIZE)
+            .map(|i| (i % 251) as u8)
+            .collect();
+        let pkt =
+            nfrp_common::frp::msg::UdpPacket::new(&payload, &"203.0.113.9:40001".parse().unwrap());
+        visitor_conn
+            .send_msg(&FrpMessage::UdpPacket(pkt.clone()))
+            .await
+            .expect("visitor 侧发 65,507 B 不应报错");
+        let got = tokio::time::timeout(Duration::from_secs(10), provider_conn.recv_msg())
+            .await
+            .expect("等待 provider 收到 65,507 B 超时")
+            .expect("provider 读取 65,507 B 失败")
+            .expect("应收到 UdpPacket");
+        match got {
+            FrpMessage::UdpPacket(got) => {
+                assert_eq!(
+                    got.payload().len(),
+                    nfrp_common::frp::msg::MAX_UDP_PAYLOAD_SIZE
+                );
+                assert_eq!(got, pkt);
+            }
+            other => panic!("期望 UdpPacket，收到 {}", other.name()),
+        }
+        drop(visitor_conn);
+        drop(provider_conn);
+        run.task.await.unwrap().expect("handle_visitor 应成功返回");
+    }
+
+    /// Round 12：`handle_visitor` 在 `use_encryption` 时会用 `ProxyStream`
+    /// 重建 visitor `FrpConn`；重建后必须恢复 v1 `udp_large` 上限，否则
+    /// 65,507 B 帧会在解密后的 `take_msg` 被 10,240 拒掉、SUDP 中继中断。
+    #[tokio::test]
+    async fn sudp_visitor_v1_udp_large_survives_encryption_wrap() {
+        let registry = Arc::new(Registry::unlimited());
+        let caps = nfrp_common::frp::msg::NfrpCaps {
+            udp_binary: true,
+            udp_large: true,
+            ..Default::default()
+        };
+        let provider =
+            test_client_with_caps("provider-enc-large", "bob", &registry, caps.clone(), true);
+        let peer: SocketAddr = "198.51.100.8:45679".parse().unwrap();
+        let run = drive_visitor_with_caps("sudp", peer, registry, provider, caps, true, true).await;
+
+        // 测试侧：visitor 连接已在 drive_visitor_with_caps 里按服务端同样的
+        // ProxyStream 包装；provider 侧无加密（只是普通 UdpPacket 帧）。
+        let mut visitor_conn = run.visitor_conn;
+        let mut provider_conn = run.provider_conn;
+        for c in [&mut visitor_conn, &mut provider_conn] {
+            c.set_v1_udp_binary(true);
+            c.set_udp_large(true);
+        }
+        let payload: Vec<u8> = (0..nfrp_common::frp::msg::MAX_UDP_PAYLOAD_SIZE)
+            .map(|i| (i % 247) as u8)
+            .collect();
+        let pkt =
+            nfrp_common::frp::msg::UdpPacket::new(&payload, &"203.0.113.10:40002".parse().unwrap());
+        visitor_conn
+            .send_msg(&FrpMessage::UdpPacket(pkt.clone()))
+            .await
+            .expect("加密 visitor 连接发 65,507 B 不应报错");
+        let got = tokio::time::timeout(Duration::from_secs(10), provider_conn.recv_msg())
+            .await
+            .expect("等待 provider 收到加密转发的 65,507 B 超时")
+            .expect("provider 读取加密转发帧失败")
+            .expect("应收到 UdpPacket");
+        match got {
+            FrpMessage::UdpPacket(got) => {
+                assert_eq!(
+                    got.payload().len(),
+                    nfrp_common::frp::msg::MAX_UDP_PAYLOAD_SIZE
+                );
+                assert_eq!(got, pkt);
+            }
+            other => panic!("期望 UdpPacket，收到 {}", other.name()),
+        }
+        drop(visitor_conn);
+        drop(provider_conn);
+        run.task.await.unwrap().expect("handle_visitor 应成功返回");
     }
 }
