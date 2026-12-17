@@ -24,7 +24,7 @@ use nfrp_common::{
     },
     util,
 };
-use nfrp_server::{serve_on, Registry};
+use nfrp_server::{registry::PortProtocol, serve_on, Registry};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream, UdpSocket},
@@ -1709,7 +1709,7 @@ async fn group_members_share_one_port_and_round_robin() {
         resp_b.error
     );
     assert_eq!(
-        registry.backend_count(remote_port),
+        registry.backend_count(PortProtocol::Tcp, remote_port),
         2,
         "两个成员都该成为这个端口上的后端"
     );
@@ -1783,7 +1783,7 @@ async fn 跨租户不能用同组名寄生到别人的公网端口() {
         "受害者的组应当注册成功：{}",
         resp_bob.error
     );
-    assert_eq!(registry.backend_count(remote_port), 1);
+    assert_eq!(registry.backend_count(PortProtocol::Tcp, remote_port), 1);
 
     // 攻击者 alice：知道组名 `web-lb`，用**自己真实的身份**（不需要伪造 user）
     let (mut ctrl_alice, _run_alice) = login(port, TOKEN, "alice").await;
@@ -1805,7 +1805,7 @@ async fn 跨租户不能用同组名寄生到别人的公网端口() {
         resp_atk
     );
     assert_eq!(
-        registry.backend_count(remote_port),
+        registry.backend_count(PortProtocol::Tcp, remote_port),
         1,
         "被拒之后端口上不能多出后端（多一个就是流量被分走一份）"
     );
@@ -2164,6 +2164,14 @@ async fn login_with_raw_ts(port: u16, token: &str, ts: i64) -> Result<String, St
         .map_err(|e| e.to_string())?;
     let mut lc = FrpConn::new(Box::pin(stream), WireVersion::V2);
     lc.write_magic().await.map_err(|e| e.to_string())?;
+    // Round 8：v2 控制连接必须先走 ClientHello / ServerHello 协商，服务端才会
+    // 接受 Login（否则回 `missing v2 crypto negotiation`）。这里只为拿 LoginResp
+    // 做时间戳断言，不继续升级到 AEAD 帧流。
+    let hello = nfrp_common::frp::wire::new_client_hello("tcp", false, false);
+    let hello_payload = serde_json::to_vec(&hello).map_err(|e| e.to_string())?;
+    lc.write_frame(nfrp_common::frp::wire::FRAME_CLIENT_HELLO, &hello_payload)
+        .await
+        .map_err(|e| e.to_string())?;
     lc.send_msg(&FrpMessage::Login(nfrp_common::frp::msg::Login {
         version: "0.71.0".into(),
         hostname: "e2e".into(),
@@ -2177,6 +2185,22 @@ async fn login_with_raw_ts(port: u16, token: &str, ts: i64) -> Result<String, St
     }))
     .await
     .map_err(|e| e.to_string())?;
+
+    let (ft, sh_payload) = lc
+        .read_frame()
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "服务端在 ServerHello 之前断开".to_string())?;
+    if ft != nfrp_common::frp::wire::FRAME_SERVER_HELLO {
+        return Err(format!("期望 ServerHello 帧，实际帧类型 {ft}"));
+    }
+    let server_hello: nfrp_common::frp::wire::ServerHello =
+        serde_json::from_slice(&sh_payload).map_err(|e| e.to_string())?;
+    if !server_hello.error.is_empty() {
+        return Err(format!("ServerHello 返回错误: {}", server_hello.error));
+    }
+    nfrp_common::frp::wire::validate_server_hello(&hello, &server_hello)
+        .map_err(|e| e.to_string())?;
 
     match lc.recv_msg().await {
         Ok(Some(FrpMessage::LoginResp(r))) => {
@@ -2514,7 +2538,7 @@ async fn psf_全状态机枚举_不崩不挂不泄漏() {
             //    而端口是我们自己挑的、只被这一轮用过，所以计数归零就是"清理干净"。
             if let Some(pp) = probe_port {
                 assert_eq!(
-                    registry.backend_count(pp),
+                    registry.backend_count(PortProtocol::Tcp, pp),
                     0,
                     "[{ctx}] 断开后端口 {pp} 上仍残留后端（会话未清理）"
                 );

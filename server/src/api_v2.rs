@@ -389,7 +389,7 @@ fn status_response(registry: &Registry) -> Response {
             "clients_online": snap.clients_active,
             "proxies": proxy_count,
             "visitors": registry.visitors.list().len(),
-            "reserved_ports": registry.reserved_ports().len(),
+            "reserved_ports": registry.reserved_port_bindings().len(),
         },
         "limits": {
             "max_clients": limits.max_clients,
@@ -611,19 +611,24 @@ fn visitors_response(registry: &Registry, q: &Query) -> Result<Response, ApiErro
 
 fn ports_response(registry: &Registry) -> Response {
     let ports: Vec<serde_json::Value> = registry
-        .reserved_ports()
+        .reserved_port_bindings()
         .into_iter()
-        .map(|p| {
+        .map(|(proto, p)| {
             // 同 group 的几个代理会共享一个端口，`backends` 就是它们 ——
-            // 面板上"这个端口后面挂着谁"全靠它。
+            // 面板上"这个端口后面挂着谁"全靠它。TCP / UDP 端口空间独立，
+            // 同一个数字端口可能各有一条记录，因此必须带上 protocol。
             let backends: Vec<serde_json::Value> = registry
-                .backend_loads(p)
+                .backend_loads(proto, p)
                 .into_iter()
                 .map(
                     |(client_id, load)| serde_json::json!({ "client_id": client_id, "load": load }),
                 )
                 .collect();
-            serde_json::json!({ "port": p, "backends": backends })
+            serde_json::json!({
+                "port": p,
+                "protocol": proto.as_str(),
+                "backends": backends,
+            })
         })
         .collect();
     data_response(serde_json::Value::Array(ports))

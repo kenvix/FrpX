@@ -69,11 +69,16 @@ pub struct ClientInfo {
 
 pub struct Registry {
     clients: Mutex<HashMap<String, Arc<ClientState>>>,
-    /// TCP + UDP 共用一份端口占用表，避免同一个端口号被两种协议同时申领。
+    /// 公网端口占用表，以 `(protocol, port)` 为键。
+    ///
+    /// TCP 与 UDP 的端口空间彼此独立：同一个数字端口可以同时被一个 TCP
+    /// 代理和一个 UDP 代理占用（官方 frp 同样按协议分开管理）。因此**不能**
+    /// 只用 `u16` 做键，否则 `tcp --remote_port 7000` 与
+    /// `udp --remote_port 7000` 会互相误报"端口已被占用"。
     ///
     /// 值不是简单的"占用标记"，而是该端口背后的**一组客户端** ——
     /// 同 `group` 的多个代理可以共享一个端口，用户连接按轮询分摊到它们身上。
-    ports: Mutex<HashMap<u16, PortGroup>>,
+    ports: Mutex<HashMap<(PortProtocol, u16), PortGroup>>,
     /// HTTP / HTTPS 虚拟主机路由表（启动时若配置了 vhost 端口才挂上）。
     vhosts: Mutex<Option<Arc<VhostTable>>>,
     /// stcp / xtcp 的 visitor 接入表（始终可用，不需要额外端口配置）。
@@ -564,22 +569,24 @@ impl Registry {
     ) -> bool {
         match m.proxy_type.as_str() {
             "tcp" | "udp" => {
+                let proto = PortProtocol::for_proxy_type(&m.proxy_type);
                 let ports = self.ports.lock().unwrap_or_else(|e| e.into_inner());
                 if m.remote_port == 0 {
                     // 自动端口：没有单一目标端口可查，判据是「这个暂停会话是否
-                    // 占着允许范围内的候选端口」。`None` = 全端口（与
-                    // `pick_free_allowed_port` 的 1024..=65535 一致）。
+                    // 占着允许范围内、**同一协议**的候选端口」。`None` = 全端口
+                    // （与 `pick_free_allowed_port` 的 1024..=65535 一致）。
                     let in_allowed = |port: u16| match auto_ports {
                         None => port >= 1024,
                         Some(ranges) => ranges.iter().any(|r| r.start <= port && port <= r.end),
                     };
-                    return ports.iter().any(|(port, pg)| {
-                        in_allowed(*port)
+                    return ports.iter().any(|((p, port), pg)| {
+                        *p == proto
+                            && in_allowed(*port)
                             && pg.members.iter().any(|b| same_client(&b.client, client))
                     });
                 }
                 ports
-                    .get(&m.remote_port)
+                    .get(&(proto, m.remote_port))
                     .is_some_and(|pg| pg.members.iter().any(|b| same_client(&b.client, client)))
             }
             "http" | "https" | "tcpmux" => {
@@ -681,6 +688,7 @@ impl Registry {
     /// 返回值决定调用方要不要 bind 监听器 —— 见 [`PortClaim`]。
     pub fn reserve_port(
         &self,
+        proto: PortProtocol,
         port: u16,
         group: &str,
         group_key: &str,
@@ -688,7 +696,7 @@ impl Registry {
         client: Arc<ClientState>,
     ) -> Result<PortClaim, String> {
         let mut g = self.ports.lock().unwrap_or_else(|e| e.into_inner());
-        match g.entry(port) {
+        match g.entry((proto, port)) {
             Entry::Vacant(v) => {
                 v.insert(PortGroup::new(group, group_key, client, proxy_name));
                 Ok(PortClaim::Fresh)
@@ -754,6 +762,7 @@ impl Registry {
                 // 细节只进服务端日志（运维排查"为什么端口共享不上"需要它），
                 // 回给调用方的文案**不含任何组名 / 占用者信息**。
                 debug!(
+                    proto = proto.as_str(),
                     port,
                     requested_group = %group,
                     reason,
@@ -780,16 +789,17 @@ impl Registry {
     /// 永久监听端口，既没有回收者也无法被停止。
     ///
     /// 除了"端口组还在不在"，这里还校验组里确实有 `(client, proxy_name)`
-    /// 这个成员：只看 `ports.get_mut(port)` 会把监听器挂到别人刚建的新组上。
+    /// 这个成员：只看 `ports.get_mut(&(proto, port))` 会把监听器挂到别人刚建的新组上。
     pub fn attach_listener(
         &self,
+        proto: PortProtocol,
         port: u16,
         client: &Arc<ClientState>,
         proxy_name: &str,
         handle: tokio::task::AbortHandle,
     ) -> bool {
         let mut g = self.ports.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(pg) = g.get_mut(&port) else {
+        let Some(pg) = g.get_mut(&(proto, port)) else {
             return false;
         };
         let owns = pg
@@ -815,16 +825,17 @@ impl Registry {
     /// （`allowPorts` / RBAC 被整体绕过）。现在调用方用 `Option` 显式区分。
     pub fn pick_free_allowed_port(
         &self,
+        proto: PortProtocol,
         allow: Option<&[nfrp_common::config::PortRange]>,
         skip: &[u16],
     ) -> Option<u16> {
         let g = self.ports.lock().unwrap_or_else(|e| e.into_inner());
         let Some(allow) = allow else {
-            return (1024..=u16::MAX).find(|p| !g.contains_key(p) && !skip.contains(p));
+            return (1024..=u16::MAX).find(|p| !g.contains_key(&(proto, *p)) && !skip.contains(p));
         };
         for r in allow {
             for p in r.start..=r.end {
-                if !g.contains_key(&p) && !skip.contains(&p) {
+                if !g.contains_key(&(proto, p)) && !skip.contains(&p) {
                     return Some(p);
                 }
             }
@@ -836,16 +847,22 @@ impl Registry {
     ///
     /// `proxy_name` 是**配置里的原始名**（本地表用的那个），用于在组里精确定位
     /// 要摘掉的那一个成员 —— 同一客户端可能在这个端口上注册了多个组的成员。
-    pub fn release_port(&self, port: u16, client: &Arc<ClientState>, proxy_name: &str) {
+    pub fn release_port(
+        &self,
+        proto: PortProtocol,
+        port: u16,
+        client: &Arc<ClientState>,
+        proxy_name: &str,
+    ) {
         let mut g = self.ports.lock().unwrap_or_else(|e| e.into_inner());
         let mut empty = false;
-        if let Some(pg) = g.get_mut(&port) {
+        if let Some(pg) = g.get_mut(&(proto, port)) {
             pg.remove(client, proxy_name);
             empty = pg.is_empty();
         }
         // 最后一个后端走了，端口和它的监听器一起收回
         if empty {
-            if let Some(pg) = g.remove(&port) {
+            if let Some(pg) = g.remove(&(proto, port)) {
                 pg.abort_listener();
             }
         }
@@ -854,15 +871,15 @@ impl Registry {
     /// 客户端掉线时把它占的所有端口一次性收回（不用记住它注册过哪些端口）。
     pub fn release_ports_of(&self, client: &Arc<ClientState>) {
         let mut g = self.ports.lock().unwrap_or_else(|e| e.into_inner());
-        let mut dead: Vec<u16> = Vec::new();
-        for (port, pg) in g.iter_mut() {
+        let mut dead: Vec<(PortProtocol, u16)> = Vec::new();
+        for (key, pg) in g.iter_mut() {
             pg.remove_all_of(client);
             if pg.is_empty() {
-                dead.push(*port);
+                dead.push(*key);
             }
         }
-        for port in dead {
-            if let Some(pg) = g.remove(&port) {
+        for key in dead {
+            if let Some(pg) = g.remove(&key) {
                 pg.abort_listener();
             }
         }
@@ -876,10 +893,10 @@ impl Registry {
     ///
     /// 返回的 [`Backend`] 里带着一份 [`LoadGuard`]：`pick` 的调用方必须把它
     /// 存进 `PendingUser::load`，本次转发结束时才会自动减回去。
-    pub fn pick(&self, port: u16) -> Option<Backend> {
+    pub fn pick(&self, proto: PortProtocol, port: u16) -> Option<Backend> {
         let policy = self.lb_policy();
         let g = self.ports.lock().unwrap_or_else(|e| e.into_inner());
-        g.get(&port)?.pick(policy)
+        g.get(&(proto, port))?.pick(policy)
     }
 
     /// 当前负载均衡策略。
@@ -896,18 +913,18 @@ impl Registry {
     ///
     /// 与 [`Registry::pick`] 的差别就是这一步记账：监听器拿到后端之后
     /// 总归要建 PendingUser，不如在这里一次做完，免得漏。
-    pub fn pick_and_hold(&self, port: u16) -> Option<(Backend, LoadGuard)> {
-        let b = self.pick(port)?;
+    pub fn pick_and_hold(&self, proto: PortProtocol, port: u16) -> Option<(Backend, LoadGuard)> {
+        let b = self.pick(proto, port)?;
         let g = b.hold();
         Some((b, g))
     }
 
     /// 某个端口背后各后端的在途连接数（面板展示 + 调度自测用）。
-    pub fn backend_loads(&self, port: u16) -> Vec<(String, usize)> {
+    pub fn backend_loads(&self, proto: PortProtocol, port: u16) -> Vec<(String, usize)> {
         self.ports
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get(&port)
+            .get(&(proto, port))
             .map(|pg| {
                 pg.members
                     .iter()
@@ -918,11 +935,11 @@ impl Registry {
     }
 
     /// 某个端口背后有几个后端（面板展示用）。
-    pub fn backend_count(&self, port: u16) -> usize {
+    pub fn backend_count(&self, proto: PortProtocol, port: u16) -> usize {
         self.ports
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get(&port)
+            .get(&(proto, port))
             .map(|pg| pg.len())
             .unwrap_or(0)
     }
@@ -950,11 +967,16 @@ impl Registry {
     /// 生产路径永远走 [`Registry::pick`]；测试要"人为把某个后端的在途数压高"，
     /// 而 `pick` 只会挑最闲的那个，拿不到指定的成员，只能开这个口子。
     #[cfg(test)]
-    pub(crate) fn backend_of(&self, port: u16, run_id: &str) -> Option<Backend> {
+    pub(crate) fn backend_of(
+        &self,
+        proto: PortProtocol,
+        port: u16,
+        run_id: &str,
+    ) -> Option<Backend> {
         self.ports
             .lock()
             .unwrap()
-            .get(&port)?
+            .get(&(proto, port))?
             .members
             .iter()
             .find(|b| b.client.run_id() == run_id)
@@ -964,6 +986,23 @@ impl Registry {
     /// 当前占用的公网端口列表（dashboard 展示用）。
     pub fn reserved_ports(&self) -> Vec<u16> {
         let mut v: Vec<u16> = self
+            .ports
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .keys()
+            .map(|(_, port)| *port)
+            .collect();
+        v.sort_unstable();
+        v.dedup();
+        v
+    }
+
+    /// 当前占用的 `(protocol, port)` 列表（面板 / API 展示用）。
+    ///
+    /// 与 [`Self::reserved_ports`] 的区别：同一个数字端口被 TCP 和 UDP
+    /// 各占一次时会出现两条。
+    pub fn reserved_port_bindings(&self) -> Vec<(PortProtocol, u16)> {
+        let mut v: Vec<(PortProtocol, u16)> = self
             .ports
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1060,6 +1099,42 @@ pub enum PortClaim {
     /// 再 bind 一次必然返回 `Address already in use`，于是组里永远只有
     /// 第一个成员能成为后端 —— 那正是"配了 group 却完全不负载均衡"的根因。
     Joined,
+}
+
+/// 公网端口所属的数据面协议。
+///
+/// TCP 与 UDP 的端口空间彼此独立，`reserve_port` / `attach_listener` /
+/// `pick` / `release_port` / `pick_free_allowed_port` 以及续传冲突回收
+/// 都必须带着它一起查表。缺省/未知的代理类型按 TCP 处理，与历史上只有
+/// TCP 占端口表时的行为一致。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum PortProtocol {
+    Tcp,
+    Udp,
+}
+
+impl PortProtocol {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Tcp => "tcp",
+            Self::Udp => "udp",
+        }
+    }
+
+    /// 从代理类型映射；只有 `udp` 走 UDP 端口空间，其余按 TCP。
+    pub fn for_proxy_type(proxy_type: &str) -> Self {
+        if proxy_type.eq_ignore_ascii_case("udp") {
+            Self::Udp
+        } else {
+            Self::Tcp
+        }
+    }
+}
+
+impl std::fmt::Display for PortProtocol {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
 }
 
 /// 一个公网端口背后的后端集合。
@@ -1606,23 +1681,153 @@ mod tests {
         let a = client("a");
         let b = client("b");
         assert_eq!(
-            r.reserve_port(6000, "", "", "a", a.clone()).unwrap(),
+            r.reserve_port(PortProtocol::Tcp, 6000, "", "", "a", a.clone())
+                .unwrap(),
             PortClaim::Fresh,
             "端口没人占时必须告诉调用方去 bind"
         );
         assert!(
-            r.reserve_port(6000, "", "", "b", b.clone()).is_err(),
+            r.reserve_port(PortProtocol::Tcp, 6000, "", "", "b", b.clone())
+                .is_err(),
             "同一个端口不能被两个代理同时占"
         );
-        assert!(r.reserve_port(6001, "", "", "a", a.clone()).is_ok());
+        assert!(r
+            .reserve_port(PortProtocol::Tcp, 6001, "", "", "a", a.clone())
+            .is_ok());
         assert_eq!(r.reserved_ports(), vec![6000, 6001]);
-        r.release_port(6000, &a, "a");
+        r.release_port(PortProtocol::Tcp, 6000, &a, "a");
         assert!(
-            r.reserve_port(6000, "", "", "b", b.clone()).is_ok(),
+            r.reserve_port(PortProtocol::Tcp, 6000, "", "", "b", b.clone())
+                .is_ok(),
             "release 之后应可再次申领"
         );
         // release 一个没占过的端口不应 panic
-        r.release_port(65535, &a, "a");
+        r.release_port(PortProtocol::Tcp, 65535, &a, "a");
+    }
+
+    /// Round 8：TCP 与 UDP 的端口空间彼此独立。同一个数字端口被两个协议
+    /// 同时占用时，reserve / pick / release / 自动分配必须各管各的。
+    #[test]
+    fn tcp_and_udp_ports_are_independent_namespaces() {
+        let r = Registry::unlimited();
+        let tcp = client("tcp-a");
+        let udp = client("udp-b");
+        let p = 60511;
+
+        assert_eq!(
+            r.reserve_port(PortProtocol::Tcp, p, "", "", "tcp-a", tcp.clone())
+                .unwrap(),
+            PortClaim::Fresh
+        );
+        // 同协议仍然冲突。
+        assert!(r
+            .reserve_port(PortProtocol::Tcp, p, "", "", "tcp-a2", tcp.clone())
+            .is_err());
+        // 另一协议的同号端口必须可以独立占用。
+        assert_eq!(
+            r.reserve_port(PortProtocol::Udp, p, "", "", "udp-b", udp.clone())
+                .unwrap(),
+            PortClaim::Fresh
+        );
+        assert!(r
+            .reserve_port(PortProtocol::Udp, p, "", "", "udp-b2", udp.clone())
+            .is_err());
+
+        assert_eq!(r.backend_count(PortProtocol::Tcp, p), 1);
+        assert_eq!(r.backend_count(PortProtocol::Udp, p), 1);
+        assert_eq!(r.backend_loads(PortProtocol::Tcp, p)[0].0, "tcp-a");
+        assert_eq!(r.backend_loads(PortProtocol::Udp, p)[0].0, "udp-b");
+        assert_eq!(
+            r.pick(PortProtocol::Tcp, p).unwrap().client.run_id(),
+            "tcp-a"
+        );
+        assert_eq!(
+            r.pick(PortProtocol::Udp, p).unwrap().client.run_id(),
+            "udp-b"
+        );
+
+        let ranges = vec![nfrp_common::config::PortRange { start: p, end: p }];
+        assert_eq!(
+            r.pick_free_allowed_port(PortProtocol::Tcp, Some(&ranges), &[]),
+            None
+        );
+        assert_eq!(
+            r.pick_free_allowed_port(PortProtocol::Udp, Some(&ranges), &[]),
+            None
+        );
+
+        // 只释放 TCP：UDP 后端 / 监听器占位仍在。
+        r.release_port(PortProtocol::Tcp, p, &tcp, "tcp-a");
+        assert!(r.pick(PortProtocol::Tcp, p).is_none());
+        assert_eq!(r.backend_count(PortProtocol::Udp, p), 1);
+        assert_eq!(r.reserved_ports(), vec![p], "同号端口只能展示一次");
+        assert_eq!(
+            r.reserved_port_bindings(),
+            vec![(PortProtocol::Udp, p)],
+            "绑定列表按协议区分"
+        );
+        assert_eq!(
+            r.pick_free_allowed_port(PortProtocol::Tcp, Some(&ranges), &[]),
+            Some(p),
+            "TCP 已经空闲，即使 UDP 仍占着同号端口也可自动分配"
+        );
+        assert_eq!(
+            r.pick_free_allowed_port(PortProtocol::Udp, Some(&ranges), &[]),
+            None
+        );
+
+        // release_ports_of 收回该客户端在两个协议里的全部占位。
+        let udp2 = client("udp-c");
+        let p2 = 60512;
+        r.reserve_port(PortProtocol::Udp, p2, "", "", "udp-c", udp2.clone())
+            .unwrap();
+        r.release_ports_of(&udp);
+        assert!(r.pick(PortProtocol::Udp, p).is_none());
+        assert!(r.reserved_ports().contains(&p2), "别的客户端不受影响");
+        r.release_ports_of(&udp2);
+        assert!(!r.reserved_ports().contains(&p2));
+    }
+
+    /// Round 8：同号 TCP / UDP 端口各自的监听器只能由自己的协议 attach /
+    /// release；释放一边不能把另一边的监听任务 abort 掉。
+    #[tokio::test]
+    async fn tcp_and_udp_listeners_attach_and_release_independently() {
+        let r = Registry::unlimited();
+        let tcp = client("tcp-a");
+        let udp = client("udp-b");
+        let p = 60521;
+        assert_eq!(
+            r.reserve_port(PortProtocol::Tcp, p, "", "", "tcp-a", tcp.clone())
+                .unwrap(),
+            PortClaim::Fresh
+        );
+        assert_eq!(
+            r.reserve_port(PortProtocol::Udp, p, "", "", "udp-b", udp.clone())
+                .unwrap(),
+            PortClaim::Fresh
+        );
+
+        let tcp_task = tokio::spawn(std::future::pending::<()>());
+        let udp_task = tokio::spawn(std::future::pending::<()>());
+        // 用错协议不能把 handle 挂到另一条记录上。
+        assert!(!r.attach_listener(PortProtocol::Udp, p, &tcp, "tcp-a", tcp_task.abort_handle()));
+        assert!(!r.attach_listener(PortProtocol::Tcp, p, &udp, "udp-b", udp_task.abort_handle()));
+        assert!(r.attach_listener(PortProtocol::Tcp, p, &tcp, "tcp-a", tcp_task.abort_handle()));
+        assert!(r.attach_listener(PortProtocol::Udp, p, &udp, "udp-b", udp_task.abort_handle()));
+
+        r.release_port(PortProtocol::Tcp, p, &tcp, "tcp-a");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(tcp_task.is_finished(), "释放 TCP 必须 abort TCP 监听器");
+        assert!(
+            !udp_task.is_finished(),
+            "释放 TCP 不能把同号 UDP 监听器一起 abort"
+        );
+        assert!(r.pick(PortProtocol::Udp, p).is_some());
+
+        r.release_port(PortProtocol::Udp, p, &udp, "udp-b");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(udp_task.is_finished(), "释放 UDP 必须 abort UDP 监听器");
+        assert!(r.reserved_ports().is_empty());
     }
 
     /// 同一个客户端注册的**多个 group 成员**必须都留在组里。
@@ -1635,26 +1840,41 @@ mod tests {
         let r = Registry::unlimited();
         let one = client("same-session");
         assert_eq!(
-            r.reserve_port(6000, "web", "", "a", one.clone()).unwrap(),
+            r.reserve_port(PortProtocol::Tcp, 6000, "web", "", "a", one.clone())
+                .unwrap(),
             PortClaim::Fresh
         );
         assert_eq!(
-            r.reserve_port(6000, "web", "", "b", one.clone()).unwrap(),
+            r.reserve_port(PortProtocol::Tcp, 6000, "web", "", "b", one.clone())
+                .unwrap(),
             PortClaim::Joined
         );
-        assert_eq!(r.backend_count(6000), 2, "同一客户端的两个成员都要在组里");
+        assert_eq!(
+            r.backend_count(PortProtocol::Tcp, 6000),
+            2,
+            "同一客户端的两个成员都要在组里"
+        );
 
         // 摘掉其中一个，另一个必须留着（端口不能跟着收回）
-        r.release_port(6000, &one, "a");
-        assert_eq!(r.backend_count(6000), 1, "只摘掉指名的那一个成员");
+        r.release_port(PortProtocol::Tcp, 6000, &one, "a");
+        assert_eq!(
+            r.backend_count(PortProtocol::Tcp, 6000),
+            1,
+            "只摘掉指名的那一个成员"
+        );
 
         // 重复注册同一个代理名才应该去重
-        r.reserve_port(6000, "web", "", "b", one.clone()).unwrap();
-        assert_eq!(r.backend_count(6000), 1, "同名代理重复注册不该撑大成员表");
+        r.reserve_port(PortProtocol::Tcp, 6000, "web", "", "b", one.clone())
+            .unwrap();
+        assert_eq!(
+            r.backend_count(PortProtocol::Tcp, 6000),
+            1,
+            "同名代理重复注册不该撑大成员表"
+        );
 
         // 整个客户端掉线才清空
         r.release_ports_of(&one);
-        assert_eq!(r.backend_count(6000), 0);
+        assert_eq!(r.backend_count(PortProtocol::Tcp, 6000), 0);
     }
 
     /// group 的全部意义：同名组的多个代理共享一个端口，实现负载均衡。
@@ -1663,25 +1883,43 @@ mod tests {
         let r = Registry::unlimited();
         // 第一个成员负责 bind
         assert_eq!(
-            r.reserve_port(6000, "web", "", "alice.web-a", client("a"))
-                .unwrap(),
+            r.reserve_port(
+                PortProtocol::Tcp,
+                6000,
+                "web",
+                "",
+                "alice.web-a",
+                client("a")
+            )
+            .unwrap(),
             PortClaim::Fresh,
             "组里第一个成员要负责创建监听器"
         );
         // 后续成员**必须**拿到 Joined —— 否则它们会再去 bind 同一端口，
         // 得到 `Address already in use`，组里就永远只剩一个后端。
         assert_eq!(
-            r.reserve_port(6000, "web", "", "bob.web-b", client("b"))
+            r.reserve_port(PortProtocol::Tcp, 6000, "web", "", "bob.web-b", client("b"))
                 .unwrap(),
             PortClaim::Joined,
             "同组后续成员不该重复 bind 端口"
         );
         assert_eq!(
-            r.reserve_port(6000, "web", "", "carol.web-c", client("c"))
-                .unwrap(),
+            r.reserve_port(
+                PortProtocol::Tcp,
+                6000,
+                "web",
+                "",
+                "carol.web-c",
+                client("c")
+            )
+            .unwrap(),
             PortClaim::Joined
         );
-        assert_eq!(r.backend_count(6000), 3, "三个后端都挂在同一个端口上");
+        assert_eq!(
+            r.backend_count(PortProtocol::Tcp, 6000),
+            3,
+            "三个后端都挂在同一个端口上"
+        );
     }
 
     /// 回归测试（H5）：组名相同但 `group_key` 不同**必须被拒绝**。
@@ -1695,40 +1933,68 @@ mod tests {
         let r = Registry::unlimited();
         // 受害者建组，密钥是 "s3cret"
         assert_eq!(
-            r.reserve_port(6001, "web", "s3cret", "alice.web-a", client("a"))
-                .unwrap(),
+            r.reserve_port(
+                PortProtocol::Tcp,
+                6001,
+                "web",
+                "s3cret",
+                "alice.web-a",
+                client("a")
+            )
+            .unwrap(),
             PortClaim::Fresh
         );
 
         // 攻击者知道组名 "web" 与端口 6001，但不知道密钥 —— 必须被拒。
         let err = r
-            .reserve_port(6001, "web", "guess", "mallory.web-x", client("m"))
+            .reserve_port(
+                PortProtocol::Tcp,
+                6001,
+                "web",
+                "guess",
+                "mallory.web-x",
+                client("m"),
+            )
             .expect_err("组名对但 group_key 不对，绝不能加入");
         assert!(
             err.contains("group_key"),
             "错误信息应点明是 group_key 校验失败，实际：{err}"
         );
         assert_eq!(
-            r.backend_count(6001),
+            r.backend_count(PortProtocol::Tcp, 6001),
             1,
             "被拒绝的攻击者不得进入成员表（否则就会分走流量）"
         );
 
         // 连"密钥为空"也不能蹭进有密钥的组。
         assert!(
-            r.reserve_port(6001, "web", "", "mallory.web-y", client("m"))
-                .is_err(),
+            r.reserve_port(
+                PortProtocol::Tcp,
+                6001,
+                "web",
+                "",
+                "mallory.web-y",
+                client("m")
+            )
+            .is_err(),
             "空密钥不能加入已设密钥的组"
         );
 
         // 密钥正确才放行。
         assert_eq!(
-            r.reserve_port(6001, "web", "s3cret", "bob.web-b", client("b"))
-                .unwrap(),
+            r.reserve_port(
+                PortProtocol::Tcp,
+                6001,
+                "web",
+                "s3cret",
+                "bob.web-b",
+                client("b")
+            )
+            .unwrap(),
             PortClaim::Joined,
             "密钥正确应当正常加入"
         );
-        assert_eq!(r.backend_count(6001), 2);
+        assert_eq!(r.backend_count(PortProtocol::Tcp, 6001), 2);
     }
 
     /// 组密钥可用（双方都留空）时，行为与老版本一致 —— 不能因为加了校验
@@ -1750,15 +2016,17 @@ mod tests {
     fn same_group_with_both_keys_empty_still_joins() {
         let r = Registry::unlimited();
         assert_eq!(
-            r.reserve_port(6002, "web", "", "a", client("a")).unwrap(),
+            r.reserve_port(PortProtocol::Tcp, 6002, "web", "", "a", client("a"))
+                .unwrap(),
             PortClaim::Fresh
         );
         assert_eq!(
-            r.reserve_port(6002, "web", "", "b", client("b")).unwrap(),
+            r.reserve_port(PortProtocol::Tcp, 6002, "web", "", "b", client("b"))
+                .unwrap(),
             PortClaim::Joined,
             "双方都未配 group_key 时应照常成组（不能破坏既有部署）"
         );
-        assert_eq!(r.backend_count(6002), 2);
+        assert_eq!(r.backend_count(PortProtocol::Tcp, 6002), 2);
     }
 
     /// **跨租户不得靠组名寄生**。
@@ -1784,6 +2052,7 @@ mod tests {
         // 受害者 bob 起了一个负载均衡组（**不配 group_key**，官方常见写法）
         assert_eq!(
             r.reserve_port(
+                PortProtocol::Tcp,
                 6500,
                 "web-lb",
                 "",
@@ -1797,6 +2066,7 @@ mod tests {
         // ① 攻击者用**自己的真实身份** + 猜到的组名 ⇒ 必须被拒
         let e = r
             .reserve_port(
+                PortProtocol::Tcp,
                 6500,
                 "web-lb",
                 "",
@@ -1809,12 +2079,17 @@ mod tests {
             !e.contains("web-lb") && !e.contains("bob"),
             "错误文案不得泄露组名或占用者：{e}"
         );
-        assert_eq!(r.backend_count(6500), 1, "被拒后不能多出后端");
+        assert_eq!(
+            r.backend_count(PortProtocol::Tcp, 6500),
+            1,
+            "被拒后不能多出后端"
+        );
 
         // ② 就算攻击者**知道 group_key**，跨租户一样拒 ——
         //    租户边界先于密钥，否则"密钥泄露 = 可寄生"
         assert!(
             r.reserve_port(
+                PortProtocol::Tcp,
                 6500,
                 "web-lb",
                 "",
@@ -1828,6 +2103,7 @@ mod tests {
         // ③ 对照：**同租户**的第二个后端照常加入（合法的负载均衡拓扑）
         assert_eq!(
             r.reserve_port(
+                PortProtocol::Tcp,
                 6500,
                 "web-lb",
                 "",
@@ -1838,7 +2114,7 @@ mod tests {
             PortClaim::Joined,
             "同租户的多个后端必须照常成组（否则就把负载均衡打死了）"
         );
-        assert_eq!(r.backend_count(6500), 2);
+        assert_eq!(r.backend_count(PortProtocol::Tcp, 6500), 2);
     }
 
     /// 同一租户的多个 frpc **重连之后**仍要能加入 —— 用 `run_id` 判会打成不通。
@@ -1849,14 +2125,28 @@ mod tests {
     fn 同租户重连后仍能加入负载均衡组() {
         let r = Registry::unlimited();
         assert_eq!(
-            r.reserve_port(6600, "lb", "k", "bob.a", client_with_user("bob", "run-1"))
-                .unwrap(),
+            r.reserve_port(
+                PortProtocol::Tcp,
+                6600,
+                "lb",
+                "k",
+                "bob.a",
+                client_with_user("bob", "run-1")
+            )
+            .unwrap(),
             PortClaim::Fresh
         );
         // 重连：run_id 变了、user 没变 ⇒ 必须仍能加入
         assert_eq!(
-            r.reserve_port(6600, "lb", "k", "bob.b", client_with_user("bob", "run-2"))
-                .unwrap(),
+            r.reserve_port(
+                PortProtocol::Tcp,
+                6600,
+                "lb",
+                "k",
+                "bob.b",
+                client_with_user("bob", "run-2")
+            )
+            .unwrap(),
             PortClaim::Joined,
             "同一租户重连后 run_id 会变，不能因此拒绝它加入自己的组"
         );
@@ -1865,9 +2155,11 @@ mod tests {
     #[test]
     fn different_groups_still_conflict() {
         let r = Registry::unlimited();
-        assert!(r.reserve_port(6000, "web", "", "a", client("a")).is_ok());
+        assert!(r
+            .reserve_port(PortProtocol::Tcp, 6000, "web", "", "a", client("a"))
+            .is_ok());
         let e = r
-            .reserve_port(6000, "api", "", "b", client("b"))
+            .reserve_port(PortProtocol::Tcp, 6000, "api", "", "b", client("b"))
             .expect_err("不同组不能抢同一个端口");
 
         // **错误文案不得泄露任何组名**。
@@ -1886,8 +2178,12 @@ mod tests {
 
         // 独占端口同样不能被组抢走
         let r2 = Registry::unlimited();
-        assert!(r2.reserve_port(7000, "", "", "a", client("a")).is_ok());
-        assert!(r2.reserve_port(7000, "web", "", "b", client("b")).is_err());
+        assert!(r2
+            .reserve_port(PortProtocol::Tcp, 7000, "", "", "a", client("a"))
+            .is_ok());
+        assert!(r2
+            .reserve_port(PortProtocol::Tcp, 7000, "web", "", "b", client("b"))
+            .is_err());
     }
 
     /// 空闲时轮询：连续取 N 次必须把 N 个后端都轮到一遍。
@@ -1899,18 +2195,25 @@ mod tests {
     fn pick_round_robins_over_group_members() {
         let r = Registry::unlimited();
         for n in ["a", "b", "c"] {
-            assert!(r.reserve_port(6000, "web", "", n, client(n)).is_ok());
+            assert!(r
+                .reserve_port(PortProtocol::Tcp, 6000, "web", "", n, client(n))
+                .is_ok());
         }
         // 一轮 3 次，每个后端各一次
         let mut seen = std::collections::HashSet::new();
         for _ in 0..3 {
-            seen.insert(r.pick(6000).expect("应有后端").client.run_id());
+            seen.insert(
+                r.pick(PortProtocol::Tcp, 6000)
+                    .expect("应有后端")
+                    .client
+                    .run_id(),
+            );
         }
         assert_eq!(seen.len(), 3, "三轮必须轮到三个不同的后端：{seen:?}");
 
         // 再走一轮，同样要覆盖全部后端
         let second: Vec<String> = (0..3)
-            .map(|_| r.pick(6000).unwrap().client.run_id())
+            .map(|_| r.pick(PortProtocol::Tcp, 6000).unwrap().client.run_id())
             .collect();
         assert_eq!(
             second
@@ -1920,7 +2223,10 @@ mod tests {
             3,
             "第二轮同样要覆盖全部后端：{second:?}"
         );
-        assert!(r.pick(9999).is_none(), "没占过的端口不该有后端");
+        assert!(
+            r.pick(PortProtocol::Tcp, 9999).is_none(),
+            "没占过的端口不该有后端"
+        );
     }
 
     /// 负载不均时必须往空闲的后端倾斜 —— 这是最小连接数调度的全部意义。
@@ -1935,22 +2241,29 @@ mod tests {
         let r = Registry::unlimited();
         r.set_lb_policy(LbPolicy::LeastConn);
         for n in ["a", "b"] {
-            assert!(r.reserve_port(6100, "web", "", n, client(n)).is_ok());
+            assert!(r
+                .reserve_port(PortProtocol::Tcp, 6100, "web", "", n, client(n))
+                .is_ok());
         }
         // 直接给 a 挂 5 条在途连接（令牌**留着**不 drop，计数才一直在）
-        let a = r.backend_of(6100, "a").expect("组里应当有 a");
+        let a = r
+            .backend_of(PortProtocol::Tcp, 6100, "a")
+            .expect("组里应当有 a");
         let held: Vec<_> = (0..5).map(|_| a.hold()).collect();
         assert_eq!(a.inflight(), 5, "a 的在途数必须是 5");
 
         // 之后的每一次挑选都应当落在 b 上
         for _ in 0..6 {
-            let b = r.pick(6100).expect("应有后端");
+            let b = r.pick(PortProtocol::Tcp, 6100).expect("应有后端");
             assert_eq!(b.client.run_id(), "b", "a 压着 5 条，新流量必须全给 b");
             drop(b.hold()); // 立刻还回去，b 的计数始终是 0
         }
         drop(held);
         assert_eq!(
-            r.backend_loads(6100).iter().map(|(_, v)| *v).sum::<usize>(),
+            r.backend_loads(PortProtocol::Tcp, 6100)
+                .iter()
+                .map(|(_, v)| *v)
+                .sum::<usize>(),
             0,
             "令牌全部 drop 之后计数必须归零，否则调度器会永久歧视这个后端"
         );
@@ -1974,15 +2287,19 @@ mod tests {
         );
 
         for n in ["a", "b"] {
-            assert!(r.reserve_port(6200, "web", "", n, client(n)).is_ok());
+            assert!(r
+                .reserve_port(PortProtocol::Tcp, 6200, "web", "", n, client(n))
+                .is_ok());
         }
         // 给 a 压 5 条在途 —— 轮询策略下这**不应该**影响分配
-        let a = r.backend_of(6200, "a").expect("组里应当有 a");
+        let a = r
+            .backend_of(PortProtocol::Tcp, 6200, "a")
+            .expect("组里应当有 a");
         let held: Vec<_> = (0..5).map(|_| a.hold()).collect();
 
         let mut counts = std::collections::HashMap::new();
         for _ in 0..10 {
-            let b = r.pick(6200).expect("应有后端");
+            let b = r.pick(PortProtocol::Tcp, 6200).expect("应有后端");
             *counts.entry(b.client.run_id()).or_insert(0) += 1;
             drop(b.hold());
         }
@@ -2022,17 +2339,23 @@ mod tests {
     #[test]
     fn load_guard_returns_the_count_on_drop() {
         let r = Registry::unlimited();
-        assert!(r.reserve_port(6200, "web", "", "a", client("a")).is_ok());
-        let (b, g) = r.pick_and_hold(6200).expect("应有后端");
+        assert!(r
+            .reserve_port(PortProtocol::Tcp, 6200, "web", "", "a", client("a"))
+            .is_ok());
+        let (b, g) = r.pick_and_hold(PortProtocol::Tcp, 6200).expect("应有后端");
         assert_eq!(b.inflight(), 1, "hold 之后立刻是 1");
         drop(g);
-        assert_eq!(r.backend_loads(6200)[0].1, 0, "drop 之后必须归零");
+        assert_eq!(
+            r.backend_loads(PortProtocol::Tcp, 6200)[0].1,
+            0,
+            "drop 之后必须归零"
+        );
 
         // 多减一次不该把计数打到 usize::MAX（异常路径上可能发生）
-        let (b2, g2) = r.pick_and_hold(6200).expect("应有后端");
+        let (b2, g2) = r.pick_and_hold(PortProtocol::Tcp, 6200).expect("应有后端");
         drop(g2);
         drop(b2);
-        assert_eq!(r.backend_loads(6200)[0].1, 0);
+        assert_eq!(r.backend_loads(PortProtocol::Tcp, 6200)[0].1, 0);
     }
 
     /// 平局时不能永远挑同一个 —— 要给每个成员机会。
@@ -2040,12 +2363,14 @@ mod tests {
     fn ties_are_broken_round_robin() {
         let r = Registry::unlimited();
         for n in ["a", "b", "c"] {
-            assert!(r.reserve_port(6300, "web", "", n, client(n)).is_ok());
+            assert!(r
+                .reserve_port(PortProtocol::Tcp, 6300, "web", "", n, client(n))
+                .is_ok());
         }
         // 每次取完立刻还回去，三个后端的计数始终都是 0（永远平局）
         let mut seen = std::collections::HashSet::new();
         for _ in 0..6 {
-            let (b, g) = r.pick_and_hold(6300).expect("应有后端");
+            let (b, g) = r.pick_and_hold(PortProtocol::Tcp, 6300).expect("应有后端");
             seen.insert(b.client.run_id());
             drop(g);
         }
@@ -2061,10 +2386,17 @@ mod tests {
     fn picked_backend_carries_its_own_proxy_name() {
         let r = Registry::unlimited();
         assert!(r
-            .reserve_port(6000, "web", "", "alice.web-a", client("a"))
+            .reserve_port(
+                PortProtocol::Tcp,
+                6000,
+                "web",
+                "",
+                "alice.web-a",
+                client("a")
+            )
             .is_ok());
         assert!(r
-            .reserve_port(6000, "web", "", "bob.web-b", client("b"))
+            .reserve_port(PortProtocol::Tcp, 6000, "web", "", "bob.web-b", client("b"))
             .is_ok());
 
         // 每个 run_id 对应哪条代理名，是我们注册时指定的，一一对上才算对
@@ -2075,7 +2407,7 @@ mod tests {
         };
         let mut seen = std::collections::HashSet::new();
         for _ in 0..2 {
-            let b = r.pick(6000).expect("应有后端");
+            let b = r.pick(PortProtocol::Tcp, 6000).expect("应有后端");
             assert_eq!(
                 b.proxy_name,
                 expect(&b.client.run_id()),
@@ -2091,27 +2423,35 @@ mod tests {
         let r = Registry::unlimited();
         let a = client("a");
         let b = client("b");
-        assert!(r.reserve_port(6000, "web", "", "a", a.clone()).is_ok());
-        assert!(r.reserve_port(6000, "web", "", "b", b.clone()).is_ok());
+        assert!(r
+            .reserve_port(PortProtocol::Tcp, 6000, "web", "", "a", a.clone())
+            .is_ok());
+        assert!(r
+            .reserve_port(PortProtocol::Tcp, 6000, "web", "", "b", b.clone())
+            .is_ok());
         // 第一个成员（也就是创建监听器的那个）先挂着监听器
         let (_tx, rx) = tokio::sync::oneshot::channel::<()>();
         let h = tokio::spawn(async move {
             let _ = rx.await;
         });
         assert!(
-            r.attach_listener(6000, &a, "a", h.abort_handle()),
+            r.attach_listener(PortProtocol::Tcp, 6000, &a, "a", h.abort_handle()),
             "端口组里还有该成员，监听器必须能被托管"
         );
 
-        r.release_port(6000, &a, "a");
-        assert_eq!(r.backend_count(6000), 1, "只摘掉一个，端口还得继续服务");
+        r.release_port(PortProtocol::Tcp, 6000, &a, "a");
+        assert_eq!(
+            r.backend_count(PortProtocol::Tcp, 6000),
+            1,
+            "只摘掉一个，端口还得继续服务"
+        );
         assert!(r.reserved_ports().contains(&6000));
         assert!(
             !h.is_finished(),
             "组里还有成员在服务，创建者掉线不能把监听器一起带走"
         );
 
-        r.release_port(6000, &b, "b");
+        r.release_port(PortProtocol::Tcp, 6000, &b, "b");
         assert!(
             !r.reserved_ports().contains(&6000),
             "最后一个后端走了，端口必须释放"
@@ -2141,23 +2481,27 @@ mod tests {
         let a = client("a");
         let b = client("b");
         let h = tokio::spawn(async { std::future::pending::<()>().await });
-        assert!(r.reserve_port(6100, "", "", "a", a.clone()).is_ok());
+        assert!(r
+            .reserve_port(PortProtocol::Tcp, 6100, "", "", "a", a.clone())
+            .is_ok());
         // 端口组被 cleanup 收走（模拟 bind 期间客户端被踢 / 被替换）
         r.release_ports_of(&a);
         assert!(
-            !r.attach_listener(6100, &a, "a", h.abort_handle()),
+            !r.attach_listener(PortProtocol::Tcp, 6100, &a, "a", h.abort_handle()),
             "端口组已不存在时必须返回 false，调用方据此 abort 监听任务"
         );
 
         // 端口被别的客户端重新占用：监听器不能误挂到别人的组上
-        assert!(r.reserve_port(6100, "", "", "b", b.clone()).is_ok());
+        assert!(r
+            .reserve_port(PortProtocol::Tcp, 6100, "", "", "b", b.clone())
+            .is_ok());
         let h2 = tokio::spawn(async { std::future::pending::<()>().await });
         assert!(
-            !r.attach_listener(6100, &a, "a", h2.abort_handle()),
+            !r.attach_listener(PortProtocol::Tcp, 6100, &a, "a", h2.abort_handle()),
             "组里没有这条代理的成员时不得接管监听器"
         );
         assert!(
-            r.attach_listener(6100, &b, "b", h2.abort_handle()),
+            r.attach_listener(PortProtocol::Tcp, 6100, &b, "b", h2.abort_handle()),
             "组里确实有该成员时应当托管成功"
         );
         h.abort();
@@ -2178,12 +2522,12 @@ mod tests {
         let r = Registry::unlimited();
         // `None` = 两边都没限制 ⇒ 全端口
         let port = r
-            .pick_free_allowed_port(None, &[])
+            .pick_free_allowed_port(PortProtocol::Tcp, None, &[])
             .expect("unrestricted 必须能分配端口");
         assert!(port >= 1024);
         // `Some(&[])` = 显式空交集 ⇒ 没有可用端口
         assert_eq!(
-            r.pick_free_allowed_port(Some(&[]), &[]),
+            r.pick_free_allowed_port(PortProtocol::Tcp, Some(&[]), &[]),
             None,
             "显式空交集必须视为没有可用端口，而不是退回全端口"
         );
@@ -2193,11 +2537,11 @@ mod tests {
             end: 6502,
         }];
         assert_eq!(
-            r.pick_free_allowed_port(Some(&ranges), &[6500, 6501]),
+            r.pick_free_allowed_port(PortProtocol::Tcp, Some(&ranges), &[6500, 6501]),
             Some(6502)
         );
         assert_eq!(
-            r.pick_free_allowed_port(Some(&ranges), &[6500, 6501, 6502]),
+            r.pick_free_allowed_port(PortProtocol::Tcp, Some(&ranges), &[6500, 6501, 6502]),
             None
         );
     }
@@ -2207,15 +2551,28 @@ mod tests {
         let r = Registry::unlimited();
         let a = client("a");
         let b = client("b");
-        assert!(r.reserve_port(6000, "web", "", "a", a.clone()).is_ok());
-        assert!(r.reserve_port(6001, "", "", "a", a.clone()).is_ok());
-        assert!(r.reserve_port(6000, "web", "", "b", b.clone()).is_ok());
+        assert!(r
+            .reserve_port(PortProtocol::Tcp, 6000, "web", "", "a", a.clone())
+            .is_ok());
+        assert!(r
+            .reserve_port(PortProtocol::Tcp, 6001, "", "", "a", a.clone())
+            .is_ok());
+        assert!(r
+            .reserve_port(PortProtocol::Tcp, 6000, "web", "", "b", b.clone())
+            .is_ok());
 
         // 客户端掉线：它占的端口要全部收回，同组其他后端不受影响
         r.release_ports_of(&a);
         assert!(!r.reserved_ports().contains(&6001), "独占端口应被释放");
-        assert_eq!(r.backend_count(6000), 1, "组里只剩另一个后端");
-        assert_eq!(r.pick(6000).unwrap().client.run_id(), b.run_id());
+        assert_eq!(
+            r.backend_count(PortProtocol::Tcp, 6000),
+            1,
+            "组里只剩另一个后端"
+        );
+        assert_eq!(
+            r.pick(PortProtocol::Tcp, 6000).unwrap().client.run_id(),
+            b.run_id()
+        );
     }
 
     /// 同一个客户端重连时重复注册，不该把成员表越撑越大。
@@ -2224,10 +2581,12 @@ mod tests {
         let r = Registry::unlimited();
         let a = client("a");
         for _ in 0..3 {
-            assert!(r.reserve_port(6000, "web", "", "a", a.clone()).is_ok());
+            assert!(r
+                .reserve_port(PortProtocol::Tcp, 6000, "web", "", "a", a.clone())
+                .is_ok());
         }
         assert_eq!(
-            r.backend_count(6000),
+            r.backend_count(PortProtocol::Tcp, 6000),
             1,
             "同一 run_id 重复注册应视作同一个后端"
         );
@@ -2323,7 +2682,7 @@ mod tests {
         let ns = new.reserve_proxy().expect("新会话名额充足");
         new.add_proxy("same-name".into(), Some(6310), ns);
         assert_eq!(
-            r.reserve_port(6310, "g", "", "same-name", new.clone())
+            r.reserve_port(PortProtocol::Tcp, 6310, "g", "", "same-name", new.clone())
                 .unwrap(),
             PortClaim::Fresh
         );
@@ -2359,7 +2718,7 @@ mod tests {
         let os = old.reserve_proxy().expect("旧会话名额充足");
         old.add_proxy("same-name".into(), Some(6310), os);
         assert_eq!(
-            r.reserve_port(6310, "g", "", "same-name", old.clone())
+            r.reserve_port(PortProtocol::Tcp, 6310, "g", "", "same-name", old.clone())
                 .unwrap(),
             PortClaim::Joined
         );
@@ -2389,7 +2748,7 @@ mod tests {
             }))
             .expect("注册旧域名");
         assert_eq!(
-            r.backend_count(6310),
+            r.backend_count(PortProtocol::Tcp, 6310),
             2,
             "前置：旧会话的迟到后端确实加进去了"
         );
@@ -2401,8 +2760,14 @@ mod tests {
             "旧 guard 不能把新会话从在线表摘掉"
         );
         assert_eq!(new.proxy_names(), vec!["same-name".to_string()]);
-        assert_eq!(r.backend_count(6310), 1, "只摘旧会话的迟到成员");
-        let backend = r.pick(6310).expect("端口应仍有新会话后端");
+        assert_eq!(
+            r.backend_count(PortProtocol::Tcp, 6310),
+            1,
+            "只摘旧会话的迟到成员"
+        );
+        let backend = r
+            .pick(PortProtocol::Tcp, 6310)
+            .expect("端口应仍有新会话后端");
         assert!(
             Arc::ptr_eq(&backend.client, &new),
             "留下的必须是新会话的后端"
@@ -2447,8 +2812,15 @@ mod tests {
         let rs = replacement.reserve_proxy().expect("新会话名额充足");
         replacement.add_proxy("fresh.web".into(), Some(6411), rs);
         assert_eq!(
-            r.reserve_port(6411, "", "", "fresh.web", replacement.clone())
-                .unwrap(),
+            r.reserve_port(
+                PortProtocol::Tcp,
+                6411,
+                "",
+                "",
+                "fresh.web",
+                replacement.clone()
+            )
+            .unwrap(),
             PortClaim::Fresh
         );
 
@@ -2456,7 +2828,7 @@ mod tests {
         let os = old.reserve_proxy().expect("旧会话名额充足");
         old.add_proxy("late.web".into(), Some(6410), os);
         assert_eq!(
-            r.reserve_port(6410, "", "", "late.web", old.clone())
+            r.reserve_port(PortProtocol::Tcp, 6410, "", "", "late.web", old.clone())
                 .unwrap(),
             PortClaim::Fresh
         );
@@ -2557,7 +2929,8 @@ mod tests {
         let slot = a.reserve_proxy().expect("代理名额");
         a.add_proxy("a.p".into(), Some(39301), slot);
         assert_eq!(
-            r.reserve_port(39301, "", "", "a.p", a.clone()).unwrap(),
+            r.reserve_port(PortProtocol::Tcp, 39301, "", "", "a.p", a.clone())
+                .unwrap(),
             PortClaim::Fresh
         );
         r.metrics().proxies_active.inc();
@@ -2568,7 +2941,8 @@ mod tests {
         let slot = b.reserve_proxy().expect("代理名额");
         b.add_proxy("b.p".into(), Some(39302), slot);
         assert_eq!(
-            r.reserve_port(39302, "", "", "b.p", b.clone()).unwrap(),
+            r.reserve_port(PortProtocol::Tcp, 39302, "", "", "b.p", b.clone())
+                .unwrap(),
             PortClaim::Fresh
         );
         r.metrics().proxies_active.inc();
@@ -2579,7 +2953,8 @@ mod tests {
         let slot = c.reserve_proxy().expect("代理名额");
         c.add_proxy("c.p".into(), Some(39303), slot);
         assert_eq!(
-            r.reserve_port(39303, "", "", "c.p", c.clone()).unwrap(),
+            r.reserve_port(PortProtocol::Tcp, 39303, "", "", "c.p", c.clone())
+                .unwrap(),
             PortClaim::Fresh
         );
         r.metrics().proxies_active.inc();
@@ -2635,7 +3010,7 @@ mod tests {
         let slot = a.reserve_proxy().expect("代理名额");
         a.add_proxy("alice.pa".into(), Some(39401), slot);
         assert_eq!(
-            r.reserve_port(39401, "", "", "alice.pa", a.clone())
+            r.reserve_port(PortProtocol::Tcp, 39401, "", "", "alice.pa", a.clone())
                 .unwrap(),
             PortClaim::Fresh
         );
@@ -2648,7 +3023,7 @@ mod tests {
         let slot = b.reserve_proxy().expect("代理名额");
         b.add_proxy("alice.pb".into(), Some(39402), slot);
         assert_eq!(
-            r.reserve_port(39402, "", "", "alice.pb", b.clone())
+            r.reserve_port(PortProtocol::Tcp, 39402, "", "", "alice.pb", b.clone())
                 .unwrap(),
             PortClaim::Fresh
         );
@@ -2767,6 +3142,110 @@ mod tests {
         assert!(r.visitors.get("alice.sec").is_none());
     }
 
+    /// Round 8：续传冲突回收也必须按 `(protocol, port)` 判定。暂停的 TCP
+    /// 会话占着 7000 时，新 UDP 代理申请 7000（或 UDP 自动端口落在 7000）
+    /// 不是冲突，不能把还等着续传的 TCP 会话拆掉；反过来也一样。
+    #[test]
+    fn reclaim_suspended_conflicts_matches_port_protocol() {
+        use nfrp_common::config::ServerConfig;
+
+        let r = Registry::unlimited();
+        let cfg = ServerConfig::default();
+        let tcp = client_with_identity("alice", "cid-tcp", "run-tcp");
+        insert_client(&r, &tcp);
+        let slot = tcp.reserve_proxy().expect("代理名额");
+        tcp.add_proxy("alice.tcp".into(), Some(40531), slot);
+        assert_eq!(
+            r.reserve_port(PortProtocol::Tcp, 40531, "", "", "alice.tcp", tcp.clone())
+                .unwrap(),
+            PortClaim::Fresh
+        );
+        r.metrics().proxies_active.inc();
+        suspend_now(&r, tcp.clone());
+
+        let udp_same_port = nfrp_common::frp::msg::NewProxy {
+            proxy_name: "alice.udp".into(),
+            proxy_type: "udp".into(),
+            remote_port: 40531,
+            ..Default::default()
+        };
+        assert_eq!(
+            r.reclaim_suspended_conflicts(&cfg, "alice", None, &udp_same_port),
+            0,
+            "UDP 同号端口不应回收暂停中的 TCP 会话"
+        );
+        assert!(!tcp.is_stopped());
+        assert_eq!(r.suspended_count(), 1);
+
+        let ranges = vec![nfrp_common::config::PortRange {
+            start: 40531,
+            end: 40531,
+        }];
+        let auto_udp = nfrp_common::frp::msg::NewProxy {
+            proxy_name: "alice.udp-auto".into(),
+            proxy_type: "udp".into(),
+            remote_port: 0,
+            ..Default::default()
+        };
+        assert_eq!(
+            r.reclaim_suspended_conflicts(&cfg, "alice", Some(&ranges), &auto_udp),
+            0,
+            "UDP 自动端口可看到被 TCP 占用的同号端口是空闲的"
+        );
+        assert!(!tcp.is_stopped());
+
+        let tcp_same_port = nfrp_common::frp::msg::NewProxy {
+            proxy_name: "alice.tcp2".into(),
+            proxy_type: "tcp".into(),
+            remote_port: 40531,
+            ..Default::default()
+        };
+        assert_eq!(
+            r.reclaim_suspended_conflicts(&cfg, "alice", None, &tcp_same_port),
+            1,
+            "TCP 同号端口才与暂停会话冲突，应收敛旧会话"
+        );
+        assert!(tcp.is_stopped());
+        assert!(r.pick(PortProtocol::Tcp, 40531).is_none());
+
+        // 反向：暂停的 UDP 会话也不应被同号 TCP 申请回收。
+        let udp = client_with_identity("alice", "cid-udp", "run-udp");
+        insert_client(&r, &udp);
+        let slot = udp.reserve_proxy().expect("代理名额");
+        udp.add_proxy("alice.udp2".into(), Some(40532), slot);
+        assert_eq!(
+            r.reserve_port(PortProtocol::Udp, 40532, "", "", "alice.udp2", udp.clone())
+                .unwrap(),
+            PortClaim::Fresh
+        );
+        r.metrics().proxies_active.inc();
+        suspend_now(&r, udp.clone());
+
+        let tcp_other = nfrp_common::frp::msg::NewProxy {
+            proxy_name: "alice.tcp3".into(),
+            proxy_type: "tcp".into(),
+            remote_port: 40532,
+            ..Default::default()
+        };
+        assert_eq!(
+            r.reclaim_suspended_conflicts(&cfg, "alice", None, &tcp_other),
+            0,
+            "TCP 同号端口不应回收暂停中的 UDP 会话"
+        );
+        assert!(!udp.is_stopped());
+        let udp_conflict = nfrp_common::frp::msg::NewProxy {
+            proxy_name: "alice.udp3".into(),
+            proxy_type: "udp".into(),
+            remote_port: 40532,
+            ..Default::default()
+        };
+        assert_eq!(
+            r.reclaim_suspended_conflicts(&cfg, "alice", None, &udp_conflict),
+            1
+        );
+        assert!(udp.is_stopped());
+    }
+
     /// Round 7：显式端口的冲突回收只认**同一 user** 的暂停会话。
     ///
     /// 跨租户的 `NewProxy` 撞上别人暂停会话的端口时，不能把对方还等着续传的
@@ -2781,7 +3260,7 @@ mod tests {
         let slot = victim.reserve_proxy().expect("代理名额");
         victim.add_proxy("bob.web".into(), Some(39701), slot);
         assert_eq!(
-            r.reserve_port(39701, "", "", "bob.web", victim.clone())
+            r.reserve_port(PortProtocol::Tcp, 39701, "", "", "bob.web", victim.clone())
                 .unwrap(),
             PortClaim::Fresh
         );
@@ -2827,7 +3306,7 @@ mod tests {
         let slot = a.reserve_proxy().expect("代理名额");
         a.add_proxy("alice.pa".into(), Some(39501), slot);
         assert_eq!(
-            r.reserve_port(39501, "", "", "alice.pa", a.clone())
+            r.reserve_port(PortProtocol::Tcp, 39501, "", "", "alice.pa", a.clone())
                 .unwrap(),
             PortClaim::Fresh
         );
@@ -2840,7 +3319,7 @@ mod tests {
         let slot = b.reserve_proxy().expect("代理名额");
         b.add_proxy("alice.pb".into(), Some(39601), slot);
         assert_eq!(
-            r.reserve_port(39601, "", "", "alice.pb", b.clone())
+            r.reserve_port(PortProtocol::Tcp, 39601, "", "", "alice.pb", b.clone())
                 .unwrap(),
             PortClaim::Fresh
         );
@@ -2853,7 +3332,8 @@ mod tests {
         let slot = c.reserve_proxy().expect("代理名额");
         c.add_proxy("bob.pc".into(), Some(39502), slot);
         assert_eq!(
-            r.reserve_port(39502, "", "", "bob.pc", c.clone()).unwrap(),
+            r.reserve_port(PortProtocol::Tcp, 39502, "", "", "bob.pc", c.clone())
+                .unwrap(),
             PortClaim::Fresh
         );
         r.metrics().proxies_active.inc();

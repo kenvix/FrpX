@@ -267,7 +267,7 @@ pub(super) async fn handle_control(
                 st.session,
                 &login.user,
                 &client_id,
-                cfg.nlink.resume_ttl.max(30),
+                rt.resume_ttl().as_secs(),
             ) {
                 resp = resp.with(
                     nfrp_common::nlink::frame::TAG_RESUME_TOKEN,
@@ -327,7 +327,7 @@ pub(super) async fn handle_control(
                 st.session,
                 &login.user,
                 &client_id,
-                rt.cfg.resume_ttl.max(30),
+                rt.resume_ttl().as_secs(),
             ) {
                 let frame =
                     nfrp_common::nlink::Frame::new(nfrp_common::nlink::FrameKind::ResumeResp)
@@ -434,13 +434,17 @@ pub(super) async fn handle_control(
     // 不能留一个可续传的壳。
     let mut allow_resume = true;
 
-    loop {
+    // 循环体里的错误**不能**用 `?` 直接返回：NLink 的暂停分支在循环之后，
+    // 直接返回会让 `ClientGuard` 把本应保留的监听器 / 端口全部回收
+    // （断线重连就再也续不上）。统一收进 `loop_result`，先走下面公共的
+    // 暂停 / 清理路径，最后再把错误原样返回。
+    let loop_result: Result<()> = loop {
         if client.is_replaced() {
             info!(
                 client_id = %nfrp_common::util::LogSafe(&client_id),
                 "控制连接已被同一 run_id 的新连接替换，旧会话退出"
             );
-            break;
+            break Ok(());
         }
         tokio::select! {
             _ = client.replaced() => {
@@ -448,15 +452,15 @@ pub(super) async fn handle_control(
                     client_id = %nfrp_common::util::LogSafe(&client_id),
                     "控制连接已被同一 run_id 的新连接替换，旧会话退出"
                 );
-                break;
+                break Ok(());
             }
             event = conn.recv_event() => {
                 // NLink 扩展帧与普通消息走同一个 select：扩展帧**立刻**被处理，
                 // 不会因为"等下一条普通消息"而延迟（敲门 / 探测都是时序敏感的）。
-                let msg = match event? {
-                    nfrp_common::frp::conn::ConnEvent::Msg(m) => *m,
-                    nfrp_common::frp::conn::ConnEvent::Closed => break,
-                    nfrp_common::frp::conn::ConnEvent::NLink(f) => {
+                let msg = match event {
+                    Ok(nfrp_common::frp::conn::ConnEvent::Msg(m)) => *m,
+                    Ok(nfrp_common::frp::conn::ConnEvent::Closed) => break Ok(()),
+                    Ok(nfrp_common::frp::conn::ConnEvent::NLink(f)) => {
                         last_seen = Instant::now();
                         if f.kind == nfrp_common::nlink::FrameKind::ResumeCommit
                             && client.is_resumed_session()
@@ -514,43 +518,65 @@ pub(super) async fn handle_control(
                                 closed, "续传代理清单已对账，配置里删掉的代理已回收"
                             );
                         } else {
-                            crate::nlink::handle_control_frame(&mut conn, &f, &run_id).await?;
+                            if let Err(e) =
+                                crate::nlink::handle_control_frame(&mut conn, &f, &run_id).await
+                            {
+                                break Err(e);
+                            }
                         }
                         continue;
                     }
+                    Err(e) => break Err(e),
                 };
                 last_seen = Instant::now();
                 match msg {
                     FrpMessage::NewProxy(m) => {
-                        handle_new_proxy(
+                        if let Err(e) = handle_new_proxy(
                             &mut conn, m, &client, &role, &cfg, &registry, &run_id, &login, peer,
                             &sec,
                         )
-                        .await?;
+                        .await
+                        {
+                            break Err(e.into());
+                        }
                     }
                     FrpMessage::Ping(p) => {
-                        if handle_ping(
+                        match handle_ping(
                             &mut conn, p, &client, &cfg, &registry, &run_id, &login, peer, &sec,
                             &mut allow_resume,
                         )
-                        .await?
+                        .await
                         {
-                            break;
+                            Ok(true) => break Ok(()),
+                            Ok(false) => {}
+                            Err(e) => break Err(e),
                         }
-                        refresh_identity_if_due(
+                        if let Err(e) = refresh_identity_if_due(
                             &mut conn,
                             &client,
                             &registry,
                             &run_id,
                             &mut identity_issued_at,
                         )
-                        .await?;
+                        .await
+                        {
+                            break Err(e);
+                        }
                     }
                     FrpMessage::CloseProxy(m) => {
-                        handle_close(&client, m, &registry, &run_id, &login, peer).await?;
+                        if let Err(e) =
+                            handle_close(&client, m, &registry, &run_id, &login, peer).await
+                        {
+                            break Err(e);
+                        }
                     }
                     FrpMessage::NatHoleVisitor(m) => {
-                        crate::p2p::handle_nat_hole_visitor(&registry, &client, &m, peer).await?;
+                        if let Err(e) =
+                            crate::p2p::handle_nat_hole_visitor(&registry, &client, &m, peer)
+                                .await
+                        {
+                            break Err(e.into());
+                        }
                     }
                     FrpMessage::NatHoleClient(m) => {
                         // 官方 frpc 的 provider 收到 NatHoleClient{sid} 后，
@@ -593,18 +619,27 @@ pub(super) async fn handle_control(
                         // 先刷新（若到期）再索要工作连接：客户端收到新的
                         // Identity 后会先更新内存里的令牌，随后响应
                         // ReqWorkConn 建出的工作连接就是新令牌。
-                        refresh_identity_if_due(
+                        if let Err(e) = refresh_identity_if_due(
                             &mut conn,
                             &client,
                             &registry,
                             &run_id,
                             &mut identity_issued_at,
                         )
-                        .await?;
-                        handle_req_work_conn(&mut conn, &client).await?;
+                        .await
+                        {
+                            break Err(e);
+                        }
+                        if let Err(e) = handle_req_work_conn(&mut conn, &client).await {
+                            break Err(e);
+                        }
                     }
                     // 其他路径（xtcp 打洞协调）要发给客户端的消息，原样下发
-                    CtrlCmd::Send(msg) => conn.send_msg(&msg).await?,
+                    CtrlCmd::Send(msg) => {
+                        if let Err(e) = conn.send_msg(&msg).await {
+                            break Err(e);
+                        }
+                    }
                     // 面板下发的管理命令：发出去并登记等待者
                     CtrlCmd::ServerCmd { cmd, ack } => {
                         if !client.caps().server_cmd {
@@ -618,7 +653,12 @@ pub(super) async fn handle_control(
                             continue;
                         }
                         let id = cmd.id.clone();
-                        conn.send_msg(&FrpMessage::ServerCmd((*cmd).clone())).await?;
+                        if let Err(e) = conn
+                            .send_msg(&FrpMessage::ServerCmd((*cmd).clone()))
+                            .await
+                        {
+                            break Err(e);
+                        }
                         pending_cmds.insert(id, ack);
                     }
                 }
@@ -626,14 +666,17 @@ pub(super) async fn handle_control(
             _ = hb_ticker.tick() => {
                 // 即使客户端不常发 Ping / 没有用户连接，也由服务端定时推动
                 // 身份令牌刷新（5s 粒度，远小于 TTL）。
-                refresh_identity_if_due(
+                if let Err(e) = refresh_identity_if_due(
                     &mut conn,
                     &client,
                     &registry,
                     &run_id,
                     &mut identity_issued_at,
                 )
-                .await?;
+                .await
+                {
+                    break Err(e);
+                }
                 // 续传兜底对账：0.7.0 及更早的客户端只重发 `NewProxy`，
                 // 不认识 `ResumeCommit`。给 10 秒宽限期，还没被重发 / 复用的
                 // 代理（配置里已删除）在这里回收 —— 否则旧端口会一直被占着。
@@ -653,17 +696,23 @@ pub(super) async fn handle_control(
                 // 期间还能继续建立工作连接 —— "踢了但没完全踢"。
                 if client.is_stopped() {
                     warn!(client_id = %nfrp_common::util::LogSafe(&client_id), "客户端已被面板踢出，断开控制连接");
-                    break;
+                    break Ok(());
                 }
                 if cfg.heartbeat_timeout > 0
                     && !cfg.tcp_mux
                     && last_seen.elapsed() > Duration::from_secs(cfg.heartbeat_timeout)
                 {
                     warn!(client_id = %nfrp_common::util::LogSafe(&client_id), "心跳超时 {}s，断开控制连接", cfg.heartbeat_timeout);
-                    break;
+                    break Ok(());
                 }
             }
         }
+    };
+    if let Err(e) = &loop_result {
+        debug!(
+            run_id = %run_id,
+            "控制连接异常结束，进入 NLink 暂停 / 资源清理路径：{e:#}"
+        );
     }
 
     // ---- 控制连接结束：暂停会话，等续传 ----
@@ -717,7 +766,7 @@ pub(super) async fn handle_control(
                         ttl = ttl.as_secs(),
                         "控制连接断开：会话已暂停，等待续传"
                     );
-                    return Ok(());
+                    return loop_result;
                 }
                 warn!(
                     session = %st.session,
@@ -727,7 +776,7 @@ pub(super) async fn handle_control(
         }
     }
 
-    Ok(())
+    loop_result
 }
 
 /// 身份令牌是否到了刷新点。
@@ -1093,9 +1142,11 @@ async fn handle_close(
     // 端口是注册表管的，必须显式还回去
     //
     // `dec()` 挪到这里 —— **确实摘掉了才减**。
+    // `stop_proxy` 会把代理从表里摘掉，协议要在它之前取。
+    let proto = crate::registry::PortProtocol::for_proxy_type(&client.proxy_type(&m.proxy_name));
     if let Some(port) = client.stop_proxy(&m.proxy_name) {
         registry.metrics().proxies_active.dec();
-        registry.release_port(port, client, &m.proxy_name);
+        registry.release_port(proto, port, client, &m.proxy_name);
     } else {
         // 名字对不上：什么都没清理。留一条 debug 便于排查
         // （不改指标 —— 这正是 M8 的修法）。
@@ -1348,6 +1399,57 @@ mod tests {
         // 握手阶段由 conn.rs 写进 conn.nlink()；这里直接构造等价状态。
         server.enable_nlink(st.clone());
         client.enable_nlink(st);
+        let task = tokio::spawn(handle_control(
+            server,
+            login,
+            run_id.to_string(),
+            false,
+            Default::default(),
+            WireVersion::V1,
+            "127.0.0.1:40000".parse().unwrap(),
+            Role::unrestricted(),
+            cfg.clone(),
+            registry.clone(),
+            None,
+        ));
+        Session { task, conn: client }
+    }
+
+    /// 与 [`spawn_session`] 相同，但控制连接走真实 TCP，并把客户端侧设为
+    /// `SO_LINGER=0`：drop 时会发送 RST，服务端读到的是一次真实的异常控制
+    /// 连接错误（`ConnectionReset`），而不是干净的 `ConnEvent::Closed`。
+    ///
+    /// 用于模拟 `tcpMux = false` 下控制连接被对端 abrupt reset 的路径。
+    async fn spawn_session_over_tcp(
+        cfg: &Arc<ServerConfig>,
+        registry: &Arc<Registry>,
+        run_id: &str,
+        user: &str,
+        client_id: &str,
+        st: NLinkState,
+    ) -> Session {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("绑定测试 TCP 监听器");
+        let addr = listener.local_addr().expect("取监听地址");
+        let accept = tokio::spawn(async move { listener.accept().await.expect("accept").0 });
+        let client_stream = tokio::net::TcpStream::connect(addr)
+            .await
+            .expect("连接测试控制端口");
+        client_stream
+            .set_zero_linger()
+            .expect("设置 SO_LINGER=0（drop 时发送 RST）");
+        let server_stream = accept.await.expect("accept 任务不应 panic");
+
+        let mut server = FrpConn::new(Box::pin(server_stream), WireVersion::V1);
+        let mut client = FrpConn::new(Box::pin(client_stream), WireVersion::V1);
+        server.enable_nlink(st.clone());
+        client.enable_nlink(st);
+        let login = Login {
+            user: user.to_string(),
+            client_id: client_id.to_string(),
+            ..Default::default()
+        };
         let task = tokio::spawn(handle_control(
             server,
             login,
@@ -2376,6 +2478,221 @@ mod tests {
         );
 
         registry.remove("run-id-live");
+        sess.close().await;
+    }
+
+    fn tokens_exp_secs(token: &str) -> u64 {
+        token
+            .split('.')
+            .nth(1)
+            .expect("令牌第二段应为过期时间")
+            .parse()
+            .expect("令牌过期时间应为数字")
+    }
+
+    /// Round 8：`tcpMux = false` 下控制连接被对端 RST（真实 socket 异常错误，
+    /// 不是干净的 `Closed`）时，循环里的 `?` 曾直接返回、跳过 NLink 暂停分支。
+    /// 现在必须暂停会话、保留端口，并允许同一 session 合法续传复用监听器。
+    #[tokio::test]
+    async fn abrupt_tcp_control_error_still_suspends_nlink_session() {
+        let mut raw = (*test_cfg(None)).clone();
+        raw.tcp_mux = false;
+        let cfg = Arc::new(raw);
+        let registry = test_registry(&cfg);
+        let port = free_tcp_port();
+        let session = ConnectionId::random();
+        let run_id = "run-abrupt-tcp";
+
+        let mut old = spawn_session_over_tcp(
+            &cfg,
+            &registry,
+            run_id,
+            "alice",
+            "cid-abrupt-tcp",
+            nlink_state(session, true, None),
+        )
+        .await;
+        let resp = old.proxy(tcp_proxy("alice.abrupt", port)).await;
+        assert!(resp.error.is_empty(), "首连注册应成功：{}", resp.error);
+        let old_client = wait_registered(&registry, run_id).await;
+
+        // zero-linger socket 直接 drop ⇒ 对端发送 RST ⇒ recv_event 返回 Err。
+        let Session { task, conn } = old;
+        drop(conn);
+        let result = timeout(Duration::from_secs(5), task)
+            .await
+            .expect("控制任务未在超时内退出")
+            .expect("控制任务 panic");
+        assert_eq!(
+            registry.suspended_count(),
+            1,
+            "异常控制连接错误后必须进入 NLink 暂停，不能由 ClientGuard 直接清理"
+        );
+        assert!(
+            result.is_err(),
+            "原始控制连接错误应保留并向上返回（同时已完成暂停）"
+        );
+        assert!(old_client.is_suspended());
+        assert!(
+            registry.reserved_ports().contains(&port),
+            "暂停期间端口必须保留，续传才能复用监听器"
+        );
+
+        // 同一 session / client_id 带 resume 回来：复用旧 ClientState 与监听器。
+        let new_run = "run-abrupt-tcp-new";
+        let mut resumed = spawn_session(
+            &cfg,
+            &registry,
+            new_run,
+            "alice",
+            "cid-abrupt-tcp",
+            nlink_state(session, true, None),
+        )
+        .await;
+        let resumed_client = wait_registered(&registry, new_run).await;
+        assert_eq!(registry.suspended_count(), 0);
+        assert!(
+            Arc::ptr_eq(&resumed_client, &old_client),
+            "续传命中应复用暂停的同一 ClientState / 监听器"
+        );
+        let resp = resumed.proxy(tcp_proxy("alice.abrupt", port)).await;
+        assert!(
+            resp.error.is_empty(),
+            "异常断开后续传应能继续使用同一端口：{}",
+            resp.error
+        );
+        registry.remove(new_run);
+        resumed.close().await;
+    }
+
+    /// Round 8：处理 `Ping` 时 `Pong` 写回失败是 handler 内部的 `?` 错误。
+    /// 不能因此跳过 NLink 暂停；`tcpMux = false` 场景同样必须保留会话。
+    #[tokio::test]
+    async fn pong_send_error_still_suspends_nlink_session() {
+        let mut raw = (*test_cfg(None)).clone();
+        raw.tcp_mux = false;
+        let cfg = Arc::new(raw);
+        let registry = test_registry(&cfg);
+        let port = free_tcp_port();
+        let run_id = "run-pong-error";
+
+        let mut old = spawn_session(
+            &cfg,
+            &registry,
+            run_id,
+            "alice",
+            "cid-pong-error",
+            nlink_state(ConnectionId::random(), true, None),
+        )
+        .await;
+        let resp = old.proxy(tcp_proxy("alice.pong", port)).await;
+        assert!(resp.error.is_empty(), "首连注册应成功：{}", resp.error);
+        let old_client = wait_registered(&registry, run_id).await;
+
+        let Session { task, mut conn } = old;
+        conn.send_msg(&FrpMessage::Ping(nfrp_common::frp::msg::Ping::default()))
+            .await
+            .expect("发送 Ping");
+        // 把客户端侧整条连接丢掉：服务端读完 Ping 后回 Pong 时写端已关闭。
+        drop(conn);
+        let result = timeout(Duration::from_secs(5), task)
+            .await
+            .expect("控制任务未在超时内退出")
+            .expect("控制任务 panic");
+        assert_eq!(
+            registry.suspended_count(),
+            1,
+            "Pong 写回失败后必须进入 NLink 暂停，不能跳过暂停分支直接清理"
+        );
+        assert!(
+            result.is_err(),
+            "Pong 写回错误应被捕获并向上返回（同时已完成暂停）"
+        );
+        assert!(old_client.is_suspended());
+        assert!(registry.reserved_ports().contains(&port));
+
+        registry.remove(run_id);
+    }
+
+    /// Round 8：控制面签发一次性续传令牌 / 身份令牌的 TTL 必须使用
+    /// `NLinkRuntime::resume_ttl()` / `identity_ttl()` 归一化 + 钳制后的值：
+    /// `resume_ttl = 4` ⇒ 5s（不是旧的 `.max(30)` 得到 30s）；
+    /// `identity_ttl = 0` ⇒ 默认 300s（不是旧 clamp 得到 30s）。
+    /// 同时验证 `PendingTokens` 也用同一钳制 TTL，过期后不能再消费。
+    #[tokio::test]
+    async fn control_tokens_use_normalized_and_clamped_nlink_ttls() {
+        let mut raw = (*test_cfg(None)).clone();
+        raw.nlink.features = vec!["resume".into(), "identity".into()];
+        raw.nlink.resume_ttl = 4;
+        raw.nlink.identity_ttl = 0;
+        let cfg = Arc::new(raw);
+        let registry = test_registry(&cfg);
+        let session = ConnectionId::random();
+        let run_id = "run-ttl";
+
+        let mut st = nlink_state(session, true, None);
+        st.caps = Caps(CAP_RESUME | nfrp_common::nlink::CAP_IDENTITY);
+        let mut sess = spawn_session(&cfg, &registry, run_id, "alice", "cid-ttl", st).await;
+
+        let mut resume_token: Option<String> = None;
+        let mut identity_token: Option<String> = None;
+        timeout(Duration::from_secs(2), async {
+            while resume_token.is_none() || identity_token.is_none() {
+                match sess.conn.recv_event().await.expect("读取控制帧") {
+                    ConnEvent::NLink(f) if f.kind == nfrp_common::nlink::FrameKind::ResumeResp => {
+                        if let Some(t) = f.tlvs.get_str(nfrp_common::nlink::frame::TAG_RESUME_TOKEN)
+                        {
+                            resume_token = Some(t.to_string());
+                        }
+                    }
+                    ConnEvent::NLink(f) if f.kind == nfrp_common::nlink::FrameKind::Identity => {
+                        if let Some(t) = f.tlvs.get_str(nfrp_common::nlink::frame::TAG_IDENTITY) {
+                            identity_token = Some(t.to_string());
+                        }
+                    }
+                    ConnEvent::NLink(_) | ConnEvent::Msg(_) => {}
+                    ConnEvent::Closed => panic!("等待 TTL 令牌帧时控制连接已关闭"),
+                }
+            }
+        })
+        .await
+        .expect("等待 ResumeResp / Identity 帧超时");
+
+        let resume_token = resume_token.expect("ResumeResp 应携带续传令牌");
+        let identity_token = identity_token.expect("Identity 帧应携带身份令牌");
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("系统时间早于 UNIX_EPOCH")
+            .as_secs();
+        let resume_exp = tokens_exp_secs(&resume_token);
+        let identity_exp = tokens_exp_secs(&identity_token);
+        assert!(
+            (now + 4..=now + 6).contains(&resume_exp),
+            "resume_ttl=4 应归一化到最小值 5s 后签发，实际 exp={resume_exp}, now={now}"
+        );
+        assert!(
+            (now + 299..=now + 301).contains(&identity_exp),
+            "identity_ttl=0 应折算默认 300s，实际 exp={identity_exp}, now={now}"
+        );
+
+        // PendingTokens 也以同一 clamp 后的 5s 到期。它内部用 `std::time::Instant`
+        // （不受 tokio 暂停时钟影响），这里真实等待 5.2s 后必须已过期。
+        tokio::time::sleep(Duration::from_millis(5_200)).await;
+        let rt = registry.nlink();
+        let err = rt
+            .resume_tokens
+            .consume(
+                session,
+                &resume_token,
+                "alice",
+                "cid-ttl",
+                &rt.resume_key,
+                std::time::SystemTime::now(),
+            )
+            .expect_err("钳制 TTL=5s 的待用令牌在 6s 后必须已过期");
+        assert!(format!("{err:#}").contains("过期"), "{err:#}");
+
+        registry.remove(run_id);
         sess.close().await;
     }
 }

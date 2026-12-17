@@ -23,7 +23,7 @@ use tracing::debug;
 use crate::{
     limits::Permit,
     pool::{ClientState, ConnSlot, PendingUser},
-    registry::{PortClaim, Registry},
+    registry::{PortClaim, PortProtocol, Registry},
     udp_proxy,
     vhost::{VhostKind, VhostRoute},
     visitor::VisitorEntry,
@@ -253,7 +253,12 @@ pub(crate) async fn register_proxy(
             }
             let port = client.stop_proxy(&m.proxy_name);
             if let Some(port) = port {
-                registry.release_port(port, client, &m.proxy_name);
+                registry.release_port(
+                    PortProtocol::for_proxy_type(&m.proxy_type),
+                    port,
+                    client,
+                    &m.proxy_name,
+                );
             }
             anyhow::bail!("客户端已停止或已被替换，代理注册已回滚");
         }
@@ -281,10 +286,12 @@ pub(super) fn close_proxy_by_name(
     if !client.has_proxy(name) {
         return false;
     }
+    // 必须在 `stop_proxy` 清空代理表之前取出协议：TCP / UDP 的端口空间独立。
+    let proto = PortProtocol::for_proxy_type(&client.proxy_type(name));
     let port = client.stop_proxy(name);
     registry.metrics().proxies_active.dec();
     if let Some(port) = port {
-        registry.release_port(port, client, name);
+        registry.release_port(proto, port, client, name);
     }
     true
 }
@@ -343,7 +350,7 @@ async fn register_tcp(
     loop {
         let remote_port = if requested_port == 0 {
             let candidate = registry
-                .pick_free_allowed_port(auto_ports.as_deref(), &tried)
+                .pick_free_allowed_port(PortProtocol::Tcp, auto_ports.as_deref(), &tried)
                 .ok_or_else(|| resource_conflict(no_auto_port_error(&auto_ports)))?;
             candidate
         } else {
@@ -352,6 +359,7 @@ async fn register_tcp(
         // group 共享端口时**只有第一个成员**能 bind，后来者直接复用已有监听器：
         // 再 bind 一次必然是 `Address already in use`，组里就永远只剩一个后端。
         let claim = match registry.reserve_port(
+            PortProtocol::Tcp,
             remote_port,
             &m.group,
             &m.group_key,
@@ -372,7 +380,7 @@ async fn register_tcp(
             let addr = match util::resolve_addr(&format!("{proxy_host}:{remote_port}")).await {
                 Ok(a) => a,
                 Err(e) => {
-                    registry.release_port(remote_port, client, &m.proxy_name);
+                    registry.release_port(PortProtocol::Tcp, remote_port, client, &m.proxy_name);
                     if requested_port == 0 && tried.len() < 32 {
                         tried.push(remote_port);
                         continue;
@@ -384,13 +392,13 @@ async fn register_tcp(
             // 已经把端口组收走。此时继续 spawn 会留下无人托管的监听任务，
             // 所以在 bind 之前先回滚并退出。
             if client_gone(client) {
-                registry.release_port(remote_port, client, &m.proxy_name);
+                registry.release_port(PortProtocol::Tcp, remote_port, client, &m.proxy_name);
                 anyhow::bail!("客户端已停止或已被替换，代理注册已取消");
             }
             let listener = match TcpListener::bind(addr).await {
                 Ok(l) => l,
                 Err(e) => {
-                    registry.release_port(remote_port, client, &m.proxy_name);
+                    registry.release_port(PortProtocol::Tcp, remote_port, client, &m.proxy_name);
                     if requested_port == 0 && tried.len() < 32 {
                         tried.push(remote_port);
                         continue;
@@ -404,14 +412,14 @@ async fn register_tcp(
             // drop（关掉 socket），不能 spawn 出去。
             if client_gone(client) {
                 drop(listener);
-                registry.release_port(remote_port, client, &m.proxy_name);
+                registry.release_port(PortProtocol::Tcp, remote_port, client, &m.proxy_name);
                 anyhow::bail!("客户端已停止或已被替换，代理注册已取消");
             }
             // 监听器交给**端口**（而不是这个客户端）托管：组里其他成员还在时，
             // 创建者掉线不该把端口一起带走。若端口组在这最后一段窗口里也被
             // 回收，helper 会 abort 并等刚 spawn 的监听任务退出。
             if !spawn_tcp_listener(listener, remote_port, registry, client, &m.proxy_name).await {
-                registry.release_port(remote_port, client, &m.proxy_name);
+                registry.release_port(PortProtocol::Tcp, remote_port, client, &m.proxy_name);
                 anyhow::bail!("端口 {remote_port} 的占位在绑定期间已被回收，代理注册已取消");
             }
         }
@@ -440,7 +448,13 @@ async fn spawn_tcp_listener(
     let handle = tokio::spawn(async move {
         proxy_accept_loop(listener, remote_port, registry2).await;
     });
-    if registry.attach_listener(remote_port, client, proxy_name, handle.abort_handle()) {
+    if registry.attach_listener(
+        PortProtocol::Tcp,
+        remote_port,
+        client,
+        proxy_name,
+        handle.abort_handle(),
+    ) {
         return true;
     }
     handle.abort();
@@ -466,7 +480,7 @@ async fn register_udp(
     loop {
         let remote_port = if requested_port == 0 {
             let candidate = registry
-                .pick_free_allowed_port(auto_ports.as_deref(), &tried)
+                .pick_free_allowed_port(PortProtocol::Udp, auto_ports.as_deref(), &tried)
                 .ok_or_else(|| resource_conflict(no_auto_port_error(&auto_ports)))?;
             candidate
         } else {
@@ -475,6 +489,7 @@ async fn register_udp(
         // 同 tcp：只有第一个成员负责绑定，后来者复用。UDP 的 group
         // 负载均衡不实现（无连接会话会被拆散）。
         let claim = match registry.reserve_port(
+            PortProtocol::Udp,
             remote_port,
             &m.group,
             &m.group_key,
@@ -491,7 +506,7 @@ async fn register_udp(
             }
         };
         if claim == PortClaim::Joined {
-            registry.release_port(remote_port, client, &m.proxy_name);
+            registry.release_port(PortProtocol::Udp, remote_port, client, &m.proxy_name);
             return Err(resource_conflict(anyhow!(
                 "端口 {} 已被同组 [{}] 的其他代理占用；UDP 暂不支持 group 负载均衡，请改用 tcp",
                 remote_port,
@@ -502,7 +517,7 @@ async fn register_udp(
         let udp = match udp_proxy::bind_udp(proxy_host, remote_port).await {
             Ok(u) => u,
             Err(e) => {
-                registry.release_port(remote_port, client, &m.proxy_name);
+                registry.release_port(PortProtocol::Udp, remote_port, client, &m.proxy_name);
                 if requested_port == 0 && tried.len() < 32 {
                     tried.push(remote_port);
                     continue;
@@ -514,12 +529,12 @@ async fn register_udp(
         // 此时不能再 spawn；本地 socket 直接 drop 即关闭。
         if client_gone(client) {
             drop(udp);
-            registry.release_port(remote_port, client, &m.proxy_name);
+            registry.release_port(PortProtocol::Udp, remote_port, client, &m.proxy_name);
             anyhow::bail!("客户端已停止或已被替换，代理注册已取消");
         }
         // 把安全上下文传进去，让 UDP 数据面也过 ACL。
         if !spawn_udp_listener(udp, cfg, registry, client, m, remote_port).await {
-            registry.release_port(remote_port, client, &m.proxy_name);
+            registry.release_port(PortProtocol::Udp, remote_port, client, &m.proxy_name);
             anyhow::bail!("端口 {remote_port} 的占位在绑定期间已被回收，代理注册已取消");
         }
         client.add_proxy(m.proxy_name.clone(), Some(remote_port), slot);
@@ -548,7 +563,13 @@ async fn spawn_udp_listener(
         registry.security(),
         nfrp_common::config::clamp_udp_packet_size(cfg.udp_packet_size),
     );
-    if registry.attach_listener(remote_port, client, &m.proxy_name, handle.abort_handle()) {
+    if registry.attach_listener(
+        PortProtocol::Udp,
+        remote_port,
+        client,
+        &m.proxy_name,
+        handle.abort_handle(),
+    ) {
         return true;
     }
     handle.abort();
@@ -745,7 +766,8 @@ async fn proxy_accept_loop(listener: TcpListener, remote_port: u16, registry: Ar
                 // 每条新连接轮询挑一个；挑不到说明后端全掉了，直接关掉。
                 // 选**在途连接最少**的后端，并立刻给它记一条 ——
                 // 计数令牌一路带进 PendingUser，转发结束（或被拒）时自动减回去。
-                let Some((backend, load)) = registry.pick_and_hold(remote_port) else {
+                let Some((backend, load)) = registry.pick_and_hold(PortProtocol::Tcp, remote_port)
+                else {
                     debug!(%peer, port = remote_port, "端口没有可用后端，关闭连接");
                     continue;
                 };
@@ -921,7 +943,7 @@ mod tests {
         );
         let registry = Registry::unlimited();
         let port = registry
-            .pick_free_allowed_port(Some(&ranges), &[])
+            .pick_free_allowed_port(PortProtocol::Tcp, Some(&ranges), &[])
             .expect("交集内应能分配");
         assert!((32015..=32020).contains(&port), "分配到了交集外的 {port}");
     }
@@ -1020,7 +1042,7 @@ mod tests {
         let registry = Arc::new(Registry::unlimited());
         let client = test_client(&registry, "alice", Limit::unlimited());
         assert!(registry
-            .reserve_port(32140, "", "", "late", client.clone())
+            .reserve_port(PortProtocol::Tcp, 32140, "", "", "late", client.clone())
             .is_ok());
         // 模拟 bind await 期间被踢 / 被替换：cleanup_client 已把端口组收走
         registry.release_ports_of(&client);
@@ -1044,7 +1066,7 @@ mod tests {
         let registry = Arc::new(Registry::unlimited());
         let client = test_client(&registry, "alice", Limit::unlimited());
         assert!(registry
-            .reserve_port(32150, "", "", "late", client.clone())
+            .reserve_port(PortProtocol::Udp, 32150, "", "", "late", client.clone())
             .is_ok());
         registry.release_ports_of(&client);
         let cfg = bound_config("32150-32160");
@@ -1060,6 +1082,69 @@ mod tests {
             .await
             .expect("UDP socket 应已随任务退出而释放");
         drop(again);
+    }
+
+    /// Round 8：同一个数字的远端端口可以同时给 TCP 与 UDP 代理使用。
+    /// 从 `register_proxy` 入口验证真正的 bind / listener 注册，而不仅是注册表。
+    #[tokio::test]
+    async fn tcp_and_udp_proxies_can_share_the_same_remote_port() {
+        let registry = Arc::new(Registry::unlimited());
+        // 先选一个 TCP / UDP 都能 bind 的临时端口。Windows 上 TCP 与 UDP 的
+        // 临时端口排除区间可能不同：TCP 先 bind 到的端口偶尔会在 UDP 上报
+        // WSAEACCES，所以多重试几个候选，而不是拿第一个 TCP 临时端口硬用。
+        let mut selected = None;
+        for _ in 0..64 {
+            let udp_probe = match std::net::UdpSocket::bind("127.0.0.1:0") {
+                Ok(s) => s,
+                Err(_) => continue,
+            };
+            let candidate = udp_probe.local_addr().unwrap().port();
+            drop(udp_probe);
+            if std::net::TcpListener::bind(("127.0.0.1", candidate)).is_ok() {
+                selected = Some(candidate);
+                break;
+            }
+        }
+        let port = selected.expect("找不到 TCP / UDP 同时可用的临时端口");
+        let cfg = bound_config(&port.to_string());
+        let client = test_client(&registry, "alice", Limit::unlimited());
+
+        let tcp = register_proxy(
+            &cfg,
+            &registry,
+            &client,
+            &proxy("tcp", "alice.tcp-share", port),
+        )
+        .await
+        .expect("TCP 代理应能占用该端口");
+        assert!(
+            tcp.remote_addr.ends_with(&format!(":{port}")),
+            "{}",
+            tcp.remote_addr
+        );
+        let udp = register_proxy(
+            &cfg,
+            &registry,
+            &client,
+            &proxy("udp", "alice.udp-share", port),
+        )
+        .await
+        .expect("同号 UDP 代理必须能与 TCP 共用数字端口");
+        assert!(
+            udp.remote_addr.ends_with(&format!(":{port}/udp")),
+            "{}",
+            udp.remote_addr
+        );
+        assert_eq!(registry.backend_count(PortProtocol::Tcp, port), 1);
+        assert_eq!(registry.backend_count(PortProtocol::Udp, port), 1);
+
+        // 关闭其中一条只回收对应协议；另一条仍可用。
+        assert!(close_proxy_by_name(&registry, &client, "alice.tcp-share"));
+        assert_eq!(registry.backend_count(PortProtocol::Tcp, port), 0);
+        assert_eq!(registry.backend_count(PortProtocol::Udp, port), 1);
+        assert!(close_proxy_by_name(&registry, &client, "alice.udp-share"));
+        assert_eq!(registry.backend_count(PortProtocol::Udp, port), 0);
+        assert!(registry.reserved_ports().is_empty());
     }
 
     /// Round 5：注册时要把 `NewProxy` 的带宽字段存进 ClientState，并且

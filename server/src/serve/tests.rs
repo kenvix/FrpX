@@ -359,7 +359,9 @@ async fn 没填端口时从白名单自动分配() {
         "分配端口 {port} 必须落在 allowPorts"
     );
     assert!(
-        registry.pick(port).is_some(),
+        registry
+            .pick(crate::registry::PortProtocol::Tcp, port)
+            .is_some(),
         "端口表里应登记实际分配的端口"
     );
 }

@@ -31,6 +31,31 @@ pub fn random_identity_secret() -> String {
     buf.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// NLink 配置里 `resume_ttl = 0` 的文档默认值（秒）。
+pub const DEFAULT_RESUME_TTL_SECS: u64 = 30;
+/// NLink 配置里 `identity_ttl = 0` 的文档默认值（秒）。
+pub const DEFAULT_IDENTITY_TTL_SECS: u64 = 300;
+
+/// 配置的续传 TTL 规范化为最终生效值：0 折算默认 30，再限制到 `[5, 600]`。
+pub fn effective_resume_ttl(secs: u64) -> u64 {
+    let secs = if secs == 0 {
+        DEFAULT_RESUME_TTL_SECS
+    } else {
+        secs
+    };
+    secs.clamp(5, 600)
+}
+
+/// 配置的身份令牌 TTL 规范化为最终生效值：0 折算默认 300，再限制到 `[30, 3600]`。
+pub fn effective_identity_ttl(secs: u64) -> u64 {
+    let secs = if secs == 0 {
+        DEFAULT_IDENTITY_TTL_SECS
+    } else {
+        secs
+    };
+    secs.clamp(30, 3600)
+}
+
 /// 服务端 NLink 的只读运行期状态（热重载时整体替换）。
 pub struct NLinkRuntime {
     pub cfg: ServerNLinkConfig,
@@ -111,12 +136,24 @@ impl NLinkRuntime {
             && !self.limiter.is_empty()
     }
 
+    /// 续传状态保留时间（已应用 0=>默认 30 与 `[5, 600]` 边界）。
     pub fn resume_ttl(&self) -> Duration {
-        Duration::from_secs(self.cfg.resume_ttl.clamp(5, 600))
+        Duration::from_secs(self.resume_ttl_secs())
     }
 
+    /// 续传 TTL 的秒数（供签发续传令牌 / `PendingTokens` 使用，避免再拿原始配置）。
+    pub fn resume_ttl_secs(&self) -> u64 {
+        effective_resume_ttl(self.cfg.resume_ttl)
+    }
+
+    /// 身份令牌有效期（已应用 0=>默认 300 与 `[30, 3600]` 边界）。
     pub fn identity_ttl(&self) -> Duration {
-        Duration::from_secs(self.cfg.identity_ttl.clamp(30, 3600))
+        Duration::from_secs(self.identity_ttl_secs())
+    }
+
+    /// 身份令牌 TTL 的秒数（供签发身份令牌使用）。
+    pub fn identity_ttl_secs(&self) -> u64 {
+        effective_identity_ttl(self.cfg.identity_ttl)
     }
 
     /// 协商结果是否包含某一项能力。
@@ -414,13 +451,41 @@ mod tests {
     }
 
     #[test]
-    fn ttl_有上下界() {
-        let mut cfg = ServerConfig::default();
-        cfg.nlink.resume_ttl = 100_000;
-        cfg.nlink.enable = true;
-        cfg.nlink.features = vec!["resume".into()];
-        let rt = NLinkRuntime::from_config(&cfg, "t");
-        assert_eq!(rt.resume_ttl(), Duration::from_secs(600));
+    fn ttl_零值用文档默认值且有上下界() {
+        // (配置值, 期望 resume 秒, 期望 identity 秒)
+        for (resume, expected_resume, identity, expected_identity) in [
+            (0, 30, 0, 300),
+            (1, 5, 1, 30),
+            (30, 30, 300, 300),
+            (100_000, 600, 100_000, 3600),
+        ] {
+            let mut cfg = ServerConfig::default();
+            cfg.nlink.resume_ttl = resume;
+            cfg.nlink.identity_ttl = identity;
+            cfg.nlink.enable = true;
+            cfg.nlink.features = vec!["resume".into(), "identity".into()];
+            let rt = NLinkRuntime::from_config(&cfg, "t");
+            assert_eq!(
+                rt.resume_ttl(),
+                Duration::from_secs(expected_resume),
+                "resume_ttl={resume} 应折算/限制为 {expected_resume}"
+            );
+            assert_eq!(
+                rt.resume_ttl_secs(),
+                expected_resume,
+                "签发续传令牌用的秒数必须与生效 TTL 一致"
+            );
+            assert_eq!(
+                rt.identity_ttl(),
+                Duration::from_secs(expected_identity),
+                "identity_ttl={identity} 应折算/限制为 {expected_identity}"
+            );
+            assert_eq!(
+                rt.identity_ttl_secs(),
+                expected_identity,
+                "签发身份令牌用的秒数必须与生效 TTL 一致"
+            );
+        }
     }
 
     #[test]

@@ -220,7 +220,7 @@ impl Server for GatewayServer {
             forward: Arc::new(Mutex::new(None)),
             cancel: watch::channel(false).0,
             first_channel: None,
-            connected_at: Instant::now(),
+            authenticated_at: None,
             setup: Arc::new(SetupState::default()),
             pending_exec: None,
             tunnel_started: false,
@@ -241,8 +241,11 @@ struct GatewayHandler {
     /// SSH 会话结束时通知隧道任务退出。
     cancel: watch::Sender<bool>,
     first_channel: Option<Channel<Msg>>,
-    /// 连接/认证开始时刻：3 秒 setup 死线从这里算起。
-    connected_at: Instant,
+    /// SSH 认证完成时刻：3 秒 setup 死线从这里算起。
+    ///
+    /// 不能用 TCP accept 时刻：握手/认证本身可能因为网络慢、公钥认证往返
+    /// 耗时超过 3 秒，那样连接刚认证完就会立刻被判超时。
+    authenticated_at: Option<Instant>,
     /// 是否已收到 `tcpip-forward` / `exec` 的位图。
     setup: Arc<SetupState>,
     /// 先收到的 exec 命令（等 `tcpip-forward` 到达后再真正启动隧道）。
@@ -297,10 +300,15 @@ impl Handler for GatewayHandler {
     }
 
     async fn auth_succeeded(&mut self, session: &mut Session) -> Result<(), Self::Error> {
-        // 上游从 SSH handshake 完成后开始计时；这里用连接建立时刻 + 3s，若握手
-        // 本身耗时过长则认证完成后立刻进入超时判断。
-        let remaining =
-            (self.connected_at + SSH_SETUP_TIMEOUT).saturating_duration_since(Instant::now());
+        // 上游 `waitForwardAddrAndExtraPayload(..., 3*time.Second)` 是在 SSH
+        // 认证完成后才开始计时；这里同样从 `auth_succeeded` 时刻起算，
+        // 保证慢握手 / 延迟认证后仍拿到完整 3 秒的 setup 窗口。
+        let authenticated_at = Instant::now();
+        self.authenticated_at = Some(authenticated_at);
+        let remaining = self
+            .authenticated_at
+            .map(|at| (at + SSH_SETUP_TIMEOUT).saturating_duration_since(Instant::now()))
+            .unwrap_or(SSH_SETUP_TIMEOUT);
         let setup = self.setup.clone();
         let handle = session.handle();
         let mut cancel = self.cancel.subscribe();
@@ -1119,6 +1127,60 @@ mod tests {
             elapsed < Duration::from_secs(6),
             "deadline 之后应立即关闭，而不是挂到 inactivity_timeout：{elapsed:?}"
         );
+    }
+
+    /// Round 8：3 秒 setup 死线必须从 **SSH 认证完成**起算，而不是 TCP accept。
+    ///
+    /// 先建立 TCP 连接但故意延迟 3.5 秒才开始 SSH 握手/认证；认证完成后
+    /// 仍应拥有完整的 3 秒窗口去发送 `tcpip-forward` + `exec`。
+    /// 旧实现从 accept 时刻计时，认证完成时余量已归零，会立刻断开。
+    #[tokio::test]
+    async fn ssh_setup_deadline_starts_after_auth_not_tcp_accept() {
+        let (port, key_path, server) = start_gateway().await;
+        // 只建立 TCP 连接：服务端此时已 accept 并创建 handler，但认证尚未开始。
+        let socket = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("TCP 连接");
+        tokio::time::sleep(Duration::from_millis(3500)).await;
+
+        // 延迟 3.5 秒后才完成 SSH 握手与 none 认证。
+        let mut ssh = client::connect_stream(client_config(), socket, AcceptAnyKey)
+            .await
+            .expect("延迟后 SSH 握手");
+        let auth = ssh.authenticate_none("v0").await.expect("none 认证");
+        assert!(matches!(auth, client::AuthResult::Success), "{auth:?}");
+
+        // 旧实现会在认证完成后立刻用 sleep(0) 触发超时；新实现应保留完整
+        // setup 窗口，认证后 500ms 仍必须在线。
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(
+            !ssh.is_closed(),
+            "认证完成后应获得完整的 3 秒 setup 窗口，不能因握手耗时被立即关闭"
+        );
+
+        let proxy_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind proxy port");
+        let proxy_port = proxy_listener.local_addr().unwrap().port();
+        drop(proxy_listener);
+        ssh.tcpip_forward("127.0.0.1", proxy_port as u32)
+            .await
+            .expect("延迟认证后的 tcpip_forward");
+        let channel = ssh
+            .channel_open_session()
+            .await
+            .expect("延迟认证后的 channel_open_session");
+        channel
+            .exec(
+                true,
+                format!("tcp --remote_port {proxy_port} -u v0 --token test-token"),
+            )
+            .await
+            .expect("延迟认证后的 exec");
+
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let closed = ssh.is_closed();
+        server.abort();
+        let _ = std::fs::remove_file(&key_path);
+        assert!(!closed, "延迟握手后按认证时刻起算的 setup 不应提前关闭");
     }
 
     /// 只发 `tcpip-forward` 不发 `exec`，同样不满足 setup 条件 → 关。

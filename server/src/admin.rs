@@ -17,7 +17,7 @@ use tokio::sync::oneshot;
 
 use crate::{
     pool::{ClientState, CtrlCmd},
-    registry::Registry,
+    registry::{PortProtocol, Registry},
 };
 
 /// 等客户端回执的最长时间。
@@ -203,9 +203,11 @@ pub async fn remove_proxy(registry: &Arc<Registry>, run_id: &str, name: &str) ->
     // 面板显示"生效代理 -37"，管理员据此判断异常的能力被破坏。
     //
     // 参照：`serve.rs` 的 `CloseProxy` 分支也是同样的写法问题（一并在本轮修了）。
+    // `stop_proxy` 会把代理从表里摘掉，协议要在它之前取。
+    let proto = PortProtocol::for_proxy_type(&client.proxy_type(&wire_name));
     if let Some(port) = client.stop_proxy(&wire_name) {
         registry.metrics().proxies_active.dec();
-        registry.release_port(port, &client, &wire_name);
+        registry.release_port(proto, port, &client, &wire_name);
     }
 
     // 客户端那侧：失败也只是它表里多留一条（服务端已经不放流量进来了），
