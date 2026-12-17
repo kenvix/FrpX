@@ -448,6 +448,20 @@ impl Registry {
         self.clients.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 
+    /// 定期清理所有客户端池里的超时空闲连接 / 排队用户。
+    pub fn reap_client_pools(&self) {
+        let clients: Vec<Arc<ClientState>> = self
+            .clients
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .cloned()
+            .collect();
+        for c in clients {
+            c.reap_pool();
+        }
+    }
+
     /// 占用端口（或加入某个 group 共享它）。
     ///
     /// 规则与官方 frps 一致：
@@ -563,6 +577,27 @@ impl Registry {
         {
             pg.handle = Some(handle);
         }
+    }
+
+    /// `remotePort = 0` 时按 `allowPorts`（空 = 全端口）选择一个尚未被占用的
+    /// 候选端口；最终是否可用由调用方的 bind 结果决定。
+    pub fn pick_free_allowed_port(
+        &self,
+        allow: &[nfrp_common::config::PortRange],
+        skip: &[u16],
+    ) -> Option<u16> {
+        let g = self.ports.lock().unwrap_or_else(|e| e.into_inner());
+        if allow.is_empty() {
+            return (1024..=u16::MAX).find(|p| !g.contains_key(p) && !skip.contains(p));
+        }
+        for r in allow {
+            for p in r.start..=r.end {
+                if !g.contains_key(&p) && !skip.contains(&p) {
+                    return Some(p);
+                }
+            }
+        }
+        None
     }
 
     /// 归还端口；同组还有其他后端时只是把自己摘掉。

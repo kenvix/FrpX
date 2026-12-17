@@ -369,7 +369,9 @@ pub async fn connect_with_tls(
     let attempts = HANDSHAKE_ATTEMPTS.max(1);
     let mut last: Option<anyhow::Error> = None;
     for attempt in 1..=attempts {
-        match connect_with_timeout_config(server, bind, cfg.clone(), server_name, HANDSHAKE_TIMEOUT).await {
+        match connect_with_timeout_config(server, bind, cfg.clone(), server_name, HANDSHAKE_TIMEOUT)
+            .await
+        {
             Ok(v) => return Ok(v),
             Err(e) => {
                 if attempt < attempts {

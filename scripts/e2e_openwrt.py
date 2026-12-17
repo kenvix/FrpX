@@ -43,7 +43,7 @@ sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
 ROOT = Path(__file__).resolve().parent.parent
 TOKEN = "openwrt-e2e-token"
-OFFICIAL_VERSION = "0.71.0"
+OFFICIAL_VERSION = "0.72.1"
 OFFICIAL_URL = (
     "https://github.com/fatedier/frp/releases/download/"
     f"v{OFFICIAL_VERSION}/frp_{OFFICIAL_VERSION}_linux_amd64.tar.gz"

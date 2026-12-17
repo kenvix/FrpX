@@ -352,8 +352,7 @@ pub(super) async fn handle_control(
     // 续传命中后，本次控制连接从"暂停"恢复为在线。
     client.set_suspended(false);
 
-    let mut _guard =
-        ClientGuard::new_with_owner(registry.clone(), run_id.clone(), client.clone());
+    let mut _guard = ClientGuard::new_with_owner(registry.clone(), run_id.clone(), client.clone());
 
     let mut hb_ticker = tokio::time::interval(Duration::from_secs(5));
     let mut last_seen = Instant::now();

@@ -97,25 +97,25 @@ impl ServerLink {
                 } else {
                     cfg.tls_server_name.as_str()
                 };
-                let tls_cfg = frp::tls::client_tls_config_from_options(&frp::tls::ClientTlsOptions {
-                    enable: cfg.tls_enable,
-                    server_name,
-                    disable_custom_first_byte: true,
-                    verify: cfg.tls_verify_server_cert,
-                    trusted_ca_file: &cfg.tls_trusted_ca_file,
-                    use_system_ca: cfg.tls_use_system_ca,
-                    client_cert_file: &cfg.tls_cert_file,
-                    client_key_file: &cfg.tls_key_file,
-                })?;
-                let (endpoint, conn) =
-                    frp::quic::connect_with_tls(
-                        &addr,
-                        None,
-                        nfrp_common::nlink::ALPN,
-                        tls_cfg,
+                let tls_cfg =
+                    frp::tls::client_tls_config_from_options(&frp::tls::ClientTlsOptions {
+                        enable: cfg.tls_enable,
                         server_name,
-                    )
-                    .await?;
+                        disable_custom_first_byte: true,
+                        verify: cfg.tls_verify_server_cert,
+                        trusted_ca_file: &cfg.tls_trusted_ca_file,
+                        use_system_ca: cfg.tls_use_system_ca,
+                        client_cert_file: &cfg.tls_cert_file,
+                        client_key_file: &cfg.tls_key_file,
+                    })?;
+                let (endpoint, conn) = frp::quic::connect_with_tls(
+                    &addr,
+                    None,
+                    nfrp_common::nlink::ALPN,
+                    tls_cfg,
+                    server_name,
+                )
+                .await?;
                 Ok::<_, anyhow::Error>((addr, endpoint, conn))
             }
             .await;

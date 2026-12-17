@@ -202,7 +202,14 @@ async fn run_session(
     // 和链路上的第三方。
     let seen_ips = Arc::new(SeenVisitorIps::default());
 
-    let udp_task = {
+    struct AbortOnDrop(tokio::task::JoinHandle<()>);
+    impl Drop for AbortOnDrop {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+
+    let udp_task = AbortOnDrop({
         let udp = udp.clone();
         let seen_ips = seen_ips.clone();
         // `proxy_name` 是 `&str`，而 spawn 的任务要求 `'static`
@@ -246,7 +253,7 @@ async fn run_session(
                 }
             }
         })
-    };
+    });
 
     let mut keepalive = interval(KEEPALIVE_INTERVAL);
     keepalive.tick().await; // 丢掉立即触发的那次
@@ -309,7 +316,7 @@ async fn run_session(
         }
     };
 
-    udp_task.abort();
+    udp_task.0.abort();
     result
 }
 

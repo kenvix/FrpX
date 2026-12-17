@@ -55,6 +55,8 @@ mod tests {
         assert!(s.contains("go_goroutines "), "{s}");
         assert!(s.contains("go_info{"), "{s}");
         assert!(!s.contains("frp_"), "{s}");
-        assert!(s.lines().any(|l| l.starts_with("# TYPE go_goroutines gauge")));
+        assert!(s
+            .lines()
+            .any(|l| l.starts_with("# TYPE go_goroutines gauge")));
     }
 }

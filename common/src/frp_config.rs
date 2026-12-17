@@ -2026,8 +2026,14 @@ bindPort = 9000
             "serverAddr = \"example.com\"\n[transport.tls]\nenable = true\nuseSystemCa = true\n",
         )
         .unwrap();
-        assert!(cfg.tls_use_system_ca, "useSystemCa 必须从 transport.tls 搬到字段并生效");
-        assert!(cfg.unsupported_fields.is_empty(), "已实现的键不能再报未实现");
+        assert!(
+            cfg.tls_use_system_ca,
+            "useSystemCa 必须从 transport.tls 搬到字段并生效"
+        );
+        assert!(
+            cfg.unsupported_fields.is_empty(),
+            "已实现的键不能再报未实现"
+        );
 
         // wss 自带 TLS，官方允许 useSystemCa（即便 transport.tls.enable=false）。
         let wss = parse_client_toml(
@@ -2048,7 +2054,10 @@ bindPort = 9000
         let err = parse_server_toml("[transport.tls]\nuseSystemCa = true\n")
             .unwrap_err()
             .to_string();
-        assert!(err.contains("only supported in frpc transport.tls"), "{err}");
+        assert!(
+            err.contains("only supported in frpc transport.tls"),
+            "{err}"
+        );
 
         let err = parse_client_toml(
             "serverAddr = \"example.com\"\n[webServer.tls]\nuseSystemCa = true\n",

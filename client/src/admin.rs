@@ -172,11 +172,21 @@ fn admin_base(cfg: &ClientConfig) -> Result<String> {
         );
     }
     let host = cfg.web_server.effective_addr();
-    Ok(format!("http://{host}:{}", cfg.web_server.port))
+    let host = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    };
+    let scheme = if cfg.web_server.tls.is_enabled() {
+        "https"
+    } else {
+        "http"
+    };
+    Ok(format!("{scheme}://{host}:{}", cfg.web_server.port))
 }
 
 /// 读配置、算出管理界面地址。
-fn load_admin_base(a: &AdminArgs) -> Result<String> {
+fn load_admin_cfg(a: &AdminArgs) -> Result<(ClientConfig, String)> {
     let path = a
         .config
         .clone()
@@ -186,14 +196,40 @@ fn load_admin_base(a: &AdminArgs) -> Result<String> {
     }
     let cfg =
         ClientConfig::load(&path).with_context(|| format!("读取配置 {} 失败", path.display()))?;
-    admin_base(&cfg)
+    let base = admin_base(&cfg)?;
+    Ok((cfg, base))
+}
+
+fn admin_headers(cfg: &ClientConfig, csrf: bool) -> Vec<(String, String)> {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    let mut h = Vec::new();
+    if !cfg.web_server.user.is_empty() || !cfg.web_server.password.is_empty() {
+        let raw = format!("{}:{}", cfg.web_server.user, cfg.web_server.password);
+        h.push((
+            "Authorization".to_string(),
+            format!("Basic {}", STANDARD.encode(raw.as_bytes())),
+        ));
+    }
+    if csrf {
+        h.push(("X-Nfrp-Client".to_string(), "1".to_string()));
+    }
+    h
+}
+
+fn header_refs(h: &[(String, String)]) -> Vec<(&str, &str)> {
+    h.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect()
 }
 
 /// `status` 子命令：打印运行中客户端的状态（走本地管理界面 API）。
 pub(crate) async fn cmd_status(a: &AdminArgs) -> Result<()> {
-    let base = load_admin_base(a)?;
+    let (cfg, base) = load_admin_cfg(a)?;
     let url = format!("{base}/api/status");
-    let resp = nfrp_common::httpc::get(&url, &[], &Default::default())
+    let headers = admin_headers(&cfg, false);
+    let opts = nfrp_common::httpc::Options {
+        insecure_skip_verify: cfg.web_server.tls.is_enabled(),
+        ..Default::default()
+    };
+    let resp = nfrp_common::httpc::get(&url, &header_refs(&headers), &opts)
         .await
         .with_context(|| format!("请求 {url} 失败（客户端没在跑？或 [webServer] 地址不对）"))?;
     println!("{}", String::from_utf8_lossy(&resp.body));
@@ -205,9 +241,14 @@ pub(crate) async fn cmd_status(a: &AdminArgs) -> Result<()> {
 
 /// `stop` 子命令：让运行中的客户端退出（走本地管理界面 API）。
 pub(crate) async fn cmd_stop(a: &AdminArgs) -> Result<()> {
-    let base = load_admin_base(a)?;
+    let (cfg, base) = load_admin_cfg(a)?;
     let url = format!("{base}/api/stop");
-    let resp = nfrp_common::httpc::request("POST", &url, &[], None, &Default::default())
+    let headers = admin_headers(&cfg, true);
+    let opts = nfrp_common::httpc::Options {
+        insecure_skip_verify: cfg.web_server.tls.is_enabled(),
+        ..Default::default()
+    };
+    let resp = nfrp_common::httpc::request("POST", &url, &header_refs(&headers), None, &opts)
         .await
         .with_context(|| format!("请求 {url} 失败（客户端没在跑？或 [webServer] 地址不对）"))?;
     println!("{}", String::from_utf8_lossy(&resp.body).trim());

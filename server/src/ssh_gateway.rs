@@ -125,7 +125,7 @@ pub async fn run(
     registry: Arc<Registry>,
     security: Arc<SecurityContext>,
     bind_addr: &str,
-) -> Result<()> {
+) -> Result<tokio::task::JoinHandle<()>> {
     let g = cfg.ssh_tunnel_gateway.clone();
     validate_config(&cfg)?;
     let host_key = load_or_generate_host_key(&g)?;
@@ -149,6 +149,8 @@ pub async fn run(
         auth_rejection_time: Duration::from_millis(300),
         auth_rejection_time_initial: Some(Duration::from_millis(0)),
         inactivity_timeout: Some(Duration::from_secs(60 * 60 * 24)),
+        nodelay: true,
+        keepalive_interval: Some(Duration::from_secs(30)),
         ..Default::default()
     });
     let mut server = GatewayServer {
@@ -159,12 +161,12 @@ pub async fn run(
     };
     // 绑定已经成功才返回；这样“端口被占用”会在启动阶段直接报出来，
     // 而不是在后台任务里悄悄失败、面板看起来一切正常。
-    tokio::spawn(async move {
+    let handle = tokio::spawn(async move {
         if let Err(e) = server.run_on_socket(config, &listener).await {
             warn!("SSH 网关监听循环退出：{e}");
         }
     });
-    Ok(())
+    Ok(handle)
 }
 
 struct GatewayServer {

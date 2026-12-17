@@ -320,7 +320,16 @@ pub(crate) async fn run_session(deps: SessionDeps) -> Result<()> {
         .unwrap_or_else(|e| e.into_inner())
         .clone();
     let handshake = async {
-        match handshake_once(&cfg, &link, &token_source, &nlink, true, previous_login_run_id.as_deref()).await {
+        match handshake_once(
+            &cfg,
+            &link,
+            &token_source,
+            &nlink,
+            true,
+            previous_login_run_id.as_deref(),
+        )
+        .await
+        {
             Ok(v) => Ok(v),
             // 自动回退：对端不认 preamble 时（官方 frps 会把 `NFRPLNK1` 当成
             //   v1 消息头直接报错），立刻用标准模式重连一次。用户只会在日志里
@@ -328,7 +337,15 @@ pub(crate) async fn run_session(deps: SessionDeps) -> Result<()> {
             Err(e) if nlink.want_preamble() => {
                 warn!("NLink 握手未成功（对端可能不支持扩展层），自动回退标准模式：{e:#}");
                 nlink.mark_fallback();
-                handshake_once(&cfg, &link, &token_source, &nlink, false, previous_login_run_id.as_deref()).await
+                handshake_once(
+                    &cfg,
+                    &link,
+                    &token_source,
+                    &nlink,
+                    false,
+                    previous_login_run_id.as_deref(),
+                )
+                .await
             }
             Err(e) => Err(e),
         }
@@ -397,12 +414,15 @@ pub(crate) async fn run_session(deps: SessionDeps) -> Result<()> {
         .as_ref()
         .map(|h| web::SessionGuard::new(h.clone(), web_tx));
 
+    // 以 ProxyTable 的当前快照为准（而非启动时的 cfg.proxies）：管理界面
+    // 动态新增/删除的代理会在重连后按最新状态重新注册。
+    let active_proxies = proxies.list();
     // xtcp 真 P2P：只有配置了 p2p_port 才建立打洞中枢
     let (p2p_route, mut punch_rx) = match p2p::setup(&cfg).await {
         Some((route, rx)) => (Some(route), Some(rx)),
         None => (None, None),
     };
-    if p2p_route.is_none() && cfg.proxies.iter().any(|p| p.proxy_type == "xtcp") {
+    if p2p_route.is_none() && active_proxies.iter().any(|p| p.proxy_type == "xtcp") {
         warn!("有 xtcp 代理但未配置 p2p_port，xtcp 将退化为中继（与 stcp 相同）");
     }
 
@@ -425,7 +445,7 @@ pub(crate) async fn run_session(deps: SessionDeps) -> Result<()> {
     // 剥一层再查表；万一遇到不回显前缀的实现，strip 对不带前缀的名字也是恒等的。
     // 代理表由 `main` 建好传进来（与本地管理界面共用同一张），这里**不重建** ——
     // 重建会把界面上刚加进去的代理抹掉。
-    for p in &cfg.proxies {
+    for p in &active_proxies {
         let mut msg = NewProxy::from_config(p, &cfg.user);
         // 官方语义：`[transport].useEncryption` 是**客户端级**开关，作用于所有代理。
         // 代理级字段是 NFRP 的扩展（允许单条代理单独开），两者取或。
@@ -437,7 +457,7 @@ pub(crate) async fn run_session(deps: SessionDeps) -> Result<()> {
     }
 
     let mut pending: std::collections::HashSet<String> =
-        cfg.proxies.iter().map(|p| p.name.clone()).collect();
+        active_proxies.iter().map(|p| p.name.clone()).collect();
     while !pending.is_empty() {
         let event = tokio::time::timeout(Duration::from_secs(15), conn.recv_event())
             .await

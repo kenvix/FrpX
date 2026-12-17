@@ -48,8 +48,6 @@
 //!
 //! 代价是每条 TUN 多一个线程 —— VirtualNet 每个进程只有**一个** TUN，
 //! 这个代价可以接受，换来的是整条读路径没有 unsafe 并发。
-#![cfg(target_os = "windows")]
-
 use std::ffi::c_void;
 use std::io;
 use std::pin::Pin;

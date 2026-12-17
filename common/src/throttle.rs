@@ -148,21 +148,33 @@ where
     let (ar, aw) = tokio::io::split(a);
     let (br, bw) = tokio::io::split(b);
 
-    let t1 = tokio::spawn(copy_one(ar, bw, up));
-    let t2 = tokio::spawn(copy_one(br, aw, down));
+    struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+    impl<T> Drop for AbortOnDrop<T> {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+    let mut t1 = AbortOnDrop(tokio::spawn(copy_one(ar, bw, up)));
+    let mut t2 = AbortOnDrop(tokio::spawn(copy_one(br, aw, down)));
 
     // 一个方向结束（对端 EOF）后，另一个方向通常也会很快结束。
     // 给它 10 秒收尾是为了拿到准确的回程字节数；超时就直接取消 ——
     // 有些服务端收到半关闭并不会主动断开，死等会把连接挂住。
-    let up_bytes = match t1.await {
+    let up_bytes = match (&mut t1.0).await {
         Ok(r) => r?,
         Err(e) => return Err(std::io::Error::other(e)),
     };
-    match tokio::time::timeout(Duration::from_secs(10), t2).await {
+    match tokio::time::timeout(Duration::from_secs(10), &mut t2.0).await {
         Ok(Ok(Ok(down))) => Ok((up_bytes, down)),
         Ok(Ok(Err(e))) => Err(e),
         Ok(Err(e)) => Err(std::io::Error::other(e)),
-        Err(_) => Ok((up_bytes, 0)),
+        Err(_) => {
+            // 超时后必须显式 abort 并 await，确保另一方向持有的两个
+            // split half 与 128 KiB 缓冲真正释放（仅 drop JoinHandle 会 detach）。
+            t2.0.abort();
+            let _ = (&mut t2.0).await;
+            Ok((up_bytes, 0))
+        }
     }
 }
 

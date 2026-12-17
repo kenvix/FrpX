@@ -25,7 +25,11 @@ const AUTH_FAIL_DELAY: Duration = Duration::from_millis(200);
 const METRICS_CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
 
 /// 启动 metricsServer（明文 HTTP）。
-pub async fn run(listener: TcpListener, cfg: Arc<MetricsServerConfig>, metrics: Option<MetricsHandler>) {
+pub async fn run(
+    listener: TcpListener,
+    cfg: Arc<MetricsServerConfig>,
+    metrics: Option<MetricsHandler>,
+) {
     run_with_tls(listener, cfg, metrics, None).await;
 }
 
@@ -98,7 +102,14 @@ where
         Ok(Ok(req)) => req,
         Ok(Err(e)) => return Err(e.into()),
         Err(_) => {
-            respond(&mut stream, 408, "text/plain; charset=utf-8", b"Request Timeout\n", &[]).await?;
+            respond(
+                &mut stream,
+                408,
+                "text/plain; charset=utf-8",
+                b"Request Timeout\n",
+                &[],
+            )
+            .await?;
             return Ok(());
         }
     };
@@ -111,21 +122,21 @@ where
 
     if path == "/metrics" {
         let Some(handler) = metrics else {
-            return respond(&mut stream, 404, "text/plain; charset=utf-8", b"Not Found\n", &[]).await;
+            return respond(
+                &mut stream,
+                404,
+                "text/plain; charset=utf-8",
+                b"Not Found\n",
+                &[],
+            )
+            .await;
         };
         if !authorized(&cfg, &req) {
             return unauthorized(&mut stream).await;
         }
         let body = handler();
         let body = if head_only { "" } else { body.as_str() };
-        return respond(
-            &mut stream,
-            200,
-            METRICS_CONTENT_TYPE,
-            body.as_bytes(),
-            &[],
-        )
-        .await;
+        return respond(&mut stream, 200, METRICS_CONTENT_TYPE, body.as_bytes(), &[]).await;
     }
 
     if cfg.pprof_enable && is_enabled_pprof_path(path) {
@@ -135,7 +146,14 @@ where
         return handle_pprof(&mut stream, &req).await;
     }
 
-    respond(&mut stream, 404, "text/plain; charset=utf-8", b"Not Found\n", &[]).await
+    respond(
+        &mut stream,
+        404,
+        "text/plain; charset=utf-8",
+        b"Not Found\n",
+        &[],
+    )
+    .await
 }
 
 fn authorized(cfg: &MetricsServerConfig, req: &http1::Request) -> bool {
@@ -282,7 +300,8 @@ mod tests {
         let (mut a, mut b) = tokio::io::duplex(16 * 1024);
         let cfg2 = cfg.clone();
         let task = tokio::spawn(async move {
-            let _ = handle_connection(&mut b, cfg2, Some(Arc::new(|| "# HELP test ok\n".into()))).await;
+            let _ =
+                handle_connection(&mut b, cfg2, Some(Arc::new(|| "# HELP test ok\n".into()))).await;
         });
         a.write_all(req.as_bytes()).await.unwrap();
         let mut out = Vec::new();
@@ -305,7 +324,10 @@ mod tests {
         assert!(r.starts_with("HTTP/1.1 200"), "{r}");
         let r = call(c.clone(), &request("/metrics", None)).await;
         assert!(r.starts_with("HTTP/1.1 401"), "{r}");
-        assert!(r.contains("WWW-Authenticate: Basic realm=\"Restricted\""), "{r}");
+        assert!(
+            r.contains("WWW-Authenticate: Basic realm=\"Restricted\""),
+            "{r}"
+        );
         let ok = basic("monitor", "secret");
         let r = call(c.clone(), &request("/metrics", Some(&ok))).await;
         assert!(r.starts_with("HTTP/1.1 200"), "{r}");
@@ -313,22 +335,38 @@ mod tests {
         assert!(r.ends_with("# HELP test ok\n"), "{r}");
         // 只配密码也必须鉴权。
         let c2 = cfg("", "secret", false);
-        assert!(call(c2.clone(), &request("/metrics", None)).await.starts_with("HTTP/1.1 401"));
+        assert!(call(c2.clone(), &request("/metrics", None))
+            .await
+            .starts_with("HTTP/1.1 401"));
         let onlypw = basic("", "secret");
-        assert!(call(c2, &request("/metrics", Some(&onlypw))).await.starts_with("HTTP/1.1 200"));
+        assert!(call(c2, &request("/metrics", Some(&onlypw)))
+            .await
+            .starts_with("HTTP/1.1 200"));
     }
 
     #[tokio::test]
     async fn pprof_routes_are_exact_and_opt_in() {
         let c = cfg("", "", true);
-        assert!(call(c.clone(), &request("/debug/pprof/", None)).await.starts_with("HTTP/1.1 200"));
-        assert!(call(c.clone(), &request("/debug/pprof/goroutine", None)).await.starts_with("HTTP/1.1 200"));
+        assert!(call(c.clone(), &request("/debug/pprof/", None))
+            .await
+            .starts_with("HTTP/1.1 200"));
+        assert!(call(c.clone(), &request("/debug/pprof/goroutine", None))
+            .await
+            .starts_with("HTTP/1.1 200"));
         // 官方 metricsServer **不**注册 cmdline / unknown。
-        assert!(call(c.clone(), &request("/debug/pprof/cmdline", None)).await.starts_with("HTTP/1.1 404"));
-        assert!(call(c.clone(), &request("/debug/pprof/unknown", None)).await.starts_with("HTTP/1.1 404"));
+        assert!(call(c.clone(), &request("/debug/pprof/cmdline", None))
+            .await
+            .starts_with("HTTP/1.1 404"));
+        assert!(call(c.clone(), &request("/debug/pprof/unknown", None))
+            .await
+            .starts_with("HTTP/1.1 404"));
         // 未开启 pprof 时 /debug/pprof/ 返回 404。
         let off = cfg("", "", false);
-        assert!(call(off, &request("/debug/pprof/", None)).await.starts_with("HTTP/1.1 404"));
-        assert!(call(c, &request("/", None)).await.starts_with("HTTP/1.1 404"));
+        assert!(call(off, &request("/debug/pprof/", None))
+            .await
+            .starts_with("HTTP/1.1 404"));
+        assert!(call(c, &request("/", None))
+            .await
+            .starts_with("HTTP/1.1 404"));
     }
 }

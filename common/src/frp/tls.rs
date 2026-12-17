@@ -77,9 +77,7 @@ pub fn server_config() -> Result<Arc<rustls::ServerConfig>> {
         .context("装载服务端证书失败")?;
 
     let cfg = Arc::new(cfg);
-    let mut slot = SERVER_TLS_CONFIG
-        .write()
-        .unwrap_or_else(|e| e.into_inner());
+    let mut slot = SERVER_TLS_CONFIG.write().unwrap_or_else(|e| e.into_inner());
     if let Some(existing) = slot.as_ref() {
         return Ok(existing.clone());
     }
@@ -147,9 +145,7 @@ pub fn configure_server_tls(cert_file: &str, key_file: &str, trusted_ca_file: &s
     };
     // `server_config()` 可能已经按默认配置生成过自签证书（比如单元测试或
     // QUIC 配置先于 serve 启动），在尚未安装显式文件时允许替换这份默认值。
-    let mut slot = SERVER_TLS_CONFIG
-        .write()
-        .unwrap_or_else(|e| e.into_inner());
+    let mut slot = SERVER_TLS_CONFIG.write().unwrap_or_else(|e| e.into_inner());
     let mut files = CONFIGURED_TLS_FILES
         .write()
         .unwrap_or_else(|e| e.into_inner());
@@ -277,7 +273,9 @@ pub fn client_config_verifying_official(
         add_trusted_ca_file(&mut roots, trusted_ca_file)?;
     }
     if roots.is_empty() {
-        bail!("要校验对端证书，但一个可信 CA 都没有（useSystemCa / trustedCaFile 均未提供可用证书）");
+        bail!(
+            "要校验对端证书，但一个可信 CA 都没有（useSystemCa / trustedCaFile 均未提供可用证书）"
+        );
     }
     build_verifying_client_config(roots, server_name, client_cert_file, client_key_file)
 }
@@ -318,7 +316,11 @@ fn load_native_root_certificates(roots: &mut rustls::RootCertStore) -> Result<us
                 .join("; ")
         );
     }
-    tracing::debug!(count = added, ignored, "已装载操作系统根证书（useSystemCa = true）");
+    tracing::debug!(
+        count = added,
+        ignored,
+        "已装载操作系统根证书（useSystemCa = true）"
+    );
     Ok(added)
 }
 
@@ -469,7 +471,12 @@ pub fn server_config_from_pem_with_ca(
 ) -> Result<Arc<rustls::ServerConfig>> {
     let certs = load_pem_cert_chain(crt_path)?;
     let key = load_pem_private_key(key_path)?;
-    server_config_from_material(certs, key, trusted_ca_file, &format!("{crt_path} / {key_path}"))
+    server_config_from_material(
+        certs,
+        key,
+        trusted_ca_file,
+        &format!("{crt_path} / {key_path}"),
+    )
 }
 
 fn server_config_from_material(
@@ -478,7 +485,6 @@ fn server_config_from_material(
     trusted_ca_file: &str,
     source: &str,
 ) -> Result<Arc<rustls::ServerConfig>> {
-
     let builder = rustls::ServerConfig::builder_with_provider(crypto_provider())
         .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
         .map_err(|e| anyhow!("TLS 协议版本配置失败：{e}"))?;
@@ -507,9 +513,9 @@ fn load_client_ca_verifier(
         .into_iter()
         .filter(|(l, _)| l.eq_ignore_ascii_case("CERTIFICATE"))
     {
-        roots.add(CertificateDer::from(der)).with_context(|| {
-            format!("{trusted_ca_file} 里的第 {} 张 CA 证书无法解析", n + 1)
-        })?;
+        roots
+            .add(CertificateDer::from(der))
+            .with_context(|| format!("{trusted_ca_file} 里的第 {} 张 CA 证书无法解析", n + 1))?;
         n += 1;
     }
     if n == 0 {
@@ -958,14 +964,11 @@ mod tests {
         let (_osc, _osk, _occ, _ock, other_ca) = write_mtls_pki(&other_d);
 
         let server_cfg = server_config_from_pem(&sc, &sk).unwrap();
-        let good =
-            client_config_verifying_official(&ca, "localhost", "", "", false).unwrap();
+        let good = client_config_verifying_official(&ca, "localhost", "", "", false).unwrap();
         let mut server = rustls::ServerConnection::new(server_cfg).unwrap();
-        let mut client = rustls::ClientConnection::new(
-            good,
-            ServerName::try_from("localhost").unwrap(),
-        )
-        .unwrap();
+        let mut client =
+            rustls::ClientConnection::new(good, ServerName::try_from("localhost").unwrap())
+                .unwrap();
         assert!(
             drive_tls_handshake(&mut client, &mut server),
             "只配 trustedCaFile 时必须验证且接受该 CA 签发的服务端证书"
@@ -975,11 +978,9 @@ mod tests {
         let wrong =
             client_config_verifying_official(&other_ca, "localhost", "", "", false).unwrap();
         let mut server = rustls::ServerConnection::new(server_cfg).unwrap();
-        let mut client = rustls::ClientConnection::new(
-            wrong,
-            ServerName::try_from("localhost").unwrap(),
-        )
-        .unwrap();
+        let mut client =
+            rustls::ClientConnection::new(wrong, ServerName::try_from("localhost").unwrap())
+                .unwrap();
         assert!(
             !drive_tls_handshake(&mut client, &mut server),
             "未开 useSystemCa 时不能因为附带 webpki 根就放过不匹配的 CA"

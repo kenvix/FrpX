@@ -59,7 +59,7 @@ from pathlib import Path
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
 ROOT = Path(__file__).resolve().parent.parent
-OFFICIAL_VERSION = "0.71.0"
+OFFICIAL_VERSION = "0.72.1"
 TOKEN = "interop-reverse-token"
 CACHE_DIR = ROOT / "tmp" / "interop-cache"
 RESULTS: list[tuple[str, bool, str]] = []

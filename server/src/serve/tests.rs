@@ -310,10 +310,10 @@ async fn max_ports_per_client_为零时不限制() {
     assert!(!err.contains("maxPortsPerClient"), "0 语义是不限制：{err}");
 }
 
-/// `remote_port = 0` 时优先报"必须指定 remote_port"，而不是
-/// 那句让人摸不着头脑的"端口 0 不在白名单内"。
+/// `remote_port = 0` 时从 allowPorts 里原子选一个空闲端口并报告实际端口
+/// （官方 `TCPPortManager.Acquire(..., 0)`）。
 #[tokio::test]
-async fn 没填端口时报的是必须指定而不是白名单() {
+async fn 没填端口时从白名单自动分配() {
     let registry = Arc::new(Registry::unlimited());
     let client = client_with(Limit::unlimited(), &registry);
     let cfg = Arc::new(ServerConfig {
@@ -321,12 +321,22 @@ async fn 没填端口时报的是必须指定而不是白名单() {
         ..Default::default()
     });
 
-    let err = register_proxy(&cfg, &registry, &client, &tcp_proxy("noport", 0))
+    let out = register_proxy(&cfg, &registry, &client, &tcp_proxy("noport", 0))
         .await
-        .expect_err("没端口必须被拒")
-        .to_string();
-    assert!(err.contains("remote_port"), "{err}");
-    assert!(!err.contains("allowPorts"), "{err}");
+        .expect("remote_port=0 必须自动分配可用端口");
+    let port = out
+        .remote_addr
+        .rsplit_once(':')
+        .and_then(|(_, p)| p.parse::<u16>().ok())
+        .expect("remote_addr 应带分配到的实际端口");
+    assert!(
+        (20000..=30000).contains(&port),
+        "分配端口 {port} 必须落在 allowPorts"
+    );
+    assert!(
+        registry.pick(port).is_some(),
+        "端口表里应登记实际分配的端口"
+    );
 }
 
 /// `detailedErrorsToClient = false` 时回给客户端的必须是短句，

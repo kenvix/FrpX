@@ -41,11 +41,11 @@ pub async fn connect(
     _tls_to_target: Option<&str>,
 ) -> Result<BoxStream> {
     if proxy_url.trim().is_empty() {
-        return Ok(Box::pin(
-            TcpStream::connect((host, port))
-                .await
-                .with_context(|| format!("连接 {host}:{port} 失败"))?,
-        ));
+        let stream = TcpStream::connect((host, port))
+            .await
+            .with_context(|| format!("连接 {host}:{port} 失败"))?;
+        let _ = stream.set_nodelay(true);
+        return Ok(Box::pin(stream));
     }
 
     let (scheme, rest) = proxy_url
@@ -63,11 +63,11 @@ pub async fn connect(
 
     match scheme.as_str() {
         "http" | "https" => {
-            let mut stream: BoxStream = Box::pin(
-                TcpStream::connect((phost.as_str(), pport))
-                    .await
-                    .with_context(|| format!("连接代理 {phost}:{pport} 失败"))?,
-            );
+            let raw = TcpStream::connect((phost.as_str(), pport))
+                .await
+                .with_context(|| format!("连接代理 {phost}:{pport} 失败"))?;
+            let _ = raw.set_nodelay(true);
+            let mut stream: BoxStream = Box::pin(raw);
             if scheme == "https" {
                 let name = rustls::pki_types::ServerName::try_from(phost.clone())
                     .map_err(|e| anyhow!("无效的代理主机名 {phost}：{e:?}"))?;
@@ -86,6 +86,7 @@ pub async fn connect(
             let stream = TcpStream::connect((phost.as_str(), pport))
                 .await
                 .with_context(|| format!("连接 SOCKS5 代理 {phost}:{pport} 失败"))?;
+            let _ = stream.set_nodelay(true);
             let boxed: BoxStream = Box::pin(stream);
             socks5_connect(boxed, userinfo, host, port).await
         }

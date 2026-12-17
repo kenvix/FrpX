@@ -997,6 +997,15 @@ impl ClientState {
             .len()
     }
 
+    /// 周期清理：不能只等下一次 submit 才 reap，否则安静的连接会一直滞留
+    /// 超时的空闲工作连接 / 排队用户（以及其 fd 与配额）。
+    pub fn reap_pool(&self) {
+        self.pool
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .reap(self.idle_timeout, self.user_conn_timeout);
+    }
+
     /// 注销一个代理并释放它占的名额（客户端主动 `CloseProxy`）。
     ///
     /// 返回它占用的公网端口（如果有）。**调用方必须拿这个端口去

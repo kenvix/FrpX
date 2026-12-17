@@ -890,7 +890,7 @@ pub fn legacy_server_to_value(text: &str) -> Result<Value> {
         out,
         common,
         "nat_hole_analysis_data_reserve_hours",
-        "nat_hole_analysis_data_reserve_hours",
+        "nathole_analysis_data_reserve_hours",
     )?;
     put_str(out, common, "tls_cert_file", "certFile");
     put_str(out, common, "tls_key_file", "keyFile");
@@ -913,8 +913,18 @@ pub fn legacy_server_to_value(text: &str) -> Result<Value> {
     let mut oidc = toml::Table::new();
     put_str(&mut oidc, common, "oidc_issuer", "issuer");
     put_str(&mut oidc, common, "oidc_audience", "audience");
-    put_bool(&mut oidc, common, "oidc_skip_expiry_check", "skipExpiryCheck")?;
-    put_bool(&mut oidc, common, "oidc_skip_issuer_check", "skipIssuerCheck")?;
+    put_bool(
+        &mut oidc,
+        common,
+        "oidc_skip_expiry_check",
+        "skipExpiryCheck",
+    )?;
+    put_bool(
+        &mut oidc,
+        common,
+        "oidc_skip_issuer_check",
+        "skipIssuerCheck",
+    )?;
     if !oidc.is_empty() {
         auth.insert("oidc".to_string(), Value::Table(oidc));
     }
@@ -1702,5 +1712,110 @@ udp_packet_size = 1500
         )
         .unwrap();
         assert_eq!(cfg.server_addr, "x");
+    }
+
+    #[test]
+    fn ini_0721_conversion_gaps_are_mapped() {
+        let c = parse_client(
+            r#"
+[common]
+server_addr = 127.0.0.1
+authentication_method = oidc
+authenticate_heartbeats = true
+authenticate_new_work_conns = true
+oidc_client_id = cid
+oidc_client_secret = sec
+oidc_audience = aud
+oidc_scope = scope
+oidc_token_endpoint_url = https://idp/token
+oidc_additional_foo = bar
+tls_cert_file = c.pem
+tls_key_file = k.pem
+tls_trusted_ca_file = ca.pem
+dns_server = 8.8.8.8
+http_proxy = http://127.0.0.1:8080
+nat_hole_stun_server = stun.example:3478
+udp_packet_size = 1400
+includes = a.toml,b.toml
+admin_addr = 127.0.0.1
+admin_port = 7400
+admin_user = u
+admin_pwd = p
+assets_dir = /srv/assets
+pprof_enable = true
+"#,
+        )
+        .unwrap();
+        assert_eq!(c.auth.method, crate::security::AuthMethod::Oidc);
+        assert_eq!(c.auth.additional_scopes.len(), 2);
+        assert_eq!(c.auth.oidc.client_id, "cid");
+        assert_eq!(c.auth.oidc.client_secret, "sec");
+        assert_eq!(c.auth.oidc.token_endpoint_url, "https://idp/token");
+        assert_eq!(
+            c.auth.oidc.additional_endpoint_params.get("foo"),
+            Some(&"bar".to_string())
+        );
+        assert_eq!(c.tls_cert_file, "c.pem");
+        assert_eq!(c.tls_key_file, "k.pem");
+        assert_eq!(c.tls_trusted_ca_file, "ca.pem");
+        assert_eq!(c.dns_server, "8.8.8.8");
+        assert_eq!(c.proxy_url, "http://127.0.0.1:8080");
+        assert_eq!(c.nat_hole_stun_server, "stun.example:3478");
+        assert_eq!(c.udp_packet_size, 1400);
+        assert_eq!(c.includes, vec!["a.toml".to_string(), "b.toml".to_string()]);
+        assert_eq!(c.web_server.port, 7400);
+        assert_eq!(c.web_server.user, "u");
+        assert!(c.web_server.pprof_enable);
+
+        let s = parse_server(
+            r#"
+[common]
+bind_addr = 127.0.0.1
+bind_port = 7000
+authentication_method = oidc
+oidc_issuer = https://idp
+oidc_audience = aud
+oidc_skip_expiry_check = true
+authenticate_heartbeats = true
+tls_cert_file = s.pem
+tls_key_file = sk.pem
+tls_trusted_ca_file = ca.pem
+tls_only = true
+kcp_bind_port = 7001
+quic_bind_port = 7002
+udp_packet_size = 1400
+nat_hole_analysis_data_reserve_hours = 24
+dashboard_addr = 127.0.0.1
+dashboard_port = 7500
+dashboard_user = admin
+dashboard_pwd = pw
+enable_prometheus = true
+pprof_enable = true
+dashboard_tls_mode = true
+dashboard_tls_cert_file = /tmp/dc.pem
+dashboard_tls_key_file = /tmp/dk.pem
+"#,
+        )
+        .unwrap();
+        assert_eq!(s.auth.method, crate::security::AuthMethod::Oidc);
+        assert_eq!(s.auth.oidc.issuer, "https://idp");
+        assert_eq!(s.auth.oidc.audience, "aud");
+        assert!(s.auth.oidc.skip_expiry_check);
+        assert!(s.auth.check_heartbeats());
+        assert_eq!(s.tls_cert_file, "s.pem");
+        assert_eq!(s.tls_key_file, "sk.pem");
+        assert_eq!(s.tls_trusted_ca_file, "ca.pem");
+        assert!(s.effective_tls_force());
+        assert_eq!(s.kcp_bind_port, Some(7001));
+        assert_eq!(s.quic_bind_port, Some(7002));
+        assert_eq!(s.udp_packet_size, 1400);
+        assert_eq!(s.nathole_analysis_data_reserve_hours, 24);
+        assert_eq!(s.effective_dashboard_addr(), "127.0.0.1");
+        assert_eq!(s.effective_dashboard_port(), Some(7500));
+        assert!(s.enable_prometheus);
+        assert!(s.effective_pprof_enable());
+        assert!(s.web_server.tls.is_configured());
+        assert_eq!(s.web_server.tls.cert_file, "/tmp/dc.pem");
+        assert_eq!(s.web_server.tls.key_file, "/tmp/dk.pem");
     }
 }

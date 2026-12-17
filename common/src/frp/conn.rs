@@ -770,16 +770,7 @@ pub async fn client_handshake_with(
     pre: Option<nlink::Preamble>,
 ) -> Result<(FrpConn, String, bool, msg::NfrpCaps)> {
     client_handshake_with_run_id(
-        stream,
-        version,
-        cred,
-        client_id,
-        user,
-        metas,
-        pool_count,
-        caps,
-        pre,
-        None,
+        stream, version, cred, client_id, user, metas, pool_count, caps, pre, None,
     )
     .await
 }

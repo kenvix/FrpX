@@ -214,51 +214,77 @@ async fn register_tcp(
     m: &nfrp_common::frp::msg::NewProxy,
     slot: Permit,
 ) -> Result<String> {
-    if m.remote_port == 0 {
-        anyhow::bail!("tcp 代理必须指定 remote_port");
-    }
     // 数据面端口跟随 `proxyBindAddr`（官方
     //   `ports.NewManager("tcp", cfg.ProxyBindAddr, ...)` 与 tcp.go 的
     //   `net.Listen(..., ProxyBindAddr, ...)`；留空 = `bindAddr`）。
     let proxy_host = cfg.effective_proxy_bind_addr();
-    // group 共享端口时**只有第一个成员**能 bind，后来者直接复用已有监听器：
-    // 再 bind 一次必然是 `Address already in use`，组里就永远只剩一个后端。
-    let claim = registry
-        .reserve_port(
-            m.remote_port,
+    let requested_port = m.remote_port;
+    let mut tried: Vec<u16> = Vec::new();
+    loop {
+        let remote_port = if requested_port == 0 {
+            registry
+                .pick_free_allowed_port(&cfg.allow_ports, &tried)
+                .ok_or_else(|| anyhow!("no available port"))?
+        } else {
+            requested_port
+        };
+        // group 共享端口时**只有第一个成员**能 bind，后来者直接复用已有监听器：
+        // 再 bind 一次必然是 `Address already in use`，组里就永远只剩一个后端。
+        let claim = match registry.reserve_port(
+            remote_port,
             &m.group,
             &m.group_key,
             &m.proxy_name,
             client.clone(),
-        )
-        .map_err(|e| anyhow!("{e}"))?;
-
-    if claim == PortClaim::Fresh {
-        let addr = util::resolve_addr(&format!("{proxy_host}:{}", m.remote_port))
-            .await
-            .with_context(|| format!("解析 {proxy_host}:{} 失败", m.remote_port))?;
-        let listener = match TcpListener::bind(addr).await {
-            Ok(l) => l,
+        ) {
+            Ok(c) => c,
             Err(e) => {
-                registry.release_port(m.remote_port, client, &m.proxy_name);
-                return Err(e).with_context(|| format!("监听 {addr} 失败"));
+                if requested_port == 0 && tried.len() < 32 {
+                    tried.push(remote_port);
+                    continue;
+                }
+                return Err(anyhow!("{e}"));
             }
         };
 
-        let remote_port = m.remote_port;
-        let registry2 = registry.clone();
-        let handle = tokio::spawn(async move {
-            proxy_accept_loop(listener, remote_port, registry2).await;
-        });
-        // 监听器交给**端口**（而不是这个客户端）托管：组里其他成员还在时，
-        // 创建者掉线不该把端口一起带走。
-        registry.attach_listener(m.remote_port, handle.abort_handle());
-    }
+        if claim == PortClaim::Fresh {
+            let addr = match util::resolve_addr(&format!("{proxy_host}:{remote_port}")).await {
+                Ok(a) => a,
+                Err(e) => {
+                    registry.release_port(remote_port, client, &m.proxy_name);
+                    if requested_port == 0 && tried.len() < 32 {
+                        tried.push(remote_port);
+                        continue;
+                    }
+                    return Err(e).with_context(|| format!("解析 {proxy_host}:{remote_port} 失败"));
+                }
+            };
+            let listener = match TcpListener::bind(addr).await {
+                Ok(l) => l,
+                Err(e) => {
+                    registry.release_port(remote_port, client, &m.proxy_name);
+                    if requested_port == 0 && tried.len() < 32 {
+                        tried.push(remote_port);
+                        continue;
+                    }
+                    return Err(e).with_context(|| format!("监听 {addr} 失败"));
+                }
+            };
 
-    client.add_proxy(m.proxy_name.clone(), Some(m.remote_port), slot);
-    client.set_proxy_flags(&m.proxy_name, m.use_encryption, m.use_compression);
-    client.set_proxy_type(&m.proxy_name, &m.proxy_type);
-    Ok(format!("{proxy_host}:{}", m.remote_port))
+            let registry2 = registry.clone();
+            let handle = tokio::spawn(async move {
+                proxy_accept_loop(listener, remote_port, registry2).await;
+            });
+            // 监听器交给**端口**（而不是这个客户端）托管：组里其他成员还在时，
+            // 创建者掉线不该把端口一起带走。
+            registry.attach_listener(remote_port, handle.abort_handle());
+        }
+
+        client.add_proxy(m.proxy_name.clone(), Some(remote_port), slot);
+        client.set_proxy_flags(&m.proxy_name, m.use_encryption, m.use_compression);
+        client.set_proxy_type(&m.proxy_name, &m.proxy_type);
+        return Ok(format!("{proxy_host}:{remote_port}"));
+    }
 }
 
 /// UDP：绑定 UDP 端口 + 维持一条专用工作连接。
@@ -269,61 +295,72 @@ async fn register_udp(
     m: &nfrp_common::frp::msg::NewProxy,
     slot: Permit,
 ) -> Result<String> {
-    if m.remote_port == 0 {
-        anyhow::bail!("udp 代理必须指定 remote_port");
-    }
     // 数据面端口跟随 `proxyBindAddr`（官方 udp.go：
     //   `ResolveUDPAddr(..., ProxyBindAddr, ...)`；留空 = `bindAddr`）。
     let proxy_host = cfg.effective_proxy_bind_addr();
-    // 同 tcp：只有第一个成员负责绑定，后来者复用。
-    //
-    // 但 UDP 的 group 负载均衡这里**明确不做**：UDP 是无连接的，一条工作连接
-    // 要负责一整套来源地址的报文，按连接轮询会把同一个会话的报文拆到不同后端去，
-    // 结果比不均衡还糟。与其让它"看着配了却没生效"，不如直接说清楚。
-    let claim = registry
-        .reserve_port(
-            m.remote_port,
+    let requested_port = m.remote_port;
+    let mut tried: Vec<u16> = Vec::new();
+    loop {
+        let remote_port = if requested_port == 0 {
+            registry
+                .pick_free_allowed_port(&cfg.allow_ports, &tried)
+                .ok_or_else(|| anyhow!("no available port"))?
+        } else {
+            requested_port
+        };
+        // 同 tcp：只有第一个成员负责绑定，后来者复用。UDP 的 group
+        // 负载均衡不实现（无连接会话会被拆散）。
+        let claim = match registry.reserve_port(
+            remote_port,
             &m.group,
             &m.group_key,
             &m.proxy_name,
             client.clone(),
-        )
-        .map_err(|e| anyhow!("{e}"))?;
-    if claim == PortClaim::Joined {
-        registry.release_port(m.remote_port, client, &m.proxy_name);
-        anyhow::bail!(
-            "端口 {} 已被同组 [{}] 的其他代理占用；UDP 暂不支持 group 负载均衡，请改用 tcp",
-            m.remote_port,
-            m.group
-        );
-    }
-
-    let udp = match udp_proxy::bind_udp(proxy_host, m.remote_port).await {
-        Ok(u) => u,
-        Err(e) => {
-            registry.release_port(m.remote_port, client, &m.proxy_name);
-            return Err(e);
+        ) {
+            Ok(c) => c,
+            Err(e) => {
+                if requested_port == 0 && tried.len() < 32 {
+                    tried.push(remote_port);
+                    continue;
+                }
+                return Err(anyhow!("{e}"));
+            }
+        };
+        if claim == PortClaim::Joined {
+            registry.release_port(remote_port, client, &m.proxy_name);
+            anyhow::bail!(
+                "端口 {} 已被同组 [{}] 的其他代理占用；UDP 暂不支持 group 负载均衡，请改用 tcp",
+                remote_port,
+                m.group
+            );
         }
-    };
-    // 把安全上下文传进去，让 UDP 数据面也过 ACL。
-    let handle = udp_proxy::spawn(
-        Arc::new(udp),
-        m.proxy_name.clone(),
-        client.clone(),
-        registry.security(),
-        nfrp_common::config::clamp_udp_packet_size(cfg.udp_packet_size),
-    );
-    registry.attach_listener(m.remote_port, handle.abort_handle());
-    client.add_proxy(m.proxy_name.clone(), Some(m.remote_port), slot);
-    // udp 此前漏记数据面标志与代理类型。
-    //
-    // tcp / stcp / xtcp 都在注册后写了这两项，只有 udp 没写 —— 于是
-    // `proxy_flags()` 永远返回 (false,false)、`proxy_type()` 返回空串。
-    // udp 的数据面由 `udp_proxy` 自己处理加解密，但类型缺失会直接影响
-    // `NewUserConn` 插件与面板/审计里的类型展示，口径必须与其它类型一致。
-    client.set_proxy_flags(&m.proxy_name, m.use_encryption, m.use_compression);
-    client.set_proxy_type(&m.proxy_name, &m.proxy_type);
-    Ok(format!("{proxy_host}:{}/udp", m.remote_port))
+
+        let udp = match udp_proxy::bind_udp(proxy_host, remote_port).await {
+            Ok(u) => u,
+            Err(e) => {
+                registry.release_port(remote_port, client, &m.proxy_name);
+                if requested_port == 0 && tried.len() < 32 {
+                    tried.push(remote_port);
+                    continue;
+                }
+                return Err(e);
+            }
+        };
+        // 把安全上下文传进去，让 UDP 数据面也过 ACL。
+        let handle = udp_proxy::spawn(
+            Arc::new(udp),
+            m.proxy_name.clone(),
+            client.clone(),
+            registry.security(),
+            nfrp_common::config::clamp_udp_packet_size(cfg.udp_packet_size),
+        );
+        registry.attach_listener(remote_port, handle.abort_handle());
+        client.add_proxy(m.proxy_name.clone(), Some(remote_port), slot);
+        // udp 此前漏记数据面标志与代理类型。
+        client.set_proxy_flags(&m.proxy_name, m.use_encryption, m.use_compression);
+        client.set_proxy_type(&m.proxy_name, &m.proxy_type);
+        return Ok(format!("{proxy_host}:{remote_port}/udp"));
+    }
 }
 
 /// http / https / tcpmux：把域名注册进虚拟主机路由表（都不需要额外端口）。

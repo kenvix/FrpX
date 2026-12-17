@@ -350,7 +350,11 @@ async fn main() -> Result<()> {
         // 这里必须 `bail!` 而不是"起了任务再在里面 return" —— 那样端口已经
         // 绑上了、监听已经在跑，日志写着"已拒绝启动"而实际开着，比不检查更糟。
         check_web_server_is_safe(&cfg)?;
-        let addr = format!("{}:{}", cfg.web_server.effective_addr(), cfg.web_server.port);
+        let addr = format!(
+            "{}:{}",
+            cfg.web_server.effective_addr(),
+            cfg.web_server.port
+        );
         let listener = tokio::net::TcpListener::bind(&addr)
             .await
             .with_context(|| {
@@ -394,17 +398,22 @@ async fn main() -> Result<()> {
         let addr = format!("{}:{}", ms.effective_addr(), ms.port);
         let listener = tokio::net::TcpListener::bind(&addr)
             .await
-            .with_context(|| format!("客户端 metricsServer 绑定 {addr} 失败（检查 [metricsServer] 的 addr / port）"))?;
+            .with_context(|| {
+                format!(
+                    "客户端 metricsServer 绑定 {addr} 失败（检查 [metricsServer] 的 addr / port）"
+                )
+            })?;
         let tls_acceptor = match ms.tls.files()? {
             Some((cert, key)) => {
                 let tls = nfrp_common::frp::tls::server_config_from_pem_with_ca(cert, key, "")
-                    .with_context(|| format!("加载客户端 metricsServer HTTPS 证书失败（{cert} / {key}）"))?;
+                    .with_context(|| {
+                        format!("加载客户端 metricsServer HTTPS 证书失败（{cert} / {key}）")
+                    })?;
                 Some(tokio_rustls::TlsAcceptor::from(tls))
             }
             None => None,
         };
-        let handler: nfrp_common::metrics_http::MetricsHandler =
-            Arc::new(runtime_metrics::render);
+        let handler: nfrp_common::metrics_http::MetricsHandler = Arc::new(runtime_metrics::render);
         if let Some(acceptor) = tls_acceptor {
             tokio::spawn(nfrp_common::metrics_http::run_with_tls(
                 listener,

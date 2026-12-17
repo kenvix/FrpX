@@ -264,6 +264,9 @@ impl<S: AsyncRead + Unpin> HttpIo<S> {
                 // 结尾的 trailer（可能为空行）
                 loop {
                     let trailer = self.read_line().await?;
+                    if out.len().saturating_add(trailer.len()).saturating_add(2) > MAX_BODY {
+                        bail!("chunked trailer 超过 {MAX_BODY} 字节");
+                    }
                     out.extend_from_slice(trailer.as_bytes());
                     out.extend_from_slice(b"\r\n");
                     if trailer.is_empty() {

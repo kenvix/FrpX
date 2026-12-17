@@ -193,6 +193,10 @@ impl StartupTasks {
     {
         self.0.push(tokio::spawn(fut));
     }
+
+    fn track(&mut self, handle: tokio::task::JoinHandle<()>) {
+        self.0.push(handle);
+    }
 }
 
 impl Drop for StartupTasks {
@@ -224,6 +228,19 @@ pub async fn serve_on_with(
 ) -> Result<()> {
     let addr = listener.local_addr().context("取不到监听地址")?;
     let mut tasks = StartupTasks::default();
+    // 池超时清理不能依赖“下一次 submit 恰好到来”：静默的客户端会让超时
+    // 空闲工作连接及其 fd 滞留到下一次流量。
+    {
+        let reg = registry.clone();
+        tasks.spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(1));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                ticker.tick().await;
+                reg.reap_client_pools();
+            }
+        });
+    }
 
     // 自定义证书 / mTLS。必须在任何 accept_server 之前安装。
     frp::tls::configure_server_tls(
@@ -304,7 +321,7 @@ pub async fn serve_on_with(
         );
         let cfg_q = cfg.clone();
         let reg_q = registry.clone();
-        frp::quic::spawn_stream_acceptor(endpoint, move |stream, peer| {
+        let accept_handle = frp::quic::spawn_stream_acceptor(endpoint, move |stream, peer| {
             let cfg = cfg_q.clone();
             let registry = reg_q.clone();
             async move {
@@ -324,6 +341,7 @@ pub async fn serve_on_with(
                 }
             }
         });
+        tasks.track(accept_handle);
     }
 
     // ---- NLink 续传过期回收 ----
@@ -443,8 +461,10 @@ pub async fn serve_on_with(
     #[cfg(feature = "ssh_gateway")]
     if cfg.ssh_tunnel_gateway.enabled() {
         let bind_addr = cfg.bind_addr.clone();
-        crate::ssh_gateway::run(cfg.clone(), registry.clone(), security.clone(), &bind_addr)
-            .await?;
+        let handle =
+            crate::ssh_gateway::run(cfg.clone(), registry.clone(), security.clone(), &bind_addr)
+                .await?;
+        tasks.track(handle);
     }
 
     // xtcp 真 P2P：牵线用的 UDP 端口（不配置时 xtcp 自动退化成中继）
@@ -716,8 +736,10 @@ pub async fn serve_on_with(
             .with_context(|| format!("解析 metricsServer 地址 {ms_addr}:{} 失败", ms.port))?;
         let tls_acceptor = match ms.tls.files()? {
             Some((cert, key)) => {
-                let tls = frp::tls::server_config_from_pem_with_ca(cert, key, "")
-                    .with_context(|| format!("加载 metricsServer HTTPS 证书失败（{cert} / {key}）"))?;
+                let tls =
+                    frp::tls::server_config_from_pem_with_ca(cert, key, "").with_context(|| {
+                        format!("加载 metricsServer HTTPS 证书失败（{cert} / {key}）")
+                    })?;
                 Some(tokio_rustls::TlsAcceptor::from(tls))
             }
             None => None,
@@ -744,6 +766,11 @@ pub async fn serve_on_with(
         tokio::select! {
             accepted = listener.accept() => {
                 let (stream, peer) = accepted.context("accept 失败")?;
+                // 小包（控制消息 / yamux / 工作连接握手）不能被 Nagle +
+                // delayed ACK 拖几十毫秒。
+                if let Err(e) = stream.set_nodelay(true) {
+                    debug!(%peer, "设置主端口 TCP_NODELAY 失败：{e}");
+                }
                 // 主端口 TCP keepalive（官方 `tcpKeepalive`：
                 // 官方在 `bind_port` 主监听器上 `SetKeepAlive`，作用范围一致）。
                 // `0` = 不打开（项目约定）。
