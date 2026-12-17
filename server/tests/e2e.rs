@@ -1010,6 +1010,9 @@ async fn sudp_visitor_is_rejected_by_new_user_conn_plugin() {
     tokio::spawn(async move { while _visitor_ctrl.recv_msg().await.ok().flatten().is_some() {} });
 
     let stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    // Round 6：visitor 连接的真实来源地址（不是占位的 0.0.0.0:0）要进
+    // `NewUserConn.remote_addr`，与官方 frps 把 visitor 连接当 userConn 一致。
+    let visitor_peer = stream.local_addr().unwrap().to_string();
     let (_tunnel, leftover) = conn::client_visitor_conn(
         Box::pin(stream),
         WireVersion::V2,
@@ -1036,7 +1039,10 @@ async fn sudp_visitor_is_rejected_by_new_user_conn_plugin() {
     assert_eq!(req["content"]["user"]["run_id"], provider_run);
     assert_eq!(req["content"]["proxy_name"], "provider.udpsvc");
     assert_eq!(req["content"]["proxy_type"], "sudp");
-    assert_eq!(req["content"]["remote_addr"], "0.0.0.0:0");
+    assert_eq!(
+        req["content"]["remote_addr"], visitor_peer,
+        "visitor 的 NewUserConn.remote_addr 必须是 visitor 连接的对端地址，不能是 0.0.0.0:0"
+    );
 
     // 被拒后工作连接不能收到 StartWorkConn（中继没有启动）。
     let work_result = tokio::time::timeout(Duration::from_secs(5), work_rx.recv())

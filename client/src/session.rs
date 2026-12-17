@@ -612,9 +612,14 @@ pub(crate) async fn run_session(deps: SessionDeps) -> Result<()> {
                             Some((raw, proxy)) => {
                                 debug!(proxy = %raw, "本端作为 provider 参与打洞");
                                 let cfg = cfg.clone();
+                                // 私有 P2P 直连与中继工作连接 / 插件共用同一个
+                                // 代理级 limiter（`ProxyTable` 按代理只建一份）。
+                                let limiter = proxies.bandwidth_limiter(&raw);
                                 tokio::spawn(async move {
                                     let proxy = (*proxy).clone();
-                                    if let Err(e) = p2p::serve_as_provider(cfg, proxy, m).await {
+                                    if let Err(e) =
+                                        p2p::serve_as_provider(cfg, proxy, m, limiter).await
+                                    {
                                         debug!("xtcp 打洞未成功（访客会回退中继）：{e:#}");
                                     }
                                 });

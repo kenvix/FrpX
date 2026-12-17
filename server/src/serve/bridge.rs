@@ -12,7 +12,7 @@
 //! 字节数只由 `record_bytes` 写入、`Drop` 读取；`relay_sudp_frames` 中每条
 //! `FrpConn` 只被一个协程独占。
 
-use std::sync::Arc;
+use std::{net::SocketAddr, sync::Arc};
 
 use anyhow::{Context, Result};
 use nfrp_common::{
@@ -97,7 +97,10 @@ pub(super) struct NewUserConnCtx {
     pub proxy_type: String,
     pub client_user: String,
     pub client_run_id: String,
-    pub remote_addr: String,
+    /// 真实用户连接的来源地址（普通用户连接是 accept 到的对端；visitor 则是
+    /// visitor 连接的对端）。`NewUserConn` 的 `remote_addr` 与 `StartWorkConn`
+    /// 的 `src_addr/src_port` 都从这里取，不能再写死 `0.0.0.0:0`。
+    pub peer: SocketAddr,
 }
 
 /// 所有用户连接共用的官方 `[[httpPlugins]]` `NewUserConn` 闸。
@@ -122,7 +125,7 @@ pub(super) async fn gate_new_user_conn(registry: &Registry, ctx: &NewUserConnCtx
         "user": info,
         "proxy_name": ctx.proxy,
         "proxy_type": ctx.proxy_type,
-        "remote_addr": ctx.remote_addr,
+        "remote_addr": ctx.peer.to_string(),
     });
     if let Err(e) = plugins
         .handle_mutable(nfrp_common::plugin::OP_NEW_USER_CONN, content)
@@ -154,7 +157,7 @@ pub fn spawn_bridge(user: PendingUser, work: WorkItem, registry: Arc<Registry>) 
             proxy_type: user.proxy_type.clone(),
             client_user: user.client_user.clone(),
             client_run_id: user.client_run_id.clone(),
-            remote_addr: user.peer.to_string(),
+            peer: user.peer,
         };
         if gate_new_user_conn(&registry, &ctx).await.is_err() {
             return;
@@ -367,6 +370,10 @@ async fn sudp_bridge(
         .send_msg(&FrpMessage::StartWorkConn(StartWorkConn {
             // 必须用**线上全名**（带 `{user}.` 前缀），客户端按它查本地代理表
             proxy_name: ctx.proxy.clone(),
+            // visitor（SUDP）同样要把真实访客来源地址带给 provider：否则
+            // 客户端那边的 PROXY 头 / 插件 remote_addr 只能拿到 0.0.0.0:0。
+            src_addr: ctx.peer.ip().to_string(),
+            src_port: ctx.peer.port(),
             ..Default::default()
         }))
         .await

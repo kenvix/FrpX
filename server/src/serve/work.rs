@@ -420,6 +420,7 @@ pub(super) async fn handle_visitor(
     msg: NewVisitorConn,
     registry: Arc<Registry>,
     cfg: Arc<ServerConfig>,
+    peer: SocketAddr,
 ) -> Result<()> {
     let proxy_name = msg.proxy_name.clone();
 
@@ -624,14 +625,14 @@ pub(super) async fn handle_visitor(
         info!(proxy = %proxy_name, kind = "sudp", "SUDP visitor 接入成功，开始 UDP 帧中继");
         let (enc, comp) = entry.client.proxy_flags(&proxy_name);
         // 与普通 visitor（stcp / xtcp）走 `spawn_bridge` 时相同的 `NewUserConn`
-        // 插件内容；`remote_addr` 也沿用 visitor 路径的 `PendingUser.peer` 占位值
-        // `0.0.0.0:0`，保证 SUDP 与 stcp / xtcp 在插件眼里完全一致。
+        // 插件内容。来源地址用 visitor 连接的对端（与官方 frps 把 visitor
+        // 连接当 userConn 的 `RemoteAddr()` 一致），不再写死 0.0.0.0:0。
         let gate = NewUserConnCtx {
             proxy: proxy_name.clone(),
             proxy_type: entry.proxy_type.clone(),
             client_user: entry.client.user.clone(),
             client_run_id: entry.client.run_id(),
-            remote_addr: SocketAddr::from(([0, 0, 0, 0], 0)).to_string(),
+            peer,
         };
         let bandwidth_limiter = entry.client.proxy_bandwidth_limiter(&proxy_name);
         spawn_sudp_bridge(
@@ -663,7 +664,9 @@ pub(super) async fn handle_visitor(
         // visitor 没有公网端口概念
         remote_port: 0,
         stream: Box::pin(PrefixedStream::new(leftover, stream)),
-        peer: SocketAddr::from(([0, 0, 0, 0], 0)),
+        // visitor 连接的对端地址：provider 侧的 StartWorkConn.src / 插件
+        // remote_addr 都要靠它，0.0.0.0:0 会使 PROXY 头与客户端 IP 全部丢失。
+        peer,
         at: Instant::now(),
         slot,
         queue_permit: None,
@@ -672,4 +675,282 @@ pub(super) async fn handle_visitor(
     info!(proxy = %proxy_name, kind = %entry.proxy_type, "visitor 接入成功，开始中继");
     spawn_bridge(user, work, registry.clone());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    //! Round 6：visitor 连接的真实来源地址必须一路带进 `PendingUser.peer` 与
+    //! SUDP 的 `NewUserConnCtx.peer` / `StartWorkConn.src_*`。
+    //!
+    //! 修前这里写死 `0.0.0.0:0` ⇒ provider 的 frpc 收到的 `src_addr` 是
+    //! `0.0.0.0` / `src_port=0`，于是 PROXY 头被整个跳过、插件 `NewUserConn`
+    //! 的 `remote_addr` 永远是 `0.0.0.0:0`。
+
+    use super::*;
+    use crate::{pool::WorkItem, visitor::VisitorEntry};
+    use nfrp_common::{
+        config::{HttpPluginConfig, ServerConfig},
+        frp::{
+            msg::{auth_key, NewVisitorConn, NewVisitorConnResp, StartWorkConn},
+            WireVersion,
+        },
+        plugin::{PluginManager, OP_NEW_USER_CONN},
+    };
+    use std::time::Duration;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+
+    fn test_client(run_id: &str, user: &str, registry: &Registry) -> Arc<ClientState> {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        std::mem::forget(rx);
+        let (conn_limit, backlog, proxy_limit) = registry.limits().per_client();
+        Arc::new(ClientState::new(
+            run_id.into(),
+            run_id.into(),
+            user.into(),
+            tx,
+            Duration::from_secs(60),
+            Duration::from_secs(10),
+            Default::default(),
+            false,
+            WireVersion::V1,
+            conn_limit,
+            backlog,
+            0,
+            proxy_limit,
+            "127.0.0.1".parse().unwrap(),
+        ))
+    }
+
+    /// 起一个回固定 OK JSON 的 HTTP 插件服务；返回 URL 与收到完整请求文本的句柄。
+    async fn plugin_stub() -> (String, tokio::task::JoinHandle<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut all = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                let n = stream.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                all.extend_from_slice(&buf[..n]);
+                if let Some(pos) = all.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let head = String::from_utf8_lossy(&all[..pos]).to_string();
+                    let want = head
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.trim()
+                                .eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    if all.len() >= pos + 4 + want {
+                        break;
+                    }
+                }
+            }
+            let body = r#"{"reject":false,"reject_reason":"","unchange":true,"content":null}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+            let _ = stream.flush().await;
+            String::from_utf8_lossy(&all).to_string()
+        });
+        (format!("http://{addr}/handler"), handle)
+    }
+
+    struct VisitorRun {
+        start: StartWorkConn,
+        provider_conn: FrpConn,
+        visitor_conn: FrpConn,
+        task: tokio::task::JoinHandle<Result<()>>,
+    }
+
+    /// 走一遍 `handle_visitor`：预放一条 provider 工作连接，等 visitor 收到
+    /// `NewVisitorConnResp`，再读出 provider 侧收到的 `StartWorkConn`。
+    async fn drive_visitor(
+        proxy_type: &str,
+        peer: SocketAddr,
+        registry: Arc<Registry>,
+        provider: Arc<ClientState>,
+    ) -> VisitorRun {
+        let visitor_run_id = "visitor-run";
+        let visitor = test_client(visitor_run_id, "bob", &registry);
+        let _ = registry.insert(visitor);
+
+        let wire_name = format!("bob.{proxy_type}");
+        registry
+            .visitors
+            .register(VisitorEntry {
+                proxy_name: wire_name.clone(),
+                secret_key: "visitor-secret".into(),
+                allow_users: vec![],
+                provider_user: "bob".into(),
+                client: provider.clone(),
+                proxy_type: proxy_type.into(),
+            })
+            .expect("注册 visitor 条目");
+
+        // provider 侧预放一条空闲工作连接（handle_visitor 会从池里取走）。
+        let (work_srv, work_peer) = tokio::io::duplex(256 * 1024);
+        let work_conn = FrpConn::new(Box::pin(work_srv), WireVersion::V1);
+        assert!(
+            provider.submit_work(WorkItem::new(work_conn)).is_none(),
+            "没有用户排队时工作连接应进入空闲池"
+        );
+        let mut provider_conn = FrpConn::new(Box::pin(work_peer), WireVersion::V1);
+
+        // visitor 连接（测试侧持有的另一端）。
+        let (vis_srv, vis_peer) = tokio::io::duplex(256 * 1024);
+        let server_visitor_conn = FrpConn::new(Box::pin(vis_srv), WireVersion::V1);
+        let mut visitor_conn = FrpConn::new(Box::pin(vis_peer), WireVersion::V1);
+
+        let ts = nfrp_common::util::now_unix_secs() as i64;
+        let msg = NewVisitorConn {
+            run_id: visitor_run_id.into(),
+            proxy_name: wire_name,
+            sign_key: auth_key("visitor-secret", ts),
+            timestamp: ts,
+            ..Default::default()
+        };
+
+        let task = tokio::spawn(async move {
+            handle_visitor(
+                server_visitor_conn,
+                msg,
+                registry,
+                Arc::new(ServerConfig::default()),
+                peer,
+            )
+            .await
+        });
+
+        // 1) visitor 必须收到成功响应（否则后面的 StartWorkConn 也不会出现）。
+        let resp = tokio::time::timeout(Duration::from_secs(3), visitor_conn.recv_msg())
+            .await
+            .expect("等待 NewVisitorConnResp 超时")
+            .expect("读取 NewVisitorConnResp 失败")
+            .expect("应收到 NewVisitorConnResp");
+        match resp {
+            FrpMessage::NewVisitorConnResp(NewVisitorConnResp { error, .. }) => {
+                assert_eq!(error, "", "visitor 鉴权/校验应成功")
+            }
+            other => panic!("期望 NewVisitorConnResp，收到 {}", other.name()),
+        }
+
+        // 2) provider 侧第一条消息必须是带真实来源地址的 StartWorkConn。
+        let start = tokio::time::timeout(Duration::from_secs(3), provider_conn.recv_msg())
+            .await
+            .expect("等待 provider 的 StartWorkConn 超时")
+            .expect("读取 StartWorkConn 失败")
+            .expect("应收到 StartWorkConn");
+        let start = match start {
+            FrpMessage::StartWorkConn(s) => s,
+            other => panic!("期望 StartWorkConn，收到 {}", other.name()),
+        };
+
+        VisitorRun {
+            start,
+            provider_conn,
+            visitor_conn,
+            task,
+        }
+    }
+
+    /// stcp visitor：`StartWorkConn.src_*` 必须是 visitor 连接的对端地址，而不是
+    /// 0.0.0.0:0；同时 HTTP 插件 `NewUserConn` 的 `remote_addr` 也要是同一个地址。
+    #[tokio::test]
+    async fn visitor_stcp_startwork_and_plugin_get_visitor_peer() {
+        let registry = Arc::new(Registry::unlimited());
+        let provider = test_client("provider-run", "bob", &registry);
+        let peer: SocketAddr = "198.51.100.7:45678".parse().unwrap();
+
+        let (plugin_url, plugin_handle) = plugin_stub().await;
+        let plugins = PluginManager::from_config(&[HttpPluginConfig {
+            name: "capture".into(),
+            addr: plugin_url,
+            path: String::new(),
+            ops: vec![OP_NEW_USER_CONN.into()],
+            tls_verify: false,
+        }])
+        .expect("构造插件管理器");
+        registry.set_plugins(Arc::new(plugins));
+
+        let mut run = drive_visitor("stcp", peer, registry, provider).await;
+
+        assert_eq!(
+            run.start.src_addr,
+            peer.ip().to_string(),
+            "visitor 的 StartWorkConn 必须带真实来源 IP（PROXY 头靠它）"
+        );
+        assert_eq!(
+            run.start.src_port,
+            peer.port(),
+            "visitor 的 StartWorkConn 必须带真实来源端口（PROXY 头靠它）"
+        );
+        assert_eq!(run.start.proxy_name, "bob.stcp");
+
+        let raw = tokio::time::timeout(Duration::from_secs(5), plugin_handle)
+            .await
+            .expect("HTTP 插件未被调用（NewUserConn 闸门没生效？）")
+            .expect("插件桩任务失败");
+        let (_, body) = raw
+            .split_once("\r\n\r\n")
+            .expect("插件请求应含 HTTP 头与 JSON 体");
+        let json: serde_json::Value = serde_json::from_str(body).expect("插件请求体不是 JSON");
+        assert_eq!(
+            json["content"]["remote_addr"],
+            peer.to_string(),
+            "NewUserConn.remote_addr 必须是 visitor 对端地址，不能是 0.0.0.0:0"
+        );
+        assert_eq!(json["content"]["proxy_name"], "bob.stcp");
+        assert_eq!(json["op"], OP_NEW_USER_CONN);
+
+        // 配对后的数据面仍然要通：visitor 侧写一帧，provider 侧应原样收到。
+        run.visitor_conn
+            .send_msg(&FrpMessage::Ping(Default::default()))
+            .await
+            .expect("visitor 侧发送数据");
+        let got = tokio::time::timeout(Duration::from_secs(3), run.provider_conn.recv_msg())
+            .await
+            .expect("等待 provider 收到转发数据超时")
+            .expect("读取转发数据失败")
+            .expect("应收到转发数据");
+        assert!(
+            matches!(got, FrpMessage::Ping(_)),
+            "visitor 数据应原样到达 provider"
+        );
+
+        run.task.await.unwrap().expect("handle_visitor 应成功返回");
+    }
+
+    /// SUDP visitor：`sudp_bridge` 发出的 `StartWorkConn` 同样必须带 visitor 的
+    /// 真实来源地址（provider 的插件 `NewUserConn` 与 PROXY 头都依赖它）。
+    #[tokio::test]
+    async fn visitor_sudp_startwork_gets_visitor_peer() {
+        let registry = Arc::new(Registry::unlimited());
+        let provider = test_client("provider-run", "bob", &registry);
+        let peer: SocketAddr = "203.0.113.9:40001".parse().unwrap();
+
+        let run = drive_visitor("sudp", peer, registry, provider).await;
+
+        assert_eq!(run.start.src_addr, "203.0.113.9");
+        assert_eq!(run.start.src_port, 40001);
+        assert_eq!(run.start.proxy_name, "bob.sudp");
+        // 这两条连接是 SUDP 的 UdpPacket 帧通道，读完 StartWorkConn 后保持打开
+        // 直到测试结束，避免在断言前把 relay 协程提前打断。
+        drop(run.visitor_conn);
+        drop(run.provider_conn);
+
+        run.task.await.unwrap().expect("handle_visitor 应成功返回");
+    }
 }

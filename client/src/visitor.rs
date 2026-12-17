@@ -354,7 +354,18 @@ async fn handle_user(
                 match p2p::try_punch_as_visitor(route, &session.run_id, &target, &cfg.secret_key)
                     .await
                 {
-                    Ok(mut stream) => {
+                    Ok(stream) => {
+                        // P2P 直连不是中继流：官方 xtcp visitor 的
+                        // `wrapVisitorConn` 用 **visitor 的 secretKey** 派生加解密
+                        // 密钥（`[]byte(cfg.SecretKey)`），压缩开关同源。原先
+                        // 这里直接明文 relay_between，开了 useEncryption 的
+                        // xtcp 直连会与 provider 的密文流对不上 / 全乱。
+                        let mut stream = p2p::wrap_p2p_data_stream(
+                            Box::pin(stream),
+                            cfg.transport.use_encryption,
+                            cfg.transport.use_compression,
+                            &cfg.secret_key,
+                        );
                         match util::relay_between(&mut user, &mut stream).await {
                             Ok((up, down)) => {
                                 debug!(visitor = %cfg.name, "P2P 转发结束：上行 {up}B / 下行 {down}B")

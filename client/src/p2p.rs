@@ -58,10 +58,14 @@ use anyhow::{anyhow, bail, Context as _, Result};
 use nfrp_common::frp::kcp::{self, KcpStream};
 use nfrp_common::{
     config::{ClientConfig, ProxyConfig},
-    frp::msg::{
-        constant_time_eq, FrpMessage, NatHoleClient, NatHoleReport, NatHoleResp, NatHoleVisitor,
+    frp::{
+        msg::{
+            constant_time_eq, FrpMessage, NatHoleClient, NatHoleReport, NatHoleResp, NatHoleVisitor,
+        },
+        stream::BoxStream,
     },
     p2p::{self, Packet, Role, Transport, SERVER_NAME},
+    throttle::{self, SharedLimiter},
 };
 use quinn::{Connection, Endpoint, EndpointConfig, RecvStream, SendStream, TokioRuntime};
 use tokio::{
@@ -395,11 +399,41 @@ fn parse_transport(s: &str) -> Transport {
     }
 }
 
+/// P2P 数据流加密 / 压缩（官方 xtcp 的口径：**密钥用 `secretKey` 派生**）。
+///
+/// 上游对照：
+/// * provider `client/proxy/xtcp.go` → `HandleTCPWorkConnection(..., []byte(pxy.cfg.Secretkey))`；
+/// * visitor `client/visitor/xtcp.go` → `wrapVisitorConn(tunnelConn, cfg)`，
+///   加密密钥是 `[]byte(cfg.SecretKey)`。
+///
+/// 中继工作连接仍然用控制通道的 `effective_token()` 派生密钥（见
+/// `work_conn.rs`）；P2P 直连没有 frps 中继流，密钥口径必须按上游换成本
+/// 代理的 `secretKey`，否则与官方 frpc / frps 互通时数据全乱。
+///
+/// 两个开关都没开时原样返回（不多走一个字节）。
+pub(crate) fn wrap_p2p_data_stream(
+    stream: BoxStream,
+    use_encryption: bool,
+    use_compression: bool,
+    secret_key: &str,
+) -> BoxStream {
+    if !use_encryption && !use_compression {
+        return stream;
+    }
+    let key = use_encryption.then(|| nfrp_common::frp::v1::derive_key(secret_key.as_bytes()));
+    Box::pin(nfrp_common::frp::proxy_stream::ProxyStream::new(
+        stream,
+        key,
+        use_compression,
+    ))
+}
+
 /// provider 侧：收到服务端的 `NatHoleClient` 后打洞，成功后把流量转给内网服务。
 pub async fn serve_as_provider(
     cfg: Arc<ClientConfig>,
     proxy: ProxyConfig,
     m: NatHoleClient,
+    limiter: Option<Arc<SharedLimiter>>,
 ) -> Result<()> {
     let Some(port) = cfg.p2p_port else {
         bail!("收到打洞请求但未配置 p2p_port，忽略");
@@ -423,15 +457,22 @@ pub async fn serve_as_provider(
         .await
         .with_context(|| format!("连接内网服务 {local_addr} 失败"))?;
     local.set_nodelay(true).ok();
-    let mut stream = stream;
+    // P2P 直连没有 frps 中继流：数据面加密 / 压缩必须由提供方按 **secretKey**
+    // 自己包（官方 xtcp 的 `HandleTCPWorkConnection(..., []byte(Secretkey))`），
+    // 与 visitor 侧的 `wrapVisitorConn` 对称。未开启时原样返回。
+    let eff_enc = proxy.use_encryption || cfg.use_encryption;
+    let eff_comp = proxy.use_compression || cfg.use_compression;
+    let stream = wrap_p2p_data_stream(Box::pin(stream), eff_enc, eff_comp, &proxy.secret_key);
     // 与官方 xtcp 代理一致：P2P 直连没有 frps 中继流，`server` 模式下
     // frps 的 limiter 无处可套（上游同样如此），客户端也不能自己补限流；
-    // 只有客户端模式（默认 / `client`）在提供方本地执行限速。
-    let limit = crate::work_conn::client_bandwidth_limit(&proxy);
-    let result = if limit > 0 {
-        nfrp_common::throttle::relay_throttled(local, stream, limit, limit).await
-    } else {
-        nfrp_common::util::relay_between(&mut local, &mut stream).await
+    // 只有客户端模式（默认 / `client`）在提供方本地执行限速，且 limiter 是
+    // 代理级共享的那一个（同代理的中继连接 / 插件 / 多条 P2P 共用额度）。
+    let result = match limiter {
+        Some(lim) => throttle::relay_throttled_shared(local, stream, lim).await,
+        None => {
+            let mut stream = stream;
+            nfrp_common::util::relay_between(&mut local, &mut stream).await
+        }
     };
     match result {
         Ok((up, down)) => debug!(proxy = %m.proxy_name, "P2P 转发结束：上行 {up}B / 下行 {down}B"),
@@ -798,6 +839,7 @@ pub async fn official_provider(
     link: &Arc<crate::link::ServerLink>,
     proxy_name: &str,
     start: &nfrp_common::frp::msg::StartWorkConn,
+    limiter: Option<Arc<SharedLimiter>>,
 ) -> Result<()> {
     let (sock, mapped) = official_prepare(&route.stun_servers).await?;
     let txn = nfrp_common::util::new_run_id();
@@ -841,6 +883,7 @@ pub async fn official_provider(
     let start = start.clone();
     let health = health.clone();
     let link = link.clone();
+    let limiter = limiter.clone();
     if resp.protocol == "kcp" {
         #[cfg(feature = "kcp")]
         {
@@ -851,18 +894,20 @@ pub async fn official_provider(
                 nfrp_common::frp::mux::MuxKeepalive::from_secs(10),
             );
             while let Some(stream) = acceptor.accept().await {
-                let (cfg, proxy, proxy_name, start, health, link) = (
+                let (cfg, proxy, proxy_name, start, health, link, limiter) = (
                     cfg.clone(),
                     proxy.clone(),
                     proxy_name.clone(),
                     start.clone(),
                     health.clone(),
                     link.clone(),
+                    limiter.clone(),
                 );
                 tokio::spawn(async move {
-                    if let Err(e) =
-                        official_handle_stream(stream, cfg, proxy, proxy_name, start, health, link)
-                            .await
+                    if let Err(e) = official_handle_stream(
+                        stream, cfg, proxy, proxy_name, start, health, link, limiter,
+                    )
+                    .await
                     {
                         debug!("官方 NatHole KCP 流处理结束：{e:#}");
                     }
@@ -890,18 +935,20 @@ pub async fn official_provider(
                     recv,
                     _endpoint: endpoint.clone(),
                 });
-                let (cfg, proxy, proxy_name, start, health, link) = (
+                let (cfg, proxy, proxy_name, start, health, link, limiter) = (
                     cfg.clone(),
                     proxy.clone(),
                     proxy_name.clone(),
                     start.clone(),
                     health.clone(),
                     link.clone(),
+                    limiter.clone(),
                 );
                 tokio::spawn(async move {
-                    if let Err(e) =
-                        official_handle_stream(stream, cfg, proxy, proxy_name, start, health, link)
-                            .await
+                    if let Err(e) = official_handle_stream(
+                        stream, cfg, proxy, proxy_name, start, health, link, limiter,
+                    )
+                    .await
                     {
                         debug!("官方 NatHole QUIC 流处理结束：{e:#}");
                     }
@@ -915,24 +962,36 @@ pub async fn official_provider(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn official_handle_stream(
-    mut stream: nfrp_common::frp::stream::BoxStream,
+    stream: nfrp_common::frp::stream::BoxStream,
     cfg: ClientConfig,
     proxy: ProxyConfig,
     proxy_name: String,
     start: nfrp_common::frp::msg::StartWorkConn,
     health: Arc<crate::health::Monitor>,
     link: Arc<crate::link::ServerLink>,
+    limiter: Option<Arc<SharedLimiter>>,
 ) -> Result<()> {
     if !health.is_healthy(&proxy_name) {
         bail!("代理 [{proxy_name}] 健康检查未通过，暂不提供服务");
     }
+    // 官方 xtcp 的 P2P 数据流用 **secretKey** 派生密钥（不是控制通道 token）：
+    // `client/proxy/xtcp.go` 的 `HandleTCPWorkConnection(..., []byte(pxy.cfg.Secretkey))`；
+    // visitor 侧 `wrapVisitorConn` 同样用 `cfg.SecretKey`。
+    let eff_enc = proxy.use_encryption || cfg.use_encryption;
+    let eff_comp = proxy.use_compression || cfg.use_compression;
+    let mut stream = wrap_p2p_data_stream(stream, eff_enc, eff_comp, &proxy.secret_key);
     if let Some(built) = crate::plugin::Plugin::from_proxy(&proxy) {
         let plug = built.with_context(|| format!("代理 [{}] 的插件配置有误", proxy.name))?;
         let ctx = crate::plugin::Ctx {
             proxy_name: &start.proxy_name,
             src: None,
         };
+        // 插件也跑在这条 P2P 数据流上：限流器同样套上（原先插件在限流前 return）。
+        if let Some(lim) = limiter.clone() {
+            stream = Box::pin(throttle::ThrottledStream::new(stream, lim));
+        }
         return plug.serve(stream, Vec::new(), &ctx).await;
     }
     let local_addr = nfrp_common::util::resolve_addr(&proxy.local_addr)
@@ -959,22 +1018,10 @@ async fn official_handle_stream(
     }
     // 只有非 `server` 模式才由 frpc 限流；server 模式下 P2P 直连没有
     // frps 流可限（与官方 xtcp 一致），中继回退则走 frps 的 limiter。
-    let limit = crate::work_conn::client_bandwidth_limit(&proxy);
-    let eff_enc = proxy.use_encryption || cfg.use_encryption;
-    let eff_comp = proxy.use_compression || cfg.use_compression;
-    let result = if eff_enc || eff_comp {
-        let key =
-            eff_enc.then(|| nfrp_common::frp::v1::derive_key(cfg.effective_token().as_bytes()));
-        let mut wrapped = nfrp_common::frp::proxy_stream::ProxyStream::new(stream, key, eff_comp);
-        if limit > 0 {
-            nfrp_common::throttle::relay_throttled(wrapped, local, limit, limit).await
-        } else {
-            nfrp_common::util::relay_between(&mut wrapped, &mut local).await
-        }
-    } else if limit > 0 {
-        nfrp_common::throttle::relay_throttled(stream, local, limit, limit).await
-    } else {
-        nfrp_common::util::relay_between(&mut stream, &mut local).await
+    // limiter 按代理共享（与中继连接同一份额度），不是每条 P2P 流各建一个。
+    let result = match limiter {
+        Some(lim) => throttle::relay_throttled_shared(local, stream, lim).await,
+        None => nfrp_common::util::relay_between(&mut stream, &mut local).await,
     };
     if let Err(e) = result {
         debug!(proxy = %proxy.name, "官方 NatHole P2P 转发中断：{e}");
@@ -1028,50 +1075,61 @@ async fn rendezvous(
 
     let deadline = Instant::now() + PUNCH_TIMEOUT;
     let mut buf = [0u8; 512];
+    // HELLO 重发定时器：UDP 会丢包，HELLO 或服务端回的 PEERS 丢了都必须能
+    // 在 200ms 后重试。旧实现虽然建了 ticker，却从未在 select 里用它 ——
+    // 发一次 HELLO 后一直阻塞在 recv 上直到 8 秒超时，然后整条 P2P 回退中继。
     let mut ticker = tokio::time::interval(HELLO_INTERVAL);
-    ticker.tick().await; // 丢掉立即触发的那一次，先发再等更合理
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     loop {
         let remain = deadline.saturating_duration_since(Instant::now());
         if remain.is_zero() {
             bail!("等待服务端牵线下发对端地址超时（{PUNCH_TIMEOUT:?}）");
         }
-        // 主 socket 先发：服务端回包只会回到主 socket
-        sock.send_to(&hello, server)
-            .await
-            .context("发送 HELLO 失败")?;
-        for p in &probes {
-            let _ = p.send_to(&hello, server).await;
-        }
-        let got = tokio::time::timeout(remain, sock.recv_from(&mut buf)).await;
-        match got {
-            Ok(Ok((n, _from))) => {
-                // sid 是 128 位随机值，对得上就足以证明这是本次会话的回包，
-                // 所以不校验源地址（服务端多网卡时它未必是解析出来的那个 IP）
-                match p2p::decode(&buf[..n]) {
-                    Some(Packet::Peers {
-                        role: r,
-                        sid: s,
-                        transport: t,
-                        addrs,
-                    }) if s == sid && r == role.peer() => {
-                        return Ok(build_rendezvous(addrs, t, window));
-                    }
-                    Some(Packet::Peer {
-                        role: r,
-                        sid: s,
-                        transport: t,
-                        addr,
-                    }) if s == sid && r == role.peer() => {
-                        return Ok(build_rendezvous(vec![addr], t, window));
-                    }
-                    other => debug!(?other, "忽略非预期的牵线报文"),
+        tokio::select! {
+            biased;
+            // 到点（首次立即就绪）就重发 HELLO：主 socket 先发，服务端回包
+            // 只会回到主 socket；采样 socket 顺带把端口序列继续补上。
+            _ = ticker.tick() => {
+                sock.send_to(&hello, server)
+                    .await
+                    .context("发送 HELLO 失败")?;
+                for p in &probes {
+                    let _ = p.send_to(&hello, server).await;
                 }
             }
-            Ok(Err(e)) => return Err(e).context("读取牵线响应失败"),
-            Err(_) => bail!("等待服务端牵线下发对端地址超时（{PUNCH_TIMEOUT:?}）"),
+            // 收到回包或到 deadline。`UdpSocket::recv_from` 是 cancel-safe：
+            // 被 ticker 分支取消不会丢掉已经到达的报文。
+            got = tokio::time::timeout(remain, sock.recv_from(&mut buf)) => {
+                match got {
+                    Ok(Ok((n, _from))) => {
+                        // sid 是 128 位随机值，对得上就足以证明这是本次会话的回包，
+                        // 所以不校验源地址（服务端多网卡时它未必是解析出来的那个 IP）
+                        match p2p::decode(&buf[..n]) {
+                            Some(Packet::Peers {
+                                role: r,
+                                sid: s,
+                                transport: t,
+                                addrs,
+                            }) if s == sid && r == role.peer() => {
+                                return Ok(build_rendezvous(addrs, t, window));
+                            }
+                            Some(Packet::Peer {
+                                role: r,
+                                sid: s,
+                                transport: t,
+                                addr,
+                            }) if s == sid && r == role.peer() => {
+                                return Ok(build_rendezvous(vec![addr], t, window));
+                            }
+                            other => debug!(?other, "忽略非预期的牵线报文"),
+                        }
+                    }
+                    Ok(Err(e)) => return Err(e).context("读取牵线响应失败"),
+                    Err(_) => bail!("等待服务端牵线下发对端地址超时（{PUNCH_TIMEOUT:?}）"),
+                }
+            }
         }
-        tokio::time::sleep(HELLO_INTERVAL).await;
     }
 }
 
@@ -1998,5 +2056,139 @@ mod tests {
             let _ = done_tx.send(());
             fake.await.unwrap();
         }
+    }
+
+    /// Round 6：牵线 HELLO 必须按 200ms 重发，不能发一次就死等。
+    ///
+    /// 场景：第 1 个 HELLO 丢在路上（服务端没收到），第 2 个 HELLO 到了但
+    /// 服务端的 PEERS 回包丢了，第 3 个 HELLO 才换回 PEER。旧实现（ticker
+    /// 建了却从未 select）会一直阻塞在 recv 上直到 `PUNCH_TIMEOUT`（测试
+    /// 环境 20 秒）然后回退中继 —— 这里用 5 秒外层超时把回归钉死。
+    #[tokio::test]
+    async fn rendezvous_retries_hello_until_peers_arrives() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let server_addr = server.local_addr().unwrap();
+        let sid = "0123456789abcdef0123456789abcdef";
+        let peer_addr: SocketAddr = "203.0.113.7:41000".parse().unwrap();
+        let hellos = Arc::new(AtomicUsize::new(0));
+
+        let hellos_srv = hellos.clone();
+        let srv = tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            loop {
+                let Ok(Ok((n, from))) =
+                    tokio::time::timeout(Duration::from_secs(5), server.recv_from(&mut buf)).await
+                else {
+                    break;
+                };
+                let Some(Packet::Hello {
+                    role, sid: got_sid, ..
+                }) = p2p::decode(&buf[..n])
+                else {
+                    continue;
+                };
+                if role != Role::Visitor || got_sid != sid {
+                    continue;
+                }
+                let count = hellos_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                // 1) 模拟 HELLO 丢；2) 模拟服务端的 PEERS 回包丢；3) 才正常回包。
+                if count < 3 {
+                    continue;
+                }
+                let reply =
+                    p2p::encode_peer(Role::Provider, sid, Transport::Quic, &peer_addr).unwrap();
+                server.send_to(&reply, from).await.unwrap();
+                break;
+            }
+        });
+
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let started = std::time::Instant::now();
+        let rd = tokio::time::timeout(
+            Duration::from_secs(5),
+            rendezvous(&sock, &server_addr, Role::Visitor, sid, Transport::Quic, 0),
+        )
+        .await
+        .expect("HELLO 重试后应在 5 秒内完成牵线（旧实现会等满 PUNCH_TIMEOUT）")
+        .expect("牵线应成功");
+        assert_eq!(rd.addrs, vec![peer_addr]);
+        assert_eq!(
+            hellos.load(Ordering::SeqCst),
+            3,
+            "必须重发 HELLO 直到收到 PEER"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "重试间隔应是 200ms，而不是等满超时：{:?}",
+            started.elapsed()
+        );
+        srv.await.unwrap();
+    }
+
+    /// Round 6：P2P 数据面的加解密密钥是 **secretKey** 派生的（官方 xtcp
+    /// provider 传 `[]byte(Secretkey)`，visitor `wrapVisitorConn` 用
+    /// `[]byte(cfg.SecretKey)`），不是控制通道的 auth token；压缩同样生效。
+    ///
+    /// 这里一侧模拟官方 visitor（直接用 `derive_key(secret)` 包 ProxyStream），
+    /// 另一侧走 `wrap_p2p_data_stream(..., secret)`；如果实现误用 token 派生，
+    /// 解出来就不是原文。
+    #[tokio::test]
+    async fn p2p_data_stream_uses_secret_key_and_compression() {
+        use tokio::io::AsyncReadExt as _;
+
+        let secret = "p2p-secret-key";
+        let control_token = "control-auth-token";
+        assert_ne!(
+            nfrp_common::frp::v1::derive_key(secret.as_bytes()),
+            nfrp_common::frp::v1::derive_key(control_token.as_bytes()),
+            "前提：secretKey 与 auth token 派生出的密钥必须不同，测试才有判别力"
+        );
+
+        for compress in [false, true] {
+            let (a, b) = tokio::io::duplex(64 * 1024);
+            // provider 侧：被测的 wrap_p2p_data_stream（密钥来自 secretKey）。
+            let mut provider = wrap_p2p_data_stream(Box::pin(b), true, compress, secret);
+            // visitor 侧：仿官方 `wrapVisitorConn`，同样用 secretKey。
+            let mut visitor = Box::pin(nfrp_common::frp::proxy_stream::ProxyStream::new(
+                Box::pin(a),
+                Some(nfrp_common::frp::v1::derive_key(secret.as_bytes())),
+                compress,
+            ));
+
+            visitor.write_all(b"ping-from-visitor").await.unwrap();
+            visitor.flush().await.unwrap();
+            let mut got = [0u8; 17];
+            tokio::time::timeout(Duration::from_secs(2), provider.read_exact(&mut got))
+                .await
+                .expect("provider 解密/解压超时（密钥或压缩口径不一致）")
+                .expect("provider 解密/解压失败");
+            assert_eq!(&got, b"ping-from-visitor", "compress={compress}");
+
+            provider.write_all(b"pong-from-provider").await.unwrap();
+            provider.flush().await.unwrap();
+            let mut back = [0u8; 18];
+            tokio::time::timeout(Duration::from_secs(2), visitor.read_exact(&mut back))
+                .await
+                .expect("visitor 解密/解压超时（密钥或压缩口径不一致）")
+                .expect("visitor 解密/解压失败");
+            assert_eq!(&back, b"pong-from-provider", "compress={compress}");
+        }
+    }
+
+    /// 开关全关时 `wrap_p2p_data_stream` 必须原样返回，不引入加解密 / 压缩。
+    #[tokio::test]
+    async fn p2p_data_stream_without_encryption_is_plaintext() {
+        let (mut a, b) = tokio::io::duplex(1024);
+        let mut plain = wrap_p2p_data_stream(Box::pin(b), false, false, "unused-secret");
+        a.write_all(b"raw-bytes").await.unwrap();
+        a.flush().await.unwrap();
+        let mut got = [0u8; 9];
+        tokio::time::timeout(Duration::from_secs(2), plain.read_exact(&mut got))
+            .await
+            .expect("明文直通不应阻塞")
+            .expect("明文直通读取失败");
+        assert_eq!(&got, b"raw-bytes");
     }
 }

@@ -51,10 +51,41 @@ pub(crate) fn spawn_work_conn(
 /// 客户端（frpc）在这条代理上应执行的带宽限流速率。
 ///
 /// `server` 模式返回 0（由 frps 的代理级 limiter 执行），其余模式
-/// （默认空值 / `client`）保持旧行为由 frpc 本地限流。`p2p.rs` 的
-/// 直连路径也复用这个入口，避免两处口径漂移。
+/// （默认空值 / `client`）保持旧行为由 frpc 本地限流。
+/// [`registry::ProxyTable`] 在插入代理时用这个入口决定要不要建共享 limiter；
+/// work_conn、udp/sudp、插件与 P2P 直连都从表里取同一份。
 pub(crate) fn client_bandwidth_limit(proxy: &nfrp_common::config::ProxyConfig) -> u64 {
     throttle::client_bandwidth_limit(&proxy.bandwidth_limit, &proxy.bandwidth_limit_mode)
+}
+
+/// 给一条工作流套上**代理级共享**限流器（`None` = 不限）。
+///
+/// 限流器来自 [`registry::ProxyTable::bandwidth_limiter`]，同一条代理的所有
+/// 工作连接、UDP/SUDP 数据面、插件流与 P2P 直连拿的是同一个 `Arc`；不能
+/// 在这里按连接新建，否则并发 N 条连接时总速率会变成 N × bandwidthLimit。
+fn apply_proxy_limiter(
+    stream: BoxStream,
+    limiter: &Option<Arc<throttle::SharedLimiter>>,
+) -> BoxStream {
+    match limiter {
+        Some(lim) => Box::pin(throttle::ThrottledStream::new(stream, lim.clone())),
+        None => stream,
+    }
+}
+
+/// 数据面加密 / 压缩（官方 `transport.useEncryption` / `useCompression`）。
+///
+/// 密钥是控制通道 token 派生（官方 `EncryptionKey()`）——只有 P2P 直连的
+/// 数据流用 `secretKey`（见 [`crate::p2p::wrap_p2p_data_stream`]），两者别混。
+/// 两个开关都没开时原样返回，保证不多走一个字节。
+fn wrap_work_stream(stream: BoxStream, eff_enc: bool, eff_comp: bool, token: &str) -> BoxStream {
+    if !eff_enc && !eff_comp {
+        return stream;
+    }
+    let key = eff_enc.then(|| v1::derive_key(token.as_bytes()));
+    Box::pin(nfrp_common::frp::proxy_stream::ProxyStream::new(
+        stream, key, eff_comp,
+    ))
 }
 
 /// 官方 NatHole 信令工作连接上等待 `NatHoleSid` 的上限。
@@ -243,6 +274,16 @@ async fn work_conn_flow(
             .ok_or_else(|| anyhow!("服务端指定了未知代理：{}", start.proxy_name))?;
     let proxy = proxy.clone();
 
+    // 代理级共享限流器：同一代理的所有工作连接 / UDP·SUDP 数据面 / 插件流 /
+    // P2P 直连共用这一份。`server` 模式或未配置限额时是 `None`（客户端不限）。
+    let limiter = proxies.bandwidth_limiter(&proxy_name);
+
+    // 数据面加密 / 压缩：客户端级 `[transport]` 开关与 NFRP 代理级开关取或。
+    // 必须在 udp / plugin 的提前返回**之前**算好，否则这两个分支既没有限流
+    // 也没有加解密。
+    let eff_enc = proxy.use_encryption || link.cfg.use_encryption;
+    let eff_comp = proxy.use_compression || link.cfg.use_compression;
+
     // 官方 NatHole：xtcp provider 收到 StartWorkConn 后先读工作连接上的
     // `NatHoleSid`，再在控制连接回 `NatHoleClient`。私有 RTNL 路径
     // （未配置 natHoleStunServer）没有这条消息，保持旧行为。
@@ -263,6 +304,7 @@ async fn work_conn_flow(
                         &link,
                         &proxy_name,
                         &start,
+                        limiter.clone(),
                     )
                     .await;
                 }
@@ -294,14 +336,17 @@ async fn work_conn_flow(
                 leftover, work,
             ))
         };
-        let eff_enc = proxy.use_encryption || link.cfg.use_encryption;
-        let eff_comp = proxy.use_compression || link.cfg.use_compression;
-        if eff_enc || eff_comp {
-            let key = eff_enc
-                .then(|| nfrp_common::frp::v1::derive_key(link.cfg.effective_token().as_bytes()));
-            udp_stream = Box::pin(nfrp_common::frp::proxy_stream::ProxyStream::new(
-                udp_stream, key, eff_comp,
-            ));
+        udp_stream = wrap_work_stream(udp_stream, eff_enc, eff_comp, link.cfg.effective_token());
+        // 限流套在 UdpPacket 帧流上（原先这里在 limiter 之前就 return，udp /
+        // sudp 的 bandwidthLimit 完全不生效）。
+        udp_stream = apply_proxy_limiter(udp_stream, &limiter);
+        if let Some(lim) = &limiter {
+            debug!(
+                proxy = %start.proxy_name,
+                limit = lim.rate(),
+                "UDP 数据面按 {} 字节/秒限速",
+                lim.rate()
+            );
         }
         let mut udp_conn = FrpConn::new(udp_stream, link.wire);
         udp_conn.set_udp_codec(link.udp_binary.load(std::sync::atomic::Ordering::Relaxed));
@@ -331,7 +376,26 @@ async fn work_conn_flow(
             proxy_name: &start.proxy_name,
             src,
         };
-        return plug.serve(work, leftover, &ctx).await;
+        // 插件分支同样要经过 leftover 还原、加解密与代理级限流：原先它在
+        // 这些步骤之前就 return，插件代理的 bandwidthLimit 等于没配。
+        let stream: BoxStream = if leftover.is_empty() {
+            work
+        } else {
+            Box::pin(nfrp_common::frp::stream::PrefixedStream::new(
+                leftover, work,
+            ))
+        };
+        let stream = wrap_work_stream(stream, eff_enc, eff_comp, link.cfg.effective_token());
+        let stream = apply_proxy_limiter(stream, &limiter);
+        if let Some(lim) = &limiter {
+            debug!(
+                proxy = %start.proxy_name,
+                limit = lim.rate(),
+                "插件数据面按 {} 字节/秒限速",
+                lim.rate()
+            );
+        }
+        return plug.serve(stream, Vec::new(), &ctx).await;
     }
 
     let local_addr = &proxy.local_addr;
@@ -410,10 +474,7 @@ async fn work_conn_flow(
     // processing of request"，然后不返回响应，客户端看到的就是超时）。
     //
     // 正确做法：把 leftover 当作 work 流的**前缀**，先拼回去，再包 ProxyStream。
-    let need_wrap_early = proxy.use_encryption
-        || link.cfg.use_encryption
-        || proxy.use_compression
-        || link.cfg.use_compression;
+    let need_wrap_early = eff_enc || eff_comp;
     if !leftover.is_empty() && !need_wrap_early {
         local_stream.write_all(&leftover).await?;
     }
@@ -424,55 +485,48 @@ async fn work_conn_flow(
     } else {
         work
     };
-    let mut work = work;
-
-    // 带宽限流：只有 `bandwidthLimitMode` 不是 `server` 时由 frpc 执行。
-    //
-    // 官方语义（client/proxy/proxy.go）：
-    // * 空值 / `client`（默认）→ frpc 自己建 `rate.Limiter`；
-    // * `server` → frpc 不建 limiter，交给 frps 的代理级 limiter。
-    // 修前这里不看 mode，server 模式下客户端和服务端会各限一次（双重限流）。
-    let limit = client_bandwidth_limit(&proxy);
 
     // 数据面加密 / 压缩（官方 transport.useEncryption / useCompression）
     //
     // 位置很关键：包在**工作连接**这一侧（`work` = 到 frps 的那条连接），
-    // 内网服务那一侧（`local_stream`）保持明文 —— 与官方 `GetRealConn` 的
+    // 内网服务那一侧（`local_stream`）保持明文 —— 与官方 `wrapWorkConn` 的
     // 包装方向一致。
     //
-    // 不配时**一个字节都不多走**：`need_wrap` 为假直接走原路径，
+    // 不配时**一个字节都不多走**：`need_wrap_early` 为假直接走原路径，
     // 行为与之前完全一致。
     // 官方语义：客户端级 `[transport]` 开关 + NFRP 的代理级开关，取或。
-    let eff_enc = proxy.use_encryption || link.cfg.use_encryption;
-    let eff_comp = proxy.use_compression || link.cfg.use_compression;
     if eff_enc || eff_comp {
-        let key = eff_enc
-            .then(|| nfrp_common::frp::v1::derive_key(link.cfg.effective_token().as_bytes()));
         debug!(
             proxy = %start.proxy_name,
             enc = eff_enc,
             comp = eff_comp,
             "数据面已启用加密/压缩"
         );
-        let wrapped = nfrp_common::frp::proxy_stream::ProxyStream::new(work, key, eff_comp);
-        // relay_throttled 按值接收并要求 'static，所以这里把 wrapped 交出去
-        let r = if limit > 0 {
-            throttle::relay_throttled(wrapped, local_stream, limit, limit).await
-        } else {
-            let mut w = wrapped;
-            util::relay_between(&mut w, &mut local_stream).await
-        };
-        if let Err(e) = r {
-            debug!(proxy = %start.proxy_name, "转发中断：{e}");
-        }
-        return Ok(());
     }
+    let work = wrap_work_stream(work, eff_enc, eff_comp, link.cfg.effective_token());
 
-    let r = if limit > 0 {
-        debug!(proxy = %start.proxy_name, limit, "按 {} 字节/秒限速", limit);
-        throttle::relay_throttled(work, local_stream, limit, limit).await
-    } else {
-        util::relay_between(&mut work, &mut local_stream).await
+    // 带宽限流：只有 `bandwidthLimitMode` 不是 `server` 时由 frpc 执行。
+    // 官方语义（client/proxy/proxy.go）：
+    // * 空值 / `client`（默认）→ frpc 自己建 `rate.Limiter`；
+    // * `server` → frpc 不建 limiter，交给 frps 的代理级 limiter。
+    //
+    // limiter 挂在 `ProxyTable` 的条目上（每代理一个 Arc），这里不能再按连接
+    // 新建；`bandwidth_limiter` 已经按 mode 过滤，server 模式为 None。
+    let r = match &limiter {
+        Some(lim) => {
+            debug!(
+                proxy = %start.proxy_name,
+                limit = lim.rate(),
+                "按 {} 字节/秒限速",
+                lim.rate()
+            );
+            // 工作连接一侧（`work`，含加密/压缩包装）被套上共享令牌桶。
+            throttle::relay_throttled_shared(local_stream, work, lim.clone()).await
+        }
+        None => {
+            let mut work = work;
+            util::relay_between(&mut work, &mut local_stream).await
+        }
     };
     if let Err(e) = r {
         debug!(proxy = %start.proxy_name, "转发中断：{e}");
@@ -708,5 +762,114 @@ mod tests {
         }
         assert_eq!(client_bandwidth_limit(&proxy("", "0")), 0);
         assert_eq!(client_bandwidth_limit(&proxy("server", "")), 0);
+    }
+
+    /// Round 6：工作连接用的限流器必须是 `ProxyTable` 里**按代理共享**的那一个。
+    /// 修前是每条 `work_conn_flow` 自己 `relay_throttled` 新建 limiter ⇒ 同一
+    /// 代理并发 N 条连接时总速率是 N × bandwidthLimit。
+    #[test]
+    fn 工作连接取到的是代理级共享限流器() {
+        use nfrp_common::config::ProxyConfig;
+
+        let proxies = registry::ProxyTable::from_iter([
+            ProxyConfig {
+                name: "slow".into(),
+                bandwidth_limit: "8KB".into(),
+                ..Default::default()
+            },
+            ProxyConfig {
+                name: "srv".into(),
+                bandwidth_limit: "8KB".into(),
+                bandwidth_limit_mode: "server".into(),
+                ..Default::default()
+            },
+        ]);
+
+        let a = proxies
+            .bandwidth_limiter("slow")
+            .expect("client 模式应建限流器");
+        let b = proxies.bandwidth_limiter("slow").expect("第二次取必须还在");
+        assert!(Arc::ptr_eq(&a, &b), "同一代理的所有连接必须共用同一个 Arc");
+        assert_eq!(a.rate(), 8 * 1024);
+        assert!(
+            proxies.bandwidth_limiter("srv").is_none(),
+            "server 模式由 frps 限流，客户端 limiter 必须为空"
+        );
+    }
+
+    /// Round 6：`apply_proxy_limiter` 套上共享令牌桶后，读写**真的**会被限速
+    /// （udp / sudp / plugin / p2p 分支都靠它）。
+    #[tokio::test]
+    async fn 套上共享限流器后读写真的被限速() {
+        use nfrp_common::config::ProxyConfig;
+
+        let proxies = registry::ProxyTable::from_iter([ProxyConfig {
+            name: "slow".into(),
+            bandwidth_limit: "40KB".into(),
+            ..Default::default()
+        }]);
+        let limiter = proxies.bandwidth_limiter("slow").expect("应有限流器");
+        let (server, mut client) = tokio::io::duplex(256 * 1024);
+        let mut limited = apply_proxy_limiter(Box::pin(server), &Some(limiter));
+        let payload = vec![0x5Au8; 20_000];
+        let expected = payload.clone();
+        let t0 = tokio::time::Instant::now();
+        let writer = tokio::spawn(async move {
+            client.write_all(&payload).await.unwrap();
+            client.shutdown().await.unwrap();
+        });
+        let mut got = Vec::new();
+        limited.read_to_end(&mut got).await.expect("读取限流流");
+        writer.await.unwrap();
+        let elapsed = t0.elapsed();
+        assert_eq!(got, expected, "限流不能丢字节或改写内容");
+        assert!(
+            elapsed >= Duration::from_millis(300),
+            "40KB/s 读 20KB 应等待约 0.5 秒，实际 {elapsed:?} —— 限流没生效？"
+        );
+    }
+
+    /// 工作连接（中继）的数据面加密 / 压缩用**控制通道 token** 派生密钥（官方
+    /// `EncryptionKey()`），与 P2P 直连的 `secretKey` 不是同一套。这里验证
+    /// `wrap_work_stream` 仍按 token 派生，且开关全关时明文直通。
+    #[tokio::test]
+    async fn 工作流加密仍用控制_token_派生密钥() {
+        let token = "control-auth-token";
+        for compress in [false, true] {
+            let (a, b) = tokio::io::duplex(64 * 1024);
+            let mut peer = nfrp_common::frp::proxy_stream::ProxyStream::new(
+                a,
+                Some(v1::derive_key(token.as_bytes())),
+                compress,
+            );
+            let mut work = wrap_work_stream(Box::pin(b), true, compress, token);
+
+            peer.write_all(b"hello-work").await.unwrap();
+            peer.flush().await.unwrap();
+            let mut got = [0u8; 10];
+            tokio::time::timeout(Duration::from_secs(2), work.read_exact(&mut got))
+                .await
+                .expect("work 流解密超时")
+                .expect("work 流解密失败");
+            assert_eq!(&got, b"hello-work", "compress={compress}");
+
+            work.write_all(b"reply-work").await.unwrap();
+            work.flush().await.unwrap();
+            let mut back = [0u8; 10];
+            tokio::time::timeout(Duration::from_secs(2), peer.read_exact(&mut back))
+                .await
+                .expect("peer 解密超时")
+                .expect("peer 解密失败");
+            assert_eq!(&back, b"reply-work", "compress={compress}");
+        }
+
+        // 开关全关：原文直通，不加任何包装。
+        let (mut a, b) = tokio::io::duplex(1024);
+        let mut plain = wrap_work_stream(Box::pin(b), false, false, "unused");
+        a.write_all(b"plain").await.unwrap();
+        a.flush().await.unwrap();
+        let mut got = [0u8; 5];
+        plain.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got, b"plain");
     }
 }

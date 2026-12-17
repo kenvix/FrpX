@@ -17,7 +17,7 @@ use std::{
     sync::{Arc, RwLock},
 };
 
-use nfrp_common::config::ProxyConfig;
+use nfrp_common::{config::ProxyConfig, throttle::SharedLimiter};
 
 /// 一条代理的**来源**。
 ///
@@ -47,6 +47,31 @@ pub enum ProxyOrigin {
 struct ProxyEntry {
     cfg: ProxyConfig,
     origin: ProxyOrigin,
+    /// 这条代理的**共享**带宽限流器。
+    ///
+    /// 官方 frpc 的 `BaseProxy.limiter` 在 `NewProxy` 时按代理创建一次，之后
+    /// 这条代理的所有工作连接、UDP/SUDP 数据面、插件流以及 P2P 直连都共用
+    /// 同一个 `rate.Limiter`。之前客户端是每条工作连接各自新建 limiter：
+    /// 同一代理并发两条连接时总速率会被放大成两倍；而且 `udp` / `sudp` 和
+    /// 插件分支在 limiter 之前就 `return` 了，完全没限速。
+    ///
+    /// `bandwidthLimitMode = server` 或限额为 0 时是 `None` —— 服务端模式由
+    /// frps 的代理级 limiter 执行，客户端绝不能重复限流。
+    limiter: Option<Arc<SharedLimiter>>,
+}
+
+impl ProxyEntry {
+    /// 按配置建条目；限流速率在**插入时**算一次，之后整条代理共用这一个
+    /// `Arc<SharedLimiter>`。配置被动态替换时自然换成新的限流器（旧连接
+    /// 仍持有旧 `Arc` 直到结束，不会突然被换掉额度）。
+    fn new(cfg: ProxyConfig, origin: ProxyOrigin) -> Self {
+        let rate = crate::work_conn::client_bandwidth_limit(&cfg);
+        Self {
+            cfg,
+            origin,
+            limiter: (rate > 0).then(|| Arc::new(SharedLimiter::new(rate))),
+        }
+    }
 }
 
 /// 一份可变的代理表。`clone` 出来的是同一个表的另一个句柄，很便宜。
@@ -60,15 +85,7 @@ impl ProxyTable {
     pub fn from_iter<I: IntoIterator<Item = ProxyConfig>>(items: I) -> Self {
         let map = items
             .into_iter()
-            .map(|p| {
-                (
-                    p.name.clone(),
-                    ProxyEntry {
-                        cfg: p,
-                        origin: ProxyOrigin::Config,
-                    },
-                )
-            })
+            .map(|p| (p.name.clone(), ProxyEntry::new(p, ProxyOrigin::Config)))
             .collect::<HashMap<_, _>>();
         Self {
             inner: Arc::new(RwLock::new(map)),
@@ -84,16 +101,25 @@ impl ProxyTable {
             Err(e) => e.into_inner(),
         };
         for p in items {
-            g.entry(p.name.clone()).or_insert(ProxyEntry {
-                cfg: p,
-                origin: ProxyOrigin::Dynamic,
-            });
+            g.entry(p.name.clone())
+                .or_insert_with(|| ProxyEntry::new(p, ProxyOrigin::Dynamic));
         }
     }
 
     /// 按**原始名**查一条代理。
     pub fn get(&self, name: &str) -> Option<Arc<ProxyConfig>> {
         self.read().get(name).map(|e| Arc::new(e.cfg.clone()))
+    }
+
+    /// 取这条代理的**共享**带宽限流器。
+    ///
+    /// 同一条代理的每条工作连接、UDP/SUDP 数据面、插件流和 P2P 直连都必须
+    /// 通过这个入口拿**同一个** `Arc`：这样多条连接并发时合计速率才等于
+    /// `bandwidthLimit`（与官方“每个代理一个 limiter”一致）。
+    ///
+    /// `server` 模式 / 未配置限额 / 代理不存在时返回 `None`（不限流）。
+    pub fn bandwidth_limiter(&self, name: &str) -> Option<Arc<SharedLimiter>> {
+        self.read().get(name).and_then(|e| e.limiter.clone())
     }
 
     /// 这条代理的来源（不存在时 `None`）。
@@ -147,14 +173,10 @@ impl ProxyTable {
                 ));
             }
         }
-        Ok(g.insert(
-            p.name.clone(),
-            ProxyEntry {
-                cfg: p,
-                origin: ProxyOrigin::Dynamic,
-            },
+        Ok(
+            g.insert(p.name.clone(), ProxyEntry::new(p, ProxyOrigin::Dynamic))
+                .map(|e| e.cfg),
         )
-        .map(|e| e.cfg))
     }
 
     /// **远程下发**的删除（`ServerCmd{op:"remove_proxy"}`）。
@@ -188,7 +210,7 @@ impl ProxyTable {
             .get(&p.name)
             .map(|e| e.origin)
             .unwrap_or(ProxyOrigin::Dynamic);
-        g.insert(p.name.clone(), ProxyEntry { cfg: p, origin })
+        g.insert(p.name.clone(), ProxyEntry::new(p, origin))
             .map(|e| e.cfg)
     }
 
@@ -329,5 +351,92 @@ mod tests {
         assert!(t.get("b").is_some(), "poison 之后仍要能读");
         assert!(t.names().contains(&"b".to_string()));
         assert_eq!(t.len(), 2);
+    }
+
+    // ------------------------------------------------------------------
+    // Round 6：客户端限流器必须**每个代理一份、全客户端共用**
+    // ------------------------------------------------------------------
+
+    fn limited(name: &str, limit: &str, mode: &str) -> ProxyConfig {
+        ProxyConfig {
+            name: name.to_string(),
+            bandwidth_limit: limit.to_string(),
+            bandwidth_limit_mode: mode.to_string(),
+            ..Default::default()
+        }
+    }
+
+    /// 同一个代理无论取多少次都是**同一个** `Arc<SharedLimiter>` —— 工作连接、
+    /// UDP/SUDP、插件、P2P 直连全部共用这一份额度，而不是各建各的。
+    #[test]
+    fn 同一代理的限流器全局共享() {
+        let t = ProxyTable::from_iter([
+            limited("slow", "8KB", "client"),
+            limited("unlimited", "0", ""),
+            limited("srv-only", "8KB", "server"),
+        ]);
+
+        let a = t.bandwidth_limiter("slow").expect("client 模式应建限流器");
+        let b = t.bandwidth_limiter("slow").expect("第二次取必须还在");
+        assert!(
+            Arc::ptr_eq(&a, &b),
+            "同一代理的每次取用都必须是同一个 Arc（否则每条连接各自限额）"
+        );
+        assert_eq!(a.rate(), 8 * 1024);
+
+        assert!(
+            t.bandwidth_limiter("unlimited").is_none(),
+            "限额为 0 = 不限"
+        );
+        assert!(
+            t.bandwidth_limiter("srv-only").is_none(),
+            "server 模式由 frps 限流，客户端必须跳过（不能双重限流）"
+        );
+        assert!(t.bandwidth_limiter("missing").is_none());
+    }
+
+    /// 不同代理的限流器互相独立：一个代理的欠账不能算到另一个头上。
+    #[test]
+    fn 不同代理的限流器互相独立() {
+        let t = ProxyTable::from_iter([limited("a", "4KB", ""), limited("b", "4KB", "")]);
+        let a = t.bandwidth_limiter("a").unwrap();
+        let b = t.bandwidth_limiter("b").unwrap();
+        assert!(!Arc::ptr_eq(&a, &b));
+        assert_eq!(a.rate(), 4096);
+        assert_eq!(b.rate(), 4096);
+    }
+
+    /// 动态新增 / 覆盖 / 删除代理时，限流器跟着条目走：新配置换新 limiter，
+    /// 删除后查不到，恢复配置（`load_dynamic`）也会按限额重建。
+    #[test]
+    fn 动态增删代理时限流器跟着更新() {
+        let t = ProxyTable::default();
+        t.insert_dynamic(limited("dyn", "4KB", "client"))
+            .expect("新增动态代理");
+        let old = t.bandwidth_limiter("dyn").expect("新增后应有 limiter");
+        assert_eq!(old.rate(), 4096);
+
+        // 同名覆盖：旧连接手里的 Arc 保留旧速率，新连接拿新 limiter。
+        t.insert_dynamic(limited("dyn", "16KB", "client"))
+            .expect("覆盖动态代理");
+        let new = t.bandwidth_limiter("dyn").expect("覆盖后应有 limiter");
+        assert!(!Arc::ptr_eq(&old, &new), "配置换了必须换一个新的 limiter");
+        assert_eq!(new.rate(), 16 * 1024);
+        assert_eq!(old.rate(), 4096, "在途旧连接手里的 Arc 不受影响");
+
+        // 覆盖成 server 模式 → 不再由客户端限流
+        t.insert_dynamic(limited("dyn", "16KB", "server"))
+            .expect("覆盖为 server 模式");
+        assert!(t.bandwidth_limiter("dyn").is_none());
+
+        t.remove_dynamic("dyn").expect("删除动态代理");
+        assert!(t.bandwidth_limiter("dyn").is_none());
+
+        // store 恢复进来的动态代理同样按限额建 limiter
+        t.load_dynamic([limited("restored", "2KB", "client")]);
+        assert_eq!(
+            t.bandwidth_limiter("restored").map(|l| l.rate()),
+            Some(2048)
+        );
     }
 }
