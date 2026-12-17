@@ -492,6 +492,19 @@ struct BoundPort {
     port: u16,
 }
 
+/// 监听口的传输层。
+///
+/// TCP 与 UDP 的端口空间彼此独立（见 [`validate`]），但两者对**通配地址**的
+/// 绑定语义不同：Linux 的 UDP socket 没有 `SO_REUSEADDR`，通配地址会占住同
+/// 端口的具体地址；TCP listener 走 tokio/mio，Unix 上 mio 会设置
+/// `SO_REUSEADDR`，于是和 Windows 一样允许通配 + 具体地址共存。所以冲突判定
+/// 必须带上传输层，不能共用一条只看地址文本的规则（Round 16）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ListenerTransport {
+    Tcp,
+    Udp,
+}
+
 fn normalized_bind_host(host: &str) -> String {
     let host = host.trim();
     let host = host
@@ -501,28 +514,122 @@ fn normalized_bind_host(host: &str) -> String {
     host.to_ascii_lowercase()
 }
 
+/// 解析用于重叠判定的 IP：去掉 IPv6 zone（`fe80::1%eth0`），并把 IPv4-mapped
+/// IPv6 归一成 IPv4。解析失败（域名）返回 `None`。
+fn parse_bind_ip(host: &str) -> Option<std::net::IpAddr> {
+    use std::net::IpAddr;
+    let host = host.split_once('%').map_or(host, |(ip, _)| ip);
+    match host.parse::<IpAddr>().ok()? {
+        IpAddr::V6(v6) => Some(v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4)),
+        ip => Some(ip),
+    }
+}
+
+/// Unix UDP：通配地址 `wildcard` 是否会在同一端口上占住具体地址 `other`。
+#[cfg(unix)]
+fn unix_udp_wildcard_covers(wildcard: std::net::IpAddr, other: std::net::IpAddr) -> bool {
+    use std::net::IpAddr;
+    match wildcard {
+        // `0.0.0.0` 只覆盖 IPv4，与 IPv6 具体地址（如 `::1`）可以共存（Linux 实测）。
+        IpAddr::V4(v4) if v4.is_unspecified() => other.is_ipv4(),
+        // Linux 默认 `net.ipv6.bindv6only=0`：`::` 是双栈通配，连 IPv4 也一起占。
+        // 保守把两个族都算进覆盖范围；若系统设了 `bindv6only=1`，最多是多报一次冲突。
+        IpAddr::V6(v6) if v6.is_unspecified() => true,
+        _ => false,
+    }
+}
+
+/// Unix UDP：`wildcard` 是通配地址时，是否与 `other`（IP 或 `localhost`）冲突。
+#[cfg(unix)]
+fn unix_udp_wildcard_and_host(wildcard: &str, other: &str) -> bool {
+    let Some(wc) = parse_bind_ip(wildcard) else {
+        return false;
+    };
+    if !wc.is_unspecified() {
+        return false;
+    }
+    if let Some(ip) = parse_bind_ip(other) {
+        return unix_udp_wildcard_covers(wc, ip);
+    }
+    // 其它域名无法静态解析；只对 `localhost` 作确定判断（至少有一个回环地址，
+    // 通配会把本族回环占住）。与现有 `hostname_overlaps_ip` 同一保守口径。
+    other == "localhost"
+}
+
+/// Unix：UDP 通配 + 同端口具体地址会冲突（先 bind 通配后具体必失败；反向
+/// 虽可能成功，但启动顺序不保证，必须按冲突处理）。
+#[cfg(unix)]
+fn udp_wildcard_overlap(a: &str, b: &str) -> bool {
+    unix_udp_wildcard_and_host(a, b) || unix_udp_wildcard_and_host(b, a)
+}
+
+/// Windows：UDP 实测允许通配 + 具体地址同端口共存（`0.0.0.0` / `::` 与任意
+/// 同端口具体地址都能 bind），与 TCP 一样保持宽松。
+#[cfg(windows)]
+fn udp_wildcard_overlap(_a: &str, _b: &str) -> bool {
+    false
+}
+
+/// 其它平台：没有实测数据时保守按 Unix 语义。
+#[cfg(not(any(unix, windows)))]
+fn udp_wildcard_overlap(a: &str, b: &str) -> bool {
+    use std::net::IpAddr;
+    let wild = |wildcard: &str, other: &str| {
+        let Some(wc) = parse_bind_ip(wildcard) else {
+            return false;
+        };
+        if !wc.is_unspecified() {
+            return false;
+        }
+        match (wc, parse_bind_ip(other)) {
+            (IpAddr::V4(_), Some(ip)) => ip.is_ipv4(),
+            (IpAddr::V6(_), Some(_)) => true,
+            (_, None) => other == "localhost",
+        }
+    };
+    wild(a, b) || wild(b, a)
+}
+
 /// 两个监听口在同一端口上是否会真正冲突。
 ///
-/// 只按地址文本判断（预检是同步的，不做 DNS 解析）：
+/// 只按地址文本判断（预检是同步的，不做 DNS 解析），且**按传输层区分**：
 /// * 同一个具体 IP / 同一个省略地址 ⇒ 冲突；
-/// * 不同具体 IP（`127.0.0.1` vs `127.0.0.2`）⇒ 不冲突；
-/// * 通配地址 vs 具体地址（`0.0.0.0` vs `127.0.0.1`）⇒ **不冲突**：
-///   官方 frps 与 Round 14 之前的 NFRP 都能同时 bind 通配 vhost 和回环面板
-///   （本机实测），旧检查按端口号一刀切会把这类有效配置误拒；
+/// * 不同具体 IP（`127.0.0.1` vs `127.0.0.2`，或 IPv4 与 IPv6 具体地址）⇒
+///   不冲突（TCP/UDP 都可共存，Linux 与 Windows 实测）；
+/// * **TCP** 通配地址 vs 具体地址（`0.0.0.0` vs `127.0.0.1`）⇒ 不冲突：
+///   Windows 可同时 bind；Linux 上 TCP listener 走 tokio/mio，`SO_REUSEADDR`
+///   让通配 + 具体也能共存（Round 16 在 Linux HEAD 上两个方向实测成功）。
+/// * **UDP** 通配地址 vs 具体地址 ⇒ 看平台：
+///   - Windows 允许（Round 16 实测）；
+///   - Unix 会冲突：UDP 没有 `SO_REUSEADDR`，先 bind 通配后具体地址失败
+///     （`0.0.0.0` 覆盖 IPv4；Linux 默认双栈的 `::` 连 IPv4 也覆盖）。
+///     启动顺序不固定（NLink QUIC 先 bind、KCP/p2p/标准 QUIC 后 bind），
+///     所以不能赌“具体先 bind 就能成功”。
 /// * `localhost` 与回环 IP 视为同一地址；其它域名无法静态确定，按不同地址
 ///   处理（宁可让 bind 自己报冲突，也不误拒合法配置）。
-fn bind_hosts_overlap(a: &str, b: &str) -> bool {
-    use std::net::IpAddr;
+fn bind_hosts_overlap(a: &str, b: &str, transport: ListenerTransport) -> bool {
     let a = normalized_bind_host(a);
     let b = normalized_bind_host(b);
     if a.is_empty() || b.is_empty() {
         return a == b;
     }
-    match (a.parse::<IpAddr>(), b.parse::<IpAddr>()) {
-        (Ok(ia), Ok(ib)) => ia == ib,
-        (Ok(ip), Err(_)) => hostname_overlaps_ip(&b, ip),
-        (Err(_), Ok(ip)) => hostname_overlaps_ip(&a, ip),
-        (Err(_), Err(_)) => a == b,
+    if a == b {
+        return true;
+    }
+    let same_address = match (parse_bind_ip(&a), parse_bind_ip(&b)) {
+        (Some(ia), Some(ib)) => ia == ib,
+        (Some(ip), None) => hostname_overlaps_ip(&b, ip),
+        (None, Some(ip)) => hostname_overlaps_ip(&a, ip),
+        (None, None) => false,
+    };
+    if same_address {
+        return true;
+    }
+    match transport {
+        // TCP 的诀窍是 mio 在 Unix 上设了 SO_REUSEADDR；Windows 本来就允许
+        // 通配 + 具体共存。保持宽松，不误拒官方 frps 能跑的配置。
+        ListenerTransport::Tcp => false,
+        ListenerTransport::Udp => udp_wildcard_overlap(&a, &b),
     }
 }
 
@@ -530,10 +637,10 @@ fn hostname_overlaps_ip(hostname: &str, ip: std::net::IpAddr) -> bool {
     hostname == "localhost" && ip.is_loopback()
 }
 
-fn check_listener_collisions(listeners: &[BoundPort]) -> Result<()> {
+fn check_listener_collisions(listeners: &[BoundPort], transport: ListenerTransport) -> Result<()> {
     for (i, a) in listeners.iter().enumerate() {
         for b in &listeners[i + 1..] {
-            if a.port == b.port && bind_hosts_overlap(&a.host, &b.host) {
+            if a.port == b.port && bind_hosts_overlap(&a.host, &b.host, transport) {
                 anyhow::bail!(
                     "{} 与 {} 不能相同（{} @ {} / {}）",
                     a.name,
@@ -574,10 +681,18 @@ fn validate(cfg: &ServerConfig) -> Result<()> {
     //
     // 这些口撞在一起时只有一个能抢到端口，另一个在 bind 时报"地址被占用"，
     // 错误信息完全指不到配置上（尤其是 KCP / QUIC：绑不上只表现为客户端连不上）。
-    let quic_port = cfg
-        .quic_bind_port
+    //
+    // 地址重叠按传输层 + 平台区分（Round 16）：TCP 在 Windows/Linux（mio
+    // 设 SO_REUSEADDR）都允许通配 + 具体同端口；Unix UDP 没有 SO_REUSEADDR，
+    // 通配地址会覆盖同端口同族具体地址（`::` 双栈时连 IPv4 也覆盖）。
+    // 与 startup.rs 同口径：显式 `0` 的 `quic_bind_port` 等价于未配置
+    // （不启用独立 QUIC 端口）；`transport_protocol = quic` 时才回落到
+    // `bindPort` 的同名 UDP 口。漏掉 `> 0` 过滤会让 `quicBindPort = 0` +
+    // `transport_protocol = quic` 的预检跳过实际生效的 UDP 口。
+    let quic_explicit = cfg.quic_bind_port.filter(|p| *p > 0);
+    let quic_port = quic_explicit
         .or_else(|| nfrp_common::config::is_quic(&cfg.transport_protocol).then_some(frp_port));
-    let quic_name = if cfg.quic_bind_port.is_some() {
+    let quic_name = if quic_explicit.is_some() {
         "quic_bind_port"
     } else {
         "quic(transport_protocol = quic)"
@@ -672,9 +787,11 @@ fn validate(cfg: &ServerConfig) -> Result<()> {
         }
     }
 
-    // 同一传输层内，只有 **同一地址上** 同号才算冲突（跨层同号允许）。
-    check_listener_collisions(&tcp_ports)?;
-    check_listener_collisions(&udp_ports)?;
+    // 同一传输层内，只有真正会抢同一个 bind 的同号端口才算冲突（跨层同号
+    // 允许）。地址重叠规则按传输层 + 平台区分：TCP 允许通配 + 具体地址共存；
+    // Unix UDP 则把通配视为覆盖同族（双栈 `::` 还覆盖 IPv4）地址。
+    check_listener_collisions(&tcp_ports, ListenerTransport::Tcp)?;
+    check_listener_collisions(&udp_ports, ListenerTransport::Udp)?;
     if cfg.max_total_conns > 0 && cfg.max_conns_per_client > cfg.max_total_conns {
         tracing::warn!(
             "max_conns_per_client({}) 大于 max_total_conns({})，实际只会按后者生效",
@@ -927,6 +1044,19 @@ mod tests {
         assert!(
             e.contains("quic") && e.contains("kcp_bind_port"),
             "生效的 QUIC UDP 口与 kcp 冲突要报出来：{e}"
+        );
+
+        // 显式 `quicBindPort = 0` 等价于未配置（startup 用 `.filter(|p| *p > 0)`），
+        // 此时 `transport_protocol = quic` 仍回落到 `bindPort/udp`；预检必须
+        // 同口径把它算进去，否则 kcp 同号会通过 `--check` 再在 bind 时失败。
+        let mut c = cfg();
+        c.quic_bind_port = Some(0);
+        c.transport_protocol = "quic".into();
+        c.kcp_bind_port = Some(c.frp_bind_port());
+        let e = validate(&c).unwrap_err().to_string();
+        assert!(
+            e.contains("quic") && e.contains("kcp_bind_port"),
+            "quicBindPort=0 回落到 bindPort/udp 后与 kcp 冲突要拦：{e}"
         );
 
         // p2p 与生效 QUIC 口同号同样冲突。
@@ -1240,6 +1370,10 @@ mod tests {
     /// Round 15：不同绑定地址上的同号端口是合法配置（官方 frps 与 Round 14
     /// 之前的 NFRP 都能同时 bind）；只有同一地址（或 `localhost` 与回环 IP）
     /// 才报冲突。覆盖审计给出的两个误拒样例与同地址反例。
+    ///
+    /// 本测试里的「通配 + 具体」都是 **TCP** 监听：Windows 与 Unix（mio 设
+    /// `SO_REUSEADDR`）都允许共存。UDP 的 Unix 冲突规则见
+    /// `udp_wildcard_and_specific_same_port_follows_os_bind_semantics`。
     #[test]
     fn distinct_bind_addresses_may_share_port() {
         // bindAddr = 127.0.0.2，默认 metricsServer.addr = 127.0.0.1，同号。
@@ -1321,6 +1455,186 @@ mod tests {
             e.contains("bind_port") && e.contains("metricsServer.port"),
             "{e}"
         );
+    }
+
+    /// Round 16：不同具体地址上的同号 UDP 端口仍可共存（`127.0.0.1` vs
+    /// `127.0.0.2`，Linux/Windows 实测），不能因为收紧通配规则把这类合法
+    /// 配置误拒。
+    #[test]
+    fn udp_distinct_specific_addresses_may_share_port() {
+        let mut c = cfg();
+        c.bind_addr = "127.0.0.1".into();
+        c.bind_port = Some(16_401);
+        c.kcp_bind_port = Some(18420);
+        c.nlink.enable = true;
+        c.nlink.features = vec!["quic".into()];
+        c.nlink.quic_listen = "127.0.0.2:18420".into();
+        assert!(
+            validate(&c).is_ok(),
+            "不同具体地址（127.0.0.1 / 127.0.0.2）上的 UDP 同号应允许：{:?}",
+            validate(&c).err()
+        );
+        for transport in [ListenerTransport::Tcp, ListenerTransport::Udp] {
+            assert!(!bind_hosts_overlap("127.0.0.1", "127.0.0.2", transport));
+            assert!(!bind_hosts_overlap("127.0.0.1", "::1", transport));
+        }
+    }
+
+    /// Round 16：通配地址 + 同端口具体地址的冲突规则必须按**传输层和平台**
+    /// 区分（Round 15 的 `ia == ib` 规则只在 Windows 上成立）：
+    ///
+    /// * Windows：TCP/UDP 实测都允许通配 + 具体共存；
+    /// * Unix TCP：listener 走 tokio/mio，`SO_REUSEADDR` 让通配 + 具体也能
+    ///   共存（Round 16 在 Linux HEAD 上两个方向都实测启动成功）；
+    /// * Unix UDP：socket 不设 `SO_REUSEADDR`，先 bind 通配后具体地址会失败
+    ///   （`0.0.0.0` 覆盖 IPv4；默认双栈的 `::` 连 IPv4 也覆盖）。NLink QUIC
+    ///   先于 KCP/p2p/标准 QUIC bind，所以 Round 15 的宽松规则会让 `--check`
+    ///   通过、启动时 KCP bind 失败。
+    ///
+    /// 复现配置：`bindAddr = 127.0.0.1, kcpBindPort = 18421` +
+    /// `[nlink] enable = true, features = ["quic"], quic_listen = "0.0.0.0:18421"`。
+    #[test]
+    fn udp_wildcard_and_specific_same_port_follows_os_bind_semantics() {
+        fn with_pair(bind_host: &str, quic_listen: &str, port: u16) -> ServerConfig {
+            let mut c = cfg();
+            c.bind_addr = bind_host.into();
+            c.bind_port = Some(16_402);
+            c.kcp_bind_port = Some(port);
+            c.nlink.enable = true;
+            c.nlink.features = vec!["quic".into()];
+            c.nlink.quic_listen = quic_listen.into();
+            c
+        }
+
+        // 通配 NLink QUIC（先 bind） + 具体 KCP（后 bind）。
+        let c = with_pair("127.0.0.1", "0.0.0.0:18421", 18421);
+        #[cfg(windows)]
+        assert!(
+            validate(&c).is_ok(),
+            "Windows 实测允许 UDP 通配 + 具体同端口：{:?}",
+            validate(&c).err()
+        );
+        #[cfg(unix)]
+        {
+            let e = validate(&c)
+                .expect_err("Linux UDP 通配会占住同端口具体地址，预检必须报冲突")
+                .to_string();
+            assert!(
+                e.contains("nlink.quic_listen") && e.contains("kcp_bind_port"),
+                "冲突应点名两个配置项：{e}"
+            );
+        }
+
+        // 具体 NLink QUIC + 通配 bindAddr 上的 KCP（反向）。Linux 上反向
+        // 单独看可能成功，但 startup 的 bind 顺序不保证，仍必须按冲突处理。
+        let c = with_pair("0.0.0.0", "127.0.0.1:18422", 18422);
+        #[cfg(windows)]
+        assert!(
+            validate(&c).is_ok(),
+            "Windows 实测允许 UDP 通配 + 具体同端口：{:?}",
+            validate(&c).err()
+        );
+        #[cfg(unix)]
+        {
+            let e = validate(&c)
+                .expect_err("通配 bindAddr 与具体 NLink QUIC 同端口在 Unix UDP 上也必须报冲突")
+                .to_string();
+            assert!(
+                e.contains("nlink.quic_listen") && e.contains("kcp_bind_port"),
+                "冲突应点名两个配置项：{e}"
+            );
+        }
+    }
+
+    /// Round 16（Linux）：Unix UDP 通配地址的覆盖范围 —— 同族具体地址全部
+    /// 覆盖；`::` 在默认双栈（`net.ipv6.bindv6only=0`）下连 IPv4 也覆盖；
+    /// `0.0.0.0` 只覆盖 IPv4，与 `::1` 等 IPv6 具体地址可共存。
+    /// 注：`bind_hosts_overlap` 的 TCP 分支仍允许通配 + 具体（mio 设
+    /// `SO_REUSEADDR`），所以同族地址对在 TCP 下不冲突。
+    #[cfg(unix)]
+    #[test]
+    fn unix_udp_wildcard_overlap_matches_linux_bind_semantics() {
+        let udp = ListenerTransport::Udp;
+        let tcp = ListenerTransport::Tcp;
+
+        // 同族通配 + 具体：冲突（两个方向都要报）。
+        for (a, b) in [
+            ("0.0.0.0", "127.0.0.1"),
+            ("127.0.0.1", "0.0.0.0"),
+            ("0.0.0.0", "127.0.0.2"),
+            ("::", "::1"),
+            ("::1", "::"),
+        ] {
+            assert!(bind_hosts_overlap(a, b, udp), "Unix UDP {a} vs {b} 应冲突");
+            assert!(
+                !bind_hosts_overlap(a, b, tcp),
+                "Unix TCP {a} vs {b} 允许通配 + 具体共存（mio SO_REUSEADDR）"
+            );
+        }
+
+        // 双栈 `::` 通配覆盖 IPv4 通配与具体地址。
+        for (a, b) in [
+            ("::", "0.0.0.0"),
+            ("0.0.0.0", "::"),
+            ("::", "127.0.0.1"),
+            ("127.0.0.1", "::"),
+        ] {
+            assert!(
+                bind_hosts_overlap(a, b, udp),
+                "Unix UDP 双栈 {a} vs {b} 应冲突"
+            );
+        }
+
+        // `0.0.0.0` 不覆盖 IPv6 具体地址：两个方向都能 bind（WSL2 实测）。
+        assert!(!bind_hosts_overlap("0.0.0.0", "::1", udp));
+        assert!(!bind_hosts_overlap("::1", "0.0.0.0", udp));
+
+        // 不同具体 IP 不冲突。
+        assert!(!bind_hosts_overlap("127.0.0.1", "127.0.0.2", udp));
+        assert!(!bind_hosts_overlap("127.0.0.1", "::1", udp));
+
+        // 通配 vs localhost：Unix UDP 视为冲突；TCP 不冲突。
+        assert!(bind_hosts_overlap("0.0.0.0", "localhost", udp));
+        assert!(bind_hosts_overlap("::", "localhost", udp));
+        assert!(!bind_hosts_overlap("0.0.0.0", "localhost", tcp));
+
+        // 完全相同 / 同通配仍然冲突。
+        assert!(bind_hosts_overlap("0.0.0.0", "0.0.0.0", udp));
+        assert!(bind_hosts_overlap("::", "::", udp));
+        assert!(bind_hosts_overlap("127.0.0.1", "127.0.0.1", udp));
+    }
+
+    /// Round 16（Windows）：Windows 实测允许 TCP/UDP 的通配 + 具体同端口
+    /// 共存（`0.0.0.0` / `::` 与任意同端口具体地址都能 bind），不能套用
+    /// Linux 的 UDP 冲突规则把 Windows 上合法的配置误拒。
+    #[cfg(windows)]
+    #[test]
+    fn windows_allows_udp_wildcard_and_specific_same_port() {
+        let udp = ListenerTransport::Udp;
+        let tcp = ListenerTransport::Tcp;
+        for (a, b) in [
+            ("0.0.0.0", "127.0.0.1"),
+            ("127.0.0.1", "0.0.0.0"),
+            ("::", "::1"),
+            ("::1", "::"),
+            ("::", "0.0.0.0"),
+            ("0.0.0.0", "::"),
+            ("::", "127.0.0.1"),
+            ("0.0.0.0", "::1"),
+            ("0.0.0.0", "localhost"),
+        ] {
+            assert!(
+                !bind_hosts_overlap(a, b, udp),
+                "Windows UDP {a} vs {b} 应允许"
+            );
+            assert!(
+                !bind_hosts_overlap(a, b, tcp),
+                "Windows TCP {a} vs {b} 应允许"
+            );
+        }
+        // 同地址仍然冲突。
+        assert!(bind_hosts_overlap("0.0.0.0", "0.0.0.0", udp));
+        assert!(bind_hosts_overlap("127.0.0.1", "127.0.0.1", udp));
     }
 
     /// Round 14：实际启用的 NLink QUIC（`nlink.enable` + `quic` 能力 +

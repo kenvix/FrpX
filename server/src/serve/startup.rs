@@ -262,45 +262,67 @@ impl MainPortMux {
     }
 }
 
+/// 分类主端口首部所需的最小字节数。
+///
+/// 与官方 golib mux 的 `maxNeedBytesNum`（10，由 WebSocket 前缀决定）对齐：
+/// 3 字节 HTTP 方法前缀（含 h2c 的 `PRI`）和完整的 `GET /~!frp` 都在这 10
+/// 字节之内，凑够再判定就不会被 TCP 分段（`P` + `OST`、split h2c 等）骗过。
+const MUX_HEAD_NEED: usize = super::conn::WS_PREFIX.len();
+
 /// 读主端口首部最多 24 字节（`peek` 不消费数据，判定后原样交给处理函数）。
 ///
-/// 首字节不是 `G` 时一字节就够判定（0x16 = TLS，其它走 frp）；首字节是 `G`
-/// 时必须凑够 WebSocket 前缀 `GET /~!frp` 的长度，才能把它和普通 HTTP
-/// 虚拟主机请求区分开。
+/// Round 16 修两处：
+/// * 旧实现只在首字节是 `G` 时继续等到 WebSocket 前缀长度；其它首字节一
+///   次 `peek` 就返回。现在统一等到至少 [`MUX_HEAD_NEED`] 字节再分类，
+///   于是 `P` + `OST`、`T` + `RACE`、split h2c 都能拿到完整 3 字节前缀。
+/// * 旧循环只把**单次** `peek` 包在 `timeout_at` 里：一旦 1–10 个 `G` 开头
+///   字节已在缓冲区，`peek` 每次立刻 ready，deadline 永远轮不到，循环会
+///   无限空转（对端 EOF 也看不见）。现在在循环内显式检查总 deadline。
+///
+/// 不足 [`MUX_HEAD_NEED`] 时的返回值只有两种原因：对端 EOF（空 Vec）或总
+/// 超时（已收到的残片）。`peek` 不消费数据，所以缓冲区有字节时看不到 FIN；
+/// 由总 deadline 兜底，调用方会把残片直接关连接（见 [`dispatch_main_conn`]）。
 async fn peek_main_head(stream: &TcpStream, timeout: Duration) -> std::io::Result<Vec<u8>> {
     let mut buf = [0u8; 24];
     let deadline = tokio::time::Instant::now() + timeout;
     let mut got = 0usize;
     loop {
+        if tokio::time::Instant::now() >= deadline {
+            return Ok(buf[..got].to_vec());
+        }
         match tokio::time::timeout_at(deadline, stream.peek(&mut buf)).await {
             Ok(Ok(0)) => return Ok(Vec::new()),
             Ok(Ok(n)) => {
                 got = n;
-                if buf[0] != super::conn::WS_PREFIX[0] || n >= super::conn::WS_PREFIX.len() {
+                if n >= MUX_HEAD_NEED {
                     return Ok(buf[..n].to_vec());
                 }
             }
             Ok(Err(e)) => return Err(e),
             Err(_) => return Ok(buf[..got].to_vec()),
         }
-        tokio::time::sleep(Duration::from_millis(2)).await;
+        // `peek` 是水平触发的：缓冲区里已有字节时会立刻再次返回同一批数据。
+        // 必须自己让出执行权，但既不能忙等，也不能睡过总 deadline。
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return Ok(buf[..got].to_vec());
+        }
+        let wake = std::cmp::min(deadline, now + Duration::from_millis(2));
+        tokio::time::sleep_until(wake).await;
     }
 }
 
 /// 首部是否像 HTTP/1.x 请求（或 h2c preface）。
+///
+/// 与官方 golib mux 的 `HTTPMatchFunc` 对齐：只比较前 **3** 字节，覆盖
+/// GET / HEAD / POST / PUT / DELETE / CONNECT / OPTIONS / TRACE / PATCH 与
+/// h2c preface 开头的 `PRI`。不再要求完整 `METHOD ` 字面量，因此方法本身被
+/// TCP 分段（`P` + `OST`）也能识别；`TRACE`（`TRA`）原先完全漏掉。
 fn looks_like_http_request(head: &[u8]) -> bool {
-    const METHODS: &[&[u8]] = &[
-        b"GET ",
-        b"POST ",
-        b"PUT ",
-        b"HEAD ",
-        b"DELETE ",
-        b"OPTIONS ",
-        b"PATCH ",
-        b"CONNECT ",
-        b"PRI * HTTP/2.0",
+    const PREFIXES: &[&[u8]] = &[
+        b"GET", b"HEA", b"POS", b"PUT", b"DEL", b"CON", b"OPT", b"TRA", b"PAT", b"PRI",
     ];
-    METHODS.iter().any(|m| head.starts_with(m))
+    head.len() >= 3 && PREFIXES.iter().any(|p| head.starts_with(p))
 }
 
 /// 主端口按首字节分流（仅 HTTP/HTTPS mux 开启时走这里）。
@@ -309,6 +331,10 @@ fn looks_like_http_request(head: &[u8]) -> bool {
 /// * 普通 HTTP 请求且 `httpMuxOn` ⇒ HTTP 虚拟主机（`GET /~!frp` 除外，那是
 ///   frp 的 WebSocket 控制连接）；
 /// * 其余（frp 明文 / 自定义 TLS 首字节 0x17 / WebSocket）⇒ 原 `handle_conn`。
+///
+/// 首部不足 [`MUX_HEAD_NEED`] 字节（EOF / 超时）时直接关闭连接：官方 golib
+/// mux 的 `io.ReadFull` 失败路径也是 `conn.Close()`；不能把残片交给 frp 解析
+/// 器或 HTTP vhost（后者的读头超时是 60 秒）。
 async fn dispatch_main_conn(
     stream: TcpStream,
     peer: std::net::SocketAddr,
@@ -316,34 +342,51 @@ async fn dispatch_main_conn(
     registry: Arc<Registry>,
     mux: MainPortMux,
 ) -> Result<()> {
-    let head = peek_main_head(&stream, super::conn::PROBE_TIMEOUT)
+    dispatch_main_conn_with_timeout(stream, peer, cfg, registry, mux, super::conn::PROBE_TIMEOUT)
+        .await
+}
+
+/// [`dispatch_main_conn`] 的可注入超时版本（测试用；生产固定 `PROBE_TIMEOUT`）。
+async fn dispatch_main_conn_with_timeout(
+    stream: TcpStream,
+    peer: std::net::SocketAddr,
+    cfg: Arc<ServerConfig>,
+    registry: Arc<Registry>,
+    mux: MainPortMux,
+    timeout: Duration,
+) -> Result<()> {
+    let head = peek_main_head(&stream, timeout)
         .await
         .context("读取主端口首部失败")?;
-    if !head.is_empty() {
-        if head[0] == 0x16 {
-            if let Some(h) = &mux.https {
-                return crate::vhost::serve_conn(
-                    stream,
-                    peer,
-                    h.table.clone(),
-                    h.port,
-                    h.opts.clone(),
-                    registry,
-                )
-                .await;
-            }
-        } else if !head.starts_with(super::conn::WS_PREFIX) && looks_like_http_request(&head) {
-            if let Some(h) = &mux.http {
-                return crate::vhost::serve_conn(
-                    stream,
-                    peer,
-                    h.table.clone(),
-                    h.port,
-                    h.opts.clone(),
-                    registry,
-                )
-                .await;
-            }
+    if head.len() < MUX_HEAD_NEED {
+        // EOF 或总超时：首部不足以分类（`peek` 不消费，缓冲有字节时看不见 FIN，
+        // 所以 `GET /` + 对端关闭也要等满总 deadline 才会走到这里）。
+        debug!(%peer, got = head.len(), "主端口首部不完整，关闭连接");
+        return Ok(());
+    }
+    if head[0] == 0x16 {
+        if let Some(h) = &mux.https {
+            return crate::vhost::serve_conn(
+                stream,
+                peer,
+                h.table.clone(),
+                h.port,
+                h.opts.clone(),
+                registry,
+            )
+            .await;
+        }
+    } else if !head.starts_with(super::conn::WS_PREFIX) && looks_like_http_request(&head) {
+        if let Some(h) = &mux.http {
+            return crate::vhost::serve_conn(
+                stream,
+                peer,
+                h.table.clone(),
+                h.port,
+                h.opts.clone(),
+                registry,
+            )
+            .await;
         }
     }
     handle_conn(stream, peer, cfg, registry).await
@@ -508,10 +551,13 @@ pub async fn serve_on_with(
             .contains(nfrp_common::nlink::CAP_QUIC)
         && !cfg.nlink.quic_listen.trim().is_empty()
     {
-        let addr: std::net::SocketAddr = cfg.nlink.quic_listen.parse().with_context(|| {
+        // 与 `main.rs::nlink_quic_listen_addr`（预检）同口径：先 trim 再解析。
+        // 否则 `quic_listen = " 0.0.0.0:7000 "` 能过 `--check`，启动却解析失败。
+        let raw = cfg.nlink.quic_listen.trim();
+        let addr: std::net::SocketAddr = raw.parse().with_context(|| {
             format!(
                 "[nlink] quic_listen 不是合法地址：{:?}（应形如 0.0.0.0:7000）",
-                cfg.nlink.quic_listen
+                raw
             )
         })?;
         let endpoint = frp::quic::listen_with_alpn(&addr, nfrp_common::nlink::ALPN).await?;
@@ -1282,5 +1328,414 @@ mod tests {
         let ports = configured_vhost_ports(&cfg);
         assert!(ports.iter().all(|(p, _)| p.is_none()), "{ports:?}");
         assert_eq!(muxed_vhost_ports(&cfg, 0), (false, false));
+    }
+
+    // -----------------------------------------------------------------------
+    // Round 16：bindPort HTTP mux 的首部嗅探（TRACE / 分段方法 / 总 deadline）
+    // -----------------------------------------------------------------------
+
+    /// 启用 HTTP mux 的最小 `MainPortMux`：空路由表 ⇒ 任何被正确分流的 HTTP
+    /// 请求都应得到 vhost 的 404（或 CONNECT 的 405），而不是被交给 frp 解析器
+    /// 后空回复 / 挂住。
+    fn http_mux_for(port: u16) -> MainPortMux {
+        MainPortMux {
+            http: Some(MuxedVhost {
+                table: Arc::new(VhostTable::default()),
+                port,
+                opts: vhost::VhostOpts::new(vhost::VhostKind::Http, false),
+            }),
+            https: None,
+        }
+    }
+
+    /// 官方 golib `HTTPMatchFunc` 只比较前 3 字节（`TRA` 覆盖 TRACE、`PRI`
+    /// 覆盖 h2c preface）；旧实现匹配完整 `METHOD ` 且漏了 TRACE。
+    #[test]
+    fn mux_http_classifier_matches_upstream_three_byte_prefixes() {
+        for req in [
+            "GET / HTTP/1.1\r\n",
+            "HEAD / HTTP/1.1\r\n",
+            "POST / HTTP/1.1\r\n",
+            "PUT /x HTTP/1.1\r\n",
+            "DELETE /x HTTP/1.1\r\n",
+            "OPTIONS / HTTP/1.1\r\n",
+            "PATCH /x HTTP/1.1\r\n",
+            "CONNECT example.com:443 HTTP/1.1\r\n",
+            "TRACE /trace HTTP/1.1\r\n",
+            "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n",
+        ] {
+            assert!(looks_like_http_request(req.as_bytes()), "应识别：{req:?}");
+        }
+        // 只到 3 字节前缀也应识别（dispatch 会先等满 10 字节再调用）。
+        for prefix in [
+            b"GET".as_slice(),
+            b"HEA",
+            b"POS",
+            b"PUT",
+            b"DEL",
+            b"CON",
+            b"OPT",
+            b"TRA",
+            b"PAT",
+            b"PRI",
+        ] {
+            assert!(looks_like_http_request(prefix), "{prefix:?}");
+        }
+        // 非 HTTP 的前缀不能被误判成 HTTP：frp v2 magic / NLink / yamux / TLS。
+        for non_http in [
+            b"".as_slice(),
+            b"GE",
+            b"PO",
+            b"TR ",
+            b"FRP\x00\x02\r\n",
+            b"NFRPLNK1",
+            &[0x16, 0x03, 0x01],
+            &[0x00, 0x00, 0x00],
+        ] {
+            assert!(!looks_like_http_request(non_http), "{non_http:?}");
+        }
+    }
+
+    /// Round 16：短 `G` 前缀（`GET /`，不足 10 字节）必须遵守**总** deadline。
+    ///
+    /// 旧实现只把单次 `peek` 包在 `timeout_at` 里；已缓冲的 5 字节让 `peek`
+    /// 每次立刻 ready，deadline 永远轮不到，循环 2ms 空转到天荒地老。
+    #[tokio::test]
+    async fn mux_peek_short_g_prefix_honors_total_timeout() {
+        use tokio::io::AsyncWriteExt;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = tokio::spawn(async move {
+            let mut s = TcpStream::connect(addr).await.unwrap();
+            s.write_all(b"GET /").await.unwrap();
+            // 保持连接打开，不再发送剩余字节。
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        });
+        let (stream, _) = listener.accept().await.unwrap();
+        let started = std::time::Instant::now();
+        let res = tokio::time::timeout(
+            Duration::from_millis(600),
+            peek_main_head(&stream, Duration::from_millis(100)),
+        )
+        .await
+        .expect("peek_main_head 必须遵守总 deadline（旧实现会一直空转）");
+        assert_eq!(
+            res.unwrap(),
+            b"GET /",
+            "总 deadline 到达后应返回已缓冲的首部残片"
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(600),
+            "100ms 的总 deadline 不能被 2ms 空转绕过：实际 {:?}",
+            started.elapsed()
+        );
+        client.abort();
+    }
+
+    /// Round 16：客户端写 `GET /` 后关闭，旧 `peek_main_head` 仍会无限空转
+    /// （`peek` 看到的是缓冲数据而不是 0）。`peek` 不消费数据，所以缓冲有字节
+    /// 时看不到 FIN；必须靠总 deadline 返回，由 dispatch 关闭连接。
+    #[tokio::test]
+    async fn mux_peek_short_g_prefix_with_eof_returns_by_deadline() {
+        use tokio::io::AsyncWriteExt;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = tokio::spawn(async move {
+            let mut s = TcpStream::connect(addr).await.unwrap();
+            s.write_all(b"GET /").await.unwrap();
+            s.shutdown().await.unwrap();
+            drop(s);
+        });
+        let (stream, _) = listener.accept().await.unwrap();
+        let res = tokio::time::timeout(
+            Duration::from_millis(600),
+            peek_main_head(&stream, Duration::from_millis(100)),
+        )
+        .await
+        .expect("客户端写 5 字节并关闭后，peek_main_head 仍必须按总 deadline 返回");
+        assert_eq!(res.unwrap(), b"GET /");
+        let _ = client.await;
+    }
+
+    /// Round 16：方法前缀跨 TCP 分段（`P` + `OST`、`T` + `RACE`、`PRI` + h2c
+    /// 其余部分……）时，必须等够 10 字节再判定，不能拿首段的一两个字节去匹配
+    /// 完整方法串。
+    #[tokio::test]
+    async fn mux_peek_waits_for_split_three_byte_method_prefix() {
+        use tokio::io::AsyncWriteExt;
+        let cases: Vec<(Vec<u8>, Vec<u8>)> = vec![
+            (
+                b"P".to_vec(),
+                b"OST /split HTTP/1.1\r\nHost: split.test\r\n\r\n".to_vec(),
+            ),
+            (
+                b"PO".to_vec(),
+                b"ST /split2 HTTP/1.1\r\nHost: split.test\r\n\r\n".to_vec(),
+            ),
+            (
+                b"HE".to_vec(),
+                b"AD /head HTTP/1.1\r\nHost: head.test\r\n\r\n".to_vec(),
+            ),
+            (
+                b"OPT".to_vec(),
+                b"IONS /opt HTTP/1.1\r\nHost: opt.test\r\n\r\n".to_vec(),
+            ),
+            (
+                b"PU".to_vec(),
+                b"T /put HTTP/1.1\r\nHost: put.test\r\n\r\n".to_vec(),
+            ),
+            (
+                b"PA".to_vec(),
+                b"TCH /patch HTTP/1.1\r\nHost: patch.test\r\n\r\n".to_vec(),
+            ),
+            (
+                b"DEL".to_vec(),
+                b"ETE /del HTTP/1.1\r\nHost: del.test\r\n\r\n".to_vec(),
+            ),
+            (
+                b"CON".to_vec(),
+                b"NECT con.test:443 HTTP/1.1\r\nHost: con.test:443\r\n\r\n".to_vec(),
+            ),
+            (
+                b"T".to_vec(),
+                b"RACE /trace HTTP/1.1\r\nHost: trace.test\r\n\r\n".to_vec(),
+            ),
+            (b"PRI".to_vec(), b" * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec()),
+        ];
+        for (first, rest) in cases {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let client = tokio::spawn(async move {
+                let mut s = TcpStream::connect(addr).await.unwrap();
+                s.write_all(&first).await.unwrap();
+                // 强制首段单独成包，留给 peek 一个 < 3 / < 10 字节的窗口。
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                s.write_all(&rest).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            });
+            let (stream, _) = listener.accept().await.unwrap();
+            let head = tokio::time::timeout(
+                Duration::from_secs(2),
+                peek_main_head(&stream, Duration::from_secs(2)),
+            )
+            .await
+            .expect("等分段首部超时")
+            .unwrap();
+            assert!(
+                head.len() >= MUX_HEAD_NEED,
+                "必须等够 {MUX_HEAD_NEED} 字节再判定，实际只拿到 {:?}",
+                String::from_utf8_lossy(&head)
+            );
+            assert!(
+                looks_like_http_request(&head),
+                "分段方法应被识别为 HTTP，实际 head = {:?}",
+                String::from_utf8_lossy(&head)
+            );
+            client.abort();
+        }
+    }
+
+    async fn mux_probe(port: u16, parts: &[&[u8]]) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut s = TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("连接共享端口");
+        for (i, part) in parts.iter().enumerate() {
+            s.write_all(part).await.expect("写请求");
+            if i + 1 < parts.len() {
+                // 强制分段：旧实现会在第一段只有 1–2 字节时误分流到 frp。
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+        }
+        let mut out = Vec::new();
+        tokio::time::timeout(Duration::from_secs(3), s.read_to_end(&mut out))
+            .await
+            .expect("等 HTTP 响应超时（请求可能被误分流到 frp 解析器）")
+            .expect("读响应失败");
+        String::from_utf8_lossy(&out).to_string()
+    }
+
+    /// Round 16 e2e（真实 TCP + 生产 `serve_main_accept_loop_with` 分流）：
+    /// 完整 TRACE、首段被切开的 POST/HEAD/OPTIONS/PUT/PATCH/DELETE/CONNECT/
+    /// TRACE 以及 split h2c preface 都必须进入 HTTP vhost，而不是 frp 解析器。
+    ///
+    /// 空路由表下，普通 HTTP 方法回 vhost 的 404；CONNECT 回 405。
+    #[tokio::test]
+    async fn mux_dispatch_routes_trace_split_methods_and_split_h2c() {
+        let listener = Arc::new(TcpListener::bind("127.0.0.1:0").await.unwrap());
+        let port = listener.local_addr().unwrap().port();
+        let cfg = Arc::new(ServerConfig {
+            bind_addr: "127.0.0.1".into(),
+            bind_port: Some(port),
+            vhost_http_port: Some(port),
+            ..Default::default()
+        });
+        let listener2 = listener.clone();
+        let handle = tokio::spawn(serve_main_accept_loop_with(
+            move || {
+                let listener = listener2.clone();
+                async move { listener.accept().await }
+            },
+            cfg,
+            Arc::new(Registry::unlimited()),
+            http_mux_for(port),
+            std::future::pending::<()>(),
+        ));
+
+        let cases: Vec<(Vec<&'static [u8]>, &'static str)> = vec![
+            // 完整 GET 仍是 vhost 的 404（旧行为不能回退）。
+            (
+                vec![b"GET /get HTTP/1.1\r\nHost: get.test\r\nConnection: close\r\n\r\n"],
+                "HTTP/1.1 404",
+            ),
+            // 完整 TRACE：旧 `METHODS` 列表漏了它，会落到 frp 解析器（空回复）。
+            (
+                vec![
+                    b"TRACE /trace HTTP/1.1\r\nHost: trace.test\r\nConnection: close\r\n\r\n",
+                ],
+                "HTTP/1.1 404",
+            ),
+            (
+                vec![
+                    b"P",
+                    b"OST /split HTTP/1.1\r\nHost: split.test\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                ],
+                "HTTP/1.1 404",
+            ),
+            (
+                vec![
+                    b"HE",
+                    b"AD /head HTTP/1.1\r\nHost: head.test\r\nConnection: close\r\n\r\n",
+                ],
+                "HTTP/1.1 404",
+            ),
+            (
+                vec![
+                    b"OPT",
+                    b"IONS /opt HTTP/1.1\r\nHost: opt.test\r\nConnection: close\r\n\r\n",
+                ],
+                "HTTP/1.1 404",
+            ),
+            (
+                vec![
+                    b"PU",
+                    b"T /put HTTP/1.1\r\nHost: put.test\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                ],
+                "HTTP/1.1 404",
+            ),
+            (
+                vec![
+                    b"PA",
+                    b"TCH /patch HTTP/1.1\r\nHost: patch.test\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                ],
+                "HTTP/1.1 404",
+            ),
+            (
+                vec![
+                    b"DEL",
+                    b"ETE /del HTTP/1.1\r\nHost: del.test\r\nConnection: close\r\n\r\n",
+                ],
+                "HTTP/1.1 404",
+            ),
+            (
+                vec![
+                    b"T",
+                    b"RACE /split-trace HTTP/1.1\r\nHost: trace2.test\r\nConnection: close\r\n\r\n",
+                ],
+                "HTTP/1.1 404",
+            ),
+            // CONNECT 是 authority-form；空路由表下 vhost 回 405。
+            (
+                vec![
+                    b"CON",
+                    b"NECT con.test:443 HTTP/1.1\r\nHost: con.test:443\r\n\r\n",
+                ],
+                "HTTP/1.1 405",
+            ),
+            // split h2c：`PRI` 被切开后仍要等够前缀并送进 vhost（HTTP/1 解析器
+            // 回 404；vhost 本身是 HTTP/1-only，见 Round 16 说明）。
+            (
+                vec![b"PRI", b" * HTTP/2.0\r\n\r\nSM\r\n\r\n"],
+                "HTTP/1.1 404",
+            ),
+        ];
+        for (parts, expected) in cases {
+            let resp = mux_probe(port, &parts).await;
+            assert!(
+                resp.starts_with(expected),
+                "请求分段 {:?} 应得到 {expected}（进入 HTTP vhost），实际：{resp:?}",
+                parts
+                    .iter()
+                    .map(|p| String::from_utf8_lossy(p).to_string())
+                    .collect::<Vec<_>>()
+            );
+        }
+        handle.abort();
+        let _ = handle.await;
+    }
+
+    async fn short_g_connection_closes(close_client_after_write: bool) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let cfg = Arc::new(ServerConfig {
+            bind_addr: "127.0.0.1".into(),
+            bind_port: Some(addr.port()),
+            vhost_http_port: Some(addr.port()),
+            ..Default::default()
+        });
+        let server = tokio::spawn(async move {
+            let (stream, peer) = listener.accept().await.unwrap();
+            dispatch_main_conn_with_timeout(
+                stream,
+                peer,
+                cfg,
+                Arc::new(Registry::unlimited()),
+                http_mux_for(addr.port()),
+                Duration::from_millis(120),
+            )
+            .await
+        });
+
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        client.write_all(b"GET /").await.unwrap();
+        if close_client_after_write {
+            client.shutdown().await.unwrap();
+        }
+        let started = std::time::Instant::now();
+        let mut buf = [0u8; 64];
+        let read = tokio::time::timeout(Duration::from_secs(2), client.read(&mut buf))
+            .await
+            .expect("短 G 前缀连接必须在总 deadline 后被关闭（旧实现会无限空转）");
+        match read {
+            Ok(0) => {}
+            // Windows：服务端关闭时还有未读的 5 字节缓冲，内核会发 RST，
+            // 客户端读到 WSAECONNRESET；同样是「服务端已关闭」。
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => {}
+            other => panic!(
+                "首部不足时服务端应直接关连接（EOF 或 RST），不能给 `GET /` 残片写响应或交给 HTTP vhost 等 60s：{other:?}"
+            ),
+        }
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(60),
+            "应等总 deadline（120ms）再关闭，实际 {elapsed:?}"
+        );
+        let res = tokio::time::timeout(Duration::from_secs(1), server)
+            .await
+            .expect("dispatch 应按总 deadline 返回")
+            .expect("dispatch task join 失败");
+        assert!(res.is_ok(), "超时/EOF 关连接应返回 Ok：{res:?}");
+    }
+
+    /// Round 16 e2e：短 `G` 前缀（`GET /`）+ 对端保持打开 / 对端关闭（EOF）
+    /// 两种场景都必须在总 deadline 后关闭连接，不能无限占着任务+fd。
+    ///
+    /// 说明：`peek` 不消费数据，缓冲有 5 字节时看不到 FIN；两种情况都靠总
+    /// deadline 兜底（与官方 golib mux `io.ReadFull` 超时后 `conn.Close()` 同效）。
+    #[tokio::test]
+    async fn mux_dispatch_closes_short_g_prefix_after_deadline() {
+        short_g_connection_closes(false).await;
+        short_g_connection_closes(true).await;
     }
 }
