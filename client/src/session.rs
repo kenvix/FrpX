@@ -683,9 +683,11 @@ pub(crate) async fn run_session(deps: SessionDeps) -> Result<()> {
     let mut last_health = health_rx.borrow_and_update().clone();
 
     let mut pending: HashSet<String> = HashSet::new();
-    // 本次会话里已经收到成功 `NewProxyResp`（新注册或被续传会话沿用）的代理。
-    // 续传对账只上报「已注册 ∩ 当前健康」的代理；不能拿全部 active_proxies
-    // 上报，否则暂停期间变得不健康的旧注册会被服务端继续保留。
+    // 本次会话里已经确认可用的代理：收到成功 `NewProxyResp`（新注册或被续传
+    // 会话沿用），或在注册窗口内被面板 `ServerCmd` 新增（服务端 admin 路径
+    // 已经直接 `register_proxy` 过它）。续传对账只上报「已注册 ∩ 当前健康」
+    // 的代理；不能拿全部 active_proxies 上报，否则暂停期间变得不健康的旧注册
+    // 会被服务端继续保留。
     let mut registered: HashSet<String> = HashSet::new();
     // 启动时因健康检查尚未通过而被跳过的代理。若本次确实是续传会话，服务端
     // 可能还留着它们暂停前的旧注册，需要显式 CloseProxy（见下方）。
@@ -790,6 +792,33 @@ pub(crate) async fn run_session(deps: SessionDeps) -> Result<()> {
                     continue;
                 }
                 let resp = apply_server_cmd(&proxies, &cfg.user, &store, &cmd, &mut conn).await;
+                // 面板在注册窗口内新增的代理由服务端 admin 路径直接注册，
+                // 不会再有一条 `NewProxyResp` 回来。若不在 `registered` 里
+                // 记上，注册循环结束后发出的 ResumeCommit 会把这条刚加好的
+                // 代理当成"上次会话残留、本次已删掉"而回收。
+                if resp.is_ok() {
+                    match cmd.op.as_str() {
+                        msg::CMD_ADD_PROXY => {
+                            if let Ok(p) = cmd.proxy_config::<ProxyConfig>() {
+                                // `add_proxy_cmd` 往本地表插入的键就是 `p.name`
+                                // （原样，不补也不剥 user 前缀），这里必须用同一个键，
+                                // `resume_commit_names` 才会在 `proxies.list()` 里匹配到。
+                                if health.is_healthy(&p.name) {
+                                    registered.insert(p.name);
+                                }
+                            }
+                        }
+                        msg::CMD_REMOVE_PROXY => {
+                            // 与 `apply_server_cmd` 的删除查找口径一致：先试原样
+                            // 名字，再试剥掉 user 前缀后的本地名（滚动升级兼容）。
+                            registered.remove(&cmd.proxy_name);
+                            let raw =
+                                util::strip_user_prefix(&cfg.user, &cmd.proxy_name).to_string();
+                            registered.remove(&raw);
+                        }
+                        _ => {}
+                    }
+                }
                 if let Err(e) = &resp {
                     warn!(op = %cmd.op, "回执发送失败：{e:#}");
                 }
@@ -1591,5 +1620,175 @@ mod tests {
         session.abort();
         let _ = session.await;
         let _ = tokio::time::timeout(Duration::from_secs(3), server).await;
+    }
+
+    /// Round 13：NLink 续传的注册窗口内，面板 `ServerCmd(add_proxy)` 新增的代理
+    /// 必须计入 ResumeCommit 名单。
+    ///
+    /// 服务端 admin 路径新增代理时直接 `register_proxy` —— 它不会向客户端发
+    /// `NewProxy`，客户端也不会收到 `NewProxyResp`；客户端只是按 `ServerCmd`
+    /// 把代理加进本地表。若不在 `registered` 里记上这条，注册窗口结束后发送的
+    /// ResumeCommit 只列收到过 `NewProxyResp` 的代理，服务端对账时就会把刚
+    /// 新增好的代理当成"上次会话残留、本次已删掉"而回收（端口 / 域名当场关掉）。
+    #[tokio::test]
+    #[allow(clippy::field_reassign_with_default)]
+    async fn resume_commit_includes_panel_added_proxy_during_registration_window() {
+        use nfrp_common::frp::conn::ConnEvent;
+        use nfrp_common::frp::msg::{ServerCmd, CMD_ADD_PROXY};
+        use nfrp_common::nlink::frame::{FrameKind, TAG_DETAIL};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, mut seen) = tokio::sync::mpsc::unbounded_channel::<FrpMessage>();
+        let (commit_tx, mut commit_rx) = tokio::sync::oneshot::channel::<Vec<String>>();
+        let server = tokio::spawn(async move {
+            let mut conn = accept_control_with_nlink(
+                &listener,
+                "run-resume-panel-add",
+                true,
+                &["alice.initial"],
+            )
+            .await;
+            let mut commit_tx = Some(commit_tx);
+            let mut saw_initial = false;
+            while let Ok(ev) = conn.recv_event().await {
+                match ev {
+                    ConnEvent::Msg(m) => {
+                        let m = *m;
+                        match &m {
+                            FrpMessage::NewProxy(np) => {
+                                assert_eq!(np.proxy_name, "alice.initial");
+                                assert!(!saw_initial, "只应收到初始代理的 NewProxy");
+                                saw_initial = true;
+                                // 故意先不回 NewProxyResp：让客户端停在注册窗口内，
+                                // 此时下发面板新增代理的命令。
+                                let added = ProxyConfig {
+                                    name: "panel-added".into(),
+                                    proxy_type: "tcp".into(),
+                                    local_addr: "127.0.0.1:8080".into(),
+                                    remote_port: 7000,
+                                    ..Default::default()
+                                };
+                                conn.send_msg(&FrpMessage::ServerCmd(ServerCmd {
+                                    id: "cmd-panel-add".into(),
+                                    op: CMD_ADD_PROXY.into(),
+                                    proxy_name: "panel-added".into(),
+                                    proxy: Some(serde_json::to_value(&added).unwrap()),
+                                    reason: "dashboard".into(),
+                                }))
+                                .await
+                                .expect("发送面板新增命令");
+                            }
+                            FrpMessage::ServerCmdResp(resp) => {
+                                assert_eq!(resp.id, "cmd-panel-add");
+                                assert!(resp.error.is_empty(), "面板新增应成功：{}", resp.error);
+                                // 客户端已确认收下新增代理；此时才完成初始代理注册，
+                                // 让注册窗口在"面板代理已存在"之后结束。
+                                conn.send_msg(&FrpMessage::NewProxyResp(
+                                    nfrp_common::frp::msg::NewProxyResp {
+                                        proxy_name: "alice.initial".into(),
+                                        remote_addr: "127.0.0.1:6200".into(),
+                                        error: String::new(),
+                                    },
+                                ))
+                                .await
+                                .expect("回初始 NewProxyResp");
+                            }
+                            other => panic!("注册窗口内不应收到 {}", other.name()),
+                        }
+                        let _ = tx.send(m);
+                    }
+                    ConnEvent::NLink(f) => {
+                        if f.kind == FrameKind::ResumeCommit {
+                            let names = f
+                                .tlvs
+                                .get_str(TAG_DETAIL)
+                                .unwrap_or_default()
+                                .lines()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string)
+                                .collect::<Vec<_>>();
+                            if let Some(tx) = commit_tx.take() {
+                                let _ = tx.send(names);
+                            }
+                        }
+                    }
+                    ConnEvent::Closed => break,
+                }
+            }
+        });
+
+        let mut cfg = ClientConfig::default();
+        cfg.server_addr = "127.0.0.1".into();
+        cfg.server_port = port;
+        cfg.tls_enable = false;
+        cfg.tcp_mux = false;
+        cfg.pool_count = 0;
+        cfg.heartbeat_interval = 3600;
+        cfg.heartbeat_timeout = 7200;
+        cfg.user = "alice".into();
+        cfg.nlink.enable = true;
+        cfg.nlink.resume = true;
+        cfg.proxies.push(ProxyConfig {
+            name: "initial".into(),
+            proxy_type: "tcp".into(),
+            local_addr: "127.0.0.1:1".into(),
+            remote_port: 6200,
+            ..Default::default()
+        });
+        let cfg = Arc::new(cfg);
+
+        let health = health::Monitor::detached();
+        let store = Arc::new(store::Store::from_config(&cfg).expect("默认配置不落盘"));
+        let proxies = registry::ProxyTable::from_iter(cfg.proxies.iter().cloned());
+        let proxies_for_assert = proxies.clone();
+        let (session_tx, _session_rx) =
+            tokio::sync::watch::channel::<Option<Arc<ClientSession>>>(None);
+        let session = tokio::spawn(run_session(SessionDeps {
+            cfg: cfg.clone(),
+            session_tx,
+            health: health.clone(),
+            logged_in_once: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            token_source: None,
+            store,
+            proxies,
+            hub: None,
+            previous_run_id: Arc::new(std::sync::Mutex::new(None)),
+        }));
+
+        let names = tokio::time::timeout(Duration::from_secs(10), &mut commit_rx)
+            .await
+            .expect("等 ResumeCommit 超时")
+            .expect("假服务端通道关闭");
+        assert_eq!(
+            names,
+            vec!["alice.initial".to_string(), "alice.panel-added".to_string()],
+            "注册窗口内被面板 ServerCmd 新增的代理必须进入 ResumeCommit，\
+             否则服务端对账会把它当旧残留回收"
+        );
+        assert!(
+            proxies_for_assert.get("panel-added").is_some(),
+            "面板新增的代理应已进入本地代理表"
+        );
+
+        // 确认没有把已成功的 ServerCmd 再补发成 NewProxy（admin 路径由服务端
+        // 直接注册）：客户端多发的 NewProxy 会让服务端把已存在代理重新注册。
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        while let Ok(m) = seen.try_recv() {
+            if let FrpMessage::NewProxy(np) = m {
+                assert_eq!(
+                    np.proxy_name, "alice.initial",
+                    "面板新增代理已由服务端直接注册，客户端不应再为它补发 NewProxy"
+                );
+            }
+        }
+
+        session.abort();
+        let _ = session.await;
+        let joined = tokio::time::timeout(Duration::from_secs(3), server)
+            .await
+            .expect("假服务端未在超时内退出");
+        joined.expect("假服务端任务 panic");
     }
 }

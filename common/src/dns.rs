@@ -25,8 +25,11 @@
 //! * 校验事务 ID 与问题段回显，避免被无关应答污染；
 //! * 有超时（默认 5 秒）与重试上限，不会卡死启动流程。
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::time::Duration;
+use std::{
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use anyhow::{anyhow, bail, Context, Result};
 use tokio::net::UdpSocket;
@@ -36,12 +39,103 @@ const QUERY_TIMEOUT: Duration = Duration::from_secs(5);
 /// MCU 上限，防止畸形应答把内存吃穿。
 const MAX_RESP: usize = 4096;
 
+/// 操作系统 hosts 文件路径。
+///
+/// 与 Go `PreferGo` resolver 的 `files` 来源读取的是同一个文件：Linux / macOS
+/// 为 `/etc/hosts`，Windows 为 `%SystemRoot%\System32\drivers\etc\hosts`。
+fn hosts_file_path() -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(root) = std::env::var_os("SystemRoot") {
+            let path = PathBuf::from(root)
+                .join("System32")
+                .join("drivers")
+                .join("etc")
+                .join("hosts");
+            if path.is_file() {
+                return path;
+            }
+        }
+        PathBuf::from(r"C:\Windows\System32\drivers\etc\hosts")
+    }
+    #[cfg(not(windows))]
+    {
+        PathBuf::from("/etc/hosts")
+    }
+}
+
+fn normalize_hostname(name: &str) -> String {
+    name.trim().trim_end_matches('.').to_lowercase()
+}
+
+/// 从 hosts 文件内容里查 `name` 对应的全部地址。
+///
+/// 与 `golang.org/x/net/hosts` / Go 标准库 `net` 的 files 解析语义保持一致：
+/// `#` 之后是注释；首列是 IP，其余列是别名；名字大小写不敏感，忽略末尾的
+/// 根点。文件里出现的多个匹配地址全部保留（例如 `localhost` 同时有 IPv4
+/// 与 IPv6），并保持文件中的先后顺序、去重。
+fn parse_hosts(content: &str, name: &str) -> Vec<IpAddr> {
+    let want = normalize_hostname(name);
+    if want.is_empty() {
+        return Vec::new();
+    }
+    // Windows 上的 hosts 文件可能带 UTF-8 BOM；不剥掉首行 IP 会解析失败。
+    let content = content.strip_prefix('\u{feff}').unwrap_or(content);
+    let mut out = Vec::new();
+    for line in content.lines() {
+        let line = line.split('#').next().unwrap_or("");
+        let mut cols = line.split_whitespace();
+        let Some(ip_str) = cols.next() else { continue };
+        let Ok(ip) = ip_str.parse::<IpAddr>() else {
+            continue;
+        };
+        if cols.any(|alias| normalize_hostname(alias) == want) && !out.contains(&ip) {
+            out.push(ip);
+        }
+    }
+    out
+}
+
+fn lookup_hosts_in(path: &Path, name: &str) -> Vec<IpAddr> {
+    match std::fs::read_to_string(path) {
+        Ok(content) => parse_hosts(&content, name),
+        // hosts 文件不存在 / 不可读与系统 resolver 的行为一致：当作没有条目，
+        // 继续走配置的 DNS 或系统 DNS。
+        Err(_) => Vec::new(),
+    }
+}
+
+fn lookup_hosts(name: &str) -> Vec<IpAddr> {
+    lookup_hosts_in(&hosts_file_path(), name)
+}
+
 /// 用 `server` 解析 `name`，返回全部 A / AAAA 地址。
 ///
 /// `server` 形如 `8.8.8.8` / `8.8.8.8:53` / `[::1]:53`。不带端口时补 53。
 /// A 记录在前、AAAA 记录在后；**两类都会查**，不会因为 A 已有结果就跳过
 /// AAAA（双栈域名必须把两族记录都交给调用方的多地址拨号器）。
+///
+/// 先查操作系统 hosts 文件（Go `PreferGo` resolver 的 files-first 语义）。
+/// 命中就直接返回 hosts 里的地址，**不会**再向 `server` 查询 —— 否则配置
+/// `dnsServer` 之后，`localhost` 或 `/etc/hosts` 里的内网别名会被私有 DNS
+/// 的 NXDOMAIN 覆盖。未命中才走 `server` 的自定义 DNS。
 pub async fn resolve_via(server: &str, name: &str) -> Result<Vec<IpAddr>> {
+    resolve_via_with_hosts(server, name, None).await
+}
+
+async fn resolve_via_with_hosts(
+    server: &str,
+    name: &str,
+    hosts_path: Option<&Path>,
+) -> Result<Vec<IpAddr>> {
+    let from_hosts = match hosts_path {
+        Some(path) => lookup_hosts_in(path, name),
+        None => lookup_hosts(name),
+    };
+    if !from_hosts.is_empty() {
+        return Ok(from_hosts);
+    }
+
     let server_addr = parse_server(server)?;
 
     // **A 与 AAAA 并发查**（各用一条 UDP socket），返回顺序仍保持 A 在前、
@@ -81,7 +175,18 @@ async fn query_fresh(server_addr: SocketAddr, name: &str, qtype: u16) -> Result<
 /// 主机部分如果是 IP 字面量，**不查 DNS**（直接返回单元素列表）。
 /// 多地址拨号（客户端 `dnsServer` 路径）应使用本函数，把全部结果交给
 /// 现有的失败回退拨号循环，而不是只拿第一个地址。
+///
+/// 主机名同样先查 OS hosts 文件（由 [`resolve_via`] 完成），未命中才查
+/// 自定义 DNS。
 pub async fn resolve_all_via(server: &str, addr: &str) -> Result<Vec<SocketAddr>> {
+    resolve_all_via_with_hosts(server, addr, None).await
+}
+
+async fn resolve_all_via_with_hosts(
+    server: &str,
+    addr: &str,
+    hosts_path: Option<&Path>,
+) -> Result<Vec<SocketAddr>> {
     // 已经是 IP:port？
     if let Ok(sa) = addr.parse::<SocketAddr>() {
         return Ok(vec![sa]);
@@ -90,7 +195,7 @@ pub async fn resolve_all_via(server: &str, addr: &str) -> Result<Vec<SocketAddr>
     if let Ok(ip) = host.parse::<IpAddr>() {
         return Ok(vec![SocketAddr::new(ip, port)]);
     }
-    let ips = resolve_via(server, &host).await?;
+    let ips = resolve_via_with_hosts(server, &host, hosts_path).await?;
     Ok(ips
         .into_iter()
         .map(|ip| SocketAddr::new(ip, port))
@@ -569,5 +674,148 @@ mod tests {
                 .unwrap(),
             SocketAddr::from(([198, 51, 100, 8], 7000))
         );
+    }
+
+    /// 临时 hosts 文件：测试结束（含 panic 展开）时自动删除。
+    struct TempHostsFile(PathBuf);
+
+    impl TempHostsFile {
+        fn new(tag: &str, content: &str) -> Self {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "nfrp-dns-hosts-{}-{}-{tag}.txt",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::write(&path, content).expect("写临时 hosts 文件");
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempHostsFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    /// Round 13：解析 OS hosts 文件 —— 支持注释、大小写不敏感、多别名、
+    /// IPv4/IPv6 混合；`localhost` 等条目必须能识别。
+    #[test]
+    fn os_hosts_文件解析支持注释别名与多地址() {
+        let hosts = "\u{feff}# 注释行\r\n\
+                     127.0.0.1 localhost\r\n\
+                     127.0.0.10 hosts-alias.test Hosts-Alias.Test   # 行尾注释\r\n\
+                     2001:db8::77 hosts-alias.test\r\n\
+                     192.0.2.5 other.test second-alias.test\r\n\
+                     not-an-ip ignored.test\r\n\
+                     # 198.51.100.99 commented.test\r\n";
+
+        assert_eq!(
+            parse_hosts(hosts, "hosts-alias.test"),
+            vec![
+                IpAddr::V4(Ipv4Addr::new(127, 0, 0, 10)),
+                "2001:db8::77".parse::<IpAddr>().unwrap(),
+            ],
+            "同名条目应保留全部地址并保持文件顺序"
+        );
+        assert_eq!(
+            parse_hosts(hosts, "HOSTS-ALIAS.TEST."),
+            parse_hosts(hosts, "hosts-alias.test"),
+            "查询大小写不敏感、末尾根点可忽略"
+        );
+        assert_eq!(
+            parse_hosts(hosts, "localhost"),
+            vec![IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))],
+            "localhost 等 hosts 条目必须能解析"
+        );
+        assert_eq!(
+            parse_hosts(hosts, "second-alias.test"),
+            vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 5))],
+            "首列 IP 之后的任意别名都应命中"
+        );
+        assert!(
+            parse_hosts(hosts, "commented.test").is_empty(),
+            "被 # 注释掉的条目不能生效"
+        );
+        assert!(
+            parse_hosts(hosts, "ignored.test").is_empty(),
+            "首列不是合法 IP 的行应忽略"
+        );
+    }
+
+    /// Round 13：配置了 `dnsServer` 时也要先查 OS hosts 文件（Go PreferGo
+    /// files-first），命中后不应再向自定义 DNS 发查询；未命中才回退 mock DNS。
+    #[tokio::test]
+    async fn hosts_文件优先于自定义_dns_且未命中时回退() {
+        let hosts = TempHostsFile::new(
+            "precedence",
+            "203.0.113.7 hosts-alias.test\n\
+             2001:db8::7 hosts-alias.test\n\
+             127.0.0.1 localhost\n",
+        );
+        let (dns_addr, seen) = spawn_mock_dns(&["198.51.100.9"], &["2001:db8::9"]).await;
+        let dns = dns_addr.to_string();
+
+        let got = resolve_via_with_hosts(&dns, "hosts-alias.test", Some(hosts.path()))
+            .await
+            .unwrap();
+        assert_eq!(
+            got,
+            vec![
+                IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7)),
+                "2001:db8::7".parse::<IpAddr>().unwrap(),
+            ],
+            "hosts 里的别名应优先于自定义 DNS 的答案"
+        );
+        assert!(
+            seen.lock().unwrap().is_empty(),
+            "hosts 命中后不应再向 dnsServer 发查询"
+        );
+
+        let all = resolve_all_via_with_hosts(&dns, "hosts-alias.test:7000", Some(hosts.path()))
+            .await
+            .unwrap();
+        assert_eq!(
+            all,
+            vec![
+                SocketAddr::from(([203, 0, 113, 7], 7000)),
+                SocketAddr::new("2001:db8::7".parse::<IpAddr>().unwrap(), 7000),
+            ],
+            "resolve_all_via 同样应先查 hosts 并保留全部地址"
+        );
+        assert!(
+            seen.lock().unwrap().is_empty(),
+            "resolve_all_via 命中 hosts 后也不应查自定义 DNS"
+        );
+
+        let localhost = resolve_all_via_with_hosts(&dns, "localhost:7000", Some(hosts.path()))
+            .await
+            .unwrap();
+        assert_eq!(
+            localhost,
+            vec![SocketAddr::from(([127, 0, 0, 1], 7000))],
+            "配置 dnsServer 后 localhost 仍必须能解析"
+        );
+        assert!(seen.lock().unwrap().is_empty());
+
+        // hosts 未命中 ⇒ 正常回退到自定义 DNS，并保留全部答案。
+        let fallback = resolve_via_with_hosts(&dns, "not-in-hosts.test", Some(hosts.path()))
+            .await
+            .unwrap();
+        assert_eq!(
+            fallback,
+            vec![
+                IpAddr::V4(Ipv4Addr::new(198, 51, 100, 9)),
+                "2001:db8::9".parse::<IpAddr>().unwrap(),
+            ]
+        );
+        let mut qtypes = seen.lock().unwrap().clone();
+        qtypes.sort_unstable();
+        assert_eq!(qtypes, vec![1, 28], "hosts 未命中时仍应查 A 与 AAAA");
     }
 }

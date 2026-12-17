@@ -481,22 +481,31 @@ fn check_token_strength(cfg: &ServerConfig) {
 /// 撞在一起时，只有一个能抢到端口，另一个失败得莫名其妙），不如提前说清楚。
 fn validate(cfg: &ServerConfig) -> Result<()> {
     let frp_port = cfg.frp_bind_port();
-    if let Some(v) = cfg.p2p_port {
-        anyhow::ensure!(
-            v != frp_port,
-            "p2p_port({v}) 不能与控制端口 {frp_port} 相同（UDP 与 TCP 端口空间是共用的）"
-        );
-    }
-    // **另外两个 UDP 监听口也要查**。
+    // **TCP 与 UDP 的端口空间彼此独立**：同一个数字端口可以同时被 TCP 和
+    // UDP 监听。官方 frps 完整示例里 `bindPort = kcpBindPort = 7000` 就是
+    // 合法配置 —— 之前这里把 UDP 口和控制端口比较，`--check` 会把它直接拒掉。
     //
-    // 原先只有 `p2p_port` 有冲突检查，`kcp_bind_port` 与 `vnet_port`
-    // **同为 UDP 监听口却一个都没查** —— 又是一处"同一语义只加固了一个"。
+    // 因此下面只检查 **UDP 与 UDP** 之间的冲突；TCP 侧的
+    // `dashboard_port` / vhost 冲突检查保持不变（同传输层才互斥）。
     //
-    // 后果与其他端口冲突一样：撞在一起时只有一个能抢到端口，
-    // 另一个在 bind 时报"地址被占用"，错误信息完全指不到配置上
-    // （尤其是 KCP：它绑不上只表现为"KCP 客户端连不上"，离原因很远）。
+    // 参与检查的是所有**实际会绑 UDP** 的监听口：
+    //   * `p2p_port`（xtcp 打洞）；
+    //   * `kcp_bind_port`（KCP 传输的独立 UDP 口）；
+    //   * `vnet_port` / `[vnet] serverPort`（VirtualNet）；
+    //   * QUIC 实际生效的 UDP 口：配了 `quic_bind_port` 就用它；没配但
+    //     `transport_protocol = quic` 时，startup.rs 仍会按旧行为占用
+    //     `bindPort` 的同名 UDP 口（推导必须与 startup.rs 的 `quic_port` 一致）。
     //
-    // 用同一个循环处理三个 UDP 口，避免下次再加 UDP 口时又漏一个。
+    // 这些 UDP 口撞在一起时只有一个能抢到端口，另一个在 bind 时报"地址被占用"，
+    // 错误信息完全指不到配置上（尤其是 KCP / QUIC：绑不上只表现为客户端连不上）。
+    let quic_port = cfg
+        .quic_bind_port
+        .or_else(|| nfrp_common::config::is_quic(&cfg.transport_protocol).then_some(frp_port));
+    let quic_name = if cfg.quic_bind_port.is_some() {
+        "quic_bind_port"
+    } else {
+        "quic(transport_protocol = quic)"
+    };
     let udp_ports = [
         ("p2p_port", cfg.p2p_port),
         ("kcp_bind_port", cfg.kcp_bind_port),
@@ -504,17 +513,9 @@ fn validate(cfg: &ServerConfig) -> Result<()> {
         // 实际监听口以 `vnet_listen_port()` 为准（写 `[vnet]` 也要参与冲突检查，
         // 原先只看了顶层 `vnet_port`）。
         ("vnet_port", cfg.vnet_listen_port()),
+        (quic_name, quic_port),
     ];
-    // (1) 每个 UDP 口都不能与控制端口撞（UDP/TCP 端口空间共用）
-    for (name, p) in udp_ports.iter() {
-        if let Some(p) = p {
-            anyhow::ensure!(
-                *p != frp_port,
-                "{name}({p}) 不能与控制端口 {frp_port} 相同（UDP 与 TCP 端口空间是共用的）"
-            );
-        }
-    }
-    // (2) UDP 口之间也不能互相撞
+    // UDP 口之间不能互相撞（与 TCP 控制端口同号是允许的，见上）。
     for (i, (name_a, a)) in udp_ports.iter().enumerate() {
         let Some(a) = a else { continue };
         for (name_b, b) in &udp_ports[i + 1..] {
@@ -689,12 +690,114 @@ mod tests {
         assert!(validate(&cfg()).is_ok());
     }
 
+    /// Round 13：TCP 与 UDP 端口空间彼此独立 —— UDP 监听口与 TCP 控制端口
+    /// 同号必须放行。官方 frps 完整示例就是 `bindPort = kcpBindPort = 7000`，
+    /// 之前把 UDP 口和控制端口比较，`--check` 会把这个合法配置直接拒掉。
     #[test]
-    fn p2p_port_must_not_collide_with_control_port() {
+    fn udp_ports_may_equal_tcp_control_port() {
+        // 官方完整示例：bindPort = kcpBindPort = 7000（其余 UDP 口未启用）。
+        let mut c = cfg();
+        c.kcp_bind_port = Some(c.frp_bind_port());
+        assert!(
+            validate(&c).is_ok(),
+            "同一数字端口可同时被 TCP 与 KCP 的 UDP 监听：{:?}",
+            validate(&c).err()
+        );
+
+        // p2p / vnet 同理：它们都是 UDP 口，与 TCP bindPort 同号不冲突。
         let mut c = cfg();
         c.p2p_port = Some(c.frp_bind_port());
+        assert!(validate(&c).is_ok(), "p2p_port 与 TCP 控制端口同号应允许");
+
+        let mut c = cfg();
+        c.vnet_port = Some(c.frp_bind_port());
+        assert!(validate(&c).is_ok(), "vnet_port 与 TCP 控制端口同号应允许");
+    }
+
+    /// UDP 口之间仍然互斥：p2p / kcp / vnet 任意两个同号都要在预检阶段拦住。
+    #[test]
+    fn udp_ports_must_not_collide_with_each_other() {
+        let mut c = cfg();
+        c.p2p_port = Some(7100);
+        c.kcp_bind_port = Some(7100);
         let e = validate(&c).unwrap_err().to_string();
-        assert!(e.contains("p2p_port"), "{e}");
+        assert!(
+            e.contains("p2p_port") && e.contains("kcp_bind_port"),
+            "p2p 与 kcp 同号要报出两个配置项：{e}"
+        );
+
+        let mut c = cfg();
+        c.kcp_bind_port = Some(7200);
+        c.vnet_port = Some(7200);
+        let e = validate(&c).unwrap_err().to_string();
+        assert!(
+            e.contains("kcp_bind_port") && e.contains("vnet_port"),
+            "kcp 与 vnet 同号要报出两个配置项：{e}"
+        );
+
+        let mut c = cfg();
+        c.p2p_port = Some(7300);
+        c.vnet_port = Some(7300);
+        let e = validate(&c).unwrap_err().to_string();
+        assert!(
+            e.contains("p2p_port") && e.contains("vnet_port"),
+            "p2p 与 vnet 同号要报出两个配置项：{e}"
+        );
+    }
+
+    /// Round 13：QUIC 实际生效的 UDP 口也要纳入 UDP 冲突集合 ——
+    /// `quic_bind_port` 配了就用它，否则 `transport_protocol = quic` 时
+    /// 按 startup.rs 的旧行为占用 `bindPort` 的同名 UDP 口。
+    #[test]
+    fn quic_effective_udp_port_participates_in_udp_collision_check() {
+        // transport_protocol = quic 且没配 quic_bind_port ⇒ 生效口 = bindPort。
+        let mut c = cfg();
+        c.transport_protocol = "quic".into();
+        assert!(
+            validate(&c).is_ok(),
+            "只有 QUIC 自己占 bindPort/udp 时不应报冲突"
+        );
+
+        // 此时 kcp 也配成 bindPort ⇒ 两个 UDP 监听抢同一个口，必须拦下。
+        let mut c = cfg();
+        c.transport_protocol = "quic".into();
+        c.kcp_bind_port = Some(c.frp_bind_port());
+        let e = validate(&c).unwrap_err().to_string();
+        assert!(
+            e.contains("quic") && e.contains("kcp_bind_port"),
+            "生效的 QUIC UDP 口与 kcp 冲突要报出来：{e}"
+        );
+
+        // p2p / vnet 与生效 QUIC 口同号同样冲突。
+        let mut c = cfg();
+        c.transport_protocol = "quic".into();
+        c.p2p_port = Some(c.frp_bind_port());
+        let e = validate(&c).unwrap_err().to_string();
+        assert!(e.contains("quic") && e.contains("p2p_port"), "{e}");
+
+        let mut c = cfg();
+        c.transport_protocol = "quic".into();
+        c.vnet_port = Some(c.frp_bind_port());
+        let e = validate(&c).unwrap_err().to_string();
+        assert!(e.contains("quic") && e.contains("vnet_port"), "{e}");
+
+        // 独立 quic_bind_port：即使 transport_protocol 是 tcp 也会开 QUIC UDP 口。
+        let mut c = cfg();
+        c.quic_bind_port = Some(7100);
+        c.kcp_bind_port = Some(7100);
+        let e = validate(&c).unwrap_err().to_string();
+        assert!(
+            e.contains("quic_bind_port") && e.contains("kcp_bind_port"),
+            "显式 quic_bind_port 与 kcp 冲突要拦：{e}"
+        );
+
+        // quic_bind_port 与 TCP bindPort 同号允许（UDP/TCP 独立）。
+        let mut c = cfg();
+        c.quic_bind_port = Some(c.frp_bind_port());
+        assert!(
+            validate(&c).is_ok(),
+            "quic_bind_port 与 TCP bindPort 同号应允许"
+        );
     }
 
     #[test]

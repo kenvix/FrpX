@@ -1047,7 +1047,17 @@ async fn handle_new_proxy(
     //
     // 放在 register_proxy **之前**：注册会真的去占端口、
     // 建 vhost 路由，先拦下来才不会有"拒绝了一半"的状态。
-    if let Err(e) = sec.check_proxy(role, &name, &m.proxy_type, port, client.proxy_count()) {
+    //
+    // 已有同名代理时它会被 `register_proxy` 复用（adopt）或原地重注册，
+    // 并不会多占一个名额。NLink 续传时客户端会重发所有代理的 `NewProxy`：
+    // 若这里仍把 `client.proxy_count()`（已含同名那条）原样交给
+    // `check_proxy`，`maxProxies` 恰好用满的会话会因 `used >= max` 被拒，
+    // 紧接着 ResumeCommit 对账还会把服务端保留的旧代理全部回收。
+    // 所以同名代理按"可复用"先减掉，只有真正新增的代理才占新名额。
+    let used_proxies = client
+        .proxy_count()
+        .saturating_sub(usize::from(client.has_proxy(&name)));
+    if let Err(e) = sec.check_proxy(role, &name, &m.proxy_type, port, used_proxies) {
         registry.metrics().proxy_failures.inc();
         registry.audit().record(
             crate::audit::AuditEvent::new(crate::audit::kind::PROXY_REJECTED, false)
@@ -1524,12 +1534,34 @@ mod tests {
         client_id: &str,
         st: NLinkState,
     ) -> Session {
+        spawn_session_with_role(
+            cfg,
+            registry,
+            run_id,
+            user,
+            client_id,
+            Role::unrestricted(),
+            st,
+        )
+        .await
+    }
+
+    /// 同 [`spawn_session`]，但使用指定的 RBAC 角色（用于 `maxProxies` 等配额回归）。
+    async fn spawn_session_with_role(
+        cfg: &Arc<ServerConfig>,
+        registry: &Arc<Registry>,
+        run_id: &str,
+        user: &str,
+        client_id: &str,
+        role: Role,
+        st: NLinkState,
+    ) -> Session {
         let login = Login {
             user: user.to_string(),
             client_id: client_id.to_string(),
             ..Default::default()
         };
-        spawn_session_with_login(cfg, registry, run_id, login, st).await
+        spawn_session_with_login_role(cfg, registry, run_id, login, role, st).await
     }
 
     async fn spawn_session_with_login(
@@ -1537,6 +1569,17 @@ mod tests {
         registry: &Arc<Registry>,
         run_id: &str,
         login: Login,
+        st: NLinkState,
+    ) -> Session {
+        spawn_session_with_login_role(cfg, registry, run_id, login, Role::unrestricted(), st).await
+    }
+
+    async fn spawn_session_with_login_role(
+        cfg: &Arc<ServerConfig>,
+        registry: &Arc<Registry>,
+        run_id: &str,
+        login: Login,
+        role: Role,
         st: NLinkState,
     ) -> Session {
         let (server_io, client_io) = tokio::io::duplex(64 * 1024);
@@ -1553,7 +1596,7 @@ mod tests {
             Default::default(),
             WireVersion::V1,
             "127.0.0.1:40000".parse().unwrap(),
-            Role::unrestricted(),
+            role,
             cfg.clone(),
             registry.clone(),
             None,
@@ -1912,6 +1955,94 @@ mod tests {
         assert_eq!(registry.metrics().proxies_active.get(), 1);
         assert!(resumed_client.has_proxy("alice.web"));
         assert!(resumed_client.is_resumed_session());
+        registry.remove(new_run);
+        resumed.close().await;
+    }
+
+    /// Round 13：角色 `maxProxies` 恰好用满时的 NLink 续传必须仍然成功。
+    ///
+    /// 续传时客户端会重发已有代理的 `NewProxy`；它在服务端会被直接复用
+    /// （同一个 `ClientState` / 监听器），并不新增名额。之前 `check_proxy`
+    /// 拿的是含同名旧代理的 `client.proxy_count()`：`used == maxProxies`
+    /// 命中 `used >= max` 被拒 → 客户端续传注册失败 → 随后的 ResumeCommit
+    /// 对账把服务端保留的旧代理全部回收。这里同时验证：
+    /// 1. 同名代理续传在满额时仍可复用；
+    /// 2. 真正新增一条时配额仍然拦得住。
+    #[tokio::test]
+    async fn nlink_resume_at_rbac_max_proxies_reuses_existing_slot() {
+        let cfg = test_cfg(None);
+        let registry = test_registry(&cfg);
+        let port = free_tcp_port();
+        let session = ConnectionId::random();
+        let role = Role {
+            max_proxies: 1,
+            ..Role::unrestricted()
+        };
+
+        let old_run = "run-rbac-cap-old";
+        let mut old = spawn_session_with_role(
+            &cfg,
+            &registry,
+            old_run,
+            "alice",
+            "cid-rbac-cap",
+            role.clone(),
+            nlink_state(session, true, None),
+        )
+        .await;
+        let resp = old.proxy(tcp_proxy("alice.web", port)).await;
+        assert!(resp.error.is_empty(), "首连注册应成功：{}", resp.error);
+        let old_client = wait_registered(&registry, old_run).await;
+        assert_eq!(old_client.proxy_count(), 1);
+        assert_eq!(role.max_proxies, 1, "前提：角色配额已用满");
+        old.close().await;
+        assert_eq!(registry.suspended_count(), 1);
+
+        // 同一 session / client_id 带 resume 回来：命中原 ClientState。
+        let new_run = "run-rbac-cap-new";
+        let mut resumed = spawn_session_with_role(
+            &cfg,
+            &registry,
+            new_run,
+            "alice",
+            "cid-rbac-cap",
+            role,
+            nlink_state(session, true, None),
+        )
+        .await;
+        let resumed_client = wait_registered(&registry, new_run).await;
+        assert!(
+            Arc::ptr_eq(&resumed_client, &old_client),
+            "续传必须复用同一个 ClientState / 监听器"
+        );
+        assert!(resumed_client.is_resumed_session());
+
+        let resp = resumed.proxy(tcp_proxy("alice.web", port)).await;
+        assert!(
+            resp.error.is_empty(),
+            "maxProxies 用满时同名代理续传必须按复用放行：{}",
+            resp.error
+        );
+        assert!(resumed_client.has_proxy("alice.web"));
+        assert_eq!(resumed_client.proxy_count(), 1, "复用不能重复记账");
+        assert_eq!(registry.metrics().proxies_total.get(), 1);
+        assert_eq!(registry.metrics().proxies_active.get(), 1);
+
+        // 配额仍生效：满额时再新增一条不同名的代理必须被拒。
+        let extra_port = free_tcp_port();
+        let resp = resumed.proxy(tcp_proxy("alice.extra", extra_port)).await;
+        assert!(
+            !resp.error.is_empty(),
+            "maxProxies=1 时新增第二条代理应被拦截"
+        );
+        assert!(
+            resp.error.contains("上限"),
+            "错误应说明代理数达到上限：{}",
+            resp.error
+        );
+        assert!(!resumed_client.has_proxy("alice.extra"));
+        assert_eq!(resumed_client.proxy_count(), 1);
+
         registry.remove(new_run);
         resumed.close().await;
     }
