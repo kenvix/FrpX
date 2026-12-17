@@ -968,18 +968,56 @@ fn normalize_visitor_record(v: &mut toml::Table, index: usize) -> Result<()> {
     let path = format!("visitors[{index}]");
     rename_all(v, VISITOR_FIELDS);
     let plugin_path = format!("{path}.plugin");
-    if let Some(plugin) = take_table_ci(v, "plugin", "client", &plugin_path)? {
-        let plugin_type = find_key_ci(&plugin, "type")
-            .and_then(|actual| plugin.get(&actual))
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let allowed: &[&str] =
-            if plugin_type.trim().to_ascii_lowercase().replace('_', "") == "virtualnet" {
+    // NFRP 原生写法允许平铺 `plugin = "virtual_net"`（与 `ProxyConfig` 一致）；
+    // 官方写法是 `[visitors.plugin] type = "virtual_net"` 子表。只有子表才需要
+    // 搬字段，平铺字符串留给 serde 直接反序列化。
+    let plugin_is_table = find_key_ci(v, "plugin")
+        .is_some_and(|actual| matches!(v.get(&actual), Some(Value::Table(_))));
+    if plugin_is_table {
+        if let Some(mut plugin) = take_table_ci(v, "plugin", "client", &plugin_path)? {
+            let plugin_type =
+                match find_key_ci(&plugin, "type").and_then(|actual| plugin.remove(&actual)) {
+                    Some(Value::String(s)) => s,
+                    Some(_) => {
+                        return Err(invalid_field_type("client", &format!("{plugin_path}.type")));
+                    }
+                    None => String::new(),
+                };
+            let is_virtual_net =
+                plugin_type.trim().to_ascii_lowercase().replace('_', "") == "virtualnet";
+            let allowed: &[&str] = if is_virtual_net {
                 &["type", "destinationIP"]
             } else {
                 &["type"]
             };
-        reject_leftover(&plugin, allowed, "client", &plugin_path)?;
+            if is_virtual_net {
+                if let Some(actual) = find_key_ci(&plugin, "destinationIP") {
+                    let Some(value) = plugin.remove(&actual) else {
+                        unreachable!("find_key_ci 刚找到的键")
+                    };
+                    let Value::String(destination_ip) = value else {
+                        return Err(invalid_field_type(
+                            "client",
+                            &format!("{plugin_path}.destinationIP"),
+                        ));
+                    };
+                    if !v.contains_key("plugin_destination_ip") {
+                        v.insert(
+                            "plugin_destination_ip".to_string(),
+                            Value::String(destination_ip),
+                        );
+                    }
+                }
+            }
+            reject_leftover(&plugin, allowed, "client", &plugin_path)?;
+            // 关键：以前这里只校验形状就把 `[visitors.plugin]` 整表丢掉，导致
+            // 官方 vnet-visitor 被当成普通 `stcp` visitor（bindPort=-1）静默空转。
+            // 现在搬到 VisitorConfig 的平铺字段（与 ProxyConfig 的 plugin 一致），
+            // 由 visitor 运行时分派。
+            if !plugin_type.trim().is_empty() && !v.contains_key("plugin") {
+                v.insert("plugin".to_string(), Value::String(plugin_type));
+            }
+        }
     }
     normalize_nat_traversal(v, "client", &path)?;
     // 官方 xtcp visitor 的这几个字段 NFRP 暂未实现；保留「已知字段不被 strict

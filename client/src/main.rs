@@ -223,6 +223,10 @@ async fn main() -> Result<()> {
     // 认证配置先校验一遍：字段写错要在**启动时**就报出来，
     // 而不是等每次连接都失败、用户对着"登录失败"发呆。
     cfg.auth.validate()?;
+    // 与 `nfrp-client verify` 共用同一套 VirtualNet 预检：官方 address-only
+    // `[virtualNet]` 不再因为没写 NFRP 私有 `serverPort` 而拒绝启动；
+    // 只配 `virtual_net` 插件却没开 VirtualNet 运行时的配置则提前报清楚。
+    nfrp_common::config::validate_virtual_net_preflight(&cfg)?;
     let token_source = match cfg.auth.method {
         nfrp_common::security::AuthMethod::Oidc => {
             let ts = nfrp_common::auth::oidc::TokenSource::new(cfg.auth.oidc.clone())?;
@@ -300,14 +304,14 @@ async fn main() -> Result<()> {
     // 应该重连（两条连接本来就独立），所以单独起一个常驻任务。
     #[cfg(feature = "vnet")]
     if cfg.virtual_net.is_enabled() {
-        // 配置写错要在启动时就报出来，而不是等用户对着"网卡没出来"发呆
-        cfg.virtual_net.validate()?;
-        if cfg.virtual_net.server_port == 0 {
-            bail!(
-                "开了 [virtualNet] 但没写 serverPort —— 需要与服务端的 vnet_port 一致。\
-                 服务端配置里那句 `vnet_port = <端口>` 就是要填进来的值。"
-            );
-        }
+        // 上面 `validate_virtual_net_preflight` 已做过地址/网段/MTU 校验。
+        // 官方 v0.72.1 的 `[virtualNet]` 没有 `serverPort`：未显式配置时用
+        // 默认端口（见 `VirtualNetConfig::effective_server_port`），不再报错。
+        info!(
+            port = cfg.virtual_net.effective_server_port(),
+            default_port = nfrp_common::vnet::DEFAULT_VNET_SERVER_PORT,
+            "VirtualNet 使用独立 vnet_port 通道（服务端需配置相同 vnet_port 与 [vnet] subnet）"
+        );
         let c = cfg.clone();
         let ts = token_source.clone();
         tokio::spawn(async move {

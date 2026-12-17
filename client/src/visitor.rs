@@ -529,6 +529,21 @@ pub async fn run(
     };
     let target = util::add_user_prefix(prefix_user, &cfg.server_name);
 
+    // 官方 v0.72.1 的 `[visitors.plugin] type = "virtual_net"`：
+    // 它不像普通 stcp visitor 那样在本地监听端口、再为每个连接向 `serverName`
+    // 建工作连接；而是把发往 `destinationIP` 的三层流量交给 VirtualNet 控制器。
+    // NFrp 的原生 VirtualNet 已经由 `client/src/vnet.rs` 在进程级跑 TUN ↔
+    // `vnet_port`，所以这里**不再**当普通 stcp visitor 静默跳过，而是明确分派。
+    if cfg.is_virtual_net_plugin() {
+        info!(
+            visitor = %cfg.name,
+            destination_ip = %cfg.plugin_destination_ip,
+            server_name = %target,
+            "virtual_net 访客插件由原生 VirtualNet 承载（TUN ↔ vnet_port），跳过 stcp 本地监听"
+        );
+        return Ok(());
+    }
+
     // 先登记再决定是否监听：`bindPort = -1` 的 visitor 本身就是给别人做
     // fallback 用的（上游同样保留内部 listener），必须能被 `fallbackTo` 找到。
     register_local_visitor(user.as_str(), &cfg, &target);

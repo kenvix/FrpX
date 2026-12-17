@@ -57,6 +57,18 @@ use serde::{Deserialize, Serialize};
 // 配置
 // ---------------------------------------------------------------------------
 
+/// 客户端没有写 `[virtualNet] serverPort` 时的默认 VirtualNet 端口。
+///
+/// 官方 frp 的 `virtualNet` 配置（v0.72.1）只有 `address`，没有端口字段 ——
+/// 官方把 VirtualNet 挂在 stcp 工作连接上，不需要独立端口。NFrp 的 VirtualNet
+/// 走服务端 `vnet_port` 的独立连接，因此必须知道端口。为了能直接吃下官方那种
+/// **address-only** 配置，这里约定一个默认端口（与文档里的 `[vnet] bindPort`
+/// 示例一致）。用户仍可用 `serverPort` 显式覆盖。
+///
+/// 服务端的 `[vnet] serverPort` / 顶层 `vnet_port` 不受这个默认值影响：
+/// 服务端不写端口 = 不启用 VirtualNet（老行为不变）。
+pub const DEFAULT_VNET_SERVER_PORT: u16 = 7003;
+
 /// 虚拟网络配置（客户端 `[virtualNet]` / 服务端 `[vnet]`）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -86,7 +98,13 @@ pub struct VirtualNetConfig {
     /// 服务端自己用顶层 `vnet_port`（两者等价，写哪个都认）。
     /// 单独一个端口而不是复用控制端口：虚拟网络是长时间高速的纯数据流，
     /// 混在控制通道里会拖慢心跳与面板命令，出故障时也不好隔离。
-    #[serde(default, rename = "serverPort", alias = "port")]
+    #[serde(
+        default,
+        rename = "serverPort",
+        alias = "port",
+        alias = "bindPort",
+        alias = "bind_port"
+    )]
     pub server_port: u16,
 }
 
@@ -116,6 +134,25 @@ impl VirtualNetConfig {
     /// 是否要用虚拟网络：写了地址、或者要求自动分配。
     pub fn is_enabled(&self) -> bool {
         !self.address.trim().is_empty() || self.auto_assign
+    }
+
+    /// 客户端实际使用的服务端 VirtualNet 端口。
+    ///
+    /// 官方 frp（v0.72.1）的 `virtualNet` 只有 `address` / `autoAssign` 这类字段，
+    /// 没有 `serverPort`。NFrp 的 VirtualNet 走独立 `vnet_port`，所以在没有显式
+    /// 配置端口时回退到 [`DEFAULT_VNET_SERVER_PORT`]。服务端请把 `vnet_port`
+    /// （或 `[vnet] serverPort`）配成同一个值；若用了别的端口，客户端写
+    /// `serverPort` 即可。
+    ///
+    /// 注意：只有**客户端**该用这个方法。服务端 `vnet.server_port == 0` 表示
+    /// “没配端口 ⇒ 不启用 VirtualNet”，不能默认成 7003，否则仅写 `[vnet] subnet`
+    /// 就会意外开始监听。
+    pub fn effective_server_port(&self) -> u16 {
+        if self.server_port == 0 {
+            DEFAULT_VNET_SERVER_PORT
+        } else {
+            self.server_port
+        }
     }
 
     /// 校验：地址 / 网段格式、是否指明网关都检查一遍。
@@ -1047,7 +1084,41 @@ mod tests {
         assert!(!c.is_enabled(), "默认不能启用虚拟网络");
         assert_eq!(c.mtu, 1400);
         assert_eq!(c.network, "default");
+        assert_eq!(
+            c.server_port, 0,
+            "服务端不写端口 = 不启用（不能静默开 7003）"
+        );
+        assert_eq!(c.effective_server_port(), DEFAULT_VNET_SERVER_PORT);
         assert!(c.validate().is_ok());
+    }
+
+    /// 官方 v0.72.1 的 `virtualNet` 只有 `address`（没有 `serverPort`）：
+    /// 客户端必须能落到默认端口，不能因为缺 NFRP 私有字段而拒绝启动。
+    #[test]
+    fn 官方_address_only_配置落到默认端口() {
+        let c = VirtualNetConfig {
+            address: "100.86.1.1/24".into(),
+            ..Default::default()
+        };
+        assert!(c.is_enabled());
+        assert!(c.validate().is_ok());
+        assert_eq!(c.effective_server_port(), DEFAULT_VNET_SERVER_PORT);
+
+        let explicit = VirtualNetConfig {
+            address: "100.86.1.1/24".into(),
+            server_port: 7501,
+            ..Default::default()
+        };
+        assert_eq!(explicit.effective_server_port(), 7501);
+        assert_eq!(c.effective_server_port(), DEFAULT_VNET_SERVER_PORT);
+    }
+
+    /// 文档里的 `[vnet] bindPort` 写法也要能落到 `server_port`。
+    #[test]
+    fn bind_port_别名也能解析() {
+        let c: VirtualNetConfig = toml::from_str("bindPort = 7501\nsubnet = \"100.64.0.0/24\"\n")
+            .expect("bindPort 应作为 serverPort 的别名被接受");
+        assert_eq!(c.server_port, 7501);
     }
 
     #[test]

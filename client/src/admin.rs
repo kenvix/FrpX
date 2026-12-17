@@ -64,7 +64,24 @@ pub(crate) fn cmd_verify(a: &VerifyArgs) -> Result<()> {
             // 再报错退出，用户（和解析输出的启动器）会被那句"通过"误导。
             // 这是本节修复的要点：不是"多跑一个检查"，而是
             // **"通过"这两个字必须只在校验全过之后才出现**。
-            if let Err(e) = check_web_server_is_safe(&cfg) {
+            // 与 `main::run` 相同的启动期预检：句柄安全 + VirtualNet。
+            // 报告里点名的假绿灯就是 `virtualNet.address` 缺 NFRP 私有
+            // `serverPort`（启动 bails、verify 却通过）与只配 `virtual_net`
+            // 插件却没有 VirtualNet 运行时。现在两边共用同一个函数，且都在
+            // 打印「配置校验通过」之前执行。
+            let preflight: Result<()> = (|| {
+                // 与启动时一致：OIDC 必填项等认证配置错误也要在 verify 就报。
+                cfg.auth.validate()?;
+                check_web_server_is_safe(&cfg)?;
+                nfrp_common::config::validate_virtual_net_preflight(&cfg)
+                    .map_err(anyhow::Error::from)?;
+                #[cfg(not(feature = "vnet"))]
+                if cfg.virtual_net.is_enabled() {
+                    bail!("本产物未编译 VirtualNet 支持（vnet feature），请换用带 vnet 的构建");
+                }
+                Ok(())
+            })();
+            if let Err(e) = preflight {
                 eprintln!("配置校验失败：{}", path.display());
                 eprintln!("{e:#}");
                 std::process::exit(1);
@@ -95,10 +112,25 @@ pub(crate) fn cmd_verify(a: &VerifyArgs) -> Result<()> {
                 }
             }
             for v in &cfg.visitors {
-                println!(
-                    "    - [{}] {} -> {}.{}",
-                    v.name, v.visitor_type, v.server_user, v.server_name
-                );
+                if v.plugin.is_empty() {
+                    println!(
+                        "    - [{}] {} -> {}.{}",
+                        v.name, v.visitor_type, v.server_user, v.server_name
+                    );
+                } else {
+                    // 官方 `[visitors.plugin]` 此前被静默丢弃，verify 输出里
+                    // 完全看不出它带了 virtual_net —— 这里明确显示插件的
+                    // 类型与 destinationIP，别再让用户以为它只是普通 stcp。
+                    println!(
+                        "    - [{}] {} + 插件 [{}] -> {}.{} (destinationIP {})",
+                        v.name,
+                        v.visitor_type,
+                        v.plugin,
+                        v.server_user,
+                        v.server_name,
+                        v.plugin_destination_ip
+                    );
+                }
             }
             if !cfg.unsupported_fields.is_empty() {
                 println!(

@@ -8,10 +8,11 @@ use crate::error::Result;
 
 use super::client::ClientConfig;
 use super::parse::{
-    plugin_key, plugin_type_supported, unimplemented_plugin_types, SUPPORTED_PLUGIN_TYPES,
-    SUPPORTED_PROXY_TYPES, SUPPORTED_VISITOR_TYPES,
+    plugin_key, plugin_type_supported, unimplemented_plugin_types, visitor_plugin_type_supported,
+    SUPPORTED_PLUGIN_TYPES, SUPPORTED_PROXY_TYPES, SUPPORTED_VISITOR_PLUGIN_TYPES,
+    SUPPORTED_VISITOR_TYPES,
 };
-use super::proxy::ProxyConfig;
+use super::proxy::{ProxyConfig, VisitorConfig};
 
 /// 单条代理的**解码类**自检：类型 + 插件。
 ///
@@ -38,8 +39,39 @@ fn reject_decoded_proxy(p: &ProxyConfig) -> Result<()> {
 /// 在过滤**后** —— 所以"禁用但暂时不完整"的配置块不该被这两项拦住。
 /// 见 [`parse_client`] 里的执行顺序。
 pub(super) fn reject_structured_proxy(p: &ProxyConfig) -> Result<()> {
+    reject_bad_domain_config(p)?;
     reject_bad_tcpmux(p)?;
     reject_bad_annotations(p)
+}
+
+/// 单个访客的**结构化**校验（在 `enabled` / `start` 过滤之后执行）。
+///
+/// 官方 `frpc` 的 `validateVisitorBaseConfig` 只查 name / serverName / bindPort；
+/// `virtual_net` 的插件选项是在**运行期** `NewVirtualNetPlugin` 里才检查
+/// （`destinationIP` 必填且必须是合法 IP）。NFrp 把这一步前移到解析期：
+/// 否则 `verify` 会像本轮报告里那样对着一个注定起不来的 visitor 回绿灯。
+pub(super) fn reject_structured_visitor(v: &VisitorConfig) -> Result<()> {
+    if !v.is_virtual_net_plugin() {
+        return Ok(());
+    }
+    let raw = v.plugin_destination_ip.trim();
+    if raw.is_empty() {
+        return Err(crate::error::Error::Protocol(format!(
+            "访客 [{}] 的 virtual_net 插件必须配置 destinationIP（官方 `[visitors.plugin] destinationIP`）",
+            v.name
+        )));
+    }
+    match raw.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(_)) => Ok(()),
+        Ok(std::net::IpAddr::V6(_)) => Err(crate::error::Error::Protocol(format!(
+            "访客 [{}] 的 virtual_net destinationIP {raw:?} 是 IPv6；NFrp 原生 VirtualNet 目前只支持 IPv4",
+            v.name
+        ))),
+        Err(_) => Err(crate::error::Error::Protocol(format!(
+            "访客 [{}] 的 virtual_net destinationIP {raw:?} 不是合法的 IP 地址",
+            v.name
+        ))),
+    }
 }
 
 /// 单条代理的完整自检（类型 + 插件 + tcpmux + 注解），远程下发路径共用。
@@ -89,8 +121,26 @@ pub(super) fn reject_unimplemented_types(cfg: &ClientConfig) -> Result<()> {
                 SUPPORTED_VISITOR_TYPES.join(" / ")
             )));
         }
+        reject_unimplemented_visitor_plugin(v)?;
     }
     Ok(())
+}
+
+/// 访客插件类型的解码类检查（官方 `unknown visitor plugin type`）。
+///
+/// 官方 v0.72.1 只有一种访客插件 `virtual_net`；未知类型在解码阶段就报错，
+/// 所以放在 `enabled` 过滤**之前**，禁用条目也不能把未知插件变成合法。
+fn reject_unimplemented_visitor_plugin(v: &VisitorConfig) -> Result<()> {
+    let kind = v.plugin.trim();
+    if kind.is_empty() || visitor_plugin_type_supported(kind) {
+        return Ok(());
+    }
+    Err(crate::error::Error::Protocol(format!(
+        "访客 [{}] 的插件 {:?} 不受支持（NFrp 实现了访客插件 {}）",
+        v.name,
+        kind,
+        SUPPORTED_VISITOR_PLUGIN_TYPES.join(" / ")
+    )))
 }
 
 /// 单条代理的插件类型自检。
@@ -110,16 +160,6 @@ fn reject_unimplemented_plugin(p: &ProxyConfig) -> Result<()> {
         return Ok(());
     }
     if plugin_type_supported(kind) {
-        return Ok(());
-    }
-    // 官方 v0.72.1 的 `virtual_net` 插件：NFRP 的 VirtualNet 目前走独立的
-    // `[virtualNet]` / `vnet_port` 通道（`client/src/vnet.rs`），还没有把工作
-    // 连接接到 VirtualNet 控制器上，所以不能算进 `SUPPORTED_PLUGIN_TYPES`
-    // （否则支持清单与 `Plugin::from_proxy` 的实现会对不上）。
-    // 但官方 `frpc_full_example.toml` 就带这条插件配置，解析期先识别它，
-    // 免得整份官方示例被误拒；真实连接时 `Plugin::from_proxy` 会给出
-    // “请改用 [virtualNet]” 的明确错误（而不是“未知插件”）。
-    if plugin_key(kind) == "virtualnet" {
         return Ok(());
     }
     let missing = unimplemented_plugin_types();
@@ -585,13 +625,84 @@ fn is_qualified_name_part(s: &str) -> bool {
     alnum(b[0]) && alnum(b[b.len() - 1]) && b.iter().all(|&c| mid(c))
 }
 
-/// `tcpmux` 的两条必填约束，对齐官方 `validateTCPMuxProxyConfigForClient`。
-/// 1. `multiplexer` 只认 `httpconnect`（官方报 `not support multiplexer: %s`）。
-///    留空也算不认识 —— 官方那边空串同样过不了 `slices.Contains`。
-/// 2. 必须配 `customDomains` 或 `subdomain`。tcpmux **不绑端口**，全靠 CONNECT
-///    请求里的域名分发，没有域名就等于这条代理没有任何入口。
+/// `http` / `https` / `tcpmux` 的域名入口检查，对齐官方
+/// `validateDomainConfigForClient`（`pkg/config/v1/validation/proxy.go:73-78`）。
 ///
-/// 两条都放在**解析阶段**：不然 `frpc verify` 回绿灯，用户拿去上线才发现服务端
+/// 这三种代理都没有独立的公网端口，入口完全靠 `customDomains` / `subdomain`
+/// 路由。两者都为空时，官方 `frpc verify` 直接失败；NFrp 原先 `verify` 回绿灯，
+/// 直到服务端注册才报错。HTTP/HTTPS 的对应检查此前完全缺失。
+fn reject_bad_domain_config(p: &ProxyConfig) -> Result<()> {
+    if !matches!(p.proxy_type.as_str(), "http" | "https" | "tcpmux") {
+        return Ok(());
+    }
+    let has_custom_domain = p.custom_domains.iter().any(|d| !d.trim().is_empty());
+    if !has_custom_domain && p.subdomain.trim().is_empty() {
+        return Err(crate::error::Error::Protocol(format!(
+            "代理 [{}] 是 {} 代理：subdomain 和 customDomains 不能同时为空\
+             （subdomain and custom domains should be both empty）",
+            p.name, p.proxy_type
+        )));
+    }
+    Ok(())
+}
+
+/// 服务端域名规则，对齐官方 `validateDomainConfigForServer`
+/// （`pkg/config/v1/validation/proxy.go:80-101`）。
+///
+/// 两条规则都在官方 frps 的 `NewProxy` 处理里执行（`server/control.go:764`）：
+/// 1. `customDomains` 里的域名不能落在 `subdomainHost` 之下 —— `subdomainHost`
+///    已经占用了这个后缀来生成 `{subdomain}.{host}`；再允许同名 custom domain
+///    会与子域名路由重叠 / 遮蔽（大小写不敏感，上游 #5474 专门修过）；
+/// 2. `subdomain` 中不能含 `.` 或 `*` —— 官方是直接拼
+///    `{subdomain}.{subdomainHost}`，点号会产生多级主机名、`*` 会注册成字面
+///    星号，都不是合法路由。
+///
+/// 已配 `subdomain` 但服务端未配 `subdomain_host` 的情况也一并拒绝（官方：
+/// `subdomain is not supported because this feature is not enabled in server`）。
+pub fn validate_domain_config_for_server(
+    custom_domains: &[String],
+    subdomain: &str,
+    subdomain_host: &str,
+) -> Result<()> {
+    let host = subdomain_host.trim().to_ascii_lowercase();
+    for domain in custom_domains {
+        let canonical = domain.trim().to_ascii_lowercase();
+        if canonical.is_empty() {
+            continue;
+        }
+        if !host.is_empty()
+            && host.split('.').count() < canonical.split('.').count()
+            && canonical.ends_with(&format!(".{host}"))
+        {
+            return Err(crate::error::Error::Protocol(format!(
+                "custom domain [{domain}] should not belong to subdomain host [{subdomain_host}]"
+            )));
+        }
+    }
+    if !subdomain.is_empty() {
+        if host.is_empty() {
+            return Err(crate::error::Error::Protocol(
+                "subdomain is not supported because this feature is not enabled in server"
+                    .to_string(),
+            ));
+        }
+        if subdomain.contains('.') || subdomain.contains('*') {
+            return Err(crate::error::Error::Protocol(
+                "'.' and '*' are not supported in subdomain".to_string(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// `tcpmux` 的必填约束，对齐官方 `validateTCPMuxProxyConfigForClient`。
+///
+/// `multiplexer` 只认 `httpconnect`（官方报 `not support multiplexer: %s`）。
+/// 留空也算不认识 —— 官方那边空串同样过不了 `slices.Contains`。域名入口
+/// 由 [`reject_bad_domain_config`] 统一检查（与官方调用顺序一致：先域名、
+/// 后 multiplexer）。
+///
+/// 放在**解析阶段**：不然 `frpc verify` 回绿灯，用户拿去上线才发现服务端
 /// 拒绝 —— 和之前那批"假绿灯"是同一个坑（见 [`reject_unimplemented_plugin`]）。
 fn reject_bad_tcpmux(p: &ProxyConfig) -> Result<()> {
     if p.proxy_type != "tcpmux" {
@@ -603,13 +714,66 @@ fn reject_bad_tcpmux(p: &ProxyConfig) -> Result<()> {
             p.name, p.multiplexer
         )));
     }
-    let no_domain = p.custom_domains.iter().all(|d| d.trim().is_empty());
-    if no_domain && p.subdomain.trim().is_empty() {
-        return Err(crate::error::Error::Protocol(format!(
-            "代理 [{}] 是 tcpmux：它不绑端口、只按 CONNECT 请求里的域名分发，\
-             所以 customDomains 和 subdomain 至少要配一个",
-            p.name
-        )));
-    }
     Ok(())
+}
+
+/// 启动期与 `nfrp-client verify` 共用的 VirtualNet 预检。
+///
+/// # 为什么需要它
+///
+/// 官方 v0.72.1 的 VirtualNet 用 `[proxies.plugin] type = "virtual_net"` +
+/// `[visitors.plugin] type = "virtual_net"` + `virtualNet.address` 表达；NFrp 的
+/// VirtualNet 是**原生** `[virtualNet]` + 服务端 `vnet_port` 通道。两者的配置
+/// 形状可以对齐，但前提是客户端要真正启用原生 VirtualNet（有 address 或
+/// autoAssign，并开了 `featureGates.VirtualNet`）。
+///
+/// 若配置里只有 `virtual_net` 插件、却没有启用运行时，原先 `verify` 回绿灯、
+/// 启动后 visitor 静默返回、proxy 的每条工作连接报错 —— 属于"假绿灯 + 静默空转"。
+/// 这里提前报清楚：要么补齐 `virtualNet.address`（以及服务端 `vnet_port` /
+/// `[vnet] subnet`），要么去掉 virtual_net 插件。
+///
+/// 端口不再强制要求：官方 address-only 配置没有 `serverPort`，客户端使用
+/// [`crate::vnet::DEFAULT_VNET_SERVER_PORT`]；服务端端口不同时再用 `serverPort`
+/// 覆盖。`virtualNet.validate()` 仍在启动前执行（地址 / 网段 / MTU）。
+pub fn validate_virtual_net_preflight(cfg: &ClientConfig) -> Result<()> {
+    const VIRTUAL_NET_PLUGIN: &str = "virtualnet";
+    let plugin_proxies: Vec<&str> = cfg
+        .proxies
+        .iter()
+        .filter(|p| plugin_key(&p.plugin) == VIRTUAL_NET_PLUGIN)
+        .map(|p| p.name.as_str())
+        .collect();
+    let plugin_visitors: Vec<&str> = cfg
+        .visitors
+        .iter()
+        .filter(|v| v.is_virtual_net_plugin())
+        .map(|v| v.name.as_str())
+        .collect();
+    let has_virtual_net_plugin = !plugin_proxies.is_empty() || !plugin_visitors.is_empty();
+
+    if cfg.virtual_net.is_enabled() {
+        cfg.virtual_net
+            .validate()
+            .map_err(|e| crate::error::Error::Protocol(format!("virtualNet 配置有误：{e:#}")))?;
+        return Ok(());
+    }
+    if !has_virtual_net_plugin {
+        return Ok(());
+    }
+
+    let mut who: Vec<String> = Vec::new();
+    if !plugin_proxies.is_empty() {
+        who.push(format!("代理 [{}]", plugin_proxies.join(", ")));
+    }
+    if !plugin_visitors.is_empty() {
+        who.push(format!("访客 [{}]", plugin_visitors.join(", ")));
+    }
+    Err(crate::error::Error::Protocol(format!(
+        "VirtualNet-dependent configuration requires a VirtualNet runtime enabled at startup; \
+         配置里的 {} 使用了 virtual_net 插件，但没有启用 Native VirtualNet 运行时。\
+         请设 featureGates.VirtualNet = true 并配置 virtualNet.address（如 100.86.1.1/24）；\
+         NFrp 用原生 [virtualNet] + 服务端 vnet_port 承载该插件（服务端还需 [vnet] subnet）。\
+         未配置 virtualNet.address 时该插件不会生效。",
+        who.join("、")
+    )))
 }

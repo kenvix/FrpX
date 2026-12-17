@@ -118,13 +118,9 @@ async fn session(
     tun: &mut Option<Tun>,
     current_spec: &mut Option<String>,
 ) -> Result<()> {
-    let port = cfg.virtual_net.server_port;
-    if port == 0 {
-        anyhow::bail!(
-            "开了 [virtualNet] 但没写 serverPort —— 不知道服务端的 VirtualNet 端口是哪个。\
-             请在客户端配置里补上 `serverPort = <服务端 vnet_port>`。"
-        );
-    }
+    // 官方 v0.72.1 的 `virtualNet` 没有 `serverPort`：未显式配置时落到默认端口
+    // （`DEFAULT_VNET_SERVER_PORT`），不要因为缺 NFRP 私有字段就拒绝连接。
+    let port = cfg.virtual_net.effective_server_port();
     let server = format!("{}:{}", cfg.server_addr, port);
     let mut stream = connect_vnet_server(cfg, &server).await?;
 
@@ -211,9 +207,14 @@ async fn session(
     relay(stream, tun.as_mut().expect("上面刚保证过")).await
 }
 
-/// 连接 VirtualNet 服务端：解析走 `dnsServer` 感知的全答案解析器，并把全部
-/// A/AAAA 答案依次尝试。原先这里用 `util::resolve_addr`（系统 DNS + 只取
-/// 第一个地址），`dnsServer` 在这条独立连接上不生效。
+/// 连接 VirtualNet 服务端：解析走 `dnsServer` 感知的全答案解析器，再做
+/// 错峰 Happy Eyeballs 拨号。
+///
+/// 原先这里依次 `TcpStream::connect` 全部 A/AAAA 答案、每个尝试没有单独的超时：
+/// 第一个地址如果黑洞（SYN 不返回），Windows 上要等 ~21 秒才轮到第二个地址，
+/// 后面的可用答案等于没机会。现在复用 `common::httpc::connect_happy_eyeballs`
+/// （250ms 错峰、首个成功即返回、整组共享 `dialServerTimeout` 预算；`0` = 不设
+/// 总超时但仍错峰并行）。
 async fn connect_vnet_server(cfg: &ClientConfig, server: &str) -> Result<TcpStream> {
     let addrs = nfrp_common::dns::resolve_all_with(&cfg.dns_server, server)
         .await
@@ -221,18 +222,22 @@ async fn connect_vnet_server(cfg: &ClientConfig, server: &str) -> Result<TcpStre
     if addrs.is_empty() {
         anyhow::bail!("解析 VirtualNet 服务端地址 {server} 没有返回任何地址");
     }
-    let mut last_err = None;
-    for addr in addrs {
-        match TcpStream::connect(addr).await {
-            Ok(stream) => {
-                stream.set_nodelay(true).ok();
-                return Ok(stream);
-            }
-            Err(e) => last_err = Some((addr, e)),
-        }
-    }
-    let (addr, e) = last_err.expect("addrs 非空，循环至少执行一次");
-    Err(e).with_context(|| format!("连接 VirtualNet 服务端 {addr} 失败"))
+    // 与普通控制连接同一口径：`dialServerTimeout = 0` 表示不设总超时。
+    let deadline = if cfg.dial_server_timeout == 0 {
+        None
+    } else {
+        Some(tokio::time::Instant::now() + Duration::from_secs(cfg.dial_server_timeout))
+    };
+    let stream = nfrp_common::httpc::connect_happy_eyeballs(&addrs, deadline)
+        .await
+        .with_context(|| {
+            format!(
+                "连接 VirtualNet 服务端 {server} 失败（已解析 {} 个地址）",
+                addrs.len()
+            )
+        })?;
+    stream.set_nodelay(true).ok();
+    Ok(stream)
 }
 
 /// 双向转发主循环。
@@ -385,5 +390,96 @@ mod tests {
         .expect("VNet 解析不应超时")
         .expect("VNet 应能经 dnsServer 解析并连接");
         assert_eq!(stream.peer_addr().unwrap(), live);
+    }
+
+    /// 最小 UDP DNS 应答器：A 查询按顺序返回给定的全部 IPv4（AAAA 空）。
+    async fn spawn_mock_dns_ipv4(a_records: &'static [&'static str]) -> std::net::SocketAddr {
+        let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = sock.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 4096];
+            loop {
+                let Ok((n, peer)) = sock.recv_from(&mut buf).await else {
+                    break;
+                };
+                let query = &buf[..n];
+                if query.len() < 12 {
+                    continue;
+                }
+                let mut pos = 12;
+                while pos < query.len() && query[pos] != 0 {
+                    pos += 1 + query[pos] as usize;
+                }
+                if pos + 5 > query.len() {
+                    continue;
+                }
+                let qtype = u16::from_be_bytes([query[pos + 1], query[pos + 2]]);
+                let question = &query[12..pos + 5];
+                let records: Vec<[u8; 4]> = if qtype == 1 {
+                    a_records
+                        .iter()
+                        .map(|s| s.parse::<std::net::Ipv4Addr>().unwrap().octets())
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                let mut resp = Vec::new();
+                resp.extend_from_slice(&query[..2]);
+                resp.extend_from_slice(&0x8180u16.to_be_bytes());
+                resp.extend_from_slice(&1u16.to_be_bytes());
+                resp.extend_from_slice(&(records.len() as u16).to_be_bytes());
+                resp.extend_from_slice(&0u16.to_be_bytes());
+                resp.extend_from_slice(&0u16.to_be_bytes());
+                resp.extend_from_slice(question);
+                for ip in records {
+                    resp.extend_from_slice(&[0xC0, 0x0C]);
+                    resp.extend_from_slice(&1u16.to_be_bytes());
+                    resp.extend_from_slice(&1u16.to_be_bytes());
+                    resp.extend_from_slice(&60u32.to_be_bytes());
+                    resp.extend_from_slice(&4u16.to_be_bytes());
+                    resp.extend_from_slice(&ip);
+                }
+                let _ = sock.send_to(&resp, peer).await;
+            }
+        });
+        addr
+    }
+
+    /// Round 10：多地址里首个 A 黑洞时不能等 Windows 的 ~21 秒 SYN 超时。
+    /// 必须错峰拨下一个地址，整组共享 `dialServerTimeout`；否则可达地址永远没
+    /// 机会被尝试。此用例在旧实现下会在 3 秒预算内超时失败。
+    #[tokio::test]
+    async fn connect_vnet_server_首地址黑洞会回退到可达地址() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let live = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                drop(stream);
+            }
+        });
+        // 10.255.255.1 在本机是黑洞地址（SYN 不返回）；127.0.0.1 可达。
+        let dns = spawn_mock_dns_ipv4(&["10.255.255.1", "127.0.0.1"]).await;
+        let cfg = ClientConfig {
+            dns_server: dns.to_string(),
+            dial_server_timeout: 2,
+            ..Default::default()
+        };
+        let start = std::time::Instant::now();
+        let stream = tokio::time::timeout(
+            Duration::from_secs(3),
+            connect_vnet_server(
+                &cfg,
+                &format!("vnet-blackhole-first.invalid:{}", live.port()),
+            ),
+        )
+        .await
+        .expect("黑洞首地址不能耗光 VNet 建连预算")
+        .expect("应回退到第二个可达地址");
+        assert_eq!(stream.peer_addr().unwrap(), live);
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "Happy Eyeballs 应在一个 dialServerTimeout 内连上：{:?}",
+            start.elapsed()
+        );
     }
 }

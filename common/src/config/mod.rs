@@ -35,8 +35,9 @@ pub use self::defaults::{
 };
 pub use self::parse::{
     default_config_path, is_visitor_type, parse_client, parse_client_toml, parse_server,
-    parse_server_toml, plugin_type_supported, unimplemented_plugin_types, OFFICIAL_PLUGIN_TYPES,
-    SUPPORTED_PLUGIN_TYPES, SUPPORTED_VISITOR_TYPES,
+    parse_server_toml, plugin_type_supported, unimplemented_plugin_types,
+    visitor_plugin_type_supported, OFFICIAL_PLUGIN_TYPES, SUPPORTED_PLUGIN_TYPES,
+    SUPPORTED_VISITOR_PLUGIN_TYPES, SUPPORTED_VISITOR_TYPES,
 };
 pub use self::ports::{format_port_ranges, parse_port_ranges, port_allowed, PortRange};
 pub use self::protocol::Protocol;
@@ -48,7 +49,9 @@ pub use self::server::{
     SshTunnelGatewayConfig,
 };
 pub use self::template::render_config_template;
-pub use self::validate::validate_remote_proxy;
+pub use self::validate::{
+    validate_domain_config_for_server, validate_remote_proxy, validate_virtual_net_preflight,
+};
 
 #[cfg(test)]
 use self::parse::glob_match;

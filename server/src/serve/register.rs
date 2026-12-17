@@ -620,6 +620,20 @@ async fn register_vhost(
             m.multiplexer
         );
     }
+    // 对齐官方 `validateDomainConfigForServer`（frps `NewProxy` → `ValidateProxyConfigurerForServer`）：
+    // * `customDomains` 不能落在 `subdomainHost` 之下（大小写不敏感）—— 否则会与
+    //   `{subdomain}.{subdomainHost}` 的自动子域名路由重叠/遮蔽；
+    // * `subdomain` 不能含 `.` / `*` —— 否则会注册成 `a.b.host` / 字面 `*.host`；
+    // * 未配 `subdomainHost` 却用了 `subdomain` 也要拒绝。
+    //
+    // 放在这里（所有 http / https / tcpmux 共用的入口、且端口/多路复用器检查
+    // 之后，与上游的校验顺序一致）而不是各类型分支里，保证三条路径同一口径、
+    // 先于任何路由表写入执行。
+    nfrp_common::config::validate_domain_config_for_server(
+        &m.custom_domains,
+        &m.subdomain,
+        &cfg.subdomain_host,
+    )?;
     let table = registry
         .vhosts()
         .ok_or_else(|| anyhow!("虚拟主机路由表未初始化"))?;
@@ -1305,5 +1319,110 @@ mod tests {
 
         handle.abort();
         let _ = handle.await;
+    }
+
+    // ---- Round 10：服务端域名规则（http / https / tcpmux 共用 register_vhost） ----
+
+    fn vhost_config(http_port: u16, subdomain_host: &str) -> Arc<ServerConfig> {
+        Arc::new(ServerConfig {
+            bind_addr: "127.0.0.1".into(),
+            vhost_http_port: Some(http_port),
+            subdomain_host: subdomain_host.into(),
+            ..Default::default()
+        })
+    }
+
+    fn http_proxy(name: &str, custom_domains: &[&str], subdomain: &str) -> NewProxy {
+        NewProxy {
+            proxy_name: name.into(),
+            proxy_type: "http".into(),
+            custom_domains: custom_domains.iter().map(|d| d.to_string()).collect(),
+            subdomain: subdomain.into(),
+            ..Default::default()
+        }
+    }
+
+    fn vhost_registry() -> Arc<Registry> {
+        let registry = Arc::new(Registry::unlimited());
+        registry.attach_vhosts(Arc::new(crate::vhost::VhostTable::default()));
+        registry
+    }
+
+    /// 官方 `validateDomainConfigForServer`（`customDomains` 不能落在
+    /// `subdomainHost` 下、`subdomain` 不能含 `.`/`*`）必须在**注册时**生效：
+    /// 原先这些路由会被原样注册（大小写不敏感也没查），与官方 frps 行为不同。
+    #[tokio::test]
+    async fn vhost_register_rejects_domain_rule_violations() {
+        let registry = vhost_registry();
+        let cfg = vhost_config(18080, "frp.example.com");
+        let client = test_client(&registry, "alice", Limit::unlimited());
+
+        // customDomains 落在 subdomainHost 下：大小写不敏感，含 `*.` 泛域名。
+        for (i, domain) in [
+            "victim.frp.example.com",
+            "victim.FRP.example.com",
+            "*.FRP.example.com",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let p = http_proxy(&format!("conflict-{i}"), &[domain], "");
+            let err = register_proxy(&cfg, &registry, &client, &p)
+                .await
+                .expect_err("subdomainHost 冲突的 customDomain 必须被拒")
+                .to_string();
+            assert!(
+                err.contains("should not belong to subdomain host"),
+                "{domain}: {err}"
+            );
+        }
+        assert_eq!(client.proxy_count(), 0, "被拒的注册不得留下代理记录 / 路由");
+
+        // subdomain 含点号或星号。
+        for (i, sub) in ["a.b", "*", "a.*"].iter().enumerate() {
+            let p = http_proxy(&format!("bad-sub-{i}"), &[], sub);
+            let err = register_proxy(&cfg, &registry, &client, &p)
+                .await
+                .expect_err("含 . / * 的 subdomain 必须被拒")
+                .to_string();
+            assert!(
+                err.contains("'.' and '*' are not supported in subdomain"),
+                "{sub}: {err}"
+            );
+        }
+        assert_eq!(client.proxy_count(), 0);
+
+        // 合法外部域名 + 合法 subdomain 应照常注册。
+        let external = http_proxy("ok-external", &["victim.example.net"], "");
+        let out = register_proxy(&cfg, &registry, &client, &external)
+            .await
+            .expect("外部 customDomain 应放行");
+        assert!(out.remote_addr.contains("victim.example.net"));
+        let sub = http_proxy("ok-sub", &[], "web01");
+        let out = register_proxy(&cfg, &registry, &client, &sub)
+            .await
+            .expect("合法 subdomain 应放行");
+        assert!(out.remote_addr.contains("web01.frp.example.com"));
+        assert_eq!(client.proxy_count(), 2);
+    }
+
+    /// 用了 subdomain 但服务端 `subdomainHost` 为空：官方明确拒绝。
+    #[tokio::test]
+    async fn vhost_register_rejects_subdomain_without_subdomain_host() {
+        let registry = vhost_registry();
+        let cfg = vhost_config(18080, "");
+        let client = test_client(&registry, "alice", Limit::unlimited());
+        let p = http_proxy("sub-no-host", &[], "web01");
+        let err = register_proxy(&cfg, &registry, &client, &p)
+            .await
+            .expect_err("无 subdomainHost 的 subdomain 必须被拒")
+            .to_string();
+        assert!(
+            err.contains(
+                "subdomain is not supported because this feature is not enabled in server"
+            ),
+            "{err}"
+        );
+        assert_eq!(client.proxy_count(), 0);
     }
 }

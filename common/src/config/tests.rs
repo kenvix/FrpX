@@ -1269,3 +1269,355 @@ fn 没配_includes_时行为不变() {
     assert!(cfg.includes.is_empty());
     assert_eq!(cfg.proxies.len(), 1);
 }
+
+// ---------------------------------------------------------------------------
+// Round 10：HTTP / HTTPS / TCPMUX 域名校验（客户端 + 服务端）
+// ---------------------------------------------------------------------------
+
+fn domain_proxy_toml(kind: &str, custom_domains: &str, subdomain: &str) -> String {
+    format!(
+        r#"
+serverAddr = "127.0.0.1"
+[[proxies]]
+name = "p"
+type = "{kind}"
+localIP = "127.0.0.1"
+localPort = 80
+{custom_domains}
+{subdomain}
+"#
+    )
+}
+
+/// 官方 `validateDomainConfigForClient`：http / https / tcpmux 的
+/// `customDomains` 与 `subdomain` 不能同时为空。原先只有 tcpmux 检查了
+/// 「至少一个域名」，http / https 完全没查。
+#[test]
+fn http_https_缺域名要在解析阶段被拒() {
+    for kind in ["http", "https"] {
+        let err = parse_client(&domain_proxy_toml(kind, "", "")).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("subdomain and custom domains should be both empty"),
+            "{kind} 应给出与上游一致的域名缺失说明：{msg}"
+        );
+        assert!(
+            msg.contains("customDomains") && msg.contains("subdomain"),
+            "{msg}"
+        );
+
+        // 有 customDomains 或 subdomain 之一即可 —— 不能修得过头。
+        assert!(
+            parse_client(&domain_proxy_toml(
+                kind,
+                r#"customDomains = ["a.example.com"]"#,
+                ""
+            ))
+            .is_ok(),
+            "{kind} + customDomains 应放行"
+        );
+        assert!(
+            parse_client(&domain_proxy_toml(kind, "", r#"subdomain = "web""#)).is_ok(),
+            "{kind} + subdomain 应放行"
+        );
+    }
+
+    // tcpmux 同样按上游顺序先查域名：空域名时也要提到两个字段。
+    let err = parse_client(
+        r#"
+serverAddr = "127.0.0.1"
+[[proxies]]
+name = "mux"
+type = "tcpmux"
+multiplexer = "httpconnect"
+localIP = "127.0.0.1"
+localPort = 80
+"#,
+    )
+    .unwrap_err();
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("subdomain and custom domains should be both empty"),
+        "{msg}"
+    );
+}
+
+/// 远程下发（面板 / ServerCmd）与配置文件共用结构化校验：http 无域名同样拒绝。
+#[test]
+fn 远程下发_http_缺域名同样被拒() {
+    let mut p = ProxyConfig {
+        name: "p".into(),
+        proxy_type: "http".into(),
+        local_addr: "127.0.0.1:80".into(),
+        ..Default::default()
+    };
+    let err = validate_remote_proxy(&p, true).unwrap_err().to_string();
+    assert!(
+        err.contains("subdomain and custom domains should be both empty"),
+        "{err}"
+    );
+    p.custom_domains.push("a.example.com".into());
+    assert!(validate_remote_proxy(&p, true).is_ok());
+}
+
+/// 官方 `validateDomainConfigForServer`：
+/// * customDomains 不能落在 subdomainHost 下（大小写不敏感，含 `*.` 泛域名）；
+/// * subdomain 不能含 `.` / `*`；
+/// * 用了 subdomain 但服务端没配 subdomainHost 也要拒绝。
+#[test]
+fn 服务端域名规则对齐上游() {
+    let host = "frp.example.com";
+    for domain in [
+        "victim.frp.example.com",
+        "victim.FRP.example.com",
+        "*.FRP.example.com",
+    ] {
+        let msg = validate_domain_config_for_server(&[domain.to_string()], "", host)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            msg.contains("should not belong to subdomain host"),
+            "{domain}: {msg}"
+        );
+    }
+    // 外部域名 / 与 subdomainHost 同 label 数的域（上游按“更长的子域”判断）放行。
+    for domain in ["victim.example.net", "frp.example.com"] {
+        assert!(
+            validate_domain_config_for_server(&[domain.to_string()], "", host).is_ok(),
+            "{domain} 应按上游放行"
+        );
+    }
+
+    for bad in ["a.b", "*", "a.*"] {
+        let msg = validate_domain_config_for_server(&[], bad, host)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            msg.contains("'.' and '*' are not supported in subdomain"),
+            "{bad}: {msg}"
+        );
+    }
+    assert!(validate_domain_config_for_server(&[], "web01", host).is_ok());
+
+    let msg = validate_domain_config_for_server(&[], "web01", "")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        msg.contains("subdomain is not supported because this feature is not enabled in server"),
+        "{msg}"
+    );
+    // 没有 subdomain 时，空 subdomainHost 是正常配置。
+    assert!(validate_domain_config_for_server(&["a.example.com".into()], "", "").is_ok());
+}
+
+// ---------------------------------------------------------------------------
+// Round 10：官方 v0.72.1 virtual_net 插件配置
+// ---------------------------------------------------------------------------
+
+/// `[visitors.plugin]` 不能被静默丢弃：必须落到 VisitorConfig 并在 verify 时
+/// 能看出它是 virtual_net visitor（而不是普通 stcp → 空转）。
+#[test]
+fn virtual_net_visitor_插件字段被保留() {
+    let cfg = parse_client_toml(
+        r#"
+serverAddr = "127.0.0.1"
+featureGates = { VirtualNet = true }
+virtualNet.address = "100.86.0.4/24"
+[[visitors]]
+name = "vnet-visitor"
+type = "stcp"
+serverName = "vnet-server"
+secretKey = "sk"
+bindPort = -1
+[visitors.plugin]
+type = "virtual_net"
+destinationIP = "100.86.0.1"
+"#,
+    )
+    .expect("官方 virtual_net visitor 配置应能解析");
+    let v = &cfg.visitors[0];
+    assert_eq!(v.plugin, "virtual_net");
+    assert_eq!(v.plugin_destination_ip, "100.86.0.1");
+    assert!(v.is_virtual_net_plugin());
+    assert_eq!(v.bind_port, -1);
+    assert!(validate_virtual_net_preflight(&cfg).is_ok());
+}
+
+/// NFRP 原生平铺写法（与 `ProxyConfig` 的 `plugin = "..."` 一致）也要能表达
+/// virtual_net visitor；`normalize_visitor_record` 不能把它当子表强转报错。
+#[test]
+fn virtual_net_visitor_原生平铺写法也能解析() {
+    let cfg = parse_client_toml(
+        r#"
+serverAddr = "127.0.0.1"
+featureGates = { VirtualNet = true }
+virtualNet.address = "100.86.0.4/24"
+[[visitors]]
+name = "vnet-visitor"
+type = "stcp"
+serverName = "vnet-server"
+secretKey = "sk"
+bindPort = -1
+plugin = "virtual_net"
+plugin_destination_ip = "100.86.0.1"
+"#,
+    )
+    .expect("原生平铺 plugin 写法应能解析");
+    let v = &cfg.visitors[0];
+    assert!(v.is_virtual_net_plugin());
+    assert_eq!(v.plugin_destination_ip, "100.86.0.1");
+}
+
+/// virtual_net visitor 的 `destinationIP` 是官方插件构造时的必填项且必须合法：
+/// verify 不能对它回绿灯。
+#[test]
+fn virtual_net_visitor_缺或坏_destination_ip_被拒() {
+    let base = |dest: &str| {
+        format!(
+            r#"
+serverAddr = "127.0.0.1"
+featureGates = {{ VirtualNet = true }}
+virtualNet.address = "100.86.0.4/24"
+[[visitors]]
+name = "vnet-visitor"
+type = "stcp"
+serverName = "vnet-server"
+secretKey = "sk"
+bindPort = -1
+[visitors.plugin]
+type = "virtual_net"
+{dest}
+"#
+        )
+    };
+    let err = parse_client(&base("")).unwrap_err().to_string();
+    assert!(err.contains("destinationIP"), "{err}");
+    let err = parse_client(&base(r#"destinationIP = "not-an-ip""#))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("destinationIP"), "{err}");
+    // 官方示例的 visitor 只有 `destinationIP`；不能把未知 plugin 字段误放行。
+    let err = parse_client(&base(
+        r#"destinationIP = "100.86.0.1"
+destinationIPP = "100.86.0.2""#,
+    ))
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("destinationIPP"), "{err}");
+}
+
+/// 官方 address-only `virtualNet`（没有 NFRP 私有 `serverPort`）：
+/// verify / 启动共用的预检必须放行，并落到默认端口。
+#[test]
+fn 官方_address_only_virtual_net_配置通过预检并落到默认端口() {
+    let cfg = parse_client_toml(
+        r#"
+serverAddr = "127.0.0.1"
+featureGates = { VirtualNet = true }
+virtualNet.address = "100.86.1.1/24"
+[[proxies]]
+name = "vnet-server"
+type = "stcp"
+secretKey = "sk"
+[proxies.plugin]
+type = "virtual_net"
+"#,
+    )
+    .expect("address-only VirtualNet 应能解析");
+    assert_eq!(cfg.virtual_net.server_port, 0);
+    assert_eq!(
+        cfg.virtual_net.effective_server_port(),
+        crate::vnet::DEFAULT_VNET_SERVER_PORT
+    );
+    assert!(
+        validate_virtual_net_preflight(&cfg).is_ok(),
+        "address-only 配置不能因为缺 serverPort 而拒绝启动"
+    );
+
+    // 显式端口优先（服务端 vnet_port 不是默认值时）。
+    let cfg = parse_client_toml(
+        r#"
+serverAddr = "127.0.0.1"
+featureGates = { VirtualNet = true }
+virtualNet.address = "100.86.1.1/24"
+virtualNet.serverPort = 7501
+"#,
+    )
+    .unwrap();
+    assert_eq!(cfg.virtual_net.effective_server_port(), 7501);
+}
+
+/// 只配 `virtual_net` 插件、却没启用原生 VirtualNet 运行时（官方 full example
+/// 的默认状态）：verify / 启动共同预检必须**明确拒绝**，不能假绿灯。
+#[test]
+fn virtual_net_插件缺虚拟网运行时在预检阶段被拒() {
+    let cfg = parse_client_toml(
+        r#"
+serverAddr = "127.0.0.1"
+[[proxies]]
+name = "vnet-server"
+type = "stcp"
+secretKey = "sk"
+[proxies.plugin]
+type = "virtual_net"
+"#,
+    )
+    .expect("仅位于解析阶段仍应通过（官方 verify 也允许这种形状）");
+    let err = validate_virtual_net_preflight(&cfg)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("VirtualNet-dependent configuration requires a VirtualNet runtime"),
+        "{err}"
+    );
+    assert!(err.contains("virtualNet.address"), "{err}");
+
+    // 官方完整示例同样处于“有 vnet 插件、没开 address”的状态 → 必须明确报错。
+    let full = parse_client_toml(include_str!("testdata/frpc_full_example.toml")).unwrap();
+    let err = validate_virtual_net_preflight(&full)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("VirtualNet-dependent configuration"),
+        "完整示例里的 virtual_net 插件不能静默空转：{err}"
+    );
+}
+
+/// 未知访客插件类型在解析阶段拒绝（与未知 proxy 插件同一口径）。
+#[test]
+fn 未知访客插件类型被拒() {
+    let err = parse_client(
+        r#"
+serverAddr = "127.0.0.1"
+[[visitors]]
+name = "v"
+type = "stcp"
+serverName = "x"
+secretKey = "sk"
+bindPort = -1
+[visitors.plugin]
+type = "magic_visitor"
+"#,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("magic_visitor"), "{err}");
+    assert!(err.contains("不受支持"), "{err}");
+}
+
+/// 文档里的 `[vnet] bindPort = <port>` 与 `serverPort` 等价，服务端
+/// `vnet_listen_port()` 必须认它（从而真正开始监听虚网端口）。
+#[test]
+fn 服务端_vnet_bind_port_别名生效() {
+    let cfg = parse_server_toml(
+        r#"
+bindPort = 7000
+[vnet]
+bindPort = 7501
+subnet = "100.86.0.0/24"
+"#,
+    )
+    .expect("文档里的 [vnet] bindPort 写法应能解析");
+    assert_eq!(cfg.vnet_listen_port(), Some(7501));
+    assert!(cfg.vnet_enabled());
+}

@@ -444,6 +444,26 @@ pub struct VisitorConfig {
     /// 对访客同样过滤，禁用条目在加载期直接摘掉。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enabled: Option<bool>,
+
+    /// 访客插件类型（官方 `[visitors.plugin] type`）。
+    ///
+    /// 官方 v0.72.1 目前只有一种访客插件：`virtual_net`。NFrp 的 VirtualNet
+    /// 由原生 `[virtualNet]` + 服务端 `vnet_port` 承载，因此这里保存插件语义、
+    /// 由 `visitor::run` 分派（不再把它当成普通 stcp visitor 静默跳过）。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub plugin: String,
+
+    /// `virtual_net` 访客插件的目标地址（官方 `[visitors.plugin] destinationIP`）。
+    ///
+    /// 官方用它做 `/32` 主机路由。NFrp 原生 VirtualNet 按网段路由，这里仍严格
+    /// 校验该字段（官方插件构造时也要求非空且为合法 IP），并在启动日志中说明。
+    #[serde(
+        default,
+        alias = "pluginDestinationIP",
+        alias = "destinationIP",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub plugin_destination_ip: String,
 }
 
 impl Default for VisitorConfig {
@@ -464,11 +484,18 @@ impl Default for VisitorConfig {
             fallback_timeout_ms: 0,
             // 与 serde 保持一致：`None` / `true` = 启用
             enabled: None,
+            plugin: String::new(),
+            plugin_destination_ip: String::new(),
         }
     }
 }
 
 impl VisitorConfig {
+    /// 访客是否声明了 `virtual_net` 插件（`virtual_net` / `virtualnet` 两种写法都认）。
+    pub fn is_virtual_net_plugin(&self) -> bool {
+        self.plugin.trim().to_ascii_lowercase().replace('_', "") == "virtualnet"
+    }
+
     /// P2P 失败后回退到 [`Self::fallback_to`] 的有效超时；未配置 fallback 时为 `None`。
     ///
     /// 对齐上游 `XTCPVisitorConfig.Complete()`：字段缺省 / `0` 时用 `1000` ms。

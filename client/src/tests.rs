@@ -302,6 +302,57 @@ fn 默认限流模式不上报() {
     );
 }
 
+// ---------------------------------------------------------------------------
+// Round 10：官方 v0.72.1 virtual_net 插件 dispatch
+// ---------------------------------------------------------------------------
+
+/// `plugin = "virtual_net"` 必须被识别为 `Plugin::VirtualNet`（而不是在
+/// `from_proxy` 里直接报错、让启动预检误以为「该代理将无法工作」）。
+#[test]
+fn virtual_net_proxy_plugin_is_recognized() {
+    use crate::plugin::Plugin;
+
+    for kind in ["virtual_net", "virtualnet", "Virtual_Net"] {
+        let p = ProxyConfig {
+            plugin: kind.into(),
+            ..full_tcp_config()
+        };
+        assert!(
+            matches!(Plugin::from_proxy(&p), Some(Ok(Plugin::VirtualNet))),
+            "{kind} 应被识别为 VirtualNet 插件"
+        );
+    }
+}
+
+/// `[visitors.plugin] type = "virtual_net"` 的 visitor 必须在 `visitor::run`
+/// 里被分派到原生 VirtualNet，而不是继续当普通 stcp visitor：
+/// 它不应尝试监听 `bindPort`，应立即返回（TUN ↔ vnet_port 由 `vnet::run` 负责）。
+#[tokio::test]
+async fn virtual_net_visitor_is_dispatched_without_binding_a_port() {
+    use nfrp_common::config::VisitorConfig;
+    use std::sync::Arc;
+
+    let cfg = VisitorConfig {
+        name: "vnet-visitor".into(),
+        visitor_type: "stcp".into(),
+        server_name: "vnet-server".into(),
+        secret_key: "sk".into(),
+        // 若仍按普通 stcp visitor 处理，会尝试监听 127.0.0.1:1 并失败。
+        bind_port: 1,
+        plugin: "virtual_net".into(),
+        plugin_destination_ip: "100.86.0.1".into(),
+        ..Default::default()
+    };
+    let (_tx, rx) = tokio::sync::watch::channel::<Option<Arc<crate::session::ClientSession>>>(None);
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        crate::visitor::run(rx, cfg, Arc::new(String::new()), String::new()),
+    )
+    .await
+    .expect("virtual_net visitor 应立即分派，不能阻塞在本地监听");
+    assert!(result.is_ok(), "{:?}", result.err());
+}
+
 /// `NewProxy.metas` 装的是**代理级** `[proxies.metadatas]`，不是顶层 `[metadatas]`。
 ///
 /// 搞混的后果：报文里会多出一个官方 frpc 不会发的 `token` 字段，

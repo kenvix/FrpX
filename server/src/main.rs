@@ -500,7 +500,10 @@ fn validate(cfg: &ServerConfig) -> Result<()> {
     let udp_ports = [
         ("p2p_port", cfg.p2p_port),
         ("kcp_bind_port", cfg.kcp_bind_port),
-        ("vnet_port", cfg.vnet_port),
+        // `[vnet] serverPort` / 文档里的 `bindPort` 与顶层 `vnet_port` 等价，
+        // 实际监听口以 `vnet_listen_port()` 为准（写 `[vnet]` 也要参与冲突检查，
+        // 原先只看了顶层 `vnet_port`）。
+        ("vnet_port", cfg.vnet_listen_port()),
     ];
     // (1) 每个 UDP 口都不能与控制端口撞（UDP/TCP 端口空间共用）
     for (name, p) in udp_ports.iter() {

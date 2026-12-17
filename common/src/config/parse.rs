@@ -13,7 +13,8 @@ use super::client::{ClientConfig, MetricsServerConfig, WebServerConfig, WebTlsCo
 use super::server::ServerConfig;
 use super::template::render_config_template;
 use super::validate::{
-    reject_duplicate_names, reject_structured_proxy, reject_unimplemented_types,
+    reject_duplicate_names, reject_structured_proxy, reject_structured_visitor,
+    reject_unimplemented_types,
 };
 
 fn validate_client_tls_trust(cfg: &ClientConfig) -> Result<()> {
@@ -354,6 +355,9 @@ pub(super) fn finalize_client_config(cfg: &mut ClientConfig) -> Result<()> {
     for p in &cfg.proxies {
         reject_structured_proxy(p)?;
     }
+    for v in &cfg.visitors {
+        reject_structured_visitor(v)?;
+    }
     // 客户端 OIDC 的 `httpc` 解析也要跟随顶层 `dnsServer`（除非
     // `[auth.oidc]` 自己显式覆盖）。主配置与 include 合并后统一在这里落一次值，
     // 这样 `TokenSource::new(cfg.auth.oidc.clone())` 不用再改调用方。
@@ -426,6 +430,20 @@ pub(super) const SUPPORTED_PROXY_TYPES: &[&str] = &[
 /// 访客类代理的类型清单（**唯一真源** —— 判定请用 [`is_visitor_type`]）。
 pub const SUPPORTED_VISITOR_TYPES: &[&str] = &["stcp", "xtcp", "sudp"];
 
+/// 官方 v0.72.1 的访客插件类型全集（目前只有 `virtual_net`）。
+///
+/// NFrp 把它映射到原生 `[virtualNet]` + `vnet_port` 通道（见
+/// `validate::validate_virtual_net_preflight` 与 `client/src/visitor.rs`）。
+pub const SUPPORTED_VISITOR_PLUGIN_TYPES: &[&str] = &["virtual_net"];
+
+/// 这个访客插件类型 NFrp 实现了吗。
+pub fn visitor_plugin_type_supported(raw: &str) -> bool {
+    let k = plugin_key(raw);
+    SUPPORTED_VISITOR_PLUGIN_TYPES
+        .iter()
+        .any(|t| plugin_key(t) == k)
+}
+
 /// **唯一真源**：这个代理类型是不是"访客类"。
 ///
 /// # 为什么必须抽出来
@@ -459,10 +477,10 @@ pub fn is_visitor_type(ty: &str) -> bool {
 /// 以后补实现时只改 [`SUPPORTED_PLUGIN_TYPES`]，报错文案和自检结果跟着走，
 /// 不会出现"代码支持了但提示还写着不支持"的漂移。
 ///
-/// 注：v0.72.1 官方新增了 `virtual_net` 插件（`proxy_plugin.go`），但 NFRP
-/// 的 VirtualNet 目前走独立的 `[virtualNet]` / `vnet_port` 通道，还没接入
-/// 工作连接的插件分发，因此不把它算进"已实现清单"；解析期由
-/// `validate::reject_unimplemented_plugin` 对官方 full example 做兼容放行。
+/// 注：v0.72.1 官方新增了 `virtual_net` 插件（`proxy_plugin.go`）。NFrp 的
+/// VirtualNet 走独立的 `[virtualNet]` / `vnet_port` 通道：这个插件在客户端侧
+/// 被识别并映射到原生 VirtualNet（`client/src/plugin.rs` 的
+/// `Plugin::VirtualNet`），因此计入已实现清单。
 pub const OFFICIAL_PLUGIN_TYPES: &[&str] = &[
     "http_proxy",
     "socks5",
@@ -473,6 +491,7 @@ pub const OFFICIAL_PLUGIN_TYPES: &[&str] = &[
     "https2http",
     "https2https",
     "tls2raw",
+    "virtual_net",
 ];
 
 /// NFrp 真正实现的客户端插件类型。
@@ -486,6 +505,7 @@ pub const SUPPORTED_PLUGIN_TYPES: &[&str] = &[
     "https2http",
     "https2https",
     "tls2raw",
+    "virtual_net",
 ];
 
 /// 插件类型名的归一化键：小写 + 去下划线。
@@ -1008,6 +1028,21 @@ authorizedKeyFile = "/tmp/keys"
         assert!(!cfg.visitors.is_empty());
         // 已知但未实现的 visitor 选项不应让整份配置报错。
         assert_eq!(cfg.visitors.len(), 3);
+        // Round 10：官方 v0.72.1 的 virtual_net 插件（proxy + visitor）都必须
+        // 被保留下来，而不是只“解析通过”却在运行时静默空转。
+        let vnet_proxy = cfg
+            .proxies
+            .iter()
+            .find(|p| p.name == "vnet-server")
+            .expect("官方完整示例应包含 vnet-server");
+        assert_eq!(vnet_proxy.plugin, "virtual_net");
+        let vnet_visitor = cfg
+            .visitors
+            .iter()
+            .find(|v| v.name == "vnet-visitor")
+            .expect("官方完整示例应包含 vnet-visitor");
+        assert_eq!(vnet_visitor.plugin, "virtual_net");
+        assert_eq!(vnet_visitor.plugin_destination_ip, "100.86.0.1");
 
         let server = include_str!("testdata/frps_full_example.toml");
         let cfg = parse_server_toml(server).expect("官方 frps_full_example.toml 必须能解析");
@@ -1745,7 +1780,9 @@ enabled = false
             ),
             (
                 "bad-tcpmux",
-                "[[proxies]]\nname = \"inc-bad\"\ntype = \"tcpmux\"\nlocalPort = 22\n",
+                // 带一个合法域名，确保命中的是 multiplexer 缺失（tcpmux 的域名
+                // 入口由 Round 10 新增的 `reject_bad_domain_config` 先查）。
+                "[[proxies]]\nname = \"inc-bad\"\ntype = \"tcpmux\"\ncustomDomains = [\"a.b\"]\nlocalPort = 22\n",
                 &["inc-bad", "multiplexer"],
             ),
             (

@@ -12,9 +12,10 @@
 //! * 静态资源类：`static_file`、`unix_domain_socket`（仅 Unix）
 //! * HTTP 桥接类：`http2http`、`http2https`、`https2http`、`https2https`、`tls2raw`
 //!   （见 [`crate::plugin_bridge`]）
-//! * 官方 0.72 新增的 `virtual_net` 插件会被识别，但 NFRP 的 VirtualNet 走
-//!   独立的 `[virtualNet]` 连接（`vnet_port`），尚未接入工作连接控制器 ——
-//!   命中时给出明确提示而不是「未知插件」。
+//! * 官方 0.72 的 `virtual_net` 插件由 **NFrp 原生 VirtualNet** 承载
+//!   （`[virtualNet]` + 独立 `vnet_port` 连接）。它不是一个工作连接插件：
+//!   数据面走 `client/src/vnet.rs` 的 TUN ↔ vnet_port 通道，因此
+//!   [`Plugin::VirtualNet`] 只负责在误收到 stcp 工作连接时给出明确说明。
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -58,6 +59,9 @@ pub enum Plugin {
     /// Unix 域套接字（仅 Unix 平台）。
     #[cfg(unix)]
     UnixSocket(PathBuf),
+    /// 官方 `virtual_net` 插件。数据面由原生 VirtualNet 承载（见模块注释）；
+    /// 命中普通 stcp 工作连接时给出清晰的错误，而不是静默转发或报“未知插件”。
+    VirtualNet,
 }
 
 impl Plugin {
@@ -112,17 +116,15 @@ impl Plugin {
             "http2http" | "http2https" | "https2http" | "https2https" | "tls2raw" => {
                 cached_bridge_plugin(kind.as_str(), p)
             }
-            // 官方 0.72.1 的 `plugin = "virtual_net"` 需要把工作连接交给
-            // VirtualNet 控制器；NFRP 的 VirtualNet 目前走独立的 `vnet_port`
-            // 连接（`[virtualNet]`），尚未把工作连接接到该控制器上。
-            // 这里**明确识别**（不再报「未知插件」），并告诉用户该改用什么。
-            "virtual_net" | "virtualnet" => Err(anyhow!(
-                "插件 virtual_net 尚未接入 NFRP 的 VirtualNet 控制器；\
-                 请改用 [virtualNet] 配置（address / serverPort）走独立 vnet_port 连接"
-            )),
+            // 官方 0.72.1 的 `plugin = "virtual_net"`：NFrp 把它的数据面映射到
+            // 原生 VirtualNet（`[virtualNet]` + 独立 `vnet_port`），visitor 的
+            // `virtual_net` 插件也不会再建 stcp 工作连接。这里返回一个已识别
+            // 的插件类型，避免启动预检误报“该代理将无法工作”；真正收到工作连接
+            // 时在 `serve` 里说明该走哪条通道。
+            "virtual_net" | "virtualnet" => Ok(Plugin::VirtualNet),
             other => Err(anyhow!(
                 "未知插件 [{other}]，支持：http_proxy / socks5 / static_file / unix_domain_socket \
-                 / http2http / http2https / https2http / https2https / tls2raw"
+                 / http2http / http2https / https2http / https2https / tls2raw / virtual_net"
             )),
         })
     }
@@ -171,6 +173,14 @@ impl Plugin {
                 util::relay_between(&mut stream, &mut sock).await?;
                 Ok(())
             }
+            Plugin::VirtualNet => Err(anyhow!(
+                "代理 [{}] 配了 virtual_net 插件，但收到了一条 stcp 工作连接。\
+                 NFrp 的 virtual_net 插件数据面走原生 VirtualNet：\
+                 请启用 featureGates.VirtualNet + virtualNet.address（服务端 vnet_port / [vnet] subnet），\
+                 并让访客端也用 virtual_net 插件（它由原生 VirtualNet 路由，不再向此代理建 stcp 连接）。\
+                 若要继续使用普通 stcp 访客，请去掉本代理的 virtual_net 插件并改为普通后端。",
+                ctx.proxy_name
+            )),
         }
     }
 }
