@@ -1188,6 +1188,20 @@ mod tests {
                 break;
             }
         }
+        if selected.is_none() {
+            // 大量并行测试后 Windows 临时端口区间可能持续与 UDP 排除区间
+            // 冲突；扫描固定高端口区，避免测试随机失败。
+            for candidate in 30000..45000u16 {
+                let Ok(udp_probe) = std::net::UdpSocket::bind(("127.0.0.1", candidate)) else {
+                    continue;
+                };
+                if std::net::TcpListener::bind(("127.0.0.1", candidate)).is_ok() {
+                    drop(udp_probe);
+                    selected = Some(candidate);
+                    break;
+                }
+            }
+        }
         let port = selected.expect("找不到 TCP / UDP 同时可用的临时端口");
         let cfg = bound_config(&port.to_string());
         let client = test_client(&registry, "alice", Limit::unlimited());
