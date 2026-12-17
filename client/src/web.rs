@@ -46,7 +46,14 @@ use tokio::{
 use tokio_rustls::TlsAcceptor;
 use tracing::{debug, info, warn};
 
-use crate::{health, registry::ProxyTable, store::Store, ClientSession, ServerLink};
+use crate::{
+    commands::apply_server_cmd,
+    health,
+    registry::ProxyTable,
+    session::{handle_new_proxy_resp, route_new_proxy_resp, settle_server_cmd, ProxyAttempts},
+    store::Store,
+    ClientSession, ServerLink,
+};
 
 /// 等 `NewProxyResp` 的最长时间。
 const REGISTER_TIMEOUT: Duration = Duration::from_secs(15);
@@ -731,6 +738,19 @@ async fn route(
 // 会话侧：在主循环里执行写请求
 // ---------------------------------------------------------------------------
 
+/// 会话主循环交给 Web 写请求处理器的共享会话状态。
+///
+/// `add_live` 发出 `NewProxy` 后必须把这次尝试登记进 `attempts`，读到
+/// `NewProxyResp` 时按「名字 + 尝试 ID」区分是不是自己的回执；等待期间
+/// 收到的 `ServerCmd` 也要像主循环一样落账（健康状态、尝试账本、
+/// `last_health` 基线，以及删除 / 回滚时的幂等 `CloseProxy`）。
+pub struct RequestContext<'a> {
+    pub attempts: &'a mut ProxyAttempts,
+    pub last_health: &'a mut health::HealthSnapshot,
+    pub hub: Option<&'a Arc<Hub>>,
+    pub server_cmd: bool,
+}
+
 /// 执行一条来自 Web 界面的写请求。
 ///
 /// 由会话主循环调用 —— 它此刻**独占着控制连接**，所以能安全地发消息、
@@ -750,8 +770,20 @@ pub async fn handle_request(
     store: &Store,
     health: &Arc<health::Monitor>,
     cfg: &ClientConfig,
+    ctx: &mut RequestContext<'_>,
 ) -> Option<String> {
-    handle_request_inner(req, conn, Some(link), run_id, proxies, store, health, cfg).await
+    handle_request_inner(
+        req,
+        conn,
+        Some(link),
+        run_id,
+        proxies,
+        store,
+        health,
+        cfg,
+        ctx,
+    )
+    .await
 }
 
 /// [`handle_request`] 的实现；`link` 允许为 `None`（单测里不需要真的控制链路，
@@ -766,6 +798,7 @@ async fn handle_request_inner(
     store: &Store,
     health: &Arc<health::Monitor>,
     cfg: &ClientConfig,
+    ctx: &mut RequestContext<'_>,
 ) -> Option<String> {
     match req {
         Request::AddProxy {
@@ -781,7 +814,7 @@ async fn handle_request_inner(
             }
             let name = proxy.name.clone();
             let r = add_live(
-                conn, link, run_id, proxies, store, health, cfg, &reply, *proxy,
+                conn, link, run_id, proxies, store, health, cfg, ctx, &reply, *proxy,
             )
             .await;
             let touched = r.is_ok();
@@ -817,6 +850,7 @@ async fn add_live(
     store: &Store,
     health: &Arc<health::Monitor>,
     cfg: &ClientConfig,
+    ctx: &mut RequestContext<'_>,
     reply: &Reply,
     p: ProxyConfig,
 ) -> Result<String, String> {
@@ -843,7 +877,14 @@ async fn add_live(
     // "添加成功但访问一直 503"。
     proxies.insert(p.clone());
 
+    // 把本次 `NewProxy` 记进会话的尝试账本并拿回自己的尝试 ID：之后读到的
+    // `NewProxyResp` 只有「名字 + ID」都命中它才算自己的回执；其它在途代理
+    // （例如某条代理的健康恢复）的回执必须结算后交给普通处理路径，不能吞掉，
+    // 否则会话账本少结算一条，之后真正的失败回执会被错配成旧世代而丢弃。
+    let own_id = ctx.attempts.begin(&p.name);
+
     if let Err(e) = conn.send_msg(&FrpMessage::NewProxy(wire)).await {
+        ctx.attempts.abandon(&p.name, own_id);
         proxies.remove(&p.name);
         health.remove(&p.name);
         return Err(format!("向服务端发送 NewProxy 失败：{e:#}"));
@@ -853,6 +894,7 @@ async fn add_live(
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
+            ctx.attempts.abandon(&p.name, own_id);
             proxies.remove(&p.name);
             health.remove(&p.name);
             return Err(format!(
@@ -862,6 +904,7 @@ async fn add_live(
         }
         let msg = match tokio::time::timeout(left, conn.recv_msg()).await {
             Err(_) => {
+                ctx.attempts.abandon(&p.name, own_id);
                 proxies.remove(&p.name);
                 health.remove(&p.name);
                 return Err(format!(
@@ -870,11 +913,13 @@ async fn add_live(
                 ));
             }
             Ok(Err(e)) => {
+                ctx.attempts.abandon(&p.name, own_id);
                 proxies.remove(&p.name);
                 health.remove(&p.name);
                 return Err(format!("控制连接出错：{e:#}"));
             }
             Ok(Ok(None)) => {
+                ctx.attempts.abandon(&p.name, own_id);
                 proxies.remove(&p.name);
                 health.remove(&p.name);
                 return Err("服务端关闭了控制连接".to_string());
@@ -884,26 +929,61 @@ async fn add_live(
 
         match msg {
             FrpMessage::NewProxyResp(r) => {
-                if !r.error.is_empty() {
-                    proxies.remove(&p.name);
-                    health.remove(&p.name);
-                    return Err(format!("服务端拒绝：{}", r.error));
+                let raw = util::strip_user_prefix(&cfg.user, &r.proxy_name).to_string();
+                let outcome = ctx.attempts.finish(&raw);
+                let own = raw == p.name && outcome.is_some_and(|o| o.id == own_id);
+                let stale = outcome.is_some_and(|o| o.stale);
+                if own && !stale {
+                    // 自己这条尝试的回执（且没有被同名 ServerCmd 过户）。
+                    if !r.error.is_empty() {
+                        let _ =
+                            handle_new_proxy_resp(&r, cfg, proxies, health, ctx.hub, conn).await;
+                        proxies.remove(&p.name);
+                        health.remove(&p.name);
+                        return Err(format!("服务端拒绝：{}", r.error));
+                    }
+                    // 本地代理可能在等待期间被面板删掉：按普通路径处理，它会
+                    // 给服务端刚注册的这条补发 CloseProxy。
+                    let still_local = proxies.get(&p.name).is_some();
+                    if still_local {
+                        // 注册成功后挂健康检查（与 `ServerCmd(add_proxy)` 路径
+                        // 一致）：初始基线为“未知 ⇒ 健康”；此后新配置的探测
+                        // 失败达到阈值才会发布 `false`，由主循环发 CloseProxy。
+                        health.reset(&p);
+                    }
+                    let _ = route_new_proxy_resp(
+                        &r, &raw, outcome, cfg, proxies, health, ctx.hub, conn,
+                    )
+                    .await
+                    .map_err(|e| format!("控制连接出错：{e:#}"))?;
+                    if !still_local {
+                        health.remove(&p.name);
+                        return Err("代理在注册完成前已被服务端移除".to_string());
+                    }
+                    // 落盘：重启后它还认得回来（没配 `[store] path` 时是空操作）。
+                    // 这是**本机 Web API** 的添加（校验时用了 is_remote=false），
+                    // 必须带 Local 来源标记落盘 —— 否则恢复时被当远程条目拒掉
+                    // （插件 / 非回环 local_addr 会全部消失）。
+                    if let Err(e) = store.put_local(&p) {
+                        warn!(proxy = %p.name, error = %e, "写入 store 失败：重启后这条代理会丢失");
+                    }
+                    info!(proxy = %p.name, remote = %r.remote_addr, "管理界面新增代理成功");
+                    return Ok(format!("代理 [{}] 已生效：{}", p.name, r.remote_addr));
                 }
-                // 注册成功后再挂健康检查（与 `ServerCmd(add_proxy)` 路径一致）：
-                // 服务端已经收下这条代理，初始基线为“未知 ⇒ 健康”；此后新配置
-                // 的探测失败达到阈值才会发布 `false`，由会话主循环发 CloseProxy。
-                // 启动 / 重置探测任务都在这一步完成；失败回滚路径不能留下
-                // 探测任务或状态（见上面的 `health.remove`）。
-                health.reset(&p);
-                // 落盘：重启后它还认得回来（没配 `[store] path` 时是空操作）。
-                // 这是**本机 Web API** 的添加（校验时用了 is_remote=false），
-                // 必须带 Local 来源标记落盘 —— 否则恢复时被当远程条目拒掉
-                // （插件 / 非回环 local_addr 会全部消失）。
-                if let Err(e) = store.put_local(&p) {
-                    warn!(proxy = %p.name, error = %e, "写入 store 失败：重启后这条代理会丢失");
+                // 不是自己这条尝试的回执（别人的健康恢复 / 旧世代尝试）：
+                // 先结算并走普通路径，再继续等自己的回执。
+                let _ =
+                    route_new_proxy_resp(&r, &raw, outcome, cfg, proxies, health, ctx.hub, conn)
+                        .await
+                        .map_err(|e| format!("控制连接出错：{e:#}"))?;
+                if own {
+                    // 自己的尝试已被同名 ServerCmd 替换：本地当前是面板的新
+                    // 配置，不能再用旧 p 覆盖健康状态 / 落盘，也不能回滚它。
+                    if proxies.get(&p.name).is_some() {
+                        return Ok(format!("代理 [{}] 已被服务端更新替换", p.name));
+                    }
+                    return Err("代理在注册完成前已被服务端移除".to_string());
                 }
-                info!(proxy = %p.name, remote = %r.remote_addr, "管理界面新增代理成功");
-                return Ok(format!("代理 [{}] 已生效：{}", p.name, r.remote_addr));
             }
             FrpMessage::ReqWorkConn => {
                 // **必须处理**：服务端正在等工作连接，这里不去建，
@@ -924,6 +1004,24 @@ async fn add_live(
             FrpMessage::Pong(pong) => {
                 if !pong.error.is_empty() {
                     warn!("服务端 Pong 返回错误：{}", pong.error);
+                }
+            }
+            FrpMessage::ServerCmd(cmd) => {
+                // 等待自己回执期间面板也可能下发管理命令（例如替换另一条
+                // 代理）：必须像主循环一样执行并回 `ServerCmdResp`，否则
+                // 服务端 admin 会一直等到超时。
+                if !ctx.server_cmd {
+                    warn!(op = %cmd.op, "等待 NewProxyResp 期间收到未协商的私有管理命令，忽略");
+                    continue;
+                }
+                let resp = apply_server_cmd(proxies, &cfg.user, store, &cmd, conn).await;
+                let attempts = &mut *ctx.attempts;
+                let last_health = &mut *ctx.last_health;
+                settle_server_cmd(&resp, proxies, health, last_health, attempts, cfg, conn)
+                    .await
+                    .map_err(|e| format!("处理服务端管理命令时控制连接出错：{e:#}"))?;
+                if let Err(e) = &resp {
+                    warn!(op = %cmd.op, "管理命令回执发送失败：{e:#}");
                 }
             }
             other => debug!("等待 NewProxyResp 期间收到 {}，忽略", other.name()),
@@ -1198,6 +1296,20 @@ mod tests {
             FrpConn::new(Box::pin(a), nfrp_common::frp::WireVersion::V1),
             FrpConn::new(Box::pin(b), nfrp_common::frp::WireVersion::V1),
         )
+    }
+
+    /// `handle_request_inner` 现在需要会话账本等上下文；单测里按“主循环不在
+    /// 注册窗口、没有 hub”的最简状态构造。
+    fn request_ctx<'a>(
+        attempts: &'a mut ProxyAttempts,
+        last_health: &'a mut health::HealthSnapshot,
+    ) -> RequestContext<'a> {
+        RequestContext {
+            attempts,
+            last_health,
+            hub: None,
+            server_cmd: false,
+        }
     }
 
     fn hub_with_timeout(
@@ -1836,6 +1948,9 @@ mod tests {
         };
         let (mut conn, mut peer) = frp_pair();
         let handler = tokio::spawn(async move {
+            let mut attempts = ProxyAttempts::default();
+            let mut last_health = health::HealthSnapshot::new();
+            let mut ctx = request_ctx(&mut attempts, &mut last_health);
             let _ = handle_request_inner(
                 Request::AddProxy {
                     proxy,
@@ -1849,6 +1964,7 @@ mod tests {
                 &store,
                 &health,
                 &cfg,
+                &mut ctx,
             )
             .await;
         });
@@ -1993,10 +2109,13 @@ mod tests {
             started: started_tx,
         };
         let (mut conn, mut peer) = frp_pair();
+        let mut attempts = ProxyAttempts::default();
+        let mut last_health = health::HealthSnapshot::new();
+        let mut ctx = request_ctx(&mut attempts, &mut last_health);
         let _ = tokio::time::timeout(
             Duration::from_millis(500),
             handle_request_inner(
-                req, &mut conn, None, &run_id, &proxies, &store, &health, &cfg,
+                req, &mut conn, None, &run_id, &proxies, &store, &health, &cfg, &mut ctx,
             ),
         )
         .await
@@ -2019,10 +2138,13 @@ mod tests {
             started: started_tx,
         };
         let (mut conn2, mut peer2) = frp_pair();
+        let mut attempts2 = ProxyAttempts::default();
+        let mut last_health2 = health::HealthSnapshot::new();
+        let mut ctx2 = request_ctx(&mut attempts2, &mut last_health2);
         let _ = tokio::time::timeout(
             Duration::from_millis(500),
             handle_request_inner(
-                req, &mut conn2, None, &run_id, &proxies, &store, &health, &cfg,
+                req, &mut conn2, None, &run_id, &proxies, &store, &health, &cfg, &mut ctx2,
             ),
         )
         .await
@@ -2171,6 +2293,9 @@ mod tests {
         .expect("前提：移除前该代理的探测任务在运行");
 
         let (mut conn, mut peer) = frp_pair();
+        let mut attempts = ProxyAttempts::default();
+        let mut last_health = health::HealthSnapshot::new();
+        let mut ctx = request_ctx(&mut attempts, &mut last_health);
         let (reply_tx, reply_rx) = oneshot::channel::<Result<String, String>>();
         let (started_tx, _started_rx) = oneshot::channel();
         let req = Request::RemoveProxy {
@@ -2179,7 +2304,7 @@ mod tests {
             started: started_tx,
         };
         let _ = handle_request_inner(
-            req, &mut conn, None, &run_id, &proxies, &store, &health, &cfg,
+            req, &mut conn, None, &run_id, &proxies, &store, &health, &cfg, &mut ctx,
         )
         .await;
         let out = reply_rx.await.expect("回执").expect("删除应成功");
@@ -2209,5 +2334,318 @@ mod tests {
 
         accept_task.abort();
         let _ = accept_task.await;
+    }
+    /// Round 17：本地 Web 新增期间可能收到**别的代理**的健康恢复 `NewProxyResp`。
+    /// `add_live` 必须把它结算进会话的尝试账本并走普通处理路径，不能当成自己的
+    /// 回执吞掉；否则消费掉的旧尝试残留，同名面板替换后真正的新世代失败回执会
+    /// 被 `attempts.finish` 错配成 stale 而静默丢弃，面板始终显示旧错误。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[allow(clippy::field_reassign_with_default)]
+    async fn round17_web_add_eats_health_resp_then_current_generation_error_is_ignored() {
+        use nfrp_common::frp::conn::ConnEvent;
+        use nfrp_common::frp::msg::{FrpMessage, ServerCmd, CMD_ADD_PROXY};
+        use nfrp_common::nlink::frame::FrameKind;
+
+        async fn accept_control(listener: &tokio::net::TcpListener, run_id: &str) -> FrpConn {
+            use nfrp_common::frp::conn::ServerAccept;
+            use nfrp_common::nlink::frame::{Frame, FrameKind as FK, TAG_OK};
+            let (stream, _) = listener.accept().await.expect("accept");
+            let accepted = nfrp_common::frp::conn::server_handshake_authz_ext(
+                Box::pin(stream),
+                &nfrp_common::security::AuthProvider::Token(String::new()),
+                run_id,
+                |_| Ok(nfrp_common::security::Role::unrestricted()),
+                0,
+                None,
+                None,
+                Some(nfrp_common::nlink::compiled_caps().bits()),
+            )
+            .await
+            .expect("handshake");
+            let ServerAccept::Control { mut conn, .. } = accepted else {
+                panic!("expected control");
+            };
+            conn.send_nlink(&Frame::new(FK::ResumeResp).with(TAG_OK, vec![1u8]))
+                .await
+                .expect("ResumeResp");
+            conn
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<&'static str>();
+        let new_x = ProxyConfig {
+            name: "x".into(),
+            proxy_type: "tcp".into(),
+            local_addr: "127.0.0.1:1".into(),
+            remote_port: 7001,
+            ..Default::default()
+        };
+
+        let server = tokio::spawn(async move {
+            let mut conn = accept_control(&listener, "run-r17-web-attempts").await;
+            let mut close_count = 0u32;
+            let mut sent_cmd = false;
+            loop {
+                match conn.recv_event().await {
+                    Ok(ConnEvent::NLink(f)) if f.kind == FrameKind::ResumeCommit => {
+                        let _ = ev_tx.send("ready");
+                    }
+                    Ok(ConnEvent::NLink(_)) => {}
+                    Ok(ConnEvent::Closed) | Err(_) => break,
+                    Ok(ConnEvent::Msg(m)) => match *m {
+                        FrpMessage::NewProxy(np) => match np.proxy_name.as_str() {
+                            "alice.x" if !sent_cmd && close_count == 0 => {
+                                assert_eq!(np.remote_port, 7000);
+                                conn.send_msg(&FrpMessage::NewProxyResp(NewProxyResp {
+                                    proxy_name: np.proxy_name.clone(),
+                                    remote_addr: "127.0.0.1:7000".into(),
+                                    error: String::new(),
+                                }))
+                                .await
+                                .unwrap();
+                            }
+                            "alice.z" => {
+                                // add_live(z) waits for its own reply; send the
+                                // still-outstanding health-recovery response for
+                                // x first.  add_live accepts it as its own.
+                                conn.send_msg(&FrpMessage::NewProxyResp(NewProxyResp {
+                                    proxy_name: "alice.x".into(),
+                                    remote_addr: "127.0.0.1:7000".into(),
+                                    error: String::new(),
+                                }))
+                                .await
+                                .unwrap();
+                                conn.send_msg(&FrpMessage::NewProxyResp(NewProxyResp {
+                                    proxy_name: np.proxy_name.clone(),
+                                    remote_addr: "127.0.0.1:7002".into(),
+                                    error: String::new(),
+                                }))
+                                .await
+                                .unwrap();
+                                sent_cmd = true;
+                                conn.send_msg(&FrpMessage::ServerCmd(ServerCmd {
+                                    id: "cmd-r17".into(),
+                                    op: CMD_ADD_PROXY.into(),
+                                    proxy_name: "x".into(),
+                                    proxy: Some(serde_json::to_value(&new_x).unwrap()),
+                                    reason: "dashboard".into(),
+                                }))
+                                .await
+                                .unwrap();
+                            }
+                            "alice.x" if !sent_cmd && close_count == 1 => {
+                                assert_eq!(np.remote_port, 7000);
+                                // health recovery attempt A1: hold its reply.
+                                let _ = ev_tx.send("a1");
+                            }
+                            "alice.x" if sent_cmd => {
+                                assert_eq!(np.remote_port, 7001, "post-replace attempt");
+                                conn.send_msg(&FrpMessage::NewProxyResp(NewProxyResp {
+                                    proxy_name: np.proxy_name.clone(),
+                                    remote_addr: String::new(),
+                                    error: "port busy epoch17".into(),
+                                }))
+                                .await
+                                .unwrap();
+                                let _ = ev_tx.send("b_error");
+                            }
+                            other => panic!("unexpected NewProxy {other} {}", np.remote_port),
+                        },
+                        FrpMessage::CloseProxy(cp) if cp.proxy_name == "alice.x" => {
+                            close_count += 1;
+                            let _ = ev_tx.send(if close_count == 1 {
+                                "closed1"
+                            } else {
+                                "closed2"
+                            });
+                        }
+                        FrpMessage::ServerCmdResp(r) if r.id == "cmd-r17" => {
+                            assert!(r.error.is_empty(), "ServerCmdResp: {}", r.error);
+                            let _ = ev_tx.send("admin_done");
+                        }
+                        _ => {}
+                    },
+                }
+            }
+        });
+
+        let mut cfg = ClientConfig::default();
+        cfg.server_addr = "127.0.0.1".into();
+        cfg.server_port = port;
+        cfg.tls_enable = false;
+        cfg.tcp_mux = false;
+        cfg.pool_count = 0;
+        cfg.heartbeat_interval = 3600;
+        cfg.heartbeat_timeout = 7200;
+        cfg.user = "alice".into();
+        cfg.nlink.enable = true;
+        cfg.nlink.resume = true;
+        let cfg = Arc::new(cfg);
+
+        let health = health::Monitor::detached();
+        health.record("x", "x", true, 1);
+        let store = Arc::new(Store::from_config(&cfg).expect("store"));
+        let proxies = ProxyTable::default();
+        proxies.load_dynamic([ProxyConfig {
+            name: "x".into(),
+            proxy_type: "tcp".into(),
+            local_addr: "127.0.0.1:1".into(),
+            remote_port: 7000,
+            health_check_type: "tcp".into(),
+            health_check_interval_s: 1,
+            health_check_timeout_s: 1,
+            health_check_max_failed: 1,
+            ..Default::default()
+        }]);
+        let (session_tx, session_rx) =
+            tokio::sync::watch::channel::<Option<Arc<ClientSession>>>(None);
+        let hub = Hub::new(
+            cfg.clone(),
+            proxies.clone(),
+            store.clone(),
+            health.clone(),
+            session_rx,
+        );
+        let session = tokio::spawn(crate::session::run_session(crate::session::SessionDeps {
+            cfg: cfg.clone(),
+            session_tx,
+            health: health.clone(),
+            logged_in_once: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            token_source: None,
+            store,
+            proxies,
+            hub: Some(hub.clone()),
+            previous_run_id: Arc::new(std::sync::Mutex::new(None)),
+        }));
+
+        async fn wait_ev(
+            rx: &mut tokio::sync::mpsc::UnboundedReceiver<&'static str>,
+        ) -> &'static str {
+            tokio::time::timeout(Duration::from_secs(10), rx.recv())
+                .await
+                .expect("wait event timeout")
+                .expect("event channel closed")
+        }
+
+        assert_eq!(wait_ev(&mut ev_rx).await, "ready");
+        health.record("x", "x", false, 1);
+        assert_eq!(wait_ev(&mut ev_rx).await, "closed1");
+        health.record("x", "x", true, 1);
+        assert_eq!(wait_ev(&mut ev_rx).await, "a1");
+
+        let z_json = r#"{"name":"z","type":"tcp","local_addr":"127.0.0.1:1","remote_port":7002}"#;
+        let add_res = hub.add(z_json).await;
+        assert!(add_res.is_ok(), "web add z: {add_res:?}");
+        assert_eq!(wait_ev(&mut ev_rx).await, "admin_done");
+        health.record("x", "x", false, 1);
+        assert_eq!(wait_ev(&mut ev_rx).await, "closed2");
+        health.record("x", "x", true, 1);
+        assert_eq!(wait_ev(&mut ev_rx).await, "b_error");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        let st = hub
+            .reg_states
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get("x")
+            .cloned()
+            .unwrap_or_default();
+        session.abort();
+        let _ = session.await;
+        server.abort();
+        let _ = server.await;
+        assert!(
+            st.error.contains("port busy epoch17"),
+            "current-generation NewProxyResp error must be reported, got {:?}",
+            st.error
+        );
+    }
+
+    /// Round 17：`add_live` 只消费属于自己的 `NewProxyResp`。别人的失败回执
+    /// 不能被当成自己的结果把新增判失败，而要走普通处理路径记到对方名下。
+    #[tokio::test]
+    async fn round17_web_add_consumes_only_own_new_proxy_resp() {
+        let cfg = Arc::new(ClientConfig {
+            user: "alice".into(),
+            ..Default::default()
+        });
+        let proxies = ProxyTable::default();
+        let hub = hub_with_timeout(cfg.clone(), proxies.clone(), Duration::from_secs(5));
+        let store = hub.store.clone();
+        let health = hub.health.clone();
+        let run_id = Arc::new("run-r17-web-foreign-resp".to_string());
+        let (reply_tx, reply_rx) = oneshot::channel::<Result<String, String>>();
+        let (started_tx, _started_rx) = oneshot::channel();
+        let req = Request::AddProxy {
+            proxy: Box::new(proxy("z")),
+            reply: reply_tx,
+            started: started_tx,
+        };
+        let (mut conn, mut peer) = frp_pair();
+        let peer_task = tokio::spawn(async move {
+            match peer.recv_msg().await.expect("读 NewProxy") {
+                Some(FrpMessage::NewProxy(np)) => assert_eq!(np.proxy_name, "alice.z"),
+                other => panic!("期望 NewProxy，实际：{other:?}"),
+            }
+            // 先到一条**别的代理**的失败回执，再到 z 自己的成功回执。
+            peer.send_msg(&FrpMessage::NewProxyResp(NewProxyResp {
+                proxy_name: "alice.other".into(),
+                error: "other failed".into(),
+                ..Default::default()
+            }))
+            .await
+            .expect("回 foreign error");
+            peer.send_msg(&FrpMessage::NewProxyResp(NewProxyResp {
+                proxy_name: "alice.z".into(),
+                remote_addr: "127.0.0.1:7000".into(),
+                error: String::new(),
+            }))
+            .await
+            .expect("回 own success");
+        });
+        let mut attempts = ProxyAttempts::default();
+        let mut last_health = health::HealthSnapshot::new();
+        let mut ctx = RequestContext {
+            attempts: &mut attempts,
+            last_health: &mut last_health,
+            hub: Some(&hub),
+            server_cmd: false,
+        };
+        let touched = tokio::time::timeout(
+            Duration::from_secs(3),
+            handle_request_inner(
+                req, &mut conn, None, &run_id, &proxies, &store, &health, &cfg, &mut ctx,
+            ),
+        )
+        .await
+        .expect("等待 add_live 完成超时");
+        peer_task.await.expect("peer 任务 panic");
+        assert_eq!(
+            touched.as_deref(),
+            Some("z"),
+            "新增 z 应成功并报告 touched=z"
+        );
+        let out = reply_rx
+            .await
+            .expect("回执")
+            .expect("foreign error 不能当成本次新增的失败结果");
+        assert!(out.contains("已生效"), "{out}");
+        assert!(proxies.get("z").is_some(), "z 必须已落表");
+        assert!(
+            proxies.get("other").is_none(),
+            "other 的失败回执不能凭空建出本地代理"
+        );
+        let other_state = hub
+            .reg_states
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get("other")
+            .cloned()
+            .unwrap_or_default();
+        assert_eq!(
+            other_state.error, "other failed",
+            "foreign 的失败回执必须走普通处理路径记录到 other 名下"
+        );
     }
 }

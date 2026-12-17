@@ -401,12 +401,12 @@ struct ProxyAttempt {
 
 /// 收到一条 `NewProxyResp` 后对在途尝试的结算结果。
 #[derive(Debug, Clone, Copy)]
-struct AttemptOutcome {
-    id: u64,
+pub(crate) struct AttemptOutcome {
+    pub(crate) id: u64,
     /// 该尝试所属世代已被同名 `ServerCmd(add_proxy)` 替换。
-    stale: bool,
+    pub(crate) stale: bool,
     /// 结算后该名字还有更晚的在途尝试（注册等待循环不能就此认为该名字已结束）。
-    has_newer: bool,
+    pub(crate) has_newer: bool,
 }
 
 /// 按代理名记的 `NewProxy` 尝试账本。
@@ -418,7 +418,7 @@ struct AttemptOutcome {
 /// 把面板刚加好、服务端已直接注册的健康新代理从 `registered` 中删掉，
 /// 否则 `ResumeCommit` 漏报它，服务端对账会把这个健康替换回收掉。
 #[derive(Default)]
-struct ProxyAttempts {
+pub(crate) struct ProxyAttempts {
     next_id: u64,
     /// `代理名 -> 当前世代`；没有记录 = 世代 0，从未被 `ServerCmd` 替换。
     epochs: HashMap<String, u64>,
@@ -428,7 +428,7 @@ struct ProxyAttempts {
 
 impl ProxyAttempts {
     /// 发出 `NewProxy` 前登记一次尝试，返回尝试 ID。
-    fn begin(&mut self, name: &str) -> u64 {
+    pub(crate) fn begin(&mut self, name: &str) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
         let epoch = *self.epochs.get(name).unwrap_or(&0);
@@ -441,7 +441,7 @@ impl ProxyAttempts {
 
     /// `ServerCmd(add_proxy)` 成功替换同名代理：该名字此前发出的尝试全部
     /// 过户（之后发出的尝试才属于新世代）。
-    fn replace(&mut self, name: &str) {
+    pub(crate) fn replace(&mut self, name: &str) {
         *self.epochs.entry(name.to_string()).or_insert(0) += 1;
     }
 
@@ -449,7 +449,7 @@ impl ProxyAttempts {
     ///
     /// `None` 表示没有对应的在途尝试（对端多发 / 没有记录），调用方按旧行为
     /// 保守处理。
-    fn finish(&mut self, name: &str) -> Option<AttemptOutcome> {
+    pub(crate) fn finish(&mut self, name: &str) -> Option<AttemptOutcome> {
         let (attempt, has_newer, empty) = {
             let q = self.outstanding.get_mut(name)?;
             let attempt = q.pop_front()?;
@@ -464,6 +464,21 @@ impl ProxyAttempts {
             stale: attempt.epoch != current_epoch,
             has_newer,
         })
+    }
+
+    /// 撤回一次**还没有收到回执**的尝试（Web 新增在发送失败 / 超时后放弃）。
+    ///
+    /// 不撤回的话，账本里会留着一条永远不会被结算的尝试，之后同名的新
+    /// `NewProxyResp` 会错配到它并把真正的新尝试误判为更晚一代。
+    pub(crate) fn abandon(&mut self, name: &str, id: u64) {
+        if let Some(q) = self.outstanding.get_mut(name) {
+            if let Some(pos) = q.iter().position(|a| a.id == id) {
+                q.remove(pos);
+            }
+            if q.is_empty() {
+                self.outstanding.remove(name);
+            }
+        }
     }
 }
 
@@ -584,7 +599,7 @@ fn note_new_proxy_resp(
 ///
 /// 因此成功回执到达后必须回查本地表：代理不在了就立刻补发 `CloseProxy`
 /// 注销服务端那份注册。
-async fn handle_new_proxy_resp(
+pub(crate) async fn handle_new_proxy_resp(
     r: &NewProxyResp,
     cfg: &ClientConfig,
     proxies: &registry::ProxyTable,
@@ -613,6 +628,82 @@ async fn handle_new_proxy_resp(
     }
     note_new_proxy_resp(r, cfg, proxies, health, hub);
     Ok(r.error.is_empty() && health.is_healthy(&raw))
+}
+
+/// 结算并路由一条**不属于当前 Web 新增尝试**的 `NewProxyResp`。
+///
+/// 注册窗口 / 主循环 / Web 等待循环共用：已被同名面板替换的旧失败回执
+/// 只记 debug 丢弃；其余交给 [`handle_new_proxy_resp`]（成功但本地已删除
+/// 时会补发 `CloseProxy` 注销迟到的服务端注册）。
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn route_new_proxy_resp(
+    r: &NewProxyResp,
+    raw: &str,
+    outcome: Option<AttemptOutcome>,
+    cfg: &ClientConfig,
+    proxies: &registry::ProxyTable,
+    health: &health::Monitor,
+    hub: Option<&Arc<web::Hub>>,
+    conn: &mut FrpConn,
+) -> Result<bool> {
+    if outcome.is_some_and(|o| o.stale) && !r.error.is_empty() {
+        debug!(
+            proxy = %raw,
+            attempt = outcome.map(|o| o.id).unwrap_or(0),
+            error = %r.error,
+            "忽略已被同名面板替换的旧 NewProxyResp 失败回执"
+        );
+        return Ok(false);
+    }
+    handle_new_proxy_resp(r, cfg, proxies, health, hub, conn).await
+}
+
+/// 把一条 `ServerCmd` 的执行结果同步到会话状态。
+///
+/// * `Added`：该名字此前发出的 `NewProxy` 尝试全部过户（旧配置的失败回执
+///   不能影响刚替换好的新代理），并按新配置重置健康探测；
+/// * `Removed`：停探测、清基线，**补发幂等 `CloseProxy`**。
+///
+/// 为什么 `Removed` 也要发 `CloseProxy`：面板回滚（服务端新配置注册失败）
+/// 时，替换前已发出、可能已经在服务端注册成功的旧 `NewProxy` 仍占着端口；
+/// 客户端本地配置会被回滚删掉，不补这一条，服务端就留下一个没人认识的监听
+/// 器。正常面板删除时它也是幂等的：服务端已经摘过，`stop_proxy` 返回
+/// `None` 时不会重复减指标。
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn settle_server_cmd(
+    resp: &Result<ServerCmdOutcome>,
+    proxies: &registry::ProxyTable,
+    health: &Arc<health::Monitor>,
+    last_health: &mut health::HealthSnapshot,
+    attempts: &mut ProxyAttempts,
+    cfg: &ClientConfig,
+    conn: &mut FrpConn,
+) -> Result<()> {
+    match resp {
+        Ok(ServerCmdOutcome::Added(name)) => {
+            attempts.replace(name);
+            match proxies.get(name) {
+                Some(p) => health.reset(&p),
+                None => health.remove(name),
+            }
+            last_health.remove(name);
+        }
+        Ok(ServerCmdOutcome::Removed(name)) => {
+            // 替换前仍在途的同名尝试都过期：迟到的成功回执会按“本地已删”
+            // 走 CloseProxy，迟到失败回执只丢弃。
+            attempts.replace(name);
+            health.remove(name);
+            last_health.remove(name);
+            let wire_name = util::add_user_prefix(&cfg.user, name);
+            debug!(proxy = %name, wire = %wire_name, "面板删除 / 回滚：补发幂等 CloseProxy");
+            conn.send_msg(&FrpMessage::CloseProxy(CloseProxy {
+                proxy_name: wire_name,
+            }))
+            .await?;
+        }
+        Err(_) => {}
+    }
+    Ok(())
 }
 
 pub(crate) async fn run_session(deps: SessionDeps) -> Result<()> {
@@ -904,27 +995,21 @@ pub(crate) async fn run_session(deps: SessionDeps) -> Result<()> {
                 if !has_newer {
                     pending.remove(&raw);
                 }
-                if stale && !r.error.is_empty() {
-                    // 面板已经用 `ServerCmd(add_proxy)` 替换了同名代理（服务端
-                    // admin 路径直接注册了新配置）：这条失败回执属于替换前
-                    // 发出的旧 `NewProxy`。它不能把健康的新代理从 `registered`
-                    // 里删掉（否则 `ResumeCommit` 漏报、服务端对账会把它回收），
-                    // 也不该在面板 / 日志里给新代理记一条旧配置的错误。
-                    debug!(
-                        proxy = %raw,
-                        attempt = outcome.map(|o| o.id).unwrap_or(0),
-                        error = %r.error,
-                        "忽略已被同名面板替换的旧 NewProxyResp 失败回执"
-                    );
-                    continue;
-                }
                 // 只有服务端明确确认成功、本地代理仍在、且此刻仍然健康，
                 // 才算本次会话真正持有这个注册（供续传对账使用）；失败 /
                 // 已转不健康则去掉。若本地代理已被面板删掉，helper 会补发
                 // `CloseProxy`，不要把它当成本次持有的注册。
-                let held =
-                    handle_new_proxy_resp(&r, &cfg, &proxies, &health, hub.as_ref(), &mut conn)
-                        .await?;
+                let held = route_new_proxy_resp(
+                    &r,
+                    &raw,
+                    outcome,
+                    &cfg,
+                    &proxies,
+                    &health,
+                    hub.as_ref(),
+                    &mut conn,
+                )
+                .await?;
                 if held {
                     registered.insert(raw);
                 } else if (!stale && !has_newer) || proxies.get(&raw).is_none() {
@@ -949,6 +1034,18 @@ pub(crate) async fn run_session(deps: SessionDeps) -> Result<()> {
                     continue;
                 }
                 let resp = apply_server_cmd(&proxies, &cfg.user, &store, &cmd, &mut conn).await;
+                // 健康探测 / 尝试账本 / 续传基线统一同步；Removed 还会补发
+                // 幂等 CloseProxy（回滚时清理旧在途 NewProxy 的服务端注册）。
+                settle_server_cmd(
+                    &resp,
+                    &proxies,
+                    &health,
+                    &mut last_health,
+                    &mut attempts,
+                    &cfg,
+                    &mut conn,
+                )
+                .await?;
                 // 面板在注册窗口内新增的代理由服务端 admin 路径直接注册，
                 // 不会再有一条 `NewProxyResp` 回来。若不在 `registered` 里
                 // 记上，注册循环结束后发出的 ResumeCommit 会把这条刚加好的
@@ -956,50 +1053,10 @@ pub(crate) async fn run_session(deps: SessionDeps) -> Result<()> {
                 if let Ok(outcome) = &resp {
                     match outcome {
                         ServerCmdOutcome::Added(name) => {
-                            // 该名字此前发出的 `NewProxy` 尝试（若有）全部过户：
-                            // 它们随后到达的回执 —— 尤其旧配置的失败回执 ——
-                            // 不能把这次刚替换好的健康新代理从 `registered` 里删掉。
-                            attempts.replace(name);
-                            // 新配置已成功落进本地表（可能替换了同名旧动态代理）。
-                            // 旧配置残留的健康状态与探测任务都不能再用于新代理：
-                            //  * 旧状态若仍是 false，`resume_commit_names` 会把
-                            //    这次服务端已经直接注册的新代理漏掉，随后被
-                            //    ResumeCommit 对账回收；
-                            //  * 旧探测任务仍按旧 `local_addr` 探测，下一拍
-                            //    `record(false)` 会把新代理重新标成不健康；
-                            //  * `skipped_unhealthy` 里同名的旧条目也会让结尾
-                            //    的补发 CloseProxy 把刚加好的新代理注销掉。
-                            //
-                            // `reset` 会 abort 旧任务、清旧状态，并在新配置
-                            // 启用健康检查时按新配置重启探测（初始“未知 ⇒
-                            // 健康”）。它同时发布新快照，因此这里把名字从
-                            // `last_health` 里清掉（缺失=健康基线），与
-                            // `health_changes` 的口径对齐。**不能**再凭空写
-                            // `last_health[name]=false`：没有健康检查的代理
-                            // 从不出现在快照里，写 false 会让下一次任意代理
-                            // 翻转都把它当成 false→true 的恢复翻转，补发一条
-                            // 多余的 NewProxy。
-                            match proxies.get(name) {
-                                Some(p) => health.reset(&p),
-                                None => health.remove(name),
-                            }
-                            last_health.remove(name);
                             skipped_unhealthy.retain(|n| n != name);
                             registered.insert(name.clone());
                         }
                         ServerCmdOutcome::Removed(name) => {
-                            // **只移除实际被删掉的本地名**（`apply_server_cmd`
-                            // 返回的就是它）。不能在这里再按“原样 + 剥 user
-                            // 前缀”各删一次：用户 alice 同时有配置 `web` 与
-                            // 动态 `alice.web` 时，删动态 `alice.web` 只删动态
-                            // 那条，配置 `web` 仍然健康且已注册，必须留在
-                            // ResumeCommit 名单里。
-                            //
-                            // 同时停掉它的探测任务/状态：已删动态代理的
-                            // probe 不能继续在后台跑，否则同名再次添加时旧
-                            // 任务会和新探测抢状态。
-                            health.remove(name);
-                            last_health.remove(name);
                             skipped_unhealthy.retain(|n| n != name);
                             registered.remove(name);
                         }
@@ -1155,21 +1212,13 @@ pub(crate) async fn run_session(deps: SessionDeps) -> Result<()> {
                     FrpMessage::NewProxyResp(r) => {
                         let raw = util::strip_user_prefix(&cfg.user, &r.proxy_name).to_string();
                         let outcome = attempts.finish(&raw);
-                        if outcome.is_some_and(|o| o.stale) && !r.error.is_empty() {
-                            // 面板替换后的旧配置失败回执：别覆盖新代理在面板 /
-                            // 日志里的注册状态，更不能触发 CloseProxy 等副作用。
-                            debug!(
-                                proxy = %raw,
-                                attempt = outcome.map(|o| o.id).unwrap_or(0),
-                                error = %r.error,
-                                "忽略已被同名面板替换的旧 NewProxyResp 失败回执"
-                            );
-                            continue;
-                        }
                         // 同样回查本地表：健康恢复后发出的 NewProxy 在回执到达前
                         // 也可能被面板删掉，迟到的成功回执必须补 CloseProxy。
-                        let _ = handle_new_proxy_resp(
+                        // 面板替换后的旧失败回执由 helper 识别并忽略。
+                        let _ = route_new_proxy_resp(
                             &r,
+                            &raw,
+                            outcome,
                             &cfg,
                             &proxies,
                             &health,
@@ -1188,25 +1237,18 @@ pub(crate) async fn run_session(deps: SessionDeps) -> Result<()> {
                         }
                         let resp = apply_server_cmd(&proxies, &cfg.user, &store, &cmd, &mut conn).await;
                         // 注册窗口结束后新增 / 替换动态代理时，同样重置旧配置
-                        // 残留的健康状态与探测任务（详见注册窗口内 Added 的
-                        // 注释）；删除时也要停掉已删代理的探测任务。
-                        match &resp {
-                            Ok(ServerCmdOutcome::Added(name)) => {
-                                // 旧世代（替换前发出）的 `NewProxyResp` 即使失败
-                                // 也不能影响刚替换好的新代理（详见 ProxyAttempts）。
-                                attempts.replace(name);
-                                match proxies.get(name) {
-                                    Some(p) => health.reset(&p),
-                                    None => health.remove(name),
-                                }
-                                last_health.remove(name);
-                            }
-                            Ok(ServerCmdOutcome::Removed(name)) => {
-                                health.remove(name);
-                                last_health.remove(name);
-                            }
-                            Err(_) => {}
-                        }
+                        // 残留的健康状态与探测任务；删除 / 回滚时补发幂等
+                        // CloseProxy，清掉服务端可能残留的旧在途注册。
+                        settle_server_cmd(
+                            &resp,
+                            &proxies,
+                            &health,
+                            &mut last_health,
+                            &mut attempts,
+                            &cfg,
+                            &mut conn,
+                        )
+                        .await?;
                         if let Err(e) = &resp {
                             warn!(op = %cmd.op, "回执发送失败：{e:#}");
                         }
@@ -1229,6 +1271,12 @@ pub(crate) async fn run_session(deps: SessionDeps) -> Result<()> {
             // "一边等 `NewProxyResp`、一边顺手处理 `ReqWorkConn`" ——
             // 服务端正等着工作连接，慢一步它就认为本端掉线了。
             Some(req) = web_rx.recv() => {
+                let mut web_ctx = web::RequestContext {
+                    attempts: &mut attempts,
+                    last_health: &mut last_health,
+                    hub: hub.as_ref(),
+                    server_cmd: caps.server_cmd,
+                };
                 let touched = web::handle_request(
                     req,
                     &mut conn,
@@ -1238,6 +1286,7 @@ pub(crate) async fn run_session(deps: SessionDeps) -> Result<()> {
                     &store,
                     &health,
                     &cfg,
+                    &mut web_ctx,
                 )
                 .await;
                 if let Some(name) = touched {
@@ -2246,8 +2295,9 @@ mod tests {
             }
         }
         assert!(
-            closed.is_empty(),
-            "只删动态 alice.web 不应误 CloseProxy 任何代理：{closed:?}"
+            closed == vec!["alice.alice.web".to_string()],
+            "删除动态 alice.web 后必须补发幂等 CloseProxy（线上全名 alice.alice.web），\
+             且绝不能误关配置代理 web（线上全名 alice.web）：{closed:?}"
         );
 
         session.abort();
@@ -2582,7 +2632,9 @@ mod tests {
                 }
                 FrpMessage::CloseProxy(cp) => {
                     closed.push(cp.proxy_name);
-                    break;
+                    if closed.len() >= 2 {
+                        break;
+                    }
                 }
                 other => panic!("非续传会话注册窗口内不应收到 {}", other.name()),
             }
@@ -2593,15 +2645,16 @@ mod tests {
         );
         assert_eq!(
             closed,
-            vec!["alice.victim".to_string()],
-            "迟到的成功 NewProxyResp 到达时本地代理已不存在，必须补发 CloseProxy 注销服务端僵尸注册"
+            vec!["alice.victim".to_string(), "alice.victim".to_string()],
+            "Removed 时先补一条幂等 CloseProxy 清掉回滚可能残留的旧在途注册；\
+             迟到的成功 NewProxyResp 到达时本地代理已不存在，必须再补一条注销僵尸注册"
         );
         assert!(
             proxies_for_assert.get("victim").is_none(),
             "本地代理已按面板命令删除"
         );
 
-        // 确认只补发一条、没有重复或误关别的代理。
+        // 确认没有第三条重复、也没有误关别的代理。
         tokio::time::sleep(Duration::from_millis(200)).await;
         while let Ok(m) = seen.try_recv() {
             if let FrpMessage::CloseProxy(cp) = m {

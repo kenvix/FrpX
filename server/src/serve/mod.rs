@@ -27,7 +27,7 @@
 
 mod bridge;
 mod conn;
-mod control;
+pub(crate) mod control;
 mod preauth;
 mod register;
 mod startup;

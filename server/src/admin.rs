@@ -18,6 +18,7 @@ use tokio::sync::oneshot;
 use crate::{
     pool::{ClientState, CtrlCmd},
     registry::{PortProtocol, Registry},
+    serve::control::proxy_signature,
 };
 
 /// 等客户端回执的最长时间。
@@ -41,7 +42,7 @@ pub type AdminResult = Result<String, String>;
 /// 反过来（先开端口再通知客户端）会留下一个"端口开着但没有后端"的洞，
 /// 而洞比失败更难发现。
 pub async fn add_proxy(
-    cfg: &Arc<ServerConfig>,
+    _cfg: &Arc<ServerConfig>,
     registry: &Arc<Registry>,
     run_id: &str,
     proxy: ProxyConfig,
@@ -119,44 +120,44 @@ pub async fn add_proxy(
         },
     )
     .await
-    .map_err(|e| format!("客户端拒绝新增代理：{e}"))?;
+    .map_err(|e| {
+        // 控制循环返回的错误已经带好人话前缀（客户端拒绝 / 服务端注册失败
+        // 并已回滚）；其它（超时、未协商能力等）沿用旧的「客户端拒绝」口径。
+        if e.starts_with("服务端注册代理失败") || e.starts_with("客户端拒绝新增代理")
+        {
+            e
+        } else {
+            format!("客户端拒绝新增代理：{e}")
+        }
+    })?;
 
-    // 2) 服务端开端口 / 注册域名
-    match crate::serve::register_proxy(cfg, registry, &client, &wire).await {
-        Ok(outcome) => {
-            if !outcome.adopted {
-                registry.metrics().proxies_total.inc();
-                registry.metrics().proxies_active.inc();
-            }
-            let remote = outcome.remote_addr;
-            tracing::info!(%run_id, proxy = %name, remote = %remote, "面板新增代理成功");
-            // **面板下发的增删也要进审计链**。
-            // 原先只有 `serve.rs` 里"客户端自己注册"那条记 `PROXY_ADD`，
-            // 面板这条路（走 `ServerCmd`）一条都没记 —— 审计里看不到管理操作。
-            registry.audit().record(
-                crate::audit::AuditEvent::new(crate::audit::kind::ADMIN_ACTION, true)
-                    .client(run_id.to_string())
-                    .target(name.clone())
-                    .detail(format!("add_proxy：已生效 remote={remote}")),
-            );
-            Ok(format!("代理 [{name}] 已生效：{remote}"))
-        }
-        Err(e) => {
-            // 3) 回滚：端口没开成，客户端那边也不能留着这条
-            let _ = ask(
-                &client,
-                ServerCmd {
-                    id: new_cmd_id(),
-                    op: msg::CMD_REMOVE_PROXY.to_string(),
-                    proxy_name: name.clone(),
-                    reason: "rollback".to_string(),
-                    ..Default::default()
-                },
-            )
-            .await;
-            Err(format!("服务端注册代理失败（已回滚）：{e}"))
-        }
+    // 2) 服务端开端口 / 注册域名由**控制循环**在收到客户端回执后完成
+    //    （`serve::control::finish_admin_add`），不再由本 admin 任务在循环
+    //    之外并发调用 `register_proxy`。
+    //
+    // Round 17：旧实现在 `ask` 返回后直接 `register_proxy(new)`。此时控制
+    // 循环可能刚开始处理一条连接上已缓冲的旧 `NewProxy`，两条注册并发：
+    // `register.rs` 只在 `has_proxy` 为真时才回收旧条目，于是两边都以为
+    // 自己是第一条，各自 reserve / bind 一个端口，留下孤儿监听器；或者
+    // 旧请求后到、把刚注册的新配置覆盖掉，而面板已经回了成功。
+    // 现在注册在控制循环里串行执行，并且循环记住成功的面板替换（
+    // `AdminGrant`），会把替换后才迟到的旧 `NewProxy` 当成过期请求忽略。
+    //
+    // 3) 新配置注册失败时循环自己负责回滚：先幂等 `close_proxy_by_name`
+    //    （清掉可能已成功的旧在途注册），再给客户端发 `ServerCmd(remove)`；
+    //    客户端也会在 Removed 上补一条幂等 `CloseProxy` 兜底。
+    let signature = proxy_signature(&wire);
+    let remote = client.reusable_proxy(&wire.proxy_name, &signature);
+    if remote.is_none() {
+        tracing::warn!(
+            %run_id,
+            proxy = %name,
+            wire = %wire.proxy_name,
+            "面板新增已成功，但读取不到新注册的 remote_addr"
+        );
     }
+    let remote = remote.unwrap_or_default();
+    Ok(format!("代理 [{name}] 已生效：{remote}"))
 }
 
 /// 停掉某个客户端的一条代理。**先停服务端，再让客户端摘掉**。
@@ -682,6 +683,14 @@ maxProxies = 1
                     cmd.proxy_name, "web",
                     "下发给客户端的仍是本地名（线上全名由服务端登记）"
                 );
+                // 模拟 Round 17 之后的控制循环：客户端确认后由循环自己执行
+                // 服务端注册，成功后再把 ack 交还 admin。
+                let p2: ProxyConfig =
+                    serde_json::from_value(cmd.proxy.clone().expect("proxy 配置")).unwrap();
+                let wire = NewProxy::from_config(&p2, "alice");
+                crate::serve::control::finish_admin_add(&cfg, &r, &c, "c1", "web", &wire)
+                    .await
+                    .expect("控制循环应完成面板新增注册");
                 let _ = ack.send(Ok(()));
             }
             other => {
