@@ -338,6 +338,7 @@ impl Monitor {
     /// 状态翻转时发布一份新快照唤醒会话循环（发 `CloseProxy` / `NewProxy`）。
     /// `pub(crate)` 是为了让 `session` 的回归测试能确定性驱动状态，而不必
     /// 依赖真实时钟等待探测。
+    #[allow(dead_code)]
     pub(crate) fn record(&self, wire: &str, name: &str, ok: bool, max_failed: u32) {
         let mut g = self.lock();
         let is_new = !g.contains_key(wire);
