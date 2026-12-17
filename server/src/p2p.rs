@@ -50,6 +50,24 @@ struct PeerSlot {
 /// 够推出步长就够了（3 个能看出两次增量），再多只是给报文增肥。
 const MAX_SAMPLES: usize = 8;
 
+/// 两端都到齐后，再等这么久收集同一轮 main + 采样 socket 的 HELLO，才下发 PEERS。
+///
+/// 客户端先在主 socket 上发 HELLO，再连续发 `PREDICT_SAMPLES - 1` 个采样 HELLO，
+/// 每次重试间隔 200ms（见 `client/src/p2p.rs` 的 `HELLO_INTERVAL`）。若一凑齐两端
+/// 就立刻回包，先到的一方只能拿到后来者**触发 Ready 的那一个地址**（通常是 main），
+/// 采样列表只剩 1 个，端口预测退化。
+///
+/// 这里留 300ms（大于一个 HELLO 重试周期）：两端本轮的全部采样、以及主 socket
+/// 丢包后的一次重试，都会在窗口内被收进列表。窗口结束前只收集、不回包；结束后的
+/// 一次 Send 会把各自**完整的**观测列表发给对端的每个已观测地址。
+const PAIR_SETTLE: Duration = Duration::from_millis(300);
+
+/// 首次下发 PEERS 之后仍保留会话这么久（每次重发重新计时）。
+///
+/// 这样丢包后重试的 HELLO 还能得到应答；只有双方的“主地址”都成功发过回包，
+/// 且这段时间内没有新的 HELLO，才会真正 finish（清理会话）。
+const ANSWER_LINGER: Duration = Duration::from_millis(1000);
+
 /// 一次打洞会话里两个 peer 的公网地址。
 struct Session {
     /// 会话创建时间：刚 create 出来、两端都还没到的时候全靠它保命。
@@ -69,6 +87,17 @@ struct Session {
     provider_ip: IpAddr,
     visitor: Option<PeerSlot>,
     provider: Option<PeerSlot>,
+    /// 两端第一次都被观测到的时刻；到 `PAIR_SETTLE` 之前先攒样本。
+    paired_at: Option<Instant>,
+    /// 最近一次向双方下发 PEERS 的时刻；`ANSWER_LINGER` 到点后才允许清理。
+    replied_at: Option<Instant>,
+    /// 是否已成功把配对回包发到每个角色的**首个观测地址**。
+    ///
+    /// 客户端的主 socket 总是先发 HELLO，所以正常顺序下首个观测地址就是它唯一
+    /// 会 `recv_from` 的 main socket。采样 socket 乱序先到时首个地址可能是采样
+    /// socket；此时仍靠 `ANSWER_LINGER` 窗口接住 main 的后续重试，并再次回包。
+    /// 两位都为 true 才说明双方 main 都已被应答，可以清理会话。
+    main_answered: [bool; 2],
 }
 
 impl Session {
@@ -79,6 +108,9 @@ impl Session {
             provider_ip,
             visitor: None,
             provider: None,
+            paired_at: None,
+            replied_at: None,
+            main_answered: [false; 2],
         }
     }
 
@@ -130,6 +162,14 @@ impl Session {
     }
 }
 
+/// 角色在 `Session::main_answered` 里的下标。
+fn role_index(role: Role) -> usize {
+    match role {
+        Role::Visitor => 0,
+        Role::Provider => 1,
+    }
+}
+
 /// 两个 IP 是否同一个主机。
 ///
 /// 双栈监听时同一台主机可能出现两种写法：控制连接报 `::ffff:127.0.0.1`
@@ -160,8 +200,34 @@ pub enum RegisterOutcome {
     IpMismatch,
     /// 已记下地址，但对端还没到。
     Waiting,
-    /// 两端到齐：返回对端全部观测地址与协商出的传输。
-    Ready(Vec<SocketAddr>, p2p::Transport),
+    /// 两端到齐：返回当前角色全部观测地址 `mine`、对端全部观测地址 `other`
+    /// 与协商出的传输。
+    ///
+    /// `reply_now` 为 false 表示还在 `PAIR_SETTLE` 采样窗口内，调用方先不要回包，
+    /// 等 `P2PHub::poll` 在窗口结束给出 `PairEvent::Send`；为 true 表示首次回包
+    /// 已经发过（这是丢包重试/晚到的 HELLO），应立即按两份最新列表向双侧全部
+    /// 观测地址重发。
+    Ready {
+        mine: Vec<SocketAddr>,
+        other: Vec<SocketAddr>,
+        transport: p2p::Transport,
+        reply_now: bool,
+    },
+}
+
+/// `P2PHub::poll` 产出的到期动作。
+#[derive(Debug)]
+pub enum PairEvent {
+    /// 采样窗口已结束：把 `visitor` 的完整列表发给 provider、`provider` 的完整
+    /// 列表发给 visitor，且两侧都要发给其**全部**观测地址。
+    Send {
+        sid: String,
+        visitor: Vec<SocketAddr>,
+        provider: Vec<SocketAddr>,
+        transport: p2p::Transport,
+    },
+    /// 双方首地址都已应答且 linger 结束；会话已从 Hub 移除。
+    Finished { sid: String },
 }
 
 /// 全部进行中的打洞会话。
@@ -188,8 +254,10 @@ impl P2PHub {
 
     /// 记下某个角色的一个观测地址。
     ///
-    /// 若**另一个角色也到齐了**，返回它的观测地址列表与协商出的传输 ——
-    /// 调用方要把这些同时发给双方。
+    /// 若**另一个角色也到齐了**，返回当前角色与对端各自的完整观测地址列表以及
+    /// 协商出的传输。首次到齐时 `reply_now = false`：先攒 `PAIR_SETTLE` 的样本，
+    /// 由 [`P2PHub::poll`] 到点给出 `PairEvent::Send`；之后重试的 HELLO 则
+    /// `reply_now = true`，调用方按最新列表向双侧全部观测地址重发。
     pub fn register(
         &self,
         sid: &str,
@@ -216,10 +284,140 @@ impl P2PHub {
             .get(Role::Visitor)
             .map(|s| s.transport)
             .unwrap_or(transport);
-        match session.get(role.peer()) {
-            Some(other) => RegisterOutcome::Ready(other.addrs.clone(), chosen),
-            None => RegisterOutcome::Waiting,
+        if session.get(role.peer()).is_none() {
+            // 另一端还没来：继续等。
+            return RegisterOutcome::Waiting;
         }
+        let mine = session
+            .get(role)
+            .map(|s| s.addrs.clone())
+            .unwrap_or_default();
+        let other = session
+            .get(role.peer())
+            .map(|s| s.addrs.clone())
+            .unwrap_or_default();
+        let now = Instant::now();
+        if session.paired_at.is_none() {
+            session.paired_at = Some(now);
+            return RegisterOutcome::Ready {
+                mine,
+                other,
+                transport: chosen,
+                reply_now: false,
+            };
+        }
+        if session.replied_at.is_none() {
+            // 仍在 PAIR_SETTLE 采样窗口内：只更新列表，等 poll 到点统一下发。
+            return RegisterOutcome::Ready {
+                mine,
+                other,
+                transport: chosen,
+                reply_now: false,
+            };
+        }
+        // 首次回包已经发过：这是丢包重试或晚到的采样，立即重发最新列表并重新计
+        // linger 窗口，避免主 socket 的应答还在路上就 finish。
+        session.replied_at = Some(now);
+        RegisterOutcome::Ready {
+            mine,
+            other,
+            transport: chosen,
+            reply_now: true,
+        }
+    }
+
+    /// 记录一次向某角色**首个观测地址**（正常即客户端 main socket）的下发是否成功。
+    ///
+    /// 只有两侧都为 true，会话才允许在 `ANSWER_LINGER` 后清理；任何一侧首地址
+    /// 尚未成功收到回包时，会话继续保留以应答重试 HELLO。
+    pub fn record_answer(&self, sid: &str, role: Role, main_ok: bool) {
+        if !main_ok {
+            return;
+        }
+        let mut g = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(session) = g.get_mut(sid) {
+            session.main_answered[role_index(role)] = true;
+        }
+    }
+
+    /// 由牵线主循环处理到期动作。
+    ///
+    /// * 首次到齐满 `PAIR_SETTLE`：产出一次 `Send`，把两侧完整地址列表交给调用方
+    ///   下发到双方**全部**观测地址；
+    /// * 两侧首地址都已成功应答、且距最近一次下发满 `ANSWER_LINGER`：回收会话并
+    ///   产出 `Finished`。
+    ///
+    /// `now` 由调用方传入，方便单测在不 sleep 的情况下推进状态机。
+    pub fn poll(&self, now: Instant) -> Vec<PairEvent> {
+        let mut g = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        self.reap_locked(&mut g);
+        let mut out = Vec::new();
+        let mut finished = Vec::new();
+        for (sid, session) in g.iter_mut() {
+            let Some(paired_at) = session.paired_at else {
+                continue;
+            };
+            if session.replied_at.is_none() {
+                if now.saturating_duration_since(paired_at) < PAIR_SETTLE {
+                    continue;
+                }
+                let (Some(visitor), Some(provider)) =
+                    (session.visitor.as_ref(), session.provider.as_ref())
+                else {
+                    continue;
+                };
+                let transport = visitor.transport;
+                session.replied_at = Some(now);
+                out.push(PairEvent::Send {
+                    sid: sid.clone(),
+                    visitor: visitor.addrs.clone(),
+                    provider: provider.addrs.clone(),
+                    transport,
+                });
+            } else if session.main_answered[0] && session.main_answered[1] {
+                let Some(replied_at) = session.replied_at else {
+                    continue;
+                };
+                if now.saturating_duration_since(replied_at) >= ANSWER_LINGER {
+                    finished.push(sid.clone());
+                }
+            }
+        }
+        for sid in finished {
+            g.remove(&sid);
+            out.push(PairEvent::Finished { sid });
+        }
+        out
+    }
+
+    /// 主循环下一次需要主动醒来（发首次 PEERS / 回收会话 / reap TTL）的最早时刻。
+    pub fn next_deadline(&self) -> Option<Instant> {
+        let g = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let mut next: Option<Instant> = None;
+        fn sooner(next: &mut Option<Instant>, d: Instant) {
+            *next = Some((*next).map_or(d, |cur| cur.min(d)));
+        }
+        for session in g.values() {
+            // TTL 到点也要醒一次，把过期会话 reap 掉。
+            sooner(&mut next, session.created + SESSION_TTL);
+            for slot in [session.visitor.as_ref(), session.provider.as_ref()]
+                .into_iter()
+                .flatten()
+            {
+                sooner(&mut next, slot.at + SESSION_TTL);
+            }
+            if let Some(paired_at) = session.paired_at {
+                match session.replied_at {
+                    None => sooner(&mut next, paired_at + PAIR_SETTLE),
+                    Some(t) if session.main_answered[0] && session.main_answered[1] => {
+                        sooner(&mut next, t + ANSWER_LINGER)
+                    }
+                    // 首地址还没成功应答：等下一次 HELLO 重试，无需定时唤醒。
+                    Some(_) => {}
+                }
+            }
+        }
+        next
     }
 
     /// 回收超时会话，避免一个永不过期的 sid 把内存慢慢吃满。
@@ -286,6 +484,15 @@ impl P2PHub {
 ///
 /// 但补它的成本极低（一次位运算），而口径统一的价值很高：
 ///   不能有一条路径"碰巧安全"却靠的是另一条路径的防线。
+///
+/// # 牵线回包为什么必须发往**全部**观测地址
+///
+/// 客户端只在自己的 main socket 上 `recv_from`，采样 socket 是只发不读的。
+/// 因此（1）对端每个已观测地址（main + 采样）都要收到完整列表，才能覆盖
+/// "main 丢包/乱序、先到的是采样 HELLO"；（2）首次回包前要留 `PAIR_SETTLE`
+/// 把同一轮的采样都攒齐，否则先到的一方拿到的永远只有触发配对的那一个地址；
+/// （3）回包后要留 `ANSWER_LINGER` 接住丢包重试，且只有双方首地址都成功发过
+/// 回包才 finish —— 不能在 main 的应答还在路上时把 `sid` 删掉。
 pub async fn run_rendezvous(
     sock: Arc<UdpSocket>,
     hub: Arc<P2PHub>,
@@ -300,12 +507,48 @@ pub async fn run_rendezvous(
     );
     let mut buf = [0u8; 2048];
     loop {
-        let (n, peer) = match sock.recv_from(&mut buf).await {
-            Ok(v) => v,
-            Err(e) => {
+        // 先处理到期动作：
+        //   * 首次到齐满 PAIR_SETTLE -> 向双方全部观测地址下发各自的完整对端列表；
+        //   * 双方首地址均已成功应答且 linger 结束 -> poll 内部已 finish。
+        for ev in hub.poll(Instant::now()) {
+            match ev {
+                PairEvent::Send {
+                    sid,
+                    visitor,
+                    provider,
+                    transport,
+                } => {
+                    let sent =
+                        send_pair_replies(&sock, &hub, &sid, &visitor, &provider, transport).await;
+                    debug!(
+                        %sid,
+                        visitor_addrs = ?visitor,
+                        provider_addrs = ?provider,
+                        ?transport,
+                        sent = ?sent,
+                        "采样窗口结束，已向双方全部观测地址下发对端完整地址列表"
+                    );
+                }
+                PairEvent::Finished { sid } => {
+                    debug!(%sid, "双方 main socket 均已应答，牵线会话清理完成");
+                }
+            }
+        }
+        let deadline = hub.next_deadline();
+        let recv = match deadline {
+            Some(d) => {
+                tokio::time::timeout_at(tokio::time::Instant::from_std(d), sock.recv_from(&mut buf))
+                    .await
+            }
+            None => Ok(sock.recv_from(&mut buf).await),
+        };
+        let (n, peer) = match recv {
+            Ok(Ok(v)) => v,
+            Ok(Err(e)) => {
                 warn!("牵线 UDP 读失败：{e}");
                 continue;
             }
+            Err(_) => continue, // 到点醒来：回到循环开头执行上面的 poll。
         };
         // ACL 判定放在**解析报文之前** —— 与其它路径同序（最便宜的闸先撞）。
         //   拒绝时静默丢弃：不给被拒的来源任何回包，也就不会泄露"这里有个牵线服务"。
@@ -323,7 +566,7 @@ pub async fn run_rendezvous(
             continue;
         };
         debug!(%peer, ?role, %sid, ?transport, "收到 HELLO");
-        let (peer_addrs, chosen) = match hub.register(&sid, role, peer, transport) {
+        match hub.register(&sid, role, peer, transport) {
             RegisterOutcome::NoSession => {
                 debug!(%peer, %sid, "未知或已过期的 sid，忽略");
                 continue;
@@ -339,24 +582,87 @@ pub async fn run_rendezvous(
                 warn!(%peer, %sid, ?role, "HELLO 来源 IP 与控制连接不符，拒绝登记");
                 continue;
             }
-            RegisterOutcome::Ready(addrs, chosen) => (addrs, chosen),
-        };
-        // 关键动作：把对方的地址分别发给两端，双方同时开打才能穿过 NAT。
-        // 用 PEERS（多个地址）而不是 PEER：对称 NAT 下 peer 要靠这一串端口
-        // 序列去预测真正通信时会落在哪个端口上。
-        if let Some(pkt) = p2p::encode_peers(role.peer(), &sid, chosen, &peer_addrs) {
-            let _ = sock.send_to(&pkt, peer).await;
-            hub.finish(&sid);
-        }
-        // 采样 socket 发来的 HELLO 只会让这一侧多一个样本，回包要打回主 socket。
-        // 这里逐个地址发一遍：主 socket 的地址排在最前（它是最先被记下的）。
-        for a in &peer_addrs {
-            if let Some(pkt) = p2p::encode_peers(role, &sid, chosen, &[peer]) {
-                let _ = sock.send_to(&pkt, a).await;
+            RegisterOutcome::Ready {
+                mine,
+                other,
+                transport: chosen,
+                reply_now,
+            } => {
+                debug!(%sid, this = %peer, ?role, ?chosen, "两端已到齐");
+                if reply_now {
+                    // 首次回包已发过：这是丢包重试 / 晚到的采样。按两份最新列表
+                    // 再向双方全部观测地址发一遍（含新加入的 main），并重新计
+                    // linger 窗口。
+                    let (visitor, provider) = match role {
+                        Role::Visitor => (mine, other),
+                        Role::Provider => (other, mine),
+                    };
+                    let sent =
+                        send_pair_replies(&sock, &hub, &sid, &visitor, &provider, chosen).await;
+                    debug!(
+                        %sid,
+                        visitor_addrs = ?visitor,
+                        provider_addrs = ?provider,
+                        sent = ?sent,
+                        "收到重试 HELLO，已向双方全部观测地址重发完整列表"
+                    );
+                } else {
+                    debug!(%sid, "采样窗口内继续收集地址，到点后统一下发完整列表");
+                }
             }
         }
-        debug!(%sid, this = %peer, other = ?peer_addrs, ?chosen, "已向双方下发对方地址");
     }
+}
+
+/// 把配对结果下发给双方**全部**已观测地址。
+///
+/// * visitor 的每个地址收到 provider 的完整地址列表；
+/// * provider 的每个地址收到 visitor 的完整地址列表。
+///
+/// 返回 `(visitor 首个观测地址是否发送成功, provider 首个观测地址是否发送成功)`。
+/// 首地址在正常顺序下就是客户端唯一读取回包的 main socket；发送失败时由调用方
+/// 保持会话、等待 HELLO 重试。
+async fn send_pair_replies(
+    sock: &UdpSocket,
+    hub: &P2PHub,
+    sid: &str,
+    visitor: &[SocketAddr],
+    provider: &[SocketAddr],
+    chosen: p2p::Transport,
+) -> (bool, bool) {
+    async fn send_to_all(
+        sock: &UdpSocket,
+        recipient: Role,
+        addrs: &[SocketAddr],
+        peer_addrs: &[SocketAddr],
+        sid: &str,
+        chosen: p2p::Transport,
+    ) -> bool {
+        let Some(pkt) = p2p::encode_peers(recipient.peer(), sid, chosen, peer_addrs) else {
+            warn!(%sid, ?recipient, "无法编码 PEERS 回包（对端地址列表为空或过长）");
+            return false;
+        };
+        let mut main_ok = false;
+        for (i, a) in addrs.iter().enumerate() {
+            match sock.send_to(&pkt, a).await {
+                Ok(_) => {
+                    if i == 0 {
+                        main_ok = true;
+                    }
+                }
+                Err(e) => {
+                    debug!(%sid, ?recipient, %a, "发送 PEERS 回包失败：{e}");
+                }
+            }
+        }
+        main_ok
+    }
+
+    let visitor_main_ok = send_to_all(sock, Role::Visitor, visitor, provider, sid, chosen).await;
+    let provider_main_ok = send_to_all(sock, Role::Provider, provider, visitor, sid, chosen).await;
+    hub.record_answer(sid, Role::Visitor, visitor_main_ok);
+    hub.record_answer(sid, Role::Provider, provider_main_ok);
+    (visitor_main_ok, provider_main_ok)
 }
 
 /// P2P 建立后用的传输协议名（写进 NatHoleResp.protocol，客户端据此选实现）。
@@ -573,29 +879,96 @@ mod tests {
         hub.create(&sid, "1.2.3.4".parse().unwrap(), "5.6.7.8".parse().unwrap());
         assert_eq!(hub.len(), 1);
 
-        let a: SocketAddr = "1.2.3.4:100".parse().unwrap();
-        let b: SocketAddr = "5.6.7.8:200".parse().unwrap();
-        // 只有一端到：拿不到对端地址
-        assert!(matches!(
-            hub.register(&sid, Role::Visitor, a, p2p::Transport::Quic),
-            RegisterOutcome::Waiting
-        ));
-        // 另一端到：双方互推
-        let (addrs, chosen) = match hub.register(&sid, Role::Provider, b, p2p::Transport::Quic) {
-            RegisterOutcome::Ready(addrs, chosen) => (addrs, chosen),
+        let v: Vec<SocketAddr> = ["1.2.3.4:100", "1.2.3.4:101", "1.2.3.4:102"]
+            .iter()
+            .map(|s| s.parse().unwrap())
+            .collect();
+        let p: Vec<SocketAddr> = ["5.6.7.8:200", "5.6.7.8:201"]
+            .iter()
+            .map(|s| s.parse().unwrap())
+            .collect();
+        // 只有一端到：全部采样只记下，不返回 Ready。
+        for a in &v {
+            assert!(matches!(
+                hub.register(&sid, Role::Visitor, *a, p2p::Transport::Quic),
+                RegisterOutcome::Waiting
+            ));
+        }
+        // 另一端第一份 HELLO 到：立即返回双方**完整**列表，但先不回包（等采样窗口）。
+        match hub.register(&sid, Role::Provider, p[0], p2p::Transport::Quic) {
+            RegisterOutcome::Ready {
+                mine,
+                other,
+                transport,
+                reply_now,
+            } => {
+                assert_eq!(mine, vec![p[0]], "触发角色自己的列表也要返回");
+                assert_eq!(other, v, "对端（先到的一方）应拿到全部 3 个观测地址");
+                assert_eq!(transport, p2p::Transport::Quic);
+                assert!(!reply_now, "首次到齐必须先攒够 PAIR_SETTLE 再回包");
+            }
             _ => panic!("两端到齐必须返回 Ready"),
-        };
-        assert_eq!(addrs, vec![a]);
-        assert_eq!(chosen, p2p::Transport::Quic);
-        hub.finish(&sid);
+        }
+        // 采样窗口内后到的 probe：仍不立刻回包，但列表要更新。
+        match hub.register(&sid, Role::Provider, p[1], p2p::Transport::Quic) {
+            RegisterOutcome::Ready {
+                mine,
+                other,
+                reply_now,
+                ..
+            } => {
+                assert_eq!(mine, p);
+                assert_eq!(other, v);
+                assert!(!reply_now, "采样窗口内不回包");
+            }
+            _ => panic!("采样窗口内仍应返回 Ready"),
+        }
+        // 窗口未满：没有到期动作。
+        assert!(hub.poll(Instant::now()).is_empty());
+        // 窗口结束：一次 Send 必须携带双方完整列表。
+        let settle = Instant::now() + PAIR_SETTLE + Duration::from_millis(1);
+        match hub.poll(settle).as_slice() {
+            [PairEvent::Send {
+                sid: s,
+                visitor,
+                provider,
+                transport,
+            }] => {
+                assert_eq!(s, &sid);
+                assert_eq!(visitor, &v);
+                assert_eq!(provider, &p);
+                assert_eq!(*transport, p2p::Transport::Quic);
+            }
+            other => panic!("采样窗口结束应产出一次 Send，实际 {other:?}"),
+        }
+        // 只应答了 visitor 一侧的 main：还不能 finish。
+        hub.record_answer(&sid, Role::Visitor, true);
+        let linger = settle + ANSWER_LINGER + Duration::from_millis(1);
+        assert!(
+            hub.poll(linger).is_empty(),
+            "provider 的 main 尚未应答时不能回收会话"
+        );
+        assert_eq!(hub.len(), 1);
+        // 两侧 main 都成功应答且 linger 结束：才回收。
+        hub.record_answer(&sid, Role::Provider, true);
+        match hub.poll(linger).as_slice() {
+            [PairEvent::Finished { sid: s }] => assert_eq!(s, &sid),
+            other => panic!("两侧 main 都已应答后应产出 Finished，实际 {other:?}"),
+        }
         assert_eq!(hub.len(), 0, "会话结束必须清理，避免 sid 复用串会话");
+
+        // 主动 finish 仍应能立即清理（对外保留的旧入口）。
+        hub.create(&sid, "1.2.3.4".parse().unwrap(), "5.6.7.8".parse().unwrap());
+        assert_eq!(hub.len(), 1);
+        hub.finish(&sid);
+        assert_eq!(hub.len(), 0);
 
         // 未 create 过的 sid 直接 register 应当安全返回 NoSession
         assert!(matches!(
             hub.register(
                 &format!("{:032x}", 9u64),
                 Role::Visitor,
-                a,
+                v[0],
                 p2p::Transport::Quic
             ),
             RegisterOutcome::NoSession
@@ -634,7 +1007,10 @@ mod tests {
             RegisterOutcome::Waiting
         ));
         match hub.register(&sid, Role::Provider, p, p2p::Transport::Quic) {
-            RegisterOutcome::Ready(addrs, _) => assert_eq!(addrs, vec![v]),
+            RegisterOutcome::Ready { mine, other, .. } => {
+                assert_eq!(mine, vec![p]);
+                assert_eq!(other, vec![v]);
+            }
             _ => panic!("合法 provider 应当能配对"),
         }
     }
@@ -658,7 +1034,7 @@ mod tests {
         ));
         assert!(matches!(
             hub.register(&sid, Role::Provider, p, p2p::Transport::Quic),
-            RegisterOutcome::Ready(..)
+            RegisterOutcome::Ready { .. }
         ));
     }
 
@@ -955,6 +1331,221 @@ mod tests {
             }
             other => panic!("期待 NatHoleResp，实际：{other:?}"),
         }
+    }
+
+    /// 读一个牵线回包（PEERS），超时直接失败。
+    async fn recv_peers(sock: &tokio::net::UdpSocket) -> Packet {
+        let mut buf = [0u8; 2048];
+        let (n, _from) = tokio::time::timeout(Duration::from_secs(2), sock.recv_from(&mut buf))
+            .await
+            .expect("等待 PEERS 回包超时")
+            .expect("读取 PEERS 回包失败");
+        p2p::decode(&buf[..n]).expect("牵线回包必须是可解码报文")
+    }
+
+    fn sorted(mut addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
+        addrs.sort_unstable();
+        addrs
+    }
+
+    async fn wait_hub_empty(hub: &P2PHub, limit: Duration) {
+        let deadline = Instant::now() + limit;
+        while Instant::now() < deadline {
+            if hub.len() == 0 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("牵线会话在 {limit:?} 内没有结束（剩余 {} 条）", hub.len());
+    }
+
+    /// 回归（Round 5）：
+    ///
+    /// 两端各用 main + 2 个只发不读的采样 socket 各发 3 份 HELLO；后到的一方故意
+    /// 让 **probe 先到**（main 丢包/乱序）。修复前：Ready 在 probe 上触发就立刻
+    /// `finish`，PEERS 只打回这个 probe，main 永远收不到；先到的一方也只拿到
+    /// 触发配对的 1 个地址。
+    ///
+    /// 现在必须：双方每个已观测地址（含两个 main）都收到回包，且回包里是对端
+    /// **完整**的 3 个观测地址；回包后 linger 期内会话保留，之后自动回收。
+    #[tokio::test]
+    async fn rendezvous_returns_full_sample_lists_to_both_roles() {
+        let server = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let server_addr = server.local_addr().unwrap();
+        let hub = P2PHub::new();
+        let task = tokio::spawn(run_rendezvous(
+            server,
+            hub.clone(),
+            Arc::new(crate::guard::SecurityContext::default()),
+        ));
+
+        let sid = format!("{:032x}", 0x5a5a_u64);
+        hub.create(
+            &sid,
+            "127.0.0.1".parse().unwrap(),
+            "127.0.0.1".parse().unwrap(),
+        );
+        let hello_v = p2p::encode_hello(Role::Visitor, &sid, p2p::Transport::Quic).unwrap();
+        let hello_p = p2p::encode_hello(Role::Provider, &sid, p2p::Transport::Quic).unwrap();
+
+        // 下标 0 是客户端唯一 recv 的 main socket，1/2 是采样 socket。
+        let mut visitor = Vec::new();
+        let mut provider = Vec::new();
+        for _ in 0..3 {
+            visitor.push(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+            provider.push(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        }
+        let visitor_addrs: Vec<SocketAddr> =
+            visitor.iter().map(|s| s.local_addr().unwrap()).collect();
+        let provider_addrs: Vec<SocketAddr> =
+            provider.iter().map(|s| s.local_addr().unwrap()).collect();
+
+        // 先到的一方（visitor）：3 个采样都发出，服务端应当只记下、不配对。
+        for s in &visitor {
+            s.send_to(&hello_v, server_addr).await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        // 后到的一方（provider）：probe 先到，随后 main 和另一个 probe 才到。
+        provider[1].send_to(&hello_p, server_addr).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        provider[0].send_to(&hello_p, server_addr).await.unwrap();
+        provider[2].send_to(&hello_p, server_addr).await.unwrap();
+
+        // 双方每个已观测地址（main + 2 probe）都必须收到对端完整的 3 个地址。
+        for s in &visitor {
+            match recv_peers(s).await {
+                Packet::Peers {
+                    role,
+                    sid: got_sid,
+                    transport,
+                    addrs,
+                } => {
+                    assert_eq!(role, Role::Provider, "visitor 应收到 provider 的地址列表");
+                    assert_eq!(got_sid, sid);
+                    assert_eq!(transport, p2p::Transport::Quic);
+                    assert_eq!(
+                        sorted(addrs),
+                        sorted(provider_addrs.clone()),
+                        "visitor 必须拿到 provider 全部 3 个采样地址"
+                    );
+                }
+                other => panic!("visitor 应当收到 PEERS，实际：{other:?}"),
+            }
+        }
+        for s in &provider {
+            match recv_peers(s).await {
+                Packet::Peers {
+                    role,
+                    sid: got_sid,
+                    transport,
+                    addrs,
+                } => {
+                    assert_eq!(role, Role::Visitor, "provider 应收到 visitor 的地址列表");
+                    assert_eq!(got_sid, sid);
+                    assert_eq!(transport, p2p::Transport::Quic);
+                    assert_eq!(
+                        sorted(addrs),
+                        sorted(visitor_addrs.clone()),
+                        "provider 必须拿到 visitor 全部 3 个采样地址"
+                    );
+                }
+                other => panic!("provider 应当收到 PEERS，实际：{other:?}"),
+            }
+        }
+        assert_eq!(
+            hub.len(),
+            1,
+            "回包后 linger 期内会话仍需保留以接住重试 HELLO"
+        );
+        wait_hub_empty(&hub, Duration::from_secs(2)).await;
+        task.abort();
+    }
+
+    /// 回归（Round 5 的“main 回包仍 pending”分支）：
+    ///
+    /// 后到的一方只有 probe 在采样窗口内到达，首次回包时还不知道它的 main。
+    /// 修复前会立刻 `finish`；现在必须保留会话，等 main 的 HELLO 重试到达后
+    /// 把完整列表发给 main（并重发给先到一方更新后的列表），双方 main 都应答
+    /// 后才真正清理。
+    #[tokio::test]
+    async fn rendezvous_waits_for_late_main_before_finishing() {
+        let server = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let server_addr = server.local_addr().unwrap();
+        let hub = P2PHub::new();
+        let task = tokio::spawn(run_rendezvous(
+            server,
+            hub.clone(),
+            Arc::new(crate::guard::SecurityContext::default()),
+        ));
+
+        let sid = format!("{:032x}", 0x6b6b_u64);
+        hub.create(
+            &sid,
+            "127.0.0.1".parse().unwrap(),
+            "127.0.0.1".parse().unwrap(),
+        );
+        let hello_v = p2p::encode_hello(Role::Visitor, &sid, p2p::Transport::Quic).unwrap();
+        let hello_p = p2p::encode_hello(Role::Provider, &sid, p2p::Transport::Quic).unwrap();
+
+        let v_main = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let v_probe1 = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let v_probe2 = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let visitor_addrs: Vec<SocketAddr> = [&v_main, &v_probe1, &v_probe2]
+            .iter()
+            .map(|s| s.local_addr().unwrap())
+            .collect();
+        // provider 的 probe 先到；main 在采样窗口结束之后才重试。
+        let p_probe = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let p_main = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let p_probe_addr = p_probe.local_addr().unwrap();
+        let p_main_addr = p_main.local_addr().unwrap();
+
+        for s in [&v_main, &v_probe1, &v_probe2] {
+            s.send_to(&hello_v, server_addr).await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        p_probe.send_to(&hello_p, server_addr).await.unwrap();
+
+        // 首次回包只能带当前已观测到的 provider 地址（只有 probe）——但先到一方
+        // 至少能收到；而且会话不能因此被清理。
+        match recv_peers(&v_main).await {
+            Packet::Peers { role, addrs, .. } => {
+                assert_eq!(role, Role::Provider);
+                assert_eq!(addrs, vec![p_probe_addr]);
+            }
+            other => panic!("visitor main 应当收到 PEERS，实际：{other:?}"),
+        }
+        assert_eq!(hub.len(), 1, "provider main 尚未应答，会话不能结束");
+
+        // provider main 的 HELLO 重试晚到：必须仍被受理并收到完整列表。
+        p_main.send_to(&hello_p, server_addr).await.unwrap();
+        match recv_peers(&p_main).await {
+            Packet::Peers { role, addrs, .. } => {
+                assert_eq!(role, Role::Visitor);
+                assert_eq!(
+                    sorted(addrs),
+                    sorted(visitor_addrs.clone()),
+                    "provider main 必须收到 visitor 全部采样地址"
+                );
+            }
+            other => panic!("provider main 应当收到 PEERS，实际：{other:?}"),
+        }
+        // 先到一方也会收到重发的最新列表（含 provider main）。
+        match recv_peers(&v_main).await {
+            Packet::Peers { role, addrs, .. } => {
+                assert_eq!(role, Role::Provider);
+                assert_eq!(
+                    sorted(addrs),
+                    sorted(vec![p_probe_addr, p_main_addr]),
+                    "晚到的 main 应被补进回给 visitor 的列表"
+                );
+            }
+            other => panic!("visitor main 应当收到更新后的 PEERS，实际：{other:?}"),
+        }
+        assert_eq!(hub.len(), 1, "双方 main 都已应答，但 linger 期内仍应保留");
+        wait_hub_empty(&hub, Duration::from_secs(2)).await;
+        task.abort();
     }
 
     /// 从控制通道里取一条下行消息；不是 Send 就炸。
