@@ -93,6 +93,13 @@ pub mod frp_legacy;
 pub mod http1;
 pub mod http_relay;
 pub mod httpc;
+/// 可选的 Linux io_uring 原始 TCP 中继后端（feature `io-uring`；默认关闭）。
+///
+/// 未开 feature 时只有开关解析/计数等纯逻辑，不引入任何 Linux 专属依赖；
+/// 打开 feature 并在运行期设置 `NFRP_IO_URING=1|auto|require` 后，
+/// [`util::relay_between`] 会对两端都是裸 TCP 的连接尝试 io_uring 快路径，
+/// 安装失败自动回退 epoll。详见模块文档。
+pub mod io_uring_relay;
 pub mod logfile;
 pub mod metrics_http;
 pub mod nathole;

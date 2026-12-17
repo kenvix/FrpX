@@ -1,0 +1,1293 @@
+//! Linux `io_uring` 原始 TCP 中继后端（可选，默认关闭）。
+//!
+//! # 它解决什么问题
+//!
+//! 默认数据面走 Tokio epoll + `copy_bidirectional_with_sizes`：每个方向一个
+//! 128 KiB 用户态缓冲，每次 `read`/`write` 都是一次系统调用 + 一次用户态拷贝。
+//! 本模块为 **两端都是裸 `TcpStream`** 的连接提供一条 Linux `io_uring` 快路径：
+//!
+//! * 使用 `io-uring` crate（非 Tokio 的 `io-uring` feature —— 那个只覆盖文件系统）
+//!   直接操作内核 ring；
+//! * 每个方向预注册固定缓冲（`io_uring_register(2)`），用
+//!   `IORING_OP_READ_FIXED` / `IORING_OP_WRITE_FIXED` 完成读写（是 READ/WRITE
+//!   的固定缓冲版本；`fixed_buffers = false` 时退回普通 `IORING_OP_READ` /
+//!   `IORING_OP_WRITE`，便于对照）；
+//! * 每方向可配置 1 或 2 个固定缓冲槽位（默认 2 个）：严格保持顺序的前提下，
+//!   同时只允许 1 个在途读 + 1 个在途写，第 2 个槽位让「读下一块」与「写上一块」
+//!   重叠；
+//! * 通过 `IORING_REGISTER_EVENTFD` 注册 eventfd，再用 Tokio 的
+//!   [`tokio::io::unix::AsyncFd`] 等待完成，任务在等待期间不阻塞运行时线程；
+//! * 保留半关闭语义：一侧读到 EOF 后只 `shutdown(SHUT_WR)` 对端写端，另一个
+//!   方向继续，直到两个方向都结束才返回。
+//!
+//! # 开关
+//!
+//! 1. 编译期：`nfrp-common` 的 Cargo feature `io-uring`（Linux 专属依赖，默认关）。
+//!    `cargo build --features nfrp-common/io-uring`。未开 feature 时本模块只有
+//!    开关解析/计数等纯逻辑，默认路径完全不变。
+//! 2. 运行期：环境变量 `NFRP_IO_URING`：
+//!    * 未设置 / `0` / `off` / `false` / `epoll`：始终走原 epoll 路径；
+//!    * `1` / `on` / `true` / `auto`：两端是裸 `TcpStream` 时尝试 io_uring，
+//!      **安装阶段**失败（内核不支持、seccomp 拒绝、eventfd/注册失败）自动回退
+//!      到 epoll（`auto` 语义）；
+//!    * `require` / `strict` / `force`：两端是裸 `TcpStream` 时若 io_uring
+//!      不可用则返回错误，不再静默回退（用于验证/压测）；非裸流仍走 epoll。
+//!
+//! 需要回退的原因很明确：io_uring 依赖内核 ≥ 5.1（本模块还用 eventfd 通知，
+//! 实际需要 `IORING_REGISTER_EVENTFD`，约 ≥ 5.2），而容器/seccomp 常把
+//! `io_uring_setup` 禁用（EPERM/ENOSYS）。WSL1 的 4.4 内核就是典型的不支持环境。
+//!
+//! # 为什么只在 `relay_between` 内部自动探测
+//!
+//! `relay_between` 的参数是泛型 `AsyncRead + AsyncWrite`，生产调用点大多已经
+//! 把流擦成 `BoxStream`。本模块用 `Any` 递归拆开
+//! `BoxStream -> PrefixedStream -> ... -> TcpStream`（只认这几层，且
+//! `PrefixedStream` 的前缀必须已经消费完），拿到原始 fd 后才使用 io_uring。
+//! 任何包装层（TLS、yamux、`ProxyStream`、`ThrottledStream`…）都会让探测失败并
+//! 回到 epoll —— 这是正确的：TLS/yamux 本来就需要用户态字节，内核零拷贝帮不上忙。
+//!
+//! # 安全性 / 局限
+//!
+//! * 裸 fd 访问、`register_buffers`、eventfd 读都集中在本模块内部，调用方只接触
+//!   安全的 async 函数；`relay_between` 只在拿到 fd 的整个期间持有调用方的
+//!   `&mut` 引用（流对象还活着），不会在 fd 关闭后使用它。
+//! * `unsafe` 的安全前提见各处的 `SAFETY` 注释；缓冲区在 `Relay` 中声明在
+//!   ring **之后**（结构体字段按声明顺序 drop ⇒ ring 先关闭，缓冲区后释放）。
+//! * 本后端实现的是固定缓冲 READ/WRITE，不是 `IORING_OP_SPLICE`；它仍然经过
+//!   用户态缓冲区（一次内核拷贝 + 一次用户态缓冲读写），收益来自批量提交/完成、
+//!   减少 `read`/`write`/`epoll_wait` 系统调用与固定缓冲免重复 pin。是否更快取决于
+//!   内核与负载；WSL2 回环测得的数字见 `tmp/rounds/round-12/round12-iouring.md`。
+//! * 只对**两端都是裸 TCP**且前缀已消费的连接生效；默认的 TLS+yamux 模式仍是
+//!   epoll。`NFRP_IO_URING` 未设置时行为与改动前完全一致。
+
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// 编译期开关是否打开了 Linux io_uring 后端。
+///
+/// 返回 `true` 仅表示**编进了**后端，不表示当前内核支持；运行期是否使用还要看
+/// [`IoUringMode::from_env`] 以及 `io_uring_setup` 能否成功。
+pub const fn io_uring_compiled() -> bool {
+    cfg!(all(target_os = "linux", feature = "io-uring"))
+}
+
+/// `NFRP_IO_URING` 的运行期语义。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IoUringMode {
+    /// 不尝试 io_uring，完全走原 epoll 路径（未设置环境变量时的默认值）。
+    Off,
+    /// 能用的裸 TCP 连接尝试 io_uring；安装失败自动回退 epoll。
+    Auto,
+    /// 能用的裸 TCP 连接必须用 io_uring；安装失败直接返回错误。
+    Require,
+}
+
+impl IoUringMode {
+    /// 解析 `NFRP_IO_URING` 的取值（大小写不敏感，忽略首尾空白）。
+    ///
+    /// 未知值一律按 [`IoUringMode::Off`] 处理：拼错开关时宁可保留原路径，
+    /// 也不要悄悄改变生产数据面行为。
+    pub fn parse(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "1" | "on" | "true" | "yes" | "auto" => Self::Auto,
+            "require" | "required" | "strict" | "force" => Self::Require,
+            _ => Self::Off,
+        }
+    }
+
+    /// 读取当前进程的 `NFRP_IO_URING`；未设置/非法值均为 [`IoUringMode::Off`]。
+    ///
+    /// 每次调用都读环境变量（不缓存）：单个连接一次 `getenv` 的开销可以忽略，
+    /// 同时方便测试/压测脚本在同一进程里切换。
+    pub fn from_env() -> Self {
+        match std::env::var("NFRP_IO_URING") {
+            Ok(value) => Self::parse(&value),
+            Err(_) => Self::Off,
+        }
+    }
+
+    /// 是否允许尝试 io_uring（`Off` 之外都为 `true`）。
+    pub const fn is_enabled(self) -> bool {
+        match self {
+            Self::Off => false,
+            Self::Auto | Self::Require => true,
+        }
+    }
+}
+
+/// 一条 io_uring 中继的统计（用于测试、压测与排障，不影响数据面）。
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct IoUringStats {
+    /// 提交的读操作次数（含重试；正常每批数据一次）。
+    pub read_ops: u64,
+    /// 提交的写操作次数（含部分写后的续写）。
+    pub write_ops: u64,
+    /// 读到并转发成功的字节数（两个方向合计）。
+    pub read_bytes: u64,
+    /// 写出成功的字节数（两个方向合计）。
+    pub write_bytes: u64,
+    /// 调用 `io_uring_enter` 提交的次数。
+    pub submits: u64,
+    /// 收割的 CQE 个数。
+    pub cqes: u64,
+    /// 等待 ring 就绪（eventfd / AsyncFd）的次数。
+    pub wait_ready: u64,
+}
+
+/// 单条 io_uring 中继的缓冲/队列配置。
+///
+/// 默认值：每方向 2 个槽位、每槽位 128 KiB（= [`crate::util::RELAY_BUF`]）、
+/// 注册固定缓冲。即每条活跃连接占用 2 × 2 × 128 KiB = 512 KiB（epoll 路径为
+/// 256 KiB）；内存敏感场景可设 `slots_per_direction = 1` 回到 256 KiB。
+///
+/// **为什么每方向最多 2 个槽位**：为了严格保持 TCP 字节顺序，每个方向同时
+/// 只允许 1 个在途读 + 1 个在途写 —— 第 2 个槽位用于「读下一块」与「写上一块」
+/// 重叠（1 个槽位则读写串行）。多个并发读/写在同一 socket 上的完成顺序不由
+/// io_uring 保证；如果不做额外重排，乱序写会破坏数据。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IoUringConfig {
+    /// 每个方向的槽位数（1 或 2）。1 = 读写完全串行；2 = 读下一块与写上一块重叠。
+    pub slots_per_direction: usize,
+    /// 每个槽位的缓冲大小（字节，默认 128 KiB）。
+    pub buffer_size: usize,
+    /// `true`：注册固定缓冲并使用 `READ_FIXED`/`WRITE_FIXED`（默认）；
+    /// `false`：使用普通 `READ`/`WRITE`（不注册缓冲），便于对照。
+    pub fixed_buffers: bool,
+}
+
+impl Default for IoUringConfig {
+    fn default() -> Self {
+        Self {
+            slots_per_direction: 2,
+            buffer_size: crate::util::RELAY_BUF,
+            fixed_buffers: true,
+        }
+    }
+}
+
+/// 成功的 io_uring 中继次数（进程内累计；只在 Linux + feature 下增长）。
+static ACTIVE_IO_URING_RELAYS: AtomicU64 = AtomicU64::new(0);
+
+/// 本进程已经成功建立过多少条 io_uring 中继（用于开关测试与 e2e 验证）。
+pub fn io_uring_relay_count() -> u64 {
+    ACTIVE_IO_URING_RELAYS.load(Ordering::Relaxed)
+}
+
+#[cfg(all(target_os = "linux", feature = "io-uring"))]
+mod imp {
+    use super::{IoUringConfig, IoUringStats, ACTIVE_IO_URING_RELAYS};
+    use crate::frp::stream::{BoxStream, PrefixedStream};
+    use io_uring::{opcode, types, IoUring};
+    use std::any::Any;
+    use std::io;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+    use std::pin::Pin;
+    use std::sync::atomic::Ordering;
+    use tokio::io::unix::AsyncFd;
+    use tokio::io::Interest;
+    use tokio::net::TcpStream;
+
+    /// ring 的 SQ/CQ 深度。最多 4 个槽位 ⇒ 最多 4 个在途 op，64 足够。
+    const RING_ENTRIES: u32 = 64;
+    /// 配置允许的每方向最大槽位数。
+    const MAX_SLOTS_PER_DIR: usize = 2;
+    /// 单次收割的 CQE 上限（在途 op 最多 2 × MAX_SLOTS_PER_DIR = 4）。
+    const MAX_CQ_BATCH: usize = 32;
+    /// `user_data` 里的写操作标记位；低 32 位放槽位下标。
+    const WRITE_TAG: u64 = 1 << 32;
+
+    /// io_uring 中继失败：区分「安装阶段失败」与「已开始搬运后的运行错误」。
+    ///
+    /// 只有 [`UringRelayError::Setup`] 可以安全回退 epoll —— 这时还没有从 socket
+    /// 读走任何字节；运行期失败若回退会丢/重数据，必须原样返回错误。
+    #[derive(Debug)]
+    pub(crate) enum UringRelayError {
+        Setup(io::Error),
+        Runtime(io::Error),
+    }
+
+    impl UringRelayError {
+        pub(crate) fn into_io(self) -> io::Error {
+            match self {
+                Self::Setup(e) | Self::Runtime(e) => e,
+            }
+        }
+    }
+
+    impl std::fmt::Display for UringRelayError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            match self {
+                Self::Setup(e) => write!(f, "io_uring setup failed: {e}"),
+                Self::Runtime(e) => write!(f, "io_uring relay failed: {e}"),
+            }
+        }
+    }
+
+    impl std::error::Error for UringRelayError {}
+
+    /// 把裸 `BoxStream` 的内层 trait object 借成 `&mut dyn IoStream`。
+    ///
+    /// `BoxStream = Pin<Box<dyn IoStream>>`，而 `dyn IoStream` 没有 `Unpin` 约束，
+    /// 因此用 `Pin::into_inner_unchecked` 拿可变引用。我们只调用 `as_any_mut`
+    /// 读类型/fd，从不移动或替换被 pin 的对象，所以不会破坏 pin 约定。
+    fn box_stream_inner_mut(stream: &mut BoxStream) -> &mut dyn crate::frp::stream::IoStream {
+        // SAFETY: 不移动 `dyn IoStream`，仅通过可变引用做类型探测。
+        unsafe { Pin::into_inner_unchecked(stream.as_mut()) }
+    }
+
+    /// 从类型擦除的引用里尽力找出裸 `TcpStream` 的 fd。
+    ///
+    /// 只拆已知的透明层：
+    /// * `TcpStream`；
+    /// * `BoxStream`（可嵌套：服务端会把 `into_stream()` 的 `BoxStream` 再 `Box::pin` 一次）；
+    /// * 前缀已经消费完的 `PrefixedStream<...>`（服务端明文探测会套 1~2 层）。
+    ///
+    /// 任何其它类型（TLS、yamux、ProxyStream、ThrottledStream…）返回 `None`，
+    /// 调用方回退 epoll。前缀还没消费完的 `PrefixedStream` 也返回 `None` ——
+    /// 此时前缀字节还在用户态缓冲里，直接裸 fd 会丢掉它们。
+    fn tcp_fd_from_any(any: &mut dyn Any) -> Option<RawFd> {
+        if let Some(stream) = any.downcast_mut::<TcpStream>() {
+            return Some(stream.as_raw_fd());
+        }
+        if let Some(stream) = any.downcast_mut::<BoxStream>() {
+            return tcp_fd_from_any(box_stream_inner_mut(stream).as_any_mut());
+        }
+        if let Some(stream) = any.downcast_mut::<PrefixedStream<BoxStream>>() {
+            if !stream.prefix_exhausted() {
+                return None;
+            }
+            return tcp_fd_from_any(box_stream_inner_mut(stream.inner_mut()).as_any_mut());
+        }
+        if let Some(stream) = any.downcast_mut::<PrefixedStream<TcpStream>>() {
+            if !stream.prefix_exhausted() {
+                return None;
+            }
+            return Some(stream.inner_mut().as_raw_fd());
+        }
+        if let Some(stream) = any.downcast_mut::<PrefixedStream<PrefixedStream<BoxStream>>>() {
+            if !stream.prefix_exhausted() {
+                return None;
+            }
+            let inner = stream.inner_mut();
+            if !inner.prefix_exhausted() {
+                return None;
+            }
+            return tcp_fd_from_any(box_stream_inner_mut(inner.inner_mut()).as_any_mut());
+        }
+        if let Some(stream) = any.downcast_mut::<PrefixedStream<PrefixedStream<TcpStream>>>() {
+            if !stream.prefix_exhausted() {
+                return None;
+            }
+            let inner = stream.inner_mut();
+            if !inner.prefix_exhausted() {
+                return None;
+            }
+            return Some(inner.inner_mut().as_raw_fd());
+        }
+        None
+    }
+
+    /// 若 `a`、`b` 都是（可透明拆开的）裸 `TcpStream`，返回两个 fd。
+    ///
+    /// 只在 `a`、`b` 都满足时才返回 `Some`：单边是裸 TCP、另一边是 TLS/yamux
+    /// 时无法只对一边用 io_uring（还要保留另一边用户态读写的协议语义）。
+    pub(crate) fn raw_tcp_pair<A: 'static, B: 'static>(
+        a: &mut A,
+        b: &mut B,
+    ) -> Option<(RawFd, RawFd)> {
+        Some((tcp_fd_from_any(a)?, tcp_fd_from_any(b)?))
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum SlotState {
+        Reading,
+        /// 已读到数据，等本方向的在途写完成后才能写（保证字节顺序）。
+        Ready {
+            len: usize,
+        },
+        Writing {
+            len: usize,
+            sent: usize,
+        },
+        Free,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct Slot {
+        dir: usize,
+        state: SlotState,
+    }
+
+    /// 一条 io_uring 中继的全部状态。
+    ///
+    /// **字段顺序即 drop 顺序**：`event` → `ring` → `buffers`。ring 先关闭（内核
+    /// 释放固定缓冲引用），缓冲区后释放，避免在途 op 访问已释放内存。
+    struct Relay<'a> {
+        /// eventfd 的 AsyncFd。必须最先 drop：先摘掉 epoll 注册并关 fd；
+        /// ring 仍持有 eventfd 的文件引用，内核会安全释放。
+        event: AsyncFd<OwnedFd>,
+        ring: IoUring,
+        buffers: Vec<Box<[u8]>>,
+        fds: [RawFd; 2],
+        slots: Vec<Slot>,
+        read_inflight: [usize; 2],
+        write_inflight: [usize; 2],
+        read_eof: [bool; 2],
+        shutdown_sent: [bool; 2],
+        bytes: [u64; 2],
+        queued: usize,
+        config: IoUringConfig,
+        stats: &'a mut IoUringStats,
+    }
+
+    impl<'a> Relay<'a> {
+        fn new(
+            a_fd: RawFd,
+            b_fd: RawFd,
+            config: IoUringConfig,
+            stats: &'a mut IoUringStats,
+        ) -> Result<Self, UringRelayError> {
+            if config.slots_per_direction == 0 {
+                return Err(UringRelayError::Setup(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "io_uring slots_per_direction must be >= 1",
+                )));
+            }
+            if config.slots_per_direction > MAX_SLOTS_PER_DIR {
+                return Err(UringRelayError::Setup(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("io_uring slots_per_direction must be <= {MAX_SLOTS_PER_DIR}"),
+                )));
+            }
+            if !(1024..=4 * 1024 * 1024).contains(&config.buffer_size) {
+                return Err(UringRelayError::Setup(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "io_uring buffer_size must be in 1024..=4194304",
+                )));
+            }
+
+            let slot_count = config.slots_per_direction * 2;
+            // 缓冲区必须先于 ring 声明/构造：Relay 字段里 ring 在 buffers 之前，
+            // 保证 ring 先 drop。内层 Box<[u8]> 的堆地址在 move 后不变。
+            let buffers: Vec<Box<[u8]>> = (0..slot_count)
+                .map(|_| vec![0u8; config.buffer_size].into_boxed_slice())
+                .collect();
+
+            let ring = IoUring::new(RING_ENTRIES).map_err(UringRelayError::Setup)?;
+
+            if config.fixed_buffers {
+                let iovecs: Vec<libc::iovec> = buffers
+                    .iter()
+                    .map(|buf| libc::iovec {
+                        iov_base: buf.as_ptr().cast_mut().cast(),
+                        iov_len: buf.len(),
+                    })
+                    .collect();
+                // SAFETY: `buffers` 移入 Relay 且字段顺序保证 ring 先于 buffers
+                // drop；内核在 ring 存活期间持有这些固定缓冲的 pin，直到 ring
+                // 关闭/注销。iovec 数组本身只在本调用期间被内核读取拷贝。
+                unsafe {
+                    ring.submitter()
+                        .register_buffers(&iovecs)
+                        .map_err(UringRelayError::Setup)?;
+                }
+            }
+
+            // eventfd：内核每完成一批 CQE 就往这里写计数，AsyncFd 在 epoll 上等它。
+            // 这样不依赖 io_uring ring fd 本身是否可 poll（5.13 之前不可 poll）。
+            // SAFETY: eventfd 参数合法；返回的新 fd 立刻转成 OwnedFd 管理生命周期。
+            let event_raw = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+            if event_raw < 0 {
+                return Err(UringRelayError::Setup(io::Error::last_os_error()));
+            }
+            // SAFETY: event_raw 是刚创建、尚未被他人持有的合法 fd。
+            let event_owned = unsafe { OwnedFd::from_raw_fd(event_raw) };
+            ring.submitter()
+                .register_eventfd(event_owned.as_raw_fd())
+                .map_err(UringRelayError::Setup)?;
+            // SAFETY: event_owned 是有效 fd 且整个 AsyncFd 生命周期内保持打开
+            //（event 字段在 Relay 中最先 drop，之后 ring 才关）。
+            let event = unsafe { AsyncFd::register_with_interest(event_owned, Interest::READABLE) }
+                .map_err(|e| UringRelayError::Setup(e.into()))?;
+
+            let slots = (0..slot_count)
+                .map(|idx| Slot {
+                    dir: idx / config.slots_per_direction,
+                    state: SlotState::Free,
+                })
+                .collect();
+
+            // 计数器：到这一步说明 io_uring 已真正安装完成，接下来会发 op。
+            ACTIVE_IO_URING_RELAYS.fetch_add(1, Ordering::Relaxed);
+
+            Ok(Self {
+                event,
+                ring,
+                buffers,
+                fds: [a_fd, b_fd],
+                slots,
+                read_inflight: [0; 2],
+                write_inflight: [0; 2],
+                read_eof: [false; 2],
+                shutdown_sent: [false; 2],
+                bytes: [0; 2],
+                queued: 0,
+                config,
+                stats,
+            })
+        }
+
+        fn slot_count(&self) -> usize {
+            self.slots.len()
+        }
+
+        /// 给 `idx` 号槽位提交一次读（源端由 `slot.dir` 决定）。
+        fn push_read(&mut self, idx: usize) -> io::Result<()> {
+            let dir = self.slots[idx].dir;
+            let fd = self.fds[dir];
+            let buf = &self.buffers[idx];
+            let len = buf.len() as u32;
+            let entry = if self.config.fixed_buffers {
+                opcode::ReadFixed::new(types::Fd(fd), buf.as_ptr().cast_mut(), len, idx as u16)
+                    .build()
+                    .user_data(idx as u64)
+            } else {
+                opcode::Read::new(types::Fd(fd), buf.as_ptr().cast_mut(), len)
+                    .build()
+                    .user_data(idx as u64)
+            };
+            // SAFETY: `entry` 的 buf 指向已注册且生命周期覆盖 ring 的固定缓冲；
+            // user_data 只编码槽位下标，由本模块的 handle 解析。
+            unsafe {
+                self.ring
+                    .submission()
+                    .push(&entry)
+                    .map_err(|_| io::Error::other("io_uring submission queue is full"))?;
+            }
+            self.queued += 1;
+            self.stats.read_ops += 1;
+            Ok(())
+        }
+
+        /// 给 `idx` 号槽位提交一次写：从缓冲 `offset` 起写 `len` 字节到对端。
+        fn push_write(&mut self, idx: usize, offset: usize, len: usize) -> io::Result<()> {
+            let dir = self.slots[idx].dir;
+            let dst = self.fds[1 - dir];
+            let buf = &self.buffers[idx];
+            let slice = &buf[offset..offset + len];
+            let entry = if self.config.fixed_buffers {
+                opcode::WriteFixed::new(types::Fd(dst), slice.as_ptr(), len as u32, idx as u16)
+                    .build()
+                    .user_data(WRITE_TAG | idx as u64)
+            } else {
+                opcode::Write::new(types::Fd(dst), slice.as_ptr(), len as u32)
+                    .build()
+                    .user_data(WRITE_TAG | idx as u64)
+            };
+            // SAFETY: 同 push_read；写缓冲同样在 ring 生命周期内有效。
+            unsafe {
+                self.ring
+                    .submission()
+                    .push(&entry)
+                    .map_err(|_| io::Error::other("io_uring submission queue is full"))?;
+            }
+            self.queued += 1;
+            self.stats.write_ops += 1;
+            Ok(())
+        }
+
+        fn submit_queued(&mut self) -> io::Result<()> {
+            if self.queued == 0 {
+                return Ok(());
+            }
+            loop {
+                self.stats.submits += 1;
+                match self.ring.submitter().submit() {
+                    Ok(_) => {
+                        self.queued = 0;
+                        return Ok(());
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+
+        /// 本方向还有没有排队/在途的写？用于判断能否安全半关闭。
+        fn has_pending_write(&self, dir: usize) -> bool {
+            self.slots.iter().any(|slot| {
+                slot.dir == dir
+                    && matches!(
+                        slot.state,
+                        SlotState::Ready { .. } | SlotState::Writing { .. }
+                    )
+            })
+        }
+
+        /// 补一次读：每个方向同时只允许 1 个在途读，保证字节顺序不被打乱。
+        fn refill_read(&mut self, dir: usize) -> io::Result<()> {
+            if self.read_eof[dir] || self.read_inflight[dir] > 0 {
+                return Ok(());
+            }
+            let Some(idx) = self
+                .slots
+                .iter()
+                .position(|slot| slot.dir == dir && slot.state == SlotState::Free)
+            else {
+                return Ok(());
+            };
+            self.slots[idx].state = SlotState::Reading;
+            self.read_inflight[dir] = 1;
+            self.push_read(idx)
+        }
+
+        /// 若本方向没有在途写，就把下一个 `Ready` 的槽位写出去。
+        ///
+        /// 同一时刻每个方向只允许 1 个在途写：io_uring 不保证同一 socket 上
+        /// 并发写的完成/落地顺序，压着写反而可能把相邻两块数据写反。
+        fn kick_write(&mut self, dir: usize) -> io::Result<()> {
+            if self.write_inflight[dir] > 0 {
+                return Ok(());
+            }
+            let Some(idx) = self
+                .slots
+                .iter()
+                .position(|slot| slot.dir == dir && matches!(slot.state, SlotState::Ready { .. }))
+            else {
+                return Ok(());
+            };
+            let len = match self.slots[idx].state {
+                SlotState::Ready { len } => len,
+                _ => unreachable!(),
+            };
+            self.slots[idx].state = SlotState::Writing { len, sent: 0 };
+            self.write_inflight[dir] = 1;
+            self.push_write(idx, 0, len)
+        }
+
+        /// 一侧该关写端了吗？条件：读到 EOF、该方向没有在途读写/排队写、且还没关过。
+        fn maybe_shutdown(&mut self, dir: usize) {
+            if self.read_eof[dir]
+                && self.read_inflight[dir] == 0
+                && self.write_inflight[dir] == 0
+                && !self.has_pending_write(dir)
+                && !self.shutdown_sent[dir]
+            {
+                let dst = self.fds[1 - dir];
+                // SAFETY: `dst` 是调用方持有的活跃 TcpStream 的 fd；整个中继期间
+                // 流对象由 relay_between 的可变借用保证存活，不会被关闭/复用。
+                // shutdown 失败（如对端已重置）不当作致命错误：与
+                // copy_bidirectional 的收尾行为一致，继续等另一方向结束。
+                let _ = unsafe { libc::shutdown(dst, libc::SHUT_WR) };
+                self.shutdown_sent[dir] = true;
+            }
+        }
+
+        fn is_done(&self) -> bool {
+            self.shutdown_sent[0]
+                && self.shutdown_sent[1]
+                && self.read_inflight[0] == 0
+                && self.read_inflight[1] == 0
+                && self.write_inflight[0] == 0
+                && self.write_inflight[1] == 0
+        }
+
+        fn handle_read(&mut self, idx: usize, res: i32) -> io::Result<()> {
+            if self.slots[idx].state != SlotState::Reading {
+                return Err(io::Error::other(
+                    "io_uring read completion for non-reading slot",
+                ));
+            }
+            let dir = self.slots[idx].dir;
+            if res < 0 {
+                let err = io::Error::from_raw_os_error(-res);
+                if is_retryable(&err) {
+                    // io_uring 通常会替 socket 挂 poll、不返回 EAGAIN；这里只是
+                    // 对极老内核/特殊错误的兜底，重新提交同一次读。
+                    return self.push_read(idx);
+                }
+                return Err(err);
+            }
+            let n = res as usize;
+            if n == 0 {
+                debug_assert!(self.read_inflight[dir] > 0);
+                self.read_inflight[dir] = 0;
+                self.read_eof[dir] = true;
+                self.slots[idx].state = SlotState::Free;
+                // 本方向可能还有一个更早读完、排在 Ready/Writing 的槽位：先把
+                // 它写完再半关闭，不能把未写的数据截掉。
+                self.kick_write(dir)?;
+                self.maybe_shutdown(dir);
+                return Ok(());
+            }
+            // 这次读已经完成（数据在缓冲里，接下来由写 op 接力），不再算在途读。
+            debug_assert!(self.read_inflight[dir] > 0);
+            self.read_inflight[dir] = 0;
+            self.bytes[dir] += n as u64;
+            self.stats.read_bytes += n as u64;
+            self.slots[idx].state = SlotState::Ready { len: n };
+            // 顺序很重要：先补下一块读（如果还有 Free 槽位），再尝试写当前块；
+            // 这样「读下一块」与「写上一块」可重叠，而两者都不会越过顺序约束。
+            self.refill_read(dir)?;
+            self.kick_write(dir)
+        }
+
+        fn handle_write(&mut self, idx: usize, res: i32) -> io::Result<()> {
+            let (len, sent) = match self.slots[idx].state {
+                SlotState::Writing { len, sent } => (len, sent),
+                _ => {
+                    return Err(io::Error::other(
+                        "io_uring write completion for non-writing slot",
+                    ))
+                }
+            };
+            let dir = self.slots[idx].dir;
+            if res < 0 {
+                let err = io::Error::from_raw_os_error(-res);
+                if is_retryable(&err) {
+                    return self.push_write(idx, sent, len - sent);
+                }
+                return Err(err);
+            }
+            let written = res as usize;
+            if written == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "io_uring write returned 0 bytes",
+                ));
+            }
+            self.stats.write_bytes += written as u64;
+            let new_sent = sent + written;
+            if new_sent >= len {
+                self.write_inflight[dir] = 0;
+                self.slots[idx].state = SlotState::Free;
+                // 这个槽位空出来了：先补读（若没有别的在途读），再启动排队中的
+                // 下一个写，最后判断能否半关闭。
+                self.refill_read(dir)?;
+                self.kick_write(dir)?;
+                self.maybe_shutdown(dir);
+            } else {
+                self.slots[idx].state = SlotState::Writing {
+                    len,
+                    sent: new_sent,
+                };
+                self.push_write(idx, new_sent, len - new_sent)?;
+            }
+            Ok(())
+        }
+
+        fn handle(&mut self, user_data: u64, res: i32) -> io::Result<()> {
+            let idx = (user_data & 0xffff_ffff) as usize;
+            if idx >= self.slot_count() {
+                return Err(io::Error::other(format!(
+                    "io_uring completion with out-of-range slot {idx}"
+                )));
+            }
+            if user_data & WRITE_TAG != 0 {
+                self.handle_write(idx, res)
+            } else {
+                self.handle_read(idx, res)
+            }
+        }
+
+        /// 把当前 CQ 里的完成全部取出来（不等待），最多 `MAX_CQ_BATCH` 个。
+        fn drain_cq(&mut self, batch: &mut [(u64, i32); MAX_CQ_BATCH]) -> usize {
+            let mut n = 0;
+            let mut cq = self.ring.completion();
+            cq.sync();
+            while n < batch.len() {
+                match cq.next() {
+                    Some(cqe) => {
+                        batch[n] = (cqe.user_data(), cqe.result());
+                        n += 1;
+                    }
+                    None => break,
+                }
+            }
+            n
+        }
+
+        /// 等 eventfd 可读并把计数读空。
+        ///
+        /// 用水平触发的 `AsyncFd::readable_mut` + `clear_ready`：读空 eventfd 后
+        /// 清掉 user-space 就绪位；若期间又有完成，eventfd 再次可读，下一轮
+        /// `readable_mut` 会立刻返回，不存在丢唤醒。
+        async fn wait_event(&mut self) -> Result<(), UringRelayError> {
+            loop {
+                self.stats.wait_ready += 1;
+                let mut ready = self
+                    .event
+                    .readable_mut()
+                    .await
+                    .map_err(UringRelayError::Runtime)?;
+                let fd = ready.get_inner().as_raw_fd();
+                let mut drained = false;
+                loop {
+                    let mut value: u64 = 0;
+                    // SAFETY: 传的是 8 字节对齐的栈上 u64；eventfd 的 read 语义为
+                    // 写入/读取 8 字节计数，fd 由 self.event 持有且此时有效。
+                    let n = unsafe {
+                        libc::read(fd, (&mut value as *mut u64).cast::<libc::c_void>(), 8)
+                    };
+                    if n == 8 {
+                        drained = true;
+                        continue;
+                    }
+                    if n < 0 {
+                        let err = io::Error::last_os_error();
+                        match err.kind() {
+                            io::ErrorKind::WouldBlock => break,
+                            io::ErrorKind::Interrupted => continue,
+                            _ => return Err(UringRelayError::Runtime(err)),
+                        }
+                    }
+                    break;
+                }
+                ready.clear_ready();
+                if drained {
+                    return Ok(());
+                }
+            }
+        }
+
+        async fn run(mut self) -> Result<(u64, u64), UringRelayError> {
+            // 初始：每个方向只挂 1 个读（顺序保证），一次 submit 送进内核。
+            for dir in 0..2 {
+                let idx = self
+                    .slots
+                    .iter()
+                    .position(|slot| slot.dir == dir && slot.state == SlotState::Free)
+                    .expect("每方向至少 1 个槽位");
+                self.slots[idx].state = SlotState::Reading;
+                self.read_inflight[dir] = 1;
+                self.push_read(idx).map_err(UringRelayError::Runtime)?;
+            }
+            self.submit_queued().map_err(UringRelayError::Runtime)?;
+
+            let mut batch = [(0u64, 0i32); MAX_CQ_BATCH];
+            loop {
+                let n = self.drain_cq(&mut batch);
+                if n == 0 {
+                    if self.is_done() {
+                        return Ok((self.bytes[0], self.bytes[1]));
+                    }
+                    // 没有现成 CQE：等 eventfd。完成到来后由下一轮 drain 处理。
+                    self.wait_event().await?;
+                    continue;
+                }
+                for &(user_data, res) in &batch[..n] {
+                    self.stats.cqes += 1;
+                    self.handle(user_data, res)
+                        .map_err(UringRelayError::Runtime)?;
+                }
+                if self.is_done() {
+                    return Ok((self.bytes[0], self.bytes[1]));
+                }
+                // 处理完这批 CQE 时可能已经 push 了新的读/写 SQE。
+                self.submit_queued().map_err(UringRelayError::Runtime)?;
+            }
+        }
+    }
+
+    fn is_retryable(err: &io::Error) -> bool {
+        matches!(
+            err.kind(),
+            io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+        )
+    }
+
+    /// 核心入口：对两个裸 fd 做 io_uring 双向中继。
+    ///
+    /// # Safety（逻辑上的调用约定，不由 `unsafe fn` 表达）
+    ///
+    /// 两个 fd 必须是当前有效的已连接 TCP socket，并且在 future 完成/取消前
+    /// 一直由调用方持有；本函数不关闭它们，只可能 `shutdown(SHUT_WR)`。
+    /// `relay_between` 通过 `&mut A`/`&mut B` 的借用保证这一点。
+    pub(crate) async fn relay_raw_fds(
+        a_fd: RawFd,
+        b_fd: RawFd,
+        config: IoUringConfig,
+        stats: &mut IoUringStats,
+    ) -> Result<(u64, u64), UringRelayError> {
+        let relay = Relay::new(a_fd, b_fd, config, stats)?;
+        relay.run().await
+    }
+
+    /// 对两个裸 `TcpStream` 做 io_uring 双向中继（显式入口，绕过 `relay_between` 探测）。
+    ///
+    /// 与 `relay_between` 相同：返回 `(a -> b, b -> a)` 的字节数；任一方读到 EOF
+    /// 后只关对应对端的写半部，另一方向继续，直到两个方向都完成。失败时返回
+    /// 原始 `io::Error`（含 io_uring 安装失败）。
+    pub async fn relay_tcp_io_uring(a: &TcpStream, b: &TcpStream) -> io::Result<(u64, u64)> {
+        let mut stats = IoUringStats::default();
+        relay_tcp_io_uring_with_stats(a, b, IoUringConfig::default(), &mut stats).await
+    }
+
+    /// 同 [`relay_tcp_io_uring`]，但允许指定槽位/缓冲/固定缓冲配置（压测/测试用）。
+    pub async fn relay_tcp_io_uring_with_config(
+        a: &TcpStream,
+        b: &TcpStream,
+        config: IoUringConfig,
+    ) -> io::Result<(u64, u64)> {
+        let mut stats = IoUringStats::default();
+        relay_tcp_io_uring_with_stats(a, b, config, &mut stats).await
+    }
+
+    /// 同 [`relay_tcp_io_uring`]，并回填 [`IoUringStats`]（压测/测试/排障用）。
+    pub async fn relay_tcp_io_uring_with_stats(
+        a: &TcpStream,
+        b: &TcpStream,
+        config: IoUringConfig,
+        stats: &mut IoUringStats,
+    ) -> io::Result<(u64, u64)> {
+        relay_raw_fds(a.as_raw_fd(), b.as_raw_fd(), config, stats)
+            .await
+            .map_err(UringRelayError::into_io)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+        /// 临时设置 NFRP_IO_URING，drop 时恢复（含 panic 时）。
+        struct EnvGuard {
+            old: Option<std::ffi::OsString>,
+        }
+
+        impl EnvGuard {
+            fn set(value: &str) -> Self {
+                let old = std::env::var_os("NFRP_IO_URING");
+                std::env::set_var("NFRP_IO_URING", value);
+                Self { old }
+            }
+
+            fn unset() -> Self {
+                let old = std::env::var_os("NFRP_IO_URING");
+                std::env::remove_var("NFRP_IO_URING");
+                Self { old }
+            }
+        }
+
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                match &self.old {
+                    Some(v) => std::env::set_var("NFRP_IO_URING", v),
+                    None => std::env::remove_var("NFRP_IO_URING"),
+                }
+            }
+        }
+
+        async fn tcp_pair() -> (tokio::net::TcpStream, tokio::net::TcpStream) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let client =
+                tokio::spawn(async move { tokio::net::TcpStream::connect(addr).await.unwrap() });
+            let (server, _) = listener.accept().await.unwrap();
+            let client = client.await.unwrap();
+            client.set_nodelay(true).unwrap();
+            server.set_nodelay(true).unwrap();
+            (client, server)
+        }
+
+        /// 建立 client <-> (relay_a, relay_b) <-> backend 的拓扑，并用指定 relay
+        /// 函数（对 relay 的两个流）搬运一个「请求/半关闭/响应」往返。
+        async fn roundtrip_with_relay<F, Fut>(relay: F, payload: Vec<u8>) -> (Vec<u8>, (u64, u64))
+        where
+            F: FnOnce(tokio::net::TcpStream, tokio::net::TcpStream) -> Fut + Send + 'static,
+            Fut: std::future::Future<Output = io::Result<(u64, u64)>> + Send + 'static,
+        {
+            let (mut client, relay_a) = tcp_pair().await;
+            let (relay_b, mut backend) = tcp_pair().await;
+            let relay_task = tokio::spawn(relay(relay_a, relay_b));
+
+            let expected = payload.clone();
+            let backend_task = tokio::spawn(async move {
+                let mut got = Vec::new();
+                backend.read_to_end(&mut got).await.unwrap();
+                assert_eq!(got, expected, "backend 收到的请求字节必须完整一致");
+                // 半关闭：先读端见到 client 的 EOF，再回同样内容并关写端。
+                backend.write_all(&got).await.unwrap();
+                backend.shutdown().await.unwrap();
+            });
+
+            let payload_len = payload.len();
+            let payload_for_client = payload.clone();
+            let client_task = tokio::spawn(async move {
+                client.write_all(&payload_for_client).await.unwrap();
+                // 只关写端，保留读端：验证 relay 的半关闭语义。
+                client.shutdown().await.unwrap();
+                let mut got = Vec::new();
+                client.read_to_end(&mut got).await.unwrap();
+                got
+            });
+
+            let got = tokio::time::timeout(Duration::from_secs(20), client_task)
+                .await
+                .expect("client roundtrip 超时")
+                .unwrap();
+            backend_task.await.unwrap();
+            let counts = tokio::time::timeout(Duration::from_secs(20), relay_task)
+                .await
+                .expect("relay task 超时")
+                .unwrap()
+                .unwrap();
+            assert_eq!(got, payload);
+            assert_eq!(counts, (payload_len as u64, payload_len as u64));
+            (got, counts)
+        }
+
+        fn sample_payload(len: usize) -> Vec<u8> {
+            let mut x = 0x9e37_79b9_7f4a_7c15u64;
+            (0..len)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    (x & 0xff) as u8
+                })
+                .collect()
+        }
+
+        /// 显式 io_uring 路径：双向回显 + 半关闭 + 大数据完整性。
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn uring_roundtrip_and_half_close() {
+            if IoUring::new(8).is_err() {
+                eprintln!("skip: 当前内核/环境不支持 io_uring");
+                return;
+            }
+            let payload = sample_payload(2 * 1024 * 1024 + 123);
+            let (_, counts) = roundtrip_with_relay(
+                |a, b| async move { relay_tcp_io_uring(&a, &b).await },
+                payload,
+            )
+            .await;
+            assert_eq!(counts.0, counts.1);
+        }
+
+        /// 1/2/4 槽位 × fixed/plain 缓冲的完整往返（64KiB 小数据）。
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn uring_config_matrix_roundtrip() {
+            if IoUring::new(8).is_err() {
+                eprintln!("skip: 当前内核/环境不支持 io_uring");
+                return;
+            }
+            let payload = sample_payload(256 * 1024 + 7);
+            for slots in [1usize, 2] {
+                for fixed in [true, false] {
+                    let payload = payload.clone();
+                    let config = IoUringConfig {
+                        slots_per_direction: slots,
+                        buffer_size: 64 * 1024,
+                        fixed_buffers: fixed,
+                    };
+                    let stats = IoUringStats::default();
+                    let (_, counts) = roundtrip_with_relay(
+                        move |a, b| async move {
+                            let mut stats = stats;
+                            let r = relay_tcp_io_uring_with_stats(&a, &b, config, &mut stats).await;
+                            eprintln!("slots={slots} fixed={fixed} stats={stats:?}");
+                            r
+                        },
+                        payload,
+                    )
+                    .await;
+                    assert_eq!(counts.0, counts.1);
+                }
+            }
+        }
+
+        /// 并发双向回显：两方向同时有大流量，验证无丢字节/错序/重复。
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn uring_concurrent_bidirectional_echo() {
+            if IoUring::new(8).is_err() {
+                eprintln!("skip: 当前内核/环境不支持 io_uring");
+                return;
+            }
+            const LEN: usize = 4 * 1024 * 1024 + 321;
+            let client_data = sample_payload(LEN);
+
+            let (client, relay_a) = tcp_pair().await;
+            let (relay_b, backend) = tcp_pair().await;
+            let relay_task = tokio::spawn(async move {
+                let mut stats = IoUringStats::default();
+                let r = relay_tcp_io_uring_with_stats(
+                    &relay_a,
+                    &relay_b,
+                    IoUringConfig {
+                        slots_per_direction: 2,
+                        buffer_size: 64 * 1024,
+                        fixed_buffers: true,
+                    },
+                    &mut stats,
+                )
+                .await;
+                (r, stats)
+            });
+
+            // backend: 读多少立刻写回多少（分裂读写，两个方向真正并发）。
+            let (mut br, mut bw) = backend.into_split();
+            let echo = tokio::spawn(async move {
+                let mut buf = vec![0u8; 64 * 1024];
+                loop {
+                    let n = br.read(&mut buf).await.unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    bw.write_all(&buf[..n]).await.unwrap();
+                }
+                bw.shutdown().await.unwrap();
+            });
+
+            let (mut cr, mut cw) = client.into_split();
+            let expected = client_data.clone();
+            let writer = tokio::spawn(async move {
+                cw.write_all(&client_data).await.unwrap();
+                cw.shutdown().await.unwrap();
+            });
+            let mut got = Vec::with_capacity(LEN);
+            cr.read_to_end(&mut got).await.unwrap();
+            writer.await.unwrap();
+            echo.await.unwrap();
+
+            let (r, stats) = tokio::time::timeout(Duration::from_secs(30), relay_task)
+                .await
+                .expect("relay 超时")
+                .unwrap();
+            let (up, down) = r.unwrap();
+            assert_eq!(got, expected, "回显数据被破坏");
+            assert_eq!(up, LEN as u64, "a -> b 计数");
+            assert_eq!(down, LEN as u64, "b -> a 计数");
+            assert!(stats.read_ops > 0 && stats.write_ops > 0);
+            assert_eq!(stats.read_bytes, stats.write_bytes);
+            assert_eq!(stats.read_bytes, 2 * LEN as u64);
+        }
+
+        /// `relay_between` 自动探测：原始 TcpStream 在 `NFRP_IO_URING=require` 下
+        /// 必须真的走进 io_uring（计数器 +1）；`off` / 未设置时保持 epoll。
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn relay_between_env_switch() {
+            if IoUring::new(8).is_err() {
+                eprintln!("skip: 当前内核/环境不支持 io_uring");
+                return;
+            }
+
+            {
+                let _lock = ENV_LOCK.lock().await;
+                let _env = EnvGuard::unset();
+                let before = super::super::io_uring_relay_count();
+                roundtrip_with_relay(
+                    |mut a, mut b| async move { crate::util::relay_between(&mut a, &mut b).await },
+                    b"default-off".to_vec(),
+                )
+                .await;
+                assert_eq!(
+                    super::super::io_uring_relay_count(),
+                    before,
+                    "未设置 NFRP_IO_URING 时默认必须走 epoll"
+                );
+
+                let _env = EnvGuard::set("off");
+                let before = super::super::io_uring_relay_count();
+                roundtrip_with_relay(
+                    |mut a, mut b| async move { crate::util::relay_between(&mut a, &mut b).await },
+                    b"explicit-off".to_vec(),
+                )
+                .await;
+                assert_eq!(super::super::io_uring_relay_count(), before);
+
+                let _env = EnvGuard::set("require");
+                let before = super::super::io_uring_relay_count();
+                roundtrip_with_relay(
+                    |mut a, mut b| async move { crate::util::relay_between(&mut a, &mut b).await },
+                    b"require-uring".to_vec(),
+                )
+                .await;
+                assert_eq!(
+                    super::super::io_uring_relay_count(),
+                    before + 1,
+                    "require 下裸 TcpStream 必须走 io_uring"
+                );
+            }
+
+            // 非裸流（duplex）在 require 下仍回退 epoll：不应报错、不应计数。
+            let _lock = ENV_LOCK.lock().await;
+            let _env = EnvGuard::set("require");
+            let before = super::super::io_uring_relay_count();
+            let (mut ca, mut ra) = tokio::io::duplex(4096);
+            let (mut rb, mut ba) = tokio::io::duplex(4096);
+            let relay =
+                tokio::spawn(async move { crate::util::relay_between(&mut ra, &mut rb).await });
+            ca.write_all(b"duplex-fallback").await.unwrap();
+            ca.shutdown().await.unwrap();
+            let mut got = Vec::new();
+            ba.read_to_end(&mut got).await.unwrap();
+            assert_eq!(got, b"duplex-fallback");
+            // 半关闭：回程也要 EOF，relay 才会把 rb->ra 方向收尾。
+            ba.shutdown().await.unwrap();
+            relay.await.unwrap().unwrap();
+            assert_eq!(super::super::io_uring_relay_count(), before);
+        }
+
+        /// 透明包装层探测：BoxStream / 已消费的 PrefixedStream 可逐层拆到 TcpStream；
+        /// 前缀未消费或遇到普通包装则必须返回 None（回退 epoll）。
+        #[tokio::test]
+        async fn raw_tcp_detection_through_box_and_prefixed_layers() {
+            let (mut client, server) = tcp_pair().await;
+            let server_fd = server.as_raw_fd();
+
+            // 裸 TcpStream
+            assert_eq!(
+                tcp_fd_from_any(&mut client as &mut dyn Any),
+                Some(client.as_raw_fd())
+            );
+            // BoxStream
+            let mut boxed: BoxStream = Box::pin(server);
+            assert_eq!(tcp_fd_from_any(&mut boxed as &mut dyn Any), Some(server_fd));
+            // 嵌套 BoxStream（bridge 里的 Box::pin(BoxStream)）
+            let mut nested: BoxStream = Box::pin(boxed);
+            assert_eq!(
+                tcp_fd_from_any(&mut nested as &mut dyn Any),
+                Some(server_fd)
+            );
+
+            // 未消费前缀：不能直接用裸 fd
+            let (_, server2) = tcp_pair().await;
+            let mut unconsumed = PrefixedStream::new(vec![b'x'], server2);
+            assert!(tcp_fd_from_any(&mut unconsumed as &mut dyn Any).is_none());
+
+            // 已消费前缀（写一个字节并读掉），且包在 BoxStream 里
+            let (mut client3, server3) = tcp_pair().await;
+            client3.write_all(b"p").await.unwrap();
+            let mut prefixed = PrefixedStream::new(vec![b'p'], server3);
+            let mut one = [0u8; 1];
+            prefixed.read_exact(&mut one).await.unwrap();
+            assert!(prefixed.prefix_exhausted());
+            let mut prefixed_box: BoxStream = Box::pin(prefixed);
+            assert!(tcp_fd_from_any(&mut prefixed_box as &mut dyn Any).is_some());
+
+            // 服务端真实栈的一层形态：Box::pin(PrefixedStream<BoxStream>) 且前缀已消费
+            let (mut client4, server4) = tcp_pair().await;
+            client4.write_all(b"q").await.unwrap();
+            let mut inner_prefixed = PrefixedStream::new(vec![b'q'], server4);
+            inner_prefixed.read_exact(&mut one).await.unwrap();
+            let inner: BoxStream = Box::pin(inner_prefixed);
+            let outer_prefixed = PrefixedStream::new(Vec::new(), inner);
+            assert!(outer_prefixed.prefix_exhausted());
+            let mut outer: BoxStream = Box::pin(outer_prefixed);
+            assert!(tcp_fd_from_any(&mut outer as &mut dyn Any).is_some());
+
+            // 普通包装（非 TcpStream）：返回 None
+            let (mut ca, _ra) = tokio::io::duplex(64);
+            assert!(tcp_fd_from_any(&mut ca as &mut dyn Any).is_none());
+        }
+
+        /// 内核不支持 io_uring 时（WSL1 4.4 等）：
+        /// 显式入口返回错误；`relay_between` 在 `auto` 下回退 epoll 并成功；
+        /// `require` 下则返回错误（严格语义）。
+        /// 支持 io_uring 的机器上此测试自动跳过（安装失败的路径由 WSL1 实测覆盖）。
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn auto_falls_back_when_kernel_lacks_io_uring() {
+            // 探测「io_uring 能否建立 ring」；能建立则无法在本机触发 Setup 失败。
+            if IoUring::new(8).is_ok() {
+                eprintln!("skip: 本机内核支持 io_uring；回退路径在 WSL1/无 uring 内核上验证");
+                return;
+            }
+            let _lock = ENV_LOCK.lock().await;
+            let _env = EnvGuard::set("auto");
+            // 显式入口必须把 ENOSYS/EPERM 报出来。
+            let (_client, mut relay_a) = tcp_pair().await;
+            let (mut relay_b, _backend) = tcp_pair().await;
+            let err = relay_tcp_io_uring(&relay_a, &relay_b)
+                .await
+                .expect_err("内核不支持时显式入口应失败");
+            eprintln!("explicit uring failed as expected: {err}");
+            // auto 下 relay_between 必须回退到 epoll 并完成转发。
+            roundtrip_with_relay(
+                |mut a, mut b| async move { crate::util::relay_between(&mut a, &mut b).await },
+                b"fallback".to_vec(),
+            )
+            .await;
+            // require 下同一对裸 TcpStream 必须把安装错误报出来，而不是静默回退。
+            let _strict = EnvGuard::set("require");
+            let strict = crate::util::relay_between(&mut relay_a, &mut relay_b).await;
+            assert!(
+                strict.is_err(),
+                "require 下内核不支持 io_uring 时必须报错，实际 {strict:?}"
+            );
+            let _ = relay_a.shutdown().await;
+        }
+
+        /// 构造非法配置：明确报 InvalidInput（Setup 类错误），而不是 panic。
+        #[tokio::test]
+        async fn invalid_config_is_setup_error() {
+            let (a, b) = tcp_pair().await;
+            let mut stats = IoUringStats::default();
+            for cfg in [
+                IoUringConfig {
+                    slots_per_direction: 0,
+                    ..IoUringConfig::default()
+                },
+                IoUringConfig {
+                    slots_per_direction: 9,
+                    ..IoUringConfig::default()
+                },
+                IoUringConfig {
+                    buffer_size: 16,
+                    ..IoUringConfig::default()
+                },
+            ] {
+                let err = relay_raw_fds(a.as_raw_fd(), b.as_raw_fd(), cfg, &mut stats)
+                    .await
+                    .expect_err("非法配置应失败");
+                assert!(matches!(err, UringRelayError::Setup(_)), "{err}");
+            }
+        }
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "io-uring"))]
+pub(crate) use imp::{raw_tcp_pair, relay_raw_fds, UringRelayError};
+#[cfg(all(target_os = "linux", feature = "io-uring"))]
+pub use imp::{relay_tcp_io_uring, relay_tcp_io_uring_with_config, relay_tcp_io_uring_with_stats};
+
+#[cfg(test)]
+mod tests {
+    use super::{io_uring_compiled, IoUringMode};
+
+    /// 未设置/非法开关值 ⇒ Off；大小写与空白不敏感；require 走严格分支。
+    ///
+    /// 这个测试不依赖 Linux/feature，任何平台默认构建都会跑。
+    #[test]
+    fn mode_parse() {
+        for s in ["0", "off", "false", "no", "epoll", "nonsense", ""] {
+            assert_eq!(IoUringMode::parse(s), IoUringMode::Off, "{s:?}");
+        }
+        for s in ["1", "on", "true", "yes", "auto", " AUTO "] {
+            assert_eq!(IoUringMode::parse(s), IoUringMode::Auto, "{s:?}");
+        }
+        for s in ["require", "REQUIRED", "strict", "force"] {
+            assert_eq!(IoUringMode::parse(s), IoUringMode::Require, "{s:?}");
+        }
+        assert!(!IoUringMode::Off.is_enabled());
+        assert!(IoUringMode::Auto.is_enabled());
+        assert!(IoUringMode::Require.is_enabled());
+    }
+
+    /// 默认构建（无 feature）必须报告“未编入 io_uring”，且开关默认是 Off。
+    #[test]
+    fn compiled_flag_and_default_off() {
+        if cfg!(all(target_os = "linux", feature = "io-uring")) {
+            assert!(io_uring_compiled());
+        } else {
+            assert!(!io_uring_compiled());
+        }
+        // 未设置 NFRP_IO_URING 时默认 Off（不在测试里改环境，避免与其它测试竞争）。
+        if std::env::var_os("NFRP_IO_URING").is_none() {
+            assert_eq!(IoUringMode::from_env(), IoUringMode::Off);
+        }
+    }
+}

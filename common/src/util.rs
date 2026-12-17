@@ -511,11 +511,69 @@ pub fn canonical_wire_name(user: &str, name: &str) -> String {
 }
 
 /// 双向转发的统一入口（使用 [`RELAY_BUF`] 大小的缓冲）。
+///
+/// # Linux io_uring 快路径（可选）
+///
+/// 用 `--features nfrp-common/io-uring` 编译，并在运行期设置
+/// `NFRP_IO_URING=1`（或 `auto` / `require`）后，如果两端都是裸
+/// `tokio::net::TcpStream`（允许隔着已消费前缀的 `PrefixedStream` 和
+/// `BoxStream`），会改走 [`crate::io_uring_relay`] 的固定缓冲
+/// `IORING_OP_READ_FIXED`/`WRITE_FIXED` 后端；安装失败在 `auto` 下自动回退到
+/// 下面的 epoll 路径。未设置环境变量、未开 feature、或任一端被 TLS / yamux /
+/// 加密 / 压缩 / 限流包装时，行为与原来完全一致（仍是 `copy_bidirectional`）。
+///
+/// 为了做裸流类型探测，这里要求 `A`/`B: 'static`；现有调用点传的都是拥有所有权的
+/// 流（`TcpStream` / `BoxStream` / `ThrottledStream<...>`），没有借用型流。
 pub async fn relay_between<A, B>(a: &mut A, b: &mut B) -> std::io::Result<(u64, u64)>
 where
-    A: AsyncRead + AsyncWrite + Unpin,
-    B: AsyncRead + AsyncWrite + Unpin,
+    A: AsyncRead + AsyncWrite + Unpin + 'static,
+    B: AsyncRead + AsyncWrite + Unpin + 'static,
 {
+    #[cfg(all(target_os = "linux", feature = "io-uring"))]
+    {
+        use crate::io_uring_relay::{IoUringConfig, IoUringMode, IoUringStats, UringRelayError};
+
+        let mode = IoUringMode::from_env();
+        if mode.is_enabled() {
+            if let Some((a_fd, b_fd)) = crate::io_uring_relay::raw_tcp_pair(a, b) {
+                let mut stats = IoUringStats::default();
+                let config = IoUringConfig::default();
+                match crate::io_uring_relay::relay_raw_fds(a_fd, b_fd, config, &mut stats).await {
+                    Ok(counts) => {
+                        tracing::debug!(
+                            target: "nfrp::io_uring",
+                            a_to_b = counts.0,
+                            b_to_a = counts.1,
+                            read_ops = stats.read_ops,
+                            write_ops = stats.write_ops,
+                            submits = stats.submits,
+                            cqes = stats.cqes,
+                            waits = stats.wait_ready,
+                            "裸 TCP 中继使用 io_uring 固定缓冲后端"
+                        );
+                        return Ok(counts);
+                    }
+                    Err(UringRelayError::Setup(e)) if mode == IoUringMode::Auto => {
+                        // 安装阶段失败：还没从 socket 读走任何字节，回退 epoll 安全。
+                        tracing::debug!(
+                            target: "nfrp::io_uring",
+                            error = %e,
+                            "io_uring 安装失败，回退到 epoll 中继"
+                        );
+                    }
+                    Err(e) => return Err(e.into_io()),
+                }
+            } else if mode == IoUringMode::Require {
+                // require 只约束「能用的裸 TCP 连接」；TLS/yamux/限流等包装层本来
+                // 就必须走用户态，仍由 epoll 路径处理。
+                tracing::debug!(
+                    target: "nfrp::io_uring",
+                    "端点不是可拆出的裸 TcpStream，require 下仍走 epoll"
+                );
+            }
+        }
+    }
+
     let r = tokio::io::copy_bidirectional_with_sizes(a, b, RELAY_BUF, RELAY_BUF).await;
 
     // 收尾必须 flush 两端。
@@ -542,8 +600,8 @@ pub async fn bridge(mut a: TunnelIo, mut b: TunnelIo) -> std::io::Result<(u64, u
 /// 与 [`bridge`] 相同，但两端类型不同（例如一端是隧道流、一端是内网明文连接）。
 pub async fn bridge_between<A, B>(mut a: A, mut b: B) -> std::io::Result<(u64, u64)>
 where
-    A: AsyncRead + AsyncWrite + Unpin,
-    B: AsyncRead + AsyncWrite + Unpin,
+    A: AsyncRead + AsyncWrite + Unpin + 'static,
+    B: AsyncRead + AsyncWrite + Unpin + 'static,
 {
     relay_between(&mut a, &mut b).await
 }

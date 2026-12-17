@@ -3,6 +3,7 @@
 //! frp 的传输层次是 `TCP -> [TLS] -> [yamux] -> frp v2 连接`，
 //! 有了这层抽象，上层握手代码就不需要关心底层到底是哪一种流。
 
+use std::any::Any;
 use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -12,8 +13,20 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 /// 读写合一的 trait，用于在 trait object 里同时表达 `AsyncRead + AsyncWrite`。
 ///
 /// Rust 的 trait object 只允许一个非 auto trait，所以要先把两者合并成一个。
-pub trait IoStream: AsyncRead + AsyncWrite + Send + 'static {}
-impl<T: AsyncRead + AsyncWrite + Send + 'static> IoStream for T {}
+///
+/// `as_any_mut` 让 `util::relay_between` 在不破坏类型擦除的前提下识别出
+/// **裸 `TcpStream`**：Linux + `io-uring` feature 打开时，只有两端都能透明拆回
+/// `TcpStream` 才走 io_uring 快路径（见 `io_uring_relay`）；TLS / yamux /
+/// ProxyStream / ThrottledStream 等包装层会返回 `None` 并回退 epoll。
+pub trait IoStream: AsyncRead + AsyncWrite + Send + 'static {
+    /// 借出 `&mut dyn Any`，供上层做透明的类型探测（不是业务接口）。
+    fn as_any_mut(&mut self) -> &mut dyn Any;
+}
+impl<T: AsyncRead + AsyncWrite + Send + 'static> IoStream for T {
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
 
 /// 统一的异步流：`TcpStream`、`TlsStream<TcpStream>`、`yamux::Stream` 都能装进来。
 ///
@@ -43,6 +56,21 @@ impl<S> PrefixedStream<S> {
     #[allow(dead_code)]
     pub fn into_inner(self) -> S {
         self.inner
+    }
+
+    /// 前缀是否已经全部交给调用方（`pos == prefix.len()`）。
+    ///
+    /// 只有已消费完的 `PrefixedStream` 才能被 io_uring 快路径当成透明层拆开；
+    /// 否则前缀字节还在用户态缓冲里，直接操作底层 fd 会把它们丢掉。
+    #[allow(dead_code)]
+    pub(crate) fn prefix_exhausted(&self) -> bool {
+        self.pos >= self.prefix.len()
+    }
+
+    /// 可变借用内层流（仅用于 `io_uring_relay` 的 raw-fd 类型探测）。
+    #[allow(dead_code)]
+    pub(crate) fn inner_mut(&mut self) -> &mut S {
+        &mut self.inner
     }
 }
 

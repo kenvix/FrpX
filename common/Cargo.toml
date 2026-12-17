@@ -27,6 +27,10 @@ vnet = []
 kcp = []
 # CPU profiling 端点（官方 pprofEnable）
 pprof = ["dep:pprof"]
+# Linux io_uring 原始 TCP 中继快路径（默认关闭）。只影响 Linux；打开后还需要
+# 运行期设置 NFRP_IO_URING=1|auto|require 才会启用，未设置时行为不变。
+# 启用方式：cargo build --features nfrp-common/io-uring
+io-uring = ["dep:io-uring"]
 
 [dependencies]
 portable-atomic = { workspace = true }
@@ -78,6 +82,14 @@ tracing-subscriber = { workspace = true }
 # Windows / Android / 32 位 ARM / MIPS 上 pprof_http 返回明确的 501，
 # 而不是让整个 crate 编译失败。
 pprof = { workspace = true, optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# io_uring 仅 Linux 可用；可选依赖，故 Windows/macOS 默认构建完全不引入。
+io-uring = { workspace = true, optional = true }
+
+[[example]]
+name = "io_uring_relay_bench"
+required-features = ["io-uring"]
 
 [dev-dependencies]
 # 属性测试：让 proptest 去撞"想不到的输入"，与表驱动单测互补。

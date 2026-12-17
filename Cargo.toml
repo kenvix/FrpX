@@ -84,6 +84,12 @@ rustls-native-certs = "0.8"
 # VirtualNet 的 TUN 设备需要 ioctl / fcntl / open
 libc = "0.2"
 
+# Linux io_uring 原始 TCP 中继（nfrp-common 的可选 feature `io-uring`，默认关闭）。
+# 0.7.17 是 tokio-rs/io-uring 的低层 ring 绑定：只引入 bitflags/cfg-if/libc，
+# 不带 bindgen；本仓库用它的 IORING_OP_READ_FIXED/WRITE_FIXED + 注册缓冲 +
+# eventfd 回调，不启用任何重量级 default feature。
+io-uring = "0.7.17"
+
 # TCP keepalive 调优（限制①批次2：dialServerKeepalive / tcpKeepalive）：
 # `set_tcp_keepalive` / `TcpKeepalive` 无门控；读回 getter（测试用）在 Unix 上
 # 需要 "all"。socket2 本来就在依赖树里（tokio 间接引入），转为直接依赖，
