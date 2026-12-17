@@ -554,17 +554,24 @@ async fn serve_conn(
     // OIDC subject binding 用服务端生成的一次性 key，不能拿客户端自报的
     // reg.client 当 key（会覆盖其他控制会话的 subject 绑定，且永不释放）。
     let auth_binding = format!("vnet-{}", nfrp_common::util::new_run_id());
-    if let Err(e) = sec.verify_login(&reg.token, reg.timestamp, &auth_binding) {
-        let _ = write_resp(&mut stream, &VnetRegisterResp::denied("认证失败")).await;
-        // 审计里只写"失败"，不回显凭证，也不给攻击者更多信息
-        sec.audit.record(
-            crate::audit::AuditEvent::new(crate::audit::kind::VNET_JOIN, false)
-                .client(reg.client.clone())
-                .ip(peer.ip().to_string())
-                .detail(format!("{e:#}")),
-        );
-        anyhow::bail!("VirtualNet 认证失败：{e:#}");
-    }
+    // 两阶段绑定：验签通过还不写 subjects 表，等 `hub.join` 成功（会话真正
+    // 建立）后才 commit。地址非法 / join 失败等后续失败直接 drop pending，
+    // 不会留下无人清理的孤儿绑定（注册 key 每次都是新的，旧代码会一直漏）。
+    let (_, oidc_pending) = match sec.verify_login_pending(&reg.token, reg.timestamp, &auth_binding)
+    {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = write_resp(&mut stream, &VnetRegisterResp::denied("认证失败")).await;
+            // 审计里只写"失败"，不回显凭证，也不给攻击者更多信息
+            sec.audit.record(
+                crate::audit::AuditEvent::new(crate::audit::kind::VNET_JOIN, false)
+                    .client(reg.client.clone())
+                    .ip(peer.ip().to_string())
+                    .detail(format!("{e:#}")),
+            );
+            anyhow::bail!("VirtualNet 认证失败：{e:#}");
+        }
+    };
 
     // ④ 分配地址并登记路由
     let want: Option<Ipv4Addr> = if reg.address.trim().is_empty() {
@@ -630,6 +637,9 @@ async fn serve_conn(
             anyhow::bail!("VirtualNet 加入失败：{e:#}");
         }
     };
+    if let Some(pending) = oidc_pending {
+        pending.commit();
+    }
 
     // 五元组之外还要记 `_guard`：它 drop 时把路由与地址一起收回，
     // 无论下面是从正常路径返回还是 panic/取消，都不会漏。

@@ -42,7 +42,7 @@ use nfrp_common::{
     security::Credential,
     util,
 };
-use nfrp_server::{serve_on, Registry};
+use nfrp_server::{serve_on, Registry, ServerLimits};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -208,6 +208,16 @@ fn tcp_proxy(name: &str, port: u16, _local: SocketAddr) -> NewProxy {
         proxy_name: name.into(),
         proxy_type: "tcp".into(),
         remote_port: port,
+        ..Default::default()
+    }
+}
+
+/// 不占公网端口的 stcp 代理（用于把续传回执的代理名单撑过单帧上限）。
+fn stcp_proxy(name: &str) -> NewProxy {
+    NewProxy {
+        proxy_name: name.into(),
+        proxy_type: "stcp".into(),
+        sk: "test-secret".into(),
         ..Default::default()
     }
 }
@@ -842,6 +852,134 @@ async fn nlink_断线续传_端口与代理状态保留() {
     let payload = b"resume-state-restored";
     let got = roundtrip(SocketAddr::from(([127, 0, 0, 1], remote)), payload).await;
     assert_eq!(&got, payload, "续传后的原端口必须能正常转发");
+}
+
+/// 回归（Round 4）：恢复的代理名列表超过 8192 字节时，ResumeResp 不能发送失败。
+///
+/// 旧实现把整份名单塞进一帧 `TAG_DETAIL`：`send_nlink` 在帧编码检查处报
+/// "扩展帧过大"，而此时客户端已经 `reattach` 进 registry 却还没装
+/// `ClientGuard` / 名额 —— 旧 ClientState 无守卫地留在 online 表里，同时
+/// max_clients 名额被 drop，后续登录会绕过上限。
+#[tokio::test]
+async fn nlink_续传回执名单超单帧上限仍能恢复且不泄漏名额() {
+    let cfg = nlink_cfg(&["resume"]);
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    let registry = Arc::new(Registry::new(ServerLimits {
+        max_clients: 1,
+        ..Default::default()
+    }));
+    let reg2 = registry.clone();
+    tokio::spawn(async move {
+        let _ = serve_on(listener, Arc::new(cfg), reg2).await;
+    });
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    let session = ConnectionId::random();
+    let pre = pre2(session);
+    let (mut conn, _run_id, _caps) = login_with_preamble(port, "resume-big", Some(pre.clone()))
+        .await
+        .expect("第一次登录");
+
+    // 100 个长名 stcp 代理（不占公网端口）⇒ 名单远超单帧 8192 字节上限。
+    let mut names: Vec<String> = Vec::new();
+    for i in 0..100 {
+        let short = format!("p{i:03}-{}", "x".repeat(100));
+        let resp = register_proxy(&mut conn, stcp_proxy(&short)).await;
+        assert!(
+            resp.error.is_empty(),
+            "注册第 {i} 条代理失败：{}",
+            resp.error
+        );
+        names.push(format!("resume-big.{short}"));
+    }
+    let expected_len = names.len();
+    assert!(
+        names.join("\n").len() > nfrp_common::nlink::frame::MAX_FRAME,
+        "前置：名单必须超过单帧上限才测得到（实际 {} 字节）",
+        names.join("\n").len()
+    );
+
+    // 断开控制连接 → 进入暂停续传。
+    drop(conn);
+    let mut saved = false;
+    for _ in 0..80 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        if !registry.nlink().resume.is_empty() {
+            saved = true;
+            break;
+        }
+    }
+    assert!(saved, "断开后应当写入续传状态");
+
+    // 同一 connection id + 身份回来续传：必须收到（未超限的）ResumeResp 并恢复全部代理。
+    let (mut conn2, run_id2, _caps2) = login_with_preamble(port, "resume-big", Some(pre))
+        .await
+        .expect("超大名单的续传登录不应在握手阶段被 8192 上限打断");
+    let resp = loop {
+        match next_event(&mut conn2, 2000).await.expect("读事件") {
+            ConnEvent::NLink(f) if f.kind == FrameKind::ResumeResp => break f,
+            ConnEvent::NLink(_) => continue,
+            _ => panic!("等 ResumeResp 时收到别的消息"),
+        }
+    };
+    let resumed = resp
+        .tlvs
+        .get(TAG_OK)
+        .and_then(|v| v.first().copied())
+        .map(|b| b != 0)
+        .unwrap_or(false);
+    assert!(resumed, "续传必须成功（ok=1）");
+    assert!(
+        resp.encode().len() <= nfrp_common::nlink::frame::MAX_FRAME,
+        "ResumeResp 整帧必须落在单帧上限内：{} 字节",
+        resp.encode().len()
+    );
+    let detail = resp.tlvs.get_str(TAG_DETAIL).unwrap_or_default();
+    assert!(!detail.is_empty(), "被裁剪后仍应保留能放进预算的代理名");
+    for line in detail.lines() {
+        assert!(
+            names.iter().any(|n| n == line),
+            "裁剪必须按代理名边界进行，不能切出半个名字：{line:?}"
+        );
+    }
+    assert!(
+        detail.lines().count() < expected_len,
+        "前置：名单确实超过单帧，detail 应当发生了截断"
+    );
+
+    let restored = registry.get(&run_id2).expect("续传后必须重新上线");
+    assert_eq!(
+        restored.proxy_names().len(),
+        expected_len,
+        "全部代理必须保留（不能被 8192 上限吞掉）"
+    );
+    assert!(
+        registry.visitors.get(&names[0]).is_some(),
+        "原 visitor 记录必须仍在"
+    );
+
+    // max_clients=1：名额必须仍被续传会话占着。
+    // 若 send_nlink 失败后名额被 drop（旧 bug），第二个客户端会成功登记。
+    let (mut other_conn, _other_run, _) = login_with_preamble(port, "resume-other", None)
+        .await
+        .expect("max_clients 的拒绝在 LoginResp 之后通过 NewProxyResp 下发");
+    let ev = next_event(&mut other_conn, 2000)
+        .await
+        .expect("max_clients=1 时应立刻收到拒绝；超时说明名额泄漏、第二个客户端被登记了");
+    match ev {
+        ConnEvent::Msg(m) => match *m {
+            FrpMessage::NewProxyResp(r) => {
+                assert!(
+                    r.error.contains("too many clients"),
+                    "应收到 max_clients 拒绝，实际：{r:?}"
+                );
+            }
+            other => panic!("期望 NewProxyResp，实际 {}", other.name()),
+        },
+        _ => panic!("期望 NewProxyResp 拒绝消息"),
+    }
+    assert_eq!(registry.client_count(), 1, "续传会话必须仍是唯一在线客户端");
 }
 
 #[tokio::test]

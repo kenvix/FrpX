@@ -18,7 +18,9 @@ use std::net::IpAddr;
 
 use serde::{Deserialize, Serialize};
 
-use crate::auth::oidc::{ClientOidcConfig, ServerOidcConfig};
+use crate::auth::oidc::{
+    ClientOidcConfig, PendingSubjectBinding, ServerOidcConfig, SubjectGeneration,
+};
 
 // ---------------------------------------------------------------------------
 // 认证方式
@@ -660,6 +662,27 @@ impl AuthProvider {
         run_id: &str,
         skew: u64,
     ) -> anyhow::Result<String> {
+        let (subject, pending) = self.verify_login_pending(cred, ts, run_id, skew)?;
+        if let Some(pending) = pending {
+            pending.commit();
+        }
+        Ok(subject)
+    }
+
+    /// [`Self::verify_login`] 的**两阶段**版本：OIDC 只验签，subject 绑定留到
+    /// 返回的 [`PendingSubjectBinding`] 被 `commit()` 时才真正写入。
+    ///
+    /// 控制连接登录走这一版：握手通过之后，授权 / `LoginResp` 发送 / 服务端
+    /// `max_clients` 检查 / NLink 帧发送都还可能失败。那些失败路径直接 drop
+    /// pending ⇒ 绑定表保持原样（不留下孤儿绑定，也不覆盖同 run_id 上另一个
+    /// 在线会话的绑定）。token 模式没有绑定表，返回 `None`。
+    pub fn verify_login_pending(
+        &self,
+        cred: &str,
+        ts: i64,
+        run_id: &str,
+        skew: u64,
+    ) -> anyhow::Result<(String, Option<PendingSubjectBinding>)> {
         // 先判时间：成本更低，且让"过期"与"凭证错"在日志里分开
         self.check_timestamp(ts, skew)?;
         match self {
@@ -667,15 +690,19 @@ impl AuthProvider {
                 if secret.is_empty() {
                     // 与官方 frps 一致：token 为空 = 不做认证。
                     // 这是合法配置（靠网络隔离兜底），但要在启动日志里警告。
-                    return Ok(String::new());
+                    return Ok((String::new(), None));
                 }
                 let expected = crate::frp::msg::auth_key(secret, ts);
                 if !crate::frp::msg::constant_time_eq(&expected, cred) {
                     anyhow::bail!("token in login doesn't match token from configuration");
                 }
-                Ok(String::new())
+                Ok((String::new(), None))
             }
-            Self::Oidc(v) => v.remember_subject(cred, run_id),
+            Self::Oidc(v) => {
+                let subject = v.verify_token_subject(cred)?;
+                let pending = v.pending_binding(run_id, &subject);
+                Ok((subject, pending))
+            }
             Self::OidcUnavailable(e) => {
                 anyhow::bail!("OIDC 认证不可用（{e}），拒绝本次登录")
             }
@@ -747,6 +774,14 @@ impl AuthProvider {
     pub fn forget_session(&self, run_id: &str) {
         if let Self::Oidc(v) = self {
             v.forget_session(run_id);
+        }
+    }
+
+    /// 仅当绑定仍是 `generation` 这一代时才解除（同 run_id 已被新会话覆盖时，
+    /// 旧会话的延迟清理不能误删新绑定）。
+    pub fn forget_session_if(&self, run_id: &str, generation: SubjectGeneration) {
+        if let Self::Oidc(v) = self {
+            v.forget_session_if(run_id, generation);
         }
     }
 

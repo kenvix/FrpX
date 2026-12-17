@@ -407,6 +407,7 @@ pub(super) async fn handle_frp_stream(
                 udp_binary,
                 caps,
                 run_id: effective_run_id,
+                oidc_binding,
             }) => {
                 // 客户端带回的 run_id 是本次会话的实际标识（官方 frps 同样
                 // 优先使用 Login.run_id，而不是无条件新生成）。
@@ -437,6 +438,7 @@ pub(super) async fn handle_frp_stream(
                     role,
                     cfg,
                     registry,
+                    oidc_binding,
                 )
                 .await
             }

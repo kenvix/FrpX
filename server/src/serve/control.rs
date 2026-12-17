@@ -20,6 +20,7 @@ use std::{
 
 use anyhow::{Context, Result};
 use nfrp_common::{
+    auth::oidc::PendingSubjectBinding,
     config::ServerConfig,
     frp::{
         conn::FrpConn,
@@ -52,6 +53,7 @@ pub(super) async fn handle_control(
     role: nfrp_common::security::Role,
     cfg: Arc<ServerConfig>,
     registry: Arc<Registry>,
+    oidc_binding: Option<PendingSubjectBinding>,
 ) -> Result<()> {
     let sec = registry.security();
     let client_id = if login.client_id.is_empty() {
@@ -136,6 +138,9 @@ pub(super) async fn handle_control(
     // （连同它的代理表、监听器、端口、配额）挂到新控制连接上，
     // 而不是像 0.7.0 那样只回一个 ok=1 然后一切照旧重来。
     let mut resumed_session: Option<crate::registry::SuspendedSession> = None;
+    // 续传会话一旦 `reattach` 就立刻建好守卫（见下方）。放在块外是因为它
+    // 要一直活到控制循环结束。
+    let mut resumed_guard: Option<ClientGuard> = None;
     if let Some(st) = &nlink_state {
         info!(
             caps = %st.caps,
@@ -211,6 +216,20 @@ pub(super) async fn handle_control(
                         sess.client
                             .rebind_control(&run_id, req_tx.clone(), peer.ip());
                         registry.reattach(sess.client.clone());
+                        // 已经挂回在线表：**立刻**装好 ClientGuard。
+                        //
+                        // 后面还有 ResumeResp / Identity 等 `send_nlink` 可能失败
+                        // （比如回执里的代理名列表超过单帧上限、连接突然断开）。
+                        // 若等到函数末尾才建 guard，提前返回时 registry 里会留下
+                        // 一个没人回收的 ClientState，而名额（`sess.slot`）又随
+                        // 局部变量一起 drop —— 在线表有它、配额却不占，后续所有
+                        // 清理（端口 / vhost / visitor）也全部漏掉。守卫先建好 ⇒
+                        // 任何提前返回都由 Drop 按 owner 身份清理。
+                        resumed_guard = Some(ClientGuard::new_with_owner(
+                            registry.clone(),
+                            run_id.clone(),
+                            sess.client.clone(),
+                        ));
                         info!(
                             session = %st.session,
                             restored = restored.len(),
@@ -233,12 +252,6 @@ pub(super) async fn handle_control(
                     nfrp_common::nlink::frame::TAG_OK,
                     vec![u8::from(resumed_session.is_some())],
                 );
-            if resumed_session.is_some() {
-                resp = resp.with(
-                    nfrp_common::nlink::frame::TAG_DETAIL,
-                    restored.join("\n").into_bytes(),
-                );
-            }
             // 无论本次是否续传成功，都签发**下一轮**用的一次性令牌。
             //
             // 续传成功 ⇒ 客户端拿新令牌，下次断线用；旧令牌已在 consume 时作废。
@@ -257,6 +270,22 @@ pub(super) async fn handle_control(
                 resp = resp.with(
                     nfrp_common::nlink::frame::TAG_RESUME_TOKEN,
                     tok.into_bytes(),
+                );
+            }
+            if resumed_session.is_some() {
+                // 代理名可能多到让 `TAG_DETAIL` 超过单帧上限（8192）：0.7.1
+                // 起的客户端只会收到整帧 ResumeResp，服务端若直接 `send_nlink`
+                // 会在编码检查里报"扩展帧过大"，把一次本应成功的续传打断。
+                // 这条 detail 是信息性回执（客户端只读 ok / resume token），
+                // 因此按**整帧预算**裁到代理名边界以内；完整名单仍由客户端
+                // 随后的 ResumeCommit 对账。
+                let used = resp.encode().len();
+                let budget = nfrp_common::nlink::frame::MAX_FRAME.saturating_sub(
+                    used + 6, // TAG_DETAIL 的 TLV 头（tag 2 + len 4）
+                );
+                resp = resp.with(
+                    nfrp_common::nlink::frame::TAG_DETAIL,
+                    bounded_resume_detail(&restored, budget),
                 );
             }
             conn.send_nlink(&resp).await?;
@@ -358,7 +387,16 @@ pub(super) async fn handle_control(
     // 续传命中后，本次控制连接从"暂停"恢复为在线。
     client.set_suspended(false);
 
-    let mut _guard = ClientGuard::new_with_owner(registry.clone(), run_id.clone(), client.clone());
+    let mut _guard = resumed_guard.unwrap_or_else(|| {
+        ClientGuard::new_with_owner(registry.clone(), run_id.clone(), client.clone())
+    });
+    // OIDC 的 subject 绑定到这里才提交：上面的所有失败路径（RBAC 授权、
+    // `LoginResp` / NLink 帧发送、`max_clients` 拒绝，以及续传时的
+    // `send_nlink`）发生时 pending 还只是被 drop ⇒ 绑定表保持原样。
+    if let Some(pending) = oidc_binding {
+        let generation = pending.commit();
+        _guard.set_subject_generation(generation);
+    }
 
     let mut hb_ticker = tokio::time::interval(Duration::from_secs(5));
     let mut last_seen = Instant::now();
@@ -940,6 +978,41 @@ async fn handle_req_work_conn(conn: &mut FrpConn, client: &Arc<ClientState>) -> 
         conn.send_msg(&FrpMessage::ReqWorkConn).await?;
     }
     Ok(())
+}
+
+/// 把 ResumeResp 的 `TAG_DETAIL` 代理名单裁到 `budget` 字节以内。
+///
+/// 只按**整行（代理名）边界**截断，不切 UTF-8 字符；只有单个代理名本身就
+/// 超过预算时才会在字符边界处截短。`budget == 0` 返回空列表。
+///
+/// 为什么需要：`nlink::frame::MAX_FRAME`（8192）是单帧硬上限，而 ResumeResp
+/// 的 detail 是所有恢复代理名用 `\n` 拼起来的。代理多的会话会直接超过它，
+/// `send_nlink` 返回 "扩展帧过大" —— 但那条 detail 只用于信息展示，不该让
+/// 续传失败。裁到帧预算内（按名字边界）比让整条 ResumeResp 发送失败好。
+pub(super) fn bounded_resume_detail(names: &[String], budget: usize) -> Vec<u8> {
+    if budget == 0 {
+        return Vec::new();
+    }
+    let mut out = String::new();
+    for name in names {
+        let add = name.len() + usize::from(!out.is_empty());
+        if out.len() + add > budget {
+            if out.is_empty() {
+                // 单个名字就超预算：尽量保留一个合法 UTF-8 前缀。
+                let mut end = budget.min(name.len());
+                while !name.is_char_boundary(end) {
+                    end -= 1;
+                }
+                out.push_str(&name[..end]);
+            }
+            break;
+        }
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(name);
+    }
+    out.into_bytes()
 }
 
 /// `NewProxy` 的确定性指纹（续传复用判据）。

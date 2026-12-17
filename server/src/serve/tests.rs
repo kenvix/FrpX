@@ -26,7 +26,7 @@ use crate::{
 };
 
 use super::bridge::ConnGuard;
-use super::control::proxy_signature;
+use super::control::{bounded_resume_detail, handle_control, proxy_signature};
 use super::preauth::acquire_preauth_slot_with;
 use super::register::register_proxy;
 use super::work::{reject, reject_with};
@@ -72,6 +72,29 @@ fn client_with(conn_limit: Limit, registry: &Registry) -> Arc<ClientState> {
         false,
         nfrp_common::frp::WireVersion::V1,
         conn_limit,
+        backlog,
+        0,
+        proxy,
+        "127.0.0.1".parse::<std::net::IpAddr>().unwrap(),
+    ))
+}
+
+/// 指定 run_id 的测试客户端（用于 max_clients / OIDC 生命周期测试）。
+fn client_named(run_id: &str, registry: &Registry) -> Arc<ClientState> {
+    let (tx, rx) = mpsc::unbounded_channel::<CtrlCmd>();
+    std::mem::forget(rx);
+    let (_, backlog, proxy) = registry.limits().per_client();
+    Arc::new(ClientState::new(
+        run_id.into(),
+        run_id.into(),
+        String::new(),
+        tx,
+        Duration::from_secs(60),
+        Duration::from_secs(10),
+        Default::default(),
+        false,
+        nfrp_common::frp::WireVersion::V1,
+        Limit::unlimited(),
         backlog,
         0,
         proxy,
@@ -536,4 +559,208 @@ fn 守卫要记账流量() {
     }
     assert_eq!(r.metrics().bytes_up.get(), 1234);
     assert_eq!(r.metrics().bytes_down.get(), 5678);
+}
+
+// ==================================================================
+// Round 4 生命周期回归：停止 / 替换后的迟到注册、OIDC 绑定、续传帧上限
+// ==================================================================
+
+/// 已停止（被踢）或被同 run_id 新会话替换的客户端，不能再注册新代理。
+///
+/// 旧实现在控制循环等下一个 5s 心跳 tick 期间还会处理 NewProxy：端口 / vhost /
+/// visitor 照常登记，而 `ClientGuard::drop` 见 registry 里已经不是它就早退，
+/// 这些资源与 `max_clients` 名额全部泄漏。入口处直接拒绝是第一道闸。
+#[tokio::test]
+async fn 已停止或已被替换的客户端拒绝迟到注册() {
+    let registry = Arc::new(Registry::unlimited());
+    let cfg = Arc::new(ServerConfig::default());
+
+    let stopped = client_with(Limit::unlimited(), &registry);
+    stopped.stop();
+    let err = register_proxy(&cfg, &registry, &stopped, &tcp_proxy("late", 0))
+        .await
+        .expect_err("已停止的客户端不能再注册代理");
+    let text = err.to_string();
+    assert!(
+        text.contains("停止") || text.contains("替换"),
+        "错误要说明是已停止 / 已被替换：{text}"
+    );
+    assert_eq!(stopped.proxy_count(), 0);
+    assert!(
+        registry.reserved_ports().is_empty(),
+        "被拒的迟到注册不能留下端口占用"
+    );
+
+    // 同一 run_id 被新会话替换（`Registry::insert` 会 mark_replaced 旧对象）。
+    let old = client_with(Limit::unlimited(), &registry);
+    let old_slot = registry.insert(old.clone()).expect("登记旧会话");
+    old.set_limit_guard(Some(old_slot));
+    let fresh = client_with(Limit::unlimited(), &registry);
+    let fresh_slot = registry.insert(fresh.clone()).expect("同 run_id 替换");
+    fresh.set_limit_guard(Some(fresh_slot));
+    assert!(old.is_replaced());
+    let err = register_proxy(&cfg, &registry, &old, &tcp_proxy("late", 0))
+        .await
+        .expect_err("已被替换的客户端不能再注册代理");
+    let text = err.to_string();
+    assert!(
+        text.contains("停止") || text.contains("替换"),
+        "错误要说明是已停止 / 已被替换：{text}"
+    );
+    assert_eq!(old.proxy_count(), 0);
+    assert!(registry.reserved_ports().is_empty());
+    assert!(Arc::ptr_eq(&registry.get("run").unwrap(), &fresh));
+}
+
+/// `max_clients` 拒绝时，OIDC pending 绑定不能留表，也不能覆盖已有绑定。
+#[tokio::test]
+async fn oidc_max_clients_拒绝时不提交_subject_绑定() {
+    use nfrp_common::auth::oidc::{OidcVerifier, ServerOidcConfig};
+
+    let verifier = OidcVerifier::new(ServerOidcConfig {
+        issuer: "https://idp.test".into(),
+        ..Default::default()
+    })
+    .unwrap();
+    // 模拟同 run_id 上已有绑定（例如旧会话遗留 / 另一条登录路径）；
+    // 失败的登录不能把它覆盖成 bob，也不能留下新条目。
+    verifier.bind_subject_for_test("run-over-limit", "alice");
+    let pending = verifier
+        .pending_binding("run-over-limit", "bob")
+        .expect("run 非空时应构造 pending");
+
+    let registry = Arc::new(Registry::new(ServerLimits {
+        max_clients: 1,
+        ..Default::default()
+    }));
+    {
+        let sec = registry.security();
+        *sec.auth.write().unwrap_or_else(|e| e.into_inner()) =
+            nfrp_common::security::AuthProvider::Oidc(verifier.clone());
+    }
+    let _keep = registry
+        .insert(client_named("already-online", &registry))
+        .expect("第一个客户端应当能登记");
+    let (server_io, _client_io) = tokio::io::duplex(64 * 1024);
+    let conn = FrpConn::new(Box::pin(server_io), nfrp_common::frp::WireVersion::V1);
+    let res = handle_control(
+        conn,
+        nfrp_common::frp::msg::Login::default(),
+        "run-over-limit".into(),
+        false,
+        Default::default(),
+        nfrp_common::frp::WireVersion::V1,
+        "127.0.0.1:41000".parse().unwrap(),
+        nfrp_common::security::Role::unrestricted(),
+        Arc::new(ServerConfig::default()),
+        registry.clone(),
+        Some(pending),
+    )
+    .await;
+    assert!(res.is_err(), "max_clients 满时必须拒绝登录");
+    assert_eq!(registry.client_count(), 1, "被拒会话不能留在 online 表");
+    assert_eq!(
+        verifier.subject_for("run-over-limit").as_deref(),
+        Some("alice"),
+        "max_clients 失败不能覆盖同 run_id 的已有绑定"
+    );
+    assert_eq!(verifier.subject_count(), 1, "不能留下孤儿绑定");
+}
+
+/// 成功登记的 OIDC 会话：绑定在登记（控 guard 装好）后才提交，控制连接退出时
+/// 由 `ClientGuard` 清掉。
+#[tokio::test]
+async fn oidc_控制会话登记后提交绑定_退出时清理() {
+    use nfrp_common::auth::oidc::{OidcVerifier, ServerOidcConfig};
+
+    let verifier = OidcVerifier::new(ServerOidcConfig {
+        issuer: "https://idp.test".into(),
+        ..Default::default()
+    })
+    .unwrap();
+    let pending = verifier
+        .pending_binding("run-ok", "bob")
+        .expect("run 非空时应构造 pending");
+
+    let registry = Arc::new(Registry::unlimited());
+    {
+        let sec = registry.security();
+        *sec.auth.write().unwrap_or_else(|e| e.into_inner()) =
+            nfrp_common::security::AuthProvider::Oidc(verifier.clone());
+    }
+    let (server_io, client_io) = tokio::io::duplex(64 * 1024);
+    let conn = FrpConn::new(Box::pin(server_io), nfrp_common::frp::WireVersion::V1);
+    let task = tokio::spawn(handle_control(
+        conn,
+        nfrp_common::frp::msg::Login::default(),
+        "run-ok".into(),
+        false,
+        Default::default(),
+        nfrp_common::frp::WireVersion::V1,
+        "127.0.0.1:41001".parse().unwrap(),
+        nfrp_common::security::Role::unrestricted(),
+        Arc::new(ServerConfig::default()),
+        registry.clone(),
+        Some(pending),
+    ));
+
+    // 等登记 + 提交完成（同步段，不应等太久）。
+    let mut ready = false;
+    for _ in 0..200 {
+        if registry.get("run-ok").is_some()
+            && verifier.subject_for("run-ok").as_deref() == Some("bob")
+        {
+            ready = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(ready, "成功登记后应能看到在线客户端与已提交的 OIDC 绑定");
+
+    // 关闭对端控制连接：控制循环退出 → guard drop → 摘表 + 清绑定。
+    drop(client_io);
+    let _ = tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .expect("控制任务应随对端关闭退出")
+        .expect("控制任务不应 panic");
+    assert!(
+        registry.get("run-ok").is_none(),
+        "会话退出后必须从在线表摘除"
+    );
+    assert_eq!(
+        verifier.subject_for("run-ok"),
+        None,
+        "会话退出后 OIDC 绑定必须被清掉"
+    );
+}
+
+/// ResumeResp 的代理名单 detail 超过单帧上限时必须按预算裁剪，而不是让
+/// `send_nlink` 直接失败（否则续传成功路径会被一个"信息性"字段打断）。
+#[test]
+fn 续传回执名单按预算截断且不切字符() {
+    let names: Vec<String> = (0..200)
+        .map(|i| format!("user.{i}-{}", "代理".repeat(8)))
+        .collect();
+    let out = bounded_resume_detail(&names, 300);
+    assert!(out.len() <= 300, "裁剪后必须落在预算内：{}", out.len());
+    let text = String::from_utf8(out).expect("裁剪不能破坏 UTF-8");
+    assert!(!text.is_empty());
+    for line in text.lines() {
+        assert!(
+            names.iter().any(|n| n == line),
+            "正常预算下应只保留完整的代理名：{line}"
+        );
+    }
+    assert!(text.lines().count() < names.len(), "应当确实发生了截断");
+
+    // 预算为 0：不能返回任何字节。
+    assert!(bounded_resume_detail(&names, 0).is_empty());
+    // 预算充足：完整名单，逐行一致。
+    let full = bounded_resume_detail(&names, 1_000_000);
+    assert_eq!(String::from_utf8(full).unwrap(), names.join("\n"));
+    // 单个名字本身超过预算：保留合法 UTF-8 前缀，且不超过预算。
+    let huge = vec!["代理名".repeat(100)];
+    let out = bounded_resume_detail(&huge, 8);
+    assert!(out.len() <= 8);
+    assert!(std::str::from_utf8(&out).is_ok());
 }

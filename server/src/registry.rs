@@ -311,12 +311,42 @@ impl Registry {
         c
     }
 
+    /// 仅当在线表里该 `run_id` 仍指向 `owner` 时才摘除。
+    ///
+    /// 与先 `get` 再 `remove` 相比，身份判断与摘表在同一把锁内完成：同 run_id
+    /// 的新会话若刚好在两者之间 `insert`，不会把新会话误摘掉。返回 `None`
+    /// 表示在线表已不归这个 owner（被踢 / 被替换），调用方按对象身份清理。
+    pub fn remove_if_owner(
+        &self,
+        run_id: &str,
+        owner: &Arc<ClientState>,
+    ) -> Option<Arc<ClientState>> {
+        let c = {
+            let mut g = self.clients.lock().unwrap_or_else(|e| e.into_inner());
+            if !g.get(run_id).is_some_and(|c| Arc::ptr_eq(c, owner)) {
+                return None;
+            }
+            g.remove(run_id)
+        };
+        if let Some(c) = &c {
+            self.metrics().clients_active.dec();
+            self.cleanup_client(c);
+        }
+        c
+    }
+
     /// 回收一个客户端的全部外部资源（代理 / 域名 / visitor / 端口）。
     ///
     /// **不**负责从 `clients` 表里摘除，也**不**动 `clients_active`：
     /// 这两件事由调用方按语义处理 —— 正常下线要在摘表后减一次；
     /// 续传过期回收时它早就不在表里了，不能再减。
     fn cleanup_client(&self, c: &Arc<ClientState>) {
+        // 从在线表摘除 / 被替换 / 被踢 ⇒ 立刻归还 `max_clients` 名额。
+        // 不能等最后一个 `Arc<ClientState>` 释放：迟到的端口后端 / vhost /
+        // visitor 记录可能还持有旧对象，名额就会被一起钉住（即使在线表与
+        // `clients_active` 都已经减过）。同 run_id 替换时名额已先被
+        // `Registry::insert` 移到新 ClientState，这里的 take 返回 None。
+        c.take_limit_guard();
         // 这个客户端被回收时还挂着几个代理，`proxies_active` 就得减几个。
         //
         // 客户端**主动**关代理走的是 `CloseProxy`，那条路径自己已经减过了；
@@ -804,15 +834,18 @@ impl Drop for LoadGuard {
     }
 }
 
-/// 两个 `ClientState` 是不是**同一个控制会话**。
+/// 两个 `ClientState` 是不是**同一个控制会话实例**。
 ///
-/// 同一个连接上的对象必然 `Arc::ptr_eq`；跨重连时靠 `run_id` 认亲
-/// （`run_id` 由服务端在 `LoginResp` 里下发，同一次会话内不变）。
+/// **只用 `Arc::ptr_eq`**，不再退回比 `run_id`：同一个 `run_id` 可能在同一时刻
+/// 存在两个 `ClientState`（旧会话已被新控制连接替换、但旧控制循环还没退出）。
+/// 若按 `run_id` 认亲，旧会话迟到的注册 / 清理会误摘新会话的端口后端
+/// （甚至把新会话刚注册的同名代理删掉）。同一会话的续传复用同一个 `Arc`，
+/// 同 `run_id` 的新连接则由 `Registry::insert` 先 `cleanup_client(old)` 再登记。
 ///
 /// 注意这是"客户端级"的判据，**不能**用来判断"同一个代理" ——
 /// 一个客户端可以注册多个代理，判代理要再加上 `proxy_name`。
 fn same_client(a: &Arc<ClientState>, b: &Arc<ClientState>) -> bool {
-    Arc::ptr_eq(a, b) || a.run_id() == b.run_id()
+    Arc::ptr_eq(a, b)
 }
 
 /// 端口申领的结果。
@@ -1073,6 +1106,11 @@ pub struct ClientGuard {
     /// 创建本 guard 的客户端实例。同 run_id 被新控制连接替换后，旧 guard
     /// 不能把新会话从 registry 移除（对象身份比较）。
     owner: Option<Arc<ClientState>>,
+    /// 本会话提交的 OIDC subject 绑定代次（token 模式为 `None`）。
+    ///
+    /// 退出时只清这一代：同 run_id 的新会话可能已经提交了新一代绑定，旧 guard
+    /// 的延迟 drop 不能把它误删。
+    subject_generation: Option<nfrp_common::auth::oidc::SubjectGeneration>,
 }
 
 impl ClientGuard {
@@ -1081,6 +1119,7 @@ impl ClientGuard {
             registry,
             run_id: Some(run_id),
             owner: None,
+            subject_generation: None,
         }
     }
 
@@ -1093,7 +1132,16 @@ impl ClientGuard {
             registry,
             run_id: Some(run_id),
             owner: Some(owner),
+            subject_generation: None,
         }
+    }
+
+    /// 记录本会话成功提交的 OIDC subject 绑定代次。
+    pub fn set_subject_generation(
+        &mut self,
+        generation: nfrp_common::auth::oidc::SubjectGeneration,
+    ) {
+        self.subject_generation = Some(generation);
     }
 
     /// 续传：会话不结束，别在 drop 时把监听器 / 端口一起带走。
@@ -1112,30 +1160,31 @@ impl Drop for ClientGuard {
         let Some(run_id) = self.run_id.take() else {
             return;
         };
-        if let Some(owner) = &self.owner {
-            let still_owner = self
-                .registry
-                .get(&run_id)
-                .is_some_and(|current| Arc::ptr_eq(&current, owner));
-            if !still_owner {
-                return;
-            }
+        let Some(owner) = self.owner.as_ref() else {
+            // 旧式无 owner 的用法（测试 / 嵌入方）：保持原语义。
+            self.registry.remove(&run_id);
+            self.registry.security().forget_session(&run_id);
+            return;
+        };
+        if self.registry.remove_if_owner(&run_id, owner).is_none() {
+            // 在线表里已经不是它：要么被面板踢出（`remove` 先摘掉了），要么已被
+            // 同 run_id 的新控制连接替换。不能按 run_id 再删一次（会误删新会话），
+            // 但旧会话停止前（最多等一个 5s 心跳 tick）仍可能收到迟到的 NewProxy，
+            // 那些端口 / vhost / visitor 记录还挂在旧对象上 —— 按对象身份清理。
+            // `cleanup_client` 内部只用 `Arc::ptr_eq`，不会碰新会话的同名条目。
+            self.registry.cleanup_client(owner);
         }
-        self.registry.remove(&run_id);
-        // **会话结束时清掉 OIDC 的 subject 绑定**。
+        // 名额（`max_clients`）已由 `cleanup_client` 在摘表 / 替换 / 清理时
+        // 从 ClientState 里 take 并归还，不会随迟到的 Arc 一起泄漏。
         //
-        // `forget_session` 早就写好（`security.rs` / `guard.rs` / `oidc.rs`），
-        // 但**除了一处单测，全仓没有任何生产调用点** ⇒
-        // `OidcVerifier::subjects` 这张 `run_id -> sub` 表
-        // **每个 OIDC 会话泄漏一条，直到进程重启**。
-        //
-        // 泄漏的量很小（一条 map 条目），但它同时意味着：
-        // 已经登出的 run_id 仍能在表里查到绑定关系 —— 而 `run_id` 是会被复用的
-        // 语义符号，留着旧绑定没有任何好处。
-        //
-        // 放在 `Drop` 里是为了**覆盖所有退出路径**（正常断开、被踢、panic 展开），
-        // 与上面 `remove` 同一个位置，不会漏。
-        self.registry.security().forget_session(&run_id);
+        // **只清自己这一代的 OIDC subject 绑定**。旧实现只在 still_owner 时清，
+        // 被踢的会话会留下绑定；而无条件按 run_id 清又会在同 run_id 已有新会话
+        // 提交新绑定时误删新绑定。代次判断同时解决两边。
+        if let Some(generation) = self.subject_generation {
+            self.registry
+                .security()
+                .forget_session_if(&run_id, generation);
+        }
     }
 }
 
@@ -1937,5 +1986,254 @@ mod tests {
         let (c2, b2, p2) = ServerLimits::default().per_client();
         assert!(!c2.is_enabled() && !b2.is_enabled() && !p2.is_enabled());
         let _ = pool::dummy_client("unused");
+    }
+
+    /// 同 run_id 被新会话替换后，旧 guard 的延迟 drop 仍要按对象身份回收旧会话
+    /// 的迟到资源（端口 / 域名 / visitor），且**不能**碰新会话的同 run_id 条目。
+    #[test]
+    fn 旧会话_guard_迟到资源按对象身份回收不碰新会话() {
+        use crate::vhost::{VhostKind, VhostRoute};
+        use crate::visitor::VisitorEntry;
+
+        let r = Arc::new(Registry::unlimited());
+        let table = Arc::new(VhostTable::default());
+        r.attach_vhosts(table.clone());
+
+        let old = client_with_user("bob", "run-same");
+        let new = client_with_user("bob", "run-same");
+        let old_slot = r.insert(old.clone()).expect("登记旧会话");
+        old.set_limit_guard(Some(old_slot));
+        let old_guard = ClientGuard::new_with_owner(r.clone(), "run-same".into(), old.clone());
+
+        // 同 run_id 新会话替换：insert 会标记 old replaced 并回收它当时的资源。
+        let new_slot = r.insert(new.clone()).expect("同 run_id 替换");
+        new.set_limit_guard(Some(new_slot));
+        assert!(old.is_replaced());
+
+        // 新会话先注册：端口（组）/ visitor / 域名
+        let ns = new.reserve_proxy().expect("新会话名额充足");
+        new.add_proxy("same-name".into(), Some(6310), ns);
+        assert_eq!(
+            r.reserve_port(6310, "g", "", "same-name", new.clone())
+                .unwrap(),
+            PortClaim::Fresh
+        );
+        r.visitors
+            .register(VisitorEntry {
+                proxy_name: "new.vis".into(),
+                secret_key: "sk".into(),
+                allow_users: vec![],
+                provider_user: "bob".into(),
+                client: new.clone(),
+                proxy_type: "stcp".into(),
+            })
+            .expect("注册新 visitor");
+        table
+            .register(Arc::new(VhostRoute {
+                proxy_name: "new.host".into(),
+                client: new.clone(),
+                domain: "new.example.com".into(),
+                locations: vec!["/".into()],
+                http_user: String::new(),
+                http_pwd: String::new(),
+                route_by_http_user: String::new(),
+                rewrite_host: String::new(),
+                req_headers: Default::default(),
+                resp_headers: Default::default(),
+                kind: VhostKind::Http,
+            }))
+            .expect("注册新域名");
+
+        // 旧会话被替换后才到达的注册（模拟 5s tick 窗口里的 NewProxy）：
+        // 端口 / 组名 / 代理名都故意与新会话相同 —— 旧实现按 run_id 认亲会
+        // 把新会话的后端一起摘掉。
+        let os = old.reserve_proxy().expect("旧会话名额充足");
+        old.add_proxy("same-name".into(), Some(6310), os);
+        assert_eq!(
+            r.reserve_port(6310, "g", "", "same-name", old.clone())
+                .unwrap(),
+            PortClaim::Joined
+        );
+        r.visitors
+            .register(VisitorEntry {
+                proxy_name: "old.vis".into(),
+                secret_key: "sk".into(),
+                allow_users: vec![],
+                provider_user: "bob".into(),
+                client: old.clone(),
+                proxy_type: "stcp".into(),
+            })
+            .expect("注册旧 visitor");
+        table
+            .register(Arc::new(VhostRoute {
+                proxy_name: "old.host".into(),
+                client: old.clone(),
+                domain: "old.example.com".into(),
+                locations: vec!["/".into()],
+                http_user: String::new(),
+                http_pwd: String::new(),
+                route_by_http_user: String::new(),
+                rewrite_host: String::new(),
+                req_headers: Default::default(),
+                resp_headers: Default::default(),
+                kind: VhostKind::Http,
+            }))
+            .expect("注册旧域名");
+        assert_eq!(
+            r.backend_count(6310),
+            2,
+            "前置：旧会话的迟到后端确实加进去了"
+        );
+
+        drop(old_guard);
+
+        assert!(
+            Arc::ptr_eq(&r.get("run-same").expect("新会话还在"), &new),
+            "旧 guard 不能把新会话从在线表摘掉"
+        );
+        assert_eq!(new.proxy_names(), vec!["same-name".to_string()]);
+        assert_eq!(r.backend_count(6310), 1, "只摘旧会话的迟到成员");
+        let backend = r.pick(6310).expect("端口应仍有新会话后端");
+        assert!(
+            Arc::ptr_eq(&backend.client, &new),
+            "留下的必须是新会话的后端"
+        );
+        assert!(r.visitors.get("new.vis").is_some());
+        assert!(r.visitors.get("old.vis").is_none());
+        assert!(table
+            .lookup("new.example.com", "/", None, VhostKind::Http)
+            .is_some());
+        assert!(table
+            .lookup("old.example.com", "/", None, VhostKind::Http)
+            .is_none());
+        assert_eq!(old.proxy_count(), 0, "旧会话迟到的代理记录必须清空");
+    }
+
+    /// 被面板踢出（在线表已摘）后：`max_clients` 名额在摘表时就归还；
+    /// 旧会话的迟到资源仍要在 guard drop 时按对象身份回收（不能等 Arc 释放，
+    /// 否则会被端口记录永久持有）。
+    #[test]
+    fn 被踢客户端_名额摘表即归还_迟到资源在_guard_drop_时回收() {
+        let r = Arc::new(Registry::new(ServerLimits {
+            max_clients: 1,
+            ..Default::default()
+        }));
+        let old = client("kicked");
+        let slot = r.insert(old.clone()).expect("第一个客户端");
+        old.set_limit_guard(Some(slot));
+        let guard = ClientGuard::new_with_owner(r.clone(), "kicked".into(), old.clone());
+
+        // 模拟 admin::kick：先 remove（内部 cleanup_client + stop）。
+        let removed = r.remove("kicked").expect("remove");
+        assert!(Arc::ptr_eq(&removed, &old));
+        drop(removed);
+
+        // 名额在 `cleanup_client` 里就归还了（不能等最后一个 Arc 释放）：
+        // 同 run_id 的新会话必须能立刻重新登录。
+        let replacement = client("kicked");
+        let replacement_slot = r
+            .insert(replacement.clone())
+            .expect("旧会话的 max_clients 名额必须在摘表时就归还");
+        replacement.set_limit_guard(Some(replacement_slot));
+        let rs = replacement.reserve_proxy().expect("新会话名额充足");
+        replacement.add_proxy("fresh.web".into(), Some(6411), rs);
+        assert_eq!(
+            r.reserve_port(6411, "", "", "fresh.web", replacement.clone())
+                .unwrap(),
+            PortClaim::Fresh
+        );
+
+        // 迟到注册（直接走底层，绕过已停止拒绝）：端口表持有旧 ClientState 的 Arc。
+        let os = old.reserve_proxy().expect("旧会话名额充足");
+        old.add_proxy("late.web".into(), Some(6410), os);
+        assert_eq!(
+            r.reserve_port(6410, "", "", "late.web", old.clone())
+                .unwrap(),
+            PortClaim::Fresh
+        );
+
+        drop(guard);
+
+        assert_eq!(old.proxy_count(), 0);
+        assert!(!r.reserved_ports().contains(&6410), "迟到端口必须回收");
+        assert!(
+            r.reserved_ports().contains(&6411),
+            "新会话的端口不能被旧 guard 误删"
+        );
+        assert!(
+            Arc::ptr_eq(&r.get("kicked").expect("新会话还在"), &replacement),
+            "旧 guard 不能把同 run_id 的新会话摘掉"
+        );
+        assert_eq!(replacement.proxy_count(), 1, "新会话的代理记录必须原样保留");
+    }
+
+    /// OIDC 绑定按代次清理：旧 guard 不误删同 run_id 新会话的绑定；
+    /// 被踢的旧 guard 仍会清掉自己那一代。
+    #[test]
+    fn oidc_绑定按代次清理_旧_guard_不误删新会话_被踢仍清自己() {
+        use nfrp_common::auth::oidc::{OidcVerifier, ServerOidcConfig};
+        use nfrp_common::security::AuthProvider;
+
+        let r = Arc::new(Registry::unlimited());
+        let verifier = OidcVerifier::new(ServerOidcConfig {
+            issuer: "https://idp.example".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        {
+            let sec = r.security();
+            let mut slot = sec.auth.write().unwrap_or_else(|e| e.into_inner());
+            *slot = AuthProvider::Oidc(verifier.clone());
+        }
+
+        // 被同 run_id 新连接替换：旧 guard 的延迟 drop 不能删新绑定。
+        let old_gen = verifier.bind_subject_for_test("run-same", "alice");
+        let old = client("run-same");
+        let old_slot = r.insert(old.clone()).expect("登记旧会话");
+        old.set_limit_guard(Some(old_slot));
+        let mut old_guard = ClientGuard::new_with_owner(r.clone(), "run-same".into(), old.clone());
+        old_guard.set_subject_generation(old_gen);
+
+        let new = client("run-same");
+        let new_slot = r.insert(new.clone()).expect("同 run_id 替换");
+        new.set_limit_guard(Some(new_slot));
+        let new_gen = verifier
+            .pending_binding("run-same", "bob")
+            .expect("run 非空")
+            .commit();
+        let mut new_guard = ClientGuard::new_with_owner(r.clone(), "run-same".into(), new.clone());
+        new_guard.set_subject_generation(new_gen);
+
+        drop(old_guard);
+        assert_eq!(
+            verifier.subject_for("run-same").as_deref(),
+            Some("bob"),
+            "旧代次清理不得误删新会话绑定"
+        );
+        assert!(
+            Arc::ptr_eq(&r.get("run-same").unwrap(), &new),
+            "旧 guard 不能把新会话摘掉"
+        );
+        drop(new_guard);
+        assert_eq!(
+            verifier.subject_for("run-same"),
+            None,
+            "新会话退出后必须清掉自己的绑定"
+        );
+
+        // 被踢（在线表里已没有）时，旧 guard 仍要清掉自己那一代绑定。
+        let gen = verifier.bind_subject_for_test("run-kick", "carol");
+        let kicked = client("run-kick");
+        let slot = r.insert(kicked.clone()).expect("登记");
+        kicked.set_limit_guard(Some(slot));
+        let mut kguard = ClientGuard::new_with_owner(r.clone(), "run-kick".into(), kicked.clone());
+        kguard.set_subject_generation(gen);
+        r.remove("run-kick");
+        drop(kguard);
+        assert_eq!(
+            verifier.subject_for("run-kick"),
+            None,
+            "被踢会话的绑定必须清掉"
+        );
     }
 }

@@ -85,6 +85,14 @@ pub(crate) async fn register_proxy(
     if m.proxy_name.is_empty() {
         anyhow::bail!("代理名为空");
     }
+    // 已停止（被面板踢出）或已被同 run_id 新控制连接替换的会话，不能再开
+    // 新资源。控制循环在收到 `stop()` / 替换信号后，要等到下一个 5s 心跳
+    // tick 才会退出；这期间仍可能收到 `NewProxy`。此时 registry 的在线表
+    // 已经不再指向这个 ClientState，放行会让迟到的端口 / vhost / visitor
+    // 记录失去回收者（见 `ClientGuard::drop` 的 owner 分支）。
+    if client.is_stopped() || client.is_replaced() {
+        anyhow::bail!("客户端已停止或已被替换，拒绝注册新代理");
+    }
     // 续传复用：只有"本次控制连接是续传出来的"才允许跳过重新绑定。
     // 指纹覆盖端口 / 域名 / 密钥等全部字段 —— 同名但配置改过时必须重新注册，
     // 否则用户改了端口却仍指向旧监听器，且不会有任何报错。
@@ -169,6 +177,21 @@ pub(crate) async fn register_proxy(
     };
     // 记下回给客户端的地址 + 指纹：续传时据此判断"同名同配置，直接复用"。
     if let Ok(addr) = &result {
+        // 注册过程中（bind / resolve 等 await）也可能被踢或被新连接替换。
+        // 这里再确认一次，避免把资源留给一个已经不在线表里的 ClientState。
+        // 注意此时调用方还没为这条代理加 `proxies_active`，所以回滚只摘资源、
+        // 不碰指标（与 `close_proxy_by_name` 不同）。
+        if client.is_stopped() || client.is_replaced() {
+            registry.visitors.remove(client, &m.proxy_name);
+            if let Some(t) = registry.vhosts() {
+                t.remove_proxy(client, &m.proxy_name);
+            }
+            let port = client.stop_proxy(&m.proxy_name);
+            if let Some(port) = port {
+                registry.release_port(port, client, &m.proxy_name);
+            }
+            anyhow::bail!("客户端已停止或已被替换，代理注册已回滚");
+        }
         client.set_proxy_registration(&m.proxy_name, addr.clone(), signature);
     }
     result.map(|remote_addr| RegisterOutcome {

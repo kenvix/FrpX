@@ -33,6 +33,7 @@
 //! RS256/384/512、PS256/384/512、ES256/ES384。`none` **明确拒绝**
 //! （经典的 alg 混淆攻击就是拿 `none` 伪造 token）。
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -313,7 +314,57 @@ pub struct OidcVerifier {
     ///
     /// 现在改成 `run_id → sub` 的二维绑定：每个会话只认**自己在登录时**
     /// 用过的那个 subject。并且登出/断开时可以精确移除，不再无限增长。
-    subjects: RwLock<std::collections::HashMap<String, String>>,
+    ///
+    /// 值里带一个**绑定代次**：同一个 run_id 会被不同会话先后绑定（同 run_id
+    /// 替换、被踢后同 run_id 重登），旧会话的 `ClientGuard` 可能在新会话提交
+    /// 之后才 drop —— 只按 run_id 无条件删会把新会话的绑定误清掉。
+    subjects: RwLock<std::collections::HashMap<String, SubjectBinding>>,
+    /// 绑定代次发号器。
+    next_binding_generation: AtomicU64,
+}
+
+/// 绑定表里的一条：subject 与写入它的会话代次。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SubjectBinding {
+    subject: String,
+    generation: SubjectGeneration,
+}
+
+/// 一次已提交的 OIDC subject 绑定的代次令牌。
+///
+/// 由 [`PendingSubjectBinding::commit`] 返回，交给控制连接的 `ClientGuard`。
+/// 会话退出时只在"表里仍是这一代"时才删除绑定：如果同 run_id 的新会话已经
+/// 提交了新一代绑定，旧 guard 的延迟 drop 不会误删新会话的绑定。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SubjectGeneration(u64);
+
+/// 一次已通过验签、但**尚未写入**绑定表的会话绑定。
+///
+/// 握手阶段只验签并返回它；真正写表的时点由控制连接决定 —— 只有在
+/// `Registry::insert` / 续传 `reattach` 成功并装好 `ClientGuard` 之后才调用
+/// [`PendingSubjectBinding::commit`]。在那之前发生的任何失败（RBAC 授权拒绝、
+/// `LoginResp` 发送失败、`max_clients` 拒绝、NLink 帧发送失败）都只是把这个值
+/// drop 掉 ⇒ 绑定表保持原样：既不会留下孤儿绑定，也不会覆盖同 run_id 上
+/// 另一个仍在线的会话的绑定。
+pub struct PendingSubjectBinding {
+    verifier: Arc<OidcVerifier>,
+    run_id: String,
+    subject: String,
+}
+
+impl PendingSubjectBinding {
+    pub fn subject(&self) -> &str {
+        &self.subject
+    }
+
+    pub fn run_id(&self) -> &str {
+        &self.run_id
+    }
+
+    /// 真正写入绑定表，返回本会话清理绑定用的代次令牌。
+    pub fn commit(self) -> SubjectGeneration {
+        self.verifier.install_subject(&self.run_id, &self.subject)
+    }
 }
 
 impl OidcVerifier {
@@ -326,6 +377,7 @@ impl OidcVerifier {
             jwks_uri: RwLock::new(None),
             jwks: RwLock::new(None),
             subjects: RwLock::new(Default::default()),
+            next_binding_generation: AtomicU64::new(0),
         }))
     }
 
@@ -590,24 +642,81 @@ impl OidcVerifier {
     ///
     /// 之后该 run_id 上的心跳 / 新工作连接必须用同一个 subject 的 token。
     /// `run_id` 为空时退化为"只验签、不绑定"（调用方在无法提供会话标识时使用）。
+    ///
+    /// 这是**立即写入**的版本（非控制连接登录 / 兼容旧调用方用）。控制连接
+    /// 登录走 [`crate::security::AuthProvider::verify_login_pending`] 的两阶段
+    /// 版本，避免失败登录留下或覆盖绑定。
     pub fn remember_subject(&self, token: &str, run_id: &str) -> Result<String> {
-        let payload = self.verify_token(token)?;
-        let sub = payload
-            .get("sub")
-            .and_then(|x| x.as_str())
-            .ok_or_else(|| anyhow!("token 里没有 sub"))?
-            .to_string();
+        let sub = self.verify_token_subject(token)?;
         if !run_id.is_empty() {
-            let mut g = self.subjects.write().unwrap_or_else(|e| e.into_inner());
-            g.insert(run_id.to_string(), sub.clone());
+            self.install_subject(run_id, &sub);
         }
         Ok(sub)
+    }
+
+    /// 验签并取出 `sub`，**不**写绑定表。
+    pub(crate) fn verify_token_subject(&self, token: &str) -> Result<String> {
+        let payload = self.verify_token(token)?;
+        payload
+            .get("sub")
+            .and_then(|x| x.as_str())
+            .map(str::to_string)
+            .ok_or_else(|| anyhow!("token 里没有 sub"))
+    }
+
+    fn install_subject(&self, run_id: &str, subject: &str) -> SubjectGeneration {
+        let generation =
+            SubjectGeneration(self.next_binding_generation.fetch_add(1, Ordering::Relaxed) + 1);
+        let mut g = self.subjects.write().unwrap_or_else(|e| e.into_inner());
+        g.insert(
+            run_id.to_string(),
+            SubjectBinding {
+                subject: subject.to_string(),
+                generation,
+            },
+        );
+        generation
+    }
+
+    /// 构造一个**尚未写入绑定表**的会话绑定。`run_id` 为空时不绑定。
+    pub fn pending_binding(
+        self: &Arc<Self>,
+        run_id: &str,
+        subject: &str,
+    ) -> Option<PendingSubjectBinding> {
+        if run_id.is_empty() {
+            return None;
+        }
+        Some(PendingSubjectBinding {
+            verifier: Arc::clone(self),
+            run_id: run_id.to_string(),
+            subject: subject.to_string(),
+        })
     }
 
     /// 会话结束时解除绑定（避免这张表无限增长）。
     pub fn forget_session(&self, run_id: &str) {
         let mut g = self.subjects.write().unwrap_or_else(|e| e.into_inner());
         g.remove(run_id);
+    }
+
+    /// 仅当绑定仍是 `generation` 这一代时才解除。
+    ///
+    /// 同 run_id 已被新会话覆盖时，旧会话的延迟清理不能把新绑定删掉。
+    pub fn forget_session_if(&self, run_id: &str, generation: SubjectGeneration) {
+        let mut g = self.subjects.write().unwrap_or_else(|e| e.into_inner());
+        if g.get(run_id).is_some_and(|b| b.generation == generation) {
+            g.remove(run_id);
+        }
+    }
+
+    /// 当前绑定到该 run_id 的 subject（诊断 / 测试用）。
+    pub fn subject_for(&self, run_id: &str) -> Option<String> {
+        self.subjects
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(run_id)
+            .map(|b| b.subject.clone())
     }
 
     /// **仅测试用** —— 直接往绑定表里塞一条，模拟"该会话登录成功过"。
@@ -619,9 +728,8 @@ impl OidcVerifier {
     /// 不加 `#[cfg(test)]`：`server` crate 的测试也要用它
     ///   （验证 `ClientGuard::drop` 确实调了 `forget_session`）。
     ///   名字带 `_for_test` 表明意图，生产代码不该调用。
-    pub fn bind_subject_for_test(&self, run_id: &str, sub: &str) {
-        let mut g = self.subjects.write().unwrap_or_else(|e| e.into_inner());
-        g.insert(run_id.to_string(), sub.to_string());
+    pub fn bind_subject_for_test(&self, run_id: &str, sub: &str) -> SubjectGeneration {
+        self.install_subject(run_id, sub)
     }
 
     /// 校验"登录之后"的 token：必须验签通过，且 subject 与**本会话**
@@ -641,7 +749,7 @@ impl OidcVerifier {
             // 没有会话标识可绑：只能要求该 sub 至少登录过（旧行为）。
             // 正常路径不会走到这里 —— 调用方都会带上 run_id。
             let g = self.subjects.read().unwrap_or_else(|e| e.into_inner());
-            if !g.values().any(|s| s == sub) {
+            if !g.values().any(|b| b.subject == sub) {
                 bail!("{what} 的 token subject [{sub}] 与登录时的不一致");
             }
             return Ok(sub.to_string());
@@ -649,10 +757,11 @@ impl OidcVerifier {
 
         let g = self.subjects.read().unwrap_or_else(|e| e.into_inner());
         match g.get(run_id) {
-            Some(bound) if bound == sub => Ok(sub.to_string()),
+            Some(bound) if bound.subject == sub => Ok(sub.to_string()),
             Some(bound) => bail!(
-                "{what} 的 token subject [{sub}] 与本会话登录时的 [{bound}] 不一致：\
-                 同一个连接上的后续消息必须用同一身份的 token"
+                "{what} 的 token subject [{sub}] 与本会话登录时的 [{}] 不一致：\
+                 同一个连接上的后续消息必须用同一身份的 token",
+                bound.subject
             ),
             None => bail!(
                 "{what} 的 token subject [{sub}] 没有对应的已登录会话 [{run_id}]：\
@@ -667,6 +776,63 @@ impl OidcVerifier {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .len()
+    }
+
+    /// **仅测试用**：装一把临时 P-256 密钥并签发一个 `sub` 指定的合法 token。
+    ///
+    /// 真实 IdP 的端到端用例在 `tests/oidc_idp_e2e.rs`；这里给单元测试一个
+    /// 不依赖网络、但走完整 `verify_token` 路径的合法 token，用于验证
+    /// "授权失败 / max_clients 失败不留下绑定" 等生命周期问题。
+    /// 生产代码不应调用。
+    pub fn issue_token_for_test(&self, sub: &str) -> String {
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        use base64::Engine as _;
+        use ring::rand::SystemRandom;
+        use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_FIXED_SIGNING};
+
+        let rng = SystemRandom::new();
+        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng)
+            .expect("生成测试 P-256 私钥");
+        let pair = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref(), &rng)
+            .expect("载入测试 P-256 私钥");
+        let public = pair.public_key().as_ref();
+        assert_eq!(public.len(), 65, "P-256 未压缩公钥必须是 65 字节");
+        let b64 = |b: &[u8]| URL_SAFE_NO_PAD.encode(b);
+        let jwk = Jwk {
+            kty: "EC".into(),
+            kid: "test-key".into(),
+            alg: "ES256".into(),
+            n: String::new(),
+            e: String::new(),
+            crv: "P-256".into(),
+            x: b64(&public[1..33]),
+            y: b64(&public[33..65]),
+        };
+        *self.jwks.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(Jwks {
+            set: JwkSet { keys: vec![jwk] },
+            fetched_at: SystemTime::now(),
+        }));
+
+        let now = now_unix() as i64;
+        let mut claims = serde_json::json!({
+            "sub": sub,
+            "iss": self.cfg.issuer,
+            "exp": now + 3600,
+            "nbf": now - 60,
+        });
+        if !self.cfg.audience.is_empty() {
+            claims["aud"] = serde_json::Value::String(self.cfg.audience.clone());
+        }
+        let header = serde_json::json!({"alg":"ES256","typ":"JWT","kid":"test-key"});
+        let signing_input = format!(
+            "{}.{}",
+            b64(&serde_json::to_vec(&header).expect("header json")),
+            b64(&serde_json::to_vec(&claims).expect("claims json"))
+        );
+        let sig = pair
+            .sign(&rng, signing_input.as_bytes())
+            .expect("签发测试 token");
+        format!("{signing_input}.{}", b64(sig.as_ref()))
     }
 }
 
@@ -1275,17 +1441,14 @@ mod tests {
         .unwrap();
 
         // 模拟"攻击者的会话 A 登录成功，绑定 sub=attacker"
-        {
-            let mut g = v.subjects.write().unwrap();
-            g.insert("run-A".to_string(), "attacker".to_string());
-        }
+        v.bind_subject_for_test("run-A", "attacker");
         assert_eq!(v.subject_count(), 1);
 
         // 攻击者用自己的 token 校验**自己的**会话 ⇒ 通过（这是正常的）
         // 校验**受害者的**会话 ⇒ 必须拒绝（旧实现这里会错误地放行）
         {
             let g = v.subjects.read().unwrap();
-            assert_eq!(g.get("run-A").map(|s| s.as_str()), Some("attacker"));
+            assert_eq!(g.get("run-A").map(|b| b.subject.as_str()), Some("attacker"));
             assert_eq!(g.get("run-victim"), None, "受害者会话不应有绑定");
         }
 
@@ -1302,14 +1465,86 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-        {
-            let mut g = v.subjects.write().unwrap();
-            g.insert("run-1".to_string(), "alice".to_string());
-            g.insert("run-1".to_string(), "bob".to_string());
-        }
+        v.bind_subject_for_test("run-1", "alice");
+        v.bind_subject_for_test("run-1", "bob");
         assert_eq!(v.subject_count(), 1, "同一 run_id 只应有一条绑定");
-        let g = v.subjects.read().unwrap();
-        assert_eq!(g.get("run-1").map(|s| s.as_str()), Some("bob"));
+        assert_eq!(v.subject_for("run-1").as_deref(), Some("bob"));
+    }
+
+    /// 两阶段绑定：`commit` 之前绝不写表，drop（登录后续步骤失败）不改变已有绑定。
+    ///
+    /// 覆盖 `authorize()` 拒绝与 `max_clients` 拒绝这两种失败：握手已经验签
+    /// 通过并构造了 pending，但没提交；复用活跃 run_id 时受害者的绑定必须原样
+    /// 保留，新 run_id 也不能留下孤儿条目。
+    #[test]
+    fn 待提交绑定在_commit_前不写表且失败不覆盖已有会话() {
+        let v = OidcVerifier::new(ServerOidcConfig {
+            issuer: "https://idp".into(),
+            ..Default::default()
+        })
+        .unwrap();
+
+        // 新 run_id：验签通过但未提交就失败 ⇒ 不能留下孤儿绑定
+        let pending = v.pending_binding("run-new", "bob").expect("run 非空");
+        assert_eq!(v.subject_for("run-new"), None, "commit 前不能写表");
+        assert_eq!(v.subject_count(), 0);
+        drop(pending);
+        assert_eq!(v.subject_count(), 0, "失败登录不得留下孤儿绑定");
+
+        // 复用活跃 run_id：受害者绑定 alice；攻击者（bob）登录失败不得覆盖
+        let old_gen = v.bind_subject_for_test("run-A", "alice");
+        let pending = v.pending_binding("run-A", "bob").expect("run 非空");
+        assert_eq!(v.subject_for("run-A").as_deref(), Some("alice"));
+        drop(pending);
+        assert_eq!(
+            v.subject_for("run-A").as_deref(),
+            Some("alice"),
+            "失败登录不能覆盖活跃会话的绑定"
+        );
+        assert_eq!(v.subject_count(), 1);
+
+        // 新会话成功提交后覆盖；旧代次的延迟清理不能删新绑定
+        let new_gen = v.pending_binding("run-A", "bob").unwrap().commit();
+        assert_eq!(v.subject_for("run-A").as_deref(), Some("bob"));
+        v.forget_session_if("run-A", old_gen);
+        assert_eq!(
+            v.subject_for("run-A").as_deref(),
+            Some("bob"),
+            "旧 guard 的延迟 drop 不得误删新会话绑定"
+        );
+        v.forget_session_if("run-A", new_gen);
+        assert_eq!(v.subject_for("run-A"), None, "本代次清理必须删掉绑定");
+    }
+
+    /// `AuthProvider::verify_login_pending` 走真实验签路径：提交前不绑定，
+    /// 提交后可绑定、可按代次清退。
+    #[test]
+    fn verify_login_pending_提交前不绑定_提交后可清退() {
+        use crate::security::AuthProvider;
+
+        let v = OidcVerifier::new(ServerOidcConfig {
+            issuer: "https://idp.test".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        let token = v.issue_token_for_test("bob");
+        let auth = AuthProvider::Oidc(v.clone());
+
+        let (subject, pending) = auth
+            .verify_login_pending(&token, now_unix() as i64, "run-p", 0)
+            .expect("合法 token 必须验签通过");
+        assert_eq!(subject, "bob");
+        assert_eq!(
+            v.subject_for("run-p"),
+            None,
+            "pending 未提交前绑定表必须为空"
+        );
+        let gen = pending
+            .expect("OIDC + 非空 run_id 必须返回待提交绑定")
+            .commit();
+        assert_eq!(v.subject_for("run-p").as_deref(), Some("bob"));
+        auth.forget_session_if("run-p", gen);
+        assert_eq!(v.subject_for("run-p"), None);
     }
 
     // ==================================================================

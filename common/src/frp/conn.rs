@@ -1009,6 +1009,12 @@ pub enum ServerAccept {
         caps: msg::NfrpCaps,
         /// 本次控制会话实际使用的 run_id（客户端提供的非空值优先，否则用服务端随机生成的值）。
         run_id: String,
+        /// 待会话登记成功后再提交的 OIDC subject 绑定（token 模式为 `None`）。
+        ///
+        /// 握手阶段只验签，不写 verifier 的绑定表：授权拒绝 / `LoginResp`
+        /// 发送失败 / 服务端 `max_clients` 拒绝等情况直接 drop 它 ⇒ 不会留下
+        /// 孤儿绑定，也不会覆盖同 run_id 上仍在线的会话绑定。
+        oidc_binding: Option<crate::auth::oidc::PendingSubjectBinding>,
     },
     /// 工作连接（明文，等待分配代理后回 StartWorkConn）
     Work { conn: FrpConn, msg: NewWorkConn },
@@ -1297,13 +1303,13 @@ where
             .await;
         bail!("invalid run id: {e}");
     }
-    let subject = match auth.verify_login(
+    let (subject, oidc_binding) = match auth.verify_login_pending(
         &login.privilege_key,
         login.timestamp,
         &effective_run_id,
         max_clock_skew_secs,
     ) {
-        Ok(s) => s,
+        Ok(v) => v,
         Err(e) => {
             // 官方 frps 也是明文回这条错误（此时还没建立加密）
             let _ = conn
@@ -1417,6 +1423,7 @@ where
         udp_binary,
         caps,
         run_id: effective_run_id,
+        oidc_binding,
     })
 }
 
@@ -2099,5 +2106,136 @@ mod tests {
 
         // 已有内容已经超限时，再加 0 也要拒
         assert!(would_overflow(MAX_PLAIN + 1, 0), "已超限时应当继续拒绝");
+    }
+
+    /// 回归：OIDC 登录在**授权失败**时不能留下 / 覆盖 subject 绑定。
+    ///
+    /// 旧实现把 `remember_subject` 放在 `authorize()` 之前，且失败路径没有
+    /// 回滚 ⇒ 复用同 run_id 的失败登录会把活跃会话（alice）的绑定改成
+    /// 攻击者 token 的 sub（bob），并且后续也没有 guard 来清掉它。
+    #[tokio::test]
+    async fn oidc_授权失败不留下也不覆盖_subject_绑定() {
+        use crate::auth::oidc::{OidcVerifier, ServerOidcConfig};
+        use crate::security::{AuthProvider, Credential, Role};
+
+        let verifier = OidcVerifier::new(ServerOidcConfig {
+            issuer: "https://idp.test".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        let token = verifier.issue_token_for_test("bob");
+        // 该 run_id 上已有一个活跃会话，绑定 alice。
+        verifier.bind_subject_for_test("run-reuse", "alice");
+        let auth = AuthProvider::Oidc(verifier.clone());
+
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let ctoken = token.clone();
+        let client_task = tokio::spawn(async move {
+            client_handshake_with_run_id(
+                Box::pin(client_io),
+                WireVersion::V1,
+                &Credential::Oidc(ctoken),
+                "cid",
+                "bob",
+                &empty_metas(),
+                0,
+                msg::NfrpCaps::default(),
+                None,
+                Some("run-reuse"),
+            )
+            .await
+        });
+        let hs = server_handshake_authz_ext(
+            Box::pin(server_io),
+            &auth,
+            "server-run",
+            |_| Err::<Role, _>("角色不允许".to_string()),
+            0,
+            None,
+            None,
+            None,
+        )
+        .await;
+        assert!(hs.is_err(), "authorize 拒绝时握手必须失败");
+        assert!(
+            client_task.await.unwrap().is_err(),
+            "客户端应收到带错误的 LoginResp"
+        );
+        assert_eq!(
+            verifier.subject_for("run-reuse").as_deref(),
+            Some("alice"),
+            "授权失败的登录不能覆盖活跃会话的 OIDC 绑定"
+        );
+        assert_eq!(verifier.subject_count(), 1);
+    }
+
+    /// 回归：OIDC 登录成功时，绑定在握手阶段仍处于 pending，只有
+    /// `commit()` 后才生效；旧代次不能清掉新绑定。
+    #[tokio::test]
+    async fn oidc_成功登录的绑定在提交后才生效且可按代次清理() {
+        use crate::auth::oidc::{OidcVerifier, ServerOidcConfig};
+        use crate::security::{AuthProvider, Credential, Role};
+
+        let verifier = OidcVerifier::new(ServerOidcConfig {
+            issuer: "https://idp.test".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        let token = verifier.issue_token_for_test("bob");
+        let old_gen = verifier.bind_subject_for_test("run-reuse", "alice");
+        let auth = AuthProvider::Oidc(verifier.clone());
+
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let ctoken = token.clone();
+        let client_task = tokio::spawn(async move {
+            client_handshake_with_run_id(
+                Box::pin(client_io),
+                WireVersion::V1,
+                &Credential::Oidc(ctoken),
+                "cid",
+                "bob",
+                &empty_metas(),
+                0,
+                msg::NfrpCaps::default(),
+                None,
+                Some("run-reuse"),
+            )
+            .await
+        });
+        let accept = server_handshake_authz_ext(
+            Box::pin(server_io),
+            &auth,
+            "server-run",
+            |_| Ok(Role::unrestricted()),
+            0,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("授权通过时握手应成功");
+        let ServerAccept::Control {
+            conn: _conn,
+            oidc_binding,
+            ..
+        } = accept
+        else {
+            panic!("期望 Control");
+        };
+        assert!(client_task.await.unwrap().is_ok(), "客户端应登录成功");
+        // 握手刚结束时还没有提交：旧绑定仍在，新绑定尚未写入。
+        assert_eq!(verifier.subject_for("run-reuse").as_deref(), Some("alice"));
+        let pending = oidc_binding.expect("OIDC + 非空 run_id 必须返回待提交绑定");
+        assert_eq!(pending.subject(), "bob");
+        let new_gen = pending.commit();
+        assert_eq!(verifier.subject_for("run-reuse").as_deref(), Some("bob"));
+        verifier.forget_session_if("run-reuse", old_gen);
+        assert_eq!(
+            verifier.subject_for("run-reuse").as_deref(),
+            Some("bob"),
+            "旧会话的延迟清理不能删掉新绑定"
+        );
+        verifier.forget_session_if("run-reuse", new_gen);
+        assert_eq!(verifier.subject_for("run-reuse"), None);
     }
 }

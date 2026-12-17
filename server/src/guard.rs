@@ -234,6 +234,21 @@ impl SecurityContext {
         auth.verify_login(cred, ts, run_id, self.max_clock_skew_secs)
     }
 
+    /// [`Self::verify_login`] 的两阶段版本：OIDC 只验签，subject 绑定由调用方
+    /// 在会话真正建立（登记 / `hub.join` 成功）后 `commit()`。
+    pub fn verify_login_pending(
+        &self,
+        cred: &str,
+        ts: i64,
+        run_id: &str,
+    ) -> anyhow::Result<(
+        String,
+        Option<nfrp_common::auth::oidc::PendingSubjectBinding>,
+    )> {
+        let auth = self.auth();
+        auth.verify_login_pending(cred, ts, run_id, self.max_clock_skew_secs)
+    }
+
     /// 校验**原始 token**（SSH 网关专用，见 `common::security::verify_raw_token`）。
     ///
     /// SSH 网关的 `--token` 是用户在 SSH 命令行里输入的原始值，不是
@@ -270,6 +285,17 @@ impl SecurityContext {
     pub fn forget_session(&self, run_id: &str) {
         let auth = self.auth();
         auth.forget_session(run_id);
+    }
+
+    /// 仅当绑定仍是 `generation` 这一代时才解除（同 run_id 已被新会话覆盖时，
+    /// 旧会话的延迟清理不能误删新绑定）。
+    pub fn forget_session_if(
+        &self,
+        run_id: &str,
+        generation: nfrp_common::auth::oidc::SubjectGeneration,
+    ) {
+        let auth = self.auth();
+        auth.forget_session_if(run_id, generation);
     }
 
     /// 当前认证方式（决定心跳/工作连接要不要复核）。
