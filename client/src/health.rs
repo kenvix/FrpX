@@ -141,6 +141,23 @@ impl Monitor {
         self.lock().get(proxy).map(|s| s.healthy).unwrap_or(true)
     }
 
+    /// 忘掉某条代理的健康状态，回到“未登记 ⇒ 按健康处理”。
+    ///
+    /// 动态代理经面板 `ServerCmd(add_proxy)` **替换**时，旧状态是旧配置的
+    /// 探测结果：继续拿它判断刚生效的新配置，会把已成功注册的新代理当成
+    /// 不健康 —— 续传对账 `ResumeCommit` 漏掉它，注册窗口结束时残留的
+    /// `skipped_unhealthy` 还会补发 `CloseProxy` 把新代理注销掉。
+    ///
+    /// 这里**不广播新快照**：调用方（session）此时正在处理注册窗口里的
+    /// `ServerCmd`，会自行清理 `skipped_unhealthy` 并把新代理记入
+    /// `registered`。若在这里广播“状态由 false 变缺失”，会话会把它当成
+    /// 一次恢复翻转而补发 `NewProxy`；而面板新增路径已经由服务端 admin
+    /// 直接 `register_proxy`，不需要客户端再注册一遍。下一次真实探测结果
+    /// 到达时会按新登记项重新发布快照。
+    pub(crate) fn reset(&self, proxy: &str) {
+        self.lock().remove(proxy);
+    }
+
     /// 记录一次探测结果；**只在状态翻转时打日志**，否则日志会被探测刷屏。
     ///
     /// 状态翻转时发布一份新快照唤醒会话循环（发 `CloseProxy` / `NewProxy`）。
@@ -655,6 +672,11 @@ mod tests {
     fn local_addr_port_parses_v4_v6_and_missing() {
         assert_eq!(local_addr_port("127.0.0.1:0"), Some(0));
         assert_eq!(local_addr_port("[::1]:0"), Some(0));
+        assert_eq!(
+            local_addr_port("[fe80::1%12]:9000"),
+            Some(9000),
+            "带 scope id 的 IPv6 本地地址也要能取出端口"
+        );
         assert_eq!(local_addr_port("localhost:8080"), Some(8080));
         assert_eq!(local_addr_port("[::1]:9000"), Some(9000));
         assert_eq!(local_addr_port(""), None);
@@ -665,6 +687,24 @@ mod tests {
     fn unknown_proxy_is_healthy() {
         // 没配健康检查的代理不该被拦住
         assert!(mon().is_healthy("whatever"));
+    }
+
+    /// Round 14：同名动态代理被面板替换后，旧配置留下的不健康状态必须被清掉。
+    /// 否则新配置已经由服务端直接注册，客户端却仍按旧状态判它不健康。
+    #[test]
+    fn reset_clears_stale_unhealthy_state_for_replaced_proxy() {
+        let m = mon();
+        m.record("target", "target", true, 1);
+        m.record("target", "target", false, 1);
+        assert!(!m.is_healthy("target"), "前提：旧配置的探测状态是不健康");
+        m.reset("target");
+        assert!(
+            m.is_healthy("target"),
+            "替换后的新配置不再沿用旧探测的失败状态（未登记按健康处理）"
+        );
+        // 新配置后续的真实探测结果仍可重新登记状态。
+        m.record("target", "target", false, 1);
+        assert!(!m.is_healthy("target"));
     }
 
     #[test]

@@ -26,7 +26,7 @@
 //! * 有超时（默认 5 秒）与重试上限，不会卡死启动流程。
 
 use std::{
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -68,13 +68,85 @@ fn normalize_hostname(name: &str) -> String {
     name.trim().trim_end_matches('.').to_lowercase()
 }
 
+/// 带 IPv6 scope id 的 IP 地址。
+///
+/// `IpAddr` 装不下 `%zone`（例如 `fe80::1%12` 的 scope id 12）：解析成
+/// `SocketAddr` 时必须把它带进 `SocketAddrV6::scope_id`，否则 link-local
+/// 地址无法确定从哪个接口出去。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ScopedIp {
+    ip: IpAddr,
+    scope_id: u32,
+}
+
+impl ScopedIp {
+    fn plain(ip: IpAddr) -> Self {
+        Self { ip, scope_id: 0 }
+    }
+
+    fn to_socket_addr(self, port: u16) -> SocketAddr {
+        match self.ip {
+            IpAddr::V4(v4) => SocketAddr::V4(SocketAddrV4::new(v4, port)),
+            IpAddr::V6(v6) => SocketAddr::V6(SocketAddrV6::new(v6, port, 0, self.scope_id)),
+        }
+    }
+}
+
+/// 解析 IP 字面量，允许 IPv6 带 `%<scope>`（如 `fe80::1%12`）。
+///
+/// `Ipv4Addr` / `Ipv6Addr` 的 `FromStr` 都不接受 `%`；`SocketAddr` 的解析
+/// 虽然支持带 zone 的**方括号**形式，却必须同时带端口，且 `%eth0` 这类
+/// 接口名在标准库里无法转换。这里负责主机部分，让 hosts 条目与
+/// `host:port` 目标都能保留 scope id。
+///
+/// zone 接受数字接口索引（`SocketAddrV6::scope_id` / Windows `%12` 的语义）；
+/// Unix 上还支持用 `if_nametoindex` 把接口名（`%eth0`）换算成索引。
+fn parse_scoped_ip(s: &str) -> Option<ScopedIp> {
+    let s = s.trim();
+    if let Some((ip, zone)) = s.split_once('%') {
+        let v6: Ipv6Addr = ip.parse().ok()?;
+        let scope_id = parse_scope_id(zone)?;
+        return Some(ScopedIp {
+            ip: IpAddr::V6(v6),
+            scope_id,
+        });
+    }
+    Some(ScopedIp::plain(s.parse::<IpAddr>().ok()?))
+}
+
+/// 把 `%zone` 解析成 `SocketAddrV6::scope_id`。
+fn parse_scope_id(zone: &str) -> Option<u32> {
+    let zone = zone.trim();
+    if zone.is_empty() {
+        return None;
+    }
+    if let Ok(id) = zone.parse::<u32>() {
+        return Some(id);
+    }
+    // 非数字 zone 是接口名（如 `%eth0`）：Unix 上用系统接口表换算。
+    // Windows 的 hosts / 地址串通常写接口索引（`%12`），不在这里猜。
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        let c = CString::new(zone).ok()?;
+        // SAFETY: `c` 是以 NUL 结尾的合法 C 字符串，`if_nametoindex` 只读它；
+        // 返回 0 表示接口不存在。
+        let id = unsafe { libc::if_nametoindex(c.as_ptr()) };
+        if id != 0 {
+            return Some(id);
+        }
+    }
+    None
+}
+
 /// 从 hosts 文件内容里查 `name` 对应的全部地址。
 ///
 /// 与 `golang.org/x/net/hosts` / Go 标准库 `net` 的 files 解析语义保持一致：
 /// `#` 之后是注释；首列是 IP，其余列是别名；名字大小写不敏感，忽略末尾的
 /// 根点。文件里出现的多个匹配地址全部保留（例如 `localhost` 同时有 IPv4
-/// 与 IPv6），并保持文件中的先后顺序、去重。
-fn parse_hosts(content: &str, name: &str) -> Vec<IpAddr> {
+/// 与 IPv6），并保持文件中的先后顺序、去重。首列 IP 也允许 IPv6 带
+/// `%zone`（如 `fe80::1%12`），scope id 会随结果保留到 `SocketAddrV6`。
+fn parse_hosts_scoped(content: &str, name: &str) -> Vec<ScopedIp> {
     let want = normalize_hostname(name);
     if want.is_empty() {
         return Vec::new();
@@ -86,7 +158,7 @@ fn parse_hosts(content: &str, name: &str) -> Vec<IpAddr> {
         let line = line.split('#').next().unwrap_or("");
         let mut cols = line.split_whitespace();
         let Some(ip_str) = cols.next() else { continue };
-        let Ok(ip) = ip_str.parse::<IpAddr>() else {
+        let Some(ip) = parse_scoped_ip(ip_str) else {
             continue;
         };
         if cols.any(|alias| normalize_hostname(alias) == want) && !out.contains(&ip) {
@@ -96,17 +168,26 @@ fn parse_hosts(content: &str, name: &str) -> Vec<IpAddr> {
     out
 }
 
-fn lookup_hosts_in(path: &Path, name: &str) -> Vec<IpAddr> {
+/// 同 [`parse_hosts_scoped`]，但只保留 IP（`IpAddr` 表示不了 scope id）。
+#[cfg(test)]
+fn parse_hosts(content: &str, name: &str) -> Vec<IpAddr> {
+    parse_hosts_scoped(content, name)
+        .into_iter()
+        .map(|a| a.ip)
+        .collect()
+}
+
+fn lookup_hosts_scoped_in(path: &Path, name: &str) -> Vec<ScopedIp> {
     match std::fs::read_to_string(path) {
-        Ok(content) => parse_hosts(&content, name),
+        Ok(content) => parse_hosts_scoped(&content, name),
         // hosts 文件不存在 / 不可读与系统 resolver 的行为一致：当作没有条目，
         // 继续走配置的 DNS 或系统 DNS。
         Err(_) => Vec::new(),
     }
 }
 
-fn lookup_hosts(name: &str) -> Vec<IpAddr> {
-    lookup_hosts_in(&hosts_file_path(), name)
+fn lookup_hosts_scoped(name: &str) -> Vec<ScopedIp> {
+    lookup_hosts_scoped_in(&hosts_file_path(), name)
 }
 
 /// 用 `server` 解析 `name`，返回全部 A / AAAA 地址。
@@ -119,6 +200,9 @@ fn lookup_hosts(name: &str) -> Vec<IpAddr> {
 /// 命中就直接返回 hosts 里的地址，**不会**再向 `server` 查询 —— 否则配置
 /// `dnsServer` 之后，`localhost` 或 `/etc/hosts` 里的内网别名会被私有 DNS
 /// 的 NXDOMAIN 覆盖。未命中才走 `server` 的自定义 DNS。
+///
+/// 注意 `IpAddr` 表示不了 IPv6 scope id：需要保留 hosts 里 `%zone` 的
+/// scope 去拨号时，用 [`resolve_all_via`] / [`resolve_all_with`]。
 pub async fn resolve_via(server: &str, name: &str) -> Result<Vec<IpAddr>> {
     resolve_via_with_hosts(server, name, None).await
 }
@@ -128,9 +212,22 @@ async fn resolve_via_with_hosts(
     name: &str,
     hosts_path: Option<&Path>,
 ) -> Result<Vec<IpAddr>> {
+    Ok(resolve_hosts_or_dns(server, name, hosts_path)
+        .await?
+        .into_iter()
+        .map(|a| a.ip)
+        .collect())
+}
+
+/// hosts 优先、未命中再走自定义 DNS 的公共解析路径；保留 IPv6 scope id。
+async fn resolve_hosts_or_dns(
+    server: &str,
+    name: &str,
+    hosts_path: Option<&Path>,
+) -> Result<Vec<ScopedIp>> {
     let from_hosts = match hosts_path {
-        Some(path) => lookup_hosts_in(path, name),
-        None => lookup_hosts(name),
+        Some(path) => lookup_hosts_scoped_in(path, name),
+        None => lookup_hosts_scoped(name),
     };
     if !from_hosts.is_empty() {
         return Ok(from_hosts);
@@ -147,8 +244,12 @@ async fn resolve_via_with_hosts(
         query_fresh(server_addr, name, 1),
         query_fresh(server_addr, name, 28)
     );
-    let mut addrs = a.unwrap_or_default();
-    addrs.extend(aaaa.unwrap_or_default());
+    let mut addrs: Vec<ScopedIp> = a
+        .unwrap_or_default()
+        .into_iter()
+        .map(ScopedIp::plain)
+        .collect();
+    addrs.extend(aaaa.unwrap_or_default().into_iter().map(ScopedIp::plain));
     if addrs.is_empty() {
         bail!("自定义 DNS {server} 没能解析出 {name} 的任何 A/AAAA 记录");
     }
@@ -187,19 +288,28 @@ async fn resolve_all_via_with_hosts(
     addr: &str,
     hosts_path: Option<&Path>,
 ) -> Result<Vec<SocketAddr>> {
-    // 已经是 IP:port？
+    // 已经是 IP:port？（含 `[fe80::1%12]:8080` 这种带 scope 的方括号形式）
     if let Ok(sa) = addr.parse::<SocketAddr>() {
         return Ok(vec![sa]);
     }
     let (host, port) = split_host_port(addr)?;
-    if let Ok(ip) = host.parse::<IpAddr>() {
-        return Ok(vec![SocketAddr::new(ip, port)]);
+    // 不带方括号的 `fe80::1%12:8080`：主机部分带 `%zone`，`IpAddr` 解析
+    // 不了；必须走 scoped 解析并把 scope_id 带进 SocketAddrV6。
+    if let Some(ip) = parse_scoped_ip(&host) {
+        return Ok(vec![ip.to_socket_addr(port)]);
     }
-    let ips = resolve_via_with_hosts(server, &host, hosts_path).await?;
-    Ok(ips
-        .into_iter()
-        .map(|ip| SocketAddr::new(ip, port))
-        .collect())
+    let ips = resolve_hosts_or_dns(server, &host, hosts_path).await?;
+    Ok(ips.into_iter().map(|ip| ip.to_socket_addr(port)).collect())
+}
+
+/// 解析 `host:port` / `[v6%zone]:port` / 裸 `fe80::1%12:port` 形式的
+/// IP 字面量（不查 DNS / hosts）。不是字面量时返回 `None`。
+fn parse_socket_literal(addr: &str) -> Option<SocketAddr> {
+    if let Ok(sa) = addr.parse::<SocketAddr>() {
+        return Some(sa);
+    }
+    let (host, port) = split_host_port(addr).ok()?;
+    parse_scoped_ip(&host).map(|ip| ip.to_socket_addr(port))
 }
 
 /// 用 `server`（空 = 系统 resolver）解析 `addr` 的**全部**地址。
@@ -207,7 +317,14 @@ async fn resolve_all_via_with_hosts(
 /// 所有出站路径（TCP / KCP / QUIC / NLink / VNet / OIDC / health）都应走
 /// 这里：配了 `dnsServer` 时每条链路都生效；没配时保持系统 resolver 的
 /// 原路径。返回全部 A/AAAA 答案，交给调用方做失败回退。
+///
+/// 带 scope id 的 IPv6 字面量（`[fe80::1%12]:8080`、`fe80::1%12:8080`）
+/// 在各平台上先自己解析成 `SocketAddrV6`（保留 `scope_id`），不依赖系统
+/// resolver 对 `%zone` 支持是否一致 —— 健康检查等路径也走这里。
 pub async fn resolve_all_with(server: &str, addr: &str) -> Result<Vec<SocketAddr>> {
+    if let Some(sa) = parse_socket_literal(addr) {
+        return Ok(vec![sa]);
+    }
     if server.trim().is_empty() {
         crate::util::resolve_all(addr).await.map_err(Into::into)
     } else {
@@ -259,19 +376,19 @@ fn parse_server(server: &str) -> Result<SocketAddr> {
     if let Ok(sa) = s.parse::<SocketAddr>() {
         return Ok(sa);
     }
-    // 纯 IP：补 53
-    if let Ok(ip) = s.parse::<IpAddr>() {
-        return Ok(SocketAddr::new(ip, 53));
+    // 纯 IP（含 `fe80::1%12` 这种带 scope 的 IPv6）：补 53
+    if let Some(ip) = parse_scoped_ip(s) {
+        return Ok(ip.to_socket_addr(53));
     }
     // [v6] 或 [v6]:port
     if let Some(rest) = s.strip_prefix('[') {
         if let Some((h, tail)) = rest.split_once(']') {
-            let ip: IpAddr = h.parse().context("dnsServer 的 IPv6 字面量非法")?;
+            let ip = parse_scoped_ip(h).context("dnsServer 的 IPv6 字面量非法")?;
             let port = match tail.strip_prefix(':') {
                 Some(p) if !p.is_empty() => p.parse().context("dnsServer 端口不是数字")?,
                 _ => 53,
             };
-            return Ok(SocketAddr::new(ip, port));
+            return Ok(ip.to_socket_addr(port));
         }
     }
     // 剩下只可能是主机名——我们不支持用主机名指 DNS 服务器（那需要先解析它）
@@ -462,6 +579,20 @@ mod tests {
         assert_eq!(parse_server("8.8.8.8").unwrap().port(), 53);
         assert_eq!(parse_server("8.8.8.8:5353").unwrap().port(), 5353);
         assert_eq!(parse_server("[::1]:53").unwrap().port(), 53);
+        let scoped = parse_server("fe80::1%12").unwrap();
+        assert_eq!(scoped.port(), 53, "不带端口的 scoped IPv6 dnsServer 补 53");
+        assert_eq!(
+            match scoped {
+                SocketAddr::V6(v6) => v6.scope_id(),
+                SocketAddr::V4(_) => 0,
+            },
+            12,
+            "dnsServer 的 %zone 必须保留成 scope_id"
+        );
+        assert_eq!(
+            parse_server("[fe80::1%12]:5353").unwrap(),
+            SocketAddr::V6(SocketAddrV6::new("fe80::1".parse().unwrap(), 5353, 0, 12))
+        );
         assert!(
             parse_server("dns.example.com").is_err(),
             "不支持主机名指 DNS"
@@ -817,5 +948,108 @@ mod tests {
         let mut qtypes = seen.lock().unwrap().clone();
         qtypes.sort_unstable();
         assert_eq!(qtypes, vec![1, 28], "hosts 未命中时仍应查 A 与 AAAA");
+    }
+
+    /// Round 14：hosts 文件里的 IPv6 条目可以带 `%zone`（如 `fe80::1%12`）。
+    /// 解析成 `SocketAddr` 时必须保留 `scope_id`，不能把带 `%` 的条目当非法
+    /// 行丢掉；`resolve_via` 的 `IpAddr` 入口仍应能拿到地址本身。
+    #[tokio::test]
+    async fn hosts_里的_scoped_ipv6_保留_scope_id() {
+        let hosts = TempHostsFile::new(
+            "scoped-zone",
+            "fe80::1%12 scoped-host.test\n\
+             2001:db8::7 scoped-host.test\n\
+             127.0.0.9 scoped-host.test\n",
+        );
+        let (dns_addr, seen) = spawn_mock_dns(&["198.51.100.1"], &[]).await;
+        let dns = dns_addr.to_string();
+
+        assert_eq!(
+            parse_hosts_scoped("fe80::1%12 scoped-host.test", "scoped-host.test"),
+            vec![ScopedIp {
+                ip: "fe80::1".parse::<IpAddr>().unwrap(),
+                scope_id: 12,
+            }],
+            "hosts 首列的 %zone 必须解析成 scope_id"
+        );
+
+        let ips = resolve_via_with_hosts(&dns, "scoped-host.test", Some(hosts.path()))
+            .await
+            .unwrap();
+        assert_eq!(
+            ips,
+            vec![
+                "fe80::1".parse::<IpAddr>().unwrap(),
+                "2001:db8::7".parse::<IpAddr>().unwrap(),
+                IpAddr::V4(Ipv4Addr::new(127, 0, 0, 9)),
+            ],
+            "带 zone 的 hosts 条目不能因 IpAddr 解析失败而被丢掉"
+        );
+        assert!(seen.lock().unwrap().is_empty(), "hosts 命中后不应查 DNS");
+
+        let all = resolve_all_via_with_hosts(&dns, "scoped-host.test:7443", Some(hosts.path()))
+            .await
+            .unwrap();
+        assert_eq!(
+            all,
+            vec![
+                SocketAddr::V6(SocketAddrV6::new("fe80::1".parse().unwrap(), 7443, 0, 12)),
+                SocketAddr::V6(SocketAddrV6::new(
+                    "2001:db8::7".parse().unwrap(),
+                    7443,
+                    0,
+                    0
+                )),
+                SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 9), 7443)),
+            ],
+            "hosts 条目的 %zone 必须进 SocketAddrV6::scope_id，其它地址不受影响"
+        );
+        assert!(seen.lock().unwrap().is_empty());
+    }
+
+    /// Round 14：目标地址本身就是 scoped IPv6 字面量时（`fe80::1%12:8080` /
+    /// `[fe80::1%12]:8080`），不能因为 `IpAddr` 不认 `%` 就被当成主机名去
+    /// 查 DNS；解析结果必须是带 `scope_id` 的 `SocketAddrV6`。
+    #[tokio::test]
+    async fn scoped_ipv6_字面量目标保留_scope_id() {
+        let scoped = SocketAddr::V6(SocketAddrV6::new("fe80::1".parse().unwrap(), 8080, 0, 12));
+
+        assert_eq!(
+            resolve_all_via("不存在的 DNS", "fe80::1%12:8080")
+                .await
+                .unwrap(),
+            vec![scoped],
+            "不带方括号的 scoped 字面量目标必须按字面量解析并保留 scope"
+        );
+        assert_eq!(
+            resolve_all_via("不存在的 DNS", "[fe80::1%12]:8080")
+                .await
+                .unwrap(),
+            vec![scoped]
+        );
+        assert_eq!(
+            resolve_addr_via("不存在的 DNS", "fe80::1%12:8080")
+                .await
+                .unwrap(),
+            scoped
+        );
+        // 未配 dnsServer（系统 resolver 路径）也必须支持 scoped 字面量。
+        assert_eq!(
+            resolve_all_with("", "fe80::1%12:8080").await.unwrap(),
+            vec![scoped]
+        );
+        assert_eq!(
+            resolve_all_with("", "[fe80::1%12]:8080").await.unwrap(),
+            vec![scoped]
+        );
+        assert_eq!(
+            resolve_addr_with("", "fe80::1%12:8080").await.unwrap(),
+            scoped
+        );
+        // 对照：普通 IPv6 字面量仍保持原行为。
+        assert_eq!(
+            resolve_all_with("", "2001:db8::5:9000").await.unwrap(),
+            vec![SocketAddr::new("2001:db8::5".parse().unwrap(), 9000)]
+        );
     }
 }

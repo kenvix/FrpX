@@ -20,6 +20,24 @@ use tracing::{info, warn};
 
 use crate::{registry, store};
 
+/// 一条 `ServerCmd` 成功执行后，实际在本地代理表上动了哪条代理。
+///
+/// `session` 的注册窗口要同步维护 `registered` / `skipped_unhealthy`；
+/// 只拿 `cmd.proxy_name` 反推会踩两个坑：
+///
+/// * `remove_proxy` 是“先原样、再剥 `user` 前缀”的**精确优先**查找，实际
+///   被删的本地名可能是原样名字，也可能是剥过前缀的那个；
+/// * `add_proxy` 的本地键来自 `proxy_config.name`，不保证等于 `cmd.proxy_name`。
+///
+/// 把**实际生效的本地名**带回来，调用方就不必再复制一套查找逻辑 —— 复制
+/// 两套迟早会漂移（Round 14 的 shadowed-name 回归就是 `session` 把两个候选
+/// 名字都从 `registered` 里抹掉导致的）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ServerCmdOutcome {
+    Added(String),
+    Removed(String),
+}
+
 /// 执行一条服务端下发的管理命令，并把回执发回去。
 ///
 /// **无论成功失败都必须回一条** `ServerCmdResp`：面板是同步等回包的，
@@ -30,9 +48,9 @@ pub(crate) async fn apply_server_cmd(
     store: &store::Store,
     cmd: &msg::ServerCmd,
     conn: &mut FrpConn,
-) -> Result<()> {
+) -> Result<ServerCmdOutcome> {
     let result = match cmd.op.as_str() {
-        msg::CMD_ADD_PROXY => add_proxy_cmd(proxies, store, cmd),
+        msg::CMD_ADD_PROXY => add_proxy_cmd(proxies, store, cmd).map(ServerCmdOutcome::Added),
         msg::CMD_REMOVE_PROXY => {
             let requested = cmd.proxy_name.clone();
             if requested.is_empty() {
@@ -90,9 +108,10 @@ pub(crate) async fn apply_server_cmd(
                             warn!(proxy = %name, error = %e, "从 store 删除失败（内存里已移除）");
                         }
                         info!(proxy = %name, total = proxies.len(), reason = %cmd.reason, "按服务端命令移除代理");
-                        Ok(())
+                        Ok(name)
                     }
                 }
+                .map(ServerCmdOutcome::Removed)
             }
         }
         other => Err(anyhow!("未知命令：{other}")),
@@ -110,7 +129,7 @@ pub(crate) async fn apply_server_cmd(
     };
     // 命令本身失败了也要**先把回执发出去**，再让上层记日志
     conn.send_msg(&FrpMessage::ServerCmdResp(resp)).await?;
-    result.map(|_| ())
+    result
 }
 
 /// 面板新增代理：把配置塞进本地表，再补发一条 `NewProxy` 让服务端开端口。
@@ -118,7 +137,7 @@ fn add_proxy_cmd(
     proxies: &registry::ProxyTable,
     store: &store::Store,
     cmd: &msg::ServerCmd,
-) -> Result<()> {
+) -> Result<String> {
     // 命令里带的是 `serde_json::Value` 而不是 `ProxyConfig`：
     // 配置结构体将来改字段名时，不该让一条命令因为多/少一个键就整个解析失败。
     let p: ProxyConfig = cmd.proxy_config().map_err(anyhow::Error::msg)?;
@@ -168,7 +187,7 @@ fn add_proxy_cmd(
         warn!(proxy = %name, error = %e, "写入 store 失败：重启后这条代理会丢失");
     }
     info!(proxy = %name, r#type = %p.proxy_type, total = proxies.len(), reason = %cmd.reason, "按服务端命令新增代理");
-    Ok(())
+    Ok(name)
 }
 
 #[cfg(test)]
@@ -742,6 +761,72 @@ mod tests {
         assert!(
             err.to_string().contains("alice.web"),
             "错误里保留原名：{err}"
+        );
+    }
+
+    /// Round 14：删除结果是**实际被删掉的本地名**，而不是把原样名与剥前缀名
+    /// 都当成删过。
+    ///
+    /// `user = "alice"` 同时有配置代理 `web` 与动态代理 `alice.web` 时，
+    /// 面板删除动态 `alice.web` 走“原样先查”的精确优先口径，只删动态那条；
+    /// 剥前缀得到的 `web` 是健康的**配置**代理，不能被连带算作已删除 ——
+    /// 否则 `session` 会把它从 `registered` 里误删，ResumeCommit 名单漏掉它，
+    /// 服务端对账就会把配置代理的监听器 / 域名回收掉。
+    #[tokio::test]
+    async fn 删除结果只返回实际被删掉的本地名() {
+        let (mut me, _peer) = cmd_pair();
+        let table = registry::ProxyTable::from_iter([ProxyConfig {
+            name: "web".into(),
+            proxy_type: "tcp".into(),
+            local_addr: "127.0.0.1:8080".into(),
+            remote_port: 7000,
+            ..Default::default()
+        }]);
+        let user = "alice";
+
+        apply_server_cmd(&table, user, &no_store(), &add_cmd("alice.web"), &mut me)
+            .await
+            .expect("动态添加 alice.web");
+        assert_eq!(table.len(), 2, "配置 web 与动态 alice.web 同时存在");
+
+        // 服务端下发本地名 `alice.web`：精确命中动态条目，只删它。
+        let outcome =
+            apply_server_cmd(&table, user, &no_store(), &remove_cmd("alice.web"), &mut me)
+                .await
+                .expect("删除动态 alice.web");
+        assert_eq!(
+            outcome,
+            ServerCmdOutcome::Removed("alice.web".to_string()),
+            "必须返回精确命中的动态本地名，不能用剥前缀后的 web"
+        );
+        assert!(table.get("alice.web").is_none(), "动态条目应被删掉");
+        assert!(
+            table.get("web").is_some(),
+            "同名的配置代理 web（剥前缀后的名字）必须原样保留"
+        );
+
+        // 滚动升级窗口：旧服务端下发带前缀的 `alice.alice.web`，剥一层后
+        // 才命中动态 `alice.web`；返回值同样必须是实际删掉的本地名。
+        apply_server_cmd(&table, user, &no_store(), &add_cmd("alice.web"), &mut me)
+            .await
+            .expect("再次动态添加 alice.web");
+        let outcome = apply_server_cmd(
+            &table,
+            user,
+            &no_store(),
+            &remove_cmd("alice.alice.web"),
+            &mut me,
+        )
+        .await
+        .expect("带 user 前缀的全名兜底删除");
+        assert_eq!(
+            outcome,
+            ServerCmdOutcome::Removed("alice.web".to_string()),
+            "剥前缀兜底成功时返回的也应是实际被删的本地名"
+        );
+        assert!(
+            table.get("web").is_some(),
+            "剥前缀兜底同样不能误伤配置代理 web"
         );
     }
 }
