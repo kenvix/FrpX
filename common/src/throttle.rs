@@ -352,6 +352,51 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for ThrottledStream<S> {
     }
 }
 
+/// 按官方 frps 的包装顺序构建 UDP / SUDP 的工作流。
+///
+/// 调用方把 `FrpConn::into_stream()` 交出的裸流和握手期残留字节传进来；这里
+/// 依次恢复 `leftover` 前缀、按需套上 `ProxyStream`（加解密 / 压缩），最后
+/// 按需套上服务端共享限流器 [`ThrottledStream`]，结果直接交给
+/// `FrpConn::new` 继续做 `UdpPacket` 消息帧读写。
+///
+/// 包装顺序很关键：
+///
+/// ```text
+/// UdpPacket 帧 <-> FrpConn <-> ThrottledStream <-> ProxyStream <-> 工作连接
+/// ```
+///
+/// 上游 `server/proxy/udp.go:219-225` 在 `WithEncryption` / `WithCompression`
+/// 之后、`msg.NewUDPPacketReadWriter` 之前包 `limit.NewReader/Writer`，所以
+/// 限的是**整条带帧工作流**（v1 的类型字节 + 长度头 + JSON/base64，或 v2
+/// 的帧头 + 二进制编码），而不是 `UdpPacket.payload().len()`。由于上游把
+/// limiter 放在加解密 / 压缩包装**外层**，实际计费的是解密 / 解压后的带帧
+/// 明文：AES 的 IV/tag 或 snappy 压缩后的膨胀不会另行计费。这里保持同一
+/// 语义（也与此前 `client/src/work_conn.rs` 给 UDP/SUDP 套限流器的顺序一致）。
+///
+/// `key` 为空且 `compress == false` 时跳过 `ProxyStream`；`limiter` 为空时
+/// 跳过 `ThrottledStream`。调用方在两者都为空时应保留原 `FrpConn`（避免
+/// 无谓地重建连接）；只要有任意一项需要包装，就必须整体重建 `FrpConn` 并
+/// 恢复 `udp_binary` / v1 大报文能力等发送方元数据，不能只把其中一层套到
+/// 已经解析过帧的 `FrpConn` 外面。
+pub fn wrap_udp_work_stream(
+    stream: crate::frp::stream::BoxStream,
+    leftover: Vec<u8>,
+    key: Option<[u8; crate::frp::v1::KEY_LEN]>,
+    compress: bool,
+    limiter: Option<Arc<SharedLimiter>>,
+) -> crate::frp::stream::BoxStream {
+    use crate::frp::{proxy_stream::ProxyStream, stream::PrefixedStream};
+
+    let mut inner: crate::frp::stream::BoxStream = Box::pin(PrefixedStream::new(leftover, stream));
+    if key.is_some() || compress {
+        inner = Box::pin(ProxyStream::new(inner, key, compress));
+    }
+    match limiter {
+        Some(limiter) => Box::pin(ThrottledStream::new(inner, limiter)),
+        None => inner,
+    }
+}
+
 /// 把 `bandwidthLimit` 之类的字符串解析成"每秒字节数"。
 ///
 /// 支持 `100KB` / `2MB` / `500K` / `1MB` / 纯数字（按字节/秒）。
@@ -518,8 +563,8 @@ pub async fn relay_throttled_shared<A, B>(
     limiter: Arc<SharedLimiter>,
 ) -> std::io::Result<(u64, u64)>
 where
-    A: AsyncRead + AsyncWrite + Unpin,
-    B: AsyncRead + AsyncWrite + Unpin,
+    A: AsyncRead + AsyncWrite + Unpin + 'static,
+    B: AsyncRead + AsyncWrite + Unpin + 'static,
 {
     let mut a = a;
     let mut b = ThrottledStream::new(b, limiter);

@@ -182,20 +182,31 @@ async fn run_session(
     .await
     .context("发送 StartWorkConn 失败")?;
 
-    // 官方 frps 在 StartWorkConn 之后包 libio encryption/compression。
-    if use_encryption || use_compression {
+    // 官方 frps 在 StartWorkConn 之后包 libio encryption/compression，并在
+    // 加解密 / 压缩外层、UdpPacket 帧层之下套工作流限流器
+    // （`server/proxy/udp.go:219-225`）。所以 server 模式的带宽必须按**整条
+    // 带帧工作流**计费（v1 的类型字节+长度头+JSON/base64，或 v2 的帧头+二进制
+    // 编码），而不是只按 `UdpPacket.payload().len()` 扣令牌：否则 JSON 信封、
+    // base64 膨胀和 remote_addr 开销全部免费，小包可以远超配置速率。
+    //
+    // `StartWorkConn` 与官方一致，在安装限流器之前发送、不计费。
+    if use_encryption || use_compression || bandwidth_limiter.is_some() {
         let wire = conn.version();
         let udp_binary = conn.udp_codec_is_binary();
+        let udp_large = conn.udp_large_cap();
         let (stream, leftover) = conn.into_stream();
         let key =
             use_encryption.then(|| nfrp_common::frp::v1::derive_key(sec.auth_cfg.token.as_bytes()));
-        let wrapped = nfrp_common::frp::proxy_stream::ProxyStream::new(
-            nfrp_common::frp::stream::PrefixedStream::new(leftover, stream),
+        let wrapped = nfrp_common::throttle::wrap_udp_work_stream(
+            stream,
+            leftover,
             key,
             use_compression,
+            bandwidth_limiter,
         );
-        conn = FrpConn::new(Box::pin(wrapped), wire);
+        conn = FrpConn::new(wrapped, wire);
         conn.set_udp_codec(udp_binary);
+        conn.set_udp_large(udp_large);
     }
 
     // 公网 UDP 报文 → 队列 → 工作连接。
@@ -277,7 +288,6 @@ async fn run_session(
         &mut to_client_rx,
         udp_done_rx,
         &seen_ips,
-        bandwidth_limiter.as_ref(),
         proxy_name,
         &mut keepalive,
     )
@@ -371,7 +381,6 @@ async fn relay_loop(
     to_client_rx: &mut mpsc::Receiver<UdpPacket>,
     mut reader_done: tokio::sync::oneshot::Receiver<String>,
     seen_ips: &SeenVisitorIps,
-    bandwidth_limiter: Option<&Arc<nfrp_common::throttle::SharedLimiter>>,
     proxy_name: &str,
     keepalive: &mut tokio::time::Interval,
 ) -> Result<()> {
@@ -408,10 +417,8 @@ async fn relay_loop(
                                 }
                                 continue;
                             }
-                            let n = pkt.payload().len() as u64;
-                            if let Some(lim) = bandwidth_limiter {
-                                lim.take(n).await;
-                            }
+                            // 带宽已在工作连接流上按整帧字节计费（ThrottledStream），
+                            // 这里不能再按 payload 重复扣令牌。
                             if let Err(e) = udp.send_to(pkt.payload(), dst).await {
                                 debug!(%dst, "UDP 回写访客失败：{e}");
                             }
@@ -427,9 +434,6 @@ async fn relay_loop(
             }
             // 访客 → 客户端
             Some(pkt) = to_client_rx.recv() => {
-                if let Some(lim) = bandwidth_limiter {
-                    lim.take(pkt.payload().len() as u64).await;
-                }
                 if let Err(e) = conn.send_msg(&FrpMessage::UdpPacket(pkt)).await {
                     break Err(e).context("UDP 报文写往工作连接失败");
                 }
@@ -669,7 +673,6 @@ mod tests {
                 &mut rx,
                 done_rx,
                 &seen,
-                None,
                 "alice.udp-reader-exit",
                 &mut keepalive,
             ),
@@ -677,5 +680,97 @@ mod tests {
         .await
         .expect("接收任务退出必须唤醒主 select，不能挂到超时");
         assert!(result.is_err(), "接收任务退出应结束会话、触发重连");
+    }
+
+    /// Round 12：server 模式限流必须按工作连接上的**整帧字节**计费，而不是只按
+    /// `UdpPacket.payload().len()`。v1 JSON 编码下 16B payload 的整帧约 90B
+    /// （类型字节 + 长度头 + JSON/base64 + remote_addr），旧实现只扣 16 token，
+    /// 实际吞吐超过配置速率约 5 倍。
+    #[tokio::test]
+    async fn 服务端udp带宽限流按带帧工作流字节计费() {
+        use nfrp_common::frp::WireVersion;
+        use std::time::Instant;
+
+        let rate = 500u64;
+        let payload = vec![0x5Au8; 16];
+        let (work_server, work_client) = tokio::io::duplex(64 * 1024);
+        let udp = Arc::new(UdpSocket::bind("127.0.0.1:0").await.expect("bind udp"));
+        let server_addr = udp.local_addr().unwrap();
+        let visitor = UdpSocket::bind("127.0.0.1:0").await.expect("bind visitor");
+        let visitor_addr = visitor.local_addr().unwrap();
+
+        let limiter = Arc::new(nfrp_common::throttle::SharedLimiter::new(rate));
+        let task = tokio::spawn({
+            let udp = udp.clone();
+            async move {
+                run_session(
+                    FrpConn::new(Box::pin(work_server), WireVersion::V1),
+                    udp,
+                    "alice.udp-bw",
+                    Arc::new(crate::guard::SecurityContext::default()),
+                    65_507,
+                    false,
+                    false,
+                    Some(limiter),
+                )
+                .await
+            }
+        });
+
+        let mut client = FrpConn::new(Box::pin(work_client), WireVersion::V1);
+        match tokio::time::timeout(Duration::from_secs(3), client.recv_msg())
+            .await
+            .expect("等待 StartWorkConn 超时")
+            .expect("读取 StartWorkConn 失败")
+            .expect("工作连接在 StartWorkConn 前关闭")
+        {
+            FrpMessage::StartWorkConn(m) => assert_eq!(m.proxy_name, "alice.udp-bw"),
+            other => panic!("期望 StartWorkConn，得到 {}", other.name()),
+        }
+
+        let t0 = Instant::now();
+        for _ in 0..2 {
+            visitor
+                .send_to(&payload, server_addr)
+                .await
+                .expect("访客发送");
+        }
+        for i in 0..2 {
+            let msg = tokio::time::timeout(Duration::from_secs(5), client.recv_msg())
+                .await
+                .unwrap_or_else(|_| panic!("等待第 {i} 个 UdpPacket 超时"))
+                .expect("读取 UdpPacket 失败")
+                .expect("工作连接被关闭");
+            match msg {
+                FrpMessage::UdpPacket(pkt) => assert_eq!(pkt.payload(), payload.as_slice()),
+                other => panic!("期望 UdpPacket，得到 {}", other.name()),
+            }
+        }
+        let elapsed = t0.elapsed();
+
+        // 与 run_session 相同的 v1 JSON 帧（含类型/长度头与 remote_addr）。
+        let pkt = UdpPacket::new(&payload, &visitor_addr);
+        let frame_len = nfrp_common::frp::v1::encode_msg(
+            nfrp_common::frp::v1::TYPE_UDP_PACKET,
+            &FrpMessage::UdpPacket(pkt)
+                .encode_body()
+                .expect("encode body"),
+        )
+        .len() as u64;
+        assert!(
+            frame_len >= payload.len() as u64 * 4,
+            "v1 JSON 整帧应明显大于 payload（帧 {frame_len}B，payload {}B）",
+            payload.len()
+        );
+        let expected = Duration::from_secs_f64(2.0 * frame_len as f64 / rate as f64);
+        assert!(
+            elapsed >= expected.mul_f64(0.6),
+            "限流应按 {frame_len}B/帧计费（2 帧 @ {rate}B/s 约 {expected:?}），实际 {elapsed:?}"
+        );
+
+        drop(client);
+        drop(visitor);
+        task.abort();
+        let _ = task.await;
     }
 }

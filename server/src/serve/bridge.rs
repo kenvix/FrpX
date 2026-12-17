@@ -383,20 +383,30 @@ async fn sudp_bridge(
         .await
         .context("发送 StartWorkConn 失败")?;
 
-    if use_encryption || use_compression {
+    // 与官方 SUDP 一致：server 模式带宽限流套在 **provider 工作连接**上
+    // （`server/proxy/proxy.go:310-311` 的 `limit.NewReader/Writer` 在
+    // `joinUserConnection` 之前、加密/压缩包装之外；SUDP 混编码分支也复用
+    // 同一条带限流的 `local`）。限流器必须在 `UdpPacket` 帧层之下，才能把
+    // 类型/长度头与 JSON/base64 或二进制编码的整帧字节一起计费；visitor
+    // 连接本身不套限流器（官方同样只限工作连接）。
+    if use_encryption || use_compression || bandwidth_limiter.is_some() {
         let wire = provider_conn.version();
         let udp_binary = provider_conn.udp_codec_is_binary();
+        let udp_large = provider_conn.udp_large_cap();
         let (stream, leftover) = provider_conn.into_stream();
         let key = use_encryption.then(|| {
             nfrp_common::frp::v1::derive_key(registry.security().auth_cfg.token.as_bytes())
         });
-        let wrapped = nfrp_common::frp::proxy_stream::ProxyStream::new(
-            nfrp_common::frp::stream::PrefixedStream::new(leftover, stream),
+        let wrapped = throttle::wrap_udp_work_stream(
+            stream,
+            leftover,
             key,
             use_compression,
+            bandwidth_limiter,
         );
-        provider_conn = FrpConn::new(Box::pin(wrapped), wire);
+        provider_conn = FrpConn::new(wrapped, wire);
         provider_conn.set_udp_codec(udp_binary);
+        provider_conn.set_udp_large(udp_large);
     }
 
     // UDP 编码用每条连接**自己**协商出来的值：visitor 连接在握手时定，
@@ -405,7 +415,7 @@ async fn sudp_bridge(
     //
     // 双向搬运整条 UdpPacket 帧（含 remote_addr），直到任一端断开。
     // 注意这里按值交出连接：relay_sudp_frames 内部要把每条连接独占给一个协程。
-    let (up, down) = relay_sudp_frames(visitor_conn, provider_conn, bandwidth_limiter).await?;
+    let (up, down) = relay_sudp_frames(visitor_conn, provider_conn).await?;
     debug!(proxy = %ctx.proxy, "SUDP 转发结束：上行 {up}B / 下行 {down}B");
     guard.record_bytes(up, down);
     drop(guard);
@@ -423,11 +433,11 @@ async fn sudp_bridge(
 /// 协程 A 独占 visitor 连接、协程 B 独占 provider 工作连接，两者用两条 mpsc
 /// 通道交换报文。任一端退出会 drop 掉自己那侧的 sender，对侧 `recv` 因此
 /// 返回 `None` 而连锁收工，不会留下半边悬挂。
-async fn relay_sudp_frames(
-    a: FrpConn,
-    b: FrpConn,
-    bandwidth_limiter: Option<Arc<throttle::SharedLimiter>>,
-) -> Result<(u64, u64)> {
+///
+/// 带宽限流已经由 `sudp_bridge` 套在 provider 工作连接（`b`）的
+/// `ThrottledStream` 上；这里只按 payload 记流量指标，**不得**再按
+/// `pkt.payload().len()` 扣一次令牌（否则会与整帧计费重复）。
+async fn relay_sudp_frames(a: FrpConn, b: FrpConn) -> Result<(u64, u64)> {
     use portable_atomic::{AtomicU64, Ordering};
     use tokio::sync::mpsc;
 
@@ -445,7 +455,6 @@ async fn relay_sudp_frames(
         let tx = to_b_tx;
         let mut rx = to_a_rx;
         let down = std::sync::Arc::clone(&down);
-        let bandwidth_limiter = bandwidth_limiter.clone();
         async move {
             loop {
                 tokio::select! {
@@ -461,9 +470,6 @@ async fn relay_sudp_frames(
                     pkt = rx.recv() => match pkt {
                         Some(pkt) => {
                             let n = pkt.payload().len() as u64;
-                            if let Some(lim) = &bandwidth_limiter {
-                                lim.take(n).await;
-                            }
                             if a.send_msg(&FrpMessage::UdpPacket(pkt)).await.is_err() {
                                 break;
                             }
@@ -483,7 +489,6 @@ async fn relay_sudp_frames(
         let tx = to_a_tx;
         let mut rx = to_b_rx;
         let up = std::sync::Arc::clone(&up);
-        let bandwidth_limiter = bandwidth_limiter.clone();
         async move {
             loop {
                 tokio::select! {
@@ -498,9 +503,6 @@ async fn relay_sudp_frames(
                     pkt = rx.recv() => match pkt {
                         Some(pkt) => {
                             let n = pkt.payload().len() as u64;
-                            if let Some(lim) = &bandwidth_limiter {
-                                lim.take(n).await;
-                            }
                             if b.send_msg(&FrpMessage::UdpPacket(pkt)).await.is_err() {
                                 break;
                             }
@@ -517,4 +519,139 @@ async fn relay_sudp_frames(
     tokio::join!(side_a, side_b);
 
     Ok((up.load(Ordering::Relaxed), down.load(Ordering::Relaxed)))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use nfrp_common::frp::WireVersion;
+
+    use super::*;
+    use crate::pool::WorkItem;
+    use crate::registry::Registry;
+
+    /// Round 12：SUDP 的 server 模式限流必须按 provider 工作连接上的**整帧字节**
+    /// 计费（v1 JSON 下 16B payload 约 90B 整帧），而不是只扣
+    /// `UdpPacket.payload().len()`。修复前上下行都只扣 16 token，实测吞吐可超过
+    /// 配置速率约 5 倍。
+    #[tokio::test]
+    async fn sudp_服务端带宽限流按provider工作流整帧字节计费() {
+        let rate = 500u64;
+        let payload = vec![0x5Au8; 16];
+        let (visitor_server, visitor_client) = tokio::io::duplex(64 * 1024);
+        let (provider_server, provider_client) = tokio::io::duplex(64 * 1024);
+        let visitor_conn = FrpConn::new(Box::pin(visitor_server), WireVersion::V1);
+        let mut visitor_client = FrpConn::new(Box::pin(visitor_client), WireVersion::V1);
+        let mut provider_client = FrpConn::new(Box::pin(provider_client), WireVersion::V1);
+        let work = WorkItem::new(FrpConn::new(Box::pin(provider_server), WireVersion::V1));
+        let registry = Arc::new(Registry::unlimited());
+        let ctx = NewUserConnCtx {
+            proxy: "provider.udpsvc".into(),
+            proxy_type: "sudp".into(),
+            client_user: "provider".into(),
+            client_run_id: "run-bw".into(),
+            client_metas: Default::default(),
+            peer: "127.0.0.1:40000".parse().unwrap(),
+        };
+        let limiter = Arc::new(throttle::SharedLimiter::new(rate));
+
+        let task = tokio::spawn({
+            let registry = registry.clone();
+            async move {
+                sudp_bridge(
+                    visitor_conn,
+                    work,
+                    &registry,
+                    &ctx,
+                    false,
+                    false,
+                    Some(limiter),
+                )
+                .await
+            }
+        });
+
+        // StartWorkConn 与官方一致在安装限流器前发送，无需计时。
+        match tokio::time::timeout(Duration::from_secs(3), provider_client.recv_msg())
+            .await
+            .expect("等待 StartWorkConn 超时")
+            .expect("读取 StartWorkConn 失败")
+            .expect("provider 在 StartWorkConn 前关闭")
+        {
+            FrpMessage::StartWorkConn(m) => assert_eq!(m.proxy_name, "provider.udpsvc"),
+            other => panic!("期望 StartWorkConn，得到 {}", other.name()),
+        }
+
+        let peer: SocketAddr = "127.0.0.1:40001".parse().unwrap();
+        let request = UdpPacket::new(&payload, &peer);
+        let request_frame_len = nfrp_common::frp::v1::encode_msg(
+            nfrp_common::frp::v1::TYPE_UDP_PACKET,
+            &FrpMessage::UdpPacket(request.clone())
+                .encode_body()
+                .expect("encode request"),
+        )
+        .len() as u64;
+
+        // 上行：visitor -> provider，写入经 provider 工作流的 ThrottledStream。
+        let t0 = Instant::now();
+        visitor_client
+            .send_msg(&FrpMessage::UdpPacket(request.clone()))
+            .await
+            .expect("visitor 发送");
+        let got = tokio::time::timeout(Duration::from_secs(5), provider_client.recv_msg())
+            .await
+            .expect("等待上行 UdpPacket 超时")
+            .expect("读取上行 UdpPacket 失败")
+            .expect("provider 连接被关闭");
+        let up_elapsed = t0.elapsed();
+        let pkt = match got {
+            FrpMessage::UdpPacket(pkt) => pkt,
+            other => panic!("期望 UdpPacket，得到 {}", other.name()),
+        };
+        assert_eq!(pkt.payload(), payload.as_slice());
+        assert_eq!(pkt.remote_addr.as_ref(), request.remote_addr.as_ref());
+        let expected_up = Duration::from_secs_f64(request_frame_len as f64 / rate as f64);
+        assert!(
+            up_elapsed >= expected_up.mul_f64(0.6),
+            "上行应按 {request_frame_len}B 整帧计费（@{rate}B/s 约 {expected_up:?}），实际 {up_elapsed:?}"
+        );
+
+        // 下行：provider -> visitor，经 provider 工作流的 ThrottledStream 读取。
+        let reply_payload = vec![0xA5u8; 16];
+        let reply = UdpPacket::new(&reply_payload, &peer);
+        let reply_frame_len = nfrp_common::frp::v1::encode_msg(
+            nfrp_common::frp::v1::TYPE_UDP_PACKET,
+            &FrpMessage::UdpPacket(reply.clone())
+                .encode_body()
+                .expect("encode reply"),
+        )
+        .len() as u64;
+        let t1 = Instant::now();
+        provider_client
+            .send_msg(&FrpMessage::UdpPacket(reply))
+            .await
+            .expect("provider 回包");
+        let got = tokio::time::timeout(Duration::from_secs(5), visitor_client.recv_msg())
+            .await
+            .expect("等待下行 UdpPacket 超时")
+            .expect("读取下行 UdpPacket 失败")
+            .expect("visitor 连接被关闭");
+        let down_elapsed = t1.elapsed();
+        let pkt = match got {
+            FrpMessage::UdpPacket(pkt) => pkt,
+            other => panic!("期望 UdpPacket，得到 {}", other.name()),
+        };
+        assert_eq!(pkt.payload(), reply_payload.as_slice());
+        let expected_down = Duration::from_secs_f64(reply_frame_len as f64 / rate as f64);
+        assert!(
+            down_elapsed >= expected_down.mul_f64(0.6),
+            "下行应按 {reply_frame_len}B 整帧计费（@{rate}B/s 约 {expected_down:?}），实际 {down_elapsed:?}"
+        );
+
+        drop(visitor_client);
+        drop(provider_client);
+        task.abort();
+        let _ = task.await;
+    }
 }
