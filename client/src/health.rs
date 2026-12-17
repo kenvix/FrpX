@@ -275,33 +275,78 @@ async fn probe_http(
     }
     // 连接同样走 Happy Eyeballs（含 DNS 在内的同一 deadline）；连上之后再
     // 在**剩余预算**里发请求 / 读状态行。
-    let Ok(mut s) = nfrp_common::httpc::connect_happy_eyeballs(&addrs, Some(deadline)).await else {
-        return false;
-    };
-    let fut = async {
-        let req = build_probe_request(path, headers);
-        if s.write_all(req.as_bytes()).await.is_err() {
+    //
+    // 但「TCP 连上」不等于「这一层代理健康」：这个地址可能返回 500 / 畸形
+    // 状态行，或在回响应前复位。此时不能直接判整次探测失败 —— 旧实现会
+    // 继续试下一个 A/AAAA，多地址解析里首个地址异常不应掩盖后续可用地址。
+    // 因此保留尚未验证的地址集合：一次尝试失败就剔除**本次实际连上的**
+    // 远端地址，再用同一 deadline 对剩余地址做错峰拨号，直到成功或预算耗尽。
+    let mut remaining = addrs;
+    while !remaining.is_empty() {
+        let Ok(mut s) =
+            nfrp_common::httpc::connect_happy_eyeballs(&remaining, Some(deadline)).await
+        else {
+            // 剩余地址全部连不上，或 deadline 已到。
+            return false;
+        };
+        let peer = s.peer_addr().ok();
+        let ok = tokio::time::timeout_at(deadline, probe_http_stream(&mut s, path, headers))
+            .await
+            .unwrap_or(false);
+        if ok {
+            return true;
+        }
+        // 只剔除本次实际连上的地址；其余候选（含 Happy Eyeballs 尚未轮到的
+        // 地址）留给下一轮。peer_addr 在已连接的 TCP 流上基本不会失败，
+        // 但若失败 / 对不上，保守地丢掉一个候选，避免原地重试死循环。
+        match peer {
+            Some(peer) => match remaining.iter().position(|a| *a == peer) {
+                Some(pos) => {
+                    remaining.swap_remove(pos);
+                }
+                None => {
+                    remaining.remove(0);
+                }
+            },
+            None => {
+                remaining.remove(0);
+            }
+        }
+        if Instant::now() >= deadline {
             return false;
         }
-        let mut buf = [0u8; 64];
-        // 只读状态行就够了，没必要把整个响应读完
-        let Ok(n) = tokio::io::AsyncReadExt::read(&mut s, &mut buf).await else {
-            return false;
-        };
-        let head = String::from_utf8_lossy(&buf[..n]).to_string();
-        let Some(code) = head
-            .split_whitespace()
-            .nth(1)
-            .and_then(|c| c.parse::<u16>().ok())
-        else {
-            return false;
-        };
-        // 严格 2xx，与官方 doHTTPCheck 一致
-        (200..300).contains(&code)
+    }
+    false
+}
+
+/// 在一条已建立的连接上发一次 HTTP 探测，只读状态行并严格要求 2xx。
+///
+/// 失败时由 [`probe_http`] 排除该远端地址并回退到剩余地址，所以这里不负责
+/// 关闭 / 重试连接。
+async fn probe_http_stream(
+    s: &mut tokio::net::TcpStream,
+    path: &str,
+    headers: &[nfrp_common::config::HttpHeader],
+) -> bool {
+    let req = build_probe_request(path, headers);
+    if s.write_all(req.as_bytes()).await.is_err() {
+        return false;
+    }
+    let mut buf = [0u8; 64];
+    // 只读状态行就够了，没必要把整个响应读完
+    let Ok(n) = tokio::io::AsyncReadExt::read(s, &mut buf).await else {
+        return false;
     };
-    tokio::time::timeout_at(deadline, fut)
-        .await
-        .unwrap_or(false)
+    let head = String::from_utf8_lossy(&buf[..n]).to_string();
+    let Some(code) = head
+        .split_whitespace()
+        .nth(1)
+        .and_then(|c| c.parse::<u16>().ok())
+    else {
+        return false;
+    };
+    // 严格 2xx，与官方 doHTTPCheck 一致
+    (200..300).contains(&code)
 }
 
 /// 拼一次 HTTP 探测请求。
@@ -858,6 +903,94 @@ mod tests {
         .await;
         assert!(ok, "HTTP 探测也必须能在首地址黑洞时回退到后续地址");
         assert!(started.elapsed() < Duration::from_secs(3));
+    }
+
+    /// 在指定 IPv4 地址上起一个假 HTTP 服务，按固定状态行应答（`None` =
+    /// 收到连接后不给任何响应直接断开）。返回实际端口与 accept 次数。
+    async fn spawn_http_probe_server(
+        ip: Ipv4Addr,
+        port: u16,
+        reply: Option<&'static str>,
+    ) -> (u16, Arc<std::sync::atomic::AtomicUsize>) {
+        let l = tokio::net::TcpListener::bind((ip, port)).await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits2 = hits.clone();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = l.accept().await {
+                hits2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if let Some(reply) = reply {
+                    tokio::spawn(async move {
+                        use tokio::io::AsyncReadExt;
+                        let mut buf = [0u8; 1024];
+                        let _ = s.read(&mut buf).await;
+                        let _ = s.write_all(reply.as_bytes()).await;
+                    });
+                }
+                // reply=None：流在这里 drop，模拟回响应前复位 / EOF。
+            }
+        });
+        (port, hits)
+    }
+
+    /// 两个 DNS 地址（127.0.0.1 → 127.0.0.2）指向同一端口：首地址按
+    /// `first_reply` 应答，第二地址固定回 200。返回 `(探测结果, 首地址命中数,
+    /// 第二地址命中数)`。
+    async fn probe_two_addresses(first_reply: Option<&'static str>) -> (bool, usize, usize) {
+        let (port, first_hits) = spawn_http_probe_server(Ipv4Addr::LOCALHOST, 0, first_reply).await;
+        let second_ip = Ipv4Addr::new(127, 0, 0, 2);
+        let (same_port, second_hits) = spawn_http_probe_server(
+            second_ip,
+            port,
+            Some("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"),
+        )
+        .await;
+        assert_eq!(same_port, port, "两个地址必须监听同一端口");
+        let dns = spawn_mock_dns_answers(vec![Ipv4Addr::LOCALHOST, second_ip]).await;
+        let ok = probe_http(
+            &format!("two-address-http.invalid:{port}"),
+            "/healthz",
+            &[],
+            Duration::from_secs(3),
+            &dns.to_string(),
+        )
+        .await;
+        let first = first_hits.load(std::sync::atomic::Ordering::SeqCst);
+        let second = second_hits.load(std::sync::atomic::Ordering::SeqCst);
+        (ok, first, second)
+    }
+
+    /// 回归（Round 12）：首地址 TCP 连上但返回非 2xx（500）时，必须把该地址
+    /// 剔除并在同一 deadline 内继续尝试剩余的 A/AAAA 地址；第二地址回 200
+    /// 时整次 HTTP 探测必须判健康。Round 10 的 Happy Eyeballs 改写只在
+    /// 「连不上」时回退，连上之后拿到 500 就直接返回 false 了。
+    #[tokio::test]
+    async fn http_probe_falls_back_to_remaining_address_after_non_2xx() {
+        let (ok, first, second) =
+            probe_two_addresses(Some("HTTP/1.1 500 Internal Server Error\r\n\r\n")).await;
+        assert!(
+            ok,
+            "首地址返回 500 后必须继续尝试剩余地址并接受第二地址的 200"
+        );
+        assert_eq!(first, 1, "必须先实际尝试 127.0.0.1");
+        assert_eq!(second, 1, "必须回退到 127.0.0.2");
+    }
+
+    /// 回归（Round 12）：首地址返回畸形状态行，或连上后不发任何字节就断开
+    /// （复位 / EOF）时，同样必须继续尝试剩余地址。此前这两类失败都会在
+    /// 第一次尝试后直接判不健康，后面的可用地址永远没有机会。
+    #[tokio::test]
+    async fn http_probe_falls_back_after_malformed_status_or_reset() {
+        let cases: [(&str, Option<&'static str>); 2] = [
+            ("畸形状态行", Some("NOT-HTTP\r\n\r\n")),
+            ("回响应前复位", None),
+        ];
+        for (label, reply) in cases {
+            let (ok, first, second) = probe_two_addresses(reply).await;
+            assert!(ok, "{label} 后必须继续尝试剩余地址并接受第二地址的 200");
+            assert_eq!(first, 1, "{label}: 必须先尝试首地址");
+            assert_eq!(second, 1, "{label}: 必须回退到第二个地址");
+        }
     }
 
     /// DNS 解析时间必须计入探测 timeout：自定义 DNS 不回包时，探测应在

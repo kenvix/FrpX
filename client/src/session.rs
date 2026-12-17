@@ -9,7 +9,7 @@
 //! 不变量：服务端下发的代理名一律是线上全名 `{user}.{name}`，查本地表前必须过
 //! `resolve_uploaded_proxy`；登录成功后 `logged_in_once` 置真，首登失败计数不再累加。
 
-use std::{sync::Arc, time::Duration};
+use std::{collections::HashSet, sync::Arc, time::Duration};
 
 use anyhow::{anyhow, bail, Context, Result};
 use nfrp_common::{
@@ -181,11 +181,12 @@ async fn handle_nlink_frame(
     run_id: &Arc<String>,
     proxies: &registry::ProxyTable,
     health: &Arc<health::Monitor>,
-) {
+) -> bool {
     use nfrp_common::nlink::frame::{
         FrameKind, TAG_CODE, TAG_COUNT, TAG_DETAIL, TAG_IDENTITY, TAG_OK, TAG_RESUME_TOKEN,
     };
 
+    let mut resume_ok = false;
     match frame.kind {
         FrameKind::Identity => {
             if let Some(tok) = frame.tlvs.get_str(TAG_IDENTITY) {
@@ -213,6 +214,7 @@ async fn handle_nlink_frame(
             } else {
                 info!("NLink 续传票已过期或不存在，本次按新会话处理");
             }
+            resume_ok = ok;
         }
         FrameKind::BatchReq => {
             let count = frame.tlvs.get_u32(TAG_COUNT).unwrap_or(1).clamp(1, 256) as usize;
@@ -241,6 +243,7 @@ async fn handle_nlink_frame(
         }
         other => debug!(kind = ?other, "忽略 NLink 扩展帧"),
     }
+    resume_ok
 }
 
 /// 分发 xtcp P2P 控制消息（`NatHoleResp` / `NatHoleClient`）。
@@ -388,9 +391,10 @@ fn health_changes(
 ///   摘掉，不会再往这个死后端上轮询；
 /// * 恢复 → 重新发 `NewProxy`：服务端重新注册它，流量重新可用。
 ///
-/// 返回本次重新注册的代理名（注册窗口里调用方要把它们加进 `pending`
-/// 等 `NewProxyResp`）。`last_health` 在发消息前已更新：即便中途 `send_msg`
-/// 失败，本次会话也会结束重连，新会话会按最新状态重新对齐。
+/// 返回 `(本次重新注册的代理名, 本次注销的代理名)`。注册窗口里调用方要把
+/// 前者加进 `pending` 等 `NewProxyResp`、把后者从“已注册”集合里去掉。
+/// `last_health` 在发消息前已更新：即便中途 `send_msg` 失败，本次会话也会
+/// 结束重连，新会话会按最新状态重新对齐。
 async fn apply_health_changes(
     conn: &mut FrpConn,
     proxies: &registry::ProxyTable,
@@ -398,7 +402,7 @@ async fn apply_health_changes(
     hub: Option<&Arc<web::Hub>>,
     last_health: &mut health::HealthSnapshot,
     next_health: health::HealthSnapshot,
-) -> Result<Vec<String>> {
+) -> Result<(Vec<String>, Vec<String>)> {
     let (register, close) = health_changes(last_health, &next_health, proxies);
     *last_health = next_health;
     for name in &close {
@@ -420,7 +424,33 @@ async fn apply_health_changes(
         info!(proxy = %name, "健康检查恢复：重新向服务端注册代理（NewProxy）");
         conn.send_msg(&FrpMessage::NewProxy(msg)).await?;
     }
-    Ok(register)
+    Ok((register, close))
+}
+
+/// 续传对账（`ResumeCommit`）要上报的代理名单：本次会话里**确实注册成功**
+/// 且**当前仍健康**的代理，使用线上全名 `{user}.{name}`。
+///
+/// 不能直接拿 `active_proxies` 上报：续传成功的服务端会沿用暂停前的代理表，
+/// 只回收名单之外的名字。若把本次因健康检查未通过而被跳过（或注册失败）
+/// 的代理也列进去，服务端会认为旧注册仍然有效并保留它；而该代理健康状态
+/// 一直是 `false`、不会再触发 `CloseProxy` 翻转，旧端口 / 域名 / 负载均衡组
+/// 成员就会一直留在服务端。用「实际注册成功 ∩ 当前健康」作为名单，既覆盖
+/// 健康代理，也让服务端在续传对账时清掉不健康 / 未注册的旧条目。
+fn resume_commit_names(
+    proxies: &registry::ProxyTable,
+    registered: &HashSet<String>,
+    health: &health::Monitor,
+    user: &str,
+) -> Vec<String> {
+    let mut names: Vec<String> = proxies
+        .list()
+        .into_iter()
+        .filter(|p| registered.contains(&p.name) && health.is_healthy(&p.name))
+        .map(|p| NewProxy::from_config(&p, user).proxy_name)
+        .collect();
+    // 集合语义与顺序无关；排序让线上名单 / 日志 / 测试断言稳定。
+    names.sort();
+    names
 }
 
 /// 统一处理一条 `NewProxyResp`（首轮注册 / 健康恢复重注册共用）。
@@ -652,9 +682,19 @@ pub(crate) async fn run_session(deps: SessionDeps) -> Result<()> {
     let mut health_rx = health.subscribe();
     let mut last_health = health_rx.borrow_and_update().clone();
 
-    let mut pending: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut pending: HashSet<String> = HashSet::new();
+    // 本次会话里已经收到成功 `NewProxyResp`（新注册或被续传会话沿用）的代理。
+    // 续传对账只上报「已注册 ∩ 当前健康」的代理；不能拿全部 active_proxies
+    // 上报，否则暂停期间变得不健康的旧注册会被服务端继续保留。
+    let mut registered: HashSet<String> = HashSet::new();
+    // 启动时因健康检查尚未通过而被跳过的代理。若本次确实是续传会话，服务端
+    // 可能还留着它们暂停前的旧注册，需要显式 CloseProxy（见下方）。
+    let mut skipped_unhealthy: Vec<String> = Vec::new();
+    // 服务端通过 ResumeResp 确认本次续传命中；注册等待期间顺带读取。
+    let mut resumed = false;
     for p in &active_proxies {
         if !last_health.get(&p.name).copied().unwrap_or(true) {
+            skipped_unhealthy.push(p.name.clone());
             info!(
                 proxy = %p.name,
                 "健康检查尚未通过：暂不向服务端注册（恢复后自动注册）"
@@ -695,7 +735,7 @@ pub(crate) async fn run_session(deps: SessionDeps) -> Result<()> {
                 // 注册窗口期内健康状态也可能翻转：不健康 → CloseProxy；
                 // 恢复 → 补发 NewProxy 并纳入 pending 等它的响应。
                 let next = health_rx.borrow_and_update().clone();
-                let reg = apply_health_changes(
+                let (reg, closed) = apply_health_changes(
                     &mut conn,
                     &proxies,
                     &cfg,
@@ -704,6 +744,9 @@ pub(crate) async fn run_session(deps: SessionDeps) -> Result<()> {
                     next,
                 )
                 .await?;
+                for name in closed {
+                    registered.remove(&name);
+                }
                 pending.extend(reg);
                 continue;
             }
@@ -714,7 +757,7 @@ pub(crate) async fn run_session(deps: SessionDeps) -> Result<()> {
             nfrp_common::frp::conn::ConnEvent::NLink(f) => {
                 // 注册窗口期内就可能收到身份令牌 / 续传回执，必须立刻处理：
                 // 令牌丢了会导致之后每一条工作连接都被服务端拒绝。
-                handle_nlink_frame(&f, &nlink, &link, &run_id, &proxies, &health).await;
+                resumed |= handle_nlink_frame(&f, &nlink, &link, &run_id, &proxies, &health).await;
                 continue;
             }
         };
@@ -722,6 +765,13 @@ pub(crate) async fn run_session(deps: SessionDeps) -> Result<()> {
             Some(FrpMessage::NewProxyResp(r)) => {
                 let raw = util::strip_user_prefix(&cfg.user, &r.proxy_name).to_string();
                 pending.remove(&raw);
+                // 只有服务端明确确认成功、且此刻仍然健康，才算本次会话
+                // 真正持有这个注册（供续传对账使用）；失败 / 已转不健康则去掉。
+                if r.error.is_empty() && health.is_healthy(&raw) {
+                    registered.insert(raw.clone());
+                } else {
+                    registered.remove(&raw);
+                }
                 note_new_proxy_resp(&r, &cfg, &proxies, &health, hub.as_ref());
             }
             Some(FrpMessage::ReqWorkConn) => {
@@ -754,22 +804,50 @@ pub(crate) async fn run_session(deps: SessionDeps) -> Result<()> {
         }
     }
 
-    // 续传对账：把**最终**代理清单交给服务端，让它回收"上次会话有、
-    // 这次配置里已经删掉"的监听器 / 域名 / 端口。
+    // 续传会话的特殊情况：启动时因不健康被跳过、本次**没有重新注册**的代理，
+    // 其暂停前的旧注册仍被服务端挂着（端口 / 域名 / 负载均衡组）。健康状态
+    // 一直是 false，不会再有 watch 翻转来触发 CloseProxy，所以这里必须补发。
+    // 只有 ResumeResp 确认续传命中才需要（普通新会话服务端没有旧状态）。
+    if resumed {
+        for name in &skipped_unhealthy {
+            if health.is_healthy(name) {
+                // 注册窗口期内已恢复：pending 循环里已重新注册（或已由对账
+                // 名单覆盖），不必再注销。
+                continue;
+            }
+            let wire_name = util::add_user_prefix(&cfg.user, name);
+            info!(
+                proxy = %name,
+                "续传会话：暂停期间健康检查已失败，向服务端注销暂停前的旧注册（CloseProxy）"
+            );
+            conn.send_msg(&FrpMessage::CloseProxy(CloseProxy {
+                proxy_name: wire_name,
+            }))
+            .await?;
+            if let Some(h) = &hub {
+                h.note_proxy_err(name, "健康检查未通过，已向服务端注销");
+            }
+        }
+    }
+
+    // 续传对账：把**本次会话真正持有且仍健康**的代理清单交给服务端，让它
+    // 回收"上次会话有、这次配置里已经删掉 / 健康检查不再通过"的监听器 /
+    // 域名 / 端口 / 负载均衡组成员。
     //
-    // 无条件发送：服务端只有在本次控制连接确实是续传出来的时候才处理它
-    // （普通新会话 `is_resumed_session()` 为假，收到也只当未知帧忽略）。
-    // 这样即使 0 个代理、注册循环一次都没跑，也不会漏掉对账。
+    // 只有在 NLink 已协商且服务端也确认支持续传时才发送：普通新会话 /
+    // 回退到标准模式的连接上 `conn.nlink()` 为 None，既不能发扩展帧，服务端
+    // 也没有旧状态可对账（此前只检查客户端配置，回退后 `send_nlink` 会失败）。
+    // 即使 0 个代理、注册循环一次都没跑，也会发一份空名单完成对账。
     if nlink.resume
         && nlink
             .features
             .active()
             .contains(nfrp_common::nlink::CAP_RESUME)
+        && conn
+            .nlink()
+            .is_some_and(|st| st.caps.contains(nfrp_common::nlink::CAP_RESUME))
     {
-        let names: Vec<String> = active_proxies
-            .iter()
-            .map(|p| NewProxy::from_config(p, &cfg.user).proxy_name)
-            .collect();
+        let names = resume_commit_names(&proxies, &registered, &health, &cfg.user);
         // 名单超过单帧上限时自动分片（0.7.2 起）。
         // 只有一片时线上格式与 0.7.1 完全相同，老服务端照常解析。
         let frames = nfrp_common::nlink::frame::encode_resume_commit(&names);
@@ -816,7 +894,8 @@ pub(crate) async fn run_session(deps: SessionDeps) -> Result<()> {
                         break;
                     }
                     nfrp_common::frp::conn::ConnEvent::NLink(f) => {
-                        handle_nlink_frame(&f, &nlink, &link, &run_id, &proxies, &health).await;
+                        let _ =
+                            handle_nlink_frame(&f, &nlink, &link, &run_id, &proxies, &health).await;
                         continue;
                     }
                 };
@@ -894,7 +973,7 @@ pub(crate) async fn run_session(deps: SessionDeps) -> Result<()> {
             // 控制连接独占权，发送顺序与状态变化顺序一致。
             _ = health_rx.changed() => {
                 let next = health_rx.borrow_and_update().clone();
-                apply_health_changes(
+                let _ = apply_health_changes(
                     &mut conn,
                     &proxies,
                     &cfg,
@@ -1085,6 +1164,52 @@ mod tests {
         }
     }
 
+    /// 假服务端控制面握手（开启 NLink），并按需回一条 `ResumeResp`。
+    ///
+    /// 客户端测试必须和控制面一样走 NLink 协商，否则 `run_session` 不会认为
+    /// 服务端支持续传（`conn.nlink()` 为 None 时 `send_nlink` 无从发送）。
+    /// `restored` 列在 `ResumeResp` 的 detail 里，表示服务端暂停前仍挂着的
+    /// 代理（客户端当前只读 ok / token，不消费该列表）。
+    async fn accept_control_with_nlink(
+        listener: &tokio::net::TcpListener,
+        run_id: &str,
+        resume_ok: bool,
+        restored: &[&str],
+    ) -> FrpConn {
+        use nfrp_common::frp::conn::ServerAccept;
+        use nfrp_common::nlink::frame::{Frame, FrameKind, TAG_DETAIL, TAG_OK};
+
+        let (stream, _) = listener.accept().await.expect("假服务端 accept");
+        let accepted = conn::server_handshake_authz_ext(
+            Box::pin(stream),
+            &nfrp_common::security::AuthProvider::Token(String::new()),
+            run_id,
+            |_| Ok(nfrp_common::security::Role::unrestricted()),
+            0,
+            None,
+            None,
+            Some(nfrp_common::nlink::compiled_caps().bits()),
+        )
+        .await
+        .expect("假服务端握手");
+        let ServerAccept::Control { mut conn, .. } = accepted else {
+            panic!("应得到控制连接");
+        };
+        let mut resp = Frame::new(FrameKind::ResumeResp).with(TAG_OK, vec![u8::from(resume_ok)]);
+        if !restored.is_empty() {
+            resp = resp.with(TAG_DETAIL, restored.join("\n").into_bytes());
+        }
+        conn.send_nlink(&resp).await.expect("发送 ResumeResp");
+        conn
+    }
+
+    async fn next_msg(rx: &mut tokio::sync::mpsc::UnboundedReceiver<FrpMessage>) -> FrpMessage {
+        tokio::time::timeout(Duration::from_secs(10), rx.recv())
+            .await
+            .expect("等控制消息超时")
+            .expect("假服务端通道关闭")
+    }
+
     /// 纯 diff：两个同组代理里只有变不健康的那一个会被 CloseProxy，恢复时
     /// 也只重注册它；健康成员不会被误伤。没配健康检查 / 已被删掉的代理无动作。
     #[test]
@@ -1121,32 +1246,61 @@ mod tests {
         assert!(reg.is_empty() && close.is_empty());
     }
 
-    /// Round 10 回归（2 成员负载均衡组）：假服务端只做 v1 控制面握手 + 收消息。
+    /// Round 12 回归：续传对账的名单必须是「本次会话实际注册成功 ∩ 当前健康」。
+    /// 不健康 / 注册失败 / 本次没注册的代理都不能列进去 —— 服务端会保留
+    /// `ResumeCommit` 名单里的旧注册，漏掉它们就等于把死后端留在负载均衡组。
+    #[test]
+    fn resume_commit_only_lists_healthy_registered_proxies() {
+        let proxies = registry::ProxyTable::from_iter([
+            group_member_cfg("serving"),
+            group_member_cfg("unhealthy"),
+            group_member_cfg("failed-register"),
+            group_member_cfg("plain"),
+        ]);
+        let health = health::Monitor::detached();
+        health.record("serving", "serving", true, 1);
+        health.record("unhealthy", "unhealthy", true, 1);
+        health.record("unhealthy", "unhealthy", false, 1);
+        health.record("failed-register", "failed-register", true, 1);
+
+        let registered = HashSet::from([
+            "serving".to_string(),
+            "unhealthy".to_string(),
+            "plain".to_string(),
+        ]);
+        let names = resume_commit_names(&proxies, &registered, &health, "alice");
+        assert_eq!(
+            names,
+            vec!["alice.plain".to_string(), "alice.serving".to_string()],
+            "只有已注册且仍健康的代理可以出现在 ResumeCommit"
+        );
+
+        // 一个都不剩时必须上报空名单：服务端据此把旧端口 / 域名 / 组成员全回收。
+        let none = resume_commit_names(
+            &proxies,
+            &HashSet::from(["unhealthy".to_string()]),
+            &health,
+            "alice",
+        );
+        assert!(
+            none.is_empty(),
+            "没有健康且已注册的代理时必须上报空名单：{none:?}"
+        );
+    }
+
+    /// Round 10 回归（2 成员负载均衡组）：假服务端走 NLink 控制面握手 + 收消息。
     /// 组里 `dead-member` 健康翻转时必须收到 `CloseProxy("alice.dead-member")`
     /// （服务端据此把它从 PortGroup 摘掉，轮询不会再打到死后端），恢复后再
     /// 收到同一成员的 `NewProxy` 重新加入组；健康成员全程不受影响。
     #[tokio::test]
     #[allow(clippy::field_reassign_with_default)]
     async fn health_transition_closes_and_reregisters_unhealthy_group_member() {
-        use nfrp_common::frp::conn::ServerAccept;
-        use nfrp_common::security::AuthProvider;
-
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let (tx, mut seen) = tokio::sync::mpsc::unbounded_channel::<FrpMessage>();
         let server = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.expect("假服务端 accept");
-            let accepted = conn::server_handshake(
-                Box::pin(stream),
-                &AuthProvider::Token(String::new()),
-                "run-health-group",
-                0,
-            )
-            .await
-            .expect("假服务端握手");
-            let ServerAccept::Control { mut conn, .. } = accepted else {
-                panic!("应得到控制连接");
-            };
+            let mut conn =
+                accept_control_with_nlink(&listener, "run-health-group", false, &[]).await;
             while let Ok(Some(m)) = conn.recv_msg().await {
                 if let FrpMessage::NewProxy(np) = &m {
                     conn.send_msg(&FrpMessage::NewProxyResp(
@@ -1172,6 +1326,10 @@ mod tests {
         cfg.heartbeat_interval = 3600;
         cfg.heartbeat_timeout = 7200;
         cfg.user = "alice".into();
+        // 与续传用例共用进程级 NLink 单例：必须协商 NLink，否则客户端会
+        // 回退标准模式，而续传用例需要 `conn.nlink()` 存在。
+        cfg.nlink.enable = true;
+        cfg.nlink.resume = true;
         cfg.proxies.push(group_member_cfg("healthy-member"));
         cfg.proxies.push(group_member_cfg("dead-member"));
         let cfg = Arc::new(cfg);
@@ -1196,13 +1354,6 @@ mod tests {
             hub: None,
             previous_run_id: Arc::new(std::sync::Mutex::new(None)),
         }));
-
-        async fn next_msg(rx: &mut tokio::sync::mpsc::UnboundedReceiver<FrpMessage>) -> FrpMessage {
-            tokio::time::timeout(Duration::from_secs(10), rx.recv())
-                .await
-                .expect("等控制消息超时")
-                .expect("假服务端通道关闭")
-        }
 
         // 前提：首轮把组里的两个成员都注册上去。
         let mut registered: Vec<String> = Vec::new();
@@ -1273,6 +1424,168 @@ mod tests {
         assert!(
             seen.try_recv().is_err(),
             "健康成员不应被重复注册或注销，也不应有多余控制消息"
+        );
+
+        session.abort();
+        let _ = session.await;
+        let _ = tokio::time::timeout(Duration::from_secs(3), server).await;
+    }
+
+    /// Round 12 回归（Round 10 健康状态转换的续传缺口）：健康检查过的成员
+    /// 在 NLink 控制连接暂停期间变不健康。续传成功后服务端会沿用暂停前的
+    /// 代理表（端口 / 域名 / 负载均衡组），只回收 `ResumeCommit` 名单之外的
+    /// 名字；而该成员健康状态一直是 false，不会再有 watch 翻转触发 CloseProxy。
+    ///
+    /// 客户端必须同时做到：
+    /// 1. 续传命中后，为启动时因不健康被跳过、服务端可能仍恢复着的代理补发
+    ///    `CloseProxy("alice.dead-member")`；
+    /// 2. `ResumeCommit` 只列出本次实际注册成功且仍健康的成员，不再像旧代码
+    ///    那样列出全部 `active_proxies`。
+    ///
+    /// 假服务端模拟“上次会话两个成员都注册过，本次 ResumeResp 表示续传命中并
+    /// 返回旧代理名单”，验证两个条件都成立。
+    #[tokio::test]
+    #[allow(clippy::field_reassign_with_default)]
+    async fn resume_after_unhealthy_member_is_omitted_from_commit_and_closed() {
+        use nfrp_common::frp::conn::ConnEvent;
+        use nfrp_common::nlink::frame::{FrameKind, TAG_DETAIL};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, mut seen) = tokio::sync::mpsc::unbounded_channel::<FrpMessage>();
+        let (commit_tx, mut commit_rx) = tokio::sync::oneshot::channel::<Vec<String>>();
+        let server = tokio::spawn(async move {
+            let mut conn = accept_control_with_nlink(
+                &listener,
+                "run-resume-unhealthy",
+                true,
+                &["alice.healthy-member", "alice.dead-member"],
+            )
+            .await;
+            let mut commit_tx = Some(commit_tx);
+            while let Ok(ev) = conn.recv_event().await {
+                match ev {
+                    ConnEvent::Msg(m) => {
+                        let m = *m;
+                        if let FrpMessage::NewProxy(np) = &m {
+                            conn.send_msg(&FrpMessage::NewProxyResp(
+                                nfrp_common::frp::msg::NewProxyResp {
+                                    proxy_name: np.proxy_name.clone(),
+                                    remote_addr: "127.0.0.1:6200".into(),
+                                    error: String::new(),
+                                },
+                            ))
+                            .await
+                            .expect("回 NewProxyResp");
+                        }
+                        let _ = tx.send(m);
+                    }
+                    ConnEvent::NLink(f) => {
+                        if f.kind == FrameKind::ResumeCommit {
+                            let names = f
+                                .tlvs
+                                .get_str(TAG_DETAIL)
+                                .unwrap_or_default()
+                                .lines()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string)
+                                .collect::<Vec<_>>();
+                            if let Some(tx) = commit_tx.take() {
+                                let _ = tx.send(names);
+                            }
+                        }
+                    }
+                    ConnEvent::Closed => break,
+                }
+            }
+        });
+
+        let mut cfg = ClientConfig::default();
+        cfg.server_addr = "127.0.0.1".into();
+        cfg.server_port = port;
+        cfg.tls_enable = false;
+        cfg.tcp_mux = false;
+        cfg.pool_count = 0;
+        cfg.heartbeat_interval = 3600;
+        cfg.heartbeat_timeout = 7200;
+        cfg.user = "alice".into();
+        cfg.nlink.enable = true;
+        cfg.nlink.resume = true;
+        cfg.proxies.push(group_member_cfg("healthy-member"));
+        cfg.proxies.push(group_member_cfg("dead-member"));
+        let cfg = Arc::new(cfg);
+
+        // 上次会话两个成员都已注册；控制连接暂停期间 dead-member 变不健康
+        // （健康状态进程级保留），healthy-member 仍健康。
+        let health = health::Monitor::detached();
+        health.record("healthy-member", "healthy-member", true, 1);
+        health.record("dead-member", "dead-member", true, 1);
+        health.record("dead-member", "dead-member", false, 1);
+
+        let store = Arc::new(store::Store::from_config(&cfg).expect("默认配置不落盘"));
+        let proxies = registry::ProxyTable::from_iter(cfg.proxies.iter().cloned());
+        let (session_tx, _session_rx) =
+            tokio::sync::watch::channel::<Option<Arc<ClientSession>>>(None);
+        let session = tokio::spawn(run_session(SessionDeps {
+            cfg: cfg.clone(),
+            session_tx,
+            health: health.clone(),
+            logged_in_once: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            token_source: None,
+            store,
+            proxies,
+            hub: None,
+            previous_run_id: Arc::new(std::sync::Mutex::new(None)),
+        }));
+
+        // 1) 续传启动时：healthy-member 正常发 NewProxy；dead-member 不发
+        //    NewProxy，而是由续传路径补发 CloseProxy 摘掉旧注册。
+        //    NewProxy 在读到 ResumeResp 之前就已发出，所以先收集消息直到
+        //    CloseProxy 到达，不假定两者顺序（只假定 CloseProxy 在 commit 之前）。
+        let mut new_proxies: Vec<String> = Vec::new();
+        let mut closed: Vec<String> = Vec::new();
+        while closed.is_empty() {
+            match next_msg(&mut seen).await {
+                FrpMessage::NewProxy(np) => {
+                    assert_ne!(
+                        np.proxy_name, "alice.dead-member",
+                        "dead-member 健康检查未通过，不应在续传启动时重新注册"
+                    );
+                    new_proxies.push(np.proxy_name);
+                }
+                FrpMessage::CloseProxy(c) => closed.push(c.proxy_name),
+                other => panic!("续传启动时不应收到 {}", other.name()),
+            }
+        }
+        assert_eq!(
+            new_proxies,
+            vec!["alice.healthy-member".to_string()],
+            "续传启动时只应重新注册健康的组成员"
+        );
+        assert_eq!(
+            closed,
+            vec!["alice.dead-member".to_string()],
+            "暂停期间已不健康的旧注册必须补发 CloseProxy（带 user 前缀）"
+        );
+
+        // 2) 对账名单只能包含本次真正注册且仍健康的成员；服务端据此回收
+        //    其余旧注册（即使 CloseProxy 丢失也不会把 dead-member 留下）。
+        let names = tokio::time::timeout(Duration::from_secs(10), &mut commit_rx)
+            .await
+            .expect("等 ResumeCommit 超时")
+            .expect("假服务端通道关闭");
+        assert_eq!(
+            names,
+            vec!["alice.healthy-member".to_string()],
+            "ResumeCommit 不能列出暂停期间已不健康的代理，否则服务端会保留其旧注册"
+        );
+
+        // 确认没有多发消息把健康成员误伤（dead-member 只有那一条 CloseProxy）。
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            seen.try_recv().is_err(),
+            "续传启动完成后不应再有多余的 NewProxy / CloseProxy"
         );
 
         session.abort();
