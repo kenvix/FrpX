@@ -271,12 +271,14 @@ async fn open_sudp_work_conn(
     cfg: &VisitorConfig,
     target: &str,
 ) -> Result<FrpConn> {
-    let (tunnel, leftover) = conn::client_visitor_conn(
+    let (tunnel, leftover) = conn::client_visitor_conn_with_transport(
         session.link.connect().await?,
         session.link.wire,
         &session.run_id,
         target,
         &cfg.secret_key,
+        cfg.transport.use_encryption,
+        cfg.transport.use_compression,
     )
     .await
     .with_context(|| {
@@ -383,12 +385,14 @@ async fn handle_user(
 
     debug!(visitor = %cfg.name, %peer, "建立 visitor 通道 target={target}");
 
-    let (mut tunnel, leftover) = conn::client_visitor_conn(
+    let (mut tunnel, leftover) = conn::client_visitor_conn_with_transport(
         session.link.connect().await?,
         session.link.wire,
         &session.run_id,
         &target,
         &cfg.secret_key,
+        cfg.transport.use_encryption,
+        cfg.transport.use_compression,
     )
     .await
     .with_context(|| {

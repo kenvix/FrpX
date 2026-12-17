@@ -590,6 +590,21 @@ pub(super) async fn handle_visitor(
     .context("发送 NewVisitorConnResp 失败")?;
     registry.metrics().visitor_conns.inc();
     registry.metrics().conns_total.inc();
+    if msg.use_encryption || msg.use_compression {
+        let wire = conn.version();
+        let codec = conn.udp_codec_is_binary();
+        let (stream, leftover) = conn.into_stream();
+        let key = msg
+            .use_encryption
+            .then(|| nfrp_common::frp::v1::derive_key(entry.secret_key.as_bytes()));
+        let wrapped = nfrp_common::frp::proxy_stream::ProxyStream::new(
+            PrefixedStream::new(leftover, stream),
+            key,
+            msg.use_compression,
+        );
+        conn = FrpConn::new(Box::pin(wrapped), wire);
+        conn.set_udp_codec(codec);
+    }
     // 这里**不再** inc —— `bridge` / `spawn_sudp_bridge`
     //   里的守卫会各自在配对成功那一刻 +1，并在离开作用域时 -1。
     //   原先这里 inc + `acquire_work_conn` 失败时手工 dec，是"配对前就加、

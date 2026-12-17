@@ -1525,6 +1525,22 @@ pub async fn client_visitor_conn(
     proxy_name: &str,
     secret_key: &str,
 ) -> Result<(BoxStream, Vec<u8>)> {
+    client_visitor_conn_with_transport(
+        stream, version, run_id, proxy_name, secret_key, false, false,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn client_visitor_conn_with_transport(
+    stream: BoxStream,
+    version: WireVersion,
+    run_id: &str,
+    proxy_name: &str,
+    secret_key: &str,
+    use_encryption: bool,
+    use_compression: bool,
+) -> Result<(BoxStream, Vec<u8>)> {
     let mut conn = FrpConn::new(stream, version);
     conn.write_magic().await?;
 
@@ -1535,6 +1551,8 @@ pub async fn client_visitor_conn(
         // 与官方 frpc 一致：hex(md5(secret_key + timestamp))
         sign_key: msg::auth_key(secret_key, ts),
         timestamp: ts,
+        use_encryption,
+        use_compression,
         ..Default::default()
     }))
     .await?;
@@ -1545,6 +1563,15 @@ pub async fn client_visitor_conn(
                 bail!("NewVisitorConnResp 返回错误: {}", r.error);
             }
             let (stream, leftover) = conn.into_stream();
+            if use_encryption || use_compression {
+                let key = use_encryption.then(|| super::v1::derive_key(secret_key.as_bytes()));
+                let wrapped = super::proxy_stream::ProxyStream::new(
+                    super::stream::PrefixedStream::new(leftover, stream),
+                    key,
+                    use_compression,
+                );
+                return Ok((Box::pin(wrapped), Vec::new()));
+            }
             Ok((stream, leftover))
         }
         Some(other) => bail!("期望 NewVisitorConnResp，收到 {}", other.name()),

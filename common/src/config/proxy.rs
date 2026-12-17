@@ -336,6 +336,16 @@ impl ProxyConfig {
 /// 一个 visitor（访客）的配置，对应 frpc 的 `[[visitors]]` 段。///
 /// visitor 是 stcp / xtcp 的**接入方**：它在本地监听一个端口，
 /// 把连上来的流量通过服务端送到远端的 provider，最后到达 provider 的内网服务。
+/// 官方访客的 `[visitors.transport]`：只影响 visitor -> frps 这一条连接。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct VisitorTransportConfig {
+    #[serde(default, rename = "useEncryption", alias = "use_encryption")]
+    pub use_encryption: bool,
+    #[serde(default, rename = "useCompression", alias = "use_compression")]
+    pub use_compression: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VisitorConfig {
     /// visitor 自己的名字（仅本地使用，可与 provider 的代理名不同）。
@@ -360,6 +370,9 @@ pub struct VisitorConfig {
     /// 否则它会被 serde 静默忽略，表现为"密钥永远对不上"。
     #[serde(default, alias = "secretKey", alias = "sk")]
     pub secret_key: String,
+    /// 官方 `[visitors.transport] useEncryption/useCompression`。
+    #[serde(default)]
+    pub transport: VisitorTransportConfig,
     /// 本地监听地址。
     ///
     /// 默认值改为 **`127.0.0.1`**。
@@ -411,6 +424,7 @@ impl Default for VisitorConfig {
             server_name: String::new(),
             server_user: String::new(),
             secret_key: String::new(),
+            transport: VisitorTransportConfig::default(),
             // 与 serde 的 `#[serde(default)]` 保持一致 ——
             //   两处都必须用 visitor 专用的默认值，否则"不写 bind_addr"
             //   在 `Default::default()` 与反序列化两条路径下会得到不同结果。
