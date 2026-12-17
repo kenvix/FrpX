@@ -6,12 +6,15 @@
 //! 用户 -> frps -> [工作连接] -> frpc -> plugin（而不是内网服务）
 //! ```
 //!
-//! 这是官方 frp 的 `plugin = "..."`。目前已实现官方 0.71 的**全部 9 个**：
+//! 这是官方 frp 的 `plugin = "..."`。已实现官方 0.71 的 **9 个普通插件**：
 //!
 //! * 正向代理类：`http_proxy`、`socks5`
 //! * 静态资源类：`static_file`、`unix_domain_socket`（仅 Unix）
 //! * HTTP 桥接类：`http2http`、`http2https`、`https2http`、`https2https`、`tls2raw`
 //!   （见 [`crate::plugin_bridge`]）
+//! * 官方 0.72 新增的 `virtual_net` 插件会被识别，但 NFRP 的 VirtualNet 走
+//!   独立的 `[virtualNet]` 连接（`vnet_port`），尚未接入工作连接控制器 ——
+//!   命中时给出明确提示而不是「未知插件」。
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -109,6 +112,14 @@ impl Plugin {
             "http2http" | "http2https" | "https2http" | "https2https" | "tls2raw" => {
                 cached_bridge_plugin(kind.as_str(), p)
             }
+            // 官方 0.72.1 的 `plugin = "virtual_net"` 需要把工作连接交给
+            // VirtualNet 控制器；NFRP 的 VirtualNet 目前走独立的 `vnet_port`
+            // 连接（`[virtualNet]`），尚未把工作连接接到该控制器上。
+            // 这里**明确识别**（不再报「未知插件」），并告诉用户该改用什么。
+            "virtual_net" | "virtualnet" => Err(anyhow!(
+                "插件 virtual_net 尚未接入 NFRP 的 VirtualNet 控制器；\
+                 请改用 [virtualNet] 配置（address / serverPort）走独立 vnet_port 连接"
+            )),
             other => Err(anyhow!(
                 "未知插件 [{other}]，支持：http_proxy / socks5 / static_file / unix_domain_socket \
                  / http2http / http2https / https2http / https2https / tls2raw"

@@ -158,9 +158,11 @@ fn deserialize_strict<T: DeserializeOwned>(value: &toml::Value, kind: &str) -> R
 /// 所以这里先补一个占位 `serverAddr` 再走正常解析，解析完把占位值连同
 /// 其它字段一起丢掉 —— 调用方只取 `proxies` / `visitors`。
 ///
-/// 用"补占位"而不是"另写一套宽松解析器"：`parse_client` 里还有
-/// `enabled` 过滤、未实现类型拒绝、结构化校验等一整套逻辑，
-/// 复制一份迟早两边走偏（本项目已经吃过"同一语义写两遍只加固一遍"的亏）。
+/// 注意这里**只解码、不过滤也不做结构化校验**：上游
+/// `LoadAdditionalClientConfigs` 只把 include 里的代理 / 访客追加进主配置，
+/// 真正的 `enabled`/`start` 过滤与 `tcpmux`/`annotations` 校验都在合并之后
+/// 对整个集合做一次（[`finalize_client_config`]）。这样 include 文件里写的
+/// `enabled = false` 或无效代理才会和主配置走完全相同的路径。
 pub(super) fn parse_include_file(raw: &str) -> Result<ClientConfig> {
     // 与上游 `LoadAdditionalClientConfigs` → `LoadConfigureFromFile` 一致：
     // include 文件同样先做 Go 模板渲染，再嗅探 INI / TOML。
@@ -175,9 +177,9 @@ pub(super) fn parse_include_file(raw: &str) -> Result<ClientConfig> {
             .lines()
             .any(|l| l.trim().eq_ignore_ascii_case("[common]"));
         if has_common {
-            return parse_client_rendered(raw);
+            return decode_client_rendered(raw);
         }
-        return parse_client_rendered(&format!("[common]\n{raw}"));
+        return decode_client_rendered(&format!("[common]\n{raw}"));
     }
 
     let mut value: toml::Value = toml::from_str(raw)?;
@@ -195,7 +197,7 @@ pub(super) fn parse_include_file(raw: &str) -> Result<ClientConfig> {
         }
     }
     let text = toml::to_string(&value)?;
-    parse_client_toml_rendered(&text)
+    decode_client_rendered(&text)
 }
 
 fn glob_inner(p: &[char], n: &[char]) -> bool {
@@ -310,7 +312,62 @@ pub fn parse_client(raw: &str) -> Result<ClientConfig> {
 /// 模板只渲染一次（与 Go `text/template` 不递归求值一致）：include 文件
 /// 由 [`parse_include_file`] 渲染后走这里，避免二次渲染。
 fn parse_client_rendered(raw: &str) -> Result<ClientConfig> {
-    let mut cfg = if crate::frp_legacy::is_legacy_ini(raw) {
+    let mut cfg = decode_client_rendered(raw)?;
+    finalize_client_config(&mut cfg)?;
+    Ok(cfg)
+}
+
+/// 只做解码 + 解析期 TLS 自检的客户端配置入口，**不**过滤、不校验代理。
+///
+/// `ClientConfig::load` 需要先拿到未过滤的主配置，把 includes 合并进来之后再
+/// 走一次 [`finalize_client_config`]；`parse_include_file` 同样只解码。
+pub(super) fn parse_client_decoded(raw: &str) -> Result<ClientConfig> {
+    let rendered = render_config_template(raw)?;
+    decode_client_rendered(&rendered)
+}
+
+/// 把一份已经解码好的客户端配置收尾到"可启动"状态。
+///
+/// 执行顺序对齐上游 `pkg/config/load.go` 的
+/// `LoadClientConfigResult` → `FilterClientConfigurers` →
+/// `ValidateAllClientConfig`：
+///
+/// 1. **解码类**检查（未知代理 / 访客 / 插件类型）在过滤**之前**；
+/// 2. **重名**检查也在过滤之前（上游 `LoadClientConfigResult` 在返回前就查）；
+/// 3. 先 `start` 后 `enabled` 过滤（上游 `FilterClientConfigurers` 的顺序）；
+/// 4. 对**留下的**代理做结构化校验（tcpmux 约束 + annotations），再校验
+///    `featureGates` —— 被 `start` / `enabled` 排除的草稿代理不该拦住启动。
+///
+/// 主配置（[`parse_client`] / [`parse_client_toml`]）与 include 合并后的全集
+/// （[`ClientConfig::load`]、[`ClientConfig::merge_includes`]）都必须调这一个
+/// 函数 —— 原先 include 绕开它，`enabled = false`、未知类型、坏 tcpmux 都被放行。
+pub(super) fn finalize_client_config(cfg: &mut ClientConfig) -> Result<()> {
+    // ① 解码类检查：必须在过滤之前（`enabled = false` 不能把未知类型变成合法）。
+    reject_unimplemented_types(cfg)?;
+    // ①′ 重名检查：上游在加载阶段（过滤之前）就报 `... is duplicated`。
+    reject_duplicate_names(cfg)?;
+    // ② 过滤：官方 `FilterClientConfigurers` 先按 `start` 再按 `enabled`。
+    cfg.apply_start_filter();
+    cfg.apply_enabled_filter();
+    // ③ 结构化校验与 featureGates：官方 `ValidateAllClientConfig` 在过滤之后。
+    cfg.validate_feature_gates()?;
+    for p in &cfg.proxies {
+        reject_structured_proxy(p)?;
+    }
+    // 客户端 OIDC 的 `httpc` 解析也要跟随顶层 `dnsServer`（除非
+    // `[auth.oidc]` 自己显式覆盖）。主配置与 include 合并后统一在这里落一次值，
+    // 这样 `TokenSource::new(cfg.auth.oidc.clone())` 不用再改调用方。
+    if cfg.auth.oidc.dns_server.trim().is_empty() {
+        cfg.auth.oidc.dns_server = cfg.dns_server.clone();
+    }
+    cfg.unsupported_fields.sort();
+    cfg.unsupported_fields.dedup();
+    Ok(())
+}
+
+/// 解码客户端配置（legacy INI 或 TOML），不做 any 过滤 / 代理校验。
+fn decode_client_rendered(raw: &str) -> Result<ClientConfig> {
+    let cfg = if crate::frp_legacy::is_legacy_ini(raw) {
         let value = crate::frp_legacy::legacy_client_to_value(raw)?;
         // 扫**原文**：`legacy_client_to_value` 只搬认识的键，不认识的丢掉了。
         let unsupported = crate::frp_config::unsupported_fields_ini(raw);
@@ -320,35 +377,6 @@ fn parse_client_rendered(raw: &str) -> Result<ClientConfig> {
     } else {
         parse_client_toml_rendered(raw)?
     };
-    // ① 解码类检查（官方在解码阶段就报错的项）：必须跑在 enabled 过滤**之前**
-    //    —— `enabled = false` 不能把未知类型变成合法（官方同样如此）。
-    reject_unimplemented_types(&cfg)?;
-    // ①′ 官方 `featureGates`：只认 VirtualNet，且 VirtualNet 配置需要显式开门。
-    //     校验放在过滤之前，与官方 validation 阶段一致。
-    cfg.validate_feature_gates()?;
-    // ② `enabled = false` 的代理 / 访客在这里摘掉，之后完全等同于"没配"
-    //    （官方 `pkg/config/load.go` 的 `FilterClientConfigurers`，对代理和
-    //    访客都过滤）。INI 路径没有 enabled 键，这两行是无操作。
-    cfg.proxies.retain(|p| p.enabled.unwrap_or(true));
-    cfg.visitors.retain(|v| v.enabled.unwrap_or(true));
-    // ③ 结构化校验（官方在过滤**之后**做）：tcpmux 约束 + `annotations`。
-    //    放这里而不是 ① 里，是为了让"先禁用、之后再补全"的配置块能留在文件里。
-    for p in &cfg.proxies {
-        reject_structured_proxy(p)?;
-    }
-    // ③′ 名字必须唯一：官方 frpc 在加载阶段就回
-    //    `proxy name [x] is duplicated`。本项目原先只在 includes 合并后检查，
-    //    单文件内重名要到运行时才炸，`frpc verify` 却回"配置校验通过" ——
-    //    又一个假绿灯（上游差分台的配置语料库就是这么发现的）。
-    reject_duplicate_names(&cfg)?;
-    // ③″ 官方 `start`：非空时只启动列表里点名的代理 / 访客（与 enabled 过滤
-    //     一样放在所有解码/校验之后）。includes 合并后 `ClientConfig::load`
-    //     会再调用一次，覆盖 include 文件带进来的代理。
-    cfg.apply_start_filter();
-    // 逐条把"官方有、NFrp 没实现"的字段名打到日志上（见 UNSUPPORTED_CLIENT_FIELDS）。
-    // 这里只是**采集**，打日志交给调用方（库层不该直接往 stdout 写）。
-    cfg.unsupported_fields.sort();
-    cfg.unsupported_fields.dedup();
     Ok(cfg)
 }
 
@@ -430,6 +458,11 @@ pub fn is_visitor_type(ty: &str) -> bool {
 /// 放在这里是为了让「支持清单」与「官方全集」的差集能被**自动算出来**：
 /// 以后补实现时只改 [`SUPPORTED_PLUGIN_TYPES`]，报错文案和自检结果跟着走，
 /// 不会出现"代码支持了但提示还写着不支持"的漂移。
+///
+/// 注：v0.72.1 官方新增了 `virtual_net` 插件（`proxy_plugin.go`），但 NFRP
+/// 的 VirtualNet 目前走独立的 `[virtualNet]` / `vnet_port` 通道，还没接入
+/// 工作连接的插件分发，因此不把它算进"已实现清单"；解析期由
+/// `validate::reject_unimplemented_plugin` 对官方 full example 做兼容放行。
 pub const OFFICIAL_PLUGIN_TYPES: &[&str] = &[
     "http_proxy",
     "socks5",
@@ -489,10 +522,9 @@ pub fn unimplemented_plugin_types() -> Vec<&'static str> {
 pub fn parse_client_toml(raw: &str) -> Result<ClientConfig> {
     let rendered = render_config_template(raw)?;
     let mut cfg = parse_client_toml_rendered(&rendered)?;
-    // 与 `parse_client` 的对外语义保持一致：featureGates 校验 + `start` 过滤。
-    // `includes` 文件走 `parse_client_toml_rendered` 直连（不在这里过滤）。
-    cfg.validate_feature_gates()?;
-    cfg.apply_start_filter();
+    // 与 `parse_client` 的对外语义保持一致：与主配置 / `ClientConfig::load`
+    // 走同一个收尾函数（enabled / start 过滤 + 类型 / 结构化校验 + 重名）。
+    finalize_client_config(&mut cfg)?;
     Ok(cfg)
 }
 
@@ -1569,5 +1601,255 @@ user = "{{ $same }}"
         .expect("带注释 / if / with 声明的官方模板配置应能解析");
         assert_eq!(cfg.effective_token(), "round08-tmpl-token");
         assert_eq!(cfg.user, "round08-tmpl-token");
+    }
+
+    // ---- Round 9：includes 的 enabled 过滤与完整校验 ----
+
+    /// 建一个主配置 + 一个 include 文件的临时目录并调用 `ClientConfig::load`。
+    fn load_with_include(tag: &str, include_body: &str) -> Result<ClientConfig> {
+        let dir =
+            std::env::temp_dir().join(format!("nfrp-r9-config-inc-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("frpc.toml"),
+            "serverAddr = \"127.0.0.1\"\nincludes = [\"inc.toml\"]\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("inc.toml"), include_body).unwrap();
+        let result = ClientConfig::load(dir.join("frpc.toml"));
+        let _ = std::fs::remove_dir_all(&dir);
+        result
+    }
+
+    /// 回归（Round 9 Finding 1）：include 里的 `enabled = false` 代理 / 访客
+    /// 原先绕过解析期的 enabled 过滤、被真的启动；合并后必须再过滤一次。
+    #[test]
+    fn includes_里_enabled_false_的代理与访客会被过滤() {
+        let cfg = load_with_include(
+            "disabled",
+            r#"
+[[proxies]]
+name = "inc-enabled"
+type = "tcp"
+localPort = 2001
+remotePort = 6001
+
+[[proxies]]
+name = "inc-disabled"
+type = "tcp"
+localPort = 2002
+remotePort = 6002
+enabled = false
+
+[[visitors]]
+name = "inc-vis-enabled"
+type = "stcp"
+serverName = "provider"
+secretKey = "k"
+bindPort = 9001
+
+[[visitors]]
+name = "inc-vis-disabled"
+type = "stcp"
+serverName = "provider"
+secretKey = "k"
+bindPort = 9002
+enabled = false
+"#,
+        )
+        .expect("include 里 enabled=false 的条目应被静默过滤，而不是报错");
+        assert_eq!(
+            cfg.proxies
+                .iter()
+                .map(|p| p.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["inc-enabled"],
+            "include 里 enabled=false 的代理不能留在启动集合里"
+        );
+        assert_eq!(
+            cfg.visitors
+                .iter()
+                .map(|v| v.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["inc-vis-enabled"],
+            "include 里 enabled=false 的访客也不能留下"
+        );
+    }
+
+    /// `enabled=false` + `start` 一起出现时，合并后两者都仍要生效（官方
+    /// `FilterClientConfigurers` 先 start 后 enabled）。
+    #[test]
+    fn includes_合并后_enabled_与_start_过滤都生效() {
+        let dir = std::env::temp_dir().join(format!(
+            "nfrp-r9-config-inc-{}-start-enabled",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("frpc.toml"),
+            "serverAddr = \"127.0.0.1\"\nstart = [\"wanted\"]\nincludes = [\"inc.toml\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("inc.toml"),
+            r#"
+[[proxies]]
+name = "wanted"
+type = "tcp"
+localPort = 2001
+remotePort = 6001
+
+[[proxies]]
+name = "skipped-by-start"
+type = "tcp"
+localPort = 2002
+remotePort = 6002
+
+[[proxies]]
+name = "disabled-but-selected"
+type = "tcp"
+localPort = 2003
+remotePort = 6003
+enabled = false
+"#,
+        )
+        .unwrap();
+        let cfg = ClientConfig::load(dir.join("frpc.toml")).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            cfg.proxies
+                .iter()
+                .map(|p| p.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["wanted"]
+        );
+    }
+
+    /// 回归（Round 9 Finding 2）：include 里的未知代理类型 / 未知插件 / 坏
+    /// tcpmux / 非法 annotations 原先全部放行，`verify` 假绿灯。合并后必须和
+    /// 主配置一样被拒绝。
+    #[test]
+    fn includes_里的非法代理与主配置同样被拒绝() {
+        let cases: &[(&str, &str, &[&str])] = &[
+            (
+                "bad-type",
+                "[[proxies]]\nname = \"inc-bad\"\ntype = \"bogus\"\nlocalPort = 22\n",
+                &["bogus", "不受支持"],
+            ),
+            (
+                "bogus-plugin",
+                "[[proxies]]\nname = \"inc-bad\"\ntype = \"tcp\"\nlocalPort = 22\n[proxies.plugin]\ntype = \"bogus\"\n",
+                &["bogus", "插件"],
+            ),
+            (
+                "bad-tcpmux",
+                "[[proxies]]\nname = \"inc-bad\"\ntype = \"tcpmux\"\nlocalPort = 22\n",
+                &["inc-bad", "multiplexer"],
+            ),
+            (
+                "bad-annotation",
+                "[[proxies]]\nname = \"inc-bad\"\ntype = \"tcp\"\nlocalPort = 22\n[proxies.annotations]\n\"bad key!!\" = \"x\"\n",
+                &["inc-bad", "bad key!!"],
+            ),
+        ];
+        for (tag, body, needles) in cases {
+            let err = match load_with_include(tag, body) {
+                Ok(_) => panic!("include 里的非法代理（{tag}）必须被拒绝"),
+                Err(e) => e.to_string(),
+            };
+            for &needle in *needles {
+                assert!(
+                    err.contains(needle),
+                    "include 错误信息应包含 {needle:?}（{tag}）：{err}"
+                );
+            }
+        }
+    }
+
+    /// 回归（Round 9 S1）：`start` 排除的代理不该被结构化校验拦住
+    /// （官方先 FilterClientConfigurers 再 ValidateAllClientConfig）。
+    #[test]
+    fn start_排除的坏_tcpmux_不再拦住启动() {
+        let raw = r#"
+ServerAddr = "127.0.0.1"
+Start = ["good"]
+
+[[Proxies]]
+Name = "good"
+Type = "tcp"
+LocalPort = 22
+RemotePort = 6000
+
+[[Proxies]]
+Name = "draft-bad"
+Type = "tcpmux"
+LocalPort = 23
+"#;
+        let cfg = parse_client(raw).expect("start 排除的草稿 tcpmux 不应被结构化校验拦住");
+        assert_eq!(
+            cfg.proxies
+                .iter()
+                .map(|p| p.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["good"]
+        );
+        // 没有 start 时同一条坏 tcpmux 仍必须被拒。
+        let err = parse_client(&raw.replace("Start = [\"good\"]", ""))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("draft-bad"), "{err}");
+    }
+
+    /// 回归（Round 9 S4）：public `parse_client_toml` 与 `parse_client` /
+    /// `ClientConfig::load` 必须同一套语义（enabled 过滤 + 类型/结构化校验）。
+    #[test]
+    fn parse_client_toml_与_parse_client_语义一致() {
+        let disabled = parse_client_toml(
+            "ServerAddr = \"127.0.0.1\"\n\
+             [[Proxies]]\nName = \"off\"\nType = \"tcp\"\nLocalPort = 22\nRemotePort = 6000\nEnabled = false\n",
+        )
+        .expect("enabled=false 的配置应能解析");
+        assert!(
+            disabled.proxies.is_empty(),
+            "parse_client_toml 也必须过滤 enabled=false"
+        );
+
+        let err = parse_client_toml(
+            "ServerAddr = \"127.0.0.1\"\n\
+             [[Proxies]]\nName = \"bad\"\nType = \"bogus\"\nLocalPort = 22\n",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("bogus"), "{err}");
+    }
+
+    /// 回归（Round 9）：客户端顶层 `dnsServer` 必须传到 OIDC 的 `httpc`
+    /// 选项里；`[auth.oidc] dnsServer` 可以显式覆盖，服务端也可单独配置。
+    #[test]
+    fn dns_server_会传给_oidc_的_httpc_选项() {
+        let cfg = parse_client("serverAddr = \"127.0.0.1\"\ndnsServer = \"127.0.0.1:5353\"\n")
+            .expect("顶层 dnsServer 应能解析");
+        assert_eq!(
+            cfg.auth.oidc.dns_server, "127.0.0.1:5353",
+            "客户端 OIDC 必须跟随顶层 dnsServer"
+        );
+
+        let cfg = parse_client(
+            "serverAddr = \"127.0.0.1\"\ndnsServer = \"1.1.1.1\"\n\
+             [auth.oidc]\ndnsServer = \"10.0.0.2\"\n",
+        )
+        .expect("auth.oidc.dnsServer 覆盖应能解析");
+        assert_eq!(
+            cfg.auth.oidc.dns_server, "10.0.0.2",
+            "[auth.oidc] dnsServer 显式配置优先于顶层"
+        );
+
+        let sv = parse_server(
+            "bindPort = 7000\n[auth.oidc]\nissuer = \"https://idp.example\"\ndnsServer = \"10.0.0.3\"\n",
+        )
+        .expect("服务端 auth.oidc.dnsServer 应能解析");
+        assert_eq!(sv.auth.oidc.dns_server, "10.0.0.3");
     }
 }

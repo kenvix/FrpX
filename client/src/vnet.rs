@@ -126,13 +126,7 @@ async fn session(
         );
     }
     let server = format!("{}:{}", cfg.server_addr, port);
-    let addr = nfrp_common::util::resolve_addr(&server)
-        .await
-        .with_context(|| format!("解析 VirtualNet 服务端地址 {server} 失败"))?;
-    let mut stream = TcpStream::connect(addr)
-        .await
-        .with_context(|| format!("连接 VirtualNet 服务端 {addr} 失败"))?;
-    stream.set_nodelay(true).ok();
+    let mut stream = connect_vnet_server(cfg, &server).await?;
 
     // ① 注册。token 字段放的是**privilege_key**（不是原始密钥）——
     //    与普通控制连接的 `Login.privilege_key` 完全同一套语义。
@@ -217,6 +211,30 @@ async fn session(
     relay(stream, tun.as_mut().expect("上面刚保证过")).await
 }
 
+/// 连接 VirtualNet 服务端：解析走 `dnsServer` 感知的全答案解析器，并把全部
+/// A/AAAA 答案依次尝试。原先这里用 `util::resolve_addr`（系统 DNS + 只取
+/// 第一个地址），`dnsServer` 在这条独立连接上不生效。
+async fn connect_vnet_server(cfg: &ClientConfig, server: &str) -> Result<TcpStream> {
+    let addrs = nfrp_common::dns::resolve_all_with(&cfg.dns_server, server)
+        .await
+        .with_context(|| format!("解析 VirtualNet 服务端地址 {server} 失败"))?;
+    if addrs.is_empty() {
+        anyhow::bail!("解析 VirtualNet 服务端地址 {server} 没有返回任何地址");
+    }
+    let mut last_err = None;
+    for addr in addrs {
+        match TcpStream::connect(addr).await {
+            Ok(stream) => {
+                stream.set_nodelay(true).ok();
+                return Ok(stream);
+            }
+            Err(e) => last_err = Some((addr, e)),
+        }
+    }
+    let (addr, e) = last_err.expect("addrs 非空，循环至少执行一次");
+    Err(e).with_context(|| format!("连接 VirtualNet 服务端 {addr} 失败"))
+}
+
 /// 双向转发主循环。
 ///
 /// 一个任务同时管两个方向（而不是各开一个）：TUN 的读写共用同一个 fd 与同一个
@@ -295,5 +313,77 @@ mod tests {
             reconnect_delay(Duration::from_secs(3600), 1),
             MAX_RECONNECT_DELAY
         );
+    }
+
+    /// 最小 UDP DNS 应答器：任意 A 查询都回 127.0.0.1，AAAA 回空。
+    async fn spawn_mock_dns_loopback() -> std::net::SocketAddr {
+        let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = sock.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 4096];
+            loop {
+                let Ok((n, peer)) = sock.recv_from(&mut buf).await else {
+                    break;
+                };
+                let query = &buf[..n];
+                if query.len() < 12 {
+                    continue;
+                }
+                let mut pos = 12;
+                while pos < query.len() && query[pos] != 0 {
+                    pos += 1 + query[pos] as usize;
+                }
+                if pos + 5 > query.len() {
+                    continue;
+                }
+                let qtype = u16::from_be_bytes([query[pos + 1], query[pos + 2]]);
+                let question = &query[12..pos + 5];
+                let answer = qtype == 1;
+                let mut resp = Vec::new();
+                resp.extend_from_slice(&query[..2]);
+                resp.extend_from_slice(&0x8180u16.to_be_bytes());
+                resp.extend_from_slice(&1u16.to_be_bytes());
+                resp.extend_from_slice(&(if answer { 1u16 } else { 0u16 }).to_be_bytes());
+                resp.extend_from_slice(&0u16.to_be_bytes());
+                resp.extend_from_slice(&0u16.to_be_bytes());
+                resp.extend_from_slice(question);
+                if answer {
+                    resp.extend_from_slice(&[0xC0, 0x0C]);
+                    resp.extend_from_slice(&1u16.to_be_bytes());
+                    resp.extend_from_slice(&1u16.to_be_bytes());
+                    resp.extend_from_slice(&60u32.to_be_bytes());
+                    resp.extend_from_slice(&4u16.to_be_bytes());
+                    resp.extend_from_slice(&[127, 0, 0, 1]);
+                }
+                let _ = sock.send_to(&resp, peer).await;
+            }
+        });
+        addr
+    }
+
+    /// 回归（Round 9）：VNet 的独立服务端连接原先用 `util::resolve_addr`
+    /// （系统 DNS），`dnsServer` 不生效。现在必须经 `dnsServer` 解析并连上。
+    #[tokio::test]
+    async fn connect_vnet_server_使用_dns_server_解析并连接() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let live = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                drop(stream);
+            }
+        });
+        let dns = spawn_mock_dns_loopback().await;
+        let cfg = ClientConfig {
+            dns_server: dns.to_string(),
+            ..Default::default()
+        };
+        let stream = tokio::time::timeout(
+            Duration::from_secs(3),
+            connect_vnet_server(&cfg, &format!("vnet-dns-only.invalid:{}", live.port())),
+        )
+        .await
+        .expect("VNet 解析不应超时")
+        .expect("VNet 应能经 dnsServer 解析并连接");
+        assert_eq!(stream.peer_addr().unwrap(), live);
     }
 }

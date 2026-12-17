@@ -43,6 +43,29 @@ const MAX_RESP: usize = 4096;
 /// AAAA（双栈域名必须把两族记录都交给调用方的多地址拨号器）。
 pub async fn resolve_via(server: &str, name: &str) -> Result<Vec<IpAddr>> {
     let server_addr = parse_server(server)?;
+
+    // **A 与 AAAA 并发查**（各用一条 UDP socket），返回顺序仍保持 A 在前、
+    // AAAA 在后。原先串行：A 有结果后还要等 AAAA 的整整 5 秒超时（AAAA 被
+    // 丢弃的 DNS 会稳定拖慢每次拨号 5 秒），甚至把 `dialServerTimeout` 耗尽。
+    // 单个查询失败不立刻放弃：A 失败但 AAAA 可用、或反过来，都应能解析出
+    // 可用地址；只有两类都为空才报错。
+    let (a, aaaa) = tokio::join!(
+        query_fresh(server_addr, name, 1),
+        query_fresh(server_addr, name, 28)
+    );
+    let mut addrs = a.unwrap_or_default();
+    addrs.extend(aaaa.unwrap_or_default());
+    if addrs.is_empty() {
+        bail!("自定义 DNS {server} 没能解析出 {name} 的任何 A/AAAA 记录");
+    }
+    Ok(addrs)
+}
+
+/// 用一条**独立**的 UDP socket 发一次查询。
+///
+/// 并发查 A / AAAA 时必须各用一条 socket：共用一个 socket 时，另一个查询的
+/// 应答会被当前 `recv_from` 抢先读到、事务 ID 不匹配而被当成错误丢掉。
+async fn query_fresh(server_addr: SocketAddr, name: &str, qtype: u16) -> Result<Vec<IpAddr>> {
     let sock = UdpSocket::bind(if server_addr.is_ipv4() {
         "0.0.0.0:0"
     } else {
@@ -50,20 +73,7 @@ pub async fn resolve_via(server: &str, name: &str) -> Result<Vec<IpAddr>> {
     })
     .await
     .context("绑定本地 UDP 端口失败（自定义 DNS）")?;
-
-    // A 在前、AAAA 在后；即使 A 有结果也继续查 AAAA（两种记录合并返回）。
-    // 单个查询失败不立刻放弃：A 失败但 AAAA 可用、或反过来，都应能解析出
-    // 可用地址；只有两类都为空才报错。
-    let mut addrs = query(&sock, server_addr, name, 1).await.unwrap_or_default();
-    addrs.extend(
-        query(&sock, server_addr, name, 28)
-            .await
-            .unwrap_or_default(),
-    );
-    if addrs.is_empty() {
-        bail!("自定义 DNS {server} 没能解析出 {name} 的任何 A/AAAA 记录");
-    }
-    Ok(addrs)
+    query(&sock, server_addr, name, qtype).await
 }
 
 /// 用 `server` 解析 `addr`（形如 `host:port`），返回**全部** `SocketAddr`。
@@ -85,6 +95,29 @@ pub async fn resolve_all_via(server: &str, addr: &str) -> Result<Vec<SocketAddr>
         .into_iter()
         .map(|ip| SocketAddr::new(ip, port))
         .collect())
+}
+
+/// 用 `server`（空 = 系统 resolver）解析 `addr` 的**全部**地址。
+///
+/// 所有出站路径（TCP / KCP / QUIC / NLink / VNet / OIDC / health）都应走
+/// 这里：配了 `dnsServer` 时每条链路都生效；没配时保持系统 resolver 的
+/// 原路径。返回全部 A/AAAA 答案，交给调用方做失败回退。
+pub async fn resolve_all_with(server: &str, addr: &str) -> Result<Vec<SocketAddr>> {
+    if server.trim().is_empty() {
+        crate::util::resolve_all(addr).await.map_err(Into::into)
+    } else {
+        resolve_all_via(server, addr).await
+    }
+}
+
+/// 同 [`resolve_all_with`]，但只取第一个地址（供只接受单个 `SocketAddr`
+/// 的调用方，例如 QUIC / NLink 的连接器）。
+pub async fn resolve_addr_with(server: &str, addr: &str) -> Result<SocketAddr> {
+    resolve_all_with(server, addr)
+        .await?
+        .into_iter()
+        .next()
+        .ok_or_else(|| anyhow!("DNS 没有解析出 {addr} 的任何地址"))
 }
 
 /// 用 `server` 解析 `addr`（形如 `host:port`）为单个 `SocketAddr`（第一个答案）。
@@ -458,10 +491,12 @@ mod tests {
             ],
             "A 与 AAAA 的全部记录都必须保留且保持答案顺序"
         );
+        let mut qtypes = seen.lock().unwrap().clone();
+        qtypes.sort_unstable();
         assert_eq!(
-            *seen.lock().unwrap(),
+            qtypes,
             vec![1, 28],
-            "A 有结果时也必须继续发 AAAA 查询"
+            "A 有结果时也必须继续发 AAAA 查询（两者并发，顺序不定）"
         );
 
         let all = resolve_all_via(&dns, "multi.test:7000").await.unwrap();
@@ -475,11 +510,9 @@ mod tests {
             ],
             "resolve_all_via 必须保留全部地址，而不是只返回 ips[0]"
         );
-        assert_eq!(
-            *seen.lock().unwrap(),
-            vec![1, 28, 1, 28],
-            "每次解析都应查询 A 与 AAAA"
-        );
+        let mut qtypes = seen.lock().unwrap().clone();
+        qtypes.sort_unstable();
+        assert_eq!(qtypes, vec![1, 1, 28, 28], "每次解析都应查询 A 与 AAAA");
 
         // 单地址便捷入口仍然可用（仅取第一个）。
         assert_eq!(
@@ -505,6 +538,36 @@ mod tests {
             got,
             vec!["2001:db8::5".parse::<IpAddr>().unwrap()],
             "A 查询无答案时应继续使用 AAAA 答案"
+        );
+    }
+
+    /// `resolve_all_with`：`dns_server` 非空走自定义 DNS 并保留全部答案；
+    /// 为空则退回系统 resolver（IP 字面量不查 DNS，直接单元素返回）。
+    #[tokio::test]
+    async fn resolve_all_with_按是否配置_dns_server_选择_resolver() {
+        let (dns_addr, _seen) = spawn_mock_dns(&["198.51.100.8", "198.51.100.7"], &[]).await;
+        let got = resolve_all_with(&dns_addr.to_string(), "with-dns.test:7000")
+            .await
+            .unwrap();
+        assert_eq!(
+            got,
+            vec![
+                SocketAddr::from(([198, 51, 100, 8], 7000)),
+                SocketAddr::from(([198, 51, 100, 7], 7000)),
+            ],
+            "配了 dnsServer 时必须用它并保留全部 A 答案"
+        );
+
+        assert_eq!(
+            resolve_all_with("", "127.0.0.1:80").await.unwrap(),
+            vec![SocketAddr::from(([127, 0, 0, 1], 80))],
+            "未配 dnsServer 时走系统 resolver；IP 字面量不应查 DNS"
+        );
+        assert_eq!(
+            resolve_addr_with(&dns_addr.to_string(), "with-dns.test:7000")
+                .await
+                .unwrap(),
+            SocketAddr::from(([198, 51, 100, 8], 7000))
         );
     }
 }

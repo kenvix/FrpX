@@ -18,7 +18,7 @@ use super::defaults::{
     default_true, default_udp_packet_size, default_webserver_addr, default_xtcp_transport,
     is_websocket, is_wss,
 };
-use super::parse::{glob_match, parse_client, parse_include_file};
+use super::parse::{finalize_client_config, glob_match, parse_client_decoded, parse_include_file};
 use super::protocol::Protocol;
 use super::proxy::{ProxyConfig, VisitorConfig};
 
@@ -931,6 +931,16 @@ impl ClientConfig {
         self.visitors.retain(|v| start.iter().any(|s| s == &v.name));
     }
 
+    /// 摘掉 `enabled = false` 的代理与访客（官方 `FilterClientConfigurers`）。
+    ///
+    /// 与 [`Self::apply_start_filter`] 一样，必须对 **includes / store 合并后的
+    /// 全集**再跑一次：主配置在解析期已经过滤过，但 include 里带进来的
+    /// `enabled = false` 条目原先会原样留下并真的注册上线。
+    pub fn apply_enabled_filter(&mut self) {
+        self.proxies.retain(|p| p.enabled.unwrap_or(true));
+        self.visitors.retain(|v| v.enabled.unwrap_or(true));
+    }
+
     /// 校验 `featureGates`，并执行 VirtualNet 门控（官方 `validateFeatureGates`）。
     ///
     /// * 未知门控名 → 报错（官方 `unrecognized feature gate: <name>`）；
@@ -967,13 +977,17 @@ impl ClientConfig {
     /// `frpc -v` 的版本协商结果决定下发哪一种）。
     pub fn load<P: AsRef<Path>>(path: P) -> Result<Self> {
         let raw = std::fs::read_to_string(path.as_ref()).map_err(crate::error::Error::Io)?;
-        let mut cfg = parse_client(&raw)?;
+        // 只解码：主配置也要等 includes 合并完再统一过滤 / 校验（见
+        // `finalize_client_config`），否则主配置里 `start` 尚未过滤时就把
+        // 代理提前删掉了，且 include 里的草稿代理会绕过校验。
+        let mut cfg = parse_client_decoded(&raw)?;
         // `includes` 合并（官方 `LoadAdditionalClientConfigs`）
         cfg.merge_includes(path.as_ref())?;
-        // `start` 作用在 includes 合并后的全集上（官方 `FilterClientConfigurers`
-        // 也是在所有来源合并完之后过滤）。主配置在 parse 阶段已经过滤过一次，
-        // 这里主要处理 include 文件带进来的代理 / 访客。
-        cfg.apply_start_filter();
+        // `start` / `enabled` 过滤、类型与结构化校验都作用在合并后的全集上
+        // （官方 `FilterClientConfigurers` / `ValidateAllClientConfig` 同样如此）。
+        // 主配置在 `parse_client` 里会过滤一次；不带 includes 时这里就是那唯一
+        // 一次 `finalize`。
+        finalize_client_config(&mut cfg)?;
         Ok(cfg)
     }
 
@@ -984,6 +998,11 @@ impl ClientConfig {
     /// * 只取**目录**下的普通文件参与匹配；
     /// * 命中文件只贡献 `proxies` 与 `visitors`，其它字段全部忽略；
     /// * 相对路径以**主配置文件所在目录**为基准。
+    ///
+    /// 合并完成后会像主配置一样走 [`finalize_client_config`]：先查未知类型与
+    /// 重名，再按 `start` / `enabled` 过滤，最后校验留下代理的 tcpmux / 注解。
+    /// 因此直接调用本方法拿到的也是"可启动"的全集（`load` 随后再调用一次
+    /// 是幂等的）。
     ///
     /// 空列表时直接返回，不碰文件系统 —— 绝大多数部署不走这个分支。
     pub fn merge_includes(&mut self, main_path: &Path) -> Result<()> {
@@ -1071,26 +1090,9 @@ impl ClientConfig {
         self.proxies.append(&mut extra_proxies);
         self.visitors.append(&mut extra_visitors);
 
-        // 名字必须唯一 —— 服务端按 name 定位代理，重名会让"踢掉一个"
-        // 变成"随机踢掉其中一个"，排查起来极其费劲。
-        let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
-        for p in &self.proxies {
-            if !seen.insert(p.name.as_str()) {
-                return Err(crate::error::Error::Protocol(format!(
-                    "代理名 [{}] 重复（主配置与 includes 合并后）",
-                    p.name
-                )));
-            }
-        }
-        let mut seen_v: std::collections::HashSet<&str> = std::collections::HashSet::new();
-        for v in &self.visitors {
-            if !seen_v.insert(v.name.as_str()) {
-                return Err(crate::error::Error::Protocol(format!(
-                    "访客名 [{}] 重复（主配置与 includes 合并后）",
-                    v.name
-                )));
-            }
-        }
+        // 合并后的全集与主配置走同一套收尾：未知类型/插件、重名、`start` /
+        // `enabled` 过滤、tcpmux / annotations 校验，一个都不能少。
+        finalize_client_config(self)?;
 
         Ok(())
     }

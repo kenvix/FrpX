@@ -74,6 +74,12 @@ pub struct ServerOidcConfig {
     /// 拉 JWKS 时走的代理。
     #[serde(rename = "proxyURL")]
     pub proxy_url: String,
+    /// 解析 IdP 主机名时用的 DNS 服务器（留空 = 系统 resolver）。
+    ///
+    /// 官方服务端没有顶层 `dnsServer`；这里给 `auth.oidc` 一个可选覆盖，
+    /// 让只在自建 DNS 里可解析的 IdP 也能完成 discovery / JWKS 拉取。
+    #[serde(rename = "dnsServer", alias = "dns_server", default)]
+    pub dns_server: String,
     /// 允许 `jwks_uri` 使用明文 http。
     ///
     /// 默认 **false**：discovery 文档里的 `jwks_uri` 必须是 `https://`。
@@ -109,6 +115,12 @@ pub struct ClientOidcConfig {
     pub insecure_skip_verify: bool,
     #[serde(rename = "proxyURL")]
     pub proxy_url: String,
+    /// 解析 IdP 主机名时用的 DNS 服务器。
+    ///
+    /// 客户端顶层 `dnsServer` 会在配置收尾时填进来；`[auth.oidc]` 里显式
+    /// 写 `dnsServer` 可以覆盖它。留空 = 系统 resolver。
+    #[serde(rename = "dnsServer", alias = "dns_server", default)]
+    pub dns_server: String,
 }
 
 impl std::fmt::Debug for ClientOidcConfig {
@@ -127,6 +139,7 @@ impl std::fmt::Debug for ClientOidcConfig {
             .field("token_endpoint_url", &self.token_endpoint_url)
             .field("insecure_skip_verify", &self.insecure_skip_verify)
             .field("proxy_url", &self.proxy_url)
+            .field("dns_server", &self.dns_server)
             .finish()
     }
 }
@@ -151,6 +164,7 @@ impl ClientOidcConfig {
             insecure_skip_verify: self.insecure_skip_verify,
             trusted_ca_file: self.trusted_ca_file.clone(),
             proxy_url: self.proxy_url.clone(),
+            dns_server: self.dns_server.clone(),
             timeout_secs: 20,
         }
     }
@@ -337,12 +351,25 @@ impl TokenSource {
         let expires_at = v
             .get("expires_in")
             .and_then(|x| x.as_i64())
-            .map(|secs| SystemTime::now() + Duration::from_secs(secs.max(1) as u64));
+            .and_then(expiry_from_expires_in);
         Ok(CachedToken {
             access_token,
             expires_at,
         })
     }
+}
+
+/// `expires_in` 的夹紧上限：对齐 oauth2 的 `MaxInt32`。
+///
+/// 一个恶意/写坏的 IdP 可以回 `expires_in = i64::MAX`，直接
+/// `SystemTime::now() + Duration::from_secs(secs)` 会因溢出 **panic**（release
+/// 构建 panic=abort ⇒ 进程直接退出，而不是重试）。先夹到 i32::MAX（约 68 年，
+/// 已经等同于"永不过期"），再用 `checked_add` 兜底：真溢出时返回 `None`，
+/// 退化成每次都重新取 token（安全方向，绝不把过期 token 当新鲜）。
+fn expiry_from_expires_in(secs: i64) -> Option<SystemTime> {
+    const MAX_EXPIRES_IN_SECS: i64 = i32::MAX as i64;
+    let secs = secs.clamp(1, MAX_EXPIRES_IN_SECS) as u64;
+    SystemTime::now().checked_add(Duration::from_secs(secs))
 }
 
 /// 生成 `client_secret_basic` 的 `Authorization` 头。
@@ -521,6 +548,7 @@ impl OidcVerifier {
             insecure_skip_verify: self.cfg.insecure_skip_verify,
             trusted_ca_file: self.cfg.trusted_ca_file.clone(),
             proxy_url: self.cfg.proxy_url.clone(),
+            dns_server: self.cfg.dns_server.clone(),
             timeout_secs: 20,
         }
     }
@@ -2562,5 +2590,126 @@ mod tests {
                 "client_credentials"
             ));
         }
+    }
+
+    /// 回归（Round 9）：`expires_in` 极大（i64::MAX / 1e12）时
+    /// `SystemTime::now() + Duration` 原先会 panic。对齐 oauth2 夹到 MaxInt32，
+    /// 并用 checked_add 兜底。
+    #[test]
+    fn expires_in_超大值不溢出且夹紧到_maxint32() {
+        let before = SystemTime::now();
+        for huge in [1_000_000_000_000i64, i64::MAX, i32::MAX as i64 + 1] {
+            let body = format!(r#"{{"access_token":"t","expires_in":{huge}}}"#);
+            let resp = httpc::Response {
+                status: 200,
+                body: body.into_bytes(),
+            };
+            let token = TokenSource::parse_token_response(&resp)
+                .unwrap_or_else(|e| panic!("expires_in={huge} 应能成功解析：{e:#}"));
+            let at = token
+                .expires_at
+                .unwrap_or_else(|| panic!("expires_in={huge} 夹紧后仍应有过期时间"));
+            let delta = at.duration_since(before).expect("过期时间应在 now 之后");
+            assert!(
+                delta <= Duration::from_secs(i32::MAX as u64) + Duration::from_secs(1),
+                "expires_in={huge} 应夹紧到 MaxInt32，实际过期时间偏移 {delta:?}"
+            );
+        }
+        // 0 / 负数按 1 秒处理，仍不 panic。
+        for tiny in [0i64, -1, i64::MIN] {
+            let body = format!(r#"{{"access_token":"t","expires_in":{tiny}}}"#);
+            let resp = httpc::Response {
+                status: 200,
+                body: body.into_bytes(),
+            };
+            assert!(
+                TokenSource::parse_token_response(&resp).is_ok(),
+                "expires_in={tiny} 不应报错"
+            );
+        }
+    }
+
+    /// 走完整 mock IdP 路径：`expires_in=i64::MAX` 不再让进程 panic。
+    #[tokio::test]
+    async fn oidc_token_端点返回超大_expires_in_不会_panic() {
+        let body = r#"{"access_token":"mock-access-token","token_type":"Bearer","expires_in":9223372036854775807}"#;
+        let (base, _requests) = spawn_mock_idp(MockAuthMode::AlwaysRespond {
+            status: 200,
+            body,
+            content_type: "application/json",
+        })
+        .await;
+        let ts = TokenSource::new(mock_client_config(&base)).unwrap();
+        let token = tokio::time::timeout(Duration::from_secs(5), ts.token())
+            .await
+            .expect("超大 expires_in 不应让请求卡住")
+            .expect("超大 expires_in 应被接受为超长有效期");
+        assert_eq!(token, MOCK_TOKEN);
+    }
+
+    /// 最小 UDP DNS 应答器：任意 A 查询都回 `127.0.0.1`，AAAA 回空。
+    async fn spawn_dns_answering_loopback() -> std::net::SocketAddr {
+        let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = sock.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 4096];
+            loop {
+                let Ok((n, peer)) = sock.recv_from(&mut buf).await else {
+                    break;
+                };
+                let query = &buf[..n];
+                if query.len() < 12 {
+                    continue;
+                }
+                let mut pos = 12;
+                while pos < query.len() && query[pos] != 0 {
+                    pos += 1 + query[pos] as usize;
+                }
+                if pos + 5 > query.len() {
+                    continue;
+                }
+                let qtype = u16::from_be_bytes([query[pos + 1], query[pos + 2]]);
+                let question = &query[12..pos + 5];
+                let answer = qtype == 1;
+                let mut resp = Vec::new();
+                resp.extend_from_slice(&query[..2]);
+                resp.extend_from_slice(&0x8180u16.to_be_bytes());
+                resp.extend_from_slice(&1u16.to_be_bytes());
+                resp.extend_from_slice(&(if answer { 1u16 } else { 0u16 }).to_be_bytes());
+                resp.extend_from_slice(&0u16.to_be_bytes());
+                resp.extend_from_slice(&0u16.to_be_bytes());
+                resp.extend_from_slice(question);
+                if answer {
+                    resp.extend_from_slice(&[0xC0, 0x0C]);
+                    resp.extend_from_slice(&1u16.to_be_bytes());
+                    resp.extend_from_slice(&1u16.to_be_bytes());
+                    resp.extend_from_slice(&60u32.to_be_bytes());
+                    resp.extend_from_slice(&4u16.to_be_bytes());
+                    resp.extend_from_slice(&[127, 0, 0, 1]);
+                }
+                let _ = sock.send_to(&resp, peer).await;
+            }
+        });
+        addr
+    }
+
+    /// 回归（Round 9）：OIDC 的 token 端点域名只在自定义 DNS 里可解析时，
+    /// `dnsServer` 必须通过 `httpc::Options` 生效（原先 `httpc` 走系统 DNS）。
+    #[tokio::test]
+    async fn oidc_token_端点主机名用_dns_server_解析() {
+        let (base, requests) = spawn_mock_idp(MockAuthMode::BasicOnly).await;
+        let port: u16 = base.rsplit(':').next().unwrap().parse().unwrap();
+        let dns_addr = spawn_dns_answering_loopback().await;
+        let mut cfg = mock_client_config("http://idp.invalid/token");
+        // `.invalid` 保证系统 DNS 解析不出来；只有 dnsServer 能把它指到 mock IdP。
+        cfg.token_endpoint_url = format!("http://oidc-dns-only.invalid:{port}/token");
+        cfg.dns_server = dns_addr.to_string();
+        let ts = TokenSource::new(cfg).unwrap();
+        let token = tokio::time::timeout(Duration::from_secs(5), ts.token())
+            .await
+            .expect("自定义 DNS 解析不应卡住")
+            .expect("OIDC token 端点应能经 dnsServer 解析并取到 token");
+        assert_eq!(token, MOCK_TOKEN);
+        assert_eq!(requests.lock().unwrap().len(), 1, "应只请求一次 mock IdP");
     }
 }

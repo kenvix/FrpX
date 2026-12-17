@@ -112,6 +112,16 @@ fn reject_unimplemented_plugin(p: &ProxyConfig) -> Result<()> {
     if plugin_type_supported(kind) {
         return Ok(());
     }
+    // 官方 v0.72.1 的 `virtual_net` 插件：NFRP 的 VirtualNet 目前走独立的
+    // `[virtualNet]` / `vnet_port` 通道（`client/src/vnet.rs`），还没有把工作
+    // 连接接到 VirtualNet 控制器上，所以不能算进 `SUPPORTED_PLUGIN_TYPES`
+    // （否则支持清单与 `Plugin::from_proxy` 的实现会对不上）。
+    // 但官方 `frpc_full_example.toml` 就带这条插件配置，解析期先识别它，
+    // 免得整份官方示例被误拒；真实连接时 `Plugin::from_proxy` 会给出
+    // “请改用 [virtualNet]” 的明确错误（而不是“未知插件”）。
+    if plugin_key(kind) == "virtualnet" {
+        return Ok(());
+    }
     let missing = unimplemented_plugin_types();
     // 分两种情况说清楚，别让用户拿"支持的清单"去猜自己是拼错了还是官方有而这里没有。
     if missing.iter().any(|t| plugin_key(t) == plugin_key(kind)) {

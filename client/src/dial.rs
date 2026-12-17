@@ -45,7 +45,8 @@ pub(crate) async fn outbound_ip(server: std::net::SocketAddr) -> Option<std::net
 /// 服务端 QUIC 地址（与 TCP 用同一个端口号，只是走 UDP）。
 pub(crate) async fn quic_server_addr(cfg: &ClientConfig) -> Result<std::net::SocketAddr> {
     let s = format!("{}:{}", cfg.server_addr, cfg.server_port);
-    util::resolve_addr(&s)
+    // 走 `dnsServer` 感知的解析器；没配就退回系统 resolver（行为不变）。
+    nfrp_common::dns::resolve_addr_with(&cfg.dns_server, &s)
         .await
         .with_context(|| format!("解析服务端 QUIC 地址 {s} 失败"))
 }
@@ -57,7 +58,7 @@ pub(crate) async fn nlink_quic_server_addr(cfg: &ClientConfig) -> Result<std::ne
     } else {
         cfg.nlink.quic_addr.trim().to_string()
     };
-    util::resolve_addr(&s)
+    nfrp_common::dns::resolve_addr_with(&cfg.dns_server, &s)
         .await
         .with_context(|| format!("解析 NLink QUIC 地址 {s} 失败（检查 [nlink] quic_addr）"))
 }
@@ -289,22 +290,20 @@ pub(crate) async fn raw_connect(cfg: &ClientConfig) -> Result<BoxStream> {
     // 登录总预算，后面的地址不会因为黑洞首地址 / 慢 DNS 而没机会。
     let dial_by = dial_deadline(cfg);
     let server = format!("{}:{}", cfg.server_addr, cfg.server_port);
-    // 配了 `dnsServer` 就用它解析服务端域名；
+    // 配了 `dnsServer` 就用它解析服务端域名（多 A/AAAA 全部保留）；
     // 没配就走系统 resolver（原路径，行为不变）。
-    let addrs = if cfg.dns_server.trim().is_empty() {
-        util::resolve_all(&server)
-            .await
-            .with_context(|| format!("解析服务端地址 {server} 失败"))?
-    } else {
-        nfrp_common::dns::resolve_all_via(&cfg.dns_server, &server)
-            .await
-            .with_context(|| {
+    let addrs = nfrp_common::dns::resolve_all_with(&cfg.dns_server, &server)
+        .await
+        .with_context(|| {
+            if cfg.dns_server.trim().is_empty() {
+                format!("解析服务端地址 {server} 失败")
+            } else {
                 format!(
                     "用自定义 DNS {} 解析服务端地址 {server} 失败",
                     cfg.dns_server
                 )
-            })?
-    };
+            }
+        })?;
     // `transport.proxyURL` —— 走出站代理时直接拿到一条已建好的隧道流；
     // 不走代理时保持原样（TcpStream + nodelay）——零回归。
     //
@@ -468,13 +467,28 @@ pub(crate) async fn raw_connect(cfg: &ClientConfig) -> Result<BoxStream> {
 #[cfg(feature = "kcp")]
 async fn kcp_connect(cfg: &ClientConfig) -> Result<BoxStream> {
     let server = format!("{}:{}", cfg.server_addr, cfg.server_port);
-    let addr = util::resolve_addr(&server)
+    // 与 TCP / QUIC 一样走 `dnsServer` 感知的**全答案**解析器：原先 KCP 在
+    // `raw_connect` 的 dns_server 分支之前就 early-return，`dnsServer` 完全被忽略。
+    let all = nfrp_common::dns::resolve_all_with(&cfg.dns_server, &server)
         .await
         .with_context(|| format!("解析服务端 KCP 地址 {server} 失败"))?;
+    let first = *all
+        .first()
+        .ok_or_else(|| anyhow!("解析服务端 KCP 地址 {server} 没有返回任何地址"))?;
+    // 一个 UDP socket 只能按一个协议族发包：保留与第一个答案同族的全部候选，
+    // 交给 `KcpStream::spawn_candidates` 在锁定对端前逐个尝试（多 A 回退）。
+    let candidates: Vec<std::net::SocketAddr> = all
+        .into_iter()
+        .filter(|a| a.is_ipv4() == first.is_ipv4())
+        .collect();
     let sock = Arc::new(
-        UdpSocket::bind("0.0.0.0:0")
-            .await
-            .context("绑定本地 UDP 端口失败（KCP 传输需要）")?,
+        UdpSocket::bind(if first.is_ipv4() {
+            "0.0.0.0:0"
+        } else {
+            "[::]:0"
+        })
+        .await
+        .context("绑定本地 UDP 端口失败（KCP 传输需要）")?,
     );
     // conv 由发起方定，服务端从第一个数据报的头里读出来照抄。
     // 用时间戳派生即可，只要保证非零（0 容易被当成无效会话号）。
@@ -483,8 +497,8 @@ async fn kcp_connect(cfg: &ClientConfig) -> Result<BoxStream> {
         .map(|d| d.subsec_nanos())
         .unwrap_or(0)
         | 1;
-    let stream = frp::kcp::KcpStream::connect(sock, addr, conv).await;
-    info!(%addr, conv, "KCP 传输已建立");
+    let stream = frp::kcp::KcpStream::spawn_candidates(sock, &candidates, conv, None);
+    info!(peer = %candidates[0], candidates = candidates.len(), conv, "KCP 传输已建立");
     Ok(Box::pin(stream))
 }
 
@@ -773,6 +787,84 @@ mod tests {
         assert!(
             qtypes.contains(&28),
             "A 有答案时也必须查询 AAAA（旧实现会跳过），实际 QTYPE 序列：{qtypes:?}"
+        );
+    }
+
+    /// 回归（Round 9）：KCP 走了 `raw_connect` 的 early-return，原先
+    /// `dnsServer` 完全被忽略 —— 只在自定义 DNS 里能解析的服务端域名必然失败。
+    #[cfg(feature = "kcp")]
+    #[tokio::test]
+    async fn kcp_传输用_dns_server_解析服务端域名() {
+        let (dns_addr, seen) = spawn_custom_multi_record_dns().await;
+        let cfg = ClientConfig {
+            server_addr: "kcp-dns-only.test".into(),
+            server_port: 27973,
+            dns_server: dns_addr.to_string(),
+            ..Default::default()
+        };
+        let stream = tokio::time::timeout(Duration::from_secs(2), kcp_connect(&cfg))
+            .await
+            .expect("KCP 解析不应超时")
+            .expect("KCP 应能通过 dnsServer 解析服务端域名");
+        let qtypes = seen.lock().unwrap().clone();
+        assert!(
+            qtypes.contains(&1),
+            "KCP 必须向自定义 DNS 查询 A 记录，实际 QTYPE 序列：{qtypes:?}"
+        );
+        assert!(
+            qtypes.contains(&28),
+            "KCP 也必须查询 AAAA 以拿到全部候选，实际 QTYPE 序列：{qtypes:?}"
+        );
+        drop(stream);
+    }
+
+    /// 回归（Round 9）：QUIC 与 NLink QUIC 的地址解析原先走 `util::resolve_addr`
+    /// （系统 DNS + 只取第一个答案），`dnsServer` 同样不生效。
+    #[tokio::test]
+    async fn quic_与_nlink_地址用_dns_server_解析() {
+        let (dns_addr, _seen) = spawn_custom_multi_record_dns().await;
+        let cfg = ClientConfig {
+            server_addr: "quic-dns-only.test".into(),
+            server_port: 27974,
+            dns_server: dns_addr.to_string(),
+            ..Default::default()
+        };
+        let addr = quic_server_addr(&cfg)
+            .await
+            .expect("QUIC 应能通过 dnsServer 解析服务端域名");
+        assert_eq!(
+            addr,
+            "192.0.2.1:27974".parse::<std::net::SocketAddr>().unwrap(),
+            "QUIC 应使用 dnsServer 的答案（mock 的第一个 A 记录）"
+        );
+
+        // NLink 显式 quic_addr 里的域名也必须走 dnsServer。
+        let mut nlink_cfg = ClientConfig {
+            server_addr: "server-ignored.test".into(),
+            server_port: 1,
+            dns_server: dns_addr.to_string(),
+            ..Default::default()
+        };
+        nlink_cfg.nlink.quic_addr = "nlink-dns-only.test:27975".into();
+        assert_eq!(
+            nlink_quic_server_addr(&nlink_cfg)
+                .await
+                .expect("NLink QUIC 应能通过 dnsServer 解析 quic_addr"),
+            "192.0.2.1:27975".parse::<std::net::SocketAddr>().unwrap()
+        );
+
+        // quic_addr 留空时退回 server_addr:server_port，同样经 dnsServer。
+        let fallback_cfg = ClientConfig {
+            server_addr: "nlink-fallback.test".into(),
+            server_port: 27976,
+            dns_server: dns_addr.to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            nlink_quic_server_addr(&fallback_cfg)
+                .await
+                .expect("NLink 回退地址也应经 dnsServer 解析"),
+            "192.0.2.1:27976".parse::<std::net::SocketAddr>().unwrap()
         );
     }
 }

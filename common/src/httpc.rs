@@ -29,7 +29,6 @@ use tokio_rustls::TlsConnector;
 
 use crate::frp::stream::BoxStream;
 use crate::frp::tls::crypto_provider;
-use crate::util;
 
 /// 响应体上限，防止对端灌爆内存。
 const MAX_BODY: usize = 8 * 1024 * 1024;
@@ -44,6 +43,11 @@ pub struct Options {
     /// 代理地址，形如 `http://127.0.0.1:8080` / `https://proxy:8443` /
     /// `socks5://127.0.0.1:1080`（也接受 `socks5h://`）。
     pub proxy_url: String,
+    /// 解析目标 / HTTP(S) 代理主机名时用的 DNS 服务器（留空 = 系统 resolver）。
+    ///
+    /// OIDC 客户端会把顶层 `dnsServer`（或 `[auth.oidc] dnsServer`）填进来；
+    /// 服务端 OIDC 没有顶层 `dnsServer`，可在 `auth.oidc.dnsServer` 单独指定。
+    pub dns_server: String,
     /// 整体超时（秒），0 表示用默认 20 秒。
     pub timeout_secs: u64,
 }
@@ -160,7 +164,7 @@ async fn request_inner(
     let mut stream: BoxStream = if via_proxy {
         connect_via_proxy(&hostport, target, opts).await?
     } else {
-        Box::pin(connect_tcp(&hostport).await?)
+        Box::pin(connect_tcp(&hostport, opts).await?)
     };
 
     if target.tls {
@@ -216,15 +220,30 @@ async fn request_inner(
 }
 
 /// 直连一个 `host:port`。
-async fn connect_tcp(hostport: &str) -> Result<TcpStream> {
-    let addr = util::resolve_addr(hostport)
+///
+/// 配了 `dns_server` 就通过自定义 DNS 拿到 **全部** A/AAAA 答案；没配仍走
+/// 系统 resolver。多个答案按顺序全部尝试，避免只取第一个地址时（典型是
+/// 先返回不可达的 A、可用的 AAAA 永远没机会）OIDC 直接失败。
+async fn connect_tcp(hostport: &str, opts: &Options) -> Result<TcpStream> {
+    let addrs = crate::dns::resolve_all_with(&opts.dns_server, hostport)
         .await
         .with_context(|| format!("解析 {hostport} 失败"))?;
-    let s = TcpStream::connect(addr)
-        .await
-        .with_context(|| format!("连接 {addr} 失败"))?;
-    s.set_nodelay(true).ok();
-    Ok(s)
+    if addrs.is_empty() {
+        bail!("解析 {hostport} 没有返回任何地址");
+    }
+    let mut last_err = None;
+    for addr in addrs {
+        match TcpStream::connect(addr).await {
+            Ok(s) => {
+                s.set_nodelay(true).ok();
+                return Ok(s);
+            }
+            Err(e) => last_err = Some((addr, e)),
+        }
+    }
+    let (addr, e) = last_err.expect("addrs 非空，循环至少执行一次");
+    Err(anyhow::Error::from(e))
+        .with_context(|| format!("连接 {addr} 失败（{hostport} 的全部解析地址均不可达）"))
 }
 
 /// 连到代理。
@@ -260,7 +279,8 @@ async fn connect_via_proxy(hostport: &str, target: &Url, opts: &Options) -> Resu
         );
     }
     let pport = proxy.port.unwrap_or(if proxy.tls { 443 } else { 80 });
-    let mut stream: BoxStream = Box::pin(connect_tcp(&format!("{}:{}", proxy.host, pport)).await?);
+    let mut stream: BoxStream =
+        Box::pin(connect_tcp(&format!("{}:{}", proxy.host, pport), opts).await?);
     if proxy.tls {
         let name = rustls::pki_types::ServerName::try_from(proxy.host.clone())
             .map_err(|e| anyhow!("无效的代理主机名 {}：{e:?}", proxy.host))?;
