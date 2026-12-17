@@ -90,6 +90,7 @@
     <a class="nav-link" href="#/http-api"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M16 18l6-6-6-6M8 6l-6 6 6 6"/></svg><span data-i18n="nav-api">HTTP API</span></a>
     <a class="nav-link" href="#/use-as-library"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg><span data-i18n="nav-library">作为库使用</span></a>
     <a class="nav-link" href="#/frp-interoperability"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg><span data-i18n="nav-compat">与官方 frp 互通</span></a>
+    <a class="nav-link" href="#/performance"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2 3 14h8l-1 8 10-12h-8l1-8z"/></svg><span data-i18n="nav-performance">性能与 I/O</span></a>
   </div>
 </nav>
 
@@ -104,7 +105,7 @@
     <h1 class="reveal"><span data-i18n="hero-title-1">把内网服务</span><span class="grad" data-i18n="hero-title-2">安全地</span><span data-i18n="hero-title-3">带到公网</span></h1>
     <p class="lead reveal" data-i18n="hero-lead">
       NFrp 是 fatedier/frp 的 Rust 重实现，完整兼容官方线协议 v1 与 v2。
-      官方 frpc 与 frps 无需修改任何配置即可连接，而服务端常驻内存只有几兆字节。
+      官方 frpc 与 frps 无需修改任何配置即可连接，而空载服务端常驻内存只有几兆字节。
     </p>
     <div class="hero-actions reveal">
       <a class="btn primary" href="#/quick-start">
@@ -123,7 +124,7 @@
   </div>
 
   <div class="stats">
-    <div class="stat reveal" data-count="3.5" data-suffix=" MB"><div class="stat-value">3.5 MB</div><div class="stat-label" data-i18n="stat-memory">服务端常驻内存</div></div>
+    <div class="stat reveal" data-count="3.5" data-suffix=" MB"><div class="stat-value">3.5 MB</div><div class="stat-label" data-i18n="stat-memory">空载服务端常驻内存</div></div>
     <div class="stat reveal" data-count="140"><div class="stat-value">140</div><div class="stat-label" data-i18n="stat-fixes">已修复安全问题</div></div>
     <div class="stat reveal" data-count="1339"><div class="stat-value">1339</div><div class="stat-label" data-i18n="stat-tests">自动化测试</div></div>
     <div class="stat reveal" data-count="8"><div class="stat-value">8</div><div class="stat-label" data-i18n="stat-proxies">代理类型</div></div>
@@ -138,8 +139,8 @@
     </div>
     <div class="card reveal">
       <div class="card-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2 3 14h8l-1 8 10-12h-8l1-8z"/></svg></div>
-      <h4 data-i18n="why2-t">内存占用低一个数量级</h4>
-      <p data-i18n="why2-d">同负载下 Go 版 frps 为 28.8 至 31.8 MB，NFrp 约 3.5 MB。单文件部署，无运行时依赖。</p>
+      <h4 data-i18n="why2-t">内存占用约为官方 frps 的 1/2~1/5</h4>
+      <p data-i18n="why2-d">Round-11 WSL2 实测（32 逻辑 CPU）：空载 3.5 MB（3,528 KiB）；接入客户端与 100 条隧道 7.4~11.5 MiB。同机官方 frps 0.72.1 为 17.6 MB / 21.2~24.3 MiB。数值随主机与负载变化。</p>
     </div>
     <div class="card reveal">
       <div class="card-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg></div>

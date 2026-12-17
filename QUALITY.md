@@ -224,7 +224,141 @@ python scripts/pack_android.py
 
 ---
 
-## 七、发版前的人工核对清单
+## 七、性能基准与 I/O 模型
+
+> 下面的数字都绑定「某台主机 + 某个负载 + 某组构建选项」；它们不是 WAN 吞吐
+> 保证，也不是 CI 门禁。仓库目前没有性能 CI job。引用时请连同条件一起引用。
+
+### 内存：3.5 MB 是空载值，不是 100 条隧道的值
+
+round-11 在单台 Windows 11 + WSL2 Ubuntu 22.04.5 主机（AMD Ryzen 9 7945HX，
+32 逻辑 CPU，内核 `4.4.0-26100-Microsoft`；4 CPU 行用 `taskset -c 0-3` +
+`TOKIO_WORKER_THREADS=4` + `GOMAXPROCS=4`）上，用 `scripts/bench_mem.py` 对
+HEAD `493e35d` 的 release 构建实测（官方 0.72.1，VmRSS 中位数）：
+
+| 场景 | nfrp-server VmRSS | 官方 frps 0.72.1 VmRSS | 比值 |
+|---|---:|---:|---:|
+| 空载（无客户端） | 3,528 KiB（3.45 MiB） | 18,012 KiB（17.6 MiB） | 5.1× |
+| 客户端已登录，0 条隧道（32 逻辑 CPU） | 4,704 KiB | 19,168 KiB | 4.1× |
+| 100 条隧道（32 逻辑 CPU） | 11,748 KiB（11.5 MiB） | 24,892 KiB（24.3 MiB） | 2.1× |
+| 客户端已登录，0 条隧道（4 CPU 固定） | 4,248 KiB | 17,792 KiB | 4.2× |
+| 100 条隧道（4 CPU 固定） | 7,620 KiB（7.4 MiB） | 21,696 KiB（21.2 MiB） | 2.8× |
+| 1000 条隧道（4 CPU 固定，单次） | 8,032 KiB | 33,320 KiB（32.5 MiB） | 4.1× |
+
+* 官方对照臂是**官方 frps 0.72.1 + 本仓库 nfrp-client**（`bench_mem.py` 的方式），
+  不是官方 frpc 配对；官方空载 18,012 KiB 是 5 次采样中位数。
+* `bench_mem.py` 探测完每个 `remote_port` 后立即关闭连接，所以这些是稳态会话表
+  开销，**不含正在传输的连接**。3.5 MB 只在空载（连客户端都没有）时复现：
+  3,528 KiB = 3.45 MiB。
+* 活跃转发另算：4 CPU 下 10→100 条持续持有 128 KiB 回显的 TCP 转发，nfrp
+  每连接增加 224–244 KiB（两轮 244.0 / 224.4），官方 219.3 / 206.0；100 条
+  活跃连接时 nfrp 服务端约 27–29 MiB，与 `2 × 128 KiB` relay buffer 的量级一致。
+* 旧文案「同负载下 3.5 MB vs 28.8–31.8 MB」把空载 nfrp 与更重负载的官方数字
+  放在一起；同机官方 0.72.1 在 N=1000 时是 32.5 MiB。各负载点实测差距是
+  **2.1–5.1 倍，不是数量级**。
+
+### 吞吐：回环基线
+
+`scripts/bench_relay.py` 在回环上测一条 TCP 代理的端到端 goodput（Python 对端 /
+后端，计时只含传输阶段；`--direction up` 或 `down`）。round-11 的 4 CPU WSL2
+审计（默认 tcpMux、TCP 代理、256 MiB、3 次）为：nfrp 77.7 / 98.8 / 87.8 →
+中位数 **87.8 MiB/s**；官方 frps+frpc 0.72.1 92.0 / 85.3 / 66.8 → **85.3 MiB/s**。
+这是同机基线，不是通用吞吐保证；源码注释里的 1.6 Gbps 等绝对数字没有保留原始
+测量记录。
+
+同一脚本在 **Windows 11 本机**（AMD Ryzen 9 7945HX，32 逻辑 CPU，Python 3.12.2，
+release 构建自当前 HEAD `77a59a3`，128 MiB / 单流 / 3 次中位数，MiB/s）上的
+加密数据面 profile 对比：
+
+| 模式 | z+LTO | 包级 opt-level 3 | 全局 opt-level 3 | 官方 0.72.1\* |
+|---|---:|---:|---:|---:|
+| 加密，tcpMux 开 | 59.2 | 54.8 | 69.8 | 69.2 |
+| 加密，tcpMux 关 | 46.0 | 54.2 | 63.5 | 62.7 |
+
+\* 官方列是 `--official-bin-dir` 同轮对照的中位数（该轮 nfrp 包级 3 为
+57.2 / 55.6）。三次样本的波动很大：明文 tcpMux 开约 71–83 MiB/s（包级 3 的独立
+批遇到一次 44.6 的明显噪声，同轮官方对照为 70.9），明文无 tcpMux 约
+81–145 MiB/s（官方 98.8）；因此**不要从这张表读出小于约 20% 的 profile 差异**。
+相对 `493e35d`，round-11 数据面优化把 z 的加密 tcpMux 开/关从 47.0 / 36.9 提到
+59.2 / 46.0 MiB/s；同机官方加密仍有优势，但不再是 2 倍。
+
+### release profile：为什么默认还是 z，但 nfrp-common 用 3
+
+同一 probe 源码、同一主机、仅改 `opt-level`（LTO 开），内存内微基准。round-11
+数据面优化后再测（三个 probe 并行编译，单次数值有噪声；z 的 CFB 已因批量处理
+从优化前的 325.8 升到 497.1）：
+
+| 路径（MiB/s） | z+LTO | 包级 3 | 全局 3 |
+|---|---:|---:|---:|
+| v1 CFB 加密 / 解密 | 497.1 / 497.1 | 424.8 / 414.0 | 668.8 / 675.7 |
+| `ProxyStream` 仅加密 写 / 读 | 469.3 / 470.2 | 520.5 / 506.5 | 622.1 / 652.1 |
+| `AeadWriter::seal` | 236.1 | 591.7 | 744.2 |
+| raw AES-256-GCM | 273.5 | 401.2 | 2004.8 |
+
+包级 3 的 CFB 单次低于 z（并行编译噪声；z 的批量 CFB 已经很快），但
+`ProxyStream` 约 +10%、`AeadWriter::seal` 2.5×，端到端加密无 tcpMux 46.0→54.2；
+全局 3 再把 CFB / `ProxyStream` 提高约 1.3–1.5×、raw GCM 提高 7.3×。
+
+release 二进制大小（Windows x86_64、rustc 1.92.0、当前 HEAD `77a59a3`、相同 LTO /
+`codegen-units=1` / `panic=abort` / `strip`）：
+
+| 配置 | nfrp-server | nfrp-client |
+|---|---:|---:|
+| z+LTO（原默认） | 5,770,752 B | 4,595,200 B |
+| 包级 3（`nfrp-common` + 加密依赖） | 6,316,544 B（+9.5%） | 5,127,168 B（+11.6%） |
+| 全局 3 | 9,232,384 B（+60.0%） | 6,797,312 B（+47.9%） |
+
+结论：全局 3 的体积代价 48–60%，加密端到端相对 z 再提高约 18–38%，相对包级 3
+约 18–28%；回环明文没有稳定收益。按「体积优先」的产品目标，保留
+`opt-level="z"` 作为整体默认，只给 `nfrp-common` 与 `aes` / `aes-gcm` /
+`ghash` / `polyval` / `ctr` / `aead` / `universal-hash` / `snap` 设
+`opt-level=3`（体积 +9.5% / +11.6%）。如果更看重加密吞吐，可以把默认改成
+`"3"` 并删掉包级表——按本机数据换来的加密吞吐约再 +20–30%，代价是 +48–60%
+体积。再改 profile 或热点代码后请按上述方法重测。
+
+### I/O 模型：stock Tokio/mio，不是自研 IOCP 或 io_uring
+
+* **Linux socket**：Tokio 的 I/O driver → mio epoll（`epoll_create1` /
+  `epoll_wait` / `epoll_ctl`）。没有 `io-uring` / `tokio-uring` 依赖，也没有
+  `tokio_unstable`；Tokio 自带的 `io-uring` feature 当前未启用，而且只覆盖文件
+  系统 I/O，不开箱即用地提供网络 io_uring。
+* **Windows socket**：Tokio → mio 的 `CompletionPort` +
+  `GetQueuedCompletionStatusEx`，socket 就绪由 AFD poll 的完成包通知。可以叫
+  「IOCP-backed readiness」，但**不是项目自有 IOCP**，也没有 overlapped
+  `WSARecv` / `WSASend`。
+* **Windows Wintun**：不是 IOCP —— 专用阻塞线程 `WaitForMultipleObjectsEx` +
+  有界 `mpsc::channel(256)`；发送满环时回退到 sleep（源码写 1 ms，round-11 实测
+  约 15 ms）。Wintun 只暴露 waitable event，没有 completion handle。
+* **Linux TUN**：`AsyncFd` + 每包一次非阻塞 `read` / `write`，没有 io_uring、
+  没有批量收包。
+* **relay**：`copy_bidirectional_with_sizes(..., 128 KiB, 128 KiB)`；每条活跃
+  relay 有 2 × 128 KiB 堆缓冲（Tokio `Box<[u8]>`），没有 pooling。
+
+### 复现
+
+```bash
+# 内存（仅 Linux，读 /proc/<pid>/status）。官方对照臂是官方 frps + nfrp-client。
+python3 scripts/bench_mem.py --nfrp-bin-dir target/release --tunnels 0,100 --repeat 3
+python3 scripts/bench_mem.py --nfrp-bin-dir target/release \
+  --official-frps /path/to/frp_0.72.1_linux_amd64/frps --tunnels 0,100 --repeat 3
+
+# 回环 TCP goodput（Windows / Linux）；--rss 仅 Linux，采样传输期间的 VmRSS。
+python3 scripts/bench_relay.py --nfrp-bin-dir target/release
+python3 scripts/bench_relay.py --nfrp-bin-dir target/release \
+  --official-bin-dir /path/to/frp_0.72.1_linux_amd64
+python3 scripts/bench_relay.py --nfrp-bin-dir target/release \
+  --encrypt --no-tcp-mux --mib 128 --repeat 3 --json bench.json
+python3 scripts/bench_relay.py --nfrp-bin-dir target/release \
+  --streams 10 --mib 8 --rss
+```
+
+两个脚本都要求 release 二进制，都不是 CI 门禁。`bench_mem.py` 的官方对照臂是
+官方 frps + nfrp-client；`bench_relay.py --official-bin-dir` 是官方 frps + frpc
+配对，别混用两组数字。
+
+---
+
+## 八、发版前的人工核对清单
 
 脚本能查的都查了，剩下这几条得人来看：
 
@@ -233,4 +367,5 @@ python scripts/pack_android.py
 - [ ] 每个包里的二进制版本串与本次发版号一致（Windows 包直接跑 `-V` 验证）
 - [ ] 发版闸门 `verify_dist_matches_release.py` 输出"完全一致"
 - [ ] README 的版本徽章、文档站版本号、`Cargo.toml` 三处已同步
+- [ ] 改过 relay / crypto / 发布配置时，按「性能基准与 I/O 模型」重跑并更新数字
 - [ ] Release 说明里如实写了没做的事（不为了清单好看去勾）

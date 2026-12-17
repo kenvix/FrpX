@@ -34,8 +34,13 @@ NFrp は [fatedier/frp](https://github.com/fatedier/frp) の Rust 再実装で�
 デフォルトは **v1** で、公式 frp のデフォルトと同じです。そのため、
 公式クライアント / サーバーは**設定を一切変更せずに**接続できます。
 
-メモリ使用量は小さく、サーバーの常駐メモリは約 3.5 MB です（同じ負荷で
-Go 版 frps は 28.8〜31.8 MB）。単一バイナリで、実行時依存はありません。
+メモリ使用量は小さく、ただし負荷によって変わります。ある WSL2 ベンチマーク
+ホスト（論理 32 CPU）では、クライアント未接続のサーバーが常駐メモリ約 3.5 MB
+（3,528 KiB）、nfrp-client 接続・トンネル 100 本では 7.4〜11.5 MiB でした。
+同じホストの公式 frps 0.72.1 はクライアント未接続時 17.6 MiB、100 本で
+21.2〜24.3 MiB（公式側は nfrp-client で接続）で、2.1〜5.1 倍の差であり、
+桁違いではありません。単一バイナリで、実行時依存はありません。測定方法と
+注意点は [QUALITY.md](QUALITY.md) を参照してください。
 
 さらにオプションの拡張レイヤー **NLink v1**（QUIC トランスポートと接続
 マイグレーション、セッション再開、ゼロトラスト認証、細粒度レート制限、
@@ -479,6 +484,24 @@ CI は push / PR のたびに同じ 3 つのゲートを実行し、さらに 3 
 CI マトリクス、依存関係セキュリティが実際にどこまでカバーするか
 （`cargo audit` / `deny` / `vet` はそれぞれ意味が異なります）、リリースゲート、
 手動チェックリスト。
+
+### ベンチマークと I/O モデル
+
+性能の数字は実測値です。round-11 の数値と条件は [QUALITY.md](QUALITY.md) にあります。
+
+- **メモリは負荷で変わります**：3.5 MB はクライアント未接続のサーバーの値で、
+  nfrp-client 接続・トンネル 100 本では 7.4〜11.5 MiB でした。アクティブな中継 1 本ごとに
+  サーバー RSS は約 224〜244 KiB 増えます（relay buffer 2 × 128 KiB）。
+- **I/O は Tokio/mio そのもの**：Linux のソケットは mio の epoll、Windows のソケットは
+  mio の IOCP ベースの readiness（Tokio の I/O driver であり、独自 IOCP や
+  overlapped `WSARecv`/`WSASend` ではありません）。Linux の **`io_uring` は未実装**です。
+  Linux TUN は `AsyncFd` で 1 パケットごとに read/write、Windows Wintun は
+  専用のブロッキング `WaitForMultipleObjectsEx` スレッド + 有界 `mpsc` チャネルで、
+  IOCP ではありません。
+- **再現**：`python3 scripts/bench_mem.py --nfrp-bin-dir target/release`（Linux VmRSS、
+  `--official-frps ...` で公式比較）、`python3 scripts/bench_relay.py --nfrp-bin-dir target/release`
+  （ループバック TCP goodput、`--official-bin-dir ...` / `--encrypt` / `--no-tcp-mux` / `--rss`）。
+  どちらも CI ゲートではありません。数値にはホスト・負荷・オプションを併記してください。
 
 ## リリースと配備
 

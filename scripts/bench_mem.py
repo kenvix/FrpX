@@ -12,7 +12,9 @@
       进程，不复用上一次的路由 / 会话状态。
     * 确认 N 条 remote_port 都可达（会各建一次短连接，随即关闭）后，再等 1.5 s
       让工作连接回收，然后读 RSS —— 因此数字包含稳态下的会话表开销，
-      不含正在传输的连接。
+      不含正在传输的连接（活跃转发的 RSS 用 scripts/bench_relay.py --rss 测）。
+    * `--official-frps` 的对照臂是官方 frps + 本仓库 nfrp-client，不是官方
+      frpc 配对；官方版本以 scripts/upstream-version.txt 为准（当前 0.72.1）。
 
 用法：
     # 本机 Linux，指向 cargo 产物（nfrp-server / nfrp-client）
@@ -21,9 +23,9 @@
     # 指定隧道数阶梯（默认 1,10,100）
     python3 scripts/bench_mem.py --nfrp-bin-dir target/release --tunnels 1,10,100,500
 
-    # 加一个官方 frps 作对照（前端仍是 nfrp-client）
+    # 加一个官方 frps 作对照（前端仍是 nfrp-client；版本见 upstream-version.txt）
     python3 scripts/bench_mem.py --nfrp-bin-dir target/release \
-        --official-frps /opt/frp_0.71.0_linux_amd64/frps
+        --official-frps /opt/frp_0.72.1_linux_amd64/frps
 
     # 重复 5 次取中位数，保留日志
     python3 scripts/bench_mem.py --nfrp-bin-dir target/release --repeat 5 --keep
@@ -196,7 +198,7 @@ class Proc:
 # ---------------------------------------------------------------------------
 def write_server_config(path: Path, bind_port: int, official: bool) -> None:
     if official:
-        # 官方 0.71 的 TOML 键名（camelCase + auth 表）
+        # 官方 0.72.1 的 TOML 键名（camelCase + auth 表）
         text = (
             f'bindAddr = "127.0.0.1"\nbindPort = {bind_port}\n'
             f'auth.method = "token"\nauth.token = "{TOKEN}"\n'

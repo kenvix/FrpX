@@ -34,9 +34,13 @@ Configurations pushed by third-party frp providers work as-is.
 The default is **v1**, matching upstream's default — so official clients and
 servers **need no configuration changes** to connect.
 
-Memory footprint is small: about 3.5 MB resident for the server, versus
-28.8–31.8 MB for the Go frps under the same load. Single binary, no runtime
-dependencies.
+Memory footprint is small, but load-dependent: on one WSL2 benchmark host
+(32 logical CPUs), a bare server with no client connected used about 3.5 MB resident
+(3,528 KiB); with the nfrp-client connected and 100 tunnels it used
+7.4–11.5 MiB. Official frps 0.72.1 measured 17.6 MiB bare and 21.2–24.3 MiB at
+100 tunnels on the same host (the official arm uses nfrp-client), i.e. 2.1–5.1×
+less, not an order of magnitude. Single binary, no runtime dependencies.
+Method and caveats: [QUALITY.md](QUALITY.md).
 
 There is also an optional extension layer, **NLink v1** (QUIC transport and
 connection migration, session resumption, zero-trust identity, fine-grained
@@ -486,6 +490,26 @@ smoke test.
 **Full details in [QUALITY.md](QUALITY.md)**: the per-target test table, the CI
 matrix, what dependency security actually covers (`cargo audit` / `deny` /
 `vet` each mean something different), release gates, and the manual checklist.
+
+### Benchmarks and I/O model
+
+Performance claims are measured, not assumed; round-11 numbers and caveats are in
+[QUALITY.md](QUALITY.md).
+
+- **Memory is load-dependent.** The 3.5 MB figure is a bare server with no client;
+  with nfrp-client and 100 tunnels it was 7.4–11.5 MiB on the benchmark host. Each
+  active relay adds roughly 224–244 KiB of server RSS (2 × 128 KiB relay buffers).
+- **I/O is stock Tokio/mio.** Linux sockets use mio's epoll readiness; Windows
+  sockets use mio's IOCP-backed readiness (Tokio's I/O driver — not a project-owned
+  IOCP, and no overlapped `WSARecv`/`WSASend`). Linux `io_uring` is **not implemented
+  yet**; Linux TUN uses `AsyncFd` with one read/write syscall per packet, and Windows
+  Wintun uses a dedicated blocking `WaitForMultipleObjectsEx` thread plus a bounded
+  `mpsc` channel, not IOCP.
+- **Reproduce:** `python3 scripts/bench_mem.py --nfrp-bin-dir target/release`
+  (Linux VmRSS; add `--official-frps ...` for a comparison) and
+  `python3 scripts/bench_relay.py --nfrp-bin-dir target/release` (loopback TCP
+  goodput; add `--official-bin-dir ...`, `--encrypt`, `--no-tcp-mux`, `--rss`).
+  Neither is a CI gate; quote host, load and options with every number.
 
 ## Release and deployment
 

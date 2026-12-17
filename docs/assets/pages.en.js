@@ -1692,3 +1692,57 @@ quic = true        # connect to the server over QUIC (requires quic_listen)</cod
 </div>
 `;
 <!-- END nlink -->
+
+/* ======================== Performance & I/O ======================== */
+PAGES_EN['performance'] = `
+<h1>Performance &amp; I/O model</h1>
+<p class="lead">Every number comes from a measurement and is tied to a host, a load and build options. None is a WAN guarantee or a CI gate.</p>
+
+<h2>Memory: 3.5 MB is a bare server</h2>
+<p>Round 11 measured HEAD <code>493e35d</code> release builds with <code>scripts/bench_mem.py</code> on one Windows 11 + WSL2 Ubuntu 22.04 host (AMD Ryzen 9 7945HX, 32 logical CPUs; median VmRSS):</p>
+<div class="table-wrap">
+<table>
+<thead><tr><th>Scenario</th><th>nfrp-server</th><th>official frps 0.72.1</th><th>Ratio</th></tr></thead>
+<tbody>
+<tr><td>Bare (no client)</td><td>3,528 KiB (3.45 MiB)</td><td>18,012 KiB (17.6 MiB)</td><td>5.1×</td></tr>
+<tr><td>Client logged in, 0 tunnels (32 logical CPUs)</td><td>4,704 KiB</td><td>19,168 KiB</td><td>4.1×</td></tr>
+<tr><td>100 tunnels (32 logical CPUs)</td><td>11,748 KiB (11.5 MiB)</td><td>24,892 KiB (24.3 MiB)</td><td>2.1×</td></tr>
+<tr><td>100 tunnels (pinned to 4 CPUs)</td><td>7,620 KiB (7.4 MiB)</td><td>21,696 KiB (21.2 MiB)</td><td>2.8×</td></tr>
+<tr><td>1000 tunnels (pinned to 4 CPUs, one sample)</td><td>8,032 KiB</td><td>33,320 KiB (32.5 MiB)</td><td>4.1×</td></tr>
+</tbody>
+</table>
+</div>
+<p>The official arm is official <code>frps 0.72.1</code> + <code>nfrp-client</code>. That script closes each probe connection before reading RSS, so these numbers exclude active transfers. In a separate 10→100 active-relay test, nfrp added 224–244 KiB RSS per relay (official 206–219 KiB). The old 28.8–31.8 MB figure is close to official 0.72.1 at 1000 tunnels (32.5 MiB); on this host the gap is 2.1–5.1×, not an order of magnitude.</p>
+
+<h2>Throughput: loopback baseline</h2>
+<p><code>scripts/bench_relay.py</code> measures end-to-end goodput of one TCP proxy (Python peer/backend, loopback, timer covers the transfer only). The round-11 4-CPU WSL2 audit (default tcpMux, 256 MiB): nfrp median 87.8 MiB/s, official 0.72.1 85.3 MiB/s (3 runs each). That is a same-host baseline only.</p>
+<p>On this Windows 11 host (32 logical CPUs, 128 MiB, one stream, warm-up + median of 3 runs; current HEAD <code>77a59a3</code> with the round-11 data-plane work; MiB/s):</p>
+<div class="table-wrap">
+<table>
+<thead><tr><th>Mode</th><th>z+LTO</th><th>package opt 3</th><th>global opt 3</th><th>official 0.72.1*</th></tr></thead>
+<tbody>
+<tr><td>Encrypted, tcpMux on</td><td>59.2</td><td>54.8</td><td>69.8</td><td>69.2</td></tr>
+<tr><td>Encrypted, tcpMux off</td><td>46.0</td><td>54.2</td><td>63.5</td><td>62.7</td></tr>
+</tbody>
+</table>
+</div>
+<p>* Official values are from the same-round <code>--official-bin-dir</code> comparison (nfrp package opt 3 in that round: 57.2 / 55.6). Runs vary by more than 20%; plain mode varied even more (tcpMux on about 71–83 MiB/s, off about 81–145 MiB/s; official 94 / 99), so read these for magnitude. Since <code>493e35d</code>, the round-11 data-plane work moved z encrypted tcpMux on/off from 47.0 / 36.9 to 59.2 / 46.0 MiB/s; official is still somewhat faster on this host, but no longer ~2×.</p>
+
+<h2>Release profile: z by default, opt 3 for hot crates</h2>
+<p>Global <code>opt-level=3</code> grows nfrp-server / nfrp-client by 60.0% / 47.9% (5,770,752→9,232,384 B, 4,595,200→6,797,312 B) and improves encrypted loopback by about 18–38% over z, at a large size cost. Package-level 3 raises only <code>nfrp-common</code> and the crypto dependencies: +9.5% / +11.6% in size, encrypted tcpMux-off 46.0→54.2 MiB/s, in-memory <code>ProxyStream</code> encrypted read 470→507 MiB/s and <code>AeadWriter::seal</code> 236→592 MiB/s; global 3 reaches raw AES-256-GCM 2005 vs 273 MiB/s. <code>Cargo.toml</code> therefore keeps <code>opt-level="z"</code> as the default and overrides only those hot crates; if encrypted throughput matters more, switch the default to 3.</p>
+
+<h2>I/O model</h2>
+<ul>
+<li><strong>Linux sockets</strong>: Tokio → mio epoll; no io_uring / tokio-uring.</li>
+<li><strong>Windows sockets</strong>: Tokio → mio IOCP-backed readiness, not a project-owned IOCP and no overlapped <code>WSARecv</code>/<code>WSASend</code>.</li>
+<li><strong>Linux TUN</strong>: <code>AsyncFd</code> with one read/write per packet; <strong>Windows Wintun</strong>: a blocking <code>WaitForMultipleObjectsEx</code> thread plus a bounded <code>mpsc</code> channel, not IOCP.</li>
+<li><strong>Relay</strong>: <code>copy_bidirectional_with_sizes</code> with 2 × 128 KiB heap buffers per active relay.</li>
+</ul>
+<p><strong>io_uring is not implemented yet.</strong> Full numbers, variance and reproduction commands are in <code>QUALITY.md</code> (section “Performance benchmarks and I/O model”).</p>
+
+<h2>Reproduce</h2>
+<pre><code>python3 scripts/bench_mem.py --nfrp-bin-dir target/release --tunnels 0,100 --repeat 3
+python3 scripts/bench_relay.py --nfrp-bin-dir target/release
+python3 scripts/bench_relay.py --nfrp-bin-dir target/release --official-bin-dir /path/to/frp_0.72.1
+python3 scripts/bench_relay.py --nfrp-bin-dir target/release --encrypt --no-tcp-mux --mib 128 --repeat 3</code></pre>
+`;

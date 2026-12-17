@@ -21,7 +21,8 @@
          分别写在 QUALITY.md 与四份 README 里
        - Linux 不编译 `cfg(target_os = "windows")` 的 Wintun 模块，因此是 10；
          Windows 是 13。只按当前平台比对，不要求两边相同
-    4. 四份 README 都写到的常驻内存数字（本仓库实际存在的“体积/占用”数字）
+    4. 四份 README、server/README.md、docs/index.html 与 docs/assets/i18n.js
+       都写到的空载服务端常驻内存数字（本仓库实际存在的“体积/占用”数字）
 
 用法：
     python scripts/check-docs-consistency.py
@@ -181,7 +182,7 @@ def parse_test_claims() -> tuple[list[Claim], dict[str, list[Claim]]]:
 
 
 def memory_claims() -> list[Claim]:
-    """四份 README 都写到的「服务端常驻内存」数字（MB）。"""
+    """四份 README + server README + docs 站都写到的「空载服务端常驻内存」数字（MB）。"""
     claims: list[Claim] = []
     patterns = {
         "README.md": r"[Aa]bout\s+([\d.]+)\s*MB resident",
@@ -193,6 +194,36 @@ def memory_claims() -> list[Claim]:
         p = ROOT / name
         if p.is_file():
             claims += collect(p, pat, "server_rss_mb", "服务端常驻内存",
+                              value_map=lambda s: s.replace(",", "."))
+    # 文档站概览卡、服务端 README 和 i18n 文案也带同一个数字；只查四份
+    # README 时它们可以悄悄漂移（round-11 审计指出的缺口）。
+    extra_patterns = {
+        "server/README.md": [
+            (r"空载常驻内存约\s*\*\*\s*([\d.]+)\s*MB\s*\*\*", "server README 空载内存"),
+        ],
+        "docs/index.html": [
+            (
+                r'data-count="([\d.]+)"[^>]*><div class="stat-value">[\d.]+ MB</div>'
+                r'<div class="stat-label" data-i18n="stat-memory"',
+                "docs 概览 data-count",
+            ),
+            (
+                r'data-count="[\d.]+"[^>]*><div class="stat-value">([\d.]+) MB</div>'
+                r'<div class="stat-label" data-i18n="stat-memory"',
+                "docs 概览可见值",
+            ),
+        ],
+        "docs/assets/i18n.js": [
+            (r"'why2-d':\s*'[^']*?空载\s*([\d.]+)\s*MB", "docs i18n 中文 why2-d"),
+            (r"'why2-d':\s*'[^']*?([\d.]+)\s*MB[^']*?\bbare\b", "docs i18n 英文 why2-d"),
+        ],
+    }
+    for name, specs in extra_patterns.items():
+        p = ROOT / name
+        if not p.is_file():
+            continue
+        for pat, label in specs:
+            claims += collect(p, pat, "server_rss_mb", label,
                               value_map=lambda s: s.replace(",", "."))
     return claims
 
@@ -330,7 +361,7 @@ def main() -> int:
 
     mem = memory_claims()
     if mem:
-        mismatches += check_group("服务端常驻内存（MB）", mem, mem[0].value, "README.md（基准）")
+        mismatches += check_group("空载服务端常驻内存（MB）", mem, mem[0].value, "README.md（基准）")
 
     print("\n" + "=" * 62)
     if mismatches:

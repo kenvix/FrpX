@@ -118,14 +118,50 @@ toml = "0.8"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "ansi", "registry", "std"] }
 
-# release 优化：体积优先（opt-level="z"）+ 全量 LTO，降低二进制体积与常驻内存
+# release 优化：默认体积优先（opt-level="z"）+ 全量 LTO，降低二进制体积与常驻内存。
+# round 11 实测（HEAD 77a59a3、Windows x86_64、rustc 1.92.0）：
+#   * 全局 opt-level = 3：nfrp-server 5,770,752 -> 9,232,384 B（+60.0%）、
+#     nfrp-client 4,595,200 -> 6,797,312 B（+47.9%）；128 MiB 回环加密中继
+#     tcpMux 关 46.0 -> 63.5 MiB/s、tcpMux 开 59.2 -> 69.8 MiB/s。
+#   * 包级 opt-level = 3（nfrp-common + 加密依赖）：+9.5% / +11.6%，
+#     加密回环 tcpMux 关 46.0 -> 54.2 MiB/s，AeadWriter::seal 236 -> 592 MiB/s。
+# 因此保留 "z" 作为整体默认，只对热点 crate 做包级提级。若更看重加密吞吐、
+# 不介意约 50–60% 的体积增长，可把默认改成 "3" 并删掉包级表。
+# 实测口径、噪声与原始数字见 QUALITY.md「性能基准与 I/O 模型」。
 [profile.release]
 opt-level = "z"
 lto = true
 codegen-units = 1
 panic = "abort"
 strip = true
-#
-# 体积优先是这里的**产品目标**：`opt-level="z"` 比 `"s"` 实测小约 9.5%，
-# fat LTO + `strip` 保留；`panic="abort"` 再省约 50% 体积。改回去体积会显著变大。
-# 历史实测与取舍见 docs/fix-log.md。
+
+# 热点在 nfrp-common：v1 CFB、v2 AES-GCM 封装、ProxyStream 与 relay 代码。
+# server / client 及其余依赖继续按 z 编译，以控制产物体积。
+[profile.release.package.nfrp-common]
+opt-level = 3
+
+# 只提 nfrp-common 不够：AES-GCM/AES-NI 与 Snappy 的底层实现仍按 z 编译时，
+# raw AES-256-GCM 只有约 1.5x（全局 3 时约 7.3x）。这里显式提级这些依赖。
+[profile.release.package.aes]
+opt-level = 3
+
+[profile.release.package.aes-gcm]
+opt-level = 3
+
+[profile.release.package.ghash]
+opt-level = 3
+
+[profile.release.package.polyval]
+opt-level = 3
+
+[profile.release.package.ctr]
+opt-level = 3
+
+[profile.release.package.aead]
+opt-level = 3
+
+[profile.release.package.universal-hash]
+opt-level = 3
+
+[profile.release.package.snap]
+opt-level = 3

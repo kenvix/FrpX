@@ -41,6 +41,7 @@
     { slug: 'http-api',               page: 'api',           title: 'api' },
     { slug: 'use-as-library',         page: 'library',       title: 'library' },
     { slug: 'frp-interoperability',   page: 'compat',        title: 'compat' },
+    { slug: 'performance',            page: 'performance',   title: 'performance' },
   ];
 
   const $ = (s, r) => (r || document).querySelector(s);

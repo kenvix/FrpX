@@ -1690,3 +1690,57 @@ quic = true        # 经 QUIC 连接服务端（需服务端配置 quic_listen�
 </div>
 `;
 <!-- END nlink -->
+
+/* ======================== 性能与 I/O ======================== */
+PAGES_ZH['performance'] = `
+<h1>性能与 I/O 模型</h1>
+<p class="lead">数字来自实测，并且和主机、负载、构建选项绑定。它们不是 WAN 吞吐保证，也不是 CI 门禁。</p>
+
+<h2>内存：3.5 MB 只是空载</h2>
+<p>round-11 在单台 Windows 11 + WSL2 Ubuntu 22.04 主机（AMD Ryzen 9 7945HX，32 逻辑 CPU）上用 <code>scripts/bench_mem.py</code> 对 HEAD <code>493e35d</code> 的 release 构建实测（VmRSS 中位数）：</p>
+<div class="table-wrap">
+<table>
+<thead><tr><th>场景</th><th>nfrp-server</th><th>官方 frps 0.72.1</th><th>比值</th></tr></thead>
+<tbody>
+<tr><td>空载（无客户端）</td><td>3,528 KiB（3.45 MiB）</td><td>18,012 KiB（17.6 MiB）</td><td>5.1×</td></tr>
+<tr><td>客户端已登录，0 条隧道（32 逻辑 CPU）</td><td>4,704 KiB</td><td>19,168 KiB</td><td>4.1×</td></tr>
+<tr><td>100 条隧道（32 逻辑 CPU）</td><td>11,748 KiB（11.5 MiB）</td><td>24,892 KiB（24.3 MiB）</td><td>2.1×</td></tr>
+<tr><td>100 条隧道（4 CPU 固定）</td><td>7,620 KiB（7.4 MiB）</td><td>21,696 KiB（21.2 MiB）</td><td>2.8×</td></tr>
+<tr><td>1000 条隧道（4 CPU 固定，单次）</td><td>8,032 KiB</td><td>33,320 KiB（32.5 MiB）</td><td>4.1×</td></tr>
+</tbody>
+</table>
+</div>
+<p>官方对照臂是官方 <code>frps 0.72.1</code> + <code>nfrp-client</code>；该脚本探测完端口即关闭连接，所以这些数不含正在传输的连接。10→100 条持续活跃的 TCP 转发会让 nfrp 服务端每连接增加 224–244 KiB RSS（官方 206–219 KiB）。旧文案里的 28.8–31.8 MB 更接近官方在 1000 条隧道时的 32.5 MiB；同机实测差距是 2.1–5.1 倍，不是数量级。</p>
+
+<h2>吞吐：回环基线</h2>
+<p><code>scripts/bench_relay.py</code> 测一条 TCP 代理的端到端 goodput（Python 对端 / 后端、回环、计时只含传输阶段）。round-11 的 4 CPU WSL2 审计：默认 tcpMux、256 MiB 下 nfrp 中位数 87.8 MiB/s，官方 0.72.1 85.3 MiB/s（各 3 次）。这只是同机基线。</p>
+<p>Windows 11 本机（32 逻辑 CPU、128 MiB、单流、warmup 1 + 3 次中位数；当前 HEAD <code>77a59a3</code>，含 round-11 数据面优化；MiB/s）：</p>
+<div class="table-wrap">
+<table>
+<thead><tr><th>模式</th><th>z+LTO</th><th>包级 3</th><th>全局 3</th><th>官方 0.72.1*</th></tr></thead>
+<tbody>
+<tr><td>加密，tcpMux 开</td><td>59.2</td><td>54.8</td><td>69.8</td><td>69.2</td></tr>
+<tr><td>加密，tcpMux 关</td><td>46.0</td><td>54.2</td><td>63.5</td><td>62.7</td></tr>
+</tbody>
+</table>
+</div>
+<p>* 官方列是 <code>--official-bin-dir</code> 同轮对照的中位数（该轮 nfrp 包级 3 为 57.2 / 55.6）。单次样本可相差 20% 以上；明文路径波动更大（tcpMux 开约 71–83 MiB/s，关约 81–145 MiB/s；官方 94 / 99），所以这些数只用于看量级。相对 <code>493e35d</code>，round-11 数据面优化把 z 的加密 tcpMux 开/关从 47.0 / 36.9 提到 59.2 / 46.0 MiB/s；同机官方仍略快，但不再是约 2 倍。</p>
+
+<h2>release profile：默认 z，热点 crate 用 3</h2>
+<p>全局 <code>opt-level=3</code> 让 nfrp-server / nfrp-client 分别增大 60.0% / 47.9%（5,770,752→9,232,384 B、4,595,200→6,797,312 B），加密回环相对 z 再提高约 18–38%，但体积代价大。包级 3 只把 <code>nfrp-common</code> 与加密依赖提到 3：体积 +9.5% / +11.6%，加密 tcpMux 关 46.0→54.2 MiB/s、内存内 <code>ProxyStream</code> 加密读 470→507 MiB/s、<code>AeadWriter::seal</code> 236→592 MiB/s；全局 3 的 raw AES-256-GCM 是 273→2005 MiB/s。因此 <code>Cargo.toml</code> 保留 <code>opt-level="z"</code> 作为默认，只对热 crate 提级；更看重加密吞吐时可把默认改成 3。</p>
+
+<h2>I/O 模型</h2>
+<ul>
+<li><strong>Linux socket</strong>：Tokio → mio epoll；没有 io_uring / tokio-uring。</li>
+<li><strong>Windows socket</strong>：Tokio → mio 的 IOCP-backed readiness，不是项目自有 IOCP，也没有 overlapped <code>WSARecv</code>/<code>WSASend</code>。</li>
+<li><strong>Linux TUN</strong>：<code>AsyncFd</code> + 每包一次 read/write；<strong>Windows Wintun</strong>：阻塞 <code>WaitForMultipleObjectsEx</code> 线程 + 有界 <code>mpsc</code> 通道，不是 IOCP。</li>
+<li><strong>relay</strong>：<code>copy_bidirectional_with_sizes</code>，每条活跃连接 2 × 128 KiB 堆缓冲。</li>
+</ul>
+<p><strong>io_uring 尚未实现。</strong>更细的数字、波动与复现命令见仓库 <code>QUALITY.md</code> 的「性能基准与 I/O 模型」。</p>
+
+<h2>复现</h2>
+<pre><code>python3 scripts/bench_mem.py --nfrp-bin-dir target/release --tunnels 0,100 --repeat 3
+python3 scripts/bench_relay.py --nfrp-bin-dir target/release
+python3 scripts/bench_relay.py --nfrp-bin-dir target/release --official-bin-dir /path/to/frp_0.72.1
+python3 scripts/bench_relay.py --nfrp-bin-dir target/release --encrypt --no-tcp-mux --mib 128 --repeat 3</code></pre>
+`;

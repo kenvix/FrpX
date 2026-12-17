@@ -40,6 +40,7 @@ const I18N = {
     'nav-api': 'HTTP API',
     'nav-library': '作为库使用',
     'nav-compat': '与官方 frp 互通',
+    'nav-performance': '性能与 I/O',
     'nav-nlink': 'NLink v1 协议',
     't-nlink': 'NLink v1 协议',
 
@@ -48,13 +49,13 @@ const I18N = {
     'hero-title-1': '把内网服务',
     'hero-title-2': '安全地',
     'hero-title-3': '带到公网',
-    'hero-lead': 'NFrp 是 fatedier/frp 的 Rust 重实现，完整兼容官方线协议 v1 与 v2。官方 frpc 与 frps 无需修改任何配置即可连接，而服务端常驻内存只有几兆字节。',
+    'hero-lead': 'NFrp 是 fatedier/frp 的 Rust 重实现，完整兼容官方线协议 v1 与 v2。官方 frpc 与 frps 无需修改任何配置即可连接，而空载服务端常驻内存只有几兆字节。',
     'btn-quickstart': '快速开始',
     'btn-protocol': '线协议',
     'btn-download': '下载',
 
     /* ---- stats ---- */
-    'stat-memory': '服务端常驻内存',
+    'stat-memory': '空载服务端常驻内存',
     'stat-fixes': '已修复安全问题',
     'stat-tests': '自动化测试',
     'stat-proxies': '代理类型',
@@ -63,8 +64,8 @@ const I18N = {
     'h-why': '为什么用它',
     'why1-t': '零配置互通',
     'why1-d': '与官方 frps / frpc 0.71.0 实测互通。默认走 v1，与服务端默认值一致，官方客户端不用改一个字段就能连上。',
-    'why2-t': '内存占用低一个数量级',
-    'why2-d': '同负载下 Go 版 frps 为 28.8 至 31.8 MB，NFrp 约 3.5 MB。单文件部署，无运行时依赖。',
+    'why2-t': '内存占用约为官方 frps 的 1/2~1/5',
+    'why2-d': 'Round-11 WSL2 实测（32 逻辑 CPU）：空载 3.5 MB（3,528 KiB）；接入客户端与 100 条隧道 7.4~11.5 MiB。同机官方 frps 0.72.1 为 17.6 MB / 21.2~24.3 MiB。数值随主机与负载变化。',
     'why3-t': '按安全产品的标准做',
     'why3-d': '十轮安全审计、140 项修复、每项都带回归测试与退回验证。ACL 覆盖全部数据面入口。',
     'why4-t': '八种代理类型齐全',
@@ -153,6 +154,7 @@ const I18N = {
     't-api': 'HTTP API',
     't-library': '作为库使用',
     't-compat': '与官方 frp 互通',
+    't-performance': '性能与 I/O',
   },
 
   en: {
@@ -184,6 +186,7 @@ const I18N = {
     'nav-api': 'HTTP API',
     'nav-library': 'Use as a library',
     'nav-compat': 'frp interoperability',
+    'nav-performance': 'Performance & I/O',
     'nav-nlink': 'NLink v1 Protocol',
     't-nlink': 'NLink v1 Protocol',
 
@@ -191,12 +194,12 @@ const I18N = {
     'hero-title-1': 'Bring internal services ',
     'hero-title-2': 'to the public',
     'hero-title-3': ' safely',
-    'hero-lead': 'NFrp is a Rust reimplementation of fatedier/frp, fully compatible with the official wire protocol v1 and v2. The official frpc and frps connect to it without a single configuration change, while the server idles at a few megabytes of memory.',
+    'hero-lead': 'NFrp is a Rust reimplementation of fatedier/frp, fully compatible with the official wire protocol v1 and v2. The official frpc and frps connect to it without a single configuration change, while a bare server idles at a few megabytes of memory.',
     'btn-quickstart': 'Quick start',
     'btn-protocol': 'Wire protocol',
     'btn-download': 'Download',
 
-    'stat-memory': 'Server resident memory',
+    'stat-memory': 'Bare server memory',
     'stat-fixes': 'Security issues fixed',
     'stat-tests': 'Automated tests',
     'stat-proxies': 'Proxy types',
@@ -204,8 +207,8 @@ const I18N = {
     'h-why': 'Why use it',
     'why1-t': 'Zero-config interoperability',
     'why1-d': 'Verified against frps and frpc 0.71.0. v1 is the default, matching the official default, so an official client connects without touching a single field.',
-    'why2-t': 'An order of magnitude less memory',
-    'why2-d': 'The Go frps uses 28.8 to 31.8 MB under the same load; NFrp uses about 3.5 MB. Single binary, no runtime dependencies.',
+    'why2-t': 'About 1/2–1/5 the memory of official frps',
+    'why2-d': 'Round-11 WSL2 measurements (32 logical CPUs): 3.5 MB (3,528 KiB) bare; 7.4–11.5 MiB with a client and 100 tunnels. Official frps 0.72.1 on the same host: 17.6 MB bare and 21.2–24.3 MiB at 100 tunnels. Figures depend on host and load.',
     'why3-t': 'Built to security-product standards',
     'why3-d': 'Ten rounds of security auditing, 140 fixes, each with a regression test and a revert check. ACL covers every data-plane entry point.',
     'why4-t': 'All eight proxy types',
@@ -289,5 +292,6 @@ const I18N = {
     't-api': 'HTTP API',
     't-library': 'Use as a library',
     't-compat': 'frp interoperability',
+    't-performance': 'Performance & I/O',
   },
 };

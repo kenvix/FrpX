@@ -30,7 +30,11 @@ NFrp 是 [fatedier/frp](https://github.com/fatedier/frp) 的 Rust 重实现，**
 
 默认走 **v1**，与官方 frp 的默认值一致 —— 所以官方客户端 / 服务端**不需要改任何配置**就能连上。
 
-资源占用很小：服务端常驻内存约 3.5 MB（同负载下 Go 版 frps 为 28.8~31.8 MB），单文件部署，无运行时依赖。
+资源占用很小，但随负载变化：在一台 WSL2 基准主机（32 逻辑 CPU）上，未接入客户端的
+空载服务端常驻内存约 3.5 MB（3,528 KiB）；接入 nfrp-client 并配置 100 条隧道后为
+7.4~11.5 MiB。同机官方 frps 0.72.1 空载 17.6 MiB、100 条隧道 21.2~24.3 MiB
+（对照臂使用 nfrp-client），即低 2.1~5.1 倍，而不是一个数量级。单文件部署，无运行时依赖。
+测量方法与口径见 [QUALITY.md](QUALITY.md)。
 
 另有一层可选的扩展协议 **NLink v1**（QUIC 传输与连接迁移、断线续传、零信任身份、
 细粒度限流、端口敲门等），**默认关闭**，开启后仍是双方可协商、可回退的，
@@ -409,6 +413,23 @@ CI 在每次 push / PR 上跑同样的三道门，外加三系统全量测试、
 
 **完整细节见 [QUALITY.md](QUALITY.md)**：测试分布明细、CI 矩阵、依赖安全做到哪一步
 （`cargo audit` / `deny` / `vet` 各自的真实含义）、发版闸门、人工核对清单。
+
+### 性能基准与 I/O 模型
+
+性能数字是实测的，不是假设；round-11 的数字与口径见 [QUALITY.md](QUALITY.md)。
+
+- **内存与负载有关**：3.5 MB 是空载（未接入客户端）的服务端数字；接入 nfrp-client 与
+  100 条隧道后为 7.4~11.5 MiB。每条活跃转发还会让服务端 RSS 增加约 224~244 KiB
+  （2 × 128 KiB relay buffer）。
+- **I/O 用的是 Tokio/mio，没有自研 IOCP/io_uring**：Linux socket 走 mio 的 epoll；
+  Windows socket 走 mio 的 IOCP 就绪通知（Tokio 的 I/O driver，不是项目自己的 IOCP，
+  也没有 overlapped `WSARecv`/`WSASend`）。Linux 的 **`io_uring` 还没实现**；Linux TUN
+  用 `AsyncFd`，每个包一次 read/write 系统调用；Windows Wintun 是专用阻塞线程
+  （`WaitForMultipleObjectsEx`）+ 有界 `mpsc` 通道，不是 IOCP。
+- **复现**：`python3 scripts/bench_mem.py --nfrp-bin-dir target/release`（Linux VmRSS，
+  可加 `--official-frps ...`）；`python3 scripts/bench_relay.py --nfrp-bin-dir target/release`
+  （回环 TCP goodput，可加 `--official-bin-dir ...`、`--encrypt`、`--no-tcp-mux`、`--rss`）。
+  两者都不是 CI 门禁；引用数字时请连同主机、负载与选项一起写。
 
 ## 发布与部署
 
