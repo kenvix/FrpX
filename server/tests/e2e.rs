@@ -1259,6 +1259,89 @@ async fn http_vhost_routes_by_host_header() {
     );
 }
 
+/// Round 10：http 的 `loadBalancer.group` —— 同组两个成员都应注册成功，并且
+/// 请求按轮询落到两个不同的内网后端；group_key 不对的成员被拒。
+///
+/// 旧实现里 `register_vhost` 从不读 `NewProxy.group`：第二个成员直接报
+/// "域名 … 的路径已被占用"，所有请求永远只到第一个后端。
+#[tokio::test]
+async fn http_vhost_group_load_balances_round_robin() {
+    let backend_a = tagged_http_backend("A").await;
+    let backend_b = tagged_http_backend("B").await;
+
+    let mut cfg = base_cfg();
+    cfg.vhost_http_port = Some(free_port());
+    let vhost_port = cfg.vhost_http_port.unwrap();
+    let port = start_server(cfg).await;
+
+    let (mut conn, run_id) = login(port, TOKEN, "lb").await;
+    let group_proxy = |name: &str, key: &str| NewProxy {
+        proxy_name: name.into(),
+        proxy_type: "http".into(),
+        custom_domains: vec!["group.example.com".into()],
+        group: "webgrp".into(),
+        group_key: key.into(),
+        ..Default::default()
+    };
+    let first = register_proxy(&mut conn, group_proxy("web-a", "k")).await;
+    assert!(
+        first.error.is_empty(),
+        "首个组成员注册应成功：{}",
+        first.error
+    );
+    let bad = register_proxy(&mut conn, group_proxy("web-bad", "wrong")).await;
+    assert!(!bad.error.is_empty(), "group_key 不一致的组成员必须被拒");
+    let second = register_proxy(&mut conn, group_proxy("web-b", "k")).await;
+    assert!(
+        second.error.is_empty(),
+        "同组第二个成员应注册成功（旧实现报路径已被占用）：{}",
+        second.error
+    );
+
+    spawn_provider_multi(
+        conn,
+        port,
+        run_id,
+        std::collections::HashMap::from([
+            ("web-a".to_string(), backend_a),
+            ("web-b".to_string(), backend_b),
+        ]),
+    );
+
+    let mut tags = Vec::new();
+    for _ in 0..6 {
+        let mut s = TcpStream::connect(("127.0.0.1", vhost_port))
+            .await
+            .expect("连接 vhost 端口");
+        let req = format!(
+            "GET /lb HTTP/1.1\r\nHost: group.example.com:{vhost_port}\r\nConnection: close\r\n\r\n"
+        );
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut raw = Vec::new();
+        s.read_to_end(&mut raw).await.unwrap();
+        let text = String::from_utf8_lossy(&raw).to_string();
+        assert!(
+            text.starts_with("HTTP/1.1 200 OK"),
+            "期望 200，实际：{text}"
+        );
+        let body = text.split("\r\n\r\n").nth(1).unwrap_or("");
+        tags.push(body.chars().next().unwrap_or('?').to_string());
+    }
+    assert_eq!(
+        tags.iter().filter(|t| t.as_str() == "A").count(),
+        3,
+        "6 次请求应平均分给后端 A：{tags:?}"
+    );
+    assert_eq!(
+        tags.iter().filter(|t| t.as_str() == "B").count(),
+        3,
+        "6 次请求应平均分给后端 B：{tags:?}"
+    );
+    for pair in tags.windows(2) {
+        assert_ne!(pair[0], pair[1], "连续请求应轮流落到不同后端：{tags:?}");
+    }
+}
+
 // ---------------------------------------------------------------------------
 // tcpmux（HTTP CONNECT 复用）
 // ---------------------------------------------------------------------------
@@ -2032,6 +2115,145 @@ async fn try_work_conn(
         Ok(Ok(None)) => Err("服务端关闭了工作连接（被拒）".into()),
         Ok(Ok(Some(other))) => Err(format!("收到意外消息 {}", other.name())),
         Ok(Err(e)) => Err(e.to_string()),
+    }
+}
+
+/// Round 10：用**裸字节**向主端口发一条 `NewWorkConn`（不经过客户端库），
+/// 解析服务端回的第一条消息，要求是 `StartWorkConn` 并返回其中的 `error`。
+///
+/// `wire` 决定编码：v1 = `'w' + i64-be(len) + JSON`，回包 `'s' + len + JSON`；
+/// v2 = 魔术字 + 8 字节帧头（`FRAME_MESSAGE`）的 type_id + JSON，回包同样
+/// 是 `FRAME_MESSAGE` / `TYPE_START_WORK_CONN`（8）帧。
+async fn raw_work_conn_error(port: u16, wire: WireVersion, run_id: &str) -> Result<String, String> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mut s = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .map_err(|e| e.to_string())?;
+    let body = serde_json::json!({ "run_id": run_id }).to_string();
+    let mut req = Vec::new();
+    match wire {
+        WireVersion::V1 => {
+            req.push(b'w');
+            req.extend_from_slice(&(body.len() as i64).to_be_bytes());
+            req.extend_from_slice(body.as_bytes());
+        }
+        WireVersion::V2 => {
+            req.extend_from_slice(nfrp_common::frp::wire::MAGIC_V2);
+            let mut payload = Vec::new();
+            payload.extend_from_slice(&nfrp_common::frp::msg::TYPE_NEW_WORK_CONN.to_be_bytes());
+            payload.extend_from_slice(body.as_bytes());
+            req.extend_from_slice(&nfrp_common::frp::wire::encode_frame(
+                nfrp_common::frp::wire::FRAME_MESSAGE,
+                &payload,
+            ));
+        }
+    }
+    s.write_all(&req).await.map_err(|e| e.to_string())?;
+    s.flush().await.map_err(|e| e.to_string())?;
+
+    async fn read_exact_timeout(s: &mut TcpStream, buf: &mut [u8]) -> Result<(), String> {
+        tokio::time::timeout(Duration::from_secs(3), s.read_exact(buf))
+            .await
+            .map_err(|_| "等待 StartWorkConn 回包超时".to_string())?
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+    match wire {
+        WireVersion::V1 => {
+            let mut kind = [0u8; 1];
+            read_exact_timeout(&mut s, &mut kind).await?;
+            if kind[0] != b's' {
+                return Err(format!(
+                    "期望 StartWorkConn 类型字节 's'，收到 0x{:02x}",
+                    kind[0]
+                ));
+            }
+            let mut len = [0u8; 8];
+            read_exact_timeout(&mut s, &mut len).await?;
+            let n = i64::from_be_bytes(len);
+            if !(0..=64 * 1024).contains(&n) {
+                return Err(format!("StartWorkConn 长度不合法：{n}"));
+            }
+            let mut buf = vec![0u8; n as usize];
+            read_exact_timeout(&mut s, &mut buf).await?;
+            let v: serde_json::Value = serde_json::from_slice(&buf).map_err(|e| e.to_string())?;
+            Ok(v.get("error")
+                .and_then(|e| e.as_str())
+                .unwrap_or("")
+                .to_string())
+        }
+        WireVersion::V2 => {
+            let mut head = [0u8; 8];
+            read_exact_timeout(&mut s, &mut head).await?;
+            let frame_type = u16::from_be_bytes([head[0], head[1]]);
+            if frame_type != nfrp_common::frp::wire::FRAME_MESSAGE {
+                return Err(format!("期望 FRAME_MESSAGE 帧，收到帧类型 {frame_type}"));
+            }
+            let n = u32::from_be_bytes([head[4], head[5], head[6], head[7]]) as usize;
+            if n > 64 * 1024 {
+                return Err(format!("StartWorkConn 帧过长：{n}"));
+            }
+            let mut payload = vec![0u8; n];
+            read_exact_timeout(&mut s, &mut payload).await?;
+            if payload.len() < 2 {
+                return Err("StartWorkConn 帧负载过短".into());
+            }
+            let type_id = u16::from_be_bytes([payload[0], payload[1]]);
+            if type_id != nfrp_common::frp::msg::TYPE_START_WORK_CONN {
+                return Err(format!("期望 StartWorkConn(8)，收到 type_id {type_id}"));
+            }
+            let v: serde_json::Value =
+                serde_json::from_slice(&payload[2..]).map_err(|e| e.to_string())?;
+            Ok(v.get("error")
+                .and_then(|e| e.as_str())
+                .unwrap_or("")
+                .to_string())
+        }
+    }
+}
+
+/// Round 10：被拒的工作连接必须**先回 `StartWorkConn{error}` 再关** —— 裸
+/// v1 / v2 都测。旧实现只发 0 字节然后 EOF，官方 frpc 只能打一句笼统的
+/// "握手前断开"，分不清 run_id / 凭证 / 插件哪一步拒的。
+#[tokio::test]
+async fn rejected_work_conn_gets_start_work_conn_error_v1_and_v2() {
+    let mut cfg = base_cfg();
+    cfg.token = TOKEN.to_string();
+    let (port, _registry) = start_server_with_registry(cfg).await;
+
+    for wire in [WireVersion::V1, WireVersion::V2] {
+        let err = raw_work_conn_error(port, wire, "no-such-run-r10")
+            .await
+            .unwrap_or_else(|e| panic!("{wire:?}: 没读到 StartWorkConn 错误帧：{e}"));
+        assert!(
+            !err.is_empty(),
+            "{wire:?}: StartWorkConn.error 不能为空（旧实现是裸 EOF）"
+        );
+        assert!(
+            err.contains("no-such-run-r10"),
+            "{wire:?}: detailedErrorsToClient 默认 true，应回完整原因：{err:?}"
+        );
+    }
+}
+
+/// Round 10：`detailedErrorsToClient = false` 时，错误帧只回官方摘要
+/// `invalid NewWorkConn`，不把内部 run_id 等细节回给对端。
+#[tokio::test]
+async fn rejected_work_conn_error_is_redacted_when_detailed_errors_disabled() {
+    let mut cfg = base_cfg();
+    cfg.token = TOKEN.to_string();
+    cfg.detailed_errors_to_client = false;
+    let (port, _registry) = start_server_with_registry(cfg).await;
+
+    for wire in [WireVersion::V1, WireVersion::V2] {
+        let err = raw_work_conn_error(port, wire, "secret-run-id")
+            .await
+            .unwrap_or_else(|e| panic!("{wire:?}: 没读到 StartWorkConn 错误帧：{e}"));
+        assert_eq!(
+            err, "invalid NewWorkConn",
+            "{wire:?}: detailedErrorsToClient=false 时只应回官方摘要"
+        );
     }
 }
 

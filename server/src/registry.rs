@@ -352,6 +352,18 @@ impl Registry {
         // `clients_active` 都已经减过）。同 run_id 替换时名额已先被
         // `Registry::insert` 移到新 ClientState，这里的 take 返回 None。
         c.take_limit_guard();
+        // NLink 续传令牌：会话**最终回收**（续传到期 / 被拒绝 / 被踢 / 被替换 /
+        // 普通断开）时立刻丢弃本会话那一代令牌，而不是等 1h TTL 到点。
+        //
+        // 只按代次删：同一 `ConnectionId` 可能已经因为新的登录 / 刷新签发了
+        // 更新一代的令牌，旧会话的清理不能把它一并删掉（见
+        // `PendingTokens::forget_generation`）。从未签过令牌的会话代次为 0，
+        // 不会误删任何条目。
+        if let (Some(generation), Some(st)) = (c.resume_token_generation(), c.nlink()) {
+            self.nlink()
+                .resume_tokens
+                .forget_generation(st.session, generation);
+        }
         // 这个客户端被回收时还挂着几个代理，`proxies_active` 就得减几个。
         //
         // 客户端**主动**关代理走的是 `CloseProxy`，那条路径自己已经减过了；
@@ -465,6 +477,20 @@ impl Registry {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .len()
+    }
+
+    /// 5 秒周期清理：过期暂停会话 + 过期续传令牌 + 过期续传元数据。
+    ///
+    /// 会话到期会走 [`Self::reclaim_suspended`] ⇒ `cleanup_client` 忘掉它那一代
+    /// 续传令牌；这里再 `sweep` 一遍令牌表 / 元数据表，清掉那些没走到
+    /// cleanup 的过期条目（例如登录后立刻断开、令牌还挂在表里的 churn 场景）。
+    /// 返回 `(回收的暂停会话数, 清掉的过期令牌数, 清掉的过期续传元数据数)`。
+    pub fn sweep_expired(&self) -> (usize, usize, usize) {
+        let sessions = self.sweep_suspended();
+        let rt = self.nlink();
+        let tokens = rt.resume_tokens.sweep();
+        let resume_meta = rt.resume.sweep();
+        (sessions, tokens, resume_meta)
     }
 
     /// 全新登录（不是 NLink 续传）时，回收属于同一客户端身份的暂停会话。
@@ -2623,6 +2649,8 @@ mod tests {
                 req_headers: Default::default(),
                 resp_headers: Default::default(),
                 kind: VhostKind::Http,
+                group: String::new(),
+                group_key: String::new(),
             }))
             .expect("注册域名");
         assert!(table
@@ -2709,6 +2737,8 @@ mod tests {
                 req_headers: Default::default(),
                 resp_headers: Default::default(),
                 kind: VhostKind::Http,
+                group: String::new(),
+                group_key: String::new(),
             }))
             .expect("注册新域名");
 
@@ -2745,6 +2775,8 @@ mod tests {
                 req_headers: Default::default(),
                 resp_headers: Default::default(),
                 kind: VhostKind::Http,
+                group: String::new(),
+                group_key: String::new(),
             }))
             .expect("注册旧域名");
         assert_eq!(
@@ -3079,6 +3111,8 @@ mod tests {
                 req_headers: Default::default(),
                 resp_headers: Default::default(),
                 kind: VhostKind::Http,
+                group: String::new(),
+                group_key: String::new(),
             }))
             .expect("注册旧 vhost 路由");
         r.metrics().proxies_active.inc();
@@ -3382,5 +3416,167 @@ mod tests {
         assert!(c.is_stopped());
         assert!(!b.is_stopped());
         assert_eq!(r.suspended_count(), 1);
+    }
+
+    /// 造一个开了 NLink resume 能力的 Registry（续传令牌表可用）。
+    fn resume_registry() -> (Registry, Arc<crate::nlink::NLinkRuntime>) {
+        use nfrp_common::nlink::ServerNLinkConfig;
+        let cfg = nfrp_common::config::ServerConfig {
+            nlink: ServerNLinkConfig {
+                enable: true,
+                features: vec!["resume".into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let r = Registry::unlimited();
+        r.set_nlink(Arc::new(crate::nlink::NLinkRuntime::from_config(&cfg, "s")));
+        let rt = r.nlink();
+        assert!(rt.enabled(), "resume 能力应已开启");
+        (r, rt)
+    }
+
+    fn nlink_state_for(session: ConnectionId) -> nfrp_common::frp::conn::NLinkState {
+        use nfrp_common::nlink::{Caps, CAP_RESUME};
+        nfrp_common::frp::conn::NLinkState::new(
+            Caps(CAP_RESUME),
+            session,
+            nfrp_common::nlink::session::TraceId::random(),
+        )
+    }
+
+    /// Round 10：会话**最终回收**（续传到期 / 被踢 / 被替换）时必须立刻忘掉
+    /// 它那一代续传令牌；5s 清理器还要 sweep 过期令牌表。
+    ///
+    /// 旧实现里 `PendingTokens` 没有任何生产调用者：每个登录（churn 时
+    /// 每次断线重连）都留一条 1h TTL 的条目，会话关掉后也不清；登录停止后
+    /// 过期条目还会滞留到下一次令牌操作。
+    #[test]
+    fn final_reclaim_forgets_resume_token_and_sweep_expired_clears_churn() {
+        let (r, rt) = resume_registry();
+
+        for i in 0..8u32 {
+            let sid = ConnectionId::random();
+            let run_id = format!("churn-run-{i}");
+            let client_id = format!("churn-cid-{i}");
+            let c = client_with_identity("alice", &client_id, &run_id);
+            c.set_nlink(nlink_state_for(sid));
+            let (_tok, generation) = crate::nlink::issue_resume_token(
+                &rt,
+                sid,
+                "alice",
+                &client_id,
+                rt.resume_token_ttl_secs(),
+            )
+            .expect("resume 能力开启时应签发续传令牌");
+            c.set_resume_token_generation(generation);
+            let slot = r.insert(c.clone()).expect("insert");
+            c.set_limit_guard(Some(slot));
+            assert!(Arc::ptr_eq(&r.detach(&run_id).unwrap(), &c));
+            c.set_suspended(true);
+            let entry = SuspendedSession {
+                client: c.clone(),
+                slot: c.take_limit_guard(),
+                run_id,
+                user: "alice".into(),
+                client_id,
+                expires_at: Instant::now() + Duration::from_millis(25),
+            };
+            assert!(r.suspend(sid, entry), "暂停会话应能登记");
+        }
+        assert_eq!(rt.resume_tokens.len(), 8, "8 次登录应各留 1 条待用令牌");
+        assert_eq!(r.suspended_count(), 8);
+
+        std::thread::sleep(Duration::from_millis(60));
+        let (sessions, tokens, _) = r.sweep_expired();
+        assert_eq!(sessions, 8, "过期暂停会话应被 5s 清理器回收");
+        assert_eq!(r.suspended_count(), 0);
+        assert_eq!(
+            rt.resume_tokens.len(),
+            0,
+            "最终回收（cleanup_client → forget_generation）必须立即忘掉各自令牌"
+        );
+        assert_eq!(
+            tokens, 0,
+            "这些令牌应由 forget_generation 清掉，而不是留给 sweep 兜底"
+        );
+
+        // 没走到 cleanup 的过期令牌由 5s sweeper 的 sweep 兜底；未过期的保留。
+        let orphan = ConnectionId::random();
+        let orphan_tok = rt.resume_key.issue(
+            orphan,
+            "alice",
+            "cid-orphan",
+            Duration::from_secs(60),
+            std::time::SystemTime::now(),
+        );
+        assert!(rt
+            .resume_tokens
+            .issue(orphan, orphan_tok, Duration::from_millis(20)));
+        let live = ConnectionId::random();
+        let live_tok = rt.resume_key.issue(
+            live,
+            "alice",
+            "cid-live",
+            Duration::from_secs(60),
+            std::time::SystemTime::now(),
+        );
+        assert!(rt
+            .resume_tokens
+            .issue(live, live_tok, Duration::from_secs(3600)));
+        std::thread::sleep(Duration::from_millis(40));
+        let (sessions, tokens, _) = r.sweep_expired();
+        assert_eq!(sessions, 0);
+        assert_eq!(tokens, 1, "5s 清理器必须 sweep 过期令牌表");
+        assert_eq!(rt.resume_tokens.len(), 1, "未过期令牌不能被误清");
+    }
+
+    /// Round 10：清理旧会话时只删**自己那一代**令牌。同一 `ConnectionId`
+    /// 已重新签发新令牌时，旧会话的 cleanup 不能把新令牌一并删掉。
+    #[test]
+    fn cleanup_only_forgets_its_own_token_generation() {
+        let (r, rt) = resume_registry();
+        let sid = ConnectionId::random();
+        let old = client_with_identity("alice", "cid-gen", "run-old-gen");
+        old.set_nlink(nlink_state_for(sid));
+        let (_t0, g0) = crate::nlink::issue_resume_token(
+            &rt,
+            sid,
+            "alice",
+            "cid-gen",
+            rt.resume_token_ttl_secs(),
+        )
+        .expect("首次签发");
+        old.set_resume_token_generation(g0);
+        let slot = r.insert(old.clone()).expect("insert");
+        old.set_limit_guard(Some(slot));
+
+        // 同一 session 重新签发（新登录 / 滚动刷新）——当前条目是更新一代。
+        let (t1, g1) = crate::nlink::issue_resume_token(
+            &rt,
+            sid,
+            "alice",
+            "cid-gen",
+            rt.resume_token_ttl_secs(),
+        )
+        .expect("再次签发");
+        assert!(g1 > g0, "代次必须递增");
+
+        r.remove("run-old-gen");
+        assert_eq!(
+            rt.resume_tokens.len(),
+            1,
+            "旧会话 cleanup（按 g0 forget）不能删掉同 session 的新一代令牌"
+        );
+        rt.resume_tokens
+            .consume(
+                sid,
+                &t1,
+                "alice",
+                "cid-gen",
+                &rt.resume_key,
+                std::time::SystemTime::now(),
+            )
+            .expect("新令牌必须仍然可用");
     }
 }

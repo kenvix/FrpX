@@ -2,7 +2,10 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::Mutex;
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Mutex,
+};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Result};
@@ -462,8 +465,15 @@ impl ResumeRegistry {
 /// 一条已签发、尚未被使用的续传令牌。
 #[derive(Debug, Clone)]
 struct IssuedToken {
-    /// 令牌原文（含签名）。用整串做键，消费时直接比对。
+    /// 当前（最近签发）的令牌原文（含签名）。
     token: String,
+    /// 上一次签发、仍在宽限期内的令牌。
+    ///
+    /// 滚动刷新时，新令牌是先登记再通过 `ResumeResp` 下发的；对端可能
+    /// 还没读到（或帧在断线时丢了）就拿着旧令牌回来续传。只认最新一张
+    /// 会把这种"刷新丢失"误判成令牌不一致 ⇒ 续传失败、暂停会话被回收。
+    /// 因此旧令牌保留到它自己的签名过期为止；任一令牌成功消费后整条移除。
+    previous: Option<String>,
     /// 这条令牌属于哪个会话。
     ///
     /// 留着是为了将来排查"令牌串会话"——校验时只用 `token`，但这个字段
@@ -471,6 +481,9 @@ struct IssuedToken {
     #[allow(dead_code)]
     session: ConnectionId,
     expires_at: Instant,
+    /// 签发代次：每次 `issue` 递增。清理旧会话时用它避免误删同 session
+    /// 重新签发的新令牌（见 [`PendingTokens::forget_generation`]）。
+    generation: u64,
 }
 
 /// 服务端持有的"已签发待消费"令牌集合。
@@ -482,11 +495,12 @@ struct IssuedToken {
 ///
 /// # 容量保护
 ///
-/// 每个会话只保留**最近一次**签发的令牌（同一 session 重复签发时旧的作废），
+/// 每个会话保留最近一次签发的新令牌 + 上一张仍有效的旧令牌（滚动刷新的宽限），
 /// 所以表大小天然被并发会话数限制，不需要额外的 LRU。过期条目在每次操作时清理。
 #[derive(Debug, Default)]
 pub struct PendingTokens {
     inner: Mutex<HashMap<ConnectionId, IssuedToken>>,
+    next_generation: AtomicU64,
 }
 
 impl PendingTokens {
@@ -496,21 +510,51 @@ impl PendingTokens {
 
     /// 登记一个新签发的令牌，返回是否登记成功。
     ///
-    /// 同一会话重新签发时**覆盖**旧令牌：客户端重连成功后会拿到新令牌，
-    /// 旧的自然失效，不需要同时保留两个有效凭证。
+    /// 同一会话重新签发时，旧令牌**降级为上一条宽限令牌**而不是立刻作废：
+    /// 刷新帧可能还在路上 / 已丢失，客户端手里仍是旧令牌。旧令牌保留直到
+    /// 它自己的签名过期，不作为新的"当前令牌"。任一令牌被成功消费后，
+    /// 整条（当前 + 上一条）一起移除，防重放语义不变。
     pub fn issue(&self, session: ConnectionId, token: String, ttl: Duration) -> bool {
+        self.issue_with_generation(session, token, ttl);
+        true
+    }
+
+    /// 同 [`Self::issue`]，但返回本次签发的代次（>0）。
+    ///
+    /// 调用方把代次记在会话上，最终回收时用
+    /// [`Self::forget_generation`] 只删自己那一代，避免把同一 session id
+    /// 刚重新签发的新令牌误删。
+    pub fn issue_with_generation(
+        &self,
+        session: ConnectionId,
+        token: String,
+        ttl: Duration,
+    ) -> u64 {
         let now = Instant::now();
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         g.retain(|_, v| v.expires_at > now);
+        let previous = g.remove(&session).map(|old| old.token);
+        let generation = self.next_generation.fetch_add(1, Ordering::Relaxed) + 1;
         g.insert(
             session,
             IssuedToken {
                 token,
+                previous,
                 session,
                 expires_at: saturating_deadline(now, ttl),
+                generation,
             },
         );
-        true
+        generation
+    }
+
+    /// 当前登记条目的签发代次；不存在 / 已过期时为 `None`。
+    pub fn generation(&self, session: ConnectionId) -> Option<u64> {
+        let now = Instant::now();
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.get(&session)
+            .filter(|v| v.expires_at > now)
+            .map(|v| v.generation)
     }
 
     /// 消费一个令牌：**校验 + 删除在同一个临界区内完成**。
@@ -538,8 +582,12 @@ impl PendingTokens {
         }
         // 先验签名，再比对原文，最后才删除 —— 任何一步失败都不消费，
         // 否则一个畸形令牌就能把合法客户端的凭证"用掉"。
+        //
+        // 当前令牌与上一条宽限令牌都接受：滚动刷新时客户端可能还没收到
+        // 新令牌。`key.verify` 会按令牌自带的 exp 卡过期，所以旧令牌不会
+        // 活得比它原本的签名有效期更久。
         key.verify(token, session, user, client_id, now)?;
-        if entry.token != token {
+        if entry.token != token && entry.previous.as_deref() != Some(token) {
             bail!("续传令牌与本次签发的不一致");
         }
         g.remove(&session);
@@ -570,6 +618,20 @@ impl PendingTokens {
     pub fn forget(&self, session: ConnectionId) {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         g.remove(&session);
+    }
+
+    /// 仅当当前登记条目仍属于 `generation` 时丢弃它，返回是否删除。
+    ///
+    /// 用于会话最终回收：同一 `session` 可能已经因为一次新的登录 / 刷新
+    /// 签发了更新一代的令牌，旧会话回收时不能把新令牌一并删掉。
+    pub fn forget_generation(&self, session: ConnectionId, generation: u64) -> bool {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if g.get(&session).is_some_and(|e| e.generation == generation) {
+            g.remove(&session);
+            true
+        } else {
+            false
+        }
     }
 }
 
@@ -921,8 +983,40 @@ mod tests {
             .expect("畸形令牌不该把合法凭证用掉");
     }
 
+    /// Round 10：滚动刷新后旧令牌进入宽限期而不是立刻作废。
+    ///
+    /// 新令牌是先登记再通过 `ResumeResp` 下发的；对端可能没读到（帧丢了 /
+    /// 连接断了），手里只有旧令牌。把旧令牌立刻覆盖会让这种"刷新丢失"
+    /// 退化成全新登录，暂停会话的监听器 / 端口全被回收。
     #[test]
-    fn 重新签发会覆盖旧令牌() {
+    fn 重新签发后旧令牌在宽限期仍可用() {
+        let key = ResumeKey::derive("secret");
+        let sid = ConnectionId::random();
+        let table = PendingTokens::new();
+        let old = key.issue(sid, "alice", "cid-1", Duration::from_secs(60), now());
+        let first_gen = table.issue_with_generation(sid, old.clone(), Duration::from_secs(60));
+        let new = key.issue(sid, "alice", "cid-1", Duration::from_secs(60), now());
+        let second_gen = table.issue_with_generation(sid, new.clone(), Duration::from_secs(60));
+        assert!(second_gen > first_gen, "每次签发代次必须递增");
+        assert_eq!(table.generation(sid), Some(second_gen));
+
+        // 客户端还攥着旧令牌 ⇒ 仍能续传成功。
+        table
+            .consume(sid, &old, "alice", "cid-1", &key, now())
+            .expect("刷新丢失后旧令牌必须在宽限期内仍可用");
+        // 任一令牌成功消费后整条移除：新令牌也不能重放。
+        assert!(
+            table
+                .consume(sid, &new, "alice", "cid-1", &key, now())
+                .is_err(),
+            "旧令牌消费成功后新令牌也必须失效"
+        );
+        assert_eq!(table.len(), 0, "已消费的会话不能留下条目");
+    }
+
+    /// 反向：客户端收到了新令牌并成功续传后，旧令牌也不能被重放。
+    #[test]
+    fn 新令牌消费后旧令牌也失效() {
         let key = ResumeKey::derive("secret");
         let sid = ConnectionId::random();
         let table = PendingTokens::new();
@@ -930,15 +1024,82 @@ mod tests {
         table.issue(sid, old.clone(), Duration::from_secs(60));
         let new = key.issue(sid, "alice", "cid-1", Duration::from_secs(60), now());
         table.issue(sid, new.clone(), Duration::from_secs(60));
-
-        // 旧令牌已作废
+        table
+            .consume(sid, &new, "alice", "cid-1", &key, now())
+            .expect("新令牌可用");
         assert!(table
             .consume(sid, &old, "alice", "cid-1", &key, now())
             .is_err());
-        // 新令牌可用
+    }
+
+    /// 宽限不等于永久：旧令牌自己的签名过期后必须被 `key.verify` 拒掉。
+    #[test]
+    fn 旧令牌宽限仍受自身签名过期约束() {
+        let key = ResumeKey::derive("secret");
+        let sid = ConnectionId::random();
+        let table = PendingTokens::new();
+        let old = key.issue(sid, "alice", "cid-1", Duration::from_secs(10), now());
+        table.issue(sid, old.clone(), Duration::from_secs(60));
+        let new = key.issue(sid, "alice", "cid-1", Duration::from_secs(60), now());
+        table.issue(sid, new.clone(), Duration::from_secs(60));
+        // 10s 过期 + 30s 允许的时钟回拨宽限之后，旧令牌才真正过期；
+        // 表项还在（新令牌的 TTL 是 60s）。
+        let later = now() + Duration::from_secs(41);
+        assert!(table
+            .consume(sid, &old, "alice", "cid-1", &key, later)
+            .is_err());
+        // 新令牌仍应可用（上面的失败不能消费表项）。
+        table
+            .consume(sid, &new, "alice", "cid-1", &key, later)
+            .expect("旧令牌过期不应连累新令牌");
+    }
+
+    /// 最终回收只删自己那一代：同 session 已经重新签发的新令牌不能被旧会话删掉。
+    #[test]
+    fn 只有当前一代可以丢弃令牌() {
+        let key = ResumeKey::derive("secret");
+        let sid = ConnectionId::random();
+        let table = PendingTokens::new();
+        let old = key.issue(sid, "alice", "cid-1", Duration::from_secs(60), now());
+        let old_gen = table.issue_with_generation(sid, old.clone(), Duration::from_secs(60));
+        let new = key.issue(sid, "alice", "cid-1", Duration::from_secs(60), now());
+        let new_gen = table.issue_with_generation(sid, new.clone(), Duration::from_secs(60));
+        assert!(new_gen > old_gen, "每次签发代次必须递增");
+
+        assert!(
+            !table.forget_generation(sid, old_gen),
+            "旧会话回收不能删掉同 session 新签发的令牌"
+        );
         table
             .consume(sid, &new, "alice", "cid-1", &key, now())
-            .expect("新令牌应当可用");
+            .expect("新令牌必须还在");
+        assert!(table.is_empty());
+
+        // 当前代可以删。
+        let sid2 = ConnectionId::random();
+        let tok = key.issue(sid2, "alice", "cid-1", Duration::from_secs(60), now());
+        let gen = table.issue_with_generation(sid2, tok, Duration::from_secs(60));
+        assert!(table.forget_generation(sid2, gen));
+        assert!(table.is_empty());
+    }
+
+    /// 5s 清理器调用的 `sweep`：过期条目清掉，未过期的保留。
+    #[test]
+    fn sweep_只清理过期令牌() {
+        let key = ResumeKey::derive("secret");
+        let table = PendingTokens::new();
+        let short = ConnectionId::random();
+        let long = ConnectionId::random();
+        let t1 = key.issue(short, "alice", "cid-1", Duration::from_secs(60), now());
+        table.issue(short, t1, Duration::from_millis(20));
+        let t2 = key.issue(long, "alice", "cid-1", Duration::from_secs(60), now());
+        table.issue(long, t2, Duration::from_secs(60));
+
+        std::thread::sleep(Duration::from_millis(40));
+        assert_eq!(table.sweep(), 1, "只该清掉过期的那一条");
+        assert_eq!(table.len(), 1);
+        assert!(table.generation(long).is_some());
+        assert!(table.generation(short).is_none());
     }
 
     #[test]

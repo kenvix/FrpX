@@ -630,7 +630,7 @@ pub(super) async fn handle_frp_stream(
             Ok(ServerAccept::Work { conn, msg }) => {
                 // 工作流握手带 run_id + token，验过同样说明客户端是熟客 ⇒
                 // 会话也标已认证（同 Control 臂）。
-                let result = handle_work(conn, msg, &sec, registry, peer).await;
+                let result = handle_work(conn, msg, &sec, registry, peer, &cfg).await;
                 if result.is_ok() {
                     if let Some(g) = &session_gate {
                         g.mark_authed();

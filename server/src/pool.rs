@@ -406,6 +406,11 @@ pub struct ClientState {
     nlink: Mutex<Option<nfrp_common::frp::conn::NLinkState>>,
     /// 批量工作连接条数（0 = 不走批量）。由登录后的协商结果写入。
     nlink_batch: std::sync::atomic::AtomicUsize,
+    /// 本会话最近一次签发的 NLink 续传令牌代次（`0` = 还没签过）。
+    ///
+    /// 会话最终回收时只删这一代：同一 `ConnectionId` 可能已经因为一次新的
+    /// 登录 / 刷新签发了更新一代的令牌，旧会话的清理不能把它一并删掉。
+    resume_token_generation: AtomicU64,
     /// 上次批量请求的时间（Unix 毫秒），用于去抖。
     last_batch_ms: AtomicU64,
     /// 控制连接已断开、正在等续传（`resume_ttl` 窗口内）。
@@ -493,6 +498,7 @@ impl ClientState {
             peer_ip: Mutex::new(peer_ip),
             nlink: Mutex::new(None),
             nlink_batch: std::sync::atomic::AtomicUsize::new(0),
+            resume_token_generation: AtomicU64::new(0),
             last_batch_ms: AtomicU64::new(0),
             suspended: AtomicBool::new(false),
             resumed_session: AtomicBool::new(false),
@@ -580,13 +586,33 @@ impl ClientState {
         // 当成"池已满"直接拒绝）。
         drop(self.drain_idle_work());
 
-        // 保留 `users` 队列不动；还有人在等就把请求发给新的控制连接。
-        if self.backlog() > 0 && !self.is_stopped() {
-            self.request_work_conn();
-        }
+        // 保留 `users` 队列不动；按积压量给新的控制连接补发请求。
+        self.request_work_conns_for_backlog();
         // 唤醒 `acquire_work_conn` 的等待者（vhost / UDP 路径）：旧请求发给了
         // 已断开的控制连接；让它们在新连接上重新发一次 RequestWork。
         self.work_notify.notify_waiters();
+    }
+
+    /// 续传 / 重绑后，为 `users` 队列里的每个用户补发工作连接请求。
+    ///
+    /// 旧控制连接上每个排队用户各发过一条 `ReqWorkConn`，都在断线时丢了。
+    /// 只补发一条只能配对第一个用户，其余会一直等到 `userConnTimeout` 被
+    /// 回收（Round 10 finding）。协商了 `batch-work-conn` 时发一条即可：
+    /// 控制循环会按 `backlog()` 折算成一条 `BatchReq`（上限 `batch_work_conn`）；
+    /// 否则逐条补发，与 `admit_user` 的逐用户请求语义一致。
+    fn request_work_conns_for_backlog(&self) {
+        if self.is_stopped() || self.is_suspended() {
+            return;
+        }
+        let backlog = self.backlog();
+        if backlog == 0 {
+            return;
+        }
+        let batch = self.nlink_batch.load(std::sync::atomic::Ordering::Relaxed);
+        let requests = if batch >= 2 { 1 } else { backlog };
+        for _ in 0..requests {
+            self.request_work_conn();
+        }
     }
 
     /// 控制连接断开、进入续传等待窗口。
@@ -690,6 +716,24 @@ impl ClientState {
         self.nlink()
             .map(|st| st.caps.contains(bit))
             .unwrap_or(false)
+    }
+
+    /// 记录本会话最近一次签发的续传令牌代次（`issue_resume_token` 的返回值）。
+    ///
+    /// 会话最终回收时 [`Registry::cleanup_client`] 用
+    /// `PendingTokens::forget_generation` 只删这一代，避免误删同 session
+    /// 重新签发的新令牌。
+    pub fn set_resume_token_generation(&self, generation: u64) {
+        self.resume_token_generation
+            .store(generation, Ordering::Relaxed);
+    }
+
+    /// 本会话最近一次签发的续传令牌代次；`None` = 还没签过。
+    pub fn resume_token_generation(&self) -> Option<u64> {
+        match self.resume_token_generation.load(Ordering::Relaxed) {
+            0 => None,
+            generation => Some(generation),
+        }
     }
 
     /// 按角色写入"面板能不能管理这个客户端"。握手期解析出角色后立刻调用。
@@ -970,12 +1014,17 @@ impl ClientState {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
+        // **先判定、成功才记时刻**：原先无论是否真的发出批量请求都 `swap`
+        // 刷新时间戳，于是持续到达的 ReqWorkConn 每 <250ms 就把窗口推后，
+        // 批量永远不触发（Round 10 residual）。被拒的调用不该占用批量窗口。
         let last = self
             .last_batch_ms
-            .swap(now, std::sync::atomic::Ordering::Relaxed);
+            .load(std::sync::atomic::Ordering::Relaxed);
         if now.saturating_sub(last) < 250 {
             return None;
         }
+        self.last_batch_ms
+            .store(now, std::sync::atomic::Ordering::Relaxed);
         Some((cap as u32).min(backlog as u32).clamp(2, 256))
     }
 
@@ -1135,6 +1184,14 @@ impl ClientState {
             // 工作连接正是这么快，真实 e2e 每次都命中这个窗口。
             // `notify_one` 会把许可存下来，之后 `notified()` 立即返回。
             self.work_notify.notify_one();
+        } else if self.backlog() > 0 && !self.is_stopped() {
+            // 配对掉一个排队用户后队列里还有人：立刻再要一条工作连接。
+            //
+            // 这是续传后的**兜底**：`rebind_control` 虽然按积压量补发了请求，
+            // 但旧请求可能在 batch 窗口 / 传输中被吞掉；只在 `rebind` 那一次
+            // 请求的话，剩下的用户会等到 `userConnTimeout` 被丢弃（Round 10）。
+            // 多要的空闲工作连接会进空闲池（受 `maxPoolCount` 上限约束）。
+            self.request_work_conn();
         }
         paired
     }
@@ -1567,6 +1624,92 @@ mod tests {
         assert_eq!(paired.user.proxy, "waiting");
         assert_eq!(c.backlog(), 0);
         assert_eq!(c.idle_work_conns(), 0);
+    }
+
+    /// Round 10：续传时有 2 个排队用户，必须补发 2 条 `RequestWork`
+    /// （旧实现只补 1 条，第二个用户会一直等到 `userConnTimeout` 被丢弃）。
+    #[test]
+    fn resume_with_two_queued_users_requests_two_work_conns() {
+        let c = dummy_client("resume-two-users");
+        let t = now();
+        assert!(matches!(c.submit_user(user("u1", t)), Submit::Queued));
+        assert!(matches!(c.submit_user(user("u2", t)), Submit::Queued));
+        assert_eq!(c.backlog(), 2);
+
+        let (tx, mut rx) = mpsc::unbounded_channel::<CtrlCmd>();
+        c.rebind_control("run-resumed", tx, "127.0.0.1".parse().unwrap());
+        assert_eq!(c.backlog(), 2, "两个排队用户都必须保留");
+        let mut requests = 0;
+        while let Ok(CtrlCmd::RequestWork) = rx.try_recv() {
+            requests += 1;
+        }
+        assert_eq!(requests, 2, "续传后必须为每个排队用户各补一条请求");
+
+        // 第一条工作连接配对掉 u1；队列里还有 u2 ⇒ 立刻再补一条请求。
+        let paired = c.submit_work(work(now())).expect("应有排队用户可配对");
+        assert_eq!(paired.user.proxy, "u1");
+        assert_eq!(c.backlog(), 1);
+        assert!(
+            matches!(rx.try_recv(), Ok(CtrlCmd::RequestWork)),
+            "配对后仍有积压时必须再要一条工作连接"
+        );
+
+        // 第二条（来自首次补发的第二条请求）配对 u2；队列清空后不再多要。
+        let paired = c.submit_work(work(now())).expect("应有排队用户可配对");
+        assert_eq!(paired.user.proxy, "u2");
+        assert_eq!(c.backlog(), 0);
+        assert!(rx.try_recv().is_err(), "队列清空后不应再发额外请求");
+        assert_eq!(c.idle_work_conns(), 0);
+    }
+
+    /// 协商了 `batch-work-conn` 时，续传只补一条 `RequestWork`，由控制循环
+    /// 折算成一条覆盖整个 backlog 的 `BatchReq`（不能按用户数补发 N 条单请求）。
+    #[test]
+    fn resume_with_batch_enabled_sends_single_request() {
+        let c = dummy_client("resume-batch");
+        c.set_nlink_batch(4);
+        let t = now();
+        for name in ["u1", "u2", "u3"] {
+            assert!(matches!(c.submit_user(user(name, t)), Submit::Queued));
+        }
+        let (tx, mut rx) = mpsc::unbounded_channel::<CtrlCmd>();
+        c.rebind_control("run-resumed", tx, "127.0.0.1".parse().unwrap());
+        assert!(matches!(rx.try_recv(), Ok(CtrlCmd::RequestWork)));
+        assert!(rx.try_recv().is_err(), "批量能力开启时只应补一条请求");
+        assert_eq!(c.backlog(), 3);
+    }
+
+    /// Round 10 residual：`take_batch_request` 只在**真的发出**批量请求时才
+    /// 刷新 250ms 窗口。旧实现每次被拒也 `swap` 时间戳，持续到达的
+    /// ReqWorkConn 会把窗口一直推后，批量永不触发。
+    #[test]
+    fn batch_request_window_only_starts_when_batch_is_taken() {
+        let c = dummy_client("batch-window");
+        c.set_nlink_batch(8);
+        let t = now();
+        for name in ["a", "b", "c"] {
+            assert!(matches!(c.submit_user(user(name, t)), Submit::Queued));
+        }
+        assert_eq!(
+            c.take_batch_request(),
+            Some(3),
+            "首次应批量请求 min(cap, backlog)"
+        );
+
+        // 每 100ms 试一次：旧实现每次都刷新时间戳 ⇒ 永远被 250ms 窗口挡住。
+        let mut second = None;
+        for _ in 0..5 {
+            std::thread::sleep(Duration::from_millis(100));
+            second = c.take_batch_request();
+            if second.is_some() {
+                break;
+            }
+        }
+        assert_eq!(
+            second,
+            Some(3),
+            "被拒的 take_batch_request 不能刷新批量窗口（否则批量永不触发）"
+        );
     }
 
     /// 控制连接一断（`set_suspended(true)`）旧空闲工作连接就不可信了：

@@ -12,14 +12,18 @@
 //! 不变量：`conns_total` 只在准入成功时 +1；`conns_active` 只由 `bridge`
 //! 的 `ConnGuard` 在配对成功那一刻 +1；`visitor_rejected` 每条拒绝 +1。
 
-use std::{net::SocketAddr, sync::Arc, time::Instant};
+use std::{
+    net::SocketAddr,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use anyhow::{anyhow, Context, Result};
 use nfrp_common::{
     config::ServerConfig,
     frp::{
         conn::FrpConn,
-        msg::{FrpMessage, Login, NewVisitorConn, NewVisitorConnResp, NewWorkConn},
+        msg::{FrpMessage, Login, NewVisitorConn, NewVisitorConnResp, NewWorkConn, StartWorkConn},
         stream::PrefixedStream,
     },
 };
@@ -73,7 +77,64 @@ pub fn admit_user(user: PendingUser, client: &Arc<ClientState>, registry: &Arc<R
 // ---------------------------------------------------------------------------
 
 pub(super) async fn handle_work(
-    mut conn: FrpConn,
+    conn: FrpConn,
+    msg: NewWorkConn,
+    sec: &crate::guard::SecurityContext,
+    registry: Arc<Registry>,
+    peer: SocketAddr,
+    cfg: &ServerConfig,
+) -> Result<()> {
+    // 拒绝一条工作连接时，除了记日志 / 审计，还要**给对端回一条
+    // `StartWorkConn{error}` 再关**（官方 `server/service.go:611-626` 同款）：
+    // 只 drop 的话对端只看到裸 EOF，无法区分"凭证错了 / run_id 过期了 /
+    // 插件拒了"，官方 frpc 只能打一句笼统的"握手前断开"。
+    //
+    // 正文按 `detailedErrorsToClient` 脱敏：默认 true 回完整原因；
+    // false 时只回官方那句摘要 `invalid NewWorkConn`，细节留在服务端日志。
+    let mut slot = Some(conn);
+    match handle_work_inner(&mut slot, msg, sec, registry, peer).await {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            if let Some(mut conn) = slot {
+                send_start_work_conn_error(&mut conn, cfg.detailed_errors_to_client, &e).await;
+            }
+            Err(e)
+        }
+    }
+}
+
+/// `StartWorkConn.error` 的脱敏摘要（对齐官方
+/// `util.GenerateResponseErrorString("invalid NewWorkConn", err, detailed)`）。
+const WORK_CONN_ERROR_SUMMARY: &str = "invalid NewWorkConn";
+/// 回送错误帧的写超时：对端不读时不能把任务永久挂住。
+const START_WORK_CONN_ERROR_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// 在关闭前把 `StartWorkConn{error}` 回给对端；失败只记 debug，不覆盖原错误。
+async fn send_start_work_conn_error(conn: &mut FrpConn, detailed: bool, err: &anyhow::Error) {
+    let detail = format!("{err:#}");
+    let shown = if detailed {
+        detail
+    } else {
+        WORK_CONN_ERROR_SUMMARY.to_string()
+    };
+    let frame = FrpMessage::StartWorkConn(StartWorkConn {
+        error: shown,
+        ..Default::default()
+    });
+    match tokio::time::timeout(START_WORK_CONN_ERROR_TIMEOUT, conn.send_msg(&frame)).await {
+        Ok(Ok(())) => {
+            // 必须优雅关闭：直接 drop 可能变成 RST，对端读不到刚写的 error。
+            let _ = tokio::time::timeout(START_WORK_CONN_ERROR_TIMEOUT, conn.shutdown()).await;
+        }
+        Ok(Err(e)) => debug!(error = %e, "回送 StartWorkConn 错误帧失败"),
+        Err(_) => debug!("回送 StartWorkConn 错误帧超时"),
+    }
+}
+
+/// [`handle_work`] 的本体：`conn` 放进 `Option` 是因为成功时要把它交给
+/// `WorkItem`（取走），失败时要留给外层回 `StartWorkConn{error}`。
+async fn handle_work_inner(
+    conn: &mut Option<FrpConn>,
     mut msg: NewWorkConn,
     sec: &crate::guard::SecurityContext,
     registry: Arc<Registry>,
@@ -343,17 +404,20 @@ pub(super) async fn handle_work(
     // 工作连接必须与控制连接用同一套线协议 —— 与官方 frps 的
     // `work connection wire protocol mismatch` 检查对齐。
     // 对不上的话后面收发消息会直接解析失败，报错信息离原因很远，所以先挡下来。
-    if conn.version() != client.wire_version() {
+    let work_wire_version = conn.as_ref().expect("工作连接已被取走").version();
+    if work_wire_version != client.wire_version() {
         anyhow::bail!(
             "run_id={} 的工作连接线协议是 {}，控制连接是 {}",
             msg.run_id,
-            conn.version(),
+            work_wire_version,
             client.wire_version()
         );
     }
     // 工作连接继承控制连接协商出的 UDP 报文编码
-    conn.set_udp_codec(client.udp_codec_is_binary());
-    let work = WorkItem::new(conn);
+    conn.as_mut()
+        .expect("工作连接已被取走")
+        .set_udp_codec(client.udp_codec_is_binary());
+    let work = WorkItem::new(conn.take().expect("工作连接已被取走"));
     match client.submit_work(work) {
         Some(p) => {
             debug!(proxy = %p.user.proxy, "工作连接与排队用户配对");
@@ -994,6 +1058,7 @@ mod tests {
             &registry.security(),
             registry.clone(),
             "127.0.0.1:40000".parse().unwrap(),
+            &ServerConfig::default(),
         )
         .await
         .expect("工作连接应被接受");
@@ -1062,5 +1127,114 @@ mod tests {
         drop(run.visitor_conn);
         drop(run.provider_conn);
         run.task.await.unwrap().expect("handle_visitor 应成功返回");
+    }
+
+    /// Round 10：被拒的工作连接必须**先回一条 `StartWorkConn{error}` 再关**，
+    /// v1 / v2 两条线协议都要回（官方 `server/service.go:611-626` 同款）。
+    ///
+    /// 旧行为是直接 drop ⇒ 对端只看到裸 EOF，官方 frpc 只能打一句
+    /// "握手完成前断开"，分不清是 run_id 过期、凭证错还是插件拒。
+    #[tokio::test]
+    async fn rejected_work_conn_replies_start_work_conn_error_v1_v2() {
+        for wire in [WireVersion::V1, WireVersion::V2] {
+            let registry = Arc::new(Registry::unlimited());
+            let (server_io, client_io) = tokio::io::duplex(64 * 1024);
+            let server = FrpConn::new(Box::pin(server_io), wire);
+            let mut client = FrpConn::new(Box::pin(client_io), wire);
+            let cfg = ServerConfig {
+                detailed_errors_to_client: true,
+                ..Default::default()
+            };
+
+            let err = handle_work(
+                server,
+                NewWorkConn {
+                    run_id: "no-such-run-r10".into(),
+                    ..Default::default()
+                },
+                &registry.security(),
+                registry.clone(),
+                "127.0.0.1:40000".parse().unwrap(),
+                &cfg,
+            )
+            .await
+            .expect_err("未知 run_id 的工作连接必须被拒");
+            assert!(
+                err.to_string().contains("no-such-run-r10"),
+                "{wire:?}: 服务端日志仍应保留细节：{err:#}"
+            );
+
+            let reply = tokio::time::timeout(Duration::from_secs(2), client.recv_msg())
+                .await
+                .expect("等待 StartWorkConn 错误帧超时")
+                .expect("读取错误帧失败")
+                .expect("错误帧之前连接不应关闭");
+            match reply {
+                FrpMessage::StartWorkConn(s) => {
+                    assert!(
+                        s.error.contains("no-such-run-r10"),
+                        "{wire:?}: detailedErrorsToClient=true 时应回完整原因：{:?}",
+                        s.error
+                    );
+                }
+                other => panic!("期望 StartWorkConn，收到 {}", other.name()),
+            }
+            // 错误帧之后必须优雅关闭：读端应看到 EOF 而不是超时。
+            let eof = tokio::time::timeout(Duration::from_secs(2), client.recv_msg())
+                .await
+                .expect("错误帧之后连接应立即关闭")
+                .expect("读取 EOF 失败");
+            assert!(eof.is_none(), "{wire:?}: 错误帧之后连接应关闭");
+        }
+    }
+
+    /// Round 10：`detailedErrorsToClient = false` 时错误帧只回官方摘要文案，
+    /// 内部细节（run_id 等）不能外泄；服务端日志仍保留完整原因。
+    #[tokio::test]
+    async fn rejected_work_conn_error_respects_detailed_errors_to_client() {
+        for wire in [WireVersion::V1, WireVersion::V2] {
+            let registry = Arc::new(Registry::unlimited());
+            let (server_io, client_io) = tokio::io::duplex(64 * 1024);
+            let server = FrpConn::new(Box::pin(server_io), wire);
+            let mut client = FrpConn::new(Box::pin(client_io), wire);
+            let cfg = ServerConfig {
+                detailed_errors_to_client: false,
+                ..Default::default()
+            };
+
+            let err = handle_work(
+                server,
+                NewWorkConn {
+                    run_id: "hidden-run-id".into(),
+                    ..Default::default()
+                },
+                &registry.security(),
+                registry.clone(),
+                "127.0.0.1:40000".parse().unwrap(),
+                &cfg,
+            )
+            .await
+            .expect_err("未知 run_id 的工作连接必须被拒");
+            assert!(err.to_string().contains("hidden-run-id"));
+
+            let reply = tokio::time::timeout(Duration::from_secs(2), client.recv_msg())
+                .await
+                .expect("等待 StartWorkConn 错误帧超时")
+                .expect("读取错误帧失败")
+                .expect("错误帧之前连接不应关闭");
+            match reply {
+                FrpMessage::StartWorkConn(s) => {
+                    assert_eq!(
+                        s.error, WORK_CONN_ERROR_SUMMARY,
+                        "{wire:?}: detailedErrorsToClient=false 时只应回摘要"
+                    );
+                    assert!(
+                        !s.error.contains("hidden-run-id"),
+                        "{wire:?}: 脱敏后不能带内部 run_id"
+                    );
+                }
+                other => panic!("期望 StartWorkConn，收到 {}", other.name()),
+            }
+        }
     }
 }

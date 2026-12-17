@@ -143,9 +143,12 @@ pub(super) async fn handle_control(
     // 续传会话一旦 `reattach` 就立刻建好守卫（见下方）。放在块外是因为它
     // 要一直活到控制循环结束。
     let mut resumed_guard: Option<ClientGuard> = None;
-    // 最近一次成功下发给客户端的一次性续传令牌。刷新发送失败时要靠它把
-    // `PendingTokens` 回滚到客户端仍然持有的旧令牌（见 refresh_resume_token_if_due）。
+    // 最近一次成功下发给客户端的一次性续传令牌（诊断 / 测试用；刷新丢失
+    // 的兜底现在由 PendingTokens 的宽限令牌承担，见 refresh_resume_token_if_due）。
     let mut resume_token_last_issued: Option<String> = None;
+    // 最近一次签发（含滚动刷新）的续传令牌代次；记到会话上供最终回收时
+    // 只删自己那一代（见 Registry::cleanup_client / PendingTokens::forget_generation）。
+    let mut resume_token_generation: Option<u64> = None;
     if let Some(st) = &nlink_state {
         info!(
             caps = %st.caps,
@@ -265,7 +268,7 @@ pub(super) async fn handle_control(
             //
             // 令牌通过这条帧下发，因为此刻控制连接还在 —— 断了就发不出去了，
             // 所以必须"提前给"而不是"断线时给"。
-            if let Some(tok) = crate::nlink::issue_resume_token(
+            if let Some((tok, generation)) = crate::nlink::issue_resume_token(
                 &rt,
                 st.session,
                 &login.user,
@@ -273,6 +276,15 @@ pub(super) async fn handle_control(
                 rt.resume_token_ttl_secs(),
             ) {
                 resume_token_last_issued = Some(tok.clone());
+                resume_token_generation = Some(generation);
+                // 立刻记到所属 ClientState（续传命中 ⇒ 旧对象；否则 fresh_client）。
+                // 这样即便下面的 `send_nlink` 失败提前返回，ClientGuard 也能按
+                // 这一代清理（新令牌已登记，旧令牌只是降级为宽限）。
+                resumed_session
+                    .as_ref()
+                    .map(|sess| sess.client.clone())
+                    .unwrap_or_else(|| fresh_client.clone())
+                    .set_resume_token_generation(generation);
                 resp = resp.with(
                     nfrp_common::nlink::frame::TAG_RESUME_TOKEN,
                     tok.into_bytes(),
@@ -326,7 +338,7 @@ pub(super) async fn handle_control(
         //
         // 两条路径不会重复发：`st.resume` 为真时走上面那一支，为假时走这里。
         if !st.resume {
-            if let Some(tok) = crate::nlink::issue_resume_token(
+            if let Some((tok, generation)) = crate::nlink::issue_resume_token(
                 &rt,
                 st.session,
                 &login.user,
@@ -334,6 +346,8 @@ pub(super) async fn handle_control(
                 rt.resume_token_ttl_secs(),
             ) {
                 resume_token_last_issued = Some(tok.clone());
+                resume_token_generation = Some(generation);
+                fresh_client.set_resume_token_generation(generation);
                 let frame =
                     nfrp_common::nlink::Frame::new(nfrp_common::nlink::FrameKind::ResumeResp)
                         // ok=0：这不是"续传成功"，只是一张预授令牌
@@ -405,6 +419,10 @@ pub(super) async fn handle_control(
         if st.caps.contains(nfrp_common::nlink::CAP_BATCH_WORK) {
             client.set_nlink_batch(rt.cfg.batch_work_conn);
         }
+    }
+    if let Some(generation) = resume_token_generation {
+        // 续传命中时上面已写在同一个 Arc 上；这里再补齐一次（fresh 路径）。
+        client.set_resume_token_generation(generation);
     }
     // 续传命中后，本次控制连接从"暂停"恢复为在线。
     client.set_suspended(false);
@@ -897,6 +915,10 @@ fn resume_token_refresh_due(
 /// 时会用 `TAG_RESUME_TOKEN` 覆盖内存里的旧令牌，所以这里只需滚动补发。
 /// `ok=0` 表示这不是"续传成功"回执，只是预授 / 刷新令牌。
 ///
+/// Round 10：重签时 `PendingTokens` 把旧令牌降级为**宽限令牌**而不是立刻
+/// 覆盖 —— 刷新帧可能在断线时丢掉，对端手里仍是旧令牌；旧令牌直到自己签名
+/// 过期前都能续传。因此发送失败不再需要回滚待用表（旧令牌仍被接受）。
+///
 /// Ping / ReqWorkConn / 5s tick 三条路径都调用它：即使客户端不常发 Ping、
 /// 也没有用户连接，5s tick 也会在令牌过半时重签，不会让长会话「裸奔」到期。
 #[allow(clippy::too_many_arguments)]
@@ -922,11 +944,14 @@ async fn refresh_resume_token_if_due(
     if !resume_token_refresh_due(*issued_at, now, ttl) {
         return Ok(());
     }
-    let Some(tok) =
+    let Some((tok, generation)) =
         crate::nlink::issue_resume_token(&rt, session, user, client_id, rt.resume_token_ttl_secs())
     else {
         return Ok(());
     };
+    // 先记代次：即便下面的 `send_nlink` 失败，这一代（新令牌为当前、旧令牌
+    // 降级为宽限）就是当前登记项；会话随后回收时按这一代清理。
+    client.set_resume_token_generation(generation);
     let frame = nfrp_common::nlink::Frame::new(nfrp_common::nlink::FrameKind::ResumeResp)
         // ok=0：这不是"续传成功"，只是一张滚动重签的续传票
         .with(nfrp_common::nlink::frame::TAG_OK, vec![0u8])
@@ -938,16 +963,11 @@ async fn refresh_resume_token_if_due(
         run_id = client.run_id(),
         "NLink 续传令牌临近过期，已重签下发"
     );
-    if let Err(e) = conn.send_nlink(&frame).await {
-        // 发送失败：客户端手里还是上一张旧令牌。刚登记的新令牌没送到，
-        // 若不回滚，重连时旧令牌会因"与本次签发不一致"被拒，本来可以
-        // 续上的会话只能当新会话处理。把待用表恢复成旧令牌（若已知）。
-        if let Some(old) = last_issued.as_deref() {
-            rt.resume_tokens
-                .issue(session, old.to_string(), rt.resume_token_ttl());
-        }
-        return Err(e);
-    }
+    // 发送失败（`?` 直接向上返回）：客户端手里还是上一张旧令牌。待用表里
+    // 旧令牌已降级为**宽限令牌**（新令牌登记时没有立刻作废旧令牌），所以
+    // 不需要回滚 —— 客户端拿旧令牌回来仍能续传成功；若它其实收到了新令牌，
+    // 用新令牌同样能续传。
+    conn.send_nlink(&frame).await?;
     *last_issued = Some(tok);
     *issued_at = now;
     Ok(())
@@ -1446,7 +1466,7 @@ mod tests {
     use nfrp_common::{
         frp::{
             conn::{ConnEvent, FrpConn, NLinkState},
-            msg::{FrpMessage, Login, NewProxy, NewProxyResp},
+            msg::{CloseProxy, FrpMessage, Login, NewProxy, NewProxyResp},
             WireVersion,
         },
         nlink::{
@@ -2894,7 +2914,7 @@ mod tests {
         let rt = registry.nlink();
         let token_ttl = rt.resume_token_ttl();
         assert_eq!(token_ttl, Duration::from_secs(3600));
-        let first = crate::nlink::issue_resume_token(
+        let (first, first_generation) = crate::nlink::issue_resume_token(
             &rt,
             session,
             "alice",
@@ -2902,6 +2922,7 @@ mod tests {
             rt.resume_token_ttl_secs(),
         )
         .expect("resume 能力开启时应签发令牌");
+        client.set_resume_token_generation(first_generation);
         let mut last_issued = Some(first.clone());
 
         // 未到半程（1800s）不应重签。
@@ -2962,8 +2983,13 @@ mod tests {
             .expect("ResumeResp 应携带刷新后的令牌");
         assert_ne!(refreshed, first, "刷新必须换一张新令牌");
         assert_eq!(last_issued.as_deref(), Some(refreshed.as_str()));
+        assert!(
+            client.resume_token_generation().unwrap_or(0) > first_generation,
+            "刷新后会话上记的代次必须换代（最终回收只删这一代）"
+        );
 
-        // 新令牌已登记在待用表；旧令牌被覆盖后不能再消费。
+        // Round 10：滚动刷新后旧令牌进入**宽限期**，刷新帧丢失时客户端
+        // 手里仍是旧令牌 —— 它必须仍能续传成功（旧实现立刻覆盖 ⇒ 必失败）。
         rt.resume_tokens
             .consume(
                 session,
@@ -2973,7 +2999,8 @@ mod tests {
                 &rt.resume_key,
                 std::time::SystemTime::now(),
             )
-            .expect_err("刷新后旧令牌不能再消费");
+            .expect("刷新后旧令牌在宽限期内仍应可消费（刷新丢失场景）");
+        // 任一令牌成功消费后整条移除：刷新后的新令牌不能重放。
         rt.resume_tokens
             .consume(
                 session,
@@ -2983,7 +3010,75 @@ mod tests {
                 &rt.resume_key,
                 std::time::SystemTime::now(),
             )
-            .expect("刷新后的令牌必须能正常消费");
+            .expect_err("旧令牌消费成功后，新令牌也必须随之作废（防重放）");
+    }
+
+    /// Round 10：**刷新丢失后的续传** —— 服务端已滚动签发 T1（并登记进
+    /// `PendingTokens`），但客户端没收到刷新帧、手里只有 T0 就断线了。
+    /// 新控制连接出示 T0 时必须仍能命中暂停会话（复用同一 ClientState），
+    /// 而不是退回全新登录把监听器 / 端口 / 队列全部回收。
+    #[tokio::test]
+    async fn resume_token_refresh_loss_still_resumes_with_old_token() {
+        let cfg = test_cfg(None);
+        let registry = test_registry(&cfg);
+        let session = ConnectionId::random();
+        let old_run = "run-refresh-loss-old";
+        let client_id = "cid-refresh-loss";
+
+        let mut old = spawn_session(
+            &cfg,
+            &registry,
+            old_run,
+            "alice",
+            client_id,
+            nlink_state(session, true, None),
+        )
+        .await;
+        let old_client = wait_registered(&registry, old_run).await;
+        let t0 = read_resume_token(&mut old.conn).await;
+
+        // 模拟控制循环已到半程刷新点：T1 已签发并登记，但客户端还没收到
+        // （刷新帧在旧控制连接上丢了）。
+        let rt = registry.nlink();
+        let (t1, _) = crate::nlink::issue_resume_token(
+            &rt,
+            session,
+            "alice",
+            client_id,
+            rt.resume_token_ttl_secs(),
+        )
+        .expect("resume 能力开启时应签发刷新令牌");
+        assert_ne!(t0, t1, "刷新必须产生新令牌");
+
+        // 旧控制连接断开；客户端手里只有 T0。
+        old.close().await;
+        assert_eq!(registry.suspended_count(), 1, "断线后应进入续传窗口");
+
+        let new_run = "run-refresh-loss-new";
+        let mut resumed = spawn_session(
+            &cfg,
+            &registry,
+            new_run,
+            "alice",
+            client_id,
+            nlink_state(session, true, Some(t0.as_str())),
+        )
+        .await;
+        let resumed_client = wait_registered(&registry, new_run).await;
+        assert_eq!(
+            registry.suspended_count(),
+            0,
+            "刷新帧丢失后拿旧令牌回来必须命中原暂停会话"
+        );
+        assert!(
+            Arc::ptr_eq(&resumed_client, &old_client),
+            "刷新丢失后的续传必须复用同一个 ClientState（监听器 / 端口 / 队列不回收）"
+        );
+        assert!(resumed_client.is_resumed_session());
+        // 恢复成功后服务端会再签发下一轮令牌；旧表项已被消费。
+        let _ = read_resume_token(&mut resumed.conn).await;
+        registry.remove(new_run);
+        resumed.close().await;
     }
 
     /// Round 9：会话活得比 `resume_ttl` 久时，登录时拿到的续传令牌仍必须有效。
@@ -3047,5 +3142,131 @@ mod tests {
 
         registry.remove(new_run);
         resumed.close().await;
+    }
+
+    /// Round 10：http / https / tcpmux 的 `loadBalancer.group` 必须走通
+    /// `handle_control` 的注册 / 关闭路径：同组第二成员成功注册、按请求
+    /// 轮询；错误 group_key 拒绝；CloseProxy 只摘自己那个成员。
+    #[tokio::test]
+    async fn vhost_group_registers_second_member_round_robins_and_close_keeps_other() {
+        let cfg = test_cfg(Some(18080));
+        let registry = test_registry(&cfg);
+        let table = Arc::new(VhostTable::default());
+        registry.attach_vhosts(table.clone());
+        let domain = "group.example";
+
+        let group_proxy = |name: &str, key: &str| NewProxy {
+            proxy_name: name.into(),
+            proxy_type: "http".into(),
+            custom_domains: vec![domain.into()],
+            group: "webgrp".into(),
+            group_key: key.into(),
+            ..Default::default()
+        };
+        let hit = || -> String {
+            table
+                .lookup(domain, "/", None, VhostKind::Http)
+                .expect("组路由应存在")
+                .0
+                .proxy_name
+                .clone()
+        };
+
+        let mut a = spawn_session(
+            &cfg,
+            &registry,
+            "run-grp-a",
+            "alice",
+            "cid-grp-a",
+            nlink_state(ConnectionId::random(), true, None),
+        )
+        .await;
+        let mut b = spawn_session(
+            &cfg,
+            &registry,
+            "run-grp-b",
+            "alice",
+            "cid-grp-b",
+            nlink_state(ConnectionId::random(), true, None),
+        )
+        .await;
+        let mut bad = spawn_session(
+            &cfg,
+            &registry,
+            "run-grp-bad",
+            "alice",
+            "cid-grp-bad",
+            nlink_state(ConnectionId::random(), true, None),
+        )
+        .await;
+
+        let r1 = a.proxy(group_proxy("web-a", "k")).await;
+        assert!(r1.error.is_empty(), "组首成员应注册成功：{}", r1.error);
+        // 错误 group_key：必须被拒，且不能污染组（之后正确 key 仍可加入）。
+        let rbad = bad.proxy(group_proxy("web-bad", "wrong")).await;
+        assert!(!rbad.error.is_empty(), "group_key 不一致的成员必须被拒");
+        assert!(
+            rbad.error.contains("已被占用"),
+            "应回统一的冲突文案（不泄露组名 / 占用者）：{}",
+            rbad.error
+        );
+        assert_eq!(hit(), "alice.web-a", "被拒的成员不能进入路由表");
+
+        let r2 = b.proxy(group_proxy("web-b", "k")).await;
+        assert!(
+            r2.error.is_empty(),
+            "同组第二成员（group_key 正确）应注册成功，而不是报路径占用：{}",
+            r2.error
+        );
+
+        let hits: Vec<String> = (0..4).map(|_| hit()).collect();
+        assert_eq!(
+            hits.iter().filter(|n| n.as_str() == "alice.web-a").count(),
+            2,
+            "应轮询到 web-a：{hits:?}"
+        );
+        assert_eq!(
+            hits.iter().filter(|n| n.as_str() == "alice.web-b").count(),
+            2,
+            "应轮询到 web-b：{hits:?}"
+        );
+        for pair in hits.windows(2) {
+            assert_ne!(pair[0], pair[1], "连续请求应交替：{hits:?}");
+        }
+
+        // CloseProxy 只摘掉自己的成员，另一个继续服务。
+        a.conn
+            .send_msg(&FrpMessage::CloseProxy(CloseProxy {
+                proxy_name: "alice.web-a".into(),
+            }))
+            .await
+            .expect("发送 CloseProxy");
+        timeout(Duration::from_secs(3), async {
+            while hit() != "alice.web-b" {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("CloseProxy 后应只剩 web-b 成员");
+        for _ in 0..3 {
+            assert_eq!(hit(), "alice.web-b", "CloseProxy 不能把同组其他成员带走");
+        }
+
+        // 最后一个成员也关掉后，路由应彻底移除（域名可重新注册）。
+        b.conn
+            .send_msg(&FrpMessage::CloseProxy(CloseProxy {
+                proxy_name: "alice.web-b".into(),
+            }))
+            .await
+            .expect("发送 CloseProxy");
+        timeout(Duration::from_secs(3), async {
+            while table.lookup(domain, "/", None, VhostKind::Http).is_some() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("最后一个成员 CloseProxy 后路由应被移除");
+
+        drop((a, b, bad));
     }
 }

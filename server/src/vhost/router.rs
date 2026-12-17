@@ -16,8 +16,11 @@
 //! `contains_domain` 只读；`routes` 只追加/替换，不原地改字段。
 
 use std::{
-    collections::HashMap,
-    sync::{Arc, Mutex},
+    collections::{HashMap, HashSet},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+    },
 };
 
 use anyhow::{bail, Result};
@@ -37,7 +40,7 @@ use crate::pool::ClientState;
 ///   tcpmux 看 CONNECT 请求行里的 authority；
 /// * **连接怎么交给内网服务**：http 要按帧收发报文、https 原样透传 TLS 字节、
 ///   tcpmux 是"回合"一次然后变成裸 TCP 隧道。
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum VhostKind {
     /// 明文 HTTP。
     Http,
@@ -75,6 +78,10 @@ pub struct VhostRoute {
     pub resp_headers: HashMap<String, String>,
     /// 这条路由属于哪种虚拟主机。
     pub kind: VhostKind,
+    /// `loadBalancer.group`（空 = 不参与负载均衡组）。
+    pub group: String,
+    /// `loadBalancer.groupKey`：加入已有组时的认证凭据。
+    pub group_key: String,
 }
 
 impl VhostRoute {
@@ -89,6 +96,38 @@ impl VhostRoute {
             .max_by_key(|loc| loc.len())
             .map(|s| s.as_str())
     }
+
+    /// 本路由所属负载均衡组的身份；非分组路由为 `None`。
+    ///
+    /// 组身份 = `kind + domain + locations + routeByHTTPUser + group`：
+    /// 同名 group 但域名 / 路径 / 作用域不同不算同一组，不能把不同路由
+    /// 混在一起轮询（官方 `HTTPGroup` / `HTTPSGroup` / `TCPMuxGroup` 同样
+    /// 要求组内成员的路由参数完全一致）。
+    fn group_scope(&self) -> Option<VhostGroupKey> {
+        if self.group.is_empty() {
+            return None;
+        }
+        let mut locations = self.locations.clone();
+        locations.sort();
+        Some(VhostGroupKey {
+            kind: self.kind,
+            domain: self.domain.clone(),
+            locations,
+            route_by_http_user: self.route_by_http_user.clone(),
+            group: self.group.clone(),
+        })
+    }
+}
+
+/// 一个 vhost 负载均衡组的身份（组内成员必须五项全同）。
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct VhostGroupKey {
+    kind: VhostKind,
+    domain: String,
+    /// 排序后的 locations，成员间书写顺序不影响组身份。
+    locations: Vec<String>,
+    route_by_http_user: String,
+    group: String,
 }
 
 #[derive(Default)]
@@ -97,6 +136,25 @@ struct VhostInner {
     exact: HashMap<String, Vec<Arc<VhostRoute>>>,
     /// 通配后缀（`*.example.com` 记作 `example.com`）→ 路由列表
     wildcard: HashMap<String, Vec<Arc<VhostRoute>>>,
+    /// 每个负载均衡组的轮询游标（按组身份隔离）。
+    ///
+    /// 组被完全摘掉（最后一个成员 CloseProxy / 断开 / 回收）后由
+    /// [`VhostInner::prune_group_rr`] 清掉，不会只增不减。
+    group_rr: HashMap<VhostGroupKey, AtomicU64>,
+}
+
+impl VhostInner {
+    /// 丢掉已经没有任何路由引用的组轮询游标。
+    fn prune_group_rr(&mut self) {
+        let live: HashSet<VhostGroupKey> = self
+            .exact
+            .values()
+            .chain(self.wildcard.values())
+            .flatten()
+            .filter_map(|r| r.group_scope())
+            .collect();
+        self.group_rr.retain(|k, _| live.contains(k));
+    }
 }
 
 /// 全局虚拟主机路由表。
@@ -215,47 +273,99 @@ impl VhostTable {
             //   而后者能直接收割凭据 —— 收紧比放开安全。
             let same_scope = existing.route_by_http_user == route.route_by_http_user;
             let cross_owner = !same_owner(existing, &route);
-            if !same_proxy && duplicate && (cross_owner || same_scope) {
-                // **文案不再回显占用者的代理名**。
-                //
-                // 原先这里是 `"域名 {} 的路径已被代理 {} 占用"`，把
-                // `existing.proxy_name`（带租户前缀的**线上全名**，
-                // 如 `alice.site`）原样回给了调用方。实测可复现：
-                //
-                // ```json
-                // {"error":"域名 alice-internal.corp.local 的路径已被代理 alice.site 占用"}
-                // ```
-                //
-                // # 为什么这是问题
-                //
-                // 1. **同轮已经修过同类问题**：`registry.rs::reserve_port` 的
-                // 端口冲突文案已被刻意统一成"不含占用者"（见那里的 L14 注释），
-                //    **这条漏了** —— 又一次"防线没铺满"。
-                // 2. 它把**别人的代理名**送出来，而代理名正是 D-4/D-2 那类
-                //    攻击所需的"别家租户的名字"。
-                // 3. 它的可复现性取决于 `detailed_errors_to_client`
-                //    （默认 `true`，与官方一致）—— 但"要不要回显**别人的**名字"
-                //    不该由那个面向**自己配置排查**的通用开关决定。
-                //
-                // # 修法
-                //
-                // 照搬 `registry.rs` 的做法：回一条只承认"冲突"的固定文案，
-                // 细节（域名 + 占用者）走 `debug!` 只进服务端日志。
-                // 注意**保留 route.domain**：它是**调用方自己请求的**域名，
-                //   不是别人的信息，回显它有助于用户排查自己的配置。
-                debug!(
-                    domain = %route.domain,
-                    occupied_by = %existing.proxy_name,
-                    "http 路由冲突（细节仅服务端可见）"
-                );
-                bail!("域名 {} 的路径已被占用（详情见服务端日志）", route.domain);
+            // ---- 负载均衡组（Round 10）----
+            //
+            // 官方 `loadBalancer.group`：同组、同 `kind + domain + locations
+            // + routeByHTTPUser`、同租户、且 `group_key` 一致的成员共用一条
+            // 路由，由 `lookup` 轮询分摊。校验通过 ⇒ 允许共存（`continue`）；
+            // 不是同一组身份时退回原来的冲突规则。
+            if !same_proxy && duplicate {
+                if let (Some(existing_scope), Some(route_scope)) =
+                    (existing.group_scope(), route.group_scope())
+                {
+                    if existing_scope == route_scope {
+                        if existing.client.user != route.client.user {
+                            // 跨租户不能靠 group 名共享路由（与 TCP 组的
+                            // `owner_user` 判定 / 原 vhost 跨租户一律冲突同口径）。
+                            debug!(
+                                domain = %route.domain,
+                                group = %route.group,
+                                "vhost 负载均衡组跨租户加入被拒"
+                            );
+                        } else if !nfrp_common::frp::msg::constant_time_eq(
+                            &existing.group_key,
+                            &route.group_key,
+                        ) {
+                            // 组名对得上但密钥不对：与 TCP 组 ErrGroupAuthFailed 同义。
+                            // 常量时间比较，避免按字节泄露密钥前缀。
+                            debug!(
+                                domain = %route.domain,
+                                group = %route.group,
+                                "vhost 负载均衡组 group_key 校验失败"
+                            );
+                        } else {
+                            debug!(
+                                domain = %route.domain,
+                                group = %route.group,
+                                proxy = %route.proxy_name,
+                                "vhost 负载均衡组加入成功"
+                            );
+                            continue;
+                        }
+                        bail!(
+                            "域名 {} 的路径已被占用（可能与 group / group_key 配置有关，详情见服务端日志）",
+                            route.domain
+                        );
+                    }
+                }
+                if cross_owner || same_scope {
+                    // **文案不再回显占用者的代理名**。
+                    //
+                    // 原先这里是 `"域名 {} 的路径已被代理 {} 占用"`，把
+                    // `existing.proxy_name`（带租户前缀的**线上全名**，
+                    // 如 `alice.site`）原样回给了调用方。实测可复现：
+                    //
+                    // ```json
+                    // {"error":"域名 alice-internal.corp.local 的路径已被代理 alice.site 占用"}
+                    // ```
+                    //
+                    // # 为什么这是问题
+                    //
+                    // 1. **同轮已经修过同类问题**：`registry.rs::reserve_port` 的
+                    // 端口冲突文案已被刻意统一成"不含占用者"（见那里的 L14 注释），
+                    //    **这条漏了** —— 又一次"防线没铺满"。
+                    // 2. 它把**别人的代理名**送出来，而代理名正是 D-4/D-2 那类
+                    //    攻击所需的"别家租户的名字"。
+                    // 3. 它的可复现性取决于 `detailed_errors_to_client`
+                    //    （默认 `true`，与官方一致）—— 但"要不要回显**别人的**名字"
+                    //    不该由那个面向**自己配置排查**的通用开关决定。
+                    //
+                    // # 修法
+                    //
+                    // 照搬 `registry.rs` 的做法：回一条只承认"冲突"的固定文案，
+                    // 细节（域名 + 占用者）走 `debug!` 只进服务端日志。
+                    // 注意**保留 route.domain**：它是**调用方自己请求的**域名，
+                    //   不是别人的信息，回显它有助于用户排查自己的配置。
+                    debug!(
+                        domain = %route.domain,
+                        occupied_by = %existing.proxy_name,
+                        "http 路由冲突（细节仅服务端可见）"
+                    );
+                    bail!("域名 {} 的路径已被占用（详情见服务端日志）", route.domain);
+                }
             }
         }
         // 只清理**自己**的旧路由（同一客户端 + 同名），不再误删别人的。
         list.retain(|r| {
             !(r.kind == route.kind && same_owner(r, &route) && r.proxy_name == route.proxy_name)
         });
+        let group_scope = route.group_scope();
         list.push(route);
+        // 给本组登记（或确保存在）轮询游标，并清掉已无成员的组游标。
+        if let Some(scope) = group_scope {
+            g.group_rr.entry(scope).or_insert_with(|| AtomicU64::new(0));
+        }
+        g.prune_group_rr();
         Ok(())
     }
 
@@ -284,6 +394,7 @@ impl VhostTable {
         }
         g.exact.retain(|_, v| !v.is_empty());
         g.wildcard.retain(|_, v| !v.is_empty());
+        g.prune_group_rr();
         removed
     }
 
@@ -298,6 +409,7 @@ impl VhostTable {
         }
         g.exact.retain(|_, v| !v.is_empty());
         g.wildcard.retain(|_, v| !v.is_empty());
+        g.prune_group_rr();
     }
 
     /// 按域名 + 路径查路由（精确优先，其次通配）。
@@ -318,10 +430,14 @@ impl VhostTable {
         // "不限用户名"的兜底路由。顺序必须这样，不能混在一轮里 ——
         // 兜底路由的 `route_by_http_user` 是空串，混着扫的话它先注册就会
         // 把精确路由盖掉（官方 `getExactOrAllUsersLocked` 也是这个顺序）。
+        // 同一域名、同一最长路径下可能有多条候选（负载均衡组的多个成员）。
+        // 这里返回**全部并列最长**的候选，由 `choose` 按组轮询选一条。
         let matched = |list: &Vec<Arc<VhostRoute>>,
                        exact_user: bool|
-         -> Option<(Arc<VhostRoute>, String)> {
-            let mut best: Option<(Arc<VhostRoute>, String)> = None;
+         -> Option<(Vec<Arc<VhostRoute>>, String)> {
+            let mut best_len: Option<usize> = None;
+            let mut best: Vec<Arc<VhostRoute>> = Vec::new();
+            let mut best_loc = String::new();
             for route in list {
                 if route.kind != kind {
                     continue;
@@ -337,15 +453,46 @@ impl VhostTable {
                 let Some(loc) = route.match_location(path) else {
                     continue;
                 };
-                let better = best
-                    .as_ref()
-                    .map(|(_, chosen)| loc.len() > chosen.len())
-                    .unwrap_or(true);
-                if better {
-                    best = Some((route.clone(), loc.to_string()));
+                match best_len {
+                    Some(len) if loc.len() < len => {}
+                    Some(len) if loc.len() == len => best.push(route.clone()),
+                    _ => {
+                        best_len = Some(loc.len());
+                        best.clear();
+                        best.push(route.clone());
+                        best_loc = loc.to_string();
+                    }
                 }
             }
-            best
+            if best.is_empty() {
+                None
+            } else {
+                Some((best, best_loc))
+            }
+        };
+
+        // 在并列的最长前缀候选里选一条：
+        // * 只有一个 ⇒ 就是它；
+        // * 多个 ⇒ 同一负载均衡组的成员，按组游标轮询（Round 10）。
+        //   优先未暂停 / 未停止的成员（NLink 续传窗口内该成员暂时不能配对
+        //   工作连接，跳过它可让同组其他成员继续服务）；全都不可用时退回
+        //   全体，让数据面按原行为回 502 而不是 404。
+        let choose = |candidates: Vec<Arc<VhostRoute>>, loc: String| -> (Arc<VhostRoute>, String) {
+            if candidates.len() == 1 {
+                return (candidates[0].clone(), loc);
+            }
+            let live: Vec<Arc<VhostRoute>> = candidates
+                .iter()
+                .filter(|r| !r.client.is_suspended() && !r.client.is_stopped())
+                .cloned()
+                .collect();
+            let pool = if live.is_empty() { &candidates } else { &live };
+            let idx = pool[0]
+                .group_scope()
+                .and_then(|scope| g.group_rr.get(&scope))
+                .map(|counter| counter.fetch_add(1, Ordering::Relaxed) as usize % pool.len())
+                .unwrap_or(0);
+            (pool[idx].clone(), loc)
         };
 
         // 候选域名的顺序 = 官方 `getByRoute`：精确域名 → 逐级通配 → `*`。
@@ -365,8 +512,8 @@ impl VhostTable {
         let in_table = |list: Option<&Vec<Arc<VhostRoute>>>| -> Option<(Arc<VhostRoute>, String)> {
             let list = list?;
             for exact_user in [true, false] {
-                if let Some(hit) = matched(list, exact_user) {
-                    return Some(hit);
+                if let Some((candidates, loc)) = matched(list, exact_user) {
+                    return Some(choose(candidates, loc));
                 }
             }
             None
@@ -465,6 +612,8 @@ pub(crate) mod tests {
             req_headers: HashMap::new(),
             resp_headers: HashMap::new(),
             kind,
+            group: String::new(),
+            group_key: String::new(),
         })
     }
 
@@ -494,6 +643,8 @@ pub(crate) mod tests {
             req_headers: HashMap::new(),
             resp_headers: HashMap::new(),
             kind: VhostKind::Http,
+            group: String::new(),
+            group_key: String::new(),
         })
     }
 
@@ -901,5 +1052,303 @@ pub(crate) mod tests {
         assert!(t2
             .lookup("a.b.example.com", "/", None, VhostKind::Http)
             .is_some());
+    }
+
+    // ------------------------------------------------------------------
+    // Round 10：http / https / tcpmux 的 loadBalancer.group
+    // ------------------------------------------------------------------
+
+    fn grouped_route(
+        client: &Arc<ClientState>,
+        name: &str,
+        domain: &str,
+        group: &str,
+        group_key: &str,
+    ) -> Arc<VhostRoute> {
+        let mut r = route_of(client, name, domain, &["/"]);
+        let inner = Arc::get_mut(&mut r).expect("route_of 返回独立 Arc");
+        inner.group = group.to_string();
+        inner.group_key = group_key.to_string();
+        r
+    }
+
+    fn owner_with_user(run_id: &str, user: &str) -> Arc<ClientState> {
+        let mut c = dummy_client(run_id);
+        Arc::get_mut(&mut c)
+            .expect("dummy_client 返回独立 Arc")
+            .user = user.to_string();
+        c
+    }
+
+    fn lookup_names(t: &VhostTable, n: usize) -> Vec<String> {
+        (0..n)
+            .map(|_| {
+                t.lookup("group.test", "/", None, VhostKind::Http)
+                    .expect("组内应命中")
+                    .0
+                    .proxy_name
+                    .clone()
+            })
+            .collect()
+    }
+
+    /// 同组、同作用域、同 group_key 的第二个成员必须能注册成功，且请求按
+    /// 轮询在成员间分摊（旧实现第二成员被"路径已被占用"拒绝）。
+    #[test]
+    fn group_members_join_and_requests_round_robin() {
+        let t = VhostTable::default();
+        let a = dummy_client("group-a");
+        let b = dummy_client("group-b");
+        t.register(grouped_route(&a, "web-a", "group.test", "webgrp", "k"))
+            .expect("首个成员应注册成功");
+        t.register(grouped_route(&b, "web-b", "group.test", "webgrp", "k"))
+            .expect("同组第二个成员应能加入，而不是报路径已被占用");
+
+        let hits = lookup_names(&t, 6);
+        assert_eq!(hits.iter().filter(|n| n.as_str() == "web-a").count(), 3);
+        assert_eq!(hits.iter().filter(|n| n.as_str() == "web-b").count(), 3);
+        for pair in hits.windows(2) {
+            assert_ne!(pair[0], pair[1], "连续请求应交替轮到不同成员：{hits:?}");
+        }
+    }
+
+    /// group_key 不对 / 跨租户的同名组成员必须被拒（不泄露组名 / 占用者）。
+    #[test]
+    fn group_rejects_wrong_key_and_cross_tenant_members() {
+        // 错误 group_key
+        let t = VhostTable::default();
+        let a = dummy_client("a");
+        let b = dummy_client("b");
+        t.register(grouped_route(&a, "web-a", "group.test", "webgrp", "right"))
+            .unwrap();
+        let err = t
+            .register(grouped_route(&b, "web-b", "group.test", "webgrp", "wrong"))
+            .expect_err("group_key 不一致必须拒绝");
+        assert!(err.to_string().contains("已被占用"), "{err}");
+        assert!(
+            !err.to_string().contains("webgrp"),
+            "冲突文案不能回显组名 / 占用者：{err}"
+        );
+        assert_eq!(lookup_names(&t, 3), vec!["web-a", "web-a", "web-a"]);
+
+        // 跨租户（同组名 + 同 group_key 也不行）
+        let t2 = VhostTable::default();
+        let alice = owner_with_user("alice-run", "alice");
+        let bob = owner_with_user("bob-run", "bob");
+        t2.register(grouped_route(
+            &alice,
+            "alice.web-a",
+            "group.test",
+            "webgrp",
+            "k",
+        ))
+        .unwrap();
+        t2.register(grouped_route(
+            &bob,
+            "bob.web-b",
+            "group.test",
+            "webgrp",
+            "k",
+        ))
+        .expect_err("跨租户不能靠同名 group 共享域名 / 路径");
+        assert_eq!(lookup_names(&t2, 2), vec!["alice.web-a", "alice.web-a"]);
+    }
+
+    /// CloseProxy / 会话回收只摘掉自己那个成员；最后一个成员走掉后路由与
+    /// 轮询游标一起清空（不能把别人的成员一并带走，也不能只增不减）。
+    #[test]
+    fn group_member_removal_keeps_other_members_and_prunes_rr() {
+        let t = VhostTable::default();
+        let a = dummy_client("group-a");
+        let b = dummy_client("group-b");
+        t.register(grouped_route(&a, "web-a", "group.test", "webgrp", "k"))
+            .unwrap();
+        t.register(grouped_route(&b, "web-b", "group.test", "webgrp", "k"))
+            .unwrap();
+
+        // CloseProxy：A 关掉自己的代理，B 必须继续服务（旧实现要么删整条
+        // 路由、要么 B 根本没注册进来）。
+        assert!(t.remove_proxy(&a, "web-a"));
+        assert_eq!(
+            lookup_names(&t, 4),
+            vec!["web-b", "web-b", "web-b", "web-b"]
+        );
+        assert!(!t.remove_proxy(&a, "web-a"), "重复 CloseProxy 不应再命中");
+
+        // 会话最终回收：B 的客户端注销后路由与游标都清掉。
+        t.unregister_client(&b);
+        assert!(t.lookup("group.test", "/", None, VhostKind::Http).is_none());
+        let g = t.inner.lock().unwrap();
+        assert!(g.exact.is_empty(), "空域名桶必须清掉");
+        assert!(g.group_rr.is_empty(), "没有成员后组轮询游标必须清掉");
+    }
+
+    /// 同租户 + 同 group 名但 locations 不同不算同一组：不重合时可以各自
+    /// 共存（不同组身份），重合时按冲突处理。
+    #[test]
+    fn group_scope_includes_locations_and_route_by_http_user() {
+        let t = VhostTable::default();
+        let me = dummy_client("scope-owner");
+        let mut a = route_of(&me, "web-a", "group.test", &["/a"]);
+        {
+            let inner = Arc::get_mut(&mut a).unwrap();
+            inner.group = "webgrp".into();
+            inner.group_key = "k".into();
+        }
+        let mut b = route_of(&me, "web-b", "group.test", &["/b"]);
+        {
+            let inner = Arc::get_mut(&mut b).unwrap();
+            inner.group = "webgrp".into();
+            inner.group_key = "k".into();
+        }
+        t.register(a).expect("/a 成员");
+        t.register(b)
+            .expect("/b 成员（同名 group 不同 locations 不算同组）");
+        assert_eq!(
+            t.lookup("group.test", "/a/x", None, VhostKind::Http)
+                .unwrap()
+                .0
+                .proxy_name,
+            "web-a"
+        );
+        assert_eq!(
+            t.lookup("group.test", "/b/x", None, VhostKind::Http)
+                .unwrap()
+                .0
+                .proxy_name,
+            "web-b"
+        );
+
+        // 同 locations 但 routeByHTTPUser 不同：同租户是两条独立作用域路由。
+        let t2 = VhostTable::default();
+        let mut u1 = route_of(&me, "u1", "group.test", &["/"]);
+        {
+            let inner = Arc::get_mut(&mut u1).unwrap();
+            inner.group = "webgrp".into();
+            inner.group_key = "k".into();
+            inner.route_by_http_user = "alice".into();
+        }
+        let mut u2 = route_of(&me, "u2", "group.test", &["/"]);
+        {
+            let inner = Arc::get_mut(&mut u2).unwrap();
+            inner.group = "webgrp".into();
+            inner.group_key = "k".into();
+            inner.route_by_http_user = "bob".into();
+        }
+        t2.register(u1).unwrap();
+        t2.register(u2).unwrap();
+        assert_eq!(
+            t2.lookup("group.test", "/", Some("alice"), VhostKind::Http)
+                .unwrap()
+                .0
+                .proxy_name,
+            "u1"
+        );
+        assert_eq!(
+            t2.lookup("group.test", "/", Some("bob"), VhostKind::Http)
+                .unwrap()
+                .0
+                .proxy_name,
+            "u2"
+        );
+    }
+
+    /// 续传窗口内成员被挂起（`is_suspended`）时，组轮询应跳过它，让其他
+    /// 活着的成员继续服务；恢复后续传成员重新参与分摊。
+    #[test]
+    fn group_round_robin_skips_suspended_member() {
+        let t = VhostTable::default();
+        let a = dummy_client("group-a");
+        let b = dummy_client("group-b");
+        t.register(grouped_route(&a, "web-a", "group.test", "webgrp", "k"))
+            .unwrap();
+        t.register(grouped_route(&b, "web-b", "group.test", "webgrp", "k"))
+            .unwrap();
+        b.set_suspended(true);
+        assert_eq!(
+            lookup_names(&t, 4),
+            vec!["web-a", "web-a", "web-a", "web-a"]
+        );
+
+        b.set_suspended(false);
+        let hits = lookup_names(&t, 4);
+        assert!(hits.contains(&"web-a".to_string()));
+        assert!(hits.contains(&"web-b".to_string()));
+    }
+
+    /// 同一客户端的同名代理重复注册（配置变了再发一次 NewProxy）应替换
+    /// 自己的旧成员，不能在组里堆出两条同名成员。
+    #[test]
+    fn group_member_reregistration_replaces_not_duplicates() {
+        let t = VhostTable::default();
+        let a = dummy_client("group-a");
+        let b = dummy_client("group-b");
+        t.register(grouped_route(&a, "web-a", "group.test", "webgrp", "k"))
+            .unwrap();
+        t.register(grouped_route(&b, "web-b", "group.test", "webgrp", "k"))
+            .unwrap();
+        t.register(grouped_route(&a, "web-a", "group.test", "webgrp", "k"))
+            .unwrap();
+        let list_len = {
+            let g = t.inner.lock().unwrap();
+            g.exact.get("group.test").map(|v| v.len()).unwrap_or(0)
+        };
+        assert_eq!(list_len, 2, "同名代理重复注册应替换而不是堆成 3 条");
+        let hits = lookup_names(&t, 4);
+        assert_eq!(hits.iter().filter(|n| n.as_str() == "web-a").count(), 2);
+        assert_eq!(hits.iter().filter(|n| n.as_str() == "web-b").count(), 2);
+    }
+
+    /// https / tcpmux 与 http 共用同一张路由表与分组逻辑：三种 kind 都要
+    /// 能加入同组并轮询（旧实现三者都没读 group 字段）。
+    #[test]
+    fn group_round_robin_works_for_https_and_tcpmux_too() {
+        for kind in [VhostKind::Https, VhostKind::TcpMux] {
+            let t = VhostTable::default();
+            let a = dummy_client("kind-a");
+            let b = dummy_client("kind-b");
+            let locations: &[&str] = if kind == VhostKind::TcpMux {
+                &[""]
+            } else {
+                &["/"]
+            };
+            let mut ra = route_of(&a, "web-a", "group.test", locations);
+            Arc::get_mut(&mut ra).unwrap().kind = kind;
+            {
+                let inner = Arc::get_mut(&mut ra).unwrap();
+                inner.group = "webgrp".into();
+                inner.group_key = "k".into();
+            }
+            let mut rb = route_of(&b, "web-b", "group.test", locations);
+            Arc::get_mut(&mut rb).unwrap().kind = kind;
+            {
+                let inner = Arc::get_mut(&mut rb).unwrap();
+                inner.group = "webgrp".into();
+                inner.group_key = "k".into();
+            }
+            t.register(ra)
+                .unwrap_or_else(|e| panic!("{kind:?}: 首成员：{e}"));
+            t.register(rb)
+                .unwrap_or_else(|e| panic!("{kind:?}: 第二成员应能加入：{e}"));
+            let hits: Vec<String> = (0..4)
+                .map(|_| {
+                    t.lookup("group.test", "/", None, kind)
+                        .unwrap_or_else(|| panic!("{kind:?}: 组应命中"))
+                        .0
+                        .proxy_name
+                        .clone()
+                })
+                .collect();
+            assert_eq!(
+                hits.iter().filter(|n| n.as_str() == "web-a").count(),
+                2,
+                "{kind:?}: 应轮询到 web-a：{hits:?}"
+            );
+            assert_eq!(
+                hits.iter().filter(|n| n.as_str() == "web-b").count(),
+                2,
+                "{kind:?}: 应轮询到 web-b：{hits:?}"
+            );
+        }
     }
 }

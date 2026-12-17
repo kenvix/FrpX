@@ -665,6 +665,10 @@ async fn register_vhost(
                 req_headers: m.headers.clone(),
                 resp_headers: m.response_headers.clone(),
                 kind,
+                // http / https / tcpmux 的 `loadBalancer.group`：路由表按
+                // (kind, domain, locations, routeByHTTPUser, group) 归组轮询。
+                group: m.group.clone(),
+                group_key: m.group_key.clone(),
             }))
             .map_err(resource_conflict)?;
     }
@@ -697,7 +701,7 @@ async fn proxy_accept_loop(listener: TcpListener, remote_port: u16, registry: Ar
 const ACCEPT_BACKOFF_INITIAL: Duration = Duration::from_millis(5);
 const ACCEPT_BACKOFF_MAX: Duration = Duration::from_secs(1);
 
-fn accept_backoff(consecutive_failures: u32) -> Duration {
+pub(super) fn accept_backoff(consecutive_failures: u32) -> Duration {
     let shift = consecutive_failures.saturating_sub(1).min(16);
     ACCEPT_BACKOFF_INITIAL
         .saturating_mul(1u32 << shift)

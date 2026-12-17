@@ -1236,6 +1236,8 @@ mod tests {
             req_headers: HashMap::new(),
             resp_headers: HashMap::new(),
             kind: VhostKind::Http,
+            group: String::new(),
+            group_key: String::new(),
         })]));
 
         let (mut visitor, srv) = duplex(64 * 1024);
@@ -1302,6 +1304,8 @@ mod tests {
             req_headers: HashMap::new(),
             resp_headers: HashMap::new(),
             kind: VhostKind::Http,
+            group: String::new(),
+            group_key: String::new(),
         })]));
 
         let (mut visitor, srv) = duplex(64 * 1024);
@@ -1376,6 +1380,8 @@ mod tests {
             req_headers: HashMap::new(),
             resp_headers: HashMap::new(),
             kind: VhostKind::Http,
+            group: String::new(),
+            group_key: String::new(),
         })]));
 
         let (mut visitor, srv) = duplex(64 * 1024);
@@ -1450,6 +1456,8 @@ mod tests {
             req_headers: HashMap::new(),
             resp_headers: HashMap::new(),
             kind: VhostKind::Http,
+            group: String::new(),
+            group_key: String::new(),
         })]));
 
         let (mut visitor, srv) = duplex(64 * 1024);
@@ -1506,6 +1514,8 @@ mod tests {
             req_headers: HashMap::new(),
             resp_headers: HashMap::new(),
             kind: VhostKind::Http,
+            group: String::new(),
+            group_key: String::new(),
         })]));
 
         let (mut visitor, srv) = duplex(64 * 1024);

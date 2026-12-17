@@ -229,9 +229,13 @@ pub async fn try_knock(
     }
 }
 
-/// 签发并登记一张一次性续传令牌，返回令牌原文。
+/// 签发并登记一张一次性续传令牌，返回 `(令牌原文, 签发代次)`。
 ///
 /// 返回 `None` 表示当前配置没开续传能力，不需要令牌。
+///
+/// 调用方应把 `generation` 记到对应会话的
+/// [`ClientState::set_resume_token_generation`](crate::pool::ClientState::set_resume_token_generation)
+/// 上：会话最终回收时只丢弃这一代，避免删掉同一 session 刚重新签发的新令牌。
 ///
 /// `ttl_secs` 应传 [`NLinkRuntime::resume_token_ttl_secs`]（=
 /// `max(2 × resume_ttl, 1 小时)`），而不是 `resume_ttl` 本身：令牌要在整个
@@ -247,7 +251,7 @@ pub fn issue_resume_token(
     user: &str,
     client_id: &str,
     ttl_secs: u64,
-) -> Option<String> {
+) -> Option<(String, u64)> {
     if !rt
         .features
         .active()
@@ -258,8 +262,10 @@ pub fn issue_resume_token(
     let ttl = std::time::Duration::from_secs(ttl_secs.max(1));
     let now = std::time::SystemTime::now();
     let tok = rt.resume_key.issue(session, user, client_id, ttl, now);
-    rt.resume_tokens.issue(session, tok.clone(), ttl);
-    Some(tok)
+    let generation = rt
+        .resume_tokens
+        .issue_with_generation(session, tok.clone(), ttl);
+    Some((tok, generation))
 }
 
 /// 处理一条来自客户端的扩展帧（控制连接上）。

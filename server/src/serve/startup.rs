@@ -403,9 +403,15 @@ pub async fn serve_on_with(
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 ticker.tick().await;
-                let n = reg.sweep_suspended();
-                if n > 0 {
-                    debug!(reclaimed = n, "回收过期的 NLink 续传会话");
+                // Round 10：除了过期暂停会话，还要 sweep 续传令牌 / 续传元数据表
+                // —— `PendingTokens` 的条目带 1h TTL，只靠下一次令牌操作顺带
+                // 清理的话，登录 churn 停止后过期条目会滞留到进程结束。
+                let (sessions, tokens, resume_meta) = reg.sweep_expired();
+                if sessions > 0 || tokens > 0 || resume_meta > 0 {
+                    debug!(
+                        reclaimed = sessions,
+                        tokens, resume_meta, "回收过期的 NLink 续传状态"
+                    );
                 }
             }
         });
@@ -769,34 +775,59 @@ pub async fn serve_on_with(
         ));
     }
 
-    let shutdown = util::shutdown_signal();
-    tokio::pin!(shutdown);
+    // Round 10：主控制监听器的 accept 错误**不能** `?` 出去 —— 一次瞬态
+    // EMFILE / WSAECONNRESET 会让 `serve_on_with` 返回 Err，`StartupTasks::drop`
+    // 随即 abort 掉 vhost / QUIC / KCP / 面板 / SSH 全部监听器，整个进程退出。
+    // 与其它监听循环一致：记日志、有界指数退避、继续监听。
+    serve_main_accept_loop_with(|| listener.accept(), cfg, registry, util::shutdown_signal()).await
+}
 
+/// 主控制端口的 accept 循环本体（`accept` 参数化以便测试注入瞬时错误）。
+///
+/// 与 `register::proxy_accept_loop_with` 同口径：连续失败从 5ms 指数退避到
+/// 1s 封顶；成功一次就清零。错误只记 warn，绝不 `?` 出去 —— 否则一次
+/// `EMFILE` 就会让 `StartupTasks::drop` 把全部监听任务 abort 掉。
+async fn serve_main_accept_loop_with<F, Fut, S>(
+    mut accept: F,
+    cfg: Arc<ServerConfig>,
+    registry: Arc<Registry>,
+    shutdown: S,
+) -> Result<()>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<
+        Output = std::io::Result<(tokio::net::TcpStream, std::net::SocketAddr)>,
+    >,
+    S: std::future::Future<Output = ()>,
+{
+    let mut consecutive_failures: u32 = 0;
+    tokio::pin!(shutdown);
     loop {
         tokio::select! {
-            accepted = listener.accept() => {
-                let (stream, peer) = accepted.context("accept 失败")?;
-                // 小包（控制消息 / yamux / 工作连接握手）不能被 Nagle +
-                // delayed ACK 拖几十毫秒。
-                if let Err(e) = stream.set_nodelay(true) {
-                    debug!(%peer, "设置主端口 TCP_NODELAY 失败：{e}");
-                }
-                // 主端口 TCP keepalive（官方 `tcpKeepalive`：
-                // 官方在 `bind_port` 主监听器上 `SetKeepAlive`，作用范围一致）。
-                // `0` = 不打开（项目约定）。
-                if cfg.tcp_keepalive > 0 {
-                    if let Err(e) = util::set_tcp_keepalive(&stream, cfg.tcp_keepalive) {
-                        warn!(
-                            %peer,
-                            "设置 TCP keepalive 失败（tcpKeepalive = {} 秒）：{e}",
-                            cfg.tcp_keepalive
-                        );
+            accepted = accept() => match accepted {
+                Ok((stream, peer)) => {
+                    consecutive_failures = 0;
+                    // 小包（控制消息 / yamux / 工作连接握手）不能被 Nagle +
+                    // delayed ACK 拖几十毫秒。
+                    if let Err(e) = stream.set_nodelay(true) {
+                        debug!(%peer, "设置主端口 TCP_NODELAY 失败：{e}");
                     }
-                }
-                let cfg = cfg.clone();
-                let registry = registry.clone();
-                tokio::spawn(async move {
-                    if let Err(e) = handle_conn(stream, peer, cfg, registry).await {
+                    // 主端口 TCP keepalive（官方 `tcpKeepalive`：
+                    // 官方在 `bind_port` 主监听器上 `SetKeepAlive`，作用范围一致）。
+                    // `0` = 不打开（项目约定）。
+                    if cfg.tcp_keepalive > 0 {
+                        if let Err(e) = util::set_tcp_keepalive(&stream, cfg.tcp_keepalive) {
+                            warn!(
+                                %peer,
+                                "设置 TCP keepalive 失败（tcpKeepalive = {} 秒）：{e}",
+                                cfg.tcp_keepalive
+                            );
+                        }
+                    }
+                    let cfg = cfg.clone();
+                    let registry = registry.clone();
+                    tokio::spawn(async move {
+                        if let Err(e) = handle_conn(stream, peer, cfg, registry).await {
                         // **限流这条 WARN**。
                         //
                         // # 原先为什么错了
@@ -826,13 +857,30 @@ pub async fn serve_on_with(
                         // 第一版只做速率限制（20 条/秒），实测**对慢速打无效**
                         //   —— 攻击者把速率压到配额以下就绕过了（仍有 12.5× 放大）。
                         //   详见 `CONN_END_LOG` 的文档注释。
-                        let d = CONN_END_LOG.observe();
-                        if d.emit() {
-                            warn!(%peer, "连接结束：{e:#}{}", d.suffix());
+                            let d = CONN_END_LOG.observe();
+                            if d.emit() {
+                                warn!(%peer, "连接结束：{e:#}{}", d.suffix());
+                            }
+                        }
+                    });
+                }
+                Err(e) => {
+                    consecutive_failures = consecutive_failures.saturating_add(1);
+                    let delay = super::register::accept_backoff(consecutive_failures);
+                    warn!(
+                        error = %e,
+                        retry_ms = delay.as_millis() as u64,
+                        "主控制监听 accept 失败，退避后继续监听"
+                    );
+                    tokio::select! {
+                        _ = tokio::time::sleep(delay) => {}
+                        _ = &mut shutdown => {
+                            info!("服务端已停止");
+                            break;
                         }
                     }
-                });
-            }
+                }
+            },
             _ = &mut shutdown => {
                 info!("服务端已停止");
                 break;
@@ -912,4 +960,84 @@ pub fn ensure_protocol(cfg: &ServerConfig) -> Result<()> {
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Round 10：主控制监听的 `accept` 遇到一次瞬时错误（如 EMFILE /
+    /// WSAECONNRESET）时，必须退避后继续 accept，而不是让 `serve_on_with`
+    /// 返回 Err —— 后者会触发 `StartupTasks::drop`，把全部监听器一起 abort。
+    ///
+    /// 旧实现是 `accepted.context("accept 失败")?`，一次错误就退出整个服务。
+    #[tokio::test]
+    async fn main_accept_error_backs_off_and_keeps_accepting() {
+        let listener = Arc::new(TcpListener::bind("127.0.0.1:0").await.expect("bind"));
+        let addr = listener.local_addr().expect("local_addr");
+        let calls = Arc::new(AtomicUsize::new(0));
+
+        let calls2 = calls.clone();
+        let listener2 = listener.clone();
+        let handle = tokio::spawn(serve_main_accept_loop_with(
+            move || {
+                let calls2 = calls2.clone();
+                let listener2 = listener2.clone();
+                async move {
+                    let n = calls2.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 {
+                        // EMFILE 的错误码（Linux 24 / WSAEMFILE 10024 同理），
+                        // 这里只用作注入的任意瞬时错误。
+                        Err(std::io::Error::from_raw_os_error(24))
+                    } else {
+                        listener2.accept().await
+                    }
+                }
+            },
+            Arc::new(ServerConfig::default()),
+            Arc::new(Registry::unlimited()),
+            std::future::pending::<()>(),
+        ));
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while calls.load(Ordering::SeqCst) < 2 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("accept 报错后主循环必须继续重试，而不是退出整个监听");
+
+        // 第二次 accept 成功返回后，循环应继续调用第三次 accept。
+        let _client = tokio::net::TcpStream::connect(addr)
+            .await
+            .expect("连接主端口");
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while calls.load(Ordering::SeqCst) < 3 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("accept 成功后主循环应继续接受后续连接");
+
+        handle.abort();
+        let _ = handle.await;
+    }
+
+    /// 连续失败时退避必须有界（5ms → 1s），不能无限增长或退化成忙等。
+    #[test]
+    fn main_accept_backoff_is_bounded() {
+        assert_eq!(
+            crate::serve::register::accept_backoff(1),
+            Duration::from_millis(5)
+        );
+        assert_eq!(
+            crate::serve::register::accept_backoff(2),
+            Duration::from_millis(10)
+        );
+        assert_eq!(
+            crate::serve::register::accept_backoff(100),
+            Duration::from_secs(1)
+        );
+    }
 }
