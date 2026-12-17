@@ -558,6 +558,7 @@ where
                 leftover,
                 route.client.proxy_flags(&route.proxy_name),
                 registry.security().auth_cfg.token.as_str(),
+                route.client.proxy_bandwidth_limiter(&route.proxy_name),
             );
             upstream.write_all(&req.to_bytes()).await?;
             let prefetched = io.take_buffered();
@@ -582,6 +583,7 @@ where
             leftover,
             route.client.proxy_flags(&route.proxy_name),
             registry.security().auth_cfg.token.as_str(),
+            route.client.proxy_bandwidth_limiter(&route.proxy_name),
         );
         upstream.write_all(&req.to_bytes()).await?;
         if !body.is_empty() {

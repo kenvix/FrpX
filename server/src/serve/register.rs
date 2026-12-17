@@ -284,6 +284,7 @@ async fn register_visitor_proxy(
     client.add_proxy(m.proxy_name.clone(), None, slot);
     // 把数据面标志记下来，工作连接那一侧要用它决定是否解密/解压
     client.set_proxy_flags(&m.proxy_name, m.use_encryption, m.use_compression);
+    client.set_proxy_bandwidth(&m.proxy_name, &m.bandwidth_limit, &m.bandwidth_limit_mode);
     client.set_proxy_type(&m.proxy_name, &m.proxy_type);
     // 与官方 frps 一致：visitor 类代理没有公网地址，remote_addr 留空
     Ok(String::new())
@@ -381,6 +382,7 @@ async fn register_tcp(
 
         client.add_proxy(m.proxy_name.clone(), Some(remote_port), slot);
         client.set_proxy_flags(&m.proxy_name, m.use_encryption, m.use_compression);
+        client.set_proxy_bandwidth(&m.proxy_name, &m.bandwidth_limit, &m.bandwidth_limit_mode);
         client.set_proxy_type(&m.proxy_name, &m.proxy_type);
         return Ok(format!("{proxy_host}:{remote_port}"));
     }
@@ -487,6 +489,7 @@ async fn register_udp(
         client.add_proxy(m.proxy_name.clone(), Some(remote_port), slot);
         // udp 此前漏记数据面标志与代理类型。
         client.set_proxy_flags(&m.proxy_name, m.use_encryption, m.use_compression);
+        client.set_proxy_bandwidth(&m.proxy_name, &m.bandwidth_limit, &m.bandwidth_limit_mode);
         client.set_proxy_type(&m.proxy_name, &m.proxy_type);
         return Ok(format!("{proxy_host}:{remote_port}/udp"));
     }
@@ -610,6 +613,7 @@ async fn register_vhost(
     // 工作连接上是密文，而 vhost 转发路径按明文透传（还不做解压），
     // 表现为"隧道建立了、页面空白或连接超时"，日志里却没有任何报错。
     client.set_proxy_flags(&m.proxy_name, m.use_encryption, m.use_compression);
+    client.set_proxy_bandwidth(&m.proxy_name, &m.bandwidth_limit, &m.bandwidth_limit_mode);
     client.set_proxy_type(&m.proxy_name, &m.proxy_type);
     Ok(domains
         .iter()
@@ -730,6 +734,7 @@ async fn proxy_accept_loop(listener: TcpListener, remote_port: u16, registry: Ar
                         let (e, _) = client.proxy_flags(&backend.proxy_name);
                         e.then(|| nfrp_common::frp::v1::derive_key(sec.auth_cfg.token.as_bytes()))
                     },
+                    bandwidth_limiter: client.proxy_bandwidth_limiter(&backend.proxy_name),
                     remote_port,
                     stream: Box::pin(stream),
                     peer,
@@ -1016,5 +1021,51 @@ mod tests {
             .await
             .expect("UDP socket 应已随任务退出而释放");
         drop(again);
+    }
+
+    /// Round 5：注册时要把 `NewProxy` 的带宽字段存进 ClientState，并且
+    /// 只有 `server` 模式才创建 frps 侧的共享限流器。`client` / 默认模式
+    /// 必须返回 `None`，否则会与 frpc 的本地限流叠加。
+    #[tokio::test]
+    async fn register_proxy_按模式保存带宽限流器() {
+        let registry = Arc::new(Registry::unlimited());
+        let cfg = bound_config("32200-32210");
+
+        let server_client = test_client(&registry, "alice", Limit::unlimited());
+        let server_mode = NewProxy {
+            bandwidth_limit: "40KB".into(),
+            bandwidth_limit_mode: "server".into(),
+            ..proxy("tcp", "bw-server", 32200)
+        };
+        register_proxy(&cfg, &registry, &server_client, &server_mode)
+            .await
+            .expect("server 模式代理应注册成功");
+        assert_eq!(
+            server_client.proxy_bandwidth("bw-server"),
+            (40 * 1024, "server".to_string())
+        );
+        let limiter = server_client
+            .proxy_bandwidth_limiter("bw-server")
+            .expect("server 模式必须创建共享限流器");
+        assert_eq!(limiter.rate(), 40 * 1024);
+        close_proxy_by_name(&registry, &server_client, "bw-server");
+
+        let client_mode = NewProxy {
+            bandwidth_limit: "40KB".into(),
+            bandwidth_limit_mode: "client".into(),
+            ..proxy("tcp", "bw-client", 32201)
+        };
+        register_proxy(&cfg, &registry, &server_client, &client_mode)
+            .await
+            .expect("client 模式代理应注册成功");
+        assert_eq!(
+            server_client.proxy_bandwidth("bw-client"),
+            (40 * 1024, "client".to_string())
+        );
+        assert!(
+            server_client.proxy_bandwidth_limiter("bw-client").is_none(),
+            "client 模式应由 frpc 限流，frps 不能重复限流"
+        );
+        close_proxy_by_name(&registry, &server_client, "bw-client");
     }
 }

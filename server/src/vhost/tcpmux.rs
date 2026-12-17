@@ -222,6 +222,7 @@ pub(super) async fn handle_tcpmux(
         leftover,
         route.client.proxy_flags(&route.proxy_name),
         registry.security().auth_cfg.token.as_str(),
+        route.client.proxy_bandwidth_limiter(&route.proxy_name),
     );
 
     // 开场白：透传模式把 CONNECT 请求转过去（由内网服务回 200），

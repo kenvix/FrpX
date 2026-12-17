@@ -112,6 +112,7 @@ pub(super) async fn handle_https(
         leftover,
         route.client.proxy_flags(&route.proxy_name),
         registry.security().auth_cfg.token.as_str(),
+        route.client.proxy_bandwidth_limiter(&route.proxy_name),
     );
     upstream.write_all(&hello_bytes).await?;
     upstream.flush().await?;

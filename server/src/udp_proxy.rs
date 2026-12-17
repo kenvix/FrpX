@@ -128,6 +128,9 @@ pub fn spawn(
                 }
             };
             let (use_encryption, use_compression) = client.proxy_flags(&proxy_name);
+            // `bandwidthLimitMode=server` 的代理在此取得共享令牌桶；
+            // 默认 / client 模式为 None（由 frpc 限流）。
+            let bandwidth_limiter = client.proxy_bandwidth_limiter(&proxy_name);
             if let Err(e) = run_session(
                 work.conn,
                 udp.clone(),
@@ -136,6 +139,7 @@ pub fn spawn(
                 packet_size,
                 use_encryption,
                 use_compression,
+                bandwidth_limiter,
             )
             .await
             {
@@ -154,6 +158,7 @@ pub fn spawn(
 /// 一条 UDP 工作连接的生命周期：双向搬运 + 心跳。
 ///
 /// 新增 `sec`，用于在**每个数据报**上做 ACL 判定。
+#[allow(clippy::too_many_arguments)]
 async fn run_session(
     mut conn: FrpConn,
     udp: Arc<UdpSocket>,
@@ -162,6 +167,7 @@ async fn run_session(
     packet_size: usize,
     use_encryption: bool,
     use_compression: bool,
+    bandwidth_limiter: Option<Arc<nfrp_common::throttle::SharedLimiter>>,
 ) -> Result<()> {
     conn.send_msg(&FrpMessage::StartWorkConn(StartWorkConn {
         proxy_name: proxy_name.to_string(),
@@ -312,6 +318,10 @@ async fn run_session(
                                 }
                                 continue;
                             }
+                            let n = pkt.payload().len() as u64;
+                            if let Some(lim) = &bandwidth_limiter {
+                                lim.take(n).await;
+                            }
                             if let Err(e) = udp.send_to(pkt.payload(), dst).await {
                                 debug!(%dst, "UDP 回写访客失败：{e}");
                             }
@@ -327,6 +337,9 @@ async fn run_session(
             }
             // 访客 → 客户端
             Some(pkt) = to_client_rx.recv() => {
+                if let Some(lim) = &bandwidth_limiter {
+                    lim.take(pkt.payload().len() as u64).await;
+                }
                 if let Err(e) = conn.send_msg(&FrpMessage::UdpPacket(pkt)).await {
                     break Err(e).context("UDP 报文写往工作连接失败");
                 }

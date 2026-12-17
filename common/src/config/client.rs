@@ -1101,9 +1101,9 @@ remote_port = 6000
 # custom_domains = ["home.example.com"]
 
 # ---- 带宽限流（原版 frp 叫 [proxies.transport] bandwidthLimit）----
-# 单位是字节/秒，写法 `KB`=1000、`KiB`=1024。留空或 0 表示不限。
+# 单位是字节/秒，写法 `KB`=1024、`KiB`=1024（与官方一致，非 1000 进制）。留空或 0 表示不限。
 # bandwidth_limit = "25MB"
-# bandwidth_limit_mode = "server"   # client（默认）/ server：限流在哪一端执行
+# bandwidth_limit_mode = "server"   # client（默认）/ server：只由该端执行限流，另一端不重复
 
 # ---- 代理级元数据（原版 frp 叫 [proxies.metadatas]）----
 # 注意和顶层 [metadatas] 是两回事：顶层那份进登录消息（平台靠它认隧道），

@@ -17,11 +17,14 @@ use std::{
 
 use portable_atomic::AtomicU64;
 
-use nfrp_common::frp::{
-    conn::FrpConn,
-    msg::{FrpMessage, NfrpCaps},
-    stream::BoxStream,
-    WireVersion,
+use nfrp_common::{
+    frp::{
+        conn::FrpConn,
+        msg::{FrpMessage, NfrpCaps},
+        stream::BoxStream,
+        WireVersion,
+    },
+    throttle::{self, SharedLimiter},
 };
 use tokio::sync::mpsc;
 
@@ -108,6 +111,13 @@ pub struct PendingUser {
     pub use_encryption: bool,
     /// 数据面是否压缩（`NewProxy.use_compression`）。
     pub use_compression: bool,
+    /// 服务端在该代理上执行的共享带宽限流器。
+    ///
+    /// 只有 `bandwidth_limit_mode == "server"` 且限额 > 0 时才是 `Some`。
+    /// 句柄按**代理**创建并保存在 [`ClientState`]：官方 frp 的 `rate.Limiter`
+    /// 是每条代理一个，同一代理的所有工作连接（以及上下行）共用一份额度，
+    /// 所以这里传 `Arc` 而不是解析后的速率。
+    pub bandwidth_limiter: Option<Arc<SharedLimiter>>,
     /// 已派生的数据面密钥（仅在 `use_encryption` 时是 `Some`）。
     ///
     /// 这里直接存**派生结果**而不是 token 本身：bridge 那一层不该接触明文 token。
@@ -177,6 +187,14 @@ struct ProxyEntry {
     use_encryption: bool,
     /// 数据面是否压缩（来自 `NewProxy.use_compression`）。
     use_compression: bool,
+    /// 带宽上限（bytes/s，0 = 不限或由客户端限流）。
+    ///
+    /// 仅作登记 / 展示 / 测试用；实际 relay 用的是 `bandwidth_limiter`。
+    bandwidth_limit: u64,
+    /// 限流模式：`server` 时由 frps 执行，其余（空 / `client`）由 frpc 执行。
+    bandwidth_limit_mode: String,
+    /// `mode == server` 且限额 > 0 时创建的共享令牌桶；多条连接共用。
+    bandwidth_limiter: Option<Arc<SharedLimiter>>,
     /// 代理类型（`tcp` / `http` / `stcp` ...）。给 `NewUserConn` 插件用。
     proxy_type: String,
     /// 注册时回给客户端的 `remote_addr` 文案。
@@ -667,6 +685,9 @@ impl ClientState {
                     // 由 `set_proxy_flags` 回填（注册时从 NewProxy 消息取）
                     use_encryption: false,
                     use_compression: false,
+                    bandwidth_limit: 0,
+                    bandwidth_limit_mode: String::new(),
+                    bandwidth_limiter: None,
                     proxy_type: String::new(),
                     remote_addr: String::new(),
                     signature: String::new(),
@@ -704,6 +725,47 @@ impl ClientState {
             e.use_encryption = enc;
             e.use_compression = comp;
         }
+    }
+
+    /// 回填某条代理的带宽配置（注册时从 `NewProxy` 取）。
+    ///
+    /// 只有 `server` 模式且限额能解析成正数时才创建共享令牌桶 ——
+    /// 与官方 `server/proxy/proxy.go` 的 `NewProxy` 完全一致：默认 / `client`
+    /// 模式下 frps 不能自己再造一个 limiter，否则会和客户端双重限流。
+    pub fn set_proxy_bandwidth(&self, name: &str, bandwidth_limit: &str, mode: &str) {
+        let bytes = throttle::parse_bandwidth(bandwidth_limit).unwrap_or(0);
+        let mode = mode.trim().to_ascii_lowercase();
+        let limiter = if throttle::is_server_limit_mode(&mode) && bytes > 0 {
+            Some(Arc::new(SharedLimiter::new(bytes)))
+        } else {
+            None
+        };
+        let mut g = self.proxies.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(e) = g.get_mut(name) {
+            e.bandwidth_limit = bytes;
+            e.bandwidth_limit_mode = mode;
+            e.bandwidth_limiter = limiter;
+        }
+    }
+
+    /// 查某条代理登记的带宽配置：`(bytes_per_sec, mode)`。
+    ///
+    /// 代理不存在时返回 `(0, "")`（= 不限流）。
+    pub fn proxy_bandwidth(&self, name: &str) -> (u64, String) {
+        let g = self.proxies.lock().unwrap_or_else(|e| e.into_inner());
+        g.get(name)
+            .map(|e| (e.bandwidth_limit, e.bandwidth_limit_mode.clone()))
+            .unwrap_or((0, String::new()))
+    }
+
+    /// 服务端应执行的共享限流器；非 `server` 模式 / 未配限额 / 代理不存在时
+    /// 返回 `None`。
+    pub fn proxy_bandwidth_limiter(&self, name: &str) -> Option<Arc<SharedLimiter>> {
+        self.proxies
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(name)
+            .and_then(|e| e.bandwidth_limiter.clone())
     }
 
     /// 记录注册结果（回给客户端的地址 + `NewProxy` 指纹），续传复用要用。
@@ -1093,6 +1155,7 @@ mod tests {
             client_run_id: "test-run".to_string(),
             use_encryption: false,
             use_compression: false,
+            bandwidth_limiter: None,
             data_key: None,
             remote_port: 0,
             stream: Box::pin(tokio::io::empty()),
@@ -1150,6 +1213,56 @@ mod tests {
         c.add_proxy("tcp-c".into(), Some(6001), s3);
         assert_eq!(c.ports_used(), 2);
         assert_eq!(c.proxy_count(), 3);
+    }
+
+    /// Round 5：只有 `bandwidthLimitMode=server` 才由 frps 创建共享限流器；
+    /// 默认 / `client` 模式保留配置但不得自行限流（避免与 frpc 双重限流）。
+    #[test]
+    fn 代理带宽配置按模式决定是否由服务端限流() {
+        let c = dummy_client("bw-mode");
+        for name in ["srv", "srv-upper", "cli", "default", "zero", "bad"] {
+            let slot = c.reserve_proxy().expect("名额充足");
+            c.add_proxy(name.to_string(), None, slot);
+        }
+
+        c.set_proxy_bandwidth("srv", "10KB", "server");
+        assert_eq!(
+            c.proxy_bandwidth("srv"),
+            (10 * 1024, "server".to_string()),
+            "server 模式要存下解析后的字节数"
+        );
+        let limiter = c
+            .proxy_bandwidth_limiter("srv")
+            .expect("server 模式应创建限流器");
+        assert_eq!(limiter.rate(), 10 * 1024);
+        assert!(
+            Arc::ptr_eq(&limiter, &c.proxy_bandwidth_limiter("srv").unwrap()),
+            "同一代理的限流器必须共享同一个桶（否则多连接会放大总速率）"
+        );
+
+        // 大小写 / 空白按 lead 约定归一到 server。
+        c.set_proxy_bandwidth("srv-upper", "10KB", " Server ");
+        assert!(c.proxy_bandwidth_limiter("srv-upper").is_some());
+        assert_eq!(c.proxy_bandwidth("srv-upper").1, "server", "模式应规范化");
+
+        for name in ["cli", "default"] {
+            let mode = if name == "cli" { "client" } else { "" };
+            c.set_proxy_bandwidth(name, "10KB", mode);
+            assert_eq!(c.proxy_bandwidth(name).0, 10 * 1024);
+            assert!(
+                c.proxy_bandwidth_limiter(name).is_none(),
+                "{mode:?} 模式应由 frpc 限流，frps 不能重复限流"
+            );
+        }
+
+        c.set_proxy_bandwidth("zero", "0", "server");
+        assert!(c.proxy_bandwidth_limiter("zero").is_none(), "0 = 不限");
+        c.set_proxy_bandwidth("bad", "abc", "server");
+        assert!(c.proxy_bandwidth_limiter("bad").is_none(), "非法值 = 不限");
+        assert!(
+            c.proxy_bandwidth_limiter("missing").is_none(),
+            "未登记代理不 panic"
+        );
     }
 
     /// 老客户端（0.7.0 及以前）续传后只重发 `NewProxy`、不发 `ResumeCommit`：

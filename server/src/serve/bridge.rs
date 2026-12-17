@@ -1,7 +1,8 @@
 //! 配对后的双向转发与 SUDP 帧中继。
 //!
 //! 职责：`ConnGuard` 的活跃连接 / 流量 RAII 记账、共用的 `NewUserConn`
-//! 插件闸、`bridge` 的 `StartWorkConn` + 加解密 / 限流中继，以及
+//! 插件闸、`bridge` 的 `StartWorkConn` + 加解密 / NLink 限流 / 代理
+//! `bandwidthLimitMode=server` 限流中继，以及
 //! `spawn_sudp_bridge` / `sudp_bridge` / `relay_sudp_frames`。
 //!
 //! 锁顺序契约：本模块不获取 `Registry` / `ClientState` 的锁；`registry.plugins()`
@@ -19,7 +20,7 @@ use nfrp_common::{
         conn::FrpConn,
         msg::{FrpMessage, Login, StartWorkConn, UdpPacket},
     },
-    util,
+    throttle, util,
 };
 use tracing::{debug, warn};
 
@@ -175,6 +176,7 @@ pub async fn bridge(user: PendingUser, work: WorkItem, registry: &Arc<Registry>)
         use_encryption: user_enc,
         use_compression: user_comp,
         data_key: user_key,
+        bandwidth_limiter,
         ..
     } = user;
     let mut work_conn = work.conn;
@@ -230,31 +232,39 @@ pub async fn bridge(user: PendingUser, work: WorkItem, registry: &Arc<Registry>)
     // 标志来自注册时记下的 NewProxy 字段。查不到就当没配（明文透传）——
     // 绝不能“查不到就按密文解”，那会把正常流量解成垃圾。
     let (enc, comp) = (user_enc, user_comp);
+    if enc || comp {
+        debug!(proxy = %proxy, enc, comp, "服务端数据面已启用解密/解压");
+        work_stream = Box::pin(nfrp_common::frp::proxy_stream::ProxyStream::new(
+            work_stream,
+            user_key,
+            comp,
+        ));
+    }
     // NLink 限流：规则表为空时**完全走原来的路径**（零额外开销、零行为差异）。
     let nlink_rt = registry.nlink();
-    let limiter = if nlink_rt.rate_limit_enabled() {
+    let nlink_limiter = if nlink_rt.rate_limit_enabled() {
         Some(&nlink_rt.limiter)
     } else {
         None
     };
-    let relay_result = match (limiter, enc || comp) {
-        (None, true) => {
-            let key = user_key;
-            debug!(proxy = %proxy, enc, comp, "服务端数据面已启用解密/解压");
-            let mut wrapped =
-                nfrp_common::frp::proxy_stream::ProxyStream::new(work_stream, key, comp);
-            util::relay_between(&mut user_stream, &mut wrapped).await
-        }
-        (None, false) => util::relay_between(&mut user_stream, &mut work_stream).await,
-        (Some(lim), true) => {
-            let key = user_key;
-            debug!(proxy = %proxy, enc, comp, "服务端数据面已启用解密/解压（带限流）");
-            let mut wrapped =
-                nfrp_common::frp::proxy_stream::ProxyStream::new(work_stream, key, comp);
-            crate::nlink::relay_throttled(lim, &client_user, &proxy, &mut user_stream, &mut wrapped)
+    // 代理级 `bandwidthLimitMode=server`：限流器在注册时按代理创建并共享，
+    // 这里只负责把它套到工作连接上。`client` / 默认模式为 `None` —— 由
+    // frpc 自己限流，服务端绝不能重复限流。
+    //
+    // 与 NLink 规则同时命中时两个约束都生效：NLink 的 `relay_throttled`
+    // 负责 per-user/proxy 规则表，工作连接外面再套一层代理带宽令牌桶。
+    let relay_result = match (nlink_limiter, bandwidth_limiter) {
+        (Some(lim), Some(bw)) => {
+            debug!(
+                proxy = %proxy,
+                rate = bw.rate(),
+                "NLink 规则与服务端带宽限流同时生效"
+            );
+            let mut limited = throttle::ThrottledStream::new(work_stream, bw);
+            crate::nlink::relay_throttled(lim, &client_user, &proxy, &mut user_stream, &mut limited)
                 .await
         }
-        (Some(lim), false) => {
+        (Some(lim), None) => {
             crate::nlink::relay_throttled(
                 lim,
                 &client_user,
@@ -264,6 +274,15 @@ pub async fn bridge(user: PendingUser, work: WorkItem, registry: &Arc<Registry>)
             )
             .await
         }
+        (None, Some(bw)) => {
+            debug!(
+                proxy = %proxy,
+                rate = bw.rate(),
+                "服务端带宽限流已启用（bandwidthLimitMode=server）"
+            );
+            throttle::relay_throttled_shared(user_stream, work_stream, bw).await
+        }
+        (None, None) => util::relay_between(&mut user_stream, &mut work_stream).await,
     };
 
     match relay_result {
@@ -288,6 +307,7 @@ pub async fn bridge(user: PendingUser, work: WorkItem, registry: &Arc<Registry>)
 /// * 服务端只是把**整条 `UdpPacket` 帧（含 `remote_addr`）**原样在两端之间搬过来，
 ///   不解析 payload —— 这样 provider 侧仍能按 `remote_addr` 把响应写回正确的本地应用；
 /// * UDP 编码（JSON / 二进制）必须跟控制会话协商值一致。
+#[allow(clippy::too_many_arguments)]
 pub(super) fn spawn_sudp_bridge(
     conn: FrpConn,
     work: WorkItem,
@@ -295,6 +315,7 @@ pub(super) fn spawn_sudp_bridge(
     ctx: NewUserConnCtx,
     use_encryption: bool,
     use_compression: bool,
+    bandwidth_limiter: Option<Arc<throttle::SharedLimiter>>,
     slot: crate::pool::ConnSlot,
 ) {
     tokio::spawn(async move {
@@ -305,8 +326,16 @@ pub(super) fn spawn_sudp_bridge(
             debug!(proxy = %ctx.proxy, "SUDP visitor 被 HTTP 插件拒绝：{e:#}");
             return;
         }
-        if let Err(e) =
-            sudp_bridge(conn, work, &registry, &ctx, use_encryption, use_compression).await
+        if let Err(e) = sudp_bridge(
+            conn,
+            work,
+            &registry,
+            &ctx,
+            use_encryption,
+            use_compression,
+            bandwidth_limiter,
+        )
+        .await
         {
             debug!("SUDP 转发结束：{e:#}");
         }
@@ -320,6 +349,7 @@ async fn sudp_bridge(
     ctx: &NewUserConnCtx,
     use_encryption: bool,
     use_compression: bool,
+    bandwidth_limiter: Option<Arc<throttle::SharedLimiter>>,
 ) -> Result<()> {
     let mut provider_conn = work.conn;
 
@@ -364,7 +394,7 @@ async fn sudp_bridge(
     //
     // 双向搬运整条 UdpPacket 帧（含 remote_addr），直到任一端断开。
     // 注意这里按值交出连接：relay_sudp_frames 内部要把每条连接独占给一个协程。
-    let (up, down) = relay_sudp_frames(visitor_conn, provider_conn).await?;
+    let (up, down) = relay_sudp_frames(visitor_conn, provider_conn, bandwidth_limiter).await?;
     debug!(proxy = %ctx.proxy, "SUDP 转发结束：上行 {up}B / 下行 {down}B");
     guard.record_bytes(up, down);
     drop(guard);
@@ -382,7 +412,11 @@ async fn sudp_bridge(
 /// 协程 A 独占 visitor 连接、协程 B 独占 provider 工作连接，两者用两条 mpsc
 /// 通道交换报文。任一端退出会 drop 掉自己那侧的 sender，对侧 `recv` 因此
 /// 返回 `None` 而连锁收工，不会留下半边悬挂。
-async fn relay_sudp_frames(a: FrpConn, b: FrpConn) -> Result<(u64, u64)> {
+async fn relay_sudp_frames(
+    a: FrpConn,
+    b: FrpConn,
+    bandwidth_limiter: Option<Arc<throttle::SharedLimiter>>,
+) -> Result<(u64, u64)> {
     use portable_atomic::{AtomicU64, Ordering};
     use tokio::sync::mpsc;
 
@@ -400,6 +434,7 @@ async fn relay_sudp_frames(a: FrpConn, b: FrpConn) -> Result<(u64, u64)> {
         let tx = to_b_tx;
         let mut rx = to_a_rx;
         let down = std::sync::Arc::clone(&down);
+        let bandwidth_limiter = bandwidth_limiter.clone();
         async move {
             loop {
                 tokio::select! {
@@ -415,6 +450,9 @@ async fn relay_sudp_frames(a: FrpConn, b: FrpConn) -> Result<(u64, u64)> {
                     pkt = rx.recv() => match pkt {
                         Some(pkt) => {
                             let n = pkt.payload().len() as u64;
+                            if let Some(lim) = &bandwidth_limiter {
+                                lim.take(n).await;
+                            }
                             if a.send_msg(&FrpMessage::UdpPacket(pkt)).await.is_err() {
                                 break;
                             }
@@ -434,6 +472,7 @@ async fn relay_sudp_frames(a: FrpConn, b: FrpConn) -> Result<(u64, u64)> {
         let tx = to_a_tx;
         let mut rx = to_b_rx;
         let up = std::sync::Arc::clone(&up);
+        let bandwidth_limiter = bandwidth_limiter.clone();
         async move {
             loop {
                 tokio::select! {
@@ -448,6 +487,9 @@ async fn relay_sudp_frames(a: FrpConn, b: FrpConn) -> Result<(u64, u64)> {
                     pkt = rx.recv() => match pkt {
                         Some(pkt) => {
                             let n = pkt.payload().len() as u64;
+                            if let Some(lim) = &bandwidth_limiter {
+                                lim.take(n).await;
+                            }
                             if b.send_msg(&FrpMessage::UdpPacket(pkt)).await.is_err() {
                                 break;
                             }

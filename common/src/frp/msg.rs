@@ -239,6 +239,10 @@ pub struct NewProxy {
     pub bandwidth_limit: String,
     /// 限流在哪一端执行：`client`（默认）/ `server`。
     ///
+    /// frps 只有在收到的 `bandwidth_limit_mode == "server"` 且
+    /// `bandwidth_limit > 0` 时才建代理级 limiter；空值 / `client` 都交给
+    /// frpc 本地限流（官方 `server/proxy/proxy.go` 的 `NewProxy`）。
+    ///
     /// 官方 frpc **只在值不等于默认的 `client` 时才发**
     /// （`MarshalToMsg` 里写着 `if c.Transport.BandwidthLimitMode != "client"`）。
     /// 所以发之前必须把 `client` 归一化成空串，否则报文和官方 frpc 不一致。

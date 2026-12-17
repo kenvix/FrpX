@@ -582,6 +582,9 @@ pub(super) async fn handle_visitor(
     }
 
     // 6) 先回成功（官方 frps 也是先 PutConn 再回 ok，之后才去池里取工作连接）
+    // Visitor 的 visitor 连接继承其控制会话协商出的 UDP 报文编码（SUDP
+    // 二进制 codec 是 v2 握手协商 / v1 私有能力回显的结果）。
+    conn.set_udp_codec(session.udp_codec_is_binary());
     conn.send_msg(&FrpMessage::NewVisitorConnResp(NewVisitorConnResp {
         proxy_name: proxy_name.clone(),
         error: String::new(),
@@ -630,6 +633,7 @@ pub(super) async fn handle_visitor(
             client_run_id: entry.client.run_id(),
             remote_addr: SocketAddr::from(([0, 0, 0, 0], 0)).to_string(),
         };
+        let bandwidth_limiter = entry.client.proxy_bandwidth_limiter(&proxy_name);
         spawn_sudp_bridge(
             conn,
             work,
@@ -637,6 +641,7 @@ pub(super) async fn handle_visitor(
             gate,
             enc,
             comp,
+            bandwidth_limiter,
             slot.expect("SUDP 连接名额已在前面检查为非空"),
         );
         return Ok(());
@@ -654,6 +659,7 @@ pub(super) async fn handle_visitor(
         use_encryption,
         use_compression,
         data_key,
+        bandwidth_limiter: entry.client.proxy_bandwidth_limiter(&proxy_name),
         // visitor 没有公网端口概念
         remote_port: 0,
         stream: Box::pin(PrefixedStream::new(leftover, stream)),

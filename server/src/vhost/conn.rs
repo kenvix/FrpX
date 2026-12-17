@@ -14,7 +14,7 @@
 
 use std::sync::Arc;
 
-use nfrp_common::frp::stream::PrefixedStream;
+use nfrp_common::{frp::stream::PrefixedStream, throttle};
 
 use crate::{
     limits::Permit,
@@ -29,6 +29,10 @@ use crate::{
 ///
 /// `flags` 是 `(useEncryption, useCompression)`，由调用方从
 /// `ClientState::proxy_flags(proxy_name)` 取（注册时记下）。
+/// `bandwidth_limiter` 来自 `ClientState::proxy_bandwidth_limiter(proxy_name)`：
+/// 只有 `bandwidthLimitMode=server` 的代理才会有值；套在加密 / 压缩流的
+/// **外层**（与官方 frps 把 limiter 包在 workConn 最外层一致），读写共用
+/// 同一个令牌桶。
 ///
 /// vhost 的三条转发路径（http / https / tcpmux）此前都是**直接对
 /// 原始工作连接做中继**，`useEncryption` / `useCompression` 被完全忽略。
@@ -43,17 +47,23 @@ pub(super) fn wrap_work_stream(
     leftover: Vec<u8>,
     flags: (bool, bool),
     token: &str,
+    bandwidth_limiter: Option<Arc<throttle::SharedLimiter>>,
 ) -> nfrp_common::frp::stream::BoxStream {
     let (enc, comp) = flags;
-    if !enc && !comp {
-        return Box::pin(PrefixedStream::new(leftover, stream));
+    let inner: nfrp_common::frp::stream::BoxStream = if !enc && !comp {
+        Box::pin(PrefixedStream::new(leftover, stream))
+    } else {
+        let key = enc.then(|| nfrp_common::frp::v1::derive_key(token.as_bytes()));
+        Box::pin(nfrp_common::frp::proxy_stream::ProxyStream::new(
+            PrefixedStream::new(leftover, stream),
+            key,
+            comp,
+        ))
+    };
+    match bandwidth_limiter {
+        Some(limiter) => Box::pin(throttle::ThrottledStream::new(inner, limiter)),
+        None => inner,
     }
-    let key = enc.then(|| nfrp_common::frp::v1::derive_key(token.as_bytes()));
-    Box::pin(nfrp_common::frp::proxy_stream::ProxyStream::new(
-        PrefixedStream::new(leftover, stream),
-        key,
-        comp,
-    ))
 }
 
 /// 累计一次转发的流量。
@@ -213,7 +223,8 @@ mod tests {
 
         // 服务端侧：被测包装（没有 leftover —— 开了加密时 leftover 必须是密文，
         // 明文前缀单独由下一条测试覆盖）
-        let mut server = wrap_work_stream(Box::pin(server_side), Vec::new(), (true, true), token);
+        let mut server =
+            wrap_work_stream(Box::pin(server_side), Vec::new(), (true, true), token, None);
 
         // 客户端 -> 服务端
         client.write_all(b"hello vhost").await.unwrap();
@@ -244,6 +255,7 @@ mod tests {
             b"PRE".to_vec(),
             (false, false),
             "unused",
+            None,
         );
         let mut client = client_side;
 
@@ -256,5 +268,38 @@ mod tests {
         let mut got = [0u8; 5];
         server.read_exact(&mut got).await.unwrap();
         assert_eq!(&got, b"later", "前缀之后的数据必须照常可读");
+    }
+
+    /// vhost 的 HTTP / HTTPS / tcpmux 转发都走 `wrap_work_stream`；
+    /// `bandwidthLimitMode=server` 时它必须真的把代理限流器套到工作连接上。
+    #[tokio::test]
+    async fn vhost_工作连接按代理带宽限流() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let limiter = Arc::new(throttle::SharedLimiter::new(40_000));
+        let (server_side, mut client_side) = tokio::io::duplex(256 * 1024);
+        let mut server = wrap_work_stream(
+            Box::pin(server_side),
+            Vec::new(),
+            (false, false),
+            "unused",
+            Some(limiter),
+        );
+        let payload = vec![0x33u8; 20_000];
+        let payload_for_writer = payload.clone();
+        let t0 = std::time::Instant::now();
+        let writer = tokio::spawn(async move {
+            client_side.write_all(&payload_for_writer).await.unwrap();
+            client_side.shutdown().await.unwrap();
+        });
+        let mut got = vec![0u8; payload.len()];
+        server.read_exact(&mut got).await.unwrap();
+        writer.await.unwrap();
+        assert_eq!(got, payload, "限流不能丢字节");
+        assert!(
+            t0.elapsed() >= std::time::Duration::from_millis(300),
+            "40KB/s 读 20KB 应等待约 0.5 秒，实际 {:?}",
+            t0.elapsed()
+        );
     }
 }

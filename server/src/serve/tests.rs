@@ -41,6 +41,7 @@ pub(crate) fn test_pending(proxy: &str, slot: Option<ConnSlot>) -> PendingUser {
         client_run_id: "test-run".to_string(),
         use_encryption: false,
         use_compression: false,
+        bandwidth_limiter: None,
         data_key: None,
         remote_port: 0,
         stream: Box::pin(tokio::io::empty()),
@@ -763,4 +764,73 @@ fn 续传回执名单按预算截断且不切字符() {
     let out = bounded_resume_detail(&huge, 8);
     assert!(out.len() <= 8);
     assert!(std::str::from_utf8(&out).is_ok());
+}
+
+/// Round 5：`bandwidthLimitMode=server` 时 frps 的 relay 必须**真的**限速，
+/// 且不能丢字节。用一条普通 TCP 风格的双向流（20KB 往返）在 40KB/s 下
+/// 至少应耗时约 1 秒（40KB / 40KB/s）；不限流时回环几乎瞬时完成。
+#[tokio::test]
+async fn 服务端带宽限流真的生效且双向不丢字节() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let registry = Arc::new(Registry::unlimited());
+    let rate = 40_000u64;
+    let (user_server, mut user_client) = tokio::io::duplex(64 * 1024);
+    let (work_server, work_client) = tokio::io::duplex(64 * 1024);
+
+    let mut pending = test_pending("bw-server", None);
+    pending.stream = Box::pin(user_server);
+    pending.bandwidth_limiter = Some(Arc::new(nfrp_common::throttle::SharedLimiter::new(rate)));
+    let work = crate::pool::WorkItem::new(FrpConn::new(
+        Box::pin(work_server),
+        nfrp_common::frp::WireVersion::V1,
+    ));
+    let registry_for_task = registry.clone();
+    let bridge_task = tokio::spawn(async move { bridge(pending, work, &registry_for_task).await });
+
+    let mut work_conn = FrpConn::new(Box::pin(work_client), nfrp_common::frp::WireVersion::V1);
+    match work_conn
+        .recv_msg()
+        .await
+        .expect("读取 StartWorkConn")
+        .expect("工作连接未关闭")
+    {
+        FrpMessage::StartWorkConn(m) => assert_eq!(m.proxy_name, "bw-server"),
+        other => panic!("期望 StartWorkConn，得到 {}", other.name()),
+    }
+    let (stream, leftover) = work_conn.into_stream();
+    let mut echo_stream = nfrp_common::frp::stream::PrefixedStream::new(leftover, stream);
+    let payload = vec![0x5Au8; 20_000];
+    let echo_len = payload.len();
+    let echo_task = tokio::spawn(async move {
+        let mut buf = vec![0u8; echo_len];
+        echo_stream
+            .read_exact(&mut buf)
+            .await
+            .expect("echo 读取请求");
+        echo_stream.write_all(&buf).await.expect("echo 写回响应");
+        echo_stream.flush().await.expect("echo flush");
+    });
+
+    let t0 = Instant::now();
+    user_client.write_all(&payload).await.expect("用户写入");
+    let mut back = vec![0u8; payload.len()];
+    tokio::time::timeout(Duration::from_secs(10), user_client.read_exact(&mut back))
+        .await
+        .expect("限流后 20KB 往返应在 10 秒内完成")
+        .expect("读取回显失败");
+    let elapsed = t0.elapsed();
+    assert_eq!(back, payload, "限流路径不能丢字节或改写内容");
+    assert!(
+        elapsed >= Duration::from_millis(600),
+        "40KB/s 下 20KB 往返（合计 40KB）应至少约 1 秒，实际 {elapsed:?} —— 服务端限流没生效？"
+    );
+
+    drop(user_client);
+    echo_task.await.expect("echo 任务不应 panic");
+    let r = tokio::time::timeout(Duration::from_secs(2), bridge_task)
+        .await
+        .expect("bridge 应在用户关闭后结束")
+        .expect("bridge 任务不应 panic");
+    assert!(r.is_ok(), "bridge 应正常返回：{r:?}");
 }

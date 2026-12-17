@@ -121,7 +121,12 @@ pub struct ProxyConfig {
     /// 限流在哪一端执行：`client`（默认，等价于不写）/ `server`。
     ///
     /// 对应 frp 的 `transport.bandwidthLimitMode`。这个值会**原样上报给服务端**
-    /// （见 [`crate::frp::msg::NewProxy`]），让服务端按同样的口径限速；
+    /// （见 [`crate::frp::msg::NewProxy`]）。
+    ///
+    /// 语义与官方一致，两端**恰好只有一端**执行限流：
+    /// * 空值 / `client`：frpc 在本地建限流器，frps 不重复限流；
+    /// * `server`：frpc 跳过本地限流，由 frps 的代理级 limiter 执行。
+    ///
     /// 官方 frpc 只在值不是 `client` 时才发这个字段。
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub bandwidth_limit_mode: String,

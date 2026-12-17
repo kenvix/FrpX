@@ -424,7 +424,16 @@ pub async fn serve_as_provider(
         .with_context(|| format!("连接内网服务 {local_addr} 失败"))?;
     local.set_nodelay(true).ok();
     let mut stream = stream;
-    match nfrp_common::util::relay_between(&mut local, &mut stream).await {
+    // 与官方 xtcp 代理一致：P2P 直连没有 frps 中继流，`server` 模式下
+    // frps 的 limiter 无处可套（上游同样如此），客户端也不能自己补限流；
+    // 只有客户端模式（默认 / `client`）在提供方本地执行限速。
+    let limit = crate::work_conn::client_bandwidth_limit(&proxy);
+    let result = if limit > 0 {
+        nfrp_common::throttle::relay_throttled(local, stream, limit, limit).await
+    } else {
+        nfrp_common::util::relay_between(&mut local, &mut stream).await
+    };
+    match result {
         Ok((up, down)) => debug!(proxy = %m.proxy_name, "P2P 转发结束：上行 {up}B / 下行 {down}B"),
         Err(e) => debug!(proxy = %m.proxy_name, "P2P 转发中断：{e}"),
     }
@@ -779,6 +788,7 @@ async fn official_connect(
 }
 
 /// provider 侧：由工作连接上的 `NatHoleSid` 触发，成功后直连内网服务。
+#[allow(clippy::too_many_arguments)]
 pub async fn official_provider(
     route: &Arc<P2PRoute>,
     cfg: &ClientConfig,
@@ -947,7 +957,9 @@ async fn official_handle_stream(
             local.write_all(&head).await?;
         }
     }
-    let limit = nfrp_common::throttle::parse_bandwidth(&proxy.bandwidth_limit).unwrap_or(0);
+    // 只有非 `server` 模式才由 frpc 限流；server 模式下 P2P 直连没有
+    // frps 流可限（与官方 xtcp 一致），中继回退则走 frps 的 limiter。
+    let limit = crate::work_conn::client_bandwidth_limit(&proxy);
     let eff_enc = proxy.use_encryption || cfg.use_encryption;
     let eff_comp = proxy.use_compression || cfg.use_compression;
     let result = if eff_enc || eff_comp {

@@ -12,10 +12,21 @@
 //!
 //! 攒 1 秒的量意味着**允许短时突发到两倍速率**——这是刻意的：
 //! 网页这类小响应不该被限速拖慢，真正被压住的是持续的大流量。
+//!
+//! 与官方 `bandwidthLimitMode` 对齐：限额 > 0 时**只有一端**执行限流 ——
+//! 空值 / `client` 由 frpc 本地限流；`server` 由 frps 的代理级共享令牌桶
+//! 限流（`SharedLimiter`，同一代理的全部连接与上下行共用）。可用
+//! [`client_bandwidth_limit`] / [`server_bandwidth_limit`] 判定某端是否限流。
 
-use std::time::{Duration, Instant};
+use std::{
+    future::Future,
+    pin::Pin,
+    sync::Arc,
+    task::{Context, Poll},
+    time::{Duration, Instant},
+};
 
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
 use crate::util::RELAY_BUF;
 
@@ -53,31 +64,283 @@ impl Limiter {
         self.rate > 0
     }
 
-    /// 取 `n` 个字节的令牌；不够就等到够。
-    pub async fn take(&mut self, n: u64) {
+    /// 每秒字节数（0 = 不限）。
+    pub const fn rate(&self) -> u64 {
+        self.rate
+    }
+
+    /// 预约 `n` 个字节的令牌，返回需要等待的时长。
+    ///
+    /// 与旧实现不同，这里**立刻**记账并允许令牌为负：多个任务共用同一个
+    /// 限流器时，后到者必须把先到者尚未睡完的欠账也算进去，否则两路
+    /// 并发各睡各的会把总速率放大成两倍。`take` 只是预约后再睡。
+    pub fn reserve(&mut self, n: u64) -> Duration {
         if !self.enabled() || n == 0 {
-            return;
+            return Duration::ZERO;
         }
         let now = Instant::now();
-        let last = self.last.unwrap_or(now);
-        // 补充这一段时间产生的令牌
-        let elapsed = now.saturating_duration_since(last).as_secs_f64();
+        let elapsed = self
+            .last
+            .map(|last| now.saturating_duration_since(last).as_secs_f64())
+            .unwrap_or(0.0);
         self.tokens = (self.tokens + elapsed * self.rate as f64).min(self.rate as f64);
         self.last = Some(now);
 
         if self.tokens >= n as f64 {
             self.tokens -= n as f64;
+            return Duration::ZERO;
+        }
+        let missing = n as f64 - self.tokens;
+        self.tokens = -missing;
+        Duration::from_secs_f64(missing / self.rate as f64)
+    }
+
+    /// 归还已预约但最终没有消费的令牌（写入只完成一部分 / 失败时）。
+    pub fn refund(&mut self, n: u64) {
+        if !self.enabled() || n == 0 {
             return;
         }
-        // 还差多少就睡多久：睡醒后令牌刚好够
-        let missing = n as f64 - self.tokens;
-        let wait = Duration::from_secs_f64((missing / self.rate as f64).max(0.0));
-        self.tokens = 0.0;
+        self.tokens = (self.tokens + n as f64).min(self.rate as f64);
+    }
+
+    /// 取 `n` 个字节的令牌；不够就等到够。
+    pub async fn take(&mut self, n: u64) {
+        let wait = self.reserve(n);
         if wait > Duration::from_micros(200) {
             tokio::time::sleep(wait).await;
-            // 睡过之后时钟已经推进了，下回再补令牌
-            self.last = Some(Instant::now());
         }
+    }
+}
+
+/// 可跨任务 / 跨连接共享的令牌桶。
+///
+/// 官方 frp 的 `bandwidthLimit` 是**每个代理一个** `rate.Limiter`，同一条
+/// 代理的所有工作连接以及上下行方向共用它。`SharedLimiter` 就是那个
+/// 共享句柄：`reserve` 在短锁里完成记账，等待发生在锁外，因此多个连接
+/// 并发时总速率不会被各自放大。
+#[derive(Debug)]
+pub struct SharedLimiter {
+    inner: std::sync::Mutex<Limiter>,
+}
+
+impl SharedLimiter {
+    /// 按每秒字节数构造；0 表示不限。
+    pub fn new(bytes_per_sec: u64) -> Self {
+        Self {
+            inner: std::sync::Mutex::new(Limiter::new(bytes_per_sec)),
+        }
+    }
+
+    /// 每秒字节数（0 = 不限）。
+    pub fn rate(&self) -> u64 {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).rate()
+    }
+
+    /// 预约 `n` 字节令牌，返回需要等待的时长（不睡眠，便于轮询式适配器）。
+    pub fn reserve(&self, n: u64) -> Duration {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .reserve(n)
+    }
+
+    /// 归还已预约但未消费的令牌。
+    pub fn refund(&self, n: u64) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .refund(n);
+    }
+
+    /// 预约并等到额度可用。
+    pub async fn take(&self, n: u64) {
+        let wait = self.reserve(n);
+        if wait > Duration::from_micros(200) {
+            tokio::time::sleep(wait).await;
+        }
+    }
+}
+
+/// 给任意 `AsyncRead + AsyncWrite` 套一层共享令牌桶。
+///
+/// 读写**共用同一个** `SharedLimiter`，所以上下行合计不超过配置速率；
+/// 这正对应官方对工作连接外层包 `limit.NewReader` + `limit.NewWriter` 的做法。
+/// 读路径先读到内部缓冲、预约额度，额度不足时把数据暂存并等待下一次
+/// poll；写路径先预约再写，底层只接受部分字节时按实际写入量结算。
+pub struct ThrottledStream<S> {
+    inner: S,
+    limiter: Arc<SharedLimiter>,
+    /// 已读出、已扣令牌，但还没交给调用方的数据。
+    pending_read: Vec<u8>,
+    pending_pos: usize,
+    read_sleep: Option<Pin<Box<tokio::time::Sleep>>>,
+    read_scratch: Vec<u8>,
+    /// 已扣令牌、等待写进 inner 的字节数。
+    reserved_write: usize,
+    write_sleep: Option<Pin<Box<tokio::time::Sleep>>>,
+}
+
+impl<S> ThrottledStream<S> {
+    /// 用共享限流器包装一条流。`limiter` 的速率决定读取块大小上限，
+    /// 避免低速率下一次读得太大导致长期透支。
+    pub fn new(inner: S, limiter: Arc<SharedLimiter>) -> Self {
+        let rate = limiter.rate();
+        let cap = if rate == 0 {
+            crate::util::RELAY_BUF
+        } else {
+            rate.min(crate::util::RELAY_BUF as u64) as usize
+        }
+        .max(1);
+        Self {
+            inner,
+            limiter,
+            pending_read: Vec::new(),
+            pending_pos: 0,
+            read_sleep: None,
+            read_scratch: vec![0u8; cap],
+            reserved_write: 0,
+            write_sleep: None,
+        }
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for ThrottledStream<S> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        loop {
+            if buf.remaining() == 0 {
+                return Poll::Ready(Ok(()));
+            }
+            if this.pending_pos < this.pending_read.len() {
+                if let Some(sleep) = this.read_sleep.as_mut() {
+                    match sleep.as_mut().poll(cx) {
+                        Poll::Pending => return Poll::Pending,
+                        Poll::Ready(()) => this.read_sleep = None,
+                    }
+                }
+                let n = buf
+                    .remaining()
+                    .min(this.pending_read.len() - this.pending_pos);
+                buf.put_slice(&this.pending_read[this.pending_pos..this.pending_pos + n]);
+                this.pending_pos += n;
+                if this.pending_pos == this.pending_read.len() {
+                    this.pending_read.clear();
+                    this.pending_pos = 0;
+                }
+                return Poll::Ready(Ok(()));
+            }
+
+            let cap = this.read_scratch.len().min(buf.remaining());
+            let read = {
+                let mut rb = ReadBuf::new(&mut this.read_scratch[..cap]);
+                match Pin::new(&mut this.inner).poll_read(cx, &mut rb) {
+                    Poll::Pending => Poll::Pending,
+                    Poll::Ready(Ok(())) => Poll::Ready(Ok(rb.filled().len())),
+                    Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+                }
+            };
+            match read {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Ok(0)) => return Poll::Ready(Ok(())),
+                Poll::Ready(Ok(n)) => {
+                    let wait = this.limiter.reserve(n as u64);
+                    if wait > Duration::from_micros(200) {
+                        this.pending_read.clear();
+                        this.pending_read.extend_from_slice(&this.read_scratch[..n]);
+                        this.pending_pos = 0;
+                        this.read_sleep = Some(Box::pin(tokio::time::sleep(wait)));
+                        continue;
+                    }
+                    buf.put_slice(&this.read_scratch[..n]);
+                    return Poll::Ready(Ok(()));
+                }
+            }
+        }
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for ThrottledStream<S> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let this = self.get_mut();
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        loop {
+            if this.reserved_write == 0 {
+                let rate = this.limiter.rate();
+                let cap = if rate == 0 {
+                    crate::util::RELAY_BUF
+                } else {
+                    rate.min(crate::util::RELAY_BUF as u64) as usize
+                }
+                .max(1);
+                let n = buf.len().min(cap);
+                let wait = this.limiter.reserve(n as u64);
+                this.reserved_write = n;
+                if wait > Duration::from_micros(200) {
+                    this.write_sleep = Some(Box::pin(tokio::time::sleep(wait)));
+                    continue;
+                }
+            }
+            if let Some(sleep) = this.write_sleep.as_mut() {
+                match sleep.as_mut().poll(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(()) => this.write_sleep = None,
+                }
+            }
+
+            // 调用方这次给的缓冲可能比已预约的短（极少见）；多出的额度退回。
+            if buf.len() < this.reserved_write {
+                let extra = this.reserved_write - buf.len();
+                this.reserved_write = buf.len();
+                this.limiter.refund(extra as u64);
+            }
+            let n = this.reserved_write;
+            match Pin::new(&mut this.inner).poll_write(cx, &buf[..n]) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => {
+                    let reserved = this.reserved_write;
+                    this.reserved_write = 0;
+                    this.limiter.refund(reserved as u64);
+                    return Poll::Ready(Err(e));
+                }
+                Poll::Ready(Ok(0)) => {
+                    let reserved = this.reserved_write;
+                    this.reserved_write = 0;
+                    this.limiter.refund(reserved as u64);
+                    return Poll::Ready(Ok(0));
+                }
+                Poll::Ready(Ok(k)) => {
+                    this.reserved_write -= k;
+                    return Poll::Ready(Ok(k));
+                }
+            }
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        Pin::new(&mut this.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        if this.reserved_write > 0 {
+            let reserved = this.reserved_write;
+            this.reserved_write = 0;
+            this.limiter.refund(reserved as u64);
+        }
+        this.write_sleep = None;
+        Pin::new(&mut this.inner).poll_shutdown(cx)
     }
 }
 
@@ -115,6 +378,45 @@ pub fn parse_bandwidth(s: &str) -> Option<u64> {
     Some((value * mul) as u64)
 }
 
+/// `bandwidthLimitMode` 的取值：默认 / 客户端侧限流。
+pub const BANDWIDTH_LIMIT_MODE_CLIENT: &str = "client";
+/// `bandwidthLimitMode` 的取值：由 frps 在工作流上执行限流。
+pub const BANDWIDTH_LIMIT_MODE_SERVER: &str = "server";
+
+/// 是不是"在服务端限流"的模式。
+///
+/// 官方配置把空值归一化成 `client`，只有显式写 `server` 才由 frps 建
+/// limiter；客户端只在 `mode == client`（含未写）时建 limiter。这里比
+/// 官方宽松一点：去首尾空白、大小写不敏感，避免配置文件里写成
+/// `Server` / ` server ` 时两端都以为对方会限流。
+pub fn is_server_limit_mode(mode: &str) -> bool {
+    mode.trim()
+        .eq_ignore_ascii_case(BANDWIDTH_LIMIT_MODE_SERVER)
+}
+
+/// 客户端（frpc）应执行的限流速率；`server` 模式返回 0（交给 frps）。
+///
+/// 空值 / `client` / 其它未知值都保持旧行为：由客户端限流。
+pub fn client_bandwidth_limit(bandwidth_limit: &str, mode: &str) -> u64 {
+    if is_server_limit_mode(mode) {
+        0
+    } else {
+        parse_bandwidth(bandwidth_limit).unwrap_or(0)
+    }
+}
+
+/// 服务端（frps）应执行的限流速率；只有 `server` 模式才返回非 0。
+///
+/// 官方 `server/proxy/proxy.go` 的 `NewProxy` 只有在
+/// `BandwidthLimitMode == "server"` 且限额 > 0 时才创建 `rate.Limiter`。
+pub fn server_bandwidth_limit(bandwidth_limit: &str, mode: &str) -> u64 {
+    if is_server_limit_mode(mode) {
+        parse_bandwidth(bandwidth_limit).unwrap_or(0)
+    } else {
+        0
+    }
+}
+
 /// 单向拷贝并限速，返回搬运的字节数。
 async fn copy_one<R, W>(mut r: R, mut w: W, limit: u64) -> std::io::Result<u64>
 where
@@ -144,15 +446,25 @@ where
     Ok(total)
 }
 
-/// 双向转发，两个方向各自限流（`0` = 不限）。
+/// 用共享令牌桶限流的双向转发（`0` = 不限）。
 ///
-/// 不限速时行为与 [`crate::util::relay_between`] 完全一致（走同一条拷贝路径），
-/// 所以调用方可以无条件使用这个函数。
+/// `up == down`（frp 配置里唯一的用法）时，上下行**合计**不超过限速：
+/// 包一层 [`ThrottledStream`] 后走与 [`crate::util::relay_between`] 相同的
+/// `copy_bidirectional` 路径 —— 半关闭（一侧 shutdown 写端）能正常收尾，
+/// 不会把工作连接挂住。这对应官方给工作连接外层包 `limit.NewReader` /
+/// `limit.NewWriter` 的语义（官方也是上下行共用一个 `rate.Limiter`）。
+///
+/// 只有 `up != down` 时才退回两方向各自限流（兼容旧调用 / 非对称限速）。
 pub async fn relay_throttled<A, B>(a: A, b: B, up: u64, down: u64) -> std::io::Result<(u64, u64)>
 where
     A: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     B: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    if up == down {
+        let limiter = Arc::new(SharedLimiter::new(up));
+        return relay_throttled_shared(a, b, limiter).await;
+    }
+
     let (ar, aw) = tokio::io::split(a);
     let (br, bw) = tokio::io::split(b);
 
@@ -186,6 +498,26 @@ where
     }
 }
 
+/// 用调用方提供的共享限流器执行双向转发。
+///
+/// 与 [`relay_throttled`] 的区别：限流器由调用方按"每个代理一个"持有，
+/// 多条工作连接（以及后续方向）共用同一份额度，残留的欠账会带到下一条
+/// 连接上，和官方 `rate.Limiter` 的生命周期一致。`b`（工作连接一侧）被
+/// 包上限流器，`a` 保持原样；返回值方向与 `a -> b` / `b -> a` 一致。
+pub async fn relay_throttled_shared<A, B>(
+    a: A,
+    b: B,
+    limiter: Arc<SharedLimiter>,
+) -> std::io::Result<(u64, u64)>
+where
+    A: AsyncRead + AsyncWrite + Unpin,
+    B: AsyncRead + AsyncWrite + Unpin,
+{
+    let mut a = a;
+    let mut b = ThrottledStream::new(b, limiter);
+    crate::util::relay_between(&mut a, &mut b).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -209,6 +541,122 @@ mod tests {
         assert_eq!(parse_bandwidth(""), None);
         assert_eq!(parse_bandwidth("abc"), None, "非法输入要返回 None 而不是崩");
         assert_eq!(parse_bandwidth("1XB"), None, "未知单位不认");
+    }
+
+    /// Round 5：限流模式决定由哪一端限流，且两端不能同时生效。
+    #[test]
+    fn 限流模式只由一端执行且_server_大小写空白不敏感() {
+        let limit = "10KB";
+        // 默认 / client：客户端按旧行为限流，服务端不限。
+        for mode in ["", "client", " client ", "CLIENT"] {
+            assert_eq!(
+                client_bandwidth_limit(limit, mode),
+                10 * 1024,
+                "mode={mode:?} 应保持客户端限流"
+            );
+            assert_eq!(
+                server_bandwidth_limit(limit, mode),
+                0,
+                "mode={mode:?} 服务端不应重复限流"
+            );
+        }
+        // server：只有服务端限流，客户端必须跳过（否则双重限流）。
+        for mode in ["server", " server ", "SERVER", "Server"] {
+            assert_eq!(
+                client_bandwidth_limit(limit, mode),
+                0,
+                "mode={mode:?} 客户端必须跳过限流"
+            );
+            assert_eq!(
+                server_bandwidth_limit(limit, mode),
+                10 * 1024,
+                "mode={mode:?} 服务端必须执行限流"
+            );
+        }
+        // 未配 / 0 / 非法值：两端都不限流。
+        for limit in ["", "0", "abc"] {
+            assert_eq!(client_bandwidth_limit(limit, ""), 0);
+            assert_eq!(server_bandwidth_limit(limit, "server"), 0);
+        }
+    }
+
+    /// 共享令牌桶的读写共用同一份额度：读 20KB 在 40KB/s 下要等约 0.5 秒。
+    #[tokio::test]
+    async fn 限流流把读写记在同一个桶上() {
+        let limiter = Arc::new(SharedLimiter::new(40_000));
+        let (server, mut client) = tokio::io::duplex(256 * 1024);
+        let mut server = ThrottledStream::new(server, limiter);
+        let payload = vec![0x5Au8; 20_000];
+        let payload_for_writer = payload.clone();
+        let t0 = Instant::now();
+        let writer = tokio::spawn(async move {
+            client.write_all(&payload_for_writer).await.unwrap();
+            client.shutdown().await.unwrap();
+        });
+        let mut got = Vec::new();
+        server.read_to_end(&mut got).await.expect("读取限流流");
+        writer.await.unwrap();
+        let elapsed = t0.elapsed();
+        assert_eq!(got, payload, "限流不能丢字节或改写内容");
+        assert!(
+            elapsed >= Duration::from_millis(300),
+            "40KB/s 读 20KB 应等待约 0.5 秒，实际 {elapsed:?}"
+        );
+    }
+
+    /// 共享令牌桶的写方向也要真的等待；20KB @ 40KB/s 约 0.5 秒。
+    #[tokio::test]
+    async fn 限流流的写方向也要等待() {
+        let limiter = Arc::new(SharedLimiter::new(40_000));
+        let (server, mut client) = tokio::io::duplex(256 * 1024);
+        let mut server = ThrottledStream::new(server, limiter);
+        let payload = vec![0xA5u8; 20_000];
+        let t0 = Instant::now();
+        let reader = tokio::spawn(async move {
+            let mut got = Vec::new();
+            client.read_to_end(&mut got).await.unwrap();
+            got
+        });
+        server.write_all(&payload).await.expect("写入限流流");
+        server.shutdown().await.expect("关闭写端");
+        let got = reader.await.unwrap();
+        let elapsed = t0.elapsed();
+        assert_eq!(got, payload);
+        assert!(
+            elapsed >= Duration::from_millis(300),
+            "40KB/s 写 20KB 应等待约 0.5 秒，实际 {elapsed:?}"
+        );
+    }
+
+    /// 改走 `copy_bidirectional` 后，半关闭仍必须收尾并返回。
+    #[tokio::test]
+    async fn 共享限流转发在半关闭后必须返回() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (a_server, mut a_client) = tokio::io::duplex(64 * 1024);
+        let (b_server, mut b_client) = tokio::io::duplex(64 * 1024);
+        let limiter = Arc::new(SharedLimiter::new(1_000_000));
+        let relay =
+            tokio::spawn(async move { relay_throttled_shared(a_server, b_server, limiter).await });
+
+        a_client.write_all(b"hello").await.unwrap();
+        a_client.shutdown().await.unwrap();
+        let mut got = Vec::new();
+        b_client.read_to_end(&mut got).await.unwrap();
+        assert_eq!(got, b"hello");
+
+        b_client.write_all(b"world").await.unwrap();
+        b_client.shutdown().await.unwrap();
+        let mut back = Vec::new();
+        a_client.read_to_end(&mut back).await.unwrap();
+        assert_eq!(back, b"world");
+
+        let r = tokio::time::timeout(Duration::from_secs(2), relay)
+            .await
+            .expect("半关闭后转发必须返回")
+            .expect("任务不应 panic")
+            .expect("转发不应报错");
+        assert_eq!(r, (5, 5));
     }
 
     #[tokio::test]

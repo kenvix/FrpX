@@ -48,6 +48,15 @@ pub(crate) fn spawn_work_conn(
     });
 }
 
+/// 客户端（frpc）在这条代理上应执行的带宽限流速率。
+///
+/// `server` 模式返回 0（由 frps 的代理级 limiter 执行），其余模式
+/// （默认空值 / `client`）保持旧行为由 frpc 本地限流。`p2p.rs` 的
+/// 直连路径也复用这个入口，避免两处口径漂移。
+pub(crate) fn client_bandwidth_limit(proxy: &nfrp_common::config::ProxyConfig) -> u64 {
+    throttle::client_bandwidth_limit(&proxy.bandwidth_limit, &proxy.bandwidth_limit_mode)
+}
+
 /// 官方 NatHole 信令工作连接上等待 `NatHoleSid` 的上限。
 ///
 /// 服务端在 `StartWorkConn` 之后立即写 `NatHoleSid`（同一条 TCP，两帧可能
@@ -417,8 +426,13 @@ async fn work_conn_flow(
     };
     let mut work = work;
 
-    // 带宽限流：配了就按令牌桶限速，没配就走原路径（行为完全不变）
-    let limit = throttle::parse_bandwidth(&proxy.bandwidth_limit).unwrap_or(0);
+    // 带宽限流：只有 `bandwidthLimitMode` 不是 `server` 时由 frpc 执行。
+    //
+    // 官方语义（client/proxy/proxy.go）：
+    // * 空值 / `client`（默认）→ frpc 自己建 `rate.Limiter`；
+    // * `server` → frpc 不建 limiter，交给 frps 的代理级 limiter。
+    // 修前这里不看 mode，server 模式下客户端和服务端会各限一次（双重限流）。
+    let limit = client_bandwidth_limit(&proxy);
 
     // 数据面加密 / 压缩（官方 transport.useEncryption / useCompression）
     //
@@ -665,5 +679,34 @@ mod tests {
             panic!("stun 开启时 xtcp 中继被误判成 NatHoleSid");
         };
         assert_eq!(restore_and_read(stream, prefix).await, payload);
+    }
+
+    /// Round 5：客户端只在非 `server` 模式本地限流；`server` 模式交给 frps，
+    /// 避免与官方 frps / Rust frps 的代理级 limiter 双重限流。
+    #[test]
+    fn 客户端限流只在非_server_模式生效() {
+        use nfrp_common::config::ProxyConfig;
+        let one_mb = 1024 * 1024;
+        let proxy = |mode: &str, limit: &str| ProxyConfig {
+            bandwidth_limit: limit.to_string(),
+            bandwidth_limit_mode: mode.to_string(),
+            ..Default::default()
+        };
+        for mode in ["", "client", " Client "] {
+            assert_eq!(
+                client_bandwidth_limit(&proxy(mode, "1MB")),
+                one_mb,
+                "mode={mode:?} 应保持旧的客户端限流行为"
+            );
+        }
+        for mode in ["server", "SERVER", " server "] {
+            assert_eq!(
+                client_bandwidth_limit(&proxy(mode, "1MB")),
+                0,
+                "mode={mode:?} 客户端必须跳过本地限流"
+            );
+        }
+        assert_eq!(client_bandwidth_limit(&proxy("", "0")), 0);
+        assert_eq!(client_bandwidth_limit(&proxy("server", "")), 0);
     }
 }
