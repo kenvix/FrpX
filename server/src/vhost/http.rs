@@ -3932,4 +3932,133 @@ mod tests {
             start.elapsed()
         );
     }
+
+    /// Round 14 回归：NLink 续传直接复用旧注册（`adopted = true`）时，必须
+    /// 清掉该代理的 HTTP 上游池；否则客户端 `localAddr` / plugin target 已变
+    /// 时，下一条请求仍会取回旧 work-conn 打到旧后端（最长到 60s 空闲超时）。
+    #[tokio::test]
+    async fn nlink_resume_adoption_purges_http_upstream_pool_and_uses_new_backend() {
+        use crate::pool::WorkItem;
+        use crate::serve::register_proxy;
+        use nfrp_common::config::ServerConfig;
+        use nfrp_common::frp::msg::NewProxy;
+
+        let registry = Arc::new(Registry::unlimited());
+        let table = Arc::new(VhostTable::default());
+        registry.attach_vhosts(table.clone());
+        let cfg = Arc::new(ServerConfig {
+            bind_addr: "127.0.0.1".into(),
+            vhost_http_port: Some(18080),
+            ..Default::default()
+        });
+        let client = dummy_client("run-pool-resume-adopt");
+        let m = NewProxy {
+            proxy_name: "web".into(),
+            proxy_type: "http".into(),
+            custom_domains: vec!["a.example.com".into()],
+            ..Default::default()
+        };
+        let first = register_proxy(&cfg, &registry, &client, &m)
+            .await
+            .expect("首次 HTTP 注册");
+        assert!(!first.adopted, "首次注册不应走复用");
+        let route = table
+            .lookup("a.example.com", "/", None, VhostKind::Http)
+            .expect("路由应已注册")
+            .0;
+        let key = PoolKey::for_route(&route);
+
+        // 旧后端 work conn：第一条请求结束响应后进入 HTTP 空闲池。
+        let (old_srv, mut old_backend) = duplex(64 * 1024);
+        client.submit_work(WorkItem::new(FrpConn::new(
+            Box::pin(old_srv),
+            nfrp_common::frp::WireVersion::V1,
+        )));
+        let (mut visitor, task) = spawn_vhost_http_with_table(
+            table.clone(),
+            registry.clone(),
+            Some(Duration::from_secs(5)),
+        )
+        .await;
+        visitor
+            .write_all(b"GET /one HTTP/1.1\r\nHost: a.example.com\r\n\r\n")
+            .await
+            .unwrap();
+        let req1 = read_until(&mut old_backend, b"\r\n\r\n", "旧后端收到第一条请求").await;
+        assert!(String::from_utf8_lossy(&req1).contains("GET /one HTTP/1.1"));
+        old_backend
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nold")
+            .await
+            .unwrap();
+        let resp1 = read_until(&mut visitor, b"old", "访客收到旧后端响应").await;
+        assert!(String::from_utf8_lossy(&resp1).starts_with("HTTP/1.1 200 OK"));
+        wait_pool_len(&key, 1).await;
+
+        // NLink 续传：控制连接重绑后客户端重发同指纹 NewProxy；localAddr 已变。
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<crate::pool::CtrlCmd>();
+        client.rebind_control(
+            "run-pool-resume-adopt-resumed",
+            tx,
+            "127.0.0.1".parse::<std::net::IpAddr>().unwrap(),
+        );
+        assert!(client.is_resumed_session());
+        let second = register_proxy(&cfg, &registry, &client, &m)
+            .await
+            .expect("续传复用应成功");
+        assert!(second.adopted, "同指纹续传应走 reusable_proxy 的复用路径");
+        assert_eq!(second.remote_addr, first.remote_addr);
+        let after = table
+            .lookup("a.example.com", "/", None, VhostKind::Http)
+            .expect("路由仍在")
+            .0;
+        assert!(Arc::ptr_eq(&route, &after), "续传复用应保持同一 VhostRoute");
+        assert_eq!(
+            http_upstream_pool().len_for(&key),
+            0,
+            "续传复用必须清空该代理旧的 HTTP 上游空闲池（其 work-conn 仍连着旧后端）"
+        );
+
+        // 下一条请求必须走新工作连接：旧空闲流已被清掉，不能命中旧后端。
+        let (new_srv, mut new_backend) = duplex(64 * 1024);
+        client.submit_work(WorkItem::new(FrpConn::new(
+            Box::pin(new_srv),
+            nfrp_common::frp::WireVersion::V1,
+        )));
+        visitor
+            .write_all(b"GET /two HTTP/1.1\r\nHost: a.example.com\r\n\r\n")
+            .await
+            .unwrap();
+        let req2 = read_until(&mut new_backend, b"\r\n\r\n", "新后端收到第二条请求").await;
+        assert!(
+            String::from_utf8_lossy(&req2).contains("GET /two HTTP/1.1"),
+            "续传后的请求必须走新后端 work-conn：{:?}",
+            String::from_utf8_lossy(&req2)
+        );
+
+        // 旧 work-conn 已随池项清掉而关闭：旧后端仍活着但只读到 EOF。
+        let mut old_buf = [0u8; 64];
+        let old_read =
+            tokio::time::timeout(Duration::from_millis(500), old_backend.read(&mut old_buf))
+                .await
+                .expect("旧后端不应再收到续传后的新请求");
+        assert_eq!(
+            old_read.unwrap(),
+            0,
+            "旧工作连接应已随续传复用的清池关闭，不能继续收新请求"
+        );
+
+        new_backend
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nnew")
+            .await
+            .unwrap();
+        let resp2 = read_until(&mut visitor, b"new", "访客收到新后端响应").await;
+        assert!(String::from_utf8_lossy(&resp2).starts_with("HTTP/1.1 200 OK"));
+        assert!(
+            !String::from_utf8_lossy(&resp2).contains("old"),
+            "响应不能来自旧后端：{:?}",
+            String::from_utf8_lossy(&resp2)
+        );
+        drop(visitor);
+        let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+    }
 }

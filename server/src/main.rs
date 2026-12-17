@@ -166,19 +166,6 @@ async fn main() -> Result<()> {
         Some(_) => None, // 命令行 -t 优先
         None => None,
     };
-    // 弱/占位 token 的强告警。
-    //
-    // 背景：v1 控制通道的登录凭证是
-    // `md5(token + timestamp)`，而且服务端**对 timestamp 不做新鲜性校验**
-    // （只用报文自报的 ts 重算比对）。攻击者抓到**一条** Login 报文后，
-    // 枚举一个候选 token 只需要 **1 次 MD5** —— 也就是说 token 的实际强度
-    // 取决于它自己够不够随机，PBKDF2 那 64 次迭代帮不上忙（那个参数是
-    // 官方 golib 硬编码的，改了就跟官方断互通，**不能改**）。
-    //
-    // 所以这里只能在**启动期**把风险摆出来。不拒绝启动：用户的既有部署
-    // 可能正用着某个短 token，直接拒绝会比漏洞本身更难处理。
-    check_token_strength(&cfg);
-
     let level = cli
         .log_level
         .clone()
@@ -190,6 +177,24 @@ async fn main() -> Result<()> {
         util::init_tracing(&level, &cfg.log_to, cfg.max_days, cfg.disable_print_color);
         None
     };
+
+    // 弱/占位 token 的强告警。
+    //
+    // **必须在 tracing 初始化之后**：这些告警只有 `tracing::warn!`，初始化前
+    // 没有任何订阅者，事件会被静默丢弃。判据也必须读 `effective_auth().token`
+    // （`[auth] token`、tokenSource 解析后的值都落在那里；顶层 `token` 只是
+    // 回落项），否则官方 `[auth] token` 写法和 tokenSource 部署都不会被检查。
+    //
+    // 背景：v1 控制通道的登录凭证是
+    // `md5(token + timestamp)`，而且服务端**对 timestamp 不做新鲜性校验**
+    // （只用报文自报的 ts 重算比对）。攻击者抓到**一条** Login 报文后，
+    // 枚举一个候选 token 只需要 **1 次 MD5** —— 也就是说 token 的实际强度
+    // 取决于它自己够不够随机，PBKDF2 那 64 次迭代帮不上忙（那个参数是
+    // 官方 golib 硬编码的，改了就跟官方断互通，**不能改**）。
+    //
+    // 所以这里只能在**启动期**把风险摆出来。不拒绝启动：用户的既有部署
+    // 可能正用着某个短 token，直接拒绝会比漏洞本身更难处理。
+    check_token_strength(&cfg);
 
     // 令牌来源的提示（放在日志初始化之后，见上面 tokenSource 解析处的说明）
     if let Some(kind) = &token_source_kind {
@@ -425,7 +430,8 @@ fn rbac_identity_is_unverifiable(cfg: &ServerConfig) -> bool {
 /// 这里只告警、不拒绝启动 —— 既有部署可能正在用短 token，
 /// 直接拦下来会比风险本身造成更大的破坏。但要把"为什么危险"说清楚。
 fn check_token_strength(cfg: &ServerConfig) {
-    let token = cfg.token.trim();
+    let effective = cfg.effective_auth();
+    let token = effective.token.trim();
     if token.is_empty() {
         return; // 空 token 走上面那条"未配置 token"的告警，别重复报
     }
@@ -481,22 +487,25 @@ fn check_token_strength(cfg: &ServerConfig) {
 /// 撞在一起时，只有一个能抢到端口，另一个失败得莫名其妙），不如提前说清楚。
 fn validate(cfg: &ServerConfig) -> Result<()> {
     let frp_port = cfg.frp_bind_port();
-    // **TCP 与 UDP 的端口空间彼此独立**：同一个数字端口可以同时被 TCP 和
+    // **按真实传输层分别检查端口冲突**。
+    //
+    // TCP 与 UDP 的端口空间彼此独立：同一个数字端口可以同时被 TCP 和
     // UDP 监听。官方 frps 完整示例里 `bindPort = kcpBindPort = 7000` 就是
-    // 合法配置 —— 之前这里把 UDP 口和控制端口比较，`--check` 会把它直接拒掉。
+    // 合法配置；反过来说，同一个传输层内撞号必然有一个 bind 失败。
     //
-    // 因此下面只检查 **UDP 与 UDP** 之间的冲突；TCP 侧的
-    // `dashboard_port` / vhost 冲突检查保持不变（同传输层才互斥）。
+    // 每个列表都必须来自**真实 bind 点**，不能按字段名猜传输层：
+    //   * TCP：`bindPort`、面板（`dashboard_port` / `[webServer] port`）、
+    //     vhost（HTTP/HTTPS/tcpmux）、`sshTunnelGateway.bindPort`、
+    //     `metricsServer.port`、VirtualNet（`vnet_port` / `[vnet] serverPort`）。
+    //     **VirtualNet 是 TCP**（startup.rs 用 `TcpListener::bind`），所以它可以
+    //     与 UDP 的 kcp / p2p / QUIC 同号，但不能与上述任何 TCP 监听同号。
+    //   * UDP：`p2p_port`、`kcp_bind_port`、实际生效的标准 QUIC 口
+    //     （配了 `quic_bind_port` 就用它；没配但 `transport_protocol = quic`
+    //     时按 startup.rs 的旧行为占用 `bindPort` 的同名 UDP 口），以及
+    //     **实际启用的 NLink QUIC**（`nlink.enable` + `quic` 能力 +
+    //     非空 `nlink.quic_listen`；startup.rs 会为它再 bind 一个 UDP socket）。
     //
-    // 参与检查的是所有**实际会绑 UDP** 的监听口：
-    //   * `p2p_port`（xtcp 打洞）；
-    //   * `kcp_bind_port`（KCP 传输的独立 UDP 口）；
-    //   * `vnet_port` / `[vnet] serverPort`（VirtualNet）；
-    //   * QUIC 实际生效的 UDP 口：配了 `quic_bind_port` 就用它；没配但
-    //     `transport_protocol = quic` 时，startup.rs 仍会按旧行为占用
-    //     `bindPort` 的同名 UDP 口（推导必须与 startup.rs 的 `quic_port` 一致）。
-    //
-    // 这些 UDP 口撞在一起时只有一个能抢到端口，另一个在 bind 时报"地址被占用"，
+    // 这些口撞在一起时只有一个能抢到端口，另一个在 bind 时报"地址被占用"，
     // 错误信息完全指不到配置上（尤其是 KCP / QUIC：绑不上只表现为客户端连不上）。
     let quic_port = cfg
         .quic_bind_port
@@ -506,43 +515,57 @@ fn validate(cfg: &ServerConfig) -> Result<()> {
     } else {
         "quic(transport_protocol = quic)"
     };
-    let udp_ports = [
-        ("p2p_port", cfg.p2p_port),
-        ("kcp_bind_port", cfg.kcp_bind_port),
-        // `[vnet] serverPort` / 文档里的 `bindPort` 与顶层 `vnet_port` 等价，
-        // 实际监听口以 `vnet_listen_port()` 为准（写 `[vnet]` 也要参与冲突检查，
-        // 原先只看了顶层 `vnet_port`）。
-        ("vnet_port", cfg.vnet_listen_port()),
-        (quic_name, quic_port),
-    ];
-    // UDP 口之间不能互相撞（与 TCP 控制端口同号是允许的，见上）。
-    for (i, (name_a, a)) in udp_ports.iter().enumerate() {
-        let Some(a) = a else { continue };
-        for (name_b, b) in &udp_ports[i + 1..] {
-            if let Some(b) = b {
-                anyhow::ensure!(a != b, "{name_a} 与 {name_b} 不能相同（{a}）");
-            }
-        }
+    let mut tcp_ports: Vec<(&str, u16)> = vec![("bind_port", frp_port)];
+    if let Some(p) = cfg.effective_dashboard_port().filter(|p| *p != 0) {
+        tcp_ports.push(("dashboard_port", p));
     }
-    if let Some(d) = cfg.dashboard_port {
-        anyhow::ensure!(
-            d != frp_port,
-            "dashboard_port({d}) 不能与控制端口 {frp_port} 相同"
-        );
-    }
-    // 三个虚拟主机端口各自绑一个监听器，撞在一起只会在 bind 时报"地址被占用"，
-    // 完全指不到配置上，所以在这里先拦掉。
-    let vhost_ports = [
+    for (name, port) in [
         ("vhost_http_port", cfg.vhost_http_port),
         ("vhost_https_port", cfg.vhost_https_port),
         ("tcpmux_http_connect_port", cfg.tcpmux_http_connect_port),
-    ];
-    for (i, (name_a, a)) in vhost_ports.iter().enumerate() {
-        let Some(a) = a else { continue };
-        for (name_b, b) in &vhost_ports[i + 1..] {
-            if let Some(b) = b {
-                anyhow::ensure!(a != b, "{name_a} 与 {name_b} 不能相同（{a}）");
-            }
+    ] {
+        if let Some(p) = port.filter(|p| *p != 0) {
+            tcp_ports.push((name, p));
+        }
+    }
+    if cfg.ssh_tunnel_gateway.enabled() {
+        tcp_ports.push((
+            "sshTunnelGateway.bindPort",
+            cfg.ssh_tunnel_gateway.bind_port,
+        ));
+    }
+    if cfg.metrics_server.is_enabled() {
+        tcp_ports.push(("metricsServer.port", cfg.metrics_server.port));
+    }
+    // `[vnet] serverPort` / 文档里的 `bindPort` 与顶层 `vnet_port` 等价，
+    // 实际监听口以 `vnet_listen_port()` 为准；它是 **TCP** 监听器。
+    if let Some(p) = cfg.vnet_listen_port() {
+        tcp_ports.push(("vnet_port", p));
+    }
+
+    let mut udp_ports: Vec<(&str, u16)> = Vec::new();
+    for (name, port) in [
+        ("p2p_port", cfg.p2p_port),
+        ("kcp_bind_port", cfg.kcp_bind_port),
+        (quic_name, quic_port),
+    ] {
+        if let Some(p) = port.filter(|p| *p != 0) {
+            udp_ports.push((name, p));
+        }
+    }
+    if let Some(p) = nlink_quic_listen_port(cfg)? {
+        udp_ports.push(("nlink.quic_listen", p));
+    }
+
+    // 同一传输层内两两互斥（跨层同号是允许的，见上）。
+    for (i, (name_a, a)) in tcp_ports.iter().enumerate() {
+        for (name_b, b) in &tcp_ports[i + 1..] {
+            anyhow::ensure!(a != b, "{name_a} 与 {name_b} 不能相同（{a}）");
+        }
+    }
+    for (i, (name_a, a)) in udp_ports.iter().enumerate() {
+        for (name_b, b) in &udp_ports[i + 1..] {
+            anyhow::ensure!(a != b, "{name_a} 与 {name_b} 不能相同（{a}）");
         }
     }
     if cfg.max_total_conns > 0 && cfg.max_conns_per_client > cfg.max_total_conns {
@@ -677,6 +700,34 @@ fn validate(cfg: &ServerConfig) -> Result<()> {
     Ok(())
 }
 
+/// 实际启用的 NLink QUIC 监听端口（与 startup.rs 的启用条件保持一致）。
+///
+/// 条件：`nlink.enable`、协商能力里含 `quic`、`quic_listen` 非空。只要启用了，
+/// startup.rs 就会为 `nlink.quic_listen` 单独 bind 一个 UDP socket；它若与
+/// 标准 QUIC / kcp / p2p 的 UDP 口同号，后 bind 的那个会 EADDRINUSE。
+///
+/// 地址格式与 startup.rs 一致（`SocketAddr`，如 `0.0.0.0:7000`）；格式不合法时
+/// 在这里就报出来，`--check` 与真正启动同口径。
+fn nlink_quic_listen_port(cfg: &ServerConfig) -> Result<Option<u16>> {
+    let enabled = cfg.nlink.enable
+        && cfg
+            .nlink
+            .features()
+            .active()
+            .contains(nfrp_common::nlink::CAP_QUIC);
+    if !enabled {
+        return Ok(None);
+    }
+    let raw = cfg.nlink.quic_listen.trim();
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    let addr: std::net::SocketAddr = raw.parse().with_context(|| {
+        format!("[nlink] quic_listen 不是合法地址：{raw:?}（应形如 0.0.0.0:7000）")
+    })?;
+    Ok((addr.port() != 0).then_some(addr.port()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -690,9 +741,9 @@ mod tests {
         assert!(validate(&cfg()).is_ok());
     }
 
-    /// Round 13：TCP 与 UDP 端口空间彼此独立 —— UDP 监听口与 TCP 控制端口
-    /// 同号必须放行。官方 frps 完整示例就是 `bindPort = kcpBindPort = 7000`，
-    /// 之前把 UDP 口和控制端口比较，`--check` 会把这个合法配置直接拒掉。
+    /// Round 13/14：TCP 与 UDP 端口空间彼此独立 —— UDP 监听口与 TCP 控制端口
+    /// 同号必须放行。官方 frps 完整示例就是 `bindPort = kcpBindPort = 7000`。
+    /// 反过来，VirtualNet 是 TCP 监听器，与 bindPort 同号必须拦下。
     #[test]
     fn udp_ports_may_equal_tcp_control_port() {
         // 官方完整示例：bindPort = kcpBindPort = 7000（其余 UDP 口未启用）。
@@ -704,17 +755,20 @@ mod tests {
             validate(&c).err()
         );
 
-        // p2p / vnet 同理：它们都是 UDP 口，与 TCP bindPort 同号不冲突。
+        // p2p / QUIC 同理：它们都是 UDP 口，与 TCP bindPort 同号不冲突。
         let mut c = cfg();
         c.p2p_port = Some(c.frp_bind_port());
         assert!(validate(&c).is_ok(), "p2p_port 与 TCP 控制端口同号应允许");
 
         let mut c = cfg();
-        c.vnet_port = Some(c.frp_bind_port());
-        assert!(validate(&c).is_ok(), "vnet_port 与 TCP 控制端口同号应允许");
+        c.quic_bind_port = Some(c.frp_bind_port());
+        assert!(
+            validate(&c).is_ok(),
+            "quic_bind_port 与 TCP 控制端口同号应允许"
+        );
     }
 
-    /// UDP 口之间仍然互斥：p2p / kcp / vnet 任意两个同号都要在预检阶段拦住。
+    /// UDP 口之间仍然互斥：p2p / kcp / QUIC 任意两个同号都要在预检阶段拦住。
     #[test]
     fn udp_ports_must_not_collide_with_each_other() {
         let mut c = cfg();
@@ -728,24 +782,24 @@ mod tests {
 
         let mut c = cfg();
         c.kcp_bind_port = Some(7200);
-        c.vnet_port = Some(7200);
+        c.quic_bind_port = Some(7200);
         let e = validate(&c).unwrap_err().to_string();
         assert!(
-            e.contains("kcp_bind_port") && e.contains("vnet_port"),
-            "kcp 与 vnet 同号要报出两个配置项：{e}"
+            e.contains("kcp_bind_port") && e.contains("quic_bind_port"),
+            "kcp 与 QUIC 同号要报出两个配置项：{e}"
         );
 
         let mut c = cfg();
         c.p2p_port = Some(7300);
-        c.vnet_port = Some(7300);
+        c.quic_bind_port = Some(7300);
         let e = validate(&c).unwrap_err().to_string();
         assert!(
-            e.contains("p2p_port") && e.contains("vnet_port"),
-            "p2p 与 vnet 同号要报出两个配置项：{e}"
+            e.contains("p2p_port") && e.contains("quic_bind_port"),
+            "p2p 与 QUIC 同号要报出两个配置项：{e}"
         );
     }
 
-    /// Round 13：QUIC 实际生效的 UDP 口也要纳入 UDP 冲突集合 ——
+    /// Round 13/14：QUIC 实际生效的 UDP 口也要纳入 UDP 冲突集合 ——
     /// `quic_bind_port` 配了就用它，否则 `transport_protocol = quic` 时
     /// 按 startup.rs 的旧行为占用 `bindPort` 的同名 UDP 口。
     #[test]
@@ -768,18 +822,12 @@ mod tests {
             "生效的 QUIC UDP 口与 kcp 冲突要报出来：{e}"
         );
 
-        // p2p / vnet 与生效 QUIC 口同号同样冲突。
+        // p2p 与生效 QUIC 口同号同样冲突。
         let mut c = cfg();
         c.transport_protocol = "quic".into();
         c.p2p_port = Some(c.frp_bind_port());
         let e = validate(&c).unwrap_err().to_string();
         assert!(e.contains("quic") && e.contains("p2p_port"), "{e}");
-
-        let mut c = cfg();
-        c.transport_protocol = "quic".into();
-        c.vnet_port = Some(c.frp_bind_port());
-        let e = validate(&c).unwrap_err().to_string();
-        assert!(e.contains("quic") && e.contains("vnet_port"), "{e}");
 
         // 独立 quic_bind_port：即使 transport_protocol 是 tcp 也会开 QUIC UDP 口。
         let mut c = cfg();
@@ -798,6 +846,276 @@ mod tests {
             validate(&c).is_ok(),
             "quic_bind_port 与 TCP bindPort 同号应允许"
         );
+    }
+
+    /// Round 14：VirtualNet 实际是 **TCP** 监听器（startup.rs 用
+    /// `TcpListener::bind`），Round 13 把它塞进 UDP 集合是错的：
+    /// * 它不能与 bindPort / 面板 / vhost / SSH / metrics 等 TCP 监听同号；
+    /// * 它可以与 kcp / p2p / QUIC 这些 UDP 监听同号。
+    #[test]
+    fn vnet_is_tcp_and_collides_with_tcp_listeners_but_not_udp_ports() {
+        fn expect_conflict(c: &ServerConfig, a: &str, b: &str) {
+            let e = validate(c).expect_err("应报 TCP 端口冲突").to_string();
+            assert!(
+                e.contains(a) && e.contains(b),
+                "错误应同时点名 {a} 与 {b}：{e}"
+            );
+        }
+
+        // vnet == bindPort（顶层 vnet_port）
+        let mut c = cfg();
+        c.vnet_port = Some(c.frp_bind_port());
+        expect_conflict(&c, "bind_port", "vnet_port");
+
+        // vnet == bindPort（[vnet] serverPort 别名，vnet_listen_port 为准）
+        let mut c = cfg();
+        c.vnet.server_port = c.frp_bind_port();
+        expect_conflict(&c, "bind_port", "vnet_port");
+
+        // vnet == 面板（dashboard_port 与 [webServer] port 两种写法）
+        let mut c = cfg();
+        c.dashboard_port = Some(18101);
+        c.vnet_port = Some(18101);
+        expect_conflict(&c, "dashboard_port", "vnet_port");
+        let mut c = cfg();
+        c.web_server.port = 18102;
+        c.vnet_port = Some(18102);
+        expect_conflict(&c, "dashboard_port", "vnet_port");
+
+        // vnet == vhost（HTTP / HTTPS / tcpmux）
+        let mut c = cfg();
+        c.vhost_http_port = Some(18103);
+        c.vnet_port = Some(18103);
+        expect_conflict(&c, "vhost_http_port", "vnet_port");
+        let mut c = cfg();
+        c.vhost_https_port = Some(18104);
+        c.vnet_port = Some(18104);
+        expect_conflict(&c, "vhost_https_port", "vnet_port");
+        let mut c = cfg();
+        c.tcpmux_http_connect_port = Some(18105);
+        c.vnet_port = Some(18105);
+        expect_conflict(&c, "tcpmux_http_connect_port", "vnet_port");
+
+        // vnet == SSH 网关 / metricsServer
+        let mut c = cfg();
+        c.ssh_tunnel_gateway.bind_port = 18106;
+        c.vnet_port = Some(18106);
+        expect_conflict(&c, "sshTunnelGateway.bindPort", "vnet_port");
+        let mut c = cfg();
+        c.metrics_server.port = 18107;
+        c.vnet_port = Some(18107);
+        expect_conflict(&c, "metricsServer.port", "vnet_port");
+
+        // TCP vnet 与 UDP 的 kcp / p2p / QUIC 同号是合法的。
+        let mut c = cfg();
+        c.kcp_bind_port = Some(18110);
+        c.vnet_port = Some(18110);
+        assert!(
+            validate(&c).is_ok(),
+            "vnet(TCP) 与 kcp(UDP) 同号应允许：{:?}",
+            validate(&c).err()
+        );
+        let mut c = cfg();
+        c.p2p_port = Some(18111);
+        c.vnet_port = Some(18111);
+        assert!(
+            validate(&c).is_ok(),
+            "vnet(TCP) 与 p2p(UDP) 同号应允许：{:?}",
+            validate(&c).err()
+        );
+        let mut c = cfg();
+        c.quic_bind_port = Some(18112);
+        c.vnet_port = Some(18112);
+        assert!(
+            validate(&c).is_ok(),
+            "vnet(TCP) 与 QUIC(UDP) 同号应允许：{:?}",
+            validate(&c).err()
+        );
+    }
+
+    /// Round 14：其余 TCP 监听口两两之间也要检查（原先只查了各自与
+    /// bindPort，以及三个 vhost 端口彼此）。
+    #[test]
+    fn all_tcp_listeners_participate_in_collision_check() {
+        fn expect_conflict(setup: impl FnOnce(&mut ServerConfig), a: &str, b: &str) {
+            let mut c = cfg();
+            setup(&mut c);
+            let e = validate(&c).expect_err("应报 TCP 端口冲突").to_string();
+            assert!(
+                e.contains(a) && e.contains(b),
+                "错误应同时点名 {a} 与 {b}：{e}"
+            );
+        }
+
+        // bindPort vs vhost / SSH / metrics
+        expect_conflict(
+            |c| c.vhost_http_port = Some(c.frp_bind_port()),
+            "bind_port",
+            "vhost_http_port",
+        );
+        expect_conflict(
+            |c| c.ssh_tunnel_gateway.bind_port = c.frp_bind_port(),
+            "bind_port",
+            "sshTunnelGateway.bindPort",
+        );
+        expect_conflict(
+            |c| c.metrics_server.port = c.frp_bind_port(),
+            "bind_port",
+            "metricsServer.port",
+        );
+
+        // dashboard vs vhost / SSH / metrics
+        expect_conflict(
+            |c| {
+                c.dashboard_port = Some(18301);
+                c.vhost_http_port = Some(18301);
+            },
+            "dashboard_port",
+            "vhost_http_port",
+        );
+        expect_conflict(
+            |c| {
+                c.web_server.port = 18302;
+                c.vhost_https_port = Some(18302);
+            },
+            "dashboard_port",
+            "vhost_https_port",
+        );
+        expect_conflict(
+            |c| {
+                c.dashboard_port = Some(18303);
+                c.ssh_tunnel_gateway.bind_port = 18303;
+            },
+            "dashboard_port",
+            "sshTunnelGateway.bindPort",
+        );
+        expect_conflict(
+            |c| {
+                c.dashboard_port = Some(18304);
+                c.metrics_server.port = 18304;
+            },
+            "dashboard_port",
+            "metricsServer.port",
+        );
+
+        // vhost vs metrics / SSH
+        expect_conflict(
+            |c| {
+                c.vhost_http_port = Some(18305);
+                c.metrics_server.port = 18305;
+            },
+            "vhost_http_port",
+            "metricsServer.port",
+        );
+        expect_conflict(
+            |c| {
+                c.vhost_http_port = Some(18306);
+                c.ssh_tunnel_gateway.bind_port = 18306;
+            },
+            "vhost_http_port",
+            "sshTunnelGateway.bindPort",
+        );
+        expect_conflict(
+            |c| {
+                c.tcpmux_http_connect_port = Some(18307);
+                c.metrics_server.port = 18307;
+            },
+            "tcpmux_http_connect_port",
+            "metricsServer.port",
+        );
+
+        // metrics vs SSH
+        expect_conflict(
+            |c| {
+                c.metrics_server.port = 18308;
+                c.ssh_tunnel_gateway.bind_port = 18308;
+            },
+            "metricsServer.port",
+            "sshTunnelGateway.bindPort",
+        );
+    }
+
+    /// Round 14：实际启用的 NLink QUIC（`nlink.enable` + `quic` 能力 +
+    /// 非空 `quic_listen`）也是 UDP 监听器，必须与标准 QUIC / kcp / p2p 互斥；
+    /// 未启用时配置里的 quic_listen 不占端口，不该误报。
+    #[test]
+    fn nlink_quic_listen_participates_in_udp_collision_check() {
+        fn enabled(port: u16) -> ServerConfig {
+            let mut c = cfg();
+            c.nlink.enable = true;
+            c.nlink.features = vec!["quic".into()];
+            c.nlink.quic_listen = format!("127.0.0.1:{port}");
+            c
+        }
+        fn expect_conflict(c: &ServerConfig, other: &str) {
+            let e = validate(c).expect_err("应报 UDP 端口冲突").to_string();
+            assert!(
+                e.contains("nlink.quic_listen") && e.contains(other),
+                "错误应点名 nlink.quic_listen 与 {other}：{e}"
+            );
+        }
+
+        // 与标准 QUIC（显式 quic_bind_port）同号。
+        let mut c = enabled(18401);
+        c.quic_bind_port = Some(18401);
+        expect_conflict(&c, "quic_bind_port");
+
+        // 与 kcp / p2p 同号。
+        let mut c = enabled(18402);
+        c.kcp_bind_port = Some(18402);
+        expect_conflict(&c, "kcp_bind_port");
+        let mut c = enabled(18403);
+        c.p2p_port = Some(18403);
+        expect_conflict(&c, "p2p_port");
+
+        // transport_protocol = quic 时标准 QUIC 按旧行为占用 bindPort/udp；
+        // NLink QUIC 也配成同号 ⇒ 两个 UDP socket 抢同一端口。
+        let mut c = enabled(cfg().frp_bind_port());
+        c.transport_protocol = "quic".into();
+        let e = validate(&c).expect_err("应报 UDP 端口冲突").to_string();
+        assert!(
+            e.contains("nlink.quic_listen") && e.contains("quic"),
+            "应与生效的标准 QUIC 口冲突：{e}"
+        );
+
+        // 与 TCP 的 bindPort / vnet 同号允许（UDP/TCP 独立）。
+        let c = enabled(cfg().frp_bind_port());
+        assert!(
+            validate(&c).is_ok(),
+            "NLink QUIC(UDP) 与控制端口(TCP) 同号应允许：{:?}",
+            validate(&c).err()
+        );
+        let mut c = enabled(18404);
+        c.vnet_port = Some(18404);
+        assert!(
+            validate(&c).is_ok(),
+            "NLink QUIC(UDP) 与 vnet(TCP) 同号应允许：{:?}",
+            validate(&c).err()
+        );
+
+        // nlink.enable = false：即使写了 quic_listen 也不监听，不参与冲突。
+        let mut c = cfg();
+        c.nlink.quic_listen = "127.0.0.1:18405".into();
+        c.kcp_bind_port = Some(18405);
+        assert!(
+            validate(&c).is_ok(),
+            "未启用 NLink 时不应按 quic_listen 报冲突"
+        );
+
+        // 能力里没有 quic（即使 enable = true）同样不监听。
+        let mut c = cfg();
+        c.nlink.enable = true;
+        c.nlink.features = vec![];
+        c.nlink.quic_listen = "127.0.0.1:18406".into();
+        c.kcp_bind_port = Some(18406);
+        assert!(validate(&c).is_ok(), "未启用 quic 能力时不应报冲突");
+        c.nlink.features = vec!["resume".into()];
+        assert!(validate(&c).is_ok(), "只启用其它能力时不应报冲突");
+
+        // 启用后地址不合法：预检也要失败（与 startup.rs 同口径）。
+        let mut c = enabled(18407);
+        c.nlink.quic_listen = "not-a-socket-addr".into();
+        assert!(validate(&c).is_err(), "非法 quic_listen 应在预检报错");
     }
 
     #[test]
@@ -945,6 +1263,139 @@ mod tests {
         // 占位值判定应当大小写不敏感
         c.token = "Your_Secret_Token".into();
         check_token_strength(&c);
+    }
+
+    /// 极简 WARN 捕获订阅者：只收集 `message` 字段，用来断言
+    /// `check_token_strength` 真的发出了告警（而不是像原先那样在 tracing
+    /// 初始化前被静默丢弃）。
+    #[derive(Clone, Default)]
+    struct CaptureLogs(Arc<std::sync::Mutex<String>>);
+
+    struct MessageVisitor(String);
+
+    impl tracing::field::Visit for MessageVisitor {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            if field.name() == "message" {
+                self.0.push_str(&format!("{value:?}"));
+            }
+        }
+
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            if field.name() == "message" {
+                self.0.push_str(value);
+            }
+        }
+    }
+
+    struct CaptureSubscriber(CaptureLogs);
+
+    impl tracing::subscriber::Subscriber for CaptureSubscriber {
+        fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+
+        fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            if event.metadata().level() == &tracing::Level::WARN {
+                let mut visitor = MessageVisitor(String::new());
+                event.record(&mut visitor);
+                if let Ok(mut logs) = self.0 .0.lock() {
+                    logs.push_str(&visitor.0);
+                    logs.push('\n');
+                }
+            }
+        }
+
+        fn enter(&self, _span: &tracing::span::Id) {}
+
+        fn exit(&self, _span: &tracing::span::Id) {}
+    }
+
+    fn capture_token_warnings(f: impl FnOnce()) -> String {
+        let logs = CaptureLogs::default();
+        tracing::subscriber::with_default(CaptureSubscriber(logs.clone()), f);
+        logs.0.lock().map(|s| s.clone()).unwrap_or_default()
+    }
+
+    /// Round 14：弱/占位 token 告警必须真正发得出来，且判据是实际生效的
+    /// `effective_auth().token`（顶层 token / `[auth] token` / tokenSource
+    /// 解析后的值都覆盖；`[auth] token` 优先于顶层 token）。
+    ///
+    /// 回归点：原先 `check_token_strength(&cfg)` 在 `init_tracing` 之前调用，
+    /// 事件没有订阅者、全部被丢弃；且只读 `cfg.token`，官方 `[auth] token`
+    /// 写法与 tokenSource 部署根本不会被检查。
+    #[test]
+    fn 弱token告警可见且检查_effective_auth_token() {
+        // 顶层 token：占位值告警必须被捕获。
+        let mut c = cfg();
+        c.token = "your_secret_token".into();
+        let logs = capture_token_warnings(|| check_token_strength(&c));
+        assert!(
+            logs.contains("占位值") && logs.contains("your_secret_token"),
+            "顶层弱 token 的占位值告警未发出：{logs:?}"
+        );
+
+        // 顶层 token：太短 / 单字符类告警也必须被捕获。
+        let mut c = cfg();
+        c.token = "short".into();
+        let logs = capture_token_warnings(|| check_token_strength(&c));
+        assert!(
+            logs.contains("强度偏低"),
+            "顶层弱 token 的强度告警未发出：{logs:?}"
+        );
+
+        // 官方写法 `[auth] token`：顶层 token 为空，也必须检查。
+        let mut c = cfg();
+        c.token.clear();
+        c.auth.token = "short".into();
+        let logs = capture_token_warnings(|| check_token_strength(&c));
+        assert!(
+            logs.contains("强度偏低"),
+            "[auth] token 里的弱 token 未被检查：{logs:?}"
+        );
+
+        // tokenSource 解析后的状态（main 会把解析值写进 auth.token 并清空
+        // 顶层 token）：同样要能被检查到。
+        let mut c = cfg();
+        c.token.clear();
+        c.auth.token = "your_secret_token".into();
+        let logs = capture_token_warnings(|| check_token_strength(&c));
+        assert!(
+            logs.contains("占位值"),
+            "tokenSource 解析后的占位 token 未被检查：{logs:?}"
+        );
+
+        // 有效值以 `[auth] token` 为准：顶层是弱占位值也不应误报。
+        let mut c = cfg();
+        c.token = "your_secret_token".into();
+        c.auth.token = "Xk9#mQ2$vL7@pR4!wZ8&".into();
+        let logs = capture_token_warnings(|| check_token_strength(&c));
+        assert!(
+            logs.is_empty(),
+            "effective token 是 [auth] 强值，不应再报顶层弱 token：{logs:?}"
+        );
+
+        // 反向：顶层是强值、`[auth] token` 是弱值 ⇒ 仍要报。
+        let mut c = cfg();
+        c.token = "Xk9#mQ2$vL7@pR4!wZ8&".into();
+        c.auth.token = "short".into();
+        let logs = capture_token_warnings(|| check_token_strength(&c));
+        assert!(
+            logs.contains("强度偏低"),
+            "[auth] 弱 token 应覆盖顶层强值并告警：{logs:?}"
+        );
+
+        // 空 token 无告警（另有"没有认证"的告警）。
+        let c = cfg();
+        let logs = capture_token_warnings(|| check_token_strength(&c));
+        assert!(logs.is_empty(), "空 token 不应触发强度告警：{logs:?}");
     }
 
     // ------------------------------------------------------------------

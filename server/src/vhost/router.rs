@@ -555,6 +555,17 @@ impl VhostTable {
         removed
     }
 
+    /// NLink 续传直接复用旧注册（`adopted`）时，清掉该代理留在 HTTP 上游
+    /// 连接池里的空闲 work-conn。
+    ///
+    /// 续传复用不会走 [`Self::register`] / [`Self::remove_proxy`]，所以那两处
+    /// 的池失效钩子都不会触发；而 `NewProxy` 的 wire 指纹看不到客户端侧的
+    /// `localAddr` / plugin target，改过之后旧的空闲 work-conn 仍连着旧后端。
+    /// 这里按 `(client, proxy_name)` 做一次不改变路由的定向清池。
+    pub(crate) fn purge_proxy_upstreams(&self, client: &Arc<ClientState>, proxy_name: &str) {
+        super::http::purge_proxy_upstreams(client, proxy_name);
+    }
+
     /// 客户端断开时清掉它注册的所有路由。
     pub fn unregister_client(&self, client: &Arc<ClientState>) {
         {

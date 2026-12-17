@@ -86,12 +86,22 @@ pub async fn add_proxy(
     let role = sec
         .role_for(&client.user)
         .map_err(|e| format!("客户端 [{}] 的角色解析失败，拒绝面板下发：{e}", client.user))?;
+    // 同名代理会被 `register_proxy` 复用 / 原地替换，不会多占一个名额；
+    // 这里必须像客户端 `NewProxy` 路径（control.rs）那样先把同名项扣掉，
+    // 否则 RBAC `maxProxies` 恰好用满时，面板的同名替换会在问客户端之前被拒。
+    //
+    // 注意查的是**线上全名**（`NewProxy::from_config` 的 `proxy_name` =
+    // `{user}.{name}`），而不是面板传入的本地名。
+    let wire = NewProxy::from_config(&proxy, &client.user);
+    let used_proxies = client
+        .proxy_count()
+        .saturating_sub(usize::from(client.has_proxy(&wire.proxy_name)));
     sec.check_proxy(
         &role,
-        &proxy.name,
+        &wire.proxy_name,
         &proxy.proxy_type,
         proxy.remote_port,
-        client.proxy_count(),
+        used_proxies,
     )
     .map_err(|e| format!("面板下发被权限模型拒绝：{e}"))?;
 
@@ -112,7 +122,6 @@ pub async fn add_proxy(
     .map_err(|e| format!("客户端拒绝新增代理：{e}"))?;
 
     // 2) 服务端开端口 / 注册域名
-    let wire = NewProxy::from_config(&proxy, &client.user);
     match crate::serve::register_proxy(cfg, registry, &client, &wire).await {
         Ok(outcome) => {
             if !outcome.adopted {
@@ -615,5 +624,94 @@ maxProxies = 1
             _ => panic!("下发的应当是 ServerCmd"),
         }
         runner.await.expect("任务不 panic").expect("成功");
+    }
+
+    /// Round 14：角色 `maxProxies` 恰好用满时，面板同名替换也必须放行。
+    ///
+    /// 客户端 `NewProxy` 路径（control.rs）在 Round 13 已按
+    /// `proxy_count - has_proxy(wire_name)` 折抵同名项；面板路径（本文件）
+    /// 仍传含同名旧代理的 `proxy_count()`，导致 `maxProxies = 1` 时替换
+    /// 现有 `alice.web` 被配额检查直接拒绝，客户端根本没被询问。
+    #[tokio::test]
+    async fn dashboard_same_name_replace_at_maxproxies_cap_is_allowed() {
+        let r = registry_with_guest_role(); // allowProxyTypes=["http"], maxProxies=1
+        r.attach_vhosts(Arc::new(crate::vhost::VhostTable::default()));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<CtrlCmd>();
+        let (conn, backlog, proxy) = ServerLimits::default().per_client();
+        let c = Arc::new(ClientState::new(
+            "c1".to_string(),
+            "c1".to_string(),
+            "alice".to_string(),
+            tx,
+            Duration::from_secs(60),
+            Duration::from_secs(10),
+            Default::default(),
+            false,
+            nfrp_common::frp::WireVersion::V1,
+            conn,
+            backlog,
+            0,
+            proxy,
+            "127.0.0.1".parse::<std::net::IpAddr>().unwrap(),
+        ));
+        // 现有代理用线上全名登记，占满角色唯一的代理名额。
+        let existing_slot = c.reserve_proxy().expect("client proxy limit");
+        c.add_proxy("alice.web".to_string(), None, existing_slot);
+        r.insert(c.clone()).expect("插入");
+        let cfg = Arc::new(ServerConfig {
+            vhost_http_port: Some(18080),
+            ..Default::default()
+        });
+        let p = ProxyConfig {
+            name: "web".into(),
+            proxy_type: "http".into(),
+            local_addr: "127.0.0.1:9".into(),
+            custom_domains: vec!["a.example.com".into()],
+            ..Default::default()
+        };
+
+        let runner = tokio::spawn({
+            let r = r.clone();
+            let cfg = cfg.clone();
+            async move { add_proxy(&cfg, &r, "c1", p).await }
+        });
+        match tokio::time::timeout(Duration::from_secs(3), rx.recv()).await {
+            Ok(Some(CtrlCmd::ServerCmd { cmd, ack })) => {
+                assert_eq!(cmd.op, msg::CMD_ADD_PROXY);
+                assert_eq!(
+                    cmd.proxy_name, "web",
+                    "下发给客户端的仍是本地名（线上全名由服务端登记）"
+                );
+                let _ = ack.send(Ok(()));
+            }
+            other => {
+                let res = tokio::time::timeout(Duration::from_secs(3), runner).await;
+                panic!(
+                    "同名面板 add 在 maxProxies=1 时应先通过配额检查并下发 ServerCmd；\
+                     recv={other:?}, add_proxy={res:?}"
+                );
+            }
+        }
+        let res = tokio::time::timeout(Duration::from_secs(5), runner)
+            .await
+            .expect("add_proxy 超时")
+            .expect("任务不 panic");
+        assert!(res.is_ok(), "同名替换应成功：{res:?}");
+        assert_eq!(c.proxy_count(), 1, "同名替换不应多占代理名额");
+        assert!(c.has_proxy("alice.web"));
+
+        // 配额仍然生效：满额时新增另一条不同名的代理必须被拒（且不需要问客户端）。
+        let extra = ProxyConfig {
+            name: "extra".into(),
+            proxy_type: "http".into(),
+            local_addr: "127.0.0.1:9".into(),
+            custom_domains: vec!["b.example.com".into()],
+            ..Default::default()
+        };
+        let e = add_proxy(&cfg, &r, "c1", extra)
+            .await
+            .expect_err("maxProxies=1 时新增第二条代理应被拒");
+        assert!(e.contains("上限"), "错误应说明代理数达到上限：{e}");
+        assert_eq!(c.proxy_count(), 1);
     }
 }

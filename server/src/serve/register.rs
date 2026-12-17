@@ -168,17 +168,38 @@ pub(crate) async fn register_proxy(
     let signature = proxy_signature(m);
     if client.is_resumed_session() {
         if let Some(addr) = client.reusable_proxy(&m.proxy_name, &signature) {
-            debug!(
-                proxy = %m.proxy_name,
-                remote = %addr,
-                "续传：同名同配置代理直接复用原监听器"
-            );
-            // 刷新代次：本次续传确实"碰过"它，宽限期对账时不能当成陈旧条目。
-            client.set_proxy_registration(&m.proxy_name, addr.clone(), signature.clone());
-            return Ok(RegisterOutcome {
-                remote_addr: addr,
-                adopted: true,
-            });
+            // 续传直接复用旧注册时**不会**走 close / register 路径，所以
+            // Round 13 挂在路由替换 / 摘除上的 HTTP 上游池失效钩子不会触发。
+            // 而 `proxy_signature` 只覆盖 wire 字段，看不到客户端侧的
+            // `localAddr` / plugin target：目标变了也会得到同一个指纹。
+            // ⇒ 先清掉该代理的空闲 HTTP work-conn（它们仍连着旧后端）。
+            if let Some(t) = registry.vhosts() {
+                t.purge_proxy_upstreams(client, &m.proxy_name);
+            }
+            // UDP/SUDP 还额外持有一条**常驻**工作连接（SUDP 还有 visitor
+            // entry）：只清 HTTP 池不够，沿用旧监听器 / 旧 entry 会继续把
+            // 新流量送向旧后端（直到旧 work-conn 自己断，而不是 60s）。
+            // 所以不原地复用，落下去走 `close_proxy_by_name` + 重新注册，
+            // 由 `register_udp` / `register_visitor_proxy` 重建监听器并重新
+            // 向客户端要一条指向新目标的工作连接。
+            if matches!(m.proxy_type.as_str(), "udp" | "sudp") {
+                debug!(
+                    proxy = %m.proxy_name,
+                    "续传：UDP/SUDP 持有常驻工作连接，重新注册以刷新客户端目标"
+                );
+            } else {
+                debug!(
+                    proxy = %m.proxy_name,
+                    remote = %addr,
+                    "续传：同名同配置代理直接复用原监听器（已清理 HTTP 上游池）"
+                );
+                // 刷新代次：本次续传确实"碰过"它，宽限期对账时不能当成陈旧条目。
+                client.set_proxy_registration(&m.proxy_name, addr.clone(), signature.clone());
+                return Ok(RegisterOutcome {
+                    remote_addr: addr,
+                    adopted: true,
+                });
+            }
         }
     }
     // 同名但配置变了（或普通会话重复注册同名代理）：先把旧监听器 / 域名 /
@@ -190,6 +211,10 @@ pub(crate) async fn register_proxy(
     if client.has_proxy(&m.proxy_name) {
         debug!(proxy = %m.proxy_name, "同名代理重新注册，先回收旧注册");
         close_proxy_by_name(registry, client, &m.proxy_name);
+        // `close_proxy_by_name` 对监听器只做 `AbortHandle::abort()`（异步回收）。
+        // 让出一次调度，等旧任务 drop 掉 socket 后再对同一端口 bind，避免
+        // UDP 续传重建时抢在旧 listener 退出前报 EADDRINUSE。
+        tokio::task::yield_now().await;
     }
     // 代理数必须在分配端口/域名之前拦住，否则失败路径还要回头回收资源。
     // 名额由 add_proxy 接管，随代理一起存活。
@@ -1424,5 +1449,195 @@ mod tests {
             "{err}"
         );
         assert_eq!(client.proxy_count(), 0);
+    }
+
+    // ---- Round 14：NLink 续传复用的数据面失效 ----
+
+    /// 找一个可用的 UDP 端口（Windows 上 TCP/UDP 排除区间不同，端口只在
+    /// 真的 bind 过之后才算可信；这里只需 UDP）。
+    fn free_udp_port() -> u16 {
+        let s = std::net::UdpSocket::bind("127.0.0.1:0").expect("绑定临时 UDP 端口");
+        s.local_addr().expect("读取临时 UDP 端口").port()
+    }
+
+    /// Round 14：NLink 续传时相同 wire 指纹的 UDP 代理不能直接复用旧监听器。
+    ///
+    /// `proxy_signature` 看不到客户端侧的 `localAddr` / plugin target；UDP
+    /// 监听器又常驻握着一条旧工作连接。若走 `reusable_proxy` 的 fast path，
+    /// 新的数据报仍会发给旧后端。修复后必须重建监听器（`adopted = false`），
+    /// 新监听器要一条新工作连接；旧工作连接随旧监听器 abort 一起关闭。
+    #[tokio::test]
+    async fn nlink_resume_adoption_restarts_udp_listener_and_uses_new_backend() {
+        use crate::pool::WorkItem;
+        use nfrp_common::frp::{
+            conn::FrpConn,
+            msg::{FrpMessage, UdpPacket},
+            WireVersion,
+        };
+
+        let registry = Arc::new(Registry::unlimited());
+        let cfg = Arc::new(ServerConfig {
+            bind_addr: "127.0.0.1".into(),
+            ..Default::default()
+        });
+        let client = test_client(&registry, "alice", Limit::unlimited());
+        let port = free_udp_port();
+        let m = proxy("udp", "alice.udp", port);
+
+        // 旧后端：一开始就把旧 work conn 交给 UDP listener。
+        let (old_srv, old_backend) = tokio::io::duplex(64 * 1024);
+        client.submit_work(WorkItem::new(FrpConn::new(
+            Box::pin(old_srv),
+            WireVersion::V1,
+        )));
+        let mut old_backend = FrpConn::new(Box::pin(old_backend), WireVersion::V1);
+
+        let first = register_proxy(&cfg, &registry, &client, &m)
+            .await
+            .expect("首次 UDP 注册");
+        assert!(!first.adopted);
+
+        let msg = timeout(Duration::from_secs(2), old_backend.recv_msg())
+            .await
+            .expect("旧工作连接应收到 StartWorkConn")
+            .expect("读取旧工作连接")
+            .expect("旧工作连接不应已 EOF");
+        assert!(
+            matches!(msg, FrpMessage::StartWorkConn(_)),
+            "期望 StartWorkConn，实际 {msg:?}"
+        );
+
+        // 对照：修复前第一条数据报就是走这条旧工作连接。
+        let visitor = tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("访客 UDP socket");
+        visitor
+            .send_to(b"old-target", ("127.0.0.1", port))
+            .await
+            .expect("发送旧数据报");
+        let msg = timeout(Duration::from_secs(2), old_backend.recv_msg())
+            .await
+            .expect("旧后端应收到旧数据报")
+            .expect("读取旧数据报")
+            .expect("旧工作连接不应已 EOF");
+        match msg {
+            FrpMessage::UdpPacket(UdpPacket { .. }) => {}
+            other => panic!("期望 UdpPacket，实际 {other:?}"),
+        }
+
+        // NLink 续传：同一 client 被重新绑定控制连接，随后重发同一个
+        // NewProxy（wire 字段完全一致，但客户端 localAddr 可能已换）。
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<CtrlCmd>();
+        client.rebind_control(
+            "run-alice-resumed",
+            tx,
+            "127.0.0.1".parse::<std::net::IpAddr>().unwrap(),
+        );
+        assert!(client.is_resumed_session());
+
+        let second = timeout(
+            Duration::from_secs(3),
+            register_proxy(&cfg, &registry, &client, &m),
+        )
+        .await
+        .expect("续传注册超时")
+        .expect("续传 UDP 重新注册应成功");
+        assert!(
+            !second.adopted,
+            "UDP 续传必须重建监听器，不能直接复用旧 work conn"
+        );
+        assert_eq!(second.remote_addr, first.remote_addr);
+
+        // 旧 listener 被 abort ⇒ 旧工作连接关闭。
+        let old_done = timeout(Duration::from_secs(2), old_backend.recv_msg()).await;
+        match old_done {
+            Ok(Ok(None)) | Ok(Err(_)) => {}
+            other => panic!("旧 UDP 工作连接应已随旧监听器关闭，实际 {other:?}"),
+        }
+
+        // 新监听器会重新向客户端要工作连接：交一条"新后端"给它。
+        let (new_srv, new_backend) = tokio::io::duplex(64 * 1024);
+        let mut new_backend = FrpConn::new(Box::pin(new_backend), WireVersion::V1);
+        client.submit_work(WorkItem::new(FrpConn::new(
+            Box::pin(new_srv),
+            WireVersion::V1,
+        )));
+        let msg = timeout(Duration::from_secs(2), new_backend.recv_msg())
+            .await
+            .expect("新工作连接应收到 StartWorkConn")
+            .expect("读取新工作连接")
+            .expect("新工作连接不应已 EOF");
+        assert!(
+            matches!(msg, FrpMessage::StartWorkConn(_)),
+            "期望 StartWorkConn，实际 {msg:?}"
+        );
+
+        visitor
+            .send_to(b"new-target", ("127.0.0.1", port))
+            .await
+            .expect("发送新数据报");
+        let msg = timeout(Duration::from_secs(2), new_backend.recv_msg())
+            .await
+            .expect("新后端应收到新数据报")
+            .expect("读取新数据报")
+            .expect("新工作连接不应已 EOF");
+        match msg {
+            FrpMessage::UdpPacket(pkt) => assert_eq!(
+                pkt.payload(),
+                b"new-target",
+                "续传后的新数据报必须走新工作连接 / 新 localAddr"
+            ),
+            other => panic!("期望 UdpPacket，实际 {other:?}"),
+        }
+    }
+
+    /// Round 14：SUDP 续传同样重新注册 visitor entry（重建 provider 工作连接
+    /// 目标）；已建立的 `sudp_bridge` 仍握旧连接，这是 per-visitor 数据面的
+    /// 固有限制（新 visitor 连接会拿到新的 work conn）。
+    #[tokio::test]
+    async fn nlink_resume_adoption_re_registers_sudp_visitor_entry() {
+        let registry = Arc::new(Registry::unlimited());
+        let cfg = Arc::new(ServerConfig::default());
+        let client = test_client(&registry, "alice", Limit::unlimited());
+        let m = NewProxy {
+            proxy_name: "alice.sudp".into(),
+            proxy_type: "sudp".into(),
+            sk: "shared-secret".into(),
+            ..Default::default()
+        };
+
+        let first = register_proxy(&cfg, &registry, &client, &m)
+            .await
+            .expect("首次 SUDP 注册");
+        assert!(!first.adopted);
+        let old_entry = registry
+            .visitors
+            .get("alice.sudp")
+            .expect("SUDP visitor entry 应存在");
+
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<CtrlCmd>();
+        client.rebind_control(
+            "run-alice-resumed",
+            tx,
+            "127.0.0.1".parse::<std::net::IpAddr>().unwrap(),
+        );
+        assert!(client.is_resumed_session());
+
+        let second = register_proxy(&cfg, &registry, &client, &m)
+            .await
+            .expect("SUDP 续传重新注册应成功");
+        assert!(
+            !second.adopted,
+            "SUDP 续传应重新注册 visitor entry，而不是直接复用"
+        );
+        let new_entry = registry
+            .visitors
+            .get("alice.sudp")
+            .expect("重新注册后 SUDP visitor entry 应存在");
+        assert!(
+            !Arc::ptr_eq(&old_entry, &new_entry),
+            "visitor entry 应是本次续传重新创建的新注册代次"
+        );
+        assert_eq!(client.proxy_count(), 1, "重新注册不能重复记账");
     }
 }
