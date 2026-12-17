@@ -1227,7 +1227,7 @@ mod tests {
             let ip = ips[(r / 7) % ips.len()];
             let client = clients[(r / 13) % clients.len()];
 
-            if r % 5 == 0 {
+            if r.is_multiple_of(5) {
                 sw.unregister(net, client);
                 model.retain(|(n, _), o| !(n == net && o == client));
             } else {
