@@ -30,6 +30,14 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
 use crate::util::RELAY_BUF;
 
+/// 限流读取单次最多预读多少字节。
+///
+/// 与 server `nlink::copy_throttled` 的 `clamp(1, 16 KiB)` 对齐：低速率时
+/// 块大小 = rate（最多欠约 1 秒的令牌），高速率时最多 16 KiB。旧实现最多
+/// 会为每条限流流分配 128 KiB 的 `read_scratch`，再加一份最多 128 KiB 的
+/// `pending_read`；现在只有这一块最多 16 KiB 的缓冲（未消费数据也留在里面）。
+const THROTTLE_READ_MAX: usize = 16 * 1024;
+
 /// 令牌桶限流器；速率为 0 表示不限。
 #[derive(Debug, Clone)]
 pub struct Limiter {
@@ -170,9 +178,10 @@ impl SharedLimiter {
 pub struct ThrottledStream<S> {
     inner: S,
     limiter: Arc<SharedLimiter>,
-    /// 已读出、已扣令牌，但还没交给调用方的数据。
-    pending_read: Vec<u8>,
+    /// 已读出、已扣令牌，但还没交给调用方的数据就留在 `read_scratch`
+    /// 的前 `pending_len` 字节里（不再另分配 `pending_read` 拷贝）。
     pending_pos: usize,
+    pending_len: usize,
     read_sleep: Option<Pin<Box<tokio::time::Sleep>>>,
     read_scratch: Vec<u8>,
     /// 已扣令牌、等待写进 inner 的字节数。
@@ -186,16 +195,16 @@ impl<S> ThrottledStream<S> {
     pub fn new(inner: S, limiter: Arc<SharedLimiter>) -> Self {
         let rate = limiter.rate();
         let cap = if rate == 0 {
-            crate::util::RELAY_BUF
+            THROTTLE_READ_MAX
         } else {
-            rate.min(crate::util::RELAY_BUF as u64) as usize
+            rate.min(THROTTLE_READ_MAX as u64) as usize
         }
         .max(1);
         Self {
             inner,
             limiter,
-            pending_read: Vec::new(),
             pending_pos: 0,
+            pending_len: 0,
             read_sleep: None,
             read_scratch: vec![0u8; cap],
             reserved_write: 0,
@@ -215,20 +224,18 @@ impl<S: AsyncRead + Unpin> AsyncRead for ThrottledStream<S> {
             if buf.remaining() == 0 {
                 return Poll::Ready(Ok(()));
             }
-            if this.pending_pos < this.pending_read.len() {
+            if this.pending_pos < this.pending_len {
                 if let Some(sleep) = this.read_sleep.as_mut() {
                     match sleep.as_mut().poll(cx) {
                         Poll::Pending => return Poll::Pending,
                         Poll::Ready(()) => this.read_sleep = None,
                     }
                 }
-                let n = buf
-                    .remaining()
-                    .min(this.pending_read.len() - this.pending_pos);
-                buf.put_slice(&this.pending_read[this.pending_pos..this.pending_pos + n]);
+                let n = buf.remaining().min(this.pending_len - this.pending_pos);
+                buf.put_slice(&this.read_scratch[this.pending_pos..this.pending_pos + n]);
                 this.pending_pos += n;
-                if this.pending_pos == this.pending_read.len() {
-                    this.pending_read.clear();
+                if this.pending_pos == this.pending_len {
+                    this.pending_len = 0;
                     this.pending_pos = 0;
                 }
                 return Poll::Ready(Ok(()));
@@ -250,8 +257,9 @@ impl<S: AsyncRead + Unpin> AsyncRead for ThrottledStream<S> {
                 Poll::Ready(Ok(n)) => {
                     let wait = this.limiter.reserve(n as u64);
                     if wait > Duration::from_micros(200) {
-                        this.pending_read.clear();
-                        this.pending_read.extend_from_slice(&this.read_scratch[..n]);
+                        // 数据继续留在 read_scratch 里，等睡醒后再交付；
+                        // 不再复制到一份单独的 pending_read。
+                        this.pending_len = n;
                         this.pending_pos = 0;
                         this.read_sleep = Some(Box::pin(tokio::time::sleep(wait)));
                         continue;
@@ -602,6 +610,82 @@ mod tests {
             elapsed >= Duration::from_millis(300),
             "40KB/s 读 20KB 应等待约 0.5 秒，实际 {elapsed:?}"
         );
+    }
+
+    /// 读缓冲按「低速率=rate、高速率=16KiB」封顶，不再为每条流常驻 128KiB；
+    /// 未消费数据复用同一块 read_scratch，不再另分配 pending_read。
+    #[test]
+    fn 限流读缓冲按速率缩小且上限16k() {
+        for (rate, want) in [
+            (0u64, THROTTLE_READ_MAX),
+            (1, 1),
+            (512, 512),
+            (16 * 1024, 16 * 1024),
+            (1024 * 1024, 16 * 1024),
+            (100 * 1024 * 1024, 16 * 1024),
+        ] {
+            let ts = ThrottledStream::new(tokio::io::empty(), Arc::new(SharedLimiter::new(rate)));
+            assert_eq!(ts.read_scratch.len(), want, "rate={rate}");
+            assert!(ts.read_scratch.len() <= THROTTLE_READ_MAX);
+            assert_eq!(ts.pending_len, 0);
+        }
+    }
+
+    /// 即使限流速率远高于 16KiB 缓冲上限，等待时长仍按实际字节 / rate 计算：
+    /// 32KiB @ 64KiB/s 约 0.5 秒（旧实现会一次读 32KiB，结果相同；新实现
+    /// 分两块读但累计令牌账本一样）。
+    #[tokio::test]
+    async fn 限流读在高速率下速率仍准确() {
+        let limiter = Arc::new(SharedLimiter::new(64 * 1024));
+        let (server, mut client) = tokio::io::duplex(128 * 1024);
+        let mut server = ThrottledStream::new(server, limiter);
+        let payload = vec![0x3cu8; 32 * 1024];
+        let p2 = payload.clone();
+        let t0 = Instant::now();
+        let writer = tokio::spawn(async move {
+            client.write_all(&p2).await.unwrap();
+            client.shutdown().await.unwrap();
+        });
+        let mut got = Vec::new();
+        server.read_to_end(&mut got).await.expect("读取限流流");
+        writer.await.unwrap();
+        let elapsed = t0.elapsed();
+        assert_eq!(got, payload);
+        assert!(
+            elapsed >= Duration::from_millis(300),
+            "32KiB @ 64KiB/s 应等待约 0.5 秒，实际 {elapsed:?}"
+        );
+        assert!(elapsed < Duration::from_secs(3), "等待过久：{elapsed:?}");
+    }
+
+    /// 调用方只给 37 字节的小缓冲时，每次读都会进入「先扣令牌再等」的
+    /// pending 路径；未交付的剩余字节必须留在 read_scratch 里逐段交付，
+    /// 不能丢、不能重复，也不能读坏后续块。
+    #[tokio::test]
+    async fn 限流读_小缓冲pending路径不丢字节() {
+        let limiter = Arc::new(SharedLimiter::new(64 * 1024));
+        let (server, mut client) = tokio::io::duplex(64 * 1024);
+        let mut server = ThrottledStream::new(server, limiter);
+        let payload: Vec<u8> = (0..4096u32).map(|i| (i % 251) as u8).collect();
+        let p2 = payload.clone();
+        let writer = tokio::spawn(async move {
+            client.write_all(&p2).await.unwrap();
+            client.shutdown().await.unwrap();
+        });
+        let mut got = Vec::with_capacity(payload.len());
+        let mut small = [0u8; 37];
+        loop {
+            let n = tokio::time::timeout(Duration::from_secs(5), server.read(&mut small[..]))
+                .await
+                .expect("小缓冲限流读取超时")
+                .expect("小缓冲限流读取失败");
+            if n == 0 {
+                break;
+            }
+            got.extend_from_slice(&small[..n]);
+        }
+        writer.await.unwrap();
+        assert_eq!(got, payload, "pending 路径必须逐字节保序交付");
     }
 
     /// 共享令牌桶的写方向也要真的等待；20KB @ 40KB/s 约 0.5 秒。

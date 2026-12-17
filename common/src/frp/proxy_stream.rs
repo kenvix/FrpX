@@ -37,6 +37,7 @@
 //! 密文），所以统一放进 [`ProxyStream::pending_out`]，下次写/刷先把它送完。
 
 use std::io::{self, Cursor, Write};
+use std::mem::MaybeUninit;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
@@ -53,11 +54,6 @@ pub struct ProxyStream<S> {
     pending_out: Vec<u8>,
     /// `pending_out` 里已写出去的位置。
     pending_pos: usize,
-    /// 解密/解压路径复用的读缓冲，避免每次 poll_read 分配 16 KiB。
-    read_scratch: Vec<u8>,
-    /// 仅加密路径：调用方缓冲装不下的已解密尾部，留待下次 poll_read。
-    plain_tail: Vec<u8>,
-    plain_pos: usize,
 }
 
 struct EncState {
@@ -67,11 +63,15 @@ struct EncState {
     read_cfb: Option<Cfb>,
     key: [u8; KEY_LEN],
     /// 读方向已收到的 IV 字节。
-    iv_buf: Vec<u8>,
+    iv_buf: [u8; IV_LEN],
+    iv_len: usize,
 }
 
 struct CompState {
     enc: snap::write::FrameEncoder<Cursor<Vec<u8>>>,
+    /// 编码器内部输出 Vec 的轮换缓冲：每次取走编码结果后把另一个 Vec 换回去，
+    /// 避免 `clone()` 每轮新增一块同尺寸分配。
+    enc_spare: Vec<u8>,
     /// 解压器的输入队列（原始 snappy framing 字节，未消费的前缀）。
     inbuf: Vec<u8>,
     /// 解压出来、还没交给调用方的字节。
@@ -83,34 +83,6 @@ struct CompState {
     failed: bool,
 }
 
-impl CompState {
-    /// 尝试解出当前 `inbuf` 里所有能解出的字节并交给 `buf`。
-    ///
-    /// 返回 `Ok(true)` 表示已交付至少一个字节（调用方应立即返回 `Ready`）；
-    /// `Ok(false)` 表示当前缓冲里只有不完整的帧，还需要继续读内层。
-    fn take_decoded(&mut self, buf: &mut ReadBuf<'_>) -> io::Result<bool> {
-        match decode_available(self) {
-            Ok(v) if !v.is_empty() => {
-                let k = v.len().min(buf.remaining());
-                buf.put_slice(&v[..k]);
-                if k < v.len() {
-                    self.out = v;
-                    self.out_pos = k;
-                }
-                Ok(true)
-            }
-            Ok(_) => Ok(false),
-            Err(e) => {
-                // 损坏的压缩流必须报错并让上层断开：继续跳过坏块只会把
-                // 后续字节按错误的帧边界解析。
-                self.failed = true;
-                self.inbuf.clear();
-                Err(e)
-            }
-        }
-    }
-}
-
 impl<S> ProxyStream<S> {
     /// `key = None` 不加密；`compress` 决定是否压缩。
     pub fn new(inner: S, key: Option<[u8; KEY_LEN]>, compress: bool) -> Self {
@@ -118,10 +90,12 @@ impl<S> ProxyStream<S> {
             write_cfb: None,
             read_cfb: None,
             key,
-            iv_buf: Vec::with_capacity(IV_LEN),
+            iv_buf: [0u8; IV_LEN],
+            iv_len: 0,
         });
         let comp = compress.then(|| CompState {
             enc: snap::write::FrameEncoder::new(Cursor::new(Vec::new())),
+            enc_spare: Vec::new(),
             inbuf: Vec::new(),
             out: Vec::new(),
             out_pos: 0,
@@ -134,9 +108,6 @@ impl<S> ProxyStream<S> {
             comp,
             pending_out: Vec::new(),
             pending_pos: 0,
-            read_scratch: vec![0u8; 16 * 1024],
-            plain_tail: Vec::new(),
-            plain_pos: 0,
         }
     }
 
@@ -152,59 +123,128 @@ impl<S> ProxyStream<S> {
         self.inner
     }
 
-    /// 把 `plain` 按「压缩 → 加密」编码后压进 `pending_out`（只编码，不碰内层）。
-    fn encode_into_pending(&mut self, plain: &[u8]) {
-        // ① 压缩
-        let mut body: Vec<u8> = match self.comp.as_mut() {
-            Some(c) => {
-                if c.enc.write_all(plain).and_then(|()| c.enc.flush()).is_err() {
-                    // 压缩器出错时退化成透传：宁可失去压缩也不能丢数据
-                    plain.to_vec()
-                } else {
-                    let cur = c.enc.get_mut();
-                    // Cursor 写的时候 position 会推进到末尾，所以必须取**整个**缓冲
-                    // （上一次已经 clear + 归零，整个缓冲就是本次新增）。
-                    // 用 `[position..]` 会永远取到空 —— 那会让压缩一个字节都发不出去。
-                    let produced = cur.get_ref().clone();
-                    cur.get_mut().clear();
-                    cur.set_position(0);
-                    produced
-                }
-            }
-            None => plain.to_vec(),
-        };
-
-        // ② 加密（首写先明文发 16 字节 IV）
+    /// 把 `body` 追加到 `pending_out`，必要时在前面补 16 字节 IV，并原地加密。
+    fn append_encoded(&mut self, body: &[u8]) {
         if let Some(e) = self.enc.as_mut() {
             let first = e.write_cfb.is_none();
-            let mut framed = Vec::with_capacity(IV_LEN + body.len());
-            if first {
-                let mut iv = [0u8; IV_LEN];
-                // CFB 的 IV 可预测 ⇒ 密钥流可预测，必须真随机
-                ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut iv)
-                    .expect("系统随机数不可用");
-                e.write_cfb = Some(Cfb::new(&e.key, &iv));
-                framed.extend_from_slice(&iv);
+            let extra = if first { IV_LEN } else { 0 } + body.len();
+            // 一次预留 IV + body，避免首写时 `push IV` 后再 `extend body`
+            // 触发第二次分配/拷贝。已有足够容量时 reserve 是 no-op。
+            if self.pending_out.capacity() - self.pending_out.len() < extra {
+                self.pending_out.reserve(extra);
             }
+            if first {
+                // CFB 的 IV 可预测 ⇒ 密钥流可预测，必须真随机。
+                let iv = random_iv();
+                e.write_cfb = Some(Cfb::new(&e.key, &iv));
+                self.pending_out.extend_from_slice(&iv);
+            }
+            let start = self.pending_out.len();
+            self.pending_out.extend_from_slice(body);
             e.write_cfb
                 .as_mut()
                 .expect("上面已确保 write_cfb 存在")
-                .encrypt(&mut body);
-            framed.extend_from_slice(&body);
-            body = framed;
-        }
-
-        tracing::trace!(
-            plain = plain.len(),
-            encoded = body.len(),
-            comp = self.comp.is_some(),
-            enc = self.enc.is_some(),
-            "ProxyStream 编码"
-        );
-        if !body.is_empty() {
-            self.pending_out.extend_from_slice(&body);
+                .encrypt(&mut self.pending_out[start..]);
+        } else {
+            if self.pending_out.capacity() - self.pending_out.len() < body.len() {
+                self.pending_out.reserve(body.len());
+            }
+            self.pending_out.extend_from_slice(body);
         }
     }
+
+    /// 把 `plain` 按「压缩 → 加密」编码后压进 `pending_out`（只编码，不碰内层）。
+    fn encode_into_pending(&mut self, plain: &[u8]) {
+        let plain_len = plain.len();
+
+        // ① 压缩：直接把 FrameEncoder 内部缓冲换出来（不再 clone 整块）。
+        //    出错时退化成透传，宁可失去压缩也不能丢数据。
+        let produced: Option<Vec<u8>> = self.comp.as_mut().and_then(|c| {
+            if c.enc.write_all(plain).and_then(|()| c.enc.flush()).is_err() {
+                return None;
+            }
+            let cur = c.enc.get_mut();
+            // Cursor 写的时候 position 会推进到末尾，所以必须取**整个**缓冲
+            // （上一次已经 clear + 归零，整个缓冲就是本次新增）。
+            // 用 `[position..]` 会永远取到空 —— 那会让压缩一个字节都发不出去。
+            let out = std::mem::replace(cur.get_mut(), std::mem::take(&mut c.enc_spare));
+            cur.set_position(0);
+            Some(out)
+        });
+
+        if let Some(mut out) = produced {
+            if self.pending_pos == 0 && self.pending_out.is_empty() {
+                // 常见路径：pending 为空。把编码结果直接换进 pending_out，
+                // 旧的 pending 缓冲交给编码器下一轮复用 —— 整条写路径零拷贝。
+                let mut prefix = 0usize;
+                if let Some(e) = self.enc.as_mut() {
+                    if e.write_cfb.is_none() {
+                        let iv = random_iv();
+                        e.write_cfb = Some(Cfb::new(&e.key, &iv));
+                        let mut with_iv = Vec::with_capacity(IV_LEN + out.len());
+                        with_iv.extend_from_slice(&iv);
+                        with_iv.extend_from_slice(&out);
+                        out = with_iv;
+                        prefix = IV_LEN;
+                    }
+                    e.write_cfb
+                        .as_mut()
+                        .expect("上面已确保 write_cfb 存在")
+                        .encrypt(&mut out[prefix..]);
+                }
+                let old_pending = std::mem::replace(&mut self.pending_out, out);
+                if let Some(c) = self.comp.as_mut() {
+                    let mut spare = old_pending;
+                    spare.clear();
+                    c.enc_spare = spare;
+                }
+                tracing::trace!(
+                    plain = plain_len,
+                    encoded = self.pending_out.len(),
+                    comp = true,
+                    enc = self.enc.is_some(),
+                    "ProxyStream 编码（压缩结果换入 pending）"
+                );
+                return;
+            }
+
+            // pending 里还有未送完的字节（例如上一轮 flush 返回了 Pending）：
+            // 只能追加到后面。压缩产生的 Vec 随后还给编码器复用。
+            self.append_encoded(&out);
+            if let Some(c) = self.comp.as_mut() {
+                out.clear();
+                c.enc_spare = out;
+            }
+            tracing::trace!(
+                plain = plain_len,
+                encoded = self.pending_out.len(),
+                comp = true,
+                enc = self.enc.is_some(),
+                "ProxyStream 编码（压缩结果追加）"
+            );
+            return;
+        }
+
+        // ② 无压缩，或压缩器报错后的透传：直接追加到 pending_out 并原地加密。
+        //    加密-only 路径只有这一次 body 拷贝，不再经过 `plain.to_vec()` +
+        //    `framed` + `pending_out` 三轮分配/拷贝。
+        self.append_encoded(plain);
+        tracing::trace!(
+            plain = plain_len,
+            encoded = self.pending_out.len(),
+            comp = self.comp.is_some(),
+            enc = self.enc.is_some(),
+            "ProxyStream 编码（透传/仅加密）"
+        );
+    }
+}
+
+/// 生成 CFB 的随机 16 字节 IV。
+fn random_iv() -> [u8; IV_LEN] {
+    let mut iv = [0u8; IV_LEN];
+    ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut iv)
+        .expect("系统随机数不可用");
+    iv
 }
 
 impl<S: AsyncWrite + Unpin> ProxyStream<S> {
@@ -239,6 +279,17 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for ProxyStream<S> {
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
         let this = self.get_mut();
+
+        // 未加密也未压缩：直接写内层，不经过 pending 缓冲，零中间拷贝。
+        // 之前会先 `plain.to_vec()` 再拷进 `pending_out`（多两次分配/拷贝）。
+        if this.enc.is_none() && this.comp.is_none() {
+            match this.flush_pending(cx) {
+                Poll::Ready(Ok(())) => {}
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Pending => return Poll::Pending,
+            }
+            return Pin::new(&mut this.inner).poll_write(cx, buf);
+        }
 
         // 先把上一轮积压写完（否则会乱序）
         match this.flush_pending(cx) {
@@ -285,6 +336,49 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for ProxyStream<S> {
     }
 }
 
+/// 单次从内层读多少字节进入解压器输入队列。
+///
+/// 加密-only 路径已改为直接读进调用方缓冲，不受这个上限影响；解压路径仍用
+/// 16 KiB 小块，既能让 `inbuf` 的未完成 chunk 增量增长保持有界，也避免为
+/// 每条流常驻一个 `read_scratch`。
+const READ_CHUNK: usize = 16 * 1024;
+
+/// 从内层读取到未初始化切片，返回实际初始化（填充）的字节数。
+///
+/// `0` 表示 EOF。`Err` 语义与 `AsyncRead::poll_read` 相同。
+fn poll_read_uninit<S: AsyncRead + Unpin>(
+    inner: &mut S,
+    cx: &mut Context<'_>,
+    dst: &mut [MaybeUninit<u8>],
+) -> Poll<io::Result<usize>> {
+    let mut rb = ReadBuf::uninit(dst);
+    let res = Pin::new(inner).poll_read(cx, &mut rb);
+    let n = rb.filled().len();
+    match res {
+        Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+        Poll::Pending if n == 0 => Poll::Pending,
+        // 内层在返回 Pending 前已经填了字节（少见但合法）：先把这些字节交给
+        // 调用方，避免丢弃；下次 poll 再继续。
+        Poll::Ready(Ok(())) | Poll::Pending => Poll::Ready(Ok(n)),
+    }
+}
+
+/// 与 [`poll_read_uninit`] 相同，但目标是已初始化的切片（用于固定大小的 IV 缓冲）。
+fn poll_read_init<S: AsyncRead + Unpin>(
+    inner: &mut S,
+    cx: &mut Context<'_>,
+    dst: &mut [u8],
+) -> Poll<io::Result<usize>> {
+    let mut rb = ReadBuf::new(dst);
+    let res = Pin::new(inner).poll_read(cx, &mut rb);
+    let n = rb.filled().len();
+    match res {
+        Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+        Poll::Pending if n == 0 => Poll::Pending,
+        Poll::Ready(Ok(())) | Poll::Pending => Poll::Ready(Ok(n)),
+    }
+}
+
 impl<S: AsyncRead + Unpin> AsyncRead for ProxyStream<S> {
     fn poll_read(
         self: Pin<&mut Self>,
@@ -300,18 +394,57 @@ impl<S: AsyncRead + Unpin> AsyncRead for ProxyStream<S> {
             return Pin::new(&mut this.inner).poll_read(cx, buf);
         }
 
-        loop {
-            if this.comp.is_none() && this.plain_pos < this.plain_tail.len() {
-                let n = (this.plain_tail.len() - this.plain_pos).min(buf.remaining());
-                buf.put_slice(&this.plain_tail[this.plain_pos..this.plain_pos + n]);
-                this.plain_pos += n;
-                if this.plain_pos >= this.plain_tail.len() {
-                    this.plain_tail.clear();
-                    this.plain_pos = 0;
+        // 仅加密（最常见的数据面路径）：先收齐 16 字节 IV，然后直接读进
+        // 调用方的 unfilled 区域并原地解密 —— 不再经过 `read_scratch`、
+        // `to_vec()`、`plain_tail` 三次中间拷贝，也不再被 16 KiB 切碎。
+        if this.comp.is_none() {
+            loop {
+                let e = this.enc.as_mut().expect("上面已排除 enc=None");
+                if e.read_cfb.is_none() {
+                    let n = match poll_read_init(&mut this.inner, cx, &mut e.iv_buf[e.iv_len..]) {
+                        Poll::Pending => return Poll::Pending,
+                        Poll::Ready(Ok(0)) => return Poll::Ready(Ok(())), // 连 IV 都没收齐就 EOF
+                        Poll::Ready(Ok(n)) => n,
+                        Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                    };
+                    e.iv_len += n;
+                    if e.iv_len < IV_LEN {
+                        continue;
+                    }
+                    let mut iv = [0u8; IV_LEN];
+                    iv.copy_from_slice(&e.iv_buf);
+                    e.read_cfb = Some(Cfb::new(&e.key, &iv));
                 }
+
+                // safety: `unfilled_mut` 只暴露调用方缓冲里尚未填充的部分，
+                // poll_read_uninit 返回的 n 字节由内层初始化；下面只使用这 n 字节。
+                let unfilled = unsafe { buf.unfilled_mut() };
+                let n = match poll_read_uninit(&mut this.inner, cx, unfilled) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Ok(0)) => return Poll::Ready(Ok(())), // EOF
+                    Poll::Ready(Ok(n)) => n,
+                    Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                };
+                // safety: 前 n 字节刚由内层初始化（见上）。
+                let out = unsafe {
+                    std::slice::from_raw_parts_mut(unfilled.as_mut_ptr().cast::<u8>(), n)
+                };
+                e.read_cfb
+                    .as_mut()
+                    .expect("IV 收齐后已建立 read_cfb")
+                    .decrypt(out);
+                // safety: 解密只会改写这 n 个已初始化的字节。
+                unsafe { buf.assume_init(n) };
+                buf.advance(n);
                 return Poll::Ready(Ok(()));
             }
-            // 已解压但没交付完的，先交付
+        }
+
+        // 解压（可叠加加密）：解密直接发生在 `inbuf` 的 spare capacity 上，
+        // 解压结果直接追加进 `c.out`，不再为每次读分配 `read_scratch` /
+        // `data` / `decoded` 三块临时 Vec。
+        loop {
+            // 先把已解压但没交付完的字节交给调用方。
             if let Some(c) = this.comp.as_mut() {
                 if c.out_pos < c.out.len() {
                     let n = (c.out.len() - c.out_pos).min(buf.remaining());
@@ -323,17 +456,31 @@ impl<S: AsyncRead + Unpin> AsyncRead for ProxyStream<S> {
                     }
                     return Poll::Ready(Ok(()));
                 }
-            }
-            // 先把 inbuf 里已经收全的 chunk 解掉再读内层：
-            // 一次 decode 最多交付 64 KiB（对齐 golib 的固定块缓冲），
-            // 对端可能已经发完并关闭 —— 若先读内层拿到 EOF 就返回，
-            // 留在 inbuf 里的完整 chunk 会被漏掉。
-            if let Some(c) = this.comp.as_mut() {
+                if c.failed {
+                    return Poll::Ready(Err(snappy_corrupt("压缩流已损坏")));
+                }
+                if !c.out.is_empty() {
+                    c.out.clear();
+                    c.out_pos = 0;
+                }
+                // 先把 inbuf 里已经收全的 chunk 解掉再读内层：
+                // 一次 decode 最多交付 64 KiB（对齐 golib 的固定块缓冲），
+                // 对端可能已经发完并关闭 —— 若先读内层拿到 EOF 就返回，
+                // 留在 inbuf 里的完整 chunk 会被漏掉。
                 if !c.inbuf.is_empty() {
-                    match c.take_decoded(buf) {
-                        Ok(true) => return Poll::Ready(Ok(())),
-                        Ok(false) => {}
+                    match decode_into_out(c) {
+                        Ok(_) => {
+                            if !c.out.is_empty() {
+                                continue; // 回到循环顶部交付
+                            }
+                        }
                         Err(e) => {
+                            // 损坏的压缩流必须报错并让上层断开：继续跳过坏块只会
+                            // 把后续字节按错误的帧边界解析。
+                            c.failed = true;
+                            c.inbuf.clear();
+                            c.out.clear();
+                            c.out_pos = 0;
                             tracing::warn!("snappy 解码失败：{e}");
                             return Poll::Ready(Err(e));
                         }
@@ -341,65 +488,49 @@ impl<S: AsyncRead + Unpin> AsyncRead for ProxyStream<S> {
                 }
             }
 
-            // 读内层
-            let mut tmp = ReadBuf::new(&mut this.read_scratch);
-            match Pin::new(&mut this.inner).poll_read(cx, &mut tmp) {
-                Poll::Ready(Ok(())) => {}
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Pending => return Poll::Pending,
-            }
-            let n = tmp.filled().len();
-            if n == 0 {
-                tracing::trace!("ProxyStream 读到 EOF");
-                return Poll::Ready(Ok(())); // EOF
-            }
-            let mut data = tmp.filled().to_vec();
-
-            // 解密：可能要先攒够 IV
+            // 读方向 IV 还没收齐时，只读 IV 的剩余部分（最多 16 字节）。
             if let Some(e) = this.enc.as_mut() {
                 if e.read_cfb.is_none() {
-                    let need = IV_LEN - e.iv_buf.len();
-                    let take = need.min(data.len());
-                    e.iv_buf.extend_from_slice(&data[..take]);
-                    data.drain(..take);
-                    if e.iv_buf.len() < IV_LEN {
+                    let n = match poll_read_init(&mut this.inner, cx, &mut e.iv_buf[e.iv_len..]) {
+                        Poll::Pending => return Poll::Pending,
+                        Poll::Ready(Ok(0)) => return Poll::Ready(Ok(())), // EOF
+                        Poll::Ready(Ok(n)) => n,
+                        Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                    };
+                    e.iv_len += n;
+                    if e.iv_len < IV_LEN {
                         continue; // IV 没齐，再读一轮
                     }
                     let mut iv = [0u8; IV_LEN];
                     iv.copy_from_slice(&e.iv_buf);
                     e.read_cfb = Some(Cfb::new(&e.key, &iv));
                 }
-                e.read_cfb
-                    .as_mut()
-                    .expect("上面已建立 read_cfb")
-                    .decrypt(&mut data);
-            }
-            if data.is_empty() {
-                continue;
             }
 
-            // 解压
-            match this.comp.as_mut() {
-                Some(c) => {
-                    c.inbuf.extend_from_slice(&data);
-                    match c.take_decoded(buf) {
-                        Ok(true) => return Poll::Ready(Ok(())),
-                        Ok(false) => continue, // 帧还没收全
-                        Err(e) => {
-                            tracing::warn!("snappy 解码失败：{e}");
-                            return Poll::Ready(Err(e));
-                        }
+            // 把密文直接读进 `inbuf` 的 spare capacity，再原地解密。
+            let c = this.comp.as_mut().expect("上面已确保 comp 存在");
+            c.inbuf.reserve(READ_CHUNK);
+            let old_len = c.inbuf.len();
+            let cap = c.inbuf.spare_capacity_mut().len().min(READ_CHUNK);
+            let n = {
+                let spare = &mut c.inbuf.spare_capacity_mut()[..cap];
+                match poll_read_uninit(&mut this.inner, cx, spare) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Ok(0)) => {
+                        tracing::trace!("ProxyStream 读到 EOF");
+                        return Poll::Ready(Ok(())); // EOF
                     }
+                    Poll::Ready(Ok(n)) => n,
+                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                 }
-                None => {
-                    let k = data.len().min(buf.remaining());
-                    buf.put_slice(&data[..k]);
-                    if k < data.len() {
-                        this.plain_tail = data;
-                        this.plain_pos = k;
-                    }
-                    return Poll::Ready(Ok(()));
-                }
+            };
+            // safety: poll_read_uninit 返回的 n 字节已由内层初始化。
+            unsafe { c.inbuf.set_len(old_len + n) };
+            if let Some(e) = this.enc.as_mut() {
+                e.read_cfb
+                    .as_mut()
+                    .expect("读到密文前 IV 已收齐")
+                    .decrypt(&mut c.inbuf[old_len..]);
             }
         }
     }
@@ -461,7 +592,7 @@ fn masked_crc32c(data: &[u8]) -> u32 {
     crc32c(data).rotate_right(15).wrapping_add(0xa282_ead8)
 }
 
-/// 从输入队列里尽可能多地解出明文。
+/// 从输入队列里尽可能多地解出明文，直接追加到 `c.out` 尾部（复用其容量）。
 ///
 /// 与 golang/snappy 的 framing Reader 同口径：
 /// * 单个 chunk（含 4 字节 CRC）长度上限 [`SNAPPY_MAX_CHUNK`]；
@@ -473,11 +604,11 @@ fn masked_crc32c(data: &[u8]) -> u32 {
 ///
 /// **不完整就停**：任何"还差几个字节"的情况都直接返回已解出的部分，
 /// 把剩余字节留在 `inbuf` 等下次 —— 这样绝不会破坏帧状态。
-fn decode_available(c: &mut CompState) -> io::Result<Vec<u8>> {
+fn decode_into_out(c: &mut CompState) -> io::Result<usize> {
     if c.failed {
         return Err(snappy_corrupt("压缩流已损坏"));
     }
-    let mut out = Vec::new();
+    let start_out = c.out.len();
     let mut pos = 0usize;
 
     loop {
@@ -535,7 +666,8 @@ fn decode_available(c: &mut CompState) -> io::Result<Vec<u8>> {
                 //   （不是“负载 + 尾部 crc”，这一点差点就全盘错位。）
                 let checksum = u32::from_le_bytes([rest[4], rest[5], rest[6], rest[7]]);
                 let payload = &rest[8..4 + clen];
-                let decoded: Vec<u8> = if ctype == 0x00 {
+                let start = c.out.len();
+                if ctype == 0x00 {
                     // 先读 block 头声明的解压长度并卡住上限，再按它分配：
                     // decompress_vec 会直接 vec![0; decompress_len] —— 一个
                     // 4 GiB 的假声明就能在分配阶段把内存打爆。
@@ -546,11 +678,18 @@ fn decode_available(c: &mut CompState) -> io::Result<Vec<u8>> {
                             "block 声明的解压长度 {n} 超过上限 {SNAPPY_MAX_DECODED}"
                         )));
                     }
-                    let mut buf = vec![0u8; n];
+                    // 一次 decode 最多交付 64 KiB 解压结果：数据还没交完就先停，
+                    // 剩下的完整 chunk 留在 inbuf，下次 poll_read 再解。
+                    if c.out.len() - start_out != 0
+                        && c.out.len() - start_out + n > SNAPPY_MAX_DECODED
+                    {
+                        break;
+                    }
+                    // 直接解到 c.out 的尾部，省掉 `decoded` 临时 Vec 和一次拷贝。
+                    c.out.resize(start + n, 0);
                     snap::raw::Decoder::new()
-                        .decompress(payload, &mut buf)
+                        .decompress(payload, &mut c.out[start..])
                         .map_err(|e| snappy_corrupt(format!("block 解压失败：{e}")))?;
-                    buf
                 } else {
                     if payload.len() > SNAPPY_MAX_DECODED {
                         return Err(snappy_corrupt(format!(
@@ -558,17 +697,18 @@ fn decode_available(c: &mut CompState) -> io::Result<Vec<u8>> {
                             payload.len()
                         )));
                     }
-                    payload.to_vec()
-                };
-                if masked_crc32c(&decoded) != checksum {
+                    if c.out.len() - start_out != 0
+                        && c.out.len() - start_out + payload.len() > SNAPPY_MAX_DECODED
+                    {
+                        break;
+                    }
+                    // 未压缩 chunk 原样追加到 c.out，同样不再先 `to_vec`。
+                    c.out.extend_from_slice(payload);
+                }
+                // CRC 覆盖的是解压后的明文（c.out 新增的那一段）。
+                if masked_crc32c(&c.out[start..]) != checksum {
                     return Err(snappy_corrupt("chunk 的 CRC-32C 校验和不符"));
                 }
-                // 一次 decode 最多交付 64 KiB 解压结果：数据还没交完就先停，
-                // 剩下的完整 chunk 留在 inbuf，下次 poll_read 再解。
-                if !out.is_empty() && out.len() + decoded.len() > SNAPPY_MAX_DECODED {
-                    break;
-                }
-                out.extend_from_slice(&decoded);
                 pos += 4 + clen;
             }
             // reserved unskippable（golang/snappy：`chunkType <= 0x7f` 且不是
@@ -591,7 +731,27 @@ fn decode_available(c: &mut CompState) -> io::Result<Vec<u8>> {
     if pos > 0 {
         c.inbuf.drain(..pos);
     }
-    Ok(out)
+    Ok(c.out.len() - start_out)
+}
+
+/// 测试/直接驱动用包装：把本次调用解出的字节以独立 `Vec` 返回。
+///
+/// `poll_read` 走 [`decode_into_out`]，结果直接留在 `c.out` 里复用，
+/// 不经过这里的 `mem::take`。
+#[cfg(test)]
+fn decode_available(c: &mut CompState) -> io::Result<Vec<u8>> {
+    c.out.clear();
+    c.out_pos = 0;
+    match decode_into_out(c) {
+        Ok(_) => Ok(std::mem::take(&mut c.out)),
+        Err(e) => {
+            c.failed = true;
+            c.inbuf.clear();
+            c.out.clear();
+            c.out_pos = 0;
+            Err(e)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -630,6 +790,221 @@ mod tests {
     async fn 加密往返一致() {
         let p = b"hello nfrp encrypted data plane 1234567890";
         assert_eq!(roundtrip("tok", false, p).await, p);
+    }
+
+    /// 测试用：每次 `poll_read` 最多吐 `step` 字节，用来把 IV 和密文切成任意碎片。
+    struct StepReader {
+        data: Vec<u8>,
+        pos: usize,
+        step: usize,
+    }
+
+    impl StepReader {
+        fn new(data: Vec<u8>, step: usize) -> Self {
+            Self { data, pos: 0, step }
+        }
+    }
+
+    impl AsyncRead for StepReader {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            let n = (self.data.len() - self.pos)
+                .min(self.step)
+                .min(buf.remaining());
+            if n > 0 {
+                let start = self.pos;
+                self.pos += n;
+                buf.put_slice(&self.data[start..start + n]);
+            }
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    /// 加密-only 读路径直接读进调用方缓冲并原地解密：IV 被拆成 1 字节、
+    /// 调用方缓冲只有 1..=17 字节时也必须逐字节一致，且常量 EOF 不能提前。
+    #[tokio::test]
+    async fn 加密只读_iv分片与小缓冲调用方一致() {
+        let key = key_of("iv-split");
+        let iv = [0x5au8; IV_LEN];
+        let mut payload = vec![0u8; 257];
+        for (i, b) in payload.iter_mut().enumerate() {
+            *b = (i * 37 + 11) as u8;
+        }
+        let mut cipher = payload.clone();
+        Cfb::new(&key, &iv).encrypt(&mut cipher);
+        let mut wire = iv.to_vec();
+        wire.extend_from_slice(&cipher);
+
+        for step in [1usize, 2, 5, 16] {
+            for read_size in [1usize, 2, 7, 16, 17, 64] {
+                let mut r = ProxyStream::new(StepReader::new(wire.clone(), step), Some(key), false);
+                let mut got = Vec::with_capacity(payload.len());
+                let mut small = [0u8; 17];
+                loop {
+                    let want = read_size.min(payload.len() - got.len()).min(small.len());
+                    if want == 0 {
+                        break;
+                    }
+                    let n = tokio::time::timeout(
+                        std::time::Duration::from_secs(2),
+                        r.read(&mut small[..want]),
+                    )
+                    .await
+                    .expect("读取超时")
+                    .expect("读取失败");
+                    assert!(n > 0, "step={step} read_size={read_size} 提前 EOF");
+                    got.extend_from_slice(&small[..n]);
+                }
+                assert_eq!(got, payload, "step={step} read_size={read_size}");
+            }
+        }
+
+        // IV 没到齐就 EOF：返回 EOF，不能把半截 IV 当密文。
+        let mut r = ProxyStream::new(
+            StepReader::new(wire[..IV_LEN - 1].to_vec(), 1),
+            Some(key),
+            false,
+        );
+        let mut b = [0u8; 8];
+        let n = r.read(&mut b).await.unwrap();
+        assert_eq!(n, 0, "半截 IV 后的 EOF 必须干净返回");
+    }
+
+    /// 加密-only 多段写入（含交替 flush）必须跨 `pending_out` 复用保持 CFB 状态。
+    #[tokio::test]
+    async fn 加密分片写入与交替flush往返一致() {
+        let (a, b) = tokio::io::duplex(64 * 1024);
+        let mut w = ProxyStream::new(a, Some(key_of("tok")), false);
+        let mut r = ProxyStream::new(b, Some(key_of("tok")), false);
+        let mut want = Vec::new();
+        let parts: Vec<Vec<u8>> = (0..17)
+            .map(|i| (0..(i * 53 + 7)).map(|j| (i * 31 + j) as u8).collect())
+            .collect();
+        for p in &parts {
+            want.extend_from_slice(p);
+        }
+        let ps = parts.clone();
+        let h = tokio::spawn(async move {
+            for (i, p) in ps.into_iter().enumerate() {
+                w.write_all(&p).await.unwrap();
+                if i % 2 == 0 {
+                    w.flush().await.unwrap();
+                }
+            }
+            w.flush().await.unwrap();
+        });
+        let mut got = vec![0u8; want.len()];
+        tokio::time::timeout(std::time::Duration::from_secs(5), r.read_exact(&mut got))
+            .await
+            .expect("超时")
+            .expect("读失败");
+        h.await.unwrap();
+        assert_eq!(got, want, "加密分片写读必须完全一致");
+    }
+
+    /// 加密-only 写入复用 `pending_out` 的容量，不再每轮重新分配。
+    #[tokio::test]
+    async fn 加密写入复用_pending_out_容量() {
+        let key = key_of("reuse");
+        let mut w = ProxyStream::new(tokio::io::sink(), Some(key), false);
+        let data = vec![0x5au8; 4096];
+        w.write_all(&data).await.unwrap();
+        w.flush().await.unwrap();
+        let cap1 = w.pending_out.capacity();
+        assert!(cap1 >= IV_LEN + data.len());
+        for _ in 0..4 {
+            w.write_all(&data).await.unwrap();
+            w.flush().await.unwrap();
+        }
+        assert_eq!(
+            w.pending_out.capacity(),
+            cap1,
+            "同尺寸加密写入不应反复 realloc pending_out"
+        );
+    }
+
+    /// 压缩读路径（大 c.out + 小调用方缓冲）逐字节交付，不能丢尾部或错位。
+    #[tokio::test]
+    async fn 压缩加密读小调用方缓冲一致() {
+        let key = key_of("small-read");
+        let mut payload = Vec::new();
+        for i in 0..5000u32 {
+            payload.push((i.wrapping_mul(2654435761) >> 24) as u8);
+        }
+        // 前半随机、后半可压缩，覆盖 0x00 / 0x01 两种 chunk。
+        payload.extend(std::iter::repeat_n(b'q', 5000));
+
+        let (a, b) = tokio::io::duplex(16 * 1024);
+        let mut w = ProxyStream::new(a, Some(key), true);
+        let mut r = ProxyStream::new(b, Some(key), true);
+        let p2 = payload.clone();
+        let writer = tokio::spawn(async move {
+            w.write_all(&p2).await.unwrap();
+            w.flush().await.unwrap();
+        });
+        let mut got = Vec::with_capacity(payload.len());
+        let mut tiny = [0u8; 13];
+        while got.len() < payload.len() {
+            let want = (payload.len() - got.len()).min(tiny.len());
+            let n =
+                tokio::time::timeout(std::time::Duration::from_secs(5), r.read(&mut tiny[..want]))
+                    .await
+                    .expect("压缩读取超时")
+                    .expect("压缩读取失败");
+            assert!(n > 0, "压缩读取提前 EOF at {}", got.len());
+            got.extend_from_slice(&tiny[..n]);
+        }
+        writer.await.unwrap();
+        assert_eq!(got, payload, "小调用方缓冲的压缩解密结果必须一致");
+    }
+
+    /// 压缩+加密路径的内层按 3 字节碎片投递时，`inbuf` 原地解密也必须正确。
+    #[tokio::test]
+    async fn 压缩加密读_inbuf_分片解密一致() {
+        let key = key_of("frag-wire");
+        let payload: Vec<u8> = b"fragmented compressed ciphertext!".repeat(150);
+        // 先用一个内存 sink 捕获正确密文。
+        struct Capture(Vec<u8>);
+        impl AsyncWrite for Capture {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                self.0.extend_from_slice(buf);
+                Poll::Ready(Ok(buf.len()))
+            }
+            fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+        let mut w = ProxyStream::new(Capture(Vec::new()), Some(key), true);
+        w.write_all(&payload).await.unwrap();
+        w.flush().await.unwrap();
+        let wire = w.into_inner().0;
+
+        let mut r = ProxyStream::new(StepReader::new(wire, 3), Some(key), true);
+        let mut got = Vec::with_capacity(payload.len());
+        let mut chunk = [0u8; 23];
+        while got.len() < payload.len() {
+            let want = (payload.len() - got.len()).min(chunk.len());
+            let n = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                r.read(&mut chunk[..want]),
+            )
+            .await
+            .expect("分片压缩读取超时")
+            .expect("分片压缩读取失败");
+            assert!(n > 0, "分片压缩读取提前 EOF at {}", got.len());
+            got.extend_from_slice(&chunk[..n]);
+        }
+        assert_eq!(got, payload);
     }
 
     #[tokio::test]

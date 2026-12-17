@@ -55,7 +55,9 @@
 //!    写出去。所以 `Login` / `LoginResp` 都是**明文**，从下一条消息起才加密。
 //! 2. **CFB 是字节粒度的流式密码**：Go 的 `cipher.NewCFBEncrypter` 在多次
 //!    `Write` 之间保持状态 —— 一个 16 字节的密钥流块可以被两次写入拼着用完。
-//!    所以不能用"按块加密"的实现（那样跨写的密文就对不上了）。
+//!    所以不能把每次写入当成独立的块（那样跨写的密文就对不上了）。实现里
+//!    会按 16 字节完整块批量处理，但始终保留 `used` 记录当前密钥流块用了几字节，
+//!    因此任意切分写入的结果与逐字节状态机完全一致。
 
 use aes::cipher::generic_array::GenericArray;
 use aes::cipher::BlockEncrypt;
@@ -184,6 +186,20 @@ pub fn encode_msg(type_byte: u8, json: &[u8]) -> Vec<u8> {
     out.extend_from_slice(&(json.len() as i64).to_be_bytes());
     out.extend_from_slice(json);
     out
+}
+
+/// 在已经预留 9 字节帧头的缓冲上原地补写 v1 头。
+///
+/// `buf[9..]` 必须已经是 JSON/二进制消息体；本函数不分配也不拷贝消息体，
+/// 适合调用方用带 headroom 的编码器（如
+/// `msg::encode_udp_binary_with_headroom(pkt, 9)`）一次性构造整帧的场景。
+/// 返回值就是完整帧切片。调用方须保证 `buf.len() >= 9`。
+pub fn finish_msg(buf: &mut [u8], type_byte: u8) -> &mut [u8] {
+    assert!(buf.len() >= 9, "v1 帧至少需要 9 字节头");
+    let body_len = buf.len() - 9;
+    buf[0] = type_byte;
+    buf[1..9].copy_from_slice(&(body_len as i64).to_be_bytes());
+    buf
 }
 
 /// 从缓冲区里切出一帧（`Ok(None)` 表示数据还不够）。
@@ -317,42 +333,109 @@ impl Cfb {
         }
     }
 
-    /// 取当前字节要用的密钥流字节，必要时先算出下一块。
-    fn keystream_byte(&mut self) -> u8 {
-        if self.used == 0 {
-            let mut block = GenericArray::clone_from_slice(&self.feedback);
-            self.cipher.encrypt_block(&mut block);
-            self.keystream.copy_from_slice(&block);
-        }
-        self.keystream[self.used]
+    /// 从反馈寄存器算出下一个 16 字节密钥流块。
+    #[inline]
+    fn next_keystream(&mut self) {
+        let mut block = GenericArray::clone_from_slice(&self.feedback);
+        self.cipher.encrypt_block(&mut block);
+        self.keystream.copy_from_slice(&block);
     }
 
     /// 就地加密。
     ///
-    /// 故意写成"一个字节一个字节"而不是"凑满 16 字节再处理"：Go 的
-    /// `cipher.Stream` 允许调用方想怎么写就怎么写，一个密钥流块可以被两次
-    /// `Write` 拼着用完，反馈寄存器也是逐字节推进的。按块实现在整块数据上
-    /// 结果相同，但只要跨块边界分次写入就会错位。
+    /// 先消费上次没写完的密钥流字节，再按 16 字节完整块批量加密，最后把
+    /// 不足一块的尾部存进 `keystream` 并把 `used` 设为尾部长度。这样既处理
+    /// 了 AES 块加密的批量化，又保留了 Go `cipher.Stream` 的任意切分语义：
+    /// 一个密钥流块可以被两次 `Write` 拼着用完，反馈寄存器逐字节推进。
+    #[inline]
     pub fn encrypt(&mut self, buf: &mut [u8]) {
-        for b in buf.iter_mut() {
-            let ks = self.keystream_byte();
-            let c = *b ^ ks;
-            // 反馈寄存器填密文（= 本函数的输出）
-            self.feedback[self.used] = c;
-            self.used = (self.used + 1) % IV_LEN;
-            *b = c;
+        let mut off = 0usize;
+
+        // 先把上一块尚未消费的密钥流字节用完。
+        if self.used != 0 {
+            let start = self.used;
+            let n = (IV_LEN - start).min(buf.len());
+            for (i, b) in buf[..n].iter_mut().enumerate() {
+                let idx = start + i;
+                let c = *b ^ self.keystream[idx];
+                // 反馈寄存器填密文（= 本函数的输出）。
+                self.feedback[idx] = c;
+                *b = c;
+            }
+            self.used = start + n;
+            if self.used == IV_LEN {
+                self.used = 0;
+            }
+            off = n;
+        }
+
+        // 完整块：每个块的密钥流来自上一块密文，串行推进反馈寄存器。
+        while buf.len() - off >= IV_LEN {
+            let mut block = GenericArray::clone_from_slice(&self.feedback);
+            self.cipher.encrypt_block(&mut block);
+            for i in 0..IV_LEN {
+                let c = buf[off + i] ^ block[i];
+                self.feedback[i] = c;
+                buf[off + i] = c;
+            }
+            off += IV_LEN;
+        }
+
+        // 尾部不足 16 字节：算好这一块的密钥流，只消费前 rem 字节。
+        let rem = buf.len() - off;
+        if rem != 0 {
+            self.next_keystream();
+            for i in 0..rem {
+                let c = buf[off + i] ^ self.keystream[i];
+                self.feedback[i] = c;
+                buf[off + i] = c;
+            }
+            self.used = rem;
         }
     }
 
     /// 就地解密。
+    #[inline]
     pub fn decrypt(&mut self, buf: &mut [u8]) {
-        for b in buf.iter_mut() {
-            let ks = self.keystream_byte();
-            let c = *b;
-            // 反馈寄存器填密文（= 本函数的输入）
-            self.feedback[self.used] = c;
-            self.used = (self.used + 1) % IV_LEN;
-            *b = c ^ ks;
+        let mut off = 0usize;
+
+        if self.used != 0 {
+            let start = self.used;
+            let n = (IV_LEN - start).min(buf.len());
+            for (i, b) in buf[..n].iter_mut().enumerate() {
+                let idx = start + i;
+                let c = *b;
+                // 反馈寄存器填密文（= 本函数的输入）。
+                self.feedback[idx] = c;
+                *b = c ^ self.keystream[idx];
+            }
+            self.used = start + n;
+            if self.used == IV_LEN {
+                self.used = 0;
+            }
+            off = n;
+        }
+
+        while buf.len() - off >= IV_LEN {
+            let mut block = GenericArray::clone_from_slice(&self.feedback);
+            self.cipher.encrypt_block(&mut block);
+            for i in 0..IV_LEN {
+                let c = buf[off + i];
+                self.feedback[i] = c;
+                buf[off + i] = c ^ block[i];
+            }
+            off += IV_LEN;
+        }
+
+        let rem = buf.len() - off;
+        if rem != 0 {
+            self.next_keystream();
+            for i in 0..rem {
+                let c = buf[off + i];
+                self.feedback[i] = c;
+                buf[off + i] = c ^ self.keystream[i];
+            }
+            self.used = rem;
         }
     }
 }
@@ -398,20 +481,22 @@ impl CryptoStream {
     ///
     /// 第一次调用会把 16 字节 IV 放在最前面（顺序与 Go 的 `Writer.Write` 一致）。
     pub fn encrypt(&mut self, plain: &[u8]) -> Vec<u8> {
-        let out_iv = self.out_iv;
-        let cfb = self.out.get_or_insert_with(|| Cfb::new(&self.key, &out_iv));
-        let mut buf = plain.to_vec();
-        cfb.encrypt(&mut buf);
-
-        if self.out_iv_sent {
-            buf
-        } else {
+        let first = !self.out_iv_sent;
+        // 首写时直接在同一块内存里放 IV + 明文，避免旧实现先加密再拷贝一次。
+        let mut buf = Vec::with_capacity(if first { IV_LEN } else { 0 } + plain.len());
+        if first {
+            let out_iv = self.out_iv;
+            self.out = Some(Cfb::new(&self.key, &out_iv));
+            buf.extend_from_slice(&out_iv);
             self.out_iv_sent = true;
-            let mut with_iv = Vec::with_capacity(IV_LEN + buf.len());
-            with_iv.extend_from_slice(&out_iv);
-            with_iv.extend_from_slice(&buf);
-            with_iv
         }
+        let start = buf.len();
+        buf.extend_from_slice(plain);
+        self.out
+            .as_mut()
+            .expect("首写时已建立 out CFB")
+            .encrypt(&mut buf[start..]);
+        buf
     }
 
     /// 从密文缓冲区里**吃掉**已经能解出的字节，返回明文。
@@ -521,6 +606,17 @@ mod tests {
         // 官方抓包那一帧的头部（长度字段真实值 0xc7 = 199）
         let real = encode_msg(TYPE_LOGIN, &[b'x'; 199]);
         assert_eq!(real[..9], [0x6f, 0, 0, 0, 0, 0, 0, 0, 0xc7]);
+    }
+
+    /// `finish_msg` 必须与 `encode_msg` 逐字节一致，只是省掉一次 body 拷贝。
+    #[test]
+    fn finish_msg_与_encode_msg_逐字节一致() {
+        for body in [&b""[..], &b"x"[..], &b"hello-udp"[..], &[0xa5; 257][..]] {
+            let mut buf = vec![0u8; 9];
+            buf.extend_from_slice(body);
+            let framed = finish_msg(&mut buf, TYPE_PING);
+            assert_eq!(framed, encode_msg(TYPE_PING, body).as_slice());
+        }
     }
 
     /// 登录报文里那串 privilege_key 是我们自己算的 md5(token+ts)。
@@ -751,6 +847,190 @@ mod tests {
         }
         let plain: Vec<u8> = chunks.iter().flat_map(|c| c.to_vec()).collect();
         assert_eq!(back, plain, "解密必须能还原（且同样是字节粒度流式）");
+    }
+
+    /// 测试用逐字节 CFB 参考状态机（即优化前实现的语义）。
+    ///
+    /// 批量实现必须与它在任意长度、任意切分下逐字节一致，否则跨 `Write`
+    /// 边界就会与 Go 的 `cipher.NewCFBEncrypter` 失配。
+    struct BytewiseCfb {
+        cipher: Aes128,
+        keystream: [u8; IV_LEN],
+        feedback: [u8; IV_LEN],
+        used: usize,
+    }
+
+    impl BytewiseCfb {
+        fn new(key: &[u8; KEY_LEN], iv: &[u8; IV_LEN]) -> Self {
+            Self {
+                cipher: Aes128::new_from_slice(key).unwrap(),
+                keystream: [0u8; IV_LEN],
+                feedback: *iv,
+                used: 0,
+            }
+        }
+
+        fn next_keystream(&mut self) {
+            let mut block = GenericArray::clone_from_slice(&self.feedback);
+            self.cipher.encrypt_block(&mut block);
+            self.keystream.copy_from_slice(&block);
+        }
+
+        fn encrypt(&mut self, buf: &mut [u8]) {
+            for b in buf {
+                if self.used == 0 {
+                    self.next_keystream();
+                }
+                let c = *b ^ self.keystream[self.used];
+                self.feedback[self.used] = c;
+                self.used = (self.used + 1) % IV_LEN;
+                *b = c;
+            }
+        }
+
+        fn decrypt(&mut self, buf: &mut [u8]) {
+            for b in buf {
+                if self.used == 0 {
+                    self.next_keystream();
+                }
+                let idx = self.used;
+                let c = *b;
+                self.feedback[idx] = c;
+                self.used = (idx + 1) % IV_LEN;
+                *b = c ^ self.keystream[idx];
+            }
+        }
+    }
+
+    fn encrypt_chunks_batched(key: &[u8; KEY_LEN], iv: &[u8; IV_LEN], chunks: &[&[u8]]) -> Vec<u8> {
+        let mut cfb = Cfb::new(key, iv);
+        let mut out = Vec::new();
+        for chunk in chunks {
+            let mut b = chunk.to_vec();
+            cfb.encrypt(&mut b);
+            out.extend_from_slice(&b);
+        }
+        out
+    }
+
+    fn encrypt_chunks_bytewise(
+        key: &[u8; KEY_LEN],
+        iv: &[u8; IV_LEN],
+        chunks: &[&[u8]],
+    ) -> Vec<u8> {
+        let mut cfb = BytewiseCfb::new(key, iv);
+        let mut out = Vec::new();
+        for chunk in chunks {
+            let mut b = chunk.to_vec();
+            cfb.encrypt(&mut b);
+            out.extend_from_slice(&b);
+        }
+        out
+    }
+
+    fn decrypt_chunks_batched(key: &[u8; KEY_LEN], iv: &[u8; IV_LEN], chunks: &[&[u8]]) -> Vec<u8> {
+        let mut cfb = Cfb::new(key, iv);
+        let mut out = Vec::new();
+        for chunk in chunks {
+            let mut b = chunk.to_vec();
+            cfb.decrypt(&mut b);
+            out.extend_from_slice(&b);
+        }
+        out
+    }
+
+    fn decrypt_chunks_bytewise(
+        key: &[u8; KEY_LEN],
+        iv: &[u8; IV_LEN],
+        chunks: &[&[u8]],
+    ) -> Vec<u8> {
+        let mut cfb = BytewiseCfb::new(key, iv);
+        let mut out = Vec::new();
+        for chunk in chunks {
+            let mut b = chunk.to_vec();
+            cfb.decrypt(&mut b);
+            out.extend_from_slice(&b);
+        }
+        out
+    }
+
+    /// 批量 CFB 与逐字节参考实现必须在所有长度 / 所有两段切分 / 多种多段切分
+    /// 下逐字节一致（加密与解密都测）。
+    #[test]
+    fn aes_cfb_批量与逐字节参考任意切分一致() {
+        let key = derive_key(b"cfb-split-reference");
+        let iv: [u8; IV_LEN] = [
+            0xf0, 0x0f, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc,
+            0xdd, 0xee,
+        ];
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        let mut next_byte = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) as u8
+        };
+
+        let mut lengths: Vec<usize> = (0..=130).collect();
+        lengths.extend([191, 192, 193, 255, 256, 257, 1024]);
+        for len in lengths {
+            let plain: Vec<u8> = (0..len).map(|_| next_byte()).collect();
+
+            // 一次性整段：与逐字节参考一致，且解密可逆。
+            let want = encrypt_chunks_bytewise(&key, &iv, &[&plain]);
+            assert_eq!(
+                encrypt_chunks_batched(&key, &iv, &[&plain]),
+                want,
+                "one-shot encrypt len={len}"
+            );
+            assert_eq!(
+                decrypt_chunks_batched(&key, &iv, &[&want]),
+                plain,
+                "one-shot decrypt len={len}"
+            );
+
+            // 所有两段切分（包括 0 / len / 各块边界）。
+            for split in 0..=len {
+                let chunks = [&plain[..split], &plain[split..]];
+                let got = encrypt_chunks_batched(&key, &iv, &chunks);
+                assert_eq!(
+                    got,
+                    encrypt_chunks_bytewise(&key, &iv, &chunks),
+                    "two-way split encrypt len={len} split={split}"
+                );
+                let got_chunks = [&want[..split], &want[split..]];
+                let back = decrypt_chunks_batched(&key, &iv, &got_chunks);
+                assert_eq!(
+                    back,
+                    decrypt_chunks_bytewise(&key, &iv, &got_chunks),
+                    "two-way split decrypt len={len} split={split}"
+                );
+                assert_eq!(
+                    back, plain,
+                    "two-way split roundtrip len={len} split={split}"
+                );
+            }
+
+            // 多段切分：逐字节、7/15/16/17/31 等跨块边界步长。
+            for step in [1usize, 3, 7, 15, 16, 17, 31, 64] {
+                if step > len.max(1) && len != 0 {
+                    continue;
+                }
+                let chunks: Vec<&[u8]> = plain.chunks(step).collect();
+                let got = encrypt_chunks_batched(&key, &iv, &chunks);
+                assert_eq!(
+                    got,
+                    encrypt_chunks_bytewise(&key, &iv, &chunks),
+                    "multi-chunk encrypt len={len} step={step}"
+                );
+                let wired: Vec<&[u8]> = want.chunks(step).collect();
+                assert_eq!(
+                    decrypt_chunks_batched(&key, &iv, &wired),
+                    decrypt_chunks_bytewise(&key, &iv, &wired),
+                    "multi-chunk decrypt len={len} step={step}"
+                );
+            }
+        }
     }
 
     // -----------------------------------------------------------------------

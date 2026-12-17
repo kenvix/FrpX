@@ -475,10 +475,10 @@ impl FrpConn {
             WireVersion::V2 => {
                 if self.udp_binary {
                     if let FrpMessage::UdpPacket(pkt) = m {
-                        let body = msg::encode_udp_binary(pkt)?;
-                        let mut payload = Vec::with_capacity(2 + body.len());
-                        payload.extend_from_slice(&msg::TYPE_UDP_PACKET_BINARY.to_be_bytes());
-                        payload.extend_from_slice(&body);
+                        // 预留 2 字节消息号，body 直接在最终 payload 缓冲中编码：
+                        // 旧实现先编码 body 再分配 payload 拷贝一遍。
+                        let mut payload = msg::encode_udp_binary_with_headroom(pkt, 2)?;
+                        payload[..2].copy_from_slice(&msg::TYPE_UDP_PACKET_BINARY.to_be_bytes());
                         return self.write_frame(FRAME_MESSAGE, &payload).await;
                     }
                 }
@@ -490,8 +490,10 @@ impl FrpConn {
                     if let FrpMessage::UdpPacket(pkt) = m {
                         // 类型字节仍然是官方的 'u'，只是**消息体**换成二进制。
                         // 两端都只在协商成功后才这么做，官方 frps 永远走下面的 JSON 分支。
-                        let body = msg::encode_udp_binary(pkt)?;
-                        let frame = v1::encode_msg(v1::TYPE_UDP_PACKET, &body);
+                        // 预留 9 字节 v1 帧头，body 直接编码在最终帧缓冲里，
+                        // 再原地补头：省掉旧路径的 body realloc 与 encode_msg 拷贝。
+                        let mut frame = msg::encode_udp_binary_with_headroom(pkt, 9)?;
+                        v1::finish_msg(&mut frame, v1::TYPE_UDP_PACKET);
                         return self.write_bytes(&frame).await;
                     }
                 }

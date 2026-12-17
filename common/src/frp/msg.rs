@@ -869,6 +869,21 @@ pub const MAX_UDP_PAYLOAD_SIZE: usize = 65507;
 
 /// 编码二进制 UDP 报文体（不含 type 前缀）。
 pub fn encode_udp_binary(pkt: &UdpPacket) -> Result<Vec<u8>, crate::error::Error> {
+    encode_udp_binary_with_headroom(pkt, 0)
+}
+
+/// 与 [`encode_udp_binary`] 字节完全相同，但在 body 前面预留 `headroom` 字节。
+///
+/// 返回的 `Vec` 前 `headroom` 字节是 0，`[headroom..]` 才是报文体；容量按
+/// `headroom + 精确 body 长度` 一次分配，不产生 realloc。调用方可以直接在
+/// 预留区写 v1/v2 帧头（见 `v1::finish_msg`），省掉编码后的整块拷贝。
+///
+/// body 精确长度 = `flags(1) + [local addr] + remote addr + payload_len(2) +
+/// payload`，其中 IPv4 地址 8 字节、IPv6 地址 `20 + zone.len()` 字节。
+pub fn encode_udp_binary_with_headroom(
+    pkt: &UdpPacket,
+    headroom: usize,
+) -> Result<Vec<u8>, crate::error::Error> {
     use crate::error::Error;
     let remote = pkt
         .remote_addr
@@ -887,7 +902,20 @@ pub fn encode_udp_binary(pkt: &UdpPacket) -> Result<Vec<u8>, crate::error::Error
         flags |= UDP_BINARY_FLAG_LOCAL;
     }
 
-    let mut body = Vec::with_capacity(8 + pkt.payload().len());
+    // 先按写入顺序精确算出 body 长度（同时校验地址），一次分配到位。
+    // 旧实现按 8 + payload 预留：IPv4 实际至少 11 + payload，IPv6 至少
+    // 24 + payload，导致最后追加 payload 时几乎每个包都触发 realloc 和
+    // 整块拷贝（65 KiB 载荷时尤其明显）。
+    let local_len = match &pkt.local_addr {
+        Some(local) => udp_addr_wire_len(local)?,
+        None => 0,
+    };
+    let remote_len = udp_addr_wire_len(remote)?;
+    let body_len = 1 + local_len + remote_len + 2 + pkt.payload().len();
+    let mut body = Vec::with_capacity(headroom + body_len);
+    if headroom != 0 {
+        body.resize(headroom, 0);
+    }
     body.push(flags);
     if let Some(local) = &pkt.local_addr {
         put_udp_addr(&mut body, local)?;
@@ -895,6 +923,7 @@ pub fn encode_udp_binary(pkt: &UdpPacket) -> Result<Vec<u8>, crate::error::Error
     put_udp_addr(&mut body, remote)?;
     body.extend_from_slice(&(pkt.payload().len() as u16).to_be_bytes());
     body.extend_from_slice(pkt.payload());
+    debug_assert_eq!(body.len(), headroom + body_len);
     Ok(body)
 }
 
@@ -964,6 +993,31 @@ fn put_udp_addr(out: &mut Vec<u8>, addr: &UdpAddr) -> Result<(), crate::error::E
     out.push(addr.zone.len() as u8);
     out.extend_from_slice(addr.zone.as_bytes());
     Ok(())
+}
+
+/// 一个地址在线上的精确字节数，并按与 [`put_udp_addr`] 相同的规则校验。
+fn udp_addr_wire_len(addr: &UdpAddr) -> Result<usize, crate::error::Error> {
+    use crate::error::Error;
+    let ip: std::net::IpAddr = addr
+        .ip
+        .parse()
+        .map_err(|_| Error::Protocol(format!("非法 IP：{}", addr.ip)))?;
+    match ip {
+        std::net::IpAddr::V4(_) => {
+            if !addr.zone.is_empty() {
+                return Err(Error::Protocol("IPv4 不允许带 zone".into()));
+            }
+            // family(1) + ip(4) + port(2) + zone_len(1)
+            Ok(8)
+        }
+        std::net::IpAddr::V6(_) => {
+            if addr.zone.len() > 255 {
+                return Err(Error::Protocol("IPv6 zone 过长".into()));
+            }
+            // family(1) + ip(16) + port(2) + zone_len(1) + zone
+            Ok(20 + addr.zone.len())
+        }
+    }
 }
 
 fn take_udp_addr(body: &[u8], i: &mut usize) -> Result<UdpAddr, crate::error::Error> {
@@ -1254,6 +1308,21 @@ mod tests {
         };
         let body = encode_udp_binary(&pkt).unwrap();
         assert_eq!(body[0], 0b10, "只应有远端地址标志位");
+        // 精确字节（IPv4 remote-only）：flags + family/ip/port/zoneLen + len + payload。
+        assert_eq!(
+            body,
+            vec![
+                0x02, 4, 1, 2, 3, 4, 0x14, 0xe9, 0, 0, 9, b'h', b'e', b'l', b'l', b'o', b'-', b'u',
+                b'd', b'p'
+            ],
+            "二进制 body 必须逐字节保持原格式"
+        );
+        assert_eq!(body.len(), 20);
+        assert_eq!(
+            body.capacity(),
+            body.len(),
+            "应一次精确分配，不能按旧 8+payload 预留后再 realloc"
+        );
         assert_eq!(decode_udp_binary(&body).unwrap(), pkt);
     }
 
@@ -1273,7 +1342,160 @@ mod tests {
             }),
         };
         let body = encode_udp_binary(&pkt).unwrap();
+        assert_eq!(body.len(), 49);
+        assert_eq!(body.capacity(), 49, "IPv6+zone 的 body 长度也要精确预留");
         assert_eq!(decode_udp_binary(&body).unwrap(), pkt);
+    }
+
+    #[test]
+    fn udp_binary_headroom_字节一致且容量精确() {
+        let cases = [
+            UdpPacket {
+                content: Some(vec![0xde, 0xad, 0xbe, 0xef]),
+                local_addr: None,
+                remote_addr: Some(UdpAddr {
+                    ip: "127.0.0.1".into(),
+                    port: 65535,
+                    zone: String::new(),
+                }),
+            },
+            UdpPacket {
+                content: Some(b"hello-udp".to_vec()),
+                local_addr: None,
+                remote_addr: Some(UdpAddr {
+                    ip: "2001:db8::1".into(),
+                    port: 5353,
+                    zone: "0".into(),
+                }),
+            },
+            UdpPacket {
+                content: Some(vec![1, 2, 3]),
+                local_addr: Some(UdpAddr {
+                    ip: "::1".into(),
+                    port: 1,
+                    zone: String::new(),
+                }),
+                remote_addr: Some(UdpAddr {
+                    ip: "2001:db8::1".into(),
+                    port: 65535,
+                    zone: "eth0".into(),
+                }),
+            },
+        ];
+        for pkt in &cases {
+            let body = encode_udp_binary(pkt).unwrap();
+            assert_eq!(
+                body.capacity(),
+                body.len(),
+                "无 headroom 时容量也应精确等于 body 长度"
+            );
+            for headroom in [0usize, 2, 9, 17] {
+                let with = encode_udp_binary_with_headroom(pkt, headroom).unwrap();
+                assert_eq!(with.len(), headroom + body.len());
+                assert_eq!(
+                    with.capacity(),
+                    headroom + body.len(),
+                    "headroom={headroom} 应一次分配到位"
+                );
+                assert!(
+                    with[..headroom].iter().all(|b| *b == 0),
+                    "预留区必须是确定的 0，调用方直接覆写帧头"
+                );
+                assert_eq!(
+                    &with[headroom..],
+                    &body[..],
+                    "headroom={headroom} 字节必须相同"
+                );
+                assert_eq!(decode_udp_binary(&with[headroom..]).unwrap(), *pkt);
+            }
+        }
+    }
+
+    #[test]
+    fn udp_binary_最大载荷也一次分配且仍按_u16_长度编码() {
+        let payload = vec![0x5au8; MAX_UDP_PAYLOAD_SIZE];
+        let pkt = UdpPacket {
+            content: Some(payload.clone()),
+            local_addr: None,
+            remote_addr: Some(UdpAddr {
+                ip: "127.0.0.1".into(),
+                port: 5353,
+                zone: String::new(),
+            }),
+        };
+        let body = encode_udp_binary(&pkt).unwrap();
+        assert_eq!(body.len(), 1 + 8 + 2 + MAX_UDP_PAYLOAD_SIZE);
+        assert_eq!(
+            body.capacity(),
+            body.len(),
+            "65,507 字节载荷不能像旧实现那样容量翻倍到 131,030"
+        );
+        assert_eq!(
+            &body[..11],
+            &[0x02, 4, 127, 0, 0, 1, 0x14, 0xe9, 0, 0xff, 0xe3][..]
+        );
+        assert_eq!(&body[11..], &payload[..]);
+        assert_eq!(decode_udp_binary(&body).unwrap(), pkt);
+
+        // 非法地址仍按原错误拒绝（不会因长度预计算绕过校验）。
+        let bad = UdpPacket {
+            content: Some(vec![1]),
+            local_addr: Some(UdpAddr {
+                ip: "127.0.0.1".into(),
+                port: 1,
+                zone: "x".into(),
+            }),
+            remote_addr: Some(UdpAddr {
+                ip: "1.2.3.4".into(),
+                port: 2,
+                zone: String::new(),
+            }),
+        };
+        assert!(encode_udp_binary(&bad).is_err());
+        assert!(encode_udp_binary_with_headroom(&bad, 9).is_err());
+    }
+
+    /// v1 binary UDP 的零拷贝整帧：body 预留 9 字节后原地补头，容量与
+    /// `encode_msg(TYPE_UDP_PACKET, &encode_udp_binary(pkt))` 完全一致。
+    #[test]
+    fn v1_udp_binary_headroom_整帧与_encode_msg_字节一致且容量精确() {
+        use crate::frp::v1;
+        for pkt in [
+            UdpPacket {
+                content: Some(b"hello-udp".to_vec()),
+                local_addr: None,
+                remote_addr: Some(UdpAddr {
+                    ip: "1.2.3.4".into(),
+                    port: 5353,
+                    zone: String::new(),
+                }),
+            },
+            UdpPacket {
+                content: Some(vec![0xde, 0xad]),
+                local_addr: Some(UdpAddr {
+                    ip: "::1".into(),
+                    port: 1,
+                    zone: String::new(),
+                }),
+                remote_addr: Some(UdpAddr {
+                    ip: "2001:db8::1".into(),
+                    port: 65535,
+                    zone: "eth0".into(),
+                }),
+            },
+        ] {
+            let body = encode_udp_binary(&pkt).unwrap();
+            let expected = v1::encode_msg(v1::TYPE_UDP_PACKET, &body);
+            let mut frame = encode_udp_binary_with_headroom(&pkt, 9).unwrap();
+            assert_eq!(frame.capacity(), expected.len(), "整帧一次分配到位");
+            let framed = v1::finish_msg(&mut frame, v1::TYPE_UDP_PACKET);
+            assert_eq!(
+                framed,
+                expected.as_slice(),
+                "原地补头后必须与 encode_msg 逐字节一致"
+            );
+            assert_eq!(decode_udp_binary(&framed[9..]).unwrap(), pkt);
+        }
     }
 
     #[test]
