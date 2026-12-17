@@ -25,7 +25,8 @@
 
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
 
 use anyhow::{Context, Result};
 use nfrp_common::config::ServerConfig;
@@ -104,7 +105,25 @@ impl std::fmt::Display for SessionKey {
 
 /// 一台虚拟交换机 + 地址池 + 网关。
 pub struct VnetHub {
-    inner: Mutex<HubInner>,
+    /// 成员/路由/地址池的登记表。
+    ///
+    /// 用 `RwLock` 而不是 `Mutex`：转发热路径（[`Self::route`]）只读它，
+    /// 多个包的转发可以并行；只有 join / leave 这类登记变更才需要写锁。
+    /// **持锁期间不做 `pkt.to_vec()` 与 `try_send`** —— 先把发送端 clone
+    /// 出来、放锁后再投递，卡住的下游不会阻塞整台交换机。
+    inner: RwLock<HubInner>,
+    /// 统计：目的地址查不到人的包。
+    ///
+    /// 三个计数器都是原子量：转发路径在**读锁**下就能递增，不必为了
+    /// 记一个数升级成写锁；也不占用 `HubInner` 的字段。
+    dropped_unroutable: AtomicU64,
+    /// 统计：下游队列满了被丢掉的包。
+    dropped_full: AtomicU64,
+    /// 统计：**源地址不属于发送者**而被丢弃的包。
+    ///
+    /// 这个指标是有人在冒充别人的**唯一可观测信号** —— VNet 本就没有 ACL，
+    /// 源地址就是身份；它非零就意味着网络里有人在伪造源地址。
+    dropped_spoofed: AtomicU64,
 }
 
 struct HubInner {
@@ -130,15 +149,6 @@ struct HubInner {
     /// 这种"stale cleanup 删 replacement route"的黑洞。
     owners: HashMap<String, u64>,
     next_generation: u64,
-    /// 统计：目的地址查不到人的包。
-    dropped_unroutable: u64,
-    /// 统计：下游队列满了被丢掉的包。
-    dropped_full: u64,
-    /// 统计：**源地址不属于发送者**而被丢弃的包。
-    ///
-    /// 这个指标是有人在冒充别人的**唯一可观测信号** —— VNet 本就没有 ACL，
-    /// 源地址就是身份；它非零就意味着网络里有人在伪造源地址。
-    dropped_spoofed: u64,
 }
 
 /// 面板展示用的快照。
@@ -208,7 +218,7 @@ impl VnetHub {
         );
 
         Ok(Self {
-            inner: Mutex::new(HubInner {
+            inner: RwLock::new(HubInner {
                 network: cfg.vnet.network.clone(),
                 subnet,
                 gateway,
@@ -218,10 +228,10 @@ impl VnetHub {
                 sinks: HashMap::new(),
                 owners: HashMap::new(),
                 next_generation: 0,
-                dropped_unroutable: 0,
-                dropped_full: 0,
-                dropped_spoofed: 0,
             }),
+            dropped_unroutable: AtomicU64::new(0),
+            dropped_full: AtomicU64::new(0),
+            dropped_spoofed: AtomicU64::new(0),
         })
     }
 
@@ -235,7 +245,7 @@ impl VnetHub {
         want: Option<Ipv4Addr>,
         sink: mpsc::Sender<Vec<u8>>,
     ) -> Result<Joined> {
-        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
         let client = client.as_str();
 
         // 同一个 client_id 重连（上一次的连接可能还没死透）：先把旧的清掉。
@@ -289,7 +299,7 @@ impl VnetHub {
     /// 这是无条件清理，主要给测试和显式管理用。连接生命周期请用
     /// [`JoinGuard`]：它只会清理**自己那一代**登记。
     pub fn leave(&self, client: &SessionKey) {
-        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
         Self::leave_locked(&mut g, client.as_str());
     }
 
@@ -299,7 +309,7 @@ impl VnetHub {
     /// 无条件删，就会把新连接的路由、租约和 sink 一起删掉。官方 frp
     /// v0.71.1 的 VNet 修复就是要求"清理必须属于当前 owner"。
     fn leave_if_current(&self, client: &SessionKey, generation: u64) {
-        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
         if g.owners.get(client.as_str()).copied() != Some(generation) {
             debug!(%client, generation, "旧 VNet 会话的清理晚到，跳过（当前登记已属于新连接）");
             return;
@@ -362,18 +372,25 @@ impl VnetHub {
             // 我们不是路由器，装作会发 ICMP 只会让人以为链路有问题。
             return false;
         };
-        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        // 只拿读锁：校验 + 查表 + 取出（clone 的）发送端。
+        // `pkt.to_vec()` 与 `try_send` 一律放到放锁之后做 —— 队列满时
+        // 它们可能触发调度/阻塞，不能拖住整台交换机的登记变更。
+        let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
 
         // ⓪ 源地址校验（F4）：`h.src` 必须是 `from` **自己**的地址之一。
         //
         // 为什么是"属于自己"而不是"等于某个固定值"：一个客户端可以注册
-        // 多个 IP（`Switch::register` 按 ip → client 存，`ips_of` 返回
-        // 一个人的全部地址），多网卡场景下源地址可以是其中任意一个。
+        // 多个 IP（`Switch` 按 ip → client 存，反向索引返回一个人的全部
+        // 地址），多网卡场景下源地址可以是其中任意一个。
+        //
+        // 用 `contains_ip`（O(1) 反向索引）而不是旧的 `ips_of().contains()`
+        // （O(peers) 扫全表 + 每次分配/排序一个 `Vec`）—— 这是每个包都要
+        // 走的路径。
         //
         // 不需要给网关开例外：网关自己回的 ICMP 回复走 `deliver`，
         // 不经过这条路径。
-        if !g.routes.ips_of(&g.network, from).contains(&h.src) {
-            g.dropped_spoofed += 1;
+        if !g.routes.contains_ip(&g.network, from, h.src) {
+            self.dropped_spoofed.fetch_add(1, Ordering::Relaxed);
             debug!(
                 from = %from,
                 src = %h.src,
@@ -384,29 +401,41 @@ impl VnetHub {
 
         // ① 网关自己（服务端）：只应答 ICMP echo，TCP/UDP 丢弃
         if h.dst == g.gateway {
-            match vnet::icmp_echo_reply(pkt) {
-                Some(reply) => {
-                    drop(g);
-                    return self.deliver(from, &reply);
-                }
-                None => return false,
-            }
+            let reply = vnet::icmp_echo_reply(pkt);
+            drop(g);
+            return match reply {
+                Some(reply) => self.deliver(from, &reply),
+                None => false,
+            };
         }
 
         // ② 广播（255.255.255.255 或本网段广播地址）→ 泛洪给同网段的其他人
         if h.dst == Ipv4Addr::BROADCAST || h.dst == g.subnet.broadcast() {
-            let targets: Vec<String> = g
+            let targets: Vec<mpsc::Sender<Vec<u8>>> = g
                 .sinks
-                .keys()
-                .filter(|k| k.as_str() != from)
-                .cloned()
+                .iter()
+                .filter(|(k, _)| k.as_str() != from)
+                .map(|(_, tx)| tx.clone())
                 .collect();
+            drop(g);
+            if targets.is_empty() {
+                return false;
+            }
+            // 克隆好的发送端在锁外投递；`pkt.to_vec()` 也只在锁外做一次。
+            // 最后一个目标直接拿走这份缓冲，省掉一次多余拷贝。
+            let mut payload = pkt.to_vec();
+            let last = targets.len() - 1;
             let mut any = false;
-            for t in targets {
-                if let Some(tx) = g.sinks.get(&t) {
-                    match tx.try_send(pkt.to_vec()) {
-                        Ok(()) => any = true,
-                        Err(_) => g.dropped_full += 1,
+            for (i, tx) in targets.into_iter().enumerate() {
+                let data = if i == last {
+                    std::mem::take(&mut payload)
+                } else {
+                    payload.clone()
+                };
+                match tx.try_send(data) {
+                    Ok(()) => any = true,
+                    Err(_) => {
+                        self.dropped_full.fetch_add(1, Ordering::Relaxed);
                     }
                 }
             }
@@ -414,24 +443,29 @@ impl VnetHub {
         }
 
         // ③ 单播：查路由表
-        let Some(owner) = g.routes.lookup(&g.network, h.dst) else {
-            g.dropped_unroutable += 1;
-            debug!(dst = %h.dst, "虚拟网络里没有这个地址，丢弃");
-            return false;
+        let tx = match g.routes.lookup(&g.network, h.dst) {
+            Some(owner) => match g.sinks.get(owner) {
+                Some(tx) => tx.clone(),
+                None => {
+                    // 路由表有、但信箱没了 —— 说明注销时清漏了一边。这条日志是那种
+                    // "出现即代表有 bug"的日志，值得留着。
+                    self.dropped_unroutable.fetch_add(1, Ordering::Relaxed);
+                    warn!(dst = %h.dst, owner = %owner, "路由指向的客户端已不在线");
+                    return false;
+                }
+            },
+            None => {
+                self.dropped_unroutable.fetch_add(1, Ordering::Relaxed);
+                debug!(dst = %h.dst, "虚拟网络里没有这个地址，丢弃");
+                return false;
+            }
         };
-        let owner = owner.to_string();
-        let Some(tx) = g.sinks.get(&owner) else {
-            // 路由表有、但信箱没了 —— 说明注销时清漏了一边。这条日志是那种
-            // "出现即代表有 bug"的日志，值得留着。
-            g.dropped_unroutable += 1;
-            warn!(dst = %h.dst, owner = %owner, "路由指向的客户端已不在线");
-            return false;
-        };
+        drop(g);
         match tx.try_send(pkt.to_vec()) {
             Ok(()) => true,
             Err(_) => {
                 // 队列满：丢最合理（IP 网络本来就是尽力而为），不能阻塞发送方
-                g.dropped_full += 1;
+                self.dropped_full.fetch_add(1, Ordering::Relaxed);
                 false
             }
         }
@@ -439,12 +473,16 @@ impl VnetHub {
 
     /// 往某个客户端投一个包（网关应答走这条路）。
     fn deliver(&self, to: &str, pkt: &[u8]) -> bool {
-        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        match g.sinks.get(to) {
+        // 只在读锁里 clone 发送端，`to_vec` + `try_send` 放锁后做。
+        let tx = {
+            let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
+            g.sinks.get(to).cloned()
+        };
+        match tx {
             Some(tx) => match tx.try_send(pkt.to_vec()) {
                 Ok(()) => true,
                 Err(_) => {
-                    g.dropped_full += 1;
+                    self.dropped_full.fetch_add(1, Ordering::Relaxed);
                     false
                 }
             },
@@ -453,7 +491,7 @@ impl VnetHub {
     }
 
     pub fn stats(&self) -> Option<VnetStats> {
-        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
         Some(VnetStats {
             network: g.network.clone(),
             subnet: g.subnet.to_string(),
@@ -461,15 +499,15 @@ impl VnetHub {
             mtu: g.mtu,
             peers: g.sinks.len(),
             leased: g.pool.leased_count(),
-            dropped_unroutable: g.dropped_unroutable,
-            dropped_full: g.dropped_full,
-            dropped_spoofed: g.dropped_spoofed,
+            dropped_unroutable: self.dropped_unroutable.load(Ordering::Relaxed),
+            dropped_full: self.dropped_full.load(Ordering::Relaxed),
+            dropped_spoofed: self.dropped_spoofed.load(Ordering::Relaxed),
         })
     }
 
     /// 某个客户端分到的地址（测试与面板用）。
     pub fn address_of(&self, client: &str) -> Option<Ipv4Addr> {
-        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
         g.routes.ips_of(&g.network, client).into_iter().next()
     }
 }
@@ -1281,5 +1319,118 @@ mod tests {
             1,
             "旧登记必须被清掉，不能留两份"
         );
+    }
+
+    // ------------------------------------------------------------------
+    // Round 11：RwLock + 反向索引后的归属一致性
+    // ------------------------------------------------------------------
+
+    /// 释放地址后，旧 owner 的源地址**立即**失去合法性；地址被新成员接手后
+    /// 只认新 owner。反向索引若与正向表脱节，这里会放行冒充或错杀合法包。
+    #[test]
+    fn 地址释放与接手后源校验立即跟随反向索引() {
+        let h = hub();
+        let (txa, _rxa) = sink();
+        let (txb, mut rxb) = sink();
+        let ja = h.join(&sk("a"), None, txa).unwrap();
+        let jb = h.join(&sk("b"), None, txb).unwrap();
+
+        // A 离开后，它原来的地址不再属于它。
+        h.leave(&sk("a"));
+        let stale = fake_udp(ja.ip, jb.ip, b"stale");
+        assert!(!h.route(&sk("a"), &stale), "已离开成员的源地址必须被拒");
+        assert_eq!(h.stats().unwrap().dropped_spoofed, 1);
+        assert!(rxb.try_recv().is_err());
+
+        // C 接手这个地址：反向索引里只有 C。
+        let (txc, mut rxc) = sink();
+        let jc = h
+            .join(&sk("c"), Some(ja.ip), txc)
+            .expect("释放过的地址应当可复用");
+        assert_eq!(jc.ip, ja.ip);
+        {
+            let g = h.inner.read().unwrap();
+            assert!(g.routes.contains_ip(&g.network, "c", jc.ip));
+            assert!(!g.routes.contains_ip(&g.network, "a", jc.ip));
+            assert_eq!(g.routes.ips_of(&g.network, "c"), vec![jc.ip]);
+            assert!(g.routes.ips_of(&g.network, "a").is_empty());
+        }
+
+        // C 用自己的源地址发正常；A 再冒用同一个地址仍被拒。
+        let ok = fake_udp(jc.ip, jb.ip, b"new-owner");
+        assert!(h.route(&sk("c"), &ok));
+        assert_eq!(rxb.try_recv().unwrap(), ok);
+        assert!(rxc.try_recv().is_err(), "不该回给自己");
+        let still_stale = fake_udp(jc.ip, jb.ip, b"old-owner");
+        assert!(!h.route(&sk("a"), &still_stale));
+        assert_eq!(h.stats().unwrap().dropped_spoofed, 2);
+        assert!(rxb.try_recv().is_err());
+    }
+
+    /// 同一会话键重连（replacement）后：新 sink 收到包，旧 sink 收不到；
+    /// 反向索引只有新登记的一份，租约也不重复。
+    #[test]
+    fn 同一会话重连后旧_sink_收不到包且反向索引无残留() {
+        let h = hub();
+        let key = sk("replacement");
+        let (tx1, mut rx1) = sink();
+        let j1 = h.join(&key, None, tx1).expect("旧连接加入");
+        let (tx2, mut rx2) = sink();
+        let j2 = h.join(&key, None, tx2).expect("新连接接手");
+        assert_eq!(j1.ip, j2.ip, "同一会话重连应拿回同一个地址");
+
+        let (txp, _rxp) = sink();
+        let jp = h.join(&sk("peer"), None, txp).unwrap();
+        let pkt = fake_udp(jp.ip, j2.ip, b"to-new");
+        assert!(h.route(&sk("peer"), &pkt), "新登记必须可路由");
+        assert_eq!(rx2.try_recv().unwrap(), pkt, "新 sink 必须收到");
+        assert!(rx1.try_recv().is_err(), "旧 sink 不能继续收到");
+
+        {
+            let g = h.inner.read().unwrap();
+            assert!(g.routes.contains_ip(&g.network, key.as_str(), j2.ip));
+            assert_eq!(g.routes.ips_of(&g.network, key.as_str()), vec![j2.ip]);
+            assert_eq!(g.routes.len(&g.network), 2);
+            assert_eq!(g.owners.get(key.as_str()).copied(), Some(j2.generation));
+            assert!(g.owners.get(key.as_str()) != Some(&j1.generation));
+        }
+        assert_eq!(h.stats().unwrap().peers, 2);
+        assert_eq!(h.stats().unwrap().leased, 2);
+
+        // 清理后反向索引也不残留。
+        h.leave(&key);
+        {
+            let g = h.inner.read().unwrap();
+            assert!(!g.routes.contains_ip(&g.network, key.as_str(), j2.ip));
+            assert!(g.routes.ips_of(&g.network, key.as_str()).is_empty());
+            assert_eq!(g.routes.len(&g.network), 1);
+        }
+        assert_eq!(h.stats().unwrap().peers, 1);
+        assert_eq!(h.stats().unwrap().leased, 1);
+    }
+
+    /// 下游队列满时：丢包并计入 `dropped_full`，且放锁后的 try_send 不会
+    /// 影响别的成员或让计数器丢失。
+    #[test]
+    fn 队列满时丢弃并计入_dropped_full() {
+        let h = hub();
+        let (txa, _rxa) = sink();
+        let (txb, mut rxb) = mpsc::channel(1);
+        let (txc, mut rxc) = sink();
+        let ja = h.join(&sk("a"), None, txa).unwrap();
+        let jb = h.join(&sk("b"), None, txb).unwrap();
+        let jc = h.join(&sk("c"), None, txc).unwrap();
+
+        let p1 = fake_udp(ja.ip, jb.ip, b"first");
+        let p2 = fake_udp(ja.ip, jb.ip, b"second");
+        assert!(h.route(&sk("a"), &p1), "第一条应当入队成功");
+        assert!(!h.route(&sk("a"), &p2), "队列满时必须丢弃而不是阻塞");
+        assert_eq!(h.stats().unwrap().dropped_full, 1);
+        assert_eq!(rxb.try_recv().unwrap(), p1);
+
+        // 其他成员的队列不受影响。
+        let p3 = fake_udp(ja.ip, jc.ip, b"other");
+        assert!(h.route(&sk("a"), &p3));
+        assert_eq!(rxc.try_recv().unwrap(), p3);
     }
 }

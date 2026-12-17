@@ -48,7 +48,7 @@
 //! 除 TUN 读写之外的一切（地址分配、路由表、帧编解码）全是跨平台的，
 //! 已单测覆盖。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::Ipv4Addr;
 
 use serde::{Deserialize, Serialize};
@@ -533,6 +533,16 @@ impl IpPool {
 pub struct Switch {
     /// network → (ip → client_id)，不同虚拟网络互不可见
     nets: HashMap<String, HashMap<Ipv4Addr, String>>,
+    /// 反向索引：network → client_id → 该客户端登记的地址集合。
+    ///
+    /// 服务端每个包都要校验"源地址属于发送者"。原先这一步用 `ips_of()`
+    /// 线性扫完整张转发表（O(peers)）再分配一个 `Vec`；反向索引把它变成
+    /// 一次哈希查询，`ips_of()` 也直接从这里取、不再扫全表。
+    ///
+    /// 两份索引**必须同步**：`register` 顶掉旧 owner、`unregister` 按
+    /// owner 清理时都要同时改两侧，否则源地址校验会看到过期的归属
+    /// （放行冒充或错杀合法流量）。
+    by_client: HashMap<String, HashMap<String, HashSet<Ipv4Addr>>>,
 }
 
 impl Switch {
@@ -543,16 +553,57 @@ impl Switch {
     /// 登记一条路由。返回被顶掉的原 owner（如果有）——
     /// 说明两个客户端抢同一个 IP，调用方应当警告。
     pub fn register(&mut self, network: &str, ip: Ipv4Addr, client: &str) -> Option<String> {
-        self.nets
+        let old = self
+            .nets
             .entry(network.to_string())
             .or_default()
-            .insert(ip, client.to_string())
+            .insert(ip, client.to_string());
+        // 反向索引与正向表保持一致：同一个 ip 被新 owner 顶掉时，先从
+        // 旧 owner 名下摘掉，再挂到新 owner 名下。
+        if let Some(old_owner) = old.as_deref() {
+            if old_owner != client {
+                if let Some(by_client) = self.by_client.get_mut(network) {
+                    let mut now_empty = false;
+                    if let Some(ips) = by_client.get_mut(old_owner) {
+                        ips.remove(&ip);
+                        now_empty = ips.is_empty();
+                    }
+                    if now_empty {
+                        by_client.remove(old_owner);
+                    }
+                }
+            }
+        }
+        self.by_client
+            .entry(network.to_string())
+            .or_default()
+            .entry(client.to_string())
+            .or_default()
+            .insert(ip);
+        old
     }
 
     /// 注销某个客户端的全部路由。
     pub fn unregister(&mut self, network: &str, client: &str) {
-        if let Some(m) = self.nets.get_mut(network) {
-            m.retain(|_, v| v != client);
+        let owned = self
+            .by_client
+            .get_mut(network)
+            .and_then(|by_client| by_client.remove(client));
+        match owned {
+            Some(ips) => {
+                // 以反向索引为准逐条删：正向表绝不会残留指向该 client 的条目。
+                if let Some(m) = self.nets.get_mut(network) {
+                    for ip in ips {
+                        m.remove(&ip);
+                    }
+                }
+            }
+            None => {
+                // 防御：反向索引缺条目（不应发生）时仍按旧语义清理正向表。
+                if let Some(m) = self.nets.get_mut(network) {
+                    m.retain(|_, v| v != client);
+                }
+            }
         }
     }
 
@@ -569,17 +620,24 @@ impl Switch {
         self.nets.values().all(|m| m.is_empty())
     }
 
+    /// `client` 在 `network` 里是否登记了 `ip`（O(1)，转发路径的热查询）。
+    ///
+    /// 与 [`Self::lookup`] 互补：`lookup` 问"这个目的地址归谁"，本函数问
+    /// "这个源地址是不是发送者自己的"（源地址防冒充校验）。
+    pub fn contains_ip(&self, network: &str, client: &str, ip: Ipv4Addr) -> bool {
+        self.by_client
+            .get(network)
+            .and_then(|by_client| by_client.get(client))
+            .is_some_and(|ips| ips.contains(&ip))
+    }
+
     /// 某个客户端登记的地址（面板展示用）。
     pub fn ips_of(&self, network: &str, client: &str) -> Vec<Ipv4Addr> {
         let mut v: Vec<Ipv4Addr> = self
-            .nets
+            .by_client
             .get(network)
-            .map(|m| {
-                m.iter()
-                    .filter(|(_, o)| o.as_str() == client)
-                    .map(|(ip, _)| *ip)
-                    .collect()
-            })
+            .and_then(|by_client| by_client.get(client))
+            .map(|ips| ips.iter().copied().collect())
             .unwrap_or_default();
         v.sort();
         v
@@ -1074,6 +1132,143 @@ mod tests {
         assert_eq!(sw.lookup("default", ip), Some("bob"));
         assert_eq!(sw.ips_of("default", "bob"), vec![ip]);
         assert!(sw.ips_of("default", "alice").is_empty());
+    }
+
+    /// 反向索引（`contains_ip` / `ips_of`）必须与正向表同步：
+    /// 顶替要摘掉旧 owner，注销要清掉该 owner 的全部地址，且不能误伤别人。
+    #[test]
+    fn 反向索引在地址顶替与注销时保持一致() {
+        let mut sw = Switch::new();
+        let ip: Ipv4Addr = "100.64.0.2".parse().unwrap();
+        let ip2: Ipv4Addr = "100.64.0.3".parse().unwrap();
+
+        assert!(sw.register("default", ip, "alice").is_none());
+        assert!(sw.register("default", ip2, "alice").is_none());
+        assert!(sw.contains_ip("default", "alice", ip));
+        assert!(sw.contains_ip("default", "alice", ip2));
+        assert!(!sw.contains_ip("default", "bob", ip));
+
+        // bob 顶掉 alice 的 ip：反向索引里也只能归 bob。
+        assert_eq!(sw.register("default", ip, "bob").as_deref(), Some("alice"));
+        assert!(!sw.contains_ip("default", "alice", ip));
+        assert!(
+            sw.contains_ip("default", "alice", ip2),
+            "另一个地址不受影响"
+        );
+        assert!(sw.contains_ip("default", "bob", ip));
+        assert_eq!(sw.ips_of("default", "alice"), vec![ip2]);
+        assert_eq!(sw.ips_of("default", "bob"), vec![ip]);
+
+        // 同一个 owner 重复登记同一个地址是幂等的，且不丢其他地址。
+        assert_eq!(sw.register("default", ip, "bob").as_deref(), Some("bob"));
+        assert_eq!(sw.ips_of("default", "bob"), vec![ip]);
+
+        // 注销 alice 只清 alice 自己的 ip2，bob 的 ip 必须还在。
+        sw.unregister("default", "alice");
+        assert!(!sw.contains_ip("default", "alice", ip2));
+        assert!(sw.ips_of("default", "alice").is_empty());
+        assert_eq!(sw.lookup("default", ip2), None);
+        assert_eq!(sw.lookup("default", ip), Some("bob"));
+        assert_eq!(sw.len("default"), 1);
+
+        sw.unregister("default", "bob");
+        assert!(!sw.contains_ip("default", "bob", ip));
+        assert_eq!(sw.len("default"), 0);
+        assert!(sw.is_empty());
+        // 重复注销是安全的。
+        sw.unregister("default", "bob");
+        assert!(sw.is_empty());
+    }
+
+    #[test]
+    fn 反向索引按虚拟网络隔离() {
+        let mut sw = Switch::new();
+        let ip: Ipv4Addr = "100.64.0.2".parse().unwrap();
+        sw.register("net-a", ip, "alice");
+        sw.register("net-b", ip, "alice");
+        assert!(sw.contains_ip("net-a", "alice", ip));
+        assert!(sw.contains_ip("net-b", "alice", ip));
+        assert!(!sw.contains_ip("net-c", "alice", ip));
+
+        // net-a 里换成 bob，不影响 net-b 的 alice。
+        sw.register("net-a", ip, "bob");
+        assert!(!sw.contains_ip("net-a", "alice", ip));
+        assert!(sw.contains_ip("net-a", "bob", ip));
+        assert!(sw.contains_ip("net-b", "alice", ip));
+
+        sw.unregister("net-a", "bob");
+        assert!(sw.ips_of("net-a", "bob").is_empty());
+        assert_eq!(sw.ips_of("net-b", "alice"), vec![ip]);
+    }
+
+    /// 确定性随机操作模型：register（含地址顶替）/ unregister 任意交错后，
+    /// 正向表、反向索引（`contains_ip` / `ips_of`）与 `len` 必须始终和
+    /// 一个朴素模型一致 —— 这是"两份索引绝不允许脱节"的回归。
+    #[test]
+    fn 反向索引与正向表在随机顶替注销下保持一致() {
+        use std::collections::HashMap;
+
+        let nets = ["net-a", "net-b"];
+        let ips: Vec<Ipv4Addr> = ["100.64.0.2", "100.64.0.3", "100.64.0.4", "100.64.0.5"]
+            .iter()
+            .map(|s| s.parse().unwrap())
+            .collect();
+        let clients = ["alice", "bob", "carol", "dave"];
+        let mut model: HashMap<(String, Ipv4Addr), String> = HashMap::new();
+        let mut sw = Switch::new();
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+
+        for step in 0..2000 {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let r = (seed >> 33) as usize;
+            let net = nets[r % nets.len()];
+            let ip = ips[(r / 7) % ips.len()];
+            let client = clients[(r / 13) % clients.len()];
+
+            if r % 5 == 0 {
+                sw.unregister(net, client);
+                model.retain(|(n, _), o| !(n == net && o == client));
+            } else {
+                let old = sw.register(net, ip, client);
+                let old_model = model.insert((net.to_string(), ip), client.to_string());
+                assert_eq!(
+                    old.as_deref(),
+                    old_model.as_deref(),
+                    "step {step}: register 应返回被顶掉的原 owner"
+                );
+            }
+
+            for net_c in nets {
+                let expected_len = model.keys().filter(|(n, _)| n == net_c).count();
+                assert_eq!(sw.len(net_c), expected_len, "step {step}: len({net_c})");
+                for c in clients {
+                    let mut expected: Vec<Ipv4Addr> = model
+                        .iter()
+                        .filter(|((n, _), o)| n == net_c && o.as_str() == c)
+                        .map(|((_, ip), _)| *ip)
+                        .collect();
+                    expected.sort();
+                    assert_eq!(sw.ips_of(net_c, c), expected, "step {step}: ips_of");
+                    for ip_c in &ips {
+                        assert_eq!(
+                            sw.contains_ip(net_c, c, *ip_c),
+                            expected.contains(ip_c),
+                            "step {step}: contains_ip({net_c}, {c}, {ip_c})"
+                        );
+                    }
+                }
+                for ip_c in &ips {
+                    let expected = model.get(&(net_c.to_string(), *ip_c)).map(|s| s.as_str());
+                    assert_eq!(
+                        sw.lookup(net_c, *ip_c),
+                        expected,
+                        "step {step}: lookup({net_c}, {ip_c})"
+                    );
+                }
+            }
+        }
     }
 
     // ---- 配置 ----

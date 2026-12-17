@@ -4,9 +4,11 @@
 //! 域名匹配（精确 → 逐级通配 → `*` 兜底）、最长路径前缀、`routeByHTTPUser`
 //! 三级优先级的语义全部收敛在这里。
 //!
-//! 锁顺序契约：`VhostTable::inner` 的 `Mutex<VhostInner>` 是**唯一**路由表锁，
-//! 所有读写都在锁内完成；持锁期间**不**获取任何其它锁（`ClientState` 的
-//! 连接池锁、`Registry` 的锁都只在锁外调用），因此不存在与连接计数原子量
+//! 锁顺序契约：`VhostTable::inner` 的 `RwLock<VhostInner>` 是**唯一**路由表锁。
+//! 读者（`lookup` / `contains_domain` / `conflicting_owners`）只拿读锁，
+//! 每个请求的路由查找可以并发进行；写者（`register` / `remove_proxy` /
+//! `unregister_client`）拿写锁。持锁期间**不**获取任何其它锁（`ClientState`
+//! 的连接池锁、`Registry` 的锁都只在锁外调用），因此不存在与连接计数原子量
 //! 或连接池锁的嵌套关系。调用方也不得在持有其它锁时回调本模块。
 //!
 //! 不变量：`inner.exact` / `inner.wildcard` 里的空 `Vec` 在注销路径上立即清掉，
@@ -19,7 +21,7 @@ use std::{
     collections::{HashMap, HashSet},
     sync::{
         atomic::{AtomicU64, Ordering},
-        Arc, Mutex,
+        Arc, RwLock,
     },
 };
 
@@ -160,7 +162,8 @@ impl VhostInner {
 /// 全局虚拟主机路由表。
 #[derive(Default)]
 pub struct VhostTable {
-    inner: Mutex<VhostInner>,
+    /// 见模块头部的锁顺序契约：`lookup` 只拿**读锁**，不再把每个请求串行化。
+    inner: RwLock<VhostInner>,
 }
 
 /// "这两条路由属于同一个客户端吗"。
@@ -170,6 +173,137 @@ pub struct VhostTable {
 /// 客户端无法伪造。与 `unregister_client` 用的是同一套判据。
 fn same_owner(a: &VhostRoute, b: &VhostRoute) -> bool {
     Arc::ptr_eq(&a.client, &b.client)
+}
+
+/// 一次路径匹配的结果。
+///
+/// 绝大多数域名只有一条候选路由；`One` 让热路径不用分配候选 `Vec`，也不用
+/// 为了比较长度而构造中间 `String`（最终返回的 `loc: String` 仍只分配一次）。
+/// 只有并列最长前缀（负载均衡组）才需要 `Many`。
+enum Matched<'a> {
+    One {
+        route: &'a Arc<VhostRoute>,
+        loc: &'a str,
+    },
+    Many {
+        candidates: Vec<&'a Arc<VhostRoute>>,
+        loc: &'a str,
+    },
+}
+
+/// 在一张域名桶里找"最长匹配路径"的路由。
+///
+/// `exact_user` 分两轮：先只认"用户名精确匹配"的路由，找不到才退到
+/// "不限用户名"的兜底路由。顺序必须这样，不能混在一轮里 —— 兜底路由的
+/// `route_by_http_user` 是空串，混着扫的话它先注册就会把精确路由盖掉
+/// （官方 `getExactOrAllUsersLocked` 也是这个顺序）。
+///
+/// 同一域名、同一最长路径下可能有多条候选（负载均衡组的多个成员）。这里
+/// 返回**全部并列最长**的候选，由 [`choose_candidate`] 按组轮询选一条。
+fn match_list<'a>(
+    list: &'a [Arc<VhostRoute>],
+    path: &str,
+    auth_user: Option<&str>,
+    kind: VhostKind,
+    exact_user: bool,
+) -> Option<Matched<'a>> {
+    let wanted = auth_user.unwrap_or("");
+    let mut best: Option<&'a Arc<VhostRoute>> = None;
+    let mut best_loc: &'a str = "";
+    let mut best_len = 0usize;
+    // 只有出现并列最长前缀时才分配：第一条达到最长前缀的候选 + 并列候选。
+    // 单候选路径保持零分配（`Vec::new()` 不申请堆内存）。
+    let mut tied: Vec<&'a Arc<VhostRoute>> = Vec::new();
+
+    for route in list {
+        if route.kind != kind {
+            continue;
+        }
+        if exact_user {
+            if route.route_by_http_user.is_empty() || route.route_by_http_user != wanted {
+                continue;
+            }
+        } else if !route.route_by_http_user.is_empty() {
+            continue;
+        }
+        let Some(loc) = route.match_location(path) else {
+            continue;
+        };
+        let len = loc.len();
+        match best {
+            None => {
+                best = Some(route);
+                best_loc = loc;
+                best_len = len;
+            }
+            Some(_) if len > best_len => {
+                best = Some(route);
+                best_loc = loc;
+                best_len = len;
+                tied.clear();
+            }
+            Some(current) if len == best_len => {
+                // 首条并列候选：先把当前 best 补到最前面，保持旧实现的顺序。
+                if tied.is_empty() {
+                    tied.push(current);
+                }
+                tied.push(route);
+            }
+            Some(_) => {}
+        }
+    }
+
+    let best = best?;
+    if tied.is_empty() {
+        Some(Matched::One {
+            route: best,
+            loc: best_loc,
+        })
+    } else {
+        Some(Matched::Many {
+            candidates: tied,
+            loc: best_loc,
+        })
+    }
+}
+
+/// 在并列的最长前缀候选里选一条：
+/// * 只有一个 ⇒ 就是它（快路径）；
+/// * 多个 ⇒ 同一负载均衡组的成员，按组游标轮询（Round 10）。
+///   优先未暂停 / 未停止的成员（NLink 续传窗口内该成员暂时不能配对
+///   工作连接，跳过它可让同组其他成员继续服务）；全都不可用时退回
+///   全体，让数据面按原行为回 502 而不是 404。
+fn choose_candidate(g: &VhostInner, matched: Matched<'_>) -> (Arc<VhostRoute>, String) {
+    match matched {
+        Matched::One { route, loc } => (Arc::clone(route), loc.to_string()),
+        Matched::Many { candidates, loc } => {
+            // 常见的组内全员存活路径不再分配 `live` 副本。
+            let all_live = candidates
+                .iter()
+                .all(|r| !r.client.is_suspended() && !r.client.is_stopped());
+            let live: Vec<&Arc<VhostRoute>>;
+            let pool: &[&Arc<VhostRoute>] = if all_live {
+                &candidates
+            } else {
+                live = candidates
+                    .iter()
+                    .filter(|r| !r.client.is_suspended() && !r.client.is_stopped())
+                    .copied()
+                    .collect();
+                if live.is_empty() {
+                    &candidates
+                } else {
+                    &live
+                }
+            };
+            let idx = pool[0]
+                .group_scope()
+                .and_then(|scope| g.group_rr.get(&scope))
+                .map(|counter| counter.fetch_add(1, Ordering::Relaxed) as usize % pool.len())
+                .unwrap_or(0);
+            (Arc::clone(pool[idx]), loc.to_string())
+        }
+    }
 }
 
 impl VhostTable {
@@ -203,7 +337,7 @@ impl VhostTable {
     /// 也就是说"这条代理是不是我的"这个判断，仓库里**已经有一处写对了**，
     /// 只是没铺到 vhost。本函数与下面的 `remove_proxy` 就是把那半截补上。
     pub fn register(&self, route: Arc<VhostRoute>) -> Result<()> {
-        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
         let list = if let Some(suffix) = route.domain.strip_prefix("*.") {
             g.wildcard.entry(suffix.to_string()).or_default()
         } else {
@@ -380,7 +514,7 @@ impl VhostTable {
     /// 的路由一起摘掉 —— 一次不需要任何权限的拒绝服务（B 的隧道在自己的客户端
     /// 还活着的情况下对外静默失效）。现在必须带客户端身份。
     pub fn remove_proxy(&self, client: &Arc<ClientState>, proxy_name: &str) -> bool {
-        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
         let mut removed = false;
         for list in g.exact.values_mut() {
             let before = list.len();
@@ -400,7 +534,7 @@ impl VhostTable {
 
     /// 客户端断开时清掉它注册的所有路由。
     pub fn unregister_client(&self, client: &Arc<ClientState>) {
-        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
         for list in g.exact.values_mut() {
             list.retain(|r| !Arc::ptr_eq(&r.client, client));
         }
@@ -413,6 +547,10 @@ impl VhostTable {
     }
 
     /// 按域名 + 路径查路由（精确优先，其次通配）。
+    ///
+    /// **只拿读锁**：多个请求可以并发查表。单个候选（绝大多数请求）走
+    /// 不分配候选 `Vec`、不构造中间 `String` 的快速路径；只有并列最长
+    /// 前缀的负载均衡组候选才收集候选并按组游标轮询。
     pub fn lookup(
         &self,
         host: &str,
@@ -420,111 +558,47 @@ impl VhostTable {
         auth_user: Option<&str>,
         kind: VhostKind,
     ) -> Option<(Arc<VhostRoute>, String)> {
-        let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
-        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-
-        // 同一域名下可能有多条路由都匹配得上（例如 A 的 `/` 和 B 的 `/api`），
-        // 必须按"前缀最长者胜"来选 —— 取第一条匹配会让注册顺序偷偷决定路由结果。
-        //
-        // `exact_user` 分两轮：先只认"用户名精确匹配"的路由，找不到才退到
-        // "不限用户名"的兜底路由。顺序必须这样，不能混在一轮里 ——
-        // 兜底路由的 `route_by_http_user` 是空串，混着扫的话它先注册就会
-        // 把精确路由盖掉（官方 `getExactOrAllUsersLocked` 也是这个顺序）。
-        // 同一域名、同一最长路径下可能有多条候选（负载均衡组的多个成员）。
-        // 这里返回**全部并列最长**的候选，由 `choose` 按组轮询选一条。
-        let matched = |list: &Vec<Arc<VhostRoute>>,
-                       exact_user: bool|
-         -> Option<(Vec<Arc<VhostRoute>>, String)> {
-            let mut best_len: Option<usize> = None;
-            let mut best: Vec<Arc<VhostRoute>> = Vec::new();
-            let mut best_loc = String::new();
-            for route in list {
-                if route.kind != kind {
-                    continue;
-                }
-                let wanted = auth_user.unwrap_or("");
-                if exact_user {
-                    if route.route_by_http_user.is_empty() || route.route_by_http_user != wanted {
-                        continue;
-                    }
-                } else if !route.route_by_http_user.is_empty() {
-                    continue;
-                }
-                let Some(loc) = route.match_location(path) else {
-                    continue;
-                };
-                match best_len {
-                    Some(len) if loc.len() < len => {}
-                    Some(len) if loc.len() == len => best.push(route.clone()),
-                    _ => {
-                        best_len = Some(loc.len());
-                        best.clear();
-                        best.push(route.clone());
-                        best_loc = loc.to_string();
-                    }
-                }
-            }
-            if best.is_empty() {
-                None
-            } else {
-                Some((best, best_loc))
-            }
+        // 小写化只在 Host 真的含 ASCII 大写时才分配；典型的小写 Host 直接借用。
+        let bare = host.trim().trim_end_matches('.');
+        let lowered: std::borrow::Cow<'_, str> = if bare.bytes().any(|b| b.is_ascii_uppercase()) {
+            std::borrow::Cow::Owned(bare.to_ascii_lowercase())
+        } else {
+            std::borrow::Cow::Borrowed(bare)
         };
+        let host: &str = &lowered;
+        let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
 
-        // 在并列的最长前缀候选里选一条：
-        // * 只有一个 ⇒ 就是它；
-        // * 多个 ⇒ 同一负载均衡组的成员，按组游标轮询（Round 10）。
-        //   优先未暂停 / 未停止的成员（NLink 续传窗口内该成员暂时不能配对
-        //   工作连接，跳过它可让同组其他成员继续服务）；全都不可用时退回
-        //   全体，让数据面按原行为回 502 而不是 404。
-        let choose = |candidates: Vec<Arc<VhostRoute>>, loc: String| -> (Arc<VhostRoute>, String) {
-            if candidates.len() == 1 {
-                return (candidates[0].clone(), loc);
-            }
-            let live: Vec<Arc<VhostRoute>> = candidates
-                .iter()
-                .filter(|r| !r.client.is_suspended() && !r.client.is_stopped())
-                .cloned()
-                .collect();
-            let pool = if live.is_empty() { &candidates } else { &live };
-            let idx = pool[0]
-                .group_scope()
-                .and_then(|scope| g.group_rr.get(&scope))
-                .map(|counter| counter.fetch_add(1, Ordering::Relaxed) as usize % pool.len())
-                .unwrap_or(0);
-            (pool[idx].clone(), loc)
-        };
-
-        // 候选域名的顺序 = 官方 `getByRoute`：精确域名 → 逐级通配 → `*`。
-        // 通配走查要求"替换后至少还剩三段"（`*.example.com`），否则 `a.b` 会去
-        // 匹配 `*.b`、`example.com` 会匹配 `*.com` —— 官方明确不让这样兜底。
-        let mut wildcards: Vec<String> = Vec::new();
-        // 没有 wildcard 路由时不需要构造任何后缀；Host 可能长达 64KiB，
-        // 全量 join 后缀是 O(n²) 内存。DNS 主机名也只允许 <=253 字节。
-        if !g.wildcard.is_empty() && host.len() <= 253 {
-            let labels: Vec<&str> = host.split('.').collect();
-            for i in 1..labels.len().saturating_sub(1) {
-                wildcards.push(labels[i..].join("."));
-            }
-        }
-
-        // 同一张表里也要两轮：先精确用户名、再兜底（见上面 `matched` 的说明）
+        // 同一张表里也要两轮：先精确用户名、再兜底（见 `match_list` 的说明）
         let in_table = |list: Option<&Vec<Arc<VhostRoute>>>| -> Option<(Arc<VhostRoute>, String)> {
             let list = list?;
             for exact_user in [true, false] {
-                if let Some((candidates, loc)) = matched(list, exact_user) {
-                    return Some(choose(candidates, loc));
+                if let Some(matched) = match_list(list, path, auth_user, kind, exact_user) {
+                    return Some(choose_candidate(&g, matched));
                 }
             }
             None
         };
 
-        if let Some(hit) = in_table(g.exact.get(&host)) {
+        if let Some(hit) = in_table(g.exact.get(host)) {
             return Some(hit);
         }
-        for suffix in &wildcards {
-            if let Some(hit) = in_table(g.wildcard.get(suffix)) {
-                return Some(hit);
+        // 候选域名的顺序 = 官方 `getByRoute`：精确域名 → 逐级通配 → `*`。
+        // 通配走查要求"替换后至少还剩三段"（`*.example.com`），否则 `a.b` 会去
+        // 匹配 `*.b`、`example.com` 会匹配 `*.com` —— 官方明确不让这样兜底。
+        //
+        // 不再构造 `Vec<String>` + `labels[i..].join(".")`：每级后缀都是
+        // `host` 的切片，直接按 `&str` 查表（每请求省掉一批分配）。
+        if !g.wildcard.is_empty() && host.len() <= 253 {
+            let mut suffix = host;
+            while let Some(dot) = suffix.find('.') {
+                suffix = &suffix[dot + 1..];
+                // 至少还要有一个点（两段）才允许命中通配。
+                if !suffix.contains('.') {
+                    break;
+                }
+                if let Some(hit) = in_table(g.wildcard.get(suffix)) {
+                    return Some(hit);
+                }
             }
         }
         // 全部域名都不中时看有没有 `*` 兜底代理（官方 `getByRoute` 的最后一步）
@@ -534,7 +608,7 @@ impl VhostTable {
     /// 该域名有没有被任何路由占用（用于提示冲突）。
     #[allow(dead_code)]
     pub fn contains_domain(&self, host: &str) -> bool {
-        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
         g.exact.contains_key(host) || g.wildcard.values().any(|v| !v.is_empty())
     }
 
@@ -553,7 +627,7 @@ impl VhostTable {
         kind: VhostKind,
         locations: &[String],
     ) -> Vec<Arc<ClientState>> {
-        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
         let list = if let Some(suffix) = domain.strip_prefix("*.") {
             g.wildcard.get(suffix)
         } else {
@@ -895,7 +969,7 @@ pub(crate) mod tests {
             .unwrap();
         t.register(route_of(&me, "same", "x.com", &["/new"]))
             .unwrap();
-        let list = { t.inner.lock().unwrap().exact.get("x.com").cloned().unwrap() };
+        let list = { t.inner.read().unwrap().exact.get("x.com").cloned().unwrap() };
         assert_eq!(list.len(), 1, "同一客户端的同名代理重复注册应替换而非堆积");
         assert_eq!(list[0].locations, vec!["/new"]);
     }
@@ -980,7 +1054,7 @@ pub(crate) mod tests {
             t.register(route(n, "x.com", &[p], VhostKind::Http))
                 .unwrap();
         }
-        let list = { t.inner.lock().unwrap().exact.get("x.com").cloned().unwrap() };
+        let list = { t.inner.read().unwrap().exact.get("x.com").cloned().unwrap() };
         assert_eq!(list.len(), 2);
     }
 
@@ -1002,7 +1076,7 @@ pub(crate) mod tests {
             );
         }
         // 空桶也要清掉，否则长期跑下来 map 里会堆满只增不减的 key
-        let g = t.inner.lock().unwrap();
+        let g = t.inner.read().unwrap();
         assert!(g.exact.is_empty() && g.wildcard.is_empty());
     }
 
@@ -1178,7 +1252,7 @@ pub(crate) mod tests {
         // 会话最终回收：B 的客户端注销后路由与游标都清掉。
         t.unregister_client(&b);
         assert!(t.lookup("group.test", "/", None, VhostKind::Http).is_none());
-        let g = t.inner.lock().unwrap();
+        let g = t.inner.read().unwrap();
         assert!(g.exact.is_empty(), "空域名桶必须清掉");
         assert!(g.group_rr.is_empty(), "没有成员后组轮询游标必须清掉");
     }
@@ -1290,7 +1364,7 @@ pub(crate) mod tests {
         t.register(grouped_route(&a, "web-a", "group.test", "webgrp", "k"))
             .unwrap();
         let list_len = {
-            let g = t.inner.lock().unwrap();
+            let g = t.inner.read().unwrap();
             g.exact.get("group.test").map(|v| v.len()).unwrap_or(0)
         };
         assert_eq!(list_len, 2, "同名代理重复注册应替换而不是堆成 3 条");
@@ -1350,5 +1424,169 @@ pub(crate) mod tests {
                 "{kind:?}: 应轮询到 web-b：{hits:?}"
             );
         }
+    }
+
+    // ------------------------------------------------------------------
+    // Round 11：RwLock 读路径与单候选快路径
+    // ------------------------------------------------------------------
+
+    /// 持读锁时还能再次 `lookup`：证明 `lookup` 只拿读锁（若它拿写锁，
+    /// 这里会自锁）；写锁在外部读锁释放后才可用。
+    #[test]
+    fn lookup_只拿读锁且不阻塞其它读者() {
+        let t = table_with(vec![http_route("web", "a.example.com")]);
+        let guard = t.inner.read().unwrap();
+        let hit = t
+            .lookup("a.example.com", "/", None, VhostKind::Http)
+            .expect("持读锁时 lookup 不得阻塞");
+        assert_eq!(hit.0.proxy_name, "web");
+        assert!(t.inner.try_write().is_err(), "外部读锁未释放时不该拿到写锁");
+        drop(guard);
+        drop(t.inner.try_write().expect("读锁释放后写锁应可用"));
+    }
+
+    /// 多线程并发查找（读锁可共享）必须一直命中且结果正确。
+    #[test]
+    fn 多线程并发查找保持正确() {
+        let t = Arc::new(table_with(vec![http_route("web", "a.example.com")]));
+        let barrier = Arc::new(std::sync::Barrier::new(5));
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let t = t.clone();
+            let barrier = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                for _ in 0..2000 {
+                    let hit = t.lookup("A.Example.com.", "/x", None, VhostKind::Http);
+                    assert_eq!(hit.expect("并发查找应命中").0.proxy_name, "web");
+                }
+            }));
+        }
+        barrier.wait();
+        for h in handles {
+            h.join().expect("查找线程不应 panic");
+        }
+    }
+
+    /// 单候选快路径也必须返回**最长** location 与正确路由。
+    #[test]
+    fn 单候选快路径返回最长_location() {
+        let t = table_with(vec![route(
+            "multi",
+            "x.com",
+            &["/", "/api", "/api/admin"],
+            VhostKind::Http,
+        )]);
+        let (hit, loc) = t
+            .lookup("x.com", "/api/admin/u", None, VhostKind::Http)
+            .expect("应命中");
+        assert_eq!(hit.proxy_name, "multi");
+        assert_eq!(loc, "/api/admin", "必须返回最长匹配前缀");
+        let (_, loc2) = t.lookup("x.com", "/other", None, VhostKind::Http).unwrap();
+        assert_eq!(loc2, "/");
+    }
+
+    /// 精确用户名的一轮优先于更长路径的兜底路由（旧语义，快路径不得破坏）。
+    #[test]
+    fn 精确用户名优先于更长路径的兜底路由() {
+        let t = VhostTable::default();
+        let me = dummy_client("me");
+        let mut alice = route_of(&me, "alice-app", "x.com", &["/"]);
+        Arc::get_mut(&mut alice).unwrap().route_by_http_user = "alice".into();
+        t.register(alice).unwrap();
+        t.register(route_of(&me, "fallback", "x.com", &["/api/admin"]))
+            .unwrap();
+
+        let hit = |user: Option<&str>| {
+            t.lookup("x.com", "/api/admin/x", user, VhostKind::Http)
+                .map(|(r, loc)| (r.proxy_name.clone(), loc))
+        };
+        assert_eq!(
+            hit(Some("alice")),
+            Some(("alice-app".to_string(), "/".to_string()))
+        );
+        assert_eq!(
+            hit(Some("bob")),
+            Some(("fallback".to_string(), "/api/admin".to_string()))
+        );
+        assert_eq!(
+            hit(None),
+            Some(("fallback".to_string(), "/api/admin".to_string()))
+        );
+    }
+
+    /// 通配后缀改为切片查表后，顺序必须与旧的逐级标签拼接一致：
+    /// 更具体的通配先命中，裸域名不匹配 `*.example.com`。
+    #[test]
+    fn 通配后缀切片走查顺序与旧实现一致() {
+        let t = table_with(vec![
+            http_route("deep", "*.b.example.com"),
+            http_route("shallow", "*.example.com"),
+        ]);
+        let name = |h: &str| {
+            t.lookup(h, "/", None, VhostKind::Http)
+                .map(|(r, _)| r.proxy_name.clone())
+        };
+        assert_eq!(name("a.b.example.com").as_deref(), Some("deep"));
+        assert_eq!(name("x.y.b.example.com").as_deref(), Some("deep"));
+        assert_eq!(name("x.example.com").as_deref(), Some("shallow"));
+        assert_eq!(name("example.com"), None, "裸域名不该被 *.example.com 匹配");
+
+        let t2 = table_with(vec![http_route("deep", "*.b.example.com")]);
+        assert!(t2
+            .lookup("b.example.com", "/", None, VhostKind::Http)
+            .is_none());
+        assert!(t2
+            .lookup("a.b.example.com", "/", None, VhostKind::Http)
+            .is_some());
+    }
+
+    /// 手动微基准（默认跳过）：
+    /// `cargo test --release -p nfrp-server bench_vhost_lookup -- --ignored --nocapture`
+    #[test]
+    #[ignore = "manual microbenchmark; run with --release --ignored --nocapture"]
+    fn bench_vhost_lookup() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let single = table_with(vec![http_route("web", "bench.example.com")]);
+        let wildcard = table_with(vec![http_route("wild", "*.example.com")]);
+        let group = VhostTable::default();
+        let a = dummy_client("bench-a");
+        let b = dummy_client("bench-b");
+        group
+            .register(grouped_route(&a, "web-a", "bench.example.com", "g", "k"))
+            .unwrap();
+        group
+            .register(grouped_route(&b, "web-b", "bench.example.com", "g", "k"))
+            .unwrap();
+
+        let n = 2_000_000u32;
+        let bench = |label: &str, host: &str, f: &dyn Fn(&str) -> bool| {
+            for _ in 0..10_000 {
+                black_box(f(host));
+            }
+            let t0 = Instant::now();
+            for _ in 0..n {
+                black_box(f(host));
+            }
+            let d = t0.elapsed();
+            println!(
+                "vhost lookup {label}: {:.1} ns/op",
+                d.as_nanos() as f64 / f64::from(n)
+            );
+        };
+
+        bench("single-candidate", "bench.example.com", &|h| {
+            single.lookup(h, "/api/x", None, VhostKind::Http).is_some()
+        });
+        bench("wildcard", "a.b.example.com", &|h| {
+            wildcard
+                .lookup(h, "/api/x", None, VhostKind::Http)
+                .is_some()
+        });
+        bench("group-rr (2 members)", "bench.example.com", &|h| {
+            group.lookup(h, "/api/x", None, VhostKind::Http).is_some()
+        });
     }
 }
