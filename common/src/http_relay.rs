@@ -16,10 +16,14 @@
 //! 这里要转发**任意**流量（含二进制、含 chunked），所以按框架读、原样搬，
 //! 不解释内容。
 //!
-//! # 两个刻意的取舍
+//! # 缓冲与流式
 //!
-//! * 报文体在内存里中转，上限 [`MAX_BODY`]（32 MiB）—— 超过直接拒绝，
-//!   而不是把内存打爆。真要传大文件请走 tcp 代理，那些是流式直通的。
+//! 转发路径使用 [`relay_request_body`] / [`relay_body`] / [`relay_chunked_stream`]
+//! **流式**搬运，不把整条报文攒在内存里，也没有 32 MiB 的报文体上限；每读完
+//! 一块就立刻写出并 flush，SSE 之类的低延迟响应不会被攒到结尾才发给访客。
+//! 只有需要把整条报文拿在手里的便利 API（[`HttpIo::read_n`] /
+//! [`HttpIo::read_chunked`]）仍然受 [`MAX_BODY`] 约束，用来兜住调用方的内存。
+//!
 //! * `HttpIo` 的 `stream` 是 `pub` 的：调用方需要直接往上写响应
 //!   （比如"找不到代理"时回一个 404），也需要拿它做 TLS 握手。
 
@@ -28,7 +32,10 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// 单条请求头 / 响应头允许的最大字节数。
 pub const MAX_HEAD: usize = 64 * 1024;
-/// 报文体在内存里中转的上限（超过则拒绝，避免大文件把内存打爆）。
+/// **整条缓存在内存里**的便利 API（`read_n` / `read_chunked`）的单体上限。
+///
+/// 注意：流式中继（`relay_*`）不经过这个上限 —— 它们按 64 KiB 一块搬运，
+/// 超过 32 MiB 的上传 / 下载照常转发。
 pub const MAX_BODY: usize = 32 * 1024 * 1024;
 
 /// 带缓冲的 HTTP 读写器（over 任意 AsyncRead/AsyncWrite）。
@@ -677,6 +684,9 @@ pub async fn relay_fixed<S: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         let take = up.available().min(want);
         let chunk = up.take(take);
         down.write_all(&chunk).await?;
+        // 每块都 flush：固定长度也可以是一个持续推送的响应（SSE 的另一种写法），
+        // 不能等整条搬完才让下游看见。
+        down.flush().await?;
         remaining -= chunk.len();
     }
     Ok(())
@@ -691,6 +701,7 @@ pub async fn relay_until_eof<S: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         if up.available() > 0 {
             let chunk = up.take(up.available());
             down.write_all(&chunk).await?;
+            down.flush().await?;
             continue;
         }
         if up.fill().await? == 0 {
@@ -756,31 +767,29 @@ pub async fn relay_request_body<S: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
 }
 
 /// 按 chunked 线格式流式搬运：不把整条报文缓冲在内存里，也不改变分块边界。
-async fn relay_chunked_stream<S: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+///
+/// **没有总量上限**（不像 [`HttpIo::read_chunked`] 那样攒满 32 MiB 就拒绝）：
+/// 每块最多 64 KiB 在 `scratch` 里过一遍，读完就写、写完就 flush。因此
+/// 33 MiB 以上的 chunked 上传 / 下载和 SSE 都能流过去，内存占用与报文总长无关。
+///
+/// flush 放在**每一块数据写完之后**（而不是只等终止块）：下游若用了
+/// `BufWriter` 之类的缓冲写入器，SSE 的首个事件也能立刻送达，不会卡在缓冲区里
+/// 直到整条响应结束。
+pub async fn relay_chunked_stream<S: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     up: &mut HttpIo<S>,
     down: &mut W,
 ) -> Result<()> {
-    let mut total = 0usize;
     let mut scratch: Vec<u8> = Vec::with_capacity(16 * 1024);
-    let mut add = |n: usize| -> Result<()> {
-        total = total.saturating_add(n);
-        if total > MAX_BODY {
-            bail!("chunked 报文超过 {MAX_BODY} 字节");
-        }
-        Ok(())
-    };
     loop {
         let line = up.read_line().await?;
         let size_str = line.split(';').next().unwrap_or("").trim().to_string();
         let size = usize::from_str_radix(&size_str, 16)
             .map_err(|_| anyhow!("chunk 长度非法：{size_str:?}"))?;
-        add(line.len() + 2)?;
         down.write_all(line.as_bytes()).await?;
         down.write_all(b"\r\n").await?;
         if size == 0 {
             loop {
                 let trailer = up.read_line().await?;
-                add(trailer.len() + 2)?;
                 down.write_all(trailer.as_bytes()).await?;
                 down.write_all(b"\r\n").await?;
                 if trailer.is_empty() {
@@ -789,18 +798,20 @@ async fn relay_chunked_stream<S: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
                 }
             }
         }
-        add(size.saturating_add(2))?;
         let mut remaining = size;
         while remaining > 0 {
             let take = remaining.min(64 * 1024);
             scratch.clear();
             up.read_n_into(take, &mut scratch).await?;
             down.write_all(&scratch).await?;
+            // 大 chunk 也按 64 KiB 逐块 flush（大块 SSE 不必等整块结束）。
+            down.flush().await?;
             remaining -= take;
         }
         scratch.clear();
         up.read_n_into(2, &mut scratch).await?;
         down.write_all(&scratch).await?;
+        down.flush().await?;
     }
 }
 
@@ -1389,6 +1400,80 @@ mod tests {
         let mut rest = [0u8; 7];
         up.stream.read_exact(&mut rest).await.unwrap();
         assert_eq!(&rest, b"garbage");
+    }
+
+    /// 流式 chunked 必须**每块 flush**：下游是 `BufWriter` 时，第一块不能
+    /// 被缓冲到整条响应结束才送到客户端（SSE 首字节延迟的根因）。
+    #[tokio::test]
+    async fn relay_chunked_stream_逐块_flush() {
+        use tokio::io::BufWriter;
+        use tokio::sync::oneshot;
+
+        let (mut src, rd) = duplex(64 * 1024);
+        let (mut out, wr) = duplex(64 * 1024);
+        let (release_tx, release_rx) = oneshot::channel::<()>();
+
+        let producer = tokio::spawn(async move {
+            src.write_all(b"4\r\nWiki\r\n").await.unwrap();
+            // 等测试从下游读到第一块之后，才发剩余部分 —— 如果 relay 把第一块
+            // 留在 BufWriter 里没 flush，下面的读取就会超时。
+            release_rx.await.unwrap();
+            src.write_all(b"5\r\npedia\r\n0\r\n\r\n").await.unwrap();
+        });
+        let relay = tokio::spawn(async move {
+            let mut up = HttpIo::new(rd);
+            let mut down = BufWriter::with_capacity(64 * 1024, wr);
+            relay_chunked_stream(&mut up, &mut down).await.unwrap();
+            down.flush().await.unwrap();
+        });
+
+        let mut got = Vec::new();
+        let mut buf = [0u8; 64];
+        while got.len() < b"4\r\nWiki\r\n".len() {
+            let n = tokio::time::timeout(Duration::from_secs(1), out.read(&mut buf))
+                .await
+                .expect("第一块必须在上游发完整个响应之前就被 flush 出来")
+                .unwrap();
+            assert!(n > 0, "下游提前 EOF");
+            got.extend_from_slice(&buf[..n]);
+        }
+        assert_eq!(got, b"4\r\nWiki\r\n".to_vec());
+
+        release_tx.send(()).unwrap();
+        let mut rest = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), out.read_to_end(&mut rest))
+            .await
+            .expect("剩余分块必须继续转发")
+            .unwrap();
+        assert_eq!(rest, b"5\r\npedia\r\n0\r\n\r\n".to_vec());
+        producer.await.unwrap();
+        relay.await.unwrap();
+    }
+
+    /// 流式 chunked **不受 `MAX_BODY`（32 MiB）限制**：33 MiB 的响应/请求
+    /// 不攒整条报文，按 64 KiB 一块搬完即可。
+    #[tokio::test]
+    async fn relay_chunked_stream_超过_32mib_也照常流式转发() {
+        let (mut src, rd) = duplex(64 * 1024);
+        let producer = tokio::spawn(async move {
+            let chunk = vec![b'x'; 1024 * 1024];
+            for _ in 0..33 {
+                src.write_all(b"100000\r\n").await.unwrap();
+                src.write_all(&chunk).await.unwrap();
+                src.write_all(b"\r\n").await.unwrap();
+            }
+            src.write_all(b"0\r\n\r\n").await.unwrap();
+        });
+        let mut up = HttpIo::new(rd);
+        let mut sink = tokio::io::sink();
+        let result = tokio::time::timeout(
+            Duration::from_secs(30),
+            relay_chunked_stream(&mut up, &mut sink),
+        )
+        .await
+        .expect("33 MiB chunked 流式转发不能挂住");
+        result.expect("流式 chunked 不应被 32 MiB 上限拒绝");
+        producer.await.unwrap();
     }
 
     /// **响应侧也要做 framing 校验**。

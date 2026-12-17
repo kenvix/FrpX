@@ -23,10 +23,10 @@ use nfrp_common::frp::{
 // HTTP 报文的读写原语住在 common 里 —— 客户端的 http2http / https2http 那组插件
 // 需要**一模一样**的能力（读头、按框架读体、原样转发），复制一份就得修两遍 bug。
 use nfrp_common::http_relay::{
-    connection_tokens, relay_fixed, relay_until_eof, wants_keep_alive, HeadParts, HttpIo,
-    HOP_BY_HOP,
+    body_length, connection_tokens, is_chunked, relay_body, relay_request_body, wants_keep_alive,
+    HeadParts, HttpIo, HOP_BY_HOP,
 };
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
 use tracing::{debug, warn};
 
 use crate::{pool::ConnSlot, registry::Registry};
@@ -36,7 +36,7 @@ use super::{
         canonical_host, record_bytes, wait_work_conn, wrap_work_stream, ConnGuard, WorkConnWait,
     },
     listen::VhostOpts,
-    router::{VhostKind, VhostTable},
+    router::{VhostKind, VhostRoute, VhostTable},
 };
 
 // ---------------------------------------------------------------------------
@@ -144,7 +144,11 @@ pub(super) async fn handle_http<S>(
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
-    let mut io = HttpIo::new(visitor);
+    // 访客连接从一开始就拆成读 / 写两半。请求体可以一边从读半流向工作连接，
+    // 响应一边从工作连接写回访客；否则「慢上传 + 早响应」这类全双工场景
+    // （SSE、413、后端不等请求体就响应）必然有一方在等另一方，直到超时。
+    let (visitor_read, mut visitor_out) = tokio::io::split(visitor);
+    let mut io = HttpIo::new(visitor_read);
 
     loop {
         let Some(lines) = tokio::time::timeout(std::time::Duration::from_secs(60), io.read_head())
@@ -170,11 +174,11 @@ where
             .get("expect")
             .is_some_and(|v| v.eq_ignore_ascii_case("100-continue"))
         {
-            io.stream
+            visitor_out
                 .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
                 .await
                 .context("回 100-continue 失败")?;
-            io.stream.flush().await?;
+            visitor_out.flush().await?;
             req.remove("expect");
         }
 
@@ -225,7 +229,7 @@ where
         // 不拒掉等于把 `locations` 当访问控制用的人一直在被绕过。
         if has_dot_segment(&path) {
             warn!(%peer, path = %path, "请求路径含 dot-segment，已拒绝");
-            io.stream
+            visitor_out
                 .write_all(&simple_response("400 Bad Request", "非法路径\n"))
                 .await?;
             return Ok(());
@@ -237,14 +241,14 @@ where
         else {
             debug!(%peer, host = %nfrp_common::util::LogSafe(&host_header), path = %path, "没有匹配的 http 代理");
             if is_connect {
-                io.stream
+                visitor_out
                     .write_all(&simple_response(
                         "405 Method Not Allowed",
                         "不支持 CONNECT\n",
                     ))
                     .await?;
             } else {
-                io.stream.write_all(&not_found_response(&opts)).await?;
+                visitor_out.write_all(&not_found_response(&opts)).await?;
             }
             return Ok(());
         };
@@ -266,7 +270,7 @@ where
                 .unwrap_or_default();
             let ok = constant_time_eq(&given, &expect);
             if !ok {
-                io.stream
+                visitor_out
                     .write_all(
                         "HTTP/1.1 401 Unauthorized\r\n\
                          WWW-Authenticate: Basic realm=\"frp\"\r\n\
@@ -296,7 +300,7 @@ where
                 proxy = %route.proxy_name,
                 "转发连接数已达上限，拒绝 vhost HTTP 请求"
             );
-            io.stream
+            visitor_out
                 .write_all(&simple_response(
                     "503 Service Unavailable",
                     "服务器繁忙：连接数已达上限\n",
@@ -331,7 +335,7 @@ where
                     te = ?req.get("transfer-encoding"),
                     "CONNECT 带请求体框架，按歧义直接拒绝"
                 );
-                io.stream
+                visitor_out
                     .write_all(&simple_response(
                         "400 Bad Request",
                         "CONNECT 请求不能带请求体\n",
@@ -365,7 +369,7 @@ where
         let has_cl = cl_count > 0;
         if has_te && has_cl {
             debug!(%peer, "同时带 Transfer-Encoding 与 Content-Length，按走私风险直接拒绝");
-            io.stream
+            visitor_out
                 .write_all(&simple_response(
                     "400 Bad Request",
                     "Transfer-Encoding 与 Content-Length 不能同时出现\n",
@@ -381,7 +385,7 @@ where
         // 且合法客户端不会重复发这个头。
         if cl_count > 1 {
             debug!(%peer, cl_count, "重复的 Content-Length，按走私风险直接拒绝");
-            io.stream
+            visitor_out
                 .write_all(&simple_response(
                     "400 Bad Request",
                     "重复的 Content-Length 头\n",
@@ -406,7 +410,7 @@ where
         if nfrp_common::http_relay::transfer_encoding_is_unsupported(&req) {
             debug!(%peer, te = ?req.get("transfer-encoding"),
                    "不支持的 Transfer-Encoding 形态，按走私风险直接拒绝");
-            io.stream
+            visitor_out
                 .write_all(&simple_response(
                     "400 Bad Request",
                     "Transfer-Encoding 只支持唯一的 chunked\n",
@@ -415,45 +419,25 @@ where
             return Ok(());
         }
 
-        let body = if is_connect {
-            // CONNECT 没有 HTTP 请求体；头后的字节是隧道预读数据，留给下面
-            // `take_buffered()` 显式补到上游。
-            Vec::new()
-        } else if let Some(te) = req.get("transfer-encoding") {
-            // 复用公共判定（与转发侧同一个口径），不要再写一遍 contains
-            if nfrp_common::http_relay::is_chunked(&req) {
-                io.read_chunked().await?
-            } else {
-                // 走到这里说明通过了上面的检查，理论上不可能；
-                // 但留一条明确的日志，别静默把 body 丢掉。
-                debug!(%peer, te = %te, "既不是 chunked 又通过了校验，按无体处理");
-                Vec::new()
+        // 严格解析。原先是 `cl.trim().parse().unwrap_or(0)`
+        //   —— **垃圾值静默变 0**（`Content-Length: abc` 被当成"没有请求体"，
+        //   而同一个头又原样转发给上游）。现在非法值一律 400。
+        //
+        // 请求体本身不再在这里整块读进内存：帧校验通过后，请求头先发给上游，
+        // 再由 `forward_http_request` 一边从访客读体、一边转发给工作连接，
+        // 并与上游响应的读取并发进行。
+        if has_cl {
+            if let Err(e) = req.content_length_strict() {
+                debug!(%peer, "Content-Length 非法：{e:#}");
+                visitor_out
+                    .write_all(&simple_response(
+                        "400 Bad Request",
+                        "非法的 Content-Length\n",
+                    ))
+                    .await?;
+                return Ok(());
             }
-        } else if has_cl {
-            // 严格解析。原先是 `cl.trim().parse().unwrap_or(0)`
-            //   —— **垃圾值静默变 0**（`Content-Length: abc` 被当成"没有请求体"，
-            //   而同一个头又原样转发给上游）。现在非法值一律 400。
-            let n = match req.content_length_strict() {
-                Ok(n) => n as usize,
-                Err(e) => {
-                    debug!(%peer, "Content-Length 非法：{e:#}");
-                    io.stream
-                        .write_all(&simple_response(
-                            "400 Bad Request",
-                            "非法的 Content-Length\n",
-                        ))
-                        .await?;
-                    return Ok(());
-                }
-            };
-            if n > 0 {
-                io.read_n(n).await?
-            } else {
-                Vec::new()
-            }
-        } else {
-            Vec::new()
-        };
+        }
 
         // ---- 改写请求头 ----
         //
@@ -507,283 +491,392 @@ where
         }
 
         // ---- 取工作连接并转发 ----
+        //
+        // 等待工作连接放在**读请求体之前**：先拿到工作连接、把请求头发给上游，
+        // 再流式转发请求体。原先要等整个请求体读进内存才去要工作连接，慢上传
+        // 会把建连和响应首字节全拖到上传结束之后，33 MiB 以上的请求体还会
+        // 撞上 `read_n` / `read_chunked` 的 32 MiB 缓冲上限。
+        //
         // 等待时长由服务端 `userConnTimeout`（默认 10 秒）决定；
         // 同时受 `max_pending_per_client`（待配对队列上限）约束。
-        let work = match wait_work_conn(&route.client).await {
-            WorkConnWait::Ready(w) => *w,
-            WorkConnWait::PendingFull => {
-                registry.metrics().conns_rejected.inc();
-                io.stream
-                    .write_all(&simple_response(
-                        "503 Service Unavailable",
-                        "服务器繁忙：待配对队列已满\n",
-                    ))
-                    .await?;
-                return Ok(());
-            }
-            WorkConnWait::Unavailable => {
-                io.stream
-                    .write_all(&simple_response("502 Bad Gateway", "等待工作连接超时\n"))
-                    .await?;
-                return Ok(());
-            }
-        };
-        let mut work_conn: FrpConn = work.conn;
-        // dst_addr 留给 PROXY protocol 用，普通转发不能下发（见 HTTPS 分支的说明）
-        work_conn
-            .send_msg(&FrpMessage::StartWorkConn(StartWorkConn {
-                proxy_name: route.proxy_name.clone(),
-                src_addr: peer.ip().to_string(),
-                src_port: peer.port(),
-                ..Default::default()
-            }))
-            .await
-            .context("发送 StartWorkConn 失败")?;
-
-        registry.metrics().http_requests.inc();
-        let _guard = ConnGuard::new(&registry);
-
         if is_connect {
-            // CONNECT 不是"转发一条 HTTP 请求再读回响应"，而是把两端直接对接。
-            // 官方 `connectHandler` 用 Hijack 后的 `buffered.Reader` 和远端做
-            // `libio.Join`；这里对应的是 `HttpIo` 的预读缓冲 + `PrefixedStream`
-            // （工作连接握手时可能已经预读到上游的早期字节）。
-            //
-            // 关键：`read_head()` 只消费到 `\r\n\r\n`，客户端如果没等 200 就发了
-            // 隧道数据，那些字节正躺在 `io` 的缓冲里。不 `take_buffered()` 就会
-            // 永久丢失 —— 这正是官方 v0.71.1 修的 early-data loss。
-            let (stream, leftover) = work_conn.into_stream();
-            let mut upstream = wrap_work_stream(
-                stream,
-                leftover,
-                route.client.proxy_flags(&route.proxy_name),
-                registry.security().auth_cfg.token.as_str(),
-                route.client.proxy_bandwidth_limiter(&route.proxy_name),
-            );
-            upstream.write_all(&req.to_bytes()).await?;
-            let prefetched = io.take_buffered();
-            if !prefetched.is_empty() {
-                debug!(%peer, bytes = prefetched.len(), "CONNECT 有预读数据，补发给上游");
-                upstream.write_all(&prefetched).await?;
-            }
-            upstream.flush().await?;
-
-            let mut visitor = io.stream;
-            let r = nfrp_common::util::relay_between(&mut visitor, &mut upstream).await;
-            record_bytes(&registry, &r);
-            if let Err(e) = r {
-                debug!(%peer, "HTTP CONNECT 隧道中断：{e}");
-            }
+            return forward_connect(io, visitor_out, &req, &route, peer, &registry).await;
+        }
+        let forward_meta = HttpForwardMeta {
+            peer,
+            visitor_keep_alive,
+            is_head: method == "HEAD",
+            http_timeout: opts.http_timeout,
+            registry: &registry,
+        };
+        let keep_alive =
+            forward_http_request(&mut io, &mut visitor_out, &req, &route, &forward_meta).await?;
+        if !keep_alive {
             return Ok(());
         }
+        // 上游工作连接用完即弃（frp 每个请求都要新工作连接）
+    }
+}
 
-        let (stream, leftover) = work_conn.into_stream();
-        let mut upstream = wrap_work_stream(
-            stream,
-            leftover,
-            route.client.proxy_flags(&route.proxy_name),
-            registry.security().auth_cfg.token.as_str(),
-            route.client.proxy_bandwidth_limiter(&route.proxy_name),
-        );
-        upstream.write_all(&req.to_bytes()).await?;
-        if !body.is_empty() {
-            upstream.write_all(&body).await?;
-        }
-        upstream.flush().await?;
-
-        // 把 `leftover` 喂回预读缓冲，**不要丢掉**。
-        //
-        // `leftover` 是工作连接上已经读进缓冲区、但还没被消费的字节。
-        // 原先是 `let _ = leftover;` 直接扔了 —— 若内网服务在握手后立刻
-        // 吐了响应（或预读时顺带读到了响应开头），这部分字节就永久丢失，
-        // 表现为**响应体被截断**。
-        //
-        // `leftover` 已经由 `wrap_work_stream` 挂成流的**读前缀**，
-        // 这里传空缓冲即可 —— 再传一次会重复消费。
-        let mut up = HttpIo::with_prefill(upstream, Vec::new());
-
-        // ---- 读响应头 ----
-        //
-        // `vhostHTTPTimeout` 卡的就是这一步：内网服务**连上了却不回响应头**
-        // （进程卡死、在处理里死循环）时，不能把用户连接和这条工作连接
-        // 无限期挂住。超时回 502，与 Go `httputil.ReverseProxy` 默认错误处理器
-        // 对 `ResponseHeaderTimeout` 的处理一致（也是 502，不是 504）。
-        let head = match opts.http_timeout {
-            Some(t) => match tokio::time::timeout(t, up.read_head()).await {
-                Ok(r) => r?,
-                Err(_) => {
-                    debug!(%peer, "等待内网服务响应头超时（{} 秒）", t.as_secs());
-                    io.stream
-                        .write_all(&simple_response("502 Bad Gateway", "内网服务响应超时\n"))
-                        .await?;
-                    return Ok(());
-                }
-            },
-            None => up.read_head().await?,
-        };
-        let Some(resp_lines) = head else {
-            io.stream
-                .write_all(&simple_response("502 Bad Gateway", "内网服务没有响应\n"))
-                .await?;
-            return Ok(());
-        };
-        let mut resp = HeadParts::parse(&resp_lines)?;
-
-        // **响应侧的 framing 校验**。
-        //
-        // 请求侧早有 `validate_request_framing`（TE+CL / 重复 CL / 不支持的 TE
-        // 三项全 400），而响应侧**一项都没有** —— 内网服务回什么就转发什么。
-        //
-        // 这与 D7-1 是同一条链路上的两个洞：
-        // * D7-1 = 响应侧的**判定口径**与请求侧不一致（`contains` vs RFC）；
-        // * D7-2 = 响应侧**根本没有校验**。
-        //
-        // 两者都会导致下游连接去同步（不同实现取不同的响应边界）⇒ 走私/投毒。
-        // 修法一致：**失败关闭**，回 502 而不是猜。
-        //
-        // 注意顺序：必须在**剥逐跳头之前**校验 —— 因为 `Connection` 里点名的
-        // 头会被剥掉，而 framing 判定要看到原始报头。
-        if let Err(why) = nfrp_common::http_relay::validate_response_framing(&resp) {
-            warn!(%peer, proxy = %route.proxy_name, "响应 framing 不合法，拒绝转发：{why}");
-            io.stream
+/// CONNECT 隧道转发。
+///
+/// CONNECT 不是"转发一条 HTTP 请求再读回响应"，而是把两端直接对接。
+/// 官方 `connectHandler` 用 Hijack 后的 `buffered.Reader` 和远端做 `libio.Join`；
+/// 这里对应的是 `HttpIo` 的预读缓冲 + `PrefixedStream`
+/// （工作连接握手时可能已经预读到上游的早期字节）。
+///
+/// 关键：`read_head()` 只消费到 `\r\n\r\n`，客户端如果没等 200 就发了隧道数据，
+/// 那些字节正躺在 `io` 的缓冲里。不 `take_buffered()` 就会永久丢失 ——
+/// 这正是官方 v0.71.1 修的 early-data loss。
+async fn forward_connect<S>(
+    mut io: HttpIo<ReadHalf<S>>,
+    mut visitor_out: WriteHalf<S>,
+    req: &HeadParts,
+    route: &VhostRoute,
+    peer: SocketAddr,
+    registry: &Arc<Registry>,
+) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let work = match wait_work_conn(&route.client).await {
+        WorkConnWait::Ready(w) => *w,
+        WorkConnWait::PendingFull => {
+            registry.metrics().conns_rejected.inc();
+            visitor_out
                 .write_all(&simple_response(
-                    "502 Bad Gateway",
-                    "内网服务返回的响应报头不合法（framing 走私风险）\n",
+                    "503 Service Unavailable",
+                    "服务器繁忙：待配对队列已满\n",
                 ))
                 .await?;
             return Ok(());
         }
-
-        // **响应侧也要剥逐跳头**。
-        //
-        // 原先只有请求侧剥了（见上面那段加入 `HOP_BY_HOP` 的注释），
-        // 响应侧原样转发 ⇒ 内网服务回的 `Connection: keep-alive, X-Secret`
-        // 会让**客户端**把 `X-Secret` 也当逐跳头处理；`Upgrade` / `Proxy-*`
-        // 同理。逐跳头的语义就是"只对当前这一段连接有意义"，
-        // 跨过代理转发本身就是错的 —— 两个方向都得剥。
-        //
-        // 顺序：**先剥再设置**我们自己的 `Connection`，否则会把刚写的那条也剥掉。
-        {
-            let mut hop: Vec<String> = HOP_BY_HOP.iter().map(|s| (*s).to_string()).collect();
-            hop.extend(connection_tokens(&resp));
-            for k in hop {
-                resp.remove(&k);
-            }
-        }
-
-        if let Some(start) = resp.start_line.split_whitespace().nth(1) {
-            let code: u32 = start.parse().unwrap_or(200);
-            let no_body =
-                (100..200).contains(&code) || code == 204 || code == 304 || method == "HEAD";
-
-            // **响应侧必须用与请求侧同一套
-            //    RFC 口径判 `Transfer-Encoding`。**
-            //
-            // # 原先为什么错了
-            //
-            // 这里（以及下面转发响应体那处）用的是
-            // `te.to_ascii_lowercase().contains("chunked")` —— 而**同一个文件**的
-            // 请求侧（`:1061`/`:1075`）早就改成了 RFC 口径的
-            // [`http_relay::is_chunked`] / [`http_relay::transfer_encoding_is_unsupported`]，
-            // `client/src/plugin_bridge.rs` 也用 `is_chunked`。
-            // `http_relay.rs:500-522` 的注释里**明确写着** `contains("chunked")`
-            // 正是此前修掉的走私写法。
-            //
-            // ⇒ 请求侧修了、响应侧没修。**这是"防线没铺满"的教科书案例**，
-            //   也是本项目连续多轮出现的同一个模式。
-            //
-            // # 后果（实测，`tmp/audit7/d_independent/repro_d71_smuggle.py`）
-            //
-            // 后端对 `/alice` 回 `Transfer-Encoding: chunked, identity`：
-            // * NFrp（`contains`）认为"是 chunked" ⇒ 按 chunked 方式转发；
-            // * RFC 7230 §3.3.3 的严格下游看**最后一个 token**（是 `identity`）
-            //   ⇒ 认为**不是** chunked ⇒ 读到连接关闭为止。
-            //
-            // 口径分歧 = 走私。实测下游只解析出 **1 条**响应，body 里混进了
-            // 下一个访客的响应：
-            //
-            // ```text
-            // HTTP/1.1 200 OK / TE: chunked, identity / connection: keep-alive
-            // d\r\nALICE-SECRET!\r\n0\r\n\r\n
-            // HTTP/1.1 200 OK / Content-Length: 11 / connection: keep-alive
-            // BOB-PRIVATE
-            // ```
-            // ⇒ RFC 下游的 body = `...ALICE-SECRET!\r\n0\r\n\r\nHTTP/1.1 200 OK...BOB-PRIVATE`
-            // ⇒ **Bob 的响应被当成 Alice 的响应体**（跨访客响应走私）。
-            //
-            // 对照（都通过，排除探针问题）：`Content-Length` 正常分离；
-            // 合法 `chunked`（唯一 token）正确分离、**未误伤**。
-            //
-            // # 修法
-            //
-            // 与请求侧**共用同一个判定函数**，而不是在这里再手写一遍 ——
-            // 手写就会再次漂移。`is_chunked` 的口径是"最后一个 token 是 chunked
-            // 且前面只有 identity"，`identity, chunked` 这种 RFC 合法形态仍被接受
-            let resp_te_chunked = nfrp_common::http_relay::is_chunked(&resp);
-            let framed = if no_body {
-                true
-            } else if resp.get("transfer-encoding").is_some() {
-                // 不支持的 TE 形态（如 `chunked, gzip`）⇒ 无法安全定界
-                // ⇒ 当作"未分帧"，让调用方走 `Connection: close` 读完即断，
-                //    而不是按自己以为的方式去读（那正是走私的成因）。
-                resp_te_chunked
-            } else {
-                resp.get("content-length").is_some()
-            };
-
-            let keep_alive = visitor_keep_alive && framed;
-            resp.set(
-                "connection",
-                if keep_alive { "keep-alive" } else { "close" },
-            );
-            for (k, v) in &route.resp_headers {
-                if !v.is_empty() {
-                    resp.set(k, v);
-                }
-            }
-            io.stream.write_all(&resp.to_bytes()).await?;
-
-            // ---- 转发响应体 ----
-            //
-            // 与上面 `framed` 用**同一个**
-            //    判定（`resp_te_chunked`），而不是再写一次 `contains("chunked")`。
-            //
-            // 两处必须完全一致，否则"判 keep-alive 用一个口径、读 body 用另一个口径"
-            // 又是一次口径分歧 —— 这正是走私的通用成因。
-            if !no_body {
-                if resp.get("transfer-encoding").is_some() {
-                    if resp_te_chunked {
-                        let raw = up.read_chunked().await?;
-                        io.stream.write_all(&raw).await?;
-                    } else if let Some(cl) = resp.get("content-length") {
-                        let n: usize = cl.trim().parse().unwrap_or(0);
-                        relay_fixed(&mut up, &mut io.stream, n).await?;
-                    } else {
-                        // 不支持的 TE 且没有 CL ⇒ 只能读到 EOF；连接必须关
-                        relay_until_eof(&mut up, &mut io.stream).await?;
-                        io.stream.flush().await?;
-                        return Ok(());
-                    }
-                } else if let Some(cl) = resp.get("content-length") {
-                    let n: usize = cl.trim().parse().unwrap_or(0);
-                    relay_fixed(&mut up, &mut io.stream, n).await?;
-                } else {
-                    // 既没有 Content-Length 也不是 chunked：读到 EOF 为止，访客连接必须关
-                    relay_until_eof(&mut up, &mut io.stream).await?;
-                    io.stream.flush().await?;
-                    return Ok(());
-                }
-            }
-            io.stream.flush().await?;
-            if !keep_alive {
-                return Ok(());
-            }
-            // 上游工作连接用完即弃（frp 每个请求都要新工作连接）
-        } else {
+        WorkConnWait::Unavailable => {
+            visitor_out
+                .write_all(&simple_response("502 Bad Gateway", "等待工作连接超时\n"))
+                .await?;
             return Ok(());
         }
+    };
+    let mut work_conn: FrpConn = work.conn;
+    // dst_addr 留给 PROXY protocol 用，普通转发不能下发（见 HTTPS 分支的说明）
+    work_conn
+        .send_msg(&FrpMessage::StartWorkConn(StartWorkConn {
+            proxy_name: route.proxy_name.clone(),
+            src_addr: peer.ip().to_string(),
+            src_port: peer.port(),
+            ..Default::default()
+        }))
+        .await
+        .context("发送 StartWorkConn 失败")?;
+
+    registry.metrics().http_requests.inc();
+    let _guard = ConnGuard::new(registry);
+
+    let (stream, leftover) = work_conn.into_stream();
+    let mut upstream = wrap_work_stream(
+        stream,
+        leftover,
+        route.client.proxy_flags(&route.proxy_name),
+        registry.security().auth_cfg.token.as_str(),
+        route.client.proxy_bandwidth_limiter(&route.proxy_name),
+    );
+    upstream.write_all(&req.to_bytes()).await?;
+    let prefetched = io.take_buffered();
+    if !prefetched.is_empty() {
+        debug!(%peer, bytes = prefetched.len(), "CONNECT 有预读数据，补发给上游");
+        upstream.write_all(&prefetched).await?;
     }
+    upstream.flush().await?;
+
+    // 隧道是裸字节，读 / 写两半需要重新合回一条流。
+    let mut visitor = io.stream.unsplit(visitor_out);
+    let r = nfrp_common::util::relay_between(&mut visitor, &mut upstream).await;
+    record_bytes(registry, &r);
+    if let Err(e) = r {
+        debug!(%peer, "HTTP CONNECT 隧道中断：{e}");
+    }
+    Ok(())
 }
+
+/// 转发一条普通 HTTP 请求，返回 `Ok(keep_alive)` 表示访客连接能否复用。
+///
+/// # 为什么请求体与响应头必须并发
+///
+/// 旧实现先把请求体整块读完，再发请求、再读响应。两个后果：
+///
+/// 1. 慢上传 / 大上传时，上游连请求头都收不到，SSE 之类的响应首字节迟迟
+///    出不来；超过 32 MiB 的请求体还会被 `read_n` / `read_chunked` 拒绝。
+/// 2. 后端可能在请求体传完之前就回响应（413、重定向、SSE，或者后端不读
+///    请求体直接应答）。若先等请求体传完，而后端又等着响应被访客消费后才
+///    继续读请求体，双方就互相等待直到超时。
+///
+/// 这里把上游拆成读 / 写两半：请求体 `relay_request_body` 写到写半，响应头从
+/// 读半读，两个 future 并发推进；响应体再用 `relay_body`（chunked 走
+/// `relay_chunked_stream`）**边读边写边 flush**，不攒整条响应。
+///
+/// 响应头先于请求体到达时，响应改发 `Connection: close`：此时请求体可能还没
+/// 消费完，不能安全复用访客连接；但**响应体转发期间仍会继续推进请求体**，
+/// 这样"后端先回响应头、读完请求体后才发响应体"也不会死锁。
+#[derive(Clone, Copy)]
+struct HttpForwardMeta<'a> {
+    peer: SocketAddr,
+    visitor_keep_alive: bool,
+    is_head: bool,
+    http_timeout: Option<std::time::Duration>,
+    registry: &'a Arc<Registry>,
+}
+
+async fn forward_http_request<S>(
+    io: &mut HttpIo<ReadHalf<S>>,
+    visitor_out: &mut WriteHalf<S>,
+    req: &HeadParts,
+    route: &VhostRoute,
+    meta: &HttpForwardMeta<'_>,
+) -> Result<bool>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let HttpForwardMeta {
+        peer,
+        visitor_keep_alive,
+        is_head,
+        http_timeout,
+        registry,
+    } = *meta;
+    let work = match wait_work_conn(&route.client).await {
+        WorkConnWait::Ready(w) => *w,
+        WorkConnWait::PendingFull => {
+            registry.metrics().conns_rejected.inc();
+            visitor_out
+                .write_all(&simple_response(
+                    "503 Service Unavailable",
+                    "服务器繁忙：待配对队列已满\n",
+                ))
+                .await?;
+            return Ok(false);
+        }
+        WorkConnWait::Unavailable => {
+            visitor_out
+                .write_all(&simple_response("502 Bad Gateway", "等待工作连接超时\n"))
+                .await?;
+            return Ok(false);
+        }
+    };
+    let mut work_conn: FrpConn = work.conn;
+    // dst_addr 留给 PROXY protocol 用，普通转发不能下发（见 HTTPS 分支的说明）
+    work_conn
+        .send_msg(&FrpMessage::StartWorkConn(StartWorkConn {
+            proxy_name: route.proxy_name.clone(),
+            src_addr: peer.ip().to_string(),
+            src_port: peer.port(),
+            ..Default::default()
+        }))
+        .await
+        .context("发送 StartWorkConn 失败")?;
+
+    registry.metrics().http_requests.inc();
+    let _guard = ConnGuard::new(registry);
+
+    let (stream, leftover) = work_conn.into_stream();
+    // `leftover` 已经由 `wrap_work_stream` 挂成流的**读前缀**，不要丢掉；
+    // 也不能再额外 `with_prefill` 一次，否则会重复消费。
+    let upstream = wrap_work_stream(
+        stream,
+        leftover,
+        route.client.proxy_flags(&route.proxy_name),
+        registry.security().auth_cfg.token.as_str(),
+        route.client.proxy_bandwidth_limiter(&route.proxy_name),
+    );
+    // 上游拆成读半（响应）与写半（请求体 / 请求头），两边可以同时推进。
+    let (up_read, mut up_write) = tokio::io::split(upstream);
+    let mut up = HttpIo::new(up_read);
+
+    up_write.write_all(&req.to_bytes()).await?;
+    up_write.flush().await?;
+
+    // ---- 请求体与响应头并发推进 ----
+    //
+    // 请求体仍按原始编码原样转发（`relay_request_body` 内部分 chunked / 定长），
+    // 不把整条上传攒在内存里。
+    let req_has_body = is_chunked(req) || body_length(req).unwrap_or(0) > 0;
+    let req_body = relay_request_body(io, &mut up_write, req);
+    tokio::pin!(req_body);
+
+    let mut early_response = false;
+    let mut head_ready = false;
+    let mut resp_lines: Option<Vec<String>> = None;
+    let mut req_body_error: Option<anyhow::Error> = None;
+
+    if req_has_body {
+        tokio::select! {
+            biased;
+            r = &mut req_body => {
+                if let Err(e) = r {
+                    req_body_error = Some(e);
+                }
+            }
+            h = up.read_head() => {
+                // 请求体还在传，响应头就已经到了：提前响应的全双工场景。
+                early_response = true;
+                head_ready = true;
+                resp_lines = h?;
+            }
+        }
+    }
+    if let Some(e) = req_body_error {
+        // 与旧实现一致：请求体本身损坏 / 提前断开时没有正常响应可回。
+        return Err(e);
+    }
+
+    // 请求体传完后（或本来就没有请求体）才启动 `vhostHTTPTimeout` 计时：
+    // 慢上传期间后端在等请求体是正常的，不能被响应头超时误杀。
+    // `vhostHTTPTimeout` 卡的是"连上了却不回响应头"（进程卡死、死循环），
+    // 超时回 502，与 Go `httputil.ReverseProxy` 对 `ResponseHeaderTimeout`
+    // 的处理一致（也是 502，不是 504）。
+    if !head_ready {
+        let head = match http_timeout {
+            Some(t) => match tokio::time::timeout(t, up.read_head()).await {
+                Ok(r) => r?,
+                Err(_) => {
+                    debug!(%peer, "等待内网服务响应头超时（{} 秒）", t.as_secs());
+                    visitor_out
+                        .write_all(&simple_response("502 Bad Gateway", "内网服务响应超时\n"))
+                        .await?;
+                    return Ok(false);
+                }
+            },
+            None => up.read_head().await?,
+        };
+        resp_lines = head;
+    }
+    let Some(resp_lines) = resp_lines else {
+        visitor_out
+            .write_all(&simple_response("502 Bad Gateway", "内网服务没有响应\n"))
+            .await?;
+        return Ok(false);
+    };
+    let mut resp = HeadParts::parse(&resp_lines)?;
+
+    // **响应侧的 framing 校验**。
+    //
+    // 请求侧早有 `validate_request_framing`（TE+CL / 重复 CL / 不支持的 TE
+    // 三项全 400），而响应侧**一项都没有** —— 内网服务回什么就转发什么。
+    //
+    // 这与 D7-1 是同一条链路上的两个洞：
+    // * D7-1 = 响应侧的**判定口径**与请求侧不一致（`contains` vs RFC）；
+    // * D7-2 = 响应侧**根本没有校验**。
+    //
+    // 两者都会导致下游连接去同步（不同实现取不同的响应边界）⇒ 走私/投毒。
+    // 修法一致：**失败关闭**，回 502 而不是猜。
+    //
+    // 注意顺序：必须在**剥逐跳头之前**校验 —— 因为 `Connection` 里点名的
+    // 头会被剥掉，而 framing 判定要看到原始报头。
+    if let Err(why) = nfrp_common::http_relay::validate_response_framing(&resp) {
+        warn!(%peer, proxy = %route.proxy_name, "响应 framing 不合法，拒绝转发：{why}");
+        visitor_out
+            .write_all(&simple_response(
+                "502 Bad Gateway",
+                "内网服务返回的响应报头不合法（framing 走私风险）\n",
+            ))
+            .await?;
+        return Ok(false);
+    }
+
+    // **响应侧也要剥逐跳头**。
+    //
+    // 原先只有请求侧剥了（见上面那段加入 `HOP_BY_HOP` 的注释），
+    // 响应侧原样转发 ⇒ 内网服务回的 `Connection: keep-alive, X-Secret`
+    // 会让**客户端**把 `X-Secret` 也当逐跳头处理；`Upgrade` / `Proxy-*`
+    // 同理。逐跳头的语义就是"只对当前这一段连接有意义"，
+    // 跨过代理转发本身就是错的 —— 两个方向都得剥。
+    //
+    // 顺序：**先剥再设置**我们自己的 `Connection`，否则会把刚写的那条也剥掉。
+    {
+        let mut hop: Vec<String> = HOP_BY_HOP.iter().map(|s| (*s).to_string()).collect();
+        hop.extend(connection_tokens(&resp));
+        for k in hop {
+            resp.remove(&k);
+        }
+    }
+
+    let Some(start) = resp.start_line.split_whitespace().nth(1) else {
+        return Ok(false);
+    };
+    let code: u32 = start.parse().unwrap_or(200);
+    let no_body = (100..200).contains(&code) || code == 204 || code == 304 || is_head;
+
+    // **响应侧必须用与请求侧同一套 RFC 口径判 `Transfer-Encoding`。**
+    //
+    // 这里（以及下面转发响应体那处）用的是
+    // `te.to_ascii_lowercase().contains("chunked")` —— 而**同一个文件**的
+    // 请求侧早就改成了 RFC 口径的
+    // [`http_relay::is_chunked`] / [`http_relay::transfer_encoding_is_unsupported`]。
+    // `contains("chunked")` 正是此前修掉的走私写法：响应侧修了、请求侧没修
+    // 是"防线没铺满"的教科书案例，也是本项目连续多轮出现的同一个模式。
+    let resp_te_chunked = is_chunked(&resp);
+    let framed = if no_body {
+        true
+    } else if resp.get("transfer-encoding").is_some() {
+        // 不支持的 TE 形态（如 `chunked, gzip`）⇒ 无法安全定界
+        // ⇒ 当作"未分帧"，让调用方走 `Connection: close` 读完即断，
+        //    而不是按自己以为的方式去读（那正是走私的成因）。
+        resp_te_chunked
+    } else {
+        resp.get("content-length").is_some()
+    };
+
+    // 响应头先于请求体到达时，请求体可能还没读完，不能复用访客连接，
+    // 必须发 `Connection: close`（并在响应结束后关闭连接）。
+    let keep_alive = visitor_keep_alive && framed && !early_response;
+    resp.set(
+        "connection",
+        if keep_alive { "keep-alive" } else { "close" },
+    );
+    for (k, v) in &route.resp_headers {
+        if !v.is_empty() {
+            resp.set(k, v);
+        }
+    }
+    visitor_out.write_all(&resp.to_bytes()).await?;
+    // 响应头立刻 flush：SSE 常常在第一个事件之前先等很久，不能等响应体
+    // 写完才把响应头送出去。
+    visitor_out.flush().await?;
+
+    // ---- 流式转发响应体 ----
+    //
+    // 不再 `up.read_chunked()` 整条读进内存再写（旧实现有 32 MiB 上限，SSE
+    // 也要等全部结束才发）。`relay_body` 按框架选择 chunked / 定长 / EOF 流式
+    // 搬运，chunked 走 `relay_chunked_stream`，每块写完立刻 flush。
+    //
+    // 与上面 `framed` 用**同一个**判定（`resp_te_chunked`），避免"判 keep-alive
+    // 用一个口径、读 body 用另一个口径"。
+    let mut resp_body = Box::pin(async {
+        if !no_body {
+            relay_body(&mut up, visitor_out, &resp).await?;
+        }
+        visitor_out.flush().await?;
+        Ok::<(), anyhow::Error>(())
+    });
+    let mut req_body_finished = !early_response;
+    let body_result = loop {
+        tokio::select! {
+            biased;
+            r = &mut req_body, if !req_body_finished => {
+                req_body_finished = true;
+                if let Err(e) = r {
+                    // 响应已经提前到达（410/413/SSE 等），请求体可能因访客
+                    // 提前停下 / 后端不再读而中断；不能因此丢掉已到的响应。
+                    debug!(%peer, "响应提前到达后请求体转发中断：{e:#}");
+                }
+            }
+            r = &mut resp_body => break r,
+        }
+    };
+    body_result?;
+    Ok(keep_alive)
+}
+
 #[cfg(test)]
 mod tests {
     //! HTTP 报文处理、302/400/404/407 应答、走私防护与超时的单元测试。
@@ -2026,5 +2119,450 @@ mod tests {
             "等待超时应保持原有 502，实际：{text}"
         );
         let _ = tokio::time::timeout(Duration::from_secs(2), first_task).await;
+    }
+
+    // -----------------------------------------------------------------------
+    // Round 11：请求体 / 响应体流式转发
+    // -----------------------------------------------------------------------
+
+    /// 起一条 HTTP vhost 和一个已经提交好工作连接的客户端，访客端由测试驱动。
+    async fn spawn_vhost_http_stream(
+        client: Arc<ClientState>,
+        registry: Arc<Registry>,
+        timeout: Option<Duration>,
+    ) -> (DuplexStream, tokio::task::JoinHandle<anyhow::Result<()>>) {
+        let table = Arc::new(table_with(vec![route_of(
+            &client,
+            "web",
+            "a.example.com",
+            &["/"],
+        )]));
+        let (visitor, srv) = duplex(64 * 1024);
+        let opts = VhostOpts::new(VhostKind::Http, false).with_timeout(timeout);
+        let task = tokio::spawn(async move {
+            handle_http(
+                srv,
+                SocketAddr::from(([127, 0, 0, 1], 5000)),
+                table,
+                0,
+                opts,
+                registry,
+            )
+            .await
+        });
+        (visitor, task)
+    }
+
+    /// 回归：请求头应在**请求体传完之前**就发给上游（先取工作连接、再流式转发体）。
+    ///
+    /// 旧实现先 `read_n` / `read_chunked` 把整个请求体读进内存，然后才
+    /// `wait_work_conn`；慢速上传期间上游连请求头都收不到。
+    #[tokio::test]
+    async fn 慢速上传时上游先收到请求头与首批字节() {
+        let registry = Arc::new(Registry::unlimited());
+        let client = dummy_client("run-stream-slow-upload");
+        let (up_srv, mut up_cli) = duplex(64 * 1024);
+        client.submit_work(crate::pool::WorkItem::new(FrpConn::new(
+            Box::pin(up_srv),
+            nfrp_common::frp::WireVersion::V1,
+        )));
+        let (mut visitor, task) =
+            spawn_vhost_http_stream(client, registry, Some(Duration::from_secs(5))).await;
+
+        const FIRST: &[u8] = b"EARLY-UPLOAD-BYTES";
+        const TOTAL: usize = 1024;
+        visitor
+            .write_all(
+                format!(
+                    "POST /upload HTTP/1.1\r\nHost: a.example.com\r\nContent-Length: {TOTAL}\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        visitor.write_all(FIRST).await.unwrap();
+
+        // 还没发完请求体，上游就必须已经收到请求头 + 首批字节。
+        let got = read_until(
+            &mut up_cli,
+            FIRST,
+            "上游在慢上传完成前收到请求头与首批请求体",
+        )
+        .await;
+        let text = String::from_utf8_lossy(&got).to_ascii_lowercase();
+        assert!(text.contains("post /upload http/1.1"), "{text}");
+        assert!(text.contains("content-length: 1024"), "{text}");
+        assert!(text.contains("early-upload-bytes"), "{text}");
+
+        // 把剩余请求体发完，上游应收到尾部标记，并能正常回 200。
+        let rest_len = TOTAL - FIRST.len();
+        let mut rest = vec![b'r'; rest_len - b"UPLOAD-END".len()];
+        rest.extend_from_slice(b"UPLOAD-END");
+        visitor.write_all(&rest).await.unwrap();
+        read_until(&mut up_cli, b"UPLOAD-END", "上游收到上传剩余部分").await;
+        up_cli
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+            .await
+            .unwrap();
+        let got = read_until(&mut visitor, b"ok", "访客收到上传完成后的响应").await;
+        assert!(
+            String::from_utf8_lossy(&got).starts_with("HTTP/1.1 200 OK"),
+            "上传完成后应正常收到 200：{:?}",
+            String::from_utf8_lossy(&got)
+        );
+        drop(visitor);
+        let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+    }
+
+    /// 回归：后端在请求体传完前就回响应（413 / 重定向 / 后端不读体）时不能死锁。
+    ///
+    /// 访客只发了一小段请求体便等响应；旧实现要等完整请求体，而后端已经回完
+    /// 响应、不再读体 ⇒ 双方互等到超时。新实现必须立刻把 413 转给访客，并
+    /// 因为请求体未消费完而给访客发 `Connection: close`。
+    #[tokio::test]
+    async fn 后端先于请求体完成响应时立即回给访客而不是死锁() {
+        let registry = Arc::new(Registry::unlimited());
+        let client = dummy_client("run-stream-early-response");
+        let (up_srv, mut up_cli) = duplex(64 * 1024);
+        client.submit_work(crate::pool::WorkItem::new(FrpConn::new(
+            Box::pin(up_srv),
+            nfrp_common::frp::WireVersion::V1,
+        )));
+        let (mut visitor, task) =
+            spawn_vhost_http_stream(client, registry, Some(Duration::from_secs(5))).await;
+
+        visitor
+            .write_all(
+                b"POST /early HTTP/1.1\r\nHost: a.example.com\r\n\
+                  Content-Length: 1048576\r\n\r\nEARLY-BODY-BYTES",
+            )
+            .await
+            .unwrap();
+        read_until(&mut up_cli, b"EARLY-BODY-BYTES", "上游收到部分请求体").await;
+
+        // 后端不等剩余 1 MiB 请求体，直接回 413。
+        up_cli
+            .write_all(b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 3\r\n\r\nno!")
+            .await
+            .unwrap();
+        let got = read_until(&mut visitor, b"no!", "后端提前响应必须立刻到达访客").await;
+        let text = String::from_utf8_lossy(&got);
+        assert!(text.starts_with("HTTP/1.1 413"), "{text}");
+        assert!(
+            text.to_ascii_lowercase().contains("connection: close"),
+            "请求体未消费完，访客连接必须关闭：{text}"
+        );
+        drop(visitor);
+        let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+    }
+
+    /// 回归：chunked SSE 的**首个分块**必须在终止块到达之前就送到访客。
+    ///
+    /// 旧实现 `up.read_chunked()` 把整条响应（直到 `0\r\n\r\n`）读进内存再写，
+    /// 服务端不发终止块时访客一个字节也看不到。
+    #[tokio::test]
+    async fn chunked_sse_首块在响应结束前到达访客() {
+        let registry = Arc::new(Registry::unlimited());
+        let client = dummy_client("run-stream-sse");
+        let (up_srv, mut up_cli) = duplex(64 * 1024);
+        client.submit_work(crate::pool::WorkItem::new(FrpConn::new(
+            Box::pin(up_srv),
+            nfrp_common::frp::WireVersion::V1,
+        )));
+        let (mut visitor, task) =
+            spawn_vhost_http_stream(client, registry, Some(Duration::from_secs(5))).await;
+
+        visitor
+            .write_all(b"GET /events HTTP/1.1\r\nHost: a.example.com\r\n\r\n")
+            .await
+            .unwrap();
+        read_until(&mut up_cli, b"\r\n\r\n", "上游收到 SSE 请求").await;
+        up_cli
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\
+                  Transfer-Encoding: chunked\r\n\r\n6\r\nfirst!\r\n",
+            )
+            .await
+            .unwrap();
+
+        let first = read_until(
+            &mut visitor,
+            b"first!",
+            "SSE 首块必须立刻到达（不能等终止块）",
+        )
+        .await;
+        assert!(
+            String::from_utf8_lossy(&first).starts_with("HTTP/1.1 200 OK"),
+            "响应头应随首块一起到达"
+        );
+
+        up_cli
+            .write_all(b"7\r\nsecond!\r\n0\r\n\r\n")
+            .await
+            .unwrap();
+        let rest = read_until(&mut visitor, b"0\r\n\r\n", "SSE 剩余分块与终止块").await;
+        assert!(
+            String::from_utf8_lossy(&rest).contains("second!"),
+            "后续分块也必须转发"
+        );
+        drop(visitor);
+        let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+    }
+
+    /// 回归：响应头提前到达后，服务端仍须继续转发请求体，响应体也不能被阻塞。
+    ///
+    /// 场景：后端先回响应头和首个 chunk，但**读完剩余请求体之后**才发最后的
+    /// chunk；访客则等读到首个 chunk 才肯把请求体发完。谁先停下等对方，谁就
+    /// 死锁。
+    #[tokio::test]
+    async fn 早期响应期间仍继续转发请求体() {
+        let registry = Arc::new(Registry::unlimited());
+        let client = dummy_client("run-stream-duplex");
+        let (up_srv, mut up_cli) = duplex(64 * 1024);
+        client.submit_work(crate::pool::WorkItem::new(FrpConn::new(
+            Box::pin(up_srv),
+            nfrp_common::frp::WireVersion::V1,
+        )));
+        let (mut visitor, task) =
+            spawn_vhost_http_stream(client, registry, Some(Duration::from_secs(5))).await;
+
+        visitor
+            .write_all(
+                b"POST /duplex HTTP/1.1\r\nHost: a.example.com\r\n\
+                  Content-Length: 100\r\n\r\n0123456789",
+            )
+            .await
+            .unwrap();
+        read_until(&mut up_cli, b"0123456789", "上游收到请求体首批字节").await;
+
+        // 后端先回头和第一个 chunk，但暂不结束响应体。
+        up_cli
+            .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nPING\r\n")
+            .await
+            .unwrap();
+        let first = read_until(&mut visitor, b"PING", "访客读到早期响应的首个 chunk").await;
+        let first_text = String::from_utf8_lossy(&first);
+        assert!(first_text.starts_with("HTTP/1.1 200 OK"), "{first_text}");
+        assert!(
+            first_text
+                .to_ascii_lowercase()
+                .contains("connection: close"),
+            "提前响应后必须关闭访客连接：{first_text}"
+        );
+
+        // 访客读到首个 chunk 后才补完请求体。
+        let mut rest = vec![b'x'; 100 - 10 - b"REST-COMPLETE".len()];
+        rest.extend_from_slice(b"REST-COMPLETE");
+        visitor.write_all(&rest).await.unwrap();
+        read_until(&mut up_cli, b"REST-COMPLETE", "上游收到剩余请求体").await;
+
+        // 后端这时才结束响应体。
+        up_cli.write_all(b"4\r\nPONG\r\n0\r\n\r\n").await.unwrap();
+        let tail = read_until(&mut visitor, b"0\r\n\r\n", "访客收到响应体剩余部分").await;
+        assert!(
+            String::from_utf8_lossy(&tail).contains("PONG"),
+            "响应体剩余部分也必须送达"
+        );
+        drop(visitor);
+        let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+    }
+
+    /// 回归：**33 MiB 的 chunked 响应**必须流式转发，不能被 32 MiB 的
+    /// `read_chunked` 缓冲上限拒绝。
+    #[tokio::test]
+    async fn 超过_32mib_的_chunked_响应可以流式转发() {
+        let registry = Arc::new(Registry::unlimited());
+        let client = dummy_client("run-stream-big-response");
+        let (up_srv, mut up_cli) = duplex(64 * 1024);
+        client.submit_work(crate::pool::WorkItem::new(FrpConn::new(
+            Box::pin(up_srv),
+            nfrp_common::frp::WireVersion::V1,
+        )));
+        let (mut visitor, task) =
+            spawn_vhost_http_stream(client, registry, Some(Duration::from_secs(10))).await;
+
+        visitor
+            .write_all(b"GET /big HTTP/1.1\r\nHost: a.example.com\r\n\r\n")
+            .await
+            .unwrap();
+        read_until(&mut up_cli, b"\r\n\r\n", "上游收到大响应请求").await;
+
+        let producer = tokio::spawn(async move {
+            up_cli
+                .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+                .await
+                .unwrap();
+            let block = vec![b'z'; 1024 * 1024];
+            for _ in 0..33 {
+                up_cli.write_all(b"100000\r\n").await.unwrap();
+                up_cli.write_all(&block).await.unwrap();
+                up_cli.write_all(b"\r\n").await.unwrap();
+            }
+            up_cli
+                .write_all(b"9\r\nENDMARKER\r\n0\r\n\r\n")
+                .await
+                .unwrap();
+        });
+
+        let mut got = Vec::with_capacity(34 * 1024 * 1024);
+        let mut buf = vec![0u8; 64 * 1024];
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        while !got.ends_with(b"ENDMARKER\r\n0\r\n\r\n") {
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            assert!(
+                !left.is_zero(),
+                "33 MiB chunked 响应转发超时，只收到 {} 字节",
+                got.len()
+            );
+            let n = tokio::time::timeout(left, visitor.read(&mut buf))
+                .await
+                .expect("读取 33 MiB chunked 响应超时")
+                .unwrap();
+            if n == 0 {
+                break;
+            }
+            got.extend_from_slice(&buf[..n]);
+        }
+        assert!(
+            got.ends_with(b"ENDMARKER\r\n0\r\n\r\n"),
+            "33 MiB chunked 响应没有完整转发：只收到 {} 字节，旧实现会被 32 MiB 上限截断",
+            got.len()
+        );
+        assert!(
+            got.len() > 32 * 1024 * 1024,
+            "完整转发应超过 32 MiB，实际 {} 字节",
+            got.len()
+        );
+        producer.await.unwrap();
+        drop(visitor);
+        let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+    }
+
+    /// 回归：**33 MiB 的请求体**必须流式上传，不能被 `read_n` 的 32 MiB 上限拒绝。
+    #[tokio::test]
+    async fn 超过_32mib_的请求体可以流式上传() {
+        let registry = Arc::new(Registry::unlimited());
+        let client = dummy_client("run-stream-big-upload");
+        let (up_srv, mut up_cli) = duplex(64 * 1024);
+        client.submit_work(crate::pool::WorkItem::new(FrpConn::new(
+            Box::pin(up_srv),
+            nfrp_common::frp::WireVersion::V1,
+        )));
+        let (mut visitor, task) =
+            spawn_vhost_http_stream(client, registry, Some(Duration::from_secs(10))).await;
+
+        let marker = b"UPLOAD-DONE";
+        let body_len = 33 * 1024 * 1024 + marker.len();
+        visitor
+            .write_all(
+                format!(
+                    "POST /big-upload HTTP/1.1\r\nHost: a.example.com\r\nContent-Length: {body_len}\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+
+        let backend = tokio::spawn(async move {
+            let got = read_until(&mut up_cli, b"\r\n\r\n", "上游收到大上传请求头").await;
+            let head_end = find_subslice(&got, b"\r\n\r\n").unwrap() + 4;
+            let already = got.len() - head_end;
+            let mut remaining = body_len - already;
+            let mut tail = got[head_end..].to_vec();
+            let mut buf = vec![0u8; 64 * 1024];
+            while remaining > 0 {
+                let want = remaining.min(buf.len());
+                let n = up_cli.read(&mut buf[..want]).await.unwrap();
+                assert!(n > 0, "上游在请求体还差 {remaining} 字节时提前 EOF");
+                remaining -= n;
+                tail.extend_from_slice(&buf[..n]);
+                if tail.len() > 32 {
+                    let keep = tail.len() - 32;
+                    tail.drain(..keep);
+                }
+            }
+            assert!(
+                tail.ends_with(marker),
+                "上游收到的请求体尾部不是 UPLOAD-DONE：{:?}",
+                String::from_utf8_lossy(&tail)
+            );
+            up_cli
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                .await
+                .unwrap();
+        });
+
+        let block = vec![b'u'; 1024 * 1024];
+        for _ in 0..33 {
+            visitor.write_all(&block).await.unwrap();
+        }
+        visitor.write_all(marker).await.unwrap();
+
+        let got = read_until(&mut visitor, b"ok", "访客收到大上传后的响应").await;
+        assert!(
+            got.starts_with(b"HTTP/1.1 200 OK"),
+            "大上传完成后应回 200：{:?}",
+            String::from_utf8_lossy(&got)
+        );
+        backend.await.unwrap();
+        drop(visitor);
+        let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+    }
+
+    /// 回归：流式改造后，访客连接的 keep-alive / 管道化仍必须正常工作；
+    /// 第一条响应结束后，预读缓冲里的第二条请求不能丢。
+    #[tokio::test]
+    async fn 流式改造后_keep_alive_和管道化请求仍可复用同一访客连接() {
+        let registry = Arc::new(Registry::unlimited());
+        let client = dummy_client("run-stream-keepalive");
+        let (up1_srv, mut up1_cli) = duplex(64 * 1024);
+        let (up2_srv, mut up2_cli) = duplex(64 * 1024);
+        for up_srv in [up1_srv, up2_srv] {
+            client.submit_work(crate::pool::WorkItem::new(FrpConn::new(
+                Box::pin(up_srv),
+                nfrp_common::frp::WireVersion::V1,
+            )));
+        }
+        let (mut visitor, task) =
+            spawn_vhost_http_stream(client, registry, Some(Duration::from_secs(5))).await;
+
+        // 两条 GET 一次性管道化发出（第二条在第一次 read_head 时会被预读进缓冲）。
+        visitor
+            .write_all(
+                b"GET /one HTTP/1.1\r\nHost: a.example.com\r\n\r\n\
+                  GET /two HTTP/1.1\r\nHost: a.example.com\r\n\r\n",
+            )
+            .await
+            .unwrap();
+
+        let req1 = read_until(&mut up1_cli, b"\r\n\r\n", "上游 1 收到第一条请求").await;
+        assert!(String::from_utf8_lossy(&req1).contains("GET /one HTTP/1.1"));
+        up1_cli
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\none")
+            .await
+            .unwrap();
+        let resp1 = read_until(&mut visitor, b"one", "访客收到第一条响应").await;
+        assert!(
+            String::from_utf8_lossy(&resp1)
+                .to_ascii_lowercase()
+                .contains("connection: keep-alive"),
+            "第一条响应应保持 keep-alive：{:?}",
+            String::from_utf8_lossy(&resp1)
+        );
+
+        let req2 = read_until(&mut up2_cli, b"\r\n\r\n", "上游 2 收到第二条请求").await;
+        assert!(
+            String::from_utf8_lossy(&req2).contains("GET /two HTTP/1.1"),
+            "预读缓冲里的第二条请求不能丢：{:?}",
+            String::from_utf8_lossy(&req2)
+        );
+        up2_cli
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\ntwo")
+            .await
+            .unwrap();
+        let resp2 = read_until(&mut visitor, b"two", "访客收到第二条响应").await;
+        assert!(String::from_utf8_lossy(&resp2).starts_with("HTTP/1.1 200 OK"));
+        drop(visitor);
+        let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
     }
 }
