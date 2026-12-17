@@ -420,7 +420,10 @@ impl CryptoStream {
     /// 这里是"先攒着，等对端把 IV 发全"。
     pub fn decrypt(&mut self, cipher: &mut Vec<u8>) -> Vec<u8> {
         if self.inp.is_none() {
-            if cipher.len() < IV_LEN {
+            // 只有 IV、后面一个密文字节都没有时也不能消费掉它：流在此处
+            // EOF 属于"消息中途断开"，保留 raw 字节让上层能判 UnexpectedEof；
+            // 等下一批密文到达后再把 IV 和密文一起解。
+            if cipher.len() <= IV_LEN {
                 return Vec::new();
             }
             let mut iv = [0u8; IV_LEN];
@@ -812,5 +815,19 @@ mod tests {
         let mut cipher_only = more.clone();
         cipher_only.drain(..13);
         assert_eq!(pt.len(), cipher_only.len());
+    }
+
+    /// 恰好只有 16 字节 IV、没有密文时，不能提前把 IV 消费掉：
+    /// 否则连接在 EOF 时 raw/plain 都为空，会被误判成 clean EOF。
+    #[test]
+    fn 只有_iv_没有密文时不能提前吃掉_iv() {
+        let mut enc = CryptoStream::new("tok");
+        let full = enc.encrypt(b"hello");
+        let mut s = CryptoStream::with_key(derive_key(b"tok"));
+        let mut wire = full[..IV_LEN].to_vec();
+        assert!(s.decrypt(&mut wire).is_empty());
+        assert_eq!(wire.len(), IV_LEN, "只有 IV 时字节必须原样留着，等后续密文");
+        wire.extend_from_slice(&full[IV_LEN..]);
+        assert_eq!(s.decrypt(&mut wire), b"hello", "后续密文到达后应能正常解密");
     }
 }

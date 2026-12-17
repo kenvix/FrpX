@@ -184,7 +184,10 @@ impl AeadReader {
     /// * `Ok(None)`     —— 数据还不够一整帧
     pub fn open(&mut self, buf: &mut Vec<u8>) -> Result<Option<Vec<u8>>> {
         if self.stream_nonce.is_none() {
-            if buf.len() < NONCE_LEN {
+            // 至少连同 4 字节长度头一起攒够再消费 nonce：如果只收到 stream
+            // nonce（12 字节）对端就 EOF，`raw` 必须仍有字节留给上层判成
+            // UnexpectedEof，不能因为 nonce 已被吃掉而看起来像干净边界。
+            if buf.len() < NONCE_LEN + 4 {
                 return Ok(None);
             }
             let mut n = [0u8; NONCE_LEN];

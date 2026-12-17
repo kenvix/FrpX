@@ -44,6 +44,10 @@ const MAX_BUFFER: usize = 8 * 1024 * 1024;
 /// 只可能是对端在灌数据 ⇒ 断开。
 const MAX_PLAIN: usize = 8 * 1024 * 1024;
 
+/// 上游 v2 控制连接缺少 ClientHello 协商时的 LoginResp 错误原文
+/// （`server/service.go`：`register control error: missing v2 crypto negotiation`）。
+const MISSING_V2_CRYPTO_NEGOTIATION: &str = "register control error: missing v2 crypto negotiation";
+
 /// 服务端在**登录阶段**明确拒绝本次连接（令牌错、用户被禁用、协议不兼容…）。
 ///
 /// 为什么必须是**类型化**错误：客户端要据此区分两件完全不同的事 ——
@@ -74,6 +78,16 @@ fn login_rejected(message: impl Into<String>) -> anyhow::Error {
     anyhow::Error::new(LoginRejected {
         message: message.into(),
     })
+}
+
+/// 对端在帧/消息中途 EOF 时的错误（保留 [`std::io::ErrorKind::UnexpectedEof`]，
+/// 便于调用方把"半截帧断开"与正常关闭区分开）。
+fn unexpected_eof(context: impl std::fmt::Display) -> anyhow::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::UnexpectedEof,
+        format!("unexpected EOF: {context}"),
+    )
+    .into()
 }
 
 /// v2 的控制通道加密状态（AES-256-GCM AEAD 帧流，`golib/crypto/aead_stream.go`）。
@@ -217,7 +231,10 @@ impl FrpConn {
     async fn fill_exact(&mut self, n: usize) -> Result<()> {
         while self.raw.len() < n {
             if !self.fill().await? {
-                bail!("对端在读满 {n} 字节前就断开了（已读 {}）", self.raw.len());
+                return Err(unexpected_eof(format!(
+                    "对端在读满 {n} 字节前就断开了（已读 {}）",
+                    self.raw.len()
+                )));
             }
         }
         Ok(())
@@ -442,6 +459,7 @@ impl FrpConn {
                 }
             }
             if !self.fill().await? {
+                self.ensure_clean_eof()?;
                 return Ok(None);
             }
         }
@@ -554,6 +572,7 @@ impl FrpConn {
                     };
                     let Some((byte, body)) = taken else {
                         if !self.fill().await? {
+                            self.ensure_clean_eof()?;
                             return Ok(ConnEvent::Closed);
                         }
                         continue;
@@ -611,6 +630,22 @@ impl FrpConn {
         } else {
             &mut self.raw
         }
+    }
+
+    /// `fill()` 已遇到 EOF、且解析器也没法从缓冲区取出完整帧/消息时，
+    /// 只有缓冲区为空才算干净边界；还留着字节就是被截断的半帧。
+    ///
+    /// v2 加密连接还要同时看 `raw`：部分 stream nonce / AEAD 长度头 /
+    /// 密文解不出任何明文，只会在 `raw` 里留下残片。
+    fn ensure_clean_eof(&self) -> Result<()> {
+        if self.raw.is_empty() && self.plain.is_empty() {
+            return Ok(());
+        }
+        Err(unexpected_eof(format!(
+            "流在完整帧/消息边界之前结束（raw 剩余 {} 字节，plain 剩余 {} 字节）",
+            self.raw.len(),
+            self.plain.len()
+        )))
     }
 
     /// 把一段**明文**写出去（内部按当前加密状态处理）。
@@ -1121,6 +1156,7 @@ where
             .read_frame()
             .await?
             .ok_or_else(|| anyhow!("客户端在发送首帧前断开"))?;
+        let first_frame_type = ft;
 
         let mut msg_payload: Option<Vec<u8>> = None;
         let crypto_state = if ft == FRAME_CLIENT_HELLO {
@@ -1163,11 +1199,17 @@ where
         if payload.len() < 2 {
             bail!("消息帧负载过短");
         }
-        (
-            u16::from_be_bytes([payload[0], payload[1]]),
-            payload[2..].to_vec(),
-            crypto_state,
-        )
+        let type_id = u16::from_be_bytes([payload[0], payload[1]]);
+        // 没走 ClientHello 的首帧必须是普通消息帧（v2 工作连接 / visitor
+        // 按协议就不发 ClientHello）。非消息帧的负载即使碰巧长得像 Login，
+        // 也留到下面按"缺少 v2 加密协商"回错误 LoginResp，而不是当成成功登录。
+        if first_frame_type != FRAME_CLIENT_HELLO
+            && first_frame_type != FRAME_MESSAGE
+            && type_id != msg::TYPE_LOGIN
+        {
+            bail!("期望消息帧（帧类型 {FRAME_MESSAGE}），实际收到帧类型 {first_frame_type}");
+        }
+        (type_id, payload[2..].to_vec(), crypto_state)
     } else {
         // v1：第一条就是消息本身（类型字节 + 长度 + JSON），已由探测阶段
         // 留在缓冲区里，这里直接解析。
@@ -1180,6 +1222,7 @@ where
                 break (v1::type_id(byte).expect("take_msg 已校验"), body, None);
             }
             if !conn.fill().await? {
+                conn.ensure_clean_eof()?;
                 bail!("客户端在发送第一条消息前断开");
             }
         }
@@ -1218,6 +1261,24 @@ where
         FrpMessage::Login(l) => l,
         _ => unreachable!(),
     };
+
+    // v2 控制连接的 Login 必须在 ClientHello/ServerHello 之后：
+    // 只有走完协商，后面才能用 transcript 派生 AEAD 密钥。
+    //
+    // 必须在插件钩子、认证和任何成功 LoginResp 之前拒绝：否则会先回
+    // 成功 LoginResp，再在末尾误走 `enable_v1_crypto`（v2 连接直接报错），
+    // 客户端会把"已登录后掉线"当成普通重连而不触发 loginFailExit。
+    // 错误文案与上游 `newControlReadWriter` 的 missing v2 crypto negotiation 对齐。
+    if version.is_v2() && crypto_state.is_none() {
+        let _ = conn
+            .send_msg(&FrpMessage::LoginResp(LoginResp {
+                version: super::FRP_WIRE_VERSION.to_string(),
+                error: MISSING_V2_CRYPTO_NEGOTIATION.to_string(),
+                ..Default::default()
+            }))
+            .await;
+        bail!("{MISSING_V2_CRYPTO_NEGOTIATION}");
+    }
 
     // ---- 官方 `[[httpPlugins]]`：Login 钩子 ----
     //
@@ -1397,15 +1458,19 @@ where
         .map(|(_, _, _, udp_binary)| *udp_binary)
         .unwrap_or(false)
         || caps.udp_binary;
-    match crypto_state {
+    match (version, crypto_state) {
         // v2：用 transcript 派生 AEAD 密钥
-        Some((ch_payload, sh_payload, algorithm, _)) => {
+        (WireVersion::V2, Some((ch_payload, sh_payload, algorithm, _))) => {
             let transcript = transcript_hash(&ch_payload, &sh_payload);
             let (c2s, s2c) = derive_control_keys(control_key.as_bytes(), &algorithm, &transcript)?;
             conn.upgrade(c2s, s2c)?; // 服务端用 c2s 读、s2c 写
         }
         // v1：套 PBKDF2 + AES-128-CFB
-        None => conn.enable_v1_crypto(&control_key)?,
+        (WireVersion::V1, None) => conn.enable_v1_crypto(&control_key)?,
+        // 上面的 Login 闸门已经拦下缺 ClientHello 的 v2 控制连接；
+        // 这里再兜底，绝不能把 v1 的 CFB 套到 v2 连接上。
+        (WireVersion::V2, None) => bail!("{MISSING_V2_CRYPTO_NEGOTIATION}"),
+        (WireVersion::V1, Some(_)) => bail!("v1 控制连接不应带有 v2 ClientHello 协商"),
     }
 
     // NLink 状态在加密**之后**落到连接上：之后的扩展帧都走密文，
@@ -1637,6 +1702,305 @@ mod tests {
         assert_eq!(ft, FRAME_SERVER_HELLO);
         assert!(payload.is_empty());
         assert!(take_frame(&mut buf).unwrap().is_none());
+    }
+
+    fn assert_unexpected_eof(err: anyhow::Error, case: &str) {
+        let kind = err
+            .downcast_ref::<std::io::Error>()
+            .map(std::io::Error::kind);
+        assert_eq!(
+            kind,
+            Some(std::io::ErrorKind::UnexpectedEof),
+            "{case} 必须返回 UnexpectedEof，实际：{err:#}"
+        );
+    }
+
+    /// v2 明文帧在 EOF 时若只剩半截帧头/帧体，必须报 UnexpectedEof，
+    /// 不能伪装成"对端正常关闭"。
+    #[tokio::test]
+    async fn v2_明文部分帧头或帧体在_eof_时报_unexpected_eof() {
+        let full = wire::encode_frame(FRAME_MESSAGE, b"hello");
+        for (case, bytes) in [
+            ("部分帧头（4/8 字节）", full[..4].to_vec()),
+            (
+                "部分帧体（帧头声明 5 字节，仅 3 字节）",
+                full[..full.len() - 2].to_vec(),
+            ),
+        ] {
+            let (mut peer, server_io) = tokio::io::duplex(64 * 1024);
+            peer.write_all(&bytes).await.unwrap();
+            drop(peer);
+            let mut conn = FrpConn::new(Box::pin(server_io), WireVersion::V2);
+            let err = conn
+                .read_frame()
+                .await
+                .expect_err("半帧不能被当成 clean EOF");
+            assert_unexpected_eof(err, case);
+        }
+    }
+
+    #[tokio::test]
+    async fn v2_明文完整帧边界与空流_eof_仍返回_none() {
+        // 空流：本来就在帧边界，属于正常关闭。
+        let (peer, server_io) = tokio::io::duplex(64 * 1024);
+        drop(peer);
+        let mut empty = FrpConn::new(Box::pin(server_io), WireVersion::V2);
+        assert!(
+            empty.read_frame().await.unwrap().is_none(),
+            "空流 EOF 应保持 clean EOF"
+        );
+
+        // 完整帧之后 EOF：第一帧照常返回，下一次读取才是 clean EOF。
+        let (mut peer, server_io) = tokio::io::duplex(64 * 1024);
+        peer.write_all(&wire::encode_frame(FRAME_MESSAGE, b"ok"))
+            .await
+            .unwrap();
+        drop(peer);
+        let mut conn = FrpConn::new(Box::pin(server_io), WireVersion::V2);
+        let (ft, payload) = conn.read_frame().await.unwrap().expect("应读出完整帧");
+        assert_eq!(ft, FRAME_MESSAGE);
+        assert_eq!(payload, b"ok");
+        assert!(
+            conn.read_frame().await.unwrap().is_none(),
+            "完整帧边界后的 EOF 应保持 clean EOF"
+        );
+    }
+
+    fn sealed_v2_wire(plain: &[u8]) -> Vec<u8> {
+        crate::frp::crypto::AeadWriter::new(&[7u8; 32])
+            .unwrap()
+            .seal(plain)
+            .unwrap()
+    }
+
+    async fn read_v2_encrypted_at_eof(wire_bytes: Vec<u8>) -> Result<Option<(u16, Vec<u8>)>> {
+        let (mut peer, server_io) = tokio::io::duplex(64 * 1024);
+        peer.write_all(&wire_bytes).await.unwrap();
+        drop(peer);
+        let mut conn = FrpConn::new(Box::pin(server_io), WireVersion::V2);
+        conn.upgrade(vec![7u8; 32], vec![9u8; 32]).unwrap();
+        conn.read_frame().await
+    }
+
+    /// AEAD 流在 EOF 截断：缺 stream nonce、缺长度头/密文，或者解出了一截
+    /// 不完整的明文帧，都必须报 UnexpectedEof（半截密文以前会被静默丢掉）。
+    #[tokio::test]
+    async fn v2_加密流部分_nonce_或密文帧在_eof_时报_unexpected_eof() {
+        let full = sealed_v2_wire(&wire::encode_frame(FRAME_MESSAGE, b"hello"));
+        let partial_plain = sealed_v2_wire(&wire::encode_frame(FRAME_MESSAGE, b"hello")[..3]);
+        for (case, bytes) in [
+            ("部分 stream nonce（5/12 字节）", full[..5].to_vec()),
+            (
+                "只有完整 12 字节 stream nonce、缺长度头",
+                full[..12].to_vec(),
+            ),
+            (
+                "stream nonce + 部分长度头（12+2 字节）",
+                full[..14].to_vec(),
+            ),
+            (
+                "部分 AEAD 密文（截掉末尾 3 字节）",
+                full[..full.len() - 3].to_vec(),
+            ),
+            ("密文完整但明文帧只有 3 字节", partial_plain.clone()),
+        ] {
+            let err = read_v2_encrypted_at_eof(bytes)
+                .await
+                .expect_err("加密半帧不能被当成 clean EOF");
+            assert_unexpected_eof(err, case);
+        }
+    }
+
+    #[tokio::test]
+    async fn v2_加密完整帧边界与空流_eof_仍返回_none() {
+        let (peer, server_io) = tokio::io::duplex(64 * 1024);
+        drop(peer);
+        let mut empty = FrpConn::new(Box::pin(server_io), WireVersion::V2);
+        empty.upgrade(vec![7u8; 32], vec![9u8; 32]).unwrap();
+        assert!(
+            empty.read_frame().await.unwrap().is_none(),
+            "加密连接空流 EOF 应保持 clean EOF"
+        );
+
+        let (mut peer, server_io) = tokio::io::duplex(64 * 1024);
+        peer.write_all(&sealed_v2_wire(&wire::encode_frame(FRAME_MESSAGE, b"ok")))
+            .await
+            .unwrap();
+        drop(peer);
+        let mut conn = FrpConn::new(Box::pin(server_io), WireVersion::V2);
+        conn.upgrade(vec![7u8; 32], vec![9u8; 32]).unwrap();
+        let (ft, payload) = conn.read_frame().await.unwrap().expect("应读出完整加密帧");
+        assert_eq!(ft, FRAME_MESSAGE);
+        assert_eq!(payload, b"ok");
+        assert!(
+            conn.read_frame().await.unwrap().is_none(),
+            "加密完整帧边界后的 EOF 应保持 clean EOF"
+        );
+    }
+
+    /// v1 明文半截消息：1 个类型字节 + 不完整长度头、或不完整 JSON 体。
+    #[tokio::test]
+    async fn v1_明文部分消息头或消息体在_eof_时报_unexpected_eof() {
+        let body = serde_json::to_vec(&Ping {
+            timestamp: 7,
+            ..Default::default()
+        })
+        .unwrap();
+        let full = v1::encode_msg(v1::TYPE_PING, &body);
+        for (case, bytes) in [
+            ("部分消息头（类型字节 + 4/8 长度字节）", full[..5].to_vec()),
+            (
+                "部分消息体（长度声明完整，截掉末尾 2 字节）",
+                full[..full.len() - 2].to_vec(),
+            ),
+        ] {
+            let (mut peer, server_io) = tokio::io::duplex(64 * 1024);
+            peer.write_all(&bytes).await.unwrap();
+            drop(peer);
+            let mut conn = FrpConn::new(Box::pin(server_io), WireVersion::V1);
+            let err = conn
+                .recv_msg()
+                .await
+                .expect_err("半截消息不能被当成 clean EOF");
+            assert_unexpected_eof(err, case);
+        }
+    }
+
+    /// v1 登录后是 CFB 流密码：密文被截断时解出的明文同样是不完整消息，
+    /// EOF 必须报 UnexpectedEof。
+    #[tokio::test]
+    async fn v1_加密流部分消息在_eof_时报_unexpected_eof() {
+        let body = serde_json::to_vec(&Ping {
+            timestamp: 8,
+            ..Default::default()
+        })
+        .unwrap();
+        let plain = v1::encode_msg(v1::TYPE_PING, &body);
+        let mut enc = v1::CryptoStream::new(TOKEN);
+        let full = enc.encrypt(&plain);
+
+        for (case, bytes) in [
+            ("只有 16 字节 IV、没有任何密文", full[..v1::IV_LEN].to_vec()),
+            (
+                // 只截掉密文尾巴：IV 仍在，能解出一段不完整明文。
+                "加密消息体截断",
+                full[..full.len() - 2].to_vec(),
+            ),
+        ] {
+            let (mut peer, server_io) = tokio::io::duplex(64 * 1024);
+            peer.write_all(&bytes).await.unwrap();
+            drop(peer);
+            let mut conn = FrpConn::new(Box::pin(server_io), WireVersion::V1);
+            conn.enable_v1_crypto(TOKEN).unwrap();
+            let err = conn
+                .recv_msg()
+                .await
+                .expect_err("加密半截消息不能被当成 clean EOF");
+            assert_unexpected_eof(err, case);
+        }
+    }
+
+    #[tokio::test]
+    async fn v1_完整消息边界与空流_eof_仍返回_none() {
+        // 明文空流 / 完整消息后的 EOF。
+        for encrypted in [false, true] {
+            let (peer, server_io) = tokio::io::duplex(64 * 1024);
+            drop(peer);
+            let mut empty = FrpConn::new(Box::pin(server_io), WireVersion::V1);
+            if encrypted {
+                empty.enable_v1_crypto(TOKEN).unwrap();
+            }
+            assert!(
+                empty.recv_msg().await.unwrap().is_none(),
+                "v1 encrypted={encrypted}: 空流 EOF 应保持 clean EOF"
+            );
+
+            let body = serde_json::to_vec(&Ping {
+                timestamp: 9,
+                ..Default::default()
+            })
+            .unwrap();
+            let plain = v1::encode_msg(v1::TYPE_PING, &body);
+            let bytes = if encrypted {
+                v1::CryptoStream::new(TOKEN).encrypt(&plain)
+            } else {
+                plain
+            };
+            let (mut peer, server_io) = tokio::io::duplex(64 * 1024);
+            peer.write_all(&bytes).await.unwrap();
+            drop(peer);
+            let mut conn = FrpConn::new(Box::pin(server_io), WireVersion::V1);
+            if encrypted {
+                conn.enable_v1_crypto(TOKEN).unwrap();
+            }
+            assert!(
+                matches!(conn.recv_msg().await.unwrap(), Some(FrpMessage::Ping(_))),
+                "v1 encrypted={encrypted}: 应读出完整消息"
+            );
+            assert!(
+                conn.recv_msg().await.unwrap().is_none(),
+                "v1 encrypted={encrypted}: 完整消息边界后的 EOF 应保持 clean EOF"
+            );
+        }
+    }
+
+    /// 回归（Round 8）：v2 控制 Login 没带 ClientHello 时，服务端不能在
+    /// 认证成功并回成功 LoginResp 后才因为 `enable_v1_crypto` 报错。
+    /// 必须在插件/认证之前回错误 LoginResp（上游同款 missing v2 crypto negotiation）。
+    #[tokio::test]
+    async fn v2_控制_login_缺少_client_hello_时回错误_login_resp_且不进入认证() {
+        use crate::security::AuthProvider;
+
+        for first_frame_type in [FRAME_MESSAGE, FRAME_SERVER_HELLO] {
+            let (mut client_io, server_io) = tokio::io::duplex(64 * 1024);
+            let auth = AuthProvider::Token(TOKEN.to_string());
+            let server_task = tokio::spawn(async move {
+                server_handshake(Box::pin(server_io), &auth, "server-run", 0).await
+            });
+
+            // 故意用错 token：若错误变成认证失败，说明校验发生在认证之后。
+            let login = build_login(
+                &crate::security::Credential::Token("wrong-token".to_string()),
+                "cid",
+                "alice",
+                &empty_metas(),
+                0,
+                now_unix_secs() as i64,
+            );
+            let payload = FrpMessage::Login(login).encode().unwrap();
+            let mut bytes = MAGIC_V2.to_vec();
+            bytes.extend_from_slice(&wire::encode_frame(first_frame_type, &payload));
+            client_io.write_all(&bytes).await.unwrap();
+
+            let mut client = FrpConn::new(Box::pin(client_io), WireVersion::V2);
+            let (ft, resp_payload) =
+                tokio::time::timeout(std::time::Duration::from_secs(2), client.read_frame())
+                    .await
+                    .expect("等待错误 LoginResp 超时")
+                    .expect("读取错误 LoginResp 失败")
+                    .expect("服务端应回错误 LoginResp，而不是直接关闭");
+            assert_eq!(ft, FRAME_MESSAGE, "错误 LoginResp 也必须是消息帧");
+            assert!(resp_payload.len() >= 2, "消息帧至少带 2 字节类型");
+            let type_id = u16::from_be_bytes([resp_payload[0], resp_payload[1]]);
+            let resp = match FrpMessage::decode(type_id, &resp_payload[2..]).unwrap() {
+                FrpMessage::LoginResp(r) => r,
+                other => panic!("期望 LoginResp，实际 {}", other.name()),
+            };
+            assert_eq!(
+                resp.error, MISSING_V2_CRYPTO_NEGOTIATION,
+                "first_frame_type={first_frame_type}: 应返回上游同款 missing v2 crypto negotiation"
+            );
+            assert!(resp.run_id.is_empty(), "错误响应不得携带成功 run_id");
+
+            let err = match server_task.await.unwrap() {
+                Ok(_) => panic!("first_frame_type={first_frame_type}: 缺 ClientHello 不得握手成功"),
+                Err(e) => e,
+            };
+            assert!(
+                err.to_string().contains("missing v2 crypto negotiation"),
+                "服务端错误应指出缺失加密协商：{err:#}"
+            );
+        }
     }
 
     /// 未知帧类型必须**整帧跳过**，而不是断开。

@@ -19,8 +19,10 @@
 //!    以及 `audience` 与 `additionalEndpointParams`。
 //!    客户端认证方式对齐 `golang.org/x/oauth2` 的 AuthStyleAutoDetect：
 //!    先试 `client_secret_basic`（`Authorization: Basic base64(urlencode(client_id):urlencode(client_secret))`，
-//!    `client_id` / `client_secret` 不放进 form），被 400/401 拒绝后再回退到
-//!    `client_secret_post`（两者放进 form）；成功的方式会缓存，后续优先使用。
+//!    `client_id` / `client_secret` 不放进 form），**任何失败或响应无法解码**
+//!    （非 2xx、5xx、HTTP 200 的 OAuth error / HTML、缺 access_token）都回退到
+//!    `client_secret_post`（两者放进 form）；只有解析出非空 `access_token` 后
+//!    才缓存成功方式，后续优先使用。
 //! 5. token 要**缓存到快过期**再换（否则每个心跳都去 IdP 打一次，IdP 会被打爆）。
 //!    官方那条 `oidcTokenSource` 还处理了"IdP 不返回 `expires_in`"的情况 ——
 //!    那时它改成每次都重新取。我们同样处理。
@@ -176,15 +178,6 @@ enum ClientAuthStyle {
     Form,
 }
 
-impl ClientAuthStyle {
-    fn other(self) -> Self {
-        match self {
-            Self::Basic => Self::Form,
-            Self::Form => Self::Basic,
-        }
-    }
-}
-
 /// OIDC token 获取器（客户端侧）。
 ///
 /// 进程内共享一个实例：token 的缓存必须跨连接复用，否则每次重连都打一次 IdP。
@@ -193,8 +186,8 @@ pub struct TokenSource {
     cached: tokio::sync::Mutex<Option<CachedToken>>,
     /// 上一次成功的客户端认证方式。
     ///
-    /// 对齐 oauth2 的 `AuthStyleAutoDetect`：成功一次就记住，后续先试这一种，
-    /// 不再每次都先发一个注定被 400/401 拒绝的 Basic 请求。
+    /// 对齐 oauth2 的 `AuthStyleAutoDetect`：只有**完整解析出非空 access_token**
+    /// 的成功才记住，后续只试这一种；探测阶段任意失败都换另一种。
     auth_style: std::sync::Mutex<Option<ClientAuthStyle>>,
 }
 
@@ -230,34 +223,37 @@ impl TokenSource {
     async fn fetch(&self) -> Result<CachedToken> {
         let preferred = *self.auth_style.lock().unwrap_or_else(|e| e.into_inner());
         let attempts = match preferred {
-            Some(style) => [style, style.other()],
-            // 对齐 golang.org/x/oauth2 的 AuthStyleAutoDetect：先 client_secret_basic，
-            // 被 400/401 拒绝后再把 client_id/client_secret 放进 form。
-            None => [ClientAuthStyle::Basic, ClientAuthStyle::Form],
+            // 与 oauth2 一致：已缓存的方式直接使用，不再探测另一种。
+            Some(style) => vec![style],
+            // 对齐 golang.org/x/oauth2 的 AuthStyleAutoDetect：先 client_secret_basic；
+            // 请求失败、非 2xx 或 2xx 响应无法解析出非空 access_token 时，再试 form。
+            None => vec![ClientAuthStyle::Basic, ClientAuthStyle::Form],
         };
 
+        let attempts_len = attempts.len();
         let mut last_error = None;
-        for style in attempts {
-            let resp = self
-                .request_token(style)
-                .await
-                .context("向 OIDC token 端点请求 token 失败")?;
-            if (200..300).contains(&resp.status) {
-                *self.auth_style.lock().unwrap_or_else(|e| e.into_inner()) = Some(style);
-                return Self::parse_token_response(&resp);
+        for (index, style) in attempts.into_iter().enumerate() {
+            let parsed = match self.request_token(style).await {
+                Ok(resp) => Self::parse_token_response(&resp),
+                Err(e) => Err(e.context("向 OIDC token 端点请求 token 失败")),
+            };
+            match parsed {
+                Ok(token) => {
+                    // 只有完整校验过的成功响应才能写缓存。
+                    *self.auth_style.lock().unwrap_or_else(|e| e.into_inner()) = Some(style);
+                    return Ok(token);
+                }
+                Err(e) => {
+                    if index + 1 < attempts_len {
+                        tracing::debug!(
+                            ?style,
+                            error = %e,
+                            "OIDC token 请求失败或响应无法解析，尝试另一种客户端认证方式"
+                        );
+                    }
+                    last_error = Some(e);
+                }
             }
-            // 只有“认证方式不被接受”（400/401）才值得换另一种方式重试；
-            // 5xx / 超时等换方式没有意义，直接报错。
-            let retryable = matches!(resp.status, 400 | 401);
-            last_error = Some(resp.ensure_success().unwrap_err());
-            if !retryable {
-                break;
-            }
-            tracing::debug!(
-                status = resp.status,
-                ?style,
-                "OIDC token 端点拒绝了当前客户端认证方式，尝试另一种"
-            );
         }
         Err(last_error.unwrap_or_else(|| anyhow!("向 OIDC token 端点请求 token 失败")))
     }
@@ -310,13 +306,33 @@ impl TokenSource {
         .await
     }
 
-    /// 解析成功响应里的 access_token / expires_in。
+    /// 校验并解析成功响应里的 access_token / expires_in。
+    ///
+    /// 与 oauth2 的 `doTokenRoundTrip` 一样：非 2xx、HTTP 200 但带 OAuth
+    /// `error`、非 JSON（如 HTML 登录页）或 `access_token` 为空都算失败；
+    /// 调用方据此丢弃该方式，继续尝试另一种认证方式。
     fn parse_token_response(resp: &httpc::Response) -> Result<CachedToken> {
+        resp.ensure_success()?;
         let v = resp.json().context("token 端点返回的不是 JSON")?;
+        if let Some(err) = v
+            .get("error")
+            .and_then(|x| x.as_str())
+            .filter(|s| !s.is_empty())
+        {
+            let description = v
+                .get("error_description")
+                .and_then(|x| x.as_str())
+                .filter(|s| !s.is_empty());
+            match description {
+                Some(desc) => bail!("token 端点返回 OAuth 错误：{err}（{desc}）"),
+                None => bail!("token 端点返回 OAuth 错误：{err}"),
+            }
+        }
         let access_token = v
             .get("access_token")
             .and_then(|x| x.as_str())
-            .ok_or_else(|| anyhow!("token 响应里没有 access_token 字段"))?
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| anyhow!("token 响应里没有非空 access_token 字段"))?
             .to_string();
         let expires_at = v
             .get("expires_in")
@@ -1939,10 +1955,21 @@ mod tests {
     enum MockAuthMode {
         /// 只接受 `client_secret_basic`，form 里再带 client_id/secret 反而不认。
         BasicOnly,
-        /// 只接受 `client_secret_post`；Basic 请求按给定状态码（400/401）拒绝。
+        /// 只接受 `client_secret_post`；Basic 请求按给定状态码拒绝。
         FormOnly { reject_status: u16 },
-        /// 一律 500 —— 用来验证只有 400/401 才换认证方式重试。
+        /// 一律 500 —— 验证 5xx 也会换认证方式重试，两次后仍失败。
         ServerError,
+        /// Basic 收到自定义 200 响应（OAuth error / HTML / 空 token），form 正常成功。
+        Basic200BadBody {
+            body: &'static str,
+            content_type: &'static str,
+        },
+        /// 所有请求都得到同一响应（用于验证失败不缓存认证方式）。
+        AlwaysRespond {
+            status: u16,
+            body: &'static str,
+            content_type: &'static str,
+        },
     }
 
     fn has_form_pair(body: &str, key: &str, encoded_value: &str) -> bool {
@@ -1954,15 +1981,20 @@ mod tests {
     }
 
     fn mock_http_response(status: u16, body: &str) -> String {
+        mock_http_response_with_content_type(status, body, "application/json")
+    }
+
+    fn mock_http_response_with_content_type(status: u16, body: &str, content_type: &str) -> String {
         let reason = match status {
             200 => "OK",
             400 => "Bad Request",
             401 => "Unauthorized",
+            403 => "Forbidden",
             _ => "Internal Server Error",
         };
         format!(
             "HTTP/1.1 {status} {reason}\r\n\
-             Content-Type: application/json\r\n\
+             Content-Type: {content_type}\r\n\
              Content-Length: {}\r\n\
              Connection: close\r\n\r\n{body}",
             body.len()
@@ -2056,7 +2088,7 @@ mod tests {
                         return;
                     };
                     recorded.lock().unwrap().push(req.clone());
-                    let status = match mode {
+                    let (status, body, content_type) = match mode {
                         MockAuthMode::BasicOnly => {
                             let expected =
                                 basic_client_auth_header(MOCK_CLIENT_ID, MOCK_CLIENT_SECRET);
@@ -2064,9 +2096,9 @@ mod tests {
                                 && !req.body.contains("client_secret=")
                                 && !req.body.contains("client_id=");
                             if ok {
-                                200
+                                (200, MOCK_TOKEN_BODY, "application/json")
                             } else {
-                                401
+                                (401, r#"{"error":"mock_error"}"#, "application/json")
                             }
                         }
                         MockAuthMode::FormOnly { reject_status } => {
@@ -2082,19 +2114,32 @@ mod tests {
                                     &httpc::percent_encode(MOCK_CLIENT_SECRET),
                                 );
                             if ok {
-                                200
+                                (200, MOCK_TOKEN_BODY, "application/json")
                             } else {
-                                reject_status
+                                (
+                                    reject_status,
+                                    r#"{"error":"mock_error"}"#,
+                                    "application/json",
+                                )
                             }
                         }
-                        MockAuthMode::ServerError => 500,
+                        MockAuthMode::ServerError => {
+                            (500, r#"{"error":"mock_error"}"#, "application/json")
+                        }
+                        MockAuthMode::Basic200BadBody { body, content_type } => {
+                            if req.header("authorization").is_some() {
+                                (200, body, content_type)
+                            } else {
+                                (200, MOCK_TOKEN_BODY, "application/json")
+                            }
+                        }
+                        MockAuthMode::AlwaysRespond {
+                            status,
+                            body,
+                            content_type,
+                        } => (status, body, content_type),
                     };
-                    let body = if status == 200 {
-                        MOCK_TOKEN_BODY
-                    } else {
-                        r#"{"error":"mock_error"}"#
-                    };
-                    let resp = mock_http_response(status, body);
+                    let resp = mock_http_response_with_content_type(status, body, content_type);
                     let _ = s.write_all(resp.as_bytes()).await;
                     let _ = s.shutdown().await;
                 });
@@ -2268,7 +2313,7 @@ mod tests {
         ));
     }
 
-    /// 只支持 form 的 IdP：先发 Basic 被 400/401 拒绝 ⇒ 自动回退到 form；
+    /// 只支持 form 的 IdP：先发 Basic 被 400/401/403/5xx 拒绝 ⇒ 自动回退到 form；
     /// 成功方式会被缓存，下一次取 token 不再先试探 Basic。
     #[tokio::test]
     async fn oidc_被_basic_拒绝后回退_form_并缓存该偏好() {
@@ -2276,7 +2321,7 @@ mod tests {
         let encoded_secret = httpc::percent_encode(MOCK_CLIENT_SECRET);
         let expected_basic = basic_client_auth_header(MOCK_CLIENT_ID, MOCK_CLIENT_SECRET);
 
-        for reject_status in [400u16, 401u16] {
+        for reject_status in [400u16, 401, 403, 500] {
             let (base, requests) = spawn_mock_idp(MockAuthMode::FormOnly { reject_status }).await;
             let ts = TokenSource::new(mock_client_config(&base)).unwrap();
             let first = ts.token().await.unwrap_or_else(|e| {
@@ -2334,14 +2379,154 @@ mod tests {
         }
     }
 
-    /// 非 400/401（如 500）不换认证方式重试，避免对故障中的 IdP 平白翻倍请求。
+    /// 5xx 也会回退另一种认证方式（对齐 oauth2 的 needsAuthStyleProbe）；
+    /// 两种方式都失败时不得缓存 Basic，下一次仍要从 Basic 重新探测。
     #[tokio::test]
-    async fn oidc_非_400_401_错误不换认证方式重试() {
+    async fn oidc_500_失败也会回退_form_且不缓存偏好() {
         let (base, requests) = spawn_mock_idp(MockAuthMode::ServerError).await;
         let ts = TokenSource::new(mock_client_config(&base)).unwrap();
         let err = ts.token().await.expect_err("500 应当报错");
         assert!(format!("{err:#}").contains("500"), "{err:#}");
-        assert_eq!(requests.lock().unwrap().len(), 1, "500 不该换方式重试");
+        {
+            let reqs = requests.lock().unwrap();
+            assert_eq!(reqs.len(), 2, "500 也应先 Basic、再回退 form");
+            assert!(
+                reqs[0].header("authorization").is_some(),
+                "第一次应尝试 Basic"
+            );
+            assert!(
+                reqs[1].header("authorization").is_none(),
+                "第二次应回退 form"
+            );
+        }
+        let _ = ts.token().await.expect_err("第二次也应失败");
+        assert_eq!(
+            requests.lock().unwrap().len(),
+            4,
+            "两次都失败不能缓存 Basic，下一次还应重新从 Basic 探测"
+        );
+    }
+
+    /// 回归（Round 8）：HTTP 200 但响应是 OAuth error、HTML 登录页、空或缺失
+    /// access_token 时都属于"无法解码的成功响应"，必须回退 form；只有 form
+    /// 返回有效 token 后才缓存 form，后续刷新直接用 form。
+    #[tokio::test]
+    async fn oidc_200_坏响应会回退_form_且只缓存成功方式() {
+        let cases = [
+            (
+                "OAuth error",
+                r#"{"error":"invalid_client","error_description":"bad basic"}"#,
+                "application/json",
+            ),
+            (
+                "HTML 登录页",
+                "<html><body>login required</body></html>",
+                "text/html",
+            ),
+            (
+                "空 access_token",
+                r#"{"access_token":""}"#,
+                "application/json",
+            ),
+            (
+                "缺 access_token",
+                r#"{"token_type":"Bearer"}"#,
+                "application/json",
+            ),
+        ];
+        for (case_name, body, content_type) in cases {
+            let (base, requests) =
+                spawn_mock_idp(MockAuthMode::Basic200BadBody { body, content_type }).await;
+            let ts = TokenSource::new(mock_client_config(&base)).unwrap();
+            let first = ts.token().await.unwrap_or_else(|e| {
+                panic!("{case_name}: Basic 的 200 坏响应应回退 form 并成功：{e:#}")
+            });
+            assert_eq!(first, MOCK_TOKEN);
+            {
+                let reqs = requests.lock().unwrap();
+                assert_eq!(reqs.len(), 2, "{case_name}: 200 坏响应必须触发 form 重试");
+                assert!(
+                    reqs[0].header("authorization").is_some(),
+                    "{case_name}: 第一次应尝试 Basic"
+                );
+                assert!(
+                    reqs[1].header("authorization").is_none(),
+                    "{case_name}: 第二次应回退 form"
+                );
+            }
+
+            // expires_in=1 ⇒ 再次 token() 会刷新；应直接使用已缓存的 form。
+            let second = ts.token().await.expect("第二次取 token 应成功");
+            assert_eq!(second, MOCK_TOKEN);
+            let reqs = requests.lock().unwrap();
+            assert_eq!(
+                reqs.len(),
+                3,
+                "{case_name}: 只在 form 成功后才缓存，刷新时不应再试探 Basic"
+            );
+            assert!(
+                reqs[2].header("authorization").is_none(),
+                "{case_name}: 缓存 form 后应直接使用 form"
+            );
+        }
+    }
+
+    /// 200 坏响应连续两次失败：错误信息要保留可诊断原因（OAuth error / JSON /
+    /// access_token），且不能把 Basic 缓存下来。
+    #[tokio::test]
+    async fn oidc_200_坏响应都失败时不缓存认证方式() {
+        let cases = [
+            (
+                "OAuth error",
+                r#"{"error":"invalid_client","error_description":"bad basic"}"#,
+                "application/json",
+                "invalid_client",
+            ),
+            (
+                "HTML 登录页",
+                "<html><body>login required</body></html>",
+                "text/html",
+                "JSON",
+            ),
+            (
+                "空 access_token",
+                r#"{"access_token":""}"#,
+                "application/json",
+                "access_token",
+            ),
+            (
+                "缺 access_token",
+                r#"{"token_type":"Bearer"}"#,
+                "application/json",
+                "access_token",
+            ),
+        ];
+        for (case_name, body, content_type, needle) in cases {
+            let (base, requests) = spawn_mock_idp(MockAuthMode::AlwaysRespond {
+                status: 200,
+                body,
+                content_type,
+            })
+            .await;
+            let ts = TokenSource::new(mock_client_config(&base)).unwrap();
+            let err = ts.token().await.expect_err("200 坏响应应当报错");
+            let text = format!("{err:#}");
+            assert!(
+                text.contains(needle),
+                "{case_name}: 错误信息应包含 {needle:?}：{text}"
+            );
+            assert_eq!(
+                requests.lock().unwrap().len(),
+                2,
+                "{case_name}: 200 坏响应也要尝试 Basic 与 form 两种方式"
+            );
+            let _ = ts.token().await.expect_err("第二次也应失败");
+            assert_eq!(
+                requests.lock().unwrap().len(),
+                4,
+                "{case_name}: 两次都失败不能缓存 Basic，下次还应重新从 Basic 探测"
+            );
+        }
     }
 
     /// OIDC 的 `proxyURL` 支持 `socks5://` 与 `socks5h://`（对齐官方 frp）。

@@ -296,14 +296,14 @@ pub(crate) async fn raw_connect(cfg: &ClientConfig) -> Result<BoxStream> {
             .await
             .with_context(|| format!("解析服务端地址 {server} 失败"))?
     } else {
-        vec![nfrp_common::dns::resolve_addr_via(&cfg.dns_server, &server)
+        nfrp_common::dns::resolve_all_via(&cfg.dns_server, &server)
             .await
             .with_context(|| {
                 format!(
                     "用自定义 DNS {} 解析服务端地址 {server} 失败",
                     cfg.dns_server
                 )
-            })?]
+            })?
     };
     // `transport.proxyURL` —— 走出站代理时直接拿到一条已建好的隧道流；
     // 不走代理时保持原样（TcpStream + nodelay）——零回归。
@@ -672,5 +672,107 @@ mod tests {
             .expect("零超时也不该卡在黑洞首地址");
         assert_eq!(stream.peer_addr().unwrap(), reachable);
         assert!(started.elapsed() < Duration::from_secs(3));
+    }
+
+    /// 最小 UDP DNS 应答器：A 返回 [192.0.2.1, 127.0.0.1]、AAAA 返回
+    /// [2001:db8::1]；记录 QTYPE 以确认 A 有结果时仍然查询 AAAA。
+    async fn spawn_custom_multi_record_dns(
+    ) -> (std::net::SocketAddr, Arc<std::sync::Mutex<Vec<u16>>>) {
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = sock.local_addr().unwrap();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_for_task = seen.clone();
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 4096];
+            loop {
+                let Ok((n, peer)) = sock.recv_from(&mut buf).await else {
+                    break;
+                };
+                let query = &buf[..n];
+                if query.len() < 12 {
+                    continue;
+                }
+                let mut pos = 12;
+                while pos < query.len() && query[pos] != 0 {
+                    pos += 1 + query[pos] as usize;
+                }
+                if pos + 5 > query.len() {
+                    continue;
+                }
+                let qtype = u16::from_be_bytes([query[pos + 1], query[pos + 2]]);
+                let question = &query[12..pos + 5];
+                seen_for_task.lock().unwrap().push(qtype);
+
+                let records: Vec<Vec<u8>> = match qtype {
+                    1 => vec![
+                        vec![192, 0, 2, 1], // 黑洞首地址
+                        vec![127, 0, 0, 1], // 真实 listener
+                    ],
+                    28 => vec!["2001:db8::1"
+                        .parse::<std::net::Ipv6Addr>()
+                        .unwrap()
+                        .octets()
+                        .to_vec()],
+                    _ => Vec::new(),
+                };
+
+                let mut resp = Vec::new();
+                resp.extend_from_slice(&query[..2]);
+                resp.extend_from_slice(&0x8180u16.to_be_bytes());
+                resp.extend_from_slice(&1u16.to_be_bytes());
+                resp.extend_from_slice(&(records.len() as u16).to_be_bytes());
+                resp.extend_from_slice(&0u16.to_be_bytes());
+                resp.extend_from_slice(&0u16.to_be_bytes());
+                resp.extend_from_slice(question);
+                for rdata in records {
+                    resp.extend_from_slice(&[0xC0, 0x0C]);
+                    resp.extend_from_slice(&qtype.to_be_bytes());
+                    resp.extend_from_slice(&1u16.to_be_bytes());
+                    resp.extend_from_slice(&60u32.to_be_bytes());
+                    resp.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+                    resp.extend_from_slice(&rdata);
+                }
+                let _ = sock.send_to(&resp, peer).await;
+            }
+        });
+        (addr, seen)
+    }
+
+    /// 回归（Round 8）：自定义 DNS 返回多 A + AAAA 时，必须把全部地址交给
+    /// 现有的多地址拨号循环。A 记录首个是黑洞地址，旧代码只取第一个地址，
+    /// 永远不会尝试第二个 127.0.0.1；现在 250ms 错峰后会回退并连上。
+    #[tokio::test]
+    async fn 自定义_dns_多_a_与_aaaa_都交给多地址拨号循环() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let live = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                drop(stream);
+            }
+        });
+        let (dns_addr, seen) = spawn_custom_multi_record_dns().await;
+        let cfg = ClientConfig {
+            server_addr: "multi-dns.test".into(),
+            server_port: live.port(),
+            dns_server: dns_addr.to_string(),
+            dial_server_timeout: 3,
+            tls_enable: false,
+            ..Default::default()
+        };
+
+        let _stream = tokio::time::timeout(Duration::from_secs(4), raw_connect(&cfg))
+            .await
+            .expect("自定义 DNS 多地址回退超时")
+            .expect("首个 A 是黑洞时，必须回退到第二个 A 并连通");
+
+        let qtypes = seen.lock().unwrap().clone();
+        assert!(
+            qtypes.contains(&1),
+            "自定义 DNS 应查询 A 记录，实际 QTYPE 序列：{qtypes:?}"
+        );
+        assert!(
+            qtypes.contains(&28),
+            "A 有答案时也必须查询 AAAA（旧实现会跳过），实际 QTYPE 序列：{qtypes:?}"
+        );
     }
 }

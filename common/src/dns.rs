@@ -36,9 +36,11 @@ const QUERY_TIMEOUT: Duration = Duration::from_secs(5);
 /// MCU 上限，防止畸形应答把内存吃穿。
 const MAX_RESP: usize = 4096;
 
-/// 用 `server` 解析 `name`，返回第一个地址。
+/// 用 `server` 解析 `name`，返回全部 A / AAAA 地址。
 ///
 /// `server` 形如 `8.8.8.8` / `8.8.8.8:53` / `[::1]:53`。不带端口时补 53。
+/// A 记录在前、AAAA 记录在后；**两类都会查**，不会因为 A 已有结果就跳过
+/// AAAA（双栈域名必须把两族记录都交给调用方的多地址拨号器）。
 pub async fn resolve_via(server: &str, name: &str) -> Result<Vec<IpAddr>> {
     let server_addr = parse_server(server)?;
     let sock = UdpSocket::bind(if server_addr.is_ipv4() {
@@ -49,33 +51,51 @@ pub async fn resolve_via(server: &str, name: &str) -> Result<Vec<IpAddr>> {
     .await
     .context("绑定本地 UDP 端口失败（自定义 DNS）")?;
 
-    // 先查 A；拿不到再查 AAAA（与服务端地址族的常见预期一致）
+    // A 在前、AAAA 在后；即使 A 有结果也继续查 AAAA（两种记录合并返回）。
+    // 单个查询失败不立刻放弃：A 失败但 AAAA 可用、或反过来，都应能解析出
+    // 可用地址；只有两类都为空才报错。
     let mut addrs = query(&sock, server_addr, name, 1).await.unwrap_or_default();
-    if addrs.is_empty() {
-        addrs = query(&sock, server_addr, name, 28)
+    addrs.extend(
+        query(&sock, server_addr, name, 28)
             .await
-            .unwrap_or_default();
-    }
+            .unwrap_or_default(),
+    );
     if addrs.is_empty() {
         bail!("自定义 DNS {server} 没能解析出 {name} 的任何 A/AAAA 记录");
     }
     Ok(addrs)
 }
 
-/// 用 `server` 解析 `addr`（形如 `host:port`）为 `SocketAddr`。
+/// 用 `server` 解析 `addr`（形如 `host:port`），返回**全部** `SocketAddr`。
 ///
-/// 主机部分如果是 IP 字面量，**不查 DNS**（直接返回）。
-pub async fn resolve_addr_via(server: &str, addr: &str) -> Result<SocketAddr> {
+/// 主机部分如果是 IP 字面量，**不查 DNS**（直接返回单元素列表）。
+/// 多地址拨号（客户端 `dnsServer` 路径）应使用本函数，把全部结果交给
+/// 现有的失败回退拨号循环，而不是只拿第一个地址。
+pub async fn resolve_all_via(server: &str, addr: &str) -> Result<Vec<SocketAddr>> {
     // 已经是 IP:port？
     if let Ok(sa) = addr.parse::<SocketAddr>() {
-        return Ok(sa);
+        return Ok(vec![sa]);
     }
     let (host, port) = split_host_port(addr)?;
     if let Ok(ip) = host.parse::<IpAddr>() {
-        return Ok(SocketAddr::new(ip, port));
+        return Ok(vec![SocketAddr::new(ip, port)]);
     }
     let ips = resolve_via(server, &host).await?;
-    Ok(SocketAddr::new(ips[0], port))
+    Ok(ips
+        .into_iter()
+        .map(|ip| SocketAddr::new(ip, port))
+        .collect())
+}
+
+/// 用 `server` 解析 `addr`（形如 `host:port`）为单个 `SocketAddr`（第一个答案）。
+///
+/// 只适合明确只需要一个地址的调用方；需要回退拨号时用 [`resolve_all_via`]。
+pub async fn resolve_addr_via(server: &str, addr: &str) -> Result<SocketAddr> {
+    let addrs = resolve_all_via(server, addr).await?;
+    addrs
+        .first()
+        .copied()
+        .ok_or_else(|| anyhow!("自定义 DNS {server} 没解析出 {addr} 的任何地址"))
 }
 
 fn split_host_port(addr: &str) -> Result<(String, u16)> {
@@ -347,5 +367,144 @@ mod tests {
         assert!(skip_name(&buf, 0).is_ok(), "指针本身 2 字节即结束");
         let short = [0xC0];
         assert!(skip_name(&short, 0).is_err());
+    }
+
+    /// 起一个最小 UDP DNS 应答器：按查询的 QTYPE 返回给定 A / AAAA 记录。
+    /// `seen` 记录收到的 QTYPE 序列，用来证明 A 有结果时仍然查了 AAAA。
+    async fn spawn_mock_dns(
+        a_records: &'static [&'static str],
+        aaaa_records: &'static [&'static str],
+    ) -> (SocketAddr, std::sync::Arc<std::sync::Mutex<Vec<u16>>>) {
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = sock.local_addr().unwrap();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_for_task = seen.clone();
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 4096];
+            loop {
+                let Ok((n, peer)) = sock.recv_from(&mut buf).await else {
+                    break;
+                };
+                let query = &buf[..n];
+                if query.len() < 12 {
+                    continue;
+                }
+                // 跳过未压缩的问题名；question 依次是 NAME + QTYPE + QCLASS。
+                let mut pos = 12;
+                while pos < query.len() && query[pos] != 0 {
+                    pos += 1 + query[pos] as usize;
+                }
+                if pos + 5 > query.len() {
+                    continue;
+                }
+                let qtype = u16::from_be_bytes([query[pos + 1], query[pos + 2]]);
+                let question = &query[12..pos + 5];
+                seen_for_task.lock().unwrap().push(qtype);
+
+                let records: Vec<Vec<u8>> = match qtype {
+                    1 => a_records
+                        .iter()
+                        .map(|s| s.parse::<Ipv4Addr>().unwrap().octets().to_vec())
+                        .collect(),
+                    28 => aaaa_records
+                        .iter()
+                        .map(|s| s.parse::<Ipv6Addr>().unwrap().octets().to_vec())
+                        .collect(),
+                    _ => Vec::new(),
+                };
+
+                let mut resp = Vec::new();
+                resp.extend_from_slice(&query[..2]); // 原样回显事务 ID
+                resp.extend_from_slice(&0x8180u16.to_be_bytes()); // QR+RD+RA，rcode=0
+                resp.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT
+                resp.extend_from_slice(&(records.len() as u16).to_be_bytes());
+                resp.extend_from_slice(&0u16.to_be_bytes()); // NSCOUNT
+                resp.extend_from_slice(&0u16.to_be_bytes()); // ARCOUNT
+                resp.extend_from_slice(question);
+                for rdata in records {
+                    resp.extend_from_slice(&[0xC0, 0x0C]); // 指向问题名的压缩指针
+                    resp.extend_from_slice(&qtype.to_be_bytes());
+                    resp.extend_from_slice(&1u16.to_be_bytes()); // IN
+                    resp.extend_from_slice(&60u32.to_be_bytes()); // TTL
+                    resp.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+                    resp.extend_from_slice(&rdata);
+                }
+                let _ = sock.send_to(&resp, peer).await;
+            }
+        });
+        (addr, seen)
+    }
+
+    /// 回归（Round 8）：自定义 DNS 必须返回多 A + 多 AAAA 的全部地址，并把
+    /// 它们都交给拨号器；以前 A 非空就不查 AAAA，且 `resolve_addr_via` 只留
+    /// 第一个地址。这里同时验证 QTYPE 查询序列为 A 后 AAAA。
+    #[tokio::test]
+    async fn 自定义_dns_返回多_a_与多_aaaa_的全部答案() {
+        let (dns_addr, seen) = spawn_mock_dns(
+            &["198.51.100.2", "198.51.100.1"],
+            &["2001:db8::2", "2001:db8::1"],
+        )
+        .await;
+        let dns = dns_addr.to_string();
+
+        let got = resolve_via(&dns, "multi.test").await.unwrap();
+        assert_eq!(
+            got,
+            vec![
+                IpAddr::V4(Ipv4Addr::new(198, 51, 100, 2)),
+                IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)),
+                "2001:db8::2".parse::<IpAddr>().unwrap(),
+                "2001:db8::1".parse::<IpAddr>().unwrap(),
+            ],
+            "A 与 AAAA 的全部记录都必须保留且保持答案顺序"
+        );
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![1, 28],
+            "A 有结果时也必须继续发 AAAA 查询"
+        );
+
+        let all = resolve_all_via(&dns, "multi.test:7000").await.unwrap();
+        assert_eq!(
+            all,
+            vec![
+                SocketAddr::new("198.51.100.2".parse().unwrap(), 7000),
+                SocketAddr::new("198.51.100.1".parse().unwrap(), 7000),
+                SocketAddr::new("2001:db8::2".parse().unwrap(), 7000),
+                SocketAddr::new("2001:db8::1".parse().unwrap(), 7000),
+            ],
+            "resolve_all_via 必须保留全部地址，而不是只返回 ips[0]"
+        );
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![1, 28, 1, 28],
+            "每次解析都应查询 A 与 AAAA"
+        );
+
+        // 单地址便捷入口仍然可用（仅取第一个）。
+        assert_eq!(
+            resolve_addr_via(&dns, "multi.test:7000").await.unwrap(),
+            SocketAddr::new("198.51.100.2".parse().unwrap(), 7000)
+        );
+        assert_eq!(
+            resolve_all_via("不存在的 DNS", "127.0.0.1:80")
+                .await
+                .unwrap(),
+            vec![SocketAddr::from(([127, 0, 0, 1], 80))],
+            "IP 字面量不应走 DNS"
+        );
+    }
+
+    #[tokio::test]
+    async fn 自定义_dns_a_为空时仍可用_aaaa() {
+        let (dns_addr, _seen) = spawn_mock_dns(&[], &["2001:db8::5"]).await;
+        let got = resolve_via(&dns_addr.to_string(), "v6only.test")
+            .await
+            .unwrap();
+        assert_eq!(
+            got,
+            vec!["2001:db8::5".parse::<IpAddr>().unwrap()],
+            "A 查询无答案时应继续使用 AAAA 答案"
+        );
     }
 }
