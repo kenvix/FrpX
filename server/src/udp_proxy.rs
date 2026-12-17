@@ -127,12 +127,15 @@ pub fn spawn(
                     continue;
                 }
             };
+            let (use_encryption, use_compression) = client.proxy_flags(&proxy_name);
             if let Err(e) = run_session(
                 work.conn,
                 udp.clone(),
                 &proxy_name,
                 sec.clone(),
                 packet_size,
+                use_encryption,
+                use_compression,
             )
             .await
             {
@@ -157,6 +160,8 @@ async fn run_session(
     proxy_name: &str,
     sec: Arc<crate::guard::SecurityContext>,
     packet_size: usize,
+    use_encryption: bool,
+    use_compression: bool,
 ) -> Result<()> {
     conn.send_msg(&FrpMessage::StartWorkConn(StartWorkConn {
         proxy_name: proxy_name.to_string(),
@@ -164,6 +169,22 @@ async fn run_session(
     }))
     .await
     .context("发送 StartWorkConn 失败")?;
+
+    // 官方 frps 在 StartWorkConn 之后包 libio encryption/compression。
+    if use_encryption || use_compression {
+        let wire = conn.version();
+        let udp_binary = conn.udp_codec_is_binary();
+        let (stream, leftover) = conn.into_stream();
+        let key =
+            use_encryption.then(|| nfrp_common::frp::v1::derive_key(sec.auth_cfg.token.as_bytes()));
+        let wrapped = nfrp_common::frp::proxy_stream::ProxyStream::new(
+            nfrp_common::frp::stream::PrefixedStream::new(leftover, stream),
+            key,
+            use_compression,
+        );
+        conn = FrpConn::new(Box::pin(wrapped), wire);
+        conn.set_udp_codec(udp_binary);
+    }
 
     // 公网 UDP 报文 → 队列 → 工作连接。
     // FrpConn 是单所有者，所以读写都收敛在本任务的 select 里，避免加锁。

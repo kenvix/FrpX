@@ -368,6 +368,7 @@ impl Bridge {
             // 升级（WebSocket 之类）：101 之后这条连接就是**裸字节**，
             // 不再是 HTTP 了，后面只需双向对拷。
             let switched = upgrading && resp.start_token(1) == Some("101");
+            let upgrade_value = resp.get("upgrade").map(str::to_string);
 
             // 响应既没有 Content-Length、也不是 chunked、也不是 1xx/204/304 时，
             // 只能靠关连接来表示"体到这儿结束"。必须**在写响应头之前**告诉客户端。
@@ -388,7 +389,12 @@ impl Bridge {
             //
             // 顺序：**先剥、再写我们自己的 `Connection`**（否则刚写的会被剥掉）。
             nfrp_common::http_relay::strip_hop_by_hop(&mut resp);
-            if !keep {
+            if switched {
+                resp.set("Connection", "Upgrade");
+                if let Some(v) = &upgrade_value {
+                    resp.set("Upgrade", v);
+                }
+            } else if !keep {
                 resp.set("Connection", "close");
             }
 
@@ -397,6 +403,15 @@ impl Bridge {
 
             if switched {
                 debug!(proxy = %ctx.proxy_name, "协议升级成功，转入裸流对拷");
+                let early_client = io.take_buffered();
+                if !early_client.is_empty() {
+                    up.stream.write_all(&early_client).await?;
+                }
+                let early_upstream = up.take_buffered();
+                if !early_upstream.is_empty() {
+                    io.stream.write_all(&early_upstream).await?;
+                }
+                io.stream.flush().await?;
                 util::relay_between(&mut io.stream, &mut up.stream).await?;
                 return Ok(());
             }

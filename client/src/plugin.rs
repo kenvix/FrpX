@@ -40,7 +40,12 @@ pub enum Plugin {
     /// SOCKS5 代理：支持 no-auth 与用户名密码两种方式，仅 CONNECT。
     Socks5 { user: String, passwd: String },
     /// 静态文件服务器。
-    StaticFile { root: PathBuf, strip_prefix: String },
+    StaticFile {
+        root: PathBuf,
+        strip_prefix: String,
+        user: String,
+        passwd: String,
+    },
     /// HTTP 桥接：`http2http` / `http2https` / `https2http` / `https2https` / `tls2raw`。
     Bridge(crate::plugin_bridge::Bridge),
     /// Unix 域套接字（仅 Unix 平台）。
@@ -76,6 +81,8 @@ impl Plugin {
                 Ok(Plugin::StaticFile {
                     root: PathBuf::from(&p.plugin_local_path),
                     strip_prefix: p.plugin_strip_prefix.clone(),
+                    user: p.plugin_user.clone(),
+                    passwd: p.plugin_passwd.clone(),
                 })
             }
             "unix_domain_socket" | "unixdomainsocket" => {
@@ -114,8 +121,22 @@ impl Plugin {
             Plugin::Socks5 { user, passwd } => {
                 socks5::serve(stream, leftover, &user, &passwd).await
             }
-            Plugin::StaticFile { root, strip_prefix } => {
-                static_file::serve(stream, leftover, &root, &strip_prefix, ctx.proxy_name).await
+            Plugin::StaticFile {
+                root,
+                strip_prefix,
+                user,
+                passwd,
+            } => {
+                static_file::serve(
+                    stream,
+                    leftover,
+                    &root,
+                    &strip_prefix,
+                    &user,
+                    &passwd,
+                    ctx.proxy_name,
+                )
+                .await
             }
             // 桥接类插件（http2*/https2*/tls2raw）失败多半是**用户配错了**：
             // 拿明文 HTTP 去连 https2http、或上游没起。工作连接收尾只按 debug
@@ -522,15 +543,36 @@ mod static_file {
         leftover: Vec<u8>,
         root: &Path,
         strip_prefix: &str,
+        user: &str,
+        passwd: &str,
         proxy_name: &str,
     ) -> Result<()> {
         let mut io = Io::new(stream, leftover);
         let request_line = io.line().await?;
-        // 跳过剩余头部（这个插件不关心）
+        let mut auth: Option<String> = None;
         loop {
             let l = io.line().await?;
             if l.is_empty() {
                 break;
+            }
+            if let Some((k, v)) = l.split_once(':') {
+                if k.trim().eq_ignore_ascii_case("authorization") {
+                    auth = Some(v.trim().to_string());
+                }
+            }
+        }
+        if !user.is_empty() || !passwd.is_empty() {
+            let expected = format!("{user}:{passwd}");
+            let ok = nfrp_common::http1::basic_auth(auth.as_deref())
+                .is_some_and(|v| nfrp_common::http1::constant_time_eq(&v, &expected));
+            if !ok {
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                io.inner
+                    .write_all(
+                        b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"Restricted\"\r\nContent-Type: text/plain\r\nContent-Length: 12\r\nConnection: close\r\n\r\nUnauthorized\n",
+                    )
+                    .await?;
+                return Ok(());
             }
         }
 

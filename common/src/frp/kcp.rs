@@ -786,7 +786,7 @@ pub struct KcpStream {
     /// 字节流语义必须跟 TcpStream 一致：读多少算多少，剩下的留着下次给。
     pending: Bytes,
     /// 应用 → 驱动：待发送的应用数据。
-    tx: UnboundedSender<Bytes>,
+    tx: mpsc::Sender<Bytes>,
     task: Option<tokio::task::JoinHandle<()>>,
     /// 独占 socket 时的收包任务（服务端共享端口时没有它）。
     reader: Option<tokio::task::JoinHandle<()>>,
@@ -876,7 +876,7 @@ impl KcpStream {
         let fallback: std::net::SocketAddr = "127.0.0.1:0".parse().expect("硬编码地址必然合法");
         let mut peer = cands.first().copied().unwrap_or(fallback);
         let (app_tx, app_rx) = mpsc::unbounded_channel();
-        let (net_tx, mut net_rx) = mpsc::unbounded_channel::<Bytes>();
+        let (net_tx, mut net_rx) = mpsc::channel::<Bytes>(64);
 
         let task = tokio::spawn(async move {
             let mut tick = interval(TICK);
@@ -1255,21 +1255,38 @@ impl AsyncRead for KcpStream {
 impl AsyncWrite for KcpStream {
     fn poll_write(
         self: std::pin::Pin<&mut Self>,
-        _cx: &mut std::task::Context<'_>,
+        cx: &mut std::task::Context<'_>,
         buf: &[u8],
     ) -> std::task::Poll<std::io::Result<usize>> {
+        let this = self.get_mut();
         // KCP 一条消息的接收上限是 64 KiB；写端必须按同一上限切分，
         // 否则 yamux/relay 的 128 KiB 写入会被接收端整条丢弃。
         let n = buf.len().min(MAX_RECV_MSG);
         if n == 0 {
             return std::task::Poll::Ready(Ok(0));
         }
-        match self.tx.send(Bytes::copy_from_slice(&buf[..n])) {
-            Ok(()) => std::task::Poll::Ready(Ok(n)),
-            Err(_) => std::task::Poll::Ready(Err(std::io::Error::new(
-                std::io::ErrorKind::BrokenPipe,
-                "KCP 通道已关闭",
-            ))),
+        match this.tx.try_reserve() {
+            Ok(permit) => {
+                permit.send(Bytes::copy_from_slice(&buf[..n]));
+                std::task::Poll::Ready(Ok(n))
+            }
+            Err(mpsc::error::TrySendError::Full(())) => {
+                // 队列满：注册一个等待（reserve 成功即唤醒），不要无界堆积。
+                let tx = this.tx.clone();
+                let waker = cx.waker().clone();
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn(async move {
+                        let _ = tx.reserve().await;
+                        waker.wake();
+                    });
+                } else {
+                    cx.waker().wake_by_ref();
+                }
+                std::task::Poll::Pending
+            }
+            Err(mpsc::error::TrySendError::Closed(())) => std::task::Poll::Ready(Err(
+                std::io::Error::new(std::io::ErrorKind::BrokenPipe, "KCP 通道已关闭"),
+            )),
         }
     }
 

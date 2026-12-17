@@ -79,9 +79,22 @@ async fn work_conn_flow(
     // SUDP（secret UDP）的数据面与普通 UDP 完全一致——都是一条专用工作连接
     // 上跑 UdpPacket 帧；差别只在它没有公网端口、访问方走 visitor 通道进来。
     if matches!(proxy.proxy_type.as_str(), "udp" | "sudp") {
-        // 工作连接握手后是裸字节流，这里重新包一层帧读写器
-        // （工作连接本身不加密，所以直接 new 即可）。
-        let mut udp_conn = FrpConn::new(work, link.wire);
+        let mut udp_stream: nfrp_common::frp::stream::BoxStream = if leftover.is_empty() {
+            work
+        } else {
+            Box::pin(nfrp_common::frp::stream::PrefixedStream::new(
+                leftover, work,
+            ))
+        };
+        let eff_enc = proxy.use_encryption || link.cfg.use_encryption;
+        let eff_comp = proxy.use_compression || link.cfg.use_compression;
+        if eff_enc || eff_comp {
+            let key = eff_enc.then(|| nfrp_common::frp::v1::derive_key(link.cfg.token.as_bytes()));
+            udp_stream = Box::pin(nfrp_common::frp::proxy_stream::ProxyStream::new(
+                udp_stream, key, eff_comp,
+            ));
+        }
+        let mut udp_conn = FrpConn::new(udp_stream, link.wire);
         udp_conn.set_udp_codec(link.udp_binary.load(std::sync::atomic::Ordering::Relaxed));
         return udp_proxy::run(
             udp_conn,

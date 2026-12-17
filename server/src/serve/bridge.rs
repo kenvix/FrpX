@@ -252,9 +252,20 @@ pub(super) fn spawn_sudp_bridge(
     work: WorkItem,
     registry: Arc<Registry>,
     proxy_name: String,
+    use_encryption: bool,
+    use_compression: bool,
 ) {
     tokio::spawn(async move {
-        if let Err(e) = sudp_bridge(conn, work, &registry, proxy_name).await {
+        if let Err(e) = sudp_bridge(
+            conn,
+            work,
+            &registry,
+            proxy_name,
+            use_encryption,
+            use_compression,
+        )
+        .await
+        {
             debug!("SUDP 转发结束：{e:#}");
         }
     });
@@ -265,6 +276,8 @@ async fn sudp_bridge(
     work: WorkItem,
     registry: &Arc<Registry>,
     proxy_name: String,
+    use_encryption: bool,
+    use_compression: bool,
 ) -> Result<()> {
     let mut provider_conn = work.conn;
 
@@ -286,6 +299,22 @@ async fn sudp_bridge(
         }))
         .await
         .context("发送 StartWorkConn 失败")?;
+
+    if use_encryption || use_compression {
+        let wire = provider_conn.version();
+        let udp_binary = provider_conn.udp_codec_is_binary();
+        let (stream, leftover) = provider_conn.into_stream();
+        let key = use_encryption.then(|| {
+            nfrp_common::frp::v1::derive_key(registry.security().auth_cfg.token.as_bytes())
+        });
+        let wrapped = nfrp_common::frp::proxy_stream::ProxyStream::new(
+            nfrp_common::frp::stream::PrefixedStream::new(leftover, stream),
+            key,
+            use_compression,
+        );
+        provider_conn = FrpConn::new(Box::pin(wrapped), wire);
+        provider_conn.set_udp_codec(udp_binary);
+    }
 
     // UDP 编码用每条连接**自己**协商出来的值：visitor 连接在握手时定，
     //   provider 工作连接在 `handle_work` 里已从控制会话继承。这里再覆盖一次

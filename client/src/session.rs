@@ -660,10 +660,18 @@ pub(crate) async fn run_session(deps: SessionDeps) -> Result<()> {
                 .await;
             }
             _ = ticker.tick() => {
-                conn.send_msg(&FrpMessage::Ping(Ping {
-                    timestamp: util::now_unix_secs() as i64,
-                    ..Default::default()
-                }))
+                let ts = util::now_unix_secs() as i64;
+                let mut ping = Ping { timestamp: ts, ..Default::default() };
+                if cfg
+                    .auth
+                    .additional_scopes
+                    .iter()
+                    .any(|s| s == "HeartBeats")
+                {
+                    let cred = current_credential(&cfg, &token_source).await?;
+                    ping.privilege_key = cred.wire_value(ts);
+                }
+                conn.send_msg(&FrpMessage::Ping(ping))
                 .await?;
                 if last_pong.elapsed() > Duration::from_secs(cfg.heartbeat_timeout) {
                     bail!("{} 秒未收到 Pong，判定连接已死", cfg.heartbeat_timeout);
