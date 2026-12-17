@@ -380,26 +380,22 @@ impl<S> WsStream<S> {
     }
 }
 
-/// 从 `raw` 里尽力解析出一个帧；返回 `Ok(None)` 表示数据还不够。
+/// 已解析出的帧头（不含载荷）。
+struct FrameHeader {
+    opcode: u8,
+    fin: bool,
+    payload_len: usize,
+    /// 载荷起点（帧头 + 掩码键）。
+    payload_offset: usize,
+    mask: Option<[u8; 4]>,
+}
+
+/// 解析帧头；数据还不够时返回 `Ok(None)`，其余校验（RSV / 掩码方向 / 长度 /
+/// 控制帧上限）与旧 `take_frame` 一致、只看已经到手的字节。
 ///
-/// `our_role_is_client`：**本端**是不是客户端。
-/// RFC 6455 §5.1 对掩码位的规定是**方向性**的、且都是 MUST：
-///
-/// * 客户端 → 服务端的帧**必须**带掩码（不掩码 ⇒ 报错关闭连接）；
-/// * 服务端 → 客户端的帧**必须不**带掩码（带了 ⇒ 同样报错）。
-///
-/// 原先只读掩码位用于"要不要异或"，
-/// **从不校验它**，于是未掩码的客户端帧被照常处理（实弹 `tmp/audit4g/g8_ws_mask.py`：
-/// 发一个 `masked=False` 的 Login 帧，服务端照回 `LoginResp`）。
-///
-/// 严重度为什么只算"低"：NFrp 自实现的 WS 不面向浏览器（没有"中间层缓存投毒"
-/// 那个经典面），所以不掩码本身不直接可利用。但它是**协议强制项**，
-/// 而且"服务端接受未掩码帧"会让它偏离 RFC —— 任何按 RFC 实现的中间设备
-/// 都可能与它产生理解差异。修它成本极低，没有理由留着。
-fn take_frame(
-    buf: &mut Vec<u8>,
-    our_role_is_client: bool,
-) -> WsResult<Option<(u8, bool, Vec<u8>)>> {
+/// 抽出来是为了让「完整帧」与「EOF 时的截断帧」共用同一份帧头校验，
+/// 避免两条路径的规则漂移。
+fn parse_frame_header(buf: &[u8], our_role_is_client: bool) -> WsResult<Option<FrameHeader>> {
     if buf.len() < 2 {
         return Ok(None);
     }
@@ -425,27 +421,24 @@ fn take_frame(
         ));
     }
 
-    let mut need = 2;
-    let payload_len = match len7 {
+    let (payload_len, header_len) = match len7 {
         126 => {
             if buf.len() < 4 {
                 return Ok(None);
             }
-            need += 2;
-            u16::from_be_bytes([buf[2], buf[3]]) as usize
+            (u16::from_be_bytes([buf[2], buf[3]]) as usize, 4)
         }
         127 => {
             if buf.len() < 10 {
                 return Ok(None);
             }
-            need += 8;
             let v = u64::from_be_bytes(buf[2..10].try_into().unwrap());
             if v > MAX_FRAME as u64 {
                 return Err(WsError::Protocol(format!("帧载荷 {v} 超过上限")));
             }
-            v as usize
+            (v as usize, 10)
         }
-        n => n,
+        n => (n, 2),
     };
     if payload_len > MAX_FRAME {
         return Err(WsError::Protocol(format!(
@@ -467,25 +460,106 @@ fn take_frame(
             "控制帧（opcode {opcode:#x}）载荷 {payload_len} 超过 {MAX_CONTROL_PAYLOAD} 字节上限（RFC 6455 §5.5）"
         )));
     }
-    let mask_len = if masked { 4 } else { 0 };
-    if buf.len() < need + mask_len + payload_len {
-        return Ok(None);
-    }
+
     let mask = if masked {
-        let m = buf[need..need + 4].to_vec();
-        need += 4;
+        if buf.len() < header_len + 4 {
+            return Ok(None);
+        }
+        let mut m = [0u8; 4];
+        m.copy_from_slice(&buf[header_len..header_len + 4]);
         Some(m)
     } else {
         None
     };
-    let mut payload = buf[need..need + payload_len].to_vec();
-    if let Some(m) = mask {
+    let payload_offset = header_len + if masked { 4 } else { 0 };
+    Ok(Some(FrameHeader {
+        opcode,
+        fin,
+        payload_len,
+        payload_offset,
+        mask,
+    }))
+}
+
+/// 从 `raw` 里尽力解析出一个帧；返回 `Ok(None)` 表示数据还不够。
+///
+/// `our_role_is_client`：**本端**是不是客户端。
+/// RFC 6455 §5.1 对掩码位的规定是**方向性**的、且都是 MUST：
+///
+/// * 客户端 → 服务端的帧**必须**带掩码（不掩码 ⇒ 报错关闭连接）；
+/// * 服务端 → 客户端的帧**必须不**带掩码（带了 ⇒ 同样报错）。
+///
+/// 原先只读掩码位用于"要不要异或"，
+/// **从不校验它**，于是未掩码的客户端帧被照常处理（实弹 `tmp/audit4g/g8_ws_mask.py`：
+/// 发一个 `masked=False` 的 Login 帧，服务端照回 `LoginResp`）。
+///
+/// 严重度为什么只算"低"：NFrp 自实现的 WS 不面向浏览器（没有"中间层缓存投毒"
+/// 那个经典面），所以不掩码本身不直接可利用。但它是**协议强制项**，
+/// 而且"服务端接受未掩码帧"会让它偏离 RFC —— 任何按 RFC 实现的中间设备
+/// 都可能与它产生理解差异。修它成本极低，没有理由留着。
+fn take_frame(
+    buf: &mut Vec<u8>,
+    our_role_is_client: bool,
+) -> WsResult<Option<(u8, bool, Vec<u8>)>> {
+    let Some(h) = parse_frame_header(buf, our_role_is_client)? else {
+        return Ok(None);
+    };
+    if buf.len() < h.payload_offset + h.payload_len {
+        return Ok(None);
+    }
+    let mut payload = buf[h.payload_offset..h.payload_offset + h.payload_len].to_vec();
+    if let Some(m) = h.mask {
         for (i, b) in payload.iter_mut().enumerate() {
             *b ^= m[i % 4];
         }
     }
-    buf.drain(..need + payload_len);
-    Ok(Some((opcode, fin, payload)))
+    buf.drain(..h.payload_offset + h.payload_len);
+    Ok(Some((h.opcode, h.fin, payload)))
+}
+
+/// 底层流在帧中途 EOF 时，从 `raw` 里取出**已经收到的**数据帧载荷（已解掩码）。
+///
+/// 旧行为是只要 `take_frame` 还没凑齐一整帧，就直接把 `raw` 丢掉并报 EOF
+/// ⇒ 对端已发出的那部分载荷凭空消失。现在：
+///
+/// * `Ok(None)`：`raw` 为空，是干净的 EOF；
+/// * `Ok(Some(payload))`：至少收到了一部分数据帧载荷，先交付它，下一次
+///   `poll_read` 再报 EOF；
+/// * `Err(..)`：帧头 / 控制帧被截断，或一个数据帧的载荷**一字节都没收到**，
+///   按 `InvalidData` 上报（不能静默当正常 EOF）。
+fn truncated_frame_payload(buf: &[u8], our_role_is_client: bool) -> WsResult<Option<Vec<u8>>> {
+    if buf.is_empty() {
+        return Ok(None);
+    }
+    let Some(h) = parse_frame_header(buf, our_role_is_client)? else {
+        return Err(WsError::Protocol(format!(
+            "WebSocket 帧头在 EOF 处被截断（仅收到 {} 字节）",
+            buf.len()
+        )));
+    };
+    if !matches!(h.opcode, OP_BINARY | OP_TEXT | OP_CONT) {
+        return Err(WsError::Protocol(format!(
+            "WebSocket 控制帧（opcode {:#x}）在 EOF 处被截断",
+            h.opcode
+        )));
+    }
+    let available = buf
+        .len()
+        .saturating_sub(h.payload_offset)
+        .min(h.payload_len);
+    if available == 0 {
+        return Err(WsError::Protocol(format!(
+            "WebSocket 帧载荷在 EOF 处被截断（声明 {} 字节，收到 0 字节）",
+            h.payload_len
+        )));
+    }
+    let mut payload = buf[h.payload_offset..h.payload_offset + available].to_vec();
+    if let Some(m) = h.mask {
+        for (i, b) in payload.iter_mut().enumerate() {
+            *b ^= m[i % 4];
+        }
+    }
+    Ok(Some(payload))
 }
 
 /// 组一个帧（含掩码处理）。
@@ -628,9 +702,29 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for WsStream<S> {
                 Poll::Ready(Ok(())) => {
                     let filled = rb.filled().len();
                     if filled == 0 {
-                        // 底层 EOF：当作流正常结束（对端没发 Close 也算）
+                        // 底层 EOF：当作流结束（对端没发 Close 也算）。
+                        //
+                        // 但 EOF 之前 `raw` 里可能还躺着半帧：旧实现直接
+                        // `closed = true` 返回 EOF，**已收到的载荷被整段丢掉**。
+                        // 这里先把截断帧里已经拿到的数据载荷交出去，下一次
+                        // poll 再报 EOF（帧头 / 控制帧截断则报 InvalidData）。
                         this.closed = true;
-                        return Poll::Ready(Ok(()));
+                        return match truncated_frame_payload(&this.raw, this.is_client) {
+                            Ok(None) => Poll::Ready(Ok(())),
+                            Ok(Some(payload)) => {
+                                this.raw.clear();
+                                let n = payload.len().min(buf.remaining());
+                                buf.put_slice(&payload[..n]);
+                                if n < payload.len() {
+                                    this.rx = payload[n..].to_vec();
+                                }
+                                Poll::Ready(Ok(()))
+                            }
+                            Err(e) => Poll::Ready(Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                e.to_string(),
+                            ))),
+                        };
                     }
                     if this.raw.len() + filled > MAX_FRAME * 2 {
                         return Poll::Ready(Err(io::Error::new(
@@ -1219,5 +1313,129 @@ mod tests {
             .expect("不带掩码应当能解")
             .expect("应当解出一帧");
         assert_eq!(got, b"hi");
+    }
+
+    // ------------------------------------------------------------------
+    // 帧中途 EOF 的截断处理（Round 9）
+    // ------------------------------------------------------------------
+
+    /// 客户端发来的**带掩码**帧在载荷中途被截断（随后底层 EOF）：
+    /// 已收到的那部分载荷必须解掩码后交付，不能连整帧一起丢掉。
+    #[tokio::test]
+    async fn truncated_masked_client_frame_delivers_received_payload_before_eof() {
+        use tokio::io::AsyncWriteExt;
+
+        let payload = b"client-masked-truncated-payload".to_vec();
+        let frame = build_frame(OP_BINARY, &payload, true);
+        let cut = frame.len() - 7;
+        assert!(cut > 6, "至少应保留完整帧头 + 掩码键 + 部分载荷");
+
+        let (mut raw_client, server_io) = tokio::io::duplex(64 * 1024);
+        raw_client.write_all(&frame[..cut]).await.unwrap();
+        drop(raw_client); // 底层 EOF
+
+        let mut server = WsStream::new(server_io, false, Vec::new());
+        let mut got = Vec::new();
+        server
+            .read_to_end(&mut got)
+            .await
+            .expect("截断帧必须交付已收到的载荷，而不是报 EOF 丢掉");
+        assert_eq!(
+            got,
+            &payload[..payload.len() - 7],
+            "带掩码的客户端帧：已收到的字节必须按掩码键正确还原"
+        );
+    }
+
+    /// 反方向：服务端发来的**未掩码**帧被截断，客户端也必须先交付部分载荷再 EOF。
+    #[tokio::test]
+    async fn truncated_unmasked_server_frame_delivers_received_payload_before_eof() {
+        use tokio::io::AsyncWriteExt;
+
+        let payload = b"server-unmasked-truncated-payload".to_vec();
+        let frame = build_frame(OP_BINARY, &payload, false);
+        let cut = frame.len() - 5;
+
+        let (mut raw_server, client_io) = tokio::io::duplex(64 * 1024);
+        raw_server.write_all(&frame[..cut]).await.unwrap();
+        drop(raw_server);
+
+        let mut client = WsStream::new(client_io, true, Vec::new());
+        let mut got = Vec::new();
+        client
+            .read_to_end(&mut got)
+            .await
+            .expect("截断帧必须交付已收到的载荷");
+        assert_eq!(got, &payload[..payload.len() - 5]);
+    }
+
+    /// 完整帧后面的**下一个**帧被截断时，两条帧的数据都要保留。
+    #[tokio::test]
+    async fn complete_frame_followed_by_truncated_frame_keeps_both() {
+        use tokio::io::AsyncWriteExt;
+
+        let first = b"complete-frame".to_vec();
+        let second = b"truncated-second-frame".to_vec();
+        let mut raw = build_frame(OP_BINARY, &first, true);
+        let second_frame = build_frame(OP_BINARY, &second, true);
+        let cut = second_frame.len() - 4;
+        raw.extend_from_slice(&second_frame[..cut]);
+
+        let (mut raw_client, server_io) = tokio::io::duplex(64 * 1024);
+        raw_client.write_all(&raw).await.unwrap();
+        drop(raw_client);
+
+        let mut server = WsStream::new(server_io, false, Vec::new());
+        let mut got = Vec::new();
+        server.read_to_end(&mut got).await.unwrap();
+        let mut want = first.clone();
+        want.extend_from_slice(&second[..second.len() - 4]);
+        assert_eq!(got, want, "完整帧与截断帧的已收到载荷都不能丢");
+    }
+
+    /// 截断在帧头 / 掩码键里（拿不到任何载荷字节）或控制帧被截断时，
+    /// 不能静默当正常 EOF；必须以 InvalidData 上报。
+    #[tokio::test]
+    async fn truncated_header_is_invalid_data_not_silent_eof() {
+        use tokio::io::AsyncWriteExt;
+
+        let payload = b"no-payload-bytes-received".to_vec();
+        let masked = build_frame(OP_BINARY, &payload, true);
+        // 4 字节：通用帧头 2 字节 + 掩码键只到了一半。
+        let header_only = &masked[..4];
+        let (mut raw_client, server_io) = tokio::io::duplex(64 * 1024);
+        raw_client.write_all(header_only).await.unwrap();
+        drop(raw_client);
+        let mut server = WsStream::new(server_io, false, Vec::new());
+        let err = server
+            .read_to_end(&mut Vec::new())
+            .await
+            .expect_err("帧头被截断必须报错，不能静默 EOF");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData, "{err}");
+
+        // 完整帧头 + 掩码键但载荷 0 字节（截断在载荷之前）。
+        let header_and_mask = &masked[..6];
+        let (mut raw_client, server_io) = tokio::io::duplex(64 * 1024);
+        raw_client.write_all(header_and_mask).await.unwrap();
+        drop(raw_client);
+        let mut server = WsStream::new(server_io, false, Vec::new());
+        let err = server
+            .read_to_end(&mut Vec::new())
+            .await
+            .expect_err("一字节载荷都没收到时不能静默 EOF");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData, "{err}");
+
+        // 控制帧（Ping）被截断：虽然没有业务载荷，也必须报 InvalidData。
+        let mut ping = build_frame(OP_PING, b"ping", true);
+        ping.truncate(ping.len() - 1);
+        let (mut raw_client, server_io) = tokio::io::duplex(64 * 1024);
+        raw_client.write_all(&ping).await.unwrap();
+        drop(raw_client);
+        let mut server = WsStream::new(server_io, false, Vec::new());
+        let err = server
+            .read_to_end(&mut Vec::new())
+            .await
+            .expect_err("截断的控制帧必须报错");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData, "{err}");
     }
 }

@@ -13,7 +13,11 @@
 //! `close_proxy_by_name` 是唯一的回收写者；`PortClaim::Fresh` 才 bind，
 //! `Joined` 只复用已有监听器。
 
-use std::{sync::Arc, time::Instant};
+use std::{
+    future::Future,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use anyhow::{anyhow, Context, Result};
 use nfrp_common::{config::ServerConfig, util};
@@ -682,9 +686,36 @@ async fn register_vhost(
 }
 
 async fn proxy_accept_loop(listener: TcpListener, remote_port: u16, registry: Arc<Registry>) {
+    proxy_accept_loop_with(|| listener.accept(), remote_port, registry).await;
+}
+
+/// accept 连续失败后的重试间隔：5ms 起指数退避，封顶 1s。
+///
+/// 上游 frp 对 accept 错误同样是「记日志 → sleep → 继续」而不是退出监听
+/// 循环。`EMFILE` / `ENFILE` 这类错误往往是瞬态资源不足：立刻重试会把 CPU
+/// 打满，永久 `break` 则让整个端口从此拒绝所有连接（且注册表还以为它在）。
+const ACCEPT_BACKOFF_INITIAL: Duration = Duration::from_millis(5);
+const ACCEPT_BACKOFF_MAX: Duration = Duration::from_secs(1);
+
+fn accept_backoff(consecutive_failures: u32) -> Duration {
+    let shift = consecutive_failures.saturating_sub(1).min(16);
+    ACCEPT_BACKOFF_INITIAL
+        .saturating_mul(1u32 << shift)
+        .min(ACCEPT_BACKOFF_MAX)
+}
+
+/// accept 循环本体。`accept` 参数化成闭包，测试才能注入一次 `EMFILE` 这类
+/// 无法在单测里真实制造的错误。
+async fn proxy_accept_loop_with<F, Fut>(mut accept: F, remote_port: u16, registry: Arc<Registry>)
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = std::io::Result<(tokio::net::TcpStream, std::net::SocketAddr)>>,
+{
+    let mut consecutive_failures: u32 = 0;
     loop {
-        match listener.accept().await {
+        match accept().await {
             Ok((stream, peer)) => {
+                consecutive_failures = 0;
                 // **数据面也要过 ACL**。
                 //
                 // # 原先为什么错了
@@ -807,8 +838,16 @@ async fn proxy_accept_loop(listener: TcpListener, remote_port: u16, registry: Ar
                 admit_user(user, &client, &registry);
             }
             Err(e) => {
-                tracing::error!(port = remote_port, "监听失败：{e}");
-                break;
+                consecutive_failures = consecutive_failures.saturating_add(1);
+                let delay = accept_backoff(consecutive_failures);
+                tracing::error!(
+                    port = remote_port,
+                    error = %e,
+                    failures = consecutive_failures,
+                    retry_in_ms = delay.as_millis() as u64,
+                    "监听 accept 失败，退避后继续监听"
+                );
+                tokio::time::sleep(delay).await;
             }
         }
     }
@@ -828,6 +867,7 @@ mod tests {
         security::{Role, RoleConfig},
     };
     use std::time::Duration;
+    use tokio::time::timeout;
 
     fn test_client(registry: &Registry, user: &str, conn: Limit) -> Arc<ClientState> {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<CtrlCmd>();
@@ -1191,5 +1231,75 @@ mod tests {
             "client 模式应由 frpc 限流，frps 不能重复限流"
         );
         close_proxy_by_name(&registry, &server_client, "bw-client");
+    }
+
+    #[test]
+    fn accept_backoff_grows_and_caps() {
+        assert_eq!(accept_backoff(1), Duration::from_millis(5));
+        assert_eq!(accept_backoff(2), Duration::from_millis(10));
+        assert_eq!(accept_backoff(3), Duration::from_millis(20));
+        assert_eq!(
+            accept_backoff(100),
+            Duration::from_secs(1),
+            "退避必须封顶在 1s，不能无限增长"
+        );
+    }
+
+    /// Round 9：accept 的一次错误（如 EMFILE）不能让整个 TCP 监听循环退出。
+    /// 注入一次错误后，循环必须退避重试，并在下一个 accept 正常工作；
+    /// 旧实现 `break` 后这个端口就再也收不到连接（注册表却还挂着它）。
+    #[tokio::test]
+    async fn accept_error_backs_off_and_keeps_accepting() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let registry = Arc::new(Registry::unlimited());
+        let listener = Arc::new(TcpListener::bind("127.0.0.1:0").await.expect("bind"));
+        let addr = listener.local_addr().unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+
+        let calls2 = calls.clone();
+        let listener2 = listener.clone();
+        let handle = tokio::spawn(proxy_accept_loop_with(
+            move || {
+                let calls2 = calls2.clone();
+                let listener2 = listener2.clone();
+                async move {
+                    let n = calls2.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 {
+                        // EMFILE 的错误码（Linux 24；Windows 上等价的
+                        // WSAEMFILE 是 10024，这里只用作注入的任意错误）。
+                        Err(std::io::Error::from_raw_os_error(24))
+                    } else {
+                        listener2.accept().await
+                    }
+                }
+            },
+            0,
+            registry,
+        ));
+
+        // 第一次 accept 返回错误后，循环必须继续调用第二次 accept。
+        timeout(Duration::from_secs(2), async {
+            while calls.load(Ordering::SeqCst) < 2 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("accept 报错后必须继续重试，而不是退出整个监听循环");
+
+        // 让第二次 accept 成功返回；随后循环应再次调用 accept（calls → 3）。
+        let _client = tokio::net::TcpStream::connect(addr)
+            .await
+            .expect("连接监听端口");
+        timeout(Duration::from_secs(2), async {
+            while calls.load(Ordering::SeqCst) < 3 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("accept 成功后应继续接受后续连接");
+
+        handle.abort();
+        let _ = handle.await;
     }
 }

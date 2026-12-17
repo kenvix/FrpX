@@ -33,6 +33,13 @@ pub fn random_identity_secret() -> String {
 
 /// NLink 配置里 `resume_ttl = 0` 的文档默认值（秒）。
 pub const DEFAULT_RESUME_TTL_SECS: u64 = 30;
+/// 一次性续传令牌的最短有效期（秒）。
+///
+/// 令牌要覆盖的是"会话还活着、随时可能断线"的整段时期，而 `resume_ttl`
+/// 只是**断线后**保留暂停会话的窗口。若令牌有效期只有 `resume_ttl`，
+/// 任何活得比它久的会话断线时手里就只剩过期令牌。这里给一个至少 1 小时的
+/// 宽限期，并由控制循环在过半时滚动重签（见 `control.rs`）。
+pub const MIN_RESUME_TOKEN_TTL_SECS: u64 = 3600;
 /// NLink 配置里 `identity_ttl = 0` 的文档默认值（秒）。
 pub const DEFAULT_IDENTITY_TTL_SECS: u64 = 300;
 
@@ -146,6 +153,31 @@ impl NLinkRuntime {
         effective_resume_ttl(self.cfg.resume_ttl)
     }
 
+    /// 一次性续传令牌的有效期（秒）。
+    ///
+    /// # 为什么不是 `resume_ttl` 本身
+    ///
+    /// `resume_ttl` 是**控制连接断开后保留暂停会话的窗口**；续传令牌却是在
+    /// **登录时**签发、由客户端一直攥到下次断线。若令牌也只活 `resume_ttl`，
+    /// 会话一旦活得比 `resume_ttl` 久（默认 30 秒！），断线时手里的令牌早已
+    /// 过期，续传就永远无法命中。
+    ///
+    /// 现在令牌有效期取 `max(2 × resume_ttl, 1 小时)`：正常长度的会话整段
+    /// 都持有有效令牌；更长的会话由控制循环在用掉一半有效期时通过
+    /// `ResumeResp` 滚动重签（见 `control.rs::refresh_resume_token_if_due`）。
+    /// 因此任意时刻断线，手里最新令牌的剩余寿命都还够覆盖整个 `resume_ttl`
+    /// 的暂停窗口。
+    pub fn resume_token_ttl_secs(&self) -> u64 {
+        self.resume_ttl_secs()
+            .saturating_mul(2)
+            .max(MIN_RESUME_TOKEN_TTL_SECS)
+    }
+
+    /// 一次性续传令牌的有效期。
+    pub fn resume_token_ttl(&self) -> Duration {
+        Duration::from_secs(self.resume_token_ttl_secs())
+    }
+
     /// 身份令牌有效期（已应用 0=>默认 300 与 `[30, 3600]` 边界）。
     pub fn identity_ttl(&self) -> Duration {
         Duration::from_secs(self.identity_ttl_secs())
@@ -200,6 +232,10 @@ pub async fn try_knock(
 /// 签发并登记一张一次性续传令牌，返回令牌原文。
 ///
 /// 返回 `None` 表示当前配置没开续传能力，不需要令牌。
+///
+/// `ttl_secs` 应传 [`NLinkRuntime::resume_token_ttl_secs`]（=
+/// `max(2 × resume_ttl, 1 小时)`），而不是 `resume_ttl` 本身：令牌要在整个
+/// 会话期间滚动有效。
 ///
 /// # 为什么在登录成功时就签发
 ///
@@ -474,6 +510,15 @@ mod tests {
                 rt.resume_ttl_secs(),
                 expected_resume,
                 "签发续传令牌用的秒数必须与生效 TTL 一致"
+            );
+            assert_eq!(
+                rt.resume_token_ttl_secs(),
+                (expected_resume * 2).max(MIN_RESUME_TOKEN_TTL_SECS),
+                "续传令牌有效期为 max(2×resume_ttl, 1h)（半程刷新前仍覆盖整个暂停窗口）"
+            );
+            assert_eq!(
+                rt.resume_token_ttl(),
+                Duration::from_secs((expected_resume * 2).max(MIN_RESUME_TOKEN_TTL_SECS))
             );
             assert_eq!(
                 rt.identity_ttl(),

@@ -543,6 +543,23 @@ impl ClientState {
     ///
     /// 只换"身份 + 通知通道 + 源 IP"三样东西；代理表、监听器、端口、
     /// 配额令牌全部原地保留 —— 这正是续传相对重连的全部价值。
+    ///
+    /// # 为什么必须清掉空闲工作连接
+    ///
+    /// 旧会话断线时，池里可能还躺着若干条当时空闲的**工作连接**。它们
+    /// 属于旧控制连接那一轮的 TCP 会话：断网 / 切网后对端早已失效，只是
+    /// 服务端还没收到 RST。若续传后原样保留，`submit_user` 会把续传后的
+    /// **第一条用户连接**配给其中一条死连接 —— 表现为"能续上，但第一条
+    /// 访问立刻 reset / 超时"。
+    ///
+    /// 所以续传时把空闲池整体丢弃（`WorkItem` 随 drop 归还它的
+    /// `idle_permit`），只保留**已经在排队等**的用户连接（`users` 队列）：
+    /// 它们本来就还没拿到工作连接，续传后应继续等新连接，而不是被连累丢掉。
+    /// 丢弃旧池后若还有人排队，立刻在新的控制连接上重新索要工作连接
+    /// （否则这些用户会一直等到 `userConnTimeout`）。
+    ///
+    /// 同理，`set_suspended(true)`（控制连接刚断）也会清一次空闲池：旧工作
+    /// 连接从那一刻起就不可信了，不能等续传时再清。
     pub fn rebind_control(
         &self,
         run_id: &str,
@@ -556,15 +573,45 @@ impl ClientState {
         self.resumed_session.store(true, Ordering::Relaxed);
         self.resume_epoch.fetch_add(1, Ordering::Relaxed);
         *self.resumed_at.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+
+        // 先把旧空闲工作连接整批移出锁外再 drop：WorkItem drop 会归还
+        // `idle_permit`，必须发生在后续新工作连接入池之前（尤其
+        // `maxPoolCount = 1` 时，旧条目若还占着唯一名额，新工作连接会被
+        // 当成"池已满"直接拒绝）。
+        drop(self.drain_idle_work());
+
+        // 保留 `users` 队列不动；还有人在等就把请求发给新的控制连接。
+        if self.backlog() > 0 && !self.is_stopped() {
+            self.request_work_conn();
+        }
+        // 唤醒 `acquire_work_conn` 的等待者（vhost / UDP 路径）：旧请求发给了
+        // 已断开的控制连接；让它们在新连接上重新发一次 RequestWork。
+        self.work_notify.notify_waiters();
     }
 
     /// 控制连接断开、进入续传等待窗口。
+    ///
+    /// 同时清掉旧会话的空闲工作连接并归还 `idle_permit`：它们可能已随
+    /// 控制连接一起失效。不在这里清的话，暂停窗口里一条已经通过
+    /// `is_suspended` 检查的旧 `acquire_work_conn` 等待者仍可能配到死连接，
+    /// 而且 `maxPoolCount` 的名额会被旧条目一直占着。
     pub fn set_suspended(&self, suspended: bool) {
         self.suspended.store(suspended, Ordering::Relaxed);
+        if suspended {
+            drop(self.drain_idle_work());
+            self.work_notify.notify_waiters();
+        }
     }
 
     pub fn is_suspended(&self) -> bool {
         self.suspended.load(Ordering::Relaxed)
+    }
+
+    /// 把空闲工作连接整批移出池；调用方在锁外 drop 它们，从而归还
+    /// `idle_permit`。
+    fn drain_idle_work(&self) -> Vec<WorkItem> {
+        let mut g = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+        g.work.drain(..).collect()
     }
 
     /// 被同 run_id 的新控制连接替换。旧控制循环应立即退出并释放其会话状态。
@@ -1202,6 +1249,16 @@ mod tests {
 
     /// 按指定的三档上限造一个 [`ClientState`]。
     fn client_with(conn: Limit, backlog: Limit, proxy: Limit) -> Arc<ClientState> {
+        client_with_pool(conn, backlog, proxy, 0)
+    }
+
+    /// 同 [`client_with`]，并可指定 `maxPoolCount`（空闲工作连接池上限）。
+    fn client_with_pool(
+        conn: Limit,
+        backlog: Limit,
+        proxy: Limit,
+        max_pool_count: usize,
+    ) -> Arc<ClientState> {
         let (tx, rx) = mpsc::unbounded_channel::<CtrlCmd>();
         // 必须持有 rx：tx.send() 若立即失败会掩盖真实问题
         std::mem::forget(rx);
@@ -1217,7 +1274,7 @@ mod tests {
             nfrp_common::frp::WireVersion::V1,
             conn,
             backlog,
-            0,
+            max_pool_count,
             proxy,
             "127.0.0.1".parse::<std::net::IpAddr>().unwrap(),
         ))
@@ -1422,6 +1479,117 @@ mod tests {
 
         // 排队用户仍然能正常配对（配对路径不占用空闲名额）
         assert!(matches!(c.submit_user(user("ssh", t)), Submit::Paired(_)));
+    }
+
+    /// Round 9：续传后旧会话的空闲工作连接已随断线失效。若不清理，
+    /// `submit_user` 会把续传后的第一条用户连接配给旧死连接（立刻 reset）；
+    /// 同时旧条目还占着 `maxPoolCount=1` 的唯一名额，新工作连接也会被拒。
+    /// 清池必须同时做到：旧连接丢弃、名额归还、排队用户保留。
+    #[test]
+    fn resume_clears_stale_idle_work_with_pool_count_one() {
+        let c = client_with_pool(
+            Limit::unlimited(),
+            Limit::unlimited(),
+            Limit::unlimited(),
+            1, // maxPoolCount = 1
+        );
+        let stale_at = now();
+        assert!(
+            c.submit_work(work(stale_at)).is_none(),
+            "旧会话的空闲工作连接入池"
+        );
+        assert_eq!(c.idle_work_conns(), 1);
+
+        let (tx, _rx) = mpsc::unbounded_channel::<CtrlCmd>();
+        c.rebind_control("run-resumed", tx, "127.0.0.1".parse().unwrap());
+
+        assert_eq!(
+            c.idle_work_conns(),
+            0,
+            "续传必须清掉旧会话的空闲工作连接（否则第一条用户连接会配到死连接）"
+        );
+        assert!(!c.is_suspended(), "续传后应恢复在线");
+
+        // 用户连接到来时不能再配到旧工作连接：旧池已清，应排队等新连接。
+        let user_at = now();
+        assert!(
+            matches!(
+                c.submit_user(user("first-after-resume", user_at)),
+                Submit::Queued
+            ),
+            "旧空闲工作连接已失效，续传后的第一条用户连接必须排队而不是配对"
+        );
+        assert_eq!(c.backlog(), 1);
+
+        // 新工作连接到达：必须配对这条排队用户，且是新连接（时间戳可区分）。
+        let new_at = now();
+        let paired = c
+            .submit_work(work(new_at))
+            .expect("新工作连接应配对排队用户");
+        assert_eq!(paired.user.proxy, "first-after-resume");
+        assert_eq!(
+            paired.work.at, new_at,
+            "配对到的必须是续传后的新工作连接，而不是旧池残留"
+        );
+
+        // 旧条目占用的 `maxPoolCount=1` 名额必须已归还：再入池一条空闲连接应成功。
+        assert!(
+            c.submit_work(work(new_at)).is_none(),
+            "pool_count=1 的名额必须随清旧池归还，否则新工作连接永远被拒"
+        );
+        assert_eq!(c.idle_work_conns(), 1);
+    }
+
+    /// 续传不能把已经在排队等工作的用户连接一并清掉；并且清完旧池后要
+    /// 在新的控制连接上重新索要工作连接，不能让他们干等到超时。
+    #[test]
+    fn resume_keeps_queued_users_and_requests_work() {
+        let c = dummy_client("resume-keep-users");
+        let t = now();
+        assert!(matches!(c.submit_user(user("waiting", t)), Submit::Queued));
+        assert_eq!(c.backlog(), 1);
+
+        let (tx, mut rx) = mpsc::unbounded_channel::<CtrlCmd>();
+        c.rebind_control("run-resumed", tx, "127.0.0.1".parse().unwrap());
+        assert_eq!(
+            c.backlog(),
+            1,
+            "续传只清空闲工作连接，不能丢掉正在排队的用户连接"
+        );
+        assert!(
+            matches!(rx.try_recv(), Ok(CtrlCmd::RequestWork)),
+            "续传后应为仍在排队的用户重新索要工作连接"
+        );
+
+        let paired = c
+            .submit_work(work(now()))
+            .expect("新工作连接应配对接续保留的用户");
+        assert_eq!(paired.user.proxy, "waiting");
+        assert_eq!(c.backlog(), 0);
+        assert_eq!(c.idle_work_conns(), 0);
+    }
+
+    /// 控制连接一断（`set_suspended(true)`）旧空闲工作连接就不可信了：
+    /// 必须立刻丢弃并归还 `maxPoolCount=1` 的名额，而不是等续传才清。
+    #[test]
+    fn suspend_clears_idle_work_and_releases_pool_permit() {
+        let c = client_with_pool(
+            Limit::unlimited(),
+            Limit::unlimited(),
+            Limit::unlimited(),
+            1,
+        );
+        assert!(c.submit_work(work(now())).is_none());
+        assert_eq!(c.idle_work_conns(), 1);
+
+        c.set_suspended(true);
+        assert!(c.is_suspended());
+        assert_eq!(c.idle_work_conns(), 0, "暂停时必须清掉旧空闲工作连接");
+        assert!(
+            c.submit_work(work(now())).is_none(),
+            "旧条目占的 pool_count=1 名额必须随暂停清池归还"
+        );
+        assert_eq!(c.idle_work_conns(), 1);
     }
 
     /// 排队用户按 `userConnTimeout` 回收，与工作连接侧的超时分开。

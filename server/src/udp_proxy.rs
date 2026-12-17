@@ -12,7 +12,13 @@
 //! 访客 --UDP--> 服务端 udp socket --UdpPacket--> 专用工作连接 --> 客户端 --> 内网 UDP 服务
 //! ```
 
-use std::{collections::HashSet, net::IpAddr, net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    collections::HashSet,
+    io,
+    net::{IpAddr, SocketAddr},
+    sync::Arc,
+    time::Duration,
+};
 
 use anyhow::{Context, Result};
 use nfrp_common::frp::{
@@ -236,6 +242,11 @@ async fn run_session(
         }
     }
 
+    // 接收任务退出（致命读错误 / 主循环已关闭）时通过这个 oneshot 通知主
+    // select。旧实现里接收任务只是悄悄 `return`：主循环还挂在
+    // `recv_msg()` / `keepalive.tick()` 上，代理从此"只发不收"且永远不会
+    // 重新要工作连接。
+    let (udp_done_tx, udp_done_rx) = tokio::sync::oneshot::channel::<String>();
     let udp_task = AbortOnDrop({
         let udp = udp.clone();
         let seen_ips = seen_ips.clone();
@@ -243,52 +254,131 @@ async fn run_session(
         //   （日志里要用它）⇒ 克隆一份。这只是一次短字符串分配，可忽略。
         let proxy_name_owned = proxy_name.to_string();
         tokio::spawn(async move {
-            let mut buf = vec![0u8; packet_size];
-            loop {
-                match udp.recv_from(&mut buf).await {
-                    Ok((n, src)) => {
-                        //    **UDP 数据面也要过 ACL**。
-                        //
-                        // 这是 ACL 在 UDP 代理端口上**唯一**的判定点 ——
-                        // UDP 没有"连接建立"这个时刻，只能在每个数据报上判。
-                        //
-                        // 顺序与 TCP 侧一致：ACL 是一次位运算，放在最前面最便宜。
-                        // 拒绝时**静默丢弃**（不回任何 UB 报文，也不记 seen_ips）：
-                        // 被拒的 IP 不该因为"发过包"而获得回写资格。
-                        if let Err(reason) = sec.check_ip(src.ip()) {
-                            debug!(
-                                %src,
-                                proxy = %proxy_name_owned,
-                                "UDP 数据面 IP 访问控制拒绝：{reason}"
-                            );
-                            continue;
-                        }
-                        // 记下这个"真的发过包的"访客 IP
-                        seen_ips.record(src.ip());
-                        if to_client_tx
-                            .send(UdpPacket::new(&buf[..n], &src))
-                            .await
-                            .is_err()
-                        {
-                            return;
-                        }
-                    }
-                    Err(e) => {
-                        debug!("UDP 读取失败：{e}");
-                        return;
-                    }
-                }
-            }
+            let reason = udp_reader_loop(
+                udp,
+                to_client_tx,
+                seen_ips,
+                sec.clone(),
+                proxy_name_owned,
+                packet_size,
+            )
+            .await;
+            // 无论因为什么退出，都要唤醒主 select。
+            let _ = udp_done_tx.send(reason);
         })
     });
 
     let mut keepalive = interval(KEEPALIVE_INTERVAL);
     keepalive.tick().await; // 丢掉立即触发的那次
 
+    let result = relay_loop(
+        &mut conn,
+        &udp,
+        &mut to_client_rx,
+        udp_done_rx,
+        &seen_ips,
+        bandwidth_limiter.as_ref(),
+        proxy_name,
+        &mut keepalive,
+    )
+    .await;
+
+    udp_task.0.abort();
+    result
+}
+
+/// 判断 `UdpSocket::recv_from` 的错误是不是「瞬时、可继续接收」的。
+///
+/// Windows 上：向一个没人监听的 UDP 端口 `send_to` 之后，对端回 ICMP port
+/// unreachable；**下一次 `recv_from`** 会以 `WSAECONNRESET`（10054）失败。
+/// 它只表示那一条 ICMP 通知被消费了，socket 本身仍然可用。旧实现把任何
+/// `recv_from` 错误都当致命错误 `return`，于是访问方（或 ICMP 迟到）一次
+/// 之后，整个 UDP 代理再也不收包。
+///
+/// 同时把 `Interrupted`（EINTR）与 `ConnectionRefused`（Linux 上 ICMP 也可能
+/// 映射成它）等瞬时错误算作可重试；其它错误（例如 fd 已失效）仍上报。
+fn is_transient_udp_recv_error(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::Interrupted
+    ) || matches!(e.raw_os_error(), Some(10054) | Some(10035) | Some(10004))
+}
+
+/// 公网 UDP 接收循环：收到报文就过 ACL、记访客 IP、送进 `to_client_tx`。
+///
+/// 返回一个原因字符串表示**为什么退出**（主 select 会据此结束会话并重连）；
+/// 瞬时 `recv_from` 错误继续循环，不会退出。
+async fn udp_reader_loop(
+    udp: Arc<UdpSocket>,
+    to_client_tx: mpsc::Sender<UdpPacket>,
+    seen_ips: Arc<SeenVisitorIps>,
+    sec: Arc<crate::guard::SecurityContext>,
+    proxy_name: String,
+    packet_size: usize,
+) -> String {
+    let mut buf = vec![0u8; packet_size];
+    loop {
+        match udp.recv_from(&mut buf).await {
+            Ok((n, src)) => {
+                //    **UDP 数据面也要过 ACL**。
+                //
+                // 这是 ACL 在 UDP 代理端口上**唯一**的判定点 ——
+                // UDP 没有"连接建立"这个时刻，只能在每个数据报上判。
+                //
+                // 顺序与 TCP 侧一致：ACL 是一次位运算，放在最前面最便宜。
+                // 拒绝时**静默丢弃**（不回任何 UB 报文，也不记 seen_ips）：
+                // 被拒的 IP 不该因为"发过包"而获得回写资格。
+                if let Err(reason) = sec.check_ip(src.ip()) {
+                    debug!(
+                        %src,
+                        proxy = %proxy_name,
+                        "UDP 数据面 IP 访问控制拒绝：{reason}"
+                    );
+                    continue;
+                }
+                // 记下这个"真的发过包的"访客 IP
+                seen_ips.record(src.ip());
+                if to_client_tx
+                    .send(UdpPacket::new(&buf[..n], &src))
+                    .await
+                    .is_err()
+                {
+                    return "UDP 工作连接已关闭，接收任务退出".to_string();
+                }
+            }
+            Err(e) if is_transient_udp_recv_error(&e) => {
+                debug!(proxy = %proxy_name, "UDP 读取遇到瞬时错误，继续接收：{e}");
+                continue;
+            }
+            Err(e) => {
+                debug!(proxy = %proxy_name, "UDP 读取失败：{e}");
+                return format!("UDP 读取失败：{e}");
+            }
+        }
+    }
+}
+
+/// 工作连接 ↔ 访客队列 + 心跳的主 select。
+///
+/// 抽成独立函数是为了可单测「接收任务退出必须唤醒主 select」：旧实现里
+/// 接收任务退出后主循环仍挂在 `recv_msg()` / 心跳上，永远不重连。
+#[allow(clippy::too_many_arguments)]
+async fn relay_loop(
+    conn: &mut FrpConn,
+    udp: &UdpSocket,
+    to_client_rx: &mut mpsc::Receiver<UdpPacket>,
+    mut reader_done: tokio::sync::oneshot::Receiver<String>,
+    seen_ips: &SeenVisitorIps,
+    bandwidth_limiter: Option<&Arc<nfrp_common::throttle::SharedLimiter>>,
+    proxy_name: &str,
+    keepalive: &mut tokio::time::Interval,
+) -> Result<()> {
     // 越界回写只 warn 一次，之后降 debug（防日志刷屏）
     let mut warned_off_path = false;
 
-    let result = loop {
+    loop {
         tokio::select! {
             // 客户端 → 访客
             msg = conn.recv_msg() => {
@@ -319,7 +409,7 @@ async fn run_session(
                                 continue;
                             }
                             let n = pkt.payload().len() as u64;
-                            if let Some(lim) = &bandwidth_limiter {
+                            if let Some(lim) = bandwidth_limiter {
                                 lim.take(n).await;
                             }
                             if let Err(e) = udp.send_to(pkt.payload(), dst).await {
@@ -337,7 +427,7 @@ async fn run_session(
             }
             // 访客 → 客户端
             Some(pkt) = to_client_rx.recv() => {
-                if let Some(lim) = &bandwidth_limiter {
+                if let Some(lim) = bandwidth_limiter {
                     lim.take(pkt.payload().len() as u64).await;
                 }
                 if let Err(e) = conn.send_msg(&FrpMessage::UdpPacket(pkt)).await {
@@ -347,11 +437,17 @@ async fn run_session(
             _ = keepalive.tick() => {
                 let _ = conn.send_msg(&FrpMessage::Ping(Ping::default())).await;
             }
+            // 接收任务退出（致命读错误 / 队列关闭）：必须结束会话，让 spawn
+            // 循环重新要工作连接；旧实现会在这里永远挂住。
+            done = &mut reader_done => {
+                let reason = match done {
+                    Ok(reason) => reason,
+                    Err(_) => "UDP 接收任务已退出".to_string(),
+                };
+                break Err(anyhow::anyhow!(reason));
+            }
         }
-    };
-
-    udp_task.0.abort();
-    result
+    }
 }
 
 /// 绑定 UDP 端口。
@@ -461,5 +557,125 @@ mod tests {
             h.join().expect("线程不该 panic");
         }
         assert!(seen.allows(IpAddr::from([172, 16, 3, 42])));
+    }
+
+    // ------------------------------------------------------------------
+    // Round 9：UDP 读循环必须扛住瞬时 recv_from 错误，并在退出时唤醒主 select
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn transient_udp_recv_errors_are_retried() {
+        assert!(is_transient_udp_recv_error(&io::Error::from_raw_os_error(
+            10054
+        )));
+        assert!(is_transient_udp_recv_error(&io::Error::new(
+            io::ErrorKind::ConnectionReset,
+            "reset"
+        )));
+        assert!(is_transient_udp_recv_error(&io::Error::new(
+            io::ErrorKind::Interrupted,
+            "eintr"
+        )));
+        assert!(!is_transient_udp_recv_error(&io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "bad fd"
+        )));
+    }
+
+    /// Windows 的 UDP 行为：`send_to` 无人监听的端口后，紧随其后的 `recv_from`
+    /// 返回 WSAECONNRESET（10054）。确认当前环境真能触发这条错误路径。
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn wsa_econnreset_is_reported_as_connection_reset() {
+        let udp = UdpSocket::bind("127.0.0.1:0").await.expect("bind UDP");
+        let dead = UdpSocket::bind("127.0.0.1:0").await.expect("bind dead UDP");
+        let dead_addr = dead.local_addr().unwrap();
+        drop(dead);
+        udp.send_to(b"x", dead_addr).await.unwrap();
+        let mut buf = [0u8; 32];
+        let r = tokio::time::timeout(Duration::from_secs(2), udp.recv_from(&mut buf))
+            .await
+            .expect("ICMP port unreachable 应唤醒 recv_from");
+        let err = r.expect_err("应收到 WSAECONNRESET，而不是正常数据报");
+        assert_eq!(err.raw_os_error(), Some(10054), "{err}");
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionReset);
+    }
+
+    /// 回归：Windows 上 `send_to` 一个没人监听的端口后，下一次 `recv_from`
+    /// 会返回 WSAECONNRESET / ConnectionReset。读循环必须把它当瞬时错误继续，
+    /// 后续访客报文仍要送达 `to_client_tx`。
+    #[tokio::test]
+    async fn udp_reader_survives_wsa_econnreset_and_keeps_receiving() {
+        let udp = Arc::new(UdpSocket::bind("127.0.0.1:0").await.expect("bind UDP"));
+        let server_addr = udp.local_addr().unwrap();
+
+        let (tx, mut rx) = mpsc::channel::<UdpPacket>(16);
+        let reader = tokio::spawn(udp_reader_loop(
+            udp.clone(),
+            tx,
+            Arc::new(SeenVisitorIps::default()),
+            Arc::new(crate::guard::SecurityContext::default()),
+            "alice.udp-reset".to_string(),
+            65536,
+        ));
+
+        // 触发 ICMP port unreachable：向一个已关闭的本地 UDP 端口发包。
+        let dead = UdpSocket::bind("127.0.0.1:0").await.expect("bind dead UDP");
+        let dead_addr = dead.local_addr().unwrap();
+        drop(dead);
+        udp.send_to(b"trigger-icmp", dead_addr)
+            .await
+            .expect("向无监听端口发包只应触发 ICMP，不应失败");
+
+        // 给 ICMP 一点时间回流；Windows 会把这个错误挂到下一次 recv_from 上。
+        tokio::time::sleep(Duration::from_millis(150)).await;
+
+        let visitor = UdpSocket::bind("127.0.0.1:0").await.expect("bind visitor");
+        visitor
+            .send_to(b"after-reset", server_addr)
+            .await
+            .expect("访客发包");
+
+        let pkt = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .expect("recv_from 的 ConnectionReset 不能让读循环退出")
+            .expect("读任务不应在 reset 后退出");
+        assert_eq!(pkt.payload(), b"after-reset");
+        assert!(!reader.is_finished(), "读任务应在瞬时错误后继续运行");
+        reader.abort();
+    }
+
+    /// 回归：接收任务退出时必须唤醒主 select，否则主循环还挂在
+    /// `recv_msg()` / 心跳上，UDP 代理永久"只发不收"且不重连。
+    #[tokio::test]
+    async fn reader_exit_wakes_relay_loop() {
+        let (server_io, _client_io) = tokio::io::duplex(64 * 1024);
+        let mut conn = FrpConn::new(Box::pin(server_io), nfrp_common::frp::WireVersion::V1);
+        let (_tx, mut rx) = mpsc::channel::<UdpPacket>(4);
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<String>();
+        // 立刻让 reader_done 就绪，模拟接收任务已经退出。
+        drop(done_tx);
+
+        let udp = UdpSocket::bind("127.0.0.1:0").await.expect("bind UDP");
+        let seen = SeenVisitorIps::default();
+        let mut keepalive = interval(KEEPALIVE_INTERVAL);
+        keepalive.tick().await; // 吃掉立即触发的那次（与 run_session 一致）
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            relay_loop(
+                &mut conn,
+                &udp,
+                &mut rx,
+                done_rx,
+                &seen,
+                None,
+                "alice.udp-reader-exit",
+                &mut keepalive,
+            ),
+        )
+        .await
+        .expect("接收任务退出必须唤醒主 select，不能挂到超时");
+        assert!(result.is_err(), "接收任务退出应结束会话、触发重连");
     }
 }

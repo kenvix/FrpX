@@ -143,6 +143,9 @@ pub(super) async fn handle_control(
     // 续传会话一旦 `reattach` 就立刻建好守卫（见下方）。放在块外是因为它
     // 要一直活到控制循环结束。
     let mut resumed_guard: Option<ClientGuard> = None;
+    // 最近一次成功下发给客户端的一次性续传令牌。刷新发送失败时要靠它把
+    // `PendingTokens` 回滚到客户端仍然持有的旧令牌（见 refresh_resume_token_if_due）。
+    let mut resume_token_last_issued: Option<String> = None;
     if let Some(st) = &nlink_state {
         info!(
             caps = %st.caps,
@@ -267,8 +270,9 @@ pub(super) async fn handle_control(
                 st.session,
                 &login.user,
                 &client_id,
-                rt.resume_ttl().as_secs(),
+                rt.resume_token_ttl_secs(),
             ) {
+                resume_token_last_issued = Some(tok.clone());
                 resp = resp.with(
                     nfrp_common::nlink::frame::TAG_RESUME_TOKEN,
                     tok.into_bytes(),
@@ -327,8 +331,9 @@ pub(super) async fn handle_control(
                 st.session,
                 &login.user,
                 &client_id,
-                rt.resume_ttl().as_secs(),
+                rt.resume_token_ttl_secs(),
             ) {
+                resume_token_last_issued = Some(tok.clone());
                 let frame =
                     nfrp_common::nlink::Frame::new(nfrp_common::nlink::FrameKind::ResumeResp)
                         // ok=0：这不是"续传成功"，只是一张预授令牌
@@ -421,6 +426,12 @@ pub(super) async fn handle_control(
     // TTL 时（Ping / ReqWorkConn / 5s tick）重签并推送新令牌，避免默认
     // 300s TTL 到期后所有新工作连接被拒。
     let mut identity_issued_at = tokio::time::Instant::now();
+    // 上一次下发一次性续传令牌的时刻。登录时已发过一张（见上方 ResumeResp），
+    // 之后在达到半个令牌有效期时（Ping / ReqWorkConn / 5s tick）重签；
+    // 否则会话一旦活得比 `resume_ttl` 久，客户端手里就只剩过期令牌。
+    let mut resume_token_issued_at = tokio::time::Instant::now();
+    // 本次连接协商出的 NLink session；未协商时没有续传令牌可刷新。
+    let resume_session = nlink_state.as_ref().map(|st| st.session);
     // 续传对账名单的分片组装器。名单可能超过单帧上限被拆成多帧，
     // 收齐一片才算一轮结算。只有续传会话才会用到，其它会话保持 idle。
     let mut commit_asm = nfrp_common::nlink::frame::CommitAssembler::new();
@@ -562,6 +573,20 @@ pub(super) async fn handle_control(
                         {
                             break Err(e);
                         }
+                        if let Err(e) = refresh_resume_token_if_due(
+                            &mut conn,
+                            &client,
+                            &registry,
+                            resume_session,
+                            &login.user,
+                            &client_id,
+                            &mut resume_token_issued_at,
+                            &mut resume_token_last_issued,
+                        )
+                        .await
+                        {
+                            break Err(e);
+                        }
                     }
                     FrpMessage::CloseProxy(m) => {
                         if let Err(e) =
@@ -630,6 +655,20 @@ pub(super) async fn handle_control(
                         {
                             break Err(e);
                         }
+                        if let Err(e) = refresh_resume_token_if_due(
+                            &mut conn,
+                            &client,
+                            &registry,
+                            resume_session,
+                            &login.user,
+                            &client_id,
+                            &mut resume_token_issued_at,
+                            &mut resume_token_last_issued,
+                        )
+                        .await
+                        {
+                            break Err(e);
+                        }
                         if let Err(e) = handle_req_work_conn(&mut conn, &client).await {
                             break Err(e);
                         }
@@ -672,6 +711,20 @@ pub(super) async fn handle_control(
                     &registry,
                     &run_id,
                     &mut identity_issued_at,
+                )
+                .await
+                {
+                    break Err(e);
+                }
+                if let Err(e) = refresh_resume_token_if_due(
+                    &mut conn,
+                    &client,
+                    &registry,
+                    resume_session,
+                    &login.user,
+                    &client_id,
+                    &mut resume_token_issued_at,
+                    &mut resume_token_last_issued,
                 )
                 .await
                 {
@@ -821,6 +874,81 @@ async fn refresh_identity_if_due(
         .with(nfrp_common::nlink::frame::TAG_IDENTITY, token.into_bytes());
     debug!(run_id, "NLink 身份令牌临近过期，已重签下发");
     conn.send_nlink(&frame).await?;
+    *issued_at = now;
+    Ok(())
+}
+
+/// 续传令牌是否到了刷新点：用掉一半有效期就重签。
+///
+/// 令牌有效期是 `max(2 × resume_ttl, 1 小时)`，所以半程刷新时旧令牌仍留有
+/// `max(resume_ttl, 30 分钟)` 的余量，足够覆盖控制连接断开后的整个
+/// `resume_ttl` 暂停窗口，也给登录后迟迟没断线的会话留出充足寿命。
+fn resume_token_refresh_due(
+    issued_at: tokio::time::Instant,
+    now: tokio::time::Instant,
+    ttl: Duration,
+) -> bool {
+    now.saturating_duration_since(issued_at) >= ttl / 2
+}
+
+/// 若一次性续传令牌已到刷新点，重签一张并通过 `ResumeResp` 下发。
+///
+/// 客户端在 `client/src/session.rs::handle_nlink_frame` 里处理 `ResumeResp`
+/// 时会用 `TAG_RESUME_TOKEN` 覆盖内存里的旧令牌，所以这里只需滚动补发。
+/// `ok=0` 表示这不是"续传成功"回执，只是预授 / 刷新令牌。
+///
+/// Ping / ReqWorkConn / 5s tick 三条路径都调用它：即使客户端不常发 Ping、
+/// 也没有用户连接，5s tick 也会在令牌过半时重签，不会让长会话「裸奔」到期。
+#[allow(clippy::too_many_arguments)]
+async fn refresh_resume_token_if_due(
+    conn: &mut FrpConn,
+    client: &Arc<ClientState>,
+    registry: &Arc<Registry>,
+    session: Option<nfrp_common::nlink::ConnectionId>,
+    user: &str,
+    client_id: &str,
+    issued_at: &mut tokio::time::Instant,
+    last_issued: &mut Option<String>,
+) -> Result<()> {
+    let Some(session) = session else {
+        return Ok(());
+    };
+    if !client.nlink_has(nfrp_common::nlink::CAP_RESUME) {
+        return Ok(());
+    }
+    let rt = registry.nlink();
+    let ttl = rt.resume_token_ttl();
+    let now = tokio::time::Instant::now();
+    if !resume_token_refresh_due(*issued_at, now, ttl) {
+        return Ok(());
+    }
+    let Some(tok) =
+        crate::nlink::issue_resume_token(&rt, session, user, client_id, rt.resume_token_ttl_secs())
+    else {
+        return Ok(());
+    };
+    let frame = nfrp_common::nlink::Frame::new(nfrp_common::nlink::FrameKind::ResumeResp)
+        // ok=0：这不是"续传成功"，只是一张滚动重签的续传票
+        .with(nfrp_common::nlink::frame::TAG_OK, vec![0u8])
+        .with(
+            nfrp_common::nlink::frame::TAG_RESUME_TOKEN,
+            tok.clone().into_bytes(),
+        );
+    debug!(
+        run_id = client.run_id(),
+        "NLink 续传令牌临近过期，已重签下发"
+    );
+    if let Err(e) = conn.send_nlink(&frame).await {
+        // 发送失败：客户端手里还是上一张旧令牌。刚登记的新令牌没送到，
+        // 若不回滚，重连时旧令牌会因"与本次签发不一致"被拒，本来可以
+        // 续上的会话只能当新会话处理。把待用表恢复成旧令牌（若已知）。
+        if let Some(old) = last_issued.as_deref() {
+            rt.resume_tokens
+                .issue(session, old.to_string(), rt.resume_token_ttl());
+        }
+        return Err(e);
+    }
+    *last_issued = Some(tok);
     *issued_at = now;
     Ok(())
 }
@@ -1559,6 +1687,31 @@ mod tests {
             .tlvs
             .get_str(nfrp_common::nlink::frame::TAG_IDENTITY)
             .expect("Identity 帧应带令牌")
+    }
+
+    /// 从控制连接读出下一条 NLink ResumeResp 里的续传令牌。
+    ///
+    /// 超时放宽到 8s：长会话刷新测试要等 5s tick，别让辅助函数的 5s
+    /// 超时比 tick 还紧。
+    async fn read_resume_token(conn: &mut FrpConn) -> String {
+        let frame = timeout(Duration::from_secs(8), async {
+            loop {
+                match conn.recv_event().await.expect("读取控制消息") {
+                    ConnEvent::NLink(f) if f.kind == nfrp_common::nlink::FrameKind::ResumeResp => {
+                        return f;
+                    }
+                    ConnEvent::NLink(_) | ConnEvent::Msg(_) => continue,
+                    ConnEvent::Closed => panic!("等待 ResumeResp 前控制连接已关闭"),
+                }
+            }
+        })
+        .await
+        .expect("等待 ResumeResp 帧超时");
+        frame
+            .tlvs
+            .get_str(nfrp_common::nlink::frame::TAG_RESUME_TOKEN)
+            .expect("ResumeResp 应带续传令牌")
+            .to_string()
     }
 
     /// 固定 `client_id` 重启（新 run_id / 新 session id）：登录时按身份回收
@@ -2614,11 +2767,13 @@ mod tests {
         registry.remove(run_id);
     }
 
-    /// Round 8：控制面签发一次性续传令牌 / 身份令牌的 TTL 必须使用
+    /// Round 8 / Round 9：控制面签发一次性续传令牌 / 身份令牌的 TTL 必须使用
     /// `NLinkRuntime::resume_ttl()` / `identity_ttl()` 归一化 + 钳制后的值：
     /// `resume_ttl = 4` ⇒ 5s（不是旧的 `.max(30)` 得到 30s）；
     /// `identity_ttl = 0` ⇒ 默认 300s（不是旧 clamp 得到 30s）。
-    /// 同时验证 `PendingTokens` 也用同一钳制 TTL，过期后不能再消费。
+    ///
+    /// Round 9 起续传令牌有效期是 `max(2 × resume_ttl, 1 小时)`：会话活得比
+    /// `resume_ttl` 久时，登录时那张令牌仍然有效（旧实现里 5s 后便续不上）。
     #[tokio::test]
     async fn control_tokens_use_normalized_and_clamped_nlink_ttls() {
         let mut raw = (*test_cfg(None)).clone();
@@ -2664,23 +2819,26 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .expect("系统时间早于 UNIX_EPOCH")
             .as_secs();
+        let rt = registry.nlink();
+        assert_eq!(rt.resume_ttl_secs(), 5, "resume_ttl=4 应归一化到最小值 5s");
+        assert_eq!(
+            rt.resume_token_ttl_secs(),
+            3600,
+            "续传令牌有效期取 max(2×resume_ttl, 1h)：默认至少 1 小时"
+        );
         let resume_exp = tokens_exp_secs(&resume_token);
         let identity_exp = tokens_exp_secs(&identity_token);
         assert!(
-            (now + 4..=now + 6).contains(&resume_exp),
-            "resume_ttl=4 应归一化到最小值 5s 后签发，实际 exp={resume_exp}, now={now}"
+            (now + 3599..=now + 3601).contains(&resume_exp),
+            "续传令牌有效期应约 1 小时，实际 exp={resume_exp}, now={now}"
         );
         assert!(
             (now + 299..=now + 301).contains(&identity_exp),
             "identity_ttl=0 应折算默认 300s，实际 exp={identity_exp}, now={now}"
         );
 
-        // PendingTokens 也以同一 clamp 后的 5s 到期。它内部用 `std::time::Instant`
-        // （不受 tokio 暂停时钟影响），这里真实等待 5.2s 后必须已过期。
-        tokio::time::sleep(Duration::from_millis(5_200)).await;
-        let rt = registry.nlink();
-        let err = rt
-            .resume_tokens
+        // 登录时签发的令牌立即登记在 PendingTokens 中（一次性凭证）。
+        rt.resume_tokens
             .consume(
                 session,
                 &resume_token,
@@ -2689,10 +2847,205 @@ mod tests {
                 &rt.resume_key,
                 std::time::SystemTime::now(),
             )
-            .expect_err("钳制 TTL=5s 的待用令牌在 6s 后必须已过期");
-        assert!(format!("{err:#}").contains("过期"), "{err:#}");
+            .expect("登录签发的续传令牌应能正常消费");
 
         registry.remove(run_id);
         sess.close().await;
+    }
+
+    #[test]
+    fn resume_token_refresh_threshold_is_half_of_token_ttl() {
+        let base = tokio::time::Instant::now();
+        let ttl = Duration::from_secs(60);
+        assert!(
+            !resume_token_refresh_due(base, base + Duration::from_secs(29), ttl),
+            "未到半程不应重签"
+        );
+        assert!(
+            resume_token_refresh_due(base, base + Duration::from_secs(30), ttl),
+            "到半程必须重签"
+        );
+    }
+
+    /// Round 9：会话不能因为「只在登录时签发一次令牌」而断线无票可用。
+    /// 过半有效期后，Ping / ReqWorkConn / 5s tick 共用的入口会通过
+    /// `ResumeResp` 滚动重签新令牌并覆盖待用表。这里直接驱动刷新函数
+    /// （把签发时刻拨到半程之前，无需真等 30 分钟）。
+    #[tokio::test]
+    async fn resume_token_refresh_reissues_via_resume_resp() {
+        let cfg = test_cfg(None);
+        let registry = test_registry(&cfg);
+        let session = ConnectionId::random();
+        let (client, _tx) = plain_client(
+            &registry,
+            "alice",
+            "cid-resume-refresh",
+            "run-resume-refresh",
+        );
+        let st = nlink_state(session, true, None);
+        client.set_nlink(st.clone());
+
+        let (server_io, client_io) = tokio::io::duplex(64 * 1024);
+        let mut server = FrpConn::new(Box::pin(server_io), WireVersion::V1);
+        let mut peer = FrpConn::new(Box::pin(client_io), WireVersion::V1);
+        server.enable_nlink(st.clone());
+        peer.enable_nlink(st);
+
+        let rt = registry.nlink();
+        let token_ttl = rt.resume_token_ttl();
+        assert_eq!(token_ttl, Duration::from_secs(3600));
+        let first = crate::nlink::issue_resume_token(
+            &rt,
+            session,
+            "alice",
+            "cid-resume-refresh",
+            rt.resume_token_ttl_secs(),
+        )
+        .expect("resume 能力开启时应签发令牌");
+        let mut last_issued = Some(first.clone());
+
+        // 未到半程（1800s）不应重签。
+        let mut not_due = tokio::time::Instant::now();
+        refresh_resume_token_if_due(
+            &mut server,
+            &client,
+            &registry,
+            Some(session),
+            "alice",
+            "cid-resume-refresh",
+            &mut not_due,
+            &mut last_issued,
+        )
+        .await
+        .expect("未到刷新点不算错误");
+        assert!(
+            timeout(Duration::from_millis(80), peer.recv_event())
+                .await
+                .is_err(),
+            "未到刷新点不应下发 ResumeResp"
+        );
+
+        // 把签发时刻拨到 1801s 前：过了半程，应补发一张新令牌。
+        let mut issued_at = tokio::time::Instant::now() - Duration::from_secs(1801);
+        refresh_resume_token_if_due(
+            &mut server,
+            &client,
+            &registry,
+            Some(session),
+            "alice",
+            "cid-resume-refresh",
+            &mut issued_at,
+            &mut last_issued,
+        )
+        .await
+        .expect("续传令牌刷新应成功");
+        let event = timeout(Duration::from_secs(2), peer.recv_event())
+            .await
+            .expect("等待 ResumeResp 刷新帧超时")
+            .expect("读取 ResumeResp 刷新帧失败");
+        let frame = match event {
+            ConnEvent::NLink(f) => f,
+            _ => panic!("期望 NLink ResumeResp 刷新帧"),
+        };
+        assert_eq!(frame.kind, nfrp_common::nlink::FrameKind::ResumeResp);
+        assert_eq!(
+            frame
+                .tlvs
+                .get(nfrp_common::nlink::frame::TAG_OK)
+                .and_then(|v| v.first().copied()),
+            Some(0u8),
+            "刷新帧的 ok 必须为 0（不是续传成功回执）"
+        );
+        let refreshed = frame
+            .tlvs
+            .get_str(nfrp_common::nlink::frame::TAG_RESUME_TOKEN)
+            .expect("ResumeResp 应携带刷新后的令牌");
+        assert_ne!(refreshed, first, "刷新必须换一张新令牌");
+        assert_eq!(last_issued.as_deref(), Some(refreshed.as_str()));
+
+        // 新令牌已登记在待用表；旧令牌被覆盖后不能再消费。
+        rt.resume_tokens
+            .consume(
+                session,
+                &first,
+                "alice",
+                "cid-resume-refresh",
+                &rt.resume_key,
+                std::time::SystemTime::now(),
+            )
+            .expect_err("刷新后旧令牌不能再消费");
+        rt.resume_tokens
+            .consume(
+                session,
+                &refreshed,
+                "alice",
+                "cid-resume-refresh",
+                &rt.resume_key,
+                std::time::SystemTime::now(),
+            )
+            .expect("刷新后的令牌必须能正常消费");
+    }
+
+    /// Round 9：会话活得比 `resume_ttl` 久时，登录时拿到的续传令牌仍必须有效。
+    /// 用最小 `resume_ttl=5s` 真等过一个 TTL 周期，再拿登录时那张令牌续传，
+    /// 必须命中旧 ClientState（旧实现里令牌 5s 后就过期，续传永远失败）。
+    #[tokio::test]
+    async fn long_lived_session_resumes_after_resume_ttl() {
+        let mut raw = (*test_cfg(None)).clone();
+        raw.nlink.resume_ttl = 5;
+        let cfg = Arc::new(raw);
+        let registry = test_registry(&cfg);
+        let session = ConnectionId::random();
+        let run_id = "run-long-lived";
+        let started = Instant::now();
+
+        let mut old = spawn_session(
+            &cfg,
+            &registry,
+            run_id,
+            "alice",
+            "cid-long-lived",
+            nlink_state(session, true, None),
+        )
+        .await;
+        let old_client = wait_registered(&registry, run_id).await;
+
+        let first_token = read_resume_token(&mut old.conn).await;
+        // 让会话活得比 resume_ttl（=5s）更久；旧实现里这张登录时签发的
+        // 令牌此刻已经过期（PendingTokens 的 Instant 到期），续传必失败。
+        tokio::time::sleep(Duration::from_millis(5_200)).await;
+        assert!(
+            started.elapsed() >= Duration::from_secs(5),
+            "会话应已活过 resume_ttl，实际 {:?}",
+            started.elapsed()
+        );
+
+        old.close().await;
+        assert_eq!(registry.suspended_count(), 1, "断线后应进入续传窗口");
+
+        let new_run = "run-long-lived-resumed";
+        let resumed = spawn_session(
+            &cfg,
+            &registry,
+            new_run,
+            "alice",
+            "cid-long-lived",
+            nlink_state(session, true, Some(first_token.as_str())),
+        )
+        .await;
+        let resumed_client = wait_registered(&registry, new_run).await;
+        assert_eq!(
+            registry.suspended_count(),
+            0,
+            "会话活过 resume_ttl 后，登录时拿到的令牌必须仍能续传成功"
+        );
+        assert!(
+            Arc::ptr_eq(&resumed_client, &old_client),
+            "续传命中应复用同一个 ClientState / 监听器"
+        );
+        assert!(resumed_client.is_resumed_session());
+
+        registry.remove(new_run);
+        resumed.close().await;
     }
 }
