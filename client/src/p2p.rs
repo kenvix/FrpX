@@ -490,13 +490,17 @@ async fn official_prepare(servers: &str) -> Result<(UdpSocket, Vec<String>)> {
     let sock = UdpSocket::bind("0.0.0.0:0")
         .await
         .context("官方 NatHole：绑定本地 UDP 端口失败")?;
-    let mapped = nfrp_common::stun::probe_with(&sock, servers)
+    let addrs = nfrp_common::stun::probe_with_all(&sock, servers)
         .await
         .context("官方 NatHole：STUN 探测失败")?;
-    let addr = mapped.to_string();
+    let mut mapped: Vec<String> = addrs.iter().map(ToString::to_string).collect();
     // 官方 Prepare 要求 >=2 个映射地址做 NAT 类型分类；只有一个 STUN
     // 服务器时重复同一地址（本地 frps 的分类按样本差异判定，重复即 EasyNAT）。
-    Ok((sock, vec![addr.clone(), addr]))
+    if mapped.len() < 2 {
+        let addr = mapped[0].clone();
+        mapped.push(addr);
+    }
+    Ok((sock, mapped))
 }
 
 async fn send_nathole_sid(
@@ -530,7 +534,21 @@ async fn official_make_hole(
 ) -> Result<(UdpSocket, SocketAddr)> {
     let b = &resp.detect_behavior;
     let role_sender = b.role == "sender";
+    let mut socks = vec![sock];
+    if !role_sender && b.listen_random_ports > 0 {
+        for _ in 0..b.listen_random_ports.clamp(0, 256) {
+            if let Ok(s) = UdpSocket::bind("0.0.0.0:0").await {
+                socks.push(s);
+            }
+        }
+    }
     let txn = nfrp_common::util::new_run_id();
+    let orig_ttls: Vec<Option<u32>> = socks.iter().map(|s| s.ttl().ok()).collect();
+    if b.ttl > 0 {
+        for s in &socks {
+            let _ = s.set_ttl(b.ttl as u32);
+        }
+    }
     if role_sender && b.send_delay_ms > 0 {
         tokio::time::sleep(Duration::from_millis(b.send_delay_ms as u64)).await;
     }
@@ -542,8 +560,10 @@ async fn official_make_hole(
         targets.extend(resp.candidate_addrs.iter().cloned());
     }
     for a in &targets {
-        if let Err(e) = send_nathole_sid(&sock, a, &resp.sid, &txn, key, false).await {
-            debug!("NatHole 探测发送失败 {a}: {e:#}");
+        for s in &socks {
+            if let Err(e) = send_nathole_sid(s, a, &resp.sid, &txn, key, false).await {
+                debug!("NatHole 探测发送失败 {a}: {e:#}");
+            }
         }
     }
     if !b.candidate_ports.is_empty() {
@@ -557,29 +577,48 @@ async fn official_make_hole(
                 }
                 for p in (r.from as u16)..=(r.to.min(65535) as u16) {
                     let addr = format!("{ip}:{p}");
-                    let _ = send_nathole_sid(&sock, &addr, &resp.sid, &txn, key, false).await;
+                    for s in &socks {
+                        let _ = send_nathole_sid(s, &addr, &resp.sid, &txn, key, false).await;
+                    }
                     tokio::time::sleep(Duration::from_millis(2)).await;
                 }
             }
         }
     }
     if b.send_random_ports > 0 {
+        let mut seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos() as u64
+            ^ (resp
+                .sid
+                .bytes()
+                .fold(0u64, |a, b| a.wrapping_mul(131).wrapping_add(b as u64)));
         for _ in 0..b.send_random_ports.min(2000) {
-            let port =
-                1024u16.wrapping_add((nfrp_common::util::new_run_id().as_bytes()[0] as u16) * 251);
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            let port = 1024u16 + (seed % (65535u64 - 1024)) as u16;
             for a in &resp.candidate_addrs {
                 if let Some((ip, _)) = a.rsplit_once(':') {
-                    let _ = send_nathole_sid(
-                        &sock,
-                        &format!("{ip}:{port}"),
-                        &resp.sid,
-                        &txn,
-                        key,
-                        false,
-                    )
-                    .await;
+                    for s in &socks {
+                        let _ = send_nathole_sid(
+                            s,
+                            &format!("{ip}:{port}"),
+                            &resp.sid,
+                            &txn,
+                            key,
+                            false,
+                        )
+                        .await;
+                    }
                 }
             }
+        }
+    }
+    for (s, ttl) in socks.iter().zip(orig_ttls) {
+        if let Some(ttl) = ttl {
+            let _ = s.set_ttl(ttl);
         }
     }
 
@@ -589,32 +628,48 @@ async fn official_make_hole(
         Duration::from_secs(5)
     };
     let deadline = Instant::now() + wait;
-    let mut buf = vec![0u8; 2048];
-    loop {
-        let remain = deadline.saturating_duration_since(Instant::now());
-        if remain.is_zero() {
-            bail!("官方 NatHole 等待探测响应超时");
-        }
-        let (n, from) = tokio::time::timeout(remain, sock.recv_from(&mut buf))
-            .await
-            .map_err(|_| anyhow!("官方 NatHole 等待探测响应超时"))??;
-        let Ok(m) = nfrp_common::nathole::decode_sid(&buf[..n], key) else {
-            continue;
-        };
-        if m.sid != resp.sid {
-            continue;
-        }
-        if !m.response {
-            if role_sender {
-                continue;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(UdpSocket, SocketAddr)>();
+    let mut set = tokio::task::JoinSet::new();
+    for s in socks {
+        let tx = tx.clone();
+        let key = key.to_vec();
+        let sid = resp.sid.clone();
+        set.spawn(async move {
+            let mut buf = vec![0u8; 2048];
+            loop {
+                let Ok((n, from)) = s.recv_from(&mut buf).await else {
+                    return;
+                };
+                let Ok(m) = nfrp_common::nathole::decode_sid(&buf[..n], &key) else {
+                    continue;
+                };
+                if m.sid != sid {
+                    continue;
+                }
+                if !m.response {
+                    if role_sender {
+                        continue;
+                    }
+                    let mut reply = m;
+                    reply.response = true;
+                    let Ok(data) = nfrp_common::nathole::encode_sid(&reply, &key) else {
+                        continue;
+                    };
+                    let _ = s.send_to(&data, from).await;
+                }
+                let _ = tx.send((s, from));
+                return;
             }
-            let mut reply = m;
-            reply.response = true;
-            let data = nfrp_common::nathole::encode_sid(&reply, key)?;
-            sock.send_to(&data, from).await?;
-            return Ok((sock, from));
-        }
-        return Ok((sock, from));
+        });
+    }
+    drop(tx);
+    let remain = deadline.saturating_duration_since(Instant::now());
+    let got = tokio::time::timeout(remain, rx.recv()).await;
+    set.abort_all();
+    match got {
+        Ok(Some(pair)) => Ok(pair),
+        Ok(None) => bail!("官方 NatHole 所有监听 socket 均已退出"),
+        Err(_) => bail!("官方 NatHole 等待探测响应超时"),
     }
 }
 

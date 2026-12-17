@@ -116,7 +116,8 @@ async fn work_conn_flow(
         let eff_enc = proxy.use_encryption || link.cfg.use_encryption;
         let eff_comp = proxy.use_compression || link.cfg.use_compression;
         if eff_enc || eff_comp {
-            let key = eff_enc.then(|| nfrp_common::frp::v1::derive_key(link.cfg.token.as_bytes()));
+            let key = eff_enc
+                .then(|| nfrp_common::frp::v1::derive_key(link.cfg.effective_token().as_bytes()));
             udp_stream = Box::pin(nfrp_common::frp::proxy_stream::ProxyStream::new(
                 udp_stream, key, eff_comp,
             ));
@@ -259,7 +260,8 @@ async fn work_conn_flow(
     let eff_enc = proxy.use_encryption || link.cfg.use_encryption;
     let eff_comp = proxy.use_compression || link.cfg.use_compression;
     if eff_enc || eff_comp {
-        let key = eff_enc.then(|| nfrp_common::frp::v1::derive_key(link.cfg.token.as_bytes()));
+        let key = eff_enc
+            .then(|| nfrp_common::frp::v1::derive_key(link.cfg.effective_token().as_bytes()));
         debug!(
             proxy = %start.proxy_name,
             enc = eff_enc,

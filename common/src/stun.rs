@@ -35,6 +35,8 @@ const BINDING_RESPONSE: u16 = 0x0101;
 const ATTR_XOR_MAPPED: u16 = 0x0020;
 /// 老式 MAPPED-ADDRESS 属性（RFC 3489）。
 const ATTR_MAPPED: u16 = 0x0001;
+/// RFC 5780 OTHER-ADDRESS：另一个 STUN 监听地址，用于第二映射分类。
+const ATTR_OTHER: u16 = 0x802c;
 
 /// 单次探测的默认超时。
 const TIMEOUT: Duration = Duration::from_secs(3);
@@ -111,6 +113,67 @@ pub async fn probe_with(sock: &UdpSocket, servers: &str) -> Result<SocketAddr> {
     ))
 }
 
+async fn probe_once(sock: &UdpSocket, dst: SocketAddr) -> Result<(SocketAddr, Option<SocketAddr>)> {
+    let mut txn = [0u8; 12];
+    ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut txn)
+        .expect("系统随机数不可用");
+    sock.send_to(&build_binding_request(&txn), dst)
+        .await
+        .with_context(|| format!("向 STUN {dst} 发送 Binding Request 失败"))?;
+    let mut buf = vec![0u8; 1500];
+    let (n, _) = tokio::time::timeout(TIMEOUT, sock.recv_from(&mut buf))
+        .await
+        .map_err(|_| anyhow!("等 STUN {dst} 应答超时（{}s）", TIMEOUT.as_secs()))?
+        .with_context(|| format!("从 STUN {dst} 收应答失败"))?;
+    parse_binding_response_parts(&buf[..n], &txn)
+}
+
+/// 像官方 `nathole.Discover` 一样：用同一个 socket 探测所有 STUN 服务器，
+/// 并跟随 OTHER-ADDRESS 获取第二个映射地址（用于 HardNAT 分类）。
+pub async fn probe_with_all(sock: &UdpSocket, servers: &str) -> Result<Vec<SocketAddr>> {
+    let list: Vec<&str> = servers
+        .split(',')
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if list.is_empty() {
+        bail!("没有配置 STUN 服务器");
+    }
+    let mut out = Vec::new();
+    let mut last_err = None;
+    for server in list {
+        let dst = match crate::util::resolve_addr(server).await {
+            Ok(a) => a,
+            Err(e) => {
+                last_err = Some(format!("{server}: {e:#}"));
+                continue;
+            }
+        };
+        match probe_once(sock, dst).await {
+            Ok((mapped, other)) => {
+                if !out.contains(&mapped) {
+                    out.push(mapped);
+                }
+                if let Some(other) = other {
+                    if let Ok((m2, _)) = probe_once(sock, other).await {
+                        if !out.contains(&m2) {
+                            out.push(m2);
+                        }
+                    }
+                }
+            }
+            Err(e) => last_err = Some(format!("{server}: {e:#}")),
+        }
+    }
+    if out.is_empty() {
+        bail!(
+            "所有 STUN 服务器都探测失败：{}",
+            last_err.unwrap_or_else(|| "（无）".into())
+        );
+    }
+    Ok(out)
+}
+
 async fn probe_one(server: &str) -> Result<SocketAddr> {
     let dst = crate::util::resolve_addr(server)
         .await
@@ -150,6 +213,13 @@ fn build_binding_request(txn: &[u8; 12]) -> Vec<u8> {
 
 /// 解析 Binding Response，取出映射地址。
 fn parse_binding_response(buf: &[u8], txn: &[u8; 12]) -> Result<SocketAddr> {
+    parse_binding_response_parts(buf, txn).map(|(m, _)| m)
+}
+
+fn parse_binding_response_parts(
+    buf: &[u8],
+    txn: &[u8; 12],
+) -> Result<(SocketAddr, Option<SocketAddr>)> {
     if buf.len() < 20 {
         bail!("STUN 应答太短（{} 字节）", buf.len());
     }
@@ -172,6 +242,8 @@ fn parse_binding_response(buf: &[u8], txn: &[u8; 12]) -> Result<SocketAddr> {
     let end = 20 + len;
     let mut pos = 20;
     let mut fallback: Option<SocketAddr> = None;
+    let mut mapped: Option<SocketAddr> = None;
+    let mut other: Option<SocketAddr> = None;
     while pos + 4 <= end {
         let atype = u16::from_be_bytes([buf[pos], buf[pos + 1]]);
         let alen = u16::from_be_bytes([buf[pos + 2], buf[pos + 3]]) as usize;
@@ -185,14 +257,21 @@ fn parse_binding_response(buf: &[u8], txn: &[u8; 12]) -> Result<SocketAddr> {
 
         if atype == ATTR_XOR_MAPPED {
             if let Some(a) = parse_addr_attr(data, Some(txn)) {
-                return Ok(a);
+                if mapped.is_none() {
+                    mapped = Some(a);
+                }
             }
         } else if atype == ATTR_MAPPED && fallback.is_none() {
             fallback = parse_addr_attr(data, None);
+        } else if atype == ATTR_OTHER {
+            other = parse_addr_attr(data, None);
         }
     }
 
-    fallback.ok_or_else(|| anyhow!("STUN 应答里没有 MAPPED-ADDRESS 属性"))
+    let mapped = mapped
+        .or(fallback)
+        .ok_or_else(|| anyhow!("STUN 应答里没有 MAPPED-ADDRESS 属性"))?;
+    Ok((mapped, other))
 }
 
 /// 解析地址属性：`0x00 | family | port | addr`。

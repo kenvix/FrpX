@@ -170,7 +170,8 @@ async fn main() -> Result<()> {
                      按官方语义以 tokenSource 为准"
                 );
             }
-            cfg.token = resolved;
+            cfg.token = resolved.clone();
+            cfg.auth.token = resolved;
         }
     }
 
