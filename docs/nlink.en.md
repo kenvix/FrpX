@@ -16,7 +16,7 @@
 NLink is an extension layer that NFrp defines on top of the standard frp wire protocol. It carries capabilities that the standard protocol has no place to express. It shares the same connection as v1 and v2: it does not change the fields, ordering, or semantics of standard frames, and it does not require the peer to implement it.
 
 :::callout Status: available since v0.7.4, disabled by default
-Every capability is implemented and covered by the 16 end-to-end cases in `server/tests/nlink_e2e.rs`. Both the server and the client must set `[nlink] enable = true` explicitly. When disabled, behaviour is identical to 0.6.x.
+Every capability is implemented and covered by the 17 end-to-end cases in `server/tests/nlink_e2e.rs`. Both the server and the client must set `[nlink] enable = true` explicitly. When disabled, behaviour is identical to 0.6.x.
 :::
 
 ## Scope
@@ -96,6 +96,7 @@ A peer that does not recognise a `kind` or `tag` must skip it rather than fail. 
 | Native QUIC transport and connection migration | separate ALPN `nfrp-nlink` | bucketed apart from standard frp `nfrp-frp`; both can share one UDP port |
 | Multiplexing | QUIC streams | one QUIC connection carries several tunnels, free of TCP head-of-line blocking |
 | Session resume | `session_id` + one-time token + server-side table | keeps entries for `resume_ttl` seconds (default 30), restoring listeners, ports, vhosts and visitors |
+| ResumeCommit v2 encoding | `TAG_COMMIT_NAMES_V2`, negotiated via the `resume-commit-v2` capability | length-prefixed and unambiguous; sent only when the server echoes the bit, with a safe legacy fallback for old servers |
 | Zero-trust identity | `NewWorkConn._nlink` token | form `v1.<exp>.<hmac>`, bound to `run_id + user + expiry` |
 | Fine-grained rate limiting | bridge token bucket | per user × proxy, burst-friendly; relay chunks shrink automatically at low rates |
 | Port knocking | 33-byte data-plane sequence | the port stays invisible until a correct knock grants a temporary per-IP allowance |
@@ -112,7 +113,14 @@ Resume preserves the session identity, listeners, ports, vhosts and visitors —
 
 ### Proxy reconciliation
 
-A client may change its configuration while disconnected. After a successful resume it must report the proxies that still exist, and the server reclaims everything not mentioned. The frame is `ResumeCommit`, carrying proxy names in `TAG_DETAIL` separated by newlines.
+A client may change its configuration while disconnected. After a successful resume it must report the proxies that still exist, and the server reclaims everything not mentioned. The frame is `ResumeCommit`, which supports two list encodings:
+
+- **legacy**: names in `TAG_DETAIL` separated by `\n`. Names must be non-empty, contain no `\n` / `\r`, fit inside one chunk budget, and have no leading or trailing whitespace (0.7.10 old servers `trim` every name).
+- **v2**: the length-prefixed list in `TAG_COMMIT_NAMES_V2` (magic `NFRPCMT2`, count, then `u32` length + bytes per name). It carries names containing newlines / carriage returns, leading or trailing whitespace, empty names, or oversized names losslessly; names may span chunks and are reassembled by the server.
+
+The sender uses v2 only when the server echoed the `resume-commit-v2` capability bit (`CAP_RESUME_COMMIT_V2`; declared automatically whenever `resume` is enabled, no separate setting needed) in `LoginResp._nlink.caps`; ordinary lists always stay on legacy regardless of negotiation. A 0.7.10 / 0.7.11 server does not know the new tag and reads only `TAG_DETAIL`; when that is missing it sees an empty list and closes every proxy in the session. Therefore, when the list contains any name legacy cannot represent safely and v2 was not negotiated, the client **skips reconciliation entirely**: it sends no frame, so the old server conservatively keeps all old proxies until its grace period / `resume_ttl` reclaims them instead of tearing down live proxies. Ordinary lists still reconcile immediately over legacy on old servers.
+
+For compatibility with 0.7.11 clients (which do not advertise the bit yet but already send v2 for special names), the current server **accepts both encodings** and does not reject v2 merely because it was not negotiated.
 
 ### Automatic chunking
 
@@ -121,7 +129,8 @@ A single frame is capped at 8192 bytes. With many proxies the list does not fit,
 The client now chunks automatically: each chunk carries `TAG_CHUNK` (index) and `TAG_CHUNKS` (total), and the server settles only once all chunks have arrived.
 
 - a single chunk carries no chunk markers, so the wire format matches 0.7.1 exactly;
-- chunks are cut on proxy-name boundaries and never split a name;
+- legacy chunks are cut on proxy-name boundaries and never split a name;
+- v2 splits the length-prefixed payload on byte boundaries, so a name may span chunks and is decoded after the server reassembles them;
 - out-of-order arrival reassembles correctly, duplicates are not double-counted, and a new round resets old state.
 
 ### Limits
@@ -206,6 +215,8 @@ These are protocol-level capabilities. Whether punching succeeds ultimately depe
 
 Every interaction with official frp lands on "not enabled" and does not affect connectivity. The only special case is the preamble: an official frps treats it as a v1 message header and fails, after which the client falls back to standard mode and retries once.
 
+When mixed with an older NFrp server (0.7.10 / 0.7.11), the `resume-commit-v2` bit is never echoed. The new client still sends legacy `TAG_DETAIL` for ordinary lists; for lists containing `\n` / `\r`, leading or trailing whitespace, empty names or oversized names it skips that reconciliation, preserving the old proxies instead of letting the old server misread an empty list and close all of them.
+
 ## Design constraints
 
 The five rules below are hard requirements. A change that violates one is not merged; they are what makes this extension safe to enable.
@@ -230,7 +241,7 @@ Two handshakes are recognised on the same port using only the first byte: `NFRPL
 
 ### 5. Testability
 
-Every row of the compatibility matrix has a matching end-to-end case. There are 16 NLink cases covering resume, identity, knocking, rate limiting, QUIC, gating, and old-client fallback. The matrix itself is checked by a test: a case-name mismatch fails CI.
+Every row of the compatibility matrix has a matching end-to-end case. There are 17 NLink cases covering resume, identity, knocking, rate limiting, QUIC, gating, and old-client fallback. The matrix itself is checked by a test: a case-name mismatch fails CI.
 
 ## Explicitly out of scope
 

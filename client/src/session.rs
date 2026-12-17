@@ -1053,6 +1053,12 @@ pub(crate) async fn run_session(deps: SessionDeps) -> Result<()> {
     // 回退到标准模式的连接上 `conn.nlink()` 为 None，既不能发扩展帧，服务端
     // 也没有旧状态可对账（此前只检查客户端配置，回退后 `send_nlink` 会失败）。
     // 即使 0 个代理、注册循环一次都没跑，也会发一份空名单完成对账。
+    //
+    // 编码必须看协商结果（Round 16）：只有服务端回显 `CAP_RESUME_COMMIT_V2`
+    // 时才发 v2（`TAG_COMMIT_NAMES_V2`）。0.7.10/0.7.11 旧服务端只读
+    // `TAG_DETAIL`，缺失时会当成空名单并关掉该会话的全部代理；未协商 v2
+    // 且名单里有旧换行格式无法安全承载的名字时，`encode_resume_commit_for_peer`
+    // 返回空帧集（整份跳过对账），旧服务端保守保留全部旧代理。
     if nlink.resume
         && nlink
             .features
@@ -1063,17 +1069,26 @@ pub(crate) async fn run_session(deps: SessionDeps) -> Result<()> {
             .is_some_and(|st| st.caps.contains(nfrp_common::nlink::CAP_RESUME))
     {
         let names = resume_commit_names(&proxies, &registered, &health, &cfg.user);
+        let peer_caps = conn.nlink().map(|st| st.caps).unwrap_or_default();
+        let plan = nfrp_common::nlink::frame::encode_resume_commit_for_peer(&names, peer_caps);
+        if !plan.skipped.is_empty() {
+            warn!(
+                skipped = plan.skipped.len(),
+                proxies = names.len(),
+                "对端未协商 ResumeCommit v2，且名单含旧换行格式无法安全承载的名字；\
+                 跳过本次对账以保留旧服务端的全部代理（宽限期后回收）"
+            );
+        }
         // 名单超过单帧上限时自动分片（0.7.2 起）。
         // 只有一片时线上格式与 0.7.1 完全相同，老服务端照常解析。
-        let frames = nfrp_common::nlink::frame::encode_resume_commit(&names);
-        if frames.len() > 1 {
+        if plan.frames.len() > 1 {
             debug!(
-                chunks = frames.len(),
+                chunks = plan.frames.len(),
                 proxies = names.len(),
                 "代理名单较大，ResumeCommit 拆成多帧发送"
             );
         }
-        for frame in frames {
+        for frame in plan.frames {
             conn.send_nlink(&frame).await?;
         }
     }

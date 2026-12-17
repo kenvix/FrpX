@@ -509,8 +509,21 @@ pub(super) async fn handle_control(
                             //   普通名单沿用；
                             // * v2：`TAG_COMMIT_NAMES_V2` 的长度前缀名单，能无损
                             //   承载含换行 / 回车 / 空名 / 超预算的名字。
+                            //
+                            // 发送端（Round 16 起）只在对端回显 `CAP_RESUME_COMMIT_V2`
+                            // 时才发 v2；**接收端两种都收**：0.7.11 客户端还没有该
+                            // 能力位，遇到特殊名字仍会直接发 v2，不能因未协商就拒收。
+                            // 旧服务端没有 v2 解码器，由发送端负责回退 legacy / 跳过。
                             let encoding =
                                 nfrp_common::nlink::frame::CommitEncoding::detect(&f.tlvs);
+                            if encoding == nfrp_common::nlink::frame::CommitEncoding::V2
+                                && !client.nlink_has(nfrp_common::nlink::CAP_RESUME_COMMIT_V2)
+                            {
+                                debug!(
+                                    client_id = %nfrp_common::util::LogSafe(&client_id),
+                                    "收到未协商 v2 能力位的历史客户端 ResumeCommit（0.7.11 兼容），仍按 v2 解码"
+                                );
+                            }
                             let part = encoding.payload(&f.tlvs);
 
                             let maybe_wanted = if let Some((idx, total)) =

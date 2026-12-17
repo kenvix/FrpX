@@ -359,6 +359,12 @@ pub const MATRIX: &[MatrixRow] = &[
         note: "保留隧道状态与监听端口；已在途的 TCP 流无法续（内核状态不可迁移）",
     },
     MatrixRow {
+        feature: "resume-commit-v2",
+        level: Support::Limited,
+        e2e: "nlink_resume_commit_v2_仅协商后发送_旧服务端安全回退",
+        note: "仅双方确认该位时发长度前缀名单；旧服务端回退 legacy，特殊名字跳过对账以免误关代理",
+    },
+    MatrixRow {
         feature: "port-knock",
         level: Support::Full,
         e2e: "nlink_端口敲门_不敲门连不上敲门后能连",

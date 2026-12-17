@@ -66,9 +66,12 @@ pub const TAG_CHUNKS: u16 = TAG_BASE + 20;
 pub const TAG_RESUME_TOKEN: u16 = TAG_BASE + 21;
 /// `ResumeCommit` 的无歧义名单载荷（v2）：TLV 值是长度前缀的名字列表。
 ///
-/// 只有名单里出现旧换行格式承载不了的名字（含 `\n` / `\r`、空名、或单个名字
+/// 只有双方协商了 [`CAP_RESUME_COMMIT_V2`](crate::nlink::CAP_RESUME_COMMIT_V2)，
+/// 且名单里出现旧换行格式承载不了的名字（含 `\n` / `\r`、空名、或单个名字
 /// 超过 [`COMMIT_CHUNK_BUDGET`]）时才会使用；普通名单仍走 [`TAG_DETAIL`] 的
-/// 换行格式，老服务端照常解析。
+/// 换行格式。对端未回显该能力位时（0.7.10/0.7.11 旧服务端不认识新 tag，
+/// 只会读 `TAG_DETAIL`），[`encode_resume_commit_for_peer`] 会退回旧格式或
+/// 跳过本次对账，绝不发送只有 v2 tag 的帧。
 pub const TAG_COMMIT_NAMES_V2: u16 = TAG_BASE + 22;
 
 /// `ResumeCommit` 名单的**总字节预算**（不是片数）。
@@ -281,10 +284,25 @@ impl CommitEncoding {
 
 /// 一个名字能否由旧的换行格式无损承载。
 ///
-/// 换行格式的边界：`\n` 是分隔符，`\r` 会被老服务端 trim 掉，空名/空名单
-/// 无法区分，且单个名字不能超过一片预算。这几类名字走 [`CommitEncoding::V2`]。
+/// 这里按**当前版本服务端**的精确解析（`\n` 切分、不 trim）判断：`\n` 是
+/// 分隔符，空名/空名单无法区分，`\r` 会被旧实现当行尾处理，且单个名字不能
+/// 超过一片预算。这几类名字走 [`CommitEncoding::V2`]。
+///
+/// 0.7.10 服务端还额外对每个名字做 `str::trim` 并丢掉空项，因此首尾带空白
+/// 的名字对旧服务端也不安全；兼容 0.7.10 的判断见
+/// [`legacy_commit_name_old_server_ok`]。
 fn legacy_commit_name_ok(name: &str) -> bool {
     !name.is_empty() && name.len() <= COMMIT_CHUNK_BUDGET && !name.contains(['\n', '\r'])
+}
+
+/// 一个名字能否被 **0.7.10/0.7.11 旧服务端**的换行解码无损还原。
+///
+/// 旧服务端按 `.lines().map(str::trim).filter(|s| !s.is_empty())` 解析：
+/// 除了 [`legacy_commit_name_ok`] 拒绝的情况外，首尾空白也会被吃掉。
+/// 这类名字在旧服务端上发送换行格式会被误判为"已删除"，所以对未协商 v2
+/// 的对端要跳过整份名单，而不是发一份会在旧服务端被 trim 坏的名单。
+fn legacy_commit_name_old_server_ok(name: &str) -> bool {
+    legacy_commit_name_ok(name) && name.trim() == name
 }
 
 /// 把整份名单编码成 v2 载荷：`MAGIC + u32 count + [u32 len + bytes]*`。
@@ -381,7 +399,8 @@ pub fn decode_commit_names(encoding: CommitEncoding, payload: &[u8]) -> Result<V
 /// 按**代理名边界**切，不切断单个名字。**单个名字本身超过 `budget`** 时
 /// （换行格式装不下）按 UTF-8 字符边界切成 ≤ `budget` 的片段，保证每片都
 /// 不超预算 —— 但拆开的片段在旧格式里会被当成多个名字；[`encode_resume_commit`]
-/// 对这类名单会自动改用 v2 长度前缀格式，因此线上不会走到这个兜底。
+/// / [`encode_resume_commit_for_peer`] 在协商了 v2 时会对这类名单改用 v2
+/// 长度前缀格式，因此线上不会走到这个兜底。
 pub fn split_commit_names(names: &[String], budget: usize) -> Vec<Vec<String>> {
     let budget = budget.max(1);
     let mut out: Vec<Vec<String>> = Vec::new();
@@ -453,7 +472,68 @@ fn encode_resume_commit_v2(names: &[String]) -> Vec<Frame> {
         .collect()
 }
 
-/// 把一份名单编码成一条或多条 `ResumeCommit` 帧。
+/// `encode_resume_commit_for_peer` 的结果。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ResumeCommitPlan {
+    /// 要发送的 `ResumeCommit` 帧。
+    ///
+    /// 为空表示本次**不发送**任何对账帧：对端未协商 v2，而名单里有旧换行
+    /// 格式无法无损表示的名字。服务端会保守保留全部旧代理，直到宽限期 /
+    /// `resume_ttl` 回收。
+    pub frames: Vec<Frame>,
+    /// 因对端不支持 v2、旧格式又无法安全承载而没有被本次对账上报的名字。
+    /// 非空时 `frames` 必为空（整份名单都不发，避免旧服务端把缺失的名字
+    /// 当成已删除而关掉仍在运行的代理）。
+    pub skipped: Vec<String>,
+}
+
+/// 按对端协商出的能力（`LoginResp._nlink.caps` 的最终交集）编码 `ResumeCommit`。
+///
+/// # 为什么要看对端能力
+///
+/// 0.7.10/0.7.11 服务端不认识 [`TAG_COMMIT_NAMES_V2`]：`TlvMap` 会按前向兼容
+/// 跳过它，随后服务端只读到 `TAG_DETAIL` 的默认空值，把空名单当成"一个都
+/// 不剩"并关掉该会话的全部代理。因此发送端不能仅凭名字内容决定用 v2：
+///
+/// * 对端回显了 [`CAP_RESUME_COMMIT_V2`](crate::nlink::CAP_RESUME_COMMIT_V2)：
+///   普通名字仍走旧换行格式（线上格式与 0.7.1 相同）；只要有一个名字无法
+///   被旧换行格式无损承载，整份名单改用 v2 长度前缀编码。
+/// * 对端未回显（旧服务端）：最多只能用旧换行格式。全部名字都能被旧服务端
+///   的 `lines().map(str::trim)` 无损还原时照常发送（普通名单完全兼容）；
+///   否则**整份名单都不发送**（`frames` 为空，`skipped` 为全部名字）。
+///   不发空 `TAG_DETAIL` 是这里的关键：旧服务端会保留全部旧代理，等它自己
+///   的宽限期到期后再回收，绝不会误关仍在运行的代理。
+///
+/// 接收端（当前服务端）两种编码都接受：0.7.11 的旧客户端没有本能力位，
+/// 但它在遇到特殊名字时已经会直接发 v2，不能因为没协商就拒收。
+pub fn encode_resume_commit_for_peer(
+    names: &[String],
+    peer_caps: crate::nlink::Caps,
+) -> ResumeCommitPlan {
+    if peer_caps.contains(crate::nlink::CAP_RESUME_COMMIT_V2) {
+        let frames = if names.iter().all(|n| legacy_commit_name_ok(n)) {
+            encode_resume_commit_legacy(names)
+        } else {
+            encode_resume_commit_v2(names)
+        };
+        return ResumeCommitPlan {
+            frames,
+            skipped: Vec::new(),
+        };
+    }
+    if names.iter().all(|n| legacy_commit_name_old_server_ok(n)) {
+        return ResumeCommitPlan {
+            frames: encode_resume_commit_legacy(names),
+            skipped: Vec::new(),
+        };
+    }
+    ResumeCommitPlan {
+        frames: Vec::new(),
+        skipped: names.to_vec(),
+    }
+}
+
+/// 把一份名单编码成一条或多条 `ResumeCommit` 帧，**假定对端支持 v2**。
 ///
 /// * 普通名单（无 `\n` / `\r`、无空名、单个名字 ≤ [`COMMIT_CHUNK_BUDGET`]）
 ///   仍用 0.7.1 的换行格式：只有一片时不带 `TAG_CHUNK` / `TAG_CHUNKS`，
@@ -461,10 +541,14 @@ fn encode_resume_commit_v2(names: &[String]) -> Vec<Frame> {
 /// * 换行格式承载不了的名字（嵌入 `\n` / `\r`、空名、或单个名字超预算）
 ///   改用 v2 长度前缀格式（`TAG_COMMIT_NAMES_V2`），名字可跨帧分片后由
 ///   服务端拼回，长度只受 [`MAX_COMMIT_BYTES`] 总预算约束。
+///
+/// 真连接上必须用 [`encode_resume_commit_for_peer`] 传入协商结果：旧服务端
+/// 不认识 v2 tag，直接发 v2 帧会被它读成空名单。
 pub fn encode_resume_commit(names: &[String]) -> Vec<Frame> {
-    if !names.iter().all(|n| legacy_commit_name_ok(n)) {
-        return encode_resume_commit_v2(names);
-    }
+    encode_resume_commit_for_peer(names, crate::nlink::Caps::ALL).frames
+}
+
+fn encode_resume_commit_legacy(names: &[String]) -> Vec<Frame> {
     let chunks = split_commit_names(names, COMMIT_CHUNK_BUDGET);
     if chunks.is_empty() {
         // 空名单也要发一条，表示"一个都不剩"，否则服务端不会对账
@@ -827,7 +911,7 @@ impl Preamble {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::nlink::{CAP_RESUME, CAP_TRACE};
+    use crate::nlink::{CAP_RESUME, CAP_RESUME_COMMIT_V2, CAP_TRACE};
 
     #[test]
     fn 帧往返编解码() {
@@ -1260,6 +1344,125 @@ mod tests {
             "空白名字沿用旧格式仍应原样拼接"
         );
         assert_eq!(resume_commit_names(&frames), names);
+    }
+
+    // ---- Round 16：v2 编码必须经能力协商，旧服务端不能被误关代理 ----
+
+    /// 按 v0.7.10 服务端的旧解码语义读一帧（只读 `TAG_DETAIL`，逐行 trim 掉空项）。
+    fn legacy_v0_7_10_decode(tlvs: &TlvMap) -> Vec<String> {
+        tlvs.get_str(TAG_DETAIL)
+            .unwrap_or_default()
+            .lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect()
+    }
+
+    #[test]
+    fn 旧服务端未协商_v2_时普通名单仍走旧换行格式() {
+        let names = vec!["alice.tcp1".to_string(), "alice.tcp2".to_string()];
+        let plan = encode_resume_commit_for_peer(&names, crate::nlink::Caps(CAP_RESUME));
+        assert!(plan.skipped.is_empty());
+        assert_eq!(plan.frames.len(), 1);
+        assert!(plan.frames[0].tlvs.get(TAG_DETAIL).is_some());
+        assert!(plan.frames[0].tlvs.get(TAG_COMMIT_NAMES_V2).is_none());
+        assert_eq!(legacy_v0_7_10_decode(&plan.frames[0].tlvs), names);
+        assert_eq!(resume_commit_names(&plan.frames), names);
+    }
+
+    #[test]
+    fn 未协商_v2_时旧服务端不认识的名字整份跳过而不是发空名单() {
+        // 混合名单：普通名字 + 换行 / 首尾空白 / 超长 / 空名。
+        let names = vec![
+            "alice.keep".to_string(),
+            "alice.a\nb".to_string(),
+            " alice.pad ".to_string(),
+            format!("alice.{}", "x".repeat(COMMIT_CHUNK_BUDGET + 1)),
+            String::new(),
+        ];
+        let old = crate::nlink::Caps(CAP_RESUME);
+        let plan = encode_resume_commit_for_peer(&names, old);
+        assert!(
+            plan.frames.is_empty(),
+            "未协商 v2 时绝不能发出只有 TAG_COMMIT_NAMES_V2 的帧（旧服务端会读成空名单）"
+        );
+        assert_eq!(
+            plan.skipped, names,
+            "整份名单都应标记为未上报，旧服务端保守保留全部旧代理"
+        );
+
+        // 全是不安全名字时同样跳过，绝不能用空 TAG_DETAIL 让旧服务端关掉全部代理。
+        let only_special = vec!["alice.a\nb".to_string()];
+        let plan = encode_resume_commit_for_peer(&only_special, old);
+        assert!(plan.frames.is_empty());
+        assert_eq!(plan.skipped, only_special);
+
+        // 空名单是明确信号"一个都不剩"：仍要发一条空 legacy 帧完成对账。
+        let plan = encode_resume_commit_for_peer(&[], old);
+        assert!(plan.skipped.is_empty());
+        assert_eq!(plan.frames.len(), 1);
+        assert_eq!(
+            legacy_v0_7_10_decode(&plan.frames[0].tlvs),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn 协商_v2_后特殊名字走_v2_而旧服务端会把_v2_帧读成空名单() {
+        let names = vec![
+            "alice.keep".to_string(),
+            "alice.a\nb".to_string(),
+            " alice.pad ".to_string(),
+        ];
+        let modern = crate::nlink::Caps(CAP_RESUME | CAP_RESUME_COMMIT_V2);
+        let v2 = encode_resume_commit_for_peer(&names, modern);
+        assert!(v2.skipped.is_empty());
+        assert!(!v2.frames.is_empty());
+        assert!(
+            v2.frames
+                .iter()
+                .all(|f| f.tlvs.get(TAG_COMMIT_NAMES_V2).is_some()
+                    && f.tlvs.get(TAG_DETAIL).is_none()),
+            "协商成功后特殊名字必须走 v2 且不混发 TAG_DETAIL"
+        );
+        assert_eq!(resume_commit_names(&v2.frames), names, "v2 必须无损往返");
+
+        // 这正是不协商时会踩的坑：旧服务端只读 TAG_DETAIL，得到空名单。
+        let old_view: Vec<String> = v2
+            .frames
+            .iter()
+            .flat_map(|f| legacy_v0_7_10_decode(&f.tlvs))
+            .collect();
+        assert!(
+            old_view.is_empty(),
+            "0.7.10 服务端只认 TAG_DETAIL；v2 帧必须经协商才发：{old_view:?}"
+        );
+
+        // 0.7.10 还会 trim 名字，所以首尾空白对旧服务端也不安全。
+        assert!(legacy_commit_name_ok(" alice.pad "));
+        assert!(!legacy_commit_name_old_server_ok(" alice.pad "));
+    }
+
+    #[test]
+    fn 未协商_v2_时旧服务端兼容的长名单仍按旧格式分片() {
+        let names: Vec<String> = (0..2000)
+            .map(|i| format!("user{i:04}.proxy-name-padding-xxxx"))
+            .collect();
+        let plan = encode_resume_commit_for_peer(&names, crate::nlink::Caps(CAP_RESUME));
+        assert!(plan.skipped.is_empty());
+        assert!(plan.frames.len() > 1, "长名单仍应被拆成多帧");
+        assert!(plan
+            .frames
+            .iter()
+            .all(|f| f.tlvs.get(TAG_COMMIT_NAMES_V2).is_none()));
+        let old_view: Vec<String> = plan
+            .frames
+            .iter()
+            .flat_map(|f| legacy_v0_7_10_decode(&f.tlvs))
+            .collect();
+        assert_eq!(old_view, names, "旧服务端按片拼回的名单必须与原始一致");
+        assert_eq!(resume_commit_names(&plan.frames), names);
     }
 
     #[test]

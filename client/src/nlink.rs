@@ -21,8 +21,8 @@ use nfrp_common::config::ClientConfig;
 use nfrp_common::nlink::frame::{Preamble, TAG_RESUME_TOKEN, TAG_TRACE_ID};
 use nfrp_common::nlink::session::{ConnectionId, TraceId};
 use nfrp_common::nlink::{
-    Caps, FeatureSet, CAP_BATCH_WORK, CAP_QUIC, CAP_QUIC_MIGRATION, CAP_RESUME, CAP_TRACE,
-    FLAG_QUIC, FLAG_RESUME,
+    Caps, FeatureSet, CAP_BATCH_WORK, CAP_QUIC, CAP_QUIC_MIGRATION, CAP_RESUME,
+    CAP_RESUME_COMMIT_V2, CAP_TRACE, FLAG_QUIC, FLAG_RESUME,
 };
 
 /// 客户端 NLink 状态。
@@ -61,7 +61,9 @@ impl ClientNLink {
         // 这样配置不会因为"少写一个名字"而静默不生效。
         let mut bits = enabled.enabled.bits();
         if n.resume {
-            bits |= CAP_RESUME;
+            // v2 是 resume 的编码子能力：开 resume 就自动声明。旧服务端不认识
+            // 这一位、不会回显，客户端据此仍只发 legacy TAG_DETAIL。
+            bits |= CAP_RESUME | CAP_RESUME_COMMIT_V2;
         }
         if n.batch_work_conn > 0 {
             bits |= CAP_BATCH_WORK;
@@ -224,6 +226,10 @@ mod tests {
         let n = ClientNLink::from_config(&cfg);
         let caps = n.features.active();
         assert!(caps.contains(CAP_RESUME));
+        assert!(
+            caps.contains(CAP_RESUME_COMMIT_V2),
+            "开 resume 必须同时声明 v2 编码子能力"
+        );
         assert!(caps.contains(CAP_BATCH_WORK));
         let pre = n.preamble().unwrap();
         assert!(pre.wants_resume());

@@ -1344,7 +1344,7 @@ PAGES_ZH['nlink'] = `
   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/></svg>
   <div>
     <strong>状态：自 v0.7.4 起提供，默认关闭</strong>
-    <p>全部能力已实现，并由 <code>server/tests/nlink_e2e.rs</code> 的 16 条端到端用例逐项覆盖。 服务端与客户端都必须显式配置 <code>[nlink] enable = true</code> 才会启用；未启用时行为与 0.6.x 一致。</p>
+    <p>全部能力已实现，并由 <code>server/tests/nlink_e2e.rs</code> 的 17 条端到端用例逐项覆盖。 服务端与客户端都必须显式配置 <code>[nlink] enable = true</code> 才会启用；未启用时行为与 0.6.x 一致。</p>
   </div>
 </div>
 <h2>适用范围</h2>
@@ -1447,6 +1447,11 @@ TLV*            每项：u16 tag + u32 len + len 字节载荷</code></pre>
 <td>保留 <code>resume_ttl</code> 秒（默认 30），恢复监听器、端口、vhost 与 visitor 本体</td>
 </tr>
 <tr>
+<td>ResumeCommit v2 编码</td>
+<td><code>TAG_COMMIT_NAMES_V2</code>，经 <code>resume-commit-v2</code> 能力位协商</td>
+<td>长度前缀、无歧义；只在服务端回显该能力位时发送，旧服务端走 legacy 安全回退</td>
+</tr>
+<tr>
 <td>零信任身份</td>
 <td><code>NewWorkConn._nlink</code> 令牌</td>
 <td>格式 <code>v1.&lt;exp&gt;.&lt;hmac&gt;</code>，绑定 <code>run_id + user + 过期时间</code></td>
@@ -1479,13 +1484,20 @@ TLV*            每项：u16 tag + u32 len + len 字节载荷</code></pre>
 <h3>会话保留</h3>
 <p>续传保留的是「会话身份 + 监听器 + 端口 + vhost + visitor」，而不是一条名单。重连成功的判定依据是 <code>session_id</code> 与服务端签发的一次性令牌同时有效。</p>
 <h3>代理对账</h3>
-<p>客户端在断线期间可能修改配置。续传成功后，它必须上报「最终仍在的代理」，服务端据此回收未被提及的条目。该帧为 <code>ResumeCommit</code>，代理名通过 <code>TAG_DETAIL</code> 以换行分隔承载。</p>
+<p>客户端在断线期间可能修改配置。续传成功后，它必须上报「最终仍在的代理」，服务端据此回收未被提及的条目。该帧为 <code>ResumeCommit</code>，支持两种名单编码：</p>
+<ul>
+<li><strong>legacy</strong>：<code>TAG_DETAIL</code> 中以 <code>\\n</code> 分隔的名单。要求名字非空、不含 <code>\\n</code> / <code>\\r</code>、不超过单片预算，且首尾不带空白（0.7.10 旧服务端会 <code>trim</code> 每个名字）。</li>
+<li><strong>v2</strong>：<code>TAG_COMMIT_NAMES_V2</code> 的长度前缀名单（魔数 <code>NFRPCMT2</code> + 条数 + 每条 <code>u32</code> 长度前缀 + 名字字节），可无损承载含换行 / 回车、首尾空白、空名或超长名字；名字可以跨帧后由服务端拼回。</li>
+</ul>
+<p>发送端只在服务端于 <code>LoginResp._nlink.caps</code> 中回显 <code>resume-commit-v2</code> 能力位（<code>CAP_RESUME_COMMIT_V2</code>；启用 <code>resume</code> 时自动声明，不必单独配置）时才使用 v2；普通名单无论是否协商都仍走 legacy。对端是 0.7.10 / 0.7.11 旧服务端时，它不认识新 tag，只会读 <code>TAG_DETAIL</code>，缺失时把它当作空名单并关掉该会话的全部代理。因此名单里只要有 legacy 无法安全承载的名字，未协商 v2 的客户端会<strong>整份跳过本次对账</strong>：不发送任何帧，旧服务端保守保留全部旧代理，等宽限期 / <code>resume_ttl</code> 回收，而不会误关仍在运行的代理。普通名单在旧服务端上照常走 legacy，立即对账。</p>
+<p>为兼容 0.7.11 旧客户端（它还没有该能力位，但遇到特殊名字时已经会直接发 v2），当前服务端<strong>两种编码都接受</strong>，不因未协商而拒收。</p>
 <h3>自动分片</h3>
 <p>单帧上限为 8192 字节。代理数量较多时名单无法装入一帧，0.7.2 之前的实现只能拒绝发送并记录日志，使「删除代理立即回收」静默降级为 10 秒宽限期。</p>
 <p>当前实现由客户端自动分片：每片携带 <code>TAG_CHUNK</code>（片序号）与 <code>TAG_CHUNKS</code>（总片数），服务端收齐后才结算。</p>
 <ul>
 <li>仅有一片时不携带分片标记，线上格式与 0.7.1 完全一致；</li>
-<li>切片按代理名边界进行，不会切断单个名字；</li>
+<li>legacy 分片按代理名边界进行，不会切断单个名字；</li>
+<li>v2 把整段长度前缀载荷按字节切成多片，单个名字可以跨帧，由服务端拼回后再解码；</li>
 <li>乱序到达可正确重组，重复到达不重复计入，新一轮分片会重置旧状态。</li>
 </ul>
 <h3>上限</h3>
@@ -1644,6 +1656,7 @@ quic = true        # 经 QUIC 连接服务端（需服务端配置 quic_listen�
 </table>
 </div>
 <p>与官方 frp 的全部交互均落在「不启用」，不影响连通性。唯一需要特殊处理的是 preamble：官方 frps 会将其视为 v1 消息头并报错，客户端捕获后回退标准模式并重试一次。</p>
+<p>与旧版 NFrp 服务端（0.7.10 / 0.7.11）混跑时：<code>resume-commit-v2</code> 不会被回显，新客户端对普通名单仍发 legacy <code>TAG_DETAIL</code>，对含 <code>\\n</code> / <code>\\r</code>、首尾空白、空名或超长名字的名单则跳过本次对账以保全旧代理，不会让旧服务端读成空名单而误关全部代理。</p>
 <h2>设计约束</h2>
 <p>以下五条为 NLink 的硬约束，不满足即不合入。它们是该扩展能够被安全启用的前提。</p>
 <h3>1. 握手期能力协商</h3>
@@ -1656,7 +1669,7 @@ quic = true        # 经 QUIC 连接服务端（需服务端配置 quic_listen�
 <h3>4. 双栈共存</h3>
 <p>同一端口可识别两种握手，判定仅依赖首字节：<code>NFRPLNK1</code>、<code>FRP\\0\\x02\\r\\n</code> 与 <code>{</code> 三者互不重叠。扩展握手失败时自动回退，用户无感知。</p>
 <h3>5. 可测试性</h3>
-<p>兼容性矩阵的每一行都有对应的端到端用例。NLink 相关用例共 16 条，覆盖续传、身份、敲门、限流、QUIC、门控与旧客户端回退。矩阵本身也有测试校验：用例名对不上即判 CI 失败。</p>
+<p>兼容性矩阵的每一行都有对应的端到端用例。NLink 相关用例共 17 条，覆盖续传、身份、敲门、限流、QUIC、门控与旧客户端回退。矩阵本身也有测试校验：用例名对不上即判 CI 失败。</p>
 <h2>明确不做</h2>
 <div class="table-wrap">
 <table>

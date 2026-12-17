@@ -37,7 +37,8 @@ use nfrp_common::{
             DirectDecision, FailureCode, XtcpPolicy, MATRIX,
         },
         session::{ConnectionId, IdentityKey, TraceId},
-        Caps, CAP_BATCH_WORK, CAP_IDENTITY, CAP_RESUME, CAP_TRACE, CAP_XTCP_POLICY, FLAG_RESUME,
+        Caps, CAP_BATCH_WORK, CAP_IDENTITY, CAP_RESUME, CAP_RESUME_COMMIT_V2, CAP_TRACE,
+        CAP_XTCP_POLICY, FLAG_RESUME,
     },
     security::Credential,
     util,
@@ -1328,11 +1329,13 @@ fn nlink_resume_commit_超长名单能分片重组() {
 /// 也不会切它，帧超过 `MAX_FRAME` 导致 `send_nlink` 失败。
 ///
 /// 新客户端对这类名字改用 v2 长度前缀载荷（超长名字可跨帧），服务端精确解出
-/// 原名；本测试走真实控制连接 + 真实 `encode_resume_commit` 验证这些代理在
-/// 续传对账后仍全部保留。
+/// 原名；本测试走真实控制连接 + 真实 `encode_resume_commit_for_peer` 验证
+/// 这些代理在续传对账后仍全部保留。
 #[tokio::test]
 async fn nlink_resume_commit_特殊名字经_v2_无损对账() {
-    use nfrp_common::nlink::frame::{encode_resume_commit, COMMIT_CHUNK_BUDGET, MAX_FRAME};
+    use nfrp_common::nlink::frame::{
+        encode_resume_commit_for_peer, COMMIT_CHUNK_BUDGET, MAX_FRAME,
+    };
 
     let cfg = nlink_cfg(&["resume"]);
     let (port, registry) = start_server(cfg).await;
@@ -1374,7 +1377,7 @@ async fn nlink_resume_commit_特殊名字经_v2_无损对账() {
     assert!(saved, "断开后应当写入续传状态");
 
     // 同一 connection id + 身份回来续传。
-    let (mut conn2, run2, _caps2) = login_with_preamble(port, "resume-special", Some(pre))
+    let (mut conn2, run2, caps2) = login_with_preamble(port, "resume-special", Some(pre))
         .await
         .expect("续传登录");
     let resumed = loop {
@@ -1390,8 +1393,27 @@ async fn nlink_resume_commit_特殊名字经_v2_无损对账() {
         "续传必须成功（ok=1）"
     );
 
+    // 新-新协商：服务端必须回显 `resume-commit-v2`，客户端才会发 v2。
+    assert!(
+        caps2.contains(CAP_RESUME_COMMIT_V2),
+        "新服务端必须回显 CAP_RESUME_COMMIT_V2（实际能力位：{caps2}）"
+    );
+    assert!(
+        caps2.contains(CAP_RESUME),
+        "resume 能力本身也必须在交集里：{caps2}"
+    );
+
     // 新客户端编码：特殊名字走 v2，超长名让整份名单被拆成多帧。
-    let frames = encode_resume_commit(&wire);
+    let plan = encode_resume_commit_for_peer(&wire, caps2);
+    assert!(plan.skipped.is_empty());
+    let frames = plan.frames;
+    assert!(
+        frames.iter().all(|f| f
+            .tlvs
+            .get(nfrp_common::nlink::frame::TAG_COMMIT_NAMES_V2)
+            .is_some()),
+        "协商出 v2 后，特殊名字必须走长度前缀编码"
+    );
     assert!(frames.len() > 1, "超长名字应让 ResumeCommit 分片");
     for f in &frames {
         assert!(
@@ -1426,6 +1448,229 @@ async fn nlink_resume_commit_特殊名字经_v2_无损对账() {
         names, expected,
         "对账名单必须与客户端原样一致（不 trim、不拆分）"
     );
+}
+
+/// Round 16：`ResumeCommit` v2 必须经 `CAP_RESUME_COMMIT_V2` 协商。
+///
+/// v0.7.10 服务端只读 `TAG_DETAIL`；如果新客户端在未协商 v2 时发
+/// `TAG_COMMIT_NAMES_V2`-only 的帧，旧服务端会读到空名单并关掉该会话的
+/// **全部**代理。这里用不带新能力位的 preamble（协商交集里就没有 v2 位）
+/// 同时模拟旧对端的协商结果，验证四条路径：
+///
+/// 1. 新-新协商出 v2：特殊名字走长度前缀编码，已删除代理立即回收；
+/// 2. 旧对端未协商 v2 + 特殊名字：客户端整份跳过对账（不发送任何帧），
+///    旧对端原样保留全部代理，不会误关；
+/// 3. 旧对端未协商 v2 + 全普通名字：照常走 legacy `TAG_DETAIL`，已删除代理回收；
+/// 4. 0.7.11 旧客户端不认识该能力位却仍会直发 v2：新服务端照常接收并精确对账。
+#[tokio::test]
+async fn nlink_resume_commit_v2_仅协商后发送_旧服务端安全回退() {
+    use nfrp_common::nlink::frame::{
+        encode_resume_commit, encode_resume_commit_for_peer, TAG_COMMIT_NAMES_V2,
+    };
+
+    let cfg = nlink_cfg(&["resume"]);
+    let (port, registry) = start_server(cfg).await;
+    let sorted = |mut v: Vec<String>| {
+        v.sort();
+        v
+    };
+
+    // ---- 1) 新-新：resume 自动带上 v2 子能力，特殊名字按 v2 对账 ----
+    {
+        let session = ConnectionId::random();
+        let pre = pre2(session);
+        let (mut conn, _run, caps) = login_with_preamble(port, "r16-commit-new", Some(pre.clone()))
+            .await
+            .expect("第一次登录");
+        assert!(
+            caps.contains(CAP_RESUME_COMMIT_V2),
+            "启用 resume 的新服务端必须自动声明 v2 能力位：{caps}"
+        );
+        for local in ["new\na", "new-gone"] {
+            let resp = register_proxy(&mut conn, stcp_proxy(local)).await;
+            assert!(resp.error.is_empty(), "注册 {local:?} 失败：{}", resp.error);
+        }
+        drop(conn);
+        wait_resume_saved(&registry).await;
+
+        let (mut conn2, run2, caps2) = login_with_preamble(port, "r16-commit-new", Some(pre))
+            .await
+            .expect("续传登录");
+        assert!(
+            caps2.contains(CAP_RESUME_COMMIT_V2),
+            "续传登录也必须协商出 v2 能力位：{caps2}"
+        );
+        expect_resume_ok(&mut conn2).await;
+
+        let wanted = vec!["r16-commit-new.new\na".to_string()];
+        let plan = encode_resume_commit_for_peer(&wanted, caps2);
+        assert!(plan.skipped.is_empty());
+        assert!(
+            !plan.frames.is_empty()
+                && plan
+                    .frames
+                    .iter()
+                    .all(|f| f.tlvs.get(TAG_COMMIT_NAMES_V2).is_some()),
+            "协商出 v2 后特殊名字必须走长度前缀编码"
+        );
+        for f in &plan.frames {
+            conn2.send_nlink(f).await.expect("发送 ResumeCommit");
+        }
+        let mut kept = false;
+        for _ in 0..80 {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            if registry
+                .get(&run2)
+                .is_some_and(|c| sorted(c.proxy_names()) == sorted(wanted.clone()))
+            {
+                kept = true;
+                break;
+            }
+        }
+        assert!(
+            kept,
+            "v2 对账后应只保留特殊名字并回收 deleted：{:?}",
+            registry.get(&run2).map(|c| c.proxy_names())
+        );
+    }
+
+    // ---- 2) 旧对端未协商 v2 + 特殊名字：整份跳过对账，不能误关任何代理 ----
+    {
+        let session = ConnectionId::random();
+        let pre = legacy_pre(session);
+        let (mut conn, _run, caps) =
+            login_with_preamble(port, "r16-commit-oldcap", Some(pre.clone()))
+                .await
+                .expect("第一次登录");
+        assert!(
+            caps.contains(CAP_RESUME) && !caps.contains(CAP_RESUME_COMMIT_V2),
+            "不带新能力位的 preamble 必须协商成旧服务端的能力交集：{caps}"
+        );
+        for local in ["old-keep", "old\na", "old-gone"] {
+            let resp = register_proxy(&mut conn, stcp_proxy(local)).await;
+            assert!(resp.error.is_empty(), "注册 {local:?} 失败：{}", resp.error);
+        }
+        drop(conn);
+        wait_resume_saved(&registry).await;
+
+        let (mut conn2, run2, caps2) = login_with_preamble(port, "r16-commit-oldcap", Some(pre))
+            .await
+            .expect("续传登录");
+        assert!(!caps2.contains(CAP_RESUME_COMMIT_V2), "{caps2}");
+        expect_resume_ok(&mut conn2).await;
+
+        // 客户端只报告 old-keep 与 old\na；old-gone 是配置里已删除的代理。
+        // 但名单里有旧换行格式承载不了的名字，而旧对端没有 v2 解码器。
+        let wanted = vec![
+            "r16-commit-oldcap.old-keep".to_string(),
+            "r16-commit-oldcap.old\na".to_string(),
+        ];
+        let plan = encode_resume_commit_for_peer(&wanted, caps2);
+        assert!(
+            plan.frames.is_empty(),
+            "未协商 v2 时绝不能发 v2-only 帧：旧服务端会读成空名单并关掉全部代理"
+        );
+        assert_eq!(plan.skipped, wanted, "整份名单都应标记为未上报");
+        // 什么都不发：旧服务端保守保留该会话的全部旧代理。
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let mut names = registry
+            .get(&run2)
+            .expect("续传会话必须仍在线")
+            .proxy_names();
+        names.sort();
+        let mut expected = vec![
+            "r16-commit-oldcap.old-keep".to_string(),
+            "r16-commit-oldcap.old-gone".to_string(),
+            "r16-commit-oldcap.old\na".to_string(),
+        ];
+        expected.sort();
+        assert_eq!(
+            names, expected,
+            "旧对端未协商 v2 时必须原样保留全部旧代理，不能因空名单全关"
+        );
+
+        // ---- 4) 模拟 0.7.11 旧客户端：未协商新位但直接发 v2，新服务端仍接受 ----
+        let old_client_frames = encode_resume_commit(&wanted);
+        assert!(
+            !old_client_frames.is_empty()
+                && old_client_frames
+                    .iter()
+                    .all(|f| f.tlvs.get(TAG_COMMIT_NAMES_V2).is_some()),
+            "旧客户端路径应当发 v2（用于验证服务端兼容）"
+        );
+        for f in &old_client_frames {
+            conn2.send_nlink(f).await.expect("发送旧客户端 v2 帧");
+        }
+        let mut reconciled = false;
+        for _ in 0..80 {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            if registry
+                .get(&run2)
+                .is_some_and(|c| sorted(c.proxy_names()) == sorted(wanted.clone()))
+            {
+                reconciled = true;
+                break;
+            }
+        }
+        assert!(
+            reconciled,
+            "新服务端必须照常接收旧客户端直发的 v2 帧并精确对账：{:?}",
+            registry.get(&run2).map(|c| c.proxy_names())
+        );
+    }
+
+    // ---- 3) 旧对端未协商 v2 + 全普通名字：legacy TAG_DETAIL 照常对账 ----
+    {
+        let session = ConnectionId::random();
+        let pre = legacy_pre(session);
+        let (mut conn, _run, caps) =
+            login_with_preamble(port, "r16-commit-legacy", Some(pre.clone()))
+                .await
+                .expect("第一次登录");
+        assert!(!caps.contains(CAP_RESUME_COMMIT_V2), "{caps}");
+        for local in ["legacy-keep", "legacy-gone"] {
+            let resp = register_proxy(&mut conn, stcp_proxy(local)).await;
+            assert!(resp.error.is_empty(), "注册 {local:?} 失败：{}", resp.error);
+        }
+        drop(conn);
+        wait_resume_saved(&registry).await;
+
+        let (mut conn2, run2, caps2) = login_with_preamble(port, "r16-commit-legacy", Some(pre))
+            .await
+            .expect("续传登录");
+        assert!(!caps2.contains(CAP_RESUME_COMMIT_V2), "{caps2}");
+        expect_resume_ok(&mut conn2).await;
+
+        let wanted = vec!["r16-commit-legacy.legacy-keep".to_string()];
+        let plan = encode_resume_commit_for_peer(&wanted, caps2);
+        assert!(plan.skipped.is_empty());
+        assert!(
+            !plan.frames.is_empty()
+                && plan.frames.iter().all(|f| {
+                    f.tlvs.get(TAG_DETAIL).is_some() && f.tlvs.get(TAG_COMMIT_NAMES_V2).is_none()
+                }),
+            "未协商 v2 的普通名单必须仍走 legacy TAG_DETAIL"
+        );
+        for f in &plan.frames {
+            conn2.send_nlink(f).await.expect("发送 legacy ResumeCommit");
+        }
+        let mut reconciled = false;
+        for _ in 0..80 {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            if registry
+                .get(&run2)
+                .is_some_and(|c| sorted(c.proxy_names()) == sorted(wanted.clone()))
+            {
+                reconciled = true;
+                break;
+            }
+        }
+        assert!(
+            reconciled,
+            "旧对端未协商 v2 时普通名单仍须能立即回收已删除代理：{:?}",
+            registry.get(&run2).map(|c| c.proxy_names())
+        );
+    }
 }
 
 /// 同一会话用同一个代理名重新注册（改端口 / 改配置）：旧监听器必须先回收。
@@ -1472,6 +1717,44 @@ fn pre2(session: ConnectionId) -> Preamble {
     let mut p = Preamble::new(parse_features(&["resume".to_string()]).0, session);
     p.flags |= FLAG_RESUME;
     p
+}
+
+/// 只声明旧的 `CAP_RESUME`、不带 `CAP_RESUME_COMMIT_V2` 的 preamble。
+///
+/// 等价于 0.7.10/0.7.11 对端协商出的能力交集（旧端不认识 v2 位，不会回显）。
+fn legacy_pre(session: ConnectionId) -> Preamble {
+    let mut p = Preamble::new(Caps(CAP_RESUME), session);
+    p.flags |= FLAG_RESUME;
+    p
+}
+
+/// 等控制连接断开后会话被写入续传表。
+async fn wait_resume_saved(registry: &Registry) {
+    for _ in 0..100 {
+        if !registry.nlink().resume.is_empty() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("断开后应当写入续传状态");
+}
+
+/// 读一条 `ResumeResp` 并断言续传成功（`ok=1`）。
+async fn expect_resume_ok(conn: &mut FrpConn) -> nfrp_common::nlink::Frame {
+    loop {
+        match next_event(conn, 2000).await.expect("读事件") {
+            ConnEvent::NLink(f) if f.kind == FrameKind::ResumeResp => {
+                assert_eq!(
+                    f.tlvs.get(TAG_OK).and_then(|v| v.first().copied()),
+                    Some(1),
+                    "续传必须成功（ok=1）"
+                );
+                return f;
+            }
+            ConnEvent::NLink(_) => continue,
+            _ => panic!("等 ResumeResp 时收到别的消息"),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1722,7 +2005,7 @@ async fn nlink_兼容边界_官方忽略的字段与报错的字段() {
     let caps = nfrp_common::nlink::compiled_caps();
     let gaps = matrix_gaps(caps);
     assert!(gaps.is_empty(), "能力位没有对应的矩阵行：{gaps:?}");
-    assert_eq!(MATRIX.len(), 11, "矩阵必须有 11 行");
+    assert_eq!(MATRIX.len(), 12, "矩阵必须有 12 行");
     for row in MATRIX {
         assert!(!row.e2e.is_empty(), "{} 没有 e2e 用例名", row.feature);
     }

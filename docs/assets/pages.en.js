@@ -1346,7 +1346,7 @@ PAGES_EN['nlink'] = `
   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/></svg>
   <div>
     <strong>Status: available since v0.7.4, disabled by default</strong>
-    <p>Every capability is implemented and covered by the 16 end-to-end cases in <code>server/tests/nlink_e2e.rs</code>. Both the server and the client must set <code>[nlink] enable = true</code> explicitly. When disabled, behaviour is identical to 0.6.x.</p>
+    <p>Every capability is implemented and covered by the 17 end-to-end cases in <code>server/tests/nlink_e2e.rs</code>. Both the server and the client must set <code>[nlink] enable = true</code> explicitly. When disabled, behaviour is identical to 0.6.x.</p>
   </div>
 </div>
 <h2>Scope</h2>
@@ -1449,6 +1449,11 @@ TLV*            each: u16 tag + u32 len + len bytes</code></pre>
 <td>keeps entries for <code>resume_ttl</code> seconds (default 30), restoring listeners, ports, vhosts and visitors</td>
 </tr>
 <tr>
+<td>ResumeCommit v2 encoding</td>
+<td><code>TAG_COMMIT_NAMES_V2</code>, negotiated via the <code>resume-commit-v2</code> capability</td>
+<td>length-prefixed and unambiguous; sent only when the server echoes the bit, with a safe legacy fallback for old servers</td>
+</tr>
+<tr>
 <td>Zero-trust identity</td>
 <td><code>NewWorkConn._nlink</code> token</td>
 <td>form <code>v1.&lt;exp&gt;.&lt;hmac&gt;</code>, bound to <code>run_id + user + expiry</code></td>
@@ -1481,13 +1486,20 @@ TLV*            each: u16 tag + u32 len + len bytes</code></pre>
 <h3>What is preserved</h3>
 <p>Resume preserves the session identity, listeners, ports, vhosts and visitors — not merely a list of names. A reconnect succeeds only when the <code>session_id</code> and the server-issued one-time token are both valid.</p>
 <h3>Proxy reconciliation</h3>
-<p>A client may change its configuration while disconnected. After a successful resume it must report the proxies that still exist, and the server reclaims everything not mentioned. The frame is <code>ResumeCommit</code>, carrying proxy names in <code>TAG_DETAIL</code> separated by newlines.</p>
+<p>A client may change its configuration while disconnected. After a successful resume it must report the proxies that still exist, and the server reclaims everything not mentioned. The frame is <code>ResumeCommit</code>, which supports two list encodings:</p>
+<ul>
+<li><strong>legacy</strong>: names in <code>TAG_DETAIL</code> separated by <code>\\n</code>. Names must be non-empty, contain no <code>\\n</code> / <code>\\r</code>, fit inside one chunk budget, and have no leading or trailing whitespace (0.7.10 old servers <code>trim</code> every name).</li>
+<li><strong>v2</strong>: the length-prefixed list in <code>TAG_COMMIT_NAMES_V2</code> (magic <code>NFRPCMT2</code>, count, then <code>u32</code> length + bytes per name). It carries names containing newlines / carriage returns, leading or trailing whitespace, empty names, or oversized names losslessly; names may span chunks and are reassembled by the server.</li>
+</ul>
+<p>The sender uses v2 only when the server echoed the <code>resume-commit-v2</code> capability bit (<code>CAP_RESUME_COMMIT_V2</code>; declared automatically whenever <code>resume</code> is enabled, no separate setting needed) in <code>LoginResp._nlink.caps</code>; ordinary lists always stay on legacy regardless of negotiation. A 0.7.10 / 0.7.11 server does not know the new tag and reads only <code>TAG_DETAIL</code>; when that is missing it sees an empty list and closes every proxy in the session. Therefore, when the list contains any name legacy cannot represent safely and v2 was not negotiated, the client <strong>skips reconciliation entirely</strong>: it sends no frame, so the old server conservatively keeps all old proxies until its grace period / <code>resume_ttl</code> reclaims them instead of tearing down live proxies. Ordinary lists still reconcile immediately over legacy on old servers.</p>
+<p>For compatibility with 0.7.11 clients (which do not advertise the bit yet but already send v2 for special names), the current server <strong>accepts both encodings</strong> and does not reject v2 merely because it was not negotiated.</p>
 <h3>Automatic chunking</h3>
 <p>A single frame is capped at 8192 bytes. With many proxies the list does not fit, so implementations before 0.7.2 could only refuse to send and log it, silently downgrading "reclaim deleted proxies immediately" to a 10-second grace period.</p>
 <p>The client now chunks automatically: each chunk carries <code>TAG_CHUNK</code> (index) and <code>TAG_CHUNKS</code> (total), and the server settles only once all chunks have arrived.</p>
 <ul>
 <li>a single chunk carries no chunk markers, so the wire format matches 0.7.1 exactly;</li>
-<li>chunks are cut on proxy-name boundaries and never split a name;</li>
+<li>legacy chunks are cut on proxy-name boundaries and never split a name;</li>
+<li>v2 splits the length-prefixed payload on byte boundaries, so a name may span chunks and is decoded after the server reassembles them;</li>
 <li>out-of-order arrival reassembles correctly, duplicates are not double-counted, and a new round resets old state.</li>
 </ul>
 <h3>Limits</h3>
@@ -1646,6 +1658,7 @@ quic = true        # connect to the server over QUIC (requires quic_listen)</cod
 </table>
 </div>
 <p>Every interaction with official frp lands on "not enabled" and does not affect connectivity. The only special case is the preamble: an official frps treats it as a v1 message header and fails, after which the client falls back to standard mode and retries once.</p>
+<p>When mixed with an older NFrp server (0.7.10 / 0.7.11), the <code>resume-commit-v2</code> bit is never echoed. The new client still sends legacy <code>TAG_DETAIL</code> for ordinary lists; for lists containing <code>\\n</code> / <code>\\r</code>, leading or trailing whitespace, empty names or oversized names it skips that reconciliation, preserving the old proxies instead of letting the old server misread an empty list and close all of them.</p>
 <h2>Design constraints</h2>
 <p>The five rules below are hard requirements. A change that violates one is not merged; they are what makes this extension safe to enable.</p>
 <h3>1. Negotiation at handshake time</h3>
@@ -1658,7 +1671,7 @@ quic = true        # connect to the server over QUIC (requires quic_listen)</cod
 <h3>4. Dual-stack coexistence</h3>
 <p>Two handshakes are recognised on the same port using only the first byte: <code>NFRPLNK1</code>, <code>FRP\\0\\x02\\r\\n</code>, and <code>{</code> never overlap. If the extension handshake fails, the client falls back transparently.</p>
 <h3>5. Testability</h3>
-<p>Every row of the compatibility matrix has a matching end-to-end case. There are 16 NLink cases covering resume, identity, knocking, rate limiting, QUIC, gating, and old-client fallback. The matrix itself is checked by a test: a case-name mismatch fails CI.</p>
+<p>Every row of the compatibility matrix has a matching end-to-end case. There are 17 NLink cases covering resume, identity, knocking, rate limiting, QUIC, gating, and old-client fallback. The matrix itself is checked by a test: a case-name mismatch fails CI.</p>
 <h2>Explicitly out of scope</h2>
 <div class="table-wrap">
 <table>
