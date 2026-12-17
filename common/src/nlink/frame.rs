@@ -64,6 +64,12 @@ pub const TAG_CHUNK: u16 = TAG_BASE + 19;
 pub const TAG_CHUNKS: u16 = TAG_BASE + 20;
 /// 续传令牌（一次性）。登录成功时由服务端下发，重连时客户端带回。
 pub const TAG_RESUME_TOKEN: u16 = TAG_BASE + 21;
+/// `ResumeCommit` 的无歧义名单载荷（v2）：TLV 值是长度前缀的名字列表。
+///
+/// 只有名单里出现旧换行格式承载不了的名字（含 `\n` / `\r`、空名、或单个名字
+/// 超过 [`COMMIT_CHUNK_BUDGET`]）时才会使用；普通名单仍走 [`TAG_DETAIL`] 的
+/// 换行格式，老服务端照常解析。
+pub const TAG_COMMIT_NAMES_V2: u16 = TAG_BASE + 22;
 
 /// `ResumeCommit` 名单的**总字节预算**（不是片数）。
 ///
@@ -232,9 +238,133 @@ impl TlvMap {
 /// 一片 `ResumeCommit` 实际能装多少字节。
 ///
 /// 帧总上限 [`MAX_FRAME`] 减掉帧头（version+kind+flags = 4）、
-/// `TAG_CHUNK` / `TAG_CHUNKS` 两个 TLV 各 6+2 字节、以及 `TAG_DETAIL`
-/// 自己的 6 字节头，再留一点余量。
+/// `TAG_CHUNK` / `TAG_CHUNKS` 两个 TLV 各 6+2 字节、以及名单载荷
+/// （`TAG_DETAIL` 或 `TAG_COMMIT_NAMES_V2`）自己的 6 字节头，再留一点余量。
 pub const COMMIT_CHUNK_BUDGET: usize = MAX_FRAME - 4 - (6 + 2) * 2 - 6 - 16;
+
+/// 单帧（不带 `TAG_CHUNK` / `TAG_CHUNKS`）里名单载荷能装的最大字节数。
+const COMMIT_SINGLE_FRAME_BUDGET: usize = MAX_FRAME - 4 - 6;
+
+/// v2 名单载荷的魔数（含版本号）。
+const COMMIT_V2_MAGIC: &[u8; 8] = b"NFRPCMT2";
+
+/// `ResumeCommit` 名单载荷的编码。
+///
+/// * [`CommitEncoding::Legacy`]：`TAG_DETAIL` 里用 `\n` 连接的名字列表
+///   （0.7.1 起的线上格式，老服务端照常解析）；
+/// * [`CommitEncoding::V2`]：`TAG_COMMIT_NAMES_V2` 里的长度前缀列表，
+///   能无损承载含 `\n` / `\r`、空名或超过单帧分片预算的名字。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommitEncoding {
+    Legacy,
+    V2,
+}
+
+impl CommitEncoding {
+    /// 按帧里带了哪个 tag 判定本帧的名单编码（v2 tag 优先）。
+    pub fn detect(tlvs: &TlvMap) -> Self {
+        if tlvs.get(TAG_COMMIT_NAMES_V2).is_some() {
+            Self::V2
+        } else {
+            Self::Legacy
+        }
+    }
+
+    /// 取本帧对应的名单载荷（没有该 tag 时为空）。
+    pub fn payload(self, tlvs: &TlvMap) -> &[u8] {
+        match self {
+            Self::Legacy => tlvs.get(TAG_DETAIL).unwrap_or_default(),
+            Self::V2 => tlvs.get(TAG_COMMIT_NAMES_V2).unwrap_or_default(),
+        }
+    }
+}
+
+/// 一个名字能否由旧的换行格式无损承载。
+///
+/// 换行格式的边界：`\n` 是分隔符，`\r` 会被老服务端 trim 掉，空名/空名单
+/// 无法区分，且单个名字不能超过一片预算。这几类名字走 [`CommitEncoding::V2`]。
+fn legacy_commit_name_ok(name: &str) -> bool {
+    !name.is_empty() && name.len() <= COMMIT_CHUNK_BUDGET && !name.contains(['\n', '\r'])
+}
+
+/// 把整份名单编码成 v2 载荷：`MAGIC + u32 count + [u32 len + bytes]*`。
+fn encode_commit_names_v2(names: &[String]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(COMMIT_V2_MAGIC.len() + 4);
+    out.extend_from_slice(COMMIT_V2_MAGIC);
+    out.extend_from_slice(&(names.len() as u32).to_be_bytes());
+    for name in names {
+        out.extend_from_slice(&(name.len() as u32).to_be_bytes());
+        out.extend_from_slice(name.as_bytes());
+    }
+    out
+}
+
+fn read_commit_u32(payload: &[u8], pos: &mut usize) -> Result<u32> {
+    let end = pos
+        .checked_add(4)
+        .ok_or_else(|| anyhow::anyhow!("ResumeCommit v2 载荷长度溢出"))?;
+    let b = payload
+        .get(*pos..end)
+        .ok_or_else(|| anyhow::anyhow!("ResumeCommit v2 载荷不完整"))?;
+    *pos = end;
+    Ok(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+}
+
+/// 解析 v2 载荷（长度前缀、无歧义）。任何截断 / 尾随垃圾 / 非法 UTF-8 都报错。
+pub fn decode_commit_names_v2(payload: &[u8]) -> Result<Vec<String>> {
+    if !payload.starts_with(COMMIT_V2_MAGIC) {
+        bail!("ResumeCommit v2 名单载荷缺少魔数");
+    }
+    let mut pos = COMMIT_V2_MAGIC.len();
+    let count = read_commit_u32(payload, &mut pos)? as usize;
+    // 每条名字至少 4 字节的长度前缀：count 不可能超过剩余字节 / 4。
+    let remaining = payload.len() - pos;
+    if count > remaining / 4 {
+        bail!("ResumeCommit v2 名单条数 {count} 超过载荷能容纳的上限（剩 {remaining} 字节）");
+    }
+    let mut names = Vec::with_capacity(count);
+    for _ in 0..count {
+        let len = read_commit_u32(payload, &mut pos)? as usize;
+        let end = pos
+            .checked_add(len)
+            .ok_or_else(|| anyhow::anyhow!("ResumeCommit v2 名字长度溢出"))?;
+        let bytes = payload
+            .get(pos..end)
+            .ok_or_else(|| anyhow::anyhow!("ResumeCommit v2 名字长度 {len} 超出载荷"))?;
+        let name = std::str::from_utf8(bytes)
+            .map_err(|e| anyhow::anyhow!("ResumeCommit v2 名字不是合法 UTF-8：{e}"))?;
+        names.push(name.to_string());
+        pos = end;
+    }
+    if pos != payload.len() {
+        bail!(
+            "ResumeCommit v2 载荷尾部有 {} 字节多余数据",
+            payload.len() - pos
+        );
+    }
+    Ok(names)
+}
+
+/// 解析旧换行格式：**精确保留**每个名字，不 trim、不丢空行。
+///
+/// 空载荷 = 空名单（客户端发一个空 `TAG_DETAIL` 表示"一个都不剩"）。
+/// 非空载荷按 `\n` 切分；`\r` 与首尾空白都是名字的一部分。0.7.1/0.7.2
+/// 客户端只会发这种格式。
+fn decode_legacy_commit_names(payload: &[u8]) -> Result<Vec<String>> {
+    if payload.is_empty() {
+        return Ok(Vec::new());
+    }
+    let text = String::from_utf8_lossy(payload);
+    Ok(text.split('\n').map(str::to_string).collect())
+}
+
+/// 按编码解析一份完整的 `ResumeCommit` 名单。
+pub fn decode_commit_names(encoding: CommitEncoding, payload: &[u8]) -> Result<Vec<String>> {
+    match encoding {
+        CommitEncoding::Legacy => decode_legacy_commit_names(payload),
+        CommitEncoding::V2 => decode_commit_names_v2(payload),
+    }
+}
 
 /// 把代理名列表切成若干段，每段长度不超过 `budget` 字节（含换行分隔）。
 ///
@@ -248,7 +378,10 @@ pub const COMMIT_CHUNK_BUDGET: usize = MAX_FRAME - 4 - (6 + 2) * 2 - 6 - 16;
 ///
 /// # 切分规则
 ///
-/// 按**代理名边界**切，不切断单个名字。
+/// 按**代理名边界**切，不切断单个名字。**单个名字本身超过 `budget`** 时
+/// （换行格式装不下）按 UTF-8 字符边界切成 ≤ `budget` 的片段，保证每片都
+/// 不超预算 —— 但拆开的片段在旧格式里会被当成多个名字；[`encode_resume_commit`]
+/// 对这类名单会自动改用 v2 长度前缀格式，因此线上不会走到这个兜底。
 pub fn split_commit_names(names: &[String], budget: usize) -> Vec<Vec<String>> {
     let budget = budget.max(1);
     let mut out: Vec<Vec<String>> = Vec::new();
@@ -256,7 +389,31 @@ pub fn split_commit_names(names: &[String], budget: usize) -> Vec<Vec<String>> {
     let mut cur_len = 0usize;
 
     for name in names {
-        let add = name.len() + if cur.is_empty() { 0 } else { 1 };
+        if name.len() > budget {
+            if !cur.is_empty() {
+                out.push(std::mem::take(&mut cur));
+                cur_len = 0;
+            }
+            let mut start = 0usize;
+            while start < name.len() {
+                let mut end = (start + budget).min(name.len());
+                while end > start && !name.is_char_boundary(end) {
+                    end -= 1;
+                }
+                if end == start {
+                    // budget 比一个多字节字符还小：至少前进一个字符，保证有进展。
+                    end = name[start..]
+                        .chars()
+                        .next()
+                        .map(|c| start + c.len_utf8())
+                        .unwrap_or(name.len());
+                }
+                out.push(vec![name[start..end].to_string()]);
+                start = end;
+            }
+            continue;
+        }
+        let add = name.len() + usize::from(!cur.is_empty());
         if !cur.is_empty() && cur_len + add > budget {
             out.push(std::mem::take(&mut cur));
             cur_len = name.len();
@@ -272,11 +429,42 @@ pub fn split_commit_names(names: &[String], budget: usize) -> Vec<Vec<String>> {
     out
 }
 
+/// v2 载荷的原始分片：按字节切（名字可以跨帧，由 `CommitAssembler` 拼回后再解码）。
+fn split_commit_payload(payload: &[u8], budget: usize) -> Vec<&[u8]> {
+    payload.chunks(budget.max(1)).collect()
+}
+
+fn encode_resume_commit_v2(names: &[String]) -> Vec<Frame> {
+    let payload = encode_commit_names_v2(names);
+    if payload.len() <= COMMIT_SINGLE_FRAME_BUDGET {
+        return vec![Frame::new(FrameKind::ResumeCommit).with(TAG_COMMIT_NAMES_V2, payload)];
+    }
+    let chunks = split_commit_payload(&payload, COMMIT_CHUNK_BUDGET);
+    let total = chunks.len() as u16;
+    chunks
+        .into_iter()
+        .enumerate()
+        .map(|(i, part)| {
+            Frame::new(FrameKind::ResumeCommit)
+                .with(TAG_COMMIT_NAMES_V2, part.to_vec())
+                .with(TAG_CHUNK, (i as u16).to_be_bytes().to_vec())
+                .with(TAG_CHUNKS, total.to_be_bytes().to_vec())
+        })
+        .collect()
+}
+
 /// 把一份名单编码成一条或多条 `ResumeCommit` 帧。
 ///
-/// 只有一片时**不带** `TAG_CHUNK` / `TAG_CHUNKS`，与 0.7.1 的线上格式一致
-/// （老服务端仍能照常解析）。
+/// * 普通名单（无 `\n` / `\r`、无空名、单个名字 ≤ [`COMMIT_CHUNK_BUDGET`]）
+///   仍用 0.7.1 的换行格式：只有一片时不带 `TAG_CHUNK` / `TAG_CHUNKS`，
+///   老服务端照常解析。
+/// * 换行格式承载不了的名字（嵌入 `\n` / `\r`、空名、或单个名字超预算）
+///   改用 v2 长度前缀格式（`TAG_COMMIT_NAMES_V2`），名字可跨帧分片后由
+///   服务端拼回，长度只受 [`MAX_COMMIT_BYTES`] 总预算约束。
 pub fn encode_resume_commit(names: &[String]) -> Vec<Frame> {
+    if !names.iter().all(|n| legacy_commit_name_ok(n)) {
+        return encode_resume_commit_v2(names);
+    }
     let chunks = split_commit_names(names, COMMIT_CHUNK_BUDGET);
     if chunks.is_empty() {
         // 空名单也要发一条，表示"一个都不剩"，否则服务端不会对账
@@ -309,15 +497,18 @@ pub fn encode_resume_commit(names: &[String]) -> Vec<Frame> {
 /// * `total == 0` 或 `total > MAX_COMMIT_CHUNKS` 直接判错 —— 前者是坏帧，
 ///   后者是 DoS 尝试（否则恶意客户端可以声称 65535 片让服务端一直攒内存）；
 /// * `idx >= total` 判错，防止用越界序号把表撑大；
+/// * 单片载荷超过 [`COMMIT_CHUNK_BUDGET`] 判错；
 /// * **累计字节**超过 [`MAX_COMMIT_BYTES`] 也判错 —— 片数在范围内但每片塞满时，
 ///   总量仍可能超出预算；
+/// * 同一轮分片的编码方式必须一致（v2 是跨帧字节流，不能与换行分片混拼）；
 /// * 收不到的片永远不完成，但表是按会话保存的，会话断开即释放。
 #[derive(Debug, Default)]
 pub struct CommitAssembler {
     total: u16,
-    parts: Vec<Option<Vec<String>>>,
+    parts: Vec<Option<Vec<u8>>>,
+    encoding: Option<CommitEncoding>,
     received: u16,
-    /// 已收到的名字累计字节数（用于总的字节预算检查）。
+    /// 已收到的原始载荷累计字节数（用于总的字节预算检查）。
     bytes: usize,
 }
 
@@ -326,12 +517,16 @@ impl CommitAssembler {
         Self::default()
     }
 
-    /// 喂一片。返回 `Ok(Some(names))` = 收齐；`Ok(None)` = 还差。
+    /// 喂一片原始载荷。返回 `Ok(Some(names))` = 收齐并解码成功；`Ok(None)` = 还差。
+    ///
+    /// `encoding` 必须整轮一致；`part` 是该片载荷的原始字节（旧格式是
+    /// `TAG_DETAIL` 的换行文本，v2 是 `TAG_COMMIT_NAMES_V2` 的字节片段）。
     pub fn push(
         &mut self,
         idx: u16,
         total: u16,
-        names: Vec<String>,
+        encoding: CommitEncoding,
+        part: &[u8],
     ) -> Result<Option<Vec<String>>> {
         if total == 0 {
             bail!("ResumeCommit 分片总数为 0");
@@ -342,42 +537,73 @@ impl CommitAssembler {
         if idx >= total {
             bail!("ResumeCommit 分片序号 {idx} 越界（总数 {total}）");
         }
+        if part.len() > COMMIT_CHUNK_BUDGET {
+            bail!(
+                "ResumeCommit 单片 {} 字节超过上限 {COMMIT_CHUNK_BUDGET}",
+                part.len()
+            );
+        }
         // 总片数变了说明是两轮分片混在一起，重置：只认最新一轮
         if self.total != total {
             self.total = total;
             self.parts = vec![None; total as usize];
+            self.encoding = None;
             self.received = 0;
             self.bytes = 0;
         }
+        match self.encoding {
+            Some(prev) if prev != encoding => {
+                bail!("ResumeCommit 分片编码方式不一致（前 {prev:?}，本片 {encoding:?}）");
+            }
+            Some(_) => {}
+            None => self.encoding = Some(encoding),
+        }
 
         // 字节预算：替换同一片时要先扣掉旧的
-        let incoming: usize = names.iter().map(|n| n.len() + 1).sum();
         let slot = &mut self.parts[idx as usize];
-        let replaced = slot
-            .as_ref()
-            .map(|old| old.iter().map(|n| n.len() + 1).sum::<usize>())
-            .unwrap_or(0);
-        let projected = self.bytes - replaced + incoming;
+        let replaced = slot.as_ref().map(Vec::len).unwrap_or(0);
+        let projected = self.bytes - replaced + part.len();
         if projected > MAX_COMMIT_BYTES {
             bail!("ResumeCommit 名单总量 {projected} 字节超过预算 {MAX_COMMIT_BYTES}");
         }
         if slot.is_none() {
             self.received += 1;
         }
-        *slot = Some(names);
+        *slot = Some(part.to_vec());
         self.bytes = projected;
 
         if self.received == self.total {
-            let mut all: Vec<String> = Vec::new();
+            let encoding = self.encoding.unwrap_or(CommitEncoding::Legacy);
+            let mut parts: Vec<Vec<u8>> = Vec::with_capacity(self.total as usize);
             // 用 flatten 而不是 `if let Some(..)` + append：
             // clippy 把后者判成"只用到 Some 变体"的多余写法。
             for v in self.parts.drain(..).flatten() {
-                all.extend(v);
+                parts.push(v);
             }
+            let total_bytes = self.bytes;
             self.total = 0;
             self.received = 0;
             self.bytes = 0;
-            return Ok(Some(all));
+            self.encoding = None;
+            // 旧换行格式每片是一份**独立**的名单（片间没有分隔符），必须逐片
+            // 解码再拼接 —— 否则片尾名字会和下一片片头名字粘成一个。
+            // v2 是跨帧连续的字节流，先拼回整段再解。
+            return match encoding {
+                CommitEncoding::Legacy => {
+                    let mut all: Vec<String> = Vec::new();
+                    for part in &parts {
+                        all.extend(decode_legacy_commit_names(part)?);
+                    }
+                    Ok(Some(all))
+                }
+                CommitEncoding::V2 => {
+                    let mut all: Vec<u8> = Vec::with_capacity(total_bytes);
+                    for part in &parts {
+                        all.extend_from_slice(part);
+                    }
+                    Ok(Some(decode_commit_names_v2(&all)?))
+                }
+            };
         }
         Ok(None)
     }
@@ -718,6 +944,36 @@ mod tests {
 
     // ---- ResumeCommit 分片 ----
 
+    /// 把 `encode_resume_commit` 的产物按线上路径完整走一遍：
+    /// 单帧直接解码，多帧走 `CommitAssembler` 重组；并检查每帧不超过
+    /// [`MAX_FRAME`] 上限（发送端 `send_nlink` 的硬约束）。
+    fn resume_commit_roundtrip(frames: &[Frame], asm: &mut CommitAssembler) -> Vec<String> {
+        let mut got: Option<Vec<String>> = None;
+        for f in frames {
+            let encoded = f.encode();
+            assert!(
+                encoded.len() <= MAX_FRAME,
+                "ResumeCommit 帧 {} 字节超过 MAX_FRAME {MAX_FRAME}",
+                encoded.len()
+            );
+            let enc = CommitEncoding::detect(&f.tlvs);
+            let part = enc.payload(&f.tlvs);
+            let maybe = if let Some((idx, total)) = f.tlvs.commit_chunk_info() {
+                asm.push(idx, total, enc, part).expect("分片应当合法")
+            } else {
+                Some(decode_commit_names(enc, part).expect("单帧名单应当合法"))
+            };
+            if let Some(all) = maybe {
+                got = Some(all);
+            }
+        }
+        got.expect("名单应当收齐")
+    }
+
+    fn resume_commit_names(frames: &[Frame]) -> Vec<String> {
+        resume_commit_roundtrip(frames, &mut CommitAssembler::new())
+    }
+
     #[test]
     fn 单帧能装下时不分片且不带分片标记() {
         let names = vec!["alice.tcp1".to_string(), "alice.tcp2".to_string()];
@@ -785,22 +1041,7 @@ mod tests {
         assert!(frames.len() > 1);
 
         let mut asm = CommitAssembler::new();
-        let mut got: Option<Vec<String>> = None;
-        for f in &frames {
-            let (idx, total) = f.tlvs.commit_chunk_info().expect("应当是分片帧");
-            let part: Vec<String> = f
-                .tlvs
-                .get_str(TAG_DETAIL)
-                .unwrap_or_default()
-                .split('\n')
-                .filter(|s| !s.is_empty())
-                .map(|s| s.to_string())
-                .collect();
-            if let Some(all) = asm.push(idx, total, part).unwrap() {
-                got = Some(all);
-            }
-        }
-        let got = got.expect("应当收齐");
+        let got = resume_commit_roundtrip(&frames, &mut asm);
         assert_eq!(got, names, "重组的名单必须与原始一致");
         assert!(asm.is_idle(), "收齐后组装器应复位");
     }
@@ -809,7 +1050,12 @@ mod tests {
     fn 分片数超上限被拒() {
         let mut asm = CommitAssembler::new();
         let e = asm
-            .push(0, MAX_COMMIT_CHUNKS.saturating_add(1), vec!["x".into()])
+            .push(
+                0,
+                MAX_COMMIT_CHUNKS.saturating_add(1),
+                CommitEncoding::Legacy,
+                b"x",
+            )
             .unwrap_err();
         assert!(format!("{e:#}").contains("超过上限"), "应当报超限：{e:#}");
     }
@@ -821,16 +1067,20 @@ mod tests {
     #[test]
     fn 累计字节超预算被拒() {
         let mut asm = CommitAssembler::new();
-        // 单片塞到预算的一半，两片就超
-        let half = MAX_COMMIT_BYTES / 2;
-        let big = "x".repeat(half);
+        let full = vec![b'x'; COMMIT_CHUNK_BUDGET];
+        let total = MAX_COMMIT_CHUNKS;
+        // 前置：允许的最大片数全部塞满时，总量必须真的能超过总预算，
+        // 否则这条测试就是恒真。
+        assert!((total as usize) * COMMIT_CHUNK_BUDGET > MAX_COMMIT_BYTES);
 
-        // 第一片：约占一半，能收下
-        asm.push(0, 2, vec![big.clone()])
-            .expect("单片占一半预算应当可以");
-
-        // 第二片：再来一半 → 超预算
-        let e = asm.push(1, 2, vec![big]).unwrap_err();
+        let mut err = None;
+        for i in 0..total {
+            if let Err(e) = asm.push(i, total, CommitEncoding::Legacy, &full) {
+                err = Some(e);
+                break;
+            }
+        }
+        let e = err.expect("全部片塞满后必须触发累计预算");
         assert!(
             format!("{e:#}").contains("超过预算"),
             "累计超预算必须报错：{e:#}"
@@ -862,40 +1112,22 @@ mod tests {
         );
 
         // 走一遍完整重组，确认大名单不会在中途出问题
-        let mut asm = CommitAssembler::new();
-        let mut got = None;
-        for f in &frames {
-            let (idx, tot) = f.tlvs.commit_chunk_info().expect("多帧必须带分片标记");
-            let part: Vec<String> = f
-                .tlvs
-                .get_str(TAG_DETAIL)
-                .unwrap_or_default()
-                .lines()
-                .filter(|s| !s.is_empty())
-                .map(|s| s.to_string())
-                .collect();
-            if let Some(all) = asm.push(idx, tot, part).expect("分片合法") {
-                got = Some(all);
-            }
-        }
-        assert_eq!(
-            got.expect("必须收齐").len(),
-            50_000,
-            "重组的代理数必须对得上"
-        );
+        let got = resume_commit_names(&frames);
+        assert_eq!(got.len(), 50_000, "重组的代理数必须对得上");
+        assert_eq!(got, names, "重组顺序与内容必须与原始一致");
     }
 
     #[test]
     fn 分片序号越界被拒() {
         let mut asm = CommitAssembler::new();
-        let e = asm.push(3, 3, vec!["x".into()]).unwrap_err();
+        let e = asm.push(3, 3, CommitEncoding::Legacy, b"x").unwrap_err();
         assert!(format!("{e:#}").contains("越界"), "应当报越界：{e:#}");
     }
 
     #[test]
     fn 分片总数为零被拒() {
         let mut asm = CommitAssembler::new();
-        let e = asm.push(0, 0, vec!["x".into()]).unwrap_err();
+        let e = asm.push(0, 0, CommitEncoding::Legacy, b"x").unwrap_err();
         assert!(format!("{e:#}").contains("总数为 0"), "应当报错：{e:#}");
     }
 
@@ -903,9 +1135,18 @@ mod tests {
     fn 分片乱序到达也能正确重组() {
         let mut asm = CommitAssembler::new();
         // 先喂第 2 片，再喂第 1 片，最后第 0 片
-        assert!(asm.push(2, 3, vec!["c".into()]).unwrap().is_none());
-        assert!(asm.push(1, 3, vec!["b".into()]).unwrap().is_none());
-        let all = asm.push(0, 3, vec!["a".into()]).unwrap().expect("收齐");
+        assert!(asm
+            .push(2, 3, CommitEncoding::Legacy, b"c")
+            .unwrap()
+            .is_none());
+        assert!(asm
+            .push(1, 3, CommitEncoding::Legacy, b"b")
+            .unwrap()
+            .is_none());
+        let all = asm
+            .push(0, 3, CommitEncoding::Legacy, b"a")
+            .unwrap()
+            .expect("收齐");
         // 结果必须按片序号排序，不是按到达顺序
         assert_eq!(all, vec!["a".to_string(), "b".into(), "c".into()]);
     }
@@ -913,10 +1154,19 @@ mod tests {
     #[test]
     fn 重复到达的分片不会重复计入() {
         let mut asm = CommitAssembler::new();
-        assert!(asm.push(0, 2, vec!["a".into()]).unwrap().is_none());
+        assert!(asm
+            .push(0, 2, CommitEncoding::Legacy, b"a")
+            .unwrap()
+            .is_none());
         // 同一片再来一次：不应把 received 加两次
-        assert!(asm.push(0, 2, vec!["a".into()]).unwrap().is_none());
-        let all = asm.push(1, 2, vec!["b".into()]).unwrap().expect("收齐");
+        assert!(asm
+            .push(0, 2, CommitEncoding::Legacy, b"a")
+            .unwrap()
+            .is_none());
+        let all = asm
+            .push(1, 2, CommitEncoding::Legacy, b"b")
+            .unwrap()
+            .expect("收齐");
         assert_eq!(all, vec!["a".to_string(), "b".into()]);
     }
 
@@ -924,14 +1174,178 @@ mod tests {
     fn 新一轮分片会重置旧状态() {
         let mut asm = CommitAssembler::new();
         // 上一轮只到了一片就断了
-        assert!(asm.push(0, 3, vec!["old".into()]).unwrap().is_none());
+        assert!(asm
+            .push(0, 3, CommitEncoding::Legacy, b"old")
+            .unwrap()
+            .is_none());
         // 新一轮：总数变成 2
-        assert!(asm.push(0, 2, vec!["new1".into()]).unwrap().is_none());
-        let all = asm.push(1, 2, vec!["new2".into()]).unwrap().expect("收齐");
+        assert!(asm
+            .push(0, 2, CommitEncoding::Legacy, b"new1")
+            .unwrap()
+            .is_none());
+        let all = asm
+            .push(1, 2, CommitEncoding::Legacy, b"new2")
+            .unwrap()
+            .expect("收齐");
         assert_eq!(
             all,
             vec!["new1".to_string(), "new2".into()],
             "不能混进上一轮的数据"
         );
+    }
+
+    // ---- Round 15：无歧义编码 / 精确解析 / 超预算名字 ----
+
+    #[test]
+    fn 嵌入换行或回车的名字用_v2_无损往返() {
+        let names = vec![
+            "alice.a\nb".to_string(),
+            "alice.c\r\nd".to_string(),
+            "alice. trailing ".to_string(),
+            "alice.plain".to_string(),
+            "".to_string(),
+        ];
+        let frames = encode_resume_commit(&names);
+        assert!(
+            frames
+                .iter()
+                .all(|f| f.tlvs.get(TAG_COMMIT_NAMES_V2).is_some()),
+            "含换行的名单必须走 v2，不能再用换行分隔"
+        );
+        assert!(
+            frames.iter().all(|f| f.tlvs.get(TAG_DETAIL).is_none()),
+            "v2 帧不应同时塞旧 TAG_DETAIL"
+        );
+        assert_eq!(resume_commit_names(&frames), names, "v2 必须无损往返");
+
+        // 单个带换行的名字：一帧 v2，不带分片标记，服务端能直接解出原名。
+        let single = encode_resume_commit(&["alice.a\nb".to_string()]);
+        assert_eq!(single.len(), 1);
+        assert!(single[0].tlvs.commit_chunk_info().is_none());
+        let enc = CommitEncoding::detect(&single[0].tlvs);
+        assert_eq!(enc, CommitEncoding::V2);
+        assert_eq!(
+            decode_commit_names(enc, enc.payload(&single[0].tlvs)).unwrap(),
+            vec!["alice.a\nb".to_string()]
+        );
+    }
+
+    #[test]
+    fn 旧换行格式解码精确保留空白() {
+        // 空载荷表示空名单（0.7.1：一个都不剩）。
+        assert_eq!(
+            decode_commit_names(CommitEncoding::Legacy, b"").unwrap(),
+            Vec::<String>::new()
+        );
+        // 不 trim、不丢空行、不把 \r 当分隔符。
+        assert_eq!(
+            decode_commit_names(CommitEncoding::Legacy, b" alice.a \n\nb\r\nc").unwrap(),
+            vec![
+                " alice.a ".to_string(),
+                "".to_string(),
+                "b\r".to_string(),
+                "c".to_string()
+            ]
+        );
+
+        // 普通名单（含首尾空白）仍走 0.7.1 的换行线上格式，服务端精确解析后
+        // 重组结果与原始完全一致（旧实现会 trim 掉首尾空白导致对不上）。
+        let names = vec![" alice.a ".to_string(), "b".to_string()];
+        let frames = encode_resume_commit(&names);
+        assert_eq!(frames.len(), 1);
+        assert!(frames[0].tlvs.commit_chunk_info().is_none());
+        assert_eq!(
+            frames[0].tlvs.get(TAG_DETAIL).unwrap(),
+            b" alice.a \nb",
+            "空白名字沿用旧格式仍应原样拼接"
+        );
+        assert_eq!(resume_commit_names(&frames), names);
+    }
+
+    #[test]
+    fn 单个超预算名字分片后能无损重组() {
+        let big = format!("alice.{}", "x".repeat(COMMIT_CHUNK_BUDGET * 2));
+        let names = vec![
+            "alice.ok".to_string(),
+            big.clone(),
+            "alice.tail".to_string(),
+        ];
+        let frames = encode_resume_commit(&names);
+        assert!(frames.len() >= 3, "超预算名字必须跨多帧");
+        assert!(
+            frames
+                .iter()
+                .all(|f| f.tlvs.get(TAG_COMMIT_NAMES_V2).is_some()),
+            "超预算名字必须走 v2"
+        );
+        for f in &frames {
+            assert!(
+                f.encode().len() <= MAX_FRAME,
+                "每帧必须能通过 send_nlink 的 MAX_FRAME 检查（实际 {}）",
+                f.encode().len()
+            );
+        }
+        assert_eq!(resume_commit_names(&frames), names, "名字跨帧后仍须无损");
+    }
+
+    #[test]
+    fn 单名字超过预算时_split_commit_names_每片不超预算() {
+        let budget = 16;
+        let name = "代理".repeat(10); // 60 字节（多字节 UTF-8）
+        let chunks = split_commit_names(std::slice::from_ref(&name), budget);
+        assert!(chunks.len() > 1);
+        let mut flat = String::new();
+        for c in &chunks {
+            let joined = c.join("\n");
+            assert!(
+                joined.len() <= budget,
+                "单片 {} 字节超过预算 {budget}",
+                joined.len()
+            );
+            flat.push_str(&joined);
+        }
+        assert_eq!(flat, name, "按字符边界切开后应能拼回原名");
+    }
+
+    #[test]
+    fn v2_解码拒绝畸形载荷() {
+        let payload = encode_commit_names_v2(&["a\nb".to_string()]);
+        assert!(decode_commit_names_v2(&payload).is_ok());
+        assert!(decode_commit_names_v2(b"NOPE").is_err(), "魔数不对要拒");
+        assert!(
+            decode_commit_names_v2(&payload[..payload.len() - 1]).is_err(),
+            "截断要拒"
+        );
+        let mut trailing = payload.clone();
+        trailing.push(0);
+        assert!(decode_commit_names_v2(&trailing).is_err(), "尾随垃圾要拒");
+        // 非法 UTF-8：count=1, len=1, byte 0xFF
+        let mut bad = COMMIT_V2_MAGIC.to_vec();
+        bad.extend_from_slice(&1u32.to_be_bytes());
+        bad.extend_from_slice(&1u32.to_be_bytes());
+        bad.push(0xff);
+        assert!(decode_commit_names_v2(&bad).is_err(), "非法 UTF-8 要拒");
+        // 条数大到明显超出载荷容量（防大分配）
+        let mut bad_count = COMMIT_V2_MAGIC.to_vec();
+        bad_count.extend_from_slice(&u32::MAX.to_be_bytes());
+        assert!(decode_commit_names_v2(&bad_count).is_err());
+    }
+
+    #[test]
+    fn 分片混合编码被拒() {
+        let mut asm = CommitAssembler::new();
+        assert!(asm.push(0, 2, CommitEncoding::V2, b"x").unwrap().is_none());
+        let e = asm.push(1, 2, CommitEncoding::Legacy, b"y").unwrap_err();
+        assert!(format!("{e:#}").contains("编码"), "{e:#}");
+    }
+
+    #[test]
+    fn 单片超预算被拒() {
+        let mut asm = CommitAssembler::new();
+        let too_big = vec![b'x'; COMMIT_CHUNK_BUDGET + 1];
+        let e = asm
+            .push(0, 2, CommitEncoding::Legacy, &too_big)
+            .unwrap_err();
+        assert!(format!("{e:#}").contains("超过上限"), "{e:#}");
     }
 }

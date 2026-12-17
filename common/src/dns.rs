@@ -15,7 +15,8 @@
 //!
 //! * `hickory-resolver` 会带进十几个 crate（含 TLS、缓存、DNSSEC 相关）；
 //! * 而 DNS 报文格式在这个用途下极简（一问一答，A/AAAA），
-//!   手写解析约 150 行、可完整单测，且**没有 unsafe**。
+//!   手写解析约 150 行、可完整单测，且报文解析**没有 unsafe**
+//!   （仅 Windows 接口名 zone 查表用到一小段 `GetAdaptersAddresses` FFI）。
 //!
 //! 对"内网自建 DNS 才能解析服务端域名"这种场景，这就够了。
 //!
@@ -100,7 +101,9 @@ impl ScopedIp {
 /// `host:port` 目标都能保留 scope id。
 ///
 /// zone 接受数字接口索引（`SocketAddrV6::scope_id` / Windows `%12` 的语义）；
-/// Unix 上还支持用 `if_nametoindex` 把接口名（`%eth0`）换算成索引。
+/// Unix 上用 `if_nametoindex`、Windows 上用 `GetAdaptersAddresses` 的
+/// `FriendlyName -> IfIndex` 映射把接口名（`%eth0` / `%Ethernet` / `%vgate0`）
+/// 换算成索引 —— 与 Go `net` 包在 Windows 上接受网卡 FriendlyName 的行为一致。
 fn parse_scoped_ip(s: &str) -> Option<ScopedIp> {
     let s = s.trim();
     if let Some((ip, zone)) = s.split_once('%') {
@@ -114,6 +117,160 @@ fn parse_scoped_ip(s: &str) -> Option<ScopedIp> {
     Some(ScopedIp::plain(s.parse::<IpAddr>().ok()?))
 }
 
+/// Windows 网卡 FriendlyName -> 接口索引。
+///
+/// Go 的 `net` 包在 Windows 上用 `GetAdaptersAddresses` 的
+/// `aa.FriendlyName -> aa.IfIndex`（为 0 时用 `Ipv6IfIndex`）解析 `%zone`
+/// （`net/interface_windows.go`），所以 `fe80::1%Ethernet` / `%vgate0` 在官方
+/// frpc 上可用。此前这里只在 `cfg(unix)` 下调用 `if_nametoindex`，Windows
+/// 只认数字 `%12`，带网卡名的 hosts 条目 / `dnsServer` 直接被丢掉。
+///
+/// 不引 `windows-sys` 依赖：按项目既有风格（`vnet/tun_windows.rs`）直接声明
+/// 需要的 Win32 原型。只定义到 `Ipv6IfIndex` 为止的字段（与 Go
+/// `internal/syscall/windows.IpAdapterAddresses` 同布局）。
+#[cfg(windows)]
+mod windows_iface {
+    use std::ffi::c_void;
+
+    #[repr(C)]
+    struct IpAdapterAddresses {
+        /// `union { ULONG Length; IF_INDEX IfIndex; }`；小端下高 32 位即 IfIndex。
+        length: u32,
+        if_index: u32,
+        next: *mut IpAdapterAddresses,
+        adapter_name: *mut u8,
+        first_unicast_address: *mut c_void,
+        first_anycast_address: *mut c_void,
+        first_multicast_address: *mut c_void,
+        first_dns_server_address: *mut c_void,
+        dns_suffix: *mut u16,
+        description: *mut u16,
+        friendly_name: *mut u16,
+        physical_address: [u8; 8],
+        physical_address_length: u32,
+        flags: u32,
+        mtu: u32,
+        if_type: u32,
+        oper_status: u32,
+        ipv6_if_index: u32,
+        zone_indices: [u32; 16],
+        first_prefix: *mut c_void,
+    }
+
+    const AF_UNSPEC: u32 = 0;
+    const GAA_FLAG_SKIP_UNICAST: u32 = 0x1;
+    const GAA_FLAG_SKIP_ANYCAST: u32 = 0x2;
+    const GAA_FLAG_SKIP_MULTICAST: u32 = 0x4;
+    const GAA_FLAG_SKIP_DNS_SERVER: u32 = 0x8;
+    const ERROR_SUCCESS: u32 = 0;
+    const ERROR_BUFFER_OVERFLOW: u32 = 111;
+
+    #[link(name = "iphlpapi")]
+    extern "system" {
+        fn GetAdaptersAddresses(
+            family: u32,
+            flags: u32,
+            reserved: *mut c_void,
+            addresses: *mut IpAdapterAddresses,
+            size: *mut u32,
+        ) -> u32;
+    }
+
+    /// 读 `FriendlyName`（NUL 结尾 UTF-16）。指针由 `GetAdaptersAddresses`
+    /// 返回的缓冲区持有，只在本次遍历期间有效。
+    fn friendly_name(ptr: *const u16) -> Option<String> {
+        if ptr.is_null() {
+            return None;
+        }
+        let mut len = 0usize;
+        // SAFETY: ptr 指向 NUL 结尾的 UTF-16 字符串；先找结尾再切片。
+        unsafe {
+            while *ptr.add(len) != 0 {
+                len += 1;
+            }
+            Some(String::from_utf16_lossy(std::slice::from_raw_parts(
+                ptr, len,
+            )))
+        }
+    }
+
+    /// 枚举所有网卡的 `(FriendlyName, 接口索引)`。失败时返回空表（数字 zone
+    /// 仍可用，不会让 hosts / dnsServer 解析整体失败）。
+    fn adapters() -> Vec<(String, u32)> {
+        let mut out = Vec::new();
+        let flags = GAA_FLAG_SKIP_UNICAST
+            | GAA_FLAG_SKIP_ANYCAST
+            | GAA_FLAG_SKIP_MULTICAST
+            | GAA_FLAG_SKIP_DNS_SERVER;
+        let mut size: u32 = 15_000;
+        loop {
+            // Vec<u64> 保证 8 字节对齐（结构体里有指针）。
+            let words = (size as usize).div_ceil(8).max(1);
+            let mut buf: Vec<u64> = vec![0; words];
+            // SAFETY: 缓冲区足够大且对齐；GetAdaptersAddresses 只会写入
+            // `size` 字节以内的数据，溢出时把所需大小写回 `size`。
+            let rc = unsafe {
+                GetAdaptersAddresses(
+                    AF_UNSPEC,
+                    flags,
+                    std::ptr::null_mut(),
+                    buf.as_mut_ptr().cast::<IpAdapterAddresses>(),
+                    &mut size,
+                )
+            };
+            if rc == ERROR_SUCCESS {
+                let mut p = buf.as_ptr() as *const IpAdapterAddresses;
+                // SAFETY: OS 返回的是以 null 结尾的链表，所有节点都在 buf 内；
+                // 这里只读结构体前段字段。
+                unsafe {
+                    while !p.is_null() {
+                        let aa = &*p;
+                        // Go 的 interfaceTable 同款：IPv4 IfIndex 为 0 时用
+                        // Ipv6IfIndex 兜底。
+                        let index = if aa.if_index != 0 {
+                            aa.if_index
+                        } else {
+                            aa.ipv6_if_index
+                        };
+                        if index != 0 {
+                            if let Some(name) = friendly_name(aa.friendly_name) {
+                                if !name.is_empty() {
+                                    out.push((name, index));
+                                }
+                            }
+                        }
+                        p = aa.next;
+                    }
+                }
+                return out;
+            }
+            if rc == ERROR_BUFFER_OVERFLOW {
+                let needed_words = (size as usize).div_ceil(8).max(1);
+                if needed_words > words {
+                    continue;
+                }
+            }
+            // 其它错误 / 大小没增长：放弃映射（数字 zone 不受影响）。
+            return out;
+        }
+    }
+
+    /// 按 FriendlyName 查接口索引（先精确匹配，再 ASCII 大小写不敏感）。
+    pub(super) fn index_of(name: &str) -> Option<u32> {
+        let list = adapters();
+        list.iter()
+            .find(|(n, _)| n == name)
+            .or_else(|| list.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)))
+            .map(|(_, index)| *index)
+    }
+
+    /// 供测试：枚举到的全部 `(FriendlyName, 接口索引)`。
+    #[cfg(test)]
+    pub(super) fn all() -> Vec<(String, u32)> {
+        adapters()
+    }
+}
+
 /// 把 `%zone` 解析成 `SocketAddrV6::scope_id`。
 fn parse_scope_id(zone: &str) -> Option<u32> {
     let zone = zone.trim();
@@ -123,8 +280,8 @@ fn parse_scope_id(zone: &str) -> Option<u32> {
     if let Ok(id) = zone.parse::<u32>() {
         return Some(id);
     }
-    // 非数字 zone 是接口名（如 `%eth0`）：Unix 上用系统接口表换算。
-    // Windows 的 hosts / 地址串通常写接口索引（`%12`），不在这里猜。
+    // 非数字 zone 是接口名（Unix `%eth0` / Windows `%Ethernet`、`%vgate0`）：
+    // 用系统的接口表换算成 scope id，与 Go `net` 包的 zoneCache 行为一致。
     #[cfg(unix)]
     {
         use std::ffi::CString;
@@ -133,6 +290,12 @@ fn parse_scope_id(zone: &str) -> Option<u32> {
         // 返回 0 表示接口不存在。
         let id = unsafe { libc::if_nametoindex(c.as_ptr()) };
         if id != 0 {
+            return Some(id);
+        }
+    }
+    #[cfg(windows)]
+    {
+        if let Some(id) = windows_iface::index_of(zone) {
             return Some(id);
         }
     }
@@ -1051,5 +1214,69 @@ mod tests {
             resolve_all_with("", "2001:db8::5:9000").await.unwrap(),
             vec![SocketAddr::new("2001:db8::5".parse().unwrap(), 9000)]
         );
+    }
+
+    /// Round 15：Windows 上非数字 zone 也必须是网卡 FriendlyName（如 `%vgate0`、
+    /// `%Ethernet`）—— 与 Go `net` 包 `zoneCache` 的 FriendlyName -> IfIndex
+    /// 解析一致。旧实现只在 `cfg(unix)` 下查接口表，Windows 的 `%网卡名` 一律
+    /// 返回 `None`（hosts 条目被丢、`dnsServer` 解析失败）。
+    #[cfg(windows)]
+    #[test]
+    fn windows_网卡名_zone_解析成接口索引() {
+        let adapters = windows_iface::all();
+        assert!(!adapters.is_empty(), "Windows 上应至少枚举到一块网卡");
+        let (name, index) = &adapters[0];
+        assert_eq!(
+            parse_scope_id(name),
+            Some(*index),
+            "网卡 FriendlyName {name:?} 应换算到接口索引 {index}"
+        );
+        // 枚举到的每个 FriendlyName 都能解析（不依赖具体网卡名 / 系统语言）。
+        for (n, idx) in &adapters {
+            assert!(
+                parse_scope_id(n).is_some(),
+                "FriendlyName {n:?} 应能解析到 {idx}"
+            );
+        }
+
+        // scoped IPv6 字面量 / dnsServer 的裸地址与方括号形式都要带出 scope_id。
+        let scoped = parse_scoped_ip(&format!("fe80::1%{name}")).expect("带网卡名的 IPv6 字面量");
+        assert_eq!(scoped.scope_id, *index);
+        let server = parse_server(&format!("fe80::1%{name}")).expect("dnsServer 带网卡名");
+        assert_eq!(
+            match server {
+                SocketAddr::V6(v6) => v6.scope_id(),
+                SocketAddr::V4(_) => 0,
+            },
+            *index,
+            "dnsServer 的 %网卡名 必须保留成 scope_id"
+        );
+        let bracketed = parse_server(&format!("[fe80::1%{name}]:5353")).expect("方括号 + 端口形式");
+        assert_eq!(
+            bracketed,
+            SocketAddr::V6(SocketAddrV6::new(
+                "fe80::1".parse().unwrap(),
+                5353,
+                0,
+                *index
+            ))
+        );
+
+        // hosts 首列的 %网卡名 同样保留 scope_id。
+        let hosts = parse_hosts_scoped(
+            &format!("fe80::1%{name} windows-zone.test"),
+            "windows-zone.test",
+        );
+        assert_eq!(
+            hosts,
+            vec![ScopedIp {
+                ip: "fe80::1".parse().unwrap(),
+                scope_id: *index,
+            }]
+        );
+
+        // 数字 zone 与"查无此网卡"的行为不变。
+        assert_eq!(parse_scope_id("12"), Some(12));
+        assert_eq!(parse_scope_id("round15-no-such-adapter"), None);
     }
 }

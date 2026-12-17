@@ -22,6 +22,40 @@ use super::parse::parse_server;
 use super::ports::{de_port_ranges, port_allowed, PortRange};
 use super::protocol::Protocol;
 
+/// 可选端口字段的 serde 反序列化：显式 `0` **归一化成 `None`**（不启用）。
+///
+/// 官方 frps 的 `server/service.go` 只在 `port > 0` 时监听这些端口
+/// （`TCPMuxHTTPConnectPort` / `KCPBindPort` / `QUICBindPort` /
+/// `VhostHTTPPort` / `VhostHTTPSPort`），0 就是"不启用"。本项目把它们
+/// 建模成 `Option<u16>`，但 `Some(0)` 会被 startup 当成"启用"去 `bind(:0)`
+/// —— 即随机端口：官方配置写 `vhostHTTPPort = 0` 时本不该多出任何监听器。
+///
+/// 在**解析时**归一化，`--check`（看 `None`）与运行期（看 `None`）就永远同口径。
+fn de_optional_port_zero_disabled<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<u16>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let port = Option::<u16>::deserialize(deserializer)?;
+    Ok(port.filter(|p| *p != 0))
+}
+
+/// `bindPort` 的 serde 反序列化：显式 `0` 按官方 `Complete()` 折算成默认 7000。
+///
+/// 官方 `pkg/config/v1/server.go`：`c.BindPort = util.EmptyOr(c.BindPort, 7000)`。
+/// 0 不是"随机端口"，而是"用默认值"。
+fn de_bind_port_zero_default<'de, D>(deserializer: D) -> std::result::Result<Option<u16>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let port = Option::<u16>::deserialize(deserializer)?;
+    Ok(match port {
+        Some(0) => Some(super::defaults::DEFAULT_CONTROL_PORT),
+        other => other,
+    })
+}
+
 // ---------------------------------------------------------------------------
 // 服务端配置
 // ---------------------------------------------------------------------------
@@ -229,8 +263,8 @@ pub struct ServerConfig {
     pub tcp_keepalive: u64,
 
     /// frp 兼容模式端口（控制连接与工作连接复用同一个端口）。
-    /// 未配置时回退到 `control_port`。
-    #[serde(default)]
+    /// 未配置时回退到 `control_port`；显式 `0` 按官方 `Complete()` 折算成默认 7000。
+    #[serde(default, deserialize_with = "de_bind_port_zero_default")]
     pub bind_port: Option<u16>,
 
     /// 线协议。服务端**按魔术字自动识别**对端走 v1 还是 v2（与官方 frps 一致），
@@ -278,20 +312,22 @@ pub struct ServerConfig {
     pub tls_use_system_ca: bool,
 
     /// HTTP 代理的虚拟主机端口（对应 frp `vhostHTTPPort`）。
-    /// 留空表示不启用 http 类型代理。
-    #[serde(default)]
+    /// 留空或显式 `0` 表示不启用 http 类型代理（0 在解析时归一化为 `None`）。
+    /// 与 `bindPort` 相同时按官方语义**复用主监听端口**（HTTP mux）。
+    #[serde(default, deserialize_with = "de_optional_port_zero_disabled")]
     pub vhost_http_port: Option<u16>,
 
     /// HTTPS 代理的虚拟主机端口（对应 frp `vhostHTTPSPort`）。
     /// 服务端按 TLS ClientHello 里的 SNI 路由，证书由内网服务自己提供（纯透传）。
-    #[serde(default)]
+    /// 留空或显式 `0` 表示不启用；与 `bindPort` 相同时复用主监听端口（HTTPS mux）。
+    #[serde(default, deserialize_with = "de_optional_port_zero_disabled")]
     pub vhost_https_port: Option<u16>,
 
     /// tcpmux 代理的 HTTP CONNECT 复用端口（对应 frp `tcpmuxHTTPConnectPort`）。
     ///
     /// 这是**一个共享端口**：所有 tcpmux 代理都挂在它上面，靠 CONNECT 请求里的
-    /// host 分发。留空表示不启用 tcpmux 类型代理。
-    #[serde(default)]
+    /// host 分发。留空或显式 `0` 表示不启用 tcpmux 类型代理。
+    #[serde(default, deserialize_with = "de_optional_port_zero_disabled")]
     pub tcpmux_http_connect_port: Option<u16>,
 
     /// tcpmux 的 CONNECT 请求是否**原样透传**给内网服务（对应 frp `tcpmuxPassthrough`）。
@@ -462,7 +498,12 @@ pub struct ServerConfig {
     ///
     /// 配了它之后，客户端把 `transport.protocol` 设成 `kcp` 并连这个端口即可；
     /// TCP 端口照旧保留，老客户端不受影响。
-    #[serde(default, alias = "kcpBindPort", alias = "kcp_bind_port")]
+    #[serde(
+        default,
+        alias = "kcpBindPort",
+        alias = "kcp_bind_port",
+        deserialize_with = "de_optional_port_zero_disabled"
+    )]
     pub kcp_bind_port: Option<u16>,
 
     /// QUIC 传输的**独立**监听端口（官方 frps 的 `quicBindPort`）。
@@ -483,7 +524,12 @@ pub struct ServerConfig {
     /// ```toml
     /// quicBindPort = 7101
     /// ```
-    #[serde(default, alias = "quicBindPort", alias = "quic_bind_port")]
+    #[serde(
+        default,
+        alias = "quicBindPort",
+        alias = "quic_bind_port",
+        deserialize_with = "de_optional_port_zero_disabled"
+    )]
     pub quic_bind_port: Option<u16>,
 
     // ---- xtcp 真 P2P ----
@@ -491,7 +537,7 @@ pub struct ServerConfig {
     ///
     /// 配置了它才会启用 xtcp 的 UDP 打洞；不配置时 xtcp 退化为 stcp 中继，
     /// 并且服务端会在 `NatHoleResp` 里明确告知 visitor 让它立即回退。
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_optional_port_zero_disabled")]
     pub p2p_port: Option<u16>,
 
     // ---- 可观测性 ----
@@ -774,8 +820,15 @@ impl std::fmt::Debug for ServerConfig {
 
 impl ServerConfig {
     /// frp 模式实际监听的端口。
+    ///
+    /// `bind_port = 0` 按官方 `Complete()` 折算成默认 7000（解析时已归一化；
+    /// 这里再兜一层，照顾直接构造 `ServerConfig` 的调用方）。
     pub fn frp_bind_port(&self) -> u16 {
-        self.bind_port.unwrap_or(self.control_port)
+        match self.bind_port {
+            Some(0) => super::defaults::DEFAULT_CONTROL_PORT,
+            Some(port) => port,
+            None => self.control_port,
+        }
     }
 
     /// 实际生效的面板端口。
@@ -1195,5 +1248,110 @@ vhost_http_timeout = 60          # 等内网服务**响应头**的秒数（0 = �
 # level = "info"
 "##
         .to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Round 15：显式 `0` 的可选端口在解析时归一化成 `None`（不启用）。
+    ///
+    /// 官方 `server/service.go` 只在 `port > 0` 时监听（vhostHTTPPort /
+    /// vhostHTTPSPort / tcpmuxHTTPConnectPort / kcpBindPort / quicBindPort），
+    /// 0 就是"不启用"；旧实现把它们存成 `Some(0)`，startup 会真的 `bind(:0)`
+    /// 开出随机监听器（`--check` 却按 `p != 0` 认为没启用）。
+    #[test]
+    fn 显式零端口解析成不启用() {
+        let cfg = crate::config::parse_server_toml(
+            r#"
+            bindPort = 48360
+            kcpBindPort = 0
+            quicBindPort = 0
+            vhostHTTPPort = 0
+            vhostHTTPSPort = 0
+            tcpmuxHTTPConnectPort = 0
+            p2p_port = 0
+            "#,
+        )
+        .expect("解析应当成功");
+        assert_eq!(cfg.bind_port, Some(48360));
+        assert_eq!(cfg.kcp_bind_port, None, "kcpBindPort=0 必须归一化为不启用");
+        assert_eq!(
+            cfg.quic_bind_port, None,
+            "quicBindPort=0 必须归一化为不启用"
+        );
+        assert_eq!(
+            cfg.vhost_http_port, None,
+            "vhostHTTPPort=0 必须归一化为不启用"
+        );
+        assert_eq!(
+            cfg.vhost_https_port, None,
+            "vhostHTTPSPort=0 必须归一化为不启用"
+        );
+        assert_eq!(
+            cfg.tcpmux_http_connect_port, None,
+            "tcpmuxHTTPConnectPort=0 必须归一化为不启用"
+        );
+        assert_eq!(cfg.p2p_port, None, "p2p_port=0 必须归一化为不启用");
+    }
+
+    #[test]
+    fn 非零可选端口保持启用() {
+        let cfg = crate::config::parse_server_toml(
+            r#"
+            bindPort = 48360
+            kcpBindPort = 7100
+            quicBindPort = 7101
+            vhostHTTPPort = 8080
+            vhostHTTPSPort = 8443
+            tcpmuxHTTPConnectPort = 8081
+            p2p_port = 7102
+            "#,
+        )
+        .expect("解析应当成功");
+        assert_eq!(cfg.kcp_bind_port, Some(7100));
+        assert_eq!(cfg.quic_bind_port, Some(7101));
+        assert_eq!(cfg.vhost_http_port, Some(8080));
+        assert_eq!(cfg.vhost_https_port, Some(8443));
+        assert_eq!(cfg.tcpmux_http_connect_port, Some(8081));
+        assert_eq!(cfg.p2p_port, Some(7102));
+    }
+
+    /// 官方 `Complete()`：`bindPort = 0` ⇒ 默认 7000（不是随机端口）。
+    #[test]
+    fn bindport_零折算成默认七千() {
+        let cfg = crate::config::parse_server_toml("bindPort = 0\n").expect("解析");
+        assert_eq!(cfg.bind_port, Some(7000));
+        assert_eq!(cfg.frp_bind_port(), 7000, "bindPort=0 必须默认 7000");
+
+        // 旧键名 bind_port 同样生效。
+        let cfg = crate::config::parse_server_toml("bind_port = 0\n").expect("解析");
+        assert_eq!(cfg.frp_bind_port(), 7000);
+
+        // 未写 bindPort 时仍沿用历史语义：回退到 control_port。
+        let cfg = crate::config::parse_server_toml("control_port = 7100\n").expect("解析");
+        assert_eq!(cfg.bind_port, None);
+        assert_eq!(cfg.frp_bind_port(), 7100);
+
+        // 直接构造（绕过解析）的 Some(0) 也兜一层默认 7000。
+        let manual = ServerConfig {
+            bind_port: Some(0),
+            ..Default::default()
+        };
+        assert_eq!(manual.frp_bind_port(), 7000);
+    }
+
+    /// 旧版 INI 走同一个 serde 反序列化，零端口同样归一化。
+    #[test]
+    fn 旧版_ini_的零端口也归一化() {
+        let cfg = crate::config::parse_server(
+            "[common]\nbind_addr = 127.0.0.1\nbind_port = 0\nvhost_http_port = 0\nkcp_bind_port = 0\n",
+        )
+        .expect("INI 解析");
+        assert_eq!(cfg.bind_port, Some(7000));
+        assert_eq!(cfg.frp_bind_port(), 7000);
+        assert_eq!(cfg.vhost_http_port, None);
+        assert_eq!(cfg.kcp_bind_port, None);
     }
 }

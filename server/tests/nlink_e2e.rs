@@ -1277,7 +1277,7 @@ async fn nlink_续传令牌只能用一次() {
 #[test]
 fn nlink_resume_commit_超长名单能分片重组() {
     use nfrp_common::nlink::frame::{
-        encode_resume_commit, CommitAssembler, MAX_FRAME, TAG_CHUNK, TAG_CHUNKS, TAG_DETAIL,
+        encode_resume_commit, CommitAssembler, CommitEncoding, MAX_FRAME, TAG_CHUNK, TAG_CHUNKS,
         TAG_RESUME_TOKEN,
     };
 
@@ -1297,20 +1297,16 @@ fn nlink_resume_commit_超长名单能分片重组() {
     let mut asm = CommitAssembler::new();
     let mut got: Option<Vec<String>> = None;
     for f in &frames {
-        let (idx, total) = f
-            .tlvs
-            .commit_chunk_info()
-            .expect("多帧时每一帧都该带分片标记");
-        let part: Vec<String> = f
-            .tlvs
-            .get_str(TAG_DETAIL)
-            .unwrap_or_default()
-            .lines()
-            .filter(|s| !s.is_empty())
-            .map(|s| s.to_string())
-            .collect();
-        if let Some(all) = asm.push(idx, total, part).expect("分片合法") {
-            got = Some(all);
+        let enc = CommitEncoding::detect(&f.tlvs);
+        let part = enc.payload(&f.tlvs);
+        if let Some((idx, total)) = f.tlvs.commit_chunk_info() {
+            if let Some(all) = asm.push(idx, total, enc, part).expect("分片合法") {
+                got = Some(all);
+            }
+        } else {
+            got = Some(
+                nfrp_common::nlink::frame::decode_commit_names(enc, part).expect("单帧名单合法"),
+            );
         }
     }
     assert_eq!(
@@ -1322,6 +1318,114 @@ fn nlink_resume_commit_超长名单能分片重组() {
     // 令牌 TLV 与分片 TLV 不能撞号（两者都在 0x4E00 段里）
     assert_ne!(TAG_RESUME_TOKEN, TAG_CHUNK);
     assert_ne!(TAG_RESUME_TOKEN, TAG_CHUNKS);
+}
+
+/// Round 15：`ResumeCommit` 的代理名必须**精确**对账。
+///
+/// 旧实现把 `TAG_DETAIL` 按 `.lines().map(str::trim)` 切分：名字里带换行 /
+/// 回车会被拆成碎片、首尾空白被 trim，永远匹配不上 `client.proxy_names()`，
+/// 对账会把代理直接关掉；单个名字超过 `COMMIT_CHUNK_BUDGET` 时旧分片器
+/// 也不会切它，帧超过 `MAX_FRAME` 导致 `send_nlink` 失败。
+///
+/// 新客户端对这类名字改用 v2 长度前缀载荷（超长名字可跨帧），服务端精确解出
+/// 原名；本测试走真实控制连接 + 真实 `encode_resume_commit` 验证这些代理在
+/// 续传对账后仍全部保留。
+#[tokio::test]
+async fn nlink_resume_commit_特殊名字经_v2_无损对账() {
+    use nfrp_common::nlink::frame::{encode_resume_commit, COMMIT_CHUNK_BUDGET, MAX_FRAME};
+
+    let cfg = nlink_cfg(&["resume"]);
+    let (port, registry) = start_server(cfg).await;
+
+    let session = ConnectionId::random();
+    let pre = pre2(session);
+    let (mut conn, _run, _caps) = login_with_preamble(port, "resume-special", Some(pre.clone()))
+        .await
+        .expect("第一次登录");
+
+    // stcp 不占公网端口；名字分别含 `\n`、`\r\n`、首尾空白与超长（必须跨帧）。
+    let locals = [
+        "a\nb".to_string(),
+        "c\r\nd".to_string(),
+        " spaced ".to_string(),
+        format!("long-{}", "x".repeat(COMMIT_CHUNK_BUDGET * 2)),
+    ];
+    let mut wire: Vec<String> = Vec::new();
+    for (i, local) in locals.iter().enumerate() {
+        let resp = register_proxy(&mut conn, stcp_proxy(local)).await;
+        assert!(
+            resp.error.is_empty(),
+            "注册第 {i} 条代理失败：{}",
+            resp.error
+        );
+        wire.push(format!("resume-special.{local}"));
+    }
+
+    // 断开控制连接 → 进入暂停续传。
+    drop(conn);
+    let mut saved = false;
+    for _ in 0..80 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        if !registry.nlink().resume.is_empty() {
+            saved = true;
+            break;
+        }
+    }
+    assert!(saved, "断开后应当写入续传状态");
+
+    // 同一 connection id + 身份回来续传。
+    let (mut conn2, run2, _caps2) = login_with_preamble(port, "resume-special", Some(pre))
+        .await
+        .expect("续传登录");
+    let resumed = loop {
+        match next_event(&mut conn2, 2000).await.expect("读事件") {
+            ConnEvent::NLink(f) if f.kind == FrameKind::ResumeResp => break f,
+            ConnEvent::NLink(_) => continue,
+            _ => panic!("等 ResumeResp 时收到别的消息"),
+        }
+    };
+    assert_eq!(
+        resumed.tlvs.get(TAG_OK).and_then(|v| v.first().copied()),
+        Some(1),
+        "续传必须成功（ok=1）"
+    );
+
+    // 新客户端编码：特殊名字走 v2，超长名让整份名单被拆成多帧。
+    let frames = encode_resume_commit(&wire);
+    assert!(frames.len() > 1, "超长名字应让 ResumeCommit 分片");
+    for f in &frames {
+        assert!(
+            f.encode().len() <= MAX_FRAME,
+            "ResumeCommit 帧必须能通过 send_nlink 的 MAX_FRAME 检查（{} 字节）",
+            f.encode().len()
+        );
+        conn2.send_nlink(f).await.expect("发送 ResumeCommit");
+    }
+
+    // 对账收齐后全部 4 条代理必须仍在（旧实现会全关掉，或超长名卡在发送端）。
+    let mut kept = false;
+    for _ in 0..80 {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        if registry
+            .get(&run2)
+            .is_some_and(|c| c.proxy_names().len() == wire.len())
+        {
+            kept = true;
+            break;
+        }
+    }
+    let mut names = registry
+        .get(&run2)
+        .map(|c| c.proxy_names())
+        .unwrap_or_default();
+    assert!(kept, "特殊名字必须全部保留，实际：{names:?}");
+    names.sort();
+    let mut expected = wire.clone();
+    expected.sort();
+    assert_eq!(
+        names, expected,
+        "对账名单必须与客户端原样一致（不 trim、不拆分）"
+    );
 }
 
 /// 同一会话用同一个代理名重新注册（改端口 / 改配置）：旧监听器必须先回收。

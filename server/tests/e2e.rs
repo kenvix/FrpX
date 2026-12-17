@@ -1259,6 +1259,199 @@ async fn http_vhost_routes_by_host_header() {
     );
 }
 
+/// Round 15：官方 `httpMuxOn` —— `vhostHTTPPort == bindPort`（且
+/// `bindAddr == proxyBindAddr`）时，HTTP 虚拟主机**复用主监听端口**。
+///
+/// 旧实现要么在 `--check` 报端口冲突，要么 startup 对同一端口再 bind 一次
+/// 直接 EADDRINUSE。上游 `server/service.go:221-232,311-312` 是把 HTTP vhost
+/// 挂到主 listener 上按协议分流。这里验证同一端口既能跑 frp 控制连接，
+/// 也能按 `Host` 转发 HTTP 虚拟主机；未注册域名回 404（说明确实进了 vhost）。
+#[tokio::test]
+async fn http_vhost_可复用_bind_port_官方_mux_模式() {
+    // 内网 HTTP 回显后端（与上面非 mux 的 http vhost 用例同款）
+    let local = {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = l.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let path = req.split_whitespace().nth(1).unwrap_or("/").to_string();
+                    let body = format!("pong:{path}");
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        addr
+    };
+
+    let shared = free_port();
+    let mut cfg = base_cfg();
+    cfg.bind_port = Some(shared);
+    cfg.vhost_http_port = Some(shared);
+    // 旧实现会先让独立 vhost bind 同一端口失败；新实现在主 accept 循环分流。
+    let port = start_server_on(cfg, shared).await;
+    assert_eq!(port, shared);
+
+    // 同一端口上的 frp 控制连接必须照常工作。
+    let (mut conn, run_id) = login(shared, TOKEN, "web-mux").await;
+    let resp = register_proxy(
+        &mut conn,
+        NewProxy {
+            proxy_name: "site".into(),
+            proxy_type: "http".into(),
+            custom_domains: vec!["mux.example.com".into()],
+            ..Default::default()
+        },
+    )
+    .await;
+    assert!(resp.error.is_empty(), "http 注册失败：{}", resp.error);
+    spawn_provider(conn, shared, run_id, local);
+
+    let mut s = TcpStream::connect(("127.0.0.1", shared))
+        .await
+        .expect("连接共享端口");
+    let req = format!(
+        "GET /api/test HTTP/1.1\r\nHost: mux.example.com:{shared}\r\nConnection: close\r\n\r\n"
+    );
+    s.write_all(req.as_bytes()).await.unwrap();
+    let mut raw = Vec::new();
+    s.read_to_end(&mut raw).await.unwrap();
+    let text = String::from_utf8_lossy(&raw).to_string();
+    assert!(
+        text.starts_with("HTTP/1.1 200 OK"),
+        "期望 200，实际：{text}"
+    );
+    assert!(
+        text.ends_with("pong:/api/test"),
+        "路径必须透传给内网服务：{text}"
+    );
+
+    // 未注册域名由 vhost 回 404（说明该连接确实被分流到 vhost 而非 frp）。
+    let mut s2 = TcpStream::connect(("127.0.0.1", shared)).await.unwrap();
+    s2.write_all(
+        format!(
+            "GET / HTTP/1.1\r\nHost: unknown.example.com:{shared}\r\nConnection: close\r\n\r\n"
+        )
+        .as_bytes(),
+    )
+    .await
+    .unwrap();
+    let mut raw2 = Vec::new();
+    s2.read_to_end(&mut raw2).await.unwrap();
+    let text2 = String::from_utf8_lossy(&raw2).to_string();
+    assert!(
+        text2.starts_with("HTTP/1.1 404"),
+        "未注册域名应回 404：{text2}"
+    );
+}
+
+/// 构造一个带 SNI 的最小 TLS ClientHello（与 `vhost::https` 单测同款）。
+fn mux_test_client_hello(sni: &str) -> Vec<u8> {
+    let mut name = Vec::new();
+    name.extend_from_slice(&((sni.len() + 3) as u16).to_be_bytes());
+    name.push(0); // host_name
+    name.extend_from_slice(&(sni.len() as u16).to_be_bytes());
+    name.extend_from_slice(sni.as_bytes());
+
+    let mut ext = Vec::new();
+    ext.extend_from_slice(&0u16.to_be_bytes()); // server_name
+    ext.extend_from_slice(&(name.len() as u16).to_be_bytes());
+    ext.extend_from_slice(&name);
+
+    let mut body = Vec::new();
+    body.extend_from_slice(&[0x03, 0x03]); // version
+    body.extend_from_slice(&[0u8; 32]); // random
+    body.push(0); // session id len
+    body.extend_from_slice(&2u16.to_be_bytes());
+    body.extend_from_slice(&[0x13, 0x01]); // cipher suite
+    body.push(1);
+    body.push(0); // null compression
+    body.extend_from_slice(&(ext.len() as u16).to_be_bytes());
+    body.extend_from_slice(&ext);
+
+    let mut hs = vec![0x01];
+    let l = body.len();
+    hs.extend_from_slice(&[(l >> 16) as u8, (l >> 8) as u8, l as u8]);
+    hs.extend_from_slice(&body);
+
+    let mut rec = vec![0x16, 0x03, 0x01];
+    rec.extend_from_slice(&(hs.len() as u16).to_be_bytes());
+    rec.extend_from_slice(&hs);
+    rec
+}
+
+/// Round 15：官方 `httpsMuxOn` —— `vhostHTTPSPort == bindPort` 时，TLS 首字节
+/// `0x16` 的连接分流到 HTTPS 虚拟主机（按 ClientHello SNI 路由并原样透传）。
+///
+/// 不真的完成 TLS 握手：发一个最小 ClientHello，后端原样回显；收到同样的
+/// 字节说明 SNI 被正确解析、路由命中且 ClientHello 被透传给了内网服务。
+#[tokio::test]
+async fn https_vhost_可复用_bind_port_官方_mux_模式() {
+    // 回显后端：把收到的字节原样写回
+    let local = {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = l.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    loop {
+                        match s.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                if s.write_all(&buf[..n]).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        addr
+    };
+
+    let shared = free_port();
+    let mut cfg = base_cfg();
+    cfg.bind_port = Some(shared);
+    cfg.vhost_https_port = Some(shared);
+    let _ = start_server_on(cfg, shared).await;
+
+    let (mut conn, run_id) = login(shared, TOKEN, "tls-mux").await;
+    let resp = register_proxy(
+        &mut conn,
+        NewProxy {
+            proxy_name: "tlssite".into(),
+            proxy_type: "https".into(),
+            custom_domains: vec!["tls.mux.example.com".into()],
+            ..Default::default()
+        },
+    )
+    .await;
+    assert!(resp.error.is_empty(), "https 注册失败：{}", resp.error);
+    spawn_provider(conn, shared, run_id, local);
+
+    let hello = mux_test_client_hello("tls.mux.example.com");
+    let mut s = TcpStream::connect(("127.0.0.1", shared))
+        .await
+        .expect("连接共享端口");
+    s.write_all(&hello).await.unwrap();
+    let mut got = vec![0u8; hello.len()];
+    tokio::time::timeout(Duration::from_secs(5), s.read_exact(&mut got))
+        .await
+        .expect("等 HTTPS vhost 回显超时")
+        .expect("读回显失败");
+    assert_eq!(got, hello, "ClientHello 必须原样透传给内网服务并回显");
+}
+
 /// 读一个带 `Content-Length` 的完整 HTTP 响应（同一访客连接上逐条读）。
 async fn read_http_response(s: &mut TcpStream) -> (String, Vec<u8>) {
     let mut buf = Vec::new();

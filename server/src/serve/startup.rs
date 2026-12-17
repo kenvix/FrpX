@@ -25,7 +25,7 @@ use nfrp_common::{
     frp::{self, stream::BoxStream},
     util,
 };
-use tokio::net::{TcpListener, UdpSocket};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tracing::{debug, error, info, warn};
 
 #[cfg(feature = "vnet")]
@@ -235,6 +235,146 @@ impl Drop for StartupTasks {
             h.abort();
         }
     }
+}
+
+/// `bindPort == vhostHTTPPort / vhostHTTPSPort` 时复用主监听端口的 vhost。
+///
+/// 官方 `server/service.go:221-232` 只在 `bindAddr == proxyBindAddr` 且端口
+/// 相同才打开 `httpMuxOn` / `httpsMuxOn`，随后把 HTTP / HTTPS 虚拟主机挂到
+/// 主 `muxer` 上（`:311-332`）。这里用 `TcpStream::peek` 做首字节分流。
+#[derive(Clone)]
+struct MuxedVhost {
+    table: Arc<VhostTable>,
+    port: u16,
+    opts: vhost::VhostOpts,
+}
+
+/// 复用主监听端口的 vhost 配置（至多一个 HTTP + 一个 HTTPS）。
+#[derive(Clone, Default)]
+struct MainPortMux {
+    http: Option<MuxedVhost>,
+    https: Option<MuxedVhost>,
+}
+
+impl MainPortMux {
+    fn is_enabled(&self) -> bool {
+        self.http.is_some() || self.https.is_some()
+    }
+}
+
+/// 读主端口首部最多 24 字节（`peek` 不消费数据，判定后原样交给处理函数）。
+///
+/// 首字节不是 `G` 时一字节就够判定（0x16 = TLS，其它走 frp）；首字节是 `G`
+/// 时必须凑够 WebSocket 前缀 `GET /~!frp` 的长度，才能把它和普通 HTTP
+/// 虚拟主机请求区分开。
+async fn peek_main_head(stream: &TcpStream, timeout: Duration) -> std::io::Result<Vec<u8>> {
+    let mut buf = [0u8; 24];
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut got = 0usize;
+    loop {
+        match tokio::time::timeout_at(deadline, stream.peek(&mut buf)).await {
+            Ok(Ok(0)) => return Ok(Vec::new()),
+            Ok(Ok(n)) => {
+                got = n;
+                if buf[0] != super::conn::WS_PREFIX[0] || n >= super::conn::WS_PREFIX.len() {
+                    return Ok(buf[..n].to_vec());
+                }
+            }
+            Ok(Err(e)) => return Err(e),
+            Err(_) => return Ok(buf[..got].to_vec()),
+        }
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+}
+
+/// 首部是否像 HTTP/1.x 请求（或 h2c preface）。
+fn looks_like_http_request(head: &[u8]) -> bool {
+    const METHODS: &[&[u8]] = &[
+        b"GET ",
+        b"POST ",
+        b"PUT ",
+        b"HEAD ",
+        b"DELETE ",
+        b"OPTIONS ",
+        b"PATCH ",
+        b"CONNECT ",
+        b"PRI * HTTP/2.0",
+    ];
+    METHODS.iter().any(|m| head.starts_with(m))
+}
+
+/// 主端口按首字节分流（仅 HTTP/HTTPS mux 开启时走这里）。
+///
+/// * `0x16`（TLS ClientHello）且 `httpsMuxOn` ⇒ HTTPS 虚拟主机；
+/// * 普通 HTTP 请求且 `httpMuxOn` ⇒ HTTP 虚拟主机（`GET /~!frp` 除外，那是
+///   frp 的 WebSocket 控制连接）；
+/// * 其余（frp 明文 / 自定义 TLS 首字节 0x17 / WebSocket）⇒ 原 `handle_conn`。
+async fn dispatch_main_conn(
+    stream: TcpStream,
+    peer: std::net::SocketAddr,
+    cfg: Arc<ServerConfig>,
+    registry: Arc<Registry>,
+    mux: MainPortMux,
+) -> Result<()> {
+    let head = peek_main_head(&stream, super::conn::PROBE_TIMEOUT)
+        .await
+        .context("读取主端口首部失败")?;
+    if !head.is_empty() {
+        if head[0] == 0x16 {
+            if let Some(h) = &mux.https {
+                return crate::vhost::serve_conn(
+                    stream,
+                    peer,
+                    h.table.clone(),
+                    h.port,
+                    h.opts.clone(),
+                    registry,
+                )
+                .await;
+            }
+        } else if !head.starts_with(super::conn::WS_PREFIX) && looks_like_http_request(&head) {
+            if let Some(h) = &mux.http {
+                return crate::vhost::serve_conn(
+                    stream,
+                    peer,
+                    h.table.clone(),
+                    h.port,
+                    h.opts.clone(),
+                    registry,
+                )
+                .await;
+            }
+        }
+    }
+    handle_conn(stream, peer, cfg, registry).await
+}
+
+/// 配置里**实际启用**的 vhost 端口：`None` / 显式 `0` 都视为不启用
+/// （0 在配置解析时已归一化；这里再挡一层直接构造 `ServerConfig` 的情况）。
+fn configured_vhost_ports(cfg: &ServerConfig) -> [(Option<u16>, vhost::VhostKind); 3] {
+    [
+        (
+            cfg.vhost_http_port.filter(|p| *p > 0),
+            vhost::VhostKind::Http,
+        ),
+        (
+            cfg.vhost_https_port.filter(|p| *p > 0),
+            vhost::VhostKind::Https,
+        ),
+        (
+            cfg.tcpmux_http_connect_port.filter(|p| *p > 0),
+            vhost::VhostKind::TcpMux,
+        ),
+    ]
+}
+
+/// 官方 `httpMuxOn` / `httpsMuxOn` 判据（`server/service.go:221-232`）：
+/// `bindAddr == proxyBindAddr` 且 vhost 端口 == 主监听端口 ⇒ 复用主 listener。
+fn muxed_vhost_ports(cfg: &ServerConfig, listener_port: u16) -> (bool, bool) {
+    let same_bind_addr = cfg.bind_addr.trim() == cfg.effective_proxy_bind_addr().trim();
+    let muxed =
+        |port: Option<u16>| same_bind_addr && port.filter(|p| *p > 0) == Some(listener_port);
+    (muxed(cfg.vhost_http_port), muxed(cfg.vhost_https_port))
 }
 
 /// 接受一条 QUIC 连接，并在独立任务里按官方 `prelogin_gate.go` 的语义接管
@@ -460,10 +600,16 @@ pub async fn serve_on_with(
     log_limits(&registry, &cfg);
 
     // HTTP / HTTPS / tcpmux 虚拟主机端口（各自可选）
-    if cfg.vhost_http_port.is_some()
-        || cfg.vhost_https_port.is_some()
-        || cfg.tcpmux_http_connect_port.is_some()
-    {
+    //
+    // Round 15：
+    // * 显式 `0` 在配置解析时已归一化成 `None`；这里再 `> 0` 过滤一次，
+    //   照顾直接构造 `ServerConfig` 的调用方 —— 0 绝不该去 `bind(:0)` 随机端口。
+    // * `bindAddr == proxyBindAddr` 且 vhost 端口 == 主监听端口时，按官方
+    //   `httpMuxOn` / `httpsMuxOn` **复用主监听器**（accept 循环按首字节分流），
+    //   不再单独 bind（否则必然 EADDRINUSE）。
+    let vhost_ports = configured_vhost_ports(&cfg);
+    let mut main_mux = MainPortMux::default();
+    if vhost_ports.iter().any(|(port, _)| port.is_some()) {
         let table = Arc::new(VhostTable::default());
         registry.attach_vhosts(table.clone());
 
@@ -473,21 +619,17 @@ pub async fn serve_on_with(
         // 内置页，我们读一次失败时同样只警告 + 回落，行为对外一致。
         let not_found_page = load_not_found_page(&cfg.custom_404_page);
 
-        let ports = [
-            (cfg.vhost_http_port, vhost::VhostKind::Http),
-            (cfg.vhost_https_port, vhost::VhostKind::Https),
-            (cfg.tcpmux_http_connect_port, vhost::VhostKind::TcpMux),
-        ];
+        // 与官方 `service.go:221-232` 相同的 mux 判据：只在
+        // `bindAddr == proxyBindAddr` 且端口完全相同的时候才复用主监听器。
+        // 以**实际 listener 端口**为准（serve_with 下 == frp_bind_port()）。
+        let (mux_http, mux_https) = muxed_vhost_ports(&cfg, addr.port());
+
         // vhost 的 HTTP/HTTPS/tcpmux 监听跟随 `proxyBindAddr`
         //   （官方 `ProxyBindAddr` 的作用范围之一就是 vhost 端口；留空时
         //   = `bindAddr`，行为与老版本一致）。
         let proxy_host = cfg.effective_proxy_bind_addr();
-        for (port, kind) in ports {
+        for (port, kind) in vhost_ports {
             let Some(vport) = port else { continue };
-            let addr = util::resolve_addr(&format!("{proxy_host}:{vport}"))
-                .await
-                .with_context(|| format!("解析 vhost 地址 {proxy_host}:{vport} 失败"))?;
-            let listener = vhost::bind(addr).await?;
             let mut opts = vhost::VhostOpts::new(kind, cfg.tcpmux_passthrough);
             if kind == vhost::VhostKind::Http {
                 // 官方只给 http vhost 的 ReverseProxy 配了 ResponseHeaderTimeout，
@@ -496,6 +638,34 @@ pub async fn serve_on_with(
                     .with_timeout(cfg.vhost_http_timeout())
                     .with_not_found_page(not_found_page.clone());
             }
+            let muxed = match kind {
+                vhost::VhostKind::Http => mux_http,
+                vhost::VhostKind::Https => mux_https,
+                // tcpmux 在官方也没有 mux 到 bindPort 的语义，始终独立端口。
+                vhost::VhostKind::TcpMux => false,
+            };
+            if muxed {
+                // 复用主监听端口：不单独 bind，交给主 accept 循环按首字节分流。
+                let slot = if kind == vhost::VhostKind::Http {
+                    &mut main_mux.http
+                } else {
+                    &mut main_mux.https
+                };
+                *slot = Some(MuxedVhost {
+                    table: table.clone(),
+                    port: vport,
+                    opts,
+                });
+                info!(
+                    "{} 虚拟主机复用主监听端口 :{vport}（bindPort == vhost 端口）",
+                    kind.label()
+                );
+                continue;
+            }
+            let addr = util::resolve_addr(&format!("{proxy_host}:{vport}"))
+                .await
+                .with_context(|| format!("解析 vhost 地址 {proxy_host}:{vport} 失败"))?;
+            let listener = vhost::bind(addr).await?;
             tasks.spawn(vhost::run_vhost(
                 listener,
                 table.clone(),
@@ -516,8 +686,8 @@ pub async fn serve_on_with(
         tasks.track(handle);
     }
 
-    // xtcp 真 P2P：牵线用的 UDP 端口（不配置时 xtcp 自动退化成中继）
-    if let Some(p2p_port) = cfg.p2p_port {
+    // xtcp 真 P2P：牵线用的 UDP 端口（不配置 / 显式 0 时 xtcp 自动退化成中继）
+    if let Some(p2p_port) = cfg.p2p_port.filter(|p| *p > 0) {
         let hub = crate::p2p::P2PHub::new();
         registry.attach_p2p(hub.clone());
         let addr = util::resolve_addr(&format!("{}:{}", cfg.bind_addr, p2p_port))
@@ -645,7 +815,10 @@ pub async fn serve_on_with(
     //   （`bindPort` 同名 UDP），保持老部署不变。
     //
     // 两种情况都**保留 TCP 监听**：老客户端照旧能连，切传输协议不会一刀切。
-    let quic_port = cfg.quic_bind_port.or_else(|| {
+    // 显式 `quicBindPort = 0` 归一化后是 None（不启用独立 QUIC 端口）；
+    // 只有 `transport_protocol = quic` 时才回落到 bindPort 的同名 UDP 口。
+    let quic_explicit = cfg.quic_bind_port.filter(|p| *p > 0);
+    let quic_port = quic_explicit.or_else(|| {
         if is_quic(&cfg.transport_protocol) {
             Some(addr.port())
         } else {
@@ -667,7 +840,7 @@ pub async fn serve_on_with(
                 .ok()
                 .map(|a| a.to_string())
                 .unwrap_or_default(),
-            if cfg.quic_bind_port.is_some() {
+            if quic_explicit.is_some() {
                 "quicBindPort"
             } else {
                 "transport_protocol = quic"
@@ -685,7 +858,7 @@ pub async fn serve_on_with(
     // KCP 是裸 UDP 上的可靠传输，没有 QUIC 那种"先握手再分流"的能力，
     // 只能另开端口靠源地址区分客户端（见 `KcpListener` 的注释）。
     // 上面跑的仍然是 yamux + frp，所以 `tcp_mux` 开关对它同样生效。
-    if let Some(kport) = cfg.kcp_bind_port {
+    if let Some(kport) = cfg.kcp_bind_port.filter(|p| *p > 0) {
         #[cfg(not(feature = "kcp"))]
         {
             let _ = kport;
@@ -779,7 +952,14 @@ pub async fn serve_on_with(
     // EMFILE / WSAECONNRESET 会让 `serve_on_with` 返回 Err，`StartupTasks::drop`
     // 随即 abort 掉 vhost / QUIC / KCP / 面板 / SSH 全部监听器，整个进程退出。
     // 与其它监听循环一致：记日志、有界指数退避、继续监听。
-    serve_main_accept_loop_with(|| listener.accept(), cfg, registry, util::shutdown_signal()).await
+    serve_main_accept_loop_with(
+        || listener.accept(),
+        cfg,
+        registry,
+        main_mux,
+        util::shutdown_signal(),
+    )
+    .await
 }
 
 /// 主控制端口的 accept 循环本体（`accept` 参数化以便测试注入瞬时错误）。
@@ -791,6 +971,7 @@ async fn serve_main_accept_loop_with<F, Fut, S>(
     mut accept: F,
     cfg: Arc<ServerConfig>,
     registry: Arc<Registry>,
+    mux: MainPortMux,
     shutdown: S,
 ) -> Result<()>
 where
@@ -826,8 +1007,14 @@ where
                     }
                     let cfg = cfg.clone();
                     let registry = registry.clone();
+                    let mux = mux.clone();
                     tokio::spawn(async move {
-                        if let Err(e) = handle_conn(stream, peer, cfg, registry).await {
+                        let result = if mux.is_enabled() {
+                            dispatch_main_conn(stream, peer, cfg, registry, mux).await
+                        } else {
+                            handle_conn(stream, peer, cfg, registry).await
+                        };
+                        if let Err(e) = result {
                         // **限流这条 WARN**。
                         //
                         // # 原先为什么错了
@@ -997,6 +1184,7 @@ mod tests {
             },
             Arc::new(ServerConfig::default()),
             Arc::new(Registry::unlimited()),
+            MainPortMux::default(),
             std::future::pending::<()>(),
         ));
 
@@ -1039,5 +1227,60 @@ mod tests {
             crate::serve::register::accept_backoff(100),
             Duration::from_secs(1)
         );
+    }
+
+    /// Round 15：mux 判据必须与官方 `service.go:221-232` 一致 —— 只有
+    /// `bindAddr == proxyBindAddr` 且端口相同（且 vhost 端口确实启用）才复用
+    /// 主 listener；否则仍应单独 bind。
+    #[test]
+    fn vhost_mux_only_when_same_addr_and_port() {
+        let base = ServerConfig {
+            bind_addr: "127.0.0.1".into(),
+            vhost_http_port: Some(18080),
+            vhost_https_port: Some(18443),
+            ..Default::default()
+        };
+        assert_eq!(muxed_vhost_ports(&base, 18080), (true, false));
+        assert_eq!(muxed_vhost_ports(&base, 18443), (false, true));
+        assert_eq!(muxed_vhost_ports(&base, 7000), (false, false));
+
+        // proxyBindAddr 与 bindAddr 不同：即使端口相同也不能 mux（官方判据）。
+        let diff = ServerConfig {
+            proxy_bind_addr: "0.0.0.0".into(),
+            ..base.clone()
+        };
+        assert_eq!(muxed_vhost_ports(&diff, 18080), (false, false));
+        assert_eq!(muxed_vhost_ports(&diff, 18443), (false, false));
+
+        // 显式 0 / None 不算启用：不能拿 0 去匹配（或 bind 到随机端口）。
+        let zero = ServerConfig {
+            bind_addr: "127.0.0.1".into(),
+            vhost_http_port: Some(0),
+            vhost_https_port: None,
+            ..Default::default()
+        };
+        assert_eq!(muxed_vhost_ports(&zero, 0), (false, false));
+        assert_eq!(
+            configured_vhost_ports(&zero),
+            [
+                (None, vhost::VhostKind::Http),
+                (None, vhost::VhostKind::Https),
+                (None, vhost::VhostKind::TcpMux),
+            ]
+        );
+    }
+
+    /// Round 15：显式 `0` 的 vhost 端口在 startup 侧必须被过滤掉（不 `bind(:0)`）。
+    #[test]
+    fn zero_vhost_ports_are_disabled_at_startup() {
+        let cfg = ServerConfig {
+            vhost_http_port: Some(0),
+            vhost_https_port: Some(0),
+            tcpmux_http_connect_port: Some(0),
+            ..Default::default()
+        };
+        let ports = configured_vhost_ports(&cfg);
+        assert!(ports.iter().all(|(p, _)| p.is_none()), "{ports:?}");
+        assert_eq!(muxed_vhost_ports(&cfg, 0), (false, false));
     }
 }

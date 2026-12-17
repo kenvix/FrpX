@@ -47,7 +47,7 @@ use super::work::{handle_visitor, handle_work};
 const YAMUX_VERSION_BYTE: u8 = 0x00;
 
 /// 探测首字节的超时时间。
-const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+pub(super) const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// **整个登录握手**的总超时。
 ///
@@ -169,7 +169,7 @@ impl SessionLoginGate {
 /// 3. **必须在 TLS 之前**：这个前缀是明文发在 TCP 端口上的。反过来说，
 ///    `tls + websocket` 在官方 frps 上也是连不上的（首字节是 0x16 不是 `G`），
 ///    `wss` 要靠前置的 nginx 之类终结 TLS —— 这不是我们偷懒，是官方就这样。
-const WS_PREFIX: &[u8] = b"GET /~!frp";
+pub(super) const WS_PREFIX: &[u8] = b"GET /~!frp";
 
 // ---------------------------------------------------------------------------
 // 连接分发
