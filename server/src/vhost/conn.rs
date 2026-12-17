@@ -16,7 +16,11 @@ use std::sync::Arc;
 
 use nfrp_common::frp::stream::PrefixedStream;
 
-use crate::registry::Registry;
+use crate::{
+    limits::Permit,
+    pool::{ClientState, WorkItem},
+    registry::Registry,
+};
 
 // ---------------------------------------------------------------------------
 // 工作连接包装 / 流量计数 / 连接守卫
@@ -78,6 +82,46 @@ impl ConnGuard {
 impl Drop for ConnGuard {
     fn drop(&mut self) {
         self.0.metrics().conns_active.dec();
+    }
+}
+
+/// 等待工作连接的结果（vhost http / https / tcpmux 共用）。
+pub(super) enum WorkConnWait {
+    /// 拿到工作连接。
+    ///
+    /// `WorkItem` 本体较大（~280B）；装箱避免整个枚举在所有匹配点上按最大
+    /// 变体占栈（clippy::large_enum_variant）。
+    Ready(Box<WorkItem>),
+    /// 待配对名额（`max_pending_per_client`）已满，应立刻拒绝 / 关闭连接。
+    PendingFull,
+    /// 等待超时，或客户端已停止 / 正在续传。
+    Unavailable,
+}
+
+/// 向客户端要一条工作连接，并按 `max_pending_per_client` 限制同时等待的请求数。
+///
+/// vhost 三条数据面直接 `ClientState::acquire_work_conn`，不经过
+/// `admit_user` / `submit_user` 的待配对队列；若不额外占用
+/// [`ClientState::try_acquire_backlog`]，`max_pending_per_client` 对 vhost
+/// 完全不生效。
+///
+/// 池里已有空闲工作连接时不占名额：与 `submit_user`「有空闲就直接配对、
+/// 不入队」的语义一致。`idle_work_conns() > 0` 的判断与随后的 pop 之间不是
+/// 原子的 —— 极端并发下可能少拦一次（但不会误拒已有空闲连接的正常转发）。
+/// 名额只覆盖「等工作连接」这一段，拿到 / 超时后立即归还（活跃连接由
+/// `ConnSlot` 管，不靠这个名额）。
+pub(super) async fn wait_work_conn(client: &Arc<ClientState>) -> WorkConnWait {
+    let pending: Option<Permit> = match client.try_acquire_backlog() {
+        Some(p) => Some(p),
+        // 池里已有空闲工作连接：马上就能配对，不能被"待配对"上限误伤。
+        None if client.idle_work_conns() > 0 => None,
+        None => return WorkConnWait::PendingFull,
+    };
+    let work = client.acquire_work_conn().await;
+    drop(pending);
+    match work {
+        Some(w) => WorkConnWait::Ready(Box::new(w)),
+        None => WorkConnWait::Unavailable,
     }
 }
 // ---------------------------------------------------------------------------

@@ -599,28 +599,56 @@ impl Registry {
     /// 调用方（`register_tcp` / `register_udp`）在 `PortClaim::Fresh` 的路径上
     /// bind 成功后调它。之后监听器的存活就只跟"端口还有没有后端"有关，
     /// 与创建它的那个客户端是否掉线无关。
-    pub fn attach_listener(&self, port: u16, handle: tokio::task::AbortHandle) {
-        if let Some(pg) = self
-            .ports
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get_mut(&port)
-        {
-            pg.handle = Some(handle);
+    ///
+    /// 返回 `false` 表示该端口上已经**没有这条代理的占位**：`cleanup_client`
+    /// 可能趁着 bind 的 await 把 `PortGroup` 整个收走了（被踢 / 被替换），
+    /// 或者端口已被别的客户端重新占用。此时 `handle` 没有被任何地方保存，
+    /// 调用方**必须**自己 abort 刚 spawn 的监听任务 —— 否则它会脱离注册表
+    /// 永久监听端口，既没有回收者也无法被停止。
+    ///
+    /// 除了"端口组还在不在"，这里还校验组里确实有 `(client, proxy_name)`
+    /// 这个成员：只看 `ports.get_mut(port)` 会把监听器挂到别人刚建的新组上。
+    pub fn attach_listener(
+        &self,
+        port: u16,
+        client: &Arc<ClientState>,
+        proxy_name: &str,
+        handle: tokio::task::AbortHandle,
+    ) -> bool {
+        let mut g = self.ports.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(pg) = g.get_mut(&port) else {
+            return false;
+        };
+        let owns = pg
+            .members
+            .iter()
+            .any(|b| same_client(&b.client, client) && b.proxy_name == proxy_name);
+        if !owns {
+            return false;
         }
+        pg.handle = Some(handle);
+        true
     }
 
-    /// `remotePort = 0` 时按 `allowPorts`（空 = 全端口）选择一个尚未被占用的
-    /// 候选端口；最终是否可用由调用方的 bind 结果决定。
+    /// `remotePort = 0` 时按 `allowPorts` / RBAC 角色端口范围选择一个尚未被
+    /// 占用的候选端口；最终是否可用由调用方的 bind 结果决定。
+    ///
+    /// `allow` 的语义必须区分「没有限制」与「限制到空集」：
+    /// - `None`：`allowPorts` 为空**且**角色没有 `portRange` ⇒ 全端口；
+    /// - `Some(ranges)`：只允许这些范围；**空切片表示一个端口都不允许**。
+    ///
+    /// 原先空切片同时表示"不限"：当 `allowPorts` 与角色 `portRange`
+    /// **不相交**时交集为空，`is_empty()` 反而把限制撤销、退回全端口
+    /// （`allowPorts` / RBAC 被整体绕过）。现在调用方用 `Option` 显式区分。
     pub fn pick_free_allowed_port(
         &self,
-        allow: &[nfrp_common::config::PortRange],
+        allow: Option<&[nfrp_common::config::PortRange]>,
         skip: &[u16],
     ) -> Option<u16> {
         let g = self.ports.lock().unwrap_or_else(|e| e.into_inner());
-        if allow.is_empty() {
+        let Some(allow) = allow else {
             return (1024..=u16::MAX).find(|p| !g.contains_key(p) && !skip.contains(p));
-        }
+        };
         for r in allow {
             for p in r.start..=r.end {
                 if !g.contains_key(&p) && !skip.contains(&p) {
@@ -1868,7 +1896,10 @@ mod tests {
         let h = tokio::spawn(async move {
             let _ = rx.await;
         });
-        r.attach_listener(6000, h.abort_handle());
+        assert!(
+            r.attach_listener(6000, &a, "a", h.abort_handle()),
+            "端口组里还有该成员，监听器必须能被托管"
+        );
 
         r.release_port(6000, &a, "a");
         assert_eq!(r.backend_count(6000), 1, "只摘掉一个，端口还得继续服务");
@@ -1891,6 +1922,82 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         assert!(h.is_finished(), "端口空掉后监听器必须被收掉");
+    }
+
+    /// **回归**：`attach_listener` 必须报告端口组是否还在（且仍属于该代理）。
+    ///
+    /// 踢人 / 同 run_id 替换会趁 `register_tcp` / `register_udp` 的 bind await
+    /// 期间经 `cleanup_client -> release_ports_of` 把 `PortGroup` 整个移除。
+    /// 若 `attach_listener` 只是静默丢掉 `AbortHandle`，刚 spawn 的监听任务就
+    /// 永久脱离注册表 —— 端口一直被占，且再也没人能停止它。
+    ///
+    /// 另外：只检查"端口还在"也不够。端口可能已被别的客户端重新占用，
+    /// 这时不能把监听器挂到别人的新组上（组里没有这条代理的成员）。
+    #[tokio::test]
+    async fn attach_listener_reports_missing_or_foreign_port_group() {
+        let r = Registry::unlimited();
+        let a = client("a");
+        let b = client("b");
+        let h = tokio::spawn(async { std::future::pending::<()>().await });
+        assert!(r.reserve_port(6100, "", "", "a", a.clone()).is_ok());
+        // 端口组被 cleanup 收走（模拟 bind 期间客户端被踢 / 被替换）
+        r.release_ports_of(&a);
+        assert!(
+            !r.attach_listener(6100, &a, "a", h.abort_handle()),
+            "端口组已不存在时必须返回 false，调用方据此 abort 监听任务"
+        );
+
+        // 端口被别的客户端重新占用：监听器不能误挂到别人的组上
+        assert!(r.reserve_port(6100, "", "", "b", b.clone()).is_ok());
+        let h2 = tokio::spawn(async { std::future::pending::<()>().await });
+        assert!(
+            !r.attach_listener(6100, &a, "a", h2.abort_handle()),
+            "组里没有这条代理的成员时不得接管监听器"
+        );
+        assert!(
+            r.attach_listener(6100, &b, "b", h2.abort_handle()),
+            "组里确实有该成员时应当托管成功"
+        );
+        h.abort();
+        r.release_ports_of(&b); // 会连同 h2 的监听器一起 abort
+        let _ = h.await;
+        let _ = h2.await;
+    }
+
+    /// **回归**：`allowPorts` 与 RBAC `portRange` 不相交时，空交集必须表示
+    /// 「一个端口都不许分」，而不是退回全端口。
+    ///
+    /// 旧实现把**空切片**当作"不限"：当两道限制都配置且不相交时，交集为空，
+    /// `pick_free_allowed_port` 反而从 1024..=65535 随便挑一个 —— `allowPorts`
+    /// 与角色 `portRange` 被整体绕过。
+    #[test]
+    fn pick_free_port_distinguishes_unrestricted_from_empty_allow_list() {
+        use nfrp_common::config::PortRange;
+        let r = Registry::unlimited();
+        // `None` = 两边都没限制 ⇒ 全端口
+        let port = r
+            .pick_free_allowed_port(None, &[])
+            .expect("unrestricted 必须能分配端口");
+        assert!(port >= 1024);
+        // `Some(&[])` = 显式空交集 ⇒ 没有可用端口
+        assert_eq!(
+            r.pick_free_allowed_port(Some(&[]), &[]),
+            None,
+            "显式空交集必须视为没有可用端口，而不是退回全端口"
+        );
+        // `Some(ranges)` = 只在给定范围内分配，且 skip 生效
+        let ranges = [PortRange {
+            start: 6500,
+            end: 6502,
+        }];
+        assert_eq!(
+            r.pick_free_allowed_port(Some(&ranges), &[6500, 6501]),
+            Some(6502)
+        );
+        assert_eq!(
+            r.pick_free_allowed_port(Some(&ranges), &[6500, 6501, 6502]),
+            None
+        );
     }
 
     #[test]

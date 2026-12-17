@@ -24,10 +24,12 @@ use nfrp_common::http_relay::{HeadParts, HttpIo};
 use tokio::{io::AsyncWriteExt, net::TcpStream};
 use tracing::{debug, warn};
 
-use crate::registry::Registry;
+use crate::{pool::ConnSlot, registry::Registry};
 
 use super::{
-    conn::{canonical_host, record_bytes, wrap_work_stream, ConnGuard},
+    conn::{
+        canonical_host, record_bytes, wait_work_conn, wrap_work_stream, ConnGuard, WorkConnWait,
+    },
     http::simple_response,
     router::{VhostKind, VhostTable},
 };
@@ -164,12 +166,40 @@ pub(super) async fn handle_tcpmux(
         }
     }
 
+    // 转发配额：全局 `max_total_conns` + 单客户端 `max_conns_per_client`。
+    // 路由与认证都通过后才占名额；持有到整条 CONNECT 隧道结束（drop 自动归还）。
+    // 这里说 HTTP，所以配额不足时可以正常回 503（与 http 路径一致）。
+    let Some(_conn_slot) = ConnSlot::acquire(&registry.conn_limit, &route.client) else {
+        registry.metrics().conns_rejected.inc();
+        warn!(
+            %peer,
+            proxy = %route.proxy_name,
+            "转发连接数已达上限，拒绝 vhost tcpmux CONNECT"
+        );
+        io.stream
+            .write_all(&simple_response(
+                "503 Service Unavailable",
+                "服务器繁忙：连接数已达上限\n",
+            ))
+            .await?;
+        return Ok(());
+    };
+
     // 等待时长由服务端 `userConnTimeout`（默认 10 秒）决定，不再硬编码 15 秒。
-    let work = route
-        .client
-        .acquire_work_conn()
-        .await
-        .ok_or_else(|| anyhow!("等待工作连接超时"))?;
+    let work = match wait_work_conn(&route.client).await {
+        WorkConnWait::Ready(w) => *w,
+        WorkConnWait::PendingFull => {
+            registry.metrics().conns_rejected.inc();
+            io.stream
+                .write_all(&simple_response(
+                    "503 Service Unavailable",
+                    "服务器繁忙：待配对队列已满\n",
+                ))
+                .await?;
+            return Ok(());
+        }
+        WorkConnWait::Unavailable => return Err(anyhow!("等待工作连接超时")),
+    };
     let mut work_conn: FrpConn = work.conn;
     // 与 http / https 一样不下发 `dst_addr`：官方 frpc 会把它当 TCP 地址解析，
     // 域名解析失败就直接关掉工作连接。
@@ -302,5 +332,61 @@ mod tests {
         };
         assert_eq!(names(VhostKind::Http).as_deref(), Some("web"));
         assert_eq!(names(VhostKind::TcpMux).as_deref(), Some("mux"));
+    }
+
+    /// Round 5 回归：tcpmux 的 CONNECT 隧道必须遵守用户侧转发配额
+    /// （`max_total_conns` / `max_conns_per_client`）。配额不足时在认证之后
+    /// 立刻回 503，而不是继续去等工作连接。
+    #[tokio::test]
+    async fn tcpmux_受连接上限约束时回_503() {
+        use crate::registry::ServerLimits;
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let registry = Arc::new(Registry::new(ServerLimits {
+            max_total_conns: 1,
+            ..Default::default()
+        }));
+        let client = dummy_client("run-tcpmux-limit");
+        let mut r = route_of(&client, "mux", "a.example.com", &[""]);
+        Arc::get_mut(&mut r).unwrap().kind = VhostKind::TcpMux;
+        let table = Arc::new(table_with(vec![r]));
+        let held = registry.conn_limit.try_acquire().expect("占住唯一全局名额");
+        let before = registry.metrics().conns_rejected.get();
+
+        // `handle_tcpmux` 生产签名是具体的 `TcpStream`：用真实 loopback 连接。
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("绑定测试 listener");
+        let addr = listener.local_addr().expect("local addr");
+        let reg = registry.clone();
+        let task = tokio::spawn(async move {
+            let (stream, peer) = listener.accept().await.expect("accept");
+            handle_tcpmux(stream, peer, table, false, reg).await
+        });
+        let mut visitor = tokio::net::TcpStream::connect(addr)
+            .await
+            .expect("连接测试 listener");
+        visitor
+            .write_all(b"CONNECT a.example.com:443 HTTP/1.1\r\nHost: a.example.com:443\r\n\r\n")
+            .await
+            .unwrap();
+        let mut buf = vec![0u8; 4096];
+        let n = tokio::time::timeout(Duration::from_secs(3), visitor.read(&mut buf))
+            .await
+            .expect("配额满时必须立即回 503，不能挂起等工作连接")
+            .unwrap();
+        let text = String::from_utf8_lossy(&buf[..n]).to_string();
+        assert!(
+            text.starts_with("HTTP/1.1 503 Service Unavailable"),
+            "tcpmux 配额满应回 503，实际：{text}"
+        );
+        let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+        assert_eq!(
+            registry.metrics().conns_rejected.get(),
+            before + 1,
+            "被拒的 tcpmux 连接必须计入 conns_rejected"
+        );
+        drop(held);
     }
 }

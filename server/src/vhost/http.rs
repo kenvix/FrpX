@@ -29,10 +29,12 @@ use nfrp_common::http_relay::{
 use tokio::io::AsyncWriteExt;
 use tracing::{debug, warn};
 
-use crate::registry::Registry;
+use crate::{pool::ConnSlot, registry::Registry};
 
 use super::{
-    conn::{canonical_host, record_bytes, wrap_work_stream, ConnGuard},
+    conn::{
+        canonical_host, record_bytes, wait_work_conn, wrap_work_stream, ConnGuard, WorkConnWait,
+    },
     listen::VhostOpts,
     router::{VhostKind, VhostTable},
 };
@@ -277,6 +279,32 @@ where
             }
         }
 
+        // ---- 转发配额（全局 `max_total_conns` + 单客户端 `max_conns_per_client`）----
+        //
+        // vhost 数据面不经过 `admit_user`：原先直接 `acquire_work_conn()`，
+        // 两条配额对 http / https / tcpmux 完全不生效。这里在**路由 / 认证
+        // 通过之后**占名额（404 / 401 不消耗配额），并一直持有到本次转发
+        // 结束（keep-alive 下每个请求各占一次，与 `ConnGuard` 的粒度一致；
+        // `ConnSlot` drop 时自动归还）。
+        //
+        // 放在读请求体之前：慢速/大请求也算一条活跃转发，防止只在
+        // 「已经拿到工作连接」之后才受限。任何提前 return 都会 drop 它。
+        let Some(_conn_slot) = ConnSlot::acquire(&registry.conn_limit, &route.client) else {
+            registry.metrics().conns_rejected.inc();
+            warn!(
+                %peer,
+                proxy = %route.proxy_name,
+                "转发连接数已达上限，拒绝 vhost HTTP 请求"
+            );
+            io.stream
+                .write_all(&simple_response(
+                    "503 Service Unavailable",
+                    "服务器繁忙：连接数已达上限\n",
+                ))
+                .await?;
+            return Ok(());
+        };
+
         // ---- CONNECT：先校验帧，后面走裸字节隧道 ----
         //
         // CONNECT 的语义是"请求头之后立刻就是隧道数据"，没有 HTTP 请求体。
@@ -479,10 +507,21 @@ where
         }
 
         // ---- 取工作连接并转发 ----
-        // 等待时长由服务端 `userConnTimeout`（默认 10 秒）决定。
-        let work = match route.client.acquire_work_conn().await {
-            Some(w) => w,
-            None => {
+        // 等待时长由服务端 `userConnTimeout`（默认 10 秒）决定；
+        // 同时受 `max_pending_per_client`（待配对队列上限）约束。
+        let work = match wait_work_conn(&route.client).await {
+            WorkConnWait::Ready(w) => *w,
+            WorkConnWait::PendingFull => {
+                registry.metrics().conns_rejected.inc();
+                io.stream
+                    .write_all(&simple_response(
+                        "503 Service Unavailable",
+                        "服务器繁忙：待配对队列已满\n",
+                    ))
+                    .await?;
+                return Ok(());
+            }
+            WorkConnWait::Unavailable => {
                 io.stream
                     .write_all(&simple_response("502 Bad Gateway", "等待工作连接超时\n"))
                     .await?;
@@ -748,7 +787,8 @@ mod tests {
     //! HTTP 报文处理、302/400/404/407 应答、走私防护与超时的单元测试。
 
     use super::*;
-    use crate::pool::dummy_client;
+    use crate::pool::{dummy_client, ClientState};
+    use crate::registry::ServerLimits;
     use crate::vhost::router::tests::{route_of, table_with};
     use crate::vhost::router::VhostRoute;
     use nfrp_common::http_relay::{find_subslice, MAX_HEAD};
@@ -1743,5 +1783,236 @@ mod tests {
          否则 NFrp 按 chunked 转发、RFC 下游按'读到关闭'解析，\
          两者的口径分歧就是跨访客响应走私（D7-1）"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // Round 5：vhost 数据面必须遵守用户侧连接配额
+    // -----------------------------------------------------------------------
+
+    /// `dummy_client` 的连接上限恒为不限；这里造一个可指定上限的客户端。
+    fn http_test_client(
+        run_id: &str,
+        conn_limit: crate::limits::Limit,
+        backlog_limit: crate::limits::Limit,
+        user_conn_timeout: Duration,
+    ) -> Arc<ClientState> {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<crate::pool::CtrlCmd>();
+        std::mem::forget(rx);
+        Arc::new(ClientState::new(
+            run_id.to_string(),
+            run_id.to_string(),
+            String::new(),
+            tx,
+            Duration::from_secs(60),
+            user_conn_timeout,
+            Default::default(),
+            false,
+            nfrp_common::frp::WireVersion::V1,
+            conn_limit,
+            backlog_limit,
+            0,
+            crate::limits::Limit::unlimited(),
+            "127.0.0.1".parse().unwrap(),
+        ))
+    }
+
+    /// 起一条 HTTP 请求并返回访客端 + 处理任务（Host 默认 `a.example.com`）。
+    async fn start_http_request(
+        table: Arc<VhostTable>,
+        registry: Arc<Registry>,
+        opts: VhostOpts,
+    ) -> (DuplexStream, tokio::task::JoinHandle<anyhow::Result<()>>) {
+        let (mut visitor, srv) = duplex(64 * 1024);
+        let task = tokio::spawn(async move {
+            handle_http(
+                srv,
+                SocketAddr::from(([127, 0, 0, 1], 5000)),
+                table,
+                0,
+                opts,
+                registry,
+            )
+            .await
+        });
+        visitor
+            .write_all(b"GET / HTTP/1.1\r\nHost: a.example.com\r\n\r\n")
+            .await
+            .unwrap();
+        (visitor, task)
+    }
+
+    /// 配额已被占满时，HTTP vhost 必须立刻回 503（而不是去等工作连接 / 转发），
+    /// 并计入 `conns_rejected`。
+    async fn assert_http_503_when_full(
+        registry: Arc<Registry>,
+        client: Arc<ClientState>,
+        label: &str,
+    ) {
+        let before = registry.metrics().conns_rejected.get();
+        let table = Arc::new(table_with(vec![route_of(
+            &client,
+            "web",
+            "a.example.com",
+            &["/"],
+        )]));
+        let opts =
+            VhostOpts::new(VhostKind::Http, false).with_timeout(Some(Duration::from_secs(1)));
+        // 不提交任何工作连接：若没有配额闸，会卡在 acquire_work_conn 直到超时。
+        let (mut visitor, task) = start_http_request(table, registry.clone(), opts).await;
+        let mut buf = vec![0u8; 4096];
+        let n = tokio::time::timeout(Duration::from_secs(3), visitor.read(&mut buf))
+            .await
+            .expect("配额满时必须立刻回 503，不能挂起等工作连接")
+            .unwrap();
+        let text = String::from_utf8_lossy(&buf[..n]).to_string();
+        assert!(
+            text.starts_with("HTTP/1.1 503 Service Unavailable"),
+            "{label}：应回 503，实际：{text}"
+        );
+        let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+        assert_eq!(
+            registry.metrics().conns_rejected.get(),
+            before + 1,
+            "{label}：被拒的 vhost 连接必须计入 conns_rejected"
+        );
+    }
+
+    /// **回归**：vhost HTTP 必须受 `max_total_conns` 约束。
+    #[tokio::test]
+    async fn vhost_http_受全局连接上限约束并回_503() {
+        let registry = Arc::new(Registry::new(ServerLimits {
+            max_total_conns: 1,
+            ..Default::default()
+        }));
+        let client = dummy_client("run-http-global-limit");
+        let held = registry.conn_limit.try_acquire().expect("占住唯一全局名额");
+        assert_http_503_when_full(registry.clone(), client, "全局配额").await;
+        drop(held);
+
+        // 名额释放后同一配置应能正常转发，且转发期间名额确实被占着
+        // （证明 ConnSlot 是持有到 relay 结束，而不只是检查了一下）。
+        let client = dummy_client("run-http-global-limit-ok");
+        let (up_srv, mut up_cli) = duplex(64 * 1024);
+        client.submit_work(crate::pool::WorkItem::new(FrpConn::new(
+            Box::pin(up_srv),
+            nfrp_common::frp::WireVersion::V1,
+        )));
+        let table = Arc::new(table_with(vec![route_of(
+            &client,
+            "web",
+            "a.example.com",
+            &["/"],
+        )]));
+        let opts =
+            VhostOpts::new(VhostKind::Http, false).with_timeout(Some(Duration::from_secs(1)));
+        let (mut visitor, task) = start_http_request(table, registry.clone(), opts).await;
+
+        // 上游收到请求 = 已进入转发阶段
+        let _ = read_until(&mut up_cli, b"\r\n\r\n", "上游收到请求").await;
+        assert_eq!(
+            registry.conn_limit.available(),
+            0,
+            "转发期间 ConnSlot 必须仍然持有（hold through relay）"
+        );
+
+        up_cli
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+            .await
+            .unwrap();
+        let got = read_until(&mut visitor, b"ok", "访客收到响应").await;
+        assert!(
+            String::from_utf8_lossy(&got).starts_with("HTTP/1.1 200 OK"),
+            "正常转发应回 200"
+        );
+        let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+        assert_eq!(
+            registry.conn_limit.available(),
+            1,
+            "转发结束后 ConnSlot 必须归还全局名额"
+        );
+    }
+
+    /// **回归**：vhost HTTP 必须受 `max_conns_per_client` 约束。
+    #[tokio::test]
+    async fn vhost_http_受单客户端连接上限约束并回_503() {
+        let registry = Arc::new(Registry::unlimited());
+        // registry 的全局不限；只有该客户端自己的 limit 为 1。
+        let client = http_test_client(
+            "run-http-client-limit",
+            crate::limits::Limit::new(1),
+            crate::limits::Limit::unlimited(),
+            Duration::from_secs(10),
+        );
+        let held = client.try_acquire_conn().expect("占住单客户端唯一名额");
+        assert_http_503_when_full(registry.clone(), client.clone(), "单客户端配额").await;
+        drop(held);
+        assert!(
+            client.try_acquire_conn().is_some(),
+            "被拒请求返回后名额应仍可申请（失败路径不得吞掉/泄漏配额）"
+        );
+    }
+
+    /// **回归**：vhost HTTP 等待工作连接时必须受 `max_pending_per_client` 约束。
+    ///
+    /// 该路径不走 `submit_user` 的待配对队列；若不在 `acquire_work_conn` 前
+    /// 占用 `backlog_limit`，`max_pending_per_client` 对 vhost 永远不生效。
+    #[tokio::test]
+    async fn vhost_http_待配对队列满时回_503() {
+        let registry = Arc::new(Registry::new(ServerLimits {
+            max_pending_per_client: 1,
+            ..Default::default()
+        }));
+        let client = http_test_client(
+            "run-http-pending-limit",
+            crate::limits::Limit::unlimited(),
+            crate::limits::Limit::new(1),
+            Duration::from_millis(1500),
+        );
+        let table = Arc::new(table_with(vec![route_of(
+            &client,
+            "web",
+            "a.example.com",
+            &["/"],
+        )]));
+        let opts =
+            VhostOpts::new(VhostKind::Http, false).with_timeout(Some(Duration::from_secs(2)));
+
+        // 第一条请求：没有工作连接可拿，占住唯一待配对名额并等待。
+        let (mut first_visitor, first_task) =
+            start_http_request(table.clone(), registry.clone(), opts.clone()).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        // 第二条请求：待配对名额已满 ⇒ 立刻 503。
+        let before = registry.metrics().conns_rejected.get();
+        let (mut second_visitor, second_task) =
+            start_http_request(table.clone(), registry.clone(), opts.clone()).await;
+        let mut buf = vec![0u8; 4096];
+        let n = tokio::time::timeout(Duration::from_secs(3), second_visitor.read(&mut buf))
+            .await
+            .expect("待配对队列满时必须立刻回 503")
+            .unwrap();
+        let text = String::from_utf8_lossy(&buf[..n]).to_string();
+        assert!(
+            text.starts_with("HTTP/1.1 503 Service Unavailable"),
+            "待配对队列满应回 503，实际：{text}"
+        );
+        assert_eq!(
+            registry.metrics().conns_rejected.get(),
+            before + 1,
+            "待配对满的拒绝也必须计入 conns_rejected"
+        );
+        let _ = tokio::time::timeout(Duration::from_secs(2), second_task).await;
+
+        // 第一条等满 userConnTimeout 后回既有 502，并归还没配对名额。
+        let n = tokio::time::timeout(Duration::from_secs(4), first_visitor.read(&mut buf))
+            .await
+            .expect("首条请求应在 userConnTimeout 后收到 502")
+            .unwrap();
+        let text = String::from_utf8_lossy(&buf[..n]).to_string();
+        assert!(
+            text.starts_with("HTTP/1.1 502 Bad Gateway"),
+            "等待超时应保持原有 502，实际：{text}"
+        );
+        let _ = tokio::time::timeout(Duration::from_secs(2), first_task).await;
     }
 }

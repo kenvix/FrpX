@@ -32,33 +32,64 @@ use crate::{
 use super::control::proxy_signature;
 use super::work::admit_user;
 
+/// `remote_port = 0` 时自动分配端口用的「允许范围」。
+///
+/// 返回值必须区分两种"空"：
+/// - `None`：`allowPorts` 为空**且**角色没有 `portRange` ⇒ 不限制（全端口）；
+/// - `Some(ranges)`：只允许这些范围（空 `Vec` = **一个端口都不允许**）。
+///
+/// 不能直接返回 `Vec` 并把空当成"不限"：`allowPorts` 与角色 `portRange`
+/// 不相交时交集为空，旧实现会把它理解为不限，于是 auto 端口绕过了
+/// `allowPorts` / RBAC。`None` 与 `Some(vec![])` 必须在这里就分开。
 fn effective_auto_ports(
     cfg: &ServerConfig,
     role: &nfrp_common::security::Role,
-) -> Vec<nfrp_common::config::PortRange> {
-    let base = if cfg.allow_ports.is_empty() {
-        role.port_range
-            .map(|r| {
-                vec![nfrp_common::config::PortRange {
-                    start: r.lo,
-                    end: r.hi,
-                }]
-            })
-            .unwrap_or_default()
+) -> Option<Vec<nfrp_common::config::PortRange>> {
+    use nfrp_common::config::PortRange;
+
+    let base: Option<Vec<PortRange>> = if cfg.allow_ports.is_empty() {
+        // allowPorts 未配 = 这一层不限制；由角色决定是否收窄。
+        role.port_range.map(|r| {
+            vec![PortRange {
+                start: r.lo,
+                end: r.hi,
+            }]
+        })
     } else {
-        cfg.allow_ports.clone()
+        Some(cfg.allow_ports.clone())
     };
-    match role.port_range {
-        Some(rr) => base
-            .into_iter()
-            .filter_map(|r| {
-                let start = r.start.max(rr.lo);
-                let end = r.end.min(rr.hi);
-                (start <= end).then_some(nfrp_common::config::PortRange { start, end })
-            })
-            .collect(),
-        None => base,
+    match (base, role.port_range) {
+        // 两边都没有限制 ⇒ 全端口（保持默认行为不变）。
+        (None, _) => None,
+        // 只有 allowPorts 限制。
+        (Some(base), None) => Some(base),
+        // 两边都限制 ⇒ 取交集；空交集是 `Some(vec![])`（没有可用端口），
+        // 绝不能退回 None（不限）。
+        (Some(base), Some(rr)) => Some(
+            base.into_iter()
+                .filter_map(|r| {
+                    let start = r.start.max(rr.lo);
+                    let end = r.end.min(rr.hi);
+                    (start <= end).then_some(PortRange { start, end })
+                })
+                .collect(),
+        ),
     }
+}
+
+/// 自动分配端口失败时的错误：显式空交集给出可排查的文案；其它情况保持原样。
+fn no_auto_port_error(auto_ports: &Option<Vec<nfrp_common::config::PortRange>>) -> anyhow::Error {
+    match auto_ports {
+        Some(ranges) if ranges.is_empty() => {
+            anyhow!("没有可自动分配的端口：allowPorts 与角色 portRange 的可用范围为空（交集为空）")
+        }
+        _ => anyhow!("no available port"),
+    }
+}
+
+/// 客户端是否已在注册 await 期间被踢出 / 被同 run_id 的新控制连接替换。
+fn client_gone(client: &ClientState) -> bool {
+    client.is_stopped() || client.is_replaced()
 }
 
 /// `register_proxy` 的结果。
@@ -277,8 +308,8 @@ async fn register_tcp(
     loop {
         let remote_port = if requested_port == 0 {
             let candidate = registry
-                .pick_free_allowed_port(&auto_ports, &tried)
-                .ok_or_else(|| anyhow!("no available port"))?;
+                .pick_free_allowed_port(auto_ports.as_deref(), &tried)
+                .ok_or_else(|| no_auto_port_error(&auto_ports))?;
             candidate
         } else {
             requested_port
@@ -314,6 +345,13 @@ async fn register_tcp(
                     return Err(e).with_context(|| format!("解析 {proxy_host}:{remote_port} 失败"));
                 }
             };
+            // resolve 也是 await：这期间客户端可能已被踢 / 被替换，cleanup_client
+            // 已经把端口组收走。此时继续 spawn 会留下无人托管的监听任务，
+            // 所以在 bind 之前先回滚并退出。
+            if client_gone(client) {
+                registry.release_port(remote_port, client, &m.proxy_name);
+                anyhow::bail!("客户端已停止或已被替换，代理注册已取消");
+            }
             let listener = match TcpListener::bind(addr).await {
                 Ok(l) => l,
                 Err(e) => {
@@ -325,14 +363,20 @@ async fn register_tcp(
                     return Err(e).with_context(|| format!("监听 {addr} 失败"));
                 }
             };
-
-            let registry2 = registry.clone();
-            let handle = tokio::spawn(async move {
-                proxy_accept_loop(listener, remote_port, registry2).await;
-            });
+            // bind 也是 await，再查一次；此时监听器已在本地绑定，回滚直接
+            // drop（关掉 socket），不能 spawn 出去。
+            if client_gone(client) {
+                drop(listener);
+                registry.release_port(remote_port, client, &m.proxy_name);
+                anyhow::bail!("客户端已停止或已被替换，代理注册已取消");
+            }
             // 监听器交给**端口**（而不是这个客户端）托管：组里其他成员还在时，
-            // 创建者掉线不该把端口一起带走。
-            registry.attach_listener(remote_port, handle.abort_handle());
+            // 创建者掉线不该把端口一起带走。若端口组在这最后一段窗口里也被
+            // 回收，helper 会 abort 并等刚 spawn 的监听任务退出。
+            if !spawn_tcp_listener(listener, remote_port, registry, client, &m.proxy_name).await {
+                registry.release_port(remote_port, client, &m.proxy_name);
+                anyhow::bail!("端口 {remote_port} 的占位在绑定期间已被回收，代理注册已取消");
+            }
         }
 
         client.add_proxy(m.proxy_name.clone(), Some(remote_port), slot);
@@ -340,6 +384,30 @@ async fn register_tcp(
         client.set_proxy_type(&m.proxy_name, &m.proxy_type);
         return Ok(format!("{proxy_host}:{remote_port}"));
     }
+}
+
+/// spawn TCP accept 循环并把 `AbortHandle` 交给端口组。
+///
+/// 返回 `false` 表示端口组在 spawn 后已经不存在（`bind` await 期间被踢 /
+/// 被替换 / 被同名重注册回收）：`attach_listener` 没有保存 handle，必须
+/// 立刻 abort 并等监听任务退出 —— 否则它会脱离注册表、永久监听端口。
+async fn spawn_tcp_listener(
+    listener: TcpListener,
+    remote_port: u16,
+    registry: &Arc<Registry>,
+    client: &Arc<ClientState>,
+    proxy_name: &str,
+) -> bool {
+    let registry2 = registry.clone();
+    let handle = tokio::spawn(async move {
+        proxy_accept_loop(listener, remote_port, registry2).await;
+    });
+    if registry.attach_listener(remote_port, client, proxy_name, handle.abort_handle()) {
+        return true;
+    }
+    handle.abort();
+    let _ = handle.await;
+    false
 }
 
 /// UDP：绑定 UDP 端口 + 维持一条专用工作连接。
@@ -360,8 +428,8 @@ async fn register_udp(
     loop {
         let remote_port = if requested_port == 0 {
             let candidate = registry
-                .pick_free_allowed_port(&auto_ports, &tried)
-                .ok_or_else(|| anyhow!("no available port"))?;
+                .pick_free_allowed_port(auto_ports.as_deref(), &tried)
+                .ok_or_else(|| no_auto_port_error(&auto_ports))?;
             candidate
         } else {
             requested_port
@@ -404,21 +472,49 @@ async fn register_udp(
                 return Err(e);
             }
         };
+        // bind_udp 也是 await：期间可能被踢 / 被替换（端口组被 cleanup 收走）。
+        // 此时不能再 spawn；本地 socket 直接 drop 即关闭。
+        if client_gone(client) {
+            drop(udp);
+            registry.release_port(remote_port, client, &m.proxy_name);
+            anyhow::bail!("客户端已停止或已被替换，代理注册已取消");
+        }
         // 把安全上下文传进去，让 UDP 数据面也过 ACL。
-        let handle = udp_proxy::spawn(
-            Arc::new(udp),
-            m.proxy_name.clone(),
-            client.clone(),
-            registry.security(),
-            nfrp_common::config::clamp_udp_packet_size(cfg.udp_packet_size),
-        );
-        registry.attach_listener(remote_port, handle.abort_handle());
+        if !spawn_udp_listener(udp, cfg, registry, client, m, remote_port).await {
+            registry.release_port(remote_port, client, &m.proxy_name);
+            anyhow::bail!("端口 {remote_port} 的占位在绑定期间已被回收，代理注册已取消");
+        }
         client.add_proxy(m.proxy_name.clone(), Some(remote_port), slot);
         // udp 此前漏记数据面标志与代理类型。
         client.set_proxy_flags(&m.proxy_name, m.use_encryption, m.use_compression);
         client.set_proxy_type(&m.proxy_name, &m.proxy_type);
         return Ok(format!("{proxy_host}:{remote_port}/udp"));
     }
+}
+
+/// 启动 UDP 数据面并把 `AbortHandle` 交给端口组；失败时 abort 并等待任务
+/// 退出（abort 会 drop 掉任务里的 `Arc<UdpSocket>`，端口随之释放）。
+async fn spawn_udp_listener(
+    udp: tokio::net::UdpSocket,
+    cfg: &ServerConfig,
+    registry: &Arc<Registry>,
+    client: &Arc<ClientState>,
+    m: &nfrp_common::frp::msg::NewProxy,
+    remote_port: u16,
+) -> bool {
+    let handle = udp_proxy::spawn(
+        Arc::new(udp),
+        m.proxy_name.clone(),
+        client.clone(),
+        registry.security(),
+        nfrp_common::config::clamp_udp_packet_size(cfg.udp_packet_size),
+    );
+    if registry.attach_listener(remote_port, client, &m.proxy_name, handle.abort_handle()) {
+        return true;
+    }
+    handle.abort();
+    let _ = handle.await;
+    false
 }
 
 /// http / https / tcpmux：把域名注册进虚拟主机路由表（都不需要额外端口）。
@@ -649,5 +745,276 @@ async fn proxy_accept_loop(listener: TcpListener, remote_port: u16, registry: Ar
                 break;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! Round 5 回归：自动分配端口的空交集、bind 期间被踢/替换的监听器回收。
+
+    use super::*;
+    use crate::guard::SecurityContext;
+    use crate::limits::Limit;
+    use crate::pool::CtrlCmd;
+    use nfrp_common::{
+        config::PortRange,
+        frp::msg::NewProxy,
+        security::{Role, RoleConfig},
+    };
+    use std::time::Duration;
+
+    fn test_client(registry: &Registry, user: &str, conn: Limit) -> Arc<ClientState> {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<CtrlCmd>();
+        std::mem::forget(rx);
+        let (_, backlog, proxy) = registry.limits().per_client();
+        Arc::new(ClientState::new(
+            format!("run-{user}"),
+            format!("client-{user}"),
+            user.to_string(),
+            tx,
+            Duration::from_secs(60),
+            Duration::from_secs(10),
+            Default::default(),
+            false,
+            nfrp_common::frp::WireVersion::V1,
+            conn,
+            backlog,
+            0,
+            proxy,
+            "127.0.0.1".parse().unwrap(),
+        ))
+    }
+
+    fn role_with_range(lo: u16, hi: u16) -> Role {
+        let mut role = Role::unrestricted();
+        role.port_range = Some(nfrp_common::security::PortRange { lo, hi });
+        role
+    }
+
+    fn proxy(kind: &str, name: &str, port: u16) -> NewProxy {
+        NewProxy {
+            proxy_name: name.to_string(),
+            proxy_type: kind.to_string(),
+            remote_port: port,
+            ..Default::default()
+        }
+    }
+
+    fn bound_config(allow: &str) -> Arc<ServerConfig> {
+        Arc::new(ServerConfig {
+            bind_addr: "127.0.0.1".into(),
+            allow_ports: nfrp_common::config::parse_port_ranges(allow).unwrap(),
+            ..Default::default()
+        })
+    }
+
+    /// 已被踢出（`remove` 会 `stop()` + `release_ports_of`）的客户端。
+    fn kicked_client(registry: &Arc<Registry>) -> Arc<ClientState> {
+        let client = test_client(registry, "alice", Limit::unlimited());
+        registry.insert(client.clone()).expect("登记客户端");
+        registry.remove("run-alice").expect("踢出客户端");
+        client
+    }
+
+    /// `effective_auto_ports` 必须把「不限」与「空交集」分开。
+    #[test]
+    fn effective_auto_ports_把不限与空交集分开() {
+        let no_allow = ServerConfig::default();
+        let allow = ServerConfig {
+            allow_ports: nfrp_common::config::parse_port_ranges("20000-30000").unwrap(),
+            ..Default::default()
+        };
+        let unrestricted = Role::unrestricted();
+        assert!(
+            effective_auto_ports(&no_allow, &unrestricted).is_none(),
+            "allowPorts 为空且角色无 portRange ⇒ 不限制（全端口）"
+        );
+        assert_eq!(
+            effective_auto_ports(&allow, &unrestricted),
+            Some(vec![PortRange {
+                start: 20000,
+                end: 30000
+            }])
+        );
+        assert_eq!(
+            effective_auto_ports(&no_allow, &role_with_range(40000, 40100)),
+            Some(vec![PortRange {
+                start: 40000,
+                end: 40100
+            }]),
+            "allowPorts 为空但角色有 portRange ⇒ 只允许角色范围"
+        );
+        assert_eq!(
+            effective_auto_ports(&allow, &role_with_range(25000, 35000)),
+            Some(vec![PortRange {
+                start: 25000,
+                end: 30000
+            }]),
+            "两边都限制时取交集"
+        );
+        assert_eq!(
+            effective_auto_ports(&allow, &role_with_range(40000, 40100)),
+            Some(vec![]),
+            "不相交必须是显式空集，不能是 None（那会退回全端口）"
+        );
+    }
+
+    /// 两侧范围相交时，自动分配只能落在交集内。
+    #[test]
+    fn auto_port_uses_intersection_when_ranges_overlap() {
+        let cfg = ServerConfig {
+            allow_ports: nfrp_common::config::parse_port_ranges("32010-32020").unwrap(),
+            ..Default::default()
+        };
+        let ranges =
+            effective_auto_ports(&cfg, &role_with_range(32015, 32030)).expect("两边都限制了");
+        assert_eq!(
+            ranges,
+            vec![PortRange {
+                start: 32015,
+                end: 32020
+            }]
+        );
+        let registry = Registry::unlimited();
+        let port = registry
+            .pick_free_allowed_port(Some(&ranges), &[])
+            .expect("交集内应能分配");
+        assert!((32015..=32020).contains(&port), "分配到了交集外的 {port}");
+    }
+
+    async fn assert_disjoint_ranges_rejected(kind: &str) {
+        let cfg = Arc::new(ServerConfig {
+            bind_addr: "127.0.0.1".into(),
+            allow_ports: nfrp_common::config::parse_port_ranges("32200-32210").unwrap(),
+            roles: vec![RoleConfig {
+                name: "restricted".into(),
+                users: vec!["alice".into()],
+                port_range: Some("42200-42210".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let registry = Arc::new(Registry::unlimited());
+        registry.set_security(Arc::new(
+            SecurityContext::from_config(&cfg).expect("安全上下文"),
+        ));
+        let client = test_client(&registry, "alice", Limit::unlimited());
+
+        let err = register_proxy(&cfg, &registry, &client, &proxy(kind, "auto", 0))
+            .await
+            .expect_err("allowPorts 与角色 portRange 不相交时不得自动分配端口")
+            .to_string();
+        assert!(
+            err.contains("allowPorts") && err.contains("portRange"),
+            "{kind}: 错误应指明 allowPorts / portRange 交集为空：{err}"
+        );
+        assert!(
+            registry.reserved_ports().is_empty(),
+            "{kind}: 失败后不得残留端口占位：{:?}",
+            registry.reserved_ports()
+        );
+        assert_eq!(client.proxy_count(), 0, "{kind}: 失败后不得登记代理");
+    }
+
+    #[tokio::test]
+    async fn auto_port_disjoint_ranges_tcp_rejected() {
+        assert_disjoint_ranges_rejected("tcp").await;
+    }
+
+    #[tokio::test]
+    async fn auto_port_disjoint_ranges_udp_rejected() {
+        assert_disjoint_ranges_rejected("udp").await;
+    }
+
+    /// TCP：resolve 的 await 期间被踢 ⇒ 必须回滚端口组且不 spawn 监听器。
+    #[tokio::test]
+    async fn tcp_stopped_during_resolve_rolls_back_port() {
+        let registry = Arc::new(Registry::unlimited());
+        let cfg = bound_config("32100-32110");
+        let client = kicked_client(&registry);
+        assert!(client.is_stopped());
+        let slot = client.reserve_proxy().expect("代理名额");
+        let err = register_tcp(&cfg, &registry, &client, &proxy("tcp", "late", 0), slot)
+            .await
+            .expect_err("已停止的客户端不得继续注册");
+        assert!(err.to_string().contains("已停止"), "{err}");
+        assert!(
+            registry.reserved_ports().is_empty(),
+            "端口组必须回滚：{:?}",
+            registry.reserved_ports()
+        );
+        assert_eq!(client.proxy_count(), 0);
+    }
+
+    /// UDP：bind 的 await 期间被踢 ⇒ 必须放下本地 socket 并回滚端口组。
+    #[tokio::test]
+    async fn udp_stopped_during_bind_rolls_back_socket() {
+        let registry = Arc::new(Registry::unlimited());
+        let cfg = bound_config("32120-32130");
+        let client = kicked_client(&registry);
+        let slot = client.reserve_proxy().expect("代理名额");
+        let err = register_udp(&cfg, &registry, &client, &proxy("udp", "late", 0), slot)
+            .await
+            .expect_err("已停止的客户端不得继续注册");
+        assert!(err.to_string().contains("已停止"), "{err}");
+        assert!(
+            registry.reserved_ports().is_empty(),
+            "端口组必须回滚：{:?}",
+            registry.reserved_ports()
+        );
+        // bind_udp 已成功过；回滚必须把它关掉，端口能立刻重新绑定
+        let sock = udp_proxy::bind_udp("127.0.0.1", 32120)
+            .await
+            .expect("UDP socket 应已关闭");
+        drop(sock);
+    }
+
+    /// 端口组在 spawn 之后、attach 之前消失（被踢 / 被替换 / 被重注册）：
+    /// 必须 abort 刚 spawn 的监听任务，否则它会永远占着端口且无人能停。
+    #[tokio::test]
+    async fn tcp_attach_failure_aborts_spawned_listener() {
+        let registry = Arc::new(Registry::unlimited());
+        let client = test_client(&registry, "alice", Limit::unlimited());
+        assert!(registry
+            .reserve_port(32140, "", "", "late", client.clone())
+            .is_ok());
+        // 模拟 bind await 期间被踢 / 被替换：cleanup_client 已把端口组收走
+        registry.release_ports_of(&client);
+        let listener = TcpListener::bind(("127.0.0.1", 32140))
+            .await
+            .expect("本地 bind 成功");
+        assert!(
+            !spawn_tcp_listener(listener, 32140, &registry, &client, "late").await,
+            "端口组已不在，attach 必须返回 false"
+        );
+        // helper 已 abort 并 await：监听任务退出后端口应可立刻重新绑定
+        let again = TcpListener::bind(("127.0.0.1", 32140))
+            .await
+            .expect("监听任务应已退出，端口可重新绑定");
+        drop(again);
+    }
+
+    /// UDP 版：attach 失败时必须 abort 并等任务退出（socket 随任务结束释放）。
+    #[tokio::test]
+    async fn udp_attach_failure_aborts_spawned_listener() {
+        let registry = Arc::new(Registry::unlimited());
+        let client = test_client(&registry, "alice", Limit::unlimited());
+        assert!(registry
+            .reserve_port(32150, "", "", "late", client.clone())
+            .is_ok());
+        registry.release_ports_of(&client);
+        let cfg = bound_config("32150-32160");
+        let udp = udp_proxy::bind_udp("127.0.0.1", 32150)
+            .await
+            .expect("本地 UDP bind 成功");
+        let m = proxy("udp", "late", 32150);
+        assert!(
+            !spawn_udp_listener(udp, &cfg, &registry, &client, &m, 32150).await,
+            "端口组已不在，attach 必须返回 false"
+        );
+        let again = udp_proxy::bind_udp("127.0.0.1", 32150)
+            .await
+            .expect("UDP socket 应已随任务退出而释放");
+        drop(again);
     }
 }
