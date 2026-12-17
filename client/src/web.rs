@@ -517,7 +517,16 @@ async fn pprof_decision(hub: &Arc<Hub>, req: &http1::Request) -> Option<Decision
         ));
     }
 
-    let secs = nfrp_common::pprof_http::parse_seconds(&req.query);
+    let secs = match nfrp_common::pprof_http::parse_profile_seconds(&req.query) {
+        Ok(secs) => secs,
+        Err(e) => {
+            return Some(Decision::text(
+                400,
+                "text/plain; charset=utf-8",
+                format!("{e}\n"),
+            ))
+        }
+    };
     match tokio::task::spawn_blocking(move || nfrp_common::pprof_http::capture_cpu_profile(secs))
         .await
     {

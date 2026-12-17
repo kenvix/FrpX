@@ -7,6 +7,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::error::Result;
+use serde::de::DeserializeOwned;
 
 use super::client::{ClientConfig, MetricsServerConfig, WebServerConfig, WebTlsConfig};
 use super::server::ServerConfig;
@@ -123,6 +124,32 @@ pub(super) fn glob_match(pattern: &str, name: &str) -> bool {
     let p: Vec<char> = pattern.chars().collect();
     let n: Vec<char> = name.chars().collect();
     glob_inner(&p, &n)
+}
+
+/// 官方默认 `strict` 解码：未识别的顶层字段必须拒绝（我们 normalization
+/// 之后仍留在树里的已知官方分区表则是有意忽略的别名，放行）。
+fn deserialize_strict<T: DeserializeOwned>(value: &toml::Value, kind: &str) -> Result<T> {
+    let mut ignored = Vec::new();
+    let parsed: T = serde_ignored::deserialize(value.clone(), |path| {
+        ignored.push(path.to_string());
+    })
+    .map_err(|e| crate::error::Error::Protocol(format!("{kind} config: {e}")))?;
+    const KNOWN_LEFTOVER_SECTIONS: &[&str] =
+        &["transport", "webServer", "metricsServer", "auth", "log"];
+    if let Some(path) = ignored.iter().find(|p| {
+        let first = p.split(['.', '[']).next().unwrap_or(p.as_str());
+        let known_leftover = KNOWN_LEFTOVER_SECTIONS
+            .iter()
+            .any(|allowed| first.eq_ignore_ascii_case(allowed));
+        !known_leftover
+            && !first.eq_ignore_ascii_case("proxies")
+            && !first.eq_ignore_ascii_case("visitors")
+    }) {
+        return Err(crate::error::Error::Protocol(format!(
+            "invalid {kind} config: unknown field `{path}`"
+        )));
+    }
+    Ok(parsed)
 }
 
 /// 解析一份 `includes` 引用的配置文件。
@@ -436,7 +463,7 @@ pub fn parse_client_toml(raw: &str) -> Result<ClientConfig> {
     crate::frp_config::normalize_client(&mut value);
     let web_tls_present = has_tls_table(&value, "webServer");
     let metrics_tls_present = has_tls_table(&value, "metricsServer");
-    let mut cfg: ClientConfig = value.try_into()?;
+    let mut cfg: ClientConfig = deserialize_strict(&value, "client")?;
     cfg.unsupported_fields = unsupported;
     cfg.web_server.tls.present = web_tls_present;
     cfg.metrics_server.tls.present = metrics_tls_present;
@@ -463,7 +490,7 @@ pub fn parse_server_toml(raw: &str) -> Result<ServerConfig> {
     crate::frp_config::normalize_server(&mut value);
     let web_tls_present = has_tls_table(&value, "webServer");
     let metrics_tls_present = has_tls_table(&value, "metricsServer");
-    let mut cfg: ServerConfig = value.try_into()?;
+    let mut cfg: ServerConfig = deserialize_strict(&value, "server")?;
     cfg.unsupported_fields = unsupported;
     cfg.bind_addr_explicitly_set = bind_addr_explicit;
     cfg.web_server.tls.present = web_tls_present;

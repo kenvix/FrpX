@@ -514,7 +514,22 @@ where
                 )
                 .await?;
             } else {
-                let secs = nfrp_common::pprof_http::parse_seconds(&query);
+                let secs = match nfrp_common::pprof_http::parse_profile_seconds(&query) {
+                    Ok(secs) => secs,
+                    Err(e) => {
+                        let text = format!("{e}\n");
+                        send(
+                            &mut stream,
+                            400,
+                            "text/plain; charset=utf-8",
+                            text.as_bytes(),
+                            SEC_HEADERS,
+                            head_only,
+                        )
+                        .await?;
+                        return Ok(());
+                    }
+                };
                 // 采集是阻塞的（pprof guard 在 drop 时收尾），必须离开 async
                 // 执行器；否则一个 60 秒的请求会把整块 worker 占死。
                 match tokio::task::spawn_blocking(move || {

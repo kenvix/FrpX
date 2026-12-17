@@ -169,7 +169,14 @@ async fn session(
     match tun {
         None => {
             let gw = resp.gateway.clone();
-            let dev = open_tun(TUN_NAME, mtu, Some(&spec), None).with_context(|| {
+            let spec_for_open = spec.clone();
+            // Windows 的建卡/配地址会同步跑 PowerShell；别占住 Tokio worker。
+            let dev = tokio::task::spawn_blocking(move || {
+                open_tun(TUN_NAME, mtu, Some(&spec_for_open), None)
+            })
+            .await
+            .context("创建虚拟网卡任务异常结束")?
+            .with_context(|| {
                 format!(
                     "创建虚拟网卡失败（需要 root 或 CAP_NET_ADMIN）。\
                      服务端分配的地址是 {spec}，网关 {gw}"

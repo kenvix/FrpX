@@ -87,6 +87,21 @@ pub fn parse_seconds(query: &str) -> u64 {
     raw.clamp(1, MAX_SECS)
 }
 
+/// Go `net/http/pprof.Profile` 的参数语义：缺省 / 非法 / <=0 → 30 秒；
+/// `seconds >= 60`（服务端 WriteTimeout）返回 400，而不是悄悄夹到 60。
+pub fn parse_profile_seconds(query: &str) -> std::result::Result<u64, String> {
+    let secs = query
+        .split('&')
+        .find_map(|kv| kv.strip_prefix("seconds="))
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|v| *v > 0)
+        .unwrap_or(30);
+    if secs >= MAX_SECS {
+        return Err("invalid duration: seconds must be less than 60".to_string());
+    }
+    Ok(secs)
+}
+
 /// 采一段 CPU profile，返回 Go 兼容的 protobuf 字节。
 ///
 /// 这是**阻塞**调用（`pprof` 的 guard 在 drop 时才结束采样），

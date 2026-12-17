@@ -247,6 +247,28 @@ impl<S: AsyncRead + Unpin> HttpIo<S> {
         Ok(self.take(n))
     }
 
+    /// 精确读取 `n` 字节并直接追加到调用方已有的 `out`（避免 `read_n`
+    /// 返回临时 Vec 再 extend 的整块拷贝）。
+    pub async fn read_n_into(&mut self, n: usize, out: &mut Vec<u8>) -> Result<()> {
+        if n > MAX_BODY {
+            bail!("请求体过大：{n} 字节");
+        }
+        while self.available() < n {
+            if self.fill().await? == 0 {
+                bail!(
+                    "连接在读取 {} 字节时提前结束（已有 {}）",
+                    n,
+                    self.available()
+                );
+            }
+        }
+        let end = self.pos + n;
+        out.extend_from_slice(&self.buf[self.pos..end]);
+        self.pos = end;
+        self.compact();
+        Ok(())
+    }
+
     /// 按 chunked 编码读取完整报文体（**保留原始分块格式**，便于原样转发）。
     ///
     /// 保留原始格式很重要：自己重新分块就得处理 trailer 和分块扩展，
@@ -286,10 +308,8 @@ impl<S: AsyncRead + Unpin> HttpIo<S> {
             if out.len().saturating_add(size) > MAX_BODY {
                 bail!("chunked 报文超过 {MAX_BODY} 字节");
             }
-            let data = self.read_n(size).await?;
-            out.extend_from_slice(&data);
-            let crlf = self.read_n(2).await?;
-            out.extend_from_slice(&crlf);
+            self.read_n_into(size, &mut out).await?;
+            self.read_n_into(2, &mut out).await?;
         }
     }
 
@@ -684,8 +704,7 @@ pub async fn relay_body<S: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         return Ok(());
     }
     if is_chunked(head) {
-        let raw = up.read_chunked().await?;
-        down.write_all(&raw).await?;
+        relay_chunked_stream(up, down).await?;
         return Ok(());
     }
     if let Some(n) = body_length(head) {
@@ -714,8 +733,7 @@ pub async fn relay_request_body<S: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     head: &HeadParts,
 ) -> Result<()> {
     if is_chunked(head) {
-        let raw = up.read_chunked().await?;
-        down.write_all(&raw).await?;
+        relay_chunked_stream(up, down).await?;
         return Ok(());
     }
     if let Some(n) = body_length(head) {
@@ -724,6 +742,55 @@ pub async fn relay_request_body<S: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         }
     }
     Ok(())
+}
+
+/// 按 chunked 线格式流式搬运：不把整条报文缓冲在内存里，也不改变分块边界。
+async fn relay_chunked_stream<S: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    up: &mut HttpIo<S>,
+    down: &mut W,
+) -> Result<()> {
+    let mut total = 0usize;
+    let mut scratch: Vec<u8> = Vec::with_capacity(16 * 1024);
+    let mut add = |n: usize| -> Result<()> {
+        total = total.saturating_add(n);
+        if total > MAX_BODY {
+            bail!("chunked 报文超过 {MAX_BODY} 字节");
+        }
+        Ok(())
+    };
+    loop {
+        let line = up.read_line().await?;
+        let size_str = line.split(';').next().unwrap_or("").trim().to_string();
+        let size = usize::from_str_radix(&size_str, 16)
+            .map_err(|_| anyhow!("chunk 长度非法：{size_str:?}"))?;
+        add(line.len() + 2)?;
+        down.write_all(line.as_bytes()).await?;
+        down.write_all(b"\r\n").await?;
+        if size == 0 {
+            loop {
+                let trailer = up.read_line().await?;
+                add(trailer.len() + 2)?;
+                down.write_all(trailer.as_bytes()).await?;
+                down.write_all(b"\r\n").await?;
+                if trailer.is_empty() {
+                    down.flush().await?;
+                    return Ok(());
+                }
+            }
+        }
+        add(size.saturating_add(2))?;
+        let mut remaining = size;
+        while remaining > 0 {
+            let take = remaining.min(64 * 1024);
+            scratch.clear();
+            up.read_n_into(take, &mut scratch).await?;
+            down.write_all(&scratch).await?;
+            remaining -= take;
+        }
+        scratch.clear();
+        up.read_n_into(2, &mut scratch).await?;
+        down.write_all(&scratch).await?;
+    }
 }
 
 /// 这条请求是不是在请求协议升级（WebSocket 等）。

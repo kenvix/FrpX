@@ -33,6 +33,9 @@ use tracing::{debug, info};
 const SESSION_IDLE: Duration = Duration::from_secs(30);
 /// 工作连接心跳间隔（官方 frps 对 UDP 工作连接有 60s 读超时）。
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
+/// 单条 UDP 工作连接同时保留的访客会话上限。每个会话占一个 socket、两个
+/// 任务和一块 `udpPacketSize` 缓冲；不设上限时伪造源地址可把 fd/内存打满。
+const MAX_SESSIONS: usize = 256;
 
 /// 一个访客对应的本地会话：往这里塞数据就会发到内网 UDP 服务。
 type SessionTx = mpsc::Sender<Vec<u8>>;
@@ -74,13 +77,19 @@ pub async fn run(
                         };
                         let tx = match existing {
                             Some(tx) => tx,
-                            None => match new_session(&local, &remote, &sessions, &to_server_tx, packet_size).await {
-                                Ok(tx) => tx,
-                                Err(e) => {
-                                    debug!(%remote, "创建 UDP 会话失败：{e:#}");
+                            None => {
+                                if sessions.lock().unwrap_or_else(|e| e.into_inner()).len() >= MAX_SESSIONS {
+                                    debug!(%remote, limit = MAX_SESSIONS, "UDP 会话数已达上限，丢弃新来源");
                                     continue;
                                 }
-                            },
+                                match new_session(&local, &remote, &sessions, &to_server_tx, packet_size).await {
+                                    Ok(tx) => tx,
+                                    Err(e) => {
+                                        debug!(%remote, "创建 UDP 会话失败：{e:#}");
+                                        continue;
+                                    }
+                                }
+                            }
                         };
                         if tx.send(pkt.payload().to_vec()).await.is_err() {
                             sessions.lock().unwrap_or_else(|e| e.into_inner()).remove(&remote.key());

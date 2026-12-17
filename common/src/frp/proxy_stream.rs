@@ -53,6 +53,8 @@ pub struct ProxyStream<S> {
     pending_out: Vec<u8>,
     /// `pending_out` 里已写出去的位置。
     pending_pos: usize,
+    /// 解密/解压路径复用的读缓冲，避免每次 poll_read 分配 16 KiB。
+    read_scratch: Vec<u8>,
 }
 
 struct EncState {
@@ -95,6 +97,7 @@ impl<S> ProxyStream<S> {
             comp,
             pending_out: Vec::new(),
             pending_pos: 0,
+            read_scratch: vec![0u8; 16 * 1024],
         }
     }
 
@@ -253,6 +256,10 @@ impl<S: AsyncRead + Unpin> AsyncRead for ProxyStream<S> {
         if buf.remaining() == 0 {
             return Poll::Ready(Ok(()));
         }
+        // 未加密也未压缩是最常见路径：直接读进调用方缓冲，零中间拷贝。
+        if this.enc.is_none() && this.comp.is_none() {
+            return Pin::new(&mut this.inner).poll_read(cx, buf);
+        }
 
         loop {
             // 已解压但没交付完的，先交付
@@ -270,8 +277,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for ProxyStream<S> {
             }
 
             // 读内层
-            let mut raw = vec![0u8; 16 * 1024];
-            let mut tmp = ReadBuf::new(&mut raw);
+            let mut tmp = ReadBuf::new(&mut this.read_scratch);
             match Pin::new(&mut this.inner).poll_read(cx, &mut tmp) {
                 Poll::Ready(Ok(())) => {}
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),

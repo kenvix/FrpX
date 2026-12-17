@@ -23,8 +23,6 @@
   "entries": {
     "cli": {},
     "config": {
-      "server-unknown-key": "本项目 serde 不拒绝未知字段（config/server.rs 的设计决定：兼容第三方 frps 配置里官方尚未文档化的键），差异只会体现在 unsupported_fields 警告上。要严格对齐就得给每个 struct 加 deny_unknown_fields，会直接拒掉现有用户的配置，不在本版范围内。",
-      "client-unknown-key": "同上：client.rs 明确记录「serde 不拒绝未知字段」，未知键进 unsupported_fields 并在 verify 时打印警告。",
       "client-port-out-of-range": "官方 verify 不校验 remotePort 上界（70000 也能通过，直到运行时才失败）；本项目在 verify 就拒绝。属于提前失败，合法配置行为不变。"
     }
   }

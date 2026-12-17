@@ -233,6 +233,9 @@ pub struct Tun {
     rx: mpsc::Receiver<Vec<u8>>,
     /// 拆包用（一次 `poll_read` 只交一个包，剩下的留着）。
     pending: Option<Vec<u8>>,
+    /// 后台读线程；Drop 时必须先 join 再结束 Wintun session，避免线程
+    /// 继续在已释放的 session 上调用 WintunReceivePacket。
+    reader: Option<std::thread::JoinHandle<()>>,
 }
 
 // SAFETY：`adapter` / `session` / `stop_event` 都是 Win32 句柄，句柄本身
@@ -302,12 +305,12 @@ impl Tun {
 
         // 读线程：等事件 → 取包 → 推通道
         let (tx, rx) = mpsc::channel::<Vec<u8>>(256);
-        {
+        let reader = {
             let api = api.clone();
             let session_raw = session as usize;
             let read_raw = read_event as usize;
             let stop_raw = stop_event as usize;
-            std::thread::Builder::new()
+            let reader = std::thread::Builder::new()
                 .name(format!("wintun-read-{dev_name}"))
                 .spawn(move || {
                     let session = session_raw as *mut c_void;
@@ -355,7 +358,8 @@ impl Tun {
                     }
                 })
                 .map_err(|e| anyhow::anyhow!("启动 Wintun 读线程失败：{e}"))?;
-        }
+            reader
+        };
 
         Ok(Self {
             api,
@@ -366,6 +370,7 @@ impl Tun {
             mtu,
             rx,
             pending: None,
+            reader: Some(reader),
         })
     }
 
@@ -552,8 +557,11 @@ impl Drop for Tun {
         unsafe {
             SetEvent(self.stop_event);
         }
-        // 给它一点时间退出循环（读线程每轮都会被事件唤醒）
-        std::thread::sleep(std::time::Duration::from_millis(20));
+        // 必须确认读线程已经退出，再释放 session 和事件句柄。固定 sleep
+        // 在调度延迟超过 20ms 时会让读线程访问已关闭的 handles/session。
+        if let Some(reader) = self.reader.take() {
+            let _ = reader.join();
+        }
 
         unsafe {
             (self.api.end_session)(self.session);
@@ -606,7 +614,7 @@ impl AsyncRead for Tun {
 impl AsyncWrite for Tun {
     fn poll_write(
         self: Pin<&mut Self>,
-        _cx: &mut Context<'_>,
+        cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         if buf.is_empty() {
@@ -626,7 +634,17 @@ impl AsyncWrite for Tun {
             let e = unsafe { GetLastError() };
             // 发送环形缓冲暂时满了：按 WouldBlock 处理，让 async 侧稍后再试
             if e == ERROR_BUFFER_OVERFLOW {
-                _cx.waker().wake_by_ref();
+                // 不能立即 self-wake：环形缓冲满时会在同一 worker 上空转。
+                // 延后 1ms 再唤醒（有 tokio runtime 时），否则退回立即唤醒。
+                let waker = cx.waker().clone();
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn(async move {
+                        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                        waker.wake();
+                    });
+                } else {
+                    cx.waker().wake_by_ref();
+                }
                 return Poll::Pending;
             }
             return Poll::Ready(Err(io::Error::from_raw_os_error(e as i32)));

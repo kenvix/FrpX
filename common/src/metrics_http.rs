@@ -230,7 +230,13 @@ where
             .await
         }
         "/debug/pprof/profile" => {
-            let secs = crate::pprof_http::parse_seconds(&req.query);
+            let secs = match crate::pprof_http::parse_profile_seconds(&req.query) {
+                Ok(secs) => secs,
+                Err(e) => {
+                    let text = format!("{e}\n");
+                    return respond(stream, 400, "text/plain; charset=utf-8", text.as_bytes(), &[]).await;
+                }
+            };
             match tokio::task::spawn_blocking(move || crate::pprof_http::capture_cpu_profile(secs)).await {
                 Ok(Ok(body)) => {
                     respond(stream, 200, "application/octet-stream", &body, &[]).await
