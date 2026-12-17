@@ -72,6 +72,14 @@ async fn start_server_with_registry(cfg: ServerConfig) -> (u16, Arc<Registry>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let port = listener.local_addr().expect("local_addr").port();
     let registry = Arc::new(Registry::unlimited());
+    // `serve_on` 不像 `serve_with` 那样从 cfg 安装 HTTP 插件；集成测试里
+    // 手动装到 Registry 上，保证走的是与生产入口相同的插件闸。
+    if !cfg.http_plugins.is_empty() {
+        registry.set_plugins(Arc::new(
+            nfrp_common::plugin::PluginManager::from_config(&cfg.http_plugins)
+                .expect("测试 HTTP 插件配置非法"),
+        ));
+    }
     let reg2 = registry.clone();
     tokio::spawn(async move {
         if let Err(e) = serve_on(listener, Arc::new(cfg), reg2).await {
@@ -749,6 +757,56 @@ async fn stcp_visitor_with_wrong_secret_is_rejected() {
     assert!(r.is_err(), "密钥不对时必须拒绝接入，否则 stcp 形同虚设");
 }
 
+/// 只服务一次请求的 HTTP 插件桩：返回固定 JSON，并把收到的原始请求交给测试。
+///
+/// `httpc` 以 `Connection: close` 发一条 Content-Length 请求，所以读到
+/// 完整 body 后回一条 JSON 响应即可；不需要额外的 HTTP 依赖。
+async fn one_shot_http_plugin(
+    response: &'static str,
+) -> (SocketAddr, tokio::task::JoinHandle<String>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind plugin");
+    let addr = listener.local_addr().expect("plugin local_addr");
+    let handle = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.expect("plugin accept");
+        let mut all = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            let n = stream.read(&mut buf).await.expect("plugin read");
+            if n == 0 {
+                break;
+            }
+            all.extend_from_slice(&buf[..n]);
+            let Some(head_end) = all.windows(4).position(|w| w == b"\r\n\r\n") else {
+                continue;
+            };
+            let head = String::from_utf8_lossy(&all[..head_end]).to_ascii_lowercase();
+            let want = head
+                .lines()
+                .find_map(|l| {
+                    l.strip_prefix("content-length:")
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                })
+                .unwrap_or(0);
+            if all.len() >= head_end + 4 + want {
+                break;
+            }
+        }
+        let body = response.as_bytes();
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        stream
+            .write_all(head.as_bytes())
+            .await
+            .expect("plugin write head");
+        stream.write_all(body).await.expect("plugin write body");
+        let _ = stream.shutdown().await;
+        String::from_utf8_lossy(&all).into_owned()
+    });
+    (addr, handle)
+}
+
 /// SUDP 的 provider 侧模拟：工作连接上跑的是 `UdpPacket` 帧而不是裸字节，
 /// 这里把收到的每个报文加 `echo:` 前缀、**按原访客地址**发回去 ——
 /// 等价于一个内网 UDP 服务，只是省掉了真的去 bind 一个 UDP socket。
@@ -893,6 +951,112 @@ async fn sudp_visitor_relays_udp_frames_with_remote_addr() {
         reply.remote_addr.as_ref().and_then(|a| a.to_socket()),
         Some(peer),
         "回包必须带回访客地址，否则访问方无法把数据交回正确的对端"
+    );
+}
+
+/// SUDP visitor 也必须经过 `NewUserConn` HTTP 插件闸。
+///
+/// 回归：SUDP 分支绕开 `spawn_bridge` 直接调 `spawn_sudp_bridge`，于是
+/// 插件拒绝普通用户连接时，SUDP 访客仍然能拿到工作连接并开始中继。
+#[tokio::test]
+async fn sudp_visitor_is_rejected_by_new_user_conn_plugin() {
+    // 插件只订阅 NewUserConn，收到后回 reject（原因只进日志/审计）。
+    let (plugin_addr, plugin_req) = one_shot_http_plugin(
+        r#"{"reject":true,"reject_reason":"sudp visitor blocked by policy","unchange":true}"#,
+    )
+    .await;
+
+    let mut cfg = base_cfg();
+    cfg.http_plugins = vec![nfrp_common::config::HttpPluginConfig {
+        name: "visitor-gate".into(),
+        addr: plugin_addr.to_string(),
+        path: "/handler".into(),
+        ops: vec![nfrp_common::plugin::OP_NEW_USER_CONN.into()],
+        tls_verify: false,
+    }];
+    let (port, registry) = start_server_with_registry(cfg).await;
+
+    let (mut provider, provider_run) = login(port, TOKEN, "provider").await;
+    let resp = register_proxy(
+        &mut provider,
+        NewProxy {
+            proxy_name: "udpsvc".into(),
+            proxy_type: "sudp".into(),
+            sk: "udp-secret".into(),
+            allow_users: vec!["*".into()],
+            ..Default::default()
+        },
+    )
+    .await;
+    assert!(resp.error.is_empty(), "sudp 注册失败：{}", resp.error);
+
+    // provider 的工作连接：记录它是否拿到了 StartWorkConn（被插件拒绝时不该拿到）。
+    let (work_tx, mut work_rx) = tokio::sync::mpsc::channel::<anyhow::Result<()>>(4);
+    let provider_run_for_loop = provider_run.clone();
+    tokio::spawn(async move {
+        while let Ok(Some(msg)) = provider.recv_msg().await {
+            if matches!(msg, FrpMessage::ReqWorkConn) {
+                let run = provider_run_for_loop.clone();
+                let tx = work_tx.clone();
+                tokio::spawn(async move {
+                    let result = serve_sudp_work_conn(port, &run, "udpsvc", WireVersion::V2).await;
+                    let _ = tx.send(result).await;
+                });
+            }
+        }
+    });
+
+    let (mut _visitor_ctrl, visitor_run) = login(port, TOKEN, "guest").await;
+    tokio::spawn(async move { while _visitor_ctrl.recv_msg().await.ok().flatten().is_some() {} });
+
+    let stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let (_tunnel, leftover) = conn::client_visitor_conn(
+        Box::pin(stream),
+        WireVersion::V2,
+        &visitor_run,
+        "provider.udpsvc",
+        "udp-secret",
+    )
+    .await
+    .expect("visitor 校验通过（插件闸在其后）");
+    assert!(leftover.is_empty());
+
+    // 插件必须收到与普通用户连接同形的 NewUserConn 请求。
+    let raw = tokio::time::timeout(Duration::from_secs(5), plugin_req)
+        .await
+        .expect("插件没有收到 NewUserConn 请求（SUDP 绕过了插件闸）")
+        .expect("插件任务失败");
+    let body = raw
+        .split_once("\r\n\r\n")
+        .map(|(_, b)| b)
+        .expect("插件请求缺少空行");
+    let req: serde_json::Value = serde_json::from_str(body).expect("插件请求体是 JSON");
+    assert_eq!(req["op"], "NewUserConn");
+    assert_eq!(req["content"]["user"]["user"], "provider");
+    assert_eq!(req["content"]["user"]["run_id"], provider_run);
+    assert_eq!(req["content"]["proxy_name"], "provider.udpsvc");
+    assert_eq!(req["content"]["proxy_type"], "sudp");
+    assert_eq!(req["content"]["remote_addr"], "0.0.0.0:0");
+
+    // 被拒后工作连接不能收到 StartWorkConn（中继没有启动）。
+    let work_result = tokio::time::timeout(Duration::from_secs(5), work_rx.recv())
+        .await
+        .expect("provider 没有收到工作连接请求")
+        .expect("工作连接任务通道关闭");
+    assert!(
+        work_result.is_err(),
+        "插件拒绝后 SUDP 中继仍启动（工作连接成功拿到了 StartWorkConn）"
+    );
+
+    // 拒绝与普通用户连接同口径：计入 conns_rejected，且不占用活跃连接数。
+    assert!(
+        registry.metrics().conns_rejected.get() >= 1,
+        "NewUserConn 插件拒绝必须计入 conns_rejected"
+    );
+    assert_eq!(
+        registry.metrics().conns_active.get(),
+        0,
+        "被拒的 SUDP 连接不应创建 ConnGuard"
     );
 }
 

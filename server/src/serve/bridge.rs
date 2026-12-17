@@ -1,8 +1,8 @@
 //! 配对后的双向转发与 SUDP 帧中继。
 //!
-//! 职责：`ConnGuard` 的活跃连接 / 流量 RAII 记账、`spawn_bridge` 的
-//! `NewUserConn` 插件闸、`bridge` 的 `StartWorkConn` + 加解密 / 限流中继，
-//! 以及 `spawn_sudp_bridge` / `sudp_bridge` / `relay_sudp_frames`。
+//! 职责：`ConnGuard` 的活跃连接 / 流量 RAII 记账、共用的 `NewUserConn`
+//! 插件闸、`bridge` 的 `StartWorkConn` + 加解密 / 限流中继，以及
+//! `spawn_sudp_bridge` / `sudp_bridge` / `relay_sudp_frames`。
 //!
 //! 锁顺序契约：本模块不获取 `Registry` / `ClientState` 的锁；`registry.plugins()`
 //! 与 `registry.nlink()` 只取短锁快照。指标计数均为原子量，中继阶段无锁。
@@ -86,36 +86,77 @@ impl Drop for ConnGuard<'_> {
     }
 }
 
+/// 一次用户连接的 `NewUserConn` 插件上下文。
+///
+/// 普通用户连接从 [`PendingUser`] 构造；SUDP visitor 不构造 `PendingUser`，
+/// 但必须把同一组身份信息交给插件，否则 `NewUserConn` 策略只能拦住普通连接。
+#[derive(Debug, Clone)]
+pub(super) struct NewUserConnCtx {
+    pub proxy: String,
+    pub proxy_type: String,
+    pub client_user: String,
+    pub client_run_id: String,
+    pub remote_addr: String,
+}
+
+/// 所有用户连接共用的官方 `[[httpPlugins]]` `NewUserConn` 闸。
+///
+/// `spawn_bridge`（tcp / udp / vhost / ssh / stcp / xtcp）与 `spawn_sudp_bridge`
+/// 必须都调用本函数，避免 SUDP 成为唯一绕过插件策略的用户连接路径。
+/// 插件拒绝（或调用失败）时：`conns_rejected` +1、记审计并返回 `Err`；
+/// 调用方结束这条用户连接，工作连接与配额随作用域释放。
+pub(super) async fn gate_new_user_conn(registry: &Registry, ctx: &NewUserConnCtx) -> Result<()> {
+    if registry.plugins().is_empty() {
+        return Ok(());
+    }
+    let plugins = registry.plugins();
+    let info = nfrp_common::plugin::user_info(
+        &Login {
+            user: ctx.client_user.clone(),
+            ..Default::default()
+        },
+        &ctx.client_run_id,
+    );
+    let content = serde_json::json!({
+        "user": info,
+        "proxy_name": ctx.proxy,
+        "proxy_type": ctx.proxy_type,
+        "remote_addr": ctx.remote_addr,
+    });
+    if let Err(e) = plugins
+        .handle_mutable(nfrp_common::plugin::OP_NEW_USER_CONN, content)
+        .await
+    {
+        registry.metrics().conns_rejected.inc();
+        registry.audit().record(
+            crate::audit::AuditEvent::new(crate::audit::kind::LOGIN_DENIED, false)
+                .client(ctx.client_run_id.clone())
+                .user(ctx.client_user.clone())
+                .target(ctx.proxy.clone())
+                .detail(format!("HTTP 插件拒绝用户连接：{e:#}")),
+        );
+        warn!(proxy = %ctx.proxy, "HTTP 插件拒绝用户连接：{e:#}");
+        return Err(e);
+    }
+    Ok(())
+}
+
 pub fn spawn_bridge(user: PendingUser, work: WorkItem, registry: Arc<Registry>) {
     tokio::spawn(async move {
         // 官方 `[[httpPlugins]]`：NewUserConn。
         //
-        // 放在所有用户连接路径的汇合点（tcp / vhost / visitor 最终都会走
-        // `spawn_bridge`），因此不会出现"只给 tcp 调、http 漏掉"这种
-        // 防线铺不满的问题。插件拒绝时直接关闭这条用户连接。
-        if !registry.plugins().is_empty() {
-            let plugins = registry.plugins();
-            let info = nfrp_common::plugin::user_info(
-                &Login {
-                    user: user.client_user.clone(),
-                    ..Default::default()
-                },
-                &user.client_run_id,
-            );
-            let content = serde_json::json!({
-                "user": info,
-                "proxy_name": user.proxy.clone(),
-                "proxy_type": user.proxy_type.clone(),
-                "remote_addr": user.peer.to_string(),
-            });
-            if let Err(e) = plugins
-                .handle_mutable(nfrp_common::plugin::OP_NEW_USER_CONN, content)
-                .await
-            {
-                registry.metrics().conns_rejected.inc();
-                warn!(proxy = %user.proxy, "HTTP 插件拒绝用户连接：{e:#}");
-                return;
-            }
+        // 走 `spawn_bridge` 的用户连接路径（tcp / vhost / ssh / visitor 的
+        // stcp / xtcp）都在这里过闸；SUDP 走 `spawn_sudp_bridge`，那里调用
+        // 同一个 `gate_new_user_conn`。插件拒绝时直接关闭这条用户连接。
+        let ctx = NewUserConnCtx {
+            proxy: user.proxy.clone(),
+            proxy_type: user.proxy_type.clone(),
+            client_user: user.client_user.clone(),
+            client_run_id: user.client_run_id.clone(),
+            remote_addr: user.peer.to_string(),
+        };
+        if gate_new_user_conn(&registry, &ctx).await.is_err() {
+            return;
         }
         if let Err(e) = bridge(user, work, &registry).await {
             debug!("转发结束：{e:#}");
@@ -251,22 +292,21 @@ pub(super) fn spawn_sudp_bridge(
     conn: FrpConn,
     work: WorkItem,
     registry: Arc<Registry>,
-    proxy_name: String,
+    ctx: NewUserConnCtx,
     use_encryption: bool,
     use_compression: bool,
     slot: crate::pool::ConnSlot,
 ) {
     tokio::spawn(async move {
         let _slot = slot;
-        if let Err(e) = sudp_bridge(
-            conn,
-            work,
-            &registry,
-            proxy_name,
-            use_encryption,
-            use_compression,
-        )
-        .await
+        // SUDP visitor 不经过 `spawn_bridge`，这里补上同一个 `NewUserConn`
+        // 插件闸；拒绝语义与普通用户连接一致（计数、审计、关闭并释放配额）。
+        if let Err(e) = gate_new_user_conn(&registry, &ctx).await {
+            debug!(proxy = %ctx.proxy, "SUDP visitor 被 HTTP 插件拒绝：{e:#}");
+            return;
+        }
+        if let Err(e) =
+            sudp_bridge(conn, work, &registry, &ctx, use_encryption, use_compression).await
         {
             debug!("SUDP 转发结束：{e:#}");
         }
@@ -277,7 +317,7 @@ async fn sudp_bridge(
     visitor_conn: FrpConn,
     work: WorkItem,
     registry: &Arc<Registry>,
-    proxy_name: String,
+    ctx: &NewUserConnCtx,
     use_encryption: bool,
     use_compression: bool,
 ) -> Result<()> {
@@ -296,7 +336,7 @@ async fn sudp_bridge(
     provider_conn
         .send_msg(&FrpMessage::StartWorkConn(StartWorkConn {
             // 必须用**线上全名**（带 `{user}.` 前缀），客户端按它查本地代理表
-            proxy_name: proxy_name.clone(),
+            proxy_name: ctx.proxy.clone(),
             ..Default::default()
         }))
         .await
@@ -325,7 +365,7 @@ async fn sudp_bridge(
     // 双向搬运整条 UdpPacket 帧（含 remote_addr），直到任一端断开。
     // 注意这里按值交出连接：relay_sudp_frames 内部要把每条连接独占给一个协程。
     let (up, down) = relay_sudp_frames(visitor_conn, provider_conn).await?;
-    debug!(proxy = %proxy_name, "SUDP 转发结束：上行 {up}B / 下行 {down}B");
+    debug!(proxy = %ctx.proxy, "SUDP 转发结束：上行 {up}B / 下行 {down}B");
     guard.record_bytes(up, down);
     drop(guard);
     Ok(())

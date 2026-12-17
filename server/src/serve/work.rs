@@ -30,7 +30,7 @@ use crate::{
     registry::Registry,
 };
 
-use super::bridge::{spawn_bridge, spawn_sudp_bridge};
+use super::bridge::{spawn_bridge, spawn_sudp_bridge, NewUserConnCtx};
 
 /// 把一条用户连接交给客户端：先过配额，再排队配对。
 ///
@@ -620,11 +620,21 @@ pub(super) async fn handle_visitor(
     if entry.proxy_type == "sudp" {
         info!(proxy = %proxy_name, kind = "sudp", "SUDP visitor 接入成功，开始 UDP 帧中继");
         let (enc, comp) = entry.client.proxy_flags(&proxy_name);
+        // 与普通 visitor（stcp / xtcp）走 `spawn_bridge` 时相同的 `NewUserConn`
+        // 插件内容；`remote_addr` 也沿用 visitor 路径的 `PendingUser.peer` 占位值
+        // `0.0.0.0:0`，保证 SUDP 与 stcp / xtcp 在插件眼里完全一致。
+        let gate = NewUserConnCtx {
+            proxy: proxy_name.clone(),
+            proxy_type: entry.proxy_type.clone(),
+            client_user: entry.client.user.clone(),
+            client_run_id: entry.client.run_id(),
+            remote_addr: SocketAddr::from(([0, 0, 0, 0], 0)).to_string(),
+        };
         spawn_sudp_bridge(
             conn,
             work,
             registry.clone(),
-            proxy_name.clone(),
+            gate,
             enc,
             comp,
             slot.expect("SUDP 连接名额已在前面检查为非空"),
