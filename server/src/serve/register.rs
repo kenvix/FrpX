@@ -32,6 +32,35 @@ use crate::{
 use super::control::proxy_signature;
 use super::work::admit_user;
 
+fn effective_auto_ports(
+    cfg: &ServerConfig,
+    role: &nfrp_common::security::Role,
+) -> Vec<nfrp_common::config::PortRange> {
+    let base = if cfg.allow_ports.is_empty() {
+        role.port_range
+            .map(|r| {
+                vec![nfrp_common::config::PortRange {
+                    start: r.lo,
+                    end: r.hi,
+                }]
+            })
+            .unwrap_or_default()
+    } else {
+        cfg.allow_ports.clone()
+    };
+    match role.port_range {
+        Some(rr) => base
+            .into_iter()
+            .filter_map(|r| {
+                let start = r.start.max(rr.lo);
+                let end = r.end.min(rr.hi);
+                (start <= end).then_some(nfrp_common::config::PortRange { start, end })
+            })
+            .collect(),
+        None => base,
+    }
+}
+
 /// `register_proxy` 的结果。
 #[derive(Debug)]
 pub(crate) struct RegisterOutcome {
@@ -220,16 +249,13 @@ async fn register_tcp(
     let proxy_host = cfg.effective_proxy_bind_addr();
     let requested_port = m.remote_port;
     let role = registry.security().role_for(&client.user)?;
+    let auto_ports = effective_auto_ports(cfg, &role);
     let mut tried: Vec<u16> = Vec::new();
     loop {
         let remote_port = if requested_port == 0 {
             let candidate = registry
-                .pick_free_allowed_port(&cfg.allow_ports, &tried)
+                .pick_free_allowed_port(&auto_ports, &tried)
                 .ok_or_else(|| anyhow!("no available port"))?;
-            if !role.allow_port(candidate) {
-                tried.push(candidate);
-                continue;
-            }
             candidate
         } else {
             requested_port
@@ -306,16 +332,13 @@ async fn register_udp(
     let proxy_host = cfg.effective_proxy_bind_addr();
     let requested_port = m.remote_port;
     let role = registry.security().role_for(&client.user)?;
+    let auto_ports = effective_auto_ports(cfg, &role);
     let mut tried: Vec<u16> = Vec::new();
     loop {
         let remote_port = if requested_port == 0 {
             let candidate = registry
-                .pick_free_allowed_port(&cfg.allow_ports, &tried)
+                .pick_free_allowed_port(&auto_ports, &tried)
                 .ok_or_else(|| anyhow!("no available port"))?;
-            if !role.allow_port(candidate) {
-                tried.push(candidate);
-                continue;
-            }
             candidate
         } else {
             requested_port

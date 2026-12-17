@@ -254,8 +254,10 @@ pub(super) fn spawn_sudp_bridge(
     proxy_name: String,
     use_encryption: bool,
     use_compression: bool,
+    slot: crate::pool::ConnSlot,
 ) {
     tokio::spawn(async move {
+        let _slot = slot;
         if let Err(e) = sudp_bridge(
             conn,
             work,

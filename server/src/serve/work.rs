@@ -620,7 +620,15 @@ pub(super) async fn handle_visitor(
     if entry.proxy_type == "sudp" {
         info!(proxy = %proxy_name, kind = "sudp", "SUDP visitor 接入成功，开始 UDP 帧中继");
         let (enc, comp) = entry.client.proxy_flags(&proxy_name);
-        spawn_sudp_bridge(conn, work, registry.clone(), proxy_name.clone(), enc, comp);
+        spawn_sudp_bridge(
+            conn,
+            work,
+            registry.clone(),
+            proxy_name.clone(),
+            enc,
+            comp,
+            slot.expect("SUDP 连接名额已在前面检查为非空"),
+        );
         return Ok(());
     }
 
