@@ -661,7 +661,69 @@ pub async fn serve_as_provider(
     .await
 }
 
-/// visitor 侧：请服务端牵线并尝试 P2P 直连。
+/// visitor 侧一条**已建立、可复用**的 P2P 隧道会话。
+///
+/// 对应上游 `client/visitor/xtcp.go` 的 `TunnelSession`：`fallbackTimeoutMs`
+/// 只限制"等一条 TunnelSession 可用"的时长；隧道在后台建好之后，后续每个
+/// 本地连接都从同一个会话 `open_stream` 开一条新流，不再重新跑
+/// STUN / NatHole / 打洞。
+///
+/// 官方 NatHole 路径（配了 `natHoleStunServer`）用 QUIC 多流或 KCP+yamux 会话；
+/// 私有 RTNL 路径目前仍是单流，因此缓存成一次性会话（用完即弃，下次连接重新打洞）。
+pub enum P2PSession {
+    /// 官方 NatHole QUIC：一条 QUIC 连接，每个本地连接 `open_bi` 一条双向流。
+    OfficialQuic {
+        endpoint: Endpoint,
+        conn: Connection,
+    },
+    /// 官方 NatHole KCP：KCP 上跑 yamux，每个本地连接开一条 yamux stream。
+    OfficialKcp {
+        mux: nfrp_common::frp::mux::MuxSession,
+    },
+    /// 私有 RTNL 单流通道（尚未多流）：只能被消费一次。
+    Single(tokio::sync::Mutex<Option<P2PStream>>),
+}
+
+impl P2PSession {
+    /// 从该会话开一条新的数据流（每个本地用户连接一条）。
+    pub async fn open_stream(&self) -> Result<BoxStream> {
+        match self {
+            Self::OfficialQuic { endpoint, conn } => {
+                let (send, recv) = conn.open_bi().await.map_err(quic_err("打开双向流"))?;
+                Ok(Box::pin(QuicStream {
+                    send,
+                    recv,
+                    _endpoint: endpoint.clone(),
+                }) as BoxStream)
+            }
+            Self::OfficialKcp { mux } => mux.open_stream().await,
+            Self::Single(slot) => {
+                let mut g = slot.lock().await;
+                g.take()
+                    .map(|s| Box::pin(s) as BoxStream)
+                    .ok_or_else(|| anyhow!("这条单流 P2P 隧道已被使用，需要重新打洞"))
+            }
+        }
+    }
+}
+
+/// visitor 侧：建立可复用的 P2P 隧道会话（供 visitor 的后台任务调用）。
+///
+/// 官方 NatHole 返回可多流复用的 [`P2PSession`]；私有 RTNL 路径仍复用现有的
+/// 单流打洞，包成一次性的 [`P2PSession::Single`]。
+pub async fn try_punch_session_as_visitor(
+    route: &P2PRoute,
+    target: &str,
+    secret_key: &str,
+) -> Result<P2PSession> {
+    if !route.stun_servers.trim().is_empty() {
+        return official_visitor_session(route, target, secret_key).await;
+    }
+    let stream = try_punch_as_visitor(route, "", target, secret_key).await?;
+    Ok(P2PSession::Single(tokio::sync::Mutex::new(Some(stream))))
+}
+
+/// visitor 侧：请服务端牵线并尝试 P2P 直连（单流一次性通道）。
 ///
 /// 返回 `Err` **不代表失败**——调用方应当据此回退到 stcp 中继。
 pub async fn try_punch_as_visitor(
@@ -673,6 +735,16 @@ pub async fn try_punch_as_visitor(
     if !route.stun_servers.trim().is_empty() {
         return official_visitor(route, target, secret_key).await;
     }
+    let _ = run_id;
+    private_visitor_stream(route, target, secret_key).await
+}
+
+/// 私有 RTNL 路径（无 STUN）：走控制连接牵线，然后 QUIC/KCP 直连。
+async fn private_visitor_stream(
+    route: &P2PRoute,
+    target: &str,
+    secret_key: &str,
+) -> Result<P2PStream> {
     let txn = nfrp_common::util::new_run_id();
     let ts = nfrp_common::util::now_unix_secs() as i64;
     let req = NatHoleVisitor {
@@ -692,7 +764,6 @@ pub async fn try_punch_as_visitor(
         mapped_addrs: stun_mapped_addr(route).await,
         ..Default::default()
     };
-    let _ = run_id;
 
     let rx = route.bus.request(req)?;
     let resp = tokio::time::timeout(PUNCH_TIMEOUT, rx)
@@ -903,7 +974,17 @@ async fn official_make_hole(
     }
 }
 
-async fn official_visitor(route: &P2PRoute, target: &str, secret_key: &str) -> Result<P2PStream> {
+/// 官方 NatHole visitor：建立**可复用**的隧道会话。
+///
+/// STUN 探测 → `NatHoleVisitor` 牵线 → `MakeHole` → QUIC 连接 / KCP+yamux
+/// 会话，全部在同一个 future 里完成。visitor 会把它丢到后台任务里跑：
+/// `fallbackTimeoutMs` 只限制"等会话可用"，不限制这里的耗时；建好之后后续
+/// 本地连接直接从该会话开流（不再重新 STUN / 打洞）。
+async fn official_visitor_session(
+    route: &P2PRoute,
+    target: &str,
+    secret_key: &str,
+) -> Result<P2PSession> {
     let (sock, mapped) = official_prepare(&route.stun_servers).await?;
     let txn = nfrp_common::util::new_run_id();
     let ts = nfrp_common::util::now_unix_secs() as i64;
@@ -934,78 +1015,40 @@ async fn official_visitor(route: &P2PRoute, target: &str, secret_key: &str) -> R
     let (sock, raddr) = official_make_hole(sock, &resp, key).await?;
     route.bus.report(&resp.sid, true);
     info!(peer = %raddr, sid = %resp.sid, protocol = %resp.protocol, "官方 NatHole 打洞成功");
-    official_connect(sock, raddr, &resp, key, true).await
-}
 
-async fn official_connect(
-    sock: UdpSocket,
-    raddr: SocketAddr,
-    resp: &NatHoleResp,
-    key: &[u8],
-    visitor: bool,
-) -> Result<P2PStream> {
-    let _ = key;
     if resp.protocol == "kcp" {
         #[cfg(feature = "kcp")]
         {
-            // 官方 NatHole 的 KCP 会话固定用 conv=1，并在上面再跑 yamux。
+            // 官方 NatHole 的 KCP 会话固定用 conv=1，并在上面再跑 yamux；
+            // yamux 会话可反复 `open_stream`，每个本地连接开一条 stream。
             let conv = 1;
-            let keepalive = nfrp_common::frp::mux::MuxKeepalive::from_secs(10);
-            if visitor {
-                let kcp_stream = kcp::KcpStream::spawn(Arc::new(sock), raddr, conv, None);
-                let session =
-                    nfrp_common::frp::mux::MuxSession::new(Box::pin(kcp_stream), keepalive);
-                let stream = session.open_stream().await?;
-                return Ok(P2PStream::Mux {
-                    stream,
-                    _keep: Box::new(session),
-                });
-            }
-            let kcp_stream =
-                kcp_accept(sock, &[raddr], Some(raddr.ip()), "", PUNCH_TIMEOUT, conv).await?;
-            let mut acceptor = nfrp_common::frp::mux::serve(Box::pin(kcp_stream), keepalive);
-            let stream = acceptor
-                .accept()
-                .await
-                .ok_or_else(|| anyhow!("官方 NatHole yamux 会话未产生 stream"))?;
-            return Ok(P2PStream::Mux {
-                stream,
-                _keep: Box::new(acceptor),
-            });
+            let kcp_stream = kcp::KcpStream::spawn(Arc::new(sock), raddr, conv, None);
+            let mux = nfrp_common::frp::mux::MuxSession::new(
+                Box::pin(kcp_stream),
+                nfrp_common::frp::mux::MuxKeepalive::from_secs(10),
+            );
+            return Ok(P2PSession::OfficialKcp { mux });
         }
         #[cfg(not(feature = "kcp"))]
         bail!("本产物未编译 KCP 传输支持（kcp feature）");
     }
+
     let raw = sock.into_std().context("转换 NatHole UDP socket 失败")?;
-    if visitor {
-        let endpoint = Endpoint::new(EndpointConfig::default(), None, raw, Arc::new(TokioRuntime))
-            .context("创建 NatHole QUIC endpoint 失败")?;
-        let conn = quic_connect_any(&endpoint, &[raddr], &resp.sid).await?;
-        let (send, recv) = conn.open_bi().await.map_err(quic_err("打开双向流"))?;
-        Ok(P2PStream::Quic(QuicStream {
-            send,
-            recv,
-            _endpoint: endpoint,
-        }))
-    } else {
-        let endpoint = Endpoint::new(
-            EndpointConfig::default(),
-            Some(server_config()?),
-            raw,
-            Arc::new(TokioRuntime),
-        )
+    let endpoint = Endpoint::new(EndpointConfig::default(), None, raw, Arc::new(TokioRuntime))
         .context("创建 NatHole QUIC endpoint 失败")?;
-        let conn = quic_accept(&endpoint, Some(raddr.ip()), Instant::now() + PUNCH_TIMEOUT).await?;
-        let (send, recv) = conn
-            .accept_bi()
-            .await
-            .map_err(quic_err("等待 QUIC 双向流"))?;
-        Ok(P2PStream::Quic(QuicStream {
-            send,
-            recv,
-            _endpoint: endpoint,
-        }))
-    }
+    let conn = quic_connect_any(&endpoint, &[raddr], &resp.sid).await?;
+    Ok(P2PSession::OfficialQuic { endpoint, conn })
+}
+
+/// 官方 NatHole visitor 的单流入口（旧 API / 测试用）：建会话后开一条流，
+/// 并把会话句柄挂在 `P2PStream::Mux` 的 `_keep` 上保持存活。
+async fn official_visitor(route: &P2PRoute, target: &str, secret_key: &str) -> Result<P2PStream> {
+    let session = official_visitor_session(route, target, secret_key).await?;
+    let stream = session.open_stream().await?;
+    Ok(P2PStream::Mux {
+        stream,
+        _keep: Box::new(session),
+    })
 }
 
 /// provider 侧：由工作连接上的 `NatHoleSid` 触发，成功后直连内网服务。
@@ -2562,6 +2605,34 @@ mod tests {
         assert!(
             format!("{err:#}").contains("健康检查未通过"),
             "错误应说明健康检查失败：{err:#}"
+        );
+    }
+
+    /// Round 8：P2P 路径（`p2p_source_meta` + `handle_p2p_stream` 的编码）在
+    /// IPv6 客户端 + 空 `dst_addr`（回落 127.0.0.1）时也不能因地址族混用失败。
+    /// v1 必须是 `TCP6 ... ::ffff:127.0.0.1`，v2 必须是 `AF_INET6`。
+    #[tokio::test]
+    async fn p2p_proxy_header_supports_ipv6_with_empty_dst() {
+        let (src, dst) = p2p_source_meta("2001:db8::1", 1234, "", 0).await;
+        let src = src.expect("IPv6 来源地址应能解析");
+        let dst = dst.expect("空 dst 应回落 127.0.0.1");
+        assert_eq!(src, "[2001:db8::1]:1234".parse::<SocketAddr>().unwrap());
+        assert_eq!(dst, "127.0.0.1:0".parse::<SocketAddr>().unwrap());
+
+        let v1 = proxy_protocol::encode(&src, &dst, "v1").expect("v1 混用地址族应可编码");
+        assert_eq!(
+            String::from_utf8(v1).unwrap(),
+            "PROXY TCP6 2001:db8::1 ::ffff:127.0.0.1 1234 0\r\n"
+        );
+        let v2 = proxy_protocol::encode(&src, &dst, "v2").expect("v2 混用地址族应可编码");
+        assert_eq!(v2[13], 0x21, "STREAM + AF_INET6");
+        let (header, n) = proxy_protocol::decode_v2(&v2).unwrap();
+        assert_eq!(n, v2.len());
+        assert_eq!(header.src(), Some(src));
+        assert_eq!(
+            header.dst(),
+            Some("[::ffff:127.0.0.1]:0".parse::<SocketAddr>().unwrap()),
+            "v2 解码后 IPv4 一侧是 IPv4-mapped IPv6"
         );
     }
 }

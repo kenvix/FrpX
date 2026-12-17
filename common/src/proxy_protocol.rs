@@ -24,7 +24,7 @@
 //! `BuildProxyProtocolHeader(srcAddr, dstAddr, version)` 里
 //! 「`v1` → versionByte=1，其余 → 2」，与我们这里的语义一致。
 
-use std::net::SocketAddr;
+use std::net::{Ipv6Addr, SocketAddr, SocketAddrV4};
 
 use crate::error::{Error, Result};
 
@@ -114,24 +114,50 @@ pub fn encode(src: &SocketAddr, dst: &SocketAddr, version: &str) -> Result<Vec<u
     }
 }
 
+/// 取一个地址的 IPv4 视图，`::ffff:a.b.c.d`（IPv4-mapped IPv6）也算 IPv4。
+///
+/// 与 go-proxyproto v0.15 的 `HeaderProxyFromAddrs` 对齐：那边用
+/// `net.IP.To4() != nil` 判断，IPv4-mapped IPv6 同样被视为 IPv4。
+fn v4_mapped(addr: &SocketAddr) -> Option<SocketAddrV4> {
+    match addr {
+        SocketAddr::V4(v4) => Some(*v4),
+        SocketAddr::V6(v6) => v6
+            .ip()
+            .to_ipv4_mapped()
+            .map(|ip| SocketAddrV4::new(ip, v6.port())),
+    }
+}
+
+/// 把任意一端转成 16 字节 IPv6（IPv4 映射为 `::ffff:a.b.c.d`）。
+fn to_v6(addr: &SocketAddr) -> Ipv6Addr {
+    match addr {
+        SocketAddr::V4(v4) => v4.ip().to_ipv6_mapped(),
+        SocketAddr::V6(v6) => *v6.ip(),
+    }
+}
+
+/// IPv6 地址的文本形态；IPv4-mapped 地址按 go-proxyproto 写成 `::ffff:a.b.c.d`
+/// 而不是 `::ffff:c000:201`（两者都能解析，但后者与上游输出不一致）。
+fn ipv6_text(ip: Ipv6Addr) -> String {
+    match ip.to_ipv4_mapped() {
+        Some(v4) => format!("::ffff:{v4}"),
+        None => ip.to_string(),
+    }
+}
+
 /// 生成 v1（文本）头。
 ///
-/// 地址族必须左右一致：`TCP4` 行里塞 IPv6 是非法的，混用会让下游直接丢连接。
+/// 两端地址族**可以不同**：与 go-proxyproto v0.15 一样，只有两端都是 IPv4
+/// 才写 `TCP4`；只要有一端是 IPv6 就用 `TCP6`，IPv4 那一端写成
+/// `::ffff:a.b.c.d`。IPv6 客户端配空 `dst_addr` 回落 `127.0.0.1` 时正是这种配对。
 pub fn encode_v1(src: &SocketAddr, dst: &SocketAddr) -> Result<Vec<u8>> {
-    let family = match (src, dst) {
-        (SocketAddr::V4(_), SocketAddr::V4(_)) => "TCP4",
-        (SocketAddr::V6(_), SocketAddr::V6(_)) => "TCP6",
-        _ => {
-            return Err(Error::Protocol(
-                "PROXY v1 的两端地址族必须一致（不能一边 IPv4 一边 IPv6）".into(),
-            ))
-        }
+    let (family, src_ip, dst_ip) = match (v4_mapped(src), v4_mapped(dst)) {
+        (Some(s), Some(d)) => ("TCP4", s.ip().to_string(), d.ip().to_string()),
+        _ => ("TCP6", ipv6_text(to_v6(src)), ipv6_text(to_v6(dst))),
     };
     // IPv6 在 v1 里是不带方括号的裸地址
     let text = format!(
-        "PROXY {family} {} {} {} {}\r\n",
-        src.ip(),
-        dst.ip(),
+        "PROXY {family} {src_ip} {dst_ip} {} {}\r\n",
         src.port(),
         dst.port()
     );
@@ -145,24 +171,23 @@ pub fn encode_v1(src: &SocketAddr, dst: &SocketAddr) -> Result<Vec<u8>> {
 }
 
 /// 生成 v2（二进制）头。
+///
+/// 混用地址族时按 go-proxyproto 选 `AF_INET6`，IPv4 一侧写成 IPv4-mapped
+/// IPv6；两端都是 IPv4（含 IPv4-mapped IPv6）时才用 `AF_INET`。
 pub fn encode_v2(src: &SocketAddr, dst: &SocketAddr, transport: Transport) -> Result<Vec<u8>> {
-    let (family, src_bytes, dst_bytes) = match (src, dst) {
-        (SocketAddr::V4(s), SocketAddr::V4(d)) => (
-            V2_FAM_INET,
-            s.ip().octets().to_vec(),
-            d.ip().octets().to_vec(),
-        ),
-        (SocketAddr::V6(s), SocketAddr::V6(d)) => (
-            V2_FAM_INET6,
-            s.ip().octets().to_vec(),
-            d.ip().octets().to_vec(),
-        ),
-        _ => {
-            return Err(Error::Protocol(
-                "PROXY v2 的两端地址族必须一致（不能一边 IPv4 一边 IPv6）".into(),
-            ))
-        }
-    };
+    let (family, src_bytes, dst_bytes): (u8, Vec<u8>, Vec<u8>) =
+        match (v4_mapped(src), v4_mapped(dst)) {
+            (Some(s), Some(d)) => (
+                V2_FAM_INET,
+                s.ip().octets().to_vec(),
+                d.ip().octets().to_vec(),
+            ),
+            _ => (
+                V2_FAM_INET6,
+                to_v6(src).octets().to_vec(),
+                to_v6(dst).octets().to_vec(),
+            ),
+        };
     let addr_len = (src_bytes.len() + dst_bytes.len() + 4) as u16;
 
     let mut out = Vec::with_capacity(16 + addr_len as usize);
@@ -424,14 +449,64 @@ mod tests {
         assert!(!text.contains('['), "v1 规范里 IPv6 是裸地址：{text}");
     }
 
-    /// 两边地址族不一致要**报错**，不能凑合 —— 凑合出来的头下游会直接丢连接，
-    /// 而且报错点离现场很远。
+    /// IPv6 客户端 + 空 `dst_addr` 回落 `127.0.0.1`：混用地址族不能再报错，
+    /// 必须像 go-proxyproto v0.15 一样写 `TCP6`，IPv4 一侧写 `::ffff:a.b.c.d`。
     #[test]
-    fn 地址族混用被拒绝() {
-        let s: SocketAddr = "192.0.2.1:1".parse().unwrap();
-        let d: SocketAddr = "[2001:db8::1]:2".parse().unwrap();
-        assert!(encode_v1(&s, &d).is_err());
-        assert!(encode_v2(&s, &d, Transport::Stream).is_err());
+    fn v1_混用地址族按_tcp6_编码() {
+        let s: SocketAddr = "[2001:db8::1]:1234".parse().unwrap();
+        let d: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let text = String::from_utf8(encode_v1(&s, &d).unwrap()).unwrap();
+        assert_eq!(text, "PROXY TCP6 2001:db8::1 ::ffff:127.0.0.1 1234 0\r\n");
+
+        let (h, n) = decode_v1(text.as_bytes()).unwrap().unwrap();
+        assert_eq!(n, text.len());
+        assert_eq!(h.src(), Some(s));
+        assert_eq!(
+            h.dst(),
+            Some("[::ffff:127.0.0.1]:0".parse().unwrap()),
+            "v1 的 IPv4-mapped 目的地址必须能解回"
+        );
+
+        // 反方向：IPv4 源 + IPv6 目的，同样 TCP6、IPv4 一侧映射。
+        let s4: SocketAddr = "192.0.2.1:1".parse().unwrap();
+        let d6: SocketAddr = "[2001:db8::1]:2".parse().unwrap();
+        let text = String::from_utf8(encode_v1(&s4, &d6).unwrap()).unwrap();
+        assert_eq!(text, "PROXY TCP6 ::ffff:192.0.2.1 2001:db8::1 1 2\r\n");
+    }
+
+    /// v2 混用地址族：`AF_INET6` + 36 字节地址块，IPv4 一侧是 IPv4-mapped。
+    #[test]
+    fn v2_混用地址族按_af_inet6_编码() {
+        let s: SocketAddr = "[2001:db8::1]:1234".parse().unwrap();
+        let d: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let raw = encode_v2(&s, &d, Transport::Stream).unwrap();
+        assert_eq!(raw.len(), 16 + 36, "AF_INET6 地址块固定 36 字节");
+        assert_eq!(raw[13], 0x21, "STREAM + AF_INET6");
+        let (h, n) = decode_v2(&raw).unwrap();
+        assert_eq!(n, raw.len());
+        assert_eq!(h.src(), Some(s));
+        assert_eq!(h.dst(), Some("[::ffff:127.0.0.1]:0".parse().unwrap()));
+
+        // 地址块里 IPv4 一侧确实是 ::ffff:127.0.0.1 的 16 字节
+        let mut want_mapped = [0u8; 16];
+        want_mapped[10] = 0xff;
+        want_mapped[11] = 0xff;
+        want_mapped[12] = 127;
+        want_mapped[15] = 1;
+        assert_eq!(&raw[16 + 16..16 + 32], &want_mapped);
+    }
+
+    /// IPv4-mapped IPv6（双栈监听上 IPv4 客户端的 `peer.ip()`）与纯 IPv4
+    /// 目的地址都视为 IPv4：与 go-proxyproto `IP.To4() != nil` 的选择一致。
+    #[test]
+    fn ipv4_mapped_地址与_ipv4_同族时选_tcp4() {
+        let s: SocketAddr = "[::ffff:192.0.2.10]:45678".parse().unwrap();
+        let d: SocketAddr = "203.0.113.5:443".parse().unwrap();
+        let text = String::from_utf8(encode_v1(&s, &d).unwrap()).unwrap();
+        assert_eq!(text, "PROXY TCP4 192.0.2.10 203.0.113.5 45678 443\r\n");
+        let raw = encode_v2(&s, &d, Transport::Stream).unwrap();
+        assert_eq!(raw[13], 0x11, "STREAM + AF_INET");
+        assert_eq!(raw.len(), 28);
     }
 
     #[test]

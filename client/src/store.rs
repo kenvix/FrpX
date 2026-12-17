@@ -28,6 +28,7 @@
 //! README 里写明了。
 
 use std::collections::BTreeMap;
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -39,6 +40,78 @@ use tracing::{debug, info, warn};
 /// 落盘文件的当前版本号。
 const STORE_VERSION: u32 = 1;
 
+/// 动态代理的**来源**：决定恢复时用哪套校验规则。
+///
+/// 同一个 store 文件里混着两种来源，信任级别不同：
+/// * [`StoreOrigin::Remote`] —— 服务端 `ServerCmd{add_proxy}` 下发的，内容不可信，
+///   必须过 `validate_remote_proxy(_, true)`（禁插件 / 本机资源字段 / 非回环 local_addr）；
+/// * [`StoreOrigin::Local`] —— 本机 Web API 添加的，本就通过了
+///   `validate_remote_proxy(_, false)`（本机用户有权指定插件与任意内网地址）。
+///
+/// 早先恢复时所有条目都按 Remote 校验，于是"本机 API 加得进去、重启后却消失"。
+/// 老 store 文件没有这个字段，缺省按 Remote 处理（最保守）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StoreOrigin {
+    /// 服务端命令下发（不可信）。
+    #[default]
+    Remote,
+    /// 本机管理界面 / Web API 添加。
+    Local,
+}
+
+impl StoreOrigin {
+    fn is_remote(&self) -> bool {
+        matches!(self, Self::Remote)
+    }
+}
+
+/// store 里的一条动态代理：代理配置 + 来源标记。
+///
+/// 序列化时用 `flatten` 把 `origin` 平铺在代理字段旁边，对老文件保持兼容
+/// （老条目没有 `origin` → 缺省 Remote）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoredProxy {
+    #[serde(flatten)]
+    pub proxy: ProxyConfig,
+    /// 来源标记。Remote 时省略，保持老文件形态不变。
+    #[serde(default, skip_serializing_if = "StoreOrigin::is_remote")]
+    pub origin: StoreOrigin,
+}
+
+impl StoredProxy {
+    /// 服务端下发来源（严格校验）。
+    pub fn remote(proxy: ProxyConfig) -> Self {
+        Self {
+            proxy,
+            origin: StoreOrigin::Remote,
+        }
+    }
+
+    /// 本机 Web API 添加来源（本机校验）。
+    pub fn local(proxy: ProxyConfig) -> Self {
+        Self {
+            proxy,
+            origin: StoreOrigin::Local,
+        }
+    }
+}
+
+impl From<ProxyConfig> for StoredProxy {
+    /// 裸 `ProxyConfig` 没有来源信息 → 按最保守的 Remote 处理。
+    fn from(proxy: ProxyConfig) -> Self {
+        Self::remote(proxy)
+    }
+}
+
+impl Deref for StoredProxy {
+    type Target = ProxyConfig;
+
+    fn deref(&self) -> &Self::Target {
+        &self.proxy
+    }
+}
+
 /// 落盘文件的结构。
 #[derive(Debug, Serialize, Deserialize)]
 struct StoreFile {
@@ -46,7 +119,7 @@ struct StoreFile {
     #[serde(default = "default_version")]
     version: u32,
     #[serde(default)]
-    proxies: Vec<ProxyConfig>,
+    proxies: Vec<StoredProxy>,
 }
 
 fn default_version() -> u32 {
@@ -59,7 +132,7 @@ pub struct Store {
     path: Option<PathBuf>,
     /// 用 `BTreeMap` 而不是 `Vec`：文件里的顺序稳定，diff 好看，
     /// 测试也不用担心"顺序对不对"这种噪声。
-    dynamic: Mutex<BTreeMap<String, ProxyConfig>>,
+    dynamic: Mutex<BTreeMap<String, StoredProxy>>,
 }
 
 impl Store {
@@ -92,39 +165,37 @@ impl Store {
                                 "store 文件的版本比本程序新，已忽略其内容（不会覆盖它）"
                             );
                         } else {
-                            for p in f.proxies {
+                            for entry in f.proxies {
+                                let StoredProxy { proxy: p, origin } = entry;
                                 if p.name.is_empty() {
                                     continue;
                                 }
-                                // store 里的内容**同样不可信**，
-                                //    必须与 `ServerCmd` 路径跑同一道闸门。
-                                //
-                                // 为什么 store 也算远程来源：这个文件的用途就是
-                                // "把服务端面板增删过的代理持久化下来"（见模块头注释），
-                                // 所以里面完全可能出现服务端下发的字段。早先这里
-                                // 只查 `name` 非空，于是：
-                                //
-                                //   有人在 store 里写入
-                                //     {"plugin":"static_file","plugin_local_path":"/etc"}
-                                //   重启后**直接生效** ⇒ 任意文件读取，
-                                //   而且绕过了为拦截它专门写的那道 `validate_remote_proxy`
+                                // store 里的内容**同样不可信**，但校验口径取决于来源：
+                                //   * Remote（ServerCmd 下发，或老文件没有标记）→ 与
+                                //     `ServerCmd` 路径同一道闸门 `validate_remote_proxy(true)`；
+                                //   * Local（本机 Web API 添加）→ `validate_remote_proxy(false)`：
+                                //     本机用户本就有权用插件字段 / 非回环 local_addr，
+                                //     不能拿"远程不可信"的标准把它们在重启时丢掉。
                                 //
                                 // 处理策略：**跳过该条目并 WARN**，而不是整份拒绝。
                                 // 理由：store 里可能同时躺着别的合法代理，
                                 // 一条脏数据不该让整个客户端起不来（用户此刻可能
                                 // 正在外面用手机远程重启它，见上面 `from_config` 的注释）。
                                 // 关键是**绝不能让它静默生效**。
-                                if let Err(e) = nfrp_common::config::validate_remote_proxy(&p, true)
+                                let is_remote = origin.is_remote();
+                                if let Err(e) =
+                                    nfrp_common::config::validate_remote_proxy(&p, is_remote)
                                 {
                                     warn!(
                                         path = %path.display(),
                                         proxy = %p.name,
+                                        origin = ?origin,
                                         error = %e,
                                         "store 中的代理未通过安全校验，已跳过（不会进入运行态）"
                                     );
                                     continue;
                                 }
-                                dynamic.insert(p.name.clone(), p);
+                                dynamic.insert(p.name.clone(), StoredProxy { proxy: p, origin });
                             }
                         }
                     }
@@ -166,7 +237,9 @@ impl Store {
     }
 
     /// 文件里记着的动态代理（启动时并入代理表）。
-    pub fn dynamic(&self) -> Vec<ProxyConfig> {
+    ///
+    /// 返回带来源标记的 [`StoredProxy`]，`merge_initial` 据此选校验口径。
+    pub fn dynamic(&self) -> Vec<StoredProxy> {
         self.lock().values().cloned().collect()
     }
 
@@ -174,12 +247,31 @@ impl Store {
         self.lock().keys().cloned().collect()
     }
 
-    /// 记下（或更新）一条动态代理并落盘。
+    /// 记下（或更新）一条**服务端下发**的动态代理并落盘。
+    ///
+    /// 服务端 `ServerCmd` 路径调这个（不改 commands.rs 的调用点）→ 恢复时按
+    /// `validate_remote_proxy(true)` 校验。
     pub fn put(&self, p: &ProxyConfig) -> Result<()> {
+        self.put_with_origin(p, StoreOrigin::Remote)
+    }
+
+    /// 记下（或更新）一条**本机 Web API** 添加的动态代理并落盘。
+    ///
+    /// 本机添加时已按 `validate_remote_proxy(false)` 放行（允许插件 / 非回环
+    /// local_addr），恢复时必须沿用同一口径，否则重启即丢。
+    pub fn put_local(&self, p: &ProxyConfig) -> Result<()> {
+        self.put_with_origin(p, StoreOrigin::Local)
+    }
+
+    fn put_with_origin(&self, p: &ProxyConfig, origin: StoreOrigin) -> Result<()> {
         if self.path.is_none() {
             return Ok(());
         }
-        self.lock().insert(p.name.clone(), p.clone());
+        let entry = match origin {
+            StoreOrigin::Local => StoredProxy::local(p.clone()),
+            StoreOrigin::Remote => StoredProxy::remote(p.clone()),
+        };
+        self.lock().insert(p.name.clone(), entry);
         self.flush()
     }
 
@@ -310,7 +402,7 @@ impl Store {
 
     /// 锁被 poison 时照用不误：那说明"曾有人持锁 panic 了"，
     /// 不代表这份数据坏了 —— 跟着 panic 只会让动态代理全部失效。
-    fn lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, ProxyConfig>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, StoredProxy>> {
         self.dynamic.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
@@ -331,15 +423,24 @@ impl std::fmt::Debug for Store {
 /// 而且从配置文件里删掉一条隧道时，用户期待的是它真的消失
 /// （如果让 store 优先，它会被 store 里的旧副本复活，且无处可查）。
 ///
-/// 这里对 `stored` 再做一遍 `validate_remote_proxy`。
+/// 这里按每条记录的**来源**再做一遍 `validate_remote_proxy`：
+/// Remote 用严格口径（`is_remote = true`），Local 用本机口径（`false`）。
 /// `Store::from_config` 才是主入口（已经拦了），但本函数是 public 的、
 /// 也是"配置 + 动态"合流的唯一汇聚点 —— 在这儿再挡一次，
 /// 保证**任何**未来新增的调用点都不会把未校验的条目送进运行态。
-pub fn merge_initial(config: &[ProxyConfig], stored: Vec<ProxyConfig>) -> Vec<ProxyConfig> {
+///
+/// 参数是泛型的：`Store::dynamic()` 给 `Vec<StoredProxy>`（带来源）；
+/// 其它调用方直接传 `Vec<ProxyConfig>` 时按最保守的 Remote 处理
+/// （`impl From<ProxyConfig> for StoredProxy`）。
+pub fn merge_initial<S>(config: &[ProxyConfig], stored: Vec<S>) -> Vec<ProxyConfig>
+where
+    S: Into<StoredProxy>,
+{
     let mut out: Vec<ProxyConfig> = config.to_vec();
     let mut seen: std::collections::HashSet<String> =
         config.iter().map(|p| p.name.clone()).collect();
-    for p in stored {
+    for entry in stored {
+        let StoredProxy { proxy: p, origin } = entry.into();
         if seen.contains(&p.name) {
             warn!(
                 proxy = %p.name,
@@ -347,13 +448,14 @@ pub fn merge_initial(config: &[ProxyConfig], stored: Vec<ProxyConfig>) -> Vec<Pr
             );
             continue;
         }
-        // 与 `ServerCmd` / 配置文件同口径的安全校验（store 内容不可信）
+        // 与 `ServerCmd` / 本机 Web API 各自同口径的安全校验（按来源区分）
         if p.name.is_empty() {
             continue;
         }
-        if let Err(e) = nfrp_common::config::validate_remote_proxy(&p, true) {
+        if let Err(e) = nfrp_common::config::validate_remote_proxy(&p, origin.is_remote()) {
             warn!(
                 proxy = %p.name,
+                origin = ?origin,
                 error = %e,
                 "store 中的代理未通过安全校验，已跳过"
             );
@@ -600,5 +702,146 @@ mod tests {
         let merged = merge_initial(&[proxy("good")], vec![bad]);
         let names: Vec<String> = merged.iter().map(|p| p.name.clone()).collect();
         assert_eq!(names, vec!["good"], "危险条目不能通过 merge_initial 混进来");
+    }
+
+    // ------------------------------------------------------------------
+    // Round 8：store 要区分“本机 Web API 添加”与“服务端 ServerCmd 下发”
+    // ------------------------------------------------------------------
+
+    /// 本机 Web API 添加的插件代理 / 非回环 local_addr 代理，重启后必须能恢复；
+    /// 旧实现恢复时一律按 `is_remote = true` 校验，把两类合法条目全丢掉了。
+    #[test]
+    fn 本机添加的插件与内网地址代理重启后仍能恢复() {
+        let dir = std::env::temp_dir().join(format!("nfrp-store-r8-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("store.json");
+        let c = cfg_with_path(&path);
+
+        let mut plugin_proxy = proxy("local-sf");
+        plugin_proxy.plugin = "static_file".into();
+        plugin_proxy.plugin_local_path = "C:/data/site".into();
+        plugin_proxy.plugin_local_addr = "192.168.1.2:80".into();
+        let mut lan_proxy = proxy("local-lan");
+        lan_proxy.local_addr = "192.168.1.50:80".into();
+
+        {
+            let s = Store::from_config(&c).unwrap();
+            // web.rs::add_live 落盘走 put_local
+            s.put_local(&plugin_proxy).unwrap();
+            s.put_local(&lan_proxy).unwrap();
+        }
+
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            raw.contains("\"origin\": \"local\""),
+            "本机来源标记必须持久化到 store 文件：{raw}"
+        );
+
+        // 模拟重启
+        let s2 = Store::from_config(&c).unwrap();
+        assert_eq!(
+            s2.dynamic_names(),
+            vec!["local-lan", "local-sf"],
+            "本机添加的插件 / 非回环 local_addr 代理不能在恢复时被丢掉"
+        );
+        let merged = merge_initial(&[], s2.dynamic());
+        let names: Vec<String> = merged.iter().map(|p| p.name.clone()).collect();
+        assert_eq!(names, vec!["local-lan", "local-sf"]);
+        let restored = merged
+            .iter()
+            .find(|p| p.name == "local-sf")
+            .expect("插件代理必须被恢复");
+        assert_eq!(restored.plugin, "static_file");
+        assert_eq!(restored.plugin_local_path, "C:/data/site");
+        assert_eq!(
+            merged
+                .iter()
+                .find(|p| p.name == "local-lan")
+                .unwrap()
+                .local_addr,
+            "192.168.1.50:80"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 服务端 `ServerCmd` 下发的条目（`Store::put`）仍按严格口径校验：
+    /// 带插件字段 / 非回环 local_addr 的远程条目不能借 store 恢复溜进运行态。
+    #[test]
+    fn 远程来源的条目仍按严格口径校验() {
+        let dir = std::env::temp_dir().join(format!("nfrp-store-r8r-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("store.json");
+        let c = cfg_with_path(&path);
+
+        let mut plugin_proxy = proxy("remote-sf");
+        plugin_proxy.plugin = "static_file".into();
+        plugin_proxy.plugin_local_path = "/etc".into();
+        let mut lan_proxy = proxy("remote-lan");
+        lan_proxy.local_addr = "192.168.1.50:80".into();
+
+        {
+            let s = Store::from_config(&c).unwrap();
+            // commands.rs::add_proxy_cmd 落盘走 put（默认 Remote）
+            s.put(&plugin_proxy).unwrap();
+            s.put(&lan_proxy).unwrap();
+        }
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            !raw.contains("\"origin\": \"local\""),
+            "远程条目不应被标成本机来源：{raw}"
+        );
+
+        let s2 = Store::from_config(&c).unwrap();
+        assert!(
+            s2.dynamic_names().is_empty(),
+            "远程下发的插件/非回环条目必须仍被严格校验拒掉，实际：{:?}",
+            s2.dynamic_names()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `merge_initial` 也必须按来源区分：显式 Local 的条目放行，裸 `ProxyConfig`
+    /// （无来源 → Remote）继续拒绝。
+    #[test]
+    fn merge_initial_按来源选择校验口径() {
+        let mut plugin_proxy = proxy("sf");
+        plugin_proxy.plugin = "static_file".into();
+        plugin_proxy.plugin_local_path = "/srv/www".to_string();
+
+        // Local 来源：放行
+        let merged = merge_initial(&[], vec![StoredProxy::local(plugin_proxy.clone())]);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].plugin, "static_file");
+
+        // 裸 ProxyConfig → 默认 Remote：拒绝
+        let merged = merge_initial(&[], vec![plugin_proxy]);
+        assert!(merged.is_empty(), "未标来源的条目必须按 Remote 严格校验");
+    }
+
+    /// 老格式（没有 origin 字段）的 store 仍能读：把文件里那条合法代理按 Remote
+    /// 恢复，并确认回写时也不会莫名其妙给它加上 local 标记。
+    #[test]
+    fn 老格式条目缺省按_remote_恢复() {
+        let dir = std::env::temp_dir().join(format!("nfrp-store-r8old-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("store.json");
+        std::fs::write(
+            &path,
+            r#"{"version":1,"proxies":[{"name":"old","type":"tcp","local_addr":"127.0.0.1:8080","remote_port":7002}]}"#,
+        )
+        .unwrap();
+        let c = cfg_with_path(&path);
+        let s = Store::from_config(&c).unwrap();
+        assert_eq!(s.dynamic_names(), vec!["old"]);
+        assert_eq!(s.dynamic()[0].origin, StoreOrigin::Remote);
+        // 再写一次仍能读回
+        s.put(&proxy("new")).unwrap();
+        let s2 = Store::from_config(&c).unwrap();
+        assert_eq!(s2.dynamic_names(), vec!["new", "old"]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

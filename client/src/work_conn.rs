@@ -8,6 +8,7 @@
 //! 不变量：服务端下发的 `proxy_name` 必须经 `resolve_uploaded_proxy` 剥前缀；
 //! 加密 / 压缩开启时 `leftover` 必须先拼回 work 流再包 `ProxyStream`。
 
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -244,6 +245,31 @@ async fn peek_nat_hole_sid(
     }
 }
 
+/// 构造要写给内网服务的 PROXY 协议头，并返回解析后的 `(src, dst, header)`。
+///
+/// `dst_addr` 为空时照抄官方回落 `127.0.0.1`。与 IPv6（或双栈 `::ffff:`）来源
+/// 混用时不能报错：`proxy_protocol::encode` 会按 go-proxyproto v0.15 的规则
+/// 选 `TCP6`/`AF_INET6`，并把 IPv4 那一侧写成 `::ffff:a.b.c.d`。
+async fn build_proxy_header(
+    start: &nfrp_common::frp::msg::StartWorkConn,
+    ver: &str,
+) -> Result<(SocketAddr, SocketAddr, Vec<u8>)> {
+    let dst_ip = if start.dst_addr.trim().is_empty() {
+        "127.0.0.1".to_string()
+    } else {
+        start.dst_addr.clone()
+    };
+    let src = util::resolve_addr(&format!("{}:{}", start.src_addr, start.src_port))
+        .await
+        .with_context(|| format!("解析 PROXY 头源地址 {} 失败", start.src_addr))?;
+    let dst = util::resolve_addr(&format!("{}:{}", dst_ip, start.dst_port))
+        .await
+        .with_context(|| format!("解析 PROXY 头目的地址 {dst_ip} 失败"))?;
+    let head = proxy_protocol::encode(&src, &dst, ver)
+        .with_context(|| format!("生成 PROXY {ver} 头失败"))?;
+    Ok((src, dst, head))
+}
+
 /// 建立一条工作连接：取流 -> NewWorkConn -> 等 StartWorkConn -> 连内网服务 -> 双向转发。
 async fn work_conn_flow(
     link: Arc<ServerLink>,
@@ -438,19 +464,7 @@ async fn work_conn_flow(
                 "服务端没下发来源地址（官方 frps 才有），PROXY 头跳过"
             );
         } else {
-            let dst_ip = if start.dst_addr.trim().is_empty() {
-                "127.0.0.1".to_string()
-            } else {
-                start.dst_addr.clone()
-            };
-            let src = util::resolve_addr(&format!("{}:{}", start.src_addr, start.src_port))
-                .await
-                .with_context(|| format!("解析 PROXY 头源地址 {} 失败", start.src_addr))?;
-            let dst = util::resolve_addr(&format!("{}:{}", dst_ip, start.dst_port))
-                .await
-                .with_context(|| format!("解析 PROXY 头目的地址 {dst_ip} 失败"))?;
-            let head = proxy_protocol::encode(&src, &dst, ver)
-                .with_context(|| format!("生成 PROXY {ver} 头失败"))?;
+            let (src, dst, head) = build_proxy_header(&start, ver).await?;
             local_stream
                 .write_all(&head)
                 .await
@@ -871,5 +885,65 @@ mod tests {
         let mut got = [0u8; 5];
         plain.read_exact(&mut got).await.unwrap();
         assert_eq!(&got, b"plain");
+    }
+
+    /// Round 8：IPv6 客户端 + 空的 `dst_addr`（回落 127.0.0.1）配
+    /// `proxyProtocolVersion` 时，不能因地址族混用报错把工作连接断掉。
+    /// v1 必须是 `TCP6 ... ::ffff:127.0.0.1`，v2 必须是 `AF_INET6` + 映射地址。
+    #[tokio::test]
+    async fn proxy_header_supports_ipv6_src_with_empty_dst() {
+        let start = nfrp_common::frp::msg::StartWorkConn {
+            proxy_name: "alice.tcp".into(),
+            src_addr: "2001:db8::1".into(),
+            src_port: 1234,
+            dst_addr: String::new(),
+            dst_port: 443,
+            ..Default::default()
+        };
+
+        let (src, dst, v1) = build_proxy_header(&start, "v1")
+            .await
+            .expect("IPv6 来源 + 空 dst 必须能编出 v1 头");
+        assert_eq!(src, "[2001:db8::1]:1234".parse::<SocketAddr>().unwrap());
+        assert_eq!(
+            dst,
+            "127.0.0.1:443".parse::<SocketAddr>().unwrap(),
+            "dst_addr 为空时仍按官方回落 127.0.0.1（编码时才映射成 ::ffff:）"
+        );
+        assert_eq!(
+            String::from_utf8(v1).unwrap(),
+            "PROXY TCP6 2001:db8::1 ::ffff:127.0.0.1 1234 443\r\n"
+        );
+
+        let (_, _, v2) = build_proxy_header(&start, "v2")
+            .await
+            .expect("IPv6 来源 + 空 dst 必须能编出 v2 头");
+        assert_eq!(v2[13], 0x21, "STREAM + AF_INET6");
+        let (header, n) = proxy_protocol::decode_v2(&v2).expect("v2 头应可解码");
+        assert_eq!(n, v2.len());
+        assert_eq!(
+            header.src(),
+            Some("[2001:db8::1]:1234".parse::<SocketAddr>().unwrap())
+        );
+        assert_eq!(
+            header.dst(),
+            Some("[::ffff:127.0.0.1]:443".parse::<SocketAddr>().unwrap())
+        );
+
+        // 双栈监听上的 IPv4 客户端（`::ffff:`）与 IPv4 dst 同族：go-proxyproto
+        // 视其为 IPv4，编成 TCP4 / AF_INET。
+        let mapped = nfrp_common::frp::msg::StartWorkConn {
+            proxy_name: "alice.tcp".into(),
+            src_addr: "::ffff:192.0.2.10".into(),
+            src_port: 45678,
+            dst_addr: String::new(),
+            dst_port: 443,
+            ..Default::default()
+        };
+        let (_, _, v1m) = build_proxy_header(&mapped, "v1").await.unwrap();
+        assert_eq!(
+            String::from_utf8(v1m).unwrap(),
+            "PROXY TCP4 192.0.2.10 127.0.0.1 45678 443\r\n"
+        );
     }
 }

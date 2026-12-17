@@ -20,6 +20,9 @@
 //! 失败自动回退到与 stcp 相同的中继路径。
 
 use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -30,6 +33,7 @@ use nfrp_common::{
         conn,
         conn::FrpConn,
         msg::{FrpMessage, Ping, UdpPacket},
+        stream::BoxStream,
     },
     util,
 };
@@ -123,6 +127,300 @@ async fn lookup_local_visitor(user: &str, name: &str) -> Result<LocalVisitor> {
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+}
+
+// ---------------------------------------------------------------------------
+// 后台 P2P 隧道：与上游 `XTCPVisitor` 的 TunnelSession 对齐
+// ---------------------------------------------------------------------------
+//
+// 上游 `handleConn` 只把 `fallbackTimeoutMs` 套在 `openTunnel`（等一条可用
+// 隧道）上；真正的 `makeNatHole` 由 `processTunnelStartEvents` 在独立 goroutine
+// 里跑，建好的 TunnelSession 留着给后续连接 `OpenConn` 复用。
+//
+// 原先这里把整段 `try_punch_as_visitor`（STUN + NatHole + MakeHole + QUIC 握手）
+// 塞进 `timeout(fallbackTimeoutMs, …)`：默认 1s 一到就把打洞 future 取消，
+// 什么也没留下，下一条连接再从 STUN 重来 ⇒ 带 `fallbackTo` 时 P2P 永远不成功。
+//
+// 现在由 [`TunnelManager`] 在独立任务里建隧道；等待者只等 `fallbackTimeoutMs`。
+// 超时后打洞继续跑，建好的会话存进 `Ready`，下一条连接直接 `open_stream` 复用。
+
+/// 一条可在其上反复开流的 P2P 隧道会话（`P2PSession` 的 trait object 版本）。
+trait TunnelSession: Send + Sync {
+    fn open_stream(&self) -> Pin<Box<dyn Future<Output = Result<BoxStream>> + Send + '_>>;
+}
+
+impl TunnelSession for p2p::P2PSession {
+    fn open_stream(&self) -> Pin<Box<dyn Future<Output = Result<BoxStream>> + Send + '_>> {
+        Box::pin(p2p::P2PSession::open_stream(self))
+    }
+}
+
+type PunchFuture = Pin<Box<dyn Future<Output = Result<Arc<dyn TunnelSession>>> + Send>>;
+type PunchFn = Arc<dyn Fn() -> PunchFuture + Send + Sync>;
+
+/// 管理键：`(user, visitor name, target, secret_key, run_id)`。
+///
+/// `run_id` 随控制会话变化：重连后 `P2PRoute` / `PunchBus` 是新的，不能拿旧
+/// 会话的隧道与打洞上下文继续用。键里带 `run_id` 让新会话自然使用新 manager。
+type TunnelKey = (String, String, String, String, String);
+
+enum TunnelState {
+    Idle,
+    Connecting {
+        generation: u64,
+    },
+    Ready {
+        generation: u64,
+        session: Arc<dyn TunnelSession>,
+    },
+    Failed {
+        error: String,
+    },
+}
+
+enum AcquireNext {
+    Ready(Arc<dyn TunnelSession>),
+    Wait,
+    Start(u64),
+    Fail(String),
+    TimedOut,
+}
+
+/// 单个 `(visitor, target, 会话)` 的后台 P2P 隧道状态机。
+///
+/// 同一时刻最多一个打洞任务；成功后进入 `Ready` 并可被任意多个连接反复
+/// `open_stream`（官方 QUIC 多流 / KCP+yamux）；若开流失败则视为会话死亡、
+/// 回到 `Idle` 并在剩余时限内重建。
+struct TunnelManager {
+    punch: PunchFn,
+    state: Mutex<TunnelState>,
+    /// 每次状态变化 `send_replace(generation)`，唤醒等待中的连接。
+    changed: watch::Sender<u64>,
+    next_generation: AtomicU64,
+}
+
+impl TunnelManager {
+    fn new(punch: PunchFn) -> Self {
+        let (changed, _rx) = watch::channel(0u64);
+        Self {
+            punch,
+            state: Mutex::new(TunnelState::Idle),
+            changed,
+            next_generation: AtomicU64::new(0),
+        }
+    }
+
+    fn timeout_error(timeout: Option<Duration>) -> anyhow::Error {
+        match timeout {
+            Some(limit) => anyhow::anyhow!(
+                "P2P 打洞超过 {} ms 仍未成功（fallbackTimeoutMs）",
+                limit.as_millis()
+            ),
+            None => anyhow::anyhow!("P2P 隧道建立失败"),
+        }
+    }
+
+    fn next_generation(&self) -> u64 {
+        self.next_generation.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    /// 等一条可用隧道并在其上开一条流。
+    ///
+    /// * `timeout = Some(limit)`（配了 `fallbackTo`）：最多等 `limit`；超时把
+    ///   打洞留给后台继续，返回带 `fallbackTimeoutMs` 字样的错误让调用方回退。
+    ///   期限内某次打洞失败会再试（与上游 `openTunnel` 每 500ms 轮询一致）。
+    /// * `timeout = None`（没配 fallback）：等首次打洞的结果，失败即返回该错误。
+    async fn acquire(self: &Arc<Self>, timeout: Option<Duration>) -> Result<BoxStream> {
+        let deadline = timeout.map(|d| tokio::time::Instant::now() + d);
+        loop {
+            // 先订阅再查状态：状态变化与 changed 通知都在 state 锁内/之后发生，
+            // 不会漏唤醒。
+            let changed = self.changed.subscribe();
+            let next = {
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                match &*st {
+                    TunnelState::Ready { session, .. } => AcquireNext::Ready(Arc::clone(session)),
+                    TunnelState::Connecting { .. } => AcquireNext::Wait,
+                    TunnelState::Failed { error } if timeout.is_none() => {
+                        AcquireNext::Fail(error.clone())
+                    }
+                    TunnelState::Idle | TunnelState::Failed { .. } => {
+                        if deadline.is_some_and(|d| tokio::time::Instant::now() >= d) {
+                            AcquireNext::TimedOut
+                        } else {
+                            let generation = self.next_generation();
+                            *st = TunnelState::Connecting { generation };
+                            AcquireNext::Start(generation)
+                        }
+                    }
+                }
+            };
+
+            match next {
+                AcquireNext::Ready(session) => {
+                    let opened = match deadline {
+                        Some(d) => match tokio::time::timeout_at(d, session.open_stream()).await {
+                            Ok(r) => r,
+                            Err(_) => {
+                                self.invalidate(&session);
+                                return Err(Self::timeout_error(timeout));
+                            }
+                        },
+                        None => session.open_stream().await,
+                    };
+                    match opened {
+                        Ok(stream) => return Ok(stream),
+                        Err(e) => {
+                            debug!(error = %e, "复用的 P2P 隧道已失效，准备重新建立");
+                            self.invalidate(&session);
+                            if deadline.is_some_and(|d| tokio::time::Instant::now() >= d) {
+                                return Err(Self::timeout_error(timeout));
+                            }
+                        }
+                    }
+                }
+                AcquireNext::Start(generation) => {
+                    self.spawn_attempt(generation);
+                    if !wait_changed(changed, deadline).await {
+                        return Err(Self::timeout_error(timeout));
+                    }
+                }
+                AcquireNext::Wait => {
+                    if !wait_changed(changed, deadline).await {
+                        return Err(Self::timeout_error(timeout));
+                    }
+                }
+                AcquireNext::Fail(error) => return Err(anyhow::anyhow!(error)),
+                AcquireNext::TimedOut => return Err(Self::timeout_error(timeout)),
+            }
+        }
+    }
+
+    /// 在独立后台任务里跑一次完整打洞；**不随等待者超时取消**。
+    fn spawn_attempt(self: &Arc<Self>, generation: u64) {
+        let punch = Arc::clone(&self.punch);
+        let this = Arc::clone(self);
+        tokio::spawn(async move {
+            let result = punch().await;
+            this.finish(generation, result);
+        });
+    }
+
+    fn finish(&self, generation: u64, result: Result<Arc<dyn TunnelSession>>) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !matches!(&*st, TunnelState::Connecting { generation: g } if *g == generation) {
+            return;
+        }
+        match result {
+            Ok(session) => {
+                *st = TunnelState::Ready {
+                    generation,
+                    session,
+                }
+            }
+            Err(e) => {
+                *st = TunnelState::Failed {
+                    error: format!("{e:#}"),
+                }
+            }
+        }
+        drop(st);
+        self.changed.send_replace(generation);
+    }
+
+    /// 把开流失败的那条 `Ready` 会话摘掉（只摘自己试过的那条，别误伤新会话）。
+    fn invalidate(&self, session: &Arc<dyn TunnelSession>) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let TunnelState::Ready {
+            generation,
+            session: current,
+        } = &*st
+        {
+            if Arc::ptr_eq(current, session) {
+                let generation = *generation;
+                *st = TunnelState::Idle;
+                drop(st);
+                self.changed.send_replace(generation);
+            }
+        }
+    }
+}
+
+async fn wait_changed(
+    mut changed: watch::Receiver<u64>,
+    deadline: Option<tokio::time::Instant>,
+) -> bool {
+    match deadline {
+        Some(d) => tokio::time::timeout_at(d, changed.changed()).await.is_ok(),
+        None => changed.changed().await.is_ok(),
+    }
+}
+
+fn tunnel_managers() -> &'static Mutex<HashMap<TunnelKey, Arc<TunnelManager>>> {
+    static MANAGERS: OnceLock<Mutex<HashMap<TunnelKey, Arc<TunnelManager>>>> = OnceLock::new();
+    MANAGERS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[cfg(test)]
+static TEST_PUNCH: Mutex<Option<PunchFn>> = Mutex::new(None);
+
+#[cfg(test)]
+fn set_test_punch(f: Option<PunchFn>) {
+    *TEST_PUNCH.lock().unwrap_or_else(|e| e.into_inner()) = f;
+}
+
+fn production_punch(route: &Arc<p2p::P2PRoute>, target: &str, secret_key: &str) -> PunchFn {
+    let route = Arc::clone(route);
+    let target = target.to_string();
+    let secret_key = secret_key.to_string();
+    Arc::new(move || {
+        let route = Arc::clone(&route);
+        let target = target.clone();
+        let secret_key = secret_key.clone();
+        Box::pin(async move {
+            let session = p2p::try_punch_session_as_visitor(&route, &target, &secret_key).await?;
+            Ok(Arc::new(session) as Arc<dyn TunnelSession>)
+        })
+    })
+}
+
+/// 取（或新建）该 visitor/target 在当前会话里的隧道管理器。
+fn tunnel_manager_for(
+    route: &Arc<p2p::P2PRoute>,
+    cfg: &VisitorConfig,
+    user: &str,
+    target: &str,
+    run_id: &str,
+) -> Arc<TunnelManager> {
+    let key: TunnelKey = (
+        user.to_string(),
+        cfg.name.clone(),
+        target.to_string(),
+        cfg.secret_key.clone(),
+        run_id.to_string(),
+    );
+    let mut map = tunnel_managers().lock().unwrap_or_else(|e| e.into_inner());
+    // 同一 visitor/target 旧控制会话（run_id 不同）的 manager 不再复用；顺手
+    // 从表里摘掉，避免反复重连导致表无限增长（已在途的 Arc 不受影响）。
+    map.retain(|k, _| {
+        !(k.0 == key.0 && k.1 == key.1 && k.2 == key.2 && k.3 == key.3 && k.4 != key.4)
+    });
+    if let Some(existing) = map.get(&key) {
+        return Arc::clone(existing);
+    }
+
+    #[cfg(test)]
+    let punch = TEST_PUNCH
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .unwrap_or_else(|| production_punch(route, target, &cfg.secret_key));
+    #[cfg(not(test))]
+    let punch = production_punch(route, target, &cfg.secret_key);
+
+    let manager = Arc::new(TunnelManager::new(punch));
+    map.insert(key, Arc::clone(&manager));
+    manager
 }
 
 /// 启动一个 visitor：在配置的地址上监听，直到监听失败或进程退出。
@@ -440,22 +738,13 @@ async fn handle_user(
             DirectDecision::Direct => {
                 if let Some(route) = &session.p2p {
                     debug!(visitor = %cfg.name, %peer, "xtcp 尝试 P2P 直连（策略 {policy}）");
-                    let attempt =
-                        p2p::try_punch_as_visitor(route, &session.run_id, &target, &cfg.secret_key);
-                    // 上游 `fallbackTimeoutMs` 约束的是”等 tunnel 建立”的时长：
-                    // 这里整条打洞尝试（STUN / 牵线 / 握手）都套在同一个截止时间里，
-                    // 到点立刻回退，而不是让本地用户连接等满 8 秒 PUNCH_TIMEOUT。
-                    let punched = match cfg.effective_fallback_timeout() {
-                        Some(limit) => match tokio::time::timeout(limit, attempt).await {
-                            Ok(r) => r,
-                            Err(_) => Err(anyhow::anyhow!(
-                                "P2P 打洞超过 {} ms 仍未成功（fallbackTimeoutMs）",
-                                limit.as_millis()
-                            )),
-                        },
-                        None => attempt.await,
-                    };
-                    match punched {
+                    // 上游语义：`fallbackTimeoutMs` 只约束“等一条可用隧道”的时长。
+                    // 真正的 STUN/NatHole/打洞在独立后台任务里跑 —— 超时回退不会
+                    // 取消打洞；建好的会话留在缓存里，下一条连接直接 `open_stream`
+                    // 复用，不再重新 STUN/打洞。
+                    let manager =
+                        tunnel_manager_for(route, &cfg, user_id.as_str(), &target, &session.run_id);
+                    match manager.acquire(cfg.effective_fallback_timeout()).await {
                         Ok(stream) => {
                             // P2P 直连不是中继流：官方 xtcp visitor 的
                             // `wrapVisitorConn` 用 **visitor 的 secretKey** 派生加解密
@@ -463,7 +752,7 @@ async fn handle_user(
                             // 这里直接明文 relay_between，开了 useEncryption 的
                             // xtcp 直连会与 provider 的密文流对不上 / 全乱。
                             let mut stream = p2p::wrap_p2p_data_stream(
-                                Box::pin(stream),
+                                stream,
                                 cfg.transport.use_encryption,
                                 cfg.transport.use_compression,
                                 &cfg.secret_key,
@@ -665,6 +954,207 @@ mod tests {
         assert_eq!(got.cfg.visitor_type, "stcp");
         assert_eq!(got.cfg.secret_key, "fallback-sk");
         assert_eq!(got.cfg.bind_port, -1);
+    }
+
+    /// 假 P2P 隧道：每次 `open_stream` 新建一对 duplex，把对端交给测试读取。
+    struct FakeTunnel {
+        peer_tx: tokio::sync::mpsc::UnboundedSender<tokio::io::DuplexStream>,
+    }
+
+    impl TunnelSession for FakeTunnel {
+        fn open_stream(&self) -> Pin<Box<dyn Future<Output = Result<BoxStream>> + Send + '_>> {
+            let tx = self.peer_tx.clone();
+            Box::pin(async move {
+                let (a, b) = tokio::io::duplex(64 * 1024);
+                tx.send(b)
+                    .map_err(|_| anyhow::anyhow!("fake tunnel peer receiver dropped"))?;
+                Ok(Box::pin(a) as BoxStream)
+            })
+        }
+    }
+
+    /// Round 8：P2P 打洞（这里用假打洞模拟 STUN/NatHole 总耗时 > fallbackTimeoutMs）
+    /// 必须在后台继续：首条连接按 fallbackTimeoutMs 快速回退到 fallbackTo；
+    /// 后台建好的隧道随后被下一条本地连接复用，且只打洞一次。
+    #[tokio::test]
+    async fn slow_punch_falls_back_then_reuses_background_tunnel() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // 假控制服务端：接受所有连接；回退时收到的是 fallback visitor 通过
+        // `session.link.connect()` 发起的 NewVisitorConn。
+        let server_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server_port = server_listener.local_addr().unwrap().port();
+        let (conn_tx, mut conn_rx) = tokio::sync::mpsc::unbounded_channel();
+        let server_task = tokio::spawn(async move {
+            while let Ok((s, _)) = server_listener.accept().await {
+                if conn_tx.send(s).is_err() {
+                    break;
+                }
+            }
+        });
+
+        let cc = Arc::new(nfrp_common::config::ClientConfig {
+            server_addr: "127.0.0.1".into(),
+            server_port,
+            tcp_mux: false,
+            tls_enable: false,
+            p2p_enable: true,
+            p2p_port: Some(12345),
+            ..Default::default()
+        });
+        let (route, _punch_rx) = p2p::setup(&cc).await.expect("p2p setup 应给出 route");
+        // tcp_mux=false 时 ServerLink::open 只构造链路，不立刻连 TCP；真正的
+        // `link.connect()` 发生在 fallback visitor 建 NewVisitorConn 时。
+        let link = crate::link::ServerLink::open(cc.clone(), None)
+            .await
+            .expect("构造假控制服务端链路");
+
+        let session = Arc::new(ClientSession {
+            link: Arc::new(link),
+            run_id: Arc::new(unique("slow-punch-run")),
+            p2p: Some(route),
+        });
+        let (session_tx, _session_rx) = watch::channel(Some(session));
+        let user = Arc::new(unique("slow-punch-user"));
+
+        // stcp fallback 目标（bind_port=-1：只登记，不监听）
+        let fallback_cfg = VisitorConfig {
+            name: unique("stcp-fallback"),
+            visitor_type: "stcp".into(),
+            server_name: "fallback-target".into(),
+            secret_key: "fallback-sk".into(),
+            bind_port: -1,
+            ..Default::default()
+        };
+        run(session_tx.subscribe(), fallback_cfg.clone(), user.clone())
+            .await
+            .expect("fallback visitor 应登记成功");
+
+        let xtcp_cfg = VisitorConfig {
+            name: unique("xtcp-slow"),
+            visitor_type: "xtcp".into(),
+            server_name: "xtcp-target".into(),
+            secret_key: "xtcp-sk".into(),
+            fallback_to: fallback_cfg.name.clone(),
+            fallback_timeout_ms: 150,
+            ..Default::default()
+        };
+        let target = util::add_user_prefix(user.as_str(), &xtcp_cfg.server_name);
+
+        // 假打洞：1200ms 后才成功，远超 150ms 的 fallbackTimeoutMs。
+        let punch_calls = Arc::new(AtomicUsize::new(0));
+        let punch_done = Arc::new(AtomicBool::new(false));
+        let (peer_tx, mut peer_rx) =
+            tokio::sync::mpsc::unbounded_channel::<tokio::io::DuplexStream>();
+        {
+            let calls = punch_calls.clone();
+            let done = punch_done.clone();
+            let peer_tx = peer_tx.clone();
+            set_test_punch(Some(Arc::new(move || {
+                let calls = calls.clone();
+                let done = done.clone();
+                let peer_tx = peer_tx.clone();
+                Box::pin(async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(1200)).await;
+                    done.store(true, Ordering::SeqCst);
+                    Ok(Arc::new(FakeTunnel { peer_tx }) as Arc<dyn TunnelSession>)
+                })
+            })));
+        }
+
+        // 本地用户入口 listener
+        let user_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let user_addr = user_listener.local_addr().unwrap();
+        let connect_user = || async {
+            let client = TcpStream::connect(user_addr).await.unwrap();
+            let (server, _) = user_listener.accept().await.unwrap();
+            (client, server)
+        };
+
+        // ---- 第一次连接：应按 fallbackTimeoutMs 快速回退到 fallback visitor ----
+        let (user1_client, user1_server) = connect_user().await;
+        let mut rx1 = session_tx.subscribe();
+        let cfg1 = xtcp_cfg.clone();
+        let target1 = target.clone();
+        let user1 = user.clone();
+        let peer1: std::net::SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let started = std::time::Instant::now();
+        let task1 = tokio::spawn(async move {
+            handle_user(&mut rx1, cfg1, target1, user1, user1_server, peer1, 0).await
+        });
+
+        // fallback 的 handle_user 会通过 session.link.connect() 连到假服务端；
+        // 收到这条 TCP = 已转交给 fallback visitor（P2P 路径不会用控制链路）。
+        let fallback_conn = tokio::time::timeout(Duration::from_secs(2), conn_rx.recv())
+            .await
+            .expect("超时：没有回退到 fallback visitor")
+            .expect("conn_rx 不应关闭");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(900),
+            "应在 fallbackTimeoutMs 附近回退，而不是等满 1200ms 打洞：{elapsed:?}"
+        );
+        assert!(
+            !punch_done.load(Ordering::SeqCst),
+            "回退时慢打洞必须还在后台跑（说明超时没有取消打洞）"
+        );
+        // 关掉 fallback 的控制连接 → fallback handle_user 握手失败返回
+        drop(fallback_conn);
+        let _ = tokio::time::timeout(Duration::from_secs(2), task1).await;
+        drop(user1_client);
+
+        // 等后台打洞完成并写入缓存
+        for _ in 0..400 {
+            if punch_done.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(punch_done.load(Ordering::SeqCst), "后台打洞应已完成");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        // ---- 第二次连接：直接复用后台建好的 TunnelSession，不再重新打洞 ----
+        let (mut user2_client, user2_server) = connect_user().await;
+        let mut rx2 = session_tx.subscribe();
+        let cfg2 = xtcp_cfg.clone();
+        let target2 = target.clone();
+        let user2 = user.clone();
+        let peer2: std::net::SocketAddr = "127.0.0.1:2".parse().unwrap();
+        let task2 = tokio::spawn(async move {
+            handle_user(&mut rx2, cfg2, target2, user2, user2_server, peer2, 0).await
+        });
+
+        let mut fake_peer = tokio::time::timeout(Duration::from_secs(2), peer_rx.recv())
+            .await
+            .expect("超时：第二条连接没有复用 P2P 隧道")
+            .expect("fake tunnel 未开出流");
+        user2_client.write_all(b"reuse-p2p").await.unwrap();
+        user2_client.flush().await.unwrap();
+        let mut got = [0u8; 9];
+        tokio::time::timeout(Duration::from_secs(2), fake_peer.read_exact(&mut got))
+            .await
+            .expect("等 P2P 数据超时")
+            .expect("读 P2P 数据失败");
+        assert_eq!(&got, b"reuse-p2p", "第二条连接的数据必须走复用隧道");
+        assert_eq!(
+            punch_calls.load(Ordering::SeqCst),
+            1,
+            "第二条连接应复用后台隧道，不得重新打洞"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), conn_rx.recv())
+                .await
+                .is_err(),
+            "第二条连接不该回退到 fallback visitor"
+        );
+
+        task2.abort();
+        drop(user2_client);
+        set_test_punch(None);
+        server_task.abort();
     }
 
     /// 上游 `Complete()`：`fallbackTimeoutMs` 未写 / 0 → 1000ms；不配

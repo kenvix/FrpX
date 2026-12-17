@@ -51,10 +51,11 @@ use crate::{health, registry::ProxyTable, store::Store, ClientSession, ServerLin
 /// 等 `NewProxyResp` 的最长时间。
 const REGISTER_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// Web 侧等主循环完成一次写操作的最长时间。
+/// Web 侧等主循环**开始处理**之后完成一次写操作的最长时间。
 ///
-/// 比 [`REGISTER_TIMEOUT`] 长一点：多出来的时间是留给"请求在主循环里排队"的
-/// —— 比如主循环此刻正在处理服务端下发的 `ServerCmd`。
+/// 计时从请求被主循环从队列里取出（`started` 信号）才开始，**不包含排队时间**。
+/// 原先 `Hub::ask` 一入队就开始计时：排在慢 add 后面的请求 20 秒到点报错，但
+/// 主循环随后仍会执行它 → 调用方看到失败、代理/删除却真的生效了。
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// 健康检查路径（免鉴权）。
@@ -69,9 +70,16 @@ pub enum Request {
     AddProxy {
         proxy: Box<ProxyConfig>,
         reply: Reply,
+        /// 主循环开始处理（dequeue）时发信号；`Hub::ask` 收到它才启动
+        /// [`REQUEST_TIMEOUT`] 计时，避免把排队时间算进操作超时。
+        started: oneshot::Sender<()>,
     },
     /// 移除代理并通知服务端。
-    RemoveProxy { name: String, reply: Reply },
+    RemoveProxy {
+        name: String,
+        reply: Reply,
+        started: oneshot::Sender<()>,
+    },
 }
 
 /// 会话守卫：会话一结束就把请求通道摘掉。
@@ -117,6 +125,8 @@ pub struct Hub {
     last_error: Mutex<String>,
     /// 每条代理在**当前/最近一次**会话里的注册结果（键是配置里的原始 `name`）。
     reg_states: Mutex<HashMap<String, RegState>>,
+    /// 等主循环处理完一次写操作的时限（从 dequeue 起算，不含排队）。
+    request_timeout: Duration,
 }
 
 /// 单条代理的注册结果。
@@ -135,6 +145,18 @@ impl Hub {
         health: Arc<health::Monitor>,
         session: tokio::sync::watch::Receiver<Option<Arc<ClientSession>>>,
     ) -> Arc<Self> {
+        Self::with_request_timeout(cfg, proxies, store, health, session, REQUEST_TIMEOUT)
+    }
+
+    /// 带可配置写操作时限的构造（测试用短时限模拟 20 秒超时，生产走 [`Hub::new`]）。
+    fn with_request_timeout(
+        cfg: Arc<ClientConfig>,
+        proxies: ProxyTable,
+        store: Arc<Store>,
+        health: Arc<health::Monitor>,
+        session: tokio::sync::watch::Receiver<Option<Arc<ClientSession>>>,
+        request_timeout: Duration,
+    ) -> Arc<Self> {
         let (stop, _) = tokio::sync::watch::channel(false);
         Arc::new(Self {
             cfg,
@@ -146,6 +168,7 @@ impl Hub {
             stop,
             last_error: Mutex::new(String::new()),
             reg_states: Mutex::new(HashMap::new()),
+            request_timeout,
         })
     }
 
@@ -216,10 +239,11 @@ impl Hub {
 
     async fn ask<F>(&self, make: F) -> Result<String, String>
     where
-        F: FnOnce(Reply) -> Request,
+        F: FnOnce(Reply, oneshot::Sender<()>) -> Request,
     {
         let (tx, rx) = oneshot::channel();
-        let req = make(tx);
+        let (started_tx, started_rx) = oneshot::channel();
+        let req = make(tx, started_tx);
         let sender = self
             .req_tx
             .lock()
@@ -231,10 +255,19 @@ impl Hub {
         if sender.send(req).is_err() {
             return Err("客户端会话已结束，请稍后再试".to_string());
         }
-        match tokio::time::timeout(REQUEST_TIMEOUT, rx).await {
+
+        // 排队等待**不设超时**：主循环处理完前一个操作之前，这条请求可能已经
+        // 排了十几秒，但那不是它自己的耗时。等主循环 dequeue 时发 `started`。
+        if started_rx.await.is_err() {
+            return Err("会话在开始处理这条请求前断开了".to_string());
+        }
+        // 从真正开始处理起算操作时限；同时，如果调用方在此之前已经断开
+        // （reply 被 drop），主循环会在 `handle_request` 里看到 `reply.is_closed()`
+        // 并直接跳过副作用。
+        match tokio::time::timeout(self.request_timeout, rx).await {
             Ok(Ok(r)) => r,
-            Ok(Err(_)) => Err("会话在处理这条请求前断开了".to_string()),
-            Err(_) => Err(format!("{} 秒内没有完成", REQUEST_TIMEOUT.as_secs())),
+            Ok(Err(_)) => Err("会话在处理这条请求时断开了".to_string()),
+            Err(_) => Err(format!("{} 秒内没有完成", self.request_timeout.as_secs())),
         }
     }
 
@@ -261,9 +294,10 @@ impl Hub {
         if self.proxies.get(&p.name).is_some() {
             return Err(format!("已存在同名代理 [{}]", p.name));
         }
-        self.ask(|reply| Request::AddProxy {
+        self.ask(|reply, started| Request::AddProxy {
             proxy: Box::new(p),
             reply,
+            started,
         })
         .await
     }
@@ -273,7 +307,12 @@ impl Hub {
         if self.proxies.get(&name).is_none() {
             return Err(format!("本地没有代理 [{name}]"));
         }
-        self.ask(|reply| Request::RemoveProxy { name, reply }).await
+        self.ask(|reply, started| Request::RemoveProxy {
+            name,
+            reply,
+            started,
+        })
+        .await
     }
 }
 
@@ -707,13 +746,51 @@ pub async fn handle_request(
     health: &Arc<health::Monitor>,
     cfg: &ClientConfig,
 ) {
+    handle_request_inner(req, conn, Some(link), run_id, proxies, store, health, cfg).await
+}
+
+/// [`handle_request`] 的实现；`link` 允许为 `None`（单测里不需要真的控制链路，
+/// 只验证 dequeue / reply-closed 行为）。
+#[allow(clippy::too_many_arguments)]
+async fn handle_request_inner(
+    req: Request,
+    conn: &mut FrpConn,
+    link: Option<&Arc<ServerLink>>,
+    run_id: &Arc<String>,
+    proxies: &ProxyTable,
+    store: &Store,
+    health: &Arc<health::Monitor>,
+    cfg: &ClientConfig,
+) {
     match req {
-        Request::AddProxy { proxy, reply } => {
-            let r = add_live(conn, link, run_id, proxies, store, health, cfg, *proxy).await;
+        Request::AddProxy {
+            proxy,
+            reply,
+            started,
+        } => {
+            // 先通知调用方"已出队"（它的操作计时现在才开始），再看调用方还在不在。
+            let _ = started.send(());
+            if reply.is_closed() {
+                debug!(proxy = %proxy.name, "调用方已断开，跳过已排队的新增请求（不产生副作用）");
+                return;
+            }
+            let r = add_live(
+                conn, link, run_id, proxies, store, health, cfg, &reply, *proxy,
+            )
+            .await;
             let _ = reply.send(r);
         }
-        Request::RemoveProxy { name, reply } => {
-            let r = remove_live(conn, proxies, store, cfg, &name).await;
+        Request::RemoveProxy {
+            name,
+            reply,
+            started,
+        } => {
+            let _ = started.send(());
+            if reply.is_closed() {
+                debug!(proxy = %name, "调用方已断开，跳过已排队的删除请求（不产生副作用）");
+                return;
+            }
+            let r = remove_live(conn, proxies, store, cfg, &reply, &name).await;
             let _ = reply.send(r);
         }
     }
@@ -722,12 +799,13 @@ pub async fn handle_request(
 #[allow(clippy::too_many_arguments)]
 async fn add_live(
     conn: &mut FrpConn,
-    link: &Arc<ServerLink>,
+    link: Option<&Arc<ServerLink>>,
     run_id: &Arc<String>,
     proxies: &ProxyTable,
     store: &Store,
     health: &Arc<health::Monitor>,
     cfg: &ClientConfig,
+    reply: &Reply,
     p: ProxyConfig,
 ) -> Result<String, String> {
     if proxies.get(&p.name).is_some() {
@@ -738,6 +816,13 @@ async fn add_live(
     // 不知道数据面已加密/压缩；work_conn 侧仍按 cfg 包装，会直接乱码。
     wire.use_encryption |= cfg.use_encryption;
     wire.use_compression |= cfg.use_compression;
+
+    // 调用方若在排队/运行期间已断开（oneshot receiver 被 drop），别让它
+    // "报错却生效"：在真正产生副作用（改本地表 / 发 NewProxy / 落盘）之前
+    // 再查一次。
+    if reply.is_closed() {
+        return Err("调用方已断开，未执行新增".to_string());
+    }
 
     // 本地表**先认下这条代理**。
     //
@@ -786,8 +871,11 @@ async fn add_live(
                     proxies.remove(&p.name);
                     return Err(format!("服务端拒绝：{}", r.error));
                 }
-                // 落盘：重启后它还认得回来（没配 `[store] path` 时是空操作）
-                if let Err(e) = store.put(&p) {
+                // 落盘：重启后它还认得回来（没配 `[store] path` 时是空操作）。
+                // 这是**本机 Web API** 的添加（校验时用了 is_remote=false），
+                // 必须带 Local 来源标记落盘 —— 否则恢复时被当远程条目拒掉
+                // （插件 / 非回环 local_addr 会全部消失）。
+                if let Err(e) = store.put_local(&p) {
                     warn!(proxy = %p.name, error = %e, "写入 store 失败：重启后这条代理会丢失");
                 }
                 info!(proxy = %p.name, remote = %r.remote_addr, "管理界面新增代理成功");
@@ -796,14 +884,18 @@ async fn add_live(
             FrpMessage::ReqWorkConn => {
                 // **必须处理**：服务端正在等工作连接，这里不去建，
                 // 它就会认为本端掉线，把刚注册的代理收回去。
-                crate::spawn_work_conn(
-                    link.clone(),
-                    run_id.clone(),
-                    proxies.clone(),
-                    health.clone(),
-                    crate::nlink::current(),
-                    None,
-                );
+                if let Some(link) = link {
+                    crate::spawn_work_conn(
+                        link.clone(),
+                        run_id.clone(),
+                        proxies.clone(),
+                        health.clone(),
+                        crate::nlink::current(),
+                        None,
+                    );
+                } else {
+                    debug!(proxy = %p.name, "测试路径没有控制链路，忽略 ReqWorkConn");
+                }
             }
             FrpMessage::Pong(pong) => {
                 if !pong.error.is_empty() {
@@ -820,8 +912,13 @@ async fn remove_live(
     proxies: &ProxyTable,
     store: &Store,
     cfg: &ClientConfig,
+    reply: &Reply,
     name: &str,
 ) -> Result<String, String> {
+    // 调用方若已断开，不产生任何副作用（别"报错却把代理删了"）。
+    if reply.is_closed() {
+        return Err("调用方已断开，未执行删除".to_string());
+    }
     let Some(p) = proxies.remove(name) else {
         return Err(format!("本地没有代理 [{name}]"));
     };
@@ -1062,6 +1159,28 @@ setInterval(refresh, 3000);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use nfrp_common::frp::msg::NewProxyResp;
+
+    /// 造一对连起来的控制连接：`(被测端, 假服务端)`。
+    fn frp_pair() -> (FrpConn, FrpConn) {
+        let (a, b) = tokio::io::duplex(64 * 1024);
+        (
+            FrpConn::new(Box::pin(a), nfrp_common::frp::WireVersion::V1),
+            FrpConn::new(Box::pin(b), nfrp_common::frp::WireVersion::V1),
+        )
+    }
+
+    fn hub_with_timeout(
+        cfg: Arc<ClientConfig>,
+        proxies: ProxyTable,
+        timeout: Duration,
+    ) -> Arc<Hub> {
+        let store = Arc::new(Store::from_config(&cfg).expect("默认配置不落盘"));
+        let health = health::Monitor::start(&cfg);
+        let (_tx, rx) = tokio::sync::watch::channel::<Option<Arc<ClientSession>>>(None);
+        Hub::with_request_timeout(cfg, proxies, store, health, rx, timeout)
+    }
 
     fn hub_with(proxies: ProxyTable) -> Arc<Hub> {
         hub_with_cfg(proxies, ClientConfig::default())
@@ -1660,6 +1779,231 @@ mod tests {
         assert!(
             page.contains("[[proxies]]"),
             "空列表必须给出可执行的说明，而不是一片空白"
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // Round 8：本地 API 写请求的 20s 超时从 dequeue 起算
+    // ------------------------------------------------------------------
+
+    /// 模拟会话主循环处理一条 `AddProxy`：假服务端收下 NewProxy 后延迟 `delay`
+    /// 再回 `NewProxyResp`。handler 在独立任务里跑，等价于主循环串行执行。
+    async fn process_add_request(
+        req: Request,
+        delay: Duration,
+        proxies: ProxyTable,
+        store: Arc<Store>,
+        health: Arc<health::Monitor>,
+        cfg: Arc<ClientConfig>,
+        run_id: Arc<String>,
+    ) {
+        let Request::AddProxy {
+            proxy,
+            reply,
+            started,
+        } = req
+        else {
+            panic!("期望 AddProxy 请求");
+        };
+        let (mut conn, mut peer) = frp_pair();
+        let handler = tokio::spawn(async move {
+            handle_request_inner(
+                Request::AddProxy {
+                    proxy,
+                    reply,
+                    started,
+                },
+                &mut conn,
+                None,
+                &run_id,
+                &proxies,
+                &store,
+                &health,
+                &cfg,
+            )
+            .await;
+        });
+        match peer.recv_msg().await.expect("读 NewProxy") {
+            Some(FrpMessage::NewProxy(np)) => {
+                tokio::time::sleep(delay).await;
+                peer.send_msg(&FrpMessage::NewProxyResp(NewProxyResp {
+                    proxy_name: np.proxy_name,
+                    remote_addr: "127.0.0.1:7000".into(),
+                    error: String::new(),
+                }))
+                .await
+                .expect("回 NewProxyResp");
+            }
+            other => panic!("期望 NewProxy，实际：{other:?}"),
+        }
+        handler.await.unwrap();
+    }
+
+    /// 排在慢 add 后面的写请求：排队时间超过请求时限（测试里缩短成 600ms）
+    /// 也必须成功 —— 旧实现从入队开始计时，B 会在尚未出队时就报错，但主循环
+    /// 随后仍会把它加上（调用方看到失败、代理却生效）。
+    #[tokio::test]
+    async fn 排队等待超过请求时限的_add_仍能成功() {
+        const REQUEST_LIMIT: Duration = Duration::from_millis(600);
+        const ONE_ADD: Duration = Duration::from_millis(260);
+
+        let cfg = Arc::new(ClientConfig {
+            user: "alice".into(),
+            ..Default::default()
+        });
+        let proxies = ProxyTable::default();
+        let hub = hub_with_timeout(cfg.clone(), proxies.clone(), REQUEST_LIMIT);
+        let store = hub.store.clone();
+        let health = hub.health.clone();
+        let (req_tx, mut req_rx) = mpsc::unbounded_channel::<Request>();
+        hub.attach_session(req_tx);
+        let run_id = Arc::new("run-queued-adds".to_string());
+
+        let body = |name: &str| {
+            format!(
+                r#"{{"name":"{name}","type":"tcp","local_addr":"127.0.0.1:80","remote_port":7000}}"#
+            )
+        };
+
+        // 三条慢 add 先入队，B 再排在它们后面。每条 add 自身耗时 260ms
+        // （< 600ms 时限），但 B 的排队时间 = 3 × 260ms ≈ 780ms > 600ms。
+        let mut slow_tasks = Vec::new();
+        let mut slow_reqs = Vec::new();
+        for name in ["slow-a", "slow-b", "slow-c"] {
+            let hub_x = hub.clone();
+            let body_x = body(name);
+            slow_tasks.push(tokio::spawn(async move { hub_x.add(&body_x).await }));
+            slow_reqs.push(req_rx.recv().await.expect("慢 add 应入队"));
+        }
+        let hub_q = hub.clone();
+        let body_q = body("queued-b");
+        let task_q = tokio::spawn(async move { hub_q.add(&body_q).await });
+        let req_q = req_rx.recv().await.expect("queued-b 应入队");
+        // 让 queued-b 的 ask 进入等待状态：旧实现此刻已开始 600ms 倒计时。
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        // 主循环串行处理三条慢 add。每条 260ms < 600ms，应当全部成功。
+        let mut slow_tasks = slow_tasks.into_iter();
+        for (i, req) in slow_reqs.into_iter().enumerate() {
+            process_add_request(
+                req,
+                ONE_ADD,
+                proxies.clone(),
+                store.clone(),
+                health.clone(),
+                cfg.clone(),
+                run_id.clone(),
+            )
+            .await;
+            let handle = slow_tasks.next().expect("慢 add 任务数应匹配");
+            let r = tokio::time::timeout(Duration::from_secs(3), handle)
+                .await
+                .expect("慢 add 超时")
+                .expect("慢 add join");
+            assert!(r.is_ok(), "第 {i} 条慢 add 自身在时限内完成，应成功：{r:?}");
+        }
+
+        // 此时 queued-b 已排队约 780ms，超过 600ms 请求时限 —— 旧实现该报错了。
+        assert!(
+            !task_q.is_finished(),
+            "queued-b 尚未出队，不该已经超时失败；若已失败说明计时仍从入队开始"
+        );
+        process_add_request(
+            req_q,
+            Duration::from_millis(10),
+            proxies.clone(),
+            store.clone(),
+            health.clone(),
+            cfg.clone(),
+            run_id.clone(),
+        )
+        .await;
+        let q = tokio::time::timeout(Duration::from_secs(3), task_q)
+            .await
+            .expect("queued-b 超时")
+            .expect("queued-b join");
+        assert!(
+            q.is_ok(),
+            "queued-b 虽然排队超过请求时限，但出队后很快完成，必须返回成功：{q:?}"
+        );
+        for name in ["slow-a", "slow-b", "slow-c", "queued-b"] {
+            assert!(proxies.get(name).is_some(), "代理 {name} 应当已生效");
+        }
+    }
+    /// 调用方已断开（oneshot reply 收端被 drop）的排队请求：主循环出队后必须
+    /// 直接跳过，既不等服务端回应，也不产生任何副作用。
+    #[tokio::test]
+    async fn 调用方已断开的排队请求不产生副作用() {
+        let cfg = Arc::new(ClientConfig {
+            user: "alice".into(),
+            ..Default::default()
+        });
+        let proxies = ProxyTable::from_iter([proxy("keep")]);
+        let store = Arc::new(Store::from_config(&cfg).unwrap());
+        let health = health::Monitor::start(&cfg);
+        let (_tx, rx) = tokio::sync::watch::channel::<Option<Arc<ClientSession>>>(None);
+        let hub = Hub::with_request_timeout(
+            cfg.clone(),
+            proxies.clone(),
+            store.clone(),
+            health.clone(),
+            rx,
+            Duration::from_millis(200),
+        );
+        let (req_tx, _req_rx) = mpsc::unbounded_channel::<Request>();
+        hub.attach_session(req_tx);
+        let run_id = Arc::new("run-closed-reply".to_string());
+
+        // 1) 已取消的 AddProxy
+        let (reply_tx, reply_rx) = oneshot::channel::<Result<String, String>>();
+        drop(reply_rx); // 调用方已经不等了
+        let (started_tx, _started_rx) = oneshot::channel();
+        let req = Request::AddProxy {
+            proxy: Box::new(proxy("ghost")),
+            reply: reply_tx,
+            started: started_tx,
+        };
+        let (mut conn, mut peer) = frp_pair();
+        tokio::time::timeout(
+            Duration::from_millis(500),
+            handle_request_inner(
+                req, &mut conn, None, &run_id, &proxies, &store, &health, &cfg,
+            ),
+        )
+        .await
+        .expect("reply 已关闭时应立即跳过，不能等 NewProxyResp 超时");
+        assert!(proxies.get("ghost").is_none(), "调用方已断开时不能新增代理");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), peer.recv_msg())
+                .await
+                .is_err(),
+            "调用方已断开时不应向控制连接写 NewProxy"
+        );
+
+        // 2) 已取消的 RemoveProxy：不能"报错却把代理删掉"
+        let (reply_tx, reply_rx) = oneshot::channel::<Result<String, String>>();
+        drop(reply_rx);
+        let (started_tx, _started_rx) = oneshot::channel();
+        let req = Request::RemoveProxy {
+            name: "keep".into(),
+            reply: reply_tx,
+            started: started_tx,
+        };
+        let (mut conn2, mut peer2) = frp_pair();
+        tokio::time::timeout(
+            Duration::from_millis(500),
+            handle_request_inner(
+                req, &mut conn2, None, &run_id, &proxies, &store, &health, &cfg,
+            ),
+        )
+        .await
+        .expect("reply 已关闭时应立即跳过删除");
+        assert!(proxies.get("keep").is_some(), "调用方已断开时不能删除代理");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), peer2.recv_msg())
+                .await
+                .is_err(),
+            "调用方已断开时不应向控制连接写 CloseProxy"
         );
     }
 }
