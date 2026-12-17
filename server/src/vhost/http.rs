@@ -15,12 +15,15 @@
 
 use std::{
     collections::HashMap,
+    future::Future,
     hash::{Hash, Hasher},
     net::SocketAddr,
+    pin::pin,
     sync::{
         atomic::{AtomicU64, Ordering},
-        Arc, Mutex, OnceLock,
+        Arc, Mutex, OnceLock, Weak,
     },
+    task::Poll,
     time::{Duration, Instant},
 };
 
@@ -39,7 +42,10 @@ use nfrp_common::http_relay::{
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
 use tracing::{debug, warn};
 
-use crate::{pool::ConnSlot, registry::Registry};
+use crate::{
+    pool::{ClientState, ConnSlot},
+    registry::Registry,
+};
 
 use super::{
     conn::{
@@ -659,10 +665,12 @@ struct HttpForwardMeta<'a> {
 /// * 响应不是 1xx 中间态；
 /// * 请求体已完整转发、响应体已完整转发、缓冲区没有多出来的字节。
 ///
-/// 容量：同 key 最多 5 条，全局最多 64 条；空闲 60 秒后由定时器回收。
+/// 容量：同 key 最多 5 条，全局最多 64 条；空闲 60 秒后由单个后台回收任务清理。
 const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const POOL_MAX_IDLE_PER_KEY: usize = 5;
 const POOL_MAX_IDLE_TOTAL: usize = 64;
+/// 后台回收任务的周期：决定过期精度（最多晚一个周期），与请求速率无关。
+const POOL_REAPER_INTERVAL: Duration = Duration::from_secs(1);
 
 /// 是否启用后端 work-conn 复用。
 ///
@@ -701,24 +709,30 @@ struct IdleEntry {
 
 /// 可以安全复用同一条后端连接的请求范围。
 ///
-/// 必须包含传输层参数（加密 / 压缩 / 限速器），否则会把按旧参数包装的流
-/// 错给新参数的请求使用。`client` 用 `Arc::ptr_eq` 比较：同一个 `client_id`
-/// 重连后是新的 `ClientState`，旧会话的空闲 work-conn 不应跨会话复用。
+/// **注册身份 = `Arc<VhostRoute>` 的身份（`Arc::ptr_eq`）。** `register_vhost`
+/// 每次注册都会新建 `VhostRoute`：同名代理 `CloseProxy` 后重新注册（哪怕只改了
+/// 客户端侧的 `localAddr` / plugin，服务端报文完全一样）会得到新的 `Arc`，
+/// 因而得到新的 `PoolKey`；旧注册留下的空闲 work-conn 不会再被新路由取走。
+/// 池项自己持有这个 `Arc`，所以旧路由在池里存活期间地址不会被分配器复用
+/// （不存在裸指针 ABA）。也不能只按 `proxy_name` 区分：两次注册的名字相同，
+/// 但 frpc 侧旧 work-conn 仍连着旧的 `localAddr`。
+///
+/// 另外仍带上传输层参数（加密 / 压缩 / 限速器），否则会把按旧参数包装的流
+/// 错给新参数的请求使用（`VhostRoute` 发布到路由表与 `set_proxy_flags` /
+/// `set_proxy_bandwidth` 回填之间有一个很窄的时间窗）。
 #[derive(Clone)]
 struct PoolKey {
-    client: Arc<crate::pool::ClientState>,
-    proxy_name: String,
+    route: Arc<VhostRoute>,
     enc: bool,
     comp: bool,
     limiter: Option<Arc<nfrp_common::throttle::SharedLimiter>>,
 }
 
 impl PoolKey {
-    fn for_route(route: &VhostRoute) -> Self {
+    fn for_route(route: &Arc<VhostRoute>) -> Self {
         let (enc, comp) = route.client.proxy_flags(&route.proxy_name);
         Self {
-            client: route.client.clone(),
-            proxy_name: route.proxy_name.clone(),
+            route: Arc::clone(route),
             enc,
             comp,
             limiter: route.client.proxy_bandwidth_limiter(&route.proxy_name),
@@ -728,8 +742,7 @@ impl PoolKey {
 
 impl PartialEq for PoolKey {
     fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.client, &other.client)
-            && self.proxy_name == other.proxy_name
+        Arc::ptr_eq(&self.route, &other.route)
             && self.enc == other.enc
             && self.comp == other.comp
             && match (&self.limiter, &other.limiter) {
@@ -744,8 +757,8 @@ impl Eq for PoolKey {}
 
 impl Hash for PoolKey {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        (Arc::as_ptr(&self.client) as usize).hash(state);
-        self.proxy_name.hash(state);
+        // 路由 Arc 的身份已唯一决定 client / proxy_name / 注册代次；只哈希指针。
+        (Arc::as_ptr(&self.route) as usize).hash(state);
         self.enc.hash(state);
         self.comp.hash(state);
         match &self.limiter {
@@ -758,14 +771,31 @@ impl Hash for PoolKey {
 struct HttpUpstreamPool {
     inner: Mutex<HashMap<PoolKey, Vec<IdleEntry>>>,
     next_id: AtomicU64,
+    /// 每个 tokio runtime 至多一个后台回收任务：runtime id → 任务存活令牌。
+    ///
+    /// 令牌是任务里持有的 `Arc<()>`；runtime 关闭后任务被丢弃，`Weak` 失效，
+    /// 下一个 runtime 里 `put` 会补一个新任务（测试里每个 `#[tokio::test]`
+    /// 都是独立 runtime）。同一 runtime 内无论 `put` 多少次都只 spawn 一次。
+    reapers: Mutex<HashMap<tokio::runtime::Id, Weak<()>>>,
+    #[cfg(test)]
+    reaper_spawns: AtomicU64,
 }
 
-fn http_upstream_pool() -> &'static HttpUpstreamPool {
-    static POOL: OnceLock<HttpUpstreamPool> = OnceLock::new();
-    POOL.get_or_init(|| HttpUpstreamPool {
-        inner: Mutex::new(HashMap::new()),
-        next_id: AtomicU64::new(1),
-    })
+impl HttpUpstreamPool {
+    fn new() -> Self {
+        Self {
+            inner: Mutex::new(HashMap::new()),
+            next_id: AtomicU64::new(1),
+            reapers: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            reaper_spawns: AtomicU64::new(0),
+        }
+    }
+}
+
+fn http_upstream_pool() -> &'static Arc<HttpUpstreamPool> {
+    static POOL: OnceLock<Arc<HttpUpstreamPool>> = OnceLock::new();
+    POOL.get_or_init(|| Arc::new(HttpUpstreamPool::new()))
 }
 
 // `PoolKey` 内有 `Arc<ClientState>`（其内部锁/原子量属于 interior mutability），
@@ -830,7 +860,12 @@ impl HttpUpstreamPool {
     }
 
     /// 放回一条确认可复用的流。超过容量时淘汰最老的空闲项。
-    fn put(&self, key: PoolKey, upstream: Upstream) {
+    ///
+    /// **不再为每次 `put` spawn 一个 60s 定时任务。** 旧实现每条可复用响应都
+    /// `spawn(sleep(60s) + remove_id)`：任务数随「完成速率 × 60s」增长，与
+    /// 64 条池容量无关（1k rps 就有约 6 万个存活任务）。现在第一次 `put` 在
+    /// 当前 runtime 里启动**一个**周期回收任务；之后所有 `put` 只入池。
+    fn put(self: &Arc<Self>, key: PoolKey, upstream: Upstream) {
         let now = Instant::now();
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let mut evicted: Vec<Upstream> = Vec::new();
@@ -848,15 +883,19 @@ impl HttpUpstreamPool {
             });
             let mut total: usize = map.values().map(Vec::len).sum();
             while total > POOL_MAX_IDLE_TOTAL {
-                let mut oldest: Option<(Instant, PoolKey, usize)> = None;
+                let mut oldest: Option<(Instant, u64, PoolKey, usize)> = None;
                 for (k, entries) in map.iter() {
                     for (i, e) in entries.iter().enumerate() {
-                        if oldest.as_ref().is_none_or(|(at, _, _)| e.idle_since < *at) {
-                            oldest = Some((e.idle_since, k.clone(), i));
+                        // 同一时刻入池的条目用 id 做确定性 tie-break。
+                        if oldest
+                            .as_ref()
+                            .is_none_or(|(at, old_id, _, _)| (e.idle_since, e.id) < (*at, *old_id))
+                        {
+                            oldest = Some((e.idle_since, e.id, k.clone(), i));
                         }
                     }
                 }
-                let Some((_, victim_key, victim_idx)) = oldest else {
+                let Some((_, _, victim_key, victim_idx)) = oldest else {
                     break;
                 };
                 if let Some(entries) = map.get_mut(&victim_key) {
@@ -869,33 +908,91 @@ impl HttpUpstreamPool {
             }
         }
         drop(evicted);
-        // 空闲 60 秒后由后台定时器精确移除本条；取走后 id 不再匹配，
-        // 迟到的定时器不会误删同 key 的新条目。惰性 `reap_locked` 是兜底。
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            let key = key.clone();
-            handle.spawn(async move {
-                tokio::time::sleep(POOL_IDLE_TIMEOUT).await;
-                http_upstream_pool().remove_id(&key, id);
-            });
-        }
+        self.ensure_reaper();
     }
 
-    fn remove_id(&self, key: &PoolKey, id: u64) {
-        let mut evicted: Vec<Upstream> = Vec::new();
+    /// 按 `pred` 摘掉池项；被摘下的流在锁外 drop（关闭对应 work-conn）。
+    fn drain_where(&self, mut pred: impl FnMut(&PoolKey) -> bool) -> Vec<Upstream> {
+        let mut evicted = Vec::new();
         {
             let mut map = self.lock();
-            let mut empty = false;
-            if let Some(entries) = map.get_mut(key) {
-                if let Some(pos) = entries.iter().position(|e| e.id == id) {
-                    evicted.push(entries.remove(pos).upstream);
+            map.retain(|key, entries| {
+                if pred(key) {
+                    evicted.extend(entries.drain(..).map(|e| e.upstream));
+                    false
+                } else {
+                    true
                 }
-                empty = entries.is_empty();
-            }
-            if empty {
-                map.remove(key);
-            }
+            });
+        }
+        evicted
+    }
+
+    /// 某条旧路由被新注册替换：摘掉它留下的全部空闲项。
+    fn purge_route(&self, route: &Arc<VhostRoute>) {
+        drop(self.drain_where(|k| Arc::ptr_eq(&k.route, route)));
+    }
+
+    /// `CloseProxy` / 同名重注册：摘掉该客户端该代理名在所有注册代次下的空闲项。
+    fn purge_proxy(&self, client: &Arc<ClientState>, proxy_name: &str) {
+        drop(self.drain_where(|k| {
+            Arc::ptr_eq(&k.route.client, client) && k.route.proxy_name == proxy_name
+        }));
+    }
+
+    /// 客户端断开：摘掉它名下全部代理的空闲项。
+    fn purge_client(&self, client: &Arc<ClientState>) {
+        drop(self.drain_where(|k| Arc::ptr_eq(&k.route.client, client)));
+    }
+
+    /// 在锁内扫一遍并回收已过期的空闲项（只由后台回收任务调用）。
+    fn reap_expired(&self) {
+        let now = Instant::now();
+        let mut evicted = Vec::new();
+        {
+            let mut map = self.lock();
+            Self::reap_locked(&mut map, now, &mut evicted);
         }
         drop(evicted);
+    }
+
+    /// 确保当前 tokio runtime 里有一个（且只有一个）周期回收任务。
+    ///
+    /// 任务不持有池项、也不捕获 `PoolKey`：只按固定周期扫一遍 `inner`（最多
+    /// 64 条），所以任务数与请求速率无关。任务随 runtime 关闭而结束，`Weak`
+    /// 令牌失效，下一个 runtime 首次 `put` 会重新启动一个；没有 runtime 时
+    /// 退化为 `take` / `put` 里的惰性过期。
+    fn ensure_reaper(self: &Arc<Self>) {
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let id = handle.id();
+        let token = Arc::new(());
+        {
+            let mut reapers = self.reapers.lock().unwrap_or_else(|e| e.into_inner());
+            // 清掉已结束 runtime 留下的失效令牌。
+            reapers.retain(|_, w| w.upgrade().is_some());
+            if reapers.contains_key(&id) {
+                return;
+            }
+            reapers.insert(id, Arc::downgrade(&token));
+            #[cfg(test)]
+            self.reaper_spawns.fetch_add(1, Ordering::Relaxed);
+        }
+        let pool = Arc::clone(self);
+        handle.spawn(async move {
+            let _token = token;
+            pool.reaper_loop().await;
+        });
+    }
+
+    async fn reaper_loop(self: Arc<Self>) {
+        let mut tick = tokio::time::interval(POOL_REAPER_INTERVAL);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tick.tick().await;
+            self.reap_expired();
+        }
     }
 
     #[cfg(test)]
@@ -911,15 +1008,55 @@ impl HttpUpstreamPool {
             .map(|entries| entries.into_iter().map(|e| e.upstream).collect())
             .unwrap_or_default()
     }
+
+    #[cfg(test)]
+    fn reaper_spawn_count(&self) -> u64 {
+        self.reaper_spawns.load(Ordering::Relaxed)
+    }
 }
 
-/// 复用连接在空闲期间是否还活着：0 时延探一次读。
+/// HTTP 上游池的失效钩子：由 [`VhostTable`] 在摘掉 / 替换路由**并释放写锁后**
+/// 调用（见 `vhost::router` 的锁顺序契约）。
+pub(super) fn purge_route_upstreams(route: &Arc<VhostRoute>) {
+    http_upstream_pool().purge_route(route);
+}
+
+/// 见 [`purge_route_upstreams`]：按客户端 + 代理名清掉所有注册代次。
+pub(super) fn purge_proxy_upstreams(client: &Arc<ClientState>, proxy_name: &str) {
+    http_upstream_pool().purge_proxy(client, proxy_name);
+}
+
+/// 见 [`purge_route_upstreams`]：客户端断开时清掉它名下全部代理。
+pub(super) fn purge_client_upstreams(client: &Arc<ClientState>) {
+    http_upstream_pool().purge_client(client);
+}
+
+/// 只 poll 一次 `fut`，**不注册任何定时器**。
 ///
-/// `timeout(Duration::ZERO, fill())` 会先 poll 一次 `fill` 再检查定时器：
-/// * 返回 `Elapsed` ⇒ 读 Pending ⇒ 连接没关、也没有多余数据；
-/// * `Ok(0)` ⇒ 对端已经关闭（stale）；
-/// * `Ok(n>0)` ⇒ 空闲时不该有数据（脏流，或上条响应多发了字节）⇒ 丢弃；
-/// * `Err(_)` ⇒ 读错误 ⇒ 丢弃。
+/// 旧实现用 `tokio::time::timeout(Duration::ZERO, fut)`：`timeout` 先 poll
+/// 业务 future，Pending 后还会 poll 一个零截止时间的 `Sleep`。Tokio 的定时器
+/// 轮会把零截止时间向上取整到下一个 tick，Windows 上要实际等一次 ~15ms 的
+/// 系统定时器 tick；每条复用请求有两次探活（取流时 `pooled_is_alive`、带
+/// 请求体时读响应头），平白多出 ~15–30ms。
+///
+/// 这里用 `poll_fn` 借当前任务的 waker 只 poll 一次：返回 `Poll::Pending`
+/// 时调用方按「连接仍存活 / 还没有响应头」处理，不等待任何东西（waker 仍
+/// 按正常 `.await` 的路径注册，不是 noop waker，所以不会丢就绪通知）。
+///
+/// 取消安全性：被探测的两个 future（`HttpIo::fill` / `read_head`）都是
+/// 取消安全的 —— `fill` 用 `read_buf` 直接写进 `self.buf`，`read_head` 只是
+/// 循环调用 `fill`；`Pending` 时没有字节丢失。
+async fn poll_once<F: Future>(fut: F) -> Poll<F::Output> {
+    let mut fut = pin!(fut);
+    std::future::poll_fn(|cx| Poll::Ready(fut.as_mut().poll(cx))).await
+}
+
+/// 复用连接在空闲期间是否还活着：非阻塞地 poll 一次读（不等定时器 tick）。
+///
+/// * `Ready(Ok(0))` ⇒ 对端已经关闭（stale）；
+/// * `Ready(Ok(n>0))` ⇒ 空闲时不该有数据（脏流，或上条响应多发了字节）⇒ 丢弃；
+/// * `Ready(Err(_))` ⇒ 读错误 ⇒ 丢弃；
+/// * `Pending` ⇒ 连接没关、也没有多余数据 ⇒ 视为存活。
 ///
 /// `HttpIo::fill` 用 `read_buf` 直接写进自己的缓冲，取消安全，所以探测
 /// 返回 Pending 时不会丢任何字节（包括加密 / 压缩流内部状态）。
@@ -927,11 +1064,11 @@ async fn pooled_is_alive(upstream: &mut Upstream) -> bool {
     if upstream.read.available() > 0 {
         return false;
     }
-    match tokio::time::timeout(Duration::ZERO, upstream.read.fill()).await {
-        Err(_) => true,
-        Ok(Ok(0)) => false,
-        Ok(Ok(_)) => false,
-        Ok(Err(_)) => false,
+    match poll_once(upstream.read.fill()).await {
+        Poll::Pending => true,
+        Poll::Ready(Ok(0)) => false,
+        Poll::Ready(Ok(_)) => false,
+        Poll::Ready(Err(_)) => false,
     }
 }
 
@@ -1006,7 +1143,7 @@ async fn forward_http_request<S>(
     io: &mut HttpIo<ReadHalf<S>>,
     visitor_out: &mut WriteHalf<S>,
     req: &HeadParts,
-    route: &VhostRoute,
+    route: &Arc<VhostRoute>,
     meta: &HttpForwardMeta<'_>,
 ) -> Result<bool>
 where
@@ -1136,23 +1273,24 @@ where
     let mut head_ready = false;
     let mut resp_lines: Option<Vec<String>> = None;
 
-    // 带请求体的复用连接：发完头先零时延探一眼对端。
+    // 带请求体的复用连接：发完头先非阻塞地 poll 一次对端（不注册定时器，
+    // 不能再用 `timeout(Duration::ZERO, …)` 等一个 ~15ms 的定时器 tick）。
     //   - 已 EOF / 读错 ⇒ 请求体尚未消费，返回 Stale；
     //   - 已收到响应头 ⇒ 先存下（早期响应），后面与请求体并发转发；
     //   - Pending ⇒ 什么都不丢，走下面的 select。
     if from_pool && req_has_body {
-        match tokio::time::timeout(Duration::ZERO, up.read_head()).await {
-            Err(_) => {}
-            Ok(Ok(Some(lines))) => {
+        match poll_once(up.read_head()).await {
+            Poll::Pending => {}
+            Poll::Ready(Ok(Some(lines))) => {
                 early_response = true;
                 head_ready = true;
                 resp_lines = Some(lines);
             }
-            Ok(Ok(None)) => {
+            Poll::Ready(Ok(None)) => {
                 debug!(%peer, "复用连接在发送请求体前已关闭，重试新连接");
                 return Ok(ForwardAttempt::Stale);
             }
-            Ok(Err(e)) => {
+            Poll::Ready(Err(e)) => {
                 debug!(%peer, "复用连接读响应头失败，重试新连接：{e:#}");
                 return Ok(ForwardAttempt::Stale);
             }
@@ -2634,6 +2772,16 @@ mod tests {
             "a.example.com",
             &["/"],
         )]));
+        spawn_vhost_http_with_table(table, registry, timeout).await
+    }
+
+    /// 同上，但路由表由调用方提供（便于在同一个访客连接上模拟 CloseProxy /
+    /// 同名重新注册）。
+    async fn spawn_vhost_http_with_table(
+        table: Arc<VhostTable>,
+        registry: Arc<Registry>,
+        timeout: Option<Duration>,
+    ) -> (DuplexStream, tokio::task::JoinHandle<anyhow::Result<()>>) {
         let (visitor, srv) = duplex(64 * 1024);
         let opts = VhostOpts::new(VhostKind::Http, false).with_timeout(timeout);
         let task = tokio::spawn(async move {
@@ -3167,6 +3315,9 @@ mod tests {
 
     /// 回归：空闲池跨访客共享 —— 访客 1 用 `Connection: close` 发完即关，
     /// 它留下的空闲后端连接应被访客 2 的下一条同路由请求直接复用。
+    ///
+    /// 两个访客必须共用同一张路由表 / 同一条 `VhostRoute`（生产里就是全局
+    /// `VhostTable`）：池 key 含注册身份，两个各自新建的路由对象算两次注册。
     #[tokio::test]
     async fn 空闲连接可被下一个访客复用() {
         let registry = Arc::new(Registry::unlimited());
@@ -3176,9 +3327,15 @@ mod tests {
             Box::pin(up_srv),
             nfrp_common::frp::WireVersion::V1,
         )));
+        let table = Arc::new(table_with(vec![route_of(
+            &client,
+            "web",
+            "a.example.com",
+            &["/"],
+        )]));
 
-        let (mut first_visitor, first_task) = spawn_vhost_http_stream(
-            client.clone(),
+        let (mut first_visitor, first_task) = spawn_vhost_http_with_table(
+            table.clone(),
             registry.clone(),
             Some(Duration::from_secs(5)),
         )
@@ -3198,7 +3355,7 @@ mod tests {
         drop(first_visitor);
 
         let (mut second_visitor, second_task) =
-            spawn_vhost_http_stream(client, registry, Some(Duration::from_secs(5))).await;
+            spawn_vhost_http_with_table(table, registry, Some(Duration::from_secs(5))).await;
         second_visitor
             .write_all(b"GET /two HTTP/1.1\r\nHost: a.example.com\r\n\r\n")
             .await
@@ -3563,5 +3720,216 @@ mod tests {
         assert_eq!(evicted.len(), 1, "超过 60s 的空闲项必须被回收");
         assert_eq!(map.get(&key).map(Vec::len), Some(1));
         assert_eq!(map[&key][0].id, 2, "未过期的条目应保留");
+    }
+
+    /// 等池里这个 key 的条目数达到 `expect`（最多等 2s）。
+    async fn wait_pool_len(key: &PoolKey, expect: usize) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while http_upstream_pool().len_for(key) != expect {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "等待池内 key 条目数={expect} 超时（当前 {}）",
+                http_upstream_pool().len_for(key)
+            );
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    }
+
+    /// Round 13 回归：`CloseProxy` + 同名 `NewProxy`（客户端 `localAddr` /
+    /// plugin 变了，但服务端可见的代理名、标志完全相同）之后，旧注册留在池里
+    /// 的空闲 work-conn **不能**被新路由复用 —— 它的 frpc 侧中继还连着旧
+    /// `localAddr`。这里旧后端保持存活（`old_backend` 不 drop），新请求必须
+    /// 去新后端的 work-conn。
+    #[tokio::test]
+    async fn 同名代理关闭后重新注册_旧空闲工作连接不得复用_旧后端仍存活() {
+        let registry = Arc::new(Registry::unlimited());
+        let client = dummy_client("run-pool-reregister");
+        let (old_srv, mut old_backend) = duplex(64 * 1024);
+        let (new_srv, mut new_backend) = duplex(64 * 1024);
+        for up_srv in [old_srv, new_srv] {
+            client.submit_work(crate::pool::WorkItem::new(FrpConn::new(
+                Box::pin(up_srv),
+                nfrp_common::frp::WireVersion::V1,
+            )));
+        }
+
+        let table = Arc::new(VhostTable::default());
+        let old_route = route_of(&client, "web", "a.example.com", &["/"]);
+        let old_key = PoolKey::for_route(&old_route);
+        table.register(old_route).expect("首次注册");
+        let (mut visitor, task) = spawn_vhost_http_with_table(
+            table.clone(),
+            registry.clone(),
+            Some(Duration::from_secs(5)),
+        )
+        .await;
+
+        // 第一条请求走旧后端；响应完整结束后旧工作连接进入空闲池。
+        visitor
+            .write_all(b"GET /one HTTP/1.1\r\nHost: a.example.com\r\n\r\n")
+            .await
+            .unwrap();
+        let req1 = read_until(&mut old_backend, b"\r\n\r\n", "旧后端收到第一条请求").await;
+        assert!(String::from_utf8_lossy(&req1).contains("GET /one HTTP/1.1"));
+        old_backend
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nold")
+            .await
+            .unwrap();
+        let resp1 = read_until(&mut visitor, b"old", "访客收到旧后端响应").await;
+        assert!(String::from_utf8_lossy(&resp1).starts_with("HTTP/1.1 200 OK"));
+        let pool = http_upstream_pool();
+        wait_pool_len(&old_key, 1).await;
+
+        // CloseProxy：摘掉旧路由。旧后端连接不关闭（old_backend 仍被持有）。
+        assert!(
+            table.remove_proxy(&client, "web"),
+            "CloseProxy 应摘掉旧路由"
+        );
+        assert_eq!(
+            pool.len_for(&old_key),
+            0,
+            "CloseProxy 必须同步清掉旧注册的空闲 work-conn（否则同名重注册会复用它）"
+        );
+
+        // NewProxy：同名、同域名，但客户端这次会连向新 localAddr。
+        let new_route = route_of(&client, "web", "a.example.com", &["/"]);
+        let new_key = PoolKey::for_route(&new_route);
+        assert!(
+            !Arc::ptr_eq(&old_key.route, &new_key.route),
+            "同名重新注册必须得到新的路由/注册代次身份"
+        );
+        table.register(new_route).expect("同名重新注册");
+        assert_eq!(pool.len_for(&new_key), 0);
+
+        // 第二条请求必须去新后端。旧实现会从池里取回旧 work-conn 打到旧后端。
+        visitor
+            .write_all(b"GET /two HTTP/1.1\r\nHost: a.example.com\r\n\r\n")
+            .await
+            .unwrap();
+        let req2 = read_until(&mut new_backend, b"\r\n\r\n", "新后端收到第二条请求").await;
+        assert!(
+            String::from_utf8_lossy(&req2).contains("GET /two HTTP/1.1"),
+            "重新注册后的请求应走新工作连接：{:?}",
+            String::from_utf8_lossy(&req2)
+        );
+
+        // 旧流已随池项清理而关闭：旧后端仍存活，但只会读到 EOF，不会收到 /two。
+        let mut old_buf = [0u8; 64];
+        let old_read =
+            tokio::time::timeout(Duration::from_millis(500), old_backend.read(&mut old_buf))
+                .await
+                .expect("旧后端不应再收到新注册的请求");
+        assert_eq!(
+            old_read.unwrap(),
+            0,
+            "旧工作连接应已随旧池项一起关闭，不能留着继续收新请求"
+        );
+
+        new_backend
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nnew")
+            .await
+            .unwrap();
+        let resp2 = read_until(&mut visitor, b"new", "访客收到新后端响应").await;
+        assert!(String::from_utf8_lossy(&resp2).starts_with("HTTP/1.1 200 OK"));
+        assert!(
+            !String::from_utf8_lossy(&resp2).contains("old"),
+            "响应不能来自旧后端：{:?}",
+            String::from_utf8_lossy(&resp2)
+        );
+        drop(visitor);
+        let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+    }
+
+    /// Round 13 回归：`put` 不再为每条空闲连接 spawn 一个 60s 定时任务。
+    /// 旧实现 64 次 `put` 会产生 64 个存活 Sleep 任务；现在只有 1 个周期回收
+    /// 任务，且过期清理由它完成（用暂停时钟快进，不真的等 60s）。
+    #[tokio::test(start_paused = true)]
+    async fn 空闲池不再每次put派生定时任务_单个回收任务负责过期() {
+        let pool = Arc::new(HttpUpstreamPool::new());
+        let client = dummy_client("run-pool-single-reaper");
+        let route = route_of(&client, "web", "a.example.com", &["/"]);
+        let key = PoolKey::for_route(&route);
+
+        let baseline = tokio::runtime::Handle::current()
+            .metrics()
+            .num_alive_tasks();
+        let mut peers = Vec::new();
+        for _ in 0..64 {
+            let (upstream, peer) = dummy_upstream();
+            peers.push(peer);
+            pool.put(key.clone(), upstream);
+        }
+        tokio::task::yield_now().await;
+        let after = tokio::runtime::Handle::current()
+            .metrics()
+            .num_alive_tasks();
+        assert_eq!(
+            pool.reaper_spawn_count(),
+            1,
+            "64 次 put 只应 spawn 一个回收任务（旧实现会 spawn 64 个）"
+        );
+        assert!(
+            after <= baseline + 1,
+            "put 不应为每条连接派生定时任务：baseline={baseline}, after={after}"
+        );
+        assert_eq!(pool.len_for(&key), POOL_MAX_IDLE_PER_KEY);
+
+        // 把这些空闲项回拨到超过 60s，回收任务的下一 tick 必须清掉它们。
+        {
+            let mut map = pool.lock();
+            let entries = map.get_mut(&key).expect("key 仍在池中");
+            for e in entries.iter_mut() {
+                e.idle_since -= POOL_IDLE_TIMEOUT + Duration::from_secs(1);
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(pool.len_for(&key), 0, "超时的空闲项必须被回收任务清理");
+
+        // 再 put 一次：回收任务还活着，不重复 spawn。
+        let (upstream, peer) = dummy_upstream();
+        peers.push(peer);
+        pool.put(key.clone(), upstream);
+        tokio::task::yield_now().await;
+        assert_eq!(pool.reaper_spawn_count(), 1);
+        assert_eq!(pool.len_for(&key), 1);
+        drop(peers);
+    }
+
+    /// Round 13 回归：复用探活必须是「poll 一次就返回」，不能再用
+    /// `timeout(Duration::ZERO, …)` 等一个 Tokio 定时器 tick（Windows 上约
+    /// 15ms）。20 次探活的平均耗时必须显著低于旧实现的 ~15ms/tick。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn 复用探活单次poll_不等待定时器tick() {
+        let (mut upstream, _peer) = dummy_upstream();
+        assert!(
+            pooled_is_alive(&mut upstream).await,
+            "安静的空闲连接（读 Pending）应视为存活"
+        );
+        let probes = 20u32;
+        let start = Instant::now();
+        for _ in 0..probes {
+            assert!(pooled_is_alive(&mut upstream).await, "空闲连接应视为存活");
+        }
+        let elapsed = start.elapsed();
+        let per_probe = elapsed / probes;
+        println!("复用探活 {probes} 次共 {elapsed:?}，平均 {per_probe:?}");
+        assert!(
+            per_probe < Duration::from_millis(2),
+            "复用探活等了定时器 tick：{probes} 次共 {elapsed:?}，平均 {per_probe:?}"
+        );
+    }
+
+    /// `poll_once` 对 Pending future 必须立刻返回 `Poll::Pending`，不等待。
+    #[tokio::test]
+    async fn poll_once_对_pending_future立即返回() {
+        let mut never = std::future::pending::<()>();
+        let start = Instant::now();
+        assert!(matches!(poll_once(&mut never).await, Poll::Pending));
+        assert!(
+            start.elapsed() < Duration::from_millis(10),
+            "poll_once 不应等待：{:?}",
+            start.elapsed()
+        );
     }
 }

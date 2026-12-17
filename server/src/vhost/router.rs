@@ -10,6 +10,8 @@
 //! `unregister_client`）拿写锁。持锁期间**不**获取任何其它锁（`ClientState`
 //! 的连接池锁、`Registry` 的锁都只在锁外调用），因此不存在与连接计数原子量
 //! 或连接池锁的嵌套关系。调用方也不得在持有其它锁时回调本模块。
+//! 需要失效 HTTP 上游连接池（`super::http::purge_*`）时，也一律在释放路由表
+//! 写锁之后调用 —— 路由表锁从不与 `HttpUpstreamPool` 的锁嵌套。
 //!
 //! 不变量：`inner.exact` / `inner.wildcard` 里的空 `Vec` 在注销路径上立即清掉，
 //! map 不堆只增不减的 key；`VhostRoute.client` 恒为服务端握手后持有的
@@ -490,6 +492,15 @@ impl VhostTable {
             }
         }
         // 只清理**自己**的旧路由（同一客户端 + 同名），不再误删别人的。
+        // 先把被替换的旧路由记下来：它们留在 HTTP 上游池里的空闲 work-conn
+        // 连着旧 localAddr，释放路由表写锁后要按路由身份清掉。
+        let replaced: Vec<Arc<VhostRoute>> = list
+            .iter()
+            .filter(|r| {
+                r.kind == route.kind && same_owner(r, &route) && r.proxy_name == route.proxy_name
+            })
+            .cloned()
+            .collect();
         list.retain(|r| {
             !(r.kind == route.kind && same_owner(r, &route) && r.proxy_name == route.proxy_name)
         });
@@ -500,6 +511,12 @@ impl VhostTable {
             g.group_rr.entry(scope).or_insert_with(|| AtomicU64::new(0));
         }
         g.prune_group_rr();
+        drop(g);
+        // 锁外清池：同一代理名 CloseProxy+NewProxy / 直接重发 NewProxy 后，
+        // 旧注册的池项不能被新路由复用（见 `PoolKey` 的说明）。
+        for old in replaced {
+            super::http::purge_route_upstreams(&old);
+        }
         Ok(())
     }
 
@@ -514,36 +531,46 @@ impl VhostTable {
     /// 的路由一起摘掉 —— 一次不需要任何权限的拒绝服务（B 的隧道在自己的客户端
     /// 还活着的情况下对外静默失效）。现在必须带客户端身份。
     pub fn remove_proxy(&self, client: &Arc<ClientState>, proxy_name: &str) -> bool {
-        let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        let mut removed = false;
-        for list in g.exact.values_mut() {
-            let before = list.len();
-            list.retain(|r| !(Arc::ptr_eq(&r.client, client) && r.proxy_name == proxy_name));
-            removed |= list.len() != before;
-        }
-        for list in g.wildcard.values_mut() {
-            let before = list.len();
-            list.retain(|r| !(Arc::ptr_eq(&r.client, client) && r.proxy_name == proxy_name));
-            removed |= list.len() != before;
-        }
-        g.exact.retain(|_, v| !v.is_empty());
-        g.wildcard.retain(|_, v| !v.is_empty());
-        g.prune_group_rr();
+        let removed = {
+            let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
+            let mut removed = false;
+            for list in g.exact.values_mut() {
+                let before = list.len();
+                list.retain(|r| !(Arc::ptr_eq(&r.client, client) && r.proxy_name == proxy_name));
+                removed |= list.len() != before;
+            }
+            for list in g.wildcard.values_mut() {
+                let before = list.len();
+                list.retain(|r| !(Arc::ptr_eq(&r.client, client) && r.proxy_name == proxy_name));
+                removed |= list.len() != before;
+            }
+            g.exact.retain(|_, v| !v.is_empty());
+            g.wildcard.retain(|_, v| !v.is_empty());
+            g.prune_group_rr();
+            removed
+        };
+        // 锁外清池：CloseProxy 之后旧注册的空闲 work-conn 仍连着旧 localAddr，
+        // 不能让同名重注册（或管理员 remove+add）复用。
+        super::http::purge_proxy_upstreams(client, proxy_name);
         removed
     }
 
     /// 客户端断开时清掉它注册的所有路由。
     pub fn unregister_client(&self, client: &Arc<ClientState>) {
-        let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        for list in g.exact.values_mut() {
-            list.retain(|r| !Arc::ptr_eq(&r.client, client));
+        {
+            let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
+            for list in g.exact.values_mut() {
+                list.retain(|r| !Arc::ptr_eq(&r.client, client));
+            }
+            for list in g.wildcard.values_mut() {
+                list.retain(|r| !Arc::ptr_eq(&r.client, client));
+            }
+            g.exact.retain(|_, v| !v.is_empty());
+            g.wildcard.retain(|_, v| !v.is_empty());
+            g.prune_group_rr();
         }
-        for list in g.wildcard.values_mut() {
-            list.retain(|r| !Arc::ptr_eq(&r.client, client));
-        }
-        g.exact.retain(|_, v| !v.is_empty());
-        g.wildcard.retain(|_, v| !v.is_empty());
-        g.prune_group_rr();
+        // 客户端断开：它名下所有代理的空闲 HTTP 上游流一并清掉（锁外）。
+        super::http::purge_client_upstreams(client);
     }
 
     /// 按域名 + 路径查路由（精确优先，其次通配）。
