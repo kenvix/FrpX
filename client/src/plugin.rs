@@ -1337,4 +1337,55 @@ mod tests {
         let _ = std::fs::remove_file(&key);
         let _ = std::fs::remove_dir(&dir);
     }
+
+    /// Round 10：未配 `crtPath` / `keyPath` 的入站 TLS 桥接插件不能报错；
+    /// 自动生成的自签 TLS 配置也必须按指纹缓存（同一配置复用同一个
+    /// `Arc<ServerConfig>`，否则每次连接都会重新生成证书、丢掉会话复用）。
+    #[test]
+    fn tls_bridge_without_cert_generates_and_reuses_in_memory_config() {
+        use std::time::SystemTime;
+
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let p = ProxyConfig {
+            name: format!("tls-nocert-{unique}"),
+            proxy_type: "xtcp".into(),
+            plugin: "https2http".into(),
+            plugin_local_addr: "127.0.0.1:1".into(),
+            // 两个都留空：官方合法配置（上游自动生成自签名证书）。
+            plugin_crt_path: String::new(),
+            plugin_key_path: String::new(),
+            ..Default::default()
+        };
+        let first = bridge_of(&p);
+        let second = bridge_of(&p);
+        assert!(
+            std::sync::Arc::ptr_eq(&inbound_tls(&first), &inbound_tls(&second)),
+            "空证书配置必须复用进程内缓存的自签名 TLS 配置"
+        );
+
+        // 只配一个仍要明确报错（不能静默生成自签让用户误以为证书生效）。
+        for (crt, key) in [("/tmp/only.crt", ""), ("", "/tmp/only.key")] {
+            let bad = ProxyConfig {
+                name: format!("tls-halfcert-{unique}"),
+                proxy_type: "xtcp".into(),
+                plugin: "https2http".into(),
+                plugin_local_addr: "127.0.0.1:1".into(),
+                plugin_crt_path: crt.into(),
+                plugin_key_path: key.into(),
+                ..Default::default()
+            };
+            let err = Plugin::from_proxy(&bad)
+                .expect("桥接插件应有构造结果")
+                .err()
+                .expect("只配一个证书路径必须报错");
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("crtPath") && msg.contains("keyPath"),
+                "报错应同时点出两个字段：{msg}"
+            );
+        }
+    }
 }

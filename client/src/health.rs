@@ -1,17 +1,18 @@
 //! 客户端侧的**健康检查**。
 //!
 //! frp 的健康检查由 frpc 自己做：它比谁都清楚内网服务是不是还活着。
-//! 判定不健康之后这里采取的做法是**停止为该代理提供工作连接** ——
-//! 服务端随后建工作连接会被直接拒掉，用户侧表现为连不上，
-//! 而不是连上一个"黑洞"。探测恢复后自动重新服务，无需重启。
+//! 判定不健康之后这里采取的做法与上游一致 —— **向服务端注销该代理**
+//! （会话循环发 `CloseProxy`），服务端随即把它从端口 / 域名 / 负载均衡组里
+//! 摘掉；探测恢复后再发一条 `NewProxy` 重新注册。只拒绝工作连接是不够的：
+//! 负载均衡组仍会把流量轮询到已经死掉的后端上，用户看到的就是连上立刻 EOF。
 //!
-//! 之所以不主动注销代理：注销要等服务端确认，期间用户照样会被分到这个
-//! 坏后端；而"拒绝工作连接"是即时生效的，恢复也同样即时。
+//! 健康状态是**进程级**的（跨重连保留）；本模块只维护状态并发布变化快照，
+//! 真正的控制消息由 `session` 在控制连接上发送（见 [`Monitor::subscribe`]）。
 
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use nfrp_common::config::ClientConfig;
-use tokio::{io::AsyncWriteExt, net::TcpStream};
+use tokio::{io::AsyncWriteExt, sync::watch, time::Instant};
 use tracing::{info, warn};
 
 /// 一次探测的结果记录。
@@ -22,26 +23,52 @@ struct State {
 }
 
 impl State {
-    /// 初始状态是健康的：刚启动就判死会让所有代理在第一次探测前不可用。
+    /// 初始状态是**待探测**（按不健康处理）。
+    ///
+    /// 与上游 `ProxyWrapper.health = 1` 一致：首次探测立即执行，成功之后
+    /// 该代理才会被注册到服务端。若初始就当健康，一个后端已经挂掉的代理
+    /// 会先被注册、再等满一个 `interval` 才被摘掉 —— 这期间的流量全打到
+    /// 死后端上。
     fn new() -> Self {
         Self {
-            healthy: true,
+            healthy: false,
             consecutive_failures: 0,
         }
     }
 }
 
+/// 健康快照：`配置里的原始代理名 -> 是否健康`。只含启用了健康检查的代理。
+pub type HealthSnapshot = HashMap<String, bool>;
+
 /// 全进程共享的健康状态表。
 pub struct Monitor {
     states: std::sync::Mutex<HashMap<String, State>>,
+    /// 每次状态翻转后的完整健康快照。
+    ///
+    /// 用 `watch` 而不是事件队列：只保留最新一份、发送端永不阻塞，探测任务
+    /// 不会被慢会话 / 满队列卡住；会话循环醒来后拿快照与上次比对，
+    /// 即便短时间内连续翻转也不会丢事件。
+    health: watch::Sender<HealthSnapshot>,
 }
 
 impl Monitor {
+    fn new() -> Arc<Self> {
+        let (health, _) = watch::channel(HealthSnapshot::new());
+        Arc::new(Self {
+            states: std::sync::Mutex::new(HashMap::new()),
+            health,
+        })
+    }
+
+    /// 仅测试：不启动探测任务，由测试直接 [`Monitor::record`] 确定性驱动状态。
+    #[cfg(test)]
+    pub(crate) fn detached() -> Arc<Self> {
+        Self::new()
+    }
+
     /// 按配置启动探测任务；没有配健康检查的代理不会出现在表里。
     pub fn start(cfg: &ClientConfig) -> Arc<Self> {
-        let m = Arc::new(Self {
-            states: std::sync::Mutex::new(HashMap::new()),
-        });
+        let m = Self::new();
         for p in &cfg.proxies {
             if p.health_check_type.is_empty() {
                 continue;
@@ -74,8 +101,9 @@ impl Monitor {
             let timeout = Duration::from_secs(p.health_check_timeout_s.max(1));
             tokio::spawn(async move {
                 info!(proxy = %p.name, kind = %p.health_check_type, "健康检查已启动");
+                // 与上游 `health.Monitor.checkWorker` 一致：**先探测、后等待**。
+                // 初次探测立即执行，探测成功就接管；失败则等一个 interval。
                 loop {
-                    tokio::time::sleep(interval).await;
                     let ok = match p.health_check_type.as_str() {
                         "http" => {
                             probe_http(
@@ -90,10 +118,22 @@ impl Monitor {
                         _ => probe_tcp(&p.local_addr, timeout, &dns_server).await,
                     };
                     mon.record(&wire, &p.name, ok, p.health_check_max_failed.max(1));
+                    tokio::time::sleep(interval).await;
                 }
             });
         }
+        // 初始快照里必须包含刚登记的 pending（不健康）状态：会话据此在
+        // 首次探测成功之前不注册该代理。
+        m.publish_snapshot();
         Arc::clone(&m)
+    }
+
+    /// 订阅健康快照（值在每次翻转后整体替换）。
+    ///
+    /// 会话循环在 `select!` 里等 `changed().await`，醒来后把快照与上一次
+    /// 见过的值比对，得到「哪些代理刚变健康 / 哪些刚变不健康」。
+    pub fn subscribe(&self) -> watch::Receiver<HealthSnapshot> {
+        self.health.subscribe()
     }
 
     /// 该代理现在能提供服务吗？没配健康检查的永远返回 true。
@@ -102,8 +142,13 @@ impl Monitor {
     }
 
     /// 记录一次探测结果；**只在状态翻转时打日志**，否则日志会被探测刷屏。
-    fn record(&self, wire: &str, name: &str, ok: bool, max_failed: u32) {
+    ///
+    /// 状态翻转时发布一份新快照唤醒会话循环（发 `CloseProxy` / `NewProxy`）。
+    /// `pub(crate)` 是为了让 `session` 的回归测试能确定性驱动状态，而不必
+    /// 依赖真实时钟等待探测。
+    pub(crate) fn record(&self, wire: &str, name: &str, ok: bool, max_failed: u32) {
         let mut g = self.lock();
+        let is_new = !g.contains_key(wire);
         let st = g.entry(wire.to_string()).or_default();
         let was = st.healthy;
         if ok {
@@ -124,6 +169,20 @@ impl Monitor {
         } else if !was && st.healthy {
             info!(proxy = %name, "健康检查恢复，重新提供服务");
         }
+        if is_new || was != st.healthy {
+            let snap: HealthSnapshot = g.iter().map(|(k, v)| (k.clone(), v.healthy)).collect();
+            self.health.send_replace(snap);
+        }
+    }
+
+    /// 把当前状态表整体发布成快照（构造 / 启动时用）。
+    fn publish_snapshot(&self) {
+        let snap: HealthSnapshot = self
+            .lock()
+            .iter()
+            .map(|(k, v)| (k.clone(), v.healthy))
+            .collect();
+        self.health.send_replace(snap);
     }
 
     /// 取状态表的锁；**锁被 poison 时照用不误**。
@@ -156,20 +215,29 @@ fn local_addr_port(addr: &str) -> Option<u16> {
 }
 
 /// TCP 探测：能连上就算活着（不发送任何数据，避免污染服务）。
+///
+/// 整个探测（**含 DNS 解析**）共享同一个 `timeout` 截止时刻；多地址交给
+/// [`nfrp_common::httpc::connect_happy_eyeballs`] 错峰拨号：首地址立即尝试，
+/// 之后每 250ms 补下一个，任一成功即返回。原先串行 `for addr { connect }`
+/// 时，首个黑洞地址会把整份 timeout 耗尽，后面明明可用的 A/AAAA 永远没机会。
 async fn probe_tcp(addr: &str, timeout: Duration, dns_server: &str) -> bool {
-    let Ok(addrs) = nfrp_common::dns::resolve_all_with(dns_server, addr).await else {
+    let deadline = Instant::now() + timeout;
+    let addrs = match tokio::time::timeout_at(
+        deadline,
+        nfrp_common::dns::resolve_all_with(dns_server, addr),
+    )
+    .await
+    {
+        Ok(Ok(addrs)) => addrs,
+        // DNS 超时 / 解析失败都算不健康；DNS 也计入 timeout 预算。
+        _ => return false,
+    };
+    if addrs.is_empty() {
         return false;
-    };
-    // 依次尝试全部 A/AAAA 答案；首个不可达不应让整个探测判死。
-    let fut = async {
-        for resolved in addrs {
-            if TcpStream::connect(resolved).await.is_ok() {
-                return true;
-            }
-        }
-        false
-    };
-    tokio::time::timeout(timeout, fut).await.unwrap_or(false)
+    }
+    nfrp_common::httpc::connect_happy_eyeballs(&addrs, Some(deadline))
+        .await
+        .is_ok()
 }
 
 /// HTTP 探测：**只有 2xx 才算活着**。
@@ -192,40 +260,48 @@ async fn probe_http(
     timeout: Duration,
     dns_server: &str,
 ) -> bool {
-    let Ok(addrs) = nfrp_common::dns::resolve_all_with(dns_server, addr).await else {
+    let deadline = Instant::now() + timeout;
+    let addrs = match tokio::time::timeout_at(
+        deadline,
+        nfrp_common::dns::resolve_all_with(dns_server, addr),
+    )
+    .await
+    {
+        Ok(Ok(addrs)) => addrs,
+        _ => return false,
+    };
+    if addrs.is_empty() {
+        return false;
+    }
+    // 连接同样走 Happy Eyeballs（含 DNS 在内的同一 deadline）；连上之后再
+    // 在**剩余预算**里发请求 / 读状态行。
+    let Ok(mut s) = nfrp_common::httpc::connect_happy_eyeballs(&addrs, Some(deadline)).await else {
         return false;
     };
     let fut = async {
-        for resolved in addrs {
-            let Ok(mut s) = TcpStream::connect(resolved).await else {
-                continue;
-            };
-            let req = build_probe_request(path, headers);
-            if s.write_all(req.as_bytes()).await.is_err() {
-                continue;
-            }
-            let mut buf = [0u8; 64];
-            // 只读状态行就够了，没必要把整个响应读完
-            let Ok(n) = tokio::io::AsyncReadExt::read(&mut s, &mut buf).await else {
-                continue;
-            };
-            let head = String::from_utf8_lossy(&buf[..n]).to_string();
-            let Some(code) = head
-                .split_whitespace()
-                .nth(1)
-                .and_then(|c| c.parse::<u16>().ok())
-            else {
-                continue;
-            };
-            // 严格 2xx，与官方 doHTTPCheck 一致
-            if (200..300).contains(&code) {
-                return true;
-            }
-            // 非 2xx 也换下一个地址试（可能是其中一个后端/地址族不可用）。
+        let req = build_probe_request(path, headers);
+        if s.write_all(req.as_bytes()).await.is_err() {
+            return false;
         }
-        false
+        let mut buf = [0u8; 64];
+        // 只读状态行就够了，没必要把整个响应读完
+        let Ok(n) = tokio::io::AsyncReadExt::read(&mut s, &mut buf).await else {
+            return false;
+        };
+        let head = String::from_utf8_lossy(&buf[..n]).to_string();
+        let Some(code) = head
+            .split_whitespace()
+            .nth(1)
+            .and_then(|c| c.parse::<u16>().ok())
+        else {
+            return false;
+        };
+        // 严格 2xx，与官方 doHTTPCheck 一致
+        (200..300).contains(&code)
     };
-    tokio::time::timeout(timeout, fut).await.unwrap_or(false)
+    tokio::time::timeout_at(deadline, fut)
+        .await
+        .unwrap_or(false)
 }
 
 /// 拼一次 HTTP 探测请求。
@@ -271,6 +347,7 @@ fn build_probe_request(path: &str, headers: &[nfrp_common::config::HttpHeader]) 
 mod tests {
     use super::*;
     use nfrp_common::config::ProxyConfig;
+    use std::net::Ipv4Addr;
 
     // ------------------------------------------------------------------
     // 探测请求构造（对齐官方 HTTPHeaders）
@@ -404,9 +481,7 @@ mod tests {
     }
 
     fn mon() -> Monitor {
-        Monitor {
-            states: std::sync::Mutex::new(HashMap::new()),
-        }
+        Arc::try_unwrap(Monitor::new()).unwrap_or_else(|_| unreachable!())
     }
 
     /// Round 9：插件代理的 `local_addr` 端口为 0 时不能去探 0 端口。
@@ -440,6 +515,77 @@ mod tests {
             m.is_healthy("plugin-zero"),
             "端口为 0 的插件代理不能因为探不到 127.0.0.1:0 而变不健康"
         );
+    }
+
+    /// Round 10：首个探测成功之前代理必须按**不健康**处理（与上游
+    /// `pw.health = 1` 一致），初始快照里也必须是 `false`，否则会话会在
+    /// 第一次探测前先把一个可能已经挂掉的后端注册上去。
+    #[tokio::test]
+    async fn health_checked_proxy_starts_pending_until_first_success() {
+        let mut cfg = ClientConfig::default();
+        cfg.proxies.push(ProxyConfig {
+            name: "pending".into(),
+            proxy_type: "tcp".into(),
+            // TEST-NET 地址：首次探测在测试窗口内不可能成功，状态保持 pending。
+            local_addr: "192.0.2.1:80".into(),
+            health_check_type: "tcp".into(),
+            health_check_interval_s: 10,
+            health_check_timeout_s: 1,
+            health_check_max_failed: 1,
+            ..Default::default()
+        });
+        let m = Monitor::start(&cfg);
+        assert!(!m.is_healthy("pending"), "首次探测成功前不能当健康");
+        let rx = m.subscribe();
+        assert_eq!(
+            rx.borrow().get("pending"),
+            Some(&false),
+            "初始快照必须把 pending 状态带给会话，会话据此先不注册"
+        );
+    }
+
+    /// Round 10：首次探测**立即执行**（不再先睡一个 interval）。否则默认
+    /// interval=10s 时，一个早已挂掉的后端会被注册并服务 10 秒才被摘掉。
+    #[tokio::test]
+    async fn first_probe_runs_immediately_and_notifies_subscribers() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let live = l.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = l.accept().await {
+                drop(stream);
+            }
+        });
+        let mut cfg = ClientConfig::default();
+        cfg.proxies.push(ProxyConfig {
+            name: "first-probe".into(),
+            proxy_type: "tcp".into(),
+            local_addr: live.to_string(),
+            health_check_type: "tcp".into(),
+            health_check_interval_s: 10,
+            health_check_timeout_s: 2,
+            health_check_max_failed: 1,
+            ..Default::default()
+        });
+        let m = Monitor::start(&cfg);
+        let mut rx = m.subscribe();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if m.is_healthy("first-probe") {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("首次探测应立即执行，而不是先等 10 秒 interval");
+        // 翻转还必须通过 watch 快照通知出来（会话靠它发 NewProxy）。
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while rx.borrow_and_update().get("first-probe") != Some(&true) {
+                rx.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("健康翻转后订阅端应被唤醒");
     }
 
     /// 端口为正数的普通代理仍要正常登记健康检查，跳过逻辑不能扩大化。
@@ -573,8 +719,8 @@ mod tests {
         );
     }
 
-    /// 最小 UDP DNS 应答器：任意 A 查询都回 127.0.0.1，AAAA 回空。
-    async fn spawn_mock_dns_loopback() -> std::net::SocketAddr {
+    /// 最小 UDP DNS 应答器：A 查询按给定顺序返回（AAAA 回空）。
+    async fn spawn_mock_dns_answers(answers: Vec<Ipv4Addr>) -> std::net::SocketAddr {
         let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let addr = sock.local_addr().unwrap();
         tokio::spawn(async move {
@@ -597,26 +743,32 @@ mod tests {
                 let qtype = u16::from_be_bytes([query[pos + 1], query[pos + 2]]);
                 let question = &query[12..pos + 5];
                 let answer = qtype == 1;
+                let count = if answer { answers.len() as u16 } else { 0 };
                 let mut resp = Vec::new();
                 resp.extend_from_slice(&query[..2]);
                 resp.extend_from_slice(&0x8180u16.to_be_bytes());
                 resp.extend_from_slice(&1u16.to_be_bytes());
-                resp.extend_from_slice(&(if answer { 1u16 } else { 0u16 }).to_be_bytes());
+                resp.extend_from_slice(&count.to_be_bytes());
                 resp.extend_from_slice(&0u16.to_be_bytes());
                 resp.extend_from_slice(&0u16.to_be_bytes());
                 resp.extend_from_slice(question);
-                if answer {
+                for ip in &answers {
                     resp.extend_from_slice(&[0xC0, 0x0C]);
                     resp.extend_from_slice(&1u16.to_be_bytes());
                     resp.extend_from_slice(&1u16.to_be_bytes());
                     resp.extend_from_slice(&60u32.to_be_bytes());
                     resp.extend_from_slice(&4u16.to_be_bytes());
-                    resp.extend_from_slice(&[127, 0, 0, 1]);
+                    resp.extend_from_slice(&ip.octets());
                 }
                 let _ = sock.send_to(&resp, peer).await;
             }
         });
         addr
+    }
+
+    /// 任意 A 查询都回 127.0.0.1，AAAA 回空。
+    async fn spawn_mock_dns_loopback() -> std::net::SocketAddr {
+        spawn_mock_dns_answers(vec![Ipv4Addr::LOCALHOST]).await
     }
 
     /// 回归（Round 9）：健康检查解析 `local_addr` 里的主机名时也要跟随
@@ -640,6 +792,93 @@ mod tests {
             )
             .await,
             "配了 dnsServer 时，健康检查必须能解析只在自定义 DNS 里的主机名"
+        );
+    }
+
+    /// Round 10：多地址解析里**首地址黑洞**时，后续地址必须还能在同一个
+    /// timeout 内被尝试。旧实现串行 `for addr { connect }`，首个黑洞地址
+    /// 会吃掉整个 timeout，明明有可用的 127.0.0.1 也会被判不健康。
+    #[tokio::test]
+    async fn tcp_probe_happy_eyeballs_beats_blackholed_first_answer() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let live = l.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = l.accept().await {
+                drop(stream);
+            }
+        });
+        // 192.0.2.1 在真实网络里是黑洞（本机实测 connect 要 ~21s）；若环境
+        // 直接回不可达也只会更快失败，不影响断言。
+        let dns =
+            spawn_mock_dns_answers(vec![Ipv4Addr::new(192, 0, 2, 1), Ipv4Addr::LOCALHOST]).await;
+        let started = std::time::Instant::now();
+        let ok = probe_tcp(
+            &format!("blackhole-first.invalid:{}", live.port()),
+            Duration::from_secs(3),
+            &dns.to_string(),
+        )
+        .await;
+        assert!(
+            ok,
+            "首地址黑洞时，后续可用的 127.0.0.1 必须被尝试（耗时 {:?}）",
+            started.elapsed()
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "必须在探测 timeout 内通过错峰拨号成功，实际 {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// HTTP 探测同样要多地址错峰：连上首地址之前就卡死时，后面的地址也要试。
+    #[tokio::test]
+    async fn http_probe_happy_eyeballs_beats_blackholed_first_answer() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let live = l.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = l.accept().await {
+                use tokio::io::AsyncReadExt;
+                let mut buf = [0u8; 1024];
+                let _ = s.read(&mut buf).await;
+                let _ = s
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                    .await;
+            }
+        });
+        let dns =
+            spawn_mock_dns_answers(vec![Ipv4Addr::new(192, 0, 2, 1), Ipv4Addr::LOCALHOST]).await;
+        let started = std::time::Instant::now();
+        let ok = probe_http(
+            &format!("blackhole-http.invalid:{}", live.port()),
+            "/",
+            &[],
+            Duration::from_secs(3),
+            &dns.to_string(),
+        )
+        .await;
+        assert!(ok, "HTTP 探测也必须能在首地址黑洞时回退到后续地址");
+        assert!(started.elapsed() < Duration::from_secs(3));
+    }
+
+    /// DNS 解析时间必须计入探测 timeout：自定义 DNS 不回包时，探测应在
+    /// timeout 附近返回，而不是先阻塞在 5 秒的 DNS 查询上再花一整份 timeout。
+    #[tokio::test]
+    async fn probe_timeout_covers_dns_resolution() {
+        // 绑一个 UDP 端口但从不回包：自定义 DNS 查询会一直等。
+        let silent_dns = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let dns = silent_dns.local_addr().unwrap();
+        let started = std::time::Instant::now();
+        let ok = probe_tcp(
+            "dns-silent.invalid:80",
+            Duration::from_millis(300),
+            &dns.to_string(),
+        )
+        .await;
+        assert!(!ok, "DNS 没有响应时探测必须判失败");
+        assert!(
+            started.elapsed() < Duration::from_millis(1500),
+            "DNS 解析必须计入 timeout（300ms），实际耗时 {:?}",
+            started.elapsed()
         );
     }
 }

@@ -16,7 +16,7 @@ use nfrp_common::{
     config::{ClientConfig, ProxyConfig},
     frp::{
         conn::{self, FrpConn},
-        msg::{self, FrpMessage, NewProxy, Ping},
+        msg::{self, CloseProxy, FrpMessage, NewProxy, Ping},
     },
     util,
 };
@@ -352,6 +352,113 @@ async fn handshake_once(
     .await
 }
 
+/// 对比前后两份健康快照，返回 `(需要重新注册的代理, 需要注销的代理)`，
+/// 元素是配置里的**原始代理名**。
+///
+/// 只处理仍在代理表里的代理：面板 / `ServerCmd` 已经删掉的代理即使监控
+/// 状态翻转也不该再向服务端发消息。没配健康检查的代理不会出现在快照里，
+/// 前后都按健康处理，不产生动作。
+fn health_changes(
+    prev: &health::HealthSnapshot,
+    next: &health::HealthSnapshot,
+    proxies: &registry::ProxyTable,
+) -> (Vec<String>, Vec<String>) {
+    let mut register = Vec::new();
+    let mut close = Vec::new();
+    for p in proxies.list() {
+        let was = prev.get(&p.name).copied().unwrap_or(true);
+        let now = next.get(&p.name).copied().unwrap_or(true);
+        if was == now {
+            continue;
+        }
+        if now {
+            register.push(p.name);
+        } else {
+            close.push(p.name);
+        }
+    }
+    (register, close)
+}
+
+/// 把健康状态翻转真正发到控制连接上，与上游 `proxy_wrapper.checkWorker` 一致：
+///
+/// * 不健康 → `CloseProxy`：服务端把该代理从端口 / 域名 / **负载均衡组**里
+///   摘掉，不会再往这个死后端上轮询；
+/// * 恢复 → 重新发 `NewProxy`：服务端重新注册它，流量重新可用。
+///
+/// 返回本次重新注册的代理名（注册窗口里调用方要把它们加进 `pending`
+/// 等 `NewProxyResp`）。`last_health` 在发消息前已更新：即便中途 `send_msg`
+/// 失败，本次会话也会结束重连，新会话会按最新状态重新对齐。
+async fn apply_health_changes(
+    conn: &mut FrpConn,
+    proxies: &registry::ProxyTable,
+    cfg: &ClientConfig,
+    hub: Option<&Arc<web::Hub>>,
+    last_health: &mut health::HealthSnapshot,
+    next_health: health::HealthSnapshot,
+) -> Result<Vec<String>> {
+    let (register, close) = health_changes(last_health, &next_health, proxies);
+    *last_health = next_health;
+    for name in &close {
+        let wire_name = util::add_user_prefix(&cfg.user, name);
+        info!(proxy = %name, "健康检查未通过：向服务端注销代理（CloseProxy）");
+        conn.send_msg(&FrpMessage::CloseProxy(CloseProxy {
+            proxy_name: wire_name,
+        }))
+        .await?;
+        if let Some(h) = hub {
+            h.note_proxy_err(name, "健康检查未通过，已向服务端注销");
+        }
+    }
+    for name in &register {
+        let Some(p) = proxies.get(name) else { continue };
+        let mut msg = NewProxy::from_config(&p, &cfg.user);
+        msg.use_encryption |= cfg.use_encryption;
+        msg.use_compression |= cfg.use_compression;
+        info!(proxy = %name, "健康检查恢复：重新向服务端注册代理（NewProxy）");
+        conn.send_msg(&FrpMessage::NewProxy(msg)).await?;
+    }
+    Ok(register)
+}
+
+/// 统一处理一条 `NewProxyResp`（首轮注册 / 健康恢复重注册共用）。
+fn note_new_proxy_resp(
+    r: &nfrp_common::frp::msg::NewProxyResp,
+    cfg: &ClientConfig,
+    proxies: &registry::ProxyTable,
+    health: &health::Monitor,
+    hub: Option<&Arc<web::Hub>>,
+) {
+    let raw = util::strip_user_prefix(&cfg.user, &r.proxy_name).to_string();
+    let local = resolve_uploaded_proxy(&cfg.user, &r.proxy_name, proxies)
+        .map(|(_, p)| p.local_addr.clone())
+        .unwrap_or_else(|| "?".to_string());
+    if !r.error.is_empty() {
+        error!(proxy = %raw, "代理注册失败：{}", r.error);
+        if let Some(h) = hub {
+            h.note_proxy_err(&raw, &r.error);
+        }
+        return;
+    }
+    // 恢复注册的响应到达前健康可能又翻转了：此时 CloseProxy 已经发出，
+    // 面板不能还显示「已注册」。
+    if health.is_healthy(&raw) {
+        info!(proxy = %raw, remote = %r.remote_addr, local, "代理注册成功");
+        if let Some(h) = hub {
+            h.note_proxy_ok(&raw);
+        }
+    } else {
+        warn!(
+            proxy = %raw,
+            remote = %r.remote_addr,
+            "代理注册成功，但健康检查已失败（已发送 CloseProxy）"
+        );
+        if let Some(h) = hub {
+            h.note_proxy_err(&raw, "健康检查未通过，已向服务端注销");
+        }
+    }
+}
+
 pub(crate) async fn run_session(deps: SessionDeps) -> Result<()> {
     // 解构出来而不是满篇写 `deps.cfg` —— 下面这段是本文件最长的一段代码，
     // 到处加前缀只会让它更难读。
@@ -529,7 +636,26 @@ pub(crate) async fn run_session(deps: SessionDeps) -> Result<()> {
     // 剥一层再查表；万一遇到不回显前缀的实现，strip 对不带前缀的名字也是恒等的。
     // 代理表由 `main` 建好传进来（与本地管理界面共用同一张），这里**不重建** ——
     // 重建会把界面上刚加进去的代理抹掉。
+    //
+    // 健康检查：先订阅状态变化并取一份快照。首轮**只注册当前健康的代理** ——
+    // 配了健康检查但首次探测还没成功（或已判定不健康）的先不注册，与上游
+    // `health = 1` 的初始状态一致；探测恢复后由主循环的 health 分支补发
+    // `NewProxy`，探测失败则发 `CloseProxy` 把它从服务端（及负载均衡组）摘掉。
+    let mut health_rx = health.subscribe();
+    let mut last_health = health_rx.borrow_and_update().clone();
+
+    let mut pending: std::collections::HashSet<String> = std::collections::HashSet::new();
     for p in &active_proxies {
+        if !last_health.get(&p.name).copied().unwrap_or(true) {
+            info!(
+                proxy = %p.name,
+                "健康检查尚未通过：暂不向服务端注册（恢复后自动注册）"
+            );
+            if let Some(h) = &hub {
+                h.note_proxy_err(&p.name, "健康检查未通过，暂未注册（恢复后自动注册）");
+            }
+            continue;
+        }
         let mut msg = NewProxy::from_config(p, &cfg.user);
         // 官方语义：`[transport].useEncryption` 是**客户端级**开关，作用于所有代理。
         // 代理级字段是 NFRP 的扩展（允许单条代理单独开），两者取或。
@@ -538,10 +664,9 @@ pub(crate) async fn run_session(deps: SessionDeps) -> Result<()> {
         msg.use_encryption |= cfg.use_encryption;
         msg.use_compression |= cfg.use_compression;
         conn.send_msg(&FrpMessage::NewProxy(msg)).await?;
+        pending.insert(p.name.clone());
     }
 
-    let mut pending: std::collections::HashSet<String> =
-        active_proxies.iter().map(|p| p.name.clone()).collect();
     while !pending.is_empty() {
         let event = tokio::select! {
             ev = tokio::time::timeout(Duration::from_secs(15), conn.recv_event()) => {
@@ -556,6 +681,22 @@ pub(crate) async fn run_session(deps: SessionDeps) -> Result<()> {
                 // 注册等待期间 visitor 已经可能发起打洞：请求必须立刻发出去，
                 // 否则要等全部 NewProxyResp 到齐才开始走控制连接。
                 conn.send_msg(&req).await?;
+                continue;
+            }
+            _ = health_rx.changed() => {
+                // 注册窗口期内健康状态也可能翻转：不健康 → CloseProxy；
+                // 恢复 → 补发 NewProxy 并纳入 pending 等它的响应。
+                let next = health_rx.borrow_and_update().clone();
+                let reg = apply_health_changes(
+                    &mut conn,
+                    &proxies,
+                    &cfg,
+                    hub.as_ref(),
+                    &mut last_health,
+                    next,
+                )
+                .await?;
+                pending.extend(reg);
                 continue;
             }
         };
@@ -573,22 +714,7 @@ pub(crate) async fn run_session(deps: SessionDeps) -> Result<()> {
             Some(FrpMessage::NewProxyResp(r)) => {
                 let raw = util::strip_user_prefix(&cfg.user, &r.proxy_name).to_string();
                 pending.remove(&raw);
-                let local = match resolve_uploaded_proxy(&cfg.user, &r.proxy_name, &proxies) {
-                    Some((_, p)) => p.local_addr.clone(),
-                    None => "?".to_string(),
-                };
-                if r.error.is_empty() {
-                    info!(proxy = %raw, remote = %r.remote_addr, local, "代理注册成功");
-                } else {
-                    error!(proxy = %raw, "代理注册失败：{}", r.error);
-                }
-                if let Some(h) = &hub {
-                    if r.error.is_empty() {
-                        h.note_proxy_ok(&raw);
-                    } else {
-                        h.note_proxy_err(&raw, &r.error);
-                    }
-                }
+                note_new_proxy_resp(&r, &cfg, &proxies, &health, hub.as_ref());
             }
             Some(FrpMessage::ReqWorkConn) => {
                 spawn_work_conn(
@@ -708,7 +834,10 @@ pub(crate) async fn run_session(deps: SessionDeps) -> Result<()> {
                         }
                         last_pong = std::time::Instant::now();
                     }
-                    FrpMessage::NewProxyResp(_) => {}
+                    // 健康恢复后补发的 NewProxy，或其它重注册路径的响应。
+                    FrpMessage::NewProxyResp(r) => {
+                        note_new_proxy_resp(&r, &cfg, &proxies, &health, hub.as_ref());
+                    }
                     // 面板下发的管理命令（增删代理）
                     FrpMessage::ServerCmd(cmd) => {
                         if !caps.server_cmd {
@@ -751,6 +880,21 @@ pub(crate) async fn run_session(deps: SessionDeps) -> Result<()> {
                     &cfg,
                 )
                 .await;
+            }
+            // 健康状态翻转：不健康 → CloseProxy（从服务端 / 负载均衡组摘掉），
+            // 恢复 → NewProxy（重新注册）。watch 快照不会丢翻转；这里拿着
+            // 控制连接独占权，发送顺序与状态变化顺序一致。
+            _ = health_rx.changed() => {
+                let next = health_rx.borrow_and_update().clone();
+                apply_health_changes(
+                    &mut conn,
+                    &proxies,
+                    &cfg,
+                    hub.as_ref(),
+                    &mut last_health,
+                    next,
+                )
+                .await?;
             }
             _ = ticker.tick() => {
                 let ts = util::now_unix_secs() as i64;
@@ -910,5 +1054,219 @@ mod tests {
             )
             .await
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // Round 10：健康状态翻转 → CloseProxy / NewProxy
+    // -----------------------------------------------------------------------
+
+    fn group_member_cfg(name: &str) -> ProxyConfig {
+        ProxyConfig {
+            name: name.into(),
+            proxy_type: "tcp".into(),
+            local_addr: "127.0.0.1:1".into(),
+            remote_port: 6200,
+            group: "g".into(),
+            group_key: "k".into(),
+            health_check_type: "tcp".into(),
+            health_check_interval_s: 1,
+            health_check_timeout_s: 1,
+            health_check_max_failed: 1,
+            ..Default::default()
+        }
+    }
+
+    /// 纯 diff：两个同组代理里只有变不健康的那一个会被 CloseProxy，恢复时
+    /// 也只重注册它；健康成员不会被误伤。没配健康检查 / 已被删掉的代理无动作。
+    #[test]
+    fn health_changes_only_touches_the_member_that_flipped() {
+        let proxies = registry::ProxyTable::from_iter([
+            group_member_cfg("healthy-member"),
+            group_member_cfg("dead-member"),
+        ]);
+        let mut prev = std::collections::HashMap::new();
+        prev.insert("healthy-member".to_string(), true);
+        prev.insert("dead-member".to_string(), true);
+        let mut next = prev.clone();
+        next.insert("dead-member".to_string(), false);
+
+        let (reg, close) = health_changes(&prev, &next, &proxies);
+        assert!(reg.is_empty(), "没有成员恢复时不该重注册：{reg:?}");
+        assert_eq!(close, vec!["dead-member".to_string()]);
+
+        // 恢复：只重新注册刚恢复的那个组成员。
+        let (reg, close) = health_changes(&next, &prev, &proxies);
+        assert_eq!(reg, vec!["dead-member".to_string()]);
+        assert!(close.is_empty());
+
+        // 没配健康检查的代理不出现在快照里 → 前后都按健康处理，无动作。
+        let empty = registry::ProxyTable::from_iter(std::iter::empty::<ProxyConfig>());
+        let (reg, close) = health_changes(
+            &std::collections::HashMap::new(),
+            &std::collections::HashMap::new(),
+            &proxies,
+        );
+        assert!(reg.is_empty() && close.is_empty());
+        // 已被面板 / ServerCmd 删掉的代理：快照翻转也不再向服务端发消息。
+        let (reg, close) = health_changes(&prev, &next, &empty);
+        assert!(reg.is_empty() && close.is_empty());
+    }
+
+    /// Round 10 回归（2 成员负载均衡组）：假服务端只做 v1 控制面握手 + 收消息。
+    /// 组里 `dead-member` 健康翻转时必须收到 `CloseProxy("alice.dead-member")`
+    /// （服务端据此把它从 PortGroup 摘掉，轮询不会再打到死后端），恢复后再
+    /// 收到同一成员的 `NewProxy` 重新加入组；健康成员全程不受影响。
+    #[tokio::test]
+    async fn health_transition_closes_and_reregisters_unhealthy_group_member() {
+        use nfrp_common::frp::conn::ServerAccept;
+        use nfrp_common::security::AuthProvider;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, mut seen) = tokio::sync::mpsc::unbounded_channel::<FrpMessage>();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("假服务端 accept");
+            let accepted = conn::server_handshake(
+                Box::pin(stream),
+                &AuthProvider::Token(String::new()),
+                "run-health-group",
+                0,
+            )
+            .await
+            .expect("假服务端握手");
+            let ServerAccept::Control { mut conn, .. } = accepted else {
+                panic!("应得到控制连接");
+            };
+            while let Ok(Some(m)) = conn.recv_msg().await {
+                if let FrpMessage::NewProxy(np) = &m {
+                    conn.send_msg(&FrpMessage::NewProxyResp(
+                        nfrp_common::frp::msg::NewProxyResp {
+                            proxy_name: np.proxy_name.clone(),
+                            remote_addr: "127.0.0.1:6200".into(),
+                            error: String::new(),
+                        },
+                    ))
+                    .await
+                    .expect("回 NewProxyResp");
+                }
+                let _ = tx.send(m);
+            }
+        });
+
+        let mut cfg = ClientConfig::default();
+        cfg.server_addr = "127.0.0.1".into();
+        cfg.server_port = port;
+        cfg.tls_enable = false;
+        cfg.tcp_mux = false;
+        cfg.pool_count = 0;
+        cfg.heartbeat_interval = 3600;
+        cfg.heartbeat_timeout = 7200;
+        cfg.user = "alice".into();
+        cfg.proxies.push(group_member_cfg("healthy-member"));
+        cfg.proxies.push(group_member_cfg("dead-member"));
+        let cfg = Arc::new(cfg);
+
+        // 不走真实探测（间隔是秒级），测试直接驱动健康状态。
+        let health = health::Monitor::detached();
+        health.record("healthy-member", "healthy-member", true, 1);
+        health.record("dead-member", "dead-member", true, 1);
+
+        let store = Arc::new(store::Store::from_config(&cfg).expect("默认配置不落盘"));
+        let proxies = registry::ProxyTable::from_iter(cfg.proxies.iter().cloned());
+        let (session_tx, _session_rx) =
+            tokio::sync::watch::channel::<Option<Arc<ClientSession>>>(None);
+        let session = tokio::spawn(run_session(SessionDeps {
+            cfg: cfg.clone(),
+            session_tx,
+            health: health.clone(),
+            logged_in_once: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            token_source: None,
+            store,
+            proxies,
+            hub: None,
+            previous_run_id: Arc::new(std::sync::Mutex::new(None)),
+        }));
+
+        async fn next_msg(rx: &mut tokio::sync::mpsc::UnboundedReceiver<FrpMessage>) -> FrpMessage {
+            tokio::time::timeout(Duration::from_secs(10), rx.recv())
+                .await
+                .expect("等控制消息超时")
+                .expect("假服务端通道关闭")
+        }
+
+        // 前提：首轮把组里的两个成员都注册上去。
+        let mut registered: Vec<String> = Vec::new();
+        for _ in 0..2 {
+            match next_msg(&mut seen).await {
+                FrpMessage::NewProxy(np) => {
+                    assert_eq!(np.proxy_type, "tcp");
+                    assert_eq!(np.group, "g", "两个成员应同属一个负载均衡组");
+                    assert_eq!(np.group_key, "k");
+                    registered.push(np.proxy_name);
+                }
+                other => panic!("首轮应先注册两个组成员，实际收到 {}", other.name()),
+            }
+        }
+        registered.sort();
+        assert_eq!(
+            registered,
+            vec![
+                "alice.dead-member".to_string(),
+                "alice.healthy-member".to_string()
+            ],
+            "前提：2 成员组都已注册"
+        );
+
+        // 不健康：只注销 dead-member；服务端收到 CloseProxy 会把它从 PortGroup 摘掉。
+        health.record("dead-member", "dead-member", false, 1);
+        match next_msg(&mut seen).await {
+            FrpMessage::CloseProxy(c) => {
+                assert_eq!(
+                    c.proxy_name, "alice.dead-member",
+                    "CloseProxy 必须用带 user 前缀的线上全名"
+                );
+                registered.retain(|n| n != &c.proxy_name);
+            }
+            other => panic!(
+                "dead-member 变不健康应收到 CloseProxy，实际收到 {}",
+                other.name()
+            ),
+        }
+        assert_eq!(
+            registered,
+            vec!["alice.healthy-member".to_string()],
+            "组里只剩健康成员，负载均衡不会再轮询到死后端"
+        );
+
+        // 恢复：重新注册 dead-member，回到 2 成员组。
+        health.record("dead-member", "dead-member", true, 1);
+        match next_msg(&mut seen).await {
+            FrpMessage::NewProxy(np) => {
+                assert_eq!(np.proxy_name, "alice.dead-member");
+                assert_eq!(np.group, "g");
+                registered.push(np.proxy_name);
+            }
+            other => panic!(
+                "dead-member 恢复后应重新收到 NewProxy，实际收到 {}",
+                other.name()
+            ),
+        }
+        registered.sort();
+        assert_eq!(
+            registered.len(),
+            2,
+            "恢复后 dead-member 应重新加入组：{registered:?}"
+        );
+
+        // 等一小会儿确认没有多发的 NewProxy / CloseProxy 误伤健康成员。
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            seen.try_recv().is_err(),
+            "健康成员不应被重复注册或注销，也不应有多余控制消息"
+        );
+
+        session.abort();
+        let _ = session.await;
+        let _ = tokio::time::timeout(Duration::from_secs(3), server).await;
     }
 }

@@ -42,7 +42,7 @@ use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
 use nfrp_common::frp::stream::{BoxStream, PrefixedStream};
-use nfrp_common::frp::tls::{client_config, server_config_from_pem};
+use nfrp_common::frp::tls::{client_config, server_config, server_config_from_pem};
 use nfrp_common::http_relay::{
     body_length, connection_tokens, has_no_body, is_chunked, relay_body, relay_request_body,
     wants_keep_alive, wants_upgrade, HeadParts, HttpIo, HOP_BY_HOP,
@@ -649,18 +649,29 @@ pub fn build(kind: &str, p: &nfrp_common::config::ProxyConfig) -> Result<Bridge>
     }
 }
 
-/// 这三个插件要在 frpc 侧终止 TLS，所以证书是**必须**的。
+/// 这三个插件要在 frpc 侧终止 TLS。证书语义对齐上游 `transport.NewServerTLSConfig`：
 ///
-/// 不提前拦的话，用户忘了配 `crtPath` 会看到"读取 PEM 文件失败"（路径是空的），
-/// 完全猜不到是缺配置。
+/// * `crtPath` / `keyPath` **都留空** → 自动生成一张自签名证书（进程内缓存，
+///   复用 [`nfrp_common::frp::tls::server_config`]；上游 `httpsserver.New`
+///   也是看到空路径就调 `NewServerTLSConfig` 走随机自签）。官方配置里这两个
+///   字段都是可选的，很多 `https2http` / `https2https` / `tls2raw` 配置
+///   根本不写证书；此前这里一律报错，导致官方合法配置 100% 不可用；
+/// * **只配了其中一个** → 明确报错（与 `transport.tls` 的 cert/key 口径一致）。
 fn load_inbound_tls(kind: &str, c: &BridgeConfig) -> Result<Arc<rustls::ServerConfig>> {
-    if c.crt_path.trim().is_empty() || c.key_path.trim().is_empty() {
-        bail!(
-            "插件 {kind} 要在 frpc 这一侧终止 TLS，必须同时配置 crtPath 和 keyPath\
-             （证书与私钥是本地服务用的，不是 frps 的）"
-        );
+    let crt = c.crt_path.trim();
+    let key = c.key_path.trim();
+    match (crt.is_empty(), key.is_empty()) {
+        // 两个都没配：与上游一致，自动生成自签名证书。`server_config()`
+        // 内部已经按进程缓存了 rcgen 生成的证书 / rustls ServerConfig，
+        // 多个代理、多次连接共用同一份（TLS 1.3 session ticket 密钥稳定）。
+        (true, true) => server_config().context("生成插件入站 TLS 的自签名证书失败"),
+        (false, false) => server_config_from_pem(crt, key),
+        _ => bail!(
+            "插件 {kind} 的 crtPath 与 keyPath 必须同时配置（或都留空以自动生成自签名证书）；\
+             当前只配了 {}（证书与私钥是本地服务用的，不是 frps 的）",
+            if crt.is_empty() { "keyPath" } else { "crtPath" }
+        ),
     }
-    server_config_from_pem(c.crt_path.trim(), c.key_path.trim())
 }
 
 /// 从 `host:port` 里取出主机名（IPv6 的方括号也要剥掉）。
@@ -1555,6 +1566,90 @@ mod tests {
         assert!(String::from_utf8(out)
             .unwrap()
             .starts_with("HTTP/1.1 200 OK"));
+    }
+
+    /// Round 10：官方配置里 `crtPath` / `keyPath` 都是可选项；两者都不写时
+    /// 上游 `httpsserver.New` 会走 `NewServerTLSConfig` 自动生成自签证书。
+    /// 此前这里直接报「必须同时配置 crtPath 和 keyPath」，官方合法配置
+    /// 每次连接都握手失败（EOF）。
+    #[tokio::test]
+    async fn 端到端_https2http_未配证书时自动生成自签证书() {
+        let (up, got) = fake_upstream(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nHELLO").await;
+        let c = cfg_to(up); // crt_path / key_path 都是空
+        let b = Bridge::https2http(c).expect("空证书应自动生成自签名配置，而不是报错");
+        assert!(b.inbound_tls().is_some(), "必须真的装上了入站 TLS 配置");
+
+        let (cli, srv) = tokio::io::duplex(64 * 1024);
+        let task = tokio::spawn(async move {
+            let ctx = real_ctx();
+            b.serve(Box::pin(srv), Vec::new(), &ctx).await
+        });
+        // 客户端默认不校验证书（与官方 frpc 一致），能握手即证明自签证书生效。
+        let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+        let tls = TlsConnector::from(nfrp_common::frp::tls::client_config().unwrap())
+            .connect(name, cli)
+            .await
+            .expect("空证书插件应能完成 TLS 握手");
+        let mut tls = Box::pin(tls);
+        write_req(
+            &mut tls,
+            b"GET / HTTP/1.1\r\nHost: vhost.example.com\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        let out = read_resp(&mut tls).await;
+        task.await.unwrap().unwrap();
+
+        let up_req = String::from_utf8(got.await.unwrap()).unwrap();
+        assert!(up_req.starts_with("GET / HTTP/1.1"), "{up_req}");
+        let resp = String::from_utf8(out).unwrap();
+        assert!(resp.starts_with("HTTP/1.1 200 OK"), "{resp}");
+        assert!(resp.ends_with("HELLO"), "{resp}");
+    }
+
+    /// 三个入站 TLS 插件都支持「两个路径都空」；`https2https` / `tls2raw`
+    /// 与 `https2http` 共用同一个 `load_inbound_tls` 分支，不能只修一个。
+    #[test]
+    fn 三个入站tls插件都接受空证书路径() {
+        for kind in ["https2http", "https2https", "tls2raw"] {
+            let res = match kind {
+                "https2http" => Bridge::https2http(cfg_to("127.0.0.1:1".parse().unwrap())),
+                "https2https" => Bridge::https2https(cfg_to("127.0.0.1:1".parse().unwrap())),
+                _ => Bridge::tls2raw(cfg_to("127.0.0.1:1".parse().unwrap())),
+            };
+            if let Err(e) = res {
+                panic!("{kind} 空证书应自动生成自签配置：{e:#}");
+            }
+        }
+    }
+
+    /// 只配其中一个路径时必须明确报错，不能静默退回自签（避免用户以为
+    /// 自己提供的证书生效了）。
+    #[test]
+    fn 入站tls只配一个证书路径时明确报错() {
+        for (kind, crt_only) in [
+            ("https2http", true),
+            ("https2http", false),
+            ("https2https", true),
+            ("tls2raw", false),
+        ] {
+            let mut c = cfg_to("127.0.0.1:1".parse().unwrap());
+            if crt_only {
+                c.crt_path = "only-crt.pem".into();
+            } else {
+                c.key_path = "only-key.pem".into();
+            }
+            let err = match kind {
+                "https2http" => Bridge::https2http(c).err(),
+                "https2https" => Bridge::https2https(c).err(),
+                _ => Bridge::tls2raw(c).err(),
+            }
+            .expect("只配一个路径必须报错");
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("crtPath") && msg.contains("keyPath"),
+                "{kind} 的报错要同时点出两个字段：{msg}"
+            );
+        }
     }
 
     #[tokio::test]
