@@ -257,6 +257,9 @@ impl Bridge {
                     if n? == 0 {
                         return Ok(None);
                     }
+                    if io.available() > 32 * 1024 * 1024 {
+                        bail!("等待上游响应时客户端缓冲超过 32 MiB");
+                    }
                     // 读到的字节安全留在 io.buf；继续等上游或 EOF，不会忙等
                     // （fill 直接 read_buf，缓冲区已有数据也不会立即返回）。
                 }

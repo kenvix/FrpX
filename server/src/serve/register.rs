@@ -103,8 +103,8 @@ pub(crate) async fn register_proxy(
     //
     // `remote_port == 0` 时不在这里拦：交给 register_tcp / register_udp 报
     // "必须指定 remote_port"，那条错误信息比"端口 0 不在白名单"有用得多。
-    if matches!(m.proxy_type.as_str(), "tcp" | "udp") && m.remote_port != 0 {
-        if !cfg.port_allowed(m.remote_port) {
+    if matches!(m.proxy_type.as_str(), "tcp" | "udp") {
+        if m.remote_port != 0 && !cfg.port_allowed(m.remote_port) {
             anyhow::bail!(
                 "远端端口 {} 不在服务端 allowPorts 白名单内（已允许：{}）",
                 m.remote_port,
@@ -219,12 +219,18 @@ async fn register_tcp(
     //   `net.Listen(..., ProxyBindAddr, ...)`；留空 = `bindAddr`）。
     let proxy_host = cfg.effective_proxy_bind_addr();
     let requested_port = m.remote_port;
+    let role = registry.security().role_for(&client.user)?;
     let mut tried: Vec<u16> = Vec::new();
     loop {
         let remote_port = if requested_port == 0 {
-            registry
+            let candidate = registry
                 .pick_free_allowed_port(&cfg.allow_ports, &tried)
-                .ok_or_else(|| anyhow!("no available port"))?
+                .ok_or_else(|| anyhow!("no available port"))?;
+            if !role.allow_port(candidate) {
+                tried.push(candidate);
+                continue;
+            }
+            candidate
         } else {
             requested_port
         };
@@ -299,12 +305,18 @@ async fn register_udp(
     //   `ResolveUDPAddr(..., ProxyBindAddr, ...)`；留空 = `bindAddr`）。
     let proxy_host = cfg.effective_proxy_bind_addr();
     let requested_port = m.remote_port;
+    let role = registry.security().role_for(&client.user)?;
     let mut tried: Vec<u16> = Vec::new();
     loop {
         let remote_port = if requested_port == 0 {
-            registry
+            let candidate = registry
                 .pick_free_allowed_port(&cfg.allow_ports, &tried)
-                .ok_or_else(|| anyhow!("no available port"))?
+                .ok_or_else(|| anyhow!("no available port"))?;
+            if !role.allow_port(candidate) {
+                tried.push(candidate);
+                continue;
+            }
+            candidate
         } else {
             requested_port
         };

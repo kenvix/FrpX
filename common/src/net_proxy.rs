@@ -71,8 +71,13 @@ pub async fn connect(
             if scheme == "https" {
                 let name = rustls::pki_types::ServerName::try_from(phost.clone())
                     .map_err(|e| anyhow!("无效的代理主机名 {phost}：{e:?}"))?;
-                let cfg = crate::frp::tls::client_config()
-                    .context("构造 TLS 配置失败（https 代理）")?;
+                // 官方 `libnet.ParseProxyURL` 对 https 代理用 Go 默认
+                // `tls.Config{}`（校验系统根）；不能用跳过校验的 frp
+                // 控制通道 client_config()。
+                let cfg = crate::frp::tls::client_config_verifying_official(
+                    "", "", "", "", true,
+                )
+                .context("构造 TLS 配置失败（https 代理）")?;
                 stream = Box::pin(
                     tokio_rustls::TlsConnector::from(cfg)
                         .connect(name, stream)

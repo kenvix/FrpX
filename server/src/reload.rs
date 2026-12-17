@@ -61,7 +61,9 @@ pub fn apply_dynamic(
             None => out.fields.push("log_level"),
         }
     }
-    if old.dashboard_user != new.dashboard_user || old.dashboard_pwd != new.dashboard_pwd {
+    let old_dashboard_creds = old.effective_dashboard_creds();
+    let new_dashboard_creds = new.effective_dashboard_creds();
+    if old_dashboard_creds != new_dashboard_creds {
         // 安全闸门：**绝不能**在热重载里把鉴权改成"无"，
         // 只要面板监听在非回环地址上。
         //
@@ -100,7 +102,7 @@ pub fn apply_dynamic(
         //
         // 现在改用**唯一判据** `has_dashboard_creds()`（见下），
         //   四处共用同一份语义，杜绝"同一判定各写一遍"。
-        let clears_creds = !dashboard_auth_enabled(&new.dashboard_user, &new.dashboard_pwd);
+        let clears_creds = !dashboard_auth_enabled(&new_dashboard_creds.0, &new_dashboard_creds.1);
         if clears_creds && dashboard_exposed_after_reload(old, new) {
             warn!(
                 "热重载被拒：{} 不允许在运行期把 dashboard_user 清空。已保持原有面板鉴权不变。\
@@ -111,7 +113,7 @@ pub fn apply_dynamic(
             *g = if clears_creds {
                 None
             } else {
-                Some((new.dashboard_user.clone(), new.dashboard_pwd.clone()))
+                Some(new_dashboard_creds.clone())
             };
             if clears_creds {
                 // 走到这里说明面板只监听回环（或压根没开），关闭鉴权是安全的，
@@ -271,10 +273,13 @@ pub use nfrp_common::config::{dashboard_auth_enabled, has_dashboard_creds};
 /// 四个条件全部要正确取到"运行期真实值"才算对 —— H2就是
 ///   其中第三个条件取错了来源。
 pub fn dashboard_is_exposed(cfg: &ServerConfig) -> bool {
-    cfg.dashboard_port.is_some()
+    cfg.effective_dashboard_port().is_some()
         // 同时看用户名与密码，不再只看用户名。
-        && !has_dashboard_creds(&cfg.dashboard_user, &cfg.dashboard_pwd)
-        && !nfrp_common::util::is_loopback_addr(&cfg.bind_addr)
+        && {
+            let (u, p) = cfg.effective_dashboard_creds();
+            !has_dashboard_creds(&u, &p)
+        }
+        && !nfrp_common::util::is_loopback_addr(cfg.effective_dashboard_addr())
         && !cfg.allow_insecure_dashboard
 }
 
@@ -352,6 +357,8 @@ fn live_view(live: &ServerConfig, new: &ServerConfig) -> ServerConfig {
     effective.dashboard_port = live.dashboard_port;
     // 它只在启动期被读，属"需重启"，取 new 会被绕过。
     effective.allow_insecure_dashboard = live.allow_insecure_dashboard;
+    effective.web_server.port = live.web_server.port;
+    effective.web_server.addr = live.web_server.addr.clone();
     effective
 }
 
@@ -432,6 +439,8 @@ pub async fn watch(
         }
         live.dashboard_user = new.dashboard_user.clone();
         live.dashboard_pwd = new.dashboard_pwd.clone();
+        live.web_server.user = new.web_server.user.clone();
+        live.web_server.password = new.web_server.password.clone();
         current = Arc::new(live);
     }
 }

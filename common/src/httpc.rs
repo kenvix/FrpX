@@ -176,6 +176,13 @@ async fn request_inner(
         "{method} {request_target} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nAccept: application/json\r\n",
         target.host_header()
     );
+    if via_proxy && !target.tls {
+        if let Ok(proxy) = Url::parse(&opts.proxy_url) {
+            if let Some(auth) = proxy.proxy_auth_header() {
+                req.push_str(&format!("Proxy-Authorization: {auth}\r\n"));
+            }
+        }
+    }
     for (k, v) in headers {
         req.push_str(&format!("{k}: {v}\r\n"));
     }
@@ -241,7 +248,11 @@ async fn connect_via_proxy(hostport: &str, target: &Url, opts: &Options) -> Resu
     }
 
     if target.tls {
-        let req = format!("CONNECT {hostport} HTTP/1.1\r\nHost: {hostport}\r\n\r\n");
+        let auth_line = proxy
+            .proxy_auth_header()
+            .map(|a| format!("Proxy-Authorization: {a}\r\n"))
+            .unwrap_or_default();
+        let req = format!("CONNECT {hostport} HTTP/1.1\r\nHost: {hostport}\r\n{auth_line}\r\n");
         stream.write_all(req.as_bytes()).await?;
         stream.flush().await.ok();
         let head = read_until_headers_end(&mut stream).await?;
@@ -385,6 +396,7 @@ pub struct Url {
     pub port: Option<u16>,
     pub tls: bool,
     path_and_query: String,
+    userinfo: Option<String>,
 }
 
 impl Url {
@@ -424,10 +436,10 @@ impl Url {
         // authority 内找（path/query 里的 @ 不能把主机名截掉）。
         let split_at = rest.find(['/', '?', '#']).unwrap_or(rest.len());
         let (authority_full, tail) = rest.split_at(split_at);
-        let authority = authority_full
-            .rsplit_once('@')
-            .map(|(_, a)| a)
-            .unwrap_or(authority_full);
+        let (userinfo, authority) = match authority_full.rsplit_once('@') {
+            Some((u, a)) => (Some(percent_decode(u)), a),
+            None => (None, authority_full),
+        };
         let owned_path;
         let path = if tail.is_empty() || tail.starts_with('#') {
             "/"
@@ -463,7 +475,20 @@ impl Url {
             } else {
                 path.to_string()
             },
+            userinfo,
         })
+    }
+
+    pub fn proxy_auth_header(&self) -> Option<String> {
+        use base64::Engine as _;
+        let u = self.userinfo.as_ref()?;
+        if u.is_empty() {
+            return None;
+        }
+        Some(format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode(u.as_bytes())
+        ))
     }
 
     pub fn path_and_query(&self) -> &str {
@@ -539,6 +564,33 @@ fn read_pem_certs(path: &str) -> Result<Vec<CertificateDer<'static>>> {
 }
 
 /// form 编码用的百分号转义（`application/x-www-form-urlencoded`）。
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(h), Some(l)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push(h * 16 + l);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
 fn percent_encode(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {

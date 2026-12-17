@@ -206,7 +206,15 @@ pub async fn accept_as_provider(
             #[cfg(feature = "kcp")]
             {
                 let sock = UdpSocket::from_std(raw).context("包装 KCP socket 失败")?;
-                let s = kcp_accept(sock, &rd.candidates, expect_ip, sid, PUNCH_TIMEOUT).await?;
+                let s = kcp_accept(
+                    sock,
+                    &rd.candidates,
+                    expect_ip,
+                    sid,
+                    PUNCH_TIMEOUT,
+                    kcp::conv_from_sid(sid),
+                )
+                .await?;
                 let mut s = P2PStream::Kcp(s);
                 greet_server(&mut s, sid, secret_key).await?;
                 s
@@ -613,9 +621,12 @@ async fn official_make_hole(
 async fn official_visitor(route: &P2PRoute, target: &str, secret_key: &str) -> Result<P2PStream> {
     let (sock, mapped) = official_prepare(&route.stun_servers).await?;
     let txn = nfrp_common::util::new_run_id();
+    let ts = nfrp_common::util::now_unix_secs() as i64;
     let req = NatHoleVisitor {
         transaction_id: txn.clone(),
         proxy_name: target.to_string(),
+        sign_key: nfrp_common::frp::msg::auth_key(secret_key, ts),
+        timestamp: ts,
         protocol: match route.transport {
             Transport::Quic => "quic".to_string(),
             Transport::Kcp => "kcp".to_string(),
@@ -652,17 +663,30 @@ async fn official_connect(
     if resp.protocol == "kcp" {
         #[cfg(feature = "kcp")]
         {
-            let conv = kcp::conv_from_sid(&resp.sid);
+            // 官方 NatHole 的 KCP 会话固定用 conv=1，并在上面再跑 yamux。
+            let conv = 1;
+            let keepalive = nfrp_common::frp::mux::MuxKeepalive::from_secs(10);
             if visitor {
-                return Ok(P2PStream::Kcp(kcp::KcpStream::spawn(
-                    Arc::new(sock),
-                    raddr,
-                    conv,
-                    None,
-                )));
+                let kcp_stream = kcp::KcpStream::spawn(Arc::new(sock), raddr, conv, None);
+                let session =
+                    nfrp_common::frp::mux::MuxSession::new(Box::pin(kcp_stream), keepalive);
+                let stream = session.open_stream().await?;
+                return Ok(P2PStream::Mux {
+                    stream,
+                    _keep: Box::new(session),
+                });
             }
-            let s = kcp_accept(sock, &[raddr], Some(raddr.ip()), &resp.sid, PUNCH_TIMEOUT).await?;
-            return Ok(P2PStream::Kcp(s));
+            let kcp_stream =
+                kcp_accept(sock, &[raddr], Some(raddr.ip()), "", PUNCH_TIMEOUT, conv).await?;
+            let mut acceptor = nfrp_common::frp::mux::serve(Box::pin(kcp_stream), keepalive);
+            let stream = acceptor
+                .accept()
+                .await
+                .ok_or_else(|| anyhow!("官方 NatHole yamux 会话未产生 stream"))?;
+            return Ok(P2PStream::Mux {
+                stream,
+                _keep: Box::new(acceptor),
+            });
         }
         #[cfg(not(feature = "kcp"))]
         bail!("本产物未编译 KCP 传输支持（kcp feature）");
@@ -1023,8 +1047,9 @@ async fn kcp_accept(
     expect_ip: Option<std::net::IpAddr>,
     sid: &str,
     timeout: Duration,
+    conv: u32,
 ) -> Result<KcpStream> {
-    let conv = kcp::conv_from_sid(sid);
+    let _ = sid;
     let deadline = Instant::now() + timeout;
     let mut buf = vec![0u8; 2048];
     loop {
@@ -1282,6 +1307,12 @@ pub enum P2PStream {
     /// KCP 通道（`kcp` feature 关掉时该变体不存在）
     #[cfg(feature = "kcp")]
     Kcp(KcpStream),
+    /// 官方 NatHole KCP：KCP 上跑 yamux，数据面是该会话的一条 stream；
+    /// `_keep` 保活 MuxSession / MuxAcceptor 的后台驱动。
+    Mux {
+        stream: nfrp_common::frp::stream::BoxStream,
+        _keep: Box<dyn std::any::Any + Send>,
+    },
 }
 
 impl AsyncRead for P2PStream {
@@ -1294,6 +1325,7 @@ impl AsyncRead for P2PStream {
             Self::Quic(s) => Pin::new(s).poll_read(cx, buf),
             #[cfg(feature = "kcp")]
             Self::Kcp(s) => Pin::new(s).poll_read(cx, buf),
+            Self::Mux { stream, .. } => Pin::new(stream).poll_read(cx, buf),
         }
     }
 }
@@ -1308,6 +1340,7 @@ impl AsyncWrite for P2PStream {
             Self::Quic(s) => Pin::new(s).poll_write(cx, buf),
             #[cfg(feature = "kcp")]
             Self::Kcp(s) => Pin::new(s).poll_write(cx, buf),
+            Self::Mux { stream, .. } => Pin::new(stream).poll_write(cx, buf),
         }
     }
 
@@ -1316,6 +1349,7 @@ impl AsyncWrite for P2PStream {
             Self::Quic(s) => Pin::new(s).poll_flush(cx),
             #[cfg(feature = "kcp")]
             Self::Kcp(s) => Pin::new(s).poll_flush(cx),
+            Self::Mux { stream, .. } => Pin::new(stream).poll_flush(cx),
         }
     }
 
@@ -1324,6 +1358,7 @@ impl AsyncWrite for P2PStream {
             Self::Quic(s) => Pin::new(s).poll_shutdown(cx),
             #[cfg(feature = "kcp")]
             Self::Kcp(s) => Pin::new(s).poll_shutdown(cx),
+            Self::Mux { stream, .. } => Pin::new(stream).poll_shutdown(cx),
         }
     }
 }

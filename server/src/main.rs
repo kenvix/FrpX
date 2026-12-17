@@ -561,9 +561,10 @@ fn validate(cfg: &ServerConfig) -> Result<()> {
     //
     // 四个判据现在共用 `nfrp_common::config::has_dashboard_creds()` 这一个真源
     //   （本处 + 热重载闸门 + 暴露判定 + 客户端 webServer 校验）。
-    if cfg.effective_dashboard_port().is_some()
-        && !nfrp_common::config::has_dashboard_creds(&cfg.dashboard_user, &cfg.dashboard_pwd)
-    {
+    if cfg.effective_dashboard_port().is_some() && {
+        let (u, p) = cfg.effective_dashboard_creds();
+        !nfrp_common::config::has_dashboard_creds(&u, &p)
+    } {
         let loopback = nfrp_common::util::is_loopback_addr(cfg.effective_dashboard_addr());
         if loopback {
             tracing::warn!(

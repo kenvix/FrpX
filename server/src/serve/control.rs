@@ -567,7 +567,10 @@ pub(super) async fn handle_control(
                     warn!(client_id = %nfrp_common::util::LogSafe(&client_id), "客户端已被面板踢出，断开控制连接");
                     break;
                 }
-                if last_seen.elapsed() > Duration::from_secs(cfg.heartbeat_timeout) {
+                if cfg.heartbeat_timeout > 0
+                    && !cfg.tcp_mux
+                    && last_seen.elapsed() > Duration::from_secs(cfg.heartbeat_timeout)
+                {
                     warn!(client_id = %nfrp_common::util::LogSafe(&client_id), "心跳超时 {}s，断开控制连接", cfg.heartbeat_timeout);
                     break;
                 }

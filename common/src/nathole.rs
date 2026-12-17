@@ -2,8 +2,9 @@
 //!
 //! 与 `pkg/nathole.EncodeMessage` 一致：先按 golib msg/json 的
 //! `[type][i64 len][json]` 打包，再用 `golib/crypto.Encode` 的
-//! `PBKDF2-HMAC-SHA1(key, "crypto", 64, 16) + AES-128-CFB + 16B IV`
-//! 加密。注意这里的盐是 `crypto`，不是 frp 控制通道的 `frp`。
+//! `PBKDF2-HMAC-SHA1(key, "frp", 64, 16) + AES-128-CFB + 16B IV`
+//! 加密。frp 的 client/server service 启动时把 golib 的 `crypto.DefaultSalt`
+//! 改成了 `frp`，所以与 frp 控制通道使用同一个盐。
 
 use anyhow::{bail, Context, Result};
 use hmac::{Hmac, Mac};
@@ -12,7 +13,7 @@ use sha1::Sha1;
 use crate::frp::msg::NatHoleSid;
 
 const TYPE_NAT_HOLE_SID: u8 = crate::frp::v1::TYPE_NAT_HOLE_SID;
-const SALT: &[u8] = b"crypto";
+const SALT: &[u8] = b"frp";
 
 fn derive_key(key: &[u8]) -> [u8; 16] {
     let mut block = [0u8; 20];
@@ -94,8 +95,8 @@ mod tests {
     }
 
     #[test]
-    fn sid_key_uses_crypto_salt_not_frp_salt() {
-        assert_ne!(derive_key(b"x"), crate::frp::v1::derive_key(b"x"));
+    fn sid_key_matches_frp_service_salt() {
+        assert_eq!(derive_key(b"x"), crate::frp::v1::derive_key(b"x"));
         assert_eq!(derive_key(b"x").len(), 16);
     }
 }

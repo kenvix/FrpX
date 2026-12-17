@@ -55,13 +55,20 @@ use super::{
 /// 只解码一层且只处理 `%2e`（`.` 的唯一合法编码）：
 /// 多层编码如 `%252e` 到后端解码一次也只是 `%2e`，不会变成 `.`。
 fn has_dot_segment(path: &str) -> bool {
-    for seg in path.split(['/', '\\', '?', '#']) {
+    let path = path.split(['?', '#']).next().unwrap_or(path);
+    // 后端通常先 percent-decode 再归一化：%2f/%5c 也是分隔符。
+    let decoded = path
+        .replace("%2e", ".")
+        .replace("%2E", ".")
+        .replace("%2f", "/")
+        .replace("%2F", "/")
+        .replace("%5c", "\\")
+        .replace("%5C", "\\");
+    for seg in decoded.split(['/', '\\']) {
         if seg.is_empty() {
             continue;
         }
-        // 小写化后把 %2e 归一成 '.'（%2E 也一样）
-        let decoded = seg.replace("%2e", ".").replace("%2E", ".");
-        if decoded == "." || decoded == ".." {
+        if seg == "." || seg == ".." {
             return true;
         }
     }

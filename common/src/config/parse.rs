@@ -170,7 +170,16 @@ fn deserialize_strict<T: DeserializeOwned>(value: &toml::Value, kind: &str) -> R
 pub(super) fn parse_include_file(raw: &str) -> Result<ClientConfig> {
     // legacy INI 的 includes 由它自己的 `[common]` 段承载，这里只处理 TOML。
     if crate::frp_legacy::is_legacy_ini(raw) {
-        return parse_client(raw);
+        // 官方 legacy includes 文件通常只有代理段（如 [ssh]），没有
+        // [common]。补一个空的 [common] 头部让它走 legacy 解析，而不是把
+        // INI 当 TOML 解析。
+        let has_common = raw
+            .lines()
+            .any(|l| l.trim().eq_ignore_ascii_case("[common]"));
+        if has_common {
+            return parse_client(raw);
+        }
+        return parse_client(&format!("[common]\n{raw}"));
     }
 
     let mut value: toml::Value = toml::from_str(raw)?;

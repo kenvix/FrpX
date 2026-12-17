@@ -720,7 +720,11 @@ async fn add_live(
     if proxies.get(&p.name).is_some() {
         return Err(format!("已存在同名代理 [{}]", p.name));
     }
-    let wire = NewProxy::from_config(&p, &cfg.user);
+    let mut wire = NewProxy::from_config(&p, &cfg.user);
+    // 客户端级 [transport] 开关也必须随动态新增的代理上报，否则服务端
+    // 不知道数据面已加密/压缩；work_conn 侧仍按 cfg 包装，会直接乱码。
+    wire.use_encryption |= cfg.use_encryption;
+    wire.use_compression |= cfg.use_compression;
 
     // 本地表**先认下这条代理**。
     //

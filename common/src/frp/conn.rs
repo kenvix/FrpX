@@ -312,6 +312,9 @@ impl FrpConn {
     /// 设置 UDP 报文编码（由 **v2** 握手协商结果决定）。
     pub fn set_udp_codec(&mut self, binary: bool) {
         self.udp_binary = binary;
+        if self.version == WireVersion::V1 {
+            self.v1_udp_binary = binary;
+        }
     }
 
     pub fn udp_codec_is_binary(&self) -> bool {
@@ -865,10 +868,10 @@ pub async fn client_handshake_with_run_id(
         None => bail!("服务端在 LoginResp 之前断开连接"),
     };
     if !login_resp.error.is_empty() {
-        bail!("登录失败: {}", login_resp.error);
+        return Err(login_rejected(format!("登录失败: {}", login_resp.error)));
     }
     if login_resp.run_id.is_empty() {
-        bail!("服务端未下发 run_id");
+        return Err(login_rejected("服务端未下发 run_id"));
     }
 
     // 3) 协商出的 UDP 报文编码：官方 frps 默认选二进制
@@ -1384,7 +1387,8 @@ where
     let udp_binary = crypto_state
         .as_ref()
         .map(|(_, _, _, udp_binary)| *udp_binary)
-        .unwrap_or(false);
+        .unwrap_or(false)
+        || caps.udp_binary;
     match crypto_state {
         // v2：用 transcript 派生 AEAD 密钥
         Some((ch_payload, sh_payload, algorithm, _)) => {
@@ -1553,7 +1557,6 @@ pub async fn client_visitor_conn_with_transport(
         timestamp: ts,
         use_encryption,
         use_compression,
-        ..Default::default()
     }))
     .await?;
 
