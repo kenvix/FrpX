@@ -110,7 +110,11 @@ pub(super) async fn handle_tcpmux(
 ) -> Result<()> {
     let mut io = HttpIo::new(visitor);
     // 要原始字节：透传模式得把 CONNECT 请求逐字节转给内网服务
-    let Some((raw_head, lines)) = io.read_head_raw().await? else {
+    let Some((raw_head, lines)) =
+        tokio::time::timeout(std::time::Duration::from_secs(30), io.read_head_raw())
+            .await
+            .context("等待 tcpmux CONNECT 请求超时")??
+    else {
         return Ok(());
     };
     let parts = HeadParts::parse(&lines)?;

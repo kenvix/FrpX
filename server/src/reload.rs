@@ -423,7 +423,16 @@ pub async fn watch(
         // 关键：更新基线快照。不更新的话下一次 diff 仍拿启动时那份比，
         // 会让"改回去"这类操作被误判为"没变化"而静默丢失（不可逆 bug）。
         // 安全闸门不通过的情形已经在上面 `continue` 掉了，走不到这里。
-        current = Arc::new(new);
+        // 只有当次真正热生效的字段才进入 live 快照；restart-only 字段
+        // （bind_addr / dashboard_port / vhost 端口等）监听器并未重绑，
+        // 不能被新文件的值覆盖，否则下一次热重载的安全判断会基于假的地址。
+        let mut live = (*current).clone();
+        if !pending.fields.contains(&"log_level") {
+            live.log_level = new.log_level.clone();
+        }
+        live.dashboard_user = new.dashboard_user.clone();
+        live.dashboard_pwd = new.dashboard_pwd.clone();
+        current = Arc::new(live);
     }
 }
 

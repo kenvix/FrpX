@@ -314,8 +314,11 @@ pub(super) async fn handle_control(
 
     // 续传命中 → 复用同一份 ClientState（名额沿用暂停时保留的那个）；
     // 否则照常登记新客户端，并受 `max_clients` 约束。
-    let (client, mut client_slot) = match resumed_session {
-        Some(sess) => (sess.client, sess.slot),
+    let (client, client_slot) = match resumed_session {
+        Some(sess) => {
+            sess.client.set_limit_guard(sess.slot);
+            (sess.client, None)
+        }
         None => {
             let slot = match registry.insert(fresh_client.clone()) {
                 Some(slot) => slot,
@@ -342,6 +345,9 @@ pub(super) async fn handle_control(
             (fresh_client, Some(slot))
         }
     };
+    if let Some(slot) = client_slot {
+        client.set_limit_guard(Some(slot));
+    }
     if let Some(st) = &nlink_state {
         client.set_nlink(st.clone());
         // 批量工作连接：只有客户端也协商了才生效。
@@ -593,7 +599,7 @@ pub(super) async fn handle_control(
                 c.set_suspended(true);
                 let entry = crate::registry::SuspendedSession {
                     client: c,
-                    slot: client_slot.take(),
+                    slot: client.take_limit_guard(),
                     run_id: run_id.clone(),
                     user: client.user.clone(),
                     client_id: client.client_id.clone(),

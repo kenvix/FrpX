@@ -97,9 +97,9 @@ pub struct ServerAuthConfig {
     pub token_source: Option<ValueSource>,
 }
 
-/// 官方 frp 的默认 `additionalScopes`：两个都开。
+/// 官方 frp v0.72.1 `Complete()` 的默认 `additionalScopes`：空。
 pub fn default_scopes() -> Vec<String> {
-    vec!["HeartBeats".to_string(), "NewWorkConns".to_string()]
+    Vec::new()
 }
 
 impl std::fmt::Debug for ServerAuthConfig {

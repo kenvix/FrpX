@@ -40,9 +40,13 @@ pub(super) async fn handle_https(
     registry: Arc<Registry>,
 ) -> Result<()> {
     // 读出 ClientHello（返回原始字节，之后要原样转发给内网服务）
-    let (sni, hello_bytes) = nfrp_common::frp::sni::sniff_client_hello(&mut visitor)
-        .await
-        .context("读取 TLS ClientHello 失败")?;
+    let (sni, hello_bytes) = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        nfrp_common::frp::sni::sniff_client_hello(&mut visitor),
+    )
+    .await
+    .context("等待 TLS ClientHello 超时")?
+    .context("读取 TLS ClientHello 失败")?;
     let Some(sni) = sni else {
         debug!(%peer, "ClientHello 中没有 SNI，无法路由");
         return Ok(());

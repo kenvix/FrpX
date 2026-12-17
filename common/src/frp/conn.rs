@@ -1317,7 +1317,14 @@ where
 
     // 授权（RBAC / 用户白名单）。必须在这里做 —— 见函数注释：
     // 落到 LoginResp 之后，客户端就会把"被拒"当成"连上又掉线"。
-    let role = match authorize(&login.user) {
+    // OIDC 的租户身份必须以 token 验签后的 `sub` 为准；login.user 只是客户端
+    // 自报值，不能拿来做 RBAC 或 allowUsers 授权。token 模式才沿用 user。
+    let auth_identity = if subject.is_empty() {
+        login.user.clone()
+    } else {
+        subject.clone()
+    };
+    let role = match authorize(&auth_identity) {
         Ok(r) => r,
         Err(e) => {
             // 此刻还没升级加密，LoginResp 明文发（与认证失败路径一致）
@@ -1330,6 +1337,9 @@ where
             bail!("授权失败：{e}");
         }
     };
+    if !subject.is_empty() {
+        login.user = subject.clone();
+    }
 
     // 能力协商：客户端声明了、且服务端也支持，才回显 —— 回显了才算生效。
     let declared = login.nfrp.clone().unwrap_or_default();

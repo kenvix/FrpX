@@ -262,11 +262,12 @@ impl Registry {
                 // 同一 run_id 的新控制连接替换旧会话：沿用原 client 名额，
                 // 待旧控制任务退出时归还它自己的 Permit。
                 g.insert(run_id, client);
-                (Some(old), None)
+                let inherited = old.take_limit_guard().or(Some(LimitGuard(None)));
+                (Some(old), inherited)
             } else {
                 let permit = self.client_limit.try_acquire()?;
                 g.insert(run_id, client);
-                (None, Some(permit))
+                (None, Some(LimitGuard(Some(permit))))
             }
         };
         if let Some(old) = old {
@@ -277,7 +278,7 @@ impl Registry {
         }
         self.metrics().clients_total.inc();
         self.metrics().clients_active.inc();
-        Some(LimitGuard(permit))
+        Some(permit.expect("新分支已拿到 permit；替换分支继承了原 guard"))
     }
 
     pub fn get(&self, run_id: &str) -> Option<Arc<ClientState>> {

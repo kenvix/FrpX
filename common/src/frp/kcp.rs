@@ -1258,8 +1258,14 @@ impl AsyncWrite for KcpStream {
         _cx: &mut std::task::Context<'_>,
         buf: &[u8],
     ) -> std::task::Poll<std::io::Result<usize>> {
-        match self.tx.send(Bytes::copy_from_slice(buf)) {
-            Ok(()) => std::task::Poll::Ready(Ok(buf.len())),
+        // KCP 一条消息的接收上限是 64 KiB；写端必须按同一上限切分，
+        // 否则 yamux/relay 的 128 KiB 写入会被接收端整条丢弃。
+        let n = buf.len().min(MAX_RECV_MSG);
+        if n == 0 {
+            return std::task::Poll::Ready(Ok(0));
+        }
+        match self.tx.send(Bytes::copy_from_slice(&buf[..n])) {
+            Ok(()) => std::task::Poll::Ready(Ok(n)),
             Err(_) => std::task::Poll::Ready(Err(std::io::Error::new(
                 std::io::ErrorKind::BrokenPipe,
                 "KCP 通道已关闭",

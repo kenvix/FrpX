@@ -401,6 +401,8 @@ pub struct ClientState {
     /// 被同一 run_id 的新控制连接替换（官方 `Control.Replaced`）。
     replaced: AtomicBool,
     replaced_notify: tokio::sync::Notify,
+    /// 占用 `max_clients` 的名额凭证；同 run_id 替换时随 ClientState 转移。
+    limit_guard: Mutex<Option<crate::registry::LimitGuard>>,
 }
 
 impl ClientState {
@@ -468,7 +470,19 @@ impl ClientState {
             resumed_at: Mutex::new(None),
             replaced: AtomicBool::new(false),
             replaced_notify: tokio::sync::Notify::new(),
+            limit_guard: Mutex::new(None),
         }
+    }
+
+    pub fn set_limit_guard(&self, guard: Option<crate::registry::LimitGuard>) {
+        *self.limit_guard.lock().unwrap_or_else(|e| e.into_inner()) = guard;
+    }
+
+    pub fn take_limit_guard(&self) -> Option<crate::registry::LimitGuard> {
+        self.limit_guard
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
     }
 
     /// 当前会话的 run_id（续传后会被换新）。

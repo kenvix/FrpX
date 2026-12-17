@@ -608,12 +608,14 @@ pub fn is_chunked(parts: &HeadParts) -> bool {
 ///
 /// 返回 `None` 表示"没有这个头或全空"。
 pub fn transfer_encoding_tokens(parts: &HeadParts) -> Option<Vec<String>> {
-    let raw = parts.get("transfer-encoding")?;
-    let toks: Vec<String> = raw
-        .split(',')
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty())
-        .collect();
+    let mut toks: Vec<String> = Vec::new();
+    for raw in parts.get_all("transfer-encoding") {
+        toks.extend(
+            raw.split(',')
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty()),
+        );
+    }
     if toks.is_empty() {
         None
     } else {
@@ -873,6 +875,9 @@ pub fn validate_request_framing(req: &HeadParts) -> Result<(), String> {
     if cl_count > 1 {
         return Err("重复的 Content-Length 头".to_string());
     }
+    if cl_count == 1 && req.content_length_strict().is_err() {
+        return Err("Content-Length 语法非法".to_string());
+    }
     if transfer_encoding_is_unsupported(req) {
         return Err("Transfer-Encoding 只支持唯一的 chunked".to_string());
     }
@@ -922,6 +927,9 @@ pub fn validate_response_framing(resp: &HeadParts) -> Result<(), String> {
     }
     if cl_count > 1 {
         return Err("响应带重复的 Content-Length 头（走私风险）".to_string());
+    }
+    if cl_count == 1 && resp.content_length_strict().is_err() {
+        return Err("响应的 Content-Length 语法非法".to_string());
     }
     if transfer_encoding_is_unsupported(resp) {
         return Err(

@@ -198,7 +198,15 @@ async fn run_sudp(
     let mut buf = vec![0u8; 65507];
     loop {
         // 每次（重）建通道都取当前有效会话：控制连接重连后这里会拿到新的那份
-        let session = wait_session(session_rx).await?;
+        let session = loop {
+            match wait_session(session_rx).await {
+                Ok(s) => break s,
+                Err(e) => {
+                    warn!(visitor = %cfg.name, "等待控制会话超时，1 秒后重试：{e:#}");
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+            }
+        };
         let mut udp_conn = match open_sudp_work_conn(&session, &cfg, &target).await {
             Ok(c) => c,
             Err(e) => {

@@ -138,7 +138,10 @@ where
     let mut io = HttpIo::new(visitor);
 
     loop {
-        let Some(lines) = io.read_head().await? else {
+        let Some(lines) = tokio::time::timeout(std::time::Duration::from_secs(60), io.read_head())
+            .await
+            .context("等待 HTTP 请求头超时")??
+        else {
             return Ok(());
         };
         let mut req = HeadParts::parse(&lines)?;

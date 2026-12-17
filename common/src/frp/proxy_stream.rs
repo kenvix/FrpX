@@ -55,6 +55,9 @@ pub struct ProxyStream<S> {
     pending_pos: usize,
     /// 解密/解压路径复用的读缓冲，避免每次 poll_read 分配 16 KiB。
     read_scratch: Vec<u8>,
+    /// 仅加密路径：调用方缓冲装不下的已解密尾部，留待下次 poll_read。
+    plain_tail: Vec<u8>,
+    plain_pos: usize,
 }
 
 struct EncState {
@@ -98,6 +101,8 @@ impl<S> ProxyStream<S> {
             pending_out: Vec::new(),
             pending_pos: 0,
             read_scratch: vec![0u8; 16 * 1024],
+            plain_tail: Vec::new(),
+            plain_pos: 0,
         }
     }
 
@@ -262,6 +267,16 @@ impl<S: AsyncRead + Unpin> AsyncRead for ProxyStream<S> {
         }
 
         loop {
+            if this.comp.is_none() && this.plain_pos < this.plain_tail.len() {
+                let n = (this.plain_tail.len() - this.plain_pos).min(buf.remaining());
+                buf.put_slice(&this.plain_tail[this.plain_pos..this.plain_pos + n]);
+                this.plain_pos += n;
+                if this.plain_pos >= this.plain_tail.len() {
+                    this.plain_tail.clear();
+                    this.plain_pos = 0;
+                }
+                return Poll::Ready(Ok(()));
+            }
             // 已解压但没交付完的，先交付
             if let Some(c) = this.comp.as_mut() {
                 if c.out_pos < c.out.len() {
@@ -333,6 +348,10 @@ impl<S: AsyncRead + Unpin> AsyncRead for ProxyStream<S> {
                 None => {
                     let k = data.len().min(buf.remaining());
                     buf.put_slice(&data[..k]);
+                    if k < data.len() {
+                        this.plain_tail = data;
+                        this.plain_pos = k;
+                    }
                     return Poll::Ready(Ok(()));
                 }
             }

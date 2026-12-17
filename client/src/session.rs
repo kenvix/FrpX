@@ -519,8 +519,7 @@ pub(crate) async fn run_session(deps: SessionDeps) -> Result<()> {
             .active()
             .contains(nfrp_common::nlink::CAP_RESUME)
     {
-        let names: Vec<String> = cfg
-            .proxies
+        let names: Vec<String> = active_proxies
             .iter()
             .map(|p| NewProxy::from_config(p, &cfg.user).proxy_name)
             .collect();
