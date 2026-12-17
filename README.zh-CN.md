@@ -238,7 +238,7 @@ quic = true
 
 ### 工程质量
 
-1372 个自动化测试，含真实 QUIC 栈握手、端到端集成、官方抓包密文解密回归；
+1421 个自动化测试，含真实 QUIC 栈握手、端到端集成、官方抓包密文解密回归；
 `cargo audit` 0 命中；发布产物附 `SHA256SUMS` + Ed25519 签名。仓库内有 4 个可复现的
 `cargo-fuzz` target（`config_toml`、`http_head`、`frp_v1_frame`、`frp_v2_frame`），
 CI 每轮每个跑 60 秒，失败时上传崩溃产物。
@@ -401,7 +401,7 @@ NFrp 可运行在官方 frp 的任一侧，双向实测通过：
 ```bash
 cargo fmt --all -- --check                              # 格式
 cargo clippy --workspace --all-targets -- -D warnings   # 静态检查，0 告警
-cargo test --workspace                                  # 1372 通过 / 0 失败 / 14 ignored（Windows）/ 10（Linux）
+cargo test --workspace                                  # 1421 通过 / 0 失败 / 14 ignored（Windows）/ 10（Linux）
 ```
 
 ignored 数按平台不同：Windows 14 条（3 条需要管理员权限与 `wintun.dll` 的
