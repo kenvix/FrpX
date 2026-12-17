@@ -23,7 +23,8 @@ use std::sync::{Arc, RwLock};
 
 use nfrp_common::config::ServerConfig;
 use nfrp_common::security::{
-    AclConfig, AuthProvider, CompiledAcl, CompiledRbac, Role, ServerAuthConfig,
+    AclConfig, AuthProvider, CompiledAcl, CompiledRbac, OidcUnavailableState, Role,
+    ServerAuthConfig,
 };
 
 use crate::audit::AuditLog;
@@ -111,7 +112,11 @@ impl SecurityContext {
             // OIDC 的 JWKS 要联网拉，构造函数里不做（异步 + 可能超时）。
             // 拉取在 `serve_with` 启动时单独跑一次；这里先标记为"未就绪"，
             // 于是"IdP 拉不到"时是**明确拒绝登录**，而不是放行。
-            AuthProvider::OidcUnavailable("JWKS 尚未拉取".into())
+            AuthProvider::OidcUnavailable(OidcUnavailableState {
+                reason: "JWKS 尚未拉取".into(),
+                // 未就绪也不能丢掉 auth.token：control_key() 的口径必须与 Oidc 一致。
+                token: auth_cfg.token.clone(),
+            })
         } else {
             auth
         };
@@ -471,6 +476,31 @@ mod tests {
             .to_string();
         assert!(e.contains("OIDC"), "{e}");
         assert!(ctx.auth_method() == nfrp_common::security::AuthMethod::Oidc);
+    }
+
+    /// 回归（Round 5）：OIDC + 配置 `auth.token` 时，即使 JWKS 尚未拉取
+    /// （槽位是 `OidcUnavailable`），控制密钥也要保留配置里的 token ——
+    /// 与就绪后的 `Oidc` 以及客户端 `Credential::control_key` 保持同一口径。
+    #[test]
+    fn oidc_未就绪时仍保留配置_token_作控制密钥() {
+        let c = cfg_with(|c| {
+            c.auth = ServerAuthConfig {
+                method: nfrp_common::security::AuthMethod::Oidc,
+                token: "configured-control-token".into(),
+                oidc: nfrp_common::auth::oidc::ServerOidcConfig {
+                    issuer: "https://idp.example.com".into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+        });
+        let ctx = SecurityContext::from_config(&c).unwrap();
+        assert!(matches!(ctx.auth(), AuthProvider::OidcUnavailable(_)));
+        assert_eq!(
+            ctx.auth().control_key("jwt-access-token"),
+            "configured-control-token",
+            "JWKS 未就绪时也不能把 auth.token 丢掉"
+        );
     }
 
     /// **认证槽必须可被写回** —— 这是 C 那个缺陷的锁定测试。

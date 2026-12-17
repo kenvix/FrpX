@@ -881,7 +881,8 @@ pub async fn client_handshake_with_run_id(
 
     // 4) 切换到加密帧流
     let transcript = transcript_hash(&hello_payload, &sh_payload);
-    // 加密密钥与"线上凭证"必须同源：token 方式用共享密钥，OIDC 方式用 access token。
+    // 控制通道密钥始终是配置里解析后的 `auth.token`（官方 `EncryptionKey()`），
+    // OIDC 也一样；access token 只用于登录认证，不参与密钥派生。
     // 服务端用 `AuthProvider::control_key(login.privilege_key)` 得到同样的字节。
     let (c2s, s2c) = derive_control_keys(cred.control_key().as_bytes(), &algorithm, &transcript)?;
     conn.upgrade(s2c, c2s)?; // 客户端用 s2c 读、c2s 写
@@ -1388,7 +1389,8 @@ where
     }))
     .await?;
 
-    // 控制通道加密密钥：token 方式 = 共享密钥，OIDC 方式 = access token
+    // 控制通道加密密钥：无论 token 还是 OIDC，都是配置里解析后的 auth.token
+    // （OIDC-only 时为空）；access token 只用于登录认证。
     let control_key = auth.control_key(&login.privilege_key);
     let udp_binary = crypto_state
         .as_ref()
@@ -2134,7 +2136,10 @@ mod tests {
             client_handshake_with_run_id(
                 Box::pin(client_io),
                 WireVersion::V1,
-                &Credential::Oidc(ctoken),
+                &Credential::Oidc {
+                    access_token: ctoken,
+                    token: String::new(),
+                },
                 "cid",
                 "bob",
                 &empty_metas(),
@@ -2191,7 +2196,10 @@ mod tests {
             client_handshake_with_run_id(
                 Box::pin(client_io),
                 WireVersion::V1,
-                &Credential::Oidc(ctoken),
+                &Credential::Oidc {
+                    access_token: ctoken,
+                    token: String::new(),
+                },
                 "cid",
                 "bob",
                 &empty_metas(),
@@ -2237,5 +2245,79 @@ mod tests {
         );
         verifier.forget_session_if("run-reuse", new_gen);
         assert_eq!(verifier.subject_for("run-reuse"), None);
+    }
+
+    /// 回归（Round 5）：OIDC + 配置 `auth.token` 时，双方控制通道密钥必须都用
+    /// 配置里的 token（官方 `EncryptionKey()`），而不是 access token。
+    ///
+    /// 握手后立刻走一条**加密** Ping：两侧派生出的 v1 CFB / v2 AEAD 密钥只要
+    /// 不一致（比如此前双方都用空串、或一方误用 JWT），这里就会超时/解密失败。
+    #[tokio::test]
+    async fn oidc_带配置_token_的握手后加密消息互通() {
+        use crate::auth::oidc::{OidcVerifier, ServerOidcConfig};
+        use crate::security::{AuthProvider, Credential};
+
+        for version in [WireVersion::V1, WireVersion::V2] {
+            let verifier = OidcVerifier::new_with_control_token(
+                ServerOidcConfig {
+                    issuer: "https://idp.test".into(),
+                    ..Default::default()
+                },
+                "configured-control-token".to_string(),
+            )
+            .unwrap();
+            let access_token = verifier.issue_token_for_test("bob");
+            let auth = AuthProvider::Oidc(verifier.clone());
+
+            let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+            let ctoken = access_token.clone();
+            let client_task = tokio::spawn(async move {
+                client_handshake(
+                    Box::pin(client_io),
+                    version,
+                    &Credential::Oidc {
+                        access_token: ctoken,
+                        token: "configured-control-token".to_string(),
+                    },
+                    "cid",
+                    "bob",
+                    &empty_metas(),
+                    0,
+                    msg::NfrpCaps::default(),
+                )
+                .await
+            });
+            let accept = server_handshake(Box::pin(server_io), &auth, "server-run", 0)
+                .await
+                .expect("OIDC + auth.token 登录应成功");
+            let ServerAccept::Control {
+                conn: mut server_conn,
+                ..
+            } = accept
+            else {
+                panic!("期望 Control");
+            };
+            let (mut client_conn, run_id, _, _) =
+                client_task.await.unwrap().expect("客户端握手应成功");
+            assert_eq!(run_id, "server-run");
+
+            server_conn
+                .send_msg(&FrpMessage::Ping(Ping {
+                    timestamp: 7,
+                    ..Default::default()
+                }))
+                .await
+                .expect("服务端加密发送");
+            let got =
+                tokio::time::timeout(std::time::Duration::from_secs(2), client_conn.recv_msg())
+                    .await
+                    .expect("客户端应能收到加密 Ping（密钥不一致会卡住/报错）")
+                    .expect("解密应成功")
+                    .expect("应收到消息");
+            assert!(
+                matches!(&got, FrpMessage::Ping(p) if p.timestamp == 7),
+                "应收到 Ping，实际 {got:?}"
+            );
+        }
     }
 }

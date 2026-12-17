@@ -298,6 +298,12 @@ struct Jwks {
 /// 之后遇到不认识的 `kid` 再拉）。
 pub struct OidcVerifier {
     cfg: ServerOidcConfig,
+    /// 构造时传入的、解析后的 `auth.token`（官方 `ServerAuth.EncryptionKey()`）。
+    ///
+    /// 它**不是** access token：JWT 只用于认证（`Login.privilege_key`），
+    /// 控制通道的 v1 CFB / v2 AEAD 密钥从这里的 token 派生。
+    /// OIDC-only 配置（没写 `auth.token`）时为空串。
+    control_token: String,
     /// JWKS 地址；先从 issuer 拉 discovery 文档得到，拉不到就按 OIDC 惯例
     /// 拼 `<issuer>/.well-known/jwks.json`。
     jwks_uri: RwLock<Option<String>>,
@@ -369,16 +375,33 @@ impl PendingSubjectBinding {
 
 impl OidcVerifier {
     pub fn new(cfg: ServerOidcConfig) -> Result<Arc<Self>> {
+        Self::new_with_control_token(cfg, String::new())
+    }
+
+    /// 与 [`Self::new`] 相同，但带上解析后的 `auth.token` 作为控制通道密钥。
+    ///
+    /// 官方无论 `auth.method` 是 token 还是 oidc，都把配置里的 `token`
+    /// 作为 `EncryptionKey()`；OIDC 的 access token 只做登录凭证。
+    pub fn new_with_control_token(
+        cfg: ServerOidcConfig,
+        control_token: String,
+    ) -> Result<Arc<Self>> {
         if cfg.issuer.trim().is_empty() {
             bail!("auth.method = \"oidc\" 时必须配置 auth.oidc.issuer");
         }
         Ok(Arc::new(Self {
             cfg,
+            control_token,
             jwks_uri: RwLock::new(None),
             jwks: RwLock::new(None),
             subjects: RwLock::new(Default::default()),
             next_binding_generation: AtomicU64::new(0),
         }))
+    }
+
+    /// 控制通道加密密钥：配置里的 `auth.token`（OIDC-only 时为空）。
+    pub fn control_token(&self) -> &str {
+        &self.control_token
     }
 
     fn options(&self) -> httpc::Options {

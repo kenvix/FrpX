@@ -437,8 +437,12 @@ impl ValueSource {
 pub enum Credential {
     /// 共享密钥。
     Token(String),
-    /// IdP 签发的 access token。
-    Oidc(String),
+    /// OIDC 凭证。
+    ///
+    /// `access_token` 只用于登录认证（`Login.privilege_key` / 心跳 / 新工作连接）；
+    /// `token` 是配置里解析后的 `auth.token`，只用于派生控制通道密钥
+    /// （官方 `ClientAuth.EncryptionKey()`）。OIDC-only 配置下 `token` 为空。
+    Oidc { access_token: String, token: String },
 }
 
 impl Credential {
@@ -446,14 +450,15 @@ impl Credential {
     pub fn wire_value(&self, ts: i64) -> String {
         match self {
             Self::Token(t) => crate::frp::msg::auth_key(t, ts),
-            Self::Oidc(t) => t.clone(),
+            Self::Oidc { access_token, .. } => access_token.clone(),
         }
     }
 
     /// 原始凭证（不含任何派生）——校验方要用的就是它。
     pub fn raw(&self) -> &str {
         match self {
-            Self::Token(t) | Self::Oidc(t) => t,
+            Self::Token(t) => t,
+            Self::Oidc { access_token, .. } => access_token,
         }
     }
 
@@ -462,9 +467,20 @@ impl Credential {
     pub fn control_key(&self) -> String {
         match self {
             Self::Token(t) => t.clone(),
-            Self::Oidc(_) => String::new(),
+            Self::Oidc { token, .. } => token.clone(),
         }
     }
+}
+
+/// [`AuthProvider::OidcUnavailable`] 的载荷：未就绪原因 + 已解析的 `auth.token`。
+///
+/// token 仍要保留：`control_key()` 的口径是"配置了 `auth.token` 就用它，
+/// OIDC-only 时为空"，与 JWKS 是否已经拉取无关。该状态虽然还不能登录，
+/// 但密钥口径保持一致，避免状态切换时出现两套行为。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OidcUnavailableState {
+    pub reason: String,
+    pub token: String,
 }
 
 /// 服务端的认证校验器。
@@ -473,10 +489,15 @@ pub enum AuthProvider {
     /// 共享密钥（默认，零开销）。
     Token(String),
     /// OIDC：用 IdP 公钥验签。
+    ///
+    /// verifier 同时携带解析后的 `auth.token`（官方 `ServerAuth.EncryptionKey()`），
+    /// 供 [`Self::control_key`] 使用；JWT access token 只做登录认证。
     Oidc(std::sync::Arc<crate::auth::oidc::OidcVerifier>),
     /// OIDC 配置了但验签器还没建起来（IdP 不可达）——
     /// 明确拒绝而不是放行，否则 IdP 一挂就等于服务端裸奔。
-    OidcUnavailable(String),
+    ///
+    /// 载荷里同样带着解析后的 `auth.token`（控制通道密钥口径与 `Oidc` 一致）。
+    OidcUnavailable(OidcUnavailableState),
 }
 
 impl Default for AuthProvider {
@@ -501,9 +522,9 @@ impl std::fmt::Debug for AuthProvider {
                 )
                 .finish(),
             Self::Oidc(_) => f.write_str("AuthProvider::Oidc"),
-            Self::OidcUnavailable(e) => f
+            Self::OidcUnavailable(s) => f
                 .debug_tuple("AuthProvider::OidcUnavailable")
-                .field(e)
+                .field(&s.reason)
                 .finish(),
         }
     }
@@ -703,8 +724,8 @@ impl AuthProvider {
                 let pending = v.pending_binding(run_id, &subject);
                 Ok((subject, pending))
             }
-            Self::OidcUnavailable(e) => {
-                anyhow::bail!("OIDC 认证不可用（{e}），拒绝本次登录")
+            Self::OidcUnavailable(s) => {
+                anyhow::bail!("OIDC 认证不可用（{}），拒绝本次登录", s.reason)
             }
         }
     }
@@ -733,8 +754,8 @@ impl AuthProvider {
                 "SSH 网关不支持 --token 认证（服务端为 OIDC 模式）；\
                  请改用 sshTunnelGateway.authorizedKeysFile 公钥认证"
             ),
-            Self::OidcUnavailable(e) => {
-                anyhow::bail!("OIDC 认证不可用（{e}），拒绝本次 SSH 隧道")
+            Self::OidcUnavailable(s) => {
+                anyhow::bail!("OIDC 认证不可用（{}），拒绝本次 SSH 隧道", s.reason)
             }
         }
     }
@@ -766,7 +787,9 @@ impl AuthProvider {
                 v.verify_post_login(cred, what, run_id)?;
                 Ok(())
             }
-            Self::OidcUnavailable(e) => anyhow::bail!("OIDC 认证不可用（{e}），拒绝{what}"),
+            Self::OidcUnavailable(s) => {
+                anyhow::bail!("OIDC 认证不可用（{}），拒绝{what}", s.reason)
+            }
         }
     }
 
@@ -797,17 +820,17 @@ impl AuthProvider {
 
     /// 控制通道加密（v2 的 AEAD / v1 的 CFB）用哪个值派生密钥。
     ///
-    /// - token 方式：共享密钥本身（与官方 frps 一致）。
-    /// - OIDC 方式：**用本次登录的 access token**。两边都有这个值
-    ///   （客户端刚换来的、服务端从 `Login.privilege_key` 读到的），
-    ///   而且它自带有效期 —— 比拿一个长期不变的共享密钥派生更稳妥。
+    /// 与官方 `ServerAuth.EncryptionKey()` 一致：无论 token 还是 OIDC，
+    /// 都使用配置里解析后的 `auth.token`（OIDC-only 时为空串）。
+    /// **不是**访问 IdP 换来的 access token —— JWT 只用于登录认证。
     ///
-    /// 客户端必须用 [`Credential::raw`] 保持一致，否则就是
+    /// 客户端用 [`Credential::control_key`] 取同一个值，否则就是
     /// "能登录成功但之后每个消息都解不开"。
     pub fn control_key(&self, _login_privilege_key: &str) -> String {
         match self {
             Self::Token(secret) => secret.clone(),
-            Self::Oidc(_) | Self::OidcUnavailable(_) => String::new(),
+            Self::Oidc(v) => v.control_token().to_string(),
+            Self::OidcUnavailable(s) => s.token.clone(),
         }
     }
 
@@ -825,7 +848,10 @@ impl AuthProvider {
         match cfg.method {
             AuthMethod::Token => Ok((Self::token(cfg.token.clone()), false)),
             AuthMethod::Oidc => {
-                let v = crate::auth::oidc::OidcVerifier::new(cfg.oidc.clone())?;
+                let v = crate::auth::oidc::OidcVerifier::new_with_control_token(
+                    cfg.oidc.clone(),
+                    cfg.token.clone(),
+                )?;
                 Ok((Self::Oidc(v), true))
             }
         }
@@ -1392,8 +1418,85 @@ mod tests {
         let empty = AuthProvider::Token(String::new());
         assert!(empty.verify_raw_token("anything").is_ok());
 
-        let oidc = AuthProvider::OidcUnavailable("test".to_string());
+        let oidc = AuthProvider::OidcUnavailable(OidcUnavailableState {
+            reason: "test".to_string(),
+            token: String::new(),
+        });
         assert!(oidc.verify_raw_token("x").is_err());
+    }
+
+    /// 回归（Round 5）：OIDC 的控制通道密钥是配置里的 `auth.token`
+    /// （官方 `ClientAuth.EncryptionKey()` / `ServerAuth.EncryptionKey()`），
+    /// 不是 IdP 签发的 access token；OIDC-only（token 为空）时仍为空串。
+    #[test]
+    fn oidc_控制通道密钥使用配置_token_而非_access_token() {
+        // 客户端凭证：access token 用于线上认证，token 用于控制通道加密。
+        let cred = Credential::Oidc {
+            access_token: "jwt-access-token".to_string(),
+            token: "configured-control-token".to_string(),
+        };
+        assert_eq!(
+            cred.control_key(),
+            "configured-control-token",
+            "OIDC + auth.token 必须用配置的 token 做控制通道密钥"
+        );
+        assert_ne!(
+            cred.control_key(),
+            "jwt-access-token",
+            "不能用 access token 当控制通道密钥"
+        );
+        assert_eq!(cred.raw(), "jwt-access-token", "登录凭证仍是 access token");
+        assert_eq!(
+            cred.wire_value(123),
+            "jwt-access-token",
+            "OIDC 的 privilege_key 必须是原样 access token"
+        );
+
+        // 服务端：从配置构造的 AuthProvider 必须携带同一个 auth.token。
+        let cfg = ServerAuthConfig {
+            method: AuthMethod::Oidc,
+            token: "configured-control-token".to_string(),
+            oidc: ServerOidcConfig {
+                issuer: "https://idp.test".to_string(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let (auth, needs_refresh) = AuthProvider::from_server_config(&cfg).unwrap();
+        assert!(needs_refresh, "OIDC 需要启动时另行拉 JWKS");
+        assert_eq!(
+            auth.control_key("jwt-access-token"),
+            "configured-control-token",
+            "服务端 control_key 必须与客户端 Credential::control_key 同源"
+        );
+        let unavailable = AuthProvider::OidcUnavailable(OidcUnavailableState {
+            reason: "JWKS 尚未拉取".to_string(),
+            token: "configured-control-token".to_string(),
+        });
+        assert_eq!(
+            unavailable.control_key("jwt-access-token"),
+            "configured-control-token",
+            "OIDC 未就绪时 control_key 也要保留配置的 auth.token"
+        );
+
+        // OIDC-only：没写 auth.token ⇒ 两侧都继续用空串（与官方一致）。
+        let cred_only = Credential::Oidc {
+            access_token: "jwt-access-token".to_string(),
+            token: String::new(),
+        };
+        assert_eq!(cred_only.control_key(), "", "OIDC-only 的控制密钥仍为空");
+        assert_eq!(cred_only.raw(), "jwt-access-token");
+
+        let (auth_only, _) = AuthProvider::from_server_config(&ServerAuthConfig {
+            token: String::new(),
+            ..cfg
+        })
+        .unwrap();
+        assert_eq!(
+            auth_only.control_key("jwt-access-token"),
+            "",
+            "服务端 OIDC-only 的控制密钥也必须为空"
+        );
     }
 
     #[test]

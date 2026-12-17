@@ -84,7 +84,9 @@ impl Limiter {
 /// 把 `bandwidthLimit` 之类的字符串解析成"每秒字节数"。
 ///
 /// 支持 `100KB` / `2MB` / `500K` / `1MB` / 纯数字（按字节/秒）。
-/// 单位换算沿用 frp 的习惯：`KB = 1000`、`KiB = 1024`、`MB = 1000*1000`。
+/// 单位换算与官方 `pkg/config/types/types.go` 一致：`KB = 1024`、
+/// `MB = 1024*1024`（不是十进制 1000）。为了兼容既有配置，另外保留
+/// `B` / `K` / `M` / `G` / `KiB` / `MiB` 等单位；`GB` 同样按 1024 进制。
 pub fn parse_bandwidth(s: &str) -> Option<u64> {
     let t = s.trim();
     if t.is_empty() || t == "0" {
@@ -103,11 +105,11 @@ pub fn parse_bandwidth(s: &str) -> Option<u64> {
     }
     let mul: f64 = match unit.as_str() {
         "" | "b" => 1.0,
-        "k" | "kb" => 1_000.0,
+        "k" | "kb" => 1_024.0,
         "kib" => 1_024.0,
-        "m" | "mb" => 1_000_000.0,
+        "m" | "mb" => 1_024.0 * 1_024.0,
         "mib" => 1_024.0 * 1_024.0,
-        "g" | "gb" => 1_000_000_000.0,
+        "g" | "gb" => 1_024.0 * 1_024.0 * 1_024.0,
         _ => return None,
     };
     Some((value * mul) as u64)
@@ -129,6 +131,12 @@ where
         }
         limiter.take(n as u64).await;
         w.write_all(&buf[..n]).await?;
+        // `write_all` 只保证数据被 acceptor 接收，不保证已送到对端：
+        // WsStream / ProxyStream 会把未写完的帧/密文留在自带的 pending 缓冲里，
+        // 直到下一次写或 flush。这里不 flush 就回去等下一次 read，会让
+        // "发完一个请求然后等响应"的场景永久卡住（带宽限流路径尤其常见）。
+        // 对 TcpStream 等无缓冲实现，flush 是 no-op，不会增加开销。
+        w.flush().await?;
         total += n as u64;
     }
     // 让对端看到 EOF，否则 HTTP/1.1 keep-alive 这类协议会一直等
@@ -181,13 +189,22 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[test]
     fn bandwidth_strings() {
-        assert_eq!(parse_bandwidth("100KB"), Some(100_000));
-        assert_eq!(parse_bandwidth("1MB"), Some(1_000_000));
+        // 官方 types.go: KB = 1024, MB = 1024*1024（不是 1000 进制）。
+        assert_eq!(parse_bandwidth("100KB"), Some(100 * 1024));
+        assert_eq!(parse_bandwidth("1MB"), Some(1024 * 1024));
+        assert_eq!(parse_bandwidth("25MB"), Some(25 * 1024 * 1024));
+        assert_eq!(parse_bandwidth("1.5KB"), Some(1536));
+        assert_eq!(parse_bandwidth("1KB"), Some(1024));
         assert_eq!(parse_bandwidth("500"), Some(500));
         assert_eq!(parse_bandwidth("2 MiB"), Some(2 * 1024 * 1024));
+        // 既有兼容单位保持可用，但同样是 1024 进制。
+        assert_eq!(parse_bandwidth("1K"), Some(1024));
+        assert_eq!(parse_bandwidth("1M"), Some(1024 * 1024));
+        assert_eq!(parse_bandwidth("1GB"), Some(1024 * 1024 * 1024));
         assert_eq!(parse_bandwidth("0"), None, "0 表示不限");
         assert_eq!(parse_bandwidth(""), None);
         assert_eq!(parse_bandwidth("abc"), None, "非法输入要返回 None 而不是崩");
@@ -276,5 +293,70 @@ mod tests {
             elapsed >= Duration::from_millis(300),
             "200KB/s 传 200KB 至少要 0.3 秒以上，实际 {elapsed:?} —— 限流没生效？"
         );
+    }
+
+    /// 回归（Round 5）：`copy_one` 每次写完必须 flush。
+    ///
+    /// `ProxyStream::poll_write` 在底层只接收部分字节时会报告"已消费"，
+    /// 剩余密文留在 `pending_out`；若不 flush 就回去 `read`，当源端还开着
+    /// 但暂时没有下一块数据时，对端会永远等不到这帧的尾部。这里用 64 字节
+    /// 的底层 duplex 强制部分写，并在源端不关闭的情况下读取整份数据。
+    #[tokio::test]
+    async fn 限流拷贝写完须_flush_加密流() {
+        use crate::frp::proxy_stream::ProxyStream;
+
+        let key = [0x42u8; 16];
+        let payload: Vec<u8> = (0..4096).map(|i| (i % 251) as u8).collect();
+
+        let (src_r, mut src_w) = tokio::io::duplex(64 * 1024);
+        let (outer_a, outer_b) = tokio::io::duplex(64);
+        let dst = ProxyStream::new(outer_a, Some(key), false);
+        let writer = tokio::spawn(copy_one(src_r, dst, 0));
+
+        src_w.write_all(&payload).await.unwrap();
+        src_w.flush().await.unwrap();
+
+        let mut reader = ProxyStream::new(outer_b, Some(key), false);
+        let mut got = vec![0u8; payload.len()];
+        tokio::time::timeout(Duration::from_secs(2), reader.read_exact(&mut got))
+            .await
+            .expect("限流拷贝未 flush：源端尚未 EOF 时对端收不到完整数据")
+            .expect("读取失败");
+        assert_eq!(got, payload);
+
+        // 源端保持打开时 copy_one 仍在等下一次 read；关掉后应正常结束并计数。
+        drop(src_w);
+        let n = writer.await.unwrap().unwrap();
+        assert_eq!(n, payload.len() as u64);
+    }
+
+    /// 回归（Round 5）：WebSocket 帧被部分写进底层流时同样要靠 `flush`
+    /// 把 `WsStream` 的 pending 帧排空；否则限流 + WebSocket 会静默卡死。
+    #[tokio::test]
+    async fn 限流拷贝写完须_flush_websocket_流() {
+        let payload: Vec<u8> = (0..4096).map(|i| (i % 251) as u8).collect();
+
+        let (src_r, mut src_w) = tokio::io::duplex(64 * 1024);
+        let (ws_a, ws_b) = tokio::io::duplex(64);
+        let server = tokio::spawn(async move { crate::ws::accept(ws_b).await });
+        let ws_client = crate::ws::connect(ws_a, "example.com", crate::ws::FRP_WS_PATH, &[])
+            .await
+            .expect("WebSocket 客户端握手");
+        let mut ws_server = server.await.unwrap().expect("WebSocket 服务端握手");
+        let writer = tokio::spawn(copy_one(src_r, ws_client, 0));
+
+        src_w.write_all(&payload).await.unwrap();
+        src_w.flush().await.unwrap();
+
+        let mut got = vec![0u8; payload.len()];
+        tokio::time::timeout(Duration::from_secs(2), ws_server.read_exact(&mut got))
+            .await
+            .expect("限流拷贝未 flush：源端尚未 EOF 时 WebSocket 帧尾部收不到")
+            .expect("读取失败");
+        assert_eq!(got, payload);
+
+        drop(src_w);
+        let n = writer.await.unwrap().unwrap();
+        assert_eq!(n, payload.len() as u64);
     }
 }

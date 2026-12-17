@@ -590,6 +590,30 @@ fn proxy_section_to_table(sec: &IniSection) -> Result<toml::Table> {
     put_str(&mut t, sec, "bandwidth_limit", "bandwidth_limit");
     put_str(&mut t, sec, "bandwidth_limit_mode", "bandwidth_limit_mode");
 
+    // 数据面加密 / 压缩 / PROXY protocol（官方 `Convert_ProxyConf_To_v1_Base`
+    // 的 `out.Transport.UseEncryption / UseCompression / ProxyProtocolVersion`）。
+    //
+    // NFrp 的 `ProxyConfig` 把 `use_encryption` / `use_compression` 存在代理顶层
+    // （官方 TOML 的 `[proxies.transport]` 由 `frp_config` 归一化搬到这里），
+    // 所以 INI 转换产物必须写顶层：若照抄官方嵌套 `transport`，这两个键会被
+    // serde 当成未知字段静默丢掉。`proxyProtocolVersion` 则按官方放进 transport。
+    t.insert(
+        "use_encryption".to_string(),
+        Value::Boolean(bool_or(sec, "use_encryption", false)?),
+    );
+    t.insert(
+        "use_compression".to_string(),
+        Value::Boolean(bool_or(sec, "use_compression", false)?),
+    );
+    if let Some(v) = sec.non_empty("proxy_protocol_version") {
+        let mut transport = toml::Table::new();
+        transport.insert(
+            "proxyProtocolVersion".to_string(),
+            Value::String(v.to_string()),
+        );
+        t.insert("transport".to_string(), Value::Table(transport));
+    }
+
     put_str(&mut t, sec, "health_check_type", "health_check_type");
     put_int(
         &mut t,
@@ -699,6 +723,20 @@ fn visitor_section_to_table(sec: &IniSection) -> Result<toml::Table> {
         "bind_addr".to_string(),
         Value::String(bind_addr.to_string()),
     );
+
+    // 官方 `Convert_VisitorConf_To_v1_Base`：visitor 的加密/压缩进
+    // `[visitors.transport]`（`VisitorTransportConfig`）。漏掉这两个键时
+    // 配置照样能解析，但访客到 frps 的数据面会静默变成明文/未压缩。
+    let mut transport = toml::Table::new();
+    transport.insert(
+        "useEncryption".to_string(),
+        Value::Boolean(bool_or(sec, "use_encryption", false)?),
+    );
+    transport.insert(
+        "useCompression".to_string(),
+        Value::Boolean(bool_or(sec, "use_compression", false)?),
+    );
+    t.insert("transport".to_string(), Value::Table(transport));
 
     Ok(t)
 }
@@ -1356,6 +1394,70 @@ bandwidth_limit_mode = server
         assert_eq!(p.health_check_url, "/healthz");
         assert_eq!(p.bandwidth_limit, "25MB");
         assert_eq!(p.bandwidth_limit_mode, "server");
+    }
+
+    /// 回归（Round 5）：legacy `frpc.ini` 的数据面开关不能被静默丢掉。
+    ///
+    /// 官方 `Convert_ProxyConf_To_v1_Base` 会把 `use_encryption` /
+    /// `use_compression` / `proxy_protocol_version` 搬进 transport，
+    /// `Convert_VisitorConf_To_v1_Base` 则搬 visitor 的加密/压缩。
+    /// 漏掉时配置能解析、进程能启动，但流量实际是明文、未压缩、没有 PROXY 头。
+    #[test]
+    fn ini_的数据面加密压缩与_proxy_protocol_必须生效() {
+        let cfg = parse_client(
+            r#"
+[common]
+server_addr = x
+
+[enc]
+type = tcp
+local_port = 22
+remote_port = 6000
+use_encryption = true
+use_compression = true
+proxy_protocol_version = v2
+
+[plain]
+type = tcp
+local_port = 23
+remote_port = 6001
+
+[vis]
+type = stcp
+role = visitor
+server_name = enc
+sk = s3cret
+bind_port = 9001
+use_encryption = true
+use_compression = true
+"#,
+        )
+        .unwrap();
+
+        let enc = &cfg.proxies[0];
+        assert!(enc.use_encryption, "proxy 的 use_encryption 不能丢");
+        assert!(enc.use_compression, "proxy 的 use_compression 不能丢");
+        assert_eq!(
+            enc.proxy_protocol_version(),
+            Some("v2"),
+            "proxy 的 proxy_protocol_version 不能丢"
+        );
+
+        // 未配置的代理必须保持默认值（不能把上一条的开关串过来）。
+        let plain = &cfg.proxies[1];
+        assert!(!plain.use_encryption);
+        assert!(!plain.use_compression);
+        assert_eq!(plain.proxy_protocol_version(), None);
+
+        let vis = &cfg.visitors[0];
+        assert!(
+            vis.transport.use_encryption,
+            "visitor 的 use_encryption 必须进 [[visitors.transport]]"
+        );
+        assert!(
+            vis.transport.use_compression,
+            "visitor 的 use_compression 必须进 [[visitors.transport]]"
+        );
     }
 
     /// sudp：与 stcp 同一套鉴权（`sk` / `allow_users`），但没有公网端口。

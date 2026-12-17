@@ -112,6 +112,8 @@ pub(crate) fn resolve_uploaded_proxy(
 /// - OIDC 方式：**现取**一次 access token。绝不能缓存到调用方 ——
 ///   token 会过期，复用上一次的会让"重连"变成"拿过期 token 再失败一次"。
 ///   `TokenSource` 自己带缓存，没到期时不会真去打 IdP。
+/// - 两种方式的控制通道密钥都来自配置里解析后的 `auth.token`（OIDC-only 时为空），
+///   与官方 `ClientAuth.EncryptionKey()` 一致；access token 只用于登录认证。
 ///
 /// 抽成函数是因为 VirtualNet 也要用同一套凭证（见 `vnet.rs`）——
 /// 两边各写一遍的话，"OIDC 的 privilege_key 是原样 token"这条语义迟早会在
@@ -120,13 +122,18 @@ pub(crate) async fn current_credential(
     cfg: &ClientConfig,
     token_source: &Option<Arc<nfrp_common::auth::oidc::TokenSource>>,
 ) -> Result<nfrp_common::security::Credential> {
+    let control_token = cfg.effective_token().to_string();
     Ok(match token_source {
-        Some(src) => nfrp_common::security::Credential::Oidc(
-            src.token()
+        Some(src) => nfrp_common::security::Credential::Oidc {
+            access_token: src
+                .token()
                 .await
                 .context("向 IdP 换取 OIDC access token 失败")?,
-        ),
-        None => nfrp_common::security::Credential::Token(cfg.effective_token().to_string()),
+            // 官方即使 method=oidc 也用解析后的 auth.token 当 EncryptionKey；
+            // 绝不能把 access token 混进控制通道密钥里。
+            token: control_token,
+        },
+        None => nfrp_common::security::Credential::Token(control_token),
     })
 }
 

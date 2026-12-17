@@ -113,7 +113,8 @@ pub struct ProxyConfig {
     // ---- 带宽限流 ----
     /// 带宽上限，形如 `1MB` / `500KB`；留空或 `0` 表示不限。
     ///
-    /// 单位是**字节/秒**（frp 同款写法：`KB = 1000`、`KiB = 1024`）。
+    /// 单位是**字节/秒**（与官方 frp 的 `types.go` 一致：`KB = 1024`、
+    /// `MB = 1024 * 1024`；`KiB` / `MiB` 也按 1024 进制）。
     /// 防止某一条代理把整条上行链路吃满。
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub bandwidth_limit: String,
