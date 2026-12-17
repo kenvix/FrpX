@@ -15,9 +15,12 @@
 //!    上带的 token **必须验签通过且 `sub` 相同**，否则拒绝。
 //!    这条防的是"拿到一个合法 token 之后冒充别的 subject"。
 //! 4. 客户端用 **Client Credentials Grant** 换 token：POST 到
-//!    `tokenEndpointURL`，form 里带 `grant_type=client_credentials`、
-//!    `client_id`、`client_secret`、`scope`，以及 `audience` 与
-//!    `additionalEndpointParams`。
+//!    `tokenEndpointURL`，form 里带 `grant_type=client_credentials`、`scope`，
+//!    以及 `audience` 与 `additionalEndpointParams`。
+//!    客户端认证方式对齐 `golang.org/x/oauth2` 的 AuthStyleAutoDetect：
+//!    先试 `client_secret_basic`（`Authorization: Basic base64(urlencode(client_id):urlencode(client_secret))`，
+//!    `client_id` / `client_secret` 不放进 form），被 400/401 拒绝后再回退到
+//!    `client_secret_post`（两者放进 form）；成功的方式会缓存，后续优先使用。
 //! 5. token 要**缓存到快过期**再换（否则每个心跳都去 IdP 打一次，IdP 会被打爆）。
 //!    官方那条 `oidcTokenSource` 还处理了"IdP 不返回 `expires_in`"的情况 ——
 //!    那时它改成每次都重新取。我们同样处理。
@@ -164,12 +167,35 @@ struct CachedToken {
     expires_at: Option<SystemTime>,
 }
 
+/// 客户端向 token 端点认证的方式（对应 oauth2 的 `AuthStyle`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClientAuthStyle {
+    /// `client_secret_basic`：client_id / client_secret 只放在 Basic 头里。
+    Basic,
+    /// `client_secret_post`：client_id / client_secret 放在 form 里（旧行为）。
+    Form,
+}
+
+impl ClientAuthStyle {
+    fn other(self) -> Self {
+        match self {
+            Self::Basic => Self::Form,
+            Self::Form => Self::Basic,
+        }
+    }
+}
+
 /// OIDC token 获取器（客户端侧）。
 ///
 /// 进程内共享一个实例：token 的缓存必须跨连接复用，否则每次重连都打一次 IdP。
 pub struct TokenSource {
     cfg: ClientOidcConfig,
     cached: tokio::sync::Mutex<Option<CachedToken>>,
+    /// 上一次成功的客户端认证方式。
+    ///
+    /// 对齐 oauth2 的 `AuthStyleAutoDetect`：成功一次就记住，后续先试这一种，
+    /// 不再每次都先发一个注定被 400/401 拒绝的 Basic 请求。
+    auth_style: std::sync::Mutex<Option<ClientAuthStyle>>,
 }
 
 impl TokenSource {
@@ -178,6 +204,7 @@ impl TokenSource {
         Ok(Arc::new(Self {
             cfg,
             cached: tokio::sync::Mutex::new(None),
+            auth_style: std::sync::Mutex::new(None),
         }))
     }
 
@@ -201,12 +228,50 @@ impl TokenSource {
     }
 
     async fn fetch(&self) -> Result<CachedToken> {
-        let mut form: Vec<(&str, &str)> = vec![
-            ("grant_type", "client_credentials"),
-            ("client_id", self.cfg.client_id.as_str()),
-        ];
-        if !self.cfg.client_secret.is_empty() {
-            form.push(("client_secret", self.cfg.client_secret.as_str()));
+        let preferred = *self.auth_style.lock().unwrap_or_else(|e| e.into_inner());
+        let attempts = match preferred {
+            Some(style) => [style, style.other()],
+            // 对齐 golang.org/x/oauth2 的 AuthStyleAutoDetect：先 client_secret_basic，
+            // 被 400/401 拒绝后再把 client_id/client_secret 放进 form。
+            None => [ClientAuthStyle::Basic, ClientAuthStyle::Form],
+        };
+
+        let mut last_error = None;
+        for style in attempts {
+            let resp = self
+                .request_token(style)
+                .await
+                .context("向 OIDC token 端点请求 token 失败")?;
+            if (200..300).contains(&resp.status) {
+                *self.auth_style.lock().unwrap_or_else(|e| e.into_inner()) = Some(style);
+                return Self::parse_token_response(&resp);
+            }
+            // 只有“认证方式不被接受”（400/401）才值得换另一种方式重试；
+            // 5xx / 超时等换方式没有意义，直接报错。
+            let retryable = matches!(resp.status, 400 | 401);
+            last_error = Some(resp.ensure_success().unwrap_err());
+            if !retryable {
+                break;
+            }
+            tracing::debug!(
+                status = resp.status,
+                ?style,
+                "OIDC token 端点拒绝了当前客户端认证方式，尝试另一种"
+            );
+        }
+        Err(last_error.unwrap_or_else(|| anyhow!("向 OIDC token 端点请求 token 失败")))
+    }
+
+    /// 按指定认证方式发一次 token 请求（不含重试）。
+    async fn request_token(&self, style: ClientAuthStyle) -> Result<httpc::Response> {
+        let mut form: Vec<(&str, &str)> = vec![("grant_type", "client_credentials")];
+        // client_secret_basic 的 client_id/client_secret 只放在 Authorization 里；
+        // client_secret_post（旧行为）才放进 form。
+        if style == ClientAuthStyle::Form {
+            form.push(("client_id", self.cfg.client_id.as_str()));
+            if !self.cfg.client_secret.is_empty() {
+                form.push(("client_secret", self.cfg.client_secret.as_str()));
+            }
         }
         if !self.cfg.scope.is_empty() {
             form.push(("scope", self.cfg.scope.as_str()));
@@ -224,16 +289,30 @@ impl TokenSource {
             form.push((k.as_str(), v.as_str()));
         }
 
-        let resp = httpc::post_form(
+        let auth_header = match style {
+            ClientAuthStyle::Basic => Some(basic_client_auth_header(
+                &self.cfg.client_id,
+                &self.cfg.client_secret,
+            )),
+            ClientAuthStyle::Form => None,
+        };
+        let mut headers: Vec<(&str, &str)> = Vec::new();
+        if let Some(h) = &auth_header {
+            headers.push(("Authorization", h.as_str()));
+        }
+
+        httpc::post_form(
             &self.cfg.token_endpoint_url,
             &form,
-            &[],
+            &headers,
             &self.cfg.options(),
         )
         .await
-        .context("向 OIDC token 端点请求 token 失败")?;
-        let body = resp.ensure_success()?;
-        let v = body.json().context("token 端点返回的不是 JSON")?;
+    }
+
+    /// 解析成功响应里的 access_token / expires_in。
+    fn parse_token_response(resp: &httpc::Response) -> Result<CachedToken> {
+        let v = resp.json().context("token 端点返回的不是 JSON")?;
         let access_token = v
             .get("access_token")
             .and_then(|x| x.as_str())
@@ -248,6 +327,23 @@ impl TokenSource {
             expires_at,
         })
     }
+}
+
+/// 生成 `client_secret_basic` 的 `Authorization` 头。
+///
+/// 对齐 golang.org/x/oauth2：`client_id` 与 `client_secret` **先做 URL query
+/// 转义**，再用冒号拼接并 Base64 —— 不是直接拼原文再 Base64。
+fn basic_client_auth_header(client_id: &str, client_secret: &str) -> String {
+    use base64::Engine as _;
+    let cred = format!(
+        "{}:{}",
+        httpc::percent_encode(client_id),
+        httpc::percent_encode(client_secret)
+    );
+    format!(
+        "Basic {}",
+        base64::engine::general_purpose::STANDARD.encode(cred.as_bytes())
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -1135,6 +1231,8 @@ fn json_type_name(v: &serde_json::Value) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     /// OID 编码必须与标准字节一致 —— 一个字节错，ring 就认不出公钥。
     #[test]
@@ -1808,5 +1906,476 @@ mod tests {
         let k = jwk_to_ring_key(&ec_jwk("P-256", VEC_EC_X, VEC_EC_Y)).expect("构造公钥");
         assert_eq!(k.len(), 65, "P-256 未压缩点是 65 字节");
         assert_eq!(k[0], 0x04, "首字节应是未压缩点标记 0x04");
+    }
+
+    // ==================================================================
+    // 客户端取 token：client_secret_basic / form 自动探测 + SOCKS5 代理
+    // ==================================================================
+
+    const MOCK_CLIENT_ID: &str = "client id:+&/";
+    const MOCK_CLIENT_SECRET: &str = "s3cr3t/+=";
+    const MOCK_TOKEN: &str = "mock-access-token";
+    // expires_in 故意给 1 秒：TokenSource 提前 30 秒刷新 ⇒ 每次 token() 都会重新取。
+    const MOCK_TOKEN_BODY: &str =
+        r#"{"access_token":"mock-access-token","token_type":"Bearer","expires_in":1}"#;
+
+    #[derive(Debug, Clone)]
+    struct RecordedTokenRequest {
+        request_line: String,
+        headers: Vec<(String, String)>,
+        body: String,
+    }
+
+    impl RecordedTokenRequest {
+        fn header(&self, name: &str) -> Option<&str> {
+            self.headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                .map(|(_, v)| v.as_str())
+        }
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    enum MockAuthMode {
+        /// 只接受 `client_secret_basic`，form 里再带 client_id/secret 反而不认。
+        BasicOnly,
+        /// 只接受 `client_secret_post`；Basic 请求按给定状态码（400/401）拒绝。
+        FormOnly { reject_status: u16 },
+        /// 一律 500 —— 用来验证只有 400/401 才换认证方式重试。
+        ServerError,
+    }
+
+    fn has_form_pair(body: &str, key: &str, encoded_value: &str) -> bool {
+        body.split('&').any(|pair| {
+            pair.strip_prefix(key)
+                .and_then(|rest| rest.strip_prefix('='))
+                == Some(encoded_value)
+        })
+    }
+
+    fn mock_http_response(status: u16, body: &str) -> String {
+        let reason = match status {
+            200 => "OK",
+            400 => "Bad Request",
+            401 => "Unauthorized",
+            _ => "Internal Server Error",
+        };
+        format!(
+            "HTTP/1.1 {status} {reason}\r\n\
+             Content-Type: application/json\r\n\
+             Content-Length: {}\r\n\
+             Connection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    /// 从一个测试连接上读完一个 HTTP 请求（含 Content-Length 指定的 body）。
+    async fn read_http_request<R: tokio::io::AsyncRead + Unpin>(
+        s: &mut R,
+    ) -> Option<RecordedTokenRequest> {
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        let header_end = loop {
+            let n = s.read(&mut tmp).await.ok()?;
+            if n == 0 {
+                return None;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break p;
+            }
+            if buf.len() > 64 * 1024 {
+                return None;
+            }
+        };
+        let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+        let mut lines = head.split("\r\n");
+        let request_line = lines.next().unwrap_or("").to_string();
+        let mut headers = Vec::new();
+        for line in lines {
+            if let Some((k, v)) = line.split_once(':') {
+                headers.push((k.trim().to_string(), v.trim().to_string()));
+            }
+        }
+        let content_length = headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+            .and_then(|(_, v)| v.parse::<usize>().ok())
+            .unwrap_or(0);
+        let mut body = buf[header_end + 4..].to_vec();
+        while body.len() < content_length {
+            let n = s.read(&mut tmp).await.ok()?;
+            if n == 0 {
+                break;
+            }
+            body.extend_from_slice(&tmp[..n]);
+        }
+        body.truncate(content_length);
+        Some(RecordedTokenRequest {
+            request_line,
+            headers,
+            body: String::from_utf8_lossy(&body).to_string(),
+        })
+    }
+
+    fn mock_client_config(base: &str) -> ClientOidcConfig {
+        ClientOidcConfig {
+            client_id: MOCK_CLIENT_ID.into(),
+            client_secret: MOCK_CLIENT_SECRET.into(),
+            scope: "openid profile".into(),
+            audience: "frps".into(),
+            token_endpoint_url: format!("{base}/token"),
+            additional_endpoint_params: [(
+                "resource".to_string(),
+                "https://api.example/res".to_string(),
+            )]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        }
+    }
+
+    type Recorded = std::sync::Arc<Mutex<Vec<RecordedTokenRequest>>>;
+
+    /// 起一个最小的 mock token 端点，按 `mode` 接受或拒绝客户端认证。
+    async fn spawn_mock_idp(mode: MockAuthMode) -> (String, Recorded) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("绑定 mock IdP 失败");
+        let addr = listener.local_addr().unwrap();
+        let requests: Recorded = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let recorded = requests.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                let recorded = recorded.clone();
+                tokio::spawn(async move {
+                    let Some(req) = read_http_request(&mut s).await else {
+                        return;
+                    };
+                    recorded.lock().unwrap().push(req.clone());
+                    let status = match mode {
+                        MockAuthMode::BasicOnly => {
+                            let expected =
+                                basic_client_auth_header(MOCK_CLIENT_ID, MOCK_CLIENT_SECRET);
+                            let ok = req.header("authorization") == Some(expected.as_str())
+                                && !req.body.contains("client_secret=")
+                                && !req.body.contains("client_id=");
+                            if ok {
+                                200
+                            } else {
+                                401
+                            }
+                        }
+                        MockAuthMode::FormOnly { reject_status } => {
+                            let ok = req.header("authorization").is_none()
+                                && has_form_pair(
+                                    &req.body,
+                                    "client_id",
+                                    &httpc::percent_encode(MOCK_CLIENT_ID),
+                                )
+                                && has_form_pair(
+                                    &req.body,
+                                    "client_secret",
+                                    &httpc::percent_encode(MOCK_CLIENT_SECRET),
+                                );
+                            if ok {
+                                200
+                            } else {
+                                reject_status
+                            }
+                        }
+                        MockAuthMode::ServerError => 500,
+                    };
+                    let body = if status == 200 {
+                        MOCK_TOKEN_BODY
+                    } else {
+                        r#"{"error":"mock_error"}"#
+                    };
+                    let resp = mock_http_response(status, body);
+                    let _ = s.write_all(resp.as_bytes()).await;
+                    let _ = s.shutdown().await;
+                });
+            }
+        });
+        (format!("http://{addr}"), requests)
+    }
+
+    /// 一个只做 SOCKS5 握手、随后直接扮演 token 端点的 mock 代理。
+    ///
+    /// 收到 CONNECT 后不真的转连，而是在同一条隧道里回 HTTP token 响应 ——
+    /// 足以验证 httpc 把 `socks5://` / `socks5h://` 正确交给了 net_proxy，
+    /// 以及请求行是 origin-form（不是 HTTP 代理才用的绝对 URI）。
+    async fn serve_socks5_mock_idp(
+        mut s: tokio::net::TcpStream,
+        requests: Recorded,
+    ) -> std::io::Result<()> {
+        let mut hello = [0u8; 2];
+        s.read_exact(&mut hello).await?;
+        if hello[0] != 0x05 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "SOCKS5 版本字节不对",
+            ));
+        }
+        let mut methods = vec![0u8; hello[1] as usize];
+        s.read_exact(&mut methods).await?;
+        s.write_all(&[0x05, 0x00]).await?;
+
+        let mut head = [0u8; 4];
+        s.read_exact(&mut head).await?;
+        if head[0] != 0x05 || head[1] != 0x01 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "SOCKS5 不是 CONNECT 请求",
+            ));
+        }
+        match head[3] {
+            0x01 => {
+                let mut rest = [0u8; 6];
+                s.read_exact(&mut rest).await?;
+            }
+            0x04 => {
+                let mut rest = [0u8; 18];
+                s.read_exact(&mut rest).await?;
+            }
+            0x03 => {
+                let mut len = [0u8; 1];
+                s.read_exact(&mut len).await?;
+                let len = len[0] as usize;
+                let mut rest = vec![0u8; len + 2];
+                s.read_exact(&mut rest).await?;
+                let host = &rest[..len];
+                let port = u16::from_be_bytes([rest[len], rest[len + 1]]);
+                if host != b"idp.invalid" || port != 80 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!(
+                            "SOCKS5 请求的目标不对：{}:{}",
+                            String::from_utf8_lossy(host),
+                            port
+                        ),
+                    ));
+                }
+            }
+            _ => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "SOCKS5 地址类型未知",
+                ));
+            }
+        }
+        // 回复 CONNECT 成功（BND.ADDR 随便填 127.0.0.1:0）。
+        s.write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0])
+            .await?;
+
+        let req = read_http_request(&mut s).await.ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "SOCKS5 隧道里没有 HTTP 请求",
+            )
+        })?;
+        requests.lock().unwrap().push(req);
+        let resp = mock_http_response(200, MOCK_TOKEN_BODY);
+        s.write_all(resp.as_bytes()).await?;
+        s.shutdown().await?;
+        Ok(())
+    }
+
+    async fn spawn_socks5_mock_idp() -> (String, Recorded) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("绑定 mock SOCKS5 失败");
+        let addr = listener.local_addr().unwrap();
+        let requests: Recorded = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let recorded = requests.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((s, _)) = listener.accept().await else {
+                    break;
+                };
+                let recorded = recorded.clone();
+                tokio::spawn(async move {
+                    let _ = serve_socks5_mock_idp(s, recorded).await;
+                });
+            }
+        });
+        (format!("socks5://{addr}"), requests)
+    }
+
+    #[test]
+    fn basic_客户端认证按_url_转义后拼接() {
+        use base64::Engine as _;
+        assert_eq!(
+            httpc::percent_encode(MOCK_CLIENT_ID),
+            "client+id%3A%2B%26%2F"
+        );
+        assert_eq!(httpc::percent_encode(MOCK_CLIENT_SECRET), "s3cr3t%2F%2B%3D");
+        let expected = base64::engine::general_purpose::STANDARD
+            .encode("client+id%3A%2B%26%2F:s3cr3t%2F%2B%3D");
+        assert_eq!(
+            basic_client_auth_header(MOCK_CLIENT_ID, MOCK_CLIENT_SECRET),
+            format!("Basic {expected}")
+        );
+    }
+
+    /// 只支持 `client_secret_basic` 的 IdP：第一次请求就必须带正确的 Basic 头，
+    /// 且 form 里不能再重复带 client_id / client_secret。
+    #[tokio::test]
+    async fn oidc_basic_only_idp_能用_client_secret_basic_取_token() {
+        let (base, requests) = spawn_mock_idp(MockAuthMode::BasicOnly).await;
+        let ts = TokenSource::new(mock_client_config(&base)).unwrap();
+        let token = ts
+            .token()
+            .await
+            .expect("Basic-only IdP 应当接受 client_secret_basic");
+        assert_eq!(token, MOCK_TOKEN);
+
+        let reqs = requests.lock().unwrap();
+        assert_eq!(reqs.len(), 1, "Basic 首次即成功，不该再发一次 form 请求");
+        let req = &reqs[0];
+        assert_eq!(req.request_line, "POST /token HTTP/1.1");
+        let expected = basic_client_auth_header(MOCK_CLIENT_ID, MOCK_CLIENT_SECRET);
+        assert_eq!(
+            req.header("authorization"),
+            Some(expected.as_str()),
+            "Basic 头必须是 base64(urlencode(client_id):urlencode(client_secret))"
+        );
+        assert!(
+            !req.body.contains("client_id="),
+            "Basic 方式下 client_id 不能同时出现在 form：{}",
+            req.body
+        );
+        assert!(
+            !req.body.contains("client_secret="),
+            "Basic 方式下 client_secret 不能同时出现在 form：{}",
+            req.body
+        );
+        // 其它参数照旧在 form 里。
+        assert!(has_form_pair(&req.body, "grant_type", "client_credentials"));
+        assert!(has_form_pair(
+            &req.body,
+            "scope",
+            &httpc::percent_encode("openid profile")
+        ));
+        assert!(has_form_pair(&req.body, "audience", "frps"));
+        assert!(has_form_pair(
+            &req.body,
+            "resource",
+            &httpc::percent_encode("https://api.example/res")
+        ));
+    }
+
+    /// 只支持 form 的 IdP：先发 Basic 被 400/401 拒绝 ⇒ 自动回退到 form；
+    /// 成功方式会被缓存，下一次取 token 不再先试探 Basic。
+    #[tokio::test]
+    async fn oidc_被_basic_拒绝后回退_form_并缓存该偏好() {
+        let encoded_id = httpc::percent_encode(MOCK_CLIENT_ID);
+        let encoded_secret = httpc::percent_encode(MOCK_CLIENT_SECRET);
+        let expected_basic = basic_client_auth_header(MOCK_CLIENT_ID, MOCK_CLIENT_SECRET);
+
+        for reject_status in [400u16, 401u16] {
+            let (base, requests) = spawn_mock_idp(MockAuthMode::FormOnly { reject_status }).await;
+            let ts = TokenSource::new(mock_client_config(&base)).unwrap();
+            let first = ts.token().await.unwrap_or_else(|e| {
+                panic!("Basic 被 {reject_status} 拒绝后应回退 form 并成功：{e:#}")
+            });
+            assert_eq!(first, MOCK_TOKEN);
+            {
+                let reqs = requests.lock().unwrap();
+                assert_eq!(
+                    reqs.len(),
+                    2,
+                    "reject={reject_status}: 应先用 Basic（被拒），再用 form"
+                );
+                assert_eq!(
+                    reqs[0].header("authorization"),
+                    Some(expected_basic.as_str()),
+                    "首次必须尝试 client_secret_basic"
+                );
+                assert!(
+                    !has_form_pair(&reqs[0].body, "client_id", &encoded_id),
+                    "Basic 请求的 form 里不该带 client_id"
+                );
+                assert!(
+                    reqs[1].header("authorization").is_none(),
+                    "form 回退请求不该再带 Authorization"
+                );
+                assert!(has_form_pair(&reqs[1].body, "client_id", &encoded_id));
+                assert!(has_form_pair(
+                    &reqs[1].body,
+                    "client_secret",
+                    &encoded_secret
+                ));
+            }
+
+            // expires_in=1 ⇒ 再次调用 token() 会重新去 IdP 取。
+            let second = ts.token().await.expect("第二次取 token 也应成功");
+            assert_eq!(second, MOCK_TOKEN);
+            let reqs = requests.lock().unwrap();
+            assert_eq!(
+                reqs.len(),
+                3,
+                "reject={reject_status}: 缓存 form 偏好后不应再试探 Basic"
+            );
+            assert_eq!(
+                reqs[2].header("authorization"),
+                None,
+                "缓存偏好后应直接用 form"
+            );
+            assert!(has_form_pair(&reqs[2].body, "client_id", &encoded_id));
+            assert!(has_form_pair(
+                &reqs[2].body,
+                "client_secret",
+                &encoded_secret
+            ));
+        }
+    }
+
+    /// 非 400/401（如 500）不换认证方式重试，避免对故障中的 IdP 平白翻倍请求。
+    #[tokio::test]
+    async fn oidc_非_400_401_错误不换认证方式重试() {
+        let (base, requests) = spawn_mock_idp(MockAuthMode::ServerError).await;
+        let ts = TokenSource::new(mock_client_config(&base)).unwrap();
+        let err = ts.token().await.expect_err("500 应当报错");
+        assert!(format!("{err:#}").contains("500"), "{err:#}");
+        assert_eq!(requests.lock().unwrap().len(), 1, "500 不该换方式重试");
+    }
+
+    /// OIDC 的 `proxyURL` 支持 `socks5://` 与 `socks5h://`（对齐官方 frp）。
+    #[tokio::test]
+    async fn oidc_经_socks5_与_socks5h_代理也能取_token() {
+        let expected_basic = basic_client_auth_header(MOCK_CLIENT_ID, MOCK_CLIENT_SECRET);
+        for scheme in ["socks5", "socks5h"] {
+            let (proxy_url, requests) = spawn_socks5_mock_idp().await;
+            let proxy_url = proxy_url.replacen("socks5", scheme, 1);
+            let mut cfg = mock_client_config("http://idp.invalid");
+            cfg.proxy_url = proxy_url;
+            let ts = TokenSource::new(cfg).unwrap();
+            let token = ts
+                .token()
+                .await
+                .unwrap_or_else(|e| panic!("{scheme} 代理应能取到 token：{e:#}"));
+            assert_eq!(token, MOCK_TOKEN);
+
+            let reqs = requests.lock().unwrap();
+            assert_eq!(reqs.len(), 1, "{scheme}: 应经代理且只请求一次");
+            assert_eq!(
+                reqs[0].request_line, "POST /token HTTP/1.1",
+                "{scheme}: SOCKS5 是裸隧道，请求行必须是 origin-form（不能是绝对 URI）"
+            );
+            assert_eq!(
+                reqs[0].header("authorization"),
+                Some(expected_basic.as_str()),
+                "{scheme}: 经 SOCKS5 时也应照常发送客户端认证"
+            );
+            assert!(has_form_pair(
+                &reqs[0].body,
+                "grant_type",
+                "client_credentials"
+            ));
+        }
     }
 }

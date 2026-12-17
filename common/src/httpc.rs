@@ -11,6 +11,8 @@
 //!
 //! * 支持 `http` / `https`；
 //! * 支持 `http://` 与 `https://` 代理（后者用 CONNECT 隧道）；
+//! * 支持 `socks5://` / `socks5h://` 代理 —— 复用 [`crate::net_proxy`] 的
+//!   SOCKS5 实现（目标域名交给代理解析）；
 //! * 支持 `Connection: close` 的一次性请求，支持 `Content-Length` 与 `chunked`；
 //! * **不支持** HTTP/2、重定向、cookie —— OIDC 的 token endpoint 与 JWKS
 //!   都不需要这些（个别 IdP 的 discovery 文档会 302，那种情况请直接把
@@ -39,7 +41,8 @@ pub struct Options {
     pub insecure_skip_verify: bool,
     /// 追加信任的 CA 证书文件（PEM）。
     pub trusted_ca_file: String,
-    /// 代理地址，形如 `http://127.0.0.1:8080` / `https://proxy:8443`。
+    /// 代理地址，形如 `http://127.0.0.1:8080` / `https://proxy:8443` /
+    /// `socks5://127.0.0.1:1080`（也接受 `socks5h://`）。
     pub proxy_url: String,
     /// 整体超时（秒），0 表示用默认 20 秒。
     pub timeout_secs: u64,
@@ -143,6 +146,16 @@ async fn request_inner(
     let port = target.port.unwrap_or(default_port);
     let hostport = format!("{}:{}", target.host, port);
     let via_proxy = !opts.proxy_url.trim().is_empty();
+    let proxy = if via_proxy {
+        Some(Url::parse(&opts.proxy_url)?)
+    } else {
+        None
+    };
+    // 只有 HTTP(S) 代理才有“绝对 URI 请求行 / Proxy-Authorization”这套语义；
+    // SOCKS5 是裸 TCP 隧道，请求报文直接发给目标源站。
+    let http_proxy = proxy.as_ref().filter(|p| {
+        p.raw_scheme.eq_ignore_ascii_case("http") || p.raw_scheme.eq_ignore_ascii_case("https")
+    });
 
     let mut stream: BoxStream = if via_proxy {
         connect_via_proxy(&hostport, target, opts).await?
@@ -162,9 +175,9 @@ async fn request_inner(
         );
     }
 
-    // 请求行：走 http 代理时必须是**绝对 URI**（RFC 7230 §5.3.2），
-    // 直连或已经 CONNECT 建好隧道时用相对路径。
-    let request_target = if via_proxy && !target.tls {
+    // 请求行：走 HTTP 代理且目标是明文 http 时必须是**绝对 URI**（RFC 7230 §5.3.2）；
+    // 直连、HTTP CONNECT 隧道（https 目标）或 SOCKS5 隧道都用相对路径。
+    let request_target = if http_proxy.is_some() && !target.tls {
         target.full()
     } else {
         target.path_and_query().to_string()
@@ -176,11 +189,9 @@ async fn request_inner(
         "{method} {request_target} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nAccept: application/json\r\n",
         target.host_header()
     );
-    if via_proxy && !target.tls {
-        if let Ok(proxy) = Url::parse(&opts.proxy_url) {
-            if let Some(auth) = proxy.proxy_auth_header() {
-                req.push_str(&format!("Proxy-Authorization: {auth}\r\n"));
-            }
+    if http_proxy.is_some() && !target.tls {
+        if let Some(auth) = proxy.as_ref().and_then(|p| p.proxy_auth_header()) {
+            req.push_str(&format!("Proxy-Authorization: {auth}\r\n"));
         }
     }
     for (k, v) in headers {
@@ -218,19 +229,33 @@ async fn connect_tcp(hostport: &str) -> Result<TcpStream> {
 
 /// 连到代理。
 ///
-/// * 目标是 https → 发 `CONNECT` 建隧道，返回隧道流（后面再套 TLS）；
-/// * 目标是 http  → 返回裸代理连接，由调用方用**绝对 URI** 发请求。
+/// * HTTP(S) 代理 + 目标是 https → 发 `CONNECT` 建隧道，返回隧道流（后面再套 TLS）；
+/// * HTTP(S) 代理 + 目标是 http  → 返回裸代理连接，由调用方用**绝对 URI** 发请求；
+/// * `socks5` / `socks5h` 代理 → 复用 [`crate::net_proxy::connect`] 建 SOCKS5 隧道。
 ///
-/// 只实现 http / https 代理。socks5 会**明确报错**而不是悄悄直连 ——
-/// 静默直连会绕过用户刻意配置的网络路径，属于安全上的意外。
+/// 其它 scheme 会**明确报错**而不是悄悄直连 —— 静默直连会绕过用户刻意
+/// 配置的网络路径，属于安全上的意外。
 async fn connect_via_proxy(hostport: &str, target: &Url, opts: &Options) -> Result<BoxStream> {
     let proxy = Url::parse(&opts.proxy_url)?;
-    if !proxy.raw_scheme.eq_ignore_ascii_case("http")
-        && !proxy.raw_scheme.eq_ignore_ascii_case("https")
-    {
+    let scheme = proxy.raw_scheme.as_str();
+    if scheme.eq_ignore_ascii_case("socks5") || scheme.eq_ignore_ascii_case("socks5h") {
+        // OIDC 的 `proxyURL` 与官方一致也支持 SOCKS5。复用 net_proxy 现有实现
+        // （含用户名/密码认证、IPv4/IPv6/域名）；域名交给代理解析。
+        let target_port = target.port.unwrap_or(if target.tls { 443 } else { 80 });
+        let proxy_port = proxy.port.unwrap_or(1080);
+        return crate::net_proxy::connect(&opts.proxy_url, &target.host, target_port, None)
+            .await
+            .with_context(|| {
+                format!(
+                    "经 SOCKS5 代理 {}:{} 连接 {}:{} 失败",
+                    proxy.host, proxy_port, target.host, target_port
+                )
+            });
+    }
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
         bail!(
-            "暂不支持 {} 代理（OIDC 只实现了 http / https 代理）：{}",
-            proxy.raw_scheme,
+            "暂不支持 {} 代理（只支持 http / https / socks5 / socks5h）：{}",
+            scheme,
             opts.proxy_url
         );
     }
@@ -430,7 +455,10 @@ impl Url {
         let tls = match scheme.as_str() {
             "https" | "wss" => true,
             "http" | "ws" => false,
-            other => bail!("不支持的 scheme {other}（只实现了 http / https）"),
+            // `proxyURL` 的 SOCKS5 代理地址也走这个解析器；真正的转发由
+            // `connect_via_proxy` 交给 net_proxy 完成。
+            "socks5" | "socks5h" => false,
+            other => bail!("不支持的 scheme {other}（支持 http / https / socks5 / socks5h）"),
         };
         // authority 在首个 `/`、`?`、`#` 处结束；userinfo 的 `@` 只能从
         // authority 内找（path/query 里的 @ 不能把主机名截掉）。
@@ -564,7 +592,25 @@ fn read_pem_certs(path: &str) -> Result<Vec<CertificateDer<'static>>> {
 }
 
 /// form 编码用的百分号转义（`application/x-www-form-urlencoded`）。
-fn percent_decode(s: &str) -> String {
+///
+/// 也用于 `client_secret_basic` 里 client_id / client_secret 的 URL 转义
+/// （与 Go `url.QueryEscape` 一致：空格变成 `+`）。
+pub(crate) fn percent_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
+            b' ' => out.push('+'),
+            other => out.push_str(&format!("%{other:02X}")),
+        }
+    }
+    out
+}
+
+/// URL userinfo 的百分号解码（`+` 按字面量保留；userinfo 里没有 form 的 `+` = 空格规则）。
+pub(crate) fn percent_decode(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -589,20 +635,6 @@ fn hex_val(b: u8) -> Option<u8> {
         b'A'..=b'F' => Some(b - b'A' + 10),
         _ => None,
     }
-}
-
-fn percent_encode(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(b as char)
-            }
-            b' ' => out.push('+'),
-            other => out.push_str(&format!("%{other:02X}")),
-        }
-    }
-    out
 }
 
 #[cfg(test)]
@@ -636,6 +668,17 @@ mod tests {
         // 非法 scheme
         assert!(Url::parse("ftp://x/y").is_err());
         assert!(Url::parse("no-scheme").is_err());
+
+        // OIDC 的 proxyURL 也允许 SOCKS5（转发交给 net_proxy）。
+        let u = Url::parse("socks5://u:p@127.0.0.1:1080").unwrap();
+        assert_eq!(u.raw_scheme, "socks5");
+        assert_eq!(u.host, "127.0.0.1");
+        assert_eq!(u.port, Some(1080));
+        assert!(!u.tls);
+        let u = Url::parse("socks5h://proxy.lan:1081/").unwrap();
+        assert_eq!(u.raw_scheme, "socks5h");
+        assert_eq!(u.host, "proxy.lan");
+        assert_eq!(u.port, Some(1081));
     }
 
     #[test]

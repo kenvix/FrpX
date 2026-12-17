@@ -526,6 +526,22 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for WsStream<S> {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = self.as_mut().get_mut();
+        // 先把之前排队的控制帧（Ping 触发的 Pong / Close）尽量写出去。
+        //
+        // 之前只有 `OP_PING` 分支与 `poll_write` / `poll_flush` 会调 `poll_drain`：
+        // 一旦写侧满，Pong 留在 `tx` 里，下一次 `poll_read` 看到 `raw` 为空就
+        // 直接去 poll 底层读 → 返回 Pending，**再也不管 `tx`**；上层若正阻塞在
+        // 读上、又没有业务数据要写，Pong 就一直卡到某次无关的 write/flush。
+        // 写侧 Pending 时 `poll_drain` 已经登记了写就绪 waker，所以这里仍可
+        // 先交付已经解好的 `rx`（有数据就返回数据），随后在读侧等待前再 drain。
+        if !this.tx.is_empty() {
+            match this.poll_drain(cx) {
+                Poll::Ready(Ok(())) => {}
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                // 写侧阻塞：waker 已登记，但 rx 里有数据仍可先交付。
+                Poll::Pending => {}
+            }
+        }
         // 1) 先交付已经解出来的载荷
         if !this.rx.is_empty() {
             let n = this.rx.len().min(buf.remaining());
@@ -587,6 +603,21 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for WsStream<S> {
                 },
                 Ok(None) => {}
             }
+
+            // raw 里没有完整帧：在等底层读之前，必须把排队的控制帧再试一遍。
+            //
+            // `tx` 非空时若直接 poll 底层读并返回 Pending，Pong 就只挂在
+            // 自己的队列里、没有被任何 waker 驱动；必须由本函数继续 drain。
+            if !this.tx.is_empty() {
+                match this.poll_drain(cx) {
+                    Poll::Ready(Ok(())) => {}
+                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                    // waker 已由底层 poll_write 登记：对端腾空写缓冲后会唤醒
+                    // 本任务，届时再进 poll_read 继续 drain。
+                    Poll::Pending => return Poll::Pending,
+                }
+            }
+            // 到此 `tx` 已清空；下面若 Pending，登记的是底层读就绪 waker。
 
             // raw 里没有完整帧：读一批进来
             let mut chunk = [0u8; 16 * 1024];
@@ -829,6 +860,131 @@ mod tests {
         assert_eq!(raw[0] & 0x0f, OP_PONG, "opcode 必须是 Pong");
         assert_eq!(raw[0] & 0x80, 0x80, "服务端的 Pong 必须置 FIN");
         assert_eq!(&raw[2..4], b"hi", "Pong 必须原样带回 ping 的载荷");
+    }
+
+    /// 写缓冲满时 Ping 触发的 Pong 会留在 `tx` 里；随后即使**没有业务数据**、
+    /// 也没有任何 write/flush，下一次 `poll_read` 也必须继续把 Pong 冲出去。
+    ///
+    /// 旧实现：`poll_read` 只在解析到 `OP_PING` 时 drain 一次；写侧 Pending
+    /// 后返回 Pending，下一次 poll 直接去 poll 底层读并返回 Pending，
+    /// `tx` 里的 Pong 就永远卡住（直到无关的 write/flush）。
+    #[tokio::test]
+    async fn poll_read_在写缓冲满后仍会排空排队的_pong() {
+        use std::sync::{Arc, Mutex};
+        use std::task::Waker;
+
+        struct MockState {
+            input: Vec<u8>,
+            output: Vec<u8>,
+            capacity: usize,
+            read_waker: Option<Waker>,
+            write_waker: Option<Waker>,
+            flushed: bool,
+        }
+
+        struct MockIo {
+            state: Arc<Mutex<MockState>>,
+        }
+
+        impl AsyncRead for MockIo {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                let mut st = self.state.lock().unwrap();
+                if st.input.is_empty() {
+                    st.read_waker = Some(cx.waker().clone());
+                    return Poll::Pending;
+                }
+                let n = st.input.len().min(buf.remaining());
+                buf.put_slice(&st.input[..n]);
+                st.input.drain(..n);
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        impl AsyncWrite for MockIo {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                let mut st = self.state.lock().unwrap();
+                let free = st.capacity.saturating_sub(st.output.len());
+                if free == 0 {
+                    st.write_waker = Some(cx.waker().clone());
+                    return Poll::Pending;
+                }
+                let n = free.min(buf.len());
+                st.output.extend_from_slice(&buf[..n]);
+                Poll::Ready(Ok(n))
+            }
+
+            fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                self.state.lock().unwrap().flushed = true;
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let state = Arc::new(Mutex::new(MockState {
+            // 客户端发来的 Ping（服务端视角要求带掩码）。
+            input: build_frame(OP_PING, b"hi", true),
+            // 模拟底层写缓冲已被无关数据占满。
+            output: vec![0xAA; 8],
+            capacity: 8,
+            read_waker: None,
+            write_waker: None,
+            flushed: false,
+        }));
+        let mut ws = WsStream::new(
+            MockIo {
+                state: state.clone(),
+            },
+            false,
+            Vec::new(),
+        );
+        let mut buf = [0u8; 8];
+
+        // 第一次 poll：解出 Ping、把 Pong 排进 tx；写缓冲满 → poll_drain Pending。
+        let r =
+            tokio::time::timeout(std::time::Duration::from_millis(200), ws.read(&mut buf)).await;
+        assert!(r.is_err(), "写侧满且无业务数据时读应保持 Pending：{r:?}");
+        {
+            let st = state.lock().unwrap();
+            assert_eq!(st.output, vec![0xAA; 8], "写缓冲仍满，Pong 只能留在 tx");
+            assert!(
+                st.write_waker.is_some(),
+                "返回 Pending 前必须登记写就绪 waker，否则没人唤醒读任务"
+            );
+            assert!(st.read_waker.is_none(), "写侧阻塞时还没轮到底层读");
+        }
+
+        // 对端把写缓冲读空（这里直接清空 mock 的 output，不触发任何 wake，
+        // 也不调用 ws 的 write/flush —— 直接再 poll_read）。
+        state.lock().unwrap().output.clear();
+
+        // 第二次 poll：即使底层没有任何新字节可读，也必须先把 Pong 排空。
+        let r =
+            tokio::time::timeout(std::time::Duration::from_millis(200), ws.read(&mut buf)).await;
+        assert!(r.is_err(), "只有 Pong、没有业务数据时读仍应 Pending：{r:?}");
+        {
+            let st = state.lock().unwrap();
+            assert_eq!(
+                st.output,
+                build_frame(OP_PONG, b"hi", false),
+                "Pong 必须在下一次 poll_read 里被排空，不能等无关的 write/flush"
+            );
+            assert!(!st.flushed, "整个过程不应依赖 poll_flush");
+            assert!(
+                st.read_waker.is_some(),
+                "Pong 排空后等待业务数据时必须登记读就绪 waker"
+            );
+        }
     }
 
     /// 路径里的字节必须原样穿过（含非 UTF-8 与 0x00）——

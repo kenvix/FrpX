@@ -80,13 +80,16 @@ impl TraceId {
 
     /// 从字符串解析（32 位十六进制）。接受带 `-` 的 UUID 写法。
     pub fn parse(s: &str) -> Option<Self> {
-        let clean: String = s.chars().filter(|c| *c != '-').collect();
+        // 全程按字节处理：旧写法先按字符过滤再按字节切片（`&clean[i * 2..]`），
+        // 非 ASCII 输入（如 "€" 占 3 字节）会切在字符中间直接 panic。
+        // 这里只把 ASCII `-` 去掉，剩下的必须恰好是 32 个 ASCII 十六进制字节。
+        let clean: Vec<u8> = s.bytes().filter(|b| *b != b'-').collect();
         if clean.len() != 32 {
             return None;
         }
         let mut out = [0u8; 16];
-        for i in 0..16 {
-            out[i] = u8::from_str_radix(&clean[i * 2..i * 2 + 2], 16).ok()?;
+        for (i, pair) in clean.chunks_exact(2).enumerate() {
+            out[i] = (hex_nibble(pair[0])? << 4) | hex_nibble(pair[1])?;
         }
         Some(Self(out))
     }
@@ -144,8 +147,11 @@ impl IdentityKey {
     /// * 换客户端 / 换用户 → 旧令牌立即失效；
     /// * 过期 → 失效（默认 300 秒，够一次重连 + 一批工作连接）。
     pub fn issue(&self, run_id: &str, user: &str, ttl: Duration, now: SystemTime) -> String {
-        let exp =
-            now.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() + ttl.as_secs().max(1);
+        let exp = now
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs()
+            .saturating_add(ttl.as_secs().max(1));
         let mac = self.mac(&identity_message(run_id, user, exp));
         format!("v1.{exp}.{}", hex(&mac))
     }
@@ -162,7 +168,7 @@ impl IdentityKey {
             .map_err(|_| anyhow::anyhow!("身份令牌过期时间不是数字"))?;
         let now_secs = now.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
         // 允许 30 秒时钟回拨，不放宽过期。
-        if now_secs > exp + 30 {
+        if now_secs > exp.saturating_add(30) {
             bail!("身份令牌已过期");
         }
         let want = self.mac(&identity_message(run_id, user, exp));
@@ -197,12 +203,32 @@ fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
+/// `Instant + Duration` 在 TTL 极大（例如配置里写了 `u64::MAX` 秒）时会溢出
+/// panic。这种情况按“不过期”处理：退到 10 年后，足够覆盖进程寿命。
+fn saturating_deadline(now: Instant, ttl: Duration) -> Instant {
+    now.checked_add(ttl)
+        .unwrap_or_else(|| now + Duration::from_secs(10 * 365 * 24 * 3600))
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
 fn unhex(s: &str) -> Option<Vec<u8>> {
+    // 按字节切块并自己解码半字节。旧写法用 `&s[i * 2..i * 2 + 2]`：
+    // 非 ASCII 的 token 签名（长度可能是偶数，但字节索引不在字符边界上）
+    // 会让预认证的工作连接在校验令牌时直接 panic，进而拖垮 frps。
     if !s.len().is_multiple_of(2) {
         return None;
     }
-    (0..s.len() / 2)
-        .map(|i| u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).ok())
+    s.as_bytes()
+        .chunks_exact(2)
+        .map(|pair| Some((hex_nibble(pair[0])? << 4) | hex_nibble(pair[1])?))
         .collect()
 }
 
@@ -274,8 +300,11 @@ impl ResumeKey {
         ttl: Duration,
         now: SystemTime,
     ) -> String {
-        let exp =
-            now.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() + ttl.as_secs().max(1);
+        let exp = now
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs()
+            .saturating_add(ttl.as_secs().max(1));
         let mut nonce = [0u8; 16];
         {
             use rand::RngCore;
@@ -308,7 +337,7 @@ impl ResumeKey {
             .map_err(|_| anyhow::anyhow!("续传令牌过期时间不是数字"))?;
         let now_secs = now.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
         // 允许 30 秒时钟回拨，但不放宽过期
-        if now_secs > exp + 30 {
+        if now_secs > exp.saturating_add(30) {
             bail!("续传令牌已过期");
         }
         let nonce =
@@ -391,7 +420,7 @@ impl ResumeRegistry {
 
     pub fn put(&self, id: ConnectionId, mut entry: ResumeEntry, ttl: Duration) {
         let now = Instant::now();
-        entry.expires_at = now + ttl;
+        entry.expires_at = saturating_deadline(now, ttl);
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         g.retain(|_, v| v.alive(now));
         g.insert(id, entry);
@@ -478,7 +507,7 @@ impl PendingTokens {
             IssuedToken {
                 token,
                 session,
-                expires_at: now + ttl,
+                expires_at: saturating_deadline(now, ttl),
             },
         );
         true
@@ -576,6 +605,41 @@ mod tests {
     }
 
     #[test]
+    fn trace_id_解析多字节输入不会_panic() {
+        // 旧实现按 `clean.len()`（字节数）判断 32，然后按字节索引切片。
+        // 下面两条都是 32 字节但切在 "€"（3 字节）中间 ⇒ 旧代码直接 panic。
+        assert_eq!(
+            TraceId::parse(&format!("{}ab", "€".repeat(10))),
+            None,
+            "32 字节的多字节输入应安全返回 None"
+        );
+        assert_eq!(
+            TraceId::parse(&format!("a{}b", "€".repeat(10))),
+            None,
+            "首字符是 ASCII、后面是多字节字符时也不能切在字符中间"
+        );
+        // 2 字节的字符（"é"）按 16 组切出来边界恰好对齐，但每段不是十六进制。
+        assert_eq!(TraceId::parse(&"é".repeat(16)), None);
+        // 纯 ASCII 大小写十六进制都接受，带横线仍照旧。
+        assert_eq!(
+            TraceId::parse("00112233445566778899AABBCCDDEEFF"),
+            TraceId::parse("00112233-4455-6677-8899-aabbccddeeff")
+        );
+    }
+
+    #[test]
+    fn unhex_对多字节与非法输入安全返回_none() {
+        assert_eq!(unhex("48656c6c6f").unwrap(), b"Hello");
+        assert_eq!(unhex("48656C6C6F").unwrap(), b"Hello");
+        assert_eq!(unhex("0"), None, "奇数长度");
+        assert_eq!(unhex("zz"), None, "非十六进制");
+        // 6 字节（偶数），但按字节切片会切在 "€" 的中间 ⇒ 旧实现 panic。
+        assert_eq!(unhex("€€"), None);
+        assert_eq!(unhex("ab€d"), None);
+        assert_eq!(unhex("é"), None);
+    }
+
+    #[test]
     fn 身份令牌签验往返() {
         let key = IdentityKey::derive("s3cret");
         let now = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
@@ -606,6 +670,41 @@ mod tests {
         );
         assert!(key.verify("v1.1.zz", "r", "u", now).is_err());
         assert!(key.verify("garbage", "r", "u", now).is_err());
+    }
+
+    #[test]
+    fn 身份令牌的多字节签名与过期时间不会_panic() {
+        let key = IdentityKey::derive("s3cret");
+        let now = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let exp = now.duration_since(UNIX_EPOCH).unwrap().as_secs() + 300;
+        // 旧 unhex 按字节切片；这些签名长度是偶数但并非全部落在字符边界上。
+        for sig in ["€€", "ab€d", "不是十六进制", "éééé"] {
+            let tok = format!("v1.{exp}.{sig}");
+            assert!(
+                key.verify(&tok, "r", "u", now).is_err(),
+                "畸形的多字节签名必须被拒绝而不是 panic：{tok:?}"
+            );
+        }
+        // 非 ASCII 的过期时间字段也只是解析失败。
+        assert!(key.verify("v1.一二.abcdef", "r", "u", now).is_err());
+        // 合法令牌仍然正常。
+        let good = key.issue("r", "u", Duration::from_secs(300), now);
+        assert!(key.verify(&good, "r", "u", now).is_ok());
+    }
+
+    #[test]
+    fn 身份令牌的过期时间算术不会溢出() {
+        let key = IdentityKey::derive("s3cret");
+        let now = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        // `now + ttl` 在 TTL 极大时不能溢出 panic。
+        let tok = key.issue("r", "u", Duration::from_secs(u64::MAX), now);
+        let exp = tok.split('.').nth(1).unwrap().to_string();
+        assert_eq!(exp, u64::MAX.to_string(), "过期时间应饱和到 u64::MAX");
+        assert!(key.verify(&tok, "r", "u", now).is_ok());
+
+        // `exp + 30` 在 exp=u64::MAX 时也不能溢出（debug 下裸 `+` 会 panic）。
+        let max_exp = format!("v1.{}.{}", u64::MAX, "00".repeat(32));
+        assert!(key.verify(&max_exp, "r", "u", now).is_err());
     }
 
     #[test]
@@ -698,6 +797,70 @@ mod tests {
         // 用未来的时间去验：远超过期 + 30 秒宽限
         let future = now() + Duration::from_secs(3600);
         assert!(key.verify(&tok, sid, "alice", "cid-1", future).is_err());
+    }
+
+    #[test]
+    fn 续传令牌的多字节_nonce_与签名不会_panic() {
+        let key = ResumeKey::derive("secret");
+        let sid = ConnectionId::random();
+        let now = SystemTime::now();
+        let exp = now.duration_since(UNIX_EPOCH).unwrap().as_secs() + 60;
+        let nonce = "00112233445566778899aabbccddeeff";
+        let sig = "00".repeat(32);
+
+        let bad_tokens = [
+            // nonce 是多字节且长度偶数：旧 unhex 切片会切在字符中间。
+            format!("r1.{exp}.{}.{sig}", "€€"),
+            format!("r1.{exp}.{}.{sig}", "ab€d"),
+            // nonce 合法、签名是多字节。
+            format!("r1.{exp}.{nonce}.{}", "€€"),
+            format!("r1.{exp}.{nonce}.{}", "ab€d"),
+            // 2 字节字符按偶数字节对齐，也应当只是普通的“不是十六进制”。
+            format!("r1.{exp}.{nonce}.{}", "é".repeat(32)),
+            // 非 ASCII 的过期时间同样只是解析失败。
+            format!("r1.一.{nonce}.{sig}"),
+        ];
+        for tok in &bad_tokens {
+            assert!(
+                key.verify(tok, sid, "alice", "cid-1", now).is_err(),
+                "畸形的多字节令牌必须被拒绝而不是 panic：{tok:?}"
+            );
+        }
+
+        // 合法令牌仍然正常。
+        let good = key.issue(sid, "alice", "cid-1", Duration::from_secs(60), now);
+        assert!(key.verify(&good, sid, "alice", "cid-1", now).is_ok());
+    }
+
+    #[test]
+    fn 续传令牌的过期时间算术不会溢出() {
+        let key = ResumeKey::derive("secret");
+        let sid = ConnectionId::random();
+        let now = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let tok = key.issue(sid, "alice", "cid-1", Duration::from_secs(u64::MAX), now);
+        let exp = tok.split('.').nth(1).unwrap().to_string();
+        assert_eq!(exp, u64::MAX.to_string(), "过期时间应饱和到 u64::MAX");
+        assert!(key.verify(&tok, sid, "alice", "cid-1", now).is_ok());
+
+        // 待用令牌表 / 续传状态的 `Instant + ttl` 同样不能因极大 TTL panic。
+        let table = PendingTokens::new();
+        let good = key.issue(sid, "alice", "cid-1", Duration::from_secs(60), now);
+        assert!(table.issue(sid, good, Duration::from_secs(u64::MAX)));
+        assert!(!table.is_empty());
+        let reg = ResumeRegistry::new();
+        let sid2 = ConnectionId::random();
+        reg.put(
+            sid2,
+            ResumeEntry {
+                run_id: "r".into(),
+                user: "u".into(),
+                trace: TraceId::random(),
+                proxies: vec![],
+                expires_at: Instant::now(),
+            },
+            Duration::from_secs(u64::MAX),
+        );
+        assert!(reg.take(sid2).is_some());
     }
 
     #[test]

@@ -53,9 +53,10 @@ pub async fn connect(
         .ok_or_else(|| anyhow!("proxyURL 缺少 scheme（应形如 http://host:port）：{proxy_url}"))?;
     let scheme = scheme.to_ascii_lowercase();
 
-    // 拆 userinfo 与 host:port
+    // 拆 userinfo 与 host:port。userinfo 按 URL 语义做百分号解码（先按冒号
+    // 拆用户名/密码再分别解码，编码过的冒号不会被误当成分隔符）。
     let (userinfo, hostport) = match rest.rsplit_once('@') {
-        Some((u, h)) => (Some(u), h),
+        Some((u, h)) => (Some(decode_userinfo(u)), h),
         None => (None, rest),
     };
     let hostport = hostport.trim_end_matches('/');
@@ -85,7 +86,7 @@ pub async fn connect(
                         .context("与 https 代理的 TLS 握手失败")?,
                 );
             }
-            http_connect(stream, &phost, pport, userinfo, host, port).await
+            http_connect(stream, &phost, pport, userinfo.as_ref(), host, port).await
         }
         "socks5" | "socks5h" => {
             let stream = TcpStream::connect((phost.as_str(), pport))
@@ -93,12 +94,27 @@ pub async fn connect(
                 .with_context(|| format!("连接 SOCKS5 代理 {phost}:{pport} 失败"))?;
             let _ = stream.set_nodelay(true);
             let boxed: BoxStream = Box::pin(stream);
-            socks5_connect(boxed, userinfo, host, port).await
+            socks5_connect(boxed, userinfo.as_ref(), host, port).await
         }
         other => bail!(
             "proxyURL 的 scheme [{other}] 不支持；支持 http / https / socks5 / socks5h（{proxy_url}）"
         ),
     }
+}
+
+/// 把 URL 的 userinfo 拆成并解码 `(用户名, 密码)`。
+///
+/// 与 Go `url.Parse` 的语义一致：`%XX` 在拆出用户名/密码之后各自解码，
+/// 因此密码里的 `%3A` 变回 `:` 不会影响分隔，用户名里的 `%3A` 也能保留。
+fn decode_userinfo(userinfo: &str) -> (String, String) {
+    let (user, pass) = match userinfo.split_once(':') {
+        Some((u, p)) => (u, p),
+        None => (userinfo, ""),
+    };
+    (
+        crate::httpc::percent_decode(user),
+        crate::httpc::percent_decode(pass),
+    )
 }
 
 /// 拆 `host:port`，缺 port 时按 scheme 给默认值。
@@ -137,16 +153,17 @@ async fn http_connect(
     mut stream: BoxStream,
     phost: &str,
     pport: u16,
-    userinfo: Option<&str>,
+    userinfo: Option<&(String, String)>,
     host: &str,
     port: u16,
 ) -> Result<BoxStream> {
     let target = format!("{host}:{port}");
     let mut req = format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n");
-    if let Some(u) = userinfo {
+    if let Some((user, pass)) = userinfo {
         // Basic 认证：base64(user:pass)。这里只编码、不校验 —— 校验是代理的事。
         use base64::Engine as _;
-        let cred = base64::engine::general_purpose::STANDARD.encode(u.as_bytes());
+        let cred =
+            base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pass}").as_bytes());
         req.push_str(&format!("Proxy-Authorization: Basic {cred}\r\n"));
     }
     req.push_str("\r\n");
@@ -201,15 +218,12 @@ async fn http_connect(
 /// SOCKS5（RFC 1928 + RFC 1929 用户名/密码认证）。
 async fn socks5_connect(
     mut stream: BoxStream,
-    userinfo: Option<&str>,
+    userinfo: Option<&(String, String)>,
     host: &str,
     port: u16,
 ) -> Result<BoxStream> {
     let (user, pass) = match userinfo {
-        Some(u) => match u.split_once(':') {
-            Some((a, b)) => (Some(a.to_string()), Some(b.to_string())),
-            None => (Some(u.to_string()), Some(String::new())),
-        },
+        Some((u, p)) => (Some(u.as_str()), Some(p.as_str())),
         None => (None, None),
     };
 
@@ -393,6 +407,96 @@ mod tests {
         };
         assert!(msg.contains("不支持"), "要说清不支持：{msg}");
         assert!(msg.contains("ftp"), "要回显用户写的 scheme：{msg}");
+    }
+
+    /// URL userinfo 的 `%XX` 要按语义解码（与 Go `url.Parse` 一致），
+    /// 但也不能把编码过的 `:` 误当用户名/密码分隔符。
+    #[test]
+    fn userinfo_按_url_语义百分号解码() {
+        assert_eq!(
+            decode_userinfo("user:pass"),
+            ("user".to_string(), "pass".to_string())
+        );
+        assert_eq!(
+            decode_userinfo("u%40example.com:p%3Ass%2Fword"),
+            ("u@example.com".to_string(), "p:ss/word".to_string())
+        );
+        assert_eq!(
+            decode_userinfo("user%3Aname:pass"),
+            ("user:name".to_string(), "pass".to_string()),
+            "用户名里编码的冒号不能被当成分隔符"
+        );
+        assert_eq!(decode_userinfo("user"), ("user".to_string(), String::new()));
+    }
+
+    /// SOCKS5 用户名密码认证（RFC 1929）要走 URL 解码后的 userinfo：
+    /// `u%40x:p%3Ass` 必须认证成 `u@x` / `p:ss`。
+    #[tokio::test]
+    async fn socks5_用户名密码按_url_解码后认证() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            // ① 问候：客户端应同时提供 无认证 / 用户名密码 两种方法。
+            let mut hello = [0u8; 2];
+            s.read_exact(&mut hello).await.unwrap();
+            let mut methods = vec![0u8; hello[1] as usize];
+            s.read_exact(&mut methods).await.unwrap();
+            assert!(methods.contains(&0x02), "应提供用户名密码认证：{methods:?}");
+            s.write_all(&[0x05, 0x02]).await.unwrap();
+
+            // ② RFC 1929：VER ULEN USER PLEN PASS
+            let mut ver_ulen = [0u8; 2];
+            s.read_exact(&mut ver_ulen).await.unwrap();
+            assert_eq!(ver_ulen[0], 0x01);
+            let mut user = vec![0u8; ver_ulen[1] as usize];
+            s.read_exact(&mut user).await.unwrap();
+            let mut plen = [0u8; 1];
+            s.read_exact(&mut plen).await.unwrap();
+            let mut pass = vec![0u8; plen[0] as usize];
+            s.read_exact(&mut pass).await.unwrap();
+            s.write_all(&[0x01, 0x00]).await.unwrap();
+
+            // ③ CONNECT：跳过 ATYP + 地址 + 端口。
+            let mut head = [0u8; 4];
+            s.read_exact(&mut head).await.unwrap();
+            assert_eq!((head[0], head[1]), (0x05, 0x01));
+            let skip = match head[3] {
+                0x01 => 4 + 2,
+                0x04 => 16 + 2,
+                0x03 => {
+                    let mut len = [0u8; 1];
+                    s.read_exact(&mut len).await.unwrap();
+                    len[0] as usize + 2
+                }
+                other => panic!("未知 ATYP {other:#x}"),
+            };
+            let mut rest = vec![0u8; skip];
+            s.read_exact(&mut rest).await.unwrap();
+            s.write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0])
+                .await
+                .unwrap();
+            // 隧道已建立：回两个字节给调用方确认拿到的是同一条流。
+            s.write_all(b"ok").await.unwrap();
+            (
+                String::from_utf8_lossy(&user).to_string(),
+                String::from_utf8_lossy(&pass).to_string(),
+            )
+        });
+
+        let proxy = format!("socks5://u%40x:p%3Ass@127.0.0.1:{}", addr.port());
+        let mut stream = connect(&proxy, "example.com", 80, None)
+            .await
+            .expect("SOCKS5 认证 + CONNECT 应成功");
+        let mut got = [0u8; 2];
+        stream.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got, b"ok", "CONNECT 后应拿到隧道里的数据");
+        let (user, pass) = server.await.unwrap();
+        assert_eq!(user, "u@x", "用户名应做 URL 解码");
+        assert_eq!(pass, "p:ss", "密码应做 URL 解码");
     }
 
     /// SOCKS5 错误码要翻成人话。
