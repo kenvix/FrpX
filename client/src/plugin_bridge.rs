@@ -204,7 +204,7 @@ impl Bridge {
     /// `tls.Conn`，`Close()` 是带 close_notify 的，行为必须对齐。
     async fn run<S>(self, mut stream: S, ctx: &Ctx<'_>) -> Result<()>
     where
-        S: AsyncRead + AsyncWrite + Unpin,
+        S: AsyncRead + AsyncWrite + Unpin + 'static,
     {
         let r = if self.raw {
             self.serve_raw(&mut stream, ctx).await
@@ -280,7 +280,7 @@ impl Bridge {
     /// `tls2raw`：TLS 已经终止，剩下的是明文裸字节，直接和上游对拷。
     async fn serve_raw<S>(&self, stream: &mut S, ctx: &Ctx<'_>) -> Result<()>
     where
-        S: AsyncRead + AsyncWrite + Unpin,
+        S: AsyncRead + AsyncWrite + Unpin + 'static,
     {
         let mut up = self.dial_upstream(ctx.dns_server).await?;
         debug!(proxy = %ctx.proxy_name, upstream = %self.local_addr, "tls2raw：TLS 已终止，开始裸对流拷");
@@ -291,7 +291,7 @@ impl Bridge {
     /// 读一条请求 → 改写 → 转发 → 把响应搬回来，直到任一端要求关闭。
     async fn serve_http<S>(&self, stream: &mut S, ctx: &Ctx<'_>) -> Result<()>
     where
-        S: AsyncRead + AsyncWrite + Unpin,
+        S: AsyncRead + AsyncWrite + Unpin + 'static,
     {
         let mut io: HttpIo<&mut S> = HttpIo::new(stream);
         loop {
@@ -458,7 +458,10 @@ impl Bridge {
                     io.stream.write_all(&early_upstream).await?;
                 }
                 io.stream.flush().await?;
-                util::relay_between(&mut io.stream, &mut up.stream).await?;
+                // `io.stream` 本身是 `&mut S`；传 `&mut io.stream` 会让 A = &mut S
+                // （带局部借用的引用，不满足 relay_between 的 'static 类型探测界）。
+                // 重借一层拿到 A = S 即可（S: 'static）。
+                util::relay_between(&mut *io.stream, &mut up.stream).await?;
                 return Ok(());
             }
 
