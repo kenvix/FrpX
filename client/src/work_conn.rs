@@ -9,13 +9,19 @@
 //! 加密 / 压缩开启时 `leftover` 必须先拼回 work 流再包 `ProxyStream`。
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
 use nfrp_common::{
-    frp::conn::{self, FrpConn},
+    frp::{
+        conn::{self, FrpConn},
+        msg,
+        stream::BoxStream,
+        v1, wire, WireVersion,
+    },
     proxy_protocol, throttle, util,
 };
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tracing::debug;
 
@@ -42,6 +48,162 @@ pub(crate) fn spawn_work_conn(
     });
 }
 
+/// 官方 NatHole 信令工作连接上等待 `NatHoleSid` 的上限。
+///
+/// 服务端在 `StartWorkConn` 之后立即写 `NatHoleSid`（同一条 TCP，两帧可能
+/// 粘在一起或分开到达）；沿用原先的 5 秒上限，避免比旧行为更早误判。
+/// 中继连接不走这个等待（见 [`nathole_sid_wait`]），有数据时也会立刻结束探测。
+const NATHOLE_SID_WAIT: Duration = Duration::from_secs(5);
+
+/// 这条 xtcp 工作连接是否值得等 `NatHoleSid`。
+///
+/// 官方 NatHole 的 `StartWorkConn` 由 `GetWorkConnFromPool(nil, nil)` 发出，
+/// **不带访客地址**；中继路径（`spawn_bridge`）会带 `src_addr`（至少是
+/// `0.0.0.0`）。因此中继连接一收到 `StartWorkConn` 就可以直接继续转发，
+/// 不必空等 5 秒；即便元数据看起来像 NatHole，只要首帧不是 `NatHoleSid`，
+/// [`peek_nat_hole_sid`] 也会把读到的字节原样还回去继续走中继。
+fn nathole_sid_wait(start: &msg::StartWorkConn) -> Duration {
+    if start.src_addr.trim().is_empty() && start.src_port == 0 {
+        NATHOLE_SID_WAIT
+    } else {
+        Duration::ZERO
+    }
+}
+
+/// `peek_nat_hole_sid` 的判定结果。
+enum NatHolePeek {
+    /// 首帧是 `NatHoleSid`：官方 NatHole 信令连接。
+    Sid(String),
+    /// 不是 `NatHoleSid`：把探测期间读到的字节原样放在 `prefix`，继续中继。
+    Relay { stream: BoxStream, prefix: Vec<u8> },
+}
+
+/// `buf` 是否以一条 `NatHoleSid` 帧开头。
+enum PrefixClass {
+    /// 完整且可解析的 `NatHoleSid`。
+    Complete(String),
+    /// 目前只读到帧头 / 半帧，还可能是 `NatHoleSid`。
+    Pending,
+    /// 确定不是 `NatHoleSid`。
+    No,
+}
+
+/// 不消费数据的 `NatHoleSid` 前缀判定（v1 / v2 各自的帧格式）。
+///
+/// 只有「类型对、长度合法、JSON 也能解析成 `NatHoleSid`」才算完整命中；
+/// 其余任何情况都归入 `No`，由调用方把字节还给中继流。
+fn classify_nat_hole_prefix(buf: &[u8], wire_version: WireVersion) -> PrefixClass {
+    match wire_version {
+        WireVersion::V1 => {
+            if buf.is_empty() {
+                return PrefixClass::Pending;
+            }
+            if buf[0] != v1::TYPE_NAT_HOLE_SID {
+                return PrefixClass::No;
+            }
+            if buf.len() < 9 {
+                return PrefixClass::Pending;
+            }
+            let mut len_bytes = [0u8; 8];
+            len_bytes.copy_from_slice(&buf[1..9]);
+            let len = i64::from_be_bytes(len_bytes);
+            if !(0..=v1::DEFAULT_MAX_MSG_LENGTH).contains(&len) {
+                return PrefixClass::No;
+            }
+            let len = len as usize;
+            if buf.len() < 9 + len {
+                return PrefixClass::Pending;
+            }
+            match serde_json::from_slice::<msg::NatHoleSid>(&buf[9..9 + len]) {
+                Ok(sid) => PrefixClass::Complete(sid.sid),
+                Err(_) => PrefixClass::No,
+            }
+        }
+        WireVersion::V2 => {
+            const HEADER: usize = 8;
+            // 帧头：type u16 | flags u16 | length u32，全大端。
+            if !buf.is_empty() && buf[0] != (wire::FRAME_MESSAGE >> 8) as u8 {
+                return PrefixClass::No;
+            }
+            if buf.len() >= 2 && buf[1] != (wire::FRAME_MESSAGE & 0xff) as u8 {
+                return PrefixClass::No;
+            }
+            if buf.len() >= 4 && (buf[2] != 0 || buf[3] != 0) {
+                return PrefixClass::No;
+            }
+            if buf.len() < HEADER {
+                return PrefixClass::Pending;
+            }
+            let len = u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]) as usize;
+            // payload = 消息类型 u16 + JSON；NatHoleSid 的 JSON 很小。
+            if !(2..=wire::MAX_FRAME_PAYLOAD).contains(&len) {
+                return PrefixClass::No;
+            }
+            if buf.len() < HEADER + 2 {
+                return PrefixClass::Pending;
+            }
+            if u16::from_be_bytes([buf[HEADER], buf[HEADER + 1]]) != msg::TYPE_NAT_HOLE_SID {
+                return PrefixClass::No;
+            }
+            if buf.len() < HEADER + len {
+                return PrefixClass::Pending;
+            }
+            match serde_json::from_slice::<msg::NatHoleSid>(&buf[HEADER + 2..HEADER + len]) {
+                Ok(sid) => PrefixClass::Complete(sid.sid),
+                Err(_) => PrefixClass::No,
+            }
+        }
+    }
+}
+
+/// 非破坏性地探一下工作连接首帧是不是 `NatHoleSid`。
+///
+/// * 命中 → `Sid`（官方 NatHole 路径）；
+/// * 不是 → `Relay`，`prefix` 是探测期间读到的**全部**字节，必须由调用方
+///   拼回流的最前面（加密 / 压缩场景尤其不能丢，否则解出来是坏的）。
+///
+/// `wait == Duration::ZERO`（中继元数据）时只在 `leftover` 里做纯判定，不额外
+/// 阻塞；`wait > 0`（NatHole 元数据）时最多等到 `wait`，一旦已能确定不是
+/// `NatHoleSid`（或读到用户数据）就立刻返回中继，不会空等满额。
+async fn peek_nat_hole_sid(
+    mut stream: BoxStream,
+    leftover: Vec<u8>,
+    wire_version: WireVersion,
+    wait: Duration,
+) -> NatHolePeek {
+    let mut buf = leftover;
+    let deadline = tokio::time::Instant::now() + wait;
+    loop {
+        match classify_nat_hole_prefix(&buf, wire_version) {
+            PrefixClass::Complete(sid) => return NatHolePeek::Sid(sid),
+            PrefixClass::No => {
+                return NatHolePeek::Relay {
+                    stream,
+                    prefix: buf,
+                }
+            }
+            PrefixClass::Pending => {
+                if tokio::time::Instant::now() >= deadline {
+                    return NatHolePeek::Relay {
+                        stream,
+                        prefix: buf,
+                    };
+                }
+                let mut chunk = [0u8; 1024];
+                match tokio::time::timeout_at(deadline, stream.read(&mut chunk)).await {
+                    Ok(Ok(0)) | Ok(Err(_)) | Err(_) => {
+                        return NatHolePeek::Relay {
+                            stream,
+                            prefix: buf,
+                        };
+                    }
+                    Ok(Ok(n)) => buf.extend_from_slice(&chunk[..n]),
+                }
+            }
+        }
+    }
+}
+
 /// 建立一条工作连接：取流 -> NewWorkConn -> 等 StartWorkConn -> 连内网服务 -> 双向转发。
 async fn work_conn_flow(
     link: Arc<ServerLink>,
@@ -61,7 +223,7 @@ async fn work_conn_flow(
     let cred = current_credential(&link.cfg, &link.token_source).await?;
     // NLink 身份令牌：协商了才带（`identity()` 为 None 时字段不出现）。
     let identity = nlink.identity();
-    let (work, leftover, start) =
+    let (mut work, mut leftover, start) =
         conn::client_work_conn_with(stream, link.wire, &run_id, &cred, ts, identity.as_deref())
             .await?;
 
@@ -75,35 +237,35 @@ async fn work_conn_flow(
     // 官方 NatHole：xtcp provider 收到 StartWorkConn 后先读工作连接上的
     // `NatHoleSid`，再在控制连接回 `NatHoleClient`。私有 RTNL 路径
     // （未配置 natHoleStunServer）没有这条消息，保持旧行为。
+    //
+    // 但 xtcp 也可能回退到中继：中继工作连接只有 `StartWorkConn`，之后
+    // 直接是用户字节。必须先**非破坏性**地探首帧；不是 `NatHoleSid` 就把
+    // 读到的字节原样拼回流里继续中继，而不是 `bail!`。
     if proxy.proxy_type == "xtcp" && !link.cfg.nat_hole_stun_server.trim().is_empty() {
         if let Some(route) = p2p_route.clone() {
-            let mut work_conn = FrpConn::new(
-                if leftover.is_empty() {
-                    work
-                } else {
-                    Box::pin(nfrp_common::frp::stream::PrefixedStream::new(
-                        leftover, work,
-                    ))
-                },
-                link.wire,
-            );
-            let msg = tokio::time::timeout(std::time::Duration::from_secs(5), work_conn.recv_msg())
-                .await
-                .map_err(|_| anyhow!("等待 NatHoleSid 超时"))??;
-            if let Some(nfrp_common::frp::msg::FrpMessage::NatHoleSid(sid)) = msg {
-                return crate::p2p::official_provider(
-                    &route,
-                    &link.cfg,
-                    &proxy,
-                    &sid.sid,
-                    &health,
-                    &link,
-                    &proxy_name,
-                    &start,
-                )
-                .await;
+            match peek_nat_hole_sid(work, leftover, link.wire, nathole_sid_wait(&start)).await {
+                NatHolePeek::Sid(sid) => {
+                    return crate::p2p::official_provider(
+                        &route,
+                        &link.cfg,
+                        &proxy,
+                        &sid,
+                        &health,
+                        &link,
+                        &proxy_name,
+                        &start,
+                    )
+                    .await;
+                }
+                NatHolePeek::Relay { stream, prefix } => {
+                    debug!(
+                        proxy = %start.proxy_name,
+                        "xtcp 工作连接首帧不是 NatHoleSid，按中继转发"
+                    );
+                    work = stream;
+                    leftover = prefix;
+                }
             }
-            anyhow::bail!("官方 xtcp 工作连接期望 NatHoleSid");
         }
     }
 
@@ -302,4 +464,206 @@ async fn work_conn_flow(
         debug!(proxy = %start.proxy_name, "转发中断：{e}");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nfrp_common::frp::{
+        msg::{NatHoleSid, StartWorkConn},
+        FrpMessage, WireVersion,
+    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    fn sid_frame(wire_version: WireVersion, sid: &str) -> Vec<u8> {
+        let msg = FrpMessage::NatHoleSid(NatHoleSid {
+            sid: sid.to_string(),
+            ..Default::default()
+        });
+        match wire_version {
+            WireVersion::V1 => {
+                let byte = v1::type_byte(msg.type_id()).expect("v1 有 NatHoleSid 类型字节");
+                v1::encode_msg(byte, &msg.encode_body().expect("NatHoleSid 可序列化"))
+            }
+            WireVersion::V2 => wire::encode_frame(wire::FRAME_MESSAGE, &msg.encode().unwrap()),
+        }
+    }
+
+    async fn restore_and_read(stream: BoxStream, prefix: Vec<u8>) -> Vec<u8> {
+        let mut stream = stream;
+        let mut out = prefix;
+        stream.read_to_end(&mut out).await.expect("读取中继流失败");
+        out
+    }
+
+    /// 官方 NatHole 信令路径必须仍然可用：不论帧已经在 `leftover` 里，还是
+    /// 分两段从流里到达，v1 / v2 都必须识别为 `NatHoleSid`。
+    #[tokio::test]
+    async fn nathole_sid_is_recognized_for_both_wire_versions() {
+        const SID: &str = "0123456789abcdef0123456789abcdef";
+        for wire_version in [WireVersion::V1, WireVersion::V2] {
+            let frame = sid_frame(wire_version, SID);
+
+            // 1) `StartWorkConn` 和 `NatHoleSid` 粘在同一个 TCP 段里。
+            let (writer, reader) = tokio::io::duplex(64);
+            drop(writer);
+            match peek_nat_hole_sid(
+                Box::pin(reader),
+                frame.clone(),
+                wire_version,
+                NATHOLE_SID_WAIT,
+            )
+            .await
+            {
+                NatHolePeek::Sid(sid) => assert_eq!(sid, SID),
+                NatHolePeek::Relay { .. } => panic!("{wire_version}: 完整 NatHoleSid 被当成中继"),
+            }
+
+            // 2) 帧被 TCP 拆成两段：前半截在 leftover，后半截稍后到达。
+            let (mut writer, reader) = tokio::io::duplex(256);
+            let cut = frame.len() / 2;
+            let head = frame[..cut].to_vec();
+            let tail = frame[cut..].to_vec();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                let _ = writer.write_all(&tail).await;
+            });
+            match peek_nat_hole_sid(Box::pin(reader), head, wire_version, NATHOLE_SID_WAIT).await {
+                NatHolePeek::Sid(sid) => assert_eq!(sid, SID),
+                NatHolePeek::Relay { .. } => {
+                    panic!("{wire_version}: 分段到达的 NatHoleSid 被当成中继")
+                }
+            }
+        }
+    }
+
+    /// 不是 `NatHoleSid` 的用户字节必须原样还回中继流：既不能被吞掉，也不能
+    /// 被 `bail!` 丢弃这条工作连接。
+    #[tokio::test]
+    async fn relay_bytes_are_preserved_for_both_wire_versions() {
+        let payload = b"GET / HTTP/1.1\r\nHost: relay.example\r\n\r\n".to_vec();
+        for wire_version in [WireVersion::V1, WireVersion::V2] {
+            // (a) 首包和 StartWorkConn 粘在一起：整段都在 leftover 里。
+            let (writer, reader) = tokio::io::duplex(64);
+            drop(writer);
+            let started = std::time::Instant::now();
+            let got = peek_nat_hole_sid(
+                Box::pin(reader),
+                payload.clone(),
+                wire_version,
+                NATHOLE_SID_WAIT,
+            )
+            .await;
+            assert!(
+                started.elapsed() < Duration::from_millis(500),
+                "首包已能确定不是 NatHoleSid 时不该空等"
+            );
+            let NatHolePeek::Relay { stream, prefix } = got else {
+                panic!("{wire_version}: 普通用户字节被当成 NatHoleSid");
+            };
+            assert_eq!(prefix, payload, "leftover 必须原样还回");
+            assert_eq!(restore_and_read(stream, prefix).await, payload);
+
+            // (b) leftover 为空：探测不能消费后续的用户数据。
+            let (mut writer, reader) = tokio::io::duplex(256);
+            writer.write_all(&payload).await.unwrap();
+            drop(writer);
+            let got =
+                peek_nat_hole_sid(Box::pin(reader), Vec::new(), wire_version, Duration::ZERO).await;
+            let NatHolePeek::Relay { stream, prefix } = got else {
+                panic!("{wire_version}: 空 leftover 被当成 NatHoleSid");
+            };
+            assert!(prefix.is_empty());
+            assert_eq!(restore_and_read(stream, prefix).await, payload);
+
+            // (c) 元数据看起来像 NatHole（wait > 0）、leftover 为空，但首包
+            // 稍后到达且明显不是 NatHoleSid：必须立刻回退中继并保留字节。
+            let (mut writer, reader) = tokio::io::duplex(256);
+            let late = payload.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                let _ = writer.write_all(&late).await;
+            });
+            let started = std::time::Instant::now();
+            let got =
+                peek_nat_hole_sid(Box::pin(reader), Vec::new(), wire_version, NATHOLE_SID_WAIT)
+                    .await;
+            assert!(
+                started.elapsed() < Duration::from_millis(500),
+                "读到非 NatHoleSid 首包后不该继续等满 wait"
+            );
+            let NatHolePeek::Relay { stream, prefix } = got else {
+                panic!("{wire_version}: 迟到的中继首包被当成 NatHoleSid");
+            };
+            assert_eq!(restore_and_read(stream, prefix).await, payload);
+        }
+    }
+
+    /// 首字节恰好撞上 NatHoleSid 类型字节 / 帧类型，但内容不是合法帧：必须
+    /// 判定为中继并保留全部字节。
+    #[tokio::test]
+    async fn false_nathole_prefix_is_preserved() {
+        // v1：首字节 '5' 是 NatHoleSid 的类型字节，但长度字段是垃圾。
+        let v1_payload = b"5----not-a-frame".to_vec();
+        let (writer, reader) = tokio::io::duplex(64);
+        drop(writer);
+        let got = peek_nat_hole_sid(
+            Box::pin(reader),
+            v1_payload.clone(),
+            WireVersion::V1,
+            NATHOLE_SID_WAIT,
+        )
+        .await;
+        let NatHolePeek::Relay { stream, prefix } = got else {
+            panic!("v1 伪 NatHoleSid 前缀被误判");
+        };
+        assert_eq!(restore_and_read(stream, prefix).await, v1_payload);
+    }
+
+    /// stun 开启（`natHoleStunServer` 非空）且走 xtcp 中继时：中继的
+    /// `StartWorkConn` 带 `src_addr`，不能因为配了 STUN 就空等 / 误判成
+    /// NatHoleSid；首包必须直接按中继转发。
+    #[tokio::test]
+    async fn stun_enabled_relay_work_conn_is_not_misclassified() {
+        // nfrp 的 `spawn_bridge` 发中继 StartWorkConn 时 src_addr="0.0.0.0"。
+        let relay_start = StartWorkConn {
+            proxy_name: "alice.xtcp".to_string(),
+            src_addr: "0.0.0.0".to_string(),
+            src_port: 0,
+            ..Default::default()
+        };
+        assert_eq!(
+            nathole_sid_wait(&relay_start),
+            Duration::ZERO,
+            "中继工作连接不该等 NatHoleSid"
+        );
+        // 官方 NatHole 的 StartWorkConn 由 GetWorkConnFromPool(nil, nil) 发出，
+        // src/dst 都是空的，必须继续等 NatHoleSid。
+        let nathole_start = StartWorkConn {
+            proxy_name: "alice.xtcp".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(nathole_sid_wait(&nathole_start), NATHOLE_SID_WAIT);
+
+        let payload = b"SSH-2.0-OpenSSH_9.0\r\n".to_vec();
+        let (mut writer, reader) = tokio::io::duplex(256);
+        writer.write_all(&payload).await.unwrap();
+        drop(writer);
+        let started = std::time::Instant::now();
+        let got = peek_nat_hole_sid(
+            Box::pin(reader),
+            Vec::new(),
+            WireVersion::V1,
+            nathole_sid_wait(&relay_start),
+        )
+        .await;
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "中继路径不应空等 NatHoleSid"
+        );
+        let NatHolePeek::Relay { stream, prefix } = got else {
+            panic!("stun 开启时 xtcp 中继被误判成 NatHoleSid");
+        };
+        assert_eq!(restore_and_read(stream, prefix).await, payload);
+    }
 }

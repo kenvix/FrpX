@@ -149,7 +149,10 @@ impl Plugin {
                 let mut sock = tokio::net::UnixStream::connect(&path)
                     .await
                     .with_context(|| format!("连接 Unix 套接字 {} 失败", path.display()))?;
-                let mut stream = stream;
+                // `StartWorkConn` 的读取可能把用户首包一起读进 `leftover`；直接
+                // relay 裸流会把它丢掉（TLS ClientHello / HTTP 请求头 / SSH banner
+                // 都会被截断）。先把它拼回工作流的最前面，与其他插件分支保持一致。
+                let mut stream = with_leftover(stream, leftover);
                 util::relay_between(&mut stream, &mut sock).await?;
                 Ok(())
             }
@@ -160,6 +163,22 @@ impl Plugin {
 // ---------------------------------------------------------------------------
 // 通用的小工具
 // ---------------------------------------------------------------------------
+
+/// 把握手时多读到的字节拼回工作流最前面。
+///
+/// `FrpConn::into_stream` 交还的 `leftover` 是用户首包，不是可选优化；任何
+/// 把工作流直接 relay / 交给对端的插件都必须先经这里还原，否则开头的字节
+/// 会静默丢失。
+#[allow(dead_code)]
+fn with_leftover(stream: BoxStream, leftover: Vec<u8>) -> BoxStream {
+    if leftover.is_empty() {
+        stream
+    } else {
+        Box::pin(nfrp_common::frp::stream::PrefixedStream::new(
+            leftover, stream,
+        ))
+    }
+}
 
 /// 带预读缓冲的读写器：握手阶段读出来的多余字节要还给后续流程。
 struct Io {
@@ -1024,5 +1043,82 @@ mod tests {
         let (st, _, _) = static_file::build_response(&dir, "", "/a.txt?v=1");
         assert_eq!(st, "200 OK", "query 必须被剥掉");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `leftover` 必须排在工作流的最前面：否则与 `StartWorkConn` 粘在同一个
+    /// TCP 段里的用户首包会被吞掉。
+    #[tokio::test]
+    async fn leftover_prefix_is_restored_before_relay() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (mut peer, stream) = tokio::io::duplex(64);
+        let mut stream = with_leftover(Box::pin(stream), b"ping".to_vec());
+        peer.write_all(b"pong").await.unwrap();
+        peer.shutdown().await.unwrap();
+
+        let mut got = [0u8; 8];
+        stream.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got, b"pingpong", "leftover 必须先于后续字节被读出");
+    }
+
+    /// 端到端（仅 Unix）：`unix_domain_socket` 插件必须把 `leftover` 转给
+    /// Unix 套接字对端，而不是从流当前位置才开始 relay。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_domain_socket_plugin_relays_leftover_first() {
+        use std::path::{Path, PathBuf};
+        use std::time::{Duration, SystemTime, UNIX_EPOCH};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::UnixListener;
+
+        let base = if Path::new("/tmp").is_dir() {
+            PathBuf::from("/tmp")
+        } else {
+            std::env::temp_dir()
+        };
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = base.join(format!("nfrp-uds-{}-{unique}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("app.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+
+        let (got_tx, got_rx) = tokio::sync::oneshot::channel();
+        let accept = tokio::spawn(async move {
+            let (mut conn, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 8];
+            conn.read_exact(&mut buf).await.unwrap();
+            let _ = got_tx.send(buf);
+        });
+
+        let (mut peer, stream) = tokio::io::duplex(1024);
+        peer.write_all(b"pong").await.unwrap();
+        peer.shutdown().await.unwrap();
+
+        let plugin = Plugin::UnixSocket(path.clone());
+        let serve = tokio::spawn(async move {
+            let ctx = Ctx {
+                proxy_name: "uds-test",
+                src: None,
+            };
+            plugin.serve(Box::pin(stream), b"ping".to_vec(), &ctx).await
+        });
+
+        let got = tokio::time::timeout(Duration::from_secs(5), got_rx)
+            .await
+            .expect("Unix 套接字对端应在 5 秒内收到数据")
+            .expect("对端通道关闭");
+        assert_eq!(&got, b"pingpong", "leftover 必须先到 Unix 套接字对端");
+        tokio::time::timeout(Duration::from_secs(5), serve)
+            .await
+            .expect("relay 应在 5 秒内结束")
+            .expect("serve 任务不应 panic")
+            .expect("serve 应当成功");
+        accept.await.unwrap();
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir(&dir);
     }
 }

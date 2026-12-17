@@ -408,6 +408,26 @@ impl Decision {
             body: body.into().into_bytes(),
         }
     }
+
+    /// 这条响应要附带的自定义头。
+    ///
+    /// 任何 401 都**必须**带 `WWW-Authenticate`（RFC 9110 §15.5.2），否则浏览器
+    /// 不会弹 Basic Auth 登录框 —— 它只会把 JSON 的 unauthorized 当成普通
+    /// 页面显示。放在这里统一补，鉴权闸门、pprof 以及以后新增的 401 都不会漏。
+    /// `hsts` 是 TLS 监听器传下来的开关（只在 HTTPS 时加）。
+    fn response_headers(&self, hsts: bool) -> Vec<(&'static str, &'static str)> {
+        let mut out = Vec::new();
+        if self.code == 401 {
+            out.push(("WWW-Authenticate", "Basic realm=\"Restricted\""));
+        }
+        if hsts {
+            out.push((
+                "Strict-Transport-Security",
+                "max-age=31536000; includeSubDomains",
+            ));
+        }
+        out
+    }
 }
 
 /// 纯逻辑：给定一条已解析的请求，算出该回什么。**不碰 socket。**
@@ -558,15 +578,8 @@ where
 {
     let req = http1::read_request(&mut stream).await?;
     let d = decide(&hub, &req, peer).await;
-    let extra: &[(&str, &str)] = if hsts {
-        &[(
-            "Strict-Transport-Security",
-            "max-age=31536000; includeSubDomains",
-        )]
-    } else {
-        &[]
-    };
-    http1::send(&mut stream, d.code, d.ctype, &d.body, extra).await?;
+    let extra = d.response_headers(hsts);
+    http1::send(&mut stream, d.code, d.ctype, &d.body, &extra).await?;
     debug!(%peer, method = %req.method, path = %req.path, code = d.code, "客户端管理界面请求已处理");
     Ok(())
 }
@@ -1150,14 +1163,19 @@ mod tests {
         let req = http1::parse(raw.as_bytes());
         let peer: SocketAddr = "127.0.0.1:54321".parse().unwrap();
         let d = decide(&hub, &req, peer).await;
-        format!(
-            "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        let mut out = format!(
+            "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n",
             d.code,
             http1::reason(d.code),
             d.ctype,
-            d.body.len(),
-            String::from_utf8_lossy(&d.body)
-        )
+            d.body.len()
+        );
+        for (k, v) in d.response_headers(false) {
+            out.push_str(&format!("{k}: {v}\r\n"));
+        }
+        out.push_str("\r\n");
+        out.push_str(&String::from_utf8_lossy(&d.body));
+        out
     }
     #[test]
     fn 代理名两种写法都收() {
@@ -1544,6 +1562,29 @@ mod tests {
             auth_failure(&hub, &req(&bad)).is_some(),
             "密码不对必须拒 —— 只比用户名等于把界面敞开"
         );
+    }
+
+    /// 401 必须带 `WWW-Authenticate`，否则浏览器不会弹 Basic Auth 登录框。
+    /// pprof 也在同一道鉴权闸门后面，它的 401 同样要带 challenge。
+    #[tokio::test]
+    async fn 未认证的_401_都带_www_authenticate() {
+        let mut c = ClientConfig::default();
+        c.web_server.user = "admin".into();
+        c.web_server.password = "pw".into();
+        let hub = hub_with_cfg(ProxyTable::default(), c);
+
+        for raw in [
+            "GET / HTTP/1.1\r\nHost: x\r\n\r\n",
+            "GET /debug/pprof/ HTTP/1.1\r\nHost: x\r\n\r\n",
+        ] {
+            let resp = decide_over_raw(hub.clone(), raw).await;
+            assert!(resp.starts_with("HTTP/1.1 401"), "{resp}");
+            assert!(
+                resp.to_ascii_lowercase()
+                    .contains("www-authenticate: basic realm=\"restricted\""),
+                "401 必须带 WWW-Authenticate（RFC 9110 §15.5.2）：{resp}"
+            );
+        }
     }
 
     #[tokio::test]

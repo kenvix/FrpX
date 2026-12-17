@@ -5,14 +5,16 @@
 //! 连接复用。
 //! 并发/所有权契约：全部是无状态函数，每条连接各建一条流；不持有任务、通道或
 //! 原子计数。
-//! 不变量：拨号超时与 keepalive 语义必须与官方 frpc 一致（`0` = 关闭该超时 /
-//! 不打开 keepalive）；日志里的代理地址必须经 `redact_proxy` 脱敏。
+//! 不变量：整组解析地址共用一个拨号 deadline（`dialServerTimeout` 扣掉给
+//! 握手预留的预算；`0` = 不设超时），不再让每个地址各领一份完整超时；
+//! keepalive 语义必须与官方 frpc 一致（`0` = 不打开）；日志里的代理地址
+//! 必须经 `redact_proxy` 脱敏。
 
-#[cfg(feature = "kcp")]
+use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 #[cfg(feature = "kcp")]
 use nfrp_common::frp;
 use nfrp_common::{
@@ -21,6 +23,8 @@ use nfrp_common::{
     util, ws,
 };
 use tokio::net::{TcpSocket, TcpStream, UdpSocket};
+use tokio::task::JoinSet;
+use tokio::time::Instant;
 use tracing::{debug, info, warn};
 
 /// 到 `server` 的出口 IP：连一个 UDP socket（不发包）读本地地址。
@@ -58,18 +62,38 @@ pub(crate) async fn nlink_quic_server_addr(cfg: &ClientConfig) -> Result<std::ne
         .with_context(|| format!("解析 NLink QUIC 地址 {s} 失败（检查 [nlink] quic_addr）"))
 }
 
-/// 带 `dialServerTimeout` / `connectServerLocalIP` 的拨号。
+/// 多地址拨号时下一个地址的启动错峰。
 ///
-/// 官方语义（`pkg/config/v1/connector.go` 的建连路径）：
-/// * `dialServerTimeout`（默认 10 秒）—— 建连超时，**控制连接与每条新拨的
-///   工作连接都过这里**（`tcpMux = true` 时工作连接复用控制连接，不再拨号）；
-/// * `connectServerLocalIP` —— 拨号前把本地出口绑到指定 IP（官方注释：仅
-///   TCP / WebSocket 协议有效，KCP 不支持；nfrp 同样只在 TCP 路径用它）；
-/// * `dialServerKeepalive`（默认 7200 秒）—— 建连成功后给 socket 打开
-///   `SO_KEEPALIVE` 并把空闲时长设为该值（`0` = 不打开）。
+/// 对齐官方 Go `net.Dialer` 的 `FallbackDelay`（默认 300ms）量级：不等前一个
+/// 地址的完整超时，也不一窝蜂同时发 SYN。
+const DIAL_STAGGER: Duration = Duration::from_millis(250);
+
+/// 从 `dialServerTimeout` 中预留给后续 TLS / WebSocket / Login 握手的上限。
 ///
-/// `dial_server_timeout = 0` 表示**不设超时**（跟随系统默认），与项目其它
-/// 超时项"0 = 关掉这项"的约定一致（官方把 0 折算成 10，这里不复刻）。
+/// 登录阶段（`session.rs`）把「拨号 + 握手」整体包在 `dialServerTimeout` 里。
+/// 如果拨号把整段预算吃满，即使 TCP 连上也没时间完成 TLS / Login 握手。
+/// 默认 10 秒时拨号用 7 秒、握手留 3 秒；小超时最多对半分（1 秒 → 各 0.5 秒）。
+const HANDSHAKE_RESERVE: Duration = Duration::from_secs(3);
+
+/// 拨号阶段可用的共享预算（从 `dialServerTimeout` 里扣掉握手预留）。
+fn dial_budget(total: Duration) -> Duration {
+    total - HANDSHAKE_RESERVE.min(total / 2)
+}
+
+/// 由配置算出整组地址共享的拨号 deadline；`0` 表示不设超时（官方/项目约定）。
+fn dial_deadline(cfg: &ClientConfig) -> Option<Instant> {
+    if cfg.dial_server_timeout == 0 {
+        None
+    } else {
+        Some(Instant::now() + dial_budget(Duration::from_secs(cfg.dial_server_timeout)))
+    }
+}
+
+/// 单个地址的拨号：按 `connectServerLocalIP` 绑本地出口，建连后打开 keepalive。
+///
+/// 这里**不**单独设超时：超时由 [`dial_any`] 按整组地址共享的 deadline 统一
+/// 施加。以前每个地址各拿一份完整的 `dialServerTimeout`，第一个黑洞地址就会
+/// 把登录总预算耗光，后面的地址根本没机会。
 async fn dial_server(cfg: &ClientConfig, addr: std::net::SocketAddr) -> Result<TcpStream> {
     let fut = async {
         if cfg.connect_server_local_ip.trim().is_empty() {
@@ -91,17 +115,7 @@ async fn dial_server(cfg: &ClientConfig, addr: std::net::SocketAddr) -> Result<T
             .with_context(|| format!("绑定本地地址 {local} 失败"))?;
         socket.connect(addr).await.map_err(anyhow::Error::from)
     };
-    let stream = if cfg.dial_server_timeout == 0 {
-        fut.await
-    } else {
-        let limit = Duration::from_secs(cfg.dial_server_timeout);
-        tokio::time::timeout(limit, fut).await.map_err(|_| {
-            anyhow!(
-                "等待建连超时（dialServerTimeout = {} 秒；设 0 可关闭该超时）",
-                cfg.dial_server_timeout
-            )
-        })?
-    }?;
+    let stream = fut.await?;
 
     // TCP keepalive：官方挂在拨号器
     // （`libnet.WithKeepAlive`）上，控制连接与每条新拨的工作连接都过这里，
@@ -115,6 +129,105 @@ async fn dial_server(cfg: &ClientConfig, addr: std::net::SocketAddr) -> Result<T
         }
     }
     Ok(stream)
+}
+
+/// 在一组已解析地址上拨号：Happy Eyeballs 风格的多地址回退。
+///
+/// * 先试第一个地址；`DIAL_STAGGER` 内没有结果就并行启动下一个；任一地址
+///   成功立即返回并取消其余尝试（快速失败时立刻启动下一个，不必等错峰）；
+/// * 有超时时，整组地址共用**同一个** deadline（[`dial_deadline`] /
+///   [`dial_budget`]）；黑洞首地址不会再让后面的地址没有时间；
+/// * `dial_server_timeout = 0` 时保留「不设超时」语义，只错峰并行。
+async fn dial_any<F, Fut>(
+    addrs: Vec<std::net::SocketAddr>,
+    deadline: Option<Instant>,
+    dial_server_timeout: u64,
+    dial: F,
+) -> Result<TcpStream>
+where
+    F: Fn(std::net::SocketAddr) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Result<TcpStream>> + Send + 'static,
+{
+    let total_addrs = addrs.len();
+    if addrs.is_empty() {
+        bail!("解析服务端地址没有返回任何可用地址");
+    }
+    let dial = Arc::new(dial);
+    let start = Instant::now();
+    let mut tasks: JoinSet<(std::net::SocketAddr, Result<TcpStream>)> = JoinSet::new();
+    let mut next = 0usize;
+    let mut next_start = start;
+    let mut last_err: Option<(std::net::SocketAddr, anyhow::Error)> = None;
+
+    loop {
+        // 到点就启动下一个地址（第一个立即启动）。
+        if next < total_addrs && Instant::now() >= next_start {
+            let addr = addrs[next];
+            next += 1;
+            let dial = dial.clone();
+            tasks.spawn(async move {
+                let result = dial(addr).await;
+                (addr, result)
+            });
+            next_start = start + DIAL_STAGGER * (next as u32);
+            continue;
+        }
+        if tasks.is_empty() && next >= total_addrs {
+            break;
+        }
+
+        // `sleep_until` 需要拥有自己的时刻值：直接借 `next_start` 会在
+        // select 分支里改 `next_start` 时和仍然存活的 future 冲突。
+        let stagger_until = next_start;
+        let stagger = async move {
+            if next < total_addrs {
+                tokio::time::sleep_until(stagger_until).await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+        let timeout = async {
+            match deadline {
+                Some(at) => tokio::time::sleep_until(at).await,
+                None => std::future::pending::<()>().await,
+            }
+        };
+        tokio::pin!(stagger);
+        tokio::pin!(timeout);
+        tokio::select! {
+            biased;
+            joined = tasks.join_next(), if !tasks.is_empty() => {
+                match joined {
+                    Some(Ok((addr, Ok(stream)))) => {
+                        debug!(%addr, "拨号连通");
+                        return Ok(stream);
+                    }
+                    Some(Ok((addr, Err(e)))) => {
+                        // 快速失败（ECONNREFUSED 等）立刻试下一个，不必等错峰。
+                        last_err = Some((addr, e));
+                        if next < total_addrs {
+                            next_start = Instant::now();
+                        }
+                    }
+                    Some(Err(e)) => debug!("拨号任务异常结束：{e}"),
+                    None => {}
+                }
+            }
+            _ = &mut stagger => {}
+            _ = &mut timeout, if deadline.is_some() => {
+                return Err(anyhow!(
+                    "等待建连超时（dialServerTimeout = {dial_server_timeout} 秒；\
+                     已先为 TLS / 登录握手预留一部分预算）"
+                ));
+            }
+        }
+    }
+
+    match last_err {
+        Some((addr, e)) => Err(e)
+            .with_context(|| format!("连接 {addr} 失败（已尝试全部 {total_addrs} 个解析地址）")),
+        None => Err(anyhow!("没有可用地址完成建连")),
+    }
 }
 
 /// 解析 `connectServerLocalIP`：接受 `IP`（端口补 0）或 `IP:端口`。
@@ -172,6 +285,9 @@ pub(crate) async fn raw_connect(cfg: &ClientConfig) -> Result<BoxStream> {
             anyhow::bail!("本产物未编译 KCP 传输支持（kcp feature），请改用 tcp / websocket");
         }
     }
+    // 在 DNS 解析之前就定好整组地址共享的拨号 deadline：解析耗时也计入
+    // 登录总预算，后面的地址不会因为黑洞首地址 / 慢 DNS 而没机会。
+    let dial_by = dial_deadline(cfg);
     let server = format!("{}:{}", cfg.server_addr, cfg.server_port);
     // 配了 `dnsServer` 就用它解析服务端域名；
     // 没配就走系统 resolver（原路径，行为不变）。
@@ -196,21 +312,13 @@ pub(crate) async fn raw_connect(cfg: &ClientConfig) -> Result<BoxStream> {
     // 而代理链路上拿到的是 `BoxStream`（可能还包了 TLS）。
     // 代理链路上延迟主要来自代理本身，nodelay 作用有限。
     let stream: BoxStream = if cfg.proxy_url.trim().is_empty() {
-        let mut last = None;
-        let mut connected = None;
-        for addr in addrs {
-            match dial_server(cfg, addr).await {
-                Ok(s) => {
-                    connected = Some(s);
-                    break;
-                }
-                Err(e) => last = Some((addr, e)),
-            }
-        }
-        let Some(s) = connected else {
-            let (addr, e) = last.expect("resolve_all 至少返回一个地址");
-            return Err(e).with_context(|| format!("连接 {addr} 失败"));
-        };
+        let cfg_for_dial = Arc::new(cfg.clone());
+        let s = dial_any(addrs, dial_by, cfg.dial_server_timeout, move |addr| {
+            let cfg = cfg_for_dial.clone();
+            async move { dial_server(&cfg, addr).await }
+        })
+        .await
+        .with_context(|| format!("连接服务端 {server} 失败"))?;
         s.set_nodelay(true).ok();
         Box::pin(s)
     } else {
@@ -463,5 +571,106 @@ mod tests {
 
         assert!(parse_local_bind("not-an-ip").is_err());
         assert!(parse_local_bind("").is_err());
+    }
+
+    /// 拨号预算必须从 `dialServerTimeout` 里给握手留出时间：默认 10 秒 →
+    /// 拨号 7 秒、握手 3 秒；小超时最多对半分。否则 TCP 即使连上，外层
+    /// 登录超时也可能在 TLS / Login 握手完成前到期。
+    #[test]
+    fn dial_budget_leaves_room_for_handshake() {
+        assert_eq!(dial_budget(Duration::from_secs(10)), Duration::from_secs(7));
+        assert_eq!(dial_budget(Duration::from_secs(4)), Duration::from_secs(2));
+        assert_eq!(
+            dial_budget(Duration::from_secs(1)),
+            Duration::from_millis(500)
+        );
+    }
+
+    /// 黑洞首地址 + 可达第二地址：首地址永远不返回时，第二个必须及时被
+    /// 尝试并成功（旧实现里每个地址各领一份完整 dialServerTimeout，首地址
+    /// 就把登录预算吃光了）。
+    #[tokio::test]
+    async fn 黑洞首地址不会吃掉多地址拨号预算() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let reachable = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                drop(stream);
+            }
+        });
+        let blackhole: std::net::SocketAddr = "192.0.2.1:65000".parse().unwrap();
+        let deadline = Instant::now() + dial_budget(Duration::from_secs(4));
+        let started = Instant::now();
+        let dial = move |addr: std::net::SocketAddr| async move {
+            if addr == blackhole {
+                // 模拟黑洞：连接一直不返回，直到被整组 deadline 取消。
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                Err::<TcpStream, _>(anyhow!("黑洞地址不应在预算内返回"))
+            } else {
+                TcpStream::connect(addr).await.map_err(anyhow::Error::from)
+            }
+        };
+        let stream = dial_any(vec![blackhole, reachable], Some(deadline), 4, dial)
+            .await
+            .expect("第二个地址应能连通");
+        assert_eq!(stream.peer_addr().unwrap(), reachable);
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(1800),
+            "黑洞首地址不应吃掉整个拨号预算（实际 {elapsed:?}）"
+        );
+    }
+
+    /// 有超时时整组地址共用一个 deadline：单个黑洞地址应在「总预算 - 握手预留」
+    /// 处被取消，而不是花满整个 `dialServerTimeout`。
+    #[tokio::test]
+    async fn 全黑洞地址在共享_deadline_处超时() {
+        let blackhole: std::net::SocketAddr = "192.0.2.1:65000".parse().unwrap();
+        let started = Instant::now();
+        let deadline = started + dial_budget(Duration::from_secs(4)); // 2 秒
+        let dial = move |_addr: std::net::SocketAddr| async move {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            Err::<TcpStream, _>(anyhow!("不应到达"))
+        };
+        let err = dial_any(vec![blackhole], Some(deadline), 4, dial)
+            .await
+            .expect_err("黑洞地址必须超时");
+        let elapsed = started.elapsed();
+        assert!(err.to_string().contains("等待建连超时"), "{err:#}");
+        assert!(
+            elapsed >= Duration::from_millis(1700),
+            "不能过早超时（实际 {elapsed:?}）"
+        );
+        assert!(
+            elapsed < Duration::from_millis(3200),
+            "应为握手留出预算、不能花满整个 dialServerTimeout（实际 {elapsed:?}）"
+        );
+    }
+
+    /// `dialServerTimeout = 0` 的不设超时语义下，多地址仍应错峰尝试：
+    /// 首地址黑洞时第二个地址会在 `DIAL_STAGGER` 后启动并连通。
+    #[tokio::test]
+    async fn 零超时下多地址仍会错峰回退() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let reachable = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                drop(stream);
+            }
+        });
+        let blackhole: std::net::SocketAddr = "192.0.2.1:65000".parse().unwrap();
+        let dial = move |addr: std::net::SocketAddr| async move {
+            if addr == blackhole {
+                std::future::pending::<Result<TcpStream>>().await
+            } else {
+                TcpStream::connect(addr).await.map_err(anyhow::Error::from)
+            }
+        };
+        let started = Instant::now();
+        let stream = dial_any(vec![blackhole, reachable], None, 0, dial)
+            .await
+            .expect("零超时也不该卡在黑洞首地址");
+        assert_eq!(stream.peer_addr().unwrap(), reachable);
+        assert!(started.elapsed() < Duration::from_secs(3));
     }
 }
