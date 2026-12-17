@@ -778,6 +778,10 @@ fn visitor_section_to_table(sec: &IniSection) -> Result<toml::Table> {
         "bind_addr".to_string(),
         Value::String(bind_addr.to_string()),
     );
+    // 官方 `legacy.XTCPVisitorConf` 的 fallback_to / fallback_timeout_ms
+    // （`Convert_VisitorConf_To_v1` 会原样搬进 v1 visitor 的 fallback 字段）。
+    put_str(&mut t, sec, "fallback_to", "fallback_to");
+    put_int(&mut t, sec, "fallback_timeout_ms", "fallback_timeout_ms")?;
 
     // 官方 `Convert_VisitorConf_To_v1_Base`：visitor 的加密/压缩进
     // `[visitors.transport]`（`VisitorTransportConfig`）。漏掉这两个键时

@@ -26,6 +26,7 @@ use super::defaults::{
 ///
 /// 字段名保持一致（`name` / `value`），所以官方配置可以直接搬过来。
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct HttpHeader {
     #[serde(default)]
     pub name: String,
@@ -39,6 +40,7 @@ pub struct HttpHeader {
 /// 故意不在这里声明 —— 声明了却不生效，等于给用户一个"我加密了"的假象，
 /// 那比配置报错危险得多。至今为止它们是"未知字段被忽略"，行为不变。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProxyTransportConfig {
     /// 与顶层 `proxyProtocolVersion` 是同一件事，两种写法都认
     /// （官方 frp 放这里，老式 INI 放代理顶层）。
@@ -52,6 +54,7 @@ pub struct ProxyTransportConfig {
 
 /// 单个代理的配置。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProxyConfig {
     /// 代理名，全局唯一（服务端用它匹配工作连接）。
     pub name: String,
@@ -353,6 +356,7 @@ pub struct VisitorTransportConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct VisitorConfig {
     /// visitor 自己的名字（仅本地使用，可与 provider 的代理名不同）。
     ///
@@ -414,6 +418,26 @@ pub struct VisitorConfig {
     #[serde(default, alias = "bindPort")]
     pub bind_port: i32,
 
+    /// 官方 xtcp visitor 的 `fallbackTo`：P2P 打洞失败或超时后，把本地用户连接
+    /// 转交给**同一客户端进程内**名叫这个的另一个 visitor（通常是 `stcp`）。
+    ///
+    /// 官方 frps 只为 `stcp` / `sudp` 代理注册 visitor listener；`xtcp` 代理在
+    /// 打洞失败时不能退回 `NewVisitorConn` 到 xtcp 名字，必须走这条本地转交路径。
+    /// 被指向的 visitor 通常配置 `bindPort = -1`（只做 fallback 目标，不监听端口）。
+    #[serde(
+        default,
+        rename = "fallbackTo",
+        alias = "fallback_to",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub fallback_to: String,
+    /// 官方 xtcp visitor 的 `fallbackTimeoutMs`：P2P 建立超过该毫秒数仍未成功时
+    /// 回退到 [`Self::fallback_to`]。
+    ///
+    /// `0` / 负值沿用上游默认 `1000` 毫秒（见 [`Self::effective_fallback_timeout`]）。
+    #[serde(default, rename = "fallbackTimeoutMs", alias = "fallback_timeout_ms")]
+    pub fallback_timeout_ms: i64,
+
     /// 是否启用这个 visitor（对应 frp `enabled`；`None` / `true` = 启用）。
     ///
     /// 语义与 [`ProxyConfig::enabled`] 相同：官方 `FilterClientConfigurers`
@@ -436,8 +460,106 @@ impl Default for VisitorConfig {
             //   在 `Default::default()` 与反序列化两条路径下会得到不同结果。
             bind_addr: default_visitor_bind_addr(),
             bind_port: 0,
+            fallback_to: String::new(),
+            fallback_timeout_ms: 0,
             // 与 serde 保持一致：`None` / `true` = 启用
             enabled: None,
         }
+    }
+}
+
+impl VisitorConfig {
+    /// P2P 失败后回退到 [`Self::fallback_to`] 的有效超时；未配置 fallback 时为 `None`。
+    ///
+    /// 对齐上游 `XTCPVisitorConfig.Complete()`：字段缺省 / `0` 时用 `1000` ms。
+    pub fn effective_fallback_timeout(&self) -> Option<std::time::Duration> {
+        if self.fallback_to.trim().is_empty() {
+            return None;
+        }
+        let ms = if self.fallback_timeout_ms > 0 {
+            self.fallback_timeout_ms
+        } else {
+            1000
+        };
+        Some(std::time::Duration::from_millis(ms as u64))
+    }
+}
+
+#[cfg(test)]
+mod visitor_fallback_tests {
+    use super::*;
+
+    #[test]
+    fn visitor_parses_official_fallback_fields() {
+        let cfg: VisitorConfig = toml::from_str(
+            r#"
+            name = "xtcp-visitor"
+            type = "xtcp"
+            serverName = "xtcp-proxy"
+            secretKey = "sk"
+            bindPort = 9002
+            fallbackTo = "stcp-visitor"
+            fallbackTimeoutMs = 250
+            "#,
+        )
+        .expect("官方 fallbackTo/fallbackTimeoutMs 必须能解析");
+        assert_eq!(cfg.fallback_to, "stcp-visitor");
+        assert_eq!(cfg.fallback_timeout_ms, 250);
+        assert_eq!(
+            cfg.effective_fallback_timeout(),
+            Some(std::time::Duration::from_millis(250))
+        );
+    }
+
+    #[test]
+    fn visitor_fallback_defaults_are_upstream_compatible() {
+        let cfg: VisitorConfig = toml::from_str(
+            r#"
+            name = "xtcp-visitor"
+            type = "xtcp"
+            serverName = "xtcp-proxy"
+            secretKey = "sk"
+            bindPort = 9002
+            fallbackTo = "stcp-visitor"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(cfg.fallback_timeout_ms, 0);
+        assert_eq!(
+            cfg.effective_fallback_timeout(),
+            Some(std::time::Duration::from_millis(1000)),
+            "上游 Complete() 把 0 补成 1000ms"
+        );
+
+        let plain: VisitorConfig = toml::from_str(
+            r#"
+            name = "stcp-visitor"
+            type = "stcp"
+            serverName = "stcp-proxy"
+            secretKey = "sk"
+            bindPort = -1
+            "#,
+        )
+        .unwrap();
+        assert!(plain.fallback_to.is_empty());
+        assert_eq!(plain.effective_fallback_timeout(), None);
+    }
+
+    #[test]
+    fn visitor_fallback_snake_case_aliases_work() {
+        let cfg: VisitorConfig = toml::from_str(
+            r#"
+            name = "xtcp-visitor"
+            type = "xtcp"
+            server_name = "xtcp-proxy"
+            secret_key = "sk"
+            bind_port = 9002
+            fallback_to = "stcp-visitor"
+            fallback_timeout_ms = 300
+            "#,
+        )
+        .unwrap();
+        assert_eq!(cfg.fallback_to, "stcp-visitor");
+        assert_eq!(cfg.fallback_timeout_ms, 300);
     }
 }

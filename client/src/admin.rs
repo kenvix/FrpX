@@ -53,9 +53,10 @@ pub(crate) fn cmd_verify(a: &VerifyArgs) -> Result<()> {
     if !path.exists() {
         bail!("配置文件不存在：{}", path.display());
     }
-    let raw = std::fs::read_to_string(&path)
-        .with_context(|| format!("读取配置 {} 失败", path.display()))?;
-    match nfrp_common::config::parse_client(&raw) {
+    // 走与真正启动相同的 `ClientConfig::load`：模板渲染（`.Envs` 等）、
+    // `includes` 合并、重名检查都在这里；不再自己读原文调 `parse_client`，
+    // 否则 `verify` 与启动会走两条逐渐漂移的路径。
+    match ClientConfig::load(&path) {
         Ok(cfg) => {
             // 与启动同口径的启动期校验。
             //

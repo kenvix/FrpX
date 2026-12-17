@@ -43,6 +43,8 @@
 
 use toml::Value;
 
+use crate::error::{Error, Result};
+
 /// 键名搬家表：`(frp 的键, NFrp 的键)`。
 type Renames = &'static [(&'static str, &'static str)];
 
@@ -143,35 +145,336 @@ fn hoist(t: &mut toml::Table, path: &[&str], pairs: Renames) {
     }
 }
 
-/// 与 [`hoist`] 同款，但搬运的布尔值要**取反** —— 用于 `disableCustomTLSFirstByte`
-/// 这种"frp 说禁用、NFrp 说启用"的反义键。
-fn hoist_inverted_bool(t: &mut toml::Table, path: &[&str], from: &str, to: &str) {
-    let v = sub_table_at(t, path)
-        .and_then(|sub| find_key_ci(sub, from).and_then(|k| sub.get(&k)))
-        .and_then(|v| v.as_bool());
-    if let Some(b) = v {
-        if !t.contains_key(to) {
-            t.insert(to.to_string(), Value::Boolean(!b));
+// ---------------------------------------------------------------------------
+// 严格校验辅助：搬走已知键、拒绝未知键
+// ---------------------------------------------------------------------------
+//
+// 为什么需要这一整组函数：官方 frp 解码配置时默认 strict（未知字段直接报错），
+// 而 NFrp 的各类结构体原先大多没开 `deny_unknown_fields`；更麻烦的是官方配置
+// 里有一批字段是「已知但暂未实现」或「已经搬到平铺字段、原表仍留在树里」的。
+// 直接给结构体加 `deny_unknown_fields` 会把官方完整示例里的合法字段全部误杀。
+//
+// 做法：normalize 阶段把**官方已知的**字段全部搬走 / 显式校验并丢弃，剩余
+// 留在树里的未知键交给 `deny_unknown_fields` 或显式报错。这样：
+// * `localPorrt` / `useEncyption` / `loclAddr` 这类拼写错误会带着路径报错；
+// * `proxies[*].natTraversal.disableAssistedAddrs`、visitor 的 `keepTunnelOpen`
+//   等官方支持但 NFrp 没实现的字段仍被接受（与官方配置兼容，不误杀）。
+
+fn invalid_field_type(kind: &str, path: &str) -> Error {
+    Error::Protocol(format!("invalid {kind} config: `{path}` has invalid type"))
+}
+
+fn unknown_field(kind: &str, path: &str, key: &str) -> Error {
+    Error::Protocol(format!(
+        "invalid {kind} config: unknown field `{path}.{key}`"
+    ))
+}
+
+/// 把 `name` 子表（大小写不敏感）从 `t` 里摘出来。
+///
+/// 不存在返回 `Ok(None)`；存在但不是表则明确报错（官方 strict 解码也会因
+/// 类型不匹配失败）。
+fn take_table_ci(
+    t: &mut toml::Table,
+    name: &str,
+    kind: &str,
+    display: &str,
+) -> Result<Option<toml::Table>> {
+    let Some(actual) = find_key_ci(t, name) else {
+        return Ok(None);
+    };
+    match t.remove(&actual) {
+        Some(Value::Table(sub)) => Ok(Some(sub)),
+        Some(_) => Err(Error::Protocol(format!(
+            "invalid {kind} config: `{display}` must be a table"
+        ))),
+        None => Ok(None),
+    }
+}
+
+/// 从 `sub` 里把 `pairs` 列出的键搬到 `t` 上并**删除来源键**（不覆盖已有目标）。
+///
+/// 与旧 [`hoist`] 的差别：旧实现只 clone 不删除，已知键会以「ignored field」
+/// 形式留在 `transport` / `proxies.transport` 表里，strict 就分不清它们和
+/// 拼错的键。这里搬完即删，剩下的才是真正未知的字段。
+fn hoist_from_table(t: &mut toml::Table, sub: &mut toml::Table, pairs: Renames) {
+    for (from, to) in pairs {
+        let Some(actual) = find_key_ci(sub, from) else {
+            continue;
+        };
+        let Some(value) = sub.remove(&actual) else {
+            continue;
+        };
+        if !t.contains_key(*to) {
+            t.insert((*to).to_string(), value);
         }
     }
 }
 
-/// 遍历根表下某个数组表（`[[proxies]]` / `[[visitors]]`）里的每条记录。
-fn for_each_record(root: &mut toml::Value, key: &str, f: impl Fn(&mut toml::Table)) {
-    let Some(t) = root.as_table() else {
-        return;
-    };
-    let Some(actual) = find_key_ci(t, key) else {
-        return;
-    };
-    let Some(Value::Array(items)) = root.get_mut(&actual) else {
-        return;
-    };
-    for item in items.iter_mut() {
-        if let Value::Table(t) = item {
-            f(t);
+/// 子表搬完已知键后，只允许 `allowed` 里的键（大小写不敏感）残留。
+///
+/// `allowed` 用于「同一字段出现多个大小写变体」这种极少数情况：第一个已被
+/// [`hoist_from_table`] 搬走，剩下的同义重复键静默丢弃（官方 JSON 解码也是
+/// 大小写不敏感、后者覆盖前者）。
+fn reject_leftover(table: &toml::Table, allowed: &[&str], kind: &str, path: &str) -> Result<()> {
+    for key in table.keys() {
+        if !allowed.iter().any(|a| a.eq_ignore_ascii_case(key)) {
+            return Err(unknown_field(kind, path, key));
         }
     }
+    Ok(())
+}
+
+/// 处理 `[log]`：把官方四个字段 hoist 到平铺字段，然后校验未知键并删表。
+fn normalize_log_table(t: &mut toml::Table, kind: &str) -> Result<()> {
+    let Some(mut log) = take_table_ci(t, "log", kind, "log")? else {
+        return Ok(());
+    };
+    hoist_from_table(
+        t,
+        &mut log,
+        &[
+            ("level", "log_level"),
+            ("to", "log_to"),
+            ("maxDays", "max_days"),
+            ("disablePrintColor", "disable_print_color"),
+        ],
+    );
+    reject_leftover(
+        &log,
+        &["level", "to", "maxDays", "disablePrintColor"],
+        kind,
+        "log",
+    )
+}
+
+fn reject_quic_table(quic: &toml::Table, kind: &str, path: &str) -> Result<()> {
+    reject_leftover(
+        quic,
+        &["keepalivePeriod", "maxIdleTimeout", "maxIncomingStreams"],
+        kind,
+        path,
+    )
+}
+
+/// `transport.tls.disableCustomTLSFirstByte`：官方说「禁用自定义首字节」，
+/// NFrp 的 `tls_custom_first_byte` 语义相反，需要取反。
+fn hoist_disable_custom_first_byte(
+    t: &mut toml::Table,
+    tls: &mut toml::Table,
+    kind: &str,
+    path: &str,
+) -> Result<()> {
+    let Some(actual) = find_key_ci(tls, "disableCustomTLSFirstByte") else {
+        return Ok(());
+    };
+    let Some(value) = tls.remove(&actual) else {
+        return Ok(());
+    };
+    let inverted = match value {
+        Value::Boolean(b) => Value::Boolean(!b),
+        Value::String(s) => Value::String(s),
+        _other => return Err(invalid_field_type(kind, path)),
+    };
+    if !t.contains_key("tls_custom_first_byte") {
+        t.insert("tls_custom_first_byte".to_string(), inverted);
+    }
+    Ok(())
+}
+
+/// NFRP 扩展的 `[transport.websocket]`（`host` / `path` / `enable`）。
+///
+/// 把它搬成顶层 `websocket` / `websocketEnable`：`ClientConfig` 里的字段本来
+/// 就写着 `[transport.websocket]`，但此前 normalize 没做映射，`host`/`path`
+/// 与 `enable` 都被静默忽略。现在统一在 normalize 处理（服务端同样接受）。
+fn hoist_websocket_table(
+    t: &mut toml::Table,
+    tr: &mut toml::Table,
+    kind: &str,
+    server: bool,
+) -> Result<()> {
+    let path = "transport.websocket";
+    let Some(mut ws) = take_table_ci(tr, "websocket", kind, path)? else {
+        return Ok(());
+    };
+    if let Some(actual) = find_key_ci(&ws, "enable") {
+        let Some(value) = ws.remove(&actual) else {
+            return Ok(());
+        };
+        let Some(enabled) = value.as_bool() else {
+            return Err(invalid_field_type(kind, &format!("{path}.enable")));
+        };
+        if !server && !t.contains_key("websocketEnable") && !t.contains_key("websocket_enable") {
+            t.insert("websocketEnable".to_string(), Value::Boolean(enabled));
+        }
+    }
+    reject_leftover(&ws, &["host", "path", "enable"], kind, path)?;
+    rename(&mut ws, "host", "host");
+    rename(&mut ws, "path", "path");
+    if !ws.is_empty() && !t.contains_key("websocket") {
+        t.insert("websocket".to_string(), Value::Table(ws));
+    }
+    Ok(())
+}
+
+/// 官方 `transport.quic.*`（NFRP 尚未实现）+ NFRP 的 `transport.websocket.*`。
+/// 两者都接受官方/项目已知字段，未知字段照样拒绝。
+fn check_transport_extras(
+    t: &mut toml::Table,
+    tr: &mut toml::Table,
+    kind: &str,
+    server: bool,
+) -> Result<()> {
+    if let Some(quic) = take_table_ci(tr, "quic", kind, "transport.quic")? {
+        reject_quic_table(&quic, kind, "transport.quic")?;
+    }
+    hoist_websocket_table(t, tr, kind, server)
+}
+
+fn normalize_client_transport(t: &mut toml::Table) -> Result<()> {
+    let Some(mut tr) = take_table_ci(t, "transport", "client", "transport")? else {
+        return Ok(());
+    };
+    hoist_from_table(
+        t,
+        &mut tr,
+        &[
+            ("poolCount", "pool_count"),
+            ("tcpMux", "tcp_mux"),
+            ("protocol", "transport_protocol"),
+            ("wireProtocol", "protocol"),
+            ("heartbeatInterval", "heartbeat_interval"),
+            ("heartbeatTimeout", "heartbeat_timeout"),
+            ("dialServerTimeout", "dial_server_timeout"),
+            ("connectServerLocalIP", "connect_server_local_ip"),
+            ("dialServerKeepalive", "dial_server_keepalive"),
+            ("tcpMuxKeepaliveInterval", "tcp_mux_keepalive_interval"),
+            ("useEncryption", "useEncryption"),
+            ("useCompression", "useCompression"),
+            ("proxyURL", "proxyURL"),
+            ("dnsServer", "dnsServer"),
+            ("natHoleStunServer", "natHoleStunServer"),
+        ],
+    );
+    if let Some(mut tls) = take_table_ci(&mut tr, "tls", "client", "transport.tls")? {
+        hoist_from_table(
+            t,
+            &mut tls,
+            &[
+                ("enable", "tls_enable"),
+                ("serverName", "tls_server_name"),
+                ("trustedCaFile", "trustedCaFile"),
+                ("certFile", "certFile"),
+                ("keyFile", "keyFile"),
+                ("useSystemCa", "useSystemCa"),
+            ],
+        );
+        hoist_disable_custom_first_byte(
+            t,
+            &mut tls,
+            "client",
+            "transport.tls.disableCustomTLSFirstByte",
+        )?;
+        reject_leftover(
+            &tls,
+            &[
+                "enable",
+                "disableCustomTLSFirstByte",
+                "serverName",
+                "trustedCaFile",
+                "certFile",
+                "keyFile",
+                "useSystemCa",
+            ],
+            "client",
+            "transport.tls",
+        )?;
+    }
+    check_transport_extras(t, &mut tr, "client", false)?;
+    reject_leftover(
+        &tr,
+        &[
+            "poolCount",
+            "tcpMux",
+            "protocol",
+            "wireProtocol",
+            "heartbeatInterval",
+            "heartbeatTimeout",
+            "dialServerTimeout",
+            "connectServerLocalIP",
+            "dialServerKeepalive",
+            "tcpMuxKeepaliveInterval",
+            "useEncryption",
+            "useCompression",
+            "proxyURL",
+            "dnsServer",
+            "natHoleStunServer",
+        ],
+        "client",
+        "transport",
+    )
+}
+
+fn normalize_server_transport(t: &mut toml::Table) -> Result<()> {
+    let Some(mut tr) = take_table_ci(t, "transport", "server", "transport")? else {
+        return Ok(());
+    };
+    hoist_from_table(
+        t,
+        &mut tr,
+        &[
+            ("tcpMux", "tcp_mux"),
+            ("protocol", "transport_protocol"),
+            ("wireProtocol", "protocol"),
+            ("heartbeatTimeout", "heartbeat_timeout"),
+            ("maxPoolCount", "max_pool_count"),
+            ("tcpMuxKeepaliveInterval", "tcp_mux_keepalive_interval"),
+            ("tcpKeepalive", "tcp_keepalive"),
+        ],
+    );
+    if let Some(mut tls) = take_table_ci(&mut tr, "tls", "server", "transport.tls")? {
+        hoist_from_table(
+            t,
+            &mut tls,
+            &[
+                ("force", "tls_force"),
+                ("certFile", "certFile"),
+                ("keyFile", "keyFile"),
+                ("trustedCaFile", "trustedCaFile"),
+                ("useSystemCa", "useSystemCa"),
+            ],
+        );
+        // 官方 `TLSServerConfig` 内嵌共享 TLSConfig，`serverName` 合法但服务端
+        // 监听不用它（与旧行为一致：接受并忽略）。
+        reject_leftover(
+            &tls,
+            &[
+                "force",
+                "serverName",
+                "trustedCaFile",
+                "certFile",
+                "keyFile",
+                "useSystemCa",
+            ],
+            "server",
+            "transport.tls",
+        )?;
+    }
+    check_transport_extras(t, &mut tr, "server", true)?;
+    reject_leftover(
+        &tr,
+        &[
+            "tcpMux",
+            "protocol",
+            "wireProtocol",
+            "heartbeatTimeout",
+            "maxPoolCount",
+            "tcpMuxKeepaliveInterval",
+            "tcpKeepalive",
+        ],
+        "server",
+        "transport",
+    )
 }
 
 /// Go 的 JSON 解码对字段名大小写不敏感；serde 的大小写重命名只认精确拼写。
@@ -282,6 +585,317 @@ fn merge_local_addr(p: &mut toml::Table) {
     };
 
     p.insert("local_addr".to_string(), Value::String(addr));
+}
+
+/// 把一张已知子表 `name`（如 `loadBalancer` / `healthCheck`）里的字段按 `pairs`
+/// 搬到平铺字段，并拒绝子表里任何没被搬走的未知键。
+fn normalize_hoisted_table(
+    t: &mut toml::Table,
+    name: &str,
+    path: &str,
+    kind: &str,
+    pairs: Renames,
+) -> Result<()> {
+    let full = format!("{path}.{name}");
+    let Some(mut sub) = take_table_ci(t, name, kind, &full)? else {
+        return Ok(());
+    };
+    hoist_from_table(t, &mut sub, pairs);
+    let allowed: Vec<&str> = pairs.iter().map(|(from, _)| *from).collect();
+    reject_leftover(&sub, &allowed, kind, &full)
+}
+
+/// 官方 `HeaderOperations`（`requestHeaders` / `responseHeaders`）只有 `set`；
+/// NFRP 只为插件实现 `requestHeaders.set`（普通 HTTP 代理的请求/响应头改写
+/// 尚未实现），这里负责严格校验后分别返回 `set` 或丢弃。
+fn take_header_operations(
+    t: &mut toml::Table,
+    field: &str,
+    kind: &str,
+    path: &str,
+) -> Result<Option<toml::Table>> {
+    let full = format!("{path}.{field}");
+    let Some(mut ops) = take_table_ci(t, field, kind, &full)? else {
+        return Ok(None);
+    };
+    reject_leftover(&ops, &["set"], kind, &full)?;
+    let Some(actual) = find_key_ci(&ops, "set") else {
+        return Ok(None);
+    };
+    let Some(Value::Table(set)) = ops.remove(&actual) else {
+        return Err(Error::Protocol(format!(
+            "invalid {kind} config: `{full}.set` must be a table"
+        )));
+    };
+    for (header, value) in &set {
+        if !matches!(value, Value::String(_)) {
+            return Err(Error::Protocol(format!(
+                "invalid {kind} config: `{full}.set.{header}` must be a string"
+            )));
+        }
+    }
+    Ok(Some(set))
+}
+
+/// 官方 `natTraversal.disableAssistedAddrs`（NFRP 暂未实现）：
+/// 校验形状后接受并忽略。
+fn normalize_nat_traversal(t: &mut toml::Table, kind: &str, path: &str) -> Result<()> {
+    let full = format!("{path}.natTraversal");
+    let Some(nt) = take_table_ci(t, "natTraversal", kind, &full)? else {
+        return Ok(());
+    };
+    reject_leftover(&nt, &["disableAssistedAddrs"], kind, &full)?;
+    if let Some(actual) = find_key_ci(&nt, "disableAssistedAddrs") {
+        if !nt.get(&actual).is_some_and(Value::is_bool) {
+            return Err(invalid_field_type(
+                kind,
+                &format!("{full}.disableAssistedAddrs"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// 官方插件配置里**出现过的全部字段名**（各插件类型的并集）。
+///
+/// 官方的 `TypedClientPluginOptions` 会按 `type` 解到不同 struct（strict 模式下
+/// 用错类型的字段也会报 unknown field）；NFrp 历来把插件参数平铺成同一组
+/// `plugin_*` 字段，既有兼容测试（`config::tests::官方九个插件都能过解析阶段`）
+/// 也会给每个插件塞同一组 `localAddr/localPath/crtPath/keyPath`。这里用并集
+/// 保留该兼容性：**拼错的字段**（如 `loclAddr`）仍会被拒，真正未知的键也不会漏。
+const PLUGIN_OPTION_FIELDS: &[&str] = &[
+    "type",
+    "localAddr",
+    "localPath",
+    "unixPath",
+    "stripPrefix",
+    "username",
+    "httpUser",
+    "httpPassword",
+    "password",
+    "crtPath",
+    "keyPath",
+    "hostHeaderRewrite",
+    "requestHeaders",
+    "enableHTTP2",
+];
+
+/// `[proxies.plugin]` 子表：按插件类型严格校验字段并搬到 NFrp 的 `plugin_*`
+/// 平铺字段。
+fn normalize_plugin(p: &mut toml::Table, kind: &str, path: &str) -> Result<()> {
+    let plugin_path = format!("{path}.plugin");
+    // NFRP 原生写法 `plugin = "socks5"`（字符串）不归这里管，留给 serde。
+    let Some(actual) = find_key_ci(p, "plugin") else {
+        return Ok(());
+    };
+    if !matches!(p.get(&actual), Some(Value::Table(_))) {
+        return Ok(());
+    }
+    let Some(mut sub) = take_table_ci(p, "plugin", kind, &plugin_path)? else {
+        return Ok(());
+    };
+    let plugin_type = find_key_ci(&sub, "type")
+        .and_then(|actual| sub.remove(&actual))
+        .and_then(|v| v.as_str().map(str::to_string))
+        .unwrap_or_default();
+    let allowed = PLUGIN_OPTION_FIELDS;
+    if !plugin_type.is_empty() && !p.contains_key("plugin") {
+        p.insert("plugin".to_string(), Value::String(plugin_type));
+    }
+
+    let pairs: Renames = &[
+        ("localAddr", "plugin_local_addr"),
+        ("localPath", "plugin_local_path"),
+        ("unixPath", "plugin_local_path"),
+        ("stripPrefix", "plugin_strip_prefix"),
+        ("username", "plugin_user"),
+        ("httpUser", "plugin_user"),
+        ("password", "plugin_passwd"),
+        ("httpPassword", "plugin_passwd"),
+        ("crtPath", "plugin_crt_path"),
+        ("keyPath", "plugin_key_path"),
+        ("hostHeaderRewrite", "plugin_host_header_rewrite"),
+    ];
+    for (from, to) in pairs {
+        if !allowed.iter().any(|a| a.eq_ignore_ascii_case(from)) {
+            continue;
+        }
+        let Some(actual) = find_key_ci(&sub, from) else {
+            continue;
+        };
+        let Some(value) = sub.remove(&actual) else {
+            continue;
+        };
+        if !p.contains_key(*to) {
+            p.insert((*to).to_string(), value);
+        }
+    }
+    if allowed
+        .iter()
+        .any(|a| a.eq_ignore_ascii_case("enableHTTP2"))
+    {
+        if let Some(actual) = find_key_ci(&sub, "enableHTTP2") {
+            sub.remove(&actual);
+        }
+    }
+    if allowed
+        .iter()
+        .any(|a| a.eq_ignore_ascii_case("requestHeaders"))
+    {
+        if let Some(set) = take_header_operations(&mut sub, "requestHeaders", kind, &plugin_path)? {
+            if !p.contains_key("plugin_request_headers") {
+                p.insert("plugin_request_headers".to_string(), Value::Table(set));
+            }
+        }
+    }
+    if let Some(extra) = sub.keys().next() {
+        return Err(unknown_field(kind, &plugin_path, extra));
+    }
+    Ok(())
+}
+
+fn normalize_proxy_transport(p: &mut toml::Table, path: &str) -> Result<()> {
+    let full = format!("{path}.transport");
+    let Some(mut tr) = take_table_ci(p, "transport", "client", &full)? else {
+        return Ok(());
+    };
+    hoist_from_table(
+        p,
+        &mut tr,
+        &[
+            ("bandwidthLimit", "bandwidth_limit"),
+            ("bandwidthLimitMode", "bandwidth_limit_mode"),
+            ("useEncryption", "use_encryption"),
+            ("useCompression", "use_compression"),
+        ],
+    );
+    let pv = find_key_ci(&tr, "proxyProtocolVersion").and_then(|actual| tr.remove(&actual));
+    reject_leftover(
+        &tr,
+        &[
+            "bandwidthLimit",
+            "bandwidthLimitMode",
+            "useEncryption",
+            "useCompression",
+            "proxyProtocolVersion",
+        ],
+        "client",
+        &full,
+    )?;
+    if let Some(value) = pv {
+        if !value.is_str() {
+            return Err(invalid_field_type(
+                "client",
+                &format!("{full}.proxyProtocolVersion"),
+            ));
+        }
+        let mut transport = toml::Table::new();
+        transport.insert("proxyProtocolVersion".to_string(), value);
+        p.insert("transport".to_string(), Value::Table(transport));
+    }
+    Ok(())
+}
+
+fn normalize_proxy_record(p: &mut toml::Table, index: usize) -> Result<()> {
+    let path = format!("proxies[{index}]");
+    rename_all(p, PROXY_FIELDS);
+    normalize_proxy_transport(p, &path)?;
+    normalize_hoisted_table(
+        p,
+        "loadBalancer",
+        &path,
+        "client",
+        &[("group", "group"), ("groupKey", "group_key")],
+    )?;
+    normalize_hoisted_table(
+        p,
+        "healthCheck",
+        &path,
+        "client",
+        &[
+            ("type", "health_check_type"),
+            ("timeoutSeconds", "health_check_timeout_s"),
+            ("maxFailed", "health_check_max_failed"),
+            ("intervalSeconds", "health_check_interval_s"),
+            ("path", "health_check_url"),
+            ("httpHeaders", "health_check_http_headers"),
+        ],
+    )?;
+    normalize_plugin(p, "client", &path)?;
+    take_header_operations(p, "requestHeaders", "client", &path)?;
+    take_header_operations(p, "responseHeaders", "client", &path)?;
+    normalize_nat_traversal(p, "client", &path)?;
+    rename(p, "metadatas", "metas");
+    merge_local_addr(p);
+    Ok(())
+}
+
+fn normalize_visitor_record(v: &mut toml::Table, index: usize) -> Result<()> {
+    let path = format!("visitors[{index}]");
+    rename_all(v, VISITOR_FIELDS);
+    let plugin_path = format!("{path}.plugin");
+    if let Some(plugin) = take_table_ci(v, "plugin", "client", &plugin_path)? {
+        let plugin_type = find_key_ci(&plugin, "type")
+            .and_then(|actual| plugin.get(&actual))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let allowed: &[&str] =
+            if plugin_type.trim().to_ascii_lowercase().replace('_', "") == "virtualnet" {
+                &["type", "destinationIP"]
+            } else {
+                &["type"]
+            };
+        reject_leftover(&plugin, allowed, "client", &plugin_path)?;
+    }
+    normalize_nat_traversal(v, "client", &path)?;
+    // 官方 xtcp visitor 的这几个字段 NFRP 暂未实现；保留「已知字段不被 strict
+    // 误杀」的兼容性，但校验类型，避免拼错的值被静默放过。
+    for (name, expected) in [
+        ("protocol", "string"),
+        ("keepTunnelOpen", "bool"),
+        ("maxRetriesAnHour", "integer"),
+        ("minRetryInterval", "integer"),
+    ] {
+        let Some(actual) = find_key_ci(v, name) else {
+            continue;
+        };
+        let Some(value) = v.remove(&actual) else {
+            continue;
+        };
+        let ok = match expected {
+            "string" => value.is_str(),
+            "bool" => value.is_bool(),
+            _ => value.is_integer(),
+        };
+        if !ok {
+            return Err(invalid_field_type("client", &format!("{path}.{name}")));
+        }
+    }
+    Ok(())
+}
+
+/// 遍历根表下某个数组表（`[[proxies]]` / `[[visitors]]`）里的每条记录，
+/// 把序号一并传给回调（报错路径要用 `proxies[i]`）。
+fn for_each_record(
+    root: &mut toml::Value,
+    key: &str,
+    mut f: impl FnMut(&mut toml::Table, usize) -> Result<()>,
+) -> Result<()> {
+    let Some(t) = root.as_table() else {
+        return Ok(());
+    };
+    let Some(actual) = find_key_ci(t, key) else {
+        return Ok(());
+    };
+    let Some(Value::Array(items)) = root.get_mut(&actual) else {
+        return Ok(());
+    };
+    for (index, item) in items.iter_mut().enumerate() {
+        if let Value::Table(t) = item {
+            f(t, index)?;
+        }
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -490,138 +1104,22 @@ const VISITOR_FIELDS: Renames = &[
     ("serverName", "server_name"),
     ("bindAddr", "bind_addr"),
     ("bindPort", "bind_port"),
+    // 官方 xtcp visitor 的 fallback 字段（round 7 client-ssh 已实现运行时）。
+    ("fallbackTo", "fallback_to"),
+    ("fallbackTimeoutMs", "fallback_timeout_ms"),
 ];
 
-/// frp 用 `[proxies.plugin]` **子表**描述客户端插件，NFrp 却用平铺的
-/// `plugin` **字符串**字段 —— 键名正好撞车，所以不能走 [`hoist`]（目标键已存在
-/// 会被判成"保留原生值"而跳过）。这里单独处理：先把子表整个摘下来，再逐键提上去。
-fn extract_plugin(p: &mut toml::Table) {
-    // 原生写法（`plugin = "socks5"` 已是字符串）就什么都不做
-    let Some(actual) = find_key_ci(p, "plugin") else {
-        return;
-    };
-    if !matches!(p.get(&actual), Some(Value::Table(_))) {
-        return;
-    }
-    let Some(Value::Table(mut sub)) = p.remove(&actual) else {
-        return;
-    };
-    let pairs: Renames = &[
-        ("type", "plugin"),
-        // 官方 `static_file` 用的是 `localPath`，`unix_domain_socket` 用的是 `unixPath`，
-        // 两者在 NFrp 里是同一个字段 —— 漏了 `unixPath` 会让一份合法的官方配置
-        // 报"必须配置 plugin_local_path"，而用户明明配了。
-        ("localPath", "plugin_local_path"),
-        ("unixPath", "plugin_local_path"),
-        ("stripPrefix", "plugin_strip_prefix"),
-        ("username", "plugin_user"),
-        ("httpUser", "plugin_user"),
-        ("password", "plugin_passwd"),
-        ("httpPassword", "plugin_passwd"),
-        ("localAddr", "plugin_local_addr"),
-        ("crtPath", "plugin_crt_path"),
-        ("keyPath", "plugin_key_path"),
-        ("hostHeaderRewrite", "plugin_host_header_rewrite"),
-    ];
-    for (from, to) in pairs {
-        // 用**大小写折叠**查找，而不是精确匹配。
-        //
-        // 官方 frp 读配置走 `toml → json → json.Unmarshal`，Go 的
-        // `encoding/json` 匹配字段名用 `strings.EqualFold` —— 即 `localPath`
-        // 与 `LOCALPATH` 官方都认。而这里原来是 `sub.remove(*from)` 精确匹配，
-        // 于是官方能用的 `LocalPath` / `LOCALPATH` 被 NFrp **静默丢弃**，
-        // 随后报"必须配置 plugin_local_path" —— 用户明明配了却被告知没配。
-        //
-        // 定级说明：后果是 **fail-closed** 的（必填缺失 ⇒ 明确报错），
-        // 不构成安全漏洞；但与模块文档"对齐 Go 的 EqualFold"的承诺不符，
-        // 而且错误提示会误导人。
-        //
-        // 已核实不存在反向风险：大小写折叠只影响"能不能找到这个键"，
-        //   不会把危险字段偷渡进 `validate_remote_proxy`
-        //   （那个函数读的是规范化后的结构体字段；远程下发路径不经过本兼容层）。
-        let key = sub.keys().find(|k| k.eq_ignore_ascii_case(from)).cloned();
-        if let Some(k) = key {
-            if let Some(v) = sub.remove(&k) {
-                if !p.contains_key(*to) {
-                    p.insert((*to).to_string(), v);
-                }
-            }
-        }
-    }
-
-    // `requestHeaders` 在官方是 `{ set = { "K" = "V" } }`，NFrp 只要里面那张 `set` 表。
-    // 官方 `HeaderOperations` 目前只有 `set` 一个字段，但**不能假定**它永远只有它 ——
-    // 所以只取 `set`，遇到别的字段就当没配（而不是把整张表塞进字符串 map 里炸掉）。
-    if let Some(Value::Table(mut rh)) = sub.remove("requestHeaders") {
-        if let Some(set @ Value::Table(_)) = rh.remove("set") {
-            if !p.contains_key("plugin_request_headers") {
-                p.insert("plugin_request_headers".to_string(), set);
-            }
-        }
-    }
-}
-
 /// 把一份客户端配置的键名从 frp 风格规范化成 NFrp 风格（原地修改）。
-pub fn normalize_client(root: &mut toml::Value) {
+pub fn normalize_client(root: &mut toml::Value) -> Result<()> {
     let Some(t) = root.as_table_mut() else {
-        return;
+        return Ok(());
     };
 
     rename_all(t, CLIENT_TOP);
     normalize_web_and_metrics_server_tables(t);
-
-    // `[transport]`：frp 把多路复用 / 心跳 / 传输协议都塞在这里，NFrp 是平铺字段
-    hoist(
-        t,
-        &["transport"],
-        &[
-            ("poolCount", "pool_count"),
-            ("tcpMux", "tcp_mux"),
-            ("protocol", "transport_protocol"),
-            // frp 的线协议版本（`"v1"` / `"v2"`，默认 `"v1"`）。
-            // NFrp 里就叫 `protocol`，取值也兼容 `"v1"` / `"v2"` 的裸写法。
-            ("wireProtocol", "protocol"),
-            ("heartbeatInterval", "heartbeat_interval"),
-            ("heartbeatTimeout", "heartbeat_timeout"),
-            // 连接服务端的超时 / 本机出口绑定（语义对齐官方
-            // `connector.go`：仅走 TCP 拨号路径，KCP 不适用）。
-            ("dialServerTimeout", "dial_server_timeout"),
-            ("connectServerLocalIP", "connect_server_local_ip"),
-            // TCP keepalive / yamux 保活（官方同名键，
-            // 语义与落法见 config.rs 对应字段的文档）。
-            ("dialServerKeepalive", "dial_server_keepalive"),
-            ("tcpMuxKeepaliveInterval", "tcp_mux_keepalive_interval"),
-            // 数据面加密/压缩、出站代理、自定义 DNS。
-            // 官方 GetRealConn 读的是 pxy.baseCfg.Transport.*（客户端级），
-            // 所以这几项必须从 [transport] 提升到顶层，否则配了也不生效。
-            ("useEncryption", "useEncryption"),
-            ("useCompression", "useCompression"),
-            ("proxyURL", "proxyURL"),
-            ("dnsServer", "dnsServer"),
-            ("natHoleStunServer", "natHoleStunServer"),
-        ],
-    );
-    hoist(
-        t,
-        &["transport", "tls"],
-        &[
-            ("enable", "tls_enable"),
-            ("serverName", "tls_server_name"),
-            // mTLS / 自定义证书。官方把这几项放在
-            // `[transport.tls]`，NFrp 结构体是平铺字段，必须 hoist 才生效。
-            // 目标键保持官方 camelCase —— 结构体字段带 `rename`，serde 认的是它。
-            ("trustedCaFile", "trustedCaFile"),
-            ("certFile", "certFile"),
-            ("keyFile", "keyFile"),
-            ("useSystemCa", "useSystemCa"),
-        ],
-    );
-    hoist_inverted_bool(
-        t,
-        &["transport", "tls"],
-        "disableCustomTLSFirstByte",
-        "tls_custom_first_byte",
-    );
+    // `[transport]`：frp 把多路复用 / 心跳 / 传输协议都塞在这里，NFrp 是平铺字段。
+    // 已知键搬走后 `transport` / `transport.tls` 整个从树里删除；未知键当场报错。
+    normalize_client_transport(t)?;
 
     // 认证令牌：frp 新写法 `auth.token`，老写法 `[common] token`。
     // NFrp 只有顶层 `token` 一个。
@@ -643,66 +1141,12 @@ pub fn normalize_client(root: &mut toml::Value) {
     rename(t, "metadatas", "metas");
 
     // 日志：`[log] level` 与顶层 `logLevel` 等价；`to` / `maxDays` /
-    // `disablePrintColor` 只在 `[log]` 里。
-    hoist(
-        t,
-        &["log"],
-        &[
-            ("level", "log_level"),
-            ("to", "log_to"),
-            ("maxDays", "max_days"),
-            ("disablePrintColor", "disable_print_color"),
-        ],
-    );
+    // `disablePrintColor` 只在 `[log]` 里。同样搬完即删、未知键报错。
+    normalize_log_table(t, "client")?;
 
-    for_each_record(root, "proxies", |p| {
-        rename_all(p, PROXY_FIELDS);
-
-        hoist(
-            p,
-            &["transport"],
-            &[
-                ("bandwidthLimit", "bandwidth_limit"),
-                ("bandwidthLimitMode", "bandwidth_limit_mode"),
-                // 数据面加密/压缩在官方的 [proxies.transport] 段里
-                ("useEncryption", "use_encryption"),
-                ("useCompression", "use_compression"),
-            ],
-        );
-        hoist(
-            p,
-            &["loadBalancer"],
-            &[("group", "group"), ("groupKey", "group_key")],
-        );
-        hoist(
-            p,
-            &["healthCheck"],
-            &[
-                ("type", "health_check_type"),
-                ("timeoutSeconds", "health_check_timeout_s"),
-                ("maxFailed", "health_check_max_failed"),
-                ("intervalSeconds", "health_check_interval_s"),
-                ("path", "health_check_url"),
-                // 官方 `healthCheck.httpHeaders` ——
-                //   `[{ name = "Authorization", value = "Bearer x" }]`
-                //   整个数组搬过来，serde 按 `Vec<HttpHeader>` 解析。
-                ("httpHeaders", "health_check_http_headers"),
-            ],
-        );
-
-        extract_plugin(p);
-
-        // 代理级 `[proxies.metadatas]` → `metas`（会随 `NewProxy` 上报）。
-        // 注意这和顶层的 `[metadatas]`（→ `Login.metas`）是两份东西，
-        // 官方 frpc 也是分开的：顶层进 `Login.Metas`，这一份进 `NewProxy.Metas`。
-        rename(p, "metadatas", "metas");
-
-        merge_local_addr(p);
-    });
-
-    for_each_record(root, "visitors", |v| {
-        rename_all(v, VISITOR_FIELDS);
-    });
+    for_each_record(root, "proxies", normalize_proxy_record)?;
+    for_each_record(root, "visitors", normalize_visitor_record)?;
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -747,9 +1191,9 @@ const SERVER_TOP: Renames = &[
 ];
 
 /// 把一份服务端配置的键名从 frp 风格规范化成 NFrp 风格（原地修改）。
-pub fn normalize_server(root: &mut toml::Value) {
+pub fn normalize_server(root: &mut toml::Value) -> Result<()> {
     let Some(t) = root.as_table_mut() else {
-        return;
+        return Ok(());
     };
 
     rename_all(t, SERVER_TOP);
@@ -763,48 +1207,11 @@ pub fn normalize_server(root: &mut toml::Value) {
         }
     }
 
-    hoist(
-        t,
-        &["transport"],
-        &[
-            ("tcpMux", "tcp_mux"),
-            ("protocol", "transport_protocol"),
-            // frp 的线协议版本。服务端**按魔术字自动识别**对端走 v1 还是 v2
-            // （与官方 frps 的 `wire.CheckMagic` 一致），这一项只是为了
-            // "原版 frps 配置能直接喂进来"而接受它。
-            ("wireProtocol", "protocol"),
-            ("heartbeatTimeout", "heartbeat_timeout"),
-            // 空闲工作连接池上限。官方默认 5，nfrp 默认 0 = 不限。
-            ("maxPoolCount", "max_pool_count"),
-            // yamux 保活间隔 + 主端口 TCP keepalive。
-            ("tcpMuxKeepaliveInterval", "tcp_mux_keepalive_interval"),
-            ("tcpKeepalive", "tcp_keepalive"),
-        ],
-    );
-    hoist(
-        t,
-        &["transport", "tls"],
-        &[
-            ("force", "tls_force"),
-            // 服务端自定义证书 + mTLS。
-            ("certFile", "certFile"),
-            ("keyFile", "keyFile"),
-            ("trustedCaFile", "trustedCaFile"),
-            ("useSystemCa", "useSystemCa"),
-        ],
-    );
+    // `[transport]` / `[transport.tls]`：已知键搬走后整个删表，未知键报错。
+    normalize_server_transport(t)?;
 
     hoist(t, &["auth"], &[("token", "token")]);
-    hoist(
-        t,
-        &["log"],
-        &[
-            ("level", "log_level"),
-            ("to", "log_to"),
-            ("maxDays", "max_days"),
-            ("disablePrintColor", "disable_print_color"),
-        ],
-    );
+    normalize_log_table(t, "server")?;
 
     // 内置面板：frp 放在 `[webServer]`
     hoist(
@@ -821,6 +1228,7 @@ pub fn normalize_server(root: &mut toml::Value) {
             ("pprofEnable", "pprofEnable"),
         ],
     );
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------

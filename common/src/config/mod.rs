@@ -18,6 +18,7 @@ mod ports;
 mod protocol;
 mod proxy;
 mod server;
+mod template;
 mod validate;
 
 #[cfg(test)]
@@ -46,6 +47,7 @@ pub use self::server::{
     dashboard_auth_enabled, has_dashboard_creds, HttpPluginConfig, ServerConfig,
     SshTunnelGatewayConfig,
 };
+pub use self::template::render_config_template;
 pub use self::validate::validate_remote_proxy;
 
 #[cfg(test)]

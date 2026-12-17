@@ -11,6 +11,7 @@ use serde::de::DeserializeOwned;
 
 use super::client::{ClientConfig, MetricsServerConfig, WebServerConfig, WebTlsConfig};
 use super::server::ServerConfig;
+use super::template::render_config_template;
 use super::validate::{
     reject_duplicate_names, reject_structured_proxy, reject_unimplemented_types,
 };
@@ -126,25 +127,18 @@ pub(super) fn glob_match(pattern: &str, name: &str) -> bool {
     glob_inner(&p, &n)
 }
 
-/// 官方默认 `strict` 解码：未识别的顶层字段必须拒绝（我们 normalization
-/// 之后仍留在树里的已知官方分区表则是有意忽略的别名，放行）。
+/// 官方默认 `strict` 解码：任何被 serde 忽略的字段都必须拒绝。
+///
+/// normalize 阶段已经把官方已知、但 NFrp 暂未实现 / 需要搬到平铺字段的项
+/// 显式校验并摘掉（见 `frp_config` 的 `normalize_*`）；走到这里还剩下的未知
+/// 字段，都是真正的拼写错误或未支持字段。
 fn deserialize_strict<T: DeserializeOwned>(value: &toml::Value, kind: &str) -> Result<T> {
     let mut ignored = Vec::new();
     let parsed: T = serde_ignored::deserialize(value.clone(), |path| {
         ignored.push(path.to_string());
     })
     .map_err(|e| crate::error::Error::Protocol(format!("{kind} config: {e}")))?;
-    const KNOWN_LEFTOVER_SECTIONS: &[&str] =
-        &["transport", "webServer", "metricsServer", "auth", "log"];
-    if let Some(path) = ignored.iter().find(|p| {
-        let first = p.split(['.', '[']).next().unwrap_or(p.as_str());
-        let known_leftover = KNOWN_LEFTOVER_SECTIONS
-            .iter()
-            .any(|allowed| first.eq_ignore_ascii_case(allowed));
-        !known_leftover
-            && !first.eq_ignore_ascii_case("proxies")
-            && !first.eq_ignore_ascii_case("visitors")
-    }) {
+    if let Some(path) = ignored.first() {
         return Err(crate::error::Error::Protocol(format!(
             "invalid {kind} config: unknown field `{path}`"
         )));
@@ -168,6 +162,10 @@ fn deserialize_strict<T: DeserializeOwned>(value: &toml::Value, kind: &str) -> R
 /// `enabled` 过滤、未实现类型拒绝、结构化校验等一整套逻辑，
 /// 复制一份迟早两边走偏（本项目已经吃过"同一语义写两遍只加固一遍"的亏）。
 pub(super) fn parse_include_file(raw: &str) -> Result<ClientConfig> {
+    // 与上游 `LoadAdditionalClientConfigs` → `LoadConfigureFromFile` 一致：
+    // include 文件同样先做 Go 模板渲染，再嗅探 INI / TOML。
+    let rendered = render_config_template(raw)?;
+    let raw = rendered.as_str();
     // legacy INI 的 includes 由它自己的 `[common]` 段承载，这里只处理 TOML。
     if crate::frp_legacy::is_legacy_ini(raw) {
         // 官方 legacy includes 文件通常只有代理段（如 [ssh]），没有
@@ -177,9 +175,9 @@ pub(super) fn parse_include_file(raw: &str) -> Result<ClientConfig> {
             .lines()
             .any(|l| l.trim().eq_ignore_ascii_case("[common]"));
         if has_common {
-            return parse_client(raw);
+            return parse_client_rendered(raw);
         }
-        return parse_client(&format!("[common]\n{raw}"));
+        return parse_client_rendered(&format!("[common]\n{raw}"));
     }
 
     let mut value: toml::Value = toml::from_str(raw)?;
@@ -197,7 +195,7 @@ pub(super) fn parse_include_file(raw: &str) -> Result<ClientConfig> {
         }
     }
     let text = toml::to_string(&value)?;
-    parse_client(&text)
+    parse_client_toml_rendered(&text)
 }
 
 fn glob_inner(p: &[char], n: &[char]) -> bool {
@@ -301,6 +299,17 @@ fn match_class(p: &[char], start: usize, c: char) -> Option<(bool, usize)> {
     None
 }
 pub fn parse_client(raw: &str) -> Result<ClientConfig> {
+    // 上游 `LoadConfigureFromFile` 先 `RenderWithTemplate` 再解码；文本入口
+    // 同样渲染，这样 `parse_client` / `verify` / `load` 三条路行为一致。
+    let rendered = render_config_template(raw)?;
+    parse_client_rendered(&rendered)
+}
+
+/// [`parse_client`] 的内层实现：输入**已经渲染过**的配置文本。
+///
+/// 模板只渲染一次（与 Go `text/template` 不递归求值一致）：include 文件
+/// 由 [`parse_include_file`] 渲染后走这里，避免二次渲染。
+fn parse_client_rendered(raw: &str) -> Result<ClientConfig> {
     let mut cfg = if crate::frp_legacy::is_legacy_ini(raw) {
         let value = crate::frp_legacy::legacy_client_to_value(raw)?;
         // 扫**原文**：`legacy_client_to_value` 只搬认识的键，不认识的丢掉了。
@@ -309,7 +318,7 @@ pub fn parse_client(raw: &str) -> Result<ClientConfig> {
         cfg.unsupported_fields = unsupported;
         cfg
     } else {
-        parse_client_toml(raw)?
+        parse_client_toml_rendered(raw)?
     };
     // ① 解码类检查（官方在解码阶段就报错的项）：必须跑在 enabled 过滤**之前**
     //    —— `enabled = false` 不能把未知类型变成合法（官方同样如此）。
@@ -338,6 +347,12 @@ pub fn parse_client(raw: &str) -> Result<ClientConfig> {
 
 /// 解析服务端配置文本，自动识别 TOML / legacy INI。规则同 [`parse_client`]。
 pub fn parse_server(raw: &str) -> Result<ServerConfig> {
+    let rendered = render_config_template(raw)?;
+    parse_server_rendered(&rendered)
+}
+
+/// [`parse_server`] 的内层实现：输入**已经渲染过**的配置文本。
+fn parse_server_rendered(raw: &str) -> Result<ServerConfig> {
     if crate::frp_legacy::is_legacy_ini(raw) {
         let value = crate::frp_legacy::legacy_server_to_value(raw)?;
         let bind_addr_explicit = value.as_table().is_some_and(|t| {
@@ -356,7 +371,7 @@ pub fn parse_server(raw: &str) -> Result<ServerConfig> {
         validate_server_tls_trust(&cfg)?;
         return Ok(cfg);
     }
-    parse_server_toml(raw)
+    parse_server_toml_rendered(raw)
 }
 
 /// NFrp 真正实现的代理 / 访客类型。
@@ -465,11 +480,16 @@ pub fn unimplemented_plugin_types() -> Vec<&'static str> {
 ///
 /// 需要"连 legacy INI 一起认"时用 [`parse_client`]（`ClientConfig::load` 走的那个）。
 pub fn parse_client_toml(raw: &str) -> Result<ClientConfig> {
+    let rendered = render_config_template(raw)?;
+    parse_client_toml_rendered(&rendered)
+}
+
+fn parse_client_toml_rendered(raw: &str) -> Result<ClientConfig> {
     let mut value: toml::Value = toml::from_str(raw)?;
     // 必须在 normalize **之前**扫描：normalize 会按搬家表改键名
     // （`poolCount` → `pool_count` 之类），拿原始键名对照清单才准。
     let unsupported = crate::frp_config::unsupported_fields(&value);
-    crate::frp_config::normalize_client(&mut value);
+    crate::frp_config::normalize_client(&mut value)?;
     let web_tls_present = has_tls_table(&value, "webServer");
     let metrics_tls_present = has_tls_table(&value, "metricsServer");
     let mut cfg: ClientConfig = deserialize_strict(&value, "client")?;
@@ -482,6 +502,11 @@ pub fn parse_client_toml(raw: &str) -> Result<ClientConfig> {
 
 /// 解析服务端配置文本（**仅 TOML**）。同 [`parse_client_toml`]，兼容原版 `frps.toml` 的字段名。
 pub fn parse_server_toml(raw: &str) -> Result<ServerConfig> {
+    let rendered = render_config_template(raw)?;
+    parse_server_toml_rendered(&rendered)
+}
+
+fn parse_server_toml_rendered(raw: &str) -> Result<ServerConfig> {
     let mut value: toml::Value = toml::from_str(raw)?;
     // 与客户端同理：必须在 normalize **之前**扫（normalize 会改键名）。
     let unsupported = crate::frp_config::unsupported_server_fields(&value);
@@ -496,7 +521,7 @@ pub fn parse_server_toml(raw: &str) -> Result<ServerConfig> {
                 .any(|k| k.eq_ignore_ascii_case("bind_addr") || k.eq_ignore_ascii_case("bindAddr"))
         })
         .unwrap_or(false);
-    crate::frp_config::normalize_server(&mut value);
+    crate::frp_config::normalize_server(&mut value)?;
     let web_tls_present = has_tls_table(&value, "webServer");
     let metrics_tls_present = has_tls_table(&value, "metricsServer");
     let mut cfg: ServerConfig = deserialize_strict(&value, "server")?;
@@ -516,4 +541,647 @@ fn has_tls_table(root: &toml::Value, section: &str) -> bool {
         return false;
     };
     matches!(sub.get("tls"), Some(toml::Value::Table(_)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{ClientConfig, ServerConfig};
+
+    fn env_guard<T>(name: &str, value: &str, f: impl FnOnce() -> T) -> T {
+        std::env::set_var(name, value);
+        let result = f();
+        std::env::remove_var(name);
+        result
+    }
+
+    fn assert_unknown_client(raw: &str, field: &str) {
+        let err = parse_client(raw)
+            .err()
+            .unwrap_or_else(|| panic!("应拒绝拼写错误 {field}"))
+            .to_string();
+        assert!(err.contains(field), "错误信息应点名 {field}：{err}");
+        assert!(
+            err.contains("unknown field") || err.contains("unknown"),
+            "应明确说是未知字段：{err}"
+        );
+    }
+
+    fn assert_unknown_server(raw: &str, field: &str) {
+        let err = parse_server(raw)
+            .err()
+            .unwrap_or_else(|| panic!("应拒绝拼写错误 {field}"))
+            .to_string();
+        assert!(err.contains(field), "错误信息应点名 {field}：{err}");
+        assert!(
+            err.contains("unknown field") || err.contains("unknown"),
+            "应明确说是未知字段：{err}"
+        );
+    }
+
+    // ---- 严格未知字段：Round 7 finding 1 ----
+
+    /// 官方 frpc verify 会拒绝的几类拼写错误，NFrp 也必须拒绝，并且错误里点名
+    /// 真实字段（否则用户看不出该改哪一行）。
+    #[test]
+    fn 客户端严格模式拒绝代理访客传输与日志拼写错误() {
+        let cases: &[(&str, &str)] = &[
+            (
+                r#"
+serverAddr = "127.0.0.1"
+[[proxies]]
+name = "p"
+type = "tcp"
+localIP = "127.0.0.1"
+localPort = 22
+remotePort = 6000
+localPorrt = 1234
+"#,
+                "localPorrt",
+            ),
+            (
+                r#"
+serverAddr = "127.0.0.1"
+[[proxies]]
+name = "q"
+type = "tcp"
+localIP = "127.0.0.1"
+localPort = 22
+remotePort = 6000
+[proxies.transport]
+useEncyption = true
+"#,
+                "useEncyption",
+            ),
+            (
+                r#"
+serverAddr = "127.0.0.1"
+[[proxies]]
+name = "p"
+type = "tcp"
+localIP = "127.0.0.1"
+localPort = 22
+remotePort = 6000
+[proxies.plugin]
+type = "http2http"
+localAddr = "127.0.0.1:8080"
+loclAddr = "127.0.0.1:9999"
+"#,
+                "loclAddr",
+            ),
+            (
+                r#"
+serverAddr = "127.0.0.1"
+[[proxies]]
+name = "p"
+type = "tcp"
+localIP = "127.0.0.1"
+localPort = 22
+remotePort = 6000
+[proxies.healthCheck]
+type = "http"
+timeoutSecond = 3
+"#,
+                "timeoutSecond",
+            ),
+            (
+                r#"
+serverAddr = "127.0.0.1"
+[[proxies]]
+name = "p"
+type = "tcp"
+localIP = "127.0.0.1"
+localPort = 22
+remotePort = 6000
+[proxies.loadBalancer]
+grop = "g"
+"#,
+                "grop",
+            ),
+            (
+                r#"
+serverAddr = "127.0.0.1"
+[[proxies]]
+name = "p"
+type = "http"
+localIP = "127.0.0.1"
+localPort = 80
+customDomains = ["a.example.com"]
+[proxies.requestHeaders]
+add = "x"
+"#,
+                "add",
+            ),
+            (
+                r#"
+serverAddr = "127.0.0.1"
+[[visitors]]
+name = "v"
+type = "stcp"
+serverName = "x"
+secretKey = "k"
+bindPort = 9001
+serverNmae = "y"
+"#,
+                "serverNmae",
+            ),
+            (
+                r#"
+serverAddr = "127.0.0.1"
+[transport]
+tcpMuxx = false
+"#,
+                "tcpMuxx",
+            ),
+            (
+                r#"
+serverAddr = "127.0.0.1"
+[transport.tls]
+enabel = true
+"#,
+                "enabel",
+            ),
+            (
+                r#"
+serverAddr = "127.0.0.1"
+[log]
+levle = "debug"
+"#,
+                "levle",
+            ),
+        ];
+        for (raw, field) in cases {
+            assert_unknown_client(raw, field);
+        }
+    }
+
+    #[test]
+    fn 服务端严格模式拒绝传输日志与插件拼写错误() {
+        let cases: &[(&str, &str)] = &[
+            (
+                r#"
+bindAddr = "127.0.0.1"
+bindPort = 7000
+[transport]
+tcpMuxx = false
+"#,
+                "tcpMuxx",
+            ),
+            (
+                r#"
+bindAddr = "127.0.0.1"
+bindPort = 7000
+[transport.tls]
+enabel = true
+"#,
+                "enabel",
+            ),
+            (
+                r#"
+bindAddr = "127.0.0.1"
+bindPort = 7000
+[log]
+levle = "debug"
+"#,
+                "levle",
+            ),
+            (
+                r#"
+bindAddr = "127.0.0.1"
+bindPort = 7000
+[[httpPlugins]]
+name = "p"
+addr = "127.0.0.1:9000"
+path = "/handler"
+ops = ["Login"]
+talVerify = true
+"#,
+                "talVerify",
+            ),
+            (
+                r#"
+bindAddr = "127.0.0.1"
+bindPort = 7000
+[sshTunnelGateway]
+bindPort = 2200
+authorizedKeyFile = "/tmp/keys"
+"#,
+                "authorizedKeyFile",
+            ),
+        ];
+        for (raw, field) in cases {
+            assert_unknown_server(raw, field);
+        }
+    }
+
+    /// 官方 full example 是「已知字段全集」的回归样本：strict 不能误杀任何
+    /// 官方支持（哪怕 NFrp 暂未实现，如 `transport.quic` / visitor xtcp 选项 /
+    /// `natTraversal` / `requestHeaders`）的字段。
+    #[test]
+    fn 官方完整示例全部可解析() {
+        let client = include_str!("testdata/frpc_full_example.toml");
+        let cfg = parse_client_toml(client).expect("官方 frpc_full_example.toml 必须能解析");
+        assert_eq!(cfg.server_port, 7000);
+        assert!(!cfg.proxies.is_empty());
+        assert!(!cfg.visitors.is_empty());
+        // 已知但未实现的 visitor 选项不应让整份配置报错。
+        assert_eq!(cfg.visitors.len(), 3);
+
+        let server = include_str!("testdata/frps_full_example.toml");
+        let cfg = parse_server_toml(server).expect("官方 frps_full_example.toml 必须能解析");
+        assert_eq!(cfg.frp_bind_port(), 7000);
+        assert_eq!(cfg.http_plugins.len(), 2);
+    }
+
+    #[test]
+    fn 已知但未实现的字段仍被接受且已知字段仍生效() {
+        let raw = r#"
+serverAddr = "127.0.0.1"
+[[proxies]]
+name = "http"
+type = "http"
+localIP = "127.0.0.1"
+localPort = 80
+customDomains = ["a.example.com"]
+requestHeaders.set.x-from-where = "frp"
+responseHeaders.set.foo = "bar"
+[proxies.healthCheck]
+type = "http"
+path = "/status"
+timeoutSeconds = 3
+maxFailed = 3
+intervalSeconds = 10
+[[proxies.healthCheck.httpHeaders]]
+name = "X-Health"
+value = "1"
+[proxies.loadBalancer]
+group = "g"
+groupKey = "k"
+[[proxies]]
+name = "xtcp"
+type = "xtcp"
+secretKey = "k"
+localIP = "127.0.0.1"
+localPort = 22
+[proxies.natTraversal]
+disableAssistedAddrs = false
+[transport]
+tcpMux = false
+[transport.tls]
+enable = true
+[transport.quic]
+keepalivePeriod = 10
+maxIdleTimeout = 30
+maxIncomingStreams = 100000
+[[visitors]]
+name = "v"
+type = "xtcp"
+serverName = "xtcp"
+secretKey = "k"
+bindPort = 9001
+keepTunnelOpen = false
+maxRetriesAnHour = 8
+minRetryInterval = 90
+fallbackTo = "stcp-v"
+fallbackTimeoutMs = 500
+[visitors.natTraversal]
+disableAssistedAddrs = false
+[visitors.plugin]
+type = "virtual_net"
+destinationIP = "100.86.0.1"
+"#;
+        let cfg = parse_client_toml(raw).expect("官方已知字段不应被 strict 误杀");
+        assert!(!cfg.tcp_mux);
+        assert!(cfg.tls_enable);
+        let http = cfg.proxies.iter().find(|p| p.name == "http").unwrap();
+        assert_eq!(http.health_check_timeout_s, 3);
+        assert_eq!(http.health_check_http_headers.len(), 1);
+        assert_eq!(http.group, "g");
+        assert_eq!(http.group_key, "k");
+        let visitor = &cfg.visitors[0];
+        assert_eq!(visitor.fallback_to, "stcp-v");
+        assert_eq!(visitor.fallback_timeout_ms, 500);
+    }
+
+    #[test]
+    fn 嵌套结构里的拼写错误也会被拒() {
+        // healthCheck.httpHeaders 的未知字段（HttpHeader deny_unknown_fields）
+        assert_unknown_client(
+            r#"
+serverAddr = "127.0.0.1"
+[[proxies]]
+name = "p"
+type = "tcp"
+localIP = "127.0.0.1"
+localPort = 22
+remotePort = 6000
+[proxies.healthCheck]
+type = "http"
+[[proxies.healthCheck.httpHeaders]]
+naem = "X"
+value = "1"
+"#,
+            "naem",
+        );
+        // plugin.requestHeaders 里多了一个未知键
+        assert_unknown_client(
+            r#"
+serverAddr = "127.0.0.1"
+[[proxies]]
+name = "p"
+type = "tcp"
+localIP = "127.0.0.1"
+localPort = 22
+remotePort = 6000
+[proxies.plugin]
+type = "http2http"
+localAddr = "127.0.0.1:80"
+[proxies.plugin.requestHeaders]
+ad = "x"
+"#,
+            "ad",
+        );
+    }
+
+    /// NFRP 扩展的 `[transport.websocket]`（host / path / enable）此前被
+    /// strict 白名单放过后静默忽略；现在映射到顶层 `websocket` 字段，未知键
+    /// 同样拒绝。
+    #[test]
+    fn transport_websocket_子表被映射到顶层字段() {
+        let cfg = parse_client_toml(
+            r#"
+serverAddr = "127.0.0.1"
+[transport]
+protocol = "websocket"
+[transport.websocket]
+host = "ws.example.com"
+path = "/custom"
+enable = true
+"#,
+        )
+        .expect("transport.websocket 应能解析");
+        assert!(cfg.websocket_enabled());
+        assert_eq!(cfg.transport_protocol, "websocket");
+        assert_eq!(cfg.websocket.host, "ws.example.com");
+        assert_eq!(cfg.websocket.path, "/custom");
+        assert!(cfg.websocket_enable);
+
+        let cfg = parse_server_toml(
+            "bindPort = 7000\n[transport.websocket]\nhost = \"ws.example.com\"\n",
+        )
+        .expect("服务端 transport.websocket 应能解析");
+        assert_eq!(cfg.websocket.host, "ws.example.com");
+
+        let err =
+            parse_client_toml("serverAddr = \"127.0.0.1\"\n[transport.websocket]\nhoost = \"x\"\n")
+                .unwrap_err()
+                .to_string();
+        assert!(err.contains("hoost"), "{err}");
+    }
+
+    /// NFRP 原生的 `plugin = "..."` 字符串 + 平铺 `plugin_*` 字段写法不能被
+    /// 官方的 `[proxies.plugin]` 子表校验误伤（此前 `normalize_plugin` 一律
+    /// 要求 plugin 是表）。
+    #[test]
+    fn nfrp_原生_plugin_字符串写法仍可解析() {
+        let cfg = parse_client_toml(
+            r#"
+serverAddr = "127.0.0.1"
+[[proxies]]
+name = "p"
+type = "tcp"
+localIP = "127.0.0.1"
+localPort = 22
+remotePort = 6000
+plugin = "http2http"
+plugin_local_addr = "127.0.0.1:8080"
+plugin_request_headers = { X-Test = "1" }
+"#,
+        )
+        .expect("原生 plugin 字符串写法应能解析");
+        let p = &cfg.proxies[0];
+        assert_eq!(p.plugin, "http2http");
+        assert_eq!(p.plugin_local_addr, "127.0.0.1:8080");
+        assert_eq!(
+            p.plugin_request_headers.get("X-Test").map(String::as_str),
+            Some("1")
+        );
+    }
+
+    // ---- 模板渲染：Round 7 finding 2 ----
+
+    #[test]
+    fn toml_环境变量_token_被渲染() {
+        let cfg = env_guard("NFRP_R7_CFG_TOKEN_TOML", "round07-toml-token", || {
+            parse_client(
+                r#"
+serverAddr = "127.0.0.1"
+auth.token = "{{ .Envs.NFRP_R7_CFG_TOKEN_TOML }}"
+"#,
+            )
+        })
+        .expect("模板配置应能解析");
+        assert_eq!(cfg.effective_token(), "round07-toml-token");
+        assert_eq!(cfg.auth.token, "round07-toml-token");
+    }
+
+    #[test]
+    fn ini_环境变量_token_被渲染() {
+        let cfg = env_guard("NFRP_R7_CFG_TOKEN_INI", "round07-ini-token", || {
+            parse_client(
+                "[common]\nserver_addr = 127.0.0.1\nserver_port = 7000\n\
+                 token = {{ .Envs.NFRP_R7_CFG_TOKEN_INI }}\n\
+                 [ssh]\ntype = tcp\nlocal_ip = 127.0.0.1\nlocal_port = 22\nremote_port = 6000\n",
+            )
+        })
+        .expect("INI 模板配置应能解析");
+        assert_eq!(cfg.effective_token(), "round07-ini-token");
+        assert_eq!(cfg.proxies.len(), 1);
+    }
+
+    #[test]
+    fn toml_环境变量数字插值() {
+        let cfg = env_guard("NFRP_R7_CFG_PORT_TOML", "27070", || {
+            parse_client(
+                "serverAddr = \"127.0.0.1\"\nserverPort = {{ .Envs.NFRP_R7_CFG_PORT_TOML }}\n",
+            )
+        })
+        .expect("数字模板应能解析");
+        assert_eq!(cfg.server_port, 27070);
+    }
+
+    #[test]
+    fn 缺失环境变量按上游渲染为_no_value() {
+        // 字符串字段：得到字面量 `<no value>`（与官方 text/template 一致）。
+        let cfg = parse_client(
+            "serverAddr = \"127.0.0.1\"\ntoken = \"{{ .Envs.NFRP_R7_CFG_ABSENT_TOKEN }}\"\n",
+        )
+        .expect("字符串字段仍是合法 TOML");
+        assert_eq!(cfg.token, "<no value>");
+        // 数字字段：渲染成 `<no value>` 后 TOML 语法失败（官方同样失败）。
+        let err = parse_client(
+            "serverAddr = \"127.0.0.1\"\nserverPort = {{ .Envs.NFRP_R7_CFG_ABSENT_PORT }}\n",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("toml"), "应报 TOML 解析错误：{err}");
+    }
+
+    #[test]
+    fn toml_端口区间模板生成多条代理() {
+        let raw = r#"
+serverAddr = "127.0.0.1"
+serverPort = 7000
+{{- range $_, $v := parseNumberRangePair "6000-6001,6007" "7000-7001,7008" }}
+[[proxies]]
+name = "tcp-{{ $v.First }}"
+type = "tcp"
+localIP = "127.0.0.1"
+localPort = {{ $v.First }}
+remotePort = {{ $v.Second }}
+{{- end }}
+"#;
+        let cfg = parse_client_toml(raw).expect("官方 range 模板写法应能解析");
+        let got: Vec<(&str, String, u16)> = cfg
+            .proxies
+            .iter()
+            .map(|p| (p.name.as_str(), p.local_addr.clone(), p.remote_port))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("tcp-6000", "127.0.0.1:6000".to_string(), 7000),
+                ("tcp-6001", "127.0.0.1:6001".to_string(), 7001),
+                ("tcp-6007", "127.0.0.1:6007".to_string(), 7008),
+            ]
+        );
+    }
+
+    #[test]
+    fn ini_端口区间模板生成多条代理() {
+        let raw = r#"
+[common]
+server_addr = 127.0.0.1
+server_port = 7000
+{{- range $v := parseNumberRange "6000-6001" }}
+[p{{ $v }}]
+type = tcp
+local_ip = 127.0.0.1
+local_port = 22
+remote_port = {{ $v }}
+{{- end }}
+"#;
+        let cfg = parse_client(raw).expect("INI 的 range 模板应能解析");
+        let got: Vec<(&str, u16)> = cfg
+            .proxies
+            .iter()
+            .map(|p| (p.name.as_str(), p.remote_port))
+            .collect();
+        assert_eq!(got, vec![("p6000", 6000), ("p6001", 6001)]);
+    }
+
+    #[test]
+    fn 服务端_toml_与_ini_模板都能渲染环境变量() {
+        let cfg = env_guard("NFRP_R7_CFG_SRV_PORT", "27080", || {
+            parse_server(
+                "bindAddr = \"127.0.0.1\"\nbindPort = {{ .Envs.NFRP_R7_CFG_SRV_PORT }}\n\
+                 auth.token = \"{{ .Envs.NFRP_R7_CFG_SRV_TOKEN }}\"\n",
+            )
+        })
+        .err();
+        // 上一步只设置了 PORT，TOKEN 未设 ⇒ token 是字面量 <no value>，但仍应解析成功。
+        assert!(cfg.is_none(), "服务端数字模板应能解析：{cfg:?}");
+
+        let cfg = env_guard("NFRP_R7_CFG_SRV_PORT2", "27081", || {
+            env_guard("NFRP_R7_CFG_SRV_TOKEN2", "round07-srv-token", || {
+                parse_server(
+                    "bindAddr = \"127.0.0.1\"\nbindPort = {{ .Envs.NFRP_R7_CFG_SRV_PORT2 }}\n\
+                     auth.token = \"{{ .Envs.NFRP_R7_CFG_SRV_TOKEN2 }}\"\n",
+                )
+            })
+        })
+        .expect("服务端 env 模板应能解析");
+        assert_eq!(cfg.bind_port, Some(27081));
+        assert_eq!(cfg.auth.token, "round07-srv-token");
+
+        let cfg = env_guard("NFRP_R7_CFG_SRV_INI", "27082", || {
+            parse_server(&format!(
+                "[common]\nbind_addr = 127.0.0.1\nbind_port = {{{{ .Envs.NFRP_R7_CFG_SRV_INI }}}}\n"
+            ))
+        })
+        .expect("服务端 INI 数字模板应能解析");
+        assert_eq!(cfg.bind_port, Some(27082));
+    }
+
+    #[test]
+    fn include_文件也会渲染模板() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!(
+            "nfrp-r7-config-template-{}-include",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let main = dir.join("frpc.toml");
+        let inc = dir.join("inc.toml");
+        std::fs::File::create(&main)
+            .unwrap()
+            .write_all(b"serverAddr = \"127.0.0.1\"\nincludes = [\"inc.toml\"]\n")
+            .unwrap();
+        std::fs::File::create(&inc)
+            .unwrap()
+            .write_all(
+                b"[[proxies]]\nname = \"inc-{{ .Envs.NFRP_R7_CFG_INC_NAME }}\"\n\
+                  type = \"tcp\"\nlocalIP = \"127.0.0.1\"\n\
+                  localPort = {{ .Envs.NFRP_R7_CFG_INC_PORT }}\nremotePort = 6000\n",
+            )
+            .unwrap();
+        let cfg = env_guard("NFRP_R7_CFG_INC_NAME", "rendered", || {
+            env_guard("NFRP_R7_CFG_INC_PORT", "27071", || {
+                ClientConfig::load(&main)
+            })
+        })
+        .expect("include 模板应能加载");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(cfg.proxies.len(), 1);
+        assert_eq!(cfg.proxies[0].name, "inc-rendered");
+        assert_eq!(cfg.proxies[0].local_addr, "127.0.0.1:27071");
+    }
+
+    #[test]
+    fn 服务端_load_也会渲染模板() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!(
+            "nfrp-r7-config-template-{}-server-load",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("frps.toml");
+        std::fs::File::create(&path)
+            .unwrap()
+            .write_all(b"bindAddr = \"127.0.0.1\"\nbindPort = {{ .Envs.NFRP_R7_CFG_SRV_LOAD }}\n")
+            .unwrap();
+        let cfg = env_guard("NFRP_R7_CFG_SRV_LOAD", "27083", || {
+            ServerConfig::load(&path)
+        })
+        .expect("服务端 load 应渲染模板");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(cfg.bind_port, Some(27083));
+    }
+
+    /// 模板语法错误是致命的，且错误里要带模板错误文本（含行号）。
+    #[test]
+    fn 模板错误是致命错误() {
+        let err = parse_client("serverAddr = \"x\"\n{{ if .Envs.X }}no end")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("config template"), "{err}");
+        assert!(err.contains("missing"), "{err}");
+
+        let err = parse_server("bindPort = {{ .Envs.X }")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("config template"), "{err}");
+    }
 }

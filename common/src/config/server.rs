@@ -32,6 +32,7 @@ use super::protocol::Protocol;
 /// `addr + path?version=0.1.0&op=...` 发一个 JSON POST，插件可以拒绝
 /// （`reject`）或改写（`unchange = false`）请求内容。
 #[derive(Clone, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct HttpPluginConfig {
     /// 插件名，只用于日志与排障。
     #[serde(default)]
@@ -69,6 +70,7 @@ impl std::fmt::Debug for HttpPluginConfig {
 ///
 /// `bind_port > 0` 才启用；其余字段与官方同名。
 #[derive(Clone, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct SshTunnelGatewayConfig {
     #[serde(default, rename = "bindPort", alias = "bind_port")]
     pub bind_port: u16,
