@@ -98,6 +98,14 @@ pub struct Monitor {
     /// 不会被慢会话 / 满队列卡住；会话循环醒来后拿快照与上次比对，
     /// 即便短时间内连续翻转也不会丢事件。
     health: watch::Sender<HealthSnapshot>,
+    /// 仅测试：在 [`Monitor::publish_snapshot`] 已取快照、尚未发布的位置调用的
+    /// 钩子（固定实现下此时仍持有状态锁）。生产路径不启用。
+    ///
+    /// 用它把发布线程卡在临界区内，让回归测试能确定性地观察并发
+    /// [`Monitor::record`] 是被状态锁挡住（修好后），还是抢先发布后被旧快照
+    /// 覆盖（修前）。
+    #[cfg(test)]
+    publish_hook: std::sync::Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl Monitor {
@@ -110,6 +118,8 @@ impl Monitor {
             dns_server,
             spawn_probes,
             health,
+            #[cfg(test)]
+            publish_hook: std::sync::Mutex::new(None),
         })
     }
 
@@ -396,13 +406,38 @@ impl Monitor {
     }
 
     /// 把当前状态表整体发布成快照（构造 / 启动时用）。
+    ///
+    /// **必须在持有 `states` 锁期间把快照发出去**：`record_gated` / `record`
+    /// 也是持锁发布。若先取快照、解锁后再 `send_replace`，探测任务可能恰好
+    /// 在这段窗口内翻转并发布更新的快照，随后这里用旧快照把它覆盖 ——
+    /// 状态表里已是 `true`，watch 里却停在 `false`。会话据此不注册该代理，
+    /// 而状态也不会再翻转（没有下一次 `changed()`）：400 条健康代理可能
+    /// 永久停在“待注册 / 不健康”，`reset` 后的健康替换也会被旧状态留在
+    /// 服务端。因此快照的“读取 + 发布”必须与状态写入在同一把锁下串行化。
     fn publish_snapshot(&self) {
-        let snap: HealthSnapshot = self
-            .lock()
+        let g = self.lock();
+        let snap: HealthSnapshot = g
             .iter()
             .map(|(k, v)| (k.clone(), v.state.healthy))
             .collect();
+        #[cfg(test)]
+        {
+            let hook = self
+                .publish_hook
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
         self.health.send_replace(snap);
+    }
+
+    /// 仅测试：安装 / 清除 [`Monitor::publish_snapshot`] 的发布钩子。
+    #[cfg(test)]
+    pub(crate) fn set_publish_hook(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+        *self.publish_hook.lock().unwrap_or_else(|e| e.into_inner()) = hook;
     }
 
     /// 取状态表的锁；**锁被 poison 时照用不误**。
@@ -912,6 +947,115 @@ mod tests {
     fn unknown_proxy_is_healthy() {
         // 没配健康检查的代理不该被拦住
         assert!(mon().is_healthy("whatever"));
+    }
+
+    /// Round 16：`publish_snapshot` 必须**持状态锁发布**，不能先取快照、解锁
+    /// 后再 `send_replace`。
+    ///
+    /// 构造的交错：publish 已取到 `{b: false}` 但尚未发布，此时并发 `record`
+    /// 把 b 翻成 true 并发布 `{b: true}`；旧实现随后用旧快照覆盖回 false ——
+    /// 状态表是 true，watch 却永远停在 false（会话不注册健康代理）。
+    /// 钩子固定在“已取快照、尚未 send_replace”的位置：
+    /// * 修好后 `record` 被状态锁挡住，publish 先发旧快照，再由 `record` 发新快照；
+    /// * 旧实现里 `record` 会抢先发布，随后被旧快照覆盖。
+    #[test]
+    fn publish_snapshot_holds_state_lock_during_send() {
+        use std::sync::mpsc;
+
+        let m = mon();
+        m.record("a", "a", true, 1);
+        m.record("b", "b", false, 1);
+        let rx = m.subscribe();
+
+        let (entered_tx, entered_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let release_rx = std::sync::Mutex::new(release_rx);
+        m.set_publish_hook(Some(Arc::new(move || {
+            let _ = entered_tx.send(());
+            let _ = release_rx.lock().unwrap_or_else(|e| e.into_inner()).recv();
+        })));
+
+        let m_pub = m.clone();
+        let publisher = std::thread::spawn(move || {
+            // 不存在的名字：只做一次空的状态删除，然后走 publish_snapshot。
+            m_pub.remove("ghost");
+        });
+        entered_rx.recv().expect("publish_snapshot 应进入钩子");
+
+        let m_rec = m.clone();
+        let recorder = std::thread::spawn(move || m_rec.record("b", "b", true, 1));
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(
+            rx.borrow().get("b"),
+            Some(&false),
+            "publish 尚未完成时，并发 record 必须被状态锁挡住（旧实现会抢先发布 true）"
+        );
+
+        release_tx.send(()).unwrap();
+        publisher.join().unwrap();
+        recorder.join().unwrap();
+        m.set_publish_hook(None);
+
+        assert_eq!(
+            rx.borrow().get("b"),
+            Some(&true),
+            "publish 的旧快照不能覆盖并发 record 发布的更新快照（状态表 true ⇔ watch true）"
+        );
+        assert!(m.is_healthy("b"));
+    }
+
+    /// Round 16：大量健康代理并发首次探测（`record_gated`）与 `publish_snapshot`
+    /// 交错的压力回归。修好后两者都持同一把状态锁发布，任何一份快照都对应
+    /// 发布瞬间的状态；旧实现下旧快照可能在探测全部成功后才落地，最终 watch
+    /// 会停在“部分/全部 false”，而状态表全是 true，会话再也不会收到 `changed()`。
+    #[test]
+    fn stress_concurrent_record_gated_and_publish_snapshot_stays_consistent() {
+        const N: usize = 400;
+        let m = mon();
+        for i in 0..N {
+            let name = format!("p{i}");
+            // 预先建条目并给一个世代，后续用 record_stale 走 record_gated 路径。
+            m.record(&name, &name, false, 1);
+            m.record(&name, &name, true, 1);
+        }
+        let generations: Vec<u64> = (0..N)
+            .map(|i| m.generation_of(&format!("p{i}")).expect("条目应存在"))
+            .collect();
+        // 把全部状态重置为 false，模拟首次探测全部 pending 的启动窗口。
+        for i in 0..N {
+            let name = format!("p{i}");
+            m.record(&name, &name, false, 1);
+        }
+
+        let recorder = {
+            let m = m.clone();
+            std::thread::spawn(move || {
+                for (i, gen) in generations.into_iter().enumerate() {
+                    let name = format!("p{i}");
+                    m.record_stale(&name, &name, gen, true, 1);
+                }
+            })
+        };
+        let publisher = {
+            let m = m.clone();
+            std::thread::spawn(move || {
+                // 等价于启动 / reset 窗口里的 publish_snapshot。
+                for _ in 0..500 {
+                    m.remove("ghost");
+                }
+            })
+        };
+        recorder.join().unwrap();
+        publisher.join().unwrap();
+
+        let snap = m.subscribe().borrow().clone();
+        assert_eq!(snap.len(), N, "快照应包含全部 {N} 条代理");
+        assert!(
+            snap.values().all(|v| *v),
+            "全部探测已成功且状态表为 true，watch 快照不能再停在 false（实际 false {} 条）",
+            snap.values().filter(|v| !**v).count()
+        );
+        assert!((0..N).all(|i| m.is_healthy(&format!("p{i}"))));
     }
 
     /// Round 14：同名动态代理被面板替换后，旧配置留下的不健康状态必须被清掉。

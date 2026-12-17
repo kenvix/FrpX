@@ -735,6 +735,11 @@ async fn route(
 ///
 /// 由会话主循环调用 —— 它此刻**独占着控制连接**，所以能安全地发消息、
 /// 并在等回应的同时处理 `ReqWorkConn`。
+///
+/// 返回本次请求**确实改动了本地代理表**的名字（新增 / 删除成功），供会话
+/// 主循环同步清理 `last_health` 基线：web 路径同样调用了 `Monitor::reset/remove`，
+/// 不清理的话一次刚删除又立即重建的同名健康检查代理会因旧 `false` 被
+/// 误判成“恢复翻转”，重复补发一条 `NewProxy`。
 #[allow(clippy::too_many_arguments)]
 pub async fn handle_request(
     req: Request,
@@ -745,7 +750,7 @@ pub async fn handle_request(
     store: &Store,
     health: &Arc<health::Monitor>,
     cfg: &ClientConfig,
-) {
+) -> Option<String> {
     handle_request_inner(req, conn, Some(link), run_id, proxies, store, health, cfg).await
 }
 
@@ -761,7 +766,7 @@ async fn handle_request_inner(
     store: &Store,
     health: &Arc<health::Monitor>,
     cfg: &ClientConfig,
-) {
+) -> Option<String> {
     match req {
         Request::AddProxy {
             proxy,
@@ -772,13 +777,18 @@ async fn handle_request_inner(
             let _ = started.send(());
             if reply.is_closed() {
                 debug!(proxy = %proxy.name, "调用方已断开，跳过已排队的新增请求（不产生副作用）");
-                return;
+                return None;
             }
+            let name = proxy.name.clone();
             let r = add_live(
                 conn, link, run_id, proxies, store, health, cfg, &reply, *proxy,
             )
             .await;
+            let touched = r.is_ok();
             let _ = reply.send(r);
+            // `add_live` 成功才会 `Monitor::reset`（并可能启动探测）；失败路径
+            // 已回滚本地代理表，不能清掉同名既有代理的基线。
+            touched.then_some(name)
         }
         Request::RemoveProxy {
             name,
@@ -788,10 +798,12 @@ async fn handle_request_inner(
             let _ = started.send(());
             if reply.is_closed() {
                 debug!(proxy = %name, "调用方已断开，跳过已排队的删除请求（不产生副作用）");
-                return;
+                return None;
             }
-            let r = remove_live(conn, proxies, store, cfg, &reply, &name).await;
+            let r = remove_live(conn, proxies, store, health, cfg, &reply, &name).await;
+            let touched = r.is_ok();
             let _ = reply.send(r);
+            touched.then_some(name)
         }
     }
 }
@@ -833,6 +845,7 @@ async fn add_live(
 
     if let Err(e) = conn.send_msg(&FrpMessage::NewProxy(wire)).await {
         proxies.remove(&p.name);
+        health.remove(&p.name);
         return Err(format!("向服务端发送 NewProxy 失败：{e:#}"));
     }
 
@@ -841,6 +854,7 @@ async fn add_live(
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
             proxies.remove(&p.name);
+            health.remove(&p.name);
             return Err(format!(
                 "{} 秒内没等到服务端的回应（已撤回本地改动）",
                 REGISTER_TIMEOUT.as_secs()
@@ -849,6 +863,7 @@ async fn add_live(
         let msg = match tokio::time::timeout(left, conn.recv_msg()).await {
             Err(_) => {
                 proxies.remove(&p.name);
+                health.remove(&p.name);
                 return Err(format!(
                     "{} 秒内没等到服务端的回应（已撤回本地改动）",
                     REGISTER_TIMEOUT.as_secs()
@@ -856,10 +871,12 @@ async fn add_live(
             }
             Ok(Err(e)) => {
                 proxies.remove(&p.name);
+                health.remove(&p.name);
                 return Err(format!("控制连接出错：{e:#}"));
             }
             Ok(Ok(None)) => {
                 proxies.remove(&p.name);
+                health.remove(&p.name);
                 return Err("服务端关闭了控制连接".to_string());
             }
             Ok(Ok(Some(m))) => m,
@@ -869,8 +886,15 @@ async fn add_live(
             FrpMessage::NewProxyResp(r) => {
                 if !r.error.is_empty() {
                     proxies.remove(&p.name);
+                    health.remove(&p.name);
                     return Err(format!("服务端拒绝：{}", r.error));
                 }
+                // 注册成功后再挂健康检查（与 `ServerCmd(add_proxy)` 路径一致）：
+                // 服务端已经收下这条代理，初始基线为“未知 ⇒ 健康”；此后新配置
+                // 的探测失败达到阈值才会发布 `false`，由会话主循环发 CloseProxy。
+                // 启动 / 重置探测任务都在这一步完成；失败回滚路径不能留下
+                // 探测任务或状态（见上面的 `health.remove`）。
+                health.reset(&p);
                 // 落盘：重启后它还认得回来（没配 `[store] path` 时是空操作）。
                 // 这是**本机 Web API** 的添加（校验时用了 is_remote=false），
                 // 必须带 Local 来源标记落盘 —— 否则恢复时被当远程条目拒掉
@@ -911,6 +935,7 @@ async fn remove_live(
     conn: &mut FrpConn,
     proxies: &ProxyTable,
     store: &Store,
+    health: &Arc<health::Monitor>,
     cfg: &ClientConfig,
     reply: &Reply,
     name: &str,
@@ -922,6 +947,10 @@ async fn remove_live(
     let Some(p) = proxies.remove(name) else {
         return Err(format!("本地没有代理 [{name}]"));
     };
+    // 本地已摘掉：同步停掉它的健康探测并清掉状态（快照里随之缺失 ⇒ 健康）。
+    // 不这么做的话探测任务会继续按已删代理跑，名字再次被添加时还会撞上旧
+    // 状态 / 旧任务；`ServerCmd(remove_proxy)` 路径早已这么做，这里补齐。
+    health.remove(name);
     // 通知服务端把端口 / 域名收回去。用的是**线上全名**（带 `{user}.` 前缀）。
     let wire_name = util::add_user_prefix(&cfg.user, name);
     if let Err(e) = conn
@@ -1807,7 +1836,7 @@ mod tests {
         };
         let (mut conn, mut peer) = frp_pair();
         let handler = tokio::spawn(async move {
-            handle_request_inner(
+            let _ = handle_request_inner(
                 Request::AddProxy {
                     proxy,
                     reply,
@@ -1964,7 +1993,7 @@ mod tests {
             started: started_tx,
         };
         let (mut conn, mut peer) = frp_pair();
-        tokio::time::timeout(
+        let _ = tokio::time::timeout(
             Duration::from_millis(500),
             handle_request_inner(
                 req, &mut conn, None, &run_id, &proxies, &store, &health, &cfg,
@@ -1990,7 +2019,7 @@ mod tests {
             started: started_tx,
         };
         let (mut conn2, mut peer2) = frp_pair();
-        tokio::time::timeout(
+        let _ = tokio::time::timeout(
             Duration::from_millis(500),
             handle_request_inner(
                 req, &mut conn2, None, &run_id, &proxies, &store, &health, &cfg,
@@ -2005,5 +2034,180 @@ mod tests {
                 .is_err(),
             "调用方已断开时不应向控制连接写 CloseProxy"
         );
+    }
+
+    // ------------------------------------------------------------------
+    // Round 16：本地 Web 的增删必须真正挂 / 摘健康探测
+    // ------------------------------------------------------------------
+
+    /// 起一个只 accept 计数的本地 TCP 目标；abort 后端口关闭，探测即失败。
+    async fn counting_tcp_target() -> (
+        String,
+        Arc<std::sync::atomic::AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap().to_string();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits2 = hits.clone();
+        let task = tokio::spawn(async move {
+            while let Ok((stream, _)) = l.accept().await {
+                hits2.fetch_add(1, Ordering::SeqCst);
+                drop(stream);
+            }
+        });
+        (addr, hits, task)
+    }
+
+    fn health_checked_web_proxy(name: &str, local_addr: &str) -> ProxyConfig {
+        ProxyConfig {
+            name: name.into(),
+            proxy_type: "tcp".into(),
+            local_addr: local_addr.into(),
+            remote_port: 7000,
+            health_check_type: "tcp".into(),
+            health_check_interval_s: 1,
+            health_check_timeout_s: 1,
+            health_check_max_failed: 1,
+            ..Default::default()
+        }
+    }
+
+    /// Round 16：本地界面 `add_live` 在服务端确认注册成功后必须调用
+    /// `Monitor::reset`，为新增的健康检查代理启动探测；否则界面显示“已添加”
+    /// 但探测任务根本不存在，后端挂掉也不会被摘除。
+    #[tokio::test]
+    async fn 本地界面新增健康检查代理会启动探测() {
+        let (live, hits, accept_task) = counting_tcp_target().await;
+        let cfg = Arc::new(ClientConfig {
+            user: "alice".into(),
+            ..Default::default()
+        });
+        let proxies = ProxyTable::default();
+        let store = Arc::new(Store::from_config(&cfg).expect("默认配置不落盘"));
+        let health = health::Monitor::start(&cfg);
+        let run_id = Arc::new("run-web-add-health".to_string());
+
+        let p = health_checked_web_proxy("web-health", &live);
+        let (reply_tx, reply_rx) = oneshot::channel::<Result<String, String>>();
+        let (started_tx, _started_rx) = oneshot::channel();
+        let req = Request::AddProxy {
+            proxy: Box::new(p),
+            reply: reply_tx,
+            started: started_tx,
+        };
+        process_add_request(
+            req,
+            Duration::ZERO,
+            proxies.clone(),
+            store,
+            health.clone(),
+            cfg.clone(),
+            run_id,
+        )
+        .await;
+        let out = reply_rx.await.expect("回执").expect("新增应成功");
+        assert!(out.contains("已生效"), "{out}");
+        assert!(proxies.get("web-health").is_some(), "本地代理应已生效");
+        assert!(
+            health.is_healthy("web-health"),
+            "新增成功后初始基线应为“未知 ⇒ 健康”（服务端已直接注册）"
+        );
+        assert_eq!(
+            health.subscribe().borrow().get("web-health"),
+            Some(&true),
+            "reset 后快照必须包含新代理；add_live 必须挂上探测"
+        );
+
+        // 探测真的在跑：新目标立即被探到。
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while hits.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("add_live 成功后必须为新代理启动健康探测");
+
+        // 目标挂掉后探测必须能把代理翻成不健康（证明用的是新配置）。
+        accept_task.abort();
+        let _ = accept_task.await;
+        tokio::time::timeout(Duration::from_secs(4), async {
+            while health.is_healthy("web-health") {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("目标挂掉后，新探测任务必须把代理判成不健康");
+        health.remove("web-health");
+    }
+
+    /// Round 16：本地界面 `remove_live` 成功删除后必须调用 `Monitor::remove`，
+    /// 停掉探测任务并把状态从快照移除；否则已删代理的探测仍在后台跑，
+    /// 同名再次添加时还会撞上旧状态 / 旧任务。
+    #[tokio::test]
+    async fn 本地界面移除代理会停止探测并清理健康状态() {
+        use std::sync::atomic::Ordering;
+
+        let (live, hits, accept_task) = counting_tcp_target().await;
+        let cfg = Arc::new(ClientConfig {
+            user: "alice".into(),
+            ..Default::default()
+        });
+        let proxies = ProxyTable::default();
+        let store = Arc::new(Store::from_config(&cfg).expect("默认配置不落盘"));
+        let health = health::Monitor::start(&cfg);
+        let run_id = Arc::new("run-web-remove-health".to_string());
+
+        let p = health_checked_web_proxy("gone", &live);
+        proxies.insert(p.clone());
+        health.reset(&p);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !health.is_healthy("gone") || hits.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("前提：移除前该代理的探测任务在运行");
+
+        let (mut conn, mut peer) = frp_pair();
+        let (reply_tx, reply_rx) = oneshot::channel::<Result<String, String>>();
+        let (started_tx, _started_rx) = oneshot::channel();
+        let req = Request::RemoveProxy {
+            name: "gone".into(),
+            reply: reply_tx,
+            started: started_tx,
+        };
+        let _ = handle_request_inner(
+            req, &mut conn, None, &run_id, &proxies, &store, &health, &cfg,
+        )
+        .await;
+        let out = reply_rx.await.expect("回执").expect("删除应成功");
+        assert!(out.contains("已移除"), "{out}");
+        assert!(proxies.get("gone").is_none(), "本地代理应已删除");
+        match peer.recv_msg().await.expect("读取 CloseProxy") {
+            Some(FrpMessage::CloseProxy(cp)) => assert_eq!(cp.proxy_name, "alice.gone"),
+            other => panic!("删除后应发送 CloseProxy，实际：{other:?}"),
+        }
+        assert_eq!(
+            health.subscribe().borrow().get("gone"),
+            None,
+            "remove_live 成功后状态必须从健康快照移除"
+        );
+        assert!(health.is_healthy("gone"), "缺失 ⇒ 按健康处理");
+
+        // 旧探测必须真的停掉：先让可能的在途探测落地，再等过一个 interval，
+        // 命中数不应继续增长。
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let settled = hits.load(Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            settled,
+            "remove_live 后已删代理的探测任务必须停止"
+        );
+
+        accept_task.abort();
+        let _ = accept_task.await;
     }
 }

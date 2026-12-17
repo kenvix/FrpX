@@ -181,19 +181,36 @@ pub(crate) async fn register_proxy_with_resume_port(
     // 指纹覆盖端口 / 域名 / 密钥等全部字段 —— 同名但配置改过时必须重新注册，
     // 否则用户改了端口却仍指向旧监听器，且不会有任何报错。
     let signature = proxy_signature(m);
-    // 续传的 UDP 代理如果 `remotePort = 0`（服务端自动分配），重建监听器时
-    // 必须复用上次分到的端口，不能重新跑 `pick_free_allowed_port`：否则
-    // 期间有更小的允许端口被释放，续传后的公网端口会变化，访客按旧
-    // `remote_addr` 就连不上了。这里在摘掉旧注册之前从上次回给客户端的
-    // `remote_addr` 里取回端口。
-    let mut resume_udp_auto_port: Option<u16> = resume_udp_auto_port_hint;
-    // 同名同指纹重新注册（包括非续传的重复 NewProxy）也应保留上次自动
-    // 分配的 UDP 公网端口：`remotePort = 0` 的语义是"服务端分配一个"，
-    // 不是"每次重注册都换一个"。
-    if m.proxy_type == "udp" && m.remote_port == 0 {
+    // 自动分配端口（`remotePort = 0`）的**粘性提示**：TCP / UDP 都适用。
+    //
+    // 需要它的三条路径：
+    // * 续传重建（UDP 会重绑监听器，或控制层重试时带上事前捕获的旧端口）；
+    // * 同名同指纹重复注册（`remotePort = 0` 的语义是"服务端分配一个"，
+    //   不是"每次重注册都换一个"）；
+    // * 健康检查失败发 `CloseProxy` 被注销后，恢复时客户端重新发
+    //   `remotePort = 0` 的同一个 `NewProxy` —— 此时旧代理条目已被回收，
+    //   `reusable_proxy` 查不到，只能靠 `ClientState` 记住的上次自动分配端口
+    //   （`last_auto_assigned_port`，对应上游 `reservedPorts` 的端口粘性）。
+    //
+    // 不保留的话，只要期间 `allowPorts` 里有更小的端口被释放，重注册就会
+    // 拿到另一个公网端口，访客按旧 `remote_addr` 再也连不上。
+    let mut auto_port_hint: Option<u16> =
+        if m.remote_port == 0 && matches!(m.proxy_type.as_str(), "tcp" | "udp") {
+            client.last_auto_assigned_port(&m.proxy_name)
+        } else {
+            None
+        };
+    // 仍在册的同名代理（同指纹）上次回给客户端的 `remote_addr` 更权威；
+    // 续传重试由控制层提前捕获的 UDP 端口也要覆盖记忆值。
+    if m.remote_port == 0 && matches!(m.proxy_type.as_str(), "tcp" | "udp") {
+        if m.proxy_type == "udp" {
+            if let Some(hint) = resume_udp_auto_port_hint {
+                auto_port_hint = Some(hint);
+            }
+        }
         if let Some(addr) = client.reusable_proxy(&m.proxy_name, &signature) {
-            if let Some(port) = udp_port_from_remote_addr(&addr) {
-                resume_udp_auto_port = Some(port);
+            if let Some(port) = remote_addr_port(&addr) {
+                auto_port_hint = Some(port);
             }
         }
     }
@@ -215,8 +232,8 @@ pub(crate) async fn register_proxy_with_resume_port(
             // 向客户端要一条指向新目标的工作连接。
             if matches!(m.proxy_type.as_str(), "udp" | "sudp") {
                 if m.proxy_type == "udp" && m.remote_port == 0 {
-                    if let Some(port) = udp_port_from_remote_addr(&addr) {
-                        resume_udp_auto_port = Some(port);
+                    if let Some(port) = remote_addr_port(&addr) {
+                        auto_port_hint = Some(port);
                     }
                 }
                 debug!(
@@ -231,6 +248,7 @@ pub(crate) async fn register_proxy_with_resume_port(
                 );
                 // 刷新代次：本次续传确实"碰过"它，宽限期对账时不能当成陈旧条目。
                 client.set_proxy_registration(&m.proxy_name, addr.clone(), signature.clone());
+                remember_auto_assigned_port(client, m, &addr);
                 return Ok(RegisterOutcome {
                     remote_addr: addr,
                     adopted: true,
@@ -292,8 +310,8 @@ pub(crate) async fn register_proxy_with_resume_port(
         }
     }
     let result = match m.proxy_type.as_str() {
-        "tcp" => register_tcp(cfg, registry, client, m, slot).await,
-        "udp" => match resume_udp_auto_port {
+        "tcp" => register_tcp(cfg, registry, client, m, slot, auto_port_hint).await,
+        "udp" => match auto_port_hint {
             Some(port) => {
                 register_udp_with_resume(cfg, registry, client, m, slot, Some(port)).await
             }
@@ -336,6 +354,9 @@ pub(crate) async fn register_proxy_with_resume_port(
             anyhow::bail!("客户端已停止或已被替换，代理注册已回滚");
         }
         client.set_proxy_registration(&m.proxy_name, addr.clone(), signature);
+        // 记下 `remotePort = 0` 实际分到的端口：之后被 CloseProxy（健康检查
+        // 失败）/ 面板移除时条目会被删掉，但重注册仍能凭它拿回同一公网端口。
+        remember_auto_assigned_port(client, m, addr);
     }
     result.map(|remote_addr| RegisterOutcome {
         remote_addr,
@@ -419,14 +440,25 @@ async fn register_tcp(
     client: &Arc<ClientState>,
     m: &nfrp_common::frp::msg::NewProxy,
     slot: Permit,
+    auto_port_hint: Option<u16>,
 ) -> Result<String> {
     // 数据面端口跟随 `proxyBindAddr`（官方
     //   `ports.NewManager("tcp", cfg.ProxyBindAddr, ...)` 与 tcp.go 的
     //   `net.Listen(..., ProxyBindAddr, ...)`；留空 = `bindAddr`）。
     let proxy_host = cfg.effective_proxy_bind_addr();
-    let requested_port = m.remote_port;
     let role = registry.security().role_for(&client.user)?;
     let auto_ports = effective_auto_ports(cfg, &role);
+    let explicit_port = m.remote_port != 0;
+    // `remotePort = 0` 时优先复用上次自动分配的端口提示（例如健康检查失败
+    // 发 CloseProxy 后恢复重注册）；提示不在当前 allowPorts / 角色范围内则忽略。
+    let mut requested_port = if explicit_port {
+        m.remote_port
+    } else {
+        auto_port_hint
+            .filter(|p| auto_port_allowed(*p, auto_ports.as_deref()))
+            .unwrap_or(0)
+    };
+    let mut reuse_auto_port = requested_port != 0 && !explicit_port;
     let mut tried: Vec<u16> = Vec::new();
     loop {
         let remote_port = if requested_port == 0 {
@@ -453,6 +485,17 @@ async fn register_tcp(
                     tried.push(remote_port);
                     continue;
                 }
+                if reuse_auto_port {
+                    debug!(
+                        proxy = %m.proxy_name,
+                        port = remote_port,
+                        "重注册复用的自动端口已被占用，退回重新分配：{e}"
+                    );
+                    tried.push(remote_port);
+                    requested_port = 0;
+                    reuse_auto_port = false;
+                    continue;
+                }
                 return Err(resource_conflict(anyhow!("{e}")));
             }
         };
@@ -464,6 +507,17 @@ async fn register_tcp(
                     registry.release_port(PortProtocol::Tcp, remote_port, client, &m.proxy_name);
                     if requested_port == 0 && tried.len() < 32 {
                         tried.push(remote_port);
+                        continue;
+                    }
+                    if reuse_auto_port {
+                        debug!(
+                            proxy = %m.proxy_name,
+                            port = remote_port,
+                            "重注册复用的自动端口解析失败，退回重新分配：{e}"
+                        );
+                        tried.push(remote_port);
+                        requested_port = 0;
+                        reuse_auto_port = false;
                         continue;
                     }
                     return Err(e).with_context(|| format!("解析 {proxy_host}:{remote_port} 失败"));
@@ -487,6 +541,17 @@ async fn register_tcp(
                     registry.release_port(PortProtocol::Tcp, remote_port, client, &m.proxy_name);
                     if requested_port == 0 && tried.len() < 32 {
                         tried.push(remote_port);
+                        continue;
+                    }
+                    if reuse_auto_port {
+                        debug!(
+                            proxy = %m.proxy_name,
+                            port = remote_port,
+                            "重注册复用的自动端口监听失败，退回重新分配：{e}"
+                        );
+                        tried.push(remote_port);
+                        requested_port = 0;
+                        reuse_auto_port = false;
                         continue;
                     }
                     return Err(resource_conflict(
@@ -549,10 +614,41 @@ async fn spawn_tcp_listener(
 const PORT_REBIND_RETRIES: u32 = 20;
 const PORT_REBIND_BACKOFF: Duration = Duration::from_millis(25);
 
-/// 从回给客户端的 UDP `remote_addr`（`host:port/udp`）解析端口。
-pub(super) fn udp_port_from_remote_addr(addr: &str) -> Option<u16> {
+/// 从回给客户端的 `remote_addr`（TCP `host:port` / UDP `host:port/udp`）解析端口。
+fn remote_addr_port(addr: &str) -> Option<u16> {
     let hostport = addr.trim().strip_suffix("/udp").unwrap_or(addr.trim());
     hostport.rsplit_once(':')?.1.parse().ok()
+}
+
+/// 从 UDP `remote_addr`（`host:port/udp`）解析端口（保留旧名给控制层用）。
+pub(super) fn udp_port_from_remote_addr(addr: &str) -> Option<u16> {
+    remote_addr_port(addr)
+}
+
+/// 自动分配提示端口是否仍在当前 allowPorts / 角色 portRange 内。
+///
+/// 与 `Registry::pick_free_allowed_port` 同口径：`None`（两侧都不限）时自动
+/// 分配只从 1024 起；`Some(ranges)` 时必须落在某个范围内（空集 = 一个都不许）。
+/// 之前按旧范围自动分到的端口，在角色范围收窄后不能绕过新限制。
+fn auto_port_allowed(port: u16, allow: Option<&[nfrp_common::config::PortRange]>) -> bool {
+    match allow {
+        Some(ranges) => ranges.iter().any(|r| r.start <= port && port <= r.end),
+        None => port >= 1024,
+    }
+}
+
+/// `remotePort = 0` 成功注册后，把服务端实际分到的端口记到 `ClientState`
+/// 上作为下次重注册的粘性提示（`TCP` / `UDP` 都适用）。
+fn remember_auto_assigned_port(
+    client: &ClientState,
+    m: &nfrp_common::frp::msg::NewProxy,
+    addr: &str,
+) {
+    if m.remote_port == 0 && matches!(m.proxy_type.as_str(), "tcp" | "udp") {
+        if let Some(port) = remote_addr_port(addr) {
+            client.remember_auto_assigned_port(&m.proxy_name, port);
+        }
+    }
 }
 
 fn is_addr_in_use(err: &std::io::Error) -> bool {
@@ -629,16 +725,19 @@ async fn register_udp_with_resume(
     // 数据面端口跟随 `proxyBindAddr`（官方 udp.go：
     //   `ResolveUDPAddr(..., ProxyBindAddr, ...)`；留空 = `bindAddr`）。
     let proxy_host = cfg.effective_proxy_bind_addr();
-    // 显式 remotePort 优先；续传且客户端仍发 0 时复用上次自动分配的端口。
+    let role = registry.security().role_for(&client.user)?;
+    let auto_ports = effective_auto_ports(cfg, &role);
+    // 显式 remotePort 优先；续传 / 健康恢复重注册仍发 0 时复用上次自动分配的
+    // 端口（必须在当前 allowPorts / 角色 portRange 内，否则忽略并退回重新分配）。
     let mut requested_port = if m.remote_port != 0 {
         m.remote_port
     } else {
-        resume_auto_port.unwrap_or(0)
+        resume_auto_port
+            .filter(|p| auto_port_allowed(*p, auto_ports.as_deref()))
+            .unwrap_or(0)
     };
     // 复用的自动端口若在续传窗口里被别人抢走，退回自动分配（而不是直接失败）。
     let mut reuse_resume_port = requested_port != 0 && m.remote_port == 0;
-    let role = registry.security().role_for(&client.user)?;
-    let auto_ports = effective_auto_ports(cfg, &role);
     let mut tried: Vec<u16> = Vec::new();
     loop {
         let remote_port = if requested_port == 0 {
@@ -1249,9 +1348,16 @@ mod tests {
         let client = kicked_client(&registry);
         assert!(client.is_stopped());
         let slot = client.reserve_proxy().expect("代理名额");
-        let err = register_tcp(&cfg, &registry, &client, &proxy("tcp", "late", 0), slot)
-            .await
-            .expect_err("已停止的客户端不得继续注册");
+        let err = register_tcp(
+            &cfg,
+            &registry,
+            &client,
+            &proxy("tcp", "late", 0),
+            slot,
+            None,
+        )
+        .await
+        .expect_err("已停止的客户端不得继续注册");
         assert!(err.to_string().contains("已停止"), "{err}");
         assert!(
             registry.reserved_ports().is_empty(),
@@ -1883,5 +1989,175 @@ mod tests {
             "visitor entry 应是本次续传重新创建的新注册代次"
         );
         assert_eq!(client.proxy_count(), 1, "重新注册不能重复记账");
+    }
+
+    /// 找一对连续可用的端口 `(low, high)`，供自动分配测试占住低位、目标
+    /// 落高位。TCP / UDP 分开探测（Windows 上两者的排除区间不同）。
+    fn free_auto_port_pair(proto: PortProtocol) -> (u16, u16) {
+        fn can_bind(proto: PortProtocol, port: u16) -> bool {
+            match proto {
+                PortProtocol::Tcp => std::net::TcpListener::bind(("127.0.0.1", port)).is_ok(),
+                PortProtocol::Udp => std::net::UdpSocket::bind(("127.0.0.1", port)).is_ok(),
+            }
+        }
+        for base in (52000..59000u16).step_by(2) {
+            if can_bind(proto, base) && can_bind(proto, base + 1) {
+                return (base, base + 1);
+            }
+        }
+        panic!("在 52000-59000 找不到两个连续可用的 {proto:?} 端口");
+    }
+
+    /// Round 16：`remotePort = 0` 的自动分配端口必须跨 `CloseProxy` 保持粘性。
+    ///
+    /// 场景即健康检查翻转：target 原本因低位被 filler 占住而分到高位；
+    /// 健康失败后客户端发 `CloseProxy` 注销 target，随后 filler 也被关掉，
+    /// allowPorts 里更小的端口空了出来。健康恢复时客户端重新发
+    /// `remotePort = 0` 的同一个 `NewProxy`，服务端必须优先复用记住的高位
+    /// 端口（上游 `reservedPorts` 的端口粘性），否则访客按旧 `remote_addr`
+    /// 就连不上了。TCP / UDP 都覆盖；端口提示被占 / 超出 allowPorts 时
+    /// 仍应回退重新分配（见 `auto_port_allowed`）。
+    async fn auto_port_sticky_across_close_proxy(proto: PortProtocol) {
+        let kind = proto.as_str();
+        let (low, high) = free_auto_port_pair(proto);
+        let registry = Arc::new(Registry::unlimited());
+        let cfg = Arc::new(ServerConfig {
+            bind_addr: "127.0.0.1".into(),
+            allow_ports: nfrp_common::config::parse_port_ranges(&format!("{low}-{high}"))
+                .expect("解析 allowPorts"),
+            ..Default::default()
+        });
+        let client = test_client(&registry, "alice", Limit::unlimited());
+
+        // filler 占住低位；target 自动分配只能落到高位。
+        let filler_name = format!("alice.{kind}-filler");
+        let filler = register_proxy(&cfg, &registry, &client, &proxy(kind, &filler_name, 0))
+            .await
+            .expect("filler 注册");
+        assert_eq!(
+            remote_addr_port(&filler.remote_addr),
+            Some(low),
+            "{kind}: filler 应分到低位 {low}，实际 {}",
+            filler.remote_addr
+        );
+        let m = proxy(kind, &format!("alice.{kind}-sticky"), 0);
+        let first = register_proxy(&cfg, &registry, &client, &m)
+            .await
+            .expect("目标自动分配注册");
+        assert_eq!(
+            remote_addr_port(&first.remote_addr),
+            Some(high),
+            "{kind}: 目标应分到高位 {high}，实际 {}",
+            first.remote_addr
+        );
+
+        // 健康检查失败：客户端 `CloseProxy` 注销 target；filler 也被关掉，
+        // 低位端口重新空闲（旧实现此时重注册必然重新挑中 low）。
+        assert!(
+            close_proxy_by_name(&registry, &client, &m.proxy_name),
+            "{kind}: target 应确实被 CloseProxy 摘掉"
+        );
+        assert!(close_proxy_by_name(&registry, &client, &filler_name));
+        assert!(
+            registry.pick(proto, low).is_none(),
+            "{kind}: CloseProxy 后低位 {low} 应已释放"
+        );
+
+        // 健康恢复：客户端重发 remotePort = 0 的同一个 NewProxy。
+        let second = register_proxy(&cfg, &registry, &client, &m)
+            .await
+            .expect("CloseProxy 后重新注册应成功");
+        assert_eq!(
+            second.remote_addr, first.remote_addr,
+            "{kind}: CloseProxy / 重注册后自动分配端口必须保持 {high}（低位 {low} 已释放）"
+        );
+        assert_eq!(remote_addr_port(&second.remote_addr), Some(high));
+        assert!(
+            registry.pick(proto, low).is_none(),
+            "{kind}: 低位 {low} 不应被重注册的提示端口占用"
+        );
+        assert!(
+            registry.reserved_ports().contains(&high),
+            "{kind}: 高位 {high} 应仍在监听"
+        );
+        assert!(
+            !registry.reserved_ports().contains(&low),
+            "{kind}: 不应回落到已释放的低位 {low}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn close_proxy_reuses_auto_assigned_udp_port() {
+        auto_port_sticky_across_close_proxy(PortProtocol::Udp).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn close_proxy_reuses_auto_assigned_tcp_port() {
+        auto_port_sticky_across_close_proxy(PortProtocol::Tcp).await;
+    }
+
+    /// 自动分配提示只是“提示”：必须按当前的 allowPorts / 角色范围校验，
+    /// 不能拿旧范围分到的端口绕过收窄后的白名单；不限时与自动分配同口径
+    /// （从 1024 起）。
+    #[test]
+    fn auto_port_hint_must_stay_within_current_allowed_ports() {
+        let ranges = nfrp_common::config::parse_port_ranges("40000-40010").unwrap();
+        assert!(auto_port_allowed(40000, Some(&ranges)));
+        assert!(auto_port_allowed(40010, Some(&ranges)));
+        assert!(!auto_port_allowed(40011, Some(&ranges)));
+        assert!(!auto_port_allowed(39999, Some(&ranges)));
+        assert!(
+            !auto_port_allowed(40005, Some(&[])),
+            "空交集（一个端口都不许）时任何提示都不能放行"
+        );
+        assert!(auto_port_allowed(1024, None));
+        assert!(!auto_port_allowed(1023, None));
+        assert!(
+            auto_port_allowed(
+                80,
+                Some(&nfrp_common::config::parse_port_ranges("80").unwrap())
+            ),
+            "显式 allowPorts 含低位端口时应允许"
+        );
+    }
+
+    /// 提示端口在重注册窗口被别人占用时，必须像续传复用一样回退重新分配，
+    /// 不能让一次健康恢复注册因为“记住的端口不巧被占了”而失败。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn auto_port_hint_falls_back_when_occupied() {
+        let (low, high) = free_auto_port_pair(PortProtocol::Tcp);
+        let registry = Arc::new(Registry::unlimited());
+        let cfg = Arc::new(ServerConfig {
+            bind_addr: "127.0.0.1".into(),
+            allow_ports: nfrp_common::config::parse_port_ranges(&format!("{low}-{high}"))
+                .expect("解析 allowPorts"),
+            ..Default::default()
+        });
+        let client = test_client(&registry, "alice", Limit::unlimited());
+        let m = proxy("tcp", "alice.hinted", 0);
+        let first = register_proxy(&cfg, &registry, &client, &m)
+            .await
+            .expect("首次自动分配");
+        assert_eq!(remote_addr_port(&first.remote_addr), Some(low));
+
+        // CloseProxy 后，另一个代理（显式端口）占住了记忆中的 low。
+        assert!(close_proxy_by_name(&registry, &client, &m.proxy_name));
+        let other = register_proxy(&cfg, &registry, &client, &proxy("tcp", "alice.other", low))
+            .await
+            .expect("另一个代理应能显式占用 low");
+        assert_eq!(remote_addr_port(&other.remote_addr), Some(low));
+
+        let second = register_proxy(&cfg, &registry, &client, &m)
+            .await
+            .expect("提示端口被占时应回退重新分配，而不是注册失败");
+        assert_eq!(
+            remote_addr_port(&second.remote_addr),
+            Some(high),
+            "提示 low 被占后应回退到唯一空闲的 high，且不能抢占 other"
+        );
+        assert!(
+            registry.pick(PortProtocol::Tcp, low).is_some(),
+            "low 仍归 other"
+        );
     }
 }
