@@ -9,10 +9,17 @@
 //! 健康状态是**进程级**的（跨重连保留）；本模块只维护状态并发布变化快照，
 //! 真正的控制消息由 `session` 在控制连接上发送（见 [`Monitor::subscribe`]）。
 
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
 
-use nfrp_common::config::ClientConfig;
-use tokio::{io::AsyncWriteExt, sync::watch, time::Instant};
+use nfrp_common::config::{ClientConfig, ProxyConfig};
+use tokio::{io::AsyncWriteExt, sync::watch, task::AbortHandle, time::Instant};
 use tracing::{info, warn};
 
 /// 一次探测的结果记录。
@@ -35,14 +42,56 @@ impl State {
             consecutive_failures: 0,
         }
     }
+
+    /// 替换路径的初始状态：**未知 ⇒ 按健康处理**。
+    ///
+    /// 面板 `ServerCmd(add_proxy)` 的新配置在客户端回执成功之后，服务端
+    /// admin 路径已经直接 `register_proxy` 过它了。这里若沿用启动路径的
+    /// pending（false），会在没有任何探测结果之前就把服务端刚注册好的
+    /// 代理当成不健康：`ResumeCommit` 漏掉它、工作连接也被拒。因此替换后
+    /// 先按健康基线，等新配置的探测失败达到阈值再按正常翻转关掉。
+    fn unknown() -> Self {
+        Self {
+            healthy: true,
+            consecutive_failures: 0,
+        }
+    }
 }
 
 /// 健康快照：`配置里的原始代理名 -> 是否健康`。只含启用了健康检查的代理。
 pub type HealthSnapshot = HashMap<String, bool>;
 
+/// 一条代理当前的健康状态 + 所属探测任务的世代。
+///
+/// `generation` 是 [`Monitor::reset`] 之后判断探测结果是否过期的依据：
+/// 每次（重）挂探测任务都换一个新世代，[`Monitor::record_gated`] 只在世代
+/// 仍与当前条目一致时写入。旧任务即使 abort 前刚好把一次探测做完（或
+/// abort 没来得及打断），它的结果也只会被丢弃，不会污染新配置。
+#[derive(Debug, Clone, Copy)]
+struct Entry {
+    state: State,
+    generation: u64,
+}
+
+/// 一个探测任务的取消句柄（按世代记录）。
+#[derive(Debug)]
+struct ProbeHandle {
+    generation: u64,
+    abort: AbortHandle,
+}
+
 /// 全进程共享的健康状态表。
 pub struct Monitor {
-    states: std::sync::Mutex<HashMap<String, State>>,
+    /// `原始代理名 -> 当前状态与探测世代`。
+    states: std::sync::Mutex<HashMap<String, Entry>>,
+    /// `原始代理名 -> 当前探测任务`；reset/remove 时用它 abort 旧任务。
+    probes: std::sync::Mutex<HashMap<String, ProbeHandle>>,
+    /// 单调递增的探测世代；0 留给测试直接 `record` 出来的状态。
+    next_generation: AtomicU64,
+    /// 健康检查解析 `local_addr` 主机名时使用的 DNS（与 `Monitor::start` 同一份配置）。
+    dns_server: String,
+    /// 是否真的启动后台探测任务：`detached()`（仅测试）关闭，`start()` 打开。
+    spawn_probes: bool,
     /// 每次状态翻转后的完整健康快照。
     ///
     /// 用 `watch` 而不是事件队列：只保留最新一份、发送端永不阻塞，探测任务
@@ -52,10 +101,14 @@ pub struct Monitor {
 }
 
 impl Monitor {
-    fn new() -> Arc<Self> {
+    fn new(dns_server: String, spawn_probes: bool) -> Arc<Self> {
         let (health, _) = watch::channel(HealthSnapshot::new());
         Arc::new(Self {
             states: std::sync::Mutex::new(HashMap::new()),
+            probes: std::sync::Mutex::new(HashMap::new()),
+            next_generation: AtomicU64::new(0),
+            dns_server,
+            spawn_probes,
             health,
         })
     }
@@ -63,69 +116,124 @@ impl Monitor {
     /// 仅测试：不启动探测任务，由测试直接 [`Monitor::record`] 确定性驱动状态。
     #[cfg(test)]
     pub(crate) fn detached() -> Arc<Self> {
-        Self::new()
+        Self::new(String::new(), false)
     }
 
     /// 按配置启动探测任务；没有配健康检查的代理不会出现在表里。
     pub fn start(cfg: &ClientConfig) -> Arc<Self> {
-        let m = Self::new();
+        let m = Self::new(cfg.dns_server.clone(), true);
         for p in &cfg.proxies {
-            if p.health_check_type.is_empty() {
-                continue;
-            }
-            // 与上游 `client/proxy/proxy_wrapper.go` 一致：
-            // `HealthCheck.Type != "" && LocalPort > 0` 才创建健康检查。
-            // 插件代理（static_file / http_proxy 等）不监听本地端口，配置里
-            // 常见 `local_addr = "127.0.0.1:0"`；去探 0 端口必然失败，会把
-            // 本来正常的插件代理误判成不健康。端口为 0 / 缺失时直接跳过，
-            // 不登记状态（缺失即视为健康）。
-            if local_addr_port(&p.local_addr).unwrap_or(0) == 0 {
-                info!(
-                    proxy = %p.name,
-                    local_addr = %p.local_addr,
-                    "健康检查已跳过：本机端口为 0（插件代理不监听本地端口，与上游 LocalPort > 0 一致）"
-                );
+            if !probe_eligible(p) {
                 continue;
             }
             // 键用**配置里的原始 `name`**（不带 `{user}.` 前缀）。
             // 服务端回包里的名字前缀策略各实现不一致，统一在这里剥掉再查。
-            let wire = p.name.clone();
-            m.lock().insert(wire.clone(), State::new());
-
-            let mon = m.clone();
-            let p = p.clone();
-            // 官方把 `dnsServer` 设成全局 resolver；本机健康检查解析
-            // `local_addr` 里的主机名时也要跟随它（IP 字面量不受影响）。
-            let dns_server = cfg.dns_server.clone();
-            let interval = Duration::from_secs(p.health_check_interval_s.max(1));
-            let timeout = Duration::from_secs(p.health_check_timeout_s.max(1));
-            tokio::spawn(async move {
-                info!(proxy = %p.name, kind = %p.health_check_type, "健康检查已启动");
-                // 与上游 `health.Monitor.checkWorker` 一致：**先探测、后等待**。
-                // 初次探测立即执行，探测成功就接管；失败则等一个 interval。
-                loop {
-                    let ok = match p.health_check_type.as_str() {
-                        "http" => {
-                            probe_http(
-                                &p.local_addr,
-                                &p.health_check_url,
-                                &p.health_check_http_headers,
-                                timeout,
-                                &dns_server,
-                            )
-                            .await
-                        }
-                        _ => probe_tcp(&p.local_addr, timeout, &dns_server).await,
-                    };
-                    mon.record(&wire, &p.name, ok, p.health_check_max_failed.max(1));
-                    tokio::time::sleep(interval).await;
-                }
-            });
+            //
+            // 首次探测成功前按不健康（pending）处理，与上游 `pw.health = 1`
+            // 一致：会话据此在首次探测成功之前不注册该代理。
+            m.spawn_probe(p, State::new());
         }
         // 初始快照里必须包含刚登记的 pending（不健康）状态：会话据此在
         // 首次探测成功之前不注册该代理。
         m.publish_snapshot();
         Arc::clone(&m)
+    }
+
+    /// 按一条 `ProxyConfig` 挂一个探测任务，并把它的状态登记为 `initial`。
+    ///
+    /// 调用前须保证 [`probe_eligible`] 为 true。每次调用都会分配新世代：
+    /// 先替换状态条目（旧任务的迟到结果从此被世代门控丢弃），再 abort 旧任务。
+    fn spawn_probe(self: &Arc<Self>, p: &ProxyConfig, initial: State) {
+        let wire = p.name.clone();
+        let generation = self.next_generation.fetch_add(1, Ordering::Relaxed) + 1;
+        {
+            let mut g = self.lock();
+            // 同名并发 reset 时以更晚的世代为准；防止旧调用覆盖新条目。
+            if g.get(&wire).is_some_and(|e| e.generation > generation) {
+                return;
+            }
+            g.insert(
+                wire.clone(),
+                Entry {
+                    state: initial,
+                    generation,
+                },
+            );
+        }
+
+        let mon = self.clone();
+        let p = p.clone();
+        let task_wire = wire.clone();
+        // 官方把 `dnsServer` 设成全局 resolver；本机健康检查解析
+        // `local_addr` 里的主机名时也要跟随它（IP 字面量不受影响）。
+        let dns_server = self.dns_server.clone();
+        let interval = Duration::from_secs(p.health_check_interval_s.max(1));
+        let timeout = Duration::from_secs(p.health_check_timeout_s.max(1));
+        let handle = tokio::spawn(async move {
+            info!(proxy = %p.name, kind = %p.health_check_type, "健康检查已启动");
+            // 与上游 `health.Monitor.checkWorker` 一致：**先探测、后等待**。
+            // 初次探测立即执行，探测成功就接管；失败则等一个 interval。
+            loop {
+                let ok = match p.health_check_type.as_str() {
+                    "http" => {
+                        probe_http(
+                            &p.local_addr,
+                            &p.health_check_url,
+                            &p.health_check_http_headers,
+                            timeout,
+                            &dns_server,
+                        )
+                        .await
+                    }
+                    _ => probe_tcp(&p.local_addr, timeout, &dns_server).await,
+                };
+                mon.record_gated(
+                    &task_wire,
+                    &p.name,
+                    generation,
+                    ok,
+                    p.health_check_max_failed.max(1),
+                );
+                tokio::time::sleep(interval).await;
+            }
+        });
+
+        let fresh = ProbeHandle {
+            generation,
+            abort: handle.abort_handle(),
+        };
+        let mut probes = self.probes.lock().unwrap_or_else(|e| e.into_inner());
+        if probes
+            .get(&wire)
+            .is_some_and(|cur| cur.generation > generation)
+        {
+            // 更晚的 reset 已经接管；本次任务立即取消，不覆盖新句柄。
+            fresh.abort.abort();
+        } else if let Some(old) = probes.insert(wire, fresh) {
+            // 旧配置的探测任务必须真的停掉，而不只是靠世代丢弃：否则它会
+            // 永远按旧 local_addr 周期性发探测流量。
+            old.abort.abort();
+        }
+    }
+
+    /// 取消并忘掉某条代理的探测任务与状态（例如面板删掉了这条动态代理）。
+    ///
+    /// 新快照里该名字变为“缺失 ⇒ 健康”，与 `health_changes` 的口径一致。
+    pub(crate) fn remove(&self, proxy: &str) {
+        self.cancel_probe(proxy);
+        self.lock().remove(proxy);
+        self.publish_snapshot();
+    }
+
+    fn cancel_probe(&self, proxy: &str) {
+        let old = self
+            .probes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(proxy);
+        if let Some(old) = old {
+            old.abort.abort();
+        }
     }
 
     /// 订阅健康快照（值在每次翻转后整体替换）。
@@ -138,24 +246,91 @@ impl Monitor {
 
     /// 该代理现在能提供服务吗？没配健康检查的永远返回 true。
     pub fn is_healthy(&self, proxy: &str) -> bool {
-        self.lock().get(proxy).map(|s| s.healthy).unwrap_or(true)
+        self.lock()
+            .get(proxy)
+            .map(|e| e.state.healthy)
+            .unwrap_or(true)
     }
 
-    /// 忘掉某条代理的健康状态，回到“未登记 ⇒ 按健康处理”。
+    /// 用面板下发的新 [`ProxyConfig`] **替换**同名动态代理的健康状态与探测任务。
     ///
-    /// 动态代理经面板 `ServerCmd(add_proxy)` **替换**时，旧状态是旧配置的
-    /// 探测结果：继续拿它判断刚生效的新配置，会把已成功注册的新代理当成
-    /// 不健康 —— 续传对账 `ResumeCommit` 漏掉它，注册窗口结束时残留的
-    /// `skipped_unhealthy` 还会补发 `CloseProxy` 把新代理注销掉。
+    /// 旧的 Round 14 实现只删状态；但每个探测任务都捕获了旧的
+    /// `ProxyConfig`，会继续按旧 `local_addr` 探测，并在下一拍用
+    /// `record(false)` 把刚替换的新代理重新标成不健康（工作连接被拒、
+    /// `ResumeCommit` 漏报、旧目标恢复时还会误发 `NewProxy`）。这里做三件事：
     ///
-    /// 这里**不广播新快照**：调用方（session）此时正在处理注册窗口里的
-    /// `ServerCmd`，会自行清理 `skipped_unhealthy` 并把新代理记入
-    /// `registered`。若在这里广播“状态由 false 变缺失”，会话会把它当成
-    /// 一次恢复翻转而补发 `NewProxy`；而面板新增路径已经由服务端 admin
-    /// 直接 `register_proxy`，不需要客户端再注册一遍。下一次真实探测结果
-    /// 到达时会按新登记项重新发布快照。
-    pub(crate) fn reset(&self, proxy: &str) {
-        self.lock().remove(proxy);
+    /// 1. 取消旧探测任务（abort）并换用新世代：旧任务已在途的探测结果也会
+    ///    被 [`Monitor::record_gated`] 的世代检查丢弃；
+    /// 2. 清掉旧配置残留的状态；
+    /// 3. 新配置启用健康检查（且本机端口 > 0）时，**立即按新配置重启探测**；
+    ///    否则保持“未登记 ⇒ 按健康处理”。
+    ///
+    /// 新配置刚由服务端 admin 路径直接注册，因此新探测任务的初始状态是
+    /// “未知 ⇒ 按健康处理”（[`State::unknown`]）：首轮探测成功前不会立刻
+    /// 把刚加好的代理关掉；一旦新配置的探测失败达到阈值，就按正常翻转
+    /// 发布 `false` 快照，由会话发 `CloseProxy`。这与启动路径的 pending
+    /// （必须先探测成功才注册）不同，因为面板新增时服务端已经注册过了。
+    ///
+    /// 这里会**发布一份新快照**（旧状态条目被移除或替换）。调用方（session）
+    /// 正在处理 `ServerCmd`，必须把对应名字从 `last_health` 里清掉，把它
+    /// 按“未知 ⇒ 健康”的基线重新对齐；否则下一次无关代理翻转时，旧
+    /// `last_health` 里的 `false` 会被当成一次恢复翻转而误发 `NewProxy`。
+    ///
+    /// `detached()`（仅测试）不启动后台任务，只做取消/清状态，仍由测试的
+    /// `record` 确定性驱动。
+    pub(crate) fn reset(self: &Arc<Self>, replacement: &ProxyConfig) {
+        let wire = replacement.name.clone();
+        if probe_eligible(replacement) && self.spawn_probes {
+            self.spawn_probe(replacement, State::unknown());
+        } else {
+            self.cancel_probe(&wire);
+            self.lock().remove(&wire);
+        }
+        self.publish_snapshot();
+    }
+
+    /// 按世代门控记录一次探测结果：只有探测任务的世代仍是当前条目时才写入。
+    ///
+    /// 与 [`Monitor::record`] 不同：`record` 供测试直接驱动状态，不带世代；
+    /// 生产探测任务一律走这里，`reset` / `remove` 后旧任务的结果会被丢弃。
+    fn record_gated(&self, wire: &str, name: &str, generation: u64, ok: bool, max_failed: u32) {
+        let mut g = self.lock();
+        let Some(entry) = g.get_mut(wire) else {
+            // 已被 reset 到“无健康检查”或 remove 掉：旧任务的迟到结果不能
+            // 重新插入状态（否则会把新代理重新判成不健康 / 复活已删代理）。
+            return;
+        };
+        if entry.generation != generation {
+            // 旧世代的探测结果：新配置已接管，丢弃。
+            return;
+        }
+        let was = entry.state.healthy;
+        if ok {
+            entry.state.consecutive_failures = 0;
+            entry.state.healthy = true;
+        } else {
+            entry.state.consecutive_failures = entry.state.consecutive_failures.saturating_add(1);
+            if entry.state.consecutive_failures >= max_failed {
+                entry.state.healthy = false;
+            }
+        }
+        let now = entry.state.healthy;
+        if was && !now {
+            warn!(
+                proxy = %name,
+                failed = entry.state.consecutive_failures,
+                "健康检查连续失败，已停止为该代理提供服务"
+            );
+        } else if !was && now {
+            info!(proxy = %name, "健康检查恢复，重新提供服务");
+        }
+        if was != now {
+            let snap: HealthSnapshot = g
+                .iter()
+                .map(|(k, v)| (k.clone(), v.state.healthy))
+                .collect();
+            self.health.send_replace(snap);
+        }
     }
 
     /// 记录一次探测结果；**只在状态翻转时打日志**，否则日志会被探测刷屏。
@@ -166,30 +341,57 @@ impl Monitor {
     pub(crate) fn record(&self, wire: &str, name: &str, ok: bool, max_failed: u32) {
         let mut g = self.lock();
         let is_new = !g.contains_key(wire);
-        let st = g.entry(wire.to_string()).or_default();
-        let was = st.healthy;
+        let entry = g.entry(wire.to_string()).or_insert(Entry {
+            state: State::default(),
+            generation: 0,
+        });
+        let was = entry.state.healthy;
         if ok {
-            st.consecutive_failures = 0;
-            st.healthy = true;
+            entry.state.consecutive_failures = 0;
+            entry.state.healthy = true;
         } else {
-            st.consecutive_failures = st.consecutive_failures.saturating_add(1);
-            if st.consecutive_failures >= max_failed {
-                st.healthy = false;
+            entry.state.consecutive_failures = entry.state.consecutive_failures.saturating_add(1);
+            if entry.state.consecutive_failures >= max_failed {
+                entry.state.healthy = false;
             }
         }
-        if was && !st.healthy {
+        let now = entry.state.healthy;
+        if was && !now {
             warn!(
                 proxy = %name,
-                failed = st.consecutive_failures,
+                failed = entry.state.consecutive_failures,
                 "健康检查连续失败，已停止为该代理提供服务"
             );
-        } else if !was && st.healthy {
+        } else if !was && now {
             info!(proxy = %name, "健康检查恢复，重新提供服务");
         }
-        if is_new || was != st.healthy {
-            let snap: HealthSnapshot = g.iter().map(|(k, v)| (k.clone(), v.healthy)).collect();
+        if is_new || was != now {
+            let snap: HealthSnapshot = g
+                .iter()
+                .map(|(k, v)| (k.clone(), v.state.healthy))
+                .collect();
             self.health.send_replace(snap);
         }
+    }
+
+    /// 仅测试：当前条目所属的探测世代（用来构造“旧任务迟到结果”的回归用例）。
+    #[cfg(test)]
+    pub(crate) fn generation_of(&self, proxy: &str) -> Option<u64> {
+        self.lock().get(proxy).map(|e| e.generation)
+    }
+
+    /// 仅测试：注入一条属于指定旧世代的探测结果，等价于旧 probe 任务在
+    /// `reset` 之后才落地的那一拍。
+    #[cfg(test)]
+    pub(crate) fn record_stale(
+        &self,
+        wire: &str,
+        name: &str,
+        generation: u64,
+        ok: bool,
+        max_failed: u32,
+    ) {
+        self.record_gated(wire, name, generation, ok, max_failed);
     }
 
     /// 把当前状态表整体发布成快照（构造 / 启动时用）。
@@ -197,7 +399,7 @@ impl Monitor {
         let snap: HealthSnapshot = self
             .lock()
             .iter()
-            .map(|(k, v)| (k.clone(), v.healthy))
+            .map(|(k, v)| (k.clone(), v.state.healthy))
             .collect();
         self.health.send_replace(snap);
     }
@@ -211,9 +413,31 @@ impl Monitor {
     /// 于是故障被彻底掩盖：隧道明明已经不通，界面和日志都说没事。
     ///
     /// 与 `store.rs` / `registry.rs` 的处理方式保持一致。
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, State>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, Entry>> {
         self.states.lock().unwrap_or_else(|e| e.into_inner())
     }
+}
+
+/// 该配置是否应当运行健康检查。
+///
+/// 与上游 `client/proxy/proxy_wrapper.go` 一致：
+/// `HealthCheck.Type != "" && LocalPort > 0` 才创建健康检查。
+/// 插件代理（static_file / http_proxy 等）不监听本地端口，配置里常见
+/// `local_addr = "127.0.0.1:0"`；去探 0 端口必然失败，会把本来正常的插件
+/// 代理误判成不健康。端口为 0 / 缺失时直接跳过，不登记状态（缺失即视为健康）。
+fn probe_eligible(p: &ProxyConfig) -> bool {
+    if p.health_check_type.is_empty() {
+        return false;
+    }
+    if local_addr_port(&p.local_addr).unwrap_or(0) == 0 {
+        info!(
+            proxy = %p.name,
+            local_addr = %p.local_addr,
+            "健康检查已跳过：本机端口为 0（插件代理不监听本地端口，与上游 LocalPort > 0 一致）"
+        );
+        return false;
+    }
+    true
 }
 
 /// 从 `local_addr`（`host:port` / `[v6]:port`）里取出端口。
@@ -542,8 +766,8 @@ mod tests {
         assert!(req.contains("Host: healthcheck\r\n"), "{req:?}");
     }
 
-    fn mon() -> Monitor {
-        Arc::try_unwrap(Monitor::new()).unwrap_or_else(|_| unreachable!())
+    fn mon() -> Arc<Monitor> {
+        Monitor::detached()
     }
 
     /// Round 9：插件代理的 `local_addr` 端口为 0 时不能去探 0 端口。
@@ -697,14 +921,256 @@ mod tests {
         m.record("target", "target", true, 1);
         m.record("target", "target", false, 1);
         assert!(!m.is_healthy("target"), "前提：旧配置的探测状态是不健康");
-        m.reset("target");
+        // 新配置不再启用健康检查：reset 后“未登记 ⇒ 按健康处理”。
+        let replacement = ProxyConfig {
+            name: "target".into(),
+            proxy_type: "tcp".into(),
+            local_addr: "127.0.0.1:8080".into(),
+            ..Default::default()
+        };
+        m.reset(&replacement);
         assert!(
             m.is_healthy("target"),
             "替换后的新配置不再沿用旧探测的失败状态（未登记按健康处理）"
         );
+        let rx = m.subscribe();
+        assert_eq!(
+            rx.borrow().get("target"),
+            None,
+            "reset 后旧配置的状态必须从快照里消失，否则会与‘缺失=健康’的基线对不上"
+        );
         // 新配置后续的真实探测结果仍可重新登记状态。
         m.record("target", "target", false, 1);
         assert!(!m.is_healthy("target"));
+    }
+
+    /// 回环上的假本地服务：只 accept 并计数，用来观察健康探测在探哪个地址。
+    /// `stop()` abort 掉 accept 任务，listener 随之释放，后续探测即失败。
+    struct LiveTarget {
+        addr: String,
+        hits: Arc<std::sync::atomic::AtomicUsize>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl LiveTarget {
+        async fn start() -> Self {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = l.local_addr().unwrap().to_string();
+            let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let hits2 = hits.clone();
+            let task = tokio::spawn(async move {
+                while let Ok((stream, _)) = l.accept().await {
+                    hits2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    drop(stream);
+                }
+            });
+            Self { addr, hits, task }
+        }
+
+        fn hits(&self) -> usize {
+            self.hits.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        async fn stop(self) {
+            self.task.abort();
+            let _ = self.task.await;
+        }
+    }
+
+    fn probe_cfg(name: &str, local_addr: &str, interval_s: u64) -> ProxyConfig {
+        ProxyConfig {
+            name: name.into(),
+            proxy_type: "tcp".into(),
+            local_addr: local_addr.into(),
+            health_check_type: "tcp".into(),
+            health_check_interval_s: interval_s,
+            health_check_timeout_s: 1,
+            health_check_max_failed: 1,
+            ..Default::default()
+        }
+    }
+
+    /// Round 15：面板用新配置替换同名动态代理后：
+    /// 1. 旧配置的探测任务必须被取消，不能继续探旧 `local_addr`；
+    /// 2. 新配置启用健康检查时必须按新配置立即重启探测；
+    /// 3. 新地址挂掉后要由新探测把代理判成不健康（证明状态确实由新配置驱动）。
+    ///
+    /// 修复前 `reset` 只删状态：旧任务下一拍按旧地址 `record(false)` 会把
+    /// 刚替换的新代理重新标成不健康，工作连接被拒、`ResumeCommit` 漏报。
+    #[tokio::test]
+    async fn reset_aborts_old_probe_and_reprobes_replacement_config() {
+        let old = LiveTarget::start().await;
+        let new = LiveTarget::start().await;
+
+        let mut cfg = ClientConfig::default();
+        cfg.proxies.push(probe_cfg("target", &old.addr, 1));
+        let m = Monitor::start(&cfg);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !m.is_healthy("target") {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("旧配置首次探测应立即成功");
+        assert!(old.hits() >= 1, "前提：旧配置的探测任务确实在探旧地址");
+
+        // 与原动态代理同名的新配置：仍启用健康检查，但 local_addr 换新。
+        let replacement = probe_cfg("target", &new.addr, 1);
+        m.reset(&replacement);
+        assert!(
+            m.is_healthy("target"),
+            "reset 后基线为未知 ⇒ 健康（服务端 admin 已直接注册新代理）"
+        );
+
+        // reset 后必须按新配置起探：新地址应在下一个探测拍前就被访问。
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while new.hits() == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("reset 后必须按新的 ProxyConfig 启动探测任务");
+        assert!(
+            m.is_healthy("target"),
+            "新地址存活时，新探测的成功结果不应把代理标成不健康"
+        );
+
+        // 旧 probe 必须已取消：先留一点时间让在途探测落地，再等过一个旧
+        // interval，旧地址不应再收到连接。旧任务若存活，会在这段时间里按
+        // 旧配置再探一次（旧地址是活的），并在旧目标已死时把新代理毒化。
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let old_hits_after_reset = old.hits();
+        tokio::time::sleep(Duration::from_millis(1300)).await;
+        assert_eq!(
+            old.hits(),
+            old_hits_after_reset,
+            "reset 后旧 probe 不应继续探测旧 local_addr"
+        );
+        assert!(m.is_healthy("target"), "旧 probe 的结果不应再影响新配置");
+
+        // 让新地址挂掉：新 probe 的失败必须能把新代理翻成不健康。
+        new.stop().await;
+        tokio::time::timeout(Duration::from_secs(4), async {
+            while m.is_healthy("target") {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("新配置连续探测失败后必须把代理判为不健康（证明新 probe 在驱动状态）");
+
+        old.stop().await;
+    }
+
+    /// Round 15：面板**新增**一条启用健康检查的代理（不是替换旧条目）时，
+    /// `reset` 也必须按新配置启动探测；此前新加的健康检查代理根本没有 probe。
+    #[tokio::test]
+    async fn reset_for_new_panel_proxy_starts_probe_from_its_config() {
+        let new = LiveTarget::start().await;
+        let m = Monitor::start(&ClientConfig::default());
+        assert!(m.is_healthy("added"), "未登记按健康处理");
+
+        m.reset(&probe_cfg("added", &new.addr, 10));
+        assert!(
+            m.is_healthy("added"),
+            "面板新增的健康检查代理初始基线为未知 ⇒ 健康"
+        );
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while new.hits() == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("reset 必须为面板新增的健康检查代理启动探测任务");
+
+        new.stop().await;
+    }
+
+    /// Round 15：面板删除动态代理后，`Monitor::remove` 必须取消它的探测
+    /// 任务并从状态表 / 快照移除，不能继续在后台探测已删代理。
+    #[tokio::test]
+    async fn remove_aborts_probe_and_forgets_state() {
+        let target = LiveTarget::start().await;
+        let mut cfg = ClientConfig::default();
+        cfg.proxies.push(probe_cfg("gone", &target.addr, 1));
+        let m = Monitor::start(&cfg);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !m.is_healthy("gone") {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("首次探测应立即成功");
+        assert!(target.hits() >= 1, "前提：探测任务在探该地址");
+
+        m.remove("gone");
+        assert!(m.is_healthy("gone"), "移除后缺失按健康处理");
+        let rx = m.subscribe();
+        assert_eq!(
+            rx.borrow().get("gone"),
+            None,
+            "移除后快照里不应再有该代理的状态"
+        );
+
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let hits_after_remove = target.hits();
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        assert_eq!(
+            target.hits(),
+            hits_after_remove,
+            "remove 后已删代理的探测任务必须被取消"
+        );
+
+        target.stop().await;
+    }
+
+    /// Round 15：`reset` 之前已经发出的旧世代探测、在 `reset` 之后才落地时，
+    /// 必须被世代门控丢弃；不能把刚替换的新配置重新标成不健康。
+    ///
+    /// 这里新配置仍启用健康检查（指向一个活的地址），所以 reset 后当前条目
+    /// 属于更高的新世代；注入旧世代的 `false` 不能覆盖它。
+    #[tokio::test]
+    async fn stale_old_generation_tick_after_reset_is_ignored() {
+        let mut cfg = ClientConfig::default();
+        // 旧配置指向死端口；仅用来拿到旧世代（interval 10s 保证测试期间
+        // 不会再有新的旧任务拍子干扰）。
+        cfg.proxies.push(ProxyConfig {
+            name: "target".into(),
+            proxy_type: "tcp".into(),
+            local_addr: "127.0.0.1:1".into(),
+            health_check_type: "tcp".into(),
+            health_check_interval_s: 10,
+            health_check_timeout_s: 1,
+            health_check_max_failed: 1,
+            ..Default::default()
+        });
+        let m = Monitor::start(&cfg);
+        let old_gen = m.generation_of("target").expect("旧配置应有探测世代");
+
+        // 新配置仍启用健康检查，但改探一个活的 local_addr。
+        let new = LiveTarget::start().await;
+        let replacement = probe_cfg("target", &new.addr, 10);
+        m.reset(&replacement);
+        let rx = m.subscribe();
+        assert!(m.is_healthy("target"));
+        assert_eq!(
+            rx.borrow().get("target"),
+            Some(&true),
+            "新配置的基线是未知 ⇒ 健康，快照里不该是旧状态或缺失"
+        );
+
+        // 模拟旧 probe 在 reset 前已发起、reset 后才拿到 false 的那一拍。
+        m.record_stale("target", "target", old_gen, false, 1);
+        assert!(
+            m.is_healthy("target"),
+            "旧世代的失败结果必须被丢弃，不能把替换后的新代理重新标成不健康"
+        );
+        assert_eq!(
+            rx.borrow().get("target"),
+            Some(&true),
+            "旧世代的迟到结果不应把快照改成 false"
+        );
+
+        new.stop().await;
     }
 
     #[test]

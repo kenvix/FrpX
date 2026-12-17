@@ -846,22 +846,29 @@ pub(crate) async fn run_session(deps: SessionDeps) -> Result<()> {
                     match outcome {
                         ServerCmdOutcome::Added(name) => {
                             // 新配置已成功落进本地表（可能替换了同名旧动态代理）。
-                            // 旧配置残留的健康状态不能用来判断这条新代理：
+                            // 旧配置残留的健康状态与探测任务都不能再用于新代理：
                             //  * 旧状态若仍是 false，`resume_commit_names` 会把
                             //    这次服务端已经直接注册的新代理漏掉，随后被
                             //    ResumeCommit 对账回收；
+                            //  * 旧探测任务仍按旧 `local_addr` 探测，下一拍
+                            //    `record(false)` 会把新代理重新标成不健康；
                             //  * `skipped_unhealthy` 里同名的旧条目也会让结尾
                             //    的补发 CloseProxy 把刚加好的新代理注销掉。
-                            // 因此清掉旧健康状态、清出 skipped_unhealthy，并按
-                            // “已注册”记账（未知健康状态与没有探测的动态代理
-                            // 同口径：按健康处理）。
-                            health.reset(name);
-                            // 旧探测任务下一拍若仍按旧配置报 false，不能把它
-                            // 当成一次 true→false 翻转而把刚加好的新代理关掉：
-                            // 记成“上次看到的是不健康”，这次 false 就不会翻转；
-                            // 真恢复成 true 时仍会触发补发 NewProxy（服务端按
-                            // 同名同配置幂等复用）。
-                            last_health.insert(name.clone(), false);
+                            //
+                            // `reset` 会 abort 旧任务、清旧状态，并在新配置
+                            // 启用健康检查时按新配置重启探测（初始“未知 ⇒
+                            // 健康”）。它同时发布新快照，因此这里把名字从
+                            // `last_health` 里清掉（缺失=健康基线），与
+                            // `health_changes` 的口径对齐。**不能**再凭空写
+                            // `last_health[name]=false`：没有健康检查的代理
+                            // 从不出现在快照里，写 false 会让下一次任意代理
+                            // 翻转都把它当成 false→true 的恢复翻转，补发一条
+                            // 多余的 NewProxy。
+                            match proxies.get(name) {
+                                Some(p) => health.reset(&p),
+                                None => health.remove(name),
+                            }
+                            last_health.remove(name);
                             skipped_unhealthy.retain(|n| n != name);
                             registered.insert(name.clone());
                         }
@@ -872,6 +879,13 @@ pub(crate) async fn run_session(deps: SessionDeps) -> Result<()> {
                             // 动态 `alice.web` 时，删动态 `alice.web` 只删动态
                             // 那条，配置 `web` 仍然健康且已注册，必须留在
                             // ResumeCommit 名单里。
+                            //
+                            // 同时停掉它的探测任务/状态：已删动态代理的
+                            // probe 不能继续在后台跑，否则同名再次添加时旧
+                            // 任务会和新探测抢状态。
+                            health.remove(name);
+                            last_health.remove(name);
+                            skipped_unhealthy.retain(|n| n != name);
                             registered.remove(name);
                         }
                     }
@@ -1030,14 +1044,22 @@ pub(crate) async fn run_session(deps: SessionDeps) -> Result<()> {
                             continue;
                         }
                         let resp = apply_server_cmd(&proxies, &cfg.user, &store, &cmd, &mut conn).await;
-                        // 注册窗口结束后新增 / 替换动态代理时，同样清掉旧配置
-                        // 残留的健康状态，避免旧的 false 继续影响面板展示与
-                        // 后续健康翻转判断。
-                        if let Ok(ServerCmdOutcome::Added(name)) = &resp {
-                            health.reset(name);
-                            // 同上：避免旧配置探测任务的下一次 false 被当成
-                            // 翻转而 CloseProxy 刚替换成功的新代理。
-                            last_health.insert(name.clone(), false);
+                        // 注册窗口结束后新增 / 替换动态代理时，同样重置旧配置
+                        // 残留的健康状态与探测任务（详见注册窗口内 Added 的
+                        // 注释）；删除时也要停掉已删代理的探测任务。
+                        match &resp {
+                            Ok(ServerCmdOutcome::Added(name)) => {
+                                match proxies.get(name) {
+                                    Some(p) => health.reset(&p),
+                                    None => health.remove(name),
+                                }
+                                last_health.remove(name);
+                            }
+                            Ok(ServerCmdOutcome::Removed(name)) => {
+                                health.remove(name);
+                                last_health.remove(name);
+                            }
+                            Err(_) => {}
                         }
                         if let Err(e) = &resp {
                             warn!(op = %cmd.op, "回执发送失败：{e:#}");
@@ -2431,5 +2453,386 @@ mod tests {
         session.abort();
         let _ = session.await;
         let _ = tokio::time::timeout(Duration::from_secs(3), server).await;
+    }
+
+    /// Round 15：面板新增一条**没有健康检查**的代理后，另一条带健康检查的
+    /// 配置代理发生翻转时，只应对后者发 CloseProxy / NewProxy，绝不能给
+    /// 面板新增的代理补发 NewProxy。
+    ///
+    /// 修复前 `ServerCmdOutcome::Added` 里会写 `last_health[panel-added]=false`；
+    /// 没有 monitor 状态的代理从不出现在快照里，而 `health_changes` 把缺失
+    /// 当健康。于是下一次任意代理翻转都被它误判为 false→true 的恢复，补发
+    /// 一条多余的 NewProxy（服务端会先 close 再 rebind，并非幂等）。
+    #[tokio::test]
+    #[allow(clippy::field_reassign_with_default)]
+    async fn panel_added_proxy_gets_no_spurious_new_proxy_on_unrelated_health_flip() {
+        use nfrp_common::frp::conn::ConnEvent;
+        use nfrp_common::frp::msg::{ServerCmd, CMD_ADD_PROXY};
+        use nfrp_common::nlink::frame::FrameKind;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let health = health::Monitor::detached();
+        health.record("initial", "initial", true, 1);
+        let health_srv = health.clone();
+        let (tx, mut seen) = tokio::sync::mpsc::unbounded_channel::<FrpMessage>();
+        let server = tokio::spawn(async move {
+            let mut conn = accept_control_with_nlink(
+                &listener,
+                "run-r15-panel-flip",
+                true,
+                &["alice.initial"],
+            )
+            .await;
+            let mut cmd_sent = false;
+            let mut closed_once = false;
+            while let Ok(ev) = conn.recv_event().await {
+                match ev {
+                    ConnEvent::Msg(m) => {
+                        let m = *m;
+                        match &m {
+                            FrpMessage::NewProxy(np) => {
+                                // 对任何 NewProxy 都回成功：面板新增由服务端 admin
+                                // 路径直接注册，若客户端误发 NewProxy 服务端仍会收下。
+                                conn.send_msg(&FrpMessage::NewProxyResp(NewProxyResp {
+                                    proxy_name: np.proxy_name.clone(),
+                                    remote_addr: "127.0.0.1:6200".into(),
+                                    error: String::new(),
+                                }))
+                                .await
+                                .expect("回 NewProxyResp");
+                                let _ = tx.send(m);
+                            }
+                            FrpMessage::ServerCmdResp(resp) => {
+                                assert_eq!(resp.id, "cmd-r15-panel-add");
+                                assert!(resp.error.is_empty(), "面板新增应成功：{}", resp.error);
+                                let _ = tx.send(m);
+                                // 新增已生效：让另一条带健康检查的配置代理发生
+                                // 一次翻转。此时 panel-added 没有 monitor 状态。
+                                health_srv.record("initial", "initial", false, 1);
+                            }
+                            FrpMessage::CloseProxy(cp) => {
+                                assert!(!closed_once, "initial 只应被 CloseProxy 一次");
+                                closed_once = true;
+                                assert_eq!(cp.proxy_name, "alice.initial");
+                                let _ = tx.send(m);
+                                // 恢复 initial，观察下一次翻转会不会给
+                                // panel-added 误发 NewProxy。
+                                health_srv.record("initial", "initial", true, 1);
+                            }
+                            _ => {
+                                let _ = tx.send(m);
+                            }
+                        }
+                    }
+                    ConnEvent::NLink(f) => {
+                        if f.kind == FrameKind::ResumeCommit && !cmd_sent {
+                            cmd_sent = true;
+                            let added = ProxyConfig {
+                                name: "panel-added".into(),
+                                proxy_type: "tcp".into(),
+                                local_addr: "127.0.0.1:18081".into(),
+                                remote_port: 7000,
+                                ..Default::default()
+                            };
+                            conn.send_msg(&FrpMessage::ServerCmd(ServerCmd {
+                                id: "cmd-r15-panel-add".into(),
+                                op: CMD_ADD_PROXY.into(),
+                                proxy_name: "panel-added".into(),
+                                proxy: Some(serde_json::to_value(&added).unwrap()),
+                                reason: "dashboard".into(),
+                            }))
+                            .await
+                            .expect("发送面板新增");
+                        }
+                    }
+                    ConnEvent::Closed => break,
+                }
+            }
+        });
+
+        let mut cfg = ClientConfig::default();
+        cfg.server_addr = "127.0.0.1".into();
+        cfg.server_port = port;
+        cfg.tls_enable = false;
+        cfg.tcp_mux = false;
+        cfg.pool_count = 0;
+        cfg.heartbeat_interval = 3600;
+        cfg.heartbeat_timeout = 7200;
+        cfg.user = "alice".into();
+        cfg.nlink.enable = true;
+        cfg.nlink.resume = true;
+        cfg.proxies.push(ProxyConfig {
+            name: "initial".into(),
+            proxy_type: "tcp".into(),
+            local_addr: "127.0.0.1:1".into(),
+            remote_port: 6200,
+            health_check_type: "tcp".into(),
+            health_check_interval_s: 1,
+            health_check_timeout_s: 1,
+            health_check_max_failed: 1,
+            ..Default::default()
+        });
+        let cfg = Arc::new(cfg);
+        let store = Arc::new(store::Store::from_config(&cfg).expect("默认配置不落盘"));
+        let proxies = registry::ProxyTable::from_iter(cfg.proxies.iter().cloned());
+        let proxies_for_assert = proxies.clone();
+        let (session_tx, _session_rx) =
+            tokio::sync::watch::channel::<Option<Arc<ClientSession>>>(None);
+        let session = tokio::spawn(run_session(SessionDeps {
+            cfg: cfg.clone(),
+            session_tx,
+            health: health.clone(),
+            logged_in_once: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            token_source: None,
+            store,
+            proxies,
+            hub: None,
+            previous_run_id: Arc::new(std::sync::Mutex::new(None)),
+        }));
+
+        // 等到面板新增成功的回执（服务端任务随后立即触发 initial 的翻转）。
+        loop {
+            match next_msg(&mut seen).await {
+                FrpMessage::ServerCmdResp(resp) => {
+                    assert_eq!(resp.id, "cmd-r15-panel-add");
+                    assert!(resp.error.is_empty(), "面板新增应成功：{}", resp.error);
+                    break;
+                }
+                FrpMessage::NewProxy(_) | FrpMessage::CloseProxy(_) => {}
+                other => panic!("面板新增前收到意外消息：{}", other.name()),
+            }
+        }
+
+        // 第一次翻转：只关带健康检查的 initial。
+        match next_msg(&mut seen).await {
+            FrpMessage::CloseProxy(cp) => assert_eq!(cp.proxy_name, "alice.initial"),
+            other => panic!(
+                "initial 变不健康应只收到 CloseProxy，实际收到 {}",
+                other.name()
+            ),
+        }
+        // 恢复翻转：只重注册 initial；无健康检查的 panel-added 不能被补发 NewProxy。
+        match next_msg(&mut seen).await {
+            FrpMessage::NewProxy(np) => assert_eq!(
+                np.proxy_name, "alice.initial",
+                "恢复时只应重新注册带健康检查的 initial"
+            ),
+            other => panic!("initial 恢复应只收到 NewProxy，实际收到 {}", other.name()),
+        }
+
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let mut extra = Vec::new();
+        while let Ok(m) = seen.try_recv() {
+            extra.push(m.name().to_string());
+        }
+        assert!(
+            extra.is_empty(),
+            "面板新增且无健康检查的代理不应因别的代理翻转被补发 NewProxy：{extra:?}"
+        );
+        assert!(
+            proxies_for_assert.get("panel-added").is_some(),
+            "面板新增的代理应仍在本地表"
+        );
+        let snap = health.subscribe();
+        assert_eq!(
+            snap.borrow().get("panel-added"),
+            None,
+            "无健康检查的代理不应出现在健康快照里"
+        );
+
+        session.abort();
+        let _ = session.await;
+        let joined = tokio::time::timeout(Duration::from_secs(3), server)
+            .await
+            .expect("假服务端未在超时内退出");
+        joined.expect("假服务端任务 panic");
+    }
+
+    /// Round 15：续传注册窗口内，面板用新配置替换一条旧的不健康动态代理后，
+    /// 旧探测任务下一拍才落地的 `false`（这里用旧世代 `record_stale` 模拟）
+    /// 不能再把新配置毒化：`health.is_healthy(target)` 必须保持 true，新代理
+    /// 必须留在 `ResumeCommit` 里。
+    ///
+    /// 修复前旧任务仍按旧 `local_addr` 探测：`reset` 删掉状态后，它的
+    /// `record(false)` 会重新插入 `target=false`（`is_new`），`ResumeCommit`
+    /// 随即漏报 `alice.target`，服务端对账会把刚替换的新代理关掉；工作连接
+    /// 也会被 `work_conn` 以“不健康”为由拒绝。
+    #[tokio::test]
+    #[allow(clippy::field_reassign_with_default)]
+    async fn stale_probe_tick_after_panel_replace_keeps_proxy_in_resume_commit() {
+        use nfrp_common::frp::conn::ConnEvent;
+        use nfrp_common::frp::msg::{ServerCmd, CMD_ADD_PROXY};
+        use nfrp_common::nlink::frame::{FrameKind, TAG_DETAIL};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let health = health::Monitor::detached();
+        health.record("target", "target", true, 1);
+        health.record("target", "target", false, 1);
+        let old_gen = health.generation_of("target").expect("旧状态应有探测世代");
+        let health_srv = health.clone();
+        let (commit_tx, mut commit_rx) = tokio::sync::oneshot::channel::<Vec<String>>();
+        let server = tokio::spawn(async move {
+            let mut conn = accept_control_with_nlink(
+                &listener,
+                "run-r15-replace-stale-tick",
+                true,
+                &["alice.initial", "alice.target"],
+            )
+            .await;
+            let mut commit_tx = Some(commit_tx);
+            while let Ok(ev) = conn.recv_event().await {
+                match ev {
+                    ConnEvent::Msg(m) => {
+                        let m = *m;
+                        match &m {
+                            FrpMessage::NewProxy(np) => {
+                                assert_eq!(np.proxy_name, "alice.initial");
+                                let replacement = ProxyConfig {
+                                    name: "target".into(),
+                                    proxy_type: "tcp".into(),
+                                    local_addr: "127.0.0.1:18082".into(),
+                                    remote_port: 7001,
+                                    ..Default::default()
+                                };
+                                conn.send_msg(&FrpMessage::ServerCmd(ServerCmd {
+                                    id: "cmd-r15-replace".into(),
+                                    op: CMD_ADD_PROXY.into(),
+                                    proxy_name: "target".into(),
+                                    proxy: Some(serde_json::to_value(&replacement).unwrap()),
+                                    reason: "dashboard".into(),
+                                }))
+                                .await
+                                .expect("发送面板替换");
+                            }
+                            FrpMessage::ServerCmdResp(resp) => {
+                                assert_eq!(resp.id, "cmd-r15-replace");
+                                assert!(resp.error.is_empty(), "面板替换应成功：{}", resp.error);
+                                // 等客户端把 `ServerCmdResp` 处理完（含
+                                // `health.reset`：旧状态 false 被清掉 ⇒
+                                // is_healthy=true），再模拟旧 probe 在 reset 之后
+                                // 才落地的那一拍：旧世代、仍按旧地址探测失败。
+                                tokio::time::timeout(Duration::from_secs(3), async {
+                                    while !health_srv.is_healthy("target") {
+                                        tokio::time::sleep(Duration::from_millis(5)).await;
+                                    }
+                                })
+                                .await
+                                .expect("客户端应已处理 ServerCmd 并重置旧健康状态");
+                                health_srv.record_stale("target", "target", old_gen, false, 1);
+                                conn.send_msg(&FrpMessage::NewProxyResp(NewProxyResp {
+                                    proxy_name: "alice.initial".into(),
+                                    remote_addr: "127.0.0.1:6200".into(),
+                                    error: String::new(),
+                                }))
+                                .await
+                                .expect("回初始 NewProxyResp");
+                            }
+                            FrpMessage::CloseProxy(cp) => {
+                                panic!(
+                                    "替换后旧 probe 的迟到失败不应触发 CloseProxy：{}",
+                                    cp.proxy_name
+                                );
+                            }
+                            other => panic!("注册窗口内不应收到 {}", other.name()),
+                        }
+                    }
+                    ConnEvent::NLink(f) => {
+                        if f.kind == FrameKind::ResumeCommit {
+                            let names = f
+                                .tlvs
+                                .get_str(TAG_DETAIL)
+                                .unwrap_or_default()
+                                .lines()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string)
+                                .collect::<Vec<_>>();
+                            if let Some(tx) = commit_tx.take() {
+                                let _ = tx.send(names);
+                            }
+                        }
+                    }
+                    ConnEvent::Closed => break,
+                }
+            }
+        });
+
+        let mut cfg = ClientConfig::default();
+        cfg.server_addr = "127.0.0.1".into();
+        cfg.server_port = port;
+        cfg.tls_enable = false;
+        cfg.tcp_mux = false;
+        cfg.pool_count = 0;
+        cfg.heartbeat_interval = 3600;
+        cfg.heartbeat_timeout = 7200;
+        cfg.user = "alice".into();
+        cfg.nlink.enable = true;
+        cfg.nlink.resume = true;
+        cfg.proxies.push(ProxyConfig {
+            name: "initial".into(),
+            proxy_type: "tcp".into(),
+            local_addr: "127.0.0.1:1".into(),
+            remote_port: 6200,
+            ..Default::default()
+        });
+        let cfg = Arc::new(cfg);
+        let store = Arc::new(store::Store::from_config(&cfg).expect("默认配置不落盘"));
+        let proxies = registry::ProxyTable::from_iter(cfg.proxies.iter().cloned());
+        proxies.load_dynamic([ProxyConfig {
+            name: "target".into(),
+            proxy_type: "tcp".into(),
+            local_addr: "127.0.0.1:1".into(),
+            remote_port: 7000,
+            health_check_type: "tcp".into(),
+            health_check_interval_s: 1,
+            health_check_timeout_s: 1,
+            health_check_max_failed: 1,
+            ..Default::default()
+        }]);
+        let proxies_for_assert = proxies.clone();
+        let (session_tx, _session_rx) =
+            tokio::sync::watch::channel::<Option<Arc<ClientSession>>>(None);
+        let session = tokio::spawn(run_session(SessionDeps {
+            cfg: cfg.clone(),
+            session_tx,
+            health: health.clone(),
+            logged_in_once: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            token_source: None,
+            store,
+            proxies,
+            hub: None,
+            previous_run_id: Arc::new(std::sync::Mutex::new(None)),
+        }));
+
+        let names = tokio::time::timeout(Duration::from_secs(10), &mut commit_rx)
+            .await
+            .expect("等 ResumeCommit 超时")
+            .expect("假服务端通道关闭");
+        assert_eq!(
+            names,
+            vec!["alice.initial".to_string(), "alice.target".to_string()],
+            "替换后的 target 必须进入 ResumeCommit；旧 probe 迟到的 false 不能把新代理毒化"
+        );
+        assert!(
+            health.is_healthy("target"),
+            "旧 probe 的迟到失败不应把替换后的新代理标成不健康"
+        );
+        assert_eq!(
+            proxies_for_assert
+                .get("target")
+                .expect("替换后的 target 应在本地表")
+                .remote_port,
+            7001,
+            "本地应已换成面板下发的新配置"
+        );
+
+        session.abort();
+        let _ = session.await;
+        let joined = tokio::time::timeout(Duration::from_secs(3), server)
+            .await
+            .expect("假服务端未在超时内退出");
+        joined.expect("假服务端任务 panic");
     }
 }
