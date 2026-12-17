@@ -11,13 +11,17 @@
 //! |---|---|---|---|
 //! | `http2http`  | 否 | 否 | |
 //! | `http2https` | 否 | 是 | 上游证书不校验（官方 `InsecureSkipVerify`） |
-//! | `https2http` | 是 | 否 | frpc 侧终止 TLS，需要 `crtPath` / `keyPath` |
+//! | `https2http` | 是 | 否 | frpc 侧终止 TLS；`crtPath` / `keyPath` 可留空（自签） |
 //! | `https2https`| 是 | 是 | 同上 |
 //! | `tls2raw`    | 是 | —  | **不解析 HTTP**，握手完直接裸对流拷 |
 //!
+//! 三个入站 TLS 插件对齐上游 `transport.NewServerTLSConfig`：`crtPath` /
+//! `keyPath` **任一为空**（都空或只配一个）时忽略两个路径并自动生成自签名
+//! 证书；两个都非空才读取 PEM。
+//!
 //! 注意 `https2*` 与 **https 代理**是两码事：https 代理在服务端只嗅探 SNI、
 //! 不终止 TLS、证书由内网服务自己出；而 `https2http` 是 frpc 自己当 TLS 服务端，
-//! 所以证书得用户给。
+//! 不配证书时由 frpc 自动生成一张自签证书。
 //!
 //! # 三条踩上去很难查的坑（都在下面代码里落实了）
 //!
@@ -49,7 +53,6 @@ use nfrp_common::http_relay::{
 };
 use nfrp_common::util;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
-use tokio::net::TcpStream;
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 use tracing::{debug, warn};
 
@@ -279,7 +282,7 @@ impl Bridge {
     where
         S: AsyncRead + AsyncWrite + Unpin,
     {
-        let mut up = self.dial_upstream().await?;
+        let mut up = self.dial_upstream(ctx.dns_server).await?;
         debug!(proxy = %ctx.proxy_name, upstream = %self.local_addr, "tls2raw：TLS 已终止，开始裸对流拷");
         util::relay_between(stream, &mut up).await?;
         Ok(())
@@ -355,7 +358,8 @@ impl Bridge {
             // 连上游、等上游响应这两段
             //   都**同时盯着访问侧**（见 `wait_upstream` 的说明）——上游悬挂时
             //   访问方撤离，插件必须立刻收尾，而不是替已经离开的访问者继续等。
-            let Some(up) = Self::wait_upstream(&mut io, self.dial_upstream()).await? else {
+            let Some(up) = Self::wait_upstream(&mut io, self.dial_upstream(ctx.dns_server)).await?
+            else {
                 debug!(proxy = %ctx.proxy_name, "访问方已撤离，放弃连接上游");
                 return Ok(());
             };
@@ -472,10 +476,13 @@ impl Bridge {
     /// 连接与**上游 TLS 握手**都套
     /// `UPSTREAM_DIAL_TIMEOUT` —— 悬挂的上游不能把插件永久卡在这里（访问侧
     /// 撤离的即时收尾另由 `wait_upstream` 负责，两道防线互补）。
-    async fn dial_upstream(&self) -> Result<BoxStream> {
-        let tcp = tokio::time::timeout(
+    async fn dial_upstream(&self, dns_server: &str) -> Result<BoxStream> {
+        let upstream = self.local_addr.trim();
+        // 与内网目标转发同一条拨号路径：`dnsServer` 感知的全答案解析
+        // + 多地址 Happy Eyeballs（首地址黑洞时 250ms 内试下一个）。
+        let (_, tcp) = tokio::time::timeout(
             UPSTREAM_DIAL_TIMEOUT,
-            TcpStream::connect(self.local_addr.trim()),
+            crate::dial::connect_resolved(upstream, dns_server, None),
         )
         .await
         .map_err(|_| {
@@ -485,7 +492,12 @@ impl Bridge {
                 UPSTREAM_DIAL_TIMEOUT
             )
         })?
-        .with_context(|| format!("连接上游 {} 失败（localAddr 配错了？）", self.local_addr))?;
+        .with_context(|| {
+            format!(
+                "连接上游 {} 失败（localAddr 配错了？或 dnsServer 解析失败）",
+                self.local_addr
+            )
+        })?;
         tcp.set_nodelay(true).ok();
         if !self.out_tls {
             return Ok(Box::pin(tcp));
@@ -651,27 +663,23 @@ pub fn build(kind: &str, p: &nfrp_common::config::ProxyConfig) -> Result<Bridge>
 
 /// 这三个插件要在 frpc 侧终止 TLS。证书语义对齐上游 `transport.NewServerTLSConfig`：
 ///
-/// * `crtPath` / `keyPath` **都留空** → 自动生成一张自签名证书（进程内缓存，
-///   复用 [`nfrp_common::frp::tls::server_config`]；上游 `httpsserver.New`
-///   也是看到空路径就调 `NewServerTLSConfig` 走随机自签）。官方配置里这两个
-///   字段都是可选的，很多 `https2http` / `https2https` / `tls2raw` 配置
-///   根本不写证书；此前这里一律报错，导致官方合法配置 100% 不可用；
-/// * **只配了其中一个** → 明确报错（与 `transport.tls` 的 cert/key 口径一致）。
+/// * `crtPath` / `keyPath` **任一为空**（都空或只配一个）→ 自动生成一张自签名
+///   证书（进程内缓存，复用 [`nfrp_common::frp::tls::server_config`]）。上游
+///   `httpsserver.New` / `tls2raw` 都是 `if crtPath == "" || keyPath == ""`
+///   就调 `NewServerTLSConfig`，而后者同样在任一为空时忽略两个路径并生成
+///   随机自签。只配一个路径的配置在上游**不会**报错，也不会读取那个路径；
+/// * 两个都非空 → 按 PEM 读取（文件不可读 / 格式错才报错）。
 fn load_inbound_tls(kind: &str, c: &BridgeConfig) -> Result<Arc<rustls::ServerConfig>> {
     let crt = c.crt_path.trim();
     let key = c.key_path.trim();
-    match (crt.is_empty(), key.is_empty()) {
-        // 两个都没配：与上游一致，自动生成自签名证书。`server_config()`
-        // 内部已经按进程缓存了 rcgen 生成的证书 / rustls ServerConfig，
-        // 多个代理、多次连接共用同一份（TLS 1.3 session ticket 密钥稳定）。
-        (true, true) => server_config().context("生成插件入站 TLS 的自签名证书失败"),
-        (false, false) => server_config_from_pem(crt, key),
-        _ => bail!(
-            "插件 {kind} 的 crtPath 与 keyPath 必须同时配置（或都留空以自动生成自签名证书）；\
-             当前只配了 {}（证书与私钥是本地服务用的，不是 frps 的）",
-            if crt.is_empty() { "keyPath" } else { "crtPath" }
-        ),
+    if crt.is_empty() || key.is_empty() {
+        // 与上游一致：任一为空就忽略两个路径，自动生成自签名证书。
+        // `server_config()` 内部已经按进程缓存了 rcgen 生成的证书 /
+        // rustls ServerConfig，多个代理、多次连接共用同一份。
+        return server_config()
+            .with_context(|| format!("生成插件 {kind} 入站 TLS 的自签名证书失败"));
     }
+    server_config_from_pem(crt, key)
 }
 
 /// 从 `host:port` 里取出主机名（IPv6 的方括号也要剥掉）。
@@ -728,6 +736,7 @@ mod tests {
         Ctx {
             proxy_name: "p",
             src: Some("203.0.113.7:1234".parse().unwrap()),
+            dns_server: "",
         }
     }
 
@@ -1433,7 +1442,68 @@ mod tests {
         Ctx {
             proxy_name: "p",
             src: Some("203.0.113.7:1234".parse().unwrap()),
+            dns_server: "",
         }
+    }
+
+    /// 最小 UDP DNS 应答器：A 查询按顺序返回 `a_records`，AAAA 返回空。
+    /// 返回监听地址与 A 查询计数（证明桥接上游确实经 `dnsServer` 解析）。
+    async fn spawn_mock_dns_a(
+        a_records: &'static [&'static str],
+    ) -> (SocketAddr, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = sock.local_addr().unwrap();
+        let seen = std::sync::Arc::new(AtomicUsize::new(0));
+        let seen_in_task = seen.clone();
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 4096];
+            loop {
+                let Ok((n, peer)) = sock.recv_from(&mut buf).await else {
+                    break;
+                };
+                let query = &buf[..n];
+                if query.len() < 12 {
+                    continue;
+                }
+                let mut pos = 12;
+                while pos < query.len() && query[pos] != 0 {
+                    pos += 1 + query[pos] as usize;
+                }
+                if pos + 5 > query.len() {
+                    continue;
+                }
+                let qtype = u16::from_be_bytes([query[pos + 1], query[pos + 2]]);
+                let question = &query[12..pos + 5];
+                let records: Vec<Vec<u8>> = if qtype == 1 {
+                    seen_in_task.fetch_add(1, Ordering::Relaxed);
+                    a_records
+                        .iter()
+                        .map(|s| s.parse::<std::net::Ipv4Addr>().unwrap().octets().to_vec())
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                let mut resp = Vec::new();
+                resp.extend_from_slice(&query[..2]);
+                resp.extend_from_slice(&0x8180u16.to_be_bytes());
+                resp.extend_from_slice(&1u16.to_be_bytes());
+                resp.extend_from_slice(&(records.len() as u16).to_be_bytes());
+                resp.extend_from_slice(&0u16.to_be_bytes());
+                resp.extend_from_slice(&0u16.to_be_bytes());
+                resp.extend_from_slice(question);
+                for rdata in records {
+                    resp.extend_from_slice(&[0xC0, 0x0C]);
+                    resp.extend_from_slice(&qtype.to_be_bytes());
+                    resp.extend_from_slice(&1u16.to_be_bytes());
+                    resp.extend_from_slice(&60u32.to_be_bytes());
+                    resp.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+                    resp.extend_from_slice(&rdata);
+                }
+                let _ = sock.send_to(&resp, peer).await;
+            }
+        });
+        (addr, seen)
     }
 
     async fn write_req<S: AsyncWrite + Unpin>(s: &mut S, b: &[u8]) {
@@ -1502,6 +1572,102 @@ mod tests {
         let resp = String::from_utf8(out).unwrap();
         assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"), "{resp}");
         assert!(resp.ends_with("ok"), "响应体要原样搬回来：{resp}");
+    }
+
+    /// 桥接插件的 `localAddr` 主机名必须经 `dnsServer` 解析，并且多地址走
+    /// Happy Eyeballs（mock DNS 首位是黑洞，250ms 后应回退到 127.0.0.1）。
+    #[tokio::test]
+    async fn 桥接上游主机名经_dns_server解析并回退() {
+        let (up, got) = fake_upstream(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").await;
+        let (dns, seen) = spawn_mock_dns_a(&["192.0.2.1", "127.0.0.1"]).await;
+        let dns_server = dns.to_string();
+        let mut c = cfg_to("127.0.0.1:1".parse().unwrap());
+        c.local_addr = format!("bridge-upstream.invalid:{}", up.port());
+        let b = Bridge::http2http(c).unwrap();
+
+        let (mut cli, srv) = tokio::io::duplex(64 * 1024);
+        let task = tokio::spawn(async move {
+            let ctx = Ctx {
+                proxy_name: "bridge-dns",
+                src: None,
+                dns_server: &dns_server,
+            };
+            b.serve(Box::pin(srv), Vec::new(), &ctx).await
+        });
+        write_req(
+            &mut cli,
+            b"GET / HTTP/1.1\r\nHost: bridge.example\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        let out = read_resp(&mut cli).await;
+        let r = tokio::time::timeout(TIMEOUT, task)
+            .await
+            .expect("桥接插件收尾超时")
+            .expect("桥接插件任务 panic");
+        r.expect("桥接插件应正常收尾");
+        let resp = String::from_utf8(out).unwrap();
+        assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"), "{resp}");
+        assert!(resp.ends_with("ok"), "{resp}");
+        let up_req = String::from_utf8(got.await.unwrap()).unwrap();
+        assert!(up_req.starts_with("GET / HTTP/1.1\r\n"), "{up_req}");
+        assert!(
+            seen.load(std::sync::atomic::Ordering::Relaxed) > 0,
+            "桥接上游主机名必须经 dnsServer 解析"
+        );
+    }
+
+    /// `tls2raw` 同时覆盖两条：只配一个证书路径（上游自签语义）和
+    /// `localAddr` 主机名经 `dnsServer` 解析。
+    #[tokio::test]
+    async fn tls2raw_单证书路径且上游主机名经_dns_server解析() {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up = l.local_addr().unwrap();
+        let got = tokio::spawn(async move {
+            let (mut s, _) = l.accept().await.unwrap();
+            let mut buf = Vec::new();
+            s.read_to_end(&mut buf).await.unwrap();
+            s.write_all(&buf).await.unwrap();
+            s.flush().await.unwrap();
+            buf
+        });
+        let (dns, seen) = spawn_mock_dns_a(&["127.0.0.1"]).await;
+        let dns_server = dns.to_string();
+        let mut c = cfg_to(up);
+        c.local_addr = format!("tls2raw-upstream.invalid:{}", up.port());
+        c.crt_path = "/nonexistent/only-crt.pem".into();
+        c.key_path = String::new();
+        let b = Bridge::tls2raw(c).expect("单证书路径应生成自签配置");
+
+        let (cli, srv) = tokio::io::duplex(64 * 1024);
+        let task = tokio::spawn(async move {
+            let ctx = Ctx {
+                proxy_name: "tls2raw-dns",
+                src: None,
+                dns_server: &dns_server,
+            };
+            b.serve(Box::pin(srv), Vec::new(), &ctx).await
+        });
+        let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+        let tls = TlsConnector::from(nfrp_common::frp::tls::client_config().unwrap())
+            .connect(name, cli)
+            .await
+            .expect("与插件做 TLS 握手失败");
+        let mut tls = Box::pin(tls);
+        write_req(&mut tls, b"raw-bytes-not-http").await;
+        tls.shutdown().await.expect("关掉 TLS 写方向失败");
+        let out = read_resp(&mut tls).await;
+        let r = tokio::time::timeout(TIMEOUT, task)
+            .await
+            .expect("tls2raw 收尾超时")
+            .expect("tls2raw 任务 panic");
+        r.expect("tls2raw 应正常收尾");
+
+        assert_eq!(got.await.unwrap(), b"raw-bytes-not-http");
+        assert_eq!(out, b"raw-bytes-not-http");
+        assert!(
+            seen.load(std::sync::atomic::Ordering::Relaxed) > 0,
+            "tls2raw 上游主机名必须经 dnsServer 解析"
+        );
     }
 
     #[tokio::test]
@@ -1606,26 +1772,38 @@ mod tests {
         assert!(resp.ends_with("HELLO"), "{resp}");
     }
 
-    /// 三个入站 TLS 插件都支持「两个路径都空」；`https2https` / `tls2raw`
+    /// 三个入站 TLS 插件都支持「任一证书路径为空」；`https2https` / `tls2raw`
     /// 与 `https2http` 共用同一个 `load_inbound_tls` 分支，不能只修一个。
     #[test]
-    fn 三个入站tls插件都接受空证书路径() {
+    fn 三个入站tls插件任一证书路径为空时都自动生成自签() {
         for kind in ["https2http", "https2https", "tls2raw"] {
-            let res = match kind {
-                "https2http" => Bridge::https2http(cfg_to("127.0.0.1:1".parse().unwrap())),
-                "https2https" => Bridge::https2https(cfg_to("127.0.0.1:1".parse().unwrap())),
-                _ => Bridge::tls2raw(cfg_to("127.0.0.1:1".parse().unwrap())),
-            };
-            if let Err(e) = res {
-                panic!("{kind} 空证书应自动生成自签配置：{e:#}");
+            for (crt, key) in [
+                ("", ""),
+                // 只配一个路径：上游 `crtPath == "" || keyPath == ""` 同样
+                // 生成自签，且**忽略**那个单独配置的路径（不读文件）。
+                ("only-crt.pem", ""),
+                ("", "only-key.pem"),
+            ] {
+                let mut c = cfg_to("127.0.0.1:1".parse().unwrap());
+                c.crt_path = crt.into();
+                c.key_path = key.into();
+                let res = match kind {
+                    "https2http" => Bridge::https2http(c),
+                    "https2https" => Bridge::https2https(c),
+                    _ => Bridge::tls2raw(c),
+                };
+                if let Err(e) = res {
+                    panic!("{kind} 的 crtPath={crt:?} keyPath={key:?} 应自动生成自签配置：{e:#}");
+                }
             }
         }
     }
 
-    /// 只配其中一个路径时必须明确报错，不能静默退回自签（避免用户以为
-    /// 自己提供的证书生效了）。
+    /// 只配其中一个路径时，上游 `NewServerTLSConfig` 走的是自签分支而不是
+    /// 读取那个路径（`if certPath == "" || keyPath == ""`）。这里用不存在的
+    /// 文件名锁住"不读那个单独路径、仍能构造"的官方语义。
     #[test]
-    fn 入站tls只配一个证书路径时明确报错() {
+    fn 入站tls只配一个证书路径时也自动生成自签() {
         for (kind, crt_only) in [
             ("https2http", true),
             ("https2http", false),
@@ -1638,18 +1816,53 @@ mod tests {
             } else {
                 c.key_path = "only-key.pem".into();
             }
-            let err = match kind {
-                "https2http" => Bridge::https2http(c).err(),
-                "https2https" => Bridge::https2https(c).err(),
-                _ => Bridge::tls2raw(c).err(),
-            }
-            .expect("只配一个路径必须报错");
-            let msg = format!("{err:#}");
+            let res = match kind {
+                "https2http" => Bridge::https2http(c),
+                "https2https" => Bridge::https2https(c),
+                _ => Bridge::tls2raw(c),
+            };
             assert!(
-                msg.contains("crtPath") && msg.contains("keyPath"),
-                "{kind} 的报错要同时点出两个字段：{msg}"
+                res.is_ok(),
+                "{kind} 只配一个证书路径时应同上游一样生成自签，而不是报错：{:?}",
+                res.err().map(|e| format!("{e:#}"))
             );
         }
+    }
+
+    /// 端到端锁住"只配一个证书路径"这个官方合法配置：与都留空一样能完成
+    /// TLS 握手并代理请求；那个单独配置的路径在上游语义里被忽略。
+    #[tokio::test]
+    async fn 端到端_https2http_只配一个证书路径时自动生成自签证书() {
+        let (up, got) = fake_upstream(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nHELLO").await;
+        let mut c = cfg_to(up);
+        c.crt_path = "/nonexistent/only-crt.pem".into();
+        c.key_path = String::new();
+        let b = Bridge::https2http(c).expect("只配一个路径应自动生成自签名配置，而不是报错");
+
+        let (cli, srv) = tokio::io::duplex(64 * 1024);
+        let task = tokio::spawn(async move {
+            let ctx = real_ctx();
+            b.serve(Box::pin(srv), Vec::new(), &ctx).await
+        });
+        let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+        let tls = TlsConnector::from(nfrp_common::frp::tls::client_config().unwrap())
+            .connect(name, cli)
+            .await
+            .expect("只配一个路径的自签插件应能完成 TLS 握手");
+        let mut tls = Box::pin(tls);
+        write_req(
+            &mut tls,
+            b"GET / HTTP/1.1\r\nHost: vhost.example.com\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        let out = read_resp(&mut tls).await;
+        task.await.unwrap().unwrap();
+
+        let up_req = String::from_utf8(got.await.unwrap()).unwrap();
+        assert!(up_req.starts_with("GET / HTTP/1.1"), "{up_req}");
+        let resp = String::from_utf8(out).unwrap();
+        assert!(resp.starts_with("HTTP/1.1 200 OK"), "{resp}");
+        assert!(resp.ends_with("HELLO"), "{resp}");
     }
 
     #[tokio::test]

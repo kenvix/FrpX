@@ -409,6 +409,7 @@ async fn work_conn_flow(
         let ctx = plugin::Ctx {
             proxy_name: &start.proxy_name,
             src,
+            dns_server: &link.cfg.dns_server,
         };
         // 插件分支同样要经过 leftover 还原、加解密与代理级限流：原先它在
         // 这些步骤之前就 return，插件代理的 bandwidthLimit 等于没配。

@@ -612,6 +612,7 @@ async fn handle_p2p_stream(
         let ctx = crate::plugin::Ctx {
             proxy_name: &meta.wire_proxy_name,
             src: meta.src,
+            dns_server: &cfg.dns_server,
         };
         // 插件路径没有 relay_between 的收尾 shutdown：用 wrapper 保证 QUIC
         // 上最后一段响应先 finish/flush，再释放 endpoint。

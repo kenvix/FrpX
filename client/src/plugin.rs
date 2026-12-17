@@ -38,6 +38,13 @@ pub struct Ctx<'a> {
     /// 拿它当客户端 IP 会让后端看到一屋子 `127.0.0.1`，按 IP 做的限流 / 风控全失效。
     /// 服务端没下发（比如老版本）时为 `None`。
     pub src: Option<SocketAddr>,
+    /// 本次工作连接应使用的 DNS 服务器（客户端 `dnsServer`；空 = 系统 resolver）。
+    ///
+    /// 插件不是"只连本机"：`http_proxy` / `socks5` 会拨访客指定的目标主机，
+    /// 桥接插件会拨 `localAddr` 里的主机名。上游把 `dnsServer` 装成进程级
+    /// resolver，这些查找同样生效；这里必须一路传到插件内部，否则只在
+    /// 自定义 DNS 里可解析的插件上游会连接失败。
+    pub dns_server: &'a str,
 }
 
 /// 一个客户端插件。
@@ -133,10 +140,10 @@ impl Plugin {
     pub async fn serve(self, stream: BoxStream, leftover: Vec<u8>, ctx: &Ctx<'_>) -> Result<()> {
         match self {
             Plugin::HttpProxy { user, passwd } => {
-                http_proxy::serve(stream, leftover, &user, &passwd).await
+                http_proxy::serve(stream, leftover, &user, &passwd, ctx.dns_server).await
             }
             Plugin::Socks5 { user, passwd } => {
-                socks5::serve(stream, leftover, &user, &passwd).await
+                socks5::serve(stream, leftover, &user, &passwd, ctx.dns_server).await
             }
             Plugin::StaticFile {
                 root,
@@ -494,6 +501,7 @@ mod http_proxy {
         leftover: Vec<u8>,
         user: &str,
         passwd: &str,
+        dns_server: &str,
     ) -> Result<()> {
         let mut io = Io::new(stream, leftover);
 
@@ -528,7 +536,7 @@ mod http_proxy {
             let Some((host, port)) = parse_authority(target, 443) else {
                 bail!("CONNECT 目标格式不对：{target}");
             };
-            let mut upstream = connect_upstream(&host, port).await?;
+            let mut upstream = connect_upstream(&host, port, dns_server).await?;
             io.inner
                 .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
                 .await?;
@@ -546,7 +554,7 @@ mod http_proxy {
         }
         .ok_or_else(|| anyhow!("http_proxy 需要绝对 URI 或 CONNECT，收到：{request_line}"))?;
 
-        let mut upstream = connect_upstream(&host, port).await?;
+        let mut upstream = connect_upstream(&host, port, dns_server).await?;
         // 原样转发请求行与头部 —— 绝对 URI 大多数服务端都能接受
         let mut head = String::new();
         head.push_str(&request_line);
@@ -558,15 +566,18 @@ mod http_proxy {
         Ok(())
     }
 
-    async fn connect_upstream(host: &str, port: u16) -> Result<tokio::net::TcpStream> {
-        let addr = util::resolve_addr(&format!("{host}:{port}"))
+    async fn connect_upstream(
+        host: &str,
+        port: u16,
+        dns_server: &str,
+    ) -> Result<tokio::net::TcpStream> {
+        let target = format!("{host}:{port}");
+        // `connect_resolved` 同时做两件事：`dnsServer` 感知的 A/AAAA 全答案
+        // 解析（空 = 系统 resolver）与多地址 Happy Eyeballs 回退。
+        let (_, stream) = crate::dial::connect_resolved(&target, dns_server, None)
             .await
-            .with_context(|| format!("解析目标 {host}:{port} 失败"))?;
-        let s = tokio::net::TcpStream::connect(addr)
-            .await
-            .with_context(|| format!("连接 {addr} 失败"))?;
-        s.set_nodelay(true).ok();
-        Ok(s)
+            .with_context(|| format!("连接代理目标 {host}:{port} 失败"))?;
+        Ok(stream)
     }
 }
 
@@ -586,6 +597,7 @@ mod socks5 {
         leftover: Vec<u8>,
         user: &str,
         passwd: &str,
+        dns_server: &str,
     ) -> Result<()> {
         let mut io = Io::new(stream, leftover);
 
@@ -660,13 +672,10 @@ mod socks5 {
             bail!("SOCKS5 仅支持 CONNECT（cmd=1），收到 {cmd}");
         }
 
-        let addr = util::resolve_addr(&format!("{target}:{port}"))
-            .await
-            .with_context(|| format!("解析目标 {target}:{port} 失败"))?;
-        let mut upstream = tokio::net::TcpStream::connect(addr)
-            .await
-            .with_context(|| format!("连接 {addr} 失败"))?;
-        upstream.set_nodelay(true).ok();
+        let (_, mut upstream) =
+            crate::dial::connect_resolved(&format!("{target}:{port}"), dns_server, None)
+                .await
+                .with_context(|| format!("连接 SOCKS5 目标 {target}:{port} 失败"))?;
 
         // 成功回复：BND.ADDR 填 0，客户端不会用它
         io.inner
@@ -1205,6 +1214,231 @@ mod tests {
         assert_eq!(&got, b"pingpong", "leftover 必须先于后续字节被读出");
     }
 
+    // -----------------------------------------------------------------------
+    // 插件上游主机名解析：插件内的目标 / localAddr 也必须走 dnsServer
+    // -----------------------------------------------------------------------
+
+    /// 最小 UDP DNS 应答器：A 查询按顺序返回 `a_records`，AAAA 返回空。
+    /// 返回监听地址与 A 查询计数（用于证明目标主机确实经 `dnsServer` 解析）。
+    async fn spawn_mock_dns_a(
+        a_records: &'static [&'static str],
+    ) -> (SocketAddr, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = sock.local_addr().unwrap();
+        let seen = std::sync::Arc::new(AtomicUsize::new(0));
+        let seen_in_task = seen.clone();
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 4096];
+            loop {
+                let Ok((n, peer)) = sock.recv_from(&mut buf).await else {
+                    break;
+                };
+                let query = &buf[..n];
+                if query.len() < 12 {
+                    continue;
+                }
+                let mut pos = 12;
+                while pos < query.len() && query[pos] != 0 {
+                    pos += 1 + query[pos] as usize;
+                }
+                if pos + 5 > query.len() {
+                    continue;
+                }
+                let qtype = u16::from_be_bytes([query[pos + 1], query[pos + 2]]);
+                let question = &query[12..pos + 5];
+                let records: Vec<Vec<u8>> = if qtype == 1 {
+                    seen_in_task.fetch_add(1, Ordering::Relaxed);
+                    a_records
+                        .iter()
+                        .map(|s| s.parse::<std::net::Ipv4Addr>().unwrap().octets().to_vec())
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                let mut resp = Vec::new();
+                resp.extend_from_slice(&query[..2]);
+                resp.extend_from_slice(&0x8180u16.to_be_bytes());
+                resp.extend_from_slice(&1u16.to_be_bytes());
+                resp.extend_from_slice(&(records.len() as u16).to_be_bytes());
+                resp.extend_from_slice(&0u16.to_be_bytes());
+                resp.extend_from_slice(&0u16.to_be_bytes());
+                resp.extend_from_slice(question);
+                for rdata in records {
+                    resp.extend_from_slice(&[0xC0, 0x0C]);
+                    resp.extend_from_slice(&qtype.to_be_bytes());
+                    resp.extend_from_slice(&1u16.to_be_bytes());
+                    resp.extend_from_slice(&60u32.to_be_bytes());
+                    resp.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+                    resp.extend_from_slice(&rdata);
+                }
+                let _ = sock.send_to(&resp, peer).await;
+            }
+        });
+        (addr, seen)
+    }
+
+    async fn read_http_head<S: tokio::io::AsyncRead + Unpin>(s: &mut S) -> String {
+        use tokio::io::AsyncReadExt;
+        let mut resp = Vec::new();
+        let mut b = [0u8; 256];
+        loop {
+            let n = tokio::time::timeout(std::time::Duration::from_secs(4), s.read(&mut b))
+                .await
+                .expect("读响应头超时")
+                .unwrap();
+            assert!(n > 0, "读到 EOF，尚未收到完整响应头");
+            resp.extend_from_slice(&b[..n]);
+            if resp.windows(4).any(|w| w == b"\r\n\r\n") {
+                return String::from_utf8_lossy(&resp).into_owned();
+            }
+        }
+    }
+
+    /// `http_proxy` 的 CONNECT 目标主机名必须经 `dnsServer` 解析；mock DNS 把
+    /// 黑洞地址放第一位，同时验证多地址 Happy Eyeballs 能回退到 127.0.0.1。
+    #[tokio::test]
+    async fn http_proxy_connect目标主机经_dns_server解析并回退() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let upstream = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut ping = [0u8; 4];
+            s.read_exact(&mut ping).await.unwrap();
+            assert_eq!(&ping, b"PING");
+            s.write_all(b"PONG").await.unwrap();
+            s.shutdown().await.unwrap();
+        });
+        let (dns, seen) = spawn_mock_dns_a(&["192.0.2.1", "127.0.0.1"]).await;
+        let dns_server = dns.to_string();
+        let plugin = Plugin::from_proxy(&proxy("http_proxy"))
+            .expect("配了插件应有结果")
+            .expect("http_proxy 应可构造");
+        let (mut peer, stream) = tokio::io::duplex(64 * 1024);
+        let serve = tokio::spawn(async move {
+            let ctx = Ctx {
+                proxy_name: "http-proxy-dns",
+                src: None,
+                dns_server: &dns_server,
+            };
+            plugin.serve(Box::pin(stream), Vec::new(), &ctx).await
+        });
+        peer.write_all(
+            format!(
+                "CONNECT proxy-upstream.invalid:{port} HTTP/1.1\r\nHost: proxy-upstream.invalid\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let head = read_http_head(&mut peer).await;
+        assert!(
+            head.starts_with("HTTP/1.1 200"),
+            "CONNECT 应成功，实际：{head:?}"
+        );
+        peer.write_all(b"PING").await.unwrap();
+        let mut pong = [0u8; 4];
+        tokio::time::timeout(
+            std::time::Duration::from_secs(4),
+            peer.read_exact(&mut pong),
+        )
+        .await
+        .expect("读隧道回显超时")
+        .unwrap();
+        assert_eq!(&pong, b"PONG");
+        drop(peer);
+        tokio::time::timeout(std::time::Duration::from_secs(4), serve)
+            .await
+            .expect("http_proxy 收尾超时")
+            .unwrap()
+            .unwrap();
+        upstream.await.unwrap();
+        assert!(
+            seen.load(std::sync::atomic::Ordering::Relaxed) > 0,
+            "http_proxy 的目标主机名必须经 dnsServer 解析"
+        );
+    }
+
+    /// `socks5` 的 ATYP=DOMAIN 目标主机名同样必须经 `dnsServer` 解析。
+    #[tokio::test]
+    async fn socks5_domain目标主机经_dns_server解析() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let upstream = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut ping = [0u8; 4];
+            s.read_exact(&mut ping).await.unwrap();
+            assert_eq!(&ping, b"PING");
+            s.write_all(b"PONG").await.unwrap();
+            s.shutdown().await.unwrap();
+        });
+        let (dns, seen) = spawn_mock_dns_a(&["127.0.0.1"]).await;
+        let dns_server = dns.to_string();
+        let plugin = Plugin::from_proxy(&proxy("socks5"))
+            .expect("配了插件应有结果")
+            .expect("socks5 应可构造");
+        let (mut peer, stream) = tokio::io::duplex(64 * 1024);
+        let serve = tokio::spawn(async move {
+            let ctx = Ctx {
+                proxy_name: "socks5-dns",
+                src: None,
+                dns_server: &dns_server,
+            };
+            plugin.serve(Box::pin(stream), Vec::new(), &ctx).await
+        });
+        peer.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+        let mut method = [0u8; 2];
+        tokio::time::timeout(
+            std::time::Duration::from_secs(4),
+            peer.read_exact(&mut method),
+        )
+        .await
+        .expect("SOCKS5 方法协商超时")
+        .unwrap();
+        assert_eq!(method, [0x05, 0x00]);
+
+        let host = b"socks-upstream.invalid";
+        let mut req = vec![0x05, 0x01, 0x00, 0x03, host.len() as u8];
+        req.extend_from_slice(host);
+        req.extend_from_slice(&port.to_be_bytes());
+        peer.write_all(&req).await.unwrap();
+        let mut reply = [0u8; 10];
+        tokio::time::timeout(
+            std::time::Duration::from_secs(4),
+            peer.read_exact(&mut reply),
+        )
+        .await
+        .expect("SOCKS5 CONNECT 应答超时")
+        .unwrap();
+        assert_eq!(&reply[..2], &[0x05, 0x00], "SOCKS5 CONNECT 应成功");
+
+        peer.write_all(b"PING").await.unwrap();
+        let mut pong = [0u8; 4];
+        tokio::time::timeout(
+            std::time::Duration::from_secs(4),
+            peer.read_exact(&mut pong),
+        )
+        .await
+        .expect("读 SOCKS5 隧道回显超时")
+        .unwrap();
+        assert_eq!(&pong, b"PONG");
+        drop(peer);
+        tokio::time::timeout(std::time::Duration::from_secs(4), serve)
+            .await
+            .expect("socks5 收尾超时")
+            .unwrap()
+            .unwrap();
+        upstream.await.unwrap();
+        assert!(
+            seen.load(std::sync::atomic::Ordering::Relaxed) > 0,
+            "socks5 的 DOMAIN 目标主机名必须经 dnsServer 解析"
+        );
+    }
+
     /// 端到端（仅 Unix）：`unix_domain_socket` 插件必须把 `leftover` 转给
     /// Unix 套接字对端，而不是从流当前位置才开始 relay。
     #[cfg(unix)]
@@ -1246,6 +1480,7 @@ mod tests {
             let ctx = Ctx {
                 proxy_name: "uds-test",
                 src: None,
+                dns_server: "",
             };
             plugin.serve(Box::pin(stream), b"ping".to_vec(), &ctx).await
         });
@@ -1348,9 +1583,13 @@ mod tests {
         let _ = std::fs::remove_dir(&dir);
     }
 
-    /// Round 10：未配 `crtPath` / `keyPath` 的入站 TLS 桥接插件不能报错；
-    /// 自动生成的自签 TLS 配置也必须按指纹缓存（同一配置复用同一个
+    /// 未配 `crtPath` / `keyPath`（或只配了其中一个）的入站 TLS 桥接插件不能
+    /// 报错；自动生成的自签 TLS 配置也必须按指纹缓存（同一配置复用同一个
     /// `Arc<ServerConfig>`，否则每次连接都会重新生成证书、丢掉会话复用）。
+    ///
+    /// 上游 `httpsserver.New` / `tls2raw` 的判据是 `crtPath == "" || keyPath == ""`
+    /// —— 只配一个也不读文件、直接生成自签；Round 10 曾按 `transport.tls`
+    /// 的口径要求成对，仍然偏离官方，这里一并收敛。
     #[test]
     fn tls_bridge_without_cert_generates_and_reuses_in_memory_config() {
         use std::time::SystemTime;
@@ -1376,9 +1615,16 @@ mod tests {
             "空证书配置必须复用进程内缓存的自签名 TLS 配置"
         );
 
-        // 只配一个仍要明确报错（不能静默生成自签让用户误以为证书生效）。
+        let shared = nfrp_common::frp::tls::server_config().expect("共享自签配置");
+        assert!(
+            std::sync::Arc::ptr_eq(&inbound_tls(&first), &shared),
+            "空证书配置必须复用进程级自签证书，而不是另生成一套"
+        );
+
+        // 只配一个路径：上游同样忽略两个路径、自动生成自签（不报错）。
+        // 用不存在的路径证明它确实没有尝试读取那个"单独配置"的证书。
         for (crt, key) in [("/tmp/only.crt", ""), ("", "/tmp/only.key")] {
-            let bad = ProxyConfig {
+            let half = ProxyConfig {
                 name: format!("tls-halfcert-{unique}"),
                 proxy_type: "xtcp".into(),
                 plugin: "https2http".into(),
@@ -1387,14 +1633,15 @@ mod tests {
                 plugin_key_path: key.into(),
                 ..Default::default()
             };
-            let err = Plugin::from_proxy(&bad)
-                .expect("桥接插件应有构造结果")
-                .err()
-                .expect("只配一个证书路径必须报错");
-            let msg = format!("{err:#}");
+            let first = bridge_of(&half);
+            let second = bridge_of(&half);
             assert!(
-                msg.contains("crtPath") && msg.contains("keyPath"),
-                "报错应同时点出两个字段：{msg}"
+                std::sync::Arc::ptr_eq(&inbound_tls(&first), &inbound_tls(&second)),
+                "只配一个证书路径时也必须复用缓存的自签 TLS 配置"
+            );
+            assert!(
+                std::sync::Arc::ptr_eq(&inbound_tls(&first), &shared),
+                "只配一个证书路径时应复用共享自签证书，不是报错或另生成"
             );
         }
     }
