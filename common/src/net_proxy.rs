@@ -28,23 +28,57 @@
 use anyhow::{anyhow, bail, Context, Result};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio::time::Instant;
 
 use crate::frp::stream::BoxStream;
 
 /// 通过 `proxy_url` 建立一条到 `host:port` 的隧道。
 ///
 /// `proxy_url` 为空时**直连**（不经过任何代理），行为与之前完全一致。
+///
+/// `dns_server` 是 frpc 的 `dnsServer`：解析 `proxyURL` 的主机名与直连目标
+/// 主机名时都走它（空 = 系统 resolver）。代理隧道内的目标域名仍交给代理解析
+/// （socks5h 语义，与官方一致）。
 pub async fn connect(
     proxy_url: &str,
     host: &str,
     port: u16,
+    tls_to_target: Option<&str>,
+    dns_server: &str,
+) -> Result<BoxStream> {
+    connect_with_deadline(proxy_url, host, port, tls_to_target, dns_server, None).await
+}
+
+/// 同 [`connect`]，但整次代理建连（DNS + TCP + TLS + CONNECT/SOCKS 握手）
+/// 受 `deadline` 的剩余预算约束；多地址拨号同样把 `deadline` 交给
+/// Happy Eyeballs，避免黑洞首地址吃光预算。`None` = 不设整组超时。
+pub async fn connect_with_deadline(
+    proxy_url: &str,
+    host: &str,
+    port: u16,
     _tls_to_target: Option<&str>,
+    dns_server: &str,
+    deadline: Option<Instant>,
+) -> Result<BoxStream> {
+    let fut = connect_inner(proxy_url, host, port, dns_server, deadline);
+    match deadline {
+        Some(at) => match tokio::time::timeout_at(at, fut).await {
+            Ok(r) => r,
+            Err(_) => Err(anyhow!("经代理连接 {host}:{port} 超时：剩余预算已用完")),
+        },
+        None => fut.await,
+    }
+}
+
+async fn connect_inner(
+    proxy_url: &str,
+    host: &str,
+    port: u16,
+    dns_server: &str,
+    deadline: Option<Instant>,
 ) -> Result<BoxStream> {
     if proxy_url.trim().is_empty() {
-        let stream = TcpStream::connect((host, port))
-            .await
-            .with_context(|| format!("连接 {host}:{port} 失败"))?;
-        let _ = stream.set_nodelay(true);
+        let stream = connect_target(host, port, dns_server, deadline, "连接").await?;
         return Ok(Box::pin(stream));
     }
 
@@ -64,10 +98,7 @@ pub async fn connect(
 
     match scheme.as_str() {
         "http" | "https" => {
-            let raw = TcpStream::connect((phost.as_str(), pport))
-                .await
-                .with_context(|| format!("连接代理 {phost}:{pport} 失败"))?;
-            let _ = raw.set_nodelay(true);
+            let raw = connect_target(&phost, pport, dns_server, deadline, "连接代理").await?;
             let mut stream: BoxStream = Box::pin(raw);
             if scheme == "https" {
                 let name = rustls::pki_types::ServerName::try_from(phost.clone())
@@ -89,16 +120,48 @@ pub async fn connect(
             http_connect(stream, &phost, pport, userinfo.as_ref(), host, port).await
         }
         "socks5" | "socks5h" => {
-            let stream = TcpStream::connect((phost.as_str(), pport))
-                .await
-                .with_context(|| format!("连接 SOCKS5 代理 {phost}:{pport} 失败"))?;
-            let _ = stream.set_nodelay(true);
+            let stream =
+                connect_target(&phost, pport, dns_server, deadline, "连接 SOCKS5 代理").await?;
             let boxed: BoxStream = Box::pin(stream);
             socks5_connect(boxed, userinfo.as_ref(), host, port).await
         }
         other => bail!(
             "proxyURL 的 scheme [{other}] 不支持；支持 http / https / socks5 / socks5h（{proxy_url}）"
         ),
+    }
+}
+
+/// 解析并连接一个 `host:port`：`dnsServer` 感知的全答案 + 错峰 Happy Eyeballs。
+///
+/// `label` 只用于错误信息（例如“连接代理”）。
+async fn connect_target(
+    host: &str,
+    port: u16,
+    dns_server: &str,
+    deadline: Option<Instant>,
+    label: &str,
+) -> Result<TcpStream> {
+    let target = host_port(host, port);
+    let addrs = crate::dns::resolve_all_with(dns_server, &target)
+        .await
+        .with_context(|| format!("{label}：解析 {target} 失败"))?;
+    if addrs.is_empty() {
+        bail!("{label}：解析 {target} 没有返回任何地址");
+    }
+    let stream = crate::httpc::connect_happy_eyeballs(&addrs, deadline)
+        .await
+        .with_context(|| format!("{label} {target} 失败（全部解析地址均不可达或超出剩余预算）"))?;
+    let _ = stream.set_nodelay(true);
+    Ok(stream)
+}
+
+/// 把 `host` + `port` 拼成可交给 resolver 的字符串（IPv6 需加方括号）。
+fn host_port(host: &str, port: u16) -> String {
+    let host = host.trim();
+    if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
     }
 }
 
@@ -391,7 +454,7 @@ mod tests {
     async fn 空代理地址是直连() {
         // 连一个几乎不可能有人监听的端口：期望拿到连接错误，
         // 而不是"proxyURL 解析失败"之类的错误。
-        let msg = match connect("", "127.0.0.1", 1, None).await {
+        let msg = match connect("", "127.0.0.1", 1, None, "").await {
             Ok(_) => panic!("连 127.0.0.1:1 不该成功"),
             Err(e) => format!("{e:#}"),
         };
@@ -401,7 +464,7 @@ mod tests {
     /// 不支持的 scheme 必须明确报错，不能猜。
     #[tokio::test]
     async fn 不支持的_scheme_报错() {
-        let msg = match connect("ftp://1.2.3.4:21", "example.com", 80, None).await {
+        let msg = match connect("ftp://1.2.3.4:21", "example.com", 80, None, "").await {
             Ok(_) => panic!("不支持的 scheme 不该成功"),
             Err(e) => format!("{e:#}"),
         };
@@ -488,7 +551,7 @@ mod tests {
         });
 
         let proxy = format!("socks5://u%40x:p%3Ass@127.0.0.1:{}", addr.port());
-        let mut stream = connect(&proxy, "example.com", 80, None)
+        let mut stream = connect(&proxy, "example.com", 80, None, "")
             .await
             .expect("SOCKS5 认证 + CONNECT 应成功");
         let mut got = [0u8; 2];
@@ -504,5 +567,127 @@ mod tests {
     fn socks5_错误码可读() {
         assert_eq!(socks5_err(0x05), "连接被拒绝");
         assert_eq!(socks5_err(0x03), "网络不可达");
+    }
+
+    /// 最小 UDP DNS 应答器：A 查询返回 `a_records`，AAAA 返回空。
+    async fn spawn_mock_dns_a(a_records: &'static [&'static str]) -> std::net::SocketAddr {
+        use tokio::net::UdpSocket;
+
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = sock.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 4096];
+            loop {
+                let Ok((n, peer)) = sock.recv_from(&mut buf).await else {
+                    break;
+                };
+                let query = &buf[..n];
+                if query.len() < 12 {
+                    continue;
+                }
+                let mut pos = 12;
+                while pos < query.len() && query[pos] != 0 {
+                    pos += 1 + query[pos] as usize;
+                }
+                if pos + 5 > query.len() {
+                    continue;
+                }
+                let qtype = u16::from_be_bytes([query[pos + 1], query[pos + 2]]);
+                let question = &query[12..pos + 5];
+                let records: Vec<Vec<u8>> = if qtype == 1 {
+                    a_records
+                        .iter()
+                        .map(|s| s.parse::<std::net::Ipv4Addr>().unwrap().octets().to_vec())
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                let mut resp = Vec::new();
+                resp.extend_from_slice(&query[..2]);
+                resp.extend_from_slice(&0x8180u16.to_be_bytes());
+                resp.extend_from_slice(&1u16.to_be_bytes());
+                resp.extend_from_slice(&(records.len() as u16).to_be_bytes());
+                resp.extend_from_slice(&0u16.to_be_bytes());
+                resp.extend_from_slice(&0u16.to_be_bytes());
+                resp.extend_from_slice(question);
+                for rdata in records {
+                    resp.extend_from_slice(&[0xC0, 0x0C]);
+                    resp.extend_from_slice(&qtype.to_be_bytes());
+                    resp.extend_from_slice(&1u16.to_be_bytes());
+                    resp.extend_from_slice(&60u32.to_be_bytes());
+                    resp.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+                    resp.extend_from_slice(&rdata);
+                }
+                let _ = sock.send_to(&resp, peer).await;
+            }
+        });
+        addr
+    }
+
+    /// 回归（Round 10）：`proxyURL` 的主机名原先由 `TcpStream::connect`
+    /// 走系统 resolver，`dnsServer` 不生效。配了自定义 DNS 时，只在自定义
+    /// DNS 里能解析的代理主机名必须能解析并建立隧道。
+    #[tokio::test]
+    async fn proxy_url_host_uses_configured_dns_server() {
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        let proxy_task = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 512];
+            while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = s.read(&mut tmp).await.unwrap();
+                assert!(n > 0, "代理客户端在发完 CONNECT 前就关闭了连接");
+                buf.extend_from_slice(&tmp[..n]);
+            }
+            let head = String::from_utf8_lossy(&buf);
+            assert!(
+                head.starts_with("CONNECT example.com:443 HTTP/1.1\r\n"),
+                "应收到 CONNECT 请求，实际：{head}"
+            );
+            s.write_all(b"HTTP/1.1 200 Connection established\r\n\r\nok")
+                .await
+                .unwrap();
+        });
+
+        let dns = spawn_mock_dns_a(&["127.0.0.1"]).await;
+        let proxy = format!("http://proxy-dns-only.invalid:{}", proxy_addr.port());
+        let mut stream = connect(&proxy, "example.com", 443, None, &dns.to_string())
+            .await
+            .expect("proxyURL 主机名应通过 dnsServer 解析并连上 mock 代理");
+        let mut got = [0u8; 2];
+        stream.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got, b"ok");
+        proxy_task.await.unwrap();
+    }
+
+    /// 空 `proxyURL` 的直连分支同样跟随 `dnsServer`（原先用
+    /// `TcpStream::connect((host, port))` 走系统 DNS）。
+    #[tokio::test]
+    async fn direct_target_host_uses_configured_dns_server() {
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            s.write_all(b"hi").await.unwrap();
+        });
+        let dns = spawn_mock_dns_a(&["127.0.0.1"]).await;
+        let mut stream = connect(
+            "",
+            "direct-dns-only.invalid",
+            target.port(),
+            None,
+            &dns.to_string(),
+        )
+        .await
+        .expect("直连目标主机名应通过 dnsServer 解析");
+        let mut got = [0u8; 2];
+        stream.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got, b"hi");
+        task.await.unwrap();
     }
 }

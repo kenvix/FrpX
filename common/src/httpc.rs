@@ -18,13 +18,18 @@
 //!   都不需要这些（个别 IdP 的 discovery 文档会 302，那种情况请直接把
 //!   `tokenEndpointURL` / `issuer` 写成最终地址）。
 
+use std::future::Future;
+use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
+use futures::stream::{FuturesUnordered, StreamExt};
 use rustls::pki_types::CertificateDer;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio::time::Instant;
 use tokio_rustls::TlsConnector;
 
 use crate::frp::stream::BoxStream;
@@ -133,7 +138,16 @@ pub async fn request(
     } else {
         opts.timeout_secs
     });
-    match tokio::time::timeout(timeout, request_inner(method, &target, headers, body, opts)).await {
+    // 整次请求共用一个 deadline：DNS、多地址建连、TLS、读写都从这份预算里扣。
+    // 把 deadline 传给 connect_tcp，才能让 Happy Eyeballs 的每次尝试都受
+    // “剩余预算”约束，而不是在首地址上等到外层 timeout 把请求整个取消。
+    let deadline = Instant::now() + timeout;
+    match tokio::time::timeout_at(
+        deadline,
+        request_inner(method, &target, headers, body, opts, deadline),
+    )
+    .await
+    {
         Ok(r) => r,
         Err(_) => bail!("请求 {url} 超时（{} 秒）", timeout.as_secs()),
     }
@@ -145,10 +159,11 @@ async fn request_inner(
     headers: &[(&str, &str)],
     body: Option<Vec<u8>>,
     opts: &Options,
+    deadline: Instant,
 ) -> Result<Response> {
     let default_port = if target.tls { 443 } else { 80 };
     let port = target.port.unwrap_or(default_port);
-    let hostport = format!("{}:{}", target.host, port);
+    let hostport = host_port(&target.host, port);
     let via_proxy = !opts.proxy_url.trim().is_empty();
     let proxy = if via_proxy {
         Some(Url::parse(&opts.proxy_url)?)
@@ -162,9 +177,9 @@ async fn request_inner(
     });
 
     let mut stream: BoxStream = if via_proxy {
-        connect_via_proxy(&hostport, target, opts).await?
+        connect_via_proxy(&hostport, target, opts, deadline).await?
     } else {
-        Box::pin(connect_tcp(&hostport, opts).await?)
+        Box::pin(connect_tcp(&hostport, opts, deadline).await?)
     };
 
     if target.tls {
@@ -219,31 +234,139 @@ async fn request_inner(
     parse_response(&raw)
 }
 
+/// 多地址拨号时相邻两次尝试的错峰间隔（对齐 Go `net.Dialer.FallbackDelay`
+/// 的 300ms 量级：既不等前一个的完整超时，也不一窝蜂同时发 SYN）。
+pub const HAPPY_EYEBALLS_STAGGER: Duration = Duration::from_millis(250);
+
+/// 一次建连尝试的 future 类型（已装箱，便于 `FuturesUnordered` 并发轮询）。
+type DialAttempt = Pin<Box<dyn Future<Output = (SocketAddr, std::io::Result<TcpStream>)> + Send>>;
+
+/// 对**已解析**的地址列表做错峰 Happy Eyeballs 连接。
+///
+/// * 第一个地址立即尝试；之后每 [HAPPY_EYEBALLS_STAGGER] 启动下一个，
+///   任一成功立即返回并取消其余尝试；
+/// * 有 `deadline` 时整组尝试共用同一个截止时刻 —— 每个尝试都受**剩余预算**
+///   约束，黑洞首地址不会耗尽全部时间让后面的地址没机会；
+/// * `deadline = None` 时保留“不设整组超时”语义，但仍然错峰并行。
+///
+/// 供 `client` 的 VirtualNet / 健康检查等独立出站连接复用（它们各自已有
+/// 解析出来的 `SocketAddr` 列表）。
+pub async fn connect_happy_eyeballs(
+    addrs: &[SocketAddr],
+    deadline: Option<Instant>,
+) -> Result<TcpStream> {
+    connect_happy_eyeballs_with(addrs.to_vec(), deadline, HAPPY_EYEBALLS_STAGGER, |addr| {
+        Box::pin(async move { (addr, TcpStream::connect(addr).await) })
+    })
+    .await
+}
+
+/// [`connect_happy_eyeballs`] 的可注入版本：`start` 决定每个地址怎么拨，
+/// 单测用它精确模拟“首个地址黑洞、第二个可达”。
+async fn connect_happy_eyeballs_with<F>(
+    addrs: Vec<SocketAddr>,
+    deadline: Option<Instant>,
+    stagger: Duration,
+    mut start: F,
+) -> Result<TcpStream>
+where
+    F: FnMut(SocketAddr) -> DialAttempt,
+{
+    let total = addrs.len();
+    if total == 0 {
+        bail!("没有可连接的地址");
+    }
+    let mut pending = addrs.into_iter();
+    let mut next = pending.next();
+    let mut started = 0usize;
+    let mut next_start = Instant::now();
+    let mut inflight: FuturesUnordered<DialAttempt> = FuturesUnordered::new();
+    let mut last_err: Option<anyhow::Error> = None;
+
+    loop {
+        // 到点就启动下一个地址（第一个立即启动）。
+        if let Some(addr) = next.take() {
+            if started == 0 || Instant::now() >= next_start {
+                inflight.push(start(addr));
+                started += 1;
+                next = pending.next();
+                next_start = Instant::now() + stagger;
+                continue;
+            }
+            // 还没到错峰时刻：放回去，由下面的 stagger 分支唤醒。
+            next = Some(addr);
+        }
+        if inflight.is_empty() {
+            break;
+        }
+
+        let stagger_until = next_start;
+        let has_next = next.is_some();
+        let stagger_sleep = async move {
+            if has_next {
+                tokio::time::sleep_until(stagger_until).await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+        let deadline_sleep = async move {
+            match deadline {
+                Some(at) => tokio::time::sleep_until(at).await,
+                None => std::future::pending::<()>().await,
+            }
+        };
+        tokio::pin!(stagger_sleep);
+        tokio::pin!(deadline_sleep);
+
+        tokio::select! {
+            biased;
+            joined = inflight.next(), if !inflight.is_empty() => {
+                match joined {
+                    Some((_addr, Ok(stream))) => return Ok(stream),
+                    Some((addr, Err(e))) => {
+                        last_err = Some(
+                            anyhow::Error::new(e).context(format!("连接 {addr} 失败"))
+                        );
+                        // 快速失败（ECONNREFUSED 等）立刻试下一个，不必等错峰。
+                        if next.is_some() {
+                            next_start = Instant::now();
+                        }
+                    }
+                    None => {}
+                }
+            }
+            _ = &mut stagger_sleep, if has_next => {}
+            _ = &mut deadline_sleep, if deadline.is_some() => {
+                let err = last_err.take().unwrap_or_else(|| anyhow!("建连超时"));
+                return Err(err.context(format!(
+                    "连接超时：已尝试 {started}/{total} 个地址，剩余预算已用完"
+                )));
+            }
+        }
+    }
+
+    let err = last_err.unwrap_or_else(|| anyhow!("所有地址都连接失败"));
+    Err(err.context(format!("{total} 个解析地址全部连接失败")))
+}
+
 /// 直连一个 `host:port`。
 ///
 /// 配了 `dns_server` 就通过自定义 DNS 拿到 **全部** A/AAAA 答案；没配仍走
-/// 系统 resolver。多个答案按顺序全部尝试，避免只取第一个地址时（典型是
-/// 先返回不可达的 A、可用的 AAAA 永远没机会）OIDC 直接失败。
-async fn connect_tcp(hostport: &str, opts: &Options) -> Result<TcpStream> {
+/// 系统 resolver。多答案交给 [`connect_happy_eyeballs`] 错峰并行，避免黑掉
+/// 首地址（典型是先返回不可达的 A）耗尽整个请求超时、后面的可用 AAAA 永远
+/// 没机会。所有尝试都受 `deadline` 这一份剩余预算约束。
+async fn connect_tcp(hostport: &str, opts: &Options, deadline: Instant) -> Result<TcpStream> {
     let addrs = crate::dns::resolve_all_with(&opts.dns_server, hostport)
         .await
         .with_context(|| format!("解析 {hostport} 失败"))?;
     if addrs.is_empty() {
         bail!("解析 {hostport} 没有返回任何地址");
     }
-    let mut last_err = None;
-    for addr in addrs {
-        match TcpStream::connect(addr).await {
-            Ok(s) => {
-                s.set_nodelay(true).ok();
-                return Ok(s);
-            }
-            Err(e) => last_err = Some((addr, e)),
-        }
-    }
-    let (addr, e) = last_err.expect("addrs 非空，循环至少执行一次");
-    Err(anyhow::Error::from(e))
-        .with_context(|| format!("连接 {addr} 失败（{hostport} 的全部解析地址均不可达）"))
+    let stream = connect_happy_eyeballs(&addrs, Some(deadline))
+        .await
+        .with_context(|| format!("连接 {hostport} 失败（全部解析地址均不可达或超出剩余预算）"))?;
+    stream.set_nodelay(true).ok();
+    Ok(stream)
 }
 
 /// 连到代理。
@@ -254,7 +377,12 @@ async fn connect_tcp(hostport: &str, opts: &Options) -> Result<TcpStream> {
 ///
 /// 其它 scheme 会**明确报错**而不是悄悄直连 —— 静默直连会绕过用户刻意
 /// 配置的网络路径，属于安全上的意外。
-async fn connect_via_proxy(hostport: &str, target: &Url, opts: &Options) -> Result<BoxStream> {
+async fn connect_via_proxy(
+    hostport: &str,
+    target: &Url,
+    opts: &Options,
+    deadline: Instant,
+) -> Result<BoxStream> {
     let proxy = Url::parse(&opts.proxy_url)?;
     let scheme = proxy.raw_scheme.as_str();
     if scheme.eq_ignore_ascii_case("socks5") || scheme.eq_ignore_ascii_case("socks5h") {
@@ -262,14 +390,21 @@ async fn connect_via_proxy(hostport: &str, target: &Url, opts: &Options) -> Resu
         // （含用户名/密码认证、IPv4/IPv6/域名）；域名交给代理解析。
         let target_port = target.port.unwrap_or(if target.tls { 443 } else { 80 });
         let proxy_port = proxy.port.unwrap_or(1080);
-        return crate::net_proxy::connect(&opts.proxy_url, &target.host, target_port, None)
-            .await
-            .with_context(|| {
-                format!(
-                    "经 SOCKS5 代理 {}:{} 连接 {}:{} 失败",
-                    proxy.host, proxy_port, target.host, target_port
-                )
-            });
+        return crate::net_proxy::connect_with_deadline(
+            &opts.proxy_url,
+            &target.host,
+            target_port,
+            None,
+            &opts.dns_server,
+            Some(deadline),
+        )
+        .await
+        .with_context(|| {
+            format!(
+                "经 SOCKS5 代理 {}:{} 连接 {}:{} 失败",
+                proxy.host, proxy_port, target.host, target_port
+            )
+        });
     }
     if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
         bail!(
@@ -280,7 +415,7 @@ async fn connect_via_proxy(hostport: &str, target: &Url, opts: &Options) -> Resu
     }
     let pport = proxy.port.unwrap_or(if proxy.tls { 443 } else { 80 });
     let mut stream: BoxStream =
-        Box::pin(connect_tcp(&format!("{}:{}", proxy.host, pport), opts).await?);
+        Box::pin(connect_tcp(&host_port(&proxy.host, pport), opts, deadline).await?);
     if proxy.tls {
         let name = rustls::pki_types::ServerName::try_from(proxy.host.clone())
             .map_err(|e| anyhow!("无效的代理主机名 {}：{e:?}", proxy.host))?;
@@ -312,6 +447,16 @@ async fn connect_via_proxy(hostport: &str, target: &Url, opts: &Options) -> Resu
         }
     }
     Ok(stream)
+}
+
+/// 把 `host` + `port` 拼成 resolver / CONNECT 可接受的字符串（IPv6 加方括号）。
+fn host_port(host: &str, port: u16) -> String {
+    let host = host.trim();
+    if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
 }
 
 /// 读满整个响应（到 EOF）。
@@ -823,5 +968,165 @@ mod tests {
         ] {
             assert!(Url::parse(ok).is_ok(), "正常 URL 被误拒：{ok}");
         }
+    }
+
+    // ------------------------------------------------------------------
+    // Round 10：多地址 Happy Eyeballs（黑洞首地址 + 错峰 + 共享 deadline）
+    // ------------------------------------------------------------------
+
+    /// 最小 UDP DNS 应答器：A 查询返回 `a_records`，AAAA 返回空。
+    async fn spawn_mock_dns_a(a_records: &'static [&'static str]) -> SocketAddr {
+        use tokio::net::UdpSocket;
+
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = sock.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 4096];
+            loop {
+                let Ok((n, peer)) = sock.recv_from(&mut buf).await else {
+                    break;
+                };
+                let query = &buf[..n];
+                if query.len() < 12 {
+                    continue;
+                }
+                let mut pos = 12;
+                while pos < query.len() && query[pos] != 0 {
+                    pos += 1 + query[pos] as usize;
+                }
+                if pos + 5 > query.len() {
+                    continue;
+                }
+                let qtype = u16::from_be_bytes([query[pos + 1], query[pos + 2]]);
+                let question = &query[12..pos + 5];
+                let records: Vec<Vec<u8>> = if qtype == 1 {
+                    a_records
+                        .iter()
+                        .map(|s| s.parse::<std::net::Ipv4Addr>().unwrap().octets().to_vec())
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                let mut resp = Vec::new();
+                resp.extend_from_slice(&query[..2]);
+                resp.extend_from_slice(&0x8180u16.to_be_bytes());
+                resp.extend_from_slice(&1u16.to_be_bytes());
+                resp.extend_from_slice(&(records.len() as u16).to_be_bytes());
+                resp.extend_from_slice(&0u16.to_be_bytes());
+                resp.extend_from_slice(&0u16.to_be_bytes());
+                resp.extend_from_slice(question);
+                for rdata in records {
+                    resp.extend_from_slice(&[0xC0, 0x0C]);
+                    resp.extend_from_slice(&qtype.to_be_bytes());
+                    resp.extend_from_slice(&1u16.to_be_bytes()); // IN
+                    resp.extend_from_slice(&60u32.to_be_bytes());
+                    resp.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+                    resp.extend_from_slice(&rdata);
+                }
+                let _ = sock.send_to(&resp, peer).await;
+            }
+        });
+        addr
+    }
+
+    /// 在 `127.0.0.2:port` 上造一个**真黑洞** TCP 监听：`listen(0)` 的
+    /// accept 队列被一条不 accept 的填充连接占满，之后的新 SYN 在 Windows /
+    /// Linux 上都会挂到超时（而不是立刻 RST）。
+    async fn blackhole_listener(port: u16) -> (tokio::net::TcpListener, TcpStream) {
+        let sock = tokio::net::TcpSocket::new_v4().unwrap();
+        sock.bind(SocketAddr::from(([127, 0, 0, 2], port))).unwrap();
+        let listener = sock.listen(0).unwrap();
+        let filler = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        // 让三次握手与 accept 队列占位稳定下来，再让被测代码去连。
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        (listener, filler)
+    }
+
+    /// 回归（Round 10）：DNS 返回「黑洞 A 在前、可用 A 在后」时，旧实现
+    /// 在首地址上串行等到整个请求超时（默认 20 秒），第二个地址永远没机会。
+    /// 现在 250ms 错峰后必须连上第二个地址并拿到 HTTP 响应。
+    #[tokio::test]
+    async fn blackhole_first_address_falls_back_to_live_second() {
+        let live_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = live_listener.local_addr().unwrap().port();
+        let (bh_listener, _filler) = blackhole_listener(port).await;
+        let dns = spawn_mock_dns_a(&["127.0.0.2", "127.0.0.1"]).await;
+
+        let server = tokio::spawn(async move {
+            let (mut s, _) = live_listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = s.read(&mut buf).await;
+            s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                .await
+                .unwrap();
+        });
+
+        let opts = Options {
+            dns_server: dns.to_string(),
+            timeout_secs: 3,
+            ..Default::default()
+        };
+        let url = format!("http://blackhole-first.invalid:{port}/");
+        let started = Instant::now();
+        let resp = tokio::time::timeout(Duration::from_secs(5), get(&url, &[], &opts))
+            .await
+            .expect("Happy Eyeballs 不应等到测试外层超时")
+            .expect("黑洞首地址后应回退到第二个 A");
+        assert_eq!(resp.status, 200);
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "首地址黑洞不能拖满 3 秒请求超时（实际 {elapsed:?}）"
+        );
+        server.await.unwrap();
+        drop(bh_listener);
+    }
+
+    /// 全是黑洞时整组共享同一个 deadline：必须按剩余预算返回超时，而不是
+    /// 每个地址各等一份完整超时（那会远超 deadline），也不能把剩余预算耗尽
+    /// 之后才返回。
+    #[tokio::test]
+    async fn happy_eyeballs_shares_one_deadline_across_addresses() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_for_dial = attempts.clone();
+        let addrs: Vec<SocketAddr> = vec![
+            "192.0.2.1:65000".parse().unwrap(),
+            "192.0.2.2:65000".parse().unwrap(),
+            "192.0.2.3:65000".parse().unwrap(),
+        ];
+        let started = Instant::now();
+        let deadline = started + Duration::from_millis(600);
+        let err = connect_happy_eyeballs_with(
+            addrs,
+            Some(deadline),
+            HAPPY_EYEBALLS_STAGGER,
+            move |addr| {
+                attempts_for_dial.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async move {
+                    // 模拟黑洞：一直不返回，直到整组 deadline 取消。
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                    (addr, Ok(TcpStream::connect(addr).await.unwrap()))
+                })
+            },
+        )
+        .await
+        .expect_err("全黑洞地址必须按共享 deadline 超时");
+        let elapsed = started.elapsed();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("超时"), "错误应说明超时：{msg}");
+        assert!(
+            elapsed >= Duration::from_millis(500) && elapsed < Duration::from_secs(2),
+            "应在共享 deadline 附近返回（实际 {elapsed:?}）"
+        );
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            3,
+            "错峰应让三个地址都在 deadline 前得到尝试机会"
+        );
     }
 }

@@ -18,12 +18,9 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use nfrp_common::{
-    frp::{
-        conn::FrpConn,
-        msg::{FrpMessage, Ping, UdpAddr, UdpPacket},
-    },
-    util,
+use nfrp_common::frp::{
+    conn::FrpConn,
+    msg::{FrpMessage, Ping, UdpAddr, UdpPacket},
 };
 use tokio::{net::UdpSocket, sync::mpsc, time::interval};
 use tracing::{debug, info};
@@ -47,8 +44,10 @@ pub async fn run(
     proxy_name: String,
     // 单报文缓冲上限（官方 frpc 的 `udpPacketSize`）
     packet_size: usize,
+    // `dnsServer`：解析内网 UDP 目标主机名时使用（空 = 系统 resolver）
+    dns_server: &str,
 ) -> Result<()> {
-    let local: SocketAddr = util::resolve_addr(&local_addr)
+    let local: SocketAddr = nfrp_common::dns::resolve_addr_with(dns_server, &local_addr)
         .await
         .with_context(|| format!("解析内网 UDP 地址 {local_addr} 失败"))?;
     info!(proxy = %proxy_name, %local, "UDP 工作连接已建立");

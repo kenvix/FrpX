@@ -23,7 +23,6 @@ use nfrp_common::{
     proxy_protocol, throttle, util,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
 use tracing::debug;
 
 use crate::{
@@ -253,18 +252,23 @@ async fn peek_nat_hole_sid(
 async fn build_proxy_header(
     start: &nfrp_common::frp::msg::StartWorkConn,
     ver: &str,
+    dns_server: &str,
 ) -> Result<(SocketAddr, SocketAddr, Vec<u8>)> {
     let dst_ip = if start.dst_addr.trim().is_empty() {
         "127.0.0.1".to_string()
     } else {
         start.dst_addr.clone()
     };
-    let src = util::resolve_addr(&format!("{}:{}", start.src_addr, start.src_port))
-        .await
-        .with_context(|| format!("解析 PROXY 头源地址 {} 失败", start.src_addr))?;
-    let dst = util::resolve_addr(&format!("{}:{}", dst_ip, start.dst_port))
-        .await
-        .with_context(|| format!("解析 PROXY 头目的地址 {dst_ip} 失败"))?;
+    let src = nfrp_common::dns::resolve_addr_with(
+        dns_server,
+        &format!("{}:{}", start.src_addr, start.src_port),
+    )
+    .await
+    .with_context(|| format!("解析 PROXY 头源地址 {} 失败", start.src_addr))?;
+    let dst =
+        nfrp_common::dns::resolve_addr_with(dns_server, &format!("{}:{}", dst_ip, start.dst_port))
+            .await
+            .with_context(|| format!("解析 PROXY 头目的地址 {dst_ip} 失败"))?;
     let head = proxy_protocol::encode(&src, &dst, ver)
         .with_context(|| format!("生成 PROXY {ver} 头失败"))?;
     Ok((src, dst, head))
@@ -381,6 +385,7 @@ async fn work_conn_flow(
             proxy.local_addr.clone(),
             proxy_name.to_string(),
             nfrp_common::config::clamp_udp_packet_size(link.cfg.udp_packet_size),
+            &link.cfg.dns_server,
         )
         .await;
     }
@@ -394,9 +399,12 @@ async fn work_conn_flow(
         let src = if start.src_addr.is_empty() || start.src_port == 0 {
             None
         } else {
-            util::resolve_addr(&format!("{}:{}", start.src_addr, start.src_port))
-                .await
-                .ok()
+            nfrp_common::dns::resolve_addr_with(
+                &link.cfg.dns_server,
+                &format!("{}:{}", start.src_addr, start.src_port),
+            )
+            .await
+            .ok()
         };
         let ctx = plugin::Ctx {
             proxy_name: &start.proxy_name,
@@ -425,13 +433,10 @@ async fn work_conn_flow(
     }
 
     let local_addr = &proxy.local_addr;
-    let local = util::resolve_addr(local_addr)
-        .await
-        .with_context(|| format!("解析内网地址 {local_addr} 失败"))?;
-    let mut local_stream = TcpStream::connect(local)
-        .await
-        .with_context(|| format!("连接内网服务 {local} 失败"))?;
-    local_stream.set_nodelay(true).ok();
+    let (local, mut local_stream) =
+        crate::dial::connect_resolved(local_addr, &link.cfg.dns_server, None)
+            .await
+            .with_context(|| format!("连接内网服务 {local_addr} 失败"))?;
 
     debug!(proxy = %start.proxy_name, %local, "工作连接已建立，开始转发");
 
@@ -464,7 +469,7 @@ async fn work_conn_flow(
                 "服务端没下发来源地址（官方 frps 才有），PROXY 头跳过"
             );
         } else {
-            let (src, dst, head) = build_proxy_header(&start, ver).await?;
+            let (src, dst, head) = build_proxy_header(&start, ver, &link.cfg.dns_server).await?;
             local_stream
                 .write_all(&head)
                 .await
@@ -901,7 +906,7 @@ mod tests {
             ..Default::default()
         };
 
-        let (src, dst, v1) = build_proxy_header(&start, "v1")
+        let (src, dst, v1) = build_proxy_header(&start, "v1", "")
             .await
             .expect("IPv6 来源 + 空 dst 必须能编出 v1 头");
         assert_eq!(src, "[2001:db8::1]:1234".parse::<SocketAddr>().unwrap());
@@ -915,7 +920,7 @@ mod tests {
             "PROXY TCP6 2001:db8::1 ::ffff:127.0.0.1 1234 443\r\n"
         );
 
-        let (_, _, v2) = build_proxy_header(&start, "v2")
+        let (_, _, v2) = build_proxy_header(&start, "v2", "")
             .await
             .expect("IPv6 来源 + 空 dst 必须能编出 v2 头");
         assert_eq!(v2[13], 0x21, "STREAM + AF_INET6");
@@ -940,10 +945,87 @@ mod tests {
             dst_port: 443,
             ..Default::default()
         };
-        let (_, _, v1m) = build_proxy_header(&mapped, "v1").await.unwrap();
+        let (_, _, v1m) = build_proxy_header(&mapped, "v1", "").await.unwrap();
         assert_eq!(
             String::from_utf8(v1m).unwrap(),
             "PROXY TCP4 192.0.2.10 127.0.0.1 45678 443\r\n"
+        );
+    }
+
+    /// 最小 UDP DNS 应答器：A 查询返回 `a_records`，AAAA 返回空。
+    async fn spawn_mock_dns_a(a_records: &'static [&'static str]) -> SocketAddr {
+        let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = sock.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 4096];
+            loop {
+                let Ok((n, peer)) = sock.recv_from(&mut buf).await else {
+                    break;
+                };
+                let query = &buf[..n];
+                if query.len() < 12 {
+                    continue;
+                }
+                let mut pos = 12;
+                while pos < query.len() && query[pos] != 0 {
+                    pos += 1 + query[pos] as usize;
+                }
+                if pos + 5 > query.len() {
+                    continue;
+                }
+                let qtype = u16::from_be_bytes([query[pos + 1], query[pos + 2]]);
+                let question = &query[12..pos + 5];
+                let records: Vec<Vec<u8>> = if qtype == 1 {
+                    a_records
+                        .iter()
+                        .map(|s| s.parse::<std::net::Ipv4Addr>().unwrap().octets().to_vec())
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                let mut resp = Vec::new();
+                resp.extend_from_slice(&query[..2]);
+                resp.extend_from_slice(&0x8180u16.to_be_bytes());
+                resp.extend_from_slice(&1u16.to_be_bytes());
+                resp.extend_from_slice(&(records.len() as u16).to_be_bytes());
+                resp.extend_from_slice(&0u16.to_be_bytes());
+                resp.extend_from_slice(&0u16.to_be_bytes());
+                resp.extend_from_slice(question);
+                for rdata in records {
+                    resp.extend_from_slice(&[0xC0, 0x0C]);
+                    resp.extend_from_slice(&qtype.to_be_bytes());
+                    resp.extend_from_slice(&1u16.to_be_bytes());
+                    resp.extend_from_slice(&60u32.to_be_bytes());
+                    resp.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+                    resp.extend_from_slice(&rdata);
+                }
+                let _ = sock.send_to(&resp, peer).await;
+            }
+        });
+        addr
+    }
+
+    /// 回归（Round 10）：PROXY 头里的源 / 目的地址原先走系统 DNS；
+    /// 配了 `dnsServer` 后，只在自定义 DNS 里能解析的主机名也必须解析成功。
+    #[tokio::test]
+    async fn proxy_header_hosts_use_dns_server() {
+        let dns = spawn_mock_dns_a(&["127.0.0.1"]).await;
+        let start = nfrp_common::frp::msg::StartWorkConn {
+            proxy_name: "alice.tcp".into(),
+            src_addr: "src-only.invalid".into(),
+            src_port: 1234,
+            dst_addr: "dst-only.invalid".into(),
+            dst_port: 443,
+            ..Default::default()
+        };
+        let (src, dst, head) = build_proxy_header(&start, "v1", &dns.to_string())
+            .await
+            .expect("PROXY 头主机名应通过 dnsServer 解析");
+        assert_eq!(src, "127.0.0.1:1234".parse::<SocketAddr>().unwrap());
+        assert_eq!(dst, "127.0.0.1:443".parse::<SocketAddr>().unwrap());
+        assert_eq!(
+            String::from_utf8(head).unwrap(),
+            "PROXY TCP4 127.0.0.1 127.0.0.1 1234 443\r\n"
         );
     }
 }

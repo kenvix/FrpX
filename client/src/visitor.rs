@@ -512,6 +512,7 @@ pub async fn run(
     session_rx: watch::Receiver<Option<Arc<ClientSession>>>,
     cfg: VisitorConfig,
     user: Arc<String>,
+    dns_server: String,
 ) -> Result<()> {
     if cfg.server_name.is_empty() {
         bail!("visitor [{}] 未配置 server_name（目标代理名）", cfg.name);
@@ -546,7 +547,7 @@ pub async fn run(
     }
 
     let listen = format!("{}:{}", cfg.bind_addr, cfg.bind_port);
-    let addr = util::resolve_addr(&listen)
+    let addr = nfrp_common::dns::resolve_addr_with(&dns_server, &listen)
         .await
         .with_context(|| format!("解析 visitor 监听地址 {listen} 失败"))?;
 
@@ -1024,7 +1025,7 @@ mod tests {
             ..Default::default()
         };
         let user = Arc::new(format!("alice-{}", std::process::id()));
-        run(tx.subscribe(), cfg.clone(), user.clone())
+        run(tx.subscribe(), cfg.clone(), user.clone(), String::new())
             .await
             .expect("bindPort<=0 应只登记、不监听");
 
@@ -1325,9 +1326,14 @@ mod tests {
             bind_port: -1,
             ..Default::default()
         };
-        run(session_tx.subscribe(), fallback_cfg.clone(), user.clone())
-            .await
-            .expect("fallback visitor 应登记成功");
+        run(
+            session_tx.subscribe(),
+            fallback_cfg.clone(),
+            user.clone(),
+            String::new(),
+        )
+        .await
+        .expect("fallback visitor 应登记成功");
 
         let xtcp_cfg = VisitorConfig {
             name: unique("xtcp-slow"),
@@ -1474,5 +1480,93 @@ mod tests {
         );
         cfg.fallback_to.clear();
         assert_eq!(cfg.effective_fallback_timeout(), None);
+    }
+
+    /// 最小 UDP DNS 应答器：A 查询返回 `a_records`，AAAA 返回空。
+    async fn spawn_mock_dns_a(a_records: &'static [&'static str]) -> std::net::SocketAddr {
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = sock.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 4096];
+            loop {
+                let Ok((n, peer)) = sock.recv_from(&mut buf).await else {
+                    break;
+                };
+                let query = &buf[..n];
+                if query.len() < 12 {
+                    continue;
+                }
+                let mut pos = 12;
+                while pos < query.len() && query[pos] != 0 {
+                    pos += 1 + query[pos] as usize;
+                }
+                if pos + 5 > query.len() {
+                    continue;
+                }
+                let qtype = u16::from_be_bytes([query[pos + 1], query[pos + 2]]);
+                let question = &query[12..pos + 5];
+                let records: Vec<Vec<u8>> = if qtype == 1 {
+                    a_records
+                        .iter()
+                        .map(|s| s.parse::<std::net::Ipv4Addr>().unwrap().octets().to_vec())
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                let mut resp = Vec::new();
+                resp.extend_from_slice(&query[..2]);
+                resp.extend_from_slice(&0x8180u16.to_be_bytes());
+                resp.extend_from_slice(&1u16.to_be_bytes());
+                resp.extend_from_slice(&(records.len() as u16).to_be_bytes());
+                resp.extend_from_slice(&0u16.to_be_bytes());
+                resp.extend_from_slice(&0u16.to_be_bytes());
+                resp.extend_from_slice(question);
+                for rdata in records {
+                    resp.extend_from_slice(&[0xC0, 0x0C]);
+                    resp.extend_from_slice(&qtype.to_be_bytes());
+                    resp.extend_from_slice(&1u16.to_be_bytes());
+                    resp.extend_from_slice(&60u32.to_be_bytes());
+                    resp.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+                    resp.extend_from_slice(&rdata);
+                }
+                let _ = sock.send_to(&resp, peer).await;
+            }
+        });
+        addr
+    }
+
+    /// 回归（Round 10）：visitor 监听地址里的主机名原先走系统 DNS；
+    /// `dnsServer` 必须参与解析（只在自定义 DNS 里可解析的 `bind_addr` 也要能监听）。
+    #[tokio::test]
+    async fn visitor_listen_addr_uses_dns_server() {
+        let dns = spawn_mock_dns_a(&["127.0.0.1"]).await;
+        let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+        let (tx, _rx) = watch::channel::<Option<Arc<ClientSession>>>(None);
+        let cfg = VisitorConfig {
+            name: unique("dns-listen"),
+            visitor_type: "stcp".into(),
+            server_name: "echo".into(),
+            secret_key: "sk".into(),
+            bind_addr: "visitor-dns-only.invalid".into(),
+            bind_port: port as i32,
+            ..Default::default()
+        };
+        let user = Arc::new(format!("alice-{}", std::process::id()));
+        let task = tokio::spawn(run(tx.subscribe(), cfg, user, dns.to_string()));
+        let mut listening = false;
+        for _ in 0..60 {
+            if TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
+                listening = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            listening,
+            "visitor 应通过 dnsServer 解析 bind_addr 并在 127.0.0.1:{port} 上监听"
+        );
+        task.abort();
     }
 }

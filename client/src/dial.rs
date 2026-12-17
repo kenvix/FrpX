@@ -231,6 +231,40 @@ where
     }
 }
 
+/// 解析并连接一个普通内网目标地址（`local_addr` / P2P 数据面目标）。
+///
+/// 与 `dial_any` 的区别：不套 `connectServerLocalIP` / `dialServerKeepalive`
+/// （那是连服务端专用的），但同样：
+/// * 用 `dnsServer` 感知的 resolver 拿全部 A/AAAA 答案（空 = 系统 resolver）；
+/// * 多地址错峰 Happy Eyeballs，首地址黑洞时后面的地址 250ms 内就会启动；
+/// * 可选 `deadline` 与剩余预算共享（`None` = 保留原先不设超时的语义）。
+///
+/// 返回实际连上的地址与流，调用方日志里用前者。
+pub(crate) async fn connect_resolved(
+    addr: &str,
+    dns_server: &str,
+    deadline: Option<Instant>,
+) -> Result<(std::net::SocketAddr, TcpStream)> {
+    let addrs = nfrp_common::dns::resolve_all_with(dns_server, addr)
+        .await
+        .with_context(|| {
+            if dns_server.trim().is_empty() {
+                format!("解析内网地址 {addr} 失败")
+            } else {
+                format!("用自定义 DNS {dns_server} 解析内网地址 {addr} 失败")
+            }
+        })?;
+    let first = *addrs
+        .first()
+        .ok_or_else(|| anyhow!("解析内网地址 {addr} 没有返回任何地址"))?;
+    let stream = nfrp_common::httpc::connect_happy_eyeballs(&addrs, deadline)
+        .await
+        .with_context(|| format!("连接内网地址 {addr} 失败（全部解析地址均不可达）"))?;
+    stream.set_nodelay(true).ok();
+    let chosen = stream.peer_addr().unwrap_or(first);
+    Ok((chosen, stream))
+}
+
 /// 解析 `connectServerLocalIP`：接受 `IP`（端口补 0）或 `IP:端口`。
 ///
 /// 带方括号的 IPv6（`[::1]:0`）与裸 IPv6（`::1`，按整个字符串当地址解析、
@@ -326,14 +360,23 @@ pub(crate) async fn raw_connect(cfg: &ClientConfig) -> Result<BoxStream> {
             %server,
             "通过代理连接服务端"
         );
-        nfrp_common::net_proxy::connect(&cfg.proxy_url, &cfg.server_addr, cfg.server_port, None)
-            .await
-            .with_context(|| {
-                format!(
-                    "经代理 {} 连接服务端 {server} 失败",
-                    redact_proxy(&cfg.proxy_url)
-                )
-            })?
+        // 代理主机名同样走 `dnsServer`，并把整组拨号 deadline 交给它做
+        // Happy Eyeballs / 剩余预算约束（黑洞首地址不能耗光登录预算）。
+        nfrp_common::net_proxy::connect_with_deadline(
+            &cfg.proxy_url,
+            &cfg.server_addr,
+            cfg.server_port,
+            None,
+            &cfg.dns_server,
+            dial_by,
+        )
+        .await
+        .with_context(|| {
+            format!(
+                "经代理 {} 连接服务端 {server} 失败",
+                redact_proxy(&cfg.proxy_url)
+            )
+        })?
     };
 
     let name = if cfg.tls_server_name.is_empty() {
@@ -866,5 +909,81 @@ mod tests {
                 .expect("NLink 回退地址也应经 dnsServer 解析"),
             "192.0.2.1:27976".parse::<std::net::SocketAddr>().unwrap()
         );
+    }
+
+    /// 回归（Round 10）：`proxyURL` 的主机名原先由 net_proxy 用系统 DNS 解析，
+    /// `dnsServer` 不生效。mock DNS 返回「黑洞 A 在前、127.0.0.1 在后」，并
+    /// 起一个只回 200 的假 HTTP 代理：`raw_connect` 必须经自定义 DNS 连上它。
+    #[tokio::test]
+    async fn proxy_url_host_uses_dns_server() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy = listener.local_addr().unwrap();
+        let proxy_task = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 512];
+            while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = s.read(&mut tmp).await.unwrap();
+                assert!(n > 0, "代理客户端在发完 CONNECT 前就关闭了连接");
+                buf.extend_from_slice(&tmp[..n]);
+            }
+            let head = String::from_utf8_lossy(&buf);
+            assert!(
+                head.starts_with("CONNECT "),
+                "应收到 CONNECT 请求，实际：{head}"
+            );
+            s.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                .await
+                .unwrap();
+        });
+        let (dns_addr, _seen) = spawn_custom_multi_record_dns().await;
+        let cfg = ClientConfig {
+            server_addr: "example.com".into(),
+            server_port: 7000,
+            proxy_url: format!("http://proxy-dns-only.test:{}", proxy.port()),
+            dns_server: dns_addr.to_string(),
+            dial_server_timeout: 4,
+            tls_enable: false,
+            ..Default::default()
+        };
+        let started = Instant::now();
+        let _stream = tokio::time::timeout(Duration::from_secs(5), raw_connect(&cfg))
+            .await
+            .expect("proxyURL 主机名解析不应超时")
+            .expect("proxyURL 主机名应经 dnsServer 解析并连上 mock 代理");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "黑洞首地址不应吃光代理拨号预算（实际 {:?}）",
+            started.elapsed()
+        );
+        proxy_task.await.unwrap();
+    }
+
+    /// 回归（Round 10）：内网 `local_addr` 的主机名同样走 `dnsServer` 感知的
+    /// 多地址 Happy Eyeballs（`connect_resolved` 而不是系统 DNS 的首地址）。
+    #[tokio::test]
+    async fn local_target_host_uses_dns_server_and_falls_back() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let live = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                drop(stream);
+            }
+        });
+        let (dns_addr, _seen) = spawn_custom_multi_record_dns().await;
+        let (chosen, _stream) = tokio::time::timeout(
+            Duration::from_secs(5),
+            connect_resolved(
+                &format!("local-dns-only.test:{}", live.port()),
+                &dns_addr.to_string(),
+                None,
+            ),
+        )
+        .await
+        .expect("local_addr 解析不应超时")
+        .expect("local_addr 应能经 dnsServer 解析并回退到可达地址");
+        assert_eq!(chosen, live);
     }
 }

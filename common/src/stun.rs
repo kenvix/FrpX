@@ -48,7 +48,10 @@ const TIMEOUT: Duration = Duration::from_secs(3);
 ///
 /// 多个服务器时用 `,` 分隔，**逐个尝试**，第一个成功的就用它
 /// （官方 `nathole.Prepare` 也是传一个列表逐个试）。
-pub async fn probe(servers: &str) -> Result<SocketAddr> {
+///
+/// `dns_server` 是 frpc 的 `dnsServer`：解析 STUN 主机名时走它；留空沿用
+/// 系统 resolver。
+pub async fn probe(servers: &str, dns_server: &str) -> Result<SocketAddr> {
     let list: Vec<&str> = servers
         .split(',')
         .map(|s| s.trim())
@@ -60,7 +63,7 @@ pub async fn probe(servers: &str) -> Result<SocketAddr> {
 
     let mut last_err = None;
     for s in list {
-        match probe_one(s).await {
+        match probe_one(s, dns_server).await {
             Ok(addr) => return Ok(addr),
             Err(e) => last_err = Some(format!("{s}: {e:#}")),
         }
@@ -73,7 +76,7 @@ pub async fn probe(servers: &str) -> Result<SocketAddr> {
 
 /// 用调用方提供的 UDP socket 做 STUN 探测（保持本地端口不变，供官方
 /// NatHole 的 `Prepare`/后续打洞复用同一个 NAT 映射）。
-pub async fn probe_with(sock: &UdpSocket, servers: &str) -> Result<SocketAddr> {
+pub async fn probe_with(sock: &UdpSocket, servers: &str, dns_server: &str) -> Result<SocketAddr> {
     let list: Vec<&str> = servers
         .split(',')
         .map(|s| s.trim())
@@ -85,7 +88,7 @@ pub async fn probe_with(sock: &UdpSocket, servers: &str) -> Result<SocketAddr> {
     let mut last_err = None;
     for server in list {
         let result: Result<SocketAddr> = async {
-            let dst = crate::util::resolve_addr(server)
+            let dst = crate::dns::resolve_addr_with(dns_server, server)
                 .await
                 .with_context(|| format!("解析 STUN 服务器地址 {server} 失败"))?;
             let mut txn = [0u8; 12];
@@ -130,7 +133,11 @@ async fn probe_once(sock: &UdpSocket, dst: SocketAddr) -> Result<(SocketAddr, Op
 
 /// 像官方 `nathole.Discover` 一样：用同一个 socket 探测所有 STUN 服务器，
 /// 并跟随 OTHER-ADDRESS 获取第二个映射地址（用于 HardNAT 分类）。
-pub async fn probe_with_all(sock: &UdpSocket, servers: &str) -> Result<Vec<SocketAddr>> {
+pub async fn probe_with_all(
+    sock: &UdpSocket,
+    servers: &str,
+    dns_server: &str,
+) -> Result<Vec<SocketAddr>> {
     let list: Vec<&str> = servers
         .split(',')
         .map(|s| s.trim())
@@ -142,7 +149,7 @@ pub async fn probe_with_all(sock: &UdpSocket, servers: &str) -> Result<Vec<Socke
     let mut out = Vec::new();
     let mut last_err = None;
     for server in list {
-        let dst = match crate::util::resolve_addr(server).await {
+        let dst = match crate::dns::resolve_addr_with(dns_server, server).await {
             Ok(a) => a,
             Err(e) => {
                 last_err = Some(format!("{server}: {e:#}"));
@@ -174,8 +181,8 @@ pub async fn probe_with_all(sock: &UdpSocket, servers: &str) -> Result<Vec<Socke
     Ok(out)
 }
 
-async fn probe_one(server: &str) -> Result<SocketAddr> {
-    let dst = crate::util::resolve_addr(server)
+async fn probe_one(server: &str, dns_server: &str) -> Result<SocketAddr> {
+    let dst = crate::dns::resolve_addr_with(dns_server, server)
         .await
         .with_context(|| format!("解析 STUN 服务器地址 {server} 失败"))?;
     let sock = UdpSocket::bind(if dst.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" })
@@ -414,7 +421,107 @@ mod tests {
 
     #[tokio::test]
     async fn 空服务器列表要报错() {
-        let e = probe("  ,  ").await.unwrap_err();
+        let e = probe("  ,  ", "").await.unwrap_err();
         assert!(format!("{e:#}").contains("STUN"), "{e:#}");
+    }
+
+    /// 最小 UDP DNS 应答器：A 查询返回 `a_records`，AAAA 返回空。
+    async fn spawn_mock_dns_a(a_records: &'static [&'static str]) -> SocketAddr {
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = sock.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 4096];
+            loop {
+                let Ok((n, peer)) = sock.recv_from(&mut buf).await else {
+                    break;
+                };
+                let query = &buf[..n];
+                if query.len() < 12 {
+                    continue;
+                }
+                let mut pos = 12;
+                while pos < query.len() && query[pos] != 0 {
+                    pos += 1 + query[pos] as usize;
+                }
+                if pos + 5 > query.len() {
+                    continue;
+                }
+                let qtype = u16::from_be_bytes([query[pos + 1], query[pos + 2]]);
+                let question = &query[12..pos + 5];
+                let records: Vec<Vec<u8>> = if qtype == 1 {
+                    a_records
+                        .iter()
+                        .map(|s| s.parse::<Ipv4Addr>().unwrap().octets().to_vec())
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                let mut resp = Vec::new();
+                resp.extend_from_slice(&query[..2]);
+                resp.extend_from_slice(&0x8180u16.to_be_bytes());
+                resp.extend_from_slice(&1u16.to_be_bytes());
+                resp.extend_from_slice(&(records.len() as u16).to_be_bytes());
+                resp.extend_from_slice(&0u16.to_be_bytes());
+                resp.extend_from_slice(&0u16.to_be_bytes());
+                resp.extend_from_slice(question);
+                for rdata in records {
+                    resp.extend_from_slice(&[0xC0, 0x0C]);
+                    resp.extend_from_slice(&qtype.to_be_bytes());
+                    resp.extend_from_slice(&1u16.to_be_bytes());
+                    resp.extend_from_slice(&60u32.to_be_bytes());
+                    resp.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+                    resp.extend_from_slice(&rdata);
+                }
+                let _ = sock.send_to(&resp, peer).await;
+            }
+        });
+        addr
+    }
+
+    /// 回归（Round 10）：STUN 服务器主机名原先走 `util::resolve_addr`
+    /// （系统 DNS），`dnsServer` 不生效。自定义 DNS 解析出的地址必须用于
+    /// 发 Binding Request，并成功拿到映射地址。
+    #[tokio::test]
+    async fn stun_server_host_uses_configured_dns_server() {
+        let dns = spawn_mock_dns_a(&["127.0.0.1"]).await;
+        let stun_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let stun_addr = stun_sock.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut buf = [0u8; 1500];
+            let (_n, peer) = stun_sock.recv_from(&mut buf).await.unwrap();
+            let txn: [u8; 12] = buf[8..20].try_into().unwrap();
+            let ip = Ipv4Addr::new(203, 0, 113, 7);
+            let port = 54321u16;
+            let c = MAGIC_COOKIE.to_be_bytes();
+            let mut enc_ip = ip.octets();
+            for i in 0..4 {
+                enc_ip[i] ^= c[i];
+            }
+            let enc_port = port ^ ((MAGIC_COOKIE >> 16) as u16);
+            let mut attr = vec![0x00u8, 0x01];
+            attr.extend_from_slice(&enc_port.to_be_bytes());
+            attr.extend_from_slice(&enc_ip);
+            let mut resp = Vec::new();
+            resp.extend_from_slice(&BINDING_RESPONSE.to_be_bytes());
+            resp.extend_from_slice(&((attr.len() + 4) as u16).to_be_bytes());
+            resp.extend_from_slice(&MAGIC_COOKIE.to_be_bytes());
+            resp.extend_from_slice(&txn);
+            resp.extend_from_slice(&ATTR_XOR_MAPPED.to_be_bytes());
+            resp.extend_from_slice(&(attr.len() as u16).to_be_bytes());
+            resp.extend_from_slice(&attr);
+            stun_sock.send_to(&resp, peer).await.unwrap();
+        });
+
+        let got = probe(
+            &format!("stun-dns-only.invalid:{}", stun_addr.port()),
+            &dns.to_string(),
+        )
+        .await
+        .expect("STUN 主机名应通过 dnsServer 解析并得到映射地址");
+        assert_eq!(
+            got,
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7)), 54321)
+        );
+        server.await.unwrap();
     }
 }

@@ -363,6 +363,10 @@ pub struct P2PRoute {
     /// 是因为它要跨 task 共享（引用活不了那么久）。
     /// 空字符串 = 不做 STUN 探测。
     pub stun_servers: String,
+    /// 解析 `p2p_port`、STUN 服务器、NatHole 候选地址与内网 `local_addr` 用的
+    /// `dnsServer`（空字符串 = 系统 resolver）。从 `ClientConfig` 在 [`setup`]
+    /// 时拷贝，后续后台任务/工作连接都跟随它。
+    pub dns_server: String,
 }
 
 /// 建一套打洞中枢；`None` 表示配置里没开 P2P（xtcp 将只走中继）。
@@ -377,9 +381,12 @@ pub async fn setup(
     }
     let official = !cfg.nat_hole_stun_server.trim().is_empty();
     let addr = match cfg.p2p_port {
-        Some(port) => nfrp_common::util::resolve_addr(&format!("{}:{}", cfg.server_addr, port))
-            .await
-            .ok()?,
+        Some(port) => nfrp_common::dns::resolve_addr_with(
+            &cfg.dns_server,
+            &format!("{}:{}", cfg.server_addr, port),
+        )
+        .await
+        .ok()?,
         None if official => "0.0.0.0:0".parse().expect("固定任意地址必然合法"),
         None => return None,
     };
@@ -391,6 +398,7 @@ pub async fn setup(
             server_udp: addr,
             bus,
             stun_servers: cfg.nat_hole_stun_server.clone(),
+            dns_server: cfg.dns_server.clone(),
             transport: parse_transport(&cfg.xtcp_transport),
             predict_window: if cfg.xtcp_port_predict {
                 cfg.xtcp_predict_window.max(1)
@@ -532,11 +540,17 @@ async fn p2p_source_meta(
     src_port: u16,
     dst_addr: &str,
     dst_port: u16,
+    dns_server: &str,
 ) -> (Option<SocketAddr>, Option<SocketAddr>) {
     let src = if src_addr.trim().is_empty() || src_port == 0 {
         None
     } else {
-        match nfrp_common::util::resolve_addr(&format!("{}:{}", src_addr.trim(), src_port)).await {
+        match nfrp_common::dns::resolve_addr_with(
+            dns_server,
+            &format!("{}:{}", src_addr.trim(), src_port),
+        )
+        .await
+        {
             Ok(a) => Some(a),
             Err(e) => {
                 debug!("P2P 来源地址 {src_addr}:{src_port} 无法解析，跳过 PROXY 头：{e:#}");
@@ -555,10 +569,12 @@ async fn p2p_source_meta(
         (ip.to_string(), dst_port)
     });
     let dst = match dst {
-        Some((ip, port)) => match nfrp_common::util::resolve_addr(&format!("{ip}:{port}")).await {
-            Ok(a) => Some(a),
-            Err(_) => Some("127.0.0.1:0".parse().expect("硬编码的回落地址必然合法")),
-        },
+        Some((ip, port)) => {
+            match nfrp_common::dns::resolve_addr_with(dns_server, &format!("{ip}:{port}")).await {
+                Ok(a) => Some(a),
+                Err(_) => Some("127.0.0.1:0".parse().expect("硬编码的回落地址必然合法")),
+            }
+        }
         None => None,
     };
     (src, dst)
@@ -608,13 +624,10 @@ async fn handle_p2p_stream(
         return plug.serve(stream, Vec::new(), &ctx).await;
     }
 
-    let local_addr = nfrp_common::util::resolve_addr(&proxy.local_addr)
-        .await
-        .with_context(|| format!("解析内网地址 {} 失败", proxy.local_addr))?;
-    let mut local = tokio::net::TcpStream::connect(local_addr)
-        .await
-        .with_context(|| format!("连接内网服务 {local_addr} 失败"))?;
-    local.set_nodelay(true).ok();
+    let (_local_addr, mut local) =
+        crate::dial::connect_resolved(&proxy.local_addr, &cfg.dns_server, None)
+            .await
+            .with_context(|| format!("连接内网服务 {} 失败", proxy.local_addr))?;
     if let Some(ver) = proxy.proxy_protocol_version() {
         if let (Some(src), Some(dst)) = (meta.src, meta.dst) {
             let head = proxy_protocol::encode(&src, &dst, ver)?;
@@ -647,9 +660,12 @@ pub async fn serve_as_provider(
     let Some(port) = cfg.p2p_port else {
         bail!("收到打洞请求但未配置 p2p_port，忽略");
     };
-    let server_udp = nfrp_common::util::resolve_addr(&format!("{}:{}", cfg.server_addr, port))
-        .await
-        .with_context(|| format!("解析牵线地址 {}:{} 失败", cfg.server_addr, port))?;
+    let server_udp = nfrp_common::dns::resolve_addr_with(
+        &cfg.dns_server,
+        &format!("{}:{}", cfg.server_addr, port),
+    )
+    .await
+    .with_context(|| format!("解析牵线地址 {}:{} 失败", cfg.server_addr, port))?;
 
     let window = if cfg.xtcp_port_predict {
         cfg.xtcp_predict_window.max(1)
@@ -658,7 +674,14 @@ pub async fn serve_as_provider(
     };
     let stream = accept_as_provider(&server_udp, &m.sid, &proxy.secret_key, window).await?;
     debug!(proxy = %m.proxy_name, local = %proxy.local_addr, "P2P 已建立，交给共享后处理（健康检查/插件/PROXY/限流）");
-    let (src, dst) = p2p_source_meta(&m.src_addr, m.src_port, &m.dst_addr, m.dst_port).await;
+    let (src, dst) = p2p_source_meta(
+        &m.src_addr,
+        m.src_port,
+        &m.dst_addr,
+        m.dst_port,
+        &cfg.dns_server,
+    )
+    .await;
     let local_proxy_name = nfrp_common::util::strip_user_prefix(&cfg.user, &m.proxy_name);
     let meta = P2PStreamMeta {
         wire_proxy_name: m.proxy_name.clone(),
@@ -803,11 +826,11 @@ async fn private_visitor_stream(
 }
 
 /// 官方 NatHole 路径：与 frps 的 `pkg/nathole` 互通。
-async fn official_prepare(servers: &str) -> Result<(UdpSocket, Vec<String>)> {
+async fn official_prepare(servers: &str, dns_server: &str) -> Result<(UdpSocket, Vec<String>)> {
     let sock = UdpSocket::bind("0.0.0.0:0")
         .await
         .context("官方 NatHole：绑定本地 UDP 端口失败")?;
-    let addrs = nfrp_common::stun::probe_with_all(&sock, servers)
+    let addrs = nfrp_common::stun::probe_with_all(&sock, servers, dns_server)
         .await
         .context("官方 NatHole：STUN 探测失败")?;
     let mut mapped: Vec<String> = addrs.iter().map(ToString::to_string).collect();
@@ -827,8 +850,9 @@ async fn send_nathole_sid(
     txn: &str,
     key: &[u8],
     response: bool,
+    dns_server: &str,
 ) -> Result<()> {
-    let dst: SocketAddr = nfrp_common::util::resolve_addr(addr)
+    let dst: SocketAddr = nfrp_common::dns::resolve_addr_with(dns_server, addr)
         .await
         .with_context(|| format!("解析 NatHole 候选地址 {addr} 失败"))?;
     let msg = nfrp_common::frp::msg::NatHoleSid {
@@ -848,6 +872,7 @@ async fn official_make_hole(
     sock: UdpSocket,
     resp: &NatHoleResp,
     key: &[u8],
+    dns_server: &str,
 ) -> Result<(UdpSocket, SocketAddr)> {
     let b = &resp.detect_behavior;
     let role_sender = b.role == "sender";
@@ -878,7 +903,7 @@ async fn official_make_hole(
     }
     for a in &targets {
         for s in &socks {
-            if let Err(e) = send_nathole_sid(s, a, &resp.sid, &txn, key, false).await {
+            if let Err(e) = send_nathole_sid(s, a, &resp.sid, &txn, key, false, dns_server).await {
                 debug!("NatHole 探测发送失败 {a}: {e:#}");
             }
         }
@@ -895,7 +920,8 @@ async fn official_make_hole(
                 for p in (r.from as u16)..=(r.to.min(65535) as u16) {
                     let addr = format!("{ip}:{p}");
                     for s in &socks {
-                        let _ = send_nathole_sid(s, &addr, &resp.sid, &txn, key, false).await;
+                        let _ = send_nathole_sid(s, &addr, &resp.sid, &txn, key, false, dns_server)
+                            .await;
                     }
                     tokio::time::sleep(Duration::from_millis(2)).await;
                 }
@@ -926,6 +952,7 @@ async fn official_make_hole(
                             &txn,
                             key,
                             false,
+                            dns_server,
                         )
                         .await;
                     }
@@ -1001,7 +1028,7 @@ async fn official_visitor_session(
     target: &str,
     secret_key: &str,
 ) -> Result<P2PSession> {
-    let (sock, mapped) = official_prepare(&route.stun_servers).await?;
+    let (sock, mapped) = official_prepare(&route.stun_servers, &route.dns_server).await?;
     let txn = nfrp_common::util::new_run_id();
     let ts = nfrp_common::util::now_unix_secs() as i64;
     let req = NatHoleVisitor {
@@ -1028,7 +1055,7 @@ async fn official_visitor_session(
         bail!("NatHole 响应没有候选地址");
     }
     let key = secret_key.as_bytes();
-    let (sock, raddr) = official_make_hole(sock, &resp, key).await?;
+    let (sock, raddr) = official_make_hole(sock, &resp, key, &route.dns_server).await?;
     route.bus.report(&resp.sid, true);
     info!(peer = %raddr, sid = %resp.sid, protocol = %resp.protocol, "官方 NatHole 打洞成功");
 
@@ -1080,7 +1107,7 @@ pub async fn official_provider(
     start: &nfrp_common::frp::msg::StartWorkConn,
     limiter: Option<Arc<SharedLimiter>>,
 ) -> Result<()> {
-    let (sock, mapped) = official_prepare(&route.stun_servers).await?;
+    let (sock, mapped) = official_prepare(&route.stun_servers, &route.dns_server).await?;
     let txn = nfrp_common::util::new_run_id();
     let wire_proxy_name = if cfg.user.is_empty() {
         proxy.name.clone()
@@ -1108,7 +1135,7 @@ pub async fn official_provider(
         bail!("官方 NatHole 响应没有候选地址");
     }
     let key = proxy.secret_key.as_bytes();
-    let (sock, raddr) = match official_make_hole(sock, &resp, key).await {
+    let (sock, raddr) = match official_make_hole(sock, &resp, key, &route.dns_server).await {
         Ok(v) => v,
         Err(e) => {
             route.bus.report(&resp.sid, false);
@@ -1227,6 +1254,7 @@ async fn official_handle_stream(
         start.src_port,
         &start.dst_addr,
         start.dst_port,
+        &cfg.dns_server,
     )
     .await;
     let meta = P2PStreamMeta {
@@ -1840,7 +1868,7 @@ async fn stun_mapped_addr(route: &P2PRoute) -> Vec<String> {
     if servers.is_empty() {
         return Vec::new();
     }
-    match nfrp_common::stun::probe(servers).await {
+    match nfrp_common::stun::probe(servers, &route.dns_server).await {
         Ok(addr) => {
             tracing::debug!(%addr, "STUN 探测到公网映射地址");
             vec![addr.to_string()]
@@ -2629,7 +2657,7 @@ mod tests {
     /// v1 必须是 `TCP6 ... ::ffff:127.0.0.1`，v2 必须是 `AF_INET6`。
     #[tokio::test]
     async fn p2p_proxy_header_supports_ipv6_with_empty_dst() {
-        let (src, dst) = p2p_source_meta("2001:db8::1", 1234, "", 0).await;
+        let (src, dst) = p2p_source_meta("2001:db8::1", 1234, "", 0, "").await;
         let src = src.expect("IPv6 来源地址应能解析");
         let dst = dst.expect("空 dst 应回落 127.0.0.1");
         assert_eq!(src, "[2001:db8::1]:1234".parse::<SocketAddr>().unwrap());
@@ -2650,5 +2678,145 @@ mod tests {
             Some("[::ffff:127.0.0.1]:0".parse::<SocketAddr>().unwrap()),
             "v2 解码后 IPv4 一侧是 IPv4-mapped IPv6"
         );
+    }
+
+    /// 最小 UDP DNS 应答器：A 查询返回 `a_records`，AAAA 返回空。
+    async fn spawn_mock_dns_a(a_records: &'static [&'static str]) -> SocketAddr {
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = sock.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 4096];
+            loop {
+                let Ok((n, peer)) = sock.recv_from(&mut buf).await else {
+                    break;
+                };
+                let query = &buf[..n];
+                if query.len() < 12 {
+                    continue;
+                }
+                let mut pos = 12;
+                while pos < query.len() && query[pos] != 0 {
+                    pos += 1 + query[pos] as usize;
+                }
+                if pos + 5 > query.len() {
+                    continue;
+                }
+                let qtype = u16::from_be_bytes([query[pos + 1], query[pos + 2]]);
+                let question = &query[12..pos + 5];
+                let records: Vec<Vec<u8>> = if qtype == 1 {
+                    a_records
+                        .iter()
+                        .map(|s| s.parse::<std::net::Ipv4Addr>().unwrap().octets().to_vec())
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                let mut resp = Vec::new();
+                resp.extend_from_slice(&query[..2]);
+                resp.extend_from_slice(&0x8180u16.to_be_bytes());
+                resp.extend_from_slice(&1u16.to_be_bytes());
+                resp.extend_from_slice(&(records.len() as u16).to_be_bytes());
+                resp.extend_from_slice(&0u16.to_be_bytes());
+                resp.extend_from_slice(&0u16.to_be_bytes());
+                resp.extend_from_slice(question);
+                for rdata in records {
+                    resp.extend_from_slice(&[0xC0, 0x0C]);
+                    resp.extend_from_slice(&qtype.to_be_bytes());
+                    resp.extend_from_slice(&1u16.to_be_bytes());
+                    resp.extend_from_slice(&60u32.to_be_bytes());
+                    resp.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+                    resp.extend_from_slice(&rdata);
+                }
+                let _ = sock.send_to(&resp, peer).await;
+            }
+        });
+        addr
+    }
+
+    /// 回归（Round 10）：`p2p_port` 对应的服务端主机名原先走系统 DNS；
+    /// 只在自定义 DNS 里可解析的域名必须能经 `dnsServer` 解析出来。
+    #[tokio::test]
+    async fn p2p_setup_resolves_p2p_port_with_dns_server() {
+        let dns = spawn_mock_dns_a(&["127.0.0.1"]).await;
+        let cfg = ClientConfig {
+            server_addr: "p2p-dns-only.invalid".into(),
+            p2p_port: Some(33446),
+            dns_server: dns.to_string(),
+            ..Default::default()
+        };
+        let (route, _punch_rx) = setup(&cfg)
+            .await
+            .expect("p2p setup 应能通过 dnsServer 解析 p2p_port");
+        assert_eq!(
+            route.server_udp,
+            "127.0.0.1:33446".parse::<SocketAddr>().unwrap()
+        );
+        assert_eq!(
+            route.dns_server,
+            dns.to_string(),
+            "P2PRoute 必须携带 dnsServer，供后续 STUN / 候选地址 / local_addr 使用"
+        );
+    }
+
+    /// 回归（Round 10）：P2P 数据面的 `local_addr` 主机名原先走系统 DNS；
+    /// 经 `dnsServer` 解析后必须能连上只在自定义 DNS 里的后端。
+    #[tokio::test]
+    async fn p2p_local_addr_host_uses_dns_server() {
+        let dns = spawn_mock_dns_a(&["127.0.0.1"]).await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend = listener.local_addr().unwrap();
+        let backend_task = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4];
+            s.read_exact(&mut buf).await.unwrap();
+            assert_eq!(&buf, b"ping");
+            s.write_all(b"pong").await.unwrap();
+        });
+
+        let cfg = ClientConfig {
+            dns_server: dns.to_string(),
+            ..Default::default()
+        };
+        let proxy = ProxyConfig {
+            name: "p2p-dns-local".into(),
+            proxy_type: "xtcp".into(),
+            secret_key: "sk".into(),
+            local_addr: format!("p2p-local-dns-only.invalid:{}", backend.port()),
+            ..Default::default()
+        };
+        let health = crate::health::Monitor::start(&cfg);
+        let meta = P2PStreamMeta {
+            wire_proxy_name: "alice.p2p-dns-local".into(),
+            src: None,
+            dst: None,
+        };
+        let limiter: Option<Arc<SharedLimiter>> = None;
+        let (mut client, server) = tokio::io::duplex(1024);
+        let task = tokio::spawn(async move {
+            handle_p2p_stream(
+                Box::pin(server),
+                &cfg,
+                &proxy,
+                "p2p-dns-local",
+                &health,
+                &limiter,
+                &meta,
+            )
+            .await
+        });
+
+        client.write_all(b"ping").await.unwrap();
+        let mut got = [0u8; 4];
+        tokio::time::timeout(Duration::from_secs(3), client.read_exact(&mut got))
+            .await
+            .expect("等 pong 超时")
+            .expect("读 pong 失败");
+        assert_eq!(&got, b"pong");
+        drop(client);
+        let _ = tokio::time::timeout(Duration::from_secs(3), task)
+            .await
+            .expect("handle_p2p_stream 收尾超时")
+            .expect("handle_p2p_stream panic");
+        backend_task.await.unwrap();
     }
 }

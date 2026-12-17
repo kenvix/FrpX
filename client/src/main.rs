@@ -286,8 +286,9 @@ async fn main() -> Result<()> {
         let rx = session_rx.clone();
         let v = v.clone();
         let user = Arc::new(cfg.user.clone());
+        let dns_server = cfg.dns_server.clone();
         tokio::spawn(async move {
-            if let Err(e) = visitor::run(rx, v, user).await {
+            if let Err(e) = visitor::run(rx, v, user, dns_server).await {
                 error!("visitor [{name}] 退出：{e:#}");
             }
         });
