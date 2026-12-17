@@ -525,14 +525,21 @@ async fn proxy_accept_loop(listener: TcpListener, remote_port: u16, registry: Ar
                     let nlink_rt = registry.nlink();
                     if let Some(rule) = nlink_rt.knock_rule(remote_port) {
                         if !nlink_rt.knock.is_allowed(peer.ip(), remote_port) {
-                            let mut probe = stream;
-                            let _ = crate::nlink::try_knock(
-                                &mut probe,
-                                rule,
-                                peer.ip(),
-                                &nlink_rt.knock,
-                            )
-                            .await;
+                            let rule = rule.clone();
+                            let knock_rt = nlink_rt.clone();
+                            let peer_ip = peer.ip();
+                            // 不能内联 await 2s：一个沉默连接会堵住 accept 循环，
+                            // 连已放行/正在敲门的其他连接也被拖住。
+                            tokio::spawn(async move {
+                                let mut probe = stream;
+                                let _ = crate::nlink::try_knock(
+                                    &mut probe,
+                                    &rule,
+                                    peer_ip,
+                                    &knock_rt.knock,
+                                )
+                                .await;
+                            });
                             debug!(%peer, port = remote_port, "未敲门的连接已关闭");
                             continue;
                         }

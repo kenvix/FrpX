@@ -551,7 +551,10 @@ async fn serve_conn(
     // 这里把 OIDC 的 subject 绑定到 `reg.client`（VirtualNet 的会话标识），
     //   与普通控制连接绑定到 run_id 是同一个道理 —— 不能让"曾在别处登录过的
     //   subject"给本次注册背书。
-    if let Err(e) = sec.verify_login(&reg.token, reg.timestamp, &reg.client) {
+    // OIDC subject binding 用服务端生成的一次性 key，不能拿客户端自报的
+    // reg.client 当 key（会覆盖其他控制会话的 subject 绑定，且永不释放）。
+    let auth_binding = format!("vnet-{}", nfrp_common::util::new_run_id());
+    if let Err(e) = sec.verify_login(&reg.token, reg.timestamp, &auth_binding) {
         let _ = write_resp(&mut stream, &VnetRegisterResp::denied("认证失败")).await;
         // 审计里只写"失败"，不回显凭证，也不给攻击者更多信息
         sec.audit.record(
@@ -634,6 +637,8 @@ async fn serve_conn(
         hub: hub.clone(),
         client: session_key.clone(),
         generation: joined.generation,
+        security: sec.clone(),
+        binding: auth_binding,
     };
 
     let resp = VnetRegisterResp {
@@ -751,11 +756,14 @@ struct JoinGuard {
     hub: Arc<VnetHub>,
     client: SessionKey,
     generation: u64,
+    security: Arc<crate::guard::SecurityContext>,
+    binding: String,
 }
 
 impl Drop for JoinGuard {
     fn drop(&mut self) {
         self.hub.leave_if_current(&self.client, self.generation);
+        self.security.forget_session(&self.binding);
         debug!(client = %self.client, "VirtualNet 客户端已离开，地址与路由已回收");
     }
 }
@@ -1225,6 +1233,8 @@ mod tests {
             hub: h.clone(),
             client: key.clone(),
             generation: j1.generation,
+            security: Arc::new(crate::guard::SecurityContext::default()),
+            binding: String::new(),
         };
 
         let j2 = h.join(&key, None, tx2).expect("新连接接手");

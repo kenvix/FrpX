@@ -167,15 +167,18 @@ impl Bridge {
         match self.in_tls.clone() {
             None => self.run(stream, ctx).await,
             Some(cfg) => {
-                let accepted = TlsAcceptor::from(cfg)
-                    .accept(stream)
-                    .await
-                    .with_context(|| {
-                        format!(
-                            "代理 [{}] 的入站 TLS 握手失败（客户端是不是没按 TLS 连？）",
-                            ctx.proxy_name
-                        )
-                    })?;
+                let accepted = tokio::time::timeout(
+                    Duration::from_secs(60),
+                    TlsAcceptor::from(cfg).accept(stream),
+                )
+                .await
+                .map_err(|_| anyhow!("入站 TLS 握手超时（60 秒）"))?
+                .with_context(|| {
+                    format!(
+                        "代理 [{}] 的入站 TLS 握手失败（客户端是不是没按 TLS 连？）",
+                        ctx.proxy_name
+                    )
+                })?;
                 self.run(accepted, ctx).await
             }
         }
@@ -248,19 +251,14 @@ impl Bridge {
     {
         let mut fut = std::pin::pin!(fut);
         loop {
-            // 关键顺序：先看缓冲，再进 select!。
-            //   缓冲里有数据说明对端活着、且那批字节已经安全落在 io.buf 里，
-            //   继续 select! 只会让 watch_closed 立刻返回 ⇒ 忙等。
-            if io.available() > 0 {
-                return Ok(Some(fut.await?));
-            }
             tokio::select! {
                 r = &mut fut => return Ok(Some(r?)),
-                closed = io.watch_closed() => {
-                    if closed? {
+                n = io.fill() => {
+                    if n? == 0 {
                         return Ok(None);
                     }
-                    // 读到了数据：已在 io.buf 里，下一轮走上面那个分支。
+                    // 读到的字节安全留在 io.buf；继续等上游或 EOF，不会忙等
+                    // （fill 直接 read_buf，缓冲区已有数据也不会立即返回）。
                 }
             }
         }
@@ -284,7 +282,10 @@ impl Bridge {
     {
         let mut io: HttpIo<&mut S> = HttpIo::new(stream);
         loop {
-            let Some(lines) = io.read_head().await? else {
+            let Some(lines) = tokio::time::timeout(Duration::from_secs(60), io.read_head())
+                .await
+                .context("等待 HTTP 请求头超时")??
+            else {
                 // 对端干净地关了连接
                 return Ok(());
             };

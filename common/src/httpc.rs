@@ -420,14 +420,22 @@ impl Url {
             "http" | "ws" => false,
             other => bail!("不支持的 scheme {other}（只实现了 http / https）"),
         };
-        // 允许 URL 里带 userinfo，但这里用不到，直接丢掉
-        let rest = match rest.split_once('@') {
-            Some((_, r)) => r,
-            None => rest,
-        };
-        let (authority, path) = match rest.find('/') {
-            Some(i) => (&rest[..i], &rest[i..]),
-            None => (rest, "/"),
+        // authority 在首个 `/`、`?`、`#` 处结束；userinfo 的 `@` 只能从
+        // authority 内找（path/query 里的 @ 不能把主机名截掉）。
+        let split_at = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let (authority_full, tail) = rest.split_at(split_at);
+        let authority = authority_full
+            .rsplit_once('@')
+            .map(|(_, a)| a)
+            .unwrap_or(authority_full);
+        let owned_path;
+        let path = if tail.is_empty() || tail.starts_with('#') {
+            "/"
+        } else if tail.starts_with('?') {
+            owned_path = format!("/{tail}");
+            owned_path.as_str()
+        } else {
+            tail
         };
         let (host, port) = match authority.rsplit_once(':') {
             // 注意 IPv6 是 [::1]:8080 的形式
