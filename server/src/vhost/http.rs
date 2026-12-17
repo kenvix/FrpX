@@ -13,18 +13,28 @@
 //! `validate_response_framing`），口径不一致即拒绝；转发出去的头每个名字
 //! 最多出现一次；`ConnGuard` 覆盖每一条返回路径。
 
-use std::{net::SocketAddr, sync::Arc};
+use std::{
+    collections::HashMap,
+    hash::{Hash, Hasher},
+    net::SocketAddr,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex, OnceLock,
+    },
+    time::{Duration, Instant},
+};
 
 use anyhow::{Context, Result};
 use nfrp_common::frp::{
     conn::FrpConn,
     msg::{constant_time_eq, FrpMessage, StartWorkConn},
+    stream::BoxStream,
 };
 // HTTP 报文的读写原语住在 common 里 —— 客户端的 http2http / https2http 那组插件
 // 需要**一模一样**的能力（读头、按框架读体、原样转发），复制一份就得修两遍 bug。
 use nfrp_common::http_relay::{
-    body_length, connection_tokens, is_chunked, relay_body, relay_request_body, wants_keep_alive,
-    HeadParts, HttpIo, HOP_BY_HOP,
+    body_length, is_chunked, relay_body, relay_request_body, strip_hop_by_hop, wants_keep_alive,
+    HeadParts, HttpIo,
 };
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
 use tracing::{debug, warn};
@@ -142,7 +152,7 @@ pub(super) async fn handle_http<S>(
     registry: Arc<Registry>,
 ) -> Result<()>
 where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + 'static,
 {
     // 访客连接从一开始就拆成读 / 写两半。请求体可以一边从读半流向工作连接，
     // 响应一边从工作连接写回访客；否则「慢上传 + 早响应」这类全双工场景
@@ -449,14 +459,12 @@ where
         // 也当逐跳头处理；`Upgrade: h2c` + `Connection: Upgrade` 则可能让
         // 上游切到 h2c，绕开我们假定的 HTTP/1.1 语义。
         //
-        // 工具在 `common::http_relay` 里本来就有（`HOP_BY_HOP` /
-        // `connection_tokens`），客户端 `plugin_bridge` 一直在用，只有这条
-        // 服务端路径漏了。服务端不支持 WebSocket 升级，所以可以整批摘掉。
-        let mut hop: Vec<String> = HOP_BY_HOP.iter().map(|s| (*s).to_string()).collect();
-        hop.extend(connection_tokens(&req));
-        for k in hop {
-            req.remove(&k);
-        }
+        // 工具在 `common::http_relay` 里本来就有（`strip_hop_by_hop`），
+        // 客户端 `plugin_bridge` 一直在用，只有这条服务端路径漏了。
+        // 服务端不支持 WebSocket 升级，所以可以整批摘掉；`Content-Length` /
+        // `Transfer-Encoding` 这类端到端 framing 头一个不动（`Trailer` 本来
+        // 就属于 `HOP_BY_HOP`，口径与既有实现一致）。
+        strip_hop_by_hop(&mut req);
 
         // **同名头去重**。
         //
@@ -514,7 +522,8 @@ where
         if !keep_alive {
             return Ok(());
         }
-        // 上游工作连接用完即弃（frp 每个请求都要新工作连接）
+        // 上游工作连接由 `forward_http_request` 在响应完整结束后放回有界空闲池；
+        // 下一条请求若命中同一条路由，直接复用该流而不是重新 `StartWorkConn`。
     }
 }
 
@@ -537,7 +546,7 @@ async fn forward_connect<S>(
     registry: &Arc<Registry>,
 ) -> Result<()>
 where
-    S: AsyncRead + AsyncWrite + Unpin,
+    S: AsyncRead + AsyncWrite + Unpin + 'static,
 {
     let work = match wait_work_conn(&route.client).await {
         WorkConnWait::Ready(w) => *w,
@@ -618,32 +627,334 @@ where
 /// 响应头先于请求体到达时，响应改发 `Connection: close`：此时请求体可能还没
 /// 消费完，不能安全复用访客连接；但**响应体转发期间仍会继续推进请求体**，
 /// 这样"后端先回响应头、读完请求体后才发响应体"也不会死锁。
+///
+/// # 后端连接复用
+///
+/// 响应完整结束后若满足「按帧读完 + 后端未要求 close + 请求体已完整发出」，
+/// 把这条已经发过 `StartWorkConn` 的上游流放进本模块的有界空闲池
+/// （见 [`HttpUpstreamPool`]），下一条命中同一路由的请求直接复用。
 #[derive(Clone, Copy)]
 struct HttpForwardMeta<'a> {
     peer: SocketAddr,
     visitor_keep_alive: bool,
     is_head: bool,
-    http_timeout: Option<std::time::Duration>,
+    http_timeout: Option<Duration>,
     registry: &'a Arc<Registry>,
 }
 
-async fn forward_http_request<S>(
-    io: &mut HttpIo<ReadHalf<S>>,
-    visitor_out: &mut WriteHalf<S>,
-    req: &HeadParts,
+// ---------------------------------------------------------------------------
+// 有界的后端 HTTP keep-alive 连接池
+// ---------------------------------------------------------------------------
+/// 官方 frps 的 `httputil.ReverseProxy` 用 `http.Transport` 复用后端连接
+/// （`MaxIdleConnsPerHost: 5`、`IdleConnTimeout: 60s`）。NFrp 原先每个请求
+/// 都重新 `StartWorkConn` 再让客户端本地建连；这里补上**同一语义**的、有界的
+/// 空闲 work-conn 池。
+///
+/// 池里的流**已经发过 `StartWorkConn`**，因此绝不能放回 `ClientState` 的
+/// `idle_work_conns`（那里是尚未配对的裸工作连接）—— 只能由本模块保存。
+///
+/// 只有同时满足下面条件的流才会入池，否则丢弃：
+/// * 响应头按 RFC 口径可安全分帧（有 `Content-Length` / chunked / 明确无正文）；
+/// * 后端响应没有 `Connection: close`（`wants_keep_alive` 为真）；
+/// * 响应不是 1xx 中间态；
+/// * 请求体已完整转发、响应体已完整转发、缓冲区没有多出来的字节。
+///
+/// 容量：同 key 最多 5 条，全局最多 64 条；空闲 60 秒后由定时器回收。
+const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+const POOL_MAX_IDLE_PER_KEY: usize = 5;
+const POOL_MAX_IDLE_TOTAL: usize = 64;
+
+/// 是否启用后端 work-conn 复用。
+///
+/// 默认开启（对齐官方 `http.Transport` 的 `MaxIdleConnsPerHost` /
+/// `IdleConnTimeout` 语义）；设 `NFRP_HTTP_UPSTREAM_POOL=0`（或
+/// `false` / `off` / `no`）可退回旧行为「每个请求一条工作连接」，便于排障 /
+/// A-B 对照。环境变量只读一次。
+fn upstream_pool_enabled_from(raw: Option<&str>) -> bool {
+    !matches!(
+        raw,
+        Some("0" | "false" | "off" | "no" | "FALSE" | "OFF" | "NO")
+    )
+}
+
+fn upstream_pool_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        upstream_pool_enabled_from(std::env::var("NFRP_HTTP_UPSTREAM_POOL").ok().as_deref())
+    })
+}
+
+/// 一条已经发过 `StartWorkConn`、可继续承载 HTTP/1.1 请求-响应的上游流。
+///
+/// 保留 `HttpIo` 的缓冲与读半/写半，而不是 `unsplit` 后重新包装；入池前已
+/// 确认 `available() == 0`（上一条响应恰好按帧读完），没有未消费的尾巴。
+struct Upstream {
+    read: HttpIo<ReadHalf<BoxStream>>,
+    write: WriteHalf<BoxStream>,
+}
+
+struct IdleEntry {
+    id: u64,
+    idle_since: Instant,
+    upstream: Upstream,
+}
+
+/// 可以安全复用同一条后端连接的请求范围。
+///
+/// 必须包含传输层参数（加密 / 压缩 / 限速器），否则会把按旧参数包装的流
+/// 错给新参数的请求使用。`client` 用 `Arc::ptr_eq` 比较：同一个 `client_id`
+/// 重连后是新的 `ClientState`，旧会话的空闲 work-conn 不应跨会话复用。
+#[derive(Clone)]
+struct PoolKey {
+    client: Arc<crate::pool::ClientState>,
+    proxy_name: String,
+    enc: bool,
+    comp: bool,
+    limiter: Option<Arc<nfrp_common::throttle::SharedLimiter>>,
+}
+
+impl PoolKey {
+    fn for_route(route: &VhostRoute) -> Self {
+        let (enc, comp) = route.client.proxy_flags(&route.proxy_name);
+        Self {
+            client: route.client.clone(),
+            proxy_name: route.proxy_name.clone(),
+            enc,
+            comp,
+            limiter: route.client.proxy_bandwidth_limiter(&route.proxy_name),
+        }
+    }
+}
+
+impl PartialEq for PoolKey {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.client, &other.client)
+            && self.proxy_name == other.proxy_name
+            && self.enc == other.enc
+            && self.comp == other.comp
+            && match (&self.limiter, &other.limiter) {
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                (None, None) => true,
+                _ => false,
+            }
+    }
+}
+
+impl Eq for PoolKey {}
+
+impl Hash for PoolKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        (Arc::as_ptr(&self.client) as usize).hash(state);
+        self.proxy_name.hash(state);
+        self.enc.hash(state);
+        self.comp.hash(state);
+        match &self.limiter {
+            Some(l) => (1u8, Arc::as_ptr(l) as usize).hash(state),
+            None => 0u8.hash(state),
+        }
+    }
+}
+
+struct HttpUpstreamPool {
+    inner: Mutex<HashMap<PoolKey, Vec<IdleEntry>>>,
+    next_id: AtomicU64,
+}
+
+fn http_upstream_pool() -> &'static HttpUpstreamPool {
+    static POOL: OnceLock<HttpUpstreamPool> = OnceLock::new();
+    POOL.get_or_init(|| HttpUpstreamPool {
+        inner: Mutex::new(HashMap::new()),
+        next_id: AtomicU64::new(1),
+    })
+}
+
+// `PoolKey` 内有 `Arc<ClientState>`（其内部锁/原子量属于 interior mutability），
+// 但它的 `Hash` / `Eq` 只用 `Arc::as_ptr` 与不可变字段，key 放入 map 后不会变，
+// 所以 `clippy::mutable_key_type` 在这里是误报。
+#[allow(clippy::mutable_key_type)]
+impl HttpUpstreamPool {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<PoolKey, Vec<IdleEntry>>> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// 回收所有超过 `POOL_IDLE_TIMEOUT` 的空闲项（在锁内调用）。
+    fn reap_locked(
+        map: &mut HashMap<PoolKey, Vec<IdleEntry>>,
+        now: Instant,
+        evicted: &mut Vec<Upstream>,
+    ) {
+        let mut empty = Vec::new();
+        for (key, entries) in map.iter_mut() {
+            let mut i = 0;
+            while i < entries.len() {
+                if now.saturating_duration_since(entries[i].idle_since) >= POOL_IDLE_TIMEOUT {
+                    evicted.push(entries.remove(i).upstream);
+                } else {
+                    i += 1;
+                }
+            }
+            if entries.is_empty() {
+                empty.push(key.clone());
+            }
+        }
+        for key in empty {
+            map.remove(&key);
+        }
+    }
+
+    fn take_at(&self, key: &PoolKey, now: Instant) -> Option<Upstream> {
+        let mut evicted = Vec::new();
+        let out = {
+            let mut map = self.lock();
+            Self::reap_locked(&mut map, now, &mut evicted);
+            let mut empty = false;
+            let out = match map.get_mut(key) {
+                Some(entries) => {
+                    let out = entries.pop().map(|e| e.upstream);
+                    empty = entries.is_empty();
+                    out
+                }
+                None => None,
+            };
+            if empty {
+                map.remove(key);
+            }
+            out
+        };
+        drop(evicted);
+        out
+    }
+
+    fn take(&self, key: &PoolKey) -> Option<Upstream> {
+        self.take_at(key, Instant::now())
+    }
+
+    /// 放回一条确认可复用的流。超过容量时淘汰最老的空闲项。
+    fn put(&self, key: PoolKey, upstream: Upstream) {
+        let now = Instant::now();
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let mut evicted: Vec<Upstream> = Vec::new();
+        {
+            let mut map = self.lock();
+            Self::reap_locked(&mut map, now, &mut evicted);
+            let bucket = map.entry(key.clone()).or_default();
+            if bucket.len() >= POOL_MAX_IDLE_PER_KEY {
+                evicted.push(bucket.remove(0).upstream);
+            }
+            bucket.push(IdleEntry {
+                id,
+                idle_since: now,
+                upstream,
+            });
+            let mut total: usize = map.values().map(Vec::len).sum();
+            while total > POOL_MAX_IDLE_TOTAL {
+                let mut oldest: Option<(Instant, PoolKey, usize)> = None;
+                for (k, entries) in map.iter() {
+                    for (i, e) in entries.iter().enumerate() {
+                        if oldest.as_ref().is_none_or(|(at, _, _)| e.idle_since < *at) {
+                            oldest = Some((e.idle_since, k.clone(), i));
+                        }
+                    }
+                }
+                let Some((_, victim_key, victim_idx)) = oldest else {
+                    break;
+                };
+                if let Some(entries) = map.get_mut(&victim_key) {
+                    evicted.push(entries.remove(victim_idx).upstream);
+                    if entries.is_empty() {
+                        map.remove(&victim_key);
+                    }
+                }
+                total = map.values().map(Vec::len).sum();
+            }
+        }
+        drop(evicted);
+        // 空闲 60 秒后由后台定时器精确移除本条；取走后 id 不再匹配，
+        // 迟到的定时器不会误删同 key 的新条目。惰性 `reap_locked` 是兜底。
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let key = key.clone();
+            handle.spawn(async move {
+                tokio::time::sleep(POOL_IDLE_TIMEOUT).await;
+                http_upstream_pool().remove_id(&key, id);
+            });
+        }
+    }
+
+    fn remove_id(&self, key: &PoolKey, id: u64) {
+        let mut evicted: Vec<Upstream> = Vec::new();
+        {
+            let mut map = self.lock();
+            let mut empty = false;
+            if let Some(entries) = map.get_mut(key) {
+                if let Some(pos) = entries.iter().position(|e| e.id == id) {
+                    evicted.push(entries.remove(pos).upstream);
+                }
+                empty = entries.is_empty();
+            }
+            if empty {
+                map.remove(key);
+            }
+        }
+        drop(evicted);
+    }
+
+    #[cfg(test)]
+    fn len_for(&self, key: &PoolKey) -> usize {
+        self.lock().get(key).map(Vec::len).unwrap_or(0)
+    }
+
+    /// 测试清理用：只移除这个 key 的条目，不影响并行测试的其它 key。
+    #[cfg(test)]
+    fn drain_for(&self, key: &PoolKey) -> Vec<Upstream> {
+        self.lock()
+            .remove(key)
+            .map(|entries| entries.into_iter().map(|e| e.upstream).collect())
+            .unwrap_or_default()
+    }
+}
+
+/// 复用连接在空闲期间是否还活着：0 时延探一次读。
+///
+/// `timeout(Duration::ZERO, fill())` 会先 poll 一次 `fill` 再检查定时器：
+/// * 返回 `Elapsed` ⇒ 读 Pending ⇒ 连接没关、也没有多余数据；
+/// * `Ok(0)` ⇒ 对端已经关闭（stale）；
+/// * `Ok(n>0)` ⇒ 空闲时不该有数据（脏流，或上条响应多发了字节）⇒ 丢弃；
+/// * `Err(_)` ⇒ 读错误 ⇒ 丢弃。
+///
+/// `HttpIo::fill` 用 `read_buf` 直接写进自己的缓冲，取消安全，所以探测
+/// 返回 Pending 时不会丢任何字节（包括加密 / 压缩流内部状态）。
+async fn pooled_is_alive(upstream: &mut Upstream) -> bool {
+    if upstream.read.available() > 0 {
+        return false;
+    }
+    match tokio::time::timeout(Duration::ZERO, upstream.read.fill()).await {
+        Err(_) => true,
+        Ok(Ok(0)) => false,
+        Ok(Ok(_)) => false,
+        Ok(Err(_)) => false,
+    }
+}
+
+/// 一次转发尝试的结果。
+enum ForwardAttempt {
+    /// 响应已经转发完；`reusable` 为真表示上游流干净、可入池。
+    Done { keep_alive: bool, reusable: bool },
+    /// 从池里取出的连接在读到响应头之前就断了，且访客请求体尚未被消费：
+    /// 可以安全地换一条新工作连接重试。
+    Stale,
+}
+
+/// 拿一条**新的**工作连接：`wait_work_conn` → `StartWorkConn` → 按代理标志
+/// 包装成 HTTP 上游流。等不到工作连接时直接给访客写 503/502 并返回 `None`。
+async fn acquire_fresh_upstream<S>(
     route: &VhostRoute,
-    meta: &HttpForwardMeta<'_>,
-) -> Result<bool>
+    peer: SocketAddr,
+    registry: &Arc<Registry>,
+    visitor_out: &mut WriteHalf<S>,
+) -> Result<Option<Upstream>>
 where
-    S: AsyncRead + AsyncWrite + Unpin,
+    S: AsyncWrite + Unpin,
 {
-    let HttpForwardMeta {
-        peer,
-        visitor_keep_alive,
-        is_head,
-        http_timeout,
-        registry,
-    } = *meta;
     let work = match wait_work_conn(&route.client).await {
         WorkConnWait::Ready(w) => *w,
         WorkConnWait::PendingFull => {
@@ -654,13 +965,13 @@ where
                     "服务器繁忙：待配对队列已满\n",
                 ))
                 .await?;
-            return Ok(false);
+            return Ok(None);
         }
         WorkConnWait::Unavailable => {
             visitor_out
                 .write_all(&simple_response("502 Bad Gateway", "等待工作连接超时\n"))
                 .await?;
-            return Ok(false);
+            return Ok(None);
         }
     };
     let mut work_conn: FrpConn = work.conn;
@@ -674,10 +985,6 @@ where
         }))
         .await
         .context("发送 StartWorkConn 失败")?;
-
-    registry.metrics().http_requests.inc();
-    let _guard = ConnGuard::new(registry);
-
     let (stream, leftover) = work_conn.into_stream();
     // `leftover` 已经由 `wrap_work_stream` 挂成流的**读前缀**，不要丢掉；
     // 也不能再额外 `with_prefill` 一次，否则会重复消费。
@@ -688,27 +995,176 @@ where
         registry.security().auth_cfg.token.as_str(),
         route.client.proxy_bandwidth_limiter(&route.proxy_name),
     );
-    // 上游拆成读半（响应）与写半（请求体 / 请求头），两边可以同时推进。
-    let (up_read, mut up_write) = tokio::io::split(upstream);
-    let mut up = HttpIo::new(up_read);
+    let (up_read, up_write) = tokio::io::split(upstream);
+    Ok(Some(Upstream {
+        read: HttpIo::new(up_read),
+        write: up_write,
+    }))
+}
 
-    up_write.write_all(&req.to_bytes()).await?;
-    up_write.flush().await?;
-
-    // ---- 请求体与响应头并发推进 ----
-    //
-    // 请求体仍按原始编码原样转发（`relay_request_body` 内部分 chunked / 定长），
-    // 不把整条上传攒在内存里。
+async fn forward_http_request<S>(
+    io: &mut HttpIo<ReadHalf<S>>,
+    visitor_out: &mut WriteHalf<S>,
+    req: &HeadParts,
+    route: &VhostRoute,
+    meta: &HttpForwardMeta<'_>,
+) -> Result<bool>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let HttpForwardMeta { peer, registry, .. } = *meta;
     let req_has_body = is_chunked(req) || body_length(req).unwrap_or(0) > 0;
-    let req_body = relay_request_body(io, &mut up_write, req);
-    tokio::pin!(req_body);
+    let pool_enabled = upstream_pool_enabled();
+    let pool_key = PoolKey::for_route(route);
+    let mut retry_left = 1usize;
+    // stale 重试必须换**新**工作连接，不能又拿到同 key 的另一条可疑空闲连接。
+    let mut fresh_only = false;
+    let mut counted = false;
+    // `ConnGuard` / `http_requests` 是「一条访客请求」的粒度：复用池里的连接
+    // 仍算一次请求；stale 重建也不重复计数。
+    let mut _guard: Option<ConnGuard> = None;
+
+    loop {
+        let mut from_pool = false;
+        let mut upstream = loop {
+            if pool_enabled && !fresh_only {
+                if let Some(mut cached) = http_upstream_pool().take(&pool_key) {
+                    if pooled_is_alive(&mut cached).await {
+                        from_pool = true;
+                        break cached;
+                    }
+                    debug!(%peer, proxy = %route.proxy_name, "复用的后端空闲连接已断开，丢弃");
+                    continue;
+                }
+            }
+            match acquire_fresh_upstream(route, peer, registry, visitor_out).await? {
+                Some(up) => break up,
+                None => return Ok(false),
+            }
+        };
+
+        if !counted {
+            registry.metrics().http_requests.inc();
+            _guard = ConnGuard::new(registry);
+            counted = true;
+        }
+
+        let attempt = forward_attempt(
+            io,
+            visitor_out,
+            req,
+            route,
+            meta,
+            &mut upstream,
+            from_pool,
+            req_has_body,
+        )
+        .await?;
+        match attempt {
+            ForwardAttempt::Done {
+                keep_alive,
+                reusable,
+            } => {
+                if reusable && pool_enabled {
+                    http_upstream_pool().put(pool_key.clone(), upstream);
+                }
+                return Ok(keep_alive);
+            }
+            ForwardAttempt::Stale => {
+                if from_pool && retry_left > 0 {
+                    retry_left -= 1;
+                    fresh_only = true;
+                    debug!(%peer, proxy = %route.proxy_name, "复用连接失效，换新工作连接重试一次");
+                    continue;
+                }
+                // 防御：新连接不应返回 Stale；真出现时给访客一个明确的 502。
+                visitor_out
+                    .write_all(&simple_response("502 Bad Gateway", "后端连接失效\n"))
+                    .await?;
+                return Ok(false);
+            }
+        }
+    }
+}
+
+/// 在已经拿到的上游流上尝试转发一条请求。
+///
+/// 只在「访客请求体还没被读走」时返回 `Stale`；一旦开始消费请求体就不再
+/// 重试，避免非幂等请求被重放（POST 尤其）。
+#[allow(clippy::too_many_arguments)]
+async fn forward_attempt<S>(
+    io: &mut HttpIo<ReadHalf<S>>,
+    visitor_out: &mut WriteHalf<S>,
+    req: &HeadParts,
+    route: &VhostRoute,
+    meta: &HttpForwardMeta<'_>,
+    upstream: &mut Upstream,
+    from_pool: bool,
+    req_has_body: bool,
+) -> Result<ForwardAttempt>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let HttpForwardMeta {
+        peer,
+        visitor_keep_alive,
+        is_head,
+        http_timeout,
+        ..
+    } = *meta;
+    let up = &mut upstream.read;
+    let up_write = &mut upstream.write;
+
+    // 请求头先发出去。复用连接上的写失败说明对端已经关了；这时请求体还
+    // 没有被 `relay_request_body` 从访客读走，因此任何方法都可以安全重试。
+    let head_bytes = req.to_bytes();
+    if let Err(e) = async {
+        up_write.write_all(&head_bytes).await?;
+        up_write.flush().await?;
+        Ok::<(), std::io::Error>(())
+    }
+    .await
+    {
+        if from_pool {
+            debug!(%peer, "复用连接写请求头失败，重试新连接：{e}");
+            return Ok(ForwardAttempt::Stale);
+        }
+        return Err(e.into());
+    }
 
     let mut early_response = false;
     let mut head_ready = false;
     let mut resp_lines: Option<Vec<String>> = None;
+
+    // 带请求体的复用连接：发完头先零时延探一眼对端。
+    //   - 已 EOF / 读错 ⇒ 请求体尚未消费，返回 Stale；
+    //   - 已收到响应头 ⇒ 先存下（早期响应），后面与请求体并发转发；
+    //   - Pending ⇒ 什么都不丢，走下面的 select。
+    if from_pool && req_has_body {
+        match tokio::time::timeout(Duration::ZERO, up.read_head()).await {
+            Err(_) => {}
+            Ok(Ok(Some(lines))) => {
+                early_response = true;
+                head_ready = true;
+                resp_lines = Some(lines);
+            }
+            Ok(Ok(None)) => {
+                debug!(%peer, "复用连接在发送请求体前已关闭，重试新连接");
+                return Ok(ForwardAttempt::Stale);
+            }
+            Ok(Err(e)) => {
+                debug!(%peer, "复用连接读响应头失败，重试新连接：{e:#}");
+                return Ok(ForwardAttempt::Stale);
+            }
+        }
+    }
+
+    let req_body = relay_request_body(io, up_write, req);
+    tokio::pin!(req_body);
+
     let mut req_body_error: Option<anyhow::Error> = None;
 
-    if req_has_body {
+    if req_has_body && !head_ready {
         tokio::select! {
             biased;
             r = &mut req_body => {
@@ -737,31 +1193,48 @@ where
     if !head_ready {
         let head = match http_timeout {
             Some(t) => match tokio::time::timeout(t, up.read_head()).await {
-                Ok(r) => r?,
+                Ok(r) => r,
                 Err(_) => {
                     debug!(%peer, "等待内网服务响应头超时（{} 秒）", t.as_secs());
                     visitor_out
                         .write_all(&simple_response("502 Bad Gateway", "内网服务响应超时\n"))
                         .await?;
-                    return Ok(false);
+                    return Ok(ForwardAttempt::Done {
+                        keep_alive: false,
+                        reusable: false,
+                    });
                 }
             },
-            None => up.read_head().await?,
+            None => up.read_head().await,
         };
-        resp_lines = head;
+        resp_lines = match head {
+            Ok(lines) => lines,
+            Err(e) if from_pool && !req_has_body => {
+                debug!(%peer, "复用连接读响应头失败，重试新连接：{e:#}");
+                return Ok(ForwardAttempt::Stale);
+            }
+            Err(e) => return Err(e),
+        };
+        if resp_lines.is_none() && from_pool && !req_has_body {
+            debug!(%peer, "复用连接未返回响应即关闭，重试新连接");
+            return Ok(ForwardAttempt::Stale);
+        }
     }
     let Some(resp_lines) = resp_lines else {
         visitor_out
             .write_all(&simple_response("502 Bad Gateway", "内网服务没有响应\n"))
             .await?;
-        return Ok(false);
+        return Ok(ForwardAttempt::Done {
+            keep_alive: false,
+            reusable: false,
+        });
     };
     let mut resp = HeadParts::parse(&resp_lines)?;
 
     // **响应侧的 framing 校验**。
     //
     // 请求侧早有 `validate_request_framing`（TE+CL / 重复 CL / 不支持的 TE
-    // 三项全 400），而响应侧**一项都没有** —— 内网服务回什么就转发什么。
+    // 三项全 400），而响应侧原先**一项都没有** —— 内网服务回什么就转发什么。
     //
     // 这与 D7-1 是同一条链路上的两个洞：
     // * D7-1 = 响应侧的**判定口径**与请求侧不一致（`contains` vs RFC）；
@@ -780,31 +1253,37 @@ where
                 "内网服务返回的响应报头不合法（framing 走私风险）\n",
             ))
             .await?;
-        return Ok(false);
+        return Ok(ForwardAttempt::Done {
+            keep_alive: false,
+            reusable: false,
+        });
     }
+
+    // **必须在剥逐跳头之前**记下后端是否还愿意复用连接：剥完 `Connection`
+    // 就看不到 `close` 了。这个决定只影响后端池，不影响转发给访客的头。
+    let backend_keep_alive = wants_keep_alive(&resp);
 
     // **响应侧也要剥逐跳头**。
     //
-    // 原先只有请求侧剥了（见上面那段加入 `HOP_BY_HOP` 的注释），
-    // 响应侧原样转发 ⇒ 内网服务回的 `Connection: keep-alive, X-Secret`
-    // 会让**客户端**把 `X-Secret` 也当逐跳头处理；`Upgrade` / `Proxy-*`
-    // 同理。逐跳头的语义就是"只对当前这一段连接有意义"，
-    // 跨过代理转发本身就是错的 —— 两个方向都得剥。
+    // 原先只有请求侧剥了（见上面那段加入 `HOP_BY_HOP` 的注释），响应侧原样
+    // 转发 ⇒ 内网服务回的 `Connection: keep-alive, X-Secret` 会让**客户端**
+    // 把 `X-Secret` 也当逐跳头处理；`Upgrade` / `Proxy-*` 同理。逐跳头的语义
+    // 就是"只对当前这一段连接有意义"，跨过代理转发本身就是错的。
     //
+    // 只剥 `HOP_BY_HOP` + `Connection` 点名的字段；`Content-Length` /
+    // `Transfer-Encoding` 这类端到端 framing 头不动。
     // 顺序：**先剥再设置**我们自己的 `Connection`，否则会把刚写的那条也剥掉。
-    {
-        let mut hop: Vec<String> = HOP_BY_HOP.iter().map(|s| (*s).to_string()).collect();
-        hop.extend(connection_tokens(&resp));
-        for k in hop {
-            resp.remove(&k);
-        }
-    }
+    strip_hop_by_hop(&mut resp);
 
     let Some(start) = resp.start_line.split_whitespace().nth(1) else {
-        return Ok(false);
+        return Ok(ForwardAttempt::Done {
+            keep_alive: false,
+            reusable: false,
+        });
     };
     let code: u32 = start.parse().unwrap_or(200);
-    let no_body = (100..200).contains(&code) || code == 204 || code == 304 || is_head;
+    let informational = (100..200).contains(&code);
+    let no_body = informational || code == 204 || code == 304 || is_head;
 
     // **响应侧必须用与请求侧同一套 RFC 口径判 `Transfer-Encoding`。**
     //
@@ -851,14 +1330,15 @@ where
     //
     // 与上面 `framed` 用**同一个**判定（`resp_te_chunked`），避免"判 keep-alive
     // 用一个口径、读 body 用另一个口径"。
+    let mut req_body_finished = !early_response;
+    let mut req_body_ok = true;
     let mut resp_body = Box::pin(async {
         if !no_body {
-            relay_body(&mut up, visitor_out, &resp).await?;
+            relay_body(up, visitor_out, &resp).await?;
         }
         visitor_out.flush().await?;
         Ok::<(), anyhow::Error>(())
     });
-    let mut req_body_finished = !early_response;
     let body_result = loop {
         tokio::select! {
             biased;
@@ -868,13 +1348,30 @@ where
                     // 响应已经提前到达（410/413/SSE 等），请求体可能因访客
                     // 提前停下 / 后端不再读而中断；不能因此丢掉已到的响应。
                     debug!(%peer, "响应提前到达后请求体转发中断：{e:#}");
+                    req_body_ok = false;
                 }
             }
             r = &mut resp_body => break r,
         }
     };
+    drop(resp_body);
     body_result?;
-    Ok(keep_alive)
+
+    // 复用判定：
+    // * 后端没要求 close；
+    // * 响应按帧完整结束（非 EOF 定界、非 1xx）；
+    // * 请求体也确实完整发出（early-response 时尤其要查）；
+    // * 响应读缓冲没有多出未消费的字节（否则状态可能已错位）。
+    let reusable = backend_keep_alive
+        && framed
+        && !informational
+        && req_body_finished
+        && req_body_ok
+        && up.available() == 0;
+    Ok(ForwardAttempt::Done {
+        keep_alive,
+        reusable,
+    })
 }
 
 #[cfg(test)]
@@ -2510,19 +3007,21 @@ mod tests {
     }
 
     /// 回归：流式改造后，访客连接的 keep-alive / 管道化仍必须正常工作；
-    /// 第一条响应结束后，预读缓冲里的第二条请求不能丢。
+    /// 第一条响应结束后，预读缓冲里的第二条请求不能丢——并且它应当复用
+    /// 第一条请求留下的后端 work-conn（第二条预置的工作连接不应被消耗）。
     #[tokio::test]
     async fn 流式改造后_keep_alive_和管道化请求仍可复用同一访客连接() {
         let registry = Arc::new(Registry::unlimited());
         let client = dummy_client("run-stream-keepalive");
         let (up1_srv, mut up1_cli) = duplex(64 * 1024);
-        let (up2_srv, mut up2_cli) = duplex(64 * 1024);
+        let (up2_srv, _up2_cli) = duplex(64 * 1024);
         for up_srv in [up1_srv, up2_srv] {
             client.submit_work(crate::pool::WorkItem::new(FrpConn::new(
                 Box::pin(up_srv),
                 nfrp_common::frp::WireVersion::V1,
             )));
         }
+        let client_for_assert = client.clone();
         let (mut visitor, task) =
             spawn_vhost_http_stream(client, registry, Some(Duration::from_secs(5))).await;
 
@@ -2550,10 +3049,456 @@ mod tests {
             String::from_utf8_lossy(&resp1)
         );
 
-        let req2 = read_until(&mut up2_cli, b"\r\n\r\n", "上游 2 收到第二条请求").await;
+        // 第一条响应是 Content-Length + keep-alive ⇒ 上游 1 的流已入池，
+        // 第二条请求必须复用它；上游 2 那条工作连接仍空闲。
+        let req2 = read_until(&mut up1_cli, b"\r\n\r\n", "上游 1 复用连接收到第二条请求").await;
         assert!(
             String::from_utf8_lossy(&req2).contains("GET /two HTTP/1.1"),
             "预读缓冲里的第二条请求不能丢：{:?}",
+            String::from_utf8_lossy(&req2)
+        );
+        up1_cli
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\ntwo")
+            .await
+            .unwrap();
+        let resp2 = read_until(&mut visitor, b"two", "访客收到第二条响应").await;
+        assert!(String::from_utf8_lossy(&resp2).starts_with("HTTP/1.1 200 OK"));
+        assert_eq!(
+            client_for_assert.idle_work_conns(),
+            1,
+            "第二条请求应复用上游 1，预置的第二条工作连接不应被取走"
+        );
+        drop(visitor);
+        let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+    }
+
+    // -----------------------------------------------------------------------
+    // Round 12：vhost HTTP 后端 work-conn keep-alive 复用
+    // -----------------------------------------------------------------------
+
+    /// 直接造一条已经包装好的上游流，仅用于池容量 / 过期这类内部断言。
+    fn dummy_upstream() -> (Upstream, DuplexStream) {
+        let (srv, cli) = duplex(16 * 1024);
+        let stream: BoxStream = Box::pin(srv);
+        let (read, write) = tokio::io::split(stream);
+        (
+            Upstream {
+                read: HttpIo::new(read),
+                write,
+            },
+            cli,
+        )
+    }
+
+    /// 复用默认开启；显式 `0` / `false` / `off` / `no` 时退回旧行为。
+    #[test]
+    fn 后端复用开关默认为开_可显式关闭() {
+        assert!(upstream_pool_enabled_from(None));
+        assert!(upstream_pool_enabled_from(Some("1")));
+        assert!(upstream_pool_enabled_from(Some("true")));
+        for off in ["0", "false", "off", "no", "FALSE", "OFF", "NO"] {
+            assert!(!upstream_pool_enabled_from(Some(off)), "{off}");
+        }
+    }
+
+    /// Round 12 核心回归（accept-count）：同一访客连接上的两条 keep-alive 请求
+    /// 只能消耗**一条**工作连接 —— 等价于后端只 accept 一次。
+    ///
+    /// Round 11 探针里，官方 frps 0.72.1 对同一访客 socket 的两条后续 GET
+    /// backend accepts = 0（复用了已建立的连接），NFRP 基线是 2。这里只预置
+    /// 一条工作连接：第二条请求若不复用，就会等到 `userConnTimeout` 后回 502。
+    #[tokio::test]
+    async fn keep_alive_两条请求只消耗一条工作连接_accept_count为1() {
+        let registry = Arc::new(Registry::unlimited());
+        let client = dummy_client("run-pool-accept-count");
+        let (up_srv, mut up_cli) = duplex(64 * 1024);
+        client.submit_work(crate::pool::WorkItem::new(FrpConn::new(
+            Box::pin(up_srv),
+            nfrp_common::frp::WireVersion::V1,
+        )));
+        let client_for_assert = client.clone();
+        let (mut visitor, task) =
+            spawn_vhost_http_stream(client, registry, Some(Duration::from_secs(5))).await;
+
+        visitor
+            .write_all(
+                b"GET /one HTTP/1.1\r\nHost: a.example.com\r\n\r\n\
+                  GET /two HTTP/1.1\r\nHost: a.example.com\r\n\r\n",
+            )
+            .await
+            .unwrap();
+
+        let req1 = read_until(&mut up_cli, b"\r\n\r\n", "上游收到第一条请求").await;
+        assert!(String::from_utf8_lossy(&req1).contains("GET /one HTTP/1.1"));
+        up_cli
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\none")
+            .await
+            .unwrap();
+        let resp1 = read_until(&mut visitor, b"one", "访客收到第一条响应").await;
+        assert!(
+            String::from_utf8_lossy(&resp1)
+                .to_ascii_lowercase()
+                .contains("connection: keep-alive"),
+            "第一条响应应保持 keep-alive：{:?}",
+            String::from_utf8_lossy(&resp1)
+        );
+
+        // 第二条请求必须复用同一条上游流，而不是再要一条工作连接。
+        let req2 = read_until(&mut up_cli, b"\r\n\r\n", "上游在同一连接上收到第二条请求").await;
+        assert!(
+            String::from_utf8_lossy(&req2).contains("GET /two HTTP/1.1"),
+            "第二条请求应复用同一工作连接：{:?}",
+            String::from_utf8_lossy(&req2)
+        );
+        up_cli
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\ntwo")
+            .await
+            .unwrap();
+        let resp2 = read_until(&mut visitor, b"two", "访客收到第二条响应").await;
+        assert!(String::from_utf8_lossy(&resp2).starts_with("HTTP/1.1 200 OK"));
+        assert_eq!(
+            client_for_assert.idle_work_conns(),
+            0,
+            "两条请求只应消耗预置的那一条工作连接（ClientState 空闲池保持为 0）"
+        );
+        drop(visitor);
+        let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+    }
+
+    /// 回归：空闲池跨访客共享 —— 访客 1 用 `Connection: close` 发完即关，
+    /// 它留下的空闲后端连接应被访客 2 的下一条同路由请求直接复用。
+    #[tokio::test]
+    async fn 空闲连接可被下一个访客复用() {
+        let registry = Arc::new(Registry::unlimited());
+        let client = dummy_client("run-pool-cross-visitor");
+        let (up_srv, mut up_cli) = duplex(64 * 1024);
+        client.submit_work(crate::pool::WorkItem::new(FrpConn::new(
+            Box::pin(up_srv),
+            nfrp_common::frp::WireVersion::V1,
+        )));
+
+        let (mut first_visitor, first_task) = spawn_vhost_http_stream(
+            client.clone(),
+            registry.clone(),
+            Some(Duration::from_secs(5)),
+        )
+        .await;
+        first_visitor
+            .write_all(b"GET /one HTTP/1.1\r\nHost: a.example.com\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        read_until(&mut up_cli, b"\r\n\r\n", "上游收到访客 1 的请求").await;
+        up_cli
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\none")
+            .await
+            .unwrap();
+        let resp1 = read_until(&mut first_visitor, b"one", "访客 1 收到响应").await;
+        assert!(String::from_utf8_lossy(&resp1).starts_with("HTTP/1.1 200 OK"));
+        let _ = tokio::time::timeout(Duration::from_secs(2), first_task).await;
+        drop(first_visitor);
+
+        let (mut second_visitor, second_task) =
+            spawn_vhost_http_stream(client, registry, Some(Duration::from_secs(5))).await;
+        second_visitor
+            .write_all(b"GET /two HTTP/1.1\r\nHost: a.example.com\r\n\r\n")
+            .await
+            .unwrap();
+        let req2 = read_until(&mut up_cli, b"\r\n\r\n", "同一后端连接收到访客 2 的请求").await;
+        assert!(
+            String::from_utf8_lossy(&req2).contains("GET /two HTTP/1.1"),
+            "访客 2 应复用访客 1 留下的空闲连接：{:?}",
+            String::from_utf8_lossy(&req2)
+        );
+        up_cli
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\ntwo")
+            .await
+            .unwrap();
+        let resp2 = read_until(&mut second_visitor, b"two", "访客 2 收到响应").await;
+        assert!(String::from_utf8_lossy(&resp2).starts_with("HTTP/1.1 200 OK"));
+        drop(second_visitor);
+        let _ = tokio::time::timeout(Duration::from_secs(2), second_task).await;
+    }
+
+    /// 回归：复用连接上带请求体的 POST 也要正常（发完请求头后的零时延探活
+    /// 不能把正常 Pending 误判成 stale，也不能吞掉请求体）。
+    #[tokio::test]
+    async fn keep_alive_复用连接后带请求体的_post_仍能连续转发() {
+        let registry = Arc::new(Registry::unlimited());
+        let client = dummy_client("run-pool-post-reuse");
+        let (up_srv, mut up_cli) = duplex(64 * 1024);
+        client.submit_work(crate::pool::WorkItem::new(FrpConn::new(
+            Box::pin(up_srv),
+            nfrp_common::frp::WireVersion::V1,
+        )));
+        let (mut visitor, task) =
+            spawn_vhost_http_stream(client, registry, Some(Duration::from_secs(5))).await;
+
+        visitor
+            .write_all(
+                b"POST /one HTTP/1.1\r\nHost: a.example.com\r\nContent-Length: 5\r\n\r\nhello",
+            )
+            .await
+            .unwrap();
+        let req1 = read_until(&mut up_cli, b"hello", "上游收到第一条带体请求").await;
+        assert!(String::from_utf8_lossy(&req1).contains("POST /one HTTP/1.1"));
+        up_cli
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\none")
+            .await
+            .unwrap();
+        let resp1 = read_until(&mut visitor, b"one", "访客收到第一条响应").await;
+        assert!(String::from_utf8_lossy(&resp1).starts_with("HTTP/1.1 200 OK"));
+
+        visitor
+            .write_all(
+                b"POST /two HTTP/1.1\r\nHost: a.example.com\r\nContent-Length: 5\r\n\r\nworld",
+            )
+            .await
+            .unwrap();
+        let req2 = read_until(&mut up_cli, b"world", "上游复用连接收到第二条带体请求").await;
+        let req2 = String::from_utf8_lossy(&req2);
+        assert!(req2.contains("POST /two HTTP/1.1"), "{req2}");
+        assert!(
+            req2.ends_with("world") || req2.contains("\r\n\r\nworld"),
+            "第二条请求体必须完整送达：{req2}"
+        );
+        up_cli
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\ntwo")
+            .await
+            .unwrap();
+        let resp2 = read_until(&mut visitor, b"two", "访客收到第二条响应").await;
+        assert!(String::from_utf8_lossy(&resp2).starts_with("HTTP/1.1 200 OK"));
+        drop(visitor);
+        let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+    }
+
+    /// 回归：chunked 响应按帧完整读完（含结束块与空 trailer）后，同一条
+    /// 上游流可以继续承载下一条请求，不能残留旧响应字节造成响应错位。
+    #[tokio::test]
+    async fn chunked_响应完整读完后同一连接可复用() {
+        let registry = Arc::new(Registry::unlimited());
+        let client = dummy_client("run-pool-chunked-reuse");
+        let (up_srv, mut up_cli) = duplex(64 * 1024);
+        client.submit_work(crate::pool::WorkItem::new(FrpConn::new(
+            Box::pin(up_srv),
+            nfrp_common::frp::WireVersion::V1,
+        )));
+        let (mut visitor, task) =
+            spawn_vhost_http_stream(client, registry, Some(Duration::from_secs(5))).await;
+
+        visitor
+            .write_all(b"GET /one HTTP/1.1\r\nHost: a.example.com\r\n\r\n")
+            .await
+            .unwrap();
+        read_until(&mut up_cli, b"\r\n\r\n", "上游收到第一条请求").await;
+        up_cli
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n\
+                  3\r\none\r\n3\r\ntwo\r\n0\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let resp1 = read_until(&mut visitor, b"0\r\n\r\n", "访客收到完整 chunked 响应").await;
+        assert!(
+            String::from_utf8_lossy(&resp1).contains("Transfer-Encoding: chunked"),
+            "chunked 响应头应保留：{:?}",
+            String::from_utf8_lossy(&resp1)
+        );
+
+        visitor
+            .write_all(b"GET /two HTTP/1.1\r\nHost: a.example.com\r\n\r\n")
+            .await
+            .unwrap();
+        let req2 = read_until(&mut up_cli, b"\r\n\r\n", "上游复用连接收到第二条请求").await;
+        assert!(String::from_utf8_lossy(&req2).contains("GET /two HTTP/1.1"));
+        up_cli
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nend")
+            .await
+            .unwrap();
+        let resp2 = read_until(&mut visitor, b"end", "访客收到第二条响应").await;
+        assert!(
+            String::from_utf8_lossy(&resp2).starts_with("HTTP/1.1 200 OK"),
+            "第二条响应必须干净（不能混入上条 chunked 的尾巴）：{:?}",
+            String::from_utf8_lossy(&resp2)
+        );
+        drop(visitor);
+        let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+    }
+
+    /// 回归：复用的空闲连接若已被后端关闭（FIN），第二条请求必须自动换一条
+    /// 新工作连接重试成功，而不是把 stale 连接上的 EOF 当 502 回给访客。
+    #[tokio::test]
+    async fn 复用连接被后端关闭后_自动换新工作连接重试() {
+        let registry = Arc::new(Registry::unlimited());
+        let client = dummy_client("run-pool-stale-retry");
+        let (up1_srv, mut up1_cli) = duplex(64 * 1024);
+        let (up2_srv, mut up2_cli) = duplex(64 * 1024);
+        for up_srv in [up1_srv, up2_srv] {
+            client.submit_work(crate::pool::WorkItem::new(FrpConn::new(
+                Box::pin(up_srv),
+                nfrp_common::frp::WireVersion::V1,
+            )));
+        }
+        let (mut visitor, task) =
+            spawn_vhost_http_stream(client, registry, Some(Duration::from_secs(5))).await;
+
+        visitor
+            .write_all(b"GET /one HTTP/1.1\r\nHost: a.example.com\r\n\r\n")
+            .await
+            .unwrap();
+        read_until(&mut up1_cli, b"\r\n\r\n", "上游 1 收到第一条请求").await;
+        up1_cli
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\none")
+            .await
+            .unwrap();
+        let resp1 = read_until(&mut visitor, b"one", "访客收到第一条响应").await;
+        assert!(String::from_utf8_lossy(&resp1).starts_with("HTTP/1.1 200 OK"));
+
+        // 后端在空闲期关闭连接（对应真实后端的 keep-alive 超时）。
+        drop(up1_cli);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        visitor
+            .write_all(b"GET /two HTTP/1.1\r\nHost: a.example.com\r\n\r\n")
+            .await
+            .unwrap();
+        let req2 = read_until(&mut up2_cli, b"\r\n\r\n", "新工作连接收到重试请求").await;
+        assert!(
+            String::from_utf8_lossy(&req2).contains("GET /two HTTP/1.1"),
+            "stale 连接应被丢弃并在新工作连接上重试：{:?}",
+            String::from_utf8_lossy(&req2)
+        );
+        up2_cli
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\ntwo")
+            .await
+            .unwrap();
+        let resp2 = read_until(&mut visitor, b"two", "访客收到重试后的响应").await;
+        assert!(String::from_utf8_lossy(&resp2).starts_with("HTTP/1.1 200 OK"));
+        drop(visitor);
+        let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+    }
+
+    /// 回归：复用连接上仍然**只剥逐跳头** —— `Connection` 点名的字段、常驻
+    /// 逐跳头都不透传；自定义端到端头在两条请求/响应上都原样保留。
+    #[tokio::test]
+    async fn 复用连接的两条请求都只剥逐跳头_端到端头保留() {
+        let registry = Arc::new(Registry::unlimited());
+        let client = dummy_client("run-pool-hop-by-hop");
+        let (up_srv, mut up_cli) = duplex(64 * 1024);
+        client.submit_work(crate::pool::WorkItem::new(FrpConn::new(
+            Box::pin(up_srv),
+            nfrp_common::frp::WireVersion::V1,
+        )));
+        let (mut visitor, task) =
+            spawn_vhost_http_stream(client, registry, Some(Duration::from_secs(5))).await;
+
+        for (i, hop, end_to_end) in [
+            (1, "X-Client-Hop", "keep-one"),
+            (2, "X-Client-Hop2", "keep-two"),
+        ] {
+            let req = format!(
+                "GET /{i} HTTP/1.1\r\nHost: a.example.com\r\n\
+                 Connection: keep-alive, {hop}\r\n\
+                 {hop}: drop-{i}\r\n\
+                 Keep-Alive: timeout=5\r\n\
+                 Proxy-Connection: keep-alive\r\n\
+                 Upgrade: h2c\r\n\
+                 X-End-To-End: {end_to_end}\r\n\r\n"
+            );
+            visitor.write_all(req.as_bytes()).await.unwrap();
+            let got_req = read_until(&mut up_cli, b"\r\n\r\n", "上游收到复用请求").await;
+            let got_req = String::from_utf8_lossy(&got_req).to_ascii_lowercase();
+            assert!(
+                got_req.contains(format!("get /{i} http/1.1").as_str()),
+                "{got_req}"
+            );
+            assert!(
+                got_req.contains(format!("x-end-to-end: {end_to_end}").as_str()),
+                "端到端头不能被剥（第 {i} 条）：{got_req}"
+            );
+            assert!(got_req.contains("host: a.example.com"), "{got_req}");
+            for banned in [
+                format!("{}:", hop.to_ascii_lowercase()),
+                "\r\nconnection:".to_string(),
+                "\r\nkeep-alive:".to_string(),
+                "proxy-connection:".to_string(),
+                "\r\nupgrade:".to_string(),
+            ] {
+                assert!(
+                    !got_req.contains(banned.as_str()),
+                    "逐跳头 {banned} 不应转发给上游（第 {i} 条）：{got_req}"
+                );
+            }
+
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\
+                 Connection: keep-alive, X-Resp-Hop\r\n\
+                 X-Resp-Hop: drop-{i}\r\n\
+                 Keep-Alive: timeout=5\r\n\
+                 Proxy-Connection: keep-alive\r\n\
+                 X-Resp-End: {end_to_end}\r\n\r\n{end_to_end}",
+                end_to_end.len()
+            );
+            up_cli.write_all(resp.as_bytes()).await.unwrap();
+            let got_resp =
+                read_until(&mut visitor, end_to_end.as_bytes(), "访客收到复用响应").await;
+            let got_resp = String::from_utf8_lossy(&got_resp).to_ascii_lowercase();
+            assert!(got_resp.starts_with("http/1.1 200 ok"), "{got_resp}");
+            assert!(
+                got_resp.contains(format!("x-resp-end: {end_to_end}").as_str()),
+                "端到端响应头不能被剥（第 {i} 条）：{got_resp}"
+            );
+            assert!(
+                got_resp.contains("\r\nconnection: keep-alive\r\n"),
+                "访客侧 Connection 应由代理重写为 keep-alive：{got_resp}"
+            );
+            for banned in ["x-resp-hop", "\r\nkeep-alive:", "proxy-connection:"] {
+                assert!(
+                    !got_resp.contains(banned),
+                    "逐跳响应头 {banned} 不应透传给访客（第 {i} 条）：{got_resp}"
+                );
+            }
+        }
+        drop(visitor);
+        let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+    }
+
+    /// 回归：后端响应显式 `Connection: close` 时不能把流放回池；下一条请求
+    /// 必须消耗新的工作连接。
+    #[tokio::test]
+    async fn 后端响应_connection_close_时不复用() {
+        let registry = Arc::new(Registry::unlimited());
+        let client = dummy_client("run-pool-resp-close");
+        let (up1_srv, mut up1_cli) = duplex(64 * 1024);
+        let (up2_srv, mut up2_cli) = duplex(64 * 1024);
+        for up_srv in [up1_srv, up2_srv] {
+            client.submit_work(crate::pool::WorkItem::new(FrpConn::new(
+                Box::pin(up_srv),
+                nfrp_common::frp::WireVersion::V1,
+            )));
+        }
+        let (mut visitor, task) =
+            spawn_vhost_http_stream(client, registry, Some(Duration::from_secs(5))).await;
+
+        visitor
+            .write_all(b"GET /one HTTP/1.1\r\nHost: a.example.com\r\n\r\n")
+            .await
+            .unwrap();
+        read_until(&mut up1_cli, b"\r\n\r\n", "上游 1 收到第一条请求").await;
+        up1_cli
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\none")
+            .await
+            .unwrap();
+        let resp1 = read_until(&mut visitor, b"one", "访客收到第一条响应").await;
+        assert!(String::from_utf8_lossy(&resp1).starts_with("HTTP/1.1 200 OK"));
+
+        visitor
+            .write_all(b"GET /two HTTP/1.1\r\nHost: a.example.com\r\n\r\n")
+            .await
+            .unwrap();
+        let req2 = read_until(&mut up2_cli, b"\r\n\r\n", "上游 2 收到第二条请求").await;
+        assert!(
+            String::from_utf8_lossy(&req2).contains("GET /two HTTP/1.1"),
+            "后端要求 close 后必须换新工作连接：{:?}",
             String::from_utf8_lossy(&req2)
         );
         up2_cli
@@ -2564,5 +3509,59 @@ mod tests {
         assert!(String::from_utf8_lossy(&resp2).starts_with("HTTP/1.1 200 OK"));
         drop(visitor);
         let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+    }
+
+    /// 回归：空闲池每条路由最多 5 条；超过 60s 的空闲项必须被回收。
+    #[allow(clippy::mutable_key_type)]
+    #[tokio::test]
+    async fn 空闲工作连接池_每条路由最多5条_且60秒过期() {
+        let client = dummy_client("run-pool-bounds");
+        let route = route_of(&client, "web", "a.example.com", &["/"]);
+        let key = PoolKey::for_route(&route);
+        let pool = http_upstream_pool();
+        assert_eq!(pool.len_for(&key), 0, "每个测试用独立 ClientState/key");
+
+        let mut peers = Vec::new();
+        for _ in 0..7 {
+            let (upstream, peer) = dummy_upstream();
+            peers.push(peer);
+            pool.put(key.clone(), upstream);
+        }
+        assert_eq!(
+            pool.len_for(&key),
+            POOL_MAX_IDLE_PER_KEY,
+            "同一 key 的空闲连接必须有界（5）"
+        );
+        let drained = pool.drain_for(&key);
+        assert_eq!(drained.len(), POOL_MAX_IDLE_PER_KEY);
+        drop(drained);
+        drop(peers);
+
+        // 过期判定用局部 map 验证（不碰全局池，避免并行测试的条目被未来
+        // 时间一起回收）。
+        let now = Instant::now();
+        let mut map: HashMap<PoolKey, Vec<IdleEntry>> = HashMap::new();
+        let (expired, _p1) = dummy_upstream();
+        let (fresh, _p2) = dummy_upstream();
+        map.insert(
+            key.clone(),
+            vec![
+                IdleEntry {
+                    id: 1,
+                    idle_since: now - POOL_IDLE_TIMEOUT - Duration::from_secs(1),
+                    upstream: expired,
+                },
+                IdleEntry {
+                    id: 2,
+                    idle_since: now,
+                    upstream: fresh,
+                },
+            ],
+        );
+        let mut evicted = Vec::new();
+        HttpUpstreamPool::reap_locked(&mut map, now, &mut evicted);
+        assert_eq!(evicted.len(), 1, "超过 60s 的空闲项必须被回收");
+        assert_eq!(map.get(&key).map(Vec::len), Some(1));
+        assert_eq!(map[&key][0].id, 2, "未过期的条目应保留");
     }
 }

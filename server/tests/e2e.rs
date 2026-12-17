@@ -1259,6 +1259,139 @@ async fn http_vhost_routes_by_host_header() {
     );
 }
 
+/// 读一个带 `Content-Length` 的完整 HTTP 响应（同一访客连接上逐条读）。
+async fn read_http_response(s: &mut TcpStream) -> (String, Vec<u8>) {
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 1024];
+    let head_end = loop {
+        let n = tokio::time::timeout(Duration::from_secs(5), s.read(&mut tmp))
+            .await
+            .expect("读响应超时")
+            .expect("读响应出错");
+        assert!(
+            n > 0,
+            "还没读到完整响应头连接就断了：{:?}",
+            String::from_utf8_lossy(&buf)
+        );
+        buf.extend_from_slice(&tmp[..n]);
+        if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break i + 4;
+        }
+    };
+    let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+    let cl = head
+        .lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("content-length")
+                .then(|| value.trim().parse::<usize>().ok())
+                .flatten()
+        })
+        .expect("响应应带 Content-Length");
+    let mut body = buf[head_end..].to_vec();
+    while body.len() < cl {
+        let n = tokio::time::timeout(Duration::from_secs(5), s.read(&mut tmp))
+            .await
+            .expect("读响应体超时")
+            .expect("读响应体出错");
+        assert!(n > 0, "响应体提前结束");
+        body.extend_from_slice(&tmp[..n]);
+    }
+    body.truncate(cl);
+    (head, body)
+}
+
+/// Round 12（accept-count 回归）：同一条访客 keep-alive 连接上的两条请求，
+/// 真实后端只应 `accept()` 一次。
+///
+/// 旧实现每个 HTTP 请求都重新 `StartWorkConn` + 客户端本地建连 ⇒ backend
+/// accepts = 2（Round 11 探针实测）。修复后第一条响应结束即把 work-conn
+/// 放回有界池，第二条复用它 ⇒ accepts = 1。
+#[tokio::test]
+async fn http_vhost_keep_alive_reuses_backend_connection_accept_count_is_1() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let accepts = Arc::new(AtomicUsize::new(0));
+    let local = {
+        let accepts = accepts.clone();
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = l.accept().await {
+                accepts.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    // 同一后端连接上可以连续服务多条请求（HTTP/1.1 keep-alive）。
+                    let mut buf: Vec<u8> = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    loop {
+                        match s.read(&mut tmp).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                        }
+                        while let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let head = String::from_utf8_lossy(&buf[..end]).to_string();
+                            buf.drain(..end + 4);
+                            let path = head.split_whitespace().nth(1).unwrap_or("/").to_string();
+                            let body = format!("pong:{path}");
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            if s.write_all(resp.as_bytes()).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        addr
+    };
+
+    let mut cfg = base_cfg();
+    cfg.vhost_http_port = Some(free_port());
+    let vhost_port = cfg.vhost_http_port.unwrap();
+    let port = start_server(cfg).await;
+
+    let (mut conn, run_id) = login(port, TOKEN, "pool").await;
+    let resp = register_proxy(
+        &mut conn,
+        NewProxy {
+            proxy_name: "site".into(),
+            proxy_type: "http".into(),
+            custom_domains: vec!["pool.example.com".into()],
+            ..Default::default()
+        },
+    )
+    .await;
+    assert!(resp.error.is_empty(), "http 注册失败：{}", resp.error);
+    spawn_provider(conn, port, run_id, local);
+
+    let mut visitor = TcpStream::connect(("127.0.0.1", vhost_port))
+        .await
+        .expect("连接 vhost 端口");
+    for path in ["/one", "/two"] {
+        let req = format!("GET {path} HTTP/1.1\r\nHost: pool.example.com:{vhost_port}\r\n\r\n");
+        visitor.write_all(req.as_bytes()).await.unwrap();
+        let (head, body) = read_http_response(&mut visitor).await;
+        assert!(
+            head.starts_with("HTTP/1.1 200 OK"),
+            "期望 200，实际：{head}"
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&body),
+            format!("pong:{path}"),
+            "响应体应来自同一个后端"
+        );
+    }
+    assert_eq!(
+        accepts.load(Ordering::SeqCst),
+        1,
+        "两条 keep-alive 请求应只让后端 accept 一次（旧行为是 2）"
+    );
+}
+
 /// Round 10：http 的 `loadBalancer.group` —— 同组两个成员都应注册成功，并且
 /// 请求按轮询落到两个不同的内网后端；group_key 不对的成员被拒。
 ///
