@@ -49,7 +49,7 @@ const METRIC_PREFIX: &str = "nfrp";
 /// | `X-Content-Type-Options: nosniff` | 禁止浏览器嗅探 MIME。少了它，一个被上传的"文件"可能被当 HTML 执行 |
 /// | `X-Frame-Options: DENY` | 禁止被 `<iframe>` 嵌入 —— 挡住点击劫持（把面板套进攻击者页面，诱导管理员点"踢出"） |
 /// | `Referrer-Policy: no-referrer` | 面板 URL 不通过 `Referer` 泄露给外部站点 |
-/// | `Content-Security-Policy` | 只允许内联样式与脚本（面板是单文件 HTML，没有外部资源），禁止一切外域加载与 `frame-ancestors` |
+/// | `Content-Security-Policy` | 只允许内联或同源（`'self'`）的脚本/样式，禁止一切外域加载与 `frame-ancestors` |
 ///
 /// # HSTS
 ///
@@ -59,10 +59,14 @@ const METRIC_PREFIX: &str = "nfrp";
 ///
 /// # CSP 的取舍
 ///
-/// 面板 HTML 的所有脚本与样式都是内联的（`html_page()` 单文件），所以
-/// `script-src` / `style-src` 必须允许 `'unsafe-inline'`。这不是疏忽 ——
-/// 在一个自包含页面上，能挡的部分是 `default-src 'none'`（禁止一切外域
-/// 请求、图片、字体、frame），而那正好是最有价值的部分。
+/// 内嵌面板 HTML 的脚本与样式都是内联的（`html_page()` 单文件），所以
+/// `script-src` / `style-src` 必须允许 `'unsafe-inline'`。但 `webServer.assetsDir`
+/// 换肤时，页面会链接同源的外部 `app.js` / `app.css` / 字体文件 —— 这时还须
+/// 允许 `'self'`（并给 `font-src 'self'`），否则文件虽然被 `load_asset` 正常
+/// 返回，浏览器仍会按 CSP 拦掉，自定义面板就成了无样式、无脚本的裸页面。
+///
+/// 放开的只是「同源 + 内联」；外域仍被 `default-src 'none'` 挡住，
+/// `frame-ancestors 'none'` / `base-uri 'none'` / `form-action 'none'` 也保持不变。
 const SEC_HEADERS: &[(&str, &str)] = &[
     ("X-Content-Type-Options", "nosniff"),
     ("X-Frame-Options", "DENY"),
@@ -73,9 +77,10 @@ const SEC_HEADERS: &[(&str, &str)] = &[
     ),
     (
         "Content-Security-Policy",
-        "default-src 'none'; script-src 'unsafe-inline'; \
-         style-src 'unsafe-inline'; img-src 'self' data:; \
-         connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+        "default-src 'none'; script-src 'self' 'unsafe-inline'; \
+         style-src 'self' 'unsafe-inline'; font-src 'self'; \
+         img-src 'self' data:; connect-src 'self'; \
+         frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
     ),
 ];
 
@@ -1974,6 +1979,76 @@ Authorization: Basic ",
         let _ = std::fs::remove_dir_all(&empty);
     }
 
+    /// 回归（Round 6）：`assetsDir` 自定义面板引用的同源 `app.js` / `app.css`
+    /// 必须真的能被浏览器取用 —— 文件能返回 200 但被 CSP 挡掉时，页面表现为
+    /// 无脚本、无样式，而服务端日志看不出任何异常。
+    ///
+    /// CSP 里用 `'self'` 放行同源资源（并补上 `font-src 'self'`）；
+    /// `default-src 'none'` 等外域限制保持原样，不能为了修这个把外域也放开。
+    #[tokio::test]
+    async fn assets_dir_的外部_js_css_要被_csp_允许() {
+        let d = tmp_assets("csp");
+        std::fs::write(
+            d.join("index.html"),
+            b"<link rel=\"stylesheet\" href=\"/app.css\"><script src=\"/app.js\"></script>",
+        )
+        .unwrap();
+        std::fs::write(d.join("app.js"), b"document.title='custom';").unwrap();
+        std::fs::write(d.join("app.css"), b"body{color:rgb(1,2,3)}").unwrap();
+        let dir = d.to_string_lossy().into_owned();
+
+        let (addr, _h) = spawn_dashboard_with_assets(&dir).await;
+        for (path, expected_mime) in [
+            ("/app.js", "text/javascript"),
+            ("/app.css", "text/css"),
+            ("/index.html", "text/html"),
+        ] {
+            let resp = http_req(addr, "GET", path, Some(("u", "p"))).await;
+            assert!(
+                resp.starts_with("HTTP/1.1 200"),
+                "★ {path} 应当能取到：{}",
+                &resp[..resp.len().min(160)]
+            );
+            assert!(
+                resp.to_ascii_lowercase().contains(expected_mime),
+                "{path} 的 MIME 应为 {expected_mime}：{resp}"
+            );
+
+            let csp = resp
+                .lines()
+                .find_map(|l| {
+                    let (name, value) = l.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-security-policy")
+                        .then(|| value.trim().to_string())
+                })
+                .unwrap_or_else(|| panic!("{path} 的响应必须带 CSP：{resp}"));
+            for directive in [
+                "script-src 'self' 'unsafe-inline'",
+                "style-src 'self' 'unsafe-inline'",
+                "font-src 'self'",
+            ] {
+                assert!(
+                    csp.contains(directive),
+                    "★ {path} 的 CSP 必须允许同源资源（缺少 `{directive}`），实际：{csp}"
+                );
+            }
+            // 不能为了放行 assetsDir 把同源限制改成通配/外域。
+            for directive in [
+                "default-src 'none'",
+                "frame-ancestors 'none'",
+                "base-uri 'none'",
+                "form-action 'none'",
+            ] {
+                assert!(
+                    csp.contains(directive),
+                    "{path} 的 CSP 不应放开安全默认值（缺少 `{directive}`），实际：{csp}"
+                );
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     /// `/metrics` 默认关闭时返回 404，并提示怎么开。
     #[tokio::test]
     async fn metrics_default_is_disabled() {
@@ -2254,5 +2329,25 @@ Authorization: Basic ",
         // 合并数组的后半段就是 SEC_HEADERS 本身
         assert_eq!(&SEC_HEADERS_WITH_AUTH[1..], SEC_HEADERS);
         assert_eq!(&SEC_HEADERS_WITH_ALLOW[1..], SEC_HEADERS);
+
+        // CSP 既要允许内嵌面板的内联脚本/样式，也要允许 `webServer.assetsDir`
+        // 自定义面板的同源外部资源（否则浏览器会拦掉 app.js / app.css / 字体）。
+        let csp = SEC_HEADERS
+            .iter()
+            .find(|(k, _)| *k == "Content-Security-Policy")
+            .map(|(_, v)| *v)
+            .expect("SEC_HEADERS 必须包含 CSP");
+        for directive in [
+            "default-src 'none'",
+            "script-src 'self' 'unsafe-inline'",
+            "style-src 'self' 'unsafe-inline'",
+            "font-src 'self'",
+            "frame-ancestors 'none'",
+        ] {
+            assert!(
+                csp.contains(directive),
+                "CSP 缺少 `{directive}`，实际：{csp}"
+            );
+        }
     }
 }

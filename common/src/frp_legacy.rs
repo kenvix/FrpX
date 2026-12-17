@@ -88,8 +88,13 @@ pub struct Ini {
 pub struct IniSection {
     /// 段名（不含方括号）。
     pub name: String,
-    /// `(键, 值)`，保序；值已 trim。
-    keys: Vec<(String, String)>,
+    /// `(折叠小写的键, 原始写法的键, 值)`，保序；值已 trim。
+    ///
+    /// 查表一律用折叠后的那份（大小写不敏感）；原始那份只给
+    /// `plugin_header_*` 这类**值本身带大小写语义**的键用 —— 官方把
+    /// `plugin_header_X-From-Where` 去掉前缀后原样当 HTTP 头名，
+    /// 不能跟着 INI 键名一起被折成 `x-from-where`。
+    keys: Vec<(String, String, String)>,
 }
 
 impl IniSection {
@@ -97,8 +102,8 @@ impl IniSection {
     pub fn get(&self, key: &str) -> Option<&str> {
         self.keys
             .iter()
-            .find(|(k, _)| k == key)
-            .map(|(_, v)| v.as_str())
+            .find(|(k, _, _)| k == key)
+            .map(|(_, _, v)| v.as_str())
     }
 
     /// 取**非空**键值 —— frp 里大量出现 `if v == "" 就当没配` 的判断，
@@ -109,10 +114,10 @@ impl IniSection {
 
     /// 写/改一个键（`range:` 模板展开用）。
     fn set(&mut self, key: &str, value: String) {
-        if let Some(slot) = self.keys.iter_mut().find(|(k, _)| k == key) {
-            slot.1 = value;
+        if let Some(slot) = self.keys.iter_mut().find(|(k, _, _)| k == key) {
+            slot.2 = value;
         } else {
-            self.keys.push((key.to_string(), value));
+            self.keys.push((key.to_string(), key.to_string(), value));
         }
     }
 
@@ -122,10 +127,33 @@ impl IniSection {
     fn with_prefix(&self, prefix: &str) -> Vec<(String, String)> {
         self.keys
             .iter()
-            .filter_map(|(k, v)| {
+            .filter_map(|(k, _, v)| {
                 k.strip_prefix(prefix)
                     .filter(|rest| !rest.is_empty())
                     .map(|rest| (rest.to_string(), v.clone()))
+            })
+            .collect()
+    }
+
+    /// 同 [`Self::with_prefix`]，但返回**保留原始大小写**的后缀。
+    ///
+    /// 只用于 `plugin_header_*` → HTTP 请求头：官方
+    /// `transformHeadersFromPluginParams` 剥掉 `plugin_header_` 之后把剩下的
+    /// 名字原样放进 `requestHeaders.set`，所以 `plugin_header_X-From-Where`
+    /// 应当产出 `X-From-Where`。
+    fn with_prefix_preserve_case(&self, prefix: &str) -> Vec<(String, String)> {
+        self.keys
+            .iter()
+            .filter_map(|(k, raw, v)| {
+                k.strip_prefix(prefix)
+                    .filter(|rest| !rest.is_empty())
+                    .map(|rest| {
+                        let original = raw
+                            .get(prefix.len()..)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(rest);
+                        (original.to_string(), v.clone())
+                    })
             })
             .collect()
     }
@@ -216,8 +244,8 @@ pub fn parse_ini(text: &str) -> Option<Ini> {
             continue;
         }
 
-        let (key, value) = split_key_value(line)?;
-        if key.is_empty() {
+        let (raw_key, value) = split_key_value(line)?;
+        if raw_key.is_empty() {
             return None;
         }
 
@@ -237,7 +265,7 @@ pub fn parse_ini(text: &str) -> Option<Ini> {
         // 段名与键名现在都小写；`.truncate` 前的 `key` 已由
         //   `split_key_value` 做过 trim。这里再做一次 `to_ascii_lowercase`
         //   是幂等的，对已是小写的输入零影响。
-        let key = key.to_ascii_lowercase();
+        let key = raw_key.to_ascii_lowercase();
 
         // 段前内容归 DEFAULT 段（ini.v1 语义），它不会被当作代理
         let idx = match cur {
@@ -253,10 +281,10 @@ pub fn parse_ini(text: &str) -> Option<Ini> {
             }
         };
         let sec = &mut sections[idx];
-        if let Some(slot) = sec.keys.iter_mut().find(|(k, _)| *k == key) {
-            slot.1 = value.to_string(); // 键重复 → 取最后一个
+        if let Some(slot) = sec.keys.iter_mut().find(|(k, _, _)| *k == key) {
+            slot.2 = value.to_string(); // 键重复 → 取最后一个
         } else {
-            sec.keys.push((key, value.to_string()));
+            sec.keys.push((key, raw_key.to_string(), value.to_string()));
         }
     }
 
@@ -684,6 +712,33 @@ fn proxy_section_to_table(sec: &IniSection) -> Result<toml::Table> {
         t.insert("plugin_passwd".to_string(), Value::String(v.to_string()));
     }
 
+    // 桥接插件（`http2https` / `https2http` / `https2https`）的其余参数。
+    //
+    // 官方 `Convert_ProxyConf_To_v1_Base`（legacy/conversion.go）对这三类插件
+    // 还会搬 `LocalAddr` / `CrtPath` / `KeyPath` / `HostHeaderRewrite`，并把
+    // `plugin_header_<Name>` 变成 `RequestHeaders.Set`。漏掉它们时 `verify`
+    // 照样通过，但每条工作连接都会失败（localAddr 为空 / 证书路径为空），
+    // 或者后端收到错误的 Host、缺少必要的请求头。
+    put_str(&mut t, sec, "plugin_local_addr", "plugin_local_addr");
+    put_str(&mut t, sec, "plugin_crt_path", "plugin_crt_path");
+    put_str(&mut t, sec, "plugin_key_path", "plugin_key_path");
+    put_str(
+        &mut t,
+        sec,
+        "plugin_host_header_rewrite",
+        "plugin_host_header_rewrite",
+    );
+    // `plugin_header_<Name>` → `plugin_request_headers`（官方 requestHeaders.set）。
+    // 头名保留原始大小写（`plugin_header_X-From-Where` → `X-From-Where`）。
+    let headers = sec.with_prefix_preserve_case("plugin_header_");
+    if !headers.is_empty() {
+        let headers: toml::Table = headers
+            .into_iter()
+            .map(|(k, v)| (k, Value::String(v)))
+            .collect();
+        t.insert("plugin_request_headers".to_string(), Value::Table(headers));
+    }
+
     Ok(t)
 }
 
@@ -904,7 +959,8 @@ pub fn legacy_client_to_value(text: &str) -> Result<Value> {
 /// 一份 legacy INI 服务端配置 → NFrp 原生键名的 [`toml::Value`]。
 ///
 /// 对应 `legacy.ServerCommonConf` + `Convert_ServerCommonConf_To_v1`。
-/// 同样只搬 NFrp 有对应字段的部分。
+/// 同样只搬 NFrp 有对应字段的部分；`[plugin.<name>]` 段按官方
+/// `UnmarshalServerConfFromIni` 转成 `httpPlugins`。
 pub fn legacy_server_to_value(text: &str) -> Result<Value> {
     let ini = parse_ini(text)
         .ok_or_else(|| Error::Protocol("不是合法的 ini 配置（存在无法解析的行）".to_string()))?;
@@ -1078,6 +1134,44 @@ pub fn legacy_server_to_value(text: &str) -> Result<Value> {
             web.insert("tls".to_string(), Value::Table(tls));
         }
         out.insert("webServer".to_string(), Value::Table(web));
+    }
+
+    // ---- HTTP 插件：`[plugin.<name>]` 段 ----
+    //
+    // 官方 `legacy.UnmarshalServerConfFromIni`（pkg/config/legacy/server.go）
+    // 遍历所有 `plugin.` 前缀的段，每段转成一项 `HTTPPluginOptions`：
+    // name 取段名去掉 `plugin.` 后的后缀，其余读 `addr` / `path` / `ops` /
+    // `tlsVerify`；`Convert_ServerCommonConf_To_v1` 再放进 `httpPlugins`。
+    //
+    // 漏掉这一步，老 frps.ini 里的 user-manager / port-manager 等登录、注册
+    // 门禁会**静默不生效**，而 `--check` 与官方 `verify` 都仍报合法。
+    let mut http_plugins: Vec<Value> = Vec::new();
+    for sec in ini.sections() {
+        let Some(suffix) = sec.name.strip_prefix("plugin.") else {
+            continue;
+        };
+        let mut p = toml::Table::new();
+        // 与官方一致：插件名取段名后缀（段内即使写了 name 也以段名为准）。
+        p.insert("name".to_string(), Value::String(suffix.trim().to_string()));
+        put_str(&mut p, sec, "addr", "addr");
+        put_str(&mut p, sec, "path", "path");
+        // go-ini 把 `[]string` 按逗号切开；与其它 INI 列表键共用 put_list，
+        // 兼容值里带空格的写法。
+        put_list(&mut p, sec, "ops", "ops");
+        // INI 里的键名是 `tlsVerify`；解析器已把键折叠成小写，所以查
+        // `tlsverify`。同时接受 TOML 字段的 snake_case 别名 `tls_verify`
+        // （HttpPluginConfig 的 serde alias 就是它），避免写别名时静默变 false。
+        if sec.non_empty("tlsverify").is_some() {
+            put_bool(&mut p, sec, "tlsverify", "tlsVerify")?;
+        } else if sec.non_empty("tls_verify").is_some() {
+            put_bool(&mut p, sec, "tls_verify", "tlsVerify")?;
+        }
+        http_plugins.push(Value::Table(p));
+    }
+    if !http_plugins.is_empty() {
+        // 用与 TOML 相同的 `httpPlugins` 键名（ServerConfig 的 serde 名，
+        // 也接受 `http_plugins` 别名）。
+        out.insert("httpPlugins".to_string(), Value::Array(http_plugins));
     }
 
     // 传输协议：INI 里没有 `protocol`，但老配置有 `kcp_bind_port` / `quic_bind_port`
@@ -1352,6 +1446,138 @@ meta_role = proxy-role
         assert_eq!(p.plugin_strip_prefix, "/static");
         assert_eq!(p.plugin_user, "hu");
         assert_eq!(p.plugin_passwd, "hp");
+    }
+
+    /// 回归（Round 6）：legacy `frpc.ini` 的桥接插件参数不能丢。
+    ///
+    /// 官方 `Convert_ProxyConf_To_v1_Base` 对 `http2https` / `https2http` /
+    /// `https2https` 会搬 `plugin_local_addr`、`plugin_crt_path`、
+    /// `plugin_key_path`、`plugin_host_header_rewrite`，并把
+    /// `plugin_header_<Name>` 转成 `requestHeaders.set`。
+    /// 只映射旧的那几个 `plugin_*` 字段时 `verify` 照样通过，但工作连接全失败。
+    #[test]
+    fn ini_的桥接插件参数要映射到位() {
+        let cfg = parse_client(
+            r#"
+[common]
+server_addr = x
+
+[http2https]
+type = http
+custom_domains = a.example.com
+plugin = http2https
+plugin_local_addr = 127.0.0.1:443
+plugin_host_header_rewrite = backend.internal
+plugin_header_X-From-Where = frp
+plugin_header_Authorization = Bearer abc
+
+[https2http]
+type = tcp
+remote_port = 16002
+plugin = https2http
+plugin_local_addr = 127.0.0.1:8080
+plugin_crt_path = ./server.crt
+plugin_key_path = ./server.key
+plugin_host_header_rewrite = backend.internal
+
+[https2https]
+type = https
+custom_domains = b.example.com
+plugin = https2https
+plugin_local_addr = 127.0.0.1:8443
+plugin_crt_path = ./client.crt
+plugin_key_path = ./client.key
+"#,
+        )
+        .unwrap();
+
+        let http2https = &cfg.proxies[0];
+        assert_eq!(http2https.plugin, "http2https");
+        assert_eq!(http2https.plugin_local_addr, "127.0.0.1:443");
+        assert_eq!(http2https.plugin_host_header_rewrite, "backend.internal");
+        assert_eq!(
+            http2https
+                .plugin_request_headers
+                .get("X-From-Where")
+                .map(String::as_str),
+            Some("frp"),
+            "plugin_header_* 的**头名**要保留原始大小写（官方原样剥前缀）"
+        );
+        assert_eq!(
+            http2https
+                .plugin_request_headers
+                .get("Authorization")
+                .map(String::as_str),
+            Some("Bearer abc")
+        );
+
+        let https2http = &cfg.proxies[1];
+        assert_eq!(https2http.plugin, "https2http");
+        assert_eq!(https2http.plugin_local_addr, "127.0.0.1:8080");
+        assert_eq!(https2http.plugin_crt_path, "./server.crt");
+        assert_eq!(https2http.plugin_key_path, "./server.key");
+        assert_eq!(https2http.plugin_host_header_rewrite, "backend.internal");
+
+        let https2https = &cfg.proxies[2];
+        assert_eq!(https2https.plugin, "https2https");
+        assert_eq!(https2https.plugin_local_addr, "127.0.0.1:8443");
+        assert_eq!(https2https.plugin_crt_path, "./client.crt");
+        assert_eq!(https2https.plugin_key_path, "./client.key");
+    }
+
+    /// 同一份桥接插件配置，legacy INI 与官方 TOML 应产出相同的 `ProxyConfig`。
+    #[test]
+    fn ini_的桥接插件参数与_toml_等价() {
+        let ini = r#"
+[common]
+server_addr = x
+
+[https2http]
+type = tcp
+remote_port = 16002
+plugin = https2http
+plugin_local_addr = 127.0.0.1:8080
+plugin_crt_path = ./server.crt
+plugin_key_path = ./server.key
+plugin_host_header_rewrite = backend.internal
+plugin_header_X-From-Where = frp
+"#;
+        let toml = r#"
+serverAddr = "x"
+
+[[proxies]]
+name = "https2http"
+type = "tcp"
+remotePort = 16002
+[proxies.plugin]
+type = "https2http"
+localAddr = "127.0.0.1:8080"
+crtPath = "./server.crt"
+keyPath = "./server.key"
+hostHeaderRewrite = "backend.internal"
+[proxies.plugin.requestHeaders.set]
+"X-From-Where" = "frp"
+"#;
+
+        let legacy = parse_client(ini).expect("legacy INI 应能解析");
+        let native = parse_client(toml).expect("等价 TOML 应能解析");
+        assert_eq!(legacy.proxies.len(), 1);
+        assert_eq!(native.proxies.len(), 1);
+        let (p, q) = (&legacy.proxies[0], &native.proxies[0]);
+
+        assert_eq!(p.name, q.name);
+        assert_eq!(p.proxy_type, q.proxy_type);
+        assert_eq!(p.remote_port, q.remote_port);
+        assert_eq!(p.local_addr, q.local_addr);
+        assert_eq!(p.plugin, q.plugin);
+        assert_eq!(p.plugin_local_addr, q.plugin_local_addr);
+        assert_eq!(p.plugin_crt_path, q.plugin_crt_path);
+        assert_eq!(p.plugin_key_path, q.plugin_key_path);
+        assert_eq!(p.plugin_host_header_rewrite, q.plugin_host_header_rewrite);
+        assert_eq!(
+            p.plugin_request_headers, q.plugin_request_headers,
+            "legacy 的 plugin_header_* 应与 TOML requestHeaders.set 完全一致"
+        );
     }
 
     /// http 代理的路由类字段 + 逗号分隔列表。
@@ -1814,6 +2040,107 @@ udp_packet_size = 1500
         )
         .unwrap();
         assert_eq!(cfg.server_addr, "x");
+    }
+
+    /// 回归（Round 6）：legacy `frps.ini` 的 `[plugin.<name>]` 段要变成 `httpPlugins`。
+    ///
+    /// 官方 `UnmarshalServerConfFromIni` 扫描所有 `plugin.` 前缀段：
+    /// name = 段名后缀，`addr` / `path` / `ops` / `tlsVerify` 进 `HTTPPluginOptions`。
+    /// 漏掉时登录 / 注册 / 心跳的 HTTP 钩子全部静默不触发，`--check` 却仍报合法。
+    #[test]
+    fn ini_的_http_plugins_段要与_toml_等价() {
+        let ini = r#"
+[common]
+bind_addr = 127.0.0.1
+bind_port = 7000
+
+[plugin.user-manager]
+addr = 127.0.0.1:19000
+path = /handler
+ops = Login, NewProxy
+tlsVerify = true
+
+[plugin.port-manager]
+addr = 127.0.0.1:19001
+path = /ports
+ops = NewProxy
+"#;
+        let toml = r#"
+bindAddr = "127.0.0.1"
+bindPort = 7000
+
+[[httpPlugins]]
+name = "user-manager"
+addr = "127.0.0.1:19000"
+path = "/handler"
+ops = ["Login", "NewProxy"]
+tlsVerify = true
+
+[[httpPlugins]]
+name = "port-manager"
+addr = "127.0.0.1:19001"
+path = "/ports"
+ops = ["NewProxy"]
+"#;
+        let legacy = parse_server(ini).expect("legacy frps.ini 应能解析");
+        let native = parse_server(toml).expect("等价 TOML 应能解析");
+
+        assert_eq!(
+            legacy.http_plugins.len(),
+            2,
+            "两个 [plugin.*] 段都要变成 httpPlugins"
+        );
+        assert_eq!(legacy.http_plugins.len(), native.http_plugins.len());
+        for expected in &native.http_plugins {
+            let got = legacy
+                .http_plugins
+                .iter()
+                .find(|p| p.name == expected.name)
+                .unwrap_or_else(|| panic!("legacy 少了 httpPlugin {}", expected.name));
+            assert_eq!(got.addr, expected.addr);
+            assert_eq!(got.path, expected.path);
+            assert_eq!(got.ops, expected.ops);
+            assert_eq!(got.tls_verify, expected.tls_verify);
+        }
+        assert!(
+            legacy
+                .http_plugins
+                .iter()
+                .find(|p| p.name == "user-manager")
+                .expect("user-manager")
+                .tls_verify
+        );
+        assert!(
+            !legacy
+                .http_plugins
+                .iter()
+                .find(|p| p.name == "port-manager")
+                .expect("port-manager")
+                .tls_verify
+        );
+        assert!(legacy.unsupported_fields.is_empty());
+    }
+
+    /// `tls_verify` 是 `HttpPluginConfig` 的 serde snake_case 别名；
+    /// legacy INI 里写它也应与 `tlsVerify` 等价（键名已被折叠为小写）。
+    #[test]
+    fn ini_http_plugins_支持_tls_verify_别名() {
+        let cfg = parse_server(
+            r#"
+[common]
+bind_port = 7000
+
+[plugin.port-manager]
+addr = 127.0.0.1:19001
+path = /ports
+ops = NewProxy
+tls_verify = true
+"#,
+        )
+        .expect("legacy frps.ini 应能解析");
+        assert_eq!(cfg.http_plugins.len(), 1);
+        assert_eq!(cfg.http_plugins[0].name, "port-manager");
+        assert!(cfg.http_plugins[0].tls_verify);
     }
 
     #[test]
