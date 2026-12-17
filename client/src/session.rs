@@ -993,6 +993,7 @@ mod tests {
     /// 不能像旧注册循环那样丢进 `Some(other) => 忽略`，否则 visitor 会一直
     /// 等到 `PUNCH_TIMEOUT`（/ 直接失败）。
     #[tokio::test]
+    #[allow(clippy::field_reassign_with_default)]
     async fn nat_hole_resp_during_registration_reaches_waiter() {
         let mut cfg = nfrp_common::config::ClientConfig::default();
         cfg.server_addr = "127.0.0.1".into();
@@ -1117,6 +1118,7 @@ mod tests {
     /// （服务端据此把它从 PortGroup 摘掉，轮询不会再打到死后端），恢复后再
     /// 收到同一成员的 `NewProxy` 重新加入组；健康成员全程不受影响。
     #[tokio::test]
+    #[allow(clippy::field_reassign_with_default)]
     async fn health_transition_closes_and_reregisters_unhealthy_group_member() {
         use nfrp_common::frp::conn::ServerAccept;
         use nfrp_common::security::AuthProvider;

@@ -692,7 +692,7 @@ pub async fn serve_as_provider(
         Box::pin(stream),
         &cfg,
         &proxy,
-        &local_proxy_name,
+        local_proxy_name,
         &health,
         &limiter,
         &meta,
@@ -2434,6 +2434,7 @@ mod tests {
     /// 私有路径（无 STUN、默认 nfrp）的 `serve_as_provider` 必须走插件，
     /// 而不是忽略 `plugin = "static_file"` 去连空的 `local_addr`。
     #[tokio::test]
+    #[allow(clippy::field_reassign_with_default)]
     async fn private_p2p_provider_dispatches_configured_plugin() {
         let rd = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let rd_addr = rd.local_addr().unwrap();

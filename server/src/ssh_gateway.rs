@@ -1060,6 +1060,7 @@ mod tests {
     }
 
     /// 起一个只用于测试的网关（临时主机密钥、token 模式、空 authorizedKeysFile）。
+    #[allow(clippy::field_reassign_with_default)]
     async fn start_gateway() -> (u16, PathBuf, tokio::task::JoinHandle<()>) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral");
         let port = listener.local_addr().unwrap().port();

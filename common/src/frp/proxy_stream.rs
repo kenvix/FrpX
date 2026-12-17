@@ -579,7 +579,7 @@ fn decode_available(c: &mut CompState) -> io::Result<Vec<u8>> {
                 )));
             }
             // padding（0xfe）与 reserved skippable（0x80..=0xfd）
-            0x80..=0xfd | 0xfe => {
+            0x80..=0xfe => {
                 if rest.len() < 4 + clen {
                     break;
                 }

@@ -1362,9 +1362,9 @@ remote_port = {{ $v }}
         assert_eq!(cfg.auth.token, "round07-srv-token");
 
         let cfg = env_guard("NFRP_R7_CFG_SRV_INI", "27082", || {
-            parse_server(&format!(
-                "[common]\nbind_addr = 127.0.0.1\nbind_port = {{{{ .Envs.NFRP_R7_CFG_SRV_INI }}}}\n"
-            ))
+            parse_server(
+                "[common]\nbind_addr = 127.0.0.1\nbind_port = {{ .Envs.NFRP_R7_CFG_SRV_INI }}\n",
+            )
         })
         .expect("服务端 INI 数字模板应能解析");
         assert_eq!(cfg.bind_port, Some(27082));

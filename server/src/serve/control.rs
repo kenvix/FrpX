@@ -546,12 +546,10 @@ pub(super) async fn handle_control(
                                 kept = wanted.len(),
                                 closed, "续传代理清单已对账，配置里删掉的代理已回收"
                             );
-                        } else {
-                            if let Err(e) =
-                                crate::nlink::handle_control_frame(&mut conn, &f, &run_id).await
-                            {
-                                break Err(e);
-                            }
+                        } else if let Err(e) =
+                            crate::nlink::handle_control_frame(&mut conn, &f, &run_id).await
+                        {
+                            break Err(e);
                         }
                         continue;
                     }
@@ -566,7 +564,7 @@ pub(super) async fn handle_control(
                         )
                         .await
                         {
-                            break Err(e.into());
+                            break Err(e);
                         }
                     }
                     FrpMessage::Ping(p) => {
