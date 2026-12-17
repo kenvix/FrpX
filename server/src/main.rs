@@ -481,6 +481,73 @@ fn check_token_strength(cfg: &ServerConfig) {
     }
 }
 
+/// 一个实际会 bind 的监听口（启动前端口冲突检查用）。
+///
+/// Round 15：端口号相同不一定是冲突 —— 绑定地址不同（例如 `bindAddr =
+/// 127.0.0.2` + `metricsServer.addr = 127.0.0.1`，或 `proxyBindAddr` 与
+/// `bindAddr` 不同）时两个 socket 可以同时存在。必须带上真实生效的地址一起比。
+struct BoundPort {
+    name: &'static str,
+    host: String,
+    port: u16,
+}
+
+fn normalized_bind_host(host: &str) -> String {
+    let host = host.trim();
+    let host = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    host.to_ascii_lowercase()
+}
+
+/// 两个监听口在同一端口上是否会真正冲突。
+///
+/// 只按地址文本判断（预检是同步的，不做 DNS 解析）：
+/// * 同一个具体 IP / 同一个省略地址 ⇒ 冲突；
+/// * 不同具体 IP（`127.0.0.1` vs `127.0.0.2`）⇒ 不冲突；
+/// * 通配地址 vs 具体地址（`0.0.0.0` vs `127.0.0.1`）⇒ **不冲突**：
+///   官方 frps 与 Round 14 之前的 NFRP 都能同时 bind 通配 vhost 和回环面板
+///   （本机实测），旧检查按端口号一刀切会把这类有效配置误拒；
+/// * `localhost` 与回环 IP 视为同一地址；其它域名无法静态确定，按不同地址
+///   处理（宁可让 bind 自己报冲突，也不误拒合法配置）。
+fn bind_hosts_overlap(a: &str, b: &str) -> bool {
+    use std::net::IpAddr;
+    let a = normalized_bind_host(a);
+    let b = normalized_bind_host(b);
+    if a.is_empty() || b.is_empty() {
+        return a == b;
+    }
+    match (a.parse::<IpAddr>(), b.parse::<IpAddr>()) {
+        (Ok(ia), Ok(ib)) => ia == ib,
+        (Ok(ip), Err(_)) => hostname_overlaps_ip(&b, ip),
+        (Err(_), Ok(ip)) => hostname_overlaps_ip(&a, ip),
+        (Err(_), Err(_)) => a == b,
+    }
+}
+
+fn hostname_overlaps_ip(hostname: &str, ip: std::net::IpAddr) -> bool {
+    hostname == "localhost" && ip.is_loopback()
+}
+
+fn check_listener_collisions(listeners: &[BoundPort]) -> Result<()> {
+    for (i, a) in listeners.iter().enumerate() {
+        for b in &listeners[i + 1..] {
+            if a.port == b.port && bind_hosts_overlap(&a.host, &b.host) {
+                anyhow::bail!(
+                    "{} 与 {} 不能相同（{} @ {} / {}）",
+                    a.name,
+                    b.name,
+                    a.port,
+                    a.host,
+                    b.host
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 /// 启动前把明显不合理 / 互相冲突的配置挡下来。
 ///
 /// 这类错误往往要等很久才会表现为奇怪的运行时故障（比如面板端口和控制端口
@@ -515,59 +582,99 @@ fn validate(cfg: &ServerConfig) -> Result<()> {
     } else {
         "quic(transport_protocol = quic)"
     };
-    let mut tcp_ports: Vec<(&str, u16)> = vec![("bind_port", frp_port)];
+    let proxy_host = cfg.effective_proxy_bind_addr();
+    // Round 15：与上游 `service.go` 的 `httpMuxOn` / `httpsMuxOn` 对齐 ——
+    // `bindAddr == proxyBindAddr` 且 vhost 端口 == bindPort 时，vhost 复用主
+    // 监听端口（startup.rs 按首字节分流），不再单独 bind；预检必须跳过这一对，
+    // 否则会把官方合法配置误拒。
+    let same_bind_host = cfg.bind_addr.trim() == proxy_host.trim();
+    let http_muxed = same_bind_host && cfg.vhost_http_port == Some(frp_port);
+    let https_muxed = same_bind_host && cfg.vhost_https_port == Some(frp_port);
+
+    let mut tcp_ports: Vec<BoundPort> = vec![BoundPort {
+        name: "bind_port",
+        host: cfg.bind_addr.clone(),
+        port: frp_port,
+    }];
     if let Some(p) = cfg.effective_dashboard_port().filter(|p| *p != 0) {
-        tcp_ports.push(("dashboard_port", p));
+        tcp_ports.push(BoundPort {
+            name: "dashboard_port",
+            host: cfg.effective_dashboard_addr().to_string(),
+            port: p,
+        });
     }
-    for (name, port) in [
-        ("vhost_http_port", cfg.vhost_http_port),
-        ("vhost_https_port", cfg.vhost_https_port),
-        ("tcpmux_http_connect_port", cfg.tcpmux_http_connect_port),
+    for (name, port, muxed) in [
+        ("vhost_http_port", cfg.vhost_http_port, http_muxed),
+        ("vhost_https_port", cfg.vhost_https_port, https_muxed),
+        (
+            "tcpmux_http_connect_port",
+            cfg.tcpmux_http_connect_port,
+            false,
+        ),
     ] {
         if let Some(p) = port.filter(|p| *p != 0) {
-            tcp_ports.push((name, p));
+            // 已复用到 bindPort 上的 vhost 不是独立 socket；它和别的监听
+            // 冲突时会由 bind_port 那一项照样报出来。
+            if !muxed {
+                tcp_ports.push(BoundPort {
+                    name,
+                    host: proxy_host.to_string(),
+                    port: p,
+                });
+            }
         }
     }
     if cfg.ssh_tunnel_gateway.enabled() {
-        tcp_ports.push((
-            "sshTunnelGateway.bindPort",
-            cfg.ssh_tunnel_gateway.bind_port,
-        ));
+        tcp_ports.push(BoundPort {
+            name: "sshTunnelGateway.bindPort",
+            host: cfg.bind_addr.clone(),
+            port: cfg.ssh_tunnel_gateway.bind_port,
+        });
     }
     if cfg.metrics_server.is_enabled() {
-        tcp_ports.push(("metricsServer.port", cfg.metrics_server.port));
+        tcp_ports.push(BoundPort {
+            name: "metricsServer.port",
+            host: cfg.metrics_server.effective_addr().to_string(),
+            port: cfg.metrics_server.port,
+        });
     }
     // `[vnet] serverPort` / 文档里的 `bindPort` 与顶层 `vnet_port` 等价，
     // 实际监听口以 `vnet_listen_port()` 为准；它是 **TCP** 监听器。
     if let Some(p) = cfg.vnet_listen_port() {
-        tcp_ports.push(("vnet_port", p));
+        tcp_ports.push(BoundPort {
+            name: "vnet_port",
+            host: cfg.bind_addr.clone(),
+            port: p,
+        });
     }
 
-    let mut udp_ports: Vec<(&str, u16)> = Vec::new();
+    let mut udp_ports: Vec<BoundPort> = Vec::new();
     for (name, port) in [
         ("p2p_port", cfg.p2p_port),
         ("kcp_bind_port", cfg.kcp_bind_port),
         (quic_name, quic_port),
     ] {
         if let Some(p) = port.filter(|p| *p != 0) {
-            udp_ports.push((name, p));
+            udp_ports.push(BoundPort {
+                name,
+                host: cfg.bind_addr.clone(),
+                port: p,
+            });
         }
     }
-    if let Some(p) = nlink_quic_listen_port(cfg)? {
-        udp_ports.push(("nlink.quic_listen", p));
+    if let Some(addr) = nlink_quic_listen_addr(cfg)? {
+        if addr.port() != 0 {
+            udp_ports.push(BoundPort {
+                name: "nlink.quic_listen",
+                host: addr.ip().to_string(),
+                port: addr.port(),
+            });
+        }
     }
 
-    // 同一传输层内两两互斥（跨层同号是允许的，见上）。
-    for (i, (name_a, a)) in tcp_ports.iter().enumerate() {
-        for (name_b, b) in &tcp_ports[i + 1..] {
-            anyhow::ensure!(a != b, "{name_a} 与 {name_b} 不能相同（{a}）");
-        }
-    }
-    for (i, (name_a, a)) in udp_ports.iter().enumerate() {
-        for (name_b, b) in &udp_ports[i + 1..] {
-            anyhow::ensure!(a != b, "{name_a} 与 {name_b} 不能相同（{a}）");
-        }
-    }
+    // 同一传输层内，只有 **同一地址上** 同号才算冲突（跨层同号允许）。
+    check_listener_collisions(&tcp_ports)?;
+    check_listener_collisions(&udp_ports)?;
     if cfg.max_total_conns > 0 && cfg.max_conns_per_client > cfg.max_total_conns {
         tracing::warn!(
             "max_conns_per_client({}) 大于 max_total_conns({})，实际只会按后者生效",
@@ -700,7 +807,7 @@ fn validate(cfg: &ServerConfig) -> Result<()> {
     Ok(())
 }
 
-/// 实际启用的 NLink QUIC 监听端口（与 startup.rs 的启用条件保持一致）。
+/// 实际启用的 NLink QUIC 监听地址（与 startup.rs 的启用条件保持一致）。
 ///
 /// 条件：`nlink.enable`、协商能力里含 `quic`、`quic_listen` 非空。只要启用了，
 /// startup.rs 就会为 `nlink.quic_listen` 单独 bind 一个 UDP socket；它若与
@@ -708,7 +815,7 @@ fn validate(cfg: &ServerConfig) -> Result<()> {
 ///
 /// 地址格式与 startup.rs 一致（`SocketAddr`，如 `0.0.0.0:7000`）；格式不合法时
 /// 在这里就报出来，`--check` 与真正启动同口径。
-fn nlink_quic_listen_port(cfg: &ServerConfig) -> Result<Option<u16>> {
+fn nlink_quic_listen_addr(cfg: &ServerConfig) -> Result<Option<std::net::SocketAddr>> {
     let enabled = cfg.nlink.enable
         && cfg
             .nlink
@@ -725,7 +832,7 @@ fn nlink_quic_listen_port(cfg: &ServerConfig) -> Result<Option<u16>> {
     let addr: std::net::SocketAddr = raw.parse().with_context(|| {
         format!("[nlink] quic_listen 不是合法地址：{raw:?}（应形如 0.0.0.0:7000）")
     })?;
-    Ok((addr.port() != 0).then_some(addr.port()))
+    Ok((addr.port() != 0).then_some(addr))
 }
 
 #[cfg(test)]
@@ -878,6 +985,9 @@ mod tests {
         c.vnet_port = Some(18101);
         expect_conflict(&c, "dashboard_port", "vnet_port");
         let mut c = cfg();
+        // [webServer].addr 默认 127.0.0.1；要与默认 bindAddr 0.0.0.0 上的
+        // vnet 同号冲突，需让面板也绑到 0.0.0.0。
+        c.web_server.addr = "0.0.0.0".into();
         c.web_server.port = 18102;
         c.vnet_port = Some(18102);
         expect_conflict(&c, "dashboard_port", "vnet_port");
@@ -902,6 +1012,9 @@ mod tests {
         c.vnet_port = Some(18106);
         expect_conflict(&c, "sshTunnelGateway.bindPort", "vnet_port");
         let mut c = cfg();
+        // metricsServer.addr 默认 127.0.0.1；要与默认 bindAddr 0.0.0.0 同号
+        // 冲突，需要先让 bind_addr 也是 127.0.0.1（不同地址同号是合法的）。
+        c.bind_addr = "127.0.0.1".into();
         c.metrics_server.port = 18107;
         c.vnet_port = Some(18107);
         expect_conflict(&c, "metricsServer.port", "vnet_port");
@@ -939,6 +1052,13 @@ mod tests {
     fn all_tcp_listeners_participate_in_collision_check() {
         fn expect_conflict(setup: impl FnOnce(&mut ServerConfig), a: &str, b: &str) {
             let mut c = cfg();
+            // Round 15：冲突只在**同一地址**上成立。这里把所有监听地址
+            // 统一成 127.0.0.1（否则 metrics 默认 127.0.0.1 与默认
+            // bindAddr 0.0.0.0 同号是合法的，不再报冲突）。
+            c.bind_addr = "127.0.0.1".into();
+            c.proxy_bind_addr = "127.0.0.1".into();
+            c.web_server.addr = "127.0.0.1".into();
+            c.metrics_server.addr = "127.0.0.1".into();
             setup(&mut c);
             let e = validate(&c).expect_err("应报 TCP 端口冲突").to_string();
             assert!(
@@ -947,11 +1067,13 @@ mod tests {
             );
         }
 
-        // bindPort vs vhost / SSH / metrics
+        // bindPort vs tcpmux / SSH / metrics
+        // （HTTP/HTTPS vhost 与 bindPort 同号且地址相同时走官方 mux，允许；
+        //   见单独测试 `http_https_vhost_may_mux_on_bind_port`。）
         expect_conflict(
-            |c| c.vhost_http_port = Some(c.frp_bind_port()),
+            |c| c.tcpmux_http_connect_port = Some(c.frp_bind_port()),
             "bind_port",
-            "vhost_http_port",
+            "tcpmux_http_connect_port",
         );
         expect_conflict(
             |c| c.ssh_tunnel_gateway.bind_port = c.frp_bind_port(),
@@ -1035,6 +1157,172 @@ mod tests {
         );
     }
 
+    /// Round 15：与上游 `httpMuxOn` / `httpsMuxOn` 对齐 ——
+    /// `bindAddr == proxyBindAddr` 且 `vhostHTTPPort` / `vhostHTTPSPort` 等于
+    /// `bindPort` 时，vhost 复用到主监听端口上，**不能**按同端口冲突拒绝。
+    /// tcpmux 上游不做 mux，仍按独立监听检查。
+    #[test]
+    fn http_https_vhost_may_mux_on_bind_port() {
+        let mut c = cfg();
+        c.bind_addr = "127.0.0.1".into();
+        // proxyBindAddr 留空 ⇒ effective_proxy_bind_addr == bind_addr。
+        c.vhost_http_port = Some(c.frp_bind_port());
+        assert!(
+            validate(&c).is_ok(),
+            "HTTP vhost 与 bindPort 同号、同地址应允许 mux：{:?}",
+            validate(&c).err()
+        );
+        c.vhost_https_port = Some(c.frp_bind_port());
+        assert!(
+            validate(&c).is_ok(),
+            "HTTP + HTTPS 同时 mux 到 bindPort 应允许：{:?}",
+            validate(&c).err()
+        );
+        // 显式写相同 proxyBindAddr 同样允许。
+        c.proxy_bind_addr = "127.0.0.1".into();
+        assert!(validate(&c).is_ok());
+
+        // tcpmux 不参与 mux：同地址同号仍是冲突。
+        let mut c = cfg();
+        c.bind_addr = "127.0.0.1".into();
+        c.tcpmux_http_connect_port = Some(c.frp_bind_port());
+        let e = validate(&c)
+            .expect_err("tcpmux 不参与 bindPort mux，应报冲突")
+            .to_string();
+        assert!(
+            e.contains("bind_port") && e.contains("tcpmux_http_connect_port"),
+            "{e}"
+        );
+
+        // 地址字符串不同（localhost vs 127.0.0.1）⇒ 不满足 mux 条件；
+        // 但两者同属回环，仍是同地址上的独立监听，必须报冲突。
+        let mut c = cfg();
+        c.bind_addr = "localhost".into();
+        c.proxy_bind_addr = "127.0.0.1".into();
+        c.vhost_http_port = Some(c.frp_bind_port());
+        let e = validate(&c)
+            .expect_err("地址不同不满足 mux 条件，同回环同号应冲突")
+            .to_string();
+        assert!(
+            e.contains("bind_port") && e.contains("vhost_http_port"),
+            "{e}"
+        );
+    }
+
+    /// Round 15：显式 `0` 的可选监听端口等价于不启用（不参与冲突）；直接
+    /// 绕过解析构造的 `bindPort = Some(0)` 按官方 `Complete()` 折算为 7000，
+    /// 与 `frp_bind_port()` / startup 的防御口径一致。
+    #[test]
+    fn explicit_zero_ports_are_disabled_and_bind_port_zero_defaults_7000() {
+        let mut c = cfg();
+        c.kcp_bind_port = Some(0);
+        c.quic_bind_port = Some(0);
+        c.p2p_port = Some(0);
+        c.vhost_http_port = Some(0);
+        c.vhost_https_port = Some(0);
+        c.tcpmux_http_connect_port = Some(0);
+        c.bind_port = Some(0);
+        assert_eq!(c.frp_bind_port(), 7000);
+        assert!(
+            validate(&c).is_ok(),
+            "显式 0 的可选端口不应参与冲突：{:?}",
+            validate(&c).err()
+        );
+        // 0 → 7000 后与 bindPort 同号且地址相同 ⇒ 按 HTTP mux 允许。
+        c.vhost_http_port = Some(7000);
+        assert!(
+            validate(&c).is_ok(),
+            "bindPort=0 折算 7000 后与 vhostHTTPPort=7000 走 mux：{:?}",
+            validate(&c).err()
+        );
+    }
+
+    /// Round 15：不同绑定地址上的同号端口是合法配置（官方 frps 与 Round 14
+    /// 之前的 NFRP 都能同时 bind）；只有同一地址（或 `localhost` 与回环 IP）
+    /// 才报冲突。覆盖审计给出的两个误拒样例与同地址反例。
+    #[test]
+    fn distinct_bind_addresses_may_share_port() {
+        // bindAddr = 127.0.0.2，默认 metricsServer.addr = 127.0.0.1，同号。
+        let mut c = cfg();
+        c.bind_addr = "127.0.0.2".into();
+        c.metrics_server.port = c.frp_bind_port();
+        assert!(
+            validate(&c).is_ok(),
+            "控制端口 127.0.0.2 与 metrics 127.0.0.1 同号应允许：{:?}",
+            validate(&c).err()
+        );
+
+        // bindAddr = 127.0.0.1，proxyBindAddr = 127.0.0.2，vhost 同 bindPort。
+        let mut c = cfg();
+        c.bind_addr = "127.0.0.1".into();
+        c.proxy_bind_addr = "127.0.0.2".into();
+        c.vhost_http_port = Some(c.frp_bind_port());
+        assert!(
+            validate(&c).is_ok(),
+            "控制端口与 vhost 在不同地址上同号应允许：{:?}",
+            validate(&c).err()
+        );
+
+        // 官方有效配置：vhost HTTP 绑 0.0.0.0:48331，面板绑 127.0.0.1:48331。
+        let mut c = cfg();
+        c.bind_addr = "127.0.0.1".into();
+        c.proxy_bind_addr = "0.0.0.0".into();
+        c.vhost_http_port = Some(48331);
+        c.web_server.addr = "127.0.0.1".into();
+        c.web_server.port = 48331;
+        assert!(
+            validate(&c).is_ok(),
+            "通配 vhost 与回环面板同号应允许（实测可同时 bind）：{:?}",
+            validate(&c).err()
+        );
+
+        // 通配 bindAddr 0.0.0.0 与默认 metrics 127.0.0.1 同号也允许。
+        let mut c = cfg();
+        c.metrics_server.port = c.frp_bind_port();
+        assert!(
+            validate(&c).is_ok(),
+            "通配控制端口与回环 metrics 同号应允许：{:?}",
+            validate(&c).err()
+        );
+
+        // 反例：同一地址上的 dashboard 与 vhost 同号仍必须拦住。
+        let mut c = cfg();
+        c.bind_addr = "127.0.0.1".into();
+        c.proxy_bind_addr = "127.0.0.1".into();
+        c.vhost_http_port = Some(48332);
+        c.web_server.addr = "127.0.0.1".into();
+        c.web_server.port = 48332;
+        let e = validate(&c)
+            .expect_err("同地址上的 dashboard/vhost 同号必须冲突")
+            .to_string();
+        assert!(
+            e.contains("dashboard_port") && e.contains("vhost_http_port"),
+            "{e}"
+        );
+
+        // 反例：两个通配监听同号必然冲突。
+        let mut c = cfg();
+        c.bind_addr = "0.0.0.0".into();
+        c.proxy_bind_addr = "0.0.0.0".into();
+        c.vhost_http_port = Some(48333);
+        c.web_server.addr = "0.0.0.0".into();
+        c.web_server.port = 48333;
+        assert!(validate(&c).is_err(), "两个 0.0.0.0 监听同号必须冲突");
+
+        // 反例：同绑定地址上的 bindPort 与 metrics 同号仍冲突。
+        let mut c = cfg();
+        c.bind_addr = "127.0.0.1".into();
+        c.metrics_server.addr = "127.0.0.1".into();
+        c.metrics_server.port = c.frp_bind_port();
+        let e = validate(&c)
+            .expect_err("同地址上的 control/metrics 同号必须冲突")
+            .to_string();
+        assert!(
+            e.contains("bind_port") && e.contains("metricsServer.port"),
+            "{e}"
+        );
+    }
+
     /// Round 14：实际启用的 NLink QUIC（`nlink.enable` + `quic` 能力 +
     /// 非空 `quic_listen`）也是 UDP 监听器，必须与标准 QUIC / kcp / p2p 互斥；
     /// 未启用时配置里的 quic_listen 不占端口，不该误报。
@@ -1042,6 +1330,9 @@ mod tests {
     fn nlink_quic_listen_participates_in_udp_collision_check() {
         fn enabled(port: u16) -> ServerConfig {
             let mut c = cfg();
+            // NLink QUIC 监听地址是显式的 127.0.0.1；KCP / p2p / 标准 QUIC
+            // 用 bind_addr。统一成同一地址才会真的抢同一个 UDP 端口。
+            c.bind_addr = "127.0.0.1".into();
             c.nlink.enable = true;
             c.nlink.features = vec!["quic".into()];
             c.nlink.quic_listen = format!("127.0.0.1:{port}");

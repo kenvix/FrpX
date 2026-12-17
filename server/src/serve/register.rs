@@ -151,6 +151,21 @@ pub(crate) async fn register_proxy(
     client: &Arc<ClientState>,
     m: &nfrp_common::frp::msg::NewProxy,
 ) -> Result<RegisterOutcome> {
+    register_proxy_with_resume_port(cfg, registry, client, m, None).await
+}
+
+/// 同 [`register_proxy`]，额外接收调用方事先捕获的「续传前的自动分配端口」。
+///
+/// 续传的 UDP 代理若在 `register_proxy` 内失败后由控制层重试，第一次
+/// `register_proxy` 已经把旧注册摘掉，第二次进来时 `reusable_proxy` 已查不到
+/// 原端口；把端口作为参数带进来，重试也仍然复用同一个公网端口。
+pub(crate) async fn register_proxy_with_resume_port(
+    cfg: &Arc<ServerConfig>,
+    registry: &Arc<Registry>,
+    client: &Arc<ClientState>,
+    m: &nfrp_common::frp::msg::NewProxy,
+    resume_udp_auto_port_hint: Option<u16>,
+) -> Result<RegisterOutcome> {
     if m.proxy_name.is_empty() {
         anyhow::bail!("代理名为空");
     }
@@ -166,6 +181,22 @@ pub(crate) async fn register_proxy(
     // 指纹覆盖端口 / 域名 / 密钥等全部字段 —— 同名但配置改过时必须重新注册，
     // 否则用户改了端口却仍指向旧监听器，且不会有任何报错。
     let signature = proxy_signature(m);
+    // 续传的 UDP 代理如果 `remotePort = 0`（服务端自动分配），重建监听器时
+    // 必须复用上次分到的端口，不能重新跑 `pick_free_allowed_port`：否则
+    // 期间有更小的允许端口被释放，续传后的公网端口会变化，访客按旧
+    // `remote_addr` 就连不上了。这里在摘掉旧注册之前从上次回给客户端的
+    // `remote_addr` 里取回端口。
+    let mut resume_udp_auto_port: Option<u16> = resume_udp_auto_port_hint;
+    // 同名同指纹重新注册（包括非续传的重复 NewProxy）也应保留上次自动
+    // 分配的 UDP 公网端口：`remotePort = 0` 的语义是"服务端分配一个"，
+    // 不是"每次重注册都换一个"。
+    if m.proxy_type == "udp" && m.remote_port == 0 {
+        if let Some(addr) = client.reusable_proxy(&m.proxy_name, &signature) {
+            if let Some(port) = udp_port_from_remote_addr(&addr) {
+                resume_udp_auto_port = Some(port);
+            }
+        }
+    }
     if client.is_resumed_session() {
         if let Some(addr) = client.reusable_proxy(&m.proxy_name, &signature) {
             // 续传直接复用旧注册时**不会**走 close / register 路径，所以
@@ -183,6 +214,11 @@ pub(crate) async fn register_proxy(
             // 由 `register_udp` / `register_visitor_proxy` 重建监听器并重新
             // 向客户端要一条指向新目标的工作连接。
             if matches!(m.proxy_type.as_str(), "udp" | "sudp") {
+                if m.proxy_type == "udp" && m.remote_port == 0 {
+                    if let Some(port) = udp_port_from_remote_addr(&addr) {
+                        resume_udp_auto_port = Some(port);
+                    }
+                }
                 debug!(
                     proxy = %m.proxy_name,
                     "续传：UDP/SUDP 持有常驻工作连接，重新注册以刷新客户端目标"
@@ -210,11 +246,14 @@ pub(crate) async fn register_proxy(
     // 反复换端口，把 allowPorts 白名单里的端口一个个占住且永不释放。
     if client.has_proxy(&m.proxy_name) {
         debug!(proxy = %m.proxy_name, "同名代理重新注册，先回收旧注册");
-        close_proxy_by_name(registry, client, &m.proxy_name);
-        // `close_proxy_by_name` 对监听器只做 `AbortHandle::abort()`（异步回收）。
-        // 让出一次调度，等旧任务 drop 掉 socket 后再对同一端口 bind，避免
-        // UDP 续传重建时抢在旧 listener 退出前报 EADDRINUSE。
-        tokio::task::yield_now().await;
+        let (_, teardown) = close_proxy_by_name_with_teardown(registry, client, &m.proxy_name);
+        // Round 15：`AbortHandle::abort()` 是异步的（多线程 runtime 上旧 UDP
+        // listener 的读循环 / socket 不会在 `yield_now` 前就 drop）。这里
+        // **await 旧任务真正退出**，确认 socket 已关闭后再去 bind 同端口；
+        // 否则续传重建会间歇性 `EADDRINUSE`。旧的 `yield_now()` 不够。
+        if let Some(teardown) = teardown {
+            let _ = teardown.await;
+        }
     }
     // 代理数必须在分配端口/域名之前拦住，否则失败路径还要回头回收资源。
     // 名额由 add_proxy 接管，随代理一起存活。
@@ -254,7 +293,12 @@ pub(crate) async fn register_proxy(
     }
     let result = match m.proxy_type.as_str() {
         "tcp" => register_tcp(cfg, registry, client, m, slot).await,
-        "udp" => register_udp(cfg, registry, client, m, slot).await,
+        "udp" => match resume_udp_auto_port {
+            Some(port) => {
+                register_udp_with_resume(cfg, registry, client, m, slot, Some(port)).await
+            }
+            None => register_udp(cfg, registry, client, m, slot).await,
+        },
         "http" => register_vhost(cfg, registry, client, m, VhostKind::Http, slot).await,
         "https" => register_vhost(cfg, registry, client, m, VhostKind::Https, slot).await,
         // tcpmux：不绑端口，挂到服务端那个共享的 CONNECT 复用端口上按域名分发
@@ -308,21 +352,29 @@ pub(super) fn close_proxy_by_name(
     client: &Arc<ClientState>,
     name: &str,
 ) -> bool {
+    close_proxy_by_name_with_teardown(registry, client, name).0
+}
+
+/// 与 [`close_proxy_by_name`] 相同的回收语义，但返回被 abort 的监听器任务
+/// handle；调用方可以 `await` 它，确认旧 socket 已经释放后再重绑同一端口。
+fn close_proxy_by_name_with_teardown(
+    registry: &Arc<Registry>,
+    client: &Arc<ClientState>,
+    name: &str,
+) -> (bool, Option<tokio::task::JoinHandle<()>>) {
     registry.visitors.remove(client, name);
     if let Some(t) = registry.vhosts() {
         t.remove_proxy(client, name);
     }
     if !client.has_proxy(name) {
-        return false;
+        return (false, None);
     }
     // 必须在 `stop_proxy` 清空代理表之前取出协议：TCP / UDP 的端口空间独立。
     let proto = PortProtocol::for_proxy_type(&client.proxy_type(name));
     let port = client.stop_proxy(name);
     registry.metrics().proxies_active.dec();
-    if let Some(port) = port {
-        registry.release_port(proto, port, client, name);
-    }
-    true
+    let teardown = port.and_then(|port| registry.release_port_teardown(proto, port, client, name));
+    (true, teardown)
 }
 
 /// stcp / xtcp：**不需要公网端口**，只在 visitor 表里登记一条记录。
@@ -424,7 +476,12 @@ async fn register_tcp(
                 registry.release_port(PortProtocol::Tcp, remote_port, client, &m.proxy_name);
                 anyhow::bail!("客户端已停止或已被替换，代理注册已取消");
             }
-            let listener = match TcpListener::bind(addr).await {
+            let bind_retries = if requested_port != 0 {
+                PORT_REBIND_RETRIES
+            } else {
+                0
+            };
+            let listener = match bind_tcp_with_retry(addr, bind_retries).await {
                 Ok(l) => l,
                 Err(e) => {
                     registry.release_port(PortProtocol::Tcp, remote_port, client, &m.proxy_name);
@@ -461,7 +518,7 @@ async fn register_tcp(
     }
 }
 
-/// spawn TCP accept 循环并把 `AbortHandle` 交给端口组。
+/// spawn TCP accept 循环并把监听任务（`JoinHandle`）交给端口组。
 ///
 /// 返回 `false` 表示端口组在 spawn 后已经不存在（`bind` await 期间被踢 /
 /// 被替换 / 被同名重注册回收）：`attach_listener` 没有保存 handle，必须
@@ -477,18 +534,75 @@ async fn spawn_tcp_listener(
     let handle = tokio::spawn(async move {
         proxy_accept_loop(listener, remote_port, registry2).await;
     });
-    if registry.attach_listener(
-        PortProtocol::Tcp,
-        remote_port,
-        client,
-        proxy_name,
-        handle.abort_handle(),
-    ) {
-        return true;
+    match registry.attach_listener(PortProtocol::Tcp, remote_port, client, proxy_name, handle) {
+        Ok(()) => true,
+        Err(handle) => {
+            handle.abort();
+            let _ = handle.await;
+            false
+        }
     }
-    handle.abort();
-    let _ = handle.await;
-    false
+}
+
+/// 旧任务退出 / 操作系统回收 socket 需要一点时间。重绑同一端口时遇到
+/// `AddrInUse` 短暂重试（最多约 500ms），而不是立刻把续传注册判死。
+const PORT_REBIND_RETRIES: u32 = 20;
+const PORT_REBIND_BACKOFF: Duration = Duration::from_millis(25);
+
+/// 从回给客户端的 UDP `remote_addr`（`host:port/udp`）解析端口。
+pub(super) fn udp_port_from_remote_addr(addr: &str) -> Option<u16> {
+    let hostport = addr.trim().strip_suffix("/udp").unwrap_or(addr.trim());
+    hostport.rsplit_once(':')?.1.parse().ok()
+}
+
+fn is_addr_in_use(err: &std::io::Error) -> bool {
+    err.kind() == std::io::ErrorKind::AddrInUse
+        // Windows WSAEADDRINUSE / Linux EADDRINUSE / macOS EADDRINUSE
+        || matches!(err.raw_os_error(), Some(10048) | Some(98) | Some(48))
+}
+
+fn anyhow_is_addr_in_use(err: &anyhow::Error) -> bool {
+    err.chain()
+        .filter_map(|e| e.downcast_ref::<std::io::Error>())
+        .any(is_addr_in_use)
+}
+
+/// 绑定 TCP 监听器，遇到 `AddrInUse` 时短暂重试（旧 listener abort 后等待
+/// 它真正退出；正常新端口第一次就成功，不增加延迟）。
+async fn bind_tcp_with_retry(
+    addr: std::net::SocketAddr,
+    retries: u32,
+) -> std::io::Result<TcpListener> {
+    let mut attempt = 0u32;
+    loop {
+        match TcpListener::bind(addr).await {
+            Ok(listener) => return Ok(listener),
+            Err(e) if is_addr_in_use(&e) && attempt < retries => {
+                attempt += 1;
+                tokio::time::sleep(PORT_REBIND_BACKOFF).await;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// 绑定 UDP socket，遇到 `AddrInUse` 时短暂重试（同 [`bind_tcp_with_retry`]）。
+async fn bind_udp_with_retry(
+    proxy_host: &str,
+    port: u16,
+    retries: u32,
+) -> Result<tokio::net::UdpSocket> {
+    let mut attempt = 0u32;
+    loop {
+        match udp_proxy::bind_udp(proxy_host, port).await {
+            Ok(sock) => return Ok(sock),
+            Err(e) if anyhow_is_addr_in_use(&e) && attempt < retries => {
+                attempt += 1;
+                tokio::time::sleep(PORT_REBIND_BACKOFF).await;
+            }
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 /// UDP：绑定 UDP 端口 + 维持一条专用工作连接。
@@ -499,10 +613,30 @@ async fn register_udp(
     m: &nfrp_common::frp::msg::NewProxy,
     slot: Permit,
 ) -> Result<String> {
+    register_udp_with_resume(cfg, registry, client, m, slot, None).await
+}
+
+/// 同 [`register_udp`]，额外接收续传前的自动分配端口（`remotePort = 0`）：
+/// 续传重建监听器时优先复用它，避免公网端口在透明续传时发生变化。
+async fn register_udp_with_resume(
+    cfg: &Arc<ServerConfig>,
+    registry: &Arc<Registry>,
+    client: &Arc<ClientState>,
+    m: &nfrp_common::frp::msg::NewProxy,
+    slot: Permit,
+    resume_auto_port: Option<u16>,
+) -> Result<String> {
     // 数据面端口跟随 `proxyBindAddr`（官方 udp.go：
     //   `ResolveUDPAddr(..., ProxyBindAddr, ...)`；留空 = `bindAddr`）。
     let proxy_host = cfg.effective_proxy_bind_addr();
-    let requested_port = m.remote_port;
+    // 显式 remotePort 优先；续传且客户端仍发 0 时复用上次自动分配的端口。
+    let mut requested_port = if m.remote_port != 0 {
+        m.remote_port
+    } else {
+        resume_auto_port.unwrap_or(0)
+    };
+    // 复用的自动端口若在续传窗口里被别人抢走，退回自动分配（而不是直接失败）。
+    let mut reuse_resume_port = requested_port != 0 && m.remote_port == 0;
     let role = registry.security().role_for(&client.user)?;
     let auto_ports = effective_auto_ports(cfg, &role);
     let mut tried: Vec<u16> = Vec::new();
@@ -531,6 +665,17 @@ async fn register_udp(
                     tried.push(remote_port);
                     continue;
                 }
+                if reuse_resume_port {
+                    debug!(
+                        proxy = %m.proxy_name,
+                        port = remote_port,
+                        "续传复用的自动端口已被占用，退回重新分配：{e}"
+                    );
+                    tried.push(remote_port);
+                    requested_port = 0;
+                    reuse_resume_port = false;
+                    continue;
+                }
                 return Err(resource_conflict(anyhow!("{e}")));
             }
         };
@@ -543,12 +688,30 @@ async fn register_udp(
             )));
         }
 
-        let udp = match udp_proxy::bind_udp(proxy_host, remote_port).await {
+        // 显式 / 复用的固定端口最可能与旧 listener 的异步退出赛跑；
+        // 短暂重试。自动分配的新候选端口冲突时直接换下一个候选。
+        let bind_retries = if requested_port != 0 {
+            PORT_REBIND_RETRIES
+        } else {
+            0
+        };
+        let udp = match bind_udp_with_retry(proxy_host, remote_port, bind_retries).await {
             Ok(u) => u,
             Err(e) => {
                 registry.release_port(PortProtocol::Udp, remote_port, client, &m.proxy_name);
                 if requested_port == 0 && tried.len() < 32 {
                     tried.push(remote_port);
+                    continue;
+                }
+                if reuse_resume_port {
+                    debug!(
+                        proxy = %m.proxy_name,
+                        port = remote_port,
+                        "续传复用的自动端口重绑失败，退回重新分配：{e:#}"
+                    );
+                    tried.push(remote_port);
+                    requested_port = 0;
+                    reuse_resume_port = false;
                     continue;
                 }
                 return Err(resource_conflict(e));
@@ -575,8 +738,8 @@ async fn register_udp(
     }
 }
 
-/// 启动 UDP 数据面并把 `AbortHandle` 交给端口组；失败时 abort 并等待任务
-/// 退出（abort 会 drop 掉任务里的 `Arc<UdpSocket>`，端口随之释放）。
+/// 启动 UDP 数据面并把监听任务（`JoinHandle`）交给端口组；失败时 abort 并
+/// 等待任务退出（该任务现在是 `Arc<UdpSocket>` 的唯一持有者，退出即释放端口）。
 async fn spawn_udp_listener(
     udp: tokio::net::UdpSocket,
     cfg: &ServerConfig,
@@ -592,18 +755,20 @@ async fn spawn_udp_listener(
         registry.security(),
         nfrp_common::config::clamp_udp_packet_size(cfg.udp_packet_size),
     );
-    if registry.attach_listener(
+    match registry.attach_listener(
         PortProtocol::Udp,
         remote_port,
         client,
         &m.proxy_name,
-        handle.abort_handle(),
+        handle,
     ) {
-        return true;
+        Ok(()) => true,
+        Err(handle) => {
+            handle.abort();
+            let _ = handle.await;
+            false
+        }
     }
-    handle.abort();
-    let _ = handle.await;
-    false
 }
 
 /// http / https / tcpmux：把域名注册进虚拟主机路由表（都不需要额外端口）。
@@ -708,6 +873,7 @@ async fn register_vhost(
                 // (kind, domain, locations, routeByHTTPUser, group) 归组轮询。
                 group: m.group.clone(),
                 group_key: m.group_key.clone(),
+                pool_epoch: std::sync::atomic::AtomicU64::new(0),
             }))
             .map_err(resource_conflict)?;
     }
@@ -1480,7 +1646,7 @@ mod tests {
     /// 监听器又常驻握着一条旧工作连接。若走 `reusable_proxy` 的 fast path，
     /// 新的数据报仍会发给旧后端。修复后必须重建监听器（`adopted = false`），
     /// 新监听器要一条新工作连接；旧工作连接随旧监听器 abort 一起关闭。
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn nlink_resume_adoption_restarts_udp_listener_and_uses_new_backend() {
         use crate::pool::WorkItem;
         use nfrp_common::frp::{
@@ -1603,6 +1769,70 @@ mod tests {
             ),
             other => panic!("期望 UdpPacket，实际 {other:?}"),
         }
+    }
+
+    /// Round 15：`remotePort = 0` 的 UDP 代理在 NLink 续传重建时，必须复用
+    /// 上次服务端自动分配的端口；不能因为期间低位端口被释放就换一个端口，
+    /// 否则访客按旧 `remote_addr` 再也连不上。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn nlink_resume_adoption_reuses_auto_assigned_udp_port() {
+        fn free_udp_port_pair() -> (u16, u16) {
+            for base in 44000..50000u16 {
+                let low = std::net::UdpSocket::bind(("127.0.0.1", base));
+                let high = std::net::UdpSocket::bind(("127.0.0.1", base + 1));
+                if low.is_ok() && high.is_ok() {
+                    return (base, base + 1);
+                }
+            }
+            panic!("找不到两个连续可用的 UDP 端口");
+        }
+
+        let (low, high) = free_udp_port_pair();
+        let registry = Arc::new(Registry::unlimited());
+        let cfg = Arc::new(ServerConfig {
+            bind_addr: "127.0.0.1".into(),
+            allow_ports: nfrp_common::config::parse_port_ranges(&format!("{low}-{high}"))
+                .expect("解析 allowPorts"),
+            ..Default::default()
+        });
+        let client = test_client(&registry, "alice", Limit::unlimited());
+
+        // 低位端口先被 filler 占住；目标代理的自动端口只能落到高位。
+        let filler = register_proxy(&cfg, &registry, &client, &proxy("udp", "alice.filler", 0))
+            .await
+            .expect("filler 注册");
+        assert_eq!(filler.remote_addr, format!("127.0.0.1:{low}/udp"));
+        let m = proxy("udp", "alice.target", 0);
+        let first = register_proxy(&cfg, &registry, &client, &m)
+            .await
+            .expect("目标自动分配注册");
+        assert_eq!(first.remote_addr, format!("127.0.0.1:{high}/udp"));
+
+        // 释放低位端口，使"重新分配"一定会拿 low（旧实现续传后就会变端口）。
+        assert!(close_proxy_by_name(&registry, &client, "alice.filler"));
+        assert!(registry.pick(PortProtocol::Udp, low).is_none());
+
+        // NLink 续传：控制连接重绑后客户端仍发 `remotePort = 0` 的同一个 NewProxy。
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<CtrlCmd>();
+        client.rebind_control(
+            "run-alice-resumed-auto",
+            tx,
+            "127.0.0.1".parse::<std::net::IpAddr>().unwrap(),
+        );
+        assert!(client.is_resumed_session());
+        let second = timeout(
+            Duration::from_secs(5),
+            register_proxy(&cfg, &registry, &client, &m),
+        )
+        .await
+        .expect("续传注册超时")
+        .expect("续传重建 UDP 监听器应成功");
+        assert!(!second.adopted, "UDP 续传仍必须重建监听器");
+        assert_eq!(
+            second.remote_addr, first.remote_addr,
+            "续传必须复用上次自动分配的 UDP 端口（不能因低位端口释放而漂移）"
+        );
+        assert_eq!(second.remote_addr, format!("127.0.0.1:{high}/udp"));
     }
 
     /// Round 14：SUDP 续传同样重新注册 visitor entry（重建 provider 工作连接

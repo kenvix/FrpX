@@ -85,35 +85,16 @@ pub async fn run_vhost(
     opts: VhostOpts,
     registry: Arc<Registry>,
 ) {
-    let kind = opts.kind;
-    info!("{} 虚拟主机已启动，监听 :{port}", kind.label());
+    info!("{} 虚拟主机已启动，监听 :{port}", opts.kind.label());
     loop {
         match listener.accept().await {
             Ok((stream, peer)) => {
-                // **数据面也要过 ACL**。
-                //
-                // 与 `serve.rs::proxy_accept_loop` 同一处修复：vhost 端口
-                // （http / https / tcpmux）同样是承载用户流量的数据面，
-                // 原先只挂 Basic Auth / SNI 路由，**完全没有 ACL 判定**。
-                //
-                // 拒绝时静默关连接（不回 403）：对陌生访客不该泄露
-                // "你的 IP 被 ACL 拒了"这种可区分信息 —— 与
-                // `handle_frp_stream` 那边回统一文案是同一个理由。
-                let sec = registry.security();
-                if let Err(reason) = sec.check_ip(peer.ip()) {
-                    registry.audit().record(
-                        crate::audit::AuditEvent::new(crate::audit::kind::LOGIN_DENIED, false)
-                            .ip(peer.ip().to_string())
-                            .detail(format!("{reason}（{} 端口 {port} 数据面）", kind.label())),
-                    );
-                    debug!(%peer, kind = kind.label(), "数据面 IP 访问控制拒绝：{reason}");
-                    continue;
-                }
                 let table = table.clone();
                 let registry = registry.clone();
                 let opts = opts.clone();
                 tokio::spawn(async move {
-                    if let Err(e) = handle_conn(stream, peer, table, port, opts, registry).await {
+                    let kind = opts.kind;
+                    if let Err(e) = serve_conn(stream, peer, table, port, opts, registry).await {
                         debug!(%peer, kind = kind.label(), "vhost 连接结束：{e:#}");
                     }
                 });
@@ -124,6 +105,42 @@ pub async fn run_vhost(
             }
         }
     }
+}
+
+/// 处理一条已经 accept 的 vhost 连接（数据面 ACL + 按 `VhostKind` 分发）。
+///
+/// 独立 vhost 监听（[`run_vhost`]）与 Round 15 的 `bindPort` HTTP/HTTPS
+/// 复用监听（`startup.rs` 在首字节嗅探后调用）共用这一入口：两条路径的
+/// ACL、审计与协议处理必须完全一致，不能只在独立端口上做访问控制。
+pub(crate) async fn serve_conn(
+    visitor: TcpStream,
+    peer: SocketAddr,
+    table: Arc<VhostTable>,
+    port: u16,
+    opts: VhostOpts,
+    registry: Arc<Registry>,
+) -> Result<()> {
+    // **数据面也要过 ACL**。
+    //
+    // 与 `serve.rs::proxy_accept_loop` 同一处修复：vhost 端口
+    // （http / https / tcpmux）同样是承载用户流量的数据面，
+    // 原先只挂 Basic Auth / SNI 路由，**完全没有 ACL 判定**。
+    //
+    // 拒绝时静默关连接（不回 403）：对陌生访客不该泄露
+    // "你的 IP 被 ACL 拒了"这种可区分信息 —— 与
+    // `handle_frp_stream` 那边回统一文案是同一个理由。
+    let kind = opts.kind;
+    let sec = registry.security();
+    if let Err(reason) = sec.check_ip(peer.ip()) {
+        registry.audit().record(
+            crate::audit::AuditEvent::new(crate::audit::kind::LOGIN_DENIED, false)
+                .ip(peer.ip().to_string())
+                .detail(format!("{reason}（{} 端口 {port} 数据面）", kind.label())),
+        );
+        debug!(%peer, kind = kind.label(), "数据面 IP 访问控制拒绝：{reason}");
+        return Ok(());
+    }
+    handle_conn(visitor, peer, table, port, opts, registry).await
 }
 
 async fn handle_conn(

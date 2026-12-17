@@ -14,6 +14,7 @@
 
 use std::{
     collections::HashSet,
+    future::Future,
     io,
     net::{IpAddr, SocketAddr},
     sync::Arc,
@@ -211,6 +212,14 @@ async fn run_session(
 
     // 公网 UDP 报文 → 队列 → 工作连接。
     // FrpConn 是单所有者，所以读写都收敛在本任务的 select 里，避免加锁。
+    //
+    // Round 15：读循环**不再 spawn 成独立任务**，而是作为同一个任务里的
+    // future 与 `relay_loop` 一起 poll。旧实现里读任务持有 `Arc<UdpSocket>`
+    // 的另一个 clone，外层 listener 被 `AbortHandle::abort()` 后只 drop
+    // 外层 future，读任务还要等 runtime 下一次调度才 drop 它的 Arc ——
+    // 于是 UDP 续传重建时立刻 `bind` 同一端口会撞 `EADDRINUSE`。
+    // 现在整个 listener 只有一个任务持有 `Arc<UdpSocket>`：`abort()` + await
+    // 该任务退出后 socket 必然已经关闭，端口可以立刻复用。
     let (to_client_tx, mut to_client_rx) = mpsc::channel::<UdpPacket>(1024);
 
     // **记录"真的给我们发过包的访客 IP"**。
@@ -246,55 +255,31 @@ async fn run_session(
     // 和链路上的第三方。
     let seen_ips = Arc::new(SeenVisitorIps::default());
 
-    struct AbortOnDrop(tokio::task::JoinHandle<()>);
-    impl Drop for AbortOnDrop {
-        fn drop(&mut self) {
-            self.0.abort();
-        }
-    }
-
-    // 接收任务退出（致命读错误 / 主循环已关闭）时通过这个 oneshot 通知主
-    // select。旧实现里接收任务只是悄悄 `return`：主循环还挂在
-    // `recv_msg()` / `keepalive.tick()` 上，代理从此"只发不收"且永远不会
-    // 重新要工作连接。
-    let (udp_done_tx, udp_done_rx) = tokio::sync::oneshot::channel::<String>();
-    let udp_task = AbortOnDrop({
-        let udp = udp.clone();
-        let seen_ips = seen_ips.clone();
-        // `proxy_name` 是 `&str`，而 spawn 的任务要求 `'static`
-        //   （日志里要用它）⇒ 克隆一份。这只是一次短字符串分配，可忽略。
-        let proxy_name_owned = proxy_name.to_string();
-        tokio::spawn(async move {
-            let reason = udp_reader_loop(
-                udp,
-                to_client_tx,
-                seen_ips,
-                sec.clone(),
-                proxy_name_owned,
-                packet_size,
-            )
-            .await;
-            // 无论因为什么退出，都要唤醒主 select。
-            let _ = udp_done_tx.send(reason);
-        })
-    });
+    // 读循环 future：与 `relay_loop` 在同一条任务里 select（不另 spawn）。
+    // 它退出（致命读错误）时返回原因字符串，`relay_loop` 据此结束会话并重连。
+    let reader = udp_reader_loop(
+        &udp,
+        to_client_tx,
+        seen_ips.clone(),
+        sec.clone(),
+        proxy_name.to_string(),
+        packet_size,
+    );
+    tokio::pin!(reader);
 
     let mut keepalive = interval(KEEPALIVE_INTERVAL);
     keepalive.tick().await; // 丢掉立即触发的那次
 
-    let result = relay_loop(
+    relay_loop(
         &mut conn,
         &udp,
         &mut to_client_rx,
-        udp_done_rx,
+        reader,
         &seen_ips,
         proxy_name,
         &mut keepalive,
     )
-    .await;
-
-    udp_task.0.abort();
-    result
+    .await
 }
 
 /// 判断 `UdpSocket::recv_from` 的错误是不是「瞬时、可继续接收」的。
@@ -321,7 +306,7 @@ fn is_transient_udp_recv_error(e: &io::Error) -> bool {
 /// 返回一个原因字符串表示**为什么退出**（主 select 会据此结束会话并重连）；
 /// 瞬时 `recv_from` 错误继续循环，不会退出。
 async fn udp_reader_loop(
-    udp: Arc<UdpSocket>,
+    udp: &UdpSocket,
     to_client_tx: mpsc::Sender<UdpPacket>,
     seen_ips: Arc<SeenVisitorIps>,
     sec: Arc<crate::guard::SecurityContext>,
@@ -375,15 +360,18 @@ async fn udp_reader_loop(
 /// 抽成独立函数是为了可单测「接收任务退出必须唤醒主 select」：旧实现里
 /// 接收任务退出后主循环仍挂在 `recv_msg()` / 心跳上，永远不重连。
 #[allow(clippy::too_many_arguments)]
-async fn relay_loop(
+async fn relay_loop<F>(
     conn: &mut FrpConn,
     udp: &UdpSocket,
     to_client_rx: &mut mpsc::Receiver<UdpPacket>,
-    mut reader_done: tokio::sync::oneshot::Receiver<String>,
+    mut reader_done: std::pin::Pin<&mut F>,
     seen_ips: &SeenVisitorIps,
     proxy_name: &str,
     keepalive: &mut tokio::time::Interval,
-) -> Result<()> {
+) -> Result<()>
+where
+    F: Future<Output = String>,
+{
     // 越界回写只 warn 一次，之后降 debug（防日志刷屏）
     let mut warned_off_path = false;
 
@@ -441,13 +429,9 @@ async fn relay_loop(
             _ = keepalive.tick() => {
                 let _ = conn.send_msg(&FrpMessage::Ping(Ping::default())).await;
             }
-            // 接收任务退出（致命读错误 / 队列关闭）：必须结束会话，让 spawn
-            // 循环重新要工作连接；旧实现会在这里永远挂住。
-            done = &mut reader_done => {
-                let reason = match done {
-                    Ok(reason) => reason,
-                    Err(_) => "UDP 接收任务已退出".to_string(),
-                };
+            // 读循环退出（致命读错误）：必须结束会话，让 spawn 循环重新要
+            // 工作连接；旧实现会在这里永远挂住。
+            reason = reader_done.as_mut() => {
                 break Err(anyhow::anyhow!(reason));
             }
         }
@@ -614,14 +598,20 @@ mod tests {
         let server_addr = udp.local_addr().unwrap();
 
         let (tx, mut rx) = mpsc::channel::<UdpPacket>(16);
-        let reader = tokio::spawn(udp_reader_loop(
-            udp.clone(),
-            tx,
-            Arc::new(SeenVisitorIps::default()),
-            Arc::new(crate::guard::SecurityContext::default()),
-            "alice.udp-reset".to_string(),
-            65536,
-        ));
+        let reader = tokio::spawn({
+            let udp = udp.clone();
+            async move {
+                udp_reader_loop(
+                    &udp,
+                    tx,
+                    Arc::new(SeenVisitorIps::default()),
+                    Arc::new(crate::guard::SecurityContext::default()),
+                    "alice.udp-reset".to_string(),
+                    65536,
+                )
+                .await
+            }
+        });
 
         // 触发 ICMP port unreachable：向一个已关闭的本地 UDP 端口发包。
         let dead = UdpSocket::bind("127.0.0.1:0").await.expect("bind dead UDP");
@@ -656,9 +646,9 @@ mod tests {
         let (server_io, _client_io) = tokio::io::duplex(64 * 1024);
         let mut conn = FrpConn::new(Box::pin(server_io), nfrp_common::frp::WireVersion::V1);
         let (_tx, mut rx) = mpsc::channel::<UdpPacket>(4);
-        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<String>();
-        // 立刻让 reader_done 就绪，模拟接收任务已经退出。
-        drop(done_tx);
+        // 模拟读循环已经因致命错误退出（它返回退出原因）。
+        let reader = async { "UDP 读取失败（模拟）".to_string() };
+        tokio::pin!(reader);
 
         let udp = UdpSocket::bind("127.0.0.1:0").await.expect("bind UDP");
         let seen = SeenVisitorIps::default();
@@ -671,7 +661,7 @@ mod tests {
                 &mut conn,
                 &udp,
                 &mut rx,
-                done_rx,
+                reader,
                 &seen,
                 "alice.udp-reader-exit",
                 &mut keepalive,

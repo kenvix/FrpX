@@ -86,9 +86,25 @@ pub struct VhostRoute {
     pub group: String,
     /// `loadBalancer.groupKey`：加入已有组时的认证凭据。
     pub group_key: String,
+    /// HTTP 上游连接池的「清池代次」。
+    ///
+    /// Round 15：NLink 续传 adoption 会**原地复用**同一个 `Arc<VhostRoute>`，
+    /// 所以只看路由身份无法区分清池前后取出的 work-conn。每次清池递增此代次，
+    /// `PoolKey` 携带取流时的代次；在途请求把旧代次的连接放回池时会被丢弃。
+    pub(crate) pool_epoch: AtomicU64,
 }
 
 impl VhostRoute {
+    /// 当前上游连接池代次（`PoolKey` 用）。
+    pub(crate) fn pool_epoch(&self) -> u64 {
+        self.pool_epoch.load(Ordering::Acquire)
+    }
+
+    /// 让该路由已签出的 `PoolKey` 全部失效（清池 / adoption / 重注册时调用）。
+    pub(crate) fn bump_pool_epoch(&self) {
+        self.pool_epoch.fetch_add(1, Ordering::AcqRel);
+    }
+
     /// 本条路由里**命中且最长**的路径前缀。
     ///
     /// 必须取最长：同一个代理可以配多个 `locations`（例如 `/api` 与 `/api/admin`），
@@ -531,26 +547,42 @@ impl VhostTable {
     /// 的路由一起摘掉 —— 一次不需要任何权限的拒绝服务（B 的隧道在自己的客户端
     /// 还活着的情况下对外静默失效）。现在必须带客户端身份。
     pub fn remove_proxy(&self, client: &Arc<ClientState>, proxy_name: &str) -> bool {
-        let removed = {
+        let (removed, removed_routes) = {
             let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
             let mut removed = false;
+            let mut removed_routes: Vec<Arc<VhostRoute>> = Vec::new();
             for list in g.exact.values_mut() {
                 let before = list.len();
-                list.retain(|r| !(Arc::ptr_eq(&r.client, client) && r.proxy_name == proxy_name));
+                list.retain(|r| {
+                    let hit = Arc::ptr_eq(&r.client, client) && r.proxy_name == proxy_name;
+                    if hit {
+                        removed_routes.push(Arc::clone(r));
+                    }
+                    !hit
+                });
                 removed |= list.len() != before;
             }
             for list in g.wildcard.values_mut() {
                 let before = list.len();
-                list.retain(|r| !(Arc::ptr_eq(&r.client, client) && r.proxy_name == proxy_name));
+                list.retain(|r| {
+                    let hit = Arc::ptr_eq(&r.client, client) && r.proxy_name == proxy_name;
+                    if hit {
+                        removed_routes.push(Arc::clone(r));
+                    }
+                    !hit
+                });
                 removed |= list.len() != before;
             }
             g.exact.retain(|_, v| !v.is_empty());
             g.wildcard.retain(|_, v| !v.is_empty());
             g.prune_group_rr();
-            removed
+            (removed, removed_routes)
         };
         // 锁外清池：CloseProxy 之后旧注册的空闲 work-conn 仍连着旧 localAddr，
         // 不能让同名重注册（或管理员 remove+add）复用。
+        for route in &removed_routes {
+            route.bump_pool_epoch();
+        }
         super::http::purge_proxy_upstreams(client, proxy_name);
         removed
     }
@@ -563,24 +595,57 @@ impl VhostTable {
     /// `localAddr` / plugin target，改过之后旧的空闲 work-conn 仍连着旧后端。
     /// 这里按 `(client, proxy_name)` 做一次不改变路由的定向清池。
     pub(crate) fn purge_proxy_upstreams(&self, client: &Arc<ClientState>, proxy_name: &str) {
+        // 先递增**仍在路由表里**的匹配路由代次：续传 adoption 不换 `Arc`，
+        // 在途请求手里持有的是旧代次 `PoolKey`；它们返回时 `put` 会据此丢弃，
+        // 而不是把旧后端的连接重新塞回采纳后的路由池里。
+        let routes: Vec<Arc<VhostRoute>> = {
+            let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
+            g.exact
+                .values()
+                .chain(g.wildcard.values())
+                .flatten()
+                .filter(|r| Arc::ptr_eq(&r.client, client) && r.proxy_name == proxy_name)
+                .cloned()
+                .collect()
+        };
+        for route in &routes {
+            route.bump_pool_epoch();
+        }
         super::http::purge_proxy_upstreams(client, proxy_name);
     }
 
     /// 客户端断开时清掉它注册的所有路由。
     pub fn unregister_client(&self, client: &Arc<ClientState>) {
-        {
+        let removed_routes: Vec<Arc<VhostRoute>> = {
             let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
+            let mut removed_routes = Vec::new();
             for list in g.exact.values_mut() {
-                list.retain(|r| !Arc::ptr_eq(&r.client, client));
+                list.retain(|r| {
+                    let hit = Arc::ptr_eq(&r.client, client);
+                    if hit {
+                        removed_routes.push(Arc::clone(r));
+                    }
+                    !hit
+                });
             }
             for list in g.wildcard.values_mut() {
-                list.retain(|r| !Arc::ptr_eq(&r.client, client));
+                list.retain(|r| {
+                    let hit = Arc::ptr_eq(&r.client, client);
+                    if hit {
+                        removed_routes.push(Arc::clone(r));
+                    }
+                    !hit
+                });
             }
             g.exact.retain(|_, v| !v.is_empty());
             g.wildcard.retain(|_, v| !v.is_empty());
             g.prune_group_rr();
-        }
+            removed_routes
+        };
         // 客户端断开：它名下所有代理的空闲 HTTP 上游流一并清掉（锁外）。
+        for route in &removed_routes {
+            route.bump_pool_epoch();
+        }
         super::http::purge_client_upstreams(client);
     }
 
@@ -726,6 +791,7 @@ pub(crate) mod tests {
             kind,
             group: String::new(),
             group_key: String::new(),
+            pool_epoch: AtomicU64::new(0),
         })
     }
 
@@ -757,6 +823,7 @@ pub(crate) mod tests {
             kind: VhostKind::Http,
             group: String::new(),
             group_key: String::new(),
+            pool_epoch: AtomicU64::new(0),
         })
     }
 

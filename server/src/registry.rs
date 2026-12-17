@@ -808,11 +808,12 @@ impl Registry {
     /// bind 成功后调它。之后监听器的存活就只跟"端口还有没有后端"有关，
     /// 与创建它的那个客户端是否掉线无关。
     ///
-    /// 返回 `false` 表示该端口上已经**没有这条代理的占位**：`cleanup_client`
+    /// 返回 `Err(handle)` 表示该端口上已经**没有这条代理的占位**：`cleanup_client`
     /// 可能趁着 bind 的 await 把 `PortGroup` 整个收走了（被踢 / 被替换），
     /// 或者端口已被别的客户端重新占用。此时 `handle` 没有被任何地方保存，
-    /// 调用方**必须**自己 abort 刚 spawn 的监听任务 —— 否则它会脱离注册表
-    /// 永久监听端口，既没有回收者也无法被停止。
+    /// 调用方**必须**自己 abort 并 await 刚 spawn 的监听任务 —— 否则它会脱离
+    /// 注册表永久监听端口，既没有回收者也无法被停止。`Err` 把 `JoinHandle`
+    /// 原样还回来，正是为了让调用方既能 abort 又能确认它已经退出。
     ///
     /// 除了"端口组还在不在"，这里还校验组里确实有 `(client, proxy_name)`
     /// 这个成员：只看 `ports.get_mut(&(proto, port))` 会把监听器挂到别人刚建的新组上。
@@ -822,21 +823,21 @@ impl Registry {
         port: u16,
         client: &Arc<ClientState>,
         proxy_name: &str,
-        handle: tokio::task::AbortHandle,
-    ) -> bool {
+        handle: tokio::task::JoinHandle<()>,
+    ) -> Result<(), tokio::task::JoinHandle<()>> {
         let mut g = self.ports.lock().unwrap_or_else(|e| e.into_inner());
         let Some(pg) = g.get_mut(&(proto, port)) else {
-            return false;
+            return Err(handle);
         };
         let owns = pg
             .members
             .iter()
             .any(|b| same_client(&b.client, client) && b.proxy_name == proxy_name);
         if !owns {
-            return false;
+            return Err(handle);
         }
         pg.handle = Some(handle);
-        true
+        Ok(())
     }
 
     /// `remotePort = 0` 时按 `allowPorts` / RBAC 角色端口范围选择一个尚未被
@@ -880,6 +881,20 @@ impl Registry {
         client: &Arc<ClientState>,
         proxy_name: &str,
     ) {
+        let _ = self.release_port_teardown(proto, port, client, proxy_name);
+    }
+
+    /// 同 [`Self::release_port`]，但把被收回的监听器任务 handle 返回给调用方
+    /// 以便 `await` 它退出（`release_port` 的调用方拿不到等待点，只能异步回收）。
+    ///
+    /// 端口组里还有其它成员 / 端口并未真正释放时返回 `None`。
+    pub fn release_port_teardown(
+        &self,
+        proto: PortProtocol,
+        port: u16,
+        client: &Arc<ClientState>,
+        proxy_name: &str,
+    ) -> Option<tokio::task::JoinHandle<()>> {
         let mut g = self.ports.lock().unwrap_or_else(|e| e.into_inner());
         let mut empty = false;
         if let Some(pg) = g.get_mut(&(proto, port)) {
@@ -888,14 +903,24 @@ impl Registry {
         }
         // 最后一个后端走了，端口和它的监听器一起收回
         if empty {
-            if let Some(pg) = g.remove(&(proto, port)) {
-                pg.abort_listener();
+            if let Some(mut pg) = g.remove(&(proto, port)) {
+                return pg.abort_listener();
             }
         }
+        None
     }
 
     /// 客户端掉线时把它占的所有端口一次性收回（不用记住它注册过哪些端口）。
     pub fn release_ports_of(&self, client: &Arc<ClientState>) {
+        let _ = self.release_ports_of_teardown(client);
+    }
+
+    /// 同 [`Self::release_ports_of`]，返回被收回的监听器任务 handle；
+    /// 调用方可 await 这些 handle 确认端口已经真正释放。
+    pub fn release_ports_of_teardown(
+        &self,
+        client: &Arc<ClientState>,
+    ) -> Vec<tokio::task::JoinHandle<()>> {
         let mut g = self.ports.lock().unwrap_or_else(|e| e.into_inner());
         let mut dead: Vec<(PortProtocol, u16)> = Vec::new();
         for (key, pg) in g.iter_mut() {
@@ -904,11 +929,15 @@ impl Registry {
                 dead.push(*key);
             }
         }
+        let mut teardown = Vec::new();
         for key in dead {
-            if let Some(pg) = g.remove(&key) {
-                pg.abort_listener();
+            if let Some(mut pg) = g.remove(&key) {
+                if let Some(h) = pg.abort_listener() {
+                    teardown.push(h);
+                }
             }
         }
+        teardown
     }
 
     /// 选一个后端（按当前负载均衡策略）。
@@ -1211,7 +1240,11 @@ struct PortGroup {
     ///
     /// 归**端口**所有而不是归某个客户端：组里还有别的成员时，
     /// 创建监听器的那个成员掉线不能把整个端口一起带走。
-    handle: Option<tokio::task::AbortHandle>,
+    /// 监听器任务。用 `JoinHandle` 而不是 `AbortHandle`：Round 15 起
+    /// 重注册 / 续传重建要 **abort 后 await 它退出**，确认 socket 已经被
+    /// drop，再对同一端口 bind（`AbortHandle::abort()` 只是异步调度，
+    /// 不等它退出就 bind 会撞 `EADDRINUSE`）。
+    handle: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl PortGroup {
@@ -1321,11 +1354,11 @@ impl PortGroup {
         self.members.get(best).cloned()
     }
 
-    /// 端口彻底空掉时收掉监听器。
-    fn abort_listener(&self) {
-        if let Some(h) = &self.handle {
-            h.abort();
-        }
+    /// 端口彻底空掉时收掉监听器，并把 handle 返回给调用方等待它退出。
+    fn abort_listener(&mut self) -> Option<tokio::task::JoinHandle<()>> {
+        let h = self.handle.take()?;
+        h.abort();
+        Some(h)
     }
 }
 
@@ -1835,24 +1868,36 @@ mod tests {
 
         let tcp_task = tokio::spawn(std::future::pending::<()>());
         let udp_task = tokio::spawn(std::future::pending::<()>());
+        let tcp_abort = tcp_task.abort_handle();
+        let udp_abort = udp_task.abort_handle();
         // 用错协议不能把 handle 挂到另一条记录上。
-        assert!(!r.attach_listener(PortProtocol::Udp, p, &tcp, "tcp-a", tcp_task.abort_handle()));
-        assert!(!r.attach_listener(PortProtocol::Tcp, p, &udp, "udp-b", udp_task.abort_handle()));
-        assert!(r.attach_listener(PortProtocol::Tcp, p, &tcp, "tcp-a", tcp_task.abort_handle()));
-        assert!(r.attach_listener(PortProtocol::Udp, p, &udp, "udp-b", udp_task.abort_handle()));
+        let tcp_task = r
+            .attach_listener(PortProtocol::Udp, p, &tcp, "tcp-a", tcp_task)
+            .expect_err("用错协议必须把 handle 还回来");
+        let udp_task = r
+            .attach_listener(PortProtocol::Tcp, p, &udp, "udp-b", udp_task)
+            .expect_err("用错协议必须把 handle 还回来");
+        r.attach_listener(PortProtocol::Tcp, p, &tcp, "tcp-a", tcp_task)
+            .expect("TCP 监听器应能托管");
+        r.attach_listener(PortProtocol::Udp, p, &udp, "udp-b", udp_task)
+            .expect("UDP 监听器应能托管");
 
-        r.release_port(PortProtocol::Tcp, p, &tcp, "tcp-a");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        assert!(tcp_task.is_finished(), "释放 TCP 必须 abort TCP 监听器");
+        let h = r
+            .release_port_teardown(PortProtocol::Tcp, p, &tcp, "tcp-a")
+            .expect("释放 TCP 必须返回监听器 handle");
+        let _ = h.await;
+        assert!(tcp_abort.is_finished(), "释放 TCP 必须 abort TCP 监听器");
         assert!(
-            !udp_task.is_finished(),
+            !udp_abort.is_finished(),
             "释放 TCP 不能把同号 UDP 监听器一起 abort"
         );
         assert!(r.pick(PortProtocol::Udp, p).is_some());
 
-        r.release_port(PortProtocol::Udp, p, &udp, "udp-b");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        assert!(udp_task.is_finished(), "释放 UDP 必须 abort UDP 监听器");
+        let h = r
+            .release_port_teardown(PortProtocol::Udp, p, &udp, "udp-b")
+            .expect("释放 UDP 必须返回监听器 handle");
+        let _ = h.await;
+        assert!(udp_abort.is_finished(), "释放 UDP 必须 abort UDP 监听器");
         assert!(r.reserved_ports().is_empty());
     }
 
@@ -2460,10 +2505,9 @@ mod tests {
         let h = tokio::spawn(async move {
             let _ = rx.await;
         });
-        assert!(
-            r.attach_listener(PortProtocol::Tcp, 6000, &a, "a", h.abort_handle()),
-            "端口组里还有该成员，监听器必须能被托管"
-        );
+        let h_abort = h.abort_handle();
+        r.attach_listener(PortProtocol::Tcp, 6000, &a, "a", h)
+            .expect("端口组里还有该成员，监听器必须能被托管");
 
         r.release_port(PortProtocol::Tcp, 6000, &a, "a");
         assert_eq!(
@@ -2473,23 +2517,19 @@ mod tests {
         );
         assert!(r.reserved_ports().contains(&6000));
         assert!(
-            !h.is_finished(),
+            !h_abort.is_finished(),
             "组里还有成员在服务，创建者掉线不能把监听器一起带走"
         );
 
-        r.release_port(PortProtocol::Tcp, 6000, &b, "b");
+        let h = r
+            .release_port_teardown(PortProtocol::Tcp, 6000, &b, "b")
+            .expect("最后一个后端走了，必须返回监听器 handle");
         assert!(
             !r.reserved_ports().contains(&6000),
             "最后一个后端走了，端口必须释放"
         );
-        // abort 是异步生效的，给它一点时间（也让出线程给被 abort 的任务）
-        for _ in 0..50 {
-            if h.is_finished() {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-        assert!(h.is_finished(), "端口空掉后监听器必须被收掉");
+        let _ = h.await;
+        assert!(h_abort.is_finished(), "端口空掉后监听器必须被收掉");
     }
 
     /// **回归**：`attach_listener` 必须报告端口组是否还在（且仍属于该代理）。
@@ -2507,33 +2547,33 @@ mod tests {
         let a = client("a");
         let b = client("b");
         let h = tokio::spawn(async { std::future::pending::<()>().await });
+        let h_abort = h.abort_handle();
         assert!(r
             .reserve_port(PortProtocol::Tcp, 6100, "", "", "a", a.clone())
             .is_ok());
         // 端口组被 cleanup 收走（模拟 bind 期间客户端被踢 / 被替换）
         r.release_ports_of(&a);
-        assert!(
-            !r.attach_listener(PortProtocol::Tcp, 6100, &a, "a", h.abort_handle()),
-            "端口组已不存在时必须返回 false，调用方据此 abort 监听任务"
-        );
+        let h = r
+            .attach_listener(PortProtocol::Tcp, 6100, &a, "a", h)
+            .expect_err("端口组已不存在时必须把 handle 还回来，调用方据此 abort 监听任务");
 
         // 端口被别的客户端重新占用：监听器不能误挂到别人的组上
         assert!(r
             .reserve_port(PortProtocol::Tcp, 6100, "", "", "b", b.clone())
             .is_ok());
         let h2 = tokio::spawn(async { std::future::pending::<()>().await });
-        assert!(
-            !r.attach_listener(PortProtocol::Tcp, 6100, &a, "a", h2.abort_handle()),
-            "组里没有这条代理的成员时不得接管监听器"
-        );
-        assert!(
-            r.attach_listener(PortProtocol::Tcp, 6100, &b, "b", h2.abort_handle()),
-            "组里确实有该成员时应当托管成功"
-        );
+        let h2 = r
+            .attach_listener(PortProtocol::Tcp, 6100, &a, "a", h2)
+            .expect_err("组里没有这条代理的成员时不得接管监听器");
+        r.attach_listener(PortProtocol::Tcp, 6100, &b, "b", h2)
+            .expect("组里确实有该成员时应当托管成功");
         h.abort();
-        r.release_ports_of(&b); // 会连同 h2 的监听器一起 abort
+        let teardown = r.release_ports_of_teardown(&b); // 会连同 h2 的监听器一起 abort
+        for handle in teardown {
+            let _ = handle.await;
+        }
         let _ = h.await;
-        let _ = h2.await;
+        assert!(h_abort.is_finished());
     }
 
     /// **回归**：`allowPorts` 与 RBAC `portRange` 不相交时，空交集必须表示
@@ -2651,6 +2691,7 @@ mod tests {
                 kind: VhostKind::Http,
                 group: String::new(),
                 group_key: String::new(),
+                pool_epoch: std::sync::atomic::AtomicU64::new(0),
             }))
             .expect("注册域名");
         assert!(table
@@ -2739,6 +2780,7 @@ mod tests {
                 kind: VhostKind::Http,
                 group: String::new(),
                 group_key: String::new(),
+                pool_epoch: std::sync::atomic::AtomicU64::new(0),
             }))
             .expect("注册新域名");
 
@@ -2777,6 +2819,7 @@ mod tests {
                 kind: VhostKind::Http,
                 group: String::new(),
                 group_key: String::new(),
+                pool_epoch: std::sync::atomic::AtomicU64::new(0),
             }))
             .expect("注册旧域名");
         assert_eq!(
@@ -3113,6 +3156,7 @@ mod tests {
                 kind: VhostKind::Http,
                 group: String::new(),
                 group_key: String::new(),
+                pool_epoch: std::sync::atomic::AtomicU64::new(0),
             }))
             .expect("注册旧 vhost 路由");
         r.metrics().proxies_active.inc();

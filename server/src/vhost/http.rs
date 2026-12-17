@@ -723,6 +723,10 @@ struct IdleEntry {
 #[derive(Clone)]
 struct PoolKey {
     route: Arc<VhostRoute>,
+    /// 取流时该路由的清池代次（见 [`VhostRoute::bump_pool_epoch`]）。
+    /// NLink 续传 adoption 复用同一个路由 `Arc`，只有代次能区分清池前后的
+    /// `PoolKey`；旧代次的在途连接返回时 `put` 会丢弃它。
+    epoch: u64,
     enc: bool,
     comp: bool,
     limiter: Option<Arc<nfrp_common::throttle::SharedLimiter>>,
@@ -733,6 +737,7 @@ impl PoolKey {
         let (enc, comp) = route.client.proxy_flags(&route.proxy_name);
         Self {
             route: Arc::clone(route),
+            epoch: route.pool_epoch(),
             enc,
             comp,
             limiter: route.client.proxy_bandwidth_limiter(&route.proxy_name),
@@ -743,6 +748,7 @@ impl PoolKey {
 impl PartialEq for PoolKey {
     fn eq(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.route, &other.route)
+            && self.epoch == other.epoch
             && self.enc == other.enc
             && self.comp == other.comp
             && match (&self.limiter, &other.limiter) {
@@ -759,6 +765,7 @@ impl Hash for PoolKey {
     fn hash<H: Hasher>(&self, state: &mut H) {
         // 路由 Arc 的身份已唯一决定 client / proxy_name / 注册代次；只哈希指针。
         (Arc::as_ptr(&self.route) as usize).hash(state);
+        self.epoch.hash(state);
         self.enc.hash(state);
         self.comp.hash(state);
         match &self.limiter {
@@ -866,6 +873,16 @@ impl HttpUpstreamPool {
     /// 64 条池容量无关（1k rps 就有约 6 万个存活任务）。现在第一次 `put` 在
     /// 当前 runtime 里启动**一个**周期回收任务；之后所有 `put` 只入池。
     fn put(self: &Arc<Self>, key: PoolKey, upstream: Upstream) {
+        // 取流之后该路由被清过池（通常是 NLink 续传 adoption）：这条上游
+        // 仍连着旧 localAddr，不能放回池里被之后的新请求复用；直接丢弃
+        // （drop `upstream` 会关闭对应的 work-conn）。
+        if key.epoch != key.route.pool_epoch() {
+            debug!(
+                proxy = %key.route.proxy_name,
+                "上游连接在清池之后返回，已丢弃（不重新入池）"
+            );
+            return;
+        }
         let now = Instant::now();
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let mut evicted: Vec<Upstream> = Vec::new();
@@ -1018,6 +1035,7 @@ impl HttpUpstreamPool {
 /// HTTP 上游池的失效钩子：由 [`VhostTable`] 在摘掉 / 替换路由**并释放写锁后**
 /// 调用（见 `vhost::router` 的锁顺序契约）。
 pub(super) fn purge_route_upstreams(route: &Arc<VhostRoute>) {
+    route.bump_pool_epoch();
     http_upstream_pool().purge_route(route);
 }
 
@@ -1966,6 +1984,7 @@ mod tests {
             kind: VhostKind::Http,
             group: String::new(),
             group_key: String::new(),
+            pool_epoch: AtomicU64::new(0),
         })]));
 
         let (mut visitor, srv) = duplex(64 * 1024);
@@ -2034,6 +2053,7 @@ mod tests {
             kind: VhostKind::Http,
             group: String::new(),
             group_key: String::new(),
+            pool_epoch: AtomicU64::new(0),
         })]));
 
         let (mut visitor, srv) = duplex(64 * 1024);
@@ -2110,6 +2130,7 @@ mod tests {
             kind: VhostKind::Http,
             group: String::new(),
             group_key: String::new(),
+            pool_epoch: AtomicU64::new(0),
         })]));
 
         let (mut visitor, srv) = duplex(64 * 1024);
@@ -2186,6 +2207,7 @@ mod tests {
             kind: VhostKind::Http,
             group: String::new(),
             group_key: String::new(),
+            pool_epoch: AtomicU64::new(0),
         })]));
 
         let (mut visitor, srv) = duplex(64 * 1024);
@@ -2244,6 +2266,7 @@ mod tests {
             kind: VhostKind::Http,
             group: String::new(),
             group_key: String::new(),
+            pool_epoch: AtomicU64::new(0),
         })]));
 
         let (mut visitor, srv) = duplex(64 * 1024);
@@ -4047,6 +4070,142 @@ mod tests {
             "旧工作连接应已随续传复用的清池关闭，不能继续收新请求"
         );
 
+        new_backend
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nnew")
+            .await
+            .unwrap();
+        let resp2 = read_until(&mut visitor, b"new", "访客收到新后端响应").await;
+        assert!(String::from_utf8_lossy(&resp2).starts_with("HTTP/1.1 200 OK"));
+        assert!(
+            !String::from_utf8_lossy(&resp2).contains("old"),
+            "响应不能来自旧后端：{:?}",
+            String::from_utf8_lossy(&resp2)
+        );
+        drop(visitor);
+        let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+    }
+
+    /// Round 15 回归：续传 adoption 清池时，旧 work-conn 可能已经从池里被
+    /// 取出、正挂在一条尚未结束的请求上（`drain_where` 只看得到空闲项）。
+    /// 旧实现里这条连接在响应完成后会按同一个 route-Arc 的 `PoolKey` 放回池，
+    /// 后续请求继续打到旧后端。现在清池会递增 route 的池代次，在途连接返回时
+    /// 因代次不匹配直接丢弃。
+    #[tokio::test]
+    async fn nlink_resume_adoption_discards_inflight_old_upstream_after_purge() {
+        use crate::pool::WorkItem;
+        use crate::serve::register_proxy;
+        use nfrp_common::config::ServerConfig;
+        use nfrp_common::frp::msg::NewProxy;
+
+        let registry = Arc::new(Registry::unlimited());
+        let table = Arc::new(VhostTable::default());
+        registry.attach_vhosts(table.clone());
+        let cfg = Arc::new(ServerConfig {
+            bind_addr: "127.0.0.1".into(),
+            vhost_http_port: Some(18080),
+            ..Default::default()
+        });
+        let client = dummy_client("run-pool-resume-inflight");
+        let m = NewProxy {
+            proxy_name: "web".into(),
+            proxy_type: "http".into(),
+            custom_domains: vec!["a.example.com".into()],
+            ..Default::default()
+        };
+        let first = register_proxy(&cfg, &registry, &client, &m)
+            .await
+            .expect("首次 HTTP 注册");
+        assert!(!first.adopted);
+        let route = table
+            .lookup("a.example.com", "/", None, VhostKind::Http)
+            .expect("路由应已注册")
+            .0;
+        let key_before = PoolKey::for_route(&route);
+
+        let (old_srv, mut old_backend) = duplex(64 * 1024);
+        client.submit_work(WorkItem::new(FrpConn::new(
+            Box::pin(old_srv),
+            nfrp_common::frp::WireVersion::V1,
+        )));
+        let (mut visitor, task) = spawn_vhost_http_with_table(
+            table.clone(),
+            registry.clone(),
+            Some(Duration::from_secs(5)),
+        )
+        .await;
+
+        // 第一条请求开始：旧 work-conn 被取出，旧后端故意**迟不响应**。
+        visitor
+            .write_all(b"GET /one HTTP/1.1\r\nHost: a.example.com\r\n\r\n")
+            .await
+            .unwrap();
+        let req1 = read_until(&mut old_backend, b"\r\n\r\n", "旧后端收到第一条请求").await;
+        assert!(String::from_utf8_lossy(&req1).contains("GET /one HTTP/1.1"));
+        assert_eq!(
+            http_upstream_pool().len_for(&key_before),
+            0,
+            "in-flight 的旧 work-conn 已被取出，不应还在池里"
+        );
+
+        // NLink 续传：同指纹 NewProxy 走 adoption；localAddr 已变，但路由 Arc 不变。
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<crate::pool::CtrlCmd>();
+        client.rebind_control(
+            "run-pool-resume-inflight-resumed",
+            tx,
+            "127.0.0.1".parse::<std::net::IpAddr>().unwrap(),
+        );
+        assert!(client.is_resumed_session());
+        let second = register_proxy(&cfg, &registry, &client, &m)
+            .await
+            .expect("续传复用应成功");
+        assert!(second.adopted, "同指纹续传应走 reusable_proxy 的复用路径");
+        let after = table
+            .lookup("a.example.com", "/", None, VhostKind::Http)
+            .expect("路由仍在")
+            .0;
+        assert!(Arc::ptr_eq(&route, &after), "续传复用应保持同一 VhostRoute");
+        let key_after = PoolKey::for_route(&after);
+        assert!(
+            key_before != key_after,
+            "清池必须让 route 的池代次 / PoolKey 失效（仅在途旧连接才能被识别）"
+        );
+
+        // 新后端已准备好工作连接。
+        let (new_srv, mut new_backend) = duplex(64 * 1024);
+        client.submit_work(WorkItem::new(FrpConn::new(
+            Box::pin(new_srv),
+            nfrp_common::frp::WireVersion::V1,
+        )));
+
+        // 现在才让第一条请求的旧响应返回；这条旧 work-conn 不得重新入池。
+        old_backend
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nold")
+            .await
+            .unwrap();
+        let resp1 = read_until(&mut visitor, b"old", "访客收到旧后端响应").await;
+        assert!(String::from_utf8_lossy(&resp1).starts_with("HTTP/1.1 200 OK"));
+        assert_eq!(
+            http_upstream_pool().len_for(&key_after),
+            0,
+            "在途旧连接在清池后返回，不得重新入池（否则下一条请求又打到旧后端）"
+        );
+        assert_eq!(
+            http_upstream_pool().len_for(&key_before),
+            0,
+            "旧代次 key 下也不应有条目"
+        );
+
+        // 第二条请求必须去新后端。
+        visitor
+            .write_all(b"GET /two HTTP/1.1\r\nHost: a.example.com\r\n\r\n")
+            .await
+            .unwrap();
+        let req2 = read_until(&mut new_backend, b"\r\n\r\n", "新后端收到第二条请求").await;
+        assert!(
+            String::from_utf8_lossy(&req2).contains("GET /two HTTP/1.1"),
+            "续传后的请求必须走新后端 work-conn：{:?}",
+            String::from_utf8_lossy(&req2)
+        );
         new_backend
             .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nnew")
             .await

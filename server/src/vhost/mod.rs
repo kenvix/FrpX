@@ -45,5 +45,6 @@ mod tcpmux;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use listen::serve_conn;
 pub use listen::{bind, run_vhost, VhostOpts};
 pub use router::{VhostKind, VhostRoute, VhostTable};

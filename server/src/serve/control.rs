@@ -35,8 +35,11 @@ use crate::{
     registry::{ClientGuard, Registry},
 };
 
+#[cfg(test)]
+use super::register::register_proxy;
 use super::register::{
-    close_proxy_by_name, effective_auto_ports, is_resource_conflict, register_proxy,
+    close_proxy_by_name, effective_auto_ports, is_resource_conflict,
+    register_proxy_with_resume_port, udp_port_from_remote_addr,
 };
 
 // ---------------------------------------------------------------------------
@@ -499,21 +502,21 @@ pub(super) async fn handle_control(
                             //
                             // 名单可能被拆成多帧（0.7.2 起）：单帧上限 8192 字节，
                             // 代理多的会话一份名单装不下。这里按片组装，收齐才结算。
-                            let body = f
-                                .tlvs
-                                .get_str(nfrp_common::nlink::frame::TAG_DETAIL)
-                                .unwrap_or_default();
-                            let part: Vec<String> = body
-                                .lines()
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                                .map(str::to_string)
-                                .collect();
+                            //
+                            // 两种载荷编码（Round 15）：
+                            // * 旧格式：`TAG_DETAIL` 的换行分隔名单。服务端**精确**
+                            //   按 `\n` 切分（不 trim、不丢空行），新客户端只对
+                            //   普通名单沿用；
+                            // * v2：`TAG_COMMIT_NAMES_V2` 的长度前缀名单，能无损
+                            //   承载含换行 / 回车 / 空名 / 超预算的名字。
+                            let encoding =
+                                nfrp_common::nlink::frame::CommitEncoding::detect(&f.tlvs);
+                            let part = encoding.payload(&f.tlvs);
 
                             let maybe_wanted = if let Some((idx, total)) =
                                 f.tlvs.commit_chunk_info()
                             {
-                                match commit_asm.push(idx, total, part) {
+                                match commit_asm.push(idx, total, encoding, part) {
                                     Ok(done) => done,
                                     Err(e) => {
                                         // 畸形分片不能让整条会话崩掉，记 warn 后继续
@@ -526,7 +529,18 @@ pub(super) async fn handle_control(
                                 }
                             } else {
                                 // 没带分片标记 = 单帧（0.7.1 的格式），直接结算
-                                Some(part)
+                                match nfrp_common::nlink::frame::decode_commit_names(
+                                    encoding, part,
+                                ) {
+                                    Ok(names) => Some(names),
+                                    Err(e) => {
+                                        warn!(
+                                            client_id = %nfrp_common::util::LogSafe(&client_id),
+                                            "ResumeCommit 名单无法解析：{e:#}"
+                                        );
+                                        continue;
+                                    }
+                                }
                             };
 
                             let Some(wanted) = maybe_wanted else {
@@ -1079,7 +1093,25 @@ async fn handle_new_proxy(
         .await?;
         return Ok(());
     }
-    let outcome = match register_proxy(cfg, registry, client, &m).await {
+    // 续传重建的 UDP 自动端口：在第一次 `register_proxy` 之前捕获旧端口，
+    // 失败重试时也带回去（第一次尝试已经把旧注册摘掉，`reusable_proxy`
+    // 查不到它了）；否则重试会重新分配，公网端口可能变化。
+    let resume_udp_auto_port = if m.proxy_type == "udp" && m.remote_port == 0 {
+        client
+            .reusable_proxy(&m.proxy_name, &proxy_signature(&m))
+            .and_then(|addr| udp_port_from_remote_addr(&addr))
+    } else {
+        None
+    };
+    let outcome = match register_proxy_with_resume_port(
+        cfg,
+        registry,
+        client,
+        &m,
+        resume_udp_auto_port,
+    )
+    .await
+    {
         Ok(outcome) => Ok(outcome),
         Err(first_err) => {
             // 新会话（非 NLink 续传）的第一次注册撞上暂停会话遗留的端口 /
@@ -1089,32 +1121,52 @@ async fn handle_new_proxy(
             // 记日志，不会重试；旧暂停会话到 TTL 才被回收，那时监听器已经
             // 关闭，而新客户端还在心跳 —— 隧道会一直断到下次重连。
             // 只回收与本次 `NewProxy` 冲突的暂停会话，不影响其他正在等待
-            // 续传的客户端；续传命中（`is_resumed_session()`）走原路径。
+            // 续传的客户端；续传命中（`is_resumed_session()`）不能去回收
+            // 别的暂停会话，但注册失败本身仍要短暂重试（Round 15：旧 UDP
+            // listener / 读循环的异步退出可能让重绑短暂 EADDRINUSE）。
             // 只有**真实资源冲突**才回收；像 tcpmux multiplexer 非法这种
             // 非冲突失败不能顺手清掉占着同域名的暂停会话。回收也只限同一
             // user 的暂停会话（见 `Registry::reclaim_suspended_conflicts`）。
-            let reclaimed = if client.is_resumed_session() || !is_resource_conflict(&first_err) {
+            let conflict = is_resource_conflict(&first_err);
+            let resumed_conflict = conflict && client.is_resumed_session();
+            let reclaimed = if resumed_conflict || !conflict {
                 0
             } else {
                 let auto_ports = effective_auto_ports(cfg, role);
                 registry.reclaim_suspended_conflicts(cfg, &client.user, auto_ports.as_deref(), &m)
             };
-            if reclaimed == 0 {
+            if !resumed_conflict && reclaimed == 0 {
                 Err(first_err)
             } else {
-                info!(
-                    proxy = %name,
-                    reclaimed,
-                    first_error = %first_err,
-                    "新会话注册撞上暂停会话遗留资源，已回收旧会话并重试"
-                );
-                // 旧监听器是 `AbortHandle::abort()` 异步回收的：任务要等到
-                // 下一次被 poll 才 drop socket，立刻重新 bind 同一端口可能
-                // 仍得到 EADDRINUSE。让出调度并短暂重试，最多约 200ms。
+                if reclaimed > 0 {
+                    info!(
+                        proxy = %name,
+                        reclaimed,
+                        first_error = %first_err,
+                        "新会话注册撞上暂停会话遗留资源，已回收旧会话并重试"
+                    );
+                } else {
+                    info!(
+                        proxy = %name,
+                        first_error = %first_err,
+                        "续传注册遇到资源冲突，等待旧资源释放后重试"
+                    );
+                }
+                // 旧监听器是 `AbortHandle::abort()` 异步回收的：即便
+                // `register_proxy` 已经 await 过自己摘掉的 listener，被回收的
+                // 暂停会话 / 端口仍要等任务真正退出。短暂重试，最多约 200ms。
                 let mut last_err = first_err;
                 let mut registered = None;
                 for attempt in 0..10 {
-                    match register_proxy(cfg, registry, client, &m).await {
+                    match register_proxy_with_resume_port(
+                        cfg,
+                        registry,
+                        client,
+                        &m,
+                        resume_udp_auto_port,
+                    )
+                    .await
+                    {
                         Ok(outcome) => {
                             registered = Some(outcome);
                             break;
