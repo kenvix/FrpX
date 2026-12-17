@@ -58,7 +58,9 @@ use anyhow::{anyhow, bail, Context as _, Result};
 use nfrp_common::frp::kcp::{self, KcpStream};
 use nfrp_common::{
     config::{ClientConfig, ProxyConfig},
-    frp::msg::{constant_time_eq, NatHoleClient, NatHoleResp, NatHoleVisitor},
+    frp::msg::{
+        constant_time_eq, FrpMessage, NatHoleClient, NatHoleReport, NatHoleResp, NatHoleVisitor,
+    },
     p2p::{self, Packet, Role, Transport, SERVER_NAME},
 };
 use quinn::{Connection, Endpoint, EndpointConfig, RecvStream, SendStream, TokioRuntime};
@@ -233,15 +235,12 @@ fn quic_err(what: &str) -> impl Fn(quinn::ConnectionError) -> anyhow::Error + '_
 /// 但控制连接被主循环的 `recv_msg` 独占着。于是走一条旁路：
 /// 请求方把消息丢进通道由主循环代发，响应按 `transaction_id` 回给等待者。
 pub struct PunchBus {
-    req_tx: tokio::sync::mpsc::UnboundedSender<NatHoleVisitor>,
+    req_tx: tokio::sync::mpsc::UnboundedSender<FrpMessage>,
     waiters: std::sync::Mutex<HashMap<String, tokio::sync::oneshot::Sender<NatHoleResp>>>,
 }
 
 impl PunchBus {
-    fn new() -> (
-        Arc<Self>,
-        tokio::sync::mpsc::UnboundedReceiver<NatHoleVisitor>,
-    ) {
+    fn new() -> (Arc<Self>, tokio::sync::mpsc::UnboundedReceiver<FrpMessage>) {
         let (req_tx, req_rx) = tokio::sync::mpsc::unbounded_channel();
         (
             Arc::new(Self {
@@ -257,10 +256,27 @@ impl PunchBus {
         &self,
         m: NatHoleVisitor,
     ) -> Result<tokio::sync::oneshot::Receiver<NatHoleResp>> {
-        let (tx, rx) = tokio::sync::oneshot::channel();
         let txn = m.transaction_id.clone();
+        self.request_msg(FrpMessage::NatHoleVisitor(m), txn)
+    }
+
+    /// 官方 NatHole：provider 在控制连接上发 `NatHoleClient` 并等待配对结果。
+    pub fn request_client(
+        &self,
+        m: NatHoleClient,
+    ) -> Result<tokio::sync::oneshot::Receiver<NatHoleResp>> {
+        let txn = m.transaction_id.clone();
+        self.request_msg(FrpMessage::NatHoleClient(m), txn)
+    }
+
+    fn request_msg(
+        &self,
+        msg: FrpMessage,
+        txn: String,
+    ) -> Result<tokio::sync::oneshot::Receiver<NatHoleResp>> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
         self.lock().insert(txn.clone(), tx);
-        if let Err(e) = self.req_tx.send(m) {
+        if let Err(e) = self.req_tx.send(msg) {
             // 发送失败必须把刚登记的等待者摘掉。
             //
             // 原先这里是 `.map_err(...)?` 直接返回，waiters 里那条永远留着了：
@@ -271,6 +287,14 @@ impl PunchBus {
             return Err(anyhow!("控制连接已关闭，无法发起打洞：{e}"));
         }
         Ok(rx)
+    }
+
+    /// 发一条 `NatHoleReport`；失败不致命（连接断了时调用方本来就已失败）。
+    pub fn report(&self, sid: &str, success: bool) {
+        let _ = self.req_tx.send(FrpMessage::NatHoleReport(NatHoleReport {
+            sid: sid.to_string(),
+            success,
+        }));
     }
 
     /// 主循环收到 `NatHoleResp` 时调用：按 transaction_id 交给等待者。
@@ -322,15 +346,19 @@ pub async fn setup(
     cfg: &ClientConfig,
 ) -> Option<(
     Arc<P2PRoute>,
-    tokio::sync::mpsc::UnboundedReceiver<NatHoleVisitor>,
+    tokio::sync::mpsc::UnboundedReceiver<FrpMessage>,
 )> {
-    let port = cfg.p2p_port?;
     if !cfg.p2p_enable {
         return None;
     }
-    let addr = nfrp_common::util::resolve_addr(&format!("{}:{}", cfg.server_addr, port))
-        .await
-        .ok()?;
+    let official = !cfg.nat_hole_stun_server.trim().is_empty();
+    let addr = match cfg.p2p_port {
+        Some(port) => nfrp_common::util::resolve_addr(&format!("{}:{}", cfg.server_addr, port))
+            .await
+            .ok()?,
+        None if official => "0.0.0.0:0".parse().expect("固定任意地址必然合法"),
+        None => return None,
+    };
     let (bus, rx) = PunchBus::new();
     Some((
         Arc::new(P2PRoute {
@@ -404,6 +432,9 @@ pub async fn try_punch_as_visitor(
     target: &str,
     secret_key: &str,
 ) -> Result<P2PStream> {
+    if !route.stun_servers.trim().is_empty() {
+        return official_visitor(route, target, secret_key).await;
+    }
     let txn = nfrp_common::util::new_run_id();
     let ts = nfrp_common::util::now_unix_secs() as i64;
     let req = NatHoleVisitor {
@@ -444,6 +475,285 @@ pub async fn try_punch_as_visitor(
         route.predict_window,
     )
     .await
+}
+
+/// 官方 NatHole 路径：与 frps 的 `pkg/nathole` 互通。
+async fn official_prepare(servers: &str) -> Result<(UdpSocket, Vec<String>)> {
+    let sock = UdpSocket::bind("0.0.0.0:0")
+        .await
+        .context("官方 NatHole：绑定本地 UDP 端口失败")?;
+    let mapped = nfrp_common::stun::probe_with(&sock, servers)
+        .await
+        .context("官方 NatHole：STUN 探测失败")?;
+    let addr = mapped.to_string();
+    // 官方 Prepare 要求 >=2 个映射地址做 NAT 类型分类；只有一个 STUN
+    // 服务器时重复同一地址（本地 frps 的分类按样本差异判定，重复即 EasyNAT）。
+    Ok((sock, vec![addr.clone(), addr]))
+}
+
+async fn send_nathole_sid(
+    sock: &UdpSocket,
+    addr: &str,
+    sid: &str,
+    txn: &str,
+    key: &[u8],
+    response: bool,
+) -> Result<()> {
+    let dst: SocketAddr = nfrp_common::util::resolve_addr(addr)
+        .await
+        .with_context(|| format!("解析 NatHole 候选地址 {addr} 失败"))?;
+    let msg = nfrp_common::frp::msg::NatHoleSid {
+        transaction_id: txn.to_string(),
+        sid: sid.to_string(),
+        response,
+        nonce: nfrp_common::util::new_run_id(),
+    };
+    let data = nfrp_common::nathole::encode_sid(&msg, key)?;
+    sock.send_to(&data, dst).await?;
+    Ok(())
+}
+
+/// 官方 `nathole.MakeHole` 的等价实现（核心模式；TTL/随机端口由服务端
+/// `detect_behavior` 驱动）。
+async fn official_make_hole(
+    sock: UdpSocket,
+    resp: &NatHoleResp,
+    key: &[u8],
+) -> Result<(UdpSocket, SocketAddr)> {
+    let b = &resp.detect_behavior;
+    let role_sender = b.role == "sender";
+    let txn = nfrp_common::util::new_run_id();
+    if role_sender && b.send_delay_ms > 0 {
+        tokio::time::sleep(Duration::from_millis(b.send_delay_ms as u64)).await;
+    }
+    let mut targets: Vec<String> = Vec::new();
+    if role_sender {
+        targets.extend(resp.assisted_addrs.iter().cloned());
+        targets.extend(resp.candidate_addrs.iter().cloned());
+    } else if b.candidate_ports.is_empty() {
+        targets.extend(resp.candidate_addrs.iter().cloned());
+    }
+    for a in &targets {
+        if let Err(e) = send_nathole_sid(&sock, a, &resp.sid, &txn, key, false).await {
+            debug!("NatHole 探测发送失败 {a}: {e:#}");
+        }
+    }
+    if !b.candidate_ports.is_empty() {
+        for a in &resp.candidate_addrs {
+            let Some((ip, _)) = a.rsplit_once(':') else {
+                continue;
+            };
+            for r in &b.candidate_ports {
+                if r.from <= 0 || r.to < r.from {
+                    continue;
+                }
+                for p in (r.from as u16)..=(r.to.min(65535) as u16) {
+                    let addr = format!("{ip}:{p}");
+                    let _ = send_nathole_sid(&sock, &addr, &resp.sid, &txn, key, false).await;
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+            }
+        }
+    }
+    if b.send_random_ports > 0 {
+        for _ in 0..b.send_random_ports.min(2000) {
+            let port =
+                1024u16.wrapping_add((nfrp_common::util::new_run_id().as_bytes()[0] as u16) * 251);
+            for a in &resp.candidate_addrs {
+                if let Some((ip, _)) = a.rsplit_once(':') {
+                    let _ = send_nathole_sid(
+                        &sock,
+                        &format!("{ip}:{port}"),
+                        &resp.sid,
+                        &txn,
+                        key,
+                        false,
+                    )
+                    .await;
+                }
+            }
+        }
+    }
+
+    let wait = if b.read_timeout_ms > 0 {
+        Duration::from_millis(b.read_timeout_ms as u64)
+    } else {
+        Duration::from_secs(5)
+    };
+    let deadline = Instant::now() + wait;
+    let mut buf = vec![0u8; 2048];
+    loop {
+        let remain = deadline.saturating_duration_since(Instant::now());
+        if remain.is_zero() {
+            bail!("官方 NatHole 等待探测响应超时");
+        }
+        let (n, from) = tokio::time::timeout(remain, sock.recv_from(&mut buf))
+            .await
+            .map_err(|_| anyhow!("官方 NatHole 等待探测响应超时"))??;
+        let Ok(m) = nfrp_common::nathole::decode_sid(&buf[..n], key) else {
+            continue;
+        };
+        if m.sid != resp.sid {
+            continue;
+        }
+        if !m.response {
+            if role_sender {
+                continue;
+            }
+            let mut reply = m;
+            reply.response = true;
+            let data = nfrp_common::nathole::encode_sid(&reply, key)?;
+            sock.send_to(&data, from).await?;
+            return Ok((sock, from));
+        }
+        return Ok((sock, from));
+    }
+}
+
+async fn official_visitor(route: &P2PRoute, target: &str, secret_key: &str) -> Result<P2PStream> {
+    let (sock, mapped) = official_prepare(&route.stun_servers).await?;
+    let txn = nfrp_common::util::new_run_id();
+    let req = NatHoleVisitor {
+        transaction_id: txn.clone(),
+        proxy_name: target.to_string(),
+        protocol: match route.transport {
+            Transport::Quic => "quic".to_string(),
+            Transport::Kcp => "kcp".to_string(),
+        },
+        mapped_addrs: mapped,
+        ..Default::default()
+    };
+    let rx = route.bus.request(req)?;
+    let resp = tokio::time::timeout(PUNCH_TIMEOUT, rx)
+        .await
+        .map_err(|_| anyhow!("等待官方 NatHole 响应超时"))?
+        .map_err(|_| anyhow!("NatHole 响应通道关闭"))?;
+    if !resp.error.is_empty() {
+        bail!("服务端拒绝 NatHole：{}", resp.error);
+    }
+    if resp.candidate_addrs.is_empty() {
+        bail!("NatHole 响应没有候选地址");
+    }
+    let key = secret_key.as_bytes();
+    let (sock, raddr) = official_make_hole(sock, &resp, key).await?;
+    route.bus.report(&resp.sid, true);
+    info!(peer = %raddr, sid = %resp.sid, protocol = %resp.protocol, "官方 NatHole 打洞成功");
+    official_connect(sock, raddr, &resp, key, true).await
+}
+
+async fn official_connect(
+    sock: UdpSocket,
+    raddr: SocketAddr,
+    resp: &NatHoleResp,
+    key: &[u8],
+    visitor: bool,
+) -> Result<P2PStream> {
+    let _ = key;
+    if resp.protocol == "kcp" {
+        #[cfg(feature = "kcp")]
+        {
+            let conv = kcp::conv_from_sid(&resp.sid);
+            if visitor {
+                return Ok(P2PStream::Kcp(kcp::KcpStream::spawn(
+                    Arc::new(sock),
+                    raddr,
+                    conv,
+                    None,
+                )));
+            }
+            let s = kcp_accept(sock, &[raddr], Some(raddr.ip()), &resp.sid, PUNCH_TIMEOUT).await?;
+            return Ok(P2PStream::Kcp(s));
+        }
+        #[cfg(not(feature = "kcp"))]
+        bail!("本产物未编译 KCP 传输支持（kcp feature）");
+    }
+    let raw = sock.into_std().context("转换 NatHole UDP socket 失败")?;
+    if visitor {
+        let endpoint = Endpoint::new(EndpointConfig::default(), None, raw, Arc::new(TokioRuntime))
+            .context("创建 NatHole QUIC endpoint 失败")?;
+        let conn = quic_connect_any(&endpoint, &[raddr], &resp.sid).await?;
+        let (send, recv) = conn.open_bi().await.map_err(quic_err("打开双向流"))?;
+        Ok(P2PStream::Quic(QuicStream {
+            send,
+            recv,
+            _endpoint: endpoint,
+        }))
+    } else {
+        let endpoint = Endpoint::new(
+            EndpointConfig::default(),
+            Some(server_config()?),
+            raw,
+            Arc::new(TokioRuntime),
+        )
+        .context("创建 NatHole QUIC endpoint 失败")?;
+        let conn = quic_accept(&endpoint, Some(raddr.ip()), Instant::now() + PUNCH_TIMEOUT).await?;
+        let (send, recv) = conn
+            .accept_bi()
+            .await
+            .map_err(quic_err("等待 QUIC 双向流"))?;
+        Ok(P2PStream::Quic(QuicStream {
+            send,
+            recv,
+            _endpoint: endpoint,
+        }))
+    }
+}
+
+/// provider 侧：由工作连接上的 `NatHoleSid` 触发，成功后直连内网服务。
+pub async fn official_provider(
+    route: &Arc<P2PRoute>,
+    cfg: &ClientConfig,
+    proxy: &ProxyConfig,
+    sid: &str,
+) -> Result<()> {
+    let (sock, mapped) = official_prepare(&route.stun_servers).await?;
+    let txn = nfrp_common::util::new_run_id();
+    let proxy_name = if cfg.user.is_empty() {
+        proxy.name.clone()
+    } else {
+        format!("{}.{}", cfg.user, proxy.name)
+    };
+    let req = NatHoleClient {
+        transaction_id: txn.clone(),
+        proxy_name,
+        sid: sid.to_string(),
+        mapped_addrs: mapped,
+        ..Default::default()
+    };
+    let rx = route.bus.request_client(req)?;
+    let resp = tokio::time::timeout(Duration::from_secs(10), rx)
+        .await
+        .map_err(|_| anyhow!("等待官方 NatHole 配对响应超时"))?
+        .map_err(|_| anyhow!("NatHole 配对通道关闭"))?;
+    if !resp.error.is_empty() {
+        route.bus.report(sid, false);
+        bail!("官方 NatHole 配对失败：{}", resp.error);
+    }
+    if resp.candidate_addrs.is_empty() {
+        route.bus.report(sid, false);
+        bail!("官方 NatHole 响应没有候选地址");
+    }
+    let key = proxy.secret_key.as_bytes();
+    let (sock, raddr) = match official_make_hole(sock, &resp, key).await {
+        Ok(v) => v,
+        Err(e) => {
+            route.bus.report(&resp.sid, false);
+            return Err(e);
+        }
+    };
+    route.bus.report(&resp.sid, true);
+    let local_addr = nfrp_common::util::resolve_addr(&proxy.local_addr)
+        .await
+        .with_context(|| format!("解析内网地址 {} 失败", proxy.local_addr))?;
+    let mut local = tokio::net::TcpStream::connect(local_addr)
+        .await
+        .with_context(|| format!("连接内网服务 {local_addr} 失败"))?;
+    let mut stream = official_connect(sock, raddr, &resp, key, false).await?;
+    match nfrp_common::util::relay_between(&mut local, &mut stream).await {
+        Ok((up, down)) => debug!(proxy = %proxy.name, "官方 NatHole P2P 转发结束：{up}B/{down}B"),
+        Err(e) => debug!(proxy = %proxy.name, "官方 NatHole P2P 转发中断：{e}"),
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------

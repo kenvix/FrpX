@@ -95,6 +95,7 @@ pub mod http_relay;
 pub mod httpc;
 pub mod logfile;
 pub mod metrics_http;
+pub mod nathole;
 pub mod net_proxy;
 /// NLink v1：可协商、可回退、零额外往返的扩展层。
 ///

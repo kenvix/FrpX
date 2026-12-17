@@ -33,9 +33,10 @@ pub(crate) fn spawn_work_conn(
     proxies: registry::ProxyTable,
     health: Arc<health::Monitor>,
     nlink: Arc<nlink::ClientNLink>,
+    p2p_route: Option<Arc<crate::p2p::P2PRoute>>,
 ) {
     tokio::spawn(async move {
-        if let Err(e) = work_conn_flow(link, run_id, proxies, health, nlink).await {
+        if let Err(e) = work_conn_flow(link, run_id, proxies, health, nlink, p2p_route).await {
             debug!("工作连接结束：{e:#}");
         }
     });
@@ -48,6 +49,7 @@ async fn work_conn_flow(
     proxies: registry::ProxyTable,
     health: Arc<health::Monitor>,
     nlink: Arc<nlink::ClientNLink>,
+    p2p_route: Option<Arc<crate::p2p::P2PRoute>>,
 ) -> Result<()> {
     let stream = link.connect().await?;
 
@@ -69,6 +71,31 @@ async fn work_conn_flow(
         resolve_uploaded_proxy(&link.cfg.user, &start.proxy_name, &proxies)
             .ok_or_else(|| anyhow!("服务端指定了未知代理：{}", start.proxy_name))?;
     let proxy = proxy.clone();
+
+    // 官方 NatHole：xtcp provider 收到 StartWorkConn 后先读工作连接上的
+    // `NatHoleSid`，再在控制连接回 `NatHoleClient`。私有 RTNL 路径
+    // （未配置 natHoleStunServer）没有这条消息，保持旧行为。
+    if proxy.proxy_type == "xtcp" && !link.cfg.nat_hole_stun_server.trim().is_empty() {
+        if let Some(route) = p2p_route.clone() {
+            let mut work_conn = FrpConn::new(
+                if leftover.is_empty() {
+                    work
+                } else {
+                    Box::pin(nfrp_common::frp::stream::PrefixedStream::new(
+                        leftover, work,
+                    ))
+                },
+                link.wire,
+            );
+            let msg = tokio::time::timeout(std::time::Duration::from_secs(5), work_conn.recv_msg())
+                .await
+                .map_err(|_| anyhow!("等待 NatHoleSid 超时"))??;
+            if let Some(nfrp_common::frp::msg::FrpMessage::NatHoleSid(sid)) = msg {
+                return crate::p2p::official_provider(&route, &link.cfg, &proxy, &sid.sid).await;
+            }
+            anyhow::bail!("官方 xtcp 工作连接期望 NatHoleSid");
+        }
+    }
 
     // 健康检查不通过：直接拒掉这条工作连接，让用户去连别的后端
     if !health.is_healthy(&proxy_name) {

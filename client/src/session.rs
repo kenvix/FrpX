@@ -202,6 +202,7 @@ async fn handle_nlink_frame(
                     proxies.clone(),
                     health.clone(),
                     nlink::current(),
+                    None,
                 );
             }
         }
@@ -500,6 +501,7 @@ pub(crate) async fn run_session(deps: SessionDeps) -> Result<()> {
                     proxies.clone(),
                     health.clone(),
                     nlink.clone(),
+                    None,
                 );
             }
             Some(other) => debug!("注册期间收到 {}，忽略", other.name()),
@@ -546,6 +548,7 @@ pub(crate) async fn run_session(deps: SessionDeps) -> Result<()> {
             proxies.clone(),
             health.clone(),
             nlink.clone(),
+            p2p_route.clone(),
         );
     }
 
@@ -581,6 +584,7 @@ pub(crate) async fn run_session(deps: SessionDeps) -> Result<()> {
                     proxies.clone(),
                     health.clone(),
                     nlink.clone(),
+                    p2p_route.clone(),
                 );
                     }
                     FrpMessage::Pong(p) => {
@@ -639,7 +643,7 @@ pub(crate) async fn run_session(deps: SessionDeps) -> Result<()> {
                     None => std::future::pending().await,
                 }
             } => {
-                conn.send_msg(&FrpMessage::NatHoleVisitor(req)).await?;
+                conn.send_msg(&req).await?;
             }
             // 本地管理界面（`[webServer]`）发来的写请求。
             //

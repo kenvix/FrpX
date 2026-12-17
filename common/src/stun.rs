@@ -69,6 +69,48 @@ pub async fn probe(servers: &str) -> Result<SocketAddr> {
     ))
 }
 
+/// 用调用方提供的 UDP socket 做 STUN 探测（保持本地端口不变，供官方
+/// NatHole 的 `Prepare`/后续打洞复用同一个 NAT 映射）。
+pub async fn probe_with(sock: &UdpSocket, servers: &str) -> Result<SocketAddr> {
+    let list: Vec<&str> = servers
+        .split(',')
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if list.is_empty() {
+        bail!("没有配置 STUN 服务器");
+    }
+    let mut last_err = None;
+    for server in list {
+        let result: Result<SocketAddr> = async {
+            let dst = crate::util::resolve_addr(server)
+                .await
+                .with_context(|| format!("解析 STUN 服务器地址 {server} 失败"))?;
+            let mut txn = [0u8; 12];
+            ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut txn)
+                .expect("系统随机数不可用");
+            sock.send_to(&build_binding_request(&txn), dst)
+                .await
+                .with_context(|| format!("向 STUN {server} 发送 Binding Request 失败"))?;
+            let mut buf = vec![0u8; 1500];
+            let (n, _) = tokio::time::timeout(TIMEOUT, sock.recv_from(&mut buf))
+                .await
+                .map_err(|_| anyhow!("等 STUN {server} 应答超时"))?
+                .with_context(|| format!("从 STUN {server} 收应答失败"))?;
+            parse_binding_response(&buf[..n], &txn)
+        }
+        .await;
+        match result {
+            Ok(addr) => return Ok(addr),
+            Err(e) => last_err = Some(format!("{server}: {e:#}")),
+        }
+    }
+    Err(anyhow!(
+        "所有 STUN 服务器都探测失败：{}",
+        last_err.unwrap_or_else(|| "（无）".into())
+    ))
+}
+
 async fn probe_one(server: &str) -> Result<SocketAddr> {
     let dst = crate::util::resolve_addr(server)
         .await

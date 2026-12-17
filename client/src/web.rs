@@ -785,6 +785,7 @@ async fn add_live(
                     proxies.clone(),
                     health.clone(),
                     crate::nlink::current(),
+                    None,
                 );
             }
             FrpMessage::Pong(pong) => {
