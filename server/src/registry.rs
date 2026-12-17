@@ -4,10 +4,10 @@
 //! 都通过它查找目标。这里同时持有全局资源上限与指标收集器。
 
 use std::{
-    collections::{hash_map::Entry, HashMap},
+    collections::{hash_map::Entry, BTreeMap, HashMap},
     sync::atomic::{AtomicU8, AtomicUsize, Ordering},
     sync::{Arc, Mutex},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use crate::{
@@ -49,6 +49,206 @@ impl ServerLimits {
     }
 }
 
+/// 自动分配端口粘性的保留时长，对齐上游 frp `MaxPortReservedDuration`：24 小时。
+///
+/// 上游 `ports.Manager.reservedPorts` 在代理释放端口后仍按代理名保留
+/// `proxyName -> port` 24 小时；期间同名代理带 `remotePort = 0` 重新注册时
+/// 优先拿回原端口。`CloseProxy` / 普通断线重连不会清这条提示。
+pub(crate) const AUTO_PORT_RESERVATION_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// 自动分配端口粘性表的全局条目上限（LRU 淘汰）。
+///
+/// 代理名由客户端自由指定：没有上限时，反复「注册 `remotePort = 0` 的临时
+/// 代理 → CloseProxy → 换名重来」会让这张表随 churn 无界增长。表里只是
+/// **提示**（端口归属仍由 `ports` 表裁决），淘汰最旧条目不会造成端口泄漏或
+/// 双重归属，最多让该代理下次自动分配时换一个端口。
+pub(crate) const AUTO_PORT_RESERVATION_CAP: usize = 4096;
+
+/// 自动分配端口粘性的键：用户 + 线上代理名 + 协议。
+///
+/// 上游的 `reservedPorts` 由 TCP / UDP 各持一份 manager（协议隐含在 manager
+/// 里），且代理名全局唯一；本实现的代理名只在单个客户端内唯一，所以额外带上
+/// `user`，并按协议分开，避免不同租户 / TCP 与 UDP 相同数字端口互相串提示。
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct AutoPortKey {
+    user: String,
+    proxy_name: String,
+    proto: PortProtocol,
+}
+
+impl AutoPortKey {
+    fn new(user: &str, proxy_name: &str, proto: PortProtocol) -> Self {
+        Self {
+            user: user.to_string(),
+            proxy_name: proxy_name.to_string(),
+            proto,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct AutoPortEntry {
+    port: u16,
+    /// 最近一次成功自动分配 / 释放（保活）的时刻；超过 TTL 惰性清除。
+    updated_at: Instant,
+    /// LRU 次序：越大越新。`order` 用它找最久未使用的条目。
+    lru_seq: u64,
+    /// 是否已释放（对应上游 `PortCtx.Closed`）。
+    ///
+    /// 代理还活着时（`closed == false`）提示永不过期 —— 否则一个跑了超过
+    /// 24h 的长命代理会在 CloseProxy 前就被 5s 清理器把提示删掉；只有释放后
+    /// 才从那一刻起计 24h（与上游 `cleanReservedPortsOnce` 的
+    /// `ctx.Closed && Since(UpdateTime) > MaxPortReservedDuration` 一致）。
+    closed: bool,
+}
+
+/// 自动分配端口粘性表（有界 LRU + 24h TTL）。
+///
+/// 仅记录 `(user, proxy_name, protocol) -> 上次自动分配的端口`，**不**参与
+/// 端口占用裁决；是否可用仍由 [`Registry::reserve_port`] 与调用方的 bind
+/// 结果决定。因此过期 / 淘汰 / 被占用都只意味着「这次换一个自动端口」，
+/// 不会造成端口双重归属。
+struct AutoPortReservations {
+    entries: HashMap<AutoPortKey, AutoPortEntry>,
+    /// `lru_seq -> key`，用于 O(log n) 找到最久未使用的条目。
+    order: BTreeMap<u64, AutoPortKey>,
+    next_seq: u64,
+    cap: usize,
+    ttl: Duration,
+}
+
+impl AutoPortReservations {
+    fn new(cap: usize, ttl: Duration) -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: BTreeMap::new(),
+            next_seq: 0,
+            cap: cap.max(1),
+            ttl,
+        }
+    }
+
+    fn is_expired(entry: &AutoPortEntry, now: Instant, ttl: Duration) -> bool {
+        entry.closed && now.saturating_duration_since(entry.updated_at) >= ttl
+    }
+
+    fn alloc_seq(&mut self) -> u64 {
+        self.next_seq = self.next_seq.wrapping_add(1);
+        self.next_seq
+    }
+
+    fn remove(&mut self, key: &AutoPortKey) {
+        if let Some(e) = self.entries.remove(key) {
+            self.order.remove(&e.lru_seq);
+        }
+    }
+
+    /// 惰性清理所有过期条目，返回清掉的条数。
+    fn prune_expired(&mut self, now: Instant) -> usize {
+        let ttl = self.ttl;
+        let expired: Vec<AutoPortKey> = self
+            .entries
+            .iter()
+            .filter(|(_, e)| Self::is_expired(e, now, ttl))
+            .map(|(k, _)| k.clone())
+            .collect();
+        for key in &expired {
+            self.remove(key);
+        }
+        expired.len()
+    }
+
+    /// 记录 / 刷新一条提示（成功自动分配时调用）。
+    fn remember(&mut self, key: AutoPortKey, port: u16, now: Instant) {
+        if let Some(old) = self.entries.get(&key) {
+            // 更新已有条目：先摘掉旧 LRU 位置，避免 order 里留下失效项。
+            self.order.remove(&old.lru_seq);
+        } else {
+            // 到上限才做整表过期清理（平时查找 / 周期清理也会惰性清）。
+            if self.entries.len() >= self.cap {
+                self.prune_expired(now);
+            }
+            while self.entries.len() >= self.cap {
+                let Some((_, oldest_key)) = self.order.pop_first() else {
+                    break;
+                };
+                self.entries.remove(&oldest_key);
+            }
+        }
+        let seq = self.alloc_seq();
+        self.entries.insert(
+            key.clone(),
+            AutoPortEntry {
+                port,
+                updated_at: now,
+                lru_seq: seq,
+                closed: false,
+            },
+        );
+        self.order.insert(seq, key);
+    }
+
+    /// 取提示（同时更新 LRU 次序；过期条目在这里被惰性清除）。
+    ///
+    /// 只更新 LRU 不延长期限：期限只由成功自动分配 / 释放保活刷新。
+    fn lookup(&mut self, key: &AutoPortKey, now: Instant) -> Option<u16> {
+        let ttl = self.ttl;
+        let e = self.entries.get(key).copied()?;
+        if Self::is_expired(&e, now, ttl) {
+            self.remove(key);
+            return None;
+        }
+        self.order.remove(&e.lru_seq);
+        let seq = self.alloc_seq();
+        if let Some(entry) = self.entries.get_mut(key) {
+            entry.lru_seq = seq;
+        }
+        self.order.insert(seq, key.clone());
+        Some(e.port)
+    }
+
+    /// 保活一条已存在的提示（CloseProxy / 会话回收时调用）：标记为已释放，
+    /// 从 `now` 起重新计 24h 并刷新 LRU 次序，不改变端口，也不为显式端口新建
+    /// 条目。即使旧时间戳已超过 24h 也刷新（长命代理释放后应重新拥有 24h）。
+    ///
+    /// `expected_port` 为 `Some(port)` 时只在提示仍指向该端口时刷新：避免旧会话
+    /// 迟到的释放把同 key 的**新一代**自动分配（已换到别的端口）误标成已释放、
+    /// 或覆盖它的时间戳。`None` 表示无条件保活（测试 / 无端口上下文）。
+    fn touch(&mut self, key: &AutoPortKey, expected_port: Option<u16>, now: Instant) -> bool {
+        let Some(e) = self.entries.get(key).copied() else {
+            return false;
+        };
+        if expected_port.is_some_and(|port| port != e.port) {
+            return false;
+        }
+        self.order.remove(&e.lru_seq);
+        let seq = self.alloc_seq();
+        if let Some(entry) = self.entries.get_mut(key) {
+            entry.updated_at = now;
+            entry.lru_seq = seq;
+            entry.closed = true;
+        }
+        self.order.insert(seq, key.clone());
+        true
+    }
+
+    /// 当前有效条目数（先惰性清掉过期项）。
+    fn len(&mut self, now: Instant) -> usize {
+        self.prune_expired(now);
+        self.entries.len()
+    }
+
+    #[cfg(test)]
+    fn updated_at(&self, key: &AutoPortKey) -> Option<Instant> {
+        self.entries.get(key).map(|e| e.updated_at)
+    }
+
+    #[cfg(test)]
+    fn is_closed(&self, key: &AutoPortKey) -> bool {
+        self.entries.get(key).is_some_and(|e| e.closed)
+    }
+}
+
 /// 一个在线客户端的只读快照（面板展示用，不持有任何句柄）。
 #[derive(Debug, Clone)]
 pub struct ClientInfo {
@@ -69,6 +269,12 @@ pub struct ClientInfo {
 
 pub struct Registry {
     clients: Mutex<HashMap<String, Arc<ClientState>>>,
+    /// 自动分配端口粘性表（`remotePort = 0` 的 `reservedPorts` 等价物）。
+    ///
+    /// 放在 `Registry` 而不是 `ClientState`：上游按代理名 server-wide 保留
+    /// 24h，普通重连 / 同 run_id 替换 / 会话回收之后仍应优先拿回旧端口。
+    /// 键为 `(user, 线上代理名, 协议)`；有界 LRU + 24h 过期，过期项惰性清理。
+    auto_port_reservations: Mutex<AutoPortReservations>,
     /// 公网端口占用表，以 `(protocol, port)` 为键。
     ///
     /// TCP 与 UDP 的端口空间彼此独立：同一个数字端口可以同时被一个 TCP
@@ -138,6 +344,10 @@ impl Registry {
     pub fn new(limits: ServerLimits) -> Self {
         Self {
             clients: Mutex::new(HashMap::new()),
+            auto_port_reservations: Mutex::new(AutoPortReservations::new(
+                AUTO_PORT_RESERVATION_CAP,
+                AUTO_PORT_RESERVATION_TTL,
+            )),
             ports: Mutex::new(HashMap::new()),
             vhosts: Mutex::new(None),
             visitors: Arc::new(VisitorTable::default()),
@@ -490,6 +700,9 @@ impl Registry {
         let rt = self.nlink();
         let tokens = rt.resume_tokens.sweep();
         let resume_meta = rt.resume.sweep();
+        // 自动分配端口粘性也按 24h 过期：周期清理顺手清一次，查找 / 写入时
+        // 还有惰性清理兜底。返回值签名不变（调用方只关心前三类）。
+        self.prune_expired_auto_ports();
         (sessions, tokens, resume_meta)
     }
 
@@ -895,19 +1108,34 @@ impl Registry {
         client: &Arc<ClientState>,
         proxy_name: &str,
     ) -> Option<tokio::task::JoinHandle<()>> {
-        let mut g = self.ports.lock().unwrap_or_else(|e| e.into_inner());
-        let mut empty = false;
-        if let Some(pg) = g.get_mut(&(proto, port)) {
-            pg.remove(client, proxy_name);
-            empty = pg.is_empty();
-        }
-        // 最后一个后端走了，端口和它的监听器一起收回
-        if empty {
-            if let Some(mut pg) = g.remove(&(proto, port)) {
-                return pg.abort_listener();
+        let (removed, teardown) = {
+            let mut g = self.ports.lock().unwrap_or_else(|e| e.into_inner());
+            let mut empty = false;
+            let mut removed = false;
+            if let Some(pg) = g.get_mut(&(proto, port)) {
+                removed = pg
+                    .members
+                    .iter()
+                    .any(|b| same_client(&b.client, client) && b.proxy_name == proxy_name);
+                pg.remove(client, proxy_name);
+                empty = pg.is_empty();
             }
+            // 最后一个后端走了，端口和它的监听器一起收回
+            let teardown = if empty {
+                g.remove(&(proto, port))
+                    .and_then(|mut pg| pg.abort_listener())
+            } else {
+                None
+            };
+            (removed, teardown)
+        };
+        // CloseProxy / 面板移除：端口已还，但 `remotePort = 0` 的粘性提示要保留
+        // （上游 `reservedPorts` 语义），并从释放这一刻起重新计 24h 的期限 ——
+        // 否则一个跑了超过 24h 的长命代理刚关闭就会把提示“过期”掉。
+        if removed {
+            self.touch_released_auto_port(&client.user, proxy_name, proto, port);
         }
-        None
+        teardown
     }
 
     /// 客户端掉线时把它占的所有端口一次性收回（不用记住它注册过哪些端口）。
@@ -921,21 +1149,36 @@ impl Registry {
         &self,
         client: &Arc<ClientState>,
     ) -> Vec<tokio::task::JoinHandle<()>> {
-        let mut g = self.ports.lock().unwrap_or_else(|e| e.into_inner());
-        let mut dead: Vec<(PortProtocol, u16)> = Vec::new();
-        for (key, pg) in g.iter_mut() {
-            pg.remove_all_of(client);
-            if pg.is_empty() {
-                dead.push(*key);
-            }
-        }
-        let mut teardown = Vec::new();
-        for key in dead {
-            if let Some(mut pg) = g.remove(&key) {
-                if let Some(h) = pg.abort_listener() {
-                    teardown.push(h);
+        let mut hints: Vec<(String, String, PortProtocol, u16)> = Vec::new();
+        let teardown = {
+            let mut g = self.ports.lock().unwrap_or_else(|e| e.into_inner());
+            let mut dead: Vec<(PortProtocol, u16)> = Vec::new();
+            for (key, pg) in g.iter_mut() {
+                hints.extend(
+                    pg.members
+                        .iter()
+                        .filter(|b| same_client(&b.client, client))
+                        .map(|b| (b.client.user.clone(), b.proxy_name.clone(), key.0, key.1)),
+                );
+                pg.remove_all_of(client);
+                if pg.is_empty() {
+                    dead.push(*key);
                 }
             }
+            let mut teardown = Vec::new();
+            for key in dead {
+                if let Some(mut pg) = g.remove(&key) {
+                    if let Some(h) = pg.abort_listener() {
+                        teardown.push(h);
+                    }
+                }
+            }
+            teardown
+        };
+        // 会话回收（非续传断线 / 同 run_id 替换 / 被踢）：端口释放，但自动端口
+        // 提示仍归 Registry 所有并重新计 24h，供下一次重连优先拿回旧端口。
+        for (user, proxy_name, proto, port) in hints {
+            self.touch_released_auto_port(&user, &proxy_name, proto, port);
         }
         teardown
     }
@@ -1066,6 +1309,96 @@ impl Registry {
             .collect();
         v.sort_unstable();
         v
+    }
+
+    /// 记下某条代理上次由服务端自动分配（`remotePort = 0`）的公网端口。
+    ///
+    /// 只在自动分配成功时由 `register_proxy` 写入；显式 `remotePort` 不覆盖
+    /// 这份自动端口粘性记忆。上游 `ports.Manager.reservedPorts` 按代理名在
+    /// 整个服务端生命周期（直到 24h 过期）保留这份映射，所以这里放在
+    /// `Registry` 而不是 `ClientState`：普通重连 / 同 run_id 替换 / 会话回收
+    /// 后仍能拿回旧端口。真正的端口占用仍由 [`Self::reserve_port`] 裁决，
+    /// 这里只是提示。
+    pub fn remember_auto_assigned_port(
+        &self,
+        user: &str,
+        proxy_name: &str,
+        proto: PortProtocol,
+        port: u16,
+    ) {
+        self.auto_port_reservations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remember(
+                AutoPortKey::new(user, proxy_name, proto),
+                port,
+                Instant::now(),
+            );
+    }
+
+    /// 取上次自动分配端口提示；供 `remotePort = 0` 的重注册优先复用。
+    ///
+    /// 即使代理条目已被 `CloseProxy` / 面板移除也会返回（这正是该记忆的用途）。
+    /// 过期条目在这里惰性清理；返回 `Some` 也只代表提示，调用方仍须走
+    /// allowPorts / 角色范围校验与 `reserve_port` 占用检查，被占用时回退新分配。
+    pub fn last_auto_assigned_port(
+        &self,
+        user: &str,
+        proxy_name: &str,
+        proto: PortProtocol,
+    ) -> Option<u16> {
+        self.auto_port_reservations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .lookup(&AutoPortKey::new(user, proxy_name, proto), Instant::now())
+    }
+
+    /// 保活一条已存在的自动分配端口提示（`CloseProxy` / 会话回收时调用）：
+    /// 刷新 24h 期限与 LRU 次序，不改变端口，也不会为显式端口新建条目。
+    pub fn touch_auto_assigned_port(&self, user: &str, proxy_name: &str, proto: PortProtocol) {
+        self.auto_port_reservations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .touch(
+                &AutoPortKey::new(user, proxy_name, proto),
+                None,
+                Instant::now(),
+            );
+    }
+
+    /// 端口释放路径用的保活：仅当提示仍指向刚释放的 `port` 时才刷新，
+    /// 避免迟到的旧会话释放覆盖同 key 新一代自动分配的时间戳 / 关闭标记。
+    fn touch_released_auto_port(
+        &self,
+        user: &str,
+        proxy_name: &str,
+        proto: PortProtocol,
+        port: u16,
+    ) {
+        self.auto_port_reservations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .touch(
+                &AutoPortKey::new(user, proxy_name, proto),
+                Some(port),
+                Instant::now(),
+            );
+    }
+
+    /// 清掉所有过期的自动分配端口提示，返回清理数量。
+    pub fn prune_expired_auto_ports(&self) -> usize {
+        self.auto_port_reservations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .prune_expired(Instant::now())
+    }
+
+    /// 当前自动分配端口粘性表的有效条目数（先惰性清理过期项；测试 / 观测用）。
+    pub fn auto_port_reservation_count(&self) -> usize {
+        self.auto_port_reservations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len(Instant::now())
     }
 }
 
@@ -3622,5 +3955,295 @@ mod tests {
                 std::time::SystemTime::now(),
             )
             .expect("新令牌必须仍然可用");
+    }
+
+    // ---- Round 17：自动分配端口粘性迁到 Registry（按 user/代理名/协议，24h + 有界 LRU）----
+
+    fn auto_key(user: &str, proxy_name: &str, proto: PortProtocol) -> AutoPortKey {
+        AutoPortKey::new(user, proxy_name, proto)
+    }
+
+    /// 提示按 `(user, 线上代理名, 协议)` 隔离；同名重记时后写覆盖前值。
+    #[test]
+    fn auto_port_reservations_are_scoped_by_user_name_and_protocol() {
+        let r = Registry::unlimited();
+        r.remember_auto_assigned_port("alice", "alice.web", PortProtocol::Tcp, 41001);
+        assert_eq!(
+            r.last_auto_assigned_port("alice", "alice.web", PortProtocol::Tcp),
+            Some(41001)
+        );
+        assert_eq!(
+            r.last_auto_assigned_port("alice", "alice.web", PortProtocol::Udp),
+            None,
+            "TCP / UDP 端口空间独立，提示不能串协议"
+        );
+        assert_eq!(
+            r.last_auto_assigned_port("bob", "alice.web", PortProtocol::Tcp),
+            None,
+            "不同租户同名代理不能串提示"
+        );
+        assert_eq!(
+            r.last_auto_assigned_port("alice", "alice.other", PortProtocol::Tcp),
+            None
+        );
+
+        r.remember_auto_assigned_port("alice", "alice.web", PortProtocol::Tcp, 41002);
+        assert_eq!(
+            r.last_auto_assigned_port("alice", "alice.web", PortProtocol::Tcp),
+            Some(41002),
+            "同一代理再次自动分配后提示应更新为新端口"
+        );
+        assert_eq!(r.auto_port_reservation_count(), 1);
+    }
+
+    /// 24h 过期由 `AutoPortReservations` 的注入时刻验证：过期项在 lookup /
+    /// count 时惰性清掉，未过期项保留。
+    #[test]
+    fn auto_port_reservations_expire_after_24h_lazily() {
+        let t0 = Instant::now();
+        let ttl = AUTO_PORT_RESERVATION_TTL;
+        let mut m = AutoPortReservations::new(16, ttl);
+        let k = auto_key("alice", "alice.p", PortProtocol::Tcp);
+        m.remember(k.clone(), 42000, t0);
+        assert!(
+            m.touch(&k, Some(42000), t0),
+            "释放后提示进入 24h 过期倒计时"
+        );
+        assert_eq!(
+            m.lookup(&k, t0 + ttl - Duration::from_secs(1)),
+            Some(42000),
+            "未到 24h 的提示必须保留"
+        );
+        assert_eq!(
+            m.lookup(&k, t0 + ttl),
+            None,
+            "到 24h 的提示在查找时被惰性清理"
+        );
+        assert_eq!(m.len(t0 + ttl), 0);
+
+        // 仍在使用中（未释放）的提示不受 24h TTL 影响：否则长命代理还活着
+        // 就会被清理器提前删掉提示（上游只清 `Closed && 超时` 的条目）。
+        m.remember(k.clone(), 42001, t0);
+        assert_eq!(
+            m.lookup(&k, t0 + Duration::from_secs(25 * 3600)),
+            Some(42001),
+            "活跃提示不按分配时刻过期，应从释放时刻起算"
+        );
+        let released = t0 + Duration::from_secs(25 * 3600);
+        assert!(m.touch(&k, Some(42001), released));
+
+        // 只有过期项（已释放且满 24h）被清；未到期的已释放项保留。
+        let fresh = auto_key("alice", "alice.q", PortProtocol::Tcp);
+        m.remember(fresh.clone(), 42002, t0);
+        let fresh_released = t0 + Duration::from_secs(23 * 3600);
+        assert!(m.touch(&fresh, Some(42002), fresh_released));
+        let just_before_fresh_expiry = t0 + Duration::from_secs(47 * 3600 - 1);
+        assert_eq!(m.len(just_before_fresh_expiry), 2);
+        assert_eq!(m.lookup(&fresh, just_before_fresh_expiry), Some(42002));
+        let fresh_expired = t0 + Duration::from_secs(47 * 3600);
+        assert_eq!(m.lookup(&fresh, fresh_expired), None);
+        assert_eq!(
+            m.lookup(&k, fresh_expired),
+            Some(42001),
+            "k 在 t0+25h 才释放，t0+47h 时仍未到期"
+        );
+        assert_eq!(m.len(fresh_expired), 1);
+        assert_eq!(
+            m.len(released + AUTO_PORT_RESERVATION_TTL),
+            0,
+            "已释放条目满 24h 后应被清理"
+        );
+    }
+
+    /// `CloseProxy` / 会话回收的保活刷新的是 24h 期限，不只是 LRU 次序。
+    #[test]
+    fn auto_port_touch_extends_reservation_deadline() {
+        let t0 = Instant::now();
+        let ttl = AUTO_PORT_RESERVATION_TTL;
+        let mut m = AutoPortReservations::new(16, ttl);
+        let k = auto_key("alice", "alice.p", PortProtocol::Tcp);
+        m.remember(k.clone(), 43000, t0);
+        assert!(m.touch(&k, Some(43000), t0 + Duration::from_secs(23 * 3600)));
+        assert_eq!(
+            m.lookup(&k, t0 + Duration::from_secs(25 * 3600)),
+            Some(43000),
+            "touch 后应从 touch 时刻重新计 24h（分配后 25h 仍有效）"
+        );
+        assert_eq!(
+            m.lookup(&k, t0 + Duration::from_secs(47 * 3600 + 1)),
+            None,
+            "touch 后 24h 仍要到期"
+        );
+        // touch 不存在的键不新建条目（显式端口不应凭空产生粘性）。
+        assert!(!m.touch(&auto_key("alice", "explicit", PortProtocol::Tcp), None, t0));
+        // expected_port 不匹配时不能刷新：旧会话迟到的释放不能覆盖同 key
+        // 新一代自动分配（已换端口）的时间戳 / 关闭标记。
+        let other = auto_key("alice", "alice.other", PortProtocol::Tcp);
+        m.remember(other.clone(), 43001, t0);
+        assert!(!m.touch(&other, Some(43000), t0 + Duration::from_secs(23 * 3600)));
+        assert_eq!(
+            m.updated_at(&other),
+            Some(t0),
+            "端口不匹配的释放不能刷新提示时间戳"
+        );
+        assert_eq!(
+            m.lookup(&other, t0),
+            Some(43001),
+            "端口不匹配的 touch 不能删除或改变这条活跃提示"
+        );
+        assert_eq!(m.len(t0), 1);
+    }
+
+    /// 端口释放 / 客户端整体回收会保活已有提示：从释放那刻重新计 24h，
+    /// 不会因为代理已跑了超过 24h 就把提示提前判过期。
+    #[test]
+    fn auto_port_hint_is_touched_on_release_and_client_cleanup() {
+        let r = Registry::unlimited();
+        let a = client_with_user("alice", "run-touch-a");
+        let p = 43100;
+        r.remember_auto_assigned_port("alice", "alice.p", PortProtocol::Tcp, p);
+        let key = auto_key("alice", "alice.p", PortProtocol::Tcp);
+        {
+            let mut g = r.auto_port_reservations.lock().unwrap();
+            g.remember(
+                key.clone(),
+                p,
+                Instant::now() - AUTO_PORT_RESERVATION_TTL - Duration::from_secs(1),
+            );
+        }
+        assert!(r
+            .reserve_port(PortProtocol::Tcp, p, "", "", "alice.p", a.clone())
+            .is_ok());
+        let released_at = Instant::now();
+        r.release_port(PortProtocol::Tcp, p, &a, "alice.p");
+        {
+            let g = r.auto_port_reservations.lock().unwrap();
+            assert!(
+                g.updated_at(&key).expect("提示仍应存在") >= released_at,
+                "release_port 必须把 24h 期限从释放时刻重新计时"
+            );
+            assert!(g.is_closed(&key), "释放后提示应标记为已释放");
+        }
+        assert_eq!(
+            r.last_auto_assigned_port("alice", "alice.p", PortProtocol::Tcp),
+            Some(p),
+            "release_port 应保留并保活 24h 提示"
+        );
+
+        let b = client_with_user("alice", "run-touch-b");
+        let p2 = 43101;
+        r.remember_auto_assigned_port("alice", "alice.q", PortProtocol::Tcp, p2);
+        let key2 = auto_key("alice", "alice.q", PortProtocol::Tcp);
+        assert!(r
+            .reserve_port(PortProtocol::Tcp, p2, "", "", "alice.q", b.clone())
+            .is_ok());
+        {
+            let mut g = r.auto_port_reservations.lock().unwrap();
+            g.remember(
+                key2.clone(),
+                p2,
+                Instant::now() - AUTO_PORT_RESERVATION_TTL - Duration::from_secs(1),
+            );
+        }
+        let cleaned_at = Instant::now();
+        r.release_ports_of(&b);
+        {
+            let g = r.auto_port_reservations.lock().unwrap();
+            assert!(
+                g.updated_at(&key2).expect("提示仍应存在") >= cleaned_at,
+                "会话回收必须把 24h 期限从回收时刻重新计时"
+            );
+            assert!(g.is_closed(&key2), "会话回收后提示应标记为已释放");
+        }
+        assert_eq!(
+            r.last_auto_assigned_port("alice", "alice.q", PortProtocol::Tcp),
+            Some(p2),
+            "客户端整体回收（非续传断线 / 被替换）也应保留并保活提示"
+        );
+    }
+
+    /// 到上限时淘汰最久未使用的条目；最近命中过的提示不能被先淘汰。
+    #[test]
+    fn auto_port_reservations_evict_least_recently_used_at_cap() {
+        let t0 = Instant::now();
+        let mut m = AutoPortReservations::new(3, AUTO_PORT_RESERVATION_TTL);
+        let keys: Vec<AutoPortKey> = (0..3)
+            .map(|i| auto_key("alice", &format!("p{i}"), PortProtocol::Tcp))
+            .collect();
+        for (i, k) in keys.iter().enumerate() {
+            m.remember(k.clone(), 44000 + i as u16, t0);
+        }
+        assert_eq!(m.len(t0), 3);
+        // 命中 p0 把它变成最近使用；再插入 p3 应淘汰最久未用的 p1。
+        assert_eq!(m.lookup(&keys[0], t0), Some(44000));
+        let p3 = auto_key("alice", "p3", PortProtocol::Tcp);
+        m.remember(p3.clone(), 44003, t0);
+        assert_eq!(m.len(t0), 3, "达到 cap 后条目数不能继续增长");
+        assert_eq!(
+            m.lookup(&keys[0], t0),
+            Some(44000),
+            "最近命中过的提示不能被先淘汰"
+        );
+        assert_eq!(m.lookup(&keys[1], t0), None, "最久未用的 p1 应被 LRU 淘汰");
+        assert_eq!(m.lookup(&keys[2], t0), Some(44002));
+        assert_eq!(m.lookup(&p3, t0), Some(44003));
+    }
+
+    /// 无界 churn 回归：不断用新代理名写入粘性提示，表必须停在上限内，
+    /// 且最近写入的条目保留、最旧条目被淘汰。
+    #[test]
+    fn auto_port_reservation_churn_is_bounded() {
+        let r = Registry::unlimited();
+        let total = AUTO_PORT_RESERVATION_CAP + 257;
+        for i in 0..total {
+            r.remember_auto_assigned_port(
+                "alice",
+                &format!("alice.churn-{i}"),
+                PortProtocol::Tcp,
+                45000 + (i % 1000) as u16,
+            );
+        }
+        assert_eq!(
+            r.auto_port_reservation_count(),
+            AUTO_PORT_RESERVATION_CAP,
+            "churn 后粘性表条目数必须封顶（原实现随代理名无界增长）"
+        );
+        let last = total - 1;
+        assert_eq!(
+            r.last_auto_assigned_port("alice", &format!("alice.churn-{last}"), PortProtocol::Tcp),
+            Some(45000 + (last % 1000) as u16)
+        );
+        assert_eq!(
+            r.last_auto_assigned_port("alice", "alice.churn-0", PortProtocol::Tcp),
+            None,
+            "最旧条目应已被 LRU 淘汰"
+        );
+    }
+
+    /// 5s 周期清理也顺手清掉过期的自动端口提示（查找时仍会惰性清）。
+    #[test]
+    fn sweep_expired_prunes_aged_auto_port_reservations() {
+        let r = Registry::unlimited();
+        {
+            let mut g = r.auto_port_reservations.lock().unwrap();
+            let old_key = auto_key("alice", "old", PortProtocol::Tcp);
+            let old_time = Instant::now() - AUTO_PORT_RESERVATION_TTL - Duration::from_secs(1);
+            g.remember(old_key.clone(), 46000, old_time);
+            g.touch(&old_key, Some(46000), old_time);
+            let fresh_key = auto_key("alice", "fresh", PortProtocol::Tcp);
+            let fresh_time = Instant::now();
+            g.remember(fresh_key.clone(), 46001, fresh_time);
+            g.touch(&fresh_key, Some(46001), fresh_time);
+        }
+        let _ = r.sweep_expired();
+        assert_eq!(r.auto_port_reservation_count(), 1);
+        assert_eq!(
+            r.last_auto_assigned_port("alice", "old", PortProtocol::Tcp),
+            None
+        );
+        assert_eq!(
+            r.last_auto_assigned_port("alice", "fresh", PortProtocol::Tcp),
+            Some(46001)
+        );
     }
 }

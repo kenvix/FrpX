@@ -189,14 +189,22 @@ pub(crate) async fn register_proxy_with_resume_port(
     //   不是"每次重注册都换一个"）；
     // * 健康检查失败发 `CloseProxy` 被注销后，恢复时客户端重新发
     //   `remotePort = 0` 的同一个 `NewProxy` —— 此时旧代理条目已被回收，
-    //   `reusable_proxy` 查不到，只能靠 `ClientState` 记住的上次自动分配端口
-    //   （`last_auto_assigned_port`，对应上游 `reservedPorts` 的端口粘性）。
+    //   `reusable_proxy` 查不到，只能靠 `Registry` 记住的上次自动分配端口
+    //   （`Registry::last_auto_assigned_port`，对应上游 `reservedPorts` 的
+    //   端口粘性；键为 `(user, 线上代理名, 协议)`，24h 过期 + 有界 LRU）。
+    //
+    // 提示存在 `Registry` 而不是 `ClientState`：上游按代理名 server-wide 保留，
+    // 所以普通（非续传）重连、同 run_id 替换、会话回收后也仍要优先拿回旧端口。
     //
     // 不保留的话，只要期间 `allowPorts` 里有更小的端口被释放，重注册就会
     // 拿到另一个公网端口，访客按旧 `remote_addr` 再也连不上。
     let mut auto_port_hint: Option<u16> =
         if m.remote_port == 0 && matches!(m.proxy_type.as_str(), "tcp" | "udp") {
-            client.last_auto_assigned_port(&m.proxy_name)
+            registry.last_auto_assigned_port(
+                &client.user,
+                &m.proxy_name,
+                PortProtocol::for_proxy_type(&m.proxy_type),
+            )
         } else {
             None
         };
@@ -248,7 +256,7 @@ pub(crate) async fn register_proxy_with_resume_port(
                 );
                 // 刷新代次：本次续传确实"碰过"它，宽限期对账时不能当成陈旧条目。
                 client.set_proxy_registration(&m.proxy_name, addr.clone(), signature.clone());
-                remember_auto_assigned_port(client, m, &addr);
+                remember_auto_assigned_port(registry, client, m, &addr);
                 return Ok(RegisterOutcome {
                     remote_addr: addr,
                     adopted: true,
@@ -356,7 +364,7 @@ pub(crate) async fn register_proxy_with_resume_port(
         client.set_proxy_registration(&m.proxy_name, addr.clone(), signature);
         // 记下 `remotePort = 0` 实际分到的端口：之后被 CloseProxy（健康检查
         // 失败）/ 面板移除时条目会被删掉，但重注册仍能凭它拿回同一公网端口。
-        remember_auto_assigned_port(client, m, addr);
+        remember_auto_assigned_port(registry, client, m, addr);
     }
     result.map(|remote_addr| RegisterOutcome {
         remote_addr,
@@ -637,16 +645,24 @@ fn auto_port_allowed(port: u16, allow: Option<&[nfrp_common::config::PortRange]>
     }
 }
 
-/// `remotePort = 0` 成功注册后，把服务端实际分到的端口记到 `ClientState`
-/// 上作为下次重注册的粘性提示（`TCP` / `UDP` 都适用）。
+/// `remotePort = 0` 成功注册后，把服务端实际分到的端口记到 `Registry`
+/// 上作为下次重注册 / 重连的粘性提示（`TCP` / `UDP` 都适用）。
+///
+/// 键带上 `user` 与协议：同名代理在不同租户或 TCP / UDP 端口空间下互不串提示。
 fn remember_auto_assigned_port(
+    registry: &Registry,
     client: &ClientState,
     m: &nfrp_common::frp::msg::NewProxy,
     addr: &str,
 ) {
     if m.remote_port == 0 && matches!(m.proxy_type.as_str(), "tcp" | "udp") {
         if let Some(port) = remote_addr_port(addr) {
-            client.remember_auto_assigned_port(&m.proxy_name, port);
+            registry.remember_auto_assigned_port(
+                &client.user,
+                &m.proxy_name,
+                PortProtocol::for_proxy_type(&m.proxy_type),
+                port,
+            );
         }
     }
 }
@@ -1177,12 +1193,28 @@ mod tests {
     use std::time::Duration;
     use tokio::time::timeout;
 
+    /// 真正绑定端口的自动分配测试共用的串行锁。
+    ///
+    /// 这些测试都依赖「allowPorts 的低位被占、回退高位」的断言；并行跑时若
+    /// 共享同一对 OS 端口，会一方 bind 成功、另一方被迫回退到高位，造成随机
+    /// 失败。锁只在测试内使用，不参与生产代码。
+    static AUTO_PORT_BIND_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     fn test_client(registry: &Registry, user: &str, conn: Limit) -> Arc<ClientState> {
+        test_client_with_run(registry, user, &format!("run-{user}"), conn)
+    }
+
+    fn test_client_with_run(
+        registry: &Registry,
+        user: &str,
+        run_id: &str,
+        conn: Limit,
+    ) -> Arc<ClientState> {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<CtrlCmd>();
         std::mem::forget(rx);
         let (_, backlog, proxy) = registry.limits().per_client();
         Arc::new(ClientState::new(
-            format!("run-{user}"),
+            run_id.to_string(),
             format!("client-{user}"),
             user.to_string(),
             tx,
@@ -1882,18 +1914,8 @@ mod tests {
     /// 否则访客按旧 `remote_addr` 再也连不上。
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn nlink_resume_adoption_reuses_auto_assigned_udp_port() {
-        fn free_udp_port_pair() -> (u16, u16) {
-            for base in 44000..50000u16 {
-                let low = std::net::UdpSocket::bind(("127.0.0.1", base));
-                let high = std::net::UdpSocket::bind(("127.0.0.1", base + 1));
-                if low.is_ok() && high.is_ok() {
-                    return (base, base + 1);
-                }
-            }
-            panic!("找不到两个连续可用的 UDP 端口");
-        }
-
-        let (low, high) = free_udp_port_pair();
+        let _auto_port_guard = AUTO_PORT_BIND_LOCK.lock().await;
+        let (low, high) = free_auto_port_pair(PortProtocol::Udp);
         let registry = Arc::new(Registry::unlimited());
         let cfg = Arc::new(ServerConfig {
             bind_addr: "127.0.0.1".into(),
@@ -1991,8 +2013,13 @@ mod tests {
         assert_eq!(client.proxy_count(), 1, "重新注册不能重复记账");
     }
 
-    /// 找一对连续可用的端口 `(low, high)`，供自动分配测试占住低位、目标
-    /// 落高位。TCP / UDP 分开探测（Windows 上两者的排除区间不同）。
+    /// 找一对连续可用的端口 `(low, high)`，供自动分配测试占住低位、目标落高位。
+    /// TCP / UDP 分开探测（Windows 上两者的排除区间不同）。
+    ///
+    /// 范围故意选在 12000-15999：Windows / Linux / macOS 的 OS 临时端口池都在
+    /// 32768 以上，其它测试用 `bind(0)` 拿到的端口不会落进来；再配合
+    /// `AUTO_PORT_BIND_LOCK` 串行化本模块所有会真实 bind 的自动分配测试，
+    /// 避免并行测试抢同一对端口导致随机回退（Round 17 全套测试复现）。
     fn free_auto_port_pair(proto: PortProtocol) -> (u16, u16) {
         fn can_bind(proto: PortProtocol, port: u16) -> bool {
             match proto {
@@ -2000,12 +2027,12 @@ mod tests {
                 PortProtocol::Udp => std::net::UdpSocket::bind(("127.0.0.1", port)).is_ok(),
             }
         }
-        for base in (52000..59000u16).step_by(2) {
+        for base in (12000..16000u16).step_by(2) {
             if can_bind(proto, base) && can_bind(proto, base + 1) {
                 return (base, base + 1);
             }
         }
-        panic!("在 52000-59000 找不到两个连续可用的 {proto:?} 端口");
+        panic!("在 12000-16000 找不到两个连续可用的 {proto:?} 端口");
     }
 
     /// Round 16：`remotePort = 0` 的自动分配端口必须跨 `CloseProxy` 保持粘性。
@@ -2018,6 +2045,7 @@ mod tests {
     /// 就连不上了。TCP / UDP 都覆盖；端口提示被占 / 超出 allowPorts 时
     /// 仍应回退重新分配（见 `auto_port_allowed`）。
     async fn auto_port_sticky_across_close_proxy(proto: PortProtocol) {
+        let _auto_port_guard = AUTO_PORT_BIND_LOCK.lock().await;
         let kind = proto.as_str();
         let (low, high) = free_auto_port_pair(proto);
         let registry = Arc::new(Registry::unlimited());
@@ -2125,6 +2153,7 @@ mod tests {
     /// 不能让一次健康恢复注册因为“记住的端口不巧被占了”而失败。
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn auto_port_hint_falls_back_when_occupied() {
+        let _auto_port_guard = AUTO_PORT_BIND_LOCK.lock().await;
         let (low, high) = free_auto_port_pair(PortProtocol::Tcp);
         let registry = Arc::new(Registry::unlimited());
         let cfg = Arc::new(ServerConfig {
@@ -2158,6 +2187,212 @@ mod tests {
         assert!(
             registry.pick(PortProtocol::Tcp, low).is_some(),
             "low 仍归 other"
+        );
+    }
+
+    /// Round 17：自动分配端口粘性属于 `Registry`（`user + 线上代理名 + 协议`），
+    /// 不是 `ClientState` 会话内的临时记忆。普通（非 NLink 续传）重连 —— 旧会话
+    /// 已回收、新 `ClientState` / 新 `run_id` —— 仍应优先拿回上次端口，即便期间
+    /// 更小的 allowPorts 端口已经释放。
+    async fn auto_port_sticky_across_non_resume_reconnect(proto: PortProtocol) {
+        let _auto_port_guard = AUTO_PORT_BIND_LOCK.lock().await;
+        let kind = proto.as_str();
+        let (low, high) = free_auto_port_pair(proto);
+        let registry = Arc::new(Registry::unlimited());
+        let cfg = Arc::new(ServerConfig {
+            bind_addr: "127.0.0.1".into(),
+            allow_ports: nfrp_common::config::parse_port_ranges(&format!("{low}-{high}"))
+                .expect("解析 allowPorts"),
+            ..Default::default()
+        });
+
+        // 旧会话：filler 占住低位，target 自动分到高位。
+        let old = test_client_with_run(&registry, "alice", "run-alice-old", Limit::unlimited());
+        registry.insert(old.clone()).expect("登记旧会话");
+        let filler_name = format!("alice.{kind}-filler");
+        register_proxy(&cfg, &registry, &old, &proxy(kind, &filler_name, 0))
+            .await
+            .expect("filler 注册");
+        let m = proxy(kind, &format!("alice.{kind}-target"), 0);
+        let first = register_proxy(&cfg, &registry, &old, &m)
+            .await
+            .expect("目标自动分配注册");
+        assert_eq!(
+            remote_addr_port(&first.remote_addr),
+            Some(high),
+            "{kind}: target 应分到高位 {high}，实际 {}",
+            first.remote_addr
+        );
+
+        // 非续传断线：旧会话最终回收，监听器 / 端口全释放，低位也空出来。
+        registry.remove(&old.run_id()).expect("移除旧会话");
+        assert!(old.is_stopped());
+        assert!(
+            registry.pick(proto, low).is_none(),
+            "{kind}: 旧会话回收后低位 {low} 应已释放"
+        );
+        assert!(
+            registry.pick(proto, high).is_none(),
+            "{kind}: 旧会话回收后高位 {high} 应已释放"
+        );
+
+        // 普通新登录：新 run_id + 新 ClientState，不是 NLink 续传。
+        let new = test_client_with_run(&registry, "alice", "run-alice-new", Limit::unlimited());
+        registry.insert(new.clone()).expect("登记新会话");
+        assert!(!new.is_resumed_session());
+        let second = register_proxy(&cfg, &registry, &new, &m)
+            .await
+            .expect("非续传重连后注册应成功");
+        assert_eq!(
+            second.remote_addr, first.remote_addr,
+            "{kind}: 非续传重连必须复用旧自动端口 {high}，不能因低位 {low} 已释放而漂移"
+        );
+        assert_eq!(remote_addr_port(&second.remote_addr), Some(high));
+        assert_eq!(
+            registry.backend_count(proto, high),
+            1,
+            "{kind}: 复用后高位端口只能有一个后端，不能与旧会话残留双占"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn auto_port_sticky_across_non_resume_reconnect_tcp() {
+        auto_port_sticky_across_non_resume_reconnect(PortProtocol::Tcp).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn auto_port_sticky_across_non_resume_reconnect_udp() {
+        auto_port_sticky_across_non_resume_reconnect(PortProtocol::Udp).await;
+    }
+
+    /// Round 17：同 `run_id` 的新控制连接替换旧会话（非 NLink 续传）时，
+    /// 旧 `ClientState` 被 cleanup，但自动端口提示仍留在 `Registry` 并保活；
+    /// 新会话重新发 `remotePort = 0` 的同一 `NewProxy` 应拿回原端口。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn auto_port_sticky_across_same_run_id_replacement() {
+        let _auto_port_guard = AUTO_PORT_BIND_LOCK.lock().await;
+        let (low, high) = free_auto_port_pair(PortProtocol::Tcp);
+        let registry = Arc::new(Registry::unlimited());
+        let cfg = Arc::new(ServerConfig {
+            bind_addr: "127.0.0.1".into(),
+            allow_ports: nfrp_common::config::parse_port_ranges(&format!("{low}-{high}"))
+                .expect("解析 allowPorts"),
+            ..Default::default()
+        });
+        let old = test_client(&registry, "alice", Limit::unlimited());
+        registry.insert(old.clone()).expect("登记旧会话");
+        register_proxy(&cfg, &registry, &old, &proxy("tcp", "alice.filler", 0))
+            .await
+            .expect("filler 注册");
+        let m = proxy("tcp", "alice.target", 0);
+        let first = register_proxy(&cfg, &registry, &old, &m)
+            .await
+            .expect("目标自动分配注册");
+        assert_eq!(remote_addr_port(&first.remote_addr), Some(high));
+
+        // 关掉 filler 让低位空闲；随后同 run_id 的新连接替换旧会话。
+        assert!(close_proxy_by_name(&registry, &old, "alice.filler"));
+        let new = test_client(&registry, "alice", Limit::unlimited());
+        assert_eq!(new.run_id(), old.run_id(), "应模拟同 run_id 替换");
+        registry.insert(new.clone()).expect("同 run_id 替换");
+        assert!(
+            old.is_stopped() && old.is_replaced(),
+            "旧会话应被替换并停止"
+        );
+        assert!(
+            registry.pick(PortProtocol::Tcp, high).is_none(),
+            "旧会话的监听器 / 端口应随替换回收"
+        );
+        assert!(!new.is_resumed_session(), "同 run_id 替换不是 NLink 续传");
+
+        let second = register_proxy(&cfg, &registry, &new, &m)
+            .await
+            .expect("同 run_id 替换后注册应成功");
+        assert_eq!(
+            second.remote_addr, first.remote_addr,
+            "同 run_id 替换后仍应复用旧自动端口 {high}"
+        );
+        assert_eq!(remote_addr_port(&second.remote_addr), Some(high));
+        assert_eq!(
+            registry.backend_count(PortProtocol::Tcp, high),
+            1,
+            "替换后高位端口只能有新会话这一个后端"
+        );
+        assert_eq!(
+            registry
+                .pick(PortProtocol::Tcp, high)
+                .expect("应能选中新会话后端")
+                .client
+                .run_id(),
+            new.run_id()
+        );
+    }
+
+    /// Round 17：粘性提示只是提示。若提示端口在重连前被**另一个客户端的
+    /// 活跃代理**占住，重连的自动分配必须回退新端口，不能抢占、也不能双占；
+    /// 原占用者继续持有该端口。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn auto_port_hint_falls_back_when_occupied_by_another_client() {
+        let _auto_port_guard = AUTO_PORT_BIND_LOCK.lock().await;
+        let (low, high) = free_auto_port_pair(PortProtocol::Tcp);
+        let registry = Arc::new(Registry::unlimited());
+        let cfg = Arc::new(ServerConfig {
+            bind_addr: "127.0.0.1".into(),
+            allow_ports: nfrp_common::config::parse_port_ranges(&format!("{low}-{high}"))
+                .expect("解析 allowPorts"),
+            ..Default::default()
+        });
+        let old = test_client_with_run(&registry, "alice", "run-alice-old", Limit::unlimited());
+        registry.insert(old.clone()).expect("登记旧会话");
+        let m = proxy("tcp", "alice.target", 0);
+        let first = register_proxy(&cfg, &registry, &old, &m)
+            .await
+            .expect("目标应分到低位");
+        assert_eq!(remote_addr_port(&first.remote_addr), Some(low));
+        // 客户端 CloseProxy：提示 low 保留，端口释放。
+        assert!(close_proxy_by_name(&registry, &old, &m.proxy_name));
+        // 旧会话随后退出（非续传），提示仍应保留。
+        registry.remove(&old.run_id()).expect("移除旧会话");
+        assert!(old.is_stopped());
+
+        // 另一个客户端（同 user）的活跃代理显式占住提示端口 low。
+        let other = test_client_with_run(&registry, "alice", "run-alice-other", Limit::unlimited());
+        registry.insert(other.clone()).expect("登记另一客户端");
+        let occupied = register_proxy(&cfg, &registry, &other, &proxy("tcp", "alice.other", low))
+            .await
+            .expect("其他代理应能显式占用 low");
+        assert_eq!(remote_addr_port(&occupied.remote_addr), Some(low));
+
+        // 旧客户端普通重连，再次发 remotePort = 0 的同一个 NewProxy。
+        let new = test_client_with_run(&registry, "alice", "run-alice-new", Limit::unlimited());
+        registry.insert(new.clone()).expect("登记重连会话");
+        assert!(!new.is_resumed_session());
+        let second = register_proxy(&cfg, &registry, &new, &m)
+            .await
+            .expect("提示被占时应回退新的自动端口而不是抢占失败");
+        assert_eq!(
+            remote_addr_port(&second.remote_addr),
+            Some(high),
+            "提示 low 被占后应回退到唯一空闲的 high"
+        );
+        assert_eq!(
+            registry
+                .pick(PortProtocol::Tcp, low)
+                .expect("low 仍应由 other 持有")
+                .client
+                .run_id(),
+            other.run_id(),
+            "原占用者不能因目标重连而丢失端口"
+        );
+        assert_eq!(registry.backend_count(PortProtocol::Tcp, low), 1);
+        assert_eq!(registry.backend_count(PortProtocol::Tcp, high), 1);
+        assert_eq!(
+            registry
+                .pick(PortProtocol::Tcp, high)
+                .expect("high 应归重连后的 target")
+                .client
+                .run_id(),
+            new.run_id()
         );
     }
 }

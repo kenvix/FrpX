@@ -304,16 +304,6 @@ pub struct ClientState {
     /// 名额必须**活着**：代理一注销就 drop，名额才真正回到池子里。
     /// 同理端口也要记着，客户端主动 `CloseProxy` 时才知道该归还哪一个。
     proxies: Mutex<HashMap<String, ProxyEntry>>,
-    /// 自动分配端口记忆：`代理名 -> 上次服务端自动分配（`remotePort = 0`）的端口`。
-    ///
-    /// 与上游 frp `ports.Manager.reservedPorts` 的“端口粘性”同义：代理因健康
-    /// 检查失败发 `CloseProxy` 被注销（或面板移除）后，重新注册时客户端发的
-    /// 仍是 `remotePort = 0`，应优先拿回同一个公网端口，而不是重新挑当前最小
-    /// 的空闲端口 —— 期间若有低位端口被释放，访客按旧 `remote_addr` 就会连
-    /// 不上。`CloseProxy` / 移除**不**清这张表，随 `ClientState`（会话最终
-    /// 断开 / 续传复用同一个 ClientState）存活。它只是“提示”：真正占用仍走
-    /// `Registry::reserve_port`，被占用或超出当前 allowPorts 时自动回退重新分配。
-    auto_assigned_ports: Mutex<HashMap<String, u16>>,
     /// 本会话**协商成功**的 NFrp 私有能力（见 [`NfrpCaps`]）。
     ///
     /// 只有这里为真，服务端才可以往这个客户端发管理命令。
@@ -491,7 +481,6 @@ impl ClientState {
             req_tx: Mutex::new(req_tx),
             pool: Mutex::new(PoolState::default()),
             proxies: Mutex::new(HashMap::new()),
-            auto_assigned_ports: Mutex::new(HashMap::new()),
             caps,
             udp_binary,
             wire_version,
@@ -917,28 +906,6 @@ impl ClientState {
         let g = self.proxies.lock().unwrap_or_else(|e| e.into_inner());
         let e = g.get(name)?;
         (e.signature == signature).then(|| e.remote_addr.clone())
-    }
-
-    /// 记下某条代理上次由服务端自动分配（`remotePort = 0`）的公网端口。
-    ///
-    /// 只在自动分配成功时由 `register_proxy` 写入；显式 `remotePort` 不覆盖
-    /// 这份“自动端口粘性”记忆。
-    pub fn remember_auto_assigned_port(&self, name: &str, port: u16) {
-        self.auto_assigned_ports
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(name.to_string(), port);
-    }
-
-    /// 上次自动分配端口的提示；供 `remotePort = 0` 的重注册优先复用。
-    ///
-    /// 即使代理条目已被 `CloseProxy` / 面板移除也会返回（这正是该记忆的用途）。
-    pub fn last_auto_assigned_port(&self, name: &str) -> Option<u16> {
-        self.auto_assigned_ports
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(name)
-            .copied()
     }
 
     pub fn has_proxy(&self, name: &str) -> bool {
