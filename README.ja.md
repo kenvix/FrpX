@@ -464,17 +464,17 @@ wire magic とバージョン文字列、パッケージ内の `frps` / `frpc` �
 
 ## 品質保証
 
-<!-- test-ignored: windows=14 linux=10 -->
+<!-- test-ignored: windows=14 linux=11 -->
 ```bash
 cargo fmt --all -- --check                              # フォーマット
 cargo clippy --workspace --all-targets -- -D warnings   # 静的解析、警告 0
-cargo test --workspace                                  # 1431 通過 / 0 失敗 / 14 ignored（Windows）/ 10（Linux）
+cargo test --workspace                                  # 1431 通過 / 0 失敗 / 14 ignored（Windows）/ 11（Linux）
 ```
 
 ignored の件数はプラットフォームで異なります。Windows は 14 件（管理者権限と
-`wintun.dll` が必要な Wintun テスト 3 件 + `ignore` 指定のドキュメント例 10 件）、
-Linux は 10 件（ドキュメント例のみ）です。壊れたテストを飛ばしているのでは
-ありません。
+`wintun.dll` が必要な Wintun テスト 3 件、手動マイクロベンチ `bench_vhost_lookup`
+1 件、`ignore` 指定のドキュメント例 10 件）、Linux は 11 件（マイクロベンチと
+ドキュメント例）です。壊れたテストを飛ばしているのではありません。
 
 CI は push / PR のたびに同じ 3 つのゲートを実行し、さらに 3 つの OS での
 全テスト、2 つの musl ターゲットへのクロスビルド、エンドツーエンドの
@@ -487,17 +487,23 @@ CI マトリクス、依存関係セキュリティが実際にどこまでカ�
 
 ### ベンチマークと I/O モデル
 
-性能の数字は実測値です。round-11 の数値と条件は [QUALITY.md](QUALITY.md) にあります。
+性能の数字は実測値です。round-11 の数値と round-12 の再検証は [QUALITY.md](QUALITY.md) にあります。
 
 - **メモリは負荷で変わります**：3.5 MB はクライアント未接続のサーバーの値で、
   nfrp-client 接続・トンネル 100 本では 7.4〜11.5 MiB でした。アクティブな中継 1 本ごとに
   サーバー RSS は約 224〜244 KiB 増えます（relay buffer 2 × 128 KiB）。
-- **I/O は Tokio/mio そのもの**：Linux のソケットは mio の epoll、Windows のソケットは
-  mio の IOCP ベースの readiness（Tokio の I/O driver であり、独自 IOCP や
-  overlapped `WSARecv`/`WSASend` ではありません）。Linux の **`io_uring` は未実装**です。
-  Linux TUN は `AsyncFd` で 1 パケットごとに read/write、Windows Wintun は
-  専用のブロッキング `WaitForMultipleObjectsEx` スレッド + 有界 `mpsc` チャネルで、
-  IOCP ではありません。
+- **既定の I/O は Tokio/mio。Linux の `io_uring` は任意の raw TCP バックエンド（既定オフ）**：
+  Linux のソケットは mio の epoll、Windows のソケットは mio の IOCP ベースの readiness
+  （Tokio の I/O driver であり、独自 IOCP や overlapped `WSARecv`/`WSASend` では
+  ありません）。Linux には `io_uring` 中継バックエンドもありますが、**既定では無効**です。
+  `--features nfrp-common/io-uring` でビルドし、`NFRP_IO_URING=auto`（または `require`；
+  未設定 / `off` は epoll のまま）を設定すると、両端が裸の `TcpStream` のときだけ使われます。
+  TLS / yamux / 暗号化 / 圧縮 / 帯域制限は epoll のままです。`auto` のフォールバックは
+  ring のセットアップ失敗時のみで、固定バッファの READ/WRITE（splice なし）を使います。
+  WSL2 ループバックでのスループット向上は未確定です（[QUALITY.md](QUALITY.md) 参照）。
+  Linux TUN は引き続き `AsyncFd` で 1 パケットごとに read/write（io_uring なし）、
+  Windows Wintun は専用のブロッキング `WaitForMultipleObjectsEx` スレッド + 有界 `mpsc`
+  チャネルで、IOCP ではありません。
 - **再現**：`python3 scripts/bench_mem.py --nfrp-bin-dir target/release`（Linux VmRSS、
   `--official-frps ...` で公式比較）、`python3 scripts/bench_relay.py --nfrp-bin-dir target/release`
   （ループバック TCP goodput、`--official-bin-dir ...` / `--encrypt` / `--no-tcp-mux` / `--rss`）。

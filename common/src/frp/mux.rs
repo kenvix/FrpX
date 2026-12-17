@@ -27,9 +27,12 @@ type OpenReq = oneshot::Sender<std::result::Result<yamux::Stream, yamux::Connect
 
 fn mux_config() -> Config {
     // 默认 `split_send_size` 只有 16 KiB：单流打满时每 16 KiB 就要走一遍
-    // "分配缓冲 + 加锁 + 写 frame 头 + 唤醒驱动任务"的流程，
-    // 本机回环实测单流只有 ~530 Mbps（官方 frp 用 Go yamux 能到 ~2 Gbps）。
-    // 提高到 128 KiB 后单流吞吐明显改善；多流场景本来就够快。
+    // "分配缓冲 + 加锁 + 写 frame 头 + 唤醒驱动任务"的流程。这里提高到 128 KiB。
+    // 旧注释的「单流 ~530 Mbps、官方 Go yamux ~2 Gbps、128 KiB 后明显改善」没有
+    // 保留原始记录，属未复现的轶事；已保留的 round-11 4-CPU WSL2 回环（256 MiB、
+    // 默认 tcpMux）为 nfrp 87.8 / 官方 85.3 MiB/s，round-12 Windows 复测（加密、
+    // tcpMux 开）为 z 56.4 / 官方 69.1 MiB/s（10 / 6 样本合并中位数）。
+    // 16 KiB → 128 KiB 的独立 A/B sweep 还没做；多流场景本来就够快。
     let mut cfg = Config::default();
     cfg.set_split_send_size(128 * 1024);
     cfg

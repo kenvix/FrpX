@@ -447,10 +447,14 @@ pub fn reload_log_level(handle: &LogFilterHandle, level: &str) -> bool {
 
 /// 中继转发的缓冲区大小。
 ///
-/// tokio 的 `copy_bidirectional` 默认只给 **8 KiB**，在高速链路（回环 / 内网 10G）
-/// 下单流吞吐会被它压住：本机回环实测官方 frp（Go，`io.Copy` 用 32 KiB + 内核零拷贝）
-/// 单流 1.6 Gbps，而 8 KiB 缓冲只能跑到 475 Mbps。
-/// 换成 128 KiB 后差距基本抹平。
+/// tokio 的 `copy_bidirectional` 默认只给 **8 KiB**；这里选 128 KiB 以减少每条流
+/// 上的 read/write 次数。早先注释说 8 KiB 只能跑 475 Mbps、官方 Go `io.Copy`
+/// 用 32 KiB + 内核零拷贝能到 1.6 Gbps：这些数字**没有保留原始记录，是未复现的
+/// 轶事**；pinned golib v0.8.2 实际用池化 16 KiB 缓冲 + `io.CopyBuffer`（wrapper
+/// 的 ReaderFrom 快路径另说）。可核对的口径：round-11 一次 4 CPU WSL2 回环
+/// （256 MiB、默认 tcpMux）nfrp 中位数 87.8、官方 0.72.1 85.3 MiB/s；round-12
+/// Windows 加密单流合并中位数 z 56.4 / 54.6、官方 69.1 / 68.5 MiB/s（tcpMux 开 /
+/// 关），都远低于 1.6 Gbps。128 KiB 相对更小缓冲的收益尚未做 A/B sweep。
 ///
 /// 内存代价：每条**活跃**转发连接多占 2 × 128 KiB；连接结束即释放，
 /// 空闲进程不持有，所以常驻内存仍然很低。

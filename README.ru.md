@@ -478,16 +478,17 @@ NFrp работает на любой стороне официального fr
 
 ## Гарантии качества
 
-<!-- test-ignored: windows=14 linux=10 -->
+<!-- test-ignored: windows=14 linux=11 -->
 ```bash
 cargo fmt --all -- --check                              # форматирование
 cargo clippy --workspace --all-targets -- -D warnings   # статический анализ, 0 предупреждений
-cargo test --workspace                                  # 1431 пройдено / 0 провалено / 14 ignored (Windows) / 10 (Linux)
+cargo test --workspace                                  # 1431 пройдено / 0 провалено / 14 ignored (Windows) / 11 (Linux)
 ```
 
 Число ignored зависит от платформы: в Windows 14 (3 теста Wintun, которым нужны
-права администратора и `wintun.dll`, плюс 10 примеров документации с `ignore`),
-в Linux 10 (только примеры документации). Это не сломанные пропущенные тесты.
+права администратора и `wintun.dll`, 1 ручной микробенчмарк `bench_vhost_lookup`,
+плюс 10 примеров документации с `ignore`); в Linux 11 (микробенчмарк и примеры
+документации). Это не сломанные пропущенные тесты.
 
 CI запускает те же три проверки на каждый push / PR, плюс полный набор тестов
 на трёх операционных системах, кросс-сборку для двух целей musl и
@@ -500,16 +501,23 @@ CI, что именно покрывает проверка зависимост
 ### Бенчмарки и модель I/O
 
 Цифры производительности измерены, а не предположены; результаты round-11 и
-оговорки — в [QUALITY.md](QUALITY.md).
+повторная проверка round-12 — в [QUALITY.md](QUALITY.md).
 
 - **Память зависит от нагрузки**: 3,5 МБ — это сервер без клиента; с nfrp-client и
   100 туннелями — 7,4–11,5 МиБ. Каждый активный релей добавляет примерно 224–244 КиБ
   RSS сервера (буферы relay 2 × 128 КиБ).
-- **I/O — штатные Tokio/mio**: сокеты Linux используют epoll через mio; сокеты Windows —
+- **По умолчанию I/O — штатные Tokio/mio; Linux `io_uring` — опциональный raw-TCP бэкенд
+  (по умолчанию выключен)**: сокеты Linux используют epoll через mio; сокеты Windows —
   готовность IOCP через mio (I/O driver Tokio, а не собственный IOCP и не overlapped
-  `WSARecv`/`WSASend`). **`io_uring` в Linux пока не реализован**; TUN в Linux —
-  `AsyncFd` с одним read/write на пакет, а Wintun в Windows — выделенный блокирующий
-  поток `WaitForMultipleObjectsEx` и ограниченный канал `mpsc`, не IOCP.
+  `WSARecv`/`WSASend`). В Linux есть опциональный relay-бэкенд `io_uring`: соберите с
+  `--features nfrp-common/io-uring` и задайте `NFRP_IO_URING=auto` (или `require`;
+  без переменной / `off` остаётся epoll); он работает только когда оба конца — голые
+  `TcpStream`. TLS / yamux / шифрование / сжатие / ограничение полосы остаются на epoll.
+  `auto` откатывается на epoll только при ошибке установки ring; это fixed-buffer
+  READ/WRITE (без splice), а выигрыш на loopback WSL2 не доказан (см. [QUALITY.md](QUALITY.md)).
+  TUN в Linux по-прежнему `AsyncFd` с одним read/write на пакет (без io_uring);
+  Wintun в Windows — выделенный блокирующий поток `WaitForMultipleObjectsEx` и
+  ограниченный канал `mpsc`, не IOCP.
 - **Воспроизведение**: `python3 scripts/bench_mem.py --nfrp-bin-dir target/release`
   (VmRSS в Linux, опционально `--official-frps ...`) и
   `python3 scripts/bench_relay.py --nfrp-bin-dir target/release` (loopback TCP goodput;

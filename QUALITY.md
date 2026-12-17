@@ -2,7 +2,7 @@
 
 > 这份文件收纳 README 里放不下的质量细节。README 只留一句话概述 + 指向这里。
 >
-> 对应版本：**v0.7.11** · 最后核对：2026-12-02
+> 对应版本：**v0.7.11** · 最后核对：2026-12-18
 
 ---
 
@@ -26,26 +26,27 @@ cargo test --workspace                     # 1431 个测试通过
 
 | 目标 | 通过 | 忽略 |
 |---|---|---|
-| `nfrp-client` 单元测试 | 141 |  |
+| `nfrp-client` 单元测试 | 228 |  |
 | `nfrp-client` 开机自启端到端（真进程） | 2 |  |
-| `nfrp-common` 单元测试（lib） | 504 | 3（Wintun 真机） |
+| `nfrp-common` 单元测试（lib） | 680 | 3（Wintun 真机） |
 | `nfrp-common` 集成测试（OIDC） | 9 |  |
 | `nfrp-common` 线协议 golden（字节字面量） | 5 |  |
 | `nfrp-common` 属性测试（proptest） | 6 |  |
-| `nfrp-server` 单元测试（lib） | 297 |  |
-| `nfrp-server` 单元测试（bin） | 17 |  |
-| `nfrp-server` 端到端集成测试 | 26 |  |
-| `nfrp-server` NLink 端到端 | 16 |  |
+| `nfrp-server` 单元测试（lib） | 432 | 1（手动微基准） |
+| `nfrp-server` 单元测试（bin） | 19 |  |
+| `nfrp-server` 端到端集成测试 | 31 |  |
+| `nfrp-server` NLink 端到端 | 17 |  |
 | 文档测试（common） | 2 | 5 |
 | 文档测试（server） | 0 | 5 |
-| **合计** | **1431** | **13**（Windows）/ **10**（Linux） |
+| **合计** | **1431** | **14**（Windows）/ **11**（Linux） |
 
-<!-- test-ignored: windows=14 linux=10 -->
+<!-- test-ignored: windows=14 linux=11 -->
 
-**关于 ignored 数**：3 条是**需要管理员权限与 `wintun.dll`** 的 Windows Wintun
-设备面测试，它们所在的模块是 `#![cfg(target_os = "windows")]`，Linux 根本不编译，
-所以 Linux 只有另外 10 条文档示例里明确标注 `ignore` 的代码块（不是失败/被跳过
-的问题测试）。Wintun 真机测试在有权限的环境里可以用 `cargo test -- --ignored`
+**关于 ignored 数**：Windows 的 14 条 = 3 条**需要管理员权限与 `wintun.dll`** 的
+Wintun 设备测试（所在模块是 `#![cfg(target_os = "windows")]`，Linux 根本不编译）
++ 1 条 `server` 的手动微基准（`bench_vhost_lookup`，`--release --ignored --nocapture`）
++ 10 条文档示例里明确标注 `ignore` 的代码块；Linux 只有后两类共 11 条（不是失败/
+被跳过的问题测试）。Wintun 真机测试在有权限的环境里可以用 `cargo test -- --ignored`
 单独跑。
 
 **数字对不上时以 `cargo test` 输出为准** —— 这张表是人手抄的，会漂移。
@@ -256,6 +257,9 @@ HEAD `493e35d` 的 release 构建实测（官方 0.72.1，VmRSS 中位数）：
 * 旧文案「同负载下 3.5 MB vs 28.8–31.8 MB」把空载 nfrp 与更重负载的官方数字
   放在一起；同机官方 0.72.1 在 N=1000 时是 32.5 MiB。各负载点实测差距是
   **2.1–5.1 倍，不是数量级**。
+* round-12 在更新构建（`ac1a0ca`，WSL2）上复跑同一脚本：空载 3,504 KiB、
+  N=100 32-CPU 11,176 KiB、4-CPU 7,132 KiB、0 隧道 4,752 / 4,300 KiB；同机
+  官方在噪声内。量级与上表一致，比值 2.3–5.2 倍；N=1000 与活跃转发未重跑。
 
 ### 吞吐：回环基线
 
@@ -263,41 +267,75 @@ HEAD `493e35d` 的 release 构建实测（官方 0.72.1，VmRSS 中位数）：
 后端，计时只含传输阶段；`--direction up` 或 `down`）。round-11 的 4 CPU WSL2
 审计（默认 tcpMux、TCP 代理、256 MiB、3 次）为：nfrp 77.7 / 98.8 / 87.8 →
 中位数 **87.8 MiB/s**；官方 frps+frpc 0.72.1 92.0 / 85.3 / 66.8 → **85.3 MiB/s**。
-这是同机基线，不是通用吞吐保证；源码注释里的 1.6 Gbps 等绝对数字没有保留原始
-测量记录。
+round-12 没有重跑这一组（存储日志仍支持该结果）。这是同机基线，不是通用吞吐
+保证；旧源码注释里的 1.6 Gbps / 530 Mbps 等绝对数字属于没有保留原始记录的轶事
+（见下）。
 
 同一脚本在 **Windows 11 本机**（AMD Ryzen 9 7945HX，32 逻辑 CPU，Python 3.12.2，
-release 构建自当前 HEAD `77a59a3`，128 MiB / 单流 / 3 次中位数，MiB/s）上的
-加密数据面 profile 对比：
+release 构建自 `77a59a3`，128 MiB / 单流 / MiB/s）上的加密数据面 profile 对比。
+round-11 单批中位数是 tcpMux 开 59.2 / 54.8 / 69.8 / 69.2、关 46.0 / 54.2 /
+63.5 / 62.7（z / 包级 3 / 全局 3 / 官方）。round-12 用同一批二进制复跑，并做了
+4 轮交错（每轮轮换 profile 顺序；每格 10 个样本，官方 6 个），合并中位数：
 
 | 模式 | z+LTO | 包级 opt-level 3 | 全局 opt-level 3 | 官方 0.72.1\* |
 |---|---:|---:|---:|---:|
-| 加密，tcpMux 开 | 59.2 | 54.8 | 69.8 | 69.2 |
-| 加密，tcpMux 关 | 46.0 | 54.2 | 63.5 | 62.7 |
+| 加密，tcpMux 开 | 56.37 | 54.88 | 61.34 | 69.09 |
+| 加密，tcpMux 关 | 54.64 | 53.47 | 63.72 | 68.51 |
 
-\* 官方列是 `--official-bin-dir` 同轮对照的中位数（该轮 nfrp 包级 3 为
-57.2 / 55.6）。三次样本的波动很大：明文 tcpMux 开约 71–83 MiB/s（包级 3 的独立
-批遇到一次 44.6 的明显噪声，同轮官方对照为 70.9），明文无 tcpMux 约
-81–145 MiB/s（官方 98.8）；因此**不要从这张表读出小于约 20% 的 profile 差异**。
-相对 `493e35d`，round-11 数据面优化把 z 的加密 tcpMux 开/关从 47.0 / 36.9 提到
-59.2 / 46.0 MiB/s；同机官方加密仍有优势，但不再是 2 倍。
+\* 官方列是两批共 n=6 的合并中位数（round-11 的 69.15 / 62.72 与 round-12 的
+56.10 / 72.94）；同轮 `--official-bin-dir` 的 nfrp 臂是包级 3，合并中位数
+57.23 / 55.89。官方臂波动很大：仅跨一批 69.2→56.1（tcpMux 开）、
+62.7→72.9（关）；明文更甚（官方明文 tcpMux 开：round-11 60.9–115.9，
+round-12 54.0–128.2）。**不要把单个官方点或单批中位数当精确基线。**
+
+按 10 样本合并中位数：**包级 3 相对 z 是 −2.6%（tcpMux 开）/ −2.2%（关）**，
+在 v1 加密端到端上属噪声内（round-12 单批复跑：关 52.7 vs 55.6、开 58.5 vs
+56.6；4 轮交错：开 +3.2% / 关 −3.6%）。**全局 3 相对 z 是 +8.8% / +16.6%**
+（单批复跑：开 +8.9% / 关 +27.3%），方向稳定为正，但不是 round-11 单批的 18–38%。
+相对 `493e35d` 的全新重建基线（49.7 / 38.0 MiB/s），当前 z 合并中位数
+56.4 / 54.6 是 **+13.4% / +43.9%**；单个 59.2 / 46.0 批次噪声大，不能当固定值。
+同机官方加密仍快于 nfrp（合并 nfrp 包级 3 57.23 / 55.89 vs 官方 69.09 / 68.51，
+约 +21–23%），但不再是 2 倍。
+
+round-11 明文批次里常被引用的 44.6 与 70.9 也要按原始数据读：
+`pkg3-plain-mux` 那批三个样本是 [44.63, 40.46, 73.83]（中位数 44.63，三取二
+低于 45），不是「偶尔一次」；70.9 是另一个 `official-plain-mux` 批里 **nfrp
+臂**的值（nfrp 70.89，官方 94.19），44.6 那批没有同轮官方值。round-12 复测
+`pkg3-plain-mux` 中位数 82.35（80.5–97.5），44.6 不具代表性。明文单批波动
+极大（`z` 明文 tcpMux 开 28.5–75.5；官方明文 tcpMux 开 54.0–128.2，跨度
+137%）：**单批中位数不能支持 <20% 的 profile 差异判断，要看合并/交错样本与
+min–max**；官方对照也需更多重复与交错。
 
 ### release profile：为什么默认还是 z，但 nfrp-common 用 3
 
 同一 probe 源码、同一主机、仅改 `opt-level`（LTO 开），内存内微基准。round-11
-数据面优化后再测（三个 probe 并行编译，单次数值有噪声；z 的 CFB 已因批量处理
-从优化前的 325.8 升到 497.1）：
+首测后，round-12 用同一批 probe 二进制顺序复测两轮（MiB/s，复测范围）：
 
 | 路径（MiB/s） | z+LTO | 包级 3 | 全局 3 |
 |---|---:|---:|---:|
-| v1 CFB 加密 / 解密 | 497.1 / 497.1 | 424.8 / 414.0 | 668.8 / 675.7 |
-| `ProxyStream` 仅加密 写 / 读 | 469.3 / 470.2 | 520.5 / 506.5 | 622.1 / 652.1 |
-| `AeadWriter::seal` | 236.1 | 591.7 | 744.2 |
-| raw AES-256-GCM | 273.5 | 401.2 | 2004.8 |
+| v1 CFB 加密 | 480.5–506.6 | 529.3–531.5 | 670.8–676.3 |
+| v1 CFB 解密 | 492.2–508.5 | 507.1–507.7 | 676.0–679.4 |
+| `ProxyStream` 仅加密 写 / 读 | 471.4–482.4 / 491.8–493.2 | 496.6–514.6 / 474.6–485.9 | 648.9–660.6 / 659.5–663.4 |
+| `AeadWriter::seal` | 228.2–249.2 | 596.1–621.2 | 767.5–838.0 |
+| raw AES-256-GCM | 268.4–283.5 | 393.2–409.2 | 2019.6–2023.9 |
 
-包级 3 的 CFB 单次低于 z（并行编译噪声；z 的批量 CFB 已经很快），但
-`ProxyStream` 约 +10%、`AeadWriter::seal` 2.5×，端到端加密无 tcpMux 46.0→54.2；
-全局 3 再把 CFB / `ProxyStream` 提高约 1.3–1.5×、raw GCM 提高 7.3×。
+round-11 首测的单次值（z / 包级 / 全局）：v1 CFB 加密 497.1 / 424.8 / 668.8、
+解密 497.1 / 414.0 / 675.7；`ProxyStream` 写 469.3 / 520.5 / 622.1、读
+470.2 / 506.5 / 652.1；`AeadWriter::seal` 236.1 / 591.7 / 744.2；raw
+AES-256-GCM 273.5 / 401.2 / 2004.8。
+
+* **AES-GCM / AEAD 的包级收益可复现**：`AeadWriter::seal` 236→596–621 MiB/s
+  （约 2.5–2.6×），raw AES-256-GCM 273→393–409（+47%）；全局 3 的 raw GCM 约
+  2020、seal 768–838。包级 3 的 v1 CFB 复测比 z 快约 6%（529–532 vs 480–507），
+  round-11 的「424.8 / 414.0 低于 z」是单次噪声。
+* **`ProxyStream` 的包级 +10% 没有稳定复现**：复测写 +3–7%、读反而略低于 z
+  （474.6–485.9 vs 491.8–493.2）。它不再是包级 3 的主要依据。
+* **端到端只测了 v1/CFB**：`scripts/bench_relay.py` 没有 `--protocol v2`；
+  AES-GCM 路径的端到端尚未测。包级 3 的 v1 E2E 10 样本合并中位数相对 z 为
+  −2.6% / −2.2%（噪声内）；它的定位是「体积代价小 + AEAD 微基准收益明确 +
+  v1 E2E 持平」，不是 E2E 更快。
+* 全局 3 的 v1 CFB 复测约为 z 的 1.3–1.4×，`ProxyStream` 约 1.3–1.4×，raw GCM
+  约 7.3–7.5×；端到端加密相对 z 为 +8.8% / +16.6%（10 样本合并）。
 
 release 二进制大小（Windows x86_64、rustc 1.92.0、当前 HEAD `77a59a3`、相同 LTO /
 `codegen-units=1` / `panic=abort` / `strip`）：
@@ -308,31 +346,47 @@ release 二进制大小（Windows x86_64、rustc 1.92.0、当前 HEAD `77a59a3`�
 | 包级 3（`nfrp-common` + 加密依赖） | 6,316,544 B（+9.5%） | 5,127,168 B（+11.6%） |
 | 全局 3 | 9,232,384 B（+60.0%） | 6,797,312 B（+47.9%） |
 
-结论：全局 3 的体积代价 48–60%，加密端到端相对 z 再提高约 18–38%，相对包级 3
-约 18–28%；回环明文没有稳定收益。按「体积优先」的产品目标，保留
-`opt-level="z"` 作为整体默认，只给 `nfrp-common` 与 `aes` / `aes-gcm` /
-`ghash` / `polyval` / `ctr` / `aead` / `universal-hash` / `snap` 设
-`opt-level=3`（体积 +9.5% / +11.6%）。如果更看重加密吞吐，可以把默认改成
-`"3"` 并删掉包级表——按本机数据换来的加密吞吐约再 +20–30%，代价是 +48–60%
-体积。再改 profile 或热点代码后请按上述方法重测。
+结论：全局 3 的体积代价 +48–60%，v1 加密端到端相对 z 约 **+9–17%**（10 样本
+合并；单批复测 +8.9% / +27.3%），相对包级 3 约 +12–19%；回环明文没有稳定收益。
+按「体积优先」的产品目标，保留 `opt-level="z"` 作为整体默认，只给
+`nfrp-common` 与 `aes` / `aes-gcm` / `ghash` / `polyval` / `ctr` / `aead` /
+`universal-hash` / `snap` 设 `opt-level=3`（体积 +9.5% / +11.6%；依据是
+AES-GCM 微基准，不是 v1 E2E）。如果更看重加密吞吐，可以把默认改成 `"3"` 并
+删掉包级表——按本机数据换来 v1 加密回环约 +9–17%（相对 z）与 raw GCM 约
+7.3–7.5×，代价是 +48–60% 体积。再改 profile 或热点代码后请按上述方法重测。
 
-### I/O 模型：stock Tokio/mio，不是自研 IOCP 或 io_uring
+### I/O 模型：默认 Tokio/mio；io_uring 是可选 Linux 裸 TCP 后端
 
-* **Linux socket**：Tokio 的 I/O driver → mio epoll（`epoll_create1` /
-  `epoll_wait` / `epoll_ctl`）。没有 `io-uring` / `tokio-uring` 依赖，也没有
-  `tokio_unstable`；Tokio 自带的 `io-uring` feature 当前未启用，而且只覆盖文件
-  系统 I/O，不开箱即用地提供网络 io_uring。
+* **Linux socket（默认）**：Tokio 的 I/O driver → mio epoll（`epoll_create1` /
+  `epoll_wait` / `epoll_ctl`）。未启用 `tokio_unstable`，也不使用 Tokio 自带的
+  `io-uring` feature（它只覆盖文件系统 I/O）。
 * **Windows socket**：Tokio → mio 的 `CompletionPort` +
   `GetQueuedCompletionStatusEx`，socket 就绪由 AFD poll 的完成包通知。可以叫
   「IOCP-backed readiness」，但**不是项目自有 IOCP**，也没有 overlapped
   `WSARecv` / `WSASend`。
+* **Linux io_uring（可选，默认关，round-12 `71f4061` 起）**：
+  `common/src/io_uring_relay.rs` 用 `io-uring 0.7.17` 的低层 ring + 预注册固定
+  缓冲 + `IORING_OP_READ_FIXED` / `WRITE_FIXED` + eventfd 通知（Tokio `AsyncFd`
+  等待），只服务**两端都是裸 `TcpStream`** 的中继（允许隔着已消费前缀的
+  `PrefixedStream` / `BoxStream`）。开关分两层：编译期
+  `--features nfrp-common/io-uring`（Linux 专属可选依赖，默认关），运行期
+  `NFRP_IO_URING=off|auto|require`（不设置即 Off；`1`/`on`/`true` 等价于
+  `auto`；`require` 在安装失败时报错）。TLS / yamux / 加密 / 压缩 / 限流等
+  包装层仍走 epoll。`auto` 只在**安装阶段**失败时回退 epoll（此时还没读走
+  字节），运行期错误直接返回。没有 `IORING_OP_SPLICE`：仍经过用户态固定缓冲，
+  不是零拷贝。WSL2（内核 6.18）上做过真实 server+client e2e、strace 与
+  SHA-256 校验，WSL1（4.4）验证 `ENOSYS` → `auto` 回退；WSL2 回环 8 次中位数
+  epoll 131.6 vs uring-fixed 122.0 vs uring-rw 129.1 MiB/s，**吞吐提升未定论**
+  （噪声大、非裸机），但系统调用数明显更少。
 * **Windows Wintun**：不是 IOCP —— 专用阻塞线程 `WaitForMultipleObjectsEx` +
   有界 `mpsc::channel(256)`；发送满环时回退到 sleep（源码写 1 ms，round-11 实测
   约 15 ms）。Wintun 只暴露 waitable event，没有 completion handle。
 * **Linux TUN**：`AsyncFd` + 每包一次非阻塞 `read` / `write`，没有 io_uring、
   没有批量收包。
-* **relay**：`copy_bidirectional_with_sizes(..., 128 KiB, 128 KiB)`；每条活跃
-  relay 有 2 × 128 KiB 堆缓冲（Tokio `Box<[u8]>`），没有 pooling。
+* **relay**：默认 `copy_bidirectional_with_sizes(..., 128 KiB, 128 KiB)`；每条
+  活跃 relay 有 2 × 128 KiB 堆缓冲（Tokio `Box<[u8]>`），没有 pooling。只有
+  开了 io_uring feature + `NFRP_IO_URING` 且两端为裸 TCP 时才走上面的固定缓冲
+  后端。
 
 ### 复现
 
@@ -343,6 +397,7 @@ python3 scripts/bench_mem.py --nfrp-bin-dir target/release \
   --official-frps /path/to/frp_0.72.1_linux_amd64/frps --tunnels 0,100 --repeat 3
 
 # 回环 TCP goodput（Windows / Linux）；--rss 仅 Linux，采样传输期间的 VmRSS。
+# 注意：只测 v1/CFB，没有 --protocol v2。
 python3 scripts/bench_relay.py --nfrp-bin-dir target/release
 python3 scripts/bench_relay.py --nfrp-bin-dir target/release \
   --official-bin-dir /path/to/frp_0.72.1_linux_amd64
@@ -350,11 +405,18 @@ python3 scripts/bench_relay.py --nfrp-bin-dir target/release \
   --encrypt --no-tcp-mux --mib 128 --repeat 3 --json bench.json
 python3 scripts/bench_relay.py --nfrp-bin-dir target/release \
   --streams 10 --mib 8 --rss
+
+# 可选 Linux io_uring 裸 TCP 后端（默认关；需要 Linux + 支持 io_uring 的内核）。
+cargo build --release -p nfrp-server -p nfrp-client --features nfrp-common/io-uring
+NFRP_IO_URING=auto ./target/release/nfrp-server -c frps.toml
+cargo run --release -p nfrp-common --example io_uring_relay_bench --features io-uring -- \
+  --mib=256 --runs=5 --slots=2 --buf=131072
 ```
 
-两个脚本都要求 release 二进制，都不是 CI 门禁。`bench_mem.py` 的官方对照臂是
-官方 frps + nfrp-client；`bench_relay.py --official-bin-dir` 是官方 frps + frpc
-配对，别混用两组数字。
+两个 bench 脚本都要求 release 二进制，都不是 CI 门禁。`bench_mem.py` 的官方
+对照臂是官方 frps + nfrp-client；`bench_relay.py --official-bin-dir` 是官方
+frps + frpc 配对，别混用两组数字。`io_uring_relay_bench` 只是示例程序，也
+不是 CI 门禁。
 
 ---
 

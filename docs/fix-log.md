@@ -119,7 +119,9 @@
 | `server/src/serve/startup.rs` | 525 | 未标注 | **优先用独立的 `quicBindPort`**（对齐官方 frps 语义）。 | **优先用独立的 `quicBindPort`**（对齐官方 frps 语义）。 | 未标注 | ★ v0.6.5：**优先用独立的 `quicBindPort`**（对齐官方 frps 语义）。 |
 | `server/src/serve/startup.rs` | 611 | 未标注 | 会话上限可配（默认 1024，约 15 MB 峰值）。 | 会话上限可配（默认 1024，约 15 MB 峰值）。 | 未标注 | ★ v0.6.2：会话上限可配（默认 1024，约 15 MB 峰值）。 |
 | `server/src/udp_proxy.rs` | 112 | 未标注 | 单报文缓冲上限（官方 frps 的 `udpPacketSize`）。 | 单报文缓冲上限（官方 frps 的 `udpPacketSize`）。 | 未标注 | ★ v0.6.6：单报文缓冲上限（官方 frps 的 `udpPacketSize`）。<br>由配置传入而不是写死常量 —— 见 `ServerConfig::udp_packet_size` 的说明。 |
-| `Cargo.toml` | 121–167 | 2026-12-18 | round 11 实测 release profile 的吞吐/体积取舍：全局 `opt-level=3` 使两个 release 二进制分别增大 60.0% / 47.9%，加密回环相对 z 再提高约 18–38%，但体积代价大。 | 整体默认保留 `opt-level="z"` + fat LTO；只给热点 `nfrp-common` 与 `aes`、`aes-gcm`、`ghash`、`polyval`、`ctr`、`aead`、`universal-hash`、`snap` 设 `opt-level=3`（server +9.5%、client +11.6%）。round-11 数据面优化后 z 的 v1 CFB 已达 497.1 MiB/s；`ProxyStream` 加密读 470.2→506.5（包级）/652.1（全局）MiB/s、`AeadWriter::seal` 236.1→591.7/744.2 MiB/s、raw AES-256-GCM 273.5→401.2/2004.8 MiB/s。口径与原始数字见 `QUALITY.md`「性能基准与 I/O 模型」。 | 未标注 | round 11 性能配置（`Cargo.toml` profile 注释）。 |
+| `Cargo.toml` | 127–173 | 2026-12-18 | round-11 的 release profile 注释把单批 / 单次数字说过头：全局 3 的「18–38%」、包级 3 的「46.0→54.2」E2E 收益、`ProxyStream` +10% 与「CFB 低于 z」。round-12 复测（同一批二进制；3 批复测 + 4 轮交错，每格 10 样本合并中位数）显示包级 3 的 v1 E2E 为 −2.6% / −2.2%（噪声内），全局 3 为 +8.8% / +16.6%，`pkg3` 的 v1 CFB 实际 529–532 高于 z 480–507。 | 保留 `opt-level="z"` + fat LTO 为默认；只给热点 `nfrp-common` 与 `aes`、`aes-gcm`、`ghash`、`polyval`、`ctr`、`aead`、`universal-hash`、`snap` 设 `opt-level=3`（server +9.5%、client +11.6%）。包级 3 的依据改为 AEAD 微基准：`AeadWriter::seal` 236→596–621 MiB/s（约 2.5×）、raw AES-256-GCM 273→393–409（+47%）；v1 E2E 与 z 持平（−2.6% / −2.2%），`bench_relay.py` 只测 v1。口径与原始数字见 `QUALITY.md`「性能基准与 I/O 模型」。 | 未标注 | round 11/12 性能配置（`Cargo.toml` profile 注释）。 |
+| `common/src/util.rs` | 448–457 | 2026-12-18 | 旧注释把「官方 Go `io.Copy` 用 32 KiB + 内核零拷贝、单流 1.6 Gbps vs 8 KiB 475 Mbps」当成实测事实，但没有保留原始记录；pinned golib v0.8.2 实际用池化 16 KiB + `io.CopyBuffer`。 | `RELAY_BUF` 仍为 128 KiB；注释明确旧数字是未复现轶事，并给出可核对口径：round-11 4-CPU WSL2 回环 nfrp 87.8 / 官方 85.3 MiB/s；round-12 Windows 加密 tcpMux 开/关合并中位数 z 56.4 / 54.6、官方 69.1 / 68.5 MiB/s；128 KiB 相对更小缓冲的 A/B sweep 尚未做。 | 未标注 | round-12 性能注释校正（`common/src/util.rs` `RELAY_BUF` 注释）。 |
+| `common/src/frp/mux.rs` | 28–35 | 2026-12-18 | 旧注释的「默认 16 KiB 单流 ~530 Mbps、官方 Go yamux ~2 Gbps、提高到 128 KiB 后明显改善」没有原始记录，属未复现轶事。 | `split_send_size` 仍为 128 KiB；注释标注旧数字未复现，并引用 round-11/12 已保留的回环数字（同上）；16 KiB→128 KiB 的独立 A/B sweep 尚未做。 | 未标注 | round-12 性能注释校正（`common/src/frp/mux.rs` `mux_config` 注释）。 |
 
 ## v0.5.x
 
@@ -659,4 +661,4 @@
 
 ---
 
-共 622 条，5 个版本节。
+共 625 条，5 个版本节。

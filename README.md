@@ -472,16 +472,17 @@ Other things to note:
 
 ## Quality assurance
 
-<!-- test-ignored: windows=14 linux=10 -->
+<!-- test-ignored: windows=14 linux=11 -->
 ```bash
 cargo fmt --all -- --check                              # formatting
 cargo clippy --workspace --all-targets -- -D warnings   # static analysis, 0 warnings
-cargo test --workspace                                  # 1431 passed / 0 failed / 14 ignored (Windows) / 10 (Linux)
+cargo test --workspace                                  # 1431 passed / 0 failed / 14 ignored (Windows) / 11 (Linux)
 ```
 
-The ignored count differs by platform: Windows has 13 (3 Wintun device tests
-that need administrator rights and `wintun.dll`, plus 10 doc examples marked
-`ignore`), Linux has 10 (the doc examples only). None of them are broken tests.
+The ignored count differs by platform: Windows has 14 (3 Wintun device tests
+that need administrator rights and `wintun.dll`, one manual `bench_vhost_lookup`
+microbenchmark, plus 10 doc examples marked `ignore`); Linux has 11 (the
+microbenchmark plus the 10 doc examples). None of them are broken tests.
 
 CI runs the same three gates on every push / PR, plus the full test suite on
 three operating systems, cross-builds for two musl targets, and an end-to-end
@@ -493,18 +494,24 @@ matrix, what dependency security actually covers (`cargo audit` / `deny` /
 
 ### Benchmarks and I/O model
 
-Performance claims are measured, not assumed; round-11 numbers and caveats are in
-[QUALITY.md](QUALITY.md).
+Performance claims are measured, not assumed; the round-11 numbers and the round-12
+re-validation are in [QUALITY.md](QUALITY.md).
 
 - **Memory is load-dependent.** The 3.5 MB figure is a bare server with no client;
   with nfrp-client and 100 tunnels it was 7.4–11.5 MiB on the benchmark host. Each
   active relay adds roughly 224–244 KiB of server RSS (2 × 128 KiB relay buffers).
-- **I/O is stock Tokio/mio.** Linux sockets use mio's epoll readiness; Windows
-  sockets use mio's IOCP-backed readiness (Tokio's I/O driver — not a project-owned
-  IOCP, and no overlapped `WSARecv`/`WSASend`). Linux `io_uring` is **not implemented
-  yet**; Linux TUN uses `AsyncFd` with one read/write syscall per packet, and Windows
-  Wintun uses a dedicated blocking `WaitForMultipleObjectsEx` thread plus a bounded
-  `mpsc` channel, not IOCP.
+- **I/O is stock Tokio/mio by default; Linux `io_uring` is an optional raw-TCP path.**
+  Linux sockets use mio's epoll readiness; Windows sockets use mio's IOCP-backed
+  readiness (Tokio's I/O driver — not a project-owned IOCP, and no overlapped
+  `WSARecv`/`WSASend`). A Linux-only `io_uring` relay backend exists but is **off by
+  default**: build with `--features nfrp-common/io-uring` and set `NFRP_IO_URING=auto`
+  (or `require`; unset/`off` keeps the epoll path). It only engages when both ends
+  are bare `TcpStream`s; TLS, yamux, encryption, compression and bandwidth throttling
+  still use epoll. `auto` falls back to epoll only if ring setup fails; it uses
+  fixed-buffer `READ`/`WRITE` (no splice), and its WSL2 loopback gain was not
+  conclusive (see [QUALITY.md](QUALITY.md)). Linux TUN still uses `AsyncFd` with one
+  read/write syscall per packet (no io_uring); Windows Wintun uses a dedicated
+  blocking `WaitForMultipleObjectsEx` thread plus a bounded `mpsc` channel, not IOCP.
 - **Reproduce:** `python3 scripts/bench_mem.py --nfrp-bin-dir target/release`
   (Linux VmRSS; add `--official-frps ...` for a comparison) and
   `python3 scripts/bench_relay.py --nfrp-bin-dir target/release` (loopback TCP

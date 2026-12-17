@@ -397,16 +397,16 @@ NFrp 可运行在官方 frp 的任一侧，双向实测通过：
 
 ## 质量保障
 
-<!-- test-ignored: windows=14 linux=10 -->
+<!-- test-ignored: windows=14 linux=11 -->
 ```bash
 cargo fmt --all -- --check                              # 格式
 cargo clippy --workspace --all-targets -- -D warnings   # 静态检查，0 告警
-cargo test --workspace                                  # 1431 通过 / 0 失败 / 14 ignored（Windows）/ 10（Linux）
+cargo test --workspace                                  # 1431 通过 / 0 失败 / 14 ignored（Windows）/ 11（Linux）
 ```
 
 ignored 数按平台不同：Windows 14 条（3 条需要管理员权限与 `wintun.dll` 的
-Wintun 设备测试，外加 10 条标了 `ignore` 的文档示例），Linux 10 条（只有文档
-示例）。都不是被跳过的问题测试。
+Wintun 设备测试、1 条手动微基准 `bench_vhost_lookup`，外加 10 条标了 `ignore` 的
+文档示例）；Linux 11 条（微基准 + 文档示例）。都不是被跳过的问题测试。
 
 CI 在每次 push / PR 上跑同样的三道门，外加三系统全量测试、两个 musl 目标交叉构建
 与端到端冒烟。
@@ -416,16 +416,21 @@ CI 在每次 push / PR 上跑同样的三道门，外加三系统全量测试、
 
 ### 性能基准与 I/O 模型
 
-性能数字是实测的，不是假设；round-11 的数字与口径见 [QUALITY.md](QUALITY.md)。
+性能数字是实测的，不是假设；round-11 的数字与 round-12 复测口径见 [QUALITY.md](QUALITY.md)。
 
 - **内存与负载有关**：3.5 MB 是空载（未接入客户端）的服务端数字；接入 nfrp-client 与
   100 条隧道后为 7.4~11.5 MiB。每条活跃转发还会让服务端 RSS 增加约 224~244 KiB
   （2 × 128 KiB relay buffer）。
-- **I/O 用的是 Tokio/mio，没有自研 IOCP/io_uring**：Linux socket 走 mio 的 epoll；
-  Windows socket 走 mio 的 IOCP 就绪通知（Tokio 的 I/O driver，不是项目自己的 IOCP，
-  也没有 overlapped `WSARecv`/`WSASend`）。Linux 的 **`io_uring` 还没实现**；Linux TUN
-  用 `AsyncFd`，每个包一次 read/write 系统调用；Windows Wintun 是专用阻塞线程
-  （`WaitForMultipleObjectsEx`）+ 有界 `mpsc` 通道，不是 IOCP。
+- **默认 I/O 是 Tokio/mio；Linux `io_uring` 是可选裸 TCP 后端（默认关）**：Linux socket
+  走 mio 的 epoll；Windows socket 走 mio 的 IOCP 就绪通知（Tokio 的 I/O driver，不是
+  项目自己的 IOCP，也没有 overlapped `WSARecv`/`WSASend`）。Linux 另有可选的 `io_uring`
+  中继后端：用 `--features nfrp-common/io-uring` 编译并设置 `NFRP_IO_URING=auto`
+  （或 `require`；不设置/`off` 保持 epoll）才启用，只对两端都是裸 `TcpStream` 的连接
+  生效；TLS / yamux / 加密 / 压缩 / 限流仍走 epoll。`auto` 仅在 ring 安装失败时回退
+  epoll；它是固定缓冲 READ/WRITE（没有 splice），WSL2 回环的吞吐收益未定论（见
+  [QUALITY.md](QUALITY.md)）。Linux TUN 仍是 `AsyncFd` 每包一次 read/write（没有
+  io_uring）；Windows Wintun 是专用阻塞线程（`WaitForMultipleObjectsEx`）+ 有界
+  `mpsc` 通道，不是 IOCP。
 - **复现**：`python3 scripts/bench_mem.py --nfrp-bin-dir target/release`（Linux VmRSS，
   可加 `--official-frps ...`）；`python3 scripts/bench_relay.py --nfrp-bin-dir target/release`
   （回环 TCP goodput，可加 `--official-bin-dir ...`、`--encrypt`、`--no-tcp-mux`、`--rss`）。

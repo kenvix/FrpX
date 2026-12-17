@@ -125,15 +125,20 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "ansi", "registry", "std"] }
 
 # release 优化：默认体积优先（opt-level="z"）+ 全量 LTO，降低二进制体积与常驻内存。
-# round 11 实测（HEAD 77a59a3、Windows x86_64、rustc 1.92.0）：
+# round 11 实测（HEAD 77a59a3、Windows x86_64、rustc 1.92.0），round 12 复测（同一批
+# 二进制；3 批复测 + 4 轮交错，每格 10 样本合并中位数）：
 #   * 全局 opt-level = 3：nfrp-server 5,770,752 -> 9,232,384 B（+60.0%）、
-#     nfrp-client 4,595,200 -> 6,797,312 B（+47.9%）；128 MiB 回环加密中继
-#     tcpMux 关 46.0 -> 63.5 MiB/s、tcpMux 开 59.2 -> 69.8 MiB/s。
-#   * 包级 opt-level = 3（nfrp-common + 加密依赖）：+9.5% / +11.6%，
-#     加密回环 tcpMux 关 46.0 -> 54.2 MiB/s，AeadWriter::seal 236 -> 592 MiB/s。
-# 因此保留 "z" 作为整体默认，只对热点 crate 做包级提级。若更看重加密吞吐、
-# 不介意约 50–60% 的体积增长，可把默认改成 "3" 并删掉包级表。
-# 实测口径、噪声与原始数字见 QUALITY.md「性能基准与 I/O 模型」。
+#     nfrp-client 4,595,200 -> 6,797,312 B（+47.9%）；128 MiB 回环 v1 加密中继
+#     tcpMux 开/关相对 z 约 +8.8% / +16.6%（不是单批的 +18–38%）。
+#   * 包级 opt-level = 3（nfrp-common + 加密依赖）：+9.5% / +11.6%；v1 加密中继
+#     tcpMux 开/关相对 z 为 −2.6% / −2.2%（10 样本合并，属噪声内）。
+#     它的强证据是 v2/AES-GCM 内存微基准：AeadWriter::seal 236 -> 596–621 MiB/s
+#     （约 2.5×），raw AES-256-GCM 273 -> 393–409 MiB/s（+47%）；v1 CFB 复测
+#     480–507 -> 529–532 MiB/s（此前“低于 z”是单次噪声）。bench_relay.py 只测
+#     v1/CFB，v2/AES-GCM 的端到端尚无测试。
+# 因此保留 "z" 作为整体默认，只对热点 crate 做包级提级：体积代价小，AEAD 微基准
+# 收益明确，v1 端到端与 z 持平。若更看重加密吞吐且不介意 +48–60% 体积，可把默认
+# 改成 "3"（v1 端到端约再 +9–17%）。噪声与原始数字见 QUALITY.md。
 [profile.release]
 opt-level = "z"
 lto = true

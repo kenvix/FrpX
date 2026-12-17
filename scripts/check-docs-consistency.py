@@ -17,10 +17,11 @@
          （**不估算**；构建/测试失败直接非零退出）
        - 与 QUALITY.md 的命令注释、合计行、四份 README 的命令注释与正文比对
     3. 忽略测试数（`ignored`），按平台取参考值
-       - 参考值来自机器可读锚点 `<!-- test-ignored: windows=13 linux=10 -->`，
+       - 参考值来自机器可读锚点 `<!-- test-ignored: windows=14 linux=11 -->`，
          分别写在 QUALITY.md 与四份 README 里
-       - Linux 不编译 `cfg(target_os = "windows")` 的 Wintun 模块，因此是 10；
-         Windows 是 13。只按当前平台比对，不要求两边相同
+       - Linux 有 1 条手动微基准 + 10 条文档示例，共 11；Windows 另加 3 条
+         `cfg(target_os = "windows")` 的 Wintun 测试，共 14。只按当前平台比对，
+         不要求两边相同
     4. 四份 README、server/README.md、docs/index.html 与 docs/assets/i18n.js
        都写到的空载服务端常驻内存数字（本仓库实际存在的“体积/占用”数字）
 
@@ -126,8 +127,9 @@ def parse_test_claims() -> tuple[list[Claim], dict[str, list[Claim]]]:
     """返回 (测试总数 claims, 按平台分组的 ignored claims)。
 
     ignored 不能只认一个数：3 条 Wintun 测试在
-    `#![cfg(target_os = "windows")]` 模块里，Linux 不编译。
-    因此参考值写在机器可读锚点 `<!-- test-ignored: windows=13 linux=10 -->`，
+    `#![cfg(target_os = "windows")]` 模块里，Linux 不编译；另有 1 条手动
+    microbenchmark（`bench_vhost_lookup`）与 10 条文档示例是两个平台都有的。
+    因此参考值写在机器可读锚点 `<!-- test-ignored: windows=14 linux=11 -->`，
     由当前平台选择对应值比对。
     """
     total: list[Claim] = []
