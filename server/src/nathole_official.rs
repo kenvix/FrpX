@@ -34,6 +34,7 @@
 
 use std::{
     collections::HashMap,
+    net::SocketAddr,
     sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant},
 };
@@ -62,6 +63,8 @@ struct Session {
     visitor_protocol: String,
     visitor_mapped: Vec<String>,
     visitor_assisted: Vec<String>,
+    /// visitor 控制连接的 peer（用于在 provider 侧写 PROXY 头 / 插件 XFF）。
+    visitor_peer: SocketAddr,
     created: Instant,
 }
 
@@ -700,6 +703,7 @@ pub fn start_session(
     visitor_client: &Arc<ClientState>,
     entry: &Arc<VisitorEntry>,
     m: &NatHoleVisitor,
+    visitor_peer: SocketAddr,
 ) -> Result<(), String> {
     if m.mapped_addrs.is_empty() {
         return Err("nat hole visitor has no mapped_addrs".to_string());
@@ -720,6 +724,7 @@ pub fn start_session(
         visitor_protocol: m.protocol.clone(),
         visitor_mapped: m.mapped_addrs.clone(),
         visitor_assisted: m.assisted_addrs.clone(),
+        visitor_peer,
         created: Instant::now(),
     };
 
@@ -938,7 +943,7 @@ pub fn handle_client(provider_client: &Arc<ClientState>, m: &NatHoleClient) -> b
             &m.mapped_addrs,
         ),
     );
-    let provider_resp = build_response(
+    let mut provider_resp = build_response(
         &m.transaction_id,
         &s.sid,
         protocol,
@@ -952,6 +957,10 @@ pub fn handle_client(provider_client: &Arc<ClientState>, m: &NatHoleClient) -> b
             &s.visitor_mapped,
         ),
     );
+    // 与私有 NatHoleClient 一致：把 visitor 的真实 peer 带给 provider，供
+    // PROXY 协议头 / 插件来源地址使用。官方响应里这是未知字段，会被忽略。
+    provider_resp.src_addr = s.visitor_peer.ip().to_string();
+    provider_resp.src_port = s.visitor_peer.port();
 
     {
         let mut g = report_infos().lock().unwrap_or_else(|e| e.into_inner());
@@ -1365,7 +1374,7 @@ mod tests {
             assisted_addrs: vec!["192.168.1.10:1001".into()],
             ..Default::default()
         };
-        start_session(&visitor, &entry, &m).unwrap();
+        start_session(&visitor, &entry, &m, "203.0.113.5:40002".parse().unwrap()).unwrap();
 
         let sid = {
             let g = lock_sessions();
@@ -1414,6 +1423,7 @@ mod tests {
             sid,
             mapped_addrs: vec!["5.6.7.8:2000".into(), "5.6.7.8:2000".into()],
             assisted_addrs: vec!["192.168.1.11:2001".into()],
+            ..Default::default()
         };
         assert!(handle_client(&provider, &cm));
 
@@ -1431,6 +1441,15 @@ mod tests {
         assert_eq!(presp.candidate_addrs, vec!["1.2.3.4:1000"]);
         assert_eq!(presp.assisted_addrs, vec!["192.168.1.10:1001"]);
         assert_eq!(presp.detect_behavior.role, "sender");
+        assert_eq!(
+            presp.src_addr, "203.0.113.5",
+            "provider 的 NatHoleResp 必须带 visitor peer（PROXY 头/XFF）"
+        );
+        assert_eq!(presp.src_port, 40002);
+        assert!(
+            vresp.src_addr.is_empty(),
+            "visitor 侧响应不需要来源地址（保持官方字段形态）"
+        );
 
         assert!(lock_sessions().is_empty());
     }
@@ -1456,7 +1475,7 @@ mod tests {
             mapped_addrs: vec!["1.2.3.4:1000".into()],
             ..Default::default()
         };
-        start_session(&visitor, &entry, &m).unwrap();
+        start_session(&visitor, &entry, &m, "203.0.113.5:40002".parse().unwrap()).unwrap();
         let sid = lock_sessions().keys().next().cloned().unwrap();
         let cm = NatHoleClient {
             transaction_id: "a-txn".into(),

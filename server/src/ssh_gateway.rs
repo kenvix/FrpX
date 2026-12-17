@@ -35,8 +35,11 @@ use std::{
     collections::HashMap,
     net::SocketAddr,
     path::PathBuf,
-    sync::{Arc, Mutex},
-    time::Duration,
+    sync::{
+        atomic::{AtomicU8, Ordering},
+        Arc, Mutex,
+    },
+    time::{Duration, Instant},
 };
 
 use anyhow::{anyhow, bail, Context as _, Result};
@@ -65,6 +68,33 @@ use crate::{
 };
 
 const SUPPORTED_TYPES: &[&str] = &["tcp", "http", "https", "tcpmux", "stcp"];
+
+/// 上游 `pkg/ssh/server.go` 的 `waitForwardAddrAndExtraPayload(..., 3*time.Second)`：
+/// SSH 认证完成后，客户端必须在 3 秒内同时给出 `tcpip-forward` 和 `exec`，
+/// 否则关闭连接。否则 token 认证模式下任何对端都能开一条 `ssh -N` 空会话，
+/// 挂满 `inactivity_timeout`（24h）并占着 task / fd。
+const SSH_SETUP_TIMEOUT: Duration = Duration::from_secs(3);
+/// `tcpip-forward` 已收到。
+const SETUP_FORWARD: u8 = 1;
+/// 带 payload 的 `exec` 已收到。
+const SETUP_EXEC: u8 = 2;
+
+/// 连接建立阶段的握手进度。接收端在 `auth_succeeded` 里起 3 秒定时器，
+/// 到点仍未同时拿到 forward + exec 就断开。
+#[derive(Default)]
+struct SetupState {
+    mask: AtomicU8,
+}
+
+impl SetupState {
+    fn mark(&self, bit: u8) {
+        self.mask.fetch_or(bit, Ordering::AcqRel);
+    }
+
+    fn is_ready(&self) -> bool {
+        self.mask.load(Ordering::Acquire) == (SETUP_FORWARD | SETUP_EXEC)
+    }
+}
 
 /// 启动前校验。`--check` 与真正启动共用，避免“预检绿灯、启动才炸”。
 pub fn validate_config(cfg: &ServerConfig) -> Result<()> {
@@ -190,6 +220,10 @@ impl Server for GatewayServer {
             forward: Arc::new(Mutex::new(None)),
             cancel: watch::channel(false).0,
             first_channel: None,
+            connected_at: Instant::now(),
+            setup: Arc::new(SetupState::default()),
+            pending_exec: None,
+            tunnel_started: false,
         }
     }
 }
@@ -207,6 +241,13 @@ struct GatewayHandler {
     /// SSH 会话结束时通知隧道任务退出。
     cancel: watch::Sender<bool>,
     first_channel: Option<Channel<Msg>>,
+    /// 连接/认证开始时刻：3 秒 setup 死线从这里算起。
+    connected_at: Instant,
+    /// 是否已收到 `tcpip-forward` / `exec` 的位图。
+    setup: Arc<SetupState>,
+    /// 先收到的 exec 命令（等 `tcpip-forward` 到达后再真正启动隧道）。
+    pending_exec: Option<String>,
+    tunnel_started: bool,
 }
 
 impl Drop for GatewayHandler {
@@ -255,6 +296,39 @@ impl Handler for GatewayHandler {
         }
     }
 
+    async fn auth_succeeded(&mut self, session: &mut Session) -> Result<(), Self::Error> {
+        // 上游从 SSH handshake 完成后开始计时；这里用连接建立时刻 + 3s，若握手
+        // 本身耗时过长则认证完成后立刻进入超时判断。
+        let remaining =
+            (self.connected_at + SSH_SETUP_TIMEOUT).saturating_duration_since(Instant::now());
+        let setup = self.setup.clone();
+        let handle = session.handle();
+        let mut cancel = self.cancel.subscribe();
+        let peer = self.peer;
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = tokio::time::sleep(remaining) => {
+                    if !setup.is_ready() {
+                        warn!(
+                            ?peer,
+                            "SSH 网关连接在 3 秒内没有同时完成 tcpip-forward 与 exec，主动关闭（对齐官方 setup deadline）"
+                        );
+                        let _ = handle
+                            .disconnect(
+                                russh::Disconnect::ByApplication,
+                                "ssh tunnel setup timeout: tcpip-forward and exec required within 3s"
+                                    .to_string(),
+                                String::new(),
+                            )
+                            .await;
+                    }
+                }
+                _ = cancel.changed() => {}
+            }
+        });
+        Ok(())
+    }
+
     async fn channel_open_session(
         &mut self,
         channel: Channel<Msg>,
@@ -282,10 +356,61 @@ impl Handler for GatewayHandler {
         session: &mut Session,
     ) -> Result<()> {
         let command = String::from_utf8_lossy(data).trim().to_string();
-        let Some(ch) = self.first_channel.take() else {
+        if self.first_channel.is_none() {
             return Ok(());
-        };
+        }
         let _ = session.channel_success(channel);
+        // 先记下 exec；必须等 `tcpip-forward` 也到了才启动隧道（上游 3s deadline
+        // 同时等这两件事）。若 forward 已经先到，这里立即启动。
+        self.pending_exec = Some(command);
+        self.setup.mark(SETUP_EXEC);
+        self.maybe_start_tunnel(session);
+        Ok(())
+    }
+
+    async fn tcpip_forward(
+        &mut self,
+        address: &str,
+        port: &mut u32,
+        session: &mut Session,
+    ) -> Result<bool> {
+        if *port == 0 || *port > u16::MAX as u32 {
+            return Ok(false);
+        }
+        *self.forward.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some((address.to_string(), *port));
+        self.setup.mark(SETUP_FORWARD);
+        self.maybe_start_tunnel(session);
+        Ok(true)
+    }
+
+    async fn cancel_tcpip_forward(
+        &mut self,
+        _address: &str,
+        _port: u32,
+        _session: &mut Session,
+    ) -> Result<bool> {
+        *self.forward.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        Ok(true)
+    }
+}
+
+impl GatewayHandler {
+    /// 只有 `tcpip-forward` 和 `exec` 都收到之后才启动隧道。
+    ///
+    /// 两者到达顺序不固定（真实 OpenSSH 可能先发 forward 再开 session 发 exec，
+    /// 也可能交错）；缺任何一个都由 3 秒 deadline 负责关闭连接。
+    fn maybe_start_tunnel(&mut self, session: &mut Session) {
+        if self.tunnel_started || !self.setup.is_ready() {
+            return;
+        }
+        let Some(command) = self.pending_exec.take() else {
+            return;
+        };
+        let Some(ch) = self.first_channel.take() else {
+            return;
+        };
+        self.tunnel_started = true;
 
         let cfg = self.cfg.clone();
         let registry = self.registry.clone();
@@ -329,31 +454,6 @@ impl Handler for GatewayHandler {
                 let _ = ch.eof().await;
             }
         });
-        Ok(())
-    }
-
-    async fn tcpip_forward(
-        &mut self,
-        address: &str,
-        port: &mut u32,
-        _session: &mut Session,
-    ) -> Result<bool> {
-        if *port == 0 || *port > u16::MAX as u32 {
-            return Ok(false);
-        }
-        *self.forward.lock().unwrap_or_else(|e| e.into_inner()) =
-            Some((address.to_string(), *port));
-        Ok(true)
-    }
-
-    async fn cancel_tcpip_forward(
-        &mut self,
-        _address: &str,
-        _port: u32,
-        _session: &mut Session,
-    ) -> Result<bool> {
-        *self.forward.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        Ok(true)
     }
 }
 
@@ -936,6 +1036,149 @@ fn load_or_generate_host_key(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use russh::client;
+
+    struct AcceptAnyKey;
+
+    impl client::Handler for AcceptAnyKey {
+        type Error = anyhow::Error;
+
+        async fn check_server_key(
+            &mut self,
+            _server_public_key: &russh::keys::PublicKeyOrCertificate,
+        ) -> Result<bool, Self::Error> {
+            Ok(true)
+        }
+    }
+
+    /// 起一个只用于测试的网关（临时主机密钥、token 模式、空 authorizedKeysFile）。
+    async fn start_gateway() -> (u16, PathBuf, tokio::task::JoinHandle<()>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral");
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+
+        let key_path = std::env::temp_dir().join(format!(
+            "nfrp-ssh-hostkey-{}-{}.key",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let mut cfg = ServerConfig::default();
+        cfg.bind_addr = "127.0.0.1".into();
+        cfg.token = "test-token".into();
+        cfg.ssh_tunnel_gateway.bind_port = port;
+        cfg.ssh_tunnel_gateway.auto_gen_private_key_path = key_path.to_string_lossy().into_owned();
+        let cfg = Arc::new(cfg);
+        let registry = Arc::new(Registry::unlimited());
+        let security = Arc::new(SecurityContext::from_config(&cfg).expect("security context"));
+        let handle = run(cfg, registry, security, "127.0.0.1")
+            .await
+            .expect("SSH 网关应能启动");
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        (port, key_path, handle)
+    }
+
+    fn client_config() -> Arc<client::Config> {
+        Arc::new(client::Config {
+            inactivity_timeout: Some(Duration::from_secs(15)),
+            ..Default::default()
+        })
+    }
+
+    async fn wait_closed(handle: &client::Handle<AcceptAnyKey>, started: Instant) -> bool {
+        while started.elapsed() < Duration::from_secs(7) {
+            if handle.is_closed() {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        handle.is_closed()
+    }
+
+    /// 回归：token 模式的空闲 none-auth SSH 会话不能在 setup 阶段挂 24h；
+    /// 上游 3 秒内既没有 tcpip-forward 也没有 exec 就关闭。
+    #[tokio::test]
+    async fn ssh_idle_none_auth_session_is_closed_by_setup_deadline() {
+        let (port, key_path, server) = start_gateway().await;
+        let started = Instant::now();
+        let mut ssh = client::connect(client_config(), ("127.0.0.1", port), AcceptAnyKey)
+            .await
+            .expect("SSH 连接");
+        let auth = ssh.authenticate_none("v0").await.expect("none 认证");
+        assert!(matches!(auth, client::AuthResult::Success), "{auth:?}");
+
+        let closed = wait_closed(&ssh, started).await;
+        let elapsed = started.elapsed();
+        server.abort();
+        let _ = std::fs::remove_file(&key_path);
+        assert!(
+            closed,
+            "空闲 none-auth SSH 会话必须在 3 秒 setup deadline 后被服务端关闭"
+        );
+        assert!(elapsed >= Duration::from_secs(2), "关闭得太早：{elapsed:?}");
+        assert!(
+            elapsed < Duration::from_secs(6),
+            "deadline 之后应立即关闭，而不是挂到 inactivity_timeout：{elapsed:?}"
+        );
+    }
+
+    /// 只发 `tcpip-forward` 不发 `exec`，同样不满足 setup 条件 → 关。
+    #[tokio::test]
+    async fn ssh_session_with_only_tcpip_forward_times_out() {
+        let (port, key_path, server) = start_gateway().await;
+        let started = Instant::now();
+        let mut ssh = client::connect(client_config(), ("127.0.0.1", port), AcceptAnyKey)
+            .await
+            .expect("SSH 连接");
+        ssh.authenticate_none("v0").await.expect("none 认证");
+        ssh.tcpip_forward("127.0.0.1", 45001)
+            .await
+            .expect("tcpip-forward");
+
+        let closed = wait_closed(&ssh, started).await;
+        server.abort();
+        let _ = std::fs::remove_file(&key_path);
+        assert!(
+            closed,
+            "只有 tcpip-forward、3 秒内没有 exec 的会话必须被关闭"
+        );
+    }
+
+    /// `tcpip-forward` + `exec` 都到了之后，3 秒 deadline 不再关闭会话。
+    #[tokio::test]
+    async fn ssh_session_with_forward_and_exec_survives_setup_deadline() {
+        let (port, key_path, server) = start_gateway().await;
+        let proxy_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind proxy port");
+        let proxy_port = proxy_listener.local_addr().unwrap().port();
+        drop(proxy_listener);
+
+        let mut ssh = client::connect(client_config(), ("127.0.0.1", port), AcceptAnyKey)
+            .await
+            .expect("SSH 连接");
+        ssh.authenticate_none("v0").await.expect("none 认证");
+        ssh.tcpip_forward("127.0.0.1", proxy_port as u32)
+            .await
+            .expect("tcpip-forward");
+        let channel = ssh
+            .channel_open_session()
+            .await
+            .expect("channel_open_session");
+        channel
+            .exec(
+                true,
+                format!("tcp --remote_port {proxy_port} -u v0 --token test-token"),
+            )
+            .await
+            .expect("exec");
+
+        tokio::time::sleep(Duration::from_millis(3600)).await;
+        let closed = ssh.is_closed();
+        server.abort();
+        let _ = std::fs::remove_file(&key_path);
+        assert!(
+            !closed,
+            "tcpip-forward + exec 均已到达的会话不能被 3 秒 setup deadline 关闭"
+        );
+    }
 
     #[test]
     fn 命令行解析_tcp() {

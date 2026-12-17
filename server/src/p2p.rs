@@ -676,6 +676,7 @@ pub async fn handle_nat_hole_visitor(
     registry: &Arc<Registry>,
     visitor_client: &Arc<ClientState>,
     m: &NatHoleVisitor,
+    peer: SocketAddr,
 ) -> std::io::Result<()> {
     let proxy_name = m.proxy_name.clone();
 
@@ -765,7 +766,7 @@ pub async fn handle_nat_hole_visitor(
     //    它走官方控制消息交换，不依赖 `p2p_port`，也不再走下面的
     //    NFrp 自有 UDP HELLO 牵线。
     if !m.mapped_addrs.is_empty() {
-        return match crate::nathole_official::start_session(visitor_client, &entry, m) {
+        return match crate::nathole_official::start_session(visitor_client, &entry, m, peer) {
             Ok(()) => Ok(()),
             Err(err) => {
                 refuse(visitor_client, &m.transaction_id, err);
@@ -812,6 +813,11 @@ pub async fn handle_nat_hole_visitor(
             transaction_id: m.transaction_id.clone(),
             proxy_name: proxy_name.clone(),
             sid,
+            // 私有 xtcp 路径没有中继工作连接可带 StartWorkConn 的来源地址；
+            // 用 visitor 控制连接的 peer 补上，provider 才能在 P2P 直连上写
+            // PROXY 头 / 插件 XFF（此前这两项在私有路径上整体缺失）。
+            src_addr: peer.ip().to_string(),
+            src_port: peer.port(),
             ..Default::default()
         }));
 
@@ -825,6 +831,10 @@ mod tests {
     use crate::registry::ServerLimits;
     use crate::visitor::VisitorEntry;
     use tokio::sync::mpsc;
+
+    fn test_peer() -> SocketAddr {
+        "203.0.113.9:40001".parse().expect("测试 peer 地址")
+    }
 
     fn client(user: &str) -> Arc<ClientState> {
         let (tx, rx) = mpsc::unbounded_channel::<crate::pool::CtrlCmd>();
@@ -1043,13 +1053,13 @@ mod tests {
         let registry = Arc::new(Registry::unlimited());
         let c = client("alice");
         let m = nat_hole_visitor("missing", "sk");
-        handle_nat_hole_visitor(&registry, &c, &m)
+        handle_nat_hole_visitor(&registry, &c, &m, test_peer())
             .await
             .expect("应安全返回");
         // hub 未挂载时也应该给明确的错误，而不是 panic 或静默
         let registry2 = Arc::new(Registry::unlimited());
         let c2 = client("alice");
-        handle_nat_hole_visitor(&registry2, &c2, &m)
+        handle_nat_hole_visitor(&registry2, &c2, &m, test_peer())
             .await
             .expect("应安全返回");
     }
@@ -1075,7 +1085,7 @@ mod tests {
         let visitor = client("bob");
         let before = hub.len();
         let m = nat_hole_visitor("p2p", "wrong-key");
-        handle_nat_hole_visitor(&registry, &visitor, &m)
+        handle_nat_hole_visitor(&registry, &visitor, &m, test_peer())
             .await
             .expect("处理过程不应返回 IO 错误");
         assert_eq!(hub.len(), before, "密钥不对时不能创建会话");
@@ -1118,7 +1128,7 @@ mod tests {
         // 对照组：**新鲜**时间戳 + 正确密钥 ⇒ 必须创建会话。
         // 没有这一条，"过期被拒"可能只是因为别的原因（比如密钥没对上）。
         let fresh = nat_hole_visitor_at("p2p", "real-key", now);
-        handle_nat_hole_visitor(&registry, &visitor, &fresh)
+        handle_nat_hole_visitor(&registry, &visitor, &fresh, test_peer())
             .await
             .expect("处理过程不应返回 IO 错误");
         assert_eq!(hub.len(), 1, "新鲜签名 + 正确密钥应当创建打洞会话");
@@ -1126,7 +1136,7 @@ mod tests {
         // 实验组：**一年前**的时间戳 + 同样正确的密钥 ⇒ 必须被拒。
         let before = hub.len();
         let stale = nat_hole_visitor_at("p2p", "real-key", now - 365 * 24 * 3600);
-        handle_nat_hole_visitor(&registry, &visitor, &stale)
+        handle_nat_hole_visitor(&registry, &visitor, &stale, test_peer())
             .await
             .expect("处理过程不应返回 IO 错误");
         assert_eq!(
@@ -1167,7 +1177,7 @@ mod tests {
             pre_check: true,
             ..Default::default()
         };
-        handle_nat_hole_visitor(&registry, &visitor, &m)
+        handle_nat_hole_visitor(&registry, &visitor, &m, test_peer())
             .await
             .expect("处理过程不应返回 IO 错误");
         assert_eq!(hub.len(), 0, "官方预检不该建立 NFrp 自有的 UDP HELLO 会话");
@@ -1231,7 +1241,7 @@ mod tests {
         ));
 
         let m = nat_hole_visitor("p2p", "real-key");
-        handle_nat_hole_visitor(&registry, &visitor, &m)
+        handle_nat_hole_visitor(&registry, &visitor, &m, test_peer())
             .await
             .expect("处理不应失败");
 
@@ -1252,6 +1262,11 @@ mod tests {
             FrpMessage::NatHoleClient(c) => {
                 assert_eq!(c.proxy_name, "p2p");
                 assert_eq!(c.sid.len(), p2p::SID_LEN);
+                assert_eq!(
+                    c.src_addr, "203.0.113.9",
+                    "私有 NatHoleClient 必须把 visitor 的来源地址带给 provider（PROXY 头/XFF）"
+                );
+                assert_eq!(c.src_port, 40001);
             }
             other => panic!("provider 收到的是别的消息：{other:?}"),
         }
@@ -1277,7 +1292,7 @@ mod tests {
 
         let visitor = client("bob");
         let m = nat_hole_visitor("p2p", "key");
-        handle_nat_hole_visitor(&registry, &visitor, &m)
+        handle_nat_hole_visitor(&registry, &visitor, &m, test_peer())
             .await
             .unwrap();
         assert_eq!(hub.len(), 0, "白名单不放行时不能创建会话");
@@ -1320,7 +1335,7 @@ mod tests {
             "127.0.0.1".parse::<std::net::IpAddr>().unwrap(),
         ));
         let m = nat_hole_visitor("p2p", "key");
-        handle_nat_hole_visitor(&registry, &visitor, &m)
+        handle_nat_hole_visitor(&registry, &visitor, &m, test_peer())
             .await
             .unwrap();
         let msg = expect_msg(&mut vrx, "必须回复失败原因").await;

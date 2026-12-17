@@ -459,6 +459,19 @@ pub struct NatHoleClient {
     pub mapped_addrs: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub assisted_addrs: Vec<String>,
+    /// 发起这次打洞的 visitor 的真实来源地址（NFRP 扩展）。
+    ///
+    /// 官方 frps / frpc 的 JSON 解码会忽略未知字段，所以对官方互通零影响；
+    /// NFRP 服务端把 visitor 控制连接的 peer 填进来，provider 才能在 P2P 直连
+    /// 上写出与中继路径一致的 PROXY 协议头 / 插件 XFF 来源地址。
+    #[serde(default, skip_serializing_if = "is_empty_str")]
+    pub src_addr: String,
+    #[serde(default, skip_serializing_if = "is_zero_u16")]
+    pub src_port: u16,
+    #[serde(default, skip_serializing_if = "is_empty_str")]
+    pub dst_addr: String,
+    #[serde(default, skip_serializing_if = "is_zero_u16")]
+    pub dst_port: u16,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -516,6 +529,16 @@ pub struct NatHoleResp {
     pub detect_behavior: NatHoleDetectBehavior,
     #[serde(default, skip_serializing_if = "is_empty_str")]
     pub error: String,
+    /// 同 [`NatHoleClient::src_addr`]：NFRP 服务端在发给 provider 的响应里带上
+    /// visitor 的 peer，供官方 NatHole provider 写 PROXY 头 / 插件 XFF。
+    #[serde(default, skip_serializing_if = "is_empty_str")]
+    pub src_addr: String,
+    #[serde(default, skip_serializing_if = "is_zero_u16")]
+    pub src_port: u16,
+    #[serde(default, skip_serializing_if = "is_empty_str")]
+    pub dst_addr: String,
+    #[serde(default, skip_serializing_if = "is_zero_u16")]
+    pub dst_port: u16,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1392,6 +1415,7 @@ mod tests {
                 listen_random_ports: 0,
             },
             error: String::new(),
+            ..Default::default()
         });
         let bytes = m.encode().unwrap();
         let back = FrpMessage::decode(16, &bytes[2..]).unwrap();

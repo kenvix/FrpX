@@ -228,6 +228,62 @@ async fn handle_nlink_frame(
     }
 }
 
+/// 分发 xtcp P2P 控制消息（`NatHoleResp` / `NatHoleClient`）。
+///
+/// **注册等待循环与主循环共用这一个入口**：`ClientSession` 在代理注册完成前
+/// 就已公布给 visitor，早到的本地连接可能立即发起打洞；此时服务端回的控制消息
+/// 会落在注册循环里。以前注册循环只认 `NewProxyResp` / `ReqWorkConn` / NLink，
+/// 其余消息被日志后丢弃 —— 打洞等待者只能干等到 8 秒超时。
+///
+/// 返回 `true` 表示消息已被消费。
+async fn handle_p2p_control(
+    msg: &FrpMessage,
+    cfg: &Arc<ClientConfig>,
+    proxies: &registry::ProxyTable,
+    health: &Arc<health::Monitor>,
+    p2p_route: &Option<Arc<p2p::P2PRoute>>,
+) -> bool {
+    match msg {
+        // xtcp：服务端对 visitor 打洞请求的响应，转交给等待者
+        FrpMessage::NatHoleResp(r) => {
+            match p2p_route {
+                Some(route) => route.bus.deliver(r.clone()),
+                None => debug!("未启用 P2P，忽略 NatHoleResp"),
+            }
+            true
+        }
+        // xtcp：服务端通知本端（provider）去打洞
+        FrpMessage::NatHoleClient(m) => {
+            debug!(proxy = %m.proxy_name, sid = %m.sid, "收到打洞通知");
+            // 服务端下发的是**线上全名**（带 `{user}.` 前缀），
+            // 而本地映射表按配置里的原始 `name` 建 —— 必须走
+            // `resolve_uploaded_proxy` 剥前缀，否则这里会打印
+            // 「收到未知代理的打洞通知，忽略」，xtcp 静默退化成中继。
+            match resolve_uploaded_proxy(&cfg.user, &m.proxy_name, proxies) {
+                Some((raw, proxy)) => {
+                    debug!(proxy = %raw, "本端作为 provider 参与打洞");
+                    let cfg = cfg.clone();
+                    // 私有 P2P 直连与中继工作连接 / 插件共用同一个
+                    // 代理级 limiter（`ProxyTable` 按代理只建一份）。
+                    let limiter = proxies.bandwidth_limiter(&raw);
+                    let health = health.clone();
+                    let m = m.clone();
+                    tokio::spawn(async move {
+                        let proxy = (*proxy).clone();
+                        if let Err(e) = p2p::serve_as_provider(cfg, proxy, m, health, limiter).await
+                        {
+                            debug!("xtcp 打洞未成功（访客会回退中继）：{e:#}");
+                        }
+                    });
+                }
+                None => warn!(proxy = %m.proxy_name, "收到未知代理的打洞通知，忽略"),
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
 /// 一次控制连接握手的完整尝试。
 ///
 /// `with_preamble` 为 `false` 时走**标准模式**（连官方 frps 就是这条路径）。
@@ -467,9 +523,22 @@ pub(crate) async fn run_session(deps: SessionDeps) -> Result<()> {
     let mut pending: std::collections::HashSet<String> =
         active_proxies.iter().map(|p| p.name.clone()).collect();
     while !pending.is_empty() {
-        let event = tokio::time::timeout(Duration::from_secs(15), conn.recv_event())
-            .await
-            .context("等待 NewProxyResp 超时")??;
+        let event = tokio::select! {
+            ev = tokio::time::timeout(Duration::from_secs(15), conn.recv_event()) => {
+                ev.context("等待 NewProxyResp 超时")??
+            }
+            Some(req) = async {
+                match punch_rx.as_mut() {
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                // 注册等待期间 visitor 已经可能发起打洞：请求必须立刻发出去，
+                // 否则要等全部 NewProxyResp 到齐才开始走控制连接。
+                conn.send_msg(&req).await?;
+                continue;
+            }
+        };
         let msg = match event {
             nfrp_common::frp::conn::ConnEvent::Msg(m) => Some(*m),
             nfrp_common::frp::conn::ConnEvent::Closed => None,
@@ -511,7 +580,22 @@ pub(crate) async fn run_session(deps: SessionDeps) -> Result<()> {
                     None,
                 );
             }
-            Some(other) => debug!("注册期间收到 {}，忽略", other.name()),
+            Some(FrpMessage::ServerCmd(cmd)) => {
+                if !caps.server_cmd {
+                    warn!(op = %cmd.op, "收到未协商的私有管理命令，忽略");
+                    continue;
+                }
+                let resp = apply_server_cmd(&proxies, &cfg.user, &store, &cmd, &mut conn).await;
+                if let Err(e) = &resp {
+                    warn!(op = %cmd.op, "回执发送失败：{e:#}");
+                }
+            }
+            Some(other) => {
+                let name = other.name();
+                if !handle_p2p_control(&other, &cfg, &proxies, &health, &p2p_route).await {
+                    debug!("注册期间收到 {}，忽略", name);
+                }
+            }
             None => bail!("服务端在代理注册完成前断开"),
         }
     }
@@ -582,6 +666,10 @@ pub(crate) async fn run_session(deps: SessionDeps) -> Result<()> {
                         continue;
                     }
                 };
+                // 官方 NatHole 响应 / 私有 NatHole 通知与注册等待期走同一个入口。
+                if handle_p2p_control(&msg, &cfg, &proxies, &health, &p2p_route).await {
+                    continue;
+                }
                 match msg {
                     FrpMessage::ReqWorkConn => {
                         debug!("收到 ReqWorkConn，建立工作连接");
@@ -601,32 +689,6 @@ pub(crate) async fn run_session(deps: SessionDeps) -> Result<()> {
                         last_pong = std::time::Instant::now();
                     }
                     FrpMessage::NewProxyResp(_) => {}
-                    // xtcp：服务端通知本端（provider）去打洞
-                    FrpMessage::NatHoleClient(m) => {
-                        debug!(proxy = %m.proxy_name, sid = %m.sid, "收到打洞通知");
-                        // 服务端下发的是**线上全名**（带 `{user}.` 前缀），
-                        // 而本地映射表按配置里的原始 `name` 建 —— 必须走
-                        // `resolve_uploaded_proxy` 剥前缀，否则这里会打印
-                        // 「收到未知代理的打洞通知，忽略」，xtcp 静默退化成中继。
-                        match resolve_uploaded_proxy(&cfg.user, &m.proxy_name, &proxies) {
-                            Some((raw, proxy)) => {
-                                debug!(proxy = %raw, "本端作为 provider 参与打洞");
-                                let cfg = cfg.clone();
-                                // 私有 P2P 直连与中继工作连接 / 插件共用同一个
-                                // 代理级 limiter（`ProxyTable` 按代理只建一份）。
-                                let limiter = proxies.bandwidth_limiter(&raw);
-                                tokio::spawn(async move {
-                                    let proxy = (*proxy).clone();
-                                    if let Err(e) =
-                                        p2p::serve_as_provider(cfg, proxy, m, limiter).await
-                                    {
-                                        debug!("xtcp 打洞未成功（访客会回退中继）：{e:#}");
-                                    }
-                                });
-                            }
-                            None => warn!(proxy = %m.proxy_name, "收到未知代理的打洞通知，忽略"),
-                        }
-                    }
                     // 面板下发的管理命令（增删代理）
                     FrpMessage::ServerCmd(cmd) => {
                         if !caps.server_cmd {
@@ -640,11 +702,6 @@ pub(crate) async fn run_session(deps: SessionDeps) -> Result<()> {
                             warn!(op = %cmd.op, "回执发送失败：{e:#}");
                         }
                     }
-                    // xtcp：服务端对 visitor 打洞请求的响应，转交给等待者
-                    FrpMessage::NatHoleResp(r) => match &p2p_route {
-                        Some(route) => route.bus.deliver(r),
-                        None => debug!("未启用 P2P，忽略 NatHoleResp"),
-                    },
                     other => debug!("忽略消息：{}", other.name()),
                 }
             }
@@ -766,5 +823,72 @@ mod tests {
     fn 未知代理返回_none() {
         let m = registry::ProxyTable::from_iter(local_map(&["web-a"]).into_values());
         assert!(resolve_uploaded_proxy("alice", "alice.nope", &m).is_none());
+    }
+
+    /// 注册窗口期（`pending` 非空）到达的 `NatHoleResp` 必须立即交到等待者，
+    /// 不能像旧注册循环那样丢进 `Some(other) => 忽略`，否则 visitor 会一直
+    /// 等到 `PUNCH_TIMEOUT`（/ 直接失败）。
+    #[tokio::test]
+    async fn nat_hole_resp_during_registration_reaches_waiter() {
+        let mut cfg = nfrp_common::config::ClientConfig::default();
+        cfg.server_addr = "127.0.0.1".into();
+        cfg.p2p_enable = true;
+        cfg.p2p_port = Some(12345);
+        let cfg = Arc::new(cfg);
+        let (route, mut punch_rx) = p2p::setup(&cfg).await.expect("p2p setup");
+        let route = Some(route);
+
+        let waiter = route
+            .as_ref()
+            .unwrap()
+            .bus
+            .request(msg::NatHoleVisitor {
+                transaction_id: "txn-reg".into(),
+                proxy_name: "alice.p2p".into(),
+                ..Default::default()
+            })
+            .expect("登记打洞等待者");
+        // 模拟注册循环中 visitor 已经发起打洞：punch_rx 里应有一条待发请求。
+        let req = tokio::time::timeout(Duration::from_secs(1), punch_rx.recv())
+            .await
+            .expect("punch 请求应当立即可用")
+            .expect("punch 通道");
+        assert!(matches!(req, FrpMessage::NatHoleVisitor(_)));
+
+        let proxies = registry::ProxyTable::from_iter(std::iter::empty::<ProxyConfig>());
+        let health = health::Monitor::start(&cfg);
+        let mut pending = std::collections::HashSet::from(["web".to_string()]);
+        let resp = FrpMessage::NatHoleResp(msg::NatHoleResp {
+            transaction_id: "txn-reg".into(),
+            sid: "sid-reg".into(),
+            ..Default::default()
+        });
+        assert!(
+            handle_p2p_control(&resp, &cfg, &proxies, &health, &route).await,
+            "NatHoleResp 必须在注册等待期内被消费"
+        );
+        assert!(
+            !pending.is_empty(),
+            "NewProxyResp 尚未到达，注册循环确实还在等待"
+        );
+        pending.remove("web");
+
+        let got = tokio::time::timeout(Duration::from_millis(500), waiter)
+            .await
+            .expect("等待者必须立即完成，而不是等 PUNCH_TIMEOUT")
+            .expect("等待通道关闭");
+        assert_eq!(got.sid, "sid-reg");
+
+        // 无关消息仍返回 false，注册循环继续走原有的忽略逻辑。
+        assert!(
+            !handle_p2p_control(
+                &FrpMessage::NewProxyResp(Default::default()),
+                &cfg,
+                &proxies,
+                &health,
+                &route
+            )
+            .await
+        );
     }
 }

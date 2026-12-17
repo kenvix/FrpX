@@ -65,6 +65,7 @@ use nfrp_common::{
         stream::BoxStream,
     },
     p2p::{self, Packet, Role, Transport, SERVER_NAME},
+    proxy_protocol,
     throttle::{self, SharedLimiter},
 };
 use quinn::{Connection, Endpoint, EndpointConfig, RecvStream, SendStream, TokioRuntime};
@@ -428,11 +429,203 @@ pub(crate) fn wrap_p2p_data_stream(
     ))
 }
 
-/// provider 侧：收到服务端的 `NatHoleClient` 后打洞，成功后把流量转给内网服务。
+/// 一条 P2P 数据流在「已经打通」之后需要的来源信息。
+///
+/// 官方 NatHole 路径从 `StartWorkConn` 取；私有 RTNL 路径从 NFRP 扩展的
+/// `NatHoleClient.src_*` 取（官方 frps 会忽略这些未知字段）。
+struct P2PStreamMeta {
+    /// 服务端下发的线上全名（带 `{user}.` 前缀），插件 `Ctx.proxy_name` 用。
+    wire_proxy_name: String,
+    /// 访客真实来源；用于 PROXY 协议头与插件 `X-Forwarded-For`。
+    src: Option<SocketAddr>,
+    /// PROXY 头的目的地址；源地址缺失时为 None。
+    dst: Option<SocketAddr>,
+}
+
+/// 插件返回时 `BoxStream` 会被 drop（而不是像 `relay_between` 那样先
+/// `shutdown` + `flush`）。对 QUIC 直连来说，立刻 drop 会让 endpoint 发
+/// `ApplicationClosed`，插件刚写完的响应可能还没被对端读到。这个包装在
+/// drop 时把流交给后台任务做一次优雅 shutdown/flush，再释放。
+struct GracefulShutdownStream(Option<nfrp_common::frp::stream::BoxStream>);
+
+impl Drop for GracefulShutdownStream {
+    fn drop(&mut self) {
+        let Some(mut stream) = self.0.take() else {
+            return;
+        };
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        handle.spawn(async move {
+            let _ = stream.shutdown().await;
+            let _ = stream.flush().await;
+            // QUIC 的 finish 是异步发送的：给最后一个数据包一点发出时间，
+            // 避免 endpoint 立刻 drop 把刚 finish 的响应截断。
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            drop(stream);
+        });
+    }
+}
+
+impl AsyncRead for GracefulShutdownStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        match self.0.as_mut() {
+            Some(stream) => stream.as_mut().poll_read(cx, buf),
+            None => Poll::Ready(Ok(())),
+        }
+    }
+}
+
+impl AsyncWrite for GracefulShutdownStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        match self.0.as_mut() {
+            Some(stream) => stream.as_mut().poll_write(cx, buf),
+            None => Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::NotConnected,
+                "stream already shut down",
+            ))),
+        }
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match self.0.as_mut() {
+            Some(stream) => stream.as_mut().poll_flush(cx),
+            None => Poll::Ready(Ok(())),
+        }
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match self.0.as_mut() {
+            Some(stream) => stream.as_mut().poll_shutdown(cx),
+            None => Poll::Ready(Ok(())),
+        }
+    }
+}
+
+/// 解析 P2P 来源 / 目的地址（与中继工作连接的 `StartWorkConn` 同口径）。
+async fn p2p_source_meta(
+    src_addr: &str,
+    src_port: u16,
+    dst_addr: &str,
+    dst_port: u16,
+) -> (Option<SocketAddr>, Option<SocketAddr>) {
+    let src = if src_addr.trim().is_empty() || src_port == 0 {
+        None
+    } else {
+        match nfrp_common::util::resolve_addr(&format!("{}:{}", src_addr.trim(), src_port)).await {
+            Ok(a) => Some(a),
+            Err(e) => {
+                debug!("P2P 来源地址 {src_addr}:{src_port} 无法解析，跳过 PROXY 头：{e:#}");
+                None
+            }
+        }
+    };
+    let dst = src.map(|_| {
+        let ip = if dst_addr.trim().is_empty() {
+            "127.0.0.1"
+        } else {
+            dst_addr.trim()
+        };
+        // 目的地址解析失败不该让整条 P2P 流失败：回落到官方默认的 127.0.0.1:0。
+        // （`resolve_addr` 是 async 的，这里在 `src` 的 map 外单独解析更直观。）
+        (ip.to_string(), dst_port)
+    });
+    let dst = match dst {
+        Some((ip, port)) => match nfrp_common::util::resolve_addr(&format!("{ip}:{port}")).await {
+            Ok(a) => Some(a),
+            Err(_) => Some("127.0.0.1:0".parse().expect("硬编码的回落地址必然合法")),
+        },
+        None => None,
+    };
+    (src, dst)
+}
+
+/// 所有 xtcp P2P 流（官方 NatHole / 私有 RTNL）共用的后处理：
+///
+/// 健康检查 → 加密/压缩 → 插件 → 内网连接 + PROXY 头 → 代理级限流。
+///
+/// 与 `work_conn.rs` 的中继路径保持同一套语义；此前私有路径自己写了一份，
+/// 漏掉健康检查、插件与 PROXY 头，导致同一条 xtcp 代理在 P2P 成功时行为
+/// 与中继时不一致。
+#[allow(clippy::too_many_arguments)]
+async fn handle_p2p_stream(
+    stream: nfrp_common::frp::stream::BoxStream,
+    cfg: &ClientConfig,
+    proxy: &ProxyConfig,
+    local_proxy_name: &str,
+    health: &Arc<crate::health::Monitor>,
+    limiter: &Option<Arc<SharedLimiter>>,
+    meta: &P2PStreamMeta,
+) -> Result<()> {
+    if !health.is_healthy(local_proxy_name) {
+        bail!("代理 [{local_proxy_name}] 健康检查未通过，暂不提供服务");
+    }
+    // 官方 xtcp 的 P2P 数据流用 **secretKey** 派生密钥（不是控制通道 token）：
+    // `client/proxy/xtcp.go` 的 `HandleTCPWorkConnection(..., []byte(pxy.cfg.Secretkey))`；
+    // visitor 侧 `wrapVisitorConn` 同样用 `cfg.SecretKey`。
+    let eff_enc = proxy.use_encryption || cfg.use_encryption;
+    let eff_comp = proxy.use_compression || cfg.use_compression;
+    let mut stream = wrap_p2p_data_stream(stream, eff_enc, eff_comp, &proxy.secret_key);
+
+    if let Some(built) = crate::plugin::Plugin::from_proxy(proxy) {
+        let plug = built.with_context(|| format!("代理 [{}] 的插件配置有误", proxy.name))?;
+        let ctx = crate::plugin::Ctx {
+            proxy_name: &meta.wire_proxy_name,
+            src: meta.src,
+        };
+        // 插件路径没有 relay_between 的收尾 shutdown：用 wrapper 保证 QUIC
+        // 上最后一段响应先 finish/flush，再释放 endpoint。
+        let mut stream: nfrp_common::frp::stream::BoxStream =
+            Box::pin(GracefulShutdownStream(Some(stream)));
+        // 插件也跑在这条 P2P 数据流上：限流器同样套上（原先插件在限流前 return）。
+        if let Some(lim) = limiter.clone() {
+            stream = Box::pin(throttle::ThrottledStream::new(stream, lim));
+        }
+        return plug.serve(stream, Vec::new(), &ctx).await;
+    }
+
+    let local_addr = nfrp_common::util::resolve_addr(&proxy.local_addr)
+        .await
+        .with_context(|| format!("解析内网地址 {} 失败", proxy.local_addr))?;
+    let mut local = tokio::net::TcpStream::connect(local_addr)
+        .await
+        .with_context(|| format!("连接内网服务 {local_addr} 失败"))?;
+    local.set_nodelay(true).ok();
+    if let Some(ver) = proxy.proxy_protocol_version() {
+        if let (Some(src), Some(dst)) = (meta.src, meta.dst) {
+            let head = proxy_protocol::encode(&src, &dst, ver)?;
+            local.write_all(&head).await?;
+        }
+    }
+    // 只有非 `server` 模式才由 frpc 限流；server 模式下 P2P 直连没有
+    // frps 流可限（与官方 xtcp 一致），中继回退则走 frps 的 limiter。
+    // limiter 按代理共享（与中继连接同一份额度），不是每条 P2P 流各建一个。
+    let result = match limiter {
+        Some(lim) => throttle::relay_throttled_shared(local, stream, lim.clone()).await,
+        None => nfrp_common::util::relay_between(&mut local, &mut stream).await,
+    };
+    match result {
+        Ok((up, down)) => debug!(proxy = %proxy.name, "P2P 转发结束：上行 {up}B / 下行 {down}B"),
+        Err(e) => debug!(proxy = %proxy.name, "P2P 转发中断：{e}"),
+    }
+    Ok(())
+}
+
+/// provider 侧（私有 RTNL 路径）：收到服务端的 `NatHoleClient` 后打洞，
+/// 成功后交给与官方路径 / 中继路径共用的 [`handle_p2p_stream`]。
 pub async fn serve_as_provider(
     cfg: Arc<ClientConfig>,
     proxy: ProxyConfig,
     m: NatHoleClient,
+    health: Arc<crate::health::Monitor>,
     limiter: Option<Arc<SharedLimiter>>,
 ) -> Result<()> {
     let Some(port) = cfg.p2p_port else {
@@ -442,43 +635,30 @@ pub async fn serve_as_provider(
         .await
         .with_context(|| format!("解析牵线地址 {}:{} 失败", cfg.server_addr, port))?;
 
-    let local_addr = nfrp_common::util::resolve_addr(&proxy.local_addr)
-        .await
-        .with_context(|| format!("解析内网地址 {} 失败", proxy.local_addr))?;
-
     let window = if cfg.xtcp_port_predict {
         cfg.xtcp_predict_window.max(1)
     } else {
         0
     };
     let stream = accept_as_provider(&server_udp, &m.sid, &proxy.secret_key, window).await?;
-    debug!(proxy = %m.proxy_name, local = %local_addr, "P2P 已建立，连接内网服务");
-    let mut local = tokio::net::TcpStream::connect(local_addr)
-        .await
-        .with_context(|| format!("连接内网服务 {local_addr} 失败"))?;
-    local.set_nodelay(true).ok();
-    // P2P 直连没有 frps 中继流：数据面加密 / 压缩必须由提供方按 **secretKey**
-    // 自己包（官方 xtcp 的 `HandleTCPWorkConnection(..., []byte(Secretkey))`），
-    // 与 visitor 侧的 `wrapVisitorConn` 对称。未开启时原样返回。
-    let eff_enc = proxy.use_encryption || cfg.use_encryption;
-    let eff_comp = proxy.use_compression || cfg.use_compression;
-    let stream = wrap_p2p_data_stream(Box::pin(stream), eff_enc, eff_comp, &proxy.secret_key);
-    // 与官方 xtcp 代理一致：P2P 直连没有 frps 中继流，`server` 模式下
-    // frps 的 limiter 无处可套（上游同样如此），客户端也不能自己补限流；
-    // 只有客户端模式（默认 / `client`）在提供方本地执行限速，且 limiter 是
-    // 代理级共享的那一个（同代理的中继连接 / 插件 / 多条 P2P 共用额度）。
-    let result = match limiter {
-        Some(lim) => throttle::relay_throttled_shared(local, stream, lim).await,
-        None => {
-            let mut stream = stream;
-            nfrp_common::util::relay_between(&mut local, &mut stream).await
-        }
+    debug!(proxy = %m.proxy_name, local = %proxy.local_addr, "P2P 已建立，交给共享后处理（健康检查/插件/PROXY/限流）");
+    let (src, dst) = p2p_source_meta(&m.src_addr, m.src_port, &m.dst_addr, m.dst_port).await;
+    let local_proxy_name = nfrp_common::util::strip_user_prefix(&cfg.user, &m.proxy_name);
+    let meta = P2PStreamMeta {
+        wire_proxy_name: m.proxy_name.clone(),
+        src,
+        dst,
     };
-    match result {
-        Ok((up, down)) => debug!(proxy = %m.proxy_name, "P2P 转发结束：上行 {up}B / 下行 {down}B"),
-        Err(e) => debug!(proxy = %m.proxy_name, "P2P 转发中断：{e}"),
-    }
-    Ok(())
+    handle_p2p_stream(
+        Box::pin(stream),
+        &cfg,
+        &proxy,
+        &local_proxy_name,
+        &health,
+        &limiter,
+        &meta,
+    )
+    .await
 }
 
 /// visitor 侧：请服务端牵线并尝试 P2P 直连。
@@ -880,7 +1060,16 @@ pub async fn official_provider(
     let cfg = cfg.clone();
     let proxy = proxy.clone();
     let proxy_name = proxy_name.to_string();
-    let start = start.clone();
+    let mut start = start.clone();
+    // 官方 NatHole 的工作连接 `StartWorkConn` 是空源地址（服务端用
+    // `GetWorkConnFromPool(nil, nil)`）；NFRP 服务端会在配对的 `NatHoleResp`
+    // 里补上 visitor peer（官方服务器不会，字段缺失时保持原行为）。
+    if start.src_addr.trim().is_empty() && !resp.src_addr.trim().is_empty() {
+        start.src_addr = resp.src_addr.clone();
+        start.src_port = resp.src_port;
+        start.dst_addr = resp.dst_addr.clone();
+        start.dst_port = resp.dst_port;
+    }
     let health = health.clone();
     let link = link.clone();
     let limiter = limiter.clone();
@@ -973,61 +1162,20 @@ async fn official_handle_stream(
     link: Arc<crate::link::ServerLink>,
     limiter: Option<Arc<SharedLimiter>>,
 ) -> Result<()> {
-    if !health.is_healthy(&proxy_name) {
-        bail!("代理 [{proxy_name}] 健康检查未通过，暂不提供服务");
-    }
-    // 官方 xtcp 的 P2P 数据流用 **secretKey** 派生密钥（不是控制通道 token）：
-    // `client/proxy/xtcp.go` 的 `HandleTCPWorkConnection(..., []byte(pxy.cfg.Secretkey))`；
-    // visitor 侧 `wrapVisitorConn` 同样用 `cfg.SecretKey`。
-    let eff_enc = proxy.use_encryption || cfg.use_encryption;
-    let eff_comp = proxy.use_compression || cfg.use_compression;
-    let mut stream = wrap_p2p_data_stream(stream, eff_enc, eff_comp, &proxy.secret_key);
-    if let Some(built) = crate::plugin::Plugin::from_proxy(&proxy) {
-        let plug = built.with_context(|| format!("代理 [{}] 的插件配置有误", proxy.name))?;
-        let ctx = crate::plugin::Ctx {
-            proxy_name: &start.proxy_name,
-            src: None,
-        };
-        // 插件也跑在这条 P2P 数据流上：限流器同样套上（原先插件在限流前 return）。
-        if let Some(lim) = limiter.clone() {
-            stream = Box::pin(throttle::ThrottledStream::new(stream, lim));
-        }
-        return plug.serve(stream, Vec::new(), &ctx).await;
-    }
-    let local_addr = nfrp_common::util::resolve_addr(&proxy.local_addr)
-        .await
-        .with_context(|| format!("解析内网地址 {} 失败", proxy.local_addr))?;
-    let mut local = tokio::net::TcpStream::connect(local_addr)
-        .await
-        .with_context(|| format!("连接内网服务 {local_addr} 失败"))?;
-    if let Some(ver) = proxy.proxy_protocol_version() {
-        if !start.src_addr.is_empty() && start.src_port != 0 {
-            let dst_ip = if start.dst_addr.trim().is_empty() {
-                "127.0.0.1".to_string()
-            } else {
-                start.dst_addr.clone()
-            };
-            let src =
-                nfrp_common::util::resolve_addr(&format!("{}:{}", start.src_addr, start.src_port))
-                    .await?;
-            let dst =
-                nfrp_common::util::resolve_addr(&format!("{dst_ip}:{}", start.dst_port)).await?;
-            let head = nfrp_common::proxy_protocol::encode(&src, &dst, ver)?;
-            local.write_all(&head).await?;
-        }
-    }
-    // 只有非 `server` 模式才由 frpc 限流；server 模式下 P2P 直连没有
-    // frps 流可限（与官方 xtcp 一致），中继回退则走 frps 的 limiter。
-    // limiter 按代理共享（与中继连接同一份额度），不是每条 P2P 流各建一个。
-    let result = match limiter {
-        Some(lim) => throttle::relay_throttled_shared(local, stream, lim).await,
-        None => nfrp_common::util::relay_between(&mut stream, &mut local).await,
-    };
-    if let Err(e) = result {
-        debug!(proxy = %proxy.name, "官方 NatHole P2P 转发中断：{e}");
-    }
     let _ = link;
-    Ok(())
+    let (src, dst) = p2p_source_meta(
+        &start.src_addr,
+        start.src_port,
+        &start.dst_addr,
+        start.dst_port,
+    )
+    .await;
+    let meta = P2PStreamMeta {
+        wire_proxy_name: start.proxy_name,
+        src,
+        dst,
+    };
+    handle_p2p_stream(stream, &cfg, &proxy, &proxy_name, &health, &limiter, &meta).await
 }
 
 // ---------------------------------------------------------------------------
@@ -2190,5 +2338,230 @@ mod tests {
             .expect("明文直通不应阻塞")
             .expect("明文直通读取失败");
         assert_eq!(&got, b"raw-bytes");
+    }
+
+    // -----------------------------------------------------------------------
+    // 私有 RTNL P2P provider 的共享后处理（Round 7）
+    // -----------------------------------------------------------------------
+
+    /// 私有路径（无 STUN、默认 nfrp）的 `serve_as_provider` 必须走插件，
+    /// 而不是忽略 `plugin = "static_file"` 去连空的 `local_addr`。
+    #[tokio::test]
+    async fn private_p2p_provider_dispatches_configured_plugin() {
+        let rd = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let rd_addr = rd.local_addr().unwrap();
+        tokio::spawn(mini_rendezvous(rd));
+
+        let dir = std::env::temp_dir().join(format!(
+            "nfrp-p2p-plugin-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("hello.txt"), b"private-p2p-plugin-ok").unwrap();
+
+        let mut cfg = ClientConfig::default();
+        cfg.server_addr = "127.0.0.1".into();
+        cfg.p2p_port = Some(rd_addr.port());
+        cfg.user = "alice".into();
+        let cfg = Arc::new(cfg);
+        let proxy = ProxyConfig {
+            name: "p2p".into(),
+            proxy_type: "xtcp".into(),
+            secret_key: "p2p-sk".into(),
+            plugin: "static_file".into(),
+            plugin_local_path: dir.to_string_lossy().into_owned(),
+            // 插件代理本来就不要求 local_addr；旧私有路径会先解析它并失败。
+            local_addr: String::new(),
+            ..Default::default()
+        };
+        let health = crate::health::Monitor::start(&cfg);
+        let sid = "aaaabbbbccccddddeeeeffff00001111";
+        let provider = tokio::spawn({
+            let cfg = cfg.clone();
+            let proxy = proxy.clone();
+            async move {
+                serve_as_provider(
+                    cfg,
+                    proxy,
+                    NatHoleClient {
+                        proxy_name: "alice.p2p".into(),
+                        sid: sid.into(),
+                        ..Default::default()
+                    },
+                    health,
+                    None,
+                )
+                .await
+            }
+        });
+
+        let mut visitor = connect_as_visitor(&rd_addr, sid, "p2p-sk", Transport::Quic, 0)
+            .await
+            .expect("visitor P2P 建立");
+        visitor
+            .write_all(b"GET /hello.txt HTTP/1.1\r\nHost: p2p\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut resp = Vec::new();
+        let read_res =
+            tokio::time::timeout(Duration::from_secs(5), visitor.read_to_end(&mut resp)).await;
+        let result = tokio::time::timeout(Duration::from_secs(5), provider)
+            .await
+            .expect("provider 任务超时")
+            .expect("provider panic");
+        let read_res = match read_res {
+            Ok(r) => r,
+            Err(_) => panic!("读取插件响应超时；provider result={result:?}"),
+        };
+        if let Err(e) = &read_res {
+            panic!("读取插件响应失败：{e}；provider result={result:?}");
+        }
+        let text = String::from_utf8_lossy(&resp);
+        assert!(
+            text.contains("private-p2p-plugin-ok"),
+            "私有 P2P 路径必须交给 Plugin::from_proxy 的插件处理，实际响应：{text}；provider result={result:?}"
+        );
+        assert!(result.is_ok(), "serve_as_provider 应成功：{result:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 私有路径与官方路径共用 `handle_p2p_stream`：PROXY 头和数据面都必须正确。
+    #[tokio::test]
+    async fn p2p_stream_writes_proxy_protocol_header() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend = listener.local_addr().unwrap();
+        let (header_tx, header_rx) = tokio::sync::oneshot::channel::<String>();
+        let backend_task = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 512];
+            let pos = loop {
+                let n = s.read(&mut tmp).await.unwrap();
+                assert!(n > 0, "后端在收到 PROXY 头前就 EOF");
+                buf.extend_from_slice(&tmp[..n]);
+                if let Some(p) = buf.windows(2).position(|w| w == b"\r\n") {
+                    break p + 2;
+                }
+            };
+            let header = String::from_utf8(buf[..pos].to_vec()).unwrap();
+            let mut payload = buf[pos..].to_vec();
+            while payload.len() < 4 {
+                let n = s.read(&mut tmp).await.unwrap();
+                assert!(n > 0, "后端在收到业务数据前就 EOF");
+                payload.extend_from_slice(&tmp[..n]);
+            }
+            assert_eq!(&payload[..4], b"ping");
+            header_tx.send(header).unwrap();
+            s.write_all(b"pong").await.unwrap();
+        });
+
+        let cfg = ClientConfig::default();
+        let proxy = ProxyConfig {
+            name: "p2p-proxy".into(),
+            proxy_type: "xtcp".into(),
+            secret_key: "sk".into(),
+            local_addr: backend.to_string(),
+            proxy_protocol_version: "v1".into(),
+            ..Default::default()
+        };
+        let health = crate::health::Monitor::start(&cfg);
+        let meta = P2PStreamMeta {
+            wire_proxy_name: "alice.p2p-proxy".into(),
+            src: Some("203.0.113.7:1234".parse().unwrap()),
+            dst: Some("127.0.0.1:9999".parse().unwrap()),
+        };
+        let (mut client, server) = tokio::io::duplex(1024);
+        let limiter: Option<Arc<SharedLimiter>> = None;
+        let task = tokio::spawn(async move {
+            handle_p2p_stream(
+                Box::pin(server),
+                &cfg,
+                &proxy,
+                "p2p-proxy",
+                &health,
+                &limiter,
+                &meta,
+            )
+            .await
+        });
+
+        client.write_all(b"ping").await.unwrap();
+        let mut got = [0u8; 4];
+        tokio::time::timeout(Duration::from_secs(3), client.read_exact(&mut got))
+            .await
+            .expect("等 pong 超时")
+            .expect("读 pong 失败");
+        assert_eq!(&got, b"pong");
+        let header = header_rx.await.expect("后端应发出 PROXY 头");
+        assert_eq!(
+            header.trim_end(),
+            "PROXY TCP4 203.0.113.7 127.0.0.1 1234 9999"
+        );
+        drop(client);
+        let _ = tokio::time::timeout(Duration::from_secs(3), task)
+            .await
+            .expect("handle_p2p_stream 收尾超时")
+            .expect("handle_p2p_stream panic");
+        backend_task.await.unwrap();
+    }
+
+    /// 健康检查不通过时，P2P 流必须在连接内网服务 / 插件之前被拒。
+    #[tokio::test]
+    async fn p2p_stream_health_gate_blocks_unhealthy_proxy() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead_port = listener.local_addr().unwrap().port();
+        drop(listener);
+
+        let mut cfg = ClientConfig::default();
+        let proxy = ProxyConfig {
+            name: "p2p-unhealthy".into(),
+            proxy_type: "xtcp".into(),
+            local_addr: format!("127.0.0.1:{dead_port}"),
+            health_check_type: "tcp".into(),
+            health_check_interval_s: 1,
+            health_check_timeout_s: 1,
+            health_check_max_failed: 1,
+            ..Default::default()
+        };
+        cfg.proxies.push(proxy.clone());
+        let health = crate::health::Monitor::start(&cfg);
+        // 首次探测在 1 秒后执行；等它失败并翻转状态。
+        for _ in 0..50 {
+            if !health.is_healthy("p2p-unhealthy") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(
+            !health.is_healthy("p2p-unhealthy"),
+            "前提：TCP 探针应对关闭的端口判不健康"
+        );
+
+        let (_client, server) = tokio::io::duplex(64);
+        let meta = P2PStreamMeta {
+            wire_proxy_name: "alice.p2p-unhealthy".into(),
+            src: None,
+            dst: None,
+        };
+        let limiter: Option<Arc<SharedLimiter>> = None;
+        let err = handle_p2p_stream(
+            Box::pin(server),
+            &cfg,
+            &proxy,
+            "p2p-unhealthy",
+            &health,
+            &limiter,
+            &meta,
+        )
+        .await
+        .expect_err("不健康的代理必须被健康门挡下");
+        assert!(
+            format!("{err:#}").contains("健康检查未通过"),
+            "错误应说明健康检查失败：{err:#}"
+        );
     }
 }

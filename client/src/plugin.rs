@@ -13,8 +13,11 @@
 //! * HTTP 桥接类：`http2http`、`http2https`、`https2http`、`https2https`、`tls2raw`
 //!   （见 [`crate::plugin_bridge`]）
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::UNIX_EPOCH;
 
 use anyhow::{anyhow, bail, Context, Result};
 use nfrp_common::{config::ProxyConfig, frp::stream::BoxStream, util};
@@ -34,6 +37,7 @@ pub struct Ctx<'a> {
 }
 
 /// 一个客户端插件。
+#[derive(Clone)]
 pub enum Plugin {
     /// HTTP 正向代理：支持 `CONNECT` 隧道与绝对 URI 请求。
     HttpProxy { user: String, passwd: String },
@@ -103,7 +107,7 @@ impl Plugin {
                 }
             }
             "http2http" | "http2https" | "https2http" | "https2https" | "tls2raw" => {
-                crate::plugin_bridge::build(kind.as_str(), p).map(Plugin::Bridge)
+                cached_bridge_plugin(kind.as_str(), p)
             }
             other => Err(anyhow!(
                 "未知插件 [{other}]，支持：http_proxy / socks5 / static_file / unix_domain_socket \
@@ -156,6 +160,125 @@ impl Plugin {
                 util::relay_between(&mut stream, &mut sock).await?;
                 Ok(())
             }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 桥接插件缓存的 TLS 配置
+// ---------------------------------------------------------------------------
+//
+// `Plugin::from_proxy` 会在**每条**工作连接 / P2P 流上被调用（见 work_conn.rs、
+// p2p.rs）。桥接插件如果每次都重新读 `crtPath` / `keyPath` 并重建 rustls
+// `ServerConfig`，会有两个后果：高连接 churn 时每次都在 Tokio 任务里做同步
+// 文件 I/O + 私钥解析；更隐蔽的是 rustls 的 TLS 1.3 session ticket 密钥
+// 随 `ServerConfig` 一起重建，会话复用（resumption）实际上被关掉了。
+//
+// 这里按「代理 + 桥接配置 + 证书文件元数据」缓存构造好的 `Plugin`（其
+// `Bridge` 里持有 `Arc<ServerConfig>`），后续连接只克隆一份轻量句柄。
+// - 证书文件变更（mtime / 大小变化）会自动重建，保留热更新能力；
+// - 新证书临时读不出来时回退到上一次成功加载的配置（与上游 `httpsserver`
+//   的 `Reload` 保留 last usable pair 一致），首次启动仍会照常报错（precheck）；
+// - 缓存有界，避免动态增删代理导致无界增长。
+
+type FileStamp = ((u128, u64), (u128, u64));
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct BridgeFingerprint {
+    proxy: String,
+    kind: String,
+    local_addr: String,
+    host_rewrite: String,
+    extra_headers: Vec<(String, String)>,
+    crt_path: String,
+    key_path: String,
+}
+
+#[derive(Default)]
+struct BridgeCache {
+    /// (配置指纹, 证书文件时间戳) -> 已构造插件
+    built: HashMap<(BridgeFingerprint, Option<FileStamp>), Plugin>,
+    /// 每个配置指纹最近一次成功构造的插件（新证书加载失败时回退）
+    last_good: HashMap<BridgeFingerprint, Plugin>,
+}
+
+fn bridge_cache() -> &'static Mutex<BridgeCache> {
+    static CACHE: OnceLock<Mutex<BridgeCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(BridgeCache::default()))
+}
+
+fn file_stamp(path: &str) -> Option<(u128, u64)> {
+    let meta = std::fs::metadata(path.trim()).ok()?;
+    let modified = meta
+        .modified()
+        .ok()?
+        .duration_since(UNIX_EPOCH)
+        .ok()?
+        .as_nanos();
+    Some((modified, meta.len()))
+}
+
+fn bridge_fingerprint(kind: &str, p: &ProxyConfig) -> BridgeFingerprint {
+    let mut extra_headers: Vec<(String, String)> = p
+        .plugin_request_headers
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    extra_headers.sort();
+    BridgeFingerprint {
+        proxy: p.name.clone(),
+        kind: kind.to_string(),
+        local_addr: p.plugin_local_addr.clone(),
+        host_rewrite: p.plugin_host_header_rewrite.clone(),
+        extra_headers,
+        crt_path: p.plugin_crt_path.trim().to_string(),
+        key_path: p.plugin_key_path.trim().to_string(),
+    }
+}
+
+/// 构造 / 复用桥接插件。`https2*` / `tls2raw` 的入站 TLS 配置被缓存。
+fn cached_bridge_plugin(kind: &str, p: &ProxyConfig) -> Result<Plugin> {
+    let fp = bridge_fingerprint(kind, p);
+    let needs_inbound_tls = matches!(kind, "https2http" | "https2https" | "tls2raw");
+    let stamp = if needs_inbound_tls {
+        match (
+            file_stamp(&p.plugin_crt_path),
+            file_stamp(&p.plugin_key_path),
+        ) {
+            (Some(crt), Some(key)) => Some((crt, key)),
+            _ => None,
+        }
+    } else {
+        None
+    };
+
+    let mut cache = bridge_cache().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(hit) = cache.built.get(&(fp.clone(), stamp)) {
+        return Ok(hit.clone());
+    }
+
+    match crate::plugin_bridge::build(kind, p).map(Plugin::Bridge) {
+        Ok(plugin) => {
+            if cache.built.len() >= 512 {
+                // 极端动态改配置场景下防止无界增长；旧指纹的 last_good 仍保留。
+                cache.built.clear();
+            }
+            cache.built.insert((fp.clone(), stamp), plugin.clone());
+            cache.last_good.insert(fp, plugin.clone());
+            Ok(plugin)
+        }
+        Err(e) => {
+            // 证书被轮换/临时读不到时，保留上一次可用配置（上游 Reload 同语义）。
+            // 首次启动没有 last_good：错误照常上抛，precheck 不会变绿。
+            if let Some(old) = cache.last_good.get(&fp).cloned() {
+                warn!(
+                    proxy = %p.name,
+                    plugin = kind,
+                    "桥接插件证书加载失败，继续使用上次成功加载的 TLS 配置：{e:#}"
+                );
+                return Ok(old);
+            }
+            Err(e)
         }
     }
 }
@@ -1119,6 +1242,88 @@ mod tests {
         accept.await.unwrap();
 
         let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    // -----------------------------------------------------------------------
+    // HTTPS 桥接插件的 TLS 配置缓存
+    // -----------------------------------------------------------------------
+
+    fn bridge_of(p: &ProxyConfig) -> Plugin {
+        match Plugin::from_proxy(p).expect("配了插件就要有结果") {
+            Ok(plugin @ Plugin::Bridge(_)) => plugin,
+            Ok(_) => panic!("应构造出 Bridge 插件"),
+            Err(e) => panic!("桥接插件构造失败：{e:#}"),
+        }
+    }
+
+    fn inbound_tls(plugin: &Plugin) -> std::sync::Arc<rustls::ServerConfig> {
+        match plugin {
+            Plugin::Bridge(b) => b.inbound_tls().expect("入站 TLS 配置").clone(),
+            _ => panic!("不是 Bridge 插件"),
+        }
+    }
+
+    #[test]
+    fn tls_bridge_reuses_tls_config_across_connections_and_reloads_on_cert_change() {
+        use std::time::SystemTime;
+
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "nfrp-plugin-tls-cache-{}-{unique}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let crt = dir.join("crt.pem");
+        let key = dir.join("key.pem");
+        let k1 = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        std::fs::write(&crt, k1.cert.pem()).unwrap();
+        std::fs::write(&key, k1.key_pair.serialize_pem()).unwrap();
+
+        let p = ProxyConfig {
+            name: format!("tls-cache-{unique}"),
+            proxy_type: "xtcp".into(),
+            plugin: "https2http".into(),
+            plugin_local_addr: "127.0.0.1:1".into(),
+            plugin_crt_path: crt.to_string_lossy().into_owned(),
+            plugin_key_path: key.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+
+        // 同一条配置连续构造两次：必须复用同一个 Arc<ServerConfig>（保留 TLS
+        // session ticket 密钥，避免每条连接重新读文件/解析 PEM）。
+        let first = bridge_of(&p);
+        let second = bridge_of(&p);
+        assert!(
+            std::sync::Arc::ptr_eq(&inbound_tls(&first), &inbound_tls(&second)),
+            "同一配置的 HTTPS 桥接插件必须复用已构造的 TLS 配置"
+        );
+
+        // 证书文件变化（mtime/长度变）→ 自动重建，保留 reload 语义。
+        let k2 = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        std::fs::write(&crt, format!("{}\n", k2.cert.pem())).unwrap();
+        std::fs::write(&key, format!("{}\n", k2.key_pair.serialize_pem())).unwrap();
+        let reloaded = bridge_of(&p);
+        assert!(
+            !std::sync::Arc::ptr_eq(&inbound_tls(&first), &inbound_tls(&reloaded)),
+            "crt/key 变更后必须重建 TLS 配置"
+        );
+
+        // 新证书临时读不出来：保留上一次可用配置，而不是让所有新连接失败。
+        let old_key = std::fs::read_to_string(&key).unwrap();
+        std::fs::remove_file(&key).unwrap();
+        let fallback = bridge_of(&p);
+        assert!(
+            std::sync::Arc::ptr_eq(&inbound_tls(&reloaded), &inbound_tls(&fallback)),
+            "证书文件临时不可读时应沿用上次成功加载的 TLS 配置"
+        );
+        std::fs::write(&key, old_key).unwrap();
+
+        let _ = std::fs::remove_file(&crt);
+        let _ = std::fs::remove_file(&key);
         let _ = std::fs::remove_dir(&dir);
     }
 }

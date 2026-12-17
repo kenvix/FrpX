@@ -72,6 +72,7 @@ const UPSTREAM_DIAL_TIMEOUT: Duration = Duration::from_secs(10);
 const UPSTREAM_DIAL_TIMEOUT: Duration = Duration::from_millis(800);
 
 /// 5 个桥接插件共用的实现。
+#[derive(Clone)]
 pub struct Bridge {
     /// 入站是否终止 TLS。`Some` 表示 `https2http` / `https2https` / `tls2raw`。
     in_tls: Option<Arc<rustls::ServerConfig>>,
@@ -148,6 +149,12 @@ impl Bridge {
             extra_headers: c.extra_headers,
             set_x_forwarded: x_forwarded,
         }
+    }
+
+    /// 仅测试用：取得复用的入站 TLS 配置，用来断言缓存命中的是同一个 `Arc`。
+    #[cfg(test)]
+    pub(crate) fn inbound_tls(&self) -> Option<&Arc<rustls::ServerConfig>> {
+        self.in_tls.as_ref()
     }
 
     /// 跑一条工作连接。
