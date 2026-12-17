@@ -108,14 +108,21 @@ impl ServerLink {
                         client_cert_file: &cfg.tls_cert_file,
                         client_key_file: &cfg.tls_key_file,
                     })?;
-                let (endpoint, conn) = frp::quic::connect_with_tls(
-                    &addr,
-                    None,
-                    nfrp_common::nlink::ALPN,
-                    tls_cfg,
-                    server_name,
+                // NLink QUIC 必须给登录阶段内的 TCP 回退留时间：默认重试
+                // 预算约 12.5s，而 login_stage_timeout 默认 10s。这里把
+                // QUIC 尝试限制在 5 秒内，超时即回退 TCP。
+                let (endpoint, conn) = tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    frp::quic::connect_with_tls(
+                        &addr,
+                        None,
+                        nfrp_common::nlink::ALPN,
+                        tls_cfg,
+                        server_name,
+                    ),
                 )
-                .await?;
+                .await
+                .map_err(|_| anyhow!("NLink QUIC 连接超过 5 秒，准备回退 TCP"))??;
                 Ok::<_, anyhow::Error>((addr, endpoint, conn))
             }
             .await;
