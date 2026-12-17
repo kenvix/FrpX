@@ -394,11 +394,15 @@ pub fn parse_server(raw: &str) -> Result<ServerConfig> {
 fn parse_server_rendered(raw: &str) -> Result<ServerConfig> {
     if crate::frp_legacy::is_legacy_ini(raw) {
         let value = crate::frp_legacy::legacy_server_to_value(raw)?;
-        let bind_addr_explicit = value.as_table().is_some_and(|t| {
-            t.get("bind_addr")
-                .and_then(toml::Value::as_str)
-                .is_some_and(|s| !s.is_empty())
-        });
+        // 在转换后的 value 里查不到“显式写了空值”（`put_str` 只在非空时写入），
+        // 所以直接看原始 INI 的 `[common]` 有没有 `bind_addr` 这个键。显式写空
+        // 也算“用户写过 bindAddr”，与 TOML 路径的键存在性判定一致（Round 17）。
+        let bind_addr_explicit = crate::frp_legacy::parse_ini(raw)
+            .and_then(|ini| {
+                ini.section("common")
+                    .map(|section| section.get("bind_addr").is_some())
+            })
+            .unwrap_or(false);
         let web_tls_present = has_tls_table(&value, "webServer");
         let metrics_tls_present = has_tls_table(&value, "metricsServer");
         let mut cfg: ServerConfig = value.try_into()?;
@@ -407,6 +411,8 @@ fn parse_server_rendered(raw: &str) -> Result<ServerConfig> {
         cfg.web_server.tls.present = web_tls_present;
         cfg.metrics_server.tls.present = metrics_tls_present;
         cfg.bind_addr_explicitly_set = bind_addr_explicit;
+        // 官方 `Complete()`：空 / 空白的 bindAddr 归一成 0.0.0.0。
+        cfg.complete();
         validate_server_tls_trust(&cfg)?;
         return Ok(cfg);
     }
@@ -591,6 +597,8 @@ fn parse_server_toml_rendered(raw: &str) -> Result<ServerConfig> {
     let mut cfg: ServerConfig = deserialize_strict(&value, "server")?;
     cfg.unsupported_fields = unsupported;
     cfg.bind_addr_explicitly_set = bind_addr_explicit;
+    // 官方 `Complete()`：空 / 空白的 bindAddr 归一成 0.0.0.0（Round 17）。
+    cfg.complete();
     cfg.web_server.tls.present = web_tls_present;
     cfg.metrics_server.tls.present = metrics_tls_present;
     validate_server_tls_trust(&cfg)?;

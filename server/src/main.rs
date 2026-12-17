@@ -494,11 +494,16 @@ struct BoundPort {
 
 /// 监听口的传输层。
 ///
-/// TCP 与 UDP 的端口空间彼此独立（见 [`validate`]），但两者对**通配地址**的
-/// 绑定语义不同：Linux 的 UDP socket 没有 `SO_REUSEADDR`，通配地址会占住同
-/// 端口的具体地址；TCP listener 走 tokio/mio，Unix 上 mio 会设置
-/// `SO_REUSEADDR`，于是和 Windows 一样允许通配 + 具体地址共存。所以冲突判定
-/// 必须带上传输层，不能共用一条只看地址文本的规则（Round 16）。
+/// TCP 与 UDP 的端口空间彼此独立（见 [`validate`]）：同一个数字端口可以同时
+/// 被 TCP 与 UDP 监听，但同一传输层内同号的两个通配/具体监听会抢同一个 bind。
+///
+/// Round 16 曾以为 Unix 的 TCP listener 走 tokio/mio 且设了 `SO_REUSEADDR`，
+/// 所以能像 Windows 一样允许通配 + 具体地址共存；Round 17 在 WSL2（Linux
+/// kernel 6.18）实测该说法不成立 —— `SO_REUSEADDR` 只解决 `TIME_WAIT`，两个
+/// **活着的** listener 仍会 `EADDRINUSE`。只有 Windows（以及走 Windows 套接字
+/// 栈的 WSL1）允许。因此通配覆盖规则现在按平台（unix vs windows）区分，
+/// 传输层枚举只用于把 TCP / UDP 两组监听口分开比较；保留它也让调用点/测试
+/// 的意图更清楚。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ListenerTransport {
     Tcp,
@@ -525,9 +530,10 @@ fn parse_bind_ip(host: &str) -> Option<std::net::IpAddr> {
     }
 }
 
-/// Unix UDP：通配地址 `wildcard` 是否会在同一端口上占住具体地址 `other`。
+/// Unix：通配地址 `wildcard` 是否会在同一端口上占住具体地址 `other`
+/// （TCP 与 UDP 相同；Round 17 在 WSL2 实测 TCP listener 也如此）。
 #[cfg(unix)]
-fn unix_udp_wildcard_covers(wildcard: std::net::IpAddr, other: std::net::IpAddr) -> bool {
+fn unix_wildcard_covers(wildcard: std::net::IpAddr, other: std::net::IpAddr) -> bool {
     use std::net::IpAddr;
     match wildcard {
         // `0.0.0.0` 只覆盖 IPv4，与 IPv6 具体地址（如 `::1`）可以共存（Linux 实测）。
@@ -539,9 +545,9 @@ fn unix_udp_wildcard_covers(wildcard: std::net::IpAddr, other: std::net::IpAddr)
     }
 }
 
-/// Unix UDP：`wildcard` 是通配地址时，是否与 `other`（IP 或 `localhost`）冲突。
+/// Unix：`wildcard` 是通配地址时，是否与 `other`（IP 或 `localhost`）冲突。
 #[cfg(unix)]
-fn unix_udp_wildcard_and_host(wildcard: &str, other: &str) -> bool {
+fn unix_wildcard_and_host(wildcard: &str, other: &str) -> bool {
     let Some(wc) = parse_bind_ip(wildcard) else {
         return false;
     };
@@ -549,30 +555,30 @@ fn unix_udp_wildcard_and_host(wildcard: &str, other: &str) -> bool {
         return false;
     }
     if let Some(ip) = parse_bind_ip(other) {
-        return unix_udp_wildcard_covers(wc, ip);
+        return unix_wildcard_covers(wc, ip);
     }
     // 其它域名无法静态解析；只对 `localhost` 作确定判断（至少有一个回环地址，
     // 通配会把本族回环占住）。与现有 `hostname_overlaps_ip` 同一保守口径。
     other == "localhost"
 }
 
-/// Unix：UDP 通配 + 同端口具体地址会冲突（先 bind 通配后具体必失败；反向
-/// 虽可能成功，但启动顺序不保证，必须按冲突处理）。
+/// Unix：通配 + 同端口具体地址会冲突（Round 17 在 WSL2 实测 TCP 与 UDP、
+/// 两个方向都会 `EADDRINUSE`；不能假设 bind 顺序）。
 #[cfg(unix)]
-fn udp_wildcard_overlap(a: &str, b: &str) -> bool {
-    unix_udp_wildcard_and_host(a, b) || unix_udp_wildcard_and_host(b, a)
+fn wildcard_overlap(a: &str, b: &str) -> bool {
+    unix_wildcard_and_host(a, b) || unix_wildcard_and_host(b, a)
 }
 
-/// Windows：UDP 实测允许通配 + 具体地址同端口共存（`0.0.0.0` / `::` 与任意
-/// 同端口具体地址都能 bind），与 TCP 一样保持宽松。
+/// Windows：TCP/UDP 实测都允许通配 + 具体地址同端口共存（`0.0.0.0` / `::`
+/// 与任意同端口具体地址都能 bind），保持宽松。
 #[cfg(windows)]
-fn udp_wildcard_overlap(_a: &str, _b: &str) -> bool {
+fn wildcard_overlap(_a: &str, _b: &str) -> bool {
     false
 }
 
 /// 其它平台：没有实测数据时保守按 Unix 语义。
 #[cfg(not(any(unix, windows)))]
-fn udp_wildcard_overlap(a: &str, b: &str) -> bool {
+fn wildcard_overlap(a: &str, b: &str) -> bool {
     use std::net::IpAddr;
     let wild = |wildcard: &str, other: &str| {
         let Some(wc) = parse_bind_ip(wildcard) else {
@@ -592,19 +598,20 @@ fn udp_wildcard_overlap(a: &str, b: &str) -> bool {
 
 /// 两个监听口在同一端口上是否会真正冲突。
 ///
-/// 只按地址文本判断（预检是同步的，不做 DNS 解析），且**按传输层区分**：
+/// 只按地址文本判断（预检是同步的，不做 DNS 解析）：
 /// * 同一个具体 IP / 同一个省略地址 ⇒ 冲突；
 /// * 不同具体 IP（`127.0.0.1` vs `127.0.0.2`，或 IPv4 与 IPv6 具体地址）⇒
 ///   不冲突（TCP/UDP 都可共存，Linux 与 Windows 实测）；
-/// * **TCP** 通配地址 vs 具体地址（`0.0.0.0` vs `127.0.0.1`）⇒ 不冲突：
-///   Windows 可同时 bind；Linux 上 TCP listener 走 tokio/mio，`SO_REUSEADDR`
-///   让通配 + 具体也能共存（Round 16 在 Linux HEAD 上两个方向实测成功）。
-/// * **UDP** 通配地址 vs 具体地址 ⇒ 看平台：
-///   - Windows 允许（Round 16 实测）；
-///   - Unix 会冲突：UDP 没有 `SO_REUSEADDR`，先 bind 通配后具体地址失败
-///     （`0.0.0.0` 覆盖 IPv4；Linux 默认双栈的 `::` 连 IPv4 也覆盖）。
-///     启动顺序不固定（NLink QUIC 先 bind、KCP/p2p/标准 QUIC 后 bind），
-///     所以不能赌“具体先 bind 就能成功”。
+/// * 通配地址 vs 同端口具体地址（`0.0.0.0` vs `127.0.0.1`）⇒ 看平台：
+///   - Windows：TCP/UDP 都允许（Round 16/17 实测）；WSL1 走 Windows 套接字栈，
+///     同样允许；
+///   - Unix：TCP 与 UDP 都会冲突（Round 17 在 WSL2 kernel 6.18 实测 TCP
+///     listener 即使带 `SO_REUSEADDR`，两个活监听同端口仍 `EADDRINUSE`；
+///     `SO_REUSEADDR` 只帮 `TIME_WAIT`）。`0.0.0.0` 覆盖 IPv4 具体地址；
+///     Linux 默认双栈（`net.ipv6.bindv6only=0`）的 `::` 连 IPv4 也覆盖。
+///     启动顺序不固定（NLink QUIC 先 bind、KCP/p2p/标准 QUIC 后 bind；
+///     vhost 可能先于 dashboard / metrics bind），所以不能赌“具体先 bind
+///     就能成功”。
 /// * `localhost` 与回环 IP 视为同一地址；其它域名无法静态确定，按不同地址
 ///   处理（宁可让 bind 自己报冲突，也不误拒合法配置）。
 fn bind_hosts_overlap(a: &str, b: &str, transport: ListenerTransport) -> bool {
@@ -625,11 +632,10 @@ fn bind_hosts_overlap(a: &str, b: &str, transport: ListenerTransport) -> bool {
     if same_address {
         return true;
     }
+    // Round 17：Unix 上 TCP 与 UDP 的通配覆盖规则相同；Windows 两者都宽松。
+    // 传输层只决定调用方拿哪一组监听口（tcp_ports / udp_ports）来比。
     match transport {
-        // TCP 的诀窍是 mio 在 Unix 上设了 SO_REUSEADDR；Windows 本来就允许
-        // 通配 + 具体共存。保持宽松，不误拒官方 frps 能跑的配置。
-        ListenerTransport::Tcp => false,
-        ListenerTransport::Udp => udp_wildcard_overlap(&a, &b),
+        ListenerTransport::Tcp | ListenerTransport::Udp => wildcard_overlap(&a, &b),
     }
 }
 
@@ -682,9 +688,10 @@ fn validate(cfg: &ServerConfig) -> Result<()> {
     // 这些口撞在一起时只有一个能抢到端口，另一个在 bind 时报"地址被占用"，
     // 错误信息完全指不到配置上（尤其是 KCP / QUIC：绑不上只表现为客户端连不上）。
     //
-    // 地址重叠按传输层 + 平台区分（Round 16）：TCP 在 Windows/Linux（mio
-    // 设 SO_REUSEADDR）都允许通配 + 具体同端口；Unix UDP 没有 SO_REUSEADDR，
-    // 通配地址会覆盖同端口同族具体地址（`::` 双栈时连 IPv4 也覆盖）。
+    // 地址重叠按平台区分（Round 17）：Windows 上 TCP/UDP 都允许通配 + 具体
+    // 同端口；Unix 上 TCP 与 UDP 都不允许 —— WSL2 实测 TCP listener 即使带
+    // SO_REUSEADDR 也会 EADDRINUSE，通配地址覆盖同端口同族具体地址（`::`
+    // 双栈时连 IPv4 也覆盖）。
     // 与 startup.rs 同口径：显式 `0` 的 `quic_bind_port` 等价于未配置
     // （不启用独立 QUIC 端口）；`transport_protocol = quic` 时才回落到
     // `bindPort` 的同名 UDP 口。漏掉 `> 0` 过滤会让 `quicBindPort = 0` +
@@ -788,8 +795,8 @@ fn validate(cfg: &ServerConfig) -> Result<()> {
     }
 
     // 同一传输层内，只有真正会抢同一个 bind 的同号端口才算冲突（跨层同号
-    // 允许）。地址重叠规则按传输层 + 平台区分：TCP 允许通配 + 具体地址共存；
-    // Unix UDP 则把通配视为覆盖同族（双栈 `::` 还覆盖 IPv4）地址。
+    // 允许）。地址重叠规则按平台区分：Windows 允许通配 + 具体地址共存；
+    // Unix 上 TCP 与 UDP 都视为通配覆盖同族（双栈 `::` 还覆盖 IPv4）地址。
     check_listener_collisions(&tcp_ports, ListenerTransport::Tcp)?;
     check_listener_collisions(&udp_ports, ListenerTransport::Udp)?;
     if cfg.max_total_conns > 0 && cfg.max_conns_per_client > cfg.max_total_conns {
@@ -1371,9 +1378,9 @@ mod tests {
     /// 之前的 NFRP 都能同时 bind）；只有同一地址（或 `localhost` 与回环 IP）
     /// 才报冲突。覆盖审计给出的两个误拒样例与同地址反例。
     ///
-    /// 本测试里的「通配 + 具体」都是 **TCP** 监听：Windows 与 Unix（mio 设
-    /// `SO_REUSEADDR`）都允许共存。UDP 的 Unix 冲突规则见
-    /// `udp_wildcard_and_specific_same_port_follows_os_bind_semantics`。
+    /// Round 17：本测试里的「通配 + 具体」都是 **TCP** 监听 —— Windows 允许
+    /// 共存，Unix（WSL2 实测，mio 的 `SO_REUSEADDR` 帮不了两个活监听）会冲突。
+    /// UDP 的平台规则见 `udp_wildcard_and_specific_same_port_follows_os_bind_semantics`。
     #[test]
     fn distinct_bind_addresses_may_share_port() {
         // bindAddr = 127.0.0.2，默认 metricsServer.addr = 127.0.0.1，同号。
@@ -1404,20 +1411,43 @@ mod tests {
         c.vhost_http_port = Some(48331);
         c.web_server.addr = "127.0.0.1".into();
         c.web_server.port = 48331;
+        #[cfg(windows)]
         assert!(
             validate(&c).is_ok(),
-            "通配 vhost 与回环面板同号应允许（实测可同时 bind）：{:?}",
+            "Windows 上通配 vhost 与回环面板同号应允许：{:?}",
             validate(&c).err()
         );
+        #[cfg(not(windows))]
+        {
+            let e = validate(&c)
+                .expect_err("Unix 上通配 vhost 与回环面板同号会 EADDRINUSE")
+                .to_string();
+            assert!(
+                e.contains("dashboard_port") && e.contains("vhost_http_port"),
+                "冲突应点名两个配置项：{e}"
+            );
+        }
 
-        // 通配 bindAddr 0.0.0.0 与默认 metrics 127.0.0.1 同号也允许。
+        // 通配 bindAddr 0.0.0.0 与默认 metrics 127.0.0.1 同号：Windows 允许，
+        // Unix 上两个活 listener 会 EADDRINUSE。
         let mut c = cfg();
         c.metrics_server.port = c.frp_bind_port();
+        #[cfg(windows)]
         assert!(
             validate(&c).is_ok(),
-            "通配控制端口与回环 metrics 同号应允许：{:?}",
+            "Windows 上通配控制端口与回环 metrics 同号应允许：{:?}",
             validate(&c).err()
         );
+        #[cfg(not(windows))]
+        {
+            let e = validate(&c)
+                .expect_err("Unix 上通配控制端口与回环 metrics 同号会 EADDRINUSE")
+                .to_string();
+            assert!(
+                e.contains("bind_port") && e.contains("metricsServer.port"),
+                "冲突应点名两个配置项：{e}"
+            );
+        }
 
         // 反例：同一地址上的 dashboard 与 vhost 同号仍必须拦住。
         let mut c = cfg();
@@ -1480,13 +1510,15 @@ mod tests {
         }
     }
 
-    /// Round 16：通配地址 + 同端口具体地址的冲突规则必须按**传输层和平台**
-    /// 区分（Round 15 的 `ia == ib` 规则只在 Windows 上成立）：
+    /// Round 16/17：通配地址 + 同端口具体地址的冲突规则按**平台**区分
+    /// （Round 15 的 `ia == ib` 规则只在 Windows 上成立）：
     ///
     /// * Windows：TCP/UDP 实测都允许通配 + 具体共存；
-    /// * Unix TCP：listener 走 tokio/mio，`SO_REUSEADDR` 让通配 + 具体也能
-    ///   共存（Round 16 在 Linux HEAD 上两个方向都实测启动成功）；
-    /// * Unix UDP：socket 不设 `SO_REUSEADDR`，先 bind 通配后具体地址会失败
+    /// * Unix TCP：Round 17 在 WSL2（Linux kernel 6.18）实测 **不允许** ——
+    ///   listener 走 tokio/mio 虽设了 `SO_REUSEADDR`，但两个活监听同端口仍会
+    ///   `EADDRINUSE`（`SO_REUSEADDR` 只解决 `TIME_WAIT`）；WSL1 走 Windows
+    ///   套接字栈才允许；
+    /// * Unix UDP：socket 不设 `SO_REUSEADDR`，通配 + 具体同端口也会失败
     ///   （`0.0.0.0` 覆盖 IPv4；默认双栈的 `::` 连 IPv4 也覆盖）。NLink QUIC
     ///   先于 KCP/p2p/标准 QUIC bind，所以 Round 15 的宽松规则会让 `--check`
     ///   通过、启动时 KCP bind 失败。
@@ -1546,18 +1578,17 @@ mod tests {
         }
     }
 
-    /// Round 16（Linux）：Unix UDP 通配地址的覆盖范围 —— 同族具体地址全部
-    /// 覆盖；`::` 在默认双栈（`net.ipv6.bindv6only=0`）下连 IPv4 也覆盖；
-    /// `0.0.0.0` 只覆盖 IPv4，与 `::1` 等 IPv6 具体地址可共存。
-    /// 注：`bind_hosts_overlap` 的 TCP 分支仍允许通配 + 具体（mio 设
-    /// `SO_REUSEADDR`），所以同族地址对在 TCP 下不冲突。
+    /// Round 17（Unix）：Unix 通配地址的覆盖范围 —— 同族具体地址全部覆盖；
+    /// `::` 在默认双栈（`net.ipv6.bindv6only=0`）下连 IPv4 也覆盖；`0.0.0.0`
+    /// 只覆盖 IPv4，与 `::1` 等 IPv6 具体地址可共存。Round 17 起 TCP 与 UDP
+    /// 使用同一套通配规则（WSL2 实测 TCP listener 也不能通配 + 具体同端口）。
     #[cfg(unix)]
     #[test]
-    fn unix_udp_wildcard_overlap_matches_linux_bind_semantics() {
+    fn unix_wildcard_overlap_matches_linux_bind_semantics() {
         let udp = ListenerTransport::Udp;
         let tcp = ListenerTransport::Tcp;
 
-        // 同族通配 + 具体：冲突（两个方向都要报）。
+        // 同族通配 + 具体：TCP / UDP 都冲突（两个方向都要报）。
         for (a, b) in [
             ("0.0.0.0", "127.0.0.1"),
             ("127.0.0.1", "0.0.0.0"),
@@ -1567,8 +1598,8 @@ mod tests {
         ] {
             assert!(bind_hosts_overlap(a, b, udp), "Unix UDP {a} vs {b} 应冲突");
             assert!(
-                !bind_hosts_overlap(a, b, tcp),
-                "Unix TCP {a} vs {b} 允许通配 + 具体共存（mio SO_REUSEADDR）"
+                bind_hosts_overlap(a, b, tcp),
+                "Unix TCP {a} vs {b} 也会 EADDRINUSE，必须按冲突处理"
             );
         }
 
@@ -1583,33 +1614,137 @@ mod tests {
                 bind_hosts_overlap(a, b, udp),
                 "Unix UDP 双栈 {a} vs {b} 应冲突"
             );
+            assert!(
+                bind_hosts_overlap(a, b, tcp),
+                "Unix TCP 双栈 {a} vs {b} 应冲突"
+            );
         }
 
         // `0.0.0.0` 不覆盖 IPv6 具体地址：两个方向都能 bind（WSL2 实测）。
         assert!(!bind_hosts_overlap("0.0.0.0", "::1", udp));
         assert!(!bind_hosts_overlap("::1", "0.0.0.0", udp));
+        assert!(!bind_hosts_overlap("0.0.0.0", "::1", tcp));
+        assert!(!bind_hosts_overlap("::1", "0.0.0.0", tcp));
 
         // 不同具体 IP 不冲突。
         assert!(!bind_hosts_overlap("127.0.0.1", "127.0.0.2", udp));
         assert!(!bind_hosts_overlap("127.0.0.1", "::1", udp));
+        assert!(!bind_hosts_overlap("127.0.0.1", "127.0.0.2", tcp));
+        assert!(!bind_hosts_overlap("127.0.0.1", "::1", tcp));
 
-        // 通配 vs localhost：Unix UDP 视为冲突；TCP 不冲突。
+        // 通配 vs localhost：Unix TCP / UDP 都视为冲突。
         assert!(bind_hosts_overlap("0.0.0.0", "localhost", udp));
         assert!(bind_hosts_overlap("::", "localhost", udp));
-        assert!(!bind_hosts_overlap("0.0.0.0", "localhost", tcp));
+        assert!(bind_hosts_overlap("0.0.0.0", "localhost", tcp));
+        assert!(bind_hosts_overlap("::", "localhost", tcp));
 
         // 完全相同 / 同通配仍然冲突。
         assert!(bind_hosts_overlap("0.0.0.0", "0.0.0.0", udp));
         assert!(bind_hosts_overlap("::", "::", udp));
         assert!(bind_hosts_overlap("127.0.0.1", "127.0.0.1", udp));
+        assert!(bind_hosts_overlap("0.0.0.0", "0.0.0.0", tcp));
+        assert!(bind_hosts_overlap("127.0.0.1", "127.0.0.1", tcp));
     }
 
-    /// Round 16（Windows）：Windows 实测允许 TCP/UDP 的通配 + 具体同端口
+    /// Round 17（Unix）：Round 16 误以为 Unix TCP listener 的 `SO_REUSEADDR`
+    /// 允许通配 + 具体同端口共存；WSL2 kernel 6.18 实测两个方向都 EADDRINUSE。
+    /// `--check` 必须在 bind 之前拒绝，否则启动会在第二个 listener 上失败。
+    #[cfg(unix)]
+    #[test]
+    fn unix_tcp_wildcard_and_specific_same_port_is_rejected() {
+        // 审计 fixture 1：loopback 控制端口 + 通配 vhost 同号。
+        let mut c = cfg();
+        c.bind_addr = "127.0.0.1".into();
+        c.proxy_bind_addr = "0.0.0.0".into();
+        c.vhost_http_port = Some(c.frp_bind_port());
+        let e = validate(&c)
+            .expect_err("Unix TCP 通配 vhost + 具体控制端口同号会 EADDRINUSE")
+            .to_string();
+        assert!(
+            e.contains("bind_port") && e.contains("vhost_http_port"),
+            "冲突应点名两个配置项：{e}"
+        );
+
+        // 审计 fixture 2：通配控制端口 0.0.0.0 + 回环 metrics 同号。
+        let mut c = cfg();
+        c.metrics_server.port = c.frp_bind_port();
+        let e = validate(&c)
+            .expect_err("Unix TCP 通配控制端口 + 回环 metrics 同号会 EADDRINUSE")
+            .to_string();
+        assert!(
+            e.contains("bind_port") && e.contains("metricsServer.port"),
+            "冲突应点名两个配置项：{e}"
+        );
+
+        // 审计 fixture 3：loopback 控制端口 + 通配 vhost 与回环面板同号。
+        let mut c = cfg();
+        c.bind_addr = "127.0.0.1".into();
+        c.proxy_bind_addr = "0.0.0.0".into();
+        c.vhost_http_port = Some(48312);
+        c.web_server.addr = "127.0.0.1".into();
+        c.web_server.port = 48312;
+        let e = validate(&c)
+            .expect_err("Unix TCP 通配 vhost + 回环面板同号会 EADDRINUSE")
+            .to_string();
+        assert!(
+            e.contains("dashboard_port") && e.contains("vhost_http_port"),
+            "冲突应点名两个配置项：{e}"
+        );
+    }
+
+    /// Round 17（Linux/WSL2）：真实内核 bind 回归 —— 证明上面的预检规则不是
+    /// 纸上推演：tokio `TcpListener` 在 `0.0.0.0:P` 与 `127.0.0.1:P` 上两个方向
+    /// 都不能同时 listen（即使 mio 设了 `SO_REUSEADDR`），而 `0.0.0.0` 与
+    /// `[::1]` 可共存。WSL1 走 Windows 套接字栈允许共存（见 Round 17 审计），
+    /// 在 WSL1 内核上跳过。
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn linux_tcp_wildcard_vs_specific_same_port_really_conflicts() {
+        fn wsl1_windows_socket_stack() -> bool {
+            std::fs::read_to_string("/proc/sys/kernel/osrelease")
+                .map(|v| v.starts_with("4.4.") && v.contains("Microsoft"))
+                .unwrap_or(false)
+        }
+        if wsl1_windows_socket_stack() {
+            eprintln!("WSL1 走 Windows 套接字栈（允许通配 + 具体共存），跳过 Linux 内核断言");
+            return;
+        }
+
+        // 通配先 bind，再 bind 具体：EADDRINUSE。
+        let first = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
+        let port = first.local_addr().unwrap().port();
+        let err = tokio::net::TcpListener::bind(("127.0.0.1", port))
+            .await
+            .expect_err("0.0.0.0 已监听时 127.0.0.1 同端口应 EADDRINUSE");
+        assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
+        drop(first);
+
+        // 具体先 bind，再 bind 通配：同样 EADDRINUSE（Round 16 以为这里能成功）。
+        let first = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = first.local_addr().unwrap().port();
+        let err = tokio::net::TcpListener::bind(("0.0.0.0", port))
+            .await
+            .expect_err("127.0.0.1 已监听时 0.0.0.0 同端口应 EADDRINUSE");
+        assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
+        drop(first);
+
+        // 对照：0.0.0.0 不覆盖 IPv6 具体地址，两个方向都能 bind。
+        let first = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
+        let port = first.local_addr().unwrap().port();
+        let v6 = tokio::net::TcpListener::bind(("::1", port)).await;
+        match v6 {
+            Ok(v6) => drop(v6),
+            Err(e) => panic!("0.0.0.0 与 [::1] 同端口应可共存：{e}"),
+        }
+        drop(first);
+    }
+
+    /// Round 16/17（Windows）：Windows 实测允许 TCP/UDP 的通配 + 具体同端口
     /// 共存（`0.0.0.0` / `::` 与任意同端口具体地址都能 bind），不能套用
     /// Linux 的 UDP 冲突规则把 Windows 上合法的配置误拒。
     #[cfg(windows)]
     #[test]
-    fn windows_allows_udp_wildcard_and_specific_same_port() {
+    fn windows_allows_wildcard_and_specific_same_port() {
         let udp = ListenerTransport::Udp;
         let tcp = ListenerTransport::Tcp;
         for (a, b) in [
@@ -1635,6 +1770,37 @@ mod tests {
         // 同地址仍然冲突。
         assert!(bind_hosts_overlap("0.0.0.0", "0.0.0.0", udp));
         assert!(bind_hosts_overlap("127.0.0.1", "127.0.0.1", udp));
+
+        // 预检层面：Unix 上会报冲突的三种 TCP 布局在 Windows 上必须放行。
+        let mut c = cfg();
+        c.bind_addr = "127.0.0.1".into();
+        c.proxy_bind_addr = "0.0.0.0".into();
+        c.vhost_http_port = Some(c.frp_bind_port());
+        assert!(
+            validate(&c).is_ok(),
+            "Windows 允许通配 vhost + 具体控制端口同号：{:?}",
+            validate(&c).err()
+        );
+
+        let mut c = cfg();
+        c.metrics_server.port = c.frp_bind_port();
+        assert!(
+            validate(&c).is_ok(),
+            "Windows 允许通配控制端口 + 回环 metrics 同号：{:?}",
+            validate(&c).err()
+        );
+
+        let mut c = cfg();
+        c.bind_addr = "127.0.0.1".into();
+        c.proxy_bind_addr = "0.0.0.0".into();
+        c.vhost_http_port = Some(48312);
+        c.web_server.addr = "127.0.0.1".into();
+        c.web_server.port = 48312;
+        assert!(
+            validate(&c).is_ok(),
+            "Windows 允许通配 vhost + 回环面板同号：{:?}",
+            validate(&c).err()
+        );
     }
 
     /// Round 14：实际启用的 NLink QUIC（`nlink.enable` + `quic` 能力 +
@@ -2092,5 +2258,63 @@ mod tests {
         // 官方驼峰写法也算
         let c = parse_server_toml("bindAddr = \"0.0.0.0\"\n").unwrap();
         assert!(c.bind_addr_explicitly_set, "官方 bindAddr 写法也要认");
+
+        // 显式写空值仍算“用户写过 bind_addr”；归一化后是 0.0.0.0。
+        // 无 token 时必须按“显式对外 + 无认证”拒绝，而不是当作未配置默认值放行。
+        for raw in ["bind_addr = \"\"\n", "bindAddr = \"  \"\n"] {
+            let c = parse_server_toml(raw).unwrap();
+            assert_eq!(c.bind_addr, "0.0.0.0");
+            assert!(
+                c.bind_addr_explicitly_set,
+                "显式空 bind_addr 也要算用户写过：{raw:?}"
+            );
+            let e = validate(&c)
+                .expect_err("空 bindAddr 归一成 0.0.0.0 后，无 token 必须拒绝启动")
+                .to_string();
+            assert!(e.contains("allow_insecure_no_auth"), "{e}");
+        }
+    }
+
+    /// Round 17：`bindAddr = ""` 归一成 `0.0.0.0` 之后，`--check` 看到的是
+    /// 真实会 bind 的通配地址：与回环 `[webServer]` / metrics 同号时按平台
+    /// 判定冲突（Windows 允许 / Unix 冲突），并且不再出现“空 host 只和空
+    /// host 冲突”导致的假绿灯。带 token 以排除无认证策略的干扰。
+    #[test]
+    fn 空bindaddr_归一后参与真实端口冲突检查() {
+        let c = nfrp_common::config::parse_server_toml(
+            "bindAddr = \"\"\nbindPort = 49351\ntoken = \"a-sufficiently-long-token-123456\"\n\
+             [webServer]\naddr = \"127.0.0.1\"\nport = 49351\n",
+        )
+        .unwrap();
+        assert_eq!(c.bind_addr, "0.0.0.0");
+        #[cfg(windows)]
+        assert!(
+            validate(&c).is_ok(),
+            "Windows 上 0.0.0.0 与 127.0.0.1 同端口可共存：{:?}",
+            validate(&c).err()
+        );
+        #[cfg(not(windows))]
+        {
+            let e = validate(&c)
+                .expect_err("归一成 0.0.0.0 后与回环 webServer 同号必须报冲突")
+                .to_string();
+            assert!(
+                e.contains("bind_port") && e.contains("dashboard_port"),
+                "冲突应点名 bind_port 与 dashboard_port：{e}"
+            );
+        }
+
+        // 没有端口冲突时，空 bindAddr 归一后 `--check` 必须通过（Linux 上原先
+        // 也是通过的，但启动会解析 `:port` 失败；现在 check 与 startup 同址）。
+        let c = nfrp_common::config::parse_server_toml(
+            "bindAddr = \"\"\nbindPort = 49351\ntoken = \"a-sufficiently-long-token-123456\"\n",
+        )
+        .unwrap();
+        assert_eq!(c.bind_addr, "0.0.0.0");
+        assert!(
+            validate(&c).is_ok(),
+            "空 bindAddr 归一成 0.0.0.0 后应通过预检：{:?}",
+            validate(&c).err()
+        );
     }
 }

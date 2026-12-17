@@ -144,6 +144,12 @@ impl SshTunnelGatewayConfig {
 #[derive(Clone, Serialize, Deserialize)]
 pub struct ServerConfig {
     /// 监听地址，`0.0.0.0` 表示所有网卡。
+    ///
+    /// Round 17：空串 / 全空白在解析收尾时由 [`Self::complete`] 按官方
+    /// `Complete()` 归一成 `0.0.0.0` —— serde 的 `default` 只在**键不存在**
+    /// 时生效，显式写 `bindAddr = ""`（模板/环境变量渲染出空值的常见结果）
+    /// 原先会原样留下空串，导致 `--check` 通过但 Linux 启动解析 `:port` 失败、
+    /// Windows 只绑定一个链路本地地址。
     #[serde(default = "default_bind_addr")]
     pub bind_addr: String,
 
@@ -819,6 +825,29 @@ impl std::fmt::Debug for ServerConfig {
 }
 
 impl ServerConfig {
+    /// 官方 `Complete()` 的 `bindAddr` 归一化（Round 17）。
+    ///
+    /// 上游 `pkg/config/v1/server.go:112`：
+    /// `c.BindAddr = util.EmptyOr(c.BindAddr, "0.0.0.0")`。
+    /// NFRP 原先只靠 `#[serde(default = "default_bind_addr")]`，它只在键**不存在**
+    /// 时生效；显式写 `bindAddr = ""` 会保留空串 → `--check` 放过，Linux 启动时
+    /// `resolve_addr(":port")` 失败；Windows 则把它解析成一个链路本地主机名地址，
+    /// 只绑一张网卡（IPv4 客户端连不上）。
+    ///
+    /// 在解析收尾调用（TOML 与 legacy INI 都走）：空串 / 全空白归一成 `0.0.0.0`，
+    /// 非空值去掉两侧空白（与 `validate` / startup 里既有 `.trim()` 比较口径一致）。
+    /// **不修改 [`Self::bind_addr_explicitly_set`]**：显式写空值仍算“用户写过
+    /// bindAddr”（无 token 时按对外监听拒绝启动），没写仍是 `false`（走默认值
+    /// 的告警分支）。
+    pub fn complete(&mut self) {
+        let trimmed = self.bind_addr.trim();
+        self.bind_addr = if trimmed.is_empty() {
+            default_bind_addr()
+        } else {
+            trimmed.to_string()
+        };
+    }
+
     /// frp 模式实际监听的端口。
     ///
     /// `bind_port = 0` 按官方 `Complete()` 折算成默认 7000（解析时已归一化；
@@ -1353,5 +1382,56 @@ mod tests {
         assert_eq!(cfg.frp_bind_port(), 7000);
         assert_eq!(cfg.vhost_http_port, None);
         assert_eq!(cfg.kcp_bind_port, None);
+    }
+
+    /// Round 17：官方 `Complete()` 的 `bindAddr` 归一化。
+    ///
+    /// `bindAddr = ""`（或全空白）必须变成 `0.0.0.0`，否则 `--check` 会把配置
+    /// 判成合法，但 Linux 启动解析 `:port` 失败、Windows 只绑定链路本地地址。
+    /// TOML 与 legacy INI 两条解析路径都要归一；非空值两侧的空白也一并去掉。
+    #[test]
+    fn 空或空白的_bindaddr_归一成_0_0_0_0() {
+        for raw in [
+            "bindAddr = \"\"\nbindPort = 48360\n",
+            "bindAddr = \"   \\t  \"\nbindPort = 48360\n",
+            "bind_addr = \"\"\nbind_port = 48360\n",
+        ] {
+            let cfg = crate::config::parse_server_toml(raw).expect("解析应当成功");
+            assert_eq!(cfg.bind_addr, "0.0.0.0", "输入 {raw:?}");
+            assert_eq!(cfg.effective_proxy_bind_addr(), "0.0.0.0");
+            assert!(
+                cfg.bind_addr_explicitly_set,
+                "显式写空 bindAddr 仍算用户写过：{raw:?}"
+            );
+        }
+
+        // 非空值两侧空白去掉，避免带着空格去 resolve。
+        let cfg =
+            crate::config::parse_server_toml("bindAddr = \" 127.0.0.1 \"\n").expect("解析应当成功");
+        assert_eq!(cfg.bind_addr, "127.0.0.1");
+        assert!(cfg.bind_addr_explicitly_set);
+
+        // 没写 bindAddr：取默认值 0.0.0.0，但不算“用户显式写过”。
+        let cfg = crate::config::parse_server_toml("bindPort = 48360\n").expect("解析应当成功");
+        assert_eq!(cfg.bind_addr, "0.0.0.0");
+        assert!(!cfg.bind_addr_explicitly_set);
+    }
+
+    /// Round 17：旧版 INI 的 `bind_addr =`（空值）同样要归一成 `0.0.0.0`，
+    /// 并且“用户确实写了这一行”仍要算显式 —— 与 TOML 路径同一口径。
+    #[test]
+    fn 旧版_ini_空_bindaddr_也归一且保留显式语义() {
+        for raw in [
+            "[common]\nbind_addr =\nbind_port = 48360\n",
+            "[common]\nbind_addr =   \nbind_port = 48360\n",
+        ] {
+            let cfg = crate::config::parse_server(raw).expect("INI 解析");
+            assert_eq!(cfg.bind_addr, "0.0.0.0", "输入 {raw:?}");
+            assert!(cfg.bind_addr_explicitly_set, "输入 {raw:?}");
+        }
+
+        let cfg = crate::config::parse_server("[common]\nbind_port = 48360\n").expect("INI 解析");
+        assert_eq!(cfg.bind_addr, "0.0.0.0");
+        assert!(!cfg.bind_addr_explicitly_set);
     }
 }

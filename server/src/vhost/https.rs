@@ -19,7 +19,7 @@ use nfrp_common::frp::{
     conn::FrpConn,
     msg::{FrpMessage, StartWorkConn},
 };
-use tokio::{io::AsyncWriteExt, net::TcpStream};
+use tokio::io::AsyncWriteExt;
 use tracing::{debug, warn};
 
 use crate::{pool::ConnSlot, registry::Registry};
@@ -32,13 +32,16 @@ use super::{
 // ---------------------------------------------------------------------------
 // HTTPS：SNI 嗅探 + 原样透传
 // ---------------------------------------------------------------------------
-pub(super) async fn handle_https(
-    mut visitor: TcpStream,
+pub(super) async fn handle_https<S>(
+    mut visitor: S,
     peer: SocketAddr,
     table: Arc<VhostTable>,
     _port: u16,
     registry: Arc<Registry>,
-) -> Result<()> {
+) -> Result<()>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
     // 读出 ClientHello（返回原始字节，之后要原样转发给内网服务）
     let (sni, hello_bytes) = tokio::time::timeout(
         std::time::Duration::from_secs(30),
@@ -171,8 +174,8 @@ mod tests {
         rec
     }
 
-    /// 起一个 loopback TCP 连接并把它交给 `handle_https`（生产签名是具体的
-    /// `TcpStream`，不像 `handle_http` 那样泛型化）。
+    /// 起一个 loopback TCP 连接并把它交给 `handle_https`（Round 17 起与
+    /// `handle_http` 一样泛型化，主端口 mux 可传入带前缀的 `PrefixedStream`）。
     async fn spawn_https(
         table: Arc<VhostTable>,
         registry: Arc<Registry>,

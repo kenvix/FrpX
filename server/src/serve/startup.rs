@@ -22,7 +22,10 @@ use std::{
 use anyhow::{Context, Result};
 use nfrp_common::{
     config::{is_quic, ServerConfig},
-    frp::{self, stream::BoxStream},
+    frp::{
+        self,
+        stream::{BoxStream, PrefixedStream},
+    },
     util,
 };
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
@@ -241,7 +244,8 @@ impl Drop for StartupTasks {
 ///
 /// 官方 `server/service.go:221-232` 只在 `bindAddr == proxyBindAddr` 且端口
 /// 相同才打开 `httpMuxOn` / `httpsMuxOn`，随后把 HTTP / HTTPS 虚拟主机挂到
-/// 主 `muxer` 上（`:311-332`）。这里用 `TcpStream::peek` 做首字节分流。
+/// 主 `muxer` 上（`:311-332`）。这里读走最多 [`MUX_HEAD_NEED`] 字节的首部
+/// 前缀判定，再用 [`PrefixedStream`] 原样还给下游（Round 17）。
 #[derive(Clone)]
 struct MuxedVhost {
     table: Arc<VhostTable>,
@@ -269,47 +273,46 @@ impl MainPortMux {
 /// 字节之内，凑够再判定就不会被 TCP 分段（`P` + `OST`、split h2c 等）骗过。
 const MUX_HEAD_NEED: usize = super::conn::WS_PREFIX.len();
 
-/// 读主端口首部最多 24 字节（`peek` 不消费数据，判定后原样交给处理函数）。
+/// 从主端口读走最多 [`MUX_HEAD_NEED`] 字节的首部前缀。
 ///
-/// Round 16 修两处：
-/// * 旧实现只在首字节是 `G` 时继续等到 WebSocket 前缀长度；其它首字节一
-///   次 `peek` 就返回。现在统一等到至少 [`MUX_HEAD_NEED`] 字节再分类，
-///   于是 `P` + `OST`、`T` + `RACE`、split h2c 都能拿到完整 3 字节前缀。
-/// * 旧循环只把**单次** `peek` 包在 `timeout_at` 里：一旦 1–10 个 `G` 开头
-///   字节已在缓冲区，`peek` 每次立刻 ready，deadline 永远轮不到，循环会
-///   无限空转（对端 EOF 也看不见）。现在在循环内显式检查总 deadline。
+/// # 为什么是「读走 + 回放」而不是 `peek`
 ///
-/// 不足 [`MUX_HEAD_NEED`] 时的返回值只有两种原因：对端 EOF（空 Vec）或总
-/// 超时（已收到的残片）。`peek` 不消费数据，所以缓冲区有字节时看不到 FIN；
-/// 由总 deadline 兜底，调用方会把残片直接关连接（见 [`dispatch_main_conn`]）。
-async fn peek_main_head(stream: &TcpStream, timeout: Duration) -> std::io::Result<Vec<u8>> {
-    let mut buf = [0u8; 24];
-    let deadline = tokio::time::Instant::now() + timeout;
+/// Round 16 为修“`peek` 在缓冲已有 1–9 字节时死循环”加了一个 2ms 的
+/// `sleep_until` 轮询；`peek` 是**水平触发**的，缓冲里有字节就立刻返回，
+/// 于是每个只发了 1–9 字节半截首部的连接每秒要醒来约 620 次（未认证即可
+/// 把 CPU 打满 —— Round 17 实测）。这里改成和官方 golib mux 的
+/// `io.ReadFull` 一样**真正消费**这些字节：
+///
+/// * `read` 只在 socket 就绪时被唤醒；对端不发数据时任务挂在 reactor 上，
+///   没有定时器、没有空转（[`read_main_head`] 的 poll 次数测试守着）；
+/// * 所有 `read` 共享同一个**总** deadline（`timeout_at(deadline, ..)`），
+///   慢速滴流也不能把 10 秒拖成无限；
+/// * 读到 EOF 立刻返回已读到的残片（`read` 会消费完缓冲后再看到 FIN，
+///   不像 `peek` 那样有字节时永远看不到 EOF）；
+/// * 返回的前缀交给调用方包进 [`PrefixedStream`]，按原顺序回放给
+///   `handle_conn` / vhost，**一个字节都不会丢**。
+///
+/// 返回长度不足 [`MUX_HEAD_NEED`] 只有两种原因：对端 EOF 或总超时。调用方
+/// 直接关连接（见 [`dispatch_main_conn`]）。
+async fn read_main_head<R>(stream: &mut R, timeout: Duration) -> std::io::Result<Vec<u8>>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    use tokio::io::AsyncReadExt;
+
+    let mut buf = [0u8; MUX_HEAD_NEED];
     let mut got = 0usize;
-    loop {
-        if tokio::time::Instant::now() >= deadline {
-            return Ok(buf[..got].to_vec());
-        }
-        match tokio::time::timeout_at(deadline, stream.peek(&mut buf)).await {
-            Ok(Ok(0)) => return Ok(Vec::new()),
-            Ok(Ok(n)) => {
-                got = n;
-                if n >= MUX_HEAD_NEED {
-                    return Ok(buf[..n].to_vec());
-                }
-            }
+    let deadline = tokio::time::Instant::now() + timeout;
+    while got < MUX_HEAD_NEED {
+        match tokio::time::timeout_at(deadline, stream.read(&mut buf[got..])).await {
+            Ok(Ok(0)) => break,
+            Ok(Ok(n)) => got += n,
             Ok(Err(e)) => return Err(e),
-            Err(_) => return Ok(buf[..got].to_vec()),
+            // 总 deadline 到了：返回已读到的残片，由调用方关连接。
+            Err(_) => break,
         }
-        // `peek` 是水平触发的：缓冲区里已有字节时会立刻再次返回同一批数据。
-        // 必须自己让出执行权，但既不能忙等，也不能睡过总 deadline。
-        let now = tokio::time::Instant::now();
-        if now >= deadline {
-            return Ok(buf[..got].to_vec());
-        }
-        let wake = std::cmp::min(deadline, now + Duration::from_millis(2));
-        tokio::time::sleep_until(wake).await;
     }
+    Ok(buf[..got].to_vec())
 }
 
 /// 首部是否像 HTTP/1.x 请求（或 h2c preface）。
@@ -335,6 +338,9 @@ fn looks_like_http_request(head: &[u8]) -> bool {
 /// 首部不足 [`MUX_HEAD_NEED`] 字节（EOF / 超时）时直接关闭连接：官方 golib
 /// mux 的 `io.ReadFull` 失败路径也是 `conn.Close()`；不能把残片交给 frp 解析
 /// 器或 HTTP vhost（后者的读头超时是 60 秒）。
+///
+/// 分类用的前缀已经被 [`read_main_head`] 从 socket 读走，因此交给 vhost /
+/// `handle_conn` 的流都必须先在前面套一层 [`PrefixedStream`]，否则首部会丢。
 async fn dispatch_main_conn(
     stream: TcpStream,
     peer: std::net::SocketAddr,
@@ -348,47 +354,44 @@ async fn dispatch_main_conn(
 
 /// [`dispatch_main_conn`] 的可注入超时版本（测试用；生产固定 `PROBE_TIMEOUT`）。
 async fn dispatch_main_conn_with_timeout(
-    stream: TcpStream,
+    mut stream: TcpStream,
     peer: std::net::SocketAddr,
     cfg: Arc<ServerConfig>,
     registry: Arc<Registry>,
     mux: MainPortMux,
     timeout: Duration,
 ) -> Result<()> {
-    let head = peek_main_head(&stream, timeout)
+    let head = read_main_head(&mut stream, timeout)
         .await
         .context("读取主端口首部失败")?;
     if head.len() < MUX_HEAD_NEED {
-        // EOF 或总超时：首部不足以分类（`peek` 不消费，缓冲有字节时看不见 FIN，
-        // 所以 `GET /` + 对端关闭也要等满总 deadline 才会走到这里）。
+        // EOF 或总超时：首部不足以分类。`read` 消费数据，所以 EOF 能立刻看到；
+        // 对端保持打开时则由总 deadline 兜底。
         debug!(%peer, got = head.len(), "主端口首部不完整，关闭连接");
         return Ok(());
     }
-    if head[0] == 0x16 {
-        if let Some(h) = &mux.https {
-            return crate::vhost::serve_conn(
-                stream,
-                peer,
-                h.table.clone(),
-                h.port,
-                h.opts.clone(),
-                registry,
-            )
-            .await;
-        }
+    let muxed = if head[0] == 0x16 {
+        mux.https.as_ref()
     } else if !head.starts_with(super::conn::WS_PREFIX) && looks_like_http_request(&head) {
-        if let Some(h) = &mux.http {
-            return crate::vhost::serve_conn(
-                stream,
-                peer,
-                h.table.clone(),
-                h.port,
-                h.opts.clone(),
-                registry,
-            )
-            .await;
-        }
+        mux.http.as_ref()
+    } else {
+        None
+    };
+    if let Some(h) = muxed {
+        let stream = PrefixedStream::new(head, stream);
+        return crate::vhost::serve_conn(
+            stream,
+            peer,
+            h.table.clone(),
+            h.port,
+            h.opts.clone(),
+            registry,
+        )
+        .await;
     }
+    // 其余流量（frp 明文 / 自定义 TLS 首字节 0x17 / WebSocket）回到原入口；
+    // 已读走的前缀必须原样回放。
+    let stream = PrefixedStream::new(head, stream);
     handle_conn(stream, peer, cfg, registry).await
 }
 
@@ -1198,7 +1201,27 @@ pub fn ensure_protocol(cfg: &ServerConfig) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::pin::Pin;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::{Context as TaskContext, Poll};
+    use tokio::io::{AsyncRead, ReadBuf};
+
+    /// `poll_read` 计数包装：验证半截首部等待是 readiness 驱动，不是定时轮询。
+    struct PollCountingReader<R> {
+        inner: R,
+        polls: Arc<AtomicUsize>,
+    }
+
+    impl<R: AsyncRead + Unpin> AsyncRead for PollCountingReader<R> {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut TaskContext<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            self.polls.fetch_add(1, Ordering::SeqCst);
+            Pin::new(&mut self.inner).poll_read(cx, buf)
+        }
+    }
 
     /// Round 10：主控制监听的 `accept` 遇到一次瞬时错误（如 EMFILE /
     /// WSAECONNRESET）时，必须退避后继续 accept，而不是让 `serve_on_with`
@@ -1396,12 +1419,13 @@ mod tests {
         }
     }
 
-    /// Round 16：短 `G` 前缀（`GET /`，不足 10 字节）必须遵守**总** deadline。
+    /// Round 16/17：短 `G` 前缀（`GET /`，不足 10 字节）必须遵守**总** deadline。
     ///
-    /// 旧实现只把单次 `peek` 包在 `timeout_at` 里；已缓冲的 5 字节让 `peek`
-    /// 每次立刻 ready，deadline 永远轮不到，循环 2ms 空转到天荒地老。
+    /// Round 16 的旧实现只把单次 `peek` 包在 `timeout_at` 里；已缓冲的 5 字节
+    /// 让 `peek` 每次立刻 ready，只能每 2ms 醒来空转。现在 `read_main_head`
+    /// 真正消费这 5 字节，然后挂在 socket 就绪上直到总 deadline。
     #[tokio::test]
-    async fn mux_peek_short_g_prefix_honors_total_timeout() {
+    async fn mux_read_short_g_prefix_honors_total_timeout() {
         use tokio::io::AsyncWriteExt;
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1411,14 +1435,14 @@ mod tests {
             // 保持连接打开，不再发送剩余字节。
             tokio::time::sleep(Duration::from_secs(30)).await;
         });
-        let (stream, _) = listener.accept().await.unwrap();
+        let (mut stream, _) = listener.accept().await.unwrap();
         let started = std::time::Instant::now();
         let res = tokio::time::timeout(
             Duration::from_millis(600),
-            peek_main_head(&stream, Duration::from_millis(100)),
+            read_main_head(&mut stream, Duration::from_millis(100)),
         )
         .await
-        .expect("peek_main_head 必须遵守总 deadline（旧实现会一直空转）");
+        .expect("read_main_head 必须遵守总 deadline（旧实现会一直空转）");
         assert_eq!(
             res.unwrap(),
             b"GET /",
@@ -1426,17 +1450,16 @@ mod tests {
         );
         assert!(
             started.elapsed() < Duration::from_millis(600),
-            "100ms 的总 deadline 不能被 2ms 空转绕过：实际 {:?}",
+            "100ms 的总 deadline 不能被拖长：实际 {:?}",
             started.elapsed()
         );
         client.abort();
     }
 
-    /// Round 16：客户端写 `GET /` 后关闭，旧 `peek_main_head` 仍会无限空转
-    /// （`peek` 看到的是缓冲数据而不是 0）。`peek` 不消费数据，所以缓冲有字节
-    /// 时看不到 FIN；必须靠总 deadline 返回，由 dispatch 关闭连接。
+    /// Round 17：客户端写 `GET /` 后关闭 —— `read` 消费完 5 字节后会立刻读到
+    /// FIN（`Ok(0)`），不必像 `peek` 那样等到总 deadline。EOF 必须尽早关连接。
     #[tokio::test]
-    async fn mux_peek_short_g_prefix_with_eof_returns_by_deadline() {
+    async fn mux_read_short_g_prefix_with_eof_returns_promptly() {
         use tokio::io::AsyncWriteExt;
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1446,22 +1469,28 @@ mod tests {
             s.shutdown().await.unwrap();
             drop(s);
         });
-        let (stream, _) = listener.accept().await.unwrap();
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let started = std::time::Instant::now();
         let res = tokio::time::timeout(
             Duration::from_millis(600),
-            peek_main_head(&stream, Duration::from_millis(100)),
+            read_main_head(&mut stream, Duration::from_millis(500)),
         )
         .await
-        .expect("客户端写 5 字节并关闭后，peek_main_head 仍必须按总 deadline 返回");
+        .expect("客户端写 5 字节并关闭后必须返回，不能挂住");
         assert_eq!(res.unwrap(), b"GET /");
+        assert!(
+            started.elapsed() < Duration::from_millis(300),
+            "EOF 应立即返回，不应等满 500ms 总 deadline：实际 {:?}",
+            started.elapsed()
+        );
         let _ = client.await;
     }
 
-    /// Round 16：方法前缀跨 TCP 分段（`P` + `OST`、`T` + `RACE`、`PRI` + h2c
+    /// Round 16/17：方法前缀跨 TCP 分段（`P` + `OST`、`T` + `RACE`、`PRI` + h2c
     /// 其余部分……）时，必须等够 10 字节再判定，不能拿首段的一两个字节去匹配
     /// 完整方法串。
     #[tokio::test]
-    async fn mux_peek_waits_for_split_three_byte_method_prefix() {
+    async fn mux_read_head_waits_for_split_three_byte_method_prefix() {
         use tokio::io::AsyncWriteExt;
         let cases: Vec<(Vec<u8>, Vec<u8>)> = vec![
             (
@@ -1508,15 +1537,15 @@ mod tests {
             let client = tokio::spawn(async move {
                 let mut s = TcpStream::connect(addr).await.unwrap();
                 s.write_all(&first).await.unwrap();
-                // 强制首段单独成包，留给 peek 一个 < 3 / < 10 字节的窗口。
+                // 强制首段单独成包，留给 read_main_head 一个 < 3 / < 10 字节的窗口。
                 tokio::time::sleep(Duration::from_millis(30)).await;
                 s.write_all(&rest).await.unwrap();
                 tokio::time::sleep(Duration::from_millis(100)).await;
             });
-            let (stream, _) = listener.accept().await.unwrap();
+            let (mut stream, _) = listener.accept().await.unwrap();
             let head = tokio::time::timeout(
                 Duration::from_secs(2),
-                peek_main_head(&stream, Duration::from_secs(2)),
+                read_main_head(&mut stream, Duration::from_secs(2)),
             )
             .await
             .expect("等分段首部超时")
@@ -1533,6 +1562,98 @@ mod tests {
             );
             client.abort();
         }
+    }
+
+    /// Round 17：被 `read_main_head` 消费的前缀必须经 [`PrefixedStream`]
+    /// 原样回放，不能丢字节、不能重复。
+    #[tokio::test]
+    async fn mux_read_head_prefix_is_replayed_without_losing_bytes() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (mut client, mut server) = tokio::io::duplex(64);
+        client.write_all(b"ABCDEFGHIJKLMNOPQRST").await.unwrap();
+        let head = read_main_head(&mut server, Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert_eq!(head, b"ABCDEFGHIJ");
+        let mut replay = PrefixedStream::new(head, server);
+        // 下游看到的是完整字节流：先是回放的前缀，再是 socket 里剩余的数据。
+        let mut all = [0u8; 20];
+        replay.read_exact(&mut all).await.unwrap();
+        assert_eq!(&all[..10], b"ABCDEFGHIJ", "回放的前缀不能丢/不能变");
+        assert_eq!(&all[10..], b"KLMNOPQRST", "前缀之后的字节不能被读丢");
+    }
+
+    /// Round 17：半截首部（1–9 字节）必须由 socket 就绪唤醒，不能每 2ms 轮询。
+    /// 用计数的 `AsyncRead` 包住 `duplex`：对端 80ms 后才补齐剩余 9 字节，
+    /// 新实现只应 `poll_read` 两三次；旧的 2ms 循环会 poll 约 40 次。
+    #[tokio::test]
+    async fn mux_read_head_polls_on_readiness_not_2ms_timer() {
+        use tokio::io::AsyncWriteExt;
+        let (mut client, server) = tokio::io::duplex(64);
+        let polls = Arc::new(AtomicUsize::new(0));
+        let mut reader = PollCountingReader {
+            inner: server,
+            polls: polls.clone(),
+        };
+        let task = tokio::spawn(async move {
+            let head = read_main_head(&mut reader, Duration::from_secs(2))
+                .await
+                .unwrap();
+            (head, polls)
+        });
+        client.write_all(b"A").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        client.write_all(b"BCDEFGHIJ").await.unwrap();
+        let (head, polls) = task.await.unwrap();
+        assert_eq!(head, b"ABCDEFGHIJ");
+        let n = polls.load(Ordering::SeqCst);
+        assert!(
+            n <= 4,
+            "1 字节半截首部不应每 2ms 轮询：80ms 内只应 poll_read {n} 次"
+        );
+    }
+
+    /// Round 17：逐字节慢速滴流不能不断“续命”—— 所有 `read` 必须共享一个总
+    /// deadline。150ms 内只收到 3–4 字节时应按 deadline 返回残片，而不是等凑满
+    /// 10 字节（那需要 >400ms）。
+    #[tokio::test]
+    async fn mux_read_head_total_deadline_bounds_slow_trickle() {
+        use tokio::io::AsyncWriteExt;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = tokio::spawn(async move {
+            let mut s = TcpStream::connect(addr).await.unwrap();
+            for b in b"GET / HTTP" {
+                if s.write_all(&[*b]).await.is_err() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(45)).await;
+            }
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        });
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let started = std::time::Instant::now();
+        let head = tokio::time::timeout(
+            Duration::from_secs(2),
+            read_main_head(&mut stream, Duration::from_millis(150)),
+        )
+        .await
+        .expect("总 deadline 必须生效，滴流不能拖住")
+        .unwrap();
+        let elapsed = started.elapsed();
+        assert!(
+            head.len() < MUX_HEAD_NEED,
+            "150ms 内应还没凑满 10 字节：{head:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(800),
+            "总 deadline 150ms 不能被逐字节到达不断续命：实际 {elapsed:?}"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(100),
+            "应至少等到接近总 deadline：实际 {elapsed:?}"
+        );
+        client.abort();
     }
 
     async fn mux_probe(port: u16, parts: &[&[u8]]) -> String {
@@ -1692,7 +1813,7 @@ mod tests {
                 cfg,
                 Arc::new(Registry::unlimited()),
                 http_mux_for(addr.port()),
-                Duration::from_millis(120),
+                Duration::from_millis(400),
             )
             .await
         });
@@ -1717,10 +1838,17 @@ mod tests {
             ),
         }
         let elapsed = started.elapsed();
-        assert!(
-            elapsed >= Duration::from_millis(60),
-            "应等总 deadline（120ms）再关闭，实际 {elapsed:?}"
-        );
+        if close_client_after_write {
+            assert!(
+                elapsed < Duration::from_millis(250),
+                "EOF 应立即感知并关闭，不能等满 400ms deadline：实际 {elapsed:?}"
+            );
+        } else {
+            assert!(
+                elapsed >= Duration::from_millis(250),
+                "对端保持打开时应等总 deadline（400ms）再关闭，实际 {elapsed:?}"
+            );
+        }
         let res = tokio::time::timeout(Duration::from_secs(1), server)
             .await
             .expect("dispatch 应按总 deadline 返回")
@@ -1728,13 +1856,11 @@ mod tests {
         assert!(res.is_ok(), "超时/EOF 关连接应返回 Ok：{res:?}");
     }
 
-    /// Round 16 e2e：短 `G` 前缀（`GET /`）+ 对端保持打开 / 对端关闭（EOF）
-    /// 两种场景都必须在总 deadline 后关闭连接，不能无限占着任务+fd。
-    ///
-    /// 说明：`peek` 不消费数据，缓冲有 5 字节时看不到 FIN；两种情况都靠总
-    /// deadline 兜底（与官方 golib mux `io.ReadFull` 超时后 `conn.Close()` 同效）。
+    /// Round 16/17 e2e：短 `G` 前缀（`GET /`）+ 对端保持打开 / 对端关闭（EOF）。
+    /// 保持打开时等总 deadline 后关闭；已关闭时 `read` 消费完 5 字节立刻看到
+    /// FIN，必须马上关，不能像旧 `peek` 那样白等到 deadline。
     #[tokio::test]
-    async fn mux_dispatch_closes_short_g_prefix_after_deadline() {
+    async fn mux_dispatch_closes_short_g_prefix_on_timeout_and_eof() {
         short_g_connection_closes(false).await;
         short_g_connection_closes(true).await;
     }

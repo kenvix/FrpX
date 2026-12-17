@@ -15,7 +15,7 @@
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpListener;
 use tracing::{debug, info, warn};
 
 use crate::registry::Registry;
@@ -89,6 +89,10 @@ pub async fn run_vhost(
     loop {
         match listener.accept().await {
             Ok((stream, peer)) => {
+                // 主端口 mux 路径在 accept 循环里已设；独立 vhost 监听也要设，
+                // 否则小响应会被 Nagle + delayed ACK 拖慢（原先在 handle_conn
+                // 里对具体的 TcpStream 设置，Round 17 泛型化后挪到这里）。
+                stream.set_nodelay(true).ok();
                 let table = table.clone();
                 let registry = registry.clone();
                 let opts = opts.clone();
@@ -112,14 +116,17 @@ pub async fn run_vhost(
 /// 独立 vhost 监听（[`run_vhost`]）与 Round 15 的 `bindPort` HTTP/HTTPS
 /// 复用监听（`startup.rs` 在首字节嗅探后调用）共用这一入口：两条路径的
 /// ACL、审计与协议处理必须完全一致，不能只在独立端口上做访问控制。
-pub(crate) async fn serve_conn(
-    visitor: TcpStream,
+pub(crate) async fn serve_conn<S>(
+    visitor: S,
     peer: SocketAddr,
     table: Arc<VhostTable>,
     port: u16,
     opts: VhostOpts,
     registry: Arc<Registry>,
-) -> Result<()> {
+) -> Result<()>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
     // **数据面也要过 ACL**。
     //
     // 与 `serve.rs::proxy_accept_loop` 同一处修复：vhost 端口
@@ -143,15 +150,17 @@ pub(crate) async fn serve_conn(
     handle_conn(visitor, peer, table, port, opts, registry).await
 }
 
-async fn handle_conn(
-    visitor: TcpStream,
+async fn handle_conn<S>(
+    visitor: S,
     peer: SocketAddr,
     table: Arc<VhostTable>,
     port: u16,
     opts: VhostOpts,
     registry: Arc<Registry>,
-) -> Result<()> {
-    visitor.set_nodelay(true).ok();
+) -> Result<()>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
     match opts.kind {
         VhostKind::Https => handle_https(visitor, peer, table, port, registry).await,
         VhostKind::Http => handle_http(visitor, peer, table, port, opts, registry).await,

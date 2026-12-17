@@ -21,7 +21,7 @@ use nfrp_common::frp::{
     msg::{constant_time_eq, FrpMessage, StartWorkConn},
 };
 use nfrp_common::http_relay::{HeadParts, HttpIo};
-use tokio::{io::AsyncWriteExt, net::TcpStream};
+use tokio::io::AsyncWriteExt;
 use tracing::{debug, warn};
 
 use crate::{pool::ConnSlot, registry::Registry};
@@ -103,13 +103,16 @@ fn proxy_auth_required() -> Vec<u8> {
 /// 对 curl 这类客户端来说隧道已经"建立成功"，那个 407 会被当成隧道里的数据。
 /// 这里改成**先校验、再回 200**，只发一个 407 —— 协议上才是对的，客户端报的
 /// 错也才是"认证失败"而不是"连上了但服务器乱发东西"。
-pub(super) async fn handle_tcpmux(
-    visitor: TcpStream,
+pub(super) async fn handle_tcpmux<S>(
+    visitor: S,
     peer: SocketAddr,
     table: Arc<VhostTable>,
     passthrough: bool,
     registry: Arc<Registry>,
-) -> Result<()> {
+) -> Result<()>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
     let mut io = HttpIo::new(visitor);
     // 要原始字节：透传模式得把 CONNECT 请求逐字节转给内网服务
     let Some((raw_head, lines)) =
@@ -355,7 +358,7 @@ mod tests {
         let held = registry.conn_limit.try_acquire().expect("占住唯一全局名额");
         let before = registry.metrics().conns_rejected.get();
 
-        // `handle_tcpmux` 生产签名是具体的 `TcpStream`：用真实 loopback 连接。
+        // `handle_tcpmux` Round 17 起泛型化；这里仍用真实 loopback 连接走完整路径。
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("绑定测试 listener");

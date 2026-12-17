@@ -32,7 +32,6 @@ use nfrp_common::{
     },
     util, ws,
 };
-use tokio::net::TcpStream;
 use tracing::{debug, info, warn};
 
 use crate::registry::Registry;
@@ -175,12 +174,15 @@ pub(super) const WS_PREFIX: &[u8] = b"GET /~!frp";
 // 连接分发
 // ---------------------------------------------------------------------------
 
-pub(super) async fn handle_conn(
-    mut stream: TcpStream,
+pub(super) async fn handle_conn<S>(
+    mut stream: S,
     peer: SocketAddr,
     cfg: Arc<ServerConfig>,
     registry: Arc<Registry>,
-) -> Result<()> {
+) -> Result<()>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
     // 第零层：WebSocket 嗅探。**必须在 TLS 之前**，理由见 [`WS_PREFIX`]。
     //
     // 只先读 1 个字节：不是 `G` 就立刻还回去、原样往下走，
