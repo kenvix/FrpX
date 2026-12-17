@@ -72,6 +72,9 @@ pub(crate) struct Cli {
     /// 认证 token（覆盖配置）
     #[arg(short, long, value_name = "TOKEN")]
     pub(crate) token: Option<String>,
+    /// 官方不安全的可选特性（如 TokenSourceExec），逗号分隔
+    #[arg(long, value_name = "FEATURES")]
+    pub(crate) allow_unsafe: Option<String>,
 }
 
 /// 子命令（对齐原版 frpc 的命令面）。

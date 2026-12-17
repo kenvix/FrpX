@@ -318,7 +318,10 @@ impl Tun {
                     let stop_event = stop_raw as Handle;
                     loop {
                         // 两个句柄一起等：数据可读 / 要求退出
-                        let handles = [read_event, stop_event];
+                        // stop 必须放第一位：WaitForMultipleObjectsEx 只返回
+                        // 序号最小的已触发句柄；持续流量下 read_event 一直
+                        // 处于 signaled，放第二位就永远观察不到 stop。
+                        let handles = [stop_event, read_event];
                         let r = unsafe {
                             WaitForMultipleObjectsEx(
                                 2,
@@ -328,8 +331,8 @@ impl Tun {
                                 0,
                             )
                         };
-                        // WAIT_OBJECT_0 + 1 = stop_event
-                        if r == 1 {
+                        // WAIT_OBJECT_0 + 0 = stop_event
+                        if r == 0 {
                             break;
                         }
                         if r == u32::MAX {

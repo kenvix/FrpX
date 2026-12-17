@@ -141,6 +141,16 @@ async fn main() -> Result<()> {
             // 错误信息才对得上用户写的配置
             src.validate()
                 .with_context(|| "auth.tokenSource 配置有误")?;
+            if src.kind == "exec"
+                && !cli.allow_unsafe.as_deref().is_some_and(|v| {
+                    v.split(',')
+                        .any(|f| f.trim().eq_ignore_ascii_case("TokenSourceExec"))
+                })
+            {
+                bail!(
+                    "auth.tokenSource 使用 exec 需要显式 --allow-unsafe TokenSourceExec（官方默认拒绝执行外部命令）"
+                );
+            }
             match src.kind.as_str() {
                 "file" => {
                     let p = src

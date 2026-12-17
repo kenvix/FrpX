@@ -321,16 +321,25 @@ impl FoldedLog {
 /// 用 `tokio::net::lookup_host`，支持域名；Windows / Linux 行为一致。
 /// 域名解析出多个地址时取第一个。
 pub async fn resolve_addr(addr: &str) -> Result<SocketAddr> {
-    let mut iter = tokio::net::lookup_host(addr)
+    resolve_all(addr)
+        .await?
+        .into_iter()
+        .next()
+        .ok_or_else(|| Error::Resolve {
+            addr: addr.to_string(),
+            source: std::io::Error::new(std::io::ErrorKind::NotFound, "no address returned"),
+        })
+}
+
+/// 返回 resolver 的全部地址（保序），供拨号器逐个尝试。
+pub async fn resolve_all(addr: &str) -> Result<Vec<SocketAddr>> {
+    let iter = tokio::net::lookup_host(addr)
         .await
         .map_err(|e| Error::Resolve {
             addr: addr.to_string(),
             source: e,
         })?;
-    iter.next().ok_or_else(|| Error::Resolve {
-        addr: addr.to_string(),
-        source: std::io::Error::new(std::io::ErrorKind::NotFound, "no address returned"),
-    })
+    Ok(iter.collect())
 }
 
 /// 拼接 `host` + `port` 后解析，避免手工拼字符串出错。

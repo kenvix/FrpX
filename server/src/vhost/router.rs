@@ -152,6 +152,11 @@ impl VhostTable {
             g.exact.entry(route.domain.clone()).or_default()
         };
         for existing in list.iter() {
+            // HTTP / HTTPS / tcpmux 各有独立监听器/选区；同一域名可以同时
+            // 注册 http 与 https，不能互相判成路径占用冲突。
+            if existing.kind != route.kind {
+                continue;
+            }
             // 同一个客户端 + 同一个名字，才算"同一条代理的重复注册"。
             let same_proxy =
                 same_owner(existing, &route) && existing.proxy_name == route.proxy_name;
@@ -247,7 +252,9 @@ impl VhostTable {
             }
         }
         // 只清理**自己**的旧路由（同一客户端 + 同名），不再误删别人的。
-        list.retain(|r| !(same_owner(r, &route) && r.proxy_name == route.proxy_name));
+        list.retain(|r| {
+            !(r.kind == route.kind && same_owner(r, &route) && r.proxy_name == route.proxy_name)
+        });
         list.push(route);
         Ok(())
     }
@@ -344,10 +351,14 @@ impl VhostTable {
         // 候选域名的顺序 = 官方 `getByRoute`：精确域名 → 逐级通配 → `*`。
         // 通配走查要求"替换后至少还剩三段"（`*.example.com`），否则 `a.b` 会去
         // 匹配 `*.b`、`example.com` 会匹配 `*.com` —— 官方明确不让这样兜底。
-        let labels: Vec<&str> = host.split('.').collect();
         let mut wildcards: Vec<String> = Vec::new();
-        for i in 1..labels.len().saturating_sub(1) {
-            wildcards.push(labels[i..].join("."));
+        // 没有 wildcard 路由时不需要构造任何后缀；Host 可能长达 64KiB，
+        // 全量 join 后缀是 O(n²) 内存。DNS 主机名也只允许 <=253 字节。
+        if !g.wildcard.is_empty() && host.len() <= 253 {
+            let labels: Vec<&str> = host.split('.').collect();
+            for i in 1..labels.len().saturating_sub(1) {
+                wildcards.push(labels[i..].join("."));
+            }
         }
 
         // 同一张表里也要两轮：先精确用户名、再兜底（见上面 `matched` 的说明）

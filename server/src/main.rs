@@ -62,6 +62,9 @@ struct Cli {
     /// 认证 token（覆盖配置）
     #[arg(short, long, value_name = "TOKEN")]
     token: Option<String>,
+    /// 官方不安全的可选特性（如 TokenSourceExec），逗号分隔
+    #[arg(long, value_name = "FEATURES")]
+    allow_unsafe: Option<String>,
 
     /// 只检查配置文件是否合法，不真正启动（用于 systemd reload 前的预检 / CI）
     #[arg(long)]
@@ -137,6 +140,16 @@ async fn main() -> Result<()> {
         Some(src) if cli.token.is_none() => {
             src.validate()
                 .with_context(|| "auth.tokenSource 配置有误")?;
+            if src.kind == "exec"
+                && !cli.allow_unsafe.as_deref().is_some_and(|v| {
+                    v.split(',')
+                        .any(|f| f.trim().eq_ignore_ascii_case("TokenSourceExec"))
+                })
+            {
+                anyhow::bail!(
+                    "auth.tokenSource 使用 exec 需要显式 --allow-unsafe TokenSourceExec（官方默认拒绝执行外部命令）"
+                );
+            }
             let resolved = src
                 .resolve()
                 .with_context(|| "从 auth.tokenSource 读取令牌失败")?;

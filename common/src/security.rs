@@ -454,6 +454,15 @@ impl Credential {
             Self::Token(t) | Self::Oidc(t) => t,
         }
     }
+
+    /// 官方 `ClientAuth.EncryptionKey()`：无论 token 还是 OIDC，都是配置里
+    /// `auth.token` 解析后的值（OIDC-only 时为空），不是 access token。
+    pub fn control_key(&self) -> String {
+        match self {
+            Self::Token(t) => t.clone(),
+            Self::Oidc(_) => String::new(),
+        }
+    }
 }
 
 /// 服务端的认证校验器。
@@ -760,11 +769,10 @@ impl AuthProvider {
     ///
     /// 客户端必须用 [`Credential::raw`] 保持一致，否则就是
     /// "能登录成功但之后每个消息都解不开"。
-    pub fn control_key(&self, login_privilege_key: &str) -> String {
+    pub fn control_key(&self, _login_privilege_key: &str) -> String {
         match self {
             Self::Token(secret) => secret.clone(),
-            Self::Oidc(_) => login_privilege_key.to_string(),
-            Self::OidcUnavailable(_) => login_privilege_key.to_string(),
+            Self::Oidc(_) | Self::OidcUnavailable(_) => String::new(),
         }
     }
 
@@ -834,6 +842,12 @@ impl Cidr {
     /// 地址是否落在网段内。**IPv4 与 IPv6 之间永远不匹配** ——
     /// 不做 v4-mapped-v6 的隐式转换，否则 `::/0` 会把整个 IPv4 空间也吃掉。
     pub fn contains(&self, ip: IpAddr) -> bool {
+        // 双栈 listener 上 IPv4 peer 常表现为 ::ffff:a.b.c.d；按 IPv4
+        // 规则匹配它，否则 IPv4 deny 规则会被完全绕过。
+        let ip = match ip {
+            IpAddr::V6(v) => v.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(IpAddr::V6(v)),
+            v => v,
+        };
         // IPv4 与 IPv6 必须**分开**按各自的位宽比较。
         // 曾经把 v4 也提升到 u128 再统一右移：IPv4 的 32 位落在 u128 的低位，
         // 任何 `/0`～`/96` 的前缀右移后高位全是 0，于是"跟谁都比得中" ——

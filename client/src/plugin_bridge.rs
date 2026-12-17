@@ -357,17 +357,38 @@ impl Bridge {
             relay_request_body(&mut io, &mut up.stream, &req).await?;
             up.stream.flush().await?;
 
-            let Some(resp_head) = Self::wait_upstream(&mut io, up.read_head()).await? else {
-                debug!(
-                    proxy = %ctx.proxy_name,
-                    "访问方已撤离，释放上游连接（不再替它等响应）"
-                );
-                return Ok(());
+            let mut resp = loop {
+                let Some(resp_head) = Self::wait_upstream(&mut io, up.read_head()).await? else {
+                    debug!(
+                        proxy = %ctx.proxy_name,
+                        "访问方已撤离，释放上游连接（不再替它等响应）"
+                    );
+                    return Ok(());
+                };
+                let Some(resp_lines) = resp_head else {
+                    bail!("上游 {} 在返回任何响应之前就关闭了连接", self.local_addr);
+                };
+                let r = HeadParts::parse(&resp_lines)?;
+                let code = r.start_token(1).unwrap_or("");
+                // 1xx 中间响应（103 Early Hints / 102 Processing）不是最终
+                // 响应：原样转给客户端后继续等同一上游的下一份响应头。
+                if code.starts_with('1') && code != "101" {
+                    io.stream.write_all(&r.to_bytes()).await?;
+                    io.stream.flush().await?;
+                    continue;
+                }
+                break r;
             };
-            let Some(resp_lines) = resp_head else {
-                bail!("上游 {} 在返回任何响应之前就关闭了连接", self.local_addr);
-            };
-            let mut resp = HeadParts::parse(&resp_lines)?;
+            let cl_values: Vec<String> = resp
+                .get_all("content-length")
+                .iter()
+                .map(|s| s.to_string())
+                .collect();
+            let te_values: Vec<String> = resp
+                .get_all("transfer-encoding")
+                .iter()
+                .map(|s| s.to_string())
+                .collect();
 
             // 升级（WebSocket 之类）：101 之后这条连接就是**裸字节**，
             // 不再是 HTTP 了，后面只需双向对拷。
@@ -393,6 +414,16 @@ impl Bridge {
             //
             // 顺序：**先剥、再写我们自己的 `Connection`**（否则刚写的会被剥掉）。
             nfrp_common::http_relay::strip_hop_by_hop(&mut resp);
+            if resp.count("content-length") == 0 {
+                for v in cl_values {
+                    resp.headers.push(("Content-Length".to_string(), v));
+                }
+            }
+            if resp.count("transfer-encoding") == 0 {
+                for v in te_values {
+                    resp.headers.push(("Transfer-Encoding".to_string(), v));
+                }
+            }
             if switched {
                 resp.set("Connection", "Upgrade");
                 if let Some(v) = &upgrade_value {

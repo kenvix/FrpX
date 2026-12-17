@@ -175,19 +175,19 @@ pub(crate) async fn raw_connect(cfg: &ClientConfig) -> Result<BoxStream> {
     let server = format!("{}:{}", cfg.server_addr, cfg.server_port);
     // 配了 `dnsServer` 就用它解析服务端域名；
     // 没配就走系统 resolver（原路径，行为不变）。
-    let addr = if cfg.dns_server.trim().is_empty() {
-        util::resolve_addr(&server)
+    let addrs = if cfg.dns_server.trim().is_empty() {
+        util::resolve_all(&server)
             .await
             .with_context(|| format!("解析服务端地址 {server} 失败"))?
     } else {
-        nfrp_common::dns::resolve_addr_via(&cfg.dns_server, &server)
+        vec![nfrp_common::dns::resolve_addr_via(&cfg.dns_server, &server)
             .await
             .with_context(|| {
                 format!(
                     "用自定义 DNS {} 解析服务端地址 {server} 失败",
                     cfg.dns_server
                 )
-            })?
+            })?]
     };
     // `transport.proxyURL` —— 走出站代理时直接拿到一条已建好的隧道流；
     // 不走代理时保持原样（TcpStream + nodelay）——零回归。
@@ -196,9 +196,21 @@ pub(crate) async fn raw_connect(cfg: &ClientConfig) -> Result<BoxStream> {
     // 而代理链路上拿到的是 `BoxStream`（可能还包了 TLS）。
     // 代理链路上延迟主要来自代理本身，nodelay 作用有限。
     let stream: BoxStream = if cfg.proxy_url.trim().is_empty() {
-        let s = dial_server(cfg, addr)
-            .await
-            .with_context(|| format!("连接 {addr} 失败"))?;
+        let mut last = None;
+        let mut connected = None;
+        for addr in addrs {
+            match dial_server(cfg, addr).await {
+                Ok(s) => {
+                    connected = Some(s);
+                    break;
+                }
+                Err(e) => last = Some((addr, e)),
+            }
+        }
+        let Some(s) = connected else {
+            let (addr, e) = last.expect("resolve_all 至少返回一个地址");
+            return Err(e).with_context(|| format!("连接 {addr} 失败"));
+        };
         s.set_nodelay(true).ok();
         Box::pin(s)
     } else {

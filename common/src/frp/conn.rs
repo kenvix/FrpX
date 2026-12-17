@@ -825,7 +825,7 @@ pub async fn client_handshake_with_run_id(
             return Err(login_rejected("服务端未下发 run_id"));
         }
         // 官方时序：Login / LoginResp 明文，之后的控制消息才走 CFB
-        conn.enable_v1_crypto(cred.raw())?;
+        conn.enable_v1_crypto(&cred.control_key())?;
         // v1 的二进制 UDP 只有在**服务端回显**了才算数：连官方 frps 时
         // 它不会回这个字段，于是这里拿到 default()，行为与以前完全一致。
         let accepted = login_resp.nfrp.clone().unwrap_or_default();
@@ -883,7 +883,7 @@ pub async fn client_handshake_with_run_id(
     let transcript = transcript_hash(&hello_payload, &sh_payload);
     // 加密密钥与"线上凭证"必须同源：token 方式用共享密钥，OIDC 方式用 access token。
     // 服务端用 `AuthProvider::control_key(login.privilege_key)` 得到同样的字节。
-    let (c2s, s2c) = derive_control_keys(cred.raw().as_bytes(), &algorithm, &transcript)?;
+    let (c2s, s2c) = derive_control_keys(cred.control_key().as_bytes(), &algorithm, &transcript)?;
     conn.upgrade(s2c, c2s)?; // 客户端用 s2c 读、c2s 写
 
     // 5) 私有能力：仍然只认服务端回显的那一份

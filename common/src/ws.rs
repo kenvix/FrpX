@@ -627,10 +627,11 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for WsStream<S> {
             let frame = build_frame(OP_BINARY, buf, this.is_client);
             this.tx = frame;
             this.tx_off = 0;
-            match this.poll_drain(cx)? {
-                Poll::Ready(()) => Poll::Ready(Ok(buf.len())),
-                Poll::Pending => Poll::Pending,
-            }
+            // 帧已经完整复制进内部 tx；即使底层这次只写出一部分，
+            // 也必须报告输入已被消费，否则调用方会重试同一 buf，再追加
+            // 一份完整帧，造成重复/放大。
+            let _ = this.poll_drain(cx)?;
+            Poll::Ready(Ok(buf.len()))
         } else {
             Poll::Pending
         }
