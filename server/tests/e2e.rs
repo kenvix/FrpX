@@ -185,6 +185,26 @@ fn free_port_both() -> u16 {
         drop(udp);
         return p;
     }
+    // 并行跑完整 e2e 时，临时端口分配器会不断给出 UDP 已被别的测试占用的
+    // 同号端口；退回到固定高端口区逐个探测，避免偶发 128 次全撞。
+    for p in 30000u16..45000 {
+        let Ok(tcp) = std::net::TcpListener::bind(("127.0.0.1", p)) else {
+            continue;
+        };
+        let Ok(udp) = std::net::UdpSocket::bind(("127.0.0.1", p)) else {
+            continue;
+        };
+        if !claimed_ports()
+            .lock()
+            .expect("claimed_ports poisoned")
+            .insert(p)
+        {
+            continue;
+        }
+        drop(tcp);
+        drop(udp);
+        return p;
+    }
     panic!("试了 128 次都没拿到 TCP/UDP 都能 bind 的端口")
 }
 
