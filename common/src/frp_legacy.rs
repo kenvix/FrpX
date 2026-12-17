@@ -375,9 +375,68 @@ fn common_section_to_table(sec: &IniSection, out: &mut toml::Table) -> Result<()
     put_str(out, sec, "server_addr", "server_addr");
     put_int(out, sec, "server_port", "server_port")?;
     put_str(out, sec, "user", "user");
-    // `authentication_method` 只支持默认的 token（NFrp 没实现 OIDC）；
-    // 老配置里的 `token` 就是它。
     put_str(out, sec, "token", "token");
+    put_str(out, sec, "nat_hole_stun_server", "nat_hole_stun_server");
+    put_str(out, sec, "http_proxy", "proxy_url");
+    put_str(out, sec, "dns_server", "dns_server");
+    put_int(out, sec, "udp_packet_size", "udp_packet_size")?;
+    put_list(out, sec, "includes", "includes");
+    put_str(out, sec, "tls_cert_file", "certFile");
+    put_str(out, sec, "tls_key_file", "keyFile");
+    put_str(out, sec, "tls_trusted_ca_file", "trustedCaFile");
+
+    // 官方 `Convert_ClientCommonConf_To_v1`：认证方式与 OIDC 客户端字段
+    // 全部进入 native `auth` 表。原先这里只写了 token，导致 OIDC 配置
+    // 悄悄退化成空 token（等同无认证）。
+    let mut auth = toml::Table::new();
+    put_str(&mut auth, sec, "authentication_method", "method");
+    put_str(&mut auth, sec, "token", "token");
+    let mut scopes: Vec<Value> = Vec::new();
+    if bool_or(sec, "authenticate_heartbeats", false)? {
+        scopes.push(Value::String("HeartBeats".to_string()));
+    }
+    if bool_or(sec, "authenticate_new_work_conns", false)? {
+        scopes.push(Value::String("NewWorkConns".to_string()));
+    }
+    if !scopes.is_empty() {
+        auth.insert("additionalScopes".to_string(), Value::Array(scopes));
+    }
+    let mut oidc = toml::Table::new();
+    put_str(&mut oidc, sec, "oidc_client_id", "clientID");
+    put_str(&mut oidc, sec, "oidc_client_secret", "clientSecret");
+    put_str(&mut oidc, sec, "oidc_audience", "audience");
+    put_str(&mut oidc, sec, "oidc_scope", "scope");
+    put_str(
+        &mut oidc,
+        sec,
+        "oidc_token_endpoint_url",
+        "tokenEndpointURL",
+    );
+    let extra_params = collect_prefixed(sec, "oidc_additional_");
+    if !extra_params.is_empty() {
+        oidc.insert(
+            "additionalEndpointParams".to_string(),
+            Value::Table(extra_params),
+        );
+    }
+    if !oidc.is_empty() {
+        auth.insert("oidc".to_string(), Value::Table(oidc));
+    }
+    if !auth.is_empty() {
+        out.insert("auth".to_string(), Value::Table(auth));
+    }
+
+    // 官方 legacy 的 `admin_*` 面板字段 → native `[webServer]`。
+    let mut web = toml::Table::new();
+    put_str(&mut web, sec, "admin_addr", "addr");
+    put_int(&mut web, sec, "admin_port", "port")?;
+    put_str(&mut web, sec, "admin_user", "user");
+    put_str(&mut web, sec, "admin_pwd", "password");
+    put_str(&mut web, sec, "assets_dir", "assets_dir");
+    put_bool(&mut web, sec, "pprof_enable", "pprof_enable")?;
+    if !web.is_empty() {
+        out.insert("webServer".to_string(), Value::Table(web));
+    }
 
     put_int(out, sec, "heartbeat_interval", "heartbeat_interval")?;
     put_int(out, sec, "heartbeat_timeout", "heartbeat_timeout")?;
@@ -824,6 +883,44 @@ pub fn legacy_server_to_value(text: &str) -> Result<Value> {
     put_str(out, common, "proxy_bind_addr", "proxy_bind_addr");
     put_int(out, common, "bind_port", "bind_port")?;
     put_str(out, common, "token", "token");
+    put_int(out, common, "kcp_bind_port", "kcp_bind_port")?;
+    put_int(out, common, "quic_bind_port", "quic_bind_port")?;
+    put_int(out, common, "udp_packet_size", "udp_packet_size")?;
+    put_int(
+        out,
+        common,
+        "nat_hole_analysis_data_reserve_hours",
+        "nat_hole_analysis_data_reserve_hours",
+    )?;
+    put_str(out, common, "tls_cert_file", "certFile");
+    put_str(out, common, "tls_key_file", "keyFile");
+    put_str(out, common, "tls_trusted_ca_file", "trustedCaFile");
+
+    // 官方 legacy → v1 的认证转换：method / additionalScopes / OIDC。
+    let mut auth = toml::Table::new();
+    put_str(&mut auth, common, "authentication_method", "method");
+    put_str(&mut auth, common, "token", "token");
+    let mut scopes: Vec<Value> = Vec::new();
+    if bool_or(common, "authenticate_heartbeats", false)? {
+        scopes.push(Value::String("HeartBeats".to_string()));
+    }
+    if bool_or(common, "authenticate_new_work_conns", false)? {
+        scopes.push(Value::String("NewWorkConns".to_string()));
+    }
+    if !scopes.is_empty() {
+        auth.insert("additionalScopes".to_string(), Value::Array(scopes));
+    }
+    let mut oidc = toml::Table::new();
+    put_str(&mut oidc, common, "oidc_issuer", "issuer");
+    put_str(&mut oidc, common, "oidc_audience", "audience");
+    put_bool(&mut oidc, common, "oidc_skip_expiry_check", "skipExpiryCheck")?;
+    put_bool(&mut oidc, common, "oidc_skip_issuer_check", "skipIssuerCheck")?;
+    if !oidc.is_empty() {
+        auth.insert("oidc".to_string(), Value::Table(oidc));
+    }
+    if !auth.is_empty() {
+        out.insert("auth".to_string(), Value::Table(auth));
+    }
     put_str(out, common, "log_level", "log_level");
     put_int(out, common, "vhost_http_port", "vhost_http_port")?;
     put_int(out, common, "vhost_https_port", "vhost_https_port")?;
@@ -903,21 +1000,41 @@ pub fn legacy_server_to_value(text: &str) -> Result<Value> {
     put_int(out, common, "dashboard_port", "dashboard_port")?;
     put_str(out, common, "dashboard_user", "dashboard_user");
     put_str(out, common, "dashboard_pwd", "dashboard_pwd");
+    put_bool(out, common, "enable_prometheus", "enable_prometheus")?;
+    put_str(out, common, "assets_dir", "assets_dir");
+    put_bool(out, common, "pprof_enable", "pprofEnable")?;
+
+    // 官方 `WebServer.Addr = conf.DashboardAddr` 等字段。即使旧测试仍看
+    // 顶层 dashboard_*，实际监听的地址/HTTPS/pprof 由 `[webServer]` 生效。
+    let has_dashboard_fields = common.non_empty("dashboard_addr").is_some()
+        || common.non_empty("dashboard_port").is_some()
+        || common.non_empty("dashboard_user").is_some()
+        || common.non_empty("dashboard_pwd").is_some()
+        || common.non_empty("dashboard_tls_mode").is_some();
+    if has_dashboard_fields {
+        let mut web = toml::Table::new();
+        // 官方 legacy 的 DashboardAddr 默认 0.0.0.0（与非 legacy 的
+        // WebServerConfig 默认 127.0.0.1 不同）。
+        let dash_addr = common
+            .non_empty("dashboard_addr")
+            .unwrap_or("0.0.0.0")
+            .to_string();
+        web.insert("addr".to_string(), Value::String(dash_addr));
+        put_int(&mut web, common, "dashboard_port", "port")?;
+        put_str(&mut web, common, "dashboard_user", "user");
+        put_str(&mut web, common, "dashboard_pwd", "password");
+        if bool_or(common, "dashboard_tls_mode", false)? {
+            let mut tls = toml::Table::new();
+            put_str(&mut tls, common, "dashboard_tls_cert_file", "certFile");
+            put_str(&mut tls, common, "dashboard_tls_key_file", "keyFile");
+            web.insert("tls".to_string(), Value::Table(tls));
+        }
+        out.insert("webServer".to_string(), Value::Table(web));
+    }
 
     // 传输协议：INI 里没有 `protocol`，但老配置有 `kcp_bind_port` / `quic_bind_port`
     // 这类"用端口开协议"的写法。NFrp 只实现了 tcp/quic，这里只在
     // 明确开了 quic 端口时映射，其余保持默认。
-    if common
-        .non_empty("quic_bind_port")
-        .and_then(|s| s.parse::<u16>().ok())
-        .is_some_and(|p| p != 0)
-    {
-        out.insert(
-            "transport_protocol".to_string(),
-            Value::String("quic".to_string()),
-        );
-    }
-
     Ok(Value::Table(root))
 }
 

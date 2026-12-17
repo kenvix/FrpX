@@ -313,7 +313,7 @@ where
     // 都不方便带 Basic Auth，而放行它泄露的信息量为零（只回一个 "ok"）。
     // 早先它排在鉴权后面，于是探针永远拿到 401 —— 容器会被反复重启。
     // 注意：`/metrics` 不在此列，它含业务信息，Prometheus 可以配 basic_auth 抓。
-    if path == HEALTHZ_PATH {
+    if path == HEALTHZ_PATH || path == "/healthz" {
         if method != "GET" && method != "HEAD" {
             send(
                 &mut stream,
@@ -359,7 +359,7 @@ where
         .read()
         .ok()
         .and_then(|g| g.clone())
-        .filter(|(u, p)| nfrp_common::config::has_dashboard_creds(u, p));
+        .filter(|(u, p)| nfrp_common::config::dashboard_auth_enabled(u, p));
     if let Some((user, pwd)) = expected {
         let expect_cred = format!("{}:{}", user, pwd);
         match &given {

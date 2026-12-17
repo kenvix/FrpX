@@ -398,6 +398,9 @@ pub struct ClientState {
     resume_epoch: AtomicU64,
     /// 本次续传的起点；超过宽限期由心跳 tick 触发对账。
     resumed_at: Mutex<Option<Instant>>,
+    /// 被同一 run_id 的新控制连接替换（官方 `Control.Replaced`）。
+    replaced: AtomicBool,
+    replaced_notify: tokio::sync::Notify,
 }
 
 impl ClientState {
@@ -463,6 +466,8 @@ impl ClientState {
             resumed_session: AtomicBool::new(false),
             resume_epoch: AtomicU64::new(0),
             resumed_at: Mutex::new(None),
+            replaced: AtomicBool::new(false),
+            replaced_notify: tokio::sync::Notify::new(),
         }
     }
 
@@ -500,6 +505,25 @@ impl ClientState {
 
     pub fn is_suspended(&self) -> bool {
         self.suspended.load(Ordering::Relaxed)
+    }
+
+    /// 被同 run_id 的新控制连接替换。旧控制循环应立即退出并释放其会话状态。
+    pub fn mark_replaced(&self) {
+        self.replaced.store(true, Ordering::Release);
+        self.replaced_notify.notify_waiters();
+        self.replaced_notify.notify_one();
+    }
+
+    pub fn is_replaced(&self) -> bool {
+        self.replaced.load(Ordering::Acquire)
+    }
+
+    /// 等待被新控制连接替换的信号（对丢失唤醒安全）。
+    pub async fn replaced(&self) {
+        if self.is_replaced() {
+            return;
+        }
+        self.replaced_notify.notified().await;
     }
 
     /// 本次控制连接是否由续传恢复（决定 `NewProxy` 能否幂等复用）。

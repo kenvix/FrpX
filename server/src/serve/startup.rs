@@ -180,6 +180,29 @@ pub async fn serve_with(
     serve_on_with(listener, cfg, registry, extras).await
 }
 
+/// 服务端监听任务的作用域：启动后若后续步骤失败返回，或主循环退出，
+/// 所有已 spawn 的监听任务都会 abort，从而释放它们持有的端口与 socket
+/// （官方 `NewService` 失败时 deferred `Close` / 正常 `Run` defer `Close`）。
+#[derive(Default)]
+struct StartupTasks(Vec<tokio::task::JoinHandle<()>>);
+
+impl StartupTasks {
+    fn spawn<F>(&mut self, fut: F)
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        self.0.push(tokio::spawn(fut));
+    }
+}
+
+impl Drop for StartupTasks {
+    fn drop(&mut self) {
+        for h in &self.0 {
+            h.abort();
+        }
+    }
+}
+
 /// 在一个**已经 bind 好**的监听器上跑主循环。
 ///
 /// 拆出这个入口是为了集成测试：绑 `:0` 拿到内核分配的端口后，
@@ -200,6 +223,7 @@ pub async fn serve_on_with(
     extras: ServeExtras,
 ) -> Result<()> {
     let addr = listener.local_addr().context("取不到监听地址")?;
+    let mut tasks = StartupTasks::default();
 
     // 自定义证书 / mTLS。必须在任何 accept_server 之前安装。
     frp::tls::configure_server_tls(
@@ -238,7 +262,7 @@ pub async fn serve_on_with(
                 .features
                 .active()
                 .contains(nfrp_common::nlink::CAP_RESUME)
-                && !cfg.tls_force
+                && !cfg.effective_tls_force()
             {
                 warn!(
                     "NLink 断线续传已启用，但 transport.tls.force = false：\
@@ -313,7 +337,7 @@ pub async fn serve_on_with(
     // resume，回收任务不能依赖启动那一刻的开关。
     {
         let reg = registry.clone();
-        tokio::spawn(async move {
+        tasks.spawn(async move {
             let mut ticker = tokio::time::interval(Duration::from_secs(5));
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
@@ -405,7 +429,7 @@ pub async fn serve_on_with(
                     .with_timeout(cfg.vhost_http_timeout())
                     .with_not_found_page(not_found_page.clone());
             }
-            tokio::spawn(vhost::run_vhost(
+            tasks.spawn(vhost::run_vhost(
                 listener,
                 table.clone(),
                 vport,
@@ -436,7 +460,7 @@ pub async fn serve_on_with(
                 .with_context(|| format!("监听 UDP {addr} 失败"))?,
         );
         // 牵线 UDP 也过 ACL（纵深防御，口径统一）。
-        tokio::spawn(crate::p2p::run_rendezvous(sock, hub, registry.security()));
+        tasks.spawn(crate::p2p::run_rendezvous(sock, hub, registry.security()));
     }
 
     // 内置面板 + /metrics：与 frp 的 dashboard 一样是可选端口
@@ -447,7 +471,8 @@ pub async fn serve_on_with(
     //   而 `dashboard.rs` 会拿它去比 `"admin:"` —— 鉴权形同虚设。
     let (dash_user, dash_pwd) = cfg.effective_dashboard_creds();
     let has_dash_creds = nfrp_common::config::has_dashboard_creds(&dash_user, &dash_pwd);
-    let dashboard_auth: dashboard::DashboardAuth = Arc::new(RwLock::new(if has_dash_creds {
+    let auth_enabled = nfrp_common::config::dashboard_auth_enabled(&dash_user, &dash_pwd);
+    let dashboard_auth: dashboard::DashboardAuth = Arc::new(RwLock::new(if auth_enabled {
         Some((dash_user, dash_pwd))
     } else {
         None
@@ -458,8 +483,9 @@ pub async fn serve_on_with(
         // 以及嵌进别的宿主程序时直接调它的场景）。面板无鉴权 + 非回环 =
         // 匿名者可写，这条不能只靠上游校验。
         // 同样要判**密码**，不能只看用户名。
+        let dash_host = cfg.effective_dashboard_addr();
         if !has_dash_creds
-            && !nfrp_common::util::is_loopback_addr(&cfg.bind_addr)
+            && !nfrp_common::util::is_loopback_addr(dash_host)
             && !cfg.allow_insecure_dashboard
         {
             anyhow::bail!(
@@ -467,12 +493,12 @@ pub async fn serve_on_with(
                  （dashboard_user 与 dashboard_pwd 都非空才行）。\
                  要么配齐用户名密码，要么把 bind_addr 改成 127.0.0.1，\
                  要么显式写 allow_insecure_dashboard = true。",
-                cfg.bind_addr
+                dash_host
             );
         }
-        let addr = util::resolve_addr(&format!("{}:{}", cfg.bind_addr, dport))
+        let addr = util::resolve_addr(&format!("{dash_host}:{dport}"))
             .await
-            .with_context(|| format!("解析面板地址 {}:{} 失败", cfg.bind_addr, dport))?;
+            .with_context(|| format!("解析面板地址 {dash_host}:{dport} 失败"))?;
         let listener = TcpListener::bind(addr)
             .await
             .with_context(|| format!("监听 {addr} 失败（面板端口可能被占用）"))?;
@@ -486,7 +512,7 @@ pub async fn serve_on_with(
             }
             None => None,
         };
-        tokio::spawn(dashboard::run_with_tls(
+        tasks.spawn(dashboard::run_with_tls(
             listener,
             registry.clone(),
             dashboard_auth.clone(),
@@ -502,7 +528,7 @@ pub async fn serve_on_with(
             // 由它自己 `current = Arc::new(new)` 更新），所以这里给它一份克隆。
             // 关键点是它**内部会更新自己那份**，不再像 那样拿一份永不
             // 更新的启动快照做 diff（那会导致「改回去不生效」的不可逆状态）。
-            tokio::spawn(crate::reload::watch(
+            tasks.spawn(crate::reload::watch(
                 path,
                 cfg.clone(),
                 extras.log_handle.clone(),
@@ -527,7 +553,7 @@ pub async fn serve_on_with(
             .await
             .with_context(|| format!("监听 VirtualNet {addr} 失败"))?;
         info!("VirtualNet 虚拟网络已监听 {addr}（三层转发，客户端需 root/CAP_NET_ADMIN）");
-        tokio::spawn(vnet::run(listener, hub, registry.clone()));
+        tasks.spawn(vnet::run(listener, hub, registry.clone()));
     }
 
     // 关掉 vnet feature 时，配置里写了 vnet 端口必须**明确拒绝**：
@@ -580,7 +606,7 @@ pub async fn serve_on_with(
         );
         let cfg2 = cfg.clone();
         let registry2 = registry.clone();
-        tokio::spawn(async move {
+        tasks.spawn(async move {
             while let Some(incoming) = endpoint.accept().await {
                 let cfg = cfg2.clone();
                 let registry = registry2.clone();
@@ -652,7 +678,7 @@ pub async fn serve_on_with(
             );
             let cfg2 = cfg.clone();
             let registry2 = registry.clone();
-            tokio::spawn(async move {
+            tasks.spawn(async move {
                 loop {
                     match listener.accept().await {
                         Ok((stream, peer)) => {
@@ -677,6 +703,38 @@ pub async fn serve_on_with(
                 }
             });
         }
+    }
+
+    // 官方 0.72 `metricsServer`：独立监听 /healthz、/metrics 与可选 pprof。
+    // 与 webServer 不同，它不提供面板页面或管理 API。TLS 在 bind 前加载，
+    // 证书有误会直接终止启动，而不是悄悄退回明文。
+    if cfg.metrics_server.is_enabled() {
+        let ms = cfg.metrics_server.clone();
+        let ms_addr = ms.effective_addr();
+        let addr = util::resolve_addr(&format!("{ms_addr}:{}", ms.port))
+            .await
+            .with_context(|| format!("解析 metricsServer 地址 {ms_addr}:{} 失败", ms.port))?;
+        let tls_acceptor = match ms.tls.files()? {
+            Some((cert, key)) => {
+                let tls = frp::tls::server_config_from_pem_with_ca(cert, key, "")
+                    .with_context(|| format!("加载 metricsServer HTTPS 证书失败（{cert} / {key}）"))?;
+                Some(tokio_rustls::TlsAcceptor::from(tls))
+            }
+            None => None,
+        };
+        let listener = TcpListener::bind(addr)
+            .await
+            .with_context(|| format!("监听 metricsServer {addr} 失败（端口可能被占用）"))?;
+        let reg = registry.clone();
+        let metrics: nfrp_common::metrics_http::MetricsHandler = Arc::new(move || {
+            crate::observability::encode_prometheus(&reg.observ.snapshot(), "nfrp")
+        });
+        tasks.spawn(nfrp_common::metrics_http::run_with_tls(
+            listener,
+            Arc::new(ms),
+            Some(metrics),
+            tls_acceptor,
+        ));
     }
 
     let shutdown = util::shutdown_signal();

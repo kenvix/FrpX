@@ -23,7 +23,9 @@ mod validate;
 #[cfg(test)]
 mod tests;
 
-pub use self::client::{ClientConfig, StoreConfig, WebServerConfig, WebTlsConfig};
+pub use self::client::{
+    ClientConfig, MetricsServerConfig, StoreConfig, WebServerConfig, WebTlsConfig,
+};
 pub use self::defaults::{
     clamp_udp_packet_size, is_kcp, is_quic, is_websocket, is_wss, DEFAULT_BIND_ADDR,
     DEFAULT_CONTROL_PORT, DEFAULT_HEARTBEAT_INTERVAL, DEFAULT_HEARTBEAT_TIMEOUT, DEFAULT_LOG_LEVEL,
@@ -39,7 +41,8 @@ pub use self::ports::{format_port_ranges, parse_port_ranges, port_allowed, PortR
 pub use self::protocol::Protocol;
 pub use self::proxy::{HttpHeader, ProxyConfig, ProxyTransportConfig, VisitorConfig};
 pub use self::server::{
-    has_dashboard_creds, HttpPluginConfig, ServerConfig, SshTunnelGatewayConfig,
+    dashboard_auth_enabled, has_dashboard_creds, HttpPluginConfig, ServerConfig,
+    SshTunnelGatewayConfig,
 };
 pub use self::validate::validate_remote_proxy;
 

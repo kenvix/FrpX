@@ -12,6 +12,7 @@ mod p2p;
 mod plugin;
 mod plugin_bridge;
 mod registry;
+mod runtime_metrics;
 mod store;
 mod udp_proxy;
 mod visitor;
@@ -60,7 +61,7 @@ async fn main() -> Result<()> {
 
     // 必须**第一个**处理：原版 frpc 的 `-v` 就是"打印版本号然后退出"，
     // 面板/启动器会在拉起隧道之前先跑它做格式协商。
-    if cli.frp_version {
+    if cli.version || cli.frp_version {
         println!("{}", nfrp_common::frp::FRP_WIRE_VERSION);
         return Ok(());
     }
@@ -349,7 +350,7 @@ async fn main() -> Result<()> {
         // 这里必须 `bail!` 而不是"起了任务再在里面 return" —— 那样端口已经
         // 绑上了、监听已经在跑，日志写着"已拒绝启动"而实际开着，比不检查更糟。
         check_web_server_is_safe(&cfg)?;
-        let addr = format!("{}:{}", cfg.web_server.addr, cfg.web_server.port);
+        let addr = format!("{}:{}", cfg.web_server.effective_addr(), cfg.web_server.port);
         let listener = tokio::net::TcpListener::bind(&addr)
             .await
             .with_context(|| {
@@ -386,6 +387,40 @@ async fn main() -> Result<()> {
     // `stop` 子命令的信号源（[webServer] 没启用时为 None，永远不触发）。
     let mut stop_rx = hub.as_ref().map(|h| h.stop_receiver());
 
+    // 官方 0.72 `metricsServer`：独立于 webServer 的健康检查 / 运行时指标
+    // 监听器。port = 0（默认）不启动；TLS 证书有误在 bind 前直接失败。
+    if cfg.metrics_server.is_enabled() {
+        let ms = cfg.metrics_server.clone();
+        let addr = format!("{}:{}", ms.effective_addr(), ms.port);
+        let listener = tokio::net::TcpListener::bind(&addr)
+            .await
+            .with_context(|| format!("客户端 metricsServer 绑定 {addr} 失败（检查 [metricsServer] 的 addr / port）"))?;
+        let tls_acceptor = match ms.tls.files()? {
+            Some((cert, key)) => {
+                let tls = nfrp_common::frp::tls::server_config_from_pem_with_ca(cert, key, "")
+                    .with_context(|| format!("加载客户端 metricsServer HTTPS 证书失败（{cert} / {key}）"))?;
+                Some(tokio_rustls::TlsAcceptor::from(tls))
+            }
+            None => None,
+        };
+        let handler: nfrp_common::metrics_http::MetricsHandler =
+            Arc::new(runtime_metrics::render);
+        if let Some(acceptor) = tls_acceptor {
+            tokio::spawn(nfrp_common::metrics_http::run_with_tls(
+                listener,
+                Arc::new(ms),
+                Some(handler),
+                Some(acceptor),
+            ));
+        } else {
+            tokio::spawn(nfrp_common::metrics_http::run(
+                listener,
+                Arc::new(ms),
+                Some(handler),
+            ));
+        }
+    }
+
     let shutdown = util::shutdown_signal();
     tokio::pin!(shutdown);
 
@@ -401,6 +436,9 @@ async fn main() -> Result<()> {
     let logged_in_once = Arc::new(std::sync::atomic::AtomicBool::new(false));
     // 首次登录连续失败次数：只用于指数退避与日志升级（登录成功后不再累加）。
     let mut first_login_failures: u32 = 0;
+    // 上一次登录成功时服务端下发的 run_id，重连时原样带回，让服务端替换
+    // 可能仍半开的旧控制会话（与官方 frpc 的 control_session.go 一致）。
+    let previous_run_id = Arc::new(std::sync::Mutex::new(None));
 
     loop {
         let fut = run_session(SessionDeps {
@@ -412,6 +450,7 @@ async fn main() -> Result<()> {
             store: store.clone(),
             proxies: proxies.clone(),
             hub: hub.clone(),
+            previous_run_id: previous_run_id.clone(),
         });
         let mut retry_delay = Duration::from_secs(cfg.reconnect_interval);
         tokio::select! {

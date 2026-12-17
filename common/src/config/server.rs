@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::Result;
 
-use super::client::{WebServerConfig, WebTlsConfig};
+use super::client::{MetricsServerConfig, WebServerConfig, WebTlsConfig};
 use super::defaults::{
     default_bind_addr, default_control_port, default_heartbeat_timeout, default_log_level,
     default_log_max_days, default_max_clock_skew, default_nathole_analysis_reserve_hours,
@@ -269,6 +269,12 @@ pub struct ServerConfig {
     #[serde(default, rename = "trustedCaFile")]
     pub tls_trusted_ca_file: String,
 
+    /// 官方共享 TLS 配置里的 `useSystemCa`；frps 只接受 false。
+    /// 保留字段是为了在 `verify` 时给出与官方相同的「仅 frpc 支持」错误，
+    /// 而不是静默吞掉。
+    #[serde(default, rename = "useSystemCa", alias = "use_system_ca")]
+    pub tls_use_system_ca: bool,
+
     /// HTTP 代理的虚拟主机端口（对应 frp `vhostHTTPPort`）。
     /// 留空表示不启用 http 类型代理。
     #[serde(default)]
@@ -499,6 +505,10 @@ pub struct ServerConfig {
     /// 用于面板 HTTPS。两者都写时显式的 `dashboard_*` 优先。
     #[serde(default, rename = "webServer")]
     pub web_server: WebServerConfig,
+
+    /// 独立的健康检查 / 指标监听器（官方 `metricsServer`；默认端口 0 关闭）。
+    #[serde(default, rename = "metricsServer", alias = "metrics_server")]
+    pub metrics_server: MetricsServerConfig,
 
     /// 是否在面板端口上导出 Prometheus 指标（官方 frps 的 `enablePrometheus`）。
     ///
@@ -776,14 +786,27 @@ impl ServerConfig {
             .or_else(|| (self.web_server.port != 0).then_some(self.web_server.port))
     }
 
+    /// 实际生效的面板监听地址。
+    ///
+    /// 官方 `webServer.addr` 默认 `127.0.0.1`；只有通过官方 `[webServer]`
+    /// 启用面板时使用它。历史上的顶层 `dashboard_port` 没有独立地址字段，
+    /// 维持绑定 `bind_addr` 的旧语义。
+    pub fn effective_dashboard_addr(&self) -> &str {
+        if self.web_server.port != 0 {
+            self.web_server.effective_addr()
+        } else {
+            &self.bind_addr
+        }
+    }
+
     /// 实际生效的面板 Basic Auth 凭据。
     ///
     /// 显式 `dashboard_user` / `dashboard_pwd` 优先；都为空时回退到
     /// 官方 `[webServer] user` / `password`。
     pub fn effective_dashboard_creds(&self) -> (String, String) {
-        if has_dashboard_creds(&self.dashboard_user, &self.dashboard_pwd) {
+        if dashboard_auth_enabled(&self.dashboard_user, &self.dashboard_pwd) {
             (self.dashboard_user.clone(), self.dashboard_pwd.clone())
-        } else if has_dashboard_creds(&self.web_server.user, &self.web_server.password) {
+        } else if dashboard_auth_enabled(&self.web_server.user, &self.web_server.password) {
             (
                 self.web_server.user.clone(),
                 self.web_server.password.clone(),
@@ -890,6 +913,12 @@ impl ServerConfig {
         }
     }
 
+    /// 官方 `ServerTransportConfig.Complete()`：只要配了 `trustedCaFile`
+    /// （mTLS 的客户端 CA），就强制服务端只接受 TLS 连接。
+    pub fn effective_tls_force(&self) -> bool {
+        self.tls_force || !self.tls_trusted_ca_file.trim().is_empty()
+    }
+
     /// 用户连接等待工作连接的超时（对应 frp `userConnTimeout`，官方默认 10 秒）。
     ///
     /// `0` 按官方 `Complete()` 的 `util.EmptyOr(..., 10)` 口径**折算为默认值 10**，
@@ -945,6 +974,15 @@ impl ServerConfig {
 ///   "用户名惯例允许两侧空白"，与实现不符，会给排障指错方向。
 pub fn has_dashboard_creds(user: &str, pwd: &str) -> bool {
     !user.trim().is_empty() && !pwd.is_empty()
+}
+
+/// 官方 `NewHTTPAuthMiddleware` 的开关判据：`user` 与 `password` **两项都空**
+/// 才关闭鉴权；只配了一项时仍按完整的 `user:password` 比较（空的一半按空串）。
+///
+/// 与 [`has_dashboard_creds`] 区分：后者是 NFRp 更严格的“对外监听时必须两项
+/// 都配”的安全启动门槛；本函数只决定已启用的监听器是否进行 Basic Auth。
+pub fn dashboard_auth_enabled(user: &str, pwd: &str) -> bool {
+    !user.is_empty() || !pwd.is_empty()
 }
 
 impl ServerConfig {
@@ -1003,6 +1041,7 @@ impl Default for ServerConfig {
             tls_cert_file: String::new(),
             tls_key_file: String::new(),
             tls_trusted_ca_file: String::new(),
+            tls_use_system_ca: false,
             vhost_http_port: None,
             vhost_https_port: None,
             tcpmux_http_connect_port: None,
@@ -1032,6 +1071,7 @@ impl Default for ServerConfig {
             p2p_port: None,
             dashboard_port: None,
             web_server: WebServerConfig::default(),
+            metrics_server: MetricsServerConfig::default(),
             enable_prometheus: false,
             udp_packet_size: default_udp_packet_size(),
             assets_dir: String::new(),

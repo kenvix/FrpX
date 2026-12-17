@@ -60,6 +60,7 @@ async fn main() -> anyhow::Result<()> {
                 role: _role,
                 udp_binary,
                 caps: _caps,
+                run_id: _,
             }) => {
                 println!("[Login] {login:?}");
                 println!("[Login] udp_binary={udp_binary}（ClientHello 协商出的报文编码）");

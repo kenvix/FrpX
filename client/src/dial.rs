@@ -257,35 +257,48 @@ pub(crate) async fn raw_connect(cfg: &ClientConfig) -> Result<BoxStream> {
     //   `verifyServerCert`，而 `tls_enable` **没有任何 rename**（只能是
     //   `tls_enable`）。用户照着驼峰风格写 `tlsEnable = true`，
     //   **serde 静默丢弃**（不报错）⇒ `tls_enable` 保持 false ⇒ 触发本条。
-    if cfg.tls_verify_server_cert && !tls_on {
+    let verify_tls = cfg.tls_verify_server_cert
+        || cfg.tls_use_system_ca
+        || !cfg.tls_trusted_ca_file.trim().is_empty();
+    if verify_tls && !tls_on {
         warn!(
-            "配置里写了 `verifyServerCert = true`，但 **TLS 没有开启** —— \
+            "配置了证书校验（verifyServerCert / useSystemCa / trustedCaFile），但 **TLS 没有开启** —— \
              证书校验**不会生效**，且链路是**明文**：\
              登录凭据（privilege_key）可被链路上任何人嗅探并重放。\
              请同时配上 TLS：`[transport.tls] enable = true`（或 `tls_enable = true`）。"
         );
     }
 
-    // `verifyServerCert = true` 时**真正校验**对端证书。
-    //   默认 false ⇒ 与官方 frp 一致（`InsecureSkipVerify = true`），保互通。
-    if cfg.tls_verify_server_cert && tls_on {
+    // 官方 0.72.1：只要 `useSystemCa` 或 `trustedCaFile` 有配置就校验对端证书；
+    // 旧的 NFRp `verifyServerCert` 也仍然生效。默认全关 ⇒ 与官方一致不校验。
+    if verify_tls && tls_on {
         info!(
             server_name = %name,
+            use_system_ca = cfg.tls_use_system_ca,
             trusted_ca = %if cfg.tls_trusted_ca_file.is_empty() {
-                "（未配 trustedCaFile，只用内置根证书）".to_string()
+                if cfg.tls_use_system_ca {
+                    "（未配 trustedCaFile，只用系统根证书）".to_string()
+                } else {
+                    "（未配 trustedCaFile，只用内置根证书）".to_string()
+                }
             } else {
                 cfg.tls_trusted_ca_file.clone()
             },
-            "已开启服务端证书校验（verifyServerCert = true）"
+            "已开启服务端证书校验"
         );
     }
+    // 官方 wss 分支没有 CustomTLSHeadByte 钩子：TLS 必须直接以标准
+    // ClientHello(0x16) 开始；即使 transport.tls 里显式写了
+    // disableCustomTLSFirstByte=false，wss 也不发 0x17。
+    let disable_custom_first_byte = !cfg.tls_custom_first_byte || cfg.websocket_tls();
     let stream = tls::connect_client(
         stream,
         &tls::ClientTlsOptions {
             enable: tls_on,
             server_name: name,
-            disable_custom_first_byte: !cfg.tls_custom_first_byte,
+            disable_custom_first_byte,
             verify: cfg.tls_verify_server_cert,
+            use_system_ca: cfg.tls_use_system_ca,
             trusted_ca_file: &cfg.tls_trusted_ca_file,
             client_cert_file: &cfg.tls_cert_file,
             client_key_file: &cfg.tls_key_file,
@@ -310,7 +323,13 @@ pub(crate) async fn raw_connect(cfg: &ClientConfig) -> Result<BoxStream> {
     }
 
     let host = if cfg.websocket.host.trim().is_empty() {
-        cfg.server_addr.as_str()
+        // 官方 wss 的 websocket Host 取 TLS 的 ServerName（serverAddr 是 IP、
+        // tls.serverName 是域名时，必须发域名，否则反代 vhost 404）。
+        if cfg.websocket_tls() && !cfg.tls_server_name.trim().is_empty() {
+            cfg.tls_server_name.as_str()
+        } else {
+            cfg.server_addr.as_str()
+        }
     } else {
         cfg.websocket.host.as_str()
     };

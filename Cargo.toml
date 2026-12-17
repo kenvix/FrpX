@@ -78,6 +78,8 @@ portable-atomic = { version = "1", default-features = false, features = ["std", 
 # OIDC / JWKS 走 HTTPS 需要一份内置根证书；系统根证书在部分 Linux 上要去读
 # /etc/ssl/certs 且路径因发行版而异，内置一份最省事（纯数据 crate，无 C 依赖）
 webpki-roots = "0.26"
+# 官方 transport.tls.useSystemCa：从操作系统证书库装载根证书。
+rustls-native-certs = "0.8"
 
 # VirtualNet 的 TUN 设备需要 ioctl / fcntl / open
 libc = "0.2"

@@ -352,7 +352,8 @@ pub(super) async fn handle_control(
     // 续传命中后，本次控制连接从"暂停"恢复为在线。
     client.set_suspended(false);
 
-    let mut _guard = ClientGuard::new(registry.clone(), run_id.clone());
+    let mut _guard =
+        ClientGuard::new_with_owner(registry.clone(), run_id.clone(), client.clone());
 
     let mut hb_ticker = tokio::time::interval(Duration::from_secs(5));
     let mut last_seen = Instant::now();
@@ -370,7 +371,21 @@ pub(super) async fn handle_control(
     let mut allow_resume = true;
 
     loop {
+        if client.is_replaced() {
+            info!(
+                client_id = %nfrp_common::util::LogSafe(&client_id),
+                "控制连接已被同一 run_id 的新连接替换，旧会话退出"
+            );
+            break;
+        }
         tokio::select! {
+            _ = client.replaced() => {
+                info!(
+                    client_id = %nfrp_common::util::LogSafe(&client_id),
+                    "控制连接已被同一 run_id 的新连接替换，旧会话退出"
+                );
+                break;
+            }
             event = conn.recv_event() => {
                 // NLink 扩展帧与普通消息走同一个 select：扩展帧**立刻**被处理，
                 // 不会因为"等下一条普通消息"而延迟（敲门 / 探测都是时序敏感的）。
@@ -561,6 +576,12 @@ pub(super) async fn handle_control(
     // 监听器、端口、vhost 路由、visitor 记录全部原地保留 `resume_ttl` 秒；
     // 续传命中时新控制连接直接接管这份状态，公网端口在切换窗口里不需要
     // 重新 bind，也不会被别人抢走。
+    if client.is_replaced() {
+        // 新控制连接已经接管这个 run_id；它的资源由新 ClientState 自己持有。
+        // guard 的对象身份检查会跳过旧会话的 remove/forget_session。
+        return Ok(());
+    }
+
     if let Some(st) = &nlink_state {
         if allow_resume
             && st.caps.contains(nfrp_common::nlink::CAP_RESUME)

@@ -424,7 +424,7 @@ async fn decide(hub: &Arc<Hub>, req: &http1::Request, peer: SocketAddr) -> Decis
 
     // 健康探针排在鉴权**之前**：容器探针不方便带凭据，
     // 而它只回一个 "ok"，泄露的信息量为零。
-    if path == HEALTHZ_PATH {
+    if path == HEALTHZ_PATH || path == "/healthz" {
         if method != "GET" && method != "HEAD" {
             return Decision::text(405, CT_JSON, err_body("method_not_allowed", "只支持 GET"));
         }
@@ -432,6 +432,8 @@ async fn decide(hub: &Arc<Hub>, req: &http1::Request, peer: SocketAddr) -> Decis
     }
 
     if let Some(body) = auth_failure(hub, req) {
+        // 与官方一致：401 前等待 200ms，压低 Basic Auth 暴力枚举速率。
+        tokio::time::sleep(Duration::from_millis(200)).await;
         return Decision::text(401, CT_JSON, body);
     }
 
@@ -594,11 +596,14 @@ fn origin_is_local(origin: &str) -> bool {
 
 /// `Some(响应体)` 表示鉴权没过。
 fn auth_failure(hub: &Hub, req: &http1::Request) -> Option<String> {
-    let user = hub.cfg.web_server.user.trim();
-    if user.is_empty() {
+    let user = hub.cfg.web_server.user.as_str();
+    let password = hub.cfg.web_server.password.as_str();
+    // 官方只在两项都为空时关闭鉴权；只配用户名或只配密码仍然要求
+    // 完整的 `user:password`（空的那一半按空串比较），不能直接裸奔。
+    if user.is_empty() && password.is_empty() {
         return None;
     }
-    let expected = format!("{}:{}", user, hub.cfg.web_server.password);
+    let expected = format!("{user}:{password}");
     match http1::basic_auth(req.authorization().as_deref()) {
         Some(g) if http1::constant_time_eq(&g, &expected) => None,
         _ => Some(err_body("unauthorized", "需要 Basic Auth 凭证")),

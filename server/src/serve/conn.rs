@@ -57,6 +57,10 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 /// 取 30s：正常握手是毫秒级（本地实测 ~2ms），30s 足以覆盖高延迟链路
 /// 与 OIDC 首次验签（JWKS 已在启动时预热），超时即断开。
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+/// 官方 `prelogin_gate.go`：单个多路复用会话在登录前最多接受 2 条流。
+const PRE_LOGIN_MAX_STREAMS: usize = 2;
+/// 官方 `prelogin_gate.go`：多路复用会话从建立到登录成功最多 30 秒。
+const PRE_LOGIN_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// WebSocket 升级请求的前缀：`"GET " + FrpWebsocketPath`。///
 /// **与官方 frps 的判定完全一致**（`server/service.go`）：
@@ -136,7 +140,7 @@ pub(super) async fn handle_conn(
             return handle_stream(Box::pin(ws), peer, cfg, registry, false).await;
         }
         let stream: BoxStream = Box::pin(PrefixedStream::new(head, stream));
-        let stream = frp::tls::accept_server(stream, true, cfg.tls_force)
+        let stream = frp::tls::accept_server(stream, true, cfg.effective_tls_force())
             .await
             .context("TLS 协商失败")?;
         return handle_stream(stream, peer, cfg, registry, false).await;
@@ -144,7 +148,7 @@ pub(super) async fn handle_conn(
 
     let stream: BoxStream = Box::pin(PrefixedStream::new(vec![first[0]], stream));
     // 第一层：TLS。靠首字节自动识别（0x17 = frp 自定义首字节，0x16 = 标准 TLS）。
-    let stream = frp::tls::accept_server(stream, true, cfg.tls_force)
+    let stream = frp::tls::accept_server(stream, true, cfg.effective_tls_force())
         .await
         .context("TLS 协商失败")?;
     handle_stream(stream, peer, cfg, registry, false).await
@@ -193,7 +197,39 @@ pub(super) async fn handle_stream(
                 Box::pin(PrefixedStream::new(vec![first[0]], stream)),
                 frp::mux::MuxKeepalive::from_secs(cfg.tcp_mux_keepalive_interval),
             );
-            while let Some(s) = acceptor.accept().await {
+            let prelogin_deadline = tokio::time::Instant::now() + PRE_LOGIN_TIMEOUT;
+            let mut prelogin_accepted = 0usize;
+            loop {
+                let s = if session_authed.load(Ordering::Relaxed) {
+                    acceptor.accept().await
+                } else {
+                    match tokio::time::timeout_at(prelogin_deadline, acceptor.accept()).await {
+                        Ok(s) => s,
+                        Err(_) => {
+                            if session_authed.load(Ordering::Relaxed) {
+                                // 截止瞬间恰好登录成功：官方在 markLoggedIn 时停表。
+                                continue;
+                            }
+                            debug!(%peer, "多路复用会话在登录截止时间内未完成登录，关闭会话");
+                            break;
+                        }
+                    }
+                };
+                let Some(s) = s else {
+                    break;
+                };
+                if !session_authed.load(Ordering::Relaxed) {
+                    prelogin_accepted += 1;
+                    if prelogin_accepted > PRE_LOGIN_MAX_STREAMS {
+                        warn!(
+                            %peer,
+                            accepted = prelogin_accepted,
+                            limit = PRE_LOGIN_MAX_STREAMS,
+                            "登录前接受的流超过上限，关闭多路复用会话"
+                        );
+                        break;
+                    }
+                }
                 let cfg = cfg.clone();
                 let registry = registry.clone();
                 if session_authed.load(Ordering::Relaxed) {
@@ -370,7 +406,11 @@ pub(super) async fn handle_frp_stream(
                 role,
                 udp_binary,
                 caps,
+                run_id: effective_run_id,
             }) => {
+                // 客户端带回的 run_id 是本次会话的实际标识（官方 frps 同样
+                // 优先使用 Login.run_id，而不是无条件新生成）。
+                let run_id = effective_run_id;
                 // C9-3 复验补强：认证通过 ⇒ 本 mux 会话标记"已认证"，
                 //   其后续工作流不再占用未认证并发名额（每条仍各自握手）。
                 if let Some(f) = &session_authed {

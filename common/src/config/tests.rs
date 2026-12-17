@@ -424,8 +424,8 @@ bind_port = 27000
 [webServer.tls]
 certFile = "/tmp/cert.pem"
 "#;
-    let cfg3 = parse_server_toml(bad).expect("语法本身合法");
-    assert!(cfg3.web_tls().files().is_err(), "缺 keyFile 必须拒绝");
+    let e = parse_server_toml(bad).expect_err("缺 keyFile 必须在解析校验时拒绝");
+    assert!(e.to_string().contains("keyFile"), "{e}");
 }
 
 #[test]
@@ -1009,27 +1009,26 @@ fn tls_开关的驼峰写法必须生效() {
         "顶层 verifyServerCert 应生效（官方 schema 里它就是顶层键）"
     );
 
-    // ---- ④ 不配就是不开（默认值不变，保持互通）----
+    // ---- ④ 不配也开启 TLS（与官方 0.50 起的默认值一致）----
     let c4 = parse("token = \"t\"\n");
     assert!(
-        !c4.tls_enable,
-        "默认必须是不开 TLS（与官方 frp 一致，保互通）"
+        c4.tls_enable,
+        "官方 TLSClientConfig.Complete 默认 enable=true"
+    );
+    assert!(
+        !c4.tls_custom_first_byte,
+        "官方默认 disableCustomTLSFirstByte=true，不发送 0x17"
     );
     assert!(
         !c4.tls_verify_server_cert,
         "默认必须是不校验（改默认会破坏『官方 frpc 零配置直连』）"
     );
 
-    // ---- ⑤ 只写 verifyServerCert（漏 enable）⇒ 两个字段状态要如实反映 ----
-    //
-    // 这种情况**仍然是不安全的**（客户端会打显著 WARN，见 `main.rs`），
-    // 这里只锁住"解析结果如实" —— 修复是**告警**而不是替用户开 TLS
-    // （替用户开 TLS 会改变他配置的语义，那是另一种越界）。
+    // ---- ⑤ 只写 verifyServerCert ⇒ TLS 默认已开启，校验能实际生效 ----
     let c5 = parse("verifyServerCert = true\n");
     assert!(
-        !c5.tls_enable,
-        "只写 verifyServerCert 不该被推断成开了 TLS —— \
-             我们只**告警**，不替用户改语义"
+        c5.tls_enable,
+        "TLS 默认开启，verifyServerCert 无需再配 enable"
     );
     assert!(c5.tls_verify_server_cert, "该字段本身要如实解析");
 }

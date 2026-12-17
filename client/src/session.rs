@@ -144,6 +144,9 @@ pub(crate) struct SessionDeps {
     pub(crate) store: Arc<store::Store>,
     pub(crate) proxies: registry::ProxyTable,
     pub(crate) hub: Option<Arc<web::Hub>>,
+    /// 上次登录成功时服务端下发的 run_id；下次连控制连接时放进 Login.run_id，
+    /// 让服务端像官方 frps 一样替换仍半开的旧会话。
+    pub(crate) previous_run_id: Arc<std::sync::Mutex<Option<String>>>,
 }
 
 /// 处理一条来自服务端的 NLink 扩展帧。
@@ -228,6 +231,7 @@ async fn handshake_once(
     token_source: &Option<Arc<nfrp_common::auth::oidc::TokenSource>>,
     nlink: &nlink::ClientNLink,
     with_preamble: bool,
+    previous_run_id: Option<&str>,
 ) -> Result<(FrpConn, String, bool, msg::NfrpCaps)> {
     let stream = link.connect().await?;
     // 私有能力只是**声明支持**，真正开不开看服务端回显 ——
@@ -254,7 +258,7 @@ async fn handshake_once(
     } else {
         None
     };
-    conn::client_handshake_with(
+    conn::client_handshake_with_run_id(
         stream,
         link.wire,
         &cred,
@@ -264,6 +268,7 @@ async fn handshake_once(
         cfg.pool_count,
         declared,
         pre,
+        previous_run_id,
     )
     .await
 }
@@ -280,6 +285,7 @@ pub(crate) async fn run_session(deps: SessionDeps) -> Result<()> {
         store,
         proxies,
         hub,
+        previous_run_id,
     } = deps;
     let server = format!("{}:{}", cfg.server_addr, cfg.server_port);
     // 登录阶段（拨号 + 握手 + 等 LoginResp）的墙钟上限。
@@ -309,8 +315,12 @@ pub(crate) async fn run_session(deps: SessionDeps) -> Result<()> {
 
     // NLink：一个进程一份状态（connection id 跨重连不变，续传要它）。
     let nlink = nlink::install(&cfg);
+    let previous_login_run_id = previous_run_id
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
     let handshake = async {
-        match handshake_once(&cfg, &link, &token_source, &nlink, true).await {
+        match handshake_once(&cfg, &link, &token_source, &nlink, true, previous_login_run_id.as_deref()).await {
             Ok(v) => Ok(v),
             // 自动回退：对端不认 preamble 时（官方 frps 会把 `NFRPLNK1` 当成
             //   v1 消息头直接报错），立刻用标准模式重连一次。用户只会在日志里
@@ -318,7 +328,7 @@ pub(crate) async fn run_session(deps: SessionDeps) -> Result<()> {
             Err(e) if nlink.want_preamble() => {
                 warn!("NLink 握手未成功（对端可能不支持扩展层），自动回退标准模式：{e:#}");
                 nlink.mark_fallback();
-                handshake_once(&cfg, &link, &token_source, &nlink, false).await
+                handshake_once(&cfg, &link, &token_source, &nlink, false, previous_login_run_id.as_deref()).await
             }
             Err(e) => Err(e),
         }
@@ -358,6 +368,9 @@ pub(crate) async fn run_session(deps: SessionDeps) -> Result<()> {
         }
     }
     info!(%run_id, wire = %link.wire, "登录成功（控制通道已加密）");
+    if let Ok(mut slot) = previous_run_id.lock() {
+        *slot = Some(run_id.clone());
+    }
 
     // 登录成功 ⇒ 清掉上一轮的失败原因与注册结果：面板上的状态必须反映
     // **这一次**会话，而不是上一次重试留下的旧错误。

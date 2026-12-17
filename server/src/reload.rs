@@ -100,7 +100,7 @@ pub fn apply_dynamic(
         //
         // 现在改用**唯一判据** `has_dashboard_creds()`（见下），
         //   四处共用同一份语义，杜绝"同一判定各写一遍"。
-        let clears_creds = !has_dashboard_creds(&new.dashboard_user, &new.dashboard_pwd);
+        let clears_creds = !dashboard_auth_enabled(&new.dashboard_user, &new.dashboard_pwd);
         if clears_creds && dashboard_exposed_after_reload(old, new) {
             warn!(
                 "热重载被拒：{} 不允许在运行期把 dashboard_user 清空。已保持原有面板鉴权不变。\
@@ -264,7 +264,7 @@ fn mtime(path: &Path) -> Option<u128> {
 ///   `dashboard.rs` 的鉴权是 `format!("{}:{}", user, pwd)` 然后比 Basic 头。
 ///   密码为空时期望值是 `"admin:"` —— 攻击者随手就能构造，
 ///   等于**鉴权退化成"知道用户名就能进"**。
-pub use nfrp_common::config::has_dashboard_creds;
+pub use nfrp_common::config::{dashboard_auth_enabled, has_dashboard_creds};
 
 /// 面板是否处于"对外暴露且无鉴权"的危险状态。
 ///
@@ -805,16 +805,13 @@ mod tests {
         evil.dashboard_pwd.clear(); // ★ 只清空密码，用户名保持 "admin"
         apply_dynamic(&live, &evil, None, &auth);
 
-        assert_ne!(
-            auth.read().unwrap().clone(),
-            Some(("admin".to_string(), String::new())),
-            "只清空密码不得把鉴权降级为 admin:（H1）"
-        );
-        // 强化断言：必须保持原样，而不是被换成任何"半份凭据"
+        // 官方 HTTPAuthMiddleware 的语义：user/password 只要有一项非空就
+        // 仍然要求 Basic Auth，空的另一半按空串比较。因此清空密码后是
+        // `admin:` 这一份**有效凭据**，不是匿名的 None。
         assert_eq!(
             auth.read().unwrap().clone(),
-            Some(("admin".to_string(), "s3cret".to_string())),
-            "被拒之后凭据必须保持原样"
+            Some(("admin".to_string(), String::new())),
+            "清空密码后必须仍要求 Basic Auth（user=admin, pass=空）"
         );
     }
 

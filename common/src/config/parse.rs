@@ -8,11 +8,79 @@ use std::path::{Path, PathBuf};
 
 use crate::error::Result;
 
-use super::client::ClientConfig;
+use super::client::{ClientConfig, MetricsServerConfig, WebServerConfig, WebTlsConfig};
 use super::server::ServerConfig;
 use super::validate::{
     reject_duplicate_names, reject_structured_proxy, reject_unimplemented_types,
 };
+
+fn validate_client_tls_trust(cfg: &ClientConfig) -> Result<()> {
+    // 官方 0.72.1 `validateTransportConfig`：wss 自始至终启用 TLS，其余
+    // 协议必须显式开启 transport.tls.enable 才能要求系统 CA 校验。
+    if cfg.tls_use_system_ca
+        && !cfg.tls_enable
+        && !cfg.transport_protocol.eq_ignore_ascii_case("wss")
+    {
+        return Err(crate::error::Error::Protocol(
+            "transport.tls.useSystemCa requires transport.tls.enable to be true unless transport.protocol is wss"
+                .to_string(),
+        ));
+    }
+    if cfg.web_server.tls.use_system_ca {
+        return Err(crate::error::Error::Protocol(
+            "webServer.tls.useSystemCa is only supported in frpc transport.tls".to_string(),
+        ));
+    }
+    validate_web_and_metrics_server_tls(&cfg.web_server, &cfg.metrics_server)?;
+    Ok(())
+}
+
+fn validate_server_tls_trust(cfg: &ServerConfig) -> Result<()> {
+    if cfg.tls_use_system_ca {
+        return Err(crate::error::Error::Protocol(
+            "transport.tls.useSystemCa is only supported in frpc transport.tls".to_string(),
+        ));
+    }
+    if cfg.web_server.tls.use_system_ca {
+        return Err(crate::error::Error::Protocol(
+            "webServer.tls.useSystemCa is only supported in frpc transport.tls".to_string(),
+        ));
+    }
+    validate_web_and_metrics_server_tls(&cfg.web_server, &cfg.metrics_server)?;
+    Ok(())
+}
+
+fn validate_http_tls_pair(tls: &WebTlsConfig, field: &str) -> Result<()> {
+    if tls.is_configured() && (tls.cert_file.trim().is_empty() || tls.key_file.trim().is_empty()) {
+        return Err(crate::error::Error::Protocol(format!(
+            "{field}.tls.certFile and {field}.tls.keyFile must both be specified when tls is enabled"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_web_and_metrics_server_tls(
+    web: &WebServerConfig,
+    metrics: &MetricsServerConfig,
+) -> Result<()> {
+    validate_http_tls_pair(&web.tls, "webServer")?;
+    if metrics.tls.use_system_ca {
+        return Err(crate::error::Error::Protocol(
+            "metricsServer.tls.useSystemCa is only supported in frpc transport.tls".to_string(),
+        ));
+    }
+    validate_http_tls_pair(&metrics.tls, "metricsServer")?;
+    if metrics.port > 0
+        && web.port > 0
+        && metrics.port == web.port
+        && metrics.effective_addr() == web.effective_addr()
+    {
+        return Err(crate::error::Error::Protocol(
+            "metricsServer.addr:port conflicts with webServer.addr:port".to_string(),
+        ));
+    }
+    Ok(())
+}
 
 /// 配置文件默认路径：当前工作目录下的 `file_name`。
 ///
@@ -236,9 +304,20 @@ pub fn parse_client(raw: &str) -> Result<ClientConfig> {
 pub fn parse_server(raw: &str) -> Result<ServerConfig> {
     if crate::frp_legacy::is_legacy_ini(raw) {
         let value = crate::frp_legacy::legacy_server_to_value(raw)?;
+        let bind_addr_explicit = value.as_table().is_some_and(|t| {
+            t.get("bind_addr")
+                .and_then(toml::Value::as_str)
+                .is_some_and(|s| !s.is_empty())
+        });
+        let web_tls_present = has_tls_table(&value, "webServer");
+        let metrics_tls_present = has_tls_table(&value, "metricsServer");
         let mut cfg: ServerConfig = value.try_into()?;
         // INI 同样要扫**原文**（转换后的 value 里只剩认识的键）。
         cfg.unsupported_fields = crate::frp_config::unsupported_server_fields_ini(raw);
+        cfg.web_server.tls.present = web_tls_present;
+        cfg.metrics_server.tls.present = metrics_tls_present;
+        cfg.bind_addr_explicitly_set = bind_addr_explicit;
+        validate_server_tls_trust(&cfg)?;
         return Ok(cfg);
     }
     parse_server_toml(raw)
@@ -355,8 +434,13 @@ pub fn parse_client_toml(raw: &str) -> Result<ClientConfig> {
     // （`poolCount` → `pool_count` 之类），拿原始键名对照清单才准。
     let unsupported = crate::frp_config::unsupported_fields(&value);
     crate::frp_config::normalize_client(&mut value);
+    let web_tls_present = has_tls_table(&value, "webServer");
+    let metrics_tls_present = has_tls_table(&value, "metricsServer");
     let mut cfg: ClientConfig = value.try_into()?;
     cfg.unsupported_fields = unsupported;
+    cfg.web_server.tls.present = web_tls_present;
+    cfg.metrics_server.tls.present = metrics_tls_present;
+    validate_client_tls_trust(&cfg)?;
     Ok(cfg)
 }
 
@@ -377,8 +461,23 @@ pub fn parse_server_toml(raw: &str) -> Result<ServerConfig> {
         })
         .unwrap_or(false);
     crate::frp_config::normalize_server(&mut value);
+    let web_tls_present = has_tls_table(&value, "webServer");
+    let metrics_tls_present = has_tls_table(&value, "metricsServer");
     let mut cfg: ServerConfig = value.try_into()?;
     cfg.unsupported_fields = unsupported;
     cfg.bind_addr_explicitly_set = bind_addr_explicit;
+    cfg.web_server.tls.present = web_tls_present;
+    cfg.metrics_server.tls.present = metrics_tls_present;
+    validate_server_tls_trust(&cfg)?;
     Ok(cfg)
+}
+
+fn has_tls_table(root: &toml::Value, section: &str) -> bool {
+    let Some(root) = root.as_table() else {
+        return false;
+    };
+    let Some(toml::Value::Table(sub)) = root.get(section) else {
+        return false;
+    };
+    matches!(sub.get("tls"), Some(toml::Value::Table(_)))
 }

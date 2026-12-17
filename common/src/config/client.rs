@@ -162,7 +162,7 @@ pub struct ClientConfig {
     /// 加 `alias = "tlsEnable"` —— **只放宽、不收紧**：
     /// 原来正确的 `tls_enable` 照常工作，写驼峰的也能生效（并因此真正开启 TLS）。
     /// 这是纯增量的兼容改进，不改变任何既有配置的含义。
-    #[serde(default, alias = "tlsEnable")]
+    #[serde(default = "default_true", alias = "tlsEnable")]
     pub tls_enable: bool,
 
     /// TLS 的 SNI / 证书校验用的主机名，留空则用 `server_addr`。
@@ -191,6 +191,14 @@ pub struct ClientConfig {
     #[serde(default, rename = "verifyServerCert")]
     pub tls_verify_server_cert: bool,
 
+    /// 用操作系统根证书校验服务端证书（官方 `transport.tls.useSystemCa`）。
+    ///
+    /// 与 `verifyServerCert` 不同：这是上游 0.72 的配置项。只要它或
+    /// `trustedCaFile` 有一个非空，官方就会校验证书；两者同时设置时，
+    /// `trustedCaFile` 是**追加**到系统根证书里的额外信任源。
+    #[serde(default, rename = "useSystemCa", alias = "use_system_ca")]
+    pub tls_use_system_ca: bool,
+
     /// 额外信任的 CA（PEM 路径），配合 `verifyServerCert = true` 用。
     ///
     /// 与官方 frp 的 `transport.tls.trustedCaFile` 同名同义。
@@ -210,7 +218,7 @@ pub struct ClientConfig {
 
     /// 是否在 TLS 握手前发送 frp 自定义首字节 `0x17`
     /// （对应 frp `transport.tls.disableCustomTLSFirstByte`，这里语义相反）。
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub tls_custom_first_byte: bool,
 
     /// 日志级别。
@@ -460,6 +468,10 @@ pub struct ClientConfig {
     #[serde(default, rename = "webServer")]
     pub web_server: WebServerConfig,
 
+    /// 独立的健康检查 / 指标监听器（官方 `metricsServer`；默认端口 0 关闭）。
+    #[serde(default, rename = "metricsServer", alias = "metrics_server")]
+    pub metrics_server: MetricsServerConfig,
+
     /// WebSocket 传输（`[transport.websocket]`）。
     #[serde(default)]
     pub websocket: crate::ws::WebSocketConfig,
@@ -505,15 +517,19 @@ impl Default for ClientConfig {
             protocol: Protocol::default(),
             pool_count: default_pool_count(),
             tcp_mux: true,
-            tls_enable: false,
+            // 官方 0.50 起客户端默认开 TLS（TLSClientConfig.Complete）。
+            tls_enable: true,
             tls_server_name: String::new(),
             // 默认**不校验**（与官方 frp 一致，保互通）；
             //   想要校验的用户显式开 verifyServerCert。
             tls_verify_server_cert: false,
+            tls_use_system_ca: false,
             tls_trusted_ca_file: String::new(),
             tls_cert_file: String::new(),
             tls_key_file: String::new(),
-            tls_custom_first_byte: true,
+            // 官方默认 disableCustomTLSFirstByte=true ⇔ NFRp 的
+            // tls_custom_first_byte=false（不发送伪装用的 0x17 前缀）。
+            tls_custom_first_byte: false,
             log_level: default_log_level(),
             log_to: String::new(),
             max_days: default_log_max_days(),
@@ -541,6 +557,7 @@ impl Default for ClientConfig {
             auth: Default::default(),
             store: Default::default(),
             web_server: Default::default(),
+            metrics_server: Default::default(),
             websocket: Default::default(),
             websocket_enable: false,
             virtual_net: Default::default(),
@@ -576,6 +593,11 @@ pub struct StoreConfig {
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct WebTlsConfig {
+    /// 配置里是否真的出现了 `[...tls]` 表。官方用 `*TLSConfig` 区分“没写”
+    /// 与“写了空表”：空表会走校验并因缺 certFile/keyFile 被拒绝。
+    #[serde(skip)]
+    pub present: bool,
+
     /// PEM 证书链文件。
     #[serde(rename = "certFile", alias = "cert_file")]
     pub cert_file: String,
@@ -591,12 +613,23 @@ pub struct WebTlsConfig {
     /// 可选证书名；仅为官方配置兼容保留。
     #[serde(rename = "serverName", alias = "server_name")]
     pub server_name: String,
+
+    /// 官方共享 `TLSConfig` 中的字段；Web / metrics 监听器只接受它被设为
+    /// false（官方校验："仅支持 frpc transport.tls"）。
+    #[serde(default, rename = "useSystemCa", alias = "use_system_ca")]
+    pub use_system_ca: bool,
 }
 
 impl WebTlsConfig {
-    /// 是否配置了 HTTPS。只有 cert/key 都非空才算启用。
+    /// 是否配置了证书对（用于选择 TLS acceptor）。
     pub fn is_enabled(&self) -> bool {
         !self.cert_file.trim().is_empty() || !self.key_file.trim().is_empty()
+    }
+
+    /// 官方 `TLSConfig != nil` 的等价物：写了空 `[...tls]` 表也算已配置，
+    /// 必须校验 certificate/key 成对存在。
+    pub fn is_configured(&self) -> bool {
+        self.present || self.is_enabled()
     }
 
     /// 校验 cert/key 必须成对出现。返回 `(cert, key)` 供加载器直接使用。
@@ -604,6 +637,10 @@ impl WebTlsConfig {
         let cert = self.cert_file.trim();
         let key = self.key_file.trim();
         match (cert.is_empty(), key.is_empty()) {
+            (true, true) if self.present => Err(crate::error::Error::Protocol(
+                "tls.certFile must be specified when tls is enabled; certFile and keyFile must both be configured"
+                    .to_string(),
+            )),
             (true, true) => Ok(None),
             (false, false) => Ok(Some((cert, key))),
             _ => Err(crate::error::Error::Protocol(
@@ -622,7 +659,82 @@ impl std::fmt::Debug for WebTlsConfig {
             .field("key_file", &self.key_file)
             .field("trusted_ca_file", &self.trusted_ca_file)
             .field("server_name", &self.server_name)
+            .field("use_system_ca", &self.use_system_ca)
+            .field("present", &self.present)
             .finish()
+    }
+}
+
+/// 官方 `metricsServer`：独立的健康检查 / 指标（/ 可选 profiling）监听器。
+///
+/// 与 `webServer` 不同，它不提供面板页面或管理 API；`[metricsServer.tls]`
+/// 与 `[webServer.tls]` 使用同一套证书字段。
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct MetricsServerConfig {
+    /// 默认仅监听回环（官方 `Complete()`：空值回落到 `127.0.0.1`）。
+    pub addr: String,
+    /// 0 = 不启用。
+    pub port: u16,
+    pub user: String,
+    pub password: String,
+    /// 显式开启 pprof；只保护经鉴权的 pprof 路由，`/healthz` 始终匿名。
+    #[serde(
+        default,
+        rename = "pprofEnable",
+        alias = "pprof_enable",
+        alias = "PprofEnable",
+        alias = "PPROFENABLE"
+    )]
+    pub pprof_enable: bool,
+    /// `[metricsServer.tls]`。
+    #[serde(default)]
+    pub tls: WebTlsConfig,
+}
+
+impl Default for MetricsServerConfig {
+    fn default() -> Self {
+        Self {
+            addr: default_webserver_addr(),
+            port: 0,
+            user: String::new(),
+            password: String::new(),
+            pprof_enable: false,
+            tls: WebTlsConfig::default(),
+        }
+    }
+}
+
+impl std::fmt::Debug for MetricsServerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let pwd = if self.password.is_empty() {
+            "<empty>".to_string()
+        } else {
+            format!("<redacted:{} chars>", self.password.chars().count())
+        };
+        f.debug_struct("MetricsServerConfig")
+            .field("addr", &self.addr)
+            .field("port", &self.port)
+            .field("user", &self.user)
+            .field("password", &pwd)
+            .field("pprof_enable", &self.pprof_enable)
+            .field("tls", &self.tls)
+            .finish()
+    }
+}
+
+impl MetricsServerConfig {
+    pub fn is_enabled(&self) -> bool {
+        self.port != 0
+    }
+
+    /// 官方 `Complete()`：空地址回落到回环 `127.0.0.1`。
+    pub fn effective_addr(&self) -> &str {
+        if self.addr.trim().is_empty() {
+            "127.0.0.1"
+        } else {
+            &self.addr
+        }
     }
 }
 
@@ -719,6 +831,15 @@ impl Default for WebServerConfig {
 impl WebServerConfig {
     pub fn is_enabled(&self) -> bool {
         self.port != 0
+    }
+
+    /// 官方 `Complete()`：空地址回落到回环 `127.0.0.1`。
+    pub fn effective_addr(&self) -> &str {
+        if self.addr.trim().is_empty() {
+            "127.0.0.1"
+        } else {
+            &self.addr
+        }
     }
 }
 

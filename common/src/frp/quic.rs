@@ -28,8 +28,8 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use crate::frp::tls::crypto_provider;
 
-/// QUIC 的 ALPN 标识。
-pub const ALPN: &[u8] = b"nfrp-frp";
+/// 官方 QUIC 的 ALPN 标识（`NextProtos = []string{"frp"}`）。
+pub const ALPN: &[u8] = b"frp";
 /// 服务端名字：证书自签且跳过校验，但 rustls 要求它是合法 DNS 名。
 pub const SERVER_NAME: &str = "nfrp.frp";
 
@@ -60,23 +60,11 @@ pub fn server_config(alpn: &[u8]) -> Result<quinn::ServerConfig> {
             return Ok(c.clone());
         }
     }
-    let key = rcgen::generate_simple_self_signed(vec![SERVER_NAME.to_string()])
-        .context("生成 QUIC 自签证书失败")?;
-    let cert_der = key.cert.der().clone();
-    let key_der = key.key_pair.serialize_der();
-
-    // ALPN 来自 rustls 而不是 quinn：两端不一致会直接握手失败
-    // （错误是 "peer doesn't support any known protocol"）
-    let mut tls = rustls::ServerConfig::builder_with_provider(crypto_provider())
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .map_err(|e| anyhow!("TLS 版本配置失败：{e}"))?
-        .with_no_client_auth()
-        .with_single_cert(
-            vec![cert_der],
-            rustls::pki_types::PrivateKeyDer::try_from(key_der)
-                .map_err(|e| anyhow!("转换 QUIC 私钥失败：{e}"))?,
-        )
-        .context("构造 QUIC 服务端 TLS 配置失败")?;
+    // 官方 server/service.go：`quicTLSCfg := tlsConfig.Clone(); NextProtos=["frp"]`。
+    // 必须复用 `transport.tls` 的证书 / mTLS 校验配置，不能另生成一张忽略
+    // certFile、keyFile、trustedCaFile 的自签证书（否则 QUIC 与 TLS 传输
+    // 的信任设置不一致）。
+    let mut tls = (*crate::frp::tls::server_config()?).clone();
     tls.alpn_protocols = vec![alpn.to_vec()];
 
     let quic_cfg = quinn::crypto::rustls::QuicServerConfig::try_from(tls)
@@ -142,6 +130,20 @@ pub fn client_config(alpn: &[u8]) -> Result<quinn::ClientConfig> {
     tls.alpn_protocols = vec![alpn.to_vec()];
 
     let quic_cfg = quinn::crypto::rustls::QuicClientConfig::try_from(tls)
+        .map_err(|e| anyhow!("构造 QUIC 客户端配置失败：{e}"))?;
+    let mut cfg = quinn::ClientConfig::new(Arc::new(quic_cfg));
+    cfg.transport_config(transport_config());
+    Ok(cfg)
+}
+
+/// 用已构造好的 rustls 客户端配置建立 QUIC 配置（设置官方 ALPN）。
+pub fn client_config_with_rustls(
+    tls: Arc<rustls::ClientConfig>,
+    alpn: &[u8],
+) -> Result<quinn::ClientConfig> {
+    let mut inner = (*tls).clone();
+    inner.alpn_protocols = vec![alpn.to_vec()];
+    let quic_cfg = quinn::crypto::rustls::QuicClientConfig::try_from(inner)
         .map_err(|e| anyhow!("构造 QUIC 客户端配置失败：{e}"))?;
     let mut cfg = quinn::ClientConfig::new(Arc::new(quic_cfg));
     cfg.transport_config(transport_config());
@@ -350,6 +352,47 @@ pub async fn connect_with_timeout_alpn(
     alpn: &[u8],
     timeout: Duration,
 ) -> Result<(quinn::Endpoint, quinn::Connection)> {
+    let cfg = client_config(alpn)?;
+    connect_with_timeout_config(server, bind, cfg, SERVER_NAME, timeout).await
+}
+
+/// 标准 frp QUIC：用配置构造的 TLS（useSystemCa/trustedCaFile/证书/SNI）连接。
+/// 与 `connect_with_alpn`（自签跳过校验，供 NLink 扩展使用）不同。
+pub async fn connect_with_tls(
+    server: &SocketAddr,
+    bind: Option<SocketAddr>,
+    alpn: &[u8],
+    tls: Arc<rustls::ClientConfig>,
+    server_name: &str,
+) -> Result<(quinn::Endpoint, quinn::Connection)> {
+    let cfg = client_config_with_rustls(tls, alpn)?;
+    let attempts = HANDSHAKE_ATTEMPTS.max(1);
+    let mut last: Option<anyhow::Error> = None;
+    for attempt in 1..=attempts {
+        match connect_with_timeout_config(server, bind, cfg.clone(), server_name, HANDSHAKE_TIMEOUT).await {
+            Ok(v) => return Ok(v),
+            Err(e) => {
+                if attempt < attempts {
+                    tracing::warn!(
+                        "QUIC 握手第 {attempt}/{attempts} 次未成功（{e:#}），换个本地端口重试"
+                    );
+                    tokio::time::sleep(HANDSHAKE_RETRY_DELAY).await;
+                }
+                last = Some(e);
+            }
+        }
+    }
+    let e = last.expect("attempts 至少为 1，循环必然执行过");
+    Err(e.context(format!("连续 {attempts} 次 QUIC 握手都没成功")))
+}
+
+async fn connect_with_timeout_config(
+    server: &SocketAddr,
+    bind: Option<SocketAddr>,
+    cfg: quinn::ClientConfig,
+    server_name: &str,
+    timeout: Duration,
+) -> Result<(quinn::Endpoint, quinn::Connection)> {
     let sock = match bind {
         Some(a) => tokio::net::UdpSocket::bind(a).await,
         None => {
@@ -377,7 +420,7 @@ pub async fn connect_with_timeout_alpn(
     // 这里就把手握完：后续 open_bi 出问题能立刻定位，
     // 而不是等到注册代理超时才报一个含糊的错
     let connecting = endpoint
-        .connect_with(client_config(alpn)?, *server, SERVER_NAME)
+        .connect_with(cfg, *server, server_name)
         .map_err(|e| anyhow!("发起 QUIC 连接失败：{e}"))?;
     // `Connecting` 实现的是 `IntoFuture` 而不是 `Future`，而 `tokio::time::timeout`
     // 要的是 `Future`，所以这里显式转一下（UFCS 写法对两种实现都成立）。

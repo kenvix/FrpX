@@ -769,9 +769,44 @@ pub async fn client_handshake_with(
     caps: msg::NfrpCaps,
     pre: Option<nlink::Preamble>,
 ) -> Result<(FrpConn, String, bool, msg::NfrpCaps)> {
+    client_handshake_with_run_id(
+        stream,
+        version,
+        cred,
+        client_id,
+        user,
+        metas,
+        pool_count,
+        caps,
+        pre,
+        None,
+    )
+    .await
+}
+
+/// [`client_handshake_with`] + 上次登录服务端下发的 `run_id`。
+///
+/// 官方 frpc 重连时把旧 run_id 放进 `Login.run_id`，frps 据此在旧控制连接
+/// 仍半开时替换它并释放旧会话资源。空 / 首次登录仍由服务端生成。
+#[allow(clippy::too_many_arguments)]
+pub async fn client_handshake_with_run_id(
+    stream: BoxStream,
+    version: WireVersion,
+    cred: &crate::security::Credential,
+    client_id: &str,
+    user: &str,
+    metas: &std::collections::HashMap<String, String>,
+    pool_count: i32,
+    caps: msg::NfrpCaps,
+    pre: Option<nlink::Preamble>,
+    previous_run_id: Option<&str>,
+) -> Result<(FrpConn, String, bool, msg::NfrpCaps)> {
     let mut conn = FrpConn::new(stream, version);
     let ts = now_unix_secs() as i64;
     let mut login = build_login(cred, client_id, user, metas, pool_count, ts);
+    if let Some(run_id) = previous_run_id.filter(|s| !s.is_empty()) {
+        login.run_id = run_id.to_string();
+    }
     // 只是"声明支持"，真正开不开由服务端在 LoginResp 里回显决定
     login.nfrp = if caps.any() { Some(caps) } else { None };
 
@@ -977,6 +1012,8 @@ pub enum ServerAccept {
         /// 官方 frpc 不会在 Login 里声明能力，所以这里永远是 `default()`
         /// （全关）—— 于是它发这些私有消息的路径根本不会打开。
         caps: msg::NfrpCaps,
+        /// 本次控制会话实际使用的 run_id（客户端提供的非空值优先，否则用服务端随机生成的值）。
+        run_id: String,
     },
     /// 工作连接（明文，等待分配代理后回 StartWorkConn）
     Work { conn: FrpConn, msg: NewWorkConn },
@@ -1248,10 +1285,27 @@ where
     //
     // 失败时回的文案与官方 frps **逐字一致**（token 方式下），因为第三方
     // 平台的错误提示会拿它做匹配 —— 换了措辞用户会以为是自己配置错了。
+    // 官方 frps 会复用客户端在 Login.run_id 里提供的标识（同一个客户端重连时
+    // 会带上上次服务端下发的 run_id）。先校验再按它回 LoginResp；旧控制连接
+    // 的替换由上层 registry 处理。
+    let effective_run_id = if login.run_id.is_empty() {
+        run_id.to_string()
+    } else {
+        login.run_id.clone()
+    };
+    if let Err(e) = validate_run_id(&effective_run_id) {
+        let _ = conn
+            .send_msg(&FrpMessage::LoginResp(LoginResp {
+                error: e.clone(),
+                ..Default::default()
+            }))
+            .await;
+        bail!("invalid run id: {e}");
+    }
     let subject = match auth.verify_login(
         &login.privilege_key,
         login.timestamp,
-        run_id,
+        &effective_run_id,
         max_clock_skew_secs,
     ) {
         Ok(s) => s,
@@ -1315,7 +1369,7 @@ where
     // 只认**回显**过来的能力 —— 这是"连官方 frps 时行为不变"的关键。
     conn.send_msg(&FrpMessage::LoginResp(LoginResp {
         version: super::FRP_WIRE_VERSION.to_string(),
-        run_id: run_id.to_string(),
+        run_id: effective_run_id.clone(),
         nfrp: if caps.any() { Some(caps.clone()) } else { None },
         #[cfg(feature = "nlink")]
         nlink: negotiated.as_ref().map(|n| n.ack.clone()),
@@ -1356,7 +1410,24 @@ where
         role,
         udp_binary,
         caps,
+        run_id: effective_run_id,
     })
+}
+
+fn validate_run_id(run_id: &str) -> Result<(), String> {
+    if run_id.is_empty() {
+        return Err("run id cannot be empty".to_string());
+    }
+    if run_id.len() > 64 {
+        return Err(format!(
+            "run id is too long: length {} exceeds maximum 64",
+            run_id.len()
+        ));
+    }
+    if run_id.chars().any(char::is_control) {
+        return Err("run id contains non-printable character".to_string());
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------

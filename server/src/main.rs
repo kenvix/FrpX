@@ -14,13 +14,21 @@ use nfrp_common::{
 use nfrp_server::{limits_from, Registry};
 
 #[derive(Parser, Debug)]
-#[command(name = "nfrp-server", version, about = "NFrp 服务端（兼容原版 frp）")]
+#[command(
+    name = "nfrp-server",
+    disable_version_flag = true,
+    about = "NFrp 服务端（兼容原版 frp）"
+)]
 struct Cli {
     /// 打印**上游 frp 兼容版本号**（等价于原版 frps 的 `frps -v`）
     ///
     /// 只输出裸版本号（如 `0.71.0`），方便脚本解析。
     /// 想看 NFrp 自己的版本请用 `--version`。
-    #[arg(short = 'v', long = "frp-version")]
+    #[arg(short = 'v', long = "version")]
+    version: bool,
+
+    /// 打印上游 frp 兼容版本号（NFrp 扩展的别名）
+    #[arg(long = "frp-version")]
     frp_version: bool,
 
     /// 配置文件路径（默认 ./server.toml）
@@ -61,7 +69,7 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
 
     // 与原版 frps 一致：`-v` 只打印版本号就退出（脚本/面板会解析它）
-    if cli.frp_version {
+    if cli.version || cli.frp_version {
         println!("{}", nfrp_common::frp::FRP_WIRE_VERSION);
         return Ok(());
     }
@@ -216,7 +224,7 @@ async fn main() -> Result<()> {
     // 与官方 frp 一致：官方也默认不强制 TLS（`transport.tls.force` 默认 false），
     //   所以**只告警、不拒绝启动** —— 拒绝会破坏"官方客户端零配置直连"
     //   这个核心承诺（官方 frpc 默认 `tls.enable = false` 时走明文）。
-    if !cfg.tls_force {
+    if !cfg.effective_tls_force() {
         tracing::warn!(
             "未强制 TLS（transport.tls.force = false）—— 控制通道可能以**明文**建立，\
              token 与登录凭据在链路上可被嗅探。\
@@ -543,15 +551,15 @@ fn validate(cfg: &ServerConfig) -> Result<()> {
     //
     // 四个判据现在共用 `nfrp_common::config::has_dashboard_creds()` 这一个真源
     //   （本处 + 热重载闸门 + 暴露判定 + 客户端 webServer 校验）。
-    if cfg.dashboard_port.is_some()
+    if cfg.effective_dashboard_port().is_some()
         && !nfrp_common::config::has_dashboard_creds(&cfg.dashboard_user, &cfg.dashboard_pwd)
     {
-        let loopback = nfrp_common::util::is_loopback_addr(&cfg.bind_addr);
+        let loopback = nfrp_common::util::is_loopback_addr(cfg.effective_dashboard_addr());
         if loopback {
             tracing::warn!(
                 "面板未配置完整凭据（dashboard_user / dashboard_pwd 需同时非空）—— \
                  当前只监听回环地址 {}，仅本机可访问。",
-                cfg.bind_addr
+                cfg.effective_dashboard_addr()
             );
         } else {
             anyhow::ensure!(
@@ -559,10 +567,10 @@ fn validate(cfg: &ServerConfig) -> Result<()> {
                 "面板端口 {} 配在了非回环地址 {}，但没有配置**完整的**凭据 —— \
                  这会让匿名者可以读面板、踢掉任意客户端、并（对 nfrp 客户端）直接开公网端口。\n\
                  请二选一：① 配置 dashboard_user + dashboard_pwd（两者都不能为空）；\
-                 ② 把 bind_addr 设成 127.0.0.1 只让本机访问；\
+                ② 把 bind_addr 设成 127.0.0.1 只让本机访问；\
                  ③ 确实要裸奔就显式写 allow_insecure_dashboard = true（自担风险）。",
-                cfg.dashboard_port.unwrap_or_default(),
-                cfg.bind_addr
+                cfg.effective_dashboard_port().unwrap_or_default(),
+                cfg.effective_dashboard_addr()
             );
         }
     }

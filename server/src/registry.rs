@@ -255,14 +255,29 @@ impl Registry {
 
     /// 尝试登记一个客户端；超出 `max_clients` 时返回 `None`。
     pub fn insert(&self, client: Arc<ClientState>) -> Option<LimitGuard> {
-        let permit = self.client_limit.try_acquire()?;
-        self.clients
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(client.run_id(), client);
+        let run_id = client.run_id();
+        let (old, permit) = {
+            let mut g = self.clients.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(old) = g.get(&run_id).cloned() {
+                // 同一 run_id 的新控制连接替换旧会话：沿用原 client 名额，
+                // 待旧控制任务退出时归还它自己的 Permit。
+                g.insert(run_id, client);
+                (Some(old), None)
+            } else {
+                let permit = self.client_limit.try_acquire()?;
+                g.insert(run_id, client);
+                (None, Some(permit))
+            }
+        };
+        if let Some(old) = old {
+            old.mark_replaced();
+            // 先收回旧代理/端口，新会话随后可以立即重新注册同一端口。
+            self.cleanup_client(&old);
+            self.metrics().clients_active.dec();
+        }
         self.metrics().clients_total.inc();
         self.metrics().clients_active.inc();
-        Some(LimitGuard(Some(permit)))
+        Some(LimitGuard(permit))
     }
 
     pub fn get(&self, run_id: &str) -> Option<Arc<ClientState>> {
@@ -1019,6 +1034,9 @@ pub struct LimitGuard(#[allow(dead_code)] Option<crate::limits::Permit>);
 pub struct ClientGuard {
     registry: Arc<Registry>,
     run_id: Option<String>,
+    /// 创建本 guard 的客户端实例。同 run_id 被新控制连接替换后，旧 guard
+    /// 不能把新会话从 registry 移除（对象身份比较）。
+    owner: Option<Arc<ClientState>>,
 }
 
 impl ClientGuard {
@@ -1026,6 +1044,19 @@ impl ClientGuard {
         Self {
             registry,
             run_id: Some(run_id),
+            owner: None,
+        }
+    }
+
+    pub fn new_with_owner(
+        registry: Arc<Registry>,
+        run_id: String,
+        owner: Arc<ClientState>,
+    ) -> Self {
+        Self {
+            registry,
+            run_id: Some(run_id),
+            owner: Some(owner),
         }
     }
 
@@ -1045,6 +1076,15 @@ impl Drop for ClientGuard {
         let Some(run_id) = self.run_id.take() else {
             return;
         };
+        if let Some(owner) = &self.owner {
+            let still_owner = self
+                .registry
+                .get(&run_id)
+                .is_some_and(|current| Arc::ptr_eq(&current, owner));
+            if !still_owner {
+                return;
+            }
+        }
         self.registry.remove(&run_id);
         // **会话结束时清掉 OIDC 的 subject 绑定**。
         //

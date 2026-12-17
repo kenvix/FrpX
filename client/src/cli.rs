@@ -9,7 +9,11 @@
 use clap::Parser;
 
 #[derive(Parser, Debug)]
-#[command(name = "nfrp-client", version, about = "NFrp 客户端（兼容原版 frp）")]
+#[command(
+    name = "nfrp-client",
+    disable_version_flag = true,
+    about = "NFrp 客户端（兼容原版 frp）"
+)]
 pub(crate) struct Cli {
     /// 子命令：`verify` / `status` / `reload` / `stop`，对应原版 frpc 的同名命令。
     ///
@@ -18,7 +22,7 @@ pub(crate) struct Cli {
     #[command(subcommand)]
     pub(crate) command: Option<Command>,
 
-    /// 打印**上游 frp 兼容版本号**（等价于原版 frpc 的 `frpc -v`）
+    /// 打印上游 frp 兼容版本号（同官方 `frpc -v` / `frpc --version`）
     ///
     /// 只输出裸版本号（如 `0.71.0`），一个多余的字都不加 —— 因为面板和启动器
     /// 会逐字符解析它：NetTool 里的樱花、OpenFrp 都是跑 `frpc -v` 拿到版本号后
@@ -26,7 +30,11 @@ pub(crate) struct Cli {
     /// 这一项解析不出来时对方会当我们是远古版本，于是丢来一份 INI。
     ///
     /// 想看 NFrp 自己的版本请用 `--version`。
-    #[arg(short = 'v', long = "frp-version")]
+    #[arg(short = 'v', long = "version")]
+    pub(crate) version: bool,
+
+    /// 打印上游 frp 兼容版本号（NFrp 扩展的别名）
+    #[arg(long = "frp-version")]
     pub(crate) frp_version: bool,
 
     /// 配置文件路径（默认 ./client.toml）

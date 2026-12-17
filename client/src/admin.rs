@@ -144,7 +144,7 @@ pub(crate) fn check_web_server_is_safe(cfg: &ClientConfig) -> Result<()> {
     let has_creds =
         nfrp_common::config::has_dashboard_creds(&cfg.web_server.user, &cfg.web_server.password);
     if !has_creds
-        && !nfrp_common::util::is_loopback_addr(&cfg.web_server.addr)
+        && !nfrp_common::util::is_loopback_addr(cfg.web_server.effective_addr())
         && !cfg.web_server.allow_insecure_remote
     {
         bail!(
@@ -153,7 +153,7 @@ pub(crate) fn check_web_server_is_safe(cfg: &ClientConfig) -> Result<()> {
              请二选一：① 配置 [webServer] user + password；\
              ② 把 addr 改回 127.0.0.1；\
              ③ 确实要裸奔就显式写 allowInsecureRemote = true（自担风险）。",
-            cfg.web_server.addr,
+            cfg.web_server.effective_addr(),
             cfg.web_server.port
         );
     }
@@ -171,11 +171,7 @@ fn admin_base(cfg: &ClientConfig) -> Result<String> {
              请在配置里加上：\n  [webServer]\n  addr = \"127.0.0.1\"\n  port = 7400"
         );
     }
-    let host = if cfg.web_server.addr.trim().is_empty() {
-        "127.0.0.1"
-    } else {
-        cfg.web_server.addr.trim()
-    };
+    let host = cfg.web_server.effective_addr();
     Ok(format!("http://{host}:{}", cfg.web_server.port))
 }
 

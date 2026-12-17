@@ -11,7 +11,7 @@
 //! `transport.tls.disableCustomTLSFirstByte = true` 关掉。
 
 use std::net::IpAddr;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -46,7 +46,7 @@ const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// 服务端证书只生成一次：RSA/ECDSA 密钥生成有几十毫秒开销，
 /// 每个连接都生成会明显拖慢握手。
-static SERVER_TLS_CONFIG: OnceLock<Arc<rustls::ServerConfig>> = OnceLock::new();
+static SERVER_TLS_CONFIG: RwLock<Option<Arc<rustls::ServerConfig>>> = RwLock::new(None);
 
 /// 进程共用的 rustls 加密后端（QUIC 直连也要用同一个 provider）。
 pub fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
@@ -55,8 +55,13 @@ pub fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
 
 /// 生成自签名证书并构造服务端 TLS 配置。
 pub fn server_config() -> Result<Arc<rustls::ServerConfig>> {
-    if let Some(c) = SERVER_TLS_CONFIG.get() {
-        return Ok(c.clone());
+    if let Some(c) = SERVER_TLS_CONFIG
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .cloned()
+    {
+        return Ok(c);
     }
     let key = rcgen::generate_simple_self_signed(vec!["frp".to_string()])
         .context("生成自签名证书失败")?;
@@ -72,12 +77,27 @@ pub fn server_config() -> Result<Arc<rustls::ServerConfig>> {
         .context("装载服务端证书失败")?;
 
     let cfg = Arc::new(cfg);
-    let _ = SERVER_TLS_CONFIG.set(cfg.clone());
+    let mut slot = SERVER_TLS_CONFIG
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(existing) = slot.as_ref() {
+        return Ok(existing.clone());
+    }
+    *slot = Some(cfg.clone());
     Ok(cfg)
 }
 
+fn self_signed_server_material() -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)> {
+    let key = rcgen::generate_simple_self_signed(vec!["frp".to_string()])
+        .context("生成自签名证书失败")?;
+    let cert_der: CertificateDer<'static> = key.cert.der().clone();
+    let key_der = PrivateKeyDer::try_from(key.key_pair.serialize_der())
+        .map_err(|e| anyhow!("转换私钥失败：{e}"))?;
+    Ok((vec![cert_der], key_der))
+}
+
 /// 已经安装过的自定义 TLS 文件（用于热重载/重复启动时判断“是不是同一份”）。
-static CONFIGURED_TLS_FILES: OnceLock<(String, String, String)> = OnceLock::new();
+static CONFIGURED_TLS_FILES: RwLock<Option<(String, String, String)>> = RwLock::new(None);
 
 /// 启动时安装 `transport.tls.certFile/keyFile/trustedCaFile`。
 ///
@@ -96,7 +116,7 @@ pub fn configure_server_tls(cert_file: &str, key_file: &str, trusted_ca_file: &s
     {
         return Ok(());
     }
-    if cert_file.trim().is_empty() || key_file.trim().is_empty() {
+    if cert_file.trim().is_empty() != key_file.trim().is_empty() {
         bail!("transport.tls.certFile 与 keyFile 必须同时配置（当前只配了一个）");
     }
     let wanted = (
@@ -104,7 +124,36 @@ pub fn configure_server_tls(cert_file: &str, key_file: &str, trusted_ca_file: &s
         key_file.to_string(),
         trusted_ca_file.to_string(),
     );
-    if let Some(existing) = CONFIGURED_TLS_FILES.get() {
+    if let Some(existing) = CONFIGURED_TLS_FILES
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+    {
+        if existing == wanted {
+            return Ok(());
+        }
+        bail!(
+            "服务端 TLS 配置已用另一组 certFile/keyFile/trustedCaFile 初始化，\
+             本进程内不能热切换证书；请重启进程"
+        );
+    }
+    // 官方配置允许只写 trustedCaFile（mTLS）：没有 certFile/keyFile 时用
+    // 自动生成的自签名服务端证书，但客户端证书校验照常启用。
+    let cfg = if cert_file.trim().is_empty() {
+        let (certs, key) = self_signed_server_material()?;
+        server_config_from_material(certs, key, trusted_ca_file, "<auto self-signed>")?
+    } else {
+        server_config_from_pem_with_ca(cert_file, key_file, trusted_ca_file)?
+    };
+    // `server_config()` 可能已经按默认配置生成过自签证书（比如单元测试或
+    // QUIC 配置先于 serve 启动），在尚未安装显式文件时允许替换这份默认值。
+    let mut slot = SERVER_TLS_CONFIG
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut files = CONFIGURED_TLS_FILES
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(existing) = files.as_ref() {
         if existing == &wanted {
             return Ok(());
         }
@@ -113,11 +162,8 @@ pub fn configure_server_tls(cert_file: &str, key_file: &str, trusted_ca_file: &s
              本进程内不能热切换证书；请重启进程"
         );
     }
-    let cfg = server_config_from_pem_with_ca(cert_file, key_file, trusted_ca_file)?;
-    SERVER_TLS_CONFIG
-        .set(cfg)
-        .map_err(|_| anyhow!("服务端 TLS 配置已经初始化，不能再更换 certFile/keyFile"))?;
-    let _ = CONFIGURED_TLS_FILES.set(wanted);
+    *slot = Some(cfg);
+    *files = Some(wanted);
     Ok(())
 }
 
@@ -129,7 +175,8 @@ pub fn validate_server_tls_files(
 ) -> Result<()> {
     if cert_file.trim().is_empty() && key_file.trim().is_empty() {
         if !trusted_ca_file.trim().is_empty() {
-            bail!("配置了 transport.tls.trustedCaFile，但没有 certFile/keyFile");
+            // 服务端会自动生成自签名证书；这里只校验 CA 文件可装载。
+            let _ = load_client_ca_verifier(trusted_ca_file)?;
         }
         return Ok(());
     }
@@ -188,44 +235,99 @@ pub fn client_config_verifying(
     client_key_file: &str,
 ) -> Result<Arc<rustls::ClientConfig>> {
     let mut roots = rustls::RootCertStore::empty();
-
-    // 内置的公开根证书（与 `httpc` 用同一份 `webpki-roots`，
-    // 避免"同一个仓库两套根证书来源"）。
-    //
-    // 不引 `rustls-native-certs`：它会读系统信任库（Windows 证书store /
-    //   Linux ca-certificates），覆盖面更广，但**多一个依赖 + 平台差异**；
-    //   而本项目已有的 `httpc` 走的就是 `webpki-roots`。保持一致更重要 ——
-    //   自签场景本来就必须配 `trustedCaFile`，那时系统根证书帮不上忙。
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     tracing::debug!(
         count = roots.len(),
         "已装载内置公开根证书（自签服务端请配 transport.tls.trustedCaFile）"
     );
-
-    // 用户额外指定的 CA（自签服务端必填）
     if !trusted_ca_file.trim().is_empty() {
-        let blocks = read_pem_blocks(trusted_ca_file)?;
-        let mut n = 0usize;
-        for (_label, der) in blocks.iter().filter(|(l, _)| l == "CERTIFICATE") {
-            roots
-                .add(rustls::pki_types::CertificateDer::from(der.clone()))
-                .with_context(|| format!("{trusted_ca_file} 里的第 {} 个证书无法解析", n + 1))?;
-            n += 1;
-        }
-        if n == 0 {
-            bail!("{trusted_ca_file} 里没有 CERTIFICATE 块（可能只给了私钥？）");
-        }
-        tracing::debug!(count = n, path = %trusted_ca_file, "已装载额外信任 CA");
+        add_trusted_ca_file(&mut roots, trusted_ca_file)?;
     }
-
     if roots.is_empty() {
         bail!(
             "要校验对端证书，但一个可信 CA 都没有：\
              内置根证书为空，且没配 transport.tls.trustedCaFile。\
-             自签服务端请把其证书填进 trustedCaFile"
+              自签服务端请把其证书填进 trustedCaFile"
         );
     }
+    build_verifying_client_config(roots, server_name, client_cert_file, client_key_file)
+}
 
+/// 官方的 `useSystemCa` / `trustedCaFile` 语义（0.72.1 `pkg/transport/tls.go`）：
+///
+/// * 只配 `trustedCaFile` → **只**信任该文件里的 CA，不额外注入 webpki 根；
+/// * 只开 `useSystemCa` → 只信任操作系统根证书库；
+/// * 两者都配 → 系统根证书 + 文件里的 CA。
+///
+/// 这与旧的非官方 `verifyServerCert`（由 [`client_config_verifying`] 处理）
+/// 不同：后者历史实现总是附带 webpki 根。保留两条入口，避免悄悄改变已有
+/// `verifyServerCert` 用户的信任集合，同时让官方配置的语义逐项一致。
+pub fn client_config_verifying_official(
+    trusted_ca_file: &str,
+    server_name: &str,
+    client_cert_file: &str,
+    client_key_file: &str,
+    use_system_ca: bool,
+) -> Result<Arc<rustls::ClientConfig>> {
+    let mut roots = rustls::RootCertStore::empty();
+    if use_system_ca {
+        load_native_root_certificates(&mut roots)?;
+    }
+    if !trusted_ca_file.trim().is_empty() {
+        add_trusted_ca_file(&mut roots, trusted_ca_file)?;
+    }
+    if roots.is_empty() {
+        bail!("要校验对端证书，但一个可信 CA 都没有（useSystemCa / trustedCaFile 均未提供可用证书）");
+    }
+    build_verifying_client_config(roots, server_name, client_cert_file, client_key_file)
+}
+
+fn add_trusted_ca_file(roots: &mut rustls::RootCertStore, trusted_ca_file: &str) -> Result<usize> {
+    let blocks = read_pem_blocks(trusted_ca_file)?;
+    let mut n = 0usize;
+    for (_label, der) in blocks.iter().filter(|(l, _)| l == "CERTIFICATE") {
+        roots
+            .add(rustls::pki_types::CertificateDer::from(der.clone()))
+            .with_context(|| format!("{trusted_ca_file} 里的第 {} 个证书无法解析", n + 1))?;
+        n += 1;
+    }
+    if n == 0 {
+        bail!("{trusted_ca_file} 里没有 CERTIFICATE 块（可能只给了私钥？）");
+    }
+    tracing::debug!(count = n, path = %trusted_ca_file, "已装载额外信任 CA");
+    Ok(n)
+}
+
+fn load_native_root_certificates(roots: &mut rustls::RootCertStore) -> Result<usize> {
+    let result = rustls_native_certs::load_native_certs();
+    if !result.errors.is_empty() {
+        tracing::debug!(errors = ?result.errors, "装载系统根证书时有部分错误");
+    }
+    let (added, ignored) = roots.add_parsable_certificates(result.certs);
+    if added == 0 {
+        if result.errors.is_empty() {
+            bail!("装载系统根证书失败：操作系统根证书库为空或没有可用证书");
+        }
+        bail!(
+            "装载系统根证书失败：{}",
+            result
+                .errors
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("; ")
+        );
+    }
+    tracing::debug!(count = added, ignored, "已装载操作系统根证书（useSystemCa = true）");
+    Ok(added)
+}
+
+fn build_verifying_client_config(
+    roots: rustls::RootCertStore,
+    server_name: &str,
+    client_cert_file: &str,
+    client_key_file: &str,
+) -> Result<Arc<rustls::ClientConfig>> {
     let builder = rustls::ClientConfig::builder_with_provider(crypto_provider())
         .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
         .map_err(|e| anyhow!("TLS 协议版本配置失败：{e}"))?
@@ -367,6 +469,15 @@ pub fn server_config_from_pem_with_ca(
 ) -> Result<Arc<rustls::ServerConfig>> {
     let certs = load_pem_cert_chain(crt_path)?;
     let key = load_pem_private_key(key_path)?;
+    server_config_from_material(certs, key, trusted_ca_file, &format!("{crt_path} / {key_path}"))
+}
+
+fn server_config_from_material(
+    certs: Vec<CertificateDer<'static>>,
+    key: PrivateKeyDer<'static>,
+    trusted_ca_file: &str,
+    source: &str,
+) -> Result<Arc<rustls::ServerConfig>> {
 
     let builder = rustls::ServerConfig::builder_with_provider(crypto_provider())
         .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
@@ -376,34 +487,41 @@ pub fn server_config_from_pem_with_ca(
         builder
             .with_no_client_auth()
             .with_single_cert(certs, key)
-            .with_context(|| format!("装载证书 {crt_path} + 私钥 {key_path} 失败"))?
+            .with_context(|| format!("装载服务端证书 {source} 失败"))?
     } else {
-        let mut roots = rustls::RootCertStore::empty();
-        let mut n = 0usize;
-        for (_label, der) in read_pem_blocks(trusted_ca_file)?
-            .into_iter()
-            .filter(|(l, _)| l.eq_ignore_ascii_case("CERTIFICATE"))
-        {
-            roots.add(CertificateDer::from(der)).with_context(|| {
-                format!("{trusted_ca_file} 里的第 {} 张 CA 证书无法解析", n + 1)
-            })?;
-            n += 1;
-        }
-        if n == 0 {
-            bail!("{trusted_ca_file} 里没有 CERTIFICATE 块（trustedCaFile 必须是 CA 证书）");
-        }
-        let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
-            Arc::new(roots),
-            crypto_provider(),
-        )
-        .build()
-        .context("构造客户端证书校验器失败")?;
+        let verifier = load_client_ca_verifier(trusted_ca_file)?;
         builder
             .with_client_cert_verifier(verifier)
             .with_single_cert(certs, key)
-            .with_context(|| format!("装载证书 {crt_path} + 私钥 {key_path} 失败"))?
+            .with_context(|| format!("装载服务端证书 {source} 失败"))?
     };
     Ok(Arc::new(cfg))
+}
+
+fn load_client_ca_verifier(
+    trusted_ca_file: &str,
+) -> Result<Arc<dyn rustls::server::danger::ClientCertVerifier>> {
+    let mut roots = rustls::RootCertStore::empty();
+    let mut n = 0usize;
+    for (_label, der) in read_pem_blocks(trusted_ca_file)?
+        .into_iter()
+        .filter(|(l, _)| l.eq_ignore_ascii_case("CERTIFICATE"))
+    {
+        roots.add(CertificateDer::from(der)).with_context(|| {
+            format!("{trusted_ca_file} 里的第 {} 张 CA 证书无法解析", n + 1)
+        })?;
+        n += 1;
+    }
+    if n == 0 {
+        bail!("{trusted_ca_file} 里没有 CERTIFICATE 块（trustedCaFile 必须是 CA 证书）");
+    }
+    let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+        Arc::new(roots),
+        crypto_provider(),
+    )
+    .build()
+    .context("构造客户端证书校验器失败")?;
+    Ok(verifier)
 }
 
 /// 把主机名转成 rustls 的 ServerName（IP 和域名是两种不同的变体）。
@@ -482,6 +600,8 @@ pub struct ClientTlsOptions<'a> {
     pub verify: bool,
     /// 额外信任的 CA（`trustedCaFile`）。
     pub trusted_ca_file: &'a str,
+    /// 用操作系统根证书校验（官方 `useSystemCa`）。
+    pub use_system_ca: bool,
     /// 客户端证书（`certFile`，mTLS）。
     pub client_cert_file: &'a str,
     /// 客户端私钥（`keyFile`，mTLS）。
@@ -505,25 +625,14 @@ where
             .context("发送 frp 自定义首字节失败")?;
     }
     let name = to_server_name(opts.server_name)?;
-    let has_identity =
-        !opts.client_cert_file.trim().is_empty() || !opts.client_key_file.trim().is_empty();
-    let cfg = if opts.verify {
-        client_config_verifying(
-            opts.trusted_ca_file,
-            opts.server_name,
-            opts.client_cert_file,
-            opts.client_key_file,
-        )?
-    } else if has_identity {
-        client_config_with_identity(opts.client_cert_file, opts.client_key_file)?
-    } else {
-        client_config()?
-    };
+    let trusted_ca = !opts.trusted_ca_file.trim().is_empty();
+    let verifying = opts.verify || opts.use_system_ca || trusted_ca;
+    let cfg = client_tls_config_from_options(opts)?;
     let connector = TlsConnector::from(cfg);
     let tls = connector
         .connect(name, stream)
         .await
-        .context(if opts.verify {
+        .context(if verifying {
             "TLS 客户端握手失败（已开启证书校验 —— 若是自签服务端，\
              请把其证书填进 transport.tls.trustedCaFile，\
              并确认 tlsServerName 与证书里的名字一致）"
@@ -531,6 +640,43 @@ where
             "TLS 客户端握手失败"
         })?;
     Ok(Box::pin(tls))
+}
+
+/// 根据 `transport.tls` 选项构造客户端 TLS 配置（不发起网络 I/O）。
+///
+/// `connect_client`（TCP / WebSocket）与 QUIC 传输共用这一份选择逻辑，
+/// 避免 `protocol = "quic"` 时绕过 `useSystemCa` / `trustedCaFile` / mTLS。
+pub fn client_tls_config_from_options(
+    opts: &ClientTlsOptions<'_>,
+) -> Result<Arc<rustls::ClientConfig>> {
+    let has_identity =
+        !opts.client_cert_file.trim().is_empty() || !opts.client_key_file.trim().is_empty();
+    let trusted_ca = !opts.trusted_ca_file.trim().is_empty();
+    let verifying = opts.verify || opts.use_system_ca || trusted_ca;
+    let cfg = if verifying && !opts.use_system_ca && !trusted_ca {
+        // 旧的非官方 verifyServerCert（且没有 trustedCaFile）：保留原来的
+        // webpki 根证书信任集合。官方 trustedCaFile 的存在则以文件为唯一
+        // 信任源，不再额外信任公开 CA。
+        client_config_verifying(
+            opts.trusted_ca_file,
+            opts.server_name,
+            opts.client_cert_file,
+            opts.client_key_file,
+        )?
+    } else if verifying {
+        client_config_verifying_official(
+            opts.trusted_ca_file,
+            opts.server_name,
+            opts.client_cert_file,
+            opts.client_key_file,
+            opts.use_system_ca,
+        )?
+    } else if has_identity {
+        client_config_with_identity(opts.client_cert_file, opts.client_key_file)?
+    } else {
+        client_config()?
+    };
+    Ok(cfg)
 }
 
 /// 不校验服务端证书（等价于 frp 的 `InsecureSkipVerify = true`）。
@@ -574,6 +720,7 @@ impl ServerCertVerifier for SkipServerVerification {
         vec![
             SignatureScheme::ECDSA_NISTP256_SHA256,
             SignatureScheme::ECDSA_NISTP384_SHA384,
+            SignatureScheme::ED25519,
             SignatureScheme::RSA_PSS_SHA256,
             SignatureScheme::RSA_PSS_SHA384,
             SignatureScheme::RSA_PSS_SHA512,
@@ -799,6 +946,58 @@ mod tests {
         assert!(client_config_verifying(&cert, "localhost", &cert, &key).is_ok());
         assert!(client_config_with_identity(&cert, &key).is_ok());
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// 官方 0.72.1：`trustedCaFile` 单独出现就必须开启校验（不再依赖 NFRp
+    /// 独有的 `verifyServerCert`）；并且在未开 `useSystemCa` 时只信任文件里的 CA。
+    #[test]
+    fn official_trusted_ca_file_alone_is_the_trust_store() {
+        let d = temp_dir("official-ca-only");
+        let other_d = temp_dir("official-ca-other");
+        let (sc, sk, _cc, _ck, ca) = write_mtls_pki(&d);
+        let (_osc, _osk, _occ, _ock, other_ca) = write_mtls_pki(&other_d);
+
+        let server_cfg = server_config_from_pem(&sc, &sk).unwrap();
+        let good =
+            client_config_verifying_official(&ca, "localhost", "", "", false).unwrap();
+        let mut server = rustls::ServerConnection::new(server_cfg).unwrap();
+        let mut client = rustls::ClientConnection::new(
+            good,
+            ServerName::try_from("localhost").unwrap(),
+        )
+        .unwrap();
+        assert!(
+            drive_tls_handshake(&mut client, &mut server),
+            "只配 trustedCaFile 时必须验证且接受该 CA 签发的服务端证书"
+        );
+
+        let server_cfg = server_config_from_pem(&sc, &sk).unwrap();
+        let wrong =
+            client_config_verifying_official(&other_ca, "localhost", "", "", false).unwrap();
+        let mut server = rustls::ServerConnection::new(server_cfg).unwrap();
+        let mut client = rustls::ClientConnection::new(
+            wrong,
+            ServerName::try_from("localhost").unwrap(),
+        )
+        .unwrap();
+        assert!(
+            !drive_tls_handshake(&mut client, &mut server),
+            "未开 useSystemCa 时不能因为附带 webpki 根就放过不匹配的 CA"
+        );
+
+        assert!(
+            client_config_verifying_official("", "localhost", "", "", false).is_err(),
+            "没有任何信任源时必须明确失败"
+        );
+        let _ = std::fs::remove_dir_all(&d);
+        let _ = std::fs::remove_dir_all(&other_d);
+    }
+
+    #[test]
+    fn official_use_system_ca_loads_nonempty_native_store() {
+        let mut roots = rustls::RootCertStore::empty();
+        let loaded = load_native_root_certificates(&mut roots).unwrap();
+        assert!(loaded > 0, "系统根证书库不应为空");
     }
 
     #[test]

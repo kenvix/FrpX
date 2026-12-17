@@ -39,6 +39,7 @@ ring = { workspace = true }
 libc = { workspace = true }
 socket2 = { workspace = true }
 webpki-roots = { workspace = true }
+rustls-native-certs = { workspace = true }
 
 aes-gcm = { workspace = true }
 aes = { workspace = true }

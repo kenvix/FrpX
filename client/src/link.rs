@@ -92,8 +92,30 @@ impl ServerLink {
             // 仍然能用；只是失去多路复用与连接迁移。
             let attempt = async {
                 let addr = nlink_quic_server_addr(&cfg).await?;
+                let server_name = if cfg.tls_server_name.trim().is_empty() {
+                    cfg.server_addr.as_str()
+                } else {
+                    cfg.tls_server_name.as_str()
+                };
+                let tls_cfg = frp::tls::client_tls_config_from_options(&frp::tls::ClientTlsOptions {
+                    enable: cfg.tls_enable,
+                    server_name,
+                    disable_custom_first_byte: true,
+                    verify: cfg.tls_verify_server_cert,
+                    trusted_ca_file: &cfg.tls_trusted_ca_file,
+                    use_system_ca: cfg.tls_use_system_ca,
+                    client_cert_file: &cfg.tls_cert_file,
+                    client_key_file: &cfg.tls_key_file,
+                })?;
                 let (endpoint, conn) =
-                    frp::quic::connect_with_alpn(&addr, None, nfrp_common::nlink::ALPN).await?;
+                    frp::quic::connect_with_tls(
+                        &addr,
+                        None,
+                        nfrp_common::nlink::ALPN,
+                        tls_cfg,
+                        server_name,
+                    )
+                    .await?;
                 Ok::<_, anyhow::Error>((addr, endpoint, conn))
             }
             .await;
@@ -111,7 +133,24 @@ impl ServerLink {
             }
         } else if is_quic(&cfg.transport_protocol) {
             let addr = quic_server_addr(&cfg).await?;
-            let (endpoint, conn) = frp::quic::connect(&addr, None).await?;
+            let server_name = if cfg.tls_server_name.trim().is_empty() {
+                cfg.server_addr.as_str()
+            } else {
+                cfg.tls_server_name.as_str()
+            };
+            let tls_cfg = frp::tls::client_tls_config_from_options(&frp::tls::ClientTlsOptions {
+                enable: cfg.tls_enable,
+                server_name,
+                disable_custom_first_byte: true,
+                verify: cfg.tls_verify_server_cert,
+                trusted_ca_file: &cfg.tls_trusted_ca_file,
+                use_system_ca: cfg.tls_use_system_ca,
+                client_cert_file: &cfg.tls_cert_file,
+                client_key_file: &cfg.tls_key_file,
+            })?;
+            let (endpoint, conn) =
+                frp::quic::connect_with_tls(&addr, None, frp::quic::ALPN, tls_cfg, server_name)
+                    .await?;
             info!(%addr, "QUIC 传输已建立");
             Some((endpoint, conn))
         } else {

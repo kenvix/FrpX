@@ -174,6 +174,53 @@ fn for_each_record(root: &mut toml::Value, key: &str, f: impl Fn(&mut toml::Tabl
     }
 }
 
+/// Go 的 JSON 解码对字段名大小写不敏感；serde 的大小写重命名只认精确拼写。
+/// 对官方新增的 `metricsServer` 与已有 `webServer` 统一做大小写折叠，并把
+/// 其内层字段搬到规范大小写（包括共享的 tls 子表）。
+fn normalize_named_table_ci(
+    root: &mut toml::Table,
+    section: &str,
+    fields: Renames,
+    tls_fields: Renames,
+) {
+    rename(root, section, section);
+    let Some(Value::Table(sub)) = root.get_mut(section) else {
+        return;
+    };
+    rename_all(sub, fields);
+    rename(sub, "tls", "tls");
+    if let Some(Value::Table(tls)) = sub.get_mut("tls") {
+        rename_all(tls, tls_fields);
+    }
+}
+
+fn normalize_web_and_metrics_server_tables(t: &mut toml::Table) {
+    const TLS_FIELDS: Renames = &[
+        ("certFile", "certFile"),
+        ("keyFile", "keyFile"),
+        ("trustedCaFile", "trustedCaFile"),
+        ("serverName", "serverName"),
+        ("useSystemCa", "useSystemCa"),
+    ];
+    let web_fields: Renames = &[
+        ("addr", "addr"),
+        ("port", "port"),
+        ("user", "user"),
+        ("password", "password"),
+        ("assetsDir", "assetsDir"),
+        ("pprofEnable", "pprofEnable"),
+    ];
+    let metrics_fields: Renames = &[
+        ("addr", "addr"),
+        ("port", "port"),
+        ("user", "user"),
+        ("password", "password"),
+        ("pprofEnable", "pprofEnable"),
+    ];
+    normalize_named_table_ci(t, "webServer", web_fields, TLS_FIELDS);
+    normalize_named_table_ci(t, "metricsServer", metrics_fields, TLS_FIELDS);
+}
+
 /// 把整数或数字字符串统一成端口号的十进制写法。
 fn port_text(v: &Value) -> Option<String> {
     if let Some(i) = v.as_integer() {
@@ -521,6 +568,7 @@ pub fn normalize_client(root: &mut toml::Value) {
     };
 
     rename_all(t, CLIENT_TOP);
+    normalize_web_and_metrics_server_tables(t);
 
     // `[transport]`：frp 把多路复用 / 心跳 / 传输协议都塞在这里，NFrp 是平铺字段
     hoist(
@@ -565,6 +613,7 @@ pub fn normalize_client(root: &mut toml::Value) {
             ("trustedCaFile", "trustedCaFile"),
             ("certFile", "certFile"),
             ("keyFile", "keyFile"),
+            ("useSystemCa", "useSystemCa"),
         ],
     );
     hoist_inverted_bool(
@@ -704,6 +753,7 @@ pub fn normalize_server(root: &mut toml::Value) {
     };
 
     rename_all(t, SERVER_TOP);
+    normalize_web_and_metrics_server_tables(t);
 
     // frp 的 `bindPort` 表示"控制连接与工作连接共用同一个端口"，NFrp 用
     // `bind_port` 表示同一件事；另外还认一下更老的 `controlPort`。
@@ -740,6 +790,7 @@ pub fn normalize_server(root: &mut toml::Value) {
             ("certFile", "certFile"),
             ("keyFile", "keyFile"),
             ("trustedCaFile", "trustedCaFile"),
+            ("useSystemCa", "useSystemCa"),
         ],
     );
 
@@ -1967,5 +2018,43 @@ bindPort = 9000
                 let _ = parse_server_toml(&text);
             }
         }
+    }
+
+    #[test]
+    fn use_system_ca_parses_from_official_transport_and_is_validated_like_official() {
+        let cfg = parse_client_toml(
+            "serverAddr = \"example.com\"\n[transport.tls]\nenable = true\nuseSystemCa = true\n",
+        )
+        .unwrap();
+        assert!(cfg.tls_use_system_ca, "useSystemCa 必须从 transport.tls 搬到字段并生效");
+        assert!(cfg.unsupported_fields.is_empty(), "已实现的键不能再报未实现");
+
+        // wss 自带 TLS，官方允许 useSystemCa（即便 transport.tls.enable=false）。
+        let wss = parse_client_toml(
+            "serverAddr = \"example.com\"\n[transport]\nprotocol = \"wss\"\n[transport.tls]\nuseSystemCa = true\n",
+        )
+        .unwrap();
+        assert!(wss.tls_use_system_ca);
+
+        let err = parse_client_toml(
+            "serverAddr = \"example.com\"\n[transport.tls]\nenable = false\nuseSystemCa = true\n",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("useSystemCa"), "{err}");
+        assert!(err.contains("transport.tls.enable"), "{err}");
+
+        // 服务端只允许它出现在 frpc 的 transport.tls。
+        let err = parse_server_toml("[transport.tls]\nuseSystemCa = true\n")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("only supported in frpc transport.tls"), "{err}");
+
+        let err = parse_client_toml(
+            "serverAddr = \"example.com\"\n[webServer.tls]\nuseSystemCa = true\n",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("webServer.tls.useSystemCa"), "{err}");
     }
 }

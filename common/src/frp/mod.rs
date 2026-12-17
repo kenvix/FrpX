@@ -153,7 +153,7 @@ impl std::str::FromStr for WireVersion {
 ///    否则对方会当我们在跑远古版本（NetTool 里的樱花、OpenFrp 都是这套逻辑）。
 /// 2. **线协议对拍基准**。`client/src/main.rs` 里那条金标准测试就是拿
 ///    v0.71.0 真实发出的 `NewProxy` 报文逐字节比对的。
-pub const FRP_WIRE_VERSION: &str = "0.71.0";
+pub const FRP_WIRE_VERSION: &str = "0.72.1";
 
 #[cfg(test)]
 mod tests {
