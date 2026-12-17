@@ -104,10 +104,12 @@ impl fmt::Display for TraceId {
 
 /// 身份令牌的签名密钥。
 ///
-/// 从服务端 token（或 OIDC 的 client secret）派生，不额外引入新的配置项：
-/// 换了 token 就等于吊销了所有旧令牌。派生用 `sha256("nlink-identity|" + token)`，
-/// 与 frp 控制通道的密钥派生（HKDF / PBKDF2）**分开域**，避免同一份密钥
-/// 在两种用途之间复用。
+/// 配置了 `auth.token` 时从它派生（换 token 就等于吊销了所有旧令牌）；
+/// 没有 token 的纯 OIDC 部署由服务端启动时生成**每进程随机密钥**传进来
+/// （`serve/startup.rs::nlink_secret`）—— 若直接传空串，密钥会退化成公开
+/// 常量 `sha256("nlink-identity|")`，谁都能伪造。派生用
+/// `sha256("nlink-identity|" + secret)`，与 frp 控制通道的密钥派生
+/// （HKDF / PBKDF2）**分开域**，避免同一份密钥在两种用途之间复用。
 #[derive(Clone)]
 pub struct IdentityKey([u8; 32]);
 
@@ -209,6 +211,9 @@ fn unhex(s: &str) -> Option<Vec<u8>> {
 // ---------------------------------------------------------------------------
 
 /// 续传令牌的签名密钥。
+///
+/// 密钥材料与身份令牌相同（`auth.token`；无 token 的 OIDC 部署为每进程
+/// 随机密钥），但派生前缀用 `nlink-resume|`，两种令牌互不通用。
 ///
 /// # 为什么续传需要一次性令牌
 ///

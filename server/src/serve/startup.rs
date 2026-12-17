@@ -36,8 +36,7 @@ use crate::{
     vhost::{self, VhostTable},
 };
 
-use super::conn::{handle_conn, handle_frp_stream, handle_stream};
-use super::preauth::PreauthSlot;
+use super::conn::{handle_conn, handle_stream, serve_quic_connection};
 
 /// **认证前连接失败日志的折叠器**。
 ///
@@ -71,6 +70,37 @@ pub fn limits_from(cfg: &ServerConfig) -> ServerLimits {
         max_pending_per_client: cfg.max_pending_per_client,
         max_proxies_per_client: cfg.max_proxies_per_client,
     }
+}
+
+/// 为 NLink 身份令牌 / 续传令牌派生签名密钥。
+///
+/// 有 `auth.token` 时继续从它派生（换 token 即吊销旧令牌；OIDC + auth.token
+/// 的混合部署也走这里）。纯 OIDC 部署没有 token —— 原先直接把空串交给
+/// `IdentityKey::derive("")` / `ResumeKey::derive("")`，密钥就退化成公开常量
+/// `sha256("nlink-identity|")` / `sha256("nlink-resume|")`，任何人都能伪造
+/// 身份令牌与续传令牌。
+///
+/// 没有 token 时改为 32 字节**每进程随机**密钥，并明确告警：重启后已签发的
+/// 身份令牌 / 续传令牌全部失效（二者都是短时凭据，重启后客户端重新登录即可）。
+fn nlink_secret(cfg: &ServerConfig) -> String {
+    let eff = cfg.effective_auth();
+    if !eff.token.is_empty() {
+        return eff.token;
+    }
+    let secret = crate::nlink::random_identity_secret();
+    warn!(
+        "NLink 身份令牌 / 续传令牌的签名密钥：auth.token 为空（如纯 OIDC 部署），\
+         已生成本次进程的随机密钥；服务端重启后已签发的身份令牌与续传令牌会全部失效"
+    );
+    secret
+}
+
+/// 按启动配置构造 NLink 运行期状态（密钥派生见 [`nlink_secret`]）。
+pub(super) fn nlink_runtime_for(cfg: &ServerConfig) -> Arc<crate::nlink::NLinkRuntime> {
+    Arc::new(crate::nlink::NLinkRuntime::from_config(
+        cfg,
+        &nlink_secret(cfg),
+    ))
 }
 
 /// 启动主循环时可选的附加信息（只有二进制入口会填，集成测试用默认值）。
@@ -207,6 +237,40 @@ impl Drop for StartupTasks {
     }
 }
 
+/// 接受一条 QUIC 连接，并在独立任务里按官方 `prelogin_gate.go` 的语义接管
+/// 它（2 条未登录流 / 30 秒期限，见 `conn::serve_quic_connection`）。
+///
+/// 标准 QUIC 与 NLink QUIC 共用这一份 —— 两者只有 ALPN 和监听端口不同；
+/// 登录前闸门对 NLink QUIC 同样必须生效，否则它就成了绕过 2 流预算的后门。
+async fn run_quic_listener(
+    endpoint: quinn::Endpoint,
+    cfg: Arc<ServerConfig>,
+    registry: Arc<Registry>,
+) {
+    while let Some(incoming) = endpoint.accept().await {
+        let cfg = cfg.clone();
+        let registry = registry.clone();
+        tokio::spawn(async move {
+            let conn = match incoming.accept() {
+                Ok(c) => match c.await {
+                    Ok(c) => c,
+                    Err(e) => {
+                        debug!("QUIC 握手失败：{e}");
+                        return;
+                    }
+                },
+                Err(e) => {
+                    debug!("接受 QUIC 连接失败：{e}");
+                    return;
+                }
+            };
+            let peer = conn.remote_address();
+            // 每条双向流 = 一条独立的 frp 连接（控制 / 工作 / visitor 都走这里）
+            serve_quic_connection(conn, peer, cfg, registry).await;
+        });
+    }
+}
+
 /// 在一个**已经 bind 好**的监听器上跑主循环。
 ///
 /// 拆出这个入口是为了集成测试：绑 `:0` 拿到内核分配的端口后，
@@ -258,10 +322,7 @@ pub async fn serve_on_with(
 
     // NLink v1：把配置变成运行期对象。即使 `[nlink]` 没写，这里也会装一个
     // 「全关」的实例，后续所有 `registry.nlink()` 调用都不需要判空。
-    let nlink_rt = Arc::new(crate::nlink::NLinkRuntime::from_config(
-        &cfg,
-        &cfg.effective_auth().token,
-    ));
+    let nlink_rt = nlink_runtime_for(&cfg);
     if cfg.nlink.enable {
         if nlink_rt.enabled() {
             info!(
@@ -321,27 +382,9 @@ pub async fn serve_on_with(
         );
         let cfg_q = cfg.clone();
         let reg_q = registry.clone();
-        let accept_handle = frp::quic::spawn_stream_acceptor(endpoint, move |stream, peer| {
-            let cfg = cfg_q.clone();
-            let registry = reg_q.clone();
-            async move {
-                // 复用与 TCP 完全相同的入口：preamble 识别、认证、授权、
-                // 能力协商都在 `handle_frp_stream` 里，两条传输没有分叉逻辑。
-                if let Err(e) = handle_frp_stream(
-                    Box::pin(stream),
-                    peer,
-                    cfg,
-                    registry,
-                    PreauthSlot::Deferred,
-                    None,
-                )
-                .await
-                {
-                    debug!(%peer, "NLink QUIC 流结束：{e:#}");
-                }
-            }
-        });
-        tasks.track(accept_handle);
+        // 与标准 QUIC 走同一份 accept 循环 / 登录前闸门：preamble 识别、认证、
+        // 授权、能力协商都在 `handle_frp_stream` 里，两条传输没有分叉逻辑。
+        tasks.spawn(run_quic_listener(endpoint, cfg_q, reg_q));
     }
 
     // ---- NLink 续传过期回收 ----
@@ -626,40 +669,9 @@ pub async fn serve_on_with(
         );
         let cfg2 = cfg.clone();
         let registry2 = registry.clone();
-        tasks.spawn(async move {
-            while let Some(incoming) = endpoint.accept().await {
-                let cfg = cfg2.clone();
-                let registry = registry2.clone();
-                tokio::spawn(async move {
-                    let conn = match incoming.accept() {
-                        Ok(c) => match c.await {
-                            Ok(c) => c,
-                            Err(e) => {
-                                debug!("QUIC 握手失败：{e}");
-                                return;
-                            }
-                        },
-                        Err(e) => {
-                            debug!("接受 QUIC 连接失败：{e}");
-                            return;
-                        }
-                    };
-                    let peer = conn.remote_address();
-                    // 每条双向流 = 一条独立的 frp 连接（控制 / 工作 / visitor 都走这里）
-                    while let Ok((send, recv)) = conn.accept_bi().await {
-                        let cfg = cfg.clone();
-                        let registry = registry.clone();
-                        tokio::spawn(async move {
-                            let stream: BoxStream =
-                                Box::pin(frp::quic::QuicStream::new(send, recv));
-                            if let Err(e) = handle_stream(stream, peer, cfg, registry, true).await {
-                                debug!(%peer, "QUIC 流结束：{e:#}");
-                            }
-                        });
-                    }
-                });
-            }
-        });
+        // 登录前闸门（2 流 / 30 秒）与 NLink QUIC 共用同一份 accept 循环；
+        // 原先这里每条流直接 spawn，没有任何会话级限制。
+        tasks.spawn(run_quic_listener(endpoint, cfg2, registry2));
     }
 
     // KCP 传输：**独立** UDP 端口（官方 frps 的 `kcpBindPort`）。
@@ -706,10 +718,8 @@ pub async fn serve_on_with(
                             let registry = registry2.clone();
                             tokio::spawn(async move {
                                 let stream: BoxStream = Box::pin(stream);
-                                // secure=false：KCP 不自带加密，按 tcp_mux 走 yamux 探测
-                                if let Err(e) =
-                                    handle_stream(stream, peer, cfg, registry, false).await
-                                {
+                                // KCP 不自带加密，按 tcp_mux 走 yamux 探测
+                                if let Err(e) = handle_stream(stream, peer, cfg, registry).await {
                                     debug!(%peer, "KCP 会话结束：{e:#}");
                                 }
                             });

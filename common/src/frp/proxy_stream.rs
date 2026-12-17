@@ -36,7 +36,7 @@
 //! 内层流一旦返回 `Pending`，已编码的字节不能丢（加密流有状态，重来会得到不同
 //! 密文），所以统一放进 [`ProxyStream::pending_out`]，下次写/刷先把它送完。
 
-use std::io::{Cursor, Write};
+use std::io::{self, Cursor, Write};
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
@@ -77,6 +77,38 @@ struct CompState {
     /// 解压出来、还没交给调用方的字节。
     out: Vec<u8>,
     out_pos: usize,
+    /// 是否已经读到 stream identifier（snappy framing 要求首个 chunk 必须是它）。
+    read_header: bool,
+    /// 一旦判定输入损坏就固定失败，之后的 poll_read 继续报错而不是重新错位解析。
+    failed: bool,
+}
+
+impl CompState {
+    /// 尝试解出当前 `inbuf` 里所有能解出的字节并交给 `buf`。
+    ///
+    /// 返回 `Ok(true)` 表示已交付至少一个字节（调用方应立即返回 `Ready`）；
+    /// `Ok(false)` 表示当前缓冲里只有不完整的帧，还需要继续读内层。
+    fn take_decoded(&mut self, buf: &mut ReadBuf<'_>) -> io::Result<bool> {
+        match decode_available(self) {
+            Ok(v) if !v.is_empty() => {
+                let k = v.len().min(buf.remaining());
+                buf.put_slice(&v[..k]);
+                if k < v.len() {
+                    self.out = v;
+                    self.out_pos = k;
+                }
+                Ok(true)
+            }
+            Ok(_) => Ok(false),
+            Err(e) => {
+                // 损坏的压缩流必须报错并让上层断开：继续跳过坏块只会把
+                // 后续字节按错误的帧边界解析。
+                self.failed = true;
+                self.inbuf.clear();
+                Err(e)
+            }
+        }
+    }
 }
 
 impl<S> ProxyStream<S> {
@@ -93,6 +125,8 @@ impl<S> ProxyStream<S> {
             inbuf: Vec::new(),
             out: Vec::new(),
             out_pos: 0,
+            read_header: false,
+            failed: false,
         });
         Self {
             inner,
@@ -290,6 +324,22 @@ impl<S: AsyncRead + Unpin> AsyncRead for ProxyStream<S> {
                     return Poll::Ready(Ok(()));
                 }
             }
+            // 先把 inbuf 里已经收全的 chunk 解掉再读内层：
+            // 一次 decode 最多交付 64 KiB（对齐 golib 的固定块缓冲），
+            // 对端可能已经发完并关闭 —— 若先读内层拿到 EOF 就返回，
+            // 留在 inbuf 里的完整 chunk 会被漏掉。
+            if let Some(c) = this.comp.as_mut() {
+                if !c.inbuf.is_empty() {
+                    match c.take_decoded(buf) {
+                        Ok(true) => return Poll::Ready(Ok(())),
+                        Ok(false) => {}
+                        Err(e) => {
+                            tracing::warn!("snappy 解码失败：{e}");
+                            return Poll::Ready(Err(e));
+                        }
+                    }
+                }
+            }
 
             // 读内层
             let mut tmp = ReadBuf::new(&mut this.read_scratch);
@@ -332,18 +382,14 @@ impl<S: AsyncRead + Unpin> AsyncRead for ProxyStream<S> {
             match this.comp.as_mut() {
                 Some(c) => {
                     c.inbuf.extend_from_slice(&data);
-                    let v = decode_available(c);
-                    tracing::trace!(raw = data.len(), decoded = v.len(), "ProxyStream 解码");
-                    if v.is_empty() {
-                        continue; // 帧还没收全
+                    match c.take_decoded(buf) {
+                        Ok(true) => return Poll::Ready(Ok(())),
+                        Ok(false) => continue, // 帧还没收全
+                        Err(e) => {
+                            tracing::warn!("snappy 解码失败：{e}");
+                            return Poll::Ready(Err(e));
+                        }
                     }
-                    let k = v.len().min(buf.remaining());
-                    buf.put_slice(&v[..k]);
-                    if k < v.len() {
-                        c.out = v;
-                        c.out_pos = k;
-                    }
-                    return Poll::Ready(Ok(()));
                 }
                 None => {
                     let k = data.len().min(buf.remaining());
@@ -361,14 +407,76 @@ impl<S: AsyncRead + Unpin> AsyncRead for ProxyStream<S> {
 
 /// Snappy framing 的 stream identifier 固定内容。
 const SNAPPY_STREAM_ID: &[u8] = b"sNaPpY";
-/// 单个 chunk 的最大长度（framing 规范里 3 字节长度域，实际实现按 64 KiB 切）。
-const SNAPPY_MAX_CHUNK: usize = 16 * 1024 * 1024;
+/// 单个 chunk 解码后的最大字节数 —— 与 golang/snappy 的 `maxBlockSize`（65536）一致。
+///
+/// 官方 frp 用 `snappy.NewReader`：它只有一块固定的 64 KiB 解码缓冲，任何
+/// 解压后超过它的块都按 `ErrCorrupt` 拒绝（`decode.go` 的 `n > len(r.decoded)`）。
+const SNAPPY_MAX_DECODED: usize = 65536;
+/// 单个 chunk 的最大长度（含 4 字节 CRC）—— 与 golang/snappy 的
+/// `maxEncodedLenOfMaxBlockSize + checksumSize`（76490 + 4 = 76494）一致。
+///
+/// 原先这里是 16 MiB：对端只要发一个没发完的 16 MiB chunk 就能把它整段
+/// 堆在 `inbuf` 里，而且解压长度完全不设防。
+const SNAPPY_MAX_CHUNK: usize = 76494;
+
+/// 构造 `InvalidData` 错误（对应 Go snappy 的 `ErrCorrupt` / `ErrUnsupported`）。
+fn snappy_corrupt(msg: impl Into<String>) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("snappy: {}", msg.into()),
+    )
+}
+
+/// CRC-32C（Castagnoli）查表。`snap` 1.1.2 的 crc32 模块是私有的，
+/// 这里按标准反射多项式实现，避免为几十行代码额外加一个依赖。
+const fn crc32c_table() -> [u32; 256] {
+    const POLY: u32 = 0x82F6_3B78;
+    let mut table = [0u32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut c = i as u32;
+        let mut k = 0;
+        while k < 8 {
+            c = if c & 1 != 0 { (c >> 1) ^ POLY } else { c >> 1 };
+            k += 1;
+        }
+        table[i] = c;
+        i += 1;
+    }
+    table
+}
+const CRC32C_TABLE: [u32; 256] = crc32c_table();
+
+fn crc32c(data: &[u8]) -> u32 {
+    let mut crc = !0u32;
+    for &b in data {
+        crc = CRC32C_TABLE[((crc ^ b as u32) & 0xff) as usize] ^ (crc >> 8);
+    }
+    !crc
+}
+
+/// Snappy framing 规定的 masked CRC-32C：
+/// `((crc >> 15) | (crc << 17)) + 0xa282ead8`（wrapping）。
+fn masked_crc32c(data: &[u8]) -> u32 {
+    crc32c(data).rotate_right(15).wrapping_add(0xa282_ead8)
+}
 
 /// 从输入队列里尽可能多地解出明文。
 ///
+/// 与 golang/snappy 的 framing Reader 同口径：
+/// * 单个 chunk（含 4 字节 CRC）长度上限 [`SNAPPY_MAX_CHUNK`]；
+/// * 单个块解压后长度上限 [`SNAPPY_MAX_DECODED`]，且先校验 block 头声明的
+///   长度再按这个上界分配 —— 不再用 `decompress_vec` 相信一个 4 GiB 的声明；
+/// * 校验 masked CRC-32C（0x00 / 0x01 两种 chunk）；
+/// * 格式错误（未知类型 / 超限 / CRC 不符 / 解压失败）一律返回 `InvalidData`
+///   让上层断开，而不是记一条 warn 后跳过坏块继续错位解析。
+///
 /// **不完整就停**：任何"还差几个字节"的情况都直接返回已解出的部分，
 /// 把剩余字节留在 `inbuf` 等下次 —— 这样绝不会破坏帧状态。
-fn decode_available(c: &mut CompState) -> Vec<u8> {
+fn decode_available(c: &mut CompState) -> io::Result<Vec<u8>> {
+    if c.failed {
+        return Err(snappy_corrupt("压缩流已损坏"));
+    }
     let mut out = Vec::new();
     let mut pos = 0usize;
 
@@ -379,62 +487,103 @@ fn decode_available(c: &mut CompState) -> Vec<u8> {
         }
         let ctype = rest[0];
         let clen = u32::from_le_bytes([rest[1], rest[2], rest[3], 0]) as usize;
+        if clen > SNAPPY_MAX_CHUNK {
+            return Err(snappy_corrupt(format!(
+                "chunk 长度 {clen} 超过上限 {SNAPPY_MAX_CHUNK}"
+            )));
+        }
+        // golang/snappy 要求流的第一个 chunk 必须是 stream identifier；
+        // 否则按 ErrCorrupt 拒绝。
+        if !c.read_header {
+            if ctype != 0xff {
+                return Err(snappy_corrupt(format!(
+                    "流的第一个 chunk 类型是 0x{ctype:02x}，不是 stream identifier"
+                )));
+            }
+            c.read_header = true;
+        }
 
         match ctype {
             // stream identifier
             0xff => {
+                if clen != SNAPPY_STREAM_ID.len() {
+                    return Err(snappy_corrupt(format!(
+                        "stream identifier 长度为 {clen}（应为 {}）",
+                        SNAPPY_STREAM_ID.len()
+                    )));
+                }
                 if rest.len() < 4 + clen {
                     break;
                 }
                 let payload = &rest[4..4 + clen];
                 if payload != SNAPPY_STREAM_ID {
-                    // 不是 snappy 流：别再往下猜了，把已解出的交付，
-                    // 剩余字节丢掉（继续解析只会一直错位）
-                    tracing::warn!("对端数据不是 snappy 流（stream identifier 不符），放弃解压");
-                    c.inbuf.clear();
-                    return out;
+                    return Err(snappy_corrupt("stream identifier 内容不符"));
                 }
                 pos += 4 + clen;
             }
             // compressed data / uncompressed data
             0x00 | 0x01 => {
-                if !(4..=SNAPPY_MAX_CHUNK).contains(&clen) {
-                    tracing::warn!(clen, "snappy chunk 长度异常，放弃解压");
-                    c.inbuf.clear();
-                    return out;
+                if clen < 4 {
+                    return Err(snappy_corrupt(format!(
+                        "data chunk 长度 {clen} 装不下 4 字节 CRC"
+                    )));
                 }
                 if rest.len() < 4 + clen {
                     break; // 数据还没收全
                 }
-                // 规范：data 的前 4 字节是 CRC-32C，之后才是 payload。
+                // 规范：data 的前 4 字节是 masked CRC-32C，之后才是 payload。
                 //   （不是“负载 + 尾部 crc”，这一点差点就全盘错位。）
+                let checksum = u32::from_le_bytes([rest[4], rest[5], rest[6], rest[7]]);
                 let payload = &rest[8..4 + clen];
-                if ctype == 0x00 {
-                    match snap::raw::Decoder::new().decompress_vec(payload) {
-                        Ok(v) => out.extend_from_slice(&v),
-                        Err(e) => {
-                            tracing::warn!("snappy 块解压失败（跳过该块）：{e}");
-                        }
+                let decoded: Vec<u8> = if ctype == 0x00 {
+                    // 先读 block 头声明的解压长度并卡住上限，再按它分配：
+                    // decompress_vec 会直接 vec![0; decompress_len] —— 一个
+                    // 4 GiB 的假声明就能在分配阶段把内存打爆。
+                    let n = snap::raw::decompress_len(payload)
+                        .map_err(|e| snappy_corrupt(format!("block 头非法：{e}")))?;
+                    if n > SNAPPY_MAX_DECODED {
+                        return Err(snappy_corrupt(format!(
+                            "block 声明的解压长度 {n} 超过上限 {SNAPPY_MAX_DECODED}"
+                        )));
                     }
+                    let mut buf = vec![0u8; n];
+                    snap::raw::Decoder::new()
+                        .decompress(payload, &mut buf)
+                        .map_err(|e| snappy_corrupt(format!("block 解压失败：{e}")))?;
+                    buf
                 } else {
-                    out.extend_from_slice(payload);
+                    if payload.len() > SNAPPY_MAX_DECODED {
+                        return Err(snappy_corrupt(format!(
+                            "未压缩 chunk 长度 {} 超过上限 {SNAPPY_MAX_DECODED}",
+                            payload.len()
+                        )));
+                    }
+                    payload.to_vec()
+                };
+                if masked_crc32c(&decoded) != checksum {
+                    return Err(snappy_corrupt("chunk 的 CRC-32C 校验和不符"));
                 }
+                // 一次 decode 最多交付 64 KiB 解压结果：数据还没交完就先停，
+                // 剩下的完整 chunk 留在 inbuf，下次 poll_read 再解。
+                if !out.is_empty() && out.len() + decoded.len() > SNAPPY_MAX_DECODED {
+                    break;
+                }
+                out.extend_from_slice(&decoded);
                 pos += 4 + clen;
             }
-            // skippable
-            0x02..=0x7f | 0xfe => {
+            // reserved unskippable（golang/snappy：`chunkType <= 0x7f` 且不是
+            // 0x00/0x01/0xff ⇒ ErrUnsupported）。
+            0x02..=0x7f => {
+                return Err(snappy_corrupt(format!(
+                    "不支持的保留 chunk 类型 0x{ctype:02x}"
+                )));
+            }
+            // padding（0xfe）与 reserved skippable（0x80..=0xfd）
+            0x80..=0xfd | 0xfe => {
                 if rest.len() < 4 + clen {
                     break;
                 }
                 pos += 4 + clen;
-            }
-            // reserved unskippable
-            // 0x80..=0xfd 是 reserved unskippable，0xfe 已在上面按 skippable 处理，
-            // 所以这里覆盖了剩余全部取值 —— 不需要也不再允许 _ 分支。
-            0x80..=0xfd => {
-                tracing::warn!(ctype, "snappy 保留 chunk 类型，放弃解压");
-                c.inbuf.clear();
-                return out;
             }
         }
     }
@@ -442,7 +591,7 @@ fn decode_available(c: &mut CompState) -> Vec<u8> {
     if pos > 0 {
         c.inbuf.drain(..pos);
     }
-    out
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -629,5 +778,232 @@ mod tests {
             !b.windows(9).any(|w| w == b"PLAINTEXT"),
             "密文里不该出现明文"
         );
+    }
+
+    // ---- Snappy framing 上限 / CRC 校验（round 6） ----
+
+    fn stream_id() -> Vec<u8> {
+        let mut v = vec![0xff, 0x06, 0x00, 0x00];
+        v.extend_from_slice(SNAPPY_STREAM_ID);
+        v
+    }
+
+    /// 构造一个 data chunk；`crc_of` 是解压后的明文（CRC 覆盖它）。
+    fn data_chunk(ctype: u8, payload: &[u8], crc_of: &[u8]) -> Vec<u8> {
+        let clen = payload.len() + 4;
+        let mut v = vec![
+            ctype,
+            (clen & 0xff) as u8,
+            ((clen >> 8) & 0xff) as u8,
+            ((clen >> 16) & 0xff) as u8,
+        ];
+        v.extend_from_slice(&masked_crc32c(crc_of).to_le_bytes());
+        v.extend_from_slice(payload);
+        v
+    }
+
+    /// 直接驱动解压器（不经过 async 读写），把能解出的内容全部取出。
+    fn decode_framed(wire: &[u8]) -> io::Result<Vec<u8>> {
+        let mut ps = ProxyStream::new(tokio::io::empty(), None, true);
+        let c = ps.comp.as_mut().expect("应构造了压缩器");
+        c.inbuf.extend_from_slice(wire);
+        let mut out = Vec::new();
+        loop {
+            let v = decode_available(c)?;
+            if v.is_empty() {
+                break;
+            }
+            out.extend_from_slice(&v);
+        }
+        Ok(out)
+    }
+
+    fn varint(mut v: u64) -> Vec<u8> {
+        let mut out = Vec::new();
+        loop {
+            let mut b = (v & 0x7f) as u8;
+            v >>= 7;
+            if v != 0 {
+                b |= 0x80;
+            }
+            out.push(b);
+            if v == 0 {
+                break;
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn snappy_crc32c_测试向量() {
+        // 标准 CRC-32C 向量 + Snappy framing 对空数据的 masked 值。
+        assert_eq!(crc32c(b"123456789"), 0xE306_9283);
+        assert_eq!(masked_crc32c(b""), 0xa282_ead8);
+    }
+
+    /// 超过 64 KiB 的正常写入必须被拆成多个块并原样往返；顺带验证 CRC 实现
+    /// 与 snap 的 `FrameEncoder` 一致（否则每个块都会校验失败）。
+    #[tokio::test]
+    async fn 压缩大块往返一致() {
+        // 一半可压缩、一半近似随机：同时覆盖 0x00 与 0x01 两种 chunk。
+        let mut payload = vec![b'Z'; 100_000];
+        let mut x = 0x1234_5678_9abc_def0u64;
+        for i in 0..100_000u64 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            payload.push((x & 0xff) as u8 ^ i as u8);
+        }
+        assert_eq!(roundtrip("tok", true, &payload).await, payload);
+    }
+
+    #[test]
+    fn snappy_大块编码器输出可直接解码() {
+        let mut payload = vec![b'Z'; 100_000];
+        let mut x = 0x1234_5678_9abc_def0u64;
+        for i in 0..100_000u64 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            payload.push((x & 0xff) as u8 ^ i as u8);
+        }
+        let mut enc = snap::write::FrameEncoder::new(Cursor::new(Vec::new()));
+        enc.write_all(&payload).unwrap();
+        enc.flush().unwrap();
+        let wire = enc.into_inner().unwrap().into_inner();
+        let got = decode_framed(&wire).expect("解码不应出错");
+        assert_eq!(got.len(), payload.len(), "解码长度不符");
+        assert_eq!(got, payload);
+    }
+
+    #[test]
+    fn snappy_未压缩块超过64k必须报错() {
+        // 65_537 字节 > golang/snappy 的 maxBlockSize(65536)。
+        let payload = vec![7u8; SNAPPY_MAX_DECODED + 1];
+        let mut wire = stream_id();
+        wire.extend_from_slice(&data_chunk(0x01, &payload, &payload));
+        let e = decode_framed(&wire).expect_err("解码后超过 64 KiB 的未压缩块必须报错");
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+
+        // 边界：正好 65536 字节仍然放行。
+        let payload = vec![7u8; SNAPPY_MAX_DECODED];
+        let mut wire = stream_id();
+        wire.extend_from_slice(&data_chunk(0x01, &payload, &payload));
+        assert_eq!(decode_framed(&wire).expect("64 KiB 边界必须通过"), payload);
+    }
+
+    #[test]
+    fn snappy_压缩块解压后超过64k必须报错() {
+        // 100_000 个 'a'：压缩后 wire 很小，但解压长度超过 65536。
+        let payload = vec![b'a'; 100_000];
+        let block = snap::raw::Encoder::new()
+            .compress_vec(&payload)
+            .expect("snappy 原始编码");
+        let mut wire = stream_id();
+        wire.extend_from_slice(&data_chunk(0x00, &block, &payload));
+        let e = decode_framed(&wire).expect_err("解压后超过 64 KiB 的压缩块必须报错");
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+        assert!(e.to_string().contains("65536"), "错误里应写出上限：{e}");
+    }
+
+    #[test]
+    fn snappy_声明的解压长度离谱时按上限拒绝而不是先分配() {
+        // 一个字节的字面量却声称解压出 64 MiB：旧实现会先 vec![0; 64MiB]。
+        let mut claim = varint(64 * 1024 * 1024);
+        claim.push(0x00);
+        claim.push(b'A');
+        assert_eq!(
+            snap::raw::decompress_len(&claim).expect("block 头可解析"),
+            64 * 1024 * 1024
+        );
+        let mut wire = stream_id();
+        wire.extend_from_slice(&data_chunk(0x00, &claim, b"A"));
+        let e = decode_framed(&wire).expect_err("声明 64 MiB 的块必须被 64 KiB 上限拒绝");
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+        assert!(
+            e.to_string().contains("67108864") || e.to_string().contains("65536"),
+            "错误里应说明声明长度 / 上限：{e}"
+        );
+    }
+
+    #[test]
+    fn snappy_chunk长度超上限必须立即报错() {
+        // 旧的 16 MiB 上限：只有 4 字节头、声称 ~16 MiB（3 字节长度域上限），
+        // 也必须马上拒绝（不能等它慢慢收满）。
+        let mut wire = stream_id();
+        wire.extend_from_slice(&[0x00, 0xff, 0xff, 0xff]); // clen = 0xFFFFFF ≈ 16 MiB
+        let e = decode_framed(&wire).expect_err("16 MiB chunk 头必须被拒绝");
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+        assert!(e.to_string().contains("76494"), "{e}");
+
+        // 刚过 76494 的也拒绝。
+        let mut wire = stream_id();
+        let clen = SNAPPY_MAX_CHUNK + 1;
+        wire.extend_from_slice(&[
+            0x00,
+            (clen & 0xff) as u8,
+            ((clen >> 8) & 0xff) as u8,
+            ((clen >> 16) & 0xff) as u8,
+        ]);
+        let e = decode_framed(&wire).expect_err("76495 字节 chunk 必须被拒绝");
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn snappy_crc不符必须报错() {
+        // 未压缩块：内容与 CRC 对不上。
+        let payload = b"hello snappy crc";
+        let mut wire = stream_id();
+        let mut chunk = data_chunk(0x01, payload, payload);
+        // 篡改校验和字节（chunk 内偏移 4..8）。
+        chunk[4] ^= 0xff;
+        wire.extend_from_slice(&chunk);
+        let e = decode_framed(&wire).expect_err("CRC 不符必须报错");
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+        assert!(e.to_string().contains("CRC"), "{e}");
+
+        // 压缩块：CRC 校验的是解压后的明文，不是压缩字节。
+        let plain = b"compressed payload for crc".repeat(8);
+        let block = snap::raw::Encoder::new()
+            .compress_vec(&plain)
+            .expect("snappy 原始编码");
+        let mut wire = stream_id();
+        let mut chunk = data_chunk(0x00, &block, &plain);
+        chunk[5] ^= 0x01;
+        wire.extend_from_slice(&chunk);
+        let e = decode_framed(&wire).expect_err("压缩块 CRC 不符必须报错");
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn snappy_首个chunk不是流标识时报错() {
+        let payload = b"abc";
+        let mut wire = data_chunk(0x01, payload, payload);
+        wire.extend_from_slice(&data_chunk(0x01, payload, payload));
+        let e = decode_framed(&wire).expect_err("首个 chunk 不是 stream identifier 必须报错");
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+    }
+
+    /// 损坏帧必须通过 `poll_read` 传到调用方（不能只 log 后继续）。
+    #[tokio::test]
+    async fn snappy_损坏输入在_poll_read_上返回错误() {
+        let mut wire = stream_id();
+        let payload = b"bad crc";
+        let mut chunk = data_chunk(0x01, payload, payload);
+        chunk[4] ^= 0xff;
+        wire.extend_from_slice(&chunk);
+        let (a, mut b) = tokio::io::duplex(4096);
+        let mut r = ProxyStream::new(a, None, true);
+        let w = tokio::spawn(async move {
+            b.write_all(&wire).await.unwrap();
+            b.shutdown().await.unwrap();
+        });
+        let mut buf = [0u8; 64];
+        let res = tokio::time::timeout(std::time::Duration::from_secs(5), r.read(&mut buf))
+            .await
+            .expect("读取不应超时");
+        let e = res.expect_err("CRC 不符必须让 poll_read 返回 Err");
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+        w.await.unwrap();
     }
 }

@@ -6,7 +6,8 @@
 //! * `limiter`：按用户×代理的令牌桶（数据面桥接层扣费）；
 //! * `knock`：敲门放行表（数据面 accept 点查询）；
 //! * `resume`：断线续传状态（控制连接断开时写入，重连时取走）；
-//! * `identity`：零信任身份令牌的签名密钥（由 token 派生）。
+//! * `identity`：零信任身份令牌的签名密钥（由 `auth.token` 派生；没有
+//!   token 的纯 OIDC 部署用每进程随机密钥，见 [`random_identity_secret`]）。
 
 use std::net::IpAddr;
 use std::time::Duration;
@@ -16,8 +17,19 @@ use nfrp_common::nlink::knock::{KnockAuthorizer, KnockRule};
 use nfrp_common::nlink::ratelimit::RateLimiter;
 use nfrp_common::nlink::session::{IdentityKey, ResumeRegistry};
 use nfrp_common::nlink::{Caps, FeatureSet, ServerNLinkConfig};
+use rand::RngCore;
 use tokio::io::AsyncReadExt;
 use tokio::net::TcpStream;
+
+/// 没有 `auth.token`（例如纯 OIDC 部署）时使用的一次性随机密钥材料。
+///
+/// 直接 `IdentityKey::derive("")` 会得到公开常量 `sha256("nlink-identity|")`，
+/// 任何人都能伪造身份令牌；这里用 32 字节 OS 随机数并以十六进制传入派生。
+pub fn random_identity_secret() -> String {
+    let mut buf = [0u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut buf);
+    buf.iter().map(|b| format!("{b:02x}")).collect()
+}
 
 /// 服务端 NLink 的只读运行期状态（热重载时整体替换）。
 pub struct NLinkRuntime {
@@ -54,16 +66,8 @@ impl NLinkRuntime {
 
     /// 全部关闭的默认实例（未配置 / 热重载失败时兜底）。
     pub fn disabled() -> Self {
-        Self {
-            cfg: ServerNLinkConfig::default(),
-            features: FeatureSet::default(),
-            limiter: RateLimiter::new(vec![]),
-            knock: KnockAuthorizer::new(),
-            resume: ResumeRegistry::new(),
-            identity: IdentityKey::derive(""),
-            resume_key: nfrp_common::nlink::session::ResumeKey::derive(""),
-            resume_tokens: nfrp_common::nlink::session::PendingTokens::new(),
-        }
+        // 即使还没被启动流程替换，也不要拿空串当密钥（随机密钥让伪造不可能）。
+        Self::from_config(&ServerConfig::default(), &random_identity_secret())
     }
 
     pub fn enabled(&self) -> bool {

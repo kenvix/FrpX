@@ -9,14 +9,15 @@
 //! registry → client state → pool 锁序。本模块不嵌套获取后两者。
 //!
 //! 不变量：`WS_PREFIX` / `YAMUX_VERSION_BYTE` / `PROBE_TIMEOUT` /
-//! `HANDSHAKE_TIMEOUT` 只读；`session_authed` 只由本模块在工作 / 控制握手成功后
-//! 置位（`Store`），yamux accept 循环只读（`Load`）。
+//! `HANDSHAKE_TIMEOUT` 只读；[`SessionLoginGate`] 只在控制会话真正被
+//! `Registry` 接纳（或工作连接握手成功）后置位；被 `max_clients` 拒绝的
+//! 会话保持登录前闸门约束（yamux / QUIC 共用同一状态机）。
 
 use std::{
     net::SocketAddr,
     sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc, Mutex,
     },
     time::Duration,
 };
@@ -61,6 +62,94 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 const PRE_LOGIN_MAX_STREAMS: usize = 2;
 /// 官方 `prelogin_gate.go`：多路复用会话从建立到登录成功最多 30 秒。
 const PRE_LOGIN_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// 一条多路复用会话（yamux / QUIC / NLink QUIC）的登录前闸门。
+///
+/// 官方 `prelogin_gate.go`：会话在登录成功前最多接受 2 条流、30 秒内必须完成
+/// 登录；登录成功后不再限制。这里的关键是"登录成功"的判定时点：控制流握手
+/// 返回（`LoginResp` 已发出）并不等于服务端已经接纳 —— `handle_control` 还可能
+/// 在 `registry.insert` 之前因 `max_clients` 满员、NLink 帧写失败等原因返回错误。
+/// 所以：
+///
+/// * 控制流握手通过后只登记 `run_id`（[`Self::begin_control`]）；
+/// * 接纳循环用 [`Self::is_logged_in`] 检查 `registry.get(run_id).is_some()`，
+///   只有真正登记进在线表（或 `handle_control` 正常走完）才算登录成功；
+/// * 被拒绝的会话从未置位，继续受 2 流 / 30 秒 / `PREAUTH_MAX` 约束。
+pub(super) struct SessionLoginGate {
+    authed: AtomicBool,
+    /// 控制流握手已通过、但 `handle_control` 尚未结束的会话 `run_id`。
+    /// 登录前最多允许 2 条流，所以这里最多也是 2 个元素。
+    pending_run_ids: Mutex<Vec<String>>,
+    /// 登录前已接纳的流数（只统计未登录时接的那 2 条）。
+    prelogin_accepted: AtomicUsize,
+}
+
+impl SessionLoginGate {
+    pub(super) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            authed: AtomicBool::new(false),
+            pending_run_ids: Mutex::new(Vec::new()),
+            prelogin_accepted: AtomicUsize::new(0),
+        })
+    }
+
+    fn lock_pending(&self) -> std::sync::MutexGuard<'_, Vec<String>> {
+        self.pending_run_ids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// 控制流握手通过（`LoginResp` 已回），记下 `run_id` 等待真正登记确认。
+    pub(super) fn begin_control(&self, run_id: &str) {
+        let mut g = self.lock_pending();
+        if !g.iter().any(|r| r == run_id) {
+            g.push(run_id.to_string());
+        }
+    }
+
+    /// `handle_control` 结束：`Ok` 说明会话已经登记 / 接管过；`Err` 若尚未
+    /// 确认登记，就把这个 `run_id` 从待定表移除，继续受登录前闸门约束。
+    pub(super) fn finish_control(&self, run_id: &str, ok: bool) {
+        if ok {
+            self.authed.store(true, Ordering::Relaxed);
+            return;
+        }
+        if self.authed.load(Ordering::Relaxed) {
+            return;
+        }
+        self.lock_pending().retain(|r| r != run_id);
+    }
+
+    /// 工作连接握手成功：与旧行为一致，视为会话已认证（后续流免闸）。
+    pub(super) fn mark_authed(&self) {
+        self.authed.store(true, Ordering::Relaxed);
+    }
+
+    /// 当前是否已经真正登录成功。控制流在途时以注册表里有没有对应的
+    /// `ClientState` 为准 —— `max_clients` 拒绝不会登记，于是这里保持 false。
+    pub(super) fn is_logged_in(&self, registry: &Registry) -> bool {
+        if self.authed.load(Ordering::Relaxed) {
+            return true;
+        }
+        let confirmed = {
+            let g = self.lock_pending();
+            g.iter().any(|run_id| registry.get(run_id).is_some())
+        };
+        if confirmed {
+            self.authed.store(true, Ordering::Relaxed);
+        }
+        confirmed
+    }
+
+    /// 接纳一条新流：已登录则不计数；登录前则累计，超过 2 条返回 false
+    /// （调用方应关闭整条会话，与官方 `preLoginGate.allowStream` 一致）。
+    pub(super) fn allow_stream(&self, registry: &Registry) -> bool {
+        if self.is_logged_in(registry) {
+            return true;
+        }
+        self.prelogin_accepted.fetch_add(1, Ordering::Relaxed) < PRE_LOGIN_MAX_STREAMS
+    }
+}
 
 /// WebSocket 升级请求的前缀：`"GET " + FrpWebsocketPath`。///
 /// **与官方 frps 的判定完全一致**（`server/service.go`）：
@@ -137,13 +226,13 @@ pub(super) async fn handle_conn(
                 .context("WebSocket 升级失败（关闭连接）")?;
             info!(%peer, "WebSocket 控制连接已建立");
             // 升级之后就是一条普通流：yamux（若开启）与 frp 握手照旧。
-            return handle_stream(Box::pin(ws), peer, cfg, registry, false).await;
+            return handle_stream(Box::pin(ws), peer, cfg, registry).await;
         }
         let stream: BoxStream = Box::pin(PrefixedStream::new(head, stream));
         let stream = frp::tls::accept_server(stream, true, cfg.effective_tls_force())
             .await
             .context("TLS 协商失败")?;
-        return handle_stream(stream, peer, cfg, registry, false).await;
+        return handle_stream(stream, peer, cfg, registry).await;
     }
 
     let stream: BoxStream = Box::pin(PrefixedStream::new(vec![first[0]], stream));
@@ -151,25 +240,20 @@ pub(super) async fn handle_conn(
     let stream = frp::tls::accept_server(stream, true, cfg.effective_tls_force())
         .await
         .context("TLS 协商失败")?;
-    handle_stream(stream, peer, cfg, registry, false).await
+    handle_stream(stream, peer, cfg, registry).await
 }
 
-/// 在一条已就绪的流上继续分层。
+/// 在一条已就绪的流上继续分层（yamux / frp 握手）。
 ///
-/// `secure` 表示这条流**本身已经加密且多路复用好了**（也就是 QUIC）——
-/// QUIC 的每一条双向流都是独立的 frp 连接，所以既不用再套 TLS，也不需要用
-/// yamux 去多路复用。少了这两层，QUIC 才省得下那一个 RTT。
+/// QUIC 的每条双向流本身就是独立的 frp 连接、自带加密与多路复用，不走
+/// 这里，而是由 [`serve_quic_connection`] 在整条 QUIC 连接上套登录前闸门后
+/// 逐流调用 [`handle_frp_stream`]（与 yamux 同一套闸门状态机）。
 pub(super) async fn handle_stream(
     stream: BoxStream,
     peer: SocketAddr,
     cfg: Arc<ServerConfig>,
     registry: Arc<Registry>,
-    secure: bool,
 ) -> Result<()> {
-    if secure {
-        return handle_frp_stream(stream, peer, cfg, registry, PreauthSlot::Deferred, None).await;
-    }
-
     // 第二层：yamux（可选）。自动探测，兼容 tcpMux=true / false 的客户端。
     if cfg.tcp_mux {
         let mut stream = stream;
@@ -191,22 +275,21 @@ pub(super) async fn handle_stream(
         }
         if first[0] == YAMUX_VERSION_BYTE {
             // yamux 会话：每个 stream 都是一条独立的 frp 连接
-            let session_authed: Arc<AtomicBool> = Arc::new(AtomicBool::new(false));
+            let session_gate = SessionLoginGate::new();
             // yamux 保活：0 = 关闭。
             let mut acceptor = frp::mux::serve(
                 Box::pin(PrefixedStream::new(vec![first[0]], stream)),
                 frp::mux::MuxKeepalive::from_secs(cfg.tcp_mux_keepalive_interval),
             );
             let prelogin_deadline = tokio::time::Instant::now() + PRE_LOGIN_TIMEOUT;
-            let mut prelogin_accepted = 0usize;
             loop {
-                let s = if session_authed.load(Ordering::Relaxed) {
+                let s = if session_gate.is_logged_in(&registry) {
                     acceptor.accept().await
                 } else {
                     match tokio::time::timeout_at(prelogin_deadline, acceptor.accept()).await {
                         Ok(s) => s,
                         Err(_) => {
-                            if session_authed.load(Ordering::Relaxed) {
+                            if session_gate.is_logged_in(&registry) {
                                 // 截止瞬间恰好登录成功：官方在 markLoggedIn 时停表。
                                 continue;
                             }
@@ -218,25 +301,21 @@ pub(super) async fn handle_stream(
                 let Some(s) = s else {
                     break;
                 };
-                if !session_authed.load(Ordering::Relaxed) {
-                    prelogin_accepted += 1;
-                    if prelogin_accepted > PRE_LOGIN_MAX_STREAMS {
-                        warn!(
-                            %peer,
-                            accepted = prelogin_accepted,
-                            limit = PRE_LOGIN_MAX_STREAMS,
-                            "登录前接受的流超过上限，关闭多路复用会话"
-                        );
-                        break;
-                    }
+                if !session_gate.allow_stream(&registry) {
+                    warn!(
+                        %peer,
+                        limit = PRE_LOGIN_MAX_STREAMS,
+                        "登录前接受的流超过上限，关闭多路复用会话"
+                    );
+                    break;
                 }
                 let cfg = cfg.clone();
                 let registry = registry.clone();
-                if session_authed.load(Ordering::Relaxed) {
+                if session_gate.is_logged_in(&registry) {
                     // 已认证会话（控制流登录 / 工作流验过 run_id+token 后置位）：
                     // 后续流**免闸门**直接放行 —— 它们每条仍要各自通过握手认证，
                     // 不占"未认证并发"的名额（攻击者拿不到 token，置不了位）。
-                    let authed = session_authed.clone();
+                    let gate = session_gate.clone();
                     tokio::spawn(async move {
                         if let Err(e) = handle_frp_stream(
                             s,
@@ -244,7 +323,7 @@ pub(super) async fn handle_stream(
                             cfg,
                             registry,
                             PreauthSlot::Bypassed,
-                            Some(authed),
+                            Some(gate),
                         )
                         .await
                         {
@@ -264,7 +343,7 @@ pub(super) async fn handle_stream(
                     debug!(%peer, "未认证握手并发已达上限（{PREAUTH_MAX}），丢弃该流");
                     continue; // 丢的是这条流（会话保留，合法客户端会重试开流）
                 };
-                let authed = session_authed.clone();
+                let gate = session_gate.clone();
                 tokio::spawn(async move {
                     if let Err(e) = handle_frp_stream(
                         s,
@@ -272,7 +351,7 @@ pub(super) async fn handle_stream(
                         cfg,
                         registry,
                         PreauthSlot::Preacquired(permit),
-                        Some(authed),
+                        Some(gate),
                     )
                     .await
                     {
@@ -289,19 +368,116 @@ pub(super) async fn handle_stream(
     handle_frp_stream(stream, peer, cfg, registry, PreauthSlot::Deferred, None).await
 }
 
+/// 接管一条已建立的 QUIC 连接：每条双向流是一条独立的 frp 连接。
+///
+/// QUIC 自带加密与多路复用（`secure`），但同样需要官方 `prelogin_gate.go`
+/// 的登录前闸门：**未登录前最多接受 2 条流、30 秒内必须登录成功**，越过任一
+/// 限制就关闭整条 QUIC 连接。否则未认证对端可以无限开流（每条流一个任务 +
+/// 握手缓冲），绕过 yamux 分支里已有的 2 流预算，PREAUTH_MAX 也被拖到全部
+/// 流都 spawn 之后才生效。
+///
+/// 标准 QUIC 与 NLink QUIC 都走这里（区别只在监听 ALPN）。认证状态与
+/// yamux 共用 [`SessionLoginGate`]：控制流要被 `Registry` 真正接纳后，后续
+/// 流才免闸；登录前每条流在 spawn 前先占一个 `PREAUTH_MAX` 名额。
+pub(super) async fn serve_quic_connection(
+    conn: quinn::Connection,
+    peer: SocketAddr,
+    cfg: Arc<ServerConfig>,
+    registry: Arc<Registry>,
+) {
+    serve_quic_connection_with(conn, peer, cfg, registry, PRE_LOGIN_TIMEOUT).await;
+}
+
+/// [`serve_quic_connection`] 的可参数化本体（测试用短超时）。
+pub(super) async fn serve_quic_connection_with(
+    conn: quinn::Connection,
+    peer: SocketAddr,
+    cfg: Arc<ServerConfig>,
+    registry: Arc<Registry>,
+    prelogin_timeout: Duration,
+) {
+    let gate = SessionLoginGate::new();
+    let prelogin_deadline = tokio::time::Instant::now() + prelogin_timeout;
+    let mut close_reason: Option<&'static str> = None;
+    loop {
+        let accepted = if gate.is_logged_in(&registry) {
+            conn.accept_bi().await
+        } else {
+            match tokio::time::timeout_at(prelogin_deadline, conn.accept_bi()).await {
+                Ok(r) => r,
+                Err(_) => {
+                    if gate.is_logged_in(&registry) {
+                        // 截止瞬间恰好登录成功：官方在 markLoggedIn 时停表。
+                        continue;
+                    }
+                    debug!(%peer, "QUIC 会话在登录截止时间内未完成登录，关闭连接");
+                    close_reason = Some("no successful login before deadline");
+                    break;
+                }
+            }
+        };
+        let (send, recv) = match accepted {
+            Ok(s) => s,
+            Err(e) => {
+                debug!(%peer, "QUIC 连接结束：{e}");
+                break;
+            }
+        };
+        if !gate.allow_stream(&registry) {
+            warn!(
+                %peer,
+                limit = PRE_LOGIN_MAX_STREAMS,
+                "登录前接受的流超过上限，关闭 QUIC 会话"
+            );
+            close_reason = Some("too many pre-login streams");
+            break;
+        }
+        // 与 yamux 同口径：登录前先取 PREAUTH_MAX 名额、再 spawn；已登录
+        // 会话的后续流免闸（每条仍各自握手认证）。
+        let admission = if gate.is_logged_in(&registry) {
+            PreauthSlot::Bypassed
+        } else {
+            match acquire_preauth_slot(preauth_gate()).await {
+                Some(p) => PreauthSlot::Preacquired(p),
+                None => {
+                    debug!(%peer, "未认证握手并发已达上限（{PREAUTH_MAX}），丢弃该 QUIC 流");
+                    continue;
+                }
+            }
+        };
+        let cfg = cfg.clone();
+        let registry = registry.clone();
+        let gate = gate.clone();
+        let stream: BoxStream = Box::pin(frp::quic::QuicStream::new(send, recv));
+        tokio::spawn(async move {
+            if let Err(e) =
+                handle_frp_stream(stream, peer, cfg, registry, admission, Some(gate)).await
+            {
+                debug!(%peer, "QUIC 流结束：{e:#}");
+            }
+        });
+    }
+    if let Some(reason) = close_reason {
+        // 官方 preLoginGate 的 closeConn：显式关整条 QUIC 连接，让已开的
+        // 未登录流一起结束（只 drop 单个 stream 不会唤醒 accept 循环）。
+        warn!(%peer, reason, prelogin_timeout = ?prelogin_timeout, "QUIC 会话未通过登录前闸门，关闭连接");
+        conn.close(0u32.into(), reason.as_bytes());
+    }
+}
+
 /// 在一条流上完成 frp v2 握手并分发到控制连接 / 工作连接。
 ///
 /// `admission`：未认证闸门的入场方式（直连自取 / mux 循环预取 / 已认证免闸，
-/// 见 [`PreauthSlot`]）。`session_authed`：mux 会话的"已认证"标志 ——
-/// 首次握手成功即置位，之后同一会话上的后续流走 `Bypassed`
-/// （每条仍要各自握手认证）。
+/// 见 [`PreauthSlot`]）。`session_gate`：多路复用会话（yamux / QUIC）的登录前
+/// 闸门 —— 控制流要被 `Registry` 真正接纳后才算登录成功；之后同一会话上的
+/// 后续流走 `Bypassed`（每条仍要各自握手认证）。
 pub(super) async fn handle_frp_stream(
     stream: BoxStream,
     peer: SocketAddr,
     cfg: Arc<ServerConfig>,
     registry: Arc<Registry>,
     admission: PreauthSlot,
-    session_authed: Option<Arc<AtomicBool>>,
+    session_gate: Option<Arc<SessionLoginGate>>,
 ) -> Result<()> {
     let run_id = util::new_run_id();
     let sec = registry.security();
@@ -412,11 +588,6 @@ pub(super) async fn handle_frp_stream(
                 // 客户端带回的 run_id 是本次会话的实际标识（官方 frps 同样
                 // 优先使用 Login.run_id，而不是无条件新生成）。
                 let run_id = effective_run_id;
-                // C9-3 复验补强：认证通过 ⇒ 本 mux 会话标记"已认证"，
-                //   其后续工作流不再占用未认证并发名额（每条仍各自握手）。
-                if let Some(f) = &session_authed {
-                    f.store(true, Ordering::Relaxed);
-                }
                 let wire_version = conn.version();
                 // (4) 审计：登录成功也要记 —— 只记失败的话，
                 //     "这个 IP 到底有没有进来过"就永远查不出来。
@@ -427,7 +598,17 @@ pub(super) async fn handle_frp_stream(
                         .ip(peer.ip().to_string())
                         .detail(format!("role={} wire={wire_version}", role.name)),
                 );
-                handle_control(
+                // **登录成功不等于握手返回**：`handle_control` 还可能因
+                // `max_clients` 满员等原因在 `registry.insert` 之前返回
+                // 错误（不登记任何 ClientState）。因此这里只登记待确认的
+                // run_id，等接纳循环看到它进了在线表（或 handle_control
+                // 正常返回）才把会话标记为已认证；被拒会话继续受 2 流 /
+                // 30 秒 / PREAUTH_MAX 的登录前闸门约束。
+                if let Some(g) = &session_gate {
+                    g.begin_control(&run_id);
+                }
+                let gate_run_id = run_id.clone();
+                let result = handle_control(
                     conn,
                     *login,
                     run_id,
@@ -440,21 +621,27 @@ pub(super) async fn handle_frp_stream(
                     registry,
                     oidc_binding,
                 )
-                .await
+                .await;
+                if let Some(g) = &session_gate {
+                    g.finish_control(&gate_run_id, result.is_ok());
+                }
+                result
             }
             Ok(ServerAccept::Work { conn, msg }) => {
                 // 工作流握手带 run_id + token，验过同样说明客户端是熟客 ⇒
                 // 会话也标已认证（同 Control 臂）。
                 let result = handle_work(conn, msg, &sec, registry, peer).await;
                 if result.is_ok() {
-                    if let Some(f) = &session_authed {
-                        f.store(true, Ordering::Relaxed);
+                    if let Some(g) = &session_gate {
+                        g.mark_authed();
                     }
                 }
                 result
             }
             Ok(ServerAccept::Visitor { conn, msg }) => {
-                handle_visitor(conn, msg, registry, cfg.clone()).await
+                // 来源地址必须一路带到 `PendingUser.peer` / SUDP 上下文：
+                // provider 侧的 PROXY 头与插件 `NewUserConn.remote_addr` 都靠它。
+                handle_visitor(conn, msg, registry, cfg.clone(), peer).await
             }
             Err(e) => {
                 // 握手失败（含认证失败）也要留痕：这是最需要被看见的一类事件。
