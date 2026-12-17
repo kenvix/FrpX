@@ -115,6 +115,7 @@ pub(super) async fn handle_work(
         let user = nfrp_common::plugin::user_info(
             &Login {
                 user: client.user.clone(),
+                metas: client.login_metas(),
                 ..Default::default()
             },
             &client.run_id(),
@@ -632,6 +633,7 @@ pub(super) async fn handle_visitor(
             proxy_type: entry.proxy_type.clone(),
             client_user: entry.client.user.clone(),
             client_run_id: entry.client.run_id(),
+            client_metas: entry.client.login_metas(),
             peer,
         };
         let bandwidth_limiter = entry.client.proxy_bandwidth_limiter(&proxy_name);
@@ -657,6 +659,7 @@ pub(super) async fn handle_visitor(
         proxy_type: entry.proxy_type.clone(),
         client_user: entry.client.user.clone(),
         client_run_id: entry.client.run_id(),
+        client_metas: entry.client.login_metas(),
         use_encryption,
         use_compression,
         data_key,
@@ -696,7 +699,7 @@ mod tests {
         },
         plugin::{PluginManager, OP_NEW_USER_CONN},
     };
-    use std::time::Duration;
+    use std::{collections::HashMap, time::Duration};
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::TcpListener,
@@ -951,6 +954,113 @@ mod tests {
         drop(run.visitor_conn);
         drop(run.provider_conn);
 
+        run.task.await.unwrap().expect("handle_visitor 应成功返回");
+    }
+
+    /// Round 7：`NewWorkConn` 的 `user_info` 必须带上登录时的 `metas`。
+    ///
+    /// 修前 `handle_work` 手工构造 `Login { user, ..Default::default() }`，
+    /// 插件看到的 `user.metas` 永远是空对象。
+    #[tokio::test]
+    async fn new_work_conn_plugin_receives_login_metas() {
+        let registry = Arc::new(Registry::unlimited());
+        let provider = test_client("work-meta-run", "bob", &registry);
+        provider.set_login_metas(HashMap::from([
+            ("region".to_string(), "eu-west".to_string()),
+            ("tier".to_string(), "gold".to_string()),
+        ]));
+        assert!(registry.insert(provider).is_some(), "登记客户端");
+
+        let (plugin_url, plugin_handle) = plugin_stub().await;
+        let plugins = PluginManager::from_config(&[HttpPluginConfig {
+            name: "capture".into(),
+            addr: plugin_url,
+            path: String::new(),
+            ops: vec![nfrp_common::plugin::OP_NEW_WORK_CONN.into()],
+            tls_verify: false,
+        }])
+        .expect("构造插件管理器");
+        registry.set_plugins(Arc::new(plugins));
+
+        let (server_io, _client_io) = tokio::io::duplex(64 * 1024);
+        let conn = FrpConn::new(Box::pin(server_io), WireVersion::V1);
+        let msg = nfrp_common::frp::msg::NewWorkConn {
+            run_id: "work-meta-run".into(),
+            ..Default::default()
+        };
+        handle_work(
+            conn,
+            msg,
+            &registry.security(),
+            registry.clone(),
+            "127.0.0.1:40000".parse().unwrap(),
+        )
+        .await
+        .expect("工作连接应被接受");
+
+        let raw = tokio::time::timeout(Duration::from_secs(5), plugin_handle)
+            .await
+            .expect("HTTP 插件未被调用（NewWorkConn 闸门没生效？）")
+            .expect("插件桩任务失败");
+        let (_, body) = raw
+            .split_once("\r\n\r\n")
+            .expect("插件请求应含 HTTP 头与 JSON 体");
+        let json: serde_json::Value = serde_json::from_str(body).expect("插件请求体不是 JSON");
+        assert_eq!(json["op"], nfrp_common::plugin::OP_NEW_WORK_CONN);
+        assert_eq!(json["content"]["user"]["user"], "bob");
+        assert_eq!(json["content"]["user"]["run_id"], "work-meta-run");
+        assert_eq!(
+            json["content"]["user"]["metas"]["region"], "eu-west",
+            "NewWorkConn 的 user.metas 不能丢：{:?}",
+            json["content"]["user"]["metas"]
+        );
+        assert_eq!(json["content"]["user"]["metas"]["tier"], "gold");
+    }
+
+    /// Round 7：`NewUserConn`（普通用户连接 / visitor）的 `user_info` 同样
+    /// 必须带上登录时的 `metas`。`gate_new_user_conn` 之前只塞了 user / run_id。
+    #[tokio::test]
+    async fn new_user_conn_plugin_receives_login_metas() {
+        let registry = Arc::new(Registry::unlimited());
+        let provider = test_client("provider-meta-run", "bob", &registry);
+        provider.set_login_metas(HashMap::from([
+            ("region".to_string(), "eu-west".to_string()),
+            ("tier".to_string(), "gold".to_string()),
+        ]));
+        let peer: SocketAddr = "198.51.100.8:45679".parse().unwrap();
+
+        let (plugin_url, plugin_handle) = plugin_stub().await;
+        let plugins = PluginManager::from_config(&[HttpPluginConfig {
+            name: "capture".into(),
+            addr: plugin_url,
+            path: String::new(),
+            ops: vec![OP_NEW_USER_CONN.into()],
+            tls_verify: false,
+        }])
+        .expect("构造插件管理器");
+        registry.set_plugins(Arc::new(plugins));
+
+        let run = drive_visitor("stcp", peer, registry, provider).await;
+        let raw = tokio::time::timeout(Duration::from_secs(5), plugin_handle)
+            .await
+            .expect("HTTP 插件未被调用（NewUserConn 闸门没生效？）")
+            .expect("插件桩任务失败");
+        let (_, body) = raw
+            .split_once("\r\n\r\n")
+            .expect("插件请求应含 HTTP 头与 JSON 体");
+        let json: serde_json::Value = serde_json::from_str(body).expect("插件请求体不是 JSON");
+        assert_eq!(json["op"], OP_NEW_USER_CONN);
+        assert_eq!(json["content"]["user"]["user"], "bob");
+        assert_eq!(
+            json["content"]["user"]["metas"]["region"], "eu-west",
+            "NewUserConn 的 user.metas 不能丢：{:?}",
+            json["content"]["user"]["metas"]
+        );
+        assert_eq!(json["content"]["user"]["metas"]["tier"], "gold");
+
+        // 结束转发任务，避免测试结束时仍有后台任务引用连接。
+        drop(run.visitor_conn);
+        drop(run.provider_conn);
         run.task.await.unwrap().expect("handle_visitor 应成功返回");
     }
 }

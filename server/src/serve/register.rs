@@ -41,7 +41,7 @@ use super::work::admit_user;
 /// 不能直接返回 `Vec` 并把空当成"不限"：`allowPorts` 与角色 `portRange`
 /// 不相交时交集为空，旧实现会把它理解为不限，于是 auto 端口绕过了
 /// `allowPorts` / RBAC。`None` 与 `Some(vec![])` 必须在这里就分开。
-fn effective_auto_ports(
+pub(super) fn effective_auto_ports(
     cfg: &ServerConfig,
     role: &nfrp_common::security::Role,
 ) -> Option<Vec<nfrp_common::config::PortRange>> {
@@ -102,6 +102,40 @@ pub(crate) struct RegisterOutcome {
     /// 调用方据此决定要不要 `proxies_total/active.inc()`：复用的条目在
     /// 暂停期间从未减过，再 inc 一次会让面板统计永久偏高。
     pub adopted: bool,
+}
+
+/// 标记「这次注册失败是资源冲突（端口 / 域名 / visitor 名被占）」的包装错误。
+///
+/// `handle_new_proxy` 只有在**真实资源冲突**之后才尝试回收暂停会话并重试。
+/// 早先它只看 `register_proxy` 是否返回 `Err`：像 tcpmux `multiplexer` 非法
+/// 这种根本还没走到资源申请的失败，也会顺手把占着同域名的暂停会话清掉。
+///
+/// 包装后的 `Display` / cause 链与内层一致，因此既有错误文案不变。
+#[derive(Debug)]
+struct ResourceConflictError(anyhow::Error);
+
+impl std::fmt::Display for ResourceConflictError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.0, f)
+    }
+}
+
+impl std::error::Error for ResourceConflictError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        std::error::Error::source(&*self.0)
+    }
+}
+
+/// 给真实的资源冲突错误打标；非冲突错误不要经过这里。
+fn resource_conflict(err: anyhow::Error) -> anyhow::Error {
+    anyhow::Error::new(ResourceConflictError(err))
+}
+
+/// 这次 `register_proxy` 失败是否由资源冲突引起。
+///
+/// 调用方据此决定要不要回收「占着冲突资源的暂停会话」后重试。
+pub(crate) fn is_resource_conflict(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<ResourceConflictError>().is_some()
 }
 
 /// 按代理类型注册：tcp / udp 绑端口，http / https 注册虚拟主机域名。
@@ -280,7 +314,7 @@ async fn register_visitor_proxy(
             client: client.clone(),
             proxy_type: kind.to_string(),
         })
-        .map_err(|e| anyhow!(e))?;
+        .map_err(|e| resource_conflict(anyhow!(e)))?;
     client.add_proxy(m.proxy_name.clone(), None, slot);
     // 把数据面标志记下来，工作连接那一侧要用它决定是否解密/解压
     client.set_proxy_flags(&m.proxy_name, m.use_encryption, m.use_compression);
@@ -310,7 +344,7 @@ async fn register_tcp(
         let remote_port = if requested_port == 0 {
             let candidate = registry
                 .pick_free_allowed_port(auto_ports.as_deref(), &tried)
-                .ok_or_else(|| no_auto_port_error(&auto_ports))?;
+                .ok_or_else(|| resource_conflict(no_auto_port_error(&auto_ports)))?;
             candidate
         } else {
             requested_port
@@ -330,7 +364,7 @@ async fn register_tcp(
                     tried.push(remote_port);
                     continue;
                 }
-                return Err(anyhow!("{e}"));
+                return Err(resource_conflict(anyhow!("{e}")));
             }
         };
 
@@ -361,7 +395,9 @@ async fn register_tcp(
                         tried.push(remote_port);
                         continue;
                     }
-                    return Err(e).with_context(|| format!("监听 {addr} 失败"));
+                    return Err(resource_conflict(
+                        anyhow::Error::new(e).context(format!("监听 {addr} 失败")),
+                    ));
                 }
             };
             // bind 也是 await，再查一次；此时监听器已在本地绑定，回滚直接
@@ -431,7 +467,7 @@ async fn register_udp(
         let remote_port = if requested_port == 0 {
             let candidate = registry
                 .pick_free_allowed_port(auto_ports.as_deref(), &tried)
-                .ok_or_else(|| no_auto_port_error(&auto_ports))?;
+                .ok_or_else(|| resource_conflict(no_auto_port_error(&auto_ports)))?;
             candidate
         } else {
             requested_port
@@ -451,16 +487,16 @@ async fn register_udp(
                     tried.push(remote_port);
                     continue;
                 }
-                return Err(anyhow!("{e}"));
+                return Err(resource_conflict(anyhow!("{e}")));
             }
         };
         if claim == PortClaim::Joined {
             registry.release_port(remote_port, client, &m.proxy_name);
-            anyhow::bail!(
+            return Err(resource_conflict(anyhow!(
                 "端口 {} 已被同组 [{}] 的其他代理占用；UDP 暂不支持 group 负载均衡，请改用 tcp",
                 remote_port,
                 m.group
-            );
+            )));
         }
 
         let udp = match udp_proxy::bind_udp(proxy_host, remote_port).await {
@@ -471,7 +507,7 @@ async fn register_udp(
                     tried.push(remote_port);
                     continue;
                 }
-                return Err(e);
+                return Err(resource_conflict(e));
             }
         };
         // bind_udp 也是 await：期间可能被踢 / 被替换（端口组被 cleanup 收走）。
@@ -591,19 +627,21 @@ async fn register_vhost(
     // 长前缀优先匹配（frp 的路由优先级规则）
     locations.sort_by_key(|a| std::cmp::Reverse(a.len()));
     for domain in &domains {
-        table.register(Arc::new(VhostRoute {
-            proxy_name: m.proxy_name.clone(),
-            client: client.clone(),
-            domain: domain.clone(),
-            locations: locations.clone(),
-            http_user: m.http_user.clone(),
-            http_pwd: m.http_pwd.clone(),
-            route_by_http_user: m.route_by_http_user.clone(),
-            rewrite_host: m.host_header_rewrite.clone(),
-            req_headers: m.headers.clone(),
-            resp_headers: m.response_headers.clone(),
-            kind,
-        }))?;
+        table
+            .register(Arc::new(VhostRoute {
+                proxy_name: m.proxy_name.clone(),
+                client: client.clone(),
+                domain: domain.clone(),
+                locations: locations.clone(),
+                http_user: m.http_user.clone(),
+                http_pwd: m.http_pwd.clone(),
+                route_by_http_user: m.route_by_http_user.clone(),
+                rewrite_host: m.host_header_rewrite.clone(),
+                req_headers: m.headers.clone(),
+                resp_headers: m.response_headers.clone(),
+                kind,
+            }))
+            .map_err(resource_conflict)?;
     }
     client.add_proxy(m.proxy_name.clone(), None, slot);
     // vhost（http / https / tcpmux）此前**既没记类型，也没记
@@ -721,6 +759,7 @@ async fn proxy_accept_loop(listener: TcpListener, remote_port: u16, registry: Ar
                     proxy_type: client.proxy_type(&backend.proxy_name),
                     client_user: client.user.clone(),
                     client_run_id: client.run_id(),
+                    client_metas: client.login_metas(),
                     // 数据面标志随用户连接带下去
                     use_encryption: {
                         let (e, _) = client.proxy_flags(&backend.proxy_name);

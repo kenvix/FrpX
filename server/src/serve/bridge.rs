@@ -97,6 +97,8 @@ pub(super) struct NewUserConnCtx {
     pub proxy_type: String,
     pub client_user: String,
     pub client_run_id: String,
+    /// 登录上报的 `Login.metas` 快照，`user_info` 要原样带给插件。
+    pub client_metas: std::collections::HashMap<String, String>,
     /// 真实用户连接的来源地址（普通用户连接是 accept 到的对端；visitor 则是
     /// visitor 连接的对端）。`NewUserConn` 的 `remote_addr` 与 `StartWorkConn`
     /// 的 `src_addr/src_port` 都从这里取，不能再写死 `0.0.0.0:0`。
@@ -117,6 +119,7 @@ pub(super) async fn gate_new_user_conn(registry: &Registry, ctx: &NewUserConnCtx
     let info = nfrp_common::plugin::user_info(
         &Login {
             user: ctx.client_user.clone(),
+            metas: ctx.client_metas.clone(),
             ..Default::default()
         },
         &ctx.client_run_id,
@@ -157,6 +160,7 @@ pub fn spawn_bridge(user: PendingUser, work: WorkItem, registry: Arc<Registry>) 
             proxy_type: user.proxy_type.clone(),
             client_user: user.client_user.clone(),
             client_run_id: user.client_run_id.clone(),
+            client_metas: user.client_metas.clone(),
             peer: user.peer,
         };
         if gate_new_user_conn(&registry, &ctx).await.is_err() {

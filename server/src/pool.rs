@@ -104,6 +104,11 @@ pub struct PendingUser {
     pub proxy_type: String,
     pub client_user: String,
     pub client_run_id: String,
+    /// 登录时客户端上报的 `Login.metas` 快照（`NewUserConn` 插件用）。
+    ///
+    /// 不能只带 user / run_id：`plugin::user_info` 里还有 `metas`，丢了它
+    /// 插件看到的 `user.metas` 永远是空对象。
+    pub client_metas: HashMap<String, String>,
     /// 数据面是否加密（`NewProxy.use_encryption`）。
     ///
     /// 随用户连接一起带下来，因为真正做 relay 的
@@ -282,6 +287,12 @@ pub struct ClientState {
     pub client_id: String,
     /// 客户端在 Login 里声明的用户名，用于 stcp/xtcp 的 `allow_users` 白名单匹配。
     pub user: String,
+    /// 最近一次登录上报的 `Login.metas` 快照。
+    ///
+    /// `NewWorkConn` / `NewUserConn` 插件构造 `user_info` 时用；登录时由控制
+    /// 连接写入（NLink 续传命中时也刷新成最新一次 Login 的值）。只存 user /
+    /// run_id 会让插件看到的 `user.metas` 永远是空对象。
+    login_metas: Mutex<HashMap<String, String>>,
     /// 代理监听器用它通知控制连接"需要一条工作连接"，或者转发一条下行消息。
     ///
     /// 续传命中时整体换成新控制连接的发送端；旧连接已经关闭，留着只会
@@ -461,6 +472,7 @@ impl ClientState {
             run_id: RwLock::new(run_id),
             client_id,
             user,
+            login_metas: Mutex::new(HashMap::new()),
             req_tx: Mutex::new(req_tx),
             pool: Mutex::new(PoolState::default()),
             proxies: Mutex::new(HashMap::new()),
@@ -507,6 +519,22 @@ impl ClientState {
     pub fn run_id(&self) -> String {
         self.run_id
             .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// 写入本次登录上报的 `Login.metas`。
+    ///
+    /// 控制连接在 `ClientState` 建好（或续传命中）后调用；插件的
+    /// `NewWorkConn` / `NewUserConn` 通过 [`Self::login_metas`] 取回。
+    pub fn set_login_metas(&self, metas: HashMap<String, String>) {
+        *self.login_metas.lock().unwrap_or_else(|e| e.into_inner()) = metas;
+    }
+
+    /// 本次登录上报的 `Login.metas` 快照（插件 `user_info` 用）。
+    pub fn login_metas(&self) -> HashMap<String, String> {
+        self.login_metas
+            .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
     }
@@ -1153,6 +1181,7 @@ mod tests {
             proxy_type: "tcp".to_string(),
             client_user: "test".to_string(),
             client_run_id: "test-run".to_string(),
+            client_metas: HashMap::new(),
             use_encryption: false,
             use_compression: false,
             bandwidth_limiter: None,

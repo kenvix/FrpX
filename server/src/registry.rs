@@ -472,8 +472,9 @@ impl Registry {
     /// 重试 —— 等旧会话 TTL 到期把监听器收掉，隧道就永久断了。
     ///
     /// 这里按身份回收：同一 `user` 下 `client_id` 相同（固定 clientId 的
-    /// 重启 / 续传失败）或 `run_id` 相同（同一会话标识重登）。不同身份的
-    /// 进程重启由 [`Self::reclaim_suspended_conflicts`] 在资源冲突时兜底。
+    /// 重启 / 续传失败）或 `run_id` 相同（同一会话标识重登）。同一 `user`
+    /// 下 `client_id` / `run_id` 都变了的进程重启，由
+    /// [`Self::reclaim_suspended_conflicts`] 在资源冲突时兜底。
     ///
     /// 只在"本次没有成功续传"的分支调用，因此不会碰合法 NLink 续传的会话。
     /// 返回实际回收的会话数。
@@ -504,21 +505,35 @@ impl Registry {
     /// `NewProxy` 争用同一端口 / 域名 / visitor 名的暂停会话，不影响只是
     /// 暂时离线、资源不冲突的其他会话。
     ///
+    /// 只回收**同一 user** 的暂停会话：跨租户的端口 / 域名冲突不能靠一次
+    /// `NewProxy` 就把对方还等着续传的会话拆掉（那等于让任意新用户顶掉别人
+    /// 的暂停会话）。`remote_port == 0` 的自动端口也要处理：此时没有具体端口
+    /// 可比对，改为看暂停会话是否占着 `auto_ports` 范围内的候选端口 ——
+    /// 允许端口全被它占着时，不回收就永远分配不到端口。
+    ///
     /// 先清掉已过期的暂停会话（它们本就不该再挡路），返回值包含这部分。
     /// 调用方只有在返回 `> 0` 时才应重试注册（避免无意义的重复尝试）。
+    ///
+    /// `auto_ports` 语义与 [`Self::pick_free_allowed_port`] 一致：`None` =
+    /// 不限制（1024..=65535），`Some(&[])` = 一个候选都没有。
     pub fn reclaim_suspended_conflicts(
         &self,
         cfg: &nfrp_common::config::ServerConfig,
+        user: &str,
+        auto_ports: Option<&[nfrp_common::config::PortRange]>,
         m: &nfrp_common::frp::msg::NewProxy,
     ) -> usize {
         let mut reclaimed = self.sweep_suspended();
         let candidates: Vec<(ConnectionId, Arc<ClientState>)> = {
             let g = self.suspended.lock().unwrap_or_else(|e| e.into_inner());
-            g.iter().map(|(id, e)| (*id, e.client.clone())).collect()
+            g.iter()
+                .filter(|(_, e)| e.user == user)
+                .map(|(id, e)| (*id, e.client.clone()))
+                .collect()
         };
         let mut conflicting: Vec<ConnectionId> = Vec::new();
         for (id, client) in &candidates {
-            if self.suspended_conflicts_with(client, cfg, m) {
+            if self.suspended_conflicts_with(client, cfg, auto_ports, m) {
                 conflicting.push(*id);
             }
         }
@@ -544,14 +559,25 @@ impl Registry {
         &self,
         client: &Arc<ClientState>,
         cfg: &nfrp_common::config::ServerConfig,
+        auto_ports: Option<&[nfrp_common::config::PortRange]>,
         m: &nfrp_common::frp::msg::NewProxy,
     ) -> bool {
         match m.proxy_type.as_str() {
             "tcp" | "udp" => {
-                if m.remote_port == 0 {
-                    return false;
-                }
                 let ports = self.ports.lock().unwrap_or_else(|e| e.into_inner());
+                if m.remote_port == 0 {
+                    // 自动端口：没有单一目标端口可查，判据是「这个暂停会话是否
+                    // 占着允许范围内的候选端口」。`None` = 全端口（与
+                    // `pick_free_allowed_port` 的 1024..=65535 一致）。
+                    let in_allowed = |port: u16| match auto_ports {
+                        None => port >= 1024,
+                        Some(ranges) => ranges.iter().any(|r| r.start <= port && port <= r.end),
+                    };
+                    return ports.iter().any(|(port, pg)| {
+                        in_allowed(*port)
+                            && pg.members.iter().any(|b| same_client(&b.client, client))
+                    });
+                }
                 ports
                     .get(&m.remote_port)
                     .is_some_and(|pg| pg.members.iter().any(|b| same_client(&b.client, client)))
@@ -2635,7 +2661,10 @@ mod tests {
             remote_port: 39401,
             ..Default::default()
         };
-        assert_eq!(r.reclaim_suspended_conflicts(&cfg, &port_conflict), 1);
+        assert_eq!(
+            r.reclaim_suspended_conflicts(&cfg, "alice", None, &port_conflict),
+            1
+        );
         assert!(a.is_stopped());
         assert!(!b.is_stopped(), "只应回收占着冲突端口的 a");
         assert_eq!(r.suspended_count(), 1);
@@ -2649,7 +2678,10 @@ mod tests {
             remote_port: 39403,
             ..Default::default()
         };
-        assert_eq!(r.reclaim_suspended_conflicts(&cfg, &unrelated), 0);
+        assert_eq!(
+            r.reclaim_suspended_conflicts(&cfg, "alice", None, &unrelated),
+            0
+        );
         assert!(!b.is_stopped());
         assert_eq!(r.suspended_count(), 1);
 
@@ -2683,7 +2715,10 @@ mod tests {
             custom_domains: vec!["other.example".into()],
             ..Default::default()
         };
-        assert_eq!(r.reclaim_suspended_conflicts(&cfg, &http_other_domain), 0);
+        assert_eq!(
+            r.reclaim_suspended_conflicts(&cfg, "alice", None, &http_other_domain),
+            0
+        );
         assert!(!v.is_stopped(), "不同域名不应回收暂停会话");
 
         let http_conflict = nfrp_common::frp::msg::NewProxy {
@@ -2692,7 +2727,10 @@ mod tests {
             custom_domains: vec!["restart.example".into()],
             ..Default::default()
         };
-        assert_eq!(r.reclaim_suspended_conflicts(&cfg, &http_conflict), 1);
+        assert_eq!(
+            r.reclaim_suspended_conflicts(&cfg, "alice", None, &http_conflict),
+            1
+        );
         assert!(v.is_stopped());
         assert!(table
             .lookup("restart.example", "/", None, VhostKind::Http)
@@ -2721,8 +2759,148 @@ mod tests {
             proxy_type: "stcp".into(),
             ..Default::default()
         };
-        assert_eq!(r.reclaim_suspended_conflicts(&cfg, &stcp_conflict), 1);
+        assert_eq!(
+            r.reclaim_suspended_conflicts(&cfg, "alice", None, &stcp_conflict),
+            1
+        );
         assert!(s.is_stopped());
         assert!(r.visitors.get("alice.sec").is_none());
+    }
+
+    /// Round 7：显式端口的冲突回收只认**同一 user** 的暂停会话。
+    ///
+    /// 跨租户的 `NewProxy` 撞上别人暂停会话的端口时，不能把对方还等着续传的
+    /// 会话直接拆掉 —— 否则任何新用户都能靠"请求这个端口"顶掉别人的会话。
+    #[test]
+    fn reclaim_suspended_conflicts_is_same_user_only() {
+        let r = Registry::unlimited();
+        let cfg = nfrp_common::config::ServerConfig::default();
+
+        let victim = client_with_identity("bob", "cid-victim", "run-victim");
+        insert_client(&r, &victim);
+        let slot = victim.reserve_proxy().expect("代理名额");
+        victim.add_proxy("bob.web".into(), Some(39701), slot);
+        assert_eq!(
+            r.reserve_port(39701, "", "", "bob.web", victim.clone())
+                .unwrap(),
+            PortClaim::Fresh
+        );
+        r.metrics().proxies_active.inc();
+        suspend_now(&r, victim.clone());
+
+        let conflict = nfrp_common::frp::msg::NewProxy {
+            proxy_name: "alice.web".into(),
+            proxy_type: "tcp".into(),
+            remote_port: 39701,
+            ..Default::default()
+        };
+        // alice 请求 bob 的端口：不是同一 user ⇒ 不能回收 bob。
+        assert_eq!(
+            r.reclaim_suspended_conflicts(&cfg, "alice", None, &conflict),
+            0
+        );
+        assert_eq!(r.suspended_count(), 1);
+        assert!(!victim.is_stopped(), "跨 user 的暂停会话不应被回收");
+        assert!(r.reserved_ports().contains(&39701));
+
+        // bob 自己请求同一端口时才回收。
+        assert_eq!(
+            r.reclaim_suspended_conflicts(&cfg, "bob", None, &conflict),
+            1
+        );
+        assert!(victim.is_stopped());
+        assert!(!r.reserved_ports().contains(&39701));
+    }
+
+    /// Round 7：`remote_port == 0` 的自动端口回收必须按候选范围识别占着候选
+    /// 端口的**同一 user** 暂停会话；范围外与跨 user 的都不能误回收。
+    #[test]
+    fn reclaim_suspended_conflicts_handles_auto_port_candidates() {
+        use nfrp_common::config::parse_port_ranges;
+
+        let r = Registry::unlimited();
+        let cfg = nfrp_common::config::ServerConfig::default();
+
+        // a: 同 user 暂停会话，占着候选范围内 39501。
+        let a = client_with_identity("alice", "cid-a-auto", "run-a-auto");
+        insert_client(&r, &a);
+        let slot = a.reserve_proxy().expect("代理名额");
+        a.add_proxy("alice.pa".into(), Some(39501), slot);
+        assert_eq!(
+            r.reserve_port(39501, "", "", "alice.pa", a.clone())
+                .unwrap(),
+            PortClaim::Fresh
+        );
+        r.metrics().proxies_active.inc();
+        suspend_now(&r, a.clone());
+
+        // b: 同 user 暂停会话，但端口在候选范围外。
+        let b = client_with_identity("alice", "cid-b-auto", "run-b-auto");
+        insert_client(&r, &b);
+        let slot = b.reserve_proxy().expect("代理名额");
+        b.add_proxy("alice.pb".into(), Some(39601), slot);
+        assert_eq!(
+            r.reserve_port(39601, "", "", "alice.pb", b.clone())
+                .unwrap(),
+            PortClaim::Fresh
+        );
+        r.metrics().proxies_active.inc();
+        suspend_now(&r, b.clone());
+
+        // c: 跨 user 暂停会话，占着候选范围内 39502。
+        let c = client_with_identity("bob", "cid-c-auto", "run-c-auto");
+        insert_client(&r, &c);
+        let slot = c.reserve_proxy().expect("代理名额");
+        c.add_proxy("bob.pc".into(), Some(39502), slot);
+        assert_eq!(
+            r.reserve_port(39502, "", "", "bob.pc", c.clone()).unwrap(),
+            PortClaim::Fresh
+        );
+        r.metrics().proxies_active.inc();
+        suspend_now(&r, c.clone());
+
+        let m_auto = nfrp_common::frp::msg::NewProxy {
+            proxy_name: "alice.auto-new".into(),
+            proxy_type: "tcp".into(),
+            remote_port: 0,
+            ..Default::default()
+        };
+
+        // 候选范围不含任何暂停会话占用的端口 ⇒ 不回收。
+        let other = parse_port_ranges("39510-39515").unwrap();
+        assert_eq!(
+            r.reclaim_suspended_conflicts(&cfg, "alice", Some(&other), &m_auto),
+            0
+        );
+        assert_eq!(r.suspended_count(), 3);
+
+        // 范围包含 a 的 39501：只回收同 user 的 a；b（范围外）与 c（跨 user）不动。
+        let range = parse_port_ranges("39500-39505").unwrap();
+        assert_eq!(
+            r.reclaim_suspended_conflicts(&cfg, "alice", Some(&range), &m_auto),
+            1
+        );
+        assert!(a.is_stopped());
+        assert!(!b.is_stopped() && !c.is_stopped());
+        assert_eq!(r.suspended_count(), 2);
+        assert!(!r.reserved_ports().contains(&39501));
+        assert!(r.reserved_ports().contains(&39502));
+        assert!(r.reserved_ports().contains(&39601));
+
+        // alice 再请求自动端口：只剩跨 user 的 c 占着 39502，不能回收它。
+        assert_eq!(
+            r.reclaim_suspended_conflicts(&cfg, "alice", Some(&range), &m_auto),
+            0
+        );
+        assert!(!c.is_stopped());
+
+        // bob 请求自动端口时才回收自己的 c；范围外的同 user 暂停会话仍不能动。
+        assert_eq!(
+            r.reclaim_suspended_conflicts(&cfg, "bob", Some(&range), &m_auto),
+            1
+        );
+        assert!(c.is_stopped());
+        assert!(!b.is_stopped());
+        assert_eq!(r.suspended_count(), 1);
     }
 }

@@ -35,7 +35,9 @@ use crate::{
     registry::{ClientGuard, Registry},
 };
 
-use super::register::{close_proxy_by_name, register_proxy};
+use super::register::{
+    close_proxy_by_name, effective_auto_ports, is_resource_conflict, register_proxy,
+};
 
 // ---------------------------------------------------------------------------
 // 控制连接
@@ -388,6 +390,10 @@ pub(super) async fn handle_control(
     if let Some(slot) = client_slot {
         client.set_limit_guard(Some(slot));
     }
+    // 登录上报的 `Login.metas` 要留给之后的 `NewWorkConn` / `NewUserConn`
+    // 插件 `user_info`。续传命中时也刷新成本次 Login 的值（ClientState 是
+    // 复用的旧对象，不能只在首次创建时写）。
+    client.set_login_metas(login.metas.clone());
     if let Some(st) = &nlink_state {
         client.set_nlink(st.clone());
         // 批量工作连接：只有客户端也协商了才生效。
@@ -411,6 +417,10 @@ pub(super) async fn handle_control(
 
     let mut hb_ticker = tokio::time::interval(Duration::from_secs(5));
     let mut last_seen = Instant::now();
+    // 上一次下发 NLink 身份令牌的时刻。登录时已发过一张，之后在达到半个
+    // TTL 时（Ping / ReqWorkConn / 5s tick）重签并推送新令牌，避免默认
+    // 300s TTL 到期后所有新工作连接被拒。
+    let mut identity_issued_at = tokio::time::Instant::now();
     // 续传对账名单的分片组装器。名单可能超过单帧上限被拆成多帧，
     // 收齐一片才算一轮结算。只有续传会话才会用到，其它会话保持 idle。
     let mut commit_asm = nfrp_common::nlink::frame::CommitAssembler::new();
@@ -527,12 +537,20 @@ pub(super) async fn handle_control(
                         {
                             break;
                         }
+                        refresh_identity_if_due(
+                            &mut conn,
+                            &client,
+                            &registry,
+                            &run_id,
+                            &mut identity_issued_at,
+                        )
+                        .await?;
                     }
                     FrpMessage::CloseProxy(m) => {
                         handle_close(&client, m, &registry, &run_id, &login, peer).await?;
                     }
                     FrpMessage::NatHoleVisitor(m) => {
-                        crate::p2p::handle_nat_hole_visitor(&registry, &client, &m).await?;
+                        crate::p2p::handle_nat_hole_visitor(&registry, &client, &m, peer).await?;
                     }
                     FrpMessage::NatHoleClient(m) => {
                         // 官方 frpc 的 provider 收到 NatHoleClient{sid} 后，
@@ -572,6 +590,17 @@ pub(super) async fn handle_control(
                 match cmd {
                     // 有用户连接排队，向客户端索要一条工作连接
                     CtrlCmd::RequestWork => {
+                        // 先刷新（若到期）再索要工作连接：客户端收到新的
+                        // Identity 后会先更新内存里的令牌，随后响应
+                        // ReqWorkConn 建出的工作连接就是新令牌。
+                        refresh_identity_if_due(
+                            &mut conn,
+                            &client,
+                            &registry,
+                            &run_id,
+                            &mut identity_issued_at,
+                        )
+                        .await?;
                         handle_req_work_conn(&mut conn, &client).await?;
                     }
                     // 其他路径（xtcp 打洞协调）要发给客户端的消息，原样下发
@@ -595,6 +624,16 @@ pub(super) async fn handle_control(
                 }
             }
             _ = hb_ticker.tick() => {
+                // 即使客户端不常发 Ping / 没有用户连接，也由服务端定时推动
+                // 身份令牌刷新（5s 粒度，远小于 TTL）。
+                refresh_identity_if_due(
+                    &mut conn,
+                    &client,
+                    &registry,
+                    &run_id,
+                    &mut identity_issued_at,
+                )
+                .await?;
                 // 续传兜底对账：0.7.0 及更早的客户端只重发 `NewProxy`，
                 // 不认识 `ResumeCommit`。给 10 秒宽限期，还没被重发 / 复用的
                 // 代理（配置里已删除）在这里回收 —— 否则旧端口会一直被占着。
@@ -688,6 +727,52 @@ pub(super) async fn handle_control(
         }
     }
 
+    Ok(())
+}
+
+/// 身份令牌是否到了刷新点。
+///
+/// 用掉一半 TTL 就重签：默认 TTL 300s ⇒ 150s 刷新，旧令牌在
+/// `ttl + 30s` 校验宽限内仍有效，新令牌已有至少半个 TTL 的余量。
+/// 单独成函数便于单测阈值，不必真的等 5 分钟。
+fn identity_refresh_due(
+    issued_at: tokio::time::Instant,
+    now: tokio::time::Instant,
+    ttl: Duration,
+) -> bool {
+    now.saturating_duration_since(issued_at) >= ttl / 2
+}
+
+/// 若 NLink 身份令牌已到刷新点，重签一张并下发 `Identity` 帧。
+///
+/// 客户端本来就处理 `FrameKind::Identity`（`client/src/session.rs` 的
+/// `handle_nlink_frame` 会把新令牌写回 `ClientNLink`），所以服务端只需在
+/// 过期前补发。Ping / ReqWorkConn / 5s tick 三条路径都调用它，避免默认
+/// 300s TTL 之后所有新建工作连接都因"身份令牌已过期"被拒。
+async fn refresh_identity_if_due(
+    conn: &mut FrpConn,
+    client: &Arc<ClientState>,
+    registry: &Arc<Registry>,
+    run_id: &str,
+    issued_at: &mut tokio::time::Instant,
+) -> Result<()> {
+    if !client.nlink_has(nfrp_common::nlink::CAP_IDENTITY) {
+        return Ok(());
+    }
+    let rt = registry.nlink();
+    let ttl = rt.identity_ttl();
+    let now = tokio::time::Instant::now();
+    if !identity_refresh_due(*issued_at, now, ttl) {
+        return Ok(());
+    }
+    let token = rt
+        .identity
+        .issue(run_id, &client.user, ttl, std::time::SystemTime::now());
+    let frame = nfrp_common::nlink::Frame::new(nfrp_common::nlink::FrameKind::Identity)
+        .with(nfrp_common::nlink::frame::TAG_IDENTITY, token.into_bytes());
+    debug!(run_id, "NLink 身份令牌临近过期，已重签下发");
+    conn.send_nlink(&frame).await?;
+    *issued_at = now;
     Ok(())
 }
 
@@ -800,10 +885,14 @@ async fn handle_new_proxy(
             // 关闭，而新客户端还在心跳 —— 隧道会一直断到下次重连。
             // 只回收与本次 `NewProxy` 冲突的暂停会话，不影响其他正在等待
             // 续传的客户端；续传命中（`is_resumed_session()`）走原路径。
-            let reclaimed = if client.is_resumed_session() {
+            // 只有**真实资源冲突**才回收；像 tcpmux multiplexer 非法这种
+            // 非冲突失败不能顺手清掉占着同域名的暂停会话。回收也只限同一
+            // user 的暂停会话（见 `Registry::reclaim_suspended_conflicts`）。
+            let reclaimed = if client.is_resumed_session() || !is_resource_conflict(&first_err) {
                 0
             } else {
-                registry.reclaim_suspended_conflicts(cfg, &m)
+                let auto_ports = effective_auto_ports(cfg, role);
+                registry.reclaim_suspended_conflicts(cfg, &client.user, auto_ports.as_deref(), &m)
             };
             if reclaimed == 0 {
                 Err(first_err)
@@ -1238,17 +1327,27 @@ mod tests {
         client_id: &str,
         st: NLinkState,
     ) -> Session {
+        let login = Login {
+            user: user.to_string(),
+            client_id: client_id.to_string(),
+            ..Default::default()
+        };
+        spawn_session_with_login(cfg, registry, run_id, login, st).await
+    }
+
+    async fn spawn_session_with_login(
+        cfg: &Arc<ServerConfig>,
+        registry: &Arc<Registry>,
+        run_id: &str,
+        login: Login,
+        st: NLinkState,
+    ) -> Session {
         let (server_io, client_io) = tokio::io::duplex(64 * 1024);
         let mut server = FrpConn::new(Box::pin(server_io), WireVersion::V1);
         let mut client = FrpConn::new(Box::pin(client_io), WireVersion::V1);
         // 握手阶段由 conn.rs 写进 conn.nlink()；这里直接构造等价状态。
         server.enable_nlink(st.clone());
         client.enable_nlink(st);
-        let login = Login {
-            user: user.to_string(),
-            client_id: client_id.to_string(),
-            ..Default::default()
-        };
         let task = tokio::spawn(handle_control(
             server,
             login,
@@ -1327,6 +1426,37 @@ mod tests {
             remote_port: port,
             ..Default::default()
         }
+    }
+
+    fn tcpmux_proxy(name: &str, domain: &str, multiplexer: &str) -> NewProxy {
+        NewProxy {
+            proxy_name: name.into(),
+            proxy_type: "tcpmux".into(),
+            custom_domains: vec![domain.into()],
+            multiplexer: multiplexer.into(),
+            ..Default::default()
+        }
+    }
+
+    /// 从控制连接读出下一条 NLink Identity 帧并返回令牌。
+    async fn read_identity_token(conn: &mut FrpConn) -> String {
+        let frame = timeout(Duration::from_secs(5), async {
+            loop {
+                match conn.recv_event().await.expect("读取控制消息") {
+                    ConnEvent::NLink(f) if f.kind == nfrp_common::nlink::FrameKind::Identity => {
+                        return f;
+                    }
+                    ConnEvent::NLink(_) | ConnEvent::Msg(_) => continue,
+                    ConnEvent::Closed => panic!("等待 Identity 前控制连接已关闭"),
+                }
+            }
+        })
+        .await
+        .expect("等待 Identity 帧超时");
+        frame
+            .tlvs
+            .get_str(nfrp_common::nlink::frame::TAG_IDENTITY)
+            .expect("Identity 帧应带令牌")
     }
 
     /// 固定 `client_id` 重启（新 run_id / 新 session id）：登录时按身份回收
@@ -1826,5 +1956,426 @@ mod tests {
             .get("alice.secret")
             .expect("visitor 记录应存在");
         assert_eq!(entry.allow_users, vec!["a,b".to_string()]);
+    }
+
+    /// Round 7：`allowPorts` 只剩一个端口、旧暂停会话占着它时，新会话的
+    /// `remote_port = 0`（自动分配）也必须回收旧会话并重试成功。
+    #[tokio::test]
+    async fn auto_port_restart_with_single_allowed_port_reclaims_suspended_owner() {
+        let port = free_tcp_port();
+        let mut raw = (*test_cfg(None)).clone();
+        raw.allow_ports = nfrp_common::config::parse_port_ranges(&port.to_string()).unwrap();
+        let cfg = Arc::new(raw);
+        let registry = test_registry(&cfg);
+
+        let old_run = "run-auto-old";
+        let mut old = spawn_session(
+            &cfg,
+            &registry,
+            old_run,
+            "alice",
+            "client-1001",
+            nlink_state(ConnectionId::random(), true, None),
+        )
+        .await;
+        let resp = old.proxy(tcp_proxy("alice.auto", 0)).await;
+        assert!(
+            resp.error.is_empty(),
+            "首连自动端口注册应成功：{}",
+            resp.error
+        );
+        assert!(
+            resp.remote_addr.ends_with(&format!(":{port}")),
+            "自动分配应落在唯一 allowPorts 端口 {port}，实际：{}",
+            resp.remote_addr
+        );
+        let old_client = wait_registered(&registry, old_run).await;
+        old.close().await;
+        assert_eq!(registry.suspended_count(), 1);
+        assert!(
+            registry.reserved_ports().contains(&port),
+            "暂停期间唯一候选端口应保留给旧监听器"
+        );
+
+        let new_run = "run-auto-new";
+        let mut new = spawn_session(
+            &cfg,
+            &registry,
+            new_run,
+            "alice",
+            "client-2002",
+            nlink_state(ConnectionId::random(), true, None),
+        )
+        .await;
+        let new_client = wait_registered(&registry, new_run).await;
+        assert_eq!(
+            registry.suspended_count(),
+            1,
+            "身份不同的新登录不应在登录阶段误回收旧暂停会话"
+        );
+
+        let resp = new.proxy(tcp_proxy("alice.auto", 0)).await;
+        assert!(
+            resp.error.is_empty(),
+            "唯一 allowPorts 端口被暂停会话占满时，自动分配应回收旧会话并重试成功：{}",
+            resp.error
+        );
+        assert!(
+            resp.remote_addr.ends_with(&format!(":{port}")),
+            "重试后应分配到被释放的 allowPorts 端口 {port}，实际：{}",
+            resp.remote_addr
+        );
+        assert_eq!(registry.suspended_count(), 0);
+        assert!(
+            old_client.is_stopped(),
+            "占着唯一候选端口的旧会话必须被回收"
+        );
+        assert!(new_client.has_proxy("alice.auto"));
+        assert!(registry.reserved_ports().contains(&port));
+        registry.remove(new_run);
+        new.close().await;
+    }
+
+    /// Round 7：非资源冲突的 `NewProxy` 失败（如 tcpmux multiplexer 非法）
+    /// 不能顺手回收占着同域名的暂停会话；跨 user 的真实资源冲突也不能
+    /// 回收对方的暂停会话。同 user 的真实冲突仍应回收并重试成功。
+    #[tokio::test]
+    async fn invalid_tcpmux_and_cross_user_conflict_do_not_evict_suspended_victims() {
+        let mut raw = (*test_cfg(None)).clone();
+        raw.tcpmux_http_connect_port = Some(18082);
+        let cfg = Arc::new(raw);
+        let registry = test_registry(&cfg);
+        let table = Arc::new(VhostTable::default());
+        registry.attach_vhosts(table.clone());
+
+        let same_domain = "invalid-same.example";
+        let mut old_same = spawn_session(
+            &cfg,
+            &registry,
+            "run-invalid-same-old",
+            "alice",
+            "cid-valid-1",
+            nlink_state(ConnectionId::random(), true, None),
+        )
+        .await;
+        let resp = old_same
+            .proxy(tcpmux_proxy("alice.same", same_domain, "httpconnect"))
+            .await;
+        assert!(
+            resp.error.is_empty(),
+            "旧同 user tcpmux 应注册成功：{}",
+            resp.error
+        );
+        let same_victim = wait_registered(&registry, "run-invalid-same-old").await;
+        old_same.close().await;
+
+        let cross_domain = "invalid-cross.example";
+        let cross_port = free_tcp_port();
+        let mut old_cross = spawn_session(
+            &cfg,
+            &registry,
+            "run-invalid-cross-old",
+            "bob",
+            "cid-valid-2",
+            nlink_state(ConnectionId::random(), true, None),
+        )
+        .await;
+        let resp = old_cross
+            .proxy(tcpmux_proxy("bob.cross", cross_domain, "httpconnect"))
+            .await;
+        assert!(
+            resp.error.is_empty(),
+            "旧跨 user tcpmux 应注册成功：{}",
+            resp.error
+        );
+        let resp = old_cross
+            .proxy(tcp_proxy("bob.cross-tcp", cross_port))
+            .await;
+        assert!(
+            resp.error.is_empty(),
+            "旧跨 user tcp 应注册成功：{}",
+            resp.error
+        );
+        let cross_victim = wait_registered(&registry, "run-invalid-cross-old").await;
+        old_cross.close().await;
+        assert_eq!(registry.suspended_count(), 2);
+
+        let new_run = "run-invalid-new";
+        let mut new = spawn_session(
+            &cfg,
+            &registry,
+            new_run,
+            "alice",
+            "cid-new",
+            nlink_state(ConnectionId::random(), true, None),
+        )
+        .await;
+        let new_client = wait_registered(&registry, new_run).await;
+        assert_eq!(
+            registry.suspended_count(),
+            2,
+            "身份不同的新登录不应在登录阶段误回收旧暂停会话"
+        );
+
+        // 同 user、同域名，但 multiplexer 非法：失败点在资源申请之前，不能回收。
+        let resp = new
+            .proxy(tcpmux_proxy("alice.bad-same", same_domain, "bogus"))
+            .await;
+        assert!(!resp.error.is_empty(), "非法 multiplexer 必须失败");
+        assert!(
+            resp.error.contains("multiplexer"),
+            "错误应说明 multiplexer 非法：{}",
+            resp.error
+        );
+        assert_eq!(
+            registry.suspended_count(),
+            2,
+            "非资源冲突的失败不能回收同 user 的暂停会话"
+        );
+        assert!(!same_victim.is_stopped());
+        assert!(table
+            .lookup(same_domain, "", None, VhostKind::TcpMux)
+            .is_some());
+
+        // 跨 user、同域名，同样 multiplexer 非法：不能回收 bob。
+        let resp = new
+            .proxy(tcpmux_proxy("alice.bad-cross", cross_domain, "bogus"))
+            .await;
+        assert!(!resp.error.is_empty());
+        assert_eq!(registry.suspended_count(), 2);
+        assert!(!cross_victim.is_stopped());
+        assert!(table
+            .lookup(cross_domain, "", None, VhostKind::TcpMux)
+            .is_some());
+
+        // 跨 user 的真实端口冲突：alice 请求 bob 暂停会话占着的端口，
+        // 注册应失败，且不能回收 bob 的暂停会话。
+        let resp = new.proxy(tcp_proxy("alice.steal", cross_port)).await;
+        assert!(!resp.error.is_empty(), "跨 user 端口冲突应失败");
+        assert_eq!(
+            registry.suspended_count(),
+            2,
+            "跨 user 的真实冲突也不能回收对方的暂停会话"
+        );
+        assert!(!cross_victim.is_stopped());
+        assert!(registry.reserved_ports().contains(&cross_port));
+        assert!(!new_client.has_proxy("alice.steal"));
+
+        // 同 user 的真实冲突仍应回收旧会话并重试成功（既有回归）。
+        let resp = new
+            .proxy(tcpmux_proxy("alice.same-ok", same_domain, "httpconnect"))
+            .await;
+        assert!(
+            resp.error.is_empty(),
+            "同 user 真实冲突应回收旧会话后重试成功：{}",
+            resp.error
+        );
+        assert!(same_victim.is_stopped());
+        assert!(!cross_victim.is_stopped());
+        assert_eq!(registry.suspended_count(), 1);
+        assert_eq!(
+            registry
+                .vhosts()
+                .unwrap()
+                .conflicting_owners(same_domain, VhostKind::TcpMux, &[String::new()])
+                .len(),
+            1,
+            "同 user 真实冲突回收重试后，域名路由应归属新会话"
+        );
+
+        registry.remove(new_run);
+        new.close().await;
+    }
+
+    /// Round 7：NLink 身份令牌必须在 TTL 到期前刷新，否则默认 300s 之后
+    /// 每条新建工作连接都会因令牌过期被拒。这里验证刷新阈值与刷新帧：
+    /// 旧令牌过了 `ttl + 30s` 宽限必须失效，而刷新出的令牌在同一时刻仍有效。
+    #[tokio::test]
+    async fn identity_refresh_sends_fresh_token_past_old_ttl_and_grace() {
+        let mut raw = (*test_cfg(None)).clone();
+        raw.nlink.features = vec!["resume".into(), "identity".into()];
+        let cfg = Arc::new(raw);
+        let registry = test_registry(&cfg);
+        let (client, _tx) = plain_client(&registry, "alice", "cid-id-refresh", "run-id-refresh");
+        let mut st = NLinkState::new(
+            Caps(CAP_RESUME | nfrp_common::nlink::CAP_IDENTITY),
+            ConnectionId::random(),
+            TraceId::random(),
+        );
+        st.resume = true;
+        client.set_nlink(st.clone());
+
+        let (server_io, client_io) = tokio::io::duplex(64 * 1024);
+        let mut server = FrpConn::new(Box::pin(server_io), WireVersion::V1);
+        let mut peer_conn = FrpConn::new(Box::pin(client_io), WireVersion::V1);
+        server.enable_nlink(st.clone());
+        peer_conn.enable_nlink(st);
+
+        let rt = registry.nlink();
+        let ttl = rt.identity_ttl();
+        assert_eq!(ttl, Duration::from_secs(300), "默认身份 TTL 应为 300s");
+
+        // 刷新阈值：用掉一半 TTL 就重签（默认 150s），不必等到过期。
+        let base = tokio::time::Instant::now();
+        assert!(!identity_refresh_due(
+            base,
+            base + ttl / 2 - Duration::from_secs(1),
+            ttl
+        ));
+        assert!(identity_refresh_due(base, base + ttl / 2, ttl));
+
+        // 用合成的签发时间验证：旧令牌 ttl+grace 后失效，而半程刷新的令牌
+        // 在同一时刻仍有效（即默认 150s 刷新足以覆盖 330s 的旧令牌寿命）。
+        let now = std::time::SystemTime::now();
+        let old_issued = now - Duration::from_secs(331);
+        let old = rt
+            .identity
+            .issue("run-id-refresh", "alice", ttl, old_issued);
+        assert!(
+            rt.identity
+                .verify(
+                    &old,
+                    "run-id-refresh",
+                    "alice",
+                    now - Duration::from_secs(1)
+                )
+                .is_ok(),
+            "旧令牌在 ttl+30s 宽限边界内仍应有效"
+        );
+        assert!(
+            rt.identity
+                .verify(&old, "run-id-refresh", "alice", now)
+                .is_err(),
+            "旧令牌过了 ttl+30s 宽限必须失效"
+        );
+        let refreshed = rt
+            .identity
+            .issue("run-id-refresh", "alice", ttl, old_issued + ttl / 2);
+        assert!(
+            rt.identity
+                .verify(&refreshed, "run-id-refresh", "alice", now)
+                .is_ok(),
+            "半程刷新出的新令牌在旧令牌过期后仍应有效"
+        );
+
+        // 模拟登录时签的令牌已经用了 160s（>150s 刷新点）：应补发一张新令牌。
+        let mut issued_at = tokio::time::Instant::now() - Duration::from_secs(160);
+        refresh_identity_if_due(
+            &mut server,
+            &client,
+            &registry,
+            "run-id-refresh",
+            &mut issued_at,
+        )
+        .await
+        .expect("身份令牌刷新应成功");
+        let event = timeout(Duration::from_secs(2), peer_conn.recv_event())
+            .await
+            .expect("等待 Identity 刷新帧超时")
+            .expect("读取 Identity 刷新帧失败");
+        let frame = match event {
+            ConnEvent::NLink(f) => f,
+            _ => panic!("期望 NLink Identity 刷新帧"),
+        };
+        assert_eq!(frame.kind, nfrp_common::nlink::FrameKind::Identity);
+        let token = frame
+            .tlvs
+            .get_str(nfrp_common::nlink::frame::TAG_IDENTITY)
+            .expect("Identity 帧应携带刷新后的令牌");
+        assert!(
+            rt.identity
+                .verify(
+                    &token,
+                    "run-id-refresh",
+                    "alice",
+                    std::time::SystemTime::now()
+                )
+                .is_ok(),
+            "服务端下发的刷新令牌必须能通过校验"
+        );
+        // 刚刷新过，未到下一个刷新点，不应重复下发。
+        assert!(
+            timeout(Duration::from_millis(80), peer_conn.recv_event())
+                .await
+                .is_err(),
+            "未到刷新点不应重复下发 Identity"
+        );
+    }
+
+    /// Round 7：登录时的 `Login.metas` 必须存进 `ClientState`，供后续
+    /// `NewWorkConn` / `NewUserConn` 插件的 `user_info` 使用。
+    #[tokio::test]
+    async fn login_metas_are_persisted_on_client_state() {
+        let cfg = test_cfg(None);
+        let registry = test_registry(&cfg);
+        let mut login = Login {
+            user: "alice".into(),
+            client_id: "cid-meta".into(),
+            ..Default::default()
+        };
+        login.metas = HashMap::from([
+            ("region".into(), "eu-west".into()),
+            ("tier".into(), "gold".into()),
+        ]);
+        let sess = spawn_session_with_login(
+            &cfg,
+            &registry,
+            "run-meta",
+            login.clone(),
+            nlink_state(ConnectionId::random(), true, None),
+        )
+        .await;
+        let c = wait_registered(&registry, "run-meta").await;
+        assert_eq!(
+            c.login_metas(),
+            login.metas,
+            "登录 metas 必须原样存进 ClientState"
+        );
+        registry.remove("run-meta");
+        sess.close().await;
+    }
+
+    /// Round 7：真实控制循环中，走过半个身份 TTL 后由 5s tick 主动下发新的
+    /// `Identity` 帧（客户端收到后会替换内存里的令牌）。用暂停时钟快进，
+    /// 避免真的等默认 150s 刷新点、330s 旧令牌过期。
+    #[tokio::test(start_paused = true)]
+    async fn control_loop_refreshes_identity_token_before_expiry() {
+        let mut raw = (*test_cfg(None)).clone();
+        raw.nlink.features = vec!["resume".into(), "identity".into()];
+        let cfg = Arc::new(raw);
+        let registry = test_registry(&cfg);
+        let mut st = nlink_state(ConnectionId::random(), true, None);
+        st.caps = Caps(CAP_RESUME | nfrp_common::nlink::CAP_IDENTITY);
+
+        let mut sess =
+            spawn_session(&cfg, &registry, "run-id-live", "alice", "cid-id-live", st).await;
+
+        let first = read_identity_token(&mut sess.conn).await;
+        let rt = registry.nlink();
+        assert!(
+            rt.identity
+                .verify(&first, "run-id-live", "alice", std::time::SystemTime::now())
+                .is_ok(),
+            "登录时下发的 Identity 令牌应有效"
+        );
+
+        // 快进 160s（超过默认 150s 的半程刷新点）：控制循环的 5s tick 会补发
+        // 一张新 Identity。不真的等待 5 分钟。
+        tokio::time::advance(Duration::from_secs(160)).await;
+        let refreshed = read_identity_token(&mut sess.conn).await;
+        assert!(
+            rt.identity
+                .verify(
+                    &refreshed,
+                    "run-id-live",
+                    "alice",
+                    std::time::SystemTime::now()
+                )
+                .is_ok(),
+            "刷新后的 Identity 令牌应通过校验"
+        );
+
+        registry.remove("run-id-live");
+        sess.close().await;
     }
 }

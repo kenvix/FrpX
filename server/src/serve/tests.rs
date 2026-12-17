@@ -39,6 +39,7 @@ pub(crate) fn test_pending(proxy: &str, slot: Option<ConnSlot>) -> PendingUser {
         proxy_type: "tcp".to_string(),
         client_user: "test".to_string(),
         client_run_id: "test-run".to_string(),
+        client_metas: Default::default(),
         use_encryption: false,
         use_compression: false,
         bandwidth_limiter: None,

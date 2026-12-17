@@ -56,3 +56,6 @@ path = "src/lib.rs"
 quinn = { workspace = true }
 rcgen = { workspace = true }
 tokio-rustls = { workspace = true }
+# 测试用暂停时钟（`tokio::time::advance` / `start_paused`）：身份令牌 TTL
+# 默认 300s，用虚拟时间快进才能在不真的等 5 分钟的前提下测刷新。
+tokio = { workspace = true, features = ["test-util"] }
