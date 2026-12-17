@@ -266,7 +266,7 @@ wire format は 0.6.x とバイト単位で同一になります。
 
 ### エンジニアリング品質
 
-自動テスト 1421 件を通過。実際の QUIC スタックのハンドシェイク、エンドツーエンド
+自動テスト 1431 件を通過。実際の QUIC スタックのハンドシェイク、エンドツーエンド
 統合、公式 frpc/frps から取得した暗号文に対する復号回帰を含みます。
 `cargo audit` の検出はゼロ。リリース成果物には `SHA256SUMS` と Ed25519 署名を
 添付しています。リポジトリには再現可能な `cargo-fuzz` target が 4 つ
@@ -468,7 +468,7 @@ wire magic とバージョン文字列、パッケージ内の `frps` / `frpc` �
 ```bash
 cargo fmt --all -- --check                              # フォーマット
 cargo clippy --workspace --all-targets -- -D warnings   # 静的解析、警告 0
-cargo test --workspace                                  # 1421 通過 / 0 失敗 / 14 ignored（Windows）/ 10（Linux）
+cargo test --workspace                                  # 1431 通過 / 0 失敗 / 14 ignored（Windows）/ 10（Linux）
 ```
 
 ignored の件数はプラットフォームで異なります。Windows は 14 件（管理者権限と
