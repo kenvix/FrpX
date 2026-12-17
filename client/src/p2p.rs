@@ -48,7 +48,10 @@ use std::{
     collections::HashMap,
     net::SocketAddr,
     pin::Pin,
-    sync::{Arc, OnceLock},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, OnceLock,
+    },
     task::{Context, Poll},
     time::Duration,
 };
@@ -339,6 +342,14 @@ impl PunchBus {
 
 /// 本次会话里 P2P 需要的全部上下文。
 pub struct P2PRoute {
+    /// 进程内唯一的会话代号（每次 [`setup`] 分配一个）。
+    ///
+    /// 控制连接重连时服务端会**沿用**客户端带回去的 `run_id`，所以 `run_id`
+    /// 区分不了"新会话"；而 `PunchBus` / `P2PRoute` 每次会话都是新建的。
+    /// visitor 的隧道管理器必须按这个代号（而不是 `run_id`）隔离：旧会话的
+    /// `PunchBus` 在控制连接断开后已经没有接收者，继续拿旧管理器打洞只会
+    /// 立刻失败。会话结束时调用方还会按它清理管理器。
+    pub generation: u64,
     /// 服务端牵线服务的 UDP 地址。
     pub server_udp: SocketAddr,
     pub bus: Arc<PunchBus>,
@@ -373,8 +384,10 @@ pub async fn setup(
         None => return None,
     };
     let (bus, rx) = PunchBus::new();
+    let generation = NEXT_ROUTE_GENERATION.fetch_add(1, Ordering::Relaxed);
     Some((
         Arc::new(P2PRoute {
+            generation,
             server_udp: addr,
             bus,
             stun_servers: cfg.nat_hole_stun_server.clone(),
@@ -388,6 +401,9 @@ pub async fn setup(
         rx,
     ))
 }
+
+/// [`P2PRoute::generation`] 的分配器。从 1 开始；进程内不会回绕到已用值。
+static NEXT_ROUTE_GENERATION: AtomicU64 = AtomicU64::new(1);
 
 /// 配置里的传输名 → [`Transport`]；认不出来就退回 QUIC。
 ///

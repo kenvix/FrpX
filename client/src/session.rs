@@ -27,7 +27,7 @@ use crate::{
     commands::apply_server_cmd,
     health,
     link::{spawn_quic_migrator, ServerLink},
-    login_stage_timeout, nlink, p2p, registry, store, web,
+    login_stage_timeout, nlink, p2p, registry, store, visitor, web,
     work_conn::spawn_work_conn,
 };
 
@@ -37,6 +37,21 @@ pub(crate) struct ClientSession {
     pub(crate) run_id: Arc<String>,
     /// xtcp 打洞上下文；未配置 `p2p_port` 时为 None（xtcp 只走中继）。
     pub(crate) p2p: Option<Arc<p2p::P2PRoute>>,
+}
+
+/// 会话结束时清掉本会话的 P2P 隧道管理器。
+///
+/// 用 Drop guard 而不是在 `run_session` 末尾手写：登录后注册、心跳等任何
+/// `?` 提前返回，以及 main 的 `select!` 取消 future，都会自动走到这里。
+/// 只清本会话 `P2PRoute::generation` 名下的条目，不影响别的会话。
+struct P2PTunnelSessionGuard {
+    generation: u64,
+}
+
+impl Drop for P2PTunnelSessionGuard {
+    fn drop(&mut self) {
+        visitor::clear_tunnel_managers(self.generation);
+    }
 }
 
 /// 建立一次完整的控制连接会话，直到连接断开或出错。
@@ -486,6 +501,11 @@ pub(crate) async fn run_session(deps: SessionDeps) -> Result<()> {
         Some((route, rx)) => (Some(route), Some(rx)),
         None => (None, None),
     };
+    // 会话一结束（正常断开 / 出错 / future 被取消）就丢掉本代 manager，
+    // 避免连接重连后仍从缓存里拿到绑定旧 PunchBus 的 manager。
+    let _p2p_tunnel_guard = p2p_route.as_ref().map(|route| P2PTunnelSessionGuard {
+        generation: route.generation,
+    });
     if p2p_route.is_none() && active_proxies.iter().any(|p| p.proxy_type == "xtcp") {
         warn!("有 xtcp 代理但未配置 p2p_port，xtcp 将退化为中继（与 stcp 相同）");
     }

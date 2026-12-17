@@ -32,7 +32,7 @@ use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use anyhow::{Context, Result};
+use anyhow::{anyhow, Context, Result};
 use nfrp_common::config::{ClientConfig, ProxyConfig};
 use serde::{Deserialize, Serialize};
 use tracing::{debug, info, warn};
@@ -49,33 +49,38 @@ const STORE_VERSION: u32 = 1;
 ///   `validate_remote_proxy(_, false)`（本机用户有权指定插件与任意内网地址）。
 ///
 /// 早先恢复时所有条目都按 Remote 校验，于是"本机 API 加得进去、重启后却消失"。
-/// 老 store 文件没有这个字段，缺省按 Remote 处理（最保守）。
+/// 老 store 文件没有这个字段，缺省是 [`StoreOrigin::Unmarked`]：恢复时先按
+/// Remote 严格校验，不通过再按 Local 本机口径兜底（兼容升级前本机添加的
+/// 插件 / 非回环 `local_addr` 代理；真正远程下发的条目本来就过了严格校验）。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StoreOrigin {
-    /// 服务端命令下发（不可信）。
+    /// 升级前的老文件：没有 `origin` 字段，无法区分 Remote / Local。
     #[default]
+    Unmarked,
+    /// 服务端命令下发（不可信）。
     Remote,
     /// 本机管理界面 / Web API 添加。
     Local,
 }
 
 impl StoreOrigin {
-    fn is_remote(&self) -> bool {
-        matches!(self, Self::Remote)
+    fn is_unmarked(&self) -> bool {
+        matches!(self, Self::Unmarked)
     }
 }
 
 /// store 里的一条动态代理：代理配置 + 来源标记。
 ///
 /// 序列化时用 `flatten` 把 `origin` 平铺在代理字段旁边，对老文件保持兼容
-/// （老条目没有 `origin` → 缺省 Remote）。
+/// （老条目没有 `origin` → 缺省 `Unmarked`，恢复时走"先严格后本机"的兜底）。
+/// 新写入的 Remote / Local 都会显式落盘，升级后不再和来源未知的条目混淆。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StoredProxy {
     #[serde(flatten)]
     pub proxy: ProxyConfig,
-    /// 来源标记。Remote 时省略，保持老文件形态不变。
-    #[serde(default, skip_serializing_if = "StoreOrigin::is_remote")]
+    /// 来源标记。仅 Unmarked（老文件缺省值）省略。
+    #[serde(default, skip_serializing_if = "StoreOrigin::is_unmarked")]
     pub origin: StoreOrigin,
 }
 
@@ -101,6 +106,36 @@ impl From<ProxyConfig> for StoredProxy {
     /// 裸 `ProxyConfig` 没有来源信息 → 按最保守的 Remote 处理。
     fn from(proxy: ProxyConfig) -> Self {
         Self::remote(proxy)
+    }
+}
+
+/// 校验一条从 store 恢复的条目，并返回校正后的来源。
+///
+/// * `Remote` → 严格口径（与 `ServerCmd` 同一道闸门，禁插件 / 本机资源字段 /
+///   非回环 `local_addr`）；
+/// * `Local` → 本机口径（本机用户有权指定插件与任意内网地址）；
+/// * `Unmarked`（升级前的老文件）→ **先严格**；不通过再退回本机口径兜底。
+///   老版本把所有 store 条目都按严格口径校验，导致本机 Web API 添加的插件 /
+///   非回环代理"加得进去、重启即丢"；而旧 `ServerCmd` 条目本来就过了严格校验，
+///   所以先严格不会放松真正的远程条目。
+fn validate_restored(p: &ProxyConfig, origin: StoreOrigin) -> Result<StoreOrigin> {
+    match origin {
+        StoreOrigin::Remote => {
+            nfrp_common::config::validate_remote_proxy(p, true).map_err(|e| anyhow!("{e}"))?;
+            Ok(StoreOrigin::Remote)
+        }
+        StoreOrigin::Local => {
+            nfrp_common::config::validate_remote_proxy(p, false).map_err(|e| anyhow!("{e}"))?;
+            Ok(StoreOrigin::Local)
+        }
+        StoreOrigin::Unmarked => {
+            if nfrp_common::config::validate_remote_proxy(p, true).is_ok() {
+                Ok(StoreOrigin::Remote)
+            } else {
+                nfrp_common::config::validate_remote_proxy(p, false).map_err(|e| anyhow!("{e}"))?;
+                Ok(StoreOrigin::Local)
+            }
+        }
     }
 }
 
@@ -170,31 +205,35 @@ impl Store {
                                 if p.name.is_empty() {
                                     continue;
                                 }
-                                // store 里的内容**同样不可信**，但校验口径取决于来源：
-                                //   * Remote（ServerCmd 下发，或老文件没有标记）→ 与
-                                //     `ServerCmd` 路径同一道闸门 `validate_remote_proxy(true)`；
+                                // store 里的内容**同样不可信**，校验口径取决于来源：
+                                //   * Remote（ServerCmd 下发）→ 与 `ServerCmd` 路径同一道
+                                //     闸门 `validate_remote_proxy(true)`；
                                 //   * Local（本机 Web API 添加）→ `validate_remote_proxy(false)`：
                                 //     本机用户本就有权用插件字段 / 非回环 local_addr，
-                                //     不能拿"远程不可信"的标准把它们在重启时丢掉。
+                                //     不能拿"远程不可信"的标准把它们在重启时丢掉；
+                                //   * Unmarked（升级前的老文件）→ 先按严格口径；不通过
+                                //     再退回本机口径（老版本的 Local 条目没有标记）。
+                                //     校验通过的 Unmarked 条目会校正成 Remote / Local，
+                                //     下次落盘就带上明确来源。
                                 //
                                 // 处理策略：**跳过该条目并 WARN**，而不是整份拒绝。
                                 // 理由：store 里可能同时躺着别的合法代理，
                                 // 一条脏数据不该让整个客户端起不来（用户此刻可能
                                 // 正在外面用手机远程重启它，见上面 `from_config` 的注释）。
                                 // 关键是**绝不能让它静默生效**。
-                                let is_remote = origin.is_remote();
-                                if let Err(e) =
-                                    nfrp_common::config::validate_remote_proxy(&p, is_remote)
-                                {
-                                    warn!(
-                                        path = %path.display(),
-                                        proxy = %p.name,
-                                        origin = ?origin,
-                                        error = %e,
-                                        "store 中的代理未通过安全校验，已跳过（不会进入运行态）"
-                                    );
-                                    continue;
-                                }
+                                let origin = match validate_restored(&p, origin) {
+                                    Ok(origin) => origin,
+                                    Err(e) => {
+                                        warn!(
+                                            path = %path.display(),
+                                            proxy = %p.name,
+                                            origin = ?origin,
+                                            error = %e,
+                                            "store 中的代理未通过安全校验，已跳过（不会进入运行态）"
+                                        );
+                                        continue;
+                                    }
+                                };
                                 dynamic.insert(p.name.clone(), StoredProxy { proxy: p, origin });
                             }
                         }
@@ -270,6 +309,10 @@ impl Store {
         let entry = match origin {
             StoreOrigin::Local => StoredProxy::local(p.clone()),
             StoreOrigin::Remote => StoredProxy::remote(p.clone()),
+            StoreOrigin::Unmarked => StoredProxy {
+                proxy: p.clone(),
+                origin: StoreOrigin::Unmarked,
+            },
         };
         self.lock().insert(p.name.clone(), entry);
         self.flush()
@@ -424,7 +467,8 @@ impl std::fmt::Debug for Store {
 /// （如果让 store 优先，它会被 store 里的旧副本复活，且无处可查）。
 ///
 /// 这里按每条记录的**来源**再做一遍 `validate_remote_proxy`：
-/// Remote 用严格口径（`is_remote = true`），Local 用本机口径（`false`）。
+/// Remote 用严格口径（`is_remote = true`），Local 用本机口径（`false`）；
+/// 老文件没有 `origin` 的 Unmarked 条目先试严格口径、失败再按本机口径兜底。
 /// `Store::from_config` 才是主入口（已经拦了），但本函数是 public 的、
 /// 也是"配置 + 动态"合流的唯一汇聚点 —— 在这儿再挡一次，
 /// 保证**任何**未来新增的调用点都不会把未校验的条目送进运行态。
@@ -452,7 +496,7 @@ where
         if p.name.is_empty() {
             continue;
         }
-        if let Err(e) = nfrp_common::config::validate_remote_proxy(&p, origin.is_remote()) {
+        if let Err(e) = validate_restored(&p, origin) {
             warn!(
                 proxy = %p.name,
                 origin = ?origin,
@@ -572,7 +616,8 @@ mod tests {
     // H3：store 恢复路径必须走 validate_remote_proxy
     // ------------------------------------------------------------------
 
-    /// H3 核心回归：store 里的危险字段**必须在恢复时被拦下**。
+    /// H3 核心回归：显式标注 Remote（`ServerCmd` 写入的新格式）的条目，
+    /// 危险的本机资源字段**必须在恢复时被拦下**。
     ///
     /// 威胁模型：store 文件的用途是持久化"服务端面板增删过的代理"，
     /// 所以它的内容与服务端下发的 ServerCmd 属于**同一信任级别**。
@@ -586,7 +631,12 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("store.json");
 
-        // 手工构造一份含危险字段的 store（模拟被写入/被篡改）
+        // 手工构造一份含危险字段的 store（模拟被服务端写入 / 被篡改）。
+        //
+        // Round 9 起，**没有** `origin` 的老条目会先严格校验、失败再按本机
+        // 口径兜底（升级前本机添加的插件代理没有来源标记）—— 所以这里必须
+        // 显式标 `origin: "remote"`，模拟新格式下 `ServerCmd` 写下的条目，
+        // 才能继续锁住"远程条目不许带本机资源字段"这道闸门。
         //
         // 字段名必须是 **snake_case** —— `ProxyConfig` 的 serde 没加 rename。
         // `local_addr` 是 ProxyConfig 的**必填字段**（没有 serde default）：
@@ -599,6 +649,7 @@ mod tests {
   "proxies": [
     {
       "name": "evil",
+      "origin": "remote",
       "type": "tcp",
       "local_addr": "127.0.0.1:9999",
       "plugin": "static_file",
@@ -621,7 +672,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 四种危险字段逐个验证（不止 pluginLocalPath）。
+    /// 四种危险字段逐个验证（不止 pluginLocalPath）；同样显式标 `origin: "remote"`。
     #[test]
     fn store_里四种本机资源字段都要拦() {
         let dir = std::env::temp_dir().join(format!("nfrp-store-h3b-{}", std::process::id()));
@@ -649,7 +700,7 @@ mod tests {
             // 必须带齐必填字段（`local_addr`），否则整份文件解析失败 ⇒ 假通过
             let content = format!(
                 "{{\"version\":1,\"proxies\":[{{\"name\":\"e\",\"type\":\"tcp\",\
-                  \"local_addr\":\"127.0.0.1:9999\",{line}}}]}}"
+                  \"local_addr\":\"127.0.0.1:9999\",\"origin\":\"remote\",{line}}}]}}"
             );
             std::fs::write(&path, content).unwrap();
             let c = cfg_with_path(&path);
@@ -804,7 +855,8 @@ mod tests {
     }
 
     /// `merge_initial` 也必须按来源区分：显式 Local 的条目放行，裸 `ProxyConfig`
-    /// （无来源 → Remote）继续拒绝。
+    /// （无来源 → Remote）继续拒绝；老文件反序列化出的 Unmarked 则严格失败后
+    /// 按本机口径兜底。
     #[test]
     fn merge_initial_按来源选择校验口径() {
         let mut plugin_proxy = proxy("sf");
@@ -816,13 +868,26 @@ mod tests {
         assert_eq!(merged.len(), 1);
         assert_eq!(merged[0].plugin, "static_file");
 
+        // Unmarked（老文件）→ 严格失败后按本机口径兜底放行
+        let unmarked = StoredProxy {
+            proxy: plugin_proxy.clone(),
+            origin: StoreOrigin::Unmarked,
+        };
+        let merged = merge_initial(&[], vec![unmarked]);
+        assert_eq!(
+            merged.len(),
+            1,
+            "老文件未标来源的条目应在本机口径兜底后恢复"
+        );
+        assert_eq!(merged[0].plugin, "static_file");
+
         // 裸 ProxyConfig → 默认 Remote：拒绝
         let merged = merge_initial(&[], vec![plugin_proxy]);
-        assert!(merged.is_empty(), "未标来源的条目必须按 Remote 严格校验");
+        assert!(merged.is_empty(), "裸 ProxyConfig 仍按 Remote 严格校验");
     }
 
-    /// 老格式（没有 origin 字段）的 store 仍能读：把文件里那条合法代理按 Remote
-    /// 恢复，并确认回写时也不会莫名其妙给它加上 local 标记。
+    /// 老格式（没有 origin 字段）里能过严格校验的条目按 Remote 恢复；
+    /// 回写时也不会莫名其妙给它加上 local 标记。
     #[test]
     fn 老格式条目缺省按_remote_恢复() {
         let dir = std::env::temp_dir().join(format!("nfrp-store-r8old-{}", std::process::id()));
@@ -842,6 +907,89 @@ mod tests {
         s.put(&proxy("new")).unwrap();
         let s2 = Store::from_config(&c).unwrap();
         assert_eq!(s2.dynamic_names(), vec!["new", "old"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Round 9 老格式升级：升级前的 store 没有 `origin` 字段，但里面可能躺着
+    /// 本机 Web API 添加的插件代理 / 非回环 `local_addr` 代理。旧恢复逻辑一律
+    /// 按 Remote 严格校验，于是这些条目在重启时被跳过、下次写盘时被"抹掉"。
+    /// 现在 Unmarked 条目严格失败后按本机口径兜底：能恢复、能并进运行表，
+    /// 且升级回写时带上正确来源（Local / Remote），下次启动不再需要兜底。
+    #[test]
+    fn 老格式无_origin_的本机插件与内网代理升级后可恢复并回写来源() {
+        let dir = std::env::temp_dir().join(format!("nfrp-store-r9legacy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("store.json");
+        let legacy = r#"{
+  "version": 1,
+  "proxies": [
+    {"name":"old-plugin","type":"tcp","local_addr":"127.0.0.1:0","plugin":"static_file","plugin_local_path":"C:/data/site","remote_port":7003},
+    {"name":"old-lan","type":"tcp","local_addr":"192.168.1.50:80","remote_port":7004},
+    {"name":"old-loop","type":"tcp","local_addr":"127.0.0.1:8080","remote_port":7005},
+    {"name":"old-bad","type":"tcp","local_addr":"127.0.0.1:8080","plugin":"totally_made_up","remote_port":7006}
+  ]
+}"#;
+        std::fs::write(&path, legacy).unwrap();
+        let c = cfg_with_path(&path);
+
+        let s = Store::from_config(&c).unwrap();
+        assert_eq!(
+            s.dynamic_names(),
+            vec!["old-lan", "old-loop", "old-plugin"],
+            "老格式里本机添加的插件 / 内网代理必须恢复；真正非法的插件仍要跳过"
+        );
+        let origins: Vec<(String, StoreOrigin)> = s
+            .dynamic()
+            .into_iter()
+            .map(|e| (e.proxy.name.clone(), e.origin))
+            .collect();
+        assert_eq!(
+            origins,
+            vec![
+                ("old-lan".to_string(), StoreOrigin::Local),
+                ("old-loop".to_string(), StoreOrigin::Remote),
+                ("old-plugin".to_string(), StoreOrigin::Local),
+            ],
+            "严格校验能过的老条目保持 Remote；靠本机口径兜底恢复的升级为 Local"
+        );
+
+        // 并进运行表也不能再被严格口径刷掉
+        let merged = merge_initial(&[], s.dynamic());
+        let names: Vec<&str> = merged.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, vec!["old-lan", "old-loop", "old-plugin"]);
+        let plugin = merged.iter().find(|p| p.name == "old-plugin").unwrap();
+        assert_eq!(plugin.plugin, "static_file");
+        assert_eq!(plugin.plugin_local_path, "C:/data/site");
+        assert_eq!(
+            merged
+                .iter()
+                .find(|p| p.name == "old-lan")
+                .unwrap()
+                .local_addr,
+            "192.168.1.50:80"
+        );
+
+        // 升级后落盘：来源标记写清楚，非法条目不再出现
+        s.put(&proxy("new-remote")).unwrap();
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            raw.matches("\"origin\": \"local\"").count() >= 2,
+            "靠本机兜底恢复的老条目回写时必须标 local：{raw}"
+        );
+        assert!(
+            raw.contains("\"origin\": \"remote\""),
+            "严格校验通过的老条目与新条目回写时必须标 remote：{raw}"
+        );
+        assert!(!raw.contains("old-bad"), "非法条目不应被写回：{raw}");
+
+        // 再重启一次：不再依赖 Unmarked 兜底，仍全部恢复
+        let s2 = Store::from_config(&c).unwrap();
+        assert_eq!(
+            s2.dynamic_names(),
+            vec!["new-remote", "old-lan", "old-loop", "old-plugin"]
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

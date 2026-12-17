@@ -259,6 +259,10 @@ async fn main() -> Result<()> {
             );
         }
         cfg.proxies = store::merge_initial(&cfg.proxies, restored);
+        // store 恢复发生在配置解析（`start` / `enabled` 过滤）**之后**，所以
+        // 这里必须按同一套规则再过滤一次：否则 `start` 没点名的动态代理、
+        // 或 `enabled = false` 的 store 条目会绕过过滤被注册/启动。
+        reapply_startup_filters(&mut cfg);
     }
 
     let cfg = Arc::new(cfg);
@@ -603,6 +607,17 @@ fn is_login_rejected(e: &anyhow::Error) -> bool {
         .any(|cause| cause.downcast_ref::<conn::LoginRejected>().is_some())
 }
 
+/// 在 store 恢复之后重新应用官方的 `start` / `enabled` 启动过滤。
+///
+/// 配置解析阶段（[`ClientConfig::load`] / `parse_client`）已经按这两个字段
+/// 过滤过一次，但 `store::merge_initial` 是在那之后才把动态代理并进
+/// `cfg.proxies` 的；不补这一刀，store 里的条目就能绕过 `start` 白名单和
+/// `enabled = false`。`apply_start_filter` 同时覆盖访客（空列表 = 不过滤）。
+fn reapply_startup_filters(cfg: &mut ClientConfig) {
+    cfg.apply_start_filter();
+    cfg.apply_enabled_filter();
+}
+
 /// 等 `stop` 信号；没启用 `[webServer]` 时（None）永远挂起。
 ///
 /// 先看**当前值**再等变化：`watch` 的 `changed()` 只等下一次变化，
@@ -622,6 +637,65 @@ async fn wait_stop(rx: &mut Option<tokio::sync::watch::Receiver<bool>>) {
 #[cfg(test)]
 mod startup_tests {
     use super::*;
+
+    fn proxy(name: &str) -> nfrp_common::config::ProxyConfig {
+        nfrp_common::config::ProxyConfig {
+            name: name.into(),
+            proxy_type: "tcp".into(),
+            local_addr: "127.0.0.1:8080".into(),
+            remote_port: 6000,
+            ..Default::default()
+        }
+    }
+
+    /// Round 9：`start` 在配置解析阶段就过滤了，而 store 是之后才恢复的。
+    /// 恢复后必须重新应用 `start`，否则没被点名的动态代理仍会被启动。
+    #[test]
+    fn start_过滤在_store_恢复之后仍然生效() {
+        let mut cfg = ClientConfig::default();
+        cfg.start = vec!["keep-config".into(), "keep-stored".into()];
+        cfg.proxies = vec![proxy("keep-config")];
+        cfg.proxies = store::merge_initial(
+            &cfg.proxies,
+            vec![proxy("keep-stored"), proxy("not-in-start")],
+        );
+        assert_eq!(
+            cfg.proxies.len(),
+            3,
+            "merge_initial 本身不负责 start 过滤；确认测试确实覆盖到恢复后的阶段"
+        );
+
+        reapply_startup_filters(&mut cfg);
+
+        let names: Vec<&str> = cfg.proxies.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["keep-config", "keep-stored"],
+            "store 恢复的未点名代理不得启动，已点名的必须保留"
+        );
+    }
+
+    /// Round 9：store 恢复出来的 `enabled = false` 代理同样不能启动；
+    /// 未写 / `enabled = true` 的照常保留。
+    #[test]
+    fn enabled_过滤在_store_恢复之后仍然生效() {
+        let mut cfg = ClientConfig::default();
+        let mut disabled = proxy("stored-disabled");
+        disabled.enabled = Some(false);
+        let mut enabled = proxy("stored-enabled");
+        enabled.enabled = Some(true);
+        cfg.proxies = store::merge_initial(&[], vec![proxy("stored-default"), disabled, enabled]);
+        assert_eq!(cfg.proxies.len(), 3);
+
+        reapply_startup_filters(&mut cfg);
+
+        let names: Vec<&str> = cfg.proxies.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["stored-default", "stored-enabled"],
+            "enabled = false 的 store 条目必须在恢复后被过滤掉"
+        );
+    }
 
     /// 开机自启回归：只有"服务端明确拒绝"才算致命，连不上必须继续重试。
     #[test]

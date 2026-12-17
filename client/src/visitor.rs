@@ -158,11 +158,22 @@ impl TunnelSession for p2p::P2PSession {
 type PunchFuture = Pin<Box<dyn Future<Output = Result<Arc<dyn TunnelSession>>> + Send>>;
 type PunchFn = Arc<dyn Fn() -> PunchFuture + Send + Sync>;
 
-/// 管理键：`(user, visitor name, target, secret_key, run_id)`。
+/// 管理键：`(user, visitor name, target, secret_key, route generation)`。
 ///
-/// `run_id` 随控制会话变化：重连后 `P2PRoute` / `PunchBus` 是新的，不能拿旧
-/// 会话的隧道与打洞上下文继续用。键里带 `run_id` 让新会话自然使用新 manager。
-type TunnelKey = (String, String, String, String, String);
+/// **不能拿 `run_id` 当会话代号**：控制连接重连时客户端会把上次的 `run_id`
+/// 原样带回去，服务端也沿用同一个值（官方 frpc/frps 的"替换旧会话"语义）。
+/// 但重连后 `P2PRoute` / `PunchBus` 已经是新建的一整套，旧 manager 手里的
+/// `PunchBus` 接收端早随旧控制连接没了。按 [`p2p::P2PRoute::generation`]
+/// 做键，才能保证新会话一定拿到新 manager；会话结束时还会按代号清理。
+type TunnelKey = (String, String, String, String, u64);
+
+/// 打洞失败后的最短重试间隔。
+///
+/// 配了 `fallbackTo` 时 `acquire` 在 `fallbackTimeoutMs` 内会反复重试；若每次
+/// 失败都立刻开下一轮，一个瞬时拒绝（例如 provider 还没上线）就能在 1 秒内
+/// 往控制连接灌上千个 `NatHoleVisitor`。固定 500ms 退避与上游 `openTunnel`
+/// 的轮询节奏一致。
+const FAILED_RETRY_BACKOFF: Duration = Duration::from_millis(500);
 
 enum TunnelState {
     Idle,
@@ -175,6 +186,8 @@ enum TunnelState {
     },
     Failed {
         error: String,
+        /// 下一次允许开始打洞的时刻（失败后 500ms）。
+        retry_at: tokio::time::Instant,
     },
 }
 
@@ -184,6 +197,8 @@ enum AcquireNext {
     Start(u64),
     Fail(String),
     TimedOut,
+    /// 打洞刚失败，等退避到点（或超时）后把 `Failed` 还原成 `Idle`。
+    RetryAt(tokio::time::Instant),
 }
 
 /// 单个 `(visitor, target, 会话)` 的后台 P2P 隧道状态机。
@@ -228,28 +243,53 @@ impl TunnelManager {
     ///
     /// * `timeout = Some(limit)`（配了 `fallbackTo`）：最多等 `limit`；超时把
     ///   打洞留给后台继续，返回带 `fallbackTimeoutMs` 字样的错误让调用方回退。
-    ///   期限内某次打洞失败会再试（与上游 `openTunnel` 每 500ms 轮询一致）。
-    /// * `timeout = None`（没配 fallback）：等首次打洞的结果，失败即返回该错误。
+    ///   期限内某次打洞失败会**退避 500ms** 再试（与上游 `openTunnel` 的轮询
+    ///   节奏一致）；所有等待者都受这个退避门控，不会在瞬时失败时把控制通道
+    ///   刷出上千个 `NatHoleVisitor`。
+    /// * `timeout = None`（没配 fallback）：等首次打洞的结果，失败即返回该错误；
+    ///   但 `Failed` 不再是永久缓存 —— 下一次 `acquire` 会在退避后重新打洞。
     async fn acquire(self: &Arc<Self>, timeout: Option<Duration>) -> Result<BoxStream> {
         let deadline = timeout.map(|d| tokio::time::Instant::now() + d);
+        // 本次 acquire 是否等过某次 Connecting：等来的 Failed 就是本次调用的
+        // 结果（无 fallback 时直接返回错误，而不是原地无限重打）；一进来就
+        // 看到 Failed 的，则是"上一次失败留下的、可按退避重试的状态"。
+        let mut waited_for: Option<u64> = None;
         loop {
             // 先订阅再查状态：状态变化与 changed 通知都在 state 锁内/之后发生，
             // 不会漏唤醒。
             let changed = self.changed.subscribe();
+            let now = tokio::time::Instant::now();
             let next = {
                 let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 match &*st {
                     TunnelState::Ready { session, .. } => AcquireNext::Ready(Arc::clone(session)),
-                    TunnelState::Connecting { .. } => AcquireNext::Wait,
-                    TunnelState::Failed { error } if timeout.is_none() => {
-                        AcquireNext::Fail(error.clone())
+                    TunnelState::Connecting { generation } => {
+                        waited_for = Some(*generation);
+                        AcquireNext::Wait
                     }
-                    TunnelState::Idle | TunnelState::Failed { .. } => {
-                        if deadline.is_some_and(|d| tokio::time::Instant::now() >= d) {
+                    TunnelState::Failed { error, retry_at } => {
+                        if waited_for.is_some() && timeout.is_none() {
+                            // 本次调用就是等这次失败的人：把错误交回去（调用方
+                            // 会回退中继）。状态保持 Failed，下一条连接来重试。
+                            AcquireNext::Fail(error.clone())
+                        } else if deadline.is_some_and(|d| now >= d) {
+                            AcquireNext::TimedOut
+                        } else if now < *retry_at {
+                            AcquireNext::RetryAt(*retry_at)
+                        } else {
+                            let generation = self.next_generation();
+                            *st = TunnelState::Connecting { generation };
+                            waited_for = Some(generation);
+                            AcquireNext::Start(generation)
+                        }
+                    }
+                    TunnelState::Idle => {
+                        if deadline.is_some_and(|d| now >= d) {
                             AcquireNext::TimedOut
                         } else {
                             let generation = self.next_generation();
                             *st = TunnelState::Connecting { generation };
+                            waited_for = Some(generation);
                             AcquireNext::Start(generation)
                         }
                     }
@@ -258,6 +298,7 @@ impl TunnelManager {
 
             match next {
                 AcquireNext::Ready(session) => {
+                    waited_for = None;
                     let opened = match deadline {
                         Some(d) => match tokio::time::timeout_at(d, session.open_stream()).await {
                             Ok(r) => r,
@@ -292,6 +333,24 @@ impl TunnelManager {
                 }
                 AcquireNext::Fail(error) => return Err(anyhow::anyhow!(error)),
                 AcquireNext::TimedOut => return Err(Self::timeout_error(timeout)),
+                AcquireNext::RetryAt(retry_at) => {
+                    // 退避到点或本次截止时间，先到者唤醒。多个等待者会一起
+                    // 醒来，但下面只有一个人能把 Failed 清成 Idle 并抢到
+                    // Connecting —— 下一次打洞因此被"门控"为每 500ms 至多一次。
+                    let wake = deadline.map_or(retry_at, |d| retry_at.min(d));
+                    tokio::time::sleep_until(wake).await;
+                    if deadline.is_some_and(|d| tokio::time::Instant::now() >= d) {
+                        return Err(Self::timeout_error(timeout));
+                    }
+                    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if matches!(
+                        &*st,
+                        TunnelState::Failed { retry_at: r, .. }
+                            if *r <= tokio::time::Instant::now()
+                    ) {
+                        *st = TunnelState::Idle;
+                    }
+                }
             }
         }
     }
@@ -321,6 +380,7 @@ impl TunnelManager {
             Err(e) => {
                 *st = TunnelState::Failed {
                     error: format!("{e:#}"),
+                    retry_at: tokio::time::Instant::now() + FAILED_RETRY_BACKOFF,
                 }
             }
         }
@@ -384,31 +444,13 @@ fn production_punch(route: &Arc<p2p::P2PRoute>, target: &str, secret_key: &str) 
     })
 }
 
-/// 取（或新建）该 visitor/target 在当前会话里的隧道管理器。
+/// 取（或新建）该 visitor/target 在当前 P2P 会话里的隧道管理器。
 fn tunnel_manager_for(
     route: &Arc<p2p::P2PRoute>,
     cfg: &VisitorConfig,
     user: &str,
     target: &str,
-    run_id: &str,
 ) -> Arc<TunnelManager> {
-    let key: TunnelKey = (
-        user.to_string(),
-        cfg.name.clone(),
-        target.to_string(),
-        cfg.secret_key.clone(),
-        run_id.to_string(),
-    );
-    let mut map = tunnel_managers().lock().unwrap_or_else(|e| e.into_inner());
-    // 同一 visitor/target 旧控制会话（run_id 不同）的 manager 不再复用；顺手
-    // 从表里摘掉，避免反复重连导致表无限增长（已在途的 Arc 不受影响）。
-    map.retain(|k, _| {
-        !(k.0 == key.0 && k.1 == key.1 && k.2 == key.2 && k.3 == key.3 && k.4 != key.4)
-    });
-    if let Some(existing) = map.get(&key) {
-        return Arc::clone(existing);
-    }
-
     #[cfg(test)]
     let punch = TEST_PUNCH
         .lock()
@@ -418,9 +460,48 @@ fn tunnel_manager_for(
     #[cfg(not(test))]
     let punch = production_punch(route, target, &cfg.secret_key);
 
+    tunnel_manager_for_with_punch(route, cfg, user, target, punch)
+}
+
+/// [`tunnel_manager_for`] 的可注入打洞版本（测试与生产共用同一套缓存逻辑）。
+fn tunnel_manager_for_with_punch(
+    route: &Arc<p2p::P2PRoute>,
+    cfg: &VisitorConfig,
+    user: &str,
+    target: &str,
+    punch: PunchFn,
+) -> Arc<TunnelManager> {
+    let key: TunnelKey = (
+        user.to_string(),
+        cfg.name.clone(),
+        target.to_string(),
+        cfg.secret_key.clone(),
+        route.generation,
+    );
+    let mut map = tunnel_managers().lock().unwrap_or_else(|e| e.into_inner());
+    // 同一 visitor/target 旧控制会话（route generation 不同）的 manager 不再
+    // 复用；顺手从表里摘掉，避免反复重连导致表无限增长（已在途的 Arc 不受影响）。
+    map.retain(|k, _| {
+        !(k.0 == key.0 && k.1 == key.1 && k.2 == key.2 && k.3 == key.3 && k.4 != key.4)
+    });
+    if let Some(existing) = map.get(&key) {
+        return Arc::clone(existing);
+    }
+
     let manager = Arc::new(TunnelManager::new(punch));
     map.insert(key, Arc::clone(&manager));
     manager
+}
+
+/// 控制会话结束时调用：丢掉该 [`p2p::P2PRoute::generation`] 名下的所有 manager。
+///
+/// 在途的打洞任务仍持有自己的 `Arc<TunnelManager>`（会自然跑完或超时），但
+/// 不会再被之后的连接取到；重连后的新 `P2PRoute` 自带新代号，必定重建。
+pub(crate) fn clear_tunnel_managers(generation: u64) {
+    tunnel_managers()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|k, _| k.4 != generation);
 }
 
 /// 启动一个 visitor：在配置的地址上监听，直到监听失败或进程退出。
@@ -742,8 +823,7 @@ async fn handle_user(
                     // 真正的 STUN/NatHole/打洞在独立后台任务里跑 —— 超时回退不会
                     // 取消打洞；建好的会话留在缓存里，下一条连接直接 `open_stream`
                     // 复用，不再重新 STUN/打洞。
-                    let manager =
-                        tunnel_manager_for(route, &cfg, user_id.as_str(), &target, &session.run_id);
+                    let manager = tunnel_manager_for(route, &cfg, user_id.as_str(), &target);
                     match manager.acquire(cfg.effective_fallback_timeout()).await {
                         Ok(stream) => {
                             // P2P 直连不是中继流：官方 xtcp visitor 的
@@ -920,6 +1000,7 @@ async fn transfer_to_fallback(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
 
     fn unique(prefix: &str) -> String {
         let nanos = std::time::SystemTime::now()
@@ -973,12 +1054,228 @@ mod tests {
         }
     }
 
+    /// 仅用于"打洞成功"断言的空隧道：`open_stream` 返回一条对端已关闭的流。
+    struct NoopTunnel;
+
+    impl TunnelSession for NoopTunnel {
+        fn open_stream(&self) -> Pin<Box<dyn Future<Output = Result<BoxStream>> + Send + '_>> {
+            Box::pin(async move {
+                let (stream, _peer) = tokio::io::duplex(1024);
+                Ok(Box::pin(stream) as BoxStream)
+            })
+        }
+    }
+
+    /// 记录调用次数的打洞：`online = false` 时立刻失败（模拟 provider 离线），
+    /// 否则返回一条空隧道。
+    fn switchable_punch(calls: Arc<AtomicUsize>, online: Arc<AtomicBool>) -> PunchFn {
+        Arc::new(move || {
+            let calls = calls.clone();
+            let online = online.clone();
+            Box::pin(async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                if !online.load(Ordering::SeqCst) {
+                    bail!("provider offline");
+                }
+                Ok(Arc::new(NoopTunnel) as Arc<dyn TunnelSession>)
+            })
+        })
+    }
+
+    /// Round 9：控制连接重连时服务端**沿用同一个 run_id**，但 P2PRoute /
+    /// PunchBus 已经换代。manager 若还按 run_id 缓存，重连后就会拿着旧
+    /// PunchBus 打洞并失败；必须按 P2PRoute 代号隔离，并在会话结束时清掉。
+    #[tokio::test]
+    async fn reconnect_same_run_id_rebuilds_manager_and_session_end_clears_it() {
+        let cc = nfrp_common::config::ClientConfig {
+            server_addr: "127.0.0.1".into(),
+            p2p_enable: true,
+            p2p_port: Some(12345),
+            ..Default::default()
+        };
+        let (route_old, _old_rx) = p2p::setup(&cc).await.expect("旧会话的 P2PRoute");
+        let (route_new, _new_rx) = p2p::setup(&cc).await.expect("新会话的 P2PRoute");
+        assert_ne!(
+            route_old.generation, route_new.generation,
+            "每次 setup 都必须分配新的 route generation"
+        );
+
+        let cfg = VisitorConfig {
+            name: unique("xtcp-reconnect"),
+            visitor_type: "xtcp".into(),
+            server_name: "target".into(),
+            secret_key: "sk".into(),
+            ..Default::default()
+        };
+        let target = "alice.target";
+        // 重连时客户端把上次服务端下发的 run_id 原样带回（服务端沿用），
+        // 所以两次会话的 run_id 相同 —— 旧代码据此命中了旧 manager。
+        let _same_run_id = "same-run-id-after-reconnect";
+
+        let old_calls = Arc::new(AtomicUsize::new(0));
+        let old_punch: PunchFn = {
+            let old_calls = old_calls.clone();
+            Arc::new(move || {
+                let old_calls = old_calls.clone();
+                Box::pin(async move {
+                    old_calls.fetch_add(1, Ordering::SeqCst);
+                    bail!("旧控制会话的 PunchBus 已关闭")
+                })
+            })
+        };
+        let old_manager =
+            tunnel_manager_for_with_punch(&route_old, &cfg, "alice", target, old_punch);
+        let old_err = old_manager
+            .acquire(None)
+            .await
+            .err()
+            .expect("旧会话打洞应失败");
+        assert!(old_err.to_string().contains("PunchBus"), "{old_err:#}");
+        assert_eq!(old_calls.load(Ordering::SeqCst), 1);
+
+        let new_calls = Arc::new(AtomicUsize::new(0));
+        let new_manager = tunnel_manager_for_with_punch(
+            &route_new,
+            &cfg,
+            "alice",
+            target,
+            switchable_punch(new_calls.clone(), Arc::new(AtomicBool::new(true))),
+        );
+        assert!(
+            !Arc::ptr_eq(&old_manager, &new_manager),
+            "run_id 相同也不能复用旧 P2PRoute 的 manager"
+        );
+        let _stream = new_manager
+            .acquire(None)
+            .await
+            .expect("新控制会话应使用新 P2PRoute 重新打洞并成功");
+        assert_eq!(new_calls.load(Ordering::SeqCst), 1);
+
+        // 会话结束：按 generation 清掉缓存；之后即使同一 route 再取也必须新建。
+        clear_tunnel_managers(route_new.generation);
+        let rebound = tunnel_manager_for_with_punch(
+            &route_new,
+            &cfg,
+            "alice",
+            target,
+            switchable_punch(
+                Arc::new(AtomicUsize::new(0)),
+                Arc::new(AtomicBool::new(true)),
+            ),
+        );
+        assert!(
+            !Arc::ptr_eq(&new_manager, &rebound),
+            "会话结束后 manager 缓存必须清空"
+        );
+    }
+
+    /// Round 9：没配 fallbackTo 时打洞失败不能被永久缓存 —— provider 恢复后
+    /// 下一次 acquire 必须在退避后重新发起打洞（新的 NatHoleVisitor）。
+    #[tokio::test]
+    async fn failed_punch_without_fallback_retries_on_next_acquire_with_backoff() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let online = Arc::new(AtomicBool::new(false));
+        let manager = Arc::new(TunnelManager::new(switchable_punch(
+            calls.clone(),
+            online.clone(),
+        )));
+
+        let first = manager
+            .acquire(None)
+            .await
+            .err()
+            .expect("provider 离线时首次打洞应失败");
+        assert!(first.to_string().contains("provider offline"), "{first:#}");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "失败后不得在同一个 acquire 里原地重打"
+        );
+
+        online.store(true, Ordering::SeqCst);
+        let started = std::time::Instant::now();
+        let _stream = tokio::time::timeout(Duration::from_secs(3), manager.acquire(None))
+            .await
+            .expect("等待重试超时：Failed 被永久缓存了")
+            .expect("provider 恢复后新一轮打洞应成功");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "下一次 acquire 必须重新发起一次打洞"
+        );
+        assert!(
+            started.elapsed() >= Duration::from_millis(400),
+            "重试前必须等待约 500ms 退避，实际 {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// Round 9：配了 fallbackTo 时，失败重试必须被 500ms 退避门控。
+    ///
+    /// 旧实现里一次瞬时失败会在 fallbackTimeoutMs 内立刻重开下一轮，1 秒能
+    /// 往控制连接发上千个 NatHoleVisitor。用调用次数（每次打洞 = 一个
+    /// NatHoleVisitor 请求）与相邻尝试间隔锁住"请求风暴"。
+    #[tokio::test]
+    async fn fallback_retry_is_gated_by_backoff_and_does_not_flood_requests() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let attempt_times = Arc::new(Mutex::new(Vec::<tokio::time::Instant>::new()));
+        let punch: PunchFn = {
+            let calls = calls.clone();
+            let attempt_times = attempt_times.clone();
+            Arc::new(move || {
+                let calls = calls.clone();
+                let attempt_times = attempt_times.clone();
+                Box::pin(async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    attempt_times
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(tokio::time::Instant::now());
+                    bail!("provider offline")
+                })
+            })
+        };
+        let manager = Arc::new(TunnelManager::new(punch));
+
+        // 多个等待者同时抢：也只能由一个任务按退避节奏发起下一次打洞。
+        let mut tasks = Vec::new();
+        for _ in 0..4 {
+            let manager = Arc::clone(&manager);
+            tasks.push(tokio::spawn(async move {
+                manager
+                    .acquire(Some(Duration::from_millis(1200)))
+                    .await
+                    .map(|_| ())
+            }));
+        }
+        for task in tasks {
+            assert!(
+                task.await.expect("acquire 任务 panic").is_err(),
+                "fallbackTimeoutMs 到期应返回超时错误"
+            );
+        }
+
+        let count = calls.load(Ordering::SeqCst);
+        assert!(
+            (2..=4).contains(&count),
+            "1.2 秒内应只发 2~4 次打洞请求（旧实现是上千次），实际 {count}"
+        );
+        let times = attempt_times.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(times.len(), count);
+        for pair in times.windows(2) {
+            let gap = pair[1].duration_since(pair[0]);
+            assert!(
+                gap >= Duration::from_millis(400),
+                "相邻两次失败尝试必须间隔约 500ms，实际 {gap:?}"
+            );
+        }
+    }
+
     /// Round 8：P2P 打洞（这里用假打洞模拟 STUN/NatHole 总耗时 > fallbackTimeoutMs）
     /// 必须在后台继续：首条连接按 fallbackTimeoutMs 快速回退到 fallbackTo；
     /// 后台建好的隧道随后被下一条本地连接复用，且只打洞一次。
     #[tokio::test]
     async fn slow_punch_falls_back_then_reuses_background_tunnel() {
-        use std::sync::atomic::{AtomicBool, AtomicUsize};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
 

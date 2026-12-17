@@ -10,7 +10,7 @@
 
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
-use nfrp_common::{config::ClientConfig, util};
+use nfrp_common::config::ClientConfig;
 use tokio::{io::AsyncWriteExt, net::TcpStream};
 use tracing::{info, warn};
 
@@ -46,6 +46,20 @@ impl Monitor {
             if p.health_check_type.is_empty() {
                 continue;
             }
+            // 与上游 `client/proxy/proxy_wrapper.go` 一致：
+            // `HealthCheck.Type != "" && LocalPort > 0` 才创建健康检查。
+            // 插件代理（static_file / http_proxy 等）不监听本地端口，配置里
+            // 常见 `local_addr = "127.0.0.1:0"`；去探 0 端口必然失败，会把
+            // 本来正常的插件代理误判成不健康。端口为 0 / 缺失时直接跳过，
+            // 不登记状态（缺失即视为健康）。
+            if local_addr_port(&p.local_addr).unwrap_or(0) == 0 {
+                info!(
+                    proxy = %p.name,
+                    local_addr = %p.local_addr,
+                    "健康检查已跳过：本机端口为 0（插件代理不监听本地端口，与上游 LocalPort > 0 一致）"
+                );
+                continue;
+            }
             // 键用**配置里的原始 `name`**（不带 `{user}.` 前缀）。
             // 服务端回包里的名字前缀策略各实现不一致，统一在这里剥掉再查。
             let wire = p.name.clone();
@@ -53,6 +67,9 @@ impl Monitor {
 
             let mon = m.clone();
             let p = p.clone();
+            // 官方把 `dnsServer` 设成全局 resolver；本机健康检查解析
+            // `local_addr` 里的主机名时也要跟随它（IP 字面量不受影响）。
+            let dns_server = cfg.dns_server.clone();
             let interval = Duration::from_secs(p.health_check_interval_s.max(1));
             let timeout = Duration::from_secs(p.health_check_timeout_s.max(1));
             tokio::spawn(async move {
@@ -66,10 +83,11 @@ impl Monitor {
                                 &p.health_check_url,
                                 &p.health_check_http_headers,
                                 timeout,
+                                &dns_server,
                             )
                             .await
                         }
-                        _ => probe_tcp(&p.local_addr, timeout).await,
+                        _ => probe_tcp(&p.local_addr, timeout, &dns_server).await,
                     };
                     mon.record(&wire, &p.name, ok, p.health_check_max_failed.max(1));
                 }
@@ -122,15 +140,36 @@ impl Monitor {
     }
 }
 
+/// 从 `local_addr`（`host:port` / `[v6]:port`）里取出端口。
+///
+/// 只做字符串解析，不做 DNS：健康检查是否启用取决于配置里的本地端口，
+/// 与上游 `LocalPort > 0` 同口径。空串 / 无端口 / 非法端口返回 `None`，
+/// 上层按 0 处理（跳过探测）。
+fn local_addr_port(addr: &str) -> Option<u16> {
+    let addr = addr.trim();
+    let port = if let Some(rest) = addr.strip_prefix('[') {
+        rest.split_once("]:")?.1
+    } else {
+        addr.rsplit_once(':')?.1
+    };
+    port.parse().ok()
+}
+
 /// TCP 探测：能连上就算活着（不发送任何数据，避免污染服务）。
-async fn probe_tcp(addr: &str, timeout: Duration) -> bool {
-    let Ok(resolved) = util::resolve_addr(addr).await else {
+async fn probe_tcp(addr: &str, timeout: Duration, dns_server: &str) -> bool {
+    let Ok(addrs) = nfrp_common::dns::resolve_all_with(dns_server, addr).await else {
         return false;
     };
-    tokio::time::timeout(timeout, TcpStream::connect(resolved))
-        .await
-        .map(|r| r.is_ok())
-        .unwrap_or(false)
+    // 依次尝试全部 A/AAAA 答案；首个不可达不应让整个探测判死。
+    let fut = async {
+        for resolved in addrs {
+            if TcpStream::connect(resolved).await.is_ok() {
+                return true;
+            }
+        }
+        false
+    };
+    tokio::time::timeout(timeout, fut).await.unwrap_or(false)
 }
 
 /// HTTP 探测：**只有 2xx 才算活着**。
@@ -151,26 +190,42 @@ async fn probe_http(
     path: &str,
     headers: &[nfrp_common::config::HttpHeader],
     timeout: Duration,
+    dns_server: &str,
 ) -> bool {
-    let Ok(resolved) = util::resolve_addr(addr).await else {
+    let Ok(addrs) = nfrp_common::dns::resolve_all_with(dns_server, addr).await else {
         return false;
     };
     let fut = async {
-        let mut s = TcpStream::connect(resolved).await.ok()?;
-        let req = build_probe_request(path, headers);
-        s.write_all(req.as_bytes()).await.ok()?;
-        let mut buf = [0u8; 64];
-        // 只读状态行就够了，没必要把整个响应读完
-        let n = tokio::io::AsyncReadExt::read(&mut s, &mut buf).await.ok()?;
-        let head = String::from_utf8_lossy(&buf[..n]).to_string();
-        let code = head.split_whitespace().nth(1)?.parse::<u16>().ok()?;
-        // 严格 2xx，与官方 doHTTPCheck 一致
-        Some((200..300).contains(&code))
+        for resolved in addrs {
+            let Ok(mut s) = TcpStream::connect(resolved).await else {
+                continue;
+            };
+            let req = build_probe_request(path, headers);
+            if s.write_all(req.as_bytes()).await.is_err() {
+                continue;
+            }
+            let mut buf = [0u8; 64];
+            // 只读状态行就够了，没必要把整个响应读完
+            let Ok(n) = tokio::io::AsyncReadExt::read(&mut s, &mut buf).await else {
+                continue;
+            };
+            let head = String::from_utf8_lossy(&buf[..n]).to_string();
+            let Some(code) = head
+                .split_whitespace()
+                .nth(1)
+                .and_then(|c| c.parse::<u16>().ok())
+            else {
+                continue;
+            };
+            // 严格 2xx，与官方 doHTTPCheck 一致
+            if (200..300).contains(&code) {
+                return true;
+            }
+            // 非 2xx 也换下一个地址试（可能是其中一个后端/地址族不可用）。
+        }
+        false
     };
-    tokio::time::timeout(timeout, fut)
-        .await
-        .unwrap_or(Some(false))
-        .unwrap_or(false)
+    tokio::time::timeout(timeout, fut).await.unwrap_or(false)
 }
 
 /// 拼一次 HTTP 探测请求。
@@ -215,6 +270,7 @@ fn build_probe_request(path: &str, headers: &[nfrp_common::config::HttpHeader]) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nfrp_common::config::ProxyConfig;
 
     // ------------------------------------------------------------------
     // 探测请求构造（对齐官方 HTTPHeaders）
@@ -353,6 +409,67 @@ mod tests {
         }
     }
 
+    /// Round 9：插件代理的 `local_addr` 端口为 0 时不能去探 0 端口。
+    /// 上游只在 `LocalPort > 0` 时才创建 health monitor；探 `127.0.0.1:0`
+    /// 必然失败，会让本来健康的插件代理被摘掉。
+    #[tokio::test]
+    async fn plugin_proxy_with_zero_local_port_is_not_probed_unhealthy() {
+        let mut cfg = ClientConfig::default();
+        cfg.proxies.push(ProxyConfig {
+            name: "plugin-zero".into(),
+            proxy_type: "tcp".into(),
+            local_addr: "127.0.0.1:0".into(),
+            plugin: "static_file".into(),
+            plugin_local_path: "C:/data/site".into(),
+            health_check_type: "tcp".into(),
+            health_check_interval_s: 1,
+            health_check_timeout_s: 1,
+            health_check_max_failed: 1,
+            ..Default::default()
+        });
+
+        let m = Monitor::start(&cfg);
+        assert!(
+            !m.lock().contains_key("plugin-zero"),
+            "端口为 0 的代理不该启动健康检查探测"
+        );
+        assert!(m.is_healthy("plugin-zero"));
+        // 等过一个探测周期：若仍去探 127.0.0.1:0，这里会变成不健康。
+        tokio::time::sleep(Duration::from_millis(1300)).await;
+        assert!(
+            m.is_healthy("plugin-zero"),
+            "端口为 0 的插件代理不能因为探不到 127.0.0.1:0 而变不健康"
+        );
+    }
+
+    /// 端口为正数的普通代理仍要正常登记健康检查，跳过逻辑不能扩大化。
+    #[tokio::test]
+    async fn positive_local_port_still_gets_health_monitor() {
+        let mut cfg = ClientConfig::default();
+        cfg.proxies.push(ProxyConfig {
+            name: "normal-tcp".into(),
+            proxy_type: "tcp".into(),
+            local_addr: "127.0.0.1:8080".into(),
+            health_check_type: "tcp".into(),
+            ..Default::default()
+        });
+        let m = Monitor::start(&cfg);
+        assert!(
+            m.lock().contains_key("normal-tcp"),
+            "非 0 端口的代理必须照常登记探测状态"
+        );
+    }
+
+    #[test]
+    fn local_addr_port_parses_v4_v6_and_missing() {
+        assert_eq!(local_addr_port("127.0.0.1:0"), Some(0));
+        assert_eq!(local_addr_port("[::1]:0"), Some(0));
+        assert_eq!(local_addr_port("localhost:8080"), Some(8080));
+        assert_eq!(local_addr_port("[::1]:9000"), Some(9000));
+        assert_eq!(local_addr_port(""), None);
+        assert_eq!(local_addr_port("127.0.0.1"), None);
+    }
+
     #[test]
     fn unknown_proxy_is_healthy() {
         // 没配健康检查的代理不该被拦住
@@ -392,7 +509,7 @@ mod tests {
     #[tokio::test]
     async fn tcp_probe_detects_dead_ports() {
         // 端口几乎不可能有人监听
-        assert!(!probe_tcp("127.0.0.1:1", Duration::from_millis(200)).await);
+        assert!(!probe_tcp("127.0.0.1:1", Duration::from_millis(200), "").await);
     }
 
     #[tokio::test]
@@ -406,7 +523,7 @@ mod tests {
                 }
             }
         });
-        assert!(probe_tcp(&addr.to_string(), Duration::from_secs(2)).await);
+        assert!(probe_tcp(&addr.to_string(), Duration::from_secs(2), "").await);
     }
 
     #[tokio::test]
@@ -425,7 +542,7 @@ mod tests {
             }
         });
         assert!(
-            !probe_http(&addr.to_string(), "/", &[], Duration::from_secs(2)).await,
+            !probe_http(&addr.to_string(), "/", &[], Duration::from_secs(2), "").await,
             "500 不能算健康"
         );
     }
@@ -444,6 +561,85 @@ mod tests {
                     .await;
             }
         });
-        assert!(probe_http(&addr.to_string(), "/healthz", &[], Duration::from_secs(2)).await);
+        assert!(
+            probe_http(
+                &addr.to_string(),
+                "/healthz",
+                &[],
+                Duration::from_secs(2),
+                ""
+            )
+            .await
+        );
+    }
+
+    /// 最小 UDP DNS 应答器：任意 A 查询都回 127.0.0.1，AAAA 回空。
+    async fn spawn_mock_dns_loopback() -> std::net::SocketAddr {
+        let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = sock.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 4096];
+            loop {
+                let Ok((n, peer)) = sock.recv_from(&mut buf).await else {
+                    break;
+                };
+                let query = &buf[..n];
+                if query.len() < 12 {
+                    continue;
+                }
+                let mut pos = 12;
+                while pos < query.len() && query[pos] != 0 {
+                    pos += 1 + query[pos] as usize;
+                }
+                if pos + 5 > query.len() {
+                    continue;
+                }
+                let qtype = u16::from_be_bytes([query[pos + 1], query[pos + 2]]);
+                let question = &query[12..pos + 5];
+                let answer = qtype == 1;
+                let mut resp = Vec::new();
+                resp.extend_from_slice(&query[..2]);
+                resp.extend_from_slice(&0x8180u16.to_be_bytes());
+                resp.extend_from_slice(&1u16.to_be_bytes());
+                resp.extend_from_slice(&(if answer { 1u16 } else { 0u16 }).to_be_bytes());
+                resp.extend_from_slice(&0u16.to_be_bytes());
+                resp.extend_from_slice(&0u16.to_be_bytes());
+                resp.extend_from_slice(question);
+                if answer {
+                    resp.extend_from_slice(&[0xC0, 0x0C]);
+                    resp.extend_from_slice(&1u16.to_be_bytes());
+                    resp.extend_from_slice(&1u16.to_be_bytes());
+                    resp.extend_from_slice(&60u32.to_be_bytes());
+                    resp.extend_from_slice(&4u16.to_be_bytes());
+                    resp.extend_from_slice(&[127, 0, 0, 1]);
+                }
+                let _ = sock.send_to(&resp, peer).await;
+            }
+        });
+        addr
+    }
+
+    /// 回归（Round 9）：健康检查解析 `local_addr` 里的主机名时也要跟随
+    /// `dnsServer`；原先走系统 resolver，只在自定义 DNS 里可解析的本地目标
+    /// 会被误判成不健康。
+    #[tokio::test]
+    async fn tcp_probe_uses_configured_dns_server() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let live = l.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = l.accept().await {
+                drop(stream);
+            }
+        });
+        let dns = spawn_mock_dns_loopback().await;
+        assert!(
+            probe_tcp(
+                &format!("health-dns-only.invalid:{}", live.port()),
+                Duration::from_secs(2),
+                &dns.to_string()
+            )
+            .await,
+            "配了 dnsServer 时，健康检查必须能解析只在自定义 DNS 里的主机名"
+        );
     }
 }
