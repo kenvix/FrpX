@@ -16,7 +16,7 @@ use crate::{
     observability::{self, Metrics},
     p2p::P2PHub,
     pool::ClientState,
-    vhost::VhostTable,
+    vhost::{VhostKind, VhostTable},
     visitor::VisitorTable,
 };
 use nfrp_common::nlink::session::ConnectionId;
@@ -452,6 +452,153 @@ impl Registry {
             self.reclaim_suspended(e);
         }
         n
+    }
+
+    /// 当前正在等待 NLink 续传的会话数（测试 / 观测用）。
+    pub fn suspended_count(&self) -> usize {
+        self.suspended
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
+    }
+
+    /// 全新登录（不是 NLink 续传）时，回收属于同一客户端身份的暂停会话。
+    ///
+    /// 客户端断线后旧 `ClientState` 会带着监听器、端口、域名和 visitor 记录
+    /// 在 `suspended` 里等 `resume_ttl`（默认 30s，最长 600s）。若客户端进程
+    /// 重启或续传失败（token 失效 / 传输参数变化），新控制连接不会命中
+    /// `take_suspended_if`，而是走全新登录；此时旧会话若还留着，新会话的
+    /// `NewProxy` 会撞上"端口 / 域名已被占用"，而客户端收到失败回执后不会
+    /// 重试 —— 等旧会话 TTL 到期把监听器收掉，隧道就永久断了。
+    ///
+    /// 这里按身份回收：同一 `user` 下 `client_id` 相同（固定 clientId 的
+    /// 重启 / 续传失败）或 `run_id` 相同（同一会话标识重登）。不同身份的
+    /// 进程重启由 [`Self::reclaim_suspended_conflicts`] 在资源冲突时兜底。
+    ///
+    /// 只在"本次没有成功续传"的分支调用，因此不会碰合法 NLink 续传的会话。
+    /// 返回实际回收的会话数。
+    pub fn reclaim_suspended_for_login(&self, user: &str, client_id: &str, run_id: &str) -> usize {
+        let entries: Vec<SuspendedSession> = {
+            let mut g = self.suspended.lock().unwrap_or_else(|e| e.into_inner());
+            let ids: Vec<ConnectionId> = g
+                .iter()
+                .filter(|(_, e)| e.user == user && (e.client_id == client_id || e.run_id == run_id))
+                .map(|(id, _)| *id)
+                .collect();
+            ids.into_iter().filter_map(|id| g.remove(&id)).collect()
+        };
+        let n = entries.len();
+        for e in entries {
+            self.reclaim_suspended(e);
+        }
+        n
+    }
+
+    /// 新会话的 `NewProxy` 与暂停会话遗留的资源冲突时，回收**真正占着冲突资源**
+    /// 的暂停会话。
+    ///
+    /// 为什么需要它：客户端默认 `client_id` 是 `client-{pid}`、`run_id` 每次
+    /// 进程启动都新生成；重启后新登录与旧暂停会话的 `user` 可能相同，但
+    /// `client_id` / `run_id` 都变了 —— 仅靠 [`Self::reclaim_suspended_for_login`]
+    /// 无法识别。这里只在 `NewProxy` 实际失败后调用，并且只回收与本次
+    /// `NewProxy` 争用同一端口 / 域名 / visitor 名的暂停会话，不影响只是
+    /// 暂时离线、资源不冲突的其他会话。
+    ///
+    /// 先清掉已过期的暂停会话（它们本就不该再挡路），返回值包含这部分。
+    /// 调用方只有在返回 `> 0` 时才应重试注册（避免无意义的重复尝试）。
+    pub fn reclaim_suspended_conflicts(
+        &self,
+        cfg: &nfrp_common::config::ServerConfig,
+        m: &nfrp_common::frp::msg::NewProxy,
+    ) -> usize {
+        let mut reclaimed = self.sweep_suspended();
+        let candidates: Vec<(ConnectionId, Arc<ClientState>)> = {
+            let g = self.suspended.lock().unwrap_or_else(|e| e.into_inner());
+            g.iter().map(|(id, e)| (*id, e.client.clone())).collect()
+        };
+        let mut conflicting: Vec<ConnectionId> = Vec::new();
+        for (id, client) in &candidates {
+            if self.suspended_conflicts_with(client, cfg, m) {
+                conflicting.push(*id);
+            }
+        }
+        if conflicting.is_empty() {
+            return reclaimed;
+        }
+        let entries: Vec<SuspendedSession> = {
+            let mut g = self.suspended.lock().unwrap_or_else(|e| e.into_inner());
+            conflicting.iter().filter_map(|id| g.remove(id)).collect()
+        };
+        for e in entries {
+            self.reclaim_suspended(e);
+            reclaimed += 1;
+        }
+        reclaimed
+    }
+
+    /// 暂停会话 `client` 是否占着与 `m` 冲突的资源。
+    ///
+    /// 判据分别镜像 `reserve_port` / `VhostTable::register` / `VisitorTable::register`
+    /// 的冲突分支；只读，不修改任何表。
+    fn suspended_conflicts_with(
+        &self,
+        client: &Arc<ClientState>,
+        cfg: &nfrp_common::config::ServerConfig,
+        m: &nfrp_common::frp::msg::NewProxy,
+    ) -> bool {
+        match m.proxy_type.as_str() {
+            "tcp" | "udp" => {
+                if m.remote_port == 0 {
+                    return false;
+                }
+                let ports = self.ports.lock().unwrap_or_else(|e| e.into_inner());
+                ports
+                    .get(&m.remote_port)
+                    .is_some_and(|pg| pg.members.iter().any(|b| same_client(&b.client, client)))
+            }
+            "http" | "https" | "tcpmux" => {
+                let kind = match m.proxy_type.as_str() {
+                    "http" => VhostKind::Http,
+                    "https" => VhostKind::Https,
+                    _ => VhostKind::TcpMux,
+                };
+                let mut domains: Vec<String> = m
+                    .custom_domains
+                    .iter()
+                    .map(|d| d.trim().to_ascii_lowercase())
+                    .filter(|d| !d.is_empty())
+                    .collect();
+                if !m.subdomain.is_empty() && !cfg.subdomain_host.is_empty() {
+                    domains.push(format!(
+                        "{}.{}",
+                        m.subdomain.trim().to_ascii_lowercase(),
+                        cfg.subdomain_host.trim().to_ascii_lowercase()
+                    ));
+                }
+                if domains.is_empty() {
+                    return false;
+                }
+                let locations: Vec<String> = match kind {
+                    VhostKind::TcpMux => vec![String::new()],
+                    _ if m.locations.is_empty() => vec!["/".to_string()],
+                    _ => m.locations.clone(),
+                };
+                let Some(table) = self.vhosts() else {
+                    return false;
+                };
+                domains.iter().any(|domain| {
+                    table
+                        .conflicting_owners(domain, kind, &locations)
+                        .iter()
+                        .any(|owner| same_client(owner, client))
+                })
+            }
+            "stcp" | "xtcp" | "sudp" => self
+                .visitors
+                .get(&m.proxy_name)
+                .is_some_and(|e| same_client(&e.client, client)),
+            _ => false,
+        }
     }
 
     /// 续传过期 / 被拒绝时回收资源。
@@ -1287,12 +1434,16 @@ mod tests {
     /// 注意上面的 [`client`] 传的是**空 user**，所以既有的组测试
     /// （都视为同一租户）行为不变。
     fn client_with_user(user: &str, run_id: &str) -> Arc<ClientState> {
+        client_with_identity(user, run_id, run_id)
+    }
+
+    fn client_with_identity(user: &str, client_id: &str, run_id: &str) -> Arc<ClientState> {
         let (tx, rx) = mpsc::unbounded_channel::<CtrlCmd>();
         std::mem::forget(rx);
         let (conn, backlog, proxy) = ServerLimits::default().per_client();
         Arc::new(ClientState::new(
             run_id.into(),
-            run_id.into(),
+            client_id.into(),
             user.into(),
             tx,
             Duration::from_secs(60),
@@ -1306,6 +1457,31 @@ mod tests {
             proxy,
             "127.0.0.1".parse::<std::net::IpAddr>().unwrap(),
         ))
+    }
+
+    fn insert_client(registry: &Registry, client: &Arc<ClientState>) {
+        let slot = registry.insert(client.clone()).expect("登记客户端");
+        client.set_limit_guard(Some(slot));
+    }
+
+    /// 把已登记且资源就绪的客户端转成 `suspended` 条目（等价控制连接断开时
+    /// `handle_control` 做的 detach + set_suspended + suspend）。
+    fn suspend_now(registry: &Registry, client: Arc<ClientState>) -> ConnectionId {
+        let run_id = client.run_id();
+        let detached = registry.detach(&run_id).expect("detach 在线客户端");
+        assert!(Arc::ptr_eq(&detached, &client));
+        client.set_suspended(true);
+        let sid = ConnectionId::random();
+        let entry = SuspendedSession {
+            client: client.clone(),
+            slot: client.take_limit_guard(),
+            run_id,
+            user: client.user.clone(),
+            client_id: client.client_id.clone(),
+            expires_at: Instant::now() + Duration::from_secs(60),
+        };
+        assert!(registry.suspend(sid, entry), "暂停会话应能登记");
+        sid
     }
 
     #[test]
@@ -2342,5 +2518,211 @@ mod tests {
             None,
             "被踢会话的绑定必须清掉"
         );
+    }
+
+    /// Round 6：全新登录只回收「同 user 且（同 client_id 或同 run_id）」的
+    /// 暂停会话；其他用户 / 其他客户端 / 仍在等待合法续传的会话不受影响。
+    #[test]
+    fn reclaim_suspended_for_login_matches_identity_only() {
+        let r = Registry::unlimited();
+
+        let a = client_with_identity("alice", "cid-shared", "run-a");
+        insert_client(&r, &a);
+        let slot = a.reserve_proxy().expect("代理名额");
+        a.add_proxy("a.p".into(), Some(39301), slot);
+        assert_eq!(
+            r.reserve_port(39301, "", "", "a.p", a.clone()).unwrap(),
+            PortClaim::Fresh
+        );
+        r.metrics().proxies_active.inc();
+        suspend_now(&r, a.clone());
+
+        let b = client_with_identity("alice", "cid-other", "run-b");
+        insert_client(&r, &b);
+        let slot = b.reserve_proxy().expect("代理名额");
+        b.add_proxy("b.p".into(), Some(39302), slot);
+        assert_eq!(
+            r.reserve_port(39302, "", "", "b.p", b.clone()).unwrap(),
+            PortClaim::Fresh
+        );
+        r.metrics().proxies_active.inc();
+        suspend_now(&r, b.clone());
+
+        let c = client_with_identity("bob", "cid-shared", "run-c");
+        insert_client(&r, &c);
+        let slot = c.reserve_proxy().expect("代理名额");
+        c.add_proxy("c.p".into(), Some(39303), slot);
+        assert_eq!(
+            r.reserve_port(39303, "", "", "c.p", c.clone()).unwrap(),
+            PortClaim::Fresh
+        );
+        r.metrics().proxies_active.inc();
+        suspend_now(&r, c.clone());
+
+        assert_eq!(r.suspended_count(), 3);
+
+        // 同 user + 同 client_id（固定 clientId 的重启 / 续传失败）：只回收 a。
+        assert_eq!(
+            r.reclaim_suspended_for_login("alice", "cid-shared", "run-new"),
+            1
+        );
+        assert_eq!(r.suspended_count(), 2);
+        assert!(a.is_stopped());
+        assert!(!b.is_stopped() && b.is_suspended());
+        assert!(!c.is_stopped() && c.is_suspended());
+        assert!(!r.reserved_ports().contains(&39301), "a 的端口应随会话回收");
+        assert!(r.reserved_ports().contains(&39302));
+        assert!(r.reserved_ports().contains(&39303));
+
+        // 同 user + 同 run_id（failed resume）：回收 b；bob 的同 client_id 不受影响。
+        assert_eq!(
+            r.reclaim_suspended_for_login("alice", "different-cid", "run-b"),
+            1
+        );
+        assert!(b.is_stopped());
+        assert!(!c.is_stopped());
+        assert_eq!(r.suspended_count(), 1);
+        assert!(r.reserved_ports().contains(&39303));
+
+        // 不同 user 即使 client_id 相同也不能回收。
+        assert_eq!(
+            r.reclaim_suspended_for_login("alice", "cid-shared", "run-z"),
+            0
+        );
+        assert_eq!(r.suspended_count(), 1);
+    }
+
+    /// Round 6：冲突回收只碰「真正占着本次 NewProxy 冲突资源」的暂停会话
+    /// （端口 / vhost 域名 / visitor 名），不影响资源不冲突的其他暂停会话。
+    #[test]
+    fn reclaim_suspended_conflicts_only_reclaims_the_conflicting_owner() {
+        use crate::visitor::VisitorEntry;
+
+        let r = Registry::unlimited();
+        let table = Arc::new(VhostTable::default());
+        r.attach_vhosts(table.clone());
+        let cfg = nfrp_common::config::ServerConfig::default();
+
+        // a：占着本次要重新注册的 tcp 端口。
+        let a = client_with_identity("alice", "cid-a", "run-a");
+        insert_client(&r, &a);
+        let slot = a.reserve_proxy().expect("代理名额");
+        a.add_proxy("alice.pa".into(), Some(39401), slot);
+        assert_eq!(
+            r.reserve_port(39401, "", "", "alice.pa", a.clone())
+                .unwrap(),
+            PortClaim::Fresh
+        );
+        r.metrics().proxies_active.inc();
+        suspend_now(&r, a.clone());
+
+        // b：另一个端口，与本次 NewProxy 无关。
+        let b = client_with_identity("alice", "cid-b", "run-b");
+        insert_client(&r, &b);
+        let slot = b.reserve_proxy().expect("代理名额");
+        b.add_proxy("alice.pb".into(), Some(39402), slot);
+        assert_eq!(
+            r.reserve_port(39402, "", "", "alice.pb", b.clone())
+                .unwrap(),
+            PortClaim::Fresh
+        );
+        r.metrics().proxies_active.inc();
+        suspend_now(&r, b.clone());
+
+        let port_conflict = nfrp_common::frp::msg::NewProxy {
+            proxy_name: "alice.pa".into(),
+            proxy_type: "tcp".into(),
+            remote_port: 39401,
+            ..Default::default()
+        };
+        assert_eq!(r.reclaim_suspended_conflicts(&cfg, &port_conflict), 1);
+        assert!(a.is_stopped());
+        assert!(!b.is_stopped(), "只应回收占着冲突端口的 a");
+        assert_eq!(r.suspended_count(), 1);
+        assert!(!r.reserved_ports().contains(&39401));
+        assert!(r.reserved_ports().contains(&39402));
+
+        // 不冲突的 NewProxy 不应回收 b。
+        let unrelated = nfrp_common::frp::msg::NewProxy {
+            proxy_name: "alice.new".into(),
+            proxy_type: "tcp".into(),
+            remote_port: 39403,
+            ..Default::default()
+        };
+        assert_eq!(r.reclaim_suspended_conflicts(&cfg, &unrelated), 0);
+        assert!(!b.is_stopped());
+        assert_eq!(r.suspended_count(), 1);
+
+        // vhost：暂停会话仍占着域名，只有同域名 + 同 kind + 同路径的新路由
+        // 才会触发回收。
+        let v = client_with_identity("alice", "cid-v", "run-v");
+        insert_client(&r, &v);
+        let slot = v.reserve_proxy().expect("代理名额");
+        v.add_proxy("alice.site".into(), None, slot);
+        table
+            .register(Arc::new(crate::vhost::VhostRoute {
+                proxy_name: "alice.site".into(),
+                client: v.clone(),
+                domain: "restart.example".into(),
+                locations: vec!["/".into()],
+                http_user: String::new(),
+                http_pwd: String::new(),
+                route_by_http_user: String::new(),
+                rewrite_host: String::new(),
+                req_headers: Default::default(),
+                resp_headers: Default::default(),
+                kind: VhostKind::Http,
+            }))
+            .expect("注册旧 vhost 路由");
+        r.metrics().proxies_active.inc();
+        suspend_now(&r, v.clone());
+
+        let http_other_domain = nfrp_common::frp::msg::NewProxy {
+            proxy_name: "alice.site2".into(),
+            proxy_type: "http".into(),
+            custom_domains: vec!["other.example".into()],
+            ..Default::default()
+        };
+        assert_eq!(r.reclaim_suspended_conflicts(&cfg, &http_other_domain), 0);
+        assert!(!v.is_stopped(), "不同域名不应回收暂停会话");
+
+        let http_conflict = nfrp_common::frp::msg::NewProxy {
+            proxy_name: "alice.site2".into(),
+            proxy_type: "http".into(),
+            custom_domains: vec!["restart.example".into()],
+            ..Default::default()
+        };
+        assert_eq!(r.reclaim_suspended_conflicts(&cfg, &http_conflict), 1);
+        assert!(v.is_stopped());
+        assert!(table
+            .lookup("restart.example", "/", None, VhostKind::Http)
+            .is_none());
+
+        // visitor：同名 stcp 记录冲突时回收旧会话。
+        let s = client_with_identity("alice", "cid-s", "run-s");
+        insert_client(&r, &s);
+        let slot = s.reserve_proxy().expect("代理名额");
+        s.add_proxy("alice.sec".into(), None, slot);
+        r.visitors
+            .register(VisitorEntry {
+                proxy_name: "alice.sec".into(),
+                secret_key: "sk".into(),
+                allow_users: vec![],
+                provider_user: "alice".into(),
+                client: s.clone(),
+                proxy_type: "stcp".into(),
+            })
+            .expect("注册旧 visitor 记录");
+        r.metrics().proxies_active.inc();
+        suspend_now(&r, s.clone());
+
+        let stcp_conflict = nfrp_common::frp::msg::NewProxy {
+            proxy_name: "alice.sec".into(),
+            proxy_type: "stcp".into(),
+            ..Default::default()
+        };
+        assert_eq!(r.reclaim_suspended_conflicts(&cfg, &stcp_conflict), 1);
+        assert!(s.is_stopped());
+        assert!(r.visitors.get("alice.sec").is_none());
     }
 }

@@ -390,6 +390,49 @@ impl VhostTable {
         let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         g.exact.contains_key(host) || g.wildcard.values().any(|v| !v.is_empty())
     }
+
+    /// 与一条**待注册**路由（域名 + 类型 + 路径集合）冲突的现有路由归属客户端。
+    ///
+    /// 判据与 [`Self::register`] 的冲突分支一致：同一个域名键（精确 / 通配
+    /// 后缀）、同一种 [`VhostKind`]，且路径集合有交集。这里不比较客户端身份
+    /// （调用方只关心"暂停中的旧会话是否还占着这个域名"），所以即使
+    /// `route_by_http_user` 相同 / 不同都视为冲突 —— 跨所有者时
+    /// `same_scope` 不豁免冲突，与注册路径一致。
+    ///
+    /// 只读：不修改路由表，不获取除 `inner` 之外的任何锁。
+    pub fn conflicting_owners(
+        &self,
+        domain: &str,
+        kind: VhostKind,
+        locations: &[String],
+    ) -> Vec<Arc<ClientState>> {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let list = if let Some(suffix) = domain.strip_prefix("*.") {
+            g.wildcard.get(suffix)
+        } else {
+            g.exact.get(domain)
+        };
+        let Some(list) = list else {
+            return Vec::new();
+        };
+        let mut owners: Vec<Arc<ClientState>> = Vec::new();
+        for existing in list {
+            if existing.kind != kind {
+                continue;
+            }
+            let duplicate = existing
+                .locations
+                .iter()
+                .any(|a| locations.iter().any(|b| a == b));
+            if !duplicate {
+                continue;
+            }
+            if !owners.iter().any(|o| Arc::ptr_eq(o, &existing.client)) {
+                owners.push(existing.client.clone());
+            }
+        }
+        owners
+    }
 }
 #[cfg(test)]
 pub(crate) mod tests {

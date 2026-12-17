@@ -349,6 +349,17 @@ pub(super) async fn handle_control(
             (sess.client, None)
         }
         None => {
+            // 全新登录（没有命中 NLink 续传）：旧进程重启或续传失败留下的
+            // 暂停会话还占着端口 / 域名 / visitor 名。按身份先回收同一
+            // 客户端的暂停会话，避免紧随其后的 `NewProxy` 撞上"已被占用"。
+            let reclaimed = registry.reclaim_suspended_for_login(&login.user, &client_id, &run_id);
+            if reclaimed > 0 {
+                info!(
+                    client_id = %nfrp_common::util::LogSafe(&client_id),
+                    reclaimed,
+                    "全新登录回收了同身份的暂停会话（重启 / 续传失败），已释放其端口与域名"
+                );
+            }
             let slot = match registry.insert(fresh_client.clone()) {
                 Some(slot) => slot,
                 None => {
@@ -778,7 +789,58 @@ async fn handle_new_proxy(
         .await?;
         return Ok(());
     }
-    let resp = match register_proxy(cfg, registry, client, &m).await {
+    let outcome = match register_proxy(cfg, registry, client, &m).await {
+        Ok(outcome) => Ok(outcome),
+        Err(first_err) => {
+            // 新会话（非 NLink 续传）的第一次注册撞上暂停会话遗留的端口 /
+            // 域名 / visitor 名：回收真正占着冲突资源的旧会话后重试一次。
+            //
+            // 为什么必须在这里兜底：客户端收到 `NewProxyResp.error` 后只会
+            // 记日志，不会重试；旧暂停会话到 TTL 才被回收，那时监听器已经
+            // 关闭，而新客户端还在心跳 —— 隧道会一直断到下次重连。
+            // 只回收与本次 `NewProxy` 冲突的暂停会话，不影响其他正在等待
+            // 续传的客户端；续传命中（`is_resumed_session()`）走原路径。
+            let reclaimed = if client.is_resumed_session() {
+                0
+            } else {
+                registry.reclaim_suspended_conflicts(cfg, &m)
+            };
+            if reclaimed == 0 {
+                Err(first_err)
+            } else {
+                info!(
+                    proxy = %name,
+                    reclaimed,
+                    first_error = %first_err,
+                    "新会话注册撞上暂停会话遗留资源，已回收旧会话并重试"
+                );
+                // 旧监听器是 `AbortHandle::abort()` 异步回收的：任务要等到
+                // 下一次被 poll 才 drop socket，立刻重新 bind 同一端口可能
+                // 仍得到 EADDRINUSE。让出调度并短暂重试，最多约 200ms。
+                let mut last_err = first_err;
+                let mut registered = None;
+                for attempt in 0..10 {
+                    match register_proxy(cfg, registry, client, &m).await {
+                        Ok(outcome) => {
+                            registered = Some(outcome);
+                            break;
+                        }
+                        Err(e) => {
+                            last_err = e;
+                            if attempt + 1 < 10 {
+                                tokio::time::sleep(Duration::from_millis(20)).await;
+                            }
+                        }
+                    }
+                }
+                match registered {
+                    Some(outcome) => Ok(outcome),
+                    None => Err(last_err),
+                }
+            }
+        }
+    };
+    let resp = match outcome {
         Ok(outcome) => {
             if !outcome.adopted {
                 registry.metrics().proxies_total.inc();
@@ -1020,45 +1082,749 @@ pub(super) fn bounded_resume_detail(names: &[String], budget: usize) -> Vec<u8> 
 /// **不能用 `serde_json::to_string(m)`**：`metas` / `headers` 等是
 /// `HashMap`，每次构造的随机种子不同，序列化顺序会变 —— 同一份配置两次
 /// 算出的字符串不同，续传就永远复用不了，随后重新 bind 直接 `EADDRINUSE`。
-/// 这里把所有集合排序后再拼接，保证跨进程、跨重启稳定。
+/// 这里把所有集合排序后再做结构化序列化，保证跨进程、跨重启稳定。
+///
+/// 之前是 `format!` 拼接：map 用 `&` 连接 `k=v`、list 用 `,` 连接，且
+/// 键 / 值 / 元素都不转义。于是 `headers={"a":"b","c":"d"}` 与
+/// `headers={"a":"b&c=d"}` 都得到 `a=b&c=d`；`allow_users=["a","b"]` 与
+/// `["a,b"]` 都得到 `a,b`；`locations=["/a","/b"]` 与 `["/a,b"]` 都得到
+/// `/a,/b`。续传时 `register_proxy` 会误判配置未变而 `adopted`，继续复用
+/// 旧监听器 / 旧 vhost 路由（旧 header 改写、旧 locations、旧 allow_users）。
+///
+/// 现在改用「排序后的结构 + `serde_json`」：JSON 字符串自带引号 / 转义，
+/// map 与 list 有明确的容器边界，不同字段再也不会拼出同一个串。字段集合
+/// 与旧实现一一对应（只是编码方式变了，判据语义不变）。
 pub(super) fn proxy_signature(m: &nfrp_common::frp::msg::NewProxy) -> String {
-    fn sorted_map(m: &std::collections::HashMap<String, String>) -> String {
-        let mut kv: Vec<(&String, &String)> = m.iter().collect();
-        kv.sort();
-        kv.into_iter()
-            .map(|(k, v)| format!("{k}={v}"))
-            .collect::<Vec<_>>()
-            .join("&")
+    use std::collections::BTreeMap;
+
+    #[derive(serde::Serialize)]
+    struct CanonicalProxy<'a> {
+        proxy_name: &'a str,
+        proxy_type: &'a str,
+        use_encryption: bool,
+        use_compression: bool,
+        bandwidth_limit: &'a str,
+        bandwidth_limit_mode: &'a str,
+        group: &'a str,
+        group_key: &'a str,
+        metas: BTreeMap<&'a str, &'a str>,
+        annotations: BTreeMap<&'a str, &'a str>,
+        remote_port: u16,
+        custom_domains: Vec<&'a str>,
+        subdomain: &'a str,
+        locations: Vec<&'a str>,
+        http_user: &'a str,
+        http_pwd: &'a str,
+        host_header_rewrite: &'a str,
+        headers: BTreeMap<&'a str, &'a str>,
+        response_headers: BTreeMap<&'a str, &'a str>,
+        route_by_http_user: &'a str,
+        multiplexer: &'a str,
+        sk: &'a str,
+        allow_users: Vec<&'a str>,
     }
-    fn sorted_vec(v: &[String]) -> String {
-        let mut v = v.to_vec();
-        v.sort();
-        v.join(",")
+
+    fn sorted_map(m: &std::collections::HashMap<String, String>) -> BTreeMap<&str, &str> {
+        // BTreeMap 会把键按字典序排好，不受 HashMap 迭代顺序影响。
+        m.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect()
     }
-    format!(
-        "name={}\0type={}\0enc={}\0comp={}\0bw={}\0bwmode={}\0group={}\0gkey={}\0metas={}\0ann={}\0port={}\0domains={}\0sub={}\0locations={}\0http_user={}\0http_pwd={}\0host={}\0headers={}\0resp_headers={}\0route_user={}\0mux={}\0sk={}\0allow={}",
-        m.proxy_name,
-        m.proxy_type,
-        m.use_encryption,
-        m.use_compression,
-        m.bandwidth_limit,
-        m.bandwidth_limit_mode,
-        m.group,
-        m.group_key,
-        sorted_map(&m.metas),
-        sorted_map(&m.annotations),
-        m.remote_port,
-        sorted_vec(&m.custom_domains),
-        m.subdomain,
-        sorted_vec(&m.locations),
-        m.http_user,
-        m.http_pwd,
-        m.host_header_rewrite,
-        sorted_map(&m.headers),
-        sorted_map(&m.response_headers),
-        m.route_by_http_user,
-        m.multiplexer,
-        m.sk,
-        sorted_vec(&m.allow_users),
-    )
+    fn sorted_vec(v: &[String]) -> Vec<&str> {
+        let mut out: Vec<&str> = v.iter().map(String::as_str).collect();
+        out.sort_unstable();
+        out
+    }
+
+    serde_json::to_string(&CanonicalProxy {
+        proxy_name: &m.proxy_name,
+        proxy_type: &m.proxy_type,
+        use_encryption: m.use_encryption,
+        use_compression: m.use_compression,
+        bandwidth_limit: &m.bandwidth_limit,
+        bandwidth_limit_mode: &m.bandwidth_limit_mode,
+        group: &m.group,
+        group_key: &m.group_key,
+        metas: sorted_map(&m.metas),
+        annotations: sorted_map(&m.annotations),
+        remote_port: m.remote_port,
+        custom_domains: sorted_vec(&m.custom_domains),
+        subdomain: &m.subdomain,
+        locations: sorted_vec(&m.locations),
+        http_user: &m.http_user,
+        http_pwd: &m.http_pwd,
+        host_header_rewrite: &m.host_header_rewrite,
+        headers: sorted_map(&m.headers),
+        response_headers: sorted_map(&m.response_headers),
+        route_by_http_user: &m.route_by_http_user,
+        multiplexer: &m.multiplexer,
+        sk: &m.sk,
+        allow_users: sorted_vec(&m.allow_users),
+    })
+    .expect("NewProxy 的规范字段都是可 JSON 序列化的基本类型")
+}
+
+#[cfg(test)]
+mod tests {
+    //! Round 6 回归：重启 / 失败续传回收暂停会话；续传指纹的边界字符碰撞。
+    //!
+    //! 用真实的 `handle_control` + duplex 控制连接驱动 NLink `resume` 分支：
+    //! 首连注册 → 断开（进入 `Registry::suspended`）→ 新连接重登 / 续传，
+    //! 断言新会话能重新注册同一端口 / 域名，且 NLink 合法续传路径不受影响。
+
+    use super::*;
+    use crate::{
+        pool::{ClientState, CtrlCmd},
+        vhost::{VhostKind, VhostTable},
+    };
+    use nfrp_common::{
+        frp::{
+            conn::{ConnEvent, FrpConn, NLinkState},
+            msg::{FrpMessage, Login, NewProxy, NewProxyResp},
+            WireVersion,
+        },
+        nlink::{
+            session::{ConnectionId, TraceId},
+            Caps, CAP_RESUME,
+        },
+        security::Role,
+    };
+    use std::{collections::HashMap, sync::Arc};
+    use tokio::{
+        sync::mpsc,
+        task::JoinHandle,
+        time::{timeout, Duration},
+    };
+
+    fn test_cfg(vhost_http_port: Option<u16>) -> Arc<ServerConfig> {
+        Arc::new(ServerConfig {
+            bind_addr: "127.0.0.1".into(),
+            nlink: nfrp_common::nlink::ServerNLinkConfig {
+                enable: true,
+                features: vec!["resume".into()],
+                resume_ttl: 60,
+                ..Default::default()
+            },
+            vhost_http_port,
+            ..Default::default()
+        })
+    }
+
+    fn test_registry(cfg: &Arc<ServerConfig>) -> Arc<Registry> {
+        let registry = Arc::new(Registry::unlimited());
+        registry.set_nlink(Arc::new(crate::nlink::NLinkRuntime::from_config(
+            cfg,
+            "round6-test-secret",
+        )));
+        registry
+    }
+
+    fn nlink_state(session: ConnectionId, resume: bool, resume_token: Option<&str>) -> NLinkState {
+        let mut st = NLinkState::new(Caps(CAP_RESUME), session, TraceId::random());
+        st.resume = resume;
+        st.resume_token = resume_token.map(str::to_string);
+        st
+    }
+
+    /// 一条已进入 `handle_control` 的服务端会话 + 对应的测试客户端连接。
+    struct Session {
+        task: JoinHandle<Result<()>>,
+        conn: FrpConn,
+    }
+
+    async fn spawn_session(
+        cfg: &Arc<ServerConfig>,
+        registry: &Arc<Registry>,
+        run_id: &str,
+        user: &str,
+        client_id: &str,
+        st: NLinkState,
+    ) -> Session {
+        let (server_io, client_io) = tokio::io::duplex(64 * 1024);
+        let mut server = FrpConn::new(Box::pin(server_io), WireVersion::V1);
+        let mut client = FrpConn::new(Box::pin(client_io), WireVersion::V1);
+        // 握手阶段由 conn.rs 写进 conn.nlink()；这里直接构造等价状态。
+        server.enable_nlink(st.clone());
+        client.enable_nlink(st);
+        let login = Login {
+            user: user.to_string(),
+            client_id: client_id.to_string(),
+            ..Default::default()
+        };
+        let task = tokio::spawn(handle_control(
+            server,
+            login,
+            run_id.to_string(),
+            false,
+            Default::default(),
+            WireVersion::V1,
+            "127.0.0.1:40000".parse().unwrap(),
+            Role::unrestricted(),
+            cfg.clone(),
+            registry.clone(),
+            None,
+        ));
+        Session { task, conn: client }
+    }
+
+    impl Session {
+        /// 发送一条 `NewProxy`，跳过扩展帧，等对应的 `NewProxyResp`。
+        async fn proxy(&mut self, m: NewProxy) -> NewProxyResp {
+            self.conn
+                .send_msg(&FrpMessage::NewProxy(m))
+                .await
+                .expect("发送 NewProxy");
+            timeout(Duration::from_secs(5), async {
+                loop {
+                    match self.conn.recv_event().await.expect("读取控制消息") {
+                        ConnEvent::NLink(_) => continue,
+                        ConnEvent::Msg(msg) => match *msg {
+                            FrpMessage::NewProxyResp(r) => return r,
+                            other => panic!("等待 NewProxyResp 时收到 {}", other.name()),
+                        },
+                        ConnEvent::Closed => panic!("收到 NewProxyResp 前控制连接已关闭"),
+                    }
+                }
+            })
+            .await
+            .expect("等待 NewProxyResp 超时")
+        }
+
+        /// 关闭客户端一侧控制连接，等 `handle_control` 退出。
+        ///
+        /// 开了 `resume` 的会话此时会进入 `Registry::suspended`（TTL 内保留
+        /// 监听器 / 端口 / 路由 / visitor），正是本组回归的起点。
+        async fn close(self) {
+            let Session { task, conn } = self;
+            drop(conn);
+            timeout(Duration::from_secs(5), task)
+                .await
+                .expect("控制任务未在超时内退出")
+                .expect("控制任务 panic")
+                .expect("handle_control 应正常返回");
+        }
+    }
+
+    async fn wait_registered(registry: &Registry, run_id: &str) -> Arc<ClientState> {
+        for _ in 0..400 {
+            if let Some(c) = registry.get(run_id) {
+                return c;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("客户端 {run_id} 未在超时内登记");
+    }
+
+    fn free_tcp_port() -> u16 {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").expect("取临时端口");
+        let port = l.local_addr().unwrap().port();
+        drop(l);
+        port
+    }
+
+    fn tcp_proxy(name: &str, port: u16) -> NewProxy {
+        NewProxy {
+            proxy_name: name.into(),
+            proxy_type: "tcp".into(),
+            remote_port: port,
+            ..Default::default()
+        }
+    }
+
+    /// 固定 `client_id` 重启（新 run_id / 新 session id）：登录时按身份回收
+    /// 旧暂停会话，新会话在同一端口上的 `NewProxy` 直接成功。
+    #[tokio::test]
+    async fn fixed_client_id_restart_within_ttl_reclaims_suspended_port() {
+        let cfg = test_cfg(None);
+        let registry = test_registry(&cfg);
+        let port = free_tcp_port();
+
+        let old_run = "run-fixed-old";
+        let mut old = spawn_session(
+            &cfg,
+            &registry,
+            old_run,
+            "alice",
+            "fixed-client",
+            nlink_state(ConnectionId::random(), true, None),
+        )
+        .await;
+        let resp = old.proxy(tcp_proxy("alice.web", port)).await;
+        assert!(resp.error.is_empty(), "首连注册应成功：{}", resp.error);
+        let old_client = wait_registered(&registry, old_run).await;
+
+        old.close().await;
+        assert_eq!(registry.suspended_count(), 1, "断线后应进入暂停等待续传");
+        assert!(old_client.is_suspended());
+        assert!(registry.get(old_run).is_none());
+        assert!(
+            registry.reserved_ports().contains(&port),
+            "暂停期间端口应保留给旧监听器"
+        );
+
+        let new_run = "run-fixed-new";
+        let mut new = spawn_session(
+            &cfg,
+            &registry,
+            new_run,
+            "alice",
+            "fixed-client",
+            nlink_state(ConnectionId::random(), true, None),
+        )
+        .await;
+        let new_client = wait_registered(&registry, new_run).await;
+        assert_eq!(
+            registry.suspended_count(),
+            0,
+            "同 client_id 的全新登录应在登记前回收旧暂停会话"
+        );
+        assert!(
+            old_client.is_stopped(),
+            "旧暂停会话的监听器 / 端口必须已回收"
+        );
+
+        let resp = new.proxy(tcp_proxy("alice.web", port)).await;
+        assert!(
+            resp.error.is_empty(),
+            "重启后同一端口必须能重新注册：{}",
+            resp.error
+        );
+        assert!(new_client.has_proxy("alice.web"));
+        assert!(registry.reserved_ports().contains(&port));
+        registry.remove(new_run);
+        new.close().await;
+    }
+
+    /// 续传失败（一次性令牌无效）但 run_id / client_id 相同：不能把旧的
+    /// 暂停会话留在表里与新会话并存；全新登录必须回收它，`NewProxy` 才能
+    /// 重新注册同一端口。
+    #[tokio::test]
+    async fn failed_resume_same_run_id_reclaims_suspended_session() {
+        let cfg = test_cfg(None);
+        let registry = test_registry(&cfg);
+        let port = free_tcp_port();
+
+        let run_id = "run-resume-failed";
+        let mut old = spawn_session(
+            &cfg,
+            &registry,
+            run_id,
+            "alice",
+            "fixed-client",
+            nlink_state(ConnectionId::random(), true, None),
+        )
+        .await;
+        let resp = old.proxy(tcp_proxy("alice.web", port)).await;
+        assert!(resp.error.is_empty(), "首连注册应成功：{}", resp.error);
+        let old_client = wait_registered(&registry, run_id).await;
+        old.close().await;
+        assert_eq!(registry.suspended_count(), 1);
+
+        // 客户端带错一次性令牌回来（session id 是新的 / 或旧 session 的
+        // 令牌校验失败）：`resumed_session == None`，按全新登录处理。
+        let mut retry = spawn_session(
+            &cfg,
+            &registry,
+            run_id,
+            "alice",
+            "fixed-client",
+            nlink_state(ConnectionId::random(), true, Some("bogus-resume-token")),
+        )
+        .await;
+        let retry_client = wait_registered(&registry, run_id).await;
+        assert_eq!(
+            registry.suspended_count(),
+            0,
+            "failed resume 后的全新登录应回收同 run_id 的暂停会话"
+        );
+        assert!(old_client.is_stopped());
+
+        let resp = retry.proxy(tcp_proxy("alice.web", port)).await;
+        assert!(
+            resp.error.is_empty(),
+            "failed resume 后必须能用同一端口重新注册：{}",
+            resp.error
+        );
+        assert!(retry_client.has_proxy("alice.web"));
+        registry.remove(run_id);
+        retry.close().await;
+    }
+
+    /// 合法 NLink 续传仍要沿用同一个 `ClientState` / 监听器 / 端口：
+    /// 同一 session id、同配置的 `NewProxy` 必须被 `adopted`，不重复计数、
+    /// 不重新 bind，也不能被新加的"全新登录回收"误伤。
+    #[tokio::test]
+    async fn valid_nlink_resume_still_adopts_existing_listener() {
+        let cfg = test_cfg(None);
+        let registry = test_registry(&cfg);
+        let port = free_tcp_port();
+        let session = ConnectionId::random();
+
+        let old_run = "run-valid-old";
+        let mut old = spawn_session(
+            &cfg,
+            &registry,
+            old_run,
+            "alice",
+            "cid-valid",
+            nlink_state(session, true, None),
+        )
+        .await;
+        let resp = old.proxy(tcp_proxy("alice.web", port)).await;
+        assert!(resp.error.is_empty(), "首连注册应成功：{}", resp.error);
+        let old_client = wait_registered(&registry, old_run).await;
+        assert_eq!(registry.metrics().proxies_total.get(), 1);
+        old.close().await;
+        assert_eq!(registry.suspended_count(), 1);
+
+        // 同一 client_id + 同一 session id 带 resume 回来：命中 NLink 续传。
+        let new_run = "run-valid-new";
+        let mut resumed = spawn_session(
+            &cfg,
+            &registry,
+            new_run,
+            "alice",
+            "cid-valid",
+            nlink_state(session, true, None),
+        )
+        .await;
+        let resumed_client = wait_registered(&registry, new_run).await;
+        assert_eq!(registry.suspended_count(), 0);
+        assert!(
+            Arc::ptr_eq(&resumed_client, &old_client),
+            "续传必须复用同一个 ClientState / 监听器"
+        );
+        assert!(resumed_client.is_resumed_session());
+        assert!(!old_client.is_stopped());
+
+        let resp = resumed.proxy(tcp_proxy("alice.web", port)).await;
+        assert!(
+            resp.error.is_empty(),
+            "续传后同配置注册应成功：{}",
+            resp.error
+        );
+        assert_eq!(
+            registry.metrics().proxies_total.get(),
+            1,
+            "adopted 的代理不能重复计入 proxies_total"
+        );
+        assert_eq!(registry.metrics().proxies_active.get(), 1);
+        assert!(resumed_client.has_proxy("alice.web"));
+        assert!(resumed_client.is_resumed_session());
+        registry.remove(new_run);
+        resumed.close().await;
+    }
+
+    /// 真正重启（默认 client_id 随 pid 变、run_id / session id 全新）：登录时
+    /// 身份不匹配，但 `NewProxy` 撞上旧暂停会话的端口时必须回收旧会话并
+    /// 重试注册；不能像审计复现那样一直报"端口已被占用"到 TTL 之后。
+    #[tokio::test]
+    async fn random_identity_restart_conflicting_port_reclaims_and_retries() {
+        let cfg = test_cfg(None);
+        let registry = test_registry(&cfg);
+        let port = free_tcp_port();
+
+        let old_run = "run-pid-old";
+        let mut old = spawn_session(
+            &cfg,
+            &registry,
+            old_run,
+            "alice",
+            "client-1001",
+            nlink_state(ConnectionId::random(), true, None),
+        )
+        .await;
+        let resp = old.proxy(tcp_proxy("alice.web", port)).await;
+        assert!(resp.error.is_empty(), "首连注册应成功：{}", resp.error);
+        let old_client = wait_registered(&registry, old_run).await;
+        old.close().await;
+        assert_eq!(registry.suspended_count(), 1);
+
+        let new_run = "run-pid-new";
+        let mut new = spawn_session(
+            &cfg,
+            &registry,
+            new_run,
+            "alice",
+            "client-2002",
+            nlink_state(ConnectionId::random(), true, None),
+        )
+        .await;
+        let new_client = wait_registered(&registry, new_run).await;
+        assert_eq!(
+            registry.suspended_count(),
+            1,
+            "身份不同时，登录阶段不应误回收仍可能续传的旧会话"
+        );
+        assert!(old_client.is_suspended());
+
+        let resp = new.proxy(tcp_proxy("alice.web", port)).await;
+        assert!(
+            resp.error.is_empty(),
+            "新会话撞上暂停会话端口时，回收旧会话并重试后应成功：{}",
+            resp.error
+        );
+        assert_eq!(registry.suspended_count(), 0);
+        assert!(old_client.is_stopped(), "冲突的旧暂停会话必须被回收");
+        assert!(new_client.has_proxy("alice.web"));
+        assert!(registry.reserved_ports().contains(&port));
+        registry.remove(new_run);
+        new.close().await;
+    }
+
+    /// 同上的 vhost 版本：随机身份重启后重新注册被暂停会话占用的域名，
+    /// 应回收旧会话并把路由改挂到新客户端（不是继续把流量给旧对象）。
+    #[tokio::test]
+    async fn random_identity_restart_conflicting_vhost_reclaims_and_routes_to_new_client() {
+        let cfg = test_cfg(Some(18080));
+        let registry = test_registry(&cfg);
+        let table = Arc::new(VhostTable::default());
+        registry.attach_vhosts(table.clone());
+        let domain = "restart-vhost.example";
+        let m = NewProxy {
+            proxy_name: "alice.site".into(),
+            proxy_type: "http".into(),
+            custom_domains: vec![domain.into()],
+            ..Default::default()
+        };
+
+        let old_run = "run-vhost-old";
+        let mut old = spawn_session(
+            &cfg,
+            &registry,
+            old_run,
+            "alice",
+            "client-vh-old",
+            nlink_state(ConnectionId::random(), true, None),
+        )
+        .await;
+        let resp = old.proxy(m.clone()).await;
+        assert!(
+            resp.error.is_empty(),
+            "首个 vhost 注册应成功：{}",
+            resp.error
+        );
+        let old_client = wait_registered(&registry, old_run).await;
+        let route = table
+            .lookup(domain, "/", None, VhostKind::Http)
+            .expect("旧路由应存在")
+            .0;
+        assert!(Arc::ptr_eq(&route.client, &old_client));
+        old.close().await;
+        assert_eq!(registry.suspended_count(), 1);
+
+        let new_run = "run-vhost-new";
+        let mut new = spawn_session(
+            &cfg,
+            &registry,
+            new_run,
+            "alice",
+            "client-vh-new",
+            nlink_state(ConnectionId::random(), true, None),
+        )
+        .await;
+        let new_client = wait_registered(&registry, new_run).await;
+        assert_eq!(registry.suspended_count(), 1);
+
+        let resp = new.proxy(m).await;
+        assert!(
+            resp.error.is_empty(),
+            "新会话撞上暂停会话域名时，回收旧会话并重试后应成功：{}",
+            resp.error
+        );
+        assert_eq!(registry.suspended_count(), 0);
+        assert!(old_client.is_stopped());
+        let route = table
+            .lookup(domain, "/", None, VhostKind::Http)
+            .expect("新路由应存在")
+            .0;
+        assert!(
+            Arc::ptr_eq(&route.client, &new_client),
+            "域名路由必须改挂到新会话，不能继续指向被回收的旧对象"
+        );
+        registry.remove(new_run);
+        new.close().await;
+    }
+
+    /// 续传指纹：`headers` / `response_headers` / `locations` / `allow_users`
+    /// 里的 `&` `=` `,` 不能让两种不同配置得到同一个指纹。
+    #[test]
+    fn proxy_signature_is_collision_free_for_delimited_fields() {
+        let base = NewProxy {
+            proxy_name: "alice.web".into(),
+            proxy_type: "http".into(),
+            remote_port: 28080,
+            custom_domains: vec!["collision.example".into()],
+            ..Default::default()
+        };
+
+        // headers={"a":"b","c":"d"} vs headers={"a":"b&c=d"}
+        let mut old_headers = base.clone();
+        old_headers.headers = HashMap::from([
+            ("a".to_string(), "b".to_string()),
+            ("c".to_string(), "d".to_string()),
+        ]);
+        let mut new_headers = base.clone();
+        new_headers.headers = HashMap::from([("a".to_string(), "b&c=d".to_string())]);
+        assert_ne!(
+            proxy_signature(&old_headers),
+            proxy_signature(&new_headers),
+            "headers 的 & / = 不得与多个键值对碰撞"
+        );
+
+        // response_headers 同样有边界字符
+        let mut old_resp = base.clone();
+        old_resp.response_headers = HashMap::from([
+            ("x".to_string(), "1".to_string()),
+            ("y".to_string(), "2".to_string()),
+        ]);
+        let mut new_resp = base.clone();
+        new_resp.response_headers = HashMap::from([("x".to_string(), "1&y=2".to_string())]);
+        assert_ne!(proxy_signature(&old_resp), proxy_signature(&new_resp));
+
+        // locations=["/a","/b"] vs locations=["/a,b"]
+        let mut old_loc = base.clone();
+        old_loc.locations = vec!["/a".into(), "/b".into()];
+        let mut new_loc = base.clone();
+        new_loc.locations = vec!["/a,b".into()];
+        assert_ne!(
+            proxy_signature(&old_loc),
+            proxy_signature(&new_loc),
+            "locations 的逗号不得与多个路径碰撞"
+        );
+
+        // allow_users=["a","b"] vs allow_users=["a,b"]
+        let mut old_allow = base.clone();
+        old_allow.allow_users = vec!["a".into(), "b".into()];
+        let mut new_allow = base.clone();
+        new_allow.allow_users = vec!["a,b".into()];
+        assert_ne!(
+            proxy_signature(&old_allow),
+            proxy_signature(&new_allow),
+            "allow_users 的逗号不得与多个用户碰撞"
+        );
+
+        // 只是顺序不同仍是同一份配置（规范化排序不能丢）。
+        let mut reordered = old_headers.clone();
+        reordered.headers = HashMap::from([
+            ("c".to_string(), "d".to_string()),
+            ("a".to_string(), "b".to_string()),
+        ]);
+        assert_eq!(proxy_signature(&old_headers), proxy_signature(&reordered));
+        let mut reordered_allow = old_allow.clone();
+        reordered_allow.allow_users = vec!["b".into(), "a".into()];
+        assert_eq!(
+            proxy_signature(&old_allow),
+            proxy_signature(&reordered_allow)
+        );
+    }
+
+    fn plain_client(
+        registry: &Registry,
+        user: &str,
+        client_id: &str,
+        run_id: &str,
+    ) -> (Arc<ClientState>, mpsc::UnboundedSender<CtrlCmd>) {
+        let (tx, rx) = mpsc::unbounded_channel::<CtrlCmd>();
+        std::mem::forget(rx);
+        let (conn, backlog, proxy) = registry.limits().per_client();
+        let client = Arc::new(ClientState::new(
+            run_id.into(),
+            client_id.into(),
+            user.into(),
+            tx.clone(),
+            Duration::from_secs(60),
+            Duration::from_secs(10),
+            Default::default(),
+            false,
+            WireVersion::V1,
+            conn,
+            backlog,
+            0,
+            proxy,
+            "127.0.0.1".parse().unwrap(),
+        ));
+        (client, tx)
+    }
+
+    /// 续传时改了会与旧编码碰撞的配置：`register_proxy` 必须走重新注册，
+    /// 不能 `adopted` 旧路由（否则新的 locations / headers / allow_users 不生效）。
+    #[tokio::test]
+    async fn resumed_client_reregisters_when_delimited_fields_change() {
+        let cfg = test_cfg(Some(18081));
+        let registry = Arc::new(Registry::unlimited());
+        let table = Arc::new(VhostTable::default());
+        registry.attach_vhosts(table.clone());
+
+        let (client, tx) = plain_client(&registry, "alice", "cid-resume", "run-resume-1");
+        let old = NewProxy {
+            proxy_name: "alice.site".into(),
+            proxy_type: "http".into(),
+            custom_domains: vec!["resume-collision.example".into()],
+            locations: vec!["/a".into(), "/b".into()],
+            headers: HashMap::from([("a".into(), "b".into()), ("c".into(), "d".into())]),
+            ..Default::default()
+        };
+        let first = register_proxy(&cfg, &registry, &client, &old)
+            .await
+            .expect("首次注册");
+        assert!(!first.adopted);
+        registry.metrics().proxies_active.inc();
+
+        // 模拟 NLink 续传命中：同一 ClientState 换新 run_id → is_resumed_session()。
+        client.rebind_control("run-resume-2", tx.clone(), "127.0.0.1".parse().unwrap());
+        assert!(client.is_resumed_session());
+
+        let mut new = old.clone();
+        new.locations = vec!["/a,b".into()];
+        new.headers = HashMap::from([("a".into(), "b&c=d".into())]);
+        let second = register_proxy(&cfg, &registry, &client, &new)
+            .await
+            .expect("续传后应重新注册变更的配置");
+        assert!(
+            !second.adopted,
+            "locations / headers 的边界碰撞必须被识别成配置已变"
+        );
+        let route = table
+            .lookup("resume-collision.example", "/a,b", None, VhostKind::Http)
+            .expect("新路由应按新 locations 命中")
+            .0;
+        assert_eq!(route.locations, vec!["/a,b".to_string()]);
+        assert_eq!(route.req_headers.len(), 1);
+        assert_eq!(
+            route.req_headers.get("a").map(String::as_str),
+            Some("b&c=d")
+        );
+        assert!(
+            table
+                .lookup("resume-collision.example", "/a", None, VhostKind::Http)
+                .is_none(),
+            "旧 /a 路由应已摘掉"
+        );
+
+        // allow_users 碰撞：stcp visitor 的旧白名单 ["a","b"] 必须被 ["a,b"] 替换。
+        let (vclient, vtx) = plain_client(&registry, "alice", "cid-vis", "run-vis-1");
+        let old_vis = NewProxy {
+            proxy_name: "alice.secret".into(),
+            proxy_type: "stcp".into(),
+            sk: "s3cret".into(),
+            allow_users: vec!["a".into(), "b".into()],
+            ..Default::default()
+        };
+        let first = register_proxy(&cfg, &registry, &vclient, &old_vis)
+            .await
+            .expect("stcp 首次注册");
+        assert!(!first.adopted);
+        registry.metrics().proxies_active.inc();
+        vclient.rebind_control("run-vis-2", vtx.clone(), "127.0.0.1".parse().unwrap());
+        let mut new_vis = old_vis.clone();
+        new_vis.allow_users = vec!["a,b".into()];
+        let second = register_proxy(&cfg, &registry, &vclient, &new_vis)
+            .await
+            .expect("stcp 续传后应重新注册");
+        assert!(!second.adopted, "allow_users 边界碰撞必须重新注册");
+        let entry = registry
+            .visitors
+            .get("alice.secret")
+            .expect("visitor 记录应存在");
+        assert_eq!(entry.allow_users, vec!["a,b".to_string()]);
+    }
 }
