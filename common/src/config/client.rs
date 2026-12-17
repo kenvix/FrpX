@@ -361,6 +361,22 @@ pub struct ClientConfig {
     #[serde(default)]
     pub visitors: Vec<VisitorConfig>,
 
+    /// 只启动列表里点名的代理 / 访客（官方 `start`）。
+    ///
+    /// 官方语义：空列表 = 全部启动；非空 = 只启动名字在集合里的代理和访客。
+    /// `enabled = false` 仍然优先过滤。过滤在 includes 合并之后还会再做一次，
+    /// 覆盖 include 文件里带进来的代理。
+    #[serde(default)]
+    pub start: Vec<String>,
+
+    /// 特性门控（官方 `featureGates`，如 `VirtualNet = true`）。
+    ///
+    /// 官方 v0.72.1 只认识 `VirtualNet` 这一个门控；未知名字会报错
+    /// （`unrecognized feature gate: ...`），而不是静默忽略。
+    /// 同时接受 NFrp 风格的 snake_case `feature_gates`。
+    #[serde(default, rename = "featureGates", alias = "feature_gates")]
+    pub feature_gates: std::collections::HashMap<String, bool>,
+
     /// 额外配置文件（官方 frpc 的 `includes`）。
     ///
     /// # 官方语义（`pkg/config/load.go` 的 `LoadAdditionalClientConfigs`）
@@ -547,6 +563,8 @@ impl Default for ClientConfig {
             private_caps: true,
             proxies: Vec::new(),
             visitors: Vec::new(),
+            start: Vec::new(),
+            feature_gates: Default::default(),
             includes: Vec::new(),
             udp_packet_size: default_udp_packet_size(),
             proxy_url: String::new(),
@@ -900,6 +918,48 @@ impl ClientConfig {
         }
     }
 
+    /// 按官方 `start` 列表过滤代理与访客（空列表 = 不过滤）。
+    ///
+    /// 把 `start` 里的名字当成**集合**（顺序无关、重复无害）；只按原始
+    /// `name` 比较（与官方一致，不涉及 `user.` 前缀）。
+    pub fn apply_start_filter(&mut self) {
+        if self.start.is_empty() {
+            return;
+        }
+        let start = &self.start;
+        self.proxies.retain(|p| start.iter().any(|s| s == &p.name));
+        self.visitors.retain(|v| start.iter().any(|s| s == &v.name));
+    }
+
+    /// 校验 `featureGates`，并执行 VirtualNet 门控（官方 `validateFeatureGates`）。
+    ///
+    /// * 未知门控名 → 报错（官方 `unrecognized feature gate: <name>`）；
+    /// * 配了 VirtualNet（`[virtualNet]` 有地址或开 autoAssign）却没开
+    ///   `featureGates.VirtualNet = true` → 报错。
+    pub fn validate_feature_gates(&self) -> Result<()> {
+        const KNOWN_GATES: &[&str] = &["VirtualNet"];
+        for name in self.feature_gates.keys() {
+            if !KNOWN_GATES.iter().any(|known| known == name) {
+                return Err(crate::error::Error::Protocol(format!(
+                    "unrecognized feature gate: {name}"
+                )));
+            }
+        }
+        if self.virtual_net.is_enabled()
+            && !self
+                .feature_gates
+                .get("VirtualNet")
+                .copied()
+                .unwrap_or(false)
+        {
+            return Err(crate::error::Error::Protocol(
+                "VirtualNet feature is not enabled; enable it by setting the appropriate feature gate flag"
+                    .to_string(),
+            ));
+        }
+        Ok(())
+    }
+
     /// 从配置文件加载（**自动识别 TOML / 原版 frpc 的 legacy INI**）。
     ///
     /// 走 [`parse_client`]，因此**原版 frpc 的配置文件可以直接用** ——
@@ -910,6 +970,10 @@ impl ClientConfig {
         let mut cfg = parse_client(&raw)?;
         // `includes` 合并（官方 `LoadAdditionalClientConfigs`）
         cfg.merge_includes(path.as_ref())?;
+        // `start` 作用在 includes 合并后的全集上（官方 `FilterClientConfigurers`
+        // 也是在所有来源合并完之后过滤）。主配置在 parse 阶段已经过滤过一次，
+        // 这里主要处理 include 文件带进来的代理 / 访客。
+        cfg.apply_start_filter();
         Ok(cfg)
     }
 

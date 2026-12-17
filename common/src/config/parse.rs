@@ -323,6 +323,9 @@ fn parse_client_rendered(raw: &str) -> Result<ClientConfig> {
     // ① 解码类检查（官方在解码阶段就报错的项）：必须跑在 enabled 过滤**之前**
     //    —— `enabled = false` 不能把未知类型变成合法（官方同样如此）。
     reject_unimplemented_types(&cfg)?;
+    // ①′ 官方 `featureGates`：只认 VirtualNet，且 VirtualNet 配置需要显式开门。
+    //     校验放在过滤之前，与官方 validation 阶段一致。
+    cfg.validate_feature_gates()?;
     // ② `enabled = false` 的代理 / 访客在这里摘掉，之后完全等同于"没配"
     //    （官方 `pkg/config/load.go` 的 `FilterClientConfigurers`，对代理和
     //    访客都过滤）。INI 路径没有 enabled 键，这两行是无操作。
@@ -338,6 +341,10 @@ fn parse_client_rendered(raw: &str) -> Result<ClientConfig> {
     //    单文件内重名要到运行时才炸，`frpc verify` 却回"配置校验通过" ——
     //    又一个假绿灯（上游差分台的配置语料库就是这么发现的）。
     reject_duplicate_names(&cfg)?;
+    // ③″ 官方 `start`：非空时只启动列表里点名的代理 / 访客（与 enabled 过滤
+    //     一样放在所有解码/校验之后）。includes 合并后 `ClientConfig::load`
+    //     会再调用一次，覆盖 include 文件带进来的代理。
+    cfg.apply_start_filter();
     // 逐条把"官方有、NFrp 没实现"的字段名打到日志上（见 UNSUPPORTED_CLIENT_FIELDS）。
     // 这里只是**采集**，打日志交给调用方（库层不该直接往 stdout 写）。
     cfg.unsupported_fields.sort();
@@ -481,7 +488,12 @@ pub fn unimplemented_plugin_types() -> Vec<&'static str> {
 /// 需要"连 legacy INI 一起认"时用 [`parse_client`]（`ClientConfig::load` 走的那个）。
 pub fn parse_client_toml(raw: &str) -> Result<ClientConfig> {
     let rendered = render_config_template(raw)?;
-    parse_client_toml_rendered(&rendered)
+    let mut cfg = parse_client_toml_rendered(&rendered)?;
+    // 与 `parse_client` 的对外语义保持一致：featureGates 校验 + `start` 过滤。
+    // `includes` 文件走 `parse_client_toml_rendered` 直连（不在这里过滤）。
+    cfg.validate_feature_gates()?;
+    cfg.apply_start_filter();
+    Ok(cfg)
 }
 
 fn parse_client_toml_rendered(raw: &str) -> Result<ClientConfig> {
@@ -577,6 +589,184 @@ mod tests {
             err.contains("unknown field") || err.contains("unknown"),
             "应明确说是未知字段：{err}"
         );
+    }
+
+    /// 把一份 TOML 配置里**所有键与表名**改成大写、值原样保留。
+    ///
+    /// 只用于测试官方 Go 解码大小写不敏感这一行为：`[proxies]` → `[PROXIES]`、
+    /// `auth.token` → `AUTH.TOKEN`、`allowPorts` 里的 `{ start = 1 }` →
+    /// `{ START = 1 }`。值（含引号内字符串）不动。
+    fn uppercase_config_keys(raw: &str) -> String {
+        let mut out = String::with_capacity(raw.len());
+        for line in raw.lines() {
+            let trimmed = line.trim_start();
+            if trimmed.starts_with('#') {
+                out.push_str(line);
+            } else if trimmed.starts_with('[') {
+                out.push_str(&line.to_ascii_uppercase());
+            } else if let Some(pos) = line.find('=') {
+                out.push_str(&line[..pos].to_ascii_uppercase());
+                out.push_str(&line[pos..]);
+            } else {
+                out.push_str(line);
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    // ---- 官方 Go 大小写不敏感字段名：Round 8 finding 1 ----
+
+    /// 官方 frpc 走 TOML → JSON → Go `encoding/json`（`strings.EqualFold`），
+    /// `[[Proxies]]`、`Name`/`Type`/`Enabled`/`Annotations`、`UDPPacketSize`、
+    /// `Includes`、`[Auth] Token`、`[Transport] TCPMux`、`[Log] Level` 都必须
+    /// 与规范大小写解析出**相同的配置**。strict 解码仍要拒绝真正的拼写错误。
+    #[test]
+    fn 官方字段名的混合大小写写法与规范写法等价() {
+        let raw = r#"
+ServerAddr = "127.0.0.1"
+ServerPort = 7000
+User = "mixed-user"
+ClientID = "mixed-client"
+UDPPacketSize = 2048
+Includes = []
+
+[Auth]
+Token = "mixed-token"
+
+[Transport]
+TCPMux = false
+HeartbeatInterval = 17
+
+[Log]
+Level = "debug"
+
+[WebServer]
+Addr = "127.0.0.1"
+Port = 7500
+
+[[Proxies]]
+Name = "mixed-proxy"
+Type = "tcp"
+Enabled = true
+Annotations = { "Mixed-Key" = "Mixed-Value" }
+LocalIP = "127.0.0.1"
+LocalPort = 22
+RemotePort = 6000
+[Proxies.Transport]
+UseEncryption = true
+
+[[Visitors]]
+Name = "mixed-visitor"
+Type = "stcp"
+ServerName = "mixed-proxy"
+SecretKey = "mixed-secret"
+BindPort = 9001
+"#;
+        let cfg = parse_client_toml(raw).expect("混合大小写的官方字段必须能解析");
+        assert_eq!(cfg.server_addr, "127.0.0.1");
+        assert_eq!(cfg.server_port, 7000);
+        assert_eq!(cfg.user, "mixed-user");
+        assert_eq!(cfg.client_id, "mixed-client");
+        assert_eq!(cfg.udp_packet_size, 2048);
+        assert!(cfg.includes.is_empty());
+        assert_eq!(cfg.auth.token, "mixed-token");
+        assert_eq!(cfg.effective_token(), "mixed-token");
+        assert!(!cfg.tcp_mux);
+        assert_eq!(cfg.heartbeat_interval, 17);
+        assert_eq!(cfg.log_level, "debug");
+        assert_eq!(cfg.web_server.port, 7500);
+        assert_eq!(cfg.proxies.len(), 1);
+        let p = &cfg.proxies[0];
+        assert_eq!(p.name, "mixed-proxy");
+        assert_eq!(p.proxy_type, "tcp");
+        assert_eq!(p.enabled, Some(true));
+        assert_eq!(
+            p.annotations.get("Mixed-Key").map(String::as_str),
+            Some("Mixed-Value")
+        );
+        assert_eq!(p.local_addr, "127.0.0.1:22");
+        assert_eq!(p.remote_port, 6000);
+        assert!(p.use_encryption);
+        assert_eq!(cfg.visitors.len(), 1);
+        assert_eq!(cfg.visitors[0].name, "mixed-visitor");
+        assert_eq!(cfg.visitors[0].server_name, "mixed-proxy");
+
+        // 折叠大小写不等于放过拼写错误：未知字段仍然要点名报错。
+        assert_unknown_client("ServerAddr = \"127.0.0.1\"\nNaem = \"x\"\n", "Naem");
+        assert_unknown_server(
+            "BindAddr = \"127.0.0.1\"\nBindPort = 7000\nEnablePromethus = true\n",
+            "EnablePromethus",
+        );
+    }
+
+    #[test]
+    fn 服务端官方字段名的混合大小写写法与规范写法等价() {
+        let raw = r#"
+BindAddr = "127.0.0.1"
+BindPort = 7000
+EnablePrometheus = true
+UDPPacketSize = 2048
+VhostHTTPPort = 8080
+
+[Auth]
+Token = "mixed-server-token"
+
+[Transport]
+TCPMux = false
+[Transport.TLS]
+Force = true
+
+[Log]
+Level = "warn"
+
+[WebServer]
+Addr = "127.0.0.1"
+Port = 7500
+PprofEnable = true
+"#;
+        let cfg = parse_server_toml(raw).expect("混合大小写的服务端官方字段必须能解析");
+        assert_eq!(cfg.bind_addr, "127.0.0.1");
+        assert_eq!(cfg.bind_port, Some(7000));
+        assert!(cfg.enable_prometheus);
+        assert_eq!(cfg.udp_packet_size, 2048);
+        assert_eq!(cfg.vhost_http_port, Some(8080));
+        assert_eq!(cfg.auth.token, "mixed-server-token");
+        assert!(!cfg.tcp_mux);
+        assert!(cfg.tls_force);
+        assert_eq!(cfg.log_level, "warn");
+        assert_eq!(cfg.web_server.port, 7500);
+        assert!(cfg.web_server.pprof_enable);
+    }
+
+    /// 把官方完整示例的**每个键 / 表名**都改成大写再解析：这是「官方字段全集
+    /// 都大小写不敏感」的回归样本（未被 normalizer 显式处理的字段也会被覆盖）。
+    #[test]
+    fn 官方完整示例的全部键改成大写仍能解析() {
+        let client = uppercase_config_keys(include_str!("testdata/frpc_full_example.toml"));
+        let cfg = parse_client_toml(&client).expect("大写键名的官方 frpc_full_example 必须能解析");
+        assert_eq!(cfg.server_port, 7000);
+        assert!(!cfg.proxies.is_empty());
+        assert_eq!(cfg.visitors.len(), 3);
+
+        let server = uppercase_config_keys(include_str!("testdata/frps_full_example.toml"));
+        let cfg = parse_server_toml(&server).expect("大写键名的官方 frps_full_example 必须能解析");
+        assert_eq!(cfg.frp_bind_port(), 7000);
+        assert!(cfg.enable_prometheus);
+        assert_eq!(cfg.udp_packet_size, 1500);
+        assert_eq!(cfg.http_plugins.len(), 2);
+    }
+
+    /// 官方 `APIMetadata.version` 字段在官方 config struct 里存在（`json:"version"`），
+    /// 官方 `verify` 接受；NFrp 没有对应语义，但必须接受而不是 strict 拒绝。
+    #[test]
+    fn 官方_version_元数据字段被接受() {
+        let cfg = parse_client_toml("Version = \"0.72.1\"\nServerAddr = \"127.0.0.1\"\n")
+            .expect("客户端 version 字段应被接受");
+        assert_eq!(cfg.server_port, 7000);
+        let cfg = parse_server_toml("Version = \"0.72.1\"\nBindPort = 7000\n")
+            .expect("服务端 version 字段应被接受");
+        assert_eq!(cfg.bind_port, Some(7000));
     }
 
     // ---- 严格未知字段：Round 7 finding 1 ----
@@ -1183,5 +1373,201 @@ remote_port = {{ $v }}
             .unwrap_err()
             .to_string();
         assert!(err.contains("config template"), "{err}");
+    }
+
+    // ---- 官方 start / featureGates：Round 8 finding 3 ----
+
+    #[test]
+    fn start_列表只启动点名的代理与访客() {
+        let raw = r#"
+ServerAddr = "127.0.0.1"
+Start = ["keep", "keep-vis"]
+
+[[Proxies]]
+Name = "keep"
+Type = "tcp"
+LocalIP = "127.0.0.1"
+LocalPort = 22
+RemotePort = 6000
+
+[[Proxies]]
+Name = "drop"
+Type = "tcp"
+LocalIP = "127.0.0.1"
+LocalPort = 23
+RemotePort = 6001
+
+[[Visitors]]
+Name = "keep-vis"
+Type = "stcp"
+ServerName = "keep"
+SecretKey = "k"
+BindPort = 9001
+
+[[Visitors]]
+Name = "drop-vis"
+Type = "stcp"
+ServerName = "keep"
+SecretKey = "k"
+BindPort = 9002
+"#;
+        let cfg = parse_client_toml(raw).expect("start 列表配置应能解析");
+        assert_eq!(cfg.start, vec!["keep".to_string(), "keep-vis".to_string()]);
+        assert_eq!(
+            cfg.proxies
+                .iter()
+                .map(|p| p.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["keep"]
+        );
+        assert_eq!(
+            cfg.visitors
+                .iter()
+                .map(|v| v.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["keep-vis"]
+        );
+        // `parse_client`（verify / serve 走的路径）语义相同。
+        let cfg = parse_client(raw).expect("parse_client 应同样应用 start");
+        assert_eq!(cfg.proxies.len(), 1);
+        assert_eq!(cfg.visitors.len(), 1);
+
+        // 空 start = 全部启用（官方语义）。
+        let all = parse_client_toml(
+            "ServerAddr = \"127.0.0.1\"\n[[Proxies]]\nName = \"a\"\nType = \"tcp\"\nLocalIP = \"127.0.0.1\"\nLocalPort = 22\nRemotePort = 6000\n",
+        )
+        .expect("没有 start 时全部启用");
+        assert_eq!(all.proxies.len(), 1);
+
+        // 官方 legacy INI 的 `[common] start = ...` 同样只启动点名的代理。
+        let legacy = "[common]\nserver_addr = 127.0.0.1\nserver_port = 7000\nstart = keep\n\
+                      [keep]\ntype = tcp\nlocal_ip = 127.0.0.1\nlocal_port = 22\nremote_port = 6000\n\
+                      [drop]\ntype = tcp\nlocal_ip = 127.0.0.1\nlocal_port = 23\nremote_port = 6001\n";
+        let cfg = parse_client(legacy).expect("legacy start 应能解析");
+        assert_eq!(
+            cfg.proxies
+                .iter()
+                .map(|p| p.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["keep"]
+        );
+    }
+
+    /// `start` 作用在 includes 合并后的全集上（`ClientConfig::load` 是 verify /
+    /// serve 共同走的入口）。include 文件里只有被点名的代理会被保留。
+    #[test]
+    fn start_列表在_includes_合并后仍生效() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!(
+            "nfrp-r8-config-start-{}-include",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let main = dir.join("frpc.toml");
+        let inc = dir.join("inc.toml");
+        std::fs::File::create(&main)
+            .unwrap()
+            .write_all(
+                b"serverAddr = \"127.0.0.1\"\nstart = [\"from-include\"]\nincludes = [\"inc.toml\"]\n",
+            )
+            .unwrap();
+        std::fs::File::create(&inc)
+            .unwrap()
+            .write_all(
+                b"[[Proxies]]\nName = \"from-include\"\nType = \"tcp\"\n\
+                  LocalIP = \"127.0.0.1\"\nLocalPort = 22\nRemotePort = 6000\n\
+                  [[Proxies]]\nName = \"skip\"\nType = \"tcp\"\n\
+                  LocalIP = \"127.0.0.1\"\nLocalPort = 23\nRemotePort = 6001\n",
+            )
+            .unwrap();
+        let cfg = ClientConfig::load(&main).expect("带 start 的 includes 配置应能加载");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            cfg.proxies
+                .iter()
+                .map(|p| p.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["from-include"]
+        );
+    }
+
+    #[test]
+    fn feature_gates_接受_virtualnet_并拒绝未知门控() {
+        let cfg =
+            parse_client_toml("ServerAddr = \"127.0.0.1\"\nFeatureGates = { VirtualNet = true }\n")
+                .expect("featureGates.VirtualNet 应被接受");
+        assert_eq!(cfg.feature_gates.get("VirtualNet"), Some(&true));
+
+        // NFRP snake_case 写法（serde alias）与全下标 [FeatureGates] 都认。
+        let cfg =
+            parse_client_toml("ServerAddr = \"127.0.0.1\"\n[FeatureGates]\nVirtualNet = true\n")
+                .expect("[FeatureGates] 表写法应被接受");
+        assert_eq!(cfg.feature_gates.get("VirtualNet"), Some(&true));
+        let cfg =
+            parse_client("ServerAddr = \"127.0.0.1\"\nfeature_gates = { VirtualNet = true }\n")
+                .expect("feature_gates snake_case 应被接受");
+        assert_eq!(cfg.feature_gates.get("VirtualNet"), Some(&true));
+
+        // 官方 `validateFeatureGates`：未知门控名直接报错。
+        let err =
+            parse_client("ServerAddr = \"127.0.0.1\"\nfeatureGates = { UnknownFeature = true }\n")
+                .unwrap_err()
+                .to_string();
+        assert!(
+            err.contains("unrecognized feature gate: UnknownFeature"),
+            "{err}"
+        );
+
+        // 配了 virtualNet 却没开 VirtualNet 门控 → 报错（官方同样）。
+        let err =
+            parse_client("ServerAddr = \"127.0.0.1\"\nvirtualNet.address = \"100.64.0.2/24\"\n")
+                .unwrap_err()
+                .to_string();
+        assert!(err.contains("VirtualNet feature is not enabled"), "{err}");
+        let err = parse_client(
+            "ServerAddr = \"127.0.0.1\"\nfeatureGates = { VirtualNet = false }\n\
+             virtualNet.address = \"100.64.0.2/24\"\n",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("VirtualNet feature is not enabled"), "{err}");
+
+        // 开了门控的 virtualNet 正常解析。
+        let cfg = parse_client(
+            "ServerAddr = \"127.0.0.1\"\nfeatureGates = { VirtualNet = true }\n\
+             virtualNet.address = \"100.64.0.2/24\"\n",
+        )
+        .expect("VirtualNet 门控打开后应能解析");
+        assert_eq!(cfg.virtual_net.address, "100.64.0.2/24");
+
+        // 门控值必须是 bool。
+        let err =
+            parse_client("ServerAddr = \"127.0.0.1\"\nfeatureGates = { VirtualNet = \"yes\" }\n")
+                .unwrap_err()
+                .to_string();
+        assert!(err.contains("VirtualNet") || err.contains("bool"), "{err}");
+    }
+
+    /// Round 8 finding 2 的配置级回归：注释里的引号 / 内嵌 `}}` 与
+    /// `if $x := ...` / `with $x := ...` 初始化器都要能渲染。
+    #[test]
+    fn 模板注释与_if_with_初始化器在配置里都能用() {
+        let cfg = env_guard("NFRP_R8_CFG_TMPL_TOKEN", "round08-tmpl-token", || {
+            parse_client(
+                r#"{{/* don't edit: example {{ .Envs.NFRP_R8_CFG_TMPL_TOKEN }} */}}
+{{- if $t := .Envs.NFRP_R8_CFG_TMPL_TOKEN }}
+ServerAddr = "127.0.0.1"
+auth.token = "{{ $t }}"
+{{- end }}
+{{- with $same := .Envs.NFRP_R8_CFG_TMPL_TOKEN }}
+user = "{{ $same }}"
+{{- end }}
+"#,
+            )
+        })
+        .expect("带注释 / if / with 声明的官方模板配置应能解析");
+        assert_eq!(cfg.effective_token(), "round08-tmpl-token");
+        assert_eq!(cfg.user, "round08-tmpl-token");
     }
 }

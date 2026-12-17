@@ -395,8 +395,9 @@ fn join_host_port(host: &str, port: i64) -> String {
 /// 把 `[common]` 段搬成 NFrp 原生的客户端顶层键。
 ///
 /// 对应 `legacy.ClientCommonConf` + `Convert_ClientCommonConf_To_v1`，**只搬
-/// NFrp 真正有对应字段的部分**；剩下的（`admin_*` 面板、`dns_server`、
-/// `includes`、`start`、`quic_*`、`*_oidc_*` 之类）按 frp 的 `strict=false` 语义忽略。
+/// NFrp 真正有对应字段的部分**；剩下的（`admin_*` 面板、`quic_*` 之类）按
+/// frp 的 `strict=false` 语义忽略。`start` 现已映射到 `ClientConfig.start`
+/// （`parse_client_rendered` 会按它过滤代理 / 访客），`includes` 也已支持。
 ///
 /// 专门说明两个**不能照搬 NFrp 默认值**的项，理由见模块文档。
 fn common_section_to_table(sec: &IniSection, out: &mut toml::Table) -> Result<()> {
@@ -409,6 +410,8 @@ fn common_section_to_table(sec: &IniSection, out: &mut toml::Table) -> Result<()
     put_str(out, sec, "dns_server", "dns_server");
     put_int(out, sec, "udp_packet_size", "udp_packet_size")?;
     put_list(out, sec, "includes", "includes");
+    // 官方 legacy `[common] start = name1,name2`：非空时只启动点名的代理/访客。
+    put_list(out, sec, "start", "start");
     put_str(out, sec, "tls_cert_file", "certFile");
     put_str(out, sec, "tls_key_file", "keyFile");
     put_str(out, sec, "tls_trusted_ca_file", "trustedCaFile");

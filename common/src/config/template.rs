@@ -152,10 +152,19 @@ enum ActionKind {
         vars: Vec<String>,
         expr: Expr,
     },
-    If(Expr),
-    With(Expr),
+    If {
+        decl: Option<PipelineDecl>,
+        expr: Expr,
+    },
+    With {
+        decl: Option<PipelineDecl>,
+        expr: Expr,
+    },
     Else,
-    ElseIf(Expr),
+    ElseIf {
+        decl: Option<PipelineDecl>,
+        expr: Expr,
+    },
     End,
     SetVar {
         name: String,
@@ -163,6 +172,16 @@ enum ActionKind {
         expr: Expr,
     },
     Output(Expr),
+}
+
+/// `if` / `with` / `else if` 管道前的可选变量声明 / 赋值（`$x := ...` / `$x = ...`）。
+///
+/// Go 模板的 `if` / `with` 只允许一个变量（`range` 才允许两个）；`declare`
+/// 区分 `:=`（在该控制结构的临时作用域里声明）与 `=`（给外层已有变量赋值）。
+#[derive(Debug, Clone)]
+struct PipelineDecl {
+    name: String,
+    declare: bool,
 }
 
 #[derive(Debug)]
@@ -181,11 +200,13 @@ enum Node {
         expr: Expr,
     },
     If {
+        decl: Option<PipelineDecl>,
         cond: Expr,
         then_nodes: Vec<Node>,
         else_nodes: Vec<Node>,
     },
     With {
+        decl: Option<PipelineDecl>,
         expr: Expr,
         then_nodes: Vec<Node>,
         else_nodes: Vec<Node>,
@@ -656,6 +677,31 @@ impl<'a> ExprParser<'a> {
     }
 }
 
+/// 解析 `if` / `with` / `else if` 后面的管道，支持可选的 `$var :=` / `$var =`
+/// 初始化器（Go 模板语法）。
+///
+/// 与 `range` 的差别：`if` / `with` 只允许声明一个变量（Go 的
+/// `too many declarations in if`）；两个变量只有 `range` 合法。
+fn parse_control_pipeline(
+    p: &mut ExprParser<'_>,
+    context: &str,
+) -> Result<(Option<PipelineDecl>, Expr)> {
+    if let Some(Tok::Var(name)) = p.peek().cloned() {
+        let next = p.toks.get(p.pos + 1);
+        if matches!(next, Some(Tok::DeclAssign) | Some(Tok::Assign)) {
+            let declare = matches!(next, Some(Tok::DeclAssign));
+            p.pos += 2;
+            let expr = p.parse_pipeline_all()?;
+            return Ok((Some(PipelineDecl { name, declare }), expr));
+        }
+        if matches!(next, Some(Tok::Comma)) {
+            return Err(p.err(format!("too many declarations in {context}")));
+        }
+    }
+    let expr = p.parse_pipeline_all()?;
+    Ok((None, expr))
+}
+
 fn parse_action_kind(content: &str, line: usize) -> Result<ActionKind> {
     let trimmed = content.trim();
     if trimmed.is_empty() {
@@ -697,22 +743,22 @@ fn parse_action_kind(content: &str, line: usize) -> Result<ActionKind> {
             "if" => {
                 let mut p = ExprParser::new(&toks, line);
                 p.pos = 1;
-                let expr = p.parse_pipeline_all()?;
-                return Ok(ActionKind::If(expr));
+                let (decl, expr) = parse_control_pipeline(&mut p, "if")?;
+                return Ok(ActionKind::If { decl, expr });
             }
             "with" => {
                 let mut p = ExprParser::new(&toks, line);
                 p.pos = 1;
-                let expr = p.parse_pipeline_all()?;
-                return Ok(ActionKind::With(expr));
+                let (decl, expr) = parse_control_pipeline(&mut p, "with")?;
+                return Ok(ActionKind::With { decl, expr });
             }
             "else" => {
                 let mut p = ExprParser::new(&toks, line);
                 p.pos = 1;
                 if matches!(p.peek(), Some(Tok::Ident(k)) if k == "if") {
                     p.pos += 1;
-                    let expr = p.parse_pipeline_all()?;
-                    return Ok(ActionKind::ElseIf(expr));
+                    let (decl, expr) = parse_control_pipeline(&mut p, "if")?;
+                    return Ok(ActionKind::ElseIf { decl, expr });
                 }
                 if p.pos != toks.len() {
                     return Err(p.err("unexpected tokens after 'else'"));
@@ -777,10 +823,36 @@ fn find_action_end(chars: &[char], mut i: usize, line: usize) -> Result<(usize, 
         Raw,
     }
     let mut quote = Quote::None;
+    // 只在整个动作的开头（可选空白之后）识别 `/* ... */` 注释 —— 与 Go 的
+    // `text/template` 一致：注释在 `{{` / `{{-` 之后紧跟 `/*` 开始，一直吃到
+    // 第一个 `*/`；注释里的引号、内层 `}}` 都不参与扫描。
+    let mut at_start = true;
     while i < chars.len() {
         let c = chars[i];
         match quote {
             Quote::None => {
+                if at_start {
+                    if is_trim_space(c) {
+                        i += 1;
+                        continue;
+                    }
+                    at_start = false;
+                    if c == '/' && chars.get(i + 1) == Some(&'*') {
+                        // Go 用 `strings.Index` 找第一个 `*/`；找不到才是错误。
+                        let mut k = i + 2;
+                        loop {
+                            if k + 1 >= chars.len() {
+                                return Err(template_err_at(line, "unterminated template comment"));
+                            }
+                            if chars[k] == '*' && chars[k + 1] == '/' {
+                                i = k + 2;
+                                break;
+                            }
+                            k += 1;
+                        }
+                        continue;
+                    }
+                }
                 if c == '}' && chars.get(i + 1) == Some(&'}') {
                     return Ok((i, i + 2));
                 }
@@ -915,7 +987,10 @@ enum Term {
     Eof,
     End,
     Else,
-    ElseIf(Expr),
+    ElseIf {
+        decl: Option<PipelineDecl>,
+        expr: Expr,
+    },
 }
 
 struct Builder<'a> {
@@ -942,7 +1017,7 @@ impl<'a> Builder<'a> {
             Term::Else => Err(template_err(
                 "unexpected '{{ else }}' without a matching block",
             )),
-            Term::ElseIf(_) => Err(template_err(
+            Term::ElseIf { .. } => Err(template_err(
                 "unexpected '{{ else if }}' without a matching block",
             )),
         }
@@ -968,10 +1043,11 @@ impl<'a> Builder<'a> {
                         self.pos += 1;
                         return Ok((nodes, Term::Else));
                     }
-                    ActionKind::ElseIf(cond) => {
-                        let cond = cond.clone();
+                    ActionKind::ElseIf { decl, expr } => {
+                        let decl = decl.clone();
+                        let expr = expr.clone();
                         self.pos += 1;
-                        return Ok((nodes, Term::ElseIf(cond)));
+                        return Ok((nodes, Term::ElseIf { decl, expr }));
                     }
                     ActionKind::Output(expr) => {
                         nodes.push(Node::Output(expr.clone()));
@@ -989,17 +1065,19 @@ impl<'a> Builder<'a> {
                         });
                         self.pos += 1;
                     }
-                    ActionKind::If(cond) => {
+                    ActionKind::If { decl, expr: cond } => {
+                        let decl = decl.clone();
                         let cond = cond.clone();
                         let line = *line;
                         self.pos += 1;
-                        nodes.push(self.parse_if(cond, line)?);
+                        nodes.push(self.parse_if(decl, cond, line)?);
                     }
-                    ActionKind::With(expr) => {
+                    ActionKind::With { decl, expr } => {
+                        let decl = decl.clone();
                         let expr = expr.clone();
                         let line = *line;
                         self.pos += 1;
-                        nodes.push(self.parse_with(expr, line)?);
+                        nodes.push(self.parse_with(decl, expr, line)?);
                     }
                     ActionKind::Range { vars, expr } => {
                         let vars = vars.clone();
@@ -1014,7 +1092,7 @@ impl<'a> Builder<'a> {
         Ok((nodes, Term::Eof))
     }
 
-    fn parse_if(&mut self, cond: Expr, line: usize) -> Result<Node> {
+    fn parse_if(&mut self, decl: Option<PipelineDecl>, cond: Expr, line: usize) -> Result<Node> {
         let (then_nodes, term) = self.parse_nodes()?;
         let else_nodes = match term {
             Term::End => Vec::new(),
@@ -1025,17 +1103,21 @@ impl<'a> Builder<'a> {
                 }
                 else_nodes
             }
-            Term::ElseIf(cond2) => vec![self.parse_if(cond2, line)?],
+            Term::ElseIf {
+                decl: decl2,
+                expr: cond2,
+            } => vec![self.parse_if(decl2, cond2, line)?],
             Term::Eof => return Err(self.err(line, "missing '{{ end }}' for '{{ if }}'")),
         };
         Ok(Node::If {
+            decl,
             cond,
             then_nodes,
             else_nodes,
         })
     }
 
-    fn parse_with(&mut self, expr: Expr, line: usize) -> Result<Node> {
+    fn parse_with(&mut self, decl: Option<PipelineDecl>, expr: Expr, line: usize) -> Result<Node> {
         let (then_nodes, term) = self.parse_nodes()?;
         let else_nodes = match term {
             Term::End => Vec::new(),
@@ -1046,10 +1128,14 @@ impl<'a> Builder<'a> {
                 }
                 else_nodes
             }
-            Term::ElseIf(cond2) => vec![self.parse_if(cond2, line)?],
+            Term::ElseIf {
+                decl: decl2,
+                expr: cond2,
+            } => vec![self.parse_if(decl2, cond2, line)?],
             Term::Eof => return Err(self.err(line, "missing '{{ end }}' for '{{ with }}'")),
         };
         Ok(Node::With {
+            decl,
             expr,
             then_nodes,
             else_nodes,
@@ -1067,7 +1153,7 @@ impl<'a> Builder<'a> {
                 }
                 else_nodes
             }
-            Term::ElseIf(_) => {
+            Term::ElseIf { .. } => {
                 return Err(self.err(line, "'else if' is not allowed in '{{ range }}'"))
             }
             Term::Eof => return Err(self.err(line, "missing '{{ end }}' for '{{ range }}'")),
@@ -1138,31 +1224,47 @@ impl<'a> Renderer<'a> {
                     }
                 }
                 Node::If {
+                    decl,
                     cond,
                     then_nodes,
                     else_nodes,
                 } => {
-                    let value = self.eval(cond, dot)?;
                     self.scopes.push(BTreeMap::new());
-                    let result = if value.truthy() {
-                        self.run_nodes(then_nodes, dot)
-                    } else {
-                        self.run_nodes(else_nodes, dot)
+                    let result = match self.eval(cond, dot) {
+                        Ok(value) => match self.bind_pipeline_decl(decl, &value) {
+                            Ok(()) => {
+                                if value.truthy() {
+                                    self.run_nodes(then_nodes, dot)
+                                } else {
+                                    self.run_nodes(else_nodes, dot)
+                                }
+                            }
+                            Err(e) => Err(e),
+                        },
+                        Err(e) => Err(e),
                     };
                     self.scopes.pop();
                     result?;
                 }
                 Node::With {
+                    decl,
                     expr,
                     then_nodes,
                     else_nodes,
                 } => {
-                    let value = self.eval(expr, dot)?;
                     self.scopes.push(BTreeMap::new());
-                    let result = if value.truthy() {
-                        self.run_nodes(then_nodes, &value)
-                    } else {
-                        self.run_nodes(else_nodes, dot)
+                    let result = match self.eval(expr, dot) {
+                        Ok(value) => match self.bind_pipeline_decl(decl, &value) {
+                            Ok(()) => {
+                                if value.truthy() {
+                                    self.run_nodes(then_nodes, &value)
+                                } else {
+                                    self.run_nodes(else_nodes, dot)
+                                }
+                            }
+                            Err(e) => Err(e),
+                        },
+                        Err(e) => Err(e),
                     };
                     self.scopes.pop();
                     result?;
@@ -1210,6 +1312,33 @@ impl<'a> Renderer<'a> {
             }
         }
         Ok(())
+    }
+
+    /// 把 `if` / `with` 管道前的 `$x :=` / `$x =` 初始化器绑定到当前作用域。
+    ///
+    /// `declare = true` 写进刚刚为这个控制结构压入的临时作用域（`end` 时弹出）；
+    /// `=` 则沿作用域链找已有变量并就地更新（找不到按 Go 的运行时错误报告）。
+    fn bind_pipeline_decl(&mut self, decl: &Option<PipelineDecl>, value: &Value) -> Result<()> {
+        let Some(PipelineDecl { name, declare }) = decl else {
+            return Ok(());
+        };
+        if *declare {
+            if let Some(scope) = self.scopes.last_mut() {
+                scope.insert(name.clone(), value.clone());
+            }
+            return Ok(());
+        }
+        if let Some(scope) = self
+            .scopes
+            .iter_mut()
+            .rev()
+            .find(|scope| scope.contains_key(name))
+        {
+            scope.insert(name.clone(), value.clone());
+            Ok(())
+        } else {
+            Err(template_err(format!("undefined variable ${name}")))
+        }
     }
 
     fn range_items(&self, value: &Value) -> Result<Vec<(Value, Value)>> {
@@ -1964,6 +2093,110 @@ remotePort = 7008
         )
         .unwrap();
         assert_eq!(out, "bothor");
+    }
+
+    /// Go `text/template` 允许 `if` / `with` 管道前带一个 `$x :=` 初始化器
+    /// （`else if $x := ...` 也一样）；作用域到对应 `end` 为止，`=` 赋值外层变量。
+    #[test]
+    fn if_with_管道初始化器与赋值() {
+        let e = envs(&[("X", "abc")]);
+        assert_eq!(
+            render_with_envs("{{ if $x := .Envs.X }}[{{ $x }}]{{ end }}", &e).unwrap(),
+            "[abc]"
+        );
+        assert_eq!(
+            render_with_envs(
+                "{{ if $x := .Envs.NOPE }}yes{{ else }}no:{{ $x }}{{ end }}",
+                &e
+            )
+            .unwrap(),
+            "no:<no value>"
+        );
+        assert_eq!(
+            render_with_envs("{{ with $x := .Envs.X }}[{{ $x }}|{{ . }}]{{ end }}", &e).unwrap(),
+            "[abc|abc]"
+        );
+        assert_eq!(
+            render_with_envs(
+                "{{ if .Envs.NOPE }}a{{ else if $y := .Envs.X }}[{{ $y }}]{{ end }}",
+                &e
+            )
+            .unwrap(),
+            "[abc]"
+        );
+        // `$x :=` 在 if 的临时作用域里遮蔽外层同名变量，end 后外层不变。
+        assert_eq!(
+            render_with_envs(
+                "{{ $x := \"outer\" }}{{ if $x := .Envs.X }}[{{ $x }}]{{ end }}{{ $x }}",
+                &e
+            )
+            .unwrap(),
+            "[abc]outer"
+        );
+        // `=` 赋给外层已有变量，end 之后仍然生效。
+        assert_eq!(
+            render_with_envs(
+                "{{ $x := \"old\" }}{{ if $x = .Envs.X }}[{{ $x }}]{{ end }}{{ $x }}",
+                &e
+            )
+            .unwrap(),
+            "[abc]abc"
+        );
+        assert_eq!(
+            render_with_envs(
+                "{{ $x := \"old\" }}{{ with $x = .Envs.X }}[{{ $x }}]{{ end }}{{ $x }}",
+                &e
+            )
+            .unwrap(),
+            "[abc]abc"
+        );
+        // Go 对 if/with 只允许一个声明变量；两个要报错（range 才允许两个）。
+        let err = render_with_envs("{{ if $i, $v := .Envs.X }}x{{ end }}", &e)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("too many declarations in if"), "{err}");
+        // 声明的作用域出 if 就结束（Go 在解析期就报 undefined variable）。
+        let err = render_with_envs("{{ if $x := .Envs.X }}[{{ $x }}]{{ end }}{{ $x }}", &e)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("undefined variable $x"), "{err}");
+    }
+
+    /// 注释动作（`{{/* ... */}}`）里出现引号 / 内嵌 `}}` 都是合法的：Go 的
+    /// lexer 从 `/*` 一直吃到第一个 `*/`，不解析里面的引号或右分隔符。
+    #[test]
+    fn 模板注释里的引号与内嵌_右分隔符不影响扫描() {
+        let e = envs(&[("X", "abc")]);
+        assert_eq!(
+            render_with_envs("a{{/* don't edit this template */}}b", &e).unwrap(),
+            "ab"
+        );
+        assert_eq!(
+            render_with_envs("a{{/* double \"quote\" */}}b", &e).unwrap(),
+            "ab"
+        );
+        assert_eq!(
+            render_with_envs("a{{/* example: {{ .Envs.X }} */}}b", &e).unwrap(),
+            "ab"
+        );
+        // `{{- /* ... */ -}}` 的裁剪标记 + 多行注释里的换行。
+        assert_eq!(
+            render_with_envs("a  {{- /* line1\nline2 ' {{ .Envs.X }} */ -}}  b", &e).unwrap(),
+            "ab"
+        );
+        // 注释后面紧跟正常动作 / 文本。
+        assert_eq!(
+            render_with_envs("{{/* c {{ x }} */}}{{ .Envs.X }}", &e).unwrap(),
+            "abc"
+        );
+        // 没闭合的注释要报错而不是把后面整份配置吃掉。
+        let err = render("{{/* not closed }}").unwrap_err().to_string();
+        assert!(err.contains("unterminated template comment"), "{err}");
+        // 注释里的换行也计入行号（后续动作报错时行号要准）。
+        let err = render("{{/* a\nb\nc */}}\n{{ if .Envs.X }}no end")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("line 4"), "{err}");
     }
 
     #[test]

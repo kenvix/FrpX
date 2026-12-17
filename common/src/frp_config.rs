@@ -48,6 +48,140 @@ use crate::error::{Error, Result};
 /// 键名搬家表：`(frp 的键, NFrp 的键)`。
 type Renames = &'static [(&'static str, &'static str)];
 
+/// 配置 schema 里出现过的全部字段 / 表名（规范拼写）。
+///
+/// 官方 frp 走 TOML → JSON → Go `encoding/json`，字段匹配用 `strings.EqualFold`
+/// （纯 ASCII 大小写折叠）；所以 `[[Proxies]]`、`Name`、`UDPPacketSize` 这些
+/// 与文档大小写不同的写法官方都照单全收。NFrp 的 serde 只认精确拼写，strict
+/// 解码下线之后这些合法写法反而会报 `unknown field`。
+///
+/// 这里把官方 v0.72.1 schema 与 NFrp 自己扩展字段的**规范拼写**都收进来；
+/// normalize 之前先把已知键折回规范大小写。折叠只按整词大小写匹配，**不折叠
+/// 下划线/驼峰**（与 Go 一致：`subDomainHost` 不等于 `subdomainHost` 之外的
+/// 写法）；不在表里的键原样保留，仍由 strict 解码报未知字段。
+///
+/// 命名冲突按「先出现的为准」：`assetsDir`（官方/NFrp 线上名）在前，
+/// 后面 `AssetsDir` / `ASSETSDIR` 等 serde 别名只是额外的可
+/// 识别写法。
+const KNOWN_CONFIG_KEYS: &str = "\
+acl additionalEndpointParams additionalScopes additional_scopes addr address allow
+allowInsecureIssuer allowManage allowPorts allowUsers allowVisitors allow_insecure_dashboard
+allow_insecure_no_auth allow_insecure_remote allow_ports allow_proxy_types allow_users
+annotations args assetsDir assets_dir audience audit auth authorizedKeysFile autoAssign
+autoGenPrivateKeyPath auto_gen_private_key_path bandwidthLimit bandwidthLimitMode
+bandwidth_limit bandwidth_limit_mode batch_work_conn bindAddr bindPort bind_addr bind_port
+burst certFile clientID clientSecret client_id command connectServerLocalIP
+connect_server_local_ip control_port crtPath custom404Page customDomains custom_404_page
+custom_domains dashboard_port dashboard_pwd dashboard_user default_role deny denyUnknown
+destinationIP detailedErrorsToClient detailed_errors_to_client dialServerKeepalive
+dialServerTimeout dial_server_keepalive dial_server_timeout disableAssistedAddrs
+disableCustomTLSFirstByte disablePrintColor disable_print_color dnsServer dns_server dst enable
+enableHTTP2 enablePrometheus enabled env exec fallbackTimeoutMs fallbackTo fallback_to
+featureGates features file force gateway group groupKey group_key header_len healthCheck
+health_check_http_headers health_check_interval_s health_check_max_failed
+health_check_timeout_s health_check_type health_check_url heartbeatInterval heartbeatTimeout
+heartbeat_interval heartbeat_timeout host hostHeaderRewrite host_header_rewrite hot_reload
+httpHeaders httpPassword httpPlugins httpUser http_pwd http_user identity_ttl includes
+insecureSkipVerify intervalSeconds issuer kcpBindPort kcp_bind_port kcp_max_sessions
+keepTunnelOpen keepalivePeriod keyFile keyPath knock knock_secret lb_policy level limits
+loadBalancer localAddr localIP localPath localPort local_addr locations log log_level log_to
+loginFailExit login_fail_exit maxDays maxEntries maxFailed maxFileMB maxIdleTimeout
+maxIncomingStreams maxPoolCount maxPortsPerClient maxProxies maxRetriesAnHour max_clients
+max_clock_skew_secs max_conns_per_client max_days max_pending_per_client max_pool_count
+max_ports_per_client max_proxies_per_client max_total_conns metadatas metas method
+metricsServer minRetryInterval mtu multiplexer name natHoleStunServer natTraversal
+natholeAnalysisDataReserveHours nathole_analysis_data_reserve_hours network nlink oidc ops
+p2p_enable p2p_port password path plugin plugin_crt_path plugin_host_header_rewrite
+plugin_key_path plugin_local_addr plugin_local_path plugin_passwd plugin_request_headers
+plugin_strip_prefix plugin_user poolCount pool_count port portRange pprofEnable pprof_enable
+privateKeyFile private_caps protocol proxies proxy proxyBindAddr proxyProtocolVersion proxyURL
+proxy_bind_addr proxy_protocol_version proxy_url quic quicBindPort quic_addr quic_bind_port
+quic_listen quic_migrate rate reconnect_interval remotePort remote_port requestHeaders
+responseHeaders resume resume_ttl roles routeByHTTPUser route_by_http_user scope secret
+secretKey secret_key serverAddr serverName serverPort serverUser server_addr server_name
+server_port server_user server_work_port set skipExpiryCheck skipIssuerCheck src
+sshTunnelGateway start store stripPrefix subDomainHost subdomain subdomain_host subnet
+tcpKeepalive tcpMux tcpMuxKeepaliveInterval tcp_keepalive tcp_mux tcp_mux_keepalive_interval
+tcpmuxHTTPConnectPort tcpmuxPassthrough tcpmux_http_connect_port tcpmux_passthrough
+timeoutSeconds tls tlsVerify tls_custom_first_byte tls_enable tls_force tls_server_name to
+token tokenEndpointURL tokenSource token_source transport transport_protocol trustedCaFile type
+udpPacketSize udp_packet_size unixPath useCompression useEncryption useSystemCa user
+userConnTimeout user_conn_timeout username users value verifyServerCert version vhostHTTPPort
+vhostHTTPSPort vhostHTTPTimeout vhost_http_port vhost_http_timeout vhost_https_port virtualNet
+visitors vnet vnet_port webServer websocket websocketEnable window wireProtocol
+work_conn_idle_timeout work_port xtcp_policy xtcp_port_predict xtcp_predict_window
+xtcp_transport single end p2pPort p2pEnable IncludeConfigFiles authorized_keys_file cert_file
+enable_prometheus fallback_timeout_ms http_plugins include key_file metrics_server
+nat_hole_stun_server private_key_file sk ssh_tunnel_gateway tlsEnable tls_verify
+trusted_ca_file use_compression use_encryption use_system_ca";
+
+/// 规范键名（大小写不敏感匹配），没收录则返回 `None`。
+fn canonical_config_key(key: &str) -> Option<&'static str> {
+    KNOWN_CONFIG_KEYS
+        .split_ascii_whitespace()
+        .find(|known| known.eq_ignore_ascii_case(key))
+}
+
+/// 这些字段的值是**用户自定义 map**（`[metadatas]` / `[proxies.annotations]` /
+/// `requestHeaders.set` / `featureGates` …），键本身就是数据，不能折叠大小写。
+fn is_free_form_map_key(key: &str) -> bool {
+    matches!(
+        key.to_ascii_lowercase().as_str(),
+        "metas"
+            | "metadatas"
+            | "annotations"
+            | "additionalendpointparams"
+            | "additional_endpoint_params"
+            | "set"
+            | "plugin_request_headers"
+            | "featuregates"
+            | "feature_gates"
+    )
+}
+
+/// 把整棵配置树里**已知的**键 / 表名统一成规范大小写（原地修改）。
+///
+/// 仅做 ASCII 大小写折叠；未知键保持原样，后续 strict 解码仍会点名拒绝。
+/// 用户 map 的表项保持原样（见 [`is_free_form_map_key`]）。
+fn canonicalize_config_keys(value: &mut Value) {
+    match value {
+        Value::Table(table) => {
+            let old = std::mem::take(table);
+            for (key, mut val) in old {
+                let new_key = canonical_config_key(&key)
+                    .map(str::to_string)
+                    .unwrap_or(key);
+                if !is_free_form_map_key(&new_key) {
+                    canonicalize_config_keys(&mut val);
+                }
+                table.insert(new_key, val);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                canonicalize_config_keys(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// 官方 `APIMetadata.version`：官方的 `ClientConfig` / `ServerConfig` 都内嵌了
+/// 它（`json:"version"`），但 NFrp 的配置结构没有这个纯元数据字段。校验类型后
+/// 接受并忽略，保证官方配置里写了 `version` 不会被 strict 误杀。
+fn take_version(t: &mut toml::Table, kind: &str) -> Result<()> {
+    let Some(actual) = find_key_ci(t, "version") else {
+        return Ok(());
+    };
+    let Some(value) = t.remove(&actual) else {
+        return Ok(());
+    };
+    if !value.is_str() {
+        return Err(invalid_field_type(kind, "version"));
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // 基础操作
 // ---------------------------------------------------------------------------
@@ -1111,10 +1245,14 @@ const VISITOR_FIELDS: Renames = &[
 
 /// 把一份客户端配置的键名从 frp 风格规范化成 NFrp 风格（原地修改）。
 pub fn normalize_client(root: &mut toml::Value) -> Result<()> {
+    // 先折叠所有已知键的大小写：官方 Go 解码按 `strings.EqualFold` 匹配字段，
+    // `[[Proxies]]` / `Name` / `UDPPacketSize` 都是合法写法。
+    canonicalize_config_keys(root);
     let Some(t) = root.as_table_mut() else {
         return Ok(());
     };
 
+    take_version(t, "client")?;
     rename_all(t, CLIENT_TOP);
     normalize_web_and_metrics_server_tables(t);
     // `[transport]`：frp 把多路复用 / 心跳 / 传输协议都塞在这里，NFrp 是平铺字段。
@@ -1192,10 +1330,12 @@ const SERVER_TOP: Renames = &[
 
 /// 把一份服务端配置的键名从 frp 风格规范化成 NFrp 风格（原地修改）。
 pub fn normalize_server(root: &mut toml::Value) -> Result<()> {
+    canonicalize_config_keys(root);
     let Some(t) = root.as_table_mut() else {
         return Ok(());
     };
 
+    take_version(t, "server")?;
     rename_all(t, SERVER_TOP);
     normalize_web_and_metrics_server_tables(t);
 
