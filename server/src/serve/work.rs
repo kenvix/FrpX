@@ -1477,4 +1477,99 @@ mod tests {
         drop(provider_conn);
         run.task.await.unwrap().expect("handle_visitor 应成功返回");
     }
+
+    /// Round 12：走完整的 UDP 代理服务端路径（`udp_proxy::spawn` → `run_session`）：
+    /// 协商了 v1 `udp_large` 的客户端能用 binary 帧承载 65,507 B 的访客 UDP 数据报，
+    /// 回程同样不被 10,240 截断。
+    #[tokio::test]
+    async fn udp_proxy_session_v1_udp_large_relays_65507_end_to_end() {
+        let registry = Arc::new(Registry::unlimited());
+        let caps = nfrp_common::frp::msg::NfrpCaps {
+            udp_binary: true,
+            udp_large: true,
+            ..Default::default()
+        };
+        let provider = test_client_with_caps("udp-proxy-large-run", "bob", &registry, caps, true);
+        assert!(registry.insert(provider.clone()).is_some());
+
+        // 服务端预放一条按 `handle_work` 同样方式设置过能力的 v1 工作连接。
+        let (work_srv, work_peer) = tokio::io::duplex(256 * 1024);
+        let mut work_conn = FrpConn::new(Box::pin(work_srv), WireVersion::V1);
+        work_conn.set_udp_codec(provider.udp_codec_is_binary());
+        work_conn.set_udp_large(provider.caps().udp_large);
+        assert!(provider.submit_work(WorkItem::new(work_conn)).is_none());
+
+        let udp = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let udp_addr = udp.local_addr().unwrap();
+        let server_task = crate::udp_proxy::spawn(
+            udp,
+            "bob.udp-large".to_string(),
+            provider.clone(),
+            registry.security(),
+            nfrp_common::frp::msg::MAX_UDP_PAYLOAD_SIZE,
+        );
+
+        // 测试侧扮演 frpc：握手后的 v1 工作连接，binary + large。
+        let mut peer = FrpConn::new(Box::pin(work_peer), WireVersion::V1);
+        peer.set_v1_udp_binary(true);
+        peer.set_udp_large(true);
+        let start = tokio::time::timeout(Duration::from_secs(5), peer.recv_msg())
+            .await
+            .expect("等待 StartWorkConn 超时")
+            .expect("读取 StartWorkConn 失败")
+            .expect("应收到 StartWorkConn");
+        match start {
+            FrpMessage::StartWorkConn(s) => assert_eq!(s.proxy_name, "bob.udp-large"),
+            other => panic!("期望 StartWorkConn，收到 {}", other.name()),
+        }
+
+        // 访客发 65,507 B UDP 数据报（IPv4 UDP 最大载荷）。
+        let visitor = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let visitor_addr = visitor.local_addr().unwrap();
+        let payload: Vec<u8> = (0..nfrp_common::frp::msg::MAX_UDP_PAYLOAD_SIZE)
+            .map(|i| (i % 251) as u8)
+            .collect();
+        visitor.send_to(&payload, udp_addr).await.unwrap();
+
+        // 服务端 → 客户端：完整 65,507 B 二进制 UdpPacket（未被 10,240 截断）。
+        let got = tokio::time::timeout(Duration::from_secs(10), peer.recv_msg())
+            .await
+            .expect("等待 65,507 B UdpPacket 超时")
+            .expect("读取 65,507 B UdpPacket 失败")
+            .expect("应收到 UdpPacket");
+        let pkt = match got {
+            FrpMessage::UdpPacket(pkt) => pkt,
+            other => panic!("期望 UdpPacket，收到 {}", other.name()),
+        };
+        assert_eq!(
+            pkt.payload().len(),
+            nfrp_common::frp::msg::MAX_UDP_PAYLOAD_SIZE
+        );
+        assert_eq!(pkt.payload(), &payload[..]);
+        assert_eq!(
+            pkt.remote_addr.as_ref().and_then(|a| a.to_socket()),
+            Some(visitor_addr),
+            "remote_addr 应是访客 UDP 地址"
+        );
+
+        // 客户端 → 访客：用服务端给出的 remote_addr 回 65,507 B，服务端原样回写。
+        let reply: Vec<u8> = (0..nfrp_common::frp::msg::MAX_UDP_PAYLOAD_SIZE)
+            .map(|i| (i % 249) as u8)
+            .collect();
+        let mut reply_pkt = nfrp_common::frp::msg::UdpPacket::new(&reply, &visitor_addr);
+        reply_pkt.remote_addr = pkt.remote_addr.clone();
+        peer.send_msg(&FrpMessage::UdpPacket(reply_pkt))
+            .await
+            .unwrap();
+        let mut buf = vec![0u8; nfrp_common::frp::msg::MAX_UDP_PAYLOAD_SIZE];
+        let (n, from) = tokio::time::timeout(Duration::from_secs(10), visitor.recv_from(&mut buf))
+            .await
+            .expect("等待访客收到 65,507 B 回包超时")
+            .expect("访客读 UDP 回包失败");
+        assert_eq!(n, nfrp_common::frp::msg::MAX_UDP_PAYLOAD_SIZE);
+        assert_eq!(&buf[..n], &reply[..]);
+        assert_eq!(from, udp_addr);
+
+        server_task.abort();
+    }
 }
