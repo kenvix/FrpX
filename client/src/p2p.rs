@@ -784,17 +784,21 @@ pub async fn official_provider(
     cfg: &ClientConfig,
     proxy: &ProxyConfig,
     sid: &str,
+    health: &Arc<crate::health::Monitor>,
+    link: &Arc<crate::link::ServerLink>,
+    proxy_name: &str,
+    start: &nfrp_common::frp::msg::StartWorkConn,
 ) -> Result<()> {
     let (sock, mapped) = official_prepare(&route.stun_servers).await?;
     let txn = nfrp_common::util::new_run_id();
-    let proxy_name = if cfg.user.is_empty() {
+    let wire_proxy_name = if cfg.user.is_empty() {
         proxy.name.clone()
     } else {
         format!("{}.{}", cfg.user, proxy.name)
     };
     let req = NatHoleClient {
         transaction_id: txn.clone(),
-        proxy_name,
+        proxy_name: wire_proxy_name,
         sid: sid.to_string(),
         mapped_addrs: mapped,
         ..Default::default()
@@ -821,17 +825,149 @@ pub async fn official_provider(
         }
     };
     route.bus.report(&resp.sid, true);
+    let cfg = cfg.clone();
+    let proxy = proxy.clone();
+    let proxy_name = proxy_name.to_string();
+    let start = start.clone();
+    let health = health.clone();
+    let link = link.clone();
+    if resp.protocol == "kcp" {
+        #[cfg(feature = "kcp")]
+        {
+            let kcp_stream =
+                kcp_accept(sock, &[raddr], Some(raddr.ip()), "", PUNCH_TIMEOUT, 1).await?;
+            let mut acceptor = nfrp_common::frp::mux::serve(
+                Box::pin(kcp_stream),
+                nfrp_common::frp::mux::MuxKeepalive::from_secs(10),
+            );
+            while let Some(stream) = acceptor.accept().await {
+                let (cfg, proxy, proxy_name, start, health, link) = (
+                    cfg.clone(),
+                    proxy.clone(),
+                    proxy_name.clone(),
+                    start.clone(),
+                    health.clone(),
+                    link.clone(),
+                );
+                tokio::spawn(async move {
+                    if let Err(e) =
+                        official_handle_stream(stream, cfg, proxy, proxy_name, start, health, link)
+                            .await
+                    {
+                        debug!("官方 NatHole KCP 流处理结束：{e:#}");
+                    }
+                });
+            }
+            return Ok(());
+        }
+        #[cfg(not(feature = "kcp"))]
+        bail!("本产物未编译 KCP 传输支持（kcp feature）");
+    }
+    let raw = sock.into_std().context("转换 NatHole UDP socket 失败")?;
+    let endpoint = Endpoint::new(
+        EndpointConfig::default(),
+        Some(server_config()?),
+        raw,
+        Arc::new(TokioRuntime),
+    )
+    .context("创建 NatHole QUIC endpoint 失败")?;
+    let conn = quic_accept(&endpoint, Some(raddr.ip()), Instant::now() + PUNCH_TIMEOUT).await?;
+    loop {
+        match conn.accept_bi().await {
+            Ok((send, recv)) => {
+                let stream: nfrp_common::frp::stream::BoxStream = Box::pin(QuicStream {
+                    send,
+                    recv,
+                    _endpoint: endpoint.clone(),
+                });
+                let (cfg, proxy, proxy_name, start, health, link) = (
+                    cfg.clone(),
+                    proxy.clone(),
+                    proxy_name.clone(),
+                    start.clone(),
+                    health.clone(),
+                    link.clone(),
+                );
+                tokio::spawn(async move {
+                    if let Err(e) =
+                        official_handle_stream(stream, cfg, proxy, proxy_name, start, health, link)
+                            .await
+                    {
+                        debug!("官方 NatHole QUIC 流处理结束：{e:#}");
+                    }
+                });
+            }
+            Err(e) => {
+                debug!(proxy = %proxy.name, "官方 NatHole 隧道结束：{e}");
+                return Ok(());
+            }
+        }
+    }
+}
+
+async fn official_handle_stream(
+    mut stream: nfrp_common::frp::stream::BoxStream,
+    cfg: ClientConfig,
+    proxy: ProxyConfig,
+    proxy_name: String,
+    start: nfrp_common::frp::msg::StartWorkConn,
+    health: Arc<crate::health::Monitor>,
+    link: Arc<crate::link::ServerLink>,
+) -> Result<()> {
+    if !health.is_healthy(&proxy_name) {
+        bail!("代理 [{proxy_name}] 健康检查未通过，暂不提供服务");
+    }
+    if let Some(built) = crate::plugin::Plugin::from_proxy(&proxy) {
+        let plug = built.with_context(|| format!("代理 [{}] 的插件配置有误", proxy.name))?;
+        let ctx = crate::plugin::Ctx {
+            proxy_name: &start.proxy_name,
+            src: None,
+        };
+        return plug.serve(stream, Vec::new(), &ctx).await;
+    }
     let local_addr = nfrp_common::util::resolve_addr(&proxy.local_addr)
         .await
         .with_context(|| format!("解析内网地址 {} 失败", proxy.local_addr))?;
     let mut local = tokio::net::TcpStream::connect(local_addr)
         .await
         .with_context(|| format!("连接内网服务 {local_addr} 失败"))?;
-    let mut stream = official_connect(sock, raddr, &resp, key, false).await?;
-    match nfrp_common::util::relay_between(&mut local, &mut stream).await {
-        Ok((up, down)) => debug!(proxy = %proxy.name, "官方 NatHole P2P 转发结束：{up}B/{down}B"),
-        Err(e) => debug!(proxy = %proxy.name, "官方 NatHole P2P 转发中断：{e}"),
+    if let Some(ver) = proxy.proxy_protocol_version() {
+        if !start.src_addr.is_empty() && start.src_port != 0 {
+            let dst_ip = if start.dst_addr.trim().is_empty() {
+                "127.0.0.1".to_string()
+            } else {
+                start.dst_addr.clone()
+            };
+            let src =
+                nfrp_common::util::resolve_addr(&format!("{}:{}", start.src_addr, start.src_port))
+                    .await?;
+            let dst =
+                nfrp_common::util::resolve_addr(&format!("{dst_ip}:{}", start.dst_port)).await?;
+            let head = nfrp_common::proxy_protocol::encode(&src, &dst, ver)?;
+            local.write_all(&head).await?;
+        }
     }
+    let limit = nfrp_common::throttle::parse_bandwidth(&proxy.bandwidth_limit).unwrap_or(0);
+    let eff_enc = proxy.use_encryption || cfg.use_encryption;
+    let eff_comp = proxy.use_compression || cfg.use_compression;
+    let result = if eff_enc || eff_comp {
+        let key =
+            eff_enc.then(|| nfrp_common::frp::v1::derive_key(cfg.effective_token().as_bytes()));
+        let mut wrapped = nfrp_common::frp::proxy_stream::ProxyStream::new(stream, key, eff_comp);
+        if limit > 0 {
+            nfrp_common::throttle::relay_throttled(wrapped, local, limit, limit).await
+        } else {
+            nfrp_common::util::relay_between(&mut wrapped, &mut local).await
+        }
+    } else if limit > 0 {
+        nfrp_common::throttle::relay_throttled(stream, local, limit, limit).await
+    } else {
+        nfrp_common::util::relay_between(&mut stream, &mut local).await
+    };
+    if let Err(e) = result {
+        debug!(proxy = %proxy.name, "官方 NatHole P2P 转发中断：{e}");
+    }
+    let _ = link;
     Ok(())
 }
 

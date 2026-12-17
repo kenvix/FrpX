@@ -91,7 +91,17 @@ async fn work_conn_flow(
                 .await
                 .map_err(|_| anyhow!("等待 NatHoleSid 超时"))??;
             if let Some(nfrp_common::frp::msg::FrpMessage::NatHoleSid(sid)) = msg {
-                return crate::p2p::official_provider(&route, &link.cfg, &proxy, &sid.sid).await;
+                return crate::p2p::official_provider(
+                    &route,
+                    &link.cfg,
+                    &proxy,
+                    &sid.sid,
+                    &health,
+                    &link,
+                    &proxy_name,
+                    &start,
+                )
+                .await;
             }
             anyhow::bail!("官方 xtcp 工作连接期望 NatHoleSid");
         }
