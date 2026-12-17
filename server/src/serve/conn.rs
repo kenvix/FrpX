@@ -443,10 +443,13 @@ pub(super) async fn handle_frp_stream(
             Ok(ServerAccept::Work { conn, msg }) => {
                 // 工作流握手带 run_id + token，验过同样说明客户端是熟客 ⇒
                 // 会话也标已认证（同 Control 臂）。
-                if let Some(f) = &session_authed {
-                    f.store(true, Ordering::Relaxed);
+                let result = handle_work(conn, msg, &sec, registry, peer).await;
+                if result.is_ok() {
+                    if let Some(f) = &session_authed {
+                        f.store(true, Ordering::Relaxed);
+                    }
                 }
-                handle_work(conn, msg, &sec, registry, peer).await
+                result
             }
             Ok(ServerAccept::Visitor { conn, msg }) => {
                 handle_visitor(conn, msg, registry, cfg.clone()).await

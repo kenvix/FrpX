@@ -246,23 +246,16 @@ where
         // 这里是**用户自配的** HTTP 代理访问密码（不是服务端凭证），
         // 风险等级低，但没有理由留一处 `==` 比密钥的路径 ——
         // 逐字节比较会通过响应耗时泄露前缀，攻击者可据此逐位猜。
-        if !route.http_user.is_empty() {
-            let ok = match (&auth_user, route.http_pwd.is_empty()) {
-                (Some(u), true) => constant_time_eq(u, &route.http_user),
-                (Some(u), false) => {
-                    // 用户名 + 密码都校验
-                    let raw = req.get("authorization").unwrap_or("");
-                    let expect = format!("{}:{}", route.http_user, route.http_pwd);
-                    use base64::{engine::general_purpose::STANDARD, Engine as _};
-                    let given = raw
-                        .split_once(' ')
-                        .and_then(|(_, v)| STANDARD.decode(v.trim().as_bytes()).ok())
-                        .and_then(|b| String::from_utf8(b).ok())
-                        .unwrap_or_default();
-                    constant_time_eq(u, &route.http_user) && constant_time_eq(&given, &expect)
-                }
-                (None, _) => false,
-            };
+        if !route.http_user.is_empty() || !route.http_pwd.is_empty() {
+            let raw = req.get("authorization").unwrap_or("");
+            let expect = format!("{}:{}", route.http_user, route.http_pwd);
+            use base64::{engine::general_purpose::STANDARD, Engine as _};
+            let given = raw
+                .split_once(' ')
+                .and_then(|(_, v)| STANDARD.decode(v.trim().as_bytes()).ok())
+                .and_then(|b| String::from_utf8(b).ok())
+                .unwrap_or_default();
+            let ok = constant_time_eq(&given, &expect);
             if !ok {
                 io.stream
                     .write_all(

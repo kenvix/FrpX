@@ -20,6 +20,10 @@ use nfrp_server::{limits_from, Registry};
     about = "NFrp 服务端（兼容原版 frp）"
 )]
 struct Cli {
+    /// 打印 NFRp 包版本（等价官方 `frps -V` 的格式）
+    #[arg(short = 'V')]
+    pkg_version: bool,
+
     /// 打印**上游 frp 兼容版本号**（等价于原版 frps 的 `frps -v`）
     ///
     /// 只输出裸版本号（如 `0.71.0`），方便脚本解析。
@@ -68,6 +72,11 @@ struct Cli {
 async fn main() -> Result<()> {
     let cli = Cli::parse();
 
+    if cli.pkg_version {
+        println!("nfrp-server {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
+
     // 与原版 frps 一致：`-v` 只打印版本号就退出（脚本/面板会解析它）
     if cli.version || cli.frp_version {
         println!("{}", nfrp_common::frp::FRP_WIRE_VERSION);
@@ -110,6 +119,7 @@ async fn main() -> Result<()> {
     }
     if let Some(token) = &cli.token {
         cfg.token = token.clone();
+        cfg.auth.token = token.clone();
     }
 
     // `auth.tokenSource` —— 服务端的**期望 token** 也能来自外部源。

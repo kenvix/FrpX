@@ -144,7 +144,7 @@ pub(super) async fn handle_tcpmux(
         return Ok(());
     };
 
-    if !route.http_user.is_empty() {
+    if !route.http_user.is_empty() || !route.http_pwd.is_empty() {
         // 常量时间比较。
         //
         // 这里原来写的是 `user.as_deref() == Some(...)` —— 与同文件 815 行那段

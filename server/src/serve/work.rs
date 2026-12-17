@@ -610,15 +610,17 @@ pub(super) async fn handle_visitor(
     }
 
     let (stream, leftover) = conn.into_stream();
+    let (use_encryption, use_compression) = entry.client.proxy_flags(&proxy_name);
+    let data_key = use_encryption
+        .then(|| nfrp_common::frp::v1::derive_key(registry.security().auth_cfg.token.as_bytes()));
     let user = PendingUser {
         proxy: proxy_name.clone(),
         proxy_type: entry.proxy_type.clone(),
         client_user: entry.client.user.clone(),
         client_run_id: entry.client.run_id(),
-        // visitor 走的是 visitor 自己那条通道，加密/压缩由它自己协商
-        use_encryption: false,
-        use_compression: false,
-        data_key: None,
+        use_encryption,
+        use_compression,
+        data_key,
         // visitor 没有公网端口概念
         remote_port: 0,
         stream: Box::pin(PrefixedStream::new(leftover, stream)),

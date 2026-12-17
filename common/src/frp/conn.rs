@@ -354,7 +354,8 @@ impl FrpConn {
             bail!("v1 控制通道加密只能用在 v1 连接上");
         }
         self.crypto = ControlCrypto::V1(Box::new(v1::CryptoStream::new(token)));
-        Ok(())
+        // 与 v2 `upgrade` 相同：LoginResp 之后粘在同一 TCP 段的密文必须立刻解出来。
+        self.decrypt_raw_into_plain()
     }
 
     /// v2：切换为 AEAD 加密帧流。

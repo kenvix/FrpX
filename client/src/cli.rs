@@ -15,6 +15,10 @@ use clap::Parser;
     about = "NFrp 客户端（兼容原版 frp）"
 )]
 pub(crate) struct Cli {
+    /// 打印 NFRp 包版本（等价官方 `frpc -V` 的格式）
+    #[arg(short = 'V')]
+    pub(crate) pkg_version: bool,
+
     /// 子命令：`verify` / `status` / `reload` / `stop`，对应原版 frpc 的同名命令。
     ///
     /// **不写子命令时行为与以前完全一致**（读配置、跑隧道）—— 只是多了一层

@@ -59,6 +59,11 @@ use crate::{
 async fn main() -> Result<()> {
     let cli = Cli::parse();
 
+    if cli.pkg_version {
+        println!("nfrp-client {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
+
     // 必须**第一个**处理：原版 frpc 的 `-v` 就是"打印版本号然后退出"，
     // 面板/启动器会在拉起隧道之前先跑它做格式协商。
     if cli.version || cli.frp_version {
@@ -111,6 +116,7 @@ async fn main() -> Result<()> {
     }
     if let Some(t) = &cli.token {
         cfg.token = t.clone();
+        cfg.auth.token = t.clone();
     }
 
     let level = cli

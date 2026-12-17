@@ -622,6 +622,7 @@ impl NewProxy {
                 m.locations = p.locations.clone();
                 m.http_user = p.http_user.clone();
                 m.http_pwd = p.http_pwd.clone();
+                m.route_by_http_user = p.route_by_http_user.clone();
                 m.host_header_rewrite = p.host_header_rewrite.clone();
                 m.group = p.group.clone();
                 m.group_key = p.group_key.clone();

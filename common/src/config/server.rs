@@ -18,7 +18,7 @@ use super::defaults::{
     default_true, default_udp_packet_size, default_user_conn_timeout, default_vhost_http_timeout,
     default_work_conn_idle_timeout, default_work_port,
 };
-use super::parse::parse_server_toml;
+use super::parse::parse_server;
 use super::ports::{de_port_ranges, port_allowed, PortRange};
 use super::protocol::Protocol;
 
@@ -1106,7 +1106,7 @@ impl ServerConfig {
     /// 走 [`parse_server_toml`]，因此**原版 frps 的配置文件可以直接用**。
     pub fn load<P: AsRef<Path>>(path: P) -> Result<Self> {
         let raw = std::fs::read_to_string(path.as_ref()).map_err(crate::error::Error::Io)?;
-        parse_server_toml(&raw)
+        parse_server(&raw)
     }
 
     /// 写入一份带注释的示例配置。

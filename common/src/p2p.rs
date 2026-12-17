@@ -430,8 +430,8 @@ pub fn decode(pkt: &[u8]) -> Option<Packet> {
         return None;
     }
     match pkt[4] {
-        VERSION_V1 => decode_v1(pkt),
-        VERSION_V2 => decode_v2(pkt),
+        VERSION_V1 if pkt.len() >= HELLO_LEN_V1 => decode_v1(pkt),
+        VERSION_V2 if pkt.len() >= HELLO_LEN => decode_v2(pkt),
         _ => None,
     }
 }
@@ -512,9 +512,8 @@ fn decode_v2(pkt: &[u8]) -> Option<Packet> {
 }
 
 fn sid_at(pkt: &[u8], off: usize) -> Option<String> {
-    let sid = std::str::from_utf8(&pkt[off..off + SID_LEN])
-        .ok()?
-        .to_string();
+    let end = off.checked_add(SID_LEN)?;
+    let sid = std::str::from_utf8(pkt.get(off..end)?).ok()?.to_string();
     if !sid.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }

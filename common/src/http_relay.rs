@@ -450,6 +450,15 @@ impl HeadParts {
     /// 允许重复的是 RFC 明确可合并的列表型头（`set-cookie` 不能合并，
     /// 但它本来就要全部保留；其余列表型的 `,` 合并语义由下游处理）。
     pub fn dedup_headers(&mut self) -> usize {
+        // 多个 Transfer-Encoding 字段按 HTTP 规则等价于逗号合并后的一个值；
+        // 若按普通重复头丢掉后续字段，校验时看的是合并值、转发时只剩第一段，
+        // chunked 体的 framing 会与头不一致。
+        let te = self.get_all("transfer-encoding");
+        if te.len() > 1 {
+            let merged = te.join(", ");
+            self.remove("transfer-encoding");
+            self.headers.push(("Transfer-Encoding".to_string(), merged));
+        }
         // 这些头**允许多次出现**（语义上就是列表，或必须逐个保留）
         const ALLOW_MULTI: &[&str] = &[
             "set-cookie",
