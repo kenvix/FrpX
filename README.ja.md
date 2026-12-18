@@ -28,7 +28,7 @@
 
 NFrp は [fatedier/frp](https://github.com/fatedier/frp) の Rust 再実装です。
 **公式の wire protocol v1 と v2 の両方に完全対応**しており、公式の `frps` /
-`frpc`（v0.71.0 で実測）とそのまま相互接続できます。サードパーティの frp
+`frpc`（v0.72.1 で実測）とそのまま相互接続できます。サードパーティの frp
 サービスが配布する設定もそのまま使えます。
 
 デフォルトは **v1** で、公式 frp のデフォルトと同じです。そのため、
@@ -346,7 +346,7 @@ NFrp は公式 frp のどちら側でも動作し、双方向とも実測で確�
 | 公式 frps | nfrp frpc（tcp_mux on/off、TLS on、各種プロキシ） | 通過 |
 | nfrp frps | 公式 frpc（stcp プロバイダー / ビジター） | 通過 |
 
-**互換マーカーは変更できません**: `frpc -v` は引き続き裸の `0.71.0` を出力し、
+**互換マーカーは変更できません**: `frpc -v` は引き続き裸の `0.72.1` を出力し、
 wire magic とバージョン文字列、パッケージ内の `frps` / `frpc` という命名も
 すべて維持しています。この 3 つを変えると、公式 frp およびサードパーティ
 サービスとの相互接続が即座に壊れます。
@@ -556,7 +556,7 @@ docker run --rm -p 17000:17000 -p 17002:17002/udp \
   （NatHole 分析記録の保持期間、0 で保持しない）、`httpPlugins`（サーバー側のログイン / プロキシ /
   作業接続コールバック）、`sshTunnelGateway`（OpenSSH `ssh -R` トンネルゲートウェイ）。
 
-  **公式 NatHole / xtcp**: 公式コントローラープロトコルを実装し、公式 `frpc 0.71.0` との
+  **公式 NatHole / xtcp**: 公式コントローラープロトコルを実装し、公式 `frpc 0.72.1` との
   実 e2e も行った（provider / visitor が `NatHoleSid` 作業接続、`NatHoleClient`、
   `NatHoleResp` を経て UDP ホールパンチングを完了し、アクセスに成功）。
 

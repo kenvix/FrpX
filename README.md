@@ -28,7 +28,7 @@
 
 NFrp is a Rust reimplementation of [fatedier/frp](https://github.com/fatedier/frp).
 It is **fully compatible with the upstream wire protocol, both v1 and v2**, and
-interoperates directly with official `frps` / `frpc` (verified against v0.71.0).
+interoperates directly with official `frps` / `frpc` (verified against v0.72.1).
 Configurations pushed by third-party frp providers work as-is.
 
 The default is **v1**, matching upstream's default — so official clients and
@@ -355,7 +355,7 @@ verified in practice:
 | nfrp frps | official frpc (stcp provider / visitor) | Pass |
 
 **Compatibility markers must not change**: `frpc -v` still prints a bare
-`0.71.0`, the wire magic and version string are preserved, and the packaged
+`0.72.1`, the wire magic and version string are preserved, and the packaged
 binaries are still named `frps` / `frpc`. Changing any of these immediately
 breaks interoperability with official frp and third-party platforms.
 
@@ -571,7 +571,7 @@ version".
   work-connection callbacks), `sshTunnelGateway` (OpenSSH `ssh -R` tunnel gateway).
 
   **Official NatHole / xtcp**: the official controller protocol is implemented and was verified with a
-  real end-to-end run against official `frpc 0.71.0` (provider and visitor completed UDP hole punching
+  real end-to-end run against official `frpc 0.72.1` (provider and visitor completed UDP hole punching
   through the `NatHoleSid` work connection, `NatHoleClient`, and `NatHoleResp`, and the connection
   succeeded).
 

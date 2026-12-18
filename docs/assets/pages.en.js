@@ -654,7 +654,7 @@ PAGES_EN['protocol-v1'] = `
 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M15 9l-6 6M9 9l6 6"/></svg>
 <div>
 <strong>Using the salt <code>"crypto"</code> produces a self-consistent implementation that cannot talk to the official one</strong>
-<p>The <strong>master branch</strong> of the official <code>golib</code> changed the salt to <code>crypto</code>, but frp 0.71.0 pins <code>golib v0.8.2</code>, which still uses <code>frp</code>. Following master gives you a client and server that talk to each other but never to the official frp, and the failure is very hard to diagnose.</p>
+<p>The <strong>master branch</strong> of the official <code>golib</code> changed the salt to <code>crypto</code>, but frp 0.72.1 pins <code>golib v0.8.2</code>, which still uses <code>frp</code>. Following master gives you a client and server that talk to each other but never to the official frp, and the failure is very hard to diagnose.</p>
 </div>
 </div>
 
@@ -1286,7 +1286,7 @@ PAGES_EN['compat'] = `
 </tbody>
 </table>
 </div>
-<p>Baseline: official frp <strong>0.71.0</strong>.</p>
+<p>Baseline: official frp <strong>0.72.1</strong>.</p>
 
 <h2>Key name mapping</h2>
 <p>NFrp's <code>ServerConfig</code> and <code>ClientConfig</code> use snake_case while the official configs use camelCase. A compatibility layer bridges the two:</p>
@@ -1316,7 +1316,7 @@ PAGES_EN['compat'] = `
 <tr><td>v1 uses 64 round PBKDF2-HMAC-SHA1</td><td>Fixed by official <code>golib v0.8.2</code>; the master branch changed the salt, and following master breaks official compatibility</td></tr>
 <tr><td>v1 uses AES-128-CFB</td><td>Same reason</td></tr>
 <tr><td>Client does not verify the server certificate by default</td><td>The official frpc is <code>InsecureSkipVerify</code></td></tr>
-<tr><td><code>-v</code> prints <code>0.71.0</code></td><td>Admin panels judge the peer by version string</td></tr>
+<tr><td><code>-v</code> prints <code>0.72.1</code></td><td>Admin panels judge the peer by version string</td></tr>
 </tbody>
 </table>
 </div>
@@ -1422,7 +1422,7 @@ TLV*            each: u16 tag + u32 len + len bytes</code></pre>
 <li>v2: dedicated frame type <code>0x4E</code>;</li>
 <li>v1: dedicated message type byte <code>0x7F</code>.</li>
 </ul>
-<p>Neither value is used by the official implementation up to v0.71.0 (official v1 type bytes are all printable ASCII), so no numbering conflict exists.</p>
+<p>Neither value is used by the official implementation up to v0.72.1 (official v1 type bytes are all printable ASCII), so no numbering conflict exists.</p>
 <p>A peer that does not recognise a <code>kind</code> or <code>tag</code> must skip it rather than fail. Failing would break forward compatibility.</p>
 <h2>Capabilities and carriers</h2>
 <div class="table-wrap">

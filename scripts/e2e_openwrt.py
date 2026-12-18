@@ -9,7 +9,7 @@
     数据真的穿过容器边界，端到端验证而非 mock。
 
 覆盖：
-    1) frps -v / frpc -v 在 OpenWrt rootfs 里输出裸 0.71.0
+    1) frps -v / frpc -v 在 OpenWrt rootfs 里输出裸 0.72.1
     2) init 脚本在 mock procd 下 source 后 start_service 带 respawn、
        stdout/stderr 交给 logd、配置路径正确；reload_service 调 restart
     3) 一条 tcp 代理端到端（宿主机 echo <-> 容器 frpc <-> 容器 frps <-> 宿主机访客）

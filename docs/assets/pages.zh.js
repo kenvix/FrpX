@@ -652,7 +652,7 @@ PAGES_ZH['protocol-v1'] = `
 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M15 9l-6 6M9 9l6 6"/></svg>
 <div>
 <strong>盐写成 <code>"crypto"</code> 会得到一个"自洽但跟官方不通"的实现</strong>
-<p>官方 <code>golib</code> 的 <strong>master 分支</strong>把盐改成了 <code>crypto</code>，但 frp 0.71.0 锁的 <code>golib v0.8.2</code> 用的还是 <code>frp</code>。照 master 写，自己的客户端和服务端能通，但和官方不通，而且很难查。</p>
+<p>官方 <code>golib</code> 的 <strong>master 分支</strong>把盐改成了 <code>crypto</code>，但 frp 0.72.1 锁的 <code>golib v0.8.2</code> 用的还是 <code>frp</code>。照 master 写，自己的客户端和服务端能通，但和官方不通，而且很难查。</p>
 </div>
 </div>
 
@@ -1284,7 +1284,7 @@ PAGES_ZH['compat'] = `
 </tbody>
 </table>
 </div>
-<p>测试基准：官方 frp <strong>0.71.0</strong>。</p>
+<p>测试基准：官方 frp <strong>0.72.1</strong>。</p>
 
 <h2>键名映射</h2>
 <p>NFrp 的 <code>ServerConfig</code> / <code>ClientConfig</code> 用 snake_case，官方用 camelCase。兼容层负责桥接：</p>
@@ -1314,7 +1314,7 @@ PAGES_ZH['compat'] = `
 <tr><td>v1 用 PBKDF2-HMAC-SHA1 64 轮</td><td>官方 <code>golib v0.8.2</code> 固定值；master 分支改过盐，照 master 写会和官方不通</td></tr>
 <tr><td>v1 用 AES-128-CFB</td><td>同上</td></tr>
 <tr><td>客户端 TLS 默认不校验证书</td><td>官方 frpc 就是 <code>InsecureSkipVerify</code></td></tr>
-<tr><td><code>-v</code> 输出 <code>0.71.0</code></td><td>管理面板按版本号判断对端</td></tr>
+<tr><td><code>-v</code> 输出 <code>0.72.1</code></td><td>管理面板按版本号判断对端</td></tr>
 </tbody>
 </table>
 </div>
@@ -1420,7 +1420,7 @@ TLV*            每项：u16 tag + u32 len + len 字节载荷</code></pre>
 <li>v2：专用帧类型 <code>0x4E</code>；</li>
 <li>v1：专用消息类型字节 <code>0x7F</code>。</li>
 </ul>
-<p>官方实现到 v0.71.0 为止未使用这两个值（官方 v1 的类型字节均为可打印 ASCII），不存在编号冲突。</p>
+<p>官方实现到 v0.72.1 为止未使用这两个值（官方 v1 的类型字节均为可打印 ASCII），不存在编号冲突。</p>
 <p>对方不认识的 <code>kind</code> 或 <code>tag</code> 必须跳过而非报错。若报错，向前兼容即不成立。</p>
 <h2>能力与承载方式</h2>
 <div class="table-wrap">

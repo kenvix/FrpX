@@ -85,7 +85,7 @@ Carrier positions:
 - v2: dedicated frame type `0x4E`;
 - v1: dedicated message type byte `0x7F`.
 
-Neither value is used by the official implementation up to v0.71.0 (official v1 type bytes are all printable ASCII), so no numbering conflict exists.
+Neither value is used by the official implementation up to v0.72.1 (official v1 type bytes are all printable ASCII), so no numbering conflict exists.
 
 A peer that does not recognise a `kind` or `tag` must skip it rather than fail. Failing would break forward compatibility.
 

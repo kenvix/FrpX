@@ -591,7 +591,7 @@ PAGES['protocol-v1'] = `
 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M15 9l-6 6M9 9l6 6"/></svg>
 <div>
 <strong>Using the salt <code>"crypto"</code> produces a self-consistent implementation that cannot talk to the official one</strong>
-<p>The <strong>master branch</strong> of the official <code>golib</code> changed the salt to <code>crypto</code>, but frp 0.71.0 pins <code>golib v0.8.2</code>, which still uses <code>frp</code>. Following master gives you a client and server that talk to each other but never to the official frp, and the failure is very hard to diagnose.</p>
+<p>The <strong>master branch</strong> of the official <code>golib</code> changed the salt to <code>crypto</code>, but frp 0.72.1 pins <code>golib v0.8.2</code>, which still uses <code>frp</code>. Following master gives you a client and server that talk to each other but never to the official frp, and the failure is very hard to diagnose.</p>
 </div>
 </div>
 
@@ -1203,7 +1203,7 @@ PAGES['compat'] = `
 </tbody>
 </table>
 </div>
-<p>Baseline: official frp <strong>0.71.0</strong>.</p>
+<p>Baseline: official frp <strong>0.72.1</strong>.</p>
 
 <h2>Key name mapping</h2>
 <p>NFrp's <code>ServerConfig</code> and <code>ClientConfig</code> use snake_case while the official configs use camelCase. A compatibility layer bridges the two:</p>
@@ -1233,7 +1233,7 @@ PAGES['compat'] = `
 <tr><td>v1 uses 64 round PBKDF2-HMAC-SHA1</td><td>Fixed by official <code>golib v0.8.2</code>; the master branch changed the salt, and following master breaks official compatibility</td></tr>
 <tr><td>v1 uses AES-128-CFB</td><td>Same reason</td></tr>
 <tr><td>Client does not verify the server certificate by default</td><td>The official frpc is <code>InsecureSkipVerify</code></td></tr>
-<tr><td><code>-v</code> prints <code>0.71.0</code></td><td>Admin panels judge the peer by version string</td></tr>
+<tr><td><code>-v</code> prints <code>0.72.1</code></td><td>Admin panels judge the peer by version string</td></tr>
 </tbody>
 </table>
 </div>

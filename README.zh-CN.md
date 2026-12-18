@@ -26,7 +26,7 @@
 
 ---
 
-NFrp 是 [fatedier/frp](https://github.com/fatedier/frp) 的 Rust 重实现，**完整兼容官方 wire protocol v1 与 v2**，可与官方 `frps` / `frpc`（v0.71.0 实测）直接互通，第三方 frp 平台下发的配置也能直接用。
+NFrp 是 [fatedier/frp](https://github.com/fatedier/frp) 的 Rust 重实现，**完整兼容官方 wire protocol v1 与 v2**，可与官方 `frps` / `frpc`（v0.72.1 实测）直接互通，第三方 frp 平台下发的配置也能直接用。
 
 默认走 **v1**，与官方 frp 的默认值一致 —— 所以官方客户端 / 服务端**不需要改任何配置**就能连上。
 
@@ -315,7 +315,7 @@ NFrp 可运行在官方 frp 的任一侧，双向实测通过：
 | 官方 frps | nfrp frpc（tcp_mux on/off、TLS on、各类代理） | 通过 |
 | nfrp frps | 官方 frpc（stcp 提供者 / 访客） | 通过 |
 
-**兼容标识不可更改**：`frpc -v` 仍输出裸 `0.71.0`，线协议魔术字与版本串、包内 `frps` / `frpc` 命名全部保持。改动这三样会立刻破坏与官方 frp 及第三方平台的互通。
+**兼容标识不可更改**：`frpc -v` 仍输出裸 `0.72.1`，线协议魔术字与版本串、包内 `frps` / `frpc` 命名全部保持。改动这三样会立刻破坏与官方 frp 及第三方平台的互通。
 
 ## 配置
 
@@ -483,7 +483,7 @@ docker run --rm -p 17000:17000 -p 17002:17002/udp \
   （NatHole 分析记录保留期，0 = 不保留）、`httpPlugins`（服务端登录/代理/
   工作连接回调）、`sshTunnelGateway`（OpenSSH `ssh -R` 隧道网关）。
 
-  **官方 NatHole / xtcp**：已实现官方控制器协议，并用官方 `frpc 0.71.0`
+  **官方 NatHole / xtcp**：已实现官方控制器协议，并用官方 `frpc 0.72.1`
   做过真实 e2e（provider/visitor 经 `NatHoleSid` 工作连接、`NatHoleClient`、
   `NatHoleResp` 完成 UDP 打洞，访问成功）。
 
