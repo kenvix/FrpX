@@ -15,7 +15,8 @@
 //!          包，在自己 NAT 上留下 outbound 记录。
 //!  4. 直连  visitor 用**同一个** socket 向 provider 发握手包。洞已经开好，
 //!           包能进来。
-//!  5. 校验  provider 确认对方 IP 就是牵线下发的那个，双方再对一次口令。
+//!  5. 校验  provider 确认对方 **IP+端口** 命中牵线 / MakeHole 给出的候选，
+//!           双方再对一次口令。
 //! ```
 //!
 //! 任何一步失败都会返回 `Err`，调用方回退 stcp 中继 ——
@@ -183,10 +184,10 @@ pub async fn accept_as_provider(
     let rd = rendezvous(&sock, server, Role::Provider, sid, Transport::Quic, window).await?;
     debug!(peer = ?rd.addrs, %sid, transport = ?rd.transport, "牵线完成，provider 开始打洞并等待入站");
 
-    // 预测模式下 visitor 的**端口**不一定等于牵线下发的那个（对称 NAT），
-    // 所以准入条件放宽到"IP 必须是牵线下发的那个" —— 真正的身份校验是
-    // 后面的应用口令，地址校验只是第一道筛子。
-    let expect_ip = rd.addrs.first().map(|a| a.ip());
+    // 准入地址 = 牵线观测到的全部对端地址 + 端口预测展开的候选。
+    // 必须精确命中 IP+端口（与官方 frp v0.72.1 `sameUDPAddr` 一致）；
+    // 端口预测只是把候选集合扩大，不再等于"同 IP 任意端口都收"。
+    let expected = expected_peer_addrs(&rd);
 
     let raw = sock.into_std().context("转换 UDP socket 失败")?;
     let stream = match rd.transport {
@@ -205,7 +206,7 @@ pub async fn accept_as_provider(
             let deadline = Instant::now() + PUNCH_TIMEOUT;
             let punching = tokio::spawn(punch_loop(puncher, rd.candidates.clone(), deadline));
 
-            let accepted = quic_accept(&endpoint, expect_ip, deadline).await;
+            let accepted = quic_accept(&endpoint, &expected, deadline).await;
             punching.abort();
             let conn = accepted?;
             let (send, recv) = conn
@@ -227,7 +228,7 @@ pub async fn accept_as_provider(
                 let s = kcp_accept(
                     sock,
                     &rd.candidates,
-                    expect_ip,
+                    &expected,
                     sid,
                     PUNCH_TIMEOUT,
                     kcp::conv_from_sid(sid),
@@ -754,7 +755,9 @@ pub async fn serve_as_provider(
         &cfg.dns_server,
     )
     .await;
-    let local_proxy_name = nfrp_common::util::strip_user_prefix(&cfg.wire_user(), &m.proxy_name);
+    // 调用方已经按（可能被插件改写的）线上名解析出本地代理配置，这里直接
+    // 用本地名，不能再从线上名剥前缀（改名后剥出来的不是本地键）。
+    let local_proxy_name = proxy.name.as_str();
     let meta = P2PStreamMeta {
         wire_proxy_name: m.proxy_name.clone(),
         src,
@@ -1300,7 +1303,13 @@ pub async fn official_provider(
     let outcome = ProviderOutcome::new(&route.bus, sid);
     let (sock, mapped) = official_prepare(&route.stun_servers, &route.dns_server).await?;
     let txn = nfrp_common::util::new_run_id();
-    let wire_proxy_name = nfrp_common::util::add_user_prefix(&cfg.wire_user(), &proxy.name);
+    // 服务端 `StartWorkConn` 里的线上名可能是插件改写后的；配对时服务端按
+    // 注册的线上名校验 `NatHoleClient.proxy_name`，优先原样回传它。
+    let wire_proxy_name = if start.proxy_name.is_empty() {
+        nfrp_common::util::add_user_prefix(&cfg.wire_user(), &proxy.name)
+    } else {
+        start.proxy_name.clone()
+    };
     let req = NatHoleClient {
         transaction_id: txn.clone(),
         proxy_name: wire_proxy_name,
@@ -1344,7 +1353,7 @@ pub async fn official_provider(
             // 连接此时才真正建立：在此之前（含 accept 超时）只回失败。
             let kcp_stream = provider_established(
                 outcome,
-                kcp_accept(sock, &[raddr], Some(raddr.ip()), "", PUNCH_TIMEOUT, 1),
+                kcp_accept(sock, &[raddr], &[raddr], "", PUNCH_TIMEOUT, 1),
             )
             .await?;
             let mut acceptor = nfrp_common::frp::mux::serve(
@@ -1388,7 +1397,7 @@ pub async fn official_provider(
     // 握手失败 / endpoint 创建失败都会走守卫的失败回报。
     let conn = provider_established(
         outcome,
-        quic_accept(&endpoint, Some(raddr.ip()), Instant::now() + PUNCH_TIMEOUT),
+        quic_accept(&endpoint, &[raddr], Instant::now() + PUNCH_TIMEOUT),
     )
     .await?;
     loop {
@@ -1570,6 +1579,44 @@ fn build_rendezvous(addrs: Vec<SocketAddr>, transport: Transport, window: u16) -
     }
 }
 
+/// 可接受的 provider 入站来源地址：牵线观测到的地址 + 端口预测候选。
+///
+/// 预测只会把同一 IP 的候选端口集合扩大；调用方必须命中其中之一，而不是
+/// 接受该 IP 的任意端口。`candidates` 正常情况下已经包含 `addrs`，这里仍
+/// 显式合并，避免以后改 `expand_candidates` 时悄悄丢掉观测到的地址。
+fn expected_peer_addrs(rd: &Rendezvous) -> Vec<SocketAddr> {
+    let mut out = rd.candidates.clone();
+    for a in &rd.addrs {
+        if !out.contains(a) {
+            out.push(*a);
+        }
+    }
+    out
+}
+
+/// 把 IPv4-mapped IPv6 归一为 IPv4，让 `[::ffff:1.2.3.4]` 与 `1.2.3.4`
+/// 在地址比较时等价（与官方 `net.IP.Equal` 的语义一致）。
+fn canonical_ip(ip: std::net::IpAddr) -> std::net::IpAddr {
+    match ip {
+        std::net::IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => std::net::IpAddr::V4(v4),
+            None => std::net::IpAddr::V6(v6),
+        },
+        v4 => v4,
+    }
+}
+
+/// `remote` 是否精确命中期望的 `(IP, port)` 集合之一。
+///
+/// 端口必须逐字节相等（与官方 frp v0.72.1 `sameUDPAddr` 一致），IP 比较
+/// 对 IPv4 / IPv4-mapped IPv6 的表示差异不敏感；IPv6 scope id 不参与比较。
+fn peer_addr_allowed(remote: SocketAddr, expected: &[SocketAddr]) -> bool {
+    let ip = canonical_ip(remote.ip());
+    expected
+        .iter()
+        .any(|a| a.port() == remote.port() && canonical_ip(a.ip()) == ip)
+}
+
 /// 按对端地址族挑一个"任意地址"用于绑定本地端口。
 fn any_addr(remote: &SocketAddr) -> SocketAddr {
     if remote.is_ipv4() {
@@ -1664,33 +1711,44 @@ async fn quic_connect_any(
     Err(last_err.unwrap_or_else(|| anyhow!("QUIC 握手超时（打洞未成功）")))
 }
 
-/// 等一个入站 QUIC 连接；只认牵线下发过的那个 **IP**。
+/// 等一个入站 QUIC 连接；只认牵线 / MakeHole 给出的 **IP+端口**。
 ///
-/// 端口不再要求完全一致：端口预测场景下 visitor 的实际源端口本来就是
-/// 猜出来的，要求逐字节相等等于把预测功能废掉。真正的身份校验在
-/// [`greet_server`] 那一步（一次一变的会话口令）。
+/// 端口预测场景下候选地址是一组 `(IP, port)`（`rd.addrs` + 预测展开），
+/// visitor 实际源端口必须命中其中之一；同 IP 的其它端口一律拒绝。这与
+/// 官方 frp v0.72.1 `sameUDPAddr(remote, raddr)` 的精确地址检查一致。
+/// 被拒的连接不会消耗本次 accept：继续等到 deadline，避免共享 NAT 上
+/// 抢先连入的其它端口把真正 visitor 的一次尝试挤掉。
 async fn quic_accept(
     endpoint: &Endpoint,
-    expect_ip: Option<std::net::IpAddr>,
+    expected: &[SocketAddr],
     deadline: Instant,
 ) -> Result<Connection> {
-    let incoming = tokio::time::timeout_at(deadline, endpoint.accept())
-        .await
-        .map_err(|_| anyhow!("等待入站 P2P 连接超时（打洞未成功）"))?
-        .ok_or_else(|| anyhow!("QUIC endpoint 已关闭"))?;
-    let conn = incoming
-        .accept()
-        .map_err(|e| anyhow!("接受 QUIC 连接失败：{e}"))?
-        .await
-        .map_err(|e| anyhow!("QUIC 握手失败：{e}"))?;
-    let remote = conn.remote_address();
-    if let Some(ip) = expect_ip {
-        if remote.ip() != ip {
-            conn.close(0u32.into(), b"unexpected peer");
-            bail!("拒绝来自 {remote} 的 P2P 连接（牵线下发的 IP 是 {ip}）");
+    loop {
+        let incoming = tokio::time::timeout_at(deadline, endpoint.accept())
+            .await
+            .map_err(|_| anyhow!("等待入站 P2P 连接超时（打洞未成功）"))?
+            .ok_or_else(|| anyhow!("QUIC endpoint 已关闭"))?;
+        let remote = incoming.remote_address();
+        if !peer_addr_allowed(remote, expected) {
+            debug!(%remote, ?expected, "拒绝来源不在牵线候选中的 QUIC 连接");
+            incoming.refuse();
+            continue;
         }
+        let conn = incoming
+            .accept()
+            .map_err(|e| anyhow!("接受 QUIC 连接失败：{e}"))?
+            .await
+            .map_err(|e| anyhow!("QUIC 握手失败：{e}"))?;
+        // 握手完成后再核对一次实际地址：防止握手期间地址迁移或
+        // `remote_address()` 与最终 5 元组不一致。
+        let remote = conn.remote_address();
+        if !peer_addr_allowed(remote, expected) {
+            conn.close(0u32.into(), b"unexpected peer");
+            debug!(%remote, ?expected, "QUIC 连接实际来源不在牵线候选中，已拒绝");
+            continue;
+        }
+        return Ok(conn);
     }
-    Ok(conn)
 }
 
 // ---------------------------------------------------------------------------
@@ -1725,11 +1783,15 @@ async fn kcp_connect_any(
 }
 
 /// KCP 侧 provider：边打洞边等第一个数据报，从中认出 visitor。
+///
+/// 只有来源精确命中牵线 / MakeHole 给出的 `(IP, port)` 候选（从
+/// `candidates` 里筛出的 `expected`）才建立会话；同 IP 的其它端口忽略。
+/// 与官方 v0.72.1 用 connected UDP 把 KCP 对端钉在 `raddr` 上等价。
 #[cfg(feature = "kcp")]
 async fn kcp_accept(
     sock: UdpSocket,
     candidates: &[SocketAddr],
-    expect_ip: Option<std::net::IpAddr>,
+    expected: &[SocketAddr],
     sid: &str,
     timeout: Duration,
     conv: u32,
@@ -1749,11 +1811,9 @@ async fn kcp_accept(
         }
         match tokio::time::timeout(remain.min(PUNCH_INTERVAL * 4), sock.recv_from(&mut buf)).await {
             Ok(Ok((n, from))) => {
-                if let Some(ip) = expect_ip {
-                    if from.ip() != ip {
-                        debug!(%from, "忽略陌生来源的 P2P 报文");
-                        continue;
-                    }
+                if !peer_addr_allowed(from, expected) {
+                    debug!(%from, ?expected, "忽略来源不在牵线候选中的 P2P 报文");
+                    continue;
                 }
                 debug!(%from, %sid, "KCP 收到首个数据报，开始建链");
                 return Ok(KcpStream::spawn(
@@ -2146,6 +2206,74 @@ mod tests {
         assert_eq!(rd.candidates.len(), 1);
     }
 
+    /// 允许列表必须覆盖观测地址与预测候选，并拒绝同 IP 的其它端口 ——
+    /// 端口预测不能退化成"同 IP 任意端口都收"。
+    #[test]
+    fn expected_peers_cover_observed_and_predicted_ports_only() {
+        let observed: SocketAddr = "203.0.113.9:45001".parse().unwrap();
+        let rd = build_rendezvous(vec![observed], Transport::Quic, 8);
+        let expected = expected_peer_addrs(&rd);
+        for a in &rd.addrs {
+            assert!(expected.contains(a), "观测地址必须在允许列表里");
+        }
+        for a in &rd.candidates {
+            assert!(expected.contains(a), "预测候选必须在允许列表里");
+            assert!(peer_addr_allowed(*a, &expected), "每个预测候选都应被接受");
+        }
+        assert!(peer_addr_allowed(observed, &expected));
+        assert!(
+            !peer_addr_allowed("203.0.113.9:1".parse().unwrap(), &expected),
+            "同 IP 但不在候选窗口内的端口必须被拒绝"
+        );
+        assert!(
+            !peer_addr_allowed("203.0.113.10:45001".parse().unwrap(), &expected),
+            "不同 IP 即使端口相同也必须被拒绝"
+        );
+    }
+
+    /// IP 比较与官方 `net.IP.Equal` 一样与表示无关：IPv4 与 IPv4-mapped
+    /// IPv6 视为同一地址；端口必须精确相等（`sameUDPAddr` 的核心语义）。
+    #[test]
+    fn peer_addr_match_is_port_exact_and_accepts_mapped_v4() {
+        let v4: SocketAddr = "203.0.113.9:45001".parse().unwrap();
+        let mapped: SocketAddr = "[::ffff:203.0.113.9]:45001".parse().unwrap();
+        let v6: SocketAddr = "[2001:db8::1]:45001".parse().unwrap();
+
+        assert!(peer_addr_allowed(v4, &[v4]));
+        assert!(
+            peer_addr_allowed(mapped, &[v4]),
+            "mapped remote 应命中 v4 期望"
+        );
+        assert!(
+            peer_addr_allowed(v4, &[mapped]),
+            "v4 remote 应命中 mapped 期望"
+        );
+
+        assert!(
+            !peer_addr_allowed("203.0.113.9:45002".parse().unwrap(), &[v4]),
+            "同 IP 不同端口必须拒绝"
+        );
+        assert!(
+            !peer_addr_allowed("[::ffff:203.0.113.9]:45002".parse().unwrap(), &[v4]),
+            "mapped 形式同样必须端口精确"
+        );
+        assert!(!peer_addr_allowed(
+            "203.0.113.10:45001".parse().unwrap(),
+            &[v4]
+        ));
+
+        assert!(peer_addr_allowed(v6, &[v6]));
+        assert!(!peer_addr_allowed(
+            "[2001:db8::1]:45002".parse().unwrap(),
+            &[v6]
+        ));
+        assert!(!peer_addr_allowed(
+            "[2001:db8::2]:45001".parse().unwrap(),
+            &[v6]
+        ));
+        assert!(!peer_addr_allowed(v4, &[]), "空允许列表必须拒绝");
+    }
+
     /// 端到端：同一台机器上两个 endpoint 互相打，验证握手序列本身是对的。
     ///
     /// 这不是真的 NAT 打洞（回环上没有 NAT），但能验证
@@ -2304,6 +2432,157 @@ mod tests {
         assert_eq!(&buf, b"pong", "P2P 链路必须双向可通");
     }
 
+    /// 同 IP、不同 UDP 端口的 QUIC 连接必须被拒绝；真正来自候选地址的
+    /// visitor 随后仍能被接受（被拒连接不消耗本次 accept）。
+    #[tokio::test]
+    async fn quic_accept_rejects_same_ip_different_port() {
+        let server = Endpoint::new(
+            EndpointConfig::default(),
+            Some(server_config().unwrap()),
+            std::net::UdpSocket::bind("127.0.0.1:0").unwrap(),
+            Arc::new(TokioRuntime),
+        )
+        .unwrap();
+        let server_addr = server.local_addr().unwrap();
+
+        let good_sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let good_addr = good_sock.local_addr().unwrap();
+        let good = Endpoint::new(
+            EndpointConfig::default(),
+            None,
+            good_sock,
+            Arc::new(TokioRuntime),
+        )
+        .unwrap();
+
+        let bad_sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let bad_addr = bad_sock.local_addr().unwrap();
+        let bad = Endpoint::new(
+            EndpointConfig::default(),
+            None,
+            bad_sock,
+            Arc::new(TokioRuntime),
+        )
+        .unwrap();
+        assert_eq!(good_addr.ip(), bad_addr.ip(), "测试需要同 IP");
+        assert_ne!(good_addr.port(), bad_addr.port(), "测试需要不同端口");
+
+        let accepted = tokio::spawn({
+            let server = server.clone();
+            async move {
+                quic_accept(
+                    &server,
+                    &[good_addr],
+                    Instant::now() + Duration::from_secs(10),
+                )
+                .await
+            }
+        });
+
+        // 1) 同 IP、不同端口先发起一次握手：必须被拒绝（CONNECTION_REFUSED，
+        //    或握手完成但连接被立刻关闭；两种都算拒绝）。
+        let bad_result = tokio::time::timeout(
+            Duration::from_secs(5),
+            bad.connect_with(client_config().unwrap(), server_addr, SERVER_NAME)
+                .unwrap(),
+        )
+        .await
+        .expect("错误端口的连接不应卡住");
+        if let Ok(conn) = bad_result {
+            tokio::time::timeout(Duration::from_secs(5), conn.closed())
+                .await
+                .expect("同 IP 不同端口的 QUIC 连接必须被关闭");
+        }
+
+        // 2) 来自候选地址的 visitor 必须仍被接受。
+        let good_conn = tokio::time::timeout(
+            Duration::from_secs(5),
+            good.connect_with(client_config().unwrap(), server_addr, SERVER_NAME)
+                .unwrap(),
+        )
+        .await
+        .expect("合法 visitor 握手不应卡住")
+        .expect("合法 visitor 应能完成 QUIC 握手");
+        let provider_conn = tokio::time::timeout(Duration::from_secs(5), accepted)
+            .await
+            .expect("quic_accept 不应卡住")
+            .expect("quic_accept 任务不应 panic")
+            .expect("quic_accept 应接受候选地址");
+        assert_eq!(
+            provider_conn.remote_address(),
+            good_addr,
+            "被接受的连接必须来自候选地址，而不是同 IP 的其它端口"
+        );
+        drop(good_conn);
+    }
+
+    /// 只有同 IP、不同端口的一次连接时，`quic_accept` 不能把该连接交出去：
+    /// 拒绝后继续等合法候选，直到 deadline 超时失败。
+    #[tokio::test]
+    async fn quic_accept_does_not_return_unexpected_port_connection() {
+        let server = Endpoint::new(
+            EndpointConfig::default(),
+            Some(server_config().unwrap()),
+            std::net::UdpSocket::bind("127.0.0.1:0").unwrap(),
+            Arc::new(TokioRuntime),
+        )
+        .unwrap();
+        let server_addr = server.local_addr().unwrap();
+
+        let expected_sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let expected_addr = expected_sock.local_addr().unwrap();
+        // 这个 endpoint 不发起连接：只有非候选端口的连接会到达。
+        let _expected = Endpoint::new(
+            EndpointConfig::default(),
+            None,
+            expected_sock,
+            Arc::new(TokioRuntime),
+        )
+        .unwrap();
+
+        let bad_sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let bad_addr = bad_sock.local_addr().unwrap();
+        let bad = Endpoint::new(
+            EndpointConfig::default(),
+            None,
+            bad_sock,
+            Arc::new(TokioRuntime),
+        )
+        .unwrap();
+        assert_eq!(expected_addr.ip(), bad_addr.ip(), "测试需要同 IP");
+        assert_ne!(expected_addr.port(), bad_addr.port(), "测试需要不同端口");
+
+        let bad_task = tokio::spawn(async move {
+            bad.connect_with(client_config().unwrap(), server_addr, SERVER_NAME)
+                .unwrap()
+                .await
+        });
+        let accepted = tokio::time::timeout(
+            Duration::from_secs(5),
+            quic_accept(
+                &server,
+                &[expected_addr],
+                Instant::now() + Duration::from_millis(500),
+            ),
+        )
+        .await
+        .expect("quic_accept 不应卡过自己的 deadline");
+        assert!(
+            accepted.is_err(),
+            "只有同 IP 不同端口的连接时，quic_accept 必须超时失败而不是返回它"
+        );
+
+        let bad_result = tokio::time::timeout(Duration::from_secs(5), bad_task)
+            .await
+            .expect("错误端口的连接应很快被拒绝/关闭")
+            .expect("bad 任务不应 panic");
+        if let Ok(conn) = bad_result {
+            tokio::time::timeout(Duration::from_secs(5), conn.closed())
+                .await
+                .expect("同 IP 不同端口的 QUIC 连接必须被关闭");
+        }
+    }
+
     /// 同一条链路换成 KCP：验证"弱网备选通道"这条路径也是通的。
     #[cfg(feature = "kcp")]
     #[tokio::test]
@@ -2340,6 +2619,102 @@ mod tests {
         provider_stream.write_all(b"pong").await.unwrap();
         visitor.read_exact(&mut buf).await.unwrap();
         assert_eq!(&buf, b"pong", "KCP P2P 链路必须双向可通");
+    }
+
+    /// 同 IP、不同 UDP 端口的 KCP 数据报必须被忽略；只有候选地址的首包
+    /// 能建立会话，且该会话能正常双向收发。
+    #[cfg(feature = "kcp")]
+    #[tokio::test]
+    async fn kcp_accept_rejects_same_ip_different_port() {
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let server_addr = server.local_addr().unwrap();
+        let good = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let good_addr = good.local_addr().unwrap();
+        let bad = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let bad_addr = bad.local_addr().unwrap();
+        assert_eq!(good_addr.ip(), bad_addr.ip(), "测试需要同 IP");
+        assert_ne!(good_addr.port(), bad_addr.port(), "测试需要不同端口");
+
+        let conv = 0x1234_5678;
+        let accept = tokio::spawn(async move {
+            kcp_accept(
+                server,
+                &[good_addr],
+                &[good_addr],
+                "",
+                Duration::from_secs(10),
+                conv,
+            )
+            .await
+        });
+
+        // 先从一个同 IP 的其它端口发一个数据报；它必须被忽略。
+        bad.send_to(b"spoofed-first-datagram", server_addr)
+            .await
+            .unwrap();
+        // 再由候选地址发首包，kcp_accept 应锁定到这个地址。
+        good.send_to(b"first-from-expected", server_addr)
+            .await
+            .unwrap();
+
+        let mut provider = tokio::time::timeout(Duration::from_secs(5), accept)
+            .await
+            .expect("kcp_accept 不应卡住")
+            .expect("kcp_accept 任务不应 panic")
+            .expect("kcp_accept 应接受候选地址");
+
+        // 用候选 socket 发起同 conv 的 KCP 会话：只有 provider 锁定到
+        // good_addr，KCP 的 ACK / 数据才会回到 good，双向收发才能成功。
+        let mut visitor = KcpStream::spawn_candidates(Arc::new(good), &[server_addr], conv, None);
+        visitor.write_all(b"ping").await.unwrap();
+        let mut buf = [0u8; 4];
+        tokio::time::timeout(Duration::from_secs(5), provider.read_exact(&mut buf))
+            .await
+            .expect("provider 应收到候选地址发来的 KCP 数据")
+            .unwrap();
+        assert_eq!(&buf, b"ping");
+        provider.write_all(b"pong").await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), visitor.read_exact(&mut buf))
+            .await
+            .expect("visitor 应收到 KCP 回应")
+            .unwrap();
+        assert_eq!(&buf, b"pong");
+    }
+
+    /// 只有同 IP、不同端口的数据报时，`kcp_accept` 不能建链：忽略后等到
+    /// deadline 超时失败。
+    #[cfg(feature = "kcp")]
+    #[tokio::test]
+    async fn kcp_accept_ignores_unexpected_port_datagram() {
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let server_addr = server.local_addr().unwrap();
+        let expected = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let expected_addr = expected.local_addr().unwrap();
+        let bad = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let bad_addr = bad.local_addr().unwrap();
+        assert_eq!(expected_addr.ip(), bad_addr.ip(), "测试需要同 IP");
+        assert_ne!(expected_addr.port(), bad_addr.port(), "测试需要不同端口");
+
+        bad.send_to(b"spoofed-first-datagram", server_addr)
+            .await
+            .unwrap();
+        let r = tokio::time::timeout(
+            Duration::from_secs(5),
+            kcp_accept(
+                server,
+                &[expected_addr],
+                &[expected_addr],
+                "",
+                Duration::from_millis(500),
+                1,
+            ),
+        )
+        .await
+        .expect("kcp_accept 不应卡过自己的 deadline");
+        assert!(
+            r.is_err(),
+            "只有非候选端口的数据报时，kcp_accept 必须超时失败"
+        );
     }
 
     /// 口令不对时必须失败，而不是"能连上就算过"。
