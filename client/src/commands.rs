@@ -190,10 +190,16 @@ fn fit_server_cmd_resp(mut resp: msg::ServerCmdResp, limit: usize) -> msg::Serve
     resp
 }
 
-/// 执行一条服务端下发的管理命令，并把回执发回去。
+/// 执行一条服务端下发的管理命令，并尽量把回执发回去。
 ///
 /// **无论成功失败都必须回一条** `ServerCmdResp`：面板是同步等回包的，
 /// 收不到就只能在超时后报「已下发但结果未知」，体验很差。
+///
+/// 返回值只表示**本地变更**的结果：`add_proxy` / `remove_proxy` 一旦落表就算
+/// 成功，即使后面的 `ServerCmdResp` 发送失败也只记日志、不把已经生效的本地
+/// 变更变成 `Err`。否则调用方会跳过 `settle_server_cmd`：新增的健康探测不会
+/// 启动、旧探测任务继续探旧目标，删除的健康状态 / 尝试账本也不会清理
+/// （Round 21 client-health）。调用方看到 `Err` 时只表示命令本身被拒绝 / 失败。
 pub(crate) async fn apply_server_cmd(
     proxies: &registry::ProxyTable,
     cfg: &ClientConfig,
@@ -253,7 +259,18 @@ pub(crate) async fn apply_server_cmd(
     // 回执里的旧配置可能很大：先按当前线协议上限裁掉冗余字段，避免
     // 超限帧被对端拒收 / 在注册窗口里写坏连接。
     let resp = fit_server_cmd_resp(resp, outbound_message_body_limit(conn));
-    conn.send_msg(&FrpMessage::ServerCmdResp(resp)).await?;
+    if let Err(e) = conn.send_msg(&FrpMessage::ServerCmdResp(resp)).await {
+        // 本地表 / store 的变更已经完成，不能因为回执写失败就把它当成命令失败：
+        // 上层仍要按本地结果重置 / 清理健康探测与在途尝试账本（见
+        // `session::settle_server_cmd`）。连接若真的断了，上层会在下一次读写
+        // 时发现并重连；服务端没收到回执时也会按超时走回滚路径。
+        warn!(
+            id = %cmd.id,
+            op = %cmd.op,
+            error = %e,
+            "ServerCmdResp 回执发送失败（本地变更已生效，仍按本地结果返回）"
+        );
+    }
     result
 }
 
@@ -2158,5 +2175,175 @@ mod tests {
             "回执必须回填 proxy.name，不能留下空名字"
         );
         assert_eq!(table.get("target").expect("新增应落表").remote_port, 7001);
+    }
+
+    /// Round 21 client-health：`add_proxy` 已经在本地落表，但随后的
+    /// `ServerCmdResp` 发送失败时，不能把已经生效的本地结果丢掉。
+    ///
+    /// 旧实现用 `conn.send_msg(...).await?` 直接返回 `Err`，调用方
+    /// `settle_server_cmd` 的 `Err(_) => {}` 便跳过 `health.reset` 与
+    /// `last_health.remove`：新配置的健康探测不启动，旧配置的探测任务继续
+    /// 探旧地址并在重连后污染新配置。
+    #[tokio::test]
+    async fn round21_add_applied_before_failed_ack_still_resets_health() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        use crate::health;
+        use crate::session::{settle_server_cmd, ProxyAttempts};
+
+        // 新配置的 local_addr 指向这个真监听：若 reset 启动探测，应立即命中。
+        let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits2 = hits.clone();
+        tokio::spawn(async move {
+            while let Ok((s, _)) = target.accept().await {
+                hits2.fetch_add(1, Ordering::SeqCst);
+                drop(s);
+            }
+        });
+
+        let cfg = cfg_for("alice");
+        let old = ProxyConfig {
+            name: "target".into(),
+            proxy_type: "tcp".into(),
+            local_addr: "127.0.0.1:1".into(),
+            remote_port: 7000,
+            ..Default::default()
+        };
+        let table = registry::ProxyTable::default();
+        table.insert_dynamic(old).expect("旧动态代理应可插入");
+        let store = no_store();
+        let health = health::Monitor::start(&cfg);
+
+        let newp = ProxyConfig {
+            name: "target".into(),
+            proxy_type: "tcp".into(),
+            local_addr: target_addr.to_string(),
+            remote_port: 7001,
+            health_check_type: "tcp".into(),
+            health_check_interval_s: 1,
+            health_check_timeout_s: 1,
+            health_check_max_failed: 1,
+            ..Default::default()
+        };
+        let mut add = add_cmd_with_id("cmd-dead-ack", "target", 7001);
+        add.proxy = Some(serde_json::to_value(&newp).unwrap());
+
+        // 控制连接的读半端已 drop：本地应用成功后，回执 send 必然失败。
+        let (io, peer) = tokio::io::duplex(4096);
+        drop(peer);
+        let mut conn = FrpConn::new(Box::pin(io), frp::WireVersion::V1);
+
+        let mut panel = PanelAddState::default();
+        let outcome = apply_server_cmd(&table, &cfg, &store, &add, &mut panel, &mut conn).await;
+        assert_eq!(
+            outcome.expect("回执发送失败不应丢弃已生效的本地 add 结果"),
+            ServerCmdOutcome::Added("target".into())
+        );
+        assert_eq!(
+            table.get("target").map(|p| p.local_addr.clone()),
+            Some(target_addr.to_string()),
+            "add_proxy_cmd 已在返回前把新配置写入本地表（前提）"
+        );
+
+        let mut last_health = health::HealthSnapshot::new();
+        let mut attempts = ProxyAttempts::default();
+        let re_registered = settle_server_cmd(
+            &Ok(ServerCmdOutcome::Added("target".into())),
+            &table,
+            &health,
+            None,
+            &mut last_health,
+            &mut attempts,
+            &cfg,
+            &mut conn,
+        )
+        .await
+        .expect("settle 不应因回执失败再报错");
+        assert!(re_registered.is_empty(), "Added 无需补发 NewProxy");
+        assert!(
+            !last_health.contains_key("target"),
+            "Added 必须清掉该名字的 last_health 基线"
+        );
+
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let snap = health.subscribe().borrow().clone();
+        assert!(
+            hits.load(Ordering::SeqCst) >= 1,
+            "回执发送失败不改变“add 已在本地生效”的事实：新配置的 health 探测应已启动；hits={} snapshot={snap:?}",
+            hits.load(Ordering::SeqCst)
+        );
+        assert_eq!(
+            snap.get("target"),
+            Some(&true),
+            "新配置 reset 后快照应包含 target=true"
+        );
+    }
+
+    /// Round 21 client-health：`remove_proxy` 回执发送失败时，本地删除同样
+    /// 已经生效：`settle_server_cmd` 必须先清掉健康状态 / 基线与尝试账本，再
+    /// 尝试补发 `CloseProxy`（该发送失败会把错误上抛给会话触发重连）。
+    #[tokio::test]
+    async fn round21_remove_applied_before_failed_ack_still_clears_health() {
+        use crate::health;
+        use crate::session::{settle_server_cmd, ProxyAttempts};
+
+        let cfg = cfg_for("alice");
+        let table = registry::ProxyTable::default();
+        table
+            .insert_dynamic(dynamic_proxy("target", 7000))
+            .expect("旧动态代理应可插入");
+        let store = no_store();
+        let mut panel = PanelAddState::default();
+
+        let (io, peer) = tokio::io::duplex(4096);
+        drop(peer);
+        let mut conn = FrpConn::new(Box::pin(io), frp::WireVersion::V1);
+
+        let outcome = apply_server_cmd(
+            &table,
+            &cfg,
+            &store,
+            &remove_cmd("target"),
+            &mut panel,
+            &mut conn,
+        )
+        .await
+        .expect("回执发送失败不应丢弃已生效的本地 remove 结果");
+        assert_eq!(outcome, ServerCmdOutcome::Removed("target".into()));
+        assert!(table.get("target").is_none(), "本地表应已删除 target");
+
+        let health = health::Monitor::detached();
+        health.record("target", "target", false, 1);
+        assert!(!health.is_healthy("target"), "前提：删除前健康状态为 false");
+        let mut last_health = health::HealthSnapshot::new();
+        last_health.insert("target".into(), false);
+        let mut attempts = ProxyAttempts::default();
+        attempts.begin("target");
+
+        let _err = settle_server_cmd(
+            &Ok(outcome),
+            &table,
+            &health,
+            None,
+            &mut last_health,
+            &mut attempts,
+            &cfg,
+            &mut conn,
+        )
+        .await
+        .expect_err("连接已断，补发 CloseProxy 失败应把错误上抛给会话触发重连");
+        assert!(
+            health.is_healthy("target"),
+            "删除后健康状态必须已清掉（缺失 ⇒ 健康），不能留下旧 false 快照"
+        );
+        assert!(
+            !last_health.contains_key("target"),
+            "删除后 last_health 基线必须已清掉"
+        );
+        let settled = attempts.finish("target").expect("删除应结算旧尝试");
+        assert!(settled.stale, "删除应让删除前的在途尝试过期");
     }
 }

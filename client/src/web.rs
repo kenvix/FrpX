@@ -1055,7 +1055,7 @@ async fn add_live(
                 let resp = apply_server_cmd(proxies, cfg, store, &cmd, &mut *ctx.panel, conn).await;
                 let attempts = &mut *ctx.attempts;
                 let last_health = &mut *ctx.last_health;
-                settle_server_cmd(
+                let _ = settle_server_cmd(
                     &resp,
                     proxies,
                     health,
@@ -1068,7 +1068,7 @@ async fn add_live(
                 .await
                 .map_err(|e| format!("处理服务端管理命令时控制连接出错：{e:#}"))?;
                 if let Err(e) = &resp {
-                    warn!(op = %cmd.op, "管理命令回执发送失败：{e:#}");
+                    warn!(op = %cmd.op, "服务端管理命令执行失败：{e:#}");
                 }
             }
             other => debug!("等待 NewProxyResp 期间收到 {}，忽略", other.name()),

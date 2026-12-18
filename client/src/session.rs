@@ -688,11 +688,18 @@ pub(crate) async fn route_new_proxy_resp(
 ///
 /// * `Added`：该名字此前发出的 `NewProxy` 尝试全部过户（旧配置的失败回执
 ///   不能影响刚替换好的新代理），并按新配置重置健康探测；
+/// * `Restored`：与 `Added` 一样作废旧尝试、按恢复后的旧配置重置健康探测；
+///   若替换配置的健康分支已经运行过（`last_health` 里还留着该名字），它可能
+///   已经发出过 `CloseProxy`，按名字关掉服务端刚恢复的旧注册 —— 此时补发
+///   旧配置的 `NewProxy` 重新对齐（见该分支注释）。
 /// * `Removed`：停探测、清基线，**补发幂等 `CloseProxy`**。
 /// * 同时同步 Web 面板的注册状态：成功的 `Added` / `Restored` 记为已注册
 ///   （服务端 admin 直接注册 / 回滚恢复旧注册，都不会再有 `NewProxyResp`
 ///   补状态），成功的 `Removed` 清掉旧条目；`RollbackSkipped` 与失败命令
 ///   不改动注册状态。
+/// * 返回值是本次为修复回滚竞争而补发 `NewProxy` 的代理名：注册窗口必须把
+///   它们加进 `pending` 等回执（`attempts` 已在函数内登记）；主循环 / Web
+///   等待循环可以忽略。
 ///
 /// 为什么 `Removed` 也要发 `CloseProxy`：面板回滚（服务端新配置注册失败）
 /// 时，替换前已发出、可能已经在服务端注册成功的旧 `NewProxy` 仍占着端口；
@@ -709,7 +716,8 @@ pub(crate) async fn settle_server_cmd(
     attempts: &mut ProxyAttempts,
     cfg: &ClientConfig,
     conn: &mut FrpConn,
-) -> Result<()> {
+) -> Result<Vec<String>> {
+    let mut re_registered = Vec::new();
     match resp {
         Ok(ServerCmdOutcome::Added(name)) => {
             attempts.replace(name);
@@ -726,12 +734,37 @@ pub(crate) async fn settle_server_cmd(
             // 面板替换失败、本地恢复了覆盖前的旧配置：替换期间的在途尝试
             // 一律作废，健康状态按恢复后的旧配置重置。服务端已经把旧注册
             // 恢复好了，**不能**再补 CloseProxy（否则会把旧监听器注销）。
+            //
+            // 但替换配置的健康探测可能已经先于回滚发出了 `CloseProxy`（或
+            // 失败后又恢复、发出过替换配置的 `NewProxy`）：服务端控制循环在
+            // 等回滚回执时按名读这些消息，刚恢复的旧注册会被那条 CloseProxy
+            // 一起关掉；回滚回执的 `restored_old` 分支又假定旧注册仍在，不会
+            // 再恢复（x12-health）。`last_health` 在 `Added` 时已清空该名字，
+            // 之后只有健康分支会写回它 —— 因此这里仍能查到名字，就说明健康
+            // 分支确实观察过替换配置的快照、可能动过服务端注册。此时按恢复
+            // 后的旧配置补发一次 `NewProxy`：旧注册还在时服务端按同名重注册
+            // （幂等），被关掉时正好补回，避免“本地显示旧配置已恢复且健康、
+            // 服务端却没有旧监听器”的静默断流。
             attempts.replace(name);
-            match proxies.get(name) {
-                Some(p) => health.reset(&p),
+            let health_observed_replacement = last_health.contains_key(name);
+            let restored = proxies.get(name);
+            match &restored {
+                Some(p) => health.reset(p),
                 None => health.remove(name),
             }
             last_health.remove(name);
+            if health_observed_replacement {
+                if let Some(p) = &restored {
+                    info!(
+                        proxy = %name,
+                        "回滚恢复旧配置：替换配置的健康探测可能已关闭旧注册，补发 NewProxy 重新注册"
+                    );
+                    conn.send_msg(&FrpMessage::NewProxy(effective_new_proxy(p, cfg)))
+                        .await?;
+                    attempts.begin(name);
+                    re_registered.push(name.clone());
+                }
+            }
             if let Some(h) = hub {
                 h.note_proxy_ok(name);
             }
@@ -757,7 +790,7 @@ pub(crate) async fn settle_server_cmd(
         Ok(ServerCmdOutcome::RollbackSkipped(_)) => {}
         Err(_) => {}
     }
-    Ok(())
+    Ok(re_registered)
 }
 
 pub(crate) async fn run_session(deps: SessionDeps) -> Result<()> {
@@ -1188,7 +1221,7 @@ pub(crate) async fn run_session(deps: SessionDeps) -> Result<()> {
                     apply_server_cmd(&proxies, &cfg, &store, &cmd, &mut panel, &mut conn).await;
                 // 健康探测 / 尝试账本 / 续传基线统一同步；Removed 还会补发
                 // 幂等 CloseProxy（回滚时清理旧在途 NewProxy 的服务端注册）。
-                settle_server_cmd(
+                let re_registered = settle_server_cmd(
                     &resp,
                     &proxies,
                     &health,
@@ -1199,6 +1232,9 @@ pub(crate) async fn run_session(deps: SessionDeps) -> Result<()> {
                     &mut conn,
                 )
                 .await?;
+                // 回滚恢复旧配置时若补发了 NewProxy，必须把它纳入 pending 等
+                // 回执；否则注册窗口可能在回执到达前就结束、ResumeCommit 漏报。
+                pending.extend(re_registered);
                 // 面板在注册窗口内新增的代理由服务端 admin 路径直接注册，
                 // 不会再有一条 `NewProxyResp` 回来。若不在 `registered` 里
                 // 记上，注册循环结束后发出的 ResumeCommit 会把这条刚加好的
@@ -1221,7 +1257,7 @@ pub(crate) async fn run_session(deps: SessionDeps) -> Result<()> {
                     }
                 }
                 if let Err(e) = &resp {
-                    warn!(op = %cmd.op, "回执发送失败：{e:#}");
+                    warn!(op = %cmd.op, "服务端管理命令执行失败：{e:#}");
                 }
             }
             Some(other) => {
@@ -1401,7 +1437,7 @@ pub(crate) async fn run_session(deps: SessionDeps) -> Result<()> {
                         // 注册窗口结束后新增 / 替换动态代理时，同样重置旧配置
                         // 残留的健康状态与探测任务；删除 / 回滚时补发幂等
                         // CloseProxy，清掉服务端可能残留的旧在途注册。
-                        settle_server_cmd(
+                        let _ = settle_server_cmd(
                             &resp,
                             &proxies,
                             &health,
@@ -1413,7 +1449,7 @@ pub(crate) async fn run_session(deps: SessionDeps) -> Result<()> {
                         )
                         .await?;
                         if let Err(e) = &resp {
-                            warn!(op = %cmd.op, "回执发送失败：{e:#}");
+                            warn!(op = %cmd.op, "服务端管理命令执行失败：{e:#}");
                         }
                     }
                     other => debug!("忽略消息：{}", other.name()),
@@ -4732,5 +4768,229 @@ mod tests {
         );
         assert!(!logged_in_once.load(std::sync::atomic::Ordering::SeqCst));
         drop(login_rx);
+    }
+
+    /// Round 21 extra（x12-health）：面板替换失败、服务端恢复旧注册期间，替换
+    /// 配置的健康探测先失败并发出 `CloseProxy`；服务端按名处理它时会把刚恢复
+    /// 的旧注册一起关掉。客户端在 `Restored` 结算里必须识别“健康分支已经观察
+    /// 过替换配置”这一事实，并按恢复后的旧配置补发 `NewProxy`；否则客户端
+    /// 显示旧配置健康、服务端却已没有旧监听器，隧道一直断到下次重连。
+    #[tokio::test]
+    #[allow(clippy::field_reassign_with_default)]
+    async fn round21_restored_rollback_reregisters_old_after_health_close() {
+        use nfrp_common::frp::conn::ConnEvent;
+        use nfrp_common::frp::msg::{ServerCmd, CMD_ADD_PROXY, CMD_REMOVE_PROXY};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        // 替换配置的健康检查目标是立刻回 503 的 HTTP 服务：探测毫秒级失败，
+        // 会在回滚命令到达前发出 CloseProxy（Windows 上闭合 TCP 端口要 ~2s）。
+        let unhealthy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let unhealthy_addr = unhealthy.local_addr().unwrap().to_string();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = unhealthy.accept().await {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let mut buf = [0u8; 1024];
+                let _ = s.read(&mut buf).await;
+                let _ = s
+                    .write_all(
+                        b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+            }
+        });
+        let server = tokio::spawn(async move {
+            let mut conn =
+                accept_control_with_nlink(&listener, "run-r21-health-rb", false, &[]).await;
+            let mut saw_health_close = false;
+            let mut add_sent = false;
+            let mut rollback_sent = false;
+            let mut rollback_ack = false;
+            let mut new_proxy_after_rollback = 0usize;
+            let mut old_registered = false;
+            loop {
+                let ev = if rollback_ack {
+                    // 回滚回执之后的 500ms 内等客户端补发的 NewProxy；避免在
+                    // 回执处直接 break 而漏掉紧随其后的重新注册。
+                    match tokio::time::timeout(Duration::from_millis(500), conn.recv_event()).await
+                    {
+                        Ok(Ok(ev)) => ev,
+                        _ => break,
+                    }
+                } else {
+                    match conn.recv_event().await {
+                        Ok(ev) => ev,
+                        Err(_) => break,
+                    }
+                };
+                match ev {
+                    ConnEvent::Msg(m) => match *m {
+                        FrpMessage::NewProxy(np) => {
+                            assert_eq!(np.proxy_name, "alice.target");
+                            assert_eq!(
+                                np.remote_port, 7000,
+                                "初始注册 / 回滚恢复后重注册的都应是旧配置（7000）"
+                            );
+                            if rollback_sent {
+                                new_proxy_after_rollback += 1;
+                            }
+                            old_registered = true;
+                            conn.send_msg(&FrpMessage::NewProxyResp(NewProxyResp {
+                                proxy_name: np.proxy_name.clone(),
+                                remote_addr: "127.0.0.1:7000".into(),
+                                error: String::new(),
+                            }))
+                            .await
+                            .expect("回 NewProxyResp");
+                            if !add_sent {
+                                add_sent = true;
+                                let replacement = ProxyConfig {
+                                    name: "target".into(),
+                                    proxy_type: "tcp".into(),
+                                    local_addr: unhealthy_addr.clone(),
+                                    remote_port: 7001,
+                                    health_check_type: "http".into(),
+                                    health_check_url: "/healthz".into(),
+                                    health_check_interval_s: 10,
+                                    health_check_timeout_s: 1,
+                                    health_check_max_failed: 1,
+                                    ..Default::default()
+                                };
+                                conn.send_msg(&FrpMessage::ServerCmd(ServerCmd {
+                                    id: "cmd-r21-health-add".into(),
+                                    op: CMD_ADD_PROXY.into(),
+                                    proxy_name: "target".into(),
+                                    proxy: Some(serde_json::to_value(&replacement).unwrap()),
+                                    reason: "dashboard".into(),
+                                    ..Default::default()
+                                }))
+                                .await
+                                .expect("发送替换新增");
+                            }
+                        }
+                        FrpMessage::CloseProxy(cp) => {
+                            if cp.proxy_name == "alice.target" {
+                                saw_health_close = true;
+                                // 服务端在等回滚回执时读到健康探测发出的
+                                // CloseProxy：按名关掉刚恢复的旧注册。
+                                old_registered = false;
+                                if !rollback_sent {
+                                    rollback_sent = true;
+                                    conn.send_msg(&FrpMessage::ServerCmd(ServerCmd {
+                                        id: "cmd-r21-health-rb".into(),
+                                        op: CMD_REMOVE_PROXY.into(),
+                                        proxy_name: "target".into(),
+                                        reason: "rollback".into(),
+                                        rollback_of: "cmd-r21-health-add".into(),
+                                        rollback_restore: true,
+                                        ..Default::default()
+                                    }))
+                                    .await
+                                    .expect("发送回滚");
+                                }
+                            }
+                        }
+                        FrpMessage::ServerCmdResp(resp) if resp.id == "cmd-r21-health-add" => {
+                            assert!(resp.error.is_empty(), "{}", resp.error);
+                        }
+                        FrpMessage::ServerCmdResp(resp) if resp.id == "cmd-r21-health-rb" => {
+                            assert!(resp.error.is_empty(), "{}", resp.error);
+                            rollback_ack = true;
+                        }
+                        other => {
+                            let _ = other;
+                        }
+                    },
+                    ConnEvent::NLink(_) => {}
+                    ConnEvent::Closed => break,
+                }
+            }
+            (
+                old_registered,
+                saw_health_close,
+                new_proxy_after_rollback,
+                add_sent,
+                rollback_sent,
+                rollback_ack,
+            )
+        });
+
+        let mut cfg = ClientConfig::default();
+        cfg.server_addr = "127.0.0.1".into();
+        cfg.server_port = port;
+        cfg.tls_enable = false;
+        cfg.tcp_mux = false;
+        cfg.pool_count = 0;
+        cfg.heartbeat_interval = 3600;
+        cfg.heartbeat_timeout = 7200;
+        cfg.user = "alice".into();
+        cfg.nlink.enable = true;
+        let cfg = Arc::new(cfg);
+        // 真 monitor：替换配置的健康探测真跑，才能复现“先发 CloseProxy”。
+        let health = health::Monitor::start(&cfg);
+        let store = Arc::new(store::Store::from_config(&cfg).expect("store"));
+        let proxies = registry::ProxyTable::default();
+        proxies.load_dynamic([ProxyConfig {
+            name: "target".into(),
+            proxy_type: "tcp".into(),
+            local_addr: "127.0.0.1:1".into(),
+            remote_port: 7000,
+            ..Default::default()
+        }]);
+        let proxies_for_assert = proxies.clone();
+        let (session_tx, _session_rx) =
+            tokio::sync::watch::channel::<Option<Arc<ClientSession>>>(None);
+        let session = tokio::spawn(run_session(SessionDeps {
+            cfg: cfg.clone(),
+            session_tx,
+            health: health.clone(),
+            logged_in_once: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            token_source: None,
+            store,
+            proxies,
+            hub: None,
+            previous_run_id: Arc::new(std::sync::Mutex::new(None)),
+            register_timeouts: RegisterTimeouts::default(),
+        }));
+
+        let (
+            old_registered,
+            saw_health_close,
+            new_proxy_after_rollback,
+            add_sent,
+            rollback_sent,
+            rollback_ack,
+        ) = tokio::time::timeout(Duration::from_secs(10), server)
+            .await
+            .expect("假服务端等健康 CloseProxy / 回滚回执 / 重注册超时")
+            .expect("假服务端任务 panic");
+        assert!(
+            add_sent && rollback_sent && rollback_ack,
+            "测试时序前提未满足：add_sent={add_sent} rollback_sent={rollback_sent} rollback_ack={rollback_ack}"
+        );
+        assert!(
+            saw_health_close,
+            "替换配置探测失败后应发出健康 CloseProxy（前提）"
+        );
+        assert_eq!(
+            proxies_for_assert
+                .get("target")
+                .expect("旧配置必须被恢复")
+                .remote_port,
+            7000,
+            "回滚后本地必须恢复覆盖前的旧配置"
+        );
+        assert!(health.is_healthy("target"));
+        assert!(
+            new_proxy_after_rollback >= 1,
+            "健康 CloseProxy 可能已关掉服务端恢复的旧注册：回滚恢复后必须补发旧配置的 NewProxy 重新注册"
+        );
+        assert!(
+            old_registered,
+            "回滚恢复后旧配置应重新处于已注册状态（new_proxy_after_rollback={new_proxy_after_rollback}）"
+        );
+
+        session.abort();
+        let _ = session.await;
     }
 }
