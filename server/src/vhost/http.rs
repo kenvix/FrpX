@@ -20,7 +20,7 @@ use std::{
     net::SocketAddr,
     pin::pin,
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex, OnceLock, Weak,
     },
     task::Poll,
@@ -36,8 +36,7 @@ use nfrp_common::frp::{
 // HTTP 报文的读写原语住在 common 里 —— 客户端的 http2http / https2http 那组插件
 // 需要**一模一样**的能力（读头、按框架读体、原样转发），复制一份就得修两遍 bug。
 use nfrp_common::http_relay::{
-    body_length, is_chunked, relay_body, relay_request_body, strip_hop_by_hop, wants_keep_alive,
-    HeadParts, HttpIo,
+    body_length, is_chunked, relay_body, strip_hop_by_hop, wants_keep_alive, HeadParts, HttpIo,
 };
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
 use tracing::{debug, warn};
@@ -1094,9 +1093,107 @@ async fn pooled_is_alive(upstream: &mut Upstream) -> bool {
 enum ForwardAttempt {
     /// 响应已经转发完；`reusable` 为真表示上游流干净、可入池。
     Done { keep_alive: bool, reusable: bool },
-    /// 从池里取出的连接在读到响应头之前就断了，且访客请求体尚未被消费：
-    /// 可以安全地换一条新工作连接重试。
+    /// 从池里取出的连接在读到响应头之前就断了，且访客请求体尚未被消费。
+    /// 是否真的换新连接重试由 `stale_retry_is_safe` 决定。
     Stale,
+}
+
+/// 复用连接失效时，这条请求能否安全换一条新工作连接重放。
+///
+/// 对齐 Go `net/http.(*Request).isReplayable` 的保守口径：无请求体时只放行
+/// `GET` / `HEAD` / `OPTIONS` / `TRACE`；其余方法（包括 `POST`、`PUT`、
+/// `DELETE`）只有在带 `Idempotency-Key` / `X-Idempotency-Key` 时才由客户端
+/// 显式授权重放。无请求体的 `POST` 等不自动重试 —— 请求头已经发出，后端
+/// 可能已经执行过侧效应，再发一次就是重复执行。
+///
+/// 带请求体的请求由 `forward_attempt` 保证只在请求体尚未从访客读走时才
+/// 返回 `Stale`，所以不在这里按方法限制（`POST` 等也可以安全重试）。
+fn stale_retry_is_safe(req: &HeadParts, req_has_body: bool) -> bool {
+    if req_has_body {
+        return true;
+    }
+    let method = req.start_token(0).unwrap_or("");
+    if ["GET", "HEAD", "OPTIONS", "TRACE"]
+        .iter()
+        .any(|m| method.eq_ignore_ascii_case(m))
+    {
+        return true;
+    }
+    req.get("idempotency-key").is_some() || req.get("x-idempotency-key").is_some()
+}
+
+/// 与 `common::http_relay::relay_request_body` 相同的请求体转发逻辑，但额外
+/// 记录是否已经从访客读走过请求体字节。
+///
+/// 需要这个标记的原因：复用连接在请求头发出后、响应头到达前关闭时，
+/// `read_head` 的 EOF / 读错并不一定意味着请求体没被消费；只有「一个字节都
+/// 没从访客读走」才可以把请求重放到新工作连接。公共版本没有暴露进度，
+/// 这里按同一套 framing 逐块转发并在消费前打标记。
+async fn relay_request_body_tracked<S, W>(
+    io: &mut HttpIo<S>,
+    down: &mut W,
+    head: &HeadParts,
+    consumed: &AtomicBool,
+) -> Result<()>
+where
+    S: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    if is_chunked(head) {
+        let mut scratch: Vec<u8> = Vec::with_capacity(16 * 1024);
+        loop {
+            let line = io.read_line().await?;
+            let size_str = line.split(';').next().unwrap_or("").trim().to_string();
+            let size = usize::from_str_radix(&size_str, 16)
+                .map_err(|_| anyhow::anyhow!("chunk 长度非法：{size_str:?}"))?;
+            consumed.store(true, Ordering::Relaxed);
+            down.write_all(line.as_bytes()).await?;
+            down.write_all(b"\r\n").await?;
+            if size == 0 {
+                loop {
+                    let trailer = io.read_line().await?;
+                    consumed.store(true, Ordering::Relaxed);
+                    down.write_all(trailer.as_bytes()).await?;
+                    down.write_all(b"\r\n").await?;
+                    if trailer.is_empty() {
+                        down.flush().await?;
+                        return Ok(());
+                    }
+                }
+            }
+            let mut remaining = size;
+            while remaining > 0 {
+                let take = remaining.min(64 * 1024);
+                scratch.clear();
+                io.read_n_into(take, &mut scratch).await?;
+                consumed.store(true, Ordering::Relaxed);
+                down.write_all(&scratch).await?;
+                down.flush().await?;
+                remaining -= take;
+            }
+            scratch.clear();
+            io.read_n_into(2, &mut scratch).await?;
+            consumed.store(true, Ordering::Relaxed);
+            down.write_all(&scratch).await?;
+            down.flush().await?;
+        }
+    }
+    if let Some(n) = body_length(head) {
+        let mut remaining = n;
+        while remaining > 0 {
+            let want = remaining.min(64 * 1024);
+            if io.available() == 0 && io.fill().await? == 0 {
+                anyhow::bail!("连接在读取 {remaining} 字节时提前结束");
+            }
+            let take = io.available().min(want);
+            consumed.store(true, Ordering::Relaxed);
+            let chunk = io.take(take);
+            down.write_all(&chunk).await?;
+            down.flush().await?;
+            remaining -= chunk.len();
+        }
+    }
+    Ok(())
 }
 
 /// 拿一条**新的**工作连接：`wait_work_conn` → `StartWorkConn` → 按代理标志
@@ -1226,7 +1323,9 @@ where
                 return Ok(keep_alive);
             }
             ForwardAttempt::Stale => {
-                if from_pool && retry_left > 0 {
+                // 无请求体的 POST 等非幂等请求可能已经被后端执行过；此时宁可直接
+                // 回 502，也不能把同一条请求头再发给新工作连接造成重复副作用。
+                if from_pool && retry_left > 0 && stale_retry_is_safe(req, req_has_body) {
                     retry_left -= 1;
                     fresh_only = true;
                     debug!(%peer, proxy = %route.proxy_name, "复用连接失效，换新工作连接重试一次");
@@ -1245,7 +1344,8 @@ where
 /// 在已经拿到的上游流上尝试转发一条请求。
 ///
 /// 只在「访客请求体还没被读走」时返回 `Stale`；一旦开始消费请求体就不再
-/// 重试，避免非幂等请求被重放（POST 尤其）。
+/// 重试，避免非幂等请求被重放（POST 尤其）。无请求体请求是否重试还要看
+/// 方法是否幂等（见 `stale_retry_is_safe`）。
 #[allow(clippy::too_many_arguments)]
 async fn forward_attempt<S>(
     io: &mut HttpIo<ReadHalf<S>>,
@@ -1271,7 +1371,8 @@ where
     let up_write = &mut upstream.write;
 
     // 请求头先发出去。复用连接上的写失败说明对端已经关了；这时请求体还
-    // 没有被 `relay_request_body` 从访客读走，因此任何方法都可以安全重试。
+    // 没有被从访客读走，因此带请求体的任何方法都可以安全重试（无请求体
+    // 请求由调用点按 `stale_retry_is_safe` 再判一次幂等性）。
     let head_bytes = req.to_bytes();
     if let Err(e) = async {
         up_write.write_all(&head_bytes).await?;
@@ -1315,7 +1416,10 @@ where
         }
     }
 
-    let req_body = relay_request_body(io, up_write, req);
+    // 请求体是否已经消费过访客字节，用来判断 `read_head` 的延迟 EOF/读错
+    // 能否安全重试：只有「一个字节都还没从访客读走」时才可以重放。
+    let req_body_started = Arc::new(AtomicBool::new(false));
+    let req_body = relay_request_body_tracked(io, up_write, req, &req_body_started);
     tokio::pin!(req_body);
 
     let mut req_body_error: Option<anyhow::Error> = None;
@@ -1329,10 +1433,30 @@ where
                 }
             }
             h = up.read_head() => {
-                // 请求体还在传，响应头就已经到了：提前响应的全双工场景。
-                early_response = true;
-                head_ready = true;
-                resp_lines = h?;
+                match h {
+                    Ok(Some(lines)) => {
+                        // 请求体还在传，响应头就已经到了：提前响应的全双工场景。
+                        early_response = true;
+                        head_ready = true;
+                        resp_lines = Some(lines);
+                    }
+                    // 复用连接在请求体还没从访客读走时关闭 / 读错：请求体仍可
+                    // 完整重放，返回 Stale 让调用方换新连接重试。
+                    Ok(None) if from_pool && !req_body_started.load(Ordering::Relaxed) => {
+                        debug!(%peer, "复用连接在请求体发送前已关闭，重试新连接");
+                        return Ok(ForwardAttempt::Stale);
+                    }
+                    Err(e) if from_pool && !req_body_started.load(Ordering::Relaxed) => {
+                        debug!(%peer, "复用连接在请求体发送前读响应头失败，重试新连接：{e:#}");
+                        return Ok(ForwardAttempt::Stale);
+                    }
+                    Ok(None) => {
+                        early_response = true;
+                        head_ready = true;
+                        resp_lines = None;
+                    }
+                    Err(e) => return Err(e),
+                }
             }
         }
     }
@@ -3555,6 +3679,345 @@ mod tests {
         assert!(String::from_utf8_lossy(&resp2).starts_with("HTTP/1.1 200 OK"));
         drop(visitor);
         let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+    }
+
+    /// 预热 HTTP 上游池：第一条 GET 成功后，`up_cli` 对应的 work-conn 应已入池。
+    async fn prime_pooled_get(visitor: &mut DuplexStream, up_cli: &mut DuplexStream) {
+        visitor
+            .write_all(b"GET /one HTTP/1.1\r\nHost: a.example.com\r\n\r\n")
+            .await
+            .unwrap();
+        read_until(up_cli, b"\r\n\r\n", "上游收到预热 GET 请求").await;
+        up_cli
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\none")
+            .await
+            .unwrap();
+        let resp = read_until(visitor, b"one", "访客收到预热响应").await;
+        assert!(
+            String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 200 OK"),
+            "预热响应必须是 200：{:?}",
+            String::from_utf8_lossy(&resp)
+        );
+    }
+
+    /// Round 21 extra 回归：stale 重试的放行条件必须与 Go 的 `isReplayable`
+    /// 一致 —— 无体的 GET/HEAD/OPTIONS/TRACE，或显式带幂等键的请求；无体的
+    /// POST/PATCH/DELETE 不得自动重试。带请求体的请求在请求体尚未消费时仍可
+    /// 重试（`forward_attempt` 只在消费前返回 Stale）。
+    #[test]
+    fn stale_retry_is_safe_只允许安全方法或显式可重放请求() {
+        fn parse_req(start: &str, headers: &[&str]) -> HeadParts {
+            let mut lines = vec![start.to_string()];
+            lines.extend(headers.iter().map(|h| h.to_string()));
+            HeadParts::parse(&lines).expect("测试请求头应合法")
+        }
+
+        for method in ["GET", "HEAD", "OPTIONS", "TRACE", "get", "head"] {
+            let start = format!("{method} / HTTP/1.1");
+            assert!(
+                stale_retry_is_safe(&parse_req(&start, &[]), false),
+                "无体 {method} 应允许 stale 重试"
+            );
+        }
+        for method in ["POST", "PATCH", "DELETE", "post"] {
+            let start = format!("{method} / HTTP/1.1");
+            let req = parse_req(&start, &[]);
+            assert!(
+                !stale_retry_is_safe(&req, false),
+                "无体 {method} 不在 Go 的保守重放集合内，不得自动重放"
+            );
+            assert!(
+                stale_retry_is_safe(&req, true),
+                "请求体尚未消费时，{method} 仍可安全重试"
+            );
+            for key in ["Idempotency-Key", "X-Idempotency-Key", "x-idempotency-key"] {
+                let header = format!("{key}: idem-1");
+                assert!(
+                    stale_retry_is_safe(&parse_req(&start, &[&header]), false),
+                    "{method} 带 {key} 时应由客户端显式授权重放"
+                );
+            }
+        }
+    }
+
+    /// Round 21 extra 核心回归：复用连接上的无请求体 POST 已经完整送达请求
+    /// 头（后端可能已执行 `/charge` 的副作用），在回响应头前连接断开时，
+    /// **不能**把同一条 POST 重放到新 work-conn；应直接回 502，且第二条
+    /// 工作连接保持空闲。
+    #[tokio::test]
+    async fn 无请求体_post_复用连接收到头后断开_不重放并回_502() {
+        let registry = Arc::new(Registry::unlimited());
+        let client = dummy_client("run-pool-bodyless-post-no-replay");
+        let (up1_srv, mut up1_cli) = duplex(64 * 1024);
+        let (up2_srv, mut up2_cli) = duplex(64 * 1024);
+        for up_srv in [up1_srv, up2_srv] {
+            client.submit_work(crate::pool::WorkItem::new(FrpConn::new(
+                Box::pin(up_srv),
+                nfrp_common::frp::WireVersion::V1,
+            )));
+        }
+        let client_for_assert = client.clone();
+        let (mut visitor, task) =
+            spawn_vhost_http_stream(client, registry, Some(Duration::from_secs(5))).await;
+        prime_pooled_get(&mut visitor, &mut up1_cli).await;
+
+        visitor
+            .write_all(b"POST /charge HTTP/1.1\r\nHost: a.example.com\r\nContent-Length: 0\r\n\r\n")
+            .await
+            .unwrap();
+        let req2 = read_until(&mut up1_cli, b"\r\n\r\n", "上游 1 收到复用连接上的 POST").await;
+        let req2 = String::from_utf8_lossy(&req2);
+        assert!(req2.contains("POST /charge HTTP/1.1"), "{req2}");
+        assert!(
+            req2.to_ascii_lowercase().contains("content-length: 0"),
+            "{req2}"
+        );
+        // 后端已执行 /charge，但在回响应头前连接断掉（没有响应）。
+        drop(up1_cli);
+
+        let resp2 = read_until(
+            &mut visitor,
+            "后端连接失效".as_bytes(),
+            "访客收到不重放的 502",
+        )
+        .await;
+        let text = String::from_utf8_lossy(&resp2);
+        assert!(text.starts_with("HTTP/1.1 502 Bad Gateway"), "{text}");
+        assert!(
+            text.to_ascii_lowercase().contains("connection: close"),
+            "不重试的 502 必须关闭访客连接：{text}"
+        );
+        let joined = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("不重放后访客处理任务应及时结束");
+        assert!(joined.expect("访客处理任务不应 panic").is_ok());
+        assert_eq!(
+            client_for_assert.idle_work_conns(),
+            1,
+            "无请求体 POST 不应消耗第二条（新）工作连接"
+        );
+        let mut buf = [0u8; 64];
+        assert!(
+            tokio::time::timeout(Duration::from_millis(150), up2_cli.read(&mut buf))
+                .await
+                .is_err(),
+            "新工作连接不应收到被重放的无请求体 POST"
+        );
+    }
+
+    /// Round 21 extra 回归：无请求体 POST 带 `Idempotency-Key` 时，客户端
+    /// 已显式声明可重放；复用连接在响应头前断掉后仍应换新 work-conn 重试。
+    #[tokio::test]
+    async fn 无请求体_post_带_idempotency_key_复用连接断开后仍重试() {
+        let registry = Arc::new(Registry::unlimited());
+        let client = dummy_client("run-pool-bodyless-post-idem-key");
+        let (up1_srv, mut up1_cli) = duplex(64 * 1024);
+        let (up2_srv, mut up2_cli) = duplex(64 * 1024);
+        for up_srv in [up1_srv, up2_srv] {
+            client.submit_work(crate::pool::WorkItem::new(FrpConn::new(
+                Box::pin(up_srv),
+                nfrp_common::frp::WireVersion::V1,
+            )));
+        }
+        let client_for_assert = client.clone();
+        let (mut visitor, task) =
+            spawn_vhost_http_stream(client, registry, Some(Duration::from_secs(5))).await;
+        prime_pooled_get(&mut visitor, &mut up1_cli).await;
+
+        visitor
+            .write_all(
+                b"POST /charge HTTP/1.1\r\nHost: a.example.com\r\n\
+                  Idempotency-Key: charge-7\r\nContent-Length: 0\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        read_until(&mut up1_cli, b"\r\n\r\n", "上游 1 收到带幂等键的 POST").await;
+        drop(up1_cli);
+
+        let retried = read_until(&mut up2_cli, b"\r\n\r\n", "新工作连接收到重试的 POST").await;
+        let retried = String::from_utf8_lossy(&retried);
+        assert!(retried.contains("POST /charge HTTP/1.1"), "{retried}");
+        assert!(
+            retried
+                .to_ascii_lowercase()
+                .contains("idempotency-key: charge-7"),
+            "重试必须原样带上幂等键：{retried}"
+        );
+        up2_cli
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\ncharged")
+            .await
+            .unwrap();
+        let resp2 = read_until(&mut visitor, b"charged", "访客收到重试后的响应").await;
+        assert!(
+            String::from_utf8_lossy(&resp2).starts_with("HTTP/1.1 200 OK"),
+            "{:?}",
+            String::from_utf8_lossy(&resp2)
+        );
+        drop(visitor);
+        let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+        assert_eq!(
+            client_for_assert.idle_work_conns(),
+            0,
+            "带幂等键的 POST 重试应消耗第二条工作连接"
+        );
+    }
+
+    /// Round 21 extra 回归：无请求体 GET 在复用连接已收到请求头后断掉，仍应
+    /// 换新工作连接重试（幂等方法不应受新增的 POST 防重放闸门影响）。
+    #[tokio::test]
+    async fn 无请求体_get_复用连接收到头后断开仍重试() {
+        let registry = Arc::new(Registry::unlimited());
+        let client = dummy_client("run-pool-bodyless-get-retry-after-head");
+        let (up1_srv, mut up1_cli) = duplex(64 * 1024);
+        let (up2_srv, mut up2_cli) = duplex(64 * 1024);
+        for up_srv in [up1_srv, up2_srv] {
+            client.submit_work(crate::pool::WorkItem::new(FrpConn::new(
+                Box::pin(up_srv),
+                nfrp_common::frp::WireVersion::V1,
+            )));
+        }
+        let (mut visitor, task) =
+            spawn_vhost_http_stream(client, registry, Some(Duration::from_secs(5))).await;
+        prime_pooled_get(&mut visitor, &mut up1_cli).await;
+
+        visitor
+            .write_all(b"GET /two HTTP/1.1\r\nHost: a.example.com\r\n\r\n")
+            .await
+            .unwrap();
+        read_until(&mut up1_cli, b"\r\n\r\n", "上游 1 收到复用连接上的 GET").await;
+        drop(up1_cli);
+
+        let retried = read_until(&mut up2_cli, b"\r\n\r\n", "新工作连接收到重试的 GET").await;
+        assert!(
+            String::from_utf8_lossy(&retried).contains("GET /two HTTP/1.1"),
+            "{:?}",
+            String::from_utf8_lossy(&retried)
+        );
+        up2_cli
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\ntwo")
+            .await
+            .unwrap();
+        let resp2 = read_until(&mut visitor, b"two", "访客收到重试后的响应").await;
+        assert!(String::from_utf8_lossy(&resp2).starts_with("HTTP/1.1 200 OK"));
+        drop(visitor);
+        let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+    }
+
+    /// Round 21 extra 回归：带请求体的 POST 在复用连接刚发完请求头、访客还没
+    /// 发出任何请求体字节时连接断掉 —— 请求体仍完整留在访客侧，可安全换新
+    /// 工作连接重试；请求体必须原样、只在新连接上送达一次。
+    #[tokio::test]
+    async fn 带请求体_post_复用连接在请求体发送前断开_换新连接安全重试() {
+        let registry = Arc::new(Registry::unlimited());
+        let client = dummy_client("run-pool-body-post-retry-before-body");
+        let (up1_srv, mut up1_cli) = duplex(64 * 1024);
+        let (up2_srv, mut up2_cli) = duplex(64 * 1024);
+        for up_srv in [up1_srv, up2_srv] {
+            client.submit_work(crate::pool::WorkItem::new(FrpConn::new(
+                Box::pin(up_srv),
+                nfrp_common::frp::WireVersion::V1,
+            )));
+        }
+        let (mut visitor, task) =
+            spawn_vhost_http_stream(client, registry, Some(Duration::from_secs(5))).await;
+        prime_pooled_get(&mut visitor, &mut up1_cli).await;
+
+        // 只发请求头，请求体还没发：此刻旧连接断开时请求体尚未被消费。
+        visitor
+            .write_all(b"POST /upload HTTP/1.1\r\nHost: a.example.com\r\nContent-Length: 5\r\n\r\n")
+            .await
+            .unwrap();
+        let old_req = read_until(&mut up1_cli, b"\r\n\r\n", "旧连接收到 POST 请求头").await;
+        assert!(String::from_utf8_lossy(&old_req).contains("POST /upload HTTP/1.1"));
+        assert!(
+            !old_req.windows(5).any(|w| w == b"hello"),
+            "请求体不应提前出现在旧连接上"
+        );
+        drop(up1_cli);
+
+        let new_req = read_until(&mut up2_cli, b"\r\n\r\n", "新连接收到重试的 POST 请求头").await;
+        assert!(
+            String::from_utf8_lossy(&new_req).contains("POST /upload HTTP/1.1"),
+            "请求体未消费时，带体 POST 应换新工作连接重试：{:?}",
+            String::from_utf8_lossy(&new_req)
+        );
+        // 请求体仍能完整地从访客转发到新连接（没有在旧尝试中被吞掉）。
+        visitor.write_all(b"hello").await.unwrap();
+        let new_body = read_until(&mut up2_cli, b"hello", "新连接收到完整请求体").await;
+        assert!(
+            new_body.ends_with(b"hello"),
+            "重试后的请求体必须完整：{:?}",
+            String::from_utf8_lossy(&new_body)
+        );
+        up2_cli
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nsaved")
+            .await
+            .unwrap();
+        let resp2 = read_until(&mut visitor, b"saved", "访客收到重试后的响应").await;
+        assert!(
+            String::from_utf8_lossy(&resp2).starts_with("HTTP/1.1 200 OK"),
+            "{:?}",
+            String::from_utf8_lossy(&resp2)
+        );
+        drop(visitor);
+        let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+    }
+
+    /// Round 21 extra 回归：带请求体的 POST 已经把请求体送到旧连接后，连接才
+    /// 断开 —— 此时请求体已被消费、无法重放，必须回 502 而不是再打一次后端；
+    /// 新工作连接保持空闲。
+    #[tokio::test]
+    async fn 带请求体_post_复用连接在请求体送达后断开_不重放并回_502() {
+        let registry = Arc::new(Registry::unlimited());
+        let client = dummy_client("run-pool-body-post-no-replay-after-body");
+        let (up1_srv, mut up1_cli) = duplex(64 * 1024);
+        let (up2_srv, mut up2_cli) = duplex(64 * 1024);
+        for up_srv in [up1_srv, up2_srv] {
+            client.submit_work(crate::pool::WorkItem::new(FrpConn::new(
+                Box::pin(up_srv),
+                nfrp_common::frp::WireVersion::V1,
+            )));
+        }
+        let client_for_assert = client.clone();
+        let (mut visitor, task) =
+            spawn_vhost_http_stream(client, registry, Some(Duration::from_secs(5))).await;
+        prime_pooled_get(&mut visitor, &mut up1_cli).await;
+
+        visitor
+            .write_all(
+                b"POST /upload HTTP/1.1\r\nHost: a.example.com\r\nContent-Length: 5\r\n\r\nhello",
+            )
+            .await
+            .unwrap();
+        let old_req = read_until(&mut up1_cli, b"hello", "旧连接收到完整请求体").await;
+        assert!(old_req.ends_with(b"hello"));
+        // 请求体已消费，后端处理后连接断开；重放会丢失请求体或重复副作用。
+        drop(up1_cli);
+
+        let resp2 = read_until(
+            &mut visitor,
+            "内网服务没有响应".as_bytes(),
+            "访客收到不重放的 502",
+        )
+        .await;
+        let text = String::from_utf8_lossy(&resp2);
+        assert!(text.starts_with("HTTP/1.1 502 Bad Gateway"), "{text}");
+        let joined = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("不重放后访客处理任务应及时结束");
+        assert!(joined.expect("访客处理任务不应 panic").is_ok());
+        assert_eq!(
+            client_for_assert.idle_work_conns(),
+            1,
+            "请求体已送达后断连不得再消耗新工作连接重放"
+        );
+        let mut buf = [0u8; 64];
+        assert!(
+            tokio::time::timeout(Duration::from_millis(150), up2_cli.read(&mut buf))
+                .await
+                .is_err(),
+            "新工作连接不应收到请求体已消费的 POST 重放"
+        );
     }
 
     /// 回归：复用连接上仍然**只剥逐跳头** —— `Connection` 点名的字段、常驻
