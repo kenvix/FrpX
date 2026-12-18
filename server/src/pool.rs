@@ -66,11 +66,19 @@ use tracing::debug;
 /// 快照保存的是上次成功注册的**生效 `NewProxy`**（插件改写后的最终配置），
 /// 单条大小上限约一帧（v2 64 KiB；v1 默认 10 KiB、协商 `udp_large` 后约
 /// 66 KiB）。`max_proxies_per_client = 0`（默认）时代理数没有上限，所以
-/// 暂停窗口内不能无界保留整张表：按 JSON 序列化长度 + 固定开销估算，
-/// 超过预算时**优先保留大的条目** —— 近帧上限的配置正是最需要服务端快照
-/// 兜底的那些（客户端回执塞不进 `previous_proxy`）；被裁掉的条目回退到
-/// 客户端 `previous_proxy` 兜底恢复（恢复前仍会重新过插件 / RBAC），最坏
-/// 只是退回 Round 19 之前的行为，不会误恢复。
+/// 暂停窗口内不能无界保留整张表：按 JSON 序列化长度 + 固定开销估算，超过
+/// 预算时**优先保留大的条目**。
+///
+/// Round 21：预算只能裁掉**还能走客户端 `previous_proxy` 兜底**的条目。
+/// 近帧上限（v2 约 65 KiB / v1 默认约 10 KiB）的旧配置塞不进
+/// `ServerCmdResp`，客户端 `fit_server_cmd_resp` 会把 `previous_proxy` 整条
+/// 丢掉；若快照也把它裁了，失败替换就再也恢复不了旧注册（16 条 65.6 KiB
+/// 的合法配置合计 1,050,384 B > 1 MiB，旧实现固定裁掉最后一条）。现在这类
+/// 条目先按实际字节计入预算并**无条件保留**（合计可能超过预算）；只有回退
+/// 兜底装得下的条目才按「大的优先」竞争剩余预算，被裁掉的它们一定有客户端
+/// `previous_proxy` 兜底（恢复前仍会重新过插件 / RBAC），不会误恢复。
+/// 必须保留的条目数不超过在线 `registered_wires` 的条目数（每条在线时本来
+/// 就持有一份 `NewProxy`），暂停窗口只是多留一份，不会凭空放大数量级。
 ///
 /// 预算只在保存（控制连接暂停）时裁剪；在线会话里的 `registered_wires`
 /// 与改动前一样完整。
@@ -80,6 +88,14 @@ pub(crate) const REGISTERED_WIRES_SNAPSHOT_MAX_BYTES: usize = 1024 * 1024;
 /// 哈希桶 / 分配器余量）。与 `registry.rs` 的自动端口粘性预算同口径：
 /// 只求一个保守的数量级边界，不需要精确到字节。
 const REGISTERED_WIRES_SNAPSHOT_ENTRY_OVERHEAD: usize = 256;
+
+/// `ServerCmdResp` 除 `previous_proxy` 之外必须保留的字段（`id` / `op` /
+/// `use_encryption` / `use_compression` / 字段名与标点）的保守字节余量。
+///
+/// 客户端 `fit_server_cmd_resp` 超限时最多只能省掉外层 `proxy_name` 与
+/// `previous_proxy.proxy_name`；`id` 固定 32 字节，其余字段名 / 布尔值合计
+/// 不到 100 字节，256 足够覆盖且留有余量。
+const REGISTERED_WIRES_SNAPSHOT_RESPONSE_ENVELOPE: usize = 256;
 
 /// 估算一条 `NewProxy` 快照占用的字节数：JSON 序列化长度 + 固定开销。
 ///
@@ -92,15 +108,56 @@ fn registered_wire_snapshot_cost(wire: &NewProxy) -> usize {
         .saturating_add(REGISTERED_WIRES_SNAPSHOT_ENTRY_OVERHEAD)
 }
 
+/// 该会话控制消息体（`ServerCmdResp` 的 JSON 字节）上限。
+///
+/// v2 = 帧负载上限减 2 字节类型号（65,534）；v1 默认 10,240，协商
+/// `udp_large` 后 66,060。与 `serve/control.rs::control_message_body_limit`
+/// 及客户端 `outbound_message_body_limit` 同口径。
+///
+/// 续传命中要求 `wire_version` 与 `caps` 都与暂停前一致（`same_transport`），
+/// 所以保存时按 `ClientState` 上的这两个值判断，和续传后对端实际可用的回执
+/// 上限一致。
+fn registered_wire_fallback_body_limit(wire_version: WireVersion, udp_large: bool) -> usize {
+    match wire_version {
+        WireVersion::V2 => nfrp_common::frp::wire::MAX_FRAME_PAYLOAD - 2,
+        WireVersion::V1 if udp_large => nfrp_common::frp::v1::LARGE_UDP_MAX_MSG_LENGTH as usize,
+        WireVersion::V1 => nfrp_common::frp::v1::DEFAULT_MAX_MSG_LENGTH as usize,
+    }
+}
+
+/// 旧配置还能不能随 `ServerCmdResp.previous_proxy` 发回（按客户端裁剪后的
+/// 最佳形态估算：去掉外层与内层 `proxy_name`，其余字段一个不少）。
+///
+/// 返回 `false` 的条目是「近帧上限」配置：客户端回执放不下它，替换失败时
+/// 只能依赖服务端快照恢复，所以 [`ClientState::save_registered_wires`] 绝不
+/// 会裁掉这类条目。
+fn registered_wire_fits_previous_proxy_fallback(wire: &NewProxy, body_limit: usize) -> bool {
+    let mut trimmed = wire.clone();
+    // `fit_server_cmd_resp` 在丢掉 previous_proxy 前的最后一步就是删掉
+    // `previous_proxy.proxy_name`；空 `proxy_name` 不参与 `NewProxy` 序列化。
+    trimmed.proxy_name.clear();
+    serde_json::to_vec(&trimmed)
+        .map(|encoded| encoded.len())
+        .unwrap_or(usize::MAX / 4)
+        .saturating_add(REGISTERED_WIRES_SNAPSHOT_RESPONSE_ENVELOPE)
+        <= body_limit
+}
+
 /// 一条已握手完成、等待分配代理的工作连接。
 pub struct WorkItem {
     pub conn: FrpConn,
     pub at: Instant,
     /// 这条空闲工作连接占的配额凭证。
     ///
-    /// 它与其它配额一样靠 **drop 归还** —— 被配对取走、被 `reap` 超时清掉、
-    /// 或连接本身断开时，`WorkItem` 一 drop，名额就回到池子里。
-    /// 这样"池子满了"不会变成"池子永久卡死"。
+    /// 它只描述「这条连接正躺在空闲池里」：**离开池子时立刻由
+    /// [`WorkItem::release_idle_permit`] 归还**，不能等到 `WorkItem` drop。
+    /// 占用方 `bridge` 只 move 走 `work.conn`，剩下的 `WorkItem` 会活到整个
+    /// relay 结束 —— 若凭证留在它身上，已经配对取走的活跃转发会继续占着
+    /// 空闲池名额，池子明明空着，新工作连接却会被 `try_acquire` 拒绝
+    /// （Round 21 extra x11）。
+    ///
+    /// 池内条目被 `reap` 超时清掉、被 `drain_idle_work` / `stop` 整批丢弃时，
+    /// 仍是 `WorkItem` 一 drop，凭证就随 drop 归还（RAII 兜底，池子不会永久卡死）。
     ///
     /// `None` 表示该条不是经 `submit_work` 入池的（不占池子配额）。
     idle_permit: Option<Permit>,
@@ -125,6 +182,17 @@ impl WorkItem {
     fn with_idle_permit(mut self, permit: Permit) -> Self {
         self.idle_permit = Some(permit);
         self
+    }
+
+    /// 归还空闲池配额（若有）。
+    ///
+    /// 必须在 `WorkItem` **离开空闲池的那一刻**调用：被 `acquire_work_conn*` /
+    /// `submit_user` 取走，或被 `submit_work` 交给排队用户。配额只表示「池内
+    /// 占用」；中继期间 `WorkItem` 本身还会活着，不能让它继续攥着名额
+    /// （Round 21 extra x11：池空时新工作连接被拒、`acquire_work_conn` 等待者
+    /// 空等到 `userConnTimeout`）。
+    fn release_idle_permit(&mut self) {
+        self.idle_permit = None;
     }
 }
 
@@ -175,6 +243,21 @@ pub struct PendingUser {
     /// 与 `slot` 一样靠 drop 归还：只要这条 PendingUser 还在，
     /// 它选中的那个后端就被记着一条在途连接，下一轮 `pick` 会据此让路。
     pub load: Option<crate::registry::LoadGuard>,
+}
+
+impl PendingUser {
+    /// 归还排队配额（若有）。
+    ///
+    /// 用户一旦被配对（`submit_work` 从 `users` 队列取出，或 `submit_user`
+    /// 直接命中空闲工作连接），就不再「排队等」了 —— `max_pending_per_client`
+    /// 的名额必须当场归还，活跃连接数由 `ConnSlot` 单独约束。
+    ///
+    /// `bridge` 用 `..` 解构 `PendingUser`，未提及的 `queue_permit` 要等整个
+    /// relay 结束才 drop；若配对时不清，曾排过队的每条活跃连接都会一直占着
+    /// 一个 backlog 名额（Round 21 extra x19）。
+    fn release_queue_permit(&mut self) {
+        self.queue_permit = None;
+    }
 }
 
 /// 一条转发连接同时占用的两档配额。
@@ -308,6 +391,17 @@ impl PoolState {
 
     fn backlog(&self) -> usize {
         self.users.len()
+    }
+
+    /// 从空闲池取一条工作连接，并**立刻归还它的空闲池配额**。
+    ///
+    /// 取走（`pop`）即不再属于空闲池：不能把凭证留在 `WorkItem` 上等 drop，
+    /// 否则 `bridge` 持有 `WorkItem` 的整个 relay 期间都会继续占着
+    /// `maxPoolCount` / `max_pending_per_client` 名额（Round 21 extra x11）。
+    fn pop_work(&mut self) -> Option<WorkItem> {
+        let mut w = self.work.pop_front()?;
+        w.release_idle_permit();
+        Some(w)
     }
 }
 
@@ -1024,9 +1118,12 @@ impl ClientState {
     /// 注册 / 端口（客户端随后删掉本地配置）。续传命中后控制循环用
     /// [`Self::take_registered_wires`] 把它接回 `registered_wires`。
     ///
-    /// 超过 [`REGISTERED_WIRES_SNAPSHOT_MAX_BYTES`] 时按「大的优先」保留；
-    /// 被裁掉的条目回退到客户端 `previous_proxy` 兜底（恢复时会重新过插件 /
-    /// RBAC），不会误恢复。
+    /// 超过 [`REGISTERED_WIRES_SNAPSHOT_MAX_BYTES`] 时：
+    /// * **回退兜底装不下**的条目（近帧上限，客户端回执的 `previous_proxy`
+    ///   会被丢掉）无条件保留，且其字节计入预算 —— 即使它们合计超预算也
+    ///   不裁，否则失败的替换会把续传保住的旧注册一起关掉；
+    /// * 其余还能走客户端 `previous_proxy` 兜底的条目按「大的优先」竞争剩余
+    ///   预算，被裁掉的条目由客户端兜底（恢复时会重新过插件 / RBAC）。
     pub fn save_registered_wires(&self, wires: HashMap<String, NewProxy>) {
         let total = wires.values().fold(0usize, |acc, wire| {
             acc.saturating_add(registered_wire_snapshot_cost(wire))
@@ -1034,19 +1131,27 @@ impl ClientState {
         let stored = if total <= REGISTERED_WIRES_SNAPSHOT_MAX_BYTES {
             wires
         } else {
-            let mut entries: Vec<(String, NewProxy, usize)> = wires
-                .into_iter()
-                .map(|(name, wire)| {
-                    let cost = registered_wire_snapshot_cost(&wire);
-                    (name, wire, cost)
-                })
-                .collect();
-            // 大的优先：近帧上限的配置最可能装不下 previous_proxy，也最需要
-            // 服务端快照兜底。同样大小按名字排序只是让结果确定、便于测试。
-            entries.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+            let body_limit =
+                registered_wire_fallback_body_limit(self.wire_version, self.caps.udp_large);
             let mut kept = HashMap::new();
             let mut used = 0usize;
-            for (name, wire, cost) in entries {
+            let mut fallbackable: Vec<(String, NewProxy, usize)> = Vec::new();
+            for (name, wire) in wires {
+                let cost = registered_wire_snapshot_cost(&wire);
+                if registered_wire_fits_previous_proxy_fallback(&wire, body_limit) {
+                    fallbackable.push((name, wire, cost));
+                } else {
+                    // 客户端 previous_proxy 装不下：丢了快照就再也无法恢复
+                    // 失败的替换，必须保留（即使合计已超过预算）。
+                    used = used.saturating_add(cost);
+                    kept.insert(name, wire);
+                }
+            }
+            // 剩余预算里大的优先：越接近帧上限越可能装不下 previous_proxy
+            // （已因兜底装不下而保留的除外）。同样大小按名字排序只是让结果
+            // 确定、便于测试。
+            fallbackable.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+            for (name, wire, cost) in fallbackable {
                 if used.saturating_add(cost) <= REGISTERED_WIRES_SNAPSHOT_MAX_BYTES {
                     used += cost;
                     kept.insert(name, wire);
@@ -1204,8 +1309,7 @@ impl ClientState {
             .pool
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .work
-            .pop_front()
+            .pop_work()
         {
             return Some(w);
         }
@@ -1226,8 +1330,7 @@ impl ClientState {
                 .pool
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .work
-                .pop_front()
+                .pop_work()
             {
                 return Some(w);
             }
@@ -1244,7 +1347,10 @@ impl ClientState {
         }
         let mut g = self.pool.lock().unwrap_or_else(|e| e.into_inner());
         g.reap(self.idle_timeout, self.user_conn_timeout);
-        if let Some(w) = g.work.pop_front() {
+        if let Some(w) = g.pop_work() {
+            // 直接命中空闲工作连接：用户从未占用 backlog 名额；若调用方传入的
+            // PendingUser 恰好带着凭证（防御性），交接前也一并归还。
+            user.release_queue_permit();
             return Submit::Paired(Box::new(PairedBox { user, work: w }));
         }
         let Some(permit) = self.backlog_limit.try_acquire() else {
@@ -1283,12 +1389,23 @@ impl ClientState {
     /// 为什么"拒绝工作连接"是安全的：它**只影响那条多余的空闲连接**，
     ///   已经在配对中的工作连接不受影响。客户端需要时会再申请
     ///   （`request_work_conn`），不影响任何已建立的转发。
-    pub fn submit_work(&self, w: WorkItem) -> Option<PairedBox> {
+    pub fn submit_work(&self, mut w: WorkItem) -> Option<PairedBox> {
         let paired = {
             let mut g = self.pool.lock().unwrap_or_else(|e| e.into_inner());
             g.reap(self.idle_timeout, self.user_conn_timeout);
             match g.users.pop_front() {
-                Some(u) => Some(PairedBox { user: u, work: w }),
+                Some(mut u) => {
+                    // 配对即不再排队：backlog 配额当场归还。否则 `bridge` 用
+                    // `PendingUser { .. }` 解构后，`queue_permit` 会跟着它活到
+                    // 整个 relay 结束，`maxPendingPerClient` 被活跃连接占满
+                    // （Round 21 extra x19）。
+                    u.release_queue_permit();
+                    // 工作连接离开空闲池交给 relay：空闲池配额同样当场归还。
+                    // 新入池的 WorkItem 本不带凭证（None），这里防御性清一次：
+                    // 任何离开池子的 WorkItem 都不该再由 relay 占池内名额。
+                    w.release_idle_permit();
+                    Some(PairedBox { user: u, work: w })
+                }
                 None => {
                     // 入池前先取配额。取不到 ⇒ 拒绝入池（返回 None，
                     //   调用方关闭这条工作连接），而不是无条件 push_back。
@@ -1303,7 +1420,11 @@ impl ClientState {
                                 limit = self.idle_work_limit.max(),
                                 "空闲工作连接池已满，拒绝这条工作连接"
                             );
-                            return None;
+                            // 注意：这里不能 early return，要落到下方
+                            // `paired.is_none()` 的 `notify_one` —— 池满被拒时
+                            // 也可能正有 `acquire_work_conn` 等待者，它需要被
+                            // 唤醒后重新检查 / 重发请求（Round 21 extra x11）。
+                            None
                         }
                     }
                 }
@@ -1318,6 +1439,11 @@ impl ClientState {
             // 却已躺在池里，等待者只能空等超时。官方 frpc 的 xtcp
             // 工作连接正是这么快，真实 e2e 每次都命中这个窗口。
             // `notify_one` 会把许可存下来，之后 `notified()` 立即返回。
+            //
+            // 入池成功要唤醒等待者来取；**因池满被拒也要唤醒一个**：等待者
+            // 可能正卡在 `acquire_work_conn`，池里可能刚被别的等待者 pop 空、
+            // 或它能从满池里取一条；不唤醒就只能空睡到 `userConnTimeout`
+            // （Round 21 extra x11）。
             self.work_notify.notify_one();
         } else if self.backlog() > 0 && !self.is_stopped() {
             // 配对掉一个排队用户后队列里还有人：立刻再要一条工作连接。
@@ -2017,6 +2143,267 @@ mod tests {
         );
     }
 
+    // -----------------------------------------------------------------------
+    // Round 21 extra：x11（空闲池配额随 pop 归还）/ x19（backlog 配额随配对归还）
+    // -----------------------------------------------------------------------
+
+    /// Round 21 extra（x11）：空闲池配额只描述「池内占用」，pop 取走即归还。
+    ///
+    /// 旧实现里 `idle_permit` 随 `WorkItem` 活到中继结束（`bridge` 只 move 走
+    /// `work.conn`）：`maxPoolCount=1` 时第一条连接被 `acquire_work_conn` 取走后，
+    /// 池子明明空着，第二条工作连接却因配额仍在旧 `WorkItem` 上被拒，等待者
+    /// 还会因拒绝路径跳过 `notify_one` 而空等到超时。
+    ///
+    /// 两种把 `idle_work_limit` 归一到 1 的配置都覆盖：
+    /// `max_pending_per_client=1, maxPoolCount=0` 与
+    /// `max_pending_per_client=0, maxPoolCount=1`。
+    #[tokio::test]
+    async fn round21_idle_permit_released_on_pop_keeps_pool_usable() {
+        for (backlog, max_pool_count) in [(Limit::new(1), 0usize), (Limit::unlimited(), 1usize)] {
+            let c = client_with_pool(
+                Limit::unlimited(),
+                backlog,
+                Limit::unlimited(),
+                max_pool_count,
+            );
+            assert_eq!(c.idle_work_limit.max(), 1, "两种映射都应得到空闲池上限 1");
+
+            // W1 入池后立刻被 acquire 取走；held 保持存活（模拟 bridge 持有 relay）。
+            assert!(c.submit_work(work(now())).is_none(), "W1 应入空闲池");
+            assert_eq!(c.idle_work_conns(), 1);
+            let held = c
+                .acquire_work_conn_within(Duration::from_millis(50))
+                .await
+                .expect("W1 应立即被取走");
+            assert_eq!(c.idle_work_conns(), 0, "W1 已离开空闲池");
+            assert_eq!(
+                c.idle_work_limit.used(),
+                0,
+                "取走即应归还空闲池配额，而不是等 held drop"
+            );
+
+            // 关键：held（W1）仍然活着；等待者先发起等待，W2 到达后必须能入池
+            // 并立刻把它唤醒（旧实现 W2 被拒 + 无 notify ⇒ 等到超时）。
+            let c2 = c.clone();
+            let waiter =
+                tokio::spawn(
+                    async move { c2.acquire_work_conn_within(Duration::from_secs(5)).await },
+                );
+            tokio::task::yield_now().await;
+            assert!(
+                c.submit_work(work(now())).is_none(),
+                "★ 池空且 W1 仍存活时，新工作连接 W2 必须能入池（旧实现会被拒）"
+            );
+            let got = tokio::time::timeout(Duration::from_millis(500), waiter)
+                .await
+                .expect("等待者应在 W2 到达后被立刻唤醒，而不是等到 userConnTimeout")
+                .expect("waiter task 不应 panic")
+                .expect("等待者应拿到 W2");
+            assert_eq!(c.idle_work_conns(), 0, "W2 已被等待者取走");
+            assert_eq!(c.idle_work_limit.used(), 0, "W2 取走同样归还配额");
+
+            // W1/W2 两个 WorkItem 都还活着时配额也不该被占用。
+            drop(got);
+            drop(held);
+        }
+    }
+
+    /// Round 21 extra（x11）：空闲池配额不可用导致 `submit_work` 拒绝时，
+    /// 也必须唤醒一个 `acquire_work_conn` 等待者。
+    ///
+    /// 旧实现在拒绝分支 `return None`，跳过了函数末尾的 `notify_one`：等待者
+    /// 只能空睡到 `userConnTimeout`。这里用 `Notified::enable()` 先登记等待者，
+    /// 再制造一次拒绝，断言通知在 `submit_work` 内就绪（不依赖 sleep / 调度）。
+    #[tokio::test]
+    async fn round21_rejected_submit_work_wakes_waiter() {
+        let c = client_with_pool(Limit::unlimited(), Limit::new(1), Limit::unlimited(), 0);
+
+        // 把唯一空闲池名额拿在手里：池为空，但下一条工作连接会被拒绝。
+        let held = c.idle_work_limit.try_acquire().expect("拿到唯一空闲池名额");
+        assert_eq!(c.idle_work_conns(), 0);
+
+        // 先登记等待者（enable 后才算已挂到 Notify 上；此前没有遗留许可）。
+        let notified = c.work_notify.notified();
+        tokio::pin!(notified);
+        assert!(
+            !notified.as_mut().enable(),
+            "此前不该有遗留通知许可，否则本测试测不到拒绝路径"
+        );
+
+        assert!(
+            c.submit_work(work(now())).is_none(),
+            "池空但名额被占 ⇒ 这条工作连接必须被拒绝（返回 None）"
+        );
+        assert_eq!(c.idle_work_conns(), 0, "被拒的工作连接不能入池");
+
+        // 拒绝必须唤醒等待者：旧实现（early return None）在这里会挂起。
+        tokio::time::timeout(Duration::from_millis(200), notified)
+            .await
+            .expect("★ 拒绝路径也必须 notify_one，唤醒 acquire_work_conn 等待者");
+
+        // 名额归还后，新的工作连接应能正常入池。
+        drop(held);
+        assert!(c.submit_work(work(now())).is_none());
+        assert_eq!(c.idle_work_conns(), 1);
+    }
+
+    /// Round 21 extra（x19）：排队用户被配对后，`queue_permit` 必须当场归还。
+    ///
+    /// 旧实现里 `PendingUser.queue_permit` 一直留到整个 relay 结束（`bridge` 用
+    /// `..` 解构，不提前 drop）：`maxPendingPerClient=1` 时第一条排过队的连接
+    /// 一旦配对，唯一 backlog 名额就被它的活跃中继占着；队列明明为空，第二条
+    /// 连接仍会被 `Submit::Full` 拒绝。这里保留 `paired`（模拟 relay 仍活着），
+    /// 断言第二条连接能正常入队。
+    #[test]
+    fn round21_queue_permit_released_when_queued_user_pairs() {
+        let c = client_with_pool(Limit::unlimited(), Limit::new(1), Limit::unlimited(), 0);
+        let t = now();
+
+        assert!(matches!(c.submit_user(user("u1", t)), Submit::Queued));
+        assert_eq!(c.backlog_limit.used(), 1, "U1 排队占住唯一 backlog 名额");
+
+        let paired = c.submit_work(work(t)).expect("工作连接应配对 U1");
+        assert_eq!(paired.user.proxy, "u1");
+        assert_eq!(c.backlog(), 0);
+        assert_eq!(
+            c.backlog_limit.used(),
+            0,
+            "配对即归还 backlog 配额，不能跟着 PendingUser 活到 relay 结束"
+        );
+
+        // `paired` 仍活着：U1 的 PendingUser 尚在，只是配额该还了。
+        assert!(
+            matches!(c.submit_user(user("u2", t)), Submit::Queued),
+            "★ U1 relay 存活期间 U2 必须能入队，而不是被 Submit::Full 拒绝"
+        );
+        assert_eq!(c.backlog(), 1);
+        assert_eq!(c.backlog_limit.used(), 1, "新排队连接占回唯一配额");
+        drop(paired);
+    }
+
+    /// Round 21 extra（x19）真 relay 回归：用真实 `crate::serve::bridge` 跑完
+    /// 「排队 → 配对 → 建立转发」后，在 relay 仍存活（`bridge` 还持有
+    /// `PendingUser`）时，第二条用户连接必须还能重新排队。
+    ///
+    /// 旧实现里 `PendingUser.queue_permit` 被 `bridge` 的 `..` 解构留下、直到
+    /// relay 返回才 drop：`maxPendingPerClient=1` 下第一条排队连接的活跃 relay
+    /// 会一直占着唯一 backlog 名额，第二条连接在队列为空时仍被 `Submit::Full`。
+    #[tokio::test]
+    async fn round21_real_bridge_releases_queue_permit_before_relay_ends() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let c = client_with_pool(Limit::unlimited(), Limit::new(1), Limit::unlimited(), 0);
+        let registry = Arc::new(crate::registry::Registry::unlimited());
+
+        // U1 先入队（池里没有空闲工作连接），占住唯一 backlog 名额。
+        let (u1_server, mut u1_client) = tokio::io::duplex(16 * 1024);
+        let mut u1 = user("real-relay", now());
+        u1.stream = Box::pin(u1_server);
+        assert!(matches!(c.submit_user(u1), Submit::Queued));
+        assert_eq!(c.backlog_limit.used(), 1);
+
+        // 工作连接到达并与 U1 配对：backlog 配额应立即归还。
+        let (w1_server, w1_client) = tokio::io::duplex(16 * 1024);
+        let paired = c
+            .submit_work(WorkItem::new(FrpConn::new(
+                Box::pin(w1_server),
+                WireVersion::V1,
+            )))
+            .expect("工作连接应配对排队用户 U1");
+        assert_eq!(paired.user.proxy, "real-relay");
+        assert_eq!(c.backlog_limit.used(), 0, "配对时 backlog 配额应已归还");
+
+        // 真正的 bridge：它把 PendingUser 持有到 relay 结束。
+        let reg1 = registry.clone();
+        let bridge1 =
+            tokio::spawn(
+                async move { crate::serve::bridge(paired.user, paired.work, &reg1).await },
+            );
+
+        // 工作侧读到 StartWorkConn，确认 bridge 已进入转发。
+        let mut w1_conn = FrpConn::new(Box::pin(w1_client), WireVersion::V1);
+        let start = tokio::time::timeout(Duration::from_secs(5), w1_conn.recv_msg())
+            .await
+            .expect("等待 StartWorkConn 超时")
+            .expect("读取 StartWorkConn 失败")
+            .expect("工作连接被提前关闭");
+        match start {
+            FrpMessage::StartWorkConn(m) => assert_eq!(m.proxy_name, "real-relay"),
+            other => panic!("期望 StartWorkConn，得到 {}", other.name()),
+        }
+        let (w1_stream, leftover) = w1_conn.into_stream();
+        let mut w1_stream = nfrp_common::frp::stream::PrefixedStream::new(leftover, w1_stream);
+
+        // 真跑一次双向字节：用户 → bridge → 工作侧 → bridge → 用户。
+        u1_client.write_all(b"ping").await.expect("用户写入 ping");
+        let mut buf = [0u8; 4];
+        tokio::time::timeout(Duration::from_secs(5), w1_stream.read_exact(&mut buf))
+            .await
+            .expect("工作侧读取超时")
+            .expect("工作侧读取 ping 失败");
+        assert_eq!(&buf, b"ping");
+        w1_stream.write_all(b"pong").await.expect("工作侧写回 pong");
+        w1_stream.flush().await.expect("flush pong");
+        let mut back = [0u8; 4];
+        tokio::time::timeout(Duration::from_secs(5), u1_client.read_exact(&mut back))
+            .await
+            .expect("用户侧读取超时")
+            .expect("用户侧读取 pong 失败");
+        assert_eq!(&back, b"pong");
+
+        // relay 仍活着（两条流都没关）：第二条用户连接必须能重新入队。
+        let (u2_server, mut u2_client) = tokio::io::duplex(16 * 1024);
+        let mut u2 = user("real-relay-2", now());
+        u2.stream = Box::pin(u2_server);
+        assert!(
+            matches!(c.submit_user(u2), Submit::Queued),
+            "★ 第一条 relay 存活期间，第二条用户连接必须能排队，而不是 Submit::Full"
+        );
+        assert_eq!(c.backlog(), 1);
+        assert_eq!(c.backlog_limit.used(), 1, "新的排队连接占回唯一配额");
+
+        // 收尾：U2 也配一条真实工作连接并收到 StartWorkConn。
+        let (w2_server, w2_client) = tokio::io::duplex(16 * 1024);
+        let paired2 = c
+            .submit_work(WorkItem::new(FrpConn::new(
+                Box::pin(w2_server),
+                WireVersion::V1,
+            )))
+            .expect("第二条工作连接应配对 U2");
+        assert_eq!(paired2.user.proxy, "real-relay-2");
+        let reg2 = registry.clone();
+        let bridge2 =
+            tokio::spawn(
+                async move { crate::serve::bridge(paired2.user, paired2.work, &reg2).await },
+            );
+        let mut w2_conn = FrpConn::new(Box::pin(w2_client), WireVersion::V1);
+        let start2 = tokio::time::timeout(Duration::from_secs(5), w2_conn.recv_msg())
+            .await
+            .expect("等待第二条 StartWorkConn 超时")
+            .expect("读取第二条 StartWorkConn 失败")
+            .expect("第二条工作连接被提前关闭");
+        match start2 {
+            FrpMessage::StartWorkConn(m) => assert_eq!(m.proxy_name, "real-relay-2"),
+            other => panic!("期望 StartWorkConn，得到 {}", other.name()),
+        }
+
+        // 干净 EOF 收尾，两条 bridge 都应正常返回 Ok。
+        u1_client.shutdown().await.expect("用户1 shutdown");
+        w1_stream.shutdown().await.expect("工作1 shutdown");
+        u2_client.shutdown().await.expect("用户2 shutdown");
+        w2_conn.shutdown().await.expect("工作2 shutdown");
+        let r1 = tokio::time::timeout(Duration::from_secs(5), bridge1)
+            .await
+            .expect("bridge1 应在两端关闭后结束")
+            .expect("bridge1 不应 panic");
+        assert!(r1.is_ok(), "bridge1 应正常返回：{r1:?}");
+        let r2 = tokio::time::timeout(Duration::from_secs(5), bridge2)
+            .await
+            .expect("bridge2 应在两端关闭后结束")
+            .expect("bridge2 不应 panic");
+        assert!(r2.is_ok(), "bridge2 应正常返回：{r2:?}");
+    }
+
     #[test]
     fn conn_limit_counts_active_forwards() {
         let c = client_with(Limit::new(2), Limit::unlimited(), Limit::unlimited());
@@ -2100,6 +2487,30 @@ mod tests {
         }
     }
 
+    /// v2 会话的测试 client：控制消息体上限 65,534，和真实近帧上限配置的
+    /// 回执 / `previous_proxy` 兜底判断同口径。（`dummy_client` 是 v1 默认
+    /// 10,240 上限，不能代表 50 KB 这类“还能兜底”的 v2 配置。）
+    fn snapshot_budget_client_v2(run_id: &str) -> Arc<ClientState> {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<CtrlCmd>();
+        std::mem::forget(rx);
+        Arc::new(ClientState::new(
+            run_id.to_string(),
+            run_id.to_string(),
+            String::new(),
+            tx,
+            Duration::from_secs(60),
+            Duration::from_secs(10),
+            Default::default(),
+            false,
+            WireVersion::V2,
+            Limit::unlimited(),
+            Limit::unlimited(),
+            0,
+            Limit::unlimited(),
+            "127.0.0.1".parse::<std::net::IpAddr>().unwrap(),
+        ))
+    }
+
     /// Round 20：暂停时保存的 `registered_wires` 快照必须能被续传后的新控制
     /// 循环原样取回（一次），之后按 `stop_proxy` / `stop` 正确释放。
     #[test]
@@ -2160,15 +2571,15 @@ mod tests {
         assert_eq!(c.saved_registered_wire_count(), 0);
     }
 
-    /// Round 20：`registered_wires` 快照有字节预算；超预算时**大的优先**保留
-    /// （近帧上限的旧配置才最需要服务端快照兜底），其余回退客户端
-    /// `previous_proxy` 兜底；预算内的小配置必须完整保留。
+    /// Round 20/21：`registered_wires` 快照有字节预算；超预算时能走客户端
+    /// `previous_proxy` 兜底的条目按**大的优先**保留 / 裁剪，近帧上限
+    /// （兜底装不下）的条目无条件保留；预算内的小配置必须完整保留。
     #[test]
     fn round20_registered_wire_snapshot_is_bounded_and_keeps_large_wires() {
         let budget = REGISTERED_WIRES_SNAPSHOT_MAX_BYTES;
 
         // 预算内的常见情况：全部保留。
-        let small = dummy_client("r20-wire-small");
+        let small = snapshot_budget_client_v2("r20-wire-small");
         let mut small_wires = HashMap::new();
         for i in 0..20 {
             let name = format!("alice.small-{i}");
@@ -2181,8 +2592,9 @@ mod tests {
             "预算内的小配置必须全部保留"
         );
 
-        // 超预算：一条近帧上限的大配置 + 10 条 50 KB 小配置，合计远超 1 MiB。
-        let c = dummy_client("r20-wire-budget");
+        // 超预算：一条回退装不下的大配置（900 KB）+ 10 条还能走 v2
+        // `previous_proxy` 兜底的 50 KB 配置，合计远超 1 MiB。
+        let c = snapshot_budget_client_v2("r20-wire-budget");
         let big = "alice.big";
         let mut wires = HashMap::new();
         wires.insert(big.to_string(), snapshot_wire(big, 900_000));
@@ -2229,8 +2641,9 @@ mod tests {
             );
         }
 
-        // 单条就超过整个预算的配置放弃快照（仍然注册，只是回退 previous_proxy）。
-        let huge = dummy_client("r20-wire-huge");
+        // 单条就超过整个预算的配置：它装不进 previous_proxy 兜底，同样不能裁
+        // （旧实现丢快照并指望客户端兜底，但回执根本放不下它）。
+        let huge = snapshot_budget_client_v2("r20-wire-huge");
         let mut one = HashMap::new();
         one.insert(
             "alice.huge".to_string(),
@@ -2239,9 +2652,91 @@ mod tests {
         huge.save_registered_wires(one);
         assert_eq!(
             huge.saved_registered_wire_count(),
-            0,
-            "超过整表预算的单条配置不能挤掉预算，直接回退客户端 previous_proxy"
+            1,
+            "超过整表预算、但又装不进 previous_proxy 兜底的配置必须保留"
         );
-        assert!(!huge.has_registered_wire("alice.huge"));
+        assert!(huge.has_registered_wire("alice.huge"));
+    }
+
+    /// Round 21（client-session-resume Finding 1）：16 条合法的近帧上限 v2
+    /// 配置（payload 65,536 B / JSON 65,534 B / 快照成本 65,790 B）合计
+    /// 1,052,640 B > 1 MiB 预算。旧实现按大小排序保留 15 条、裁掉
+    /// `alice.near-15`；被裁条目的 `previous_proxy` 也塞不进回执，于是失败的
+    /// 替换会把续传保住的旧注册一起关掉。现在近帧上限条目无条件保留。
+    #[test]
+    fn round21_near_limit_snapshot_never_evicts_unfallbackable_wires() {
+        let v2_limit = nfrp_common::frp::wire::MAX_FRAME_PAYLOAD - 2;
+        let v1_limit = nfrp_common::frp::v1::DEFAULT_MAX_MSG_LENGTH as usize;
+        // 判定口径：只有回执（裁掉两层 proxy_name 后）还装得下的才算可兜底。
+        assert!(registered_wire_fits_previous_proxy_fallback(
+            &snapshot_wire("alice.small", 512),
+            v2_limit
+        ));
+        assert!(!registered_wire_fits_previous_proxy_fallback(
+            &snapshot_wire("alice.near-00", 65_300),
+            v2_limit
+        ));
+        assert!(registered_wire_fits_previous_proxy_fallback(
+            &snapshot_wire("alice.small", 512),
+            v1_limit
+        ));
+        assert!(!registered_wire_fits_previous_proxy_fallback(
+            &snapshot_wire("alice.small", 50_000),
+            v1_limit
+        ));
+
+        let c = snapshot_budget_client_v2("r21-wire-budget-near-limit");
+        let mut wires = HashMap::new();
+        for i in 0..16 {
+            let name = format!("alice.near-{i:02}");
+            let wire = snapshot_wire(&name, 65_300);
+            let payload = FrpMessage::NewProxy(wire.clone())
+                .encode()
+                .expect("编码 NewProxy")
+                .len();
+            assert!(
+                payload <= nfrp_common::frp::wire::MAX_FRAME_PAYLOAD,
+                "{name} 的 v2 载荷 {payload} 必须合法（≤ 65,536）"
+            );
+            let mut trimmed = wire.clone();
+            trimmed.proxy_name.clear();
+            let trimmed_json = serde_json::to_vec(&trimmed).expect("序列化旧配置").len();
+            assert!(
+                trimmed_json + REGISTERED_WIRES_SNAPSHOT_RESPONSE_ENVELOPE > v2_limit,
+                "前提：{name} 的 previous_proxy 兜底装不进 v2 回执（trimmed={trimmed_json}）"
+            );
+            wires.insert(name, wire);
+        }
+        let total: usize = wires.values().map(registered_wire_snapshot_cost).sum();
+        assert!(
+            total > REGISTERED_WIRES_SNAPSHOT_MAX_BYTES,
+            "16 条合计 {total} B 必须超过 1 MiB 预算"
+        );
+        c.save_registered_wires(wires);
+        assert_eq!(
+            c.saved_registered_wire_count(),
+            16,
+            "近帧上限条目必须全部保留（含按名字最后、旧实现被裁的 alice.near-15）"
+        );
+        let restored = c.take_registered_wires();
+        assert_eq!(restored.len(), 16);
+        for i in 0..16 {
+            let name = format!("alice.near-{i:02}");
+            assert!(restored.contains_key(&name), "续传后必须能恢复 {name}");
+        }
+        assert_eq!(restored["alice.near-15"].annotations["pad"].len(), 65_300);
+        assert_eq!(restored["alice.near-15"].remote_port, 7000);
+
+        // 再多也没有“多一条就丢最后一条”的悬崖：24 条（1,575,576 B）仍全部保留。
+        let mut many = HashMap::new();
+        for i in 0..24 {
+            let name = format!("alice.near-{i:02}");
+            many.insert(name.clone(), snapshot_wire(&name, 65_300));
+        }
+        c.save_registered_wires(many);
+        assert_eq!(c.saved_registered_wire_count(), 24);
+        assert!(c.has_registered_wire("alice.near-23"));
+        let restored = c.take_registered_wires();
+        assert_eq!(restored.len(), 24);
     }
 }
