@@ -1759,6 +1759,127 @@ async fn http_vhost_group_load_balances_round_robin() {
     }
 }
 
+/// Round 21 follow-up：HTTP `loadBalancer.group` 与官方 `HTTPGroup` 对齐 ——
+/// 成员可以带不同的 `httpUser` / `httpPassword`（官方只比较 group / domain /
+/// location / routeByHTTPUser），整组统一用**首个成员**的凭据认证。
+///
+/// 官方探针：两个成员都注册成功；首个注册成员的凭据 6 次 200 且交替
+/// BACKEND-A/B；第二成员自己的凭据与匿名都是 401。此前把认证字段加进
+/// 所有 kind 的组身份后，第二成员会被 `group params invalid` 拒掉。
+#[tokio::test]
+async fn http_vhost_group_uses_first_member_auth_when_credentials_differ() {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+
+    let backend_a = tagged_http_backend("A").await;
+    let backend_b = tagged_http_backend("B").await;
+    let mut cfg = base_cfg();
+    cfg.vhost_http_port = Some(free_port());
+    let vhost_port = cfg.vhost_http_port.unwrap();
+    let port = start_server(cfg).await;
+    let domain = "authgrp.example.com";
+
+    let (mut conn, run_id) = login(port, TOKEN, "httpgrp").await;
+    let group_proxy = |name: &str, user: &str, pwd: &str| NewProxy {
+        proxy_name: name.into(),
+        proxy_type: "http".into(),
+        custom_domains: vec![domain.into()],
+        group: "g".into(),
+        group_key: "k".into(),
+        http_user: user.into(),
+        http_pwd: pwd.into(),
+        ..Default::default()
+    };
+    let first = register_proxy(&mut conn, group_proxy("web-a", "alice", "s3cret")).await;
+    assert!(
+        first.error.is_empty(),
+        "组首成员应注册成功：{}",
+        first.error
+    );
+    let second = register_proxy(&mut conn, group_proxy("web-b", "bob", "b3cret")).await;
+    assert!(
+        second.error.is_empty(),
+        "官方 HTTPGroup 接受成员认证配置不同，第二成员必须注册成功（不能报 group params invalid）：{}",
+        second.error
+    );
+    spawn_provider_multi(
+        conn,
+        port,
+        run_id,
+        std::collections::HashMap::from([
+            ("web-a".to_string(), backend_a),
+            ("web-b".to_string(), backend_b),
+        ]),
+    );
+
+    async fn get_with_auth(port: u16, domain: &str, cred: Option<&str>) -> (u16, char) {
+        let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let auth = match cred {
+            Some(c) => format!("Authorization: Basic {c}\r\n"),
+            None => String::new(),
+        };
+        let req =
+            format!("GET / HTTP/1.1\r\nHost: {domain}:{port}\r\n{auth}Connection: close\r\n\r\n");
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut raw = Vec::new();
+        s.read_to_end(&mut raw).await.unwrap();
+        let text = String::from_utf8_lossy(&raw).to_string();
+        let status = text
+            .split_whitespace()
+            .nth(1)
+            .and_then(|c| c.parse::<u16>().ok())
+            .unwrap_or(0);
+        let tag = text
+            .split("\r\n\r\n")
+            .nth(1)
+            .and_then(|body| body.chars().next())
+            .unwrap_or('?');
+        (status, tag)
+    }
+
+    let first_cred = STANDARD.encode(b"alice:s3cret");
+    let second_cred = STANDARD.encode(b"bob:b3cret");
+    let wrong_cred = STANDARD.encode(b"alice:wrong");
+
+    // 首成员凭据：6 次全 200，且轮询仍落到两个不同后端。
+    let mut tags = Vec::new();
+    for _ in 0..6 {
+        let (status, tag) = get_with_auth(vhost_port, domain, Some(&first_cred)).await;
+        assert_eq!(status, 200, "首成员凭据应被整组接受：tag={tag}");
+        tags.push(tag);
+    }
+    assert_eq!(
+        tags.iter().filter(|t| **t == 'A').count(),
+        3,
+        "6 次请求应平均分给后端 A：{tags:?}"
+    );
+    assert_eq!(
+        tags.iter().filter(|t| **t == 'B').count(),
+        3,
+        "6 次请求应平均分给后端 B：{tags:?}"
+    );
+    for pair in tags.windows(2) {
+        assert_ne!(pair[0], pair[1], "连续请求应轮流落到不同后端：{tags:?}");
+    }
+
+    // 第二成员自己的凭据：官方 HTTPGroup 用首成员 RouteConfig 认证整组，401。
+    for _ in 0..3 {
+        let (status, _) = get_with_auth(vhost_port, domain, Some(&second_cred)).await;
+        assert_eq!(
+            status, 401,
+            "HTTP 组按首成员凭据认证，第二成员自己的凭据必须 401"
+        );
+    }
+    // 匿名 / 错误密码：都必须 401，不能因轮询选中另一成员而放行。
+    for _ in 0..3 {
+        let (status, _) = get_with_auth(vhost_port, domain, None).await;
+        assert_eq!(status, 401, "匿名请求必须 401");
+    }
+    for _ in 0..3 {
+        let (status, _) = get_with_auth(vhost_port, domain, Some(&wrong_cred)).await;
+        assert_eq!(status, 401, "错误密码必须 401");
+    }
+}
+
 // ---------------------------------------------------------------------------
 // tcpmux（HTTP CONNECT 复用）
 // ---------------------------------------------------------------------------
