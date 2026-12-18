@@ -255,6 +255,12 @@ pub fn client_config_verifying(
 /// * 只开 `useSystemCa` → 只信任操作系统根证书库；
 /// * 两者都配 → 系统根证书 + 文件里的 CA。
 ///
+/// 与官方 Go 的合并信任池一致：开 `useSystemCa` 时系统根证书装载是
+/// **尽力而为**的 —— 原生根证书库为空或装载报错时只记一条 warning，仍然
+/// 把显式 `trustedCaFile` 里的 CA 合并进来；只有合并后的信任库仍为空才
+/// 失败（此时会保留原生装载的具体错误）。只开 `useSystemCa` 而没有
+/// `trustedCaFile` 时，原生装载失败/为空仍按原样报错。
+///
 /// 这与旧的非官方 `verifyServerCert`（由 [`client_config_verifying`] 处理）
 /// 不同：后者历史实现总是附带 webpki 根。保留两条入口，避免悄悄改变已有
 /// `verifyServerCert` 用户的信任集合，同时让官方配置的语义逐项一致。
@@ -265,14 +271,50 @@ pub fn client_config_verifying_official(
     client_key_file: &str,
     use_system_ca: bool,
 ) -> Result<Arc<rustls::ClientConfig>> {
+    client_config_verifying_official_with_loader(
+        trusted_ca_file,
+        server_name,
+        client_cert_file,
+        client_key_file,
+        use_system_ca,
+        rustls_native_certs::load_native_certs,
+    )
+}
+
+/// [`client_config_verifying_official`] 的可注入实现：`native_loader` 让测试
+/// 能确定性地模拟“系统根证书库为空 / 装载报错”，不必依赖宿主机的证书库。
+fn client_config_verifying_official_with_loader<F>(
+    trusted_ca_file: &str,
+    server_name: &str,
+    client_cert_file: &str,
+    client_key_file: &str,
+    use_system_ca: bool,
+    native_loader: F,
+) -> Result<Arc<rustls::ClientConfig>>
+where
+    F: FnOnce() -> rustls_native_certs::CertificateResult,
+{
     let mut roots = rustls::RootCertStore::empty();
+    let has_trusted_ca_file = !trusted_ca_file.trim().is_empty();
+    let mut native_error = None;
     if use_system_ca {
-        load_native_root_certificates(&mut roots)?;
+        if let Err(e) = load_native_root_certificates(&mut roots, native_loader) {
+            // 原生根证书库失败不是终点：官方 combined pool 还会合并
+            // trustedCaFile。先记下错误，仅当最终信任库为空时才拿它报错。
+            tracing::warn!(
+                error = %format!("{e:#}"),
+                "装载系统根证书失败，将继续尝试显式 trustedCaFile（若已配置）"
+            );
+            native_error = Some(e);
+        }
     }
-    if !trusted_ca_file.trim().is_empty() {
+    if has_trusted_ca_file {
         add_trusted_ca_file(&mut roots, trusted_ca_file)?;
     }
     if roots.is_empty() {
+        if let Some(e) = native_error {
+            return Err(e);
+        }
         bail!(
             "要校验对端证书，但一个可信 CA 都没有（useSystemCa / trustedCaFile 均未提供可用证书）"
         );
@@ -296,10 +338,16 @@ fn add_trusted_ca_file(roots: &mut rustls::RootCertStore, trusted_ca_file: &str)
     Ok(n)
 }
 
-fn load_native_root_certificates(roots: &mut rustls::RootCertStore) -> Result<usize> {
-    let result = rustls_native_certs::load_native_certs();
+fn load_native_root_certificates<F>(
+    roots: &mut rustls::RootCertStore,
+    native_loader: F,
+) -> Result<usize>
+where
+    F: FnOnce() -> rustls_native_certs::CertificateResult,
+{
+    let result = native_loader();
     if !result.errors.is_empty() {
-        tracing::debug!(errors = ?result.errors, "装载系统根证书时有部分错误");
+        tracing::warn!(errors = ?result.errors, "装载系统根证书时有部分错误");
     }
     let (added, ignored) = roots.add_parsable_certificates(result.certs);
     if added == 0 {
@@ -868,6 +916,40 @@ mod tests {
         false
     }
 
+    /// 构造一个假的“原生根证书装载结果”：`certs` 作为系统根，`error` 非空时附带
+    /// 一条原生装载错误，用来确定性地测试空库 / 报错库下的 combined-pool 行为。
+    fn native_result(
+        certs: Vec<CertificateDer<'static>>,
+        error: Option<&str>,
+    ) -> rustls_native_certs::CertificateResult {
+        let mut result = rustls_native_certs::CertificateResult::default();
+        result.certs = certs;
+        if let Some(message) = error {
+            result.errors.push(rustls_native_certs::Error {
+                context: "simulated native root store error",
+                kind: rustls_native_certs::ErrorKind::Io {
+                    inner: std::io::Error::new(std::io::ErrorKind::PermissionDenied, message),
+                    path: std::path::PathBuf::from("<simulated-native-root-store>"),
+                },
+            });
+        }
+        result
+    }
+
+    /// 用给定客户端配置与 server.pem/server-key.pem 在内存里握一次手，返回是否成功。
+    fn official_handshake(
+        client_cfg: Arc<rustls::ClientConfig>,
+        server_cert: &str,
+        server_key: &str,
+    ) -> bool {
+        let server_cfg = server_config_from_pem(server_cert, server_key).unwrap();
+        let mut server = rustls::ServerConnection::new(server_cfg).unwrap();
+        let mut client =
+            rustls::ClientConnection::new(client_cfg, ServerName::try_from("localhost").unwrap())
+                .unwrap();
+        drive_tls_handshake(&mut client, &mut server)
+    }
+
     #[test]
     fn server_config_from_pem_loads_custom_cert() {
         let d = temp_dir("server");
@@ -997,8 +1079,118 @@ mod tests {
     #[test]
     fn official_use_system_ca_loads_nonempty_native_store() {
         let mut roots = rustls::RootCertStore::empty();
-        let loaded = load_native_root_certificates(&mut roots).unwrap();
+        let loaded =
+            load_native_root_certificates(&mut roots, rustls_native_certs::load_native_certs)
+                .unwrap();
         assert!(loaded > 0, "系统根证书库不应为空");
+    }
+
+    /// Round 21 wire-tls：`useSystemCa=true` + 有效 `trustedCaFile`，原生根证书库为空时
+    /// 必须按官方 combined pool 语义继续合并文件 CA，而不是在装载原生根时提前失败。
+    #[test]
+    fn official_use_system_ca_empty_native_store_falls_back_to_trusted_ca_file() {
+        let d = temp_dir("official-systemca-empty");
+        let (sc, sk, _cc, _ck, ca) = write_mtls_pki(&d);
+        let cfg =
+            client_config_verifying_official_with_loader(&ca, "localhost", "", "", true, || {
+                native_result(Vec::new(), None)
+            })
+            .expect("系统根证书库为空时，有效 trustedCaFile 仍必须能构造出校验配置");
+        assert!(
+            official_handshake(cfg, &sc, &sk),
+            "原生根证书库为空时，trustedCaFile 里的 CA 必须仍被信任并完成握手"
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Round 21 wire-tls：原生根证书装载返回错误（如 Windows CurrentUser store
+    /// 拒绝访问）时，只要显式 trustedCaFile 有效，仍需按官方 combined pool 语义成功。
+    #[test]
+    fn official_use_system_ca_erroring_native_store_falls_back_to_trusted_ca_file() {
+        let d = temp_dir("official-systemca-error");
+        let (sc, sk, _cc, _ck, ca) = write_mtls_pki(&d);
+        let cfg =
+            client_config_verifying_official_with_loader(&ca, "localhost", "", "", true, || {
+                native_result(Vec::new(), Some("模拟的原生根证书库拒绝访问"))
+            })
+            .expect("系统根证书装载报错时，有效 trustedCaFile 仍必须能构造出校验配置");
+        assert!(
+            official_handshake(cfg, &sc, &sk),
+            "原生根证书装载报错时，trustedCaFile 里的 CA 必须仍被信任并完成握手"
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// 合并信任池：系统根里的 CA 与 trustedCaFile 里的 CA 必须同时有效，未提供的
+    /// 第三方 CA 仍不能被放行（不能只信任其中一边，也不能把无关 CA 放行）。
+    #[test]
+    fn official_combined_trust_store_accepts_native_and_file_cas() {
+        let native_d = temp_dir("official-combined-native");
+        let file_d = temp_dir("official-combined-file");
+        let untrusted_d = temp_dir("official-combined-untrusted");
+        let (nsc, nsk, _ncc, _nck, nca) = write_mtls_pki(&native_d);
+        let (fsc, fsk, _fcc, _fck, fca) = write_mtls_pki(&file_d);
+        let (usc, usk, _ucc, _uck, _uca) = write_mtls_pki(&untrusted_d);
+        let native_certs = load_pem_cert_chain(&nca).unwrap();
+        let make_cfg = |certs: Vec<CertificateDer<'static>>| {
+            client_config_verifying_official_with_loader(
+                &fca,
+                "localhost",
+                "",
+                "",
+                true,
+                move || native_result(certs, None),
+            )
+            .unwrap()
+        };
+
+        assert!(
+            official_handshake(make_cfg(native_certs.clone()), &nsc, &nsk),
+            "useSystemCa 的系统根 CA 必须仍能通过校验"
+        );
+        assert!(
+            official_handshake(make_cfg(native_certs), &fsc, &fsk),
+            "trustedCaFile 的 CA 必须与系统根合并，二者都应受信任"
+        );
+        assert!(
+            !official_handshake(make_cfg(Vec::new()), &usc, &usk),
+            "既不在系统根也不在 trustedCaFile 的 CA 必须被拒绝"
+        );
+
+        let _ = std::fs::remove_dir_all(&native_d);
+        let _ = std::fs::remove_dir_all(&file_d);
+        let _ = std::fs::remove_dir_all(&untrusted_d);
+    }
+
+    /// 只开 useSystemCa 且没有 trustedCaFile 时，原生装载失败/为空仍必须报错，
+    /// 并保留原生装载的错误细节（不能因为“combined”就静默接受空信任库）。
+    #[test]
+    fn official_use_system_ca_native_failure_without_file_ca_still_fails() {
+        let empty =
+            client_config_verifying_official_with_loader("", "localhost", "", "", true, || {
+                native_result(Vec::new(), None)
+            })
+            .expect_err("空系统根证书库且无 trustedCaFile 时必须失败");
+        let empty_msg = format!("{empty:#}");
+        assert!(
+            empty_msg.contains("装载系统根证书失败"),
+            "空系统根证书库且无 trustedCaFile 时应失败，实际：{empty_msg}"
+        );
+
+        let failed =
+            client_config_verifying_official_with_loader("  ", "localhost", "", "", true, || {
+                native_result(Vec::new(), Some("模拟的原生根证书库拒绝访问"))
+            })
+            .expect_err("原生装载报错且无 trustedCaFile 时必须失败");
+        let failed_msg = format!("{failed:#}");
+        assert!(
+            failed_msg.contains("装载系统根证书失败"),
+            "原生装载报错且无 trustedCaFile 时应失败，实际：{failed_msg}"
+        );
+        assert!(
+            failed_msg.contains("模拟的原生根证书库拒绝访问"),
+            "应保留原生装载的错误细节，实际：{failed_msg}"
+        );
     }
 
     #[test]
