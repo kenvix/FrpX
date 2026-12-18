@@ -1422,6 +1422,7 @@ impl Registry {
     ///
     /// `preferred_port`（自动端口粘性提示）若命中已有同组或当前空闲，优先
     /// 选它；避免历史遗留多个同名组端口时来回跳，也保留重注册的端口粘性。
+    #[allow(clippy::too_many_arguments)]
     pub fn claim_auto_tcp_group_port(
         &self,
         group: &str,

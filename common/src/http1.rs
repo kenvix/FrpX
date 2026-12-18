@@ -1425,7 +1425,7 @@ mod framing_tests {
     #[tokio::test]
     async fn chunk_size_非法首字节立即回_400_无需_crlf_或_eof() {
         // 写端保持打开（不 shutdown），且 chunk-size 后没有 CRLF：只有首字节。
-        for first in [b'{', b';', b'"'] {
+        for first in *b"{\";" {
             let (mut client, mut server) = tokio::io::duplex(4096);
             let mut raw = b"POST /x HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
             raw.push(first);
