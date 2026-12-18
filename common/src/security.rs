@@ -609,7 +609,12 @@ impl AuthProvider {
 
     /// 校验登录凭证。`cred` 就是报文里的 `privilege_key` 原文。
     ///
-    /// 返回身份标识（token 方式为空串，OIDC 方式为 `sub`）。
+    /// 返回身份标识（token 方式为空串，OIDC 方式为验签后的 `sub`，可为空）。
+    ///
+    /// OIDC 的 `sub` 缺失 / `null` 会被归一成空串并**照常返回**（go-oidc
+    /// 语义，client-credentials token 可能没有 `sub`）。调用方不能把这里的
+    /// 空串当成"没做 OIDC 认证"，继而回退到客户端自报的 `Login.user` ——
+    /// 授权身份请用 [`resolve_login_identity`] 统一裁决。
     ///
     /// `run_id` 用于把 OIDC 的 subject **绑定到本次会话**。
     ///
@@ -697,6 +702,10 @@ impl AuthProvider {
     /// `max_clients` 检查 / NLink 帧发送都还可能失败。那些失败路径直接 drop
     /// pending ⇒ 绑定表保持原样（不留下孤儿绑定，也不覆盖同 run_id 上另一个
     /// 在线会话的绑定）。token 模式没有绑定表，返回 `None`。
+    ///
+    /// OIDC 返回的 subject 可能为空（缺失 / `null` 的 `sub` 归一成 `""`）；
+    /// **空串也是已验证 subject**，调用方不得据此回退到客户端自报的
+    /// `Login.user`（授权身份用 [`resolve_login_identity`] 裁决）。
     pub fn verify_login_pending(
         &self,
         cred: &str,
@@ -855,6 +864,43 @@ impl AuthProvider {
                 Ok((Self::Oidc(v), true))
             }
         }
+    }
+}
+
+/// 认证通过后，服务端应当采纳的**授权身份**（也写回 `Login.user`）。
+///
+/// 返回 `(授权身份, Login.user 的最终值)`：前者传给 `authorize`（RBAC
+/// `role_for`），并随 `ServerAccept::Control` 进入 `ClientState.user` ——
+/// 之后的 `allowUsers` 访客校验、`{user}.` 线上命名空间与审计都看它；
+/// 后者就是落进会话的 `Login.user`。
+///
+/// # OIDC：只信验签后的 `sub`，**空 `sub` 就是空身份**
+///
+/// go-oidc 把缺失 / JSON `null` 的 `sub` 解码成字符串零值 `""`（见
+/// `auth::oidc::subject_from_claims`），所以没有 `sub` 的 client-credentials /
+/// M2M token 是合法的、上游也接受。**但 `sub` 缺失不等于"身份由客户端说了算"**：
+/// `Login.user` 是客户端自报的未签名值，任何拿到一个无 `sub` token 的人都能把
+/// 它设成 `alice` / `admin`，从而命中 `[[roles]]` 的 `users` 或 `allowUsers`
+/// 白名单 —— 这是 RBAC 绕过（Round 21 x25/x44）。
+///
+/// 因此 OIDC 下授权身份**永远**是验签后的 `sub`（可以为空）：空 `sub` 只能
+/// 匹配 `users = ["*"]` / `defaultRole`，否则由 `denyUnknown` 裁决；**绝不**
+/// 回退到客户端自报的 `login.user`。`login.user` 也一并覆盖为 `sub`
+/// （空串同样覆盖），否则后续 `allowUsers` 仍在看自报值。
+///
+/// # token：沿用官方语义的 `Login.user`
+///
+/// 共享密钥模式没有可绑定的 subject（`verify_login` 返回空串）；官方 frp 用
+/// `Login.user` 做 `allowUsers`，NFRP 的 token 模式也一直如此。这不是租户
+/// 隔离（README 已说明：持有共享 token 的人本来就能自报任意 `user`）。
+pub fn resolve_login_identity<'a>(
+    method: AuthMethod,
+    verified_subject: &'a str,
+    login_user: &'a str,
+) -> (&'a str, &'a str) {
+    match method {
+        AuthMethod::Oidc => (verified_subject, verified_subject),
+        AuthMethod::Token => (login_user, login_user),
     }
 }
 
@@ -1044,7 +1090,11 @@ impl CompiledAcl {
 pub struct RoleConfig {
     /// 角色名（仅用于日志与面板展示）。
     pub name: String,
-    /// 适用的用户名列表（对应 `Login.user`）。支持 `*` 通配全部。
+    /// 适用的授权身份列表，支持 `*` 通配全部。
+    ///
+    /// 身份由 [`resolve_login_identity`] 决定：token 模式是 `Login.user`；
+    /// OIDC 是验签后的 `sub`（缺失 / `null` 归一成空串）。**OIDC 的空 `sub`
+    /// 不会回退到 `Login.user`**，因此只能命中 `"*"` 或 `defaultRole`。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub users: Vec<String>,
     /// 允许注册的代理类型，如 `["tcp", "http"]`。留空 = 全部允许。
@@ -1838,6 +1888,67 @@ mod tests {
         assert!(rbac.role_for("mallory").is_err());
     }
 
+    /// Round 21 x25/x44：OIDC 空 `sub` 的授权身份是空串。它不能命中任何
+    /// 具名 `users` 条目（否则无 `sub` token 只要把 `Login.user` 写成该名字
+    /// 就能拿到角色）；只能由 `users = ["*"]` 或 `defaultRole` 显式接纳，
+    /// 其余交给 `denyUnknown` 裁决。
+    #[test]
+    fn 空身份不能命中具名角色_只能星号或_default_role() {
+        let named_only = RbacConfig {
+            roles: vec![RoleConfig {
+                name: "admin".into(),
+                users: vec!["admin".into()],
+                ..Default::default()
+            }],
+            deny_unknown: true,
+            ..Default::default()
+        }
+        .compile()
+        .unwrap();
+        assert!(named_only.role_for("admin").is_ok());
+        assert!(
+            named_only.role_for("").is_err(),
+            "空 sub 不能冒用具名管理员角色"
+        );
+
+        // 显式通配 `users = ["*"]` 是管理员"任何已认证身份都放行"的意图。
+        let wildcard = RbacConfig {
+            roles: vec![RoleConfig {
+                name: "anyone".into(),
+                users: vec!["*".into()],
+                ..Default::default()
+            }],
+            deny_unknown: true,
+            ..Default::default()
+        }
+        .compile()
+        .unwrap();
+        assert_eq!(wildcard.role_for("").unwrap().name, "anyone");
+
+        // 显式 defaultRole 也是可接受的兜底（排在 denyUnknown 之前）。
+        let fallback = RbacConfig {
+            roles: vec![
+                RoleConfig {
+                    name: "admin".into(),
+                    users: vec!["admin".into()],
+                    ..Default::default()
+                },
+                RoleConfig {
+                    name: "fallback".into(),
+                    allow_proxy_types: vec!["http".into()],
+                    ..Default::default()
+                },
+            ],
+            default_role: "fallback".into(),
+            deny_unknown: true,
+        }
+        .compile()
+        .unwrap();
+        let r = fallback.role_for("").unwrap();
+        assert_eq!(r.name, "fallback");
+        assert!(!r.allow_manage, "defaultRole 的权限来自角色本身");
+    }
+
     #[test]
     fn default_role_兜底() {
         let rbac = RbacConfig {
@@ -2297,5 +2408,32 @@ value = "https://vault:8200"
         assert!(shown.ends_with('…'));
         assert!(std::str::from_utf8(shown.as_bytes()).is_ok());
         assert!(cjk.starts_with(shown.trim_end_matches('…')));
+    }
+
+    /// Round 21 x25/x44：空 `sub` 的 OIDC token 不能拿客户端自报的
+    /// `Login.user` 当授权身份；`Login.user` 也必须被覆盖成已验证的 `sub`
+    /// （空串同样覆盖），这样后续 `allowUsers` / `{user}.` 命名空间看到的
+    /// 也是已验身份，而不是自报值。
+    #[test]
+    fn oidc_空_sub_不回退到客户端自报_user() {
+        // OIDC + 空 sub：授权身份与 Login.user 都是空。客户端自报的 "admin"
+        // 不能出现在任何一个返回值里。
+        assert_eq!(
+            resolve_login_identity(AuthMethod::Oidc, "", "admin"),
+            ("", ""),
+            "空 sub 的 OIDC 登录只能以空身份授权，Login.user 也必须清空"
+        );
+        // OIDC + 非空 sub：subject 覆盖 login.user（原有行为）。
+        assert_eq!(
+            resolve_login_identity(AuthMethod::Oidc, "alice", "admin"),
+            ("alice", "alice")
+        );
+        // token 模式：官方语义，沿用 Login.user（subject 恒为空）。
+        assert_eq!(
+            resolve_login_identity(AuthMethod::Token, "", "admin"),
+            ("admin", "admin")
+        );
+        // token 模式空 user 仍为空，不能被误当成 OIDC 的空 subject 处理。
+        assert_eq!(resolve_login_identity(AuthMethod::Token, "", ""), ("", ""));
     }
 }

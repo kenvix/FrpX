@@ -1753,20 +1753,29 @@ where
             bail!("认证失败：{e}");
         }
     };
-    if !subject.is_empty() {
+    if auth.method() == crate::security::AuthMethod::Oidc {
+        // 空 `sub`（无 sub 的 client-credentials token）也要留下这条日志：
+        // 它不是"没做 OIDC 认证"，而是"已验证但无租户身份"。
         tracing::debug!(subject = %subject, user = %login.user, "OIDC 登录成功");
     }
 
     // 授权（RBAC / 用户白名单）。必须在这里做 —— 见函数注释：
     // 落到 LoginResp 之后，客户端就会把"被拒"当成"连上又掉线"。
-    // OIDC 的租户身份必须以 token 验签后的 `sub` 为准；login.user 只是客户端
-    // 自报值，不能拿来做 RBAC 或 allowUsers 授权。token 模式才沿用 user。
-    let auth_identity = if subject.is_empty() {
-        login.user.clone()
-    } else {
-        subject.clone()
-    };
-    let role = match authorize(&auth_identity) {
+    //
+    // 授权身份由 `resolve_login_identity` 统一裁决：
+    // * OIDC：只信 token 验签后的 `sub`。`sub` 缺失 / null 会被归一成空串
+    //   （go-oidc 语义，见 `auth::oidc::subject_from_claims`），空串**就是**
+    //   已验证身份，绝不能再回退到客户端自报的 `login.user` —— 否则任何
+    //   无 `sub` 的 M2M token 只要把 `user` 写成 `admin` 就能命中
+    //   `[[roles]]` / `allowUsers`（Round 21 x25/x44：RBAC 绕过）。
+    // * token：沿用官方语义的 `login.user`（共享密钥模式没有 subject）。
+    //
+    // `login.user` 也一并覆盖为授权身份（OIDC 空 `sub` 同样覆盖成空串），
+    // 这样进入 `ClientState.user`、后续 `allowUsers` / `{user}.` 命名空间 /
+    // 审计的都是已验身份，而不是客户端自报值。
+    let (auth_identity, effective_login_user) =
+        crate::security::resolve_login_identity(auth.method(), &subject, &login.user);
+    let role = match authorize(auth_identity) {
         Ok(r) => r,
         Err(e) => {
             // 此刻还没升级加密，LoginResp 明文发（与认证失败路径一致）
@@ -1779,9 +1788,7 @@ where
             bail!("授权失败：{e}");
         }
     };
-    if !subject.is_empty() {
-        login.user = subject.clone();
-    }
+    login.user = effective_login_user.to_string();
 
     // 能力协商：客户端声明了、且服务端也支持，才回显 —— 回显了才算生效。
     let declared = login.nfrp.clone().unwrap_or_default();
