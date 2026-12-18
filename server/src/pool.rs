@@ -63,11 +63,12 @@ use tracing::debug;
 
 /// 暂停会话携带的 `registered_wires` 快照的估算字节预算（每条会话）。
 ///
-/// 快照保存的是上次成功注册的**生效 `NewProxy`**（插件改写后的最终配置），
-/// 单条大小上限约一帧（v2 64 KiB；v1 默认 10 KiB、协商 `udp_large` 后约
-/// 66 KiB）。`max_proxies_per_client = 0`（默认）时代理数没有上限，所以
-/// 暂停窗口内不能无界保留整张表：按 JSON 序列化长度 + 固定开销估算，超过
-/// 预算时**优先保留大的条目**。
+/// 快照保存的是上次成功注册的配置：插件改写后的**生效 `NewProxy`**，以及
+/// 插件改写前的**客户端本地（pre-plugin）`NewProxy`**（仅当两者不同时另存
+/// 一份）。单条大小上限约一帧（v2 64 KiB；v1 默认 10 KiB、协商 `udp_large`
+/// 后约 66 KiB）。`max_proxies_per_client = 0`（默认）时代理数没有上限，
+/// 所以暂停窗口内不能无界保留整张表：按 JSON 序列化长度 + 固定开销估算，
+/// 超过预算时**优先保留大的条目**。
 ///
 /// Round 21：预算只能裁掉**还能走客户端 `previous_proxy` 兜底**的条目。
 /// 近帧上限（v2 约 65 KiB / v1 默认约 10 KiB）的旧配置塞不进
@@ -79,6 +80,12 @@ use tracing::debug;
 /// `previous_proxy` 兜底（恢复前仍会重新过插件 / RBAC），不会误恢复。
 /// 必须保留的条目数不超过在线 `registered_wires` 的条目数（每条在线时本来
 /// 就持有一份 `NewProxy`），暂停窗口只是多留一份，不会凭空放大数量级。
+///
+/// Round 21 后续：客户端回执里的 `previous_proxy` 是**插件改写前**的本地
+/// 配置，而生效 `wire` 可能已被 `NewProxy` HTTP 插件改写（例如把近帧上限
+/// 配置的 `annotations` 清空）。只看生效 wire 会把「客户端回执其实装不下」
+/// 的条目误判为可兜底而裁掉。现在同时看两者：任一装不下就无条件保留，
+/// 预算成本按两者中较大者保守估算。
 ///
 /// 预算只在保存（控制连接暂停）时裁剪；在线会话里的 `registered_wires`
 /// 与改动前一样完整。
@@ -129,8 +136,8 @@ fn registered_wire_fallback_body_limit(wire_version: WireVersion, udp_large: boo
 /// 最佳形态估算：去掉外层与内层 `proxy_name`，其余字段一个不少）。
 ///
 /// 返回 `false` 的条目是「近帧上限」配置：客户端回执放不下它，替换失败时
-/// 只能依赖服务端快照恢复，所以 [`ClientState::save_registered_wires`] 绝不
-/// 会裁掉这类条目。
+/// 只能依赖服务端快照恢复，所以 [`ClientState::save_registered_wire_entries`]
+/// 绝不会裁掉这类条目（生效 wire 与客户端本地 wire 任一装不下都算）。
 fn registered_wire_fits_previous_proxy_fallback(wire: &NewProxy, body_limit: usize) -> bool {
     let mut trimmed = wire.clone();
     // `fit_server_cmd_resp` 在丢掉 previous_proxy 前的最后一步就是删掉
@@ -141,6 +148,79 @@ fn registered_wire_fits_previous_proxy_fallback(wire: &NewProxy, body_limit: usi
         .unwrap_or(usize::MAX / 4)
         .saturating_add(REGISTERED_WIRES_SNAPSHOT_RESPONSE_ENVELOPE)
         <= body_limit
+}
+
+/// 控制循环 / 暂停快照里的一条「上次成功注册的配置」。
+///
+/// 同时记录两份 `NewProxy`：
+/// * `wire`：插件改写后、实际注册成功并占用端口的**生效配置**（回滚 / 续传
+///   恢复用的是这一份）；
+/// * `client_wire`：客户端本地维护的**插件改写前（pre-plugin）配置**。正常
+///   `NewProxy` 是客户端发来的原文；面板新增是下发给客户端的配置加上客户端
+///   级开关。面板替换失败时，客户端只会在 `ServerCmdResp.previous_proxy`
+///   里回报这一份 —— 插件看不到它，也不会把它一起改小。
+///
+/// 两者字段完全相同时只存一份（`client_wire = None`，由
+/// [`Self::client_wire`] 回退到 `wire`），避免无插件会话翻倍占内存。
+/// 快照预算必须分别用两份 wire 判断 `previous_proxy` 能否装下，不能只看
+/// 插件改写后的生效配置。
+#[derive(Debug, Clone)]
+pub struct RegisteredWire {
+    pub(crate) wire: NewProxy,
+    client_wire: Option<Box<NewProxy>>,
+}
+
+impl RegisteredWire {
+    /// 生效配置与客户端本地配置相同（无插件改写，或改写未改变任何字段）。
+    pub fn identical(wire: NewProxy) -> Self {
+        Self {
+            wire,
+            client_wire: None,
+        }
+    }
+
+    /// 记录生效配置及其对应的客户端本地（pre-plugin）配置。
+    ///
+    /// 两者字段一致时不重复存一份；比较用 JSON 值而不是逐字段手写，字段
+    /// 增删时不会漏判。序列化失败（理论上不会发生）按「不同」处理，宁可
+    /// 多存一份也不丢掉 pre-plugin 大小信息。
+    pub fn from_pair(wire: NewProxy, client_wire: NewProxy) -> Self {
+        let same = match (
+            serde_json::to_value(&wire),
+            serde_json::to_value(&client_wire),
+        ) {
+            (Ok(effective), Ok(client)) => effective == client,
+            _ => false,
+        };
+        Self {
+            wire,
+            client_wire: (!same).then(|| Box::new(client_wire)),
+        }
+    }
+
+    /// 客户端本地（pre-plugin）配置；未被插件改写时就是 `wire` 自身。
+    pub fn client_wire(&self) -> &NewProxy {
+        self.client_wire.as_deref().unwrap_or(&self.wire)
+    }
+}
+
+impl From<NewProxy> for RegisteredWire {
+    fn from(wire: NewProxy) -> Self {
+        Self::identical(wire)
+    }
+}
+
+/// 估算一条注册条目的快照字节成本：生效 wire 与客户端本地 wire 取较大者。
+///
+/// 两条相同时只存一份，成本与旧口径一致；插件改写导致两份不同时按较大的
+/// 那份计 —— 客户端本地 wire 仍接近帧上限时，不能因为生效 wire 被插件改小
+/// 就把它当成几乎不占预算的条目。
+fn registered_wire_entry_snapshot_cost(entry: &RegisteredWire) -> usize {
+    let effective = registered_wire_snapshot_cost(&entry.wire);
+    match entry.client_wire.as_deref() {
+        Some(client) => effective.max(registered_wire_snapshot_cost(client)),
+        None => effective,
+    }
 }
 
 /// 一条已握手完成、等待分配代理的工作连接。
@@ -433,7 +513,8 @@ pub struct ClientState {
     /// 名额必须**活着**：代理一注销就 drop，名额才真正回到池子里。
     /// 同理端口也要记着，客户端主动 `CloseProxy` 时才知道该归还哪一个。
     proxies: Mutex<HashMap<String, ProxyEntry>>,
-    /// 暂停时保存的「上次成功注册的线上配置」快照：`wire_name -> 生效 NewProxy`。
+    /// 暂停时保存的「上次成功注册的线上配置」快照：`wire_name -> 生效配置
+    /// + 客户端本地（pre-plugin）配置`（见 [`RegisteredWire`]）。
     ///
     /// 控制循环里的 `registered_wires` 只活一条控制连接；NLink 断线续传复用
     /// 的是同一个 `ClientState`，若快照不跟着会话走，续传后的控制循环只能
@@ -441,13 +522,14 @@ pub struct ClientState {
     /// 省掉 `previous_proxy`，服务端没有旧配置可恢复，替换失败回滚就会把
     /// 续传保住的旧注册 / 端口一起关掉（客户端随后也删掉本地配置）。
     ///
-    /// 生命周期：控制连接暂停时由 [`Self::save_registered_wires`] 写入；续传
-    /// 命中后由新控制循环 [`Self::take_registered_wires`] 取走（取走即清空）；
+    /// 生命周期：控制连接暂停时由 [`Self::save_registered_wire_entries`] 写入；
+    /// 续传命中后由新控制循环 [`Self::take_registered_wire_entries`] 取走
+    /// （取走即清空）；
     /// 暂停会话被回收 / 正常断开走 [`Self::stop`] 时清空。因此它只在
     /// `resume_ttl` 暂停窗口内额外占内存，不会跨会话泄漏。
     ///
     /// 容量：见 [`REGISTERED_WIRES_SNAPSHOT_MAX_BYTES`]。
-    registered_wires_snapshot: Mutex<HashMap<String, NewProxy>>,
+    registered_wires_snapshot: Mutex<HashMap<String, RegisteredWire>>,
     /// 本会话**协商成功**的 NFrp 私有能力（见 [`NfrpCaps`]）。
     ///
     /// 只有这里为真，服务端才可以往这个客户端发管理命令。
@@ -1104,19 +1186,12 @@ impl ClientState {
         v
     }
 
-    /// 保存「上次成功注册的线上配置」快照，供 NLink 续传命中后的新控制循环
-    /// 重新填充 `registered_wires`。
+    /// 保存「上次成功注册的线上配置」快照的兼容入口：调用方只有生效配置，
+    /// 没有单独记录插件改写前的客户端本地配置时使用（两者视为相同）。
     ///
-    /// 控制连接进入暂停（`registry.detach` 之后、`registry.suspend` 之前）
-    /// 时由控制循环调用；传入的必须是**当前有效的** `registered_wires`：
-    /// key 是归一化线上名，value 是插件改写后、实际注册成功的 `NewProxy`。
-    ///
-    /// Round 20 修复：`registered_wires` 原先只活一条控制连接，续传复用同一个
-    /// `ClientState` 后新循环从空表开始。面板替换近帧上限的代理时，客户端为
-    /// 把 `ServerCmdResp` 塞进帧上限会省掉 `previous_proxy`；没有快照就既没有
-    /// 客户端回报、也没有服务端旧配置，替换失败回滚只能关掉续传保住的旧
-    /// 注册 / 端口（客户端随后删掉本地配置）。续传命中后控制循环用
-    /// [`Self::take_registered_wires`] 把它接回 `registered_wires`。
+    /// 生产路径（控制循环）应调用 [`Self::save_registered_wire_entries`]，
+    /// 把生效 wire 与客户端本地（pre-plugin）wire 一起交给预算判断；此入口
+    /// 保留给只关心生效配置的测试与旧调用。
     ///
     /// 超过 [`REGISTERED_WIRES_SNAPSHOT_MAX_BYTES`] 时：
     /// * **回退兜底装不下**的条目（近帧上限，客户端回执的 `previous_proxy`
@@ -1125,8 +1200,39 @@ impl ClientState {
     /// * 其余还能走客户端 `previous_proxy` 兜底的条目按「大的优先」竞争剩余
     ///   预算，被裁掉的条目由客户端兜底（恢复时会重新过插件 / RBAC）。
     pub fn save_registered_wires(&self, wires: HashMap<String, NewProxy>) {
-        let total = wires.values().fold(0usize, |acc, wire| {
-            acc.saturating_add(registered_wire_snapshot_cost(wire))
+        self.save_registered_wire_entries(
+            wires
+                .into_iter()
+                .map(|(name, wire)| (name, RegisteredWire::identical(wire)))
+                .collect(),
+        );
+    }
+
+    /// 保存「上次成功注册的线上配置」快照（连同客户端本地 pre-plugin 配置）。
+    ///
+    /// 控制连接进入暂停（`registry.detach` 之后、`registry.suspend` 之前）
+    /// 时由控制循环调用；传入的必须是**当前有效的** `registered_wires`：
+    /// key 是归一化线上名，value 同时带插件改写后、实际注册成功的生效配置
+    /// 和客户端本地（pre-plugin）配置。
+    ///
+    /// Round 20 修复：`registered_wires` 原先只活一条控制连接，续传复用同一个
+    /// `ClientState` 后新循环从空表开始。面板替换近帧上限的代理时，客户端为
+    /// 把 `ServerCmdResp` 塞进帧上限会省掉 `previous_proxy`；没有快照就既没有
+    /// 客户端回报、也没有服务端旧配置，替换失败回滚只能关掉续传保住的旧
+    /// 注册 / 端口（客户端随后删掉本地配置）。续传命中后控制循环用
+    /// [`Self::take_registered_wire_entries`] 把它接回 `registered_wires`。
+    ///
+    /// 超过 [`REGISTERED_WIRES_SNAPSHOT_MAX_BYTES`] 时：
+    /// * **回退兜底装不下**的条目无条件保留，且其字节计入预算 —— 生效 wire
+    ///   和客户端本地 wire **任一**装不进 `ServerCmdResp.previous_proxy` 都算
+    ///   （回执里是客户端手里的 pre-plugin 旧配置；插件可以缩小生效 wire，
+    ///   却不会同步缩小客户端本地那份）。即使它们合计超预算也不裁，否则失败
+    ///   的替换会把续传保住的旧注册一起关掉；
+    /// * 其余还能走客户端 `previous_proxy` 兜底的条目按「大的优先」竞争剩余
+    ///   预算，被裁掉的条目由客户端兜底（恢复时会重新过插件 / RBAC）。
+    pub fn save_registered_wire_entries(&self, wires: HashMap<String, RegisteredWire>) {
+        let total = wires.values().fold(0usize, |acc, entry| {
+            acc.saturating_add(registered_wire_entry_snapshot_cost(entry))
         });
         let stored = if total <= REGISTERED_WIRES_SNAPSHOT_MAX_BYTES {
             wires
@@ -1135,26 +1241,29 @@ impl ClientState {
                 registered_wire_fallback_body_limit(self.wire_version, self.caps.udp_large);
             let mut kept = HashMap::new();
             let mut used = 0usize;
-            let mut fallbackable: Vec<(String, NewProxy, usize)> = Vec::new();
-            for (name, wire) in wires {
-                let cost = registered_wire_snapshot_cost(&wire);
-                if registered_wire_fits_previous_proxy_fallback(&wire, body_limit) {
-                    fallbackable.push((name, wire, cost));
+            let mut fallbackable: Vec<(String, RegisteredWire, usize)> = Vec::new();
+            for (name, entry) in wires {
+                let cost = registered_wire_entry_snapshot_cost(&entry);
+                if registered_wire_fits_previous_proxy_fallback(&entry.wire, body_limit)
+                    && registered_wire_fits_previous_proxy_fallback(entry.client_wire(), body_limit)
+                {
+                    fallbackable.push((name, entry, cost));
                 } else {
-                    // 客户端 previous_proxy 装不下：丢了快照就再也无法恢复
-                    // 失败的替换，必须保留（即使合计已超过预算）。
+                    // 生效 wire 或客户端本地 pre-plugin wire 有一份装不进
+                    // `previous_proxy`：丢了快照就再也无法恢复失败的替换，
+                    // 必须保留（即使合计已超过预算）。
                     used = used.saturating_add(cost);
-                    kept.insert(name, wire);
+                    kept.insert(name, entry);
                 }
             }
             // 剩余预算里大的优先：越接近帧上限越可能装不下 previous_proxy
             // （已因兜底装不下而保留的除外）。同样大小按名字排序只是让结果
             // 确定、便于测试。
             fallbackable.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
-            for (name, wire, cost) in fallbackable {
+            for (name, entry, cost) in fallbackable {
                 if used.saturating_add(cost) <= REGISTERED_WIRES_SNAPSHOT_MAX_BYTES {
                     used += cost;
-                    kept.insert(name, wire);
+                    kept.insert(name, entry);
                 }
             }
             kept
@@ -1165,15 +1274,28 @@ impl ClientState {
             .unwrap_or_else(|e| e.into_inner()) = stored;
     }
 
-    /// 取走暂停时保存的 `registered_wires` 快照（取走即清空）。
+    /// 取走暂停时保存的 `registered_wires` 快照（取走即清空），只返回生效配置。
     ///
-    /// 续传命中后、控制循环初始化 `registered_wires` 时调用一次：新循环据此
-    /// 把「面板替换失败可回滚到服务端旧配置」的能力原样接上。全新登录的
-    /// `ClientState` 没有快照，返回空表。
+    /// 续传命中后、控制循环初始化 `registered_wires` 时调用
+    /// [`Self::take_registered_wire_entries`] 才能保留客户端本地（pre-plugin）
+    /// 配置供下一次预算判断；此兼容入口留给只检查生效配置的测试。
+    pub fn take_registered_wires(&self) -> HashMap<String, NewProxy> {
+        self.take_registered_wire_entries()
+            .into_iter()
+            .map(|(name, entry)| (name, entry.wire))
+            .collect()
+    }
+
+    /// 取走暂停时保存的 `registered_wires` 快照（取走即清空），连同每条
+    /// 客户端本地（pre-plugin）配置，供续传后的新控制循环原样接回。
+    ///
+    /// 新循环据此把「面板替换失败可回滚到服务端旧配置」的能力原样接上，
+    /// 且下一次暂停保存时仍能按 pre-plugin wire 判断回退兜底是否装得下。
+    /// 全新登录的 `ClientState` 没有快照，返回空表。
     ///
     /// 只取一次是有意的：快照只服务于暂停 / 续传这个接缝；在线期间以控制
     /// 循环自己的 `registered_wires` 为准，下一次暂停会重新保存。
-    pub fn take_registered_wires(&self) -> HashMap<String, NewProxy> {
+    pub fn take_registered_wire_entries(&self) -> HashMap<String, RegisteredWire> {
         std::mem::take(
             &mut *self
                 .registered_wires_snapshot
@@ -2738,5 +2860,126 @@ mod tests {
         assert!(c.has_registered_wire("alice.near-23"));
         let restored = c.take_registered_wires();
         assert_eq!(restored.len(), 24);
+    }
+
+    /// Round 21 v12 follow-up：快照预算必须按**客户端本地（pre-plugin）**wire
+    /// 判断 `previous_proxy` 回退兜底能否装下，不能只看插件改写后的生效 wire。
+    ///
+    /// 复现：16 条近帧上限代理已占满 1 MiB 预算；第 17 条的客户端本地配置同样
+    /// 近帧上限，但 `NewProxy` HTTP 插件把它改小成几十字节。旧实现只按生效
+    /// wire 分类，把第 17 条当成「还能走 previous_proxy 兜底」而裁掉；客户端
+    /// 回执里的 `previous_proxy` 仍是那份 65.5 KB 本地旧配置、装不进帧上限，
+    /// 于是失败替换后旧注册 / 端口被关掉。修复后必须保留。
+    #[test]
+    fn round21_snapshot_budget_classifies_client_pre_plugin_wire() {
+        let v2_limit = nfrp_common::frp::wire::MAX_FRAME_PAYLOAD - 2;
+        let c = snapshot_budget_client_v2("r21-wire-budget-preplugin");
+        let mut wires = HashMap::new();
+        for i in 0..16 {
+            let name = format!("alice.near-{i:02}");
+            wires.insert(
+                name.clone(),
+                RegisteredWire::identical(snapshot_wire(&name, 65_300)),
+            );
+        }
+        let shrunk_name = "alice.shrunk";
+        let client_wire = snapshot_wire(shrunk_name, 65_300);
+        let mut effective = client_wire.clone();
+        effective.annotations.clear();
+        let entry = RegisteredWire::from_pair(effective.clone(), client_wire.clone());
+        // 前提：只看生效 wire 会误判为可兜底；客户端本地 wire 其实装不下。
+        assert!(
+            registered_wire_fits_previous_proxy_fallback(&effective, v2_limit),
+            "前提：改小后的生效 wire 必须仍能放进 previous_proxy 回执"
+        );
+        assert!(
+            !registered_wire_fits_previous_proxy_fallback(&client_wire, v2_limit),
+            "前提：客户端本地 pre-plugin wire 必须装不进 previous_proxy 回执"
+        );
+        assert_eq!(entry.client_wire().annotations, client_wire.annotations);
+        assert_eq!(
+            registered_wire_entry_snapshot_cost(&entry),
+            registered_wire_snapshot_cost(&client_wire),
+            "快照成本必须按 pre-plugin 本地 wire 保守估算，而不是被改小后的生效 wire"
+        );
+        wires.insert(shrunk_name.to_string(), entry);
+        let total: usize = wires
+            .values()
+            .map(registered_wire_entry_snapshot_cost)
+            .sum();
+        assert!(
+            total > REGISTERED_WIRES_SNAPSHOT_MAX_BYTES,
+            "16 条近帧上限 + 1 条 shrunk 合计 {total} B 必须超过 1 MiB 预算"
+        );
+        // 旧口径（只按生效 wire 分类、并按生效 wire 计成本）：16 条近帧上限
+        // 已占满预算，shrunk 的生效 wire 只有几十字节且被当成可兜底，
+        // `used + cost > 1 MiB` ⇒ 旧实现会把它裁掉（复现 verify 的探针输出）。
+        let old_style_used: usize = wires
+            .values()
+            .filter(|entry| entry.wire.proxy_name != shrunk_name)
+            .map(|entry| registered_wire_snapshot_cost(&entry.wire))
+            .sum();
+        assert!(old_style_used > REGISTERED_WIRES_SNAPSHOT_MAX_BYTES);
+        assert!(
+            old_style_used.saturating_add(registered_wire_snapshot_cost(&effective))
+                > REGISTERED_WIRES_SNAPSHOT_MAX_BYTES,
+            "旧口径下 shrunk 被当成可兜底条目，超预算时会被裁掉"
+        );
+        c.save_registered_wire_entries(wires);
+        assert_eq!(
+            c.saved_registered_wire_count(),
+            17,
+            "插件缩小生效 wire 不能把近帧上限的旧配置裁掉"
+        );
+        assert!(
+            c.has_registered_wire(shrunk_name),
+            "alice.shrunk 的客户端 previous_proxy 装不下，快照必须保留"
+        );
+
+        // 续传取出后再保存一次（下一次暂停）仍须保住 pre-plugin 信息，不能
+        // 退化成只看生效 wire：否则第二轮预算裁剪仍会把它裁掉。
+        let restored = c.take_registered_wire_entries();
+        assert_eq!(restored.len(), 17);
+        assert_eq!(
+            restored[shrunk_name].client_wire().annotations,
+            client_wire.annotations
+        );
+        assert!(restored[shrunk_name].wire.annotations.is_empty());
+        c.save_registered_wire_entries(restored);
+        assert!(
+            c.has_registered_wire(shrunk_name),
+            "续传后再保存仍必须按 pre-plugin wire 保住 alice.shrunk"
+        );
+        assert_eq!(c.saved_registered_wire_count(), 17);
+
+        // 对照：客户端本地配置也小（改小前后都装得下 previous_proxy）时仍
+        // 可以被裁 —— 预算只无条件保留「任一 wire 都装不下」的条目。
+        let contrast = snapshot_budget_client_v2("r21-wire-budget-preplugin-contrast");
+        let mut contrast_wires = HashMap::new();
+        for i in 0..16 {
+            let name = format!("alice.near-{i:02}");
+            contrast_wires.insert(
+                name.clone(),
+                RegisteredWire::identical(snapshot_wire(&name, 65_300)),
+            );
+        }
+        let small_name = "alice.small-shrunk";
+        let small_client = snapshot_wire(small_name, 512);
+        let mut small_effective = small_client.clone();
+        small_effective.annotations.clear();
+        contrast_wires.insert(
+            small_name.to_string(),
+            RegisteredWire::from_pair(small_effective, small_client),
+        );
+        contrast.save_registered_wire_entries(contrast_wires);
+        assert_eq!(
+            contrast.saved_registered_wire_count(),
+            16,
+            "客户端本地 wire 能兜底的小条目可以在超预算时被裁掉"
+        );
+        assert!(
+            !contrast.has_registered_wire(small_name),
+            "改小前后都装得下 previous_proxy 的条目不应占用必须保留的额度"
+        );
     }
 }

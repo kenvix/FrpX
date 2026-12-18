@@ -31,7 +31,7 @@ use nfrp_common::{
 use tracing::{debug, info, warn};
 
 use crate::{
-    pool::{ClientState, CtrlCmd},
+    pool::{ClientState, CtrlCmd, RegisteredWire},
     registry::{ClientGuard, Registry},
 };
 
@@ -747,7 +747,8 @@ pub(super) async fn handle_control(
     // 却在替换之后才到的旧 `NewProxy`。
     let mut admin_grants: std::collections::HashMap<String, AdminGrant> =
         std::collections::HashMap::new();
-    // 最近一次成功注册的线上配置（`wire_name -> NewProxy`）。
+    // 最近一次成功注册的线上配置（`wire_name -> RegisteredWire`）：生效配置 +
+    // 客户端本地（pre-plugin）配置。
     //
     // 面板替换失败时，注册表已经把旧监听器拆掉了；靠它才能把旧配置原样
     // 重新注册回来（客户端 `ServerCmdResp.previous_proxy` 也会带一份，二者
@@ -757,8 +758,12 @@ pub(super) async fn handle_control(
     // `ClientState`；这里取回它，否则续传后的新循环从空表开始，近帧上限的
     // 旧配置一旦在回执里被裁掉 `previous_proxy`，失败的替换会把续传保住的
     // 旧注册直接关掉。全新登录的 `ClientState` 没有快照，取回空表。
-    let mut registered_wires: std::collections::HashMap<String, NewProxy> =
-        client.take_registered_wires();
+    //
+    // 每条同时记下插件改写前的客户端本地配置：面板替换失败时客户端只在
+    // `previous_proxy` 里回报这一份，快照预算要按它（而不只是插件改写后的
+    // 生效 wire）判断回退兜底是否装得下（Round 21 v12 follow-up）。
+    let mut registered_wires: std::collections::HashMap<String, RegisteredWire> =
+        client.take_registered_wire_entries();
     // 本次控制连接里面板 `add_proxy` 的单调序号（跨名字共用，单调整体递增），
     // 用于给每次尝试打代次、避免旧尝试的失败回滚误伤更新的成功新增。
     let mut next_admin_epoch: u64 = 0;
@@ -892,6 +897,10 @@ pub(super) async fn handle_control(
                         m.proxy_name = util::canonical_wire_name(&client.user, &m.proxy_name);
                         let wire_name = m.proxy_name.clone();
                         let sig = proxy_signature(&m);
+                        // 插件改写前的客户端本地配置：注册成功后与生效 wire 一起
+                        // 记入 `registered_wires`，供快照预算判断客户端
+                        // `previous_proxy` 兜底是否装得下。
+                        let client_wire = m.clone();
                         prune_admin_grants(&mut admin_grants, Instant::now());
                         // 面板刚成功替换过这条代理：若在它之后才到一个**配置
                         // 不同**的 `NewProxy`，那就是替换前遗留的旧请求（客户端
@@ -942,7 +951,10 @@ pub(super) async fn handle_control(
                                 // 只记录真正注册成功的配置（插件可能改写过字段，
                                 // 以 handle_new_proxy 返回的最终版本为准）。
                                 registered_wires
-                                    .insert(registered.proxy_name.clone(), registered);
+                                    .insert(
+                                        registered.proxy_name.clone(),
+                                        RegisteredWire::from_pair(registered, client_wire),
+                                    );
                             }
                             Ok(None) => {
                                 // 失败 / 被拒可能已经把同名旧注册摘掉了；被拒但旧
@@ -1099,6 +1111,11 @@ pub(super) async fn handle_control(
                                     wire.use_encryption |= effective_enc;
                                     wire.use_compression |= effective_comp;
                                     let wire_name = wire.proxy_name.clone();
+                                    // 下发给客户端的本地配置 + 客户端回报的级开关，
+                                    // 就是客户端本地（pre-plugin）wire；成功注册后与
+                                    // 插件改写后的生效 wire 一起留存，供快照预算判断
+                                    // 客户端 `previous_proxy` 兜底是否装得下。
+                                    let client_wire_for_new = wire.clone();
                                     if admin_grant_is_newer(&admin_grants, &wire_name, epoch) {
                                         // 这是更旧的一次新增回执（例如并发时它的回执
                                         // 晚于后面的成功新增）：不要再覆盖新配置。
@@ -1118,14 +1135,27 @@ pub(super) async fn handle_control(
                                     // `authorize_restored_wire`）。
                                     let snapshot = registered_wires.get(&wire_name).cloned();
                                     let previous_from_snapshot = snapshot.is_some();
-                                    let old_wire = snapshot.or_else(|| {
-                                        parse_previous_proxy(
+                                    // 客户端本地（pre-plugin）旧配置：快照条目直接带；
+                                    // 快照缺失时客户端回报的 `previous_proxy` 本身就是
+                                    // 客户端本地的 pre-plugin 配置。
+                                    let (old_wire, old_client_wire) = match snapshot {
+                                        Some(entry) => {
+                                            let client_wire = entry.client_wire().clone();
+                                            (Some(entry.wire), Some(client_wire))
+                                        }
+                                        None => match parse_previous_proxy(
                                             previous_raw.as_ref(),
                                             &wire_name,
                                             &client.user,
                                             &add_id,
-                                        )
-                                    });
+                                        ) {
+                                            Some(wire) => {
+                                                let client_wire = wire.clone();
+                                                (Some(wire), Some(client_wire))
+                                            }
+                                            None => (None, None),
+                                        },
+                                    };
                                     admin_grants.remove(&wire_name);
                                     registered_wires.remove(&wire_name);
                                     // 客户端已认下新配置，现在由控制循环自己注册：
@@ -1176,9 +1206,24 @@ pub(super) async fn handle_control(
                                                     {
                                                         Ok(restored_wire) => {
                                                             restored = true;
+                                                            let name =
+                                                                restored_wire.proxy_name.clone();
+                                                            let entry = match old_client_wire.clone()
+                                                            {
+                                                                Some(client_wire) => {
+                                                                    RegisteredWire::from_pair(
+                                                                        restored_wire,
+                                                                        client_wire,
+                                                                    )
+                                                                }
+                                                                None => {
+                                                                    RegisteredWire::identical(
+                                                                        restored_wire,
+                                                                    )
+                                                                }
+                                                            };
                                                             registered_wires.insert(
-                                                                restored_wire.proxy_name.clone(),
-                                                                restored_wire,
+                                                                name, entry,
                                                             );
                                                         }
                                                         Err(e) => warn!(
@@ -1238,7 +1283,10 @@ pub(super) async fn handle_control(
                                                 );
                                                 registered_wires.insert(
                                                     effective_wire.proxy_name.clone(),
-                                                    effective_wire,
+                                                    RegisteredWire::from_pair(
+                                                        effective_wire,
+                                                        client_wire_for_new,
+                                                    ),
                                                 );
                                                 let _ = ack.send(Ok(Some(remote)));
                                             }
@@ -1247,10 +1295,14 @@ pub(super) async fn handle_control(
                                             let error = failure.error;
                                             let restored = failure.restored_old;
                                             if let Some(old) = failure.restored_wire {
-                                                registered_wires.insert(
-                                                    old.proxy_name.clone(),
-                                                    old,
-                                                );
+                                                let name = old.proxy_name.clone();
+                                                let entry = match old_client_wire.clone() {
+                                                    Some(client_wire) => {
+                                                        RegisteredWire::from_pair(old, client_wire)
+                                                    }
+                                                    None => RegisteredWire::identical(old),
+                                                };
+                                                registered_wires.insert(name, entry);
                                             }
                                             // 失败回滚：先让客户端把刚认下的配置
                                             // 摘掉（或让客户端恢复旧配置）；等它
@@ -1540,7 +1592,7 @@ pub(super) async fn handle_control(
                 // `ClientState`，续传命中后由新控制循环 `take_registered_wires`
                 // 接回。必须早于 `SuspendedSession` 构造：续传可能在任何 await
                 // 之后立刻命中，晚写会让新循环读到空快照。
-                c.save_registered_wires(std::mem::take(&mut registered_wires));
+                c.save_registered_wire_entries(std::mem::take(&mut registered_wires));
                 let entry = crate::registry::SuspendedSession {
                     client: c,
                     slot: client.take_limit_guard(),
@@ -2148,7 +2200,7 @@ async fn sweep_abandoned_pending_cmds(
     conn: &mut FrpConn,
     pending_cmds: &mut std::collections::HashMap<String, PendingServerCmd>,
     admin_grants: &mut std::collections::HashMap<String, AdminGrant>,
-    registered_wires: &mut std::collections::HashMap<String, NewProxy>,
+    registered_wires: &mut std::collections::HashMap<String, RegisteredWire>,
     registry: &Arc<Registry>,
     client: &Arc<ClientState>,
 ) -> Result<()> {
@@ -8568,6 +8620,268 @@ mod tests {
             registry.reserved_ports().contains(&survivor_port),
             "失败替换后旧端口 {survivor_port} 必须仍被占用：{:?}",
             registry.reserved_ports()
+        );
+        resumed.close().await;
+    }
+
+    /// 一个把 `annotations` 整段删掉的 `NewProxy` 改写插件；返回 `(addr, 调用次数)`。
+    ///
+    /// 用于复现「客户端本地近帧上限、插件把生效 wire 改小」：清空大
+    /// annotations 后生效 wire 只剩几十字节，但客户端手里的旧配置仍是 65.5 KB。
+    async fn spawn_new_proxy_strip_annotations_plugin(
+    ) -> (std::net::SocketAddr, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let calls = Arc::new(AtomicUsize::new(0));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind strip-annotations plugin");
+        let addr = listener
+            .local_addr()
+            .expect("strip-annotations plugin local_addr");
+        let calls_ref = calls.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let calls = calls_ref.clone();
+                tokio::spawn(async move {
+                    let mut all = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    let body_at;
+                    loop {
+                        let n = stream.read(&mut buf).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        all.extend_from_slice(&buf[..n]);
+                        let Some(head_end) = all.windows(4).position(|w| w == b"\r\n\r\n") else {
+                            continue;
+                        };
+                        let head = String::from_utf8_lossy(&all[..head_end]).to_ascii_lowercase();
+                        let want = head
+                            .lines()
+                            .find_map(|l| {
+                                l.strip_prefix("content-length:")
+                                    .and_then(|v| v.trim().parse::<usize>().ok())
+                            })
+                            .unwrap_or(0);
+                        if all.len() >= head_end + 4 + want {
+                            body_at = head_end + 4;
+                            break;
+                        }
+                    }
+                    let mut req: serde_json::Value =
+                        serde_json::from_slice(&all[body_at..]).expect("plugin request json");
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    let mut content = req
+                        .get_mut("content")
+                        .cloned()
+                        .expect("plugin request 应有 content");
+                    if let Some(obj) = content.as_object_mut() {
+                        obj.remove("annotations");
+                    }
+                    let body = serde_json::json!({
+                        "unchange": false,
+                        "content": content,
+                    })
+                    .to_string();
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(head.as_bytes()).await;
+                    let _ = stream.write_all(body.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+        (addr, calls)
+    }
+
+    /// Round 21 v12 follow-up（snapshot budget pre-plugin）：16 条近帧上限代理
+    /// 占满 1 MiB 快照预算后，第 17 条客户端本地配置同样近帧上限，但
+    /// `NewProxy` 插件把生效 wire 的 annotations 清空。旧实现按缩小后的生效
+    /// wire 判断它能走 previous_proxy 兜底，于是超预算时把它裁掉；客户端
+    /// 回执里的 previous_proxy 其实是 65.5 KB 的本地旧配置、装不进 v2 帧，
+    /// 失败替换后旧注册 / 端口被关掉。修复后快照必须保留并恢复旧端口。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn round21_shrinking_plugin_near_limit_snapshot_survives_failed_replace() {
+        let mut ports = std::collections::HashSet::new();
+        while ports.len() < 17 {
+            ports.insert(free_tcp_port());
+        }
+        let mut old_ports: Vec<u16> = ports.into_iter().collect();
+        old_ports.sort_unstable();
+        let p_forbidden = loop {
+            let p = free_tcp_port();
+            if !old_ports.contains(&p) {
+                break p;
+            }
+        };
+        let mut raw = (*test_cfg(None)).clone();
+        raw.allow_ports = nfrp_common::config::parse_port_ranges(
+            &old_ports
+                .iter()
+                .map(u16::to_string)
+                .collect::<Vec<_>>()
+                .join(","),
+        )
+        .expect("构造 allowPorts");
+        let cfg = Arc::new(raw);
+        let registry = test_registry(&cfg);
+        let session_id = ConnectionId::random();
+        let client_id = "cid-r21-resume-preplugin-shrink";
+        let old_run = "run-r21-resume-preplugin-shrink-old";
+        let mut old =
+            spawn_resume_admin_session_v2(&cfg, &registry, old_run, client_id, session_id).await;
+        let old_client = wait_registered(&registry, old_run).await;
+        let shrunk = "alice.shrunk";
+        let shrunk_port = old_ports[16];
+
+        // 16 条近帧上限代理先用普通 NewProxy 注册（客户端本地 = 生效，都装不进
+        // previous_proxy）；之后才装「删 annotations」插件，让第 17 条的生效
+        // wire 被改小，而客户端手里的本地配置仍是近帧上限。
+        for (i, port) in old_ports[..16].iter().enumerate() {
+            let name = format!("alice.near-{i:02}");
+            let wire = padded_new_proxy(&name, *port, nfrp_common::frp::wire::MAX_FRAME_PAYLOAD);
+            let resp = old.proxy(wire).await;
+            assert!(
+                resp.error.is_empty(),
+                "前置：近帧上限代理 {name} 应注册成功：{resp:?}"
+            );
+        }
+        let (plugin_addr, plugin_calls) = spawn_new_proxy_strip_annotations_plugin().await;
+        registry.set_plugins(Arc::new(
+            nfrp_common::plugin::PluginManager::from_config(&[
+                nfrp_common::config::HttpPluginConfig {
+                    name: "strip-annotations".into(),
+                    addr: plugin_addr.to_string(),
+                    path: "/handler".into(),
+                    ops: vec![nfrp_common::plugin::OP_NEW_PROXY.into()],
+                    tls_verify: false,
+                },
+            ])
+            .expect("构造插件管理器"),
+        ));
+        let client_wire = padded_new_proxy(
+            shrunk,
+            shrunk_port,
+            nfrp_common::frp::wire::MAX_FRAME_PAYLOAD,
+        );
+        let resp = old.proxy(client_wire.clone()).await;
+        assert!(
+            resp.error.is_empty(),
+            "前置：插件改小的近帧上限代理应注册成功：{resp:?}"
+        );
+        let effective_wire = tcp_proxy(shrunk, shrunk_port);
+        assert!(
+            client_wire.annotations.contains_key("pad"),
+            "客户端本地 pre-plugin wire 应是近帧上限的大 annotations 配置"
+        );
+        assert!(
+            effective_wire.annotations.is_empty(),
+            "插件改写后的生效 wire 应不再带 annotations"
+        );
+        assert!(
+            old_client
+                .reusable_proxy(shrunk, &proxy_signature(&effective_wire))
+                .is_some(),
+            "生效注册应是插件删掉 annotations 后的配置"
+        );
+        assert_eq!(plugin_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        old.close().await;
+        assert_eq!(registry.suspended_count(), 1);
+        assert_eq!(
+            old_client.saved_registered_wire_count(),
+            17,
+            "16 条近帧上限 + 1 条被插件改小的近帧上限本地配置都必须进快照"
+        );
+        assert!(
+            old_client.has_registered_wire(shrunk),
+            "插件缩小生效 wire 不能把客户端 previous_proxy 装不下的 alice.shrunk 裁掉"
+        );
+
+        let new_run = "run-r21-resume-preplugin-shrink-new";
+        let mut resumed =
+            spawn_resume_admin_session_v2(&cfg, &registry, new_run, client_id, session_id).await;
+        let c = wait_registered(&registry, new_run).await;
+        assert!(Arc::ptr_eq(&c, &old_client), "续传应复用同一个 ClientState");
+        assert!(c.has_proxy(shrunk), "前提：被插件改小的旧注册仍随续传保留");
+        assert!(
+            !c.has_registered_wire(shrunk),
+            "快照已被新控制循环取走（take 即清空）"
+        );
+
+        let replacement = nfrp_common::config::ProxyConfig {
+            name: "shrunk".into(),
+            proxy_type: "tcp".into(),
+            local_addr: "127.0.0.1:1".into(),
+            remote_port: p_forbidden,
+            ..Default::default()
+        };
+        let add = tokio::spawn({
+            let cfg = cfg.clone();
+            let registry = registry.clone();
+            let run_id = new_run.to_string();
+            async move { crate::admin::add_proxy(&cfg, &registry, &run_id, replacement).await }
+        });
+        let cmd = match recv_control_msg(&mut resumed.conn).await {
+            FrpMessage::ServerCmd(cmd) => cmd,
+            other => panic!("期望 ServerCmd，实际 {}", other.name()),
+        };
+        assert_eq!(cmd.op, msg::CMD_ADD_PROXY);
+        // 客户端本地旧配置是 65.5 KB 的 pre-plugin wire：模拟 fit_server_cmd_resp
+        // 整条丢掉 previous_proxy 并省掉外层 proxy_name。
+        let mut resp = server_cmd_resp_with_previous(&cmd, None, false, false);
+        resp.proxy_name.clear();
+        resumed
+            .conn
+            .send_msg(&FrpMessage::ServerCmdResp(resp))
+            .await
+            .expect("回裁剪后的 ServerCmdResp");
+        let rollback = expect_rollback(&mut resumed, &cmd.id).await;
+        assert!(
+            rollback.rollback_restore,
+            "快照命中：插件缩小过生效 wire 的近帧上限旧配置也必须恢复，rollback_restore=true"
+        );
+        assert!(c.has_proxy(shrunk), "回滚命令发出时旧注册应仍在 / 已恢复");
+        assert!(
+            registry.reserved_ports().contains(&shrunk_port),
+            "旧端口 {shrunk_port} 应仍被占用：{:?}",
+            registry.reserved_ports()
+        );
+        resumed
+            .conn
+            .send_msg(&FrpMessage::ServerCmdResp(ok_server_cmd_resp(&rollback)))
+            .await
+            .expect("回滚回执");
+        let res = timeout(Duration::from_secs(5), add)
+            .await
+            .expect("add_proxy 不能等回执超时")
+            .expect("add 任务 panic");
+        let e = res.expect_err("p_forbidden 不在 allowPorts，替换应失败");
+        assert!(
+            e.contains("已回滚并恢复旧配置"),
+            "失败应报告已回滚并恢复旧配置：{e}"
+        );
+        assert!(c.has_proxy(shrunk), "失败替换后旧代理必须仍然存在");
+        assert!(
+            registry.reserved_ports().contains(&shrunk_port),
+            "失败替换后旧端口 {shrunk_port} 必须仍被占用：{:?}",
+            registry.reserved_ports()
+        );
+        assert!(
+            c.reusable_proxy(shrunk, &proxy_signature(&effective_wire))
+                .is_some(),
+            "恢复出的旧配置必须仍是插件改写后的生效 wire（不重跑插件、不恢复大 annotations）"
+        );
+        assert_eq!(
+            plugin_calls.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "只有注册 + 失败新增各调用一次插件；从快照恢复不应再跑插件"
         );
         resumed.close().await;
     }
