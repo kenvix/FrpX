@@ -1669,6 +1669,12 @@ where
     // 请求体可能还没转发完：之后每次读下一份响应头都要继续与 `req_body`
     // 并发推进（`req_body` 是 pinned future，不 poll 不会前进），否则「先回
     // 103、读完请求体才回最终响应」的后端会和我们互相等待。
+    //
+    // Round 25：只靠下面 biased select 的 `req_body` 分支还不够 —— 后端持续
+    // 让 `read_head` 可读时 `read_head` 每次都先赢，`req_body` 会一直得不到
+    // poll：请求体不转发、`req_body_done` 永远为 false，按 `http_timeout`
+    // 启动的超时分支也就永远到不了（无限 103 能永久占住访客与 ConnSlot）。
+    // 因此每次读下一份响应头之前先主动 poll 一次 pinned `req_body`。
     loop {
         let code: u32 = resp
             .start_token(1)
@@ -1706,6 +1712,41 @@ where
         // 在等请求体，不算超时）。
         let next_lines: Option<Vec<String>> = loop {
             if req_has_body && !req_body_done {
+                // Round 25：先无阻塞地推进一次请求体，再考虑读下一份 1xx。
+                // 这样即使上游一直有 1xx（`read_head` 永远 ready），请求体也会
+                // 持续前进并在完成后进入下面的超时计时；旧的 biased select
+                // 把 `read_head` 排在第一，洪泛时会饿死 `req_body`。
+                if let Poll::Ready(r) = poll_once(&mut req_body).await {
+                    req_body_done = true;
+                    if let Err(e) = r {
+                        debug!(%peer, "转发 1xx 后请求体转发中断：{e:#}");
+                        // 与首份响应头的请求体出错分支一致：最终响应可能已经
+                        // 可读（后端提前回 413/401 后 close），先非阻塞地收一次。
+                        match poll_once(up.read_head()).await {
+                            Poll::Ready(Ok(Some(lines))) => {
+                                req_body_failed = true;
+                                break Some(lines);
+                            }
+                            _ => {
+                                visitor_out
+                                    .write_all(&simple_response(
+                                        "502 Bad Gateway",
+                                        "转发请求体失败\n",
+                                    ))
+                                    .await?;
+                                return Ok(ForwardAttempt::Done {
+                                    keep_alive: false,
+                                    reusable: false,
+                                });
+                            }
+                        }
+                    }
+                    // 请求体已完整发完：回到内层循环顶部，下一轮用
+                    // `resp_head_deadline` 的总预算等最终响应头（该预算可能
+                    // 直到这里才首次建立）。
+                    continue;
+                }
+
                 let (head, body_err) = tokio::select! {
                     biased;
                     h = up.read_head() => (Some(h), None),
@@ -1757,6 +1798,20 @@ where
                     // 达），则从现在开始计。
                     let deadline =
                         *resp_head_deadline.get_or_insert_with(|| tokio::time::Instant::now() + t);
+                    // `timeout_at` 会先 poll 内部 future：`read_head` 若一直
+                    // ready（103 洪泛已预填/持续写入），它每次都直接返回 `Ok`，
+                    // 不会去 poll 定时器，deadline 到了也仍旧无限转发 1xx。
+                    // 因此每次读之前显式检查总预算是否已耗尽。
+                    if tokio::time::Instant::now() >= deadline {
+                        debug!(%peer, "等待内网服务最终响应头超时（{} 秒）", t.as_secs());
+                        visitor_out
+                            .write_all(&simple_response("502 Bad Gateway", "内网服务响应超时\n"))
+                            .await?;
+                        return Ok(ForwardAttempt::Done {
+                            keep_alive: false,
+                            reusable: false,
+                        });
+                    }
                     match tokio::time::timeout_at(deadline, up.read_head()).await {
                         Ok(r) => r,
                         Err(_) => {
@@ -5810,5 +5865,165 @@ mod tests {
         drop(visitor);
         let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
         let _ = tokio::time::timeout(Duration::from_secs(2), writer).await;
+    }
+
+    /// Round 25 回归：请求体尚未转发完时，后端提前并持续发 103，不能饿死
+    /// pinned 的 `req_body`。旧实现的 biased select 总是先 poll 一直可读的
+    /// `read_head`，于是 `req_body` 永不前进、`req_body_done` 永不为 true，
+    /// 下面按 `vhostHTTPTimeout` 启动的超时分支也永远到不了；后端只要不读
+    /// 请求体并无限发 103，就能一直占住访客连接、ConnSlot 与请求体字节。
+    ///
+    /// 构造：上游在请求到达前就灌满 103 洪泛（`read_head` 始终 ready），访客
+    /// 发一个完整的 5 字节 POST（body=hello），`vhostHTTPTimeout=400ms`。
+    /// 修复后必须先把请求体转发到上游，再在共享预算耗尽时给访客回 502；同时
+    /// 不能再见到无限 103，也不能丢了 `hello`。
+    #[tokio::test]
+    async fn http_103_洪泛且带请求体时仍按总预算超时() {
+        let registry = Arc::new(Registry::unlimited());
+        let client = dummy_client("run-http-1xx-early-flood");
+        let (up_srv, up_cli) = duplex(64 * 1024);
+        client.submit_work(crate::pool::WorkItem::new(FrpConn::new(
+            Box::pin(up_srv),
+            nfrp_common::frp::WireVersion::V1,
+        )));
+        let (mut up_cli_r, mut up_cli_w) = tokio::io::split(up_cli);
+
+        // 后端始终让上游读侧可读：在请求到达前就开始灌 103，确保初始
+        // biased select 也优先选到 read_head（复现 early response + 洪泛）。
+        let writer = tokio::spawn(async move {
+            loop {
+                if up_cli_w
+                    .write_all(b"HTTP/1.1 103 Early Hints\r\nLink: </a>\r\n\r\n")
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+
+        // 同时记录上游实际收到的请求头 / 请求体：请求体必须真的被转发。
+        let saw_head = Arc::new(AtomicBool::new(false));
+        let saw_body = Arc::new(AtomicBool::new(false));
+        let saw_head_reader = Arc::clone(&saw_head);
+        let saw_body_reader = Arc::clone(&saw_body);
+        let reader = tokio::spawn(async move {
+            let mut got = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                let Ok(n) = up_cli_r.read(&mut buf).await else {
+                    break;
+                };
+                if n == 0 {
+                    break;
+                }
+                got.extend_from_slice(&buf[..n]);
+                if !saw_head_reader.load(Ordering::Relaxed)
+                    && find_subslice(&got, b"\r\n\r\n").is_some()
+                {
+                    saw_head_reader.store(true, Ordering::Relaxed);
+                }
+                if !saw_body_reader.load(Ordering::Relaxed)
+                    && find_subslice(&got, b"hello").is_some()
+                {
+                    saw_body_reader.store(true, Ordering::Relaxed);
+                }
+            }
+        });
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let (mut visitor, task) =
+            spawn_vhost_http_stream(client, registry, Some(Duration::from_millis(400))).await;
+        visitor
+            .write_all(
+                b"POST /flood HTTP/1.1\r\nHost: a.example.com\r\n\
+                  Content-Length: 5\r\nConnection: keep-alive\r\n\r\nhello",
+            )
+            .await
+            .unwrap();
+
+        // 读访客直到最终 502（或 2.5s 上限）：旧实现只会无穷返回 103。
+        let started = tokio::time::Instant::now();
+        let mut got = Vec::new();
+        let mut buf = [0u8; 64 * 1024];
+        let needle = b"502 Bad Gateway";
+        loop {
+            let left = Duration::from_millis(2500).saturating_sub(started.elapsed());
+            assert!(
+                !left.is_zero(),
+                "等待 502 超时（400ms 预算）：已收到 {} 字节、{} 份 103（上游收到请求体={}）",
+                got.len(),
+                String::from_utf8_lossy(&got)
+                    .matches("103 Early Hints")
+                    .count(),
+                saw_body.load(Ordering::Relaxed),
+            );
+            match tokio::time::timeout(left, visitor.read(&mut buf)).await {
+                Ok(Ok(0)) => panic!(
+                    "等待 502 时访客流提前 EOF：已收到 {} 字节、{} 份 103",
+                    got.len(),
+                    String::from_utf8_lossy(&got)
+                        .matches("103 Early Hints")
+                        .count(),
+                ),
+                Ok(Ok(n)) => {
+                    got.extend_from_slice(&buf[..n]);
+                    // 只在本次新增字节（加 needle 长度重叠）里找，避免洪泛下
+                    // 对不断增长的 got 每次全量扫描造成 O(n²)。
+                    let from = got.len().saturating_sub(n + needle.len());
+                    if find_subslice(&got[from..], needle).is_some() {
+                        break;
+                    }
+                }
+                Ok(Err(e)) => panic!("读取访客流失败：{e}"),
+                Err(_) => {}
+            }
+        }
+        let elapsed = started.elapsed();
+        let text = String::from_utf8_lossy(&got);
+        let interim = text.matches("HTTP/1.1 103 Early Hints").count();
+        eprintln!(
+            "R25 early-1xx flood with body: 103_count={interim} has_502=true bytes={} elapsed_ms={} upstream_saw_head={} upstream_saw_body={}",
+            got.len(),
+            elapsed.as_millis(),
+            saw_head.load(Ordering::Relaxed),
+            saw_body.load(Ordering::Relaxed),
+        );
+        assert!(
+            elapsed < Duration::from_millis(2500),
+            "400ms 共享预算应在读到响应后结束 103 洪泛：elapsed={elapsed:?}"
+        );
+        assert!(
+            interim >= 2,
+            "洪泛期间应持续转发提前到达的 1xx（至少 2 份）：{text:?}"
+        );
+        assert!(text.contains("502 Bad Gateway"), "最终应是 502：{text:?}");
+        assert!(
+            text.contains("超时"),
+            "应走响应头超时路径（不是请求体错误 / 无响应）：{text:?}"
+        );
+        assert!(
+            !text.contains("200 OK"),
+            "超时后的 502 是最终响应，不能再拼入其他状态行：{text:?}"
+        );
+        let observed = tokio::time::timeout(Duration::from_secs(1), async {
+            while !saw_head.load(Ordering::Relaxed) || !saw_body.load(Ordering::Relaxed) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        assert!(
+            observed.is_ok(),
+            "上游应收到请求头与完整请求体（head={}, body={}）；否则 req_body 仍被 103 洪泛饿死",
+            saw_head.load(Ordering::Relaxed),
+            saw_body.load(Ordering::Relaxed),
+        );
+
+        drop(visitor);
+        writer.abort();
+        reader.abort();
+        let _ = tokio::time::timeout(Duration::from_secs(2), writer).await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), reader).await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
     }
 }
