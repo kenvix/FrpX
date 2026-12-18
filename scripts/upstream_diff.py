@@ -362,19 +362,31 @@ def error_text(text: str) -> str:
     只取第一行的话，两边都只剩一句"失败"，比对不出任何东西（第一版差分台
     就是这么把 6 条报错全判成 `other` 的）。
     """
+    lines = [line.strip() for line in text.splitlines()]
     parts: list[str] = []
-    for line in text.splitlines():
-        line = line.strip()
-        if not line or "syntax is ok" in line or HEADER_LINE.match(line):
+    cause_idx = next((i for i, l in enumerate(lines) if l.startswith("Caused by:")), None)
+    if cause_idx is not None:
+        # 有 Caused by 时只取真正的原因行：anyhow 的 `Error: 读取配置 <path> 失败`
+        # 带路径，`.toml` 会把分类误判成 syntax。
+        candidates = lines[cause_idx + 1 :]
+    else:
+        candidates = lines
+    for line in candidates:
+        if not line or "syntax is ok" in line:
+            continue
+        # `Error: <原因>` 行本身有信息（没有 Caused by 时它就是全部原因；
+        # 服务端校验失败前还会先打一堆 WARN）。不能整行当表头丢掉。
+        m = re.match(r"^Error:\s*(.+)$", line)
+        if m:
+            parts.append(re.sub(r"^\d+:\s*", "", m.group(1).strip()))
+            continue
+        if HEADER_LINE.match(line):
             continue
         parts.append(re.sub(r"^\d+:\s*", "", line))
     if not parts:
-        # 有些 anyhow 错误没有 `Caused by:`（外层上下文就是全部原因），
-        # 例如服务端 `--check` 的 `Error: auth.tokenSource 使用 exec 需要...`。
-        # 上面会把 `Error:` 行当表头滤掉 → 正文变空，分类永远是 other。
-        # 只在"滤完为空"时回填，避免给已有 Caused by 的报错多拼一层上下文。
-        for line in text.splitlines():
-            m = re.match(r"^Error:\s*(.+)$", line.strip())
+        # 兜底：老格式只有表头行时至少保留 Error 内容。
+        for line in lines:
+            m = re.match(r"^Error:\s*(.+)$", line)
             if m:
                 parts.append(re.sub(r"^\d+:\s*", "", m.group(1).strip()))
     return " | ".join(parts)
