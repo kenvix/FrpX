@@ -115,11 +115,15 @@ const COMMIT_CHUNK_MIN_LEGACY_BYTES: usize = COMMIT_CHUNK_BUDGET.div_ceil(2);
 /// （`8 MiB / 8150 ≈ 1030` 会低估最坏情况近一倍）。
 ///
 /// 改按最坏情况的平均片长推导：`ceil(8 MiB / 4075) = 2059`。`TAG_CHUNKS` 是
-/// u16，2059 远小于 65535；而 2059 片 × 4075 B = 8,386,350 B ≤ 8,388,608 B。
-/// 2060 片至少需要 `1030 × 8150` 字节（相邻两片合计至少一个满预算），已超
-/// 预算；2059 片可由 1 B / 8149 B 交替名字构造（见测试），所以 2059 正好
-/// 覆盖旧格式在 8 MiB 预算内的最坏情况，没有放宽字节预算。真正的总量上限
-/// 仍由 [`CommitAssembler`] 的累计字节检查执行。
+/// u16，2059 远小于 65535；2059 片可由 1 B / 8149 B 交替名字构造（见测试），
+/// 总载荷 8,386,351 B ≤ 8,388,608 B；2060 片至少需要 `1030 × 8150` 字节
+/// （相邻两片合计至少一个满预算，即 8,394,500 B），已超预算。所以 2059
+/// 正好覆盖旧格式在 8 MiB 预算内的最坏情况，没有放宽字节预算。真正的总量
+/// 上限仍由 [`CommitAssembler`] 的累计字节检查执行。
+///
+/// 发送端若分片数超过 [`COMMIT_WIRE_MAX_CHUNKS`]，线上 u16 的 `TAG_CHUNK` /
+/// `TAG_CHUNKS` 装不下：必须整份跳过本次对账（见
+/// [`encode_resume_commit_for_peer`]），绝不能把总数截断成 u16 回绕。
 pub const MAX_COMMIT_CHUNKS: u16 = {
     let n = MAX_COMMIT_BYTES.div_ceil(COMMIT_CHUNK_MIN_LEGACY_BYTES);
     // 超出 u16 时饱和（当前常量下不会触发；片数仍受 u16 协议字段约束）
@@ -138,6 +142,12 @@ pub const MAX_COMMIT_CHUNKS: u16 = {
 /// 旧值，只要 v2 载荷仍在 [`MAX_COMMIT_BYTES`] 内（此时 v2 字节分片至多
 /// 1030 片），就改发 v2 —— 新对端和旧版 v2 对端都能收下。
 pub const LEGACY_V2_PEER_MAX_COMMIT_CHUNKS: usize = 1030;
+
+/// 线上 `TAG_CHUNK` / `TAG_CHUNKS` 是 u16：片号与分片总数最多 65,535。
+///
+/// [`MAX_COMMIT_CHUNKS`]（2059）是**接收端**的 DoS 上限，远小于这个协议字段
+/// 上限；发送端即使绕过接收端上限直接编码，也必须保证片数装得进 u16。
+pub const COMMIT_WIRE_MAX_CHUNKS: usize = u16::MAX as usize;
 
 /// 一个 TLV 项。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -324,7 +334,13 @@ impl CommitEncoding {
 /// 的名字对旧服务端也不安全；兼容 0.7.10 的判断见
 /// [`legacy_commit_name_old_server_ok`]。
 fn legacy_commit_name_ok(name: &str) -> bool {
-    !name.is_empty() && name.len() <= COMMIT_CHUNK_BUDGET && !name.contains(['\n', '\r'])
+    // 用字节 `contains` 而不是 `contains(['\n', '\r'])`：`\n` / `\r` 是 ASCII
+    // 控制字节，不会出现在 UTF-8 多字节字符的续字节里，语义相同；std 的字节
+    // 搜索走 memchr，debug 下扫描 65,537 × 4,075 B 的回归名单也快得多。
+    !name.is_empty()
+        && name.len() <= COMMIT_CHUNK_BUDGET
+        && !name.as_bytes().contains(&b'\n')
+        && !name.as_bytes().contains(&b'\r')
 }
 
 /// 一个名字能否被 **0.7.10/0.7.11 旧服务端**的换行解码无损还原。
@@ -517,23 +533,60 @@ fn split_commit_payload(payload: &[u8], budget: usize) -> Vec<&[u8]> {
     payload.chunks(budget.max(1)).collect()
 }
 
-fn encode_resume_commit_v2(names: &[String]) -> Vec<Frame> {
+/// 把已切好的多片载荷编码成带 `TAG_CHUNK` / `TAG_CHUNKS` 的 `ResumeCommit` 帧。
+///
+/// `chunks` 至少两片（单帧路径不带分片标记，由调用方单独处理）。片号与总片数
+/// 在线上都是 u16：片数超过 [`COMMIT_WIRE_MAX_CHUNKS`] 时返回 `None`，调用方
+/// 必须**整份跳过**本次对账，绝不能像旧代码那样 `chunks.len() as u16` 回绕 ——
+/// 例如 65,537 片会得到 `TAG_CHUNKS = 1`，接收端把第 0 片当成完整名单提前
+/// 结算（只保留第一个代理、立刻关掉其余健康代理），后面的片再因序号越界被丢弃。
+fn encode_commit_chunks(tag: u16, chunks: Vec<Vec<u8>>) -> Option<Vec<Frame>> {
+    let total = u16::try_from(chunks.len()).ok()?;
+    Some(
+        chunks
+            .into_iter()
+            .enumerate()
+            .map(|(i, part)| {
+                // `i < chunks.len() == total <= u16::MAX`，所以序号同样不会截断。
+                let idx = u16::try_from(i).expect("分片序号必须小于总片数");
+                Frame::new(FrameKind::ResumeCommit)
+                    .with(tag, part)
+                    .with(TAG_CHUNK, idx.to_be_bytes().to_vec())
+                    .with(TAG_CHUNKS, total.to_be_bytes().to_vec())
+            })
+            .collect(),
+    )
+}
+
+/// 按载荷字节数算 `ResumeCommit` 的线上分片数：单帧装得下就是 1 片（不带
+/// 分片标记），否则按 [`COMMIT_CHUNK_BUDGET`] 向上取整。
+fn resume_commit_chunk_count(payload_len: usize) -> usize {
+    if payload_len <= COMMIT_SINGLE_FRAME_BUDGET {
+        1
+    } else {
+        payload_len.div_ceil(COMMIT_CHUNK_BUDGET)
+    }
+}
+
+/// `None` = 分片数超出 u16 上限，调用方跳过整份对账。
+fn encode_resume_commit_v2(names: &[String]) -> Option<Vec<Frame>> {
+    // 先按精确载荷长度算片数：超过 u16 上限就提前放弃，免得为注定无法
+    // 编码的几百 MB 名单再分配一次整段载荷与分片。
+    let payload_len = commit_names_v2_payload_len(names)?;
+    if resume_commit_chunk_count(payload_len) > COMMIT_WIRE_MAX_CHUNKS {
+        return None;
+    }
     let payload = encode_commit_names_v2(names);
     if payload.len() <= COMMIT_SINGLE_FRAME_BUDGET {
-        return vec![Frame::new(FrameKind::ResumeCommit).with(TAG_COMMIT_NAMES_V2, payload)];
+        return Some(vec![
+            Frame::new(FrameKind::ResumeCommit).with(TAG_COMMIT_NAMES_V2, payload)
+        ]);
     }
     let chunks = split_commit_payload(&payload, COMMIT_CHUNK_BUDGET);
-    let total = chunks.len() as u16;
-    chunks
-        .into_iter()
-        .enumerate()
-        .map(|(i, part)| {
-            Frame::new(FrameKind::ResumeCommit)
-                .with(TAG_COMMIT_NAMES_V2, part.to_vec())
-                .with(TAG_CHUNK, (i as u16).to_be_bytes().to_vec())
-                .with(TAG_CHUNKS, total.to_be_bytes().to_vec())
-        })
-        .collect()
+    encode_commit_chunks(
+        TAG_COMMIT_NAMES_V2,
+        chunks.into_iter().map(|part| part.to_vec()).collect(),
+    )
 }
 
 /// `encode_resume_commit_for_peer` 的结果。
@@ -541,14 +594,27 @@ fn encode_resume_commit_v2(names: &[String]) -> Vec<Frame> {
 pub struct ResumeCommitPlan {
     /// 要发送的 `ResumeCommit` 帧。
     ///
-    /// 为空表示本次**不发送**任何对账帧：对端未协商 v2，而名单里有旧换行
-    /// 格式无法无损表示的名字。服务端会保守保留全部旧代理，直到宽限期 /
-    /// `resume_ttl` 回收。
+    /// 为空表示本次**不发送**任何对账帧：对端未协商 v2 而名单里有旧换行
+    /// 格式无法无损表示的名字，或者分片总数超过 u16 上限无法表示。服务端
+    /// 会保守保留全部旧代理，直到宽限期 / `resume_ttl` 回收。
     pub frames: Vec<Frame>,
-    /// 因对端不支持 v2、旧格式又无法安全承载而没有被本次对账上报的名字。
+    /// 本次对账没有上报的名字：对端不支持 v2 且旧格式无法安全承载，或者
+    /// 分片总数超过 `u16::MAX`（无法在总数/片号不回绕的前提下编码）。
     /// 非空时 `frames` 必为空（整份名单都不发，避免旧服务端把缺失的名字
     /// 当成已删除而关掉仍在运行的代理）。
     pub skipped: Vec<String>,
+}
+
+/// 整份名单都不发送时的计划：`frames` 为空，全部名字记入 `skipped`。
+///
+/// 用于两类情况：旧服务端不收 v2 而名单无法用旧换行无损表示；或者编码后
+/// 分片总数超过 `u16::MAX`。两种情况下都**整份跳过**，服务端收不到
+/// `ResumeCommit`，会保守保留全部旧代理直到宽限期 / `resume_ttl` 回收。
+fn skip_resume_commit(names: &[String]) -> ResumeCommitPlan {
+    ResumeCommitPlan {
+        frames: Vec::new(),
+        skipped: names.to_vec(),
+    }
 }
 
 /// 按对端协商出的能力（`LoginResp._nlink.caps` 的最终交集）编码 `ResumeCommit`。
@@ -571,6 +637,11 @@ pub struct ResumeCommitPlan {
 ///   否则**整份名单都不发送**（`frames` 为空，`skipped` 为全部名字）。
 ///   不发空 `TAG_DETAIL` 是这里的关键：旧服务端会保留全部旧代理，等它自己
 ///   的宽限期到期后再回收，绝不会误关仍在运行的代理。
+/// * 分片总数超过 [`COMMIT_WIRE_MAX_CHUNKS`]（65,535）时，`TAG_CHUNK` /
+///   `TAG_CHUNKS` 的 u16 装不下：**整份名单都不发送**（`frames` 为空、
+///   `skipped` 为全部名字），由服务端在宽限期后回收。绝不能截断片数：
+///   65,537 片会被回绕成 `TAG_CHUNKS = 1`，服务端把第 0 片当成完整名单
+///   提前结算，反而立刻关掉其余全部健康代理。
 ///
 /// 接收端（当前服务端）两种编码都接受：0.7.11 的旧客户端没有本能力位，
 /// 但它在遇到特殊名字时已经会直接发 v2，不能因为没协商就拒收。
@@ -592,21 +663,24 @@ pub fn encode_resume_commit_for_peer(
         } else {
             encode_resume_commit_legacy(names)
         };
-        return ResumeCommitPlan {
-            frames,
-            skipped: Vec::new(),
+        return match frames {
+            Some(frames) => ResumeCommitPlan {
+                frames,
+                skipped: Vec::new(),
+            },
+            None => skip_resume_commit(names),
         };
     }
     if names.iter().all(|n| legacy_commit_name_old_server_ok(n)) {
-        return ResumeCommitPlan {
-            frames: encode_resume_commit_legacy(names),
-            skipped: Vec::new(),
+        return match encode_resume_commit_legacy(names) {
+            Some(frames) => ResumeCommitPlan {
+                frames,
+                skipped: Vec::new(),
+            },
+            None => skip_resume_commit(names),
         };
     }
-    ResumeCommitPlan {
-        frames: Vec::new(),
-        skipped: names.to_vec(),
-    }
+    skip_resume_commit(names)
 }
 
 /// 把一份名单编码成一条或多条 `ResumeCommit` 帧，**假定对端支持 v2**。
@@ -618,6 +692,9 @@ pub fn encode_resume_commit_for_peer(
 /// * 换行格式承载不了的名字（嵌入 `\n` / `\r`、空名、或单个名字超预算）
 ///   改用 v2 长度前缀格式（`TAG_COMMIT_NAMES_V2`），名字可跨帧分片后由
 ///   服务端拼回，长度只受 [`MAX_COMMIT_BYTES`] 总预算约束。
+/// * 分片总数超过 [`COMMIT_WIRE_MAX_CHUNKS`] 时返回空帧集：本次对账整份
+///   跳过（服务端保留全部旧代理到宽限期）。需要区分"跳过"与"空名单"时用
+///   [`encode_resume_commit_for_peer`] 并检查 [`ResumeCommitPlan::skipped`]。
 ///
 /// 真连接上必须用 [`encode_resume_commit_for_peer`] 传入协商结果：旧服务端
 /// 不认识 v2 tag，直接发 v2 帧会被它读成空名单。
@@ -625,28 +702,38 @@ pub fn encode_resume_commit(names: &[String]) -> Vec<Frame> {
     encode_resume_commit_for_peer(names, crate::nlink::Caps::ALL).frames
 }
 
-fn encode_resume_commit_legacy(names: &[String]) -> Vec<Frame> {
+/// `None` = 分片数超出 u16 上限，调用方跳过整份对账。
+fn encode_resume_commit_legacy(names: &[String]) -> Option<Vec<Frame>> {
+    // 所有名字都能走旧格式时，片数可以在切分（克隆名字）之前 O(n) 算出：
+    // 超过 u16::MAX 直接放弃，免得为注定无法编码的名单再拷贝几百 MB。
+    if names.iter().all(|n| legacy_commit_name_ok(n))
+        && legacy_commit_chunk_count(names) > COMMIT_WIRE_MAX_CHUNKS
+    {
+        return None;
+    }
     let chunks = split_commit_names(names, COMMIT_CHUNK_BUDGET);
     if chunks.is_empty() {
         // 空名单也要发一条，表示"一个都不剩"，否则服务端不会对账
-        return vec![Frame::new(FrameKind::ResumeCommit).with(TAG_DETAIL, Vec::new())];
+        return Some(vec![
+            Frame::new(FrameKind::ResumeCommit).with(TAG_DETAIL, Vec::new())
+        ]);
     }
     if chunks.len() == 1 {
-        return vec![
+        return Some(vec![
             Frame::new(FrameKind::ResumeCommit).with(TAG_DETAIL, chunks[0].join("\n").into_bytes())
-        ];
+        ]);
     }
-    let total = chunks.len() as u16;
-    chunks
-        .into_iter()
-        .enumerate()
-        .map(|(i, part)| {
-            Frame::new(FrameKind::ResumeCommit)
-                .with(TAG_DETAIL, part.join("\n").into_bytes())
-                .with(TAG_CHUNK, (i as u16).to_be_bytes().to_vec())
-                .with(TAG_CHUNKS, total.to_be_bytes().to_vec())
-        })
-        .collect()
+    if chunks.len() > COMMIT_WIRE_MAX_CHUNKS {
+        // 名字不都能走旧格式时 split 会按字符兜底拆，片数只能切完才知道。
+        return None;
+    }
+    encode_commit_chunks(
+        TAG_DETAIL,
+        chunks
+            .into_iter()
+            .map(|part| part.join("\n").into_bytes())
+            .collect(),
+    )
 }
 
 /// 组装 `ResumeCommit` 分片。
@@ -1759,6 +1846,109 @@ mod tests {
         assert!(
             MAX_COMMIT_CHUNKS as usize * std::mem::size_of::<Option<Vec<u8>>>() <= 64 * 1024,
             "2059 个分片槽位必须只是小常数级开销"
+        );
+    }
+
+    // ---- Round 21 extra：分片总数 u16 溢出（65,537 片回绕成 1） ----
+
+    /// `TAG_CHUNK` / `TAG_CHUNKS` 的 u16 边界：65,535 片仍能编码（序号
+    /// 0..=65,534、总数 65,535）；65,536 片起装不下，必须返回 `None` 让调用方
+    /// 整份跳过，绝不能截断成 `(n & 0xffff) as u16`。
+    #[test]
+    fn 分片总数_u16_边界_65535_可编码_65536_起必须跳过() {
+        let parts = |n: usize| -> Vec<Vec<u8>> { vec![vec![b'x']; n] };
+
+        let frames = encode_commit_chunks(TAG_DETAIL, parts(COMMIT_WIRE_MAX_CHUNKS))
+            .expect("65,535 片应当仍能用 u16 片号表示");
+        assert_eq!(frames.len(), COMMIT_WIRE_MAX_CHUNKS);
+        assert_eq!(
+            frames.first().unwrap().tlvs.commit_chunk_info(),
+            Some((0, u16::MAX)),
+            "第 0 片的总片数必须是 65,535，而不是回绕后的 0"
+        );
+        assert_eq!(
+            frames.last().unwrap().tlvs.commit_chunk_info(),
+            Some((u16::MAX - 1, u16::MAX)),
+            "最后一片的序号必须是 65,534"
+        );
+
+        for n in [
+            COMMIT_WIRE_MAX_CHUNKS + 1,
+            COMMIT_WIRE_MAX_CHUNKS + 2,
+            65_540,
+        ] {
+            assert!(
+                encode_commit_chunks(TAG_DETAIL, parts(n)).is_none(),
+                "{n} 片超出 u16 总数（或片号）范围，必须返回 None 让调用方跳过"
+            );
+        }
+
+        // v2 的片数换算：单帧装得下 → 1 片；再按 COMMIT_CHUNK_BUDGET 向上取整。
+        // 65,536 片 v2 载荷约 534 MB，这里只钉换算本身，避免真的分配。
+        assert_eq!(resume_commit_chunk_count(COMMIT_SINGLE_FRAME_BUDGET), 1);
+        assert_eq!(resume_commit_chunk_count(COMMIT_SINGLE_FRAME_BUDGET + 1), 2);
+        assert_eq!(
+            resume_commit_chunk_count(COMMIT_CHUNK_BUDGET * COMMIT_WIRE_MAX_CHUNKS),
+            COMMIT_WIRE_MAX_CHUNKS
+        );
+        assert_eq!(
+            resume_commit_chunk_count(COMMIT_CHUNK_BUDGET * COMMIT_WIRE_MAX_CHUNKS + 1),
+            COMMIT_WIRE_MAX_CHUNKS + 1
+        );
+    }
+
+    /// Round 21 extra 回归：65,537 个 4,075 B 旧格式安全名字（≈267 MB）按名
+    /// 边界贪心分片，每片只能装一个名字，共 65,537 片。旧代码
+    /// `chunks.len() as u16` 把总数回绕成 1：接收端会把第 0 片当成完整名单
+    /// 提前结算（只保留第一个代理、立刻关掉其余 65,536 个健康代理），
+    /// 随后的片全因序号越界被拒。修复后发送端知道 65,537 片装不进 u16，
+    /// 整份跳过对账（`frames` 为空、`skipped` 为全部名字），服务端保守保留
+    /// 全部旧代理直到宽限期。
+    #[test]
+    fn 回归_65537_个_4075_字节名字不把分片总数回绕成_1() {
+        let names: Vec<String> = (0..65_537)
+            .map(|i| format!("p{i:05}-{}", "x".repeat(4075 - 7)))
+            .collect();
+        assert_eq!(names.len(), 65_537);
+        assert!(names.iter().all(|n| n.len() == 4075));
+
+        let chunks = split_commit_names(&names, COMMIT_CHUNK_BUDGET);
+        assert_eq!(chunks.len(), 65_537, "4,075 B 名字必须一片一个");
+        assert_eq!(legacy_commit_chunk_count(&names), chunks.len());
+        assert_eq!(
+            chunks.len() % (COMMIT_WIRE_MAX_CHUNKS + 1),
+            1,
+            "旧代码 as u16 会得到 TAG_CHUNKS=1 —— 这正是回绕成 1 的来源"
+        );
+        drop(chunks);
+
+        // 旧服务端（未协商 v2）：legacy 片数超 u16 → 整份跳过。
+        let old = crate::nlink::Caps(CAP_RESUME);
+        let plan = encode_resume_commit_for_peer(&names, old);
+        assert!(
+            plan.frames.is_empty(),
+            "65,537 片必须整份跳过，不能发出被回绕成 TAG_CHUNKS=1 的帧"
+        );
+        assert_eq!(plan.skipped, names, "整份名单都应标记为未上报");
+        drop(plan);
+
+        // 协商了 v2 的对端：v2 载荷（≈267 MB）超 8 MiB 预算，回退 legacy 后
+        // 片数同样超 u16 → 跳过。
+        let v2_len = commit_names_v2_payload_len(&names).unwrap();
+        assert!(v2_len > MAX_COMMIT_BYTES, "前提：v2 载荷应超出总预算");
+        let modern = crate::nlink::Caps(CAP_RESUME | CAP_RESUME_COMMIT_V2);
+        let plan = encode_resume_commit_for_peer(&names, modern);
+        assert!(
+            plan.frames.is_empty(),
+            "v2 载荷超预算时只能回退 legacy；65,537 片 legacy 必须跳过而不是回绕"
+        );
+        assert_eq!(plan.skipped, names);
+        drop(plan);
+
+        // `encode_resume_commit` 等价于 Caps::ALL（协商 v2）：同样返回空帧集。
+        assert!(
+            encode_resume_commit(&names).is_empty(),
+            "分片总数超出 u16 时 encode_resume_commit 不能再发出回绕帧"
         );
     }
 }
