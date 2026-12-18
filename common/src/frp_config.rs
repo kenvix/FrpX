@@ -683,7 +683,11 @@ fn port_text(v: &Value, path: &str) -> Result<String> {
         // Go encoding/json 对 float 字段的整数值输出无小数点（1.0 → "1"）；
         // 非整数值（1.5）或非有限值进 int 字段会失败。
         if f.is_finite() && f.fract() == 0.0 && f.abs() < 1e21 {
-            let text = if f == 0.0 { "0".to_string() } else { format!("{f}") };
+            let text = if f == 0.0 {
+                "0".to_string()
+            } else {
+                format!("{f}")
+            };
             return Ok(text);
         }
         return Err(crate::error::Error::Protocol(format!(
@@ -953,7 +957,11 @@ fn normalize_plugin(p: &mut toml::Table, kind: &str, path: &str) -> Result<()> {
             }
         }
     }
-    if let Some(extra) = sub.keys().next().filter(|_| crate::config::strict_config_enabled()) {
+    if let Some(extra) = sub
+        .keys()
+        .next()
+        .filter(|_| crate::config::strict_config_enabled())
+    {
         return Err(unknown_field(kind, &plugin_path, extra));
     }
     Ok(())
