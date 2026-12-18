@@ -828,20 +828,34 @@ async fn private_visitor_stream(
 
 /// 官方 NatHole 路径：与 frps 的 `pkg/nathole` 互通。
 async fn official_prepare(servers: &str, dns_server: &str) -> Result<(UdpSocket, Vec<String>)> {
-    let sock = UdpSocket::bind("0.0.0.0:0")
-        .await
-        .context("官方 NatHole：绑定本地 UDP 端口失败")?;
-    let addrs = nfrp_common::stun::probe_with_all(&sock, servers, dns_server)
-        .await
-        .context("官方 NatHole：STUN 探测失败")?;
-    let mut mapped: Vec<String> = addrs.iter().map(ToString::to_string).collect();
-    // 官方 Prepare 要求 >=2 个映射地址做 NAT 类型分类；只有一个 STUN
-    // 服务器时重复同一地址（本地 frps 的分类按样本差异判定，重复即 EasyNAT）。
-    if mapped.len() < 2 {
-        let addr = mapped[0].clone();
-        mapped.push(addr);
+    // 优先保持上游的 udp4 语义；只有 IPv4 路径不可用时才回退 IPv6 socket
+    //（例如 STUN 域名只有 AAAA，或 A 记录不可达而 AAAA 可达）。双栈域名
+    // IPv6 在前时，IPv4 socket 的 `probe_with_all` 会按地址族选 A 答案。
+    let mut last_err = None;
+    for bind in ["0.0.0.0:0", "[::]:0"] {
+        let sock = match UdpSocket::bind(bind).await {
+            Ok(s) => s,
+            Err(e) => {
+                last_err = Some(anyhow!("官方 NatHole：绑定本地 UDP 端口 {bind} 失败：{e}"));
+                continue;
+            }
+        };
+        match nfrp_common::stun::probe_with_all(&sock, servers, dns_server).await {
+            Ok(addrs) => {
+                let mut mapped: Vec<String> = addrs.iter().map(ToString::to_string).collect();
+                // 官方 Prepare 要求 >=2 个映射地址做 NAT 类型分类；只有一个 STUN
+                // 服务器时重复同一地址（本地 frps 的分类按样本差异判定，重复即 EasyNAT）。
+                if mapped.len() < 2 {
+                    let addr = mapped[0].clone();
+                    mapped.push(addr);
+                }
+                return Ok((sock, mapped));
+            }
+            Err(e) => last_err = Some(e),
+        }
     }
-    Ok((sock, mapped))
+    Err(last_err.unwrap_or_else(|| anyhow!("官方 NatHole：没有可用的本地 UDP 地址族")))
+        .context("官方 NatHole：STUN 探测失败")
 }
 
 async fn send_nathole_sid(
@@ -853,9 +867,28 @@ async fn send_nathole_sid(
     response: bool,
     dns_server: &str,
 ) -> Result<()> {
-    let dst: SocketAddr = nfrp_common::dns::resolve_addr_with(dns_server, addr)
+    let all = nfrp_common::dns::resolve_all_with(dns_server, addr)
         .await
         .with_context(|| format!("解析 NatHole 候选地址 {addr} 失败"))?;
+    // UDP socket 只能向同地址族的目标发包。候选可能是对端 mapped_addrs
+    // （双栈域名解析）或 candidate_ports/随机端口改写后的地址；必须像 STUN
+    // 一样按本 socket 的地址族筛选候选，否则 IPv6 答案会让 IPv4 socket
+    // `send_to` 报 10047 / EAFNOSUPPORT，NatHole 探测静默失败。
+    let ipv4 = sock
+        .local_addr()
+        .context("读取 NatHole 本地 socket 地址失败")?
+        .is_ipv4();
+    let candidates: Vec<SocketAddr> = all
+        .iter()
+        .copied()
+        .filter(|a| a.is_ipv4() == ipv4)
+        .collect();
+    if candidates.is_empty() {
+        bail!(
+            "NatHole 候选地址 {addr} 没有与本地 {} socket 同地址族的地址",
+            if ipv4 { "IPv4" } else { "IPv6" }
+        );
+    }
     let msg = nfrp_common::frp::msg::NatHoleSid {
         transaction_id: txn.to_string(),
         sid: sid.to_string(),
@@ -863,8 +896,15 @@ async fn send_nathole_sid(
         nonce: nfrp_common::util::new_run_id(),
     };
     let data = nfrp_common::nathole::encode_sid(&msg, key)?;
-    sock.send_to(&data, dst).await?;
-    Ok(())
+    let mut last_err: Option<anyhow::Error> = None;
+    for dst in candidates {
+        match sock.send_to(&data, dst).await {
+            Ok(_) => return Ok(()),
+            Err(e) => last_err = Some(e.into()),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| anyhow!("NatHole 候选地址 {addr} 没有可发送的地址")))
+        .with_context(|| format!("向 NatHole 候选地址 {addr} 发送 Sid 失败"))
 }
 
 /// 官方 `nathole.MakeHole` 的等价实现（核心模式；TTL/随机端口由服务端
@@ -877,10 +917,21 @@ async fn official_make_hole(
 ) -> Result<(UdpSocket, SocketAddr)> {
     let b = &resp.detect_behavior;
     let role_sender = b.role == "sender";
+    // 额外监听 socket 必须与主 socket 同地址族：IPv6 STUN 路径下仍绑
+    // `0.0.0.0:0` 会让所有候选收发都因地址族不匹配而失败。
+    let bind_local = if sock
+        .local_addr()
+        .context("官方 NatHole：读取本地 UDP 地址失败")?
+        .is_ipv4()
+    {
+        "0.0.0.0:0"
+    } else {
+        "[::]:0"
+    };
     let mut socks = vec![sock];
     if !role_sender && b.listen_random_ports > 0 {
         for _ in 0..b.listen_random_ports.clamp(0, 256) {
-            if let Ok(s) = UdpSocket::bind("0.0.0.0:0").await {
+            if let Ok(s) = UdpSocket::bind(bind_local).await {
                 socks.push(s);
             }
         }
@@ -2820,5 +2871,47 @@ mod tests {
             .expect("handle_p2p_stream 收尾超时")
             .expect("handle_p2p_stream panic");
         backend_task.await.unwrap();
+    }
+    /// 回归（Round 21 extra）：`official_prepare` 原先固定绑 `0.0.0.0:0`，
+    /// STUN 服务器是 IPv6 字面量（或域名只有 AAAA）时，`probe_with_all` 会把
+    /// IPv6 地址交给 IPv4 socket，`send_to` 报 10047/EAFNOSUPPORT，官方
+    /// NatHole 在牵线前就失败。现在 IPv4 路径失败后应回退 IPv6 socket。
+    #[tokio::test]
+    async fn official_prepare_falls_back_to_ipv6_stun_literal() {
+        let Ok(stun) = UdpSocket::bind("[::1]:0").await else {
+            return; // 环境未启用 IPv6 loopback
+        };
+        let port = stun.local_addr().unwrap().port();
+        let mapped = SocketAddr::new(
+            std::net::IpAddr::V4(std::net::Ipv4Addr::new(203, 0, 113, 7)),
+            54321,
+        );
+        let task = tokio::spawn(async move {
+            let mut buf = [0u8; 1500];
+            let (n, peer) = stun.recv_from(&mut buf).await.unwrap();
+            assert!(n >= 20, "应收到 Binding Request");
+            let txn = &buf[8..20];
+            // XOR-MAPPED-ADDRESS: 203.0.113.7:54321 XOR magic cookie。
+            let mut resp = vec![0x01, 0x01, 0x00, 0x0c, 0x21, 0x12, 0xa4, 0x42];
+            resp.extend_from_slice(txn);
+            resp.extend_from_slice(&[
+                0x00, 0x20, 0x00, 0x08, 0x00, 0x01, 0xf5, 0x23, 0xea, 0x12, 0xd5, 0x45,
+            ]);
+            stun.send_to(&resp, peer).await.unwrap();
+        });
+
+        let (sock, addrs) = official_prepare(&format!("[::1]:{port}"), "")
+            .await
+            .expect("IPv6 STUN 字面量应回退到 IPv6 socket 并完成 Prepare");
+        assert!(
+            sock.local_addr().unwrap().is_ipv6(),
+            "回退后应是 IPv6 socket"
+        );
+        assert_eq!(
+            addrs,
+            vec![mapped.to_string(), mapped.to_string()],
+            "单 STUN 映射地址按官方 Prepare 语义重复一次"
+        );
+        task.await.unwrap();
     }
 }
