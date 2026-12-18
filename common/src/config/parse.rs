@@ -333,6 +333,11 @@ pub(super) fn parse_client_decoded(raw: &str) -> Result<ClientConfig> {
 /// `LoadClientConfigResult` → `FilterClientConfigurers` →
 /// `ValidateAllClientConfig`：
 ///
+/// 0. **`ClientCommonConfig.Complete()` 的零值默认**（`serverPort = 0` →
+///    `7000`、空 `serverAddr` → 回环 `127.0.0.1`；后者取 Go `net.Dial` 把
+///    `0.0.0.0` 当本机的行为等价，见 [`ClientConfig::complete`]）在 includes
+///    合并后立即施加（官方在 `LoadClientConfigResult` 返回前就调用
+///    `result.Common.Complete()`）；
 /// 1. **解码类**检查（未知代理 / 访客 / 插件类型）在过滤**之前**；
 /// 2. **重名**检查也在过滤之前（上游 `LoadClientConfigResult` 在返回前就查）；
 /// 3. 先 `start` 后 `enabled` 过滤（上游 `FilterClientConfigurers` 的顺序）；
@@ -343,6 +348,14 @@ pub(super) fn parse_client_decoded(raw: &str) -> Result<ClientConfig> {
 /// （[`ClientConfig::load`]、[`ClientConfig::merge_includes`]）都必须调这一个
 /// 函数 —— 原先 include 绕开它，`enabled = false`、未知类型、坏 tcpmux 都被放行。
 pub(super) fn finalize_client_config(cfg: &mut ClientConfig) -> Result<()> {
+    // ⓪ 官方 `ClientCommonConfig.Complete()`：显式 0 / 空串先补默认值。
+    //
+    // 必须在所有检查与过滤之前（上游 `pkg/config/load.go:390-395` 在 includes
+    // 合并后、`validateNoDuplicateNames` 前调用）。若不做，`serverPort = 0`
+    // 会原样留到运行期，dial 拼出的 `host:0` 被内核直接拒连（os error 10049），
+    // 而 `verify` 还会打印 `127.0.0.1:0` 的假绿灯。
+    // 幂等：`load` 里 `merge_includes` 后还会再走一次本函数。
+    cfg.complete();
     // ① 解码类检查：必须在过滤之前（`enabled = false` 不能把未知类型变成合法）。
     reject_unimplemented_types(cfg)?;
     // ①′ 重名检查：上游在加载阶段（过滤之前）就报 `... is duplicated`。
@@ -1896,5 +1909,186 @@ LocalPort = 23
         )
         .expect("服务端 auth.oidc.dnsServer 应能解析");
         assert_eq!(sv.auth.oidc.dns_server, "10.0.0.3");
+    }
+
+    // ---- Round 21 extra：官方 ClientCommonConfig.Complete() 的零值默认 ----
+
+    /// 官方 frpc 接受 `serverPort = 0` 并用默认 7000（`ClientCommonConfig.Complete`
+    /// 的 `util.EmptyOr(c.ServerPort, 7000)`）；NFRP 原先只有 serde `default`（只在
+    /// 键不存在时生效），显式 0 会原样保留，运行期拼出 `host:0` 去拨号必失败。
+    #[test]
+    fn 客户端_serverport_零折算成默认七千() {
+        // TOML 的两个公开入口：parse_client_toml（仅 TOML）与 parse_client（自动识别）。
+        for raw in [
+            "serverAddr = \"127.0.0.1\"\nserverPort = 0\n",
+            "serverAddr = \"127.0.0.1\"\nserver_port = 0\n",
+            // 官方 Go 解码大小写不敏感；混合大小写同样要归一。
+            "ServerAddr = \"127.0.0.1\"\nServerPort = 0\n",
+        ] {
+            let cfg = parse_client_toml(raw).expect("serverPort=0 的 TOML 应能解析");
+            assert_eq!(cfg.server_port, 7000, "parse_client_toml：{raw:?}");
+            let cfg = parse_client(raw).expect("serverPort=0 的 TOML 应能解析");
+            assert_eq!(cfg.server_port, 7000, "parse_client：{raw:?}");
+        }
+
+        // 直接 serde 反序列化（`toml::from_str::<ClientConfig>`，不经 normalize，
+        // 所以用原生 snake_case 键）也走同一归一，与 server 的 `bindPort = 0`
+        // 反序列化口径一致。
+        let direct: ClientConfig =
+            toml::from_str("server_addr = \"127.0.0.1\"\nserver_port = 0\n").expect("直接反序列化");
+        assert_eq!(direct.server_port, 7000);
+
+        // legacy INI：`put_int` 会把 `server_port = 0` 写进表，同样必须到 7000。
+        let ini = "[common]\nserver_addr = 127.0.0.1\nserver_port = 0\n";
+        let cfg = parse_client(ini).expect("server_port=0 的 legacy INI 应能解析");
+        assert_eq!(
+            cfg.server_port, 7000,
+            "legacy INI server_port=0 必须默认 7000"
+        );
+
+        // 显式非零值必须原样保留，不能被“默认化”。
+        for port in [1u16, 7000, 7001, 65535] {
+            let toml = format!("serverAddr = \"127.0.0.1\"\nserverPort = {port}\n");
+            assert_eq!(
+                parse_client_toml(&toml).unwrap().server_port,
+                port,
+                "TOML 显式端口 {port} 必须保留"
+            );
+            let ini = format!("[common]\nserver_addr = 127.0.0.1\nserver_port = {port}\n");
+            assert_eq!(
+                parse_client(&ini).unwrap().server_port,
+                port,
+                "INI 显式端口 {port} 必须保留"
+            );
+        }
+
+        // 键不存在时仍走 serde 默认 7000。
+        assert_eq!(
+            parse_client_toml("serverAddr = \"127.0.0.1\"\n")
+                .unwrap()
+                .server_port,
+            7000
+        );
+
+        // `complete()` 对直接构造的 `server_port = 0` 再兜一层，且幂等。
+        let mut manual = ClientConfig {
+            server_port: 0,
+            ..ClientConfig::default()
+        };
+        manual.complete();
+        assert_eq!(manual.server_port, 7000);
+        manual.complete();
+        assert_eq!(manual.server_port, 7000);
+    }
+
+    /// 相关症状（同一处 `Complete()` 缺口）：官方把显式 `serverAddr = ""` 按零值
+    /// 补成 `0.0.0.0`，而 Go `net.Dial` 把 `0.0.0.0` 当本机；NFRP 原先保留空串，
+    /// `verify` 打印 `服务端：:7000`，拨号也失败。这里取行为等价：空 / 全空白 →
+    /// `127.0.0.1`，verify 与 dial 都能真正连上（Windows 上 `connect(0.0.0.0)`
+    /// 会报 os error 10049）。显式写 `serverAddr = "0.0.0.0"` 仍原样保留。
+    #[test]
+    fn 客户端空_serveraddr_归一成回环_127_0_0_1() {
+        for raw in [
+            "serverAddr = \"\"\nserverPort = 7000\n",
+            "serverAddr = \"   \\t \"\nserverPort = 7000\n",
+            "server_addr = \"\"\nserver_port = 7000\n",
+        ] {
+            let cfg = parse_client_toml(raw).expect("空 serverAddr 应能解析");
+            assert_eq!(cfg.server_addr, "127.0.0.1", "输入 {raw:?}");
+            let cfg = parse_client(raw).expect("空 serverAddr 应能解析");
+            assert_eq!(cfg.server_addr, "127.0.0.1", "输入 {raw:?}");
+        }
+
+        // 非空地址两侧空白去掉（与 ServerConfig::complete 同口径），其余原样保留。
+        let cfg = parse_client_toml("serverAddr = \"  frp.example.com  \"\n").expect("解析");
+        assert_eq!(cfg.server_addr, "frp.example.com");
+        let cfg = parse_client_toml("serverAddr = \"frp.example.com\"\nserverPort = 443\n")
+            .expect("解析");
+        assert_eq!(cfg.server_addr, "frp.example.com");
+        assert_eq!(cfg.server_port, 443, "非空 serverAddr 时端口不受影响");
+
+        // 显式写 `0.0.0.0` 是用户的值，保持原样（Linux 上可连本机；Windows 上
+        // connect(0.0.0.0) 的限制是 dial 层已知 caveat，不在这里擅自改写）。
+        let cfg = parse_client_toml("serverAddr = \"0.0.0.0\"\nserverPort = 7000\n").expect("解析");
+        assert_eq!(cfg.server_addr, "0.0.0.0");
+
+        // 直接构造的空地址同样由 complete() 兜底。
+        let mut manual = ClientConfig::default();
+        manual.server_addr = String::new();
+        manual.complete();
+        assert_eq!(manual.server_addr, "127.0.0.1");
+    }
+
+    /// verify 与启动共同走的 `ClientConfig::load` 必须产出完成后的配置：这样
+    /// `verify` 打印的 `服务端：host:port` 与 dial 拼出的拨号目标都不会是 `:0`。
+    #[test]
+    fn load_后的零_serverport_可拼出有效拨号地址() {
+        use std::net::SocketAddr;
+
+        let dir = std::env::temp_dir().join(format!(
+            "nfrp-r21-client-serverport-zero-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // TOML 主配置 + includes：load 会走两次 finalize（merge_includes 后 + 返回前）。
+        let toml_main = dir.join("frpc.toml");
+        let inc = dir.join("inc.toml");
+        std::fs::write(
+            &toml_main,
+            "serverAddr = \"127.0.0.1\"\nserverPort = 0\nincludes = [\"inc.toml\"]\n\
+             loginFailExit = false\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &inc,
+            "[[proxies]]\nname = \"zero-probe\"\ntype = \"tcp\"\n\
+             localIP = \"127.0.0.1\"\nlocalPort = 1\nremotePort = 6000\n",
+        )
+        .unwrap();
+        // legacy INI 主配置同样走 load。
+        let ini_main = dir.join("frpc.ini");
+        std::fs::write(
+            &ini_main,
+            "[common]\nserver_addr = 127.0.0.1\nserver_port = 0\nlogin_fail_exit = false\n\
+             [zero-probe]\ntype = tcp\nlocal_ip = 127.0.0.1\nlocal_port = 1\nremote_port = 6000\n",
+        )
+        .unwrap();
+        // 空地址 + 零端口同时出现。
+        let empty_addr = dir.join("frpc-empty-addr.toml");
+        std::fs::write(&empty_addr, "serverAddr = \"\"\nserverPort = 0\n").unwrap();
+
+        let toml_cfg = ClientConfig::load(&toml_main).expect("serverPort=0 的 TOML 应能加载");
+        let ini_cfg = ClientConfig::load(&ini_main).expect("server_port=0 的 INI 应能加载");
+        let empty_cfg = ClientConfig::load(&empty_addr).expect("空 serverAddr 应能加载");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        for cfg in [&toml_cfg, &ini_cfg] {
+            assert_eq!(cfg.server_port, 7000, "load 后 serverPort=0 必须默认 7000");
+            assert_eq!(cfg.server_addr, "127.0.0.1");
+            // 与 client/src/dial.rs 的 `format!("{}:{}", cfg.server_addr, cfg.server_port)`
+            // 以及 verify 的 `服务端：{}:{}` 输出同口径。
+            let dial_target = format!("{}:{}", cfg.server_addr, cfg.server_port);
+            assert_eq!(dial_target, "127.0.0.1:7000");
+            assert_ne!(dial_target, "127.0.0.1:0");
+            let addr: SocketAddr = dial_target.parse().expect("拨号目标必须是合法 SocketAddr");
+            assert_eq!(addr.port(), 7000);
+        }
+        assert_eq!(
+            toml_cfg.proxies.len(),
+            1,
+            "includes 合并不能因 complete 受影响"
+        );
+        assert_eq!(ini_cfg.proxies.len(), 1);
+
+        assert_eq!(empty_cfg.server_addr, "127.0.0.1");
+        assert_eq!(empty_cfg.server_port, 7000);
+        let dial_target = format!("{}:{}", empty_cfg.server_addr, empty_cfg.server_port);
+        assert_eq!(dial_target, "127.0.0.1:7000");
+        let addr: SocketAddr = dial_target
+            .parse()
+            .expect("空地址归一后也应是合法 SocketAddr");
+        assert_eq!(addr.port(), 7000);
     }
 }

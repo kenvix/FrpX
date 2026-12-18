@@ -22,6 +22,29 @@ use super::parse::{finalize_client_config, glob_match, parse_client_decoded, par
 use super::protocol::Protocol;
 use super::proxy::{ProxyConfig, VisitorConfig};
 
+/// `serverPort` 的 serde 反序列化：显式 `0` 按官方 `ClientCommonConfig.Complete()`
+/// 折算成默认 7000。
+///
+/// 上游 `pkg/config/v1/client.go`：`c.ServerPort = util.EmptyOr(c.ServerPort, 7000)`。
+/// serde 的 `default` 只在键**不存在**时生效；显式写 `serverPort = 0`（模板 /
+/// 环境变量渲染成 0、面板导出配置的零值很常见）必须在这里归一，否则运行时拿
+/// 原始 `u16` 拼出 `host:0` 去拨号，内核直接拒连（Windows 上是
+/// `WSAEADDRNOTAVAIL` / os error 10049），永远登录不上。
+///
+/// 与 `server.rs` 的 `de_bind_port_zero_default` 同一套做法；[`ClientConfig::complete`]
+/// 里还会再兜一层，照顾直接构造 `ClientConfig` 的调用方。
+fn de_server_port_zero_default<'de, D>(deserializer: D) -> std::result::Result<u16, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let port = u16::deserialize(deserializer)?;
+    Ok(if port == 0 {
+        super::defaults::DEFAULT_CONTROL_PORT
+    } else {
+        port
+    })
+}
+
 // ---------------------------------------------------------------------------
 // 客户端配置
 // ---------------------------------------------------------------------------
@@ -33,10 +56,20 @@ use super::proxy::{ProxyConfig, VisitorConfig};
 #[derive(Clone, Serialize, Deserialize)]
 pub struct ClientConfig {
     /// 服务端地址（域名或 IP，不含端口）。
+    ///
+    /// 显式空串 / 全空白按官方 `ClientCommonConfig.Complete()` 的零值语义归一
+    /// 成回环 `127.0.0.1`（见 [`Self::complete`]；serde 的 `default` 只在键不
+    /// 存在时生效，管不到显式写空值）。
     pub server_addr: String,
 
     /// 服务端控制端口。
-    #[serde(default = "default_control_port")]
+    ///
+    /// 显式 `0` 按官方 `ClientCommonConfig.Complete()` 折算成默认 7000
+    /// （serde 反序列化与 [`Self::complete`] 都会归一）。
+    #[serde(
+        default = "default_control_port",
+        deserialize_with = "de_server_port_zero_default"
+    )]
     pub server_port: u16,
 
     /// 服务端工作端口。留空则由服务端在 `LoginResp.work_port` 中下发。
@@ -890,6 +923,57 @@ impl std::fmt::Debug for ClientConfig {
 }
 
 impl ClientConfig {
+    /// 官方 `ClientCommonConfig.Complete()` 的零值归一（Round 21 extra）。
+    ///
+    /// 上游 `pkg/config/load.go:390-395` 在 includes 合并之后、重名检查与校验
+    /// 之前调用 `result.Common.Complete()`；`pkg/config/v1/client.go:86-101`：
+    ///
+    /// ```text
+    /// c.ServerAddr = util.EmptyOr(c.ServerAddr, "0.0.0.0")
+    /// c.ServerPort = util.EmptyOr(c.ServerPort, 7000)
+    /// ```
+    ///
+    /// Go 的 `util.EmptyOr` 把**零值**当成未设置，所以官方 frpc 的
+    /// `serverPort = 0` 会变成 `7000`、`serverAddr = ""` 会变成 `0.0.0.0`；
+    /// NFRP 原先只靠 serde `default`，它只在键**不存在**时生效，显式 0 / 空串
+    /// 会原样留下 —— `serverPort = 0` 时拨号地址是 `host:0`，内核直接拒连
+    /// （`WSAEADDRNOTAVAIL`，os error 10049），永远登录不上。
+    ///
+    /// # `serverAddr = ""` 为什么归一成 `127.0.0.1` 而不是字面的 `0.0.0.0`
+    ///
+    /// 官方 `Complete()` 写的是 `util.EmptyOr(c.ServerAddr, "0.0.0.0")`，但 Go
+    /// 的 `net.Dial` 把未指定地址 `0.0.0.0` 解释为**本机**（`net/dial.go`：
+    /// "If host is empty or a literal unspecified IP address ... the local
+    /// system is assumed"），所以官方 frpc 实际连的是回环。NFRP 的 dial 直接把
+    /// `server_addr:server_port` 交给 `resolve_all_with` + TCP connect；在 Windows
+    /// 上 `connect(0.0.0.0)` 会报 `WSAEADDRNOTAVAIL`（os error 10049），实测
+    /// 不连通。这里取行为等价：空 / 全空白 → `127.0.0.1`，verify 打印与 dial
+    /// 目标都能真正连上。
+    ///
+    /// 用户**显式**写 `serverAddr = "0.0.0.0"` 时保持原样（不擅自改写），该值
+    /// 在 Linux 上可连本机，在 Windows 上仍受 `connect(0.0.0.0)` 限制。
+    ///
+    /// 只归一这两个字段：NFRP 对 `dialServerTimeout` / `dialServerKeepalive` /
+    /// `tcpMuxKeepaliveInterval` 等的 “0 = 关闭” 语义是刻意的（见各字段文档），
+    /// 不能照搬官方 `Complete()` 的全部 0→默认折算（UDP 包长、`maxDays` 也
+    /// 同样保留了 NFRP 自己的默认值）。
+    ///
+    /// 由 [`finalize_client_config`] 在【解析收尾】调用：`parse_client` /
+    /// `parse_client_toml` / `ClientConfig::load` / `merge_includes` 全覆盖，
+    /// 幂等。非空服务器地址会去掉两侧空白（与 `ServerConfig::complete` 同口径），
+    /// 避免带着空格去拼 `host:port`。
+    pub fn complete(&mut self) {
+        if self.server_port == 0 {
+            self.server_port = super::defaults::DEFAULT_CONTROL_PORT;
+        }
+        let addr = self.server_addr.trim();
+        self.server_addr = if addr.is_empty() {
+            "127.0.0.1".to_string()
+        } else {
+            addr.to_string()
+        };
+    }
+
     /// 是否让控制连接（以及它上面的工作连接）走 WebSocket 传输。
     ///
     /// 两种写法等价，都认：
