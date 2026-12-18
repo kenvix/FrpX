@@ -1818,15 +1818,13 @@ mod tests {
                 .unwrap();
 
             let req = read_until(&mut up_cli, b"\r\n\r\n", "上游收到合法目标请求").await;
-            let req_line = String::from_utf8_lossy(&req)
-                .lines()
-                .next()
-                .unwrap_or("")
-                .to_string();
-            assert_eq!(
-                req_line,
-                format!("GET {target} HTTP/1.1"),
-                "第 {i} 个合法目标必须原样转发，不能丢 query 或改写目标"
+            // 上游流里先有 `StartWorkConn` 的帧字节，HTTP 请求行不一定在
+            // 第一个字节；按完整请求行子串断言，不能假设 `lines().next()`。
+            let req_text = String::from_utf8_lossy(&req);
+            let expected = format!("GET {target} HTTP/1.1\r\n");
+            assert!(
+                req_text.contains(&expected),
+                "第 {i} 个合法目标必须原样转发，不能丢 query 或改写目标：{req_text:?}"
             );
 
             // 上游回 keep-alive 的 200；访客请求也是 keep-alive，所以响应
