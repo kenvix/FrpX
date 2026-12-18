@@ -609,10 +609,19 @@ async fn handle_p2p_stream(
 
     if let Some(built) = crate::plugin::Plugin::from_proxy(proxy) {
         let plug = built.with_context(|| format!("代理 [{}] 的插件配置有误", proxy.name))?;
+        // 与中继路径的普通转发一致：配置了 `proxyProtocolVersion` 且拿到了
+        // 来源/目的地址时，把 PROXY 头交给插件写给自己的本地上游
+        // （`unix_domain_socket` / `tls2raw`；对应官方
+        // `connInfo.ProxyProtocolHeader`）。P2P 的地址已在 `meta` 里解析好。
+        let proxy_header = match (proxy.proxy_protocol_version(), meta.src, meta.dst) {
+            (Some(ver), Some(src), Some(dst)) => Some(proxy_protocol::encode(&src, &dst, ver)?),
+            _ => None,
+        };
         let ctx = crate::plugin::Ctx {
             proxy_name: &meta.wire_proxy_name,
             src: meta.src,
             dns_server: &cfg.dns_server,
+            proxy_header,
         };
         // 插件路径没有 relay_between 的收尾 shutdown：用 wrapper 保证 QUIC
         // 上最后一段响应先 finish/flush，再释放 endpoint。

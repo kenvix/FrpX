@@ -406,20 +406,33 @@ async fn work_conn_flow(
         debug!(proxy = %start.proxy_name, "工作连接交给插件处理");
         // 真实客户端地址来自服务端下发的 `src_addr/src_port`：只有它能写进
         // `X-Forwarded-For`（工作连接的对端是 frps 自己，那是 `127.0.0.1`）。
-        let src = if start.src_addr.is_empty() || start.src_port == 0 {
-            None
+        //
+        // 配了 `proxyProtocolVersion` 时还要把 PROXY 头一并构造好交给插件：
+        // 官方 `HandleTCPWorkConnection` 先建 `connInfo.ProxyProtocolHeader`
+        // 再调插件 `Handle`，`unix_domain_socket` / `tls2raw` 会把它写给自己
+        // 的本地上游。普通 TCP 转发不会用 Ctx 里的头，后面仍走原来的
+        // `build_proxy_header` 分支（两条路径共用同一份编码/解析逻辑）。
+        let (src, proxy_header) = if start.src_addr.is_empty() || start.src_port == 0 {
+            (None, None)
+        } else if let Some(ver) = proxy.proxy_protocol_version() {
+            let (src, _dst, head) = build_proxy_header(&start, ver, &link.cfg.dns_server).await?;
+            (Some(src), Some(head))
         } else {
-            nfrp_common::dns::resolve_addr_with(
-                &link.cfg.dns_server,
-                &format!("{}:{}", start.src_addr, start.src_port),
+            (
+                nfrp_common::dns::resolve_addr_with(
+                    &link.cfg.dns_server,
+                    &format!("{}:{}", start.src_addr, start.src_port),
+                )
+                .await
+                .ok(),
+                None,
             )
-            .await
-            .ok()
         };
         let ctx = plugin::Ctx {
             proxy_name: &start.proxy_name,
             src,
             dns_server: &link.cfg.dns_server,
+            proxy_header,
         };
         // 插件分支同样要经过 leftover 还原、加解密与代理级限流：原先它在
         // 这些步骤之前就 return，插件代理的 bandwidthLimit 等于没配。

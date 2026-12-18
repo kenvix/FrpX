@@ -49,3 +49,10 @@ tracing = { workspace = true }
 [dev-dependencies]
 # 单元测试里构造面板下发的 ServerCmd（里面带 serde_json::Value）
 serde_json = { workspace = true }
+
+# Windows 的 unix_domain_socket 插件：tokio 的 UnixStream 只有 Unix 版，
+# 用 socket2 连接 Windows 10+ 的 AF_UNIX（Winsock 原生支持），再包成 Tokio
+# TcpStream 注册进 reactor（见 client/src/plugin.rs 的
+# `connect_unix_socket_windows` 与对应回归测试）。
+[target.'cfg(windows)'.dependencies]
+socket2 = { workspace = true }

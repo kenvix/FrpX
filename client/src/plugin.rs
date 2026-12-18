@@ -9,7 +9,7 @@
 //! 这是官方 frp 的 `plugin = "..."`。已实现官方 0.71 的 **9 个普通插件**：
 //!
 //! * 正向代理类：`http_proxy`、`socks5`
-//! * 静态资源类：`static_file`、`unix_domain_socket`（仅 Unix）
+//! * 静态资源类：`static_file`、`unix_domain_socket`（Unix / Windows AF_UNIX）
 //! * HTTP 桥接类：`http2http`、`http2https`、`https2http`、`https2https`、`tls2raw`
 //!   （见 [`crate::plugin_bridge`]）
 //! * 官方 0.72 的 `virtual_net` 插件由 **NFrp 原生 VirtualNet** 承载
@@ -45,6 +45,14 @@ pub struct Ctx<'a> {
     /// resolver，这些查找同样生效；这里必须一路传到插件内部，否则只在
     /// 自定义 DNS 里可解析的插件上游会连接失败。
     pub dns_server: &'a str,
+    /// 已经按 `proxyProtocolVersion` 构造好的 PROXY 头（v1 / v2）。
+    ///
+    /// 对应官方 `connInfo.ProxyProtocolHeader`：`unix_domain_socket` 与
+    /// `tls2raw` 在拨通自己的本地上游后、转发业务字节之前，把这个头写给
+    /// **上游**（而不是工作连接）。没有配置 `proxyProtocolVersion`、或服务端
+    /// 没下发来源地址时为 `None`。普通 TCP 转发不用这个字段（`work_conn`
+    /// 自己调用 `build_proxy_header`）。
+    pub proxy_header: Option<Vec<u8>>,
 }
 
 /// 一个客户端插件。
@@ -63,8 +71,8 @@ pub enum Plugin {
     },
     /// HTTP 桥接：`http2http` / `http2https` / `https2http` / `https2https` / `tls2raw`。
     Bridge(crate::plugin_bridge::Bridge),
-    /// Unix 域套接字（仅 Unix 平台）。
-    #[cfg(unix)]
+    /// Unix 域套接字。Unix 走 `tokio::net::UnixStream`，Windows 10+ 走
+    /// socket2 的 AF_UNIX（见 [`connect_unix_socket_windows`]）。
     UnixSocket(PathBuf),
     /// 官方 `virtual_net` 插件。数据面由原生 VirtualNet 承载（见模块注释）；
     /// 命中普通 stcp 工作连接时给出清晰的错误，而不是静默转发或报“未知插件”。
@@ -109,16 +117,10 @@ impl Plugin {
                         "插件 unix_domain_socket 必须配置 plugin_local_path（套接字路径）"
                     )));
                 }
-                #[cfg(unix)]
-                {
-                    Ok(Plugin::UnixSocket(PathBuf::from(&p.plugin_local_path)))
-                }
-                #[cfg(not(unix))]
-                {
-                    Err(anyhow!(
-                        "unix_domain_socket 插件只能在 Unix / Linux / macOS 上使用（当前是 Windows）"
-                    ))
-                }
+                // 官方 frpc 的 `unix_domain_socket` 插件没有 OS 构建约束：
+                // Go 1.20+ 的 `net.DialUnix` 在 Windows 10+ 上同样走 AF_UNIX。
+                // 所以这里不再按平台拒绝；连接实现在 `serve` 里按平台分流。
+                Ok(Plugin::UnixSocket(PathBuf::from(&p.plugin_local_path)))
             }
             "http2http" | "http2https" | "https2http" | "https2https" | "tls2raw" => {
                 cached_bridge_plugin(kind.as_str(), p)
@@ -168,11 +170,41 @@ impl Plugin {
             Plugin::Bridge(b) => b.serve(stream, leftover, ctx).await.inspect_err(|e| {
                 crate::plugin_bridge::log_failure(ctx.proxy_name, e);
             }),
-            #[cfg(unix)]
             Plugin::UnixSocket(path) => {
+                // Unix 保持 `tokio::net::UnixStream`；Windows 没有 tokio 的
+                // UnixStream，用 socket2 连上 AF_UNIX 后包成 Tokio TcpStream。
+                #[cfg(unix)]
                 let mut sock = tokio::net::UnixStream::connect(unix_socket_target(&path).as_ref())
                     .await
                     .with_context(|| format!("连接 Unix 套接字 {} 失败", path.display()))?;
+                #[cfg(windows)]
+                let mut sock = connect_unix_socket_windows(&path)
+                    .await
+                    .with_context(|| format!("连接 Unix 套接字 {} 失败", path.display()))?;
+                #[cfg(not(any(unix, windows)))]
+                {
+                    let _ = &path;
+                    return Err(anyhow!(
+                        "当前平台既不是 Unix 也不是 Windows，无法使用 AF_UNIX 套接字"
+                    ));
+                }
+                // 官方 `UnixDomainSocketPlugin.Handle` 在 `net.DialUnix` 成功
+                // 之后立刻写 `connInfo.ProxyProtocolHeader`，再开始对拷；头由
+                // 上层按 `proxyProtocolVersion` + `StartWorkConn.src/dst` 构造
+                // （见 `work_conn` 的 PROXY 分支与 p2p 的 `meta`）。PROXY 头必须
+                // 写给**本地上游**（UDS 这一侧），不能写给工作连接。
+                // 先写头还是先拼 leftover 不影响顺序：leftover 只会由后续
+                // `relay_between` 读出来，排在头之后。
+                if let Some(head) = ctx.proxy_header.as_deref() {
+                    sock.write_all(head)
+                        .await
+                        .context("向 Unix 套接字写 PROXY 头失败")?;
+                    debug!(
+                        proxy = %ctx.proxy_name,
+                        bytes = head.len(),
+                        "已向 Unix 套接字发送 PROXY 协议头"
+                    );
+                }
                 // `StartWorkConn` 的读取可能把用户首包一起读进 `leftover`；直接
                 // relay 裸流会把它丢掉（TLS ClientHello / HTTP 请求头 / SSH banner
                 // 都会被截断）。先把它拼回工作流的最前面，与其他插件分支保持一致。
@@ -356,6 +388,39 @@ fn unix_socket_target(path: &Path) -> std::borrow::Cow<'_, Path> {
         }
     }
     std::borrow::Cow::Borrowed(path)
+}
+
+/// Windows 上连接 AF_UNIX 流套接字，并包成 Tokio 的 `TcpStream`。
+///
+/// Tokio 的 `UnixStream` 目前只在 Unix 上提供（mio 的 Unix 套接字实现）。
+/// Windows 10+ 的 AF_UNIX `SOCK_STREAM` 与 TCP 共用 Winsock 句柄，mio 在
+/// Windows 上的 IOCP / AFD 轮询对它同样适用；`tokio::net::TcpStream::from_std`
+/// 只是把句柄注册进 reactor，读写走 `recv` / `send`、关闭走 `shutdown`，都不
+/// 依赖地址族（本机 Windows 11 实测可用，见
+/// `unix_domain_socket_windows_writes_proxy_v2_then_relays`）。
+/// 连接本身是同步的（AF_UNIX 不涉及网络往返），放进 `spawn_blocking` 避免
+/// 占用运行时线程。
+#[cfg(windows)]
+async fn connect_unix_socket_windows(path: &Path) -> std::io::Result<tokio::net::TcpStream> {
+    use std::os::windows::io::{FromRawSocket, IntoRawSocket};
+
+    let path = path.to_path_buf();
+    let sock = tokio::task::spawn_blocking(move || -> std::io::Result<socket2::Socket> {
+        let sock = socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None)?;
+        // `SockAddr::unix` 在 Windows 上按 UTF-8 路径构造 `sockaddr_un`。
+        sock.connect(&socket2::SockAddr::unix(&path)?)?;
+        Ok(sock)
+    })
+    .await
+    .map_err(|e| std::io::Error::other(format!("AF_UNIX 连接任务失败：{e}")))??;
+
+    sock.set_nonblocking(true)?;
+    let raw = sock.into_raw_socket();
+    // SAFETY: `raw` 是刚连上的 AF_UNIX `SOCK_STREAM` Winsock 句柄。Windows 上
+    // `std::net::TcpStream` 只是该句柄的薄包装；`from_raw_socket` 接管所有权，
+    // 之后由 `TcpStream` 关闭。调用前已设为非阻塞。
+    let std_stream = unsafe { std::net::TcpStream::from_raw_socket(raw) };
+    tokio::net::TcpStream::from_std(std_stream)
 }
 
 /// 带预读缓冲的读写器：握手阶段读出来的多余字节要还给后续流程。
@@ -923,12 +988,11 @@ mod tests {
             if k.contains("static") || k.contains("unix") || k.contains("Static") {
                 p.plugin_local_path = "/tmp/x".into();
             }
-            // Windows 上 unix_domain_socket 明确报错（而不是悄悄降级）
+            // Windows 10+ 也支持 AF_UNIX：unix_domain_socket 必须和 Unix 一样
+            // 被识别、构造成功（而不是被平台门禁直接拒掉）。
             let r = Plugin::from_proxy(&p);
             assert!(r.is_some(), "{k} 应被识别");
-            if k.eq_ignore_ascii_case("unix_domain_socket") && cfg!(windows) {
-                assert!(r.unwrap().is_err(), "Windows 上必须明确报错");
-            }
+            assert!(r.unwrap().is_ok(), "{k} 配置齐全时应可构造");
         }
     }
 
@@ -1349,6 +1413,7 @@ mod tests {
                 proxy_name: "http-proxy-dns",
                 src: None,
                 dns_server: &dns_server,
+                proxy_header: None,
             };
             plugin.serve(Box::pin(stream), Vec::new(), &ctx).await
         });
@@ -1414,6 +1479,7 @@ mod tests {
                 proxy_name: "socks5-dns",
                 src: None,
                 dns_server: &dns_server,
+                proxy_header: None,
             };
             plugin.serve(Box::pin(stream), Vec::new(), &ctx).await
         });
@@ -1508,6 +1574,7 @@ mod tests {
                 proxy_name: "uds-test",
                 src: None,
                 dns_server: "",
+                proxy_header: None,
             };
             plugin.serve(Box::pin(stream), b"ping".to_vec(), &ctx).await
         });
@@ -1621,6 +1688,7 @@ mod tests {
                 proxy_name: "uds-abs-test",
                 src: None,
                 dns_server: "",
+                proxy_header: None,
             };
             plugin.serve(Box::pin(stream), b"ping".to_vec(), &ctx).await
         });
@@ -1636,6 +1704,221 @@ mod tests {
             .expect("serve 任务不应 panic")
             .expect("serve 应当成功");
         accept.await.unwrap();
+    }
+
+    /// Unix：配置了 `proxyProtocolVersion` 时必须先把 PROXY 头写进**本地上游**
+    /// （Unix 套接字），再转发 leftover / 业务数据 —— 官方
+    /// `UnixDomainSocketPlugin.Handle` 的行为（此前 NFRP 完全没写）。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_domain_socket_plugin_writes_proxy_header_before_leftover() {
+        use std::time::{Duration, SystemTime, UNIX_EPOCH};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::UnixListener;
+
+        let base = if Path::new("/tmp").is_dir() {
+            PathBuf::from("/tmp")
+        } else {
+            std::env::temp_dir()
+        };
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = base.join(format!("nfrp-uds-proxy-{}-{unique}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("app.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+
+        let src: SocketAddr = "203.0.113.7:4321".parse().unwrap();
+        let dst: SocketAddr = "127.0.0.1:18080".parse().unwrap();
+        let header = nfrp_common::proxy_protocol::encode(&src, &dst, "v2").unwrap();
+        let expected_header = header.clone();
+        let expected_len = expected_header.len();
+        let payload = b"pingpong"; // leftover `ping` + 用户数据 `pong`
+
+        let (got_tx, got_rx) = tokio::sync::oneshot::channel();
+        let accept = tokio::spawn(async move {
+            let (mut conn, _) = listener.accept().await.unwrap();
+            let mut got = vec![0u8; expected_len + payload.len()];
+            conn.read_exact(&mut got).await.unwrap();
+            conn.write_all(b"pong").await.unwrap();
+            conn.shutdown().await.unwrap();
+            let _ = got_tx.send(got);
+        });
+
+        let (mut peer, stream) = tokio::io::duplex(1024);
+        peer.write_all(b"pong").await.unwrap();
+        peer.shutdown().await.unwrap();
+
+        let plugin = Plugin::from_proxy(&ProxyConfig {
+            name: "uds-proxy-test".into(),
+            proxy_type: "tcp".into(),
+            plugin: "unix_domain_socket".into(),
+            plugin_local_path: path.to_string_lossy().into_owned(),
+            ..Default::default()
+        })
+        .expect("配了插件就要有结果")
+        .expect("unix_domain_socket 应可构造");
+        assert!(matches!(plugin, Plugin::UnixSocket(_)));
+
+        let serve = tokio::spawn(async move {
+            let ctx = Ctx {
+                proxy_name: "uds-proxy-test",
+                src: Some(src),
+                dns_server: "",
+                proxy_header: Some(header),
+            };
+            plugin.serve(Box::pin(stream), b"ping".to_vec(), &ctx).await
+        });
+
+        let got = tokio::time::timeout(Duration::from_secs(5), got_rx)
+            .await
+            .expect("Unix 套接字对端应在 5 秒内收到数据")
+            .expect("对端通道关闭");
+        assert_eq!(
+            &got[..expected_header.len()],
+            &expected_header[..],
+            "UDS 对端必须先收到 PROXY v2 头"
+        );
+        assert_eq!(
+            &got[expected_header.len()..],
+            &payload[..],
+            "PROXY 头之后必须是 leftover + 业务数据"
+        );
+        let (decoded, n) = nfrp_common::proxy_protocol::decode_v2(&got).unwrap();
+        assert_eq!(n, expected_len);
+        assert_eq!(decoded.src(), Some(src));
+        assert_eq!(decoded.dst(), Some(dst));
+
+        let mut reply = [0u8; 4];
+        tokio::time::timeout(Duration::from_secs(5), peer.read_exact(&mut reply))
+            .await
+            .expect("等待 UDS 回包超时")
+            .expect("读取 UDS 回包失败");
+        assert_eq!(&reply, b"pong");
+
+        tokio::time::timeout(Duration::from_secs(5), serve)
+            .await
+            .expect("relay 应在 5 秒内结束")
+            .expect("serve 任务不应 panic")
+            .expect("serve 应当成功");
+        accept.await.unwrap();
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    /// Windows 10+ 的 AF_UNIX：`unix_domain_socket` 必须被接受、真正拨通 UDS，
+    /// 并像官方 `UnixDomainSocketPlugin` 一样先把 PROXY v2 头写给本地上游，再
+    /// 转发 leftover + 用户字节。
+    ///
+    /// Windows 上 tokio 没有 `UnixListener`，这里用 socket2 起一个阻塞的 AF_UNIX
+    /// 回显端；客户端走真实的 `Plugin::from_proxy` + `serve` 路径。
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn unix_domain_socket_windows_writes_proxy_v2_then_relays() {
+        use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("nfrp-uds-win-{}-{unique}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("app.sock");
+
+        let listener = socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None)
+            .expect("创建 AF_UNIX 监听套接字");
+        listener
+            .bind(&socket2::SockAddr::unix(&path).expect("AF_UNIX 地址"))
+            .expect("绑定 AF_UNIX 路径");
+        listener.listen(1).expect("监听 AF_UNIX");
+
+        let src: SocketAddr = "203.0.113.7:4321".parse().unwrap();
+        let dst: SocketAddr = "127.0.0.1:18080".parse().unwrap();
+        let header = nfrp_common::proxy_protocol::encode(&src, &dst, "v2").unwrap();
+        let expected_header = header.clone();
+        let payload = b"pingpong"; // leftover `ping` + 用户数据 `pong`
+
+        let (got_tx, got_rx) = tokio::sync::oneshot::channel();
+        let accept = tokio::task::spawn_blocking(move || {
+            use std::io::{Read, Write};
+
+            let (mut conn, _) = listener.accept().expect("accept AF_UNIX");
+            let mut head = [0u8; 16];
+            conn.read_exact(&mut head).expect("读 PROXY v2 固定部");
+            let addr_len = u16::from_be_bytes([head[14], head[15]]) as usize;
+            let mut got = head.to_vec();
+            got.resize(16 + addr_len + payload.len(), 0);
+            conn.read_exact(&mut got[16..])
+                .expect("读 PROXY v2 地址块与业务数据");
+            conn.write_all(b"pong").expect("写回包");
+            conn.shutdown(std::net::Shutdown::Both).ok();
+            let _ = got_tx.send(got);
+        });
+
+        let (mut peer, stream) = tokio::io::duplex(1024);
+        peer.write_all(b"pong").await.unwrap();
+        peer.shutdown().await.unwrap();
+
+        let plugin = Plugin::from_proxy(&ProxyConfig {
+            name: "uds-win-test".into(),
+            proxy_type: "tcp".into(),
+            plugin: "unix_domain_socket".into(),
+            plugin_local_path: path.to_string_lossy().into_owned(),
+            ..Default::default()
+        })
+        .expect("配了插件就要有结果")
+        .expect("Windows 上必须接受 unix_domain_socket");
+        assert!(matches!(plugin, Plugin::UnixSocket(_)));
+
+        let serve = tokio::spawn(async move {
+            let ctx = Ctx {
+                proxy_name: "uds-win-test",
+                src: Some(src),
+                dns_server: "",
+                proxy_header: Some(header),
+            };
+            plugin.serve(Box::pin(stream), b"ping".to_vec(), &ctx).await
+        });
+
+        let got = tokio::time::timeout(Duration::from_secs(10), got_rx)
+            .await
+            .expect("AF_UNIX 后端应在 10 秒内收到数据")
+            .expect("AF_UNIX 后端通道关闭");
+        assert_eq!(
+            &got[..expected_header.len()],
+            &expected_header[..],
+            "UDS 后端必须先收到 PROXY v2 头"
+        );
+        assert_eq!(
+            &got[expected_header.len()..],
+            &payload[..],
+            "PROXY 头之后必须是 leftover + 业务数据"
+        );
+        let (decoded, n) = nfrp_common::proxy_protocol::decode_v2(&got).unwrap();
+        assert_eq!(n, expected_header.len());
+        assert_eq!(decoded.src(), Some(src));
+        assert_eq!(decoded.dst(), Some(dst));
+
+        let mut reply = [0u8; 4];
+        tokio::time::timeout(Duration::from_secs(5), peer.read_exact(&mut reply))
+            .await
+            .expect("等待 UDS 回包超时")
+            .expect("读取 UDS 回包失败");
+        assert_eq!(&reply, b"pong");
+
+        tokio::time::timeout(Duration::from_secs(5), serve)
+            .await
+            .expect("relay 应在 5 秒内结束")
+            .expect("serve 任务不应 panic")
+            .expect("serve 应当成功");
+        accept.await.unwrap();
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir(&dir);
     }
 
     // -----------------------------------------------------------------------
