@@ -735,6 +735,16 @@ fn reapply_startup_filters(cfg: &mut ClientConfig) {
     cfg.apply_enabled_filter();
 }
 
+/// 一个访客任务的完整生命周期句柄：外层 `visitor::run_tracked` 任务 + 它
+/// 登记到 [`visitor::VisitorAuxTasks`] 的 keepTunnelOpen 等附属任务。
+///
+/// 只存 `run` 的 `JoinHandle` 不够：`keepTunnelOpen` worker 是独立 tokio
+/// 任务，abort 外层 listener 不会结束它，旧 worker 会继续用旧目标打洞。
+struct VisitorTask {
+    run: tokio::task::JoinHandle<()>,
+    aux: Arc<visitor::VisitorAuxTasks>,
+}
+
 /// 启动一批 visitor 任务（启动路径与 reload 重启 visitor 共用）。
 ///
 /// visitor 在登录**之前**就启动：不能把此时的 `wire_user()` 拍成快照。
@@ -744,7 +754,7 @@ fn spawn_visitors(
     cfg: &Arc<ClientConfig>,
     visitors: &[VisitorConfig],
     session_rx: &tokio::sync::watch::Receiver<Option<Arc<ClientSession>>>,
-) -> Vec<tokio::task::JoinHandle<()>> {
+) -> Vec<VisitorTask> {
     visitors
         .iter()
         .map(|v| {
@@ -753,24 +763,47 @@ fn spawn_visitors(
             let v = v.clone();
             let user = cfg.clone();
             let dns_server = cfg.dns_server.clone();
-            tokio::spawn(async move {
-                if let Err(e) = visitor::run(rx, v, user, dns_server).await {
+            // worker 的 JoinHandle 由 run_tracked 登记到 aux；reload 时 main
+            // 先停外层 run 任务，再 stop_all（abort + await）附属任务。
+            let aux = Arc::new(visitor::VisitorAuxTasks::default());
+            let run_aux = Arc::clone(&aux);
+            let run = tokio::spawn(async move {
+                if let Err(e) = visitor::run_tracked(rx, v, user, dns_server, run_aux).await {
                     error!("visitor [{name}] 退出：{e:#}");
                 }
-            })
+            });
+            VisitorTask { run, aux }
         })
         .collect()
 }
 
 /// 停掉全部 visitor 任务并等它们收尾（reload 换 visitor 配置时用）。
 ///
-/// `abort` 后必须 `await`：旧任务的本地监听 socket 要等任务真正被 drop 后才
-/// 释放，立刻按新配置重新 bind 同一端口时否则可能撞 "address in use"。
-async fn stop_visitor_tasks(tasks: &mut Vec<tokio::task::JoinHandle<()>>) {
+/// 每个 visitor 由外层 `run` 任务 + 其 `VisitorAuxTasks`（keepTunnelOpen
+/// worker 等）组成；两边都要 abort + await：只停 `run` 会让 worker 继续用
+/// 旧配置打洞/重试。`abort` 后必须 `await`：旧任务的本地监听 socket 要等
+/// 任务真正被 drop 后才释放，立刻按新配置重新 bind 同一端口时否则可能撞
+/// "address in use"。
+async fn stop_visitor_tasks(tasks: &mut Vec<VisitorTask>) {
     for task in tasks.drain(..) {
-        task.abort();
-        let _ = task.await;
+        task.run.abort();
+        let _ = task.run.await;
+        // 等外层 run 任务结束后再停 aux：run 首次被 poll 时才会登记 worker，
+        // 先 await run 可避免与它登记 worker 的窗口竞争；之后 stop_all 会
+        // abort 并 await 所有仍在运行的 keepalive worker。
+        task.aux.stop_all().await;
     }
+}
+
+/// reload 的 visitor 重启路径：先停旧任务（含 keepalive worker）再按新配置启动。
+async fn restart_visitor_tasks(
+    tasks: &mut Vec<VisitorTask>,
+    cfg: &Arc<ClientConfig>,
+    visitors: &[VisitorConfig],
+    session_rx: &tokio::sync::watch::Receiver<Option<Arc<ClientSession>>>,
+) {
+    stop_visitor_tasks(tasks).await;
+    *tasks = spawn_visitors(cfg, visitors, session_rx);
 }
 
 /// 处理一条 admin reload 请求，并在需要时重启 visitor 任务；返回是否需要
@@ -787,7 +820,7 @@ async fn apply_reload_request(
     store: &Arc<store::Store>,
     hub: Option<&Arc<web::Hub>>,
     current_visitors: &mut Vec<VisitorConfig>,
-    visitor_tasks: &mut Vec<tokio::task::JoinHandle<()>>,
+    visitor_tasks: &mut Vec<VisitorTask>,
     session_rx: &tokio::sync::watch::Receiver<Option<Arc<ClientSession>>>,
 ) -> reload::ReloadDisposition {
     let disposition = reload::handle_request(
@@ -803,8 +836,7 @@ async fn apply_reload_request(
     )
     .await;
     if disposition.restart_visitors {
-        stop_visitor_tasks(visitor_tasks).await;
-        *visitor_tasks = spawn_visitors(cfg, current_visitors, session_rx);
+        restart_visitor_tasks(visitor_tasks, cfg, current_visitors, session_rx).await;
     }
     disposition
 }
@@ -939,5 +971,149 @@ mod startup_tests {
             10,
             "dialServerTimeout = 0（不设拨号超时）时登录阶段仍要死线"
         );
+    }
+
+    /// Round 25：visitor-only reload/移除不能只 abort 外层 run 任务：
+    /// keepTunnelOpen worker 是独立 tokio 任务，必须随 visitor 一起 abort + await。
+    /// 这里走 `restart_visitor_tasks`（`apply_reload_request` 的 visitor 分支），
+    /// 用 tokio 的 `num_alive_tasks` 验证重载不遗留旧 worker、移除后回到基线 0。
+    #[tokio::test]
+    async fn round25_visitor_reload_stops_keep_tunnel_open_workers() {
+        fn alive() -> usize {
+            tokio::runtime::Handle::current()
+                .metrics()
+                .num_alive_tasks()
+        }
+        async fn wait_alive(target: usize) -> usize {
+            let mut current = alive();
+            for _ in 0..200 {
+                current = alive();
+                if current >= target {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            current
+        }
+
+        let before = alive();
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("reserve port");
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+        let cfg = Arc::new(ClientConfig {
+            visitors: vec![VisitorConfig {
+                name: "r25-reload-keepalive".into(),
+                visitor_type: "xtcp".into(),
+                server_name: "target".into(),
+                secret_key: "reload-sk".into(),
+                keep_tunnel_open: true,
+                bind_addr: "127.0.0.1".into(),
+                bind_port: i32::from(port),
+                min_retry_interval: 60,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let (_session_tx, session_rx) =
+            tokio::sync::watch::channel::<Option<Arc<ClientSession>>>(None);
+        let mut tasks = spawn_visitors(&cfg, &cfg.visitors, &session_rx);
+        let during = wait_alive(before + 2).await;
+        assert_eq!(
+            during,
+            before + 2,
+            "visitor reload 前应有两个任务：外层 run + keepTunnelOpen worker"
+        );
+
+        // 1) visitor 配置改动（protocol quic -> kcp）触发 reload：重启后的任务
+        //    不得复用上一轮 worker（旧 worker 会让 alive_tasks 变成 before+3）。
+        let mut changed = cfg.visitors.clone();
+        changed[0].protocol = "kcp".into();
+        restart_visitor_tasks(&mut tasks, &cfg, &changed, &session_rx).await;
+        let mut after_reload = alive();
+        for _ in 0..200 {
+            after_reload = alive();
+            if after_reload == before + 2 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                after_reload = alive();
+                if after_reload == before + 2 {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            after_reload,
+            before + 2,
+            "reload 后不得遗留上一轮 keepTunnelOpen worker：alive_tasks before={before}, during={during}, after_reload={after_reload}"
+        );
+
+        // 2) reload 移除全部 visitor：alive_tasks 必须回落到基线（fresh runtime 为 0）。
+        restart_visitor_tasks(&mut tasks, &cfg, &[], &session_rx).await;
+        let after_removal = alive();
+        eprintln!(
+            "round25 visitor reload alive_tasks: before={before}, during={during}, after_reload={after_reload}, after_removal={after_removal}"
+        );
+        assert_eq!(
+            after_removal, before,
+            "移除 visitor 后 alive_tasks 必须回落（fresh runtime 为 0）：before={before}, after_removal={after_removal}"
+        );
+        assert!(tasks.is_empty(), "移除后不应残留 visitor 任务句柄");
+    }
+
+    /// Round 25：bindPort = -1 的 xtcp visitor 没有本地 listener，run 任务会
+    /// 立即返回；keepTunnelOpen worker 仍由 VisitorTask.aux 持有，reload/移除时
+    /// 必须被 stop_visitor_tasks abort+await，而不是泄漏到下一次配置。
+    #[tokio::test]
+    async fn round25_bind_port_negative_keepalive_worker_is_stopped_by_visitor_tasks() {
+        fn alive() -> usize {
+            tokio::runtime::Handle::current()
+                .metrics()
+                .num_alive_tasks()
+        }
+        let before = alive();
+        let cfg = Arc::new(ClientConfig {
+            visitors: vec![VisitorConfig {
+                name: "r25-keepalive-no-listen".into(),
+                visitor_type: "xtcp".into(),
+                server_name: "target".into(),
+                secret_key: "keepalive-sk".into(),
+                keep_tunnel_open: true,
+                bind_port: -1,
+                min_retry_interval: 60,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let (_session_tx, session_rx) =
+            tokio::sync::watch::channel::<Option<Arc<ClientSession>>>(None);
+        let mut tasks = spawn_visitors(&cfg, &cfg.visitors, &session_rx);
+        let mut during = alive();
+        for _ in 0..200 {
+            during = alive();
+            if tasks[0].run.is_finished() && during == before + 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            tasks[0].run.is_finished(),
+            "bindPort=-1 的 xtcp visitor 外层 run 任务应已返回（worker 由 aux 跟踪）"
+        );
+        assert_eq!(
+            during,
+            before + 1,
+            "run 返回后 keepTunnelOpen worker 仍应存活：alive_tasks before={before}, during={during}"
+        );
+
+        stop_visitor_tasks(&mut tasks).await;
+        let after = alive();
+        eprintln!(
+            "round25 bind_port=-1 reload alive_tasks: before={before}, during={during}, after={after}"
+        );
+        assert_eq!(
+            after, before,
+            "移除/重载 bindPort=-1 visitor 后 keepTunnelOpen worker 必须退出：alive_tasks before={before}, during={during}, after={after}"
+        );
+        assert!(tasks.is_empty());
     }
 }
