@@ -156,6 +156,33 @@ pub(crate) async fn current_credential(
     })
 }
 
+/// 初始注册窗口的两个独立时限。
+///
+/// 旧实现只有一个 15 秒的「等不到下一条回执」窗口，且从**开始写**就起算：
+/// 大 `NewProxy` 在慢速 / 堵塞的上行上还没写完就先超时了。拆成两个：
+///
+/// * `reply`：写缓冲排空（或有写入进展 / 收到事件）后，等待下一条
+///   `NewProxyResp` / 控制事件的空闲时限；
+/// * `write_stall`：outbox 里还有数据、但连续这么久没有任何写入进展，
+///   才判定为写停滞（慢但一直在动的上行不会因此被断开）。
+///
+/// 生产默认回执 15s、写停滞 30s（写停滞含 TCP 重传退避，给慢链路更宽余量，
+/// 但仍是一个独立的上界）；单测可以缩短，以真实 socket 验证停滞与慢链路。
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RegisterTimeouts {
+    pub(crate) reply: Duration,
+    pub(crate) write_stall: Duration,
+}
+
+impl Default for RegisterTimeouts {
+    fn default() -> Self {
+        Self {
+            reply: Duration::from_secs(15),
+            write_stall: Duration::from_secs(30),
+        }
+    }
+}
+
 /// 一次控制会话需要的全部外部依赖。
 ///
 /// 打成一个结构体而不是摊成八个参数：会话每重连一次就要跑一遍，
@@ -173,6 +200,8 @@ pub(crate) struct SessionDeps {
     /// 上次登录成功时服务端下发的 run_id；下次连控制连接时放进 Login.run_id，
     /// 让服务端像官方 frps 一样替换仍半开的旧会话。
     pub(crate) previous_run_id: Arc<std::sync::Mutex<Option<String>>>,
+    /// 初始注册窗口的回复 / 写停滞时限（生产用默认值，单测可缩短）。
+    pub(crate) register_timeouts: RegisterTimeouts,
 }
 
 /// 处理一条来自服务端的 NLink 扩展帧。
@@ -731,6 +760,7 @@ pub(crate) async fn run_session(deps: SessionDeps) -> Result<()> {
         proxies,
         hub,
         previous_run_id,
+        register_timeouts,
     } = deps;
     let server = format!("{}:{}", cfg.server_addr, cfg.server_port);
     // 登录阶段（拨号 + 握手 + 等 LoginResp）的墙钟上限。
@@ -951,25 +981,76 @@ pub(crate) async fn run_session(deps: SessionDeps) -> Result<()> {
         pending.insert(p.name.clone());
     }
 
-    // 与旧实现同样的「15 秒等不到下一条回执就判超时」语义；写缓冲推进的
-    // 1ms 轮询不算事件，只有真正读到控制消息 / 帧 / 健康翻转才重置窗口。
-    let mut reg_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    // 注册窗口的两个独立时限（见 [`RegisterTimeouts`]）：
+    // * `reply_deadline` 只在 outbox 排空 / 有写入进展 / 收到事件时（重新）
+    //   起算 —— 初始的大 `NewProxy` 还在写的时候，不拿回执窗口去卡它；
+    // * `write_deadline` 在 outbox 非空时计时，只在**写入有进展**时重置。
+    //   写不出去（socket 满）且一直没有进展时才报「写注册请求超时」，
+    //   不会把写停滞误报成等待 `NewProxyResp` 超时。
+    // 有效时限：outbox 还有数据 ⇒ 只看写停滞窗口（写不出去时回执窗口无从谈起）；
+    // outbox 排空后 ⇒ 只看回执窗口。
+    let reply_timeout = register_timeouts.reply;
+    let write_stall_timeout = register_timeouts.write_stall;
+    let register_timeout_error = |write_stalled: bool| -> anyhow::Error {
+        if write_stalled {
+            anyhow!("向服务端发送注册请求超时（{write_stall_timeout:?} 内没有写入进展）")
+        } else {
+            anyhow!("等待 NewProxyResp 超时")
+        }
+    };
+    let mut reply_deadline: Option<tokio::time::Instant> = None;
+    let mut write_deadline: Option<tokio::time::Instant> = None;
     loop {
         // 非阻塞推进注册发送缓冲：写不出去（socket 满）就先别死等写，
         // 转去读服务端回执 / 处理其它事件，下一轮再试写。
         if conn.has_buffered_output() {
-            let _ = conn.poll_flush_outbox()?;
+            let before = conn.buffered_output_remaining();
+            let drained = conn.poll_flush_outbox()?;
+            let after = conn.buffered_output_remaining();
+            let progressed = drained || after < before;
+            if progressed {
+                let now = tokio::time::Instant::now();
+                // 写入有进展 ⇒ 服务端已经能收到（至少一部分）请求：回执窗口
+                // 从现在重新起算；写停滞窗口也随进展重置。
+                reply_deadline = Some(now + reply_timeout);
+                write_deadline = Some(now + write_stall_timeout);
+            } else if write_deadline.is_none() {
+                // 第一次尝试就没写出去（socket 一开始就是满的）：只启用写
+                // 停滞窗口，不启用回执窗口。
+                write_deadline = Some(tokio::time::Instant::now() + write_stall_timeout);
+            }
+            if drained {
+                write_deadline = None;
+                reply_deadline = Some(tokio::time::Instant::now() + reply_timeout);
+            }
+        } else {
+            write_deadline = None;
+            if reply_deadline.is_none() {
+                reply_deadline = Some(tokio::time::Instant::now() + reply_timeout);
+            }
         }
         if pending.is_empty() && !conn.has_buffered_output() {
             break;
         }
-        let left = reg_deadline.saturating_duration_since(tokio::time::Instant::now());
+        let next_deadline = if conn.has_buffered_output() {
+            write_deadline
+        } else {
+            reply_deadline
+        };
+        let left = next_deadline
+            .expect("注册窗口仍在等待时至少应有一个截止时间")
+            .saturating_duration_since(tokio::time::Instant::now());
         if left.is_zero() {
-            bail!("等待 NewProxyResp 超时");
+            return Err(register_timeout_error(conn.has_buffered_output()));
         }
         let event = tokio::select! {
             ev = tokio::time::timeout(left, conn.recv_event()) => {
-                ev.context("等待 NewProxyResp 超时")??
+                match ev {
+                    Ok(res) => res.context("等待 NewProxyResp 超时")?,
+                    Err(_) => {
+                        return Err(register_timeout_error(conn.has_buffered_output()));
+                    }
+                }
             }
             Some(req) = async {
                 match punch_rx.as_mut() {
@@ -980,7 +1061,7 @@ pub(crate) async fn run_session(deps: SessionDeps) -> Result<()> {
                 // 注册等待期间 visitor 已经可能发起打洞：请求必须立刻发出去，
                 // 否则要等全部 NewProxyResp 到齐才开始走控制连接。
                 conn.send_msg(&req).await?;
-                reg_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+                reply_deadline = Some(tokio::time::Instant::now() + reply_timeout);
                 continue;
             }
             _ = health_rx.changed() => {
@@ -1003,7 +1084,7 @@ pub(crate) async fn run_session(deps: SessionDeps) -> Result<()> {
                     attempts.begin(name);
                 }
                 pending.extend(reg);
-                reg_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+                reply_deadline = Some(tokio::time::Instant::now() + reply_timeout);
                 continue;
             }
             // 写缓冲还没推完、且暂时没有可读事件：1ms 后重试非阻塞写。
@@ -1012,7 +1093,7 @@ pub(crate) async fn run_session(deps: SessionDeps) -> Result<()> {
                 continue;
             }
         };
-        reg_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        reply_deadline = Some(tokio::time::Instant::now() + reply_timeout);
         let msg = match event {
             nfrp_common::frp::conn::ConnEvent::Msg(m) => Some(*m),
             nfrp_common::frp::conn::ConnEvent::Closed => None,
@@ -1020,7 +1101,7 @@ pub(crate) async fn run_session(deps: SessionDeps) -> Result<()> {
                 // 注册窗口期内就可能收到身份令牌 / 续传回执，必须立刻处理：
                 // 令牌丢了会导致之后每一条工作连接都被服务端拒绝。
                 resumed |= handle_nlink_frame(&f, &nlink, &link, &run_id, &proxies, &health).await;
-                reg_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+                reply_deadline = Some(tokio::time::Instant::now() + reply_timeout);
                 continue;
             }
         };
@@ -1562,12 +1643,38 @@ mod tests {
         resume_ok: bool,
         restored: &[&str],
     ) -> FrpConn {
+        let (stream, _) = listener.accept().await.expect("假服务端 accept");
+        control_handshake_with_nlink(Box::pin(stream), run_id, resume_ok, restored).await
+    }
+
+    /// 同 [`accept_control_with_nlink`]，但服务端走 `tcpMux`（yamux）：
+    /// 握手在客户端打开的第一条 yamux 控制流上完成，返回的 `MuxAcceptor`
+    /// 必须由调用方保活（丢弃它不影响已接受的流，但不再接新流）。
+    async fn accept_control_with_nlink_mux(
+        listener: &tokio::net::TcpListener,
+        run_id: &str,
+        resume_ok: bool,
+        restored: &[&str],
+    ) -> (FrpConn, nfrp_common::frp::mux::MuxAcceptor) {
+        let (stream, _) = listener.accept().await.expect("假服务端 accept");
+        let mut acc = nfrp_common::frp::mux::serve(Box::pin(stream), None);
+        let ctrl = acc.accept().await.expect("应收到 yamux 控制流");
+        let conn = control_handshake_with_nlink(ctrl, run_id, resume_ok, restored).await;
+        (conn, acc)
+    }
+
+    /// 在任意已建立的流（裸 TCP / yamux 流）上完成假服务端握手并回 ResumeResp。
+    async fn control_handshake_with_nlink(
+        stream: nfrp_common::frp::stream::BoxStream,
+        run_id: &str,
+        resume_ok: bool,
+        restored: &[&str],
+    ) -> FrpConn {
         use nfrp_common::frp::conn::ServerAccept;
         use nfrp_common::nlink::frame::{Frame, FrameKind, TAG_DETAIL, TAG_OK};
 
-        let (stream, _) = listener.accept().await.expect("假服务端 accept");
         let accepted = conn::server_handshake_authz_ext(
-            Box::pin(stream),
+            stream,
             &nfrp_common::security::AuthProvider::Token(String::new()),
             run_id,
             |_| Ok(nfrp_common::security::Role::unrestricted()),
@@ -1739,6 +1846,7 @@ mod tests {
             proxies,
             hub: None,
             previous_run_id: Arc::new(std::sync::Mutex::new(None)),
+            register_timeouts: RegisterTimeouts::default(),
         }));
 
         // 前提：首轮把组里的两个成员都注册上去。
@@ -1923,6 +2031,7 @@ mod tests {
             proxies,
             hub: None,
             previous_run_id: Arc::new(std::sync::Mutex::new(None)),
+            register_timeouts: RegisterTimeouts::default(),
         }));
 
         // 1) 续传启动时：healthy-member 正常发 NewProxy；dead-member 不发
@@ -2113,6 +2222,7 @@ mod tests {
             proxies,
             hub: None,
             previous_run_id: Arc::new(std::sync::Mutex::new(None)),
+            register_timeouts: RegisterTimeouts::default(),
         }));
 
         let names = tokio::time::timeout(Duration::from_secs(10), &mut commit_rx)
@@ -2315,6 +2425,7 @@ mod tests {
             proxies,
             hub: None,
             previous_run_id: Arc::new(std::sync::Mutex::new(None)),
+            register_timeouts: RegisterTimeouts::default(),
         }));
 
         let names = tokio::time::timeout(Duration::from_secs(10), &mut commit_rx)
@@ -2515,6 +2626,7 @@ mod tests {
             proxies,
             hub: None,
             previous_run_id: Arc::new(std::sync::Mutex::new(None)),
+            register_timeouts: RegisterTimeouts::default(),
         }));
 
         let names = tokio::time::timeout(Duration::from_secs(10), &mut commit_rx)
@@ -2663,6 +2775,7 @@ mod tests {
             proxies,
             hub: None,
             previous_run_id: Arc::new(std::sync::Mutex::new(None)),
+            register_timeouts: RegisterTimeouts::default(),
         }));
 
         let mut saw_new_proxy = false;
@@ -2855,6 +2968,7 @@ mod tests {
             proxies,
             hub: None,
             previous_run_id: Arc::new(std::sync::Mutex::new(None)),
+            register_timeouts: RegisterTimeouts::default(),
         }));
 
         // 等到面板新增成功的回执（服务端任务随后立即触发 initial 的翻转）。
@@ -3071,6 +3185,7 @@ mod tests {
             proxies,
             hub: None,
             previous_run_id: Arc::new(std::sync::Mutex::new(None)),
+            register_timeouts: RegisterTimeouts::default(),
         }));
 
         let names = tokio::time::timeout(Duration::from_secs(10), &mut commit_rx)
@@ -3298,6 +3413,7 @@ mod tests {
             proxies,
             hub: None,
             previous_run_id: Arc::new(std::sync::Mutex::new(None)),
+            register_timeouts: RegisterTimeouts::default(),
         }));
 
         let names = tokio::time::timeout(Duration::from_secs(10), &mut commit_rx)
@@ -3425,6 +3541,7 @@ mod tests {
             proxies,
             hub: None,
             previous_run_id: Arc::new(std::sync::Mutex::new(None)),
+            register_timeouts: RegisterTimeouts::default(),
         }));
 
         let seen = tokio::time::timeout(Duration::from_secs(20), done_rx)
@@ -3570,6 +3687,7 @@ mod tests {
             proxies,
             hub: None,
             previous_run_id: Arc::new(std::sync::Mutex::new(None)),
+            register_timeouts: RegisterTimeouts::default(),
         }));
 
         let (closed, add_resp) = tokio::time::timeout(Duration::from_secs(10), server)
@@ -3737,6 +3855,7 @@ mod tests {
             proxies,
             hub: None,
             previous_run_id: Arc::new(std::sync::Mutex::new(None)),
+            register_timeouts: RegisterTimeouts::default(),
         }));
 
         let (closed, rollback_resp) = tokio::time::timeout(Duration::from_secs(10), server)
@@ -3834,6 +3953,7 @@ mod tests {
             proxies,
             hub: None,
             previous_run_id: Arc::new(std::sync::Mutex::new(None)),
+            register_timeouts: RegisterTimeouts::default(),
         }));
 
         let resp = tokio::time::timeout(Duration::from_secs(10), server)
@@ -3857,5 +3977,263 @@ mod tests {
 
         session.abort();
         let _ = session.await;
+    }
+
+    // -----------------------------------------------------------------------
+    // Round 19：注册窗口的回复截止时间不能把初始 outbox 的写入时间算进去
+    // -----------------------------------------------------------------------
+
+    /// 造一份 `count` 个 60 KB 长名字代理的 v2 注册配置（总 outbox 数 MB）。
+    ///
+    /// 单个 60 KB 名帧合法（< 65,536），多个帧加起来远超 yamux 单流 256 KiB
+    /// 流控窗口；这样对端只要不读控制流，写就一定会真正停滞。
+    #[allow(clippy::field_reassign_with_default)]
+    fn long_name_registration_cfg(port: u16, count: usize) -> Arc<ClientConfig> {
+        use nfrp_common::config::Protocol;
+
+        let mut cfg = ClientConfig::default();
+        cfg.server_addr = "127.0.0.1".into();
+        cfg.server_port = port;
+        cfg.tls_enable = false;
+        // 走生产默认的 tcpMux 路径：yamux 单流有 256 KiB 流控窗口，对端不读
+        // 时写会在窗口耗尽后真正 Pending（裸 TCP 在 Windows 上会把整份大
+        // outbox 一次性吞进 AFD 缓冲，测不出写停滞）。
+        cfg.tcp_mux = true;
+        cfg.pool_count = 0;
+        cfg.heartbeat_interval = 3600;
+        cfg.heartbeat_timeout = 7200;
+        cfg.user = "alice".into();
+        cfg.protocol = Protocol::FrpV2;
+        cfg.nlink.enable = true;
+        for i in 0..count {
+            let mut name = "x".repeat(59_997);
+            name.push_str(&format!("{i:03}"));
+            cfg.proxies.push(ProxyConfig {
+                name,
+                proxy_type: "tcp".into(),
+                local_addr: "127.0.0.1:1".into(),
+                remote_port: 0,
+                ..Default::default()
+            });
+        }
+        Arc::new(cfg)
+    }
+
+    fn spawn_session_with_timeouts(
+        cfg: Arc<ClientConfig>,
+        register_timeouts: RegisterTimeouts,
+    ) -> tokio::task::JoinHandle<Result<()>> {
+        let health = health::Monitor::detached();
+        let store = Arc::new(store::Store::from_config(&cfg).expect("store"));
+        let proxies = registry::ProxyTable::from_iter(cfg.proxies.iter().cloned());
+        let (session_tx, _session_rx) =
+            tokio::sync::watch::channel::<Option<Arc<ClientSession>>>(None);
+        tokio::spawn(run_session(SessionDeps {
+            cfg,
+            session_tx,
+            health,
+            logged_in_once: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            token_source: None,
+            store,
+            proxies,
+            hub: None,
+            previous_run_id: Arc::new(std::sync::Mutex::new(None)),
+            register_timeouts,
+        }))
+    }
+
+    /// Round 19 Finding 2（client-plugins-web）：对端不读（发送缓冲写满）时，
+    /// 注册窗口必须由**独立的写停滞上限**收尾，而不是 15 秒回执截止时间。
+    ///
+    /// 旧实现在初始 outbox flush 之前就开始算回执截止时间，写停滞会被误报成
+    /// 「等待 NewProxyResp 超时」；这里把回执时限设得比写停滞时限长，断言
+    /// 错误来自写停滞分支、且聚合耗时由写停滞上限决定。
+    #[tokio::test]
+    #[allow(clippy::field_reassign_with_default)]
+    async fn round19_stalled_registration_socket_hits_write_stall_bound() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (conn, _acc) =
+                accept_control_with_nlink_mux(&listener, "run-r19-stalled", false, &[]).await;
+            // 故意不读：客户端的初始 NewProxy outbox 写满 yamux 流控窗口后停住。
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            drop(conn);
+        });
+
+        let cfg = long_name_registration_cfg(port, 64);
+        let session = spawn_session_with_timeouts(
+            cfg,
+            RegisterTimeouts {
+                reply: Duration::from_secs(5),
+                write_stall: Duration::from_millis(250),
+            },
+        );
+
+        let started = tokio::time::Instant::now();
+        let result = tokio::time::timeout(Duration::from_secs(4), session)
+            .await
+            .expect("写停滞必须被上限收尾，不能挂到回执时限 / 永久等待")
+            .expect("会话任务 panic");
+        let err = result.expect_err("对端不读时注册必须失败");
+        let text = format!("{err:#}");
+        assert!(
+            text.contains("发送注册请求超时") && text.contains("没有写入进展"),
+            "应报独立的写停滞超时，而不是回执超时：{text}"
+        );
+        assert!(
+            !text.contains("等待 NewProxyResp 超时"),
+            "写停滞不能被误报成等待 NewProxyResp 超时：{text}"
+        );
+        assert!(
+            started.elapsed() >= Duration::from_millis(200),
+            "应在写停滞窗口（250ms）之后才判定失败，实际 {:?}",
+            started.elapsed()
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "写停滞应在远小于回执时限（5s）内收尾，实际 {:?}",
+            started.elapsed()
+        );
+
+        server.abort();
+        let _ = server.await;
+    }
+
+    /// Round 19 Finding 2（client-plugins-web）：初始 outbox 的写入耗时不能算进
+    /// 15 秒 `NewProxyResp` 回复窗口。
+    ///
+    /// 假服务端在握手后先停 800ms 不读（> 回执时限 500ms、< 写停滞 1000ms），
+    /// 再一口气把 64 条 `NewProxy` 读完并回执。旧逻辑会在 500ms 时按回执
+    /// 超时掐断；修复后写停滞上限撑住这段写阻塞，写入一有进展就重置回执
+    /// 截止时间，全部 64 条都应注册成功。
+    #[tokio::test]
+    #[allow(clippy::field_reassign_with_default)]
+    async fn round19_slow_registration_write_progress_resets_reply_deadline() {
+        use nfrp_common::frp::conn::ConnEvent;
+        use nfrp_common::frp::msg::NewProxyResp;
+
+        const PROXIES: usize = 64;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<usize>();
+        let server = tokio::spawn(async move {
+            let (mut conn, _acc) =
+                accept_control_with_nlink_mux(&listener, "run-r19-slow", false, &[]).await;
+            // 慢 / 堵塞的上行：先让客户端写满发送缓冲并等 800ms。
+            tokio::time::sleep(Duration::from_millis(800)).await;
+            let mut seen = 0usize;
+            let mut done_tx = Some(done_tx);
+            while seen < PROXIES {
+                match conn.recv_event().await {
+                    Ok(ConnEvent::Msg(m)) => {
+                        if let FrpMessage::NewProxy(np) = *m {
+                            conn.send_msg(&FrpMessage::NewProxyResp(NewProxyResp {
+                                proxy_name: np.proxy_name,
+                                remote_addr: "127.0.0.1:7000".into(),
+                                error: String::new(),
+                            }))
+                            .await
+                            .expect("回 NewProxyResp");
+                            seen += 1;
+                            if seen == PROXIES {
+                                if let Some(tx) = done_tx.take() {
+                                    let _ = tx.send(seen);
+                                }
+                            }
+                        }
+                    }
+                    Ok(ConnEvent::NLink(_)) => {}
+                    Ok(ConnEvent::Closed) => break,
+                    Err(e) => panic!("假服务端接收 NewProxy 出错：{e:#}"),
+                }
+            }
+        });
+
+        let cfg = long_name_registration_cfg(port, PROXIES);
+        let session = spawn_session_with_timeouts(
+            cfg,
+            RegisterTimeouts {
+                reply: Duration::from_millis(500),
+                write_stall: Duration::from_millis(1000),
+            },
+        );
+
+        let got = tokio::time::timeout(Duration::from_secs(8), done_rx)
+            .await
+            .expect("慢上行下 64 条长名字注册不应超时（写入耗时不应计入回执窗口）")
+            .expect("假服务端任务提前结束（客户端可能已按回执超时退出）");
+        assert_eq!(got, PROXIES, "64 条 NewProxy 必须全部送达并收到回执");
+
+        session.abort();
+        let _ = session.await;
+        server.abort();
+        let _ = server.await;
+    }
+
+    /// Round 19（cross-cutting #1）：初始 `NewProxy` 超过 v2 帧上限时，
+    /// `run_session` 必须在本地拿到编码错误并退出，而不是把超限帧写出去
+    /// 让服务端 `take_frame` 断开整条控制连接（旧缓冲编码路径没有上限检查）。
+    #[tokio::test]
+    #[allow(clippy::field_reassign_with_default)]
+    async fn round19_oversized_initial_new_proxy_is_rejected_locally() {
+        use nfrp_common::config::Protocol;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let conn = accept_control_with_nlink(&listener, "run-r19-oversized", false, &[]).await;
+            // 不读：只要客户端写出了超限帧，这里就会在服务端解析阶段断连。
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            drop(conn);
+        });
+
+        let mut cfg = ClientConfig::default();
+        cfg.server_addr = "127.0.0.1".into();
+        cfg.server_port = port;
+        cfg.tls_enable = false;
+        cfg.tcp_mux = false;
+        cfg.pool_count = 0;
+        cfg.heartbeat_interval = 3600;
+        cfg.heartbeat_timeout = 7200;
+        cfg.user = "alice".into();
+        cfg.protocol = Protocol::FrpV2;
+        cfg.nlink.enable = true;
+        cfg.proxies.push(ProxyConfig {
+            name: "big".into(),
+            proxy_type: "tcp".into(),
+            local_addr: "127.0.0.1:1".into(),
+            remote_port: 0,
+            annotations: std::collections::HashMap::from([("pad".into(), "x".repeat(70_000))]),
+            ..Default::default()
+        });
+        let cfg = Arc::new(cfg);
+
+        let session = spawn_session_with_timeouts(
+            cfg,
+            RegisterTimeouts {
+                reply: Duration::from_millis(500),
+                write_stall: Duration::from_millis(1000),
+            },
+        );
+        let started = tokio::time::Instant::now();
+        let err = tokio::time::timeout(Duration::from_secs(5), session)
+            .await
+            .expect("超限初始 NewProxy 必须在本地立刻报错，而不是写出后等回执")
+            .expect("会话任务 panic")
+            .expect_err("超过 v2 帧上限的初始 NewProxy 必须本地失败");
+        let text = format!("{err:#}");
+        assert!(
+            text.contains("v2 帧负载") && text.contains("超过上限 65536"),
+            "错误必须指出是 v2 帧超限（而不是服务端断连 / 回执超时）：{text}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "应在初始编码阶段立刻失败，不应等到回执 / 写停滞超时（实际 {:?}）",
+            started.elapsed()
+        );
+
+        server.abort();
+        let _ = server.await;
     }
 }

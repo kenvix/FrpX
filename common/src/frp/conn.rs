@@ -496,13 +496,7 @@ impl FrpConn {
         }
         // 发送端先按协议硬上限拦下来：`take_frame` 在接收端也会拒收超过
         // `MAX_FRAME_PAYLOAD` 的帧，若不先拦，对端会直接断开整条连接。
-        if payload.len() > wire::MAX_FRAME_PAYLOAD {
-            bail!(
-                "v2 帧负载 {} 字节超过上限 {}",
-                payload.len(),
-                wire::MAX_FRAME_PAYLOAD
-            );
-        }
+        check_v2_frame_payload(payload.len())?;
         let raw = wire::encode_frame(frame_type, payload);
         self.write_bytes(&raw).await
     }
@@ -827,10 +821,19 @@ impl FrpConn {
 
     /// 把一条**非 UDP** 消息编码成完整线上字节（含加密），用于注册窗口的
     /// 发送缓冲。与 [`FrpConn::send_msg`] 的 v1/v2 编码保持一致。
+    ///
+    /// **必须在入队前做与 [`FrpConn::write_frame`] / v1 接收端同样的上限检查**：
+    /// 否则注册窗口里的超大消息（例如接近 64 KiB 的初始 `NewProxy`）会被
+    /// 原样写出，对端解析时直接断开整条控制连接 —— 本端却以为已经发出，
+    /// 只能等注册超时后重连，报错点也被推迟到服务端。
+    ///
+    /// 未超限时 `send_msg` 才会把这里的字节追加进 `outbox`；返回 `Err` 时
+    /// `outbox` 保持原样，不会留下半条帧。
     fn encode_outbound_message(&mut self, m: &FrpMessage) -> Result<Vec<u8>> {
         let plain = match self.version {
             WireVersion::V2 => {
                 let payload = m.encode()?;
+                check_v2_frame_payload(payload.len())?;
                 wire::encode_frame(FRAME_MESSAGE, &payload)
             }
             WireVersion::V1 => {
@@ -840,7 +843,16 @@ impl FrpConn {
                         m.name()
                     )
                 })?;
-                v1::encode_msg(byte, &m.encode_body()?)
+                let body = m.encode_body()?;
+                let max_len = self.v1_max_msg_len.max(0) as usize;
+                if body.len() > max_len {
+                    bail!(
+                        "frp v1 消息长度 {} 超过上限 {}",
+                        body.len(),
+                        self.v1_max_msg_len
+                    );
+                }
+                v1::encode_msg(byte, &body)
             }
         };
         self.seal_outbound(&plain)
@@ -859,6 +871,14 @@ impl FrpConn {
     /// outbox 里是否还有未写完（或未 flush 完）的字节。
     pub fn has_buffered_output(&self) -> bool {
         !self.outbox.is_empty()
+    }
+
+    /// outbox 里还剩多少字节没有交给底层流（用于判断非阻塞写是否有进展）。
+    ///
+    /// `outbox_pos` 之前的字节已经写进 socket；剩下的为 0 但
+    /// [`Self::has_buffered_output`] 仍为真，表示还在等 `poll_flush`。
+    pub fn buffered_output_remaining(&self) -> usize {
+        self.outbox.len().saturating_sub(self.outbox_pos)
     }
 
     /// 非阻塞推进 outbox：`Ok(true)` 表示已全部写出并 flush。
@@ -1038,6 +1058,14 @@ fn warn_udp_payload_dropped(wire: WireVersion, binary: bool, original: usize, li
             udp_drop_warning(original, limit)
         );
     }
+}
+
+/// v2 帧负载上限的唯一判据（发送端 `write_frame` / 缓冲编码共用）。
+fn check_v2_frame_payload(len: usize) -> Result<()> {
+    if len > wire::MAX_FRAME_PAYLOAD {
+        bail!("v2 帧负载 {} 字节超过上限 {}", len, wire::MAX_FRAME_PAYLOAD);
+    }
+    Ok(())
 }
 
 /// 从缓冲区里切出一个 v2 帧（`8 字节头 + payload`）。
@@ -3177,6 +3205,180 @@ mod tests {
         let mut body = vec![0u8; wire::MAX_FRAME_PAYLOAD];
         peer.read_exact(&mut body).await.unwrap();
         assert!(body.iter().all(|b| *b == 0xAB));
+    }
+
+    /// 把 `NewProxy` 的 v2 帧 payload（2 字节 type_id + JSON）撑到指定长度。
+    ///
+    /// 用单键 `annotations` 的 value 长度调：先量一次空 value 的固定开销，
+    /// 再补齐差额，避免把字段名 / JSON 转义长度写死在断言里。
+    fn new_proxy_with_v2_payload_len(payload_len: usize) -> FrpMessage {
+        let mut np = msg::NewProxy {
+            proxy_name: "alice.big".into(),
+            proxy_type: "tcp".into(),
+            remote_port: 7000,
+            ..Default::default()
+        };
+        np.annotations.insert("pad".into(), String::new());
+        let with_empty = FrpMessage::NewProxy(np.clone()).encode().unwrap().len();
+        assert!(with_empty <= payload_len);
+        np.annotations
+            .insert("pad".into(), "x".repeat(payload_len - with_empty));
+        let msg = FrpMessage::NewProxy(np);
+        assert_eq!(
+            msg.encode().unwrap().len(),
+            payload_len,
+            "构造出的 NewProxy v2 payload 长度必须精确等于目标值"
+        );
+        msg
+    }
+
+    /// Round 19（cross-cutting #1）：注册窗口的初始 `NewProxy` 走缓冲编码。
+    /// 旧实现只调 `wire::encode_frame`，没有 `MAX_FRAME_PAYLOAD` 检查 ——
+    /// 超限帧照样入队并写出，服务端 `take_frame` 直接断开控制连接。
+    /// 现在必须在**入队前**本地报错，且边界值（恰好 65,536）仍然放行。
+    #[tokio::test]
+    async fn buffered_initial_new_proxy_enforces_v2_frame_limit_at_boundary() {
+        // 恰好到上限：编码、入队、写出、对端解出都正常。
+        let at_limit = new_proxy_with_v2_payload_len(wire::MAX_FRAME_PAYLOAD);
+        let (a, b) = tokio::io::duplex(256 * 1024);
+        let mut sender = FrpConn::new(Box::pin(a), WireVersion::V2);
+        let mut receiver = FrpConn::new(Box::pin(b), WireVersion::V2);
+        sender.begin_buffered_send();
+        sender
+            .send_msg(&at_limit)
+            .await
+            .expect("payload 恰好 65,536 的初始 NewProxy 必须入队");
+        assert!(sender.has_buffered_output(), "合法的大帧应在 outbox 里");
+        assert!(
+            sender.poll_flush_outbox().expect("flush 合法大帧"),
+            "duplex 足够大，应一次写完"
+        );
+        let got = tokio::time::timeout(std::time::Duration::from_secs(5), receiver.recv_msg())
+            .await
+            .expect("接收 65,536 字节 NewProxy 超时")
+            .expect("接收 65,536 字节 NewProxy 出错")
+            .expect("应收到帧");
+        assert!(matches!(got, FrpMessage::NewProxy(_)), "应收到 NewProxy");
+
+        // 多 1 字节：本地直接报错，且不能把半条帧 / 超限帧留在 outbox 里。
+        let over_limit = new_proxy_with_v2_payload_len(wire::MAX_FRAME_PAYLOAD + 1);
+        let (a, b) = tokio::io::duplex(256 * 1024);
+        let mut sender = FrpConn::new(Box::pin(a), WireVersion::V2);
+        let mut receiver = FrpConn::new(Box::pin(b), WireVersion::V2);
+        sender.begin_buffered_send();
+        let err = sender
+            .send_msg(&over_limit)
+            .await
+            .expect_err("payload 65,537 > 65,536 必须本地报错，不能写出必被拒的帧");
+        let text = format!("{err:#}");
+        assert!(
+            text.contains("65537") && text.contains("65536") && text.contains("超过上限"),
+            "错误必须指出超限长度与上限：{text}"
+        );
+        assert!(
+            !sender.has_buffered_output(),
+            "超限消息不能污染 outbox（否则会写出半条帧或重试超限帧）"
+        );
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(100), receiver.recv_msg())
+                .await
+                .is_err(),
+            "超限消息不应写出任何字节"
+        );
+
+        // 出错后 outbox 仍能正常承载后续消息（帧边界未被破坏）。
+        sender
+            .send_msg(&FrpMessage::Ping(Ping {
+                ..Default::default()
+            }))
+            .await
+            .expect("报错后的下一次 send_msg 应正常入队");
+        assert!(sender.poll_flush_outbox().expect("flush 后续消息"));
+        let got = tokio::time::timeout(std::time::Duration::from_secs(5), receiver.recv_msg())
+            .await
+            .expect("接收后续 Ping 超时")
+            .expect("接收后续 Ping 出错")
+            .expect("应收到 Ping");
+        assert!(matches!(got, FrpMessage::Ping(_)), "应收到后续 Ping");
+    }
+
+    /// Round 19：缓冲编码的 v1 分支同样要在入队前按**当前会话协商的**
+    /// `v1_max_msg_len` 拦截（默认 10,240，`udp_large` 会话 66,060），
+    /// 恰好到上限放行、多 1 字节报错。
+    #[tokio::test]
+    async fn buffered_initial_new_proxy_enforces_v1_body_limit_at_boundary() {
+        fn new_proxy_with_v1_body_len(body_len: usize) -> FrpMessage {
+            let mut np = msg::NewProxy {
+                proxy_name: "alice.big".into(),
+                proxy_type: "tcp".into(),
+                remote_port: 7000,
+                ..Default::default()
+            };
+            np.annotations.insert("pad".into(), String::new());
+            let with_empty = FrpMessage::NewProxy(np.clone())
+                .encode_body()
+                .unwrap()
+                .len();
+            assert!(with_empty <= body_len);
+            np.annotations
+                .insert("pad".into(), "x".repeat(body_len - with_empty));
+            let msg = FrpMessage::NewProxy(np);
+            assert_eq!(
+                msg.encode_body().unwrap().len(),
+                body_len,
+                "构造出的 NewProxy v1 body 长度必须精确等于目标值"
+            );
+            msg
+        }
+
+        for (limit, label) in [
+            (v1::DEFAULT_MAX_MSG_LENGTH as usize, "默认 10,240"),
+            (v1::LARGE_UDP_MAX_MSG_LENGTH as usize, "udp_large 66,060"),
+        ] {
+            let at_limit = new_proxy_with_v1_body_len(limit);
+            let (a, b) = tokio::io::duplex(256 * 1024);
+            let mut sender = FrpConn::new(Box::pin(a), WireVersion::V1);
+            let mut receiver = FrpConn::new(Box::pin(b), WireVersion::V1);
+            sender.set_v1_max_msg_len(limit as i64);
+            receiver.set_v1_max_msg_len(limit as i64);
+            sender.begin_buffered_send();
+            sender
+                .send_msg(&at_limit)
+                .await
+                .unwrap_or_else(|e| panic!("{label}: 恰好到上限应放行：{e:#}"));
+            assert!(sender.poll_flush_outbox().expect("flush 合法 v1 帧"));
+            let got = tokio::time::timeout(std::time::Duration::from_secs(5), receiver.recv_msg())
+                .await
+                .unwrap_or_else(|_| panic!("{label}: 接收超时"))
+                .unwrap_or_else(|e| panic!("{label}: 接收出错：{e:#}"))
+                .unwrap_or_else(|| panic!("{label}: 应收到 NewProxy"));
+            assert!(
+                matches!(got, FrpMessage::NewProxy(_)),
+                "{label}: 应收到 NewProxy"
+            );
+
+            let over_limit = new_proxy_with_v1_body_len(limit + 1);
+            let (a, b) = tokio::io::duplex(256 * 1024);
+            let mut sender = FrpConn::new(Box::pin(a), WireVersion::V1);
+            let mut _receiver = FrpConn::new(Box::pin(b), WireVersion::V1);
+            sender.set_v1_max_msg_len(limit as i64);
+            sender.begin_buffered_send();
+            let err = sender
+                .send_msg(&over_limit)
+                .await
+                .expect_err("超过上限必须本地报错")
+                .to_string();
+            assert!(
+                err.contains(&(limit + 1).to_string())
+                    && err.contains(&limit.to_string())
+                    && err.contains("超过上限"),
+                "{label}: 错误必须指出超限长度与上限：{err}"
+            );
+            assert!(
+                !sender.has_buffered_output(),
+                "{label}: 超限消息不能留在 outbox 里"
+            );
+        }
     }
 
     /// （M6）：解密缓冲（`plain`）必须有硬顶。

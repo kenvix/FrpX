@@ -2532,6 +2532,7 @@ mod tests {
             proxies,
             hub: Some(hub.clone()),
             previous_run_id: Arc::new(std::sync::Mutex::new(None)),
+            register_timeouts: crate::session::RegisterTimeouts::default(),
         }));
 
         async fn wait_ev(
@@ -2664,5 +2665,195 @@ mod tests {
             other_state.error, "other failed",
             "foreign 的失败回执必须走普通处理路径记录到 other 名下"
         );
+    }
+
+    /// Round 19（client-plugins-web #1）：本机 Web 新增还在等 `NewProxyResp`
+    /// 时，被同名面板 `add_proxy` 覆盖；面板注册失败后服务端发
+    /// `rollback_restore=true` 把 Web 配置恢复回内存。旧实现里回滚快照的
+    /// `previous_stored` 是 `None`（Web 还没落盘），`restore_store_entry`
+    /// 会把 store 条目删掉且不写回恢复后的 Web 配置 —— 结果是内存里有、
+    /// 重启就丢。现在回滚必须把恢复的 Web 配置按 Local 来源重新落盘。
+    #[tokio::test]
+    #[allow(clippy::field_reassign_with_default)]
+    async fn round19_web_add_overlapped_by_failed_panel_replace_restores_and_persists_web_config() {
+        use crate::store::StoreOrigin;
+        use nfrp_common::frp::msg::{ServerCmd, CMD_ADD_PROXY, CMD_REMOVE_PROXY};
+
+        let dir = std::env::temp_dir().join(format!("nfrp-web-r19-overlap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("store.json");
+        let mut cfg = ClientConfig::default();
+        cfg.user = "alice".into();
+        cfg.store.path = path.to_string_lossy().into_owned();
+        let cfg = Arc::new(cfg);
+
+        let proxies = ProxyTable::default();
+        let store = Arc::new(Store::from_config(&cfg).expect("store"));
+        let health = health::Monitor::detached();
+        let run_id = Arc::new("run-r19-web-overlap".to_string());
+
+        let web_cfg = ProxyConfig {
+            name: "target".into(),
+            proxy_type: "tcp".into(),
+            local_addr: "127.0.0.1:1".into(),
+            remote_port: 7000,
+            ..Default::default()
+        };
+        let panel_cfg = ProxyConfig {
+            name: "target".into(),
+            proxy_type: "tcp".into(),
+            local_addr: "127.0.0.1:1".into(),
+            remote_port: 7001,
+            ..Default::default()
+        };
+
+        let (reply_tx, reply_rx) = oneshot::channel::<Result<String, String>>();
+        let (started_tx, _started_rx) = oneshot::channel();
+        let req = Request::AddProxy {
+            proxy: Box::new(web_cfg.clone()),
+            reply: reply_tx,
+            started: started_tx,
+        };
+        let (mut conn, mut peer) = frp_pair();
+        let handler_cfg = cfg.clone();
+        let handler_proxies = proxies.clone();
+        let handler_store = store.clone();
+        let handler_health = health.clone();
+        let handler_run_id = run_id.clone();
+        let handler = tokio::spawn(async move {
+            let mut attempts = ProxyAttempts::default();
+            let mut last_health = health::HealthSnapshot::new();
+            let mut panel = PanelAddState::default();
+            let mut ctx = RequestContext {
+                attempts: &mut attempts,
+                last_health: &mut last_health,
+                panel: &mut panel,
+                hub: None,
+                // 等待 Web 新增回执期间要能处理面板下发的 ServerCmd。
+                server_cmd: true,
+            };
+            handle_request_inner(
+                req,
+                &mut conn,
+                None,
+                &handler_run_id,
+                &handler_proxies,
+                &handler_store,
+                &handler_health,
+                &handler_cfg,
+                &mut ctx,
+            )
+            .await
+        });
+
+        let peer_task = tokio::spawn(async move {
+            async fn recv(peer: &mut FrpConn, what: &str) -> FrpMessage {
+                tokio::time::timeout(Duration::from_secs(3), peer.recv_msg())
+                    .await
+                    .unwrap_or_else(|_| panic!("等 {what} 超时"))
+                    .unwrap_or_else(|e| panic!("读 {what} 出错：{e:#}"))
+                    .unwrap_or_else(|| panic!("读 {what} 时连接关闭"))
+            }
+            async fn recv_cmd_resp(peer: &mut FrpConn, id: &str) {
+                match recv(peer, "ServerCmdResp").await {
+                    FrpMessage::ServerCmdResp(resp) if resp.id == id => {
+                        assert!(resp.error.is_empty(), "{} 应成功：{}", id, resp.error);
+                    }
+                    FrpMessage::ServerCmdResp(resp) => {
+                        panic!("收到意外回执 {}：{}", resp.id, resp.error)
+                    }
+                    other => panic!("期望 ServerCmdResp，收到 {}", other.name()),
+                }
+            }
+
+            // 1) Web 新增先发出自己的 NewProxy（本地表已插入，但尚未落盘）。
+            match recv(&mut peer, "Web NewProxy").await {
+                FrpMessage::NewProxy(np) => {
+                    assert_eq!(np.proxy_name, "alice.target");
+                    assert_eq!(np.remote_port, 7000, "初始应是 Web 新增的配置");
+                }
+                other => panic!("期望 NewProxy，收到 {}", other.name()),
+            }
+
+            // 2) Web 还在等回执时，面板用同名新配置覆盖（id = cmd-panel-add）。
+            peer.send_msg(&FrpMessage::ServerCmd(ServerCmd {
+                id: "cmd-panel-add".into(),
+                op: CMD_ADD_PROXY.into(),
+                proxy_name: "target".into(),
+                proxy: Some(serde_json::to_value(&panel_cfg).unwrap()),
+                reason: "dashboard".into(),
+                ..Default::default()
+            }))
+            .await
+            .expect("发面板新增");
+            recv_cmd_resp(&mut peer, "cmd-panel-add").await;
+
+            // 3) 面板新增在服务端注册失败：服务端恢复旧注册并下发回滚。
+            peer.send_msg(&FrpMessage::ServerCmd(ServerCmd {
+                id: "cmd-panel-rb".into(),
+                op: CMD_REMOVE_PROXY.into(),
+                proxy_name: "target".into(),
+                reason: "rollback".into(),
+                rollback_of: "cmd-panel-add".into(),
+                rollback_restore: true,
+                ..Default::default()
+            }))
+            .await
+            .expect("发回滚");
+            recv_cmd_resp(&mut peer, "cmd-panel-rb").await;
+
+            // 4) 原 Web 新增的 NewProxyResp 迟到：此时本地已恢复成 Web 配置，
+            //    这条尝试被面板新增判为 stale，走「已被服务端更新替换」分支。
+            peer.send_msg(&FrpMessage::NewProxyResp(NewProxyResp {
+                proxy_name: "alice.target".into(),
+                remote_addr: "127.0.0.1:7000".into(),
+                error: String::new(),
+            }))
+            .await
+            .expect("回 Web NewProxyResp");
+        });
+
+        let touched = tokio::time::timeout(Duration::from_secs(5), handler)
+            .await
+            .expect("等待 add_live 完成超时")
+            .expect("handler 任务 panic");
+        peer_task.await.expect("peer 任务 panic");
+        assert_eq!(
+            touched.as_deref(),
+            Some("target"),
+            "回滚后 Web 新增仍应报告成功（本地配置已恢复）"
+        );
+        let out = reply_rx.await.expect("回执").expect("Web 新增不应报错");
+        assert!(
+            out.contains("已被服务端更新替换"),
+            "应走 stale 分支而不是把旧尝试当失败：{out}"
+        );
+
+        // 内存：恢复的是回滚前的 Web 配置（7000），不是面板新配置（7001）。
+        let live = proxies.get("target").expect("恢复后的 Web 配置应在本地表");
+        assert_eq!(live.remote_port, 7000, "内存必须恢复回 Web 配置");
+        assert_eq!(live.local_addr, "127.0.0.1:1");
+
+        // store：回滚恢复后必须把 Web 配置重新落盘，且来源是 Local
+        // （Web 新增允许插件 / 非回环 local_addr，不能按 Remote 口径恢复）。
+        let dynamic = store.dynamic();
+        assert_eq!(dynamic.len(), 1, "store 应有唯一一条恢复后的 Web 配置");
+        assert_eq!(dynamic[0].proxy.remote_port, 7000);
+        assert_eq!(
+            dynamic[0].origin,
+            StoreOrigin::Local,
+            "恢复的 Web 配置必须按 Local 来源落盘"
+        );
+
+        // 重启视角：重新从磁盘加载，恢复出来的仍是 Web 配置。
+        assert!(path.exists(), "store 文件必须已经写出");
+        let reloaded = Store::from_config(&cfg).expect("重新加载 store");
+        let entries = reloaded.dynamic();
+        assert_eq!(entries.len(), 1, "重启后 Web 配置不能丢");
+        assert_eq!(entries[0].proxy.name, "target");
+        assert_eq!(entries[0].proxy.remote_port, 7000);
+        assert_eq!(entries[0].origin, StoreOrigin::Local);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
