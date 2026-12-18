@@ -7937,4 +7937,137 @@ mod tests {
             "可预期的插件内容错误不应表现成连接级错误：{res:?}"
         );
     }
+
+    /// Round 21（client-session-resume Finding 1）：16 条 v2 近帧上限代理合计
+    /// 1,052,640 B > 1 MiB 快照预算。旧实现只保留 15 条，裁掉按名字最后的
+    /// `alice.near-15`；它尚未重注册时发生面板替换，客户端回执的
+    /// `previous_proxy` 也塞不进 65,534 上限，失败回滚只能把续传保住的旧注册 /
+    /// 端口关掉。修复后近帧上限条目全部进快照，替换失败必须恢复旧注册。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn round21_sixteen_near_limit_resume_survivor_restores_on_failed_replace() {
+        let mut ports = std::collections::HashSet::new();
+        while ports.len() < 16 {
+            ports.insert(free_tcp_port());
+        }
+        let mut old_ports: Vec<u16> = ports.into_iter().collect();
+        old_ports.sort_unstable();
+        let p_forbidden = loop {
+            let p = free_tcp_port();
+            if !old_ports.contains(&p) {
+                break p;
+            }
+        };
+        let mut raw = (*test_cfg(None)).clone();
+        raw.allow_ports = nfrp_common::config::parse_port_ranges(
+            &old_ports
+                .iter()
+                .map(u16::to_string)
+                .collect::<Vec<_>>()
+                .join(","),
+        )
+        .expect("构造 allowPorts");
+        let cfg = Arc::new(raw);
+        let registry = test_registry(&cfg);
+        let session_id = ConnectionId::random();
+        let client_id = "cid-r21-resume-near-limit";
+        let old_run = "run-r21-resume-near-limit-old";
+        let mut old =
+            spawn_resume_admin_session_v2(&cfg, &registry, old_run, client_id, session_id).await;
+        let old_client = wait_registered(&registry, old_run).await;
+        for (i, port) in old_ports.iter().enumerate() {
+            let name = format!("alice.near-{i:02}");
+            let wire = padded_new_proxy(&name, *port, nfrp_common::frp::wire::MAX_FRAME_PAYLOAD);
+            let resp = old.proxy(wire).await;
+            assert!(
+                resp.error.is_empty(),
+                "前置：近帧上限代理 {name} 应注册成功：{resp:?}"
+            );
+        }
+        old.close().await;
+        assert_eq!(registry.suspended_count(), 1);
+        assert_eq!(
+            old_client.saved_registered_wire_count(),
+            16,
+            "16 条近帧上限配置超 1 MiB 预算，但都装不进 previous_proxy 回执，必须全部进快照"
+        );
+        assert!(
+            old_client.has_registered_wire("alice.near-15"),
+            "旧实现会把按名字排序最后的 alice.near-15 裁掉"
+        );
+
+        let new_run = "run-r21-resume-near-limit-new";
+        let mut resumed =
+            spawn_resume_admin_session_v2(&cfg, &registry, new_run, client_id, session_id).await;
+        let c = wait_registered(&registry, new_run).await;
+        assert!(Arc::ptr_eq(&c, &old_client), "续传应复用同一个 ClientState");
+        let survivor = "alice.near-15";
+        assert!(
+            c.has_proxy(survivor),
+            "前提：被旧实现裁掉的旧注册仍随续传保留"
+        );
+        assert!(
+            !c.has_registered_wire(survivor),
+            "快照已被新控制循环取走（take 即清空）"
+        );
+        let survivor_port = old_ports[15];
+
+        let replacement = nfrp_common::config::ProxyConfig {
+            name: "near-15".into(),
+            proxy_type: "tcp".into(),
+            local_addr: "127.0.0.1:1".into(),
+            remote_port: p_forbidden,
+            ..Default::default()
+        };
+        let add = tokio::spawn({
+            let cfg = cfg.clone();
+            let registry = registry.clone();
+            let run_id = new_run.to_string();
+            async move { crate::admin::add_proxy(&cfg, &registry, &run_id, replacement).await }
+        });
+        let cmd = match recv_control_msg(&mut resumed.conn).await {
+            FrpMessage::ServerCmd(cmd) => cmd,
+            other => panic!("期望 ServerCmd，实际 {}", other.name()),
+        };
+        assert_eq!(cmd.op, msg::CMD_ADD_PROXY);
+        // 模拟客户端 fit_server_cmd_resp 在近帧上限旧配置下整条丢掉 previous_proxy。
+        let mut resp = server_cmd_resp_with_previous(&cmd, None, false, false);
+        resp.proxy_name.clear();
+        resumed
+            .conn
+            .send_msg(&FrpMessage::ServerCmdResp(resp))
+            .await
+            .expect("回裁剪后的 ServerCmdResp");
+        let rollback = expect_rollback(&mut resumed, &cmd.id).await;
+        assert!(
+            rollback.rollback_restore,
+            "快照命中：近帧上限旧配置必须恢复，rollback_restore=true"
+        );
+        assert!(c.has_proxy(survivor), "回滚命令发出时旧注册应仍在 / 已恢复");
+        assert!(
+            registry.reserved_ports().contains(&survivor_port),
+            "旧端口 {survivor_port} 应仍被占用：{:?}",
+            registry.reserved_ports()
+        );
+        resumed
+            .conn
+            .send_msg(&FrpMessage::ServerCmdResp(ok_server_cmd_resp(&rollback)))
+            .await
+            .expect("回滚回执");
+        let res = timeout(Duration::from_secs(5), add)
+            .await
+            .expect("add_proxy 不能等回执超时")
+            .expect("add 任务 panic");
+        let e = res.expect_err("p_forbidden 不在 allowPorts，替换应失败");
+        assert!(
+            e.contains("已回滚并恢复旧配置"),
+            "失败应报告已回滚并恢复旧配置：{e}"
+        );
+        assert!(c.has_proxy(survivor), "失败替换后旧代理必须仍然存在");
+        assert!(
+            registry.reserved_ports().contains(&survivor_port),
+            "失败替换后旧端口 {survivor_port} 必须仍被占用：{:?}",
+            registry.reserved_ports()
+        );
+        resumed.close().await;
+    }
 }
