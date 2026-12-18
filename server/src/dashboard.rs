@@ -5,7 +5,7 @@
 //! 不引入 Prometheus client crate —— 指标只有十几个时序，手写导出器更省体积。
 
 use std::{
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     sync::{Arc, RwLock},
 };
 
@@ -140,6 +140,15 @@ pub async fn run_with_tls(
 ) {
     let addr = listener.local_addr().ok();
     let is_tls = tls.is_some();
+    // Round 24 finding #1：监听器是否只绑定在回环地址上。
+    //
+    // 用**监听器实际绑定的 IP** 判定，而不是只看 `cfg`：配置写的是域名
+    // （如 `localhost`）时只有解析 / bind 之后才知道是不是回环；反过来，
+    // 这里也不看请求的 `Host`，否则攻击者随便填一个回环名字就绕过了。
+    let loopback_only = match listener.local_addr() {
+        Ok(a) => ip_is_loopback(a.ip()),
+        Err(_) => nfrp_common::util::is_loopback_addr(cfg.effective_dashboard_addr()),
+    };
     tracing::info!(
         "面板已启动：{}  （/ 面板、/metrics 指标、/api/status 状态，{}）",
         addr.map(|a| a.to_string()).unwrap_or_default(),
@@ -225,13 +234,24 @@ pub async fn run_with_tls(
                             .await
                             {
                                 Ok(Ok(tls_stream)) => {
-                                    handle(tls_stream, peer, registry, auth, cfg, true).await
+                                    handle(
+                                        tls_stream,
+                                        peer,
+                                        registry,
+                                        auth,
+                                        cfg,
+                                        true,
+                                        loopback_only,
+                                    )
+                                    .await
                                 }
                                 Ok(Err(e)) => Err(anyhow::anyhow!("面板 TLS 握手失败：{e}")),
                                 Err(_) => Err(anyhow::anyhow!("面板 TLS 握手超时")),
                             }
                         }
-                        None => handle(stream, peer, registry, auth, cfg, is_tls).await,
+                        None => {
+                            handle(stream, peer, registry, auth, cfg, is_tls, loopback_only).await
+                        }
                     };
                     if let Err(e) = result {
                         debug!(%peer, "面板连接结束：{e:#}");
@@ -253,6 +273,7 @@ async fn handle<S>(
     auth: DashboardAuth,
     cfg: Arc<ServerConfig>,
     tls: bool,
+    loopback_only: bool,
 ) -> anyhow::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -317,6 +338,43 @@ where
             400,
             "text/plain; charset=utf-8",
             b"Duplicate Authorization header\n",
+            SEC_HEADERS,
+            head_only,
+        )
+        .await?;
+        return Ok(());
+    }
+
+    // ---- DNS rebinding 防线：只监听回环地址的面板只认本机 Host ----
+    //
+    // Round 24 finding #1：`csrf_check` 原先只要求 `Origin` 与本请求的
+    // `Host` 同源。攻击者页面 `http://evil.example:7500` 通过 DNS rebinding
+    // 解析到 127.0.0.1 后，浏览器发出的 `Host` 和 `Origin` 都是
+    // `evil.example:7500` ⇒ 同源校验照样通过；回环 + 无鉴权的面板于是对
+    // 任意网站开放（可读 `/api/status`，还能带 `X-Nfrp-Csrf: 1` 踢人 / 改代理）。
+    //
+    // 只要**监听器实际绑定在回环地址**上，这里在健康检查、Basic Auth 和
+    // 任何 dispatch 之前先要求：`Host` 的 hostname 必须是 `localhost` 或
+    // 回环 IP 字面量（端口可有可无，IPv6 必须带方括号）；带了 `Origin` 的
+    // 请求还必须与这个 Host 同源。未知 Host 一律 400/403，不进入后续逻辑。
+    //
+    // 显式绑到非回环地址（0.0.0.0 / 内网 IP）的面板保持原有行为：反向代理
+    // 或自定义域名下的 Host 仍可使用。这里用监听地址而不是配置文件判定，
+    // 是因为 `bind_addr = "localhost"` 这类写法只有在 bind 之后才知道结果。
+    let scheme = if tls { "https" } else { "http" };
+    if let Err((status, reason)) = loopback_host_gate(&req, scheme, loopback_only) {
+        debug!(%peer, %path, status, %reason, "面板拒绝了不符合回环 Host 策略的请求");
+        let (code, ctype, body) = if status == 403 {
+            // v2 路径仍回统一错误信封；v1 回纯文本。
+            csrf_forbidden_response(path, &reason)
+        } else {
+            (status, "text/plain; charset=utf-8", format!("{reason}\n"))
+        };
+        send(
+            &mut stream,
+            code,
+            ctype,
+            body.as_bytes(),
             SEC_HEADERS,
             head_only,
         )
@@ -422,7 +480,7 @@ where
     // 没有 Origin/Referer 的 curl / 脚本请求只要带上该头仍可正常使用。
     // 这一步排在 v2 路由与 v1 写表**之前**：被拒的请求一个副作用都不会产生。
     if method == "POST" {
-        if let Err(reason) = csrf_check(&req, if tls { "https" } else { "http" }) {
+        if let Err(reason) = csrf_check(&req, scheme) {
             debug!(%peer, %path, reason, "面板拒绝了未通过 CSRF 校验的写请求");
             let (code, ctype, body) = csrf_forbidden_response(path, &reason);
             send(
@@ -743,6 +801,101 @@ fn csrf_forbidden_response(path: &str, reason: &str) -> (u16, &'static str, Stri
     }
 }
 
+/// 该 IP 是否属于回环地址（含 IPv4-mapped IPv6，如 `[::ffff:127.0.0.1]`）。
+fn ip_is_loopback(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback(),
+        IpAddr::V6(v6) => {
+            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
+    }
+}
+
+/// 取唯一的 `Host` 头。
+///
+/// 没有 Host 返回 `Ok(None)`；重复但所有值一致返回该值（大小写不敏感）；
+/// 重复且不一致返回 `Err(())` —— 否则"我们取第一个、前置代理取最后一个"
+/// 会制造来源 / 目标校验分歧。
+fn unique_request_host(req: &http1::Request) -> Result<Option<String>, ()> {
+    let hosts = req.headers_all("host");
+    match hosts.as_slice() {
+        [] => Ok(None),
+        [only] => Ok(Some(only.clone())),
+        rest if rest.iter().all(|h| h.eq_ignore_ascii_case(&rest[0])) => Ok(Some(rest[0].clone())),
+        _ => Err(()),
+    }
+}
+
+/// `Host` 的 hostname 是否只能是 `localhost` 或回环 IP 字面量。
+///
+/// 支持 `host` / `host:port`、大小写不敏感、IPv6 必须带方括号
+/// （`[::1]`、`[::1]:7500`）；末尾根点（`localhost.`）按同一名字处理。
+/// 其它一切（`evil.example`、`localhost.evil.example`、`127.0.0.1.evil.example`、
+/// 用户信息、路径、空格、非法端口、非回环 IP）都返回 `false`。
+fn host_is_loopback(host_header: &str) -> bool {
+    let Some((host, _port)) = normalize_authority(host_header, 80) else {
+        return false;
+    };
+    let host = host.strip_suffix('.').unwrap_or(host.as_str());
+    host.eq_ignore_ascii_case("localhost") || host.parse::<IpAddr>().is_ok_and(ip_is_loopback)
+}
+
+/// 回环监听面板的 Host / Origin 闸门（Round 24 finding #1，防 DNS rebinding）。
+///
+/// 仅当 `loopback_only` 为真（监听器实际绑定在回环地址）时生效：
+///
+/// * 必须带 `Host`；缺失 → 400；重复且不一致 → 403；
+/// * `Host` 的 hostname 必须是 `localhost` / 回环 IP 字面量（端口、IPv6
+///   方括号见 [`host_is_loopback`]），否则 403；
+/// * 每一条 `Origin` 都必须与这个 Host 同源（scheme 用监听器的实际 scheme），
+///   否则 403。`Referer` 只对写请求在 [`csrf_check`] 里校验，避免用户从
+///   外站点击链接打开回环面板时被正常导航的 Referer 误伤。
+///
+/// 返回 `Err((status, reason))`：`status` 为 400（缺 Host）或 403（Host 不可信 /
+/// Origin 不同源）。显式非回环监听（`loopback_only == false`）原样放行。
+fn loopback_host_gate(
+    req: &http1::Request,
+    scheme: &str,
+    loopback_only: bool,
+) -> Result<(), (u16, String)> {
+    if !loopback_only {
+        return Ok(());
+    }
+    let host = match unique_request_host(req) {
+        Ok(Some(host)) => host,
+        Ok(None) => {
+            return Err((
+                400,
+                "请求被拒绝：绑定在回环地址上的面板要求请求带 Host 头".to_string(),
+            ))
+        }
+        Err(()) => {
+            return Err((
+                403,
+                "请求被拒绝：Host 头有多个不一致的值，无法确认请求目标".to_string(),
+            ))
+        }
+    };
+    if !host_is_loopback(&host) {
+        return Err((
+            403,
+            format!(
+                "请求被拒绝：Host {host:?} 不是 localhost 或回环 IP；\
+                 面板只监听回环地址，不接受任意外部 Host（防止 DNS rebinding）"
+            ),
+        ));
+    }
+    for origin in req.headers_all("origin") {
+        if !origin_matches_host(&origin, scheme, &host) {
+            return Err((
+                403,
+                format!("请求被拒绝：来源（Origin {origin:?}）与回环面板 {scheme}://{host} 不同源"),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// 写请求的 CSRF 校验：Origin/Referer 同源校验 + 自定义头。
 ///
 /// `scheme` 是面板监听器实际使用的 scheme（`http` 或 `https`）。
@@ -750,12 +903,9 @@ fn csrf_forbidden_response(path: &str, reason: &str) -> (u16, &'static str, Stri
 fn csrf_check(req: &http1::Request, scheme: &str) -> Result<(), String> {
     // 重复 Host：只有所有值一致才接受。否则"我们取第一个、前置代理取最后
     // 一个"会制造来源校验分歧。
-    let hosts = req.headers_all("host");
-    let host: Option<&str> = match hosts.as_slice() {
-        [] => None,
-        [only] => Some(only.as_str()),
-        rest if rest.iter().all(|h| h.eq_ignore_ascii_case(&rest[0])) => Some(rest[0].as_str()),
-        _ => return Err("写操作被拒绝：Host 头有多个不一致的值，无法校验来源".to_string()),
+    let host: Option<String> = match unique_request_host(req) {
+        Ok(host) => host,
+        Err(()) => return Err("写操作被拒绝：Host 头有多个不一致的值，无法校验来源".to_string()),
     };
 
     // 浏览器发跨站请求一定带 Origin（表单 / fetch 都带）；部分场景只有
@@ -770,14 +920,14 @@ fn csrf_check(req: &http1::Request, scheme: &str) -> Result<(), String> {
             );
         };
         for origin in &origins {
-            if !origin_matches_host(origin, scheme, host) {
+            if !origin_matches_host(origin, scheme, &host) {
                 return Err(format!(
                     "写操作被拒绝：跨站来源（Origin {origin:?} 与本面板 {scheme}://{host} 不同源）"
                 ));
             }
         }
         for referer in &referers {
-            if !referer_matches_host(referer, scheme, host) {
+            if !referer_matches_host(referer, scheme, &host) {
                 return Err(format!(
                     "写操作被拒绝：跨站来源（Referer {referer:?} 与本面板 {scheme}://{host} 不同源）"
                 ));
@@ -1574,18 +1724,50 @@ mod tests {
 
     /// 把原始请求直接喂给生产 `handle`（内存 duplex，不需要端口竞态）。
     /// 写完后半关写端，表示客户端不会再发送任何 body 字节。
+    ///
+    /// 默认模拟**监听在回环地址**的面板（`bind_addr = 127.0.0.1`）并开启
+    /// Basic Auth；Round 24 的 Host 闸门因此默认参与所有面板单测。
     async fn raw_dashboard(registry: Arc<Registry>, raw: Vec<u8>) -> String {
-        raw_dashboard_with_tls(registry, raw, false).await
+        raw_dashboard_cfg(registry, raw, false, true, true).await
     }
 
     /// 同 [`raw_dashboard`]，但可指定监听器是否为 TLS（决定 Origin 该用 http 还是 https）。
     async fn raw_dashboard_with_tls(registry: Arc<Registry>, raw: Vec<u8>, tls: bool) -> String {
+        raw_dashboard_cfg(registry, raw, tls, true, true).await
+    }
+
+    /// 回环监听且**无鉴权**的面板（Round 24 finding #1 的原始配置）。
+    async fn raw_dashboard_loopback_no_auth(registry: Arc<Registry>, raw: Vec<u8>) -> String {
+        raw_dashboard_cfg(registry, raw, false, true, false).await
+    }
+
+    /// 可指定 TLS / 是否回环 / 是否带鉴权的 `handle` 驱动。
+    async fn raw_dashboard_cfg(
+        registry: Arc<Registry>,
+        raw: Vec<u8>,
+        tls: bool,
+        loopback_only: bool,
+        auth_enabled: bool,
+    ) -> String {
         let (mut client, server) = tokio::io::duplex(512 * 1024);
-        let auth: DashboardAuth = Arc::new(RwLock::new(Some(("u".into(), "p".into()))));
-        let cfg = Arc::new(ServerConfig::default());
+        let auth: DashboardAuth = Arc::new(RwLock::new(if auth_enabled {
+            Some(("u".into(), "p".into()))
+        } else {
+            None
+        }));
+        let cfg = Arc::new(ServerConfig {
+            bind_addr: if loopback_only {
+                "127.0.0.1"
+            } else {
+                "0.0.0.0"
+            }
+            .into(),
+            ..Default::default()
+        });
         let peer: SocketAddr = "127.0.0.1:50001".parse().unwrap();
-        let task =
-            tokio::spawn(async move { handle(server, peer, registry, auth, cfg, tls).await });
+        let task = tokio::spawn(async move {
+            handle(server, peer, registry, auth, cfg, tls, loopback_only).await
+        });
         client.write_all(&raw).await.expect("写请求");
         client.shutdown().await.expect("半关写端");
         let mut out = Vec::new();
@@ -1629,6 +1811,7 @@ mod tests {
     async fn v2_over_real_http() {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("绑端口");
         let addr = listener.local_addr().unwrap();
+        let loopback_only = ip_is_loopback(addr.ip());
         let registry = Arc::new(Registry::unlimited());
         let auth: DashboardAuth = Arc::new(RwLock::new(Some(("u".into(), "p".into()))));
 
@@ -1644,7 +1827,8 @@ mod tests {
                     let auth = auth.clone();
                     tokio::spawn(async move {
                         let cfg = Arc::new(ServerConfig::default());
-                        let _ = handle(stream, peer, registry, auth, cfg, false).await;
+                        let _ =
+                            handle(stream, peer, registry, auth, cfg, false, loopback_only).await;
                     });
                 }
             })
@@ -2052,6 +2236,205 @@ mod tests {
         assert!(
             csrf_check(&duplicate_evil, "http").is_err(),
             "重复且不一致的 Host 必须拒绝"
+        );
+    }
+
+    /// Round 24 finding #1：回环监听的面板只认 localhost / 回环 IP 的 Host。
+    ///
+    /// 端口（含默认端口）与 IPv6 方括号必须正确解析；任何外部域名、前缀 /
+    /// 后缀欺骗、用户信息、非回环 IP 都拒。末尾根点（`localhost.`）按同一个
+    /// 名字处理。
+    #[test]
+    fn loopback_host_allowlist() {
+        for host in [
+            "localhost",
+            "LOCALHOST:7500",
+            "localhost:80",
+            "localhost.",
+            "localhost.:7500",
+            "127.0.0.1",
+            "127.0.0.1:7500",
+            "127.255.255.254:80",
+            "[::1]",
+            "[::1]:7500",
+            "[0:0:0:0:0:0:0:1]:7500",
+            "[::ffff:127.0.0.1]:7500",
+        ] {
+            assert!(host_is_loopback(host), "应接受本机 Host：{host:?}");
+        }
+
+        for host in [
+            "evil.example",
+            "evil.example:7500",
+            "localhost.evil.example",
+            "127.0.0.1.evil.example",
+            "127.0.0.1@evil.example",
+            "localhost:7500@evil.example",
+            "[::1].evil.example",
+            "0.0.0.0",
+            "10.0.0.1:7500",
+            "192.168.1.1",
+            "[::]",
+            "",
+            "localhost:notaport",
+            "localhost:99999",
+            "localhost:7500/evil",
+            "localhost, evil.example",
+            "[127.0.0.1]",
+            "[::1",
+            "127.0.0.1:",
+            "localhost..",
+        ] {
+            assert!(!host_is_loopback(host), "应拒绝非本机 Host：{host:?}");
+        }
+    }
+
+    /// Round 24 finding #1：回环监听下未知 Host → 400/403；Host 是回环名字时
+    /// 所有 Origin 仍必须同源。显式非回环监听保持原有放行行为。
+    #[test]
+    fn loopback_host_gate_要求本机_host_且_origin_同源() {
+        let req = |raw: &str| http1::parse_str(raw);
+
+        let ok_http =
+            req("GET /api/status HTTP/1.1\r\nHost: localhost:7500\r\nContent-Length: 0\r\n\r\n");
+        assert!(loopback_host_gate(&ok_http, "http", true).is_ok());
+
+        let ok_tls = req(
+            "POST /api/clients/kick HTTP/1.1\r\nHost: localhost:7500\r\n\
+             Origin: https://localhost:7500\r\nX-Nfrp-Csrf: 1\r\nContent-Length: 0\r\n\r\n",
+        );
+        assert!(loopback_host_gate(&ok_tls, "https", true).is_ok());
+
+        let ok_v6 = req("POST /api/clients/kick HTTP/1.1\r\nHost: [::1]:7500\r\n\
+             Origin: http://[::1]:7500\r\nX-Nfrp-Csrf: 1\r\nContent-Length: 0\r\n\r\n");
+        assert!(loopback_host_gate(&ok_v6, "http", true).is_ok());
+
+        // DNS rebinding 的典型请求：Host 与 Origin 都是攻击者域名（彼此自洽）。
+        let rebind = req(
+            "POST /api/clients/kick HTTP/1.1\r\nHost: evil.example:7500\r\n\
+             Origin: http://evil.example:7500\r\nX-Nfrp-Csrf: 1\r\nContent-Length: 0\r\n\r\n",
+        );
+        let (status, reason) = loopback_host_gate(&rebind, "http", true).unwrap_err();
+        assert_eq!(status, 403, "{reason}");
+        assert!(reason.contains("DNS rebinding"), "{reason}");
+
+        // Host 是回环名字，但 Origin 不同源 → 403。
+        let bad_origin = req(
+            "POST /api/clients/kick HTTP/1.1\r\nHost: localhost:7500\r\n\
+             Origin: http://evil.example:7500\r\nX-Nfrp-Csrf: 1\r\nContent-Length: 0\r\n\r\n",
+        );
+        let (status, reason) = loopback_host_gate(&bad_origin, "http", true).unwrap_err();
+        assert_eq!(status, 403, "{reason}");
+        assert!(reason.contains("不同源"), "{reason}");
+
+        // GET 带跨站 Origin 也拒（DNS rebinding 读 / 跨源 fetch）。
+        let bad_get_origin = req("GET /api/status HTTP/1.1\r\nHost: localhost:7500\r\n\
+             Origin: http://evil.example:7500\r\nContent-Length: 0\r\n\r\n");
+        assert_eq!(
+            loopback_host_gate(&bad_get_origin, "http", true)
+                .unwrap_err()
+                .0,
+            403
+        );
+
+        // TLS 监听器只认 https Origin。
+        let http_on_tls = req(
+            "POST /api/clients/kick HTTP/1.1\r\nHost: localhost:7500\r\n\
+             Origin: http://localhost:7500\r\nX-Nfrp-Csrf: 1\r\nContent-Length: 0\r\n\r\n",
+        );
+        assert_eq!(
+            loopback_host_gate(&http_on_tls, "https", true)
+                .unwrap_err()
+                .0,
+            403
+        );
+
+        // 缺 Host → 400；重复一致 → 放行；重复不一致 → 403。
+        let no_host = req("GET /api/status HTTP/1.1\r\nContent-Length: 0\r\n\r\n");
+        assert_eq!(
+            loopback_host_gate(&no_host, "http", true).unwrap_err().0,
+            400
+        );
+        let duplicate_ok = req(
+            "GET /api/status HTTP/1.1\r\nHost: localhost:7500\r\nHost: LOCALHOST:7500\r\n\
+             Content-Length: 0\r\n\r\n",
+        );
+        assert!(loopback_host_gate(&duplicate_ok, "http", true).is_ok());
+        let duplicate_evil = req(
+            "GET /api/status HTTP/1.1\r\nHost: localhost:7500\r\nHost: evil.example:7500\r\n\
+             Content-Length: 0\r\n\r\n",
+        );
+        let (status, _) = loopback_host_gate(&duplicate_evil, "http", true).unwrap_err();
+        assert_eq!(status, 403);
+
+        // 显式非回环监听：保持原有行为，自定义域名 Host 仍放行。
+        assert!(loopback_host_gate(&rebind, "http", false).is_ok());
+    }
+
+    /// Round 24 finding #1 回归：真实 `handle` 上，回环 + 无鉴权面板会拒绝
+    /// DNS rebinding 的 Host（读写都拒且不执行），本机同源 Host 仍正常。
+    #[tokio::test]
+    async fn 回环无鉴权面板拒绝_dns_rebinding_host() {
+        let registry = Arc::new(Registry::unlimited());
+        let victim = "rebind-victim";
+        registry.insert(online_client(victim)).expect("插入客户端");
+
+        let kick = |host: &str, origin: &str, body: &str| -> Vec<u8> {
+            format!(
+                "POST /api/clients/kick HTTP/1.1\r\nHost: {host}\r\nOrigin: {origin}\r\n\
+                 X-Nfrp-Csrf: 1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+            .into_bytes()
+        };
+        let body = format!("{{\"run_id\":\"{victim}\",\"reason\":\"rebind\"}}");
+
+        // 读：Host/Origin 都是攻击者域名，旧实现返回 200 + 状态 JSON。
+        let read = b"GET /api/status HTTP/1.1\r\nHost: evil.example:7500\r\n\
+                     Origin: http://evil.example:7500\r\nContent-Length: 0\r\n\r\n"
+            .to_vec();
+        let resp = raw_dashboard_loopback_no_auth(registry.clone(), read).await;
+        assert!(
+            resp.starts_with("HTTP/1.1 403"),
+            "rebinding GET 必须 403：{resp}"
+        );
+        assert!(!resp.contains("\"clients\""), "不得泄露状态数据：{resp}");
+
+        // 写：旧实现里 Host/Origin 自洽 + X-Nfrp-Csrf 就能踢人。
+        let resp = raw_dashboard_loopback_no_auth(
+            registry.clone(),
+            kick("evil.example:7500", "http://evil.example:7500", &body),
+        )
+        .await;
+        assert!(
+            resp.starts_with("HTTP/1.1 403"),
+            "rebinding POST 必须 403：{resp}"
+        );
+        assert!(registry.client(victim).is_some(), "rebinding POST 不得执行");
+
+        // Host 是 localhost 但 Origin 跨站：同样拒。
+        let resp = raw_dashboard_loopback_no_auth(
+            registry.clone(),
+            kick("localhost:7500", "http://evil.example:7500", &body),
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 403"), "{resp}");
+        assert!(registry.client(victim).is_some());
+
+        // 同源 localhost（无鉴权配置）仍能正常踢人。
+        let resp = raw_dashboard_loopback_no_auth(
+            registry.clone(),
+            kick("localhost:7500", "http://localhost:7500", &body),
+        )
+        .await;
+        assert!(
+            resp.starts_with("HTTP/1.1 200"),
+            "本机同源 POST 必须仍可用：{resp}"
+        );
+        assert!(resp.contains("已踢出"), "{resp}");
+        assert!(
+            registry.client(victim).is_none(),
+            "本机同源 POST 必须真正执行"
         );
     }
 
@@ -2713,6 +3096,7 @@ mod tests {
     async fn spawn_dashboard_cfg(cfg: ServerConfig) -> (SocketAddr, tokio::task::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("绑端口");
         let addr = listener.local_addr().unwrap();
+        let loopback_only = ip_is_loopback(addr.ip());
         let registry = Arc::new(Registry::unlimited());
         let auth: DashboardAuth = Arc::new(RwLock::new(Some(("u".into(), "p".into()))));
         let cfg = Arc::new(cfg);
@@ -2722,7 +3106,7 @@ mod tests {
                 let auth = auth.clone();
                 let cfg = cfg.clone();
                 tokio::spawn(async move {
-                    let _ = handle(stream, peer, registry, auth, cfg, false).await;
+                    let _ = handle(stream, peer, registry, auth, cfg, false, loopback_only).await;
                 });
             }
         });

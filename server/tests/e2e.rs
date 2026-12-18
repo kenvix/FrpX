@@ -459,7 +459,9 @@ async fn http_status(addr: SocketAddr, path: &str, basic: Option<&str>) -> u16 {
         Some(cred) => format!("Authorization: Basic {cred}\r\n"),
         None => String::new(),
     };
-    let req = format!("GET {path} HTTP/1.1\r\nHost: panel\r\n{auth}Connection: close\r\n\r\n");
+    // 面板监听在回环地址时只接受 localhost / 回环 IP 的 Host（Round 24），
+    // 所以这里用实际连接的 `127.0.0.1:<port>`，而不是任意名字。
+    let req = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\n{auth}Connection: close\r\n\r\n");
     s.write_all(req.as_bytes()).await.expect("写请求");
     let mut resp = Vec::new();
     s.read_to_end(&mut resp).await.expect("读响应");
@@ -2857,12 +2859,12 @@ async fn dashboard_post_enforces_strict_cl_te_framing() {
         String::from_utf8_lossy(&resp).into_owned()
     }
 
-    fn post(cred: &str, headers: &str, body: &str) -> Vec<u8> {
+    let post = |cred: &str, headers: &str, body: &str| -> Vec<u8> {
         format!(
-            "POST /api/clients/kick HTTP/1.1\r\nHost: panel\r\nAuthorization: Basic {cred}\r\nX-Nfrp-Csrf: 1\r\n{headers}\r\n{body}"
+            "POST /api/clients/kick HTTP/1.1\r\nHost: 127.0.0.1:{dport}\r\nAuthorization: Basic {cred}\r\nX-Nfrp-Csrf: 1\r\n{headers}\r\n{body}"
         )
         .into_bytes()
-    }
+    };
 
     let body = format!("{{\"run_id\":\"{run_id}\",\"reason\":\"framing-live\"}}");
 
@@ -3088,6 +3090,241 @@ async fn dashboard_post_rejects_cross_site_form_and_requires_csrf_header() {
         registry.client(&run_v2_ok).is_none(),
         "合法同源 v2 写请求必须真正执行"
     );
+}
+
+/// Round 24 finding #1：面板只监听回环地址时，DNS rebinding（攻击者 Host /
+/// Origin 彼此自洽）不得读写无鉴权面板；localhost / 127.0.0.1 / [::1] 仍可用。
+#[tokio::test]
+async fn dashboard_loopback_rejects_dns_rebinding_host() {
+    let dport = free_port();
+    let cfg = ServerConfig {
+        // 审计复现的配置：bind_addr = 127.0.0.1、开 dashboard_port、无面板凭据。
+        bind_addr: "127.0.0.1".into(),
+        dashboard_port: Some(dport),
+        ..base_cfg()
+    };
+    let (port, registry) = start_server_with_registry(cfg).await;
+    let panel = SocketAddr::from(([127, 0, 0, 1], dport));
+
+    async fn raw_http(addr: SocketAddr, raw: &[u8]) -> String {
+        let mut stream = None;
+        for _ in 0..50 {
+            match TcpStream::connect(addr).await {
+                Ok(s) => {
+                    stream = Some(s);
+                    break;
+                }
+                Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
+            }
+        }
+        let mut s = stream.expect("面板端口一直连不上");
+        s.write_all(raw).await.expect("写原始请求");
+        let mut resp = Vec::new();
+        tokio::time::timeout(Duration::from_secs(3), s.read_to_end(&mut resp))
+            .await
+            .expect("面板应在 3 秒内回响应")
+            .expect("读响应");
+        String::from_utf8_lossy(&resp).into_owned()
+    }
+
+    let kick = |host: &str, origin: &str, body: &str, csrf: bool| -> Vec<u8> {
+        let csrf_line = if csrf { "X-Nfrp-Csrf: 1\r\n" } else { "" };
+        format!(
+            "POST /api/clients/kick HTTP/1.1\r\nHost: {host}\r\nOrigin: {origin}\r\n\
+             {csrf_line}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .into_bytes()
+    };
+    let read = |host: &str, origin: Option<&str>| -> Vec<u8> {
+        let origin_line = origin
+            .map(|o| format!("Origin: {o}\r\n"))
+            .unwrap_or_default();
+        format!(
+            "GET /api/status HTTP/1.1\r\nHost: {host}\r\n{origin_line}Connection: close\r\n\r\n"
+        )
+        .into_bytes()
+    };
+
+    let (_conn, run_id) = login(port, TOKEN, "rebind-victim").await;
+    let body = format!("{{\"run_id\":\"{run_id}\",\"reason\":\"rebind\"}}");
+    let evil_host = format!("evil.example:{dport}");
+    let evil_origin = format!("http://evil.example:{dport}");
+    let local_host = format!("localhost:{dport}");
+    let local_origin = format!("http://localhost:{dport}");
+
+    // ① DNS rebinding 读：Host/Origin 都是攻击者域名（旧实现 200 + 状态 JSON）。
+    let resp = raw_http(panel, &read(&evil_host, Some(&evil_origin))).await;
+    assert!(
+        resp.starts_with("HTTP/1.1 403"),
+        "rebinding GET /api/status 必须 403：{resp}"
+    );
+    assert!(
+        !resp.contains("\"clients\""),
+        "rebinding GET 不得返回状态数据：{resp}"
+    );
+    // 健康探针也不能绕过 Host 闸门。
+    let resp = raw_http(
+        panel,
+        format!("GET /api/healthz HTTP/1.1\r\nHost: {evil_host}\r\nConnection: close\r\n\r\n")
+            .as_bytes(),
+    )
+    .await;
+    assert!(
+        resp.starts_with("HTTP/1.1 403"),
+        "rebinding GET /api/healthz 必须 403：{resp}"
+    );
+
+    // ② DNS rebinding 写：旧实现 Host/Origin 自洽 + X-Nfrp-Csrf 即可踢人。
+    let resp = raw_http(panel, &kick(&evil_host, &evil_origin, &body, true)).await;
+    assert!(
+        resp.starts_with("HTTP/1.1 403"),
+        "rebinding POST 必须 403：{resp}"
+    );
+    assert!(
+        registry.client(&run_id).is_some(),
+        "rebinding POST 不得踢掉在线客户端"
+    );
+
+    // ③ 前缀 / 后缀欺骗域名（localhost.evil.example 等）也要拒。
+    for host in [
+        format!("localhost.evil.example:{dport}"),
+        format!("127.0.0.1.evil.example:{dport}"),
+        format!("[::1].evil.example:{dport}"),
+    ] {
+        let resp = raw_http(panel, &read(&host, None)).await;
+        assert!(
+            resp.starts_with("HTTP/1.1 403"),
+            "伪造 Host {host} 必须 403：{resp}"
+        );
+    }
+
+    // ④ 缺 Host → 400（回环面板不能跳过 Host 校验）。
+    let resp = raw_http(
+        panel,
+        b"GET /api/status HTTP/1.1\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(resp.starts_with("HTTP/1.1 400"), "缺 Host 必须 400：{resp}");
+
+    // ⑤ Host 是 localhost，但 Origin 不同源 → 403。
+    let resp = raw_http(panel, &kick(&local_host, &evil_origin, &body, true)).await;
+    assert!(
+        resp.starts_with("HTTP/1.1 403"),
+        "Host 为 localhost 但 Origin 跨站必须 403：{resp}"
+    );
+    assert!(registry.client(&run_id).is_some());
+
+    // ⑥ 同源 localhost（无鉴权）仍能正常踢人。
+    let resp = raw_http(panel, &kick(&local_host, &local_origin, &body, true)).await;
+    assert!(
+        resp.starts_with("HTTP/1.1 200"),
+        "localhost 同源 POST 必须仍可用：{resp}"
+    );
+    assert!(resp.contains("已踢出"), "{resp}");
+    assert!(
+        registry.client(&run_id).is_none(),
+        "本机同源 POST 必须真正执行"
+    );
+
+    // ⑦ Host 为 127.0.0.1 / [::1]（带端口）同样允许，Origin 必须与之同源。
+    let (_c4, run_v4) = login(port, TOKEN, "rebind-v4").await;
+    let body_v4 = format!("{{\"run_id\":\"{run_v4}\",\"reason\":\"v4\"}}");
+    let v4_host = format!("127.0.0.1:{dport}");
+    let v4_origin = format!("http://127.0.0.1:{dport}");
+    let resp = raw_http(panel, &kick(&v4_host, &v4_origin, &body_v4, true)).await;
+    assert!(
+        resp.starts_with("HTTP/1.1 200"),
+        "127.0.0.1 同源 POST 必须仍可用：{resp}"
+    );
+    assert!(registry.client(&run_v4).is_none());
+
+    let (_c5, run_v6) = login(port, TOKEN, "rebind-v6").await;
+    let body_v6 = format!("{{\"run_id\":\"{run_v6}\",\"reason\":\"v6\"}}");
+    let v6_host = format!("[::1]:{dport}");
+    let v6_origin = format!("http://[::1]:{dport}");
+    let resp = raw_http(panel, &kick(&v6_host, &v6_origin, &body_v6, true)).await;
+    assert!(
+        resp.starts_with("HTTP/1.1 200"),
+        "IPv6 方括号 Host 同源 POST 必须仍可用：{resp}"
+    );
+    assert!(registry.client(&run_v6).is_none());
+}
+
+/// Round 24 finding #1 对照：**显式**把面板绑到非回环地址时不启用 Host 白名单，
+/// 反向代理 / 自定义域名（Host 与 Origin 同源）保持原有可用性。
+#[tokio::test]
+async fn dashboard_explicit_non_loopback_bind_keeps_custom_host_working() {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use nfrp_common::config::WebServerConfig;
+
+    let dport = free_port();
+    let cfg = ServerConfig {
+        // 只把面板绑到 0.0.0.0（模拟 `[webServer] addr = "0.0.0.0"`）；
+        // 控制面仍由测试监听器绑在 127.0.0.1。
+        web_server: WebServerConfig {
+            addr: "0.0.0.0".into(),
+            port: dport,
+            user: "admin".into(),
+            password: "s3cret".into(),
+            ..Default::default()
+        },
+        ..base_cfg()
+    };
+    let (port, registry) = start_server_with_registry(cfg).await;
+    let panel = SocketAddr::from(([127, 0, 0, 1], dport));
+    let cred = STANDARD.encode("admin:s3cret");
+
+    async fn raw_http(addr: SocketAddr, raw: &[u8]) -> String {
+        let mut stream = None;
+        for _ in 0..50 {
+            match TcpStream::connect(addr).await {
+                Ok(s) => {
+                    stream = Some(s);
+                    break;
+                }
+                Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
+            }
+        }
+        let mut s = stream.expect("面板端口一直连不上");
+        s.write_all(raw).await.expect("写原始请求");
+        let mut resp = Vec::new();
+        tokio::time::timeout(Duration::from_secs(3), s.read_to_end(&mut resp))
+            .await
+            .expect("面板应在 3 秒内回响应")
+            .expect("读响应");
+        String::from_utf8_lossy(&resp).into_owned()
+    }
+
+    // 自定义域名 Host（不是 localhost / 回环 IP）在显式非回环监听下照常工作。
+    let host = format!("dash.example.com:{dport}");
+    let origin = format!("http://dash.example.com:{dport}");
+    let req = format!(
+        "GET /api/status HTTP/1.1\r\nHost: {host}\r\nAuthorization: Basic {cred}\r\n\
+         Connection: close\r\n\r\n"
+    );
+    let resp = raw_http(panel, req.as_bytes()).await;
+    assert!(
+        resp.starts_with("HTTP/1.1 200"),
+        "显式非回环监听应保留自定义 Host：{resp}"
+    );
+    assert!(resp.contains("\"clients\""), "{resp}");
+
+    let (_conn, run_id) = login(port, TOKEN, "nonloopback").await;
+    let body = format!("{{\"run_id\":\"{run_id}\",\"reason\":\"nonloopback\"}}");
+    let req = format!(
+        "POST /api/clients/kick HTTP/1.1\r\nHost: {host}\r\nAuthorization: Basic {cred}\r\n\
+         Origin: {origin}\r\nX-Nfrp-Csrf: 1\r\nContent-Type: application/json\r\n\
+         Content-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    let resp = raw_http(panel, req.as_bytes()).await;
+    assert!(
+        resp.starts_with("HTTP/1.1 200"),
+        "显式非回环监听的同源自定义域名 POST 必须仍可用：{resp}"
+    );
+    assert!(resp.contains("已踢出"), "{resp}");
+    assert!(registry.client(&run_id).is_none());
 }
 
 // ---------------------------------------------------------------------------
