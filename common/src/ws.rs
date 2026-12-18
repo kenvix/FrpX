@@ -2195,6 +2195,7 @@ mod tests {
         let (client_io, server_io) = tokio::io::duplex(64 * 1024);
         let outbox: Vec<u8> = (0..OUTBOX).map(|i| (i % 251) as u8).collect();
         let response: Vec<u8> = (0..RESPONSE).map(|i| (i % 241) as u8).collect();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
 
         let expect_outbox = outbox.clone();
         let server_response = response.clone();
@@ -2212,6 +2213,9 @@ mod tests {
                 .await
                 .expect("服务端读客户端 outbox");
             assert_eq!(got, expect_outbox, "反向字节流必须逐字节无损");
+            // 客户端在读完 response 后通知；否则服务端可能在客户端读完前
+            // drop server_io，导致客户端最后一个 poll_read 看到提前 EOF。
+            let _ = done_rx.await;
         });
 
         let mut client = WsStream::new(client_io, true, Vec::new());
@@ -2260,6 +2264,23 @@ mod tests {
             }
         }
         assert_eq!(got, response, "对端响应必须逐字节无损");
+        let _ = done_tx.send(());
+        // tx 可能仍有已接受但未真正写出的尾字节；继续 poll_flush，
+        // 否则服务端 read_exact 会一直等到 5 秒超时（测试自身死锁）。
+        let flush_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            match Pin::new(&mut client).poll_flush(&mut cx) {
+                Poll::Ready(Ok(())) => break,
+                Poll::Ready(Err(e)) => panic!("客户端 poll_flush 出错：{e}"),
+                Poll::Pending => {
+                    assert!(
+                        tokio::time::Instant::now() < flush_deadline,
+                        "服务端读侧未排空 outbox，poll_flush 卡住"
+                    );
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            }
+        }
         tokio::time::timeout(Duration::from_secs(5), server)
             .await
             .expect("服务端不能卡住")
