@@ -2010,6 +2010,116 @@ async fn tcpmux_proxy_auth_returns_407_before_ok() {
     assert!(resp.contains("foo:GET /x"), "{resp}");
 }
 
+/// Round 21：tcpmux `loadBalancer.group` 的 `httpUser` / `httpPassword` 必须
+/// 参与组身份，认证门不能随轮询选中哪条成员路由而变化。
+///
+/// 官方 `TCPMuxGroup` 要求组内成员 username/password 完全相同，不一致的
+/// 第二个成员注册失败（`group params invalid`）。修复前 NFRP 把认证字段排除
+/// 在组身份之外，成员可以带着不同（甚至空）凭据加入同一组；`handle_tcpmux`
+/// 只校验轮询选中成员的凭据，于是匿名 / 错密码的 CONNECT 有一半概率落到
+/// 无认证成员上并拿到 200（审计实测 6/12）。
+#[tokio::test]
+async fn tcpmux_group_rejects_mismatched_http_credentials_and_keeps_auth_uniform() {
+    let backend_a = tagged_http_backend("A").await;
+    let backend_b = tagged_http_backend("B").await;
+    let mut cfg = base_cfg();
+    cfg.tcpmux_http_connect_port = Some(free_port());
+    let mux_port = cfg.tcpmux_http_connect_port.unwrap();
+    let port = start_server(cfg).await;
+    let domain = "mux-group.example.com";
+
+    let (mut conn, run_id) = login(port, TOKEN, "muxlb").await;
+    let group_proxy = |name: &str, user: &str, pwd: &str| NewProxy {
+        proxy_name: name.into(),
+        proxy_type: "tcpmux".into(),
+        custom_domains: vec![domain.into()],
+        multiplexer: "httpconnect".into(),
+        group: "muxgrp".into(),
+        group_key: "k".into(),
+        http_user: user.into(),
+        http_pwd: pwd.into(),
+        ..Default::default()
+    };
+
+    let first = register_proxy(&mut conn, group_proxy("mux-a", "alice", "s3cret")).await;
+    assert!(
+        first.error.is_empty(),
+        "组首成员应注册成功：{}",
+        first.error
+    );
+
+    // 空凭据 / 不同用户名 / 同用户名不同密码：注册必须失败，不能进入这个组。
+    for (name, user, pwd) in [
+        ("mux-anon", "", ""),
+        ("mux-bad-user", "bob", "s3cret"),
+        ("mux-bad-pwd", "alice", "wrong"),
+    ] {
+        let bad = register_proxy(&mut conn, group_proxy(name, user, pwd)).await;
+        assert!(
+            bad.error.contains("group params invalid"),
+            "{name}: 凭据不一致的 tcpmux 组成员必须被拒（group params invalid）：{}",
+            bad.error
+        );
+    }
+
+    // 凭据一致的第二个成员照常加入同一组，仍按轮询分摊。
+    let second = register_proxy(&mut conn, group_proxy("mux-b", "alice", "s3cret")).await;
+    assert!(
+        second.error.is_empty(),
+        "凭据一致的第二成员应注册成功：{}",
+        second.error
+    );
+    spawn_provider_multi(
+        conn,
+        port,
+        run_id,
+        std::collections::HashMap::from([
+            ("mux-a".to_string(), backend_a),
+            ("mux-b".to_string(), backend_b),
+        ]),
+    );
+
+    // 未带凭据 / 密码错：每次都必须 407，绝不能因轮询选定某成员而放行。
+    for _ in 0..6 {
+        let (head, _) = tcpmux_roundtrip(mux_port, domain, None).await;
+        assert!(
+            head.starts_with("HTTP/1.1 407"),
+            "匿名 CONNECT 必须 407（不能落到无认证成员）：{head}"
+        );
+    }
+    for _ in 0..6 {
+        let (head, _) = tcpmux_roundtrip(mux_port, domain, Some(("alice", "wrong"))).await;
+        assert!(
+            head.starts_with("HTTP/1.1 407"),
+            "错误密码的 CONNECT 必须 407（不能落到另一套凭据的成员）：{head}"
+        );
+    }
+
+    // 正确凭据：6 次全 200，且轮询仍落到两个不同后端（认证一致、LB 未失效）。
+    let mut tags = Vec::new();
+    for _ in 0..6 {
+        let (head, resp) = tcpmux_roundtrip(mux_port, domain, Some(("alice", "s3cret"))).await;
+        assert!(
+            head.starts_with("HTTP/1.1 200"),
+            "正确凭据的 CONNECT 必须 200：{head}"
+        );
+        tags.push(resp.chars().next().unwrap_or('?'));
+    }
+    assert_eq!(
+        tags.iter().filter(|t| **t == 'A').count(),
+        3,
+        "6 次请求应平均分给后端 A：{tags:?}"
+    );
+    assert_eq!(
+        tags.iter().filter(|t| **t == 'B').count(),
+        3,
+        "6 次请求应平均分给后端 B：{tags:?}"
+    );
+    for pair in tags.windows(2) {
+        assert_ne!(pair[0], pair[1], "连续请求应轮流落到不同后端：{tags:?}");
+    }
+}
+
 /// `tcpmuxPassthrough = true`：连 CONNECT 请求本身都转发给内网服务，
 /// 由内网服务自己回 200 —— 适合内网本身就是 HTTP 代理的场景。
 #[tokio::test]
