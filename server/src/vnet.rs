@@ -185,13 +185,17 @@ struct VnetSettings {
     gateway: Ipv4Addr,
     /// 用户写的原始网段字符串（trim 后），只用于日志与错误文案。
     subnet_raw: String,
+    /// 与网关一起在这里构造：`--check` 与真正启动走同一个池，保证网关
+    /// 预留规则不会一边校验一边漏掉。
+    pool: IpPool,
 }
 
 /// 服务端 `[vnet]` 配置的**唯一**校验入口。
 ///
 /// `VnetHub::from_config`（真正启动）与 [`validate_config`]（`--check` 预检）
-/// 都走这里，所以缺 subnet、subnet 非法/太小、gateway 非法/不在网段、MTU 越界
-/// 这几类错误在两个入口必然给出完全相同的结果与文案，不会一边放行一边拒绝。
+/// 都走这里，所以缺 subnet、subnet 非法/太小、gateway 非法/不在网段/是网络号
+/// 或广播地址、MTU 越界这几类错误在两个入口必然给出完全相同的结果与文案，
+/// 不会一边放行一边拒绝。
 ///
 /// 调用方负责先判断 `vnet_listen_port()`：没启用 VirtualNet 时启动根本不会
 /// 读 `[vnet]`，预检也不该拿一段未启用的配置误报。
@@ -220,6 +224,11 @@ fn parse_config(cfg: &ServerConfig) -> Result<VnetSettings> {
         if !subnet.contains(gw) {
             anyhow::bail!("[vnet] gateway {gw} 不在网段 {subnet_s} 里");
         }
+        if !subnet.is_host(gw) {
+            anyhow::bail!(
+                "[vnet] gateway {gw} 必须是 {subnet_s} 内的可用主机地址（不能是网络号或广播地址）"
+            );
+        }
         gw
     };
     // 与 `VirtualNetConfig::validate` 的 MTU 范围同口径。早先 `from_config`
@@ -227,10 +236,15 @@ fn parse_config(cfg: &ServerConfig) -> Result<VnetSettings> {
     if cfg.vnet.mtu < 576 || cfg.vnet.mtu > 65535 {
         anyhow::bail!("[vnet] mtu 应在 576..=65535，收到 {}", cfg.vnet.mtu);
     }
+    // 地址池永久保留网关（自定义网关可能在最高位，例如 `.254`）。
+    // 解析阶段的 `subnet.size() < 4` 与 `is_host(gateway)` 已保证这里不会失败；
+    // 仍用 `?` 走同一条构造路径，`--check` 也顺带验证一遍"至少剩一个客户端地址"。
+    let pool = IpPool::new(subnet, gateway).map_err(|e| anyhow::anyhow!("[vnet] {e}"))?;
     Ok(VnetSettings {
         subnet,
         gateway,
         subnet_raw: subnet_s.to_string(),
+        pool,
     })
 }
 
@@ -251,6 +265,7 @@ impl VnetHub {
             subnet,
             gateway,
             subnet_raw,
+            pool,
         } = parse_config(cfg)?;
 
         info!(
@@ -267,7 +282,7 @@ impl VnetHub {
                 subnet,
                 gateway,
                 mtu: cfg.vnet.mtu,
-                pool: IpPool::new(subnet),
+                pool,
                 routes: Switch::new(),
                 sinks: HashMap::new(),
                 owners: HashMap::new(),
@@ -303,6 +318,9 @@ impl VnetHub {
             Some(w) => {
                 if !g.subnet.contains(w) {
                     anyhow::bail!("请求的地址 {w} 不在虚拟网段 {} 内", g.subnet);
+                }
+                if !g.subnet.is_host(w) {
+                    anyhow::bail!("{w} 是网络号或广播地址，不能分配给客户端");
                 }
                 if w == g.gateway {
                     anyhow::bail!("{w} 是网关地址，不能分配给客户端");
@@ -554,6 +572,18 @@ impl VnetHub {
         let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
         g.routes.ips_of(&g.network, client).into_iter().next()
     }
+
+    /// 这个 hub 所属的虚拟网络名（来自 `[vnet] network`）。
+    ///
+    /// `serve_conn` 用它拒绝网络名不匹配的注册：服务端只有一个地址池 / 路由表，
+    /// 不能让声明了其他网络名的客户端"悄悄"落进这个网络、与同名隔离的约定不符。
+    pub fn network_name(&self) -> String {
+        self.inner
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .network
+            .clone()
+    }
 }
 
 impl std::fmt::Debug for VnetHub {
@@ -739,6 +769,20 @@ async fn serve_conn(
         }
     };
 
+    // 虚拟网络名隔离：服务端只有 `[vnet] network` 指定的一个地址池 / 路由表。
+    // `reg.network` 原先只写日志，客户端写不同 network 仍会加入同一个 hub 并
+    // 互通，与配置注释“不同名互相隔离”不符。这里显式拒绝不匹配的名字，
+    // 宁可让配置错误在连接时立刻可见，也不静默混网。
+    let hub_network = hub.network_name();
+    if reg.network.trim() != hub_network.trim() {
+        let msg = format!(
+            "虚拟网络名不匹配：客户端请求 {:?}，服务端为 {:?}",
+            reg.network, hub_network
+        );
+        let _ = write_resp(&mut stream, &VnetRegisterResp::denied(&msg)).await;
+        anyhow::bail!("VirtualNet 注册被拒绝：{msg}");
+    }
+
     // ④ 分配地址并登记路由
     let want: Option<Ipv4Addr> = if reg.address.trim().is_empty() {
         None
@@ -909,17 +953,27 @@ pub fn client_server_port(cfg: &nfrp_common::config::ClientConfig) -> Option<u16
 mod tests {
     use super::*;
     use nfrp_common::vnet::{encode_frame, take_frame};
+    use std::time::Duration;
 
     fn hub() -> VnetHub {
-        let cfg = ServerConfig {
+        hub_cfg("100.64.0.0/24", "", "default")
+    }
+
+    fn vnet_cfg(subnet: &str, gateway: &str, network: &str) -> ServerConfig {
+        ServerConfig {
             vnet_port: Some(17020),
             vnet: nfrp_common::vnet::VirtualNetConfig {
-                subnet: "100.64.0.0/24".into(),
+                subnet: subnet.into(),
+                gateway: gateway.into(),
+                network: network.into(),
                 ..Default::default()
             },
             ..Default::default()
-        };
-        VnetHub::from_config(&cfg).unwrap()
+        }
+    }
+
+    fn hub_cfg(subnet: &str, gateway: &str, network: &str) -> VnetHub {
+        VnetHub::from_config(&vnet_cfg(subnet, gateway, network)).unwrap()
     }
 
     fn sink() -> (mpsc::Sender<Vec<u8>>, mpsc::Receiver<Vec<u8>>) {
@@ -1050,6 +1104,145 @@ mod tests {
         assert_eq!(hdr.src, gw);
         assert_eq!(hdr.dst, j.ip);
         assert_eq!(reply[20], 0, "必须是 Echo Reply");
+    }
+
+    /// Round 24 finding 2 回归：自定义网关放在 `100.64.0.254`（地址池最高位）
+    /// 时，首台自动分配的客户端不能再拿到 `.254`。
+    ///
+    /// 修复前：`join(None)` 直接把网关发给客户端；随后 `route` 先判
+    /// `dst == gateway`，去往该客户端的 TCP/UDP 单播全部被静默丢弃，而客户端
+    /// 还能冒用网关源地址。
+    #[test]
+    fn round24_自定义网关_254_自动分配跳过且单播可达() {
+        let h = hub_cfg("100.64.0.0/24", "100.64.0.254", "default");
+        let gw: Ipv4Addr = "100.64.0.254".parse().unwrap();
+        let (txa, mut rxa) = sink();
+        let (txb, mut rxb) = sink();
+        let ja = h.join(&sk("a"), None, txa).expect("第一台客户端加入");
+        let jb = h.join(&sk("b"), None, txb).expect("第二台客户端加入");
+
+        assert_ne!(ja.ip, gw, "第一台自动分配的客户端不能拿到网关地址");
+        assert_eq!(
+            ja.ip,
+            "100.64.0.253".parse::<Ipv4Addr>().unwrap(),
+            "网关 .254 被跳过后应从 .253 开始分配"
+        );
+        assert_ne!(jb.ip, gw, "后续自动分配同样不能拿到网关地址");
+
+        // 单播到 ja：不能再被 `dst == gateway` 的分支吃掉。
+        let pkt = fake_udp(jb.ip, ja.ip, b"unicast-to-a");
+        assert!(h.route(&sk("b"), &pkt), "发往 ja 的单播必须正常投递");
+        assert_eq!(rxa.try_recv().unwrap(), pkt);
+        assert!(rxb.try_recv().is_err(), "单播不应回给发送者");
+
+        // 网关自己仍由服务端应答。
+        let mut ping = fake_udp(ja.ip, gw, b"");
+        ping[9] = 1;
+        ping[20] = 8;
+        ping.resize(28, 0);
+        assert!(h.route(&sk("a"), &ping), "网关 ping 仍应被应答");
+        let reply = rxa.try_recv().expect("应收到网关 Echo Reply");
+        let hdr = vnet::parse_ipv4(&reply).unwrap();
+        assert_eq!(hdr.src, gw);
+        assert_eq!(hdr.dst, ja.ip);
+
+        // ja 不再拥有网关源地址：它冒用 gw 作为源地址必须被拒并计入 spoofed。
+        let spoof = fake_udp(gw, jb.ip, b"i-am-gateway");
+        assert!(!h.route(&sk("a"), &spoof), "客户端不得冒用自定义网关源地址");
+        assert!(rxb.try_recv().is_err());
+        assert_eq!(h.stats().unwrap().dropped_spoofed, 1);
+
+        // 显式申请网关地址仍然被拒，且池里网关未被占用。
+        let e = h
+            .join(&sk("gw-client"), Some(gw), sink().0)
+            .expect_err("显式申请网关必须被拒")
+            .to_string();
+        assert!(e.contains("网关地址"), "{e}");
+        let e = h
+            .join(
+                &sk("net-client"),
+                Some("100.64.0.0".parse().unwrap()),
+                sink().0,
+            )
+            .expect_err("显式申请网络号必须被拒")
+            .to_string();
+        assert!(e.contains("网络号或广播地址"), "{e}");
+        assert_eq!(h.stats().unwrap().leased, 2, "失败的显式申请不能占租约");
+    }
+
+    /// 显式配置默认网关 `.1` 与留空时都要保留 `.1`，自动分配仍从 `.254` 开始。
+    #[test]
+    fn round24_默认与显式网关_1_均从高位开始分配() {
+        for gateway in ["", "100.64.0.1"] {
+            let h = hub_cfg("100.64.0.0/24", gateway, "default");
+            let gw: Ipv4Addr = "100.64.0.1".parse().unwrap();
+            let ja = h.join(&sk("a"), None, sink().0).unwrap();
+            assert_ne!(ja.ip, gw, "gateway={gateway:?}: 不得把 .1 分给客户端");
+            assert_eq!(
+                ja.ip,
+                "100.64.0.254".parse::<Ipv4Addr>().unwrap(),
+                "gateway={gateway:?}: 网关不占高位时仍从 .254 开始"
+            );
+        }
+    }
+
+    /// 小网段 `/30`：默认网关 `.1` 时唯一客户端地址是 `.2`；自定义网关 `.2`
+    /// 时唯一客户端地址是 `.1`；第二台客户端得到明确耗尽错误，不会发出网关。
+    #[test]
+    fn round24_小网段_30_尊重网关预留并正确耗尽() {
+        let h = hub_cfg("100.64.0.0/30", "", "default");
+        let ja = h
+            .join(&sk("a"), None, sink().0)
+            .expect("/30 应还能放一个客户端");
+        assert_eq!(ja.ip, "100.64.0.2".parse::<Ipv4Addr>().unwrap());
+        assert_ne!(ja.ip, ja.gateway);
+        let e = h
+            .join(&sk("b"), None, sink().0)
+            .expect_err("/30 第二台客户端应报地址耗尽")
+            .to_string();
+        assert!(e.contains("地址已用完"), "{e}");
+
+        let h = hub_cfg("100.64.0.0/30", "100.64.0.2", "default");
+        let ja = h.join(&sk("a"), None, sink().0).unwrap();
+        assert_eq!(
+            ja.ip,
+            "100.64.0.1".parse::<Ipv4Addr>().unwrap(),
+            "网关占 .2 时客户端应拿 .1"
+        );
+        assert_ne!(ja.ip, ja.gateway);
+        assert!(h.join(&sk("b"), None, sink().0).is_err());
+    }
+
+    /// 网关必须是网段内的可用主机：网络号/广播地址不能当网关；`/31` 太小。
+    /// `parse_config` 与 `--check` 必须同口径（这里直接比两条路径的错误文案）。
+    #[test]
+    fn round24_网关不能是网络号或广播地址且小网段被拒() {
+        for (subnet, gateway) in [
+            ("100.64.0.0/24", "100.64.0.0"),
+            ("100.64.0.0/24", "100.64.0.255"),
+            ("100.64.0.0/30", "100.64.0.0"),
+            ("100.64.0.0/30", "100.64.0.3"),
+        ] {
+            let cfg = vnet_cfg(subnet, gateway, "default");
+            let e = VnetHub::from_config(&cfg)
+                .expect_err("网络号/广播不能当网关")
+                .to_string();
+            assert!(
+                e.contains("gateway") && e.contains("网络号或广播地址"),
+                "{e}"
+            );
+            let check = validate_config(&cfg).expect_err("--check 也应拒绝");
+            assert_eq!(
+                format!("{check:#}"),
+                format!("{:#}", VnetHub::from_config(&cfg).unwrap_err()),
+                "预检与启动必须给出同一条错误"
+            );
+        }
+        let e = VnetHub::from_config(&vnet_cfg("100.64.0.0/31", "", "default"))
+            .expect_err("/31 太小")
+            .to_string();
+        assert!(e.contains("subnet 太小"), "{e}");
+        assert!(validate_config(&vnet_cfg("100.64.0.0/31", "", "default")).is_err());
     }
 
     #[test]
@@ -1776,10 +1969,19 @@ mod tests {
     /// 用真实 TCP 连接注册一个 VNet 成员，返回注册应答（默认 `SecurityContext`
     /// 是空 token，注册无需凭证）。
     async fn register_test_peer(stream: &mut TcpStream, name: &str) -> VnetRegisterResp {
+        register_test_peer_net(stream, name, "default").await
+    }
+
+    /// 同 [`register_test_peer`]，但可指定 `network`，用于网络名隔离回归。
+    async fn register_test_peer_net(
+        stream: &mut TcpStream,
+        name: &str,
+        network: &str,
+    ) -> VnetRegisterResp {
         let ts = nfrp_common::util::now_unix_secs() as i64;
         let reg = VnetRegister {
             client: name.to_string(),
-            network: "default".to_string(),
+            network: network.to_string(),
             address: String::new(),
             token: String::new(),
             timestamp: ts,
@@ -1790,6 +1992,67 @@ mod tests {
             .await
             .expect("读注册应答");
         VnetRegisterResp::from_line(&line).expect("解析注册应答")
+    }
+
+    /// 网络名隔离：服务端只承载 `[vnet] network` 的一个 hub；客户端声明别的
+    /// 网络名时必须在注册阶段被拒绝，而不是悄悄加入同一个地址池 / 路由表。
+    /// 名称一致（含首尾空白归一后一致）时正常加入。
+    #[tokio::test]
+    async fn round24_网络名不匹配的注册被拒绝且不占地址() {
+        let h = Arc::new(hub_cfg("100.64.0.0/24", "", "corp"));
+        let sec = Arc::new(SecurityContext::default());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hub_for_accept = h.clone();
+        let accept_task = tokio::spawn(async move {
+            let mut tasks = Vec::new();
+            for _ in 0..2 {
+                let (stream, peer) = listener.accept().await.expect("accept");
+                let hub = hub_for_accept.clone();
+                let sec = sec.clone();
+                tasks.push(tokio::spawn(async move {
+                    serve_conn(stream, peer, hub, sec).await
+                }));
+            }
+            tasks
+        });
+
+        let mut wrong = TcpStream::connect(addr).await.unwrap();
+        let denied = register_test_peer_net(&mut wrong, "wrong-net", "other").await;
+        assert!(!denied.ok, "网络名不匹配必须被拒绝");
+        assert!(
+            denied.error.contains("虚拟网络名不匹配"),
+            "拒绝理由应点明网络名不匹配：{}",
+            denied.error
+        );
+        assert_eq!(h.stats().unwrap().peers, 0, "被拒注册不能留下成员/路由");
+        assert_eq!(h.stats().unwrap().leased, 0, "被拒注册不能占用地址");
+        drop(wrong);
+
+        let mut right = TcpStream::connect(addr).await.unwrap();
+        let ok = register_test_peer_net(&mut right, "right-net", "corp").await;
+        assert!(ok.ok, "网络名匹配应正常加入：{}", ok.error);
+        let ip: Ipv4Addr = ok.address.parse().unwrap();
+        assert_eq!(ip, "100.64.0.254".parse::<Ipv4Addr>().unwrap());
+        assert_eq!(h.stats().unwrap().peers, 1);
+        assert_eq!(h.stats().unwrap().leased, 1);
+        assert_ne!(
+            ip,
+            "100.64.0.1".parse::<Ipv4Addr>().unwrap(),
+            "不得拿到网关"
+        );
+        drop(right);
+
+        let tasks = tokio::time::timeout(Duration::from_secs(5), accept_task)
+            .await
+            .expect("accept 任务应已完成")
+            .expect("accept 任务不能 panic");
+        for (i, task) in tasks.into_iter().enumerate() {
+            let res = tokio::time::timeout(Duration::from_secs(5), task)
+                .await
+                .unwrap_or_else(|_| panic!("第 {i} 个连接任务应在超时内结束"));
+            let _ = res.expect("连接任务不能 panic");
+        }
     }
 
     /// 端到端回归（Round 21 extra x29-vnet）：真实 `serve_conn` + loopback TCP，

@@ -279,13 +279,27 @@ pub fn checksum(data: &[u8]) -> u16 {
     !(sum as u16)
 }
 
+impl Subnet {
+    /// 是否是网段内**可分配给主机**的地址：排除网络号与广播地址。
+    ///
+    /// `contains` 会把网络号和广播地址也算在网段里，但这两个地址不能当
+    /// 网关或客户端地址。网关校验与地址池都走这一条，避免两边口径不一致。
+    pub fn is_host(&self, ip: Ipv4Addr) -> bool {
+        self.contains(ip) && ip != self.network() && ip != self.broadcast()
+    }
+}
+
 /// 地址池：给每个客户端分配一个虚拟 IP，断线归还。
 ///
-/// 分配策略：**从高往低**发（`.254`、`.253`…），把低段留给用户手写静态地址
-/// 或者网关，避免冲突。
+/// 分配策略：**从高往低**发（`.254`、`.253`…），把低段留给用户手写静态地址，
+/// 并始终跳过网络号、广播地址和**服务端网关**（自定义网关可能在任意位置，
+/// 例如 `.254`；它绝不能自动分给客户端，否则去往该客户端的单播会被当成
+/// 网关流量处理）。
 #[derive(Debug, Clone)]
 pub struct IpPool {
     subnet: Subnet,
+    /// 服务端保留的网关地址：永不自动分配，显式占用也会被拒绝。
+    gateway: Ipv4Addr,
     /// 已分配：owner（客户端 id）→ 地址
     leased: HashMap<String, Ipv4Addr>,
     /// 已被占用的地址集合（含静态登记的）
@@ -294,18 +308,36 @@ pub struct IpPool {
 }
 
 impl IpPool {
-    pub fn new(subnet: Subnet) -> Self {
-        // 保留网络号与广播地址
-        Self {
+    /// 新建地址池，`gateway` 会被永久保留。
+    ///
+    /// 拒绝不在网段内 / 是网络号或广播地址的网关，以及连一个客户端地址都
+    /// 剩不下的网段（如 `/31`）。
+    pub fn new(subnet: Subnet, gateway: Ipv4Addr) -> anyhow::Result<Self> {
+        if subnet.size() < 4 {
+            anyhow::bail!("网段 {subnet} 太小：至少需要网络号、广播地址、网关和一个客户端地址");
+        }
+        if !subnet.is_host(gateway) {
+            anyhow::bail!(
+                "网关 {gateway} 必须是网段 {subnet} 内的可用主机地址（不能是网络号或广播地址）"
+            );
+        }
+        Ok(Self {
             subnet,
+            gateway,
             leased: HashMap::new(),
             taken: std::collections::HashSet::new(),
+            // 保留网络号与广播地址；网关在 `is_assignable` 里一并排除。
             next: subnet.size().saturating_sub(2),
-        }
+        })
     }
 
     pub fn subnet(&self) -> Subnet {
         self.subnet
+    }
+
+    /// 自动分配 / 显式占用都只允许网段内、非网络号/广播、非网关的地址。
+    fn is_assignable(&self, ip: Ipv4Addr) -> bool {
+        self.subnet.is_host(ip) && ip != self.gateway
     }
 
     /// 为 `owner` 分配一个地址。已经有分配时直接返回原来那个（幂等）。
@@ -314,7 +346,8 @@ impl IpPool {
             return Some(*ip);
         }
         // 从高往低扫一圈，找不到就放弃（网段满了）。
-        // 索引 0 是网络号、size-1 是广播地址，都不能发出去。
+        // 索引 0 是网络号、size-1 是广播地址，都不能发出去；网关同样跳过
+        // （自定义网关在 .254 时就等于最高位）。
         let hi = self.subnet.size().saturating_sub(2);
         let mut i = self.next.min(hi);
         loop {
@@ -322,7 +355,7 @@ impl IpPool {
                 break;
             }
             if let Some(ip) = self.subnet.nth(i) {
-                if !self.taken.contains(&ip) {
+                if self.is_assignable(ip) && !self.taken.contains(&ip) {
                     self.leased.insert(owner.to_string(), ip);
                     self.taken.insert(ip);
                     self.next = i - 1;
@@ -338,8 +371,11 @@ impl IpPool {
     }
 
     /// 显式占用一个地址（用户手写 / 需要固定 IP 时）。
+    ///
+    /// 网段外、网络号、广播地址和网关地址都返回 `false`；调用方不能借
+    /// `claim` 绕过自动分配的保留规则。
     pub fn claim(&mut self, owner: &str, ip: Ipv4Addr) -> bool {
-        if self.taken.contains(&ip) {
+        if !self.is_assignable(ip) || self.taken.contains(&ip) {
             return false;
         }
         if let Some(old) = self.leased.insert(owner.to_string(), ip) {
@@ -1102,26 +1138,43 @@ mod tests {
         assert!(Subnet::parse("10.0.0.0/xx").is_err());
     }
 
-    /// 分配必须**避开网络号与广播地址**，否则内网会出现诡异的不通。
+    #[test]
+    fn 网段主机地址排除网络号广播地址与网段外() {
+        let subnet = Subnet::parse("100.64.0.0/29").unwrap();
+        assert!(!subnet.is_host("100.64.0.0".parse().unwrap()));
+        assert!(!subnet.is_host("100.64.0.7".parse().unwrap()));
+        assert!(!subnet.is_host("100.64.1.1".parse().unwrap()));
+        for i in 1..=6 {
+            assert!(subnet.is_host(Ipv4Addr::new(100, 64, 0, i)));
+        }
+    }
+
+    /// 分配必须**避开网络号、广播地址与网关**，否则内网会出现诡异的不通。
     #[test]
     fn 地址池避开网络号与广播() {
         let subnet = Subnet::parse("100.64.0.0/29").unwrap(); // 8 个地址
-        let mut pool = IpPool::new(subnet);
+        let gateway: Ipv4Addr = "100.64.0.1".parse().unwrap();
+        let mut pool = IpPool::new(subnet, gateway).unwrap();
         let mut got = Vec::new();
-        for i in 0..6 {
+        for i in 0..5 {
             got.push(pool.acquire(&format!("c{i}")).expect("还有地址"));
         }
         let net: Ipv4Addr = "100.64.0.0".parse().unwrap();
         let bc: Ipv4Addr = "100.64.0.7".parse().unwrap();
         assert!(!got.contains(&net), "不能把网络号分出去");
         assert!(!got.contains(&bc), "不能把广播地址分出去");
-        // 8 个地址 - 网络号 - 广播 = 6 个可用，正好发完
+        assert!(!got.contains(&gateway), "不能把网关地址分出去");
+        // 8 个地址 - 网络号 - 广播 - 网关 = 5 个可分配，正好发完
         assert!(pool.acquire("c99").is_none(), "地址池应当已满");
     }
 
     #[test]
     fn 地址池幂等与回收() {
-        let mut pool = IpPool::new(Subnet::parse("100.64.0.0/24").unwrap());
+        let mut pool = IpPool::new(
+            Subnet::parse("100.64.0.0/24").unwrap(),
+            "100.64.0.1".parse().unwrap(),
+        )
+        .unwrap();
         let a = pool.acquire("alice").unwrap();
         assert_eq!(
             pool.acquire("alice").unwrap(),
@@ -1140,7 +1193,11 @@ mod tests {
 
     #[test]
     fn 静态占用冲突时拒绝() {
-        let mut pool = IpPool::new(Subnet::parse("100.64.0.0/24").unwrap());
+        let mut pool = IpPool::new(
+            Subnet::parse("100.64.0.0/24").unwrap(),
+            "100.64.0.1".parse().unwrap(),
+        )
+        .unwrap();
         let ip: Ipv4Addr = "100.64.0.9".parse().unwrap();
         assert!(pool.claim("alice", ip));
         assert!(!pool.claim("bob", ip), "同一个地址不能被两个人占用");
@@ -1149,6 +1206,107 @@ mod tests {
             let got = pool.acquire(&format!("u{i}")).unwrap();
             assert_ne!(got, ip, "自动分配撞上了静态占用");
         }
+    }
+
+    /// Round 24 finding 2 回归：自定义网关（`.254`）必须从自动分配中排除。
+    /// 旧实现从 `size-2` 开始发，第一台客户端会拿到网关地址，随后去往它的
+    /// 单播被服务端当网关流量处理（TCP/UDP 静默丢弃）。
+    #[test]
+    fn 地址池跳过自定义的高位网关() {
+        let subnet = Subnet::parse("100.64.0.0/24").unwrap();
+        let gw: Ipv4Addr = "100.64.0.254".parse().unwrap();
+        let mut pool = IpPool::new(subnet, gw).unwrap();
+
+        let first = pool.acquire("a").unwrap();
+        assert_eq!(first, "100.64.0.253".parse::<Ipv4Addr>().unwrap());
+        assert_ne!(first, gw, "自动分配不得把网关地址发给客户端");
+
+        let mut got = vec![first];
+        for i in 0..32 {
+            got.push(pool.acquire(&format!("u{i}")).unwrap());
+        }
+        assert!(!got.contains(&gw), "整个自动分配过程都不得发出网关地址");
+        assert_eq!(pool.leased_count(), got.len());
+        assert_eq!(pool.get("a"), Some(first), "重复查询/幂等性不受影响");
+
+        // 网关不能借显式占用（静态 IP）绕过去。
+        let mut pool2 = IpPool::new(subnet, gw).unwrap();
+        assert!(!pool2.claim("x", gw), "网关地址不能被静态占用");
+        assert_eq!(pool2.leased_count(), 0);
+    }
+
+    /// 默认 `.1` 网关同样要保留；自动分配仍从高位开始（`.254`）。
+    #[test]
+    fn 地址池也保留默认网关_1_且高位分配不受影响() {
+        let subnet = Subnet::parse("100.64.0.0/24").unwrap();
+        let gw: Ipv4Addr = "100.64.0.1".parse().unwrap();
+        let mut pool = IpPool::new(subnet, gw).unwrap();
+
+        let first = pool.acquire("a").unwrap();
+        assert_eq!(first, "100.64.0.254".parse::<Ipv4Addr>().unwrap());
+        let mut got = vec![first];
+        while let Some(ip) = pool.acquire(&format!("u{}", got.len())) {
+            got.push(ip);
+        }
+        assert_eq!(
+            got.len(),
+            253,
+            "除网络号、广播、网关外 253 个地址都应可分配"
+        );
+        assert!(!got.contains(&gw), "默认网关 .1 同样不能被分出去");
+    }
+
+    /// 小网段 `/30`：网关占掉一个主机位后只剩一个客户端地址；网关选 `.1`
+    /// 还是 `.2` 决定最后发出去的是另一个。网络号/广播不能当网关。
+    #[test]
+    fn 小网段_30_只保留一个客户端地址且拒绝非法网关() {
+        let subnet = Subnet::parse("100.64.0.0/30").unwrap();
+
+        let mut p1 = IpPool::new(subnet, "100.64.0.1".parse().unwrap()).unwrap();
+        assert_eq!(
+            p1.acquire("a").unwrap(),
+            "100.64.0.2".parse::<Ipv4Addr>().unwrap()
+        );
+        assert!(p1.acquire("b").is_none(), "/30 除网关外只有一个可分配地址");
+
+        let mut p2 = IpPool::new(subnet, "100.64.0.2".parse().unwrap()).unwrap();
+        assert_eq!(
+            p2.acquire("a").unwrap(),
+            "100.64.0.1".parse::<Ipv4Addr>().unwrap()
+        );
+        assert!(p2.acquire("b").is_none());
+
+        for bad in ["100.64.0.0", "100.64.0.3", "100.64.1.1"] {
+            let gw: Ipv4Addr = bad.parse().unwrap();
+            assert!(
+                IpPool::new(subnet, gw).is_err(),
+                "{bad} 不能作为 /30 的网关"
+            );
+        }
+        assert!(
+            IpPool::new(
+                Subnet::parse("100.64.0.0/31").unwrap(),
+                "100.64.0.0".parse().unwrap()
+            )
+            .is_err(),
+            "/31 连网关和客户端都放不下"
+        );
+    }
+
+    /// `claim` 不能接受网段外、网络号、广播地址；这些地址不该被静态占用。
+    #[test]
+    fn 静态占用拒绝网段外与网络广播地址() {
+        let subnet = Subnet::parse("100.64.0.0/29").unwrap();
+        let gw: Ipv4Addr = "100.64.0.1".parse().unwrap();
+        let mut pool = IpPool::new(subnet, gw).unwrap();
+        for bad in ["100.64.0.0", "100.64.0.7", "100.64.1.1"] {
+            assert!(
+                !pool.claim("x", bad.parse().unwrap()),
+                "{bad} 不应被静态占用"
+            );
+        }
+        assert!(pool.claim("x", "100.64.0.2".parse().unwrap()));
+        assert_eq!(pool.leased_count(), 1);
     }
 
     // ---- 交换机 ----
