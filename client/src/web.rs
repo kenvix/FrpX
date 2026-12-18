@@ -137,7 +137,7 @@ pub struct Hub {
 }
 
 /// 单条代理的注册结果。
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct RegState {
     pub registered: bool,
     /// 服务端回的错误（注册失败时非空）。
@@ -204,6 +204,9 @@ impl Hub {
     }
 
     /// 记录一条代理注册成功（`name` 用配置里的原始名字）。
+    ///
+    /// 除 `NewProxyResp` 外，面板 `ServerCmd(add_proxy)` 成功（以及回滚恢复
+    /// 旧配置）也走这里：服务端 admin 路径直接注册，不会再回 `NewProxyResp`。
     pub fn note_proxy_ok(&self, name: &str) {
         self.reg_states
             .lock()
@@ -229,6 +232,17 @@ impl Hub {
                     error: error.into(),
                 },
             );
+    }
+
+    /// 清除一条代理的注册结果（`ServerCmd(remove_proxy)` 成功后调用）。
+    ///
+    /// 条目已不在代理表里时 `proxy_json` 不再展示它；清掉旧状态可避免同名
+    /// 重新出现时短暂沿用删除前的 `registered=true`。
+    pub fn forget_proxy(&self, name: &str) {
+        self.reg_states
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(name);
     }
 
     /// 会话建立时挂上请求通道。
@@ -1025,9 +1039,18 @@ async fn add_live(
                 let resp = apply_server_cmd(proxies, cfg, store, &cmd, &mut *ctx.panel, conn).await;
                 let attempts = &mut *ctx.attempts;
                 let last_health = &mut *ctx.last_health;
-                settle_server_cmd(&resp, proxies, health, last_health, attempts, cfg, conn)
-                    .await
-                    .map_err(|e| format!("处理服务端管理命令时控制连接出错：{e:#}"))?;
+                settle_server_cmd(
+                    &resp,
+                    proxies,
+                    health,
+                    ctx.hub,
+                    last_health,
+                    attempts,
+                    cfg,
+                    conn,
+                )
+                .await
+                .map_err(|e| format!("处理服务端管理命令时控制连接出错：{e:#}"))?;
                 if let Err(e) = &resp {
                     warn!(op = %cmd.op, "管理命令回执发送失败：{e:#}");
                 }
@@ -3058,5 +3081,515 @@ mod tests {
             .expect("读取后续 Ping 出错")
             .expect("应收到后续 Ping");
         assert!(matches!(got, FrpMessage::Ping(_)), "应收到后续 Ping");
+    }
+
+    // ------------------------------------------------------------------
+    // Round 21 extra（x13-web）：面板新增代理的 Web 注册状态
+    // ------------------------------------------------------------------
+
+    /// 假服务端控制面握手（NLink 协商 + ResumeResp）。
+    async fn accept_control_resume_for_web_tests(
+        listener: &tokio::net::TcpListener,
+        run_id: &str,
+    ) -> FrpConn {
+        use nfrp_common::frp::conn::ServerAccept;
+        use nfrp_common::nlink::frame::{Frame, FrameKind as FK, TAG_OK};
+        let (stream, _) = listener.accept().await.expect("accept");
+        let accepted = nfrp_common::frp::conn::server_handshake_authz_ext(
+            Box::pin(stream),
+            &nfrp_common::security::AuthProvider::Token(String::new()),
+            run_id,
+            |_| Ok(nfrp_common::security::Role::unrestricted()),
+            0,
+            None,
+            None,
+            Some(nfrp_common::nlink::compiled_caps().bits()),
+        )
+        .await
+        .expect("handshake");
+        let ServerAccept::Control { mut conn, .. } = accepted else {
+            panic!("expected control");
+        };
+        conn.send_nlink(&Frame::new(FK::ResumeResp).with(TAG_OK, vec![1u8]))
+            .await
+            .expect("ResumeResp");
+        conn
+    }
+
+    async fn wait_r21_event(
+        rx: &mut tokio::sync::mpsc::UnboundedReceiver<&'static str>,
+    ) -> &'static str {
+        tokio::time::timeout(Duration::from_secs(10), rx.recv())
+            .await
+            .expect("wait event timeout")
+            .expect("event channel closed")
+    }
+
+    /// 读取 `/api/status` 里某条代理的 JSON（不存在时返回 null）。
+    async fn r21_status_of(hub: &Arc<Hub>, name: &str) -> serde_json::Value {
+        let r = route(
+            hub,
+            "GET",
+            "/api/status",
+            &req("GET /api/status HTTP/1.1\r\n\r\n"),
+        )
+        .await;
+        assert_eq!(r.0, 200, "GET /api/status 应成功");
+        let v = body_of(&r);
+        v["data"]["proxies"]
+            .as_array()
+            .expect("proxies 必须是数组")
+            .iter()
+            .find(|p| p["name"] == name)
+            .cloned()
+            .unwrap_or(serde_json::Value::Null)
+    }
+
+    async fn r21_wait_registered(hub: &Arc<Hub>, name: &str) -> serde_json::Value {
+        let mut state = serde_json::Value::Null;
+        for _ in 0..150 {
+            state = r21_status_of(hub, name).await;
+            if state["registered"] == serde_json::Value::Bool(true) {
+                return state;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        state
+    }
+
+    /// Round 21 extra（x13-web）：主循环里收到面板 `ServerCmd(add_proxy)` 成功后，
+    /// Web 的 `/api/status` 必须显示 `registered=true`（页面才会从「注册中」变成
+    /// 「已注册」）。服务端 admin 路径直接注册，不会回 `NewProxyResp`；旧实现
+    /// 只在 `NewProxyResp` 里写 `Hub.reg_states`，所以在线代理永远显示注册中。
+    ///
+    /// 同时验证后续 `remove_proxy` 成功会清掉旧注册状态，避免同名残留。
+    #[tokio::test]
+    #[allow(clippy::field_reassign_with_default)]
+    async fn round21_panel_add_after_registration_is_registered_in_web_status() {
+        use nfrp_common::frp::conn::ConnEvent;
+        use nfrp_common::frp::msg::{FrpMessage, ServerCmd, CMD_ADD_PROXY, CMD_REMOVE_PROXY};
+        use nfrp_common::nlink::frame::FrameKind;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<&'static str>();
+        let (go_tx, mut go_rx) = mpsc::unbounded_channel::<&'static str>();
+        let panel_cfg = ProxyConfig {
+            name: "panelp".into(),
+            proxy_type: "tcp".into(),
+            local_addr: "127.0.0.1:1".into(),
+            remote_port: 7001,
+            ..Default::default()
+        };
+        let server = tokio::spawn(async move {
+            let mut conn =
+                accept_control_resume_for_web_tests(&listener, "run-r21-web-panel-add").await;
+            let mut add_sent = false;
+            loop {
+                let ev = match conn.recv_event().await {
+                    Ok(ev) => ev,
+                    Err(_) => break,
+                };
+                match ev {
+                    ConnEvent::NLink(f) if f.kind == FrameKind::ResumeCommit => {
+                        // 没有配置代理时，空名单的 ResumeCommit 就表示注册窗口结束。
+                        if !add_sent {
+                            add_sent = true;
+                            conn.send_msg(&FrpMessage::ServerCmd(ServerCmd {
+                                id: "r21-add".into(),
+                                op: CMD_ADD_PROXY.into(),
+                                proxy_name: "panelp".into(),
+                                proxy: Some(serde_json::to_value(&panel_cfg).unwrap()),
+                                reason: "dashboard".into(),
+                                ..Default::default()
+                            }))
+                            .await
+                            .expect("发送面板新增命令");
+                        }
+                    }
+                    ConnEvent::NLink(_) => {}
+                    ConnEvent::Closed => break,
+                    ConnEvent::Msg(m) => match *m {
+                        FrpMessage::ServerCmdResp(resp) if resp.id == "r21-add" => {
+                            assert!(resp.error.is_empty(), "面板新增应成功：{}", resp.error);
+                            let _ = ev_tx.send("add_acked");
+                            // 等测试读完 /api/status 再下发删除，保证能观察到「已注册」。
+                            let _ = go_rx.recv().await;
+                            conn.send_msg(&FrpMessage::ServerCmd(ServerCmd {
+                                id: "r21-remove".into(),
+                                op: CMD_REMOVE_PROXY.into(),
+                                proxy_name: "panelp".into(),
+                                reason: "dashboard".into(),
+                                ..Default::default()
+                            }))
+                            .await
+                            .expect("发送面板删除命令");
+                        }
+                        FrpMessage::ServerCmdResp(resp) if resp.id == "r21-remove" => {
+                            assert!(resp.error.is_empty(), "面板删除应成功：{}", resp.error);
+                            let _ = ev_tx.send("remove_acked");
+                        }
+                        _ => {}
+                    },
+                }
+            }
+        });
+
+        let mut cfg = ClientConfig::default();
+        cfg.server_addr = "127.0.0.1".into();
+        cfg.server_port = port;
+        cfg.tls_enable = false;
+        cfg.tcp_mux = false;
+        cfg.pool_count = 0;
+        cfg.heartbeat_interval = 3600;
+        cfg.heartbeat_timeout = 7200;
+        cfg.user = "alice".into();
+        cfg.nlink.enable = true;
+        cfg.nlink.resume = true;
+        let cfg = Arc::new(cfg);
+
+        let health = health::Monitor::detached();
+        let store = Arc::new(Store::from_config(&cfg).expect("store"));
+        let proxies = ProxyTable::default();
+        let (session_tx, session_rx) =
+            tokio::sync::watch::channel::<Option<Arc<ClientSession>>>(None);
+        let hub = Hub::new(
+            cfg.clone(),
+            proxies.clone(),
+            store.clone(),
+            health.clone(),
+            session_rx,
+        );
+        let session = tokio::spawn(crate::session::run_session(crate::session::SessionDeps {
+            cfg: cfg.clone(),
+            session_tx,
+            health,
+            logged_in_once: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            token_source: None,
+            store,
+            proxies,
+            hub: Some(hub.clone()),
+            previous_run_id: Arc::new(std::sync::Mutex::new(None)),
+            register_timeouts: crate::session::RegisterTimeouts::default(),
+        }));
+
+        assert_eq!(wait_r21_event(&mut ev_rx).await, "add_acked");
+        let state = r21_wait_registered(&hub, "panelp").await;
+        assert_eq!(
+            state["registered"], true,
+            "面板新增成功后 /api/status 必须显示 registered=true（不能一直「注册中」）：{state}"
+        );
+        assert_eq!(state["register_error"], "");
+        assert_eq!(state["healthy"], true, "无健康检查代理按健康处理");
+
+        go_tx.send("remove").expect("通知假服务端执行删除");
+        assert_eq!(wait_r21_event(&mut ev_rx).await, "remove_acked");
+        let mut cleared = false;
+        for _ in 0..150 {
+            let state_gone = hub.proxies.get("panelp").is_none()
+                && !hub
+                    .reg_states
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .contains_key("panelp");
+            if state_gone {
+                cleared = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(cleared, "面板删除成功后必须同时清掉该名字的旧注册状态");
+        assert!(
+            r21_status_of(&hub, "panelp").await.is_null(),
+            "删除成功后 /api/status 不应再列出 panelp"
+        );
+
+        session.abort();
+        let _ = session.await;
+        server.abort();
+        let _ = server.await;
+    }
+
+    /// Round 21 extra（x13-web）：注册窗口内（初始 `NewProxy` 还没回执）由面板
+    /// `ServerCmd(add_proxy)` 新增的代理同样必须立刻显示为已注册；这条路径也
+    /// 不会有 `NewProxyResp` 回来。
+    #[tokio::test]
+    #[allow(clippy::field_reassign_with_default)]
+    async fn round21_panel_add_during_registration_window_is_registered_in_web_status() {
+        use nfrp_common::frp::conn::ConnEvent;
+        use nfrp_common::frp::msg::{FrpMessage, ServerCmd, CMD_ADD_PROXY};
+        use nfrp_common::nlink::frame::FrameKind;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<&'static str>();
+        let (go_tx, mut go_rx) = mpsc::unbounded_channel::<&'static str>();
+        let panel_cfg = ProxyConfig {
+            name: "panel-added".into(),
+            proxy_type: "tcp".into(),
+            local_addr: "127.0.0.1:1".into(),
+            remote_port: 7002,
+            ..Default::default()
+        };
+        let server = tokio::spawn(async move {
+            let mut conn =
+                accept_control_resume_for_web_tests(&listener, "run-r21-web-panel-add-window")
+                    .await;
+            let mut cmd_sent = false;
+            let mut initial_replied = false;
+            loop {
+                let ev = match conn.recv_event().await {
+                    Ok(ev) => ev,
+                    Err(_) => break,
+                };
+                match ev {
+                    ConnEvent::Msg(m) => match *m {
+                        FrpMessage::NewProxy(np) if np.proxy_name == "alice.initial" => {
+                            assert!(!cmd_sent, "initial 的 NewProxy 只应发送一次");
+                            cmd_sent = true;
+                            // 故意先不回 NewProxyResp，让注册窗口保持打开。
+                            conn.send_msg(&FrpMessage::ServerCmd(ServerCmd {
+                                id: "r21-window-add".into(),
+                                op: CMD_ADD_PROXY.into(),
+                                proxy_name: "panel-added".into(),
+                                proxy: Some(serde_json::to_value(&panel_cfg).unwrap()),
+                                reason: "dashboard".into(),
+                                ..Default::default()
+                            }))
+                            .await
+                            .expect("发送注册窗口内的面板新增");
+                        }
+                        FrpMessage::ServerCmdResp(resp) if resp.id == "r21-window-add" => {
+                            assert!(resp.error.is_empty(), "面板新增应成功：{}", resp.error);
+                            let _ = ev_tx.send("add_acked");
+                            // 先让测试确认窗口仍开着、面板新增已显示已注册，再回初始回执。
+                            let _ = go_rx.recv().await;
+                            conn.send_msg(&FrpMessage::NewProxyResp(NewProxyResp {
+                                proxy_name: "alice.initial".into(),
+                                remote_addr: "127.0.0.1:6200".into(),
+                                error: String::new(),
+                            }))
+                            .await
+                            .expect("回初始 NewProxyResp");
+                            initial_replied = true;
+                        }
+                        _ => {}
+                    },
+                    ConnEvent::NLink(f) if f.kind == FrameKind::ResumeCommit && initial_replied => {
+                        let _ = ev_tx.send("commit");
+                    }
+                    ConnEvent::NLink(_) => {}
+                    ConnEvent::Closed => break,
+                }
+            }
+        });
+
+        let mut cfg = ClientConfig::default();
+        cfg.server_addr = "127.0.0.1".into();
+        cfg.server_port = port;
+        cfg.tls_enable = false;
+        cfg.tcp_mux = false;
+        cfg.pool_count = 0;
+        cfg.heartbeat_interval = 3600;
+        cfg.heartbeat_timeout = 7200;
+        cfg.user = "alice".into();
+        cfg.nlink.enable = true;
+        cfg.nlink.resume = true;
+        cfg.proxies.push(ProxyConfig {
+            name: "initial".into(),
+            proxy_type: "tcp".into(),
+            local_addr: "127.0.0.1:1".into(),
+            remote_port: 6200,
+            ..Default::default()
+        });
+        let cfg = Arc::new(cfg);
+
+        let health = health::Monitor::detached();
+        let store = Arc::new(Store::from_config(&cfg).expect("store"));
+        let proxies = ProxyTable::from_iter(cfg.proxies.iter().cloned());
+        let (session_tx, session_rx) =
+            tokio::sync::watch::channel::<Option<Arc<ClientSession>>>(None);
+        let hub = Hub::new(
+            cfg.clone(),
+            proxies.clone(),
+            store.clone(),
+            health.clone(),
+            session_rx,
+        );
+        let session = tokio::spawn(crate::session::run_session(crate::session::SessionDeps {
+            cfg: cfg.clone(),
+            session_tx,
+            health,
+            logged_in_once: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            token_source: None,
+            store,
+            proxies,
+            hub: Some(hub.clone()),
+            previous_run_id: Arc::new(std::sync::Mutex::new(None)),
+            register_timeouts: crate::session::RegisterTimeouts::default(),
+        }));
+
+        assert_eq!(wait_r21_event(&mut ev_rx).await, "add_acked");
+        let state = r21_wait_registered(&hub, "panel-added").await;
+        assert_eq!(
+            state["registered"], true,
+            "注册窗口内面板新增成功后 /api/status 必须显示 registered=true：{state}"
+        );
+        assert_eq!(state["register_error"], "");
+        let initial = r21_status_of(&hub, "initial").await;
+        assert_eq!(
+            initial["registered"], false,
+            "前提：初始代理还没收到 NewProxyResp，注册窗口确实仍开着：{initial}"
+        );
+
+        go_tx.send("continue").expect("放行初始代理的回执");
+        assert_eq!(wait_r21_event(&mut ev_rx).await, "commit");
+
+        session.abort();
+        let _ = session.await;
+        server.abort();
+        let _ = server.await;
+    }
+
+    /// 直接检查 `settle_server_cmd` 的注册状态同步范围：只有成功命令改状态；
+    /// `RollbackSkipped` / 失败命令必须保留原状态，且不误消费在途尝试。
+    #[tokio::test]
+    async fn round21_settle_server_cmd_syncs_web_reg_state_without_touching_skipped_rollbacks() {
+        use crate::commands::ServerCmdOutcome;
+
+        let cfg = Arc::new(ClientConfig {
+            user: "alice".into(),
+            ..Default::default()
+        });
+        let proxies = ProxyTable::from_iter([proxy("p")]);
+        let hub = hub_with_cfg(proxies.clone(), (*cfg).clone());
+        let health = hub.health.clone();
+        let mut attempts = ProxyAttempts::default();
+        let mut last_health = health::HealthSnapshot::new();
+        let (mut conn, mut peer) = frp_pair();
+        let state_of = |hub: &Arc<Hub>| {
+            hub.reg_states
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get("p")
+                .cloned()
+        };
+
+        // Added：记为已注册；旧尝试照旧过户为 stale。
+        attempts.begin("p");
+        settle_server_cmd(
+            &Ok(ServerCmdOutcome::Added("p".into())),
+            &proxies,
+            &health,
+            Some(&hub),
+            &mut last_health,
+            &mut attempts,
+            &cfg,
+            &mut conn,
+        )
+        .await
+        .expect("settle Added");
+        let st = state_of(&hub).expect("Added 后应有注册状态");
+        assert!(st.registered && st.error.is_empty(), "Added 应记为已注册");
+        let outcome = attempts.finish("p").expect("Added 仍应结算旧尝试");
+        assert!(outcome.stale, "Added 仍须让替换前的在途尝试过期");
+
+        // Restored：回滚成功恢复旧配置后也记为已注册（服务端已恢复旧注册）。
+        hub.note_proxy_err("p", "旧错误");
+        settle_server_cmd(
+            &Ok(ServerCmdOutcome::Restored("p".into())),
+            &proxies,
+            &health,
+            Some(&hub),
+            &mut last_health,
+            &mut attempts,
+            &cfg,
+            &mut conn,
+        )
+        .await
+        .expect("settle Restored");
+        let st = state_of(&hub).expect("Restored 后应有注册状态");
+        assert!(
+            st.registered && st.error.is_empty(),
+            "Restored 应记为已注册"
+        );
+
+        // RollbackSkipped：当前条目保持不动，注册状态与在途尝试都不能被改。
+        hub.note_proxy_err("p", "保持原状");
+        let keep_id = attempts.begin("p");
+        settle_server_cmd(
+            &Ok(ServerCmdOutcome::RollbackSkipped("p".into())),
+            &proxies,
+            &health,
+            Some(&hub),
+            &mut last_health,
+            &mut attempts,
+            &cfg,
+            &mut conn,
+        )
+        .await
+        .expect("settle RollbackSkipped");
+        let st = state_of(&hub).expect("RollbackSkipped 后状态应保留");
+        assert!(
+            !st.registered && st.error == "保持原状",
+            "RollbackSkipped 不应改注册状态：{st:?}"
+        );
+        let outcome = attempts
+            .finish("p")
+            .expect("RollbackSkipped 不应消费在途尝试");
+        assert_eq!(outcome.id, keep_id, "RollbackSkipped 不应改动尝试账本");
+        assert!(!outcome.stale, "RollbackSkipped 不应把在途尝试标成 stale");
+
+        // Err：失败命令同样不改注册状态、不消费在途尝试。
+        let failed: anyhow::Result<ServerCmdOutcome> = Err(anyhow::anyhow!("模拟失败"));
+        let keep_id = attempts.begin("p");
+        settle_server_cmd(
+            &failed,
+            &proxies,
+            &health,
+            Some(&hub),
+            &mut last_health,
+            &mut attempts,
+            &cfg,
+            &mut conn,
+        )
+        .await
+        .expect("settle Err");
+        let st = state_of(&hub).expect("失败命令后状态应保留");
+        assert!(
+            !st.registered && st.error == "保持原状",
+            "失败命令不应改注册状态：{st:?}"
+        );
+        let outcome = attempts.finish("p").expect("失败命令不应消费在途尝试");
+        assert_eq!(outcome.id, keep_id, "失败命令不应改动尝试账本");
+        assert!(!outcome.stale, "失败命令不应把在途尝试标成 stale");
+
+        // Removed：清掉旧注册状态、旧尝试过期，并照旧补发 CloseProxy。
+        hub.note_proxy_ok("p");
+        attempts.begin("p");
+        settle_server_cmd(
+            &Ok(ServerCmdOutcome::Removed("p".into())),
+            &proxies,
+            &health,
+            Some(&hub),
+            &mut last_health,
+            &mut attempts,
+            &cfg,
+            &mut conn,
+        )
+        .await
+        .expect("settle Removed");
+        assert!(state_of(&hub).is_none(), "Removed 后应清掉旧注册状态");
+        let outcome = attempts.finish("p").expect("Removed 仍应结算旧尝试");
+        assert!(outcome.stale, "Removed 仍须让删除前的在途尝试过期");
+        let got = tokio::time::timeout(Duration::from_secs(1), peer.recv_msg())
+            .await
+            .expect("等 CloseProxy 超时")
+            .expect("读取 CloseProxy 出错")
+            .expect("应收到 CloseProxy");
+        match got {
+            FrpMessage::CloseProxy(cp) => assert_eq!(cp.proxy_name, "alice.p"),
+            other => panic!("期望 CloseProxy，实际：{other:?}"),
+        }
     }
 }

@@ -689,6 +689,10 @@ pub(crate) async fn route_new_proxy_resp(
 /// * `Added`：该名字此前发出的 `NewProxy` 尝试全部过户（旧配置的失败回执
 ///   不能影响刚替换好的新代理），并按新配置重置健康探测；
 /// * `Removed`：停探测、清基线，**补发幂等 `CloseProxy`**。
+/// * 同时同步 Web 面板的注册状态：成功的 `Added` / `Restored` 记为已注册
+///   （服务端 admin 直接注册 / 回滚恢复旧注册，都不会再有 `NewProxyResp`
+///   补状态），成功的 `Removed` 清掉旧条目；`RollbackSkipped` 与失败命令
+///   不改动注册状态。
 ///
 /// 为什么 `Removed` 也要发 `CloseProxy`：面板回滚（服务端新配置注册失败）
 /// 时，替换前已发出、可能已经在服务端注册成功的旧 `NewProxy` 仍占着端口；
@@ -700,6 +704,7 @@ pub(crate) async fn settle_server_cmd(
     resp: &Result<ServerCmdOutcome>,
     proxies: &registry::ProxyTable,
     health: &Arc<health::Monitor>,
+    hub: Option<&Arc<web::Hub>>,
     last_health: &mut health::HealthSnapshot,
     attempts: &mut ProxyAttempts,
     cfg: &ClientConfig,
@@ -713,6 +718,9 @@ pub(crate) async fn settle_server_cmd(
                 None => health.remove(name),
             }
             last_health.remove(name);
+            if let Some(h) = hub {
+                h.note_proxy_ok(name);
+            }
         }
         Ok(ServerCmdOutcome::Restored(name)) => {
             // 面板替换失败、本地恢复了覆盖前的旧配置：替换期间的在途尝试
@@ -724,6 +732,9 @@ pub(crate) async fn settle_server_cmd(
                 None => health.remove(name),
             }
             last_health.remove(name);
+            if let Some(h) = hub {
+                h.note_proxy_ok(name);
+            }
         }
         Ok(ServerCmdOutcome::Removed(name)) => {
             // 替换前仍在途的同名尝试都过期：迟到的成功回执会按“本地已删”
@@ -731,6 +742,9 @@ pub(crate) async fn settle_server_cmd(
             attempts.replace(name);
             health.remove(name);
             last_health.remove(name);
+            if let Some(h) = hub {
+                h.forget_proxy(name);
+            }
             let wire_name = util::add_user_prefix(&cfg.user, name);
             debug!(proxy = %name, wire = %wire_name, "面板删除 / 回滚：补发幂等 CloseProxy");
             conn.send_msg(&FrpMessage::CloseProxy(CloseProxy {
@@ -1178,6 +1192,7 @@ pub(crate) async fn run_session(deps: SessionDeps) -> Result<()> {
                     &resp,
                     &proxies,
                     &health,
+                    hub.as_ref(),
                     &mut last_health,
                     &mut attempts,
                     &cfg,
@@ -1390,6 +1405,7 @@ pub(crate) async fn run_session(deps: SessionDeps) -> Result<()> {
                             &resp,
                             &proxies,
                             &health,
+                            hub.as_ref(),
                             &mut last_health,
                             &mut attempts,
                             &cfg,
