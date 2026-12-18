@@ -193,6 +193,10 @@ fn headers_all_in_head(head: &str, name: &str) -> Vec<String> {
 ///   但 CL 本身仍必须语法正确且各值一致（与 Go 1.25 的 `fixLength` 一致）；
 /// * 头部最多 `MAX_HEAD` 字节（含请求行与结尾空行），请求体最多 `MAX_BODY`
 ///   字节；超限分别回 431 / 413，而不是截断后碰运气。
+/// * 请求行必须是单个 ASCII 空格分隔的 `方法 目标 版本`（复用
+///   `http_relay::canonical_start_line` 的校验规则）；连续空格、HTAB、缺版本、
+///   多一段等畸形起始行回 400。U+00A0 等 Unicode 空白是请求目标的一部分，
+///   不会被当成分隔符截掉 —— 与 round-21 起 vhost/http 代理路径的口径一致。
 ///
 /// 失败时返回 [`ReadError::BadRequest`]，调用方负责回相应的 4xx 响应。
 pub async fn read_request<S>(stream: &mut S) -> Result<Request, ReadError>
@@ -238,6 +242,16 @@ where
 
     // 头部不含结尾的空行，保持与旧 `Request.head` 完全一致。
     let head = String::from_utf8_lossy(&buf[..head_end - 4]).into_owned();
+    // 请求行复用代理路径的规范化规则：必须是 `方法 SP 目标 SP 版本` 三段，
+    // 只认 ASCII 空格分隔。Unicode 空白（U+00A0/U+2003/U+2028/U+3000…）
+    // 留在目标里，不能被 `split_whitespace()` 截成 `/healthz` 之类的短路径
+    // （否则管理面板会把 `GET /healthz<U+00A0>junk HTTP/1.1` 当成免鉴权
+    // 健康探针，而上游/代理看到的是另一个目标）。
+    let start_line = head.split("\r\n").next().unwrap_or("");
+    if let Err(e) = crate::http_relay::canonical_start_line(start_line) {
+        drain_unread(stream).await;
+        return Err(ReadError::reject(400, format!("HTTP 请求行非法：{e}")));
+    }
     let framing = match framing_of(&head) {
         Ok(f) => f,
         Err(e) => {
@@ -707,9 +721,17 @@ pub fn parse_str(raw: &str) -> Request {
 }
 
 /// 用已经分好帧的 head/body 组装 [`Request`]。
+///
+/// 请求行只按 **ASCII 空白** 切 token：合法请求行已被
+/// [`crate::http_relay::canonical_start_line`] 规范化为单个 ASCII 空格分隔的
+/// 三段，Unicode `White_Space`（U+00A0 NBSP、U+2003、U+2028、U+3000 等）属于
+/// 请求目标。这里若用 Unicode `split_whitespace()`，
+/// `GET /healthz<U+00A0>junk HTTP/1.1` 会被截成 `/healthz`（管理面板的
+/// 免鉴权健康探针），与代理/上游看到的目标不一致。
+/// `parse_str` 是宽松 fixture 入口，同样保留完整目标。
 fn build_request(head: &str, body: String) -> Request {
     let req_line = head.split("\r\n").next().unwrap_or("");
-    let mut parts = req_line.split_whitespace();
+    let mut parts = req_line.split_ascii_whitespace();
     let method = parts.next().unwrap_or("").to_ascii_uppercase();
     let target = parts.next().unwrap_or("/");
     let (path, query) = match target.split_once('?') {
@@ -923,6 +945,39 @@ mod tests {
         let r = parse_str("GET\r\n\r\n");
         assert_eq!(r.method, "GET");
         assert_eq!(r.path, "/");
+    }
+
+    /// Round 22 sanitizer #2：请求行的 token 只按 ASCII 空白切分。
+    /// `GET /healthz<U+00A0>junk HTTP/1.1` 的目标是完整的 `/healthz<空白>junk`，
+    /// 不能被 Unicode `split_whitespace()` 截成免鉴权的 `/healthz`。
+    #[test]
+    fn 非_ascii_空白不能把请求目标截成健康检查路径() {
+        for ws in [
+            '\u{00A0}', '\u{0085}', '\u{2003}', '\u{2028}', '\u{202F}', '\u{3000}',
+        ] {
+            let target = format!("/healthz{ws}junk");
+            let raw = format!("GET {target} HTTP/1.1\r\nHost: x\r\n\r\n");
+            let r = parse_str(&raw);
+            assert_eq!(r.method, "GET", "U+{:04X} 不应吞掉方法 token", ws as u32);
+            assert_eq!(
+                r.path, target,
+                "U+{:04X} 必须留在目标里，不能被截成 /healthz",
+                ws as u32
+            );
+            assert_ne!(
+                r.path, "/healthz",
+                "U+{:04X} 目标不能等值于健康检查路径",
+                ws as u32
+            );
+            assert_eq!(r.query, "");
+
+            // query 只能由目标里真正的 `?` 切出，Unicode 空白不能造出 query。
+            let target = format!("/healthz{ws}junk?x=1");
+            let raw = format!("GET {target} HTTP/1.1\r\n\r\n");
+            let r = parse_str(&raw);
+            assert_eq!(r.path, format!("/healthz{ws}junk"), "U+{:04X}", ws as u32);
+            assert_eq!(r.query, "x=1", "U+{:04X}", ws as u32);
+        }
     }
 
     #[test]
@@ -1470,5 +1525,62 @@ mod framing_tests {
         // 没有分帧头的纯文本 fixture：保留旧的“空行之后全算 body”宽松行为。
         let r = parse_str("POST /x HTTP/1.1\r\n\r\n{\"a\":1}");
         assert_eq!(r.body, "{\"a\":1}");
+    }
+
+    /// Round 22 sanitizer #2：`read_request` 与 `http_relay::canonical_start_line`
+    /// 共用同一套 ASCII 空格 token 规则。Unicode 空白属于请求目标，健康检查
+    /// 路径必须保留完整目标，不能被截成 `/healthz`（否则会绕过管理面板鉴权）。
+    #[tokio::test]
+    async fn read_request_不按_unicode_空白切请求目标() {
+        for ws in [
+            '\u{00A0}', '\u{0085}', '\u{2003}', '\u{2028}', '\u{202F}', '\u{3000}',
+        ] {
+            let target = format!("/healthz{ws}junk");
+            let raw = format!("GET {target} HTTP/1.1\r\nHost: x\r\n\r\n");
+            let r = read_raw(raw.as_bytes())
+                .await
+                .unwrap_or_else(|e| panic!("U+{:04X} 的完整目标应被接受：{e}", ws as u32));
+            assert_eq!(r.method, "GET", "U+{:04X}", ws as u32);
+            assert_eq!(
+                r.path, target,
+                "U+{:04X} 必须留在目标里，不能被截成 /healthz",
+                ws as u32
+            );
+            assert_ne!(
+                r.path, "/healthz",
+                "U+{:04X} 目标不能等值于健康检查路径",
+                ws as u32
+            );
+            assert_eq!(r.query, "");
+        }
+
+        let raw = "GET /healthz\u{00A0}junk?x=1 HTTP/1.1\r\nHost: x\r\n\r\n";
+        let r = read_raw(raw.as_bytes()).await.unwrap();
+        assert_eq!(r.path, "/healthz\u{00A0}junk");
+        assert_eq!(r.query, "x=1");
+    }
+
+    /// 只按 ASCII 空格接受 `方法 SP 目标 SP 版本`：HTAB、连续空格、缺版本、
+    /// 多一段、尾随空格、NBSP 混进方法都回 400（与代理路径同口径）。
+    #[tokio::test]
+    async fn read_request_只接受_ascii_空格分隔的规范请求行() {
+        let malformed: &[&[u8]] = &[
+            b"GET /healthz\tjunk HTTP/1.1\r\nHost: x\r\n\r\n",
+            b"GET  /healthz HTTP/1.1\r\nHost: x\r\n\r\n",
+            b"GET /healthz\r\nHost: x\r\n\r\n",
+            b"GET /healthz HTTP/1.1 extra\r\nHost: x\r\n\r\n",
+            b"GET /healthz HTTP/1.1 \r\nHost: x\r\n\r\n",
+            "GET\u{00A0}/healthz HTTP/1.1\r\nHost: x\r\n\r\n".as_bytes(),
+        ];
+        for raw in malformed {
+            let res = read_raw(raw).await;
+            match res {
+                Err(ReadError::BadRequest { status: 400, .. }) => {}
+                other => panic!(
+                    "畸形起始行必须回 400，实际：{other:?}；请求：{:?}",
+                    String::from_utf8_lossy(raw)
+                ),
+            }
+        }
     }
 }

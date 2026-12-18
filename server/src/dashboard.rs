@@ -1213,6 +1213,55 @@ mod tests {
         assert_eq!(req.query, "");
     }
 
+    /// Round 22 sanitizer #2：面板不再用 Unicode `split_whitespace()` 切请求行。
+    /// `GET /healthz<U+00A0>junk HTTP/1.1` 的路径是完整目标，不是免鉴权的
+    /// `/healthz`：无凭据应 401（旧行为 200 `ok`），带凭据应 404（未命中路由）。
+    /// U+00A0/U+2003/U+2028/U+3000 都要覆盖；真正的 `/healthz` 仍放行。
+    #[tokio::test]
+    async fn unicode_whitespace_target_is_not_healthz() {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        let cred = STANDARD.encode("u:p");
+
+        for ws in ['\u{00A0}', '\u{2003}', '\u{2028}', '\u{3000}'] {
+            let raw = format!(
+                "GET /healthz{ws}junk HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n"
+            );
+            let resp = raw_dashboard(Arc::new(Registry::unlimited()), raw.into_bytes()).await;
+            assert!(
+                resp.starts_with("HTTP/1.1 401"),
+                "U+{:04X} 目标不能命中免鉴权健康探针：{resp}",
+                ws as u32
+            );
+            assert!(
+                !resp.ends_with("ok\n"),
+                "U+{:04X} 目标不能回健康探针的 ok：{resp}",
+                ws as u32
+            );
+
+            let raw = format!(
+                "GET /healthz{ws}junk HTTP/1.1\r\nHost: localhost\r\nAuthorization: Basic {cred}\r\nContent-Length: 0\r\n\r\n"
+            );
+            let resp = raw_dashboard(Arc::new(Registry::unlimited()), raw.into_bytes()).await;
+            assert!(
+                resp.starts_with("HTTP/1.1 404"),
+                "U+{:04X} 目标带凭据时也未命中任何路由，应 404：{resp}",
+                ws as u32
+            );
+        }
+
+        // 对照：真正的 `/healthz` 仍然免鉴权回 200 `ok`。
+        let resp = raw_dashboard(
+            Arc::new(Registry::unlimited()),
+            b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n".to_vec(),
+        )
+        .await;
+        assert!(
+            resp.starts_with("HTTP/1.1 200"),
+            "真正的 /healthz 必须保持免鉴权可用：{resp}"
+        );
+        assert!(resp.ends_with("ok\n"), "真正的 /healthz 必须回 ok：{resp}");
+    }
+
     async fn http_get(addr: SocketAddr, path: &str, auth: Option<(&str, &str)>) -> String {
         http_req(addr, "GET", path, auth).await
     }

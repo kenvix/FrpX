@@ -600,6 +600,11 @@ fn is_status_code(s: &str) -> bool {
 
 /// 校验并规范化 HTTP 起始行。
 ///
+/// 除代理路径的 [`HeadParts::parse`] 外，管理面板的
+/// [`crate::http1::read_request`] 也调用本函数：代理与管理两条 HTTP 入口
+/// 共用同一套 ASCII 空格 token 规则，Unicode 空白不会在一边被当成分隔符、
+/// 在另一边又被当成目标的一部分。
+///
 /// # 为什么要做
 ///
 /// `read_head_raw` 只按 `\r\n` 切行，于是 `GET /public<LF>/../admin HTTP/1.1`
@@ -619,7 +624,7 @@ fn is_status_code(s: &str) -> bool {
 /// 的是同一串字节。路由侧取 token 同样只按 ASCII 空白切（见
 /// [`HeadParts::start_token`]），非 ASCII 空白不会被当成 guard/forward 的
 /// 分隔符，两侧口径一致。
-fn canonical_start_line(raw: &str) -> Result<String> {
+pub fn canonical_start_line(raw: &str) -> Result<String> {
     // 起始行本身不能含裸 CR/LF/NUL：它们不是合法字符，且会被 `to_bytes`
     // 悄悄删掉，导致"校验的"和"转发的"不是同一行。
     if raw.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
