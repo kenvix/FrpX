@@ -397,38 +397,260 @@ pub fn wrap_udp_work_stream(
     }
 }
 
+/// Go `strconv.ParseFloat` 数值语法中的十进制部分（已去掉正负号）。
+///
+/// 允许 `1e3` / `1.5E+2` / `.5` / `1.` / `1.e2`，以及 Go 的数字分隔符
+/// `1_000`（下划线必须夹在两个数字之间，和 `strconv.underscoreOK` 一致）。
+fn go_decimal_float_syntax(s: &str) -> bool {
+    let b = s.as_bytes();
+    let digits_with_separators = |part: &[u8]| {
+        !part.is_empty()
+            && part.iter().enumerate().all(|(i, &c)| {
+                c.is_ascii_digit()
+                    || (c == b'_'
+                        && i > 0
+                        && i + 1 < part.len()
+                        && part[i - 1].is_ascii_digit()
+                        && part[i + 1].is_ascii_digit())
+            })
+    };
+    let mut i = 0;
+    let int_start = i;
+    while i < b.len() && (b[i].is_ascii_digit() || b[i] == b'_') {
+        i += 1;
+    }
+    let int_part = &b[int_start..i];
+    if !int_part.is_empty() && !digits_with_separators(int_part) {
+        return false;
+    }
+    let mut saw_digit = !int_part.is_empty();
+    if i < b.len() && b[i] == b'.' {
+        i += 1;
+        let frac_start = i;
+        while i < b.len() && (b[i].is_ascii_digit() || b[i] == b'_') {
+            i += 1;
+        }
+        let frac_part = &b[frac_start..i];
+        if !frac_part.is_empty() {
+            if !digits_with_separators(frac_part) {
+                return false;
+            }
+            saw_digit = true;
+        }
+    }
+    if !saw_digit {
+        return false;
+    }
+    if i < b.len() && (b[i] == b'e' || b[i] == b'E') {
+        i += 1;
+        if i < b.len() && (b[i] == b'+' || b[i] == b'-') {
+            i += 1;
+        }
+        let exp_start = i;
+        while i < b.len() && (b[i].is_ascii_digit() || b[i] == b'_') {
+            i += 1;
+        }
+        if !digits_with_separators(&b[exp_start..i]) {
+            return false;
+        }
+    }
+    i == b.len()
+}
+
+/// 解析 Go 语法中的十六进制浮点（`0x` 之后、不含正负号的部分）。
+///
+/// 例如 `1.8p1` / `1_0p2` / `.8p-1`；与 Go 一致，二进制指数 `p` 必须有。
+/// 下划线只能夹在十六进制数字之间（紧跟 `0x` 前缀之后也算数字之后）。
+fn go_hex_float_value(s: &str) -> Option<f64> {
+    let b = s.as_bytes();
+    let mut i = 0;
+    let mut saw_dot = false;
+    let mut saw_digit = false;
+    let mut int_digits = 0i64;
+    let mut leading_zeros = 0i64;
+    let mut mantissa = 0u64;
+    let mut mantissa_digits = 0i64;
+    let mut saw_nonzero = false;
+    while i < b.len() {
+        let c = b[i];
+        if c == b'_' {
+            let prev_ok = i == 0 || b[i - 1].is_ascii_hexdigit();
+            let next_ok = matches!(b.get(i + 1), Some(d) if d.is_ascii_hexdigit());
+            if !prev_ok || !next_ok {
+                return None;
+            }
+            i += 1;
+            continue;
+        }
+        if c == b'.' {
+            if saw_dot {
+                return None;
+            }
+            saw_dot = true;
+            i += 1;
+            continue;
+        }
+        if !c.is_ascii_hexdigit() {
+            break;
+        }
+        saw_digit = true;
+        if !saw_dot {
+            int_digits += 1;
+        }
+        let d = match c {
+            b'0'..=b'9' => c - b'0',
+            b'a'..=b'f' => c - b'a' + 10,
+            _ => c - b'A' + 10,
+        };
+        if !saw_nonzero && d == 0 {
+            leading_zeros += 1;
+        } else {
+            saw_nonzero = true;
+            // 只保留 16 个有效十六进制位（64 bit）；其余位舍入误差远小于
+            // 最终按 u64 截断 / 乘单位后的精度需求。
+            if mantissa_digits < 16 {
+                mantissa = mantissa * 16 + u64::from(d);
+                mantissa_digits += 1;
+            }
+        }
+        i += 1;
+    }
+    if !saw_digit || i >= b.len() || (b[i] != b'p' && b[i] != b'P') {
+        return None;
+    }
+    i += 1;
+    let mut exp_neg = false;
+    if i < b.len() && (b[i] == b'+' || b[i] == b'-') {
+        exp_neg = b[i] == b'-';
+        i += 1;
+    }
+    let exp_start = i;
+    let mut exp = 0i64;
+    while i < b.len() {
+        let c = b[i];
+        if c == b'_' {
+            if i == exp_start
+                || !b[i - 1].is_ascii_digit()
+                || !matches!(b.get(i + 1), Some(d) if d.is_ascii_digit())
+            {
+                return None;
+            }
+            i += 1;
+            continue;
+        }
+        if !c.is_ascii_digit() {
+            break;
+        }
+        // 指数足够大即可；限幅避免 i64 溢出。
+        if exp < 1_000_000 {
+            exp = exp * 10 + i64::from(c - b'0');
+        }
+        i += 1;
+    }
+    if i != b.len() || i == exp_start {
+        return None;
+    }
+    if exp_neg {
+        exp = -exp;
+    }
+    if mantissa == 0 {
+        return Some(0.0);
+    }
+    // 保留的 mantissa 是小数点前 int_digits 位、去掉 leading_zeros 个前导零后的
+    // 前 mantissa_digits 位：值 = mantissa * 16^(int_digits - leading_zeros -
+    // mantissa_digits) * 2^exp。
+    let binary_exp = 4 * (int_digits - leading_zeros - mantissa_digits) + exp;
+    if binary_exp > 1100 {
+        Some(f64::INFINITY)
+    } else if binary_exp < -1200 {
+        Some(0.0)
+    } else {
+        Some(mantissa as f64 * 2f64.powi(binary_exp as i32))
+    }
+}
+
+/// 按 Go `strconv.ParseFloat` 的数值语法解析（官方
+/// `BandwidthQuantity.UnmarshalString` 就是这样解析数字前缀的）。
+///
+/// 除常规十进制 / 科学计数法外，还接受前导 `+` / `-`、`_` 分隔符、
+/// 十六进制浮点（`0x1p2`），以及 `Inf` / `Infinity` / `NaN`（大小写不敏感）。
+fn parse_go_float(s: &str) -> Option<f64> {
+    let s = s.trim();
+    let (neg, body) = match s.as_bytes().first()? {
+        b'+' => (false, &s[1..]),
+        b'-' => (true, &s[1..]),
+        _ => (false, s),
+    };
+    let value = if body.eq_ignore_ascii_case("nan") {
+        f64::NAN
+    } else if body.eq_ignore_ascii_case("inf") || body.eq_ignore_ascii_case("infinity") {
+        f64::INFINITY
+    } else if body.len() >= 2
+        && body.as_bytes()[0] == b'0'
+        && matches!(body.as_bytes()[1], b'x' | b'X')
+    {
+        go_hex_float_value(&body[2..])?
+    } else {
+        if !go_decimal_float_syntax(body) {
+            return None;
+        }
+        let cleaned: String = body.chars().filter(|&c| c != '_').collect();
+        cleaned.parse::<f64>().ok()?
+    };
+    Some(if neg { -value } else { value })
+}
+
 /// 把 `bandwidthLimit` 之类的字符串解析成"每秒字节数"。
 ///
-/// 支持 `100KB` / `2MB` / `500K` / `1MB` / 纯数字（按字节/秒）。
-/// 单位换算与官方 `pkg/config/types/types.go` 一致：`KB = 1024`、
-/// `MB = 1024*1024`（不是十进制 1000）。为了兼容既有配置，另外保留
-/// `B` / `K` / `M` / `G` / `KiB` / `MiB` 等单位；`GB` 同样按 1024 进制。
+/// 数字部分与官方 `pkg/config/types/types.go` 的
+/// `BandwidthQuantity.UnmarshalString` 一致：用 Go `strconv.ParseFloat`
+/// 的语法解析，所以支持科学计数法（`1e3KB` / `1.5E2MB`）、前导 `+`
+/// （`+1KB`）、Go 数字分隔符（`1_000KB`）以及十六进制浮点（`0x1p2KB`）。
+/// 官方只认全大写 `KB` / `MB`；为了兼容既有配置，另外保留大小写不敏感的
+/// `B` / `K` / `M` / `G` / `GB` / `KiB` / `MiB` / `GiB` 和纯数字（按字节/秒）。
+/// 单位换算与官方一致：`KB = 1024`、`MB = 1024*1024`（不是十进制 1000），
+/// `GB` 同样按 1024 进制。
+///
+/// 和官方 `int64(f * base)` 一样先按 `f64` 相乘再截断为整数；`0`、负数、
+/// `NaN` / 非有限值、乘法结果放不进官方 `int64`（官方 amd64 上会溢出成
+/// 负数从而不限流）以及无法解析的输入都返回 `None`（调用方按不限流处理）。
 pub fn parse_bandwidth(s: &str) -> Option<u64> {
     let t = s.trim();
-    if t.is_empty() || t == "0" {
+    if t.is_empty() {
         return None;
     }
-    let (digits, unit) = {
-        let i = t
-            .find(|c: char| !c.is_ascii_digit() && c != '.')
-            .unwrap_or(t.len());
-        let (d, u) = t.split_at(i);
-        (d.trim().to_string(), u.trim().to_ascii_lowercase())
-    };
-    let value: f64 = digits.parse().ok()?;
-    if value <= 0.0 {
-        return None;
+    let lower = t.to_ascii_lowercase();
+    // 长单位排前面，避免 "KB" 被 "B" 截走、"MiB" 被 "B" 截走。
+    #[rustfmt::skip]
+    const UNITS: [(&str, f64); 11] = [
+        ("gib", 1_024.0 * 1_024.0 * 1_024.0),
+        ("kib", 1_024.0),
+        ("mib", 1_024.0 * 1_024.0),
+        ("kb", 1_024.0),
+        ("mb", 1_024.0 * 1_024.0),
+        ("gb", 1_024.0 * 1_024.0 * 1_024.0),
+        ("b", 1.0),
+        ("k", 1_024.0),
+        ("m", 1_024.0 * 1_024.0),
+        ("g", 1_024.0 * 1_024.0 * 1_024.0),
+        ("", 1.0),
+    ];
+    for (unit, mul) in UNITS {
+        let Some(prefix) = lower.strip_suffix(unit) else {
+            continue;
+        };
+        // 允许数字与单位之间有空白（既有扩展：`2 MiB`）。
+        let value = parse_go_float(t[..prefix.len()].trim())?;
+        if !value.is_finite() || value <= 0.0 {
+            return None;
+        }
+        let bytes = value * mul;
+        if !bytes.is_finite() || bytes >= (i64::MAX as f64) {
+            return None;
+        }
+        return Some(bytes as u64);
     }
-    let mul: f64 = match unit.as_str() {
-        "" | "b" => 1.0,
-        "k" | "kb" => 1_024.0,
-        "kib" => 1_024.0,
-        "m" | "mb" => 1_024.0 * 1_024.0,
-        "mib" => 1_024.0 * 1_024.0,
-        "g" | "gb" => 1_024.0 * 1_024.0 * 1_024.0,
-        _ => return None,
-    };
-    Some((value * mul) as u64)
+    None
 }
 
 /// `bandwidthLimitMode` 的取值：默认 / 客户端侧限流。
@@ -594,6 +816,162 @@ mod tests {
         assert_eq!(parse_bandwidth(""), None);
         assert_eq!(parse_bandwidth("abc"), None, "非法输入要返回 None 而不是崩");
         assert_eq!(parse_bandwidth("1XB"), None, "未知单位不认");
+    }
+
+    /// Round 21 extra：官方 `BandwidthQuantity.UnmarshalString` 用
+    /// `strconv.ParseFloat` 解析数字，所以 `1e3KB` / `+1KB` / `1_000KB` /
+    /// 十六进制浮点等写法都是合法限额，不能解析成 `None` 而静默不限流。
+    #[test]
+    fn bandwidth_go_float_forms() {
+        for (s, want) in [
+            ("1e3KB", 1_024_000u64),
+            ("1E3KB", 1_024_000),
+            ("1.5e2KB", 153_600),
+            ("1e+3KB", 1_024_000),
+            ("1e-3KB", 1),
+            (".5KB", 512),
+            ("1.KB", 1_024),
+            ("+1KB", 1_024),
+            ("+1.5KB", 1_536),
+            ("1_000KB", 1_024_000),
+            ("1_0.0_1KB", 10_250),
+            ("1e1_0KB", 10_240_000_000_000),
+            ("0x1p2KB", 4_096),
+            ("0x1.8p1KB", 3_072),
+            ("0x1_0p2KB", 65_536),
+            ("+0x1p2KB", 4_096),
+            ("0x1p-2KB", 256),
+            ("0x1p2MB", 4_194_304),
+            ("1e3MB", 1_048_576_000),
+            ("1e3GB", 1_073_741_824_000),
+            ("1e3kb", 1_024_000),
+            ("1e3MiB", 1_048_576_000),
+            ("1e3 KiB", 1_024_000),
+            ("1e3 K", 1_024_000),
+            ("1e3B", 1_000),
+            ("1e3", 1_000),
+            (" 1e3KB ", 1_024_000),
+            ("1e3 KB", 1_024_000),
+        ] {
+            assert_eq!(parse_bandwidth(s), Some(want), "input={s:?}");
+        }
+    }
+
+    /// `strconv.ParseFloat` 不认的写法仍必须返回 `None`；尤其注意
+    /// 下划线只能夹在数字之间、十六进制浮点必须带 `p` 指数。
+    #[test]
+    fn bandwidth_invalid_go_float_forms() {
+        for s in [
+            "1e",
+            "1e+",
+            "1e-",
+            "1e_3KB",
+            "1e+_3KB",
+            "1e3_KB",
+            "1__0KB",
+            "1_.5KB",
+            "1._5KB",
+            "_1KB",
+            "1..2KB",
+            ".KB",
+            "0x1KB",
+            "0x1pKB",
+            "0x1p_2KB",
+            "0x1_p2KB",
+            "0x1p2_KB",
+            "0x1.8p1_KB",
+            "1e999KB",
+            "1e308KB",
+            "NaNKB",
+            "InfKB",
+            "-InfKB",
+            "-1KB",
+            "0KB",
+            "1XB",
+            "1e3KiBx",
+        ] {
+            assert_eq!(parse_bandwidth(s), None, "input={s:?}");
+        }
+    }
+
+    /// 新接受的官方数字写法在 client / server 两种限流模式下都要得到正确
+    /// 速率，并且仍然只有配置的那一端建限流器（另一端必须是 0）。
+    #[test]
+    fn bandwidth_official_numeric_forms_in_both_modes() {
+        for (limit, want) in [
+            ("1e3KB", 1_024_000u64),
+            ("1.5e2KB", 153_600),
+            ("+1KB", 1_024),
+            ("1_000KB", 1_024_000),
+            ("0x1p2KB", 4_096),
+            ("1e3MB", 1_048_576_000),
+            ("1e3GB", 1_073_741_824_000),
+        ] {
+            for mode in ["", "client", "CLIENT"] {
+                assert_eq!(
+                    client_bandwidth_limit(limit, mode),
+                    want,
+                    "client limit={limit:?} mode={mode:?}"
+                );
+                assert_eq!(
+                    server_bandwidth_limit(limit, mode),
+                    0,
+                    "server limit={limit:?} mode={mode:?}"
+                );
+            }
+            for mode in ["server", "Server", " server "] {
+                assert_eq!(
+                    server_bandwidth_limit(limit, mode),
+                    want,
+                    "server limit={limit:?} mode={mode:?}"
+                );
+                assert_eq!(
+                    client_bandwidth_limit(limit, mode),
+                    0,
+                    "client limit={limit:?} mode={mode:?}"
+                );
+            }
+        }
+    }
+
+    /// 官方 camelCase TOML 的 `bandwidthLimit = "1e3KB"` 必须原样通过配置
+    /// 解析，并在所选限流模式下得到非 0 速率（修复前两端都是 0 = 不限流）。
+    #[test]
+    fn bandwidth_go_float_forms_survive_config_parse() {
+        for (mode_line, client_want, server_want) in [
+            ("", 1_024_000u64, 0u64),
+            ("bandwidthLimitMode = \"server\"", 0, 1_024_000),
+        ] {
+            let raw = format!(
+                r#"
+serverAddr = "127.0.0.1"
+[[proxies]]
+name = "throttle"
+type = "tcp"
+localIP = "127.0.0.1"
+localPort = 8080
+remotePort = 8081
+
+[proxies.transport]
+bandwidthLimit = "1e3KB"
+{mode_line}
+"#
+            );
+            let cfg = crate::config::parse_client(&raw).expect("官方 camelCase 配置应能解析");
+            assert_eq!(cfg.proxies.len(), 1);
+            let p = &cfg.proxies[0];
+            assert_eq!(p.bandwidth_limit, "1e3KB");
+            assert_eq!(
+                client_bandwidth_limit(&p.bandwidth_limit, &p.bandwidth_limit_mode),
+                client_want,
+                "mode_line={mode_line:?}"
+            );
+            assert_eq!(
+                server_bandwidth_limit(&p.bandwidth_limit, &p.bandwidth_limit_mode),
+                server_want,
+                "mode_line={mode_line:?}"
+            );
+        }
     }
 
     /// Round 5：限流模式决定由哪一端限流，且两端不能同时生效。
