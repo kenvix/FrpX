@@ -17,7 +17,7 @@ use std::{net::SocketAddr, sync::Arc};
 use anyhow::{Context, Result};
 use nfrp_common::{
     frp::{
-        conn::FrpConn,
+        conn::{FrpConn, CONN_WRITE_TIMEOUT},
         msg::{FrpMessage, Login, StartWorkConn, UdpPacket},
     },
     throttle, util,
@@ -216,15 +216,20 @@ pub async fn bridge(user: PendingUser, work: WorkItem, registry: &Arc<Registry>)
     //   （它们分别在"用户到达"和"工作连接配对"时各加一次，导致 +2/-1）。
     let guard = ConnGuard::for_proxy(registry, &proxy, &proxy_type);
 
+    // 配对成功后的第一条工作连接消息同样是对端的登录前握手回复：对端不读
+    // 时不能永久占住 bridge 任务 / ConnGuard / 用户连接。
     work_conn
-        .send_msg(&FrpMessage::StartWorkConn(StartWorkConn {
-            proxy_name: proxy.clone(),
-            src_addr: peer.ip().to_string(),
-            dst_addr: String::new(),
-            src_port: peer.port(),
-            dst_port: remote_port,
-            ..Default::default()
-        }))
+        .send_msg_with_timeout(
+            &FrpMessage::StartWorkConn(StartWorkConn {
+                proxy_name: proxy.clone(),
+                src_addr: peer.ip().to_string(),
+                dst_addr: String::new(),
+                src_port: peer.port(),
+                dst_port: remote_port,
+                ..Default::default()
+            }),
+            CONN_WRITE_TIMEOUT,
+        )
         .await
         .context("发送 StartWorkConn 失败")?;
 
@@ -394,15 +399,18 @@ async fn sudp_bridge(
     //   收到我们的 UdpPacket 只会报"期望 StartWorkConn"并关掉连接 ——
     //   症状很迷惑：上行有字节、下行永远 0，通道每隔几秒重建一次。
     provider_conn
-        .send_msg(&FrpMessage::StartWorkConn(StartWorkConn {
-            // 必须用**线上全名**（带 `{user}.` 前缀），客户端按它查本地代理表
-            proxy_name: ctx.proxy.clone(),
-            // visitor（SUDP）同样要把真实访客来源地址带给 provider：否则
-            // 客户端那边的 PROXY 头 / 插件 remote_addr 只能拿到 0.0.0.0:0。
-            src_addr: ctx.peer.ip().to_string(),
-            src_port: ctx.peer.port(),
-            ..Default::default()
-        }))
+        .send_msg_with_timeout(
+            &FrpMessage::StartWorkConn(StartWorkConn {
+                // 必须用**线上全名**（带 `{user}.` 前缀），客户端按它查本地代理表
+                proxy_name: ctx.proxy.clone(),
+                // visitor（SUDP）同样要把真实访客来源地址带给 provider：否则
+                // 客户端那边的 PROXY 头 / 插件 remote_addr 只能拿到 0.0.0.0:0。
+                src_addr: ctx.peer.ip().to_string(),
+                src_port: ctx.peer.port(),
+                ..Default::default()
+            }),
+            CONN_WRITE_TIMEOUT,
+        )
         .await
         .context("发送 StartWorkConn 失败")?;
 

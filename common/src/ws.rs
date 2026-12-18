@@ -23,9 +23,12 @@
 //! 帧**必须不加掩码**，违反的一方要主动断连。浏览器/网关都严格校验这一条，
 //! 写反了表现为"握手成功但一收数据就断"。
 
-use std::io;
-use std::pin::Pin;
-use std::task::{Context, Poll};
+use std::{
+    io,
+    pin::Pin,
+    task::{Context, Poll},
+    time::Duration,
+};
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
@@ -207,7 +210,24 @@ pub type WsResult<T> = std::result::Result<T, WsError>;
 ///
 /// 返回升级后的流。**握手请求之后可能已经跟着帧数据**（对端不等回包就发），
 /// 所以剩余字节必须交回给流缓冲，不能丢。
+///
+/// 升级响应（含 400 / 405 / 426 错误页）的写入受 [`CONN_WRITE_TIMEOUT`] 约束，
+/// 与官方 frp v0.72.1 的 `connWriteTimeout` 对齐：对端只发请求不读响应时，
+/// 握手任务不会永久停在 `write_all` 上。
+///
+/// [`CONN_WRITE_TIMEOUT`]: crate::frp::conn::CONN_WRITE_TIMEOUT
 pub async fn accept<S>(stream: S) -> WsResult<WsStream<S>>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    accept_with_write_timeout(stream, crate::frp::conn::CONN_WRITE_TIMEOUT).await
+}
+
+/// [`accept`] 的可注入写超时版本（测试用短超时）。
+pub async fn accept_with_write_timeout<S>(
+    stream: S,
+    write_timeout: Duration,
+) -> WsResult<WsStream<S>>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -231,7 +251,7 @@ where
     let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
     let (method, path) = parse_request_line(&head);
     if method != "GET" {
-        respond_error(&mut stream, 405, "Method Not Allowed").await?;
+        respond_error(&mut stream, 405, "Method Not Allowed", write_timeout).await?;
         return Err(WsError::Handshake(format!("期望 GET，实际 {method}")));
     }
     // 路径不匹配**不拒绝**：frp 的路径只是个约定，中间可能有网关改写。
@@ -239,14 +259,14 @@ where
     let _ = path;
 
     if !header_contains(&head, "upgrade", "websocket") {
-        respond_error(&mut stream, 400, "Bad Request").await?;
+        respond_error(&mut stream, 400, "Bad Request", write_timeout).await?;
         return Err(WsError::Handshake("缺少 Upgrade: websocket".into()));
     }
     let key = header_value(&head, "sec-websocket-key")
         .ok_or_else(|| WsError::Handshake("缺少 Sec-WebSocket-Key".into()))?;
     let version = header_value(&head, "sec-websocket-version").unwrap_or_default();
     if !version.is_empty() && version.trim() != "13" {
-        respond_error(&mut stream, 426, "Upgrade Required").await?;
+        respond_error(&mut stream, 426, "Upgrade Required", write_timeout).await?;
         return Err(WsError::Handshake(format!(
             "不支持的 WebSocket 版本 {version}"
         )));
@@ -259,8 +279,7 @@ where
          Connection: Upgrade\r\n\
          Sec-WebSocket-Accept: {accept}\r\n\r\n"
     );
-    stream.write_all(resp.as_bytes()).await?;
-    stream.flush().await?;
+    write_handshake(&mut stream, resp.as_bytes(), write_timeout).await?;
 
     let leftover = buf[head_end..].to_vec();
     Ok(WsStream::new(stream, false, leftover))
@@ -370,6 +389,7 @@ async fn respond_error<S: AsyncWrite + Unpin>(
     stream: &mut S,
     code: u16,
     reason: &str,
+    write_timeout: Duration,
 ) -> io::Result<()> {
     let body = format!("{code} {reason}\n");
     let resp = format!(
@@ -379,9 +399,22 @@ async fn respond_error<S: AsyncWrite + Unpin>(
          Connection: close\r\n\r\n{body}",
         body.len()
     );
-    stream.write_all(resp.as_bytes()).await?;
-    stream.flush().await?;
-    Ok(())
+    write_handshake(stream, resp.as_bytes(), write_timeout).await
+}
+
+/// 带总写时限的握手响应写入：先 `write_all` 再 `flush`。
+async fn write_handshake<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    bytes: &[u8],
+    timeout: Duration,
+) -> io::Result<()> {
+    let write = async {
+        stream.write_all(bytes).await?;
+        stream.flush().await
+    };
+    tokio::time::timeout(timeout, write)
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "WebSocket 握手写超时"))?
 }
 
 fn accept_key(client_key: &str) -> String {
@@ -1414,6 +1447,72 @@ mod tests {
             resp.starts_with("HTTP/1.1 400"),
             "要回一个正经的 400：{resp}"
         );
+    }
+
+    /// Round 25：对端只发握手请求、不读响应时，101 / 错误页的写入都必须
+    /// 受握手写超时约束，不能永久停在 `write_all` 上（对齐 `connWriteTimeout`）。
+    #[tokio::test]
+    async fn accept_write_timeout_bounds_silent_reader() {
+        struct RequestThenStall {
+            req: Vec<u8>,
+        }
+        impl AsyncRead for RequestThenStall {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                if self.req.is_empty() {
+                    return Poll::Pending;
+                }
+                let n = self.req.len().min(buf.remaining());
+                buf.put_slice(&self.req[..n]);
+                self.req.drain(..n);
+                Poll::Ready(Ok(()))
+            }
+        }
+        impl AsyncWrite for RequestThenStall {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                _buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                Poll::Pending
+            }
+
+            fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Pending
+            }
+
+            fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Pending
+            }
+        }
+
+        let handshake = b"GET /~!frp HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\n\
+            Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+            Sec-WebSocket-Version: 13\r\n\r\n";
+        let plain = b"GET / HTTP/1.1\r\nHost: x\r\n\r\n";
+        for (name, req) in [("101", handshake.as_slice()), ("400", plain.as_slice())] {
+            let started = std::time::Instant::now();
+            let err = accept_with_write_timeout(
+                RequestThenStall { req: req.to_vec() },
+                Duration::from_millis(40),
+            )
+            .await
+            .expect_err("客户端不读握手响应时必须超时");
+            match err {
+                WsError::Io(e) => {
+                    assert_eq!(e.kind(), std::io::ErrorKind::TimedOut, "{name}: {e}")
+                }
+                other => panic!("{name}: 应报告握手写超时，实际：{other}"),
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(2),
+                "{name}: 实际耗时 {:?}，写超时未生效",
+                started.elapsed()
+            );
+        }
     }
 
     /// 响应不是 101 时客户端要报错并带上状态码 —— 不然排查时只有 "connection closed"。

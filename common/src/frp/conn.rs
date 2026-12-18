@@ -18,8 +18,12 @@
 
 use super::stream::BoxStream;
 use anyhow::{anyhow, bail, Result};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::task::Poll;
+use std::{
+    future::Future,
+    sync::atomic::{AtomicU64, Ordering},
+    task::Poll,
+    time::Duration,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::util::now_unix_secs;
@@ -49,6 +53,14 @@ const MAX_PLAIN: usize = 8 * 1024 * 1024;
 /// 上游 v2 控制连接缺少 ClientHello 协商时的 LoginResp 错误原文
 /// （`server/service.go`：`register control error: missing v2 crypto negotiation`）。
 const MISSING_V2_CRYPTO_NEGOTIATION: &str = "register control error: missing v2 crypto negotiation";
+
+/// 单次响应写入的总时限（对齐官方 frp v0.72.1 的 `connWriteTimeout` = 5s）。
+///
+/// 登录前响应（`ServerHello` / `LoginResp` / `StartWorkConn.error` /
+/// `NewVisitorConnResp`）以及控制循环里的回复都受它约束：对端停止读取时，
+/// `write_all` 只能阻塞到这里，不能永久占住 handler / 连接 / 锁。
+/// 正常发送几百字节只是拷进内核发送缓冲，毫秒级返回；5s 对高延迟链路也足够。
+pub const CONN_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// 服务端在**登录阶段**明确拒绝本次连接（令牌错、用户被禁用、协议不兼容…）。
 ///
@@ -90,6 +102,17 @@ fn unexpected_eof(context: impl std::fmt::Display) -> anyhow::Error {
         format!("unexpected EOF: {context}"),
     )
     .into()
+}
+
+/// 给一次写操作加总时限；超时后返回带上下文的错误（调用方随后关闭连接）。
+async fn write_with_timeout<T, F>(what: &str, timeout: Duration, fut: F) -> Result<T>
+where
+    F: Future<Output = Result<T>>,
+{
+    match tokio::time::timeout(timeout, fut).await {
+        Ok(r) => r,
+        Err(_) => bail!("写 {what} 超时（{timeout:?}）：对端可能停止读取"),
+    }
 }
 
 /// v2 的控制通道加密状态（AES-256-GCM AEAD 帧流，`golib/crypto/aead_stream.go`）。
@@ -322,6 +345,15 @@ impl FrpConn {
         }
     }
 
+    /// [`Self::send_nlink`] + 总写时限：慢读对端不能永久挂住登录 / 控制流程。
+    pub async fn send_nlink_with_timeout(
+        &mut self,
+        frame: &nlink::Frame,
+        timeout: Duration,
+    ) -> Result<()> {
+        write_with_timeout("NLink 扩展帧", timeout, self.send_nlink(frame)).await
+    }
+
     /// 探测并锁定线协议（仅服务端用）。
     ///
     /// 严格对照官方 `pkg/proto/wire/wire.go` 的 `CheckMagic`：
@@ -512,6 +544,16 @@ impl FrpConn {
         self.write_bytes(&raw).await
     }
 
+    /// [`Self::write_frame`] + 总写时限（用于握手期 `ServerHello` 等响应）。
+    pub async fn write_frame_with_timeout(
+        &mut self,
+        frame_type: u16,
+        payload: &[u8],
+        timeout: Duration,
+    ) -> Result<()> {
+        write_with_timeout("v2 帧", timeout, self.write_frame(frame_type, payload)).await
+    }
+
     /// 读一个 v2 帧；对端干净关闭时返回 `Ok(None)`。
     pub async fn read_frame(&mut self) -> Result<Option<(u16, Vec<u8>)>> {
         if self.version != WireVersion::V2 {
@@ -657,6 +699,14 @@ impl FrpConn {
         }
     }
 
+    /// [`Self::send_msg`] + 总写时限。
+    ///
+    /// 登录前响应与控制连接回复使用它：对端停止读取时 handler 最多等
+    /// `timeout`，随后返回错误让调用方关闭连接，而不是永久停在 `write_all`。
+    pub async fn send_msg_with_timeout(&mut self, m: &FrpMessage, timeout: Duration) -> Result<()> {
+        write_with_timeout(m.name(), timeout, self.send_msg(m)).await
+    }
+
     /// 优雅关闭：先 flush，再对底层流 shutdown。
     ///
     /// 用于「回一条错误响应就断开」的场景（如 visitor 被拒）：
@@ -666,6 +716,14 @@ impl FrpConn {
         self.stream.flush().await.ok();
         self.stream.shutdown().await.ok();
         Ok(())
+    }
+
+    /// [`Self::shutdown`] + 总时限：flush / shutdown 同样可能被不读的对端卡住。
+    pub async fn shutdown_with_timeout(&mut self, timeout: Duration) -> Result<()> {
+        match tokio::time::timeout(timeout, self.shutdown()).await {
+            Ok(r) => r,
+            Err(_) => bail!("关闭连接超时（{timeout:?}）：对端可能停止读取"),
+        }
     }
 
     /// 接收一个事件：普通消息 / NLink 扩展帧 / 对端关闭。
@@ -1705,7 +1763,8 @@ where
                 }
             };
             let sh_payload = serde_json::to_vec(&server_hello)?;
-            conn.write_frame(FRAME_SERVER_HELLO, &sh_payload).await?;
+            conn.write_frame_with_timeout(FRAME_SERVER_HELLO, &sh_payload, CONN_WRITE_TIMEOUT)
+                .await?;
             if !server_hello.error.is_empty() {
                 bail!("ServerHello 协商失败: {}", server_hello.error);
             }
@@ -1823,11 +1882,14 @@ where
     // 错误文案与上游 `newControlReadWriter` 的 missing v2 crypto negotiation 对齐。
     if version.is_v2() && crypto_state.is_none() {
         let _ = conn
-            .send_msg(&FrpMessage::LoginResp(LoginResp {
-                version: super::FRP_WIRE_VERSION.to_string(),
-                error: MISSING_V2_CRYPTO_NEGOTIATION.to_string(),
-                ..Default::default()
-            }))
+            .send_msg_with_timeout(
+                &FrpMessage::LoginResp(LoginResp {
+                    version: super::FRP_WIRE_VERSION.to_string(),
+                    error: MISSING_V2_CRYPTO_NEGOTIATION.to_string(),
+                    ..Default::default()
+                }),
+                CONN_WRITE_TIMEOUT,
+            )
             .await;
         bail!("{MISSING_V2_CRYPTO_NEGOTIATION}");
     }
@@ -1865,10 +1927,13 @@ where
                             crate::plugin::OP_LOGIN
                         );
                         let _ = conn
-                            .send_msg(&FrpMessage::LoginResp(LoginResp {
-                                error: reason.clone(),
-                                ..Default::default()
-                            }))
+                            .send_msg_with_timeout(
+                                &FrpMessage::LoginResp(LoginResp {
+                                    error: reason.clone(),
+                                    ..Default::default()
+                                }),
+                                CONN_WRITE_TIMEOUT,
+                            )
                             .await;
                         bail!("HTTP 插件返回的 Login 内容无法解析：{reason}");
                     }
@@ -1876,10 +1941,13 @@ where
                 Err(e) => {
                     let reason = e.to_string();
                     let _ = conn
-                        .send_msg(&FrpMessage::LoginResp(LoginResp {
-                            error: reason.clone(),
-                            ..Default::default()
-                        }))
+                        .send_msg_with_timeout(
+                            &FrpMessage::LoginResp(LoginResp {
+                                error: reason.clone(),
+                                ..Default::default()
+                            }),
+                            CONN_WRITE_TIMEOUT,
+                        )
                         .await;
                     bail!("HTTP 插件拒绝登录：{reason}");
                 }
@@ -1926,10 +1994,13 @@ where
     };
     if let Err(e) = validate_run_id(&effective_run_id) {
         let _ = conn
-            .send_msg(&FrpMessage::LoginResp(LoginResp {
-                error: e.clone(),
-                ..Default::default()
-            }))
+            .send_msg_with_timeout(
+                &FrpMessage::LoginResp(LoginResp {
+                    error: e.clone(),
+                    ..Default::default()
+                }),
+                CONN_WRITE_TIMEOUT,
+            )
             .await;
         bail!("invalid run id: {e}");
     }
@@ -1943,10 +2014,13 @@ where
         Err(e) => {
             // 官方 frps 也是明文回这条错误（此时还没建立加密）
             let _ = conn
-                .send_msg(&FrpMessage::LoginResp(LoginResp {
-                    error: e.to_string(),
-                    ..Default::default()
-                }))
+                .send_msg_with_timeout(
+                    &FrpMessage::LoginResp(LoginResp {
+                        error: e.to_string(),
+                        ..Default::default()
+                    }),
+                    CONN_WRITE_TIMEOUT,
+                )
                 .await;
             bail!("认证失败：{e}");
         }
@@ -1978,10 +2052,13 @@ where
         Err(e) => {
             // 此刻还没升级加密，LoginResp 明文发（与认证失败路径一致）
             let _ = conn
-                .send_msg(&FrpMessage::LoginResp(LoginResp {
-                    error: e.clone(),
-                    ..Default::default()
-                }))
+                .send_msg_with_timeout(
+                    &FrpMessage::LoginResp(LoginResp {
+                        error: e.clone(),
+                        ..Default::default()
+                    }),
+                    CONN_WRITE_TIMEOUT,
+                )
                 .await;
             bail!("授权失败：{e}");
         }
@@ -2022,18 +2099,21 @@ where
     // LoginResp 必须明文发送（客户端此时还没升级加密）。
     // 多挂一个 `_nfrp` 字段：官方 frpc 会忽略未知字段，而 NFrp 客户端
     // 只认**回显**过来的能力 —— 这是"连官方 frps 时行为不变"的关键。
-    conn.send_msg(&FrpMessage::LoginResp(LoginResp {
-        version: super::FRP_WIRE_VERSION.to_string(),
-        run_id: effective_run_id.clone(),
-        // 回显**已生效**的登录身份（OIDC 是验签后的 sub；token 模式是
-        // 插件改写后的 user）。客户端配置里的 `user` 常为空或与之不同，
-        // 没有这个回显它就无法按服务端的 `{user}.` 命名空间解析回显全名。
-        user: Some(login.user.clone()),
-        nfrp: if caps.any() { Some(caps.clone()) } else { None },
-        #[cfg(feature = "nlink")]
-        nlink: negotiated.as_ref().map(|n| n.ack.clone()),
-        ..Default::default()
-    }))
+    conn.send_msg_with_timeout(
+        &FrpMessage::LoginResp(LoginResp {
+            version: super::FRP_WIRE_VERSION.to_string(),
+            run_id: effective_run_id.clone(),
+            // 回显**已生效**的登录身份（OIDC 是验签后的 sub；token 模式是
+            // 插件改写后的 user）。客户端配置里的 `user` 常为空或与之不同，
+            // 没有这个回显它就无法按服务端的 `{user}.` 命名空间解析回显全名。
+            user: Some(login.user.clone()),
+            nfrp: if caps.any() { Some(caps.clone()) } else { None },
+            #[cfg(feature = "nlink")]
+            nlink: negotiated.as_ref().map(|n| n.ack.clone()),
+            ..Default::default()
+        }),
+        CONN_WRITE_TIMEOUT,
+    )
     .await?;
 
     // 控制通道加密密钥：无论 token 还是 OIDC，都是配置里解析后的 auth.token
@@ -2274,7 +2354,7 @@ mod tests {
     use super::*;
     use crate::frp::msg::{FrpMessage, LoginResp, Ping};
     use crate::frp::v1;
-    use tokio::io::AsyncReadExt;
+    use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 
     const TOKEN: &str = "tok";
     const RUN_ID: &str = "run-1";
@@ -4463,5 +4543,150 @@ mod tests {
         assert!(finished, "慢上行应在预算内排空");
         assert!(tail_seen, "测试必须经过 outbox_pos==len 的尾部阶段");
         assert_eq!(sender.buffered_output_remaining(), 0);
+    }
+
+    // -------------------------------------------------------------------
+    // Round 25：登录前 / 控制回复写超时（官方 `connWriteTimeout` 等价物）
+    // -------------------------------------------------------------------
+
+    /// 读方向仍可用、写方向永远 Pending 的对端：模拟只发请求不读响应
+    /// （或接收窗口被塞满）的慢 peer。
+    struct StalledWrites<S> {
+        inner: S,
+    }
+
+    impl<S> StalledWrites<S> {
+        fn new(inner: S) -> Self {
+            Self { inner }
+        }
+    }
+
+    impl<S: AsyncRead + Unpin> AsyncRead for StalledWrites<S> {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+        }
+    }
+
+    impl<S: Unpin> AsyncWrite for StalledWrites<S> {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            _buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            std::task::Poll::Pending
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Pending
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Pending
+        }
+    }
+
+    #[tokio::test]
+    async fn write_timeout_bounds_stalled_send_msg_nlink_and_shutdown() {
+        let timeout = Duration::from_millis(40);
+        for wire in [WireVersion::V1, WireVersion::V2] {
+            let (_peer, server_io) = tokio::io::duplex(64);
+            let mut conn = FrpConn::new(Box::pin(StalledWrites::new(server_io)), wire);
+            let started = std::time::Instant::now();
+            let err = conn
+                .send_msg_with_timeout(&FrpMessage::Ping(Ping::default()), timeout)
+                .await
+                .expect_err("写端一直 Pending 时 send_msg_with_timeout 必须超时");
+            assert!(err.to_string().contains("超时"), "{wire:?}: {err:#}");
+            assert!(
+                started.elapsed() < Duration::from_secs(2),
+                "{wire:?}: 实际耗时 {:?}，写超时未生效",
+                started.elapsed()
+            );
+            let err = conn
+                .shutdown_with_timeout(timeout)
+                .await
+                .expect_err("写端一直 Pending 时 shutdown_with_timeout 必须超时");
+            assert!(
+                err.to_string().contains("关闭连接超时"),
+                "{wire:?}: {err:#}"
+            );
+        }
+
+        let (_peer, server_io) = tokio::io::duplex(64);
+        let mut conn = FrpConn::new(Box::pin(StalledWrites::new(server_io)), WireVersion::V2);
+        conn.enable_nlink(NLinkState::new(
+            crate::nlink::Caps::new(crate::nlink::CAP_TRACE),
+            crate::nlink::ConnectionId::random(),
+            crate::nlink::TraceId::random(),
+        ));
+        let started = std::time::Instant::now();
+        let err = conn
+            .send_nlink_with_timeout(&nlink::Frame::new(nlink::FrameKind::Identity), timeout)
+            .await
+            .expect_err("写端一直 Pending 时 send_nlink_with_timeout 必须超时");
+        assert!(err.to_string().contains("超时"), "{err:#}");
+        assert!(started.elapsed() < Duration::from_secs(2));
+
+        let (_peer, server_io) = tokio::io::duplex(64);
+        let mut conn = FrpConn::new(Box::pin(StalledWrites::new(server_io)), WireVersion::V2);
+        let err = conn
+            .write_frame_with_timeout(FRAME_SERVER_HELLO, b"{}", timeout)
+            .await
+            .expect_err("写端一直 Pending 时 write_frame_with_timeout 必须超时");
+        assert!(err.to_string().contains("超时"), "{err:#}");
+    }
+
+    /// 成功 `LoginResp` 写不出去时，握手必须按 `CONN_WRITE_TIMEOUT` 失败，
+    /// 不能在写端上永久等待（官方 v0.72.1 `connWriteTimeout` 对齐）。
+    #[tokio::test(start_paused = true)]
+    async fn login_resp_write_is_bounded_by_conn_write_timeout() {
+        use crate::security::{AuthProvider, Role};
+
+        let auth = AuthProvider::Token(TOKEN.to_string());
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let ts = crate::util::now_unix_secs() as i64;
+        let mut client = FrpConn::new(Box::pin(client_io), WireVersion::V1);
+        client
+            .send_msg(&FrpMessage::Login(Login {
+                user: "alice".into(),
+                privilege_key: crate::frp::msg::auth_key(TOKEN, ts),
+                timestamp: ts,
+                ..Default::default()
+            }))
+            .await
+            .expect("客户端 Login 应写入内存缓冲");
+
+        let started = tokio::time::Instant::now();
+        let err = match server_handshake_authz_ext(
+            Box::pin(StalledWrites::new(server_io)),
+            &auth,
+            "run-login-write-timeout",
+            |_| Ok::<Role, String>(Role::unrestricted()),
+            0,
+            None,
+            None,
+            None,
+        )
+        .await
+        {
+            Ok(_) => panic!("LoginResp 写不出去时握手必须超时失败"),
+            Err(e) => e,
+        };
+        assert!(err.to_string().contains("超时"), "应报告写超时：{err:#}");
+        assert!(
+            started.elapsed() >= CONN_WRITE_TIMEOUT,
+            "必须等满 CONN_WRITE_TIMEOUT 才放弃：{:?}",
+            started.elapsed()
+        );
     }
 }

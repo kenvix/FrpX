@@ -22,7 +22,7 @@ use anyhow::{anyhow, Context, Result};
 use nfrp_common::{
     config::ServerConfig,
     frp::{
-        conn::FrpConn,
+        conn::{FrpConn, CONN_WRITE_TIMEOUT},
         msg::{FrpMessage, Login, NewVisitorConn, NewVisitorConnResp, NewWorkConn, StartWorkConn},
         stream::PrefixedStream,
     },
@@ -429,12 +429,24 @@ pub(super) async fn reject_with(
         },
         visitor_resp_body_limit(conn),
     );
-    if let Err(e) = conn.send_msg(&FrpMessage::NewVisitorConnResp(resp)).await {
+    // 拒绝回包必须先发出去再优雅关闭；两者都不能被不读响应的对端无限挂住。
+    // Round 25：与官方 v0.72.1 的 `connWriteTimeout` 对齐，整次发送 + flush
+    // 受 CONN_WRITE_TIMEOUT 约束。发送已超时就不必再等 shutdown（那条连接
+    // 可能已经半帧 / 写端卡死）。
+    match conn
+        .send_msg_with_timeout(&FrpMessage::NewVisitorConnResp(resp), CONN_WRITE_TIMEOUT)
+        .await
+    {
+        Ok(()) => {
+            // 必须优雅关闭：直接 drop 会变成 RST，对端读不到 error，只会看到
+            // connection reset。shutdown 的 flush / shutdown 同样套总时限。
+            if let Err(e) = conn.shutdown_with_timeout(CONN_WRITE_TIMEOUT).await {
+                debug!(error = %e, "回送 NewVisitorConnResp 后关闭连接失败");
+            }
+        }
         // 不覆盖原拒绝错误；但要留痕，别再"静默"丢掉。
-        warn!(error = %e, "回送 NewVisitorConnResp 拒绝帧失败");
+        Err(e) => warn!(error = %e, "回送 NewVisitorConnResp 拒绝帧失败"),
     }
-    // 必须优雅关闭：直接 drop 会变成 RST，对端读不到 error，只会看到 connection reset
-    let _ = conn.shutdown().await;
     anyhow::bail!("visitor 接入被拒绝：{err}");
 }
 
@@ -765,10 +777,15 @@ pub(super) async fn handle_visitor(
     // codec 是 v2 握手协商 / v1 私有能力回显的结果；v1 `udp_large` 同理）。
     conn.set_udp_codec(session.udp_codec_is_binary());
     conn.set_udp_large(session.caps().udp_large);
-    conn.send_msg(&FrpMessage::NewVisitorConnResp(NewVisitorConnResp {
-        proxy_name: proxy_name.clone(),
-        error: String::new(),
-    }))
+    // 登录前（visitor 尚未配对）的响应写：对端不读时最多等
+    // CONN_WRITE_TIMEOUT，随后回收已占的 ConnSlot / 待配对名额。
+    conn.send_msg_with_timeout(
+        &FrpMessage::NewVisitorConnResp(NewVisitorConnResp {
+            proxy_name: proxy_name.clone(),
+            error: String::new(),
+        }),
+        CONN_WRITE_TIMEOUT,
+    )
     .await
     .context("发送 NewVisitorConnResp 失败")?;
     registry.metrics().visitor_conns.inc();
@@ -2480,5 +2497,78 @@ mod tests {
             .await
             .expect_err("subject 不一致必须被拒");
         assert!(err.to_string().contains("不一致"), "{err:#}");
+    }
+
+    /// Round 25：visitor 拒绝回包写不出去时，`reject_with` 必须受
+    /// `CONN_WRITE_TIMEOUT` 约束并仍返回原拒绝错误，不能永久挂住准入任务。
+    #[tokio::test(start_paused = true)]
+    async fn reject_with_write_timeout_bounds_stalled_visitor() {
+        use std::{
+            pin::Pin,
+            task::{Context, Poll},
+        };
+        use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+
+        struct StalledWrites;
+        impl AsyncRead for StalledWrites {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                _buf: &mut ReadBuf<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Pending
+            }
+        }
+        impl AsyncWrite for StalledWrites {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                _buf: &[u8],
+            ) -> Poll<std::io::Result<usize>> {
+                Poll::Pending
+            }
+
+            fn poll_flush(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Pending
+            }
+
+            fn poll_shutdown(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Pending
+            }
+        }
+
+        let registry = Registry::unlimited();
+        let mut conn = FrpConn::new(Box::pin(StalledWrites), WireVersion::V1);
+        let started = tokio::time::Instant::now();
+        let err = reject_with(
+            &mut conn,
+            "alice.stcp",
+            "visitor connection failed".into(),
+            &registry,
+            None,
+        )
+        .await
+        .expect_err("必须拒绝");
+        assert!(
+            err.to_string().contains("visitor 接入被拒绝"),
+            "超时不能覆盖原拒绝错误：{err:#}"
+        );
+        assert!(
+            started.elapsed() >= CONN_WRITE_TIMEOUT,
+            "必须等满 CONN_WRITE_TIMEOUT 才放弃：{:?}",
+            started.elapsed()
+        );
+        assert!(
+            started.elapsed() < CONN_WRITE_TIMEOUT + Duration::from_secs(2),
+            "发送超时后不应再卡在 shutdown：{:?}",
+            started.elapsed()
+        );
+        assert_eq!(registry.metrics().visitor_rejected.get(), 1);
     }
 }

@@ -246,9 +246,16 @@ where
             && cfg.websocket.classify_request_line(&head) == ws::RequestLineMatch::WebSocket
         {
             let raw: BoxStream = Box::pin(PrefixedStream::new(head, stream));
-            let ws = ws::accept(raw)
-                .await
-                .context("WebSocket 升级失败（关闭连接）")?;
+            // 握手响应写已有 CONN_WRITE_TIMEOUT（见 common/src/ws.rs）；这里再给
+            // 整个升级（含读请求头）套一层总超时，慢滴流 / 不读响应的对端都不能
+            // 永久占住接入任务。
+            let ws = match tokio::time::timeout(PROBE_TIMEOUT, ws::accept(raw)).await {
+                Ok(r) => r.context("WebSocket 升级失败（关闭连接）")?,
+                Err(_) => {
+                    debug!(%peer, "WebSocket 握手超时（{:?}），断开", PROBE_TIMEOUT);
+                    return Ok(());
+                }
+            };
             info!(%peer, "WebSocket 控制连接已建立");
             // 升级之后就是一条普通流：yamux（若开启）与 frp 握手照旧。
             return handle_stream(Box::pin(ws), peer, cfg, registry).await;
