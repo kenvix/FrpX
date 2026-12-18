@@ -13,7 +13,7 @@
 ```bash
 cargo fmt --all -- --check                 # 格式
 cargo clippy --workspace --all-targets -- -D warnings   # 静态检查，当前 0 告警
-cargo test --workspace                     # 1520 个测试通过
+cargo test --workspace                     # 1549 个测试通过
 ```
 
 三项全绿才算过。CI 上跑的是同一组命令，参数一致，不存在"本地过了 CI 不过"。
@@ -38,7 +38,7 @@ cargo test --workspace                     # 1520 个测试通过
 | `nfrp-server` NLink 端到端 | 17 |  |
 | 文档测试（common） | 2 | 5 |
 | 文档测试（server） | 0 | 5 |
-| **合计** | **1520** | **14**（Windows）/ **11**（Linux） |
+| **合计** | **1549** | **14**（Windows）/ **11**（Linux） |
 
 <!-- test-ignored: windows=14 linux=11 -->
 

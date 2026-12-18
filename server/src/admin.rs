@@ -343,9 +343,10 @@ fn new_cmd_id() -> String {
 }
 
 /// `(run_id, 线上代理名)` → 串行化同名面板新增的异步锁。
-fn admin_add_locks() -> &'static StdMutex<HashMap<(String, String), Arc<AsyncMutex<()>>>> {
-    static LOCKS: OnceLock<StdMutex<HashMap<(String, String), Arc<AsyncMutex<()>>>>> =
-        OnceLock::new();
+type AdminAddLockMap = StdMutex<HashMap<(String, String), Arc<AsyncMutex<()>>>>;
+
+fn admin_add_locks() -> &'static AdminAddLockMap {
+    static LOCKS: OnceLock<AdminAddLockMap> = OnceLock::new();
     LOCKS.get_or_init(|| StdMutex::new(HashMap::new()))
 }
 
