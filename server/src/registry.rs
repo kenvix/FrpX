@@ -1385,7 +1385,8 @@ impl Registry {
         }
     }
 
-    /// `remotePort = 0` 的 TCP 组成员：尝试加入同租户同名的现有端口组。
+    /// `remotePort = 0` 的 TCP 组成员：在同一把 `ports` 锁内完成「加入已有
+    /// 同组 / 没有同组则选空闲端口新建组」的原子裁决。
     ///
     /// 官方 frp 的 `TCPGroup` 以 `group` 为键：首成员拿到的真实端口记在
     /// `tg.realPort` 上，后续成员即使也发 `remotePort = 0`、只要 `groupKey`
@@ -1395,8 +1396,13 @@ impl Registry {
     /// 否则窄 `allowPorts` 下后来者会报 "no available port"，不限制时则把
     /// 同一组拆到两个端口上（一个端口只能到达一个后端）。
     ///
-    /// 候选必须同时满足：
-    /// - 协议为 TCP，组名非空且与 `group` 相同、归属当前 `client.user`
+    /// 反查、group_key 校验、选空闲端口、占用都在本次加锁内完成：两个首成员
+    /// 同时带 `remotePort = 0` 注册时，后到者要么看到先到者已建好的组并
+    /// 加入，要么（先到者还没建组时）也只会挑同一个候选端口并由
+    /// `reserve_port_locked` 判成 `Joined` —— 不会各自挑不同端口把组拆开。
+    ///
+    /// 已有同组候选必须同时满足：
+    /// - 协议为 TCP、组名与 `group` 相同、归属当前 `client.user`
     ///   （跨租户同名组互不影响，保持既有"同租户才能共享"的边界）；
     /// - 组内仍有成员（空组在 `release_port_teardown` 里就会被移除，这里再
     ///   防一手）；
@@ -1406,20 +1412,24 @@ impl Registry {
     ///   显式端口成员建在低端口，`remotePort = 0` 的成员按官方语义应加入
     ///   现有端口，而不是另选新端口。
     ///
-    /// 命中同组且 `group_key` 正确时，把成员加入该组并返回
-    /// `Some((port, PortClaim::Joined))`；存在同组端口但 key 都不匹配时返回
-    /// 与 [`Self::reserve_port`] 相同的冲突错误（保留 group-key 校验语义，
-    /// 不能静默换一个端口另起同名组）；没有任何可用同组（组已释放 / 不在
-    /// 当前范围）时返回 `None`，调用方照常自动分配。`preferred_port`（自动
-    /// 端口粘性提示）若命中候选则优先选它，避免历史遗留多个同名组端口时
-    /// 来回跳。
-    pub fn join_existing_tcp_group(
+    /// 返回：
+    /// - `Ok(Some((port, PortClaim::Joined)))`：已加入同租户同名的现有组；
+    /// - `Ok(Some((port, PortClaim::Fresh)))`：当前没有可用同组，已占用一个
+    ///   空闲允许端口（跳过 `skip`，优先 `preferred_port`）并新建了组；
+    /// - `Ok(None)`：`group` 为空，或没有可选空闲端口；
+    /// - `Err(_)`：存在同组端口但 `group_key` 都不匹配 —— 与
+    ///   [`Self::reserve_port`] 相同的冲突错误（不能静默另开一组）。
+    ///
+    /// `preferred_port`（自动端口粘性提示）若命中已有同组或当前空闲，优先
+    /// 选它；避免历史遗留多个同名组端口时来回跳，也保留重注册的端口粘性。
+    pub fn claim_auto_tcp_group_port(
         &self,
         group: &str,
         group_key: &str,
         proxy_name: &str,
         client: Arc<ClientState>,
         allow: Option<&[nfrp_common::config::PortRange]>,
+        skip: &[u16],
         preferred_port: Option<u16>,
     ) -> Result<Option<(u16, PortClaim)>, String> {
         if group.is_empty() {
@@ -1438,25 +1448,38 @@ impl Registry {
             })
             .collect();
         candidates.sort_unstable();
-        if candidates.is_empty() {
-            return Ok(None);
-        }
-        let matching: Vec<u16> = candidates
-            .iter()
-            .copied()
-            .filter(|port| {
-                g.get(&(PortProtocol::Tcp, *port))
-                    .is_some_and(|pg| nfrp_common::frp::msg::constant_time_eq(&pg.key, group_key))
-            })
-            .collect();
-        if matching.is_empty() {
-            // 同名组确实存在，只是 key 不对：交给 `reserve_port_locked` 走
-            // 同一套判定与同一句对外错误。不能把这次注册当成"没有组"去
-            // 重新自动分配 —— 那会让错 key 的成员另起一个同名端口组。
+        if !candidates.is_empty() {
+            let matching: Vec<u16> = candidates
+                .iter()
+                .copied()
+                .filter(|port| {
+                    g.get(&(PortProtocol::Tcp, *port)).is_some_and(|pg| {
+                        nfrp_common::frp::msg::constant_time_eq(&pg.key, group_key)
+                    })
+                })
+                .collect();
+            if matching.is_empty() {
+                // 同名组确实存在，只是 key 不对：交给 `reserve_port_locked`
+                // 走同一套判定与同一句对外错误。不能把这次注册当成"没有组"
+                // 去重新自动分配 —— 那会让错 key 的成员另起一个同名端口组。
+                let port = preferred_port
+                    .filter(|p| candidates.contains(p))
+                    .unwrap_or(candidates[0]);
+                return Self::reserve_port_locked(
+                    &mut g,
+                    PortProtocol::Tcp,
+                    port,
+                    group,
+                    group_key,
+                    proxy_name,
+                    client,
+                )
+                .map(|claim| Some((port, claim)));
+            }
             let port = preferred_port
-                .filter(|p| candidates.contains(p))
-                .unwrap_or(candidates[0]);
-            return Self::reserve_port_locked(
+                .filter(|p| matching.contains(p))
+                .unwrap_or(matching[0]);
+            let claim = Self::reserve_port_locked(
                 &mut g,
                 PortProtocol::Tcp,
                 port,
@@ -1464,12 +1487,22 @@ impl Registry {
                 group_key,
                 proxy_name,
                 client,
-            )
-            .map(|claim| Some((port, claim)));
+            )?;
+            debug!(
+                port,
+                group = %group,
+                "remotePort = 0 的 TCP 成员复用同组现有端口"
+            );
+            return Ok(Some((port, claim)));
         }
-        let port = preferred_port
-            .filter(|p| matching.contains(p))
-            .unwrap_or(matching[0]);
+
+        // 没有可复用同组（组已释放，或旧组端口都不在当前允许范围内）：
+        // 选一个空闲允许端口并就地建组；选端口与占用同锁，首成员并发注册
+        // 也只会落到同一个候选端口上（后到者由 reserve_port_locked 返回 Joined）。
+        let Some(port) = pick_free_port_locked(&g, PortProtocol::Tcp, allow, skip, preferred_port)
+        else {
+            return Ok(None);
+        };
         let claim = Self::reserve_port_locked(
             &mut g,
             PortProtocol::Tcp,
@@ -1482,7 +1515,7 @@ impl Registry {
         debug!(
             port,
             group = %group,
-            "remotePort = 0 的 TCP 成员复用同组现有端口"
+            "remotePort = 0 的 TCP 组自动分配新端口"
         );
         Ok(Some((port, claim)))
     }
@@ -1569,17 +1602,7 @@ impl Registry {
         skip: &[u16],
     ) -> Option<u16> {
         let g = self.ports.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(allow) = allow else {
-            return (1024..=u16::MAX).find(|p| !g.contains_key(&(proto, *p)) && !skip.contains(p));
-        };
-        for r in allow {
-            for p in r.start..=r.end {
-                if !g.contains_key(&(proto, p)) && !skip.contains(&p) {
-                    return Some(p);
-                }
-            }
-        }
-        None
+        pick_free_port_locked(&g, proto, allow, skip, None)
     }
 
     /// 归还端口；同组还有其他后端时只是把自己摘掉。
@@ -2113,6 +2136,48 @@ fn group_port_within_limits(port: u16, allow: Option<&[nfrp_common::config::Port
         Some(ranges) => ranges.iter().any(|r| r.start <= port && port <= r.end),
         None => true,
     }
+}
+
+/// 自动分配**新**端口时的允许范围口径：`None` 从 1024 起（避免占用特权
+/// 端口），`Some(ranges)` 必须落在 `allowPorts` 与角色 `portRange` 的交集内。
+fn auto_port_allowed(port: u16, allow: Option<&[nfrp_common::config::PortRange]>) -> bool {
+    match allow {
+        Some(ranges) => ranges.iter().any(|r| r.start <= port && port <= r.end),
+        None => port >= 1024,
+    }
+}
+
+/// 已持有 `ports` 锁时的空闲自动端口选择。
+///
+/// 与 [`Registry::pick_free_allowed_port`] 同口径，额外支持 `preferred`
+/// （`remotePort = 0` 的端口粘性提示）：提示端口当前空闲且在允许范围内则
+/// 优先返回；否则照常扫描。`skip` 是本轮已尝试失败的候选，不再重复。
+fn pick_free_port_locked(
+    g: &HashMap<(PortProtocol, u16), PortGroup>,
+    proto: PortProtocol,
+    allow: Option<&[nfrp_common::config::PortRange]>,
+    skip: &[u16],
+    preferred: Option<u16>,
+) -> Option<u16> {
+    if let Some(port) = preferred {
+        if auto_port_allowed(port, allow)
+            && !g.contains_key(&(proto, port))
+            && !skip.contains(&port)
+        {
+            return Some(port);
+        }
+    }
+    let Some(allow) = allow else {
+        return (1024..=u16::MAX).find(|p| !g.contains_key(&(proto, *p)) && !skip.contains(p));
+    };
+    for r in allow {
+        for p in r.start..=r.end {
+            if !g.contains_key(&(proto, p)) && !skip.contains(&p) {
+                return Some(p);
+            }
+        }
+    }
+    None
 }
 
 /// 一个公网端口背后的后端集合。

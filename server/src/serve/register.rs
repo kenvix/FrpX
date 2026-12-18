@@ -463,54 +463,62 @@ async fn register_tcp(
     let role = registry.security().role_for(&client.user)?;
     let auto_ports = effective_auto_ports(cfg, &role);
     let explicit_port = m.remote_port != 0;
+    let group_auto = !explicit_port && !m.group.is_empty();
     // `remotePort = 0` 时优先复用上次自动分配的端口提示（例如健康检查失败
     // 发 CloseProxy 后恢复重注册）；提示不在当前 allowPorts / 角色范围内则忽略。
-    let mut requested_port = if explicit_port {
-        m.remote_port
+    let allowed_hint = if explicit_port {
+        0
     } else {
         auto_port_hint
             .filter(|p| auto_port_allowed(*p, auto_ports.as_deref()))
             .unwrap_or(0)
     };
-    let mut reuse_auto_port = requested_port != 0 && !explicit_port;
+    // 非 group 的自动分配沿用「提示端口 -> 冲突后回退重新分配」的循环；
+    // group 的自动分配交给 `claim_auto_tcp_group_port` 在 registry 的端口锁
+    // 内一次性完成「加入已有同组 / 没有同组则选空闲端口新建组」。端口粘性
+    // 提示只作为优先候选传入：选不到 / 被占时同一次裁决里直接改选其它
+    // 空闲端口，两个首成员并发注册也不会各自挑到不同端口把组拆开。
+    let mut requested_port = if explicit_port {
+        m.remote_port
+    } else if group_auto {
+        0
+    } else {
+        allowed_hint
+    };
+    let mut reuse_auto_port = !explicit_port && !group_auto && requested_port != 0;
     let mut tried: Vec<u16> = Vec::new();
-    // Round 22：`remotePort = 0` 的非空 group 成员应先复用同组已有端口。
-    //
-    // 官方 frp 的 TCP group 以组名为键：首成员拿到端口后记录 `realPort`，
-    // 后续成员即使仍发 `remotePort = 0` 也直接加入同一个 `TCPGroup`，共享
-    // 这个真实端口。本实现的端口组按 `(proto, port)` 存放；不先反查的话，
-    // 第二个成员会跳过已占用端口去 `pick_free_allowed_port` —— 窄
-    // `allowPorts` 下直接 "no available port"，不限制时则把同组拆到两个
-    // 端口上（每个端口只到达一个后端）。
-    //
-    // 只复用同租户、同组名、仍有成员且仍在当前允许范围内的端口组；命中后
-    // 成员已加入该组（与随后 `reserve_port` 的 `Joined` 同一语义）。组名
-    // 存在但 `group_key` 不符时保留 reserve_port 的冲突错误；没有可用同组
-    // （组已释放 / 不在当前范围，例如热重载收窄 allowPorts）则返回 None，
-    // 照常走下面的自动分配。
-    let mut prejoined: Option<(u16, PortClaim)> = None;
-    if !explicit_port && !m.group.is_empty() {
-        match registry.join_existing_tcp_group(
-            &m.group,
-            &m.group_key,
-            &m.proxy_name,
-            client.clone(),
-            auto_ports.as_deref(),
-            (requested_port != 0).then_some(requested_port),
-        ) {
-            Ok(Some((port, claim))) => {
-                requested_port = port;
-                prejoined = Some((port, claim));
-                // 同组端口已经固定：监听器失败时不能再偷偷回退到另一个
-                // 自动端口，否则又把一个组拆成两个端口。
-                reuse_auto_port = false;
-            }
-            Ok(None) => {}
-            Err(e) => return Err(resource_conflict(anyhow!("{e}"))),
-        }
-    }
     loop {
-        let remote_port = if requested_port == 0 {
+        let mut group_claim: Option<PortClaim> = None;
+        let remote_port = if group_auto {
+            // Round 22：非空 group + `remotePort = 0` 的成员先按同租户同组
+            // 复用已有端口（官方 `TCPGroup` 的 `realPort`）；没有可用同组
+            // （组已释放 / 不在当前允许范围）时在**同一把锁内**选空闲端口并
+            // 以 `Fresh` 建组。`group_key` 不符时保留与 `reserve_port` 相同
+            // 的冲突错误，不静默另分新端口。
+            let preferred =
+                (allowed_hint != 0 && !tried.contains(&allowed_hint)).then_some(allowed_hint);
+            match registry.claim_auto_tcp_group_port(
+                &m.group,
+                &m.group_key,
+                &m.proxy_name,
+                client.clone(),
+                auto_ports.as_deref(),
+                &tried,
+                preferred,
+            ) {
+                Ok(Some((port, claim))) => {
+                    group_claim = Some(claim);
+                    if claim == PortClaim::Joined {
+                        // 加入已有组：端口已由组固定，监听失败不能回退到别的
+                        // 自动端口（否则同名组会被拆到两个端口上）。
+                        requested_port = port;
+                    }
+                    port
+                }
+                Ok(None) => return Err(resource_conflict(no_auto_port_error(&auto_ports))),
+                Err(e) => return Err(resource_conflict(anyhow!("{e}"))),
+            }
+        } else if requested_port == 0 {
             let candidate = registry
                 .pick_free_allowed_port(PortProtocol::Tcp, auto_ports.as_deref(), &tried)
                 .ok_or_else(|| resource_conflict(no_auto_port_error(&auto_ports)))?;
@@ -522,9 +530,9 @@ async fn register_tcp(
         // 但 `Joined` 只代表进了成员表：`Fresh` 成员还在 bind（甚至已经失败）
         // 时 `handle` 仍为 `None`，这时加入的成员必须自己补 bind；否则
         // `Fresh` 失败后组里只剩没有监听器的 `Joined` 成员（详见下方）。
-        let claim = match prejoined.take() {
-            Some((port, claim)) if port == remote_port => claim,
-            _ => match registry.reserve_port(
+        let claim = match group_claim {
+            Some(claim) => claim,
+            None => match registry.reserve_port(
                 PortProtocol::Tcp,
                 remote_port,
                 &m.group,
@@ -3407,5 +3415,83 @@ mod tests {
         assert_eq!(registry.reserved_ports(), vec![low, high]);
 
         release_group_test_clients(&registry, &[&a, &b]).await;
+    }
+
+    /// Round 22 finding 1（并发首成员）：两个都携带 `remotePort = 0` 的首成员
+    /// 同时注册同一 group 时，也必须在同一个端口上成组。
+    ///
+    /// 若"反查同组"与"另选自动端口"分两次加锁：两个首成员都可能先查到
+    /// "还没有组"，随后一个占用 1024、另一个选到 1025，同一组就被拆成两个
+    /// 端口。`claim_auto_tcp_group_port` 把反查 + 选端口 + 占用放进同一把
+    /// 端口锁：后到者要么看到组并 `Joined`，要么也在同一候选端口上由
+    /// `reserve_port_locked` 判成 `Joined`。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_first_auto_port_tcp_group_members_share_one_port() {
+        let _auto_port_guard = AUTO_PORT_BIND_LOCK.lock().await;
+        let cfg = Arc::new(ServerConfig {
+            bind_addr: "127.0.0.1".into(),
+            ..Default::default()
+        });
+        for round in 0..8 {
+            let registry = Arc::new(Registry::unlimited());
+            let a = test_client_with_run(
+                &registry,
+                "alice",
+                &format!("run-group-race-a-{round}"),
+                Limit::unlimited(),
+            );
+            let b = test_client_with_run(
+                &registry,
+                "alice",
+                &format!("run-group-race-b-{round}"),
+                Limit::unlimited(),
+            );
+            let barrier = Arc::new(tokio::sync::Barrier::new(2));
+            let task_a = tokio::spawn({
+                let (cfg, registry, a, barrier) =
+                    (cfg.clone(), registry.clone(), a.clone(), barrier.clone());
+                async move {
+                    barrier.wait().await;
+                    register_proxy(&cfg, &registry, &a, &auto_group_tcp_proxy("ga", "k")).await
+                }
+            });
+            let task_b = tokio::spawn({
+                let (cfg, registry, b, barrier) =
+                    (cfg.clone(), registry.clone(), b.clone(), barrier.clone());
+                async move {
+                    barrier.wait().await;
+                    register_proxy(&cfg, &registry, &b, &auto_group_tcp_proxy("gb", "k")).await
+                }
+            });
+            let ra = timeout(Duration::from_secs(5), task_a)
+                .await
+                .expect("并发首成员注册不得挂起")
+                .expect("ga task");
+            let rb = timeout(Duration::from_secs(5), task_b)
+                .await
+                .expect("并发首成员注册不得挂起")
+                .expect("gb task");
+            let oa = ra.expect("并发首成员 ga 应注册成功");
+            let ob = rb.expect("并发首成员 gb 应注册成功");
+            let pa = remote_addr_port(&oa.remote_addr);
+            let pb = remote_addr_port(&ob.remote_addr);
+            assert_eq!(
+                pa, pb,
+                "round {round}: 并发首成员必须共享一个端口，实际 ga={} gb={}",
+                oa.remote_addr, ob.remote_addr
+            );
+            let port = pa.expect("自动分配应返回具体端口");
+            assert_eq!(
+                registry.reserved_ports(),
+                vec![port],
+                "round {round}: 同一组只能占用一个端口"
+            );
+            assert_eq!(
+                registry.backend_count(PortProtocol::Tcp, port),
+                2,
+                "round {round}: 两个并发首成员都必须进同一个端口组"
+            );
+            release_group_test_clients(&registry, &[&a, &b]).await;
+        }
     }
 }
