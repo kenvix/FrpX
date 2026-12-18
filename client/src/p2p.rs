@@ -837,14 +837,19 @@ async fn private_visitor_stream(
     if resp.sid.is_empty() {
         bail!("服务端未下发 sid（可能未启用 P2P）");
     }
-    connect_as_visitor(
+    let result = connect_as_visitor(
         &route.server_udp,
         &resp.sid,
         secret_key,
         route.transport,
         route.predict_window,
     )
-    .await
+    .await;
+    // 私有 RTNL 的终态回报：服务端靠它递增 `p2p_success` / `p2p_failed`
+    // （`sid` 只在收到 `NatHoleResp` 之后才有；sid 之前的校验拒绝由服务端
+    // 直接记一次失败）。发送失败不致命，调用方照旧回退中继。
+    route.bus.report(&resp.sid, result.is_ok());
+    result
 }
 
 /// 官方 NatHole 路径：与 frps 的 `pkg/nathole` 互通。
@@ -1125,11 +1130,17 @@ async fn official_visitor_session(
         bail!("服务端拒绝 NatHole：{}", resp.error);
     }
     if resp.candidate_addrs.is_empty() {
+        route.bus.report(&resp.sid, false);
         bail!("NatHole 响应没有候选地址");
     }
     let key = secret_key.as_bytes();
-    let (sock, raddr) = official_make_hole(sock, &resp, key, &route.dns_server).await?;
-    route.bus.report(&resp.sid, true);
+    let (sock, raddr) = match official_make_hole(sock, &resp, key, &route.dns_server).await {
+        Ok(v) => v,
+        Err(e) => {
+            route.bus.report(&resp.sid, false);
+            return Err(e);
+        }
+    };
     info!(peer = %raddr, sid = %resp.sid, protocol = %resp.protocol, "官方 NatHole 打洞成功");
 
     if resp.protocol == "kcp" {
@@ -1145,17 +1156,28 @@ async fn official_visitor_session(
                 Box::pin(kcp_stream),
                 nfrp_common::frp::mux::MuxKeepalive::from_secs(10),
             );
+            route.bus.report(&resp.sid, true);
             return Ok(P2PSession::OfficialKcp { mux });
         }
         #[cfg(not(feature = "kcp"))]
-        bail!("本产物未编译 KCP 传输支持（kcp feature）");
+        {
+            route.bus.report(&resp.sid, false);
+            bail!("本产物未编译 KCP 传输支持（kcp feature）");
+        }
     }
 
-    let raw = sock.into_std().context("转换 NatHole UDP socket 失败")?;
-    let endpoint = Endpoint::new(EndpointConfig::default(), None, raw, Arc::new(TokioRuntime))
-        .context("创建 NatHole QUIC endpoint 失败")?;
-    let conn = quic_connect_any(&endpoint, &[raddr], &resp.sid).await?;
-    Ok(P2PSession::OfficialQuic { endpoint, conn })
+    // 只有 QUIC 连接真正建立（握手完成）后才回报成功；任何一步失败都回报
+    // 失败，让服务端把这次尝试记入 `p2p_failed`，而不是提前记成功。
+    let result: Result<P2PSession> = async {
+        let raw = sock.into_std().context("转换 NatHole UDP socket 失败")?;
+        let endpoint = Endpoint::new(EndpointConfig::default(), None, raw, Arc::new(TokioRuntime))
+            .context("创建 NatHole QUIC endpoint 失败")?;
+        let conn = quic_connect_any(&endpoint, &[raddr], &resp.sid).await?;
+        Ok(P2PSession::OfficialQuic { endpoint, conn })
+    }
+    .await;
+    route.bus.report(&resp.sid, result.is_ok());
+    result
 }
 
 /// 官方 NatHole visitor 的单流入口（旧 API / 测试用）：建会话后开一条流，
