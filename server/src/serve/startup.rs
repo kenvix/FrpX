@@ -305,14 +305,28 @@ impl MainPortMux {
     }
 }
 
-/// 分类主端口首部所需的最小字节数。
+/// 主端口分类的基线读取长度（默认 WebSocket 前缀长度 = 10）。
 ///
 /// 与官方 golib mux 的 `maxNeedBytesNum`（10，由 WebSocket 前缀决定）对齐：
 /// 3 字节 HTTP 方法前缀（含 h2c 的 `PRI`）和完整的 `GET /~!frp` 都在这 10
 /// 字节之内，凑够再判定就不会被 TCP 分段（`P` + `OST`、split h2c 等）骗过。
+///
+/// `[transport.websocket] path` 可自定义：实际要看多长由 [`mux_head_need`]
+/// 决定（自定义路径比默认更长时必须读满 `GET {path}` 才能排除 WebSocket，
+/// 否则它会被 `looks_like_http_request` 误送进 HTTP vhost）。
 const MUX_HEAD_NEED: usize = super::conn::WS_PREFIX.len();
 
-/// 从主端口读走最多 [`MUX_HEAD_NEED`] 字节的首部前缀。
+/// 给定 WebSocket 请求行前缀，主端口分类需要读多少字节。
+///
+/// 官方 golib mux 用 `maxNeedBytesNum`（所有 route 的 `needBytesNum` 最大值）
+/// 做 `io.ReadFull`；这里同理：基线是 10 字节（覆盖 3 字节 HTTP 方法前缀与
+/// 默认 `GET /~!frp`），若配置的 WebSocket 路径更长，则必须读满
+/// `GET {effective_path}`，否则自定义路径会被当成普通 HTTP 请求分流到 vhost。
+fn mux_head_need(ws_prefix: &[u8]) -> usize {
+    MUX_HEAD_NEED.max(ws_prefix.len())
+}
+
+/// 从主端口读走最多 `need` 字节（[`mux_head_need`]）的首部前缀。
 ///
 /// # 为什么是「读走 + 回放」而不是 `peek`
 ///
@@ -323,7 +337,7 @@ const MUX_HEAD_NEED: usize = super::conn::WS_PREFIX.len();
 /// `io.ReadFull` 一样**真正消费**这些字节：
 ///
 /// * `read` 只在 socket 就绪时被唤醒；对端不发数据时任务挂在 reactor 上，
-///   没有定时器、没有空转（[`read_main_head`] 的 poll 次数测试守着）；
+///   没有定时器、没有空转（`read_main_head` 的 poll 次数测试守着）；
 /// * 所有 `read` 共享同一个**总** deadline（`timeout_at(deadline, ..)`），
 ///   慢速滴流也不能把 10 秒拖成无限；
 /// * 读到 EOF 立刻返回已读到的残片（`read` 会消费完缓冲后再看到 FIN，
@@ -331,18 +345,27 @@ const MUX_HEAD_NEED: usize = super::conn::WS_PREFIX.len();
 /// * 返回的前缀交给调用方包进 [`PrefixedStream`]，按原顺序回放给
 ///   `handle_conn` / vhost，**一个字节都不会丢**。
 ///
-/// 返回长度不足 [`MUX_HEAD_NEED`] 只有两种原因：对端 EOF 或总超时。调用方
+/// `need` 默认取 [`MUX_HEAD_NEED`]；自定义 WebSocket path 更长时由
+/// [`mux_head_need`] 加长。不能读超出 `need`：多读的字节属于 HTTP 请求头 /
+/// WebSocket 握手，必须留给下游解析器，不能丢（读走的前缀由
+/// [`PrefixedStream`] 原样回放）。
+///
+/// 返回长度不足 `need` 只有两种原因：对端 EOF 或总超时。调用方
 /// 直接关连接（见 [`dispatch_main_conn`]）。
-async fn read_main_head<R>(stream: &mut R, timeout: Duration) -> std::io::Result<Vec<u8>>
+async fn read_main_head_need<R>(
+    stream: &mut R,
+    timeout: Duration,
+    need: usize,
+) -> std::io::Result<Vec<u8>>
 where
     R: tokio::io::AsyncRead + Unpin,
 {
     use tokio::io::AsyncReadExt;
 
-    let mut buf = [0u8; MUX_HEAD_NEED];
+    let mut buf = vec![0u8; need];
     let mut got = 0usize;
     let deadline = tokio::time::Instant::now() + timeout;
-    while got < MUX_HEAD_NEED {
+    while got < need {
         match tokio::time::timeout_at(deadline, stream.read(&mut buf[got..])).await {
             Ok(Ok(0)) => break,
             Ok(Ok(n)) => got += n,
@@ -352,6 +375,15 @@ where
         }
     }
     Ok(buf[..got].to_vec())
+}
+
+/// 默认配置（`need = MUX_HEAD_NEED`）的读头辅助（现有读头单测直接调用）。
+#[cfg(test)]
+async fn read_main_head<R>(stream: &mut R, timeout: Duration) -> std::io::Result<Vec<u8>>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    read_main_head_need(stream, timeout, MUX_HEAD_NEED).await
 }
 
 /// 首部是否像 HTTP/1.x 请求（或 h2c preface）。
@@ -370,15 +402,15 @@ fn looks_like_http_request(head: &[u8]) -> bool {
 /// 主端口按首字节分流（仅 HTTP/HTTPS mux 开启时走这里）。
 ///
 /// * `0x16`（TLS ClientHello）且 `httpsMuxOn` ⇒ HTTPS 虚拟主机；
-/// * 普通 HTTP 请求且 `httpMuxOn` ⇒ HTTP 虚拟主机（`GET /~!frp` 除外，那是
-///   frp 的 WebSocket 控制连接）；
+/// * 普通 HTTP 请求且 `httpMuxOn` ⇒ HTTP 虚拟主机（`GET {websocket.path}`
+///   除外，那是 frp 的 WebSocket 控制连接；默认路径 `/~!frp`）；
 /// * 其余（frp 明文 / 自定义 TLS 首字节 0x17 / WebSocket）⇒ 原 `handle_conn`。
 ///
-/// 首部不足 [`MUX_HEAD_NEED`] 字节（EOF / 超时）时直接关闭连接：官方 golib
+/// 首部不足 [`mux_head_need`] 字节（EOF / 超时）时直接关闭连接：官方 golib
 /// mux 的 `io.ReadFull` 失败路径也是 `conn.Close()`；不能把残片交给 frp 解析
 /// 器或 HTTP vhost（后者的读头超时是 60 秒）。
 ///
-/// 分类用的前缀已经被 [`read_main_head`] 从 socket 读走，因此交给 vhost /
+/// 分类用的前缀已经被 [`read_main_head_need`] 从 socket 读走，因此交给 vhost /
 /// `handle_conn` 的流都必须先在前面套一层 [`PrefixedStream`]，否则首部会丢。
 async fn dispatch_main_conn(
     stream: TcpStream,
@@ -400,10 +432,12 @@ async fn dispatch_main_conn_with_timeout(
     mux: MainPortMux,
     timeout: Duration,
 ) -> Result<()> {
-    let head = read_main_head(&mut stream, timeout)
+    let ws_prefix = cfg.websocket.request_prefix();
+    let need = mux_head_need(&ws_prefix);
+    let head = read_main_head_need(&mut stream, timeout, need)
         .await
         .context("读取主端口首部失败")?;
-    if head.len() < MUX_HEAD_NEED {
+    if head.len() < need {
         // EOF 或总超时：首部不足以分类。`read` 消费数据，所以 EOF 能立刻看到；
         // 对端保持打开时则由总 deadline 兜底。
         debug!(%peer, got = head.len(), "主端口首部不完整，关闭连接");
@@ -411,7 +445,7 @@ async fn dispatch_main_conn_with_timeout(
     }
     let muxed = if head[0] == 0x16 {
         mux.https.as_ref()
-    } else if !head.starts_with(super::conn::WS_PREFIX) && looks_like_http_request(&head) {
+    } else if !head.starts_with(&ws_prefix) && looks_like_http_request(&head) {
         mux.http.as_ref()
     } else {
         None
@@ -1816,6 +1850,106 @@ mod tests {
         }
         handle.abort();
         let _ = handle.await;
+    }
+
+    /// Round 21：主端口分类读取长度必须覆盖配置的 WebSocket 请求行
+    /// `GET {path}`；默认路径保持官方 10 字节基线，比默认更长的自定义 path
+    /// 必须多读，短 path 不能缩短基线（否则 3 字节 HTTP 方法分段会误判）。
+    #[test]
+    fn mux_head_need_accounts_for_configured_websocket_path() {
+        let default_prefix = ServerConfig::default().websocket.request_prefix();
+        assert_eq!(default_prefix, super::super::conn::WS_PREFIX);
+        assert_eq!(mux_head_need(&default_prefix), 10);
+
+        for path in ["/w", "/a", "/"] {
+            let prefix = nfrp_common::ws::WebSocketConfig {
+                path: path.into(),
+                ..Default::default()
+            }
+            .request_prefix();
+            assert_eq!(
+                mux_head_need(&prefix),
+                MUX_HEAD_NEED,
+                "短路径 {path:?} 不能把基线降到 10 以下"
+            );
+        }
+        for path in ["/custom", "/custom/ws/path", "/~!frp/custom"] {
+            let prefix = nfrp_common::ws::WebSocketConfig {
+                path: path.into(),
+                ..Default::default()
+            }
+            .request_prefix();
+            assert_eq!(
+                mux_head_need(&prefix),
+                "GET ".len() + path.len(),
+                "长路径 {path:?} 必须读满完整请求行前缀"
+            );
+        }
+    }
+
+    /// Round 21 e2e：主端口开着 HTTP vhost mux 时，WebSocket 升级请求不能被
+    /// 误分流到 HTTP vhost。默认路径（`/~!frp`）与自定义 path 都要能完成 101
+    /// 握手；自定义 path 必须按服务端配置识别，且普通 HTTP 请求仍回 vhost 404。
+    #[tokio::test]
+    async fn mux_dispatch_upgrades_default_and_custom_websocket_paths() {
+        for path in [None, Some("/w"), Some("/custom"), Some("/custom/ws/path")] {
+            let listener = Arc::new(TcpListener::bind("127.0.0.1:0").await.unwrap());
+            let port = listener.local_addr().unwrap().port();
+            let cfg = Arc::new(ServerConfig {
+                bind_addr: "127.0.0.1".into(),
+                bind_port: Some(port),
+                vhost_http_port: Some(port),
+                tcp_mux: false,
+                websocket: nfrp_common::ws::WebSocketConfig {
+                    path: path.unwrap_or_default().into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+            let listener2 = listener.clone();
+            let handle = tokio::spawn(serve_main_accept_loop_with(
+                move || {
+                    let listener = listener2.clone();
+                    async move { listener.accept().await }
+                },
+                cfg,
+                Arc::new(Registry::unlimited()),
+                http_mux_for(port),
+                std::future::pending::<()>(),
+            ));
+
+            let effective_path = path.unwrap_or(nfrp_common::ws::FRP_WS_PATH);
+            let tcp = TcpStream::connect(("127.0.0.1", port))
+                .await
+                .expect("连接共享主端口");
+            let ws = tokio::time::timeout(
+                Duration::from_secs(3),
+                nfrp_common::ws::connect(tcp, "127.0.0.1", effective_path, &[]),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("path={effective_path:?}: WebSocket 升级超时"))
+            .unwrap_or_else(|e| {
+                panic!(
+                    "path={effective_path:?}: 自定义 WebSocket 路径未命中嗅探，\
+                     握手失败（可能被分流到 HTTP vhost）：{e:#}"
+                )
+            });
+            drop(ws);
+
+            // 同一配置下普通 HTTP 请求必须仍然进入 HTTP vhost（空路由表 ⇒ 404）。
+            let resp = mux_probe(
+                port,
+                &[b"GET /get HTTP/1.1\r\nHost: get.test\r\nConnection: close\r\n\r\n"],
+            )
+            .await;
+            assert!(
+                resp.starts_with("HTTP/1.1 404"),
+                "path={effective_path:?}: 普通 HTTP 请求不应被 WS 嗅探误伤，实际：{resp:?}"
+            );
+
+            handle.abort();
+            let _ = handle.await;
+        }
     }
 
     async fn short_g_connection_closes(close_client_after_write: bool) {

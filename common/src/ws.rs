@@ -9,7 +9,7 @@
 //!
 //! # 与官方 frp 的兼容点
 //!
-//! frp 用的是 `golang.org/x/net/websocket`，路径固定为 [`FRP_WS_PATH`]，
+//! frp 用的是 `golang.org/x/net/websocket`，默认路径为 [`FRP_WS_PATH`]，
 //! 且**载荷是二进制帧**（`c.PayloadType = websocket.BinaryFrame`，
 //! 注释里写明"yamux 的载荷是裸字节流，不是 UTF-8 文本；发文本帧会被
 //! 中间的反代/网关做 UTF-8 校验并掐断连接"）。所以：
@@ -32,7 +32,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 /// frp 的 WebSocket 固定路径（官方 `pkg/util/net/websocket.go`）。
 pub const FRP_WS_PATH: &str = "/~!frp";
 
-/// 客户端侧的 WebSocket 传输配置（`[transport.websocket]`）。
+/// WebSocket 传输配置（`[transport.websocket]`，客户端与服务端共用）。
 ///
 /// 为什么需要它：某些企业防火墙**只放行 HTTP(S)**，裸 TCP 一律丢包。
 /// 把 frp 的字节流塞进 WebSocket 帧之后，中间设备看到的就只是一个
@@ -47,8 +47,9 @@ pub struct WebSocketConfig {
     pub host: String,
     /// 自定义路径。
     ///
-    /// **留空用官方默认值 `/~!frp`** —— 服务端只认这一个路径
-    /// （见 [`FRP_WS_PATH`]），改了必须两边一致，否则握手直接 404。
+    /// **留空用官方默认值 `/~!frp`**。服务端按 [`Self::effective_path`]
+    /// 派生升级请求的嗅探前缀，因此两边必须配置成同一个值；只改一边的
+    /// 话请求会落到普通 frp/TLS 解析器，表现为握手失败而不是 404。
     pub path: String,
 }
 
@@ -60,6 +61,24 @@ impl WebSocketConfig {
         } else {
             self.path.as_str()
         }
+    }
+
+    /// 服务端嗅探 WebSocket 升级请求所需的请求行前缀：`GET ` + [`Self::effective_path`]。
+    ///
+    /// 官方 frps 只用固定前缀 `GET /~!frp`（`server/service.go` 的
+    /// `websocketPrefix`）；NFRP 把 `[transport.websocket] path` 暴露成可配置项，
+    /// 所以主端口 mux 分类与首字节嗅探必须用同一份 [`Self::effective_path`]，
+    /// 而不是写死默认路径 —— 否则自定义路径永远到不了 [`accept`]。
+    ///
+    /// 返回原始字节（不解析 URL）：客户端 [`connect`] 写请求行时也是
+    /// `GET {path} HTTP/1.1`，两边逐字节一致才能命中。路径里若有非 ASCII
+    /// 字节也原样比较。
+    pub fn request_prefix(&self) -> Vec<u8> {
+        let path = self.effective_path();
+        let mut prefix = Vec::with_capacity(4 + path.len());
+        prefix.extend_from_slice(b"GET ");
+        prefix.extend_from_slice(path.as_bytes());
+        prefix
     }
 }
 
@@ -183,9 +202,30 @@ where
     Ok(WsStream::new(stream, false, leftover))
 }
 
+/// 官方 frpc 的默认 `Origin`：`"http://" + uri.Host`（`pkg/util/net/dial.go` 的
+/// `DialHookWebsocket`）。
+///
+/// 两点必须与官方一致：
+///
+/// * **wss 也用 `http://`**：官方只用 URI 的 Host 拼 origin，不换成 https；
+/// * 整串小写：官方 `golang.org/x/net/websocket` 写头前会
+///   `strings.ToLower(config.Origin.String())`。
+///
+/// 官方 frps v0.72.1 的 WebSocket 入口是 `x/net/websocket.Handler`，它内置的
+/// `checkOrigin` 要求 `Origin` 非空且能被 `url.ParseRequestURI` 解析，否则回
+/// 403；少了这个头，客户端到官方 frps 的每次升级都会失败。
+fn default_origin(host: &str) -> String {
+    format!("http://{}", host.trim().to_ascii_lowercase())
+}
+
 /// 客户端：向 `host` 发起到 `path` 的 WebSocket 升级请求。
 ///
-/// `extra` 里的头会一并发出（用于 `Authorization` 之类）。
+/// `extra` 里的头会一并发出（用于 `Authorization` 之类）。若 `extra` 已带
+/// `Origin`（头名大小写不敏感），优先使用调用方给的，不再补默认值。
+///
+/// `host` 同时是 `Host` 头的 authority 与默认 `Origin` 的来源：官方 frpc 在
+/// 未配自定义 host 时用 `serverAddr:serverPort`，所以默认 `Origin` 是
+/// `http://serverAddr:serverPort`（见 [`default_origin`]）。
 pub async fn connect<S>(
     stream: S,
     host: &str,
@@ -197,15 +237,21 @@ where
 {
     let mut stream = stream;
     let key = random_key();
+    let caller_origin = extra
+        .iter()
+        .any(|(k, _)| k.trim().eq_ignore_ascii_case("origin"));
 
     let mut req = format!(
         "GET {path} HTTP/1.1\r\n\
          Host: {host}\r\n\
          Upgrade: websocket\r\n\
          Connection: Upgrade\r\n\
-         Sec-WebSocket-Key: {key}\r\n\
-         Sec-WebSocket-Version: 13\r\n"
+         Sec-WebSocket-Key: {key}\r\n"
     );
+    if !caller_origin {
+        req.push_str(&format!("Origin: {}\r\n", default_origin(host)));
+    }
+    req.push_str("Sec-WebSocket-Version: 13\r\n");
     for (k, v) in extra {
         req.push_str(&format!("{k}: {v}\r\n"));
     }
@@ -822,6 +868,36 @@ mod tests {
         );
     }
 
+    /// 服务端嗅探前缀必须跟着 `transport.websocket.path` 走：默认是官方
+    /// `GET /~!frp`；自定义 path 时是 `GET {path}`，与 `connect` 拼出的请求行
+    /// 前缀逐字节一致（含比默认更长的路径和带 query 的路径）。
+    #[test]
+    fn request_prefix_tracks_effective_websocket_path() {
+        assert_eq!(WebSocketConfig::default().request_prefix(), b"GET /~!frp");
+        assert_eq!(
+            WebSocketConfig {
+                path: "   ".into(),
+                ..Default::default()
+            }
+            .request_prefix(),
+            b"GET /~!frp",
+            "空白 path 必须回落到官方默认路径"
+        );
+        for path in [
+            "/custom",
+            "/custom/long/path/for/mux",
+            "/~!frp/custom",
+            "/a/b?x=1&y=2",
+            "/",
+        ] {
+            let cfg = WebSocketConfig {
+                path: path.into(),
+                ..Default::default()
+            };
+            assert_eq!(cfg.request_prefix(), format!("GET {path}").into_bytes());
+        }
+    }
+
     #[tokio::test]
     async fn handshake_and_roundtrip() {
         let (a, b) = tokio::io::duplex(64 * 1024);
@@ -1171,6 +1247,140 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         });
         assert!(connect(a, "h", FRP_WS_PATH, &[]).await.is_err());
+    }
+
+    /// 读出客户端握手请求头，并用其中的 key 回一个正确的 101。
+    async fn read_handshake_and_accept<S>(stream: &mut S) -> String
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
+        use tokio::io::AsyncWriteExt;
+
+        let mut buf = Vec::new();
+        let head_end = loop {
+            if let Some(i) = find_head_end(&buf) {
+                break i + 4;
+            }
+            let mut chunk = [0u8; 1024];
+            let n = stream.read(&mut chunk).await.unwrap();
+            assert!(
+                n > 0,
+                "客户端在请求头发完前断开：{:?}",
+                String::from_utf8_lossy(&buf)
+            );
+            buf.extend_from_slice(&chunk[..n]);
+        };
+        let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+        let key = header_value(&head, "sec-websocket-key")
+            .expect("客户端必须发 Sec-WebSocket-Key")
+            .trim()
+            .to_string();
+        let resp = format!(
+            "HTTP/1.1 101 Switching Protocols\r\n\
+             Upgrade: websocket\r\n\
+             Connection: Upgrade\r\n\
+             Sec-WebSocket-Accept: {}\r\n\r\n",
+            accept_key(&key)
+        );
+        stream.write_all(resp.as_bytes()).await.unwrap();
+        stream.flush().await.unwrap();
+        head
+    }
+
+    /// 修复 Round 21：`ws::connect` 此前完全不发 `Origin`。官方 frps v0.72.1 的
+    /// WebSocket 入口是 `x/net/websocket.Handler`，内置 `checkOrigin` 会拒绝没有
+    /// Origin 的升级请求（403）；官方 frpc 发的是 `Origin: http://<uri.Host>`
+    /// （`pkg/util/net/dial.go` 的 `DialHookWebsocket`，wss 也用 http scheme）。
+    #[tokio::test]
+    async fn client_sends_official_style_origin() {
+        let (a, b) = tokio::io::duplex(8192);
+        let server = tokio::spawn(async move {
+            let mut s = b;
+            read_handshake_and_accept(&mut s).await
+        });
+        let _ws = connect(a, "frp.example.com:7000", FRP_WS_PATH, &[])
+            .await
+            .expect("带 Origin 的升级应当成功");
+        let head = server.await.unwrap();
+        assert_eq!(
+            header_value(&head, "origin").as_deref().map(str::trim),
+            Some("http://frp.example.com:7000"),
+            "Origin 必须与官方 frpc 一致（http:// + authority）：\n{head}"
+        );
+        assert_eq!(
+            header_value(&head, "host").as_deref().map(str::trim),
+            Some("frp.example.com:7000"),
+            "Host 不能被 Origin 改动：\n{head}"
+        );
+        assert!(header_contains(&head, "upgrade", "websocket"));
+        assert!(header_contains(&head, "connection", "upgrade"));
+        assert_eq!(
+            header_value(&head, "sec-websocket-version")
+                .as_deref()
+                .map(str::trim),
+            Some("13")
+        );
+        assert!(header_value(&head, "sec-websocket-key").is_some());
+        assert_eq!(
+            head.to_ascii_lowercase().matches("\r\norigin:").count(),
+            1,
+            "默认请求只应有一个 Origin：\n{head}"
+        );
+    }
+
+    /// 调用方通过 `extra` 显式给了 Origin 时必须原样保留（不能和默认值重复），
+    /// 其余自定义头也要照发。
+    #[tokio::test]
+    async fn client_preserves_explicit_origin_and_extra_headers() {
+        let (a, b) = tokio::io::duplex(8192);
+        let server = tokio::spawn(async move {
+            let mut s = b;
+            read_handshake_and_accept(&mut s).await
+        });
+        let _ws = connect(
+            a,
+            "ws.example.com",
+            FRP_WS_PATH,
+            &[
+                ("origin", "https://panel.example.com"),
+                ("Authorization", "Bearer test-token"),
+            ],
+        )
+        .await
+        .expect("调用方自带 Origin 的升级应当成功");
+        let head = server.await.unwrap();
+        assert_eq!(
+            header_value(&head, "origin").as_deref().map(str::trim),
+            Some("https://panel.example.com"),
+            "显式 Origin 必须原样发出：\n{head}"
+        );
+        assert_eq!(
+            header_value(&head, "authorization")
+                .as_deref()
+                .map(str::trim),
+            Some("Bearer test-token"),
+            "其他自定义头必须保留：\n{head}"
+        );
+        assert_eq!(
+            head.to_ascii_lowercase().matches("\r\norigin:").count(),
+            1,
+            "不得再补一个默认 Origin：\n{head}"
+        );
+    }
+
+    /// `Origin` 的 scheme 固定是 http（wss 也是），且整串小写 —— 与官方
+    /// `DialHookWebsocket` + `x/net/websocket` 的写出行为一致。
+    #[test]
+    fn default_origin_matches_official_client() {
+        assert_eq!(
+            default_origin("frp.example.com:7000"),
+            "http://frp.example.com:7000"
+        );
+        assert_eq!(
+            default_origin("FRP.Example.COM:443"),
+            "http://frp.example.com:443"
+        );
+        assert_eq!(default_origin("[::1]:7000"), "http://[::1]:7000");
     }
 
     /// 大负载（超过 16 位长度）也要能来回，这条覆盖 yamux 分片尺寸。

@@ -8,8 +8,9 @@
 //! 再取未认证握手名额；名额在握手结束立刻释放，之后才进入控制连接的
 //! registry → client state → pool 锁序。本模块不嵌套获取后两者。
 //!
-//! 不变量：`WS_PREFIX` / `YAMUX_VERSION_BYTE` / `PROBE_TIMEOUT` /
-//! `HANDSHAKE_TIMEOUT` 只读；[`SessionLoginGate`] 只在控制会话真正被
+//! 不变量：`YAMUX_VERSION_BYTE` / `PROBE_TIMEOUT` / `HANDSHAKE_TIMEOUT` 只读；
+//! WebSocket 嗅探前缀由配置只读派生（见 [`ws_request_prefix`]）；
+//! [`SessionLoginGate`] 只在控制会话真正被
 //! `Registry` 接纳（或工作连接握手成功）后置位；被 `max_clients` 拒绝的
 //! 会话保持登录前闸门约束（yamux / QUIC 共用同一状态机）。
 
@@ -150,7 +151,8 @@ impl SessionLoginGate {
     }
 }
 
-/// WebSocket 升级请求的前缀：`"GET " + FrpWebsocketPath`。///
+/// 默认 WebSocket 路径（`/~!frp`）下的升级请求前缀：`"GET " + FrpWebsocketPath`。
+///
 /// **与官方 frps 的判定完全一致**（`server/service.go`）：
 ///
 /// ```ignore
@@ -160,15 +162,28 @@ impl SessionLoginGate {
 /// })
 /// ```
 ///
-/// 三点要注意，都是照抄官方行为而不是自己发挥：
+/// 官方只认固定路径 `/~!frp`；NFRP 额外提供了 `[transport.websocket] path`
+/// 配置，服务端实际嗅探的前缀由 [`ws_request_prefix`] 按
+/// `cfg.websocket.effective_path()` 动态计算（默认值就是这里的 10 字节）。
 ///
-/// 1. **服务端不需要任何配置**：官方是在 TCP 层用 mux 做前缀匹配，
-///    所以 frpc 打开 `protocol = "websocket"` 就能连上，frps 侧一行配置都不用改。
-/// 2. **判据是"精确等于这 10 个字节"**，不是解析 HTTP —— 少一个字节都不算。
+/// 还要注意：
+///
+/// 1. **默认路径不需要服务端配置**：frpc 用默认 `/~!frp` 时，frps 侧一行
+///    配置都不用改；自定义 `path` 则必须两边一致。
+/// 2. **判据是"精确等于 `GET {effective_path}`"**，不是解析 HTTP —— 少一个
+///    字节都不算（与官方 `bytes.Equal` 的 mux 前缀匹配同口径）。
 /// 3. **必须在 TLS 之前**：这个前缀是明文发在 TCP 端口上的。反过来说，
 ///    `tls + websocket` 在官方 frps 上也是连不上的（首字节是 0x16 不是 `G`），
 ///    `wss` 要靠前置的 nginx 之类终结 TLS —— 这不是我们偷懒，是官方就这样。
 pub(super) const WS_PREFIX: &[u8] = b"GET /~!frp";
+
+/// 当前配置下服务端应嗅探的 WebSocket 请求行前缀（`GET {effective_path}`）。
+///
+/// 默认 `path` 为空 ⇒ [`WS_PREFIX`]；自定义 `path` 时跟着配置走。主端口 mux
+/// 分类（`serve/startup.rs`）与这里共用同一份派生逻辑，避免只改了一处。
+pub(super) fn ws_request_prefix(cfg: &ServerConfig) -> Vec<u8> {
+    cfg.websocket.request_prefix()
+}
 
 // ---------------------------------------------------------------------------
 // 连接分发
@@ -204,24 +219,27 @@ where
         }
     }
 
-    if first[0] == WS_PREFIX[0] {
-        // 可能是 `GET /~!frp`。继续读满前缀长度做逐字节比对，
-        // 对不上一字节不丢 —— 全部塞回去按普通连接处理。
-        let mut head = vec![first[0]];
-        while head.len() < WS_PREFIX.len() {
-            let mut b = [0u8; 1];
+    if first[0] == b'G' {
+        // 可能是 `GET {effective_path}`。按配置派生前缀，继续读满前缀长度做
+        // 逐字节比对（自定义 path 可能比默认的 10 字节更长）；对不上的字节
+        // 一个不丢 —— 全部塞回去按普通连接处理。
+        let ws_prefix = ws_request_prefix(&cfg);
+        let mut head = vec![0u8; ws_prefix.len()];
+        head[0] = first[0];
+        let mut got = 1usize;
+        while got < ws_prefix.len() {
             match tokio::time::timeout(
                 PROBE_TIMEOUT,
-                tokio::io::AsyncReadExt::read(&mut stream, &mut b),
+                tokio::io::AsyncReadExt::read(&mut stream, &mut head[got..]),
             )
             .await
             {
                 Ok(Ok(0)) | Err(_) => break,
-                Ok(Ok(_)) => head.push(b[0]),
+                Ok(Ok(n)) => got += n,
                 Ok(Err(e)) => return Err(e).context("读取 WebSocket 请求行失败"),
             }
         }
-        if head == WS_PREFIX {
+        if got == ws_prefix.len() && head == ws_prefix {
             let raw: BoxStream = Box::pin(PrefixedStream::new(head, stream));
             let ws = ws::accept(raw)
                 .await
@@ -230,6 +248,7 @@ where
             // 升级之后就是一条普通流：yamux（若开启）与 frp 握手照旧。
             return handle_stream(Box::pin(ws), peer, cfg, registry).await;
         }
+        head.truncate(got);
         let stream: BoxStream = Box::pin(PrefixedStream::new(head, stream));
         let stream = frp::tls::accept_server(stream, true, cfg.effective_tls_force())
             .await

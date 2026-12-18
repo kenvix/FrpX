@@ -581,6 +581,97 @@ async fn wrong_token_is_rejected_at_handshake() {
     assert!(r.is_err(), "token 不对时必须握手失败，否则等于没有鉴权");
 }
 
+/// 用 WebSocket 传输（`GET {path}` 升级后跑 frp v2 线协议）完成一次真实登录。
+async fn ws_login(port: u16, token: &str, path: &str) -> anyhow::Result<String> {
+    let stream = TcpStream::connect(("127.0.0.1", port)).await?;
+    let ws = nfrp_common::ws::connect(stream, "127.0.0.1", path, &[])
+        .await
+        .map_err(|e| anyhow::anyhow!("WebSocket 握手失败（{path}）：{e}"))?;
+    let (conn, run_id, _udp_binary, _caps) = conn::client_handshake(
+        Box::pin(ws),
+        WireVersion::V2,
+        &nfrp_common::security::Credential::Token(token.to_string()),
+        "e2e-ws-client",
+        "ws-user",
+        &empty_metas(),
+        0,
+        Default::default(),
+    )
+    .await?;
+    drop(conn);
+    Ok(run_id)
+}
+
+/// Round 21：`[transport.websocket] path` 在服务端必须生效 —— 默认 `/~!frp`
+/// 与自定义 path 都要能完成 WebSocket 升级并登录。开启主端口 HTTP vhost mux
+/// 时，自定义 path 的升级请求也不能被 `looks_like_http_request` 误分流到
+/// HTTP vhost（那条路只会回 404，永远到不了 `ws::accept`）。
+#[tokio::test]
+async fn websocket_control_login_supports_default_and_custom_paths() {
+    async fn start_ws_server(configured_path: &str, http_mux_on_main_port: bool) -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        let cfg = ServerConfig {
+            bind_addr: "127.0.0.1".into(),
+            bind_port: Some(port),
+            vhost_http_port: http_mux_on_main_port.then_some(port),
+            // 走 WebSocket 控制连接时不叠加 yamux，直接验 frp 握手。
+            tcp_mux: false,
+            websocket: nfrp_common::ws::WebSocketConfig {
+                path: configured_path.into(),
+                ..Default::default()
+            },
+            token: TOKEN.into(),
+            ..Default::default()
+        };
+        tokio::spawn(async move {
+            if let Err(e) = serve_on(listener, Arc::new(cfg), Arc::new(Registry::unlimited())).await
+            {
+                eprintln!("WS 测试服务端退出：{e:#}");
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        port
+    }
+
+    let cases: [(&str, &str, &str, bool); 5] = [
+        (
+            "默认路径（服务端 websocket.path 留空）",
+            "",
+            nfrp_common::ws::FRP_WS_PATH,
+            false,
+        ),
+        ("自定义路径 /custom", "/custom", "/custom", false),
+        (
+            "比默认前缀更长的自定义路径 /custom/ws/path",
+            "/custom/ws/path",
+            "/custom/ws/path",
+            false,
+        ),
+        (
+            "自定义路径 + 主端口 HTTP vhost mux",
+            "/custom/ws/path",
+            "/custom/ws/path",
+            true,
+        ),
+        (
+            "默认路径 + 主端口 HTTP vhost mux",
+            "",
+            nfrp_common::ws::FRP_WS_PATH,
+            true,
+        ),
+    ];
+    for (name, configured_path, client_path, http_mux_on_main_port) in cases {
+        let port = start_ws_server(configured_path, http_mux_on_main_port).await;
+        let run_id =
+            tokio::time::timeout(Duration::from_secs(5), ws_login(port, TOKEN, client_path))
+                .await
+                .unwrap_or_else(|_| panic!("{name}: WebSocket 登录超时"))
+                .unwrap_or_else(|e| panic!("{name}: WebSocket 登录失败：{e:#}"));
+        assert!(!run_id.is_empty(), "{name}: 登录成功应返回非空 run_id");
+    }
+}
+
 /// Stage 4 降级（PSF 不可得）：把“工作连接/visitor 消息误发到控制连接”的
 /// 乱序状态喂给真实服务端，要求**不崩、不断线**，且后续合法注册仍能成功。
 ///
