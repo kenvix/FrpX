@@ -415,8 +415,9 @@ where
                             }
                             // 带宽已在工作连接流上按整帧字节计费（ThrottledStream），
                             // 这里不能再按 payload 重复扣令牌。
-                            if let Err(e) = udp.send_to(pkt.payload(), dst).await {
-                                debug!(%dst, "UDP 回写访客失败：{e}");
+                            let send_dst = send_target_for(udp, dst);
+                            if let Err(e) = udp.send_to(pkt.payload(), send_dst).await {
+                                debug!(%dst, %send_dst, "UDP 回写访客失败：{e}");
                             }
                         } else {
                             debug!("UDP 报文缺少访客地址，丢弃");
@@ -447,11 +448,57 @@ where
 }
 
 /// 绑定 UDP 端口。
+///
+/// Round 21：Windows 的 AF_INET6 socket 默认 `IPV6_V6ONLY=1`（与 Linux /
+/// macOS 的默认 0 不同），而官方 Go frp 用 `net.ListenUDP("udp", "::")`
+/// 时会把 `IPV6_V6ONLY` 显式设成 0（双栈）。之前直接 `UdpSocket::bind`
+/// 会让 Windows 上的 `proxyBindAddr="::"` 只收 IPv6，IPv4 访客根本到不了
+/// `recv_from`，也就无法得到 mapped 地址归一。这里按官方口径显式打开双栈。
 pub async fn bind_udp(bind_addr: &str, port: u16) -> Result<UdpSocket> {
     let addr: SocketAddr = nfrp_common::util::resolve_addr(&format!("{bind_addr}:{port}")).await?;
-    UdpSocket::bind(addr)
-        .await
-        .with_context(|| format!("监听 UDP {addr} 失败"))
+    bind_udp_addr(addr).with_context(|| format!("监听 UDP {addr} 失败"))
+}
+
+fn bind_udp_addr(addr: SocketAddr) -> io::Result<UdpSocket> {
+    use socket2::{Domain, Protocol, Socket, Type};
+
+    let domain = if addr.is_ipv4() {
+        Domain::IPV4
+    } else {
+        Domain::IPV6
+    };
+    let socket = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
+    // Windows 默认 v6only=1：仅对通配 `[::]` 显式关掉（与官方 frp / Go 的
+    // `ListenUDP("udp", "::")` 一致）。其它平台默认已是双栈；BSD 族的默认
+    // v6only=1 仍保留，和 `server/src/main.rs` 的 bind 冲突预检口径一致。
+    #[cfg(windows)]
+    if let SocketAddr::V6(v6) = addr {
+        if v6.ip().is_unspecified() {
+            socket.set_only_v6(false)?;
+        }
+    }
+    socket.set_nonblocking(true)?;
+    socket.bind(&addr.into())?;
+    UdpSocket::from_std(socket.into())
+}
+
+/// 把回写目标调整成这个 socket 实际能发送的地址族。
+///
+/// Windows 上 `[::]` 双栈 socket 的 `send_to` 只接受 `sockaddr_in6`：目标写成
+/// 纯 V4 会 `WSAEFAULT (10014)`。官方 Go 的 `UDPConn.writeTo` 正是按
+/// `fd.family` 选家族，对 AF_INET6 socket 一律走 `ipToSockaddrInet6`
+/// （V4 自动变成 `::ffff:a.b.c.d`）。Linux 两种写法都接受，这里统一按 socket
+/// 家族转换，保证双栈回写跨平台一致；绑定在 V4 地址上的 socket 保持 V4 不变。
+fn send_target_for(udp: &UdpSocket, dst: SocketAddr) -> SocketAddr {
+    match (udp.local_addr(), dst) {
+        (Ok(SocketAddr::V6(_)), SocketAddr::V4(v4)) => SocketAddr::V6(std::net::SocketAddrV6::new(
+            v4.ip().to_ipv6_mapped(),
+            v4.port(),
+            0,
+            0,
+        )),
+        _ => dst,
+    }
 }
 
 #[cfg(test)]
@@ -667,7 +714,9 @@ mod tests {
     async fn 双栈_udp_监听上的_ipv4_访客被归一且可回写() {
         use nfrp_common::frp::msg::UdpAddr;
 
-        let Ok(udp) = UdpSocket::bind("[::]:0").await else {
+        // 走生产路径 `bind_udp`：Windows 上它会把 `::` 的 IPV6_V6ONLY 设为 0，
+        // 与官方 frp（Go ListenUDP "::"）一致；Linux/macOS 默认即双栈。
+        let Ok(udp) = bind_udp("::", 0).await else {
             // 无 IPv6 的裁剪环境：跳过（不是失败）。
             eprintln!("跳过：本机无法绑定 [::]:0");
             return;
@@ -713,8 +762,17 @@ mod tests {
         assert!(seen.allows(dst.ip()), "mapped 访客的回包必须被放行");
         assert_eq!(dst, visitor_addr, "to_socket 归一后应等于访客的 V4 地址");
 
-        // 双栈 socket 用 V4 目标 send_to 应能送到 IPv4 访客（与官方 Go 相同）。
-        udp.send_to(b"pong-v4", dst).await.expect("回写 IPv4 访客");
+        // 双栈 socket 在 Windows 上必须用 V6 mapped 目标发送（与官方 Go 的
+        // `UDPConn.writeTo` 按 socket 家族选 sockaddr 相同）；`send_target_for`
+        // 负责这一步，V4 socket 则保持 V4。
+        let send_dst = send_target_for(&udp, dst);
+        assert!(
+            send_dst.is_ipv6() && send_dst.ip().to_string() == "::ffff:127.0.0.1",
+            "双栈 socket 的 V4 目标应转成 mapped V6：{send_dst}"
+        );
+        udp.send_to(b"pong-v4", send_dst)
+            .await
+            .expect("回写 IPv4 访客");
         let mut rbuf = [0u8; 64];
         let (rn, from) = tokio::time::timeout(Duration::from_secs(3), visitor.recv_from(&mut rbuf))
             .await
@@ -722,6 +780,10 @@ mod tests {
             .expect("访客 recv_from 失败");
         assert_eq!(&rbuf[..rn], b"pong-v4");
         assert_eq!(from, server_addr, "回包应来自双栈监听端口");
+
+        // V4 socket 上的目标保持 V4（不引入 mapped 变化）。
+        let v4_sock = UdpSocket::bind("127.0.0.1:0").await.expect("bind v4");
+        assert_eq!(send_target_for(&v4_sock, dst), dst);
     }
 
     /// 回归：接收任务退出时必须唤醒主 select，否则主循环还挂在

@@ -46,6 +46,9 @@ futures = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 tokio-rustls = { workspace = true }
+# Round 21：Windows 上 `proxyBindAddr="::"` 的 UDP 监听要显式设
+# IPV6_V6ONLY=0（见 `udp_proxy::bind_udp`）；socket2 已在工作区依赖树里。
+socket2 = { workspace = true }
 tracing = { workspace = true }
 
 [lib]
