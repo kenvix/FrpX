@@ -592,10 +592,60 @@ fn constant_time_eq(a: &str, b: &str) -> bool {
 mod http_proxy {
     use super::*;
     use nfrp_common::http_relay::{
-        strip_hop_by_hop, transfer_encoding_is_unsupported, validate_request_framing,
+        body_length, has_no_body, is_chunked, relay_body, relay_request_body, strip_hop_by_hop,
+        transfer_encoding_is_unsupported, validate_request_framing, validate_response_framing,
         wants_keep_alive, HeadParts, HttpIo,
     };
 
+    /// 等上游侧的一个步骤完成，同时把访客侧预读的字节留在 `io` 的缓冲里。
+    ///
+    /// 与 `plugin_bridge::Bridge::wait_upstream` 同一条约束：`io.fill()` 把
+    /// 读到的字节留在 `io` 自己的缓冲里（取消安全），所以哪怕读到的是访客
+    /// 提前发来的下一条流水线请求也不会丢；两路都只会在真正没事可做时挂起。
+    ///
+    /// 访客发完请求后直接关写半部（`shutdown`）也很常见：它只是不再发请求，
+    /// 仍然在读响应。这里不能把写半部 EOF 当成“撤离”而丢掉当前响应；记下
+    /// EOF 后继续等上游，已读到缓冲里的流水线请求也照常处理。
+    async fn wait_upstream<T, S>(
+        io: &mut HttpIo<S>,
+        peer_eof: &mut bool,
+        fut: impl std::future::Future<Output = Result<T>>,
+    ) -> Result<T>
+    where
+        S: tokio::io::AsyncRead + Unpin,
+    {
+        let mut fut = std::pin::pin!(fut);
+        loop {
+            if *peer_eof {
+                return fut.await;
+            }
+            tokio::select! {
+                r = &mut fut => return r,
+                n = io.fill() => {
+                    if n? == 0 {
+                        *peer_eof = true;
+                        continue;
+                    }
+                    if io.available() > 32 * 1024 * 1024 {
+                        bail!("等待上游响应时客户端缓冲超过 32 MiB");
+                    }
+                }
+            }
+        }
+    }
+
+    /// 处理一条 HTTP 代理连接。
+    ///
+    /// 与官方 `http.Server` + `DefaultTransport.RoundTrip` 对齐：**同一条
+    /// 连接上的每个请求都要重新认证、解析、改写和路由**。只读一条头、然后
+    /// 把剩余字节裸转给第一个上游（Round 24 的行为）会让 keep-alive 的第二个
+    /// 请求带着绝对 URI / 原 Host / Proxy-Authorization 直接打到第一个源站，
+    /// 跨 authority 时根本走不到第二个源站。
+    ///
+    /// 每条非 CONNECT 请求各自拨一条上游连接、转发完请求体后读回完整响应
+    /// （含 1xx 中间响应与正确的 framing 判定），再按访客的 keep-alive 意图
+    /// 决定是否继续循环。上游那一跳的 `Connection: close` 只描述上游连接，
+    /// 不能原样回显给访客（否则一条 visitor 连接只能发一个请求）。
     pub async fn serve(
         stream: BoxStream,
         leftover: Vec<u8>,
@@ -604,92 +654,212 @@ mod http_proxy {
         dns_server: &str,
     ) -> Result<()> {
         let mut io = HttpIo::with_prefill(stream, leftover);
+        // 访客是否已经关闭写半部；关闭后不再有新的请求，但已收到的流水线
+        // 请求和当前请求的响应仍要处理完。
+        let mut peer_eof = false;
 
-        // 请求行 + 头部。官方 `http.Server` 设了 60s 的 `ReadHeaderTimeout`；
-        // 这里用同样的上限，半截请求头不会把任务永久占住。
-        let lines = tokio::time::timeout(std::time::Duration::from_secs(60), io.read_head())
-            .await
-            .context("等待 HTTP 代理请求头超时")??;
-        let Some(lines) = lines else {
-            // 对端连上就关（健康检查 / 空连接）：安静收尾，与官方 Handle 一致。
-            return Ok(());
-        };
+        loop {
+            // 请求行 + 头部。官方 `http.Server` 设了 60s 的 `ReadHeaderTimeout`；
+            // 这里用同样的上限，半截请求头不会把任务永久占住。
+            let lines = tokio::time::timeout(std::time::Duration::from_secs(60), io.read_head())
+                .await
+                .context("等待 HTTP 代理请求头超时")??;
+            let Some(lines) = lines else {
+                // 对端连上就关（健康检查 / 空连接），或 keep-alive 连接正常收尾。
+                return Ok(());
+            };
 
-        let mut proxy_auth: Option<String> = None;
-        for l in &lines {
-            if let Some(v) = proxy_auth_from_line(l) {
-                proxy_auth = Some(v);
+            // 每个请求都要认证：Go 的 ServeHTTP 每条请求都会调 Auth，凭据不能
+            // 在 keep-alive 连接上“一次认证、永久有效”。
+            let mut proxy_auth: Option<String> = None;
+            for l in &lines {
+                if let Some(v) = proxy_auth_from_line(l) {
+                    proxy_auth = Some(v);
+                }
+            }
+
+            if !basic_ok(proxy_auth.as_deref(), user, passwd) {
+                io.stream
+                    .write_all(
+                        b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await?;
+                bail!("HTTP 代理认证失败");
+            }
+
+            let mut req = HeadParts::parse(&lines)?;
+            let method = req.start_token(0).unwrap_or("").to_string();
+            let target = req.start_token(1).unwrap_or("").to_string();
+
+            if method.eq_ignore_ascii_case("CONNECT") {
+                // 隧道模式：连上就回 200，之后纯转发
+                let Some((host, port)) = parse_authority(&target, 443) else {
+                    bail!("CONNECT 目标格式不对：{target}");
+                };
+                let mut upstream = connect_upstream(&host, port, dns_server).await?;
+                io.stream
+                    .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                    .await?;
+                // `leftover` / 预读缓冲里可能已经带着隧道首包；直接 relay 会把
+                // 它们丢掉，必须先拼回客户端流的最前面。
+                let pending = io.take_buffered();
+                let mut client = with_leftover(io.stream, pending);
+                util::relay_between(&mut client, &mut upstream).await?;
+                return Ok(());
+            }
+
+            let client_keep = wants_keep_alive(&req);
+            let client_http_1_0 = req
+                .start_token(2)
+                .is_some_and(|v| v.eq_ignore_ascii_case("HTTP/1.0"));
+            let method_is_head = method.eq_ignore_ascii_case("HEAD");
+
+            // 绝对 URI 模式：GET http://host:port/path?query HTTP/1.1
+            let Some((authority, origin)) = split_absolute_http_target(&target) else {
+                bail!(
+                    "http_proxy 需要绝对 URI 或 CONNECT，收到：{}",
+                    req.start_line
+                );
+            };
+            let Some((host, port)) = parse_authority(&authority, 80) else {
+                bail!("http_proxy 目标主机格式不对：{target}");
+            };
+
+            // RFC 7230 §3.3.3 / 官方 Go net/http：请求同时带 `Transfer-Encoding`
+            // 与 `Content-Length` 时以 TE 为准（官方实测上游只收到
+            // `Transfer-Encoding: chunked`，CL 被忽略）。这里同样先删掉 CL 再
+            // 校验，否则会把官方能正常转发的 CL+TE 误判成 400。
+            if req.get("transfer-encoding").is_some()
+                && req.count("content-length") > 0
+                && !transfer_encoding_is_unsupported(&req)
+            {
+                req.remove("content-length");
+            }
+
+            // 其余冲突 framing（重复 CL、无法识别的 TE）在连接上游之前失败关闭，
+            // 避免双方对请求体边界理解不一致。
+            if let Err(why) = validate_request_framing(&req) {
+                write_plain_error(&mut io.stream, "400 Bad Request", &format!("{why}\n")).await?;
+                bail!("http_proxy 请求 framing 非法：{why}");
+            }
+
+            let head = forward_request_head(&mut req, &authority, &origin)?;
+            let mut up = HttpIo::new(connect_upstream(&host, port, dns_server).await?);
+            up.stream.write_all(&head).await?;
+            // 读头阶段预读进缓冲的正文（或 leftover 里的首包）必须排在后续字节
+            // 之前送给上游；`relay_request_body` 直接从 `io` 的缓冲里消费。
+            relay_request_body(&mut io, &mut up.stream, &req).await?;
+            up.stream.flush().await?;
+
+            let mut resp = loop {
+                let resp_head = wait_upstream(&mut io, &mut peer_eof, up.read_head()).await?;
+                let Some(resp_lines) = resp_head else {
+                    bail!("上游 {authority} 在返回任何响应之前就关闭了连接");
+                };
+                let mut r = HeadParts::parse(&resp_lines)?;
+
+                // 上游响应 framing 校验（重复 CL / CL+TE / 不支持的 TE）：
+                // 与 server vhost、plugin_bridge 同口径，失败关闭并回 502。
+                if let Err(why) = validate_response_framing(&r) {
+                    debug!("http_proxy: 上游响应 framing 非法，拒绝转发并回 502：{why}");
+                    let body = format!("上游返回的响应报头不合法（framing 走私风险）：{why}\n");
+                    write_plain_error(&mut io.stream, "502 Bad Gateway", &body).await?;
+                    return Ok(());
+                }
+
+                let code = r.start_token(1).unwrap_or("");
+                // 1xx 中间响应（101 除外）不是最终响应：剥掉逐跳头、删掉
+                // 不允许出现的 framing 头后先回给访客，再继续等同一上游。
+                if code.starts_with('1') && code != "101" {
+                    strip_hop_by_hop(&mut r);
+                    r.remove("content-length");
+                    r.remove("transfer-encoding");
+                    io.stream.write_all(&r.to_bytes()).await?;
+                    io.stream.flush().await?;
+                    continue;
+                }
+
+                break r;
+            };
+
+            let cl_values: Vec<String> = resp
+                .get_all("content-length")
+                .into_iter()
+                .map(str::to_string)
+                .collect();
+            let te_values: Vec<String> = resp
+                .get_all("transfer-encoding")
+                .into_iter()
+                .map(str::to_string)
+                .collect();
+
+            let switched = resp.start_token(1) == Some("101");
+            let upgrade_value = resp.get("upgrade").map(str::to_string);
+
+            // 访客侧的 keep-alive 只看访客自己的意愿和响应边界是否可界定；
+            // 上游那一跳的连接是每条请求新拨、用完即弃的，它的
+            // `Connection: close` 不代表访客也要关（Go `http.Server` 同理）。
+            let framed = has_no_body(&resp)
+                || is_chunked(&resp)
+                || body_length(&resp).is_some()
+                || switched
+                || method_is_head;
+            let keep = client_keep && framed;
+            let server_http_1_0 = resp
+                .start_token(0)
+                .is_some_and(|v| v.eq_ignore_ascii_case("HTTP/1.0"));
+
+            // 先剥逐跳头，再补回可能被 `Connection` 点名的 framing 头，最后
+            // 才写我们自己的 `Connection`（否则刚写的会被剥掉）。
+            strip_hop_by_hop(&mut resp);
+            if resp.count("content-length") == 0 {
+                for v in cl_values {
+                    resp.headers.push(("Content-Length".to_string(), v));
+                }
+            }
+            if resp.count("transfer-encoding") == 0 {
+                for v in te_values {
+                    resp.headers.push(("Transfer-Encoding".to_string(), v));
+                }
+            }
+            if switched {
+                resp.set("Connection", "Upgrade");
+                if let Some(v) = &upgrade_value {
+                    resp.set("Upgrade", v);
+                }
+            } else if !keep {
+                resp.set("Connection", "close");
+            } else if client_http_1_0 || server_http_1_0 {
+                resp.set("Connection", "keep-alive");
+            }
+
+            io.stream.write_all(&resp.to_bytes()).await?;
+            io.stream.flush().await?;
+
+            if switched {
+                debug!("http_proxy: 上游 101 协议升级，转入裸流对拷");
+                let early_client = io.take_buffered();
+                if !early_client.is_empty() {
+                    up.stream.write_all(&early_client).await?;
+                }
+                let early_upstream = up.take_buffered();
+                if !early_upstream.is_empty() {
+                    io.stream.write_all(&early_upstream).await?;
+                }
+                io.stream.flush().await?;
+                util::relay_between(&mut io.stream, &mut up.stream).await?;
+                return Ok(());
+            }
+
+            if !method_is_head {
+                relay_body(&mut up, &mut io.stream, &resp).await?;
+                io.stream.flush().await?;
+            }
+
+            if !keep {
+                return Ok(());
             }
         }
-
-        if !basic_ok(proxy_auth.as_deref(), user, passwd) {
-            io.stream
-                .write_all(
-                    b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                )
-                .await?;
-            bail!("HTTP 代理认证失败");
-        }
-
-        let mut req = HeadParts::parse(&lines)?;
-        let method = req.start_token(0).unwrap_or("").to_string();
-        let target = req.start_token(1).unwrap_or("").to_string();
-
-        if method.eq_ignore_ascii_case("CONNECT") {
-            // 隧道模式：连上就回 200，之后纯转发
-            let Some((host, port)) = parse_authority(&target, 443) else {
-                bail!("CONNECT 目标格式不对：{target}");
-            };
-            let mut upstream = connect_upstream(&host, port, dns_server).await?;
-            io.stream
-                .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
-                .await?;
-            // `leftover` / 预读缓冲里可能已经带着隧道首包；直接 relay 会把
-            // 它们丢掉，必须先拼回客户端流的最前面。
-            let pending = io.take_buffered();
-            let mut client = with_leftover(io.stream, pending);
-            util::relay_between(&mut client, &mut upstream).await?;
-            return Ok(());
-        }
-
-        // 绝对 URI 模式：GET http://host:port/path?query HTTP/1.1
-        let Some((authority, origin)) = split_absolute_http_target(&target) else {
-            bail!(
-                "http_proxy 需要绝对 URI 或 CONNECT，收到：{}",
-                req.start_line
-            );
-        };
-        let Some((host, port)) = parse_authority(&authority, 80) else {
-            bail!("http_proxy 目标主机格式不对：{target}");
-        };
-
-        // RFC 7230 §3.3.3 / 官方 Go net/http：请求同时带 `Transfer-Encoding`
-        // 与 `Content-Length` 时以 TE 为准（官方实测上游只收到
-        // `Transfer-Encoding: chunked`，CL 被忽略）。这里同样先删掉 CL 再
-        // 校验，否则会把官方能正常转发的 CL+TE 误判成 400。
-        if req.get("transfer-encoding").is_some()
-            && req.count("content-length") > 0
-            && !transfer_encoding_is_unsupported(&req)
-        {
-            req.remove("content-length");
-        }
-
-        // 其余冲突 framing（重复 CL、无法识别的 TE）在连接上游之前失败关闭，
-        // 避免双方对请求体边界理解不一致。
-        if let Err(why) = validate_request_framing(&req) {
-            write_plain_error(&mut io.stream, "400 Bad Request", &format!("{why}\n")).await?;
-            bail!("http_proxy 请求 framing 非法：{why}");
-        }
-
-        let head = forward_request_head(&mut req, &authority, &origin)?;
-        let mut upstream = connect_upstream(&host, port, dns_server).await?;
-        upstream.write_all(&head).await?;
-        // 读头阶段预读进缓冲的正文（或 leftover 里的首包）必须排在后续字节
-        // 之前送给上游；否则 CL/TE 保住了，正文却少了开头。
-        let pending = io.take_buffered();
-        let mut client = with_leftover(io.stream, pending);
-        util::relay_between(&mut client, &mut upstream).await?;
-        Ok(())
     }
 
     /// 把非 CONNECT 的代理请求改写成发给上游的报文。
@@ -1739,6 +1909,234 @@ mod tests {
             let _ = conn.shutdown().await;
         });
         (port, rx)
+    }
+
+    /// 从访客侧读取**恰好一条** HTTP 响应（头 + 定长正文），不把同一连接上
+    /// 后续响应的字节读走。
+    async fn read_one_http_response<S: tokio::io::AsyncRead + Unpin>(
+        s: &mut S,
+    ) -> (String, String) {
+        use tokio::io::AsyncReadExt;
+
+        let mut raw = Vec::new();
+        let mut buf = [0u8; 4096];
+        let head_end = loop {
+            let n = tokio::time::timeout(IO_GUARD, s.read(&mut buf))
+                .await
+                .expect("读响应头超时")
+                .unwrap();
+            assert!(
+                n > 0,
+                "响应头未完整就 EOF：{:?}",
+                String::from_utf8_lossy(&raw)
+            );
+            raw.extend_from_slice(&buf[..n]);
+            if let Some(i) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                break i + 4;
+            }
+        };
+        let head = String::from_utf8_lossy(&raw[..head_end]).to_string();
+        let lines: Vec<String> = head
+            .split("\r\n")
+            .filter(|l| !l.is_empty())
+            .map(str::to_string)
+            .collect();
+        let resp =
+            nfrp_common::http_relay::HeadParts::parse(&lines).expect("访客收到的响应头应合法");
+        let body_len = nfrp_common::http_relay::body_length(&resp).unwrap_or(0);
+        while raw.len() < head_end + body_len {
+            let n = tokio::time::timeout(IO_GUARD, s.read(&mut buf))
+                .await
+                .expect("读响应正文超时")
+                .unwrap();
+            assert!(
+                n > 0,
+                "响应正文未完整就 EOF：{:?}",
+                String::from_utf8_lossy(&raw)
+            );
+            raw.extend_from_slice(&buf[..n]);
+        }
+        let body = String::from_utf8_lossy(&raw[head_end..head_end + body_len]).to_string();
+        (head, body)
+    }
+
+    /// Round 25 agent-347 finding 1：keep-alive 连接上的第二个请求必须重新解析、
+    /// 按它自己的 authority 拨号并改写 `Host`，且同样摘掉 `Proxy-Authorization`。
+    ///
+    /// 两个上游都只接受一条连接、回 `Connection: close` 后关闭（上游那一跳的
+    /// close 只属于上游连接）；代理必须保留访客侧的同一条连接，让第二个请求
+    /// 能直达第二个 authority，而不是被裸转给第一个源站。
+    #[tokio::test]
+    async fn http_proxy_keepalive_第二个请求按自己的_authority_重新路由() {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        use tokio::io::AsyncWriteExt;
+
+        let response: &'static [u8] =
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK";
+        let (first_port, first_got) = spawn_recording_http_target(response).await;
+        let (second_port, second_got) = spawn_recording_http_target(response).await;
+        assert_ne!(first_port, second_port, "两个 authority 必须是不同端口");
+
+        let mut cfg = proxy("http_proxy");
+        cfg.plugin_passwd = "secret".into();
+        let auth = format!("Basic {}", STANDARD.encode(b":secret"));
+
+        let req1 = format!(
+            "GET http://127.0.0.1:{first_port}/one HTTP/1.1\r\n\
+             Host: wrong-first.invalid\r\n\
+             Proxy-Authorization: {auth}\r\n\
+             X-Probe: first\r\n\
+             \r\n"
+        );
+        let req2 = format!(
+            "GET http://127.0.0.1:{second_port}/two?x=2 HTTP/1.1\r\n\
+             Host: wrong-second.invalid\r\n\
+             Proxy-Authorization: {auth}\r\n\
+             X-Probe: second\r\n\
+             Connection: close\r\n\r\n"
+        );
+
+        let (mut peer, serve) = spawn_plugin(&cfg, Vec::new());
+        peer.write_all(req1.as_bytes()).await.unwrap();
+        let (resp_head1, resp_body1) = read_one_http_response(&mut peer).await;
+        assert!(
+            resp_head1.starts_with("HTTP/1.1 200 OK"),
+            "首个响应异常：{resp_head1:?}"
+        );
+        assert_eq!(resp_body1, "OK", "首个响应正文异常：{resp_head1:?}");
+        assert_ne!(
+            header_values(&resp_head1, "connection"),
+            vec!["close".to_string()],
+            "上游那一跳的 Connection: close 不应回显给可复用的访客连接：{resp_head1:?}"
+        );
+
+        peer.write_all(req2.as_bytes()).await.unwrap();
+        // 很多客户端发完最后一条请求后只关写半部仍在等响应；代理不能把
+        // 这个 EOF 当成“访客撤离”而让第二个响应丢掉。
+        peer.shutdown().await.unwrap();
+        let (resp_head2, resp_body2) = read_one_http_response(&mut peer).await;
+        assert!(
+            resp_head2.starts_with("HTTP/1.1 200 OK"),
+            "第二个响应异常：{resp_head2:?}"
+        );
+        assert_eq!(resp_body2, "OK", "第二个响应正文异常：{resp_head2:?}");
+
+        drop(peer);
+        wait_serve(serve)
+            .await
+            .expect("两个 keep-alive 请求后 serve 应正常收尾");
+
+        let raw1 = tokio::time::timeout(IO_GUARD, first_got)
+            .await
+            .expect("等待第一个上游记录超时")
+            .expect("第一个上游记录通道关闭");
+        let raw2 = tokio::time::timeout(IO_GUARD, second_got)
+            .await
+            .expect("第二个上游未收到连接：第二个请求可能仍被送到第一个 authority")
+            .expect("第二个上游记录通道关闭");
+
+        let (head1, body1) = split_http_message(&raw1);
+        assert_eq!(head1.lines().next(), Some("GET /one HTTP/1.1"));
+        assert_eq!(
+            header_values(&head1, "host"),
+            vec![format!("127.0.0.1:{first_port}")],
+            "第一个请求的 Host 应取自己的 authority：{head1:?}"
+        );
+        assert_eq!(header_values(&head1, "x-probe"), vec!["first"]);
+        assert!(
+            header_values(&head1, "proxy-authorization").is_empty(),
+            "第一个上游不应看到代理凭据：{head1:?}"
+        );
+        assert!(
+            !head1.to_ascii_lowercase().contains("wrong-first.invalid"),
+            "第一个请求的伪造 Host 不应残留：{head1:?}"
+        );
+        assert_eq!(body1, "", "GET 不应凭空产生正文");
+
+        let (head2, body2) = split_http_message(&raw2);
+        assert_eq!(
+            head2.lines().next(),
+            Some("GET /two?x=2 HTTP/1.1"),
+            "keep-alive 第二个请求必须重新改写请求行，而不是把绝对 URI 原样灌给上游：{head2:?}"
+        );
+        assert_eq!(
+            header_values(&head2, "host"),
+            vec![format!("127.0.0.1:{second_port}")],
+            "第二个请求的 Host 应取第二个 authority：{head2:?}"
+        );
+        assert_eq!(header_values(&head2, "x-probe"), vec!["second"]);
+        assert!(
+            header_values(&head2, "proxy-authorization").is_empty(),
+            "第二个请求不能把 Proxy-Authorization 泄露给上游：{head2:?}"
+        );
+        assert!(
+            !head2.to_ascii_lowercase().contains("wrong-second.invalid"),
+            "第二个请求的伪造 Host 不应残留：{head2:?}"
+        );
+        assert_eq!(
+            header_values(&head2, "connection"),
+            vec!["close"],
+            "第二个请求要求 close 时应继续原样表达：{head2:?}"
+        );
+        assert_eq!(body2, "", "GET 不应凭空产生正文");
+    }
+
+    /// 同一 keep-alive 连接上的后续请求不能沿用第一条请求的认证结果：
+    /// 第二个请求没带 `Proxy-Authorization` 时必须重新回 407，而不是直接
+    /// 放行（官方 `ServeHTTP` 每条请求都会调 `Auth`）。
+    #[tokio::test]
+    async fn http_proxy_keepalive_第二个请求缺少凭据时仍回_407() {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        use tokio::io::AsyncWriteExt;
+
+        let response: &'static [u8] =
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK";
+        let (port, got) = spawn_recording_http_target(response).await;
+        let mut cfg = proxy("http_proxy");
+        cfg.plugin_passwd = "secret".into();
+        let auth = format!("Basic {}", STANDARD.encode(b":secret"));
+
+        let req1 = format!(
+            "GET http://127.0.0.1:{port}/one HTTP/1.1\r\n\
+             Proxy-Authorization: {auth}\r\n\r\n"
+        );
+        let req2 = format!(
+            "GET http://127.0.0.1:{port}/two HTTP/1.1\r\n\
+             Host: 127.0.0.1:{port}\r\n\r\n"
+        );
+
+        let (mut peer, serve) = spawn_plugin(&cfg, Vec::new());
+        peer.write_all(req1.as_bytes()).await.unwrap();
+        let (resp_head, resp_body) = read_one_http_response(&mut peer).await;
+        assert!(
+            resp_head.starts_with("HTTP/1.1 200 OK"),
+            "首个响应异常：{resp_head:?}"
+        );
+        assert_eq!(resp_body, "OK");
+
+        peer.write_all(req2.as_bytes()).await.unwrap();
+        let rest = read_to_end_guarded(&mut peer).await;
+        let rest = String::from_utf8_lossy(&rest);
+        assert!(
+            rest.starts_with("HTTP/1.1 407"),
+            "keep-alive 第二个请求没有重新认证：{rest:?}"
+        );
+        assert!(
+            rest.to_ascii_lowercase().contains("proxy-authenticate:"),
+            "407 必须带 Proxy-Authenticate：{rest:?}"
+        );
+
+        drop(peer);
+        assert!(
+            wait_serve(serve).await.is_err(),
+            "第二个请求认证失败应结束 serve"
+        );
+        let raw = tokio::time::timeout(IO_GUARD, got)
+            .await
+            .expect("等待上游记录超时")
+            .expect("上游记录通道关闭");
+        let (head, _) = split_http_message(&raw);
+        assert_eq!(head.lines().next(), Some("GET /one HTTP/1.1"));
     }
 
     /// `http_proxy` 的 CONNECT 目标主机名必须经 `dnsServer` 解析；mock DNS 把
