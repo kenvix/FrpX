@@ -84,6 +84,37 @@ mod has_no_auth_tests {
             "顶层 token 为空但 [auth] token 有值 ⇒ 有认证（合并语义）"
         );
     }
+
+    /// Round 23：`auth.tokenSource` 也是认证配置。
+    ///
+    /// `nfrp-server --check` 与官方 `frps verify` 一样只校验 tokenSource 的
+    /// 形状、不读取文件；此时 `token` 仍是空串，不能因此把配置误判成"无认证"
+    /// 而在显式对外监听时拒绝 `--check`。
+    #[test]
+    fn tokensource_也算配置了认证() {
+        use crate::security::{AuthMethod, FileSource, ValueSource};
+
+        let c = ServerConfig {
+            auth: ServerAuthConfig {
+                method: AuthMethod::Token,
+                token_source: Some(ValueSource {
+                    kind: "file".into(),
+                    file: Some(FileSource {
+                        path: "/etc/nfrp/token".into(),
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            bind_addr: "0.0.0.0".into(),
+            bind_addr_explicitly_set: true,
+            ..Default::default()
+        };
+        assert!(
+            !c.has_no_auth(),
+            "配了 auth.tokenSource 就不该被判为无认证（--check 不 resolve）"
+        );
+    }
 }
 
 // -----------------------------------------------------------------------
@@ -648,6 +679,86 @@ localPort = 10701
         "multiplexer = \"httpconnect\"\ncustomDomains = [\"a.b\"]"
     ))
     .is_ok());
+}
+
+/// Round 23：官方按代理类型分结构 unmarshal，strict 模式会对"不属于该类型"
+/// 的字段报 unknown field。NFRp 的扁平 `ProxyConfig` 原先会静默接受（值被
+/// 忽略）并回 verify 绿灯。这里锁定按类型归属校验。
+#[test]
+fn 代理类型用错字段按官方报_unknown_field() {
+    let base = |ty: &str, extra: &str| {
+        format!(
+            "serverAddr = \"127.0.0.1\"\n[[proxies]]\nname = \"p\"\ntype = \"{ty}\"\nlocalPort = 22\n{extra}"
+        )
+    };
+
+    // http 不接受 remotePort（官方 HTTPProxyConfig 没有该字段）。
+    for (ty, extra, official) in [
+        (
+            "http",
+            "remotePort = 0\ncustomDomains = [\"a.example.com\"]\n",
+            "remotePort",
+        ),
+        (
+            "https",
+            "remotePort = 0\ncustomDomains = [\"a.example.com\"]\n",
+            "remotePort",
+        ),
+        (
+            "tcpmux",
+            "remotePort = 0\nmultiplexer = \"httpconnect\"\ncustomDomains = [\"tunnel1\"]\n",
+            "remotePort",
+        ),
+        ("stcp", "remotePort = 0\nsecretKey = \"sk\"\n", "remotePort"),
+        ("xtcp", "remotePort = 0\nsecretKey = \"sk\"\n", "remotePort"),
+        ("sudp", "remotePort = 0\nsecretKey = \"sk\"\n", "remotePort"),
+        (
+            "tcp",
+            "remotePort = 0\ncustomDomains = [\"a.example.com\"]\n",
+            "customDomains",
+        ),
+        ("udp", "remotePort = 0\nsecretKey = \"sk\"\n", "secretKey"),
+        (
+            "https",
+            "customDomains = [\"a.example.com\"]\nlocations = [\"/\"]\n",
+            "locations",
+        ),
+        (
+            "tcpmux",
+            "multiplexer = \"httpconnect\"\ncustomDomains = [\"t\"]\nsecretKey = \"sk\"\n",
+            "secretKey",
+        ),
+    ] {
+        let err = parse_client_toml(&base(ty, extra))
+            .expect_err(&format!("{ty} + {official} 应按官方报 unknown field"));
+        let msg = format!("{err:#}");
+        assert!(msg.contains("unknown field"), "{ty}: {msg}");
+        assert!(
+            msg.contains(official),
+            "{ty}: 报错要回显官方字段名 {official}: {msg}"
+        );
+    }
+
+    // 合法组合不能被误伤：http 的域名/路径/认证、https 的域名、stcp 的密钥。
+    for (ty, extra) in [
+        (
+            "http",
+            "customDomains = [\"a.example.com\"]\nlocations = [\"/\"]\nhttpUser = \"u\"\nhttpPassword = \"p\"\nhostHeaderRewrite = \"h\"\nrouteByHTTPUser = \"u\"\n",
+        ),
+        ("https", "customDomains = [\"a.example.com\"]\nsubdomain = \"s\"\n"),
+        ("stcp", "secretKey = \"sk\"\nallowUsers = [\"*\"]\n"),
+        ("xtcp", "secretKey = \"sk\"\nallowUsers = [\"*\"]\n"),
+        ("sudp", "secretKey = \"sk\"\nallowUsers = [\"*\"]\n"),
+        (
+            "tcpmux",
+            "multiplexer = \"httpconnect\"\ncustomDomains = [\"t\"]\nhttpUser = \"u\"\nhttpPassword = \"p\"\nrouteByHTTPUser = \"u\"\n",
+        ),
+        ("tcp", "remotePort = 6000\n"),
+        ("udp", "remotePort = 6000\n"),
+    ] {
+        parse_client_toml(&base(ty, extra))
+            .unwrap_or_else(|e| panic!("合法的 {ty} 字段组合被误伤：{e:#}"));
+    }
 }
 
 /// 服务端两个新字段：`tcpmuxHTTPConnectPort` / `tcpmuxPassthrough`。

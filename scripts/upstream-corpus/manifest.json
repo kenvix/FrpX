@@ -1,6 +1,6 @@
 {
   "official_version": "0.72.1",
-  "comment": "上游差分语料库。expect 是本项目记录的期望（与官方 frp 0.71.0 实测一致）；差分台把官方当 oracle，一旦 oracle 与本表不一致就说明语料或官方行为漂移了。",
+  "comment": "上游差分语料库。expect 是官方 frp v0.72.1 的实测期望（作为 oracle 复核）；与 NFRp 主动不同的已登记差异写在 scripts/upstream-diff-whitelist.json。probe/ 下的 81 条来自 Round 22 审计的扩展探针（原只存在于 tmp/scratch，Round 23 固化）。",
   "cases": [
     {
       "id": "server-minimal",
@@ -135,6 +135,537 @@
       "side": "client",
       "file": "client/illegal/syntax-error.toml",
       "expect": "reject"
+    },
+    {
+      "id": "zero-tcp",
+      "side": "client",
+      "file": "probe/zero-tcp.toml",
+      "expect": "accept"
+    },
+    {
+      "id": "zero-udp",
+      "side": "client",
+      "file": "probe/zero-udp.toml",
+      "expect": "accept"
+    },
+    {
+      "id": "zero-http",
+      "side": "client",
+      "file": "probe/zero-http.toml",
+      "expect": "reject"
+    },
+    {
+      "id": "zero-https",
+      "side": "client",
+      "file": "probe/zero-https.toml",
+      "expect": "reject"
+    },
+    {
+      "id": "zero-tcpmux",
+      "side": "client",
+      "file": "probe/zero-tcpmux.toml",
+      "expect": "reject"
+    },
+    {
+      "id": "zero-stcp",
+      "side": "client",
+      "file": "probe/zero-stcp.toml",
+      "expect": "reject"
+    },
+    {
+      "id": "zero-xtcp",
+      "side": "client",
+      "file": "probe/zero-xtcp.toml",
+      "expect": "reject"
+    },
+    {
+      "id": "zero-sudp",
+      "side": "client",
+      "file": "probe/zero-sudp.toml",
+      "expect": "reject"
+    },
+    {
+      "id": "zero-tcp-plugin",
+      "side": "client",
+      "file": "probe/zero-tcp-plugin.toml",
+      "expect": "accept"
+    },
+    {
+      "id": "zero-tcp-domain",
+      "side": "client",
+      "file": "probe/zero-tcp-domain.toml",
+      "expect": "reject"
+    },
+    {
+      "id": "neg-remote-tcp",
+      "side": "client",
+      "file": "probe/neg-remote-tcp.toml",
+      "expect": "accept"
+    },
+    {
+      "id": "over-remote-tcp",
+      "side": "client",
+      "file": "probe/over-remote-tcp.toml",
+      "expect": "accept"
+    },
+    {
+      "id": "zero-tcp-group",
+      "side": "client",
+      "file": "probe/zero-tcp-group.toml",
+      "expect": "accept"
+    },
+    {
+      "id": "zero-tcp-allowports",
+      "side": "server",
+      "file": "probe/zero-tcp-allowports.toml",
+      "expect": "accept"
+    },
+    {
+      "id": "server-zero-bindPort",
+      "side": "server",
+      "file": "probe/server-zero-bindPort.toml",
+      "expect": "accept"
+    },
+    {
+      "id": "server-zero-vhost-http",
+      "side": "server",
+      "file": "probe/server-zero-vhost-http.toml",
+      "expect": "accept"
+    },
+    {
+      "id": "server-neg-vhost-http",
+      "side": "server",
+      "file": "probe/server-neg-vhost-http.toml",
+      "expect": "reject"
+    },
+    {
+      "id": "gate-vnet-true-only",
+      "side": "client",
+      "file": "probe/gate-vnet-true-only.toml",
+      "expect": "accept"
+    },
+    {
+      "id": "gate-vnet-false-address",
+      "side": "client",
+      "file": "probe/gate-vnet-false-address.toml",
+      "expect": "reject"
+    },
+    {
+      "id": "gate-vnet-true-address",
+      "side": "client",
+      "file": "probe/gate-vnet-true-address.toml",
+      "expect": "accept"
+    },
+    {
+      "id": "gate-address-no-gate",
+      "side": "client",
+      "file": "probe/gate-address-no-gate.toml",
+      "expect": "reject"
+    },
+    {
+      "id": "gate-unknown",
+      "side": "client",
+      "file": "probe/gate-unknown.toml",
+      "expect": "reject"
+    },
+    {
+      "id": "gate-unknown-false",
+      "side": "client",
+      "file": "probe/gate-unknown-false.toml",
+      "expect": "reject"
+    },
+    {
+      "id": "gate-lowercase-vnet",
+      "side": "client",
+      "file": "probe/gate-lowercase-vnet.toml",
+      "expect": "reject"
+    },
+    {
+      "id": "gate-empty",
+      "side": "client",
+      "file": "probe/gate-empty.toml",
+      "expect": "accept"
+    },
+    {
+      "id": "gate-two-one-unknown",
+      "side": "client",
+      "file": "probe/gate-two-one-unknown.toml",
+      "expect": "reject"
+    },
+    {
+      "id": "gate-vnet-false-no-address",
+      "side": "client",
+      "file": "probe/gate-vnet-false-no-address.toml",
+      "expect": "accept"
+    },
+    {
+      "id": "gate-table-style",
+      "side": "client",
+      "file": "probe/gate-table-style.toml",
+      "expect": "accept"
+    },
+    {
+      "id": "gate-vnet-plugin-no-gate-no-address",
+      "side": "client",
+      "file": "probe/gate-vnet-plugin-no-gate-no-address.toml",
+      "expect": "accept"
+    },
+    {
+      "id": "gate-vnet-plugin-true-no-address",
+      "side": "client",
+      "file": "probe/gate-vnet-plugin-true-no-address.toml",
+      "expect": "accept"
+    },
+    {
+      "id": "gate-vnet-plugin-address-no-gate",
+      "side": "client",
+      "file": "probe/gate-vnet-plugin-address-no-gate.toml",
+      "expect": "reject"
+    },
+    {
+      "id": "gate-vnet-visitor-only-no-gate",
+      "side": "client",
+      "file": "probe/gate-vnet-visitor-only-no-gate.toml",
+      "expect": "accept"
+    },
+    {
+      "id": "gate-vnet-address-zero",
+      "side": "client",
+      "file": "probe/gate-vnet-address-zero.toml",
+      "expect": "reject"
+    },
+    {
+      "id": "gate-vnet-autoassign",
+      "side": "client",
+      "file": "probe/gate-vnet-autoassign.toml",
+      "expect": "reject"
+    },
+    {
+      "id": "gate-vnet-autoassign-no-gate",
+      "side": "client",
+      "file": "probe/gate-vnet-autoassign-no-gate.toml",
+      "expect": "reject"
+    },
+    {
+      "id": "gate-server",
+      "side": "server",
+      "file": "probe/gate-server.toml",
+      "expect": "reject"
+    },
+    {
+      "id": "srv-metrics-zero",
+      "side": "server",
+      "file": "probe/srv-metrics-zero.toml",
+      "expect": "accept"
+    },
+    {
+      "id": "srv-metrics-max",
+      "side": "server",
+      "file": "probe/srv-metrics-max.toml",
+      "expect": "accept"
+    },
+    {
+      "id": "srv-metrics-over",
+      "side": "server",
+      "file": "probe/srv-metrics-over.toml",
+      "expect": "reject"
+    },
+    {
+      "id": "srv-metrics-neg",
+      "side": "server",
+      "file": "probe/srv-metrics-neg.toml",
+      "expect": "reject"
+    },
+    {
+      "id": "srv-metrics-web-conflict-default",
+      "side": "server",
+      "file": "probe/srv-metrics-web-conflict-default.toml",
+      "expect": "reject"
+    },
+    {
+      "id": "srv-metrics-web-conflict-explicit",
+      "side": "server",
+      "file": "probe/srv-metrics-web-conflict-explicit.toml",
+      "expect": "reject"
+    },
+    {
+      "id": "srv-metrics-web-diff-addr",
+      "side": "server",
+      "file": "probe/srv-metrics-web-diff-addr.toml",
+      "expect": "accept"
+    },
+    {
+      "id": "srv-metrics-web-wildcard-loopback",
+      "side": "server",
+      "file": "probe/srv-metrics-web-wildcard-loopback.toml",
+      "expect": "accept"
+    },
+    {
+      "id": "srv-metrics-tls-empty",
+      "side": "server",
+      "file": "probe/srv-metrics-tls-empty.toml",
+      "expect": "reject"
+    },
+    {
+      "id": "srv-metrics-tls-cert-only",
+      "side": "server",
+      "file": "probe/srv-metrics-tls-cert-only.toml",
+      "expect": "reject"
+    },
+    {
+      "id": "srv-metrics-tls-key-only",
+      "side": "server",
+      "file": "probe/srv-metrics-tls-key-only.toml",
+      "expect": "reject"
+    },
+    {
+      "id": "srv-metrics-tls-pair",
+      "side": "server",
+      "file": "probe/srv-metrics-tls-pair.toml",
+      "expect": "accept"
+    },
+    {
+      "id": "srv-metrics-tls-sysca",
+      "side": "server",
+      "file": "probe/srv-metrics-tls-sysca.toml",
+      "expect": "reject"
+    },
+    {
+      "id": "srv-metrics-user-only",
+      "side": "server",
+      "file": "probe/srv-metrics-user-only.toml",
+      "expect": "accept"
+    },
+    {
+      "id": "srv-metrics-pass-only",
+      "side": "server",
+      "file": "probe/srv-metrics-pass-only.toml",
+      "expect": "accept"
+    },
+    {
+      "id": "srv-metrics-pprof-anon",
+      "side": "server",
+      "file": "probe/srv-metrics-pprof-anon.toml",
+      "expect": "accept"
+    },
+    {
+      "id": "srv-web-tls-sysca",
+      "side": "server",
+      "file": "probe/srv-web-tls-sysca.toml",
+      "expect": "reject"
+    },
+    {
+      "id": "srv-transport-tls-sysca",
+      "side": "server",
+      "file": "probe/srv-transport-tls-sysca.toml",
+      "expect": "reject"
+    },
+    {
+      "id": "srv-transport-tls-sysca-false",
+      "side": "server",
+      "file": "probe/srv-transport-tls-sysca-false.toml",
+      "expect": "accept"
+    },
+    {
+      "id": "cli-metrics-zero",
+      "side": "client",
+      "file": "probe/cli-metrics-zero.toml",
+      "expect": "accept"
+    },
+    {
+      "id": "cli-metrics-web-conflict",
+      "side": "client",
+      "file": "probe/cli-metrics-web-conflict.toml",
+      "expect": "reject"
+    },
+    {
+      "id": "cli-metrics-web-diff-port",
+      "side": "client",
+      "file": "probe/cli-metrics-web-diff-port.toml",
+      "expect": "accept"
+    },
+    {
+      "id": "cli-metrics-tls-pair",
+      "side": "client",
+      "file": "probe/cli-metrics-tls-pair.toml",
+      "expect": "accept"
+    },
+    {
+      "id": "cli-metrics-tls-sysca",
+      "side": "client",
+      "file": "probe/cli-metrics-tls-sysca.toml",
+      "expect": "reject"
+    },
+    {
+      "id": "cli-sysca-enable-false",
+      "side": "client",
+      "file": "probe/cli-sysca-enable-false.toml",
+      "expect": "reject"
+    },
+    {
+      "id": "cli-sysca-enable-true",
+      "side": "client",
+      "file": "probe/cli-sysca-enable-true.toml",
+      "expect": "accept"
+    },
+    {
+      "id": "cli-sysca-wss",
+      "side": "client",
+      "file": "probe/cli-sysca-wss.toml",
+      "expect": "accept"
+    },
+    {
+      "id": "cli-sysca-wss-enabled",
+      "side": "client",
+      "file": "probe/cli-sysca-wss-enabled.toml",
+      "expect": "accept"
+    },
+    {
+      "id": "cli-sysca-trustedca",
+      "side": "client",
+      "file": "probe/cli-sysca-trustedca.toml",
+      "expect": "accept"
+    },
+    {
+      "id": "cli-web-tls-sysca",
+      "side": "client",
+      "file": "probe/cli-web-tls-sysca.toml",
+      "expect": "reject"
+    },
+    {
+      "id": "tok-client-file-missing",
+      "side": "client",
+      "file": "probe/tok-client-file-missing.toml",
+      "expect": "accept"
+    },
+    {
+      "id": "tok-client-file-ok",
+      "side": "client",
+      "file": "probe/tok-client-file-ok.toml",
+      "expect": "accept"
+    },
+    {
+      "id": "tok-client-exec-default",
+      "side": "client",
+      "file": "probe/tok-client-exec-default.toml",
+      "expect": "reject"
+    },
+    {
+      "id": "tok-client-exec-allow",
+      "side": "client",
+      "file": "probe/tok-client-exec-allow.toml",
+      "expect": "accept",
+      "allow_unsafe": [
+        "TokenSourceExec"
+      ]
+    },
+    {
+      "id": "tok-client-unsupported-type",
+      "side": "client",
+      "file": "probe/tok-client-unsupported-type.toml",
+      "expect": "reject"
+    },
+    {
+      "id": "tok-client-empty-type",
+      "side": "client",
+      "file": "probe/tok-client-empty-type.toml",
+      "expect": "reject"
+    },
+    {
+      "id": "tok-client-file-empty-path",
+      "side": "client",
+      "file": "probe/tok-client-file-empty-path.toml",
+      "expect": "reject"
+    },
+    {
+      "id": "tok-client-exec-empty-cmd",
+      "side": "client",
+      "file": "probe/tok-client-exec-empty-cmd.toml",
+      "expect": "reject"
+    },
+    {
+      "id": "tok-server-file-missing",
+      "side": "server",
+      "file": "probe/tok-server-file-missing.toml",
+      "expect": "accept"
+    },
+    {
+      "id": "tok-server-file-ok",
+      "side": "server",
+      "file": "probe/tok-server-file-ok.toml",
+      "expect": "accept"
+    },
+    {
+      "id": "tok-server-exec-default",
+      "side": "server",
+      "file": "probe/tok-server-exec-default.toml",
+      "expect": "reject"
+    },
+    {
+      "id": "tok-server-exec-allow",
+      "side": "server",
+      "file": "probe/tok-server-exec-allow.toml",
+      "expect": "accept",
+      "allow_unsafe": [
+        "TokenSourceExec"
+      ]
+    },
+    {
+      "id": "tok-server-unsupported-type",
+      "side": "server",
+      "file": "probe/tok-server-unsupported-type.toml",
+      "expect": "reject"
+    },
+    {
+      "id": "tok-client-oidc-exec-default",
+      "side": "client",
+      "file": "probe/tok-client-oidc-exec-default.toml",
+      "expect": "reject"
+    },
+    {
+      "id": "tok-client-oidc-exec-allow",
+      "side": "client",
+      "file": "probe/tok-client-oidc-exec-allow.toml",
+      "expect": "accept",
+      "allow_unsafe": [
+        "TokenSourceExec"
+      ]
+    },
+    {
+      "id": "official-client-default",
+      "side": "client",
+      "file": "official/frpc.toml",
+      "expect": "accept"
+    },
+    {
+      "id": "official-server-default",
+      "side": "server",
+      "file": "official/frps.toml",
+      "expect": "accept"
+    },
+    {
+      "id": "official-client-full-example",
+      "side": "client",
+      "file": "official/frpc_full_example.toml",
+      "expect": "accept"
+    },
+    {
+      "id": "official-server-full-example",
+      "side": "server",
+      "file": "official/frps_full_example.toml",
+      "expect": "accept"
+    },
+    {
+      "id": "official-client-legacy-full-example",
+      "side": "client",
+      "file": "official/frpc_legacy_full.ini",
+      "expect": "accept"
+    },
+    {
+      "id": "official-server-legacy-full-example",
+      "side": "server",
+      "file": "official/frps_legacy_full.ini",
+      "expect": "accept"
     }
   ]
 }

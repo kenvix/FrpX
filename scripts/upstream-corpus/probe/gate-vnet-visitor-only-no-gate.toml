@@ -1,0 +1,11 @@
+serverAddr = "127.0.0.1"
+serverPort = 7000
+[[visitors]]
+name = "v"
+type = "stcp"
+serverName = "p"
+secretKey = "sk"
+bindPort = -1
+[visitors.plugin]
+type = "virtual_net"
+destinationIP = "100.86.0.1"

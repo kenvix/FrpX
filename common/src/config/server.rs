@@ -1130,7 +1130,12 @@ impl ServerConfig {
     /// 必须同时判 `method`：OIDC 模式下没有 token 是**正常**的。
     pub fn has_no_auth(&self) -> bool {
         let eff = self.effective_auth();
-        eff.method == crate::security::AuthMethod::Token && eff.token.is_empty()
+        // `auth.tokenSource` 配了值就等于声明了认证：值在启动时才解析
+        // （`--check` 与官方 `frps verify` 一样只看形状、不读文件），不能
+        // 因为此刻 `token` 还是空串就误判成"无认证"而拒绝 `--check`。
+        eff.method == crate::security::AuthMethod::Token
+            && eff.token.is_empty()
+            && eff.token_source.is_none()
     }
 }
 

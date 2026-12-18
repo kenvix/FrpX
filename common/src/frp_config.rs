@@ -1413,6 +1413,97 @@ pub fn normalize_server(root: &mut toml::Value) -> Result<()> {
     Ok(())
 }
 
+/// Round 23：按代理类型拒绝"不属于该类型"的字段。
+///
+/// 官方 Go 按代理类型分别 unmarshal，strict 模式会报
+/// `json: unknown field "..."`；NFRp 的 `ProxyConfig` 是扁平结构，serde 在
+/// 结构体层面认识所有字段 —— 于是 `http` 写 `remotePort`、`tcp` 写
+/// `customDomains` 这类"类型用错字段"的配置：官方 `frpc verify` 拒绝，NFRp
+/// 却回绿灯并把值静默忽略（Round 22 扩展探针 7 条失配）。
+///
+/// 这里在 normalize **之后**按规范化键名检查（normalize 已把 camelCase 搬成
+/// snake_case、把 `localIP/localPort` 合并成 `local_addr`）。只覆盖官方各类型
+/// 的私有字段；基础字段（name/type/enabled/annotations/metas/transport/
+/// loadBalancer/healthCheck/plugin/local*）所有类型共用，不受影响。
+///
+/// legacy INI 的 `ProxyConf` 本来就是 union 结构（官方也不按类型拒绝），
+/// 所以只在 TOML 解码路径调用，不改变 INI 行为。
+pub fn validate_proxy_fields_by_type(root: &toml::Value) -> Result<()> {
+    let Some(proxies) = root.get("proxies").and_then(toml::Value::as_array) else {
+        return Ok(());
+    };
+    for (index, proxy) in proxies.iter().enumerate() {
+        let Some(t) = proxy.as_table() else {
+            continue;
+        };
+        let ty = t
+            .get("type")
+            .and_then(toml::Value::as_str)
+            .unwrap_or("tcp")
+            .trim()
+            .to_ascii_lowercase();
+        // (normalize 后的键, 官方字段名 —— 报错用官方拼写，便于用户对照文档)
+        let forbidden: &[(&str, &str)] = match ty.as_str() {
+            "tcp" | "udp" => &[
+                ("custom_domains", "customDomains"),
+                ("subdomain", "subdomain"),
+                ("locations", "locations"),
+                ("http_user", "httpUser"),
+                ("http_pwd", "httpPassword"),
+                ("host_header_rewrite", "hostHeaderRewrite"),
+                ("route_by_http_user", "routeByHTTPUser"),
+                ("multiplexer", "multiplexer"),
+                ("secret_key", "secretKey"),
+                ("allow_users", "allowUsers"),
+            ],
+            "http" => &[
+                ("remote_port", "remotePort"),
+                ("multiplexer", "multiplexer"),
+                ("secret_key", "secretKey"),
+                ("allow_users", "allowUsers"),
+            ],
+            "https" => &[
+                ("remote_port", "remotePort"),
+                ("locations", "locations"),
+                ("http_user", "httpUser"),
+                ("http_pwd", "httpPassword"),
+                ("host_header_rewrite", "hostHeaderRewrite"),
+                ("route_by_http_user", "routeByHTTPUser"),
+                ("multiplexer", "multiplexer"),
+                ("secret_key", "secretKey"),
+                ("allow_users", "allowUsers"),
+            ],
+            "tcpmux" => &[
+                ("remote_port", "remotePort"),
+                ("locations", "locations"),
+                ("host_header_rewrite", "hostHeaderRewrite"),
+                ("secret_key", "secretKey"),
+                ("allow_users", "allowUsers"),
+            ],
+            "stcp" | "xtcp" | "sudp" => &[
+                ("remote_port", "remotePort"),
+                ("custom_domains", "customDomains"),
+                ("subdomain", "subdomain"),
+                ("locations", "locations"),
+                ("http_user", "httpUser"),
+                ("http_pwd", "httpPassword"),
+                ("host_header_rewrite", "hostHeaderRewrite"),
+                ("route_by_http_user", "routeByHTTPUser"),
+                ("multiplexer", "multiplexer"),
+            ],
+            _ => continue,
+        };
+        for (key, official) in forbidden {
+            if t.contains_key(*key) {
+                return Err(Error::Protocol(format!(
+                    "invalid client config: proxies[{index}] (type {ty}): unknown field `{official}`"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // 测试
 // ---------------------------------------------------------------------------
@@ -1506,6 +1597,12 @@ type = "tcp"
 localIP = "127.0.0.1"
 localPort = 22
 remotePort = 6000
+
+[[proxies]]
+name = "s"
+type = "stcp"
+localIP = "127.0.0.1"
+localPort = 22
 secretKey = "sk"
 "#;
         let cfg = parse_client_toml(raw).unwrap();

@@ -1,0 +1,9 @@
+serverAddr = "127.0.0.1"
+serverPort = 7000
+[[proxies]]
+name = "p"
+type = "stcp"
+localPort = 22
+secretKey = "sk"
+[proxies.plugin]
+type = "virtual_net"

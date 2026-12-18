@@ -146,7 +146,7 @@ def file_sha256(path: Path) -> str:
     return h.hexdigest()
 
 
-def run(cmd: list[str], timeout: float = 60.0) -> tuple[int, str]:
+def run(cmd: list[str], timeout: float = 60.0, cwd: Path | None = None) -> tuple[int, str]:
     """跑一条命令，返回 (退出码, 合并后的输出)。超时按失败处理。"""
     try:
         p = subprocess.run(
@@ -154,6 +154,7 @@ def run(cmd: list[str], timeout: float = 60.0) -> tuple[int, str]:
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             timeout=timeout,
+            cwd=str(cwd) if cwd is not None else None,
         )
     except subprocess.TimeoutExpired:
         return 124, "<timeout>"
@@ -324,6 +325,11 @@ def cli_diff(side: str, nfrp_bin: Path, official_bin: Path, extensions: set[str]
 ERROR_BUCKETS: list[tuple[str, re.Pattern[str]]] = [
     ("duplicate", re.compile(r"already defined|duplicated|duplicate key|重复|already exists", re.I)),
     ("unknown-field", re.compile(r"unknown field|unknown key|未知字段|未识别|unknown configuration", re.I)),
+    # 官方对 ValueSource（auth.tokenSource / auth.oidc.tokenSource）的形状错误是
+    # `invalid auth.tokenSource: ...` / `unsafe feature "TokenSourceExec" ...`；
+    # NFRp 的中文报错同样带 tokenSource。归成一桶后，两侧不会因为
+    # "is required / 不能为空 / 缺少" 这类措辞差异被判成 missing 与 other。
+    ("value-source", re.compile(r"tokensource|value source", re.I)),
     ("unsupported-proxy", re.compile(r"unknown proxy type|不受支持|unsupported proxy|invalid proxy", re.I)),
     # 端口越界在 TOML 里表现为 `invalid value: integer ... expected u16`；
     # 必须排在 type 之前，否则会被当成类型错误。
@@ -361,6 +367,15 @@ def error_text(text: str) -> str:
         if not line or "syntax is ok" in line or HEADER_LINE.match(line):
             continue
         parts.append(re.sub(r"^\d+:\s*", "", line))
+    if not parts:
+        # 有些 anyhow 错误没有 `Caused by:`（外层上下文就是全部原因），
+        # 例如服务端 `--check` 的 `Error: auth.tokenSource 使用 exec 需要...`。
+        # 上面会把 `Error:` 行当表头滤掉 → 正文变空，分类永远是 other。
+        # 只在"滤完为空"时回填，避免给已有 Caused by 的报错多拼一层上下文。
+        for line in text.splitlines():
+            m = re.match(r"^Error:\s*(.+)$", line.strip())
+            if m:
+                parts.append(re.sub(r"^\d+:\s*", "", m.group(1).strip()))
     return " | ".join(parts)
 
 
@@ -370,15 +385,44 @@ def config_diff(bin_dir: Path, official_dir: Path) -> None:
     for case in manifest["cases"]:
         cid, side, rel, expect = case["id"], case["side"], case["file"], case["expect"]
         path = CORPUS / rel
+        # 部分 probe 语料用相对仓库根的 tokenSource.file.path（文件只在启动时
+        # 挂载；verify 不读取），所以统一以仓库根为子进程 cwd。
+        unsafe_args: list[str] = []
+        for feature in case.get("allow_unsafe", []):
+            unsafe_args += ["--allow-unsafe", feature]
         if side == "server":
-            n_cmd = [str(find_bin(bin_dir, "nfrp-server")), "--check", "-c", str(path)]
-            o_cmd = [str(official_dir / exe("frps")), "verify", "-c", str(path)]
+            n_cmd = [
+                str(find_bin(bin_dir, "nfrp-server")),
+                *unsafe_args,
+                "--check",
+                "-c",
+                str(path),
+            ]
+            o_cmd = [
+                str(official_dir / exe("frps")),
+                "verify",
+                *unsafe_args,
+                "-c",
+                str(path),
+            ]
         else:
-            n_cmd = [str(find_bin(bin_dir, "nfrp-client")), "verify", "-c", str(path)]
-            o_cmd = [str(official_dir / exe("frpc")), "verify", "-c", str(path)]
+            n_cmd = [
+                str(find_bin(bin_dir, "nfrp-client")),
+                "verify",
+                *unsafe_args,
+                "-c",
+                str(path),
+            ]
+            o_cmd = [
+                str(official_dir / exe("frpc")),
+                "verify",
+                *unsafe_args,
+                "-c",
+                str(path),
+            ]
 
-        n_code, n_out = run(n_cmd)
-        o_code, o_out = run(o_cmd)
+        n_code, n_out = run(n_cmd, cwd=ROOT)
+        o_code, o_out = run(o_cmd, cwd=ROOT)
         n_verdict = "accept" if n_code == 0 else "reject"
         o_verdict = "accept" if o_code == 0 else "reject"
         extra = {

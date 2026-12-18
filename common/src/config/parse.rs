@@ -573,6 +573,10 @@ fn parse_client_toml_rendered(raw: &str) -> Result<ClientConfig> {
     // （`poolCount` → `pool_count` 之类），拿原始键名对照清单才准。
     let unsupported = crate::frp_config::unsupported_fields(&value);
     crate::frp_config::normalize_client(&mut value)?;
+    // Round 23：官方按代理类型分结构 unmarshal；NFRp 是扁平结构，需要在这里
+    // 补上"字段不属于该类型 → unknown field"的 strict 语义（否则 `http` 写
+    // `remotePort` 会被静默忽略并回绿灯）。
+    crate::frp_config::validate_proxy_fields_by_type(&value)?;
     let web_tls_present = has_tls_table(&value, "webServer");
     let metrics_tls_present = has_tls_table(&value, "metricsServer");
     let mut cfg: ClientConfig = deserialize_strict(&value, "client")?;

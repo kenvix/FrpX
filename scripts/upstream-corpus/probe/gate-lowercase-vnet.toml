@@ -1,0 +1,4 @@
+serverAddr = "127.0.0.1"
+serverPort = 7000
+featureGates = { virtualnet = true }
+virtualNet.address = "100.86.1.1/24"

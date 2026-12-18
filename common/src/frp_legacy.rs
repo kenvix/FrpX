@@ -645,17 +645,13 @@ fn proxy_section_to_table(sec: &IniSection) -> Result<toml::Table> {
             &format!("不是合法的代理类型：{ty:?}"),
         ));
     }
-    // NFrp 真正实现了 tcp / udp / http / https / stcp / sudp / xtcp；
-    // 仅 tcpmux 没实现。**宁可报错也不静默当成 tcp** ——
-    // 静默降级会"看起来跑通了"，实际把用户的流量按错的语义转发，
-    // 比在启动阶段报一句清楚的话危险得多。
-    if ty == "tcpmux" {
-        return Err(Error::Protocol(format!(
-            "代理 [{}] 的类型 {ty} 是原版 frp 的类型，NFrp 尚未实现；\
-             请改用 tcp/udp/http/https/stcp/sudp/xtcp，或在原版 frpc 上运行",
-            sec.name
-        )));
-    }
+    // Round 23：tcpmux 早就在 TOML 路径实现了（`reject_bad_tcpmux` /
+    // `server/src/serve/register.rs` 都按 `tcpmux = "httpconnect"` 处理），
+    // 但 INI 转换这里一直留着建项目初期的"尚未实现"硬拦截 —— 于是官方
+    // `conf/legacy/frpc_legacy_full.ini` 的 `[tcpmuxhttpconnect]` 段被
+    // `nfrp-client verify` 拒掉（官方 rc0）。这里只做**结构映射**，真正的
+    // 必填约束（multiplexer / 域名）由随后统一的 TOML 结构化校验报，口径与
+    // 官方一致，不会再出现"INI 说自己不支持、TOML 却能跑"的分叉。
     t.insert("type".to_string(), Value::String(ty));
 
     // 本机地址：两段合并成一段。`local_port` 缺省按 0（插件代理用不到它）。
@@ -2182,18 +2178,40 @@ remote_port = 6000,7000,8000
         assert!(format!("{e:#}").contains("local_port"), "实际报错：{e:#}");
     }
 
-    /// 官方不认的类型要报错；官方认但 NFrp 没实现的类型也要报错
-    /// （**不能**静默当成 tcp，那会让隧道"看起来通了"但语义是错的）。
+    /// 官方不认的类型要报错；官方认的 8 种（含 tcpmux）都得能读进来。
     #[test]
     fn ini_类型校验() {
         let bad =
             parse_client("[common]\nserver_addr = x\n\n[p]\ntype = nonsense\nlocal_port = 1\n");
         assert!(bad.is_err());
 
-        let tcpmux =
-            parse_client("[common]\nserver_addr = x\n\n[p]\ntype = tcpmux\nlocal_port = 1\n")
-                .unwrap_err();
-        assert!(format!("{tcpmux:#}").contains("尚未实现"));
+        // Round 23：tcpmux 在 TOML 路径早已实现，INI 转换却仍写着"尚未实现"，
+        // 官方 `legacy/frpc_legacy_full.ini` 的 `[tcpmuxhttpconnect]` 因此被
+        // 误拒。转换必须把 multiplexer / custom_domains 原样搬过去，交给
+        // 与 TOML 相同的结构化校验。
+        let tcpmux = parse_client(
+            "[common]\nserver_addr = x\n\n[p]\ntype = tcpmux\nmultiplexer = httpconnect\n\
+             local_port = 22\ncustom_domains = tunnel1\n",
+        )
+        .expect("含 multiplexer / custom_domains 的 legacy tcpmux 应能解析");
+        assert_eq!(tcpmux.proxies.len(), 1);
+        assert_eq!(tcpmux.proxies[0].proxy_type, "tcpmux");
+        assert_eq!(tcpmux.proxies[0].multiplexer, "httpconnect");
+        assert_eq!(
+            tcpmux.proxies[0].custom_domains,
+            vec!["tunnel1".to_string()]
+        );
+
+        // 缺 multiplexer / 域名的 tcpmux 仍要报错（走 TOML 同一条校验）。
+        let missing = parse_client(
+            "[common]\nserver_addr = x\n\n[p]\ntype = tcpmux\nlocal_port = 22\n\
+             custom_domains = tunnel1\n",
+        )
+        .unwrap_err();
+        assert!(
+            format!("{missing:#}").contains("multiplexer"),
+            "{missing:#}"
+        );
 
         let bad_role = parse_client(
             "[common]\nserver_addr = x\n\n[p]\ntype = tcp\nrole = neither\nlocal_port = 1\n",

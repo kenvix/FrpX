@@ -1,0 +1,6 @@
+bindPort = 7000
+[auth.tokenSource]
+type = "exec"
+[auth.tokenSource.exec]
+command = 'C:\Windows\System32\cmd.exe'
+args = ["/c", "echo", "token-abc"]

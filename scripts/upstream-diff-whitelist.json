@@ -23,7 +23,17 @@
   "entries": {
     "cli": {},
     "config": {
-      "client-port-out-of-range": "官方 verify 不校验 remotePort 上界（70000 也能通过，直到运行时才失败）；本项目在 verify 就拒绝。属于提前失败，合法配置行为不变。"
+      "client-port-out-of-range": "官方 verify 不校验 remotePort 上界（70000 也能通过，直到运行时才失败）；本项目在 verify 就拒绝。属于提前失败，合法配置行为不变。",
+      "neg-remote-tcp": "官方 remotePort 是 int，verify 接受负数（-1 在运行时才失败）；NFRp 用 u16 在解析阶段就拒绝。属于提前失败（与 client-port-out-of-range 同一口径），合法配置不受影响。",
+      "over-remote-tcp": "同 client-port-out-of-range：官方 verify 不校验 remotePort 上界（65536 也过），NFRp 在 verify 拒绝。属于提前失败。",
+      "gate-vnet-plugin-no-gate-no-address": "NFRp 主动收紧的 VirtualNet 预检：配置了 virtual_net 插件但没启用原生 VirtualNet 运行时（virtualNet.address / autoAssign + featureGates.VirtualNet）时 verify 直接拒绝，避免官方那种 verify 绿灯、运行时才静默空转。官方 verify 只在 virtualNet.address 非空时检查门控，所以这些形状官方 accept。属于有意差异（common/src/config/tests.rs 有测试锁定）。",
+      "gate-vnet-plugin-true-no-address": "NFRp 主动收紧的 VirtualNet 预检：配置了 virtual_net 插件但没启用原生 VirtualNet 运行时（virtualNet.address / autoAssign + featureGates.VirtualNet）时 verify 直接拒绝，避免官方那种 verify 绿灯、运行时才静默空转。官方 verify 只在 virtualNet.address 非空时检查门控，所以这些形状官方 accept。属于有意差异（common/src/config/tests.rs 有测试锁定）。",
+      "gate-vnet-visitor-only-no-gate": "NFRp 主动收紧的 VirtualNet 预检：配置了 virtual_net 插件但没启用原生 VirtualNet 运行时（virtualNet.address / autoAssign + featureGates.VirtualNet）时 verify 直接拒绝，避免官方那种 verify 绿灯、运行时才静默空转。官方 verify 只在 virtualNet.address 非空时检查门控，所以这些形状官方 accept。属于有意差异（common/src/config/tests.rs 有测试锁定）。",
+      "official-client-full-example": "NFRp 主动收紧的 VirtualNet 预检：配置了 virtual_net 插件但没启用原生 VirtualNet 运行时（virtualNet.address / autoAssign + featureGates.VirtualNet）时 verify 直接拒绝，避免官方那种 verify 绿灯、运行时才静默空转。官方 verify 只在 virtualNet.address 非空时检查门控，所以这些形状官方 accept。属于有意差异（common/src/config/tests.rs 有测试锁定）。",
+      "gate-vnet-address-zero": "virtualNet.serverPort 是 NFRp 私有扩展（官方 VirtualNetConfig 只有 address），官方 verify 把它报 unknown field；NFRp 认识并接受。属于有意差异。",
+      "gate-vnet-autoassign": "virtualNet.autoAssign 是 NFRp 私有扩展（官方只有 address），官方 verify 报 unknown field；NFRp 认识并接受。属于有意差异。",
+      "gate-vnet-autoassign-no-gate": "同 gate-vnet-autoassign：官方把 autoAssign 当 unknown field 拒绝（unknown-field），NFRp 认识该扩展、因未开 featureGates.VirtualNet 报门控错误（other）；两边都拒绝，仅原因/分类不同。属于有意差异。",
+      "srv-metrics-web-wildcard-loopback": "NFRp 安全加固：webServer 绑 0.0.0.0 且未配完整 dashboard 凭据（或 allow_insecure_dashboard）时拒绝启动；官方 frps verify 只查语法并接受。与 metricsServer 端口冲突检查无关（两条监听地址不同）。属于有意差异。"
     }
   }
 }

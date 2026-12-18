@@ -1,0 +1,8 @@
+serverAddr = "127.0.0.1"
+serverPort = 7000
+[[proxies]]
+name = "p"
+type = "tcp"
+remotePort = 0
+[proxies.plugin]
+type = "http_proxy"

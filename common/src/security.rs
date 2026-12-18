@@ -241,6 +241,10 @@ impl ClientAuthConfig {
         if let Some(src) = &self.token_source {
             validate_token_source(src, allow_unsafe)?;
         }
+        // 官方 `validateAuthConfig` 无论 auth.method 是什么都会调
+        // `validateOIDCConfig`：`auth.oidc.tokenSource` 的形状 / 互斥 / exec
+        // 安全门同样要在 verify 阶段检查。
+        validate_oidc_token_source(&self.oidc, allow_unsafe)?;
         Ok(())
     }
 }
@@ -268,7 +272,7 @@ impl ClientAuthConfig {
 /// * 启动日志会明确打出"令牌来自外部命令"，便于审计。
 ///
 /// 只需要"从文件读 token"时请优先用 `type = "file"`，它没有执行风险。
-#[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ValueSource {
     /// `"file"` 或 `"exec"`。
@@ -281,7 +285,7 @@ pub struct ValueSource {
 }
 
 /// 从文件取值的配置（官方 `FileSource`）。
-#[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct FileSource {
     #[serde(default)]
@@ -289,7 +293,7 @@ pub struct FileSource {
 }
 
 /// 从子进程取值的配置（官方 `ExecSource`）。
-#[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExecSource {
     #[serde(default)]
@@ -301,7 +305,7 @@ pub struct ExecSource {
 }
 
 /// `exec` 的附加环境变量（官方 `ExecEnvVar`）。
-#[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExecEnvVar {
     #[serde(default)]
@@ -458,6 +462,40 @@ pub fn validate_token_source(src: &ValueSource, allow_unsafe: &[String]) -> anyh
     if src.kind == "exec" && !allow_unsafe_feature_enabled(allow_unsafe, "TokenSourceExec") {
         anyhow::bail!(
             "auth.tokenSource 使用 exec 需要显式 --allow-unsafe TokenSourceExec（官方默认拒绝执行外部命令）"
+        );
+    }
+    Ok(())
+}
+
+/// 官方 `validateOIDCConfig` 的 NFRp 版：`auth.oidc.tokenSource` 与
+/// `auth.oidc` 其余字段互斥，形状必须合法；`exec` 要过 `TokenSourceExec` 门。
+///
+/// 与 [`validate_token_source`] 一样**只校验、不取值**（`verify` 不读文件、
+/// 不执行命令）。`dnsServer` 是 NFRp 自己的扩展，不参与官方的互斥判定。
+pub fn validate_oidc_token_source(
+    oidc: &ClientOidcConfig,
+    allow_unsafe: &[String],
+) -> anyhow::Result<()> {
+    let Some(src) = &oidc.token_source else {
+        return Ok(());
+    };
+    if !oidc.client_id.is_empty()
+        || !oidc.client_secret.is_empty()
+        || !oidc.audience.is_empty()
+        || !oidc.scope.is_empty()
+        || !oidc.token_endpoint_url.is_empty()
+        || !oidc.additional_endpoint_params.is_empty()
+        || !oidc.trusted_ca_file.is_empty()
+        || oidc.insecure_skip_verify
+        || !oidc.proxy_url.is_empty()
+    {
+        anyhow::bail!("cannot specify both auth.oidc.tokenSource and any other field of auth.oidc");
+    }
+    src.validate()
+        .with_context(|| "auth.oidc.tokenSource 配置有误")?;
+    if src.kind == "exec" && !allow_unsafe_feature_enabled(allow_unsafe, "TokenSourceExec") {
+        anyhow::bail!(
+            "auth.oidc.tokenSource 使用 exec 需要显式 --allow-unsafe TokenSourceExec（官方默认拒绝执行外部命令）"
         );
     }
     Ok(())
@@ -2431,6 +2469,61 @@ value = "https://vault:8200"
                 assert!(e.contains("配置有误"), "错误要说明是配置有误：{e}");
             }
         }
+    }
+
+    /// Round 23：`auth.oidc.tokenSource` 的互斥与 `TokenSourceExec` 安全门。
+    ///
+    /// 官方 `validateOIDCConfig` 与 `validateAuthTokenSource` 是两套独立校验；
+    /// 共用 `validate_token_source` 这条路径能同时覆盖 verify 与启动。
+    #[test]
+    fn oidc_tokensource_互斥与安全门() {
+        let mut oidc = ClientOidcConfig::default();
+        assert!(validate_oidc_token_source(&oidc, &[]).is_ok());
+
+        oidc.token_source = Some(ValueSource {
+            kind: "file".into(),
+            file: Some(FileSource {
+                path: "/etc/nfrp/oidc-token".into(),
+            }),
+            ..Default::default()
+        });
+        assert!(validate_oidc_token_source(&oidc, &[]).is_ok());
+
+        // 与 auth.oidc 的其它字段互斥。
+        oidc.client_id = "client-id".into();
+        let e = validate_oidc_token_source(&oidc, &[]).unwrap_err();
+        assert!(e.to_string().contains("cannot specify both"), "{e:#}");
+        oidc.client_id.clear();
+
+        // 形状错误要指出 auth.oidc.tokenSource 段。
+        oidc.token_source = Some(ValueSource {
+            kind: "env".into(),
+            ..Default::default()
+        });
+        let e = format!("{:#}", validate_oidc_token_source(&oidc, &[]).unwrap_err());
+        assert!(e.contains("auth.oidc.tokenSource"), "{e}");
+
+        // exec 同样要求 --allow-unsafe TokenSourceExec。
+        oidc.token_source = Some(ValueSource {
+            kind: "exec".into(),
+            exec: Some(ExecSource {
+                command: "/usr/local/bin/get-oidc-token".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        assert!(validate_oidc_token_source(&oidc, &[]).is_err());
+        assert!(validate_oidc_token_source(&oidc, &["TokenSourceExec".into()]).is_ok());
+
+        // ClientAuthConfig 的统一入口必须连带校验 OIDC tokenSource。
+        let auth = ClientAuthConfig {
+            oidc: oidc.clone(),
+            ..Default::default()
+        };
+        assert!(auth.validate_token_source(&[]).is_err());
+        assert!(auth
+            .validate_token_source(&["TokenSourceExec".into()])
+            .is_ok());
     }
 
     #[test]

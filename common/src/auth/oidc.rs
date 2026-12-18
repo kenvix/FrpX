@@ -46,6 +46,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::{anyhow, bail, Context, Result};
 
 use crate::httpc;
+use crate::security::ValueSource;
 
 // ---------------------------------------------------------------------------
 // 配置
@@ -122,6 +123,17 @@ pub struct ClientOidcConfig {
     /// 写 `dnsServer` 可以覆盖它。留空 = 系统 resolver。
     #[serde(rename = "dnsServer", alias = "dns_server", default)]
     pub dns_server: String,
+    /// 官方 v0.72.1 的 `auth.oidc.tokenSource`（`ValueSource`）。
+    ///
+    /// 设置后不再走 Client Credentials Grant，而是每次登录 / 心跳 / 新工作
+    /// 连接都从 file 或 exec 取 OIDC access token（官方
+    /// `OidcTokenSourceAuthProvider`）。与 `[auth.oidc]` 的其它字段互斥。
+    #[serde(
+        default,
+        rename = "tokenSource",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub token_source: Option<ValueSource>,
 }
 
 impl std::fmt::Debug for ClientOidcConfig {
@@ -141,6 +153,7 @@ impl std::fmt::Debug for ClientOidcConfig {
             .field("insecure_skip_verify", &self.insecure_skip_verify)
             .field("proxy_url", &self.proxy_url)
             .field("dns_server", &self.dns_server)
+            .field("token_source", &self.token_source)
             .finish()
     }
 }
@@ -148,6 +161,27 @@ impl std::fmt::Debug for ClientOidcConfig {
 impl ClientOidcConfig {
     /// 把必填项缺了的情况挡在启动阶段，并给出人话指引。
     pub fn validate(&self) -> Result<()> {
+        if let Some(src) = &self.token_source {
+            // 官方 `validateOIDCConfig`：tokenSource 与 `auth.oidc` 的其它字段
+            // 互斥（不要同一份配置里既写 clientID、又写 tokenSource）。
+            if !self.client_id.is_empty()
+                || !self.client_secret.is_empty()
+                || !self.audience.is_empty()
+                || !self.scope.is_empty()
+                || !self.token_endpoint_url.is_empty()
+                || !self.additional_endpoint_params.is_empty()
+                || !self.trusted_ca_file.is_empty()
+                || self.insecure_skip_verify
+                || !self.proxy_url.is_empty()
+            {
+                bail!("cannot specify both auth.oidc.tokenSource and any other field of auth.oidc");
+            }
+            src.validate()
+                .with_context(|| "auth.oidc.tokenSource 配置有误")?;
+            // tokenSource 模式下不需要 clientID / tokenEndpointURL（不是走
+            // Client Credentials）。
+            return Ok(());
+        }
         if self.client_id.trim().is_empty() {
             bail!("OIDC 认证需要 auth.oidc.clientID");
         }
@@ -261,6 +295,24 @@ impl TokenSource {
     /// 都受 `fetch_timeout`（默认 [`OIDC_TOKEN_FETCH_TIMEOUT`]）约束。失败时返回可重试的错误；调用方
     /// 的登录流程据此把“IdP 太慢”与“服务端未回 LoginResp”区分开。
     pub async fn token(&self) -> Result<String> {
+        // 官方 `OidcTokenSourceAuthProvider`：配了 `auth.oidc.tokenSource` 时，
+        // 每次 SetLogin / SetPing / SetNewWorkConn 都重新 `ValueSource.Resolve`，
+        // **不缓存**（file / exec 可以轮换 token）。这里同样走同步的
+        // `ValueSource::resolve`，但放到 blocking 线程里，避免卡住 tokio 运行时。
+        if let Some(src) = self.cfg.token_source.clone() {
+            let resolve = tokio::task::spawn_blocking(move || {
+                src.resolve()
+                    .context("从 auth.oidc.tokenSource 读取 OIDC 令牌失败")
+            });
+            return match tokio::time::timeout(self.fetch_timeout, resolve).await {
+                Ok(Ok(result)) => result,
+                Ok(Err(e)) => Err(anyhow!("解析 auth.oidc.tokenSource 任务失败：{e}")),
+                Err(_) => Err(anyhow!(
+                    "从 auth.oidc.tokenSource 获取 OIDC access token 超时（{:?}）",
+                    self.fetch_timeout
+                )),
+            };
+        }
         match tokio::time::timeout(self.fetch_timeout, self.token_inner()).await {
             Ok(result) => result,
             Err(_) => Err(anyhow!(
@@ -2863,5 +2915,79 @@ mod tests {
             .expect("OIDC token 端点应能经 dnsServer 解析并取到 token");
         assert_eq!(token, MOCK_TOKEN);
         assert_eq!(requests.lock().unwrap().len(), 1, "应只请求一次 mock IdP");
+    }
+
+    /// Round 23：官方 v0.72.1 的 `auth.oidc.tokenSource`。
+    ///
+    /// tokenSource 模式下不走 Client Credentials，也不要求 clientID /
+    /// tokenEndpointURL；但必须与 `[auth.oidc]` 的其它字段互斥。
+    #[test]
+    fn oidc_tokensource_跳过客户端凭据且与其它字段互斥() {
+        let src = ValueSource {
+            kind: "file".into(),
+            file: Some(crate::security::FileSource {
+                path: "/etc/nfrp/oidc-token".into(),
+            }),
+            ..Default::default()
+        };
+        let cfg = ClientOidcConfig {
+            token_source: Some(src.clone()),
+            ..Default::default()
+        };
+        cfg.validate()
+            .expect("tokenSource 模式不需要 clientID/tokenEndpointURL");
+
+        let mut bad = cfg.clone();
+        bad.client_id = "client".into();
+        let e = bad.validate().unwrap_err().to_string();
+        assert!(e.contains("cannot specify both"), "{e}");
+
+        // 与官方一致：exec tokenSource 的 `--allow-unsafe` 门由
+        // `validate_oidc_token_source` 负责（见 security.rs 的测试）。
+        let mut exec = cfg.clone();
+        exec.token_source = Some(ValueSource {
+            kind: "exec".into(),
+            exec: Some(crate::security::ExecSource {
+                command: "get-token".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        assert!(crate::security::validate_oidc_token_source(&exec, &[]).is_err());
+        assert!(crate::security::validate_oidc_token_source(
+            &exec,
+            &["TokenSourceExec".to_string()]
+        )
+        .is_ok());
+    }
+
+    /// tokenSource 每次取 token 都重新 resolve（官方 `OidcTokenSourceAuthProvider`
+    /// 不缓存），轮换文件后下一次立刻生效。
+    #[tokio::test]
+    async fn oidc_tokensource_每次都重新读取文件() {
+        let path = std::env::temp_dir().join(format!(
+            "nfrp-oidc-token-source-{}-{}.txt",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::write(&path, "first-token\n").unwrap();
+        let cfg = ClientOidcConfig {
+            token_source: Some(ValueSource {
+                kind: "file".into(),
+                file: Some(crate::security::FileSource {
+                    path: path.to_string_lossy().into_owned(),
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let ts = TokenSource::new(cfg).expect("tokenSource 模式应能构造 TokenSource");
+        assert_eq!(ts.token().await.unwrap(), "first-token");
+        std::fs::write(&path, "second-token\n").unwrap();
+        assert_eq!(ts.token().await.unwrap(), "second-token");
+        let _ = std::fs::remove_file(&path);
     }
 }

@@ -1,0 +1,8 @@
+serverAddr = "127.0.0.1"
+serverPort = 7000
+auth.method = "oidc"
+[auth.oidc.tokenSource]
+type = "exec"
+[auth.oidc.tokenSource.exec]
+command = 'C:\Windows\System32\cmd.exe'
+args = ["/c", "echo", "token-abc"]

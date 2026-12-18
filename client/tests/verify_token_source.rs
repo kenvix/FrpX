@@ -242,3 +242,78 @@ fn verify_token_source_is_shape_only_without_resolving() {
         "exec source with missing command",
     );
 }
+
+/// Round 23：官方 v0.72.1 的 `auth.oidc.tokenSource`（`validateOIDCConfig`）。
+/// 与 `auth.tokenSource` 是两套校验：同样要在 verify 就形状检查 + 过
+/// `TokenSourceExec` 安全门，且与 `[auth.oidc]` 其它字段互斥。
+#[test]
+fn verify_validates_oidc_token_source_like_official() {
+    let dir = TempDir::new("oidc-token-source");
+
+    // file 形状合法：只校验形状，不读取不存在文件 ⇒ rc0。
+    let file_cfg = dir.write(
+        "oidc-file.toml",
+        "auth.method = \"oidc\"\n\
+         [auth.oidc.tokenSource]\n\
+         type = \"file\"\n\
+         [auth.oidc.tokenSource.file]\n\
+         path = \"C:/nfrp-no-such-oidc-token-file.txt\"\n",
+    );
+    assert_verify_accepts(&verify(&file_cfg, &[]), "oidc file tokenSource");
+
+    // exec：verify 与官方一样要求显式 --allow-unsafe TokenSourceExec。
+    let exec_cfg = dir.write(
+        "oidc-exec.toml",
+        "auth.method = \"oidc\"\n\
+         [auth.oidc.tokenSource]\n\
+         type = \"exec\"\n\
+         [auth.oidc.tokenSource.exec]\n\
+         command = \"C:/nfrp-no-such-oidc-token-command.exe\"\n",
+    );
+    let text = assert_verify_rejects(&verify(&exec_cfg, &[]), "oidc exec without flag");
+    assert!(text.contains("TokenSourceExec"), "{text}");
+    assert!(text.contains("--allow-unsafe"), "{text}");
+    assert_verify_accepts(
+        &verify(&exec_cfg, &["--allow-unsafe", "TokenSourceExec"]),
+        "oidc exec with TokenSourceExec",
+    );
+    assert_verify_accepts(
+        &verify_with_prefix(&exec_cfg, &["--allow-unsafe", "TokenSourceExec"]),
+        "oidc exec with flag before verify",
+    );
+
+    // 与官方一致：tokenSource 与 auth.oidc 的其它字段互斥。
+    let conflict_cfg = dir.write(
+        "oidc-conflict.toml",
+        "auth.method = \"oidc\"\n\
+         auth.oidc.clientID = \"client\"\n\
+         [auth.oidc.tokenSource]\n\
+         type = \"file\"\n\
+         [auth.oidc.tokenSource.file]\n\
+         path = \"some-token-file.txt\"\n",
+    );
+    let text = assert_verify_rejects(&verify(&conflict_cfg, &[]), "oidc tokenSource conflict");
+    assert!(text.contains("cannot specify both"), "{text}");
+
+    // 形状错误（type=env / 空 type / 空 path）也要在 verify 报出来。
+    for (tag, tail, expected) in [
+        ("oidc-unsupported-type", "type = \"env\"\n", "env"),
+        ("oidc-empty-type", "", "type"),
+        (
+            "oidc-file-empty-path",
+            "type = \"file\"\n[auth.oidc.tokenSource.file]\npath = \"\"\n",
+            "path",
+        ),
+    ] {
+        let cfg = dir.write(
+            &format!("{tag}.toml"),
+            &format!("auth.method = \"oidc\"\n[auth.oidc.tokenSource]\n{tail}"),
+        );
+        let text = assert_verify_rejects(&verify(&cfg, &[]), tag);
+        assert!(text.contains("auth.oidc.tokenSource"), "{tag}: {text}");
+        assert!(
+            text.contains(expected),
+            "{tag}: 要回显写错项 {expected}: {text}"
+        );
+    }
+}

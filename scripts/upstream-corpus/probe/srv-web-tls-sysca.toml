@@ -1,0 +1,4 @@
+bindPort = 7000
+webServer.tls.certFile = "c.crt"
+webServer.tls.keyFile = "k.key"
+webServer.tls.useSystemCa = true

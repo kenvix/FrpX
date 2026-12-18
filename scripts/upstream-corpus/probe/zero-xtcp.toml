@@ -1,0 +1,8 @@
+serverAddr = "127.0.0.1"
+serverPort = 7000
+[[proxies]]
+name = "p"
+type = "xtcp"
+localPort = 22
+remotePort = 0
+secretKey = "sk"

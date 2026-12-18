@@ -1,0 +1,8 @@
+serverAddr = "127.0.0.1"
+serverPort = 7000
+[[proxies]]
+name = "p"
+type = "http"
+localPort = 80
+remotePort = 0
+customDomains = ["a.example.com"]

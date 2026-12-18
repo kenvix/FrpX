@@ -150,18 +150,28 @@ async fn main() -> Result<()> {
                     "auth.tokenSource 使用 exec 需要显式 --allow-unsafe TokenSourceExec（官方默认拒绝执行外部命令）"
                 );
             }
-            let resolved = src
-                .resolve()
-                .with_context(|| "从 auth.tokenSource 读取令牌失败")?;
-            let previous = cfg.effective_auth().token;
-            if !previous.is_empty() && previous != resolved {
-                token_source_conflict = true;
+            if cli.check {
+                // Round 23：与官方 `frps verify` 对齐 —— `--check` 只校验
+                // tokenSource 的形状与 `TokenSourceExec` 安全门，**不读取
+                // 文件、不执行命令**。此前 `--check` 会 `resolve()`，于是
+                // "文件只在服务启动时才挂载"的部署会得到一个假的预检失败
+                // （官方 rc0 / NFRp rc1）。真正启动（`cli.check == false`）
+                // 才解析并写进 `auth.token`。
+                Some(src.kind.clone())
+            } else {
+                let resolved = src
+                    .resolve()
+                    .with_context(|| "从 auth.tokenSource 读取令牌失败")?;
+                let previous = cfg.effective_auth().token;
+                if !previous.is_empty() && previous != resolved {
+                    token_source_conflict = true;
+                }
+                cfg.auth.token = resolved;
+                // 顶层 token 同步清空：避免 `effective_auth()` 的回落逻辑
+                // 在热重载等路径上读到两份不一致的值
+                cfg.token.clear();
+                Some(src.kind.clone())
             }
-            cfg.auth.token = resolved;
-            // 顶层 token 同步清空：避免 `effective_auth()` 的回落逻辑
-            // 在热重载等路径上读到两份不一致的值
-            cfg.token.clear();
-            Some(src.kind.clone())
         }
         Some(_) => None, // 命令行 -t 优先
         None => None,

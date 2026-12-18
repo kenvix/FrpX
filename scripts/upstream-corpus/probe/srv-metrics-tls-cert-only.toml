@@ -1,0 +1,2 @@
+bindPort = 7000
+metricsServer.tls.certFile = "c.crt"

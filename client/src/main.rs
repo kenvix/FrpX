@@ -133,14 +133,16 @@ async fn main() -> Result<()> {
     //
     // CLI 显式给了 `-t` 是用户的即时意图，优先级最高；但只要 tokenSource
     // 存在且 CLI 没给，就走 tokenSource。
+    //
+    // 先统一校验形状与安全门（**含** `auth.oidc.tokenSource`）：官方
+    // `validateAuthConfig` 不看 `auth.method`，verify 与启动都跑同一套。
+    cfg.auth.validate_token_source(&cli.allow_unsafe)?;
     if let Some(src) = cfg.auth.token_source.clone() {
         if cli.token.is_some() {
             debug!("命令行给了 -t/--token，本次忽略 auth.tokenSource");
         } else {
-            // 先校验配置形状与 `TokenSourceExec` 安全门（与 `verify` 共用
-            // `validate_token_source`），把"写错 type / 缺子段 / 没开
-            // --allow-unsafe"报在取 token 之前，错误信息才对得上用户写的配置。
-            nfrp_common::security::validate_token_source(&src, &cli.allow_unsafe)?;
+            // 形状与安全门已在上面校验过（与 `verify` 共用同一条路径），
+            // 这里只负责把"写错 / 未放行"报在取 token 之前。
             match src.kind.as_str() {
                 "file" => {
                     let p = src
@@ -220,10 +222,16 @@ async fn main() -> Result<()> {
     let token_source = match cfg.auth.method {
         nfrp_common::security::AuthMethod::Oidc => {
             let ts = nfrp_common::auth::oidc::TokenSource::new(cfg.auth.oidc.clone())?;
-            info!(
-                endpoint = %cfg.auth.oidc.token_endpoint_url,
-                "OIDC 认证：连接前用 Client Credentials 换取 access token（带缓存）"
-            );
+            if cfg.auth.oidc.token_source.is_some() {
+                info!(
+                    "OIDC 认证：从 auth.oidc.tokenSource 获取 access token（每次登录重新取值，不缓存）"
+                );
+            } else {
+                info!(
+                    endpoint = %cfg.auth.oidc.token_endpoint_url,
+                    "OIDC 认证：连接前用 Client Credentials 换取 access token（带缓存）"
+                );
+            }
             Some(ts)
         }
         nfrp_common::security::AuthMethod::Token => None,

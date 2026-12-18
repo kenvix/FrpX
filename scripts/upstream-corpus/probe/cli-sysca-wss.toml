@@ -1,0 +1,5 @@
+serverAddr = "127.0.0.1"
+serverPort = 7000
+transport.protocol = "wss"
+transport.tls.enable = false
+transport.tls.useSystemCa = true
