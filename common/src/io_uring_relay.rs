@@ -88,8 +88,15 @@
 //! * 裸 fd 访问、`register_buffers`、eventfd 读都集中在本模块内部，调用方只接触
 //!   安全的 async 函数；`relay_between` 只在拿到 fd 的整个期间持有调用方的
 //!   `&mut` 引用（流对象还活着），不会在 fd 关闭后使用它。
-//! * `unsafe` 的安全前提见各处的 `SAFETY` 注释；缓冲区在 `Relay` 中声明在
-//!   ring **之后**（结构体字段按声明顺序 drop ⇒ ring 先关闭，缓冲区后释放）。
+//! * `unsafe` 的安全前提见各处的 `SAFETY` 注释。缓冲区的生命周期**不能**只靠
+//!   “ring 字段先 drop”：Linux 6.18 的 `io_uring_release()` 只是把
+//!   `io_ring_exit_work` 排到 workqueue，`close(ring_fd)` 返回时在途的
+//!   `READ_FIXED` / `WRITE_FIXED` 仍可能访问用户缓冲区（固定缓冲只 pin 物理
+//!   页，不保护 `Box<[u8]>` 堆分配；`fixed_buffers = false` 时更是裸指针）。
+//!   正常半关闭结束时所有在途 op 的 CQE 都已收割；**错误 / future 取消**
+//!   路径由 `Drop for Relay` 主动 `IORING_OP_ASYNC_CANCEL` 每个在途 op，并等
+//!   到它们的终止 CQE 之后才释放缓冲区；若等待超时则故意泄漏缓冲区兜底
+//!   （见 [`IoUringStats::teardown_leaked_buffers`]）。
 //! * 本后端实现的是固定缓冲 READ/WRITE，不是 `IORING_OP_SPLICE`；它仍然经过
 //!   用户态缓冲区（一次内核拷贝 + 一次用户态缓冲读写），收益来自批量提交/完成、
 //!   减少 `read`/`write`/`epoll_wait` 系统调用与固定缓冲免重复 pin。是否更快取决于
@@ -181,6 +188,17 @@ pub struct IoUringStats {
     /// `register_buffers` 失败后在同一条 ring 内退化为普通 READ/WRITE 的次数
     /// （每条中继 0 或 1）。常见原因是 `RLIMIT_MEMLOCK`（`ulimit -l`）不足。
     pub buffer_registration_fallbacks: u64,
+    /// 放弃中继（`run` 出错或 future 被取消）时，为了在释放缓冲区前停止内核
+    /// 访问而在 SQ 里排入的 `IORING_OP_ASYNC_CANCEL` 个数；正常半关闭结束为 0。
+    pub teardown_cancelled_ops: u64,
+    /// 上述取消中目标是写操作（`WRITE_FIXED` / `WRITE`）的个数；其余是读。
+    pub teardown_cancelled_writes: u64,
+    /// 放弃中继时，在释放缓冲区之前等到的原始（非 cancel）终止 CQE 数。
+    /// 清理成功时应等于 `teardown_cancelled_ops`。
+    pub teardown_reaped_ops: u64,
+    /// 放弃中继时因等待超时、仍有在途 op 未等到终止 CQE 而故意泄漏的缓冲区
+    /// 块数（每块 `buffer_size` 字节；0 = 清理完整、缓冲区已正常释放）。
+    pub teardown_leaked_buffers: u64,
 }
 
 /// 单条 io_uring 中继的缓冲/队列配置。
@@ -253,6 +271,7 @@ mod imp {
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
     use std::pin::Pin;
     use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
     use tokio::io::unix::AsyncFd;
     use tokio::io::Interest;
     use tokio::net::TcpStream;
@@ -265,6 +284,13 @@ mod imp {
     const MAX_CQ_BATCH: usize = 32;
     /// `user_data` 里的写操作标记位；低 32 位放槽位下标。
     const WRITE_TAG: u64 = 1 << 32;
+    /// `user_data` 里取消操作的标记位；低 32 位放槽位下标。`ASYNC_CANCEL`
+    /// 自己的 CQE 用它与原始完成事件区分开。
+    const CANCEL_TAG: u64 = 1 << 33;
+    /// 放弃中继时最多等多久让在途 op 的终止 CQE 落地。正常 cancel 是本地操作
+    /// （亚毫秒级）；卡在 io-wq 的阻塞 socket 写可能更久。超时后宁可不释放
+    /// 缓冲区（见 `Drop for Relay`），也不冒内核异步 teardown 期间 UAF 的风险。
+    const TEARDOWN_WAIT: Duration = Duration::from_secs(2);
 
     /// 仅测试：下一次 `register_fixed_buffers` 强制返回 `ENOMEM`，用于验证
     /// 固定缓冲注册失败后的退化路径（不必真的耗尽 `RLIMIT_MEMLOCK`）。
@@ -403,10 +429,28 @@ mod imp {
         state: SlotState,
     }
 
+    /// [`Relay::cancel_and_drain_inflight`] 的结果：写入 [`IoUringStats`]，
+    /// 并决定 `Drop` 是否要泄漏缓冲区兜底。
+    #[derive(Debug, Default, Clone, Copy)]
+    struct TeardownOutcome {
+        /// 排入 SQ 的 `ASYNC_CANCEL` 个数。
+        cancelled: u64,
+        /// 其中针对写操作（`WRITE_TAG`）的个数。
+        cancelled_writes: u64,
+        /// 清理期间收割到的原始（非 cancel）终止 CQE 数。
+        reaped: u64,
+        /// 超时后仍有在途 op 未收割（调用方必须让缓冲区继续存活）。
+        timed_out: bool,
+    }
+
     /// 一条 io_uring 中继的全部状态。
     ///
-    /// **字段顺序即 drop 顺序**：`event` → `ring` → `buffers`。ring 先关闭（内核
-    /// 释放固定缓冲引用），缓冲区后释放，避免在途 op 访问已释放内存。
+    /// 字段顺序：`event` → `ring` → `buffers`，保证 ring fd 先关闭、缓冲区后
+    /// 释放。但它**不是**“内核已停止访问缓冲区”的同步点：Linux 6.18 的
+    /// `io_uring_release()` 只排队 `io_ring_exit_work` 就返回。因此：
+    /// * 正常 `is_done()` 返回时所有在途 op 的 CQE 都已收割，字段顺序足够；
+    /// * 其它退出（`run` 出错、future 被取消）由 `Drop` 先取消并等待在途 op 的
+    ///   终止 CQE（超时则泄漏 `buffers`），之后字段才按序 drop。
     struct Relay<'a> {
         /// eventfd 的 AsyncFd。必须最先 drop：先摘掉 epoll 注册并关 fd；
         /// ring 仍持有 eventfd 的文件引用，内核会安全释放。
@@ -421,6 +465,11 @@ mod imp {
         shutdown_sent: [bool; 2],
         bytes: [u64; 2],
         queued: usize,
+        /// 已 push 进 SQ、但 CQE 尚未被 [`Relay::drain_cq`] 取走的请求的
+        /// `user_data`。这是放弃中继时的“在途集合”：只要某个请求还在这里，
+        /// 内核就可能仍在读写它的缓冲区。它比 `slots` 状态更精确——出错时
+        /// 可能已有 CQE 被取出但还没 `handle`（op 已完成，不再碰缓冲区）。
+        outstanding: Vec<u64>,
         config: IoUringConfig,
         stats: &'a mut IoUringStats,
     }
@@ -552,6 +601,7 @@ mod imp {
                 shutdown_sent: [false; 2],
                 bytes: [0; 2],
                 queued: 0,
+                outstanding: Vec::new(),
                 config,
                 stats,
             })
@@ -567,17 +617,19 @@ mod imp {
             let fd = self.fds[dir];
             let buf = &self.buffers[idx];
             let len = buf.len() as u32;
+            let user_data = idx as u64;
             let entry = if self.config.fixed_buffers {
                 opcode::ReadFixed::new(types::Fd(fd), buf.as_ptr().cast_mut(), len, idx as u16)
                     .build()
-                    .user_data(idx as u64)
+                    .user_data(user_data)
             } else {
                 opcode::Read::new(types::Fd(fd), buf.as_ptr().cast_mut(), len)
                     .build()
-                    .user_data(idx as u64)
+                    .user_data(user_data)
             };
-            // SAFETY: `entry` 的 buf 指向已注册且生命周期覆盖 ring 的固定缓冲；
-            // user_data 只编码槽位下标，由本模块的 handle 解析。
+            // SAFETY: `entry` 的 buf 指向 `Relay::buffers` 里的槽位缓冲；缓冲区
+            // 只在 `Drop` 取消并收割完所有在途 op 的终止 CQE 之后才释放（超时
+            // 则泄漏）。user_data 编码槽位下标/读写标记，由本模块的 handle 解析。
             unsafe {
                 self.ring
                     .submission()
@@ -585,6 +637,7 @@ mod imp {
                     .map_err(|_| io::Error::other("io_uring submission queue is full"))?;
             }
             self.queued += 1;
+            self.outstanding.push(user_data);
             self.stats.read_ops += 1;
             Ok(())
         }
@@ -595,16 +648,18 @@ mod imp {
             let dst = self.fds[1 - dir];
             let buf = &self.buffers[idx];
             let slice = &buf[offset..offset + len];
+            let user_data = WRITE_TAG | idx as u64;
             let entry = if self.config.fixed_buffers {
                 opcode::WriteFixed::new(types::Fd(dst), slice.as_ptr(), len as u32, idx as u16)
                     .build()
-                    .user_data(WRITE_TAG | idx as u64)
+                    .user_data(user_data)
             } else {
                 opcode::Write::new(types::Fd(dst), slice.as_ptr(), len as u32)
                     .build()
-                    .user_data(WRITE_TAG | idx as u64)
+                    .user_data(user_data)
             };
-            // SAFETY: 同 push_read；写缓冲同样在 ring 生命周期内有效。
+            // SAFETY: 同 push_read；写缓冲同样由 `Drop` 的在途 op 取消/收割保证
+            // 生命周期覆盖内核访问。
             unsafe {
                 self.ring
                     .submission()
@@ -612,6 +667,7 @@ mod imp {
                     .map_err(|_| io::Error::other("io_uring submission queue is full"))?;
             }
             self.queued += 1;
+            self.outstanding.push(user_data);
             self.stats.write_ops += 1;
             Ok(())
         }
@@ -811,6 +867,9 @@ mod imp {
         }
 
         /// 把当前 CQ 里的完成全部取出来（不等待），最多 `MAX_CQ_BATCH` 个。
+        ///
+        /// 取到 CQE 即把对应 `user_data` 从 `outstanding` 移除：不管调用方随后
+        /// 是否处理它，内核都已经完成这次 op，不会再用其缓冲区。
         fn drain_cq(&mut self, batch: &mut [(u64, i32); MAX_CQ_BATCH]) -> usize {
             let mut n = 0;
             let mut cq = self.ring.completion();
@@ -818,13 +877,120 @@ mod imp {
             while n < batch.len() {
                 match cq.next() {
                     Some(cqe) => {
-                        batch[n] = (cqe.user_data(), cqe.result());
+                        let user_data = cqe.user_data();
+                        batch[n] = (user_data, cqe.result());
+                        if user_data & CANCEL_TAG == 0 {
+                            self.outstanding.retain(|&pending| pending != user_data);
+                        }
+                        self.stats.cqes += 1;
                         n += 1;
                     }
                     None => break,
                 }
             }
             n
+        }
+
+        /// 提交 SQ 中待处理的 SQE，并最多等 `max_wait` 让至少一个 CQE 到达。
+        ///
+        /// 内核支持 `IORING_ENTER_EXT_ARG`（≥ 5.11）时用 `io_uring_enter2` 的
+        /// `timespec` 超时，不会无限阻塞；更老的内核（本模块最低要求 5.2 的
+        /// eventfd 注册）退化为非阻塞提交 + 至多 1 ms sleep 轮询。`-ETIME` /
+        /// `EINTR` 都视为“本轮没有新完成”，由调用方按 deadline 判断超时。
+        fn submit_and_wait_bounded(&mut self, max_wait: Duration) -> io::Result<()> {
+            self.stats.submits += 1;
+            if self.ring.params().is_feature_ext_arg() {
+                let timespec = types::Timespec::from(max_wait);
+                let args = types::SubmitArgs::new().timespec(&timespec);
+                match self.ring.submitter().submit_with_args(1, &args) {
+                    Ok(_) => Ok(()),
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => Ok(()),
+                    Err(e) if e.raw_os_error() == Some(libc::ETIME) => Ok(()),
+                    Err(e) => Err(e),
+                }
+            } else {
+                match self.ring.submitter().submit() {
+                    Ok(_) => {}
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                    Err(e) => return Err(e),
+                }
+                std::thread::sleep(max_wait.min(Duration::from_millis(1)));
+                Ok(())
+            }
+        }
+
+        /// 取消所有已交给 ring、尚未收割 CQE 的在途 op，并等到它们的原始（非
+        /// cancel）终止 CQE 落地；返回清理结果。调用方保证之后不再提交新 op。
+        ///
+        /// **为什么必须等**：Linux 6.18 的 `io_uring_release()` 只把
+        /// `io_ring_exit_work` 排进 workqueue 就返回，`close(ring_fd)` 后
+        /// `READ_FIXED`/`WRITE_FIXED` 仍可能访问用户缓冲（固定缓冲只 pin 物理
+        /// 页，不保护 `Box<[u8]>` 堆分配；`fixed_buffers=false` 更是裸指针）。
+        /// 所以这里对每个在途 `user_data` 提交 `IORING_OP_ASYNC_CANCEL`，并把
+        /// 它们对应的原始 CQE 全部收割后才返回；`timed_out` 时调用方负责让
+        /// 缓冲区继续存活。
+        fn cancel_and_drain_inflight(&mut self) -> TeardownOutcome {
+            let mut pending = std::mem::take(&mut self.outstanding);
+            let mut outcome = TeardownOutcome::default();
+            if pending.is_empty() {
+                return outcome;
+            }
+            // 给每个在途请求排一个 ASYNC_CANCEL。若 SQ 里还有未提交的原始 SQE
+            //（出错时 `queued > 0`），它们排在取消请求之前，会在下面的 submit
+            // 里先交给内核，所以原始请求一定会以完成或取消结束。
+            for &user_data in &pending {
+                let entry = opcode::AsyncCancel::new(user_data)
+                    .build()
+                    .user_data(CANCEL_TAG | (user_data & 0xffff_ffff));
+                // SAFETY: ASYNC_CANCEL 不引用用户缓冲区；它的 user_data 只用于
+                // 让本函数把 cancel 自己的 CQE 与原始完成事件区分开。
+                if unsafe { self.ring.submission().push(&entry) }.is_ok() {
+                    outcome.cancelled += 1;
+                    if user_data & WRITE_TAG != 0 {
+                        outcome.cancelled_writes += 1;
+                    }
+                }
+            }
+
+            let deadline = Instant::now() + TEARDOWN_WAIT;
+            let mut batch = [(0u64, 0i32); MAX_CQ_BATCH];
+            loop {
+                // 先收割已在 CQ 里的完成：包括进入清理前就已完成、CQE 尚未来得
+                // 及处理的 op；它们已经不再触碰缓冲区。
+                let n = self.drain_cq(&mut batch);
+                for &(user_data, _res) in &batch[..n] {
+                    if user_data & CANCEL_TAG != 0 {
+                        continue;
+                    }
+                    if let Some(pos) = pending.iter().position(|&p| p == user_data) {
+                        pending.swap_remove(pos);
+                        outcome.reaped += 1;
+                    }
+                }
+                if pending.is_empty() {
+                    break;
+                }
+                let now = Instant::now();
+                if now >= deadline {
+                    outcome.timed_out = true;
+                    break;
+                }
+                let wait = deadline - now;
+                match self.submit_and_wait_bounded(wait) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                    Err(e) => {
+                        tracing::debug!(
+                            target: "nfrp::io_uring",
+                            error = %e,
+                            "io_uring 放弃中继的清理等待失败，按 deadline 重试/超时"
+                        );
+                        // submit 持续失败时不要忙等。
+                        std::thread::sleep(wait.min(Duration::from_millis(1)));
+                    }
+                }
+            }
+            outcome
         }
 
         /// 等 eventfd 可读并把计数读空。
@@ -896,7 +1062,6 @@ mod imp {
                     continue;
                 }
                 for &(user_data, res) in &batch[..n] {
-                    self.stats.cqes += 1;
                     self.handle(user_data, res)
                         .map_err(UringRelayError::Runtime)?;
                 }
@@ -906,6 +1071,42 @@ mod imp {
                 // 处理完这批 CQE 时可能已经 push 了新的读/写 SQE。
                 self.submit_queued().map_err(UringRelayError::Runtime)?;
             }
+        }
+    }
+
+    impl Drop for Relay<'_> {
+        fn drop(&mut self) {
+            if self.outstanding.is_empty() {
+                // 正常结束（或还没发出任何 op）：没有在途操作，字段按声明顺序
+                // drop 即可——ring 先关、缓冲区后释放。
+                return;
+            }
+            // 错误 / future 取消：先取消并等到所有在途 op 的终止 CQE；否则
+            // `io_uring_release()` 的异步 teardown 可能在缓冲区已释放后仍访问它。
+            let outcome = self.cancel_and_drain_inflight();
+            self.stats.teardown_cancelled_ops += outcome.cancelled;
+            self.stats.teardown_cancelled_writes += outcome.cancelled_writes;
+            self.stats.teardown_reaped_ops += outcome.reaped;
+            if !outcome.timed_out {
+                return;
+            }
+            // 兜底：仍有在途 op 没等到终止 CQE。ring 关闭只是异步排队
+            // `io_ring_exit_work`，这些 op 之后仍可能读/写用户缓冲区；把分配
+            // 泄漏给进程生命周期（不归还 allocator）即可保证地址一直有效。
+            // 最坏每条中继 4 × 128 KiB = 512 KiB，只在清理超时的异常路径发生。
+            let leaked = self.buffers.len() as u64;
+            for buf in std::mem::take(&mut self.buffers) {
+                let _ = Box::leak(buf);
+            }
+            self.stats.teardown_leaked_buffers += leaked;
+            tracing::warn!(
+                target: "nfrp::io_uring",
+                leaked_buffers = leaked,
+                buffer_size = self.config.buffer_size,
+                cancelled = outcome.cancelled,
+                reaped = outcome.reaped,
+                "io_uring 中继放弃时等待在途操作终止超时，已泄漏缓冲区以避免内核异步 teardown 期间的 UAF"
+            );
         }
     }
 
@@ -924,10 +1125,10 @@ mod imp {
         if TEST_FORCE_REGISTER_ENOMEM.swap(false, Ordering::SeqCst) {
             return Err(io::Error::from_raw_os_error(libc::ENOMEM));
         }
-        // SAFETY: `iovecs` 指向调用方即将移入 `Relay::buffers` 的堆缓冲；字段
-        // 声明顺序保证 ring 先于 buffers drop，内核在 ring 存活期间持有这些
-        // 固定缓冲的 pin，直到 ring 关闭/注销。iovec 数组本身只在本调用期间
-        // 被内核读取拷贝。
+        // SAFETY: `iovecs` 指向即将移入 `Relay::buffers` 的堆缓冲。`Relay`
+        // 的 `Drop` 会在释放缓冲区前取消并等待所有在途 `READ_FIXED` /
+        // `WRITE_FIXED` 的终止 CQE（超时则泄漏缓冲区）；字段顺序另保证 ring
+        // 先于 buffers drop。iovec 数组本身只在本调用期间被内核读取拷贝。
         unsafe { ring.submitter().register_buffers(iovecs) }
     }
 
@@ -1703,6 +1904,333 @@ mod imp {
                     .expect_err("非法配置应失败");
                 assert!(matches!(err, UringRelayError::Setup(_)), "{err}");
             }
+        }
+
+        /// 设置 TCP socket 的 `SO_LINGER = {on=1, linger=0}`：随后 close 会发 RST
+        /// 而不是 FIN（用于制造 `ECONNRESET` 运行期错误路径）。
+        fn set_linger_zero(stream: &tokio::net::TcpStream) {
+            let linger = libc::linger {
+                l_onoff: 1,
+                l_linger: 0,
+            };
+            let rc = unsafe {
+                libc::setsockopt(
+                    stream.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_LINGER,
+                    (&linger as *const libc::linger).cast(),
+                    std::mem::size_of::<libc::linger>() as libc::socklen_t,
+                )
+            };
+            assert_eq!(
+                rc,
+                0,
+                "setsockopt(SO_LINGER): {}",
+                io::Error::last_os_error()
+            );
+        }
+
+        /// 设置一个整型 socket 选项（用于把发送/接收缓冲压小，制造阻塞写）。
+        fn set_sockopt_int(stream: &tokio::net::TcpStream, opt: libc::c_int, value: libc::c_int) {
+            let rc = unsafe {
+                libc::setsockopt(
+                    stream.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    opt,
+                    (&value as *const libc::c_int).cast(),
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                )
+            };
+            assert_eq!(rc, 0, "setsockopt({opt}): {}", io::Error::last_os_error());
+        }
+
+        /// x27：两个方向的读都还挂在 ring 上时丢弃 future（`tokio::time::timeout`
+        /// 触发 `Relay::drop`）。Linux 6.18 的 `io_uring_release()` 是异步的（只排队
+        /// `io_ring_exit_work`），所以 Drop 必须自己 ASYNC_CANCEL 并等到两条读的
+        /// 终止 CQE 才能释放缓冲区。fixed / plain × 1 / 2 槽位都覆盖。
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn abandoned_relay_cancels_and_reaps_pending_reads_before_buffers_drop() {
+            if IoUring::new(8).is_err() {
+                eprintln!("skip: 当前内核/环境不支持 io_uring");
+                return;
+            }
+            let _lock = ENV_LOCK.lock().await;
+            for fixed in [true, false] {
+                for slots in [1usize, 2] {
+                    let (a, b) = tcp_pair().await;
+                    let config = IoUringConfig {
+                        slots_per_direction: slots,
+                        buffer_size: 16 * 1024,
+                        fixed_buffers: fixed,
+                    };
+                    let mut stats = IoUringStats::default();
+                    let result = tokio::time::timeout(
+                        Duration::from_millis(120),
+                        relay_raw_fds(a.as_raw_fd(), b.as_raw_fd(), config, &mut stats),
+                    )
+                    .await;
+                    assert!(
+                        result.is_err(),
+                        "fixed={fixed} slots={slots}: 两侧都没发数据，relay 不应提前结束"
+                    );
+                    assert_eq!(stats.read_ops, 2, "fixed={fixed} slots={slots}");
+                    assert_eq!(
+                        stats.teardown_cancelled_ops, 2,
+                        "fixed={fixed} slots={slots}: 两条在途读都必须被取消"
+                    );
+                    assert_eq!(stats.teardown_cancelled_writes, 0);
+                    assert_eq!(
+                        stats.teardown_reaped_ops, 2,
+                        "fixed={fixed} slots={slots}: 必须在释放缓冲前收割两条读的终止 CQE"
+                    );
+                    assert_eq!(
+                        stats.teardown_leaked_buffers, 0,
+                        "fixed={fixed} slots={slots}: 取消应在超时内完成，无需泄漏缓冲"
+                    );
+                }
+            }
+        }
+
+        /// x27：运行期错误路径。客户端用 `SO_LINGER 0` 发 RST，relay 一个方向的
+        /// 读得到 `ECONNRESET` 并立刻返回 `Err(Runtime)`；此时另一个方向还挂着
+        /// 一条 poll-armed 的 READ_FIXED（对端不发数据）。`Relay::drop` 必须取消并
+        /// 收割这条在途读，之后才允许释放缓冲区。
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn reset_error_cancels_and_reaps_the_other_directions_pending_read() {
+            if IoUring::new(8).is_err() {
+                eprintln!("skip: 当前内核/环境不支持 io_uring");
+                return;
+            }
+            let _lock = ENV_LOCK.lock().await;
+            for fixed in [true, false] {
+                let (client, relay_a) = tcp_pair().await;
+                // backend 只保持连接、不读不写 ⇒ relay 在 backend 方向的读一直挂起。
+                let (relay_b, _backend) = tcp_pair().await;
+                set_linger_zero(&client);
+                drop(client);
+                let config = IoUringConfig {
+                    slots_per_direction: 2,
+                    buffer_size: 16 * 1024,
+                    fixed_buffers: fixed,
+                };
+                let mut stats = IoUringStats::default();
+                let result = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    relay_raw_fds(relay_a.as_raw_fd(), relay_b.as_raw_fd(), config, &mut stats),
+                )
+                .await
+                .expect("fixed={fixed}: RST 后 relay 应在超时内返回错误");
+                let err = result.expect_err("fixed={fixed}: 客户端 RST 应让 relay 返回运行期错误");
+                assert!(
+                    matches!(err, UringRelayError::Runtime(_)),
+                    "fixed={fixed}: 应为 Runtime 错误，实际 {err}"
+                );
+                assert_eq!(
+                    stats.teardown_cancelled_ops, 1,
+                    "fixed={fixed}: 另一方向那条在途读必须被取消"
+                );
+                assert_eq!(stats.teardown_cancelled_writes, 0);
+                assert_eq!(
+                    stats.teardown_reaped_ops, 1,
+                    "fixed={fixed}: 清理必须在释放缓冲前收割它"
+                );
+                assert_eq!(stats.teardown_leaked_buffers, 0, "fixed={fixed}");
+            }
+        }
+
+        /// x27：在途 **写** 的取消路径。把发送/接收缓冲压小、对端不读，让 relay 的
+        /// `WRITE_FIXED`/`WRITE` 卡在等待可写；随后丢弃 future。Drop 必须取消并
+        /// 收割这条在途写（以及另一方向挂起的读）后才释放缓冲区。
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn abandoned_relay_cancels_and_reaps_an_inflight_write() {
+            if IoUring::new(8).is_err() {
+                eprintln!("skip: 当前内核/环境不支持 io_uring");
+                return;
+            }
+            let _lock = ENV_LOCK.lock().await;
+            for fixed in [true, false] {
+                let (mut client, relay_a) = tcp_pair().await;
+                let (relay_b, backend) = tcp_pair().await;
+                set_sockopt_int(&relay_b, libc::SO_SNDBUF, 4096);
+                set_sockopt_int(&backend, libc::SO_RCVBUF, 4096);
+                let payload = sample_payload(4 * 1024 * 1024);
+                let writer = tokio::spawn(async move {
+                    let _ = client.write_all(&payload).await;
+                    // 保持 client 打开，直到测试 abort。
+                    std::future::pending::<()>().await;
+                });
+                let config = IoUringConfig {
+                    slots_per_direction: 1,
+                    buffer_size: 16 * 1024,
+                    fixed_buffers: fixed,
+                };
+                let mut stats = IoUringStats::default();
+                let result = tokio::time::timeout(
+                    Duration::from_millis(300),
+                    relay_raw_fds(relay_a.as_raw_fd(), relay_b.as_raw_fd(), config, &mut stats),
+                )
+                .await;
+                assert!(
+                    result.is_err(),
+                    "fixed={fixed}: 对端不读时应卡在写，不能提前结束"
+                );
+                assert!(
+                    stats.write_ops >= 2,
+                    "fixed={fixed}: 应已写出多块并卡住，write_ops={}",
+                    stats.write_ops
+                );
+                assert!(
+                    stats.teardown_cancelled_writes >= 1,
+                    "fixed={fixed}: 被取消的在途 op 应包含写，cancelled={} writes={}",
+                    stats.teardown_cancelled_ops,
+                    stats.teardown_cancelled_writes
+                );
+                assert_eq!(
+                    stats.teardown_reaped_ops, stats.teardown_cancelled_ops,
+                    "fixed={fixed}: 每个被取消的在途 op 都要在释放缓冲前收割终止 CQE"
+                );
+                assert_eq!(stats.teardown_leaked_buffers, 0, "fixed={fixed}");
+                writer.abort();
+                let _ = writer.await;
+                drop(backend);
+            }
+        }
+
+        /// x27 压测：数据持续双向流动时在 0.2–1.4 ms 的随机窗口里反复丢弃 future，
+        /// 覆盖读/写/部分写/Ready/完成事件已到但尚未处理等各种在途状态。每一轮
+        /// 都必须满足：取消数 == 释放缓冲前收割到的终止 CQE 数、缓冲区零泄漏。
+        ///
+        /// （窗口实际取 2–8 ms：tokio 定时器粒度约 1 ms，太短的窗口只会命中
+        /// “两条读刚提交”这一种状态。）
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn stress_abandoned_relays_cancel_and_reap_all_inflight_ops_before_buffer_release() {
+            if IoUring::new(8).is_err() {
+                eprintln!("skip: 当前内核/环境不支持 io_uring");
+                return;
+            }
+            let _lock = ENV_LOCK.lock().await;
+            let rounds = 100usize;
+            let mut cancelled_total = 0u64;
+            let mut reaped_total = 0u64;
+            let mut cancelled_writes_total = 0u64;
+            let mut write_ops_total = 0u64;
+            for round in 0..rounds {
+                let fixed = round % 2 == 0;
+                let slots = 1 + (round % 2);
+                let (mut client, relay_a) = tcp_pair().await;
+                let (relay_b, mut backend) = tcp_pair().await;
+                let chunk = sample_payload(16 * 1024 + round % 13);
+                let writer = tokio::spawn(async move {
+                    loop {
+                        if client.write_all(&chunk).await.is_err() {
+                            break;
+                        }
+                    }
+                    let _ = client.shutdown().await;
+                });
+                let reader = tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8 * 1024];
+                    loop {
+                        match backend.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => {}
+                        }
+                    }
+                });
+                let config = IoUringConfig {
+                    slots_per_direction: slots,
+                    buffer_size: 16 * 1024,
+                    fixed_buffers: fixed,
+                };
+                let mut stats = IoUringStats::default();
+                // tokio 定时器粒度约 1 ms；2–8 ms 的窗口让部分轮次在取消前已经
+                // 完成过若干次读/写，从而覆盖比“两条读刚提交”更多的状态。
+                let window = Duration::from_millis(2 + (round as u64 % 7));
+                let result = tokio::time::timeout(
+                    window,
+                    relay_raw_fds(relay_a.as_raw_fd(), relay_b.as_raw_fd(), config, &mut stats),
+                )
+                .await;
+                assert!(
+                    result.is_err(),
+                    "round {round}: 没有半关闭，relay 不应提前结束"
+                );
+                assert_eq!(
+                    stats.teardown_cancelled_ops, stats.teardown_reaped_ops,
+                    "round {round} (fixed={fixed}, slots={slots}): cancelled={} reaped={}",
+                    stats.teardown_cancelled_ops, stats.teardown_reaped_ops
+                );
+                assert_eq!(
+                    stats.teardown_leaked_buffers, 0,
+                    "round {round} (fixed={fixed}, slots={slots}): 取消不应超时"
+                );
+                cancelled_total += stats.teardown_cancelled_ops;
+                reaped_total += stats.teardown_reaped_ops;
+                cancelled_writes_total += stats.teardown_cancelled_writes;
+                write_ops_total += stats.write_ops;
+                writer.abort();
+                let _ = writer.await;
+                reader.abort();
+                let _ = reader.await;
+            }
+            assert!(
+                cancelled_total >= rounds as u64,
+                "每轮取消时至少有一个在途 op，实际共 {cancelled_total}"
+            );
+            assert_eq!(cancelled_total, reaped_total);
+            assert!(write_ops_total > 0, "压测应实际发生过写操作");
+            assert!(
+                cancelled_writes_total > 0,
+                "压测应至少取消过一条在途写；write_ops={write_ops_total}"
+            );
+            eprintln!(
+                "x27 stress: {rounds} rounds, cancelled={cancelled_total}, reaped={reaped_total}, \
+                 cancelled_writes={cancelled_writes_total}, write_ops={write_ops_total}"
+            );
+        }
+
+        /// x27：清理超时的兜底路径。往 `outstanding` 里放一个没有对应请求的假
+        /// `user_data`（`ASYNC_CANCEL` 只会回 `-ENOENT`，永远等不到原始终止 CQE），
+        /// 模拟“取消后 [`TEARDOWN_WAIT`] 内仍收不齐 CQE”。此时绝不能释放缓冲区，
+        /// 必须走泄漏兜底并在 `IoUringStats` 里如实反映。
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn teardown_timeout_leaks_buffers_instead_of_freeing_them() {
+            if IoUring::new(8).is_err() {
+                eprintln!("skip: 当前内核/环境不支持 io_uring");
+                return;
+            }
+            let _lock = ENV_LOCK.lock().await;
+            let (a, b) = tcp_pair().await;
+            let mut stats = IoUringStats::default();
+            let mut relay = Relay::new(
+                a.as_raw_fd(),
+                b.as_raw_fd(),
+                IoUringConfig {
+                    slots_per_direction: 1,
+                    buffer_size: 1024,
+                    fixed_buffers: false,
+                },
+                &mut stats,
+            )
+            .expect("建立 ring 失败");
+            assert_eq!(relay.buffers.len(), 2);
+            // 伪造“已 push 进 SQ、但永远等不到终止 CQE”的在途请求。
+            relay.outstanding.push(0xdead_beef);
+            let started = std::time::Instant::now();
+            drop(relay);
+            assert!(
+                started.elapsed() >= TEARDOWN_WAIT,
+                "必须等满 TEARDOWN_WAIT 才放弃，实际 {:?}",
+                started.elapsed()
+            );
+            assert_eq!(stats.teardown_cancelled_ops, 1);
+            assert_eq!(stats.teardown_cancelled_writes, 0);
+            assert_eq!(stats.teardown_reaped_ops, 0);
+            assert_eq!(
+                stats.teardown_leaked_buffers, 2,
+                "超时后必须泄漏全部缓冲区，不能释放仍可能被内核访问的内存"
+            );
+            drop((a, b));
         }
     }
 }
