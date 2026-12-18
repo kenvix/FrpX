@@ -528,10 +528,13 @@ fn parse_bind_ip(host: &str) -> Option<std::net::IpAddr> {
 ///
 /// WSL1 的 `uname -r` 形如 `4.4.0-26100-Microsoft`；WSL2 形如
 /// `6.18.54.1-microsoft-standard-WSL2`（更老的内核也带 `microsoft-standard`）。
-/// 只有 WSL1 沿用 Windows 的 **TCP** socket 语义（mio 给 TCP listener 设了
-/// `SO_REUSEADDR`）—— 通配 + 同端口具体地址可以共存；UDP 监听没有这个选项，
-/// 见 [`wildcard_and_specific_can_coexist`]。原生 Linux / WSL2 上两个活着的
-/// TCP listener 仍会 `EADDRINUSE`。
+/// WSL1 沿用 Windows 套接字栈，但 **TCP 与 UDP 的结论不同**：
+/// * TCP：mio 给 listener 设了 `SO_REUSEADDR`，通配 + 同端口具体地址两个
+///   方向都能共存；
+/// * UDP：裸 bind，Round 20 实测只有「具体先、通配后」可以，反向 `EACCES`
+///   （见 [`wildcard_covers_on`] 与 [`bind_hosts_overlap_on`]）。
+///
+/// 原生 Linux / WSL2 上两者都 `EADDRINUSE`。
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn kernel_release_is_wsl1(release: &str) -> bool {
     let release = release.trim().to_ascii_lowercase();
@@ -542,11 +545,9 @@ fn kernel_release_is_wsl1(release: &str) -> bool {
 
 /// 当前 Linux 内核是不是 WSL1（读 `/proc/sys/kernel/osrelease`，结果缓存）。
 ///
-/// 只用于让 [`wildcard_and_specific_can_coexist`] 在 WSL1 上沿用 Windows 的
-/// TCP 套接字语义：Round 18 在 WSL1 `4.4.0-26100-Microsoft` 实测
-/// `0.0.0.0:P` 与 `127.0.0.1:P` 两个方向都能同时 listen（WSL2 6.18 则不行）。
-/// Round 19：UDP 监听没有 `SO_REUSEADDR`，WSL1 上并不总能共存（见
-/// [`wildcard_and_specific_can_coexist`]）。
+/// 用于选择 [`BindPlatform::Wsl1`]：TCP 两个方向都能同时 listen（Round 18
+/// 实测），UDP 则按启动 bind 顺序判定（Round 19/20，见
+/// [`bind_hosts_overlap_on`]）；WSL2 6.18 两者都冲突。
 #[cfg(target_os = "linux")]
 fn linux_running_on_wsl1() -> bool {
     static WSL1: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -559,21 +560,27 @@ fn linux_running_on_wsl1() -> bool {
 
 /// 当前进程所在平台的 socket bind 语义（规则判定与测试共用）。
 ///
-/// 拆成独立枚举而不是散落的 `cfg!`，是为了把「平台 × 传输层」整张规则表
-/// 抽成纯函数 [`wildcard_and_specific_can_coexist_on`]，这样在 Windows /
-/// WSL1 / macOS 任意一台机器上都能断言所有分支，而不只是当前主机那一行。
+/// 拆成独立枚举而不是散落的 `cfg!`，是为了把「平台 × 传输层（× WSL1 UDP
+/// 的 bind 顺序）」整张规则表抽成纯函数，这样在 Windows / WSL1 / macOS
+/// 任意一台机器上都能断言所有分支，而不只是当前主机那一行。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 // 规则表按所有平台枚举；当前 target 只会构造其中一支（Linux 上是 Wsl1 /
-// LinuxLike，Windows 上只有 Windows，macOS/BSD 上是 BsdLike），其余变体仍
-// 保留给纯函数单测与 `current_bind_platform` 的对照断言用。
+// LinuxLike，Windows 上只有 Windows，macOS 上是 MacOsLike，*BSD 上是
+// BsdV6Only），其余变体仍保留给纯函数单测与 `current_bind_platform` 的对照
+// 断言用。
 #[allow(dead_code)]
 enum BindPlatform {
     /// 原生 Windows 套接字栈。
     Windows,
     /// WSL1：Linux 用户态，但 socket 走 Windows 套接字栈。
     Wsl1,
-    /// macOS / iOS / *BSD：Darwin 及 BSD 的 `SO_REUSEADDR` 语义。
-    BsdLike,
+    /// macOS / iOS（XNU）：TCP 因 `SO_REUSEADDR` 允许通配 + 具体共存；
+    /// `net.inet6.ip6.v6only` 默认 0，`::` 是双栈，UDP 上也会占住 IPv4。
+    MacOsLike,
+    /// FreeBSD / NetBSD / OpenBSD / DragonFly：TCP 同样因 `SO_REUSEADDR`
+    /// 允许通配 + 具体共存；但 `net.inet6.ip6.v6only` 默认 1，UDP 的 `::`
+    /// 只占 IPv6，可与同端口 IPv4 通配/具体地址共存。
+    BsdV6Only,
     /// 原生 Linux / WSL2，以及没有实测数据的未知平台（保守按冲突处理）。
     LinuxLike,
 }
@@ -593,15 +600,15 @@ fn current_bind_platform() -> BindPlatform {
     }
     #[cfg(all(unix, not(target_os = "linux")))]
     {
-        if cfg!(any(
-            target_os = "macos",
-            target_os = "ios",
+        if cfg!(any(target_os = "macos", target_os = "ios")) {
+            BindPlatform::MacOsLike
+        } else if cfg!(any(
             target_os = "freebsd",
             target_os = "netbsd",
             target_os = "openbsd",
             target_os = "dragonfly",
         )) {
-            BindPlatform::BsdLike
+            BindPlatform::BsdV6Only
         } else {
             BindPlatform::LinuxLike
         }
@@ -612,13 +619,14 @@ fn current_bind_platform() -> BindPlatform {
     }
 }
 
-/// 通配地址 + 同端口具体地址是否可以同时 bind —— **按传输层区分**。
+/// 通配地址 + 同端口具体地址是否**无条件**可以同时 bind（两个方向都行）——
+/// 按传输层区分。当前平台版本（只有规则对照与单测会调用；实际预检走
+/// [`bind_hosts_overlap_on`]，因为 WSL1 的 UDP 还与 bind 顺序有关）。
 ///
 /// Round 19 审计发现：旧规则把 TCP 的 `SO_REUSEADDR` 宽松结论照抄到 UDP，
 /// 但 mio 只给 `TcpListener::bind` 设 `SO_REUSEADDR`（`mio::net::UdpSocket::bind`
 /// 是裸 bind）。UDP 监听（QUIC / KCP / p2p / NLink QUIC / UDP 代理）都没有
-/// 这个选项，于是 WSL1 / macOS / BSD 上 `--check` 放行的「通配 + 具体同端口」
-/// 会在启动 bind 时失败。
+/// 这个选项。
 ///
 /// TCP（Unix 上 mio 设了 `SO_REUSEADDR`）：
 /// * Windows / WSL1（Windows 套接字栈）：允许（Round 16/18 实测）；
@@ -629,17 +637,21 @@ fn current_bind_platform() -> BindPlatform {
 ///
 /// UDP（裸 bind，无 `SO_REUSEADDR`）：
 /// * Windows：允许（Windows 默认不要求 `SO_REUSEADDR`，Round 16/18 实测）；
-/// * WSL1：不总是允许 —— Round 19 在 WSL1 `4.4.0-26100-Microsoft` 实测
-///   `0.0.0.0` 先 bind、再 bind `127.0.0.1` 同端口会 `EACCES`；反向（具体先、
-///   通配后）虽能成功，但 startup 的 bind 顺序不固定（NLink QUIC 先于
-///   KCP / p2p），不能赌顺序，因此预检一律按冲突处理；
+/// * WSL1：**不是无条件允许** —— Round 20 在 WSL1 `4.4.0-26100-Microsoft`
+///   复核：`127.0.0.1` 先 bind、`0.0.0.0` 后 bind 可以；`0.0.0.0` 先 bind
+///   再 bind `127.0.0.1` 会 `EACCES`。因此这里返回 `false`，真实判定按
+///   bind 顺序走 [`bind_hosts_overlap_on`]；
 /// * macOS / BSD / 原生 Linux / WSL2：不允许（UDP socket 没设 `SO_REUSEADDR`，
 ///   通配已占住同端口具体地址）。
+#[cfg_attr(not(test), allow(dead_code))]
 fn wildcard_and_specific_can_coexist(transport: ListenerTransport) -> bool {
     wildcard_and_specific_can_coexist_on(current_bind_platform(), transport)
 }
 
 /// [`wildcard_and_specific_can_coexist`] 的纯规则表（平台显式传入，可跨平台单测）。
+///
+/// WSL1 的 UDP 对 bind 顺序敏感（见 [`bind_hosts_overlap_on`]），所以这里
+/// 只表示「两个方向都允许」；WSL1 返回 `false`，但「具体先」那一半仍合法。
 fn wildcard_and_specific_can_coexist_on(
     platform: BindPlatform,
     transport: ListenerTransport,
@@ -647,43 +659,48 @@ fn wildcard_and_specific_can_coexist_on(
     match transport {
         ListenerTransport::Tcp => matches!(
             platform,
-            BindPlatform::Windows | BindPlatform::Wsl1 | BindPlatform::BsdLike
+            BindPlatform::Windows
+                | BindPlatform::Wsl1
+                | BindPlatform::MacOsLike
+                | BindPlatform::BsdV6Only
         ),
         // 只有 Windows 的 UDP bind 不需要 SO_REUSEADDR 也能让通配 + 具体共存。
         ListenerTransport::Udp => matches!(platform, BindPlatform::Windows),
     }
 }
 
-/// 冲突平台（原生 Linux / WSL2 等）：`wildcard` 是通配地址时，是否与同端口
-/// `other`（IP 或 `localhost`）冲突。
+/// `platform` 上通配地址 `wildcard` 是否会占住同端口的 `other`（IP 或
+/// `localhost`）。
 ///
-/// `0.0.0.0` 只覆盖 IPv4；Linux 默认双栈（`net.ipv6.bindv6only=0`）的 `::`
-/// 连 IPv4 也一起占，保守把两个族都算进覆盖范围。其它域名无法静态解析；
-/// 只对 `localhost` 作确定判断（至少有一个回环地址，通配会把本族回环占住）。
-fn wildcard_and_specific_conflict(a: &str, b: &str) -> bool {
+/// `0.0.0.0` 只覆盖 IPv4。`::` 的覆盖范围取决于默认 `IPV6_V6ONLY`：
+/// * macOS / iOS（XNU `ip6_v6only = 0`）、Linux / WSL2 / WSL1（默认双栈）：
+///   `::` 连 IPv4 也一起占，IPv4 具体地址与 `0.0.0.0` 都受影响；
+/// * FreeBSD / NetBSD / OpenBSD / DragonFly（默认 `net.inet6.ip6.v6only = 1`）：
+///   `::` 只占 IPv6，可与同端口 IPv4 通配/具体地址共存（Round 20）。
+///
+/// 其它域名无法静态解析；只对 `localhost` 作确定判断（至少有一个回环地址，
+/// 通配会把本族回环占住）。
+fn wildcard_covers_on(platform: BindPlatform, wildcard: &str, other: &str) -> bool {
     use std::net::IpAddr;
-    let wild = |wildcard: &str, other: &str| {
-        let Some(wc) = parse_bind_ip(wildcard) else {
-            return false;
-        };
-        if !wc.is_unspecified() {
-            return false;
-        }
-        match (wc, parse_bind_ip(other)) {
-            (IpAddr::V4(_), Some(ip)) => ip.is_ipv4(),
-            (IpAddr::V6(_), Some(_)) => true,
-            (_, None) => other == "localhost",
-        }
+    let Some(wc) = parse_bind_ip(wildcard) else {
+        return false;
     };
-    wild(a, b) || wild(b, a)
+    if !wc.is_unspecified() {
+        return false;
+    }
+    match (wc, parse_bind_ip(other)) {
+        (IpAddr::V4(_), Some(ip)) => ip.is_ipv4(),
+        (IpAddr::V6(_), Some(ip)) => !matches!(platform, BindPlatform::BsdV6Only) || ip.is_ipv6(),
+        (_, None) => other == "localhost",
+    }
 }
 
-/// 通配地址 + 同端口具体地址是否冲突。
-///
-/// 该传输层在当前平台允许共存（见 [`wildcard_and_specific_can_coexist`]）时
-/// 一律放行；否则按 [`wildcard_and_specific_conflict`] 的通配覆盖范围判定。
-fn wildcard_overlap(a: &str, b: &str, transport: ListenerTransport) -> bool {
-    !wildcard_and_specific_can_coexist(transport) && wildcard_and_specific_conflict(a, b)
+/// `platform` 上两个地址同端口是否因为通配覆盖而冲突（**对称**，不区分
+/// bind 顺序）。顺序不敏感的场合（TCP、UDP 的 Windows / macOS / BSD / Linux
+/// 规则）直接用；WSL1 UDP 的「具体先、通配后」方向也等于它（此时 `::`
+/// 仍是双栈）。
+fn wildcard_and_specific_conflict_on(platform: BindPlatform, a: &str, b: &str) -> bool {
+    wildcard_covers_on(platform, a, b) || wildcard_covers_on(platform, b, a)
 }
 
 /// 两个监听口在同一端口上是否会真正冲突。
@@ -692,24 +709,34 @@ fn wildcard_overlap(a: &str, b: &str, transport: ListenerTransport) -> bool {
 /// * 同一个具体 IP / 同一个省略地址 ⇒ 冲突；
 /// * 不同具体 IP（`127.0.0.1` vs `127.0.0.2`，或 IPv4 与 IPv6 具体地址）⇒
 ///   不冲突（TCP/UDP 都可共存，Linux 与 Windows 实测）；
-/// * 通配地址 vs 同端口具体地址（`0.0.0.0` vs `127.0.0.1`）⇒ 看平台**和传输层**
-///   （详见 [`wildcard_and_specific_can_coexist`]）：
+/// * 通配地址 vs 同端口其它地址 ⇒ 看平台、传输层，WSL1 UDP 还看 bind 顺序：
 ///   - TCP：Windows / WSL1 / macOS / BSD 允许；原生 Linux / WSL2 冲突
 ///     （Round 17 在 WSL2 kernel 6.18 实测 TCP listener 即使带
 ///     `SO_REUSEADDR`，两个活监听同端口仍 `EADDRINUSE`；`SO_REUSEADDR`
 ///     只帮 `TIME_WAIT`）；
-///   - UDP：只有 Windows 允许；WSL1 / macOS / BSD / 原生 Linux / WSL2 都冲突
-///     —— UDP 监听没有 `SO_REUSEADDR`（Round 19：WSL1 上通配先 bind 再 bind
-///     具体地址会 `EACCES`；Round 18 的 macOS/BSD 结论只对 TCP 成立）。
-///     `0.0.0.0` 覆盖 IPv4 具体地址；Linux 默认双栈（`net.ipv6.bindv6only=0`）
-///     的 `::` 连 IPv4 也覆盖。启动顺序不固定（NLink QUIC 先 bind、KCP/p2p/
-///     标准 QUIC 后 bind；vhost 可能先于 dashboard / metrics bind），所以不能
-///     赌“具体先 bind 就能成功”。
+///   - UDP：
+///     * Windows 全部允许；
+///     * WSL1 **方向敏感**：只允许「具体先、通配后」（startup 先 bind NLink
+///       QUIC、后 bind p2p / 标准 QUIC / KCP），通配先会 `EACCES`；先绑
+///       `::` 也会挡住后面的 IPv4 / IPv6 监听，而先绑 `0.0.0.0` 再绑 `::`
+///       在 WSL1 上可以（Round 19/20 实测）；
+///     * macOS（v6only=0）与 Linux / WSL2（v6only=0）：通配会占住同端口，
+///       `::` 双栈连 IPv4 一起覆盖，两个方向都冲突；
+///     * FreeBSD / NetBSD / OpenBSD / DragonFly（v6only=1）：`::` 只占 IPv6，
+///       与 IPv4 通配地址、IPv4 具体地址可同端口共存；同族通配 + 具体仍冲突。
 /// * `localhost` 与回环 IP 视为同一地址；其它域名无法静态确定，按不同地址
 ///   处理（宁可让 bind 自己报冲突，也不误拒合法配置）。
-fn bind_hosts_overlap(a: &str, b: &str, transport: ListenerTransport) -> bool {
-    let a = normalized_bind_host(a);
-    let b = normalized_bind_host(b);
+///
+/// `earlier` / `later` 的先后只在 WSL1 的 UDP 上有意义：调用方必须按
+/// **真实 bind 顺序**传入（见 [`validate`] 里的 `udp_ports`）。
+fn bind_hosts_overlap_on(
+    platform: BindPlatform,
+    earlier: &str,
+    later: &str,
+    transport: ListenerTransport,
+) -> bool {
+    let a = normalized_bind_host(earlier);
+    let b = normalized_bind_host(later);
     if a.is_empty() || b.is_empty() {
         return a == b;
     }
@@ -725,15 +752,38 @@ fn bind_hosts_overlap(a: &str, b: &str, transport: ListenerTransport) -> bool {
     if same_address {
         return true;
     }
-    // Round 19：平台规则按传输层区分 —— TCP 在 Unix 上有 mio 的 SO_REUSEADDR，
-    // 而 UDP 没有。调用方按 tcp_ports / udp_ports 分别传 transport。
-    wildcard_overlap(&a, &b, transport)
+    // Round 19/20：平台规则按传输层区分 —— TCP 在 Unix 上有 mio 的
+    // SO_REUSEADDR，而 UDP 没有；WSL1 的 UDP 还要按 bind 顺序判定。
+    match transport {
+        ListenerTransport::Tcp => {
+            !wildcard_and_specific_can_coexist_on(platform, ListenerTransport::Tcp)
+                && wildcard_and_specific_conflict_on(platform, &a, &b)
+        }
+        ListenerTransport::Udp => match platform {
+            BindPlatform::Windows => false,
+            // WSL1：只有「先 bind 的地址是通配」时才会挡住后 bind 的监听；
+            // 「具体先、通配后」可以，先 `0.0.0.0` 再 `::` 也可以。
+            BindPlatform::Wsl1 => wildcard_covers_on(platform, &a, &b),
+            BindPlatform::MacOsLike | BindPlatform::BsdV6Only | BindPlatform::LinuxLike => {
+                wildcard_and_specific_conflict_on(platform, &a, &b)
+            }
+        },
+    }
+}
+
+/// [`bind_hosts_overlap_on`] 的当前平台版本；`earlier` 是先 bind 的监听。
+fn bind_hosts_overlap(earlier: &str, later: &str, transport: ListenerTransport) -> bool {
+    bind_hosts_overlap_on(current_bind_platform(), earlier, later, transport)
 }
 
 fn hostname_overlaps_ip(hostname: &str, ip: std::net::IpAddr) -> bool {
     hostname == "localhost" && ip.is_loopback()
 }
 
+/// 按列表顺序比较：`listeners[i]` 先 bind、`listeners[i + 1..]` 后 bind。
+///
+/// WSL1 的 UDP 判定依赖这个顺序，所以 `udp_ports` 必须按 startup.rs 的真实
+/// bind 顺序构造（NLink QUIC → p2p → 标准 QUIC → KCP）；TCP 顺序无关。
 fn check_listener_collisions(listeners: &[BoundPort], transport: ListenerTransport) -> Result<()> {
     for (i, a) in listeners.iter().enumerate() {
         for b in &listeners[i + 1..] {
@@ -779,13 +829,17 @@ fn validate(cfg: &ServerConfig) -> Result<()> {
     // 这些口撞在一起时只有一个能抢到端口，另一个在 bind 时报"地址被占用"，
     // 错误信息完全指不到配置上（尤其是 KCP / QUIC：绑不上只表现为客户端连不上）。
     //
-    // 地址重叠按「平台 × 传输层」区分（Round 17/18/19）：
+    // 地址重叠按「平台 × 传输层（× WSL1 UDP 的 bind 顺序）」区分
+    // （Round 17/18/19/20）：
     //   * TCP：Windows、WSL1（Windows 套接字栈）与 macOS/BSD 允许通配 + 具体
     //     同端口；原生 Linux / WSL2 不允许（WSL2 实测 TCP listener 即使带
     //     SO_REUSEADDR 也会 EADDRINUSE）。
-    //   * UDP：只有 Windows 允许 —— mio 只给 TCP 设 SO_REUSEADDR，所有 UDP
-    //     监听都是裸 bind，WSL1 / macOS / BSD 与 Linux / WSL2 都会冲突。
-    // 通配地址覆盖同端口同族具体地址（`::` 双栈时连 IPv4 也覆盖）。
+    //   * UDP：Windows 全部允许；WSL1 只允许「具体先、通配后」（startup 先
+    //     bind NLink QUIC、后 bind p2p / 标准 QUIC / KCP），通配 NLink 先会
+    //     挡住后面的具体地址；macOS 与 Linux / WSL2（v6only=0）两个方向都
+    //     冲突，`::` 双栈还覆盖 IPv4；FreeBSD / NetBSD / OpenBSD / DragonFly
+    //     （v6only=1）的 `::` 只占 IPv6，可与 IPv4 通配/具体地址同端口共存。
+    //     详见 [`bind_hosts_overlap_on`]。
     // 与 startup.rs 同口径：显式 `0` 的 `quic_bind_port` 等价于未配置
     // （不启用独立 QUIC 端口）；`transport_protocol = quic` 时才回落到
     // `bindPort` 的同名 UDP 口。漏掉 `> 0` 过滤会让 `quicBindPort = 0` +
@@ -864,20 +918,11 @@ fn validate(cfg: &ServerConfig) -> Result<()> {
         });
     }
 
+    // **顺序必须与 startup.rs 的真实 bind 顺序一致**：WSL1 的 UDP 规则是
+    // directional 的（先绑通配会挡住后绑的具体地址，反之可以），而
+    // `check_listener_collisions` 把列表里靠前的当「先 bind」。startup.rs：
+    // NLink QUIC :566 → p2p :746 → 标准 QUIC :882 → KCP :931。
     let mut udp_ports: Vec<BoundPort> = Vec::new();
-    for (name, port) in [
-        ("p2p_port", cfg.p2p_port),
-        ("kcp_bind_port", cfg.kcp_bind_port),
-        (quic_name, quic_port),
-    ] {
-        if let Some(p) = port.filter(|p| *p != 0) {
-            udp_ports.push(BoundPort {
-                name,
-                host: cfg.bind_addr.clone(),
-                port: p,
-            });
-        }
-    }
     if let Some(addr) = nlink_quic_listen_addr(cfg)? {
         if addr.port() != 0 {
             udp_ports.push(BoundPort {
@@ -887,11 +932,25 @@ fn validate(cfg: &ServerConfig) -> Result<()> {
             });
         }
     }
+    for (name, port) in [
+        ("p2p_port", cfg.p2p_port),
+        (quic_name, quic_port),
+        ("kcp_bind_port", cfg.kcp_bind_port),
+    ] {
+        if let Some(p) = port.filter(|p| *p != 0) {
+            udp_ports.push(BoundPort {
+                name,
+                host: cfg.bind_addr.clone(),
+                port: p,
+            });
+        }
+    }
 
     // 同一传输层内，只有真正会抢同一个 bind 的同号端口才算冲突（跨层同号
-    // 允许）。地址重叠规则按平台**和传输层**区分：TCP 在 Windows / WSL1 /
-    // macOS / BSD 允许通配 + 具体共存；UDP 只有 Windows 允许。其余情况按
-    // 通配覆盖同族（双栈 `::` 还覆盖 IPv4）地址判冲突。
+    // 允许）。地址重叠规则见 [`bind_hosts_overlap_on`]：TCP 在 Windows /
+    // WSL1 / macOS / BSD 允许通配 + 具体共存；UDP 只有 Windows 无条件允许，
+    // WSL1 按上面的真实 bind 顺序判定，macOS/Linux 按通配覆盖判定，v6only=1
+    // 的 BSD 只让 `::` 覆盖 IPv6。
     check_listener_collisions(&tcp_ports, ListenerTransport::Tcp)?;
     check_listener_collisions(&udp_ports, ListenerTransport::Udp)?;
     if cfg.max_total_conns > 0 && cfg.max_conns_per_client > cfg.max_total_conns {
@@ -1604,16 +1663,15 @@ mod tests {
         }
     }
 
-    /// Round 16/17/18/19：通配地址 + 同端口具体地址的冲突规则按**平台 × 传输层**
-    /// 区分。本用例全是 UDP 监听：
+    /// Round 16/17/18/19/20：通配地址 + 同端口具体地址的 UDP 冲突规则按
+    /// **平台 × 传输层 × bind 顺序** 区分。本用例都是 NLink QUIC（startup
+    /// 先 bind）与 KCP（用 `bind_addr`，后 bind）搭同一端口：
     ///
-    /// * Windows：允许（Windows 默认不要求 `SO_REUSEADDR`）；
-    /// * WSL1 / macOS / BSD / 原生 Linux / WSL2：冲突 —— 服务端所有 UDP 监听
-    ///   都是 `tokio::net::UdpSocket::bind`，mio 不会给 UDP 设 `SO_REUSEADDR`
-    ///   （只有 TCP listener 设）。Round 19 在 WSL1 `4.4.0-26100-Microsoft`
-    ///   实测 `0.0.0.0` 先 bind 后 `127.0.0.1` 同端口 `EACCES`；macOS/BSD 无
-    ///   `SO_REUSEADDR` 时同样 EADDRINUSE。NLink QUIC 先于 KCP/p2p/标准 QUIC
-    ///   bind，所以不能赌“具体先 bind 就能成功”。
+    /// * Windows：两个方向都允许（Windows 默认不要求 `SO_REUSEADDR`）；
+    /// * WSL1：只允许「具体 NLink 先、通配 bindAddr 后」（Round 20 实测
+    ///   `127.0.0.1` → `0.0.0.0` 成功）；「通配 NLink 先、具体后」`EACCES`；
+    /// * macOS / BSD / 原生 Linux / WSL2：两个方向都冲突（UDP 裸 bind，无
+    ///   `SO_REUSEADDR`；macOS / Linux 的 `::` 还是双栈）。
     ///
     /// 复现配置：`bindAddr = 127.0.0.1, kcpBindPort = 18421` +
     /// `[nlink] enable = true, features = ["quic"], quic_listen = "0.0.0.0:18421"`。
@@ -1630,9 +1688,11 @@ mod tests {
             c
         }
 
-        // 通配 NLink QUIC（先 bind） + 具体 KCP（后 bind）。
+        let platform = current_bind_platform();
+
+        // 通配 NLink QUIC（先 bind） + 具体 KCP（后 bind）：只有 Windows 允许。
         let c = with_pair("127.0.0.1", "0.0.0.0:18421", 18421);
-        if wildcard_and_specific_can_coexist(ListenerTransport::Udp) {
+        if platform == BindPlatform::Windows {
             assert!(
                 validate(&c).is_ok(),
                 "Windows 允许 UDP 通配 + 具体同端口：{:?}",
@@ -1640,7 +1700,9 @@ mod tests {
             );
         } else {
             let e = validate(&c)
-                .expect_err("Unix UDP 没设 SO_REUSEADDR，通配会占住同端口具体地址，预检必须报冲突")
+                .expect_err(
+                    "WSL1/Linux/macOS/BSD 上通配先 bind 会挡住同端口具体地址，预检必须报冲突",
+                )
                 .to_string();
             assert!(
                 e.contains("nlink.quic_listen") && e.contains("kcp_bind_port"),
@@ -1648,18 +1710,19 @@ mod tests {
             );
         }
 
-        // 具体 NLink QUIC + 通配 bindAddr 上的 KCP（反向）。Linux 上反向
-        // 单独看可能成功，但 startup 的 bind 顺序不保证，仍必须按冲突处理。
+        // 具体 NLink QUIC（先 bind） + 通配 bindAddr 上的 KCP（后 bind）：
+        // Windows 与 WSL1 可以（WSL1 的 bind 顺序固定为 NLink 在前）；
+        // Linux/WSL2/macOS/BSD 上反向也会 EADDRINUSE。
         let c = with_pair("0.0.0.0", "127.0.0.1:18422", 18422);
-        if wildcard_and_specific_can_coexist(ListenerTransport::Udp) {
+        if matches!(platform, BindPlatform::Windows | BindPlatform::Wsl1) {
             assert!(
                 validate(&c).is_ok(),
-                "Windows 允许 UDP 通配 + 具体同端口：{:?}",
+                "Windows/WSL1 允许具体 NLink 先、通配 KCP 后：{:?}",
                 validate(&c).err()
             );
         } else {
             let e = validate(&c)
-                .expect_err("Unix UDP 上通配 bindAddr 与具体 NLink QUIC 同端口必须报冲突")
+                .expect_err("Linux/macOS/BSD 上具体先、通配后仍会 EADDRINUSE")
                 .to_string();
             assert!(
                 e.contains("nlink.quic_listen") && e.contains("kcp_bind_port"),
@@ -1668,20 +1731,96 @@ mod tests {
         }
     }
 
-    /// Round 17/18/19：通配 + 同端口具体地址的规则按「平台 × 传输层」区分。
-    ///
-    /// * 原始 Linux 语义（冲突）：同族具体地址（以及默认双栈的 `::` 对 IPv4）
-    ///   都被通配占住；
-    /// * TCP 在 Windows / WSL1 / macOS / BSD 允许通配 + 具体共存；
-    /// * UDP 只有 Windows 允许（Unix UDP 没有 SO_REUSEADDR）。
+    /// Round 17/18/19/20：通配 + 同端口具体地址的规则按「平台 × 传输层 ×
+    /// （WSL1 UDP 的）bind 顺序」区分。显式传入 `BindPlatform`，任意主机都能
+    /// 断言全部分支；真实内核行为由后面的 `#[cfg(...)]` 真 bind 测试兜底。
     #[test]
     fn wildcard_overlap_follows_platform_bind_semantics() {
-        for transport in [ListenerTransport::Tcp, ListenerTransport::Udp] {
-            let coexist = wildcard_and_specific_can_coexist(transport);
+        use BindPlatform::{BsdV6Only, LinuxLike, MacOsLike, Windows, Wsl1};
+        let tcp = ListenerTransport::Tcp;
+        let udp = ListenerTransport::Udp;
+
+        // TCP：Windows / WSL1 / macOS / BSD 两个方向都允许通配 + 具体；
+        // 原生 Linux / WSL2 冲突（即使 mio 设了 SO_REUSEADDR）。
+        for (platform, coexist) in [
+            (Windows, true),
+            (Wsl1, true),
+            (MacOsLike, true),
+            (BsdV6Only, true),
+            (LinuxLike, false),
+        ] {
             for (a, b) in [
                 ("0.0.0.0", "127.0.0.1"),
                 ("127.0.0.1", "0.0.0.0"),
-                ("0.0.0.0", "127.0.0.2"),
+                ("::", "::1"),
+                ("::1", "::"),
+                ("::", "127.0.0.1"),
+                ("127.0.0.1", "::"),
+                ("0.0.0.0", "localhost"),
+                ("::", "localhost"),
+            ] {
+                assert_eq!(
+                    bind_hosts_overlap_on(platform, a, b, tcp),
+                    !coexist,
+                    "{platform:?} TCP {a} -> {b} 与平台规则不符（coexist={coexist}）"
+                );
+            }
+        }
+
+        // UDP：Windows 两个方向都允许通配 + 具体（包括 `::` 与 IPv4）。
+        for (a, b) in [
+            ("0.0.0.0", "127.0.0.1"),
+            ("127.0.0.1", "0.0.0.0"),
+            ("::", "::1"),
+            ("::1", "::"),
+            ("::", "127.0.0.1"),
+            ("127.0.0.1", "::"),
+            ("::", "0.0.0.0"),
+            ("0.0.0.0", "::"),
+            ("0.0.0.0", "localhost"),
+            ("::", "localhost"),
+        ] {
+            assert!(
+                !bind_hosts_overlap_on(Windows, a, b, udp),
+                "Windows UDP {a} -> {b} 应允许"
+            );
+        }
+
+        // WSL1 UDP 是方向敏感的：具体先、通配后可以；通配先会占住后绑的
+        // 具体地址。`0.0.0.0` 先、`::` 后也可以（Round 20 在 WSL1 实测）。
+        for (earlier, later) in [
+            ("127.0.0.1", "0.0.0.0"),
+            ("::1", "::"),
+            ("127.0.0.1", "::"),
+            ("::1", "0.0.0.0"),
+            ("0.0.0.0", "::"),
+        ] {
+            assert!(
+                !bind_hosts_overlap_on(Wsl1, earlier, later, udp),
+                "WSL1 UDP {earlier} -> {later} 应允许（具体先、通配后）"
+            );
+        }
+        for (earlier, later) in [
+            ("0.0.0.0", "127.0.0.1"),
+            ("0.0.0.0", "127.0.0.2"),
+            ("::", "::1"),
+            ("::", "127.0.0.1"),
+            ("::", "0.0.0.0"),
+            ("0.0.0.0", "localhost"),
+            ("::", "localhost"),
+        ] {
+            assert!(
+                bind_hosts_overlap_on(Wsl1, earlier, later, udp),
+                "WSL1 UDP {earlier} -> {later} 应冲突（通配先 bind 挡住后绑地址）"
+            );
+        }
+
+        // macOS / Linux（v6only=0）：通配 + 具体两个方向都冲突；`::` 双栈
+        // 连 IPv4 也占住。
+        for platform in [MacOsLike, LinuxLike] {
+            for (a, b) in [
+                ("0.0.0.0", "127.0.0.1"),
+                ("127.0.0.1", "0.0.0.0"),
                 ("::", "::1"),
                 ("::1", "::"),
                 ("::", "0.0.0.0"),
@@ -1691,30 +1830,84 @@ mod tests {
                 ("0.0.0.0", "localhost"),
                 ("::", "localhost"),
             ] {
-                assert_eq!(
-                    bind_hosts_overlap(a, b, transport),
-                    !coexist,
-                    "{transport:?} {a} vs {b} 与平台规则不符（coexist={coexist}）"
+                assert!(
+                    bind_hosts_overlap_on(platform, a, b, udp),
+                    "{platform:?} UDP {a} -> {b} 应冲突"
                 );
             }
+        }
 
-            // `0.0.0.0` 不覆盖 IPv6 具体地址：任何平台都允许（WSL2 / Windows 实测）。
-            assert!(!bind_hosts_overlap("0.0.0.0", "::1", transport));
-            assert!(!bind_hosts_overlap("::1", "0.0.0.0", transport));
+        // FreeBSD / NetBSD / OpenBSD / DragonFly（v6only=1）：`::` 只占 IPv6，
+        // 可与 IPv4 通配地址、IPv4 具体地址同端口共存（两个方向都可以）。
+        for (a, b) in [
+            ("0.0.0.0", "::"),
+            ("::", "0.0.0.0"),
+            ("::", "127.0.0.1"),
+            ("127.0.0.1", "::"),
+            ("0.0.0.0", "::1"),
+            ("::1", "0.0.0.0"),
+            ("127.0.0.1", "::1"),
+        ] {
+            assert!(
+                !bind_hosts_overlap_on(BsdV6Only, a, b, udp),
+                "BSD v6only=1 UDP {a} -> {b} 应允许（:: 只占 IPv6）"
+            );
+        }
+        for (a, b) in [
+            ("0.0.0.0", "127.0.0.1"),
+            ("127.0.0.1", "0.0.0.0"),
+            ("::", "::1"),
+            ("::1", "::"),
+            ("0.0.0.0", "localhost"),
+            ("::", "localhost"),
+        ] {
+            assert!(
+                bind_hosts_overlap_on(BsdV6Only, a, b, udp),
+                "BSD v6only=1 UDP 同族 {a} -> {b} 应冲突（UDP 无 SO_REUSEADDR）"
+            );
+        }
 
-            // 不同具体 IP 不冲突；同一地址 / 同通配仍然冲突。
-            assert!(!bind_hosts_overlap("127.0.0.1", "127.0.0.2", transport));
-            assert!(!bind_hosts_overlap("127.0.0.1", "::1", transport));
-            assert!(bind_hosts_overlap("0.0.0.0", "0.0.0.0", transport));
-            assert!(bind_hosts_overlap("::", "::", transport));
-            assert!(bind_hosts_overlap("127.0.0.1", "127.0.0.1", transport));
+        // 所有平台：`0.0.0.0` 不覆盖 IPv6 具体地址；不同具体 IP 不冲突；
+        // 同一地址 / 同通配仍然冲突。
+        for platform in [Windows, Wsl1, MacOsLike, BsdV6Only, LinuxLike] {
+            for transport in [tcp, udp] {
+                assert!(!bind_hosts_overlap_on(
+                    platform, "0.0.0.0", "::1", transport
+                ));
+                assert!(!bind_hosts_overlap_on(
+                    platform, "::1", "0.0.0.0", transport
+                ));
+                assert!(!bind_hosts_overlap_on(
+                    platform,
+                    "127.0.0.1",
+                    "127.0.0.2",
+                    transport
+                ));
+                assert!(!bind_hosts_overlap_on(
+                    platform,
+                    "127.0.0.1",
+                    "::1",
+                    transport
+                ));
+                assert!(bind_hosts_overlap_on(
+                    platform, "0.0.0.0", "0.0.0.0", transport
+                ));
+                assert!(bind_hosts_overlap_on(platform, "::", "::", transport));
+                assert!(bind_hosts_overlap_on(
+                    platform,
+                    "127.0.0.1",
+                    "127.0.0.1",
+                    transport
+                ));
+            }
         }
     }
 
-    /// Round 18：WSL1 的 kernel release 识别 —— WSL1 是 `...-Microsoft`，WSL2 是
-    /// `...-microsoft-standard-WSL2`（更老的 WSL2 内核也带 `microsoft-standard`），
-    /// 原生 Linux 不含 `microsoft`。只有 WSL1 沿用 Windows 套接字栈的 TCP
-    /// 宽松语义（UDP 没有 `SO_REUSEADDR`，见 [`wildcard_and_specific_can_coexist`]）。
+    /// Round 18/20：WSL1 的 kernel release 识别 —— WSL1 是 `...-Microsoft`，WSL2
+    /// 是 `...-microsoft-standard-WSL2`（更老的 WSL2 内核也带
+    /// `microsoft-standard`），原生 Linux 不含 `microsoft`。只有 WSL1 沿用
+    /// Windows 套接字栈：TCP 两个方向都允许通配 + 具体；UDP 没有
+    /// `SO_REUSEADDR` 且 bind 顺序敏感（见 [`bind_hosts_overlap_on`]）。
     #[test]
     fn wsl1_kernel_release_detection() {
         for release in [
@@ -1739,19 +1932,21 @@ mod tests {
         }
     }
 
-    /// Round 19：规则表必须是「平台 × 传输层」二维的 —— 审计发现旧实现把 TCP
-    /// 的 `SO_REUSEADDR` 宽松结论套给了 UDP。显式传入平台，因此在任意主机上
-    /// 都能把 WSL1 / macOS/BSD / Linux 的分支一起断言掉（不只是当前主机）。
+    /// Round 19/20：规则表必须是「平台 × 传输层」二维的 —— 审计发现旧实现把
+    /// TCP 的 `SO_REUSEADDR` 宽松结论套给了 UDP。显式传入平台，因此在任意
+    /// 主机上都能把 Windows / WSL1 / macOS / BSD / Linux 的分支一起断言掉。
     #[test]
     fn wildcard_coexist_matrix_is_transport_aware() {
-        use BindPlatform::{BsdLike, LinuxLike, Windows, Wsl1};
+        use BindPlatform::{BsdV6Only, LinuxLike, MacOsLike, Windows, Wsl1};
         for (platform, tcp_ok, udp_ok) in [
             (Windows, true, true),
-            // WSL1 的 TCP listener 带 SO_REUSEADDR（mio 设），UDP 是裸 bind：
-            // Round 19 在 WSL1 实测 0.0.0.0 UDP 先 bind 后 127.0.0.1 同端口 EACCES。
+            // WSL1 的 TCP listener 带 SO_REUSEADDR（mio 设），UDP 是裸 bind 且
+            // 顺序敏感：只有「具体先、通配后」可以，不是无条件共存。
             (Wsl1, true, false),
-            // macOS/BSD：TCP 有 SO_REUSEADDR；UDP 没有。
-            (BsdLike, true, false),
+            // macOS：TCP 有 SO_REUSEADDR；UDP 没有，且默认 v6only=0。
+            (MacOsLike, true, false),
+            // *BSD：TCP 有 SO_REUSEADDR；UDP 没有，默认 v6only=1。
+            (BsdV6Only, true, false),
             // 原生 Linux / WSL2：TCP 两个活 listener 也 EADDRINUSE，UDP 同理。
             (LinuxLike, false, false),
         ] {
@@ -1768,10 +1963,10 @@ mod tests {
         }
     }
 
-    /// Round 18/19（macOS/BSD）：**TCP** 上 `SO_REUSEADDR` 允许通配 + 具体同端口
-    /// 共存；**UDP** 监听没有 `SO_REUSEADDR`（mio 只给 TCP 设），通配 + 具体
-    /// 同端口会冲突。硬编码断言，不依赖被测函数自身决定预期，避免以后又误套
-    /// Linux 或 TCP 的规则。
+    /// Round 18/19/20（macOS/BSD）：**TCP** 上 `SO_REUSEADDR` 允许通配 + 具体
+    /// 同端口共存；**UDP** 监听没有 `SO_REUSEADDR`（mio 只给 TCP 设），同族
+    /// 通配 + 具体同端口会冲突。跨族（`0.0.0.0` vs `::`、`::` vs IPv4 具体）
+    /// 取决于默认 v6only：macOS/iOS（0，双栈）冲突，*BSD（1）可共存。
     #[cfg(all(
         unix,
         any(
@@ -1784,7 +1979,7 @@ mod tests {
         )
     ))]
     #[test]
-    fn macos_and_bsd_allow_tcp_wildcard_but_not_udp_same_port() {
+    fn macos_and_bsd_allow_tcp_wildcard_but_not_udp_same_family_same_port() {
         let tcp = ListenerTransport::Tcp;
         let udp = ListenerTransport::Udp;
         assert!(wildcard_and_specific_can_coexist(tcp));
@@ -1804,9 +1999,158 @@ mod tests {
             );
             assert!(
                 bind_hosts_overlap(a, b, udp),
-                "macOS/BSD UDP {a} vs {b} 应冲突（UDP socket 无 SO_REUSEADDR）"
+                "macOS/BSD UDP 同族 {a} vs {b} 应冲突（UDP socket 无 SO_REUSEADDR）"
             );
         }
+
+        // 跨族：macOS/iOS 的 `::` 双栈会占住 IPv4；*BSD 默认 v6only=1，
+        // `::` 只占 IPv6，可与 IPv4 通配 / 具体地址共存（两个方向都看）。
+        let bsd_v6only = cfg!(any(
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "openbsd",
+            target_os = "dragonfly"
+        ));
+        for (a, b) in [
+            ("0.0.0.0", "::"),
+            ("::", "0.0.0.0"),
+            ("::", "127.0.0.1"),
+            ("127.0.0.1", "::"),
+            ("0.0.0.0", "::1"),
+            ("::1", "0.0.0.0"),
+        ] {
+            assert_eq!(
+                bind_hosts_overlap(a, b, udp),
+                !bsd_v6only,
+                "macOS/BSD UDP 跨族 {a} -> {b}：BSD v6only=1 应允许，macOS 双栈应冲突"
+            );
+        }
+    }
+
+    /// Round 20：把 v6only=1 的 BSD 与 macOS 分开 —— `0.0.0.0` + `[::]`
+    /// （以及 `::` + IPv4 具体地址）在 FreeBSD / NetBSD / OpenBSD / DragonFly
+    /// 上可同端口共存，在 macOS（XNU `ip6_v6only=0`）上仍是冲突。纯函数
+    /// 断言，任意主机都能跑；真实内核 bind 由下面的 cfg 用例覆盖。
+    #[test]
+    fn bsd_v6only_platforms_allow_distinct_wildcard_families_but_macos_does_not() {
+        use BindPlatform::{BsdV6Only, MacOsLike};
+        let udp = ListenerTransport::Udp;
+        for (a, b) in [
+            ("0.0.0.0", "::"),
+            ("::", "0.0.0.0"),
+            ("::", "127.0.0.1"),
+            ("127.0.0.1", "::"),
+        ] {
+            assert!(
+                !bind_hosts_overlap_on(BsdV6Only, a, b, udp),
+                "FreeBSD/NetBSD 等 v6only=1 的 BSD 上 UDP {a} -> {b} 应允许"
+            );
+            assert!(
+                bind_hosts_overlap_on(MacOsLike, a, b, udp),
+                "macOS（v6only=0）上 UDP {a} -> {b} 应冲突"
+            );
+        }
+        // `0.0.0.0` 不覆盖 IPv6 具体地址：macOS 与 BSD 都允许。
+        for (a, b) in [("0.0.0.0", "::1"), ("::1", "0.0.0.0")] {
+            assert!(!bind_hosts_overlap_on(BsdV6Only, a, b, udp));
+            assert!(!bind_hosts_overlap_on(MacOsLike, a, b, udp));
+        }
+        for platform in [BsdV6Only, MacOsLike] {
+            for (a, b) in [
+                ("0.0.0.0", "127.0.0.1"),
+                ("127.0.0.1", "0.0.0.0"),
+                ("::", "::1"),
+                ("::1", "::"),
+            ] {
+                assert!(
+                    bind_hosts_overlap_on(platform, a, b, udp),
+                    "{platform:?} UDP 同族 {a} -> {b} 应冲突（UDP 无 SO_REUSEADDR）"
+                );
+            }
+        }
+    }
+
+    /// Round 20（FreeBSD / NetBSD / OpenBSD / DragonFly）：默认 v6only=1，
+    /// 真实 UDP bind 两个方向都能让 IPv4 / IPv6 通配同端口共存；`::` 与
+    /// IPv4 具体地址也能共存。用真实内核验证 `BsdV6Only` 规则不是凭空放宽。
+    #[cfg(all(
+        unix,
+        any(
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "openbsd",
+            target_os = "dragonfly"
+        )
+    ))]
+    #[tokio::test]
+    async fn bsd_v6only_wildcard_families_really_coexist() {
+        // 0.0.0.0 先、:: 后。
+        let first = tokio::net::UdpSocket::bind("0.0.0.0:0").await.unwrap();
+        let port = first.local_addr().unwrap().port();
+        let second = tokio::net::UdpSocket::bind(("::", port))
+            .await
+            .expect("BSD v6only=1：0.0.0.0 已 bind 时 :: 同端口应可 bind");
+        drop((first, second));
+
+        // :: 先、0.0.0.0 后。
+        let first = tokio::net::UdpSocket::bind("[::]:0").await.unwrap();
+        let port = first.local_addr().unwrap().port();
+        let second = tokio::net::UdpSocket::bind(("0.0.0.0", port))
+            .await
+            .expect("BSD v6only=1：:: 已 bind 时 0.0.0.0 同端口应可 bind");
+        drop((first, second));
+
+        // :: 与 IPv4 具体地址。
+        let first = tokio::net::UdpSocket::bind("[::]:0").await.unwrap();
+        let port = first.local_addr().unwrap().port();
+        let second = tokio::net::UdpSocket::bind(("127.0.0.1", port))
+            .await
+            .expect("BSD v6only=1：:: 已 bind 时 127.0.0.1 同端口应可 bind");
+        drop((first, second));
+
+        // 同族通配 + 具体仍冲突（UDP 无 SO_REUSEADDR）。
+        let first = tokio::net::UdpSocket::bind("0.0.0.0:0").await.unwrap();
+        let port = first.local_addr().unwrap().port();
+        let err = tokio::net::UdpSocket::bind(("127.0.0.1", port))
+            .await
+            .expect_err("BSD 上 UDP 0.0.0.0 已 bind 时 127.0.0.1 同端口应冲突");
+        assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
+        drop(first);
+
+        // 预检同口径：IPv4 通配 bindAddr + IPv6 通配 NLink 同端口应放行。
+        let mut c = cfg();
+        c.bind_addr = "0.0.0.0".into();
+        c.bind_port = Some(16_500);
+        c.kcp_bind_port = Some(18_431);
+        c.nlink.enable = true;
+        c.nlink.features = vec!["quic".into()];
+        c.nlink.quic_listen = "[::]:18431".into();
+        assert!(
+            validate(&c).is_ok(),
+            "BSD v6only=1 上 0.0.0.0 与 [::] 同端口应允许：{:?}",
+            validate(&c).err()
+        );
+    }
+
+    /// Round 20（macOS / iOS）：XNU 默认 `ip6_v6only=0`，`::` 双栈会占住
+    /// IPv4，所以与 Linux 一样，`0.0.0.0` + `[::]` 同端口仍必须报冲突。
+    #[cfg(all(unix, any(target_os = "macos", target_os = "ios")))]
+    #[test]
+    fn macos_dual_stack_wildcard_families_still_conflict() {
+        let mut c = cfg();
+        c.bind_addr = "0.0.0.0".into();
+        c.bind_port = Some(16_501);
+        c.kcp_bind_port = Some(18_432);
+        c.nlink.enable = true;
+        c.nlink.features = vec!["quic".into()];
+        c.nlink.quic_listen = "[::]:18432".into();
+        let e = validate(&c)
+            .expect_err("macOS 的 :: 是双栈，与 0.0.0.0 同端口应冲突")
+            .to_string();
+        assert!(
+            e.contains("nlink.quic_listen") && e.contains("kcp_bind_port"),
+            "冲突应点名两个配置项：{e}"
+        );
     }
 
     /// Round 17/18（Unix，**TCP**）：`--check` 对「通配 vhost / metrics + 同端口
@@ -1941,9 +2285,10 @@ mod tests {
         drop(first);
     }
 
-    /// Round 19（Linux）：当前 Linux 主机上的规则必须与真实内核一致 ——
-    /// WSL1 的 **TCP** 允许通配 + 具体共存，但 **UDP** 不沿用这个宽松规则
-    /// （UDP socket 没有 `SO_REUSEADDR`）；WSL2 / 原生 Linux 上两者都冲突。
+    /// Round 19/20（Linux）：当前 Linux 主机上的规则必须与真实内核一致 ——
+    /// WSL1 的 **TCP** 允许通配 + 具体共存，**UDP** 则只允许「具体先、通配
+    /// 后」（UDP socket 没有 `SO_REUSEADDR`，WSL1 的 Windows 套接字栈反向会
+    /// `EACCES`）；WSL2 / 原生 Linux 上同族通配 + 具体两个方向都冲突。
     #[cfg(target_os = "linux")]
     #[test]
     fn linux_tcp_and_udp_wildcard_rules_differ_where_mio_sets_reuseaddr() {
@@ -1963,21 +2308,53 @@ mod tests {
         );
         assert!(
             !wildcard_and_specific_can_coexist(ListenerTransport::Udp),
-            "Linux/WSL1/WSL2 的 UDP 监听无 SO_REUSEADDR，通配 + 具体必须按冲突处理"
+            "UDP 监听无 SO_REUSEADDR，不是无条件允许通配 + 具体（WSL1 仅具体先可以）"
         );
+
+        let udp = ListenerTransport::Udp;
+        if is_wsl1 {
+            // Round 20 WSL1 实测：具体先、通配后可以；通配先会挡住具体后。
+            assert!(!bind_hosts_overlap("127.0.0.1", "0.0.0.0", udp));
+            assert!(!bind_hosts_overlap("::1", "::", udp));
+            assert!(!bind_hosts_overlap("127.0.0.1", "::", udp));
+            assert!(!bind_hosts_overlap("::1", "0.0.0.0", udp));
+            assert!(!bind_hosts_overlap("0.0.0.0", "::", udp));
+            assert!(bind_hosts_overlap("0.0.0.0", "127.0.0.1", udp));
+            assert!(bind_hosts_overlap("::", "::1", udp));
+            assert!(bind_hosts_overlap("::", "127.0.0.1", udp));
+            assert!(bind_hosts_overlap("::", "0.0.0.0", udp));
+        } else {
+            // 原生 Linux / WSL2（v6only=0）：两个方向都冲突，通配对也冲突。
+            for (a, b) in [
+                ("127.0.0.1", "0.0.0.0"),
+                ("0.0.0.0", "127.0.0.1"),
+                ("::1", "::"),
+                ("::", "::1"),
+                ("0.0.0.0", "::"),
+                ("::", "0.0.0.0"),
+                ("127.0.0.1", "::"),
+                ("::", "127.0.0.1"),
+            ] {
+                assert!(
+                    bind_hosts_overlap(a, b, udp),
+                    "Linux/WSL2 上 UDP {a} -> {b} 应冲突"
+                );
+            }
+        }
     }
 
-    /// Round 19（Linux）：真实 UDP bind 回归 —— 验证「--check 对 UDP 通配 + 具体
-    /// 一律按冲突处理」与当前内核一致（至少通配先 bind 时必失败）。
+    /// Round 19/20（Linux）：真实 UDP bind 回归 —— 验证规则表与当前内核一致：
     ///
-    /// WSL1 `4.4.0-26100-Microsoft` 实测：`0.0.0.0:P` 先 bind，再 bind
-    /// `127.0.0.1:P` 返回 `EACCES`（Windows 套接字栈；TCP 因为 mio 设了
-    /// `SO_REUSEADDR` 才两个方向都成功）。反向（具体先、通配后）在 WSL1 上
-    /// 能成功，但 startup 的 bind 顺序不固定（NLink QUIC 先于 KCP/p2p），
-    /// 所以预检仍保守报冲突，不能只给某一个方向放行。
+    /// * 原生 Linux / WSL2（v6only=0）：同族通配 + 具体两个方向都 `EADDRINUSE`；
+    ///   `0.0.0.0` 与 `::` 两个通配也互相冲突；`0.0.0.0` 不覆盖 `::1`；
+    /// * WSL1 `4.4.0-26100-Microsoft`：`0.0.0.0:P` 先 bind，再 bind
+    ///   `127.0.0.1:P` 返回 `EACCES`；反向（具体先、通配后）可以。`::` 先
+    ///   bind 同样会挡住后面的 `0.0.0.0` / `::1`；但 `0.0.0.0` 先、`::`
+    ///   后，以及 `127.0.0.1` 先、`::` 后，在 WSL1 上可以（Round 20 复核）。
     #[cfg(target_os = "linux")]
     #[tokio::test]
-    async fn linux_udp_wildcard_then_specific_same_port_really_fails() {
+    async fn linux_udp_wildcard_bind_order_matches_runtime_kernel() {
+        let is_wsl1 = linux_running_on_wsl1();
         assert!(!wildcard_and_specific_can_coexist(ListenerTransport::Udp));
 
         let first = tokio::net::UdpSocket::bind("0.0.0.0:0").await.unwrap();
@@ -1994,15 +2371,14 @@ mod tests {
         );
         drop(first);
 
-        // 反向：WSL1 能成功、Linux/WSL2 失败 —— 与预检的一律冲突相比是
-        // “可能偏保守”，但不会出现 --check 绿灯、startup 却 bind 失败。
+        // 具体先、通配后：WSL1 能成功、Linux/WSL2 失败。
         let first = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let port = first.local_addr().unwrap().port();
         let second = tokio::net::UdpSocket::bind(("0.0.0.0", port)).await;
-        if linux_running_on_wsl1() {
+        if is_wsl1 {
             assert!(
                 second.is_ok(),
-                "WSL1 上 UDP 具体先 bind 再 bind 通配应可成功（Round 19 实测）：{:?}",
+                "WSL1 上 UDP 具体先 bind 再 bind 通配应可成功（Round 19/20 实测）：{:?}",
                 second.err()
             );
         } else {
@@ -2011,7 +2387,223 @@ mod tests {
                 "Linux/WSL2 上 UDP 具体先 bind 再 bind 通配也应 EADDRINUSE"
             );
         }
+        drop((first, second));
+
+        // IPv6 具体先、通配后：WSL1 能成功、Linux/WSL2 失败。
+        let first = tokio::net::UdpSocket::bind("[::1]:0").await.unwrap();
+        let port = first.local_addr().unwrap().port();
+        let second = tokio::net::UdpSocket::bind(("::", port)).await;
+        if is_wsl1 {
+            assert!(
+                second.is_ok(),
+                "WSL1 上 ::1 先 bind 再 bind :: 应可成功：{:?}",
+                second.err()
+            );
+        } else {
+            assert!(
+                second.is_err(),
+                "Linux/WSL2 上 ::1 先 bind 再 bind :: 也应 EADDRINUSE"
+            );
+        }
+        drop((first, second));
+
+        // 0.0.0.0 先、:: 后：WSL1 可以；Linux/WSL2 上 :: 双栈会 EADDRINUSE。
+        let first = tokio::net::UdpSocket::bind("0.0.0.0:0").await.unwrap();
+        let port = first.local_addr().unwrap().port();
+        let second = tokio::net::UdpSocket::bind(("::", port)).await;
+        if is_wsl1 {
+            assert!(
+                second.is_ok(),
+                "WSL1 上 0.0.0.0 先 bind 再 bind :: 应可成功：{:?}",
+                second.err()
+            );
+        } else {
+            assert!(
+                second.is_err(),
+                "Linux/WSL2 上 0.0.0.0 先 bind 再 bind :: 也应 EADDRINUSE"
+            );
+        }
+        drop((first, second));
+
+        // :: 先、0.0.0.0 后：两边都失败（WSL1 的 :: 默认双栈，会挡住 IPv4）。
+        let first = tokio::net::UdpSocket::bind("[::]:0").await.unwrap();
+        let port = first.local_addr().unwrap().port();
+        let second = tokio::net::UdpSocket::bind(("0.0.0.0", port)).await;
+        assert!(
+            second.is_err(),
+            ":: 先 bind 时 0.0.0.0 同端口应失败（WSL1 EACCES / Linux EADDRINUSE）"
+        );
         drop(first);
+
+        // :: 先、::1 后：两边都失败；::1 先、:: 后 WSL1 成功 / Linux 失败（上一段）。
+        let first = tokio::net::UdpSocket::bind("[::]:0").await.unwrap();
+        let port = first.local_addr().unwrap().port();
+        let second = tokio::net::UdpSocket::bind(("::1", port)).await;
+        assert!(second.is_err(), ":: 先 bind 时 ::1 同端口应失败");
+        drop(first);
+
+        // 跨族具体先：127.0.0.1 先、:: 后 WSL1 成功 / Linux 失败；
+        // ::1 先、0.0.0.0 后同理。
+        let first = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = first.local_addr().unwrap().port();
+        let second = tokio::net::UdpSocket::bind(("::", port)).await;
+        if is_wsl1 {
+            assert!(
+                second.is_ok(),
+                "WSL1 上 127.0.0.1 先 bind 再 bind :: 应可成功：{:?}",
+                second.err()
+            );
+        } else {
+            assert!(
+                second.is_err(),
+                "Linux/WSL2 上 127.0.0.1 先 bind 再 bind :: 也应 EADDRINUSE"
+            );
+        }
+        drop((first, second));
+
+        // `0.0.0.0` 不覆盖 IPv6 具体地址：`::1` 先、`0.0.0.0` 后在 WSL1 /
+        // Linux / WSL2 上都应可共存（与 `0.0.0.0` → `::1` 一致）。
+        let first = tokio::net::UdpSocket::bind("[::1]:0").await.unwrap();
+        let port = first.local_addr().unwrap().port();
+        let second = tokio::net::UdpSocket::bind(("0.0.0.0", port))
+            .await
+            .expect("`0.0.0.0` 不覆盖 IPv6 具体地址，::1 已 bind 时同端口应可 bind");
+        drop((first, second));
+    }
+
+    /// Round 20（WSL1）：真实启动顺序回归 —— startup.rs `:566` 先 bind NLink
+    /// QUIC（`quic_listen` 的具体地址），`:746` p2p、`:882` 标准 QUIC、`:931`
+    /// KCP 之后才 bind `bind_addr`。WSL1 的 UDP 恰好只允许「具体先、通配后」：
+    ///   * `bindAddr=0.0.0.0` + 具体 `quic_listen=127.0.0.1:P`（p2p / 标准 QUIC /
+    ///     KCP 同号）必须通过 `validate`，且能在同一端口按 startup 顺序真实 bind；
+    ///   * 反向 `bindAddr=127.0.0.1` + 通配 `quic_listen=0.0.0.0:P` 必须被拒；
+    ///   * 跨族 `bindAddr=0.0.0.0` + `quic_listen=[::]:P` 是 `::` 先、`0.0.0.0`
+    ///     后（WSL1 实测 EACCES），必须拒绝；`bindAddr=::` + `quic_listen=
+    ///     0.0.0.0:P` 是 `0.0.0.0` 先、`::` 后，可以，必须放行。
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn wsl1_nlink_specific_then_wildcard_udp_listeners_match_startup_order() {
+        if !linux_running_on_wsl1() {
+            return;
+        }
+        assert_eq!(current_bind_platform(), BindPlatform::Wsl1);
+
+        // 具体 `127.0.0.1` 先、通配 `0.0.0.0` 后：真实 bind 成功（NLink → KCP/p2p/QUIC）。
+        let nlink = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = nlink.local_addr().unwrap().port();
+        let wildcard = tokio::net::UdpSocket::bind(("0.0.0.0", port))
+            .await
+            .expect("WSL1 上 NLink 具体地址先 bind、KCP/p2p/QUIC 通配地址后 bind 应成功");
+        drop((nlink, wildcard));
+
+        fn config_with_other(other: &str, port: u16) -> ServerConfig {
+            let mut c = cfg();
+            c.bind_addr = "0.0.0.0".into();
+            c.bind_port = Some(16_510);
+            match other {
+                "p2p" => c.p2p_port = Some(port),
+                "quic" => c.quic_bind_port = Some(port),
+                "kcp" => c.kcp_bind_port = Some(port),
+                _ => unreachable!(),
+            }
+            c.nlink.enable = true;
+            c.nlink.features = vec!["quic".into()];
+            c.nlink.quic_listen = format!("127.0.0.1:{port}");
+            c
+        }
+        for other in ["p2p", "quic", "kcp"] {
+            let c = config_with_other(other, 18_441);
+            assert!(
+                validate(&c).is_ok(),
+                "WSL1 具体 NLink 先 + 通配 {other} 后应放行：{:?}",
+                validate(&c).err()
+            );
+        }
+        assert!(!bind_hosts_overlap(
+            "127.0.0.1",
+            "0.0.0.0",
+            ListenerTransport::Udp
+        ));
+        assert!(bind_hosts_overlap(
+            "0.0.0.0",
+            "127.0.0.1",
+            ListenerTransport::Udp
+        ));
+
+        // 反向：通配 NLink 先、具体 bindAddr 后 —— WSL1 实测 EACCES，必须拒绝。
+        let wildcard = tokio::net::UdpSocket::bind("0.0.0.0:0").await.unwrap();
+        let port = wildcard.local_addr().unwrap().port();
+        let err = tokio::net::UdpSocket::bind(("127.0.0.1", port))
+            .await
+            .expect_err("WSL1 上通配 NLink 先 bind 后，具体 bindAddr 监听再 bind 应 EACCES");
+        assert!(matches!(
+            err.kind(),
+            std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::AddrInUse
+        ));
+        drop(wildcard);
+
+        let mut c = cfg();
+        c.bind_addr = "127.0.0.1".into();
+        c.bind_port = Some(16_511);
+        c.kcp_bind_port = Some(18_442);
+        c.nlink.enable = true;
+        c.nlink.features = vec!["quic".into()];
+        c.nlink.quic_listen = "0.0.0.0:18442".into();
+        let e = validate(&c)
+            .expect_err("WSL1 通配 NLink 先 bind 必须被预检拒绝")
+            .to_string();
+        assert!(
+            e.contains("nlink.quic_listen") && e.contains("kcp_bind_port"),
+            "冲突应点名两个配置项：{e}"
+        );
+
+        // 跨族：`::` 先、`0.0.0.0` 后（WSL1 上 :: 默认双栈）会 EACCES，必须拒绝。
+        let v6 = tokio::net::UdpSocket::bind("[::]:0").await.unwrap();
+        let port = v6.local_addr().unwrap().port();
+        let err = tokio::net::UdpSocket::bind(("0.0.0.0", port))
+            .await
+            .expect_err("WSL1 上 :: 先 bind 时 0.0.0.0 同端口应 EACCES");
+        assert!(matches!(
+            err.kind(),
+            std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::AddrInUse
+        ));
+        drop(v6);
+
+        let mut c = cfg();
+        c.bind_addr = "0.0.0.0".into();
+        c.bind_port = Some(16_512);
+        c.kcp_bind_port = Some(18_443);
+        c.nlink.enable = true;
+        c.nlink.features = vec!["quic".into()];
+        c.nlink.quic_listen = "[::]:18443".into();
+        let e = validate(&c)
+            .expect_err("WSL1 [::] NLink 先、0.0.0.0 KCP 后必须被预检拒绝")
+            .to_string();
+        assert!(
+            e.contains("nlink.quic_listen") && e.contains("kcp_bind_port"),
+            "冲突应点名两个配置项：{e}"
+        );
+
+        // 反向跨族：`0.0.0.0` 先、`::` 后（WSL1 实测可以）：必须放行且真实 bind 成功。
+        let v4 = tokio::net::UdpSocket::bind("0.0.0.0:0").await.unwrap();
+        let port = v4.local_addr().unwrap().port();
+        let v6 = tokio::net::UdpSocket::bind(("::", port))
+            .await
+            .expect("WSL1 上 0.0.0.0 先 bind、:: 后 bind 应可成功");
+        drop((v4, v6));
+
+        let mut c = cfg();
+        c.bind_addr = "::".into();
+        c.bind_port = Some(16_513);
+        c.kcp_bind_port = Some(18_444);
+        c.nlink.enable = true;
+        c.nlink.features = vec!["quic".into()];
+        c.nlink.quic_listen = "0.0.0.0:18444".into();
+        assert!(
+            validate(&c).is_ok(),
+            "WSL1 0.0.0.0 NLink 先、:: bindAddr 后应放行：{:?}",
+            validate(&c).err()
+        );
     }
 
     /// Round 16/17/18（Windows）：Windows 实测允许 TCP/UDP 的通配 + 具体同端口
@@ -2114,10 +2706,12 @@ mod tests {
         drop((first, second));
     }
 
-    /// Round 18/19（macOS/BSD）：真实 bind 回归 —— TCP 上 `SO_REUSEADDR` 允许
-    /// 通配 + 具体同端口共存，两个方向都必须能同时 listen，不能被 Linux 的
-    /// 冲突规则误拒；UDP 没有 `SO_REUSEADDR`，通配先 bind 时具体地址必须冲突
-    /// （否则 `--check` 仍会放过启动必失败的配置）。
+    /// Round 18/19/20（macOS/BSD）：真实 bind 回归 —— TCP 上 `SO_REUSEADDR`
+    /// 允许通配 + 具体同端口共存，两个方向都必须能同时 listen，不能被 Linux
+    /// 的冲突规则误拒；UDP 没有 `SO_REUSEADDR`，**同族**通配先 bind 时具体
+    /// 地址必须冲突（否则 `--check` 仍会放过启动必失败的配置）。跨族通配
+    /// （v6only=1 的 BSD）由 `bsd_v6only_wildcard_families_really_coexist`
+    /// 单独验证。
     #[cfg(all(
         unix,
         any(
@@ -2130,7 +2724,7 @@ mod tests {
         )
     ))]
     #[tokio::test]
-    async fn bsd_like_tcp_wildcard_coexists_but_udp_wildcard_conflicts() {
+    async fn bsd_like_tcp_wildcard_coexists_but_udp_same_family_conflicts() {
         let first = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
         let port = first.local_addr().unwrap().port();
         let second = tokio::net::TcpListener::bind(("127.0.0.1", port))
@@ -2145,8 +2739,8 @@ mod tests {
             .expect("macOS/BSD 上 127.0.0.1 已监听时 0.0.0.0 同端口应可 bind");
         drop((first, second));
 
-        // UDP 监听（mio 的 UdpSocket::bind 不设 SO_REUSEADDR）：通配先 bind 后，
-        // 同端口具体地址必须 EADDRINUSE。
+        // UDP 监听（mio 的 UdpSocket::bind 不设 SO_REUSEADDR）：同族通配先
+        // bind 后，同端口具体地址必须 EADDRINUSE。
         let first = tokio::net::UdpSocket::bind("0.0.0.0:0").await.unwrap();
         let port = first.local_addr().unwrap().port();
         let err = tokio::net::UdpSocket::bind(("127.0.0.1", port))
