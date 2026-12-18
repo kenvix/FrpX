@@ -122,9 +122,19 @@ pub mod stun;
 pub mod throttle;
 pub mod transport;
 pub mod util;
+// VirtualNet 的配置类型（VirtualNetConfig / Subnet）始终编译：ClientConfig /
+// ServerConfig 永远带有 `virtualNet` / `[vnet]` 字段，裁剪构建也要能解析它们
+// 并在启动 / `--check` 时明确拒绝，而不是把配置静默丢掉。
+pub mod vnet_config;
 // VirtualNet 只有开了 feature 才编；关掉后服务端/客户端会明确拒绝 vnet 配置。
 #[cfg(feature = "vnet")]
 pub mod vnet;
+// 未编译 VirtualNet 运行时时的兼容门面：只保留配置类型与默认端口，让
+// `nfrp_common::vnet::VirtualNetConfig` 等既有路径在裁剪构建里仍然可用。
+#[cfg(not(feature = "vnet"))]
+pub mod vnet {
+    pub use crate::vnet_config::{Subnet, VirtualNetConfig, DEFAULT_VNET_SERVER_PORT};
+}
 pub mod ws;
 
 pub use error::{Error, Result};

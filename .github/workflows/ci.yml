@@ -45,6 +45,38 @@ jobs:
       - name: cargo check (裁剪构建 /no-default-features)
         run: cargo check --workspace --no-default-features
 
+      # 上面的 cargo check 只证明"能编"；这一步证明 `--no-default-features`
+      # 真的把可选 feature 关掉了。server / client 以 default-features = false
+      # 依赖 nfrp-common（写在根 workspace.dependencies 里；edition 2021 下
+      # 成员里的 default-features 覆盖会被 Cargo 忽略），再在各自的 default
+      # feature 列表里逐项转发 nlink / vnet / kcp / pprof。
+      # 少了这条断言，裁剪构建仍会偷偷编译 nfrp-common 的全部可选代码。
+      - name: verify --no-default-features really disables optional features
+        run: |
+          set -euo pipefail
+          cargo tree --workspace --no-default-features --locked -e features > no-default-features-tree.txt
+          if grep -E 'nfrp-common feature "(nlink|vnet|kcp|pprof)"' no-default-features-tree.txt; then
+            echo "nfrp-common optional feature still enabled under --no-default-features" >&2
+            exit 1
+          fi
+          if grep -E 'russh v[0-9]|pprof v[0-9]' no-default-features-tree.txt; then
+            echo "optional dependency (russh/pprof) still present under --no-default-features" >&2
+            exit 1
+          fi
+
+          # 默认构建不能因此丢 feature：server / client 的 default 列表必须继续
+          # 转发 nlink / vnet / kcp / pprof；server 还要保留 ssh_gateway。
+          for pkg in nfrp-server nfrp-client; do
+            cargo tree -p "$pkg" --locked -e features -i nfrp-common > "default-$pkg-common.txt"
+            for f in nlink vnet kcp pprof; do
+              grep -Fq "nfrp-common feature \"$f\"" "default-$pkg-common.txt" \
+                || { echo "$pkg default build lost nfrp-common feature $f" >&2; exit 1; }
+            done
+          done
+          grep -Fq 'nfrp-server feature "ssh_gateway"' default-nfrp-server-common.txt \
+            || { echo "nfrp-server default build lost ssh_gateway" >&2; exit 1; }
+          echo "trimmed feature resolution verified"
+
       # 文档生成物漂移检查。
       #
       # NLink 页面的正文同时在三个地方出现：中文内容源 `docs/nlink.md`、

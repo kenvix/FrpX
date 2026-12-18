@@ -19,6 +19,13 @@ categories = ["network-programming"]
 # 另外三个开关用于**裁剪可选数据面能力**。默认全开 —— 因此默认构建出来的
 # 代码路径与 0.7.10 完全一致（发布产物不受影响），关掉只是为了给
 # "只要 tcp/http、不要 vnet/kcp/pprof" 的部署减体积和攻击面。
+#
+# ★ 依赖本 crate 的 server / client 通过根 Cargo.toml 的
+#   `[workspace.dependencies] nfrp-common = { ..., default-features = false }`
+#   引入（edition 2021 下成员里写 default-features 会被 Cargo 忽略），再在
+#   各自的 default 列表里按需转发下面这些 feature。否则 Cargo 的
+#   `--no-default-features` 只关掉顶层 crate 的默认值，普通依赖边仍会
+#   把这里的 default 整套打开（nlink/vnet/kcp/pprof 一个都裁不掉）。
 default = ["nlink", "vnet", "kcp", "pprof"]
 nlink = []
 # VirtualNet（TUN 设备上的虚拟网络）

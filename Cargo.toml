@@ -17,7 +17,12 @@ homepage = "https://github.com/Nu0vo1212/Rust-Frp"
 
 [workspace.dependencies]
 # 内部 crate
-nfrp-common = { path = "common", version = "0.7.11" }
+# ★ 必须在这里（而不是只在 server/client 成员里）写 default-features = false：
+#   本 workspace 是 edition 2021，Cargo 会忽略成员对 workspace 继承依赖的
+#   default-features 覆盖。server/client 在各自的 default feature 列表里
+#   逐项转发 nlink/vnet/kcp/pprof，默认构建的行为保持不变；这样
+#   `--no-default-features` 才会真正关掉 nfrp-common 的可选能力。
+nfrp-common = { path = "common", version = "0.7.11", default-features = false }
 
 # 外部依赖（统一在此处锁定版本，保证各 crate 一致）
 # frp v2 控制通道加密，对应官方 go 实现的 HKDF-SHA256 + AES-256-GCM

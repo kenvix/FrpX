@@ -19,9 +19,15 @@ path = "src/main.rs"
 [features]
 # 可选数据面能力，默认全开 —— 发布产物的代码路径与行为跟以前完全一致。
 # 关掉只用于裁剪体积/攻击面（例如只做 tcp/http 转发的服务器不需要 vnet/kcp）。
-default = ["vnet", "ssh_gateway", "kcp", "pprof"]
+# ★ nfrp-common 由根 Cargo.toml 的 [workspace.dependencies] 以
+#   default-features = false 提供（成员里的同名写法在 edition 2021 下会被
+#   Cargo 忽略）；所需能力必须在 default 里逐项转发。否则
+#   `--no-default-features` 仍会沿普通依赖边打开 nfrp-common 的 default
+#   （nlink/vnet/kcp/pprof 全在）。
+default = ["nlink", "vnet", "ssh_gateway", "kcp", "pprof"]
+nlink = ["nfrp-common/nlink"]
 vnet = ["nfrp-common/vnet"]
-ssh_gateway = []
+ssh_gateway = ["dep:russh", "dep:rand010"]
 kcp = ["nfrp-common/kcp"]
 pprof = ["nfrp-common/pprof"]
 
@@ -29,17 +35,18 @@ pprof = ["nfrp-common/pprof"]
 portable-atomic = { workspace = true }
 quinn = { workspace = true }
 base64.workspace = true
-nfrp-common = { workspace = true }
+nfrp-common = { workspace = true, default-features = false }
 
 anyhow = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-russh = { workspace = true }
+# SSH 网关专用；关掉 ssh_gateway 时连 russh 依赖树一起裁掉。
+russh = { workspace = true, optional = true }
 # 与 russh 0.60 内部使用的 rand_core 保持同一主版本，
 # 否则 PrivateKey::random 要求的 CryptoRng trait 对不上。
 # rand 0.10 提供 OsRng（O.10 的 rand_core 只有 trait），
 # 与 russh 0.60 内部的 rand_core 主版本一致。
-rand010 = { package = "rand", version = "0.10", default-features = false, features = ["sys_rng"] }
+rand010 = { package = "rand", version = "0.10", default-features = false, features = ["sys_rng"], optional = true }
 rand = { workspace = true }
 clap = { workspace = true }
 futures = { workspace = true }
