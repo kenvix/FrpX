@@ -546,18 +546,37 @@ impl Kcp {
         }
     }
 
+    /// 用一次 RTT 采样更新平滑 RTT / 抖动 / RTO。
+    ///
+    /// `rtt` 来自 `current.wrapping_sub(seg.ts)`，而 `seg.ts` 完全由对端控制
+    /// （任意源地址发来的首个 ACK 就能进入这里）。旧实现按 u32/i32 直接算
+    /// `rx_srtt + rx_rttval * 4`，伪造 `ts=0x8000_0001`（首个采样即
+    /// `rtt=0x7FFF_FFFF`）会让加法越过 `u32::MAX`，在开启溢出检查的 debug
+    /// 构建里 panic；而首包是在 `KcpListener::accept` 内同步喂给状态机的，
+    /// 于是一个 24 字节数据报就能打死整个 KCP accept 循环。
+    ///
+    /// 超过 [`IKCP_RTO_MAX`] 的采样对 RTO 没有额外价值，先夹紧再参与平滑，
+    /// 既避免一次伪造 ACK 把 `rx_srtt`/`rx_rttval` 长期推到异常区间，
+    /// 也保证后续算术有界；中间量再用 i64/u64 与饱和运算兜底。
     fn update_rtt(&mut self, rtt: u32) {
+        let rtt = rtt.min(IKCP_RTO_MAX);
         if self.rx_srtt == 0 {
             self.rx_srtt = rtt;
             self.rx_rttval = rtt / 2;
         } else {
-            let delta = (rtt as i32) - (self.rx_srtt as i32);
-            self.rx_srtt = (self.rx_srtt as i32 + delta / 8) as u32;
-            let d = if delta < 0 { -delta } else { delta } as u32;
-            self.rx_rttval =
-                (self.rx_rttval as i32 + (d as i32 - self.rx_rttval as i32) / 4) as u32;
+            // 用 i64 算差值：不再依赖调用方传入的 rtt 与历史状态都先验有界。
+            let delta = rtt as i64 - self.rx_srtt as i64;
+            self.rx_srtt = (self.rx_srtt as i64 + delta / 8).clamp(0, IKCP_RTO_MAX as i64) as u32;
+            let d = delta.unsigned_abs();
+            let rttval = self.rx_rttval as i64 + (d as i64 - self.rx_rttval as i64) / 4;
+            self.rx_rttval = rttval.clamp(0, IKCP_RTO_MAX as i64) as u32;
         }
-        let rto = self.rx_srtt + (self.rx_rttval * 4).max(self.interval);
+        let rttval = (self.rx_rttval as u64)
+            .saturating_mul(4)
+            .max(self.interval as u64);
+        let rto = (self.rx_srtt as u64)
+            .saturating_add(rttval)
+            .min(IKCP_RTO_MAX as u64) as u32;
         self.rx_rto = rto.max(self.rx_minrto).min(IKCP_RTO_MAX);
     }
 
@@ -589,13 +608,16 @@ impl Kcp {
         }
 
         // ---- 2) 对端窗口为 0 时定期探测 ----
+        // 时间戳是回绕的 u32 毫秒（比较统一走 `i32_from`），所以定时点
+        // 一律用 wrapping_add：`current` 接近 u32::MAX 时普通 `+` 会在
+        // debug 构建里溢出 panic（约 49.7 天回绕一次，旧的环绕处理并不完整）。
         if self.rmt_wnd == 0 {
             if self.probe_wait == 0 {
                 self.probe_wait = IKCP_PROBE_INIT;
-                self.ts_probe = current + self.probe_wait;
+                self.ts_probe = current.wrapping_add(self.probe_wait);
             } else if i32_from(current.wrapping_sub(self.ts_probe)) >= 0 {
                 self.probe_wait = (self.probe_wait + self.probe_wait / 2).min(IKCP_PROBE_LIMIT);
-                self.ts_probe = current + self.probe_wait;
+                self.ts_probe = current.wrapping_add(self.probe_wait);
                 self.probe |= IKCP_ASK_SEND;
             }
         } else {
@@ -696,17 +718,19 @@ impl Kcp {
                 needsend = true;
                 seg.xmit += 1;
                 seg.rto = rx_rto;
-                seg.resendts = current + seg.rto + rtomin;
+                seg.resendts = current.wrapping_add(seg.rto).wrapping_add(rtomin);
             } else if i32_from(current.wrapping_sub(seg.resendts)) >= 0 {
                 // 超时重传：RTO 退避（nodelay 下退避得更慢，避免越丢越慢）
                 needsend = true;
-                seg.rto += if nodelay {
+                // 无 nodelay 时 RTO 逐次翻倍；rx_rto 可达 60000，约 17 次后
+                // 就会超过 u32::MAX，所以这里也要饱和加法。
+                seg.rto = seg.rto.saturating_add(if nodelay {
                     seg.rto / 2
                 } else {
                     seg.rto.max(rx_rto)
-                };
+                });
                 seg.xmit += 1;
-                seg.resendts = current + seg.rto;
+                seg.resendts = current.wrapping_add(seg.rto);
                 if seg.xmit >= IKCP_DEADLINK_DEFAULT {
                     lost = true;
                 }
@@ -716,7 +740,7 @@ impl Kcp {
                 needsend = true;
                 seg.fastack = 0;
                 seg.rto = rx_rto;
-                seg.resendts = current + seg.rto;
+                seg.resendts = current.wrapping_add(seg.rto);
                 seg.xmit += 1;
                 change += 1;
             }
@@ -1763,6 +1787,183 @@ mod tests {
         p.extend_from_slice(&len.to_le_bytes()); // len
         p.resize(HEADER + len as usize, 0xAA);
         p
+    }
+
+    /// 造一个 `ts` 由对端完全控制的 24 字节 KCP ACK（无载荷）。
+    fn crafted_ack(conv: u32, ts: u32) -> Vec<u8> {
+        let mut p = Vec::with_capacity(HEADER);
+        p.extend_from_slice(&conv.to_le_bytes());
+        p.push(IKCP_CMD_ACK);
+        p.push(0); // frg
+        p.extend_from_slice(&128u16.to_le_bytes()); // wnd
+        p.extend_from_slice(&ts.to_le_bytes());
+        p.extend_from_slice(&0u32.to_le_bytes()); // sn
+        p.extend_from_slice(&0u32.to_le_bytes()); // una
+        p.extend_from_slice(&0u32.to_le_bytes()); // len
+        p
+    }
+
+    /// 回归（Round 21 extra x36-kcp）：对端伪造 ACK 的 `ts` 可以让首个 RTT 采样
+    /// 达到 `0x7FFF_FFFF`，旧代码 `rx_srtt + rx_rttval * 4` 在 debug 构建中溢出
+    /// panic。这里直接喂 finding 里的原样载荷，并继续覆盖平滑分支的边界值。
+    #[test]
+    fn crafted_ack_timestamp_does_not_overflow_rtt_math() {
+        let mut k = Kcp::new(7, IKCP_MTU_DEF);
+        k.set_nodelay(true, IKCP_INTERVAL, IKCP_FASTACK_LIMIT);
+
+        // conv=7、cmd=ACK、ts=0x80000001；current=0 ⇒ rtt=0x7fffffff。
+        let pkt = crafted_ack(7, 0x8000_0001);
+        assert_eq!(pkt.len(), HEADER);
+        k.input(&pkt).expect("极端 ACK 时间戳应被接受而不是 panic");
+        assert_eq!(k.rx_rto, IKCP_RTO_MAX, "RTO 必须夹到 KCP 上限");
+        assert!(
+            k.rx_srtt <= IKCP_RTO_MAX && k.rx_rttval <= IKCP_RTO_MAX,
+            "srtt/rttval 也必须夹到上限：srtt={} rttval={}",
+            k.rx_srtt,
+            k.rx_rttval
+        );
+
+        // 继续覆盖平滑分支和几个边界采样（按 current(0) - rtt 反推 ts）。
+        for rtt in [
+            0x7FFF_FFFFu32,
+            0x5555_5556,
+            0x5555_5555,
+            60_001,
+            60_000,
+            1,
+            0,
+        ] {
+            let r = k.input(&crafted_ack(7, rtt.wrapping_neg()));
+            assert!(r.is_ok(), "rtt={rtt:#x} 的 ACK 不应被拒绝：{r:?}");
+            assert!(
+                (k.rx_minrto..=IKCP_RTO_MAX).contains(&k.rx_rto),
+                "rtt={rtt:#x} 后 rx_rto={} 超出范围",
+                k.rx_rto
+            );
+            assert!(
+                k.rx_srtt <= IKCP_RTO_MAX && k.rx_rttval <= IKCP_RTO_MAX,
+                "rtt={rtt:#x} 后 srtt={} rttval={} 超出范围",
+                k.rx_srtt,
+                k.rx_rttval
+            );
+        }
+    }
+
+    /// 回归（Round 21 extra x36-kcp）：单个未认证的伪造 ACK 不得打死 KCP accept 循环。
+    ///
+    /// `KcpListener::accept` 在返回流之前会同步把首包喂给 `Kcp::input`，所以旧代码
+    /// 的 RTT 溢出 panic 会直接 unwind 掉 accept 任务，并连同 UDP socket 一起丢弃。
+    #[tokio::test]
+    async fn crafted_ack_timestamp_does_not_kill_accept_loop() {
+        use tokio::io::AsyncReadExt;
+
+        let listener = KcpListener::bind("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (accepted_tx, mut accepted_rx) = mpsc::unbounded_channel();
+        let accept_loop = tokio::spawn(async move {
+            loop {
+                match listener.accept().await {
+                    Ok((stream, peer)) => {
+                        if accepted_tx.send((stream, peer)).is_err() {
+                            return;
+                        }
+                    }
+                    Err(_) => return,
+                }
+            }
+        });
+
+        // ① 未认证的单个 24 字节 ACK：conv=7、cmd=ACK、ts=0x80000001。
+        let attacker = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let attacker_addr = attacker.local_addr().unwrap();
+        attacker
+            .send_to(&crafted_ack(7, 0x8000_0001), addr)
+            .await
+            .unwrap();
+
+        let (first_stream, first_peer) =
+            tokio::time::timeout(Duration::from_secs(5), accepted_rx.recv())
+                .await
+                .expect("crafted ACK 让 accept 循环卡死（旧代码在这里 panic）")
+                .expect("accept 循环已退出（旧代码：RTT 加法溢出 panic）");
+        assert_eq!(first_peer, attacker_addr);
+        drop(first_stream);
+
+        // ② 同一个 listener 必须还能接新会话，证明确实是 accept 循环与 UDP socket 还活着。
+        let second = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let second_addr = second.local_addr().unwrap();
+        let mut hello = Kcp::new(9, IKCP_MTU_DEF);
+        hello.send(b"hello");
+        hello.flush_now(0);
+        let pkt = hello.out.pop_front().unwrap();
+        second.send_to(&pkt, addr).await.unwrap();
+
+        let (mut second_stream, second_peer) =
+            tokio::time::timeout(Duration::from_secs(5), accepted_rx.recv())
+                .await
+                .expect("crafted ACK 之后 accept 循环不再接收新会话")
+                .expect("accept 循环在收到首个会话后退出");
+        assert_eq!(second_peer, second_addr);
+        let mut got = [0u8; 5];
+        tokio::time::timeout(Duration::from_secs(5), second_stream.read_exact(&mut got))
+            .await
+            .expect("第二会话读超时：KCP 驱动没有恢复工作")
+            .unwrap();
+        assert_eq!(&got, b"hello");
+
+        assert!(!accept_loop.is_finished(), "accept 循环应当仍然存活");
+        drop(second_stream);
+        accept_loop.abort();
+        let _ = accept_loop.await;
+    }
+
+    /// 同一类算术（finding 的 other verified behaviors）：u32 毫秒回绕点附近，
+    /// `current + seg.rto` / `current + probe_wait` 旧代码在 debug 下也会溢出 panic。
+    #[test]
+    fn timers_wrap_safely_near_u32_millis_boundary() {
+        // ① 首发送：rx_rto 被伪造 ACK 拉到 60000 时，current + rto 跨过 u32::MAX。
+        let mut b = Kcp::new(2, IKCP_MTU_DEF);
+        b.set_nodelay(true, IKCP_INTERVAL, IKCP_FASTACK_LIMIT);
+        // 直接置成伪造 ACK 会把 rx_rto 拉到的上限，使本项与 RTT 修复解耦。
+        b.rx_rto = IKCP_RTO_MAX;
+        b.send(b"x");
+        b.update(0xFFFF_FF00);
+        b.update(0xFFFF_FF10);
+        assert!(!b.out.is_empty(), "应当正常发出首个 PUSH");
+
+        // ② 重传：rto 退避后的 resendts = current + seg.rto 再次跨过回绕点。
+        let mut a = Kcp::new(1, IKCP_MTU_DEF);
+        a.set_nodelay(true, IKCP_INTERVAL, IKCP_FASTACK_LIMIT);
+        a.send(b"wrap");
+        a.flush_now(0xFFFF_FF00);
+        assert!(!a.out.is_empty());
+        a.out.clear();
+        let mut retransmitted = false;
+        for step in 1..=64u32 {
+            a.update(0xFFFF_FF00u32.wrapping_add(step * 10));
+            if a.out.pop_front().is_some() {
+                retransmitted = true;
+                break;
+            }
+        }
+        assert!(retransmitted, "时间跨过 u32 回绕点后应正常触发 RTO 重传");
+
+        // ③ 窗口探测：rmt_wnd == 0 时 ts_probe = current + probe_wait 也会跨回绕。
+        let mut c = Kcp::new(3, IKCP_MTU_DEF);
+        c.set_nodelay(true, IKCP_INTERVAL, IKCP_FASTACK_LIMIT);
+        let mut zero_wnd = crafted_ack(3, 0);
+        zero_wnd[6..8].copy_from_slice(&0u16.to_le_bytes());
+        c.input(&zero_wnd).unwrap();
+        c.flush_now(0xFFFF_F000);
+        assert_eq!(c.rmt_wnd, 0);
+        assert_eq!(c.probe_wait, IKCP_PROBE_INIT);
+        assert_eq!(
+            c.ts_probe,
+            0xFFFF_F000u32.wrapping_add(IKCP_PROBE_INIT),
+            "ts_probe 必须按 u32 回绕语义计算"
+        );
     }
 
     /// **解码层拒绝超过 MTU 的单段**。
