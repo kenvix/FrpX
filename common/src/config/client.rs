@@ -16,7 +16,7 @@ use super::defaults::{
     default_log_level, default_log_max_days, default_pool_count, default_predict_window,
     default_reconnect_interval, default_tcp_mux_keepalive_interval, default_transport_protocol,
     default_true, default_udp_packet_size, default_webserver_addr, default_xtcp_transport,
-    is_websocket, is_wss,
+    is_http_upgrade, is_http_upgrade_tls, is_websocket, is_wss,
 };
 use super::parse::{finalize_client_config, glob_match, parse_client_decoded, parse_include_file};
 use super::protocol::Protocol;
@@ -551,6 +551,14 @@ pub struct ClientConfig {
     #[serde(default, rename = "websocketEnable")]
     pub websocket_enable: bool,
 
+    /// HTTP Upgrade 传输（`[transport.httpUpgrade]` / `[transport.http_upgrade]`）。
+    ///
+    /// 握手后是裸字节流，没有 WebSocket 帧；`upgrade` 可伪装成 `websocket`。
+    /// 是否启用由 `transport.protocol` 是否为 `http-upgrade` / `http-upgrade-tls`
+    /// 决定，和 `websocket` 段本身不负责开关一样。
+    #[serde(default)]
+    pub http_upgrade: crate::http_upgrade::HttpUpgradeConfig,
+
     /// VirtualNet 虚拟网络（`[virtualNet]`）。
     #[serde(default, rename = "virtualNet")]
     pub virtual_net: crate::vnet::VirtualNetConfig,
@@ -631,6 +639,7 @@ impl Default for ClientConfig {
             metrics_server: Default::default(),
             websocket: Default::default(),
             websocket_enable: false,
+            http_upgrade: Default::default(),
             virtual_net: Default::default(),
             unsupported_fields: Vec::new(),
         }
@@ -1028,6 +1037,10 @@ impl ClientConfig {
     /// - 官方原味：`transport.protocol = "websocket"`（或 `"wss"`）；
     /// - 速记开关：`transport.websocket.enable = true` / `websocketEnable = true`。
     pub fn websocket_enabled(&self) -> bool {
+        // 显式选择了 HTTP Upgrade 协议时，协议优先于旧的 websocketEnable 速记。
+        if self.http_upgrade_enabled() {
+            return false;
+        }
         self.websocket_enable
             || is_websocket(&self.transport_protocol)
             || is_wss(&self.transport_protocol)
@@ -1036,6 +1049,20 @@ impl ClientConfig {
     /// WebSocket 之前是否要先做 TLS（也就是 `wss`）。
     pub fn websocket_tls(&self) -> bool {
         is_wss(&self.transport_protocol)
+    }
+
+    /// 是否走 HTTP Upgrade 传输（明文 `http-upgrade` 或带 TLS 的
+    /// `http-upgrade-tls`，含 `httpupgrade` / `httpupgradetls` 别名）。
+    ///
+    /// 配了 `http-upgrade` 协议时即使同时留着 `websocketEnable = true`，
+    /// 也按 HTTP Upgrade 走（显式协议优先于旧速记开关）。
+    pub fn http_upgrade_enabled(&self) -> bool {
+        is_http_upgrade(&self.transport_protocol) || is_http_upgrade_tls(&self.transport_protocol)
+    }
+
+    /// HTTP Upgrade 之前是否必须先做 TLS（也就是 `http-upgrade-tls`）。
+    pub fn http_upgrade_tls(&self) -> bool {
+        is_http_upgrade_tls(&self.transport_protocol)
     }
 
     /// 实际生效的共享密钥。

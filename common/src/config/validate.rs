@@ -18,8 +18,15 @@ use super::proxy::{ProxyConfig, VisitorConfig};
 /// 官方 `validation.SupportedLogLevels`（顺序/拼写必须与官方报错一致）。
 pub(crate) const SUPPORTED_LOG_LEVELS: &[&str] = &["trace", "debug", "info", "warn", "error"];
 /// 官方 `validation.SupportedTransportProtocols`。
-pub(crate) const SUPPORTED_TRANSPORT_PROTOCOLS: &[&str] =
-    &["tcp", "kcp", "quic", "websocket", "wss"];
+pub(crate) const SUPPORTED_TRANSPORT_PROTOCOLS: &[&str] = &[
+    "tcp",
+    "kcp",
+    "quic",
+    "websocket",
+    "wss",
+    "http-upgrade",
+    "http-upgrade-tls",
+];
 /// 官方 `validation.SupportedHTTPPluginOps`。
 pub(crate) const SUPPORTED_HTTP_PLUGIN_OPS: &[&str] = &[
     "Login",
@@ -44,11 +51,15 @@ pub(crate) fn validate_log_level(level: &str) -> Result<()> {
     Ok(())
 }
 
-/// 官方 `validateTransportConfig`：`transport.protocol` 只认五种。
+/// 官方 `validateTransportConfig` 的枚举，加上 NFRP 的 `http-upgrade` /
+/// `http-upgrade-tls`（含 `httpupgrade` / `httpupgradetls` 别名）。
 pub(crate) fn validate_transport_protocol(protocol: &str) -> Result<()> {
-    if !SUPPORTED_TRANSPORT_PROTOCOLS.contains(&protocol) {
+    if !SUPPORTED_TRANSPORT_PROTOCOLS.contains(&protocol)
+        && !super::defaults::is_http_upgrade(protocol)
+        && !super::defaults::is_http_upgrade_tls(protocol)
+    {
         return Err(crate::error::Error::Protocol(
-            "invalid transport.protocol, optional values are [tcp kcp quic websocket wss]"
+            "invalid transport.protocol, optional values are [tcp kcp quic websocket wss http-upgrade http-upgrade-tls]"
                 .to_string(),
         ));
     }

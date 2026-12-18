@@ -65,9 +65,10 @@ fn validate_client_tls_trust(cfg: &ClientConfig) -> Result<()> {
     if cfg.tls_use_system_ca
         && !cfg.tls_enable
         && !cfg.transport_protocol.eq_ignore_ascii_case("wss")
+        && !cfg.http_upgrade_tls()
     {
         return Err(crate::error::Error::Protocol(
-            "transport.tls.useSystemCa requires transport.tls.enable to be true unless transport.protocol is wss"
+            "transport.tls.useSystemCa requires transport.tls.enable to be true unless transport.protocol is wss or http-upgrade-tls"
                 .to_string(),
         ));
     }
@@ -434,6 +435,7 @@ pub(super) fn finalize_client_config(cfg: &mut ClientConfig) -> Result<()> {
     // 官方 `validateTransportConfig`：协议枚举与心跳超时约束。
     validate_transport_protocol(&cfg.transport_protocol)?;
     cfg.validate_heartbeat_timeout()?;
+    cfg.http_upgrade.validate()?;
     for p in &cfg.proxies {
         reject_structured_proxy(p)?;
     }
@@ -531,6 +533,7 @@ fn parse_server_rendered(raw: &str) -> Result<ServerConfig> {
         validate_server_tls_trust(&cfg)?;
         validate_log_level(&cfg.log_level)?;
         validate_http_plugin_ops(&cfg)?;
+        cfg.http_upgrade.validate()?;
         return Ok(cfg);
     }
     parse_server_toml_rendered(raw)
@@ -755,6 +758,7 @@ fn parse_server_toml_rendered(raw: &str) -> Result<ServerConfig> {
     cfg.web_server.tls.present = web_tls_present;
     cfg.metrics_server.tls.present = metrics_tls_present;
     validate_server_tls_trust(&cfg)?;
+    cfg.http_upgrade.validate()?;
     Ok(cfg)
 }
 

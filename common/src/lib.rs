@@ -92,6 +92,7 @@ pub mod frp_config;
 pub mod frp_legacy;
 pub mod http1;
 pub mod http_relay;
+pub mod http_upgrade;
 pub mod httpc;
 /// 可选的 Linux io_uring 原始 TCP 中继后端（feature `io-uring`；默认关闭）。
 ///

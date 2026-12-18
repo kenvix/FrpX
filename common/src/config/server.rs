@@ -795,6 +795,13 @@ pub struct ServerConfig {
     #[serde(default)]
     pub websocket: crate::ws::WebSocketConfig,
 
+    /// HTTP Upgrade 传输（`[transport.httpUpgrade]` / `[transport.http_upgrade]`）。
+    ///
+    /// 与 WebSocket 一样在主端口按请求行嗅探；握手后直接进 yamux / frp 握手。
+    /// 服务端始终同时接受 `Upgrade: frp` 与 `Upgrade: websocket` / `ws`。
+    #[serde(default)]
+    pub http_upgrade: crate::http_upgrade::HttpUpgradeConfig,
+
     /// VirtualNet 虚拟网络（`[vnet]`）。
     #[serde(default)]
     pub vnet: crate::vnet::VirtualNetConfig,
@@ -1253,6 +1260,7 @@ impl Default for ServerConfig {
             deny_unknown: false,
             audit: Default::default(),
             websocket: Default::default(),
+            http_upgrade: Default::default(),
             vnet: Default::default(),
             vnet_port: None,
             unsupported_fields: Vec::new(),

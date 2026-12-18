@@ -30,10 +30,11 @@ pub use self::client::{
     ClientConfig, MetricsServerConfig, StoreConfig, WebServerConfig, WebTlsConfig,
 };
 pub use self::defaults::{
-    clamp_udp_packet_size, is_kcp, is_quic, is_websocket, is_wss, DEFAULT_BIND_ADDR,
-    DEFAULT_CONTROL_PORT, DEFAULT_HEARTBEAT_INTERVAL, DEFAULT_HEARTBEAT_TIMEOUT, DEFAULT_LOG_LEVEL,
-    DEFAULT_LOG_MAX_DAYS, DEFAULT_RECONNECT_INTERVAL, DEFAULT_VHOST_HTTP_TIMEOUT,
-    DEFAULT_WORK_CONN_IDLE_TIMEOUT, DEFAULT_WORK_PORT, MAX_UDP_PACKET_SIZE,
+    clamp_udp_packet_size, is_http_upgrade, is_http_upgrade_tls, is_kcp, is_quic, is_websocket,
+    is_wss, DEFAULT_BIND_ADDR, DEFAULT_CONTROL_PORT, DEFAULT_HEARTBEAT_INTERVAL,
+    DEFAULT_HEARTBEAT_TIMEOUT, DEFAULT_LOG_LEVEL, DEFAULT_LOG_MAX_DAYS, DEFAULT_RECONNECT_INTERVAL,
+    DEFAULT_VHOST_HTTP_TIMEOUT, DEFAULT_WORK_CONN_IDLE_TIMEOUT, DEFAULT_WORK_PORT,
+    MAX_UDP_PACKET_SIZE,
 };
 pub use self::parse::{
     default_config_path, is_visitor_type, load_client_config, load_server_config, parse_client,

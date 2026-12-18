@@ -97,6 +97,24 @@ pub fn is_wss(protocol: &str) -> bool {
     p == "wss" || p == "websockets"
 }
 
+/// 是否走明文 HTTP Upgrade 传输（`transport.protocol = "http-upgrade"`）。
+///
+/// 与 [`is_websocket`] 一样宽容大小写与分隔符：`http-upgrade` / `http_upgrade`
+/// / `httpupgrade` 都算；`-tls` 后缀由 [`is_http_upgrade_tls`] 判定。
+pub fn is_http_upgrade(protocol: &str) -> bool {
+    let p = protocol.trim().to_ascii_lowercase().replace(['-', '_'], "");
+    p == "httpupgrade"
+}
+
+/// 是否走 **TLS 之上的** HTTP Upgrade 传输（`transport.protocol = "http-upgrade-tls"`）。
+///
+/// 与 `wss` 一样自带 TLS，不需要再写 `transport.tls.enable`；`http-upgrade`
+/// 是否加 TLS 仍由 `transport.tls.enable` 决定（与 `websocket` 同口径）。
+pub fn is_http_upgrade_tls(protocol: &str) -> bool {
+    let p = protocol.trim().to_ascii_lowercase().replace(['-', '_'], "");
+    p == "httpupgradetls"
+}
+
 pub(super) fn default_health_timeout() -> u64 {
     3
 }

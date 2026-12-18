@@ -81,7 +81,7 @@ featureGates features file force gateway group groupKey group_key header_len hea
 health_check_http_headers health_check_interval_s health_check_max_failed
 health_check_timeout_s health_check_type health_check_url heartbeatInterval heartbeatTimeout
 heartbeat_interval heartbeat_timeout host hostHeaderRewrite host_header_rewrite hot_reload
-httpHeaders httpPassword httpPlugins httpUser http_pwd http_user identity_ttl includes
+httpHeaders httpPassword httpPlugins httpUser httpUpgrade http_upgrade http_pwd http_user identity_ttl includes
 insecureSkipVerify intervalSeconds issuer kcpBindPort kcp_bind_port kcp_max_sessions
 keepTunnelOpen keepalivePeriod keyFile keyPath knock knock_secret lb_policy level limits
 loadBalancer localAddr localIP localPath localPort local_addr locations log log_level log_to
@@ -463,8 +463,33 @@ fn hoist_websocket_table(
     Ok(())
 }
 
-/// 官方 `transport.quic.*`（NFRP 尚未实现）+ NFRP 的 `transport.websocket.*`。
-/// 两者都接受官方/项目已知字段，未知字段照样拒绝。
+/// NFRP 扩展的 `[transport.httpUpgrade]`（`host` / `path` / `upgrade`）。
+///
+/// 表名同时接受 camelCase `httpUpgrade` 与 snake_case `http_upgrade`；
+/// 搬成顶层 `http_upgrade`（serde 字段同名的 snake_case 形式）。
+fn hoist_http_upgrade_table(t: &mut toml::Table, tr: &mut toml::Table, kind: &str) -> Result<()> {
+    let path = "transport.httpUpgrade";
+    let mut hu = match take_table_ci(tr, "httpUpgrade", kind, path)? {
+        Some(table) => table,
+        None => match take_table_ci(tr, "http_upgrade", kind, "transport.http_upgrade")? {
+            Some(table) => table,
+            None => return Ok(()),
+        },
+    };
+    reject_leftover(&hu, &["host", "path", "upgrade"], kind, path)?;
+    rename(&mut hu, "host", "host");
+    rename(&mut hu, "path", "path");
+    rename(&mut hu, "upgrade", "upgrade");
+    let top_exists =
+        find_key_ci(t, "httpUpgrade").is_some() || find_key_ci(t, "http_upgrade").is_some();
+    if !hu.is_empty() && !top_exists {
+        t.insert("http_upgrade".to_string(), Value::Table(hu));
+    }
+    Ok(())
+}
+
+/// 官方 `transport.quic.*`（NFRP 尚未实现）+ NFRP 的 `transport.websocket.*`
+/// 与 `transport.httpUpgrade.*`。都接受官方/项目已知字段，未知字段照样拒绝。
 fn check_transport_extras(
     t: &mut toml::Table,
     tr: &mut toml::Table,
@@ -474,7 +499,8 @@ fn check_transport_extras(
     if let Some(quic) = take_table_ci(tr, "quic", kind, "transport.quic")? {
         reject_quic_table(&quic, kind, "transport.quic")?;
     }
-    hoist_websocket_table(t, tr, kind, server)
+    hoist_websocket_table(t, tr, kind, server)?;
+    hoist_http_upgrade_table(t, tr, kind)
 }
 
 fn normalize_client_transport(t: &mut toml::Table) -> Result<()> {
@@ -1386,6 +1412,8 @@ const CLIENT_TOP: Renames = &[
     ("tcpMux", "tcp_mux"),
     ("p2pPort", "p2p_port"),
     ("p2pEnable", "p2p_enable"),
+    ("httpUpgrade", "http_upgrade"),
+    ("http_upgrade", "http_upgrade"),
 ];
 
 /// `[[proxies]]` 一条记录里的键名映射。
@@ -1509,6 +1537,8 @@ const SERVER_TOP: Renames = &[
     ),
     ("httpPlugins", "httpPlugins"),
     ("sshTunnelGateway", "sshTunnelGateway"),
+    ("httpUpgrade", "http_upgrade"),
+    ("http_upgrade", "http_upgrade"),
 ];
 
 /// 把一份服务端配置的键名从 frp 风格规范化成 NFrp 风格（原地修改）。
