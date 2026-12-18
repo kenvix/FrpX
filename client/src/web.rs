@@ -31,7 +31,7 @@ use std::{
 };
 
 use nfrp_common::{
-    config::{ClientConfig, ProxyConfig},
+    config::{ClientConfig, HttpHeader, ProxyConfig, VisitorConfig},
     frp::{
         conn::FrpConn,
         msg::{CloseProxy, FrpMessage},
@@ -802,6 +802,50 @@ async fn route(
                 }
             }
         }
+        // 官方 `GET /api/visitor/{name}/config`。用 reload 维护的「当前生效」
+        // visitor 快照：`hub.cfg.visitors` 是启动时的 Arc，reload 换 visitor 后
+        // 已过期。
+        ("GET", path) if path.starts_with("/api/visitor/") && path.ends_with("/config") => {
+            let raw = &path["/api/visitor/".len()..path.len() - "/config".len()];
+            let name = http1::percent_decode(raw);
+            visitor_config_response(&crate::reload::current_visitors(), &name)
+        }
+        // ---- 官方 `[store]` 管理接口（`/api/store/*`）----
+        //
+        // 官方只有在配置了 store source 时才注册这些路由。NFRP 的 `[store] path`
+        // 是另一套落盘格式（`store.rs`），这里把它当作 store source：
+        // `GET` 列表 / 详情 / `POST` / `PUT` / `DELETE` 代理都映射到 NFRP 的
+        // store + 运行中代理表（写操作会真正注册 / 注销并通过 `[store]` 落盘）。
+        // store 未启用时按官方 `ErrStoreDisabled` 口径回 404。
+        ("GET", "/api/store/proxies") => store_list_proxies(hub),
+        ("POST", "/api/store/proxies") => store_create_proxy(hub, &req.body).await,
+        ("GET", path) if path.starts_with("/api/store/proxies/") => {
+            let name = http1::percent_decode(&path["/api/store/proxies/".len()..]);
+            store_get_proxy(hub, &name)
+        }
+        ("PUT", path) if path.starts_with("/api/store/proxies/") => {
+            let name = http1::percent_decode(&path["/api/store/proxies/".len()..]);
+            store_update_proxy(hub, &name, &req.body).await
+        }
+        ("DELETE", path) if path.starts_with("/api/store/proxies/") => {
+            let name = http1::percent_decode(&path["/api/store/proxies/".len()..]);
+            store_delete_proxy(hub, &name).await
+        }
+        // NFRP 的 store 只持久化代理；visitor 不进 store 文件 → 官方 store
+        // visitor 列表恒为空，详情 404，写操作 501（见下）。
+        ("GET", "/api/store/visitors") => store_list_visitors(hub),
+        ("GET", path) if path.starts_with("/api/store/visitors/") => {
+            let name = http1::percent_decode(&path["/api/store/visitors/".len()..]);
+            store_get_visitor(hub, &name)
+        }
+        (_, path) if path.starts_with("/api/store/visitors") => (
+            501,
+            CT_JSON,
+            official_error_body(
+                501,
+                "store visitors API is not supported by NFRP (only proxies are stored)",
+            ),
+        ),
         ("POST", "/api/proxies/add") => match hub.add(&req.body).await {
             Ok(m) => (200, CT_JSON, ok_body(&m)),
             Err(e) => (400, CT_JSON, err_body("add_failed", &e)),
@@ -832,7 +876,24 @@ async fn route(
             ];
             let known_dynamic_proxy_config =
                 path.starts_with("/api/proxy/") && path.ends_with("/config");
-            if KNOWN.contains(&path) || known_dynamic_proxy_config {
+            let known_visitor_config =
+                path.starts_with("/api/visitor/") && path.ends_with("/config");
+            let known_store_path = path == "/api/store/proxies"
+                || path.starts_with("/api/store/proxies/")
+                || path == "/api/store/visitors"
+                || path.starts_with("/api/store/visitors/");
+            if KNOWN.contains(&path)
+                || known_dynamic_proxy_config
+                || known_visitor_config
+                || known_store_path
+            {
+                if known_visitor_config || known_store_path {
+                    return (
+                        405,
+                        CT_JSON,
+                        official_error_body(405, &format!("Method Not Allowed: {method} {path}")),
+                    );
+                }
                 (
                     405,
                     CT_JSON,
@@ -1217,6 +1278,677 @@ fn err_body(code: &str, message: &str) -> String {
 /// `/api/proxy/{name}/config`）；NFRP 原生路由仍用 [`err_body`] 的小写 envelope。
 fn official_error_body(code: u16, message: &str) -> String {
     serde_json::json!({ "Code": code, "Msg": message }).to_string()
+}
+
+// ---------------------------------------------------------------------------
+// 官方 client admin API 兼容：`/api/visitor/{name}/config` 与 `/api/store/*`
+// ---------------------------------------------------------------------------
+
+/// 官方 `VisitorDefinition`：`{name,type,<type>:{...camelCase...}}`。
+///
+/// 与 `reload::proxy_definition_json` 同一口径（字段按官方 v0.72.1
+/// `VisitorBaseConfig` / `XTCPVisitorConfig` 的 JSON tag 映射）：
+/// `transport` 恒存在（官方结构体字段 omitempty 不生效）、`plugin` 空时为 null、
+/// `bindAddr` / `bindPort` 只在有值时出现，xtcp 补 `Complete()` 的默认值。
+fn visitor_definition_json(v: &VisitorConfig) -> serde_json::Value {
+    use serde_json::{Map, Value};
+
+    let visitor_type = if v.visitor_type.is_empty() {
+        "stcp".to_string()
+    } else {
+        v.visitor_type.clone()
+    };
+    let mut block = Map::new();
+    block.insert("name".into(), Value::String(v.name.clone()));
+    block.insert("type".into(), Value::String(visitor_type.clone()));
+    if let Some(enabled) = v.enabled {
+        block.insert("enabled".into(), Value::Bool(enabled));
+    }
+    let mut transport = Map::new();
+    if v.transport.use_encryption {
+        transport.insert("useEncryption".into(), Value::Bool(true));
+    }
+    if v.transport.use_compression {
+        transport.insert("useCompression".into(), Value::Bool(true));
+    }
+    block.insert("transport".into(), Value::Object(transport));
+    if !v.secret_key.is_empty() {
+        block.insert("secretKey".into(), Value::String(v.secret_key.clone()));
+    }
+    if !v.server_user.is_empty() {
+        block.insert("serverUser".into(), Value::String(v.server_user.clone()));
+    }
+    if !v.server_name.is_empty() {
+        block.insert("serverName".into(), Value::String(v.server_name.clone()));
+    }
+    if !v.bind_addr.is_empty() {
+        block.insert("bindAddr".into(), Value::String(v.bind_addr.clone()));
+    }
+    if v.bind_port != 0 {
+        block.insert("bindPort".into(), Value::from(v.bind_port));
+    }
+    let plugin = if v.plugin.is_empty() {
+        Value::Null
+    } else {
+        serde_json::json!({
+            "type": v.plugin,
+            "destinationIP": v.plugin_destination_ip,
+        })
+    };
+    block.insert("plugin".into(), plugin);
+    if visitor_type == "xtcp" {
+        block.insert(
+            "protocol".into(),
+            Value::String(v.effective_protocol("quic").to_string()),
+        );
+        if v.keep_tunnel_open {
+            block.insert("keepTunnelOpen".into(), Value::Bool(true));
+        }
+        block.insert(
+            "maxRetriesAnHour".into(),
+            Value::from(v.effective_max_retries_an_hour()),
+        );
+        block.insert(
+            "minRetryInterval".into(),
+            Value::from(v.effective_min_retry_interval().as_secs()),
+        );
+        if !v.fallback_to.is_empty() {
+            block.insert("fallbackTo".into(), Value::String(v.fallback_to.clone()));
+        }
+        if let Some(timeout) = v.effective_fallback_timeout() {
+            block.insert(
+                "fallbackTimeoutMs".into(),
+                Value::from(timeout.as_millis() as i64),
+            );
+        }
+        if v.nat_traversal.disable_assisted_addrs {
+            block.insert(
+                "natTraversal".into(),
+                serde_json::json!({ "disableAssistedAddrs": true }),
+            );
+        }
+    }
+    let mut out = Map::new();
+    out.insert("name".into(), Value::String(v.name.clone()));
+    out.insert("type".into(), Value::String(visitor_type.clone()));
+    out.insert(visitor_type, Value::Object(block));
+    Value::Object(out)
+}
+
+/// `GET /api/visitor/{name}/config` 的纯函数部分：按名字在传入的 visitor
+/// 快照里查，找到回 `VisitorDefinition`，否则回官方 404 `Code/Msg`。
+fn visitor_config_response(visitors: &[VisitorConfig], name: &str) -> (u16, &'static str, String) {
+    if name.trim().is_empty() {
+        return (
+            400,
+            CT_JSON,
+            official_error_body(400, "visitor name is required"),
+        );
+    }
+    match visitors.iter().find(|v| v.name == name) {
+        Some(v) => (200, CT_JSON, visitor_definition_json(v).to_string()),
+        None => (
+            404,
+            CT_JSON,
+            official_error_body(404, &format!("visitor \"{name}\" not found")),
+        ),
+    }
+}
+
+fn store_disabled_response() -> (u16, &'static str, String) {
+    (
+        404,
+        CT_JSON,
+        official_error_body(404, "store disabled: store API is disabled"),
+    )
+}
+
+fn store_list_proxies(hub: &Hub) -> (u16, &'static str, String) {
+    if !hub.store.is_enabled() {
+        return store_disabled_response();
+    }
+    let mut proxies: Vec<serde_json::Value> = hub
+        .store
+        .dynamic()
+        .iter()
+        .map(|s| crate::reload::proxy_definition_json(&s.proxy))
+        .collect();
+    proxies.sort_by(|a, b| {
+        a["name"]
+            .as_str()
+            .unwrap_or("")
+            .cmp(b["name"].as_str().unwrap_or(""))
+    });
+    (
+        200,
+        CT_JSON,
+        serde_json::json!({ "proxies": proxies }).to_string(),
+    )
+}
+
+fn store_get_proxy(hub: &Hub, name: &str) -> (u16, &'static str, String) {
+    if !hub.store.is_enabled() {
+        return store_disabled_response();
+    }
+    if name.trim().is_empty() {
+        return (
+            400,
+            CT_JSON,
+            official_error_body(400, "invalid argument: proxy name is required"),
+        );
+    }
+    match hub
+        .store
+        .dynamic()
+        .into_iter()
+        .find(|s| s.proxy.name == name)
+    {
+        Some(s) => (
+            200,
+            CT_JSON,
+            crate::reload::proxy_definition_json(&s.proxy).to_string(),
+        ),
+        None => (
+            404,
+            CT_JSON,
+            official_error_body(404, &format!("not found: proxy \"{name}\"")),
+        ),
+    }
+}
+
+/// 没有控制会话时把一个 store 代理落到本地表 + 持久化文件。
+///
+/// 官方 store API 走 reload，不要求控制连接；NFRP 的 `Hub::add` 要等主循环发
+/// `NewProxy`，断线时必然失败。这里按同样的校验口径落本地表 / 写 store，下次
+/// 会话建立时会像其它动态代理一样注册。`Err((status, msg))` 中的 `msg` 已带
+/// 官方 `invalid argument:` / `apply config failed:` 前缀。
+fn offline_add_store_proxy(hub: &Hub, p: &ProxyConfig) -> Result<(), (u16, String)> {
+    nfrp_common::config::validate_remote_proxy(p, false)
+        .map_err(|e| (400, format!("invalid argument: {e}")))?;
+    hub.store
+        .put_local(p)
+        .map_err(|e| (500, format!("apply config failed: {e}")))?;
+    if let Err(e) = hub.proxies.insert_dynamic(p.clone()) {
+        let _ = hub.store.remove(&p.name);
+        return Err((400, format!("invalid argument: {e}")));
+    }
+    hub.health.reset(p);
+    hub.forget_proxy(&p.name);
+    Ok(())
+}
+
+/// 官方 `POST /api/store/proxies`：解析 ProxyDefinition → NFRP ProxyConfig →
+/// 走既有 `Hub::add`（注册 NewProxy + 落盘 `[store]`）。
+async fn store_create_proxy(hub: &Arc<Hub>, body: &str) -> (u16, &'static str, String) {
+    if !hub.store.is_enabled() {
+        return store_disabled_response();
+    }
+    let payload: serde_json::Value = match serde_json::from_str(body) {
+        Ok(v) => v,
+        Err(e) => {
+            return (
+                400,
+                CT_JSON,
+                official_error_body(400, &format!("parse JSON error: {e}")),
+            )
+        }
+    };
+    let p = match proxy_config_from_definition(&payload, None) {
+        Ok(p) => p,
+        Err(e) => {
+            return (
+                400,
+                CT_JSON,
+                official_error_body(400, &format!("invalid argument: {e}")),
+            )
+        }
+    };
+    if hub.proxies.get(&p.name).is_some()
+        || hub.store.dynamic().iter().any(|s| s.proxy.name == p.name)
+    {
+        return (
+            409,
+            CT_JSON,
+            official_error_body(
+                409,
+                &format!("conflict: proxy \"{}\" already exists", p.name),
+            ),
+        );
+    }
+    let request = serde_json::to_string(&p).unwrap_or_default();
+    match hub.add(&request).await {
+        Ok(_) => match hub
+            .store
+            .dynamic()
+            .into_iter()
+            .find(|s| s.proxy.name == p.name)
+        {
+            Some(s) => (
+                200,
+                CT_JSON,
+                crate::reload::proxy_definition_json(&s.proxy).to_string(),
+            ),
+            None => (
+                200,
+                CT_JSON,
+                crate::reload::proxy_definition_json(&p).to_string(),
+            ),
+        },
+        Err(e) => {
+            // 官方 store API 在断线时也能生效；NFRP 的 `Hub::add` 需要控制会话，
+            // 没有会话时退回到「落本地表 + store」。
+            if hub.session.borrow().is_none() {
+                if let Err((status, msg)) = offline_add_store_proxy(hub, &p) {
+                    return (status, CT_JSON, official_error_body(status, &msg));
+                }
+                return (
+                    200,
+                    CT_JSON,
+                    crate::reload::proxy_definition_json(&p).to_string(),
+                );
+            }
+            (
+                400,
+                CT_JSON,
+                official_error_body(400, &format!("invalid argument: {e}")),
+            )
+        }
+    }
+}
+
+/// 官方 `PUT /api/store/proxies/{name}`：先移除旧代理再添加新代理，失败则
+/// 尽量把旧配置装回，避免一次更新失败把隧道删没。成功回更新后的定义。
+async fn store_update_proxy(hub: &Arc<Hub>, name: &str, body: &str) -> (u16, &'static str, String) {
+    if !hub.store.is_enabled() {
+        return store_disabled_response();
+    }
+    if name.trim().is_empty() {
+        return (
+            400,
+            CT_JSON,
+            official_error_body(400, "invalid argument: proxy name is required"),
+        );
+    }
+    let payload: serde_json::Value = match serde_json::from_str(body) {
+        Ok(v) => v,
+        Err(e) => {
+            return (
+                400,
+                CT_JSON,
+                official_error_body(400, &format!("parse JSON error: {e}")),
+            )
+        }
+    };
+    // 官方顺序：先 `payload.Validate(name, isUpdate=true)`（含 URL/body 名一致性），
+    // 再查 store 里有没有这个条目（没有才是 404）。
+    let p = match proxy_config_from_definition(&payload, Some(name)) {
+        Ok(p) => p,
+        Err(e) => {
+            return (
+                400,
+                CT_JSON,
+                official_error_body(400, &format!("invalid argument: {e}")),
+            )
+        }
+    };
+    let Some(old) = hub
+        .store
+        .dynamic()
+        .into_iter()
+        .find(|s| s.proxy.name == name)
+    else {
+        return (
+            404,
+            CT_JSON,
+            official_error_body(404, &format!("not found: proxy \"{name}\"")),
+        );
+    };
+    let was_live = hub.proxies.get(name).is_some();
+    if was_live {
+        if hub.session.borrow().is_none() {
+            // 离线：直接换本地表 + store（回滚旧配置）。
+            if let Err(e) = hub.proxies.remove_dynamic(name) {
+                return (
+                    500,
+                    CT_JSON,
+                    official_error_body(500, &format!("apply config failed: {e}")),
+                );
+            }
+            if let Err((status, msg)) = offline_add_store_proxy(hub, &p) {
+                let _ = hub.proxies.insert_dynamic(old.proxy.clone());
+                let _ = hub.store.put_local(&old.proxy);
+                hub.health.reset(&old.proxy);
+                return (status, CT_JSON, official_error_body(status, &msg));
+            }
+            return (
+                200,
+                CT_JSON,
+                crate::reload::proxy_definition_json(&p).to_string(),
+            );
+        }
+        if let Err(e) = hub
+            .remove(&serde_json::json!({ "name": name }).to_string())
+            .await
+        {
+            return (
+                500,
+                CT_JSON,
+                official_error_body(500, &format!("apply config failed: {e}")),
+            );
+        }
+        let new_request = serde_json::to_string(&p).unwrap_or_default();
+        if let Err(e) = hub.add(&new_request).await {
+            let old_request = serde_json::to_string(&old.proxy).unwrap_or_default();
+            let _ = hub.add(&old_request).await;
+            return (
+                500,
+                CT_JSON,
+                official_error_body(500, &format!("apply config failed: {e}")),
+            );
+        }
+    } else {
+        // store 里有、运行表里没有（例如被 start 过滤）：只更新 store 文件。
+        if let Err(e) = hub.store.put_local(&p) {
+            return (
+                500,
+                CT_JSON,
+                official_error_body(500, &format!("apply config failed: {e}")),
+            );
+        }
+    }
+    match hub
+        .store
+        .dynamic()
+        .into_iter()
+        .find(|s| s.proxy.name == name)
+    {
+        Some(s) => (
+            200,
+            CT_JSON,
+            crate::reload::proxy_definition_json(&s.proxy).to_string(),
+        ),
+        None => (
+            200,
+            CT_JSON,
+            crate::reload::proxy_definition_json(&p).to_string(),
+        ),
+    }
+}
+
+/// 官方 `DELETE /api/store/proxies/{name}`：成功回 200 空 body。
+async fn store_delete_proxy(hub: &Arc<Hub>, name: &str) -> (u16, &'static str, String) {
+    if !hub.store.is_enabled() {
+        return store_disabled_response();
+    }
+    if name.trim().is_empty() {
+        return (
+            400,
+            CT_JSON,
+            official_error_body(400, "invalid argument: proxy name is required"),
+        );
+    }
+    let in_store = hub.store.dynamic().iter().any(|s| s.proxy.name == name);
+    let live = hub.proxies.get(name).is_some();
+    if !in_store && !live {
+        return (
+            404,
+            CT_JSON,
+            official_error_body(404, &format!("not found: proxy \"{name}\"")),
+        );
+    }
+    if live {
+        if hub.session.borrow().is_none() {
+            // 离线：官方 store API 仍应生效 —— 摘本地表 + store，下次连接不再注册。
+            match hub.proxies.remove_dynamic(name) {
+                Ok(_) => {
+                    let _ = hub.store.remove(name);
+                    hub.health.remove(name);
+                    hub.forget_proxy(name);
+                    return (200, CT_JSON, String::new());
+                }
+                Err(e) => {
+                    return (
+                        500,
+                        CT_JSON,
+                        official_error_body(500, &format!("apply config failed: {e}")),
+                    )
+                }
+            }
+        }
+        if let Err(e) = hub
+            .remove(&serde_json::json!({ "name": name }).to_string())
+            .await
+        {
+            return (
+                500,
+                CT_JSON,
+                official_error_body(500, &format!("apply config failed: {e}")),
+            );
+        }
+    } else if let Err(e) = hub.store.remove(name) {
+        return (
+            500,
+            CT_JSON,
+            official_error_body(500, &format!("apply config failed: {e}")),
+        );
+    }
+    (200, CT_JSON, String::new())
+}
+
+fn store_list_visitors(hub: &Hub) -> (u16, &'static str, String) {
+    if !hub.store.is_enabled() {
+        return store_disabled_response();
+    }
+    // NFRP 的 store 文件只持久化代理；visitor 恒为空 store（写接口 501）。
+    (200, CT_JSON, r#"{"visitors":[]}"#.to_string())
+}
+
+fn store_get_visitor(hub: &Hub, name: &str) -> (u16, &'static str, String) {
+    if !hub.store.is_enabled() {
+        return store_disabled_response();
+    }
+    if name.trim().is_empty() {
+        return (
+            400,
+            CT_JSON,
+            official_error_body(400, "invalid argument: visitor name is required"),
+        );
+    }
+    (
+        404,
+        CT_JSON,
+        official_error_body(404, &format!("not found: visitor \"{name}\"")),
+    )
+}
+
+// ---- 官方 ProxyDefinition JSON → NFRP ProxyConfig ----
+
+fn json_ustr(v: &serde_json::Value, key: &str) -> String {
+    v.get(key)
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .to_string()
+}
+
+fn json_u64(v: &serde_json::Value, key: &str) -> u64 {
+    v.get(key).and_then(serde_json::Value::as_u64).unwrap_or(0)
+}
+
+fn json_string_vec(v: &serde_json::Value, key: &str) -> Vec<String> {
+    v.get(key)
+        .and_then(serde_json::Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn json_string_map(v: &serde_json::Value, key: &str) -> HashMap<String, String> {
+    v.get(key)
+        .and_then(serde_json::Value::as_object)
+        .map(|o| {
+            o.iter()
+                .map(|(k, val)| (k.clone(), val.as_str().unwrap_or("").to_string()))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// 把官方 `ProxyDefinition`（`{name,type,<type>:{...官方 camelCase...}}`）转成
+/// NFRP 的 `ProxyConfig`。
+///
+/// `expected_name` 非空时对应官方 `Validate(name, isUpdate=true)`：URL 里的
+/// 名字必须与 body 一致。只做结构映射；类型 / 插件 / tcpmux 的必填约束交给
+/// 后面的 `Hub::add`（与 `POST /api/proxies/add` 同一条 `validate_remote_proxy`
+/// 校验），保证 store 写入不会绕过既有校验。
+fn proxy_config_from_definition(
+    payload: &serde_json::Value,
+    expected_name: Option<&str>,
+) -> Result<ProxyConfig, String> {
+    let name = json_ustr(payload, "name").trim().to_string();
+    if name.is_empty() {
+        return Err("proxy name is required".to_string());
+    }
+    if let Some(expected) = expected_name {
+        if !expected.is_empty() && expected != name {
+            return Err("proxy name in URL must match name in body".to_string());
+        }
+    }
+    let proxy_type = json_ustr(payload, "type").trim().to_ascii_lowercase();
+    if !matches!(
+        proxy_type.as_str(),
+        "tcp" | "udp" | "http" | "https" | "tcpmux" | "stcp" | "sudp" | "xtcp"
+    ) {
+        return Err(format!("invalid proxy type: {proxy_type}"));
+    }
+    let Some(block) = payload.get(&proxy_type).filter(|v| v.is_object()) else {
+        return Err(format!(
+            "proxy type block \"{proxy_type}\" does not match type \"{proxy_type}\""
+        ));
+    };
+
+    let mut p = ProxyConfig {
+        name,
+        proxy_type: proxy_type.clone(),
+        ..Default::default()
+    };
+    p.enabled = block.get("enabled").and_then(serde_json::Value::as_bool);
+    p.metas = json_string_map(block, "metadatas");
+    p.annotations = json_string_map(block, "annotations");
+
+    if let Some(transport) = block.get("transport").filter(|v| v.is_object()) {
+        p.use_encryption = transport
+            .get("useEncryption")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        p.use_compression = transport
+            .get("useCompression")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        p.bandwidth_limit = json_ustr(transport, "bandwidthLimit");
+        p.bandwidth_limit_mode = json_ustr(transport, "bandwidthLimitMode");
+        p.proxy_protocol_version = json_ustr(transport, "proxyProtocolVersion");
+    }
+    if let Some(lb) = block.get("loadBalancer").filter(|v| v.is_object()) {
+        p.group = json_ustr(lb, "group");
+        p.group_key = json_ustr(lb, "groupKey");
+    }
+    if let Some(hc) = block.get("healthCheck").filter(|v| v.is_object()) {
+        p.health_check_type = json_ustr(hc, "type");
+        if !p.health_check_type.trim().is_empty() {
+            let timeout = json_u64(hc, "timeoutSeconds");
+            if timeout > 0 {
+                p.health_check_timeout_s = timeout;
+            }
+            let max_failed = json_u64(hc, "maxFailed");
+            if max_failed > 0 {
+                p.health_check_max_failed = max_failed as u32;
+            }
+            let interval = json_u64(hc, "intervalSeconds");
+            if interval > 0 {
+                p.health_check_interval_s = interval;
+            }
+            p.health_check_url = json_ustr(hc, "path");
+            if let Some(headers) = hc.get("httpHeaders").and_then(serde_json::Value::as_array) {
+                p.health_check_http_headers = headers
+                    .iter()
+                    .map(|h| HttpHeader {
+                        name: json_ustr(h, "name"),
+                        value: json_ustr(h, "value"),
+                    })
+                    .collect();
+            }
+        }
+    }
+    if let Some(plugin) = block.get("plugin").filter(|v| v.is_object()) {
+        p.plugin = json_ustr(plugin, "type");
+        p.plugin_local_path = {
+            let local = json_ustr(plugin, "localPath");
+            if local.is_empty() {
+                json_ustr(plugin, "unixPath")
+            } else {
+                local
+            }
+        };
+        p.plugin_strip_prefix = json_ustr(plugin, "stripPrefix");
+        p.plugin_user = json_ustr(plugin, "httpUser");
+        p.plugin_passwd = json_ustr(plugin, "httpPassword");
+        p.plugin_local_addr = json_ustr(plugin, "localAddr");
+        p.plugin_crt_path = json_ustr(plugin, "crtPath");
+        p.plugin_key_path = json_ustr(plugin, "keyPath");
+        p.plugin_host_header_rewrite = json_ustr(plugin, "hostHeaderRewrite");
+        if let Some(set) = plugin
+            .get("requestHeaders")
+            .and_then(|h| h.get("set"))
+            .and_then(serde_json::Value::as_object)
+        {
+            p.plugin_request_headers = set
+                .iter()
+                .map(|(k, v)| (k.clone(), v.as_str().unwrap_or("").to_string()))
+                .collect();
+        }
+    }
+
+    let local_ip = {
+        let ip = json_ustr(block, "localIP");
+        if ip.trim().is_empty() {
+            "127.0.0.1".to_string()
+        } else {
+            ip.trim().to_string()
+        }
+    };
+    let local_port = json_u64(block, "localPort").min(u16::MAX as u64) as u16;
+    if local_port != 0 || p.plugin.is_empty() {
+        p.local_addr = if local_ip.contains(':') && !local_ip.starts_with('[') {
+            format!("[{local_ip}]:{local_port}")
+        } else {
+            format!("{local_ip}:{local_port}")
+        };
+    }
+
+    p.custom_domains = json_string_vec(block, "customDomains");
+    p.subdomain = json_ustr(block, "subdomain");
+    p.locations = json_string_vec(block, "locations");
+    p.http_user = json_ustr(block, "httpUser");
+    p.http_pwd = json_ustr(block, "httpPassword");
+    p.host_header_rewrite = json_ustr(block, "hostHeaderRewrite");
+    p.route_by_http_user = json_ustr(block, "routeByHTTPUser");
+    p.multiplexer = json_ustr(block, "multiplexer");
+    p.secret_key = json_ustr(block, "secretKey");
+    p.allow_users = json_string_vec(block, "allowUsers");
+    if proxy_type == "xtcp" {
+        p.nat_traversal.disable_assisted_addrs = block
+            .get("natTraversal")
+            .and_then(|n| n.get("disableAssistedAddrs"))
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+    }
+    if matches!(proxy_type.as_str(), "tcp" | "udp") {
+        p.remote_port = json_u64(block, "remotePort").min(u16::MAX as u64) as u16;
+    }
+    Ok(p)
 }
 
 fn status_json(hub: &Arc<Hub>) -> String {
@@ -3956,5 +4688,297 @@ mod tests {
             .await
             .expect("服务端任务应结束")
             .unwrap();
+    }
+
+    // ------------------------------------------------------------------
+    // Round 24：官方 client admin API 兼容（/api/visitor/{name}/config、/api/store/*）
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn 官方_visitor_definition_与_404_信封() {
+        let base = VisitorConfig {
+            name: "vis1".into(),
+            visitor_type: "stcp".into(),
+            server_name: "secret".into(),
+            secret_key: "sk".into(),
+            bind_addr: "127.0.0.1".into(),
+            bind_port: 7001,
+            ..Default::default()
+        };
+        let (code, ctype, body) = visitor_config_response(std::slice::from_ref(&base), "vis1");
+        assert_eq!(code, 200);
+        assert_eq!(ctype, CT_JSON);
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["name"], "vis1");
+        assert_eq!(v["type"], "stcp");
+        assert_eq!(v["stcp"]["name"], "vis1");
+        assert_eq!(v["stcp"]["type"], "stcp");
+        assert_eq!(v["stcp"]["serverName"], "secret");
+        assert_eq!(v["stcp"]["secretKey"], "sk");
+        assert_eq!(v["stcp"]["bindAddr"], "127.0.0.1");
+        assert_eq!(v["stcp"]["bindPort"], 7001);
+        assert_eq!(v["stcp"]["transport"], serde_json::json!({}));
+        assert!(v["stcp"]["plugin"].is_null());
+        assert!(v["stcp"].get("protocol").is_none());
+        assert!(v.get("stcp").is_some() && v.get("xtcp").is_none());
+
+        let (code, _, body) = visitor_config_response(&[], "nope");
+        assert_eq!(code, 404);
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["Code"], 404);
+        assert_eq!(v["Msg"], "visitor \"nope\" not found");
+        let (code, _, _) = visitor_config_response(&[], "  ");
+        assert_eq!(code, 400);
+
+        // xtcp：协议 / 重试 / fallback 默认值按官方 `Complete()` 补全。
+        let mut xtcp = base;
+        xtcp.visitor_type = "xtcp".into();
+        xtcp.bind_port = -1; // 仅作 fallback 目标（官方允许负 bindPort）
+        xtcp.fallback_to = "fallback".into();
+        xtcp.keep_tunnel_open = true;
+        xtcp.protocol = "kcp".into();
+        xtcp.transport.use_encryption = true;
+        let (code, _, body) = visitor_config_response(std::slice::from_ref(&xtcp), "vis1");
+        assert_eq!(code, 200);
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["type"], "xtcp");
+        assert_eq!(v["xtcp"]["bindPort"], -1);
+        assert_eq!(v["xtcp"]["protocol"], "kcp");
+        assert_eq!(v["xtcp"]["keepTunnelOpen"], true);
+        assert_eq!(v["xtcp"]["maxRetriesAnHour"], 8);
+        assert_eq!(v["xtcp"]["minRetryInterval"], 90);
+        assert_eq!(v["xtcp"]["fallbackTo"], "fallback");
+        assert_eq!(v["xtcp"]["fallbackTimeoutMs"], 1000);
+        assert_eq!(v["xtcp"]["transport"]["useEncryption"], true);
+        assert!(v.get("stcp").is_none());
+    }
+
+    #[test]
+    fn 官方_proxy_definition_可转回_nfrp_配置() {
+        let tcp = proxy("demo");
+        let def = crate::reload::proxy_definition_json(&tcp);
+        let back = proxy_config_from_definition(&def, Some("demo")).expect("tcp 反解");
+        assert_eq!(back.name, "demo");
+        assert_eq!(back.proxy_type, "tcp");
+        assert_eq!(back.local_addr, "127.0.0.1:80");
+        assert_eq!(back.remote_port, 7000);
+        assert!(back.enabled.is_none());
+
+        let mut p = proxy("web");
+        p.proxy_type = "http".into();
+        p.local_addr = "127.0.0.1:8080".into();
+        p.custom_domains = vec!["example.test".into()];
+        p.locations = vec!["/api".into()];
+        p.http_user = "u".into();
+        p.http_pwd = "pass".into();
+        p.host_header_rewrite = "backend".into();
+        p.route_by_http_user = "u".into();
+        p.bandwidth_limit = "2MB".into();
+        p.bandwidth_limit_mode = "server".into();
+        p.use_encryption = true;
+        p.use_compression = true;
+        p.group = "g".into();
+        p.group_key = "gk".into();
+        p.health_check_type = "http".into();
+        p.health_check_url = "/healthz".into();
+        p.health_check_http_headers = vec![HttpHeader {
+            name: "X-Token".into(),
+            value: "v".into(),
+        }];
+        let def = crate::reload::proxy_definition_json(&p);
+        let back = proxy_config_from_definition(&def, Some("web")).expect("http 反解");
+        assert_eq!(back.proxy_type, "http");
+        assert_eq!(back.local_addr, "127.0.0.1:8080");
+        assert_eq!(back.custom_domains, vec!["example.test"]);
+        assert_eq!(back.locations, vec!["/api"]);
+        assert_eq!(back.http_user, "u");
+        assert_eq!(back.http_pwd, "pass");
+        assert_eq!(back.host_header_rewrite, "backend");
+        assert_eq!(back.route_by_http_user, "u");
+        assert_eq!(back.bandwidth_limit, "2MB");
+        assert_eq!(back.bandwidth_limit_mode, "server");
+        assert!(back.use_encryption && back.use_compression);
+        assert_eq!(back.group, "g");
+        assert_eq!(back.group_key, "gk");
+        assert_eq!(back.health_check_type, "http");
+        assert_eq!(back.health_check_url, "/healthz");
+        assert_eq!(back.health_check_http_headers[0].name, "X-Token");
+
+        // URL 名必须与 body 一致 / 非法类型 / 缺 type block 都是 400 类错误。
+        assert!(proxy_config_from_definition(&def, Some("other"))
+            .unwrap_err()
+            .contains("must match"));
+        assert!(proxy_config_from_definition(
+            &serde_json::json!({"name": "x", "type": "bogus", "bogus": {}}),
+            None
+        )
+        .is_err());
+        assert!(proxy_config_from_definition(
+            &serde_json::json!({"name": "x", "type": "tcp"}),
+            None
+        )
+        .is_err());
+
+        // 插件字段也映射（static_file → localPath / stripPrefix）。
+        let mut plugin = proxy("static");
+        plugin.plugin = "static_file".into();
+        plugin.plugin_local_path = "/srv/www".into();
+        plugin.plugin_strip_prefix = "/assets".into();
+        let def = crate::reload::proxy_definition_json(&plugin);
+        // NFRP 的 static_file 要求 local_addr 为空 + plugin；反解后插件字段保留。
+        let back = proxy_config_from_definition(&def, Some("static")).expect("plugin 反解");
+        assert_eq!(back.plugin, "static_file");
+        assert_eq!(back.plugin_local_path, "/srv/www");
+        assert_eq!(back.plugin_strip_prefix, "/assets");
+    }
+
+    #[tokio::test]
+    async fn 官方_store_未启用时回_404_store_disabled() {
+        let hub = hub_with(ProxyTable::default());
+        for path in [
+            "/api/store/proxies",
+            "/api/store/proxies/anything",
+            "/api/store/visitors",
+            "/api/store/visitors/anything",
+        ] {
+            let r = route(
+                &hub,
+                "GET",
+                path,
+                &req(&format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n")),
+            )
+            .await;
+            assert_eq!(r.0, 404, "{path}");
+            let v = body_of(&r);
+            assert_eq!(v["Code"], 404, "{path}");
+            assert_eq!(v["Msg"], "store disabled: store API is disabled", "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn 官方_store_读写持久化代理() {
+        let dir = std::env::temp_dir().join(format!(
+            "nfrp-web-r24-store-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = ClientConfig {
+            store: nfrp_common::config::StoreConfig {
+                path: dir.join("store.json").display().to_string(),
+            },
+            ..Default::default()
+        };
+        let hub = hub_with_cfg(ProxyTable::default(), cfg);
+        let call = |method: &'static str, path: &'static str, body: String| {
+            let hub = hub.clone();
+            async move {
+                let raw = if body.is_empty() {
+                    format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                } else {
+                    format!(
+                        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    )
+                };
+                route(&hub, method, path, &req(&raw)).await
+            }
+        };
+
+        // 空 store：官方 `{"proxies":[]}`。
+        let r = call("GET", "/api/store/proxies", String::new()).await;
+        assert_eq!(r.0, 200);
+        assert_eq!(body_of(&r), serde_json::json!({"proxies": []}));
+        let r = call("GET", "/api/store/visitors", String::new()).await;
+        assert_eq!(r.0, 200);
+        assert_eq!(body_of(&r), serde_json::json!({"visitors": []}));
+        let r = call("GET", "/api/store/proxies/nope", String::new()).await;
+        assert_eq!(r.0, 404);
+        assert_eq!(body_of(&r)["Msg"], "not found: proxy \"nope\"");
+
+        // 直接写进 store（模拟重启后恢复 / 运行中持久化），检查 GET 详情与列表。
+        let mut stored = proxy("stored");
+        stored.local_addr = "127.0.0.1:8080".into();
+        stored.remote_port = 7010;
+        hub.store.put_local(&stored).expect("写 store");
+        hub.proxies
+            .insert_dynamic(stored.clone())
+            .expect("插入本地表");
+        let r = call("GET", "/api/store/proxies", String::new()).await;
+        assert_eq!(r.0, 200);
+        let v = body_of(&r);
+        assert_eq!(v["proxies"].as_array().unwrap().len(), 1);
+        assert_eq!(v["proxies"][0]["name"], "stored");
+        assert_eq!(v["proxies"][0]["type"], "tcp");
+        assert_eq!(v["proxies"][0]["tcp"]["remotePort"], 7010);
+        let r = call("GET", "/api/store/proxies/stored", String::new()).await;
+        assert_eq!(r.0, 200);
+        assert_eq!(body_of(&r)["name"], "stored");
+
+        // PUT：没有控制会话（离线）也能生效 —— 换本地表 + store（官方 reload 语义）。
+        let mut changed = stored.clone();
+        changed.remote_port = 7020;
+        let body = crate::reload::proxy_definition_json(&changed).to_string();
+        let r = call("PUT", "/api/store/proxies/stored", body).await;
+        assert_eq!(r.0, 200, "{r:?}");
+        assert_eq!(body_of(&r)["tcp"]["remotePort"], 7020);
+        assert_eq!(hub.store.dynamic()[0].proxy.remote_port, 7020);
+        assert_eq!(
+            hub.proxies.get("stored").expect("仍在本地表").remote_port,
+            7020
+        );
+        // PUT 的 URL 名与 body 不一致 → 400（官方 Validate 先于 NotFound）。
+        let body = crate::reload::proxy_definition_json(&changed).to_string();
+        let r = call("PUT", "/api/store/proxies/other", body).await;
+        assert_eq!(r.0, 400);
+        assert!(body_of(&r)["Msg"]
+            .as_str()
+            .unwrap()
+            .contains("proxy name in URL must match name in body"));
+
+        // PUT 不存在的条目 → 404。
+        let mut missing = proxy("missing");
+        missing.remote_port = 7030;
+        let body = crate::reload::proxy_definition_json(&missing).to_string();
+        let r = call("PUT", "/api/store/proxies/missing", body).await;
+        assert_eq!(r.0, 404);
+        // POST：没有控制会话时仍成功（官方 store API 不依赖连接）且确实落 store。
+        let body = crate::reload::proxy_definition_json(&proxy("newone")).to_string();
+        let r = call("POST", "/api/store/proxies", body).await;
+        assert_eq!(r.0, 200, "离线 store POST 应生效：{r:?}");
+        assert_eq!(body_of(&r)["name"], "newone");
+        assert_eq!(hub.store.dynamic().len(), 2);
+        assert!(hub.proxies.get("newone").is_some());
+
+        // visitor store：列表空、详情 404、写操作 501（不静默吞掉）。
+        let r = call("GET", "/api/store/visitors/v", String::new()).await;
+        assert_eq!(r.0, 404);
+        assert_eq!(body_of(&r)["Msg"], "not found: visitor \"v\"");
+        let r = call("POST", "/api/store/visitors", "{}".into()).await;
+        assert_eq!(r.0, 501);
+        assert_eq!(body_of(&r)["Code"], 501);
+        let r = call("PUT", "/api/store/visitors/v", "{}".into()).await;
+        assert_eq!(r.0, 501);
+        let r = call("DELETE", "/api/store/visitors/v", String::new()).await;
+        assert_eq!(r.0, 501);
+
+        // DELETE：成功 200 空 body，随后详情 404；另一个条目不受影响。
+        let r = call("DELETE", "/api/store/proxies/stored", String::new()).await;
+        assert_eq!(r.0, 200);
+        assert!(r.2.is_empty(), "官方 DeleteStoreProxy 成功回空 body");
+        assert_eq!(hub.store.dynamic().len(), 1);
+        assert!(hub.proxies.get("stored").is_none());
+        let r = call("GET", "/api/store/proxies/stored", String::new()).await;
+        assert_eq!(r.0, 404);
+        let r = call("DELETE", "/api/store/proxies/stored", String::new()).await;
+        assert_eq!(r.0, 404);
+        let r = call("DELETE", "/api/store/proxies/newone", String::new()).await;
+        assert_eq!(r.0, 200);
+        assert!(hub.store.dynamic().is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
