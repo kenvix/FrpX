@@ -170,7 +170,8 @@ pub(super) fn parse_include_file(raw: &str) -> Result<ClientConfig> {
     // include 文件同样先做 Go 模板渲染，再嗅探 INI / TOML。
     let rendered = render_config_template(raw)?;
     let raw = rendered.as_str();
-    // legacy INI 的 includes 由它自己的 `[common]` 段承载，这里只处理 TOML。
+    // legacy INI 的 includes 由它自己的 `[common]` 段承载，这里只处理
+    // TOML / JSON / YAML（与主配置共用 `decode_config_value` 的格式识别）。
     if crate::frp_legacy::is_legacy_ini(raw) {
         // 官方 legacy includes 文件通常只有代理段（如 [ssh]），没有
         // [common]。补一个空的 [common] 头部让它走 legacy 解析，而不是把
@@ -184,7 +185,7 @@ pub(super) fn parse_include_file(raw: &str) -> Result<ClientConfig> {
         return decode_client_rendered(&format!("[common]\n{raw}"));
     }
 
-    let mut value: toml::Value = toml::from_str(raw)?;
+    let mut value: toml::Value = decode_config_value(raw)?;
     let has_server = value.as_table().is_some_and(|t| {
         t.keys()
             .any(|k| k.eq_ignore_ascii_case("server_addr") || k.eq_ignore_ascii_case("serverAddr"))
@@ -405,7 +406,7 @@ pub(super) fn finalize_client_config(cfg: &mut ClientConfig) -> Result<()> {
     Ok(())
 }
 
-/// 解码客户端配置（legacy INI 或 TOML），不做 any 过滤 / 代理校验。
+/// 解码客户端配置（legacy INI、TOML、JSON 或 YAML），不做 any 过滤 / 代理校验。
 fn decode_client_rendered(raw: &str) -> Result<ClientConfig> {
     let cfg = if crate::frp_legacy::is_legacy_ini(raw) {
         let value = crate::frp_legacy::legacy_client_to_value(raw)?;
@@ -576,7 +577,7 @@ pub fn unimplemented_plugin_types() -> Vec<&'static str> {
         .collect()
 }
 
-/// 解析客户端配置文本（**仅 TOML**）。
+/// 解析客户端配置文本（TOML；TOML 语法失败时按官方顺序接受 JSON / YAML）。
 ///
 /// 解析前先过一遍 [`crate::frp_config::normalize_client`]，所以**原版 frpc 的
 /// 配置可以直接拿来用**（`serverAddr` / `localIP` / `localPort` / `auth.token` /
@@ -593,7 +594,7 @@ pub fn parse_client_toml(raw: &str) -> Result<ClientConfig> {
 }
 
 fn parse_client_toml_rendered(raw: &str) -> Result<ClientConfig> {
-    let mut value: toml::Value = toml::from_str(raw)?;
+    let mut value: toml::Value = decode_config_value(raw)?;
     // 必须在 normalize **之前**扫描：normalize 会按搬家表改键名
     // （`poolCount` → `pool_count` 之类），拿原始键名对照清单才准。
     let unsupported = crate::frp_config::unsupported_fields(&value);
@@ -612,14 +613,15 @@ fn parse_client_toml_rendered(raw: &str) -> Result<ClientConfig> {
     Ok(cfg)
 }
 
-/// 解析服务端配置文本（**仅 TOML**）。同 [`parse_client_toml`]，兼容原版 `frps.toml` 的字段名。
+/// 解析服务端配置文本（TOML；TOML 语法失败时按官方顺序接受 JSON / YAML）。
+/// 同 [`parse_client_toml`]，兼容原版 `frps.toml` 的字段名。
 pub fn parse_server_toml(raw: &str) -> Result<ServerConfig> {
     let rendered = render_config_template(raw)?;
     parse_server_toml_rendered(&rendered)
 }
 
 fn parse_server_toml_rendered(raw: &str) -> Result<ServerConfig> {
-    let mut value: toml::Value = toml::from_str(raw)?;
+    let mut value: toml::Value = decode_config_value(raw)?;
     // 与客户端同理：必须在 normalize **之前**扫（normalize 会改键名）。
     let unsupported = crate::frp_config::unsupported_server_fields(&value);
     // 在 normalize **之前**记录"用户有没有显式写过 bind_addr"。
@@ -655,6 +657,102 @@ fn parse_server_toml_rendered(raw: &str) -> Result<ServerConfig> {
     cfg.metrics_server.tls.present = metrics_tls_present;
     validate_server_tls_trust(&cfg)?;
     Ok(cfg)
+}
+
+/// 把配置文本解码成 `toml::Value`：TOML 优先，失败后接受官方 v0.72.1 的
+/// JSON / YAML 配置（`pkg/config/load.go:176-217`）。
+///
+/// 官方 `LoadConfigure` 的顺序是：先试 TOML；TOML 失败时，首个非空白字节为
+/// `{` 就按 JSON 解，否则按 YAML 解。这里保持同样的识别顺序。JSON / YAML
+/// 数据模型先转成 [`toml::Value`]，再交给已有的 normalize / strict 校验 /
+/// defaults 管线 —— 不另写一套字段映射，两个方向不会漂移。
+fn decode_config_value(raw: &str) -> Result<toml::Value> {
+    let toml_err = match toml::from_str::<toml::Value>(raw) {
+        Ok(value) => return Ok(value),
+        Err(err) => err,
+    };
+
+    if raw.trim_start().starts_with('{') {
+        let value: serde_json::Value = serde_json::from_str(raw)?;
+        return json_value_to_toml(value);
+    }
+
+    match serde_norway::from_str::<serde_json::Value>(raw) {
+        Ok(value) if value.is_object() => json_value_to_toml(value),
+        // YAML 标量/序列不可能是顶层配置；对“其实是写坏的 TOML”保留 TOML
+        // 的原始语法错误，比一个 "invalid type: string" 更有指向性。
+        Ok(_) => Err(toml_err.into()),
+        Err(yaml_err) => Err(crate::error::Error::Protocol(format!(
+            "toml error: {toml_err}; yaml error: {yaml_err}"
+        ))),
+    }
+}
+
+/// 把 JSON（以及经 `serde_norway` 解出的 YAML）数据转成 TOML 数据模型。
+///
+/// * 映射值里的 `null` 视为“未设置”并删掉该键，让后续默认值照常生效
+///   （Go 的 JSON/YAML 解码对 pointer / slice / map 的 null 也是零值语义）。
+/// * 数组里的 `null` 没有对应的 TOML 值，直接报错而不是静默变成空串。
+/// * 数字保持整数 / 浮点两类；TOML 的整数是 `i64`，越界直接报错。
+fn json_value_to_toml(value: serde_json::Value) -> Result<toml::Value> {
+    fn convert(value: serde_json::Value) -> Result<toml::Value> {
+        Ok(match value {
+            serde_json::Value::Null => {
+                return Err(crate::error::Error::Protocol(
+                    "config contains null where TOML has no null value".to_string(),
+                ))
+            }
+            serde_json::Value::Bool(v) => toml::Value::Boolean(v),
+            serde_json::Value::Number(n) => {
+                if let Some(i) = n.as_i64() {
+                    toml::Value::Integer(i)
+                } else if let Some(u) = n.as_u64() {
+                    let i = i64::try_from(u).map_err(|_| {
+                        crate::error::Error::Protocol(format!(
+                            "config integer {u} is out of TOML i64 range"
+                        ))
+                    })?;
+                    toml::Value::Integer(i)
+                } else if let Some(f) = n.as_f64() {
+                    if !f.is_finite() {
+                        return Err(crate::error::Error::Protocol(format!(
+                            "config number {f} is not finite"
+                        )));
+                    }
+                    toml::Value::Float(f)
+                } else {
+                    return Err(crate::error::Error::Protocol(format!(
+                        "unsupported config number {n}"
+                    )));
+                }
+            }
+            serde_json::Value::String(s) => toml::Value::String(s),
+            serde_json::Value::Array(items) => toml::Value::Array(
+                items
+                    .into_iter()
+                    .map(convert)
+                    .collect::<Result<Vec<_>>>()?,
+            ),
+            serde_json::Value::Object(map) => {
+                let mut table = toml::map::Map::new();
+                for (key, value) in map {
+                    if value.is_null() {
+                        continue;
+                    }
+                    table.insert(key, convert(value)?);
+                }
+                toml::Value::Table(table)
+            }
+        })
+    }
+
+    let value = convert(value)?;
+    if !value.is_table() {
+        return Err(crate::error::Error::Protocol(
+            "config root must be a mapping/table".to_string(),
+        ));
+    }
+    Ok(value)
 }
 
 fn has_tls_table(root: &toml::Value, section: &str) -> bool {
@@ -2131,5 +2229,211 @@ LocalPort = 23
             .parse()
             .expect("空地址归一后也应是合法 SocketAddr");
         assert_eq!(addr.port(), 7000);
+    }
+
+    /// 官方 v0.72.1 `pkg/config/load.go:176-217` 支持 JSON / YAML 配置。
+    /// 这里锁定客户端 / 服务端两种入口，以及 JSON/YAML 与既有 TOML 管线
+    /// （normalize、默认值、strict）共用后的结果。
+    #[test]
+    fn official_json_and_yaml_configs_parse_for_client_and_server() {
+        let client_json = r#"{
+            "serverAddr": "127.0.0.1",
+            "serverPort": 17620,
+            "auth": {"token": "json-token"},
+            "webServer": {"addr": "127.0.0.1", "port": 17621, "user": "u", "password": "p"},
+            "proxies": [{
+                "name": "json-proxy",
+                "type": "tcp",
+                "localIP": "127.0.0.1",
+                "localPort": 22,
+                "remotePort": 17622
+            }]
+        }"#;
+        let client = parse_client(client_json).expect("官方 JSON 客户端配置应能解析");
+        assert_eq!(client.server_addr, "127.0.0.1");
+        assert_eq!(client.server_port, 17620);
+        assert_eq!(client.effective_token(), "json-token");
+        assert_eq!(client.web_server.port, 17621);
+        assert_eq!(client.proxies.len(), 1);
+        assert_eq!(client.proxies[0].name, "json-proxy");
+        assert_eq!(client.proxies[0].proxy_type, "tcp");
+        assert_eq!(client.proxies[0].local_addr, "127.0.0.1:22");
+        assert_eq!(client.proxies[0].remote_port, 17622);
+
+        let client_yaml = r#"
+serverAddr: 127.0.0.1
+serverPort: 17620
+auth:
+  token: yaml-token
+proxies:
+  - name: yaml-proxy
+    type: tcp
+    localIP: 127.0.0.1
+    localPort: 22
+    remotePort: 17622
+"#;
+        let client = parse_client(client_yaml).expect("官方 YAML 客户端配置应能解析");
+        assert_eq!(client.server_addr, "127.0.0.1");
+        assert_eq!(client.effective_token(), "yaml-token");
+        assert_eq!(client.proxies.len(), 1);
+        assert_eq!(client.proxies[0].name, "yaml-proxy");
+        assert_eq!(client.proxies[0].local_addr, "127.0.0.1:22");
+
+        let server_json = r#"{
+            "bindAddr": "127.0.0.1",
+            "bindPort": 17620,
+            "auth": {"token": "json-token"},
+            "webServer": {"port": 17621, "user": "u", "password": "p"},
+            "metricsServer": {"port": 17623}
+        }"#;
+        let server = parse_server(server_json).expect("官方 JSON 服务端配置应能解析");
+        assert_eq!(server.bind_addr, "127.0.0.1");
+        assert_eq!(server.bind_port, Some(17620));
+        assert_eq!(server.effective_auth().token, "json-token");
+        assert_eq!(server.web_server.port, 17621);
+        assert_eq!(server.metrics_server.port, 17623);
+
+        let server_yaml = r#"
+bindAddr: 127.0.0.1
+bindPort: 17620
+auth:
+  token: yaml-token
+webServer:
+  port: 17621
+  user: u
+  password: p
+metricsServer:
+  port: 17623
+"#;
+        let server = parse_server(server_yaml).expect("官方 YAML 服务端配置应能解析");
+        assert_eq!(server.bind_addr, "127.0.0.1");
+        assert_eq!(server.bind_port, Some(17620));
+        assert_eq!(server.effective_auth().token, "yaml-token");
+        assert_eq!(server.web_server.port, 17621);
+        assert_eq!(server.metrics_server.port, 17623);
+    }
+
+    /// strict 语义在 JSON/YAML 上不能丢：官方 JSON/YAML 解码都开
+    /// `DisallowUnknownFields`（`pkg/config/load.go:155-169`）。
+    #[test]
+    fn json_and_yaml_unknown_fields_are_rejected() {
+        for (kind, raw) in [
+            (
+                "client-json",
+                r#"{"serverAddr":"127.0.0.1","bogusField":1}"#,
+            ),
+            (
+                "client-yaml",
+                "serverAddr: 127.0.0.1\nbogusField: 1\n",
+            ),
+        ] {
+            let err = parse_client(raw)
+                .expect_err(kind)
+                .to_string();
+            assert!(
+                err.contains("bogusField") && err.contains("unknown field"),
+                "{kind}: {err}"
+            );
+        }
+        for (kind, raw) in [
+            ("server-json", r#"{"bindPort":17620,"bogusField":1}"#),
+            ("server-yaml", "bindPort: 17620\nbogusField: 1\n"),
+        ] {
+            let err = parse_server(raw)
+                .expect_err(kind)
+                .to_string();
+            assert!(
+                err.contains("bogusField") && err.contains("unknown field"),
+                "{kind}: {err}"
+            );
+        }
+    }
+
+    /// `includes` 文件同样走格式识别：JSON 主配置 include JSON、YAML 主配置
+    /// include YAML 时，代理都要并进最终配置（官方 `LoadAdditionalClientConfigs`
+    /// 经 `LoadConfigureFromFile`，并不限定 TOML）。
+    #[test]
+    fn json_and_yaml_include_files_are_merged() {
+        let dir = std::env::temp_dir().join(format!(
+            "nfrp-r24-config-formats-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let json_main = dir.join("frpc.json");
+        let json_inc = dir.join("extra.json");
+        std::fs::write(
+            &json_main,
+            r#"{"serverAddr":"127.0.0.1","includes":["extra.json"]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            &json_inc,
+            r#"{"proxies":[{"name":"from-json-include","type":"tcp","localIP":"127.0.0.1","localPort":1,"remotePort":6100}]}"#,
+        )
+        .unwrap();
+        let cfg = ClientConfig::load(&json_main).expect("JSON include 应合并");
+        assert_eq!(cfg.proxies.len(), 1);
+        assert_eq!(cfg.proxies[0].name, "from-json-include");
+
+        let yaml_main = dir.join("frpc.yaml");
+        let yaml_inc = dir.join("extra.yaml");
+        std::fs::write(
+            &yaml_main,
+            "serverAddr: 127.0.0.1\nincludes:\n  - extra.yaml\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &yaml_inc,
+            "proxies:\n  - name: from-yaml-include\n    type: tcp\n    localIP: 127.0.0.1\n    localPort: 1\n    remotePort: 6101\n",
+        )
+        .unwrap();
+        let cfg = ClientConfig::load(&yaml_main).expect("YAML include 应合并");
+        assert_eq!(cfg.proxies.len(), 1);
+        assert_eq!(cfg.proxies[0].name, "from-yaml-include");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// JSON/YAML 的 `null` 对标量字段表示“未设置”：应落到正常默认值，而不是
+    /// 因为 TOML 没有 null 就在转换阶段失败。
+    #[test]
+    fn json_null_fields_fall_back_to_defaults() {
+        let cfg = parse_client(
+            r#"{"serverAddr":"127.0.0.1","serverPort":null,"log":{"level":null},"webServer":null}"#,
+        )
+        .expect("JSON null 字段应按未设置处理");
+        assert_eq!(cfg.server_port, 7000);
+        assert_eq!(cfg.log_level, "info");
+        assert_eq!(cfg.web_server.port, 0);
+
+        let cfg = parse_server(r#"{"bindPort":17620,"webServer":null,"metricsServer":null}"#)
+            .expect("JSON null 服务端字段应按未设置处理");
+        assert_eq!(cfg.bind_port, Some(17620));
+        assert_eq!(cfg.web_server.port, 0);
+        assert_eq!(cfg.metrics_server.port, 0);
+    }
+
+    /// 坏 JSON / 坏 YAML 必须报错，不能被“TOML 失败 → YAML 兜底”静默吃掉；
+    /// 顶层不是对象的 JSON 也一样。
+    #[test]
+    fn malformed_json_and_yaml_are_rejected() {
+        let err = parse_client(r#"{"serverAddr": "127.0.0.1", }"#)
+            .expect_err("坏 JSON 应报错")
+            .to_string();
+        assert!(err.contains("json"), "{err}");
+
+        let err = parse_client("serverAddr: [unterminated\n")
+            .expect_err("坏 YAML 应报错")
+            .to_string();
+        assert!(err.contains("yaml") || err.contains("toml"), "{err}");
+
+        let err = parse_client("[]").expect_err("顶层数组不是配置对象").to_string();
+        assert!(err.contains("mapping") || err.contains("table") || err.contains("toml"), "{err}");
+
+        // 原有 TOML 失败路径不能因为新增 YAML 兜底而变成“通过”。
+        assert!(parse_client("serverAddr = \n").is_err());
+        assert!(parse_server("bindPort = [1,\n").is_err());
     }
 }

@@ -115,6 +115,7 @@ clap = { version = "4.5", features = ["derive"] }
 futures = "0.3"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+serde_norway = "0.9"
 serde_ignored = "0.1"
 thiserror = "2.0"
 # 只启用实际用到的特性（相比 "full" 显著减小体积与编译时间）：

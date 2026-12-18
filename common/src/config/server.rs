@@ -1236,7 +1236,7 @@ impl Default for ServerConfig {
 }
 
 impl ServerConfig {
-    /// 从 TOML 文件加载。
+    /// 从 TOML / JSON / YAML 文件加载（官方 v0.72.1 `LoadConfigure` 的格式集）。
     ///
     /// 走 [`parse_server_toml`]，因此**原版 frps 的配置文件可以直接用**。
     pub fn load<P: AsRef<Path>>(path: P) -> Result<Self> {

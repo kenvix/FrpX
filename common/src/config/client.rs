@@ -1150,7 +1150,7 @@ impl ClientConfig {
         Ok(())
     }
 
-    /// 从配置文件加载（**自动识别 TOML / 原版 frpc 的 legacy INI**）。
+    /// 从配置文件加载（**自动识别 TOML / JSON / YAML / 原版 frpc 的 legacy INI**）。
     ///
     /// 走 [`parse_client`]，因此**原版 frpc 的配置文件可以直接用** ——
     /// 不管是新式 `frpc.toml` 还是老式 `frpc.ini`（樱花这类平台就是按
