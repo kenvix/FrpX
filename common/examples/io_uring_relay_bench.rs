@@ -11,7 +11,9 @@
 //! 单向搬运 `--mib` MiB；同时比较：
 //! * `epoll`：`relay_between` 在 `NFRP_IO_URING=off` 下的原路径；
 //! * `uring-fixed`：`relay_tcp_io_uring_with_stats`（READ_FIXED/WRITE_FIXED + 注册缓冲）；
-//! * `uring-rw`：同上但 `fixed_buffers=false`（普通 READ/WRITE）。
+//! * `uring-rw`：同上但 `fixed_buffers=false`（普通 READ/WRITE）；
+//! * `uring-splice`：`IORING_OP_SPLICE` 零拷贝路径（socket → pipe → socket，
+//!   不经过用户态缓冲；内核不支持时自动退回 READ/WRITE）。
 //!
 //! 输出是逐行 `RESULT ...`，方便脚本/报告直接引用；每行都带原始字节、耗时、
 //! 吞吐、进程 CPU 时间与 io_uring 统计。测量环境若为 WSL2 回环，只代表虚拟化
@@ -40,6 +42,7 @@ mod bench {
         epoll: bool,
         uring_fixed: bool,
         uring_rw: bool,
+        uring_splice: bool,
     }
 
     fn parse_args() -> Result<Options, String> {
@@ -52,6 +55,7 @@ mod bench {
                 epoll: true,
                 uring_fixed: true,
                 uring_rw: true,
+                uring_splice: true,
             },
             worker_threads: 2,
         };
@@ -59,26 +63,25 @@ mod bench {
             let (key, value) = arg
                 .split_once('=')
                 .ok_or_else(|| format!("参数应为 --key=value：{arg}"))?;
-            let parsed = value
-                .parse::<usize>()
-                .map_err(|e| format!("{key} 需要非负整数：{e}"))?;
             match key {
-                "--mib" => opts.mib = parsed,
-                "--runs" => opts.runs = parsed.max(1),
-                "--slots" => opts.slots = parsed,
-                "--buf" => opts.buf = parsed,
-                "--worker-threads" => opts.worker_threads = parsed.max(1),
+                "--mib" => opts.mib = parse_usize(key, value)?,
+                "--runs" => opts.runs = parse_usize(key, value)?.max(1),
+                "--slots" => opts.slots = parse_usize(key, value)?,
+                "--buf" => opts.buf = parse_usize(key, value)?,
+                "--worker-threads" => opts.worker_threads = parse_usize(key, value)?.max(1),
                 "--backends" => {
                     let mut b = Backends {
                         epoll: false,
                         uring_fixed: false,
                         uring_rw: false,
+                        uring_splice: false,
                     };
                     for name in value.split(',') {
                         match name {
                             "epoll" => b.epoll = true,
                             "uring-fixed" => b.uring_fixed = true,
                             "uring-rw" => b.uring_rw = true,
+                            "uring-splice" => b.uring_splice = true,
                             other => return Err(format!("未知 backend：{other}")),
                         }
                     }
@@ -88,6 +91,12 @@ mod bench {
             }
         }
         Ok(opts)
+    }
+
+    fn parse_usize(key: &str, value: &str) -> Result<usize, String> {
+        value
+            .parse::<usize>()
+            .map_err(|e| format!("{key} 需要非负整数：{e}"))
     }
 
     #[derive(Debug, Default, Clone, Copy)]
@@ -121,6 +130,7 @@ mod bench {
         Epoll,
         UringFixed,
         UringRw,
+        UringSplice,
     }
 
     impl Backend {
@@ -129,6 +139,7 @@ mod bench {
                 Self::Epoll => "epoll",
                 Self::UringFixed => "uring-fixed",
                 Self::UringRw => "uring-rw",
+                Self::UringSplice => "uring-splice",
             }
         }
     }
@@ -208,11 +219,12 @@ mod bench {
                     let r = nfrp_common::util::relay_between(&mut relay_a, &mut relay_b).await;
                     Ok::<_, io::Error>((r?, IoUringStats::default()))
                 }
-                Backend::UringFixed | Backend::UringRw => {
+                Backend::UringFixed | Backend::UringRw | Backend::UringSplice => {
                     let config = IoUringConfig {
                         slots_per_direction: opts.slots,
                         buffer_size: opts.buf,
                         fixed_buffers: backend == Backend::UringFixed,
+                        splice: backend == Backend::UringSplice,
                     };
                     let mut stats = IoUringStats::default();
                     let r = relay_tcp_io_uring_with_stats(&relay_a, &relay_b, config, &mut stats)
@@ -268,6 +280,9 @@ mod bench {
         if opts.backends.uring_rw {
             backends.push(Backend::UringRw);
         }
+        if opts.backends.uring_splice {
+            backends.push(Backend::UringSplice);
+        }
 
         println!(
             "# io_uring relay bench: mib={} runs={} slots={} buf={} worker_threads={}",
@@ -284,7 +299,9 @@ mod bench {
                         println!(
                             "RESULT run={run} backend={} slots={} buf={} bytes={} secs={secs:.6} \
                              mib_s={mib_s:.1} cpu_ms={cpu_ms:.1} read_ops={} write_ops={} \
-                             submits={} cqes={} waits={}",
+                             submits={} cqes={} waits={} splice={} \
+                             splice_fallbacks={} splice_in_ops={} splice_out_ops={} \
+                             splice_poll_ops={}",
                             backend.name(),
                             opts.slots,
                             opts.buf,
@@ -294,6 +311,11 @@ mod bench {
                             s.submits,
                             s.cqes,
                             s.wait_ready,
+                            s.splice_used,
+                            s.splice_fallbacks,
+                            s.splice_in_ops,
+                            s.splice_out_ops,
+                            s.splice_poll_ops,
                         );
                     }
                     Err(e) => {

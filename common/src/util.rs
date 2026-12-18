@@ -640,17 +640,24 @@ where
 /// 用 `--features nfrp-common/io-uring` 编译，并在运行期设置
 /// `NFRP_IO_URING=1`（或 `auto` / `require`）后，如果两端都是裸
 /// `tokio::net::TcpStream`（允许隔着已消费前缀的 `PrefixedStream` 和
-/// `BoxStream`），会改走 [`crate::io_uring_relay`] 的 io_uring 后端（默认注册
-/// 4 × 128 KiB 固定缓冲并用 `IORING_OP_READ_FIXED`/`WRITE_FIXED`）。
+/// `BoxStream`），会改走 [`crate::io_uring_relay`] 的 io_uring 后端。
+///
+/// 未设置 `NFRP_IO_URING_SPLICE` 时，保持原来的固定缓冲
+/// `IORING_OP_READ_FIXED`/`WRITE_FIXED` 路径。设置
+/// `NFRP_IO_URING_SPLICE=1`（或 `on` / `true` / `auto`）后，优先用
+/// `IORING_OP_SPLICE` 做 `socket -> pipe -> socket` 零拷贝转发（每方向 1–2 个
+/// 管道，不经过用户态缓冲、不注册固定缓冲）；安装时探测内核是否支持，不支持
+/// （`EINVAL`/`ENOSYS`/`EOPNOTSUPP` 等）会在**同一条 ring** 内退回固定缓冲
+/// READ/WRITE 路径，`auto` 不回退 epoll、`require` 也不报错。
 ///
 /// 固定缓冲注册失败（典型是 `RLIMIT_MEMLOCK` / `ulimit -l` 不足导致 `ENOMEM`：
 /// 没有 `CAP_IPC_LOCK` 时每条固定缓冲中继记 512 KiB，8 MiB 约 15 条、64 KiB
-/// 一条都注册不了）**不会**让 io_uring 整体失败：会在同一条 ring 内退化为普通
-/// `READ`/`WRITE`（不注册固定缓冲，槽位数不变），仍走 io_uring。因此 `auto`
-/// 不会因 memlock 不足回退 epoll，`require` 也不会报 `ENOMEM`；只有 ring 安装
-/// 阶段失败（内核不支持、seccomp、eventfd 注册失败等）才在 `auto` 下自动回退到
-/// 下面的 epoll 路径、或在 `require` 下返回错误。要保留固定缓冲可提高进程的
-/// locked-memory 限额（`ulimit -l` / systemd `LimitMEMLOCK=`），详见
+/// 一条都注册不了）同样**不会**让 io_uring 整体失败：会在同一条 ring 内退化为
+/// 普通 `READ`/`WRITE`（不注册固定缓冲，槽位数不变），仍走 io_uring。因此
+/// `auto` 不会因 memlock 不足回退 epoll，`require` 也不会报 `ENOMEM`；只有
+/// ring 安装阶段失败（内核不支持、seccomp、eventfd 注册失败等）才在 `auto` 下
+/// 自动回退到下面的 epoll 路径、或在 `require` 下返回错误。要保留固定缓冲可提高
+/// 进程的 locked-memory 限额（`ulimit -l` / systemd `LimitMEMLOCK=`），详见
 /// [`crate::io_uring_relay`] 模块文档。
 ///
 /// 未设置环境变量、未开 feature、或任一端被 TLS / yamux / 加密 / 压缩 / 限流
@@ -672,7 +679,10 @@ where
         if mode.is_enabled() {
             if let Some((a_fd, b_fd)) = crate::io_uring_relay::raw_tcp_pair(a, b) {
                 let mut stats = IoUringStats::default();
-                let config = IoUringConfig::default();
+                let config = IoUringConfig {
+                    splice: crate::io_uring_relay::splice_enabled_from_env(),
+                    ..IoUringConfig::default()
+                };
                 match crate::io_uring_relay::relay_raw_fds(a_fd, b_fd, config, &mut stats).await {
                     Ok(counts) => {
                         tracing::debug!(
@@ -686,6 +696,11 @@ where
                             waits = stats.wait_ready,
                             fixed_buffers = stats.fixed_buffers_used,
                             buffer_registration_fallbacks = stats.buffer_registration_fallbacks,
+                            splice = stats.splice_used,
+                            splice_fallbacks = stats.splice_fallbacks,
+                            splice_in_ops = stats.splice_in_ops,
+                            splice_out_ops = stats.splice_out_ops,
+                            splice_poll_ops = stats.splice_poll_ops,
                             "裸 TCP 中继使用 io_uring 后端"
                         );
                         return Ok(counts);
