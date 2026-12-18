@@ -24,6 +24,7 @@
 use std::sync::Arc;
 
 use nfrp_common::auth::oidc::{OidcVerifier, ServerOidcConfig};
+use nfrp_common::security::AuthProvider;
 use ring::rand::SystemRandom;
 use ring::signature::{EcdsaKeyPair, KeyPair};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -262,6 +263,31 @@ fn cfg_for(issuer: &str, audience: &str) -> ServerOidcConfig {
     }
 }
 
+/// 签一个带指定 `sub` 字段片段（含末尾逗号，空串表示完全不带 `sub`）的
+/// access token。`issuer` / `audience` / `exp` 可由调用方改坏，用来验证
+/// 缺少 `sub` 时其他 claims 校验仍然生效。
+fn sign_access_token(
+    key: &SigningKey,
+    issuer: &str,
+    audience: &str,
+    sub_field: &str,
+    exp: u64,
+) -> String {
+    let now = nfrp_common::util::now_unix_secs();
+    let claims = format!(
+        "{{\"iss\":\"{issuer}\",\"aud\":\"{audience}\",{sub_field}\"exp\":{exp},\"iat\":{now}}}"
+    );
+    sign_jwt(key, &claims)
+}
+
+/// 登录必须失败；把 anyhow 的错误链展开成字符串供断言。
+fn login_error(auth: &AuthProvider, token: &str, ts: i64, run_id: &str) -> String {
+    match auth.verify_login_pending(token, ts, run_id, 300) {
+        Ok(_) => panic!("run {run_id}: 本应被拒绝的 token 却登录成功"),
+        Err(e) => format!("{e:#}"),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 测试
 // ---------------------------------------------------------------------------
@@ -457,4 +483,256 @@ async fn 明文_jwks_uri_默认必须拒绝() {
     let err = v.refresh().await.expect_err("明文 jwks_uri 默认必须拒绝");
     let msg = err.to_string();
     assert!(msg.contains("https"), "错误要指明要求 https：{msg}");
+}
+
+/// 回归（Round 21）：OIDC client-credentials access token 常常缺失 `sub`
+/// 或把它设为 `null`；go-oidc 把两者都解成 `Subject == ""`，官方 frp 因而
+/// 接受。NFRP 的登录与后续校验必须同样接受，并把空 subject 正常绑定到会话。
+#[tokio::test]
+async fn 缺失_null_空_sub_的_token_可登录并完成后续校验() {
+    let key = SigningKey::generate("kid-1");
+    let jwks = Arc::new(std::sync::Mutex::new(jwks_doc(&[&key])));
+    let (issuer, _h) = spawn_idp(jwks).await;
+
+    let v = OidcVerifier::new(cfg_for(&issuer, "nfrp-test")).expect("构造验证器");
+    v.refresh().await.expect("拉取 discovery + JWKS 失败");
+    let auth = AuthProvider::Oidc(v.clone());
+    let now = nfrp_common::util::now_unix_secs();
+
+    for (label, sub_field) in [
+        ("missing", ""),
+        ("null", "\"sub\":null,"),
+        ("empty", "\"sub\":\"\","),
+    ] {
+        let tok = sign_access_token(&key, &issuer, "nfrp-test", sub_field, now + 3600);
+        let run_id = format!("run-{label}");
+        let (subject, pending) = auth
+            .verify_login_pending(&tok, now as i64, &run_id, 300)
+            .unwrap_or_else(|e| panic!("{label}: 缺失/null/空 sub 的合法 token 必须能登录：{e:#}"));
+        assert_eq!(subject, "", "{label}: 空 subject");
+        assert_eq!(v.subject_for(&run_id), None, "{label}: commit 前不应写绑定");
+        let generation = pending
+            .unwrap_or_else(|| panic!("{label}: 非空 run_id 必须返回待提交绑定"))
+            .commit();
+        assert_eq!(
+            v.subject_for(&run_id).as_deref(),
+            Some(""),
+            "{label}: 空 subject 也要写入会话绑定"
+        );
+        assert_eq!(
+            v.verify_post_login(&tok, "心跳", &run_id)
+                .unwrap_or_else(|e| panic!("{label}: 同一 token 的后续校验必须通过：{e:#}")),
+            "",
+            "{label}: 后续校验返回空 subject"
+        );
+        auth.verify_followup(&tok, "新工作连接", &run_id)
+            .unwrap_or_else(|e| panic!("{label}: verify_followup 必须通过：{e:#}"));
+        auth.forget_session_if(&run_id, generation);
+        assert_eq!(
+            v.subject_for(&run_id),
+            None,
+            "{label}: 会话退出后绑定必须清理"
+        );
+    }
+}
+
+/// 空 subject 只是把 `""` 当作普通 subject 参与绑定比较，不能放松
+/// "同一会话的后续凭证必须与登录时 subject 一致"这条防线。
+#[tokio::test]
+async fn 空_subject_的后续校验仍严格按会话绑定匹配() {
+    let key = SigningKey::generate("kid-1");
+    let jwks = Arc::new(std::sync::Mutex::new(jwks_doc(&[&key])));
+    let (issuer, _h) = spawn_idp(jwks).await;
+
+    let v = OidcVerifier::new(cfg_for(&issuer, "nfrp-test")).expect("构造验证器");
+    v.refresh().await.expect("拉取 discovery + JWKS 失败");
+    let auth = AuthProvider::Oidc(v.clone());
+    let now = nfrp_common::util::now_unix_secs();
+
+    let no_sub = sign_access_token(&key, &issuer, "nfrp-test", "", now + 3600);
+    let null_sub = sign_access_token(&key, &issuer, "nfrp-test", "\"sub\":null,", now + 3600);
+    let empty_sub = sign_access_token(&key, &issuer, "nfrp-test", "\"sub\":\"\",", now + 3600);
+    let alice = sign_access_token(&key, &issuer, "nfrp-test", "\"sub\":\"alice\",", now + 3600);
+
+    let (subject, pending) = auth
+        .verify_login_pending(&no_sub, now as i64, "run-empty", 300)
+        .expect("空 subject 应能登录");
+    assert_eq!(subject, "");
+    pending.expect("非空 run_id 必须返回待提交绑定").commit();
+
+    let (subject, pending) = auth
+        .verify_login_pending(&alice, now as i64, "run-alice", 300)
+        .expect("非空 subject 应能登录");
+    assert_eq!(subject, "alice");
+    pending.expect("非空 run_id 必须返回待提交绑定").commit();
+
+    // 空 subject 会话接受所有归一为空串的后续 token（missing / null / ""）。
+    for (label, tok) in [
+        ("missing", &no_sub),
+        ("null", &null_sub),
+        ("empty", &empty_sub),
+    ] {
+        assert_eq!(
+            v.verify_post_login(tok, "心跳", "run-empty")
+                .unwrap_or_else(|e| panic!("{label}: 空 subject 会话的后续校验必须通过：{e:#}")),
+            "",
+            "{label}: 后续校验返回空 subject"
+        );
+    }
+
+    // 空 subject token 不能冒充已绑定 alice 的会话；alice token 也不能进入空 subject 会话。
+    for (label, tok) in [
+        ("missing", &no_sub),
+        ("null", &null_sub),
+        ("empty", &empty_sub),
+    ] {
+        let err = v
+            .verify_post_login(tok, "心跳", "run-alice")
+            .expect_err("空 subject 不应匹配 alice 会话");
+        assert!(
+            err.to_string().contains("不一致"),
+            "{label}: 应报 subject 不一致：{err}"
+        );
+    }
+    let err = v
+        .verify_post_login(&alice, "新工作连接", "run-empty")
+        .expect_err("alice 不应匹配空 subject 会话");
+    assert!(err.to_string().contains("不一致"), "{err}");
+
+    // 从未登录过的 run_id 不能因为 token 没有 sub 就凭空通过。
+    let err = v
+        .verify_post_login(&no_sub, "心跳", "run-unknown")
+        .expect_err("未登录会话必须拒绝空 subject token");
+    assert!(err.to_string().contains("没有对应的已登录会话"), "{err}");
+
+    // 非空 subject 的既有匹配语义不变。
+    assert_eq!(
+        v.verify_post_login(&alice, "心跳", "run-alice")
+            .expect("alice token 应通过自己的会话"),
+        "alice"
+    );
+
+    // 空 run_id 的旧式全局回退：只有表里仍存在空 subject 绑定才通过。
+    assert_eq!(
+        v.verify_post_login(&no_sub, "心跳", "")
+            .expect("存在空 subject 绑定时旧式回退应通过"),
+        ""
+    );
+    v.forget_session("run-empty");
+    let err = v
+        .verify_post_login(&no_sub, "心跳", "")
+        .expect_err("空 subject 绑定清理后旧式回退应拒绝");
+    assert!(err.to_string().contains("不一致"), "{err}");
+    let err = v
+        .verify_post_login(&null_sub, "心跳", "")
+        .expect_err("只剩非空 subject 绑定时不匹配");
+    assert!(err.to_string().contains("不一致"), "{err}");
+    assert!(v.verify_post_login(&alice, "心跳", "run-alice").is_ok());
+}
+
+/// 接受缺失 / null 的 `sub` 不能绕过 `iss` / `aud` / `exp` 校验。
+#[tokio::test]
+async fn 缺失_sub_时_iss_aud_exp_校验仍必须生效() {
+    let key = SigningKey::generate("kid-1");
+    let jwks = Arc::new(std::sync::Mutex::new(jwks_doc(&[&key])));
+    let (issuer, _h) = spawn_idp(jwks).await;
+
+    let v = OidcVerifier::new(cfg_for(&issuer, "nfrp-test")).expect("构造验证器");
+    v.refresh().await.expect("拉取 discovery + JWKS 失败");
+    let auth = AuthProvider::Oidc(v.clone());
+    let now = nfrp_common::util::now_unix_secs();
+
+    let cases = [
+        (
+            "wrong-iss",
+            sign_access_token(&key, "https://wrong.example", "nfrp-test", "", now + 3600),
+            "iss",
+        ),
+        (
+            "wrong-aud",
+            sign_access_token(&key, &issuer, "other-aud", "", now + 3600),
+            "aud",
+        ),
+        (
+            "expired",
+            sign_access_token(&key, &issuer, "nfrp-test", "", now.saturating_sub(60)),
+            "过期",
+        ),
+    ];
+    for (label, tok, needle) in cases {
+        let run_id = format!("run-{label}");
+        let err = login_error(&auth, &tok, now as i64, &run_id);
+        assert!(
+            err.contains(needle),
+            "{label}: 错误应包含 {needle:?}：{err}"
+        );
+        assert_eq!(
+            v.subject_for(&run_id),
+            None,
+            "{label}: 失败登录不能留下绑定"
+        );
+        assert!(
+            v.verify_post_login(&tok, "心跳", &run_id).is_err(),
+            "{label}: 后续校验也不能绕过 claims 检查"
+        );
+    }
+
+    // 完全没有 exp 的 token（也没有 sub）也必须拒绝。
+    let claims = format!("{{\"iss\":\"{issuer}\",\"aud\":\"nfrp-test\",\"iat\":{now}}}");
+    let tok = sign_jwt(&key, &claims);
+    let err = login_error(&auth, &tok, now as i64, "run-no-exp");
+    assert!(err.contains("exp"), "缺 exp 必须被拒并指出 exp：{err}");
+    assert_eq!(v.subject_for("run-no-exp"), None);
+}
+
+/// `sub` 出现但不是字符串时仍按 go-oidc 的语义拒绝（Go 的 encoding/json
+/// 把非字符串解到 string 字段会报错），不能静默当成空 subject。
+#[tokio::test]
+async fn 非字符串_sub_不能登录也不能作为后续凭证() {
+    let key = SigningKey::generate("kid-1");
+    let jwks = Arc::new(std::sync::Mutex::new(jwks_doc(&[&key])));
+    let (issuer, _h) = spawn_idp(jwks).await;
+
+    let v = OidcVerifier::new(cfg_for(&issuer, "nfrp-test")).expect("构造验证器");
+    v.refresh().await.expect("拉取 discovery + JWKS 失败");
+    let auth = AuthProvider::Oidc(v.clone());
+    let now = nfrp_common::util::now_unix_secs();
+
+    let empty_tok = sign_access_token(&key, &issuer, "nfrp-test", "\"sub\":\"\",", now + 3600);
+    let (subject, pending) = auth
+        .verify_login_pending(&empty_tok, now as i64, "run-empty", 300)
+        .expect("空串 sub 应能登录");
+    assert_eq!(subject, "");
+    pending.expect("非空 run_id 必须返回待提交绑定").commit();
+
+    for (label, sub_field) in [
+        ("number", "\"sub\":123,"),
+        ("bool", "\"sub\":true,"),
+        ("array", "\"sub\":[\"alice\"],"),
+        ("object", "\"sub\":{\"name\":\"alice\"},"),
+    ] {
+        let tok = sign_access_token(&key, &issuer, "nfrp-test", sub_field, now + 3600);
+        assert!(
+            v.verify_token(&tok).is_ok(),
+            "{label}: 其他 claims/签名仍应通过"
+        );
+        let run_id = format!("run-{label}");
+        let err = login_error(&auth, &tok, now as i64, &run_id);
+        assert!(
+            err.contains("sub") && err.contains("不是字符串"),
+            "{label}: 登录错误应指出 sub 不是字符串：{err}"
+        );
+        assert_eq!(
+            v.subject_for(&run_id),
+            None,
+            "{label}: 类型错误的 sub 不能写绑定"
+        );
+        let err = v
+            .verify_post_login(&tok, "心跳", "run-empty")
+            .expect_err("非字符串 sub 不能按空 subject 通过后续校验");
+        assert!(
+            err.to_string().contains("不是字符串"),
+            "{label}: 后续校验也应拒绝非字符串 sub：{err}"
+        );
+    }
 }

@@ -820,11 +820,7 @@ impl OidcVerifier {
     /// 验签并取出 `sub`，**不**写绑定表。
     pub(crate) fn verify_token_subject(&self, token: &str) -> Result<String> {
         let payload = self.verify_token(token)?;
-        payload
-            .get("sub")
-            .and_then(|x| x.as_str())
-            .map(str::to_string)
-            .ok_or_else(|| anyhow!("token 里没有 sub"))
+        subject_from_claims(&payload)
     }
 
     fn install_subject(&self, run_id: &str, subject: &str) -> SubjectGeneration {
@@ -903,10 +899,7 @@ impl OidcVerifier {
     /// 旧写法让"曾在任意连接上登录过的 sub"可以给任何 run_id 开工作连接。
     pub fn verify_post_login(&self, token: &str, what: &str, run_id: &str) -> Result<String> {
         let payload = self.verify_token(token)?;
-        let sub = payload
-            .get("sub")
-            .and_then(|x| x.as_str())
-            .ok_or_else(|| anyhow!("token 里没有 sub"))?;
+        let sub = subject_from_claims(&payload)?;
 
         if run_id.is_empty() {
             // 没有会话标识可绑：只能要求该 sub 至少登录过（旧行为）。
@@ -915,12 +908,12 @@ impl OidcVerifier {
             if !g.values().any(|b| b.subject == sub) {
                 bail!("{what} 的 token subject [{sub}] 与登录时的不一致");
             }
-            return Ok(sub.to_string());
+            return Ok(sub);
         }
 
         let g = self.subjects.read().unwrap_or_else(|e| e.into_inner());
         match g.get(run_id) {
-            Some(bound) if bound.subject == sub => Ok(sub.to_string()),
+            Some(bound) if bound.subject == sub => Ok(sub),
             Some(bound) => bail!(
                 "{what} 的 token subject [{sub}] 与本会话登录时的 [{}] 不一致：\
                  同一个连接上的后续消息必须用同一身份的 token",
@@ -996,6 +989,28 @@ impl OidcVerifier {
             .sign(&rng, signing_input.as_bytes())
             .expect("签发测试 token");
         format!("{signing_input}.{}", b64(sig.as_ref()))
+    }
+}
+
+/// 从已验签的 claims 里取 `sub`。
+///
+/// 对齐 go-oidc：Go 把 `sub` 解码到 `string` 字段，**缺失或 JSON `null`** 都
+/// 保留字符串零值 `""`，因此 client-credentials access token 不带 `sub` 时
+/// 官方 frp 仍会接受。NFRP 也把这两种情况归一成空 subject，而不是拒绝整次
+/// 登录；显式 `""` 本来就会被当成合法 subject，后续的会话绑定比较仍是普通
+/// 字符串相等比较（空 subject 只能匹配空 subject）。
+///
+/// `sub` 出现但不是字符串（数字、布尔、数组、对象）时仍然拒绝：go-oidc 的
+/// `encoding/json` 在把非字符串值解到 `string` 字段时会直接报错，不能把
+/// 这类畸形 claims 静默当成空 subject。
+fn subject_from_claims(payload: &serde_json::Value) -> Result<String> {
+    match payload.get("sub") {
+        None | Some(serde_json::Value::Null) => Ok(String::new()),
+        Some(serde_json::Value::String(sub)) => Ok(sub.clone()),
+        Some(other) => bail!(
+            "token 的 sub 不是字符串（实际是 {}）—— 拒绝",
+            json_type_name(other)
+        ),
     }
 }
 
@@ -1634,6 +1649,41 @@ mod tests {
         v.bind_subject_for_test("run-1", "bob");
         assert_eq!(v.subject_count(), 1, "同一 run_id 只应有一条绑定");
         assert_eq!(v.subject_for("run-1").as_deref(), Some("bob"));
+    }
+
+    /// `sub` 归一化对齐 go-oidc：缺失 / JSON null / 空串都是空 subject；
+    /// 非字符串（Go 的 `encoding/json` 会报解码错误）仍然拒绝。
+    #[test]
+    fn sub_缺失_null_空串都归一为空_subject_且非字符串仍拒绝() {
+        for payload in [
+            serde_json::json!({}),
+            serde_json::json!({"sub": null}),
+            serde_json::json!({"sub": ""}),
+        ] {
+            assert_eq!(
+                subject_from_claims(&payload).unwrap(),
+                "",
+                "缺失/null/空串都应归一为空 subject：{payload}"
+            );
+        }
+        assert_eq!(
+            subject_from_claims(&serde_json::json!({"sub": "alice"})).unwrap(),
+            "alice"
+        );
+        for bad in [
+            serde_json::json!(123),
+            serde_json::json!(true),
+            serde_json::json!(["alice"]),
+            serde_json::json!({"name": "alice"}),
+        ] {
+            let payload = serde_json::json!({"sub": bad});
+            let err = subject_from_claims(&payload)
+                .expect_err("非字符串 sub 必须拒绝，不能静默当成空 subject");
+            assert!(
+                err.to_string().contains("sub") && err.to_string().contains("不是字符串"),
+                "错误要指明 sub 类型不对：{err}"
+            );
+        }
     }
 
     /// 两阶段绑定：`commit` 之前绝不写表，drop（登录后续步骤失败）不改变已有绑定。
