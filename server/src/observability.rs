@@ -103,6 +103,18 @@ impl Metrics {
     pub fn new() -> Self {
         Self::default()
     }
+
+    /// 记录一次 P2P 尝试的终态：成功或失败并回退。
+    ///
+    /// 调用方负责“每次尝试只记一次”：`nathole_official::handle_report` 只在
+    /// 该 sid 仍处于待回报状态时才调用这里（重复 / 过期回报会被忽略）。
+    pub fn record_p2p_outcome(&self, success: bool) {
+        if success {
+            self.p2p_success.inc();
+        } else {
+            self.p2p_failed.inc();
+        }
+    }
 }
 
 /// 某一时刻的指标快照（全部转成普通数值，便于序列化 / 断言）。
@@ -460,6 +472,26 @@ mod tests {
         let m2 = reg.metrics();
         m2.bytes_down.inc();
         assert_eq!(reg.metrics().bytes_down.get(), 1);
+    }
+
+    /// P2P 终态只能落到两个计数器之一：成功 → p2p_success，失败/回退 → p2p_failed。
+    #[test]
+    fn p2p_outcome_helper_updates_exactly_one_counter() {
+        let reg = Registry::new();
+        let m = reg.metrics();
+        m.record_p2p_outcome(true);
+        let s = reg.snapshot();
+        assert_eq!((s.p2p_success, s.p2p_failed), (1, 0));
+        assert!(encode_prometheus(&s, "nfrp").contains("nfrp_p2p_success_total 1\n"));
+        assert!(encode_prometheus(&s, "nfrp").contains("nfrp_p2p_failed_total 0\n"));
+        assert!(encode_json(&s).contains("\"p2p_success\":1"));
+        assert!(encode_json(&s).contains("\"p2p_failed\":0"));
+
+        m.record_p2p_outcome(false);
+        m.record_p2p_outcome(false);
+        let s = reg.snapshot();
+        assert_eq!((s.p2p_success, s.p2p_failed), (1, 2));
+        assert!(encode_prometheus(&s, "nfrp").contains("nfrp_p2p_failed_total 2\n"));
     }
 
     // ------------------------------------------------------------------

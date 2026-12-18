@@ -45,7 +45,7 @@ use nfrp_common::frp::msg::{
 };
 use tracing::{debug, info, warn};
 
-use crate::{pool::ClientState, visitor::VisitorEntry};
+use crate::{pool::ClientState, registry::Registry, visitor::VisitorEntry};
 
 /// 等 provider 回 `NatHoleClient` 的时间，对齐官方 `NatHoleTimeout`（10 秒）。
 const WAIT_CLIENT: Duration = Duration::from_secs(10);
@@ -635,8 +635,49 @@ fn report_infos() -> &'static Mutex<HashMap<String, ReportInfo>> {
     REPORTS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// 已下发 sid、仍在等 `NatHoleReport` 的官方打洞尝试（sid -> 创建时间）。
+///
+/// 与 [`report_infos`] 不同，这张表在 `start_session` 就写入：provider 在
+/// 配对**失败**时也会回报 `success = false`，此时还没有分析记录，但同样
+/// 是一次应当计入 `p2p_failed` 的终态。
+fn pending_attempts() -> &'static Mutex<HashMap<String, Instant>> {
+    static ATTEMPTS: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+    ATTEMPTS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// 等待客户端 `NatHoleReport` 的窗口，与 `report_infos` 的 60 秒一致。
+const ATTEMPT_TTL: Duration = Duration::from_secs(60);
+
+fn note_pending_attempt(sid: &str) {
+    let now = Instant::now();
+    let mut g = pending_attempts().lock().unwrap_or_else(|e| e.into_inner());
+    g.retain(|_, at| now.saturating_duration_since(*at) < ATTEMPT_TTL);
+    g.insert(sid.to_string(), now);
+}
+
+/// 认领一个官方打洞尝试的终态；只有首次认领返回 `true`。
+fn claim_pending_attempt(sid: &str) -> bool {
+    let now = Instant::now();
+    let mut g = pending_attempts().lock().unwrap_or_else(|e| e.into_inner());
+    g.retain(|_, at| now.saturating_duration_since(*at) < ATTEMPT_TTL);
+    g.remove(sid).is_some()
+}
+
+/// 服务端已判定该 sid 失败（超时 / 配对校验错误 / 工作连接失败）。
+///
+/// 只有在尝试尚未被客户端回报认领时才记一次 `p2p_failed`：随后迟到的
+/// `NatHoleReport{success:false}` 会因为认领不到而不再重复计数。
+fn fail_pending_attempt(registry: &Registry, sid: &str) {
+    if claim_pending_attempt(sid) {
+        registry.metrics().record_p2p_outcome(false);
+    }
+}
+
 /// 官方 `Controller.HandleReport`：只有 `success = true` 才加分。
-pub fn handle_report(m: &NatHoleReport) {
+///
+/// 每个已下发 sid 的官方或私有尝试只计一次：首次匹配的回报更新
+/// `p2p_success` / `p2p_failed`，重复或过期的 `NatHoleReport` 只记 debug。
+pub fn handle_report(registry: &Registry, m: &NatHoleReport) {
     if m.sid.is_empty() {
         return;
     }
@@ -644,6 +685,14 @@ pub fn handle_report(m: &NatHoleReport) {
         let mut g = report_infos().lock().unwrap_or_else(|e| e.into_inner());
         g.retain(|_, r| r.created.elapsed() < Duration::from_secs(60));
         g.remove(&m.sid)
+    };
+    // 先认领官方尝试；若没有，再看是不是本服务端私有牵线下发的 sid。
+    // 两者都用一次性移除实现去重，所以重复回报不会重复计数。
+    let official_attempt = claim_pending_attempt(&m.sid);
+    let private_attempt = if official_attempt || info.is_some() {
+        false
+    } else {
+        registry.p2p().is_some_and(|hub| hub.claim_outcome(&m.sid))
     };
     if let Some(info) = info {
         if m.success {
@@ -656,8 +705,17 @@ pub fn handle_report(m: &NatHoleReport) {
             index = info.index,
             "官方 NatHole 打洞结果回报"
         );
+        registry.metrics().record_p2p_outcome(m.success);
+    } else if official_attempt || private_attempt {
+        info!(
+            sid = %m.sid,
+            success = m.success,
+            official = official_attempt,
+            "NatHole 打洞结果回报（无配对分析记录）"
+        );
+        registry.metrics().record_p2p_outcome(m.success);
     } else {
-        debug!(sid = %m.sid, success = m.success, "NatHoleReport 对应会话已过期");
+        debug!(sid = %m.sid, success = m.success, "NatHoleReport 对应尝试不存在或已回报");
     }
 }
 
@@ -700,6 +758,7 @@ pub fn precheck(entry: &VisitorEntry, visitor_user: &str) -> Result<(), String> 
 /// 调用方（[`crate::p2p::handle_nat_hole_visitor`]）已完成 provider 存在性、
 /// 签名、用户白名单校验；这里只负责配对和超时。
 pub fn start_session(
+    registry: &Arc<Registry>,
     visitor_client: &Arc<ClientState>,
     entry: &Arc<VisitorEntry>,
     m: &NatHoleVisitor,
@@ -736,6 +795,10 @@ pub fn start_session(
         }
         g.insert(sid.clone(), session);
     }
+    // 从 sid 下发这一刻起，这就算一次“已开始”的打洞尝试：之后的成功或
+    // 失败回报（包括配对前就失败时 provider 发来的 success=false）都按
+    // 一次性认领计数；服务端自己的超时 / 校验失败分支走 fail_pending_attempt。
+    note_pending_attempt(&sid);
     // 官方 `natholeAnalysisDataReserveHours`：每次配对尝试都留一条记录，
     // 保留期到期后在下一次写入时清理。当前 mode0 不用它挑选行为，但这条
     // 数据是真实产生/过期的，不是一个只解析不生效的配置。
@@ -762,6 +825,7 @@ pub fn start_session(
     let visitor_for_work = visitor_client.clone();
     let txn_for_work = m.transaction_id.clone();
     let proxy_for_work = entry.proxy_name.clone();
+    let registry_for_work = registry.clone();
     tokio::spawn(async move {
         let work = provider_for_work
             .acquire_work_conn_within(Duration::from_secs(5))
@@ -770,6 +834,7 @@ pub fn start_session(
             let removed = lock_sessions().remove(&sid_for_work);
             if removed.is_some() {
                 warn!(sid = %sid_for_work, "provider 未在 5 秒内交出 NatHole 工作连接");
+                fail_pending_attempt(&registry_for_work, &sid_for_work);
                 send_error(
                     &visitor_for_work,
                     &txn_for_work,
@@ -806,6 +871,7 @@ pub fn start_session(
             let removed = lock_sessions().remove(&sid_for_work);
             if removed.is_some() {
                 warn!(sid = %sid_for_work, "向 provider 发送 NatHole 工作连接消息失败：{err}");
+                fail_pending_attempt(&registry_for_work, &sid_for_work);
                 send_error(&visitor_for_work, &txn_for_work, err);
             }
         }
@@ -816,6 +882,7 @@ pub fn start_session(
     // 独立超时任务，只把错误投递回控制通道。
     let sid_for_timeout = sid.clone();
     let txn = m.transaction_id.clone();
+    let registry_for_timeout = registry.clone();
     tokio::spawn(async move {
         tokio::time::sleep(WAIT_CLIENT).await;
         let removed = lock_sessions().remove(&sid_for_timeout);
@@ -825,6 +892,7 @@ pub fn start_session(
                 proxy = %s.proxy_name,
                 "等待 provider 的 NatHoleClient 超时"
             );
+            fail_pending_attempt(&registry_for_timeout, &sid_for_timeout);
             s.visitor_client
                 .forward_to_client(FrpMessage::NatHoleResp(NatHoleResp {
                     transaction_id: txn,
@@ -843,7 +911,11 @@ pub fn start_session(
 
 /// 处理 provider 回来的 `NatHoleClient`：配对成功后分别给双方回
 /// `NatHoleResp`。返回 `true` 表示确实消费了一条已知会话。
-pub fn handle_client(provider_client: &Arc<ClientState>, m: &NatHoleClient) -> bool {
+pub fn handle_client(
+    registry: &Registry,
+    provider_client: &Arc<ClientState>,
+    m: &NatHoleClient,
+) -> bool {
     if m.sid.is_empty() {
         return false;
     }
@@ -873,6 +945,9 @@ pub fn handle_client(provider_client: &Arc<ClientState>, m: &NatHoleClient) -> b
             &s.visitor_txn,
             "NatHoleClient proxy_name mismatch",
         );
+        // 配对已经失败且不会再回 NatHoleResp：由服务端记一次失败并认领本次
+        // 尝试；provider 若随后再发 success=false 的 NatHoleReport 会被去重。
+        fail_pending_attempt(registry, &s.sid);
         return true;
     }
 
@@ -887,6 +962,7 @@ pub fn handle_client(provider_client: &Arc<ClientState>, m: &NatHoleClient) -> b
             &m.transaction_id,
             "provider NatHoleClient has no mapped_addrs",
         );
+        fail_pending_attempt(registry, &s.sid);
         return true;
     }
 
@@ -903,6 +979,7 @@ pub fn handle_client(provider_client: &Arc<ClientState>, m: &NatHoleClient) -> b
             let msg = format!("classify provider nat feature error: {e}");
             send_error(&s.visitor_client, &s.visitor_txn, msg.clone());
             send_error(provider_client, &m.transaction_id, msg);
+            fail_pending_attempt(registry, &s.sid);
             return true;
         }
     };
@@ -912,6 +989,7 @@ pub fn handle_client(provider_client: &Arc<ClientState>, m: &NatHoleClient) -> b
             let msg = format!("classify visitor nat feature error: {e}");
             send_error(&s.visitor_client, &s.visitor_txn, msg.clone());
             send_error(provider_client, &m.transaction_id, msg);
+            fail_pending_attempt(registry, &s.sid);
             return true;
         }
     };
@@ -1056,6 +1134,10 @@ fn send_error(client: &ClientState, txn: &str, err: impl Into<String>) {
 #[cfg(test)]
 pub(crate) fn clear_sessions() {
     lock_sessions().clear();
+    pending_attempts()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
 }
 
 #[cfg(test)]
@@ -1078,7 +1160,7 @@ mod tests {
     use super::*;
     use crate::{
         pool::{CtrlCmd, WorkItem},
-        registry::ServerLimits,
+        registry::{Registry, ServerLimits},
     };
     use nfrp_common::frp::{conn::FrpConn, WireVersion};
     use tokio::sync::mpsc;
@@ -1356,6 +1438,7 @@ mod tests {
     async fn mode0_swaps_candidate_addresses_and_roles() {
         let _guard = test_lock().lock().await;
         clear_sessions();
+        let registry = Arc::new(Registry::unlimited());
         let (visitor, mut vrx) = client("visitor", "1.2.3.4");
         let (provider, mut prx) = client("provider", "5.6.7.8");
         let entry = Arc::new(VisitorEntry {
@@ -1374,7 +1457,14 @@ mod tests {
             assisted_addrs: vec!["192.168.1.10:1001".into()],
             ..Default::default()
         };
-        start_session(&visitor, &entry, &m, "203.0.113.5:40002".parse().unwrap()).unwrap();
+        start_session(
+            &registry,
+            &visitor,
+            &entry,
+            &m,
+            "203.0.113.5:40002".parse().unwrap(),
+        )
+        .unwrap();
 
         let sid = {
             let g = lock_sessions();
@@ -1420,12 +1510,12 @@ mod tests {
         let cm = NatHoleClient {
             transaction_id: "c-txn".into(),
             proxy_name: "xtcp-test".into(),
-            sid,
+            sid: sid.clone(),
             mapped_addrs: vec!["5.6.7.8:2000".into(), "5.6.7.8:2000".into()],
             assisted_addrs: vec!["192.168.1.11:2001".into()],
             ..Default::default()
         };
-        assert!(handle_client(&provider, &cm));
+        assert!(handle_client(&registry, &provider, &cm));
 
         let vresp = take_nat_hole_resp(&mut vrx);
         assert_eq!(vresp.transaction_id, "v-txn");
@@ -1452,12 +1542,56 @@ mod tests {
         );
 
         assert!(lock_sessions().is_empty());
+        // 配对成功但客户端尚未回报终态：两个计数器都还是 0。
+        assert_eq!(registry.metrics().p2p_success.get(), 0);
+        assert_eq!(registry.metrics().p2p_failed.get(), 0);
+        // 首次回报成功 → p2p_success +1；重复/过期回报（visitor/provider 各
+        // 报一次，或重试）不得再次计数。
+        handle_report(
+            &registry,
+            &NatHoleReport {
+                sid: sid.clone(),
+                success: true,
+            },
+        );
+        assert_eq!(registry.metrics().p2p_success.get(), 1);
+        assert_eq!(registry.metrics().p2p_failed.get(), 0);
+        handle_report(
+            &registry,
+            &NatHoleReport {
+                sid: sid.clone(),
+                success: true,
+            },
+        );
+        handle_report(
+            &registry,
+            &NatHoleReport {
+                sid: sid.clone(),
+                success: false,
+            },
+        );
+        handle_report(
+            &registry,
+            &NatHoleReport {
+                sid: "unknown-sid".into(),
+                success: false,
+            },
+        );
+        assert_eq!(
+            (
+                registry.metrics().p2p_success.get(),
+                registry.metrics().p2p_failed.get()
+            ),
+            (1, 0),
+            "同一 sid 只会计一次；未知 sid 的回报不得计数"
+        );
     }
 
     #[tokio::test]
     async fn wrong_provider_cannot_steal_session() {
         let _guard = test_lock().lock().await;
         clear_sessions();
+        let registry = Arc::new(Registry::unlimited());
         let (visitor, _vrx) = client("visitor", "1.2.3.4");
         let (provider, _prx) = client("provider", "5.6.7.8");
         let (attacker, _arx) = client("attacker", "9.9.9.9");
@@ -1475,7 +1609,14 @@ mod tests {
             mapped_addrs: vec!["1.2.3.4:1000".into()],
             ..Default::default()
         };
-        start_session(&visitor, &entry, &m, "203.0.113.5:40002".parse().unwrap()).unwrap();
+        start_session(
+            &registry,
+            &visitor,
+            &entry,
+            &m,
+            "203.0.113.5:40002".parse().unwrap(),
+        )
+        .unwrap();
         let sid = lock_sessions().keys().next().cloned().unwrap();
         let cm = NatHoleClient {
             transaction_id: "a-txn".into(),
@@ -1484,7 +1625,113 @@ mod tests {
             mapped_addrs: vec!["9.9.9.9:3000".into()],
             ..Default::default()
         };
-        assert!(!handle_client(&attacker, &cm));
+        assert!(!handle_client(&registry, &attacker, &cm));
         assert!(lock_sessions().contains_key(&sid));
+    }
+
+    /// 官方打洞失败的计数语义：
+    /// * 配对校验失败（provider 回空的 mapped_addrs）由服务端记一次
+    ///   `p2p_failed`；随后迟到的 `NatHoleReport{success:false}` 不得重复计；
+    /// * 配对建立后客户端回报失败 → 记一次 `p2p_failed`；
+    /// * 重复回报、成功/失败矛盾回报、空/未知 sid 都不再计数。
+    #[tokio::test]
+    async fn failed_reports_and_validation_errors_are_counted_once() {
+        let _guard = test_lock().lock().await;
+        clear_sessions();
+        let registry = Arc::new(Registry::unlimited());
+        let (visitor, _vrx) = client("visitor", "1.2.3.4");
+        let (provider, _prx) = client("provider", "5.6.7.8");
+        let entry = Arc::new(VisitorEntry {
+            proxy_name: "xtcp-test".into(),
+            secret_key: "sk".into(),
+            allow_users: vec![],
+            provider_user: "provider".into(),
+            client: provider.clone(),
+            proxy_type: "xtcp".into(),
+        });
+        let m = NatHoleVisitor {
+            transaction_id: "v-txn".into(),
+            proxy_name: "xtcp-test".into(),
+            mapped_addrs: vec!["1.2.3.4:1000".into()],
+            ..Default::default()
+        };
+        let peer: SocketAddr = "203.0.113.5:40002".parse().unwrap();
+
+        // 1) 配对失败：provider 的 NatHoleClient 缺少 mapped_addrs。
+        start_session(&registry, &visitor, &entry, &m, peer).unwrap();
+        let sid = lock_sessions().keys().next().cloned().unwrap();
+        let bad = NatHoleClient {
+            transaction_id: "c-bad".into(),
+            proxy_name: "xtcp-test".into(),
+            sid: sid.clone(),
+            ..Default::default()
+        };
+        assert!(handle_client(&registry, &provider, &bad));
+        assert_eq!(registry.metrics().p2p_failed.get(), 1);
+        assert_eq!(registry.metrics().p2p_success.get(), 0);
+        // provider 客户端随后按失败回报：服务端已认领该尝试，不能计第二次。
+        handle_report(
+            &registry,
+            &NatHoleReport {
+                sid: sid.clone(),
+                success: false,
+            },
+        );
+        assert_eq!(
+            (
+                registry.metrics().p2p_success.get(),
+                registry.metrics().p2p_failed.get()
+            ),
+            (0, 1),
+            "校验失败 + 客户端失败回报只能算一次回退"
+        );
+
+        // 2) 配对建立后客户端回报失败（例如 MakeHole 超时）。
+        clear_sessions();
+        start_session(&registry, &visitor, &entry, &m, peer).unwrap();
+        let sid2 = lock_sessions().keys().next().cloned().unwrap();
+        handle_report(
+            &registry,
+            &NatHoleReport {
+                sid: sid2.clone(),
+                success: false,
+            },
+        );
+        assert_eq!(
+            (
+                registry.metrics().p2p_success.get(),
+                registry.metrics().p2p_failed.get()
+            ),
+            (0, 2)
+        );
+        // 重复/矛盾/空/未知回报都不得改变计数。
+        for report in [
+            NatHoleReport {
+                sid: sid2.clone(),
+                success: false,
+            },
+            NatHoleReport {
+                sid: sid2.clone(),
+                success: true,
+            },
+            NatHoleReport {
+                sid: String::new(),
+                success: true,
+            },
+            NatHoleReport {
+                sid: "unknown-sid".into(),
+                success: true,
+            },
+        ] {
+            handle_report(&registry, &report);
+        }
+        assert_eq!(
+            (
+                registry.metrics().p2p_success.get(),
+                registry.metrics().p2p_failed.get()
+            ),
+            (0, 2),
+            "同一 sid 只计首个回报；空/未知 sid 不计数"
+        );
     }
 }

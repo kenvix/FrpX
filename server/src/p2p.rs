@@ -14,7 +14,7 @@
 //! ```
 
 use std::{
-    collections::HashMap,
+    collections::{hash_map::Entry, HashMap},
     net::{IpAddr, SocketAddr},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -31,6 +31,13 @@ use crate::{pool::ClientState, registry::Registry};
 
 /// 一条会话从创建到过期的时间：足够双方完成一次 HELLO + QUIC 握手。
 const SESSION_TTL: Duration = Duration::from_secs(60);
+
+/// 一条已下发 sid 的私有打洞尝试等待 `NatHoleReport` 的最长时间。
+///
+/// 牵线会话本身在双方 main 都收到 PEERS 后很快就会被清理，而客户端还要
+/// 完成 QUIC/KCP 直连握手才能回报终态；因此回报窗口必须独立于
+/// [`SESSION_TTL`] 存活，否则成功回报会永远匹配不到 sid。
+const OUTCOME_TTL: Duration = Duration::from_secs(120);
 
 /// 单个 peer 在一次会话里留下的全部信息。
 ///
@@ -234,6 +241,11 @@ pub enum PairEvent {
 #[derive(Default)]
 pub struct P2PHub {
     sessions: Mutex<HashMap<String, Session>>,
+    /// 已下发 sid、仍在等待客户端 `NatHoleReport` 的私有打洞尝试。
+    ///
+    /// [`P2PHub::claim_outcome`] 摘除匹配项并返回 `true`；同一 sid 的重复
+    /// 或迟到回报返回 `false`，所以每次尝试只会被计数一次。
+    outcomes: Mutex<HashMap<String, Instant>>,
 }
 
 impl P2PHub {
@@ -248,8 +260,25 @@ impl P2PHub {
     pub fn create(&self, sid: &str, visitor_ip: IpAddr, provider_ip: IpAddr) {
         let mut g = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         self.reap_locked(&mut g);
-        g.entry(sid.to_string())
-            .or_insert_with(|| Session::new(visitor_ip, provider_ip));
+        if let Entry::Vacant(slot) = g.entry(sid.to_string()) {
+            slot.insert(Session::new(visitor_ip, provider_ip));
+            let now = Instant::now();
+            let mut outcomes = self.outcomes.lock().unwrap_or_else(|e| e.into_inner());
+            outcomes.retain(|_, at| now.saturating_duration_since(*at) < OUTCOME_TTL);
+            outcomes.insert(sid.to_string(), now);
+        }
+    }
+
+    /// 认领一条私有打洞尝试的终态回报。
+    ///
+    /// 只有 `create` 之后、首次回报之前返回 `true`。客户端重复上报，或
+    /// visitor/provider 两侧都上报同一条 `NatHoleReport` 时，第二次起返回
+    /// `false`，调用方据此避免重复递增 `p2p_success` / `p2p_failed`。
+    pub fn claim_outcome(&self, sid: &str) -> bool {
+        let now = Instant::now();
+        let mut outcomes = self.outcomes.lock().unwrap_or_else(|e| e.into_inner());
+        outcomes.retain(|_, at| now.saturating_duration_since(*at) < OUTCOME_TTL);
+        outcomes.remove(sid).is_some()
     }
 
     /// 记下某个角色的一个观测地址。
@@ -448,6 +477,14 @@ impl P2PHub {
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.sessions.lock().unwrap().len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_outcomes(&self) -> usize {
+        self.outcomes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
     }
 }
 
@@ -681,8 +718,13 @@ pub async fn handle_nat_hole_visitor(
     let proxy_name = m.proxy_name.clone();
 
     /// 统一回错误答案告终。
-    fn refuse(client: &ClientState, txn: &str, err: impl Into<String>) {
+    ///
+    /// 这类拒绝发生在 sid 下发之前，客户端收到 `error` 后会回退中继；它没有
+    /// 可回报的 sid，因此在服务端记一次 `p2p_failed`。每个请求只会走到一个
+    /// `refuse` 分支，且之后不会再生成 `NatHoleReport`，所以不会重复计数。
+    fn refuse(registry: &Registry, client: &ClientState, txn: &str, err: impl Into<String>) {
         let err = err.into();
+        registry.metrics().record_p2p_outcome(false);
         warn!(%err, "xtcp 打洞被拒绝");
         client.forward_to_client(FrpMessage::NatHoleResp(NatHoleResp {
             transaction_id: txn.to_string(),
@@ -694,6 +736,7 @@ pub async fn handle_nat_hole_visitor(
     // 1) provider 必须已经注册了这个 xtcp 代理
     let Some(entry) = registry.visitors.get(&proxy_name) else {
         refuse(
+            registry,
             visitor_client,
             &m.transaction_id,
             format!("custom listener for [{proxy_name}] doesn't exist"),
@@ -714,7 +757,7 @@ pub async fn handle_nat_hole_visitor(
                 Ok(())
             }
             Err(err) => {
-                refuse(visitor_client, &m.transaction_id, err);
+                refuse(registry, visitor_client, &m.transaction_id, err);
                 Ok(())
             }
         };
@@ -724,6 +767,7 @@ pub async fn handle_nat_hole_visitor(
     //    `auth_key(secret_key, timestamp)`，因此这里不分支。
     if m.sign_key.is_empty() {
         refuse(
+            registry,
             visitor_client,
             &m.transaction_id,
             format!(
@@ -744,6 +788,7 @@ pub async fn handle_nat_hole_visitor(
         registry.security().max_clock_skew_secs(),
     ) {
         refuse(
+            registry,
             visitor_client,
             &m.transaction_id,
             format!("nat hole visitor [{proxy_name}] auth failed"),
@@ -755,6 +800,7 @@ pub async fn handle_nat_hole_visitor(
     let visitor_user = visitor_client.user.clone();
     if !entry.check_user(&visitor_user) {
         refuse(
+            registry,
             visitor_client,
             &m.transaction_id,
             format!("visitor connection of [{proxy_name}] user [{visitor_user}] not allowed"),
@@ -766,10 +812,16 @@ pub async fn handle_nat_hole_visitor(
     //    它走官方控制消息交换，不依赖 `p2p_port`，也不再走下面的
     //    NFrp 自有 UDP HELLO 牵线。
     if !m.mapped_addrs.is_empty() {
-        return match crate::nathole_official::start_session(visitor_client, &entry, m, peer) {
+        return match crate::nathole_official::start_session(
+            registry,
+            visitor_client,
+            &entry,
+            m,
+            peer,
+        ) {
             Ok(()) => Ok(()),
             Err(err) => {
-                refuse(visitor_client, &m.transaction_id, err);
+                refuse(registry, visitor_client, &m.transaction_id, err);
                 Ok(())
             }
         };
@@ -778,6 +830,7 @@ pub async fn handle_nat_hole_visitor(
     // 5) NFrp 自有协议：没有 mapped_addrs，靠 `p2p_port` 上的 UDP HELLO。
     let Some(hub) = registry.p2p() else {
         refuse(
+            registry,
             visitor_client,
             &m.transaction_id,
             "nat hole is not enabled on this nfrp-server (set p2p_port to enable xtcp)",
@@ -1346,6 +1399,218 @@ mod tests {
             }
             other => panic!("期待 NatHoleResp，实际：{other:?}"),
         }
+    }
+
+    /// 被拒绝的打洞请求（sid 下发之前）每次只记一次 `p2p_failed`；
+    /// 官方预检成功只是探测，不建立尝试、也不计数；合法请求在客户端回报
+    /// 终态之前不计成功。
+    #[tokio::test]
+    async fn 打洞拒绝只记一次失败且预检成功不计数() {
+        let registry = Arc::new(Registry::unlimited());
+        let provider = client("bob");
+        registry
+            .visitors
+            .register(VisitorEntry {
+                proxy_name: "p2p".into(),
+                secret_key: "real-key".into(),
+                allow_users: vec![],
+                provider_user: "bob".into(),
+                client: provider,
+                proxy_type: "xtcp".into(),
+            })
+            .unwrap();
+        let hub = P2PHub::new();
+        registry.attach_p2p(hub.clone());
+        let visitor = client("bob");
+
+        // 官方 frpc 预检成功：不建会话、不计成功/失败。
+        let pre = NatHoleVisitor {
+            transaction_id: "pre".into(),
+            proxy_name: "p2p".into(),
+            pre_check: true,
+            ..Default::default()
+        };
+        handle_nat_hole_visitor(&registry, &visitor, &pre, test_peer())
+            .await
+            .unwrap();
+        assert_eq!(hub.pending_outcomes(), 0);
+        assert_eq!(
+            (
+                registry.metrics().p2p_success.get(),
+                registry.metrics().p2p_failed.get()
+            ),
+            (0, 0)
+        );
+
+        // 错误密钥：请求被拒并回退，记一次失败；不产生待回报尝试。
+        let wrong = nat_hole_visitor("p2p", "wrong-key");
+        handle_nat_hole_visitor(&registry, &visitor, &wrong, test_peer())
+            .await
+            .unwrap();
+        assert_eq!(hub.pending_outcomes(), 0);
+        assert_eq!(registry.metrics().p2p_failed.get(), 1);
+        assert_eq!(registry.metrics().p2p_success.get(), 0);
+
+        // 同一条非法请求再来一次 = 另一次尝试，各记一次（不合并、不双计）。
+        handle_nat_hole_visitor(&registry, &visitor, &wrong, test_peer())
+            .await
+            .unwrap();
+        assert_eq!(registry.metrics().p2p_failed.get(), 2);
+
+        // 未知代理同样只记一次失败。
+        let missing = nat_hole_visitor("missing", "real-key");
+        handle_nat_hole_visitor(&registry, &visitor, &missing, test_peer())
+            .await
+            .unwrap();
+        assert_eq!(registry.metrics().p2p_failed.get(), 3);
+
+        // 合法请求：只登记待回报尝试，不预先计成功。
+        let valid = nat_hole_visitor("p2p", "real-key");
+        handle_nat_hole_visitor(&registry, &visitor, &valid, test_peer())
+            .await
+            .unwrap();
+        assert_eq!(hub.pending_outcomes(), 1);
+        assert_eq!(
+            (
+                registry.metrics().p2p_success.get(),
+                registry.metrics().p2p_failed.get()
+            ),
+            (0, 3)
+        );
+    }
+
+    /// 私有 RTNL 的终态只由首个匹配 sid 的 `NatHoleReport` 计数：
+    /// 成功回报 → `p2p_success` +1；失败回报 → `p2p_failed` +1；
+    /// 同一 sid 的重复/矛盾回报与未知 sid 不再计数。
+    #[tokio::test]
+    async fn 私有打洞终态回报按_sid_只计一次() {
+        use nfrp_common::frp::msg::NatHoleReport;
+
+        let registry = Arc::new(Registry::unlimited());
+        let provider = client("bob");
+        registry
+            .visitors
+            .register(VisitorEntry {
+                proxy_name: "p2p".into(),
+                secret_key: "real-key".into(),
+                allow_users: vec![],
+                provider_user: "bob".into(),
+                client: provider,
+                proxy_type: "xtcp".into(),
+            })
+            .unwrap();
+        let hub = P2PHub::new();
+        registry.attach_p2p(hub.clone());
+        let visitor = client("bob");
+
+        handle_nat_hole_visitor(
+            &registry,
+            &visitor,
+            &nat_hole_visitor("p2p", "real-key"),
+            test_peer(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(hub.pending_outcomes(), 1);
+        let sid = {
+            let g = hub.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            g.keys().next().cloned().expect("应已创建私有打洞会话")
+        };
+
+        // 下发 sid 之后、客户端回报之前：两个计数器都保持 0。
+        assert_eq!(
+            (
+                registry.metrics().p2p_success.get(),
+                registry.metrics().p2p_failed.get()
+            ),
+            (0, 0)
+        );
+        crate::nathole_official::handle_report(
+            &registry,
+            &NatHoleReport {
+                sid: sid.clone(),
+                success: true,
+            },
+        );
+        assert_eq!(
+            (
+                registry.metrics().p2p_success.get(),
+                registry.metrics().p2p_failed.get()
+            ),
+            (1, 0)
+        );
+        assert_eq!(hub.pending_outcomes(), 0, "成功回报应认领并移除待回报项");
+
+        // 重复/矛盾回报、未知 sid：都不再计数。
+        for report in [
+            NatHoleReport {
+                sid: sid.clone(),
+                success: true,
+            },
+            NatHoleReport {
+                sid: sid.clone(),
+                success: false,
+            },
+            NatHoleReport {
+                sid: "unknown-private-sid".into(),
+                success: false,
+            },
+        ] {
+            crate::nathole_official::handle_report(&registry, &report);
+        }
+        assert_eq!(
+            (
+                registry.metrics().p2p_success.get(),
+                registry.metrics().p2p_failed.get()
+            ),
+            (1, 0)
+        );
+
+        // 第二次尝试：客户端回报失败 → 仅 p2p_failed +1。
+        handle_nat_hole_visitor(
+            &registry,
+            &visitor,
+            &nat_hole_visitor("p2p", "real-key"),
+            test_peer(),
+        )
+        .await
+        .unwrap();
+        let sid2 = {
+            let g = hub.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            g.keys()
+                .find(|k| **k != sid)
+                .cloned()
+                .expect("第二次请求应创建新会话")
+        };
+        crate::nathole_official::handle_report(
+            &registry,
+            &NatHoleReport {
+                sid: sid2.clone(),
+                success: false,
+            },
+        );
+        assert_eq!(
+            (
+                registry.metrics().p2p_success.get(),
+                registry.metrics().p2p_failed.get()
+            ),
+            (1, 1)
+        );
+        // 迟到的“成功”回报不得把已记的失败改成成功或再计一次。
+        crate::nathole_official::handle_report(
+            &registry,
+            &NatHoleReport {
+                sid: sid2,
+                success: true,
+            },
+        );
+        assert_eq!(
+            (
+                registry.metrics().p2p_success.get(),
+                registry.metrics().p2p_failed.get()
+            ),
+            (1, 1)
+        );
     }
 
     /// 读一个牵线回包（PEERS），超时直接失败。
