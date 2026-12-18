@@ -1213,3 +1213,114 @@ async fn yamux_max_clients拒绝后登录前流预算仍生效() {
     drop(occupant);
     server.abort();
 }
+
+/// Round 21 x25/x44：OIDC 无 `sub` token 走**真实接入路径**（`handle_frp_stream`
+/// → 握手 → `sec.role_for` → `handle_control` → `ClientState`）。
+///
+/// `Login.user = "admin"` 是客户端自报值；令牌验签后的 subject 是空串。
+/// RBAC 里 `admin` 角色（`users = ["admin"]`，`allowManage = true`）与
+/// 通配角色 `anyone`（`users = ["*"]`，`allowManage = false`）并存且
+/// `denyUnknown = true`：
+///
+/// * 旧行为（空 subject 回退 `Login.user`）：命中 admin，`user = "admin"`、
+///   `allow_manage = true`；
+/// * 修复后：只能由 `users = ["*"]` 显式放行，`user = ""`（已验证 subject）、
+///   `allow_manage = false`。
+///
+/// 断言到 `ClientState.user` 是有意的：`allowUsers` 访客校验、`{user}.`
+/// 线上命名空间与审计读的都是这个字段，不能是客户端自报值。
+#[tokio::test]
+async fn oidc_空_sub_登录后_session_user_是已验证_sub_不是自报_admin() {
+    use nfrp_common::{
+        auth::oidc::{OidcVerifier, ServerOidcConfig},
+        frp::{conn, WireVersion},
+        security::{AuthMethod, AuthProvider, Credential, RoleConfig},
+    };
+    use std::collections::HashMap;
+
+    let verifier = OidcVerifier::new(ServerOidcConfig {
+        issuer: "https://idp.test".into(),
+        ..Default::default()
+    })
+    .expect("构造 OIDC verifier");
+    let token = verifier.issue_token_for_test(""); // 已验证 subject 为空
+
+    let mut cfg = ServerConfig {
+        bind_addr: "127.0.0.1".into(),
+        deny_unknown: true,
+        roles: vec![
+            RoleConfig {
+                name: "admin".into(),
+                users: vec!["admin".into()],
+                allow_manage: true,
+                ..Default::default()
+            },
+            RoleConfig {
+                name: "anyone".into(),
+                users: vec!["*".into()],
+                allow_manage: false,
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    cfg.auth.method = AuthMethod::Oidc;
+    cfg.auth.oidc.issuer = "https://idp.test".into();
+    let cfg = Arc::new(cfg);
+
+    let registry = Arc::new(Registry::unlimited());
+    // `from_config` 的 OIDC 初始是 OidcUnavailable（JWKS 尚未拉取）；测试里
+    // 用 `issue_token_for_test` 已装好测试 JWKS 的 verifier 直接替换。
+    let sec = crate::guard::SecurityContext::from_config(&cfg).expect("安全上下文");
+    *sec.auth.write().unwrap_or_else(|e| e.into_inner()) = AuthProvider::Oidc(verifier.clone());
+    registry.set_security(Arc::new(sec));
+
+    let (server_io, client_io) = tokio::io::duplex(64 * 1024);
+    let server = tokio::spawn(super::conn::handle_frp_stream(
+        Box::pin(server_io),
+        "127.0.0.1:41000".parse().unwrap(),
+        cfg.clone(),
+        registry.clone(),
+        super::preauth::PreauthSlot::Deferred,
+        None,
+    ));
+
+    let (client, run_id, _, _) = conn::client_handshake(
+        Box::pin(client_io),
+        WireVersion::V1,
+        &Credential::Oidc {
+            access_token: token,
+            token: String::new(),
+        },
+        "cid",
+        "admin", // 客户端自报值，非验签结果
+        &HashMap::new(),
+        0,
+        Default::default(),
+    )
+    .await
+    .expect("空 sub + users=[\"*\"] 角色应允许登录");
+
+    // 等待 handle_control 把会话登记进 registry（成功登录后是同步段）。
+    let mut found = None;
+    for _ in 0..200 {
+        if let Some(c) = registry.get(&run_id) {
+            found = Some(c);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let client_state = found.expect("登录成功后应登记到 registry");
+    assert_eq!(
+        client_state.user, "",
+        "ClientState.user 必须是已验证的空 sub，不能是客户端自报的 admin"
+    );
+    assert!(
+        !client_state.allow_manage(),
+        "命中的应是 users=[\"*\"] 的 anyone 角色（allowManage=false），而不是 admin 角色"
+    );
+
+    // 关掉控制连接，让 handle_frp_stream 退出，避免遗留任务。
+    drop(client);
+    let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
+}
