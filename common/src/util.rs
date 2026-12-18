@@ -3,7 +3,10 @@
 //! 仅使用标准库与 tokio 的跨平台 API，不含 `std::os::windows` / `std::os::unix`。
 
 use std::{
+    future::{poll_fn, Future},
     net::SocketAddr,
+    pin::Pin,
+    task::{Context, Poll},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -454,11 +457,71 @@ pub fn reload_log_level(handle: &LogFilterHandle, level: &str) -> bool {
 /// 的 ReaderFrom 快路径另说）。可核对的口径：round-11 一次 4 CPU WSL2 回环
 /// （256 MiB、默认 tcpMux）nfrp 中位数 87.8、官方 0.72.1 85.3 MiB/s；round-12
 /// Windows 加密单流合并中位数 z 56.4 / 54.6、官方 69.1 / 68.5 MiB/s（tcpMux 开 /
-/// 关），都远低于 1.6 Gbps。128 KiB 相对更小缓冲的收益尚未做 A/B sweep。
+/// 关），都远低于 1.6 Gbps。round-24 本机 Windows 回环 A/B sweep（旧形状、
+/// 64 MiB 往返、8 样本合并中位数，双向合计）：8/16/32/64/128/256 KiB 分别
+/// 93.6/103.5/107.7/112.8/115.3/73.8 MiB/s，因此保持 128 KiB；绝对数受
+/// 主机负载影响，看同机相对排序。
 ///
-/// 内存代价：每条**活跃**转发连接多占 2 × 128 KiB；连接结束即释放，
-/// 空闲进程不持有，所以常驻内存仍然很低。
+/// 内存代价：每条**活跃**转发连接占 2 × 128 KiB。缓冲不再每次中继都
+/// `vec![0u8; RELAY_BUF]`：两个方向各从线程本地小池取一块，结束后归还；
+/// 每线程最多留 [`RELAY_BUF_POOL_SLOTS`] 块（正好一条双向中继），所以
+/// 空闲时每个跑过中继的 worker 线程最多保留 2 × 128 KiB，不随连接数增长。
 pub const RELAY_BUF: usize = 128 * 1024;
+
+/// 每个线程最多缓存几块中继缓冲。
+///
+/// 一条双向中继同时占用两块（a→b 与 b→a 各一块），所以留 2 块就够
+/// 覆盖连续新连接的稳态复用；再多留只会增加空闲内存，不会提高顺序短连接
+/// 的命中率。用线程本地槽位而不是全局 `Mutex<Vec<...>>`：中继热路径每次
+/// 新连接都要取放缓冲，线程本地没有锁争用；Tokio 的 worker 线程通常也会
+/// 连续处理同一批连接。
+const RELAY_BUF_POOL_SLOTS: usize = 2;
+
+/// 线程本地缓冲池。槽位内联在 TLS 里，首次访问也不会为“池容器”分配堆内存。
+struct RelayBufPool {
+    slots: [Option<Vec<u8>>; RELAY_BUF_POOL_SLOTS],
+}
+
+std::thread_local! {
+    static RELAY_BUF_POOL: std::cell::RefCell<RelayBufPool> = const {
+        std::cell::RefCell::new(RelayBufPool {
+            slots: [None, None],
+        })
+    };
+}
+
+/// 一块 [`RELAY_BUF`] 大小的中继读缓冲；Drop 时归还线程本地池。
+///
+/// `Vec` 始终保持 `len == RELAY_BUF`，复用时不重新清零：每次 `read` 只
+/// 写入前 `n` 字节，`write` 也只读 `&buf[..n]`，旧内容不会被带出去。
+struct RelayBuf(Vec<u8>);
+
+impl RelayBuf {
+    fn acquire() -> Self {
+        let pooled = RELAY_BUF_POOL
+            .try_with(|pool| {
+                pool.borrow_mut()
+                    .slots
+                    .iter_mut()
+                    .find_map(|slot| slot.take())
+            })
+            .ok()
+            .flatten();
+        Self(pooled.unwrap_or_else(|| vec![0u8; RELAY_BUF]))
+    }
+}
+
+impl Drop for RelayBuf {
+    fn drop(&mut self) {
+        // 槽位已满或 TLS 正在销毁时，多出来的块直接交给分配器释放。
+        let _ = RELAY_BUF_POOL.try_with(|pool| {
+            let mut pool = pool.borrow_mut();
+            if let Some(slot) = pool.slots.iter_mut().find(|slot| slot.is_none()) {
+                *slot = Some(std::mem::take(&mut self.0));
+            }
+        });
+    }
+}
 
 /// 官方 frp 的“线协议代理名”：客户端的顶层 `user` 非空时，代理名会带 `"{user}."` 前缀。
 ///
@@ -514,46 +577,136 @@ pub fn canonical_wire_name(user: &str, name: &str) -> String {
     add_user_prefix(user, strip_user_prefix(user, name))
 }
 
-/// 单方向拷贝（带半关闭）：读到 EOF 后对写端 `shutdown`，与
-/// `tokio::io::copy_bidirectional` 的单向语义一致。
-async fn relay_one_direction<R, W>(
+/// 单个方向的转发阶段：读 → 写（允许部分写）→ 再读，读到 EOF 后 shutdown 写端。
+enum RelayPhase {
+    Reading,
+    Writing,
+    ShuttingDown,
+    Finished,
+}
+
+/// 单个方向的缓冲与进度。
+///
+/// `buf` 是 `Option`：方向结束（正常 EOF 或出错）就立刻归还缓冲，不必等
+/// 另一方向 drain 完；这样错误路径也不会把已结束方向的 128 KiB 多占
+/// [`RELAY_ERROR_DRAIN_GRACE`]。
+struct RelayDirection {
+    buf: Option<RelayBuf>,
+    filled: usize,
+    written: usize,
+    copied: u64,
+    phase: RelayPhase,
+}
+
+impl RelayDirection {
+    fn new() -> Self {
+        Self {
+            buf: Some(RelayBuf::acquire()),
+            filled: 0,
+            written: 0,
+            copied: 0,
+            phase: RelayPhase::Reading,
+        }
+    }
+}
+
+/// 推进一个方向，直到挂起或结束。
+///
+/// 语义与原 `relay_one_direction`（`read` + `write_all` + `shutdown`）一致：
+/// `poll_write` 的 `Interrupted` 重试、`Ok(0)` 报 `WriteZero`、读到 0 字节
+/// 即 EOF 后 shutdown 写端。区别只是在同一个 `poll_fn` 状态机里直接借用
+/// `&mut A` / `&mut B`，不再经 `tokio::io::split` 的 `Arc<Mutex<_>>`。
+fn poll_relay_direction<R, W>(
     name: &'static str,
-    mut reader: R,
-    mut writer: W,
-    buf_size: usize,
-) -> std::io::Result<u64>
+    reader: &mut R,
+    writer: &mut W,
+    dir: &mut RelayDirection,
+    cx: &mut Context<'_>,
+) -> Poll<std::io::Result<u64>>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::ReadBuf;
 
-    let mut buf = vec![0u8; buf_size];
-    let mut copied = 0u64;
     loop {
-        let n = match reader.read(&mut buf).await {
-            Ok(n) => n,
-            Err(e) => {
-                tracing::debug!(target: "nfrp::relay", direction = name, copied, "relay read failed: {e}");
-                return Err(e);
+        match dir.phase {
+            RelayPhase::Reading => {
+                let read = {
+                    let buf = dir.buf.as_mut().expect("reading requires relay buffer");
+                    let mut rb = ReadBuf::new(&mut buf.0);
+                    match Pin::new(&mut *reader).poll_read(cx, &mut rb) {
+                        Poll::Pending => return Poll::Pending,
+                        Poll::Ready(Err(e)) => Err(e),
+                        Poll::Ready(Ok(())) => Ok(rb.filled().len()),
+                    }
+                };
+                let n = match read {
+                    Ok(n) => n,
+                    Err(e) => {
+                        tracing::debug!(target: "nfrp::relay", direction = name, copied = dir.copied, "relay read failed: {e}");
+                        dir.buf = None;
+                        dir.phase = RelayPhase::Finished;
+                        return Poll::Ready(Err(e));
+                    }
+                };
+                if n == 0 {
+                    tracing::debug!(target: "nfrp::relay", direction = name, copied = dir.copied, "relay direction EOF");
+                    dir.phase = RelayPhase::ShuttingDown;
+                    continue;
+                }
+                dir.filled = n;
+                dir.written = 0;
+                dir.phase = RelayPhase::Writing;
             }
-        };
-        if n == 0 {
-            tracing::debug!(target: "nfrp::relay", direction = name, copied, "relay direction EOF");
-            break;
+            RelayPhase::Writing => {
+                let res = {
+                    let buf = dir.buf.as_ref().expect("writing requires relay buffer");
+                    Pin::new(&mut *writer).poll_write(cx, &buf.0[dir.written..dir.filled])
+                };
+                match res {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Err(e)) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Poll::Ready(Err(e)) => {
+                        tracing::debug!(target: "nfrp::relay", direction = name, copied = dir.copied, bytes = dir.filled, "relay write failed: {e}");
+                        dir.buf = None;
+                        dir.phase = RelayPhase::Finished;
+                        return Poll::Ready(Err(e));
+                    }
+                    Poll::Ready(Ok(0)) => {
+                        let e = std::io::Error::from(std::io::ErrorKind::WriteZero);
+                        tracing::debug!(target: "nfrp::relay", direction = name, copied = dir.copied, bytes = dir.filled, "relay write failed: {e}");
+                        dir.buf = None;
+                        dir.phase = RelayPhase::Finished;
+                        return Poll::Ready(Err(e));
+                    }
+                    Poll::Ready(Ok(n)) => {
+                        dir.written += n;
+                        if dir.written == dir.filled {
+                            dir.copied += dir.filled as u64;
+                            dir.phase = RelayPhase::Reading;
+                        }
+                    }
+                }
+            }
+            RelayPhase::ShuttingDown => match Pin::new(&mut *writer).poll_shutdown(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => {
+                    tracing::debug!(target: "nfrp::relay", direction = name, copied = dir.copied, "relay shutdown failed: {e}");
+                    dir.buf = None;
+                    dir.phase = RelayPhase::Finished;
+                    return Poll::Ready(Err(e));
+                }
+                Poll::Ready(Ok(())) => {
+                    tracing::debug!(target: "nfrp::relay", direction = name, copied = dir.copied, "relay direction finished");
+                    dir.buf = None;
+                    dir.phase = RelayPhase::Finished;
+                    return Poll::Ready(Ok(dir.copied));
+                }
+            },
+            RelayPhase::Finished => return Poll::Ready(Ok(dir.copied)),
         }
-        if let Err(e) = writer.write_all(&buf[..n]).await {
-            tracing::debug!(target: "nfrp::relay", direction = name, copied, bytes = n, "relay write failed: {e}");
-            return Err(e);
-        }
-        copied += n as u64;
     }
-    if let Err(e) = writer.shutdown().await {
-        tracing::debug!(target: "nfrp::relay", direction = name, copied, "relay shutdown failed: {e}");
-        return Err(e);
-    }
-    tracing::debug!(target: "nfrp::relay", direction = name, copied, "relay direction finished");
-    Ok(copied)
 }
 
 /// 一个方向出错后，另一个方向还可以继续收尾的最长时间。
@@ -574,56 +727,83 @@ const RELAY_ERROR_DRAIN_GRACE: std::time::Duration = std::time::Duration::from_m
 /// from either stream may be lost”。官方 frp 的 `libio.Join` 是两个独立
 /// goroutine 各拷一个方向，不会这样吞响应。
 ///
-/// 这里改用两个独立 future：任一方向 `Err` 后不取消另一个，而是给它
-/// [`RELAY_ERROR_DRAIN_GRACE`] 把已就绪 / 在途的响应送完；两边都正常
-/// EOF 时仍保持半关闭（各自 `shutdown` 写端）并等另一方向自然结束。
+/// 这里用两个独立的 [`RelayDirection`] 状态机：任一方向 `Err` 后不取消
+/// 另一个，而是给它 [`RELAY_ERROR_DRAIN_GRACE`] 把已就绪 / 在途的响应送完；
+/// 两边都正常 EOF 时仍保持半关闭（各自 `shutdown` 写端）并等另一方向自然
+/// 结束。
+///
+/// # 为什么不再 `tokio::io::split`
+///
+/// `split(&mut *a)` 为每条流新建一个 `Arc<Mutex<&mut A>>`（两个方向各
+/// 一次），每次读写都要加锁；而这里读、写本就在同一任务里由单个
+/// `poll_fn` 顺序推进，直接 `&mut A` / `&mut B` 就够了，无需引用计数或锁。
+/// 同时缓冲改为 [`RelayBuf`]：稳态下 `relay_between` 不再分配 2 × 128 KiB。
+/// `tokio::io::copy_bidirectional` 的内部实现也是同样的 `poll_fn` 状态机
+/// 形状，只是没有这里的错误后 drain 宽限。
 async fn relay_bidirectional_epoll<A, B>(a: &mut A, b: &mut B) -> std::io::Result<(u64, u64)>
 where
     A: AsyncRead + AsyncWrite + Unpin,
     B: AsyncRead + AsyncWrite + Unpin,
 {
-    use tokio::time::{sleep_until, Instant};
+    use tokio::time::{sleep_until, Instant, Sleep};
 
-    let (mut a_r, mut a_w) = tokio::io::split(&mut *a);
-    let (mut b_r, mut b_w) = tokio::io::split(&mut *b);
-    let a_to_b = relay_one_direction("a->b", &mut a_r, &mut b_w, RELAY_BUF);
-    let b_to_a = relay_one_direction("b->a", &mut b_r, &mut a_w, RELAY_BUF);
-    tokio::pin!(a_to_b);
-    tokio::pin!(b_to_a);
+    let mut a_to_b = RelayDirection::new();
+    let mut b_to_a = RelayDirection::new();
+    let mut a_result: Option<std::io::Result<u64>> = None;
+    let mut b_result: Option<std::io::Result<u64>> = None;
+    let mut grace_sleep: Option<Pin<Box<Sleep>>> = None;
 
-    let mut a_done: Option<std::io::Result<u64>> = None;
-    let mut b_done: Option<std::io::Result<u64>> = None;
-    let mut drain_until: Option<Instant> = None;
-
-    loop {
-        if a_done.is_some() && b_done.is_some() {
-            break;
-        }
-        let deadline = drain_until;
-        tokio::select! {
-            r = &mut a_to_b, if a_done.is_none() => {
-                if r.is_err() {
-                    drain_until.get_or_insert_with(|| Instant::now() + RELAY_ERROR_DRAIN_GRACE);
+    poll_fn(|cx| {
+        if a_result.is_none() {
+            match poll_relay_direction("a->b", &mut *a, &mut *b, &mut a_to_b, cx) {
+                Poll::Ready(r) => {
+                    if r.is_err() && grace_sleep.is_none() {
+                        grace_sleep = Some(Box::pin(sleep_until(
+                            Instant::now() + RELAY_ERROR_DRAIN_GRACE,
+                        )));
+                    }
+                    a_result = Some(r);
                 }
-                a_done = Some(r);
-            }
-            r = &mut b_to_a, if b_done.is_none() => {
-                if r.is_err() {
-                    drain_until.get_or_insert_with(|| Instant::now() + RELAY_ERROR_DRAIN_GRACE);
-                }
-                b_done = Some(r);
-            }
-            _ = sleep_until(deadline.unwrap_or_else(Instant::now)), if deadline.is_some() => {
-                break;
+                Poll::Pending => {}
             }
         }
-    }
+        if b_result.is_none() {
+            match poll_relay_direction("b->a", &mut *b, &mut *a, &mut b_to_a, cx) {
+                Poll::Ready(r) => {
+                    if r.is_err() && grace_sleep.is_none() {
+                        grace_sleep = Some(Box::pin(sleep_until(
+                            Instant::now() + RELAY_ERROR_DRAIN_GRACE,
+                        )));
+                    }
+                    b_result = Some(r);
+                }
+                Poll::Pending => {}
+            }
+        }
+        if a_result.is_some() && b_result.is_some() {
+            return Poll::Ready(relay_outcome(&mut a_result, &mut b_result));
+        }
+        if let Some(sleep) = grace_sleep.as_mut() {
+            if sleep.as_mut().poll(cx).is_ready() {
+                return Poll::Ready(relay_outcome(&mut a_result, &mut b_result));
+            }
+        }
+        Poll::Pending
+    })
+    .await
+}
 
-    match (a_done, b_done) {
+/// 汇总两个方向的结果。错误优先级与旧实现一致（a→b 的 Err 先返回）；
+/// 另外覆盖了 `(a=Ok, b=Err)` 这种旧 `match` 漏掉、会误报 `TimedOut`
+/// 的组合（a→b 正常 EOF 之后 b→a 才出错）。
+fn relay_outcome(
+    a_result: &mut Option<std::io::Result<u64>>,
+    b_result: &mut Option<std::io::Result<u64>>,
+) -> std::io::Result<(u64, u64)> {
+    match (a_result.take(), b_result.take()) {
         (Some(Ok(a)), Some(Ok(b))) => Ok((a, b)),
-        // 与 copy_bidirectional 的优先级一致：a -> b 的错误先返回。
         (Some(Err(e)), _) => Err(e),
-        (None, Some(Err(e))) => Err(e),
+        (_, Some(Err(e))) => Err(e),
         // 到点仍有方向没结束：宽限期只会在某个方向 Err 后设置，因此这里
         // 必有一个 Err 结果命中上面的分支；此分支只是防御性的收尾。
         _ => Err(std::io::Error::new(
@@ -1253,5 +1433,96 @@ mod tests {
             .expect("relay 不应 panic")
             .expect("正常半关闭应返回 Ok");
         assert_eq!(counts, (REQUEST.len() as u64, RESPONSE.len() as u64));
+    }
+
+    /// 读端永远 `ConnectionReset`，写/关/flush 原样委托的测试流。
+    struct ReadFails<S>(S);
+
+    impl<S: AsyncRead + Unpin> AsyncRead for ReadFails<S> {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::ConnectionReset,
+                "injected relay read error",
+            )))
+        }
+    }
+
+    impl<S: AsyncWrite + Unpin> AsyncWrite for ReadFails<S> {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            Pin::new(&mut self.get_mut().0).poll_write(cx, buf)
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.get_mut().0).poll_flush(cx)
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.get_mut().0).poll_shutdown(cx)
+        }
+    }
+
+    /// 单向成功 + 另一向失败时，必须返回那个真实错误。旧 `match` 只有
+    /// `(Some(Err), _)` / `(None, Some(Err))`，漏了 `(Some(Ok), Some(Err))`，
+    /// 会误报宽限期超时的 `TimedOut`。
+    #[tokio::test]
+    async fn relay_between_一方向正常结束后另一方向出错返回原始错误() {
+        use std::time::Duration;
+        use tokio::io::{duplex, AsyncWriteExt};
+
+        let (mut client, mut relay_a) = duplex(1024);
+        let (relay_b, _backend) = duplex(1024);
+        let mut relay_b = ReadFails(relay_b);
+
+        // a→b：写 4 字节后 EOF（先让这个方向正常结束）；b→a：读端立即报错。
+        client.write_all(b"ping").await.unwrap();
+        client.shutdown().await.unwrap();
+
+        let res = tokio::time::timeout(
+            Duration::from_secs(2),
+            relay_between(&mut relay_a, &mut relay_b),
+        )
+        .await
+        .expect("relay 应在另一方向失败后立即结束");
+        let err = res.expect_err("b→a 的读错误必须返回 Err");
+        assert_eq!(
+            err.kind(),
+            std::io::ErrorKind::ConnectionReset,
+            "必须返回 b→a 的原始错误，而不是 TimedOut：{err}"
+        );
+    }
+
+    /// 一方向出错而另一方向永远挂起时，宽限期（250 ms）到点必须返回
+    /// 原始错误，不能无限等待；未出错的正常半关闭不受这个期限影响。
+    #[tokio::test]
+    async fn relay_between_错误后宽限期到点返回原始错误() {
+        use std::time::{Duration, Instant};
+        use tokio::io::duplex;
+
+        let (_client, relay_a) = duplex(1024);
+        let (mut relay_b, _backend) = duplex(1024);
+        let mut relay_a = ReadFails(relay_a);
+
+        let started = Instant::now();
+        let res = tokio::time::timeout(
+            Duration::from_secs(2),
+            relay_between(&mut relay_a, &mut relay_b),
+        )
+        .await
+        .expect("宽限期到点后 relay 必须返回");
+        let elapsed = started.elapsed();
+        let err = res.expect_err("读错误必须返回 Err");
+        assert_eq!(err.kind(), std::io::ErrorKind::ConnectionReset);
+        assert!(
+            elapsed >= Duration::from_millis(200) && elapsed < Duration::from_secs(2),
+            "宽限期应先等约 250 ms 再返回（实际 {elapsed:?}）"
+        );
     }
 }
