@@ -1015,13 +1015,13 @@ pub(super) async fn handle_control(
                         // 官方 frpc 的 provider 收到 NatHoleClient{sid} 后，
                         // 会回一条带自己 mapped_addrs 的 NatHoleClient。
                         // 这是打洞配对的关键一步，不能只记日志丢掉。
-                        if !crate::nathole_official::handle_client(&client, &m) {
+                        if !crate::nathole_official::handle_client(&registry, &client, &m) {
                             debug!(proxy = %m.proxy_name, sid = %m.sid,
                                 "收到无法配对的 NatHoleClient（会话不存在/已超时/不是该 provider）");
                         }
                     }
                     FrpMessage::NatHoleReport(m) => {
-                        crate::nathole_official::handle_report(&m);
+                        crate::nathole_official::handle_report(&registry, &m);
                     }
                     // 面板下发的管理命令的回执：按 id 交还给等待者
                     FrpMessage::ServerCmdResp(r) => {
