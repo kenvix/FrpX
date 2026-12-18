@@ -611,11 +611,17 @@ fn startup_retry_delay(failures: u32) -> Duration {
     Duration::from_secs(secs.min(CAP_SECS))
 }
 
-/// 登录阶段（拨号 + 握手 + 等 LoginResp）的墙钟上限。
+/// 拨号阶段、以及握手 / 等 LoginResp 阶段**各自**的墙钟上限。
+///
+/// OIDC 的 token 获取不在这个死线里：它有自己的有界预算
+/// （`nfrp_common::auth::oidc::OIDC_TOKEN_FETCH_TIMEOUT`，覆盖 httpc 的
+/// 单次 20 秒请求预算与 Basic→Form 回退），`LoginResp` 仍拿到完整的
+/// `login_stage_timeout` 等待时间；整个登录仍由这三段各自的上限界定。
 ///
 /// 沿用 `dialServerTimeout`（官方默认 10 秒）。配 0（"不设拨号超时"）时这里
-/// 仍取 10 秒 —— 登录阶段**不能**没有死线：KCP/UDP 的"连接"只是建本地
-/// socket，服务端不存在时不会报错，只能靠这个上限把它变成一次可重试的失败。
+/// 仍取 10 秒 —— 拨号与 LoginResp 等待**不能**没有死线：KCP/UDP 的"连接"
+/// 只是建本地 socket，服务端不存在时不会报错，只能靠这个上限把它变成一次
+/// 可重试的失败。
 pub(crate) fn login_stage_timeout(cfg: &ClientConfig) -> Duration {
     let secs = if cfg.dial_server_timeout == 0 {
         10

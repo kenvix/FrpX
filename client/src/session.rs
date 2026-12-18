@@ -22,6 +22,7 @@ use nfrp_common::{
         conn::{self, FrpConn},
         msg::{self, CloseProxy, FrpMessage, NewProxy, NewProxyResp, Ping},
     },
+    security::Credential,
     util,
 };
 use tokio::time::interval;
@@ -343,7 +344,7 @@ async fn handle_p2p_control(
 async fn handshake_once(
     cfg: &ClientConfig,
     link: &ServerLink,
-    token_source: &Option<Arc<nfrp_common::auth::oidc::TokenSource>>,
+    cred: &Credential,
     nlink: &nlink::ClientNLink,
     with_preamble: bool,
     previous_run_id: Option<&str>,
@@ -366,10 +367,8 @@ async fn handshake_once(
         // （官方默认不带凭证，实测一刀切会把它挡死）。
         work_conn_cred: true,
     };
-    // 每次（重）连都重新取一次凭证：OIDC 的 access token 会过期，
-    // 复用上一次的会让"重连"变成"用过期 token 再失败一次"。
-    // TokenSource 内部有缓存，没到期时不会真的去打 IdP。
-    let cred = current_credential(cfg, token_source).await?;
+    // 凭证由 run_session 在登录死线**之外**取好（见那里的注释）：
+    // OIDC 的 token 获取有自己的预算，不能吃掉等 LoginResp 的登录预算。
     let pre = if with_preamble {
         nlink.preamble()
     } else {
@@ -378,7 +377,7 @@ async fn handshake_once(
     conn::client_handshake_with_run_id(
         stream,
         link.wire,
-        &cred,
+        cred,
         &cfg.client_id,
         &cfg.user,
         &cfg.metas,
@@ -763,10 +762,11 @@ pub(crate) async fn run_session(deps: SessionDeps) -> Result<()> {
         register_timeouts,
     } = deps;
     let server = format!("{}:{}", cfg.server_addr, cfg.server_port);
-    // 登录阶段（拨号 + 握手 + 等 LoginResp）的墙钟上限。
+    // 拨号阶段、以及握手 / 等 LoginResp 阶段**各自**的墙钟上限。
+    // （不是整段登录的总预算：OIDC token 获取在这两段之外单独有界，见下方。）
     //
-    // 官方 frpc 在 `exchangeLogin` 里给读取设了 10 秒死线；这里把整个登录阶段
-    // 包起来。否则 KCP/UDP（建"连接"不发包）或"TCP 已建立但服务端不回"会
+    // 官方 frpc 在 `exchangeLogin` 里给读取设了 10 秒死线；这里分别包住拨号
+    // 与握手。否则 KCP/UDP（建"连接"不发包）或"TCP 已建立但服务端不回"会
     // **永久挂住** —— 既不退出也不重试，比直接退出更糟，开机自启时无从恢复。
     let login_timeout = login_stage_timeout(&cfg);
     let link = Arc::new(
@@ -794,11 +794,27 @@ pub(crate) async fn run_session(deps: SessionDeps) -> Result<()> {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
+    // 每次（重）连都在这里重新取一次凭证：OIDC 的 access token 会过期，
+    // 复用上一次的会让"重连"变成"用过期 token 再失败一次"。
+    // TokenSource 内部有缓存，没到期时不会真的去打 IdP。
+    //
+    // **取 token 必须在下面 `timeout(login_timeout, handshake)` 之外**：
+    // OIDC token 获取有自己的有界预算（`OIDC_TOKEN_FETCH_TIMEOUT`：单次
+    // 请求沿用 httpc 的 20 秒，Basic→Form 回退时最多两次），而
+    // `login_timeout`（默认 10 秒）要完整留给 `link.connect()` 与
+    // `LoginResp` 的等待。旧实现把两者放在同一个 `timeout` 里，慢 IdP
+    // 或回退重试会在 httpc 的 20 秒预算用完前就被登录死线取消。
+    // 与上游 frpc 一致：先取 token，再给读取 LoginResp 设完整死线。
+    //
+    // 整个登录仍是有界的：拨号 ≤ login_timeout（`ServerLink::open` 的
+    // 外层 timeout）+ 取 token ≤ TokenSource 的 fetch_timeout（默认 45 秒）
+    // + 握手 / 等 LoginResp ≤ login_timeout。
+    let cred = current_credential(&cfg, &token_source).await?;
     let handshake = async {
         match handshake_once(
             &cfg,
             &link,
-            &token_source,
+            &cred,
             &nlink,
             true,
             previous_login_run_id.as_deref(),
@@ -815,7 +831,7 @@ pub(crate) async fn run_session(deps: SessionDeps) -> Result<()> {
                 handshake_once(
                     &cfg,
                     &link,
-                    &token_source,
+                    &cred,
                     &nlink,
                     false,
                     previous_login_run_id.as_deref(),
@@ -4235,5 +4251,472 @@ mod tests {
 
         server.abort();
         let _ = server.await;
+    }
+
+    // -----------------------------------------------------------------------
+    // Round 21（auth-oidc）：OIDC token 获取有自己的预算，不共享登录死线
+    // -----------------------------------------------------------------------
+
+    use nfrp_common::auth::oidc::{ClientOidcConfig, TokenSource};
+
+    const SLOW_IDP_TOKEN: &str = "slow-idp-access-token";
+    const SLOW_IDP_BODY: &str =
+        r#"{"access_token":"slow-idp-access-token","token_type":"Bearer","expires_in":3600}"#;
+
+    /// 假 IdP 的一次响应：延迟 `delay` 后回 `status`；`status == 0` 表示
+    /// 收下请求但一直不回（由客户端 token 预算决定何时放弃）。
+    #[derive(Clone, Copy)]
+    struct SlowIdpStep {
+        status: u16,
+        delay: Duration,
+    }
+
+    #[derive(Debug, Clone)]
+    struct SeenIdpRequest {
+        has_basic_auth: bool,
+        body: String,
+    }
+
+    fn idp_http_response(status: u16) -> String {
+        let (reason, body) = match status {
+            200 => ("OK", SLOW_IDP_BODY),
+            401 => ("Unauthorized", r#"{"error":"invalid_client"}"#),
+            _ => ("Internal Server Error", r#"{"error":"server_error"}"#),
+        };
+        format!(
+            "HTTP/1.1 {status} {reason}\r\n\
+             Content-Type: application/json\r\n\
+             Content-Length: {}\r\n\
+             Connection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    /// 从 mock IdP 的连接上读完一个 HTTP 请求（头 + Content-Length 指定的 body）。
+    async fn read_idp_request(s: &mut tokio::net::TcpStream) -> SeenIdpRequest {
+        use tokio::io::AsyncReadExt;
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        let header_end = loop {
+            let n = s.read(&mut tmp).await.unwrap_or(0);
+            if n == 0 {
+                break buf.len();
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break p;
+            }
+        };
+        let head = String::from_utf8_lossy(&buf[..header_end.min(buf.len())]).to_string();
+        let content_length = head
+            .lines()
+            .find_map(|line| {
+                let (k, v) = line.split_once(':')?;
+                k.trim()
+                    .eq_ignore_ascii_case("content-length")
+                    .then(|| v.trim().parse::<usize>().ok())
+                    .flatten()
+            })
+            .unwrap_or(0);
+        let body_start = (header_end + 4).min(buf.len());
+        while buf.len() < body_start + content_length {
+            let n = s.read(&mut tmp).await.unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+        }
+        let body_end = (body_start + content_length).min(buf.len());
+        SeenIdpRequest {
+            has_basic_auth: head.to_ascii_lowercase().contains("authorization: basic "),
+            body: String::from_utf8_lossy(&buf[body_start..body_end]).to_string(),
+        }
+    }
+
+    /// 起一个最小 token 端点：按 `steps` 依次处理每个请求（每次新连接）。
+    /// 返回 `(base_url, 已记录的请求)`。
+    async fn spawn_slow_idp(
+        steps: Vec<SlowIdpStep>,
+    ) -> (String, Arc<std::sync::Mutex<Vec<SeenIdpRequest>>>) {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_task = seen.clone();
+        tokio::spawn(async move {
+            for step in steps {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                let req = read_idp_request(&mut s).await;
+                seen_task.lock().unwrap().push(req);
+                tokio::time::sleep(step.delay).await;
+                if step.status == 0 {
+                    // 收下请求但不回：测试里用较短的 token 预算验证有界性。
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                    continue;
+                }
+                let _ = s.write_all(idp_http_response(step.status).as_bytes()).await;
+                let _ = s.flush().await;
+                let _ = s.shutdown().await;
+            }
+        });
+        (format!("http://{addr}"), seen)
+    }
+
+    #[derive(Debug)]
+    struct SeenOidcLogin {
+        privilege_key: String,
+    }
+
+    /// 假 frps：读一帧明文 v1 Login，记录 `privilege_key`；`reply_login` 为真
+    /// 时回一条成功的 LoginResp，否则保持沉默（用来验证 LoginResp 等待有界）。
+    async fn spawn_oidc_login_server(
+        reply_login: bool,
+    ) -> (u16, tokio::sync::oneshot::Receiver<SeenOidcLogin>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            // NLink 的 `install()` 是进程级 OnceLock：同进程其它测试可能已用
+            // `nlink.enable = true` 初始化过它，于是客户端在 Login 之前可能先发
+            // 36 字节 preamble。两种形态都接受：有 `NFRPLNK1` 魔术字就跳过
+            // preamble，再读 v1 Login；没有就直接把这 8 字节当帧头。
+            let mut head = [0u8; 9];
+            let mut first = [0u8; 8];
+            if socket.read_exact(&mut first).await.is_err() {
+                return;
+            }
+            if first == nfrp_common::nlink::MAGIC {
+                let fixed_rest = nfrp_common::nlink::frame::PREAMBLE_FIXED - first.len();
+                let mut rest = vec![0u8; fixed_rest];
+                if socket.read_exact(&mut rest).await.is_err() {
+                    return;
+                }
+                let tlv_len = u16::from_be_bytes([rest[26], rest[27]]) as usize;
+                let mut tlvs = vec![0u8; tlv_len];
+                if socket.read_exact(&mut tlvs).await.is_err() {
+                    return;
+                }
+                if socket.read_exact(&mut head).await.is_err() {
+                    return;
+                }
+            } else {
+                head[..8].copy_from_slice(&first);
+                if socket.read_exact(&mut head[8..9]).await.is_err() {
+                    return;
+                }
+            }
+            assert_eq!(
+                head[0],
+                nfrp_common::frp::v1::TYPE_LOGIN,
+                "OIDC 登录首帧必须是明文 Login"
+            );
+            let len = i64::from_be_bytes(head[1..9].try_into().unwrap());
+            assert!(
+                (0..=1024 * 1024).contains(&len),
+                "Login 正文长度异常：{len}"
+            );
+            let mut body = vec![0u8; len as usize];
+            if socket.read_exact(&mut body).await.is_err() {
+                return;
+            }
+            let login: serde_json::Value = serde_json::from_slice(&body).expect("Login 是 JSON");
+            let seen = SeenOidcLogin {
+                privilege_key: login["privilege_key"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string(),
+            };
+            let _ = tx.send(seen);
+            if reply_login {
+                // 回显 NLink ack：否则客户端会把“服务端没回显”当成对端不支持
+                // 而调用 `mark_fallback()`，改掉进程级 OnceLock 的全局状态，
+                // 影响同进程并行运行的其它 NLink 用例。
+                let resp = nfrp_common::frp::msg::LoginResp {
+                    version: nfrp_common::frp::FRP_WIRE_VERSION.to_string(),
+                    run_id: "run-oidc-slow-idp".to_string(),
+                    nlink: Some(nfrp_common::nlink::LoginAck {
+                        version: nfrp_common::nlink::PROTOCOL_VERSION,
+                        caps: nfrp_common::nlink::compiled_caps().bits(),
+                        trace_id: String::new(),
+                        session: String::new(),
+                    }),
+                    ..Default::default()
+                };
+                let body = serde_json::to_vec(&resp).expect("序列化 LoginResp");
+                let frame = nfrp_common::frp::v1::encode_msg(
+                    nfrp_common::frp::v1::TYPE_LOGIN_RESP,
+                    &body,
+                );
+                let _ = socket.write_all(&frame).await;
+                let _ = socket.flush().await;
+            }
+            // 保持连接直到客户端关闭（成功用例由测试 abort；超时用例由客户端 drop）。
+            let mut tmp = [0u8; 1024];
+            loop {
+                match socket.read(&mut tmp).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+            }
+        });
+        (port, rx)
+    }
+
+    /// `dialServerTimeout = 2s` 的 OIDC 客户端配置。
+    fn oidc_session_cfg(port: u16, idp_base: &str) -> Arc<ClientConfig> {
+        let mut cfg = ClientConfig::default();
+        cfg.server_addr = "127.0.0.1".into();
+        cfg.server_port = port;
+        cfg.tls_enable = false;
+        cfg.tcp_mux = false;
+        cfg.pool_count = 0;
+        cfg.heartbeat_interval = 3600;
+        cfg.heartbeat_timeout = 7200;
+        cfg.user = "alice".into();
+        // `nlink::install` 是进程级 OnceLock，且现有 run_session 测试都按
+        // `nlink.enable = true` 初始化它；这里保持同样口径（并带上 resume），
+        // 避免本测试抢先初始化时把 NLink 关掉、影响同进程其它用例。
+        // 假服务端会同时接受“带 preamble”和“不带 preamble”两种登录形态。
+        cfg.nlink.enable = true;
+        cfg.nlink.resume = true;
+        // 比默认 10 秒短得多：旧实现把 OIDC token 获取也塞进这 2 秒死线里，
+        // 慢 IdP（3 秒）还没回 token 就被取消，根本发不出 Login。
+        cfg.dial_server_timeout = 2;
+        cfg.auth.method = nfrp_common::security::AuthMethod::Oidc;
+        cfg.auth.oidc = ClientOidcConfig {
+            client_id: "slow-idp-client".into(),
+            client_secret: "slow-idp-secret".into(),
+            token_endpoint_url: format!("{idp_base}/token"),
+            ..Default::default()
+        };
+        Arc::new(cfg)
+    }
+
+    fn spawn_oidc_session(
+        cfg: Arc<ClientConfig>,
+        token_source: Arc<TokenSource>,
+    ) -> (
+        tokio::task::JoinHandle<Result<()>>,
+        Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        let logged_in_once = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let health = health::Monitor::detached();
+        let store = Arc::new(store::Store::from_config(&cfg).expect("store"));
+        let proxies = registry::ProxyTable::from_iter(cfg.proxies.iter().cloned());
+        let (session_tx, _session_rx) =
+            tokio::sync::watch::channel::<Option<Arc<ClientSession>>>(None);
+        let session = tokio::spawn(run_session(SessionDeps {
+            cfg,
+            session_tx,
+            health,
+            logged_in_once: logged_in_once.clone(),
+            token_source: Some(token_source),
+            store,
+            proxies,
+            hub: None,
+            previous_run_id: Arc::new(std::sync::Mutex::new(None)),
+            register_timeouts: RegisterTimeouts::default(),
+        }));
+        (session, logged_in_once)
+    }
+
+    async fn wait_logged_in(
+        logged_in_once: &std::sync::atomic::AtomicBool,
+        timeout: Duration,
+    ) -> bool {
+        let deadline = tokio::time::Instant::now() + timeout;
+        while tokio::time::Instant::now() < deadline {
+            if logged_in_once.load(std::sync::atomic::Ordering::SeqCst) {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        logged_in_once.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Round 21（auth-oidc Finding 1）：`dialServerTimeout = 2s`、IdP 延迟 3s。
+    ///
+    /// 旧实现把 token 获取塞进同一个 2 秒登录死线，token 还没回来就被取消；
+    /// 现在 token 获取有自己的预算，3 秒后拿到 token 仍能把 Login 发出去并登录成功。
+    #[tokio::test]
+    #[allow(clippy::field_reassign_with_default)]
+    async fn round21_slow_idp_outlives_login_stage_timeout_and_logs_in() {
+        let (idp_base, _seen_idp) = spawn_slow_idp(vec![SlowIdpStep {
+            status: 200,
+            delay: Duration::from_secs(3),
+        }])
+        .await;
+        let (port, login_rx) = spawn_oidc_login_server(true).await;
+        let cfg = oidc_session_cfg(port, &idp_base);
+        let token_source = TokenSource::new(cfg.auth.oidc.clone()).expect("TokenSource");
+        let (session, logged_in_once) = spawn_oidc_session(cfg, token_source);
+
+        let started = tokio::time::Instant::now();
+        let login = tokio::time::timeout(Duration::from_secs(8), login_rx)
+            .await
+            .expect("IdP 延迟 3s 时客户端仍应在 token 预算内完成登录（旧实现 2s 即被登录死线取消）")
+            .expect("假服务端应收到 Login 帧");
+        assert_eq!(
+            login.privilege_key, SLOW_IDP_TOKEN,
+            "OIDC 登录的 privilege_key 必须是 access token 原文"
+        );
+        assert!(
+            started.elapsed() >= Duration::from_secs(3),
+            "必须等 IdP 3 秒后才发出 Login（实际 {:?}）",
+            started.elapsed()
+        );
+        assert!(
+            wait_logged_in(&logged_in_once, Duration::from_secs(3)).await,
+            "LoginResp 应被接受、logged_in_once 应置真（实际耗时 {:?}）",
+            started.elapsed()
+        );
+        session.abort();
+        let _ = session.await;
+    }
+
+    /// Round 21（auth-oidc Finding 1）：慢 IdP 不能吃掉等 `LoginResp` 的完整登录预算。
+    ///
+    /// IdP 延迟 2.5s（> 2s 登录预算），假服务端收到 Login 后故意不回：
+    /// 修复后应在 ~2.5s + 2s 才报「等待登录应答超时」，旧实现 ~2s 就因 token
+    /// 获取被登录死线取消而失败（Login 根本没发出去）。
+    #[tokio::test]
+    #[allow(clippy::field_reassign_with_default)]
+    async fn round21_slow_idp_keeps_full_login_resp_wait_budget() {
+        let (idp_base, _seen_idp) = spawn_slow_idp(vec![SlowIdpStep {
+            status: 200,
+            delay: Duration::from_millis(2500),
+        }])
+        .await;
+        let (port, login_rx) = spawn_oidc_login_server(false).await;
+        let cfg = oidc_session_cfg(port, &idp_base);
+        let token_source = TokenSource::new(cfg.auth.oidc.clone()).expect("TokenSource");
+        let (session, _logged_in_once) = spawn_oidc_session(cfg, token_source);
+
+        let started = tokio::time::Instant::now();
+        let err = tokio::time::timeout(Duration::from_secs(9), session)
+            .await
+            .expect("登录必须仍被有界地收尾，不能因为取 token 独立预算而无限等待 LoginResp")
+            .expect("会话任务 panic")
+            .expect_err("服务端不回 LoginResp 时登录必须超时失败");
+        let text = format!("{err:#}");
+        assert!(
+            text.contains("等待登录应答超时（2 秒）"),
+            "应报 LoginResp 等待超时，实际：{text}"
+        );
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(4300),
+            "2.5s 取 token 之后还应拿到完整的 2s LoginResp 预算（至少 ~4.5s），实际 {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(8),
+            "整体登录必须有界（实际 {elapsed:?}）"
+        );
+        let login = tokio::time::timeout(Duration::from_secs(2), login_rx)
+            .await
+            .expect("假服务端应已收到 Login")
+            .expect("假服务端记录通道");
+        assert_eq!(login.privilege_key, SLOW_IDP_TOKEN);
+    }
+
+    /// Round 21（auth-oidc Finding 1）：Basic 401 → Form 回退的串行重试
+    /// 也要有完整预算。两次请求各延迟 1.2s，总耗时 ~2.4s；旧实现在 2s
+    /// 登录死线处砍掉了还没返回的 Form 请求。
+    #[tokio::test]
+    #[allow(clippy::field_reassign_with_default)]
+    async fn round21_basic_form_fallback_outlives_login_stage_timeout() {
+        let (idp_base, seen_idp) = spawn_slow_idp(vec![
+            SlowIdpStep {
+                status: 401,
+                delay: Duration::from_millis(1200),
+            },
+            SlowIdpStep {
+                status: 200,
+                delay: Duration::from_millis(1200),
+            },
+        ])
+        .await;
+        let (port, login_rx) = spawn_oidc_login_server(true).await;
+        let cfg = oidc_session_cfg(port, &idp_base);
+        let token_source = TokenSource::new(cfg.auth.oidc.clone()).expect("TokenSource");
+        let (session, logged_in_once) = spawn_oidc_session(cfg, token_source);
+
+        let started = tokio::time::Instant::now();
+        let login = tokio::time::timeout(Duration::from_secs(8), login_rx)
+            .await
+            .expect("Basic→Form 回退总耗时 2.4s，旧实现 2s 登录死线会砍掉 Form 请求")
+            .expect("假服务端应收到 Login 帧");
+        assert_eq!(login.privilege_key, SLOW_IDP_TOKEN);
+        assert!(
+            started.elapsed() >= Duration::from_millis(2400),
+            "必须等 Basic + Form 两次响应后才发出 Login（实际 {:?}）",
+            started.elapsed()
+        );
+        assert!(
+            wait_logged_in(&logged_in_once, Duration::from_secs(3)).await,
+            "Basic→Form 回退成功后应能完成登录"
+        );
+
+        let reqs = seen_idp.lock().unwrap();
+        assert_eq!(reqs.len(), 2, "应发出 Basic + Form 两次请求");
+        assert!(
+            reqs[0].has_basic_auth,
+            "第一次请求必须是 client_secret_basic"
+        );
+        assert!(
+            !reqs[1].has_basic_auth,
+            "回退后的第二次请求必须不带 Basic 头"
+        );
+        assert!(
+            reqs[1].body.contains("client_secret="),
+            "回退后的请求必须用 client_secret_post 把凭证放进 form：{}",
+            reqs[1].body
+        );
+        session.abort();
+        let _ = session.await;
+    }
+
+    /// Round 21（auth-oidc Finding 1）：IdP 收下请求但不回时，token 获取
+    /// 自身必须有界 —— 不能因为脱离登录死线就无限挂起。用 500ms 注入预算
+    /// （默认 45 秒）验证超时错误在有限时间内浮出、登录任务随之结束。
+    #[tokio::test]
+    #[allow(clippy::field_reassign_with_default)]
+    async fn round21_hanging_idp_is_bounded_by_token_fetch_timeout() {
+        let (idp_base, _seen_idp) = spawn_slow_idp(vec![SlowIdpStep {
+            status: 0,
+            delay: Duration::ZERO,
+        }])
+        .await;
+        let (port, login_rx) = spawn_oidc_login_server(true).await;
+        let cfg = oidc_session_cfg(port, &idp_base);
+        let token_source =
+            TokenSource::new_with_fetch_timeout(cfg.auth.oidc.clone(), Duration::from_millis(500))
+                .expect("TokenSource");
+        let (session, logged_in_once) = spawn_oidc_session(cfg, token_source);
+
+        let started = tokio::time::Instant::now();
+        let err = tokio::time::timeout(Duration::from_secs(5), session)
+            .await
+            .expect("IdP 挂住时 token 预算必须收尾，不能无限等")
+            .expect("会话任务 panic")
+            .expect_err("IdP 不回时登录必须失败");
+        let text = format!("{err:#}");
+        assert!(
+            text.contains("获取 OIDC access token 超时"),
+            "应报 token 获取预算超时（而不是无限等待 / 其它错误）：{text}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "500ms token 预算应在远小于 3s 内收尾（实际 {:?}）",
+            started.elapsed()
+        );
+        assert!(!logged_in_once.load(std::sync::atomic::Ordering::SeqCst));
+        drop(login_rx);
     }
 }

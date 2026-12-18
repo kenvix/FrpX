@@ -165,10 +165,26 @@ impl ClientOidcConfig {
             trusted_ca_file: self.trusted_ca_file.clone(),
             proxy_url: self.proxy_url.clone(),
             dns_server: self.dns_server.clone(),
-            timeout_secs: 20,
+            timeout_secs: OIDC_TOKEN_REQUEST_TIMEOUT_SECS,
         }
     }
 }
+
+/// OIDC token 单次 HTTP 请求的超时（秒），与 `httpc` 的默认整体超时一致。
+const OIDC_TOKEN_REQUEST_TIMEOUT_SECS: u64 = 20;
+
+/// 一次 OIDC token 获取（含 `client_secret_basic` → `client_secret_post`
+/// 认证方式回退）独立的总墙钟上限。
+///
+/// 为什么不是单个 20 秒：`httpc` 的 20 秒是**一次请求**的预算，而探测阶段
+/// 失败后还会串行再试另一种认证方式（最多两次请求）。外层总预算必须覆盖
+/// 两次请求 + 调度余量，否则回退的第二次请求会被外层提前砍掉，等于 `httpc`
+/// 的 20 秒预算仍然不生效。
+///
+/// 这个上限独立于登录阶段的 `login_stage_timeout`（默认 10 秒）：
+/// `LoginResp` 的读取另有完整的一份登录预算，慢 IdP / 回退重试不会吃掉它。
+pub const OIDC_TOKEN_FETCH_TIMEOUT: Duration =
+    Duration::from_secs(OIDC_TOKEN_REQUEST_TIMEOUT_SECS * 2 + 5);
 
 // ---------------------------------------------------------------------------
 // 客户端：取 token
@@ -203,20 +219,52 @@ pub struct TokenSource {
     /// 对齐 oauth2 的 `AuthStyleAutoDetect`：只有**完整解析出非空 access_token**
     /// 的成功才记住，后续只试这一种；探测阶段任意失败都换另一种。
     auth_style: std::sync::Mutex<Option<ClientAuthStyle>>,
+    /// 一次 token 获取（含认证方式回退）的总墙钟上限。
+    ///
+    /// `httpc` 的 `timeout_secs` 只约束单次请求；这里把整个 `token()`
+    /// （等并发调用者的锁 + 至多两次串行请求）也包起来，保证调用方
+    /// （登录、心跳、工作连接、VirtualNet）拿到一个**有界**的等待。
+    fetch_timeout: Duration,
 }
 
 impl TokenSource {
     pub fn new(cfg: ClientOidcConfig) -> Result<Arc<Self>> {
+        Self::new_with_fetch_timeout(cfg, OIDC_TOKEN_FETCH_TIMEOUT)
+    }
+
+    /// 与 [`Self::new`] 相同，但允许注入一次 token 获取的总时限。
+    ///
+    /// 默认值是 [`OIDC_TOKEN_FETCH_TIMEOUT`]；测试用更短的预算验证
+    /// “IdP 挂住时登录仍会在有限时间内失败”，不必真等 45 秒。
+    pub fn new_with_fetch_timeout(
+        cfg: ClientOidcConfig,
+        fetch_timeout: Duration,
+    ) -> Result<Arc<Self>> {
         cfg.validate()?;
         Ok(Arc::new(Self {
             cfg,
             cached: tokio::sync::Mutex::new(None),
             auth_style: std::sync::Mutex::new(None),
+            fetch_timeout,
         }))
     }
 
     /// 取一个可用的 access token（必要时去 IdP 换一个新的）。
+    ///
+    /// 整个获取过程（等待并发调用者的锁 + 至多 Basic/Form 两次 HTTP 请求）
+    /// 都受 `fetch_timeout`（默认 [`OIDC_TOKEN_FETCH_TIMEOUT`]）约束。失败时返回可重试的错误；调用方
+    /// 的登录流程据此把“IdP 太慢”与“服务端未回 LoginResp”区分开。
     pub async fn token(&self) -> Result<String> {
+        match tokio::time::timeout(self.fetch_timeout, self.token_inner()).await {
+            Ok(result) => result,
+            Err(_) => Err(anyhow!(
+                "获取 OIDC access token 超时（{:?}）：token 端点未在预算内响应",
+                self.fetch_timeout
+            )),
+        }
+    }
+
+    async fn token_inner(&self) -> Result<String> {
         let mut guard = self.cached.lock().await;
         if let Some(t) = guard.as_ref() {
             let fresh = match t.expires_at {
@@ -2342,6 +2390,37 @@ mod tests {
             basic_client_auth_header(MOCK_CLIENT_ID, MOCK_CLIENT_SECRET),
             format!("Basic {expected}")
         );
+    }
+
+    /// Round 21：token 获取的总预算必须覆盖 Basic→Form 两次串行请求的
+    /// httpc 预算（20s × 2），且严格大于登录阶段的 10s 死线；否则慢 IdP /
+    /// 回退重试仍会被外层提前取消。
+    #[test]
+    fn oidc_token_fetch_budget_独立于登录死线且覆盖两次回退请求() {
+        assert_eq!(OIDC_TOKEN_REQUEST_TIMEOUT_SECS, 20);
+        assert_eq!(
+            mock_client_config("http://127.0.0.1:9")
+                .options()
+                .timeout_secs,
+            OIDC_TOKEN_REQUEST_TIMEOUT_SECS,
+            "单次 token 请求仍沿用 20 秒 httpc 预算"
+        );
+        assert!(
+            OIDC_TOKEN_FETCH_TIMEOUT > Duration::from_secs(OIDC_TOKEN_REQUEST_TIMEOUT_SECS * 2),
+            "总预算必须覆盖 Basic + Form 两次完整请求 + 余量：{OIDC_TOKEN_FETCH_TIMEOUT:?}"
+        );
+        assert!(
+            OIDC_TOKEN_FETCH_TIMEOUT > Duration::from_secs(10),
+            "token 获取预算不能小于默认登录死线（10s）"
+        );
+        let ts = TokenSource::new(mock_client_config("http://127.0.0.1:9")).unwrap();
+        assert_eq!(ts.fetch_timeout, OIDC_TOKEN_FETCH_TIMEOUT);
+        let short = TokenSource::new_with_fetch_timeout(
+            mock_client_config("http://127.0.0.1:9"),
+            Duration::from_millis(500),
+        )
+        .unwrap();
+        assert_eq!(short.fetch_timeout, Duration::from_millis(500));
     }
 
     /// 只支持 `client_secret_basic` 的 IdP：第一次请求就必须带正确的 Basic 头，
