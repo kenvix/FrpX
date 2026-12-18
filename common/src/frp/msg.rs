@@ -2250,10 +2250,7 @@ mod tests {
         raw.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 203, 0, 113, 7]);
         raw.extend_from_slice(&[0, 53, 0, 0, 1, 1]);
         let decoded = decode_udp_binary(&raw).unwrap();
-        assert_eq!(
-            decoded.remote_addr.as_ref().unwrap().ip,
-            "203.0.113.7"
-        );
+        assert_eq!(decoded.remote_addr.as_ref().unwrap().ip, "203.0.113.7");
         assert_eq!(
             encode_udp_binary(&decoded).unwrap()[..9],
             [0x02, 4, 203, 0, 113, 7, 0, 53, 0]
