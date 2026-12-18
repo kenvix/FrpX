@@ -25,7 +25,7 @@
 
 use std::{
     collections::HashMap,
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -49,7 +49,7 @@ use tracing::{debug, info, warn};
 use crate::{
     commands::{apply_server_cmd, effective_new_proxy, PanelAddState},
     health,
-    registry::ProxyTable,
+    registry::{ProxyOrigin, ProxyTable},
     session::{route_new_proxy_resp, settle_server_cmd, ProxyAttempts},
     store::Store,
     ClientSession, ServerLink,
@@ -371,10 +371,31 @@ pub async fn run(listener: TcpListener, hub: Arc<Hub>) {
     run_with_tls(listener, hub, None).await
 }
 
+/// 监听器实际绑定的安全属性：回环 Host 闸门与同源比较都按它判定。
+///
+/// 不能用配置里的 `webServer.addr` 直接决定：`localhost` 这类名字可能解析到
+/// 非回环地址，只有 bind 之后的 `local_addr()` 才能说明是不是真的只监听回环。
+#[derive(Clone, Copy, Debug)]
+struct PanelBinding {
+    /// 监听器实际使用的 scheme：`http` / `https`。
+    scheme: &'static str,
+    /// 监听器是否绑定在回环地址上。
+    loopback_only: bool,
+}
+
 /// [`run`] 的 TLS 版本。`tls = Some(..)` 时只接受 HTTPS。
 pub async fn run_with_tls(listener: TcpListener, hub: Arc<Hub>, tls: Option<TlsAcceptor>) {
     let addr = listener.local_addr().ok();
     let secure = tls.is_some();
+    // 与 server 面板同口径：只看**实际 bind** 的地址；取不到时退回配置值。
+    let loopback_only = match addr {
+        Some(a) => a.ip().is_loopback(),
+        None => nfrp_common::util::is_loopback_addr(&hub.cfg.web_server.effective_addr()),
+    };
+    let binding = PanelBinding {
+        scheme: if secure { "https" } else { "http" },
+        loopback_only,
+    };
     info!(
         "客户端管理界面已启动：{}://{}/  （/api/status 状态、/api/proxies 代理表）",
         if secure { "https" } else { "http" },
@@ -411,11 +432,11 @@ pub async fn run_with_tls(listener: TcpListener, hub: Arc<Hub>, tls: Option<TlsA
                         )
                         .await
                         {
-                            Ok(Ok(s)) => handle(s, peer, hub, true).await,
+                            Ok(Ok(s)) => handle(s, peer, hub, true, binding).await,
                             Ok(Err(e)) => Err(anyhow::anyhow!("客户端管理界面 TLS 握手失败：{e}")),
                             Err(_) => Err(anyhow::anyhow!("客户端管理界面 TLS 握手超时")),
                         },
-                        None => handle(stream, peer, hub, false).await,
+                        None => handle(stream, peer, hub, false, binding).await,
                     };
                     if let Err(e) = result {
                         debug!(%peer, "客户端管理界面连接结束：{e:#}");
@@ -492,15 +513,46 @@ impl Decision {
 
 /// 纯逻辑：给定一条已解析的请求，算出该回什么。**不碰 socket。**
 ///
-/// 判定顺序与 `handle` 原先**逐字一致**（这只是搬家，不是改语义）：
-/// 1. `/api/healthz` 免鉴权（容器探针不方便带凭据，且只回 `ok`）
-/// 2. Basic Auth 失败 → 401
-/// 3. 写操作：任何一条 `Origin` 非本机 → 403
-/// 4. 写操作：缺 `X-Nfrp-Client` 头 → 403
-/// 5. 其余交给 [`route`]
-async fn decide(hub: &Arc<Hub>, req: &http1::Request, peer: SocketAddr) -> Decision {
+/// 判定顺序：
+/// 1. 回环监听时：Host 必须是本机名字，且所有 `Origin` 必须同源 → 否则 400/403
+///    （在健康检查、鉴权与任何路由之前，防 DNS rebinding）
+/// 2. `/api/healthz` 免鉴权（容器探针不方便带凭据，且只回 `ok`）
+/// 3. Basic Auth 失败 → 401
+/// 4. pprof（在鉴权之后；输出是二进制）
+/// 5. 写操作：`Origin` 校验 + 缺 `X-Nfrp-Client` 头 → 403；
+///    `GET /api/reload`：它也有副作用，单独要求来源可信
+/// 6. 其余交给 [`route`]
+async fn decide(
+    hub: &Arc<Hub>,
+    req: &http1::Request,
+    peer: SocketAddr,
+    binding: PanelBinding,
+) -> Decision {
     let path = req.path.as_str();
     let method = req.method.as_str();
+
+    // ---- 回环监听面板的 Host / Origin 闸门（Round 25 finding，防 DNS rebinding）----
+    //
+    // 只监听回环地址的客户端面板原先只做 Basic Auth（默认还关闭）和写操作
+    // 的 Origin 校验；`GET /api/config` 会把启动配置原样吐出来（含 token、
+    // 代理/插件密码）。恶意页面把自己的域名通过 DNS rebinding 解析到 127.0.0.1
+    // 后，浏览器带 `Host: evil.example:7400` 发 GET，同源策略挡不住 → 可读密钥。
+    //
+    // 与 server 面板（`dashboard::loopback_host_gate`）同口径：
+    // * 只在监听器**实际绑定在回环地址**时生效（显式对外监听的远程面板仍允许
+    //   自定义域名 / 反向代理 Host）；
+    // * 必须带唯一且一致的 `Host`；hostname 只能是 `localhost` 或回环 IP 字面量；
+    // * 所有 `Origin` 都必须与这个 Host + 监听器 scheme 同源；
+    // * 排在健康探针、鉴权、pprof 与路由之前，所有方法都过这一关。
+    if let Err((status, reason)) = loopback_host_gate(req, binding.scheme, binding.loopback_only) {
+        debug!(%peer, %path, status, %reason, "客户端管理界面拒绝了不符合回环 Host 策略的请求");
+        let code = if status == 400 {
+            "bad_request"
+        } else {
+            "forbidden"
+        };
+        return Decision::text(status, CT_JSON, err_body(code, &reason));
+    }
 
     // 健康探针排在鉴权**之前**：容器探针不方便带凭据，
     // 而它只回一个 "ok"，泄露的信息量为零。
@@ -524,22 +576,18 @@ async fn decide(hub: &Arc<Hub>, req: &http1::Request, peer: SocketAddr) -> Decis
         }
     }
 
-    // ---- CSRF / DNS rebinding 防线 ----
+    // ---- CSRF 防线（写操作与状态变更 GET）----
     //
-    // 这个界面原先**只看 Basic Auth**，而 `user` 留空时连鉴权都跳过。
-    // 于是恶意网页可以：① 盲打 `POST /api/proxies/add` 增删隧道；
-    // ② 盲打 `POST /api/stop` 直接把客户端关掉；③ 用 DNS rebinding
-    // 把自己伪装成 `http://evil.com` 再访问 127.0.0.1 上的这个端口。
+    // 回环监听时，上面的 loopback_host_gate 已逐条校验所有 Origin 与
+    // 监听器 scheme + Host 同源（比旧的"只要 Origin 是本机 http"更严格）；
+    // 显式对外监听的面板保持原有的本机 Origin 校验，不改远程访问行为。
     //
-    // 两道检查，都只对**写操作**生效（读接口不产生副作用）：
+    // 写操作额外要求 `X-Nfrp-Client: 1`：自定义头会触发浏览器 CORS 预检，
+    // 而本界面不回应预检，跨站写请求因此发不出来；命令行调用方带上即可。
     //
-    // 1. **来源校验**：带了 `Origin` 就必须是本机回环来源。浏览器发的
-    //    跨站请求一定会带 `Origin`（fetch/XHR/表单都带），而 curl / 脚本
-    //    这类合法调用方默认不带 —— 所以"没有 Origin 就放行"是安全的，
-    //    且不会误伤命令行用法。
-    // 2. **自定义头**：要求写操作带 `X-Nfrp-Client: 1`。自定义头会触发
-    //    浏览器的 CORS 预检，而本界面**不回应任何预检**，于是跨站
-    //    写请求根本发不出来。命令行调用方带一下这个头即可。
+    // `GET /api/reload` 有副作用（重读配置、可能重建会话），不是普通读接口：
+    // 即使监听器不在回环地址，也要校验 Origin / Referer / Sec-Fetch-Site，
+    // 防止外站一张图片或顶层导航就触发 reload（命令行无这些头，仍兼容）。
     if is_write_method(method) {
         // 检查**所有** `Origin` 头，而不是只看第一个。
         //
@@ -547,14 +595,16 @@ async fn decide(hub: &Arc<Hub>, req: &http1::Request, peer: SocketAddr) -> Decis
         // 攻击者发两个 `Origin`（一个本机、一个跨站）时，若某个中间层/浏览器
         // 取的是**后一个**，就会出现"我们放行了、对方认为是跨站"的认知差。
         // 逐跳校验任何一条不本机就拒绝，代价为零。
-        for origin in req.headers_all("origin") {
-            if !origin_is_local(&origin) {
-                debug!(%peer, origin, "拒绝跨站写请求");
-                return Decision::text(
-                    403,
-                    CT_JSON,
-                    err_body("forbidden", "写操作不允许跨站来源（Origin 不是本机）"),
-                );
+        if !binding.loopback_only {
+            for origin in req.headers_all("origin") {
+                if !origin_is_local(&origin) {
+                    debug!(%peer, origin, "拒绝跨站写请求");
+                    return Decision::text(
+                        403,
+                        CT_JSON,
+                        err_body("forbidden", "写操作不允许跨站来源（Origin 不是本机）"),
+                    );
+                }
             }
         }
         if req.header(CSRF_HEADER).is_none() {
@@ -567,6 +617,11 @@ async fn decide(hub: &Arc<Hub>, req: &http1::Request, peer: SocketAddr) -> Decis
                     &format!("写操作必须带 {CSRF_HEADER} 头（防止网页盲打本地接口）"),
                 ),
             );
+        }
+    } else if is_state_changing_get(method, path) {
+        if let Err(reason) = reload_source_check(req, binding.scheme) {
+            debug!(%peer, %method, %path, %reason, "拒绝来源不可信的状态变更 GET");
+            return Decision::text(403, CT_JSON, err_body("forbidden", &reason));
         }
     }
 
@@ -655,7 +710,13 @@ where
     http1::drain_briefly(stream).await;
 }
 
-async fn handle<S>(mut stream: S, peer: SocketAddr, hub: Arc<Hub>, hsts: bool) -> anyhow::Result<()>
+async fn handle<S>(
+    mut stream: S,
+    peer: SocketAddr,
+    hub: Arc<Hub>,
+    hsts: bool,
+    binding: PanelBinding,
+) -> anyhow::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -677,7 +738,7 @@ where
         }
         Err(http1::ReadError::Io(e)) => return Err(e.into()),
     };
-    let d = decide(&hub, &req, peer).await;
+    let d = decide(&hub, &req, peer, binding).await;
     let extra = d.response_headers(hsts);
     http1::send(&mut stream, d.code, d.ctype, &d.body, &extra).await?;
     finish_response(&mut stream).await;
@@ -717,6 +778,249 @@ fn origin_is_local(origin: &str) -> bool {
     host.eq_ignore_ascii_case("localhost") || nfrp_common::util::is_loopback_addr(host)
 }
 
+/// 有副作用的 GET：`GET /api/reload` 会重读配置并可能重建会话。
+fn is_state_changing_get(method: &str, path: &str) -> bool {
+    method == "GET" && path == "/api/reload"
+}
+
+/// 状态变更 GET 的来源校验。
+///
+/// `Origin` / `Referer`（任意一条）必须与 `Host` 同源；`Sec-Fetch-Site` 只允许
+/// `same-origin` / `none`。这样跨站 fetch、顶层导航、图片等（可能不带
+/// `Origin`，但会带 `Sec-Fetch-Site` / `Referer`）都触发不了 reload。
+///
+/// 完全不带这些浏览器元数据头的请求（`nfrp-client reload`、官方 SDK / curl）
+/// 仍然放行，保持与官方 CLI 兼容。
+fn reload_source_check(req: &http1::Request, scheme: &str) -> Result<(), String> {
+    let host = match unique_request_host(req) {
+        Ok(host) => host,
+        Err(()) => {
+            return Err("状态变更 GET 被拒绝：Host 头有多个不一致的值，无法校验来源".to_string())
+        }
+    };
+    let origins = req.headers_all("origin");
+    let referers = req.headers_all("referer");
+    if !origins.is_empty() || !referers.is_empty() {
+        let Some(host) = host.as_deref() else {
+            return Err(
+                "状态变更 GET 被拒绝：请求带了 Origin/Referer 却没有 Host，无法确认同源"
+                    .to_string(),
+            );
+        };
+        for origin in &origins {
+            if !origin_matches_host(origin, scheme, host) {
+                return Err(format!(
+                    "状态变更 GET 被拒绝：跨站来源（Origin {origin:?} 与本面板 {scheme}://{host} 不同源）"
+                ));
+            }
+        }
+        for referer in &referers {
+            if !referer_matches_host(referer, scheme, host) {
+                return Err(format!(
+                    "状态变更 GET 被拒绝：跨站来源（Referer {referer:?} 与本面板 {scheme}://{host} 不同源）"
+                ));
+            }
+        }
+    }
+    for site in req.headers_all("sec-fetch-site") {
+        let site = site.trim();
+        if !site.eq_ignore_ascii_case("same-origin") && !site.eq_ignore_ascii_case("none") {
+            return Err(format!(
+                "状态变更 GET 被拒绝：Sec-Fetch-Site={site:?} 表示来源不是本面板\
+                 （防止跨站图片 / 导航触发 reload）"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// 取唯一的 `Host` 头。
+///
+/// 没有 Host 返回 `Ok(None)`；重复但所有值一致返回该值（大小写不敏感）；
+/// 重复且不一致返回 `Err(())` —— 否则"我们取第一个、前置代理取最后一个"
+/// 会制造来源 / 目标校验分歧。
+fn unique_request_host(req: &http1::Request) -> Result<Option<String>, ()> {
+    let hosts = req.headers_all("host");
+    match hosts.as_slice() {
+        [] => Ok(None),
+        [only] => Ok(Some(only.clone())),
+        rest if rest.iter().all(|h| h.eq_ignore_ascii_case(&rest[0])) => Ok(Some(rest[0].clone())),
+        _ => Err(()),
+    }
+}
+
+/// `Host` 的 hostname 是否只能是 `localhost` 或回环 IP 字面量。
+///
+/// 支持 `host` / `host:port`、大小写不敏感、IPv6 必须带方括号；末尾根点
+/// （`localhost.`）按同一名字处理。其它一切（`evil.example`、
+/// `localhost.evil.example`、`127.0.0.1.evil.example`、用户信息、路径、空格、
+/// 非法端口、非回环 IP）都返回 `false`。
+fn host_is_loopback(host_header: &str) -> bool {
+    let Some((host, _port)) = normalize_authority(host_header, 80) else {
+        return false;
+    };
+    let host = host.strip_suffix('.').unwrap_or(host.as_str());
+    host.eq_ignore_ascii_case("localhost")
+        || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+/// 回环监听面板的 Host / Origin 闸门（Round 25 finding，防 DNS rebinding）。
+///
+/// 仅当 `loopback_only` 为真（监听器实际绑定在回环地址）时生效：
+///
+/// * 必须带 `Host`；缺失 → 400；重复且不一致 → 403；
+/// * `Host` 的 hostname 必须是 `localhost` / 回环 IP 字面量，否则 403；
+/// * 每一条 `Origin` 都必须与这个 Host 同源（scheme 用监听器实际 scheme），
+///   否则 403。
+///
+/// 显式非回环监听（`loopback_only == false`）原样放行。
+fn loopback_host_gate(
+    req: &http1::Request,
+    scheme: &str,
+    loopback_only: bool,
+) -> Result<(), (u16, String)> {
+    if !loopback_only {
+        return Ok(());
+    }
+    let host = match unique_request_host(req) {
+        Ok(Some(host)) => host,
+        Ok(None) => {
+            return Err((
+                400,
+                "请求被拒绝：绑定在回环地址上的客户端管理界面要求请求带 Host 头".to_string(),
+            ))
+        }
+        Err(()) => {
+            return Err((
+                403,
+                "请求被拒绝：Host 头有多个不一致的值，无法确认请求目标".to_string(),
+            ))
+        }
+    };
+    if !host_is_loopback(&host) {
+        return Err((
+            403,
+            format!(
+                "请求被拒绝：Host {host:?} 不是 localhost 或回环 IP；\
+                 回环管理界面不接受任意外部 Host（防止 DNS rebinding）"
+            ),
+        ));
+    }
+    for origin in req.headers_all("origin") {
+        if !origin_matches_host(&origin, scheme, &host) {
+            return Err((
+                403,
+                format!(
+                    "请求被拒绝：来源（Origin {origin:?}）与回环管理界面 {scheme}://{host} 不同源"
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// `Origin` 是否与本请求的 `Host` + 监听器 `scheme` 同源。
+///
+/// `Host` 与 `Origin` 都按 RFC 3986 的 authority 规范化后比较：主机名大小写
+/// 不敏感，默认端口（http 80 / https 443）缺省与显式写法等价。多一条路径、
+/// 用户信息、`Origin: null`、端口不同、scheme 不同都算不同源。
+fn origin_matches_host(origin: &str, scheme: &str, host_header: &str) -> bool {
+    let Some((origin_scheme, authority)) = origin.trim().split_once("://") else {
+        return false;
+    };
+    if !origin_scheme.eq_ignore_ascii_case(scheme) {
+        return false;
+    }
+    let Some(default_port) = default_port_for_scheme(scheme) else {
+        return false;
+    };
+    let (Some((origin_host, origin_port)), Some((host, host_port))) = (
+        normalize_authority(authority, default_port),
+        normalize_authority(host_header, default_port),
+    ) else {
+        return false;
+    };
+    origin_host.eq_ignore_ascii_case(&host) && origin_port == host_port
+}
+
+/// `Referer` 是否与本请求的 `Host` + 监听器 `scheme` 同源。
+///
+/// `Referer` 是完整 URL（可带路径 / query / fragment），只取其中的 origin
+/// 部分按 [`origin_matches_host`] 比较。
+fn referer_matches_host(referer: &str, scheme: &str, host_header: &str) -> bool {
+    let referer = referer.trim();
+    let Some((referer_scheme, rest)) = referer.split_once("://") else {
+        return false;
+    };
+    if !referer_scheme.eq_ignore_ascii_case(scheme) {
+        return false;
+    }
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..end];
+    origin_matches_host(
+        &format!("{referer_scheme}://{authority}"),
+        scheme,
+        host_header,
+    )
+}
+
+/// 某种 scheme 的默认端口。
+fn default_port_for_scheme(scheme: &str) -> Option<u16> {
+    if scheme.eq_ignore_ascii_case("http") {
+        Some(80)
+    } else if scheme.eq_ignore_ascii_case("https") {
+        Some(443)
+    } else {
+        None
+    }
+}
+
+/// 把 `host[:port]` authority 规范化成 `(小写主机名, 端口)`。
+///
+/// 解析从严：带 `/ ? # @ ,`、空白或控制字符、未加方括号的 IPv6、空端口、
+/// 非数字端口一律返回 `None`（调用方按"不同源"拒绝）。
+fn normalize_authority(authority: &str, default_port: u16) -> Option<(String, u16)> {
+    let authority = authority.trim();
+    if authority.is_empty()
+        || authority
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
+        || authority.contains(['/', '?', '#', '@', ','])
+    {
+        return None;
+    }
+    let (host, port) = if let Some(rest) = authority.strip_prefix('[') {
+        // IPv6 字面量：`[::1]` / `[::1]:7500`
+        let (host, after) = rest.split_once(']')?;
+        if !host.contains(':') {
+            return None;
+        }
+        let port = match after {
+            "" => default_port,
+            _ => after.strip_prefix(':')?.parse::<u16>().ok()?,
+        };
+        (host, port)
+    } else {
+        if authority.contains(['[', ']']) {
+            return None;
+        }
+        match authority.rsplit_once(':') {
+            Some((host, port)) => {
+                // 未加方括号的 IPv6（`::1`）在这里会因 host 含 `:` 被拒。
+                if host.contains(':') {
+                    return None;
+                }
+                (host, port.parse::<u16>().ok()?)
+            }
+            None => (authority, default_port),
+        }
+    };
+    if host.is_empty() {
+        return None;
+    }
+    Some((host.to_ascii_lowercase(), port))
+}
+
 /// `Some(响应体)` 表示鉴权没过。
 fn auth_failure(hub: &Hub, req: &http1::Request) -> Option<String> {
     let user = hub.cfg.web_server.user.as_str();
@@ -749,7 +1053,8 @@ async fn route(
         // ---- 官方 frpc client admin API 兼容（round 24） ----
         //
         // 成功响应与官方一致：`/api/reload`、`PUT /api/config` 都是 200 空 body。
-        // 鉴权 / CSRF 走 `decide()` 的统一闸门：GET 只需要 Basic Auth（若配置了），
+        // 鉴权 / CSRF 走 `decide()` 的统一闸门：GET /api/reload 除 Basic Auth 外
+        // 还校验 Origin / Referer / Sec-Fetch-Site（无浏览器头的 CLI 仍兼容）；
         // PUT /api/config 是写操作，仍要求 `X-Nfrp-Client: 1`（NFRP 既有的 CSRF
         // 防线；官方 SDK 的 UpdateConfig 不带这个头，需要调用方补上，见 README）。
         ("GET", "/api/reload") => {
@@ -1603,6 +1908,31 @@ async fn store_update_proxy(hub: &Arc<Hub>, name: &str, body: &str) -> (u16, &'s
             official_error_body(404, &format!("not found: proxy \"{name}\"")),
         );
     };
+    // 配置与 store 同名时，运行态始终以配置为准（`merge_initial` / reload 的
+    // 同一规则）。更新 store 行只改 store；不能走下面的 `hub.remove` +
+    // `hub.add`，否则会先把配置代理从运行表摘掉并换成 store 版本。
+    if hub.proxies.origin_of(name) == Some(ProxyOrigin::Config) {
+        // 这里绕过了 `Hub::add` / `offline_add_store_proxy`，校验不能一起绕过。
+        if let Err(e) = nfrp_common::config::validate_remote_proxy(&p, false) {
+            return (
+                400,
+                CT_JSON,
+                official_error_body(400, &format!("invalid argument: {e}")),
+            );
+        }
+        if let Err(e) = hub.store.put_local(&p) {
+            return (
+                500,
+                CT_JSON,
+                official_error_body(500, &format!("apply config failed: {e}")),
+            );
+        }
+        return (
+            200,
+            CT_JSON,
+            crate::reload::proxy_definition_json(&p).to_string(),
+        );
+    }
     let was_live = hub.proxies.get(name).is_some();
     if was_live {
         if hub.session.borrow().is_none() {
@@ -1688,14 +2018,30 @@ async fn store_delete_proxy(hub: &Arc<Hub>, name: &str) -> (u16, &'static str, S
         );
     }
     let in_store = hub.store.dynamic().iter().any(|s| s.proxy.name == name);
-    let live = hub.proxies.get(name).is_some();
-    if !in_store && !live {
+    if !in_store {
+        // 官方 `DeleteStoreProxy` 只操作 store 来源：配置里存在但不在 store
+        // 里的代理应当 404，不能被这条 API 顺手从运行表摘掉（离线时旧代码
+        // 走 remove_dynamic 还会 500）。
         return (
             404,
             CT_JSON,
             official_error_body(404, &format!("not found: proxy \"{name}\"")),
         );
     }
+    // 配置和 store 同名：配置优先，运行中的是配置代理。删 store 行不能动它
+    // （不发 CloseProxy、不摘本地表），只清掉被覆盖的 store 记录。
+    if hub.proxies.origin_of(name) == Some(ProxyOrigin::Config) {
+        if let Err(e) = hub.store.remove(name) {
+            return (
+                500,
+                CT_JSON,
+                official_error_body(500, &format!("apply config failed: {e}")),
+            );
+        }
+        info!(proxy = %name, "删除 store 中的同名代理；运行中的配置代理保持不变");
+        return (200, CT_JSON, String::new());
+    }
+    let live = hub.proxies.get(name).is_some();
     if live {
         if hub.session.borrow().is_none() {
             // 离线：官方 store API 仍应生效 —— 摘本地表 + store，下次连接不再注册。
@@ -1893,8 +2239,17 @@ fn proxy_config_from_definition(
             }
         };
         p.plugin_strip_prefix = json_ustr(plugin, "stripPrefix");
-        p.plugin_user = json_ustr(plugin, "httpUser");
-        p.plugin_passwd = json_ustr(plugin, "httpPassword");
+        // 官方两种插件的凭据 JSON 字段不同：`http_proxy` / `static_file` 用
+        // `httpUser` / `httpPassword`，`socks5` 用 `username` / `password`
+        // （与 `reload::plugin_definition_json` 的输出一致）。只读前者会让
+        // store API 往返后 SOCKS5 认证静默消失、变成匿名开放代理。
+        if p.plugin.trim().eq_ignore_ascii_case("socks5") {
+            p.plugin_user = json_ustr(plugin, "username");
+            p.plugin_passwd = json_ustr(plugin, "password");
+        } else {
+            p.plugin_user = json_ustr(plugin, "httpUser");
+            p.plugin_passwd = json_ustr(plugin, "httpPassword");
+        }
         p.plugin_local_addr = json_ustr(plugin, "localAddr");
         p.plugin_crt_path = json_ustr(plugin, "crtPath");
         p.plugin_key_path = json_ustr(plugin, "keyPath");
@@ -2298,10 +2653,24 @@ mod tests {
     /// handler.ServeHTTP(resp, req)
     /// ```
     /// 本函数与它同构：解析请求 → 调 `decide()` → 把结果拼成 HTTP 响应文本。
-    async fn decide_over_raw(hub: Arc<Hub>, raw: &str) -> String {
+    async fn decide_over_raw_binding(
+        hub: Arc<Hub>,
+        raw: &str,
+        scheme: &'static str,
+        loopback_only: bool,
+    ) -> String {
         let req = http1::parse(raw.as_bytes());
         let peer: SocketAddr = "127.0.0.1:54321".parse().unwrap();
-        let d = decide(&hub, &req, peer).await;
+        let d = decide(
+            &hub,
+            &req,
+            peer,
+            PanelBinding {
+                scheme,
+                loopback_only,
+            },
+        )
+        .await;
         let mut out = format!(
             "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n",
             d.code,
@@ -2315,6 +2684,11 @@ mod tests {
         out.push_str("\r\n");
         out.push_str(&String::from_utf8_lossy(&d.body));
         out
+    }
+
+    /// 默认按“明文、监听 127.0.0.1”的回环面板跑决定逻辑（生产默认形态）。
+    async fn decide_over_raw(hub: Arc<Hub>, raw: &str) -> String {
+        decide_over_raw_binding(hub, raw, "http", true).await
     }
     #[test]
     fn 代理名两种写法都收() {
@@ -2358,6 +2732,336 @@ mod tests {
         assert!(!origin_is_local(""));
         // https 来源不可能是这个明文界面
         assert!(!origin_is_local("https://127.0.0.1"));
+    }
+
+    /// Round 25 finding：回环监听的客户端面板只认本机 Host，且 Origin 必须与
+    /// Host + 监听器 scheme 同源（与 server `loopback_host_gate` 同口径）。
+    #[test]
+    fn 回环_host_闸门只接受本机_host_与同源_origin() {
+        let ok = req("GET /api/status HTTP/1.1\r\nHost: localhost:7400\r\n\r\n");
+        assert!(loopback_host_gate(&ok, "http", true).is_ok());
+
+        // 缺 Host → 400；重复且不一致 → 403。
+        assert_eq!(
+            loopback_host_gate(&req("GET /api/status HTTP/1.1\r\n\r\n"), "http", true)
+                .unwrap_err()
+                .0,
+            400
+        );
+        let dup_ok = req("GET /api/status HTTP/1.1\r\nHost: localhost\r\nHost: LOCALHOST\r\n\r\n");
+        assert!(loopback_host_gate(&dup_ok, "http", true).is_ok());
+        let dup_evil =
+            req("GET /api/status HTTP/1.1\r\nHost: localhost\r\nHost: evil.example\r\n\r\n");
+        assert_eq!(
+            loopback_host_gate(&dup_evil, "http", true).unwrap_err().0,
+            403
+        );
+
+        // localhost / 回环 IP（含 IPv6 方括号）及末尾根点都接受。
+        for host in [
+            "localhost",
+            "LOCALHOST:7400",
+            "localhost.",
+            "127.0.0.1",
+            "127.0.0.2:7400",
+            "[::1]",
+            "[::1]:7400",
+        ] {
+            let r = req(&format!("GET /api/status HTTP/1.1\r\nHost: {host}\r\n\r\n"));
+            assert!(
+                loopback_host_gate(&r, "http", true).is_ok(),
+                "应接受 Host {host}"
+            );
+        }
+        // 任意外部名字 / 伪装成回环的外部名字 / 畸形值都拒绝。
+        for host in [
+            "evil.example",
+            "evil.example:7400",
+            "localhost.evil.example",
+            "127.0.0.1.evil.example",
+            "127.0.0.1:7400, evil",
+            "localhost:notaport",
+            "[::1",
+            "::1:7400",
+            "10.0.0.1:7400",
+        ] {
+            let r = req(&format!("GET /api/status HTTP/1.1\r\nHost: {host}\r\n\r\n"));
+            assert_eq!(
+                loopback_host_gate(&r, "http", true).unwrap_err().0,
+                403,
+                "应拒绝 Host {host}"
+            );
+        }
+
+        // Origin 必须与 Host + scheme 同源（端口缺省按 scheme 默认端口）。
+        let same = req("GET /api/config HTTP/1.1\r\nHost: localhost:7400\r\n\
+             Origin: http://localhost:7400\r\n\r\n");
+        assert!(loopback_host_gate(&same, "http", true).is_ok());
+        let v6 = req("GET /api/config HTTP/1.1\r\nHost: [::1]:7400\r\n\
+             Origin: http://[::1]:7400\r\n\r\n");
+        assert!(loopback_host_gate(&v6, "http", true).is_ok());
+        let tls = req("GET /api/config HTTP/1.1\r\nHost: localhost:7400\r\n\
+             Origin: https://localhost:7400\r\n\r\n");
+        assert!(loopback_host_gate(&tls, "https", true).is_ok());
+        assert!(loopback_host_gate(&tls, "http", true).is_err());
+        for origin in [
+            "http://evil.example:7400",
+            "http://localhost:7401",
+            "http://127.0.0.1:7400",
+            "https://localhost:7400",
+            "null",
+        ] {
+            let r = req(&format!(
+                "GET /api/config HTTP/1.1\r\nHost: localhost:7400\r\n\
+                 Origin: {origin}\r\n\r\n"
+            ));
+            assert_eq!(
+                loopback_host_gate(&r, "http", true).unwrap_err().0,
+                403,
+                "应拒绝 Origin {origin}"
+            );
+        }
+        // 多条 Origin 中只要有一条不同源就拒绝。
+        let multi = req("GET /api/config HTTP/1.1\r\nHost: localhost:7400\r\n\
+             Origin: http://localhost:7400\r\n\
+             Origin: http://evil.example:7400\r\n\r\n");
+        assert_eq!(loopback_host_gate(&multi, "http", true).unwrap_err().0, 403);
+        // 非回环监听不启用该闸门：自定义域名 / 反代 Host 保持可用。
+        let arbitrary = req("GET /api/status HTTP/1.1\r\nHost: panel.example:7400\r\n\r\n");
+        assert!(loopback_host_gate(&arbitrary, "http", false).is_ok());
+    }
+
+    /// Round 25 finding：Host 闸门必须在健康检查、Basic Auth 与路由之前，
+    /// 否则 DNS rebinding 的 `GET /api/config` 仍能读到 token / 密码。
+    #[tokio::test]
+    async fn 回环_host_闸门先于健康检查鉴权与路由() {
+        let hub = hub_with(ProxyTable::from_iter([proxy("web")]));
+        let resp = decide_over_raw(
+            hub.clone(),
+            "GET /api/config HTTP/1.1\r\nHost: evil.example:7400\r\n\r\n",
+        )
+        .await;
+        assert!(
+            resp.starts_with("HTTP/1.1 403"),
+            "rebinding Host 必须被拒：{resp}"
+        );
+        assert!(resp.contains("DNS rebinding"), "{resp}");
+        assert!(!resp.contains("auth.token"), "被拒时不能回配置内容：{resp}");
+
+        // 所有方法都过闸门，不只是写接口；healthz 也排在闸门之后。
+        for raw in [
+            "GET /api/status HTTP/1.1\r\nHost: evil.example:7400\r\n\r\n",
+            "GET /api/proxies HTTP/1.1\r\nHost: evil.example:7400\r\n\r\n",
+            "GET /api/healthz HTTP/1.1\r\nHost: evil.example:7400\r\n\r\n",
+            "POST /api/proxies/add HTTP/1.1\r\nHost: evil.example:7400\r\n\
+             X-Nfrp-Client: 1\r\nContent-Length: 2\r\n\r\n{}",
+        ] {
+            let resp = decide_over_raw(hub.clone(), raw).await;
+            assert!(
+                resp.starts_with("HTTP/1.1 403"),
+                "Host 闸门应对所有方法生效：{raw} -> {resp}"
+            );
+        }
+
+        // 缺 Host → 400；重复不一致 → 403。
+        let resp = decide_over_raw(hub.clone(), "GET /api/status HTTP/1.1\r\n\r\n").await;
+        assert!(resp.starts_with("HTTP/1.1 400"), "{resp}");
+        let resp = decide_over_raw(
+            hub.clone(),
+            "GET /api/status HTTP/1.1\r\nHost: localhost\r\nHost: evil.example\r\n\r\n",
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 403"), "{resp}");
+
+        // 本机 Host 才放行；跨站 Origin 即便 Host 是本机也被拒。
+        for host in [
+            "localhost",
+            "localhost.",
+            "127.0.0.1",
+            "127.0.0.2:7400",
+            "[::1]:7400",
+        ] {
+            let resp = decide_over_raw(
+                hub.clone(),
+                &format!("GET /api/status HTTP/1.1\r\nHost: {host}\r\n\r\n"),
+            )
+            .await;
+            assert!(
+                resp.starts_with("HTTP/1.1 200"),
+                "Host {host} 应放行：{resp}"
+            );
+        }
+        let resp = decide_over_raw(
+            hub.clone(),
+            "GET /api/config HTTP/1.1\r\nHost: localhost:7400\r\n\
+             Origin: http://evil.example:7400\r\n\r\n",
+        )
+        .await;
+        assert!(
+            resp.starts_with("HTTP/1.1 403"),
+            "Host 本机但 Origin 跨站也要拒：{resp}"
+        );
+
+        // 闸门在 Basic Auth 之前：配了凭据、不带 Authorization，坏 Host 仍是
+        // 403（不是 401），而合法 Host 上仍是 401 + challenge。
+        let mut c = ClientConfig::default();
+        c.web_server.user = "admin".into();
+        c.web_server.password = "pw".into();
+        let auth_hub = hub_with_cfg(ProxyTable::default(), c);
+        let resp = decide_over_raw(
+            auth_hub.clone(),
+            "GET /api/status HTTP/1.1\r\nHost: evil.example:7400\r\n\r\n",
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 403"), "{resp}");
+        assert!(
+            !resp.to_ascii_lowercase().contains("www-authenticate"),
+            "Host 闸门失败不应进到 401：{resp}"
+        );
+        let resp = decide_over_raw(
+            auth_hub.clone(),
+            "GET /api/status HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 401"), "{resp}");
+        assert!(
+            resp.to_ascii_lowercase().contains("www-authenticate"),
+            "{resp}"
+        );
+        let resp = decide_over_raw(
+            auth_hub.clone(),
+            "GET /api/healthz HTTP/1.1\r\nHost: evil.example:7400\r\n\r\n",
+        )
+        .await;
+        assert!(
+            resp.starts_with("HTTP/1.1 403"),
+            "healthz 不能绕过 Host 闸门：{resp}"
+        );
+        let resp = decide_over_raw(
+            auth_hub.clone(),
+            "GET /api/healthz HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 200"), "healthz 仍免鉴权：{resp}");
+
+        // 显式对外监听（非回环）：自定义 Host 仍允许，不套回环闸门。
+        let resp = decide_over_raw_binding(
+            hub.clone(),
+            "GET /api/status HTTP/1.1\r\nHost: panel.example:7400\r\n\r\n",
+            "http",
+            false,
+        )
+        .await;
+        assert!(
+            resp.starts_with("HTTP/1.1 200"),
+            "显式对外监听应允许自定义 Host：{resp}"
+        );
+    }
+
+    /// Round 25 finding：`GET /api/reload` 是状态变更 GET，跨站来源必须被拒，
+    /// 不能靠一张图片 / 顶层导航就触发配置重载；无浏览器头的 CLI 仍兼容。
+    #[tokio::test]
+    async fn get_reload_校验_origin_referer_与_fetch_metadata() {
+        let hub = hub_with(ProxyTable::default());
+        let resp = decide_over_raw(
+            hub.clone(),
+            "GET /api/reload HTTP/1.1\r\nHost: localhost:7400\r\n\
+             Origin: http://evil.example:7400\r\n\r\n",
+        )
+        .await;
+        assert!(
+            resp.starts_with("HTTP/1.1 403"),
+            "跨站 Origin 不能触发 reload：{resp}"
+        );
+        let resp = decide_over_raw(
+            hub.clone(),
+            "GET /api/reload HTTP/1.1\r\nHost: localhost:7400\r\n\
+             Sec-Fetch-Site: cross-site\r\n\r\n",
+        )
+        .await;
+        assert!(
+            resp.starts_with("HTTP/1.1 403"),
+            "跨站顶层导航 / 图片不能触发 reload：{resp}"
+        );
+        assert!(resp.contains("Sec-Fetch-Site"), "{resp}");
+        let resp = decide_over_raw(
+            hub.clone(),
+            "GET /api/reload HTTP/1.1\r\nHost: localhost:7400\r\n\
+             Referer: http://evil.example/page\r\n\r\n",
+        )
+        .await;
+        assert!(
+            resp.starts_with("HTTP/1.1 403"),
+            "外站 Referer 不能触发 reload：{resp}"
+        );
+
+        // 非回环监听也保护：Origin / Sec-Fetch-Site 校验不依赖 Host 闸门。
+        let resp = decide_over_raw_binding(
+            hub.clone(),
+            "GET /api/reload HTTP/1.1\r\nHost: panel.example:7400\r\n\
+             Origin: http://evil.example:7400\r\n\r\n",
+            "http",
+            false,
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 403"), "{resp}");
+        assert!(resp.contains("状态变更 GET"), "{resp}");
+        let resp = decide_over_raw_binding(
+            hub.clone(),
+            "GET /api/reload HTTP/1.1\r\nHost: panel.example:7400\r\n\
+             Sec-Fetch-Site: cross-site\r\n\r\n",
+            "http",
+            false,
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 403"), "{resp}");
+
+        // 纯校验：同源 / 同源导航 / 无浏览器头的 CLI 放行；跨站与错端口拒绝。
+        let check = |raw: &str, scheme: &str| reload_source_check(&req(raw), scheme);
+        assert!(check(
+            "GET /api/reload HTTP/1.1\r\nHost: localhost:7400\r\n\
+             Origin: http://localhost:7400\r\n\r\n",
+            "http"
+        )
+        .is_ok());
+        assert!(check(
+            "GET /api/reload HTTP/1.1\r\nHost: localhost:7400\r\n\
+             Sec-Fetch-Site: same-origin\r\nReferer: http://localhost:7400/\r\n\r\n",
+            "http"
+        )
+        .is_ok());
+        assert!(
+            check(
+                "GET /api/reload HTTP/1.1\r\nHost: localhost:7400\r\n\r\n",
+                "http"
+            )
+            .is_ok(),
+            "nfrp-client reload / 官方 SDK 不带 Origin，必须继续可用"
+        );
+        assert!(check(
+            "GET /api/reload HTTP/1.1\r\nHost: localhost:7400\r\n\
+             Origin: https://localhost:7400\r\n\r\n",
+            "https"
+        )
+        .is_ok());
+        assert!(check(
+            "GET /api/reload HTTP/1.1\r\nHost: localhost:7400\r\n\
+             Origin: http://localhost:7400\r\n\r\n",
+            "https"
+        )
+        .is_err());
+        assert!(check(
+            "GET /api/reload HTTP/1.1\r\nHost: localhost:7400\r\n\
+             Sec-Fetch-Site: same-site\r\n\r\n",
+            "http"
+        )
+        .is_err());
+        assert!(check(
+            "GET /api/reload HTTP/1.1\r\nHost: localhost:7400\r\n\
+             Referer: http://evil.example/page\r\n\r\n",
+            "http"
+        )
+        .is_err());
     }
 
     /// 写操作判定：GET/HEAD 不算写，不该被防伪头挡住。
@@ -2713,8 +3417,8 @@ mod tests {
         let hub = hub_with_cfg(ProxyTable::default(), c);
 
         for raw in [
-            "GET / HTTP/1.1\r\nHost: x\r\n\r\n",
-            "GET /debug/pprof/ HTTP/1.1\r\nHost: x\r\n\r\n",
+            "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            "GET /debug/pprof/ HTTP/1.1\r\nHost: localhost\r\n\r\n",
         ] {
             let resp = decide_over_raw(hub.clone(), raw).await;
             assert!(resp.starts_with("HTTP/1.1 401"), "{resp}");
@@ -2729,8 +3433,11 @@ mod tests {
     #[tokio::test]
     async fn pprof_默认关闭时返回_404() {
         let hub = hub_with(ProxyTable::default());
-        let resp =
-            decide_over_raw(hub, "GET /debug/pprof/profile HTTP/1.1\r\nHost: x\r\n\r\n").await;
+        let resp = decide_over_raw(
+            hub,
+            "GET /debug/pprof/profile HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        )
+        .await;
         assert!(resp.starts_with("HTTP/1.1 404"), "{resp}");
         assert!(resp.contains("pprof disabled"), "{resp}");
     }
@@ -2743,7 +3450,7 @@ mod tests {
         let hub = hub_with_cfg(ProxyTable::default(), cfg);
         let resp = decide_over_raw(
             hub,
-            "GET /debug/pprof/profile?seconds=1 HTTP/1.1\r\nHost: x\r\n\r\n",
+            "GET /debug/pprof/profile?seconds=1 HTTP/1.1\r\nHost: localhost\r\n\r\n",
         )
         .await;
         assert!(resp.starts_with("HTTP/1.1 501"), "{resp}");
@@ -4569,7 +5276,19 @@ mod tests {
         let (mut client, server) = tokio::io::duplex(16 * 1024);
         let hub = hub_with(ProxyTable::default());
         let peer: SocketAddr = "127.0.0.1:54321".parse().unwrap();
-        let task = tokio::spawn(async move { handle(server, peer, hub, false).await });
+        let task = tokio::spawn(async move {
+            handle(
+                server,
+                peer,
+                hub,
+                false,
+                PanelBinding {
+                    scheme: "http",
+                    loopback_only: true,
+                },
+            )
+            .await
+        });
 
         // CL=5 但 body 是一整段 JSON：旧实现会把整段交给 JSON 解析器并执行。
         client
@@ -4595,7 +5314,17 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let task = tokio::spawn(async move {
             let (stream, peer) = listener.accept().await.expect("accept");
-            let _ = handle(stream, peer, hub, false).await;
+            let _ = handle(
+                stream,
+                peer,
+                hub,
+                false,
+                PanelBinding {
+                    scheme: "http",
+                    loopback_only: true,
+                },
+            )
+            .await;
         });
         (addr, task)
     }
@@ -4830,6 +5559,41 @@ mod tests {
         assert_eq!(back.plugin, "static_file");
         assert_eq!(back.plugin_local_path, "/srv/www");
         assert_eq!(back.plugin_strip_prefix, "/assets");
+
+        // Round 25 finding：SOCKS5 的凭据字段是 username/password，必须映射到
+        // plugin_user/plugin_passwd；只读 httpUser/httpPassword 会让往返后认证消失。
+        let mut socks = proxy("socks");
+        socks.plugin = "socks5".into();
+        socks.plugin_user = "alice".into();
+        socks.plugin_passwd = "s3cret".into();
+        let def = crate::reload::proxy_definition_json(&socks);
+        assert_eq!(def["tcp"]["plugin"]["username"], "alice");
+        assert_eq!(def["tcp"]["plugin"]["password"], "s3cret");
+        let back = proxy_config_from_definition(&def, Some("socks")).expect("socks5 反解");
+        assert_eq!(back.plugin, "socks5");
+        assert_eq!(back.plugin_user, "alice");
+        assert_eq!(back.plugin_passwd, "s3cret");
+
+        // 只配密码（或只配用户名）也要按 socks5 字段读，不能误读 httpUser。
+        let only_pw = serde_json::json!({
+            "name": "socks-pw",
+            "type": "tcp",
+            "tcp": { "plugin": { "type": "socks5", "password": "pw-only" } }
+        });
+        let back = proxy_config_from_definition(&only_pw, None).expect("socks5 仅密码反解");
+        assert_eq!(back.plugin_user, "");
+        assert_eq!(back.plugin_passwd, "pw-only");
+
+        // http_proxy 仍用 httpUser / httpPassword，不能被 socks5 分支带偏。
+        let mut hp = proxy("hp");
+        hp.plugin = "http_proxy".into();
+        hp.plugin_user = "bob".into();
+        hp.plugin_passwd = "hunter2".into();
+        let def = crate::reload::proxy_definition_json(&hp);
+        let back = proxy_config_from_definition(&def, Some("hp")).expect("http_proxy 反解");
+        assert_eq!(back.plugin, "http_proxy");
+        assert_eq!(back.plugin_user, "bob");
+        assert_eq!(back.plugin_passwd, "hunter2");
     }
 
     #[tokio::test]
@@ -4979,6 +5743,327 @@ mod tests {
         assert_eq!(r.0, 200);
         assert!(hub.store.dynamic().is_empty());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Round 25 finding：官方 store API 往返 SOCKS5 时必须保留 username/password。
+    #[tokio::test]
+    async fn 官方_store_socks5_凭证往返保留() {
+        let dir = std::env::temp_dir().join(format!(
+            "nfrp-web-r25-store-socks5-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = ClientConfig {
+            store: nfrp_common::config::StoreConfig {
+                path: dir.join("store.json").display().to_string(),
+            },
+            ..Default::default()
+        };
+        let hub = hub_with_cfg(ProxyTable::default(), cfg);
+
+        let mut socks = proxy("s5");
+        socks.plugin = "socks5".into();
+        socks.plugin_user = "alice".into();
+        socks.plugin_passwd = "s3cret".into();
+
+        // POST /api/store/proxies：创建后响应、store 与运行表都带凭据。
+        let body = crate::reload::proxy_definition_json(&socks).to_string();
+        let raw = format!(
+            "POST /api/store/proxies HTTP/1.1\r\nHost: localhost\r\n\
+             Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let r = route(&hub, "POST", "/api/store/proxies", &req(&raw)).await;
+        assert_eq!(r.0, 200, "socks5 store POST 应成功：{r:?}");
+        let created = body_of(&r);
+        assert_eq!(created["tcp"]["plugin"]["username"], "alice");
+        assert_eq!(created["tcp"]["plugin"]["password"], "s3cret");
+        let stored = hub.store.dynamic();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].proxy.plugin, "socks5");
+        assert_eq!(stored[0].proxy.plugin_user, "alice");
+        assert_eq!(stored[0].proxy.plugin_passwd, "s3cret");
+        let live = hub.proxies.get("s5").expect("socks5 应进入运行表");
+        assert_eq!(live.plugin_user, "alice");
+        assert_eq!(live.plugin_passwd, "s3cret");
+        match crate::plugin::Plugin::from_proxy(&live) {
+            Some(Ok(crate::plugin::Plugin::Socks5 { user, passwd })) => {
+                assert_eq!(user, "alice");
+                assert_eq!(passwd, "s3cret");
+            }
+            _ => panic!("socks5 插件应以带凭据的方式构造"),
+        }
+
+        // GET /api/store/proxies/{name} 也回官方 username/password 字段。
+        let r = route(
+            &hub,
+            "GET",
+            "/api/store/proxies/s5",
+            &req("GET /api/store/proxies/s5 HTTP/1.1\r\nHost: localhost\r\n\r\n"),
+        )
+        .await;
+        assert_eq!(r.0, 200, "{r:?}");
+        let got = body_of(&r);
+        assert_eq!(got["tcp"]["plugin"]["username"], "alice");
+        assert_eq!(got["tcp"]["plugin"]["password"], "s3cret");
+
+        // PUT /api/store/proxies/{name}：改密码 / 用户名后仍需保留。
+        socks.plugin_user = "bob".into();
+        socks.plugin_passwd = "new-secret".into();
+        let body = crate::reload::proxy_definition_json(&socks).to_string();
+        let raw = format!(
+            "PUT /api/store/proxies/s5 HTTP/1.1\r\nHost: localhost\r\n\
+             Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let r = route(&hub, "PUT", "/api/store/proxies/s5", &req(&raw)).await;
+        assert_eq!(r.0, 200, "socks5 store PUT 应成功：{r:?}");
+        let updated = body_of(&r);
+        assert_eq!(updated["tcp"]["plugin"]["username"], "bob");
+        assert_eq!(updated["tcp"]["plugin"]["password"], "new-secret");
+        assert_eq!(hub.store.dynamic()[0].proxy.plugin_user, "bob");
+        assert_eq!(hub.store.dynamic()[0].proxy.plugin_passwd, "new-secret");
+        let live = hub.proxies.get("s5").expect("socks5 仍在运行表");
+        assert_eq!(live.plugin_user, "bob");
+        assert_eq!(live.plugin_passwd, "new-secret");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 测试用：构造一个“会话在线”的 Hub 和一个能处理 RemoveProxy/AddProxy
+    /// 请求的 worker（走真实 `handle_request_inner` / `process_add_request`）。
+    async fn hub_with_online_worker(
+        cfg: Arc<ClientConfig>,
+        proxies: ProxyTable,
+        store: Arc<Store>,
+        health: Arc<health::Monitor>,
+        run_id: Arc<String>,
+    ) -> (
+        Arc<Hub>,
+        tokio::sync::watch::Sender<Option<Arc<ClientSession>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let link = crate::link::ServerLink::open(cfg.clone(), None)
+            .await
+            .expect("构造测试控制链路");
+        let session = Arc::new(ClientSession {
+            link: Arc::new(link),
+            run_id: run_id.clone(),
+            p2p: None,
+        });
+        let (session_tx, session_rx) = tokio::sync::watch::channel(Some(session));
+        let hub = Hub::new(
+            cfg.clone(),
+            proxies.clone(),
+            store.clone(),
+            health.clone(),
+            session_rx,
+        );
+        let (req_tx, mut req_rx) = mpsc::unbounded_channel::<Request>();
+        hub.attach_session(req_tx);
+        let worker = tokio::spawn(async move {
+            while let Some(req) = req_rx.recv().await {
+                match req {
+                    Request::AddProxy {
+                        proxy,
+                        reply,
+                        started,
+                    } => {
+                        process_add_request(
+                            Request::AddProxy {
+                                proxy,
+                                reply,
+                                started,
+                            },
+                            Duration::ZERO,
+                            proxies.clone(),
+                            store.clone(),
+                            health.clone(),
+                            cfg.clone(),
+                            run_id.clone(),
+                        )
+                        .await;
+                    }
+                    Request::RemoveProxy {
+                        name,
+                        reply,
+                        started,
+                    } => {
+                        let (mut conn, _peer) = frp_pair();
+                        let mut attempts = ProxyAttempts::default();
+                        let mut last_health = health::HealthSnapshot::new();
+                        let mut panel = PanelAddState::default();
+                        let mut ctx = request_ctx(&mut attempts, &mut last_health, &mut panel);
+                        handle_request_inner(
+                            Request::RemoveProxy {
+                                name,
+                                reply,
+                                started,
+                            },
+                            &mut conn,
+                            None,
+                            &run_id,
+                            &proxies,
+                            &store,
+                            &health,
+                            &cfg,
+                            &mut ctx,
+                        )
+                        .await;
+                    }
+                }
+            }
+        });
+        (hub, session_tx, worker)
+    }
+
+    /// Round 25 finding：store DELETE 必须要求条目在 store 里；配置与 store
+    /// 同名时配置优先，删 store 行不能把运行中的配置代理摘掉。PUT 同理。
+    #[tokio::test]
+    async fn 官方_store_删除只作用于_store_且配置优先() {
+        let dir = std::env::temp_dir().join(format!(
+            "nfrp-web-r25-store-delete-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = Arc::new(ClientConfig {
+            user: "alice".into(),
+            tcp_mux: false,
+            tls_enable: false,
+            store: nfrp_common::config::StoreConfig {
+                path: dir.join("store.json").display().to_string(),
+            },
+            ..Default::default()
+        });
+
+        // 离线路径：配置里存在但 store 没有 → 404（旧代码 500），配置代理仍在。
+        let offline_proxies = ProxyTable::from_iter([proxy("cfg-only")]);
+        let offline_hub = hub_with_cfg(offline_proxies.clone(), (*cfg).clone());
+        let r = route(
+            &offline_hub,
+            "DELETE",
+            "/api/store/proxies/cfg-only",
+            &req("DELETE /api/store/proxies/cfg-only HTTP/1.1\r\nHost: localhost\r\n\r\n"),
+        )
+        .await;
+        assert_eq!(r.0, 404, "配置代理不在 store 里应 404：{r:?}");
+        assert!(
+            offline_proxies.get("cfg-only").is_some(),
+            "配置代理不能被 store DELETE 摘掉"
+        );
+
+        // 在线路径：真实 RemoveProxy / AddProxy 处理器。
+        let mut shadow_cfg = proxy("shadow");
+        shadow_cfg.remote_port = 7101;
+        shadow_cfg.local_addr = "127.0.0.1:7101".into();
+        let mut shadow_store = shadow_cfg.clone();
+        shadow_store.remote_port = 7202;
+        shadow_store.local_addr = "127.0.0.1:7202".into();
+        let dyn_proxy = proxy("dyn");
+
+        let proxies = ProxyTable::from_iter([proxy("cfg-only"), shadow_cfg.clone()]);
+        proxies.load_dynamic([dyn_proxy.clone()]);
+        let store = Arc::new(Store::from_config(&cfg).unwrap());
+        store.put_local(&shadow_store).expect("写入同名 store 行");
+        store.put_local(&dyn_proxy).expect("写入动态 store 行");
+        let health = health::Monitor::start(&cfg);
+        let run_id = Arc::new("run-web-store-delete".to_string());
+        let (hub, _session_tx, worker) = hub_with_online_worker(
+            cfg.clone(),
+            proxies.clone(),
+            store.clone(),
+            health.clone(),
+            run_id,
+        )
+        .await;
+
+        // 配置和 store 同名：PUT 只更新 store 行，运行态保持配置代理。
+        let mut updated_shadow = shadow_store.clone();
+        updated_shadow.remote_port = 7999;
+        updated_shadow.local_addr = "127.0.0.1:7999".into();
+        let body = crate::reload::proxy_definition_json(&updated_shadow).to_string();
+        let raw = format!(
+            "PUT /api/store/proxies/shadow HTTP/1.1\r\nHost: localhost\r\n\
+             Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let r = route(&hub, "PUT", "/api/store/proxies/shadow", &req(&raw)).await;
+        assert_eq!(r.0, 200, "配置优先的 store PUT 应成功：{r:?}");
+        assert_eq!(body_of(&r)["tcp"]["remotePort"], 7999);
+        let stored_shadow = store
+            .dynamic()
+            .into_iter()
+            .find(|s| s.proxy.name == "shadow")
+            .expect("store 行存在");
+        assert_eq!(stored_shadow.proxy.remote_port, 7999);
+        let live = proxies.get("shadow").expect("配置代理仍在运行表");
+        assert_eq!(live.remote_port, 7101, "运行态仍应是配置代理：{live:?}");
+        assert_eq!(
+            proxies.origin_of("shadow"),
+            Some(ProxyOrigin::Config),
+            "配置代理来源不能被 PUT 改成 Dynamic"
+        );
+
+        // 配置与 store 同名：DELETE 只删 store 行，配置代理继续运行。
+        let r = route(
+            &hub,
+            "DELETE",
+            "/api/store/proxies/shadow",
+            &req("DELETE /api/store/proxies/shadow HTTP/1.1\r\nHost: localhost\r\n\r\n"),
+        )
+        .await;
+        assert_eq!(r.0, 200, "删除被配置覆盖的 store 行应 200：{r:?}");
+        assert!(r.2.is_empty());
+        assert!(
+            !store.dynamic().iter().any(|s| s.proxy.name == "shadow"),
+            "store 行应已删除"
+        );
+        let live = proxies
+            .get("shadow")
+            .expect("配置代理不能被 store DELETE 摘掉");
+        assert_eq!(live.remote_port, 7101);
+        assert_eq!(proxies.origin_of("shadow"), Some(ProxyOrigin::Config));
+
+        // 仅配置存在、不在 store：在线也 404，且不能发 RemoveProxy 摘掉配置代理。
+        let r = route(
+            &hub,
+            "DELETE",
+            "/api/store/proxies/cfg-only",
+            &req("DELETE /api/store/proxies/cfg-only HTTP/1.1\r\nHost: localhost\r\n\r\n"),
+        )
+        .await;
+        assert_eq!(r.0, 404, "在线删仅配置代理应 404：{r:?}");
+        assert!(
+            proxies.get("cfg-only").is_some(),
+            "在线 store DELETE 不能摘掉配置代理"
+        );
+
+        // 正常动态条目：store DELETE 仍要删运行表 + store，并通知服务端。
+        let r = route(
+            &hub,
+            "DELETE",
+            "/api/store/proxies/dyn",
+            &req("DELETE /api/store/proxies/dyn HTTP/1.1\r\nHost: localhost\r\n\r\n"),
+        )
+        .await;
+        assert_eq!(r.0, 200, "动态 store 条目应可删除：{r:?}");
+        assert!(proxies.get("dyn").is_none(), "动态代理应从运行表移除");
+        assert!(
+            !store.dynamic().iter().any(|s| s.proxy.name == "dyn"),
+            "动态代理应从 store 移除"
+        );
+
+        worker.abort();
+        let _ = worker.await;
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
