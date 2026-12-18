@@ -34,11 +34,25 @@ pub const ALPN: &[u8] = b"frp";
 /// 服务端名字：证书自签且跳过校验，但 rustls 要求它是合法 DNS 名。
 pub const SERVER_NAME: &str = "nfrp.frp";
 
+/// 服务端入站握手阶段的最长等待（对齐 quic-go 的 `HandshakeIdleTimeout`，默认 5s）。
+///
+/// 与客户端单次拨号的 `HANDSHAKE_TIMEOUT`（4s）不是同一个预算：这个只约束
+/// 服务端从收到 Initial 到握手完成的半开阶段。握手完成后的连接仍按
+/// `transport_config()` 的 60s `max_idle_timeout` 管理。
+pub const HANDSHAKE_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// 已完成握手连接的空闲超时（保持 NFRP 现有的 60s 语义）。
+const CONNECTION_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// 与 TCP 传输一致的 QUIC 心跳/空闲参数。
+///
+/// 注意：quinn 没有独立的握手超时，`max_idle_timeout` 同样作用于握手阶段。
+/// 服务端半开握手必须由 [`accept_handshake`] 的 `HANDSHAKE_IDLE_TIMEOUT`
+/// 收紧到 5s（quic-go 默认值），否则只发 ClientHello 的对端会占住 60s。
 fn transport_config() -> Arc<quinn::TransportConfig> {
     let mut t = quinn::TransportConfig::default();
     t.keep_alive_interval(Some(Duration::from_secs(15)));
-    let _ = t.max_idle_timeout(Some(Duration::from_secs(60).try_into().expect("超时溢出")));
+    let _ = t.max_idle_timeout(Some(CONNECTION_IDLE_TIMEOUT.try_into().expect("超时溢出")));
     Arc::new(t)
 }
 
@@ -190,6 +204,68 @@ pub fn local_addr(endpoint: &quinn::Endpoint) -> Option<SocketAddr> {
     endpoint.local_addr().ok()
 }
 
+/// 服务端接受一条入站 QUIC 握手失败的原因。
+#[derive(Debug)]
+pub enum AcceptHandshakeError {
+    /// `incoming.accept()` 本身失败（例如入站连接在排队期间已被关闭）。
+    Accept(quinn::ConnectionError),
+    /// 握手等待返回错误（TLS 失败、对端关闭等）。
+    Handshake(quinn::ConnectionError),
+    /// 在注入的 deadline 内未完成握手；半开连接已随 future drop 被关闭。
+    Timeout(Duration),
+}
+
+impl std::fmt::Display for AcceptHandshakeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Accept(e) => write!(f, "接受 QUIC 连接失败：{e}"),
+            Self::Handshake(e) => write!(f, "QUIC 握手失败：{e}"),
+            Self::Timeout(timeout) => write!(
+                f,
+                "QUIC 握手超时（{}）：对端在握手阶段沉默，已关闭半开连接",
+                describe_timeout(*timeout)
+            ),
+        }
+    }
+}
+
+impl std::error::Error for AcceptHandshakeError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Accept(e) | Self::Handshake(e) => Some(e),
+            Self::Timeout(_) => None,
+        }
+    }
+}
+
+/// 接受一条入站 QUIC 连接，并在 [`HANDSHAKE_IDLE_TIMEOUT`]（5s）内完成握手。
+///
+/// quinn 没有独立的握手定时器：握手期间的包也会续 `max_idle_timeout`（60s）。
+/// 这里用同一个 deadline 包住 `incoming.accept()` 与 `Connecting::await`：
+/// 超时后 `Connecting`（或尚未 accept 的 `Incoming`）被 drop，quinn 会发送
+/// CONNECTION_CLOSE 并释放半开连接，因此卡住的握手不会占用 pending 表 60 秒。
+///
+/// 这只约束“建立连接”阶段；返回的 `Connection` 之后仍按 60s idle timeout 管理。
+pub async fn accept_handshake(
+    incoming: quinn::Incoming,
+) -> Result<quinn::Connection, AcceptHandshakeError> {
+    accept_handshake_with_timeout(incoming, HANDSHAKE_IDLE_TIMEOUT).await
+}
+
+/// 同 [`accept_handshake`]，但允许注入握手超时（测试用短超时，避免真等 5 秒）。
+pub async fn accept_handshake_with_timeout(
+    incoming: quinn::Incoming,
+    timeout: Duration,
+) -> Result<quinn::Connection, AcceptHandshakeError> {
+    let deadline = Instant::now() + timeout;
+    let connecting = incoming.accept().map_err(AcceptHandshakeError::Accept)?;
+    match tokio::time::timeout_at(deadline, connecting).await {
+        Ok(Ok(conn)) => Ok(conn),
+        Ok(Err(e)) => Err(AcceptHandshakeError::Handshake(e)),
+        Err(_) => Err(AcceptHandshakeError::Timeout(timeout)),
+    }
+}
+
 /// 在 endpoint 上循环接受连接，每条**双向流**都交给 `handler`。
 ///
 /// 用 `Fn` 而不是 `FnMut`：handler 会被多个连接、多条流并发调用，
@@ -211,10 +287,10 @@ where
         while let Some(incoming) = endpoint.accept().await {
             let handler = handler.clone();
             tokio::spawn(async move {
-                let conn = match incoming.await {
+                let conn = match accept_handshake(incoming).await {
                     Ok(c) => c,
                     Err(e) => {
-                        tracing::debug!("QUIC 连接握手失败：{e}");
+                        tracing::debug!("{e}");
                         return;
                     }
                 };
@@ -625,12 +701,284 @@ impl AsyncWrite for QuicStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Condvar, Mutex,
+    };
     use tokio::io::AsyncWriteExt;
+
+    use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+    use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+    use rustls::{DigitallySignedStruct, SignatureScheme};
 
     #[test]
     fn configs_build() {
         let _ = server_config(ALPN).expect("服务端配置");
         let _ = client_config(ALPN).expect("客户端配置");
+    }
+
+    /// Round 21 extra：服务端握手超时必须对齐 quic-go 的 5s 默认值，
+    /// 而已经建立的连接仍保留现有的 60s 空闲超时。
+    #[test]
+    fn handshake_idle_timeout_matches_quic_go_while_connection_idle_stays_60s() {
+        assert_eq!(HANDSHAKE_IDLE_TIMEOUT, Duration::from_secs(5));
+        assert_eq!(CONNECTION_IDLE_TIMEOUT, Duration::from_secs(60));
+    }
+
+    /// 测试用“卡在证书校验”的 verifier：模拟只发了 ClientHello、迟迟不发送
+    /// TLS Finished 的对端。rustls 的 `verify_server_cert` 是同步回调，会占住
+    /// 一个 tokio worker，所以相关用例使用多线程 runtime。
+    #[derive(Debug)]
+    struct StallVerifier {
+        entered: Arc<AtomicBool>,
+        release: Arc<(Mutex<bool>, Condvar)>,
+    }
+
+    impl StallVerifier {
+        fn new() -> Self {
+            Self {
+                entered: Arc::new(AtomicBool::new(false)),
+                release: Arc::new((Mutex::new(false), Condvar::new())),
+            }
+        }
+
+        fn entered(&self) -> bool {
+            self.entered.load(Ordering::SeqCst)
+        }
+
+        fn release(&self) {
+            let (lock, cv) = &*self.release;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        }
+    }
+
+    impl ServerCertVerifier for StallVerifier {
+        fn verify_server_cert(
+            &self,
+            _end_entity: &CertificateDer<'_>,
+            _intermediates: &[CertificateDer<'_>],
+            _server_name: &ServerName<'_>,
+            _ocsp: &[u8],
+            _now: UnixTime,
+        ) -> Result<ServerCertVerified, rustls::Error> {
+            self.entered.store(true, Ordering::SeqCst);
+            let (lock, cv) = &*self.release;
+            let mut released = lock.lock().unwrap();
+            while !*released {
+                released = cv.wait(released).unwrap();
+            }
+            Ok(ServerCertVerified::assertion())
+        }
+
+        fn verify_tls12_signature(
+            &self,
+            _m: &[u8],
+            _c: &CertificateDer<'_>,
+            _d: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, rustls::Error> {
+            Ok(HandshakeSignatureValid::assertion())
+        }
+
+        fn verify_tls13_signature(
+            &self,
+            _m: &[u8],
+            _c: &CertificateDer<'_>,
+            _d: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, rustls::Error> {
+            Ok(HandshakeSignatureValid::assertion())
+        }
+
+        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+            crypto_provider()
+                .signature_verification_algorithms
+                .supported_schemes()
+        }
+    }
+
+    fn stalled_client_config(verifier: Arc<StallVerifier>) -> quinn::ClientConfig {
+        let mut tls = rustls::ClientConfig::builder_with_provider(crypto_provider())
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .expect("TLS 1.3 配置")
+            .dangerous()
+            .with_custom_certificate_verifier(verifier)
+            .with_no_client_auth();
+        tls.alpn_protocols = vec![ALPN.to_vec()];
+        client_config_with_rustls(Arc::new(tls), ALPN).expect("卡顿客户端配置")
+    }
+
+    async fn client_endpoint() -> quinn::Endpoint {
+        let sock = tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("绑定客户端 UDP");
+        quinn::Endpoint::new(
+            quinn::EndpointConfig::default(),
+            None,
+            sock.into_std().expect("转换客户端 UDP"),
+            Arc::new(quinn::TokioRuntime),
+        )
+        .expect("创建客户端 endpoint")
+    }
+
+    async fn wait_until_verifier_entered(verifier: &StallVerifier) -> bool {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !verifier.entered() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .is_ok()
+    }
+
+    /// Round 21 extra：只发 ClientHello 就卡住的对端必须在注入的握手 deadline
+    /// 附近被服务端放弃（默认 5s），而不是拖到 60s 的 idle timeout。
+    ///
+    /// 同时验证三件事：
+    /// 1. `accept_handshake_with_timeout` 返回 `Timeout`，且耗时贴近注入值；
+    /// 2. 超时 drop `Connecting` 会关闭半开连接（客户端放开后能观察到关闭/超时）；
+    /// 3. 超时只影响那一条连接，同一个 endpoint 还能接受新的正常连接。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn stalled_handshake_times_out_near_injected_deadline_and_endpoint_recovers() {
+        let srv = listen(&"127.0.0.1:0".parse().unwrap())
+            .await
+            .expect("服务端监听");
+        let addr = srv.local_addr().expect("服务端地址");
+        let verifier = Arc::new(StallVerifier::new());
+        let cfg = stalled_client_config(verifier.clone());
+
+        let client_ep = client_endpoint().await;
+        let connecting = client_ep
+            .connect_with(cfg, addr, SERVER_NAME)
+            .expect("发起卡顿客户端连接");
+        let client_task = tokio::spawn(async move { connecting.await });
+
+        let incoming = srv.accept().await.expect("服务端应收到 incoming");
+        let injected = Duration::from_millis(200);
+        let server_task = tokio::spawn(async move {
+            let start = std::time::Instant::now();
+            let result = accept_handshake_with_timeout(incoming, injected).await;
+            (start.elapsed(), result)
+        });
+
+        if !wait_until_verifier_entered(&verifier).await {
+            verifier.release();
+            panic!("卡顿客户端在 5 秒内没有走到证书校验（应已收到 ServerHello）");
+        }
+
+        let (elapsed, result) = tokio::time::timeout(Duration::from_secs(3), server_task)
+            .await
+            .expect("服务端握手超时任务应在 3 秒内结束")
+            .expect("server task join");
+        verifier.release();
+
+        let err = result.expect_err("卡住的握手必须超时");
+        assert!(
+            matches!(err, AcceptHandshakeError::Timeout(_)),
+            "应返回 Timeout，而不是握手错误：{err:?}"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(150),
+            "不能早于注入 deadline 就放弃：实际 {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "卡住的半开握手应在注入 deadline 附近关闭，而不是等到 60s idle timeout：实际 {elapsed:?}"
+        );
+
+        // 客户端放开阻塞后：它可能本地完成握手，也可能直接收到错误；无论哪种，
+        // 都应很快观察到服务端已经关闭这条半开连接。
+        let client_result = tokio::time::timeout(Duration::from_secs(3), client_task)
+            .await
+            .expect("客户端任务应结束")
+            .expect("client task join");
+        if let Ok(conn) = client_result {
+            let reason = tokio::time::timeout(Duration::from_secs(3), conn.closed())
+                .await
+                .expect("被服务端超时关闭的连接应在 3 秒内被客户端观察到关闭");
+            assert!(
+                matches!(
+                    reason,
+                    quinn::ConnectionError::ConnectionClosed(_) | quinn::ConnectionError::TimedOut
+                ),
+                "客户端应看到服务端关闭或超时，实际：{reason:?}"
+            );
+        }
+        drop(client_ep);
+
+        // 超时只清理那一条半开连接：endpoint 仍应接受新的正常客户端。
+        let server_accept = async {
+            let incoming = srv.accept().await.expect("超时后服务端仍应能 accept");
+            accept_handshake(incoming).await.expect("超时后的健康握手")
+        };
+        let client_connect = connect_with_timeout(&addr, None, Duration::from_secs(3));
+        let (server_conn, client_res) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(server_accept, client_connect)
+        })
+        .await
+        .expect("超时后 endpoint 仍应完成新的正常连接");
+        let (_healthy_client_ep, client_conn) = client_res.expect("健康客户端应连上");
+        assert!(server_conn.close_reason().is_none());
+        assert!(client_conn.close_reason().is_none());
+    }
+
+    /// Round 21 extra：握手 deadline 只作用于“建立连接”阶段。握手完成后即使
+    /// 等待超过该 deadline，连接仍应保持可用（现有 60s idle timeout 没被改掉）。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn established_connection_outlives_handshake_deadline() {
+        let srv = listen(&"127.0.0.1:0".parse().unwrap())
+            .await
+            .expect("服务端监听");
+        let addr = srv.local_addr().expect("服务端地址");
+        let injected = Duration::from_millis(400);
+        let server = tokio::spawn(async move {
+            let incoming = srv.accept().await.expect("服务端应收到 incoming");
+            accept_handshake_with_timeout(incoming, injected).await
+        });
+
+        let (_client_ep, client_conn) = connect_with_timeout(&addr, None, Duration::from_secs(3))
+            .await
+            .expect("正常客户端应完成握手");
+        let server_conn = server
+            .await
+            .expect("server task join")
+            .expect("服务端应完成握手");
+
+        // 等超过注入的握手 deadline：如果超时错误地套在已建立连接上，这里会断。
+        tokio::time::sleep(injected + Duration::from_millis(300)).await;
+        assert!(
+            client_conn.close_reason().is_none(),
+            "握手 deadline 过后已建立连接不应被关闭：{:?}",
+            client_conn.close_reason()
+        );
+        assert!(
+            server_conn.close_reason().is_none(),
+            "握手 deadline 过后已建立连接不应被关闭：{:?}",
+            server_conn.close_reason()
+        );
+
+        let client_side = async {
+            let (mut send, mut recv) = client_conn.open_bi().await.expect("客户端 open_bi");
+            send.write_all(b"still-alive").await.expect("客户端写入");
+            send.flush().await.expect("客户端 flush");
+            let mut buf = [0u8; 11];
+            recv.read_exact(&mut buf).await.expect("客户端读回");
+            buf
+        };
+        let server_side = async {
+            let (mut send, mut recv) = server_conn.accept_bi().await.expect("服务端 accept_bi");
+            let mut buf = [0u8; 11];
+            recv.read_exact(&mut buf).await.expect("服务端读入");
+            send.write_all(&buf).await.expect("服务端回写");
+            send.flush().await.expect("服务端 flush");
+            buf
+        };
+        let (client_got, server_got) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(client_side, server_side)
+        })
+        .await
+        .expect("握手 deadline 过后连接仍应能复用并传输数据");
+        assert_eq!(&client_got, b"still-alive");
+        assert_eq!(&server_got, b"still-alive");
     }
 
     /// 缓存**按 ALPN 分桶**。

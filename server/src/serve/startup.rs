@@ -501,28 +501,43 @@ fn muxed_vhost_ports(cfg: &ServerConfig, listener_port: u16) -> (bool, bool) {
 ///
 /// 标准 QUIC 与 NLink QUIC 共用这一份 —— 两者只有 ALPN 和监听端口不同；
 /// 登录前闸门对 NLink QUIC 同样必须生效，否则它就成了绕过 2 流预算的后门。
+///
+/// 握手阶段用 quic-go 的 5s `HandshakeIdleTimeout` 收紧：quinn 没有独立的
+/// 握手定时器，不设 deadline 时只发 ClientHello 的对端会按 60s idle timeout
+/// 占用半开连接（Round 21 extra x35-quic）。
 async fn run_quic_listener(
     endpoint: quinn::Endpoint,
     cfg: Arc<ServerConfig>,
     registry: Arc<Registry>,
 ) {
+    run_quic_listener_with_handshake_timeout(
+        endpoint,
+        cfg,
+        registry,
+        frp::quic::HANDSHAKE_IDLE_TIMEOUT,
+    )
+    .await;
+}
+
+/// [`run_quic_listener`] 的可注入握手超时版本（测试用短超时，正常路径为 5s）。
+async fn run_quic_listener_with_handshake_timeout(
+    endpoint: quinn::Endpoint,
+    cfg: Arc<ServerConfig>,
+    registry: Arc<Registry>,
+    handshake_timeout: Duration,
+) {
     while let Some(incoming) = endpoint.accept().await {
         let cfg = cfg.clone();
         let registry = registry.clone();
         tokio::spawn(async move {
-            let conn = match incoming.accept() {
-                Ok(c) => match c.await {
+            let conn =
+                match frp::quic::accept_handshake_with_timeout(incoming, handshake_timeout).await {
                     Ok(c) => c,
                     Err(e) => {
-                        debug!("QUIC 握手失败：{e}");
+                        debug!("{e}");
                         return;
                     }
-                },
-                Err(e) => {
-                    debug!("接受 QUIC 连接失败：{e}");
-                    return;
-                }
-            };
+                };
             let peer = conn.remote_address();
             // 每条双向流 = 一条独立的 frp 连接（控制 / 工作 / visitor 都走这里）
             serve_quic_connection(conn, peer, cfg, registry).await;
