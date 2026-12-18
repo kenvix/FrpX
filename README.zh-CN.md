@@ -238,7 +238,7 @@ quic = true
 
 ### 工程质量
 
-1913 个自动化测试，含真实 QUIC 栈握手、端到端集成、官方抓包密文解密回归；
+1968 个自动化测试，含真实 QUIC 栈握手、端到端集成、官方抓包密文解密回归；
 `cargo audit` 0 命中；发布产物附 `SHA256SUMS` + Ed25519 签名。仓库内有 4 个可复现的
 `cargo-fuzz` target（`config_toml`、`http_head`、`frp_v1_frame`、`frp_v2_frame`），
 CI 每轮每个跑 60 秒，失败时上传崩溃产物。
@@ -397,16 +397,17 @@ NFrp 可运行在官方 frp 的任一侧，双向实测通过：
 
 ## 质量保障
 
-<!-- test-ignored: windows=14 linux=11 -->
+<!-- test-ignored: windows=15 linux=12 -->
 ```bash
 cargo fmt --all -- --check                              # 格式
 cargo clippy --workspace --all-targets -- -D warnings   # 静态检查，0 告警
-cargo test --workspace                                  # 1913 通过 / 0 失败 / 14 ignored（Windows）/ 11（Linux）
+cargo test --workspace                                  # 1968 通过 / 0 失败 / 15 ignored（Windows）/ 12（Linux）
 ```
 
-ignored 数按平台不同：Windows 14 条（3 条需要管理员权限与 `wintun.dll` 的
-Wintun 设备测试、1 条手动微基准 `bench_vhost_lookup`，外加 10 条标了 `ignore` 的
-文档示例）；Linux 11 条（微基准 + 文档示例）。都不是被跳过的问题测试。
+ignored 数按平台不同：Windows 15 条（3 条需要管理员权限与 `wintun.dll` 的
+Wintun 设备测试、2 条手动微基准 `bench_vhost_lookup` 与 VNet 批量拆帧微基准，
+外加 10 条标了 `ignore` 的文档示例）；Linux 12 条（微基准 + 文档示例）。
+都不是被跳过的问题测试。
 
 CI 在每次 push / PR 上跑同样的三道门，外加三系统全量测试、两个 musl 目标交叉构建
 与端到端冒烟。

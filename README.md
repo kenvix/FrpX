@@ -272,7 +272,7 @@ wire format is then byte-for-byte identical to 0.6.x.
 
 ### Engineering quality
 
-1913 automated tests, including real QUIC stack handshakes, end-to-end
+1968 automated tests, including real QUIC stack handshakes, end-to-end
 integration, and decryption regressions against ciphertext captured from
 official frpc/frps; `cargo audit` reports zero hits; release artifacts ship
 with `SHA256SUMS` and an Ed25519 signature. The repository also carries four
@@ -472,17 +472,18 @@ Other things to note:
 
 ## Quality assurance
 
-<!-- test-ignored: windows=14 linux=11 -->
+<!-- test-ignored: windows=15 linux=12 -->
 ```bash
 cargo fmt --all -- --check                              # formatting
 cargo clippy --workspace --all-targets -- -D warnings   # static analysis, 0 warnings
-cargo test --workspace                                  # 1913 passed / 0 failed / 14 ignored (Windows) / 11 (Linux)
+cargo test --workspace                                  # 1968 passed / 0 failed / 15 ignored (Windows) / 12 (Linux)
 ```
 
-The ignored count differs by platform: Windows has 14 (3 Wintun device tests
-that need administrator rights and `wintun.dll`, one manual `bench_vhost_lookup`
-microbenchmark, plus 10 doc examples marked `ignore`); Linux has 11 (the
-microbenchmark plus the 10 doc examples). None of them are broken tests.
+The ignored count differs by platform: Windows has 15 (3 Wintun device tests
+that need administrator rights and `wintun.dll`, two manual microbenchmarks
+`bench_vhost_lookup` and `vnet` frame-cursor, plus 10 doc examples marked
+`ignore`); Linux has 12 (the microbenchmarks plus the 10 doc examples). None
+of them are broken tests.
 
 CI runs the same three gates on every push / PR, plus the full test suite on
 three operating systems, cross-builds for two musl targets, and an end-to-end

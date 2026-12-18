@@ -13,7 +13,7 @@
 ```bash
 cargo fmt --all -- --check                 # 格式
 cargo clippy --workspace --all-targets -- -D warnings   # 静态检查，当前 0 告警
-cargo test --workspace                     # 1913 个测试通过
+cargo test --workspace                     # 1968 个测试通过
 ```
 
 三项全绿才算过。CI 上跑的是同一组命令，参数一致，不存在"本地过了 CI 不过"。
@@ -26,34 +26,38 @@ cargo test --workspace                     # 1913 个测试通过
 
 | 目标 | 通过 | 忽略 |
 |---|---|---|
-| `nfrp-client` 单元测试 | 314 |  |
+| `nfrp-client` 单元测试 | 319 |  |
 | `nfrp-client` 开机自启端到端（真进程） | 2 |  |
 | `nfrp-client` 官方 frps WebSocket 互操作 | 1 |  |
 | `nfrp-client` Windows 调试栈溢出端到端 | 1 |  |
-| `nfrp-common` 单元测试（lib） | 849 | 3（Wintun 真机） |
+| `nfrp-client` verify tokenSource/TokenSourceExec | 3 |  |
+| `nfrp-common` 单元测试（lib） | 868 | 4（Wintun 真机 + 手动微基准） |
 | `nfrp-common` OIDC 空 sub 身份 | 5 |  |
 | `nfrp-common` 集成测试（OIDC） | 13 |  |
+| `nfrp-common` OIDC 空 sub 身份回显 | 6 |  |
 | `nfrp-common` 线协议 golden（字节字面量） | 5 |  |
 | `nfrp-common` 属性测试（proptest） | 6 |  |
 | `nfrp-common` QUIC P-521 | 1 |  |
 | `nfrp-common` TLS P-521 | 5 |  |
 | `nfrp-common` scoped IPv6 TLS | 1 |  |
-| `nfrp-server` 单元测试（lib） | 603 | 1（手动微基准） |
+| `nfrp-common` VNet frame cursor | 1 |  |
+| `nfrp-server` 单元测试（lib） | 623 | 1（手动微基准） |
 | `nfrp-server` 单元测试（bin） | 39 |  |
-| `nfrp-server` 端到端集成测试 | 42 |  |
+| `nfrp-server` 端到端集成测试 | 43 |  |
 | `nfrp-server` 访客长名拒绝 | 4 |  |
 | `nfrp-server` NLink 端到端 | 19 |  |
 | `nfrp-server` QUIC 握手超时 | 1 |  |
 | 文档测试（common） | 2 | 5 |
 | 文档测试（server） | 0 | 5 |
-| **合计** | **1913** | **14**（Windows）/ **11**（Linux） |
+| **合计** | **1968** | **15**（Windows）/ **12**（Linux） |
 
-<!-- test-ignored: windows=14 linux=11 -->
+<!-- test-ignored: windows=15 linux=12 -->
 
-**关于 ignored 数**：Windows 的 14 条 = 3 条**需要管理员权限与 `wintun.dll`** 的
+**关于 ignored 数**：Windows 的 15 条 = 3 条**需要管理员权限与 `wintun.dll`** 的
 Wintun 设备测试（所在模块是 `#![cfg(target_os = "windows")]`，Linux 根本不编译）
-+ 1 条 `server` 的手动微基准（`bench_vhost_lookup`，`--release --ignored --nocapture`）
-+ 10 条文档示例里明确标注 `ignore` 的代码块；Linux 只有后两类共 11 条（不是失败/
++ 2 条手动微基准（`server` 的 `bench_vhost_lookup`，`--release --ignored --nocapture`；
+  `common` 的 `微基准_批量拆帧_游标与_take_frame`）
++ 10 条文档示例里明确标注 `ignore` 的代码块；Linux 只有后两类共 12 条（不是失败/
 被跳过的问题测试）。Wintun 真机测试在有权限的环境里可以用 `cargo test -- --ignored`
 单独跑。
 

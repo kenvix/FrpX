@@ -266,7 +266,7 @@ wire format は 0.6.x とバイト単位で同一になります。
 
 ### エンジニアリング品質
 
-自動テスト 1913 件を通過。実際の QUIC スタックのハンドシェイク、エンドツーエンド
+自動テスト 1968 件を通過。実際の QUIC スタックのハンドシェイク、エンドツーエンド
 統合、公式 frpc/frps から取得した暗号文に対する復号回帰を含みます。
 `cargo audit` の検出はゼロ。リリース成果物には `SHA256SUMS` と Ed25519 署名を
 添付しています。リポジトリには再現可能な `cargo-fuzz` target が 4 つ
@@ -464,17 +464,17 @@ wire magic とバージョン文字列、パッケージ内の `frps` / `frpc` �
 
 ## 品質保証
 
-<!-- test-ignored: windows=14 linux=11 -->
+<!-- test-ignored: windows=15 linux=12 -->
 ```bash
 cargo fmt --all -- --check                              # フォーマット
 cargo clippy --workspace --all-targets -- -D warnings   # 静的解析、警告 0
-cargo test --workspace                                  # 1913 通過 / 0 失敗 / 14 ignored（Windows）/ 11（Linux）
+cargo test --workspace                                  # 1968 通過 / 0 失敗 / 15 ignored（Windows）/ 12（Linux）
 ```
 
-ignored の件数はプラットフォームで異なります。Windows は 14 件（管理者権限と
+ignored の件数はプラットフォームで異なります。Windows は 15 件（管理者権限と
 `wintun.dll` が必要な Wintun テスト 3 件、手動マイクロベンチ `bench_vhost_lookup`
-1 件、`ignore` 指定のドキュメント例 10 件）、Linux は 11 件（マイクロベンチと
-ドキュメント例）です。壊れたテストを飛ばしているのではありません。
+と VNet フレームカーソル各 1 件、`ignore` 指定のドキュメント例 10 件）、Linux は
+12 件（マイクロベンチとドキュメント例）です。壊れたテストを飛ばしているのではありません。
 
 CI は push / PR のたびに同じ 3 つのゲートを実行し、さらに 3 つの OS での
 全テスト、2 つの musl ターゲットへのクロスビルド、エンドツーエンドの
