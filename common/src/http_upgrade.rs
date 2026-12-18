@@ -320,7 +320,7 @@ where
             .map(str::trim)
             .filter(|v| !v.is_empty())
             .collect();
-        if !versions.is_empty() && !versions.iter().any(|v| *v == "13") {
+        if !versions.is_empty() && !versions.contains(&"13") {
             respond_error(&mut stream, 426, "Upgrade Required", write_timeout).await?;
             return Err(HttpUpgradeError::Handshake(format!(
                 "不支持的 Sec-WebSocket-Version：{}",

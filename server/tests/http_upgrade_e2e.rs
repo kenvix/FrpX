@@ -139,14 +139,13 @@ async fn register_proxy(conn: &mut FrpConn, proxy: NewProxy) -> NewProxyResp {
         .await
         .expect("发送 NewProxy");
     loop {
-        match conn
+        if let FrpMessage::NewProxyResp(resp) = conn
             .recv_msg()
             .await
             .expect("读取服务端消息")
             .expect("连接未关闭")
         {
-            FrpMessage::NewProxyResp(resp) => return resp,
-            _ => {}
+            return resp;
         }
     }
 }

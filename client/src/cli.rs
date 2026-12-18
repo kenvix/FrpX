@@ -123,7 +123,8 @@ pub(crate) struct Cli {
     pub(crate) disable_log_color: Option<bool>,
 
     /// 覆盖配置里的线协议（frp-v2 / nfrp）；single-proxy 命令下也接受官方
-    /// `-p/--protocol` 的传输协议值（tcp / kcp / quic / websocket / wss）
+    /// `-p/--protocol` 的传输协议值（tcp / kcp / quic / websocket / wss /
+    /// http-upgrade / http-upgrade-tls）
     #[arg(short = 'p', long, value_name = "PROTOCOL", global = true)]
     pub(crate) protocol: Option<String>,
 
@@ -666,10 +667,21 @@ fn base_config_map(cli: &Cli) -> Result<Map<String, Value>> {
         let normalized = protocol.trim().to_ascii_lowercase();
         // 官方 single-proxy 的 `-p/--protocol` 是传输协议；NFrp 的根级
         // `--protocol` 历史上是线协议。single-proxy 下两种都接受：传输协议
-        // 名（tcp/kcp/quic/websocket/wss）走官方语义，其余走线协议。
+        // 名（tcp/kcp/quic/websocket/wss/http-upgrade/http-upgrade-tls）走官方
+        // 语义，其余走线协议。
         if matches!(
             normalized.as_str(),
-            "tcp" | "kcp" | "quic" | "websocket" | "wss"
+            "tcp"
+                | "kcp"
+                | "quic"
+                | "websocket"
+                | "wss"
+                | "http-upgrade"
+                | "http-upgrade-tls"
+                | "httpupgrade"
+                | "httpupgradetls"
+                | "http_upgrade"
+                | "http_upgrade_tls"
         ) {
             transport.insert("protocol".to_string(), json!(normalized));
         } else {
@@ -1553,6 +1565,21 @@ mod tests {
         let cfg = parse_client(&json).unwrap();
         assert_eq!(cfg.transport_protocol, "quic");
         assert_eq!(cfg.protocol, Protocol::FrpV1);
+
+        for protocol in ["http-upgrade", "http-upgrade-tls", "httpupgrade"] {
+            let hu =
+                Cli::try_parse_from(["nfrp-client", "tcp", "-n", "t", "-p", protocol]).unwrap();
+            let json = hu
+                .command
+                .as_ref()
+                .unwrap()
+                .single_proxy_config_json(&hu)
+                .unwrap()
+                .unwrap();
+            let cfg = parse_client(&json).unwrap();
+            assert_eq!(cfg.transport_protocol, protocol);
+            assert!(cfg.http_upgrade_enabled(), "{protocol}");
+        }
 
         let wire = Cli::try_parse_from(["nfrp-client", "tcp", "-n", "t", "-p", "frp-v2"]).unwrap();
         let json = wire
