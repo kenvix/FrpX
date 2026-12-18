@@ -66,9 +66,10 @@ Status legend:
      `/api/serverinfo`, `/api/proxy/{type}[/{name}]`, `/api/proxies/{name}`,
      `/api/traffic/{name}`, `/api/clients[/{key}]`, `DELETE /api/proxies`, and
      `/api/v2/{users,system/info,system/prune,clients/{key},proxies/{name}[/traffic]}`
-     now exist. Caveats: v2 list paths default to NFRP's envelope unless
-     `?format=official`; no per-proxy traffic/timestamps or offline stats;
-     writes require NFRP CSRF headers; see §8.1.
+     now exist. Round 25 (`3c6e1c9`, `ebcc773`) added per-proxy traffic /
+     timestamps / offline stats and made the official v2 list envelope the
+     default (`?format=nfrp` or `?all=1` keeps NFRP's native shape); writes
+     still require NFRP CSRF headers; see §8.1.
   2. ~~**Official client admin API absent**~~ — **fixed** in `5b24a05` +
      `02e5ae2`: `/api/reload`, `/api/config` GET/PUT,
      `/api/proxy/{name}/config`, `/api/visitor/{name}/config`, and
@@ -732,10 +733,12 @@ Reload semantics/caveats (from `client/src/reload.rs` header):
   `verifyServerCert` alias, `allow_insecure_*` escape hatches, custom NFRP API
   paths and multiple new `nfrp_*` metrics.
 * **Admin API compatibility mode**: NFRP now serves both its native dashboard
-  API and official-compatible routes. Native v2 list endpoints still require
-  explicit enumeration (`?all=1` / page) and return the NFRP envelope by default;
-  official-compatible list shape requires `?format=official`. Write endpoints
-  retain NFRP CSRF headers. See G9 / §8 for the residual caveats.
+  API and official-compatible routes. `/api/v2/clients` and `/api/v2/proxies`
+  default to the official envelope; the native NFRP shape is selected with
+  `?format=nfrp` / `?envelope=nfrp` (plus `all=1` or a filter) or native
+  parameters (`all`, `page_size`, `client`), and native full enumeration still
+  requires `all=1`. Write endpoints retain NFRP CSRF headers. See G9 / §8 for
+  the residual caveats.
 
 ### 10.3 Verification caveats
 
