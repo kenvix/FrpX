@@ -74,12 +74,30 @@ type Lpcwstr = *const u16;
 
 const ERROR_NO_MORE_ITEMS: Dword = 259;
 const ERROR_BUFFER_OVERFLOW: Dword = 111;
+/// `WintunReceivePacket` 遇到损坏的环形缓冲项时返回的错误码。
+const ERROR_INVALID_DATA: Dword = 13;
+/// `WintunReceivePacket` / `WintunAllocateSendPacket` 在会话终止时返回的错误码。
+const ERROR_HANDLE_EOF: Dword = 38;
 const INFINITE: Dword = 0xFFFF_FFFF;
 const LOAD_WITH_ALTERED_SEARCH_PATH: Dword = 0x0000_0008;
 const WAIT_OBJECT_0: Dword = 0;
 
 /// Wintun 会话环形缓冲的大小（4 MiB，WireGuard 官方示例的量级）。
 const SESSION_RING_BYTES: u32 = 0x40_0000;
+
+/// Wintun 对单个 IP 包的长度上限（`wintun.h`：`WINTUN_MAX_IP_PACKET_SIZE 0xFFFF`）。
+///
+/// 它和共享的 [`MAX_IP_PACKET`]（65536）**不是**同一个概念：后者只是读缓冲与
+/// 批次容量的保守取整（IPv4 `Total Length` 是 16 位且**包含**头部，所以合法
+/// IPv4 包最大是 65535）。`WintunAllocateSendPacket` 的契约是
+/// `PacketSize <= WINTUN_MAX_IP_PACKET_SIZE`；Wintun 0.14.x 的驱动在
+/// `PacketSize > 0xFFFF` 时会直接 `break` 退出整个接收循环并把 `Ring->Head`
+/// 写成 `MAXULONG`，之后该 session 的所有发送都返回 `ERROR_HANDLE_EOF`(38)。
+/// 因此发送前必须按这个上限校验，不能拿 `MAX_IP_PACKET` 当写上限。
+const WINTUN_MAX_IP_PACKET_SIZE: usize = 0xFFFF;
+
+// 读缓冲（MAX_IP_PACKET）必须能容下 Wintun 允许的最大包；两者故意不同值。
+const _: () = assert!(MAX_IP_PACKET >= WINTUN_MAX_IP_PACKET_SIZE);
 
 /// RX 队列的**字节**预算，而不是条目数。
 ///
@@ -286,6 +304,37 @@ impl OverflowRetry {
 }
 
 // ---------------------------------------------------------------------------
+// 读线程错误处置
+// ---------------------------------------------------------------------------
+
+/// `WintunReceivePacket` 返回 NULL 时，读线程按错误码决定下一步。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReceiveErrorKind {
+    /// 环已取空（`ERROR_NO_MORE_ITEMS`）：回去等 `read_event`，不是错误。
+    Empty,
+    /// 会话终止（`ERROR_HANDLE_EOF`）：读线程应退出，上层需重建会话。
+    SessionEnded,
+    /// 其它错误（如 `ERROR_INVALID_DATA` 单个环项损坏，或未知错误码）：
+    /// 先告警并重试，给驱动一个自愈窗口；连续失败才退出。
+    Recoverable,
+}
+
+fn classify_receive_error(code: Dword) -> ReceiveErrorKind {
+    match code {
+        ERROR_NO_MORE_ITEMS => ReceiveErrorKind::Empty,
+        ERROR_HANDLE_EOF => ReceiveErrorKind::SessionEnded,
+        _ => ReceiveErrorKind::Recoverable,
+    }
+}
+
+/// 读线程遇到可恢复的 `WintunReceivePacket` 错误时最多重试多少次。
+///
+/// 每次间隔 [`OVERFLOW_RETRY_DELAY`]（1 ms），即最多约 32 ms 的自愈窗口。
+/// Wintun 0.14.1 在 `ERROR_INVALID_DATA` 时不会推进环头，持续损坏时重试
+/// 不会成功；有限重试只覆盖偶发/瞬态错误，仍失败就退出，交给上层重建。
+const RX_ERROR_RETRIES: u32 = 32;
+
+// ---------------------------------------------------------------------------
 // Wintun 函数表
 // ---------------------------------------------------------------------------
 
@@ -436,6 +485,9 @@ unsafe impl Send for Tun {}
 impl Tun {
     /// 创建设备（不配地址；地址由调用方随后用 [`Self::set_address`] 配）。
     pub fn create(name: &str, mtu: u32) -> anyhow::Result<Self> {
+        if mtu > WINTUN_MAX_IP_PACKET_SIZE as u32 {
+            anyhow::bail!("Wintun MTU {mtu} 超过单包上限 {WINTUN_MAX_IP_PACKET_SIZE}（0xFFFF）");
+        }
         let api = WintunApi::load()?;
 
         // 名字留空就给个默认名。Wintun 的名字是**适配器显示名**，
@@ -529,15 +581,28 @@ impl Tun {
                                 0,
                             )
                         };
-                        // WAIT_OBJECT_0 + 0 = stop_event
-                        if r == WAIT_OBJECT_0 {
-                            break;
-                        }
-                        if r == u32::MAX {
-                            // 等待失败：退出线程（Drop 里会收拾句柄）
-                            break;
+                        match r {
+                            // WAIT_OBJECT_0 + 0 = stop_event
+                            WAIT_OBJECT_0 => break,
+                            // WAIT_OBJECT_0 + 1 = read_event：有数据可读
+                            x if x == WAIT_OBJECT_0 + 1 => {}
+                            u32::MAX => {
+                                // 等待失败（句柄失效等）：记录原因后退出，
+                                // Drop 里会收拾句柄。
+                                let e = last_error();
+                                tracing::warn!(error = ?e, "Wintun 读线程等待事件失败，退出");
+                                break;
+                            }
+                            other => {
+                                tracing::warn!(
+                                    wait_result = other,
+                                    "Wintun 读线程等待事件返回意外结果，退出"
+                                );
+                                break;
+                            }
                         }
                         // 把环形缓冲里现有的包全部取走
+                        let mut receive_errors: u32 = 0;
                         loop {
                             // 仍有流量时也要能及时退出（旧实现只在 wait 返回后看
                             // stop_event，连续收包时 teardown 可能等很久）。
@@ -548,12 +613,42 @@ impl Tun {
                             let pkt = unsafe { (api.receive_packet)(session, &mut size) };
                             if pkt.is_null() {
                                 let e = unsafe { GetLastError() };
-                                if e == ERROR_NO_MORE_ITEMS {
-                                    break; // 取完了，回去等事件
+                                match classify_receive_error(e) {
+                                    // 取完了，回去等事件
+                                    ReceiveErrorKind::Empty => break,
+                                    // 会话终止：这是读线程正常的结束条件之一
+                                    ReceiveErrorKind::SessionEnded => {
+                                        tracing::info!(error = e, "Wintun 会话已结束，读线程退出");
+                                        return;
+                                    }
+                                    // 损坏包/未知错误：先重试几次，不能因为单个
+                                    // 坏包就让整个读线程无声退出（退出后
+                                    // poll_read 只会一直返回 BrokenPipe）。
+                                    ReceiveErrorKind::Recoverable => {
+                                        receive_errors = receive_errors.saturating_add(1);
+                                        let corrupt_ring = e == ERROR_INVALID_DATA;
+                                        if receive_errors > RX_ERROR_RETRIES {
+                                            tracing::warn!(
+                                                error = e,
+                                                corrupt_ring,
+                                                attempts = receive_errors,
+                                                "WintunReceivePacket 持续失败，读线程退出"
+                                            );
+                                            return;
+                                        }
+                                        tracing::warn!(
+                                            error = e,
+                                            corrupt_ring,
+                                            attempt = receive_errors,
+                                            max_attempts = RX_ERROR_RETRIES,
+                                            "WintunReceivePacket 返回错误，稍后重试"
+                                        );
+                                        std::thread::sleep(OVERFLOW_RETRY_DELAY);
+                                        continue;
+                                    }
                                 }
-                                // 其它错误（会话已结束）也退出
-                                return;
                             }
+                            receive_errors = 0;
                             let len = size as usize;
                             if len == 0 {
                                 unsafe { (api.release_receive_packet)(session, pkt) };
@@ -800,6 +895,14 @@ impl Tun {
     pub fn rx_queue_limit_bytes(&self) -> usize {
         self.rx_budget.limit()
     }
+
+    /// 后台读线程是否已经退出。
+    ///
+    /// 退出后 `rx` 通道关闭，`poll_read` 会一直返回 BrokenPipe；上层重连时
+    /// 应丢弃这个 `Tun` 并重建适配器/会话，而不是复用已经失效的读路径。
+    pub fn reader_exited(&self) -> bool {
+        self.reader.as_ref().is_none_or(|h| h.is_finished())
+    }
 }
 
 impl Drop for Tun {
@@ -861,6 +964,25 @@ impl AsyncRead for Tun {
     }
 }
 
+/// 校验准备交给 Wintun 的一个 IP 包长度。
+///
+/// 空包由 `poll_write` 按 `AsyncWrite` 约定直接返回 `Ok(0)`，不会走到这里。
+/// 超过 [`WINTUN_MAX_IP_PACKET_SIZE`] 时必须在 `WintunAllocateSendPacket`
+/// 之前拒绝：Wintun 0.14.x 的 DLL 会照常接受 65536 的分配，但驱动
+/// `TunProcessReceiveData` 见到 `PacketSize > 0xFFFF` 会直接 `break` 退出
+/// 整个接收循环（并把 `Ring->Head` 写成 `MAXULONG`），之后所有发送都返回
+/// `ERROR_HANDLE_EOF`(38)，直到重建 session。返回 `InvalidData` 让上层可以
+/// 按"坏包"丢弃并继续，而不是当成断线。
+fn validate_send_len(len: usize) -> io::Result<()> {
+    if len > WINTUN_MAX_IP_PACKET_SIZE {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("IP 包 {len} 字节，超过 Wintun 单包上限 {WINTUN_MAX_IP_PACKET_SIZE}（0xFFFF）"),
+        ));
+    }
+    Ok(())
+}
+
 impl AsyncWrite for Tun {
     fn poll_write(
         self: Pin<&mut Self>,
@@ -870,11 +992,15 @@ impl AsyncWrite for Tun {
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        if buf.len() > MAX_IP_PACKET {
-            return Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("IP 包 {} 字节，超过上限 {MAX_IP_PACKET}", buf.len()),
-            )));
+        if let Err(e) = validate_send_len(buf.len()) {
+            // 必须在 WintunAllocateSendPacket 之前挡住：Wintun 0.14.x 接受
+            // 65536 的分配，但驱动会因此退出接收线程（见常量说明）。
+            tracing::warn!(
+                len = buf.len(),
+                limit = WINTUN_MAX_IP_PACKET_SIZE,
+                "IP 包超过 Wintun 单包上限，拒绝发送：{e}"
+            );
+            return Poll::Ready(Err(e));
         }
 
         let this = self.get_mut();
@@ -1016,6 +1142,179 @@ mod tests {
         let w = wide("虚拟网卡");
         assert_eq!(w.last(), Some(&0));
         assert_eq!(&w[..4], &[0x865A, 0x62DF, 0x7F51, 0x5361]);
+    }
+
+    /// 发送上限必须是 Wintun 的 `WINTUN_MAX_IP_PACKET_SIZE` = 0xFFFF，而不是
+    /// 共享读缓冲常量 `MAX_IP_PACKET` = 65536：差 1 字节就会让 0.14.x 驱动
+    /// 退出接收线程，之后所有发送 `ERROR_HANDLE_EOF`(38)。
+    #[test]
+    fn wintun_单包上限固定为_0xffff() {
+        assert_eq!(WINTUN_MAX_IP_PACKET_SIZE, 0xFFFF);
+        assert_eq!(WINTUN_MAX_IP_PACKET_SIZE, 65535);
+        assert_eq!(ERROR_INVALID_DATA, 13);
+        assert_eq!(ERROR_HANDLE_EOF, 38);
+        assert!(
+            MAX_IP_PACKET >= WINTUN_MAX_IP_PACKET_SIZE,
+            "读缓冲必须装得下 Wintun 允许的最大包"
+        );
+
+        // 65535 是合法上限；65536 起必须拒绝。
+        validate_send_len(65535).expect("65535 是 Wintun 允许的最大包");
+        for bad in [65536usize, 65537, 70_000, usize::MAX] {
+            let e = validate_send_len(bad).expect_err("超过 0xFFFF 必须拒绝");
+            assert_eq!(e.kind(), io::ErrorKind::InvalidData, "bad={bad}");
+            let msg = e.to_string();
+            assert!(
+                msg.contains("65535") && msg.contains("0xFFFF"),
+                "错误信息要同时给出十进制和十六进制上限：{msg}"
+            );
+        }
+        // 小包与空包都放行（空包由 poll_write 单独按 Ok(0) 处理）。
+        for ok in [0usize, 1, 20, 1400, 65_534] {
+            validate_send_len(ok).unwrap_or_else(|e| panic!("{ok} 应通过：{e}"));
+        }
+    }
+
+    /// 读线程错误分类：只有环空/会话终止是正常错误；其余必须进入
+    /// "告警 + 有限重试"分支，不能像旧实现那样一律静默退出。
+    #[test]
+    fn 读线程错误码分类() {
+        assert_eq!(
+            classify_receive_error(ERROR_NO_MORE_ITEMS),
+            ReceiveErrorKind::Empty
+        );
+        assert_eq!(
+            classify_receive_error(ERROR_HANDLE_EOF),
+            ReceiveErrorKind::SessionEnded
+        );
+        for code in [ERROR_INVALID_DATA, 0, 5, 87, ERROR_BUFFER_OVERFLOW] {
+            assert_eq!(
+                classify_receive_error(code),
+                ReceiveErrorKind::Recoverable,
+                "code={code} 应走有限重试而非静默退出"
+            );
+        }
+    }
+
+    /// 直接锁住 `poll_write` 的边界：65536 在任何 Wintun FFI（尤其是
+    /// `WintunAllocateSendPacket`）之前被拒；65535 会恰好分配并发送一次。
+    /// 用假函数表构造 `Tun`（所有 FFI 都是本地桩函数），不需要真设备。
+    #[test]
+    fn poll_write_65536_不调用_wintun_而_65535_可以发送() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::Mutex;
+
+        static ALLOC_CALLS: AtomicUsize = AtomicUsize::new(0);
+        static SEND_CALLS: AtomicUsize = AtomicUsize::new(0);
+        static ALLOC_SIZES: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+        static mut SEND_BUF: [u8; WINTUN_MAX_IP_PACKET_SIZE] = [0; WINTUN_MAX_IP_PACKET_SIZE];
+
+        unsafe extern "system" fn create_adapter(
+            _: Lpcwstr,
+            _: Lpcwstr,
+            _: *const Guid,
+        ) -> *mut c_void {
+            std::ptr::null_mut()
+        }
+        unsafe extern "system" fn close_adapter(_: *mut c_void) {}
+        unsafe extern "system" fn start_session(_: *mut c_void, _: Dword) -> *mut c_void {
+            std::ptr::null_mut()
+        }
+        unsafe extern "system" fn end_session(_: *mut c_void) {}
+        unsafe extern "system" fn get_read_wait_event(_: *mut c_void) -> Handle {
+            std::ptr::null_mut()
+        }
+        unsafe extern "system" fn receive_packet(_: *mut c_void, _: *mut Dword) -> *mut u8 {
+            std::ptr::null_mut()
+        }
+        unsafe extern "system" fn release_receive_packet(_: *mut c_void, _: *const u8) {}
+        unsafe extern "system" fn allocate_send_packet(_: *mut c_void, size: Dword) -> *mut u8 {
+            ALLOC_CALLS.fetch_add(1, Ordering::SeqCst);
+            ALLOC_SIZES.lock().unwrap().push(size as usize);
+            std::ptr::addr_of_mut!(SEND_BUF).cast::<u8>()
+        }
+        unsafe extern "system" fn send_packet(_: *mut c_void, _: *const u8) {
+            SEND_CALLS.fetch_add(1, Ordering::SeqCst);
+        }
+
+        let api = Arc::new(WintunApi {
+            module: std::ptr::null_mut(),
+            create_adapter,
+            close_adapter,
+            start_session,
+            end_session,
+            get_read_wait_event,
+            receive_packet,
+            release_receive_packet,
+            allocate_send_packet,
+            send_packet,
+        });
+        let (_tx, rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let mut tun = Tun {
+            api,
+            adapter: std::ptr::null_mut(),
+            session: std::ptr::null_mut(),
+            stop_event: std::ptr::null_mut(),
+            name: "NFRP-TEST-FAKE".to_string(),
+            mtu: 1400,
+            rx,
+            rx_budget: Arc::new(RxBudget::new(RX_QUEUE_BYTES)),
+            retry: OverflowRetry::default(),
+            _timer_resolution: None,
+            reader: None,
+        };
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+
+        // 65536：旧实现会把它交给 WintunAllocateSendPacket；0.14.x 驱动会
+        // 因此退出接收线程。现在必须在任何 FFI 调用之前返回 InvalidData。
+        let too_big = vec![0x45u8; 65536];
+        match Pin::new(&mut tun).poll_write(&mut cx, &too_big) {
+            Poll::Ready(Err(e)) => {
+                assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+                let msg = e.to_string();
+                assert!(msg.contains("65535") && msg.contains("0xFFFF"), "{msg}");
+            }
+            Poll::Ready(Ok(n)) => panic!("65536 应被拒，却接受了 {n} 字节"),
+            Poll::Pending => panic!("超过上限的包应立即报错，不该等发送环空间"),
+        }
+        assert_eq!(
+            ALLOC_CALLS.load(Ordering::SeqCst),
+            0,
+            "超限包不能调用 WintunAllocateSendPacket"
+        );
+        assert_eq!(
+            SEND_CALLS.load(Ordering::SeqCst),
+            0,
+            "超限包不能调用 WintunSendPacket"
+        );
+        assert!(ALLOC_SIZES.lock().unwrap().is_empty());
+
+        // 65535：边界值必须被接受，且只分配/发送一次、长度不截断。
+        let max = vec![0x45u8; 65535];
+        match Pin::new(&mut tun).poll_write(&mut cx, &max) {
+            Poll::Ready(Ok(n)) => assert_eq!(n, 65535),
+            Poll::Ready(Err(e)) => panic!("65535 应被接受：{e}"),
+            Poll::Pending => panic!("65535 不应 Pending"),
+        }
+        assert_eq!(ALLOC_CALLS.load(Ordering::SeqCst), 1);
+        assert_eq!(SEND_CALLS.load(Ordering::SeqCst), 1);
+        assert_eq!(*ALLOC_SIZES.lock().unwrap(), vec![65535]);
+
+        // reader 为 None（等价于读线程已结束）时 reader_exited 应为 true。
+        assert!(tun.reader_exited());
+    }
+
+    /// MTU 同样不得超过 Wintun 的单包上限；校验发生在加载 wintun.dll 之前，
+    /// 所以无 DLL 的环境也能稳定跑到。
+    #[test]
+    fn 创建时拒绝超过_65535_的_mtu() {
+        let err = match Tun::create("NFRP-TEST-MTU", 65536) {
+            Ok(_) => panic!("MTU 65536 应被拒绝"),
+            Err(e) => e,
+        };
+        let msg = err.to_string();
+        assert!(msg.contains("MTU"), "{msg}");
+        assert!(msg.contains("65535") && msg.contains("0xFFFF"), "{msg}");
     }
 
     /// 字节预算：预留到正好上限可以，再多 1 字节就拒绝；释放后可复用。
