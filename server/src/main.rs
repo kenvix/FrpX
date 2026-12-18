@@ -678,8 +678,11 @@ fn wildcard_and_specific_can_coexist_on(
 /// * FreeBSD / NetBSD / OpenBSD / DragonFly（默认 `net.inet6.ip6.v6only = 1`）：
 ///   `::` 只占 IPv6，可与同端口 IPv4 通配/具体地址共存（Round 20）。
 ///
-/// 其它域名无法静态解析；只对 `localhost` 作确定判断（至少有一个回环地址，
-/// 通配会把本族回环占住）。
+/// 其它域名无法静态解析；`localhost` 也不当作“任意回环”，而是先按
+/// [`localhost_bind_ip_on`] 映射到该平台 resolver 的首个答案，再照普通具体
+/// 地址判断是否被通配覆盖（Round 21 extra）：Windows / macOS / BSD 的
+/// `localhost` 是 `::1`，`0.0.0.0` 并不覆盖它；Linux / WSL 的 `localhost`
+/// 是 `127.0.0.1`，`0.0.0.0` 与双栈 `::` 都覆盖它。
 fn wildcard_covers_on(platform: BindPlatform, wildcard: &str, other: &str) -> bool {
     use std::net::IpAddr;
     let Some(wc) = parse_bind_ip(wildcard) else {
@@ -688,10 +691,15 @@ fn wildcard_covers_on(platform: BindPlatform, wildcard: &str, other: &str) -> bo
     if !wc.is_unspecified() {
         return false;
     }
-    match (wc, parse_bind_ip(other)) {
+    let other_ip = match parse_bind_ip(other) {
+        Some(ip) => Some(ip),
+        None if other == "localhost" => Some(localhost_bind_ip_on(platform)),
+        None => None,
+    };
+    match (wc, other_ip) {
         (IpAddr::V4(_), Some(ip)) => ip.is_ipv4(),
         (IpAddr::V6(_), Some(ip)) => !matches!(platform, BindPlatform::BsdV6Only) || ip.is_ipv6(),
-        (_, None) => other == "localhost",
+        (_, None) => false,
     }
 }
 
@@ -724,8 +732,11 @@ fn wildcard_and_specific_conflict_on(platform: BindPlatform, a: &str, b: &str) -
 ///       `::` 双栈连 IPv4 一起覆盖，两个方向都冲突；
 ///     * FreeBSD / NetBSD / OpenBSD / DragonFly（v6only=1）：`::` 只占 IPv6，
 ///       与 IPv4 通配地址、IPv4 具体地址可同端口共存；同族通配 + 具体仍冲突。
-/// * `localhost` 与回环 IP 视为同一地址；其它域名无法静态确定，按不同地址
-///   处理（宁可让 bind 自己报冲突，也不误拒合法配置）。
+/// * `localhost` 只与它在当前平台实际解析到的**首个**回环地址视为同一地址
+///   （[`localhost_bind_ip_on`]：Windows / macOS / BSD 为 `::1`，Linux / WSL
+///   为 `127.0.0.1`）；同端口另一个回环地址或同族其它具体地址不冲突
+///   （Round 21 extra）。其它域名无法静态确定，按不同地址处理（宁可让 bind
+///   自己报冲突，也不误拒合法配置）。
 ///
 /// `earlier` / `later` 的先后只在 WSL1 的 UDP 上有意义：调用方必须按
 /// **真实 bind 顺序**传入（见 [`validate`] 里的 `udp_ports`）。
@@ -743,11 +754,12 @@ fn bind_hosts_overlap_on(
     if a == b {
         return true;
     }
-    let same_address = match (parse_bind_ip(&a), parse_bind_ip(&b)) {
+    let same_address = match (
+        resolved_bind_ip_on(platform, &a),
+        resolved_bind_ip_on(platform, &b),
+    ) {
         (Some(ia), Some(ib)) => ia == ib,
-        (Some(ip), None) => hostname_overlaps_ip(&b, ip),
-        (None, Some(ip)) => hostname_overlaps_ip(&a, ip),
-        (None, None) => false,
+        _ => false,
     };
     if same_address {
         return true;
@@ -776,8 +788,34 @@ fn bind_hosts_overlap(earlier: &str, later: &str, transport: ListenerTransport) 
     bind_hosts_overlap_on(current_bind_platform(), earlier, later, transport)
 }
 
-fn hostname_overlaps_ip(hostname: &str, ip: std::net::IpAddr) -> bool {
-    hostname == "localhost" && ip.is_loopback()
+/// `localhost` 在 `platform` 上默认解析到的**第一个**回环地址。
+///
+/// `startup.rs` 走 [`nfrp_common::util::resolve_addr`]（`tokio::net::lookup_host`），
+/// 只取 resolver 的首个答案；因此 `localhost` 实际只占用一个具体地址：
+/// * Windows：`getaddrinfo("localhost")` 把 `::1` 排在前面；本机
+///   `TcpListener::bind("localhost:0")` 也落在 `[::1]`（Round 21 extra 实测）。
+///   此时 `127.0.0.1` 是另一个可同端口 bind 的具体地址；
+/// * macOS / *BSD：默认 hosts 加 RFC 6724 排序同样是 IPv6 在前（`::1`）；
+/// * Linux / WSL1 / WSL2：glibc 按 `/etc/hosts` 返回 `127.0.0.1` 在前；WSL1
+///   虽然是 Windows 套接字栈，但名字解析仍由 Linux 用户态完成。
+///
+/// 预检仍不做任意域名解析；若用户改过 hosts / `gai.conf` / 解析器顺序，
+/// 这里只能按系统默认顺序近似。该取舍与预检的其它域名处理一致。
+fn localhost_bind_ip_on(platform: BindPlatform) -> std::net::IpAddr {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    match platform {
+        BindPlatform::Windows | BindPlatform::MacOsLike | BindPlatform::BsdV6Only => {
+            IpAddr::V6(Ipv6Addr::LOCALHOST)
+        }
+        BindPlatform::Wsl1 | BindPlatform::LinuxLike => IpAddr::V4(Ipv4Addr::LOCALHOST),
+    }
+}
+
+/// 用于“是否同一个具体地址”比较的地址：IP 字面量走 [`parse_bind_ip`]；
+/// 字面 `localhost` 映射成平台首答；其它域名不解析，返回 `None`（按不同地址
+/// 处理，让实际 bind 决定）。
+fn resolved_bind_ip_on(platform: BindPlatform, host: &str) -> Option<std::net::IpAddr> {
+    parse_bind_ip(host).or_else(|| (host == "localhost").then(|| localhost_bind_ip_on(platform)))
 }
 
 /// 按列表顺序比较：`listeners[i]` 先 bind、`listeners[i + 1..]` 后 bind。
@@ -1485,19 +1523,29 @@ mod tests {
             "{e}"
         );
 
-        // 地址字符串不同（localhost vs 127.0.0.1）⇒ 不满足 mux 条件；
-        // 但两者同属回环，仍是同地址上的独立监听，必须报冲突。
+        // 地址字符串不同（localhost vs 127.0.0.1）⇒ 不满足 mux 条件。
+        // Round 21 extra：localhost 只占 resolver 的首个答案 —— Linux / WSL
+        // 是 127.0.0.1，同号仍冲突；Windows / macOS / BSD 是 ::1，与
+        // 127.0.0.1 是两个具体地址，同号可共存（真实 bind 见下方回归）。
         let mut c = cfg();
         c.bind_addr = "localhost".into();
         c.proxy_bind_addr = "127.0.0.1".into();
         c.vhost_http_port = Some(c.frp_bind_port());
-        let e = validate(&c)
-            .expect_err("地址不同不满足 mux 条件，同回环同号应冲突")
-            .to_string();
-        assert!(
-            e.contains("bind_port") && e.contains("vhost_http_port"),
-            "{e}"
-        );
+        if localhost_bind_ip_on(current_bind_platform()).is_ipv4() {
+            let e = validate(&c)
+                .expect_err("localhost 解析到 127.0.0.1 时，同回环同号应冲突")
+                .to_string();
+            assert!(
+                e.contains("bind_port") && e.contains("vhost_http_port"),
+                "{e}"
+            );
+        } else {
+            assert!(
+                validate(&c).is_ok(),
+                "localhost 解析到 ::1 时与 127.0.0.1 同号可分属两个回环族：{:?}",
+                validate(&c).err()
+            );
+        }
     }
 
     /// Round 15：显式 `0` 的可选监听端口等价于不启用（不参与冲突）；直接
@@ -1529,8 +1577,9 @@ mod tests {
     }
 
     /// Round 15：不同绑定地址上的同号端口是合法配置（官方 frps 与 Round 14
-    /// 之前的 NFRP 都能同时 bind）；只有同一地址（或 `localhost` 与回环 IP）
-    /// 才报冲突。覆盖审计给出的两个误拒样例与同地址反例。
+    /// 之前的 NFRP 都能同时 bind）；只有同一地址（`localhost` 按其平台首答
+    /// 地址参与比较，见 [`localhost_bind_ip_on`]）才报冲突。覆盖审计给出的
+    /// 两个误拒样例与同地址反例。
     ///
     /// Round 17/18/19：本测试里的「通配 + 具体」都是 **TCP** 监听 —— Windows、
     /// WSL1、macOS/BSD 允许共存；原生 Linux / WSL2 冲突（WSL2 实测，mio 的
@@ -1794,6 +1843,10 @@ mod tests {
             ("127.0.0.1", "::"),
             ("::1", "0.0.0.0"),
             ("0.0.0.0", "::"),
+            // Round 21 extra：WSL1 的 localhost 解析到 127.0.0.1，属于“具体
+            // 先、通配后”的合法方向。
+            ("localhost", "0.0.0.0"),
+            ("localhost", "::"),
         ] {
             assert!(
                 !bind_hosts_overlap_on(Wsl1, earlier, later, udp),
@@ -1815,8 +1868,8 @@ mod tests {
             );
         }
 
-        // macOS / Linux（v6only=0）：通配 + 具体两个方向都冲突；`::` 双栈
-        // 连 IPv4 也占住。
+        // macOS / Linux（v6only=0）：同族通配 + 具体两个方向都冲突；`::`
+        // 双栈连 IPv4 也占住。
         for platform in [MacOsLike, LinuxLike] {
             for (a, b) in [
                 ("0.0.0.0", "127.0.0.1"),
@@ -1827,14 +1880,27 @@ mod tests {
                 ("0.0.0.0", "::"),
                 ("::", "127.0.0.1"),
                 ("127.0.0.1", "::"),
-                ("0.0.0.0", "localhost"),
                 ("::", "localhost"),
+                ("localhost", "::"),
             ] {
                 assert!(
                     bind_hosts_overlap_on(platform, a, b, udp),
                     "{platform:?} UDP {a} -> {b} 应冲突"
                 );
             }
+        }
+        // `0.0.0.0` 只覆盖 IPv4：macOS 的 localhost 是 ::1（不被 IPv4 通配
+        // 覆盖，UDP 可与 ::1 同端口共存）；Linux 的 localhost 是 127.0.0.1
+        // （被 0.0.0.0 覆盖，仍冲突）。
+        for (a, b) in [("0.0.0.0", "localhost"), ("localhost", "0.0.0.0")] {
+            assert!(
+                bind_hosts_overlap_on(LinuxLike, a, b, udp),
+                "Linux UDP {a} -> {b} 应冲突（localhost = 127.0.0.1）"
+            );
+            assert!(
+                !bind_hosts_overlap_on(MacOsLike, a, b, udp),
+                "macOS UDP {a} -> {b} 应允许（localhost = ::1，0.0.0.0 不覆盖）"
+            );
         }
 
         // FreeBSD / NetBSD / OpenBSD / DragonFly（v6only=1）：`::` 只占 IPv6，
@@ -1847,6 +1913,9 @@ mod tests {
             ("0.0.0.0", "::1"),
             ("::1", "0.0.0.0"),
             ("127.0.0.1", "::1"),
+            // Round 21 extra：BSD 的 localhost 是 ::1，IPv4 通配不覆盖它。
+            ("0.0.0.0", "localhost"),
+            ("localhost", "0.0.0.0"),
         ] {
             assert!(
                 !bind_hosts_overlap_on(BsdV6Only, a, b, udp),
@@ -1858,8 +1927,8 @@ mod tests {
             ("127.0.0.1", "0.0.0.0"),
             ("::", "::1"),
             ("::1", "::"),
-            ("0.0.0.0", "localhost"),
             ("::", "localhost"),
+            ("localhost", "::"),
         ] {
             assert!(
                 bind_hosts_overlap_on(BsdV6Only, a, b, udp),
@@ -1901,6 +1970,209 @@ mod tests {
                 ));
             }
         }
+    }
+
+    /// Round 21 extra：`localhost` 只占用平台 resolver 的首个答案，不再与任意
+    /// 回环地址等同。Windows / macOS / BSD 上首答是 `::1`，所以同端口的
+    /// `127.0.0.1` 是另一个具体地址、可以共存；Linux / WSL1 / WSL2 上首答是
+    /// `127.0.0.1`，同端口的 `::1` 可以共存。`localhost` 与首答地址（及它
+    /// 自己）仍必须冲突，保证真正同地址的配置不被放行。
+    #[test]
+    fn localhost_matches_only_first_resolved_loopback_address() {
+        use BindPlatform::{BsdV6Only, LinuxLike, MacOsLike, Windows, Wsl1};
+        let ipv4: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+        let ipv6: std::net::IpAddr = "::1".parse().unwrap();
+        for (platform, first) in [
+            (Windows, ipv6),
+            (MacOsLike, ipv6),
+            (BsdV6Only, ipv6),
+            (Wsl1, ipv4),
+            (LinuxLike, ipv4),
+        ] {
+            assert_eq!(localhost_bind_ip_on(platform), first);
+            for transport in [ListenerTransport::Tcp, ListenerTransport::Udp] {
+                // 与首答地址同一个具体地址、或同名 ⇒ 仍冲突。
+                assert!(bind_hosts_overlap_on(
+                    platform,
+                    "localhost",
+                    &first.to_string(),
+                    transport
+                ));
+                assert!(bind_hosts_overlap_on(
+                    platform,
+                    &first.to_string(),
+                    "localhost",
+                    transport
+                ));
+                assert!(bind_hosts_overlap_on(
+                    platform,
+                    "localhost",
+                    "localhost",
+                    transport
+                ));
+                // 归一化后仍是 localhost（大小写不敏感）。
+                assert!(bind_hosts_overlap_on(
+                    platform,
+                    "LOCALHOST",
+                    "localhost",
+                    transport
+                ));
+                // 另一个回环族不共享具体地址 ⇒ 不冲突。
+                let other = if first.is_ipv4() { ipv6 } else { ipv4 };
+                assert!(!bind_hosts_overlap_on(
+                    platform,
+                    "localhost",
+                    &other.to_string(),
+                    transport
+                ));
+                assert!(!bind_hosts_overlap_on(
+                    platform,
+                    &other.to_string(),
+                    "localhost",
+                    transport
+                ));
+                // 同族其它地址也不冲突：localhost 从来不是 127.0.0.2。
+                assert!(!bind_hosts_overlap_on(
+                    platform,
+                    "localhost",
+                    "127.0.0.2",
+                    transport
+                ));
+                assert!(!bind_hosts_overlap_on(
+                    platform,
+                    "127.0.0.2",
+                    "localhost",
+                    transport
+                ));
+            }
+        }
+
+        // 固定审计给出的两个 Windows 对抗样例：localhost + 127.0.0.1 同号
+        // 必须放行；localhost + ::1 / localhost 同号仍必须拦住。
+        for transport in [ListenerTransport::Tcp, ListenerTransport::Udp] {
+            assert!(!bind_hosts_overlap_on(
+                Windows,
+                "localhost",
+                "127.0.0.1",
+                transport
+            ));
+            assert!(!bind_hosts_overlap_on(
+                Windows,
+                "127.0.0.1",
+                "localhost",
+                transport
+            ));
+            assert!(bind_hosts_overlap_on(
+                Windows,
+                "localhost",
+                "::1",
+                transport
+            ));
+            assert!(bind_hosts_overlap_on(
+                Windows,
+                "::1",
+                "localhost",
+                transport
+            ));
+        }
+        // Linux / WSL：localhost 是 127.0.0.1，与 127.0.0.2 可共存，
+        // 与 127.0.0.1 冲突。
+        for platform in [Wsl1, LinuxLike] {
+            for transport in [ListenerTransport::Tcp, ListenerTransport::Udp] {
+                assert!(bind_hosts_overlap_on(
+                    platform,
+                    "localhost",
+                    "127.0.0.1",
+                    transport
+                ));
+                assert!(bind_hosts_overlap_on(
+                    platform,
+                    "127.0.0.1",
+                    "localhost",
+                    transport
+                ));
+                assert!(!bind_hosts_overlap_on(
+                    platform,
+                    "localhost",
+                    "127.0.0.2",
+                    transport
+                ));
+                assert!(!bind_hosts_overlap_on(
+                    platform,
+                    "localhost",
+                    "::1",
+                    transport
+                ));
+            }
+        }
+    }
+
+    /// Round 21 extra：`validate()` 的端口冲突判定与解析首答同口径 ——
+    /// `bindAddr = localhost` 与同端口的 metrics / vhost 监听只有落在首答
+    /// 地址上才报冲突；落在另一个回环族上的等价配置必须放行。
+    #[test]
+    fn localhost_validation_keeps_same_address_conflicts_and_allows_other_family() {
+        let first = localhost_bind_ip_on(current_bind_platform());
+        let other = if first.is_ipv4() { "::1" } else { "127.0.0.1" };
+
+        // metrics：与 localhost 首答同地址同号 ⇒ 冲突。
+        let mut c = cfg();
+        c.bind_addr = "localhost".into();
+        c.metrics_server.addr = first.to_string();
+        c.metrics_server.port = c.frp_bind_port();
+        let e = validate(&c)
+            .expect_err("localhost 与首答地址上的 metrics 同号必须冲突")
+            .to_string();
+        assert!(
+            e.contains("bind_port") && e.contains("metricsServer.port"),
+            "冲突应点名 bind_port 与 metricsServer.port：{e}"
+        );
+
+        // metrics：另一个回环族同号 ⇒ 允许。
+        let mut c = cfg();
+        c.bind_addr = "localhost".into();
+        c.metrics_server.addr = other.into();
+        c.metrics_server.port = c.frp_bind_port();
+        assert!(
+            validate(&c).is_ok(),
+            "localhost 与另一个回环族 {other} 同号应允许：{:?}",
+            validate(&c).err()
+        );
+
+        // vhost：同首答地址同号（非 mux）⇒ 冲突。
+        let mut c = cfg();
+        c.bind_addr = "localhost".into();
+        c.proxy_bind_addr = first.to_string();
+        c.vhost_http_port = Some(c.frp_bind_port());
+        let e = validate(&c)
+            .expect_err("localhost 与首答地址上的 vhost 同号必须冲突")
+            .to_string();
+        assert!(
+            e.contains("bind_port") && e.contains("vhost_http_port"),
+            "冲突应点名 bind_port 与 vhost_http_port：{e}"
+        );
+
+        // vhost：另一个回环族同号 ⇒ 允许。
+        let mut c = cfg();
+        c.bind_addr = "localhost".into();
+        c.proxy_bind_addr = other.into();
+        c.vhost_http_port = Some(c.frp_bind_port());
+        assert!(
+            validate(&c).is_ok(),
+            "localhost 与另一个回环族 {other} 的 vhost 同号应允许：{:?}",
+            validate(&c).err()
+        );
+
+        // localhost 从不解析到 127.0.0.2，任何平台都不与它冲突。
+        let mut c = cfg();
+        c.bind_addr = "localhost".into();
+        c.metrics_server.addr = "127.0.0.2".into();
+        c.metrics_server.port = c.frp_bind_port();
+        assert!(
+            validate(&c).is_ok(),
+            "localhost 与 127.0.0.2 同号应允许：{:?}",
+            validate(&c).err()
+        );
     }
 
     /// Round 18/20：WSL1 的 kernel release 识别 —— WSL1 是 `...-Microsoft`，WSL2
@@ -2704,6 +2976,120 @@ mod tests {
             .await
             .expect("Windows 上 127.0.0.1 UDP 已 bind 时 0.0.0.0 同端口应可 bind");
         drop((first, second));
+    }
+
+    /// Round 21 extra（Windows）：`localhost` 的 resolver 首答是 `[::1]`；它和
+    /// 同端口的 `127.0.0.1` 分属两个具体地址，两个 bind 方向都能同时 listen。
+    /// 预检对等价配置必须放行；`localhost` 与 `::1` 同号仍会被拦。
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_localhost_and_ipv4_loopback_same_port_really_coexist() {
+        // localhost 先、127.0.0.1 后。
+        let first = tokio::net::TcpListener::bind("localhost:0").await.unwrap();
+        let port = first.local_addr().unwrap().port();
+        assert!(
+            first.local_addr().unwrap().is_ipv6(),
+            "Windows 的 localhost 应解析并 bind 到 [::1]，实际是 {:?}",
+            first.local_addr().unwrap()
+        );
+        let second = tokio::net::TcpListener::bind(("127.0.0.1", port))
+            .await
+            .expect("Windows 上 localhost 已监听 [::1] 时 127.0.0.1 同端口应可 bind");
+        assert_eq!(second.local_addr().unwrap().port(), port);
+        drop((first, second));
+
+        // 127.0.0.1 先、localhost 后。
+        let first = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = first.local_addr().unwrap().port();
+        let second = tokio::net::TcpListener::bind(("localhost", port))
+            .await
+            .expect("Windows 上 127.0.0.1 已监听时 localhost([::1]) 同端口应可 bind");
+        assert!(
+            second.local_addr().unwrap().is_ipv6(),
+            "localhost 应绑定 [::1]，实际是 {:?}",
+            second.local_addr().unwrap()
+        );
+        drop((first, second));
+
+        // UDP 监听同样按具体地址区分：两个 bind 方向都能让 localhost([::1])
+        // 与 127.0.0.1 同端口共存（Round 21 extra 标准库 probe 一致）。
+        let first = tokio::net::UdpSocket::bind("localhost:0").await.unwrap();
+        let port = first.local_addr().unwrap().port();
+        assert!(
+            first.local_addr().unwrap().is_ipv6(),
+            "Windows 的 localhost UDP 应绑定 [::1]，实际是 {:?}",
+            first.local_addr().unwrap()
+        );
+        let second = tokio::net::UdpSocket::bind(("127.0.0.1", port))
+            .await
+            .expect("Windows 上 localhost UDP 已监听 [::1] 时 127.0.0.1 同端口应可 bind");
+        assert_eq!(second.local_addr().unwrap().port(), port);
+        drop((first, second));
+
+        let first = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = first.local_addr().unwrap().port();
+        let second = tokio::net::UdpSocket::bind(("localhost", port))
+            .await
+            .expect("Windows 上 127.0.0.1 UDP 已监听时 localhost([::1]) 同端口应可 bind");
+        assert!(
+            second.local_addr().unwrap().is_ipv6(),
+            "localhost UDP 应绑定 [::1]，实际是 {:?}",
+            second.local_addr().unwrap()
+        );
+        drop((first, second));
+
+        // UDP 的 localhost 与真正同地址的 ::1 同端口仍冲突。
+        let first = tokio::net::UdpSocket::bind("localhost:0").await.unwrap();
+        let port = first.local_addr().unwrap().port();
+        let second = tokio::net::UdpSocket::bind(("::1", port)).await;
+        assert!(
+            second.is_err(),
+            "localhost UDP 已占 [::1]:{port} 时同端口 ::1 应 bind 失败"
+        );
+        drop(first);
+
+        // localhost 与真正的首答地址 ::1 同端口仍冲突。
+        let first = tokio::net::TcpListener::bind("localhost:0").await.unwrap();
+        let port = first.local_addr().unwrap().port();
+        let second = tokio::net::TcpListener::bind(("::1", port)).await;
+        assert!(
+            second.is_err(),
+            "localhost 已占 [::1]:{port} 时同端口 ::1 应 bind 失败"
+        );
+        drop(first);
+
+        // 预检：localhost + 127.0.0.1 同号（metrics / vhost）放行；+ ::1 拒绝。
+        let mut c = cfg();
+        c.bind_addr = "localhost".into();
+        c.metrics_server.addr = "127.0.0.1".into();
+        c.metrics_server.port = c.frp_bind_port();
+        assert!(
+            validate(&c).is_ok(),
+            "Windows localhost + metrics 127.0.0.1 同端口应放行：{:?}",
+            validate(&c).err()
+        );
+
+        let mut c = cfg();
+        c.bind_addr = "localhost".into();
+        c.proxy_bind_addr = "127.0.0.1".into();
+        c.vhost_http_port = Some(c.frp_bind_port());
+        assert!(
+            validate(&c).is_ok(),
+            "Windows localhost + vhost 127.0.0.1 同端口应放行：{:?}",
+            validate(&c).err()
+        );
+
+        let mut c = cfg();
+        c.bind_addr = "localhost".into();
+        c.metrics_server.addr = "::1".into();
+        c.metrics_server.port = c.frp_bind_port();
+        let e = validate(&c)
+            .expect_err("Windows localhost 与 ::1 同端口必须报冲突")
+            .to_string();
+        assert!(
+            e.contains("bind_port") && e.contains("metricsServer.port"),
+            "冲突应点名 bind_port 与 metricsServer.port：{e}"
+        );
     }
 
     /// Round 18/19/20（macOS/BSD）：真实 bind 回归 —— TCP 上 `SO_REUSEADDR`
