@@ -6,7 +6,7 @@
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use clap::Parser;
+use clap::{Args, Parser, Subcommand};
 use nfrp_common::{
     config::{default_config_path, ServerConfig},
     util,
@@ -63,17 +63,43 @@ struct Cli {
     #[arg(short, long, value_name = "TOKEN")]
     token: Option<String>,
     /// 官方不安全的可选特性（如 TokenSourceExec），逗号分隔
-    #[arg(long, value_name = "FEATURES")]
+    #[arg(long, value_name = "FEATURES", global = true)]
     allow_unsafe: Option<String>,
 
     /// 只检查配置文件是否合法，不真正启动（用于 systemd reload 前的预检 / CI）
     #[arg(long)]
     check: bool,
+
+    /// 子命令（与官方 `frps` 对齐，目前只有 `verify`）
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(Subcommand, Debug)]
+enum Command {
+    /// 校验配置文件（等价官方 `frps verify -c <配置>` 与 NFrp `--check`）
+    Verify(VerifyArgs),
+}
+
+#[derive(Args, Debug)]
+struct VerifyArgs {
+    /// 要校验的配置文件（默认 ./server.toml）
+    #[arg(short, long, value_name = "PATH")]
+    config: Option<std::path::PathBuf>,
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let cli = Cli::parse();
+    let mut cli = Cli::parse();
+
+    // 官方 `frps` 用 `verify` 子命令做配置预检；NFRP 历史上用 `--check`。
+    // 两者落到同一条只校验、不启动的路径上，避免再长出一套漂移的校验逻辑。
+    if let Some(Command::Verify(args)) = &cli.command {
+        cli.check = true;
+        if let Some(path) = &args.config {
+            cli.config = Some(path.clone());
+        }
+    }
 
     if cli.pkg_version {
         println!("nfrp-server {}", env!("CARGO_PKG_VERSION"));
@@ -1173,6 +1199,46 @@ mod tests {
     #[test]
     fn default_config_passes_validation() {
         assert!(validate(&cfg()).is_ok());
+    }
+
+    /// 官方 `frps verify -c <config>` 的 CLI 形状必须可用；它与 `--check`
+    /// 落到同一个 `cli.check` 标志，且 `--allow-unsafe` 是 persistent flag，
+    /// 写在子命令前后都应能解析。
+    #[test]
+    fn official_verify_subcommand_and_check_are_equivalent() {
+        let verify = Cli::try_parse_from([
+            "nfrp-server",
+            "verify",
+            "--allow-unsafe",
+            "TokenSourceExec",
+            "-c",
+            "server.toml",
+        ])
+        .expect("官方 frps verify 子命令应可解析");
+        assert!(matches!(verify.command, Some(Command::Verify(_))));
+        assert_eq!(
+            verify.command.as_ref().and_then(|Command::Verify(a)| a.config.clone()),
+            Some("server.toml".into())
+        );
+        assert_eq!(verify.allow_unsafe.as_deref(), Some("TokenSourceExec"));
+
+        let old = Cli::try_parse_from(["nfrp-server", "--check", "-c", "server.toml"])
+            .expect("NFRP 原有 --check 仍可解析");
+        assert!(old.check);
+        assert!(old.command.is_none());
+
+        let allow_before = Cli::try_parse_from([
+            "nfrp-server",
+            "--allow-unsafe",
+            "TokenSourceExec",
+            "verify",
+            "-c",
+            "server.toml",
+        ]);
+        assert!(
+            allow_before.is_ok(),
+            "persistent --allow-unsafe 写在 verify 前也应可解析"
+        );
     }
 
     /// Round 13/14：TCP 与 UDP 端口空间彼此独立 —— UDP 监听口与 TCP 控制端口
