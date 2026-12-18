@@ -20,10 +20,12 @@ use nfrp_common::{
     },
 };
 use portable_atomic::AtomicU64;
-use tokio::time::interval;
+use tokio::time::{interval, Instant};
 use tracing::{info, warn};
 
-use crate::dial::{nlink_quic_server_addr, outbound_ip, quic_server_addr, raw_connect};
+use crate::dial::{
+    nlink_quic_server_addr, outbound_ip, quic_dial_deadline, quic_server_addr, raw_connect,
+};
 
 /// 与服务端之间的连接工厂。
 ///
@@ -96,6 +98,13 @@ impl ServerLink {
             // 会话失败。用户配了 quic=true 但 UDP 被防火墙挡住时，TCP
             // 仍然能用；只是失去多路复用与连接迁移。
             let attempt = async {
+                // NLink QUIC 必须给登录阶段内的 TCP 回退留时间：上限 5 秒，
+                // 且不超过登录预算（默认 10s 扣掉 3s Login 预留 → 7s；小
+                // dialServerTimeout 取更小者）。把 deadline 交给 QUIC 重试
+                // 循环：三次尝试均分剩余预算并在 deadline 前返回 QUIC 专属
+                // 错误，而不是被外层 timeout 截成通用提示。
+                let deadline =
+                    (Instant::now() + Duration::from_secs(5)).min(quic_dial_deadline(&cfg));
                 let addr = nlink_quic_server_addr(&cfg).await?;
                 let server_name = if cfg.tls_server_name.trim().is_empty() {
                     cfg.server_addr.as_str()
@@ -113,21 +122,15 @@ impl ServerLink {
                         client_cert_file: &cfg.tls_cert_file,
                         client_key_file: &cfg.tls_key_file,
                     })?;
-                // NLink QUIC 必须给登录阶段内的 TCP 回退留时间：默认重试
-                // 预算约 12.5s，而 login_stage_timeout 默认 10s。这里把
-                // QUIC 尝试限制在 5 秒内，超时即回退 TCP。
-                let (endpoint, conn) = tokio::time::timeout(
-                    std::time::Duration::from_secs(5),
-                    frp::quic::connect_with_tls(
-                        &addr,
-                        None,
-                        nfrp_common::nlink::ALPN,
-                        tls_cfg,
-                        server_name,
-                    ),
+                let (endpoint, conn) = frp::quic::connect_with_tls_deadline(
+                    &addr,
+                    None,
+                    nfrp_common::nlink::ALPN,
+                    tls_cfg,
+                    server_name,
+                    deadline,
                 )
-                .await
-                .map_err(|_| anyhow!("NLink QUIC 连接超过 5 秒，准备回退 TCP"))??;
+                .await?;
                 Ok::<_, anyhow::Error>((addr, endpoint, conn))
             }
             .await;
@@ -144,6 +147,12 @@ impl ServerLink {
                 }
             }
         } else if is_quic(&cfg.transport_protocol) {
+            // Round 21 wire-quic：默认 3×4s+2×250ms=12.5s 的重试预算比默认
+            // 10s 登录超时还长，第三次尝试会被外层 timeout 截断并换成通用
+            // 超时。这里在 DNS 解析之前就领登录预算（与 TCP 共用 dial_budget：
+            // 默认 10s → 7s，留 3s 给 Login 交换），交给 QUIC 重试循环均分并
+            // 在 deadline 前返回 QUIC 专属错误。
+            let deadline = quic_dial_deadline(&cfg);
             let addr = quic_server_addr(&cfg).await?;
             let server_name = if cfg.tls_server_name.trim().is_empty() {
                 cfg.server_addr.as_str()
@@ -160,9 +169,15 @@ impl ServerLink {
                 client_cert_file: &cfg.tls_cert_file,
                 client_key_file: &cfg.tls_key_file,
             })?;
-            let (endpoint, conn) =
-                frp::quic::connect_with_tls(&addr, None, frp::quic::ALPN, tls_cfg, server_name)
-                    .await?;
+            let (endpoint, conn) = frp::quic::connect_with_tls_deadline(
+                &addr,
+                None,
+                frp::quic::ALPN,
+                tls_cfg,
+                server_name,
+                deadline,
+            )
+            .await?;
             info!(%addr, "QUIC 传输已建立");
             Some((endpoint, conn))
         } else {
@@ -545,5 +560,70 @@ mod tests {
             .0
             .close(0u32.into(), b"bye");
         accept.abort();
+    }
+
+    /// Round 21 wire-quic：默认配置（`dialServerTimeout = 10`）下，标准 QUIC
+    /// 在 UDP 黑洞上必须按登录预算停下并返回 QUIC 专属错误。测试注入 2 秒
+    /// 登录总预算（`dial_budget` 后只给 QUIC 1 秒），不真等默认 7 秒；但重试
+    /// 次数 / 单次上限 / 重试间隔仍用默认常量，旧的 12.5 秒循环会在这里超时。
+    #[tokio::test]
+    async fn 默认配置_udp_黑洞_在注入短登录预算内返回_quic_专属错误() {
+        let mut cfg = ClientConfig::default();
+        assert_eq!(cfg.dial_server_timeout, 10, "默认配置应使用 10 秒登录超时");
+        assert_eq!(cfg.transport_protocol, "tcp", "默认传输是 TCP");
+        cfg.transport_protocol = "quic".into();
+
+        // 占住一个 UDP 端口当黑洞：不回复任何 QUIC 包，测试结束前不释放。
+        let held = tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("绑定 UDP 黑洞");
+        cfg.server_port = held.local_addr().expect("黑洞地址").port();
+        let addr = quic_server_addr(&cfg).await.expect("解析本地 QUIC 地址");
+        let server_name = cfg.server_addr.clone();
+        let tls_cfg = frp::tls::client_tls_config_from_options(&frp::tls::ClientTlsOptions {
+            enable: cfg.tls_enable,
+            server_name: &server_name,
+            disable_custom_first_byte: true,
+            verify: cfg.tls_verify_server_cert,
+            trusted_ca_file: &cfg.tls_trusted_ca_file,
+            use_system_ca: cfg.tls_use_system_ca,
+            client_cert_file: &cfg.tls_cert_file,
+            client_key_file: &cfg.tls_key_file,
+        })
+        .expect("默认配置的 TLS 客户端配置");
+
+        // 注入短总预算：2 秒登录预算 → QUIC 1 秒（三次尝试各约 166ms + 2×250ms）。
+        let deadline = crate::dial::quic_dial_deadline_for(Duration::from_secs(2));
+        let started = tokio::time::Instant::now();
+        let err = frp::quic::connect_with_tls_deadline(
+            &addr,
+            None,
+            frp::quic::ALPN,
+            tls_cfg,
+            &server_name,
+            deadline,
+        )
+        .await
+        .expect_err("UDP 黑洞必须失败");
+        let elapsed = started.elapsed();
+        let msg = format!("{err:#}");
+
+        assert!(
+            msg.contains("连续 3 次 QUIC 握手都没成功"),
+            "三次重试都要跑完并保留 QUIC 专属错误（不能被外层 timeout 换成通用错误）：{msg}"
+        );
+        assert!(
+            msg.contains("UDP 无回应"),
+            "应保留 UDP 无回应的排查提示：{msg}"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(700),
+            "应跑完注入的 1 秒 QUIC 预算，而不是立刻放弃，实际耗时 {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(2_000),
+            "不能退回旧的 4 秒单次 / 12.5 秒总重试预算，实际耗时 {elapsed:?}"
+        );
+        drop(held);
     }
 }

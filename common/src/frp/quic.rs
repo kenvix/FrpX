@@ -25,6 +25,7 @@ use std::{
 use anyhow::{anyhow, Context as _, Result};
 use quinn::{RecvStream, SendStream};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::time::Instant;
 
 use crate::frp::tls::crypto_provider;
 
@@ -294,6 +295,10 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(4);
 ///
 /// 3 次 × 4 秒 + 2 次间隔 ≈ 12.5 秒封顶：比原来"单次等 10 秒"放弃得还早一点，
 /// 但成功概率高得多（3 条互相独立的流 vs 1 条）。
+///
+/// 注意：这是**没有调用方 deadline** 时的默认预算。登录路径的实际预算来自
+/// `dialServerTimeout`，见 [`connect_with_tls_deadline`]；否则默认 12.5 秒会
+/// 超过默认 10 秒登录超时，第三次尝试被外层 timeout 截断。
 const HANDSHAKE_ATTEMPTS: u32 = 3;
 
 /// 换端口重试前的间隔。
@@ -314,23 +319,119 @@ async fn connect_with_retry(
     attempts: u32,
 ) -> Result<(quinn::Endpoint, quinn::Connection)> {
     let attempts = attempts.max(1);
+    let cfg = client_config(alpn)?;
+    let deadline = Instant::now() + default_retry_budget(attempt_timeout, attempts);
+    connect_with_retry_config(
+        server,
+        bind,
+        cfg,
+        SERVER_NAME,
+        attempt_timeout,
+        attempts,
+        deadline,
+    )
+    .await
+}
+
+/// 没有调用方 deadline 时的总重试预算：默认 `3 × 4s + 2 × 250ms = 12.5s`。
+fn default_retry_budget(attempt_timeout: Duration, attempts: u32) -> Duration {
+    let attempts = attempts.max(1);
+    attempt_timeout * attempts + HANDSHAKE_RETRY_DELAY * (attempts - 1)
+}
+
+/// 带 deadline 的 QUIC 重试：逐次换新本地端口，共享同一份总预算。
+///
+/// 与旧实现"每次固定等满 4 秒、最多 3 次"不同，这里把 `deadline` 之前剩余的
+/// 时间按"尚未进行的尝试数"均分（先扣掉后续每次重试的 250ms 间隔），单次
+/// 最多仍等 `max_attempt_timeout`。这样：
+///
+/// * 默认登录预算（10 秒扣掉 3 秒 Login 预留 = 7 秒）下三次尝试都能执行并
+///   在 deadline 前结束，不会出现第三次只跑 1.7 秒就被外层 timeout 砍掉；
+/// * 预算充足时单次仍是 4 秒，不会因为改逻辑而降低高延迟链路的容忍度；
+/// * 预算过小、装不下全部重试时，只把剩余时间用于一次尝试（不再启动会被
+///   截断的后续尝试）；deadline 已到则立即停手；两种情况都返回带尝试次数的
+///   QUIC 专属错误，不再由外层 `timeout` 变成"连接服务端超时"的通用提示。
+async fn connect_with_retry_config(
+    server: &SocketAddr,
+    bind: Option<SocketAddr>,
+    cfg: quinn::ClientConfig,
+    server_name: &str,
+    max_attempt_timeout: Duration,
+    attempts: u32,
+    deadline: Instant,
+) -> Result<(quinn::Endpoint, quinn::Connection)> {
+    let attempts = attempts.max(1);
+    let budget = deadline.saturating_duration_since(Instant::now());
     let mut last: Option<anyhow::Error> = None;
+    let mut attempted = 0u32;
+
     for attempt in 1..=attempts {
-        match connect_with_timeout_alpn(server, bind, alpn, attempt_timeout).await {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let remaining_attempts = attempts - attempt + 1;
+        // 先把后续每次重试前的间隔留出来，剩下的才均分给尚未进行的尝试。
+        let retry_delays = HANDSHAKE_RETRY_DELAY * (remaining_attempts - 1);
+        if remaining.is_zero() {
+            break;
+        }
+        // 剩余预算连后续重试间隔都不够时，把剩下的时间全都给这一次尝试，
+        // 干一次总比一次都不试强；之后不再重试（否则会被 deadline 截断）。
+        let (attempt_timeout, may_retry) = if remaining > retry_delays {
+            let fair_share = (remaining - retry_delays) / remaining_attempts;
+            if fair_share.is_zero() {
+                break;
+            }
+            (max_attempt_timeout.min(fair_share), true)
+        } else {
+            (max_attempt_timeout.min(remaining), false)
+        };
+
+        attempted = attempt;
+        match connect_with_timeout_config(server, bind, cfg.clone(), server_name, attempt_timeout)
+            .await
+        {
             Ok(v) => return Ok(v),
             Err(e) => {
-                if attempt < attempts {
-                    tracing::warn!(
-                        "QUIC 握手第 {attempt}/{attempts} 次未成功（{e:#}），换个本地端口重试"
-                    );
-                    tokio::time::sleep(HANDSHAKE_RETRY_DELAY).await;
+                if !may_retry || attempt == attempts {
+                    last = Some(e);
+                    break;
                 }
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left <= HANDSHAKE_RETRY_DELAY {
+                    tracing::warn!(
+                        "QUIC 握手第 {attempt}/{attempts} 次未成功（{e:#}），剩余预算不足以再重试一次"
+                    );
+                    last = Some(e);
+                    break;
+                }
+                tracing::warn!(
+                    "QUIC 握手第 {attempt}/{attempts} 次未成功（{e:#}），换个本地端口重试"
+                );
                 last = Some(e);
+                tokio::time::sleep(HANDSHAKE_RETRY_DELAY).await;
             }
         }
     }
-    let e = last.expect("attempts 至少为 1，循环必然执行过");
-    Err(e.context(format!("连续 {attempts} 次 QUIC 握手都没成功")))
+
+    let context = if attempted == attempts {
+        format!("连续 {attempts} 次 QUIC 握手都没成功")
+    } else if attempted == 0 {
+        format!(
+            "QUIC 握手未开始：剩余 QUIC 拨号预算（{:.1} 秒）已用完",
+            budget.as_secs_f64()
+        )
+    } else {
+        format!(
+            "连续 {attempted} 次 QUIC 握手都没成功（剩余 QUIC 拨号预算 {:.1} 秒已用完，\
+             未进行第 {}/{} 次尝试）",
+            budget.as_secs_f64(),
+            attempted + 1,
+            attempts
+        )
+    };
+    match last {
+        Some(e) => Err(e.context(context)),
+        None => Err(anyhow!(context)),
+    }
 }
 
 /// 同 [`connect`]，但可指定**单次**握手超时（测试用短超时，避免真等 4 秒）。
@@ -358,6 +459,9 @@ pub async fn connect_with_timeout_alpn(
 
 /// 标准 frp QUIC：用配置构造的 TLS（useSystemCa/trustedCaFile/证书/SNI）连接。
 /// 与 `connect_with_alpn`（自签跳过校验，供 NLink 扩展使用）不同。
+///
+/// 没有调用方 deadline 时沿用默认 `3 × 4s + 2 × 250ms = 12.5s` 预算；
+/// 登录路径应改用 [`connect_with_tls_deadline`] 传入自己的总体 deadline。
 pub async fn connect_with_tls(
     server: &SocketAddr,
     bind: Option<SocketAddr>,
@@ -365,27 +469,35 @@ pub async fn connect_with_tls(
     tls: Arc<rustls::ClientConfig>,
     server_name: &str,
 ) -> Result<(quinn::Endpoint, quinn::Connection)> {
+    let deadline = Instant::now() + default_retry_budget(HANDSHAKE_TIMEOUT, HANDSHAKE_ATTEMPTS);
+    connect_with_tls_deadline(server, bind, alpn, tls, server_name, deadline).await
+}
+
+/// 标准 frp QUIC，带调用方给定**总体 deadline**。
+///
+/// `deadline` 必须覆盖整段重试（含换端口重试前的间隔）；重试循环会按剩余
+/// 预算均分单次握手超时，并在 deadline 前返回 QUIC 专属错误。登录路径应传入
+/// 由 `dialServerTimeout` 推导的 deadline，避免默认 12.5 秒重试预算超过外层
+/// 10 秒登录超时而被截断（见 Round 21 wire-quic）。
+pub async fn connect_with_tls_deadline(
+    server: &SocketAddr,
+    bind: Option<SocketAddr>,
+    alpn: &[u8],
+    tls: Arc<rustls::ClientConfig>,
+    server_name: &str,
+    deadline: Instant,
+) -> Result<(quinn::Endpoint, quinn::Connection)> {
     let cfg = client_config_with_rustls(tls, alpn)?;
-    let attempts = HANDSHAKE_ATTEMPTS.max(1);
-    let mut last: Option<anyhow::Error> = None;
-    for attempt in 1..=attempts {
-        match connect_with_timeout_config(server, bind, cfg.clone(), server_name, HANDSHAKE_TIMEOUT)
-            .await
-        {
-            Ok(v) => return Ok(v),
-            Err(e) => {
-                if attempt < attempts {
-                    tracing::warn!(
-                        "QUIC 握手第 {attempt}/{attempts} 次未成功（{e:#}），换个本地端口重试"
-                    );
-                    tokio::time::sleep(HANDSHAKE_RETRY_DELAY).await;
-                }
-                last = Some(e);
-            }
-        }
-    }
-    let e = last.expect("attempts 至少为 1，循环必然执行过");
-    Err(e.context(format!("连续 {attempts} 次 QUIC 握手都没成功")))
+    connect_with_retry_config(
+        server,
+        bind,
+        cfg,
+        server_name,
+        HANDSHAKE_TIMEOUT,
+        HANDSHAKE_ATTEMPTS,
+        deadline,
+    )
+    .await
 }
 
 async fn connect_with_timeout_config(
@@ -433,13 +545,24 @@ async fn connect_with_timeout_config(
         Ok(Err(e)) => return Err(anyhow!("QUIC 握手失败：{e}")),
         Err(_) => {
             return Err(anyhow!(
-                "QUIC 握手超时（{server}，等了 {} 秒）：UDP 无回应。\
+                "QUIC 握手超时（{server}，等了 {}）：UDP 无回应。\
                  请确认服务端也配了 transport_protocol = \"quic\"，且 UDP 端口已放行",
-                timeout.as_secs()
+                describe_timeout(timeout)
             ))
         }
     };
     Ok((endpoint, conn))
+}
+
+/// 把实际注入的单次握手超时写成人能读的格式（用于诊断；并非固定整数秒）。
+fn describe_timeout(timeout: Duration) -> String {
+    if timeout >= Duration::from_secs(1) && timeout.subsec_millis() == 0 {
+        format!("{} 秒", timeout.as_secs())
+    } else if timeout >= Duration::from_secs(1) {
+        format!("{:.1} 秒", timeout.as_secs_f64())
+    } else {
+        format!("{} 毫秒", timeout.as_millis())
+    }
 }
 
 /// 一条 QUIC 双向流，对外表现为普通的读写流。
@@ -655,6 +778,136 @@ mod tests {
         assert!(
             elapsed < Duration::from_secs(5),
             "重试也必须封顶，不能无限拖，实际耗时 {elapsed:?}"
+        );
+    }
+
+    /// 默认重试预算仍是 `3 × 4s + 2 × 250ms = 12.5s`（没有调用方 deadline 时）。
+    #[test]
+    fn default_retry_budget_matches_default_constants() {
+        assert_eq!(
+            default_retry_budget(HANDSHAKE_TIMEOUT, HANDSHAKE_ATTEMPTS),
+            Duration::from_millis(12_500)
+        );
+        assert_eq!(
+            default_retry_budget(Duration::from_millis(200), 3),
+            Duration::from_millis(1_100)
+        );
+    }
+
+    /// Round 21 wire-quic：默认 `3 × 4s + 2 × 250ms = 12.5s` 的重试预算超过
+    /// 默认 10 秒登录超时。给重试循环注入一个短总体 deadline（1.5 秒），其余
+    /// 仍用默认次数 / 单次上限 / 间隔：UDP 黑洞上必须把三次尝试都塞进 deadline
+    /// 并在 deadline 前返回 **QUIC 专属** 错误，而不是第一次就等 4 秒或 12.5 秒
+    /// 后被外层登录 timeout 截成“连接服务端超时”。
+    #[tokio::test]
+    async fn default_retry_budget_fits_short_injected_deadline_on_udp_blackhole() {
+        let (_held, dead) = {
+            let s = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let addr = s.local_addr().unwrap();
+            (s, addr)
+        };
+        let start = std::time::Instant::now();
+        let deadline = Instant::now() + Duration::from_millis(1_500);
+        let cfg = client_config(ALPN).expect("客户端配置");
+        let err = connect_with_retry_config(
+            &dead,
+            None,
+            cfg,
+            SERVER_NAME,
+            HANDSHAKE_TIMEOUT,
+            HANDSHAKE_ATTEMPTS,
+            deadline,
+        )
+        .await
+        .expect_err("UDP 黑洞必须失败");
+        let elapsed = start.elapsed();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("连续 3 次 QUIC 握手都没成功"),
+            "应在 deadline 内跑满三次尝试并保留 QUIC 专属错误，实际：{msg}"
+        );
+        assert!(
+            msg.contains("UDP 无回应"),
+            "应保留握手超时的 UDP 提示，实际：{msg}"
+        );
+        assert!(
+            elapsed >= Duration::from_secs(1),
+            "三次尝试应覆盖注入的预算，而不是立刻放弃，实际耗时 {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(2_500),
+            "默认 4 秒单次 / 12.5 秒总预算必须被 deadline 约束，实际耗时 {elapsed:?}"
+        );
+    }
+
+    /// deadline 连后续重试间隔都不够时，把剩余时间全部用于**一次**尝试，
+    /// 不再启动注定被外层截断的后续重试。
+    #[tokio::test]
+    async fn retry_spends_remaining_budget_on_one_attempt_when_no_retry_fits() {
+        let (_held, dead) = {
+            let s = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let addr = s.local_addr().unwrap();
+            (s, addr)
+        };
+        let start = std::time::Instant::now();
+        let deadline = Instant::now() + Duration::from_millis(400); // < 2 × 250ms 间隔
+        let cfg = client_config(ALPN).expect("客户端配置");
+        let err = connect_with_retry_config(
+            &dead,
+            None,
+            cfg,
+            SERVER_NAME,
+            HANDSHAKE_TIMEOUT,
+            HANDSHAKE_ATTEMPTS,
+            deadline,
+        )
+        .await
+        .expect_err("预算不足时必须报错");
+        let elapsed = start.elapsed();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("连续 1 次 QUIC 握手都没成功"),
+            "应把剩余预算用于一次尝试并说明只试了 1 次：{msg}"
+        );
+        assert!(
+            msg.contains("未进行第 2/3 次尝试"),
+            "应说明后续重试因预算不足未进行：{msg}"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(300) && elapsed < Duration::from_millis(800),
+            "应在约 400ms 的剩余预算内完成这一次尝试，实际耗时 {elapsed:?}"
+        );
+    }
+
+    /// deadline 已到期时不启动任何尝试，立即返回带“预算已用完”的 QUIC 专属错误
+    /// （旧实现会在 `last.expect(...)` 上 panic）。
+    #[tokio::test]
+    async fn retry_stops_without_attempt_when_deadline_already_expired() {
+        let (_held, dead) = {
+            let s = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let addr = s.local_addr().unwrap();
+            (s, addr)
+        };
+        let start = std::time::Instant::now();
+        let cfg = client_config(ALPN).expect("客户端配置");
+        let err = connect_with_retry_config(
+            &dead,
+            None,
+            cfg,
+            SERVER_NAME,
+            HANDSHAKE_TIMEOUT,
+            HANDSHAKE_ATTEMPTS,
+            Instant::now(),
+        )
+        .await
+        .expect_err("预算已耗尽时必须报错");
+        let elapsed = start.elapsed();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("QUIC 握手未开始"), "应说明没有启动尝试：{msg}");
+        assert!(msg.contains("预算"), "应说明预算已用完：{msg}");
+        assert!(
+            elapsed < Duration::from_millis(300),
+            "预算已耗尽时应立即返回，实际耗时 {elapsed:?}"
         );
     }
 }

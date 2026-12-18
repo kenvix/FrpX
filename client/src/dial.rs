@@ -7,6 +7,8 @@
 //! 原子计数。
 //! 不变量：整组解析地址共用一个拨号 deadline（`dialServerTimeout` 扣掉给
 //! 握手预留的预算；`0` = 不设超时），不再让每个地址各领一份完整超时；
+//! 标准 QUIC 控制连接也从同一份登录预算里领取 deadline（否则默认 12.5 秒
+//! 重试预算会超过默认 10 秒登录超时）；
 //! keepalive 语义必须与官方 frpc 一致（`0` = 不打开）；日志里的代理地址
 //! 必须经 `redact_proxy` 脱敏。
 
@@ -88,6 +90,28 @@ fn dial_deadline(cfg: &ClientConfig) -> Option<Instant> {
     } else {
         Some(Instant::now() + dial_budget(Duration::from_secs(cfg.dial_server_timeout)))
     }
+}
+
+/// 标准 QUIC 控制连接的拨号 deadline（与 TCP 共用同一份登录预算口径）。
+///
+/// TCP 路径在 [`dial_budget`] 里给后续 TLS / Login 预留时间；标准 QUIC 的
+/// 三次重试也必须塞进同一份预算，否则默认 `3 × 4s + 2 × 250ms = 12.5s`
+/// 会超过默认 10 秒登录超时，第三次尝试被外层 timeout 截断，既丢掉换端口
+/// 重试的机会，也把 QUIC 专属错误换成通用的“连接服务端超时”。
+///
+/// `dialServerTimeout = 0` 时外层登录阶段仍按 10 秒兜底
+/// （[`crate::login_stage_timeout`]），所以这里也返回 deadline，不能退回
+/// QUIC 自己的 12.5 秒默认重试预算；默认配置下 QUIC 拿到 7 秒。
+pub(crate) fn quic_dial_deadline(cfg: &ClientConfig) -> Instant {
+    Instant::now() + dial_budget(crate::login_stage_timeout(cfg))
+}
+
+/// 给定登录阶段总预算时，标准 QUIC 拨号的 deadline。
+///
+/// 生产调用 [`quic_dial_deadline`]；测试用它注入短总预算，避免真等 7 秒。
+#[cfg(test)]
+pub(crate) fn quic_dial_deadline_for(login_total: Duration) -> Instant {
+    Instant::now() + dial_budget(login_total)
 }
 
 /// 单个地址的拨号：按 `connectServerLocalIP` 绑本地出口，建连后打开 keepalive。
@@ -640,6 +664,42 @@ mod tests {
         assert_eq!(
             dial_budget(Duration::from_secs(1)),
             Duration::from_millis(500)
+        );
+    }
+
+    /// Round 21 wire-quic：标准 QUIC 的重试 deadline 必须跟随登录预算，
+    /// 默认 10 秒登录超时 → QUIC 只拿 7 秒（留 3 秒给 Login 交换）。
+    /// `dialServerTimeout = 0` 时外层登录阶段仍按 10 秒兜底，QUIC 同样不能
+    /// 退回 12.5 秒默认重试预算而等外层 timeout 来截。
+    #[test]
+    fn quic_dial_deadline_fits_default_login_budget() {
+        let mut cfg = ClientConfig::default();
+        assert_eq!(
+            cfg.dial_server_timeout, 10,
+            "默认配置应为 dialServerTimeout=10"
+        );
+
+        let deadline = quic_dial_deadline(&cfg);
+        let left = deadline.saturating_duration_since(Instant::now());
+        assert!(
+            left <= Duration::from_secs(7),
+            "默认配置下 QUIC 只能在 7 秒拨号预算内重试，实际还剩 {left:?}"
+        );
+        assert!(
+            left > Duration::from_millis(6900),
+            "默认配置下应拿到接近 7 秒的 QUIC 预算，实际还剩 {left:?}"
+        );
+
+        cfg.dial_server_timeout = 0;
+        let deadline = quic_dial_deadline(&cfg);
+        let left = deadline.saturating_duration_since(Instant::now());
+        assert!(
+            left <= Duration::from_secs(7),
+            "dialServerTimeout=0 时 QUIC 也不能用 12.5 秒默认预算，实际还剩 {left:?}"
+        );
+        assert!(
+            left > Duration::from_millis(6900),
+            "dialServerTimeout=0 时登录阶段按 10 秒兜底，QUIC 应拿约 7 秒，实际还剩 {left:?}"
         );
     }
 
