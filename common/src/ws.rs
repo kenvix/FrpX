@@ -487,6 +487,14 @@ pub struct WsStream<S> {
     tx: Vec<u8>,
     /// `tx` 里已经写出去的字节数。
     tx_off: usize,
+    /// `poll_read` 因自动 Pong 把 `tx` 顶到 [`WRITE_BUFFER`] 以上而暂停读取。
+    ///
+    /// 只有自动控制帧回复造成的积压才触发读侧背压：普通业务写 `poll_write`
+    /// 的队列即使满了，读侧也必须继续 poll 底层读（否则 ws + tcpMux=false 的
+    /// 初始 NewProxy 注册会两方向互锁，见
+    /// `poll_read_makes_progress_while_write_side_is_backpressured`）。
+    /// `tx` 排到软上限以下后清除，从 `raw` 里尚未解析的字节继续。
+    pong_backpressure: bool,
     /// 已收到对端的 Close。
     closed: bool,
 }
@@ -512,6 +520,7 @@ impl<S> WsStream<S> {
             raw: leftover,
             tx: Vec::new(),
             tx_off: 0,
+            pong_backpressure: false,
             closed: false,
         }
     }
@@ -793,7 +802,20 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for WsStream<S> {
             return Poll::Ready(Ok(()));
         }
         if this.closed {
-            return Poll::Ready(Ok(())); // EOF
+            // EOF 不等于立刻返回：`tx` 里可能还压着自动 Pong（或已接受的应用
+            // 数据）。先等它们排空再报 EOF，否则上层看到 EOF 就停止 poll 这条
+            // 流，积压的 Pong 会随流关闭一起丢掉（对端可能正靠 Pong 做保活）。
+            // 排不出去时返回 Pending（poll_drain 已登记写就绪 waker）。
+            return this.poll_finish_tx(cx);
+        }
+        // 自动 Pong 的读侧背压：上一轮 tx 超过 WRITE_BUFFER 后停止读取/解析，
+        // 现在只有在 tx 降到软上限以下才继续。poll_drain 已登记写就绪 waker，
+        // 写侧一有进展就会唤醒本任务（挂起期间 `raw` 里未解析的帧保持不变）。
+        if this.pong_backpressure {
+            if this.pending_write_bytes() >= WRITE_BUFFER {
+                return Poll::Pending;
+            }
+            this.pong_backpressure = false;
         }
 
         // 2) 从 raw 里继续解析；不够就再读
@@ -827,17 +849,33 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for WsStream<S> {
                         match this.poll_drain(cx) {
                             Poll::Ready(Ok(())) => {}
                             Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                            // 底层写缓冲满：Pong 仍排在队首不会丢，等下次可写；
-                            // 但不能因此停止读对端（读侧继续走，写就绪 waker
-                            // 已由 poll_drain 登记）。
-                            Poll::Pending => {}
+                            // 底层写缓冲满：Pong 仍排在队首不会丢，写就绪 waker
+                            // 已由 poll_drain 登记。
+                            Poll::Pending => {
+                                // 自动 Pong 已经把 tx 顶到软上限：停止继续解析和
+                                // 读取，返回 Pending 等写侧排空后再从 `raw` 续读。
+                                // 否则对端只发 Ping、不读 Pong 时，一个 poll_read
+                                // 就能把整个 Ping 流量的 1:1 Pong 全灌进 tx，突破
+                                // WRITE_BUFFER（4000 个 Ping → 503,904 字节）。
+                                // 队列未过软上限时仍继续读（否则正常 Ping 保活会
+                                // 被一次底层写 Pending 卡住）。
+                                // 检查在入队一个 Pong 之后，所以峰值至多是
+                                // WRITE_BUFFER + 一个 Pong 帧（≤125 载荷：服务端
+                                // 127 字节，客户端带掩码 131 字节）。
+                                if this.pending_write_bytes() >= WRITE_BUFFER {
+                                    this.pong_backpressure = true;
+                                    return Poll::Pending;
+                                }
+                            }
                         }
                         continue;
                     }
                     OP_PONG => continue,
                     OP_CLOSE => {
                         this.closed = true;
-                        return Poll::Ready(Ok(()));
+                        // 与底层 EOF 一样：Close 之后可能还有排队未写完的 Pong，
+                        // 等 tx 排空再报 EOF，避免上层停止读取丢掉它们。
+                        return this.poll_finish_tx(cx);
                     }
                     other => {
                         return Poll::Ready(Err(io::Error::new(
@@ -883,8 +921,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for WsStream<S> {
                         // 这里先把截断帧里已经拿到的数据载荷交出去，下一次
                         // poll 再报 EOF（帧头 / 控制帧截断则报 InvalidData）。
                         this.closed = true;
-                        return match truncated_frame_payload(&this.raw, this.is_client) {
-                            Ok(None) => Poll::Ready(Ok(())),
+                        let truncated = truncated_frame_payload(&this.raw, this.is_client);
+                        return match truncated {
+                            // 干净 EOF 也要先把排队的 Pong 冲出去再报，见上。
+                            Ok(None) => this.poll_finish_tx(cx),
                             Ok(Some(payload)) => {
                                 this.raw.clear();
                                 let n = payload.len().min(buf.remaining());
@@ -1010,6 +1050,22 @@ impl<S: AsyncWrite + Unpin> WsStream<S> {
         }
         self.compact_tx();
         Poll::Ready(Ok(()))
+    }
+
+    /// 把 `tx` 排空后再让读侧报 EOF。
+    ///
+    /// 收到 EOF / Close 时 `tx` 里可能还压着自动 Pong（或已接受的应用数据）。
+    /// 排不出去就返回 `Pending`（`poll_drain` 已登记写就绪 waker），由下一次
+    /// `poll_read` 继续；全部写出后才返回 `Ready(Ok(()))`（EOF）。
+    fn poll_finish_tx(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.tx.is_empty() {
+            return Poll::Ready(Ok(()));
+        }
+        match self.poll_drain(cx) {
+            Poll::Ready(Ok(())) => Poll::Ready(Ok(())),
+            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+            Poll::Pending => Poll::Pending,
+        }
     }
 }
 
@@ -1398,6 +1454,311 @@ mod tests {
                 "Pong 排空后等待业务数据时必须登记读就绪 waker"
             );
         }
+    }
+
+    /// Round 25：自动 Pong 队列必须有界（`pending_write_bytes` 不超过
+    /// [`WRITE_BUFFER`] 加一个 Pong 帧）。
+    ///
+    /// 旧实现：对端只发 Ping、不读 Pong 时，一次 `poll_read` 会把整个 Ping 流
+    /// 按 1:1 回成 Pong 全塞进 `tx`（4000 个 Ping → 503,904 字节，超过
+    /// `WRITE_BUFFER` 的 262,144）。现在自动 Pong 把 tx 顶到软上限时读侧返回
+    /// Pending（写就绪 waker 已登记），写侧排掉后再从 `raw` 续读。这里用每轮
+    /// 只给 4 KiB 写额度的 mock 模拟读 Pong 很慢的对端，并校验全部 Pong 的
+    /// 顺序、载荷无损以及 Ping 流之后的数据帧照常交付。
+    #[test]
+    fn auto_pong_queue_is_bounded_by_write_buffer_and_resumes_without_loss() {
+        use std::sync::{Arc, Mutex};
+        use std::task::Waker;
+
+        struct MockState {
+            input: Vec<u8>,
+            output: Vec<u8>,
+            budget: usize,
+            write_waker: Option<Waker>,
+            read_waker: Option<Waker>,
+        }
+        struct MockIo {
+            state: Arc<Mutex<MockState>>,
+        }
+        impl AsyncRead for MockIo {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                let mut st = self.state.lock().unwrap();
+                if st.input.is_empty() {
+                    st.read_waker = Some(cx.waker().clone());
+                    return Poll::Pending;
+                }
+                let n = st.input.len().min(buf.remaining());
+                buf.put_slice(&st.input[..n]);
+                st.input.drain(..n);
+                Poll::Ready(Ok(()))
+            }
+        }
+        impl AsyncWrite for MockIo {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                let mut st = self.state.lock().unwrap();
+                if st.budget == 0 {
+                    st.write_waker = Some(cx.waker().clone());
+                    return Poll::Pending;
+                }
+                let n = st.budget.min(buf.len());
+                st.output.extend_from_slice(&buf[..n]);
+                st.budget -= n;
+                Poll::Ready(Ok(n))
+            }
+            fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        const PINGS: usize = 4000;
+        const PAYLOAD_LEN: usize = 125;
+        // 服务端发出的未掩码 Pong：2 字节头 + 125 字节载荷（≤125，无扩展长度）。
+        const MAX_PONG_FRAME: usize = 2 + PAYLOAD_LEN;
+
+        let mut input = Vec::new();
+        for i in 0..PINGS {
+            let payload = vec![(i % 251) as u8; PAYLOAD_LEN];
+            input.extend_from_slice(&build_frame(OP_PING, &payload, true));
+        }
+        let tail = b"data-after-ping-flood".to_vec();
+        input.extend_from_slice(&build_frame(OP_BINARY, &tail, true));
+
+        let state = Arc::new(Mutex::new(MockState {
+            input,
+            output: Vec::new(),
+            budget: 4096,
+            write_waker: None,
+            read_waker: None,
+        }));
+        // 服务端视角：客户端发来的 Ping 带掩码；本端的 Pong 不带掩码。
+        let mut ws = WsStream::new(
+            MockIo {
+                state: state.clone(),
+            },
+            false,
+            Vec::new(),
+        );
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut buf = [0u8; 256];
+        let mut got_tail = Vec::new();
+        let mut pongs = 0usize;
+        let mut max_pending = 0usize;
+        let mut pauses = 0usize;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+
+        loop {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "背压恢复循环没有进展（pongs={pongs}/{PINGS}）"
+            );
+            // 每轮最多让底层写 4 KiB：模拟读 Pong 很慢的对端。
+            state.lock().unwrap().budget = 4096;
+            let mut rb = ReadBuf::new(&mut buf);
+            let r = Pin::new(&mut ws).poll_read(&mut cx, &mut rb);
+            let filled = rb.filled().to_vec();
+            drop(rb);
+            let pending = ws.pending_write_bytes();
+            max_pending = max_pending.max(pending);
+            assert!(
+                pending <= WRITE_BUFFER + MAX_PONG_FRAME,
+                "自动 Pong 队列越界：{pending} > WRITE_BUFFER({WRITE_BUFFER}) + {MAX_PONG_FRAME}"
+            );
+
+            // 先把本轮已写出的 Pong 解出来并逐帧校验（输出可能因 4 KiB 额度在
+            // 帧中间截断，take_frame 会留下残余，下一轮 poll_write 继续追加）。
+            let mut out = std::mem::take(&mut state.lock().unwrap().output);
+            while let Some((op, fin, body)) =
+                take_frame(&mut out, true).expect("服务端发出的帧必须合法")
+            {
+                assert_eq!(op, OP_PONG, "服务端在这里只应自动回 Pong");
+                assert!(fin, "Pong 必须是不分片的控制帧");
+                let want = vec![(pongs % 251) as u8; PAYLOAD_LEN];
+                assert_eq!(
+                    body, want,
+                    "第 {pongs} 个 Pong 的载荷/顺序必须与 Ping 一一对应"
+                );
+                pongs += 1;
+            }
+            state.lock().unwrap().output = out;
+
+            match r {
+                Poll::Ready(Ok(())) => {
+                    if !filled.is_empty() {
+                        got_tail.extend_from_slice(&filled);
+                        assert_eq!(got_tail, tail, "Ping 流之后的数据帧必须原样交付");
+                    }
+                }
+                Poll::Ready(Err(e)) => panic!("poll_read 出错：{e}"),
+                Poll::Pending => {
+                    if pending >= WRITE_BUFFER {
+                        pauses += 1;
+                        assert!(
+                            state.lock().unwrap().write_waker.is_some(),
+                            "因自动 Pong 背压返回 Pending 前必须登记写就绪 waker"
+                        );
+                    } else if pending == 0
+                        && ws.raw.is_empty()
+                        && state.lock().unwrap().input.is_empty()
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+
+        assert!(pauses > 0, "4000 个 Ping + 4 KiB 写额度必须触发读侧背压");
+        assert!(
+            max_pending <= WRITE_BUFFER + MAX_PONG_FRAME,
+            "max pending_write_bytes={max_pending} 超过 WRITE_BUFFER + 一个 Pong 帧"
+        );
+        assert_eq!(pongs, PINGS, "4000 个 Pong 必须全部发出，不能丢也不能重复");
+        assert_eq!(got_tail, tail, "背压恢复后数据帧不能丢");
+        assert_eq!(ws.pending_write_bytes(), 0, "最终 tx 应排空");
+        assert!(
+            state.lock().unwrap().read_waker.is_some(),
+            "读完 input 等待更多数据时必须登记读就绪 waker"
+        );
+    }
+
+    /// Round 25：真实 `ws::accept`/`ws::connect` 上的 Ping 洪泛 + 延迟读 Pong。
+    ///
+    /// 对端先只发 4000 个 Ping（不读 Pong），服务端读侧必须在自动 Pong 队列达到
+    /// `WRITE_BUFFER` 时暂停（而不是一次 poll_read 把 4000 个 Pong 全堆进 tx）；
+    /// 对端开始读 Pong 后必须恢复并把 4000 个 Pong 全部送出，最后正常 EOF、
+    /// 不出现读写互锁。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ping_flood_with_late_pong_reader_is_bounded_and_loses_no_pongs() {
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        const PINGS: usize = 4000;
+        const PAYLOAD_LEN: usize = 125;
+        const MAX_PONG_FRAME: usize = 2 + PAYLOAD_LEN;
+
+        let (a, b) = tokio::io::duplex(4096);
+        let srv = tokio::spawn(async move { accept(a).await.expect("ws accept") });
+        let client = connect(b, "example.com", FRP_WS_PATH, &[])
+            .await
+            .expect("ws connect");
+        let (mut client_rd, mut client_wr) = tokio::io::split(client.into_inner());
+
+        let writer = tokio::spawn(async move {
+            for i in 0..PINGS {
+                let payload = vec![(i % 251) as u8; PAYLOAD_LEN];
+                client_wr
+                    .write_all(&build_frame(OP_PING, &payload, true))
+                    .await
+                    .expect("client ping write");
+            }
+            client_wr.shutdown().await.expect("client shutdown");
+        });
+
+        // 等服务端第一次观测到背压（Pending）后再开始读 Pong，保证旧实现会先在
+        // 单次 poll_read 里把 4000 个 Pong 全堆进 tx。
+        let (drain_tx, drain_rx) = tokio::sync::oneshot::channel::<()>();
+        let reader = tokio::spawn(async move {
+            drain_rx.await.expect("drain start signal");
+            let mut raw = Vec::new();
+            let mut got = Vec::new();
+            let mut buf = [0u8; 8192];
+            loop {
+                let n = tokio::time::timeout(Duration::from_secs(15), client_rd.read(&mut buf))
+                    .await
+                    .expect("client pong read timed out")
+                    .expect("client pong read failed");
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&buf[..n]);
+                while let Some((op, fin, body)) =
+                    take_frame(&mut raw, true).expect("服务端发出的帧必须合法")
+                {
+                    assert_eq!(op, OP_PONG, "服务端在这里只应自动回 Pong");
+                    assert!(fin, "Pong 必须是不分片的控制帧");
+                    got.push(body);
+                }
+            }
+            got
+        });
+
+        let mut server = tokio::time::timeout(Duration::from_secs(5), srv)
+            .await
+            .expect("ws accept timed out")
+            .expect("accept task panicked");
+        let mut buf = [0u8; 1024];
+        let mut drain_tx = Some(drain_tx);
+        let mut paused = 0usize;
+        let mut max_pending = 0usize;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "读写互锁：服务端没有在 30s 内读到 EOF（paused={paused}）"
+            );
+            match tokio::time::timeout(Duration::from_millis(40), server.read(&mut buf)).await {
+                Ok(Ok(0)) => break,
+                Ok(Ok(n)) => panic!("Ping 洪泛不应产生业务数据，却读到 {n} 字节"),
+                Ok(Err(e)) => panic!("server read failed: {e}"),
+                Err(_) => {
+                    let pending = server.pending_write_bytes();
+                    max_pending = max_pending.max(pending);
+                    assert!(
+                        pending <= WRITE_BUFFER + MAX_PONG_FRAME,
+                        "自动 Pong 队列越界：{pending} > WRITE_BUFFER({WRITE_BUFFER}) + {MAX_PONG_FRAME}"
+                    );
+                    if pending >= WRITE_BUFFER {
+                        paused += 1;
+                        if let Some(tx) = drain_tx.take() {
+                            tx.send(()).expect("pong reader still alive");
+                        }
+                    }
+                }
+            }
+        }
+
+        assert!(
+            paused > 0,
+            "4000 个 Ping + 4096 字节 duplex 必须触发读侧背压"
+        );
+        assert!(
+            max_pending <= WRITE_BUFFER + MAX_PONG_FRAME,
+            "max pending_write_bytes={max_pending} 超过 WRITE_BUFFER + 一个 Pong 帧"
+        );
+        assert_eq!(
+            server.pending_write_bytes(),
+            0,
+            "EOF 之前必须把全部 Pong 排空，不能带残留 Pong 报 EOF"
+        );
+        // 关掉服务端写方向，客户端 reader 才能读到 EOF；此时所有 Pong 都已写出。
+        drop(server);
+
+        let pongs = tokio::time::timeout(Duration::from_secs(10), reader)
+            .await
+            .expect("pong reader timed out")
+            .expect("pong reader task panicked");
+        assert_eq!(pongs.len(), PINGS, "4000 个 Ping 必须有 4000 个 Pong");
+        for (i, body) in pongs.iter().enumerate() {
+            assert_eq!(
+                body.as_slice(),
+                &vec![(i % 251) as u8; PAYLOAD_LEN],
+                "第 {i} 个 Pong 的载荷/顺序不对"
+            );
+        }
+        tokio::time::timeout(Duration::from_secs(10), writer)
+            .await
+            .expect("ping writer timed out")
+            .expect("ping writer task panicked");
     }
 
     /// 路径里的字节必须原样穿过（含非 UTF-8 与 0x00）——
