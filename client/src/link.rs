@@ -1,4 +1,5 @@
-//! 与服务端的控制连接工厂（TCP / TLS / yamux / QUIC）及 QUIC 迁移看门狗。
+//! 与服务端的控制连接工厂（TCP / TLS / WebSocket / HTTP Upgrade / yamux / QUIC）
+//! 及 QUIC 迁移看门狗。
 //!
 //! 职责：按配置建立控制链路（`ServerLink::open`）、按需开流（`connect`）、读写
 //! 协商出的能力位，以及出口 IP 变化时的 QUIC rebind。
@@ -77,7 +78,12 @@ fn nlink_quic_requested(cfg: &ClientConfig) -> bool {
 }
 
 impl ServerLink {
-    /// 建立控制链路（TCP / TLS / yamux / QUIC）。
+    /// 建立控制链路（TCP / TLS / WebSocket / HTTP Upgrade / yamux / QUIC）。
+    ///
+    /// `transport_protocol = "http-upgrade"` / `"http-upgrade-tls"` 与 WebSocket
+    /// 一样由 [`raw_connect`] 完成底层升级；`tcp_mux=true` 时升级后的裸流再套
+    /// yamux，`tcp_mux=false` 时 [`Self::connect`] 为每条工作连接各自调用
+    /// `raw_connect`（每次都会重新做 HTTP Upgrade 握手）。
     ///
     /// **调用方必须在 `open` 之前取好 OIDC access token**：`tcpMux` 的 yamux
     /// 会话与 QUIC 连接建立后，服务端就开始计登录前闸门（默认 30 秒）。

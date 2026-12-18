@@ -1,7 +1,7 @@
-//! 出站拨号与底层连接建立（TCP / TLS / WebSocket / KCP）。
+//! 出站拨号与底层连接建立（TCP / TLS / WebSocket / HTTP Upgrade / KCP）。
 //!
 //! 职责：解析服务端地址，按 `dialServerTimeout` / `connectServerLocalIP` /
-//! `dialServerKeepalive` 拨号，并套上 TLS / WebSocket / KCP，供控制连接与工作
+//! `dialServerKeepalive` 拨号，并套上 TLS / WebSocket / HTTP Upgrade / KCP，供控制连接与工作
 //! 连接复用。
 //! 并发/所有权契约：全部是无状态函数，每条连接各建一条流；不持有任务、通道或
 //! 原子计数。
@@ -22,7 +22,7 @@ use nfrp_common::frp;
 use nfrp_common::{
     config::{is_kcp, ClientConfig},
     frp::{stream::BoxStream, tls},
-    util, ws,
+    http_upgrade, util, ws,
 };
 use tokio::net::{TcpSocket, TcpStream, UdpSocket};
 use tokio::task::JoinSet;
@@ -348,20 +348,20 @@ fn ws_host_authority(host: &str, port: u16) -> String {
     }
 }
 
-/// 客户端 WebSocket 握手的 `host`（`Host` 头 + `ws::connect` 派生 `Origin` 的
-/// authority）。
+/// 客户端 Upgrade 类握手的 `host`（`Host` 头；WebSocket 伪装时也是默认
+/// `Origin` 的 authority）。
 ///
 /// 取值顺序与官方 frpc 对齐：
 ///
-/// * 显式配置了 `transport.websocket.host`：原样使用（NFRP 扩展，反代按 Host
-///   分流时用）；
-/// * `wss`：官方取 `tls.serverName`（留空时退回 `serverAddr`），都不带端口；
-/// * 明文 `websocket`：官方取拨号地址 `serverAddr:serverPort`。
-fn websocket_host_authority(cfg: &ClientConfig) -> String {
-    if !cfg.websocket.host.trim().is_empty() {
-        return cfg.websocket.host.clone();
+/// * 显式配置了对应传输的 `host`：原样使用（反代按 Host 分流时用）；
+/// * TLS 协议（`wss` / `http-upgrade-tls`）：取 `tls.serverName`（留空时退回
+///   `serverAddr`），都不带端口；
+/// * 明文协议：官方取拨号地址 `serverAddr:serverPort`。
+fn upgrade_host_authority(cfg: &ClientConfig, configured: &str, tls_protocol: bool) -> String {
+    if !configured.trim().is_empty() {
+        return configured.to_string();
     }
-    if cfg.websocket_tls() {
+    if tls_protocol {
         // 官方 wss 的 websocket Host 取 TLS 的 ServerName（serverAddr 是 IP、
         // tls.serverName 是域名时，必须发域名，否则反代 vhost 404）。
         let host = if cfg.tls_server_name.trim().is_empty() {
@@ -378,6 +378,17 @@ fn websocket_host_authority(cfg: &ClientConfig) -> String {
         };
     }
     ws_host_authority(&cfg.server_addr, cfg.server_port)
+}
+
+/// WebSocket 握手的 `host`（`Host` 头 + `ws::connect` 派生 `Origin` 的 authority）。
+fn websocket_host_authority(cfg: &ClientConfig) -> String {
+    upgrade_host_authority(cfg, &cfg.websocket.host, cfg.websocket_tls())
+}
+
+/// HTTP Upgrade 握手的 `host`（`Host` 头；`upgrade = "websocket"` 时也用于
+/// 默认 `Origin` 的 authority）。
+fn http_upgrade_host_authority(cfg: &ClientConfig) -> String {
+    upgrade_host_authority(cfg, &cfg.http_upgrade.host, cfg.http_upgrade_tls())
 }
 
 /// TLS 握手的 SNI / 证书校验名：显式 `tls.serverName` 优先，留空回退 `serverAddr`。
@@ -469,8 +480,9 @@ pub(crate) async fn raw_connect(cfg: &ClientConfig) -> Result<BoxStream> {
     };
 
     let name = tls_server_name_for_connect(cfg);
-    // `protocol = "wss"` 自带 TLS，不用再写一遍 `transport.tls.enable`。
-    let tls_on = cfg.tls_enable || cfg.websocket_tls();
+    // `wss` / `http-upgrade-tls` 自带 TLS，不用再写一遍 `transport.tls.enable`；
+    // 明文 `websocket` / `http-upgrade` 仍跟随 `transport.tls.enable`（官方同口径）。
+    let tls_on = cfg.tls_enable || cfg.websocket_tls() || cfg.http_upgrade_tls();
 
     // **`verifyServerCert = true`
     //    但 TLS 没开时必须显著告警** —— 否则这是"安全配置静默失效"。
@@ -537,7 +549,8 @@ pub(crate) async fn raw_connect(cfg: &ClientConfig) -> Result<BoxStream> {
     // 官方 wss 分支没有 CustomTLSHeadByte 钩子：TLS 必须直接以标准
     // ClientHello(0x16) 开始；即使 transport.tls 里显式写了
     // disableCustomTLSFirstByte=false，wss 也不发 0x17。
-    let disable_custom_first_byte = !cfg.tls_custom_first_byte || cfg.websocket_tls();
+    let disable_custom_first_byte =
+        !cfg.tls_custom_first_byte || cfg.websocket_tls() || cfg.http_upgrade_tls();
     let stream = tls::connect_client(
         stream,
         &tls::ClientTlsOptions {
@@ -553,29 +566,50 @@ pub(crate) async fn raw_connect(cfg: &ClientConfig) -> Result<BoxStream> {
     )
     .await?;
 
-    if !cfg.websocket_enabled() {
-        return Ok(stream);
+    if cfg.websocket_enabled() {
+        // TLS + WebSocket 同时打开是个真实的坑，必须当场喊出来：
+        // 官方 frps 在 **TLS 之前**按明文前缀 `GET /~!frp` 嗅探 WebSocket，
+        // 套了 TLS 之后首字节变成 0x16，服务端只会把它当成一条普通 frp 连接，
+        // 表现为"连上就断"，而两边日志都看不出所以然。
+        if tls_on && !cfg.websocket_tls() {
+            warn!(
+                "同时打开了 transport.tls 与 WebSocket：官方 frps 在 TLS **之前**嗅探 \
+                 WebSocket 前缀，这种组合直连主端口会握手失败；\
+                  如果要 wss，请把 protocol 设为 \"wss\" 并由前置代理（nginx 等）终结 TLS"
+            );
+        }
+
+        let host = websocket_host_authority(cfg);
+        let path = cfg.websocket.effective_path();
+        let ws = ws::connect(stream, &host, path, &[])
+            .await
+            .with_context(|| format!("WebSocket 握手失败（{host}{path}）"))?;
+        info!(%host, %path, tls = tls_on, "控制连接改走 WebSocket 传输");
+        return Ok(Box::pin(ws));
     }
 
-    // TLS + WebSocket 同时打开是个真实的坑，必须当场喊出来：
-    // 官方 frps 在 **TLS 之前**按明文前缀 `GET /~!frp` 嗅探 WebSocket，
-    // 套了 TLS 之后首字节变成 0x16，服务端只会把它当成一条普通 frp 连接，
-    // 表现为"连上就断"，而两边日志都看不出所以然。
-    if tls_on && !cfg.websocket_tls() {
-        warn!(
-            "同时打开了 transport.tls 与 WebSocket：官方 frps 在 TLS **之前**嗅探 \
-             WebSocket 前缀，这种组合直连主端口会握手失败；\
-             如果要 wss，请把 protocol 设为 \"wss\" 并由前置代理（nginx 等）终结 TLS"
+    if cfg.http_upgrade_enabled() {
+        // HTTP Upgrade 的 TLS 层（http-upgrade-tls，或 http-upgrade +
+        // transport.tls.enable）已经在上面完成；这里只做 HTTP/1.1 101 升级。
+        // 服务端会先终结 TLS 再审升级请求，所以不会出现 WebSocket 那种
+        // "TLS 之后首字节不是 GET" 的歧义。
+        let host = http_upgrade_host_authority(cfg);
+        let path = cfg.http_upgrade.effective_path();
+        let upgrade = cfg.http_upgrade.effective_upgrade();
+        let stream = http_upgrade::connect(stream, &host, &cfg.http_upgrade, &[])
+            .await
+            .with_context(|| format!("HTTP Upgrade 握手失败（{host}{path}，upgrade={upgrade}）"))?;
+        info!(
+            %host,
+            %path,
+            upgrade,
+            tls = tls_on,
+            "控制连接改走 HTTP Upgrade 传输"
         );
+        return Ok(Box::pin(stream));
     }
 
-    let host = websocket_host_authority(cfg);
-    let path = cfg.websocket.effective_path();
-    let ws = ws::connect(stream, &host, path, &[])
-        .await
-        .with_context(|| format!("WebSocket 握手失败（{host}{path}）"))?;
-    info!(%host, %path, tls = tls_on, "控制连接改走 WebSocket 传输");
-    Ok(Box::pin(ws))
+    Ok(stream)
 }
 
 /// 建立一条 KCP 连接（裸 UDP 上的可靠传输）。
@@ -1249,5 +1283,194 @@ mod tests {
         .expect("local_addr 解析不应超时")
         .expect("local_addr 应能经 dnsServer 解析并回退到可达地址");
         assert_eq!(chosen, live);
+    }
+
+    /// HTTP Upgrade 的 Host authority 与 WebSocket 同口径：显式 host 优先；
+    /// TLS 协议取 tls.serverName（留空回退 serverAddr，不带端口）；明文取
+    /// serverAddr:serverPort；IPv6 加方括号并去掉 zone。
+    #[test]
+    fn http_upgrade_host_authority_matches_websocket_style() {
+        let mut cfg = ClientConfig {
+            transport_protocol: "http-upgrade".into(),
+            server_addr: "127.0.0.1".into(),
+            server_port: 7000,
+            ..Default::default()
+        };
+        assert_eq!(http_upgrade_host_authority(&cfg), "127.0.0.1:7000");
+
+        cfg.http_upgrade.host = "edge.example.com".into();
+        assert_eq!(http_upgrade_host_authority(&cfg), "edge.example.com");
+
+        cfg.http_upgrade.host.clear();
+        cfg.server_addr = "::1".into();
+        assert_eq!(http_upgrade_host_authority(&cfg), "[::1]:7000");
+
+        let mut tls = ClientConfig {
+            transport_protocol: "http-upgrade-tls".into(),
+            server_addr: "127.0.0.1".into(),
+            server_port: 7000,
+            tls_server_name: "up.example.com".into(),
+            ..Default::default()
+        };
+        assert_eq!(http_upgrade_host_authority(&tls), "up.example.com");
+        tls.tls_server_name.clear();
+        assert_eq!(http_upgrade_host_authority(&tls), "127.0.0.1");
+        tls.server_addr = "fe80::1%55".into();
+        assert_eq!(http_upgrade_host_authority(&tls), "[fe80::1]");
+    }
+
+    /// `raw_connect` 选到 `http-upgrade` 时：明文发 HTTP/1.1 GET（绝不发
+    /// WebSocket 帧），Host/Connection/Upgrade/Sec-WebSocket-* 头齐全，升级后
+    /// 返回的是裸字节流（2 KiB 任意字节原样往返）。
+    #[tokio::test]
+    async fn raw_connect_http_upgrade_uses_http_handshake_and_raw_stream() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let port = addr.port();
+        let server = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut head = Vec::new();
+            let mut chunk = [0u8; 1024];
+            while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = s.read(&mut chunk).await.unwrap();
+                assert!(n > 0, "客户端在请求头发完前断开");
+                head.extend_from_slice(&chunk[..n]);
+            }
+            let text = String::from_utf8_lossy(&head).to_string();
+            assert!(
+                text.starts_with("GET /custom-upgrade HTTP/1.1\r\n"),
+                "升级请求行不对（plain 不应先做 TLS/WS）：{text}"
+            );
+            assert!(
+                text.contains(&format!("\r\nHost: 127.0.0.1:{port}\r\n")),
+                "{text}"
+            );
+            assert!(text.contains("\r\nConnection: Upgrade\r\n"), "{text}");
+            assert!(text.contains("\r\nUpgrade: websocket\r\n"), "{text}");
+            let lower = text.to_ascii_lowercase();
+            assert!(lower.contains("\r\nsec-websocket-key: "), "{text}");
+            assert!(
+                lower.contains("\r\nsec-websocket-version: 13\r\n"),
+                "{text}"
+            );
+            assert!(
+                text.contains(&format!("\r\nOrigin: http://127.0.0.1:{port}\r\n")),
+                "{text}"
+            );
+            s.write_all(
+                b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            // 任意字节（不像合法 WS 帧）都必须原样作为裸流交付。
+            let mut payload = [0u8; 2048];
+            for (i, b) in payload.iter_mut().enumerate() {
+                *b = (i % 251) as u8;
+            }
+            s.write_all(&payload).await.unwrap();
+            s.flush().await.unwrap();
+            let mut echoed = [0u8; 2048];
+            s.read_exact(&mut echoed).await.unwrap();
+            assert_eq!(echoed, payload);
+        });
+
+        let cfg = ClientConfig {
+            server_addr: "127.0.0.1".into(),
+            server_port: port,
+            tls_enable: false,
+            transport_protocol: "http-upgrade".into(),
+            http_upgrade: http_upgrade::HttpUpgradeConfig {
+                path: "/custom-upgrade".into(),
+                upgrade: "websocket".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut stream = tokio::time::timeout(TEST_GUARD, raw_connect(&cfg))
+            .await
+            .expect("raw_connect 不应超时")
+            .expect("raw_connect 应完成 HTTP Upgrade");
+        let mut payload = [0u8; 2048];
+        for (i, b) in payload.iter_mut().enumerate() {
+            *b = (i % 251) as u8;
+        }
+        let mut back = [0u8; 2048];
+        stream.read_exact(&mut back).await.unwrap();
+        assert_eq!(back, payload, "升级后应收到服务端 101 之后的裸字节");
+        stream.write_all(&payload).await.unwrap();
+        stream.flush().await.unwrap();
+        server.await.unwrap();
+    }
+
+    /// `raw_connect` 的 TLS 套壳顺序：`http-upgrade-tls` 强制 TLS（即使
+    /// tls.enable=false）；明文 `http-upgrade` 在 tls.enable=true 时也先 TLS。
+    /// 服务端必须先在 TLS 里看到 `GET {path} HTTP/1.1`，再回 101；101 后
+    /// 紧跟的字节同样按裸流保留。
+    #[tokio::test]
+    async fn raw_connect_http_upgrade_tls_orders_tls_then_http_upgrade() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        for (protocol, tls_enable) in [("http-upgrade-tls", false), ("http-upgrade", true)] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let acceptor = tokio_rustls::TlsAcceptor::from(
+                    nfrp_common::frp::tls::server_config().expect("测试 TLS 服务端配置"),
+                );
+                let mut tls = tokio::time::timeout(Duration::from_secs(10), acceptor.accept(tcp))
+                    .await
+                    .expect("TLS 服务端握手超时")
+                    .expect("客户端必须先做 TLS 握手");
+                let mut head = Vec::new();
+                let mut chunk = [0u8; 1024];
+                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = tls.read(&mut chunk).await.unwrap();
+                    assert!(n > 0, "TLS 里在 HTTP 请求头发完前断开");
+                    head.extend_from_slice(&chunk[..n]);
+                }
+                let text = String::from_utf8_lossy(&head).to_string();
+                assert!(
+                    text.starts_with("GET /tls-upgrade HTTP/1.1\r\n"),
+                    "TLS 解密后的首部应为 HTTP GET：{text}"
+                );
+                assert!(text.contains("\r\nUpgrade: frp\r\n"), "{text}");
+                assert!(!text.to_ascii_lowercase().contains("sec-websocket-key"));
+                tls.write_all(
+                    b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: frp\r\nConnection: Upgrade\r\n\r\ntls-early",
+                )
+                .await
+                .unwrap();
+                tls.flush().await.unwrap();
+                let mut tail = [0u8; 4];
+                tls.read_exact(&mut tail).await.unwrap();
+                assert_eq!(&tail, b"ping");
+            });
+
+            let cfg = ClientConfig {
+                server_addr: "127.0.0.1".into(),
+                server_port: addr.port(),
+                tls_enable,
+                transport_protocol: protocol.into(),
+                http_upgrade: http_upgrade::HttpUpgradeConfig {
+                    path: "/tls-upgrade".into(),
+                    upgrade: "frp".into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut stream = tokio::time::timeout(TEST_GUARD, raw_connect(&cfg))
+                .await
+                .unwrap_or_else(|_| panic!("{protocol}: raw_connect 超时"))
+                .unwrap_or_else(|e| panic!("{protocol}: raw_connect 失败：{e:#}"));
+            let mut early = [0u8; 9];
+            stream.read_exact(&mut early).await.unwrap();
+            assert_eq!(&early, b"tls-early", "{protocol}: 101 后的字节不能丢");
+            stream.write_all(b"ping").await.unwrap();
+            stream.flush().await.unwrap();
+            server.await.unwrap();
+        }
     }
 }

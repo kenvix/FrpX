@@ -31,7 +31,7 @@ use nfrp_common::{
         conn::{self, ServerAccept},
         stream::{BoxStream, PrefixedStream},
     },
-    util, ws,
+    http_upgrade, util, ws,
 };
 use tracing::{debug, info, warn};
 
@@ -185,6 +185,216 @@ pub(super) fn ws_request_prefix(cfg: &ServerConfig) -> Vec<u8> {
     cfg.websocket.request_prefix()
 }
 
+/// 主端口升级请求行的联合判定结果（WebSocket + HTTP Upgrade）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum UpgradeLineMatch {
+    /// 命中 `[transport.websocket]` 的请求行。
+    WebSocket,
+    /// 命中 `[transport.httpUpgrade]` 的请求行。
+    HttpUpgrade,
+    /// 两者路径配置相同，需读完请求头按 `Upgrade` 令牌决定。
+    Ambiguous,
+    /// 现有字节仍是某一路径的前缀，需要继续读。
+    NeedMore,
+    /// 两路都不匹配（普通 HTTP / 裸 frp / TLS）。
+    None,
+}
+
+/// 联合判定 `GET {path} `：WebSocket 与 HTTP Upgrade 共用一个主端口嗅探器。
+///
+/// 两条路径默认不同（`/~!frp` vs `/~!frp-upgrade`），都能被精确区分。
+/// 若用户把两条路径配成同一个，则返回 [`UpgradeLineMatch::Ambiguous`]，
+/// 由调用者读完请求头后按 `Upgrade` 令牌（`frp` vs `websocket`）决定。
+pub(super) fn classify_upgrade_request_line(head: &[u8], cfg: &ServerConfig) -> UpgradeLineMatch {
+    use nfrp_common::http_upgrade::RequestLineMatch as Hu;
+    use nfrp_common::ws::RequestLineMatch as Ws;
+
+    let ws = cfg.websocket.classify_request_line(head);
+    let http_upgrade = cfg.http_upgrade.classify_request_line(head);
+    match (ws, http_upgrade) {
+        (Ws::WebSocket, Hu::HttpUpgrade) => UpgradeLineMatch::Ambiguous,
+        (Ws::WebSocket, _) => UpgradeLineMatch::WebSocket,
+        (_, Hu::HttpUpgrade) => UpgradeLineMatch::HttpUpgrade,
+        (Ws::NeedMore, _) | (_, Hu::NeedMore) => UpgradeLineMatch::NeedMore,
+        _ => UpgradeLineMatch::None,
+    }
+}
+
+/// 联合嗅探最多需要读的字节数：两条请求行前缀中较长者 + 分隔空格。
+fn upgrade_probe_need(cfg: &ServerConfig) -> usize {
+    ws_request_prefix(cfg)
+        .len()
+        .max(cfg.http_upgrade.request_prefix().len())
+        + 1
+}
+
+/// 在 `head` 已有若干字节的基础上，继续读到能判定请求行（或读满上限）。
+async fn read_upgrade_probe<R>(
+    stream: &mut R,
+    timeout: Duration,
+    cfg: &ServerConfig,
+    mut head: Vec<u8>,
+) -> std::io::Result<Vec<u8>>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    let max = upgrade_probe_need(cfg);
+    let deadline = tokio::time::Instant::now() + timeout;
+    while classify_upgrade_request_line(&head, cfg) == UpgradeLineMatch::NeedMore
+        && head.len() < max
+    {
+        let want = (max - head.len()).min(256);
+        let mut chunk = [0u8; 256];
+        match tokio::time::timeout_at(
+            deadline,
+            tokio::io::AsyncReadExt::read(stream, &mut chunk[..want]),
+        )
+        .await
+        {
+            Ok(Ok(0)) => break,
+            Ok(Ok(n)) => head.extend_from_slice(&chunk[..n]),
+            Ok(Err(e)) => return Err(e),
+            Err(_) => break,
+        }
+    }
+    Ok(head)
+}
+
+/// 两条升级路径配置相同时，读完请求头并按 `Upgrade` 令牌消除歧义。
+async fn resolve_ambiguous_upgrade<R>(
+    stream: &mut R,
+    timeout: Duration,
+    cfg: &ServerConfig,
+    mut head: Vec<u8>,
+) -> std::io::Result<(UpgradeLineMatch, Vec<u8>)>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    const MAX_UPGRADE_HEAD: usize = 16 * 1024;
+    let deadline = tokio::time::Instant::now() + timeout;
+    while !head.windows(4).any(|w| w == b"\r\n\r\n") && head.len() < MAX_UPGRADE_HEAD {
+        let mut chunk = [0u8; 1024];
+        match tokio::time::timeout_at(deadline, tokio::io::AsyncReadExt::read(stream, &mut chunk))
+            .await
+        {
+            Ok(Ok(0)) => break,
+            Ok(Ok(n)) => head.extend_from_slice(&chunk[..n]),
+            Ok(Err(e)) => return Err(e),
+            Err(_) => break,
+        }
+    }
+    use nfrp_common::http_upgrade::UpgradeKind;
+    let resolved = match http_upgrade::upgrade_kind_from_head_bytes(&head) {
+        // `frp` 令牌只可能是 HTTP Upgrade。
+        Some(UpgradeKind::Frp) => UpgradeLineMatch::HttpUpgrade,
+        // 同名路径下的 `websocket`：服务端 httpUpgrade.upgrade 配成 websocket 时
+        // 优先 HTTP Upgrade（允许伪装与旧 WS 在同一路径共存）；否则保持旧 WS 行为。
+        Some(UpgradeKind::WebSocket) => {
+            if cfg.http_upgrade.effective_upgrade() == UpgradeKind::WebSocket.as_token() {
+                UpgradeLineMatch::HttpUpgrade
+            } else {
+                UpgradeLineMatch::WebSocket
+            }
+        }
+        None => UpgradeLineMatch::WebSocket,
+    };
+    Ok((resolved, head))
+}
+
+/// `handle_conn` 内部嗅探结果：升级成功 / 不是升级 / 对端已关闭。
+enum Sniffed<S> {
+    Upgrade(BoxStream),
+    NotUpgrade(PrefixedStream<S>),
+    Closed,
+}
+
+/// 在一条流上嗅探并完成 WebSocket / HTTP Upgrade 握手。
+///
+/// 既用于主端口的明文连接（`head` 里带着已读到的 `GET` 首字节），也用于
+/// TLS 终结后的流（`head` 为空，函数自己先读首字节）—— `http-upgrade-tls`
+/// 就是后者。
+async fn sniff_upgrade<S>(
+    mut stream: S,
+    cfg: Arc<ServerConfig>,
+    peer: SocketAddr,
+    mut head: Vec<u8>,
+) -> Result<Sniffed<S>>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    if head.is_empty() {
+        let mut first = [0u8; 1];
+        match tokio::time::timeout(
+            PROBE_TIMEOUT,
+            tokio::io::AsyncReadExt::read(&mut stream, &mut first),
+        )
+        .await
+        {
+            Ok(Ok(0)) => return Ok(Sniffed::Closed),
+            Ok(Ok(_)) => head.push(first[0]),
+            Ok(Err(e)) => return Err(e).context("读取首字节失败"),
+            Err(_) => {
+                debug!(%peer, "等待首字节超时，断开");
+                return Ok(Sniffed::Closed);
+            }
+        }
+    }
+    if head[0] != b'G' {
+        return Ok(Sniffed::NotUpgrade(PrefixedStream::new(head, stream)));
+    }
+
+    let mut head = read_upgrade_probe(&mut stream, PROBE_TIMEOUT, &cfg, head)
+        .await
+        .context("读取 HTTP Upgrade 请求行失败")?;
+    let mut matched = classify_upgrade_request_line(&head, &cfg);
+    if matched == UpgradeLineMatch::Ambiguous {
+        let (resolved, resolved_head) =
+            resolve_ambiguous_upgrade(&mut stream, PROBE_TIMEOUT, &cfg, head)
+                .await
+                .context("读取 HTTP Upgrade 请求头失败")?;
+        head = resolved_head;
+        matched = resolved;
+    }
+
+    match matched {
+        UpgradeLineMatch::WebSocket => {
+            let raw: BoxStream = Box::pin(PrefixedStream::new(head, stream));
+            let ws = match tokio::time::timeout(PROBE_TIMEOUT, ws::accept(raw)).await {
+                Ok(r) => r.context("WebSocket 升级失败（关闭连接）")?,
+                Err(_) => {
+                    debug!(%peer, "WebSocket 握手超时（{:?}），断开", PROBE_TIMEOUT);
+                    return Ok(Sniffed::Closed);
+                }
+            };
+            info!(%peer, "WebSocket 控制连接已建立");
+            Ok(Sniffed::Upgrade(Box::pin(ws)))
+        }
+        UpgradeLineMatch::HttpUpgrade => {
+            let raw: BoxStream = Box::pin(PrefixedStream::new(head, stream));
+            let upgraded = match tokio::time::timeout(
+                PROBE_TIMEOUT,
+                http_upgrade::accept_with_config(raw, &cfg.http_upgrade),
+            )
+            .await
+            {
+                Ok(r) => r.context("HTTP Upgrade 升级失败（关闭连接）")?,
+                Err(_) => {
+                    debug!(%peer, "HTTP Upgrade 握手超时（{:?}），断开", PROBE_TIMEOUT);
+                    return Ok(Sniffed::Closed);
+                }
+            };
+            info!(
+                %peer,
+                path = %cfg.http_upgrade.effective_path(),
+                upgrade = %cfg.http_upgrade.effective_upgrade(),
+                "HTTP Upgrade 控制连接已建立"
+            );
+            Ok(Sniffed::Upgrade(Box::pin(upgraded)))
+        }
+        _ => Ok(Sniffed::NotUpgrade(PrefixedStream::new(head, stream))),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 连接分发
 // ---------------------------------------------------------------------------
@@ -198,10 +408,11 @@ pub(super) async fn handle_conn<S>(
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
-    // 第零层：WebSocket 嗅探。**必须在 TLS 之前**，理由见 [`WS_PREFIX`]。
+    // 第零层：升级嗅探（WebSocket / HTTP Upgrade）。**必须在 TLS 之前**，理由见
+    // [`WS_PREFIX`]：明文升级请求的首字节是 `G`，TLS 握手首字节是 0x16/0x17。
     //
     // 只先读 1 个字节：不是 `G` 就立刻还回去、原样往下走，
-    // 非 WebSocket 的客户端因此只多付一次"首字节到达"的等待，与改造前等价
+    // 非升级的客户端因此只多付一次"首字节到达"的等待，与改造前等价
     // （下面 `tls::accept_server` 本来也要做同样的探测）。
     let mut first = [0u8; 1];
     match tokio::time::timeout(
@@ -220,52 +431,19 @@ where
     }
 
     if first[0] == b'G' {
-        // 可能是 `GET {effective_path} `。按配置派生前缀并多读 1 字节：
-        // 路径后必须是请求行空格才算 WebSocket，否则 `path="/w"` 会把普通
-        // HTTP 的 `GET /w/child` 送进 `ws::accept` 后回 400（x06-mux）。
-        // 自定义 path 可能比默认的 10 字节更长；对不上的字节一个不丢 ——
-        // 全部塞回去按普通连接处理。
-        let ws_prefix = ws_request_prefix(&cfg);
-        let probe_len = ws_prefix.len() + 1;
-        let mut head = vec![0u8; probe_len];
-        head[0] = first[0];
-        let mut got = 1usize;
-        while got < probe_len {
-            match tokio::time::timeout(
-                PROBE_TIMEOUT,
-                tokio::io::AsyncReadExt::read(&mut stream, &mut head[got..]),
-            )
-            .await
-            {
-                Ok(Ok(0)) | Err(_) => break,
-                Ok(Ok(n)) => got += n,
-                Ok(Err(e)) => return Err(e).context("读取 WebSocket 请求行失败"),
-            }
-        }
-        if got == probe_len
-            && cfg.websocket.classify_request_line(&head) == ws::RequestLineMatch::WebSocket
-        {
-            let raw: BoxStream = Box::pin(PrefixedStream::new(head, stream));
-            // 握手响应写已有 CONN_WRITE_TIMEOUT（见 common/src/ws.rs）；这里再给
-            // 整个升级（含读请求头）套一层总超时，慢滴流 / 不读响应的对端都不能
-            // 永久占住接入任务。
-            let ws = match tokio::time::timeout(PROBE_TIMEOUT, ws::accept(raw)).await {
-                Ok(r) => r.context("WebSocket 升级失败（关闭连接）")?,
-                Err(_) => {
-                    debug!(%peer, "WebSocket 握手超时（{:?}），断开", PROBE_TIMEOUT);
-                    return Ok(());
-                }
-            };
-            info!(%peer, "WebSocket 控制连接已建立");
+        match sniff_upgrade(stream, cfg.clone(), peer, vec![first[0]]).await? {
             // 升级之后就是一条普通流：yamux（若开启）与 frp 握手照旧。
-            return handle_stream(Box::pin(ws), peer, cfg, registry).await;
+            Sniffed::Upgrade(stream) => {
+                return handle_stream(stream, peer, cfg, registry).await;
+            }
+            Sniffed::NotUpgrade(stream) => {
+                let stream = frp::tls::accept_server(stream, true, cfg.effective_tls_force())
+                    .await
+                    .context("TLS 协商失败")?;
+                return handle_after_tls(stream, peer, cfg, registry).await;
+            }
+            Sniffed::Closed => return Ok(()),
         }
-        head.truncate(got);
-        let stream: BoxStream = Box::pin(PrefixedStream::new(head, stream));
-        let stream = frp::tls::accept_server(stream, true, cfg.effective_tls_force())
-            .await
-            .context("TLS 协商失败")?;
-        return handle_stream(stream, peer, cfg, registry).await;
     }
 
     let stream: BoxStream = Box::pin(PrefixedStream::new(vec![first[0]], stream));
@@ -273,7 +451,25 @@ where
     let stream = frp::tls::accept_server(stream, true, cfg.effective_tls_force())
         .await
         .context("TLS 协商失败")?;
-    handle_stream(stream, peer, cfg, registry).await
+    handle_after_tls(stream, peer, cfg, registry).await
+}
+
+/// TLS 终结之后再嗅探一次 HTTP Upgrade。
+///
+/// `http-upgrade-tls` 的线序是 `TCP -> TLS -> HTTP GET`，服务端在解密后的流上
+/// 才能看到 `GET {path} HTTP/1.1`；`http-upgrade` 在 `transport.tls.enable =
+/// true` 时也走这条路。明文 frp / yamux 会原样落回 [`handle_stream`]。
+async fn handle_after_tls(
+    stream: BoxStream,
+    peer: SocketAddr,
+    cfg: Arc<ServerConfig>,
+    registry: Arc<Registry>,
+) -> Result<()> {
+    match sniff_upgrade(stream, cfg.clone(), peer, Vec::new()).await? {
+        Sniffed::Upgrade(stream) => handle_stream(stream, peer, cfg, registry).await,
+        Sniffed::NotUpgrade(stream) => handle_stream(Box::pin(stream), peer, cfg, registry).await,
+        Sniffed::Closed => Ok(()),
+    }
 }
 
 /// 在一条已就绪的流上继续分层（yamux / frp 握手）。

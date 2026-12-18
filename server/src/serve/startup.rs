@@ -318,17 +318,21 @@ impl MainPortMux {
 /// 否则它会被 `looks_like_http_request` 误送进 HTTP vhost）。
 const MUX_HEAD_NEED: usize = super::conn::WS_PREFIX.len();
 
-/// 给定 WebSocket 请求行前缀，主端口分类**最多**需要读多少字节。
+/// 给定 WebSocket / HTTP Upgrade 两条请求行前缀，主端口分类**最多**需要读多少字节。
 ///
 /// 官方 golib mux 用 `maxNeedBytesNum`（所有 route 的 `needBytesNum` 最大值）
 /// 做 `io.ReadFull`；这里同理：基线是 10 字节（覆盖 3 字节 HTTP 方法前缀与
-/// 默认 `GET /~!frp`），若配置的 WebSocket 路径更长，则还要多读一个路径后的
-/// 请求行空格，否则无法区分 `GET {path}` 与 `GET {path}/child` 这类普通 HTTP。
+/// 默认 `GET /~!frp`），若任一条升级路径更长，则还要多读一个路径后的请求行
+/// 空格，否则无法区分 `GET {path}` 与 `GET {path}/child` 这类普通 HTTP。
+/// 默认 HTTP Upgrade 路径（`GET /~!frp-upgrade`）比 WS 默认路径长，且以 WS
+/// 默认路径为前缀，所以必须取两者的最大值，不能只按 WS 长度停止读取。
 ///
 /// 这只是上限：`read_main_head_for_ws` 在基线 10 字节后只在现有字节仍能匹配
-/// `GET {path}` 时继续读，普通 HTTP 不会被长 path 拖到超时（x06-mux）。
-fn mux_head_need(ws_prefix: &[u8]) -> usize {
-    MUX_HEAD_NEED.max(ws_prefix.len() + 1)
+/// 某条 `GET {path}` 时继续读，普通 HTTP 不会被长 path 拖到超时（x06-mux）。
+fn mux_head_need(ws_prefix: &[u8], http_upgrade_prefix: &[u8]) -> usize {
+    MUX_HEAD_NEED
+        .max(ws_prefix.len() + 1)
+        .max(http_upgrade_prefix.len() + 1)
 }
 
 /// 从主端口读走最多 `need` 字节（[`mux_head_need`]）的首部前缀。
@@ -383,13 +387,15 @@ where
     Ok(buf[..got].to_vec())
 }
 
-/// WebSocket 感知的主端口读头（生产路径用）。
+/// 升级感知（WebSocket + HTTP Upgrade）的主端口读头（生产路径用）。
 ///
 /// 基线仍读满 [`MUX_HEAD_NEED`] 字节（保持 3 字节 HTTP 方法 / h2c 分段判定）；
-/// 之后只在已读字节仍可能匹配 `GET {effective_path} ` 时继续读，最多到
-/// [`mux_head_need`]：
+/// 之后只在已读字节仍可能匹配某条 `GET {effective_path} ` 时继续读，最多到
+/// [`mux_head_need`]（两条前缀的最大值）：
 ///
 /// * 默认 path：WS 升级读到路径后的空格（11 字节）即停；普通 HTTP 10 字节即停；
+/// * 默认 HTTP Upgrade path：`GET /~!frp-upgrade ` 需要 19 字节，期间 WS 已经
+///   判为不匹配，但 HTTP Upgrade 仍是前缀，必须继续读；
 /// * 自定义长 path：普通 `GET /x` 在 10 字节处就发现不匹配并返回，不会等满 path；
 /// * 自定义短 path（如 `/w`）：按 `classify_request_line` 要求路径后是空格，
 ///   `/w/child`、`/w?x` 不会被误判为 WebSocket（x06-mux）。
@@ -397,24 +403,40 @@ async fn read_main_head_for_ws<R>(
     stream: &mut R,
     timeout: Duration,
     websocket: &nfrp_common::ws::WebSocketConfig,
+    http_upgrade: &nfrp_common::http_upgrade::HttpUpgradeConfig,
 ) -> std::io::Result<Vec<u8>>
 where
     R: tokio::io::AsyncRead + Unpin,
 {
+    use nfrp_common::http_upgrade::RequestLineMatch as HttpUpgradeMatch;
     use nfrp_common::ws::RequestLineMatch;
     use tokio::io::AsyncReadExt;
 
-    let max = mux_head_need(&websocket.request_prefix());
+    let max = mux_head_need(&websocket.request_prefix(), &http_upgrade.request_prefix());
     let mut buf = vec![0u8; max];
     let mut got = 0usize;
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
-        let ready = got >= MUX_HEAD_NEED
-            && websocket.classify_request_line(&buf[..got]) != RequestLineMatch::NeedMore;
+        let head = &buf[..got];
+        let still_prefix = websocket.classify_request_line(head) == RequestLineMatch::NeedMore
+            || http_upgrade.classify_request_line(head) == HttpUpgradeMatch::NeedMore;
+        let ready = got >= MUX_HEAD_NEED && !still_prefix;
         if ready || got >= max {
             break;
         }
-        match tokio::time::timeout_at(deadline, stream.read(&mut buf[got..])).await {
+        // **不要越过基线 10 字节多读**：非 GET 方法（TRACE / CONNECT / h2c
+        // `PRI` 等）在基线之前就已判定与升级无关；若对着 19 字节的缓冲一次
+        // 读到 19，会把 `\r\n\r\n` 之后的部分请求体留在内核缓冲里，vhost 回完
+        // 404/405 就关连接，Windows 会因未读字节发 RST，客户端看到
+        // `ConnectionReset` 而不是响应。基线之后只有在字节仍可能匹配
+        // `GET {path} ` 时才继续读到 `max`（自定义长路径 / 默认 HTTP Upgrade）。
+        let target = if got < MUX_HEAD_NEED {
+            MUX_HEAD_NEED
+        } else {
+            max
+        };
+        let want = (target - got).min(max - got);
+        match tokio::time::timeout_at(deadline, stream.read(&mut buf[got..got + want])).await {
             Ok(Ok(0)) => break,
             Ok(Ok(n)) => got += n,
             Ok(Err(e)) => return Err(e),
@@ -480,7 +502,7 @@ async fn dispatch_main_conn_with_timeout(
     mux: MainPortMux,
     timeout: Duration,
 ) -> Result<()> {
-    let head = read_main_head_for_ws(&mut stream, timeout, &cfg.websocket)
+    let head = read_main_head_for_ws(&mut stream, timeout, &cfg.websocket, &cfg.http_upgrade)
         .await
         .context("读取主端口首部失败")?;
     if head.len() < MUX_HEAD_NEED {
@@ -489,17 +511,21 @@ async fn dispatch_main_conn_with_timeout(
         debug!(%peer, got = head.len(), "主端口首部不完整，关闭连接");
         return Ok(());
     }
-    let ws_match = cfg.websocket.classify_request_line(&head);
-    if ws_match == nfrp_common::ws::RequestLineMatch::NeedMore {
+    let line_match = super::conn::classify_upgrade_request_line(&head, &cfg);
+    if line_match == super::conn::UpgradeLineMatch::NeedMore {
         // 读到 EOF / 超时仍没读完整 `GET {path} `：无法判定，按不完整首部关闭。
-        debug!(%peer, got = head.len(), "主端口首部仍不足以判定 WebSocket，关闭连接");
+        debug!(%peer, got = head.len(), "主端口首部仍不足以判定升级请求，关闭连接");
         return Ok(());
     }
+    let is_upgrade = matches!(
+        line_match,
+        super::conn::UpgradeLineMatch::WebSocket
+            | super::conn::UpgradeLineMatch::HttpUpgrade
+            | super::conn::UpgradeLineMatch::Ambiguous
+    );
     let muxed = if head[0] == 0x16 {
         mux.https.as_ref()
-    } else if ws_match == nfrp_common::ws::RequestLineMatch::NotWebSocket
-        && looks_like_http_request(&head)
-    {
+    } else if !is_upgrade && looks_like_http_request(&head) {
         mux.http.as_ref()
     } else {
         None
@@ -516,7 +542,7 @@ async fn dispatch_main_conn_with_timeout(
         )
         .await;
     }
-    // 其余流量（frp 明文 / 自定义 TLS 首字节 0x17 / WebSocket）回到原入口；
+    // 其余流量（frp 明文 / 自定义 TLS 首字节 0x17 / 升级请求）回到原入口；
     // 已读走的前缀必须原样回放。
     let stream = PrefixedStream::new(head, stream);
     handle_conn(stream, peer, cfg, registry).await
@@ -807,8 +833,16 @@ pub async fn serve_on_with(
     //   `httpMuxOn` / `httpsMuxOn` **复用主监听器**（accept 循环按首字节分流），
     //   不再单独 bind（否则必然 EADDRINUSE）。
     let vhost_ports = configured_vhost_ports(&cfg);
+    let (mux_http, mux_https) = muxed_vhost_ports(&cfg, addr.port());
+    #[cfg(target_os = "windows")]
+    let http_sys_wanted = cfg.http_sys.enable
+        && (vhost_ports.iter().any(|(port, _)| port.is_some())
+            || !cfg.http_sys.http_url_prefixes.is_empty()
+            || !cfg.http_sys.https_url_prefixes.is_empty());
+    #[cfg(not(target_os = "windows"))]
+    let http_sys_wanted = false;
     let mut main_mux = MainPortMux::default();
-    if vhost_ports.iter().any(|(port, _)| port.is_some()) {
+    if vhost_ports.iter().any(|(port, _)| port.is_some()) || http_sys_wanted {
         let table = Arc::new(VhostTable::default());
         registry.attach_vhosts(table.clone());
 
@@ -818,10 +852,34 @@ pub async fn serve_on_with(
         // 内置页，我们读一次失败时同样只警告 + 回落，行为对外一致。
         let not_found_page = load_not_found_page(&cfg.custom_404_page);
 
-        // 与官方 `service.go:221-232` 相同的 mux 判据：只在
-        // `bindAddr == proxyBindAddr` 且端口完全相同的时候才复用主监听器。
-        // 以**实际 listener 端口**为准（serve_with 下 == frp_bind_port()）。
-        let (mux_http, mux_https) = muxed_vhost_ports(&cfg, addr.port());
+        let http_opts = vhost::VhostOpts::new(vhost::VhostKind::Http, cfg.tcpmux_passthrough)
+            .with_timeout(cfg.vhost_http_timeout())
+            .with_not_found_page(not_found_page.clone());
+
+        // Windows：优先尝试 HTTP.sys offload；绑定失败 warning 后继续走 raw listener。
+        // HTTP.sys 成功接管的端口必须跳过下面的 raw bind，否则会抢同一端口。
+        let mut http_sys_http_ports: Vec<u16> = Vec::new();
+        let mut http_sys_https_ports: Vec<u16> = Vec::new();
+        #[cfg(target_os = "windows")]
+        if http_sys_wanted {
+            let bound = super::http_sys::start(
+                &cfg,
+                &registry,
+                table.clone(),
+                http_opts.clone(),
+                addr.port(),
+                mux_http,
+                mux_https,
+            );
+            http_sys_http_ports = bound.http_ports.clone();
+            http_sys_https_ports = bound.https_ports.clone();
+            if !bound.http_ports.is_empty() || !bound.https_ports.is_empty() {
+                tasks.spawn(async move {
+                    let _keep_bound = bound;
+                    std::future::pending::<()>().await;
+                });
+            }
+        }
 
         // vhost 的 HTTP/HTTPS/tcpmux 监听跟随 `proxyBindAddr`
         //   （官方 `ProxyBindAddr` 的作用范围之一就是 vhost 端口；留空时
@@ -829,6 +887,16 @@ pub async fn serve_on_with(
         let proxy_host = cfg.effective_proxy_bind_addr();
         for (port, kind) in vhost_ports {
             let Some(vport) = port else { continue };
+            #[cfg(target_os = "windows")]
+            if (kind == vhost::VhostKind::Http && http_sys_http_ports.contains(&vport))
+                || (kind == vhost::VhostKind::Https && http_sys_https_ports.contains(&vport))
+            {
+                info!(
+                    "{} 虚拟主机由 HTTP.sys 接管 :{vport}（跳过 raw listener）",
+                    kind.label()
+                );
+                continue;
+            }
             let mut opts = vhost::VhostOpts::new(kind, cfg.tcpmux_passthrough);
             if kind == vhost::VhostKind::Http {
                 // 官方只给 http vhost 的 ReverseProxy 配了 ResponseHeaderTimeout，
@@ -1916,8 +1984,8 @@ mod tests {
                 "HTTP/1.1 404",
             ),
         ];
-        for (parts, expected) in cases {
-            let resp = mux_probe(port, &parts).await;
+        for (parts, expected) in cases.iter() {
+            let resp = mux_probe(port, parts).await;
             assert!(
                 resp.starts_with(expected),
                 "请求分段 {:?} 应得到 {expected}（进入 HTTP vhost），实际：{resp:?}",
@@ -1931,42 +1999,67 @@ mod tests {
         let _ = handle.await;
     }
 
-    /// Round 21：主端口分类读取上限必须覆盖配置的 WebSocket 请求行
+    /// 主端口分类读取上限必须覆盖配置的 WebSocket 与 HTTP Upgrade 请求行
     /// `GET {path}` 及其后的空格分隔符；默认路径保持官方 10 字节基线，
     /// 比默认更长的自定义 path 必须多读，短 path 不能缩短基线（否则 3 字节
     /// HTTP 方法分段会误判）。注意这是**上限**，普通 HTTP 会提前停止读取。
     #[test]
-    fn mux_head_need_accounts_for_configured_websocket_path() {
-        let default_prefix = ServerConfig::default().websocket.request_prefix();
-        assert_eq!(default_prefix, super::super::conn::WS_PREFIX);
+    fn mux_head_need_accounts_for_configured_upgrade_paths() {
+        let default_ws = ServerConfig::default().websocket.request_prefix();
+        let default_http = ServerConfig::default().http_upgrade.request_prefix();
+        assert_eq!(default_ws, super::super::conn::WS_PREFIX);
+        assert_eq!(default_http, b"GET /~!frp-upgrade");
         assert_eq!(
-            mux_head_need(&default_prefix),
-            11,
-            "默认路径本身 10 字节 + 1 字节请求行空格"
+            mux_head_need(&default_ws, &default_http),
+            "GET /~!frp-upgrade".len() + 1,
+            "默认 HTTP Upgrade 路径比 WS 长，且以 WS 默认路径为前缀，必须读满 19 字节"
         );
 
         for path in ["/w", "/a", "/"] {
-            let prefix = nfrp_common::ws::WebSocketConfig {
+            let ws = nfrp_common::ws::WebSocketConfig {
+                path: path.into(),
+                ..Default::default()
+            }
+            .request_prefix();
+            let http = nfrp_common::http_upgrade::HttpUpgradeConfig {
                 path: path.into(),
                 ..Default::default()
             }
             .request_prefix();
             assert_eq!(
-                mux_head_need(&prefix),
+                mux_head_need(&ws, &http),
                 MUX_HEAD_NEED,
-                "短路径 {path:?} 不能把基线降到 10 以下"
+                "两条短路径（{path:?}）不能把基线降到 10 以下"
             );
         }
         for path in ["/custom", "/custom/ws/path", "/~!frp/custom"] {
-            let prefix = nfrp_common::ws::WebSocketConfig {
+            let ws = nfrp_common::ws::WebSocketConfig {
                 path: path.into(),
                 ..Default::default()
             }
             .request_prefix();
+            let expected = ("GET ".len() + path.len() + 1)
+                .max(default_http.len() + 1)
+                .max(MUX_HEAD_NEED);
             assert_eq!(
-                mux_head_need(&prefix),
-                "GET ".len() + path.len() + 1,
-                "长路径 {path:?} 的上限必须包含完整请求行前缀与分隔符"
+                mux_head_need(&ws, &default_http),
+                expected,
+                "WebSocket 长路径 {path:?} 的上限必须包含完整请求行前缀、分隔符与 HTTP Upgrade 默认路径"
+            );
+        }
+        for path in ["/custom", "/custom/http/upgrade/path"] {
+            let http = nfrp_common::http_upgrade::HttpUpgradeConfig {
+                path: path.into(),
+                ..Default::default()
+            }
+            .request_prefix();
+            let expected = ("GET ".len() + path.len() + 1)
+                .max(default_ws.len() + 1)
+                .max(MUX_HEAD_NEED);
+            assert_eq!(
+                mux_head_need(&default_ws, &http),
+                expected,
+                "HTTP Upgrade 自定义路径 {path:?} 的上限必须包含完整请求行前缀与分隔符"
             );
         }
     }

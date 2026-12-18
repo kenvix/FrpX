@@ -12,7 +12,7 @@
 //! * **需要重启**：端口、token、协议、资源上限，以及**所有启动期固化**的
 //!   `auth` / `acl` / `roles` / `audit` / `nlink` / `lb_policy` / `tls_*` /
 //!   `web_server` 监听参数 / `metrics_server` / `http_plugins` /
-//!   `ssh_tunnel_gateway` / `websocket` / `vnet` 等 —— 检测到变化就**明确
+//!   `ssh_tunnel_gateway` / `websocket` / `http_upgrade` / `vnet` 等 —— 检测到变化就**明确
 //!   告警**并列出字段，而不是假装生效。
 //!
 //! ## 不变量：重启字段清单必须穷尽
@@ -182,7 +182,7 @@ pub fn apply_dynamic(
 /// * `lb_policy`：`registry.set_lb_policy(...)` 只在启动时调用；
 /// * `web_server` / `metrics_server` / `tls_*` / `enable_prometheus` /
 ///   `assets_dir` / `pprof_enable` / `http_plugins` / `ssh_tunnel_gateway` /
-///   `websocket` / `vnet` / `vnet_port` / `hot_reload` 等：监听器、证书、
+///   `websocket` / `http_upgrade` / `vnet` / `vnet_port` / `hot_reload` 等：监听器、证书、
 ///   插件集合与启动开关都已在启动时安装；
 /// * 端口 / 地址 / 资源上限 / 超时 / 日志落盘：监听器、连接状态机与日志
 ///   subscriber 已按旧值构建。
@@ -276,6 +276,8 @@ fn restart_required_fields(old: &ServerConfig, new: &ServerConfig) -> Vec<&'stat
         deny_unknown,
         audit,
         websocket,
+        http_upgrade,
+        http_sys,
         vnet,
         vnet_port,
         // 解析副产物：仅用于启动日志提示「官方配置里哪些字段没实现」。
@@ -463,6 +465,8 @@ fn restart_required_fields(old: &ServerConfig, new: &ServerConfig) -> Vec<&'stat
     differs_serialized!("roles", roles, &new.roles);
     differs_serialized!("audit", audit, &new.audit);
     differs_serialized!("websocket", websocket, &new.websocket);
+    differs_serialized!("http_upgrade", http_upgrade, &new.http_upgrade);
+    differs_serialized!("http_sys", http_sys, &new.http_sys);
     differs_serialized!("vnet", vnet, &new.vnet);
 
     // `web_server.user` / `web_server.password` 是热字段（面板凭据可能回退到
@@ -1530,6 +1534,13 @@ mod tests {
             ("audit", |c| c.audit.max_file_mb = 32),
             ("websocket", |c| c.websocket.host = "ws.example.com".into()),
             ("websocket", |c| c.websocket.path = "/ws".into()),
+            ("http_upgrade", |c| {
+                c.http_upgrade.host = "upgrade.example.com".into()
+            }),
+            ("http_upgrade", |c| c.http_upgrade.path = "/upgrade".into()),
+            ("http_upgrade", |c| {
+                c.http_upgrade.upgrade = "websocket".into()
+            }),
             ("vnet", |c| c.vnet.address = "100.64.0.2".into()),
             ("vnet", |c| c.vnet.gateway = "100.64.0.1".into()),
             ("vnet", |c| c.vnet.auto_assign = true),

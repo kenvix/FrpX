@@ -105,11 +105,10 @@ impl UpgradeKind {
 impl HttpUpgradeConfig {
     /// 实际使用的路径（空白回落默认）。
     pub fn effective_path(&self) -> &str {
-        let path = self.path.trim();
-        if path.is_empty() {
+        if self.path.trim().is_empty() {
             FRP_HTTP_UPGRADE_PATH
         } else {
-            path
+            self.path.as_str()
         }
     }
 
@@ -689,7 +688,7 @@ mod tests {
         let (a, b) = tokio::io::duplex(64 * 1024);
         let server = tokio::spawn(async move {
             let mut s = accept(b).await.expect("服务端升级");
-            let mut buf = [0u8; 64];
+            let mut buf = vec![0u8; 64];
             let n = s.read(&mut buf).await.unwrap();
             buf.truncate(n);
             s.write_all(&buf).await.unwrap();
@@ -769,12 +768,28 @@ mod tests {
         .await
         .unwrap();
         raw.flush().await.unwrap();
-        let mut resp = [0u8; 128];
-        let n = raw.read(&mut resp).await.unwrap();
-        assert!(String::from_utf8_lossy(&resp[..n]).starts_with("HTTP/1.1 101 "));
-        let mut back = [0u8; 4];
-        raw.read_exact(&mut back).await.unwrap();
-        assert_eq!(&back, b"late");
+        let mut buf = Vec::new();
+        let end = loop {
+            if let Some(end) = find_head_end(&buf) {
+                break end;
+            }
+            let mut chunk = [0u8; 128];
+            let n = raw.read(&mut chunk).await.unwrap();
+            assert!(n > 0, "服务端在 101 响应头发完前断开");
+            buf.extend_from_slice(&chunk[..n]);
+        };
+        assert!(
+            String::from_utf8_lossy(&buf[..end]).starts_with("HTTP/1.1 101 "),
+            "{}",
+            String::from_utf8_lossy(&buf[..end])
+        );
+        while buf.len() < end + 4 {
+            let mut chunk = [0u8; 16];
+            let n = raw.read(&mut chunk).await.unwrap();
+            assert!(n > 0, "服务端在写出 101 后的字节前断开");
+            buf.extend_from_slice(&chunk[..n]);
+        }
+        assert_eq!(&buf[end..end + 4], b"late");
         server.await.unwrap();
 
         // 客户端：101 响应头之后紧跟的字节必须原样保留。
@@ -870,7 +885,7 @@ mod tests {
             path: "/custom/upgrade".into(),
             upgrade: "websocket".into(),
         };
-        let mut c = connect(c, "ignored.example", &cfg, &[])
+        let mut c = connect(c, "edge.example.com", &cfg, &[])
             .await
             .expect("客户端升级");
         let mut early = [0u8; 3];
@@ -895,7 +910,7 @@ mod tests {
         let n = raw.read(&mut resp).await.unwrap();
         let text = String::from_utf8_lossy(&resp[..n]).to_string();
         assert!(text.starts_with("HTTP/1.1 404 Not Found\r\n"), "{text}");
-        let err = server.await.unwrap().expect_err("错误路径必须被拒");
+        let err = server.await.unwrap().err().expect("错误路径必须被拒");
         assert!(err.to_string().contains("路径不匹配"), "{err}");
 
         // Upgrade 令牌不匹配：服务端回 400 并报错。
@@ -910,7 +925,7 @@ mod tests {
         let n = raw.read(&mut resp).await.unwrap();
         let text = String::from_utf8_lossy(&resp[..n]).to_string();
         assert!(text.starts_with("HTTP/1.1 400 Bad Request\r\n"), "{text}");
-        let err = server.await.unwrap().expect_err("错误令牌必须被拒");
+        let err = server.await.unwrap().err().expect("错误令牌必须被拒");
         assert!(err.to_string().contains("Upgrade"), "{err}");
 
         // 缺 Connection: Upgrade 同样拒绝。
@@ -960,7 +975,8 @@ mod tests {
         });
         let err = connect(c, "example.com", &HttpUpgradeConfig::default(), &[])
             .await
-            .expect_err("200 必须被拒");
+            .err()
+            .expect("200 必须被拒");
         assert!(err.to_string().contains("200"), "{err}");
         fake_task.await.unwrap();
 
@@ -978,7 +994,8 @@ mod tests {
         let cfg = test_cfg("/~!frp-upgrade", "websocket");
         let err = connect(c, "example.com", &cfg, &[])
             .await
-            .expect_err("Accept 不匹配必须被拒");
+            .err()
+            .expect("Accept 不匹配必须被拒");
         assert!(err.to_string().contains("Sec-WebSocket-Accept"), "{err}");
         fake_task.await.unwrap();
     }
