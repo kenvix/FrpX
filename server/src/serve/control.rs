@@ -185,6 +185,146 @@ fn parse_previous_proxy(
     }
 }
 
+/// 当前控制连接上单条非 UDP 消息体（JSON）可承载的字节上限。
+///
+/// v2 帧载荷 = 2 字节类型号 + JSON，上限 `MAX_FRAME_PAYLOAD`（65,536）；
+/// v1 的消息体上限由协商决定（默认 10,240，`udp_large` 66,060）。
+fn control_message_body_limit(conn: &FrpConn) -> usize {
+    match conn.version() {
+        nfrp_common::frp::WireVersion::V2 => nfrp_common::frp::wire::MAX_FRAME_PAYLOAD - 2,
+        nfrp_common::frp::WireVersion::V1 => conn.v1_max_msg_len().max(0) as usize,
+    }
+}
+
+fn new_proxy_resp_fits(resp: &NewProxyResp, limit: usize) -> bool {
+    serde_json::to_vec(resp).is_ok_and(|body| body.len() <= limit)
+}
+
+/// 在不改 `resp` 其它字段的前提下，`limit` 内能放下的 `error` 最长前缀的
+/// 字节边界；`None` 表示连空 `error` 都放不下。
+fn max_error_prefix_fitting(resp: &NewProxyResp, error: &str, limit: usize) -> Option<usize> {
+    let mut probe = resp.clone();
+    probe.error.clear();
+    if !new_proxy_resp_fits(&probe, limit) {
+        return None;
+    }
+    // 只在字符边界上二分，避免把多字节 UTF-8 截成非法字节。
+    let mut bounds: Vec<usize> = error.char_indices().map(|(i, _)| i).collect();
+    bounds.push(error.len());
+    let (mut lo, mut hi) = (0usize, bounds.len() - 1);
+    let mut best = None;
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2;
+        probe.error = error[..bounds[mid]].to_string();
+        if new_proxy_resp_fits(&probe, limit) {
+            best = Some(bounds[mid]);
+            lo = mid + 1;
+        } else if mid == 0 {
+            break;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    best
+}
+
+/// 把 `NewProxyResp` 收缩进当前线协议的帧上限。
+///
+/// Round 20：近帧上限的长名被拒时，`error` 里重复一份完整名字 + `proxy_name`
+/// 一份就会超过 v2 的 65,536 / v1 `udp_large` 66,060；v2 的 `send_msg` 直接
+/// 报错让控制循环退出，v1 则写到对端后由对端判超限断开 —— 客户端于是每 5 秒
+/// 重连一次，形成无限循环。
+///
+/// 收缩顺序按客户端最需要的语义排：
+/// 1. 成功回执（`error` 为空）先省掉只用于展示的 `remote_addr`；
+/// 2. 失败回执优先保留 `proxy_name`（客户端按它匹配在途 `NewProxy` 尝试），
+///    只截断 `error`（error 非空才能被当成失败）；
+/// 3. 只有 `proxy_name` 占满整帧、放不下任何非空 error 时才省掉它，此时保留
+///    完整的 error（error 为空会被客户端误当成成功，绝不能截成空串）。
+///
+/// 正常大小的回执原样返回，不产生额外拷贝。
+fn fit_new_proxy_resp(mut resp: NewProxyResp, limit: usize) -> NewProxyResp {
+    if new_proxy_resp_fits(&resp, limit) {
+        return resp;
+    }
+    if resp.error.is_empty() && !resp.remote_addr.is_empty() {
+        resp.remote_addr.clear();
+        if new_proxy_resp_fits(&resp, limit) {
+            return resp;
+        }
+    }
+    let full_error = std::mem::take(&mut resp.error);
+    let had_error = !full_error.is_empty();
+    // 失败回执的 error 必须保持非空：空的 error 会被客户端当成"注册成功"。
+    // 若名字 + 非空 error 一个字节都放不下（名字几乎占满整帧），走下面的
+    // "省掉 proxy_name、保留 error" 分支，而不是把 error 截成空串。
+    if let Some(end) = max_error_prefix_fitting(&resp, &full_error, limit) {
+        if !had_error || end > 0 {
+            resp.error = full_error[..end].to_string();
+            return resp;
+        }
+    }
+    // `proxy_name` 本身放不下（或放不下非空 error）：省掉名字，优先保留对人
+    // 最有用的 error。
+    resp.proxy_name.clear();
+    if let Some(end) = max_error_prefix_fitting(&resp, &full_error, limit) {
+        if !had_error || end > 0 {
+            resp.error = full_error[..end].to_string();
+            return resp;
+        }
+    }
+    // 极端兜底：连非空 error 都放不下时，至少保证帧不超限且语义仍是失败。
+    resp.error = "error".to_string();
+    if !new_proxy_resp_fits(&resp, limit) {
+        resp.error.clear();
+    }
+    resp
+}
+
+/// 回给客户端的 `NewProxy` 拒绝 / 失败文案：**不重复完整长名**。
+///
+/// 官方 summary 是 `new proxy [<name>] error`；`detailed_errors_to_client = true`
+/// 时 detail 里也常带完整代理名（如 `allowVisitors = false` 的拒绝）。60 KB 的
+/// 名字再与 `NewProxyResp.proxy_name` 相加会把回包撑到 ~120 KB。这里用短名
+/// 生成 summary，并把 detail 中出现的完整名替换成短名；短名逐字不变，因此
+/// 普通代理的文案与官方 / 旧版完全一致。
+fn new_proxy_error_to_client(cfg: &ServerConfig, name: &str, detail: &str) -> String {
+    let shown = nfrp_common::security::error_display_name(name);
+    let summary = format!("new proxy [{shown}] error");
+    if shown == name {
+        cfg.error_to_client(&summary, detail)
+    } else {
+        let detail = detail.replace(name, &shown);
+        cfg.error_to_client(&summary, &detail)
+    }
+}
+
+/// 把 `ServerCmd` 收缩进当前控制连接的消息体上限；放不下返回 `None`。
+///
+/// `add_proxy` 的外层 `proxy_name` 与 `proxy.name` 重复（32.6 KB 名字时
+/// 2×32.6 KB + 开销 > v2 65,536 / v1 `udp_large` 66,060）。先省它，再省仅用于
+/// 展示的 `reason`；`proxy` / `rollback_of` 等是命令语义本身，不能悄悄裁剪。
+/// 调用方对 `None` 必须回给面板一个明确错误，而不是写出超限帧或断开控制连接。
+fn fit_server_cmd(mut cmd: ServerCmd, limit: usize) -> Option<ServerCmd> {
+    let fits = |c: &ServerCmd| serde_json::to_vec(c).is_ok_and(|body| body.len() <= limit);
+    if fits(&cmd) {
+        return Some(cmd);
+    }
+    if cmd.op == msg::CMD_ADD_PROXY && !cmd.proxy_name.is_empty() {
+        cmd.proxy_name.clear();
+        if fits(&cmd) {
+            return Some(cmd);
+        }
+    }
+    if !cmd.reason.is_empty() {
+        cmd.reason.clear();
+        if fits(&cmd) {
+            return Some(cmd);
+        }
+    }
+    None
+}
+
 // ---------------------------------------------------------------------------
 // 控制连接
 // ---------------------------------------------------------------------------
@@ -611,9 +751,14 @@ pub(super) async fn handle_control(
     //
     // 面板替换失败时，注册表已经把旧监听器拆掉了；靠它才能把旧配置原样
     // 重新注册回来（客户端 `ServerCmdResp.previous_proxy` 也会带一份，二者
-    // 互为兜底）。只随本次控制连接存续，正常关闭 / 替换时同步清理。
+    // 互为兜底）。正常关闭 / 替换时同步清理。
+    //
+    // Round 20：NLink 续传命中时，上一个控制循环在暂停前把快照存进了同一个
+    // `ClientState`；这里取回它，否则续传后的新循环从空表开始，近帧上限的
+    // 旧配置一旦在回执里被裁掉 `previous_proxy`，失败的替换会把续传保住的
+    // 旧注册直接关掉。全新登录的 `ClientState` 没有快照，取回空表。
     let mut registered_wires: std::collections::HashMap<String, NewProxy> =
-        std::collections::HashMap::new();
+        client.take_registered_wires();
     // 本次控制连接里面板 `add_proxy` 的单调序号（跨名字共用，单调整体递增），
     // 用于给每次尝试打代次、避免旧尝试的失败回滚误伤更新的成功新增。
     let mut next_admin_epoch: u64 = 0;
@@ -776,11 +921,14 @@ pub(super) async fn handle_control(
                                 remote = %remote_addr,
                                 "忽略面板替换前遗留的同名 NewProxy（保留面板替换）"
                             );
-                            conn.send_msg(&FrpMessage::NewProxyResp(NewProxyResp {
-                                proxy_name: wire_name,
-                                remote_addr,
-                                ..Default::default()
-                            }))
+                            conn.send_msg(&FrpMessage::NewProxyResp(fit_new_proxy_resp(
+                                NewProxyResp {
+                                    proxy_name: wire_name,
+                                    remote_addr,
+                                    ..Default::default()
+                                },
+                                control_message_body_limit(&conn),
+                            )))
                             .await?;
                             continue;
                         }
@@ -998,7 +1146,7 @@ pub(super) async fn handle_control(
                                     )
                                     .await
                                     {
-                                        Ok(remote) => {
+                                        Ok((remote, effective_wire)) => {
                                             if ack.is_closed() {
                                                 // 面板已经超时放弃等待（或调用方被
                                                 // 取消）：这次注册是"迟到"的。不能
@@ -1080,13 +1228,18 @@ pub(super) async fn handle_control(
                                                     AdminGrant {
                                                         add_id,
                                                         epoch,
-                                                        signature: proxy_signature(&wire),
+                                                        // 快照 / grant 都记插件改写后的最终配置：
+                                                        // 之后回滚按它恢复，不能再把未改写的
+                                                        // 配置注册一遍（否则插件改写会叠加两次）。
+                                                        signature: proxy_signature(&effective_wire),
                                                         remote_addr: remote.clone(),
                                                         granted_at: Instant::now(),
                                                     },
                                                 );
-                                                registered_wires
-                                                    .insert(wire_name, wire);
+                                                registered_wires.insert(
+                                                    effective_wire.proxy_name.clone(),
+                                                    effective_wire,
+                                                );
                                                 let _ = ack.send(Ok(Some(remote)));
                                             }
                                         }
@@ -1225,9 +1378,14 @@ pub(super) async fn handle_control(
                                 None => Err("面板新增命令缺少代理配置".to_string()),
                             };
                             match parsed {
+                                // 客户端本地表键是 `proxy.name`；服务端下发的
+                                // 外层 `ServerCmd.proxy_name` 只是它的重复（Round 20
+                                // 起 add 不再发它，旧客户端也以 `proxy.name` 为准）。
+                                // 因此本地名必须取自解析出的 `ProxyConfig.name`，
+                                // 不能用可能为空 / 被旧调用方填错的 `cmd.proxy_name`。
                                 Ok(p) => Some((
                                     NewProxy::from_config(&p, &client.user),
-                                    cmd.proxy_name.clone(),
+                                    p.name.clone(),
                                 )),
                                 Err(e) => {
                                     let _ = ack.send(Err(e));
@@ -1238,10 +1396,20 @@ pub(super) async fn handle_control(
                             None
                         };
                         let id = cmd.id.clone();
-                        if let Err(e) = conn
-                            .send_msg(&FrpMessage::ServerCmd((*cmd).clone()))
-                            .await
-                        {
+                        // Round 20：32.6 KB 的代理名会让「proxy_name + proxy.name」
+                        // 的 add 命令超过 v2 65,536 / v1 `udp_large` 66,060；v2
+                        // `send_msg` 报错会让整个控制循环退出（所有隧道重连）。
+                        // 先按当前线协议收缩（去掉重复外层名 / reason），仍放不下
+                        // 就明确回给面板，不写出超限帧、也不断开这条控制连接。
+                        let limit = control_message_body_limit(&conn);
+                        let needed = serde_json::to_vec(&*cmd).map(|b| b.len()).unwrap_or(0);
+                        let Some(cmd) = fit_server_cmd(*cmd, limit) else {
+                            let _ = ack.send(Err(format!(
+                                "面板命令超出当前控制连接的帧上限（需要 {needed} 字节，上限 {limit} 字节）；请缩短代理名，或让客户端使用 frp-v2 / udp_large 连接"
+                            )));
+                            continue;
+                        };
+                        if let Err(e) = conn.send_msg(&FrpMessage::ServerCmd(cmd)).await {
                             break Err(e);
                         }
                         match add {
@@ -1368,6 +1536,11 @@ pub(super) async fn handle_control(
             let ttl = rt.resume_ttl();
             if let Some(c) = registry.detach(&run_id) {
                 c.set_suspended(true);
+                // Round 20：把本连接维护的 `registered_wires` 交给暂停中的
+                // `ClientState`，续传命中后由新控制循环 `take_registered_wires`
+                // 接回。必须早于 `SuspendedSession` 构造：续传可能在任何 await
+                // 之后立刻命中，晚写会让新循环读到空快照。
+                c.save_registered_wires(std::mem::take(&mut registered_wires));
                 let entry = crate::registry::SuspendedSession {
                     client: c,
                     slot: client.take_limit_guard(),
@@ -1566,6 +1739,12 @@ async fn send_admin_rollback(
         ..Default::default()
     };
     let id = rollback.id.clone();
+    let limit = control_message_body_limit(conn);
+    let Some(rollback) = fit_server_cmd(rollback, limit) else {
+        anyhow::bail!(
+            "回滚命令超出当前控制连接的帧上限（上限 {limit} 字节）：代理名过长，无法安全下发"
+        );
+    };
     conn.send_msg(&FrpMessage::ServerCmd(rollback)).await?;
     Ok(id)
 }
@@ -1768,10 +1947,12 @@ async fn restore_admin_previous(
 
 /// 在控制循环里完成面板 `add_proxy` 的服务端注册（客户端已确认之后）。
 ///
-/// 返回成功时的 `remote_addr`。失败时先把新注册的残留回收，再按
-/// `previous_wire` **恢复旧配置**（旧监听器 / 域名 / 端口 / 指标一起回来），
-/// 最后把错误交还面板。只有没有旧配置可恢复（例如全新名字，或旧客户端
-/// 没上报 `previous_proxy`）时才保持"清掉同名旧在途注册"的旧行为。
+/// 返回成功时的 `remote_addr` 与**最终生效的** `NewProxy`（可能经插件改写，
+/// 调用方据此更新 `registered_wires` 快照，避免回滚时把未改写的配置重新
+/// 注册一遍）。失败时先把新注册的残留回收，再按 `previous_wire` **恢复旧
+/// 配置**（旧监听器 / 域名 / 端口 / 指标一起回来），最后把错误交还面板。
+/// 只有没有旧配置可恢复（例如全新名字，或旧客户端没上报 `previous_proxy`）
+/// 时才保持"清掉同名旧在途注册"的旧行为。
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn finish_admin_add(
     cfg: &Arc<ServerConfig>,
@@ -1785,9 +1966,52 @@ pub(crate) async fn finish_admin_add(
     role: &nfrp_common::security::Role,
     sec: &Arc<crate::guard::SecurityContext>,
     login: &Login,
-) -> Result<String, AdminAddFailure> {
-    match crate::serve::register_proxy(cfg, registry, client, wire).await {
-        Ok(outcome) => {
+) -> Result<(String, NewProxy), AdminAddFailure> {
+    // Round 20 Finding 3：面板新增此前完全跳过 `[[httpPlugins]]` 的 NewProxy
+    // 钩子（只有普通 NewProxy 与 rollback restore 的客户端回报路径会跑），
+    // 导致插件对面板新增的 reject / 改写策略失效。这里与客户端 NewProxy
+    // 路径同序：先插件（可拒绝 / 改写），再按改写后的最终配置重过 RBAC，然后
+    // 才注册 —— 插件不能借改写绕过角色的类型 / 端口 / 配额限制。
+    let gated: Result<NewProxy, anyhow::Error> =
+        match run_new_proxy_plugins(registry, client, login, run_id, wire.clone()).await {
+            Ok(NewProxyPluginResult::Allowed(mut rewritten)) => {
+                // 面板新增的线上名以命令里的 `ProxyConfig.name` 为准：客户端
+                // 本地表 / 回滚目标 / `registered_wires` 键都按它建立。插件可以
+                // 改类型 / 端口 / 域名，但不能改名把两端对错位。
+                rewritten.proxy_name = wire.proxy_name.clone();
+                Ok(*rewritten)
+            }
+            Ok(NewProxyPluginResult::Rejected(reason)) => {
+                Err(anyhow::anyhow!("NewProxy 插件拒绝新增代理：{reason}"))
+            }
+            Err(e) => Err(anyhow::anyhow!("NewProxy 插件调用失败：{e:#}")),
+        };
+    let outcome = match gated {
+        Ok(effective_wire) => {
+            let used_proxies = client
+                .proxy_count()
+                .saturating_sub(usize::from(client.has_proxy(&effective_wire.proxy_name)));
+            if let Err(e) = sec.check_proxy(
+                role,
+                &effective_wire.proxy_name,
+                &effective_wire.proxy_type,
+                effective_wire.remote_port,
+                used_proxies,
+            ) {
+                Err(anyhow::anyhow!(
+                    "面板新增（插件改写后）被角色权限模型拒绝：{e}"
+                ))
+            } else {
+                match crate::serve::register_proxy(cfg, registry, client, &effective_wire).await {
+                    Ok(outcome) => Ok((outcome, effective_wire)),
+                    Err(e) => Err(e),
+                }
+            }
+        }
+        Err(e) => Err(e),
+    };
+    match outcome {
+        Ok((outcome, effective_wire)) => {
             if !outcome.adopted {
                 registry.metrics().proxies_total.inc();
                 registry.metrics().proxies_active.inc();
@@ -1800,7 +2024,7 @@ pub(crate) async fn finish_admin_add(
                     .target(local_name.to_string())
                     .detail(format!("add_proxy：已生效 remote={remote}")),
             );
-            Ok(remote)
+            Ok((remote, effective_wire))
         }
         Err(e) => {
             // 旧注册还在且指纹一致：说明新注册在拆旧之前就失败了，别按名
@@ -2002,15 +2226,13 @@ async fn handle_new_proxy(
             NewProxyPluginResult::Rejected(reason) => {
                 registry.metrics().proxy_failures.inc();
                 warn!(proxy = %plugin_proxy_name, "HTTP 插件拒绝代理注册：{reason}");
-                conn.send_msg(&FrpMessage::NewProxyResp(NewProxyResp {
+                let resp = NewProxyResp {
                     proxy_name: plugin_proxy_name.clone(),
-                    error: cfg.error_to_client(
-                        &format!("new proxy [{}] error", plugin_proxy_name),
-                        &reason,
-                    ),
+                    error: new_proxy_error_to_client(cfg, &plugin_proxy_name, &reason),
                     ..Default::default()
-                }))
-                .await?;
+                };
+                let resp = fit_new_proxy_resp(resp, control_message_body_limit(conn));
+                conn.send_msg(&FrpMessage::NewProxyResp(resp)).await?;
                 return Ok(None);
             }
         }
@@ -2042,15 +2264,16 @@ async fn handle_new_proxy(
                 .detail(e.to_string()),
         );
         warn!(proxy = %name, "代理注册被权限模型拒绝：{e:#}");
-        conn.send_msg(&FrpMessage::NewProxyResp(NewProxyResp {
+        let resp = NewProxyResp {
             proxy_name: name.clone(),
             // 详细错误里往往带着"别人的代理名 / 端口占用"这类
             // 信息，detailedErrorsToClient = false 时必须脱敏。
-            // 短句与官方 `handleNewProxy` 的 summary 逐字一致。
-            error: cfg.error_to_client(&format!("new proxy [{name}] error"), &e.to_string()),
+            // 短句与官方 `handleNewProxy` 的 summary 逐字一致（长名截断）。
+            error: new_proxy_error_to_client(cfg, &name, &e.to_string()),
             ..Default::default()
-        }))
-        .await?;
+        };
+        let resp = fit_new_proxy_resp(resp, control_message_body_limit(conn));
+        conn.send_msg(&FrpMessage::NewProxyResp(resp)).await?;
         return Ok(None);
     }
     // 续传重建的 UDP 自动端口：在第一次 `register_proxy` 之前捕获旧端口，
@@ -2180,15 +2403,16 @@ async fn handle_new_proxy(
             (
                 NewProxyResp {
                     proxy_name: name.clone(),
-                    // 同上：`detailedErrorsToClient = false` 时只回短句
-                    error: cfg
-                        .error_to_client(&format!("new proxy [{name}] error"), &e.to_string()),
+                    // 同上：`detailedErrorsToClient = false` 时只回短句；
+                    // 长名不重复进 error，避免回包超帧。
+                    error: new_proxy_error_to_client(cfg, &name, &e.to_string()),
                     ..Default::default()
                 },
                 None,
             )
         }
     };
+    let resp = fit_new_proxy_resp(resp, control_message_body_limit(conn));
     conn.send_msg(&FrpMessage::NewProxyResp(resp)).await?;
     Ok(registered)
 }
@@ -4465,10 +4689,28 @@ mod tests {
         role: Role,
         wire_version: WireVersion,
     ) -> Session {
+        spawn_admin_session_with_role_wire_opts(cfg, registry, run_id, role, wire_version, false)
+            .await
+    }
+
+    /// 同 [`spawn_admin_session_with_role_wire`]，并可协商 v1 `udp_large`
+    /// （66,060 字节上限；Round 20 的长名 `ServerCmd` / `NewProxyResp` 测试用）。
+    async fn spawn_admin_session_with_role_wire_opts(
+        cfg: &Arc<ServerConfig>,
+        registry: &Arc<Registry>,
+        run_id: &str,
+        role: Role,
+        wire_version: WireVersion,
+        udp_large: bool,
+    ) -> Session {
         // v2 近 64 KiB 的 NewProxy / ServerCmdResp 需要足够的管道容量。
         let (server_io, client_io) = tokio::io::duplex(1024 * 1024);
         let mut server = FrpConn::new(Box::pin(server_io), wire_version);
         let mut client = FrpConn::new(Box::pin(client_io), wire_version);
+        if udp_large {
+            server.set_udp_large(true);
+            client.set_udp_large(true);
+        }
         let st = nlink_state(ConnectionId::random(), false, None);
         server.enable_nlink(st.clone());
         client.enable_nlink(st);
@@ -4489,6 +4731,48 @@ mod tests {
             wire_version,
             "127.0.0.1:40000".parse().unwrap(),
             role,
+            cfg.clone(),
+            registry.clone(),
+            None,
+        ));
+        Session { task, conn: client }
+    }
+
+    /// 带 NLink 续传 + `server_cmd` 能力的 v2 控制会话（Round 20 续传快照测试用）。
+    ///
+    /// 第一次用某个 `(client_id, session_id)` 建连后注册代理并 `close()`，会话
+    /// 进入暂停；用同一对 `(client_id, session_id)` 再建一条即命中续传，复用
+    /// 同一个 `ClientState` / 监听器。
+    async fn spawn_resume_admin_session_v2(
+        cfg: &Arc<ServerConfig>,
+        registry: &Arc<Registry>,
+        run_id: &str,
+        client_id: &str,
+        session_id: ConnectionId,
+    ) -> Session {
+        let (server_io, client_io) = tokio::io::duplex(1024 * 1024);
+        let mut server = FrpConn::new(Box::pin(server_io), WireVersion::V2);
+        let mut client = FrpConn::new(Box::pin(client_io), WireVersion::V2);
+        let st = nlink_state(session_id, true, None);
+        server.enable_nlink(st.clone());
+        client.enable_nlink(st);
+        let login = Login {
+            user: "alice".into(),
+            client_id: client_id.into(),
+            ..Default::default()
+        };
+        let task = tokio::spawn(handle_control(
+            server,
+            login,
+            run_id.to_string(),
+            false,
+            nfrp_common::frp::msg::NfrpCaps {
+                server_cmd: true,
+                ..Default::default()
+            },
+            WireVersion::V2,
+            "127.0.0.1:40000".parse().unwrap(),
+            Role::unrestricted(),
             cfg.clone(),
             registry.clone(),
             None,
@@ -4618,7 +4902,15 @@ mod tests {
                 other => panic!("iter {iter}: 期望 ServerCmd，实际 {}", other.name()),
             };
             assert_eq!(cmd.op, msg::CMD_ADD_PROXY);
-            assert_eq!(cmd.proxy_name, "target");
+            // Round 20：add 的外层 `proxy_name` 已省掉，本地名在 `proxy.name` 里。
+            assert!(cmd.proxy_name.is_empty());
+            assert_eq!(
+                cmd.proxy
+                    .as_ref()
+                    .and_then(|v| v.get("name"))
+                    .and_then(|v| v.as_str()),
+                Some("target")
+            );
             sess.conn
                 .send_msg(&FrpMessage::ServerCmdResp(ok_server_cmd_resp(&cmd)))
                 .await
@@ -6031,5 +6323,1344 @@ mod tests {
             parse_previous_proxy(None, "alice.target", "alice", "add-1").is_none(),
             "没有 previous_proxy 时返回 None"
         );
+    }
+
+    // ------------------------------------------------------------------
+    // Round 20：长名 NewProxyResp / ServerCmd 的帧适配、面板新增插件闸、
+    // 续传后的 registered_wires 快照
+    // ------------------------------------------------------------------
+
+    /// Round 20 长名拒绝场景下的角色：允许 stcp / tcp 类型，但关闭访客类代理。
+    /// `allowVisitors = false` 的拒绝文案里带完整代理名（detailed 模式），
+    /// `detailed_errors_to_client = false` 的 summary 也带完整名字 —— 两者都会
+    /// 让 60 KB 名字在 `NewProxyResp` 里出现两次。
+    fn no_visitors_role() -> Role {
+        Role {
+            name: "no-visitors".into(),
+            users: vec!["alice".into()],
+            allow_proxy_types: vec!["stcp".into(), "tcp".into()],
+            port_range: None,
+            allow_manage: true,
+            allow_visitors: false,
+            max_proxies: 0,
+        }
+    }
+
+    /// 把 `NewProxy` 的 v2 载荷（类型号 + JSON）长度断言出来，便于检查是否
+    /// 确实能装进当前协议上限。
+    fn v2_new_proxy_payload_len(name: &str, proxy_type: &str) -> usize {
+        FrpMessage::NewProxy(NewProxy {
+            proxy_name: name.into(),
+            proxy_type: proxy_type.into(),
+            ..Default::default()
+        })
+        .encode()
+        .expect("编码 NewProxy")
+        .len()
+    }
+
+    /// Round 20 Finding 1：60 KB 长名被 RBAC（allowVisitors=false）拒绝时，
+    /// v2 的 `NewProxyResp` 不能再把完整名字重复进 error；回包适配 65,536
+    /// 帧上限、`proxy_name` 保留完整，控制连接必须仍可用（旧实现 120 KB
+    /// 触发 `v2 帧负载 ... 超过上限`，控制循环退出后客户端每 5 秒重连）。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn round20_long_name_new_proxy_rejection_resp_fits_v2() {
+        for detailed in [true, false] {
+            let mut raw = (*test_cfg(None)).clone();
+            raw.detailed_errors_to_client = detailed;
+            let cfg = Arc::new(raw);
+            let registry = test_registry(&cfg);
+            let run_id = format!("run-r20-long-v2-{detailed}");
+            let mut sess = spawn_admin_session_with_role_wire_opts(
+                &cfg,
+                &registry,
+                &run_id,
+                no_visitors_role(),
+                WireVersion::V2,
+                false,
+            )
+            .await;
+            let c = wait_registered(&registry, &run_id).await;
+            let long = format!("alice.{}", "a".repeat(60_000));
+            assert!(
+                v2_new_proxy_payload_len(&long, "stcp")
+                    <= nfrp_common::frp::wire::MAX_FRAME_PAYLOAD
+            );
+
+            let resp = sess
+                .proxy(NewProxy {
+                    proxy_name: long.clone(),
+                    proxy_type: "stcp".into(),
+                    ..Default::default()
+                })
+                .await;
+            assert!(!resp.error.is_empty(), "detailed={detailed}: 应回拒绝");
+            assert_eq!(
+                resp.proxy_name, long,
+                "detailed={detailed}: 完整 proxy_name 必须保留（客户端按名字匹配在途尝试）"
+            );
+            assert!(
+                resp.error.len() < 1024,
+                "detailed={detailed}: error 不得重复 60KB 名字（len={}）",
+                resp.error.len()
+            );
+            assert!(
+                FrpMessage::NewProxyResp(resp.clone())
+                    .encode()
+                    .unwrap()
+                    .len()
+                    <= nfrp_common::frp::wire::MAX_FRAME_PAYLOAD,
+                "detailed={detailed}: NewProxyResp 必须装进 v2 帧上限"
+            );
+            // 回包已被客户端按 v2 上限成功解出；连接必须还能继续注册别的代理。
+            let ok = sess.proxy(tcp_proxy("alice.after", free_tcp_port())).await;
+            assert!(
+                ok.error.is_empty(),
+                "detailed={detailed}: 拒绝长名后控制连接仍应可用：{ok:?}"
+            );
+            assert!(c.has_proxy("alice.after"));
+            sess.close().await;
+        }
+    }
+
+    /// Round 20 Finding 1（v1 `udp_large`，66,060 上限）：同上的 60 KB 长名拒绝。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn round20_long_name_new_proxy_rejection_resp_fits_v1_udp_large() {
+        for detailed in [true, false] {
+            let mut raw = (*test_cfg(None)).clone();
+            raw.detailed_errors_to_client = detailed;
+            let cfg = Arc::new(raw);
+            let registry = test_registry(&cfg);
+            let run_id = format!("run-r20-long-v1-large-{detailed}");
+            let mut sess = spawn_admin_session_with_role_wire_opts(
+                &cfg,
+                &registry,
+                &run_id,
+                no_visitors_role(),
+                WireVersion::V1,
+                true,
+            )
+            .await;
+            let c = wait_registered(&registry, &run_id).await;
+            let long = format!("alice.{}", "a".repeat(60_000));
+            let req_body = FrpMessage::NewProxy(NewProxy {
+                proxy_name: long.clone(),
+                proxy_type: "stcp".into(),
+                ..Default::default()
+            })
+            .encode_body()
+            .unwrap();
+            assert!(
+                req_body.len() <= 66_060,
+                "前置：60KB NewProxy 应能进入 v1 udp_large 66,060：{}",
+                req_body.len()
+            );
+
+            let resp = sess
+                .proxy(NewProxy {
+                    proxy_name: long.clone(),
+                    proxy_type: "stcp".into(),
+                    ..Default::default()
+                })
+                .await;
+            assert!(!resp.error.is_empty(), "detailed={detailed}: 应回拒绝");
+            assert_eq!(resp.proxy_name, long);
+            assert!(resp.error.len() < 1024, "len={}", resp.error.len());
+            assert!(
+                FrpMessage::NewProxyResp(resp.clone())
+                    .encode_body()
+                    .unwrap()
+                    .len()
+                    <= 66_060,
+                "detailed={detailed}: NewProxyResp 必须装进 v1 udp_large 66,060"
+            );
+            let ok = sess.proxy(tcp_proxy("alice.after", free_tcp_port())).await;
+            assert!(
+                ok.error.is_empty(),
+                "detailed={detailed}: 拒绝后连接仍应可用：{ok:?}"
+            );
+            assert!(c.has_proxy("alice.after"));
+            sess.close().await;
+        }
+    }
+
+    /// Round 20 Finding 1（v1 默认 10,240 上限）：名字取到能进入默认帧的最大
+    /// 量级（9,000 字节），旧实现 error 重复名字后回包 ~18 KB 超限；新实现
+    /// 截断 error 后仍能保留完整 `proxy_name` 并装进 10,240。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn round20_long_name_new_proxy_rejection_resp_fits_v1_default() {
+        // 9,000：旧实现 error 里重复名字 → ~18 KB 超限，新实现只需短 error。
+        // 10,100：名字本身几乎占满 10,240，新实现还必须把 error 截到剩余预算
+        // 内（但仍非空，不能把失败回执变成"成功"）。
+        for (detailed, name_len) in [
+            (true, 9_000usize),
+            (false, 9_000),
+            (true, 10_100),
+            (false, 10_100),
+        ] {
+            let mut raw = (*test_cfg(None)).clone();
+            raw.detailed_errors_to_client = detailed;
+            let cfg = Arc::new(raw);
+            let registry = test_registry(&cfg);
+            let run_id = format!("run-r20-long-v1-default-{detailed}-{name_len}");
+            let mut sess = spawn_admin_session_with_role_wire_opts(
+                &cfg,
+                &registry,
+                &run_id,
+                no_visitors_role(),
+                WireVersion::V1,
+                false,
+            )
+            .await;
+            let c = wait_registered(&registry, &run_id).await;
+            let long = format!("alice.{}", "a".repeat(name_len));
+            let req_body = FrpMessage::NewProxy(NewProxy {
+                proxy_name: long.clone(),
+                proxy_type: "stcp".into(),
+                ..Default::default()
+            })
+            .encode_body()
+            .unwrap();
+            assert!(
+                req_body.len() <= 10_240,
+                "前置：{name_len} 字节名字的 NewProxy 应能进入 v1 默认 10,240：{}",
+                req_body.len()
+            );
+
+            let resp = sess
+                .proxy(NewProxy {
+                    proxy_name: long.clone(),
+                    proxy_type: "stcp".into(),
+                    ..Default::default()
+                })
+                .await;
+            assert!(
+                !resp.error.is_empty(),
+                "detailed={detailed} name_len={name_len}: 应回拒绝"
+            );
+            assert_eq!(resp.proxy_name, long, "完整 proxy_name 必须保留");
+            let resp_body = FrpMessage::NewProxyResp(resp.clone())
+                .encode_body()
+                .unwrap();
+            assert!(
+                resp_body.len() <= 10_240,
+                "detailed={detailed} name_len={name_len}: 回包 {} 字节必须装进 v1 默认 10,240",
+                resp_body.len()
+            );
+            let ok = sess.proxy(tcp_proxy("alice.after", free_tcp_port())).await;
+            assert!(
+                ok.error.is_empty(),
+                "detailed={detailed} name_len={name_len}: 拒绝后连接仍应可用：{ok:?}"
+            );
+            assert!(c.has_proxy("alice.after"));
+            sess.close().await;
+        }
+    }
+
+    /// Round 20 Finding 1（插件拒绝分支）：插件拒绝 60 KB 长名时，summary 里
+    /// 不再重复完整名字；回包必须适配 v2 上限且连接保持可用。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn round20_long_name_plugin_rejection_resp_fits_v2() {
+        let mut raw = (*test_cfg(None)).clone();
+        // 关掉 detailed 时 summary 是唯一 error 文案：旧实现会带 60KB 名字。
+        raw.detailed_errors_to_client = false;
+        let cfg = Arc::new(raw);
+        let registry = test_registry(&cfg);
+        let plugin_addr = spawn_new_proxy_reject_plugin("long name blocked by plugin").await;
+        registry.set_plugins(Arc::new(
+            nfrp_common::plugin::PluginManager::from_config(&[
+                nfrp_common::config::HttpPluginConfig {
+                    name: "long-name-gate".into(),
+                    addr: plugin_addr.to_string(),
+                    path: "/handler".into(),
+                    ops: vec![nfrp_common::plugin::OP_NEW_PROXY.into()],
+                    tls_verify: false,
+                },
+            ])
+            .expect("构造插件管理器"),
+        ));
+        let run_id = "run-r20-long-plugin";
+        let mut sess = spawn_admin_session_v2(&cfg, &registry, run_id).await;
+        let c = wait_registered(&registry, run_id).await;
+        let long = format!("alice.{}", "a".repeat(60_000));
+        let resp = sess
+            .proxy(NewProxy {
+                proxy_name: long.clone(),
+                proxy_type: "tcp".into(),
+                ..Default::default()
+            })
+            .await;
+        assert!(!resp.error.is_empty(), "插件拒绝应返回 error");
+        assert_eq!(resp.proxy_name, long);
+        assert!(
+            resp.error.len() < 1024,
+            "插件拒绝的 error 不得重复长名：len={}",
+            resp.error.len()
+        );
+        assert!(resp.error.starts_with("new proxy ["), "{}", resp.error);
+        assert!(
+            FrpMessage::NewProxyResp(resp.clone())
+                .encode()
+                .unwrap()
+                .len()
+                <= nfrp_common::frp::wire::MAX_FRAME_PAYLOAD
+        );
+        // 连接仍可用：再来一条（同样被插件拒绝）也应有回包而不是断链。
+        let again = sess.proxy(tcp_proxy("alice.after", free_tcp_port())).await;
+        assert!(!again.error.is_empty(), "插件应继续拒绝新代理：{again:?}");
+        assert!(!sess.task.is_finished(), "拒绝后控制连接不能退出");
+        assert!(!c.has_proxy("alice.after"));
+        sess.close().await;
+    }
+
+    /// Round 20 Finding 1（注册失败分支，detailed=true）：tcpmux multiplexer
+    /// 错误细节里带完整线上名；旧实现 detail + proxy_name 双份 60 KB → 120 KB。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn round20_long_name_registration_failure_resp_fits_v2_detailed() {
+        let mut raw = (*test_cfg(None)).clone();
+        raw.tcpmux_http_connect_port = Some(18082);
+        let cfg = Arc::new(raw);
+        let registry = test_registry(&cfg);
+        registry.attach_vhosts(Arc::new(VhostTable::default()));
+        let run_id = "run-r20-long-reg-detailed";
+        let mut sess = spawn_admin_session_v2(&cfg, &registry, run_id).await;
+        let _c = wait_registered(&registry, run_id).await;
+        let long = format!("alice.{}", "a".repeat(60_000));
+        let resp = sess.proxy(tcpmux_proxy(&long, "x.example", "bogus")).await;
+        assert!(!resp.error.is_empty(), "bogus multiplexer 应被拒");
+        assert!(
+            resp.error.contains("multiplexer"),
+            "detailed=true 应保留错误细节：{}",
+            resp.error
+        );
+        assert!(
+            resp.error.len() < 1024,
+            "error 不应重复完整长名：len={}",
+            resp.error.len()
+        );
+        assert_eq!(resp.proxy_name, long);
+        assert!(
+            FrpMessage::NewProxyResp(resp.clone())
+                .encode()
+                .unwrap()
+                .len()
+                <= nfrp_common::frp::wire::MAX_FRAME_PAYLOAD
+        );
+        let ok = sess.proxy(tcp_proxy("alice.after", free_tcp_port())).await;
+        assert!(ok.error.is_empty(), "失败回包后连接仍应可用：{ok:?}");
+        sess.close().await;
+    }
+
+    /// Round 20 Finding 1（注册失败分支，detailed=false）：端口冲突回包的
+    /// summary 不能重复长名；旧实现 60KB 名字 → ~120KB 回包。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn round20_long_name_registration_failure_resp_fits_v2_summary() {
+        let mut raw = (*test_cfg(None)).clone();
+        raw.detailed_errors_to_client = false;
+        let cfg = Arc::new(raw);
+        let registry = test_registry(&cfg);
+        let run_id = "run-r20-long-reg-summary";
+        let mut sess = spawn_admin_session_v2(&cfg, &registry, run_id).await;
+        let c = wait_registered(&registry, run_id).await;
+        let port = free_tcp_port();
+        assert!(
+            sess.proxy(tcp_proxy("alice.fill", port))
+                .await
+                .error
+                .is_empty(),
+            "前置：filler 应注册成功"
+        );
+        let long = format!("alice.{}", "a".repeat(60_000));
+        let resp = sess.proxy(tcp_proxy(&long, port)).await;
+        assert!(!resp.error.is_empty(), "端口冲突应失败");
+        assert!(resp.error.starts_with("new proxy ["), "{}", resp.error);
+        assert!(resp.error.ends_with("] error"), "{}", resp.error);
+        assert!(resp.error.len() < 1024, "len={}", resp.error.len());
+        assert_eq!(resp.proxy_name, long);
+        assert!(
+            FrpMessage::NewProxyResp(resp.clone())
+                .encode()
+                .unwrap()
+                .len()
+                <= nfrp_common::frp::wire::MAX_FRAME_PAYLOAD
+        );
+        assert!(c.has_proxy("alice.fill"));
+        let ok = sess.proxy(tcp_proxy("alice.after", free_tcp_port())).await;
+        assert!(ok.error.is_empty(), "失败回包后连接仍应可用：{ok:?}");
+        sess.close().await;
+    }
+
+    /// Round 20 Finding 2 的纯函数边界：add 的重复外层名可省，`proxy` 里的
+    /// 名字绝不能截断；放进 v1 默认 10,240 时放不下就返回 None（由调用方
+    /// 回给面板明确错误），而不是写超限帧。
+    #[test]
+    fn round20_fit_server_cmd_drops_duplicate_add_name_but_keeps_proxy() {
+        let long = "a".repeat(32_600);
+        let proxy = nfrp_common::config::ProxyConfig {
+            name: long.clone(),
+            proxy_type: "tcp".into(),
+            local_addr: "127.0.0.1:1".into(),
+            remote_port: 0,
+            ..Default::default()
+        };
+        let make_add = || ServerCmd {
+            // 与生产一致：`new_cmd_id()` 是 32 位十六进制串（短 id 会把
+            // 32,600 名字的重复 add 刚好压到 v2 上限以内，测不到超限）。
+            id: "0123456789abcdef0123456789abcdef".into(),
+            op: msg::CMD_ADD_PROXY.into(),
+            proxy_name: long.clone(),
+            proxy: Some(serde_json::to_value(&proxy).unwrap()),
+            reason: "dashboard".into(),
+            ..Default::default()
+        };
+        let limit = nfrp_common::frp::wire::MAX_FRAME_PAYLOAD - 2;
+        let raw = make_add();
+        assert!(
+            serde_json::to_vec(&raw).unwrap().len() > limit,
+            "前置：重复名字的 add 必须超过 v2 上限（raw={} limit={limit}）",
+            serde_json::to_vec(&raw).unwrap().len()
+        );
+        let fitted = fit_server_cmd(raw, limit).expect("v2 应能通过省掉重复名放下");
+        assert!(fitted.proxy_name.is_empty(), "重复外层名应被省掉");
+        assert_eq!(
+            fitted
+                .proxy
+                .as_ref()
+                .and_then(|v| v.get("name"))
+                .and_then(|v| v.as_str()),
+            Some(long.as_str()),
+            "proxy.name 必须原样保留"
+        );
+        assert!(serde_json::to_vec(&fitted).unwrap().len() <= limit);
+
+        let v1_default = fit_server_cmd(make_add(), 10_240);
+        assert!(
+            v1_default.is_none(),
+            "32.6KB 名字放不进 v1 默认 10,240，必须报错而不是截断"
+        );
+
+        // remove / rollback 的 proxy_name 是命令语义，不能像 add 一样被省掉。
+        let remove = ServerCmd {
+            id: "cmd-2".into(),
+            op: msg::CMD_REMOVE_PROXY.into(),
+            proxy_name: "alice.target".into(),
+            reason: "dashboard".into(),
+            ..Default::default()
+        };
+        let remove = fit_server_cmd(remove, 10_240).expect("短 remove 命令应放得下");
+        assert_eq!(remove.proxy_name, "alice.target");
+
+        // 只差 `reason` 这一点空间时，可以省掉仅展示用的 reason 让 add 通过。
+        let near = "a".repeat(9_900);
+        let near_proxy = nfrp_common::config::ProxyConfig {
+            name: near.clone(),
+            proxy_type: "tcp".into(),
+            local_addr: "127.0.0.1:1".into(),
+            remote_port: 0,
+            ..Default::default()
+        };
+        let near_add = ServerCmd {
+            id: "0123456789abcdef0123456789abcdef".into(),
+            op: msg::CMD_ADD_PROXY.into(),
+            proxy_name: String::new(),
+            proxy: Some(serde_json::to_value(&near_proxy).unwrap()),
+            reason: "dashboard".into(),
+            ..Default::default()
+        };
+        let full = serde_json::to_vec(&near_add).unwrap().len();
+        let mut no_reason = near_add.clone();
+        no_reason.reason.clear();
+        let without_reason = serde_json::to_vec(&no_reason).unwrap().len();
+        assert!(without_reason < full, "前置：reason 确实占空间");
+        let fitted = fit_server_cmd(near_add, full - 1).expect("省掉 reason 后应能放下");
+        assert!(fitted.reason.is_empty());
+        assert_eq!(fitted.proxy_name, "");
+
+        // remove 的 proxy_name 是语义本身：名字过长只能报错，不能截断 / 清空。
+        let long_remove = ServerCmd {
+            id: "0123456789abcdef0123456789abcdef".into(),
+            op: msg::CMD_REMOVE_PROXY.into(),
+            proxy_name: "a".repeat(20_000),
+            reason: "dashboard".into(),
+            ..Default::default()
+        };
+        assert!(fit_server_cmd(long_remove, 10_240).is_none());
+    }
+
+    /// Round 20 Finding 1 的适配优先级：失败回执的 error 必须保持非空（空
+    /// error 会被客户端当成成功）；名字与 error 二者不可兼得时省名字保 error，
+    /// 成功回执则先省仅展示用的 remote_addr、保留 proxy_name。
+    #[test]
+    fn round20_fit_new_proxy_resp_preserves_error_semantics() {
+        let name = "a".repeat(1_000);
+        let name_only = serde_json::to_vec(&NewProxyResp {
+            proxy_name: name.clone(),
+            ..Default::default()
+        })
+        .unwrap()
+        .len();
+        let error_resp = NewProxyResp {
+            proxy_name: name.clone(),
+            error: "boom".into(),
+            ..Default::default()
+        };
+        let with_error = serde_json::to_vec(&error_resp).unwrap().len();
+        assert!(with_error > name_only + 2, "前置：error 确实占空间");
+
+        // 名字单独能放下，但名字 + 非空 error 放不下：必须省掉名字、保住 error，
+        // 不能把 error 截成空串（否则客户端把拒绝当成功）。
+        let fitted = fit_new_proxy_resp(error_resp.clone(), name_only + 2);
+        assert_eq!(fitted.error, "boom", "失败回执必须保留非空 error");
+        assert!(
+            fitted.proxy_name.is_empty(),
+            "名字放不下非空 error 时应省 name 保 error"
+        );
+
+        // 放得下完整名字 + error 时，两者都保留（客户端按名字匹配在途尝试）。
+        let fitted = fit_new_proxy_resp(error_resp.clone(), with_error);
+        assert_eq!(fitted.error, "boom");
+        assert_eq!(fitted.proxy_name, name);
+
+        // 成功回执：名字 + remote_addr 放不下时先省 remote_addr，保留名字与
+        // 空 error（仍是被客户端按名字匹配的成功回执）。
+        let ok_resp = NewProxyResp {
+            proxy_name: name.clone(),
+            remote_addr: "127.0.0.1:12345".into(),
+            ..Default::default()
+        };
+        assert!(serde_json::to_vec(&ok_resp).unwrap().len() > name_only + 2);
+        let fitted = fit_new_proxy_resp(ok_resp, name_only + 2);
+        assert!(fitted.error.is_empty());
+        assert_eq!(fitted.proxy_name, name, "成功回执必须保留 proxy_name");
+        assert!(
+            fitted.remote_addr.is_empty(),
+            "放不下时应先省仅展示用的 remote_addr"
+        );
+    }
+
+    /// Round 20 Finding 2：32.6 KB 代理名的面板 add 在 v2 下必须成功。旧实现
+    /// `ServerCmd` 里 `proxy_name` + `proxy.name` 重复 → 65,542 > 65,536，写端
+    /// 判超限使控制循环退出（所有隧道重连）；Round 19 只适配了回执。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn round20_panel_add_32_6kb_name_fits_v2() {
+        let cfg = test_cfg(None);
+        let registry = test_registry(&cfg);
+        let run_id = "run-r20-add-long-v2";
+        let mut sess = spawn_admin_session_v2(&cfg, &registry, run_id).await;
+        let c = wait_registered(&registry, run_id).await;
+        let name = "a".repeat(32_600);
+        let add = tokio::spawn({
+            let cfg = cfg.clone();
+            let registry = registry.clone();
+            let run_id = run_id.to_string();
+            let name = name.clone();
+            async move {
+                crate::admin::add_proxy(
+                    &cfg,
+                    &registry,
+                    &run_id,
+                    nfrp_common::config::ProxyConfig {
+                        name,
+                        proxy_type: "tcp".into(),
+                        local_addr: "127.0.0.1:1".into(),
+                        remote_port: 0,
+                        ..Default::default()
+                    },
+                )
+                .await
+            }
+        });
+        let cmd = match recv_control_msg(&mut sess.conn).await {
+            FrpMessage::ServerCmd(cmd) => cmd,
+            other => panic!("期望 ServerCmd，实际 {}", other.name()),
+        };
+        assert_eq!(cmd.op, msg::CMD_ADD_PROXY);
+        assert!(cmd.proxy_name.is_empty(), "add 不应重复外层 proxy_name");
+        assert_eq!(
+            cmd.proxy
+                .as_ref()
+                .and_then(|v| v.get("name"))
+                .and_then(|v| v.as_str()),
+            Some(name.as_str())
+        );
+        let payload = FrpMessage::ServerCmd(cmd.clone())
+            .encode()
+            .expect("编码 ServerCmd");
+        assert!(
+            payload.len() <= nfrp_common::frp::wire::MAX_FRAME_PAYLOAD,
+            "32.6KB 名字的 ServerCmd 应装进 v2 65,536：{}",
+            payload.len()
+        );
+        // 新版客户端以 proxy.name 为准，并在回执里回显它（这里模拟）。
+        let resp = ServerCmdResp {
+            id: cmd.id.clone(),
+            op: cmd.op.clone(),
+            proxy_name: name.clone(),
+            ..Default::default()
+        };
+        assert!(
+            serde_json::to_vec(&resp).unwrap().len()
+                <= nfrp_common::frp::wire::MAX_FRAME_PAYLOAD - 2
+        );
+        sess.conn
+            .send_msg(&FrpMessage::ServerCmdResp(resp))
+            .await
+            .expect("回 ServerCmdResp");
+        let res = timeout(Duration::from_secs(5), add)
+            .await
+            .expect("add 超时")
+            .expect("add 任务 panic");
+        assert!(res.is_ok(), "32.6KB 名字的 v2 面板 add 应成功：{res:?}");
+        let wire = format!("alice.{name}");
+        assert!(c.has_proxy(&wire), "新代理应按线上全名注册");
+        assert_eq!(c.proxy_count(), 1);
+        assert_eq!(registry.reserved_ports().len(), 1);
+        assert!(
+            registry.get(run_id).is_some(),
+            "控制连接不能断开（clients 仍 1）"
+        );
+        let after = sess.proxy(tcp_proxy("alice.keep", free_tcp_port())).await;
+        assert!(
+            after.error.is_empty(),
+            "面板 add 后控制连接应仍可用：{after:?}"
+        );
+        sess.close().await;
+    }
+
+    /// Round 20 Finding 2（v1 `udp_large`）：33,000 字节名字的面板 add 应成功；
+    /// 旧实现 2×33,000+342 = 66,342 > 66,060，客户端直接判超限断开。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn round20_panel_add_33kb_name_fits_v1_udp_large() {
+        let cfg = test_cfg(None);
+        let registry = test_registry(&cfg);
+        let run_id = "run-r20-add-long-v1-large";
+        let mut sess = spawn_admin_session_with_role_wire_opts(
+            &cfg,
+            &registry,
+            run_id,
+            Role::unrestricted(),
+            WireVersion::V1,
+            true,
+        )
+        .await;
+        let c = wait_registered(&registry, run_id).await;
+        let name = "a".repeat(33_000);
+        let add = tokio::spawn({
+            let cfg = cfg.clone();
+            let registry = registry.clone();
+            let run_id = run_id.to_string();
+            let name = name.clone();
+            async move {
+                crate::admin::add_proxy(
+                    &cfg,
+                    &registry,
+                    &run_id,
+                    nfrp_common::config::ProxyConfig {
+                        name,
+                        proxy_type: "tcp".into(),
+                        local_addr: "127.0.0.1:1".into(),
+                        remote_port: 0,
+                        ..Default::default()
+                    },
+                )
+                .await
+            }
+        });
+        let cmd = match recv_control_msg(&mut sess.conn).await {
+            FrpMessage::ServerCmd(cmd) => cmd,
+            other => panic!("期望 ServerCmd，实际 {}", other.name()),
+        };
+        assert_eq!(cmd.op, msg::CMD_ADD_PROXY);
+        assert!(cmd.proxy_name.is_empty());
+        let body = FrpMessage::ServerCmd(cmd.clone())
+            .encode_body()
+            .expect("编码 ServerCmd");
+        assert!(
+            body.len() <= 66_060,
+            "33KB 名字的 ServerCmd 应装进 66,060：{}",
+            body.len()
+        );
+        let resp = ServerCmdResp {
+            id: cmd.id.clone(),
+            op: cmd.op.clone(),
+            proxy_name: name.clone(),
+            ..Default::default()
+        };
+        assert!(serde_json::to_vec(&resp).unwrap().len() <= 66_060);
+        sess.conn
+            .send_msg(&FrpMessage::ServerCmdResp(resp))
+            .await
+            .expect("回 ServerCmdResp");
+        let res = timeout(Duration::from_secs(5), add)
+            .await
+            .expect("add 超时")
+            .expect("add 任务 panic");
+        assert!(
+            res.is_ok(),
+            "33KB 名字的 v1 udp_large 面板 add 应成功：{res:?}"
+        );
+        let wire = format!("alice.{name}");
+        assert!(c.has_proxy(&wire));
+        assert_eq!(registry.reserved_ports().len(), 1);
+        assert!(registry.get(run_id).is_some(), "控制连接不能断开");
+        let after = sess.proxy(tcp_proxy("alice.keep", free_tcp_port())).await;
+        assert!(
+            after.error.is_empty(),
+            "面板 add 后控制连接应仍可用：{after:?}"
+        );
+        sess.close().await;
+    }
+
+    /// Round 20 Finding 2（v1 默认 10,240）：32.6 KB 名字放不进任何一帧。
+    /// 服务端必须**在写之前**判定，回给面板明确错误并保持控制连接 / 客户端
+    /// 在线（旧实现仍写超限帧，客户端判超限后断开；面板等 5 秒超时）。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn round20_panel_add_32_6kb_name_v1_default_fails_cleanly_and_keeps_link() {
+        let cfg = test_cfg(None);
+        let registry = test_registry(&cfg);
+        let run_id = "run-r20-add-long-v1-default";
+        let mut sess = spawn_admin_session(&cfg, &registry, run_id).await;
+        let c = wait_registered(&registry, run_id).await;
+        let name = "a".repeat(32_600);
+        let add = tokio::spawn({
+            let cfg = cfg.clone();
+            let registry = registry.clone();
+            let run_id = run_id.to_string();
+            let name = name.clone();
+            async move {
+                crate::admin::add_proxy(
+                    &cfg,
+                    &registry,
+                    &run_id,
+                    nfrp_common::config::ProxyConfig {
+                        name,
+                        proxy_type: "tcp".into(),
+                        local_addr: "127.0.0.1:1".into(),
+                        remote_port: 0,
+                        ..Default::default()
+                    },
+                )
+                .await
+            }
+        });
+        let res = timeout(Duration::from_secs(3), add)
+            .await
+            .expect("v1 默认放不下时应立即回错，而不是等回执超时")
+            .expect("add 任务 panic");
+        let e = res.expect_err("32.6KB 名字放不进 v1 默认帧，应明确失败");
+        assert!(e.contains("帧上限"), "错误应说明帧上限：{e}");
+        assert!(
+            !e.contains("客户端拒绝新增代理"),
+            "应说明是面板命令超限而不是客户端拒绝：{e}"
+        );
+        assert!(!c.has_proxy(&format!("alice.{name}")));
+        assert!(
+            registry.reserved_ports().is_empty(),
+            "超限命令不能留下任何监听器"
+        );
+        assert!(registry.get(run_id).is_some(), "超限报错后客户端必须仍在线");
+
+        // 控制连接完好：普通 NewProxy 仍能注册；小名字的面板 add 也仍能成功。
+        let ok = sess.proxy(tcp_proxy("alice.keep", free_tcp_port())).await;
+        assert!(ok.error.is_empty(), "超限报错后控制连接应仍可用：{ok:?}");
+        let small = "b".repeat(9_000);
+        let add_small = tokio::spawn({
+            let cfg = cfg.clone();
+            let registry = registry.clone();
+            let run_id = run_id.to_string();
+            let small = small.clone();
+            async move {
+                crate::admin::add_proxy(
+                    &cfg,
+                    &registry,
+                    &run_id,
+                    nfrp_common::config::ProxyConfig {
+                        name: small,
+                        proxy_type: "tcp".into(),
+                        local_addr: "127.0.0.1:1".into(),
+                        remote_port: 0,
+                        ..Default::default()
+                    },
+                )
+                .await
+            }
+        });
+        let cmd = match recv_control_msg(&mut sess.conn).await {
+            FrpMessage::ServerCmd(cmd) => cmd,
+            other => panic!("期望 ServerCmd，实际 {}", other.name()),
+        };
+        assert_eq!(cmd.op, msg::CMD_ADD_PROXY);
+        assert!(cmd.proxy_name.is_empty());
+        assert!(
+            FrpMessage::ServerCmd(cmd.clone())
+                .encode_body()
+                .unwrap()
+                .len()
+                <= 10_240,
+            "9KB 名字的 ServerCmd 应能放进 v1 默认帧"
+        );
+        let resp = ServerCmdResp {
+            id: cmd.id.clone(),
+            op: cmd.op.clone(),
+            proxy_name: small.clone(),
+            ..Default::default()
+        };
+        assert!(serde_json::to_vec(&resp).unwrap().len() <= 10_240);
+        sess.conn
+            .send_msg(&FrpMessage::ServerCmdResp(resp))
+            .await
+            .expect("回 ServerCmdResp");
+        let res = timeout(Duration::from_secs(5), add_small)
+            .await
+            .expect("小名字 add 超时")
+            .expect("任务 panic");
+        assert!(res.is_ok(), "9KB 名字在 v1 默认下应能正常 add：{res:?}");
+        assert!(c.has_proxy(&format!("alice.{small}")));
+        sess.close().await;
+    }
+
+    /// 一个把 `remote_port` 加 1 的 `NewProxy` 改写插件；返回 `(addr, 调用次数)`。
+    async fn spawn_new_proxy_increment_port_plugin(
+    ) -> (std::net::SocketAddr, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let calls = Arc::new(AtomicUsize::new(0));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind rewrite plugin");
+        let addr = listener.local_addr().expect("rewrite plugin local_addr");
+        let calls_ref = calls.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let calls = calls_ref.clone();
+                tokio::spawn(async move {
+                    let mut all = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    let body_at;
+                    loop {
+                        let n = stream.read(&mut buf).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        all.extend_from_slice(&buf[..n]);
+                        let Some(head_end) = all.windows(4).position(|w| w == b"\r\n\r\n") else {
+                            continue;
+                        };
+                        let head = String::from_utf8_lossy(&all[..head_end]).to_ascii_lowercase();
+                        let want = head
+                            .lines()
+                            .find_map(|l| {
+                                l.strip_prefix("content-length:")
+                                    .and_then(|v| v.trim().parse::<usize>().ok())
+                            })
+                            .unwrap_or(0);
+                        if all.len() >= head_end + 4 + want {
+                            body_at = head_end + 4;
+                            break;
+                        }
+                    }
+                    let mut req: serde_json::Value =
+                        serde_json::from_slice(&all[body_at..]).expect("plugin request json");
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    let mut content = req
+                        .get_mut("content")
+                        .cloned()
+                        .expect("plugin request 应有 content");
+                    if let Some(port) = content.get("remote_port").and_then(|v| v.as_u64()) {
+                        content["remote_port"] = serde_json::json!(port + 1);
+                    }
+                    let body = serde_json::json!({
+                        "unchange": false,
+                        "content": content,
+                    })
+                    .to_string();
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(head.as_bytes()).await;
+                    let _ = stream.write_all(body.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+        (addr, calls)
+    }
+
+    /// Round 20 Finding 3：面板 add 必须与普通 NewProxy 一样跑 `httpPlugins`
+    /// 的 NewProxy 闸。插件拒绝时：面板得到带插件原因的错误、客户端收到
+    /// 回滚回执、服务端不留下端口 / 代理，控制连接也不被断开。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn round20_panel_add_runs_new_proxy_plugin_gate() {
+        let cfg = test_cfg(None);
+        let registry = test_registry(&cfg);
+        let plugin_addr = spawn_new_proxy_reject_plugin("panel add blocked by plugin").await;
+        registry.set_plugins(Arc::new(
+            nfrp_common::plugin::PluginManager::from_config(&[
+                nfrp_common::config::HttpPluginConfig {
+                    name: "panel-add-gate".into(),
+                    addr: plugin_addr.to_string(),
+                    path: "/handler".into(),
+                    ops: vec![nfrp_common::plugin::OP_NEW_PROXY.into()],
+                    tls_verify: false,
+                },
+            ])
+            .expect("构造插件管理器"),
+        ));
+        let run_id = "run-r20-panel-plugin-reject";
+        let mut sess = spawn_admin_session(&cfg, &registry, run_id).await;
+        let c = wait_registered(&registry, run_id).await;
+        let port = free_tcp_port();
+        let add = tokio::spawn({
+            let cfg = cfg.clone();
+            let registry = registry.clone();
+            let run_id = run_id.to_string();
+            async move { crate::admin::add_proxy(&cfg, &registry, &run_id, admin_new_proxy(port)).await }
+        });
+        let cmd = match recv_control_msg(&mut sess.conn).await {
+            FrpMessage::ServerCmd(cmd) => cmd,
+            other => panic!("期望 ServerCmd，实际 {}", other.name()),
+        };
+        assert_eq!(cmd.op, msg::CMD_ADD_PROXY);
+        // 模拟客户端视 cmd.proxy.name 为准的 Add 回执（新客户端回显 resolved name）。
+        sess.conn
+            .send_msg(&FrpMessage::ServerCmdResp(ServerCmdResp {
+                id: cmd.id.clone(),
+                op: cmd.op.clone(),
+                proxy_name: "target".into(),
+                ..Default::default()
+            }))
+            .await
+            .expect("回 ServerCmdResp");
+        let rollback = expect_rollback(&mut sess, &cmd.id).await;
+        assert!(
+            !rollback.rollback_restore,
+            "全新名字没有旧配置可恢复，rollback_restore 应为 false"
+        );
+        sess.conn
+            .send_msg(&FrpMessage::ServerCmdResp(ok_server_cmd_resp(&rollback)))
+            .await
+            .expect("回滚回执");
+        let res = timeout(Duration::from_secs(5), add)
+            .await
+            .expect("add 超时")
+            .expect("add 任务 panic");
+        let e = res.expect_err("插件拒绝的新增不能成功");
+        assert!(
+            e.contains("插件") && e.contains("panel add blocked by plugin"),
+            "错误应带回插件拒绝原因：{e}"
+        );
+        assert!(
+            registry.reserved_ports().is_empty(),
+            "插件拒绝后不能绑定端口"
+        );
+        assert!(!c.has_proxy("alice.target"));
+        assert!(!sess.task.is_finished(), "插件拒绝不能断开控制连接");
+        // 连接仍可处理下一条消息（NewProxy 同样会经过插件并被拒，但有回包）。
+        let again = sess.proxy(tcp_proxy("alice.after", free_tcp_port())).await;
+        assert!(
+            !again.error.is_empty(),
+            "插件应继续拒绝 NewProxy：{again:?}"
+        );
+        sess.close().await;
+    }
+
+    /// Round 20 Finding 3：插件对面板新增的**改写**必须生效并被记入
+    /// `registered_wires` 快照；之后替换失败按快照恢复时**不能**再套一次改写。
+    /// 若快照记录的是改写前配置 / 恢复时重跑插件，目标会落在 p_rw+1 而不是 p_rw。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn round20_panel_add_plugin_rewrite_applied_once_and_snapshot_not_rewritten_twice() {
+        use std::sync::atomic::Ordering;
+        let cfg = test_cfg(None);
+        let registry = test_registry(&cfg);
+        let run_id = "run-r20-panel-plugin-rewrite";
+        let mut sess = spawn_admin_session(&cfg, &registry, run_id).await;
+        let c = wait_registered(&registry, run_id).await;
+        // filler 在装插件前用普通 NewProxy 注册，不会被 +1 改写。
+        let p_taken = free_tcp_port();
+        let mut p_rw = free_tcp_port();
+        while p_rw == p_taken || p_rw <= 1 {
+            p_rw = free_tcp_port();
+        }
+        assert!(
+            sess.proxy(tcp_proxy("alice.filler", p_taken))
+                .await
+                .error
+                .is_empty(),
+            "前置：filler 应注册成功"
+        );
+        let (plugin_addr, plugin_calls) = spawn_new_proxy_increment_port_plugin().await;
+        registry.set_plugins(Arc::new(
+            nfrp_common::plugin::PluginManager::from_config(&[
+                nfrp_common::config::HttpPluginConfig {
+                    name: "increment-port".into(),
+                    addr: plugin_addr.to_string(),
+                    path: "/handler".into(),
+                    ops: vec![nfrp_common::plugin::OP_NEW_PROXY.into()],
+                    tls_verify: false,
+                },
+            ])
+            .expect("构造插件管理器"),
+        ));
+        let target_cfg = |port: u16| nfrp_common::config::ProxyConfig {
+            name: "target".into(),
+            proxy_type: "tcp".into(),
+            local_addr: "127.0.0.1:1".into(),
+            remote_port: port,
+            ..Default::default()
+        };
+
+        // 第一次 add：请求 p_rw-1，插件改成 p_rw；应绑定 p_rw 并记入快照。
+        let add = tokio::spawn({
+            let cfg = cfg.clone();
+            let registry = registry.clone();
+            let run_id = run_id.to_string();
+            async move { crate::admin::add_proxy(&cfg, &registry, &run_id, target_cfg(p_rw - 1)).await }
+        });
+        let cmd = match recv_control_msg(&mut sess.conn).await {
+            FrpMessage::ServerCmd(cmd) => cmd,
+            other => panic!("期望 ServerCmd，实际 {}", other.name()),
+        };
+        assert_eq!(cmd.op, msg::CMD_ADD_PROXY);
+        assert_eq!(
+            cmd.proxy
+                .as_ref()
+                .and_then(|v| v.get("remote_port"))
+                .and_then(|v| v.as_u64()),
+            Some(u64::from(p_rw - 1)),
+            "下发给客户端的仍是未改写的请求配置"
+        );
+        sess.conn
+            .send_msg(&FrpMessage::ServerCmdResp(ServerCmdResp {
+                id: cmd.id.clone(),
+                op: cmd.op.clone(),
+                proxy_name: "target".into(),
+                ..Default::default()
+            }))
+            .await
+            .expect("回 ServerCmdResp");
+        let res = timeout(Duration::from_secs(5), add)
+            .await
+            .expect("add 超时")
+            .expect("add 任务 panic");
+        assert!(res.is_ok(), "插件改写后的面板 add 应成功：{res:?}");
+        let ports = registry.reserved_ports();
+        assert!(
+            ports.contains(&p_rw) && ports.contains(&p_taken) && !ports.contains(&(p_rw - 1)),
+            "应绑定插件改写后的 p_rw={p_rw}，而不是请求的 p_rw-1：{ports:?}"
+        );
+        assert_eq!(
+            plugin_calls.load(Ordering::SeqCst),
+            1,
+            "第一次 add 应恰好调用一次 NewProxy 插件"
+        );
+        assert!(
+            c.reusable_proxy(
+                "alice.target",
+                &proxy_signature(&tcp_proxy("alice.target", p_rw))
+            )
+            .is_some(),
+            "快照必须是插件改写后的最终配置（p_rw）"
+        );
+        assert!(
+            c.reusable_proxy(
+                "alice.target",
+                &proxy_signature(&tcp_proxy("alice.target", p_rw - 1))
+            )
+            .is_none(),
+            "未改写的请求配置不能是生效注册"
+        );
+
+        // 第二次 add：请求 p_taken-1，插件改成 p_taken（被 filler 占用）⇒ 注册失败。
+        let add2 = tokio::spawn({
+            let cfg = cfg.clone();
+            let registry = registry.clone();
+            let run_id = run_id.to_string();
+            async move {
+                crate::admin::add_proxy(&cfg, &registry, &run_id, target_cfg(p_taken - 1)).await
+            }
+        });
+        let cmd2 = match recv_control_msg(&mut sess.conn).await {
+            FrpMessage::ServerCmd(cmd) => cmd,
+            other => panic!("期望 ServerCmd，实际 {}", other.name()),
+        };
+        assert_eq!(cmd2.op, msg::CMD_ADD_PROXY);
+        sess.conn
+            .send_msg(&FrpMessage::ServerCmdResp(ServerCmdResp {
+                id: cmd2.id.clone(),
+                op: cmd2.op.clone(),
+                proxy_name: "target".into(),
+                ..Default::default()
+            }))
+            .await
+            .expect("回 ServerCmdResp");
+        let rollback = expect_rollback(&mut sess, &cmd2.id).await;
+        assert!(
+            rollback.rollback_restore,
+            "快照里存在改写后的旧配置（p_rw），替换失败必须恢复并置 restore=true"
+        );
+        sess.conn
+            .send_msg(&FrpMessage::ServerCmdResp(ok_server_cmd_resp(&rollback)))
+            .await
+            .expect("回滚回执");
+        let res = timeout(Duration::from_secs(5), add2)
+            .await
+            .expect("add2 超时")
+            .expect("add2 任务 panic");
+        let e = res.expect_err("插件改写后的 p_taken 被 filler 占用，替换应失败");
+        assert!(e.contains("已回滚") && e.contains("恢复旧配置"), "{e}");
+        let ports = registry.reserved_ports();
+        assert!(
+            ports.contains(&p_rw) && ports.contains(&p_taken),
+            "应恢复快照里的 p_rw={p_rw} 且保留 filler 的 p_taken={p_taken}：{ports:?}"
+        );
+        assert!(
+            !ports.contains(&(p_rw + 1)),
+            "从快照恢复时不能再次套用插件改写（p_rw+1）：{ports:?}"
+        );
+        assert!(
+            c.reusable_proxy(
+                "alice.target",
+                &proxy_signature(&tcp_proxy("alice.target", p_rw))
+            )
+            .is_some(),
+            "恢复出的旧配置必须仍是 p_rw"
+        );
+        assert_eq!(
+            plugin_calls.load(Ordering::SeqCst),
+            2,
+            "只有两次新增加入了插件；快照恢复不应再跑 NewProxy 插件"
+        );
+        sess.close().await;
+    }
+
+    /// 找一对相邻的空闲 TCP 端口（先释放 `a`，再验证 `a+1` 也能绑）。
+    fn free_consecutive_tcp_ports() -> (u16, u16) {
+        for _ in 0..200 {
+            let a = free_tcp_port();
+            if a == u16::MAX {
+                continue;
+            }
+            if let Ok(l) = std::net::TcpListener::bind(("127.0.0.1", a + 1)) {
+                let b = l.local_addr().unwrap().port();
+                drop(l);
+                return (a, b);
+            }
+        }
+        panic!("找不到相邻的空闲 TCP 端口");
+    }
+
+    /// Round 20 Finding 3（RBAC 顺序）：与普通 NewProxy 一样先插件后 RBAC。
+    /// 插件把端口从角色允许的 p_allowed 改写到角色禁止的 p_allowed+1 时，
+    /// 必须在注册前重新 `check_proxy` 拦住（否则插件改写可绕过 portRange）。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn round20_panel_add_rechecks_rbac_after_plugin_rewrite() {
+        let (allowed, forbidden) = free_consecutive_tcp_ports();
+        let mut raw = (*test_cfg(None)).clone();
+        // 服务端 allowPorts 两个都放行；角色 portRange 只允许 allowed。
+        raw.allow_ports = nfrp_common::config::parse_port_ranges(&format!("{allowed},{forbidden}"))
+            .expect("构造 allowPorts");
+        let cfg = Arc::new(raw);
+        let registry = test_registry(&cfg);
+        let role = Role {
+            name: "only-allowed".into(),
+            users: vec!["alice".into()],
+            allow_proxy_types: vec!["tcp".into()],
+            port_range: Some(nfrp_common::security::PortRange {
+                lo: allowed,
+                hi: allowed,
+            }),
+            allow_manage: true,
+            allow_visitors: true,
+            max_proxies: 0,
+        };
+        let run_id = "run-r20-panel-plugin-rbac";
+        let mut sess = spawn_admin_session_with_role_wire_opts(
+            &cfg,
+            &registry,
+            run_id,
+            role,
+            WireVersion::V1,
+            false,
+        )
+        .await;
+        let c = wait_registered(&registry, run_id).await;
+        let (plugin_addr, _calls) = spawn_new_proxy_increment_port_plugin().await;
+        registry.set_plugins(Arc::new(
+            nfrp_common::plugin::PluginManager::from_config(&[
+                nfrp_common::config::HttpPluginConfig {
+                    name: "increment-port".into(),
+                    addr: plugin_addr.to_string(),
+                    path: "/handler".into(),
+                    ops: vec![nfrp_common::plugin::OP_NEW_PROXY.into()],
+                    tls_verify: false,
+                },
+            ])
+            .expect("构造插件管理器"),
+        ));
+        let add = tokio::spawn({
+            let cfg = cfg.clone();
+            let registry = registry.clone();
+            let run_id = run_id.to_string();
+            async move {
+                crate::admin::add_proxy(
+                    &cfg,
+                    &registry,
+                    &run_id,
+                    nfrp_common::config::ProxyConfig {
+                        name: "target".into(),
+                        proxy_type: "tcp".into(),
+                        local_addr: "127.0.0.1:1".into(),
+                        remote_port: allowed,
+                        ..Default::default()
+                    },
+                )
+                .await
+            }
+        });
+        let cmd = match recv_control_msg(&mut sess.conn).await {
+            FrpMessage::ServerCmd(cmd) => cmd,
+            other => panic!("期望 ServerCmd，实际 {}", other.name()),
+        };
+        assert_eq!(cmd.op, msg::CMD_ADD_PROXY);
+        // 面板侧 RBAC 看的是原始 allowed ⇒ 放行并问了客户端；插件随后改成 forbidden。
+        sess.conn
+            .send_msg(&FrpMessage::ServerCmdResp(ServerCmdResp {
+                id: cmd.id.clone(),
+                op: cmd.op.clone(),
+                proxy_name: "target".into(),
+                ..Default::default()
+            }))
+            .await
+            .expect("回 ServerCmdResp");
+        let rollback = expect_rollback(&mut sess, &cmd.id).await;
+        assert!(!rollback.rollback_restore);
+        sess.conn
+            .send_msg(&FrpMessage::ServerCmdResp(ok_server_cmd_resp(&rollback)))
+            .await
+            .expect("回滚回执");
+        let res = timeout(Duration::from_secs(5), add)
+            .await
+            .expect("add 超时")
+            .expect("add 任务 panic");
+        let e = res.expect_err("插件改写到角色 portRange 之外的端口应被拒");
+        assert!(
+            e.contains("权限模型") && e.contains(&forbidden.to_string()),
+            "错误应说明插件改写后的端口被 RBAC 拒绝：{e}"
+        );
+        assert!(
+            registry.reserved_ports().is_empty(),
+            "越权的 forbidden={forbidden} 不能真的绑定：{:?}",
+            registry.reserved_ports()
+        );
+        assert!(!c.has_proxy("alice.target"));
+        sess.close().await;
+    }
+
+    /// Round 20 Finding 4（client-plugins-web）：续传复用旧 `ClientState` 时，
+    /// 新控制循环的 `registered_wires` 必须从暂停快照回填。旧配置占满 v2 帧，
+    /// 新客户端回执会按 round-19 裁剪规则丢掉 `previous_proxy` 与外层名；
+    /// 没有快照的话，失败替换会把续传保住的旧注册 / 端口一起清掉。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn round20_resumed_snapshot_restores_near_limit_old_proxy() {
+        let (p_old, p_new) = free_port_pair();
+        let mut raw = (*test_cfg(None)).clone();
+        raw.allow_ports =
+            nfrp_common::config::parse_port_ranges(&p_old.to_string()).expect("构造 allowPorts");
+        let cfg = Arc::new(raw);
+        let registry = test_registry(&cfg);
+        let session_id = ConnectionId::random();
+        let client_id = "cid-r20-resume-snapshot";
+        let old_run = "run-r20-resume-snapshot-old";
+        let mut old =
+            spawn_resume_admin_session_v2(&cfg, &registry, old_run, client_id, session_id).await;
+        let old_client = wait_registered(&registry, old_run).await;
+        // 旧 NewProxy 的 v2 载荷恰好是 65,536 上限：完整回执（带外层名 +
+        // previous_proxy）必然超限，新客户端会丢掉 previous_proxy。
+        let old_wire = padded_new_proxy(
+            "alice.target",
+            p_old,
+            nfrp_common::frp::wire::MAX_FRAME_PAYLOAD,
+        );
+        let resp = old.proxy(old_wire.clone()).await;
+        assert!(
+            resp.error.is_empty(),
+            "前置：近帧上限旧代理应能注册：{resp:?}"
+        );
+        old.close().await;
+        assert_eq!(registry.suspended_count(), 1);
+        assert!(
+            old_client.has_registered_wire("alice.target"),
+            "暂停前必须把 registered_wires 快照存入 ClientState"
+        );
+
+        let new_run = "run-r20-resume-snapshot-new";
+        let mut resumed =
+            spawn_resume_admin_session_v2(&cfg, &registry, new_run, client_id, session_id).await;
+        let c = wait_registered(&registry, new_run).await;
+        assert!(Arc::ptr_eq(&c, &old_client), "续传应复用同一个 ClientState");
+        assert!(c.is_resumed_session());
+        assert!(c.has_proxy("alice.target"), "前提：旧注册随续传保留");
+        assert_eq!(registry.suspended_count(), 0);
+        assert!(
+            !c.has_registered_wire("alice.target"),
+            "快照已被新控制循环取走（take 即清空）"
+        );
+
+        let add = tokio::spawn({
+            let cfg = cfg.clone();
+            let registry = registry.clone();
+            let run_id = new_run.to_string();
+            async move {
+                crate::admin::add_proxy(&cfg, &registry, &run_id, admin_new_proxy(p_new)).await
+            }
+        });
+        let cmd = match recv_control_msg(&mut resumed.conn).await {
+            FrpMessage::ServerCmd(cmd) => cmd,
+            other => panic!("期望 ServerCmd，实际 {}", other.name()),
+        };
+        // 与 `fit_server_cmd_resp` 在旧配置占满一帧时的输出一致：
+        // previous_proxy 被整条丢弃，外层 proxy_name 也省掉。
+        let mut resp = server_cmd_resp_with_previous(&cmd, None, false, false);
+        resp.proxy_name.clear();
+        resumed
+            .conn
+            .send_msg(&FrpMessage::ServerCmdResp(resp))
+            .await
+            .expect("回裁剪后的 ServerCmdResp");
+        let rollback = expect_rollback(&mut resumed, &cmd.id).await;
+        assert!(
+            rollback.rollback_restore,
+            "续传快照已回填 registered_wires：即使回执丢了 previous_proxy 也必须恢复旧配置"
+        );
+        resumed
+            .conn
+            .send_msg(&FrpMessage::ServerCmdResp(ok_server_cmd_resp(&rollback)))
+            .await
+            .expect("回滚回执");
+        let res = timeout(Duration::from_secs(5), add)
+            .await
+            .expect("add_proxy 不能等回执超时才结束")
+            .expect("add 任务 panic");
+        let e = res.expect_err("p_new 不在 allowPorts，替换应失败");
+        assert!(
+            e.contains("已回滚") && e.contains("恢复旧配置") && !e.contains("超时"),
+            "应正常失败并已恢复旧配置，而不是超时：{e}"
+        );
+        assert_eq!(
+            registry.reserved_ports(),
+            vec![p_old],
+            "续传保住的旧端口 p_old={p_old} 必须从快照恢复，不能随失败替换丢失"
+        );
+        assert!(
+            c.reusable_proxy("alice.target", &proxy_signature(&old_wire))
+                .is_some(),
+            "恢复出的旧配置必须保留原来的近帧上限 annotations 指纹"
+        );
+        assert_eq!(c.proxy_count(), 1);
+        resumed.close().await;
     }
 }

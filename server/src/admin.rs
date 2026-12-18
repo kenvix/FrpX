@@ -122,7 +122,12 @@ pub async fn add_proxy(
         ServerCmd {
             id: new_cmd_id(),
             op: msg::CMD_ADD_PROXY.to_string(),
-            proxy_name: name.clone(),
+            // Round 20：外层 `proxy_name` 与 `proxy.name` 是同一名字的重复。
+            // 32.6 KB 的代理名会把 add 命令撑到 ~65.5 KB，越过 v2 的 65,536
+            // 与 v1 `udp_large` 的 66,060（控制连接因此被断开）。add 的本地名
+            // 以 `proxy.name` 为准（客户端 `add_proxy_cmd` / 控制循环都是），
+            // 所以不再重复发外层名；remove / rollback 仍必须带 `proxy_name`。
+            proxy_name: String::new(),
             proxy: Some(serde_json::to_value(&proxy).map_err(|e| e.to_string())?),
             reason: "dashboard".to_string(),
             ..Default::default()
@@ -131,8 +136,12 @@ pub async fn add_proxy(
     .await
     .map_err(|e| {
         // 控制循环返回的错误已经带好人话前缀（客户端拒绝 / 服务端注册失败
-        // 并已回滚）；其它（超时、未协商能力等）沿用旧的「客户端拒绝」口径。
-        if e.starts_with("服务端注册代理失败") || e.starts_with("客户端拒绝新增代理")
+        // 并已回滚）；Round 20 起「命令超出帧上限」等面板侧错误也由控制循环
+        // 直接给出（此时客户端根本没收到命令），不能再套「客户端拒绝」。
+        // 其它（超时、未协商能力等）沿用旧的「客户端拒绝」口径。
+        if e.starts_with("服务端注册代理失败")
+            || e.starts_with("客户端拒绝新增代理")
+            || e.starts_with("面板")
         {
             e
         } else {
@@ -738,9 +747,17 @@ maxProxies = 1
         match tokio::time::timeout(Duration::from_secs(3), rx.recv()).await {
             Ok(Some(CtrlCmd::ServerCmd { cmd, ack })) => {
                 assert_eq!(cmd.op, msg::CMD_ADD_PROXY);
+                assert!(
+                    cmd.proxy_name.is_empty(),
+                    "Round 20：add 不再重复发外层 proxy_name（避免 32.6KB 名字把命令撑出帧上限）"
+                );
                 assert_eq!(
-                    cmd.proxy_name, "web",
-                    "下发给客户端的仍是本地名（线上全名由服务端登记）"
+                    cmd.proxy
+                        .as_ref()
+                        .and_then(|v| v.get("name"))
+                        .and_then(|v| v.as_str()),
+                    Some("web"),
+                    "下发给客户端的本地名由 proxy.name 携带（线上全名由服务端登记）"
                 );
                 // 模拟 Round 17 之后的控制循环：客户端确认后由循环自己执行
                 // 服务端注册，成功后再把 ack 交还 admin。

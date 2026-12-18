@@ -1215,6 +1215,30 @@ impl Role {
     }
 }
 
+/// 错误文案里展示的代理名：**只在过长时截断**，短名逐字不变。
+///
+/// 为什么不能把完整名字直接塞进错误文本：NFRP 允许接近帧上限（v2 65,536 /
+/// v1 `udp_large` 66,060）的代理名，而 `NewProxyResp` 还同时带着 `proxy_name`
+/// 字段。`allowVisitors = false` 的拒绝错误（`不允许注册 {name}`）或
+/// `detailed_errors_to_client = false` 的 summary（`new proxy [{name}] error`）
+/// 再把 60 KB 名字重复一次，回包就会超过帧上限：控制连接被对端判为超限而
+/// 断开，客户端重连后又发同一条 `NewProxy`，陷入永久重连循环。
+///
+/// 截断只影响给人看的 error 文本，不参与任何名字匹配（匹配用
+/// `NewProxyResp.proxy_name` 的完整值）。
+pub fn error_display_name(name: &str) -> String {
+    /// 保留的字节数（不是字符数）：96 字节足够辨识，又不会让 error 喧宾夺主。
+    const MAX_BYTES: usize = 96;
+    if name.len() <= MAX_BYTES {
+        return name.to_string();
+    }
+    let mut end = MAX_BYTES;
+    while end > 0 && !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &name[..end])
+}
+
 /// 编译后的权限表。
 #[derive(Debug, Clone, Default)]
 pub struct CompiledRbac {
@@ -1315,7 +1339,11 @@ impl CompiledRbac {
         //   而它恰恰漏了 `sudp` ⇒ 配了 `allowVisitors = false` 的部署
         //   可以被 `type = "sudp"` 完整绕过。
         if !role.allow_visitors && crate::config::is_visitor_type(&ty_l) {
-            anyhow::bail!("角色 {:?} 不允许注册 {name}（访客类代理被禁用）", role.name);
+            anyhow::bail!(
+                "角色 {:?} 不允许注册 {}（访客类代理被禁用）",
+                role.name,
+                error_display_name(name)
+            );
         }
         // 角色级代理数配额（0 = 不限，退给服务端全局的 maxProxiesPerClient 兜底）。
         //
@@ -2247,5 +2275,27 @@ value = "https://vault:8200"
         let s = format!("{v:?}");
         assert!(s.contains("/etc/nfrp/token"), "路径可以出现：{s}");
         assert!(s.contains("file"), "类型可以出现：{s}");
+    }
+
+    /// Round 20：错误文案里的长代理名只截断给人看的部分；短名必须逐字不变
+    ///（普通代理的错误文案要与官方 `new proxy [<name>] error` 一致），
+    /// 多字节 UTF-8 不能截在字符中间。
+    #[test]
+    fn error_display_name_only_truncates_long_names_on_char_boundary() {
+        assert_eq!(error_display_name("alice.web"), "alice.web");
+        assert_eq!(error_display_name(""), "");
+
+        let long = "a".repeat(60_000);
+        let shown = error_display_name(&long);
+        assert!(shown.ends_with('…'), "超长名应带省略号：{shown:?}");
+        assert!(shown.len() < long.len());
+        assert!(shown.len() <= 96 + '…'.len_utf8());
+
+        // 96 不是 3 的倍数：必须回退到字符边界，不能切出非法 UTF-8。
+        let cjk = "中".repeat(60);
+        let shown = error_display_name(&cjk);
+        assert!(shown.ends_with('…'));
+        assert!(std::str::from_utf8(shown.as_bytes()).is_ok());
+        assert!(cjk.starts_with(shown.trim_end_matches('…')));
     }
 }
