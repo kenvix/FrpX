@@ -60,7 +60,6 @@ impl AuthMethod {
 /// 这样的打印，但配置结构被到处传递，属于"等着被踩"的坑 ——
 /// `AuthProvider` 早就手工脱敏了，这里与它对齐。
 #[derive(Clone, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ServerAuthConfig {
     /// `token`（默认）/ `oidc`。
     #[serde(default)]
@@ -175,7 +174,6 @@ impl ServerAuthConfig {
 /// —— 同一个文件、同一个项目、两种标准。任何一句 `tracing::debug!(?auth_cfg)`
 /// 都会把客户端 token 明文写进日志文件。
 #[derive(Clone, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ClientAuthConfig {
     #[serde(default)]
     pub method: AuthMethod,
@@ -280,7 +278,6 @@ impl ClientAuthConfig {
 ///
 /// 只需要"从文件读 token"时请优先用 `type = "file"`，它没有执行风险。
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
-#[serde(deny_unknown_fields)]
 pub struct ValueSource {
     /// `"file"` 或 `"exec"`。
     #[serde(rename = "type", default)]
@@ -293,7 +290,6 @@ pub struct ValueSource {
 
 /// 从文件取值的配置（官方 `FileSource`）。
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
-#[serde(deny_unknown_fields)]
 pub struct FileSource {
     #[serde(default)]
     pub path: String,
@@ -301,7 +297,6 @@ pub struct FileSource {
 
 /// 从子进程取值的配置（官方 `ExecSource`）。
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
-#[serde(deny_unknown_fields)]
 pub struct ExecSource {
     #[serde(default)]
     pub command: String,
@@ -313,7 +308,6 @@ pub struct ExecSource {
 
 /// `exec` 的附加环境变量（官方 `ExecEnvVar`）。
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
-#[serde(deny_unknown_fields)]
 pub struct ExecEnvVar {
     #[serde(default)]
     pub name: String,
@@ -937,11 +931,18 @@ impl AuthProvider {
         self.check_timestamp(ts, skew)?;
         match self {
             Self::Token(secret) => {
-                if secret.is_empty() {
-                    // 与官方 frps 一致：token 为空 = 不做认证。
-                    // 这是合法配置（靠网络隔离兜底），但要在启动日志里警告。
-                    return Ok((String::new(), None));
-                }
+                // **即使配置的 token 为空也要比较** `auth_key("", ts)`。
+                //
+                // 官方 `TokenAuthSetterVerifier.VerifyLogin` 无条件做
+                // `ConstantTimeEqString(GetAuthKey(auth.token, m.Timestamp), m.PrivilegeKey)`：
+                // 空 token 的客户端发的是 `md5("" + ts)`，不是空串。
+                // 旧实现遇到空 `secret` 直接放行，于是服务端空 token + 客户端
+                // 非空 token 时登录被接受，但两边控制通道密钥不同（服务端按空
+                // token 派生、客户端按自己的 token 派生），v1 表现为解出乱码
+                // （`unknown message type byte 0xdc`）、v2 表现首帧 AEAD 失败。
+                // Round 27：按官方口径始终比对，既拒绝这种“假成功”，也让
+                // 空 token 时仍能校验凭证形状与时间戳（空 token = 不做认证的
+                // 语义由双方都发送 `md5("" + ts)` 自然满足，不需要跳过校验）。
                 let expected = crate::frp::msg::auth_key(secret, ts);
                 if !crate::frp::msg::constant_time_eq(&expected, cred) {
                     anyhow::bail!("token in login doesn't match token from configuration");
@@ -2473,6 +2474,55 @@ mod tests {
             "一小时前的报文必须被时间窗口拦下（M3）"
         );
         let _ = stolen_key;
+    }
+
+    /// Round 27：**服务端 token 为空时，仍必须按官方口径比较
+    /// `auth_key("", ts)`**，不能因为 `secret.is_empty()` 就跳过登录校验。
+    ///
+    /// 旧实现空 token 直接 `Ok`：服务端空 token + 客户端非空 token 时
+    /// 登录被接受，但双方控制通道密钥不同（服务端空 / 客户端非空）⇒
+    /// v1 解出 `unknown message type byte 0xdc`、v2 AEAD 首帧失败。
+    /// 官方 frpc 对空 token 发的是 `md5("" + ts)`（不是空串）；非空客户端
+    /// token 发 `md5(client_token + ts)`，按官方应被拒绝。
+    #[test]
+    fn 空_token_登录仍按官方比较派生凭证() {
+        let empty = AuthProvider::token("");
+        let n = now();
+        let empty_derived = crate::frp::msg::auth_key("", n);
+
+        // 双方都空 token：官方客户端发 md5("" + ts) ⇒ 必须通过。
+        assert!(
+            empty
+                .verify_login(&empty_derived, n, "run-empty", 300)
+                .is_ok(),
+            "空 token 双方必须仍能按官方 auth_key(\"\", ts) 登录"
+        );
+        // 空凭证 / 任意字符串 / 非空客户端 token 派生值：都必须拒绝，
+        // 且错误文案与官方 frps 一致（上层原样写进 LoginResp）。
+        for cred in [
+            String::new(),
+            "anything".to_string(),
+            crate::frp::msg::auth_key("client-only-token", n),
+        ] {
+            let err = empty
+                .verify_login(&cred, n, "run-empty", 300)
+                .expect_err("服务端空 token 时非空/错误凭证必须被拒");
+            assert_eq!(
+                err.to_string(),
+                "token in login doesn't match token from configuration",
+                "必须是官方 LoginResp 错误文案：{err}"
+            );
+        }
+
+        // 非空 token 的正常路径不能受影响。
+        let secret = "t0ken-abcdefgh";
+        let a = AuthProvider::token(secret);
+        assert!(a
+            .verify_login(&crate::frp::msg::auth_key(secret, n), n, "run", 300)
+            .is_ok());
+        assert!(a
+            .verify_login(&crate::frp::msg::auth_key("", n), n, "run", 300)
+            .is_err());
     }
 
     /// Round 23 config-auth F1：token 模式的 `additionalScopes` 必须真的

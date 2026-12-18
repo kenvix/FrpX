@@ -751,21 +751,48 @@ fn resume_commit_names(
     names
 }
 
+/// 官方 frpc 的展示口径：`NewProxyResp.remote_addr` 在 wire 上对 tcp / udp 只有
+/// `:<port>`（官方 frps v0.72.1），展示时再拼上 `serverAddr`；http / https /
+/// tcpmux 官方已经是完整 `host:port`（80/443 时为裸域名），stcp / xtcp / sudp
+/// 为空。这里仅当 remote_addr 以 `:` 开头时才拼接，兼容旧版 NFRP 服务端返回的
+/// `host:port` / `host:port/udp`，避免升级不同步时显示成 `127.0.0.1127.0.0.1:...`。
+pub(crate) fn display_remote_addr(
+    server_addr: &str,
+    proxy_type: &str,
+    remote_addr: &str,
+) -> String {
+    if remote_addr.is_empty() {
+        return String::new();
+    }
+    if matches!(proxy_type, "tcp" | "udp") && remote_addr.starts_with(':') {
+        format!("{server_addr}{remote_addr}")
+    } else {
+        remote_addr.to_string()
+    }
+}
+
 /// 统一处理一条已经归属到本地代理 `local` 的 `NewProxyResp`
 /// （首轮注册 / 健康恢复重注册共用）。
 fn note_new_proxy_resp(
     local: &str,
     wire_name: Option<&str>,
     r: &NewProxyResp,
+    cfg: &ClientConfig,
     proxies: &registry::ProxyTable,
     health: &health::Monitor,
     hub: Option<&Arc<web::Hub>>,
 ) {
     let wire = wire_name.unwrap_or(r.proxy_name.as_str());
-    let local_addr = proxies
-        .get(local)
+    let local_proxy = proxies.get(local);
+    let local_addr = local_proxy
+        .as_ref()
         .map(|p| p.local_addr.clone())
         .unwrap_or_else(|| "?".to_string());
+    let proxy_type = local_proxy
+        .as_ref()
+        .map(|p| p.proxy_type.clone())
+        .unwrap_or_default();
+    let remote = display_remote_addr(&cfg.server_addr, &proxy_type, &r.remote_addr);
     if !r.error.is_empty() {
         error!(proxy = %local, wire = %wire, "代理注册失败：{}", r.error);
         if let Some(h) = hub {
@@ -776,7 +803,7 @@ fn note_new_proxy_resp(
     // 恢复注册的响应到达前健康可能又翻转了：此时 CloseProxy 已经发出，
     // 面板不能还显示「已注册」。
     if health.is_healthy(local) {
-        info!(proxy = %local, wire = %wire, remote = %r.remote_addr, local = %local_addr, "代理注册成功");
+        info!(proxy = %local, wire = %wire, remote = %remote, local = %local_addr, "代理注册成功");
         if let Some(h) = hub {
             h.note_proxy_ok(local);
         }
@@ -784,7 +811,7 @@ fn note_new_proxy_resp(
         warn!(
             proxy = %local,
             wire = %wire,
-            remote = %r.remote_addr,
+            remote = %remote,
             "代理注册成功，但健康检查已失败（已发送 CloseProxy）"
         );
         if let Some(h) = hub {
@@ -847,7 +874,7 @@ async fn handle_new_proxy_resp_for(
     } else {
         proxies.clear_wire_alias(local);
     }
-    note_new_proxy_resp(local, wire_name, r, proxies, health, hub);
+    note_new_proxy_resp(local, wire_name, r, cfg, proxies, health, hub);
     Ok(r.error.is_empty() && health.is_healthy(local))
 }
 
@@ -1676,6 +1703,11 @@ pub(crate) async fn run_session(deps: SessionDeps) -> Result<()> {
                     FrpMessage::Pong(p) => {
                         if !p.error.is_empty() {
                             warn!("服务端 Pong 返回错误：{}", p.error);
+                            // 官方 `control.go` 的 `handlePong`：服务端明确报 Pong
+                            // 错误（心跳凭证失效、httpPlugins 拒绝等）时关闭控制
+                            // 会话，让外层重连并重新登录；不能只提示后继续用这条
+                            // 已被服务端判定无效的会话。
+                            bail!("服务端 Pong 返回错误：{}", p.error);
                         }
                         last_pong = std::time::Instant::now();
                     }
@@ -6362,6 +6394,134 @@ mod tests {
             proxies.wire_name("target", "alice"),
             "alice.target",
             "失败回执要清掉旧别名"
+        );
+    }
+
+    /// 官方 `handlePong`：Pong 带非空 `error` 时关闭控制会话并交给外层重连。
+    /// 旧实现只打 warn 并刷新 `last_pong`，于是服务端明确拒绝心跳后仍继续用
+    /// 这条会话。这里让假服务端回一条带错误 Pong 后保持连接，断言客户端主动
+    /// 结束 `run_session` 并关闭连接（而不是等服务端踢掉或超时）。
+    #[tokio::test]
+    #[allow(clippy::field_reassign_with_default)]
+    async fn pong_error_ends_session_so_main_can_reconnect() {
+        use nfrp_common::frp::conn::ConnEvent;
+        use nfrp_common::frp::msg::Pong;
+
+        crate::tests::install_test_nlink();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let mut conn = accept_control_with_nlink(&listener, "run-pong-error", false, &[]).await;
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+            loop {
+                let ev = match tokio::time::timeout_at(deadline, conn.recv_event()).await {
+                    Ok(Ok(ev)) => ev,
+                    _ => return false,
+                };
+                match ev {
+                    ConnEvent::Msg(m) => {
+                        if matches!(*m, FrpMessage::Ping(_)) {
+                            conn.send_msg(&FrpMessage::Pong(Pong {
+                                error: "invalid ping".into(),
+                            }))
+                            .await
+                            .expect("发送带错误的 Pong 失败");
+                            let closed =
+                                tokio::time::timeout(Duration::from_secs(5), conn.recv_event())
+                                    .await;
+                            return matches!(closed, Ok(Ok(ConnEvent::Closed)) | Ok(Err(_)));
+                        }
+                    }
+                    ConnEvent::NLink(_) => {}
+                    ConnEvent::Closed => return false,
+                }
+            }
+        });
+
+        let mut cfg = ClientConfig::default();
+        cfg.server_addr = "127.0.0.1".into();
+        cfg.server_port = port;
+        cfg.tls_enable = false;
+        cfg.tcp_mux = false;
+        cfg.pool_count = 0;
+        cfg.heartbeat_interval = 1;
+        cfg.heartbeat_timeout = 60;
+        cfg.nlink.enable = true;
+        cfg.nlink.resume = false;
+        let cfg = Arc::new(cfg);
+
+        let health = health::Monitor::detached();
+        let store = Arc::new(store::Store::from_config(&cfg).expect("store"));
+        let proxies = registry::ProxyTable::default();
+        let (session_tx, _session_rx) =
+            tokio::sync::watch::channel::<Option<Arc<ClientSession>>>(None);
+        let session = tokio::spawn(run_session(SessionDeps {
+            cfg: cfg.clone(),
+            session_tx,
+            health,
+            logged_in_once: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            token_source: None,
+            store,
+            proxies,
+            hub: None,
+            previous_run_id: Arc::new(std::sync::Mutex::new(None)),
+            register_timeouts: RegisterTimeouts::default(),
+        }));
+
+        let result = tokio::time::timeout(TEST_WAIT, session)
+            .await
+            .expect("Pong 带错误后 run_session 未结束：会话没有触发重连")
+            .expect("session 任务不应 panic");
+        let err = result.expect_err("非空 Pong error 必须结束控制会话");
+        let text = format!("{err:#}");
+        assert!(
+            text.contains("Pong") && text.contains("invalid ping"),
+            "错误应保留服务端给出的原因：{text}"
+        );
+
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), server)
+                .await
+                .expect("假服务端任务收尾超时")
+                .expect("假服务端任务不应 panic"),
+            "客户端应在 Pong 错误后主动关闭控制连接（供外层重连）"
+        );
+    }
+
+    /// 官方 frpc 展示口径：tcp/udp 的 wire `remote_addr` 是 `:<port>`，展示时
+    /// 拼 `serverAddr`；vhost 与 visitor 原样；旧 NFRP 服务端的 `host:port` /
+    /// `host:port/udp` 不再重复拼 host。
+    #[test]
+    fn display_remote_addr_matches_official_frpc_display() {
+        assert_eq!(
+            display_remote_addr("127.0.0.1", "tcp", ":44593"),
+            "127.0.0.1:44593"
+        );
+        assert_eq!(
+            display_remote_addr("127.0.0.1", "udp", ":44593"),
+            "127.0.0.1:44593"
+        );
+        assert_eq!(
+            display_remote_addr("127.0.0.1", "http", "a.test:8080"),
+            "a.test:8080"
+        );
+        assert_eq!(display_remote_addr("127.0.0.1", "http", "a.test"), "a.test");
+        assert_eq!(
+            display_remote_addr("127.0.0.1", "https", "a.test"),
+            "a.test"
+        );
+        assert_eq!(
+            display_remote_addr("127.0.0.1", "tcpmux", "a.test:8080"),
+            "a.test:8080"
+        );
+        assert_eq!(display_remote_addr("127.0.0.1", "stcp", ""), "");
+        assert_eq!(
+            display_remote_addr("127.0.0.1", "tcp", "127.0.0.1:44593"),
+            "127.0.0.1:44593"
+        );
+        assert_eq!(
+            display_remote_addr("127.0.0.1", "udp", "127.0.0.1:44593/udp"),
+            "127.0.0.1:44593/udp"
         );
     }
 }

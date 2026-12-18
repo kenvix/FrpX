@@ -1967,7 +1967,7 @@ mod tests {
     }
 
     /// 用真实 TCP 连接注册一个 VNet 成员，返回注册应答（默认 `SecurityContext`
-    /// 是空 token，注册无需凭证）。
+    /// 是空 token；按官方口径客户端仍要发 `auth_key("", ts)`，不是空串）。
     async fn register_test_peer(stream: &mut TcpStream, name: &str) -> VnetRegisterResp {
         register_test_peer_net(stream, name, "default").await
     }
@@ -1983,7 +1983,7 @@ mod tests {
             client: name.to_string(),
             network: network.to_string(),
             address: String::new(),
-            token: String::new(),
+            token: nfrp_common::frp::msg::auth_key("", ts),
             timestamp: ts,
         };
         stream.write_all(&reg.to_line().unwrap()).await.unwrap();

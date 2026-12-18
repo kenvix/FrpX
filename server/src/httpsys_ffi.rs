@@ -23,11 +23,18 @@
 //!   are the request-handling primitives; all are safe to call from any
 //!   thread (HTTP.sys allows one reader and one writer per request; concurrent
 //!   *sends* for one request must be serialised by the caller).
+//! * [`HttpSysQueue::begin_drain`] temporarily disables the request queue
+//!   (`HttpServerStateProperty` = inactive): new requests are no longer
+//!   dispatched, while requests HTTP.sys has already handed to this process
+//!   (and their responses) are left alone. Wait for your handlers to finish,
+//!   then call [`HttpSysQueue::shutdown`].
 //! * [`HttpSysQueue::shutdown`] stops receives, joins the receive threads and
 //!   releases the URL group / server session (so the URL prefixes can be
-//!   rebound immediately). The request-queue handle itself stays open until the
-//!   last `Arc<HttpSysQueue>` is dropped, so workers that already hold the
-//!   `Arc` can finish in-flight responses; the handle and the HTTP.sys
+//!   rebound immediately). `HttpShutdownRequestQueue` cancels requests already
+//!   bound to this process, so use `begin_drain` first when in-flight requests
+//!   should be allowed to complete. The request-queue handle itself stays open
+//!   until the last `Arc<HttpSysQueue>` is dropped, so workers that already
+//!   hold the `Arc` can finish in-flight responses; the handle and the HTTP.sys
 //!   initialisation are released in `Drop`.
 //!
 //! # Lifetime and safety notes
@@ -98,18 +105,20 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::Networking::HttpServer::{
     HttpAddUrlToUrlGroup, HttpCancelHttpRequest, HttpCloseRequestQueue, HttpCloseServerSession,
     HttpCloseUrlGroup, HttpCreateRequestQueue, HttpCreateServerSession, HttpCreateUrlGroup,
-    HttpDataChunkFromMemory, HttpHeaderUpgrade, HttpInitialize, HttpReceiveHttpRequest,
-    HttpReceiveRequestEntityBody, HttpRemoveUrlFromUrlGroup, HttpSendHttpResponse,
-    HttpSendResponseEntityBody, HttpServerBindingProperty, HttpSetUrlGroupProperty,
+    HttpDataChunkFromMemory, HttpEnabledStateInactive, HttpHeaderUpgrade, HttpInitialize,
+    HttpReceiveHttpRequest, HttpReceiveRequestEntityBody, HttpRemoveUrlFromUrlGroup,
+    HttpSendHttpResponse, HttpSendResponseEntityBody, HttpServerBindingProperty,
+    HttpServerStateProperty, HttpSetRequestQueueProperty, HttpSetUrlGroupProperty,
     HttpShutdownRequestQueue, HttpTerminate, HttpVerbCONNECT, HttpVerbCOPY, HttpVerbDELETE,
     HttpVerbGET, HttpVerbHEAD, HttpVerbLOCK, HttpVerbMKCOL, HttpVerbMOVE, HttpVerbOPTIONS,
     HttpVerbPOST, HttpVerbPROPFIND, HttpVerbPROPPATCH, HttpVerbPUT, HttpVerbSEARCH, HttpVerbTRACE,
     HttpVerbTRACK, HttpVerbUNLOCK, HTTPAPI_VERSION, HTTP_BINDING_INFO, HTTP_DATA_CHUNK,
-    HTTP_DATA_CHUNK_0, HTTP_DATA_CHUNK_0_0, HTTP_INITIALIZE_SERVER, HTTP_KNOWN_HEADER,
-    HTTP_PROPERTY_FLAGS, HTTP_REQUEST_FLAG_HTTP2, HTTP_REQUEST_FLAG_MORE_ENTITY_BODY_EXISTS,
-    HTTP_REQUEST_V2, HTTP_RESPONSE_V2, HTTP_SEND_RESPONSE_FLAG_BUFFER_DATA,
-    HTTP_SEND_RESPONSE_FLAG_DISCONNECT, HTTP_SEND_RESPONSE_FLAG_MORE_DATA,
-    HTTP_SEND_RESPONSE_FLAG_OPAQUE, HTTP_UNKNOWN_HEADER, HTTP_URL_FLAG_REMOVE_ALL,
+    HTTP_DATA_CHUNK_0, HTTP_DATA_CHUNK_0_0, HTTP_ENABLED_STATE, HTTP_INITIALIZE_SERVER,
+    HTTP_KNOWN_HEADER, HTTP_PROPERTY_FLAGS, HTTP_REQUEST_FLAG_HTTP2,
+    HTTP_REQUEST_FLAG_MORE_ENTITY_BODY_EXISTS, HTTP_REQUEST_V2, HTTP_RESPONSE_V2,
+    HTTP_SEND_RESPONSE_FLAG_BUFFER_DATA, HTTP_SEND_RESPONSE_FLAG_DISCONNECT,
+    HTTP_SEND_RESPONSE_FLAG_MORE_DATA, HTTP_SEND_RESPONSE_FLAG_OPAQUE, HTTP_UNKNOWN_HEADER,
+    HTTP_URL_FLAG_REMOVE_ALL,
 };
 use windows_sys::Win32::Networking::WinSock::{
     AF_INET, AF_INET6, SOCKADDR, SOCKADDR_IN, SOCKADDR_IN6,
@@ -790,9 +799,52 @@ impl HttpSysQueue {
     /// non-receive thread, the URL prefixes are free to bind again even while
     /// this queue object is still alive. The request-queue handle is closed
     /// and `HttpTerminate` is called when the last `Arc<HttpSysQueue>` drops.
+    ///
+    /// **In-flight requests are cancelled.** `HttpShutdownRequestQueue` cancels
+    /// requests that are already bound to the calling process (documented
+    /// behaviour of the API), so a handler that is still building its response
+    /// when `shutdown` is called will see its `send_*` calls fail and its client
+    /// connection reset. For a graceful shutdown call [`Self::begin_drain`],
+    /// wait for your handlers to finish (bounded by your own grace period),
+    /// and only then call `shutdown`.
     pub fn shutdown(&self) {
         if self.begin_shutdown() {
             self.finish_shutdown();
+        }
+    }
+
+    /// Stop dispatching new requests to this queue without cancelling requests
+    /// that HTTP.sys has already delivered to this process.
+    ///
+    /// Sets the request queue's `HttpServerStateProperty` to
+    /// `HttpEnabledStateInactive` (the documented "temporarily disable a
+    /// request queue" mechanism). Requests that were already received (and
+    /// their responses), including requests on keep-alive connections, are not
+    /// cancelled — unlike [`Self::shutdown`], which calls
+    /// `HttpShutdownRequestQueue` and cancels requests already bound to this
+    /// process. The URL prefixes stay registered until `shutdown`, so the port
+    /// does not fall back to another listener while draining.
+    ///
+    /// Call [`Self::shutdown`] after the in-flight handlers have finished to
+    /// wake and join the receive threads and release the URL registration /
+    /// queue handle. Idempotent; safe to call concurrently with `shutdown`.
+    pub fn begin_drain(&self) -> io::Result<()> {
+        let handle = self.queue_handle()?;
+        let state: HTTP_ENABLED_STATE = HttpEnabledStateInactive;
+        let rc = unsafe {
+            HttpSetRequestQueueProperty(
+                handle,
+                HttpServerStateProperty,
+                &state as *const HTTP_ENABLED_STATE as *const c_void,
+                size_of::<HTTP_ENABLED_STATE>() as u32,
+                0,
+                ptr::null(),
+            )
+        };
+        if rc == ERROR_SUCCESS {
+            Ok(())
+        } else {
+            Err(error_from_win32(rc))
         }
     }
 

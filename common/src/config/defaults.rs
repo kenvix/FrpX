@@ -18,6 +18,8 @@ pub const DEFAULT_HEARTBEAT_TIMEOUT: i64 = 90;
 pub const DEFAULT_WORK_CONN_IDLE_TIMEOUT: u64 = 60;
 pub const DEFAULT_RECONNECT_INTERVAL: u64 = 5;
 pub const DEFAULT_LOG_LEVEL: &str = "info";
+/// 官方 `ClientCommonConfig.Complete()` 的默认 STUN 服务器。
+pub const DEFAULT_NAT_HOLE_STUN_SERVER: &str = "stun.easyvoip.com:3478";
 /// 官方 `LogConfig.Complete()`：`MaxDays = util.EmptyOr(c.MaxDays, 3)`。
 pub const DEFAULT_LOG_MAX_DAYS: i64 = 3;
 /// 官方 `ServerConfig.Complete()`：`VhostHTTPTimeout = util.EmptyOr(…, 60)`。
@@ -171,6 +173,9 @@ pub(super) fn default_reconnect_interval() -> u64 {
 pub(super) fn default_log_level() -> String {
     DEFAULT_LOG_LEVEL.to_string()
 }
+pub(super) fn default_nat_hole_stun_server() -> String {
+    DEFAULT_NAT_HOLE_STUN_SERVER.to_string()
+}
 pub(super) fn default_log_max_days() -> i64 {
     DEFAULT_LOG_MAX_DAYS
 }
@@ -193,9 +198,36 @@ pub(super) fn default_dial_server_keepalive() -> u64 {
 pub(super) fn default_tcp_mux_keepalive_interval() -> u64 {
     30
 }
+/// QUIC 心跳间隔（官方 `transport.quic.keepalivePeriod` 默认 10 秒）。
+pub(super) fn default_quic_keepalive_period() -> u64 {
+    10
+}
+/// QUIC 空闲超时（官方 `transport.quic.maxIdleTimeout` 默认 30 秒）。
+pub(super) fn default_quic_max_idle_timeout() -> u64 {
+    30
+}
+/// QUIC 并发入站双向流上限（官方 `transport.quic.maxIncomingStreams` 默认 100000）。
+pub(super) fn default_quic_max_incoming_streams() -> u64 {
+    100_000
+}
 /// 服务端主端口 TCP 连接的 keepalive 空闲时长（官方 `tcpKeepalive` 默认 7200 秒）。
 pub(super) fn default_tcp_keepalive() -> u64 {
     7200
+}
+
+/// 把官方 `int64` 的 keepalive 秒数读成 NFRP 的 `u64` 字段。
+///
+/// 官方（`pkg/config/v1/client.go` 的 `DialServerKeepAlive`、`server.go` 的
+/// `TCPKeepAlive`、以及 yamux 的 `tcpMuxKeepaliveInterval`）注释写明
+/// “负数 = 关闭 keep-alive”。NFRP 用 `0` 表示关闭，所以负值折成 0；其它值
+/// 原样保留。不把字段改成 `i64`，避免扩大运行时改动的面。
+pub(super) fn de_keepalive_seconds<'de, D>(deserializer: D) -> Result<u64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::Deserialize as _;
+    let secs = i64::deserialize(deserializer)?;
+    Ok(if secs < 0 { 0 } else { secs as u64 })
 }
 /// 代理类型默认 tcp。
 pub(super) fn default_proxy_type() -> String {

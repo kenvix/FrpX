@@ -1257,16 +1257,20 @@ fn tmp_dir(tag: &str) -> std::path::PathBuf {
     d
 }
 
+fn quoted_include(path: &std::path::Path) -> String {
+    format!("\"{}\"", path.to_string_lossy().replace('\\', "/"))
+}
+
 /// includes：命中文件的 `proxies` 要真的追加进来。
 #[test]
 fn includes_会合并_proxies() {
     let d = tmp_dir("merge");
-    std::fs::write(
-        d.join("frpc.toml"),
-        "serverAddr = \"example.com\"\nincludes = [\"conf.d/*.toml\"]\n\
-             [[proxies]]\nname = \"main\"\ntype = \"tcp\"\nlocalPort = 1000\n",
-    )
-    .unwrap();
+    let main = format!(
+        "serverAddr = \"example.com\"\nincludes = [{}]\n\
+         [[proxies]]\nname = \"main\"\ntype = \"tcp\"\nlocalPort = 1000\n",
+        quoted_include(&d.join("conf.d/*.toml"))
+    );
+    std::fs::write(d.join("frpc.toml"), main).unwrap();
     std::fs::create_dir_all(d.join("conf.d")).unwrap();
     std::fs::write(
         d.join("conf.d/a.toml"),
@@ -1304,7 +1308,10 @@ fn includes_不覆盖主配置的其它字段() {
     let d = tmp_dir("noovr");
     std::fs::write(
         d.join("frpc.toml"),
-        "serverAddr = \"main.example\"\nserverPort = 7000\nincludes = [\"*.toml\"]\n",
+        format!(
+            "serverAddr = \"main.example\"\nserverPort = 7000\nincludes = [{}]\n",
+            quoted_include(&d.join("*.toml"))
+        ),
     )
     .unwrap();
     std::fs::write(
@@ -1332,8 +1339,11 @@ fn includes_重名代理必须报错() {
     let d = tmp_dir("dup");
     std::fs::write(
         d.join("frpc.toml"),
-        "serverAddr = \"x\"\nincludes = [\"*.toml\"]\n\
+        format!(
+            "serverAddr = \"x\"\nincludes = [{}]\n\
              [[proxies]]\nname = \"same\"\ntype = \"tcp\"\nlocalPort = 1\n",
+            quoted_include(&d.join("*.toml"))
+        ),
     )
     .unwrap();
     std::fs::write(
@@ -1356,7 +1366,10 @@ fn includes_目录不存在时报错() {
     let d = tmp_dir("nodir");
     std::fs::write(
         d.join("frpc.toml"),
-        "serverAddr = \"x\"\nincludes = [\"missing_dir/*.toml\"]\n",
+        format!(
+            "serverAddr = \"x\"\nincludes = [{}]\n",
+            quoted_include(&d.join("missing_dir/*.toml"))
+        ),
     )
     .unwrap();
 
@@ -1366,6 +1379,123 @@ fn includes_目录不存在时报错() {
         msg.contains("missing_dir"),
         "要回显用户写的 includes：{msg}"
     );
+
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// 官方 `LoadAdditionalClientConfigs` 以进程 cwd 解析相对 includes
+/// （`filepath.Abs(filepath.Dir(path))`），不是主配置文件所在目录。
+#[test]
+fn includes_相对路径按_cwd_解析而不是配置文件目录() {
+    fn relative_to_cwd(target: &std::path::Path) -> std::path::PathBuf {
+        let cwd = std::env::current_dir().unwrap();
+        let cwd_parts: Vec<_> = cwd.components().collect();
+        let target_parts: Vec<_> = target.components().collect();
+        let mut common = 0;
+        while common < cwd_parts.len()
+            && common < target_parts.len()
+            && cwd_parts[common] == target_parts[common]
+        {
+            common += 1;
+        }
+        let mut rel = std::path::PathBuf::new();
+        for _ in common..cwd_parts.len() {
+            rel.push("..");
+        }
+        for part in &target_parts[common..] {
+            rel.push(part.as_os_str());
+        }
+        rel
+    }
+
+    let d = tmp_dir("cwd-resolve");
+    let cfg_dir = d.join("cfg");
+    std::fs::create_dir_all(&cfg_dir).unwrap();
+    let main = cfg_dir.join("frpc.toml");
+    let cwd_basename = format!("nfrp-cwd-inc-{}.toml", std::process::id());
+    let config_dir_inc = cfg_dir.join(&cwd_basename);
+    std::fs::write(
+        &config_dir_inc,
+        "[[proxies]]\nname = \"config-dir-inc\"\ntype = \"tcp\"\nlocalPort = 2001\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &main,
+        format!(
+            "serverAddr = \"127.0.0.1\"\nincludes = [{}]\n",
+            quoted_include(std::path::Path::new(&cwd_basename))
+        ),
+    )
+    .unwrap();
+
+    let cfg = ClientConfig::load(&main).expect("load");
+    assert!(
+        cfg.proxies.is_empty(),
+        "相对 includes 不能按配置目录里的同名文件加载"
+    );
+
+    let cwd_inc = d.join("cwd-inc.toml");
+    std::fs::write(
+        &cwd_inc,
+        "[[proxies]]\nname = \"cwd-inc\"\ntype = \"tcp\"\nlocalPort = 2002\n",
+    )
+    .unwrap();
+    let rel = relative_to_cwd(&cwd_inc);
+    std::fs::write(
+        &main,
+        format!(
+            "serverAddr = \"127.0.0.1\"\nincludes = [{}]\n",
+            quoted_include(&rel)
+        ),
+    )
+    .unwrap();
+    let cfg = ClientConfig::load(&main).expect("按 cwd 相对路径应能加载 include");
+    assert_eq!(
+        cfg.proxies
+            .iter()
+            .map(|p| p.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["cwd-inc"]
+    );
+
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// include 文件的 common 段只解码、不跑 ValidateClientCommonConfig；官方会
+/// 丢弃这些字段，所以 include 里的 `transport.tls.useSystemCa` 不能因与
+/// `tls.enable=false` 的耦合校验拦住整个加载。strict 未知字段检查仍保留。
+#[test]
+fn includes_忽略_common_段语义校验但保留_strict_检查() {
+    let d = tmp_dir("inc-common");
+    let inc = d.join("inc.toml");
+    let main = d.join("frpc.toml");
+    let main_body = format!(
+        "serverAddr = \"127.0.0.1\"\nincludes = [{}]\n",
+        quoted_include(&inc)
+    );
+    std::fs::write(&main, main_body).unwrap();
+    std::fs::write(
+        &inc,
+        "transport.tls.useSystemCa = true\n\
+         transport.tls.enable = false\n\
+         [[proxies]]\nname = \"from-inc\"\ntype = \"tcp\"\nlocalPort = 80\nremotePort = 6000\n",
+    )
+    .unwrap();
+    let cfg = ClientConfig::load(&main).expect("include common 字段的语义校验应被跳过");
+    assert_eq!(cfg.proxies.len(), 1);
+    assert_eq!(cfg.proxies[0].name, "from-inc");
+
+    std::fs::write(
+        &inc,
+        "bogusInc = 1\n\
+         [[proxies]]\nname = \"from-inc\"\ntype = \"tcp\"\nlocalPort = 80\nremotePort = 6000\n",
+    )
+    .unwrap();
+    let err = ClientConfig::load(&main)
+        .expect_err("include 里的未知字段在 strict 模式下仍应拒绝")
+        .to_string();
+    assert!(err.contains("bogusInc"), "{err}");
+    crate::config::load_client_config(&main, false).expect("非严格模式应忽略 include 里的未知字段");
 
     let _ = std::fs::remove_dir_all(&d);
 }
@@ -2719,4 +2849,123 @@ fn plugin_必填项按官方校验() {
          localPort = 22\nsecretKey = \"k\"\n[proxies.plugin]\ntype = \"virtual_net\"\n",
     )
     .expect("virtual_net 插件官方不要求 localAddr");
+}
+
+/// Round 27：`--strict-config=false` 对带 `deny_unknown_fields` 的官方结构
+/// 也必须真的忽略未知字段；strict=true 仍必须拒绝。
+#[test]
+fn strict_false_ignores_unknown_fields_in_deny_structs() {
+    let client_cases: &[(&str, &str)] = &[
+        (
+            "auth",
+            "serverAddr = \"127.0.0.1\"\n[auth]\ntoken = \"x\"\nbogus = 1\n",
+        ),
+        (
+            "auth.oidc",
+            "serverAddr = \"127.0.0.1\"\n[auth.oidc]\nbogus = 1\n",
+        ),
+        (
+            "auth.tokenSource.file",
+            "serverAddr = \"127.0.0.1\"\n[auth.tokenSource]\ntype = \"file\"\n\
+             [auth.tokenSource.file]\npath = \"x\"\nbogus = 1\n",
+        ),
+        (
+            "auth.oidc.tokenSource.file",
+            "serverAddr = \"127.0.0.1\"\n[auth.oidc.tokenSource]\ntype = \"file\"\n\
+             [auth.oidc.tokenSource.file]\npath = \"x\"\nbogus = 1\n",
+        ),
+        (
+            "virtualNet",
+            "serverAddr = \"127.0.0.1\"\n[virtualNet]\nbogus = 1\n",
+        ),
+        (
+            "transport.websocket",
+            "serverAddr = \"127.0.0.1\"\n[transport]\nprotocol = \"tcp\"\n\
+             [transport.websocket]\nbogus = 1\n",
+        ),
+        (
+            "websocket",
+            "serverAddr = \"127.0.0.1\"\n[websocket]\nbogus = 1\n",
+        ),
+        (
+            "transport.httpUpgrade",
+            "serverAddr = \"127.0.0.1\"\n[transport]\nprotocol = \"tcp\"\n\
+             [transport.httpUpgrade]\nbogus = 1\n",
+        ),
+        (
+            "httpUpgrade",
+            "serverAddr = \"127.0.0.1\"\n[httpUpgrade]\nbogus = 1\n",
+        ),
+    ];
+    for (name, raw) in client_cases {
+        parse_client_with_strict(raw, false)
+            .unwrap_or_else(|e| panic!("client {name}: 非严格模式应忽略未知字段：{e:#}"));
+        let err = parse_client_with_strict(raw, true)
+            .expect_err(&format!("client {name}: 严格模式应拒绝未知字段"))
+            .to_string();
+        assert!(
+            err.contains("bogus"),
+            "client {name}: 错误应点名 bogus：{err}"
+        );
+    }
+
+    let server_cases: &[(&str, &str)] = &[
+        (
+            "auth",
+            "bindPort = 7000\n[auth]\ntoken = \"x\"\nbogus = 1\n",
+        ),
+        ("auth.oidc", "bindPort = 7000\n[auth.oidc]\nbogus = 1\n"),
+        (
+            "auth.tokenSource.file",
+            "bindPort = 7000\n[auth.tokenSource]\ntype = \"file\"\n\
+             [auth.tokenSource.file]\npath = \"x\"\nbogus = 1\n",
+        ),
+        (
+            "httpSys",
+            "bindPort = 7000\n[httpSys]\nenable = false\nbogus = 1\n",
+        ),
+        (
+            "transport.websocket",
+            "bindPort = 7000\n[transport]\n[transport.websocket]\nbogus = 1\n",
+        ),
+        (
+            "transport.httpUpgrade",
+            "bindPort = 7000\n[transport]\n[transport.httpUpgrade]\nbogus = 1\n",
+        ),
+        ("httpUpgrade", "bindPort = 7000\n[httpUpgrade]\nbogus = 1\n"),
+    ];
+    for (name, raw) in server_cases {
+        parse_server_with_strict(raw, false)
+            .unwrap_or_else(|e| panic!("server {name}: 非严格模式应忽略未知字段：{e:#}"));
+        let err = parse_server_with_strict(raw, true)
+            .expect_err(&format!("server {name}: 严格模式应拒绝未知字段"))
+            .to_string();
+        assert!(
+            err.contains("bogus"),
+            "server {name}: 错误应点名 bogus：{err}"
+        );
+    }
+}
+
+/// 官方 `ClientCommonConfig.Complete()` 把空 `natHoleStunServer` 补成
+/// `stun.easyvoip.com:3478`；不补会导致 xtcp 对官方 frps 时缺少映射地址。
+#[test]
+fn nat_hole_stun_server_默认值对齐官方() {
+    const DEFAULT: &str = "stun.easyvoip.com:3478";
+    assert_eq!(ClientConfig::default().nat_hole_stun_server, DEFAULT);
+
+    let cfg = parse_client("serverAddr = \"127.0.0.1\"\n").expect("缺省配置应解析");
+    assert_eq!(cfg.nat_hole_stun_server, DEFAULT);
+
+    let cfg = parse_client("serverAddr = \"127.0.0.1\"\nnatHoleStunServer = \"\"\n")
+        .expect("显式空串应解析");
+    assert_eq!(
+        cfg.nat_hole_stun_server, DEFAULT,
+        "空串按官方 Complete 回落默认"
+    );
+
+    let cfg =
+        parse_client("serverAddr = \"127.0.0.1\"\nnatHoleStunServer = \"stun.example:3478\"\n")
+            .expect("自定义 STUN 应解析");
+    assert_eq!(cfg.nat_hole_stun_server, "stun.example:3478");
 }

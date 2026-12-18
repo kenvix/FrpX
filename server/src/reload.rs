@@ -36,6 +36,15 @@ use tracing::{info, warn};
 
 use crate::dashboard::DashboardAuth;
 
+/// Re-applies startup CLI overrides to a freshly loaded config before hot-reload diffing.
+///
+/// `main` builds this from the parsed CLI so CLI precedence is identical on reload and at
+/// startup: `--log-level`, `--dashboard-user/--dashboard-pwd`, and every restart-required
+/// flag (bind ports, vhosts, TLS switches, ...). Without this, an unrelated config edit
+/// would make the hot credentials/log level fall back to file values and every
+/// CLI-overridden startup field look "changed".
+pub type CliOverrideReapply = Arc<dyn Fn(&mut ServerConfig) -> anyhow::Result<()> + Send + Sync>;
+
 /// 轮询配置文件的间隔。
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
 
@@ -251,6 +260,9 @@ fn restart_required_fields(old: &ServerConfig, new: &ServerConfig) -> Vec<&'stat
         transport_protocol,
         kcp_bind_port,
         quic_bind_port,
+        quic_keepalive_period,
+        quic_max_idle_timeout,
+        quic_max_incoming_streams,
         p2p_port,
         dashboard_port,
         web_server,
@@ -419,6 +431,21 @@ fn restart_required_fields(old: &ServerConfig, new: &ServerConfig) -> Vec<&'stat
     );
     differs!("kcp_bind_port", kcp_bind_port, &new.kcp_bind_port);
     differs!("quic_bind_port", quic_bind_port, &new.quic_bind_port);
+    differs!(
+        "quic_keepalive_period",
+        quic_keepalive_period,
+        &new.quic_keepalive_period
+    );
+    differs!(
+        "quic_max_idle_timeout",
+        quic_max_idle_timeout,
+        &new.quic_max_idle_timeout
+    );
+    differs!(
+        "quic_max_incoming_streams",
+        quic_max_incoming_streams,
+        &new.quic_max_incoming_streams
+    );
     differs!("p2p_port", p2p_port, &new.p2p_port);
     differs!("dashboard_port", dashboard_port, &new.dashboard_port);
     differs!(
@@ -795,6 +822,20 @@ fn reload_once(
     })
 }
 
+/// Load the config for a hot reload, honoring the startup `--strict-config` mode and
+/// re-applying CLI overrides before the diff.
+fn load_reloaded_config(
+    path: &Path,
+    strict_config: bool,
+    cli_overrides: Option<&CliOverrideReapply>,
+) -> anyhow::Result<ServerConfig> {
+    let mut new = nfrp_common::config::load_server_config(path, strict_config)?;
+    if let Some(reapply) = cli_overrides {
+        reapply(&mut new)?;
+    }
+    Ok(new)
+}
+
 /// 后台任务：盯着配置文件，变了就重载。
 ///
 /// `current` 是 `&mut Arc<ServerConfig>`：应用成功后**必须**把
@@ -806,6 +847,8 @@ pub async fn watch(
     mut current: Arc<ServerConfig>,
     log: Option<LogFilterHandle>,
     auth: DashboardAuth,
+    strict_config: bool,
+    cli_overrides: Option<CliOverrideReapply>,
 ) {
     info!("配置热重载已启用：监听 {}", path.display());
     let mut last = mtime(&path);
@@ -817,11 +860,11 @@ pub async fn watch(
         }
         last = now;
 
-        // 解析失败时**绝不**应用半份配置：宁可继续用旧的
-        let new = match ServerConfig::load(&path) {
+        // 解析 / CLI 覆盖失败时**绝不**应用半份配置：宁可继续用旧的
+        let new = match load_reloaded_config(&path, strict_config, cli_overrides.as_ref()) {
             Ok(c) => c,
             Err(e) => {
-                warn!("配置文件有语法错误，已忽略本次变更：{e:#}");
+                warn!("配置重载失败，已忽略本次变更：{e:#}");
                 continue;
             }
         };
@@ -2315,5 +2358,139 @@ mod tests {
 
         new.auth.additional_scopes.push("HeartBeats".into());
         assert_eq!(apply_dynamic(&live, &new, None, &auth).fields, vec!["auth"]);
+    }
+
+    // ==================================================================
+    // Round 27：CLI 覆盖（`--dashboard-user/--dashboard-pwd/--log-level`
+    // 以及其它启动 flag）必须在热重载 diff 前重新应用。
+    //
+    // 旧实现拿“CLI 改写后的 live”直接和“重新读盘得到的原始文件值”比：
+    // 任何无关编辑都会把面板凭据/log_level 覆盖回文件值；文件没写凭据时
+    // 甚至会把只有 CLI 提供的鉴权清空。其它 CLI 覆盖的启动字段还会被
+    // 误报为“需重启”。
+    // ==================================================================
+
+    #[test]
+    fn reload_honors_startup_strict_config_false() {
+        let dir = ReloadTempDir::new("strict-false");
+        let path = dir.path.join("server.toml");
+        std::fs::write(&path, "bind_port = 7000\nsomeUnknownField = 1\n")
+            .expect("写入严格模式测试配置");
+
+        assert!(
+            load_reloaded_config(&path, true, None).is_err(),
+            "strict=true 时未知字段必须报错"
+        );
+        load_reloaded_config(&path, false, None)
+            .expect("--strict-config=false 启动时接受的配置，重载也必须接受");
+    }
+
+    #[test]
+    fn cli_dashboard_and_log_level_overrides_survive_unrelated_reload() {
+        let dir = ReloadTempDir::new("cli-overrides");
+        let path = dir.path.join("server.toml");
+        let file_base = r#"bind_addr = "127.0.0.1"
+bind_port = 7000
+dashboard_port = 7500
+dashboard_user = "fileuser"
+dashboard_pwd = "filepw"
+log_level = "info"
+"#;
+        std::fs::write(&path, file_base).expect("写入测试配置");
+
+        let raw = nfrp_common::config::load_server_config(&path, true).expect("加载原始配置");
+        let mut live = raw.clone();
+        live.bind_port = Some(7100);
+        live.log_level = "debug".into();
+        live.dashboard_user = "cliuser".into();
+        live.dashboard_pwd = "clipw".into();
+        live.web_server.user = "cliuser".into();
+        live.web_server.password = "clipw".into();
+
+        // 模拟 main.rs 把 `--dashboard-user cliuser --dashboard-pwd clipw
+        // --log-level debug --bind-port 7100` 应用到每一份新读到的文件配置。
+        let reapply: CliOverrideReapply = Arc::new(|c| {
+            c.bind_port = Some(7100);
+            c.log_level = "debug".into();
+            c.dashboard_user = "cliuser".into();
+            c.dashboard_pwd = "clipw".into();
+            c.web_server.user = "cliuser".into();
+            c.web_server.password = "clipw".into();
+            Ok(())
+        });
+
+        // 无关编辑：文件里的 log_level 和凭据都与 CLI 覆盖后的 live 不同。
+        std::fs::write(
+            &path,
+            format!("{}\n# unrelated edit\n", file_base.replace("info", "warn")),
+        )
+        .expect("写入无关编辑后的配置");
+        let new = load_reloaded_config(&path, true, Some(&reapply)).expect("重载配置");
+        assert_eq!(new.log_level, "debug", "CLI --log-level 必须继续覆盖文件值");
+        assert_eq!(new.dashboard_user, "cliuser");
+        assert_eq!(new.dashboard_pwd, "clipw");
+        assert_eq!(new.bind_port, Some(7100));
+
+        let auth: DashboardAuth = Arc::new(std::sync::RwLock::new(Some((
+            "cliuser".into(),
+            "clipw".into(),
+        ))));
+        let outcome = reload_once(&Arc::new(live), &new, None, &auth).expect("安全闸门应放行");
+        assert!(
+            outcome.pending.fields.is_empty(),
+            "CLI 覆盖下无关编辑不得误报需重启：{:?}",
+            outcome.pending.fields
+        );
+        assert!(outcome.pending.applied.is_empty());
+        assert_eq!(
+            auth.read().unwrap().clone(),
+            Some(("cliuser".to_string(), "clipw".to_string())),
+            "CLI 面板凭据在无关重载后必须保持不变"
+        );
+        assert_eq!(outcome.live.log_level, "debug");
+    }
+
+    #[test]
+    fn cli_dashboard_credentials_are_not_cleared_when_file_has_none() {
+        let dir = ReloadTempDir::new("cli-only-creds");
+        let path = dir.path.join("server.toml");
+        let file = r#"bind_addr = "127.0.0.1"
+bind_port = 7000
+dashboard_port = 7500
+log_level = "info"
+"#;
+        std::fs::write(&path, file).expect("写入无凭据配置");
+
+        let raw = nfrp_common::config::load_server_config(&path, true).expect("加载原始配置");
+        let mut live = raw.clone();
+        live.dashboard_user = "cliuser".into();
+        live.dashboard_pwd = "clipw".into();
+        live.web_server.user = "cliuser".into();
+        live.web_server.password = "clipw".into();
+        let reapply: CliOverrideReapply = Arc::new(|c| {
+            c.dashboard_user = "cliuser".into();
+            c.dashboard_pwd = "clipw".into();
+            c.web_server.user = "cliuser".into();
+            c.web_server.password = "clipw".into();
+            Ok(())
+        });
+
+        std::fs::write(&path, format!("{file}\n# unrelated edit\n")).expect("写入无关编辑");
+        let new = load_reloaded_config(&path, true, Some(&reapply)).expect("重载配置");
+        let auth: DashboardAuth = Arc::new(std::sync::RwLock::new(Some((
+            "cliuser".into(),
+            "clipw".into(),
+        ))));
+        let outcome = reload_once(&Arc::new(live), &new, None, &auth).expect("安全闸门应放行");
+        assert!(
+            outcome.pending.fields.is_empty(),
+            "{:?}",
+            outcome.pending.fields
+        );
+        assert_eq!(
+            auth.read().unwrap().clone(),
+            Some(("cliuser".to_string(), "clipw".to_string())),
+            "文件没写凭据时，无关编辑不得清空 CLI 提供的面板鉴权"
+        );
     }
 }

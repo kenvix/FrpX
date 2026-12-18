@@ -77,6 +77,9 @@ pub mod crypto;
 // KCP 传输（transport.protocol = "kcp"）随 feature 裁剪
 #[cfg(feature = "kcp")]
 pub mod kcp;
+// kcp-go 的 Reed-Solomon FEC 线格式（KCP 传输与官方 frp 互通的必需层）
+#[cfg(feature = "kcp")]
+pub mod kcp_fec;
 pub mod msg;
 pub mod mux;
 pub mod proxy_stream;

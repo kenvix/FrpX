@@ -67,7 +67,7 @@ dashboard_pwd = "换成强口令"
 | 能力 | 说明 |
 |---|---|
 | 代理类型 | `tcp` / `udp` / `http` / `https` / `tcpmux` / `stcp` / `sudp` / `xtcp`（与官方清单一致） |
-| 传输层 | TCP / KCP / QUIC / WebSocket，外加 TLS 封装 |
+| 传输层 | TCP / KCP / QUIC / WebSocket / HTTP Upgrade，外加 TLS 封装 |
 | 访问控制 | `[acl]` IP 白黑名单（CIDR / IPv6），在**认证之前**执行 |
 | 鉴权 | token（v1/v2）· **OIDC**（JWKS 验签 + subject 绑定到会话） |
 | RBAC | 按用户分配角色，限制代理类型 / 端口范围 / 代理数 / 是否可被管理 |
@@ -81,16 +81,18 @@ dashboard_pwd = "换成强口令"
 * `nfrp-server -v` 输出裸 `0.72.1`（与官方一致，便于按版本号判断的客户端/面板）
 * `nfrp-server -V` 输出 `nfrp-server 0.7.11`
 * 配置键名镜像 frp，`frps.toml` 基本可直接用
+* Windows 的 `[httpSys]` 与 HTTP Upgrade（`http-upgrade` / `http-upgrade-tls`、`[transport.httpUpgrade]`）是 NFrp 专属扩展；官方 frp 0.72.1 不认识这些字段/协议
 
 ## 安全
 
-项目已做过十轮安全审计（累计 140 项修复，全部带回归测试）。
+安全修复记录（第一 ~ 第十七轮，覆盖 v0.5.5 ~ v0.6.6）见 [SECURITY-ALL-FIXES.md](../SECURITY-ALL-FIXES.md)；
+之后的修复记在 [CHANGELOG.md](../CHANGELOG.md)。每项历史修复都带回归测试。
 用之前建议至少做两件事：
 
 1. **一定配 `auth.token`** —— 无 token + 绑对外地址会被拒绝启动；
 2. 跨公网部署时开 `transport.tls.force = true`。
 
-细节见仓库的 `SECURITY-FIXES*.md`。
+细节见 [SECURITY-ALL-FIXES.md](../SECURITY-ALL-FIXES.md)。
 
 ## 许可
 

@@ -60,7 +60,7 @@ nfrp-client -c frpc.toml
 | 能力 | 说明 |
 |---|---|
 | 代理类型 | `tcp` / `udp` / `http` / `https` / `tcpmux` / `stcp` / `sudp` / `xtcp` |
-| 传输层 | TCP / KCP / QUIC / WebSocket，外加 TLS 封装 |
+| 传输层 | TCP / KCP / QUIC / WebSocket / HTTP Upgrade，外加 TLS 封装（HTTP Upgrade 为 NFrp 专属） |
 | **插件** | `http2http` · `http2https` · `https2http` · `https2https` · `tls2raw` · `static_file` · `unix_domain_socket` |
 | **本地界面** | `[webServer]` 浏览器里动态增删隧道（带 CSRF 防护） |
 | **动态隧道** | `[store]` 落盘，重启自动恢复 |
@@ -81,17 +81,19 @@ nfrp-client stop                # 停掉运行中的实例
 
 * 客户端连服务端的 TLS **默认不校验服务端证书** —— 与官方 frpc 一致
   （否则官方 frps 全连不上）。要校验请配 `transport.tls.verifyServerCert = true`
-  并给出 `trustedCaFile`。
+  并给出 `trustedCaFile`，或配 0.72 的 `transport.tls.useSystemCa = true`。
 * 服务端通过面板下发的"新增代理"**会被强制校验**：不允许任何 `plugin*` 字段，
   且 `local_addr` 必须是回环地址 —— 防止服务端把客户端变成开放代理。
 
-细节见仓库的 `SECURITY-FIXES*.md`（十轮审计，累计 140 项修复）。
+细节见 [SECURITY-ALL-FIXES.md](../SECURITY-ALL-FIXES.md)（第一 ~ 第十七轮，覆盖 v0.5.5 ~ v0.6.6）；
+之后的修复记在 [CHANGELOG.md](../CHANGELOG.md)。
 
 ## 兼容性
 
 * 官方 frp **0.72.1** 实测互通
 * `nfrp-client -v` 输出裸 `0.72.1`；`-V` 输出 `nfrp-client 0.7.11`
 * 支持老式 `frpc.ini`（自动识别）
+* `transport.protocol = "http-upgrade"` / `[transport.httpUpgrade]` 与 `[httpSys]` 是 NFrp 专属扩展，官方 frp 0.72.1 会拒绝这些字段/协议
 
 ## 许可
 

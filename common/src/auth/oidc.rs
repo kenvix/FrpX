@@ -40,8 +40,8 @@
 //! （经典的 alg 混淆攻击就是拿 `none` 伪造 token）。
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, RwLock, Weak};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, bail, Context, Result};
 
@@ -54,7 +54,7 @@ use crate::security::ValueSource;
 
 /// 服务端 OIDC 配置（对应 frp 的 `auth.oidc`）。
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct ServerOidcConfig {
     /// 签发方，用来拉 discovery 文档 / JWKS，并比对 token 里的 `iss`。
     pub issuer: String,
@@ -96,7 +96,7 @@ pub struct ServerOidcConfig {
 ///
 /// 手工实现 `Debug`（见下方），`client_secret` 不进日志。
 #[derive(Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct ClientOidcConfig {
     /// 官方 frp 的 JSON tag 就是 `clientID`（不是 `clientId`），
     /// 照抄平台的配置时差一个字母都会变成"字段未知"。
@@ -196,6 +196,9 @@ impl ClientOidcConfig {
             proxy_url: self.proxy_url.clone(),
             dns_server: self.dns_server.clone(),
             timeout_secs: OIDC_TOKEN_REQUEST_TIMEOUT_SECS,
+            // 官方 `pkg/auth/oidc.go`：没配 trustedCaFile 用 Go 系统根；配了则只用
+            // 该文件里的 CA。不能用 httpc 默认的“内置 webpki 根 + 追加”。
+            root_policy: httpc::RootStorePolicy::Oidc,
         }
     }
 }
@@ -565,6 +568,34 @@ struct Jwks {
     fetched_at: SystemTime,
 }
 
+/// 后台刷新 JWKS 的最小间隔（成功或失败都算一次尝试）。
+///
+/// 未知 `kid` / JWKS 过期都只触发**至多一次**后台刷新；限速既防止 IdP 轮换
+/// 密钥时大量并发登录把它打爆，也防止伪造 token 刷登录错误来放大请求。
+/// 对齐 go-oidc `RemoteKeySet` 的“未知 kid 时重新拉取”策略，但改成不阻塞
+/// 当前这次同步验签的后台任务（首次失败、重试即成功）。
+const JWKS_BACKGROUND_REFRESH_MIN_INTERVAL: Duration = Duration::from_secs(10);
+
+/// 后台刷新状态（短临界区，不跨 await；真正的网络请求由 `refresh_lock` 串行）。
+#[derive(Debug, Default)]
+struct RefreshState {
+    /// 是否已有后台刷新任务在跑；避免并发触发多个任务。
+    in_flight: bool,
+    /// 上一次触发后台刷新的时间（用于限速）。
+    last_attempt: Option<Instant>,
+}
+
+/// 后台刷新任务结束（成功 / 失败 / panic / abort）时复位 `in_flight`。
+struct BackgroundRefreshGuard {
+    verifier: Arc<OidcVerifier>,
+}
+
+impl Drop for BackgroundRefreshGuard {
+    fn drop(&mut self) {
+        self.verifier.finish_background_refresh();
+    }
+}
+
 /// OIDC 服务端校验器。
 ///
 /// 持有一份缓存下来的 JWKS：**验签本身是纯 CPU 操作**，所以
@@ -602,6 +633,15 @@ pub struct OidcVerifier {
     subjects: RwLock<std::collections::HashMap<String, SubjectBinding>>,
     /// 绑定代次发号器。
     next_binding_generation: AtomicU64,
+    /// 串行化所有 `refresh()`（启动时显式刷新 vs 后台自动刷新）。
+    refresh_lock: tokio::sync::Mutex<()>,
+    /// 后台刷新去重 / 限速状态。
+    refresh_state: std::sync::Mutex<RefreshState>,
+    /// 自引用弱引用：`verify_token(&self)` 要把 `Arc<Self>` move 进后台刷新任务。
+    ///
+    /// `Arc::new_cyclic` 填充；`Weak` 不形成引用环。升级失败说明 verifier 已经
+    /// 被丢弃，此时不需要（也不应该）再刷新。
+    this: Weak<Self>,
 }
 
 /// 绑定表里的一条：subject 与写入它的会话代次。
@@ -664,13 +704,16 @@ impl OidcVerifier {
         if cfg.issuer.trim().is_empty() {
             bail!("auth.method = \"oidc\" 时必须配置 auth.oidc.issuer");
         }
-        Ok(Arc::new(Self {
+        Ok(Arc::new_cyclic(|weak| Self {
             cfg,
             control_token,
             jwks_uri: RwLock::new(None),
             jwks: RwLock::new(None),
             subjects: RwLock::new(Default::default()),
             next_binding_generation: AtomicU64::new(0),
+            refresh_lock: tokio::sync::Mutex::new(()),
+            refresh_state: std::sync::Mutex::new(RefreshState::default()),
+            this: weak.clone(),
         }))
     }
 
@@ -686,6 +729,9 @@ impl OidcVerifier {
             proxy_url: self.cfg.proxy_url.clone(),
             dns_server: self.cfg.dns_server.clone(),
             timeout_secs: 20,
+            // 服务端拉 discovery / JWKS 同样按官方 OIDC 信任库语义：系统根，或
+            // trustedCaFile 单独替换。
+            root_policy: httpc::RootStorePolicy::Oidc,
         }
     }
 
@@ -695,6 +741,13 @@ impl OidcVerifier {
     /// 但要在日志里说清楚"现在没人能登录成功"，否则现象是"所有客户端都登不上，
     /// 而服务端日志一片安静"。
     pub async fn refresh(&self) -> Result<()> {
+        // 启动显式刷新与后台自动刷新共用同一把闸：两个 refresh 同时打 IdP
+        // 既浪费请求，也可能让“旧响应”最后写入覆盖“新响应”。
+        let _gate = self.refresh_lock.lock().await;
+        self.refresh_inner().await
+    }
+
+    async fn refresh_inner(&self) -> Result<()> {
         let uri = match self.jwks_uri.read() {
             Ok(g) => g.clone(),
             Err(e) => e.into_inner().clone(),
@@ -723,6 +776,61 @@ impl OidcVerifier {
         }));
         tracing::info!(keys = n, uri = %uri, "OIDC JWKS 已加载");
         Ok(())
+    }
+
+    /// 未知 `kid` / JWKS 过期 / 验签失败时触发一次限速的后台刷新。
+    ///
+    /// 为什么是后台任务：`verify_token` 是同步函数（异步登录路径里直接调用），
+    /// 不能 await `refresh()`。后台刷新完成后更新的是**同一个 `Arc<OidcVerifier>`**
+    /// 里的 `jwks`（不替换 verifier，`subjects` 绑定表原样保留）；当前这次
+    /// 登录会用旧 keys 失败，调用方重试即可。
+    ///
+    /// 用 `in_flight` + `last_attempt` 限速：密钥轮换时大量并发登录只打 IdP
+    /// 一次；IdP 挂掉时也不会每次失败登录都去穿透。与 go-oidc `RemoteKeySet`
+    /// 的“未知 kid 就重新拉取”语义对齐（只是不阻塞本次验签）。
+    fn trigger_background_refresh(&self, reason: &str) {
+        let now = Instant::now();
+        {
+            let mut st = self.refresh_state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.in_flight {
+                return;
+            }
+            if let Some(last) = st.last_attempt {
+                if now.duration_since(last) < JWKS_BACKGROUND_REFRESH_MIN_INTERVAL {
+                    tracing::debug!(reason, "JWKS 后台刷新仍在限速窗口内，跳过");
+                    return;
+                }
+            }
+            st.in_flight = true;
+            st.last_attempt = Some(now);
+        }
+        let Some(this) = self.this.upgrade() else {
+            // verifier 已经被丢弃（比如 reload 换了 SecurityContext）。
+            self.finish_background_refresh();
+            return;
+        };
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            // 同步调用 / 纯单测里没有 tokio runtime：本次不刷新，但必须把
+            // in_flight 复位，否则之后所有触发都会被当成“已有刷新在跑”。
+            self.finish_background_refresh();
+            tracing::debug!(reason, "当前没有 tokio 运行时，跳过 JWKS 后台刷新");
+            return;
+        };
+        let reason = reason.to_string();
+        handle.spawn(async move {
+            let _reset = BackgroundRefreshGuard {
+                verifier: this.clone(),
+            };
+            match this.refresh().await {
+                Ok(()) => tracing::info!(%reason, "OIDC JWKS 后台刷新成功"),
+                Err(e) => tracing::warn!(error = %e, %reason, "OIDC JWKS 后台刷新失败"),
+            }
+        });
+    }
+
+    fn finish_background_refresh(&self) {
+        let mut st = self.refresh_state.lock().unwrap_or_else(|e| e.into_inner());
+        st.in_flight = false;
     }
 
     /// 从 issuer 拉 `.well-known/openid-configuration` 拿 `jwks_uri`。
@@ -805,7 +913,8 @@ impl OidcVerifier {
             anyhow!("JWKS 尚未加载成功，无法校验 token（检查服务端到 IdP 的网络）")
         })?;
         if self.stale(&keys) {
-            tracing::debug!("JWKS 已超过 15 分钟，下次验签失败时会自动刷新");
+            tracing::debug!("JWKS 已超过 15 分钟，触发后台刷新");
+            self.trigger_background_refresh("stale");
         }
 
         // 按 kid 选 key；没给 kid 就试所有候选
@@ -822,8 +931,12 @@ impl OidcVerifier {
             })
             .collect();
         if candidates.is_empty() {
+            // 官方 go-oidc `RemoteKeySet`：缓存里没有这个 kid 时重新拉取一次
+            // JWKS（规范推荐的密钥轮换策略）。这里限速后丢到后台；本次验签
+            // 仍失败，调用方重试时已能看到新 keys。
+            self.trigger_background_refresh("unknown-kid");
             bail!(
-                "JWKS 里没有 kid={:?} 对应的密钥（IdP 可能刚轮换过密钥，重启服务端或等下一次刷新）",
+                "JWKS 里没有 kid={:?} 对应的密钥（IdP 可能刚轮换过密钥，已触发后台刷新，请重试）",
                 parsed.header.kid
             );
         }
@@ -845,6 +958,9 @@ impl OidcVerifier {
                 Err(e) => last_err = Some(e),
             }
         }
+        // 候选 key 全都没验过（kid 相同但密钥材料换了 / alg 不匹配）：同样
+        // 触发一次限速后台刷新，避免“轮换后复用同一 kid”导致必须重启服务端。
+        self.trigger_background_refresh("signature-not-verified");
         Err(last_err.unwrap_or_else(|| anyhow!("没有可用于校验的密钥")))
     }
 
@@ -1025,6 +1141,21 @@ impl OidcVerifier {
     ///   名字带 `_for_test` 表明意图，生产代码不该调用。
     pub fn bind_subject_for_test(&self, run_id: &str, sub: &str) -> SubjectGeneration {
         self.install_subject(run_id, sub)
+    }
+
+    /// **仅测试用**：把当前 JWKS 的 `fetched_at` 回拨到 16 分钟前，用来触发
+    /// “JWKS 过期 → 后台刷新”路径，不必真等 15 分钟。
+    pub fn mark_jwks_stale_for_test(&self) {
+        let stale_at = SystemTime::now()
+            .checked_sub(Duration::from_secs(16 * 60))
+            .unwrap_or(UNIX_EPOCH);
+        let mut g = self.jwks.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(jwks) = g.as_ref() {
+            *g = Some(Arc::new(Jwks {
+                set: jwks.set.clone(),
+                fetched_at: stale_at,
+            }));
+        }
     }
 
     /// 校验"登录之后"的 token：必须验签通过，且 subject 与**本会话**
@@ -1743,6 +1874,28 @@ mod tests {
         assert!(c.validate().is_err(), "缺 tokenEndpointURL 要报错");
         c.token_endpoint_url = "https://idp/token".into();
         assert!(c.validate().is_ok());
+    }
+
+    /// Round 27：OIDC 客户端与服务端的 httpc 选项都必须选官方 OIDC 信任库策略
+    /// （系统根；或 trustedCaFile 单独替换），不能沿用 httpc 默认的“内置根 + 追加”。
+    #[test]
+    fn oidc_httpc_选项使用_oidc_信任根策略() {
+        let client = ClientOidcConfig::default();
+        assert_eq!(
+            client.options().root_policy,
+            httpc::RootStorePolicy::Oidc,
+            "客户端换 token 必须走 OIDC 信任库策略"
+        );
+        let verifier = OidcVerifier::new(ServerOidcConfig {
+            issuer: "https://idp".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(
+            verifier.options().root_policy,
+            httpc::RootStorePolicy::Oidc,
+            "服务端拉 discovery / JWKS 必须走 OIDC 信任库策略"
+        );
     }
 
     /// 没登录过的 subject 不能通过"登录后校验" —— 这条防的是跨客户端冒充。

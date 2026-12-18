@@ -246,7 +246,11 @@ pub(super) fn parse_include_file(raw: &str) -> Result<ClientConfig> {
         }
     }
     let text = toml::to_string(&value)?;
-    decode_client_rendered(&text)
+    // 官方 `LoadAdditionalClientConfigs` 只把 include 文件解码成完整
+    // `ClientConfig`，随后仅取 `proxies` / `visitors`；common 段不跑
+    // `ValidateClientCommonConfig`。所以这里走只解码入口，不因 include 里
+    // 被忽略的 common 字段（如 `transport.tls.useSystemCa` 的耦合条件）拒绝。
+    decode_client_toml_rendered(&text)
 }
 
 fn glob_inner(p: &[char], n: &[char]) -> bool {
@@ -674,7 +678,9 @@ pub fn parse_client_toml(raw: &str) -> Result<ClientConfig> {
     Ok(cfg)
 }
 
-fn parse_client_toml_rendered(raw: &str) -> Result<ClientConfig> {
+/// TOML 客户端配置的只解码路径（normalize + strict 解码），不做 common 段
+/// 的语义校验；主配置与 include 共用。
+fn decode_client_toml_rendered(raw: &str) -> Result<ClientConfig> {
     let mut value: toml::Value = decode_config_value(raw)?;
     // 必须在 normalize **之前**扫描：normalize 会按搬家表改键名
     // （`poolCount` → `pool_count` 之类），拿原始键名对照清单才准。
@@ -711,6 +717,13 @@ fn parse_client_toml_rendered(raw: &str) -> Result<ClientConfig> {
     cfg.unsupported_fields = unsupported;
     cfg.web_server.tls.present = web_tls_present;
     cfg.metrics_server.tls.present = metrics_tls_present;
+    Ok(cfg)
+}
+
+/// 主配置的 TOML 解码路径：在 [`decode_client_toml_rendered`] 之上再加 common
+/// 段解析期 TLS 耦合校验（include 文件不跑这一层，与官方一致）。
+fn parse_client_toml_rendered(raw: &str) -> Result<ClientConfig> {
+    let cfg = decode_client_toml_rendered(raw)?;
     validate_client_tls_trust(&cfg)?;
     Ok(cfg)
 }
@@ -926,6 +939,11 @@ mod tests {
         result
     }
 
+    /// 把路径写成 TOML/JSON/YAML 都可用的带引号字符串（正斜杠避免转义差异）。
+    fn quoted_path(path: &std::path::Path) -> String {
+        format!("\"{}\"", path.to_string_lossy().replace('\\', "/"))
+    }
+
     fn assert_unknown_client(raw: &str, field: &str) {
         let err = parse_client(raw)
             .err()
@@ -1114,6 +1132,42 @@ PprofEnable = true
         assert!(cfg.enable_prometheus);
         assert_eq!(cfg.udp_packet_size, 1500);
         assert_eq!(cfg.http_plugins.len(), 2);
+    }
+
+    /// `httpSys` 的两个 URL 前缀字段与 `defaultRole` 也必须进大小写折叠表；
+    /// 否则 `HttpUrlPrefixes` / `HTTPURLPREFIXES` 会被 `deny_unknown_fields`
+    /// 拒掉（Round 27 finding）。
+    #[test]
+    fn http_sys前缀与_default_role_大小写折叠() {
+        let raw = r#"
+BindPort = 7000
+DefaultRole = "fallback"
+[HTTPSYS]
+Enable = false
+HTTP_URL_PREFIXES = ["http://127.0.0.1:8080/"]
+HttpsUrlPrefixes = ["https://127.0.0.1:8443/"]
+"#;
+        let cfg =
+            parse_server_toml(raw).expect("httpSys 前缀与 defaultRole 的大小写变体必须能解析");
+        assert!(!cfg.http_sys.enable);
+        assert_eq!(
+            cfg.http_sys.http_url_prefixes,
+            vec!["http://127.0.0.1:8080/".to_string()]
+        );
+        assert_eq!(
+            cfg.http_sys.https_url_prefixes,
+            vec!["https://127.0.0.1:8443/".to_string()]
+        );
+        assert_eq!(cfg.default_role, "fallback");
+
+        let cfg = parse_server_toml(
+            "BindPort = 7000\n[httpSys]\nHTTPURLPREFIXES = [\"http://127.0.0.1:8081/\"]\n",
+        )
+        .expect("HTTPURLPREFIXES 应折叠到 httpUrlPrefixes");
+        assert_eq!(
+            cfg.http_sys.http_url_prefixes,
+            vec!["http://127.0.0.1:8081/".to_string()]
+        );
     }
 
     /// 官方 `APIMetadata.version` 字段在官方 config struct 里存在（`json:"version"`），
@@ -1688,9 +1742,13 @@ remote_port = {{ $v }}
         std::fs::create_dir_all(&dir).unwrap();
         let main = dir.join("frpc.toml");
         let inc = dir.join("inc.toml");
+        let main_body = format!(
+            "serverAddr = \"127.0.0.1\"\nincludes = [{}]\n",
+            quoted_path(&inc)
+        );
         std::fs::File::create(&main)
             .unwrap()
-            .write_all(b"serverAddr = \"127.0.0.1\"\nincludes = [\"inc.toml\"]\n")
+            .write_all(main_body.as_bytes())
             .unwrap();
         std::fs::File::create(&inc)
             .unwrap()
@@ -1840,11 +1898,13 @@ BindPort = 9002
         std::fs::create_dir_all(&dir).unwrap();
         let main = dir.join("frpc.toml");
         let inc = dir.join("inc.toml");
+        let main_body = format!(
+            "serverAddr = \"127.0.0.1\"\nstart = [\"from-include\"]\nincludes = [{}]\n",
+            quoted_path(&inc)
+        );
         std::fs::File::create(&main)
             .unwrap()
-            .write_all(
-                b"serverAddr = \"127.0.0.1\"\nstart = [\"from-include\"]\nincludes = [\"inc.toml\"]\n",
-            )
+            .write_all(main_body.as_bytes())
             .unwrap();
         std::fs::File::create(&inc)
             .unwrap()
@@ -1953,12 +2013,16 @@ user = "{{ $same }}"
             std::env::temp_dir().join(format!("nfrp-r9-config-inc-{}-{tag}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
+        let inc = dir.join("inc.toml");
         std::fs::write(
             dir.join("frpc.toml"),
-            "serverAddr = \"127.0.0.1\"\nincludes = [\"inc.toml\"]\n",
+            format!(
+                "serverAddr = \"127.0.0.1\"\nincludes = [{}]\n",
+                quoted_path(&inc)
+            ),
         )
         .unwrap();
-        std::fs::write(dir.join("inc.toml"), include_body).unwrap();
+        std::fs::write(&inc, include_body).unwrap();
         let result = ClientConfig::load(dir.join("frpc.toml"));
         let _ = std::fs::remove_dir_all(&dir);
         result
@@ -2029,13 +2093,17 @@ enabled = false
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
+        let inc = dir.join("inc.toml");
         std::fs::write(
             dir.join("frpc.toml"),
-            "serverAddr = \"127.0.0.1\"\nstart = [\"wanted\"]\nincludes = [\"inc.toml\"]\n",
+            format!(
+                "serverAddr = \"127.0.0.1\"\nstart = [\"wanted\"]\nincludes = [{}]\n",
+                quoted_path(&inc)
+            ),
         )
         .unwrap();
         std::fs::write(
-            dir.join("inc.toml"),
+            &inc,
             r#"
 [[proxies]]
 name = "wanted"
@@ -2325,8 +2393,11 @@ LocalPort = 23
         let inc = dir.join("inc.toml");
         std::fs::write(
             &toml_main,
-            "serverAddr = \"127.0.0.1\"\nserverPort = 0\nincludes = [\"inc.toml\"]\n\
-             loginFailExit = false\n",
+            format!(
+                "serverAddr = \"127.0.0.1\"\nserverPort = 0\nincludes = [{}]\n\
+                 loginFailExit = false\n",
+                quoted_path(&inc)
+            ),
         )
         .unwrap();
         std::fs::write(
@@ -2505,7 +2576,10 @@ metricsServer:
         let json_inc = dir.join("extra.json");
         std::fs::write(
             &json_main,
-            r#"{"serverAddr":"127.0.0.1","includes":["extra.json"]}"#,
+            format!(
+                r#"{{"serverAddr":"127.0.0.1","includes":[{}]}}"#,
+                quoted_path(&json_inc)
+            ),
         )
         .unwrap();
         std::fs::write(
@@ -2521,7 +2595,10 @@ metricsServer:
         let yaml_inc = dir.join("extra.yaml");
         std::fs::write(
             &yaml_main,
-            "serverAddr: 127.0.0.1\nincludes:\n  - extra.yaml\n",
+            format!(
+                "serverAddr: 127.0.0.1\nincludes:\n  - {}\n",
+                quoted_path(&yaml_inc)
+            ),
         )
         .unwrap();
         std::fs::write(

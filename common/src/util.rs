@@ -1032,10 +1032,13 @@ pub fn new_run_id() -> String {
     s
 }
 
-/// 统一的优雅退出信号：等待 Ctrl+C（Unix 额外监听 SIGTERM）。
+/// 统一的优雅退出信号：等待 Ctrl+C（Unix 额外监听 SIGTERM；Windows 额外监听
+/// Ctrl+Break）。
 ///
-/// Windows 上只注册 Ctrl+C；Unix 上通过 `#[cfg(unix)]` 额外注册 SIGTERM，
-/// 属于条件编译，不违反"禁止直接使用平台专属 API"的约束。
+/// 官方 Go 运行时在 Windows 会把 Ctrl+C 与 Ctrl+Break 都映射为 `os.Interrupt`；
+/// Tokio 的 `ctrl_c()` 只注册 `CTRL_C_EVENT`，因此这里单独注册 `CTRL_BREAK_EVENT`，
+/// 避免服务端在 Windows 终端 / CI 里收到 Ctrl+Break 时走默认处理器、跳过退出清理。
+/// （close/logoff/shutdown 的 console 事件有独立的终止语义，暂不并入本信号。）
 pub async fn shutdown_signal() {
     let ctrl_c = async {
         let _ = tokio::signal::ctrl_c().await;
@@ -1055,9 +1058,25 @@ pub async fn shutdown_signal() {
     #[cfg(not(unix))]
     let terminate = std::future::pending::<()>();
 
+    #[cfg(windows)]
+    let ctrl_break = async {
+        match tokio::signal::windows::ctrl_break() {
+            Ok(mut signal) => {
+                signal.recv().await;
+            }
+            Err(e) => {
+                tracing::warn!("注册 Ctrl+Break 信号失败: {e}");
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+    #[cfg(not(windows))]
+    let ctrl_break = std::future::pending::<()>();
+
     tokio::select! {
         _ = ctrl_c => {}
         _ = terminate => {}
+        _ = ctrl_break => {}
     }
 
     tracing::info!("收到退出信号，开始优雅关闭");

@@ -33,7 +33,8 @@ NFrp 是 [fatedier/frp](https://github.com/fatedier/frp) 的 Rust 重实现，**
 资源占用很小，但随负载变化：在一台 WSL2 基准主机（32 逻辑 CPU）上，未接入客户端的
 空载服务端常驻内存约 3.5 MB（3,528 KiB）；接入 nfrp-client 并配置 100 条隧道后为
 7.4~11.5 MiB。同机官方 frps 0.72.1 空载 17.6 MiB、100 条隧道 21.2~24.3 MiB
-（对照臂使用 nfrp-client），即低 2.1~5.1 倍，而不是一个数量级。单文件部署，无运行时依赖。
+（对照臂使用 nfrp-client），即低 2.1~5.1 倍，而不是一个数量级。这些是 round-11 在
+`493e35d` 上的测量结果，Round 26 之后尚未重跑；单文件部署，无运行时依赖。
 测量方法与口径见 [QUALITY.md](QUALITY.md)。
 
 另有一层可选的扩展协议 **NLink v1**（QUIC 传输与连接迁移、断线续传、零信任身份、
@@ -41,7 +42,7 @@ NFrp 是 [fatedier/frp](https://github.com/fatedier/frp) 的 Rust 重实现，**
 对官方 frp 零影响。见下方[「NLink v1」](#nlink-v1可协商的扩展层默认关闭)。
 
 > **完整文档**：<https://nu0vo1212.github.io/Rust-Frp/>
-> 涵盖安装、全部配置项、八种代理类型、线协议（v1 / v2）详解、ACL / RBAC、审计日志、HTTP API 与安全修复史。
+> 涵盖安装、配置参考（含 v0.72.1 新增项）、八种代理类型、线协议（v1 / v2）详解、ACL / RBAC、审计日志、HTTP API 与安全修复史。
 > 源文件在 [`docs/`](docs/)，本地预览：`python -m http.server -d docs 8899`
 >
 > **质量与发版**：[QUALITY.md](QUALITY.md) —— 测试分布、CI 矩阵、依赖安全做到哪一步、
@@ -128,11 +129,12 @@ nfrp-common = "0.6"
 - yamux 多路复用（`transport.tcpMux`），控制连接与工作连接复用一条 TCP
 - TLS 加密（`transport.tls`），含官方自定义首字节伪装；服务端默认自动生成自签名证书，也支持 `certFile` / `keyFile` 自定义证书，以及 `trustedCaFile` 开启客户端证书（mTLS）；客户端可配 `certFile` / `keyFile` 出示身份
 - WebSocket / WSS（`websocket = true`），同一端口按路径自动识别，可穿透只放行 HTTP 的防火墙
-- HTTP Upgrade 传输（`transport.protocol = "http-upgrade"` / `http-upgrade-tls`）：HTTP `101` 之后直接跑裸二进制流，不加 WebSocket 帧；`Upgrade` 可发 `frp` 或伪装成 `websocket`，路径与令牌通过 `[transport.httpUpgrade]` 配置
+- HTTP Upgrade 传输（`transport.protocol = "http-upgrade"` / `http-upgrade-tls`）：HTTP `101` 之后直接跑裸二进制流，不加 WebSocket 帧；`Upgrade` 可发 `frp` 或伪装成 `websocket`，路径与令牌通过 `[transport.httpUpgrade]` 配置。**NFrp 专属：** 官方 frp v0.72.1 会拒绝 `transport.protocol = "http-upgrade"` 和 `[transport.httpUpgrade]`，两端都必须是 NFrp。`http-upgrade` 仍遵守 `transport.tls.enable`（默认 `true`）：明文需设 `enable = false`，`http-upgrade-tls` 则强制 TLS。
 - Proxy Protocol v1 / v2，把真实客户端 IP 透传给 Nginx / HAProxy / 后端应用
 
 ### Windows HTTP.sys 内核态 offload（默认开启）
 
+**NFrp 专属扩展：** 官方 frp v0.72.1 会把 `[httpSys]` 当作未知字段拒绝。
 Windows 上 frps 默认用内核 **HTTP.sys** 承载高流量 HTTP 面：
 
 - vhost HTTP / HTTPS（`vhostHTTPPort` / `vhostHTTPSPort`；由 HTTP.sys 终止 TLS，再按普通 `http` vhost 路由）
@@ -146,10 +148,16 @@ httpUrlPrefixes = ["http://+:80/"]    # 可选；不写则从 vhostHTTPPort 推�
 httpsUrlPrefixes = ["https://+:443/"] # 可选；需要已有 HTTP.sys SSL 证书绑定
 ```
 
-- 不写前缀列表时，按 `vhostHTTPPort` / `vhostHTTPSPort` 与绑定地址推导：`127.0.0.1` 只绑回环，`0.0.0.0` 才用 `+`；HTTPS 只有检测到该端口已有 HTTP.sys SSL 绑定才自动接管，否则保留 raw HTTPS listener。
-- HTTPS 证书需导入 `LocalMachine\My` 并通过 HTTP.sys 绑定（`netsh http add sslcert ipport=...` / `hostnameport=...`）；NFRP 不写 Windows 证书存储 / Root store。
+- 不写前缀列表时，按 `vhostHTTPPort` / `vhostHTTPSPort` 与生效的代理绑定地址（优先 `proxyBindAddr`，未设为 `bindAddr`）推导：`127.0.0.1` 只绑回环，`0.0.0.0` 才用 `+`；HTTPS 仅在 HTTP.sys SSL 绑定覆盖**所有**推导前缀 host（精确 IP / 通配 IP / `localhost`，与 `netsh http show sslcert` 对齐）时自动接管；只有其他主机名的绑定则保留 raw SNI listener。
+- HTTPS 证书需导入 `LocalMachine\My` 并通过 HTTP.sys 的 `netsh http add sslcert` 绑定（`hostnameport=` 用于命名 vhost，`ipport=` 用于地址/端口；填真实 SHA-1 指纹与稳定的 app GUID）；用 `netsh http show sslcert` 查看现有绑定。非管理员使用通配符 `+` 前缀前需先加 URL ACL（或以管理员运行）：
+  ```powershell
+  netsh http add urlacl url=http://+:80/ user=DOMAIN\User
+  netsh http add sslcert hostnameport=example.com:443 certhash=<SHA1-thumbprint> appid={00000000-0000-0000-0000-000000000000}
+  netsh http show sslcert
+  ```
+  NFrp 不写 Windows 证书存储 / Root store。
 - URL ACL / 证书 / 绑定失败会打 warning，并在该端口存在 raw vhost/管理监听时回退 raw；只存在于显式 `httpUrlPrefixes` 的端口没有 raw 回退。非管理员在 Windows 上若未加 URL ACL 不能绑通配 `+`，因此常见非管理员方案是显式回环前缀。`enable = false` 可完全关闭；非 Windows 平台静默忽略此段。
-- 已知 HTTP.sys 限制：除 `100` / `101` 外的 interim response（如 `103 Early Hints`）会被丢弃；不支持 HTTP/2 WebSocket（RFC 8441，走 HTTP/1.1 Upgrade）；vhost HTTP `CONNECT`（authority-form）会被 HTTP.sys 在进入应用前拒绝（需要 raw CONNECT 请关闭 offload）；chunked 请求的 trailers 不转发（响应 trailers 保留）；`Host` 末尾带点会被 HTTP.sys 自己回 400；HTTP.sys 前缀上的 WS/http-upgrade 精确路径会遮蔽同路径的 `http` 路由（带 query 或非 GET 仍走 vhost）。`vhostHTTPSPort` 被接管后 TLS 在 HTTP.sys 终止，该端口上的 `https` SNI 透传代理不再生效，且绑定证书必须覆盖所有 vhost 域名。`vhostHTTPPort == bindPort`（主端口复用）继续走 raw。优雅关闭时在途请求可能被提前中断。
+- 已知 HTTP.sys 限制：除 `100` / `101` 外的 interim response（如 `103 Early Hints`）会被丢弃；不支持 HTTP/2 WebSocket（RFC 8441，走 HTTP/1.1 Upgrade）；vhost HTTP `CONNECT` 的 authority-form 会被 HTTP.sys 在进入应用前拒绝，origin-form 虽进 handler 但无法承载隧道（桥回 501；需要 raw CONNECT 请关闭 offload）；chunked 请求的 trailers 不转发（响应 trailers 保留）；`Host` 末尾带点会被 HTTP.sys 自己回 400；HTTP.sys 前缀上的 WS/http-upgrade 精确路径会遮蔽同路径的 `http` 路由（带 query 或非 GET 仍走 vhost）。纯 HTTP 管理监听在无 body 且无 `Content-Length` 的 `POST` 上会由 HTTP.sys 回 411（请带 `Content-Length: 0`；官方 curl 示例可能省略）。`vhostHTTPSPort` 被接管后 TLS 在 HTTP.sys 终止，该端口上的 `https` SNI 透传代理不再生效，且绑定证书必须覆盖所有 vhost 域名。`vhostHTTPPort == bindPort`（主端口复用）继续走 raw。正常 Ctrl+C 关闭会对在途 HTTP.sys 请求最多 drain 5 秒再强制关闭（启动早期错误仍立即取消）。
 
 ### 客户端插件
 
@@ -164,13 +172,12 @@ httpsUrlPrefixes = ["https://+:443/"] # 可选；需要已有 HTTP.sys SSL 证�
 - 凭据比较统一走常量时间；HTTP 转发做逐跳头剥离、`Host` 规范化、CL+TE 走私拒绝
 - 面板与客户端本地界面**绑非回环地址却没有凭据时拒绝启动**（逃生开关 `allow_insecure_dashboard` / `allowInsecureRemote`）
 
-所有安全修复已整合为一份文档（按日期编排、各轮原文完整收录）：
+安全修复史（第一 ~ 第十七轮，覆盖到 v0.6.6）已整合为一份文档（按日期编排、各轮原文完整收录）：
 
-**[SECURITY-ALL-FIXES.md](SECURITY-ALL-FIXES.md)** —— 第一 ~ 第十六轮，2026-10-04 至 2026-10-25
+**[SECURITY-ALL-FIXES.md](SECURITY-ALL-FIXES.md)** —— 第一 ~ 第十七轮，2026-10-04 至 2026-10-26
 
-各轮原始报告仍保留（SECURITY-FIXES-ROUND4..16.md），作为证据链引用；
-总文档里每一轮都标了日期与结论，并保留「实测复现 / 修复方式 / 回归测试」。
-。
+各轮原始报告已合并进该文件，仓库中不再保留独立的 `SECURITY-FIXES-ROUND*.md`；
+总文档里每一轮都标了日期与结论，并保留「实测复现 / 修复方式 / 回归测试」。之后的变更见 [CHANGELOG.md](CHANGELOG.md)。
 
 ### 运维与调度
 
@@ -259,11 +266,12 @@ quic = true
 
 ### 工程质量
 
-2395 个自动化测试，含真实 QUIC 栈握手、端到端集成、官方抓包密文解密回归；
+2531 个自动化测试，含真实 QUIC 栈握手、端到端集成、官方抓包密文解密回归；
 `cargo audit` 0 条漏洞、1 条允许的 unmaintained 警告（chrono 0.4.45，上游无修复
-版本，详见 QUALITY.md）；发布产物附 `SHA256SUMS` + Ed25519 签名。仓库内有 4 个可复现的
-`cargo-fuzz` target（`config_toml`、`http_head`、`frp_v1_frame`、`frp_v2_frame`），
-CI 每轮每个跑 60 秒，失败时上传崩溃产物。
+版本，详见 QUALITY.md）；CI 发布产物附 `SHA256SUMS`、CycloneDX SBOM 和逐文件的
+cosign keyless `.bundle` 签名（可选的 `release.py` Ed25519 签名为手动/遗留路径）。
+仓库内有 6 个可复现的 `cargo-fuzz` target（`config_toml`、`http_head`、`frp_v1_frame`、
+`frp_v2_frame`、`cidr`、`proxy_protocol`），CI 每轮每个跑 60 秒，失败时上传崩溃产物。
 
 测试分布、CI 矩阵、依赖安全做到哪一步、发版闸门与人工核对清单，
 统一放在 **[QUALITY.md](QUALITY.md)**。
@@ -299,7 +307,7 @@ dashboard_port = 7500
 dashboard_user = "admin"
 dashboard_pwd = "换成一个强口令"
 
-# Windows（默认开启）：HTTP.sys 内核 offload；承载 vhost HTTP/HTTPS、升级传输、纯 HTTP 面板/指标
+# Windows（NFrp 专属，默认开启）：HTTP.sys 内核 offload；承载 vhost HTTP/HTTPS、升级传输、纯 HTTP 面板/指标
 # [httpSys]
 # enable = true
 # httpUrlPrefixes = ["http://+:8080/"]
@@ -308,7 +316,7 @@ dashboard_pwd = "换成一个强口令"
 
 ```bash
 ./nfrp-server -c frps.toml
-# 生成带注释的完整示例配置：
+# 生成内置的示例配置：
 ./nfrp-server --gen-config frps.toml
 ```
 
@@ -326,7 +334,9 @@ type = "tcp"
 local_addr = "127.0.0.1:22"
 remote_port = 6000
 
-# 可选：HTTP 101 之后直接跑裸字节流的传输
+# 可选：NFrp 专属的 HTTP 传输，101 之后直接跑裸字节流。
+# 明文需设 [transport.tls] enable = false（默认 true）；http-upgrade-tls 强制 TLS；
+# 服务端也必须是 NFrp。
 # [transport]
 # protocol = "http-upgrade"       # 或 http-upgrade-tls
 # [transport.httpUpgrade]
@@ -356,14 +366,21 @@ NFrp 可运行在官方 frp 的任一侧，双向实测通过：
 
 配置字段与官方 frp 对齐，**原版 `frps.toml` / `frpc.toml` 可以直接使用**（支持 camelCase、`localIP` + `localPort` 两段式写法、`[metadatas]` 等）。
 
-两处**有意偏离**官方，都需要注意：
+以下几处默认值/行为**有意偏离**官方，都需要注意：
 
 - `local_addr` 是合并式 `ip:port`（`127.0.0.1:8080`），不像官方分成 `localIP` + `localPort`。官方两段式也认，但两种写法**不要混用**。
 - 日志轮转按 **UTC** 零点切分（官方按本地时间），因为日志时间戳本身就是 UTC。
+- `udpPacketSize` 默认 **65507**（UDP 协议上限），不是官方的 1500；要官方行为请显式设 `udpPacketSize = 1500`。
+- Windows `[httpSys]` 是 NFrp 专属、默认开启的 offload 层（官方 frp 没有 HTTP.sys offload）；要 raw listener 请设 `enable = false`。
 
-完整的带注释示例见仓库内 [`assets/frps.toml`](assets/frps.toml) 与 [`assets/frpc.toml`](assets/frpc.toml)，也可以用 `--gen-config` 生成。
+较长的带注释示例见仓库内 [`assets/frps.toml`](assets/frps.toml) 与 [`assets/frpc.toml`](assets/frpc.toml)；`--gen-config` 生成的是更短的内置起始模板。
 
 ## 升级注意
+
+**0.7.11（Round 26）起：**
+
+- **Windows：HTTP.sys offload 默认开启。** 若 HTTP.sys 已有 `vhostHTTPSPort` 的 SSL 绑定，TLS 由 HTTP.sys 终止：该端口上的 `https` SNI 透传与 vhost `CONNECT` 不再工作，绑定证书必须覆盖所有 vhost 域名。非管理员通配符前缀需要 URL ACL；HTTPS 需要导入 `LocalMachine\My` 并用 `netsh http add sslcert` 绑定。设 `[httpSys] enable = false` 可保留原来的 raw listener。
+- **NFrp 专属 HTTP 扩展。** `[httpSys]`、`[transport.httpUpgrade]` 与 `transport.protocol = "http-upgrade"` / `"http-upgrade-tls"` 会被官方 frp v0.72.1 当作未知字段或非法协议拒绝。`http-upgrade` 需要两端都是 NFrp；`httpSys` 是 NFrp 服务端选项。
 
 0.5.2 起有几处**行为变更**，升级前请确认：
 
@@ -422,7 +439,7 @@ NFrp 可运行在官方 frp 的任一侧，双向实测通过：
 其余需注意：
 
 - **OIDC 部署必须配 TLS**。OIDC 的 `privilege_key` 是原样的 access token，会明文出现在登录报文里；不加密链路上任何被动抓包的人都能拿走它。
-- **客户端 `transport.tls` 只加密、不校验对端证书**（与官方 frp 行为一致）。它防被动偷看，不防中间人；跨公网直连且需要防 MITM 时请在**外层**再套一层 TLS。
+- **客户端 `transport.tls` 默认只加密、不校验对端证书**（与官方 frp 行为一致）。它防被动偷看，不防中间人。可设 `transport.tls.verifyServerCert = true` 并提供 `trustedCaFile`，或设上游的 `transport.tls.useSystemCa = true`；两者同时设置时 CA 文件追加到系统根证书。否则跨公网直连且需要防 MITM 时请在**外层**再套一层 TLS。
 - **v1 的登录凭据强度完全取决于 token**。v0.5.7 起服务端**校验时间戳新鲜性**（默认 ±300 秒窗口，见上表），把重放面从"无限期"压到"5 分钟"；但窗口内仍可重放，且**离线枚举 token 的成本与时间窗口无关** ⇒ 跨公网部署请用足够随机的 token，并优先 v2 / OIDC。
 - **`user` 是客户端自报字段，服务端无法验证**。未配 `[[roles]]` 时它只是标签；**配了 `[[roles]]` 之后也一样** —— 任何持有共享 token 的人都能把自己报成别人的 `user` 从而拿到那个人的角色。⇒ `[[roles]]` **不是租户隔离**，只是一层防误操作（v0.5.7 起服务端会就此打启动告警）。需要真正的隔离请用 OIDC（身份来自验签过的 `sub`），或给每租户发独立 token 并分实例部署。
 - **xtcp 的"数据不经服务端"不包含"防服务端"**：服务端持有 `secret_key` 且自行生成 `sid`，理论上能算出 P2P 口令。它防的是**路径上的第三方**，不是服务端本身。
@@ -436,7 +453,7 @@ NFrp 可运行在官方 frp 的任一侧，双向实测通过：
 ```bash
 cargo fmt --all -- --check                              # 格式
 cargo clippy --workspace --all-targets -- -D warnings   # 静态检查，0 告警
-cargo test --workspace                                  # 2395 通过 / 0 失败 / 16 ignored（Windows）/ 13（Linux）
+cargo test --workspace                                  # 2531 通过 / 0 失败 / 16 ignored（Windows）/ 13（Linux）
 ```
 
 ignored 数按平台不同：Windows 16 条（3 条需要管理员权限与 `wintun.dll` 的
@@ -444,7 +461,7 @@ Wintun 设备测试、3 条手动微基准 `bench_vhost_lookup`、VNet 批量拆
 外加 10 条标了 `ignore` 的文档示例）；Linux 13 条（微基准 + 文档示例）。
 都不是被跳过的问题测试。
 
-CI 在每次 push / PR 上跑同样的三道门，外加三系统全量测试、两个 musl 目标交叉构建
+CI 在每次 push / PR 上跑同样的三道门，外加三系统全量测试、三个 musl 目标交叉构建
 与端到端冒烟。
 
 **完整细节见 [QUALITY.md](QUALITY.md)**：测试分布明细、CI 矩阵、依赖安全做到哪一步
@@ -503,10 +520,12 @@ docker run --rm -p 17000:17000 -p 17002:17002/udp \
   仓库含 `#[ignore]` 的真机网卡和双向 ping 数据面测试，需管理员权限手动执行；
   非管理员会话已验证缺 DLL / 拒绝访问的错误路径，但本轮没有重跑真机数据面）；
   macOS 未实现，配置了会明确报错而不是静默失败
-- 与官方 0.71 的配置字段对齐情况：
+- 与官方 frp **v0.72.1** 的配置字段对齐情况（完整字段/行为矩阵见 [run/ROUND24-FEATURE-MATRIX.md](run/ROUND24-FEATURE-MATRIX.md)）：
+
+  **v0.72.1 新增**：`metricsServer`（frps/frpc）、`transport.tls.useSystemCa`（系统根证书，可与 `trustedCaFile` 组合）、`transport.wireProtocol = "v2"`、`virtualNet` 与 `virtual_net` 访客插件、`featureGates`。
 
   **已实现**：TLS 证书组（`transport.tls.certFile` / `keyFile` / `trustedCaFile`，
-  含服务端 mTLS 与客户端证书）、`auth.tokenSource`（文件 / 外部命令，客户端与服务端）、
+  含服务端 mTLS 与客户端证书；客户端另支持 `verifyServerCert` 和上游的 `useSystemCa`）、`auth.tokenSource`（文件 / 外部命令，客户端与服务端）、
   `includes`（客户端配置包含）、`quicBindPort`、`enablePrometheus`、
   `udpPacketSize`（两端；默认 65507 而非官方的 1500 —— 见下）、
   客户端 `useEncryption` / `useCompression`（按官方 golib 的 AES-128-CFB + snappy

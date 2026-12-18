@@ -54,6 +54,16 @@ pub struct SecurityContext {
     /// 放在这里而不是每个调用点各传一次 ——
     ///   让"校验凭证"与"查新鲜性"用**同一个**来源，调用方没有机会漏。
     max_clock_skew_secs: u64,
+    /// `refresh_oidc` 首次安装 verifier 的单飞锁。
+    ///
+    /// 并发调用（启动刷新 + 多个登录失败同时重试）只能有一个真正拉 JWKS 并
+    /// 写回 `auth`；后到的调用者拿到锁后要**重新检查**槽位，不能拿自己新建的
+    /// verifier 覆盖已经就绪的那个 —— 否则绑定在旧 verifier `subjects` 里的
+    /// 会话 subject / generation 会随旧 verifier 被替换而丢失。
+    ///
+    /// 一旦装好，后续 JWKS 刷新由 `OidcVerifier` 在**同一个 Arc 内就地更新**
+    /// （未知 kid / 过期自动后台刷新），不再替换 `auth` 槽。
+    oidc_refresh_lock: tokio::sync::Mutex<()>,
 }
 
 impl SecurityContext {
@@ -95,6 +105,7 @@ impl Default for SecurityContext {
             // 测试里直接构造 `SecurityContext::default()` 时也应当有窗口，
             // 否则测试会掩盖"忘了传 skew"的问题。
             max_clock_skew_secs: 300,
+            oidc_refresh_lock: tokio::sync::Mutex::new(()),
         }
     }
 }
@@ -164,6 +175,7 @@ impl SecurityContext {
             rbac,
             audit,
             max_clock_skew_secs: cfg.max_clock_skew_secs,
+            oidc_refresh_lock: tokio::sync::Mutex::new(()),
         })
     }
 
@@ -173,6 +185,10 @@ impl SecurityContext {
     /// 并在日志里把原因说清楚；之后每次登录失败都会重新尝试拉取
     /// （见 [`Self::refresh_oidc`] 自身的幂等性 + `serve.rs` 的登录失败路径），
     /// IdP 恢复后自动可用。
+    ///
+    /// 已经就绪之后，IdP 轮换签名密钥无需重启：`OidcVerifier` 在未知 `kid` /
+    /// JWKS 过期时会限速地后台刷新**同一个** verifier（就地更新 JWKS，保留
+    /// subject 绑定），不会换掉这里的 `auth` 槽位。
     ///
     ///
     /// 旧实现是：
@@ -195,13 +211,38 @@ impl SecurityContext {
     ///
     /// 现在 `auth` 是 `Arc<RwLock<AuthProvider>>`，可以真正写回。
     pub async fn refresh_oidc(&self) -> anyhow::Result<()> {
-        // 已经是可用状态就不用再拉
-        if matches!(self.auth(), AuthProvider::Oidc(_)) {
-            return Ok(());
-        }
+        // 单飞：并发调用（启动刷新 + 多个登录失败同时重试）只允许一个真正去拉
+        // JWKS。**拿到锁后必须重新检查**槽位：
+        //
+        // * 别的调用者可能已经装好了 `Oidc`；此时直接返回，不能用本次新建的
+        //   verifier 覆盖它 —— 新 verifier 的 `subjects` 是空表，覆盖会让已经
+        //   登录成功的会话（subject / generation 绑定在旧 verifier 里）在后续
+        //   心跳 / 新工作连接时被误判为“没有对应的已登录会话”。
+        // * token 方式（以及与 OIDC 无关的状态）仍是空操作。
+        //
+        // 装好之后 JWKS 轮换刷新都在同一个 `Arc<OidcVerifier>` 内就地更新
+        // （见 `OidcVerifier::trigger_background_refresh`），不再替换槽位。
+        let _gate = match self.oidc_refresh_lock.try_lock() {
+            Ok(gate) => gate,
+            Err(_) => {
+                // 已有一次刷新在跑：等它结束再重新检查槽位。若它成功了，这里
+                // 看到 Oidc 直接返回；若它失败了，槽位仍是 OidcUnavailable ——
+                // **不要立刻再拉一次**，否则 N 个并发失败登录会把一次 20 秒的
+                // IdP 超时串行放大成 N×20 秒。返回错误让调用方稍后重试。
+                let _gate = self.oidc_refresh_lock.lock().await;
+                return match self.auth() {
+                    AuthProvider::Oidc(_) | AuthProvider::Token(_) => Ok(()),
+                    AuthProvider::OidcUnavailable(s) => {
+                        anyhow::bail!("OIDC JWKS 刷新刚完成但未成功（{}），稍后重试", s.reason)
+                    }
+                };
+            }
+        };
         let current = self.auth();
-        if !matches!(current, AuthProvider::OidcUnavailable(_)) {
-            return Ok(()); // token 方式，与 OIDC 无关
+        match current {
+            AuthProvider::Oidc(_) => return Ok(()),
+            AuthProvider::Token(_) => return Ok(()), // token 方式，与 OIDC 无关
+            AuthProvider::OidcUnavailable(_) => {}
         }
 
         // 新建一个 verifier 去拉 JWKS（拉取失败时保留 OidcUnavailable，继续拒绝登录）
@@ -362,14 +403,16 @@ mod tests {
         assert!(ctx.acl().is_empty());
         assert!(ctx.rbac().is_disabled());
         assert!(!ctx.audit.is_enabled());
-        // 默认 token 为空 = 不校验（与官方 frps 一致）
+        // 默认 token 为空：官方空 token 客户端发的是 `auth_key("", ts)`，
+        // 不是空串；服务端同样按 `md5("" + ts)` 比较（Round 27 起不再因
+        // `secret.is_empty()` 跳过校验，否则空服务端 token + 非空客户端 token
+        // 会“登录成功但控制通道密钥不一致”）。
         //
-        // 时间戳要用**当前时间** —— `verify_login` 现在自带
-        // 新鲜性校验（G-1 修复），传 0（1970）会被窗口先拦下，
-        //   那样就测不到"空 token 不校验凭证"这件事了。
-        assert!(ctx
-            .verify_login("随便", nfrp_common::util::now_unix_secs() as i64, "run-x")
-            .is_ok());
+        // 时间戳要用**当前时间** —— `verify_login` 自带新鲜性校验。
+        let ts = nfrp_common::util::now_unix_secs() as i64;
+        let empty_key = nfrp_common::frp::msg::auth_key("", ts);
+        assert!(ctx.verify_login(&empty_key, ts, "run-x").is_ok());
+        assert!(ctx.verify_login("随便", ts, "run-x").is_err());
         // 任何人都拿到全权
         let r = ctx.role_for("anyone").unwrap();
         assert!(r.allow_manage && r.allow_port(22));
@@ -610,5 +653,238 @@ mod tests {
             true,
         ));
         assert_eq!(ctx.audit.len(), 1);
+    }
+
+    // ------------------------------------------------------------------
+    // Round 27：并发 refresh_oidc 的单飞 / subject 绑定保持
+    // ------------------------------------------------------------------
+
+    /// 最小 mock IdP：discovery 第一次请求延迟 150ms，后续请求延迟 400ms。
+    ///
+    /// 这个差异化延迟给“并发 refresh 各自新建 verifier 并写回”的旧实现制造
+    /// 确定性竞态窗口：第一个 refresh 先装好 verifier，测试在旧 verifier 上绑定
+    /// subject；第二个 refresh 400ms 后才返回并把它覆盖 ⇒ 绑定丢失。
+    struct SlowOidcMock {
+        port: u16,
+        discovery_requests: Arc<std::sync::atomic::AtomicUsize>,
+        jwks_requests: Arc<std::sync::atomic::AtomicUsize>,
+        handle: tokio::task::JoinHandle<()>,
+    }
+
+    impl SlowOidcMock {
+        async fn start(fail: bool) -> Self {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            use tokio::net::TcpListener;
+
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let discovery_requests = Arc::new(AtomicUsize::new(0));
+            let jwks_requests = Arc::new(AtomicUsize::new(0));
+            let d = discovery_requests.clone();
+            let j = jwks_requests.clone();
+            let handle = tokio::spawn(async move {
+                loop {
+                    let Ok((mut s, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let d = d.clone();
+                    let j = j.clone();
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 4096];
+                        let Ok(n) = s.read(&mut buf).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let path = req
+                            .lines()
+                            .next()
+                            .and_then(|l| l.split_whitespace().nth(1))
+                            .unwrap_or("/")
+                            .to_string();
+                        let (status, body) = match path.as_str() {
+                            "/.well-known/openid-configuration" => {
+                                let idx = d.fetch_add(1, Ordering::SeqCst);
+                                if idx == 0 {
+                                    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                                } else {
+                                    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+                                }
+                                if fail {
+                                    ("404 Not Found", "{}".to_string())
+                                } else {
+                                    (
+                                        "200 OK",
+                                        format!(
+                                            r#"{{"issuer":"http://127.0.0.1:{port}","jwks_uri":"http://127.0.0.1:{port}/jwks"}}"#
+                                        ),
+                                    )
+                                }
+                            }
+                            "/jwks" => {
+                                j.fetch_add(1, Ordering::SeqCst);
+                                if fail {
+                                    ("404 Not Found", "{}".to_string())
+                                } else {
+                                    (
+                                        "200 OK",
+                                        r#"{"keys":[{"kty":"RSA","kid":"k","alg":"RS256","n":"AQAB","e":"AQAB"}]}"#
+                                            .to_string(),
+                                    )
+                                }
+                            }
+                            _ => ("404 Not Found", "{}".to_string()),
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n\
+                             Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = s.write_all(resp.as_bytes()).await;
+                        let _ = s.flush().await;
+                        let _ = s.shutdown().await;
+                    });
+                }
+            });
+            Self {
+                port,
+                discovery_requests,
+                jwks_requests,
+                handle,
+            }
+        }
+
+        fn issuer(&self) -> String {
+            format!("http://127.0.0.1:{}", self.port)
+        }
+    }
+
+    impl Drop for SlowOidcMock {
+        fn drop(&mut self) {
+            self.handle.abort();
+        }
+    }
+
+    /// 两个并发 `refresh_oidc` 必须单飞：只发一次 discovery / 一次 JWKS；
+    /// 先装好的 verifier 不能被后到的调用者新建的 verifier 覆盖（否则绑定在
+    /// 它 `subjects` 里的会话 subject/generation 会丢失）。
+    #[tokio::test]
+    async fn 并发_refresh_oidc_单飞且不覆盖已绑定的_subject() {
+        use std::sync::atomic::Ordering;
+
+        let idp = SlowOidcMock::start(false).await;
+        let c = cfg_with(|c| {
+            c.auth = ServerAuthConfig {
+                method: nfrp_common::security::AuthMethod::Oidc,
+                oidc: nfrp_common::auth::oidc::ServerOidcConfig {
+                    issuer: idp.issuer(),
+                    allow_insecure_issuer: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+        });
+        let ctx = Arc::new(SecurityContext::from_config(&c).unwrap());
+
+        let t1 = {
+            let ctx = ctx.clone();
+            tokio::spawn(async move { ctx.refresh_oidc().await })
+        };
+        let t2 = {
+            let ctx = ctx.clone();
+            tokio::spawn(async move { ctx.refresh_oidc().await })
+        };
+
+        // 等第一个 refresh 把 Oidc 装进槽位。
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            if matches!(ctx.auth(), AuthProvider::Oidc(_)) {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "refresh_oidc 未在 3 秒内就绪"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let installed = ctx.auth();
+        let AuthProvider::Oidc(first) = &installed else {
+            unreachable!()
+        };
+        first.bind_subject_for_test("run-live", "alice");
+
+        t1.await.unwrap().unwrap();
+        t2.await.unwrap().unwrap();
+
+        let after = match ctx.auth() {
+            AuthProvider::Oidc(v) => v,
+            other => panic!("expected Oidc, got {other:?}"),
+        };
+        assert!(
+            Arc::ptr_eq(first, &after),
+            "并发 refresh 后的 auth 槽必须仍是同一个 verifier"
+        );
+        assert_eq!(
+            after.subject_for("run-live").as_deref(),
+            Some("alice"),
+            "并发 refresh 不能覆盖已就绪 verifier 导致 subject 绑定丢失"
+        );
+        assert_eq!(
+            idp.discovery_requests.load(Ordering::SeqCst),
+            1,
+            "并发 refresh_oidc 必须单飞，只发一次 discovery"
+        );
+        assert_eq!(
+            idp.jwks_requests.load(Ordering::SeqCst),
+            1,
+            "并发 refresh_oidc 必须单飞，只拉一次 JWKS"
+        );
+    }
+
+    /// 并发 `refresh_oidc` 在拉取**失败**时也必须单飞：等待者复用同一次尝试的
+    /// 结果，而不是串行重试（否则 N 个并发失败登录会把一次 20 秒的 IdP 超时
+    /// 放大成 N×20 秒）。
+    #[tokio::test]
+    async fn 并发_refresh_oidc_失败时也只尝试一次() {
+        use std::sync::atomic::Ordering;
+
+        let idp = SlowOidcMock::start(true).await;
+        let c = cfg_with(|c| {
+            c.auth = ServerAuthConfig {
+                method: nfrp_common::security::AuthMethod::Oidc,
+                oidc: nfrp_common::auth::oidc::ServerOidcConfig {
+                    issuer: idp.issuer(),
+                    allow_insecure_issuer: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+        });
+        let ctx = Arc::new(SecurityContext::from_config(&c).unwrap());
+
+        let t1 = {
+            let ctx = ctx.clone();
+            tokio::spawn(async move { ctx.refresh_oidc().await })
+        };
+        let t2 = {
+            let ctx = ctx.clone();
+            tokio::spawn(async move { ctx.refresh_oidc().await })
+        };
+        let r1 = t1.await.unwrap();
+        let r2 = t2.await.unwrap();
+        assert!(r1.is_err(), "IdP 404 时第一次 refresh 应失败：{r1:?}");
+        assert!(r2.is_err(), "等待同一次刷新的第二个调用也应失败：{r2:?}");
+        assert!(
+            matches!(ctx.auth(), AuthProvider::OidcUnavailable(_)),
+            "失败后槽位应保持 OidcUnavailable（fail-closed）"
+        );
+        assert_eq!(
+            idp.discovery_requests.load(Ordering::SeqCst),
+            1,
+            "并发失败刷新也必须单飞：等待者不能串行再拉一次 discovery"
+        );
     }
 }

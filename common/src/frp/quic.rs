@@ -37,41 +37,132 @@ pub const SERVER_NAME: &str = "nfrp.frp";
 /// 服务端入站握手阶段的最长等待（对齐 quic-go 的 `HandshakeIdleTimeout`，默认 5s）。
 ///
 /// 与客户端单次拨号的 `HANDSHAKE_TIMEOUT`（4s）不是同一个预算：这个只约束
-/// 服务端从收到 Initial 到握手完成的半开阶段。握手完成后的连接仍按
-/// `transport_config()` 的 60s `max_idle_timeout` 管理。
+/// 服务端从收到 Initial 到握手完成的半开阶段。握手完成后的连接由
+/// [`QuicTransportOptions::max_idle_timeout`]（默认 30s，官方
+/// `transport.quic.maxIdleTimeout`）管理。
 pub const HANDSHAKE_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// 已完成握手连接的空闲超时（保持 NFRP 现有的 60s 语义）。
-const CONNECTION_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+/// 官方 `transport.quic.keepalivePeriod` 默认值（10 秒）。
+pub const DEFAULT_QUIC_KEEPALIVE_PERIOD: Duration = Duration::from_secs(10);
+/// 官方 `transport.quic.maxIdleTimeout` 默认值（30 秒）。
+pub const DEFAULT_QUIC_MAX_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+/// 官方 `transport.quic.maxIncomingStreams` 默认值（100000 条双向流）。
+pub const DEFAULT_QUIC_MAX_INCOMING_STREAMS: u64 = 100_000;
 
-/// 与 TCP 传输一致的 QUIC 心跳/空闲参数。
+/// `[transport.quic]`（官方 `transport.quic.*`）对应的 quinn 传输参数。
 ///
-/// 注意：quinn 没有独立的握手超时，`max_idle_timeout` 同样作用于握手阶段。
-/// 服务端半开握手必须由 [`accept_handshake`] 的 `HANDSHAKE_IDLE_TIMEOUT`
-/// 收紧到 5s（quic-go 默认值），否则只发 ClientHello 的对端会占住 60s。
-fn transport_config() -> Arc<quinn::TransportConfig> {
+/// 官方 `pkg/config/v1/common.go` 的 `QUICOptions.Complete()` 用 `util.EmptyOr`
+/// 把 0 折算成默认值；这里用 [`Self::from_secs`] 保持同一语义。
+///
+/// `quinn` 自身的默认值差得很多：`keep_alive_interval=None`、
+/// `max_idle_timeout=30s`、`max_concurrent_bidi_streams=100`。不把
+/// `maxIncomingStreams` 传进去，一条 QUIC 连接最多只能同时有 100 条 bidi
+/// stream（1 条控制流 + 99 条工作流），第 100 条之后的 `open_bi()` 会等流
+/// 配额释放；官方默认是 100000。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct QuicTransportOptions {
+    /// 心跳间隔；默认 10s。
+    pub keepalive_period: Duration,
+    /// 空闲超时；默认 30s。
+    pub max_idle_timeout: Duration,
+    /// 对端可同时打开的入站双向流上限；默认 100000。
+    pub max_incoming_streams: u64,
+}
+
+impl Default for QuicTransportOptions {
+    fn default() -> Self {
+        Self {
+            keepalive_period: DEFAULT_QUIC_KEEPALIVE_PERIOD,
+            max_idle_timeout: DEFAULT_QUIC_MAX_IDLE_TIMEOUT,
+            max_incoming_streams: DEFAULT_QUIC_MAX_INCOMING_STREAMS,
+        }
+    }
+}
+
+impl QuicTransportOptions {
+    /// 由配置里的秒数构造；`0` 按官方 `util.EmptyOr` 语义回落默认值。
+    pub fn from_secs(
+        keepalive_period: u64,
+        max_idle_timeout: u64,
+        max_incoming_streams: u64,
+    ) -> Self {
+        let d = Self::default();
+        Self {
+            keepalive_period: if keepalive_period == 0 {
+                d.keepalive_period
+            } else {
+                Duration::from_secs(keepalive_period)
+            },
+            max_idle_timeout: if max_idle_timeout == 0 {
+                d.max_idle_timeout
+            } else {
+                Duration::from_secs(max_idle_timeout)
+            },
+            max_incoming_streams: if max_incoming_streams == 0 {
+                d.max_incoming_streams
+            } else {
+                max_incoming_streams
+            },
+        }
+    }
+}
+
+/// 按给定 `transport.quic` 选项构造 quinn 传输配置。
+///
+/// 注意：quinn 没有独立的握手超时，`max_idle_timeout` 同样作用于握手阶段；
+/// 服务端半开握手必须由 [`accept_handshake`] 的 [`HANDSHAKE_IDLE_TIMEOUT`]
+/// 收紧到 5s（quic-go 默认值）。
+fn transport_config_with(opts: QuicTransportOptions) -> Arc<quinn::TransportConfig> {
     let mut t = quinn::TransportConfig::default();
-    t.keep_alive_interval(Some(Duration::from_secs(15)));
-    let _ = t.max_idle_timeout(Some(CONNECTION_IDLE_TIMEOUT.try_into().expect("超时溢出")));
+    t.keep_alive_interval(if opts.keepalive_period.is_zero() {
+        None
+    } else {
+        Some(opts.keepalive_period)
+    });
+    // quinn 的 `IdleTimeout` 以毫秒 VarInt 表示；把过大的配置夹到安全范围，
+    // 避免 `try_into()` 失败时直接 panic。
+    let idle_secs = opts
+        .max_idle_timeout
+        .as_secs()
+        .min(u64::from(u32::MAX) / 1000);
+    let _ = t.max_idle_timeout(Some(
+        Duration::from_secs(idle_secs)
+            .try_into()
+            .expect("clamped idle timeout fits"),
+    ));
+    // 官方 `MaxIncomingStreams` 约束的是双向流。quinn 默认只有 100，必须显式设置。
+    let incoming = quinn::VarInt::from_u64(opts.max_incoming_streams).unwrap_or(quinn::VarInt::MAX);
+    t.max_concurrent_bidi_streams(incoming);
     Arc::new(t)
 }
 
-static SERVER_CFG: OnceLock<
-    std::sync::Mutex<std::collections::HashMap<Vec<u8>, quinn::ServerConfig>>,
-> = OnceLock::new();
+type ServerConfigCache = std::sync::Mutex<
+    std::collections::HashMap<(Vec<u8>, QuicTransportOptions), quinn::ServerConfig>,
+>;
 
-/// 服务端 QUIC 配置（自签证书）。
+static SERVER_CFG: OnceLock<ServerConfigCache> = OnceLock::new();
+
+/// 服务端 QUIC 配置（自签证书），使用官方默认 QUIC 传输参数。
 ///
-/// 缓存按 **ALPN 分桶**。
+/// 缓存按 **ALPN + 传输参数** 分桶。
 ///
 /// 0.6.x 用的是单槽 `OnceLock`，命中时还断言"本次 ALPN 必须与首次一致"。
 /// NLink 需要一个自己的 ALPN（`nfrp-nlink`）与标准 frp 的 `nfrp-frp` 并存，
 /// 单槽缓存就必然撞车。现在每个 ALPN 各存一份，两条路径互不影响。
 pub fn server_config(alpn: &[u8]) -> Result<quinn::ServerConfig> {
+    server_config_with_options(alpn, QuicTransportOptions::default())
+}
+
+/// 同 [`server_config`]，但带上 `transport.quic.*` 选项。
+pub fn server_config_with_options(
+    alpn: &[u8],
+    opts: QuicTransportOptions,
+) -> Result<quinn::ServerConfig> {
     let cache = SERVER_CFG.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let key = (alpn.to_vec(), opts);
     {
         let g = cache.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(c) = g.get(alpn) {
+        if let Some(c) = g.get(&key) {
             return Ok(c.clone());
         }
     }
@@ -85,16 +176,24 @@ pub fn server_config(alpn: &[u8]) -> Result<quinn::ServerConfig> {
     let quic_cfg = quinn::crypto::rustls::QuicServerConfig::try_from(tls)
         .map_err(|e| anyhow!("构造 QUIC 服务端配置失败：{e}"))?;
     let mut cfg = quinn::ServerConfig::with_crypto(Arc::new(quic_cfg));
-    cfg.transport_config(transport_config());
+    cfg.transport_config(transport_config_with(opts));
     cache
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .insert(alpn.to_vec(), cfg.clone());
+        .insert(key, cfg.clone());
     Ok(cfg)
 }
 
-/// 客户端 QUIC 配置（跳过证书校验）。
+/// 客户端 QUIC 配置（跳过证书校验），使用官方默认传输参数。
 pub fn client_config(alpn: &[u8]) -> Result<quinn::ClientConfig> {
+    client_config_with_options(alpn, QuicTransportOptions::default())
+}
+
+/// 同 [`client_config`]，但带上 `transport.quic.*` 选项。
+pub fn client_config_with_options(
+    alpn: &[u8],
+    opts: QuicTransportOptions,
+) -> Result<quinn::ClientConfig> {
     use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
     use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
     use rustls::{DigitallySignedStruct, SignatureScheme};
@@ -147,37 +246,55 @@ pub fn client_config(alpn: &[u8]) -> Result<quinn::ClientConfig> {
     let quic_cfg = quinn::crypto::rustls::QuicClientConfig::try_from(tls)
         .map_err(|e| anyhow!("构造 QUIC 客户端配置失败：{e}"))?;
     let mut cfg = quinn::ClientConfig::new(Arc::new(quic_cfg));
-    cfg.transport_config(transport_config());
+    cfg.transport_config(transport_config_with(opts));
     Ok(cfg)
 }
 
-/// 用已构造好的 rustls 客户端配置建立 QUIC 配置（设置官方 ALPN）。
+/// 用已构造好的 rustls 客户端配置建立 QUIC 配置（设置官方 ALPN），使用默认传输参数。
 pub fn client_config_with_rustls(
     tls: Arc<rustls::ClientConfig>,
     alpn: &[u8],
+) -> Result<quinn::ClientConfig> {
+    client_config_with_rustls_and_options(tls, alpn, QuicTransportOptions::default())
+}
+
+/// 同 [`client_config_with_rustls`]，但带上 `transport.quic.*` 选项。
+pub fn client_config_with_rustls_and_options(
+    tls: Arc<rustls::ClientConfig>,
+    alpn: &[u8],
+    opts: QuicTransportOptions,
 ) -> Result<quinn::ClientConfig> {
     let mut inner = (*tls).clone();
     inner.alpn_protocols = vec![alpn.to_vec()];
     let quic_cfg = quinn::crypto::rustls::QuicClientConfig::try_from(inner)
         .map_err(|e| anyhow!("构造 QUIC 客户端配置失败：{e}"))?;
     let mut cfg = quinn::ClientConfig::new(Arc::new(quic_cfg));
-    cfg.transport_config(transport_config());
+    cfg.transport_config(transport_config_with(opts));
     Ok(cfg)
 }
 
 /// 服务端监听一个 UDP 端口。
 pub async fn listen(addr: &SocketAddr) -> Result<quinn::Endpoint> {
-    listen_with_alpn(addr, ALPN).await
+    listen_with_options(addr, ALPN, QuicTransportOptions::default()).await
 }
 
 /// 同 [`listen`]，但用指定的 ALPN（NLink 走 `b"nfrp-nlink"`）。
 pub async fn listen_with_alpn(addr: &SocketAddr, alpn: &[u8]) -> Result<quinn::Endpoint> {
+    listen_with_options(addr, alpn, QuicTransportOptions::default()).await
+}
+
+/// 同 [`listen_with_alpn`]，并带上 `transport.quic.*` 选项。
+pub async fn listen_with_options(
+    addr: &SocketAddr,
+    alpn: &[u8],
+    opts: QuicTransportOptions,
+) -> Result<quinn::Endpoint> {
     let sock = tokio::net::UdpSocket::bind(addr)
         .await
         .with_context(|| format!("监听 QUIC 端口 {addr} 失败"))?;
     quinn::Endpoint::new(
         quinn::EndpointConfig::default(),
-        Some(server_config(alpn)?),
+        Some(server_config_with_options(alpn, opts)?),
         sock.into_std().context("转换 UDP socket 失败")?,
         Arc::new(quinn::TokioRuntime),
     )
@@ -563,7 +680,30 @@ pub async fn connect_with_tls_deadline(
     server_name: &str,
     deadline: Instant,
 ) -> Result<(quinn::Endpoint, quinn::Connection)> {
-    let cfg = client_config_with_rustls(tls, alpn)?;
+    connect_with_tls_deadline_and_options(
+        server,
+        bind,
+        alpn,
+        tls,
+        server_name,
+        deadline,
+        QuicTransportOptions::default(),
+    )
+    .await
+}
+
+/// 同 [`connect_with_tls_deadline`]，并应用 `transport.quic.*` 选项
+/// （`keepalivePeriod` / `maxIdleTimeout` / `maxIncomingStreams`）。
+pub async fn connect_with_tls_deadline_and_options(
+    server: &SocketAddr,
+    bind: Option<SocketAddr>,
+    alpn: &[u8],
+    tls: Arc<rustls::ClientConfig>,
+    server_name: &str,
+    deadline: Instant,
+    opts: QuicTransportOptions,
+) -> Result<(quinn::Endpoint, quinn::Connection)> {
+    let cfg = client_config_with_rustls_and_options(tls, alpn, opts)?;
     connect_with_retry_config(
         server,
         bind,
@@ -717,12 +857,110 @@ mod tests {
         let _ = client_config(ALPN).expect("客户端配置");
     }
 
-    /// Round 21 extra：服务端握手超时必须对齐 quic-go 的 5s 默认值，
-    /// 而已经建立的连接仍保留现有的 60s 空闲超时。
+    /// 服务端握手超时必须对齐 quic-go 的 5s 默认值；QUIC 传输参数默认值与
+    /// 官方 `QUICOptions.Complete()` 一致（10s / 30s / 100000）。
     #[test]
-    fn handshake_idle_timeout_matches_quic_go_while_connection_idle_stays_60s() {
+    fn quic_defaults_match_official() {
         assert_eq!(HANDSHAKE_IDLE_TIMEOUT, Duration::from_secs(5));
-        assert_eq!(CONNECTION_IDLE_TIMEOUT, Duration::from_secs(60));
+        let d = QuicTransportOptions::default();
+        assert_eq!(d.keepalive_period, Duration::from_secs(10));
+        assert_eq!(d.max_idle_timeout, Duration::from_secs(30));
+        assert_eq!(d.max_incoming_streams, 100_000);
+        // 官方 `util.EmptyOr`：0 回落默认值。
+        assert_eq!(QuicTransportOptions::from_secs(0, 0, 0), d);
+        assert_eq!(
+            QuicTransportOptions::from_secs(3, 5, 7).max_incoming_streams,
+            7
+        );
+    }
+
+    /// 一条 QUIC 连接上并发 bidi stream 不能卡在 quinn 默认的 100 条：
+    /// 官方默认 `maxIncomingStreams = 100000`，服务器必须把该值传给
+    /// quinn 的 `TransportConfig::max_concurrent_bidi_streams`。
+    ///
+    /// 修复前服务端用 quinn 默认 100（1 条控制流 + 99 条工作流），第 100 条
+    /// 之后的 `open_bi()` 一直等待流配额（实测 130 条只成功 99 条）。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn default_quic_transport_allows_more_than_100_concurrent_bidi_streams() {
+        let server = listen_with_options(
+            &"127.0.0.1:0".parse().expect("addr"),
+            ALPN,
+            QuicTransportOptions::default(),
+        )
+        .await
+        .expect("listen");
+        let addr = server.local_addr().expect("local addr");
+        let keep = tokio::spawn(async move {
+            let mut conns = Vec::new();
+            while let Some(incoming) = server.accept().await {
+                if let Ok(connecting) = incoming.accept() {
+                    if let Ok(conn) = connecting.await {
+                        conns.push(conn);
+                    }
+                }
+            }
+        });
+        let (_ce, conn) = connect_with_timeout(&addr, None, Duration::from_secs(3))
+            .await
+            .expect("connect");
+        let mut streams = Vec::new();
+        for i in 0..130 {
+            let s = tokio::time::timeout(Duration::from_secs(3), conn.open_bi())
+                .await
+                .unwrap_or_else(|_| {
+                    panic!(
+                        "第 {} 条 bidi stream 等不到配额（quinn 默认 100 上限？）",
+                        i + 1
+                    )
+                })
+                .expect("open_bi");
+            streams.push(s);
+        }
+        drop(streams);
+        drop(conn);
+        drop(_ce);
+        keep.abort();
+    }
+
+    /// `transport.quic.maxIncomingStreams` 必须真的进 quinn 的 `TransportConfig`。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn quic_max_incoming_streams_option_is_applied() {
+        let opts = QuicTransportOptions::from_secs(10, 30, 4);
+        let server = listen_with_options(&"127.0.0.1:0".parse().expect("addr"), ALPN, opts)
+            .await
+            .expect("listen");
+        let addr = server.local_addr().expect("local addr");
+        let keep = tokio::spawn(async move {
+            let mut conns = Vec::new();
+            while let Some(incoming) = server.accept().await {
+                if let Ok(connecting) = incoming.accept() {
+                    if let Ok(conn) = connecting.await {
+                        conns.push(conn);
+                    }
+                }
+            }
+        });
+        let (_ce, conn) = connect_with_timeout(&addr, None, Duration::from_secs(3))
+            .await
+            .expect("connect");
+        let mut held = Vec::new();
+        for i in 0..4 {
+            let s = tokio::time::timeout(Duration::from_secs(2), conn.open_bi())
+                .await
+                .unwrap_or_else(|_| panic!("第 {} 条 stream 应可用", i + 1))
+                .expect("open_bi");
+            held.push(s);
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), conn.open_bi())
+                .await
+                .is_err(),
+            "maxIncomingStreams=4 时第 5 条 stream 不应立刻拿到配额"
+        );
+        drop(held);
+        drop(conn);
+        drop(_ce);
+        keep.abort();
     }
 
     /// 测试用“卡在证书校验”的 verifier：模拟只发了 ClientHello、迟迟不发送

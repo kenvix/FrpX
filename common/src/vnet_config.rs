@@ -28,7 +28,7 @@ pub const DEFAULT_VNET_SERVER_PORT: u16 = 7003;
 
 /// 虚拟网络配置（客户端 `[virtualNet]` / 服务端 `[vnet]`）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct VirtualNetConfig {
     /// 本机在虚拟网络里的地址，形如 `100.64.0.2`（或带前缀 `100.64.0.2/24`）。
     /// 留空且 `autoAssign = true` 时由服务端分配。

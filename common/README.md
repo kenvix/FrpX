@@ -41,7 +41,7 @@ nfrp-common = "0.6"
 | IP 白黑名单 / RBAC / 审计 | `security` |
 | 日志按天轮转 | `logfile` |
 | PROXY protocol v1/v2 | `proxy_protocol` |
-| KCP / QUIC / WebSocket 传输 | `frp::kcp` · `frp::quic` · `ws` |
+| KCP / QUIC / WebSocket / HTTP Upgrade 传输 | `frp::kcp` · `frp::quic` · `ws` · `http_upgrade` |
 | VirtualNet（TUN 设备） | `vnet` |
 
 ## 快速上手
@@ -83,11 +83,11 @@ assert_eq!(key.len(), 16); // AES-128
 |---|---|---|
 | v1 通道加密 | `PBKDF2-HMAC-SHA1(…, 64 轮) + AES-128-CFB` | 弱，但官方就是它；改了就不通 |
 | v1 凭证 | `md5(token + timestamp)` | 这是**线路格式**，不是可选项 |
-| 客户端 TLS | **默认不校验服务端证书** | 与官方 frpc 一致；要校验用 `frp::tls::client_config_verifying` |
+| 客户端 TLS | **默认不校验服务端证书** | 与官方 frpc 一致；配置 `verifyServerCert` + `trustedCaFile`、`useSystemCa`，或库接口 `frp::tls::client_config_verifying` 可开启 |
 | v2 通道加密 | **AES-256-GCM + HKDF-SHA256 + transcript 链** | 强，新部署建议走 v2 |
 
-项目已做过十轮安全审计（累计 140 项修复，全部带回归测试），
-记录在仓库的 `SECURITY-FIXES*.md` 里。
+安全修复记录（第一 ~ 第十七轮，覆盖 v0.5.5 ~ v0.6.6，全部带回归测试）见
+[SECURITY-ALL-FIXES.md](../SECURITY-ALL-FIXES.md)；之后的修复记在 [CHANGELOG.md](../CHANGELOG.md)。
 
 ## 兼容性
 

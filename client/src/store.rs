@@ -171,6 +171,24 @@ pub struct Store {
 }
 
 impl Store {
+    /// 官方 `runClientWithAggregator`：相对 `[store] path` 相对**配置文件所在
+    /// 目录**解析（不是进程 cwd）。
+    fn resolve_path(raw: &str, config_path: Option<&Path>) -> PathBuf {
+        let raw = PathBuf::from(raw);
+        if raw.is_absolute() {
+            return raw;
+        }
+        // 官方条件是 `cfgFilePath != "" && !filepath.IsAbs(storePath)`；
+        // 裸文件名（parent 为空）与单代理模式（无真实配置文件）都留在 cwd。
+        let Some(parent) = config_path
+            .and_then(Path::parent)
+            .filter(|p| !p.as_os_str().is_empty())
+        else {
+            return raw;
+        };
+        parent.join(raw)
+    }
+
     /// 从配置构造，并把已有文件读进来。
     ///
     /// 读失败**不拦启动**：文件损坏或者格式不对时，最合理的做法是带着
@@ -178,14 +196,27 @@ impl Store {
     /// 起不来 —— 用户此刻可能正在外面用手机远程重启它。
     /// 但文件**不会**被立刻覆盖：只有下一次真的增删代理时才会重写。
     pub fn from_config(cfg: &ClientConfig) -> Result<Self> {
-        let path = cfg.store.path.trim();
-        if path.is_empty() {
+        Self::from_config_with_base(cfg, None)
+    }
+
+    /// 读取配置并按其所在文件的目录解析相对 `[store] path`。
+    ///
+    /// 官方 `cmd/frpc/sub/root.go` 在 `Store.IsEnabled()` 时把相对 store 路径
+    /// `filepath.Join(filepath.Dir(cfgFilePath), storePath)`；主启动路径必须用
+    /// 这一个，否则 `-c /etc/frp/frpc.toml` 会读写错位置的动态代理存储。
+    pub fn from_config_with_config_path(cfg: &ClientConfig, config_path: &Path) -> Result<Self> {
+        Self::from_config_with_base(cfg, Some(config_path))
+    }
+
+    fn from_config_with_base(cfg: &ClientConfig, config_path: Option<&Path>) -> Result<Self> {
+        let raw_path = cfg.store.path.trim();
+        if raw_path.is_empty() {
             return Ok(Self {
                 path: None,
                 dynamic: Mutex::new(BTreeMap::new()),
             });
         }
-        let path = PathBuf::from(path);
+        let path = Self::resolve_path(raw_path, config_path);
         let mut dynamic = BTreeMap::new();
 
         if path.exists() {
@@ -529,6 +560,48 @@ mod tests {
             remote_port: 6000,
             ..Default::default()
         }
+    }
+
+    /// 官方 `runClientWithAggregator`：相对 `[store] path` 落在配置文件目录，
+    /// 而不是进程 cwd；`-c /somewhere/frpc.toml` 必须读写 `/somewhere/store.json`。
+    #[test]
+    fn 相对_store_path_按配置文件目录解析() {
+        let dir = std::env::temp_dir().join(format!("nfrp-store-relative-{}", std::process::id()));
+        let cfg_dir = dir.join("cfg");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        let cfg_path = cfg_dir.join("frpc.toml");
+        std::fs::write(&cfg_path, "").unwrap();
+        let mut c = ClientConfig::default();
+        c.store.path = "store.json".into();
+        let expected = cfg_dir.join("store.json");
+
+        {
+            let s = Store::from_config_with_config_path(&c, &cfg_path).unwrap();
+            assert_eq!(s.path(), Some(expected.as_path()));
+            s.put(&proxy("relative-store")).unwrap();
+        }
+        assert!(expected.is_file(), "store 应落在配置文件目录");
+        let s2 = Store::from_config_with_config_path(&c, &cfg_path).unwrap();
+        assert_eq!(s2.dynamic_names(), vec!["relative-store"]);
+
+        assert_eq!(
+            Store::resolve_path("store.json", Some(Path::new("cfg/frpc.toml"))),
+            PathBuf::from("cfg/store.json"),
+            "相对 cfg 路径应保留父目录"
+        );
+        assert_eq!(
+            Store::resolve_path("store.json", Some(Path::new("frpc.toml"))),
+            PathBuf::from("store.json"),
+            "裸文件名（无父目录）仍相对 cwd"
+        );
+        assert_eq!(
+            Store::resolve_path("store.json", None),
+            PathBuf::from("store.json"),
+            "无配置文件（如 single-proxy）仍相对 cwd"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

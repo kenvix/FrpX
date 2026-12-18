@@ -236,10 +236,20 @@ impl Plugin {
 //
 // 这里按「代理 + 桥接配置 + 证书文件元数据」缓存构造好的 `Plugin`（其
 // `Bridge` 里持有 `Arc<ServerConfig>`），后续连接只克隆一份轻量句柄。
-// - 证书文件变更（mtime / 大小变化）会自动重建，保留热更新能力；
-// - 新证书临时读不出来时回退到上一次成功加载的配置（与上游 `httpsserver`
-//   的 `Reload` 保留 last usable pair 一致），首次启动仍会照常报错（precheck）；
+// - 连接路径上证书文件元数据（mtime / 大小）变化会按需重建；
+// - **配置 reload 不依赖 mtime / size**：`reload_bridge_certificates` 会强制
+//   重读 `crtPath` / `keyPath` 的**内容**（与官方 v0.72.1
+//   `httpsserver.Server.Reload` 同语义），即使文件同大小且 mtime 被恢复也照常
+//   刷新；内容与上次成功加载的 PEM 完全一致时保留原 `ServerConfig`（不无谓
+//   重建，TLS session ticket 密钥与会话复用不受影响）；
+// - 新证书临时读不出来 / 解析失败时回退到上一次成功加载的配置（与上游
+//   `httpsserver` 的 `Reload` 保留 last usable pair 一致），首次启动仍会照常
+//   报错（precheck）；reload 时由 `reload.rs` 把错误写进代理状态并记 warn，
+//   reload 本身仍成功；之后 reload 读到合法内容（或恢复成旧内容）会清掉错误；
 // - 缓存有界，避免动态增删代理导致无界增长。
+//
+// 关键点：**不要**在每条连接上都重读证书内容 —— 那正是这个缓存要避免的；
+// 只有 `Plugin::from_proxy` 缓存未命中与配置 reload 才会读证书文件。
 
 type FileStamp = ((u128, u64), (u128, u64));
 
@@ -260,6 +270,12 @@ struct BridgeCache {
     built: HashMap<(BridgeFingerprint, Option<FileStamp>), Plugin>,
     /// 每个配置指纹最近一次成功构造的插件（新证书加载失败时回退）
     last_good: HashMap<BridgeFingerprint, Plugin>,
+    /// 每个配置指纹上一次成功加载的证书 / 私钥 PEM 字节。
+    ///
+    /// reload 时按**内容**判断是否要重建（对齐官方 `httpsserver.Server.Reload`
+    /// 的 `bytes.Equal`）：内容相同就复用旧 `ServerConfig`，不换 session ticket
+    /// 密钥；失败时保留的是上一次成功加载的字节，因此之后恢复旧内容也能清错误。
+    loaded_pem: HashMap<BridgeFingerprint, (Vec<u8>, Vec<u8>)>,
 }
 
 fn bridge_cache() -> &'static Mutex<BridgeCache> {
@@ -276,6 +292,39 @@ fn file_stamp(path: &str) -> Option<(u128, u64)> {
         .ok()?
         .as_nanos();
     Some((modified, meta.len()))
+}
+
+/// 入站终止 TLS 的三个桥接插件（证书字段只对它们有意义）。
+fn has_inbound_tls(kind: &str) -> bool {
+    matches!(kind, "https2http" | "https2https" | "tls2raw")
+}
+
+/// 入站 TLS 两个证书路径都非空时才读文件；任一为空按官方语义走进程级自签证书
+/// （`load_inbound_tls`），reload 时也没有文件可重读。
+fn pinned_cert_paths(p: &ProxyConfig) -> Option<(&str, &str)> {
+    let crt = p.plugin_crt_path.trim();
+    let key = p.plugin_key_path.trim();
+    (!crt.is_empty() && !key.is_empty()).then_some((crt, key))
+}
+
+fn cert_stamp(crt: &str, key: &str) -> Option<FileStamp> {
+    match (file_stamp(crt), file_stamp(key)) {
+        (Some(crt), Some(key)) => Some((crt, key)),
+        _ => None,
+    }
+}
+
+/// 读一对 PEM 文件的原始字节；任一读失败返回 `None`。
+fn read_pem_pair(crt: &str, key: &str) -> Option<(Vec<u8>, Vec<u8>)> {
+    Some((std::fs::read(crt).ok()?, std::fs::read(key).ok()?))
+}
+
+/// 带错误上下文的 PEM 读取（reload 失败文案用；官方是 `read certificate: ...` /
+/// `read private key: ...`）。
+fn read_pem_pair_detailed(crt: &str, key: &str) -> Result<(Vec<u8>, Vec<u8>)> {
+    let crt_bytes = std::fs::read(crt).with_context(|| format!("read certificate {crt}"))?;
+    let key_bytes = std::fs::read(key).with_context(|| format!("read private key {key}"))?;
+    Ok((crt_bytes, key_bytes))
 }
 
 fn bridge_fingerprint(kind: &str, p: &ProxyConfig) -> BridgeFingerprint {
@@ -299,15 +348,10 @@ fn bridge_fingerprint(kind: &str, p: &ProxyConfig) -> BridgeFingerprint {
 /// 构造 / 复用桥接插件。`https2*` / `tls2raw` 的入站 TLS 配置被缓存。
 fn cached_bridge_plugin(kind: &str, p: &ProxyConfig) -> Result<Plugin> {
     let fp = bridge_fingerprint(kind, p);
-    let needs_inbound_tls = matches!(kind, "https2http" | "https2https" | "tls2raw");
+    let needs_inbound_tls = has_inbound_tls(kind);
+    let pinned = needs_inbound_tls.then(|| pinned_cert_paths(p)).flatten();
     let stamp = if needs_inbound_tls {
-        match (
-            file_stamp(&p.plugin_crt_path),
-            file_stamp(&p.plugin_key_path),
-        ) {
-            (Some(crt), Some(key)) => Some((crt, key)),
-            _ => None,
-        }
+        cert_stamp(&p.plugin_crt_path, &p.plugin_key_path)
     } else {
         None
     };
@@ -317,13 +361,25 @@ fn cached_bridge_plugin(kind: &str, p: &ProxyConfig) -> Result<Plugin> {
         return Ok(hit.clone());
     }
 
-    match crate::plugin_bridge::build(kind, p).map(Plugin::Bridge) {
+    // 只在缓存未命中时读一次内容，用于下次 reload 判断“内容是否真的变了”；
+    // 普通连接不会走到这里，所以不会把证书读取带回每条连接的热路径。
+    let before = pinned.and_then(|(crt, key)| read_pem_pair(crt, key));
+    let built = crate::plugin_bridge::build(kind, p).map(Plugin::Bridge);
+    match built {
         Ok(plugin) => {
-            if cache.built.len() >= 512 {
-                // 极端动态改配置场景下防止无界增长；旧指纹的 last_good 仍保留。
-                cache.built.clear();
+            let after = pinned.and_then(|(crt, key)| read_pem_pair(crt, key));
+            match (before, after) {
+                (Some(before), Some(after)) if before == after => {
+                    cache.loaded_pem.insert(fp.clone(), before);
+                }
+                _ if pinned.is_some() => {
+                    // build 与 reload 读到的内容可能不一致（文件恰在轮换中）：
+                    // 不记 loaded_pem，下一次 reload 会重新读取并判断。
+                    cache.loaded_pem.remove(&fp);
+                }
+                _ => {}
             }
-            cache.built.insert((fp.clone(), stamp), plugin.clone());
+            remember_built(&mut cache, fp.clone(), stamp, plugin.clone());
             cache.last_good.insert(fp, plugin.clone());
             Ok(plugin)
         }
@@ -336,11 +392,132 @@ fn cached_bridge_plugin(kind: &str, p: &ProxyConfig) -> Result<Plugin> {
                     plugin = kind,
                     "桥接插件证书加载失败，继续使用上次成功加载的 TLS 配置：{e:#}"
                 );
+                // 把旧配置挂到当前时间戳下：在修好证书/再次 reload 之前，
+                // 新连接直接复用旧证书，不必每条连接都重试一次必然失败的解析。
+                remember_built(&mut cache, fp, stamp, old.clone());
                 return Ok(old);
             }
             Err(e)
         }
     }
+}
+
+/// 写 `built` 缓存；到上限时整体清空（与旧实现一致，旧指纹的 `last_good` 保留）。
+fn remember_built(
+    cache: &mut BridgeCache,
+    fp: BridgeFingerprint,
+    stamp: Option<FileStamp>,
+    plugin: Plugin,
+) {
+    if cache.built.len() >= 512 {
+        cache.built.clear();
+    }
+    cache.built.insert((fp, stamp), plugin);
+}
+
+/// reload 时对一个桥接插件证书刷新结果的报告。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BridgeCertReload {
+    /// 代理原始名。
+    pub proxy: String,
+    /// 插件类型（`https2http` / `https2https` / `tls2raw`）。
+    pub plugin: String,
+    /// `None` = 成功（含内容未变、继续沿用旧配置）；`Some` = 读/解析失败，
+    /// 旧证书仍在使用，调用方应把错误写进代理状态并记录日志。
+    pub error: Option<String>,
+}
+
+/// 强制重读一条入站 TLS 桥接插件的证书；返回 `Some(错误)` 时旧配置保持不变。
+fn reload_bridge_certificate(kind: &str, p: &ProxyConfig) -> Option<String> {
+    let Some((crt, key)) = pinned_cert_paths(p) else {
+        // 官方 `httpsserver.Server.Reload`：crtPath/keyPath 任一为空直接 return nil
+        // （自签配置没有文件可重读）。
+        return None;
+    };
+    let fp = bridge_fingerprint(kind, p);
+    let before = match read_pem_pair_detailed(crt, key) {
+        Ok(pair) => pair,
+        Err(e) => return Some(format!("reload plugin {kind}: {e:#}")),
+    };
+
+    {
+        let mut cache = bridge_cache().lock().unwrap_or_else(|e| e.into_inner());
+        let same_content = cache
+            .loaded_pem
+            .get(&fp)
+            .is_some_and(|(old_crt, old_key)| old_crt == &before.0 && old_key == &before.1);
+        if same_content {
+            // 与官方 bytes.Equal 分支一致：内容没变就不重建 ServerConfig，只把
+            // 之前的 reload 错误清掉（调用方看到 None 即清），并确保连接路径在
+            // 当前时间戳下仍能命中旧插件（例如上一次 reload 失败时留下的是
+            // 旧时间戳的条目）。
+            if let Some(old) = cache.last_good.get(&fp).cloned() {
+                let stamp = cert_stamp(crt, key);
+                remember_built(&mut cache, fp, stamp, old);
+                return None;
+            }
+        }
+    }
+
+    // 内容变了（或没有上次成功加载的记录）：沿用与 `build` 相同的构造路径，
+    // 保证 TLS 配置的每个细节与首次加载一致。
+    let built = crate::plugin_bridge::build(kind, p).map(Plugin::Bridge);
+    let mut cache = bridge_cache().lock().unwrap_or_else(|e| e.into_inner());
+    match built {
+        Ok(plugin) => {
+            // build 自己会再读一次文件；若前后两次读到的内容一致才记录 loaded_pem，
+            // 否则下一次 reload 重新判断（避免把不同次读取的内容错配）。
+            let after = read_pem_pair(crt, key);
+            let same_pem = after.as_ref() == Some(&before);
+            let stamp = cert_stamp(crt, key);
+            // 同一指纹旧时间戳的条目已过时，清掉避免它们以后被误命中。
+            cache.built.retain(|(fp_key, _), _| fp_key != &fp);
+            remember_built(&mut cache, fp.clone(), stamp, plugin.clone());
+            cache.last_good.insert(fp.clone(), plugin);
+            if same_pem {
+                cache.loaded_pem.insert(fp, before);
+            } else {
+                cache.loaded_pem.remove(&fp);
+            }
+            None
+        }
+        Err(e) => {
+            let err = format!("reload plugin {kind}: {e:#}");
+            if let Some(old) = cache.last_good.get(&fp).cloned() {
+                // 保留旧证书：下一次连接仍能正常握手（在修好文件或再次 reload 之前，
+                // 不再每条连接都重试解析）。
+                let stamp = cert_stamp(crt, key);
+                remember_built(&mut cache, fp, stamp, old);
+            }
+            Some(err)
+        }
+    }
+}
+
+/// 配置 reload 时强制重读所有入站 TLS 桥接插件（`https2http` / `https2https` /
+/// `tls2raw`）的证书文件，**不看 mtime + size**，对齐官方 v0.72.1 reload 对每个
+/// 运行中插件调用 `Reload()` 的行为。
+///
+/// * 内容与上次成功加载的 PEM 相同 ⇒ 复用原 `ServerConfig`（不清 session ticket）；
+/// * 内容变了且能解析 ⇒ 换新证书，之后的连接用新证书；已建立连接不受影响；
+/// * 读/解析失败 ⇒ 保留旧证书并返回错误，供 `reload.rs` 写代理状态 + 日志。
+///
+/// 只在配置 reload 时调用；普通工作连接仍走 [`cached_bridge_plugin`] 的元数据
+/// 缓存，不会每条连接都读证书文件。
+pub fn reload_bridge_certificates(proxies: &[ProxyConfig]) -> Vec<BridgeCertReload> {
+    let mut out = Vec::new();
+    for p in proxies {
+        let kind = p.plugin.trim().to_ascii_lowercase();
+        if !has_inbound_tls(&kind) {
+            continue;
+        }
+        out.push(BridgeCertReload {
+            proxy: p.name.clone(),
+            plugin: kind.clone(),
+            error: reload_bridge_certificate(&kind, p),
+        });
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -743,6 +920,21 @@ mod http_proxy {
                 bail!("http_proxy 请求 framing 非法：{why}");
             }
 
+            // 客户端在等 `100 Continue` 才肯发 body 时，不能一边拿着上游还没
+            // 读的 100、一边阻塞读客户端 body —— 双方会互等（旧实现要等客户端
+            // 的 ExpectContinueTimeout 才继续）。与 plugin_bridge 同口径：自己
+            // 立刻确认继续，并把 Expect 摘掉，让上游直接收正常请求。
+            if req
+                .get("expect")
+                .is_some_and(|v| v.eq_ignore_ascii_case("100-continue"))
+            {
+                io.stream
+                    .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
+                    .await?;
+                io.stream.flush().await?;
+                req.remove("expect");
+            }
+
             let head = forward_request_head(&mut req, &authority, &origin)?;
             let mut up = HttpIo::new(connect_upstream(&host, port, dns_server).await?);
             up.stream.write_all(&head).await?;
@@ -1044,9 +1236,14 @@ mod socks5 {
             if !ok {
                 bail!("SOCKS5 用户名或密码不对");
             }
-        } else {
-            // 客户端只肯用认证、而我们不需要认证时，no-auth 也要能谈成
+        } else if methods.contains(&NO_AUTH) {
+            // 只在客户端确实提供了无认证方法时才选它；与 RFC 1928 §3 及官方
+            // armon/go-socks5 一致。客户端只给 USERPASS、而本地未配置凭据时
+            // 不能硬回 0x00（多数严格客户端会报 "method not offered"）。
             io.inner.write_all(&[0x05, NO_AUTH]).await?;
+        } else {
+            io.inner.write_all(&[0x05, NO_METHOD]).await?;
+            bail!("SOCKS5 客户端没有提供可用的认证方法（未配置凭据，且未提供无认证方法）");
         }
 
         // --- 请求 ---
@@ -3430,5 +3627,363 @@ mod tests {
                 "只配一个证书路径时应复用共享自签证书，不是报错或另生成"
             );
         }
+    }
+
+    /// 生成同一私钥签发、PEM 字节长度相同的两张自签证书（serial 不同）。
+    ///
+    /// 长度相同是回归 "同大小 + 恢复 mtime" 轮换的前提；短的那张补尾随换行，
+    /// `read_pem_blocks` 会忽略 PEM 块之外的空行。
+    fn same_size_cert_pair() -> (String, String, String) {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let make = |serial: u8| {
+            let mut params = rcgen::CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+            params.serial_number = Some(rcgen::SerialNumber::from_slice(&[serial; 8]));
+            params.self_signed(&key).unwrap().pem()
+        };
+        let c1 = make(1);
+        let c2 = make(2);
+        let target = c1.len().max(c2.len());
+        let pad = |mut pem: String| {
+            while pem.len() < target {
+                pem.push('\n');
+            }
+            pem
+        };
+        (pad(c1), pad(c2), key.serialize_pem())
+    }
+
+    fn restore_mtime(path: &std::path::Path, modified: std::time::SystemTime) {
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .expect("打开证书文件以恢复 mtime");
+        f.set_times(std::fs::FileTimes::new().set_modified(modified))
+            .expect("恢复证书文件 mtime");
+    }
+
+    fn tls_cache_test_proxy(
+        kind: &str,
+        unique: u128,
+        crt: &std::path::Path,
+        key: &std::path::Path,
+    ) -> ProxyConfig {
+        ProxyConfig {
+            name: format!("tls-reload-{kind}-{unique}"),
+            proxy_type: "https".into(),
+            plugin: kind.into(),
+            plugin_local_addr: "127.0.0.1:1".into(),
+            plugin_crt_path: crt.to_string_lossy().into_owned(),
+            plugin_key_path: key.to_string_lossy().into_owned(),
+            ..Default::default()
+        }
+    }
+
+    /// Round 27 P1：reload 必须按**内容**重读证书（官方 `httpsserver.Reload`），
+    /// 不能只靠 mtime + size。这里把 cert1 换成同长度 cert2 并恢复原 mtime，
+    /// 走 reload 专用入口后三个入站 TLS 插件都必须换到新的 `ServerConfig`。
+    #[test]
+    fn reload_bridge_certificates_refreshes_same_size_same_mtime_swap() {
+        use std::time::SystemTime;
+
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "nfrp-plugin-tls-reload-same-stamp-{}-{unique}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let crt = dir.join("crt.pem");
+        let key = dir.join("key.pem");
+        let (c1, c2, key_pem) = same_size_cert_pair();
+        std::fs::write(&crt, &c1).unwrap();
+        std::fs::write(&key, &key_pem).unwrap();
+        let old_mtime = std::fs::metadata(&crt).unwrap().modified().unwrap();
+
+        let kinds = ["https2http", "https2https", "tls2raw"];
+        let proxies: Vec<ProxyConfig> = kinds
+            .iter()
+            .map(|k| tls_cache_test_proxy(k, unique, &crt, &key))
+            .collect();
+        let first: Vec<_> = proxies.iter().map(|p| inbound_tls(&bridge_of(p))).collect();
+        let p0 = &proxies[0];
+        let fp0 = bridge_fingerprint("https2http", p0);
+        let old_stamp = (
+            file_stamp(&p0.plugin_crt_path),
+            file_stamp(&p0.plugin_key_path),
+        );
+
+        // 前提：新证书同长度、mtime 恢复后 stamp 完全不变（旧实现会命中旧缓存）。
+        std::fs::write(&crt, &c2).unwrap();
+        assert_eq!(std::fs::read(&crt).unwrap().len(), c1.len());
+        restore_mtime(&crt, old_mtime);
+        assert_eq!(
+            (
+                file_stamp(&p0.plugin_crt_path),
+                file_stamp(&p0.plugin_key_path),
+            ),
+            old_stamp,
+            "前提：cert1 -> cert2 必须同大小且 mtime 完全不变"
+        );
+        {
+            let cache = bridge_cache().lock().unwrap();
+            assert_eq!(
+                cache.loaded_pem.get(&fp0).map(|(c, _)| c.as_slice()),
+                Some(c1.as_bytes()),
+                "首次加载应记录旧证书内容"
+            );
+        }
+
+        let reports = reload_bridge_certificates(&proxies);
+        assert_eq!(reports.len(), kinds.len());
+        for (report, kind) in reports.iter().zip(kinds) {
+            assert_eq!(report.plugin, kind);
+            assert_eq!(report.error, None, "{kind} 的合法证书轮换不应报错");
+        }
+        for (p, old_tls) in proxies.iter().zip(&first) {
+            let new_tls = inbound_tls(&bridge_of(p));
+            assert!(
+                !std::sync::Arc::ptr_eq(old_tls, &new_tls),
+                "{}: 同大小同 mtime 轮换后必须重建 TLS 配置（不能继续发旧证书）",
+                p.plugin
+            );
+        }
+        {
+            let cache = bridge_cache().lock().unwrap();
+            assert_eq!(
+                cache.loaded_pem.get(&fp0).map(|(c, _)| c.as_slice()),
+                Some(c2.as_bytes()),
+                "reload 成功后应记录新证书内容"
+            );
+        }
+
+        let _ = std::fs::remove_file(&crt);
+        let _ = std::fs::remove_file(&key);
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    /// Round 27 P1：reload 读到坏证书 / 读不到 key 时必须**保留旧证书**并返回
+    /// 可写入代理状态的错误（`reload plugin <kind>: ...`），而不是让 reload
+    /// 失败或让新连接无证书可用；恢复旧内容后错误清掉，恢复为合法新证书后
+    /// 才真正换新。
+    #[test]
+    fn reload_bridge_certificates_invalid_pem_keeps_old_cert_and_reports_error() {
+        use std::time::SystemTime;
+
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "nfrp-plugin-tls-reload-invalid-{}-{unique}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let crt = dir.join("crt.pem");
+        let key = dir.join("key.pem");
+        let (c1, c2, key_pem) = same_size_cert_pair();
+        std::fs::write(&crt, &c1).unwrap();
+        std::fs::write(&key, &key_pem).unwrap();
+        let crt_mtime = std::fs::metadata(&crt).unwrap().modified().unwrap();
+        let key_mtime = std::fs::metadata(&key).unwrap().modified().unwrap();
+
+        let kinds = ["https2http", "https2https", "tls2raw"];
+        let proxies: Vec<ProxyConfig> = kinds
+            .iter()
+            .map(|k| tls_cache_test_proxy(k, unique, &crt, &key))
+            .collect();
+        let first: Vec<_> = proxies.iter().map(|p| inbound_tls(&bridge_of(p))).collect();
+
+        // 坏证书：同大小 + 同 mtime（触发旧缓存的错误命中路径），内容完全不是 PEM。
+        let mut invalid = b"not a certificate\n".to_vec();
+        invalid.resize(c1.len(), b'\n');
+        std::fs::write(&crt, &invalid).unwrap();
+        restore_mtime(&crt, crt_mtime);
+
+        let reports = reload_bridge_certificates(&proxies);
+        assert_eq!(reports.len(), kinds.len());
+        for (report, kind) in reports.iter().zip(kinds) {
+            let err = report
+                .error
+                .as_deref()
+                .unwrap_or_else(|| panic!("{kind}: 坏证书必须报告错误"));
+            assert!(
+                err.starts_with(&format!("reload plugin {kind}: ")),
+                "错误文案要像官方一样带插件名：{err}"
+            );
+            assert!(err.contains("PEM"), "坏证书错误应说明 PEM 解析失败：{err}");
+        }
+        for (p, old_tls) in proxies.iter().zip(&first) {
+            let fallback = inbound_tls(&bridge_of(p));
+            assert!(
+                std::sync::Arc::ptr_eq(old_tls, &fallback),
+                "{}: 坏证书必须继续使用上次成功加载的 TLS 配置",
+                p.plugin
+            );
+        }
+
+        // 恢复旧内容（连 mtime 一起恢复）：内容与上次成功加载一致 ⇒ 清错误、
+        // 保留原 TLS 配置（不因为一次失败 reload 就换 session ticket 密钥）。
+        std::fs::write(&crt, &c1).unwrap();
+        restore_mtime(&crt, crt_mtime);
+        let reports = reload_bridge_certificates(&proxies);
+        for report in &reports {
+            assert_eq!(report.error, None, "恢复旧内容后应清掉证书错误");
+        }
+        for (p, old_tls) in proxies.iter().zip(&first) {
+            assert!(
+                std::sync::Arc::ptr_eq(old_tls, &inbound_tls(&bridge_of(p))),
+                "{}: 内容没变时应复用旧 ServerConfig",
+                p.plugin
+            );
+        }
+
+        // 读不到私钥（与解析失败同类）：报错并保留旧证书；恢复后清错误。
+        std::fs::remove_file(&key).unwrap();
+        let reports = reload_bridge_certificates(&proxies);
+        for report in &reports {
+            let err = report.error.as_deref().expect("缺 key 必须报告错误");
+            assert!(
+                err.contains("read private key"),
+                "缺 key 的错误应说明读私钥失败：{err}"
+            );
+        }
+        for (p, old_tls) in proxies.iter().zip(&first) {
+            assert!(
+                std::sync::Arc::ptr_eq(old_tls, &inbound_tls(&bridge_of(p))),
+                "{}: 缺 key 时必须保留旧证书",
+                p.plugin
+            );
+        }
+        std::fs::write(&key, &key_pem).unwrap();
+        restore_mtime(&key, key_mtime);
+        let reports = reload_bridge_certificates(&proxies);
+        for report in &reports {
+            assert_eq!(report.error, None, "恢复 key 后应清掉证书错误");
+        }
+
+        // 换成合法新证书（同大小 + 同 mtime）：这时才真正换 ServerConfig。
+        std::fs::write(&crt, &c2).unwrap();
+        restore_mtime(&crt, crt_mtime);
+        let reports = reload_bridge_certificates(&proxies);
+        for report in &reports {
+            assert_eq!(report.error, None);
+        }
+        for (p, old_tls) in proxies.iter().zip(&first) {
+            assert!(
+                !std::sync::Arc::ptr_eq(old_tls, &inbound_tls(&bridge_of(p))),
+                "{}: 合法新证书应替换旧 TLS 配置",
+                p.plugin
+            );
+        }
+
+        let _ = std::fs::remove_file(&crt);
+        let _ = std::fs::remove_file(&key);
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    /// `Expect: 100-continue` 不能让客户端与插件互相等待：客户端发完头后等
+    /// `100 Continue`，插件却在等客户端发 body。复现旧实现时会卡住，直到
+    /// 客户端自己的 ExpectContinueTimeout（或永远）；修复后应先回 100、再
+    /// 收 body 并正常得到上游的 200。
+    #[tokio::test]
+    async fn http_proxy_expect_100_continue_先确认再收正文() {
+        use tokio::io::AsyncWriteExt;
+
+        let response: &'static [u8] =
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK";
+        let (port, got_rx) = spawn_recording_http_target(response).await;
+        let cfg = proxy("http_proxy");
+        let (mut peer, serve) = spawn_plugin(&cfg, Vec::new());
+
+        let head = format!(
+            "POST http://127.0.0.1:{port}/expect HTTP/1.1\r\n\
+             Host: 127.0.0.1:{port}\r\n\
+             Content-Length: 5\r\n\
+             Expect: 100-continue\r\n\r\n"
+        );
+        peer.write_all(head.as_bytes()).await.unwrap();
+        peer.flush().await.unwrap();
+
+        // 旧实现会在这里等满（客户端在等 100，代理在等 body）；2 秒足够
+        // 发现死锁，再继续发 body 才能让旧实现醒过来，但断言已经失败。
+        let (interim_head, _) = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            read_one_http_response(&mut peer),
+        )
+        .await
+        .expect("客户端等待 100 Continue 超时：http_proxy 没有确认 Expect");
+        assert!(
+            interim_head.starts_with("HTTP/1.1 100 Continue"),
+            "应先收到 100 Continue，实际：{interim_head:?}"
+        );
+
+        peer.write_all(b"hello").await.unwrap();
+        peer.flush().await.unwrap();
+        let (resp_head, resp_body) = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            read_one_http_response(&mut peer),
+        )
+        .await
+        .expect("发送正文后等待上游 200 超时");
+        assert!(
+            resp_head.starts_with("HTTP/1.1 200 OK"),
+            "最终响应应是上游的 200：{resp_head:?}"
+        );
+        assert_eq!(resp_body, "OK");
+
+        let raw = tokio::time::timeout(IO_GUARD, got_rx)
+            .await
+            .expect("等待上游记录超时")
+            .expect("上游记录通道关闭");
+        let (up_head, up_body) = split_http_message(&raw);
+        assert_eq!(up_body, "hello", "Expect 之后的正文必须完整转给上游");
+        assert!(
+            header_values(&up_head, "expect").is_empty(),
+            "代理已自行确认 100，应把 Expect 摘掉，避免上游再回一个 100：{up_head:?}"
+        );
+
+        drop(peer);
+        wait_serve(serve).await.expect("Expect 请求应正常收尾");
+    }
+
+    /// RFC 1928 §3：服务端只能从客户端提供的 method 列表里选一个。未配置
+    /// 用户名密码时不能硬回 `0x00 NoAuth`；客户端只提供 USERPASS 时应回
+    /// `0xFF NoAcceptableMethods`（与官方 armon/go-socks5 一致）。
+    #[tokio::test]
+    async fn socks5_未配置认证时只选择客户端提供的方法() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let cfg = proxy("socks5");
+        let (mut peer, serve) = spawn_plugin(&cfg, Vec::new());
+        // 客户端只提供 USERPASS（0x02），没有 0x00。
+        peer.write_all(&[0x05, 0x01, 0x02]).await.unwrap();
+        let mut got = [0u8; 2];
+        tokio::time::timeout(IO_GUARD, peer.read_exact(&mut got))
+            .await
+            .expect("读 SOCKS5 方法选择超时")
+            .expect("读 SOCKS5 方法选择失败");
+        assert_eq!(got, [0x05, 0xff], "未提供 0x00 时不能返回 NoAuth");
+        let err = wait_serve(serve)
+            .await
+            .expect_err("没有共同认证方法应结束 serve");
+        assert!(
+            format!("{err:#}").contains("认证方法"),
+            "错误应解释没有可用认证方法：{err:#}"
+        );
+        drop(peer);
+
+        // 客户端提供 0x00 时仍应谈成无认证。
+        let (mut peer2, serve2) = spawn_plugin(&cfg, Vec::new());
+        peer2.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+        let mut got2 = [0u8; 2];
+        tokio::time::timeout(IO_GUARD, peer2.read_exact(&mut got2))
+            .await
+            .expect("读 SOCKS5 方法选择超时")
+            .expect("读 SOCKS5 方法选择失败");
+        assert_eq!(got2, [0x05, 0x00], "客户端提供 NoAuth 时应正常选中");
+        drop(peer2);
+        let _ = wait_serve(serve2).await;
     }
 }

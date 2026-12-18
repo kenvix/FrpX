@@ -11,12 +11,14 @@ use serde::{Deserialize, Serialize};
 use crate::error::Result;
 
 use super::defaults::{
-    default_client_id, default_control_port, default_dial_server_keepalive,
+    de_keepalive_seconds, default_client_id, default_control_port, default_dial_server_keepalive,
     default_dial_server_timeout, default_heartbeat_interval, default_heartbeat_timeout,
-    default_log_level, default_log_max_days, default_pool_count, default_predict_window,
-    default_reconnect_interval, default_tcp_mux_keepalive_interval, default_transport_protocol,
-    default_true, default_udp_packet_size, default_webserver_addr, default_xtcp_transport,
-    is_http_upgrade, is_http_upgrade_tls, is_websocket, is_wss,
+    default_log_level, default_log_max_days, default_nat_hole_stun_server, default_pool_count,
+    default_predict_window, default_quic_keepalive_period, default_quic_max_idle_timeout,
+    default_quic_max_incoming_streams, default_reconnect_interval,
+    default_tcp_mux_keepalive_interval, default_transport_protocol, default_true,
+    default_udp_packet_size, default_webserver_addr, default_xtcp_transport, is_http_upgrade,
+    is_http_upgrade_tls, is_websocket, is_wss,
 };
 use super::parse::{finalize_client_config, glob_match, parse_client_decoded, parse_include_file};
 use super::protocol::Protocol;
@@ -346,7 +348,10 @@ pub struct ClientConfig {
     /// 官方把 0 折算成 7200，这里不复刻。
     ///
     /// 只对 TCP / WebSocket 拨号生效；KCP / QUIC 是 UDP，没有 TCP keepalive。
-    #[serde(default = "default_dial_server_keepalive")]
+    #[serde(
+        default = "default_dial_server_keepalive",
+        deserialize_with = "de_keepalive_seconds"
+    )]
     pub dial_server_keepalive: u64,
 
     /// yamux 会话的保活间隔（秒，对应 frp `tcpMuxKeepaliveInterval`，官方默认 30）。
@@ -356,8 +361,32 @@ pub struct ClientConfig {
     /// 客户端侧的不同点：`tcp_mux = false` 时没有 yamux 会话，这一项无意义。
     ///
     /// `0` = 关闭看门狗。
-    #[serde(default = "default_tcp_mux_keepalive_interval")]
+    #[serde(
+        default = "default_tcp_mux_keepalive_interval",
+        deserialize_with = "de_keepalive_seconds"
+    )]
     pub tcp_mux_keepalive_interval: u64,
+
+    /// QUIC 心跳间隔（秒，官方 `transport.quic.keepalivePeriod`，默认 10）。
+    ///
+    /// 仅 `transport.protocol = "quic"` 生效；0 按官方 `util.EmptyOr` 语义
+    /// 回落默认值 10。
+    #[serde(default = "default_quic_keepalive_period")]
+    pub quic_keepalive_period: u64,
+
+    /// QUIC 连接空闲超时（秒，官方 `transport.quic.maxIdleTimeout`，默认 30）。
+    ///
+    /// 仅 `transport.protocol = "quic"` 生效；0 回落默认值 30。
+    #[serde(default = "default_quic_max_idle_timeout")]
+    pub quic_max_idle_timeout: u64,
+
+    /// 一条 QUIC 连接允许对端同时打开的双向流上限（官方
+    /// `transport.quic.maxIncomingStreams`，默认 100000）。
+    ///
+    /// **不能留成 quinn 默认的 100**：1 条控制流 + 99 条工作流就会打满，
+    /// 第 100 条之后的新工作连接会一直等流配额。0 回落默认值 100000。
+    #[serde(default = "default_quic_max_incoming_streams")]
+    pub quic_max_incoming_streams: u64,
 
     // ---- xtcp 真 P2P ----
     /// 服务端牵线（rendezvous）用的 UDP 端口，需与服务端 `p2p_port` 一致。
@@ -449,9 +478,10 @@ pub struct ClientConfig {
     /// includes = ["conf.d/*.toml"]
     /// ```
     ///
-    /// 相对路径按**主配置文件所在目录**解析 —— 官方用的是 `filepath.Dir(path)`，
-    /// 这样 `--config /etc/nfrp/frpc.toml` 里的相对 includes 会落在
-    /// `/etc/nfrp/` 下，符合直觉。
+    /// 相对路径按**进程当前工作目录**解析 —— 官方 `LoadAdditionalClientConfigs`
+    /// 对原始 include 项执行 `filepath.Abs(filepath.Dir(path))`，所以
+    /// `-c /etc/nfrp/frpc.toml` 并不会把相对 includes 改到 `/etc/nfrp/`；
+    /// 它和普通相对路径一样相对 cwd。要按配置目录请写绝对路径。
     #[serde(default, alias = "include", alias = "IncludeConfigFiles")]
     pub includes: Vec<String>,
 
@@ -467,8 +497,13 @@ pub struct ClientConfig {
     /// natHoleStunServer = "stun.easyvoip.com:3478"
     /// ```
     ///
-    /// 多个用逗号分隔，逐个尝试。留空 = 不做 STUN 探测（行为与之前一致）。
-    #[serde(default, rename = "natHoleStunServer", alias = "nat_hole_stun_server")]
+    /// 多个用逗号分隔，逐个尝试。官方 `Complete()` 在留空时补
+    /// `stun.easyvoip.com:3478`；显式写 `""` 也会回落到该默认值。
+    #[serde(
+        default = "default_nat_hole_stun_server",
+        rename = "natHoleStunServer",
+        alias = "nat_hole_stun_server"
+    )]
     pub nat_hole_stun_server: String,
 
     /// 解析服务端域名时用的 DNS 服务器（官方 frpc 的 `dnsServer`）。
@@ -500,7 +535,8 @@ pub struct ClientConfig {
     /// proxyURL = "socks5://user:pass@10.0.0.1:1080"
     /// ```
     ///
-    /// 留空 = 直连（默认，行为与之前完全一致）。
+    /// 留空时按官方 `ClientTransportConfig.Complete()` 回落到环境变量
+    /// `http_proxy`；环境里也没有才直连。
     ///
     /// ⚠ KCP / QUIC 走 UDP，**不经过**这个代理（官方同样如此）——
     /// HTTP CONNECT / SOCKS5 是 TCP 隧道，接不住 UDP 报文。
@@ -616,6 +652,9 @@ impl Default for ClientConfig {
             connect_server_local_ip: String::new(),
             dial_server_keepalive: default_dial_server_keepalive(),
             tcp_mux_keepalive_interval: default_tcp_mux_keepalive_interval(),
+            quic_keepalive_period: default_quic_keepalive_period(),
+            quic_max_idle_timeout: default_quic_max_idle_timeout(),
+            quic_max_incoming_streams: default_quic_max_incoming_streams(),
             p2p_port: None,
             p2p_enable: true,
             xtcp_transport: default_xtcp_transport(),
@@ -632,7 +671,7 @@ impl Default for ClientConfig {
             dns_server: String::new(),
             use_encryption: false,
             use_compression: false,
-            nat_hole_stun_server: String::new(),
+            nat_hole_stun_server: default_nat_hole_stun_server(),
             auth: Default::default(),
             store: Default::default(),
             web_server: Default::default(),
@@ -1009,6 +1048,11 @@ impl ClientConfig {
         if self.transport_protocol.is_empty() {
             self.transport_protocol = default_transport_protocol();
         }
+        // 官方 `ClientCommonConfig.Complete()`：
+        // `c.NatHoleSTUNServer = util.EmptyOr(c.NatHoleSTUNServer, "stun.easyvoip.com:3478")`。
+        if self.nat_hole_stun_server.is_empty() {
+            self.nat_hole_stun_server = default_nat_hole_stun_server();
+        }
         // 官方 `ClientTransportConfig.Complete()`：心跳的 `0`/缺省值按 `tcpMux`
         // 归一 —— `tcpMux` 默认 true 时应用层心跳关闭（`-1`），只有显式关掉
         // `tcpMux` 才回落到 30/90。负数原样保留（官方允许用负数关闭）。
@@ -1028,6 +1072,19 @@ impl ClientConfig {
         }
         if self.heartbeat_timeout == 0 {
             self.heartbeat_timeout = default_timeout;
+        }
+        // 官方 `ClientTransportConfig.Complete()`：
+        //   `c.ProxyURL = util.EmptyOr(c.ProxyURL, os.Getenv("http_proxy"))`
+        // 没显式配 `transport.proxyURL` 时跟随环境的 `http_proxy`（Windows 上
+        // 环境变量名大小写不敏感，`HTTP_PROXY` 同样会命中；与官方一致）。
+        if self.proxy_url.trim().is_empty() {
+            if let Some(value) = std::env::var_os("http_proxy") {
+                let value = value.to_string_lossy();
+                let value = value.trim();
+                if !value.is_empty() {
+                    self.proxy_url = value.to_string();
+                }
+            }
         }
     }
 
@@ -1204,7 +1261,8 @@ impl ClientConfig {
     /// * 每项是路径或 glob（`*` / `?` 由 [`glob_match`] 处理）；
     /// * 只取**目录**下的普通文件参与匹配；
     /// * 命中文件只贡献 `proxies` 与 `visitors`，其它字段全部忽略；
-    /// * 相对路径以**主配置文件所在目录**为基准。
+    /// * 相对路径以**进程当前工作目录**为基准（官方 `filepath.Abs` 实际行为；
+    ///   不是主配置文件所在目录）。
     ///
     /// 合并完成后会像主配置一样走 [`finalize_client_config`]：先查未知类型与
     /// 重名，再按 `start` / `enabled` 过滤，最后校验留下代理的 tcpmux / 注解。
@@ -1212,17 +1270,14 @@ impl ClientConfig {
     /// 是幂等的）。
     ///
     /// 空列表时直接返回，不碰文件系统 —— 绝大多数部署不走这个分支。
-    pub fn merge_includes(&mut self, main_path: &Path) -> Result<()> {
+    pub fn merge_includes(&mut self, _main_path: &Path) -> Result<()> {
         if self.includes.is_empty() {
             return Ok(());
         }
 
-        // 主配置所在目录；拿不到就用当前目录（比如传的是相对文件名）
-        let base = main_path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .map(|p| p.to_path_buf())
-            .unwrap_or_else(|| PathBuf::from("."));
+        // 官方对原始 include 项做 `filepath.Abs(filepath.Dir(path))`，相对
+        // 路径因此落在进程 cwd，而不是主配置文件所在目录。
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
 
         // 收集所有待追加的代理 / 访客
         let mut extra_proxies: Vec<ProxyConfig> = Vec::new();
@@ -1232,7 +1287,7 @@ impl ClientConfig {
             let full = if Path::new(pattern).is_absolute() {
                 PathBuf::from(pattern)
             } else {
-                base.join(pattern)
+                cwd.join(pattern)
             };
 
             // 目录与 basename（glob 只作用在文件名上，与官方 filepath.Match 一致）
@@ -1240,7 +1295,7 @@ impl ClientConfig {
                 .parent()
                 .filter(|p| !p.as_os_str().is_empty())
                 .map(|p| p.to_path_buf())
-                .unwrap_or_else(|| base.clone());
+                .unwrap_or_else(|| cwd.clone());
             let name_pat = full
                 .file_name()
                 .map(|s| s.to_string_lossy().into_owned())

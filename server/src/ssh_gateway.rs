@@ -163,7 +163,13 @@ pub async fn run(
     let g = cfg.ssh_tunnel_gateway.clone();
     validate_config(&cfg)?;
     let host_key = load_or_generate_host_key(&g)?;
-    let authorized = Arc::new(AuthorizedKeys::load(&g.authorized_keys_file)?);
+    // `validate_config` already loaded the file once, so a broken initial
+    // authorizedKeysFile still fails startup. After startup the file is
+    // reloaded for every authentication attempt (same as official's
+    // PublicKeyCallback), so key additions and revocations take effect
+    // without restarting the gateway.
+    let authorized_keys_file = g.authorized_keys_file.clone();
+    let key_auth = !authorized_keys_file.trim().is_empty();
 
     let addr = util::resolve_addr(&format!("{bind_addr}:{}", g.bind_port))
         .await
@@ -174,7 +180,7 @@ pub async fn run(
     let local = listener.local_addr().unwrap_or(addr);
     info!(
         %local,
-        auth = if authorized.is_empty() { "token" } else { "authorized_keys" },
+        auth = if key_auth { "authorized_keys" } else { "token" },
         "SSH 隧道网关已监听（官方 [sshTunnelGateway]）"
     );
 
@@ -191,7 +197,7 @@ pub async fn run(
         cfg,
         registry,
         security,
-        authorized,
+        authorized_keys_file,
     };
     // 绑定已经成功才返回；这样“端口被占用”会在启动阶段直接报出来，
     // 而不是在后台任务里悄悄失败、面板看起来一切正常。
@@ -207,7 +213,7 @@ struct GatewayServer {
     cfg: Arc<ServerConfig>,
     registry: Arc<Registry>,
     security: Arc<SecurityContext>,
-    authorized: Arc<AuthorizedKeys>,
+    authorized_keys_file: String,
 }
 
 impl Server for GatewayServer {
@@ -218,7 +224,7 @@ impl Server for GatewayServer {
             cfg: self.cfg.clone(),
             registry: self.registry.clone(),
             security: self.security.clone(),
-            authorized: self.authorized.clone(),
+            authorized_keys_file: self.authorized_keys_file.clone(),
             peer,
             key_user: String::new(),
             forward: Arc::new(Mutex::new(None)),
@@ -236,7 +242,9 @@ struct GatewayHandler {
     cfg: Arc<ServerConfig>,
     registry: Arc<Registry>,
     security: Arc<SecurityContext>,
-    authorized: Arc<AuthorizedKeys>,
+    /// 非空时启用 SSH 公钥认证；每次认证尝试重新读取文件，使
+    /// key 增删无需重启即生效（官方 `PublicKeyCallback` 同样每次重读）。
+    authorized_keys_file: String,
     peer: Option<SocketAddr>,
     /// authorized_keys 里公钥后面的注释（官方用它当 frp 用户名）。
     key_user: String,
@@ -268,7 +276,7 @@ impl Handler for GatewayHandler {
 
     async fn auth_none(&mut self, _user: &str) -> Result<Auth> {
         // 官方：authorizedKeysFile 为空时 NoClientAuth = true。
-        if self.authorized.is_empty() {
+        if !self.key_auth_enabled() {
             Ok(Auth::Accept)
         } else {
             Ok(Auth::reject())
@@ -282,24 +290,46 @@ impl Handler for GatewayHandler {
     ) -> Result<Auth> {
         // russh 0.65：offered 阶段拿到的是 PublicKeyOffer，公钥在 .public_key 上
         let key = offer.public_key;
-        if self.authorized.is_empty() || self.authorized.user_for(key).is_some() {
-            Ok(Auth::Accept)
-        } else {
-            Ok(Auth::reject())
+        if !self.key_auth_enabled() {
+            return Ok(Auth::Accept);
+        }
+        match self.load_authorized_keys() {
+            Ok(keys) if keys.user_for(key).is_some() => Ok(Auth::Accept),
+            Ok(_) => Ok(Auth::reject()),
+            Err(e) => {
+                warn!(
+                    path = %self.authorized_keys_file,
+                    error = %e,
+                    "读取 authorizedKeysFile 失败，本次 SSH 公钥认证被拒绝"
+                );
+                Ok(Auth::reject())
+            }
         }
     }
 
     async fn auth_publickey(&mut self, _user: &str, key: VerifiedPublicKey<'_>) -> Result<Auth> {
         // russh 0.65：验证通过后给的是 VerifiedPublicKey，公钥在 .public_key 上
         let key = key.public_key;
-        if self.authorized.is_empty() {
+        if !self.key_auth_enabled() {
             return Ok(Auth::Accept);
         }
-        if let Some(user) = self.authorized.user_for(key) {
-            self.key_user = user;
-            Ok(Auth::Accept)
-        } else {
-            Ok(Auth::reject())
+        match self.load_authorized_keys() {
+            Ok(keys) => {
+                if let Some(user) = keys.user_for(key) {
+                    self.key_user = user;
+                    Ok(Auth::Accept)
+                } else {
+                    Ok(Auth::reject())
+                }
+            }
+            Err(e) => {
+                warn!(
+                    path = %self.authorized_keys_file,
+                    error = %e,
+                    "读取 authorizedKeysFile 失败，本次 SSH 公钥认证被拒绝"
+                );
+                Ok(Auth::reject())
+            }
         }
     }
 
@@ -408,6 +438,16 @@ impl Handler for GatewayHandler {
 }
 
 impl GatewayHandler {
+    fn key_auth_enabled(&self) -> bool {
+        !self.authorized_keys_file.trim().is_empty()
+    }
+
+    /// 每次认证尝试都从磁盘重新读取，不缓存旧内容 —— key 被移除后应
+    /// 立即无法登录，新增 key 也应无需重启即可通过（对齐官方）。
+    fn load_authorized_keys(&self) -> Result<AuthorizedKeys> {
+        AuthorizedKeys::load(&self.authorized_keys_file)
+    }
+
     /// 只有 `tcpip-forward` 和 `exec` 都收到之后才启动隧道。
     ///
     /// 两者到达顺序不固定（真实 OpenSSH 可能先发 forward 再开 session 发 exec，
@@ -431,7 +471,7 @@ impl GatewayHandler {
         let mut cancel = self.cancel.subscribe();
         let key_user = self.key_user.clone();
         let peer = self.peer;
-        let require_token = self.authorized.is_empty();
+        let require_token = !self.key_auth_enabled();
         let handle = session.handle();
         let channel_id = ch.id();
 
@@ -495,9 +535,6 @@ async fn run_tunnel(
     } else {
         cmd.user.clone()
     };
-    if user.trim().is_empty() && !cmd.token.trim().is_empty() {
-        bail!("--token 已提供，但缺少 --user；请用 `-u <user>` 或 authorized_keys 注释指定用户");
-    }
     if let Some(addr) = peer {
         if let Err(e) = security.check_ip(addr.ip()) {
             bail!("SSH 网关来源 {addr} 被 ACL 拒绝：{e}");
@@ -522,6 +559,7 @@ async fn run_tunnel(
         privilege_key: cmd.token.clone(),
         timestamp: util::now_unix_secs() as i64,
         run_id: generated_run_id.clone(),
+        client_id: cmd.client_id.clone(),
         ..Default::default()
     };
     let plugins = registry.plugins();
@@ -549,9 +587,6 @@ async fn run_tunnel(
         login.run_id.clone()
     };
     validate_tunnel_run_id(&run_id)?;
-    if user.trim().is_empty() && !login.privilege_key.trim().is_empty() {
-        bail!("--token 已提供，但缺少 --user；请用 `-u <user>` 或 authorized_keys 注释指定用户");
-    }
 
     // 没有 SSH 公钥认证时，官方要求虚拟客户端再走一次 frps token 认证。
     if require_token || !login.privilege_key.trim().is_empty() {
@@ -926,6 +961,12 @@ struct TunnelCmd {
     allow_users: Vec<String>,
     user: String,
     token: String,
+    /// 代理级 `[proxies.metadatas]` / `annotations`（SSH 模式下官方同样
+    /// 提供 `--metadatas` / `--annotations`，可重复、可逗号分隔）。
+    metas: HashMap<String, String>,
+    annotations: HashMap<String, String>,
+    /// 官方 `--client-id`（SSH 模式）：随 Login 上报，用作客户端唯一标识。
+    client_id: String,
 }
 
 impl TunnelCmd {
@@ -933,6 +974,19 @@ impl TunnelCmd {
         let tokens = tokenize(raw)?;
         if tokens.is_empty() {
             bail!("缺少代理类型");
+        }
+        // 官方 cobra 遇到 `-h` / `--help` 打印完整用法后返回（不建隧道）。
+        // 这里以 error 形式返回给 run_tunnel 的唯一 channel 写出，省得为
+        // 帮助路径另加一套通道/返回值；调用方看到的仍是完整的用法文本。
+        if tokens
+            .iter()
+            .any(|t| matches!(t.as_str(), "-h" | "--help" | "-help" | "--help=true"))
+        {
+            let proxy = tokens
+                .iter()
+                .find(|t| !t.starts_with('-'))
+                .map(String::as_str);
+            bail!("{}", ssh_help_text(proxy));
         }
         let proxy_type = tokens[0].trim().to_ascii_lowercase();
         if !SUPPORTED_TYPES.contains(&proxy_type.as_str()) {
@@ -984,8 +1038,19 @@ impl TunnelCmd {
                 "allow_users" => cmd.allow_users.extend(split_csv(&value(&mut i)?)),
                 "user" => cmd.user = value(&mut i)?,
                 "token" => cmd.token = value(&mut i)?,
+                "metadatas" => {
+                    let raw = value(&mut i)?;
+                    parse_kv_pairs("metadatas", &raw, &mut cmd.metas)?;
+                }
+                "annotations" => {
+                    let raw = value(&mut i)?;
+                    parse_kv_pairs("annotations", &raw, &mut cmd.annotations)?;
+                }
+                // 官方 flag 是 `--client-id`，pflag 的 WordSepNormalizeFunc
+                // 也接受 `--client_id`；normalize_flag 已统一成 client_id。
+                "client_id" | "clientid" => cmd.client_id = value(&mut i)?,
                 "h" | "help" => {
-                    bail!("SSH 隧道命令帮助：tcp --remote_port <port> [--proxy_name <name>]")
+                    bail!("{}", ssh_help_text(Some(&cmd.proxy_type)))
                 }
                 other => bail!("未知参数 {other:?}（SSH 隧道只支持代理配置参数）"),
             }
@@ -1048,6 +1113,8 @@ impl TunnelCmd {
             },
             sk: self.sk.clone(),
             allow_users: self.allow_users.clone(),
+            metas: self.metas.clone(),
+            annotations: self.annotations.clone(),
             ..Default::default()
         }
     }
@@ -1076,6 +1143,82 @@ fn split_csv(v: &str) -> Vec<String> {
         .filter(|s| !s.is_empty())
         .map(ToString::to_string)
         .collect()
+}
+
+/// 官方 SSH 网关（cobra）的用法文本。无法做到逐字一致，但覆盖全部支持的
+/// 代理类型与参数，`ssh ... <type> --help` 时用户能直接查到。
+fn ssh_help_text(proxy_type: Option<&str>) -> String {
+    let supported = SUPPORTED_TYPES.join(", ");
+    let type_line = proxy_type
+        .filter(|t| SUPPORTED_TYPES.contains(t))
+        .map(|t| format!("Proxy type: {t}\n\n"))
+        .unwrap_or_default();
+    format!(
+        "Usage: ssh -R <remote_port>:<local_host>:<local_port> v0@<server> -p <ssh_port> <type> [flags]\n\n\
+         {type_line}Supported types: {supported}\n\n\
+         Flags:\n\
+           -n, --proxy_name string          proxy name (a random name is generated when empty)\n\
+           -r, --remote_port int            remote port (tcp)\n\
+           -d, --custom_domain strings      custom domains (http/https/tcpmux), comma separated\n\
+               --sd string                  subdomain (http/https/tcpmux)\n\
+               --locations strings          locations (http), comma separated\n\
+               --http_user string           http auth user (http/tcpmux)\n\
+               --http_pwd string            http auth password (http/tcpmux)\n\
+               --host_header_rewrite string rewrite Host header (http)\n\
+               --mux string                 multiplexer (tcpmux)\n\
+               --sk string                  secret key (stcp)\n\
+               --allow_users strings        allowed visitor users (stcp), comma separated\n\
+               --metadatas stringToString   metadata key-value pairs, e.g. a=b,c=d\n\
+               --annotations stringToString annotation key-value pairs, e.g. a=b,c=d\n\
+           -u, --user string                frps user\n\
+           -t, --token string               frps auth token\n\
+               --client-id string           unique client identifier\n\
+           -h, --help                       help for this command\n"
+    )
+}
+
+/// 解析 pflag `StringToString` 风格的 `k=v[,k=v]`。双引号内的逗号不切分
+/// （`""` 表示一个字面双引号），与官方 flag 的 CSV 行为基本一致。
+fn parse_kv_pairs(flag: &str, raw: &str, out: &mut HashMap<String, String>) -> Result<()> {
+    if raw.trim().is_empty() {
+        return Ok(());
+    }
+    let mut items = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' => {
+                if in_quotes {
+                    if chars.peek() == Some(&'"') {
+                        cur.push('"');
+                        chars.next();
+                    } else {
+                        in_quotes = false;
+                    }
+                } else {
+                    in_quotes = true;
+                }
+            }
+            ',' if !in_quotes => items.push(std::mem::take(&mut cur)),
+            c => cur.push(c),
+        }
+    }
+    if in_quotes {
+        bail!("--{flag} 的值里双引号没有闭合");
+    }
+    items.push(cur);
+    for item in items {
+        if item.is_empty() {
+            continue;
+        }
+        let Some((key, value)) = item.split_once('=') else {
+            bail!("--{flag} 的取值 {item:?} 不是 key=value 形式");
+        };
+        out.insert(key.to_string(), value.to_string());
+    }
+    Ok(())
 }
 
 /// 简易 shell 分词：支持单/双引号与反斜杠转义。
@@ -1343,6 +1486,47 @@ mod tests {
             .await
             .expect("SSH 连接");
         let auth = ssh.authenticate_none("v0").await.expect("none 认证");
+        assert!(matches!(auth, client::AuthResult::Success), "{auth:?}");
+        ssh.tcpip_forward("127.0.0.1", proxy_port as u32)
+            .await
+            .expect("tcpip-forward");
+        let channel = ssh
+            .channel_open_session()
+            .await
+            .expect("channel_open_session");
+        channel
+            .exec(true, command)
+            .await
+            .expect("exec tunnel command");
+        (ssh, channel)
+    }
+
+    /// 仅完成 SSH 公钥认证（不建隧道），返回是否认证成功。
+    async fn try_publickey_auth(port: u16, key: Arc<PrivateKey>) -> bool {
+        let mut ssh = client::connect(client_config(), ("127.0.0.1", port), AcceptAnyKey)
+            .await
+            .expect("SSH 连接");
+        matches!(
+            ssh.authenticate_publickey("v0", russh::keys::PrivateKeyWithHashAlg::new(key, None))
+                .await,
+            Ok(client::AuthResult::Success)
+        )
+    }
+
+    /// 同 [`exec_ssh_tunnel`]，但用 SSH 公钥认证（`authorized_keys` 模式）。
+    async fn exec_ssh_tunnel_with_publickey(
+        port: u16,
+        proxy_port: u16,
+        command: String,
+        key: Arc<PrivateKey>,
+    ) -> (client::Handle<AcceptAnyKey>, Channel<client::Msg>) {
+        let mut ssh = client::connect(client_config(), ("127.0.0.1", port), AcceptAnyKey)
+            .await
+            .expect("SSH 连接");
+        let auth = ssh
+            .authenticate_publickey("v0", russh::keys::PrivateKeyWithHashAlg::new(key, None))
+            .await
+            .expect("公钥认证请求");
         assert!(matches!(auth, client::AuthResult::Success), "{auth:?}");
         ssh.tcpip_forward("127.0.0.1", proxy_port as u32)
             .await
@@ -2161,5 +2345,215 @@ mod tests {
         let keys = AuthorizedKeys::load(path.to_str().unwrap()).unwrap();
         let _ = std::fs::remove_file(&path);
         assert!(keys.is_empty());
+    }
+
+    /// 官方 `PublicKeyCallback` 在每次认证回调里重新读取 authorized_keys：
+    /// 删除一个 key 后应立刻无法登录，新增 key 无需重启即可登录。
+    #[tokio::test]
+    async fn ssh_authorized_keys_rotation_takes_effect_without_restart() {
+        let key_a = Arc::new(PrivateKey::random(&mut rand010::rng(), Algorithm::Ed25519).unwrap());
+        let key_b = Arc::new(PrivateKey::random(&mut rand010::rng(), Algorithm::Ed25519).unwrap());
+        let path = std::env::temp_dir().join(format!(
+            "nfrp-authorized-rotate-{}-{}.txt",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let line_a = format!("{} alice\n", key_a.public_key().to_openssh().unwrap());
+        let line_b = format!("{} bob\n", key_b.public_key().to_openssh().unwrap());
+        std::fs::write(&path, &line_a).unwrap();
+
+        let (mut cfg, host_key_path, _) = ssh_test_gateway_cfg();
+        cfg.ssh_tunnel_gateway.authorized_keys_file = path.to_string_lossy().into_owned();
+        let registry = Arc::new(Registry::unlimited());
+        let (port, _, server) = start_gateway_with(cfg, registry.clone()).await;
+
+        assert!(
+            try_publickey_auth(port, key_a.clone()).await,
+            "初始 authorized_keys 里的 key A 应能认证"
+        );
+        assert!(
+            !try_publickey_auth(port, key_b.clone()).await,
+            "尚未加入的 key B 不能认证"
+        );
+
+        // 文件轮换：移除 A、加入 B
+        std::fs::write(&path, &line_b).unwrap();
+        assert!(
+            !try_publickey_auth(port, key_a.clone()).await,
+            "已从 authorized_keys 移除的 key A 应立即失效（不能等到重启）"
+        );
+        assert!(
+            try_publickey_auth(port, key_b.clone()).await,
+            "新加入 authorized_keys 的 key B 应无需重启即可认证"
+        );
+
+        let proxy_port = unused_tcp_port();
+        let (_ssh, _channel) = exec_ssh_tunnel_with_publickey(
+            port,
+            proxy_port,
+            format!("tcp --remote_port {proxy_port} --proxy_name rotated-key"),
+            key_b.clone(),
+        )
+        .await;
+        let registered = wait_until(Duration::from_secs(5), || {
+            registry
+                .clients()
+                .iter()
+                .any(|c| c.user == "bob" && c.proxies.iter().any(|p| p == "bob.rotated-key"))
+        })
+        .await;
+        let clients = registry.clients();
+        server.abort();
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&host_key_path);
+        assert!(
+            registered,
+            "重新加载后的 key B 应把注释 bob 作为 frp 用户并完成注册：{clients:?}"
+        );
+    }
+
+    /// 官方最小用法 `ssh ... tcp --remote_port N --token T` 不带 `--user`。
+    /// 官方接受空 User；NFRp 曾以“缺少 --user”直接拒绝整个隧道。
+    #[tokio::test]
+    async fn ssh_token_mode_accepts_empty_user() {
+        let (cfg, key_path, _) = ssh_test_gateway_cfg();
+        let registry = Arc::new(Registry::unlimited());
+        let (port, _, server) = start_gateway_with(cfg, registry.clone()).await;
+        let proxy_port = unused_tcp_port();
+        let (_ssh, _channel) = exec_ssh_tunnel(
+            port,
+            proxy_port,
+            format!("tcp --remote_port {proxy_port} --token test-token --proxy_name token-only"),
+        )
+        .await;
+        let registered = wait_until(Duration::from_secs(5), || {
+            registry
+                .clients()
+                .iter()
+                .any(|c| c.user.is_empty() && c.proxies.iter().any(|p| p == "token-only"))
+        })
+        .await;
+        let clients = registry.clients();
+        server.abort();
+        let _ = std::fs::remove_file(&key_path);
+        assert!(
+            registered,
+            "token 模式（空 user）的官方 SSH 调用应完成代理注册：{clients:?}"
+        );
+    }
+
+    #[test]
+    fn 官方_metadatas_annotations_client_id_参数解析() {
+        let c = TunnelCmd::parse(
+            "tcp --remote_port 7000 --metadatas tenant=acme,env=prod \
+             --annotations owner=ops --annotations team=infra --client-id ssh-client-1",
+        )
+        .unwrap();
+        assert_eq!(c.metas.get("tenant").map(String::as_str), Some("acme"));
+        assert_eq!(c.metas.get("env").map(String::as_str), Some("prod"));
+        assert_eq!(c.annotations.get("owner").map(String::as_str), Some("ops"));
+        assert_eq!(c.annotations.get("team").map(String::as_str), Some("infra"));
+        assert_eq!(c.client_id, "ssh-client-1");
+
+        let p = c.to_new_proxy("meta-proxy");
+        assert_eq!(p.metas, c.metas);
+        assert_eq!(p.annotations, c.annotations);
+        assert_eq!(p.metas.get("tenant").map(String::as_str), Some("acme"));
+        assert_eq!(p.annotations.get("owner").map(String::as_str), Some("ops"));
+
+        // `--flag=value` 内联写法（pflag 同样接受）
+        let inline = TunnelCmd::parse(
+            "tcp --remote_port 7000 --metadatas=kind=inline --client-id=cid-inline",
+        )
+        .unwrap();
+        assert_eq!(inline.metas.get("kind").map(String::as_str), Some("inline"));
+        assert_eq!(inline.client_id, "cid-inline");
+
+        assert!(
+            TunnelCmd::parse("tcp --remote_port 7000 --metadatas nope").is_err(),
+            "metadatas 的每一项必须是 key=value"
+        );
+    }
+
+    #[test]
+    fn 官方_help_输出覆盖支持的类型与新增标志() {
+        for cmd in ["tcp --help", "--help", "http -h"] {
+            let err = TunnelCmd::parse(cmd).expect_err("help 不应返回可执行命令");
+            let text = format!("{err:#}");
+            assert!(text.contains("Usage:"), "{cmd} 的输出缺少 Usage：{text}");
+            for needle in [
+                "--metadatas",
+                "--annotations",
+                "--client-id",
+                "--remote_port",
+                "--allow_users",
+                "stcp",
+            ] {
+                assert!(
+                    text.contains(needle),
+                    "{cmd} 的 help 未列出 {needle}：{text}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn ssh_official_flags_set_client_id_metadatas_and_annotations() {
+        let plugin = spawn_http_plugin(|_req| {
+            serde_json::json!({
+                "reject": false,
+                "unchange": true,
+                "content": null,
+            })
+        })
+        .await;
+        let (mut cfg, key_path, _) = ssh_test_gateway_cfg();
+        cfg.http_plugins = vec![http_plugin_cfg(
+            "ssh-meta-capture",
+            &plugin,
+            &[plugin::OP_NEW_PROXY],
+        )];
+        let registry = Arc::new(Registry::unlimited());
+        registry.set_plugins(Arc::new(
+            PluginManager::from_config(&cfg.http_plugins).expect("测试插件配置"),
+        ));
+        let (port, _, server) = start_gateway_with(cfg, registry.clone()).await;
+        let proxy_port = unused_tcp_port();
+        let (_ssh, _channel) = exec_ssh_tunnel(
+            port,
+            proxy_port,
+            format!(
+                "tcp --remote_port {proxy_port} --proxy_name meta-tunnel \
+                 --user alice --token test-token \
+                 --metadatas tenant=acme,env=prod \
+                 --annotations owner=ops --client-id ssh-cid-official"
+            ),
+        )
+        .await;
+        let registered = wait_until(Duration::from_secs(5), || {
+            registry
+                .clients()
+                .iter()
+                .any(|c| c.proxies.iter().any(|p| p == "alice.meta-tunnel"))
+        })
+        .await;
+        let clients = registry.clients();
+        let requests = plugin.requests();
+        server.abort();
+        let _ = std::fs::remove_file(&key_path);
+
+        assert!(registered, "带官方新参数的 SSH 代理应能注册：{clients:?}");
+        assert_eq!(
+            clients.first().map(|c| c.client_id.as_str()),
+            Some("ssh-cid-official"),
+            "--client-id 必须写入 Login.client_id / ClientState.client_id"
+        );
+        let new_proxy = requests
+            .iter()
+            .find(|r| r["op"] == plugin::OP_NEW_PROXY)
+            .expect("NewProxy 插件应收到一次请求");
+        assert_eq!(new_proxy["content"]["metas"]["tenant"], "acme");
+        assert_eq!(new_proxy["content"]["metas"]["env"], "prod");
+        assert_eq!(new_proxy["content"]["annotations"]["owner"], "ops");
     }
 }

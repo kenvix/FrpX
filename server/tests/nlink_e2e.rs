@@ -768,7 +768,9 @@ async fn nlink_断线续传_端口与代理状态保留() {
     let first = register_proxy(&mut conn, tcp_proxy("resume", remote, echo)).await;
     assert!(first.error.is_empty(), "{}", first.error);
     let old_addr = first.remote_addr.clone();
-    assert_eq!(old_addr, format!("127.0.0.1:{remote}"));
+    // 官方 v0.72.1 的 TCP `remote_addr` 是 `:<实际端口>`（不含 host）；
+    // register.rs 已按官方对齐，续传必须原样返回同一个值。
+    assert_eq!(old_addr, format!(":{remote}"));
     assert!(registry.reserved_ports().contains(&remote));
 
     // 断开控制连接：会话应当进入"暂停"而不是被清掉。

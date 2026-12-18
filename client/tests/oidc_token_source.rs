@@ -17,13 +17,17 @@
 //!
 //! 假服务端用 `server_handshake_authz` 完成真实 v1 握手（含控制通道加密），
 //! 因此能读到登录之后加密的 `Ping`，也能在第二条连接上检查 `NewWorkConn`。
-//! 认证方用 `AuthProvider::Token("")`（空 token = 不校验登录凭证），这样
-//! 可以收到 OIDC 的原始 token；控制通道密钥两边都按空 `auth.token` 派生。
+//! 认证方用真实的 `OidcVerifier` + `OidcVerifier::issue_token_for_test()`：
+//! tokenSource 的 stdout / 文件内容就是该 verifier 签出的 JWT，因此既保留
+//! “privilege_key 是原始 bearer token”的断言，又不再依赖旧实现
+//! “空 token 跳过登录校验接受任意凭证”的语义。
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use nfrp_common::auth::oidc::{OidcVerifier, ServerOidcConfig};
 use nfrp_common::frp::conn::{self, FrpConn, ServerAccept};
 use nfrp_common::frp::msg::{self, FrpMessage};
 use nfrp_common::security::{AuthProvider, Role};
@@ -143,16 +147,20 @@ impl Drop for KillOnDrop {
 
 /// 假 frps 接收控制连接：真实登录握手 + 登录应答；返回可读写加密帧的连接和
 /// 客户端实际发出的 Login。
-async fn accept_control(listener: &TcpListener) -> (FrpConn, msg::Login) {
+async fn accept_control(
+    listener: &TcpListener,
+    verifier: &Arc<OidcVerifier>,
+) -> (FrpConn, msg::Login) {
     let (stream, _) = timeout(WAIT, listener.accept())
         .await
         .expect("等待客户端控制连接超时")
         .expect("accept 控制连接");
+    let auth = AuthProvider::Oidc(verifier.clone());
     let accepted = timeout(
         WAIT,
         conn::server_handshake_authz(
             Box::pin(stream),
-            &AuthProvider::Token(String::new()),
+            &auth,
             "run-oidc-token-source",
             |_| Ok(Role::unrestricted()),
             0,
@@ -160,11 +168,19 @@ async fn accept_control(listener: &TcpListener) -> (FrpConn, msg::Login) {
     )
     .await
     .expect("等待客户端登录握手超时")
-    .expect("服务端握手应成功（空 token 模式不校验 OIDC 原文）");
+    .expect("服务端握手应成功（测试 verifier 签发的 OIDC token 应验签通过）");
     match accepted {
         ServerAccept::Control { conn, login, .. } => (conn, *login),
         _ => panic!("首条消息应为 Login，而不是工作 / visitor 连接"),
     }
+}
+
+fn test_oidc_verifier() -> Arc<OidcVerifier> {
+    OidcVerifier::new(ServerOidcConfig {
+        issuer: "https://idp.test".into(),
+        ..Default::default()
+    })
+    .expect("构造测试 OIDC verifier")
 }
 
 /// 在已加密的控制连接上读到下一条 `Ping`（忽略其它帧）。
@@ -185,14 +201,15 @@ async fn read_ping(conn: &mut FrpConn) -> msg::Ping {
 /// 写一个会自增计数并把固定 token 打到 stdout 的 tokenSource exec 脚本。
 ///
 /// 返回 `(command, args, counter_path)`。
-fn write_exec_source(dir: &Path) -> (String, Vec<String>, PathBuf) {
+fn write_exec_source(dir: &Path, token: &str) -> (String, Vec<String>, PathBuf) {
     let counter = dir.join("exec-count.txt");
     #[cfg(windows)]
     {
         let script = dir.join("source.cmd");
         let body = format!(
-            "@echo off\r\necho x>>\"{}\"\r\necho exec-raw-token\r\n",
-            counter.display()
+            "@echo off\r\necho x>>\"{}\"\r\necho {}\r\n",
+            counter.display(),
+            token
         );
         std::fs::write(&script, body).expect("写 exec tokenSource 脚本");
         (
@@ -206,8 +223,9 @@ fn write_exec_source(dir: &Path) -> (String, Vec<String>, PathBuf) {
         use std::os::unix::fs::PermissionsExt;
         let script = dir.join("source.sh");
         let body = format!(
-            "#!/bin/sh\necho x >> \"{}\"\necho exec-raw-token\n",
-            counter.display()
+            "#!/bin/sh\necho x >> \"{}\"\necho {}\n",
+            counter.display(),
+            token
         );
         std::fs::write(&script, body).expect("写 exec tokenSource 脚本");
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
@@ -241,7 +259,9 @@ fn args_toml(args: &[String]) -> String {
 async fn file_token_source_login_is_raw_bearer_and_refreshes_for_work_conn_and_heartbeat() {
     let dir = TempDir::new("file");
     let token_file = dir.path().join("oidc-token.txt");
-    std::fs::write(&token_file, "oidc-file-token-1\n").expect("写初始 token");
+    let verifier = test_oidc_verifier();
+    let token1 = verifier.issue_token_for_test("alice");
+    std::fs::write(&token_file, format!("{token1}\n")).expect("写初始 token");
 
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
@@ -261,14 +281,15 @@ async fn file_token_source_login_is_raw_bearer_and_refreshes_for_work_conn_and_h
     let mut client = KillOnDrop(spawn_client(&cfg, false));
 
     // 1) 登录：privilege_key 必须是文件里的 access token 原文。
-    let (mut ctrl, login) = accept_control(&listener).await;
+    let (mut ctrl, login) = accept_control(&listener, &verifier).await;
     assert_eq!(
-        login.privilege_key, "oidc-file-token-1",
+        login.privilege_key, token1,
         "OIDC 的 privilege_key 必须是 tokenSource 原文（不能是 auth_key 派生值）"
     );
 
     // 2) 轮换文件后发 ReqWorkConn：新工作连接应现取 token2（不是登录时的旧值）。
-    std::fs::write(&token_file, "oidc-file-token-2\n").expect("轮换 token");
+    let token2 = verifier.issue_token_for_test("alice");
+    std::fs::write(&token_file, format!("{token2}\n")).expect("轮换 token");
     ctrl.send_msg(&FrpMessage::ReqWorkConn)
         .await
         .expect("发送 ReqWorkConn");
@@ -280,7 +301,7 @@ async fn file_token_source_login_is_raw_bearer_and_refreshes_for_work_conn_and_h
         WAIT,
         conn::server_handshake_authz(
             Box::pin(work_stream),
-            &AuthProvider::Token(String::new()),
+            &AuthProvider::Oidc(verifier.clone()),
             "run-oidc-token-source",
             |_| Ok(Role::unrestricted()),
             0,
@@ -294,16 +315,17 @@ async fn file_token_source_login_is_raw_bearer_and_refreshes_for_work_conn_and_h
         _ => panic!("第二条连接首条消息应为 NewWorkConn"),
     };
     assert_eq!(
-        work.privilege_key, "oidc-file-token-2",
+        work.privilege_key, token2,
         "工作连接必须像官方 SetNewWorkConn 一样重新从 tokenSource 取值"
     );
     assert!(work.timestamp > 0, "OIDC 工作连接也应带当前时间戳");
 
     // 3) 再轮换文件，心跳（HeartBeats scope）应现取 token3。
-    std::fs::write(&token_file, "oidc-file-token-3\n").expect("再次轮换 token");
+    let token3 = verifier.issue_token_for_test("alice");
+    std::fs::write(&token_file, format!("{token3}\n")).expect("再次轮换 token");
     let ping = read_ping(&mut ctrl).await;
     assert_eq!(
-        ping.privilege_key, "oidc-file-token-3",
+        ping.privilege_key, token3,
         "心跳必须像官方 SetPing 一样重新从 tokenSource 取值，而不是复用登录 token"
     );
     let _ = ctrl.send_msg(&FrpMessage::Pong(Default::default())).await;
@@ -316,7 +338,9 @@ async fn file_token_source_login_is_raw_bearer_and_refreshes_for_work_conn_and_h
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn exec_token_source_runs_once_per_login_and_uses_stdout_token() {
     let dir = TempDir::new("exec");
-    let (command, args, counter) = write_exec_source(dir.path());
+    let verifier = test_oidc_verifier();
+    let token = verifier.issue_token_for_test("alice");
+    let (command, args, counter) = write_exec_source(dir.path(), &token);
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind 假服务端");
@@ -329,9 +353,9 @@ async fn exec_token_source_runs_once_per_login_and_uses_stdout_token() {
     let cfg = write_config(dir.path(), port, &token_source, "", 60);
     let mut client = KillOnDrop(spawn_client(&cfg, true));
 
-    let (_ctrl, login) = accept_control(&listener).await;
+    let (_ctrl, login) = accept_control(&listener, &verifier).await;
     assert_eq!(
-        login.privilege_key, "exec-raw-token",
+        login.privilege_key, token,
         "exec tokenSource 的 stdout 必须作为原始 OIDC bearer token 发送"
     );
     assert_eq!(
@@ -348,7 +372,7 @@ async fn exec_token_source_runs_once_per_login_and_uses_stdout_token() {
 #[test]
 fn exec_token_source_startup_requires_allow_unsafe_before_running_command() {
     let dir = TempDir::new("unsafe-gate");
-    let (command, args, counter) = write_exec_source(dir.path());
+    let (command, args, counter) = write_exec_source(dir.path(), "gate-token");
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind 假服务端");
     let port = listener.local_addr().unwrap().port();
     let token_source = format!(

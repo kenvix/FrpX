@@ -96,16 +96,384 @@ fn has_dot_segment(path: &str) -> bool {
 // ---------------------------------------------------------------------------
 // 几种虚拟主机共用的解析 / 应答小工具
 // ---------------------------------------------------------------------------
+#[cfg(test)]
 fn basic_auth_user(parts: &HeadParts) -> Option<String> {
+    basic_auth_user_of(parts, "authorization")
+}
+
+/// 从指定认证头里解出 Basic Auth 的 `user:password` 原文。
+///
+/// 认证头名称不能写死：普通 origin-form 请求用 `Authorization`，而
+/// absolute-form（代理模式）与 CONNECT 用 `Proxy-Authorization`。官方
+/// `pkg/util/vhost/http.go` 的 `getRequestRouteUser` / `checkRouteAuthByRequest`
+/// 按 `req.URL.Host != ""` 区分这两条路径。
+fn basic_auth_credentials(parts: &HeadParts, header: &str) -> Option<String> {
     use base64::{engine::general_purpose::STANDARD, Engine as _};
-    let raw = parts.get("authorization")?;
+    let raw = parts.get(header)?;
     let (scheme, value) = raw.split_once(' ')?;
     if !scheme.eq_ignore_ascii_case("basic") {
         return None;
     }
     let decoded = STANDARD.decode(value.trim().as_bytes()).ok()?;
-    let text = String::from_utf8(decoded).ok()?;
-    Some(text.split(':').next().unwrap_or("").to_string())
+    String::from_utf8(decoded).ok()
+}
+
+fn basic_auth_user_of(parts: &HeadParts, header: &str) -> Option<String> {
+    let cred = basic_auth_credentials(parts, header)?;
+    Some(cred.split(':').next().unwrap_or("").to_string())
+}
+
+/// 用于 `routeByHTTPUser` 路由的用户名。
+///
+/// 官方 `getRequestRouteUser` 在代理模式下只看 `Proxy-Authorization`；但为了
+/// 让"只带了 Authorization 的旧客户端"仍命中路由并拿到 407（而不是 404），
+/// 它在**缺少** `Proxy-Authorization` 时回退到 `Authorization` 的用户名。
+/// 如果 `Proxy-Authorization` 存在但值不合法，则不回退。
+fn request_auth_user(parts: &HeadParts, proxy_style: bool) -> Option<String> {
+    if proxy_style {
+        if parts.get("proxy-authorization").is_some() {
+            return basic_auth_user_of(parts, "proxy-authorization");
+        }
+        return basic_auth_user_of(parts, "authorization");
+    }
+    basic_auth_user_of(parts, "authorization")
+}
+
+/// 认证失败应答：代理模式回 407 + Proxy-Authenticate，直连模式回 401 +
+/// WWW-Authenticate。状态码与挑战头对齐官方 `checkRouteAuthByRequest` 分支。
+fn auth_required_response(proxy_style: bool) -> Vec<u8> {
+    let (status, challenge, body) = if proxy_style {
+        (
+            "407 Proxy Authentication Required",
+            "Proxy-Authenticate: Basic realm=\"Restricted\"",
+            "Proxy Authentication Required\n",
+        )
+    } else {
+        (
+            "401 Unauthorized",
+            "WWW-Authenticate: Basic realm=\"Restricted\"",
+            "Unauthorized\n",
+        )
+    };
+    let mut out = format!(
+        "HTTP/1.1 {status}\r\n\
+         Content-Type: text/plain; charset=utf-8\r\n\
+         {challenge}\r\n\
+         X-Content-Type-Options: nosniff\r\n\
+         Content-Length: {}\r\n\
+         Connection: close\r\n\r\n",
+        body.len()
+    )
+    .into_bytes();
+    out.extend_from_slice(body.as_bytes());
+    out
+}
+
+fn bad_request_response() -> Vec<u8> {
+    custom_response(
+        "400 Bad Request",
+        "text/plain; charset=utf-8",
+        b"400 Bad Request",
+    )
+}
+
+/// 上游响应头超时：与 Go `httputil.ReverseProxy` 的 `ErrorHandler` 一致，
+/// 回 504 且不带正文（`WriteHeader(504)` 后由 net/http 补 `Content-Length: 0`）。
+fn gateway_timeout_response() -> Vec<u8> {
+    b"HTTP/1.1 504 Gateway Timeout\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+}
+
+/// 上游响应头是否每行都是合法的 `name: value`。
+///
+/// 公共 [`HeadParts::parse`] 对**请求**侧会静默跳过没有冒号的畸形行（兼容
+/// 真实世界的坏客户端）；但 Go 的 `net/http` Transport 读**响应**时把这种行
+/// 当作协议错误，`ReverseProxy.ErrorHandler` 会回 404。响应侧由此单独校验。
+fn response_header_lines_valid(lines: &[String]) -> bool {
+    lines.iter().skip(1).all(|line| {
+        let Some((name, _)) = line.split_once(':') else {
+            return false;
+        };
+        let name = name.trim();
+        !name.is_empty()
+            && name.bytes().all(|b| {
+                b.is_ascii_alphanumeric()
+                    || matches!(
+                        b,
+                        b'!' | b'#'
+                            | b'$'
+                            | b'%'
+                            | b'&'
+                            | b'\''
+                            | b'*'
+                            | b'+'
+                            | b'-'
+                            | b'.'
+                            | b'^'
+                            | b'_'
+                            | b'`'
+                            | b'|'
+                            | b'~'
+                    )
+            })
+    })
+}
+
+fn parse_upstream_head(lines: &[String]) -> Result<HeadParts> {
+    if !response_header_lines_valid(lines) {
+        anyhow::bail!("上游响应头含畸形行（缺少冒号或非法头名）");
+    }
+    HeadParts::parse(lines)
+}
+
+/// 解析后的请求目标。
+///
+/// * `route_path` / `route_host` 用于路由查找（absolute-form 的 authority 优先
+///   于 Host 头，且路径不含 query，与 Go `req.URL.Host` / `req.URL.Path` 一致）；
+/// * `proxy_style` 表示应按代理请求处理（认证头用 `Proxy-Authorization`，
+///   失败回 407）；
+/// * `new_start_line` / `new_host` 是转发给上游时对请求行与 Host 的修正。
+#[derive(Debug)]
+struct ParsedTarget {
+    route_path: String,
+    route_host: String,
+    proxy_style: bool,
+    new_start_line: Option<String>,
+    new_host: Option<String>,
+    /// absolute 目标的 `path?query`（不含 scheme/authority）。用于在
+    /// `hostHeaderRewrite` 生效时同步改写请求行里的 authority（官方实测
+    /// `hostHeaderRewrite` 会同时改 Host 与 absolute 目标的 host）。
+    absolute_path_query: Option<String>,
+}
+
+fn is_scheme(s: &str) -> bool {
+    let b = s.as_bytes();
+    !b.is_empty()
+        && b[0].is_ascii_alphabetic()
+        && b.iter()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(*c, b'+' | b'-' | b'.'))
+}
+
+fn percent_encoding_valid(s: &str) -> bool {
+    let b = s.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' {
+            if i + 2 >= b.len() || !b[i + 1].is_ascii_hexdigit() || !b[i + 2].is_ascii_hexdigit() {
+                return false;
+            }
+            i += 3;
+        } else {
+            i += 1;
+        }
+    }
+    true
+}
+
+fn percent_decode_lossy(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            let hi = (b[i + 1] as char).to_digit(16);
+            let lo = (b[i + 2] as char).to_digit(16);
+            if let (Some(hi), Some(lo)) = (hi, lo) {
+                out.push((hi * 16 + lo) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// 校验 authority 的端口部分（`""` 表示没写端口）。
+fn port_is_valid(port: &str) -> bool {
+    if port.is_empty() {
+        return true;
+    }
+    // Go 的 net/url 只要求端口是十进制数字，不检查 1..=65535；实测
+    // `http://host:65536/` 在官方 frps 上也能正常路由并原样转发。
+    port.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// 校验 absolute URI 的 authority（已去掉 userinfo）。
+///
+/// 正常域名/端口交给后续 `canonical_host`；这里只需拦住 Go `net/url` 会直接
+/// 判 400 的形态：非法端口、未闭合的 IPv6 方括号、多个裸冒号等。
+fn authority_is_valid(authority: &str) -> bool {
+    if authority.is_empty() {
+        return true;
+    }
+    if let Some(rest) = authority.strip_prefix('[') {
+        let Some(end) = rest.find(']') else {
+            return false;
+        };
+        let host = &rest[..end];
+        if host.is_empty() {
+            return false;
+        }
+        // `[zz]` 这类非 IPv6 内容 Go 会直接 400。允许 IPv6 zone（`%25eth0`）
+        // 形态，但 base address 必须是合法 IPv6。
+        let ip = host.split_once('%').map(|(ip, _)| ip).unwrap_or(host);
+        if ip.parse::<std::net::Ipv6Addr>().is_err() {
+            return false;
+        }
+        let after = &rest[end + 1..];
+        if after.is_empty() {
+            return true;
+        }
+        return after.strip_prefix(':').is_some_and(port_is_valid);
+    }
+    if authority.contains('[') || authority.contains(']') {
+        return false;
+    }
+    // 未加方括号的 IPv6（两个以上冒号）不是合法 host:port。
+    if authority.bytes().filter(|b| *b == b':').count() > 1 {
+        return false;
+    }
+    if let Some((host, port)) = authority.rsplit_once(':') {
+        if host.contains(':') || !port_is_valid(port) {
+            return false;
+        }
+    }
+    // Go 的 URL parser 拒绝的反斜杠 / 引号 / 尖括号等；普通 reg-name（含 `_`、
+    // `%xx` 转义）保留。控制字符已由起始行解析拒绝。
+    !authority.bytes().any(|b| {
+        matches!(
+            b,
+            b'\\' | b'"' | b'<' | b'>' | b'^' | b'`' | b'{' | b'|' | b'}'
+        )
+    })
+}
+
+/// 解析请求目标，按官方 Go `net/http` + `pkg/util/vhost/http.go` 的口径：
+///
+/// * origin-form（`/path?x=1`）原样路由、原样转发；Host 取 `Host` 头；
+/// * absolute-form（`http://host/path?x=1`）用 URL 的 authority 路由，忽略
+///   `Host` 头；转发时保留 absolute 目标（scheme 归一为 `http`、去掉 userinfo、
+///   `#` 按 Go 编码成 `%23`、缺 path 时补 `/`），并把 Host 改成 authority；
+/// * `http:///path` 这种 authority 为空的 absolute 目标按直连模式处理，转发时
+///   退回 origin-form，Host 仍取 `Host` 头（与官方实测一致）；
+/// * 其它带 scheme 但没有 `//` 的目标（如 `host:443`）是 opaque URI：按官方
+///   Rewrite 的行为只把 opaque 部分作为请求目标转发，路由 host 取 Host 头。
+///
+/// 返回值里的 `route_path` 对 absolute/opaque 是 percent-decode 后的路径
+/// （Go `URL.Path`）；query 不参与 locations 前缀匹配。
+fn parse_request_target(req: &HeadParts) -> Result<ParsedTarget, &'static str> {
+    let target = req.start_token(1).unwrap_or("");
+    let method = req.start_token(0).unwrap_or("");
+    let version = req.start_token(2).unwrap_or("");
+    let host_header = req.get("host").map(canonical_host).unwrap_or_default();
+
+    let Some((scheme, _after_scheme)) = target.split_once(':') else {
+        if !percent_encoding_valid(target) {
+            return Err("invalid URL escape");
+        }
+        return Ok(ParsedTarget {
+            route_path: target.to_string(),
+            route_host: host_header,
+            proxy_style: false,
+            new_start_line: None,
+            new_host: None,
+            absolute_path_query: None,
+        });
+    };
+    if !is_scheme(scheme) {
+        if !percent_encoding_valid(target) {
+            return Err("invalid URL escape");
+        }
+        return Ok(ParsedTarget {
+            route_path: target.to_string(),
+            route_host: host_header,
+            proxy_style: false,
+            new_start_line: None,
+            new_host: None,
+            absolute_path_query: None,
+        });
+    }
+
+    // Go 对请求行里的 `#` 按 URL fragment 处理会把 `Fragment` 去掉，但实测
+    // 上游收到的是 `%23frag`（路径的一部分）；统一先编码成 `%23`，后续路径、
+    // 转发目标都按这个形态处理。
+    let encoded_fragment = target.replace('#', "%23");
+    let Some(authority_and_rest) = encoded_fragment.strip_prefix(&format!("{scheme}://")) else {
+        // opaque URI：`scheme:opaque`。Go 的 Rewrite 把 scheme 改成 http 后，
+        // URL.RequestURI() 只剩下 opaque 部分（实测 `GET host:443` -> `GET 443`）。
+        let opaque = target.split_once(':').map(|(_, r)| r).unwrap_or("");
+        if !percent_encoding_valid(opaque) {
+            return Err("invalid URL escape");
+        }
+        return Ok(ParsedTarget {
+            route_path: "/".to_string(),
+            route_host: host_header,
+            proxy_style: false,
+            new_start_line: Some(format!("{method} {opaque} {version}")),
+            new_host: None,
+            absolute_path_query: None,
+        });
+    };
+
+    let (authority_raw, path_query_raw) = match authority_and_rest.find(['/', '?']) {
+        Some(i) => (&authority_and_rest[..i], &authority_and_rest[i..]),
+        None => (authority_and_rest, ""),
+    };
+    // userinfo 不进入上游目标，也不进入 Host（官方实测 `http://alice@demo/...`
+    // 上游收到 `http://demo/...`、Host demo）。
+    let authority = authority_raw
+        .rsplit_once('@')
+        .map(|(_, host)| host)
+        .unwrap_or(authority_raw);
+    if !percent_encoding_valid(authority) {
+        return Err("invalid URL escape");
+    }
+    if !authority_is_valid(authority) {
+        return Err("invalid URI for request");
+    }
+    if !percent_encoding_valid(path_query_raw) {
+        return Err("invalid URL escape");
+    }
+
+    // Go 的 URL.RequestURI() 对无 path 的 absolute URI 会补 "/"；只有 query 时
+    // 变成 `/?query`。保留 query 原样、authority 的原始大小写。
+    let path_query = if path_query_raw.is_empty() {
+        "/".to_string()
+    } else if path_query_raw.starts_with('?') {
+        format!("/{path_query_raw}")
+    } else {
+        path_query_raw.to_string()
+    };
+    let path_only = path_query.split('?').next().unwrap_or("/");
+    let decoded_path = percent_decode_lossy(path_only);
+    let route_path = if decoded_path.is_empty() {
+        "/".to_string()
+    } else {
+        decoded_path
+    };
+
+    if authority.is_empty() {
+        // `http:///path`：URL.Host 为空 ⇒ 官方按直连处理（Authorization），
+        // 转发时是 origin-form；Host 仍来自 Host 头。
+        return Ok(ParsedTarget {
+            route_path,
+            route_host: host_header,
+            proxy_style: false,
+            new_start_line: Some(format!("{method} {path_query} {version}")),
+            new_host: None,
+            absolute_path_query: None,
+        });
+    }
+
+    Ok(ParsedTarget {
+        route_path,
+        route_host: canonical_host(authority),
+        proxy_style: true,
+        new_start_line: Some(format!("{method} http://{authority}{path_query} {version}")),
+        new_host: Some(authority.to_string()),
+        absolute_path_query: Some(path_query),
+    })
 }
 
 pub(super) fn simple_response(status: &str, body: &str) -> Vec<u8> {
@@ -189,6 +557,44 @@ where
                 return Ok(());
             }
         };
+        let method = req.start_token(0).unwrap_or("").to_string();
+        let is_connect = method.eq_ignore_ascii_case("CONNECT");
+        let request_version = req.start_token(2).unwrap_or("").to_string();
+
+        // Go net/http 在 HTTP/1.1 上要求必须出现 Host 头（absolute-form 也
+        // 不能免掉），缺失时直接 400。重复 Host 头同样是 400。
+        let host_headers = req.count("host");
+        if host_headers > 1 {
+            debug!(%peer, "HTTP 请求包含多个 Host 头，回 400");
+            visitor_out.write_all(&bad_request_response()).await?;
+            return Ok(());
+        }
+        if host_headers == 0 && request_version.eq_ignore_ascii_case("HTTP/1.1") {
+            debug!(%peer, "HTTP/1.1 请求缺少 Host 头，回 400");
+            visitor_out
+                .write_all(&simple_response(
+                    "400 Bad Request: missing required Host header",
+                    "400 Bad Request: missing required Host header",
+                ))
+                .await?;
+            return Ok(());
+        }
+
+        // CONNECT 是 authority-form；其余请求按 origin/absolute/opaque 解析。
+        // 解析失败（非法转义、非法端口、畸形 authority 等）与 Go net/http 一样
+        // 在进入路由/鉴权前就回 400。
+        let parsed_target = if is_connect {
+            None
+        } else {
+            match parse_request_target(&req) {
+                Ok(target) => Some(target),
+                Err(reason) => {
+                    debug!(%peer, reason, "HTTP 请求目标非法，回 400");
+                    visitor_out.write_all(&bad_request_response()).await?;
+                    return Ok(());
+                }
+            }
+        };
 
         // ---- `Expect: 100-continue` ----
         //
@@ -218,15 +624,16 @@ where
         // 判断与 `to_bytes` 转发出去的起始行保证逐 token 一致（旧代码用
         // Unicode `split_whitespace`，裸 LF / NBSP 等空白能让路由只看
         // `/public`、后端却收到 `/public/../admin`）。
-        let method = req.start_token(0).unwrap_or("").to_string();
-        let is_connect = method.eq_ignore_ascii_case("CONNECT");
         // CONNECT 的请求行是 authority-form（`host:port`），不是路径。
         // 路由时把它当成 `/`，域名取 authority；否则 `locations = ["/"]`
         // 的普通 HTTP 代理会匹配不到，客户端只会看到 405。
         let path = if is_connect {
             "/".to_string()
         } else {
-            req.start_token(1).unwrap_or("/").to_string()
+            parsed_target
+                .as_ref()
+                .map(|target| target.route_path.clone())
+                .unwrap_or_else(|| "/".to_string())
         };
         // `Host` 头里可能带端口，也可能写成 IPv6 的 `[::1]:8080`。
         // 原先直接 `split(':').next()` —— 对 IPv6 会切出一个孤零零的 `[`，
@@ -244,9 +651,16 @@ where
                 authority
             }
         } else {
-            req.get("host").map(canonical_host).unwrap_or_default()
+            parsed_target
+                .as_ref()
+                .map(|target| target.route_host.clone())
+                .unwrap_or_default()
         };
-        let auth_user = basic_auth_user(&req);
+        let proxy_style = is_connect
+            || parsed_target
+                .as_ref()
+                .is_some_and(|target| target.proxy_style);
+        let auth_user = request_auth_user(&req, proxy_style);
         let visitor_keep_alive = wants_keep_alive(&req);
 
         // 带 dot-segment 的路径直接拒绝。
@@ -287,24 +701,19 @@ where
         // 风险等级低，但没有理由留一处 `==` 比密钥的路径 ——
         // 逐字节比较会通过响应耗时泄露前缀，攻击者可据此逐位猜。
         if !route.http_user.is_empty() || !route.http_pwd.is_empty() {
-            let raw = req.get("authorization").unwrap_or("");
             let expect = format!("{}:{}", route.http_user, route.http_pwd);
-            use base64::{engine::general_purpose::STANDARD, Engine as _};
-            let given = raw
-                .split_once(' ')
-                .and_then(|(_, v)| STANDARD.decode(v.trim().as_bytes()).ok())
-                .and_then(|b| String::from_utf8(b).ok())
-                .unwrap_or_default();
+            // 与官方一致：absolute-form / CONNECT 是代理模式，只认
+            // Proxy-Authorization；origin-form 只认 Authorization。
+            let header = if proxy_style {
+                "proxy-authorization"
+            } else {
+                "authorization"
+            };
+            let given = basic_auth_credentials(&req, header).unwrap_or_default();
             let ok = constant_time_eq(&given, &expect);
             if !ok {
                 visitor_out
-                    .write_all(
-                        "HTTP/1.1 401 Unauthorized\r\n\
-                         WWW-Authenticate: Basic realm=\"frp\"\r\n\
-                         Content-Length: 0\r\n\
-                         Connection: close\r\n\r\n"
-                            .as_bytes(),
-                    )
+                    .write_all(&auth_required_response(proxy_style))
                     .await?;
                 return Ok(());
             }
@@ -507,6 +916,32 @@ where
             }
         }
 
+        // absolute/opaque 目标的请求行与 Host 已在上游侧验证过：
+        // * 转发目标保留 absolute-form（scheme 归一为 http，缺 path 补 `/`），
+        //   与官方 frps 实测一致 —— 不能简单剥成 origin-form；
+        // * absolute 的 authority 覆盖客户端 Host。此处在 `rewrite_host` 之前，
+        //   所以显式 `hostHeaderRewrite` 仍然优先。
+        if let Some(target) = &parsed_target {
+            // 官方实测：`hostHeaderRewrite` 不仅改 Host，也会把 absolute-form
+            // 请求行里的 authority 一起改写成 rewrite 值（路径/query 不变）。
+            // origin-form（含 `http:///path` 归一后的形态）只改 Host。
+            let rewritten_line = if !route.rewrite_host.is_empty() {
+                target.absolute_path_query.as_ref().map(|path_query| {
+                    format!(
+                        "{method} http://{}{path_query} {request_version}",
+                        route.rewrite_host
+                    )
+                })
+            } else {
+                None
+            };
+            if let Some(start_line) = rewritten_line.as_ref().or(target.new_start_line.as_ref()) {
+                req.start_line = start_line.clone();
+            }
+            if let Some(host) = &target.new_host {
+                req.set("host", host);
+            }
+        }
         if !route.rewrite_host.is_empty() {
             req.set("host", &route.rewrite_host);
         }
@@ -538,7 +973,7 @@ where
         // 等待时长由服务端 `userConnTimeout`（默认 10 秒）决定；
         // 同时受 `max_pending_per_client`（待配对队列上限）约束。
         if is_connect {
-            return forward_connect(io, visitor_out, &req, &route, peer, &registry).await;
+            return forward_connect(io, visitor_out, &req, &route, peer, &registry, &opts).await;
         }
         let forward_meta = HttpForwardMeta {
             peer,
@@ -546,6 +981,7 @@ where
             is_head: method == "HEAD",
             http_timeout: opts.http_timeout,
             registry: &registry,
+            opts: &opts,
         };
         match forward_http_request(&mut io, &mut visitor_out, &req, &route, &forward_meta).await? {
             ForwardOutcome::KeepAlive(keep_alive) => {
@@ -583,6 +1019,7 @@ async fn forward_connect<S>(
     route: &VhostRoute,
     peer: SocketAddr,
     registry: &Arc<Registry>,
+    opts: &VhostOpts,
 ) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + 'static,
@@ -600,15 +1037,13 @@ where
             return Ok(());
         }
         WorkConnWait::Unavailable => {
-            visitor_out
-                .write_all(&simple_response("502 Bad Gateway", "等待工作连接超时\n"))
-                .await?;
+            visitor_out.write_all(&not_found_response(opts)).await?;
             return Ok(());
         }
     };
     let mut work_conn: FrpConn = work.conn;
     // dst_addr 留给 PROXY protocol 用，普通转发不能下发（见 HTTPS 分支的说明）
-    work_conn
+    if let Err(e) = work_conn
         .send_msg(&FrpMessage::StartWorkConn(StartWorkConn {
             proxy_name: route.proxy_name.clone(),
             src_addr: peer.ip().to_string(),
@@ -616,7 +1051,11 @@ where
             ..Default::default()
         }))
         .await
-        .context("发送 StartWorkConn 失败")?;
+    {
+        debug!(%peer, proxy = %route.proxy_name, "向工作连接发送 StartWorkConn 失败，回 404：{e:#}");
+        visitor_out.write_all(&not_found_response(opts)).await?;
+        return Ok(());
+    }
 
     registry.metrics().http_requests.inc();
     let _guard = ConnGuard::for_proxy(registry, &route.proxy_name, route.kind.label());
@@ -679,6 +1118,7 @@ struct HttpForwardMeta<'a> {
     is_head: bool,
     http_timeout: Option<Duration>,
     registry: &'a Arc<Registry>,
+    opts: &'a VhostOpts,
 }
 
 // ---------------------------------------------------------------------------
@@ -1322,12 +1762,14 @@ where
 }
 
 /// 拿一条**新的**工作连接：`wait_work_conn` → `StartWorkConn` → 按代理标志
-/// 包装成 HTTP 上游流。等不到工作连接时直接给访客写 503/502 并返回 `None`。
+/// 包装成 HTTP 上游流。待配对队列满时写 503、等不到工作连接时按上游失败写
+/// 404（与官方 `ReverseProxy.ErrorHandler` 一致）并返回 `None`。
 async fn acquire_fresh_upstream<S>(
     route: &VhostRoute,
     peer: SocketAddr,
     registry: &Arc<Registry>,
     visitor_out: &mut WriteHalf<S>,
+    opts: &VhostOpts,
 ) -> Result<Option<Upstream>>
 where
     S: AsyncWrite + Unpin,
@@ -1345,9 +1787,7 @@ where
             return Ok(None);
         }
         WorkConnWait::Unavailable => {
-            visitor_out
-                .write_all(&simple_response("502 Bad Gateway", "等待工作连接超时\n"))
-                .await?;
+            visitor_out.write_all(&not_found_response(opts)).await?;
             return Ok(None);
         }
     };
@@ -1420,7 +1860,7 @@ where
                     continue;
                 }
             }
-            match acquire_fresh_upstream(route, peer, registry, visitor_out).await? {
+            match acquire_fresh_upstream(route, peer, registry, visitor_out, meta.opts).await? {
                 Some(up) => break up,
                 None => return Ok(ForwardOutcome::KeepAlive(false)),
             }
@@ -1463,16 +1903,16 @@ where
             }
             ForwardAttempt::Stale => {
                 // 无请求体的 POST 等非幂等请求可能已经被后端执行过；此时宁可直接
-                // 回 502，也不能把同一条请求头再发给新工作连接造成重复副作用。
+                // 回 404，也不能把同一条请求头再发给新工作连接造成重复副作用。
                 if from_pool && retry_left > 0 && stale_retry_is_safe(req, req_has_body) {
                     retry_left -= 1;
                     fresh_only = true;
                     debug!(%peer, proxy = %route.proxy_name, "复用连接失效，换新工作连接重试一次");
                     continue;
                 }
-                // 防御：新连接不应返回 Stale；真出现时给访客一个明确的 502。
+                // 防御：新连接不应返回 Stale；真出现时按上游失败处理（404）。
                 visitor_out
-                    .write_all(&simple_response("502 Bad Gateway", "后端连接失效\n"))
+                    .write_all(&not_found_response(meta.opts))
                     .await?;
                 return Ok(ForwardOutcome::KeepAlive(false));
             }
@@ -1504,6 +1944,7 @@ where
         visitor_keep_alive,
         is_head,
         http_timeout,
+        opts,
         ..
     } = *meta;
     let up = &mut upstream.read;
@@ -1524,7 +1965,12 @@ where
             debug!(%peer, "复用连接写请求头失败，重试新连接：{e}");
             return Ok(ForwardAttempt::Stale);
         }
-        return Err(e.into());
+        debug!(%peer, "向新上游写请求头失败，按上游失败回 404：{e}");
+        visitor_out.write_all(&not_found_response(opts)).await?;
+        return Ok(ForwardAttempt::Done {
+            keep_alive: false,
+            reusable: false,
+        });
     }
 
     let mut early_response = false;
@@ -1596,7 +2042,14 @@ where
                         head_ready = true;
                         resp_lines = None;
                     }
-                    Err(e) => return Err(e),
+                    Err(e) => {
+                        debug!(%peer, "读新上游响应头失败（请求体尚未消费），回 404：{e:#}");
+                        visitor_out.write_all(&not_found_response(opts)).await?;
+                        return Ok(ForwardAttempt::Done {
+                            keep_alive: false,
+                            reusable: false,
+                        });
+                    }
                 }
             }
             r = &mut req_body => {
@@ -1636,12 +2089,12 @@ where
     // 请求体传完后（或本来就没有请求体）才启动 `vhostHTTPTimeout` 计时：
     // 慢上传期间后端在等请求体是正常的，不能被响应头超时误杀。
     // `vhostHTTPTimeout` 卡的是"连上了却不回响应头"（进程卡死、死循环），
-    // 超时回 502，与 Go `httputil.ReverseProxy` 对 `ResponseHeaderTimeout`
-    // 的处理一致（也是 502，不是 504）。
+    // 超时回 504（空正文），与 Go `httputil.ReverseProxy` 的 `ErrorHandler`
+    // 对 `ResponseHeaderTimeout`（`net.Error.Timeout()`）的处理一致。
     //
     // 1xx 可以有多份：这里的 `vhostHTTPTimeout` 对齐 Go `ResponseHeaderTimeout`
     // 的**总预算**语义 —— 从开始等最终响应头起计时，后续每读一份 1xx 都消耗
-    // 同一份预算（而不是每份都重新计满）；后端无限发 1xx 也会在超时后回 502。
+    // 同一份预算（而不是每份都重新计满）；后端无限发 1xx 也会在超时后回 504。
     // Go 1.24+ 对经 `Got1xxResponse` 交付的 1xx 不设数量上限（只受单个响应头
     // 大小与这份超时预算约束），这里同样不设计数上限。
     let mut resp_head_deadline: Option<tokio::time::Instant> = None;
@@ -1654,9 +2107,7 @@ where
                     Ok(r) => r,
                     Err(_) => {
                         debug!(%peer, "等待内网服务响应头超时（{} 秒）", t.as_secs());
-                        visitor_out
-                            .write_all(&simple_response("502 Bad Gateway", "内网服务响应超时\n"))
-                            .await?;
+                        visitor_out.write_all(&gateway_timeout_response()).await?;
                         return Ok(ForwardAttempt::Done {
                             keep_alive: false,
                             reusable: false,
@@ -1672,7 +2123,14 @@ where
                 debug!(%peer, "复用连接读响应头失败，重试新连接：{e:#}");
                 return Ok(ForwardAttempt::Stale);
             }
-            Err(e) => return Err(e),
+            Err(e) => {
+                debug!(%peer, "读新上游响应头失败，回 404：{e:#}");
+                visitor_out.write_all(&not_found_response(opts)).await?;
+                return Ok(ForwardAttempt::Done {
+                    keep_alive: false,
+                    reusable: false,
+                });
+            }
         };
         if resp_lines.is_none() && from_pool && !req_has_body {
             debug!(%peer, "复用连接未返回响应即关闭，重试新连接");
@@ -1680,15 +2138,23 @@ where
         }
     }
     let Some(resp_lines) = resp_lines else {
-        visitor_out
-            .write_all(&simple_response("502 Bad Gateway", "内网服务没有响应\n"))
-            .await?;
+        visitor_out.write_all(&not_found_response(opts)).await?;
         return Ok(ForwardAttempt::Done {
             keep_alive: false,
             reusable: false,
         });
     };
-    let mut resp = HeadParts::parse(&resp_lines)?;
+    let mut resp = match parse_upstream_head(&resp_lines) {
+        Ok(resp) => resp,
+        Err(e) => {
+            debug!(%peer, "上游响应头非法，回 404：{e:#}");
+            visitor_out.write_all(&not_found_response(opts)).await?;
+            return Ok(ForwardAttempt::Done {
+                keep_alive: false,
+                reusable: false,
+            });
+        }
+    };
 
     // ---- 1xx 中间响应：逐份转发后继续读最终响应 ----
     //
@@ -1710,7 +2176,7 @@ where
     //     （`reusable` 用最终响应的 `informational`，1xx 本身绝不入池）；
     //   * 1xx 不设数量上限（Go 1.24+ 对经 `Got1xxResponse` 交付的 1xx 不再有
     //     5 份上限），但每读一份 1xx 都消耗**同一份** `vhostHTTPTimeout` 总
-    //     预算（见上面的 `resp_head_deadline`），所以无限 1xx 也会超时回 502。
+    //     预算（见上面的 `resp_head_deadline`），所以无限 1xx 也会超时回 504。
     //
     // 请求体可能还没转发完：之后每次读下一份响应头都要继续与 `req_body`
     // 并发推进（`req_body` 是 pinned future，不 poll 不会前进），否则「先回
@@ -1733,12 +2199,7 @@ where
         // 逐跳头、去掉 1xx 上不该出现的 framing 头。
         if let Err(why) = nfrp_common::http_relay::validate_response_framing(&resp) {
             warn!(%peer, proxy = %route.proxy_name, "1xx 响应 framing 不合法，拒绝转发：{why}");
-            visitor_out
-                .write_all(&simple_response(
-                    "502 Bad Gateway",
-                    "内网服务返回的响应报头不合法（framing 走私风险）\n",
-                ))
-                .await?;
+            visitor_out.write_all(&not_found_response(opts)).await?;
             return Ok(ForwardAttempt::Done {
                 keep_alive: false,
                 reusable: false,
@@ -1850,9 +2311,7 @@ where
                     // 因此每次读之前显式检查总预算是否已耗尽。
                     if tokio::time::Instant::now() >= deadline {
                         debug!(%peer, "等待内网服务最终响应头超时（{} 秒）", t.as_secs());
-                        visitor_out
-                            .write_all(&simple_response("502 Bad Gateway", "内网服务响应超时\n"))
-                            .await?;
+                        visitor_out.write_all(&gateway_timeout_response()).await?;
                         return Ok(ForwardAttempt::Done {
                             keep_alive: false,
                             reusable: false,
@@ -1862,12 +2321,7 @@ where
                         Ok(r) => r,
                         Err(_) => {
                             debug!(%peer, "等待内网服务最终响应头超时（{} 秒）", t.as_secs());
-                            visitor_out
-                                .write_all(&simple_response(
-                                    "502 Bad Gateway",
-                                    "内网服务响应超时\n",
-                                ))
-                                .await?;
+                            visitor_out.write_all(&gateway_timeout_response()).await?;
                             return Ok(ForwardAttempt::Done {
                                 keep_alive: false,
                                 reusable: false,
@@ -1890,24 +2344,17 @@ where
             };
         };
         let Some(next_lines) = next_lines else {
-            visitor_out
-                .write_all(&simple_response("502 Bad Gateway", "内网服务没有响应\n"))
-                .await?;
+            visitor_out.write_all(&not_found_response(opts)).await?;
             return Ok(ForwardAttempt::Done {
                 keep_alive: false,
                 reusable: false,
             });
         };
-        resp = match HeadParts::parse(&next_lines) {
+        resp = match parse_upstream_head(&next_lines) {
             Ok(r) => r,
             Err(e) => {
-                warn!(%peer, proxy = %route.proxy_name, "1xx 后的响应头非法，回 502：{e:#}");
-                visitor_out
-                    .write_all(&simple_response(
-                        "502 Bad Gateway",
-                        "内网服务返回的响应报头不合法\n",
-                    ))
-                    .await?;
+                warn!(%peer, proxy = %route.proxy_name, "1xx 后的响应头非法，回 404：{e:#}");
+                visitor_out.write_all(&not_found_response(opts)).await?;
                 return Ok(ForwardAttempt::Done {
                     keep_alive: false,
                     reusable: false,
@@ -1926,18 +2373,14 @@ where
     // * D7-2 = 响应侧**根本没有校验**。
     //
     // 两者都会导致下游连接去同步（不同实现取不同的响应边界）⇒ 走私/投毒。
-    // 修法一致：**失败关闭**，回 502 而不是猜。
+    // 修法一致：**失败关闭**，按上游响应非法回 404 而不是猜（与 Go Transport
+    // 返回 malformed response 后 ErrorHandler 的 not-found 分支一致）。
     //
     // 注意顺序：必须在**剥逐跳头之前**校验 —— 因为 `Connection` 里点名的
     // 头会被剥掉，而 framing 判定要看到原始报头。
     if let Err(why) = nfrp_common::http_relay::validate_response_framing(&resp) {
         warn!(%peer, proxy = %route.proxy_name, "响应 framing 不合法，拒绝转发：{why}");
-        visitor_out
-            .write_all(&simple_response(
-                "502 Bad Gateway",
-                "内网服务返回的响应报头不合法（framing 走私风险）\n",
-            ))
-            .await?;
+        visitor_out.write_all(&not_found_response(opts)).await?;
         return Ok(ForwardAttempt::Done {
             keep_alive: false,
             reusable: false,
@@ -3064,7 +3507,7 @@ mod tests {
     /// 造法：先往客户端的空闲池里塞一条工作连接（另一端攥在测试手里、
     /// 故意什么都不回），再让 `handle_http` 去用它。
     #[tokio::test]
-    async fn http_等响应头超时会回_502() {
+    async fn http_等响应头超时会回_504() {
         let registry = Arc::new(Registry::unlimited());
         let client = dummy_client("run-timeout");
         let (up_srv, _up_cli) = duplex(64 * 1024);
@@ -3117,8 +3560,64 @@ mod tests {
             .expect("上游一直不回，服务端必须在超时后自己回一个应答，而不是挂死")
             .unwrap();
         let text = String::from_utf8_lossy(&buf[..n]).to_string();
-        assert!(text.starts_with("HTTP/1.1 502 Bad Gateway"), "实际：{text}");
-        assert!(text.contains("响应超时"), "实际：{text}");
+        assert!(
+            text.starts_with("HTTP/1.1 504 Gateway Timeout"),
+            "实际：{text}"
+        );
+        // 官方 WriteHeader(504) 不带正文，net/http 补 Content-Length: 0。
+        assert!(
+            text.to_ascii_lowercase().contains("content-length: 0"),
+            "{text}"
+        );
+        assert!(text.ends_with("\r\n\r\n"), "504 不应带正文：{text:?}");
+        let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+    }
+
+    /// 上游连接失败走 `ReverseProxy.ErrorHandler` 的 not-found 分支：配了
+    /// `custom404Page` 时必须返回自定义页面（不只是无路由的 404 用）。
+    #[tokio::test]
+    async fn 上游连接失败时使用自定义404页面() {
+        let registry = Arc::new(Registry::unlimited());
+        let client = dummy_client("run-custom404-upstream-error");
+        let (up_srv, mut up_cli) = duplex(64 * 1024);
+        client.submit_work(crate::pool::WorkItem::new(FrpConn::new(
+            Box::pin(up_srv),
+            nfrp_common::frp::WireVersion::V1,
+        )));
+        let table = Arc::new(table_with(vec![route_of(
+            &client,
+            "web",
+            "a.example.com",
+            &["/"],
+        )]));
+        let opts = VhostOpts::new(VhostKind::Http, false)
+            .with_timeout(Some(Duration::from_secs(5)))
+            .with_not_found_page(Some(Arc::new(b"CUSTOM-404-PAGE".to_vec())));
+        let (mut visitor, srv) = duplex(64 * 1024);
+        let task = tokio::spawn(async move {
+            handle_http(
+                srv,
+                SocketAddr::from(([127, 0, 0, 1], 5000)),
+                table,
+                0,
+                opts,
+                registry,
+            )
+            .await
+        });
+
+        visitor
+            .write_all(b"GET / HTTP/1.1\r\nHost: a.example.com\r\n\r\n")
+            .await
+            .unwrap();
+        // 后端收到请求后不返回任何响应就关闭 —— 与 dial/connect 失败的线形态一致。
+        read_until(&mut up_cli, b"\r\n\r\n", "上游收到请求").await;
+        drop(up_cli);
+        let got = read_until(&mut visitor, b"CUSTOM-404-PAGE", "上游失败返回自定义 404").await;
+        let text = String::from_utf8_lossy(&got);
+        assert!(text.starts_with("HTTP/1.1 404 Not Found"), "{text}");
+        assert!(text.contains("Content-Type: text/html"), "{text}");
+        assert!(text.contains("Connection: close"), "{text}");
         let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
     }
 
@@ -3733,15 +4232,15 @@ mod tests {
         );
         let _ = tokio::time::timeout(Duration::from_secs(2), second_task).await;
 
-        // 第一条等满 userConnTimeout 后回既有 502，并归还没配对名额。
+        // 第一条等满 userConnTimeout 后按上游失败回 404，并归还没配对名额。
         let n = tokio::time::timeout(Duration::from_secs(4), first_visitor.read(&mut buf))
             .await
-            .expect("首条请求应在 userConnTimeout 后收到 502")
+            .expect("首条请求应在 userConnTimeout 后收到 404")
             .unwrap();
         let text = String::from_utf8_lossy(&buf[..n]).to_string();
         assert!(
-            text.starts_with("HTTP/1.1 502 Bad Gateway"),
-            "等待超时应保持原有 502，实际：{text}"
+            text.starts_with("HTTP/1.1 404 Not Found"),
+            "等待工作连接超时是非超时类上游错误，应回 404，实际：{text}"
         );
         let _ = tokio::time::timeout(Duration::from_secs(2), first_task).await;
     }
@@ -4244,7 +4743,7 @@ mod tests {
     ///
     /// Round 11 探针里，官方 frps 0.72.1 对同一访客 socket 的两条后续 GET
     /// backend accepts = 0（复用了已建立的连接），NFRP 基线是 2。这里只预置
-    /// 一条工作连接：第二条请求若不复用，就会等到 `userConnTimeout` 后回 502。
+    /// 一条工作连接：第二条请求若不复用，就会等到 `userConnTimeout` 后回 404。
     #[tokio::test]
     async fn keep_alive_两条请求只消耗一条工作连接_accept_count为1() {
         let registry = Arc::new(Registry::unlimited());
@@ -4472,7 +4971,7 @@ mod tests {
     }
 
     /// 回归：复用的空闲连接若已被后端关闭（FIN），第二条请求必须自动换一条
-    /// 新工作连接重试成功，而不是把 stale 连接上的 EOF 当 502 回给访客。
+    /// 新工作连接重试成功，而不是把 stale 连接上的 EOF 当 404 回给访客。
     #[tokio::test]
     async fn 复用连接被后端关闭后_自动换新工作连接重试() {
         let registry = Arc::new(Registry::unlimited());
@@ -4585,10 +5084,10 @@ mod tests {
 
     /// Round 21 extra 核心回归：复用连接上的无请求体 POST 已经完整送达请求
     /// 头（后端可能已执行 `/charge` 的副作用），在回响应头前连接断开时，
-    /// **不能**把同一条 POST 重放到新 work-conn；应直接回 502，且第二条
+    /// **不能**把同一条 POST 重放到新 work-conn；应直接回 404，且第二条
     /// 工作连接保持空闲。
     #[tokio::test]
-    async fn 无请求体_post_复用连接收到头后断开_不重放并回_502() {
+    async fn 无请求体_post_复用连接收到头后断开_不重放并回_404() {
         let registry = Arc::new(Registry::unlimited());
         let client = dummy_client("run-pool-bodyless-post-no-replay");
         let (up1_srv, mut up1_cli) = duplex(64 * 1024);
@@ -4620,15 +5119,15 @@ mod tests {
 
         let resp2 = read_until(
             &mut visitor,
-            "后端连接失效".as_bytes(),
-            "访客收到不重放的 502",
+            "404 Not Found".as_bytes(),
+            "访客收到不重放的 404",
         )
         .await;
         let text = String::from_utf8_lossy(&resp2);
-        assert!(text.starts_with("HTTP/1.1 502 Bad Gateway"), "{text}");
+        assert!(text.starts_with("HTTP/1.1 404 Not Found"), "{text}");
         assert!(
             text.to_ascii_lowercase().contains("connection: close"),
-            "不重试的 502 必须关闭访客连接：{text}"
+            "不重试的 404 必须关闭访客连接：{text}"
         );
         let joined = tokio::time::timeout(Duration::from_secs(2), task)
             .await
@@ -4807,10 +5306,10 @@ mod tests {
     }
 
     /// Round 21 extra 回归：带请求体的 POST 已经把请求体送到旧连接后，连接才
-    /// 断开 —— 此时请求体已被消费、无法重放，必须回 502 而不是再打一次后端；
+    /// 断开 —— 此时请求体已被消费、无法重放，必须回 404 而不是再打一次后端；
     /// 新工作连接保持空闲。
     #[tokio::test]
-    async fn 带请求体_post_复用连接在请求体送达后断开_不重放并回_502() {
+    async fn 带请求体_post_复用连接在请求体送达后断开_不重放并回_404() {
         let registry = Arc::new(Registry::unlimited());
         let client = dummy_client("run-pool-body-post-no-replay-after-body");
         let (up1_srv, mut up1_cli) = duplex(64 * 1024);
@@ -4839,12 +5338,12 @@ mod tests {
 
         let resp2 = read_until(
             &mut visitor,
-            "内网服务没有响应".as_bytes(),
-            "访客收到不重放的 502",
+            "404 Not Found".as_bytes(),
+            "访客收到不重放的 404",
         )
         .await;
         let text = String::from_utf8_lossy(&resp2);
-        assert!(text.starts_with("HTTP/1.1 502 Bad Gateway"), "{text}");
+        assert!(text.starts_with("HTTP/1.1 404 Not Found"), "{text}");
         let joined = tokio::time::timeout(Duration::from_secs(2), task)
             .await
             .expect("不重放后访客处理任务应及时结束");
@@ -5743,7 +6242,7 @@ mod tests {
 
         // 第二条请求必须复用**最终 200 之后**才入池的同一条上游连接。测试只
         // 预置了一条工作连接：若 103 之后就错误入池 / 根本没入池，这里会读到
-        // 错位数据或等 userConnTimeout 后回 502。
+        // 错位数据或等 userConnTimeout 后回 404。
         visitor
             .write_all(b"GET /two HTTP/1.1\r\nHost: a.example.com\r\n\r\n")
             .await
@@ -5836,7 +6335,7 @@ mod tests {
     /// 101 Switching Protocols 是协议切换的**最终**响应（对齐 Go transport
     /// 把它当 terminal status）：103 之后收到 101 就结束响应读取，不能再等
     /// 下一份 HTTP 响应头 —— 否则只回 101 的后端会被多读一次，直到
-    /// `vhostHTTPTimeout` 超时给访客补一个 502。
+    /// `vhostHTTPTimeout` 超时给访客补一个 504。
     #[tokio::test]
     async fn http_101_是最终响应_103_之后不再等下一份响应头() {
         let registry = Arc::new(Registry::unlimited());
@@ -5846,7 +6345,7 @@ mod tests {
             Box::pin(up_srv),
             nfrp_common::frp::WireVersion::V1,
         )));
-        // 超时故意压短：若把 101 当 1xx 继续读，200ms 后会多写一个 502。
+        // 超时故意压短：若把 101 当 1xx 继续读，200ms 后会多写一个 504。
         let (mut visitor, task) =
             spawn_vhost_http_stream(client, registry, Some(Duration::from_millis(200))).await;
 
@@ -5907,7 +6406,7 @@ mod tests {
             "101 不能写 Connection: keep-alive：{switched_text:?}"
         );
 
-        // 101 之后代理不应再自动补写任何 HTTP 响应（例如 200ms 超时后的 502）。
+        // 101 之后代理不应再自动补写任何 HTTP 响应（例如 200ms 超时后的 504）。
         // 它要么保留访客连接等下一请求、要么关闭，两者都不该出现额外字节。
         let mut extra = [0u8; 128];
         match tokio::time::timeout(Duration::from_millis(800), visitor.read(&mut extra)).await {
@@ -6087,7 +6586,7 @@ mod tests {
         res.expect("handle_http 任务不应 panic").unwrap();
     }
 
-    /// 升级请求在拿到 101 之前仍走 `vhostHTTPTimeout`：后端不响应时回 502，
+    /// 升级请求在拿到 101 之前仍走 `vhostHTTPTimeout`：后端不响应时回 504，
     /// 不能因为请求带 `Upgrade` 就无限等。
     #[tokio::test]
     async fn http_101_升级请求在响应头前仍受_vhost_http_timeout_约束() {
@@ -6109,10 +6608,17 @@ mod tests {
             .await
             .unwrap();
         read_until(&mut up_cli, b"\r\n\r\n", "上游收到升级请求").await;
-        let got = read_until(&mut visitor, b"502 Bad Gateway", "等待 101 超时后回 502").await;
+        let got = read_until(
+            &mut visitor,
+            b"504 Gateway Timeout",
+            "等待 101 超时后回 504",
+        )
+        .await;
         let text = String::from_utf8_lossy(&got);
-        assert!(text.starts_with("HTTP/1.1 502 Bad Gateway\r\n"), "{text:?}");
-        assert!(text.contains("超时"), "{text:?}");
+        assert!(
+            text.starts_with("HTTP/1.1 504 Gateway Timeout\r\n"),
+            "{text:?}"
+        );
         assert!(
             !text.contains("101 Switching Protocols"),
             "超时前不应编造 101：{text:?}"
@@ -6214,7 +6720,7 @@ mod tests {
 
     /// `vhostHTTPTimeout` 是等最终响应头的**总预算**（对齐 Go
     /// `ResponseHeaderTimeout`），不是每份 1xx 都重置一次：后端每 200ms 发一份
-    /// 103（单次间隔始终小于 800ms 超时）时，也必须在总预算耗尽后回 502，
+    /// 103（单次间隔始终小于 800ms 超时）时，也必须在总预算耗尽后回 504，
     /// 否则无限 1xx 能永久占住访客连接。
     #[tokio::test]
     async fn http_1xx_持续到来时共享响应头超时总预算() {
@@ -6252,8 +6758,8 @@ mod tests {
 
         let got = read_until(
             &mut visitor,
-            b"502 Bad Gateway",
-            "1xx 持续到来也必须在总预算耗尽后回 502",
+            b"504 Gateway Timeout",
+            "1xx 持续到来也必须在总预算耗尽后回 504",
         )
         .await;
         let text = String::from_utf8_lossy(&got);
@@ -6262,11 +6768,10 @@ mod tests {
             (1..5).contains(&interim),
             "800ms 总预算 / 200ms 间隔下应只转发 1..4 份 103 就超时：{interim} 份，{text:?}"
         );
-        assert!(text.contains("502 Bad Gateway"), "{text:?}");
-        assert!(text.contains("超时"), "应是响应头超时路径：{text:?}");
+        assert!(text.contains("504 Gateway Timeout"), "{text:?}");
         assert!(
             !text.contains("200 OK"),
-            "超时后的 502 是最终响应，不能再拼入其他状态行：{text:?}"
+            "超时后的 504 是最终响应，不能再拼入其他状态行：{text:?}"
         );
         drop(visitor);
         let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
@@ -6281,7 +6786,7 @@ mod tests {
     ///
     /// 构造：上游在请求到达前就灌满 103 洪泛（`read_head` 始终 ready），访客
     /// 发一个完整的 5 字节 POST（body=hello），`vhostHTTPTimeout=400ms`。
-    /// 修复后必须先把请求体转发到上游，再在共享预算耗尽时给访客回 502；同时
+    /// 修复后必须先把请求体转发到上游，再在共享预算耗尽时给访客回 504；同时
     /// 不能再见到无限 103，也不能丢了 `hello`。
     #[tokio::test]
     async fn http_103_洪泛且带请求体时仍按总预算超时() {
@@ -6345,16 +6850,16 @@ mod tests {
             .await
             .unwrap();
 
-        // 读访客直到最终 502（或 2.5s 上限）：旧实现只会无穷返回 103。
+        // 读访客直到最终 504（或 2.5s 上限）：旧实现只会无穷返回 103。
         let started = tokio::time::Instant::now();
         let mut got = Vec::new();
         let mut buf = [0u8; 64 * 1024];
-        let needle = b"502 Bad Gateway";
+        let needle = b"504 Gateway Timeout";
         loop {
             let left = Duration::from_millis(2500).saturating_sub(started.elapsed());
             assert!(
                 !left.is_zero(),
-                "等待 502 超时（400ms 预算）：已收到 {} 字节、{} 份 103（上游收到请求体={}）",
+                "等待 504 超时（400ms 预算）：已收到 {} 字节、{} 份 103（上游收到请求体={}）",
                 got.len(),
                 String::from_utf8_lossy(&got)
                     .matches("103 Early Hints")
@@ -6363,7 +6868,7 @@ mod tests {
             );
             match tokio::time::timeout(left, visitor.read(&mut buf)).await {
                 Ok(Ok(0)) => panic!(
-                    "等待 502 时访客流提前 EOF：已收到 {} 字节、{} 份 103",
+                    "等待 504 时访客流提前 EOF：已收到 {} 字节、{} 份 103",
                     got.len(),
                     String::from_utf8_lossy(&got)
                         .matches("103 Early Hints")
@@ -6386,7 +6891,7 @@ mod tests {
         let text = String::from_utf8_lossy(&got);
         let interim = text.matches("HTTP/1.1 103 Early Hints").count();
         eprintln!(
-            "R25 early-1xx flood with body: 103_count={interim} has_502=true bytes={} elapsed_ms={} upstream_saw_head={} upstream_saw_body={}",
+            "R25 early-1xx flood with body: 103_count={interim} has_504=true bytes={} elapsed_ms={} upstream_saw_head={} upstream_saw_body={}",
             got.len(),
             elapsed.as_millis(),
             saw_head.load(Ordering::Relaxed),
@@ -6400,14 +6905,13 @@ mod tests {
             interim >= 2,
             "洪泛期间应持续转发提前到达的 1xx（至少 2 份）：{text:?}"
         );
-        assert!(text.contains("502 Bad Gateway"), "最终应是 502：{text:?}");
         assert!(
-            text.contains("超时"),
-            "应走响应头超时路径（不是请求体错误 / 无响应）：{text:?}"
+            text.contains("504 Gateway Timeout"),
+            "最终应是 504：{text:?}"
         );
         assert!(
             !text.contains("200 OK"),
-            "超时后的 502 是最终响应，不能再拼入其他状态行：{text:?}"
+            "超时后的 504 是最终响应，不能再拼入其他状态行：{text:?}"
         );
         let observed = tokio::time::timeout(Duration::from_secs(1), async {
             while !saw_head.load(Ordering::Relaxed) || !saw_body.load(Ordering::Relaxed) {

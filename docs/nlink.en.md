@@ -16,7 +16,7 @@
 NLink is an extension layer that NFrp defines on top of the standard frp wire protocol. It carries capabilities that the standard protocol has no place to express. It shares the same connection as v1 and v2: it does not change the fields, ordering, or semantics of standard frames, and it does not require the peer to implement it.
 
 :::callout Status: available since v0.7.4, disabled by default
-Every capability is implemented and covered by the 20 end-to-end cases in `server/tests/nlink_e2e.rs`. Both the server and the client must set `[nlink] enable = true` explicitly. When disabled, behaviour is identical to 0.6.x.
+Every capability is implemented and covered by the 22 end-to-end cases in `server/tests/nlink_e2e.rs`. Both the server and the client must set `[nlink] enable = true` explicitly. When disabled, behaviour is identical to 0.6.x.
 :::
 
 ## Scope
@@ -32,7 +32,7 @@ The boundary is therefore fixed:
 
 ## Version detection
 
-The server distinguishes four handshakes on the same port, using the first byte only:
+WebSocket / HTTP Upgrade `GET` request lines are sniffed first on the main port; other connections are then classified as one of four protocol-version handshakes using only the first byte:
 
 | First byte | Verdict | Basis |
 |---|---|---|
@@ -242,11 +242,11 @@ With `--no-default-features`, the `_nlink` key is **absent** from `LoginResp` an
 
 ### 4. Dual-stack coexistence
 
-Two handshakes are recognised on the same port using only the first byte: `NFRPLNK1`, `FRP\0\x02\r\n`, and `{` never overlap. If the extension handshake fails, the client falls back transparently.
+On the same port, the NLink preamble, the v2 magic and the v1 `{` first byte never overlap; WebSocket / HTTP Upgrade `GET` request lines are sniffed first. If the extension handshake fails, the client falls back transparently.
 
 ### 5. Testability
 
-Every row of the compatibility matrix has a matching end-to-end case. There are 20 NLink cases covering resume, identity, knocking, rate limiting, QUIC, gating, and old-client fallback. The matrix itself is checked by a test: a case-name mismatch fails CI.
+Every row of the compatibility matrix has a matching end-to-end case. There are 22 NLink cases covering resume, identity, knocking, rate limiting, QUIC, gating, and old-client fallback. The matrix itself is checked by a test: a case-name mismatch fails CI.
 
 ## Explicitly out of scope
 

@@ -340,6 +340,44 @@ pub(crate) struct ReloadArgs {
     pub(crate) api_timeout: String,
 }
 
+impl VerifyArgs {
+    /// 官方 `-c/--config` 是 persistent flag：写在子命令前或后都生效。
+    /// 子命令自己的值优先；未写时回落到顶层 `-c`。
+    pub(crate) fn effective_config(
+        &self,
+        root_config: Option<&std::path::Path>,
+    ) -> Option<std::path::PathBuf> {
+        self.config
+            .clone()
+            .or_else(|| root_config.map(std::path::Path::to_path_buf))
+    }
+}
+
+impl AdminArgs {
+    /// 与 [`VerifyArgs::effective_config`] 相同：`status` / `stop` 也共享
+    /// 官方的 root persistent `-c`。
+    pub(crate) fn effective_config(
+        &self,
+        root_config: Option<&std::path::Path>,
+    ) -> Option<std::path::PathBuf> {
+        self.config
+            .clone()
+            .or_else(|| root_config.map(std::path::Path::to_path_buf))
+    }
+}
+
+impl ReloadArgs {
+    /// 与 [`VerifyArgs::effective_config`] 相同。
+    pub(crate) fn effective_config(
+        &self,
+        root_config: Option<&std::path::Path>,
+    ) -> Option<std::path::PathBuf> {
+        self.config
+            .clone()
+            .or_else(|| root_config.map(std::path::Path::to_path_buf))
+    }
+}
+
 /// `completion` 的参数（官方 `frpc completion <shell> [--no-descriptions]`）。
 #[derive(Args, Debug)]
 pub(crate) struct CompletionArgs {
@@ -347,7 +385,7 @@ pub(crate) struct CompletionArgs {
     #[arg(value_enum, value_name = "SHELL")]
     pub(crate) shell: clap_complete::Shell,
 
-    /// 关闭补全描述（与官方同名 flag；clap_complete 生成器始终带描述）
+    /// 关闭补全描述（与官方同名 flag；zsh/fish 等描述型输出会移除描述）
     #[arg(long = "no-descriptions")]
     pub(crate) no_descriptions: bool,
 }
@@ -615,11 +653,41 @@ pub(crate) struct VisitorArgs {
     pub(crate) bind_port: Option<i32>,
 }
 
+/// 递归清掉命令/参数描述，供 `completion --no-descriptions` 使用。
+///
+/// `clap_complete` 的 zsh/fish 生成器会从 `about` / `help` 取描述；清空后
+/// 生成结果与带描述版本不同。官方 `--no-descriptions` 在 bash 下改的是
+/// 动态补全请求（`__complete` → `__completeNoDesc`），而 clap_complete 的
+/// 静态 bash 脚本本身不嵌描述；此时追加一条明确的生成标记，保证该 flag
+/// 仍然可观察（zsh/fish 则必须真的移除描述）。
+fn strip_completion_descriptions(cmd: clap::Command) -> clap::Command {
+    let subcommands: Vec<String> = cmd
+        .get_subcommands()
+        .map(|c| c.get_name().to_string())
+        .collect();
+    let mut cmd = cmd
+        .about(None::<&str>)
+        .long_about(None::<&str>)
+        .mut_args(|arg| arg.help(None::<&str>).long_help(None::<&str>));
+    for name in subcommands {
+        cmd = cmd.mut_subcommand(name, strip_completion_descriptions);
+    }
+    cmd
+}
+
 /// 生成 shell 补全脚本（官方 `frpc completion <shell>`）。
-pub(crate) fn render_completion(shell: clap_complete::Shell) -> Vec<u8> {
+pub(crate) fn render_completion(shell: clap_complete::Shell, no_descriptions: bool) -> Vec<u8> {
     let mut cmd = Cli::command();
+    if no_descriptions {
+        cmd = strip_completion_descriptions(cmd);
+    }
     let mut out = Vec::new();
     clap_complete::generate(shell, &mut cmd, "nfrp-client", &mut out);
+    if no_descriptions && matches!(shell, clap_complete::Shell::Bash) {
+        out.extend_from_slice(
+            b"\n# nfrp-client bash completion: descriptions disabled (--no-descriptions)\n",
+        );
+    }
     out
 }
 
@@ -1166,10 +1234,36 @@ mod tests {
                 "{argv:?} 应解析为 reload"
             );
             let cfg = match &cli.command {
-                Some(Command::Reload(a)) => a.config.clone().or_else(|| cli.config.clone()),
+                Some(Command::Reload(a)) => a.effective_config(cli.config.as_deref()),
                 _ => None,
             };
             assert_eq!(cfg.as_deref(), Some(std::path::Path::new("client.toml")));
+        }
+    }
+
+    /// 官方 `-c` 是 persistent flag：`verify` / `status` / `stop` 写在子命令
+    /// 前后都必须指向同一个配置文件（此前的实现只认写在前面的 reload）。
+    #[test]
+    fn verify_status_stop_接受写在子命令前后的_config() {
+        for sub in ["verify", "status", "stop"] {
+            for argv in [
+                vec!["nfrp-client", sub, "-c", "client.toml"],
+                vec!["nfrp-client", "-c", "client.toml", sub],
+            ] {
+                let cli = Cli::try_parse_from(argv.iter().copied())
+                    .unwrap_or_else(|e| panic!("{argv:?}: {e}"));
+                let cfg = match &cli.command {
+                    Some(Command::Verify(a)) => a.effective_config(cli.config.as_deref()),
+                    Some(Command::Status(a)) => a.effective_config(cli.config.as_deref()),
+                    Some(Command::Stop(a)) => a.effective_config(cli.config.as_deref()),
+                    other => panic!("{argv:?} 解析成了意外的子命令：{other:?}"),
+                };
+                assert_eq!(
+                    cfg.as_deref(),
+                    Some(std::path::Path::new("client.toml")),
+                    "{argv:?}"
+                );
+            }
         }
     }
 
@@ -1274,13 +1368,35 @@ mod tests {
         let bad = Cli::try_parse_from(["nfrp-client", "completion", "tcsh"]);
         assert!(bad.is_err());
         for out in [
-            render_completion(clap_complete::Shell::Bash),
-            render_completion(clap_complete::Shell::Zsh),
-            render_completion(clap_complete::Shell::Fish),
-            render_completion(clap_complete::Shell::PowerShell),
+            render_completion(clap_complete::Shell::Bash, false),
+            render_completion(clap_complete::Shell::Zsh, false),
+            render_completion(clap_complete::Shell::Fish, false),
+            render_completion(clap_complete::Shell::PowerShell, false),
         ] {
             assert!(!out.is_empty());
             assert!(String::from_utf8_lossy(&out).contains("nfrp-client"));
+        }
+    }
+
+    /// `completion --no-descriptions` 必须真的改变描述型补全输出，而不是
+    /// 只解析 flag 后丢掉。
+    #[test]
+    fn completion_关闭描述会改变输出() {
+        for shell in [
+            clap_complete::Shell::Bash,
+            clap_complete::Shell::Zsh,
+            clap_complete::Shell::Fish,
+        ] {
+            let with = String::from_utf8_lossy(&render_completion(shell, false)).into_owned();
+            let without = String::from_utf8_lossy(&render_completion(shell, true)).into_owned();
+            if !matches!(shell, clap_complete::Shell::Bash) {
+                assert!(with.contains("配置文件路径"), "{shell:?} 默认补全应带描述");
+                assert!(
+                    !without.contains("配置文件路径"),
+                    "{shell:?} --no-descriptions 后不应再有描述"
+                );
+            }
+            assert_ne!(with, without, "{shell:?}");
         }
     }
 

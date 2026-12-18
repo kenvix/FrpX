@@ -1945,6 +1945,54 @@ pub async fn server_handshake_authz_ext_with_v1_limit<F>(
 where
     F: FnOnce(&str) -> std::result::Result<crate::security::Role, String>,
 {
+    server_handshake_authz_ext_with_v1_limit_and_hook(
+        stream,
+        auth,
+        run_id,
+        authorize,
+        |_, _| {},
+        max_clock_skew_secs,
+        plugins,
+        peer,
+        nlink_enabled,
+        v1_run_id_max_msg_len,
+    )
+    .await
+}
+
+/// [`server_handshake_authz_ext_with_v1_limit`] + 写成功 `LoginResp` 前的回调。
+///
+/// 官方 frp（`server/service.go` 的 `gate.markLoggedIn()`，0d37206a / f32adb3b）
+/// 的顺序是：认证 / 授权 / 登记控制会话成功之后、**写出成功 LoginResp 之前**
+/// 就把多路复用会话标为已登录。客户端一读到 LoginResp 就可能立刻并发打开
+/// 工作 / visitor stream；若服务端等到握手返回才标记，这些合法流会被误算成
+/// 登录前流，超过 2 条就关掉整条会话（Round 27 F2）。
+///
+/// `on_login_accepted(effective_run_id, resume_requested)` 在成功 `LoginResp`
+/// 写入之前恰好调用一次（认证 / 授权 / 插件 / 校验失败的路径不会调用）：
+///
+/// * `effective_run_id` 是最终写进 LoginResp 的 run_id（客户端带回的优先）；
+/// * `resume_requested` 表示 NLink 续传（`CAP_RESUME` + `FLAG_RESUME`）已协商，
+///   调用方据此知道本次登录可能复用暂停会话、不占新的 `max_clients` 名额。
+///
+/// 回调是同步的；它只应做状态登记（不能 await、不能写 conn）。
+#[allow(clippy::too_many_arguments)]
+pub async fn server_handshake_authz_ext_with_v1_limit_and_hook<F, H>(
+    stream: BoxStream,
+    auth: &crate::security::AuthProvider,
+    run_id: &str,
+    authorize: F,
+    on_login_accepted: H,
+    max_clock_skew_secs: u64,
+    plugins: Option<&crate::plugin::PluginManager>,
+    peer: Option<std::net::SocketAddr>,
+    nlink_enabled: Option<u64>,
+    v1_run_id_max_msg_len: Option<V1RunIdMaxMsgLen<'_>>,
+) -> Result<ServerAccept>
+where
+    F: FnOnce(&str) -> std::result::Result<crate::security::Role, String>,
+    H: FnOnce(&str, bool),
+{
     // 先用 v1 建连接对象：探测只在 raw 缓冲区上做事，跟协议无关
     let mut conn = FrpConn::new(stream, WireVersion::V1);
     let version = conn.detect_version().await?;
@@ -2307,6 +2355,15 @@ where
         caps.udp_large = true;
         conn.set_udp_large(true);
     }
+
+    // 官方顺序：决定回成功 LoginResp 之后、写出之前，把多路复用会话记为已登录。
+    // 客户端读到 LoginResp 后立刻并发打开的 stream 不得再被计入登录前额度
+    // （Round 27 F2）。认证 / 授权 / 校验失败的路径都在上面提前返回，不会走到
+    // 这里；调用方按 `resume_requested` 区分"可能复用暂停会话"的情况。
+    let resume_requested = negotiated
+        .as_ref()
+        .is_some_and(|n| n.resume && n.caps.contains(nlink::CAP_RESUME));
+    on_login_accepted(&effective_run_id, resume_requested);
 
     // LoginResp 必须明文发送（客户端此时还没升级加密）。
     // 多挂一个 `_nfrp` 字段：官方 frpc 会忽略未知字段，而 NFrp 客户端
@@ -5147,6 +5204,104 @@ mod tests {
                 }
                 other => panic!("期望 StartWorkConn，收到 {}", other.name()),
             }
+        }
+    }
+
+    /// Round 27：服务端 token 为空时仍按官方 `auth_key("", ts)` 比较登录凭证。
+    ///
+    /// * 双方都空 token：客户端发 `md5("" + ts)` ⇒ v1/v2 都应登录成功；
+    /// * 服务端空 token + 客户端非空 token：官方 frps 会比较
+    ///   `md5("" + ts)` 与 `md5(client_token + ts)` ⇒ 拒绝，并在明文
+    ///   LoginResp.error 里回官方原句，而不是先“登录成功”再让控制通道
+    ///   因两侧密钥不同而解出 `unknown message type byte 0xdc`（v1）。
+    #[tokio::test]
+    async fn 空_token_握手按官方口径比较并拒绝非空客户端_token() {
+        use crate::security::{AuthProvider, Credential, Role};
+
+        for wire in [WireVersion::V1, WireVersion::V2] {
+            // 双方都空 token：必须仍可用。
+            let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+            let client_task = tokio::spawn(async move {
+                client_handshake_with_run_id(
+                    Box::pin(client_io),
+                    wire,
+                    &Credential::Token(String::new()),
+                    "cid",
+                    "alice",
+                    &empty_metas(),
+                    0,
+                    msg::NfrpCaps::default(),
+                    None,
+                    None,
+                )
+                .await
+            });
+            let hs = server_handshake_authz_ext(
+                Box::pin(server_io),
+                &AuthProvider::Token(String::new()),
+                "server-run",
+                |_| Ok::<Role, String>(Role::unrestricted()),
+                0,
+                None,
+                None,
+                None,
+            )
+            .await;
+            match hs {
+                Ok(_) => {}
+                Err(e) => {
+                    panic!("{wire:?}: 双方空 token 必须仍能按 auth_key(\"\", ts) 登录：{e:#}")
+                }
+            }
+            match client_task.await.unwrap() {
+                Ok(_) => {}
+                Err(e) => panic!("{wire:?}: 空 token 客户端应登录成功：{e:#}"),
+            }
+
+            // 服务端空 token + 客户端非空 token：必须被拒。
+            let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+            let client_task = tokio::spawn(async move {
+                client_handshake_with_run_id(
+                    Box::pin(client_io),
+                    wire,
+                    &Credential::Token("client-only-token".into()),
+                    "cid",
+                    "alice",
+                    &empty_metas(),
+                    0,
+                    msg::NfrpCaps::default(),
+                    None,
+                    None,
+                )
+                .await
+            });
+            let server_err = match server_handshake_authz_ext(
+                Box::pin(server_io),
+                &AuthProvider::Token(String::new()),
+                "server-run",
+                |_| Ok::<Role, String>(Role::unrestricted()),
+                0,
+                None,
+                None,
+                None,
+            )
+            .await
+            {
+                Ok(_) => panic!("{wire:?}: 非空客户端 token 不应通过空服务端 token 登录"),
+                Err(e) => format!("{e:#}"),
+            };
+            assert!(
+                server_err.contains("token in login doesn't match token from configuration"),
+                "{wire:?}: 服务端错误必须带官方登录错误文案：{server_err}"
+            );
+            let client_err = match client_task.await.unwrap() {
+                Ok(_) => panic!("{wire:?}: 客户端应收到带错误的 LoginResp"),
+                Err(e) => format!("{e:#}"),
+            };
+            assert!(
+                client_err.contains("token in login doesn't match token from configuration"),
+                "{wire:?}: 客户端 LoginResp 必须带官方错误文案：{client_err}"
+            );
         }
     }
 }

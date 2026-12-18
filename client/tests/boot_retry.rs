@@ -50,6 +50,15 @@ fn spawn_frpc(config: &Path) -> Child {
     Command::new(BIN)
         .arg("-c")
         .arg(config)
+        // 官方 frpc 会把空 `proxyURL` 回落到环境变量 `http_proxy`；开发机/CI
+        // 常常全局设置了代理。该用例测的是**直连**不可达端口的退避，显式清掉
+        // 代理环境，避免流量被环境代理接走后重试节奏改变。
+        .env_remove("HTTP_PROXY")
+        .env_remove("http_proxy")
+        .env_remove("HTTPS_PROXY")
+        .env_remove("https_proxy")
+        .env_remove("ALL_PROXY")
+        .env_remove("all_proxy")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()

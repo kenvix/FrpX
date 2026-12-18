@@ -34,7 +34,8 @@ pub type DashboardAuth = Arc<RwLock<Option<(String, String)>>>;
 /// 实现与测试都引它，避免哪天改了字面量而测试还在测旧路径。
 pub const HEALTHZ_PATH: &str = "/api/healthz";
 
-/// 面板写操作（所有 POST，含 `/api/v2/*`）必须携带的自定义请求头。
+/// 面板**浏览器来源**写操作（所有 POST，含 `/api/v2/*`）必须携带的自定义
+/// 请求头。
 ///
 /// # 为什么光有 Basic Auth 不够（Round 23 finding #1）
 ///
@@ -49,7 +50,12 @@ pub const HEALTHZ_PATH: &str = "/api/healthz";
 /// * 跨站 `fetch` 带自定义头必须先过 CORS 预检，而面板不回应预检
 ///   （`OPTIONS` 不在允许的方法里）⇒ 跨站脚本也发不出写请求。
 ///
-/// 本机脚本 / curl 调用方显式带上 `X-Nfrp-Csrf: 1` 即可。
+/// 官方 frps SDK / curl 等非浏览器调用方不会带 `Origin` / `Referer` /
+/// `Sec-Fetch-Site`；只要没有任何浏览器来源元数据，自定义头就可以省略
+/// （带了则仍会校验取值）。浏览器元数据一旦出现，仍强制要求本头。
+///
+/// `Origin` / `Referer` 的同源校验以及 `Sec-Fetch-Site` 的跨站判定对所有
+/// 请求生效，不会因为省略本头而跳过。
 pub const CSRF_HEADER: &str = "x-nfrp-csrf";
 
 /// [`CSRF_HEADER`] 的唯一合法取值。
@@ -474,10 +480,18 @@ where
     // 1. **Origin（没有就看 Referer）必须与本请求的 Host 同源**，scheme 取
     //    监听器实际使用的 http/https —— 跨站页面（含同机另一端口）来的写请求
     //    一律 403；
-    // 2. **必须带自定义头 `X-Nfrp-Csrf: 1`**。HTML 表单设置不了自定义头；跨站
-    //    fetch 想加它要先过 CORS 预检，而面板不回预检 ⇒ 跨站脚本也发不出写请求。
+    // 2. **Sec-Fetch-Site 里只要出现 cross-site 令牌就拒绝**（包括 HTTP.sys /
+    //    中间层把重复头合并成 `same-origin, cross-site` 的形态）；
+    // 3. 只要请求带了 `Origin` / `Referer` / `Sec-Fetch-Site` 任意一个浏览器
+    //    元数据，就**必须**带自定义头 `X-Nfrp-Csrf: 1`。HTML 表单设置不了
+    //    自定义头；跨站 fetch 想加它要先过 CORS 预检，而面板不回预检 ⇒
+    //    跨站脚本也发不出写请求。
     //
-    // 没有 Origin/Referer 的 curl / 脚本请求只要带上该头仍可正常使用。
+    // 官方 frps SDK / curl 等非浏览器调用方不带任何浏览器元数据，也不再强制
+    // 要求这个 NFRP 私有头（官方 frp v0.72.1 的写 API 因此可直接兼容）；若它们
+    // 显式带了该头，取值仍会校验。重复头（包括 HTTP.sys 合并成的 `1, 1`）逐
+    // 令牌校验。
+    //
     // 这一步排在 v2 路由与 v1 写表**之前**：被拒的请求一个副作用都不会产生。
     //
     // `DELETE /api/proxies`（官方 v1 的“清离线代理”）是唯一非 POST 的写接口，
@@ -573,8 +587,16 @@ where
         if let Some((_, op)) = ADMIN_PATHS.iter().find(|(p, _)| *p == path) {
             let outcome = admin_dispatch(*op, &registry, &cfg, body).await;
             let (code, payload) = match outcome {
-                Ok(msg) => (200, format!("{{\"ok\":true,\"message\":{:?}}}", msg)),
-                Err(e) => (400, format!("{{\"ok\":false,\"error\":{:?}}}", e)),
+                // 不能再用 `{:?}`：Rust Debug 会把控制字符写成 `\u{1}`，
+                // 那不是合法 JSON（`status_json` 曾因此被同一个问题打中）。
+                Ok(msg) => (
+                    200,
+                    serde_json::json!({ "ok": true, "message": msg }).to_string(),
+                ),
+                Err(e) => (
+                    400,
+                    serde_json::json!({ "ok": false, "error": e }).to_string(),
+                ),
             };
             send(
                 &mut stream,
@@ -926,10 +948,17 @@ fn loopback_host_gate(
     Ok(())
 }
 
-/// 写请求的 CSRF 校验：Origin/Referer 同源校验 + 自定义头。
+/// 写请求的 CSRF 校验：浏览器元数据同源校验 + 浏览器来源时强制自定义头。
 ///
 /// `scheme` 是面板监听器实际使用的 scheme（`http` 或 `https`）。
 /// 返回 `Err(人话原因)` 时调用方必须回 403，且**不得**进入 dispatch。
+///
+/// * 带 `Origin` / `Referer` / `Sec-Fetch-Site` 任意一个（浏览器来源）：
+///   Origin/Referer 必须同源，`Sec-Fetch-Site` 不得含 `cross-site` 令牌，
+///   且必须带合法的 `X-Nfrp-Csrf`；
+/// * 一个浏览器元数据都没有（官方 SDK / curl）：不强制 `X-Nfrp-Csrf`，
+///   但若显式带了仍逐令牌校验；
+/// * 重复头按 RFC 逗号列表逐令牌解析（兼容 HTTP.sys 合并重复头）。
 fn csrf_check(req: &http1::Request, scheme: &str) -> Result<(), String> {
     // 重复 Host：只有所有值一致才接受。否则"我们取第一个、前置代理取最后
     // 一个"会制造来源校验分歧。
@@ -943,6 +972,11 @@ fn csrf_check(req: &http1::Request, scheme: &str) -> Result<(), String> {
     // 留下"我们放行、中间层按后一个判跨站"的认知差。
     let origins = req.headers_all("origin");
     let referers = req.headers_all("referer");
+    let sec_fetch_sites = req.headers_all("sec-fetch-site");
+    // 只要出现任意浏览器来源元数据，就按浏览器请求走强制 CSRF 头的分支。
+    // 官方 SDK / curl 不会带这些头；不能因为缺少自定义头就把它们全拒了。
+    let browser_metadata =
+        !origins.is_empty() || !referers.is_empty() || !sec_fetch_sites.is_empty();
     if !origins.is_empty() || !referers.is_empty() {
         let Some(host) = host else {
             return Err(
@@ -966,26 +1000,40 @@ fn csrf_check(req: &http1::Request, scheme: &str) -> Result<(), String> {
     }
 
     // 没带 Origin/Referer（例如 Referrer-Policy: no-referrer 的旧浏览器、或
-    // 中间层剥掉了来源头）时，浏览器自己的 Sec-Fetch-Site 仍然可信：只要它
-    // 明确说 cross-site 就拒绝。缺这个头（curl / 老浏览器）不拦。
-    if let Some(site) = req
-        .headers_all("sec-fetch-site")
-        .iter()
-        .find(|s| s.trim().eq_ignore_ascii_case("cross-site"))
-    {
-        return Err(format!(
-            "写操作被拒绝：Sec-Fetch-Site={site:?} 表示这是跨站请求"
-        ));
+    // 中间层剥掉了来源头）时，浏览器自己的 Sec-Fetch-Site 仍然可信：只要任一
+    // 令牌说 cross-site 就拒绝。逐令牌拆分是为了覆盖 HTTP.sys 把重复头合并成
+    // `same-origin, cross-site` 的形态（只看整串 `== cross-site` 会漏）。
+    for value in &sec_fetch_sites {
+        if value
+            .split(',')
+            .any(|token| token.trim().eq_ignore_ascii_case("cross-site"))
+        {
+            return Err(format!(
+                "写操作被拒绝：Sec-Fetch-Site={value:?} 表示这是跨站请求"
+            ));
+        }
     }
 
-    // 自定义头：表单设置不了它，跨站 fetch 必须过 CORS 预检。
-    let tokens = req.headers_all(CSRF_HEADER);
+    // 自定义头：表单设置不了它，跨站 fetch 必须过 CORS 预检。重复头以及
+    // HTTP.sys 合并生成的逗号列表按令牌逐个校验（全部必须是 `1`）。
+    let values = req.headers_all(CSRF_HEADER);
+    let tokens: Vec<&str> = values
+        .iter()
+        .flat_map(|value| value.split(','))
+        .map(str::trim)
+        .collect();
     if tokens.is_empty() {
-        return Err(format!(
-            "写操作必须带自定义请求头 {CSRF_HEADER}: {CSRF_HEADER_VALUE}（防止跨站表单盲打）"
-        ));
+        if browser_metadata {
+            return Err(format!(
+                "浏览器来源的写操作必须带自定义请求头 {CSRF_HEADER}: {CSRF_HEADER_VALUE}\
+                 （防止跨站表单盲打）；无浏览器来源的 CLI/SDK 可省略"
+            ));
+        }
+        // 没有任何 Origin/Referer/Sec-Fetch-Site：官方 SDK / CLI 的普通
+        // Basic-auth 写请求，放行。
+        return Ok(());
     }
-    if !tokens.iter().all(|token| token.trim() == CSRF_HEADER_VALUE) {
+    if !tokens.iter().all(|token| *token == CSRF_HEADER_VALUE) {
         return Err(format!(
             "写操作的 {CSRF_HEADER} 头取值必须是 {CSRF_HEADER_VALUE}"
         ));
@@ -1910,6 +1958,52 @@ mod tests {
         srv.abort();
     }
 
+    /// Round 27：v1 管理写接口的响应必须是合法 JSON —— 哪怕代理名 / run_id
+    /// 里带控制字符。旧实现用 Rust `{:?}` 拼 JSON，会把 U+0001 写成 `\u{1}`
+    /// （非法 JSON）。
+    #[tokio::test]
+    async fn v1_admin_response_json_handles_control_chars() {
+        let registry = Arc::new(Registry::unlimited());
+        let body = "{\"run_id\":\"r\\u0001\",\"name\":\"x\"}";
+        let headers = [
+            format!("{CSRF_HEADER}: {CSRF_HEADER_VALUE}"),
+            format!("Content-Length: {}", body.len()),
+        ];
+        let raw = panel_post_with_headers("localhost", "/api/proxies/remove", &headers, body);
+        let resp = raw_dashboard(registry.clone(), raw).await;
+        assert!(resp.starts_with("HTTP/1.1 400"), "{resp}");
+        let (_, body) = resp.split_once("\r\n\r\n").expect("响应必须带头体分隔");
+        let parsed: serde_json::Value =
+            serde_json::from_str(body).expect("v1 admin 响应必须是合法 JSON");
+        assert_eq!(parsed["ok"].as_bool(), Some(false));
+        assert!(parsed["error"]
+            .as_str()
+            .expect("error 必须是字符串")
+            .contains('\u{1}'));
+
+        // 成功路径同样不能输出 `\u{1}`：kick 的 message 里带调用方给的 reason。
+        registry
+            .insert(online_client("ctrl-ok"))
+            .expect("插入客户端");
+        let body = "{\"run_id\":\"ctrl-ok\",\"reason\":\"r\\u0001\"}";
+        let headers = [
+            format!("{CSRF_HEADER}: {CSRF_HEADER_VALUE}"),
+            format!("Content-Length: {}", body.len()),
+        ];
+        let raw = panel_post_with_headers("localhost", "/api/clients/kick", &headers, body);
+        let resp = raw_dashboard(registry.clone(), raw).await;
+        assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+        let (_, body) = resp.split_once("\r\n\r\n").expect("响应必须带头体分隔");
+        let parsed: serde_json::Value =
+            serde_json::from_str(body).expect("v1 admin 成功响应必须是合法 JSON");
+        assert_eq!(parsed["ok"].as_bool(), Some(true));
+        assert!(parsed["message"]
+            .as_str()
+            .expect("message 必须是字符串")
+            .contains('\u{1}'));
+        assert!(registry.client("ctrl-ok").is_none());
+    }
+
     // ==================================================================
     // Round 22 finding #2：面板 POST 必须走严格 CL/TE 分帧
     // ==================================================================
@@ -2270,6 +2364,80 @@ mod tests {
         );
     }
 
+    /// Round 27：官方 SDK / curl 不带任何浏览器元数据时不再强制
+    /// `X-Nfrp-Csrf`；但浏览器元数据（Origin / Referer / Sec-Fetch-Site）
+    /// 一旦出现仍强制。HTTP.sys 合并后的逗号列表逐令牌校验。
+    #[test]
+    fn csrf_check_非浏览器可省略自定义头_浏览器元数据仍强制() {
+        let req = |raw: &str| http1::parse_str(raw);
+
+        // 官方 SDK / curl：无 Origin/Referer/Sec-Fetch-Site、无自定义头。
+        let sdk = req(
+            "POST /api/v2/system/prune?type=offline_proxies HTTP/1.1\r\n\
+             Host: localhost:7500\r\nAuthorization: Basic dTpw\r\n\
+             Content-Length: 0\r\n\r\n",
+        );
+        assert!(
+            csrf_check(&sdk, "http").is_ok(),
+            "非浏览器 Basic-auth 写请求不应强制 NFRP 私有 CSRF 头"
+        );
+
+        // 显式带了错误取值仍拒绝（不能因为“头可选”就放过错误值）。
+        let wrong = req(
+            "POST /api/clients/kick HTTP/1.1\r\nHost: localhost:7500\r\n\
+             X-Nfrp-Csrf: 0\r\nContent-Length: 0\r\n\r\n",
+        );
+        assert!(csrf_check(&wrong, "http").is_err());
+
+        // 只有 Sec-Fetch-Site 也算浏览器来源：仍强制自定义头。
+        let sfs_only = req(
+            "POST /api/clients/kick HTTP/1.1\r\nHost: localhost:7500\r\n\
+             Sec-Fetch-Site: same-origin\r\nContent-Length: 0\r\n\r\n",
+        );
+        assert!(csrf_check(&sfs_only, "http").is_err());
+        let sfs_only_ok = req(
+            "POST /api/clients/kick HTTP/1.1\r\nHost: localhost:7500\r\n\
+             Sec-Fetch-Site: same-origin\r\nX-Nfrp-Csrf: 1\r\nContent-Length: 0\r\n\r\n",
+        );
+        assert!(csrf_check(&sfs_only_ok, "http").is_ok());
+
+        // HTTP.sys 把重复头合并成 `same-origin, cross-site`：任一令牌是
+        // cross-site 就拒绝，即使带了正确 CSRF 头。
+        let comma_cross = req(
+            "POST /api/clients/kick HTTP/1.1\r\nHost: localhost:7500\r\n\
+             X-Nfrp-Csrf: 1\r\nSec-Fetch-Site: same-origin, cross-site\r\n\
+             Content-Length: 0\r\n\r\n",
+        );
+        assert!(csrf_check(&comma_cross, "http").is_err());
+        let dup_cross = req(
+            "POST /api/clients/kick HTTP/1.1\r\nHost: localhost:7500\r\n\
+             X-Nfrp-Csrf: 1\r\nSec-Fetch-Site: same-origin\r\n\
+             Sec-Fetch-Site: cross-site\r\nContent-Length: 0\r\n\r\n",
+        );
+        assert!(csrf_check(&dup_cross, "http").is_err());
+
+        // 重复 CSRF 头全部为 1（raw 重复或 HTTP.sys 合并成 `1, 1`）都接受；
+        // 任一不是 1（`1, 0`）仍拒绝。
+        let dup_token_ok = req(
+            "POST /api/clients/kick HTTP/1.1\r\nHost: localhost:7500\r\n\
+             Origin: http://localhost:7500\r\nX-Nfrp-Csrf: 1\r\n\
+             X-Nfrp-Csrf: 1\r\nContent-Length: 0\r\n\r\n",
+        );
+        assert!(csrf_check(&dup_token_ok, "http").is_ok());
+        let comma_token_ok = req(
+            "POST /api/clients/kick HTTP/1.1\r\nHost: localhost:7500\r\n\
+             Origin: http://localhost:7500\r\nX-Nfrp-Csrf: 1, 1\r\n\
+             Content-Length: 0\r\n\r\n",
+        );
+        assert!(csrf_check(&comma_token_ok, "http").is_ok());
+        let comma_token_bad = req(
+            "POST /api/clients/kick HTTP/1.1\r\nHost: localhost:7500\r\n\
+             Origin: http://localhost:7500\r\nX-Nfrp-Csrf: 1, 0\r\n\
+             Content-Length: 0\r\n\r\n",
+        );
+        assert!(csrf_check(&comma_token_bad, "http").is_err());
+    }
+
     /// Round 24 finding #1：回环监听的面板只认 localhost / 回环 IP 的 Host。
     ///
     /// 端口（含默认端口）与 IPv6 方括号必须正确解析；任何外部域名、前缀 /
@@ -2620,7 +2788,7 @@ mod tests {
         );
         assert!(registry.client("csrf-null-origin").is_some());
 
-        // ⑥ 同源 Origin 但缺自定义头：也要 403（所有 POST 都强制）。
+        // ⑥ 同源 Origin 但缺自定义头：也要 403（带 Origin 的浏览器 POST 仍强制）。
         let body = kick_body("csrf-no-header");
         let resp = raw_dashboard(
             registry.clone(),
@@ -3830,7 +3998,8 @@ mod tests {
         assert!(resp.contains("\"msg\":\"success\""), "{resp}");
         assert!(resp.contains("\"pageSize\":50"), "{resp}");
 
-        // DELETE /api/proxies 是官方唯一非 POST 写接口：无 CSRF → 403；带 CSRF → 200。
+        // DELETE /api/proxies 是官方唯一非 POST 写接口：官方 SDK 形状（无任何
+        // 浏览器元数据）可以省略 CSRF 头；带浏览器元数据仍强制它。
         let delete_req = |extra: &str| {
             format!(
                 "DELETE /api/proxies?status=offline HTTP/1.1\r\nHost: localhost\r\n\
@@ -3839,10 +4008,29 @@ mod tests {
         };
         let resp = raw_dashboard(reg.clone(), delete_req("").into_bytes()).await;
         assert!(
+            resp.starts_with("HTTP/1.1 200"),
+            "官方 SDK 形状的 DELETE 应可省略 CSRF 头：{resp}"
+        );
+        assert!(resp.contains("\"Code\":200"), "{resp}");
+        let resp = raw_dashboard(
+            reg.clone(),
+            delete_req("Origin: http://localhost\r\n").into_bytes(),
+        )
+        .await;
+        assert!(
             resp.starts_with("HTTP/1.1 403"),
-            "DELETE 无 CSRF 必须 403：{resp}"
+            "带同源 Origin 的浏览器 DELETE 无 CSRF 必须 403：{resp}"
         );
         let csrf = format!("{CSRF_HEADER}: {CSRF_HEADER_VALUE}\r\n");
+        let resp = raw_dashboard(
+            reg.clone(),
+            delete_req(&format!("{csrf}Origin: http://localhost\r\n")).into_bytes(),
+        )
+        .await;
+        assert!(
+            resp.starts_with("HTTP/1.1 200"),
+            "同源 Origin + CSRF 的 DELETE 应 200：{resp}"
+        );
         let resp = raw_dashboard(reg.clone(), delete_req(&csrf).into_bytes()).await;
         assert!(
             resp.starts_with("HTTP/1.1 200"),
@@ -3866,7 +4054,8 @@ mod tests {
         let resp = raw_dashboard(reg.clone(), raw.into_bytes()).await;
         assert!(resp.starts_with("HTTP/1.1 403"), "{resp}");
 
-        // POST /api/v2/system/prune：无 CSRF 403，有 CSRF 200 官方信封。
+        // POST /api/v2/system/prune：官方 SDK 形状（无浏览器元数据）无 CSRF 也
+        // 200；带同源 Origin 的浏览器请求无 CSRF 仍 403；带 CSRF 200。
         let prune = |extra: &str| {
             format!(
                 "POST /api/v2/system/prune?type=offline_proxies HTTP/1.1\r\nHost: localhost\r\n\
@@ -3874,7 +4063,20 @@ mod tests {
             )
         };
         let resp = raw_dashboard(reg.clone(), prune("").into_bytes()).await;
-        assert!(resp.starts_with("HTTP/1.1 403"), "{resp}");
+        assert!(
+            resp.starts_with("HTTP/1.1 200"),
+            "官方 SDK 形状的 prune 应可省略 CSRF 头：{resp}"
+        );
+        assert!(resp.contains("\"cleared\":0"), "{resp}");
+        let resp = raw_dashboard(
+            reg.clone(),
+            prune("Origin: http://localhost\r\n").into_bytes(),
+        )
+        .await;
+        assert!(
+            resp.starts_with("HTTP/1.1 403"),
+            "带同源 Origin 的 prune 无 CSRF 必须 403：{resp}"
+        );
         let resp = raw_dashboard(reg.clone(), prune(&csrf).into_bytes()).await;
         assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
         assert!(resp.contains("\"cleared\":0"), "{resp}");

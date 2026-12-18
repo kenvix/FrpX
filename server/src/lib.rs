@@ -4,7 +4,7 @@
 //! `Login` 走控制连接流程，`NewWorkConn` 走工作连接流程，
 //! `NewVisitorConn` 走 visitor 接入流程（stcp / xtcp）。
 //!
-//! 已实现的代理类型：`tcp` / `udp` / `http` / `https` / `stcp` / `xtcp`。
+//! 已实现的代理类型：`tcp` / `udp` / `http` / `https` / `tcpmux` / `stcp` / `sudp` / `xtcp`。
 //!
 //! 本 crate 以**库**的形式提供（二进制只是一个薄薄的 CLI 壳），
 //! 因此所有核心状态机——连接池、路由表、visitor 准入、资源上限、指标——
@@ -15,7 +15,8 @@ pub mod api_v2;
 pub mod audit;
 pub mod dashboard;
 pub mod guard;
-// Windows HTTP.sys 请求队列低层 FFI；尚未接入启动流程 / vhost 桥。
+// Windows HTTP.sys 请求队列低层 FFI；由 serve::http_sys 桥接入 vhost、升级传输
+// 与纯 HTTP 管理监听（Round 26 起）。
 #[cfg(target_os = "windows")]
 pub mod httpsys_ffi;
 pub mod limits;

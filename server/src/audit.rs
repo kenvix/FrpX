@@ -271,36 +271,39 @@ impl AuditLog {
                 return;
             }
         };
+        // 写入、阈值判断与轮转必须在**同一把文件锁**里串行完成。若像旧实现
+        // 那样判断完就释放锁、再另行调用 `rotate()`，阈值刚被越过时其它并发
+        // `record()` 也会看到 `total >= max_bytes` 并各自再轮转一次：后一次
+        // 会先删掉前一次刚写好的 `.1` 备份，再把空的新主文件改名覆盖上去，
+        // 刚写入的记录整段丢失（Round 27 并发回归）。
+        let mut guard = self.file.lock().unwrap_or_else(|e| e.into_inner());
         let mut need_rotate = false;
-        {
-            let mut guard = self.file.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(f) = guard.as_mut() {
-                // JSONL：一行一条，且**一次 write 写完**（避免多进程下交错半行）
-                let mut rec = line.into_bytes();
-                rec.push(b'\n');
-                match f.write_all(&rec) {
-                    Ok(()) => {
-                        let total = self.written.fetch_add(rec.len() as u64, Ordering::Relaxed)
-                            + rec.len() as u64;
-                        if self.max_bytes > 0 && total >= self.max_bytes {
-                            need_rotate = true;
-                        }
+        if let Some(f) = guard.as_mut() {
+            // JSONL：一行一条，且**一次 write 写完**（避免多进程下交错半行）
+            let mut rec = line.into_bytes();
+            rec.push(b'\n');
+            match f.write_all(&rec) {
+                Ok(()) => {
+                    let total = self.written.fetch_add(rec.len() as u64, Ordering::Relaxed)
+                        + rec.len() as u64;
+                    if self.max_bytes > 0 && total >= self.max_bytes {
+                        need_rotate = true;
                     }
-                    Err(e) => {
-                        if !self.warned.swap(true, Ordering::Relaxed) {
-                            tracing::error!(
-                                error = %e,
-                                path = ?self.path,
-                                "写审计日志失败（后续同类错误不再刷屏）；\
-                                 审计记录仍在内存里，面板可查"
-                            );
-                        }
+                }
+                Err(e) => {
+                    if !self.warned.swap(true, Ordering::Relaxed) {
+                        tracing::error!(
+                            error = %e,
+                            path = ?self.path,
+                            "写审计日志失败（后续同类错误不再刷屏）；\
+                             审计记录仍在内存里，面板可查"
+                        );
                     }
                 }
             }
         }
         if need_rotate {
-            self.rotate();
+            self.rotate_locked(&mut guard);
         }
     }
 
@@ -312,11 +315,14 @@ impl AuditLog {
     /// 约 37 MB/h 可持续增长），这条路径可被未认证流量利用来耗尽磁盘。
     /// 轮转失败不致命：改名失败就继续写原文件（下一轮再试），
     /// 重新打开失败则退化成"只留内存"，与写失败的处理口径一致。
-    fn rotate(&self) {
+    /// 调用方必须已经持有 `self.file` 的锁。
+    ///
+    /// 锁覆盖“改名 → 重新打开”的整个过程，因此轮转判定与文件代次切换是
+    /// 原子的：后续写入只能在新的主文件上继续，不会对同一代文件重复轮转。
+    fn rotate_locked(&self, guard: &mut Option<File>) {
         let Some(path) = self.path.as_deref() else {
             return;
         };
-        let mut guard = self.file.lock().unwrap_or_else(|e| e.into_inner());
         // 先关文件再改名：Windows 上打开中的文件不能改名。
         *guard = None;
         let backup = {
@@ -331,7 +337,11 @@ impl AuditLog {
         match open_audit_file(path) {
             Ok(f) => {
                 *guard = Some(f);
-                self.written.store(0, Ordering::Relaxed);
+                // 改名失败时 open 的是仍含旧内容的原文件，按实际大小继续计数；
+                // 改名成功的新文件为 0。不能无条件清零，否则会再等一个完整
+                // 阈值才重试，期间文件可超过上限继续增长。
+                let reopened = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+                self.written.store(reopened, Ordering::Relaxed);
                 tracing::info!(path = ?path, backup = ?backup, "审计日志已轮转");
             }
             Err(e) => {
@@ -710,5 +720,105 @@ mod tests {
 
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(&backup);
+    }
+
+    /// 回归（Round 27）：阈值判断与轮转必须在同一把文件锁里完成。
+    ///
+    /// 旧实现写完就释放文件锁，再按外层的 `need_rotate` 调 `rotate()`。
+    /// 阈值刚被越过时，其它并发 `record()` 也会看到 `total >= max_bytes` 并
+    /// 各自再轮转一次：后一次 rotate 先 `remove_file(<path>.1)` 删掉前一次
+    /// 刚写好的备份，再把空的新主文件改名过去，刚写入的记录整段丢失。
+    ///
+    /// 这里用「7 条写入后，8 个线程同时各写 1 条」确保并发跨过阈值；总数据
+    /// 15 条 < 2×阈值，按设计**只应轮转一次、全部 15 条都应保留**。30 轮
+    /// 重复以稳定命中旧实现的竞态窗口。
+    #[test]
+    fn 并发写入越过阈值只轮转一次且不丢记录() {
+        use std::sync::{Arc, Barrier};
+
+        for round in 0..30usize {
+            let path = tmp_path(&format!("concurrent-{round}"));
+            let backup = {
+                let mut s = path.as_os_str().to_os_string();
+                s.push(".1");
+                PathBuf::from(s)
+            };
+            let _ = std::fs::remove_file(&path);
+            let _ = std::fs::remove_file(&backup);
+
+            let cfg = AuditConfig {
+                enable: true,
+                path: path.to_string_lossy().to_string(),
+                max_entries: 10_000,
+                max_file_mb: 0,
+            };
+            let sample =
+                AuditEvent::new(kind::LOGIN, true).detail(format!("{:04}-{}", 0, "x".repeat(800)));
+            let line_len = serde_json::to_string(&sample).expect("样本可序列化").len() + 1;
+            // 8 条恰好越过阈值；余下 7 条 < 阈值，按设计只会轮转一次且所有
+            // 记录都应当仍在 main + backup 里。
+            let max_bytes = line_len as u64 * 8;
+            let log =
+                Arc::new(AuditLog::from_config_with_max(&cfg, max_bytes).expect("打开审计文件"));
+
+            for i in 0..7usize {
+                log.record(
+                    AuditEvent::new(kind::LOGIN, true)
+                        .detail(format!("{i:04}-{}", "x".repeat(800))),
+                );
+            }
+            assert!(!backup.exists(), "轮 {round}: 7 条尚不应触发轮转");
+
+            let threads = 8usize;
+            let barrier = Arc::new(Barrier::new(threads));
+            let mut handles = Vec::with_capacity(threads);
+            for i in 0..threads {
+                let log = Arc::clone(&log);
+                let barrier = Arc::clone(&barrier);
+                handles.push(std::thread::spawn(move || {
+                    barrier.wait();
+                    log.record(AuditEvent::new(kind::LOGIN, true).detail(format!(
+                        "{:04}-{}",
+                        7 + i,
+                        "x".repeat(800)
+                    )));
+                }));
+            }
+            for h in handles {
+                h.join().expect("写入线程不应 panic");
+            }
+
+            let main = std::fs::read_to_string(&path).unwrap_or_default();
+            let bak = std::fs::read_to_string(&backup).unwrap_or_default();
+            let main_lines: Vec<&str> = main.lines().collect();
+            let backup_lines: Vec<&str> = bak.lines().collect();
+            assert_eq!(
+                backup_lines.len(),
+                8,
+                "轮 {round}: 轮转应只剩一份 8 条的备份（实际 main={} backup={}）",
+                main_lines.len(),
+                backup_lines.len()
+            );
+            assert_eq!(
+                main_lines.len(),
+                7,
+                "轮 {round}: 轮转后主文件应保留余下 7 条（实际 main={} backup={}）",
+                main_lines.len(),
+                backup_lines.len()
+            );
+            let mut seen = std::collections::HashSet::new();
+            for line in backup_lines.iter().chain(main_lines.iter()) {
+                let ev: AuditEvent = serde_json::from_str(line).expect("每行仍应是合法 JSON");
+                assert!(
+                    seen.insert(ev.detail[..4].to_string()),
+                    "轮 {round}: 同一事件重复出现：{}",
+                    ev.detail
+                );
+            }
+            assert_eq!(seen.len(), 15, "轮 {round}: 15 条事件必须全部保留");
+
+            let _ = std::fs::remove_file(&path);
+            let _ = std::fs::remove_file(&backup);
+        }
     }
 }

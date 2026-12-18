@@ -25,8 +25,8 @@ use tokio::time::{interval, Instant};
 use tracing::{info, warn};
 
 use crate::dial::{
-    nlink_quic_server_addr, outbound_ip, quic_dial_deadline, quic_server_addr, raw_connect,
-    tls_server_name_for_connect,
+    nlink_quic_server_addr, outbound_ip, quic_dial_deadline, quic_server_addr,
+    quic_transport_options, raw_connect, tls_server_name_for_connect,
 };
 
 /// 与服务端之间的连接工厂。
@@ -131,13 +131,14 @@ impl ServerLink {
                         client_cert_file: &cfg.tls_cert_file,
                         client_key_file: &cfg.tls_key_file,
                     })?;
-                let (endpoint, conn) = frp::quic::connect_with_tls_deadline(
+                let (endpoint, conn) = frp::quic::connect_with_tls_deadline_and_options(
                     &addr,
                     None,
                     nfrp_common::nlink::ALPN,
                     tls_cfg,
                     server_name,
                     deadline,
+                    quic_transport_options(cfg.as_ref()),
                 )
                 .await?;
                 Ok::<_, anyhow::Error>((addr, endpoint, conn))
@@ -174,13 +175,14 @@ impl ServerLink {
                 client_cert_file: &cfg.tls_cert_file,
                 client_key_file: &cfg.tls_key_file,
             })?;
-            let (endpoint, conn) = frp::quic::connect_with_tls_deadline(
+            let (endpoint, conn) = frp::quic::connect_with_tls_deadline_and_options(
                 &addr,
                 None,
                 frp::quic::ALPN,
                 tls_cfg,
                 server_name,
                 deadline,
+                quic_transport_options(cfg.as_ref()),
             )
             .await?;
             info!(%addr, "QUIC 传输已建立");

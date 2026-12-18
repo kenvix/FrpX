@@ -71,6 +71,22 @@ dashboard_pwd  = "use-a-strong-password"</code></pre>
 
 <p>The dashboard exposes <code>/</code> for the web UI, <code>/api/status</code>, <code>/metrics</code> for Prometheus, <code>/api/healthz</code> as an unauthenticated probe, and <code>/api/v2/*</code> for management.</p>
 
+<h2>HTTP.sys offload (Windows, NFrp-only)</h2>
+<p>On Windows, <code>[httpSys]</code> is enabled by default and hands vhost HTTP/HTTPS, WebSocket/HTTP Upgrade on HTTP.sys URL prefixes, and plain-HTTP <code>webServer</code>/<code>metricsServer</code> to the kernel HTTP.sys. Official frp v0.72.1 rejects this section as an unknown field.</p>
+<pre><code>[httpSys]
+enable = true                          # false keeps the raw listeners
+httpUrlPrefixes = ["http://+:80/"]     # omitted: derived from vhostHTTPPort
+httpsUrlPrefixes = ["https://+:443/"]  # needs an existing HTTP.sys SSL binding</code></pre>
+<p>When prefixes are omitted they derive from <code>proxyBindAddr</code> (or <code>bindAddr</code>). HTTPS needs a certificate in <code>LocalMachine\\My</code> bound with <code>netsh http add sslcert</code>; a wildcard <code>+</code> prefix without admin needs a URL ACL. Failure warns and falls back to a raw listener only if that port has one. Known limits: interim responses other than 100/101 are dropped, vhost <code>CONNECT</code> is rejected, request trailers are dropped, and <code>https</code> SNI-passthrough no longer works on an HTTP.sys-handled <code>vhostHTTPSPort</code>. See the README for details.</p>
+
+<h2>metricsServer (v0.72)</h2>
+<pre><code>[metricsServer]
+addr = "127.0.0.1"
+port = 7501
+# user = "monitor"
+# password = "a-strong-password"</code></pre>
+<p>Separate health/metrics/pprof listener on frps and frpc; disabled when <code>port</code> is 0 or unset. <code>[metricsServer.tls]</code> supports cert/key and stays on the raw rustls listener rather than HTTP.sys.</p>
+
 <h2>Access control (ACL)</h2>
 <pre><code>[acl]
 allow = ["10.0.0.0/8", "192.168.0.0/16", "2001:db8::/32"]
@@ -211,12 +227,17 @@ remote_port = 6000</code></pre>
 
 <h2>Transports</h2>
 <pre><code>[transport]
-protocol = "tcp"           # tcp | kcp | quic | websocket
+protocol = "tcp"           # tcp | kcp | quic | websocket | wss | http-upgrade | http-upgrade-tls
 
 [transport.tls]
 enable = true
 # verifyServerCert = true  # defaults to false, same as the official frpc
-# trustedCaFile = "/etc/nfrp/ca.crt"</code></pre>
+# trustedCaFile = "/etc/nfrp/ca.crt"
+# useSystemCa = true       # v0.72: verify against OS roots (trustedCaFile is appended)
+
+[transport.httpUpgrade]    # NFrp-only HTTP Upgrade transport
+path = "/~!frp-upgrade"    # must match the server
+upgrade = "frp"            # or "websocket"</code></pre>
 
 <div class="callout warn">
 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><path d="M12 9v4M12 17h.01"/></svg>
@@ -224,6 +245,14 @@ enable = true
 <strong>The client does not verify the server certificate by default</strong>
 <p>This matches the official frpc, which is <code>InsecureSkipVerify</code>. Verifying by default would break every official frps.<br>
 <strong>For your own server, turn verification on</strong>: set <code>verifyServerCert = true</code> and provide <code>trustedCaFile</code>. Note that an official frpc cannot connect once verification is on, which is why this is a self-client plus self-server scenario.</p>
+</div>
+</div>
+
+<div class="callout">
+<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/></svg>
+<div>
+<strong>HTTP Upgrade and system-CA verification</strong>
+<p><code>http-upgrade</code> / <code>http-upgrade-tls</code> and <code>[transport.httpUpgrade]</code> are NFrp-only; official frp v0.72.1 rejects them, so both ends must be NFrp. <code>http-upgrade</code> still follows the default <code>tls.enable = true</code>; for plaintext on an <code>http://</code> prefix set <code>[transport.tls] enable = false</code>. For verification, <code>useSystemCa = true</code> uses OS roots; when combined with <code>trustedCaFile</code>, the file is appended to those roots.</p>
 </div>
 </div>
 
@@ -244,6 +273,12 @@ local_ip = "127.0.0.1"
 local_port = 53
 remote_port = 6053</code></pre>
 <p>Full field list for all eight types: <a href="#/proxy-types">Proxy types</a>.</p>
+
+<h2>metricsServer (v0.72)</h2>
+<pre><code>[metricsServer]
+addr = "127.0.0.1"
+port = 7401</code></pre>
+<p>Optional separate runtime-metrics and health listener for frpc, disabled when <code>port</code> is 0 or unset. Authentication, TLS and pprof options mirror the server-side <code>[metricsServer]</code>.</p>
 
 <h2>Local admin UI</h2>
 <pre><code>[webServer]
@@ -483,7 +518,7 @@ Why: plugin plus an arbitrary <code>local_addr</code> turns the client into a ge
 /* ======================== Transports ======================== */
 PAGES_EN['transports'] = `
 <h1>Transports</h1>
-<p class="lead">The control connection can ride on four transports. Which one you pick depends on your network, not on features.</p>
+<p class="lead">The control connection can ride on five transports. Which one you pick depends on your network, not on features.</p>
 
 <h2>Comparison</h2>
 <div class="table-wrap">
@@ -494,6 +529,7 @@ PAGES_EN['transports'] = `
 <tr><td><code>kcp</code></td><td>UDP</td><td>Lossy links, high packet loss</td><td>Bandwidth heavy, amplification risk (see below)</td></tr>
 <tr><td><code>quic</code></td><td>UDP plus TLS 1.3</td><td>Mobile networks, frequent switching</td><td>Needs UDP open</td></tr>
 <tr><td><code>websocket</code></td><td>TCP plus HTTP/1.1 upgrade</td><td>Through HTTP proxies or CDNs</td><td>One more layer</td></tr>
+<tr><td><code>http-upgrade</code></td><td>TCP plus HTTP/1.1 Upgrade (101)</td><td>Through HTTP proxies/CDNs that do not carry WebSocket; raw bytes after 101</td><td>NFrp-only; follows the TLS default</td></tr>
 </tbody>
 </table>
 </div>
@@ -508,11 +544,19 @@ kcpBindPort = 7000
 quicBindPort = 7001</code></pre>
 
 <h2>TLS wrapper</h2>
-<p>TLS is an optional layer on top and works with all four transports:</p>
+<p>TLS is an optional layer on top and works with all five transports:</p>
 <pre><code>[transport.tls]
 enable = true
 # server also needs certFile / keyFile
 # client verification: verifyServerCert = true plus trustedCaFile</code></pre>
+
+<div class="callout">
+<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/></svg>
+<div>
+<strong>HTTP Upgrade is an NFrp-only transport</strong>
+<p>Set <code>transport.protocol = "http-upgrade"</code> (or <code>http-upgrade-tls</code>) and optionally <code>[transport.httpUpgrade] path/upgrade</code>. Official frp v0.72.1 rejects both. <code>http-upgrade</code> still honors <code>transport.tls.enable = true</code> by default: set <code>enable = false</code> for plaintext on an <code>http://</code> prefix, or use <code>http-upgrade-tls</code> with an <code>https://</code> prefix.</p>
+</div>
+</div>
 
 <div class="callout warn">
 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><path d="M12 9v4M12 17h.01"/></svg>
@@ -834,7 +878,7 @@ PAGES_EN['security'] = `
 <p><strong>ACL comes first</strong>, so a denied address never spends a handshake.</p>
 
 <h2>Every data-plane entry covered by ACL</h2>
-<p>This is where ten rounds of auditing kept finding problems. Current state:</p>
+<p>This is where seventeen rounds of auditing (through v0.6.6) kept finding problems. Current state:</p>
 <div class="table-wrap">
 <table>
 <thead><tr><th>Entry point</th><th>ACL</th><th>When added</th></tr></thead>
@@ -1018,12 +1062,12 @@ maxFileMB = 64         # rotation threshold, 0 disables</code></pre>
 /* ======================== Security history ======================== */
 PAGES_EN['changes'] = `
 <h1>Security history</h1>
-<p class="lead">Ten rounds of auditing, 140 fixes, each with a regression test and a revert check. Listed by round.</p>
+<p class="lead">Seventeen rounds of auditing through v0.6.6, with regression tests and revert checks. Listed by round.</p>
 
 <div class="stats">
-<div class="stat"><div class="stat-value">10</div><div class="stat-label">Audit rounds</div></div>
-<div class="stat"><div class="stat-value">140</div><div class="stat-label">Fixes</div></div>
-<div class="stat"><div class="stat-value">785</div><div class="stat-label">Tests</div></div>
+<div class="stat"><div class="stat-value">17</div><div class="stat-label">Audit rounds</div></div>
+<div class="stat"><div class="stat-value">140+</div><div class="stat-label">Fixes</div></div>
+<div class="stat"><div class="stat-value">2395</div><div class="stat-label">Tests</div></div>
 <div class="stat"><div class="stat-value">0</div><div class="stat-label">Open high severity</div></div>
 </div>
 
@@ -1046,6 +1090,9 @@ PAGES_EN['changes'] = `
 <tr><td>12</td><td>v0.6.1</td><td>Audit trail for dashboard admin actions</td><td>3 items</td></tr>
 <tr><td>13</td><td>v0.6.4</td><td><strong>Load balancing, KCP and health checks aligned with the official frp</strong></td><td>Alignment plus one scheduler defect</td></tr>
 <tr><td>14</td><td>v0.6.4</td><td>Third-party penetration review: HTTP semantics and security headers</td><td>3 items plus one test flake</td></tr>
+<tr><td>15</td><td>v0.6.5</td><td>Fill gaps in unimplemented configuration options</td><td>Fixed an OIDC ES256 verification-format bug; added 9 real-IdP e2e cases</td></tr>
+<tr><td>16</td><td>v0.6.6</td><td>Official 0.71 compatibility closeout (NatHole/xtcp, SSH gateway, pprof, Windows VNet)</td><td>Real e2e passed; fixed SSH gateway metrics bug; Windows VirtualNet verified</td></tr>
+<tr><td>17</td><td>v0.6.6</td><td>Follow-up from local reproduction reports</td><td>5 items: 4 reproduced and fixed; dependency advisories cleared (330 crates)</td></tr>
 </tbody>
 </table>
 </div>
@@ -1078,11 +1125,7 @@ The fix caps the session table at 1024 entries. What kept this from being high s
 <p>This caught a class of problem more insidious than an ineffective fix: <strong>a test that measures the wrong thing</strong>. For example a test dropping the handle of the very object it needed to observe, or a revert that failed to compile due to a brace mismatch and was misread as a pass.</p>
 
 <h2>Full records</h2>
-<p>The raw reports live in the repository root:</p>
-<ul>
-<li><code>SECURITY-FIXES.md</code> for rounds one to three</li>
-<li><code>SECURITY-FIXES-ROUND4.md</code> through <code>ROUND12.md</code> for the rest</li>
-</ul>
+<p>The per-round reports are consolidated in <a href="https://github.com/Nu0vo1212/Rust-Frp/blob/main/SECURITY-ALL-FIXES.md"><code>SECURITY-ALL-FIXES.md</code></a> in the repository root. No separate <code>SECURITY-FIXES-ROUND*.md</code> files remain; later changes are recorded in <code>CHANGELOG.md</code>.</p>
 <p><a href="https://github.com/Nu0vo1212/Rust-Frp" target="_blank" rel="noopener">View on GitHub</a></p>
 `;
 
@@ -1131,7 +1174,7 @@ PAGES_EN['api'] = `
 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><path d="M12 9v4M12 17h.01"/></svg>
 <div>
 <strong>Official-compatible list envelopes, with the native v2 shape still available</strong>
-<p><code>/api/v2/clients</code> and <code>/api/v2/proxies</code> default to the official frps v0.72.1 <code>{"code":200,"msg":"success","data":{"total":...,"page":1,"pageSize":50,"items":[...]}}</code> envelope, so official SDKs and dashboards work without extra parameters. Other NFRP v2 endpoints keep <code>{"api":"v2","data":...}</code> and report failures as <code>{"error":{"code","message"}}</code>. To request the native NFRP list shape instead, add <code>?format=nfrp</code> (or <code>?envelope=nfrp</code>) together with <code>?all=1</code> or a filter, or use a native-only parameter such as <code>all</code>, <code>page_size</code>, or <code>client</code>. Native full enumeration still requires <code>all=1</code>.</p>
+<p><code>/api/v2/clients</code> and <code>/api/v2/proxies</code> default to the official frps v0.72.1 <code>{"code":200,"msg":"success","data":{"total":...,"page":1,"pageSize":50,"items":[...]}}</code> envelope, so official SDKs and dashboards work without extra parameters. Other NFrp v2 endpoints keep <code>{"api":"v2","data":...}</code> and report failures as <code>{"error":{"code","message"}}</code>. To request the native NFrp list shape instead, add <code>?format=nfrp</code> (or <code>?envelope=nfrp</code>) together with <code>?all=1</code> or a filter, or use a native-only parameter such as <code>all</code>, <code>page_size</code>, or <code>client</code>. Native full enumeration still requires <code>all=1</code>.</p>
 </div>
 </div>
 
@@ -1346,7 +1389,7 @@ PAGES_EN['nlink'] = `
   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/></svg>
   <div>
     <strong>Status: available since v0.7.4, disabled by default</strong>
-    <p>Every capability is implemented and covered by the 20 end-to-end cases in <code>server/tests/nlink_e2e.rs</code>. Both the server and the client must set <code>[nlink] enable = true</code> explicitly. When disabled, behaviour is identical to 0.6.x.</p>
+    <p>Every capability is implemented and covered by the 22 end-to-end cases in <code>server/tests/nlink_e2e.rs</code>. Both the server and the client must set <code>[nlink] enable = true</code> explicitly. When disabled, behaviour is identical to 0.6.x.</p>
   </div>
 </div>
 <h2>Scope</h2>
@@ -1359,7 +1402,7 @@ PAGES_EN['nlink'] = `
 <li>when disabled, the cost is zero and the code is not compiled in.</li>
 </ul>
 <h2>Version detection</h2>
-<p>The server distinguishes four handshakes on the same port, using the first byte only:</p>
+<p>WebSocket / HTTP Upgrade <code>GET</code> request lines are sniffed first on the main port; other connections are then classified as one of four protocol-version handshakes using only the first byte:</p>
 <div class="table-wrap">
 <table>
 <thead><tr>
@@ -1676,9 +1719,9 @@ quic = true        # connect to the server over QUIC (requires quic_listen)</cod
 <p>A compile-time <code>nlink</code> feature (on by default) plus a runtime <code>[nlink] enable</code> (false by default).</p>
 <p>With <code>--no-default-features</code>, the <code>_nlink</code> key is <strong>absent</strong> from <code>LoginResp</code> and <code>NewWorkConn</code>, so packets are byte-identical to 0.6.x. This was verified: such a build has no nlink in <code>cargo tree --no-default-features</code>.</p>
 <h3>4. Dual-stack coexistence</h3>
-<p>Two handshakes are recognised on the same port using only the first byte: <code>NFRPLNK1</code>, <code>FRP\\0\\x02\\r\\n</code>, and <code>{</code> never overlap. If the extension handshake fails, the client falls back transparently.</p>
+<p>On the same port, the NLink preamble, the v2 magic and the v1 <code>{</code> first byte never overlap; WebSocket / HTTP Upgrade <code>GET</code> request lines are sniffed first. If the extension handshake fails, the client falls back transparently.</p>
 <h3>5. Testability</h3>
-<p>Every row of the compatibility matrix has a matching end-to-end case. There are 20 NLink cases covering resume, identity, knocking, rate limiting, QUIC, gating, and old-client fallback. The matrix itself is checked by a test: a case-name mismatch fails CI.</p>
+<p>Every row of the compatibility matrix has a matching end-to-end case. There are 22 NLink cases covering resume, identity, knocking, rate limiting, QUIC, gating, and old-client fallback. The matrix itself is checked by a test: a case-name mismatch fails CI.</p>
 <h2>Explicitly out of scope</h2>
 <div class="table-wrap">
 <table>

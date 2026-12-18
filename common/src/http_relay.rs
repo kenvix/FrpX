@@ -607,20 +607,37 @@ impl HeadParts {
     /// 剥掉，绝不让报文结构被撑开。
     ///
     /// 从线路读进来的头已经由 [`Self::parse`] 拒绝裸 CR/LF 并规范化起始行，
-    /// 正常路径上这里的 `strip_crlf` 是幂等的；它只兜手工构造 / 改写后的值。
+    /// 正常路径上这里的剥离是幂等的；它只兜手工构造 / 改写后的值。
+    ///
+    /// 性能：不为每个干净的头名/头值各分配一个 `String`，而是在输出缓冲上
+    /// 直接追加（`push_crlf_stripped`）。vhost/HTTP.sys 每个请求都会走这里，
+    /// 12 个头的请求从 ~25 次分配降到 1 次，且仍做同样的 CR/LF/NUL 防护。
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut s = String::with_capacity(256);
-        s.push_str(&strip_crlf(&self.start_line));
+        let mut cap = self.start_line.len() + 4;
+        for (k, v) in &self.headers {
+            cap += k.len() + v.len() + 4;
+        }
+        let mut s = String::with_capacity(cap);
+        push_crlf_stripped(&mut s, &self.start_line);
         s.push_str("\r\n");
         for (k, v) in &self.headers {
-            s.push_str(&strip_crlf(k));
+            push_crlf_stripped(&mut s, k);
             s.push_str(": ");
-            s.push_str(&strip_crlf(v));
+            push_crlf_stripped(&mut s, v);
             s.push_str("\r\n");
         }
         s.push_str("\r\n");
         s.into_bytes()
     }
+}
+
+/// 把去掉 CR / LF / NUL 的 `s` 直接追加到 `out`，干净输入零分配。
+fn push_crlf_stripped(out: &mut String, s: &str) {
+    if !s.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+        out.push_str(s);
+        return;
+    }
+    out.extend(s.chars().filter(|c| *c != '\r' && *c != '\n' && *c != '\0'));
 }
 
 /// 去掉 CR / LF / NUL。

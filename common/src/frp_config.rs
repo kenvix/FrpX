@@ -72,7 +72,7 @@ autoGenPrivateKeyPath auto_gen_private_key_path bandwidthLimit bandwidthLimitMod
 bandwidth_limit bandwidth_limit_mode batch_work_conn bindAddr bindPort bind_addr bind_port
 burst certFile clientID clientSecret client_id command connectServerLocalIP
 connect_server_local_ip control_port crtPath custom404Page customDomains custom_404_page
-custom_domains dashboard_port dashboard_pwd dashboard_user default_role deny denyUnknown
+custom_domains dashboard_port dashboard_pwd dashboard_user defaultRole default_role deny denyUnknown
 destinationIP detailedErrorsToClient detailed_errors_to_client dialServerKeepalive
 dialServerTimeout dial_server_keepalive dial_server_timeout disableAssistedAddrs
 disableCustomTLSFirstByte disablePrintColor disable_print_color dnsServer dns_server dst enable
@@ -81,7 +81,8 @@ featureGates features file force gateway group groupKey group_key header_len hea
 health_check_http_headers health_check_interval_s health_check_max_failed
 health_check_timeout_s health_check_type health_check_url heartbeatInterval heartbeatTimeout
 heartbeat_interval heartbeat_timeout host hostHeaderRewrite host_header_rewrite hot_reload
-httpHeaders httpPassword httpPlugins httpUser httpSys http_sys httpUpgrade http_upgrade http_pwd http_user identity_ttl includes
+httpHeaders httpPassword httpPlugins httpUser httpSys http_sys httpUpgrade http_upgrade http_pwd http_user
+httpUrlPrefixes http_url_prefixes httpsUrlPrefixes https_url_prefixes identity_ttl includes
 insecureSkipVerify intervalSeconds issuer kcpBindPort kcp_bind_port kcp_max_sessions
 keepTunnelOpen keepalivePeriod keyFile keyPath knock knock_secret lb_policy level limits
 loadBalancer localAddr localIP localPath localPort local_addr locations log log_level log_to
@@ -95,8 +96,9 @@ p2p_enable p2p_port password path plugin plugin_crt_path plugin_host_header_rewr
 plugin_key_path plugin_local_addr plugin_local_path plugin_passwd plugin_request_headers
 plugin_strip_prefix plugin_user poolCount pool_count port portRange pprofEnable pprof_enable
 privateKeyFile private_caps protocol proxies proxy proxyBindAddr proxyProtocolVersion proxyURL
-proxy_bind_addr proxy_protocol_version proxy_url quic quicBindPort quic_addr quic_bind_port
-quic_listen quic_migrate rate reconnect_interval remotePort remote_port requestHeaders
+ proxy_bind_addr proxy_protocol_version proxy_url quic quicBindPort quic_addr quic_bind_port
+ quic_keepalive_period quic_listen quic_max_idle_timeout quic_max_incoming_streams quic_migrate
+ rate reconnect_interval remotePort remote_port requestHeaders
 responseHeaders resume resume_ttl roles routeByHTTPUser route_by_http_user scope secret
 secretKey secret_key serverAddr serverName serverPort serverUser server_addr server_name
 server_port server_user server_work_port set skipExpiryCheck skipIssuerCheck src
@@ -394,7 +396,24 @@ fn normalize_log_table(t: &mut toml::Table, kind: &str) -> Result<()> {
     )
 }
 
-fn reject_quic_table(quic: &toml::Table, kind: &str, path: &str) -> Result<()> {
+/// 官方 `transport.quic.*`（`keepalivePeriod` / `maxIdleTimeout` /
+/// `maxIncomingStreams`）搬到顶层 `quic_*` 字段，交给运行时真正设置
+/// quinn 的 `TransportConfig`（而不是只接受字段后丢弃）。
+fn hoist_quic_table(
+    t: &mut toml::Table,
+    quic: &mut toml::Table,
+    kind: &str,
+    path: &str,
+) -> Result<()> {
+    hoist_from_table(
+        t,
+        quic,
+        &[
+            ("keepalivePeriod", "quic_keepalive_period"),
+            ("maxIdleTimeout", "quic_max_idle_timeout"),
+            ("maxIncomingStreams", "quic_max_incoming_streams"),
+        ],
+    );
     reject_leftover(
         quic,
         &["keepalivePeriod", "maxIdleTimeout", "maxIncomingStreams"],
@@ -488,16 +507,16 @@ fn hoist_http_upgrade_table(t: &mut toml::Table, tr: &mut toml::Table, kind: &st
     Ok(())
 }
 
-/// 官方 `transport.quic.*`（NFRP 尚未实现）+ NFRP 的 `transport.websocket.*`
-/// 与 `transport.httpUpgrade.*`。都接受官方/项目已知字段，未知字段照样拒绝。
+/// 官方 `transport.quic.*` + NFRP 的 `transport.websocket.*` 与
+/// `transport.httpUpgrade.*`。都接受官方/项目已知字段，未知字段照样拒绝。
 fn check_transport_extras(
     t: &mut toml::Table,
     tr: &mut toml::Table,
     kind: &str,
     server: bool,
 ) -> Result<()> {
-    if let Some(quic) = take_table_ci(tr, "quic", kind, "transport.quic")? {
-        reject_quic_table(&quic, kind, "transport.quic")?;
+    if let Some(mut quic) = take_table_ci(tr, "quic", kind, "transport.quic")? {
+        hoist_quic_table(t, &mut quic, kind, "transport.quic")?;
     }
     hoist_websocket_table(t, tr, kind, server)?;
     hoist_http_upgrade_table(t, tr, kind)

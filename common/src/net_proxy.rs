@@ -25,12 +25,29 @@
 //!   没有"自签"的普遍需求；要自签请用 http 代理或换证书）；
 //! * 认证信息只从 URL 的 userinfo 读，**不进日志**（日志里只打 host:port）。
 
+use std::net::SocketAddr;
+
 use anyhow::{anyhow, bail, Context, Result};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
+use tokio::net::{TcpSocket, TcpStream};
+use tokio::task::JoinSet;
 use tokio::time::Instant;
+use tracing::warn;
 
 use crate::frp::stream::BoxStream;
+
+/// 代理侧 TCP 建连的附加选项。
+///
+/// `connectServerLocalIP` 与 `dialServerKeepalive` 是官方 `libnet` 的
+/// `WithLocalAddr` / `WithKeepAlive`：它们约束的是 **frpc 连到 proxy 的那条
+/// TCP**，不是隧道目标（目标仍由代理解析）。`0` / `None` 保持旧的默认行为。
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TcpDialConfig {
+    /// 绑定本地出口地址；`None` 表示交给系统选源地址。
+    pub local_bind: Option<SocketAddr>,
+    /// 建连后开启 SO_KEEPALIVE 的空闲秒数；`0` 表示不显式开启。
+    pub keepalive_secs: u64,
+}
 
 /// 通过 `proxy_url` 建立一条到 `host:port` 的隧道。
 ///
@@ -60,7 +77,33 @@ pub async fn connect_with_deadline(
     dns_server: &str,
     deadline: Option<Instant>,
 ) -> Result<BoxStream> {
-    let fut = connect_inner(proxy_url, host, port, dns_server, deadline);
+    connect_with_deadline_and_tcp_options(
+        proxy_url,
+        host,
+        port,
+        _tls_to_target,
+        dns_server,
+        deadline,
+        TcpDialConfig::default(),
+    )
+    .await
+}
+
+/// 同 [`connect_with_deadline`]，并把 `connectServerLocalIP` /
+/// `dialServerKeepalive` 应用到**代理侧**的 TCP 拨号。
+///
+/// 目标 `host` 只作为 CONNECT / SOCKS5 的目标字符串原样交给代理解析；
+/// 客户端本地只解析 `proxyURL` 的主机名（以及空 `proxyURL` 时的直连目标）。
+pub async fn connect_with_deadline_and_tcp_options(
+    proxy_url: &str,
+    host: &str,
+    port: u16,
+    _tls_to_target: Option<&str>,
+    dns_server: &str,
+    deadline: Option<Instant>,
+    tcp: TcpDialConfig,
+) -> Result<BoxStream> {
+    let fut = connect_inner(proxy_url, host, port, dns_server, deadline, tcp);
     match deadline {
         Some(at) => match tokio::time::timeout_at(at, fut).await {
             Ok(r) => r,
@@ -76,9 +119,10 @@ async fn connect_inner(
     port: u16,
     dns_server: &str,
     deadline: Option<Instant>,
+    tcp: TcpDialConfig,
 ) -> Result<BoxStream> {
     if proxy_url.trim().is_empty() {
-        let stream = connect_target(host, port, dns_server, deadline, "连接").await?;
+        let stream = connect_target(host, port, dns_server, deadline, "连接", tcp).await?;
         return Ok(Box::pin(stream));
     }
 
@@ -98,7 +142,8 @@ async fn connect_inner(
 
     match scheme.as_str() {
         "http" | "https" => {
-            let raw = connect_target(&phost, pport, dns_server, deadline, "连接代理").await?;
+            let raw =
+                connect_target(&phost, pport, dns_server, deadline, "连接代理", tcp).await?;
             let mut stream: BoxStream = Box::pin(raw);
             if scheme == "https" {
                 let name = crate::httpc::tls_server_name(&phost)
@@ -120,8 +165,15 @@ async fn connect_inner(
             http_connect(stream, &phost, pport, userinfo.as_ref(), host, port).await
         }
         "socks5" | "socks5h" => {
-            let stream =
-                connect_target(&phost, pport, dns_server, deadline, "连接 SOCKS5 代理").await?;
+            let stream = connect_target(
+                &phost,
+                pport,
+                dns_server,
+                deadline,
+                "连接 SOCKS5 代理",
+                tcp,
+            )
+            .await?;
             let boxed: BoxStream = Box::pin(stream);
             socks5_connect(boxed, userinfo.as_ref(), host, port).await
         }
@@ -140,19 +192,139 @@ async fn connect_target(
     dns_server: &str,
     deadline: Option<Instant>,
     label: &str,
+    tcp: TcpDialConfig,
 ) -> Result<TcpStream> {
     let target = host_port(host, port);
-    let addrs = crate::dns::resolve_all_with(dns_server, &target)
+    let mut addrs = crate::dns::resolve_all_with(dns_server, &target)
         .await
         .with_context(|| format!("{label}：解析 {target} 失败"))?;
     if addrs.is_empty() {
         bail!("{label}：解析 {target} 没有返回任何地址");
     }
-    let stream = crate::httpc::connect_happy_eyeballs(&addrs, deadline)
-        .await
-        .with_context(|| format!("{label} {target} 失败（全部解析地址均不可达或超出剩余预算）"))?;
+    if let Some(local) = tcp.local_bind {
+        // 与 `dial_server` 一致：源地址族必须和候选目标同族。混合 A/AAAA
+        // 里只保留同族地址，避免把 v4 本地地址 bind 到 v6 socket 上。
+        addrs.retain(|addr| addr.is_ipv4() == local.is_ipv4());
+        if addrs.is_empty() {
+            bail!("{label}：connectServerLocalIP {local} 与 {target} 的解析地址协议族不一致");
+        }
+    }
+    let stream = match tcp.local_bind {
+        Some(local) => connect_happy_eyeballs_bound(&addrs, local, deadline)
+            .await
+            .with_context(|| {
+                format!("{label} {target} 失败（全部解析地址均不可达或超出剩余预算）")
+            })?,
+        None => crate::httpc::connect_happy_eyeballs(&addrs, deadline)
+            .await
+            .with_context(|| {
+                format!("{label} {target} 失败（全部解析地址均不可达或超出剩余预算）")
+            })?,
+    };
     let _ = stream.set_nodelay(true);
+    if tcp.keepalive_secs > 0 {
+        if let Err(e) = crate::util::set_tcp_keepalive(&stream, tcp.keepalive_secs) {
+            warn!(
+                "设置 TCP keepalive 失败（dialServerKeepalive = {} 秒）：{e}",
+                tcp.keepalive_secs
+            );
+        }
+    }
     Ok(stream)
+}
+
+/// 绑定指定本地地址的 Happy Eyeballs 拨号，语义与
+/// [`crate::httpc::connect_happy_eyeballs`] 一致（按 `HAPPY_EYEBALLS_STAGGER`
+/// 错峰，整组共享 `deadline`，任一成功即返回）。
+async fn connect_happy_eyeballs_bound(
+    addrs: &[SocketAddr],
+    local: SocketAddr,
+    deadline: Option<Instant>,
+) -> Result<TcpStream> {
+    let total = addrs.len();
+    let mut tasks: JoinSet<(SocketAddr, Result<TcpStream>)> = JoinSet::new();
+    let start = Instant::now();
+    let mut next = 0usize;
+    let mut next_start = start;
+    let mut last_err: Option<(SocketAddr, anyhow::Error)> = None;
+
+    loop {
+        if next < total && Instant::now() >= next_start {
+            let addr = addrs[next];
+            next += 1;
+            tasks.spawn(async move {
+                let result = dial_bound(addr, local).await;
+                (addr, result)
+            });
+            next_start = start + crate::httpc::HAPPY_EYEBALLS_STAGGER * (next as u32);
+            continue;
+        }
+        if tasks.is_empty() && next >= total {
+            break;
+        }
+
+        let has_next = next < total;
+        let stagger_until = next_start;
+        let stagger = async move {
+            if has_next {
+                tokio::time::sleep_until(stagger_until).await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+        let timeout = async {
+            match deadline {
+                Some(at) => tokio::time::sleep_until(at).await,
+                None => std::future::pending::<()>().await,
+            }
+        };
+        tokio::pin!(stagger);
+        tokio::pin!(timeout);
+        tokio::select! {
+            biased;
+            joined = tasks.join_next(), if !tasks.is_empty() => {
+                match joined {
+                    Some(Ok((_addr, Ok(stream)))) => return Ok(stream),
+                    Some(Ok((addr, Err(e)))) => {
+                        last_err = Some((addr, e));
+                        if next < total {
+                            next_start = Instant::now();
+                        }
+                    }
+                    Some(Err(e)) => {
+                        last_err = Some((local, anyhow!("拨号任务异常结束：{e}")));
+                    }
+                    None => {}
+                }
+            }
+            _ = &mut stagger, if has_next => {}
+            _ = &mut timeout, if deadline.is_some() => {
+                return Err(anyhow!(
+                    "建连超时：已尝试 {next}/{total} 个地址，剩余预算已用完"
+                ));
+            }
+        }
+    }
+
+    match last_err {
+        Some((addr, e)) => Err(e).with_context(|| {
+            format!("连接 {addr} 失败（已尝试全部 {total} 个绑定本地地址 {local} 的候选）")
+        }),
+        None => Err(anyhow!("没有可用地址完成建连")),
+    }
+}
+
+async fn dial_bound(addr: SocketAddr, local: SocketAddr) -> Result<TcpStream> {
+    let socket = if addr.is_ipv4() {
+        TcpSocket::new_v4()
+    } else {
+        TcpSocket::new_v6()
+    }
+    .context("创建 TCP socket 失败")?;
+    socket
+        .bind(local)
+        .with_context(|| format!("绑定本地地址 {local} 失败"))?;
+    socket.connect(addr).await.map_err(anyhow::Error::from)
 }
 
 /// 把 `host` + `port` 拼成可交给 resolver 的字符串（IPv6 需加方括号）。

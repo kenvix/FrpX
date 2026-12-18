@@ -57,6 +57,7 @@ pub(crate) fn test_pending(proxy: &str, slot: Option<ConnSlot>) -> PendingUser {
 use super::*;
 use crate::limits::Limit;
 use crate::registry::ServerLimits;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc;
 
 fn client_with(conn_limit: Limit, registry: &Registry) -> Arc<ClientState> {
@@ -842,6 +843,101 @@ async fn 服务端带宽限流真的生效且双向不丢字节() {
 // Round 6 登录前闸门 / NLink 身份密钥回归
 // ==================================================================
 
+/// 观察底层 TCP 是否读到 EOF / 错误的探针。
+///
+/// `MuxSession` 必须完整拥有底层流；套一层 `EofTap` 后，测试在会话仍被持有
+/// （不能直接 read TCP）时也能判断服务端是否已经关闭整条 yamux 连接。
+struct EofTap {
+    inner: tokio::net::TcpStream,
+    eof: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl AsyncRead for EofTap {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        let r = std::pin::Pin::new(&mut self.inner).poll_read(cx, buf);
+        if matches!(r, std::task::Poll::Ready(Ok(()))) && buf.filled().len() == before {
+            self.eof.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        if matches!(r, std::task::Poll::Ready(Err(_))) {
+            self.eof.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        r
+    }
+}
+
+impl AsyncWrite for EofTap {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+/// 连接服务端并返回带 EOF 探针的 `MuxSession`。
+async fn open_eof_mux(
+    port: u16,
+) -> (
+    nfrp_common::frp::mux::MuxSession,
+    Arc<std::sync::atomic::AtomicBool>,
+) {
+    let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect");
+    let _ = tcp.set_nodelay(true);
+    let eof = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let tap = EofTap {
+        inner: tcp,
+        eof: eof.clone(),
+    };
+    (
+        nfrp_common::frp::mux::MuxSession::new(Box::pin(tap), None),
+        eof,
+    )
+}
+
+/// 等服务端把当前在线客户端数清零（最多 `timeout`）。
+async fn wait_client_count(registry: &Registry, want: usize, timeout: Duration) -> bool {
+    tokio::time::timeout(timeout, async {
+        while registry.client_count() != want {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .is_ok()
+}
+
+/// 等 EOF 探针变成 true（最多 `timeout`）。
+async fn wait_eof(eof: &Arc<std::sync::atomic::AtomicBool>, timeout: Duration) -> bool {
+    tokio::time::timeout(timeout, async {
+        while !eof.load(std::sync::atomic::Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .is_ok()
+}
+
 /// OIDC-only（`auth.token` 为空）时，NLink 身份 / 续传令牌的 HMAC 密钥必须
 /// 是每进程随机密钥，而不是公开的 `sha256("nlink-identity|")`。
 ///
@@ -1211,6 +1307,456 @@ async fn yamux_max_clients拒绝后登录前流预算仍生效() {
     );
     drop(stalled);
     drop(occupant);
+    server.abort();
+}
+
+// ==================================================================
+// Round 27 F1/F2/F3/F5：登录闸门时序 + yamux 会话生命周期回归
+// ==================================================================
+
+/// 启一个仅供这些回归使用的真实 TCP 服务端（随机端口）。
+async fn start_core_test_server(
+    cfg: ServerConfig,
+    registry: Arc<Registry>,
+) -> (u16, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind tcp");
+    let port = listener.local_addr().expect("local_addr").port();
+    let server = tokio::spawn(async move {
+        let _ = super::serve_on(listener, Arc::new(cfg), registry).await;
+    });
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    (port, server)
+}
+
+/// 在给定 mux 会话上做一次普通（非 NLink）v2 登录。
+async fn login_plain_mux(
+    mux: &nfrp_common::frp::mux::MuxSession,
+    previous_run_id: Option<&str>,
+) -> (FrpConn, String) {
+    use nfrp_common::{
+        frp::{conn, WireVersion},
+        security::Credential,
+    };
+    let stream = tokio::time::timeout(Duration::from_secs(3), mux.open_stream())
+        .await
+        .expect("open_stream 超时")
+        .expect("open_stream 失败");
+    let (conn, run_id, _, _) = tokio::time::timeout(
+        Duration::from_secs(5),
+        conn::client_handshake_with_run_id(
+            stream,
+            WireVersion::V2,
+            &Credential::Token("tok".into()),
+            "r27-core-test",
+            "alice",
+            &std::collections::HashMap::new(),
+            0,
+            Default::default(),
+            None,
+            previous_run_id,
+        ),
+    )
+    .await
+    .expect("登录握手超时")
+    .expect("登录握手失败");
+    (conn, run_id)
+}
+
+/// Round 27 F2/F1 的闸门状态机回归：
+///
+/// * 写成功 LoginResp 之前 `mark_login_resp(..., true)` 就应免闸（即使
+///   `Registry` 还没 insert）——旧实现要等 `handle_control` / `insert` 之后；
+/// * 可接纳登录的会话在控制任务退出（正常 / 失败 / 被取消）时关闭 yamux；
+/// * `max_clients` 拒绝路径（`may_admit=false`）保持闸门计数，控制任务失败
+///   退出时**不**立即关会话（既有 2 流预算回归依赖它）。
+#[tokio::test]
+async fn 登录闸门_写登录响应前标记可接纳并关闭会话() {
+    use super::conn::SessionLoginGate;
+
+    let registry = Arc::new(Registry::new(ServerLimits {
+        max_clients: 1,
+        ..Default::default()
+    }));
+    let gate = SessionLoginGate::new();
+    gate.mark_login_resp("fresh-run", true);
+    assert!(
+        gate.is_logged_in(&registry),
+        "可接纳的成功 LoginResp 写出之前就应视为已登录（官方 markLoggedIn 顺序）"
+    );
+    for i in 0..10 {
+        assert!(gate.allow_stream(&registry), "登录后并发第 {i} 条流应免闸");
+    }
+    // 并发竞态下 handler 随后失败（例如名额被另一登录抢走）：committed 已
+    // 置位，控制任务退出仍要关闭 yamux 会话。
+    gate.finish_control("fresh-run", false);
+    assert!(
+        gate.is_logged_in(&registry),
+        "已写出成功 LoginResp 的会话失败退出后也不应重新按登录前流计数"
+    );
+
+    let (srv, _cli) = tokio::io::duplex(4096);
+    let mut acc = nfrp_common::frp::mux::serve(Box::pin(srv), None);
+    let gate_close = SessionLoginGate::new_with_close(acc.close_handle());
+    gate_close.mark_login_resp("race-run", true);
+    gate_close.on_control_task_end();
+    let end = tokio::time::timeout(Duration::from_secs(1), acc.accept())
+        .await
+        .expect("控制任务退出后 accept 应立即返回");
+    assert!(
+        end.is_none(),
+        "可接纳登录的会话在控制任务退出后必须立即关闭"
+    );
+
+    // max_clients 已满：may_admit=false → 继续计数，控制失败退出不能关会话。
+    let (srv2, _cli2) = tokio::io::duplex(4096);
+    let mut acc2 = nfrp_common::frp::mux::serve(Box::pin(srv2), None);
+    let gate_rejected = SessionLoginGate::new_with_close(acc2.close_handle());
+    gate_rejected.mark_login_resp("rejected-run", false);
+    assert!(!gate_rejected.is_logged_in(&registry));
+    assert!(gate_rejected.allow_stream(&registry));
+    assert!(gate_rejected.allow_stream(&registry));
+    assert!(
+        !gate_rejected.allow_stream(&registry),
+        "max_clients 拒绝路径仍受登录前 2 流预算约束"
+    );
+    gate_rejected.finish_control("rejected-run", false);
+    gate_rejected.on_control_task_end();
+    let held = tokio::time::timeout(Duration::from_millis(200), acc2.accept()).await;
+    assert!(
+        held.is_err(),
+        "max_clients 拒绝路径不应立即关闭 yamux 会话（要留给闸门继续计数）"
+    );
+    acc2.close_handle().close();
+    let end2 = tokio::time::timeout(Duration::from_secs(1), acc2.accept())
+        .await
+        .expect("close 后 accept 应立即返回");
+    assert!(end2.is_none());
+}
+
+/// Round 27 F1：控制连接退出后，旧 yamux TCP 必须立即关闭，不能等 30s 空闲
+/// 看门狗，也不能继续接受新的控制登录。
+#[tokio::test]
+async fn yamux_控制退出后旧会话立即关闭() {
+    let cfg = ServerConfig {
+        bind_addr: "127.0.0.1".into(),
+        token: "tok".into(),
+        tcp_mux: true,
+        ..Default::default()
+    };
+    let registry = Arc::new(Registry::unlimited());
+    let (port, server) = start_core_test_server(cfg, registry.clone()).await;
+    let (mux, eof) = open_eof_mux(port).await;
+    let (ctrl, run_id) = login_plain_mux(&mux, None).await;
+    assert!(!run_id.is_empty());
+    assert!(
+        wait_client_count(&registry, 1, Duration::from_secs(2)).await,
+        "登录后应进入在线表"
+    );
+
+    drop(ctrl);
+    assert!(
+        wait_client_count(&registry, 0, Duration::from_secs(2)).await,
+        "控制退出后应摘掉在线客户端"
+    );
+    assert!(
+        wait_eof(&eof, Duration::from_secs(2)).await,
+        "控制退出后旧 yamux TCP 必须立即关闭（旧实现会留到 ~30s 空闲超时）"
+    );
+    server.abort();
+}
+
+/// Round 27 F1：同 run_id 的控制替换后，旧 yamux 会话立即关闭，而新会话仍
+/// 可用（不能误关新控制）。
+#[tokio::test]
+async fn yamux_同run_id替换后旧会话立即关闭新会话仍可用() {
+    use nfrp_common::frp::msg::{FrpMessage, Ping};
+
+    let cfg = ServerConfig {
+        bind_addr: "127.0.0.1".into(),
+        token: "tok".into(),
+        tcp_mux: true,
+        ..Default::default()
+    };
+    let registry = Arc::new(Registry::unlimited());
+    let (port, server) = start_core_test_server(cfg, registry.clone()).await;
+
+    let (mux1, eof1) = open_eof_mux(port).await;
+    let (ctrl1, run_id) = login_plain_mux(&mux1, None).await;
+    assert!(wait_client_count(&registry, 1, Duration::from_secs(2)).await);
+
+    let (mux2, eof2) = open_eof_mux(port).await;
+    let (mut ctrl2, run_id2) = login_plain_mux(&mux2, Some(&run_id)).await;
+    assert_eq!(run_id, run_id2, "替换登录应沿用同一 run_id");
+    assert!(
+        wait_eof(&eof1, Duration::from_secs(2)).await,
+        "被替换的旧 yamux 会话必须立即关闭"
+    );
+    assert!(
+        !eof2.load(std::sync::atomic::Ordering::SeqCst),
+        "新 yamux 会话不能被旧控制的退出误关"
+    );
+    assert_eq!(
+        registry.client_count(),
+        1,
+        "run_id 替换后仍应只有一个在线客户端"
+    );
+
+    let pong = tokio::time::timeout(Duration::from_secs(2), async {
+        if ctrl2
+            .send_msg(&FrpMessage::Ping(Ping::default()))
+            .await
+            .is_err()
+        {
+            return false;
+        }
+        loop {
+            match ctrl2.recv_msg().await {
+                Ok(Some(FrpMessage::Pong(_))) => return true,
+                Ok(Some(_)) => continue,
+                _ => return false,
+            }
+        }
+    })
+    .await
+    .unwrap_or(false);
+    assert!(pong, "新控制连接应仍能 Ping/Pong");
+
+    drop((ctrl1, ctrl2));
+    server.abort();
+}
+
+/// Round 27 F3：登录前第 3 条流触发 2 流上限后，yamux 会话必须立刻关闭
+/// （旧实现只 break 接受循环，TCP 还要等 ~30s 空闲 / 握手超时）。
+#[tokio::test]
+async fn yamux_登录前第三条流立即关闭会话() {
+    use nfrp_common::frp::wire::MAGIC_V2;
+    use tokio::io::AsyncWriteExt;
+
+    let cfg = ServerConfig {
+        bind_addr: "127.0.0.1".into(),
+        token: "tok".into(),
+        tcp_mux: true,
+        ..Default::default()
+    };
+    let registry = Arc::new(Registry::unlimited());
+    let (port, server) = start_core_test_server(cfg, registry.clone()).await;
+    let (mux, eof) = open_eof_mux(port).await;
+
+    let mut s1 = mux.open_stream().await.expect("s1");
+    s1.write_all(MAGIC_V2).await.expect("写 s1 魔术字");
+    let mut s2 = mux.open_stream().await.expect("s2");
+    s2.write_all(MAGIC_V2).await.expect("写 s2 魔术字");
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let mut s3 = mux.open_stream().await.expect("s3");
+    s3.write_all(MAGIC_V2).await.expect("写 s3 魔术字");
+
+    assert!(
+        wait_eof(&eof, Duration::from_secs(2)).await,
+        "登录前第 3 条流后应立刻关闭 yamux 会话（旧实现要等 ~30s）"
+    );
+    drop((s1, s2, s3, mux, eof));
+    server.abort();
+}
+
+/// Round 27 F5：新 mux 会话上的一条工作连接不能把整条会话标成"已登录"，
+/// 否则登录前 2 流 / 30 秒网关就被绕过（官方只在控制登录时 `markLoggedIn`）。
+#[tokio::test]
+async fn yamux_工作连接不替代控制登录置位登录闸门() {
+    use nfrp_common::{
+        frp::{
+            conn,
+            msg::{FrpMessage, NewWorkConn},
+            wire::MAGIC_V2,
+            WireVersion,
+        },
+        security::Credential,
+    };
+    use tokio::io::AsyncWriteExt;
+
+    let cfg = ServerConfig {
+        bind_addr: "127.0.0.1".into(),
+        token: "tok".into(),
+        tcp_mux: true,
+        ..Default::default()
+    };
+    let registry = Arc::new(Registry::unlimited());
+    let (port, server) = start_core_test_server(cfg, registry.clone()).await;
+
+    // victim：默认 NfrpCaps（不要求 workConnCred，官方 frpc 风格，空凭证走同源 IP）。
+    let (victim_mux, _victim_eof) = open_eof_mux(port).await;
+    let vstream = victim_mux.open_stream().await.expect("victim 控制流");
+    let (victim_ctrl, run_id, _, _) = tokio::time::timeout(
+        Duration::from_secs(5),
+        conn::client_handshake(
+            vstream,
+            WireVersion::V2,
+            &Credential::Token("tok".into()),
+            "r27-victim",
+            "alice",
+            &std::collections::HashMap::new(),
+            0,
+            Default::default(),
+        ),
+    )
+    .await
+    .expect("victim 登录超时")
+    .expect("victim 登录应成功");
+    assert!(wait_client_count(&registry, 1, Duration::from_secs(2)).await);
+
+    // 攻击者：全新的 mux 会话，先送一条空凭证 work conn（同源 IP 回退，合法）。
+    let (att_mux, att_eof) = open_eof_mux(port).await;
+    let mut work_stream = att_mux.open_stream().await.expect("work 流");
+    work_stream.write_all(MAGIC_V2).await.expect("写 v2 魔术字");
+    let mut work_conn = FrpConn::new(work_stream, WireVersion::V2);
+    work_conn
+        .send_msg(&FrpMessage::NewWorkConn(NewWorkConn {
+            run_id: run_id.clone(),
+            ..Default::default()
+        }))
+        .await
+        .expect("发送 NewWorkConn");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !att_eof.load(std::sync::atomic::Ordering::SeqCst),
+        "work conn 握手不应关闭新会话"
+    );
+
+    // work 流已占 1 条登录前额度；再开 3 条停滞流，第 3 条（总第 4 条）应触发
+    // 上限并立即关闭会话。旧实现 `mark_authed()` 后这里会一直放行。
+    let mut stalled = Vec::new();
+    for _ in 0..3 {
+        let mut s = att_mux.open_stream().await.expect("停滞流");
+        s.write_all(MAGIC_V2).await.expect("写魔术字");
+        stalled.push(s);
+    }
+    assert!(
+        wait_eof(&att_eof, Duration::from_secs(2)).await,
+        "work 连接不能把新会话标成已登录；登录前超限后应立即关闭会话"
+    );
+    assert_eq!(
+        registry.client_count(),
+        1,
+        "victim 的在线会话不应被攻击者会话的关闭影响"
+    );
+
+    drop((stalled, work_conn, victim_ctrl, att_mux, victim_mux));
+    server.abort();
+}
+
+/// Round 27 F2：NLink 登录后客户端立刻并发打开多条流，不能把后 LoginResp
+/// 的流误算为登录前流（旧实现第 3 条就杀 accept 循环，control 变僵尸）。
+#[cfg(feature = "nlink")]
+#[tokio::test]
+async fn yamux_登录resp后并发流不再误触登录前上限() {
+    use nfrp_common::{
+        frp::{conn, WireVersion},
+        nlink::{
+            frame::Preamble, Caps, ConnectionId, CAP_IDENTITY, CAP_RESUME, CAP_RESUME_COMMIT_V2,
+            CAP_RESUME_TOKEN, CAP_TRACE, FLAG_RESUME,
+        },
+        security::Credential,
+    };
+    use tokio::io::AsyncWriteExt;
+
+    let mut cfg = ServerConfig {
+        bind_addr: "127.0.0.1".into(),
+        token: "tok".into(),
+        tcp_mux: true,
+        ..Default::default()
+    };
+    cfg.nlink.enable = true;
+    cfg.nlink.features = vec!["identity".into(), "resume".into(), "trace".into()];
+    let registry = Arc::new(Registry::unlimited());
+    let (port, server) = start_core_test_server(cfg, registry.clone()).await;
+
+    for attempt in 0..3 {
+        let (mux, eof) = open_eof_mux(port).await;
+        let ctrl_stream = mux.open_stream().await.expect("开控制流");
+        let caps = Caps::new(
+            CAP_IDENTITY | CAP_RESUME | CAP_RESUME_COMMIT_V2 | CAP_RESUME_TOKEN | CAP_TRACE,
+        );
+        let mut pre = Preamble::new(caps, ConnectionId::random());
+        pre.flags |= FLAG_RESUME;
+        let (ctrl, run_id, _, _) = tokio::time::timeout(
+            Duration::from_secs(5),
+            conn::client_handshake_with_run_id(
+                ctrl_stream,
+                WireVersion::V2,
+                &Credential::Token("tok".into()),
+                "r27-postlogin-storm",
+                "alice",
+                &std::collections::HashMap::new(),
+                0,
+                Default::default(),
+                Some(pre),
+                None,
+            ),
+        )
+        .await
+        .expect("NLink 登录握手超时")
+        .expect("NLink 登录应成功");
+
+        // 客户端一读到 LoginResp 就并发开流（旧实现：control 占 1 条，这些流
+        // 再数 2 条就超限，第 3 条把 accept 循环 break 掉 → 控制僵尸）。
+        let mut tasks = Vec::new();
+        for _ in 0..4 {
+            let m = mux.clone();
+            tasks.push(tokio::spawn(async move {
+                if let Ok(Ok(mut s)) =
+                    tokio::time::timeout(Duration::from_secs(2), m.open_stream()).await
+                {
+                    let _ = s.write_all(&[0u8; 9]).await;
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                }
+            }));
+        }
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(
+            !eof.load(std::sync::atomic::Ordering::SeqCst),
+            "第 {attempt} 次：登录后的并发流不得关闭 yamux 会话"
+        );
+        assert_eq!(
+            registry.client_count(),
+            1,
+            "第 {attempt} 次：原控制会话必须仍在线"
+        );
+
+        // accept 循环必须还活着：新流可以完成一次新的登录。
+        let new_stream = tokio::time::timeout(Duration::from_secs(3), mux.open_stream())
+            .await
+            .unwrap_or_else(|_| panic!("第 {attempt} 次：旧 session 应仍能开流"))
+            .unwrap_or_else(|e| panic!("第 {attempt} 次：开新流失败：{e}"));
+        let (new_ctrl, new_run_id, _, _) = tokio::time::timeout(
+            Duration::from_secs(3),
+            conn::client_handshake_with_run_id(
+                new_stream,
+                WireVersion::V2,
+                &Credential::Token("tok".into()),
+                "r27-postlogin-probe",
+                "alice",
+                &std::collections::HashMap::new(),
+                0,
+                Default::default(),
+                None,
+                None,
+            ),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("第 {attempt} 次：新流登录超时（accept 循环可能已死）"))
+        .unwrap_or_else(|e| panic!("第 {attempt} 次：新流登录失败：{e}"));
+        assert!(!new_run_id.is_empty());
+        assert!(!run_id.is_empty());
+        drop(new_ctrl);
+
+        drop(ctrl);
+        for t in tasks {
+            t.abort();
+        }
+        let _ = wait_client_count(&registry, 0, Duration::from_secs(2)).await;
+        drop(mux);
+    }
     server.abort();
 }
 

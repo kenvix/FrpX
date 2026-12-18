@@ -39,7 +39,8 @@ Memory footprint is small, but load-dependent: on one WSL2 benchmark host
 (3,528 KiB); with the nfrp-client connected and 100 tunnels it used
 7.4–11.5 MiB. Official frps 0.72.1 measured 17.6 MiB bare and 21.2–24.3 MiB at
 100 tunnels on the same host (the official arm uses nfrp-client), i.e. 2.1–5.1×
-less, not an order of magnitude. Single binary, no runtime dependencies.
+less, not an order of magnitude. These are round-11 figures measured at commit
+`493e35d` and not re-run after Round 26; single binary, no runtime dependencies.
 Method and caveats: [QUALITY.md](QUALITY.md).
 
 There is also an optional extension layer, **NLink v1** (QUIC transport and
@@ -49,9 +50,9 @@ bilaterally, and fully reversible — zero impact on official frp. See
 [NLink v1](#nlink-v1-negotiated-extension-layer-disabled-by-default).
 
 > **Full documentation**: <https://nu0vo1212.github.io/Rust-Frp/>
-> Covers installation, every configuration key, the eight proxy types, the
-> v1/v2 wire protocols, ACL / RBAC, audit logging, the HTTP API, and the
-> security fix history. Sources live in [`docs/`](docs/); preview locally with
+> Covers installation, the configuration reference (including the v0.72.1
+> additions), the eight proxy types, the v1/v2 wire protocols, ACL / RBAC,
+> audit logging, the HTTP API, and the security fix history. Sources live in [`docs/`](docs/); preview locally with
 > `python -m http.server -d docs 8899`
 >
 > **Quality and releases**: [QUALITY.md](QUALITY.md) — test distribution,
@@ -148,11 +149,12 @@ Eight, exactly matching upstream frp's list:
 - yamux multiplexing (`transport.tcpMux`); control and work connections share one TCP connection
 - TLS (`transport.tls`) with upstream's custom-first-byte disguise. The server auto-generates a self-signed certificate, or you can supply `certFile` / `keyFile`; `trustedCaFile` enables client certificates (mTLS). The client can present its own identity via `certFile` / `keyFile`
 - WebSocket / WSS (`websocket = true`), auto-detected by path on the same port — gets through firewalls that only allow HTTP
-- HTTP Upgrade transport (`transport.protocol = "http-upgrade"` / `http-upgrade-tls`): after the HTTP `101` response the connection carries a raw binary stream with no WebSocket framing; `Upgrade` is `frp` or masquerades as `websocket`, and the path/Upgrade token are configurable via `[transport.httpUpgrade]`
+- HTTP Upgrade transport (`transport.protocol = "http-upgrade"` / `http-upgrade-tls`): after the HTTP `101` response the connection carries a raw binary stream with no WebSocket framing; `Upgrade` is `frp` or masquerades as `websocket`, and the path/Upgrade token are configurable via `[transport.httpUpgrade]`. **NFrp-only:** official frp v0.72.1 rejects `transport.protocol = "http-upgrade"` and `[transport.httpUpgrade]`; both ends must be NFrp. `http-upgrade` still honors `transport.tls.enable` (default `true`) — set `enable = false` for plaintext, or use `http-upgrade-tls` for forced TLS.
 - Proxy Protocol v1 / v2 to pass the real client IP to Nginx / HAProxy / backend apps
 
 ### Windows HTTP.sys offload
 
+**NFrp-only extension:** official frp v0.72.1 rejects `[httpSys]` as an unknown field.
 On Windows, frps uses the kernel **HTTP.sys** stack by default for the high-traffic
 HTTP surfaces:
 
@@ -175,12 +177,22 @@ httpsUrlPrefixes = ["https://+:443/"] # optional; needs an existing HTTP.sys SSL
 ```
 
 - With prefix lists omitted, prefixes are derived from `vhostHTTPPort` / `vhostHTTPSPort`
-  and the bind address: a loopback bind stays loopback (`http://127.0.0.1:PORT/`), while
-  `0.0.0.0` maps to `+`. HTTPS is auto-taken only when an HTTP.sys SSL certificate binding
-  already exists for that port; otherwise the raw HTTPS listener is kept.
-- HTTPS certificates must be imported into `LocalMachine\My` and bound through HTTP.sys
-  (`netsh http add sslcert ipport=...` / `hostnameport=...`). NFRP never writes the
-  Windows certificate stores or Root store.
+  and the effective proxy bind address (`proxyBindAddr`, falling back to `bindAddr`): a
+  loopback bind stays loopback (`http://127.0.0.1:PORT/`), while `0.0.0.0` maps to `+`.
+  HTTPS is auto-taken only when HTTP.sys SSL bindings cover **every** derived prefix
+  host (exact IP / wildcard IP / `localhost`, matching `netsh http show sslcert`); a
+  hostname-only binding for some other name keeps the raw SNI listener.
+- HTTPS certificates must be imported into `LocalMachine\My` and bound through HTTP.sys.
+  Bind with `netsh http add sslcert` (`hostnameport=` for a named vhost, `ipport=` for an
+  address/port; supply the real SHA-1 thumbprint and a stable app GUID), and inspect
+  bindings with `netsh http show sslcert`. A wildcard `+` prefix used by a non-admin
+  account needs a URL ACL first (or run elevated):
+  ```powershell
+  netsh http add urlacl url=http://+:80/ user=DOMAIN\User
+  netsh http add sslcert hostnameport=example.com:443 certhash=<SHA1-thumbprint> appid={00000000-0000-0000-0000-000000000000}
+  netsh http show sslcert
+  ```
+  NFrp never writes Windows certificate stores or the Root store.
 - Any URL-ACL, certificate or binding failure logs a warning and falls back to the raw
   listener **when that port has a raw vhost/admin listener**; a port that exists only as
   an explicit `httpUrlPrefixes` entry has no such fallback. Non-admin processes cannot
@@ -189,14 +201,18 @@ httpsUrlPrefixes = ["https://+:443/"] # optional; needs an existing HTTP.sys SSL
   platforms silently ignore the section.
 - Known HTTP.sys limits: interim responses other than `100` / `101` (e.g. `103 Early Hints`)
   are dropped; HTTP/2 WebSocket (RFC 8441) is unsupported (use an HTTP/1.1 upgrade);
-  vhost HTTP `CONNECT` (authority-form) is rejected by HTTP.sys before dispatch (disable
-  offload for raw CONNECT); chunked request trailers are not forwarded (response trailers
-  are); a trailing-dot `Host` gets HTTP.sys's own 400; a WS/http-upgrade path on an
-  HTTP.sys prefix shadows an `http` route with the exact same path (a query or non-GET
-  stays on the vhost route). When `vhostHTTPSPort` is taken over, TLS is terminated by
+  vhost HTTP `CONNECT` (authority-form) is rejected by HTTP.sys before dispatch and
+  origin-form `CONNECT` reaches the handler but cannot carry a tunnel (the bridge answers
+  501 — disable offload if you need raw CONNECT); chunked request trailers are not
+  forwarded (response trailers are); a trailing-dot `Host` gets HTTP.sys's own 400; a
+  WS/http-upgrade path on an HTTP.sys prefix shadows an `http` route with the exact same
+  path (a query or non-GET stays on the vhost route). Plain admin offload returns HTTP.sys
+  411 for a bodyless `POST` without `Content-Length` (send `Content-Length: 0`; official
+  curl examples may omit it). When `vhostHTTPSPort` is taken over, TLS is terminated by
   HTTP.sys, so `https` SNI-passthrough proxies on that port no longer work and the bound
   certificate must cover every vhost domain. `vhostHTTPPort == bindPort` (main-port mux)
-  remains raw. In-flight requests can be cut by graceful shutdown before completion.
+  remains raw. Normal Ctrl+C shutdown now drains in-flight HTTP.sys requests for up to
+  5 s before forcing shutdown (early startup errors still cancel immediately).
 
 ### Client plugins
 
@@ -214,14 +230,13 @@ proxy, a static site, or a TLS terminator.
 - Credential comparison is always constant-time; HTTP relay strips hop-by-hop headers, normalizes `Host`, and rejects CL+TE smuggling
 - The dashboard and the client's local UI **refuse to start if bound to a non-loopback address without credentials** (escape hatches: `allow_insecure_dashboard` / `allowInsecureRemote`)
 
-All security fixes are consolidated into one document (chronological, with each
-round's original text preserved):
+The security-fix history (rounds 1 through 17, through v0.6.6) is consolidated in
+one document (chronological, with each round's original text preserved):
 
-**[SECURITY-ALL-FIXES.md](SECURITY-ALL-FIXES.md)** — rounds 1 through 16, 2026-10-04 to 2026-10-25
+**[SECURITY-ALL-FIXES.md](SECURITY-ALL-FIXES.md)** — rounds 1 through 17, 2026-10-04 to 2026-10-26
 
-The per-round originals (SECURITY-FIXES-ROUND4..16.md) are kept as a chain of
-evidence; the consolidated document records the date and conclusion of each
-round together with reproduction, fix, and regression test.
+All per-round report text is included there; no separate `SECURITY-FIXES-ROUND*.md`
+files remain. Later changes are recorded in [CHANGELOG.md](CHANGELOG.md).
 
 ### Operations and scheduling
 
@@ -320,14 +335,16 @@ wire format is then byte-for-byte identical to 0.6.x.
 
 ### Engineering quality
 
-2395 automated tests, including real QUIC stack handshakes, end-to-end
+2531 automated tests, including real QUIC stack handshakes, end-to-end
 integration, and decryption regressions against ciphertext captured from
 official frpc/frps; `cargo audit` reports no vulnerabilities and one allowed
 unmaintained warning (chrono 0.4.45, no fixed release; see QUALITY.md);
-release artifacts ship with `SHA256SUMS` and an Ed25519 signature. The
-repository also carries four
+CI release artifacts ship with `SHA256SUMS`, a CycloneDX SBOM and per-artifact
+cosign keyless `.bundle` signatures (the optional `release.py` Ed25519 signer is
+the manual/legacy path). The
+repository also carries six
 reproducible `cargo-fuzz` targets (`config_toml`, `http_head`, `frp_v1_frame`,
-`frp_v2_frame`); CI runs each for 60 seconds per build and uploads crash
+`frp_v2_frame`, `cidr`, `proxy_protocol`); CI runs each for 60 seconds per build and uploads crash
 artifacts on failure.
 
 Test distribution, the CI matrix, exactly what dependency security covers, the
@@ -365,7 +382,7 @@ dashboard_port = 7500
 dashboard_user = "admin"
 dashboard_pwd = "replace with a strong password"
 
-# Windows only (default on): HTTP.sys offload for vhost HTTP/HTTPS, upgrades, plain web/metrics servers.
+# Windows only (NFrp-only, default on): HTTP.sys offload for vhost HTTP/HTTPS, upgrades, plain web/metrics servers.
 # [httpSys]
 # enable = true
 # httpUrlPrefixes = ["http://+:8080/"]
@@ -374,7 +391,7 @@ dashboard_pwd = "replace with a strong password"
 
 ```bash
 ./nfrp-server -c frps.toml
-# Generate a fully commented example config:
+# Generate the built-in example config:
 ./nfrp-server --gen-config frps.toml
 ```
 
@@ -392,7 +409,9 @@ type = "tcp"
 local_addr = "127.0.0.1:22"
 remote_port = 6000
 
-# Optional HTTP transport that carries raw bytes after a 101 response.
+# Optional NFrp-only HTTP transport that carries raw bytes after a 101 response.
+# Plaintext requires [transport.tls] enable = false (the default is true);
+# http-upgrade-tls forces TLS. The server must also be NFrp.
 # [transport]
 # protocol = "http-upgrade"       # or http-upgrade-tls
 # [transport.httpUpgrade]
@@ -428,18 +447,36 @@ Configuration keys align with upstream frp, so **an unmodified
 `frps.toml` / `frpc.toml` works** (camelCase, the two-part `localIP` +
 `localPort` form, `[metadatas]`, and so on are all accepted).
 
-Two places **deliberately diverge** from upstream, and both matter:
+Several defaults **deliberately diverge** from upstream, and they matter:
 
 - `local_addr` is the merged `ip:port` form (`127.0.0.1:8080`), not upstream's
   separate `localIP` + `localPort`. The two-part form is also accepted, but do
   not mix the two styles in one file.
 - Log rotation happens at **UTC** midnight (upstream uses local time), because
   the log timestamps themselves are UTC.
+- `udpPacketSize` defaults to **65507** (the UDP protocol ceiling), not upstream's
+  1500; set `udpPacketSize = 1500` for upstream behaviour.
+- Windows `[httpSys]` is an NFrp-only default-on layer (official frp has no
+  HTTP.sys offload); set `enable = false` for raw listeners.
 
-Fully commented examples are in [`assets/frps.toml`](assets/frps.toml) and
-[`assets/frpc.toml`](assets/frpc.toml), or generate one with `--gen-config`.
+Long-form commented examples are in [`assets/frps.toml`](assets/frps.toml) and
+[`assets/frpc.toml`](assets/frpc.toml); `--gen-config` emits the shorter built-in
+starter template.
 
 ## Upgrade notes
+
+**Since 0.7.11 (Round 26):**
+
+- **Windows: HTTP.sys offload is on by default.** If HTTP.sys has an SSL binding for
+  `vhostHTTPSPort`, TLS is terminated by HTTP.sys: `https` SNI-passthrough on that
+  port and vhost `CONNECT` no longer work, and the bound certificate must cover every
+  vhost domain. Non-admin wildcard prefixes need a URL ACL; HTTPS needs a
+  `LocalMachine\My` certificate bound with `netsh http add sslcert`. Set
+  `[httpSys] enable = false` to retain the old raw listeners.
+- **NFrp-only HTTP extensions.** `[httpSys]`, `[transport.httpUpgrade]`, and
+  `transport.protocol = "http-upgrade"` / `"http-upgrade-tls"` are rejected by
+  official frp v0.72.1 as unknown fields or protocol values. `http-upgrade` needs
+  NFrp on both ends; `httpSys` is an NFrp-server option.
 
 Since 0.5.2 there are several **behaviour changes** to check before upgrading:
 
@@ -500,10 +537,12 @@ Other things to note:
 - **OIDC deployments must use TLS.** The OIDC `privilege_key` is the raw access
   token and appears in clear text in the login message; anyone passively
   capturing on an unencrypted link can take it.
-- **The client's `transport.tls` encrypts but does not verify the peer
+- **By default, the client's `transport.tls` encrypts but does not verify the peer
   certificate** (same as upstream frp). It protects against passive snooping,
-  not man-in-the-middle; if you need MITM protection on a direct public
-  connection, wrap it in another layer of TLS **outside**.
+  not man-in-the-middle. Set `transport.tls.verifyServerCert = true` with
+  `trustedCaFile`, or set upstream's `transport.tls.useSystemCa = true`; when both
+  are set, the CA file is appended to the system roots. Otherwise, if you need
+  MITM protection on a direct public connection, wrap it in TLS **outside**.
 - **v1 login credential strength depends entirely on the token.** Since v0.5.7
   the server **checks timestamp freshness** (default ±300 s window, see the
   table above), reducing the replay window from "indefinite" to "5 minutes";
@@ -539,7 +578,7 @@ Other things to note:
 ```bash
 cargo fmt --all -- --check                              # formatting
 cargo clippy --workspace --all-targets -- -D warnings   # static analysis, 0 warnings
-cargo test --workspace                                  # 2395 passed / 0 failed / 16 ignored (Windows) / 13 (Linux)
+cargo test --workspace                                  # 2531 passed / 0 failed / 16 ignored (Windows) / 13 (Linux)
 ```
 
 The ignored count differs by platform: Windows has 16 (3 Wintun device tests
@@ -549,7 +588,7 @@ examples marked `ignore`); Linux has 13 (the microbenchmarks plus the 10 doc
 examples). None of them are broken tests.
 
 CI runs the same three gates on every push / PR, plus the full test suite on
-three operating systems, cross-builds for two musl targets, and an end-to-end
+three operating systems, cross-builds for three musl targets, and an end-to-end
 smoke test.
 
 **Full details in [QUALITY.md](QUALITY.md)**: the per-target test table, the CI
@@ -617,10 +656,17 @@ version".
   missing DLL and for access denied have been verified in a non-elevated session, but the real
   data plane was not re-run this round);
   macOS is not implemented and reports a clear error instead of failing silently
-- Alignment with official 0.71 configuration fields:
+- Alignment with official frp **v0.72.1** configuration fields (full field and
+  behaviour matrix: [run/ROUND24-FEATURE-MATRIX.md](run/ROUND24-FEATURE-MATRIX.md)):
+
+  **Notable v0.72.1 additions**: `metricsServer` on both frps and frpc,
+  `transport.tls.useSystemCa` (system roots, optionally combined with
+  `trustedCaFile`), `transport.wireProtocol = "v2"`, `virtualNet` plus the
+  `virtual_net` visitor plugin, and `featureGates`.
 
   **Implemented**: the TLS certificate group (`transport.tls.certFile` / `keyFile` / `trustedCaFile`,
-  including server-side mTLS and client certificates), `auth.tokenSource` (file / external command,
+  including server-side mTLS and client certificates; the client additionally supports
+  `verifyServerCert`, and upstream's `useSystemCa`), `auth.tokenSource` (file / external command,
   client and server), `includes` (client config includes), `quicBindPort`, `enablePrometheus`,
   `udpPacketSize` (both ends; default 65507 rather than upstream's 1500 — see below),
   client `useEncryption` / `useCompression` (implemented against the official golib's AES-128-CFB +

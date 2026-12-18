@@ -53,6 +53,20 @@ pub(crate) async fn quic_server_addr(cfg: &ClientConfig) -> Result<std::net::Soc
         .with_context(|| format!("解析服务端 QUIC 地址 {s} 失败"))
 }
 
+/// 由客户端配置构造 `transport.quic.*` 的 quinn 传输参数。
+///
+/// 官方 `QUICOptions.Complete()` 的默认值为 10s / 30s / 100000；0 也按官方
+/// `util.EmptyOr` 语义回落默认值。HTTP.sys/TCP 路径不使用它。
+pub(crate) fn quic_transport_options(
+    cfg: &ClientConfig,
+) -> nfrp_common::frp::quic::QuicTransportOptions {
+    nfrp_common::frp::quic::QuicTransportOptions::from_secs(
+        cfg.quic_keepalive_period,
+        cfg.quic_max_idle_timeout,
+        cfg.quic_max_incoming_streams,
+    )
+}
+
 /// NLink QUIC 服务端地址：显式 `quic_addr` 优先，否则退回 `server_addr:server_port`。
 pub(crate) async fn nlink_quic_server_addr(cfg: &ClientConfig) -> Result<std::net::SocketAddr> {
     let s = if cfg.nlink.quic_addr.trim().is_empty() {
@@ -424,20 +438,6 @@ pub(crate) async fn raw_connect(cfg: &ClientConfig) -> Result<BoxStream> {
     // 登录总预算，后面的地址不会因为黑洞首地址 / 慢 DNS 而没机会。
     let dial_by = dial_deadline(cfg);
     let server = format!("{}:{}", cfg.server_addr, cfg.server_port);
-    // 配了 `dnsServer` 就用它解析服务端域名（多 A/AAAA 全部保留）；
-    // 没配就走系统 resolver（原路径，行为不变）。
-    let addrs = nfrp_common::dns::resolve_all_with(&cfg.dns_server, &server)
-        .await
-        .with_context(|| {
-            if cfg.dns_server.trim().is_empty() {
-                format!("解析服务端地址 {server} 失败")
-            } else {
-                format!(
-                    "用自定义 DNS {} 解析服务端地址 {server} 失败",
-                    cfg.dns_server
-                )
-            }
-        })?;
     // `transport.proxyURL` —— 走出站代理时直接拿到一条已建好的隧道流；
     // 不走代理时保持原样（TcpStream + nodelay）——零回归。
     //
@@ -445,6 +445,23 @@ pub(crate) async fn raw_connect(cfg: &ClientConfig) -> Result<BoxStream> {
     // 而代理链路上拿到的是 `BoxStream`（可能还包了 TLS）。
     // 代理链路上延迟主要来自代理本身，nodelay 作用有限。
     let stream: BoxStream = if cfg.proxy_url.trim().is_empty() {
+        // 配了 `dnsServer` 就用它解析服务端域名（多 A/AAAA 全部保留）；
+        // 没配就走系统 resolver（原路径，行为不变）。
+        // 走 proxyURL 时**不**在本地解析 serverAddr：目标主机名交给代理
+        // （HTTP CONNECT / SOCKS5 域名）解析，与官方 `libnet` 一致；否则
+        // 只对代理可见的内网域名会在客户端解析失败。
+        let addrs = nfrp_common::dns::resolve_all_with(&cfg.dns_server, &server)
+            .await
+            .with_context(|| {
+                if cfg.dns_server.trim().is_empty() {
+                    format!("解析服务端地址 {server} 失败")
+                } else {
+                    format!(
+                        "用自定义 DNS {} 解析服务端地址 {server} 失败",
+                        cfg.dns_server
+                    )
+                }
+            })?;
         let cfg_for_dial = Arc::new(cfg.clone());
         let s = dial_any(addrs, dial_by, cfg.dial_server_timeout, move |addr| {
             let cfg = cfg_for_dial.clone();
@@ -462,13 +479,24 @@ pub(crate) async fn raw_connect(cfg: &ClientConfig) -> Result<BoxStream> {
         );
         // 代理主机名同样走 `dnsServer`，并把整组拨号 deadline 交给它做
         // Happy Eyeballs / 剩余预算约束（黑洞首地址不能耗光登录预算）。
-        nfrp_common::net_proxy::connect_with_deadline(
+        // `connectServerLocalIP` / `dialServerKeepalive` 按官方语义作用于
+        // **连到代理的那条 TCP**（目标仍由代理解析）；不传就会静默失效。
+        let local_bind = if cfg.connect_server_local_ip.trim().is_empty() {
+            None
+        } else {
+            Some(parse_local_bind(&cfg.connect_server_local_ip)?)
+        };
+        nfrp_common::net_proxy::connect_with_deadline_and_tcp_options(
             &cfg.proxy_url,
             &cfg.server_addr,
             cfg.server_port,
             None,
             &cfg.dns_server,
             dial_by,
+            nfrp_common::net_proxy::TcpDialConfig {
+                local_bind,
+                keepalive_secs: cfg.dial_server_keepalive,
+            },
         )
         .await
         .with_context(|| {
@@ -549,50 +577,54 @@ pub(crate) async fn raw_connect(cfg: &ClientConfig) -> Result<BoxStream> {
     // 官方 wss 分支没有 CustomTLSHeadByte 钩子：TLS 必须直接以标准
     // ClientHello(0x16) 开始；即使 transport.tls 里显式写了
     // disableCustomTLSFirstByte=false，wss 也不发 0x17。
+    //
+    // 明文 `websocket`（非 wss）则相反：官方 `DialHookWebsocket` 优先级 10、
+    // `WithTLSConfig` 优先级 MaxUint64 → **先明文 WS 握手，再把 TLS 套在 WS
+    // 之上**；CustomTLSHeadByte 钩子也在 WS 之后、TLS 之前（0x17 写在 WS 流里）。
     let disable_custom_first_byte =
         !cfg.tls_custom_first_byte || cfg.websocket_tls() || cfg.http_upgrade_tls();
-    let stream = tls::connect_client(
-        stream,
-        &tls::ClientTlsOptions {
-            enable: tls_on,
-            server_name: name,
-            disable_custom_first_byte,
-            verify: cfg.tls_verify_server_cert,
-            use_system_ca: cfg.tls_use_system_ca,
-            trusted_ca_file: &cfg.tls_trusted_ca_file,
-            client_cert_file: &cfg.tls_cert_file,
-            client_key_file: &cfg.tls_key_file,
-        },
-    )
-    .await?;
+    let tls_opts = tls::ClientTlsOptions {
+        enable: tls_on,
+        server_name: name,
+        disable_custom_first_byte,
+        verify: cfg.tls_verify_server_cert,
+        use_system_ca: cfg.tls_use_system_ca,
+        trusted_ca_file: &cfg.tls_trusted_ca_file,
+        client_cert_file: &cfg.tls_cert_file,
+        client_key_file: &cfg.tls_key_file,
+    };
 
     if cfg.websocket_enabled() {
-        // TLS + WebSocket 同时打开是个真实的坑，必须当场喊出来：
-        // 官方 frps 在 **TLS 之前**按明文前缀 `GET /~!frp` 嗅探 WebSocket，
-        // 套了 TLS 之后首字节变成 0x16，服务端只会把它当成一条普通 frp 连接，
-        // 表现为"连上就断"，而两边日志都看不出所以然。
-        if tls_on && !cfg.websocket_tls() {
-            warn!(
-                "同时打开了 transport.tls 与 WebSocket：官方 frps 在 TLS **之前**嗅探 \
-                 WebSocket 前缀，这种组合直连主端口会握手失败；\
-                  如果要 wss，请把 protocol 设为 \"wss\" 并由前置代理（nginx 等）终结 TLS"
-            );
-        }
-
         let host = websocket_host_authority(cfg);
         let path = cfg.websocket.effective_path();
+        if cfg.websocket_tls() {
+            // wss：TLS 在 WS 之前（官方 WithTLSConfigAndPriority(100) 先于 WS 钩子 110）。
+            let stream = tls::connect_client(stream, &tls_opts).await?;
+            let ws = ws::connect(stream, &host, path, &[])
+                .await
+                .with_context(|| format!("WebSocket 握手失败（{host}{path}）"))?;
+            info!(%host, %path, tls = true, "控制连接改走 WebSocket 传输");
+            return Ok(Box::pin(ws));
+        }
+        // 明文 `websocket`：先做 WS 握手；TLS 开启时再把 TLS 套在 WS 流之上
+        // （官方顺序，否则与官方 frpc/frps 的线序相反：双方都会握手失败）。
         let ws = ws::connect(stream, &host, path, &[])
             .await
             .with_context(|| format!("WebSocket 握手失败（{host}{path}）"))?;
-        info!(%host, %path, tls = tls_on, "控制连接改走 WebSocket 传输");
+        if tls_on {
+            let stream = tls::connect_client(ws, &tls_opts).await?;
+            info!(%host, %path, tls = true, "控制连接改走 WebSocket 传输");
+            return Ok(stream);
+        }
+        info!(%host, %path, tls = false, "控制连接改走 WebSocket 传输");
         return Ok(Box::pin(ws));
     }
 
     if cfg.http_upgrade_enabled() {
-        // HTTP Upgrade 的 TLS 层（http-upgrade-tls，或 http-upgrade +
-        // transport.tls.enable）已经在上面完成；这里只做 HTTP/1.1 101 升级。
-        // 服务端会先终结 TLS 再审升级请求，所以不会出现 WebSocket 那种
-        // "TLS 之后首字节不是 GET" 的歧义。
+        // HTTP Upgrade 是 NFRP 扩展：约定 TLS 层（http-upgrade-tls，或
+        // http-upgrade + transport.tls.enable）先完成，服务端先终结 TLS 再
+        // 嗅探 `GET {path}`，所以不会出现 WebSocket 那种首字节歧义。
+        let stream = tls::connect_client(stream, &tls_opts).await?;
         let host = http_upgrade_host_authority(cfg);
         let path = cfg.http_upgrade.effective_path();
         let upgrade = cfg.http_upgrade.effective_upgrade();
@@ -609,6 +641,7 @@ pub(crate) async fn raw_connect(cfg: &ClientConfig) -> Result<BoxStream> {
         return Ok(Box::pin(stream));
     }
 
+    let stream = tls::connect_client(stream, &tls_opts).await?;
     Ok(stream)
 }
 
@@ -1472,5 +1505,79 @@ mod tests {
             stream.flush().await.unwrap();
             server.await.unwrap();
         }
+    }
+
+    /// F5：走 `proxyURL` 时不在本地解析 `serverAddr`（目标主机名交给代理，
+    /// 只对代理可见的内网域名也能连通），同时 `connectServerLocalIP` 必须
+    /// 作用在**连到代理的 TCP** 上（官方 `WithLocalAddr` 语义）。
+    #[tokio::test]
+    async fn proxy_url_defers_target_resolution_and_applies_local_bind() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy = listener.local_addr().unwrap();
+        let seen_peer = Arc::new(std::sync::Mutex::new(None));
+        let seen_peer2 = seen_peer.clone();
+        let proxy_task = tokio::spawn(async move {
+            let (mut s, peer) = listener.accept().await.unwrap();
+            *seen_peer2.lock().unwrap() = Some(peer.ip());
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 512];
+            while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = s.read(&mut tmp).await.unwrap();
+                assert!(n > 0, "代理客户端在发完 CONNECT 前就关闭了连接");
+                buf.extend_from_slice(&tmp[..n]);
+            }
+            let head = String::from_utf8_lossy(&buf).to_string();
+            assert!(
+                head.starts_with("CONNECT proxy-only-target.invalid:7000 "),
+                "CONNECT 必须原样携带目标主机名（不能是本地解析后的地址）：{head}"
+            );
+            s.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                .await
+                .unwrap();
+            s
+        });
+
+        let cfg = ClientConfig {
+            server_addr: "proxy-only-target.invalid".into(),
+            server_port: 7000,
+            proxy_url: format!("http://127.0.0.1:{}", proxy.port()),
+            connect_server_local_ip: "127.0.0.2".into(),
+            dial_server_timeout: 20,
+            tls_enable: false,
+            ..Default::default()
+        };
+        let _stream = tokio::time::timeout(TEST_GUARD, raw_connect(&cfg))
+            .await
+            .expect("proxyURL 路径不应因本地解析目标主机名而卡住")
+            .expect("走代理时应成功（目标域名仅代理侧可解析）");
+        assert_eq!(
+            *seen_peer.lock().unwrap(),
+            Some(std::net::IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 2))),
+            "connectServerLocalIP 必须绑定到连代理的 TCP 上（官方 WithLocalAddr 语义）"
+        );
+        let _proxy_stream = proxy_task.await.unwrap();
+    }
+
+    /// F2：`transport.quic.*` 字段按官方 `QUICOptions` 映射到 quinn 参数
+    /// （0 按 `util.EmptyOr` 回落默认 10s/30s/100000）。
+    #[test]
+    fn quic_transport_options_mapping_matches_official() {
+        let cfg = ClientConfig {
+            quic_keepalive_period: 3,
+            quic_max_idle_timeout: 5,
+            quic_max_incoming_streams: 7,
+            ..Default::default()
+        };
+        let o = quic_transport_options(&cfg);
+        assert_eq!(o.keepalive_period, Duration::from_secs(3));
+        assert_eq!(o.max_idle_timeout, Duration::from_secs(5));
+        assert_eq!(o.max_incoming_streams, 7);
+
+        let zero = quic_transport_options(&ClientConfig::default());
+        assert_eq!(zero.keepalive_period, Duration::from_secs(10));
+        assert_eq!(zero.max_idle_timeout, Duration::from_secs(30));
+        assert_eq!(zero.max_incoming_streams, 100_000);
     }
 }

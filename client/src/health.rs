@@ -641,6 +641,31 @@ async fn probe_http_stream(
     }
 }
 
+/// 去掉请求行 / 头里不允许的 ASCII/Unicode 控制字符。
+///
+/// 手写 HTTP 请求不像 Go 的 `http.Header` 会替我们校验：路径里的 CR/LF
+/// 可以提前结束请求行，插入任意请求头甚至第二条请求；NUL / TAB / DEL
+/// 也会让对端对请求行的分帧理解出现歧义。
+fn strip_probe_controls(s: &str) -> String {
+    s.chars().filter(|c| !c.is_control()).collect()
+}
+
+/// 把 `healthCheck.path` 归一化成 origin-form 请求目标。
+///
+/// 除了删掉控制字符，还要与官方 `doHTTPCheck` 的 `if !strings.HasPrefix(path, "/")`
+/// 口径一致：非空且不以 `/` 开头的路径补一个 `/`（Go 会把它拼成
+/// `http://<localAddr>/<path>`；旧实现直接拼进请求行会变成 absolute-form）。
+fn normalize_probe_path(path: &str) -> String {
+    let cleaned = strip_probe_controls(path);
+    if cleaned.is_empty() {
+        "/".to_string()
+    } else if cleaned.starts_with('/') {
+        cleaned
+    } else {
+        format!("/{cleaned}")
+    }
+}
+
 /// 拼一次 HTTP 探测请求。
 ///
 ///   官方在 `doHTTPCheck` 里把配置的 header 全设进 `req.Header`，再用
@@ -651,20 +676,23 @@ async fn probe_http_stream(
 ///
 /// 这里是**手写**请求，不像 Go 的 `http.Header` 会替我们校验，
 /// 所以必须自己挡：头名和头值里都不能出现 CR / LF。
-/// 否则配一个含 `\r\n` 的值就能往探测请求里插入任意额外的头，
-/// 甚至拼出第二条请求（请求走私）。
+/// 路径同样危险：`healthCheck.path` 是**远端 `ServerCmd` / 面板新增代理**
+/// 可以控制的字段（`local_addr` 被限制为回环），含 `\r\n` 时会把探测请求
+/// 变成多条请求，等于给本机 HTTP 管理面一个盲写入口（Round 27 finding）。
+/// 三个位置统一走 `strip_probe_controls`，路径再经 `normalize_probe_path`
+/// 补成 origin-form。
 fn build_probe_request(path: &str, headers: &[nfrp_common::config::HttpHeader]) -> String {
-    let path = if path.is_empty() { "/" } else { path };
+    let path = normalize_probe_path(path);
     let mut req = format!("GET {path} HTTP/1.1\r\n");
     let mut host_written = false;
 
     for h in headers {
         // 头名同样要清洗：`X-A: 1\r\nInjected` 这种形态会被当成两行
-        let name = h.name.trim().replace(['\r', '\n'], "");
+        let name = strip_probe_controls(h.name.trim());
         if name.is_empty() {
             continue;
         }
-        let value = h.value.replace(['\r', '\n'], "");
+        let value = strip_probe_controls(&h.value);
         if name.eq_ignore_ascii_case("host") {
             req.push_str(&format!("Host: {value}\r\n"));
             host_written = true;
@@ -814,6 +842,50 @@ mod tests {
             "头名里的注入不能被拆成独立行：{req:?}"
         );
         assert_eq!(req.matches("\r\n\r\n").count(), 1, "{req:?}");
+    }
+
+    /// Round 27：`healthCheck.path` 里的 CR/LF / 控制字符必须被清洗。
+    ///
+    /// 旧实现把 path 原样塞进 `format!("GET {path} HTTP/1.1")`：远端
+    /// `ServerCmd` 下发的 `healthCheck.path` 带 `\r\n` 就能结束请求行并
+    /// 插入任意请求头甚至第二条 POST 请求，绕过"只能盲探 GET"的限制。
+    #[test]
+    fn probe_request_sanitizes_path_control_injection() {
+        let evil = "/ HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\nPOST /admin/restart HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\nX-Pad: ";
+        let req = build_probe_request(evil, &[]);
+
+        // 路径里的 CR/LF 被剥掉后，只剩一条请求行；不存在独立 POST 行。
+        assert_eq!(
+            req.matches("HTTP/1.1\r\n").count(),
+            1,
+            "只能有一条请求行：{req:?}"
+        );
+        let lines: Vec<&str> = req.split("\r\n").collect();
+        assert!(
+            lines.iter().filter(|l| l.starts_with("GET ")).count() == 1,
+            "只能出现一条 GET 请求行：{req:?}"
+        );
+        assert!(
+            !lines.iter().any(|l| l.starts_with("POST ")),
+            "注入的 POST 不能成为独立请求行：{req:?}"
+        );
+        assert_eq!(
+            req.matches("\r\n\r\n").count(),
+            1,
+            "只能有一个头/体分隔空行：{req:?}"
+        );
+        assert!(req.contains("Host: healthcheck\r\nConnection: close\r\n\r\n"));
+    }
+
+    /// 路径里的 NUL / TAB / DEL 也不能进入请求行；非 `/` 开头的路径按
+    /// 官方 `doHTTPCheck` 语义补成 origin-form（否则会变成 absolute-form）。
+    #[test]
+    fn probe_request_strips_other_controls_and_normalizes_path() {
+        let req = build_probe_request("/a\0b\tc\x7fd", &[]);
+        assert!(req.starts_with("GET /abcd HTTP/1.1\r\n"), "{req:?}");
+
+        let req = build_probe_request("healthz", &[]);
+        assert!(req.starts_with("GET /healthz HTTP/1.1\r\n"), "{req:?}");
     }
 
     /// 空头名的条目直接跳过，不要产出 `: value` 这种非法行。

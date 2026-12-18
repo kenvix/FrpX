@@ -133,9 +133,10 @@ fn includes_use_the_same_strict_flag() {
     )
     .unwrap();
     let main = dir.join("client.toml");
+    let inc_path = inc.to_string_lossy().replace('\\', "/");
     std::fs::write(
         &main,
-        "serverAddr = \"127.0.0.1\"\nincludes = [\"inc.toml\"]\n",
+        format!("serverAddr = \"127.0.0.1\"\nincludes = [\"{inc_path}\"]\n"),
     )
     .unwrap();
 

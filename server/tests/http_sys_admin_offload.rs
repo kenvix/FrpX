@@ -38,10 +38,17 @@ async fn raw_http_at(port: u16, ip: std::net::IpAddr, raw: &str) -> String {
     let mut s = s.expect("管理监听一直连不上");
     s.write_all(raw.as_bytes()).await.expect("write request");
     let mut out = Vec::new();
-    tokio::time::timeout(Duration::from_secs(5), s.read_to_end(&mut out))
-        .await
-        .expect("读取响应超时")
-        .expect("read response");
+    match tokio::time::timeout(Duration::from_secs(5), s.read_to_end(&mut out)).await {
+        Ok(Ok(_)) => {}
+        // ACL 拒绝的 raw listener 会静默 drop 连接；Windows 上可能是 RST。
+        Ok(Err(e))
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
+            ) => {}
+        Ok(Err(e)) => panic!("read response: {e}"),
+        Err(_) => panic!("读取响应超时"),
+    }
     String::from_utf8_lossy(&out).into_owned()
 }
 
@@ -274,6 +281,54 @@ async fn dashboard_acl_is_enforced_on_http_sys_path() {
     )
     .await;
     assert!(resp.starts_with("HTTP/1.1 403"), "ACL deny 应生效：{resp}");
+}
+
+#[tokio::test]
+async fn metrics_acl_is_enforced_on_both_http_sys_and_raw_paths() {
+    for http_sys_enabled in [true, false] {
+        let control = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mport = free_port();
+        let cfg = ServerConfig {
+            bind_addr: "127.0.0.1".into(),
+            token: "proto".into(),
+            acl: AclConfig {
+                deny: vec!["127.0.0.1".into()],
+                ..Default::default()
+            },
+            http_sys: nfrp_common::config::HttpSysConfig {
+                enable: http_sys_enabled,
+                ..Default::default()
+            },
+            metrics_server: MetricsServerConfig {
+                addr: "127.0.0.1".into(),
+                port: mport,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let registry = Arc::new(Registry::unlimited());
+        tokio::spawn(async move {
+            if let Err(e) = serve_on(control, Arc::new(cfg), registry).await {
+                eprintln!("proto metrics ACL 服务端退出：{e:#}");
+            }
+        });
+        let resp = raw_http(
+            mport,
+            "GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        if http_sys_enabled {
+            assert!(
+                resp.starts_with("HTTP/1.1 403"),
+                "HTTP.sys metrics ACL deny 应 403：{resp}"
+            );
+        } else {
+            assert!(
+                resp.is_empty(),
+                "raw metrics ACL deny 应静默关闭连接：{resp}"
+            );
+        }
+    }
 }
 
 #[test]

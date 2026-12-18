@@ -71,11 +71,27 @@ dashboard_pwd  = "use-a-strong-password"</code></pre>
 
 <p>The dashboard exposes <code>/</code> for the web UI, <code>/api/status</code>, <code>/metrics</code> for Prometheus, <code>/api/healthz</code> as an unauthenticated probe, and <code>/api/v2/*</code> for management.</p>
 
+<h2>HTTP.sys offload (Windows, NFrp-only)</h2>
+<p>On Windows, <code>[httpSys]</code> is enabled by default and hands vhost HTTP/HTTPS, WebSocket/HTTP Upgrade on HTTP.sys URL prefixes, and plain-HTTP <code>webServer</code>/<code>metricsServer</code> to the kernel HTTP.sys. Official frp v0.72.1 rejects this section as an unknown field.</p>
+<pre><code>[httpSys]
+enable = true                          # false keeps the raw listeners
+httpUrlPrefixes = ["http://+:80/"]     # omitted: derived from vhostHTTPPort
+httpsUrlPrefixes = ["https://+:443/"]  # needs an existing HTTP.sys SSL binding</code></pre>
+<p>When prefixes are omitted they derive from <code>proxyBindAddr</code> (or <code>bindAddr</code>). HTTPS needs a certificate in <code>LocalMachine\\My</code> bound with <code>netsh http add sslcert</code>; a wildcard <code>+</code> prefix without admin needs a URL ACL. Failure warns and falls back to a raw listener only if that port has one. Known limits: interim responses other than 100/101 are dropped, vhost <code>CONNECT</code> is rejected, request trailers are dropped, and <code>https</code> SNI-passthrough no longer works on an HTTP.sys-handled <code>vhostHTTPSPort</code>. See the README for details.</p>
+
+<h2>metricsServer (v0.72)</h2>
+<pre><code>[metricsServer]
+addr = "127.0.0.1"
+port = 7501
+# user = "monitor"
+# password = "a-strong-password"</code></pre>
+<p>Separate health/metrics/pprof listener on frps and frpc; disabled when <code>port</code> is 0 or unset. <code>[metricsServer.tls]</code> supports cert/key and stays on the raw rustls listener rather than HTTP.sys.</p>
+
 <h2>Access control (ACL)</h2>
 <pre><code>[acl]
 allow = ["10.0.0.0/8", "192.168.0.0/16", "2001:db8::/32"]
 deny  = ["10.1.2.3"]</code></pre>
-<p>Evaluated <strong>before authentication</strong>, so a denied address never even sends a token. deny beats allow. See <a href="#/acl-rbac">ACL and RBAC</a>.</p>
+<p>Evaluated <strong>before authentication</strong>, so a denied address never even sends a token. deny beats allow. See <a href="#/acl-and-rbac">ACL and RBAC</a>.</p>
 
 <h2>Roles and permissions (RBAC)</h2>
 <pre><code>defaultRole = "guest"
@@ -96,7 +112,7 @@ enable = true
 path = "/var/log/nfrp/audit.jsonl"
 maxEntries = 1000
 maxFileMB = 64</code></pre>
-<p>Off by default. When enabled it records logins, proxy registration, admin actions (add, remove, kick), config reloads and VNet events. See <a href="#/audit">Audit log</a>.</p>
+<p>Off by default. When enabled it records logins, proxy registration, admin actions (add, remove, kick), config reloads and VNet events. See <a href="#/audit-log">Audit log</a>.</p>
 
 <h2>Transports</h2>
 <pre><code>[transport]
@@ -120,8 +136,52 @@ vhostHTTPSPort = 443    # https proxy entry</code></pre>
 <tr><td><code>max_conns_per_client</code></td><td>Per-client connection cap</td></tr>
 <tr><td><code>max_proxies_per_client</code></td><td>Per-client proxy cap</td></tr>
 <tr><td><code>allow_ports</code></td><td>Allowed remote port ranges, e.g. <code>["20000-30000"]</code></td></tr>
+<tr><td><code>kcp_max_sessions</code></td><td>KCP session table cap, default 1024 (about 15 MB peak)</td></tr>
 </tbody>
 </table>
+</div>
+
+<h2>Group load balancing</h2>
+<p>Proxies sharing a <code>group</code> share one public port, and visitor connections are spread across them. The strategy is chosen by <code>lb_policy</code>:</p>
+<pre><code>lb_policy = "roundrobin"   # default</code></pre>
+<div class="table-wrap">
+<table>
+<thead><tr><th>Value</th><th>Behaviour</th></tr></thead>
+<tbody>
+<tr><td><code>roundrobin</code> (default)</td><td>Strict 1/N rotation, <strong>identical to the official frp</strong></td></tr>
+<tr><td><code>leastconn</code></td><td>Prefers the backend with the fewest in-flight connections; better when capacities differ</td></tr>
+</tbody>
+</table>
+</div>
+<div class="callout">
+<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/></svg>
+<div>
+<strong>Why round robin is the default</strong>
+<p>The official <code>server/group/*.go</code> uses channel fan-out: the real listener pushes connections into a shared <code>acceptCh</code>, and whichever proxy calls <code>Accept()</code> first gets it. That is stateless round robin. It is predictable, and it leaves "who is unhealthy" to the health check instead of guessing inside a scheduler.</p>
+<p><code>leastconn</code> is a superset capability of this project. Scheduling happens entirely inside the server, so enabling it does not affect interoperability with official clients.</p>
+</div>
+</div>
+
+<h2>KCP session cap</h2>
+<pre><code>kcp_max_sessions = 1024   # default</code></pre>
+<p>KCP keeps one session per UDP source port, and each session costs roughly 15.3 KB. <strong>This value is the memory ceiling</strong>: value times 15.3 KB.</p>
+<div class="table-wrap">
+<table>
+<thead><tr><th>Value</th><th>Peak memory</th><th>Suited to</th></tr></thead>
+<tbody>
+<tr><td>1024 (default)</td><td>about 15 MB</td><td>Almost every deployment</td></tr>
+<tr><td>4096</td><td>about 62 MB</td><td>A single instance with thousands of clients</td></tr>
+<tr><td>16384</td><td>about 250 MB</td><td>Only with memory to spare</td></tr>
+</tbody>
+</table>
+</div>
+<div class="callout warn">
+<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><path d="M12 9v4M12 17h.01"/></svg>
+<div>
+<strong>Do not solve very large deployments by raising this</strong>
+<p>The right answers are: carry the control connection over TCP or QUIC, since KCP is only needed when neither of those works; or put a load balancer in front and spread clients across several frps instances.</p>
+<p>Values below 64 are raised to a safe floor automatically. Setting 0 would switch KCP off while the process keeps reporting itself healthy, which is far harder to diagnose than a refusal to start.</p>
+</div>
 </div>
 
 <h2>VirtualNet and xtcp</h2>
@@ -158,7 +218,7 @@ remote_port = 6000</code></pre>
 <tr><td><code>server_addr</code></td><td>required</td><td>Server address</td></tr>
 <tr><td><code>server_port</code></td><td><code>7000</code></td><td>Server control port</td></tr>
 <tr><td><code>user</code></td><td>empty</td><td>Tenant name. Proxies are namespaced as <code>{user}.{name}</code></td></tr>
-<tr><td><code>login_fail_exit</code></td><td><code>true</code></td><td>Exit when the server explicitly rejects the first login; connect failures retry with backoff</td></tr>
+<tr><td><code>login_fail_exit</code></td><td><code>true</code></td><td>Exit when the server explicitly rejects the first login; connect failures (network/proxy/KCP not ready) retry with backoff</td></tr>
 <tr><td><code>dial_server_timeout</code></td><td><code>10</code></td><td>Dial timeout in seconds</td></tr>
 <tr><td><code>dial_server_keepalive</code></td><td><code>0</code></td><td>TCP keepalive idle seconds; 0 disables</td></tr>
 </tbody>
@@ -167,12 +227,17 @@ remote_port = 6000</code></pre>
 
 <h2>Transports</h2>
 <pre><code>[transport]
-protocol = "tcp"           # tcp | kcp | quic | websocket
+protocol = "tcp"           # tcp | kcp | quic | websocket | wss | http-upgrade | http-upgrade-tls
 
 [transport.tls]
 enable = true
 # verifyServerCert = true  # defaults to false, same as the official frpc
-# trustedCaFile = "/etc/nfrp/ca.crt"</code></pre>
+# trustedCaFile = "/etc/nfrp/ca.crt"
+# useSystemCa = true       # v0.72: verify against OS roots (trustedCaFile is appended)
+
+[transport.httpUpgrade]    # NFrp-only HTTP Upgrade transport
+path = "/~!frp-upgrade"    # must match the server
+upgrade = "frp"            # or "websocket"</code></pre>
 
 <div class="callout warn">
 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><path d="M12 9v4M12 17h.01"/></svg>
@@ -180,6 +245,14 @@ enable = true
 <strong>The client does not verify the server certificate by default</strong>
 <p>This matches the official frpc, which is <code>InsecureSkipVerify</code>. Verifying by default would break every official frps.<br>
 <strong>For your own server, turn verification on</strong>: set <code>verifyServerCert = true</code> and provide <code>trustedCaFile</code>. Note that an official frpc cannot connect once verification is on, which is why this is a self-client plus self-server scenario.</p>
+</div>
+</div>
+
+<div class="callout">
+<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/></svg>
+<div>
+<strong>HTTP Upgrade and system-CA verification</strong>
+<p><code>http-upgrade</code> / <code>http-upgrade-tls</code> and <code>[transport.httpUpgrade]</code> are NFrp-only; official frp v0.72.1 rejects them, so both ends must be NFrp. <code>http-upgrade</code> still follows the default <code>tls.enable = true</code>; for plaintext on an <code>http://</code> prefix set <code>[transport.tls] enable = false</code>. For verification, <code>useSystemCa = true</code> uses OS roots; when combined with <code>trustedCaFile</code>, the file is appended to those roots.</p>
 </div>
 </div>
 
@@ -199,7 +272,13 @@ type = "udp"
 local_ip = "127.0.0.1"
 local_port = 53
 remote_port = 6053</code></pre>
-<p>Full field list for all eight types: <a href="#/proxies">Proxy types</a>.</p>
+<p>Full field list for all eight types: <a href="#/proxy-types">Proxy types</a>.</p>
+
+<h2>metricsServer (v0.72)</h2>
+<pre><code>[metricsServer]
+addr = "127.0.0.1"
+port = 7401</code></pre>
+<p>Optional separate runtime-metrics and health listener for frpc, disabled when <code>port</code> is 0 or unset. Authentication, TLS and pprof options mirror the server-side <code>[metricsServer]</code>.</p>
 
 <h2>Local admin UI</h2>
 <pre><code>[webServer]
@@ -208,6 +287,25 @@ port = 7400
 user = "admin"
 password = "strong password"</code></pre>
 <p>Open <code>http://127.0.0.1:7400</code> to add and remove tunnels at runtime. Write calls require the custom header <code>X-Nfrp-Client: 1</code> (CSRF protection), and <code>Origin</code> must be a loopback origin.</p>
+
+<h3>Diagnostics in the UI</h3>
+<p>A "last error" banner at the top records the raw reason for the most recent failed login or dropped control connection. Every proxy entry carries its registration result (<code>registered</code> / <code>register_error</code>), so a server refusal shows its cause directly - port already taken, duplicate name, or ACL denial. When the list is empty, the UI states which step you are at: not logged in, logged in with no proxies defined, or proxies defined but rejected.</p>
+
+<div class="callout warn">
+<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><path d="M12 9v4M12 17h.01"/></svg>
+<div>
+<strong>An empty list is not necessarily a failure</strong>
+<p>The most common cause is that the config contains no <code>[[proxies]]</code> at all (the shipped template comments all of them out), followed by a placeholder <code>server_addr</code> / <code>token</code>. Read the banner first, then the registration column, then the log.</p>
+</div>
+</div>
+
+<div class="callout">
+<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/></svg>
+<div>
+<strong>Autostart logs land in frpc.log</strong>
+<p><code>assets/frpc-autostart.vbs</code> starts the client in a hidden window, so stdout and stderr are appended to <code>frpc.log</code> in the same directory (truncated above 5 MB). When the process survives boot but no tunnel appears, that file is the first piece of evidence.</p>
+</div>
+</div>
 
 <div class="callout warn">
 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><path d="M12 9v4M12 17h.01"/></svg>
@@ -420,7 +518,7 @@ Why: plugin plus an arbitrary <code>local_addr</code> turns the client into a ge
 /* ======================== Transports ======================== */
 PAGES['transports'] = `
 <h1>Transports</h1>
-<p class="lead">The control connection can ride on four transports. Which one you pick depends on your network, not on features.</p>
+<p class="lead">The control connection can ride on five transports. Which one you pick depends on your network, not on features.</p>
 
 <h2>Comparison</h2>
 <div class="table-wrap">
@@ -431,6 +529,7 @@ PAGES['transports'] = `
 <tr><td><code>kcp</code></td><td>UDP</td><td>Lossy links, high packet loss</td><td>Bandwidth heavy, amplification risk (see below)</td></tr>
 <tr><td><code>quic</code></td><td>UDP plus TLS 1.3</td><td>Mobile networks, frequent switching</td><td>Needs UDP open</td></tr>
 <tr><td><code>websocket</code></td><td>TCP plus HTTP/1.1 upgrade</td><td>Through HTTP proxies or CDNs</td><td>One more layer</td></tr>
+<tr><td><code>http-upgrade</code></td><td>TCP plus HTTP/1.1 Upgrade (101)</td><td>Through HTTP proxies/CDNs that do not carry WebSocket; raw bytes after 101</td><td>NFrp-only; follows the TLS default</td></tr>
 </tbody>
 </table>
 </div>
@@ -445,11 +544,19 @@ kcpBindPort = 7000
 quicBindPort = 7001</code></pre>
 
 <h2>TLS wrapper</h2>
-<p>TLS is an optional layer on top and works with all four transports:</p>
+<p>TLS is an optional layer on top and works with all five transports:</p>
 <pre><code>[transport.tls]
 enable = true
 # server also needs certFile / keyFile
 # client verification: verifyServerCert = true plus trustedCaFile</code></pre>
+
+<div class="callout">
+<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/></svg>
+<div>
+<strong>HTTP Upgrade is an NFrp-only transport</strong>
+<p>Set <code>transport.protocol = "http-upgrade"</code> (or <code>http-upgrade-tls</code>) and optionally <code>[transport.httpUpgrade] path/upgrade</code>. Official frp v0.72.1 rejects both. <code>http-upgrade</code> still honors <code>transport.tls.enable = true</code> by default: set <code>enable = false</code> for plaintext on an <code>http://</code> prefix, or use <code>http-upgrade-tls</code> with an <code>https://</code> prefix.</p>
+</div>
+</div>
 
 <div class="callout warn">
 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><path d="M12 9v4M12 17h.01"/></svg>
@@ -771,7 +878,7 @@ PAGES['security'] = `
 <p><strong>ACL comes first</strong>, so a denied address never spends a handshake.</p>
 
 <h2>Every data-plane entry covered by ACL</h2>
-<p>This is where ten rounds of auditing kept finding problems. Current state:</p>
+<p>This is where seventeen rounds of auditing (through v0.6.6) kept finding problems. Current state:</p>
 <div class="table-wrap">
 <table>
 <thead><tr><th>Entry point</th><th>ACL</th><th>When added</th></tr></thead>
@@ -955,12 +1062,12 @@ maxFileMB = 64         # rotation threshold, 0 disables</code></pre>
 /* ======================== Security history ======================== */
 PAGES['changes'] = `
 <h1>Security history</h1>
-<p class="lead">Ten rounds of auditing, 140 fixes, each with a regression test and a revert check. Listed by round.</p>
+<p class="lead">Seventeen rounds of auditing through v0.6.6, with regression tests and revert checks. Listed by round.</p>
 
 <div class="stats">
-<div class="stat"><div class="stat-value">10</div><div class="stat-label">Audit rounds</div></div>
-<div class="stat"><div class="stat-value">140</div><div class="stat-label">Fixes</div></div>
-<div class="stat"><div class="stat-value">757</div><div class="stat-label">Tests</div></div>
+<div class="stat"><div class="stat-value">17</div><div class="stat-label">Audit rounds</div></div>
+<div class="stat"><div class="stat-value">140+</div><div class="stat-label">Fixes</div></div>
+<div class="stat"><div class="stat-value">2395</div><div class="stat-label">Tests</div></div>
 <div class="stat"><div class="stat-value">0</div><div class="stat-label">Open high severity</div></div>
 </div>
 
@@ -979,6 +1086,13 @@ PAGES['changes'] = `
 <tr><td>8</td><td>v0.5.8</td><td>Close out round seven leftovers: xtcp rendezvous, dashboard auth, TLS inbound plugins</td><td>5 items (1 high)</td></tr>
 <tr><td>9</td><td>v0.5.9</td><td><strong>Treat the previous version's own uncovered-areas list as the task sheet</strong></td><td>9 items (4 medium) plus 1 hardening</td></tr>
 <tr><td>10</td><td>v0.5.10</td><td>Full rescan of the shipped artifacts</td><td>0 new vulnerabilities, 8 test defects</td></tr>
+<tr><td>11</td><td>v0.6.0</td><td>External review with the Shannon autonomous pentester</td><td>3 items (the rest kept for compatibility)</td></tr>
+<tr><td>12</td><td>v0.6.1</td><td>Audit trail for dashboard admin actions</td><td>3 items</td></tr>
+<tr><td>13</td><td>v0.6.4</td><td><strong>Load balancing, KCP and health checks aligned with the official frp</strong></td><td>Alignment plus one scheduler defect</td></tr>
+<tr><td>14</td><td>v0.6.4</td><td>Third-party penetration review: HTTP semantics and security headers</td><td>3 items plus one test flake</td></tr>
+<tr><td>15</td><td>v0.6.5</td><td>Fill gaps in unimplemented configuration options</td><td>Fixed an OIDC ES256 verification-format bug; added 9 real-IdP e2e cases</td></tr>
+<tr><td>16</td><td>v0.6.6</td><td>Official 0.71 compatibility closeout (NatHole/xtcp, SSH gateway, pprof, Windows VNet)</td><td>Real e2e passed; fixed SSH gateway metrics bug; Windows VirtualNet verified</td></tr>
+<tr><td>17</td><td>v0.6.6</td><td>Follow-up from local reproduction reports</td><td>5 items: 4 reproduced and fixed; dependency advisories cleared (330 crates)</td></tr>
 </tbody>
 </table>
 </div>
@@ -992,7 +1106,7 @@ The fix has two layers: the provider answers with a <strong>derived response tok
 <p>The previous release notes admitted that UDP proxy ports, xtcp rendezvous UDP and the admin dashboard sat outside ACL. Round nine fixed all three, with evidence from a controlled experiment holding the config identical and changing only the source address.</p>
 
 <h3>Round 9: KCP amplification of 312x (medium)</h3>
-<p>A code comment claimed one-to-one memory use and no amplification. Measurement showed the calculation <strong>counted only data queued inside a session and missed the session overhead itself</strong>: 757 KB of upstream traffic grew memory by 238 MB.<br>
+<p>A code comment claimed one-to-one memory use and no amplification. Measurement showed the calculation <strong>counted only data queued inside a session and missed the session overhead itself</strong>: 785 KB of upstream traffic grew memory by 238 MB.<br>
 The fix caps the session table at 1024 entries. What kept this from being high severity is that KCP is not enabled by default.</p>
 
 <h3>Round 11: three genuine findings</h3>
@@ -1011,11 +1125,7 @@ The fix caps the session table at 1024 entries. What kept this from being high s
 <p>This caught a class of problem more insidious than an ineffective fix: <strong>a test that measures the wrong thing</strong>. For example a test dropping the handle of the very object it needed to observe, or a revert that failed to compile due to a brace mismatch and was misread as a pass.</p>
 
 <h2>Full records</h2>
-<p>The raw reports live in the repository root:</p>
-<ul>
-<li><code>SECURITY-FIXES.md</code> for rounds one to three</li>
-<li><code>SECURITY-FIXES-ROUND4.md</code> through <code>ROUND12.md</code> for the rest</li>
-</ul>
+<p>The per-round reports are consolidated in <a href="https://github.com/Nu0vo1212/Rust-Frp/blob/main/SECURITY-ALL-FIXES.md"><code>SECURITY-ALL-FIXES.md</code></a> in the repository root. No separate <code>SECURITY-FIXES-ROUND*.md</code> files remain; later changes are recorded in <code>CHANGELOG.md</code>.</p>
 <p><a href="https://github.com/Nu0vo1212/Rust-Frp" target="_blank" rel="noopener">View on GitHub</a></p>
 `;
 
@@ -1049,7 +1159,7 @@ PAGES['api'] = `
   "api": "v2",
   "data": { ... }
 }</code></pre>
-<p><code>/api/v2/clients</code> and <code>/api/v2/proxies</code> default to the official frps v0.72.1 <code>{"code":200,"msg":"success","data":{"total":...,"page":1,"pageSize":50,"items":[...]}}</code> envelope, so official SDKs and dashboards work unchanged. Add <code>?format=nfrp&amp;all=1</code> (or <code>?envelope=nfrp&amp;all=1</code>) to get the native NFRP <code>{"api":"v2","data":...}</code> list shape instead; native full enumeration still requires <code>all=1</code>.</p>
+<p><code>/api/v2/clients</code> and <code>/api/v2/proxies</code> default to the official frps v0.72.1 <code>{"code":200,"msg":"success","data":{"total":...,"page":1,"pageSize":50,"items":[...]}}</code> envelope, so official SDKs and dashboards work unchanged. Add <code>?format=nfrp&amp;all=1</code> (or <code>?envelope=nfrp&amp;all=1</code>) to get the native NFrp <code>{"api":"v2","data":...}</code> list shape instead; native full enumeration still requires <code>all=1</code>.</p>
 <div class="table-wrap">
 <table>
 <thead><tr><th>Path</th><th>Notes</th></tr></thead>

@@ -69,6 +69,22 @@ dashboard_pwd  = "换成强口令"</code></pre>
 
 <p>面板提供：<code>/</code> 网页、<code>/api/status</code> 状态、<code>/metrics</code> Prometheus 指标、<code>/api/healthz</code> 免鉴权探针、<code>/api/v2/*</code> 管理 API。</p>
 
+<h2>HTTP.sys offload（Windows，NFrp 专属）</h2>
+<p>Windows 上 <code>[httpSys]</code> 默认开启，把 vhost HTTP/HTTPS、HTTP.sys URL 前缀上的 WebSocket/HTTP Upgrade，以及纯 HTTP 的 <code>webServer</code>/<code>metricsServer</code> 交给内核 HTTP.sys。官方 frp v0.72.1 会把这段当作未知字段拒绝。</p>
+<pre><code>[httpSys]
+enable = true                          # false 回到 raw listener
+httpUrlPrefixes = ["http://+:80/"]     # 省略时从 vhostHTTPPort 推导
+httpsUrlPrefixes = ["https://+:443/"]  # 需要已有 HTTP.sys SSL 绑定</code></pre>
+<p>省略前缀时从 <code>proxyBindAddr</code>（未设为 <code>bindAddr</code>）推导。HTTPS 需要 <code>LocalMachine\\My</code> 中的证书并用 <code>netsh http add sslcert</code> 绑定；非管理员使用通配符 <code>+</code> 前缀需要 URL ACL。失败会打 warning，且只有该端口存在 raw listener 时才回退。已知限制：除 100/101 外的 interim 响应会被丢弃、vhost <code>CONNECT</code> 被拒、请求 trailers 不转发、HTTP.sys 接管的 <code>vhostHTTPSPort</code> 上的 <code>https</code> SNI 透传失效。详见 README。</p>
+
+<h2>metricsServer（v0.72）</h2>
+<pre><code>[metricsServer]
+addr = "127.0.0.1"
+port = 7501
+# user = "monitor"
+# password = "a-strong-password"</code></pre>
+<p>frps 与 frpc 的独立健康/指标/pprof 监听器；<code>port</code> 为 0 或未设时关闭。<code>[metricsServer.tls]</code> 支持证书/私钥，仍走 raw rustls listener，不交给 HTTP.sys。</p>
+
 <h2>访问控制（ACL）</h2>
 <pre><code>[acl]
 allow = ["10.0.0.0/8", "192.168.0.0/16", "2001:db8::/32"]
@@ -209,12 +225,17 @@ remote_port = 6000</code></pre>
 
 <h2>传输层</h2>
 <pre><code>[transport]
-protocol = "tcp"           # tcp | kcp | quic | websocket
+protocol = "tcp"           # tcp | kcp | quic | websocket | wss | http-upgrade | http-upgrade-tls
 
 [transport.tls]
 enable = true
 # verifyServerCert = true  # 默认 false，与官方 frpc 一致
-# trustedCaFile = "/etc/nfrp/ca.crt"</code></pre>
+# trustedCaFile = "/etc/nfrp/ca.crt"
+# useSystemCa = true       # v0.72：用系统根证书校验（trustedCaFile 会追加）
+
+[transport.httpUpgrade]    # NFrp 专属 HTTP Upgrade 传输
+path = "/~!frp-upgrade"    # 必须与服务端一致
+upgrade = "frp"            # 或 "websocket"</code></pre>
 
 <div class="callout warn">
 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><path d="M12 9v4M12 17h.01"/></svg>
@@ -222,6 +243,14 @@ enable = true
 <strong>客户端默认不校验服务端证书</strong>
 <p>这是与官方 frpc 对齐的行为（官方就是 <code>InsecureSkipVerify</code>）。否则官方 frps 全连不上。<br>
 <strong>自有服务端建议开校验</strong>：置 <code>verifyServerCert = true</code> 并给出 <code>trustedCaFile</code>。注意开了校验后官方 frpc 默认连不上，属于"自有客户端 + 自有服务端"场景。</p>
+</div>
+</div>
+
+<div class="callout">
+<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/></svg>
+<div>
+<strong>HTTP Upgrade 与系统 CA 校验</strong>
+<p><code>http-upgrade</code> / <code>http-upgrade-tls</code> 与 <code>[transport.httpUpgrade]</code> 是 NFrp 专属，官方 frp v0.72.1 会拒绝，两端都必须是 NFrp。默认 <code>tls.enable = true</code> 对 <code>http-upgrade</code> 仍生效；要在 <code>http://</code> 前缀上跑明文，请设 <code>[transport.tls] enable = false</code>。校验方面，<code>useSystemCa = true</code> 使用系统根证书；与 <code>trustedCaFile</code> 同时设置时，后者追加到系统根。</p>
 </div>
 </div>
 
@@ -242,6 +271,12 @@ local_ip = "127.0.0.1"
 local_port = 53
 remote_port = 6053</code></pre>
 <p>八种类型的完整字段见 <a href="#/proxy-types">代理类型</a>。</p>
+
+<h2>metricsServer（v0.72）</h2>
+<pre><code>[metricsServer]
+addr = "127.0.0.1"
+port = 7401</code></pre>
+<p>frpc 可选的独立运行时指标/健康监听器；<code>port</code> 为 0 或未设时关闭。认证、TLS 与 pprof 选项与服务端 <code>[metricsServer]</code> 对应。</p>
 
 <h2>本地管理界面</h2>
 <pre><code>[webServer]
@@ -481,7 +516,7 @@ plugin_host_header_rewrite = "127.0.0.1:8080"</code></pre>
 /* ======================== 传输层 ======================== */
 PAGES_ZH['transports'] = `
 <h1>传输层</h1>
-<p class="lead">控制连接可以用四种方式承载。选哪种取决于你的网络环境，不取决于功能。</p>
+<p class="lead">控制连接可以用五种方式承载。选哪种取决于你的网络环境，不取决于功能。</p>
 
 <h2>对比</h2>
 <div class="table-wrap">
@@ -492,6 +527,7 @@ PAGES_ZH['transports'] = `
 <tr><td><code>kcp</code></td><td>UDP</td><td>弱网、高丢包</td><td>费流量，有放大风险（见下）</td></tr>
 <tr><td><code>quic</code></td><td>UDP + TLS1.3</td><td>移动网络、频繁切换</td><td>需要 UDP 放行</td></tr>
 <tr><td><code>websocket</code></td><td>TCP + HTTP/1.1 升级</td><td>过 HTTP 代理 / CDN</td><td>多一层封装</td></tr>
+<tr><td><code>http-upgrade</code></td><td>TCP + HTTP/1.1 Upgrade（101）</td><td>过不承载 WebSocket 的 HTTP 代理/CDN；101 后是裸字节</td><td>NFrp 专属；遵守 TLS 默认值</td></tr>
 </tbody>
 </table>
 </div>
@@ -506,11 +542,19 @@ kcpBindPort = 7000
 quicBindPort = 7001</code></pre>
 
 <h2>TLS 封装</h2>
-<p>TLS 是叠在上面的可选层，四种传输都可以套：</p>
+<p>TLS 是叠在上面的可选层，五种传输都可以套：</p>
 <pre><code>[transport.tls]
 enable = true
 # 服务端还要：certFile / keyFile
 # 客户端校验：verifyServerCert = true + trustedCaFile</code></pre>
+
+<div class="callout">
+<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/></svg>
+<div>
+<strong>HTTP Upgrade 是 NFrp 专属传输</strong>
+<p>设置 <code>transport.protocol = "http-upgrade"</code>（或 <code>http-upgrade-tls</code>），可选 <code>[transport.httpUpgrade] path/upgrade</code>。官方 frp v0.72.1 会拒绝它们。<code>http-upgrade</code> 默认仍遵守 <code>transport.tls.enable = true</code>：要在 <code>http://</code> 前缀上跑明文请设 <code>enable = false</code>，或改用 <code>http-upgrade-tls</code> 配 <code>https://</code> 前缀。</p>
+</div>
+</div>
 
 <div class="callout warn">
 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><path d="M12 9v4M12 17h.01"/></svg>
@@ -832,7 +876,7 @@ PAGES_ZH['security'] = `
 <p><strong>ACL 在最前面</strong>，被拒的 IP 连握手都不用花。</p>
 
 <h2>ACL 覆盖的全部数据面入口</h2>
-<p>这是十轮审计里反复出问题的地方。当前状态：</p>
+<p>这是十七轮审计（截至 v0.6.6）里反复出问题的地方。当前状态：</p>
 <div class="table-wrap">
 <table>
 <thead><tr><th>入口</th><th>ACL</th><th>何时补的</th></tr></thead>
@@ -1016,12 +1060,12 @@ maxFileMB = 64         # 文件轮转阈值，0 表示不轮转</code></pre>
 /* ======================== 安全修复史 ======================== */
 PAGES_ZH['changes'] = `
 <h1>安全修复史</h1>
-<p class="lead">十轮审计、140 项修复、每项都带回归测试与退回验证。这里按轮次列。</p>
+<p class="lead">第一 ~ 第十七轮安全审计（截至 v0.6.6），每项历史修复都带回归测试与退回验证。这里按轮次列。</p>
 
 <div class="stats">
-<div class="stat"><div class="stat-value">10</div><div class="stat-label">轮审计</div></div>
-<div class="stat"><div class="stat-value">140</div><div class="stat-label">修复项</div></div>
-<div class="stat"><div class="stat-value">785</div><div class="stat-label">测试</div></div>
+<div class="stat"><div class="stat-value">17</div><div class="stat-label">轮审计</div></div>
+<div class="stat"><div class="stat-value">140+</div><div class="stat-label">修复项</div></div>
+<div class="stat"><div class="stat-value">2395</div><div class="stat-label">测试</div></div>
 <div class="stat"><div class="stat-value">0</div><div class="stat-label">未修复高危</div></div>
 </div>
 
@@ -1044,6 +1088,9 @@ PAGES_ZH['changes'] = `
 <tr><td>十二</td><td>v0.6.1</td><td>补齐面板管理操作的审计链</td><td>3 项</td></tr>
 <tr><td>十三</td><td>v0.6.4</td><td><strong>负载均衡 / KCP / 健康检查与官方 frp 对齐</strong></td><td>特性对齐 + 1 处调度缺陷</td></tr>
 <tr><td>十四</td><td>v0.6.4</td><td>外部渗透测试复核：HTTP 语义与安全响应头</td><td>3 项 + 1 处测试 flake</td></tr>
+<tr><td>十五</td><td>v0.6.5</td><td>补齐未实现的配置项</td><td>修掉 OIDC ES256 验签格式 bug；新增 9 条真实 IdP e2e</td></tr>
+<tr><td>十六</td><td>v0.6.6</td><td>官方 0.71 兼容收尾（NatHole/xtcp、SSH 网关、pprof、Windows VNet）</td><td>真实 e2e 通过；修掉 SSH 网关指标 bug；Windows VirtualNet 真机验证</td></tr>
+<tr><td>十七</td><td>v0.6.6</td><td>本地复现报告驱动的 5 项</td><td>4 条实弹复现全修；依赖漏洞清零（330 crates）</td></tr>
 </tbody>
 </table>
 </div>
@@ -1076,11 +1123,7 @@ PAGES_ZH['changes'] = `
 <p>这抓出了一类比"修复无效"更隐蔽的问题：<strong>测试测错了对象</strong>。比如测试丢掉了关键对象的句柄导致永远观察不到目标状态，或退掉修复后因为花括号失配编译失败而被误判成"通过"。</p>
 
 <h2>完整记录</h2>
-<p>仓库根目录有全部原始报告：</p>
-<ul>
-<li><code>SECURITY-FIXES.md</code>，第一到三轮汇总</li>
-<li><code>SECURITY-FIXES-ROUND4.md</code> 到 <code>ROUND12.md</code>，各轮独立报告</li>
-</ul>
+<p>各轮原始报告已整合进仓库根目录的 <a href="https://github.com/Nu0vo1212/Rust-Frp/blob/main/SECURITY-ALL-FIXES.md"><code>SECURITY-ALL-FIXES.md</code></a>；仓库中不再保留独立的 <code>SECURITY-FIXES-ROUND*.md</code> 文件，之后的变更记在 <code>CHANGELOG.md</code>。</p>
 <p><a href="https://github.com/Nu0vo1212/Rust-Frp" target="_blank" rel="noopener">在 GitHub 上查看</a></p>
 `;
 
@@ -1128,8 +1171,8 @@ PAGES_ZH['api'] = `
 <div class="callout warn">
 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><path d="M12 9v4M12 17h.01"/></svg>
 <div>
-<strong>列表默认官方信封，同时保留 NFRP 原生 v2 形状</strong>
-<p><code>/api/v2/clients</code> 与 <code>/api/v2/proxies</code> 默认返回官方 frp v0.72.1 的 <code>{"code":200,"msg":"success","data":{"total":...,"page":1,"pageSize":50,"items":[...]}}</code> 信封，官方 SDK / dashboard 无需额外参数即可使用。其余 NFRP v2 接口仍使用 <code>{"api":"v2","data":...}</code>，失败时返回 <code>{"error":{"code","message"}}</code>。要取 NFRP 原生列表形状，请加 <code>?format=nfrp</code>（或 <code>?envelope=nfrp</code>）并同时带 <code>?all=1</code> 或过滤条件，或使用原生参数 <code>all</code> / <code>page_size</code> / <code>client</code>；原生全量枚举仍要求 <code>all=1</code>。</p>
+<strong>列表默认官方信封，同时保留 NFrp 原生 v2 形状</strong>
+<p><code>/api/v2/clients</code> 与 <code>/api/v2/proxies</code> 默认返回官方 frp v0.72.1 的 <code>{"code":200,"msg":"success","data":{"total":...,"page":1,"pageSize":50,"items":[...]}}</code> 信封，官方 SDK / dashboard 无需额外参数即可使用。其余 NFrp v2 接口仍使用 <code>{"api":"v2","data":...}</code>，失败时返回 <code>{"error":{"code","message"}}</code>。要取 NFrp 原生列表形状，请加 <code>?format=nfrp</code>（或 <code>?envelope=nfrp</code>）并同时带 <code>?all=1</code> 或过滤条件，或使用原生参数 <code>all</code> / <code>page_size</code> / <code>client</code>；原生全量枚举仍要求 <code>all=1</code>。</p>
 </div>
 </div>
 
@@ -1344,7 +1387,7 @@ PAGES_ZH['nlink'] = `
   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/></svg>
   <div>
     <strong>状态：自 v0.7.4 起提供，默认关闭</strong>
-    <p>全部能力已实现，并由 <code>server/tests/nlink_e2e.rs</code> 的 20 条端到端用例逐项覆盖。 服务端与客户端都必须显式配置 <code>[nlink] enable = true</code> 才会启用；未启用时行为与 0.6.x 一致。</p>
+    <p>全部能力已实现，并由 <code>server/tests/nlink_e2e.rs</code> 的 22 条端到端用例逐项覆盖。 服务端与客户端都必须显式配置 <code>[nlink] enable = true</code> 才会启用；未启用时行为与 0.6.x 一致。</p>
   </div>
 </div>
 <h2>适用范围</h2>
@@ -1357,7 +1400,7 @@ PAGES_ZH['nlink'] = `
 <li>关闭时为零开销，编译产物中不包含相关代码。</li>
 </ul>
 <h2>版本识别</h2>
-<p>服务端在同一端口上区分四种握手，只依赖首字节：</p>
+<p>WebSocket / HTTP Upgrade 的 <code>GET</code> 请求行会先由主端口嗅探；其余连接再按下表区分四种协议版本握手，只依赖首字节：</p>
 <div class="table-wrap">
 <table>
 <thead><tr>
@@ -1674,9 +1717,9 @@ quic = true        # 经 QUIC 连接服务端（需服务端配置 quic_listen�
 <p>编译期 <code>nlink</code> feature（默认开启）与运行期 <code>[nlink] enable</code>（默认 false）同时存在。</p>
 <p>以 <code>--no-default-features</code> 编译时，<code>LoginResp</code> 与 <code>NewWorkConn</code> 中的 <code>_nlink</code> 键<strong>不存在</strong>，报文与 0.6.x 逐字节一致。这一点经实测验证：此时 <code>cargo tree --no-default-features</code> 中不含 nlink。</p>
 <h3>4. 双栈共存</h3>
-<p>同一端口可识别两种握手，判定仅依赖首字节：<code>NFRPLNK1</code>、<code>FRP\\0\\x02\\r\\n</code> 与 <code>{</code> 三者互不重叠。扩展握手失败时自动回退，用户无感知。</p>
+<p>在同一端口上，NLink preamble、v2 魔术字与 v1 的 <code>{</code> 首字节互不重叠；WebSocket / HTTP Upgrade 的 <code>GET</code> 请求行会先由主端口嗅探。扩展握手失败时自动回退，用户无感知。</p>
 <h3>5. 可测试性</h3>
-<p>兼容性矩阵的每一行都有对应的端到端用例。NLink 相关用例共 20 条，覆盖续传、身份、敲门、限流、QUIC、门控与旧客户端回退。矩阵本身也有测试校验：用例名对不上即判 CI 失败。</p>
+<p>兼容性矩阵的每一行都有对应的端到端用例。NLink 相关用例共 22 条，覆盖续传、身份、敲门、限流、QUIC、门控与旧客户端回退。矩阵本身也有测试校验：用例名对不上即判 CI 失败。</p>
 <h2>明确不做</h2>
 <div class="table-wrap">
 <table>

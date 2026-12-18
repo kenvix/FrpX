@@ -16,7 +16,7 @@ use std::time::Duration;
 use anyhow::Result;
 use futures::future::poll_fn;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio_util::compat::{FuturesAsyncReadCompatExt, TokioAsyncReadCompatExt};
 use yamux::{Config, Connection, Mode};
 
@@ -114,15 +114,65 @@ fn mux_config() -> Config {
     cfg
 }
 
+/// 立即关闭 yamux 会话的句柄（可跨 task 克隆）。
+///
+/// `close` 只同步发出一个关闭信号；驱动任务在下一次 `select!` 立刻退出并
+/// drop `Connection`，底层 TCP 随之关闭、所有子流一起结束。重复调用幂等。
+#[derive(Clone)]
+pub struct MuxCloseHandle {
+    tx: watch::Sender<bool>,
+}
+
+impl MuxCloseHandle {
+    /// 请求立即关闭整条 yamux 会话（幂等，可在同步上下文调用）。
+    pub fn close(&self) {
+        let _ = self.tx.send(true);
+    }
+}
+
 /// 服务端：接收对端打开的 yamux stream。
 pub struct MuxAcceptor {
     rx: mpsc::Receiver<BoxStream>,
+    close: MuxCloseHandle,
 }
 
 impl MuxAcceptor {
     /// 等待下一条 stream；会话关闭时返回 `None`。
     pub async fn accept(&mut self) -> Option<BoxStream> {
         self.rx.recv().await
+    }
+
+    /// 拿到立即关闭本会话的句柄（交给控制连接 / 登录前闸门）。
+    pub fn close_handle(&self) -> MuxCloseHandle {
+        self.close.clone()
+    }
+
+    /// 立即关闭本会话（幂等）。
+    pub fn close(&self) {
+        self.close.close();
+    }
+}
+
+impl Drop for MuxAcceptor {
+    fn drop(&mut self) {
+        // accept 循环因任何原因退出（登录前闸门拒绝 / 登录超时 / 远端关闭 /
+        // 控制会话结束）都要立刻 drop 驱动里的 `Connection`。只靠 rx 被 drop
+        // 不够：驱动只在下一次 `tx.send` 或看门狗 tick 时才察觉接收端没了，
+        // 期间旧 TCP 会继续存活几十秒（Round 27 F1/F3）。
+        self.close.close();
+    }
+}
+
+/// 等待关闭句柄发出信号（或句柄全部释放）。`watch` 不会丢通知，
+/// 即使 `close` 发生在本 future 第一次被 poll 之前。
+async fn session_close_requested(rx: &mut watch::Receiver<bool>) {
+    loop {
+        if *rx.borrow() {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            return;
+        }
     }
 }
 
@@ -357,6 +407,7 @@ fn serve_with_timeouts(
     // "已创建但未认证"的流数量 ≈ 闸门上限 + 会话数 × ~9，与攻击流多少无关。
     // 正常会话 accept 是毫秒级，容量 8 对合法客户端无任何可感知影响。
     let (tx, rx) = mpsc::channel::<BoxStream>(8);
+    let (close_tx, mut close_rx) = watch::channel(false);
     let state = Arc::new(SessionState {
         active: AtomicUsize::new(0),
         last_open: Mutex::new(tokio::time::Instant::now()),
@@ -375,6 +426,7 @@ fn serve_with_timeouts(
             let tick = tokio::time::sleep(idle_tick);
             tokio::pin!(tick);
             let item = tokio::select! {
+                _ = session_close_requested(&mut close_rx) => break,
                 item = poll_fn(|cx| conn.poll_next_inbound(cx)) => item,
                 _ = &mut tick => {
                     // 保活看门狗：静默超过判定线 = 会话已死。
@@ -418,8 +470,17 @@ fn serve_with_timeouts(
                         inner: s.compat(),
                         _slot: slot,
                     };
-                    if tx.send(Box::pin(counted)).await.is_err() {
-                        break;
+                    // 接收端可能已停止 accept（登录前闸门拒绝）而驱动正卡在
+                    // `send` 上等通道空位；关闭信号必须能同时打断这里。
+                    let send = tx.send(Box::pin(counted));
+                    tokio::pin!(send);
+                    tokio::select! {
+                        _ = session_close_requested(&mut close_rx) => break,
+                        r = &mut send => {
+                            if r.is_err() {
+                                break;
+                            }
+                        }
                     }
                 }
                 Some(Err(e)) => {
@@ -430,7 +491,10 @@ fn serve_with_timeouts(
             }
         }
     });
-    MuxAcceptor { rx }
+    MuxAcceptor {
+        rx,
+        close: MuxCloseHandle { tx: close_tx },
+    }
 }
 
 /// 客户端：在一条底层流上按需开新的 yamux stream。
@@ -679,6 +743,91 @@ mod tests {
         );
         let got = acc.accept().await;
         assert!(got.is_none(), "没有任何流的会话必须被关闭");
+    }
+
+    /// Round 27 F1/F3：`close_handle` 必须立即关闭整个会话并唤醒 `accept()`，
+    /// 不能等 30s 空闲看门狗，也不能等下一次 `tx.send` 失败。
+    #[tokio::test]
+    async fn 关闭句柄立即关闭会话并唤醒accept() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (srv, cli) = tokio::io::duplex(64 * 1024);
+        let mut acc = serve_with_timeouts(
+            Box::pin(srv),
+            Duration::from_secs(3600), // 关掉两只看门狗：证明关闭来自句柄
+            Duration::from_secs(3600),
+            None,
+        );
+        let session = MuxSession::new(Box::pin(cli), None);
+        let mut held = session.open_stream().await.expect("开流");
+        held.write_all(b"x").await.expect("触发 SYN");
+        let mut got = acc.accept().await.expect("服务端应收到流");
+        let mut b = [0u8; 1];
+        got.read_exact(&mut b).await.expect("读");
+        assert_eq!(&b, b"x");
+
+        acc.close_handle().close();
+        let end = tokio::time::timeout(Duration::from_secs(1), acc.accept())
+            .await
+            .expect("close 后 accept 必须立即返回");
+        assert!(end.is_none(), "关闭句柄后不应再交出流");
+
+        // 驱动 drop Connection 后，已交出去的流也必须立刻结束。
+        let r = tokio::time::timeout(Duration::from_secs(1), got.read(&mut b))
+            .await
+            .expect("关闭后服务端流应立即结束");
+        assert!(
+            matches!(r, Ok(0) | Err(_)),
+            "关闭后读应 EOF/报错，实际 {r:?}"
+        );
+        // 客户端侧同样应感知会话结束（驱动退出 ⇒ 新开流失败）。
+        let closed = tokio::time::timeout(Duration::from_secs(2), async {
+            for _ in 0..100 {
+                match session.open_stream().await {
+                    Err(_) => return true,
+                    Ok(mut s) => {
+                        let _ = s.write_all(b"z").await;
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                }
+            }
+            false
+        })
+        .await
+        .unwrap_or(false);
+        assert!(closed, "关闭句柄后客户端开流应失败");
+        drop(held);
+    }
+
+    /// accept 循环退出（`MuxAcceptor` 被 drop）也必须立刻关会话，不能只依赖
+    /// rx 被 drop 后驱动在下一次 `tx.send` 才发现。
+    #[tokio::test]
+    async fn 丢弃acceptor立即关闭会话() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (srv, cli) = tokio::io::duplex(64 * 1024);
+        let mut acc = serve_with_timeouts(
+            Box::pin(srv),
+            Duration::from_secs(3600),
+            Duration::from_secs(3600),
+            None,
+        );
+        let session = MuxSession::new(Box::pin(cli), None);
+        let mut held = session.open_stream().await.expect("开流");
+        held.write_all(b"x").await.expect("触发 SYN");
+        let mut got = acc.accept().await.expect("服务端应收到流");
+        let mut b = [0u8; 1];
+        got.read_exact(&mut b).await.expect("读");
+
+        drop(acc);
+        let r = tokio::time::timeout(Duration::from_secs(1), got.read(&mut b))
+            .await
+            .expect("drop acceptor 后服务端流应立即结束");
+        assert!(
+            matches!(r, Ok(0) | Err(_)),
+            "drop acceptor 后读应 EOF/报错，实际 {r:?}"
+        );
+        drop(held);
     }
 
     /// 有活跃流时不得误杀；流结束后应由看门狗回收 —— C9-3 的残留路线。

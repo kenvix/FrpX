@@ -127,9 +127,9 @@ def parse_test_claims() -> tuple[list[Claim], dict[str, list[Claim]]]:
     """返回 (测试总数 claims, 按平台分组的 ignored claims)。
 
     ignored 不能只认一个数：3 条 Wintun 测试在
-    `#![cfg(target_os = "windows")]` 模块里，Linux 不编译；另有 1 条手动
-    microbenchmark（`bench_vhost_lookup`）与 10 条文档示例是两个平台都有的。
-    因此参考值写在机器可读锚点 `<!-- test-ignored: windows=14 linux=11 -->`，
+    `#![cfg(target_os = "windows")]` 模块里，Linux 不编译；另有 3 条手动
+    microbenchmark 与 10 条文档示例是两个平台都有的。
+    因此参考值写在机器可读锚点 `<!-- test-ignored: windows=16 linux=13 -->`，
     由当前平台选择对应值比对。
     """
     total: list[Claim] = []

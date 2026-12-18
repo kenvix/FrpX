@@ -49,6 +49,34 @@ const MAX_RESPONSE_HEAD: usize = 64 * 1024;
 /// 宽上限用于防止恶意对端无限发 1xx 拖住解析（外层请求还有总 deadline）。
 const MAX_INTERIM_RESPONSES: usize = 64;
 
+/// TLS 信任根来源策略（见 [`Options::root_policy`]）。
+///
+/// 默认值保留 `httpc` 自引入以来的历史行为（管理 API、HTTP 插件等现有调用方
+/// 不受影响）；OIDC 的调用方使用 [`RootStorePolicy::Oidc`] 对齐官方 frp 0.72.1
+/// 的信任库语义（客户端 `pkg/auth/oidc.go` 的 `createOIDCHTTPClient`，服务端
+/// 走 Go 默认 HTTP transport / 系统根证书库）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RootStorePolicy {
+    /// 历史行为：先装载内置 webpki 公开根证书，再把 `trustedCaFile` **追加**
+    /// 进同一个信任库。
+    ///
+    /// 适合管理 API、HTTP 插件等既有调用方，保持它们原来的信任集合不变。
+    #[default]
+    BundledThenCustom,
+    /// 官方 frp OIDC 语义：
+    ///
+    /// * `trustedCaFile` 为空 → 只信任**操作系统根证书库**（`rustls-native-certs`：
+    ///   Unix 上遵循 `SSL_CERT_FILE` / `SSL_CERT_DIR`，与 Go `crypto/x509` 一致；
+    ///   Windows / macOS 读系统证书库，该 crate 的 `SSL_CERT_FILE` 覆盖在各平台
+    ///   也都生效），不额外注入 webpki 内置根；
+    /// * `trustedCaFile` 非空 → **只**信任该文件里的 CA（替换系统根，也不混入
+    ///   内置根）；
+    /// * `insecureSkipVerify` 仍由 [`client_tls_config`] 提前短路，此时不读取
+    ///   `trustedCaFile`（与官方 `if trustedCAFile != "" && !insecureSkipVerify`
+    ///   的分支一致）。
+    Oidc,
+}
+
 /// 一次请求的可选项。
 #[derive(Debug, Clone, Default)]
 pub struct Options {
@@ -66,6 +94,11 @@ pub struct Options {
     pub dns_server: String,
     /// 整体超时（秒），0 表示用默认 20 秒。
     pub timeout_secs: u64,
+    /// TLS 信任根策略；默认是历史行为 [`RootStorePolicy::BundledThenCustom`]。
+    ///
+    /// OIDC 客户端 / 服务端设为 [`RootStorePolicy::Oidc`] 以对齐官方 frp 的
+    /// 系统根 / `trustedCaFile` 替换语义。
+    pub root_policy: RootStorePolicy,
 }
 
 /// 一次请求的响应。
@@ -1165,11 +1198,25 @@ fn is_ipv6_literal(host: &str) -> bool {
 /// 与 frp 隧道那条 TLS 不同：这里**默认是要校验证书的**（对面的 IdP 有正经证书），
 /// 只有显式配了 `insecureSkipVerify` 才跳过。
 fn client_tls_config(opts: &Options) -> Result<Arc<rustls::ClientConfig>> {
+    client_tls_config_with_loader(opts, load_native_root_certs)
+}
+
+/// [`client_tls_config`] 的可注入版本：`native_loader` 只在需要系统根证书库时
+/// 调用，让单测能确定性地模拟“系统根里有什么 / 装载失败”，不依赖宿主机证书库。
+fn client_tls_config_with_loader<F>(
+    opts: &Options,
+    native_loader: F,
+) -> Result<Arc<rustls::ClientConfig>>
+where
+    F: FnOnce() -> std::result::Result<Vec<CertificateDer<'static>>, String>,
+{
     let builder = rustls::ClientConfig::builder_with_provider(crypto_provider())
         .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
         .map_err(|e| anyhow!("TLS 协议版本配置失败：{e}"))?;
 
     if opts.insecure_skip_verify {
+        // 官方 `pkg/auth/oidc.go` 的 `if trustedCAFile != "" && !insecureSkipVerify`
+        // 分支：跳过校验时连 CA 文件都不读。
         return Ok(Arc::new(
             builder
                 .dangerous()
@@ -1178,15 +1225,7 @@ fn client_tls_config(opts: &Options) -> Result<Arc<rustls::ClientConfig>> {
         ));
     }
 
-    let mut roots = rustls::RootCertStore::empty();
-    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    if !opts.trusted_ca_file.trim().is_empty() {
-        for der in read_pem_certs(&opts.trusted_ca_file)? {
-            roots
-                .add(der)
-                .with_context(|| format!("加载 CA 文件 {} 里的证书失败", opts.trusted_ca_file))?;
-        }
-    }
+    let roots = tls_root_store_with_loader(opts, native_loader)?;
     let verifier = server_cert_verifier(roots)?;
     Ok(Arc::new(
         builder
@@ -1194,6 +1233,100 @@ fn client_tls_config(opts: &Options) -> Result<Arc<rustls::ClientConfig>> {
             .with_custom_certificate_verifier(verifier)
             .with_no_client_auth(),
     ))
+}
+
+/// 按 [`Options::root_policy`] 构造 TLS 信任根集合。
+fn tls_root_store_with_loader<F>(opts: &Options, native_loader: F) -> Result<rustls::RootCertStore>
+where
+    F: FnOnce() -> std::result::Result<Vec<CertificateDer<'static>>, String>,
+{
+    let mut roots = rustls::RootCertStore::empty();
+    let has_custom_ca = !opts.trusted_ca_file.trim().is_empty();
+    match opts.root_policy {
+        RootStorePolicy::BundledThenCustom => {
+            // 历史行为：内置公开根 + trustedCaFile 追加到同一个信任库。
+            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            if has_custom_ca {
+                add_custom_ca_file(&mut roots, &opts.trusted_ca_file)?;
+            }
+            Ok(roots)
+        }
+        RootStorePolicy::Oidc => {
+            if has_custom_ca {
+                // 官方 frp：配了 trustedCaFile 就**替换** RootCAs，只有该文件里的
+                // CA 被信任。修复前这里还混入了 webpki 内置根，导致只配私有 CA 时
+                // example.com 等公网证书仍被信任（官方是 unknown authority）。
+                add_custom_ca_file(&mut roots, &opts.trusted_ca_file)?;
+                tracing::debug!(
+                    path = %opts.trusted_ca_file,
+                    count = roots.len(),
+                    "OIDC TLS 只信任 trustedCaFile 中的 CA（不合并系统根或内置 webpki 根）"
+                );
+                return Ok(roots);
+            }
+            // 官方 frp 未配 trustedCaFile 时用 Go 默认 transport：信任操作系统
+            // 证书库（不是 webpki 内置根）。系统根为空/装载失败时不回退到内置根，
+            // 与官方一致。
+            let certs = native_loader().map_err(|e| anyhow!("装载操作系统根证书失败：{e}"))?;
+            let (added, ignored) = roots.add_parsable_certificates(certs);
+            if added == 0 {
+                bail!(
+                    "装载操作系统根证书失败：系统根证书库为空或没有可用证书\
+                     （OIDC 未配置 trustedCaFile 时只信任操作系统根证书）"
+                );
+            }
+            tracing::debug!(
+                count = added,
+                ignored,
+                "OIDC TLS 已装载操作系统根证书（未配置 trustedCaFile）"
+            );
+            Ok(roots)
+        }
+    }
+}
+
+/// 把 `trustedCaFile` 里的全部 CERTIFICATE 块加进 `roots`。
+fn add_custom_ca_file(roots: &mut rustls::RootCertStore, path: &str) -> Result<()> {
+    let certs = read_pem_certs(path)?;
+    let count = certs.len();
+    for der in certs {
+        roots
+            .add(der)
+            .with_context(|| format!("加载 CA 文件 {path} 里的证书失败"))?;
+    }
+    tracing::debug!(path = %path, count, "已装载 trustedCaFile 中的 CA");
+    Ok(())
+}
+
+/// 装载操作系统根证书库（对应 Go 未指定 `RootCAs` 时的系统信任库）。
+///
+/// `rustls-native-certs` 在 Unix 上遵循 `SSL_CERT_FILE` / `SSL_CERT_DIR`（与 Go
+/// `crypto/x509` 相同），在 Windows / macOS 上读系统证书库（该 crate 在 Windows
+/// 也会让 `SSL_CERT_FILE` 覆盖系统库）；当前 Windows 实现读的是**当前用户** ROOT
+/// 存储，只装在 LocalMachine ROOT 的私有 CA 可能看不到（已知限制）。部分错误但
+/// 仍有可用证书时只记 warning（Go 同样是尽力装载）；完全为空/失败则返回错误文本，
+/// 由调用方并入 OIDC 报错，**不会**回退到 webpki 内置根。
+fn load_native_root_certs() -> std::result::Result<Vec<CertificateDer<'static>>, String> {
+    let result = rustls_native_certs::load_native_certs();
+    if !result.errors.is_empty() {
+        tracing::warn!(
+            errors = ?result.errors,
+            "装载操作系统根证书时有部分错误，继续使用已读取的根证书"
+        );
+    }
+    if result.certs.is_empty() {
+        return Err(if result.errors.is_empty() {
+            "操作系统根证书库为空".to_string()
+        } else {
+            result
+                .errors
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("; ")
+        });
+    }
+    Ok(result.certs)
 }
 
 /// 构造支持末段全数字 DNS 名（`idp.123`）的证书校验器。
@@ -2511,5 +2644,194 @@ mod tests {
             .expect_err("只有 1xx、没有最终响应头必须报错");
         assert!(err.to_string().contains("没有最终响应"), "{err:#}");
         writer.await.unwrap();
+    }
+
+    // ------------------------------------------------------------------
+    // Round 27：OIDC 信任根策略（官方系统根 / trustedCaFile 单独替换）
+    // ------------------------------------------------------------------
+    //
+    // 官方 frp 0.72.1 `pkg/auth/oidc.go`：
+    // * 未配 trustedCaFile → Go 默认 transport 的**操作系统根证书库**；
+    // * 配了 trustedCaFile → RootCAs **只**是该文件里的 CA（替换系统根）。
+    // 修复前 OIDC 复用 httpc 的“内置 webpki 根 + 追加 trustedCaFile”：
+    // 只配一个私有 CA 时 example.com 等公网证书仍被信任，且 OS 信任的私有
+    // IdP 在没配 trustedCaFile 时反而不被信任。
+
+    fn oidc_options_with_ca(ca_path: &str) -> Options {
+        Options {
+            trusted_ca_file: ca_path.to_string(),
+            root_policy: RootStorePolicy::Oidc,
+            timeout_secs: 5,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn oidc_配_trusted_ca_file_时只用该文件的_ca_不混入内置根() {
+        let (_cfg_a, ca_pem_a, cert_a) = tls_server_material_full(&["example.com"]);
+        let (_cfg_b, ca_pem_b, _cert_b) = tls_server_material_full(&["example.com"]);
+        let ca_a = TempPem::new("oidc-ca-a", &ca_pem_a);
+        let ca_b = TempPem::new("oidc-ca-b", &ca_pem_b);
+        let name = tls_server_name("example.com").unwrap();
+
+        let roots = tls_root_store_with_loader(&oidc_options_with_ca(&ca_a.path_string()), || {
+            panic!("OIDC 配了 trustedCaFile 时不应装载系统根")
+        })
+        .unwrap();
+        assert_eq!(
+            roots.len(),
+            1,
+            "OIDC + trustedCaFile 的信任库只能是该文件里的 CA（不能混入 webpki 内置根）"
+        );
+        assert_eq!(
+            roots.len(),
+            read_pem_certs(&ca_a.path_string()).unwrap().len()
+        );
+        let verifier = server_cert_verifier(roots).unwrap();
+        verifier
+            .verify_server_cert(&cert_a, &[], &name, &[], UnixTime::now())
+            .expect("trustedCaFile 里的 CA 必须能验证它签发的证书");
+
+        // 换成另一张私有 CA 文件：A 签发的证书必须被拒 —— 不能用任何内置根
+        // 或系统根给它兜底（官方只信任文件里的 CA）。
+        let wrong = tls_root_store_with_loader(&oidc_options_with_ca(&ca_b.path_string()), || {
+            unreachable!("配了 trustedCaFile 时不应装载系统根")
+        })
+        .unwrap();
+        assert_eq!(wrong.len(), 1);
+        let wrong_verifier = server_cert_verifier(wrong).unwrap();
+        assert!(
+            wrong_verifier
+                .verify_server_cert(&cert_a, &[], &name, &[], UnixTime::now())
+                .is_err(),
+            "trustedCaFile 之外的私有 CA 签发的证书必须验证失败"
+        );
+    }
+
+    #[test]
+    fn 默认策略仍是内置公开根追加_trusted_ca_file() {
+        assert_eq!(
+            Options::default().root_policy,
+            RootStorePolicy::BundledThenCustom,
+            "默认策略必须保持历史行为，不能影响管理 API / HTTP 插件等共享调用方"
+        );
+        let (_cfg, ca_pem, cert) = tls_server_material_full(&["example.com"]);
+        let ca = TempPem::new("default-ca", &ca_pem);
+        let opts = Options {
+            trusted_ca_file: ca.path_string(),
+            ..Default::default()
+        };
+        let roots = tls_root_store_with_loader(&opts, || {
+            panic!("默认策略不读系统根，只装内置根 + 追加文件")
+        })
+        .unwrap();
+        assert_eq!(roots.len(), webpki_roots::TLS_SERVER_ROOTS.len() + 1);
+        let verifier = server_cert_verifier(roots).unwrap();
+        verifier
+            .verify_server_cert(
+                &cert,
+                &[],
+                &tls_server_name("example.com").unwrap(),
+                &[],
+                UnixTime::now(),
+            )
+            .expect("默认策略仍必须追加信任 trustedCaFile");
+    }
+
+    #[test]
+    fn oidc_未配_trusted_ca_file_时只用系统根不混入内置根() {
+        let (_cfg, ca_pem, cert) = tls_server_material_full(&["example.com"]);
+        let ca = TempPem::new("oidc-native", &ca_pem);
+        let ca_ders = read_pem_certs(&ca.path_string()).unwrap();
+        let opts = Options {
+            root_policy: RootStorePolicy::Oidc,
+            ..Default::default()
+        };
+        let called = std::cell::Cell::new(false);
+        let roots = tls_root_store_with_loader(&opts, || {
+            called.set(true);
+            Ok(ca_ders.clone())
+        })
+        .unwrap();
+        assert!(called.get(), "OIDC 无 trustedCaFile 时必须走系统根证书库");
+        assert_eq!(
+            roots.len(),
+            1,
+            "只能有系统根；不能在系统根之外再追加 webpki 内置公开根"
+        );
+        let verifier = server_cert_verifier(roots).unwrap();
+        verifier
+            .verify_server_cert(
+                &cert,
+                &[],
+                &tls_server_name("example.com").unwrap(),
+                &[],
+                UnixTime::now(),
+            )
+            .expect("注入的系统根必须能验证它签发的证书");
+    }
+
+    #[test]
+    fn oidc_系统根证书库为空或装载失败时明确报错() {
+        let opts = Options {
+            root_policy: RootStorePolicy::Oidc,
+            ..Default::default()
+        };
+        let err = tls_root_store_with_loader(&opts, || Ok(Vec::new()))
+            .expect_err("空系统根证书库必须失败");
+        assert!(format!("{err:#}").contains("系统根"), "{err:#}");
+
+        let err = tls_root_store_with_loader(&opts, || Err("模拟系统根装载失败".into()))
+            .expect_err("系统根装载失败必须报错");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("装载操作系统根证书失败"), "{msg}");
+        assert!(msg.contains("模拟系统根装载失败"), "{msg}");
+
+        // certs 非空但全部无法解析：add_parsable_certificates 返回 added=0。
+        let err =
+            tls_root_store_with_loader(&opts, || Ok(vec![CertificateDer::from(vec![0u8; 8])]))
+                .expect_err("系统根里没有可用证书时必须失败");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("没有可用证书"), "{msg}");
+    }
+
+    #[test]
+    fn oidc_无效_trusted_ca_file_在构造_tls_时即报错且不回退系统根() {
+        let missing =
+            std::env::temp_dir().join(format!("nfrp-oidc-missing-ca-{}.pem", std::process::id()));
+        let opts = oidc_options_with_ca(&missing.to_string_lossy());
+        let err = tls_root_store_with_loader(&opts, || {
+            panic!("trustedCaFile 读不到时不能悄悄改用系统根")
+        })
+        .expect_err("不存在的 trustedCaFile 必须报错");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("读取 PEM 文件"), "{msg}");
+
+        // 只有 PRIVATE KEY 块、没有 CERTIFICATE 块的 PEM 文件。
+        let bad = TempPem::new(
+            "oidc-bad-ca",
+            "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n",
+        );
+        let opts = oidc_options_with_ca(&bad.path_string());
+        let err = tls_root_store_with_loader(&opts, || {
+            unreachable!("trustedCaFile 解析失败时不能悄悄改用系统根")
+        })
+        .expect_err("没有 CERTIFICATE 块的 trustedCaFile 必须报错");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("CERTIFICATE"), "{msg}");
+    }
+
+    #[test]
+    fn oidc_insecure_skip_verify_不读_trusted_ca_file() {
+        // 官方 `if trustedCAFile != "" && !insecureSkipVerify`：跳过校验时连
+        // CA 文件都不读，所以文件不存在也必须能构造出客户端配置。
+        let opts = Options {
+            insecure_skip_verify: true,
+            trusted_ca_file: "文件不存在-但-insecure-时不读.pem".into(),
+            root_policy: RootStorePolicy::Oidc,
+            ..Default::default()
+        };
+        client_tls_config_with_loader(&opts, || panic!("insecureSkipVerify 时不应读系统根"))
+            .expect("insecureSkipVerify 必须优先于 trustedCaFile 读取");
     }
 }

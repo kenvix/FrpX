@@ -3,9 +3,10 @@
 格式参考 [Keep a Changelog 1.1.0](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
-> 本文件的条目只从 `git log` 中可核对的事实提炼（仓库内**不存在** `docs/fix-log.md`，
-> 因此没有可对齐的旧编号）。每条列出问题、结论与回归测试名；找不到可命名的
-> 测试时写「未标注」，不拿 e2e 名称去冒充单元测试。
+> 本文件的条目只从 `git log` 中可核对的事实提炼；仓库另有逐行审计记录
+> `docs/fix-log.md`（其中的历史编号与本文件不一一对应，本文件不引用它们）。
+> 每条列出问题、结论与回归测试名；找不到可命名的测试时写「未标注」，不拿
+> e2e 名称去冒充单元测试。
 
 ## [0.7.11] - 2026-12-02
 
@@ -77,6 +78,34 @@
   `common/src/http_upgrade.rs` 单测、`common/tests/http_upgrade_config.rs`、
   `server/tests/http_upgrade_e2e.rs`、`client/tests/http_upgrade_e2e.rs`、
   `server/tests/e2e.rs::http_sys_offload_http_upgrade_transport_frp_and_ws_tokens`。
+- **Round 27（HTTP.sys 二轮加固与性能）** —— HTTP.sys 管理监听纳入 `[acl]`、配置
+  `metricsServer` ACL（raw + HTTP.sys）、`webServer`/`metricsServer` 官方 SDK 写请求
+  CSRF 兼容、v1 JSON 控制字符修复、HTTP.sys 响应 framing/逐跳头/407 修复、CONNECT
+  origin-form 明确回 501、正常 Ctrl+C 对在途请求最多 drain 5 秒、自动 HTTPS 需要
+  SSL 绑定覆盖全部前缀 host、每绑定可复用 OS worker 池替代 per-request 线程；回归：
+  `http_sys_drain`、`http_sys_admin_offload`、`httpsys_ffi`、`e2e::http_sys_*`。
+- **Round 27（官方 v0.72.1 行为 parity）** —— vhost 支持 absolute-form 目标（authority
+  路由、Host 改写、`Proxy-Authorization`/407、缺失 Host 400）与官方错误码（超时 504、
+  上游失败 404）；`remote_addr` 按官方 `":port"`/`CanonicalAddr` 格式；修复 WebSocket
+  默认 TLS 顺序（WS→TLS 与官方互通）、QUIC `keepalivePeriod`/`maxIdleTimeout`/
+  `maxIncomingStreams`（默认 30s/100000 流）、KCP kcp-go FEC(10+3) 互通、proxyURL
+  解析/本地绑定/环境变量回落、负 keepalive、`natHoleStunServer` 默认值；回归：
+  `vhost_absolute_form`、`websocket_tls_order`、`websocket_tls_interop`、
+  `quic_stream_limit`、`quic_transport_options`、`kcp_fec`、`proxy_env_default`。
+- **Round 27（配置/CLI/安全/生命周期）** —— 客户端 root `-c` 对 verify/status/stop
+  生效；`--strict-config=false` 对所有含 `deny_unknown_fields` 的结构生效且 reload
+  保持 strict；相对 `includes` 按 cwd、相对 `store.path` 按配置目录解析；`httpSys`
+  嵌套键大小写折叠；`completion --no-descriptions` 生效。修复 OIDC 系统信任库与
+  JWKS 自动刷新/并发刷新竞态、空 server token 仍校验、audit 轮转丢记录、healthCheck
+  路径 CRLF 注入、插件 HEAD/Expect/Pong/SOCKS 语义、reload 证书内容刷新与状态错误、
+  CLI dashboard/log 覆盖在 reload 后保留、启动失败同步清理监听、pre-login gate
+  与 yamux 控制会话关闭、SSH authorized_keys 重载与官方参数、客户端 31 项 Go 运行时
+  指标。回归：`cli_strict_config`、`oidc_trust_parity`、`oidc_jwks_refresh`、
+  `reload_cert_refresh`、`audit::tests`、`serve::tests`、`ssh_gateway::tests` 等。
+- **Round 27（质量门）** —— 修复 docs 测试计数（2395→2531）、补齐 `cargo vet`
+  `clap_complete`/`if-addrs` exemption（368 条，`cargo vet --locked` 通过）、
+  `cargo audit` 依赖数更新；同步 README/站点 HTTP.sys/HTTP Upgrade/官方 0.72.1
+  说明、安全文档链接与 fuzz/musl/NLink 计数。
 
 ### Docs
 

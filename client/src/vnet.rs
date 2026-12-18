@@ -94,6 +94,31 @@ fn reconnect_delay(base: Duration, consecutive_failures: u32) -> Duration {
     base.saturating_mul(1u32 << shift).min(MAX_RECONNECT_DELAY)
 }
 
+/// 创建 TUN/Wintun 设备阶段的失败是否是**永久性**的（权限不足、缺
+/// `wintun.dll`、缺 `iproute2`、地址配置失败……）。这类错误重试一万次
+/// 也不会变好，应退出 VNet 任务而不是无限重连；连接/注册/转发阶段的错误
+/// 仍必须按退避重试。
+///
+/// 旧实现只检查 `e.to_string().contains("TUN")`（区分大小写）：Windows
+/// 实际报错是 `Wintun`、Linux 打开设备是 `/dev/net/tun`，外层上下文是
+/// “创建虚拟网卡失败”，三者都不含大写 `TUN`，于是永久性失败被当成临时
+/// 断线无限重试（`failures=1 delay=1s, 2s, 4s...` 永不停止）。
+fn is_permanent_tun_setup_failure(err: &anyhow::Error) -> bool {
+    // `{:#}` 包含 anyhow 的完整 context 链；旧代码只看最外层。
+    let text = format!("{err:#}").to_ascii_lowercase();
+    const MARKERS: &[&str] = &[
+        "创建虚拟网卡失败",
+        "创建 wintun 适配器",
+        "wintun.dll",
+        "/dev/net/tun",
+        "tunsetiff",
+        "配置 tun 网卡失败",
+        "把 tun 设备注册",
+        "执行 `ip` 命令失败",
+    ];
+    MARKERS.iter().any(|marker| text.contains(marker))
+}
+
 /// 常驻任务：断线就一直重连，直到进程退出。
 pub async fn run(cfg: Arc<ClientConfig>, token_source: Option<Arc<TokenSource>>) -> Result<()> {
     let base = Duration::from_secs(cfg.reconnect_interval.max(1));
@@ -120,7 +145,7 @@ pub async fn run(cfg: Arc<ClientConfig>, token_source: Option<Arc<TokenSource>>)
                 error!("VirtualNet 会话中断：{e:#}");
                 // 建设备失败是**不可重试**的：重试一万次还是没权限，
                 // 只会把日志刷满。第一种错误直接退出任务，把原因留在日志里。
-                if e.to_string().contains("TUN") && tun.is_none() {
+                if tun.is_none() && is_permanent_tun_setup_failure(&e) {
                     return Err(e);
                 }
                 // Windows 的 Wintun 读线程一旦退出（ERROR_HANDLE_EOF、环形
@@ -521,6 +546,43 @@ mod tests {
         assert_eq!(
             reconnect_delay(Duration::from_secs(3600), 1),
             MAX_RECONNECT_DELAY
+        );
+    }
+
+    /// 创建 TUN/Wintun 的永久性失败（权限、缺 DLL、缺 iproute2）要在
+    /// `run` 里直接退出；网络/注册/转发错误必须继续按退避重试。
+    #[test]
+    fn 永久性_tun_创建失败可被识别() {
+        let wintun = anyhow::anyhow!(
+            "创建虚拟网卡失败（需要 root 或 CAP_NET_ADMIN）：\
+             创建 Wintun 适配器 [nfrp%d] 被拒绝（拒绝访问）"
+        );
+        assert!(
+            is_permanent_tun_setup_failure(&wintun),
+            "Windows 权限错误（Wintun 大小写、中文外层 context）必须识别"
+        );
+        let missing_dll =
+            anyhow::anyhow!("找不到可用的 wintun.dll，VirtualNet 在 Windows 上需要它");
+        assert!(is_permanent_tun_setup_failure(&missing_dll));
+
+        let linux_open =
+            anyhow::anyhow!("创建虚拟网卡失败：打开 /dev/net/tun 失败：Permission denied");
+        assert!(is_permanent_tun_setup_failure(&linux_open));
+
+        let ip_missing =
+            anyhow::anyhow!("创建虚拟网卡失败：执行 `ip` 命令失败：No such file or directory");
+        assert!(is_permanent_tun_setup_failure(&ip_missing));
+
+        // 连接 / 注册 / 转发错误不是设备创建失败，必须保持可重试。
+        let connect =
+            anyhow::anyhow!("连接 VirtualNet 服务端 127.0.0.1:7003 失败（已解析 1 个地址）");
+        assert!(!is_permanent_tun_setup_failure(&connect));
+        let register = anyhow::anyhow!("读取 VirtualNet 注册应答失败");
+        assert!(!is_permanent_tun_setup_failure(&register));
+        let runtime = anyhow::anyhow!("TUN 返回 0 字节（设备被删除？）");
+        assert!(
+            !is_permanent_tun_setup_failure(&runtime),
+            "设备已建立后的转发错误应重连，而不是永久退出"
         );
     }
 

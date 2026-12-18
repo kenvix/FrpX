@@ -33,8 +33,12 @@
 //! * 代理集合变化会让控制会话断开并立即重连（官方是选择性重启变化的代理，
 //!   未变代理不中断）。NFRP 的控制会话状态机没有 "control handoff"，整段重建
 //!   是当前架构下最不容易出半新半旧状态的做法；
-//! * 仅新增 / 修改的 `https2http` / `https2https` 代理走 `ProxyTable` 重建后
-//!   新配置生效；未变化代理的证书仍由原有 mtime+size 懒刷新负责。
+//! * 每次成功 reload（包括代理 / visitor 完全没变、`is_noop()` 的情形）都会
+//!   强制重读所有入站 TLS 桥接插件（`https2http` / `https2https` / `tls2raw`）
+//!   的 `crtPath` / `keyPath` 内容，与官方 reload 调 `Reload()` 对齐：同大小且
+//!   mtime 被恢复的证书轮换也会生效；内容未变不会无谓重建 TLS 配置。读取 /
+//!   解析失败时保留旧证书、reload 仍成功，错误写入对应代理的
+//!   `register_error` 并记 warn；之后 reload 读到合法内容会清掉错误。
 //!
 //! 本模块同时存放 `/api/config` 的读写：配置路径是进程级状态（启动时的 `-c`），
 //! 经 [`install`] 交给 main 安装；web 路由通过 [`reload`]、[`read_config_text`]、
@@ -813,6 +817,35 @@ fn effective_config_proxies(cfg: &ClientConfig) -> Vec<ProxyConfig> {
         .collect()
 }
 
+/// reload 成功后强制刷新所有仍在生效的入站 TLS 桥接插件证书。
+///
+/// 官方 v0.72.1 的 reload 会对每个运行中的未变化 https2 插件调 `Reload()`：
+/// 重读 cert/key **内容**（不看 mtime / size），成功则换新证书、失败则保留旧
+/// 证书并把 `reload plugin <type>: ...` 写进代理状态；reload 本身仍返回成功。
+/// 这里沿用同一语义：错误只记 warn + 写 `Hub` 的插件 reload 错误表，不改变
+/// [`apply_loaded_config`] 的 `Ok` 结果。
+fn refresh_bridge_certificates(
+    desired: &[(ProxyConfig, ProxyOrigin)],
+    hub: Option<&std::sync::Arc<web::Hub>>,
+) {
+    let proxies: Vec<ProxyConfig> = desired.iter().map(|(p, _)| p.clone()).collect();
+    for report in crate::plugin::reload_bridge_certificates(&proxies) {
+        match report.error {
+            Some(err) => {
+                warn!(proxy = %report.proxy, plugin = %report.plugin, "{err}");
+                if let Some(h) = hub {
+                    h.note_plugin_reload_error(&report.proxy, err);
+                }
+            }
+            None => {
+                if let Some(h) = hub {
+                    h.clear_plugin_reload_error(&report.proxy);
+                }
+            }
+        }
+    }
+}
+
 /// 依据新配置、当前代理表与 store 计算 reload 后应当生效的代理全集。
 ///
 /// 规则与官方聚合源（config file + includes + store）后的过滤一致：
@@ -913,6 +946,9 @@ fn apply_loaded_config(
 
     if outcome.is_noop() {
         debug_assert!(plan.is_noop());
+        // 配置文本没变不代表证书文件没变：同大小 / 同 mtime 的轮换只有靠这次
+        // 强制内容重读才能发现。必须在早退之前做，否则 reload 就变成空操作。
+        refresh_bridge_certificates(&desired, hub);
         outcome.message = "配置未变化，无需重载".to_string();
         debug!(path = %config_path_display(), "reload 未发现代理 / visitor 变化");
         return Ok(outcome);
@@ -958,6 +994,9 @@ fn apply_loaded_config(
         *current_visitors = new_visitors;
     }
 
+    // 代理集合应用完后刷新证书：新增 / 修改 / 未变化的 https2* 与 tls2raw
+    // 都重新按文件内容核对一遍（已建立连接仍持有旧的 ServerConfig，不受影响）。
+    refresh_bridge_certificates(&desired, hub);
     outcome.message = format_reload_summary(&outcome);
     Ok(outcome)
 }
@@ -1397,6 +1436,154 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["v1", "v2"]
         );
+    }
+
+    /// 生成同一私钥签发、PEM 字节长度相同的两张自签证书（serial 不同）。
+    fn same_size_cert_pair() -> (String, String, String) {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let make = |serial: u8| {
+            let mut params = rcgen::CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+            params.serial_number = Some(rcgen::SerialNumber::from_slice(&[serial; 8]));
+            params.self_signed(&key).unwrap().pem()
+        };
+        let c1 = make(1);
+        let c2 = make(2);
+        let target = c1.len().max(c2.len());
+        let pad = |mut pem: String| {
+            while pem.len() < target {
+                pem.push('\n');
+            }
+            pem
+        };
+        (pad(c1), pad(c2), key.serialize_pem())
+    }
+
+    fn restore_mtime(path: &std::path::Path, modified: std::time::SystemTime) {
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .expect("打开证书文件以恢复 mtime");
+        f.set_times(std::fs::FileTimes::new().set_modified(modified))
+            .expect("恢复证书文件 mtime");
+    }
+
+    fn plugin_tls_arc(p: &ProxyConfig) -> Arc<rustls::ServerConfig> {
+        match crate::plugin::Plugin::from_proxy(p)
+            .expect("配了插件就要有结果")
+            .expect("桥接插件应可构造")
+        {
+            crate::plugin::Plugin::Bridge(b) => b.inbound_tls().expect("入站 TLS 配置").clone(),
+            _ => panic!("应构造出 Bridge 插件"),
+        }
+    }
+
+    /// Round 27 P1：代理配置文本完全不变时，reload 仍必须按内容重读证书（官方
+    /// 对未变化 https2 插件调 `Reload()`）。同时验证坏证书不会被 reload 拒绝，
+    /// 旧证书继续生效，错误进入代理状态；恢复合法内容后错误清掉。
+    #[test]
+    fn reload_refreshes_same_stamp_cert_and_exposes_invalid_cert_in_proxy_status() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("nfrp-reload-cert-{}-{unique}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let crt = dir.join("crt.pem");
+        let key = dir.join("key.pem");
+        let (c1, c2, key_pem) = same_size_cert_pair();
+        std::fs::write(&crt, &c1).unwrap();
+        std::fs::write(&key, &key_pem).unwrap();
+        let old_mtime = std::fs::metadata(&crt).unwrap().modified().unwrap();
+
+        let proxy = ProxyConfig {
+            name: format!("reload-cert-{unique}"),
+            proxy_type: "https".into(),
+            plugin: "https2http".into(),
+            plugin_local_addr: "127.0.0.1:1".into(),
+            plugin_crt_path: crt.to_string_lossy().into_owned(),
+            plugin_key_path: key.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let cfg = ClientConfig {
+            proxies: vec![proxy.clone()],
+            ..ClientConfig::default()
+        };
+        let store = Arc::new(store::Store::from_config(&cfg).unwrap());
+        let health = health::Monitor::detached();
+        let table = ProxyTable::from_iter([proxy.clone()]);
+        let (_tx, rx) = tokio::sync::watch::channel(None);
+        let hub = web::Hub::new(
+            Arc::new(cfg.clone()),
+            table.clone(),
+            store.clone(),
+            health.clone(),
+            rx,
+        );
+
+        let first_tls = plugin_tls_arc(&proxy);
+        let mut visitors = Vec::new();
+
+        // 1) cert1 -> cert2：同大小、恢复原 mtime（旧 mtime+size 缓存会命中旧条目）。
+        std::fs::write(&crt, &c2).unwrap();
+        assert_eq!(std::fs::read(&crt).unwrap().len(), c1.len());
+        restore_mtime(&crt, old_mtime);
+        let outcome = apply_loaded_config(&cfg, &table, &health, &store, &mut visitors, Some(&hub))
+            .expect("配置未变时 reload 也应成功");
+        assert_eq!(outcome.unchanged, vec![proxy.name.clone()]);
+        assert!(!outcome.restart_session, "仅证书轮换不应重建控制会话");
+        assert!(!outcome.restart_visitors);
+        assert_eq!(
+            hub.plugin_reload_error(&proxy.name),
+            None,
+            "合法轮换后不应有证书错误"
+        );
+        let after_swap = plugin_tls_arc(&proxy);
+        assert!(
+            !Arc::ptr_eq(&first_tls, &after_swap),
+            "同大小同 mtime 的证书轮换后必须用新的 TLS 配置"
+        );
+
+        // 2) 坏证书：reload 仍成功（不返回 Err），旧证书继续生效，错误进状态。
+        let mut invalid = b"not a certificate\n".to_vec();
+        invalid.resize(c1.len(), b'\n');
+        std::fs::write(&crt, &invalid).unwrap();
+        restore_mtime(&crt, old_mtime);
+        let outcome = apply_loaded_config(&cfg, &table, &health, &store, &mut visitors, Some(&hub))
+            .expect("坏证书不应让 reload 失败（官方仍返回成功）");
+        assert!(outcome.is_noop());
+        let err = hub
+            .plugin_reload_error(&proxy.name)
+            .expect("坏证书必须写进代理状态");
+        assert!(
+            err.contains("reload plugin https2http") && err.contains("PEM"),
+            "状态错误要像官方一样带 reload plugin 与解析原因：{err}"
+        );
+        assert!(
+            Arc::ptr_eq(&after_swap, &plugin_tls_arc(&proxy)),
+            "坏证书时必须继续使用上一次成功的 TLS 配置"
+        );
+
+        // 3) 恢复 cert2：错误清掉；内容与上次成功加载一致 ⇒ 复用原 ServerConfig。
+        std::fs::write(&crt, &c2).unwrap();
+        restore_mtime(&crt, old_mtime);
+        let _ = apply_loaded_config(&cfg, &table, &health, &store, &mut visitors, Some(&hub))
+            .expect("恢复合法证书后 reload 应成功");
+        assert_eq!(
+            hub.plugin_reload_error(&proxy.name),
+            None,
+            "恢复合法内容后必须清掉证书错误"
+        );
+        assert!(
+            Arc::ptr_eq(&after_swap, &plugin_tls_arc(&proxy)),
+            "内容未变应复用旧 ServerConfig（保留 session ticket 密钥）"
+        );
+
+        let _ = std::fs::remove_file(&crt);
+        let _ = std::fs::remove_file(&key);
+        let _ = std::fs::remove_dir(&dir);
     }
 
     /// 全局 AdminState 的读/写 + reload 通道回环（不碰网络）。

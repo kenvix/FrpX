@@ -132,6 +132,13 @@ pub struct Hub {
     last_error: Mutex<String>,
     /// 每条代理在**当前/最近一次**会话里的注册结果（键是配置里的原始 `name`）。
     reg_states: Mutex<HashMap<String, RegState>>,
+    /// 最近一次配置 reload 的桥接插件证书错误（键是配置里的原始 `name`）。
+    ///
+    /// 与 `reg_states` 分开存：证书读取 / 解析失败不影响服务端注册状态
+    /// （`registered` 仍保持服务端结果）；`proxy_json` 会把它合进
+    /// `register_error`，对齐官方 `WorkingStatus.Err` 追加
+    /// `reload plugin <type>: ...` 的做法。下一次 reload 成功会清掉。
+    plugin_reload_errors: Mutex<HashMap<String, String>>,
     /// 等主循环处理完一次写操作的时限（从 dequeue 起算，不含排队）。
     request_timeout: Duration,
 }
@@ -175,6 +182,7 @@ impl Hub {
             stop,
             last_error: Mutex::new(String::new()),
             reg_states: Mutex::new(HashMap::new()),
+            plugin_reload_errors: Mutex::new(HashMap::new()),
             request_timeout,
         })
     }
@@ -234,12 +242,45 @@ impl Hub {
             );
     }
 
+    /// 记录一次 reload 中桥接插件证书读取 / 解析失败（`name` 用配置里的原始名字）。
+    ///
+    /// 不改 `registered`：证书加载失败只影响新连接的 TLS 握手，服务端注册仍然有效；
+    /// 错误由 `proxy_json` 合进 `register_error` 暴露，与官方 `WorkingStatus.Err`
+    /// 追加 `reload plugin ...` 的做法一致。
+    pub fn note_plugin_reload_error(&self, name: &str, error: impl Into<String>) {
+        self.plugin_reload_errors
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(name.to_string(), error.into());
+    }
+
+    /// 清掉某条代理的 reload 证书错误（之后 reload 读取成功时调用）。
+    pub fn clear_plugin_reload_error(&self, name: &str) {
+        self.plugin_reload_errors
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(name);
+    }
+
+    /// 当前记录的 reload 证书错误（测试 / 状态展示用）。
+    pub fn plugin_reload_error(&self, name: &str) -> Option<String> {
+        self.plugin_reload_errors
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(name)
+            .cloned()
+    }
+
     /// 清除一条代理的注册结果（`ServerCmd(remove_proxy)` 成功后调用）。
     ///
     /// 条目已不在代理表里时 `proxy_json` 不再展示它；清掉旧状态可避免同名
     /// 重新出现时短暂沿用删除前的 `registered=true`。
     pub fn forget_proxy(&self, name: &str) {
         self.reg_states
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(name);
+        self.plugin_reload_errors
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(name);
@@ -1456,8 +1497,15 @@ async fn add_live(
                     // 这条是**本机 Web 新增**，不是面板 `ServerCmd` 新增：
                     // 清掉同名残留的面板尝试记账（若之前面板新增已被删）。
                     ctx.panel.forget(&p.name);
-                    info!(proxy = %p.name, remote = %r.remote_addr, "管理界面新增代理成功");
-                    return Ok(format!("代理 [{}] 已生效：{}", p.name, r.remote_addr));
+                    // 服务端 wire 上 tcp/udp 的 remote_addr 是 `:<port>`（官方
+                    // frps v0.72.1 格式），展示时像官方 frpc 一样拼上 serverAddr。
+                    let remote = crate::session::display_remote_addr(
+                        &cfg.server_addr,
+                        &p.proxy_type,
+                        &r.remote_addr,
+                    );
+                    info!(proxy = %p.name, remote = %remote, "管理界面新增代理成功");
+                    return Ok(format!("代理 [{}] 已生效：{}", p.name, remote));
                 }
                 // 不是自己这条尝试的回执（别人的健康恢复 / 旧世代尝试）：
                 // 先结算并走普通路径，再继续等自己的回执。
@@ -2385,6 +2433,17 @@ fn proxy_json(hub: &Hub, p: &ProxyConfig) -> serde_json::Value {
         .unwrap_or_else(|e| e.into_inner())
         .get(&p.name)
         .cloned();
+    let reg_error = reg.as_ref().map(|r| r.error.clone()).unwrap_or_default();
+    // 官方 `WorkingStatus.Err` = 注册 / 运行错误 + `; reload plugin <type>: ...`；
+    // NFRP 状态里只有 `register_error` 这个逐代理错误字段，所以把 reload 证书
+    // 错误合进去（`registered` 仍只反映服务端注册结果，不受影响）。
+    let plugin_error = hub.plugin_reload_error(&p.name).unwrap_or_default();
+    let status_error = match (reg_error.is_empty(), plugin_error.is_empty()) {
+        (true, true) => String::new(),
+        (true, false) => plugin_error,
+        (false, true) => reg_error,
+        (false, false) => format!("{reg_error}; {plugin_error}"),
+    };
     serde_json::json!({
         "name": p.name,
         "type": p.proxy_type,
@@ -2395,7 +2454,7 @@ fn proxy_json(hub: &Hub, p: &ProxyConfig) -> serde_json::Value {
         // 注册结果。`registered = false && error 空` 表示"还没收到
         // 服务端回应"（注册中 / 控制连接刚断），面板据此区分三种状态。
         "registered": reg.as_ref().map(|r| r.registered).unwrap_or(false),
-        "register_error": reg.as_ref().map(|r| r.error.clone()).unwrap_or_default(),
+        "register_error": status_error,
     })
 }
 
@@ -2480,7 +2539,8 @@ function refresh() {
         ? '<span class="tag bad">不健康</span>'
         : '<span class="tag on">正常</span>';
       var reg = p.register_error
-        ? '<span class="tag bad">注册失败</span><br>' + esc(p.register_error)
+        ? '<span class="tag bad">' + (p.registered ? '插件错误' : '注册失败') +
+          '</span><br>' + esc(p.register_error)
         : p.registered
           ? '<span class="tag on">已注册</span>'
           : (d.connected
@@ -3494,6 +3554,88 @@ mod tests {
         .await;
         let j = body_of(&r);
         assert_eq!(j["data"]["last_error"], "");
+        assert_eq!(j["data"]["proxies"][0]["register_error"], "");
+    }
+
+    /// Round 27 P1：reload 的证书错误必须出现在 `/api/status` 的逐代理错误里
+    /// （官方 `WorkingStatus.Err` 追加 `reload plugin ...`），但 `registered`
+    /// 仍只反映服务端注册结果 —— 证书失败不影响已有注册，也不应被下一轮
+    /// 会话开始 / 注册回执抹掉；只有 reload 成功或代理被删除才清除。
+    #[tokio::test]
+    async fn 代理状态合并_reload_证书错误且不改注册结果() {
+        let table = ProxyTable::from_iter([proxy("cert")]);
+        let hub = hub_with(table);
+        hub.note_proxy_ok("cert");
+        hub.note_plugin_reload_error("cert", "reload plugin https2http: bad PEM");
+
+        let r = route(
+            &hub,
+            "GET",
+            "/api/status",
+            &req("GET /api/status HTTP/1.1\r\n\r\n"),
+        )
+        .await;
+        let j = body_of(&r);
+        let p = &j["data"]["proxies"][0];
+        assert_eq!(p["registered"], true, "证书错误不应把已注册标成未注册");
+        assert_eq!(p["register_error"], "reload plugin https2http: bad PEM");
+
+        // 会话重新开始只清上一轮注册结果，reload 证书错误仍保留（与官方插件
+        // 自身的 ReloadError 生命周期一致，直到下一次 reload 成功才清）。
+        hub.on_session_started();
+        let r = route(
+            &hub,
+            "GET",
+            "/api/status",
+            &req("GET /api/status HTTP/1.1\r\n\r\n"),
+        )
+        .await;
+        let j = body_of(&r);
+        let p = &j["data"]["proxies"][0];
+        assert_eq!(p["registered"], false);
+        assert_eq!(p["register_error"], "reload plugin https2http: bad PEM");
+
+        // 服务端注册错误与证书错误并存时按官方 Err 的追加风格用 "; " 连接。
+        hub.note_proxy_err("cert", "remote port 8080 not allowed");
+        let r = route(
+            &hub,
+            "GET",
+            "/api/status",
+            &req("GET /api/status HTTP/1.1\r\n\r\n"),
+        )
+        .await;
+        let j = body_of(&r);
+        assert_eq!(
+            j["data"]["proxies"][0]["register_error"],
+            "remote port 8080 not allowed; reload plugin https2http: bad PEM"
+        );
+
+        // 下一次 reload 成功（或代理被移除）后清掉证书错误，注册错误保留。
+        hub.clear_plugin_reload_error("cert");
+        let r = route(
+            &hub,
+            "GET",
+            "/api/status",
+            &req("GET /api/status HTTP/1.1\r\n\r\n"),
+        )
+        .await;
+        let j = body_of(&r);
+        assert_eq!(
+            j["data"]["proxies"][0]["register_error"],
+            "remote port 8080 not allowed"
+        );
+
+        hub.note_plugin_reload_error("cert", "reload plugin https2http: bad PEM");
+        hub.forget_proxy("cert");
+        assert_eq!(hub.plugin_reload_error("cert"), None);
+        let r = route(
+            &hub,
+            "GET",
+            "/api/status",
+            &req("GET /api/status HTTP/1.1\r\n\r\n"),
+        )
+        .await;
+        let j = body_of(&r);
         assert_eq!(j["data"]["proxies"][0]["register_error"], "");
     }
 

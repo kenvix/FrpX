@@ -323,6 +323,9 @@ impl Bridge {
             let client_http_1_0 = req
                 .start_token(2)
                 .is_some_and(|v| v.eq_ignore_ascii_case("HTTP/1.0"));
+            let method_is_head = req
+                .start_token(0)
+                .is_some_and(|v| v.eq_ignore_ascii_case("HEAD"));
             let upgrading = wants_upgrade(&req);
 
             // **请求侧 framing 校验**。
@@ -474,8 +477,16 @@ impl Bridge {
 
             // 响应既没有 Content-Length、也不是 chunked、也不是 1xx/204/304 时，
             // 只能靠关连接来表示"体到这儿结束"。必须**在写响应头之前**告诉客户端。
-            let framed =
-                has_no_body(&resp) || is_chunked(&resp) || body_length(&resp).is_some() || switched;
+            //
+            // HEAD 的响应没有正文（即使上游回了 `Content-Length: N`，那描述的是
+            // 对应 GET 的正文长度，不是本次要发送的字节数）。Go 的 `ReverseProxy`
+            // / `Transport` 也按方法丢弃 HEAD 的正文；把它当普通响应读会等不到
+            // 字节（上游没发）并破坏同一条 keep-alive 连接上的下一条响应。
+            let framed = method_is_head
+                || has_no_body(&resp)
+                || is_chunked(&resp)
+                || body_length(&resp).is_some()
+                || switched;
             // 访客侧的 keep-alive 只看**访客自己**还想不想复用、以及这条响应
             // 的边界能不能界定，**不看上游响应里的 `Connection`**。
             //
@@ -550,8 +561,10 @@ impl Bridge {
                 return Ok(());
             }
 
-            relay_body(&mut up, &mut io.stream, &resp).await?;
-            io.stream.flush().await?;
+            if !method_is_head {
+                relay_body(&mut up, &mut io.stream, &resp).await?;
+                io.stream.flush().await?;
+            }
 
             if !keep {
                 return Ok(());
@@ -1455,6 +1468,119 @@ mod tests {
                 String::from_utf8_lossy(&out)
             );
         }
+    }
+
+    /// HEAD 的响应没有正文：上游即使回了 `Content-Length: 2` + 数据（合法源站
+    /// 通常不会再发数据，但这里故意多发，验证我们不会把 HEAD 的 body 转给
+    /// 访客），也必须只转响应头；而且访客侧保持 keep-alive，下一条 GET 必须
+    /// 在同一连接上正常拿到响应，不能被多出来的 body 字节污染。
+    #[tokio::test]
+    async fn head_响应不转发上游正文且同一连接可继续发请求() {
+        use tokio::io::AsyncWriteExt;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let upstream = tokio::spawn(async move {
+            let (mut s1, _) = listener.accept().await.expect("首个上游 accept 失败");
+            let req1 = read_request(&mut s1).await;
+            s1.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK")
+                .await
+                .expect("首个上游写响应失败");
+            s1.flush().await.expect("首个上游 flush 失败");
+            drop(s1);
+
+            let (mut s2, _) = listener.accept().await.expect("第二个上游 accept 失败");
+            let req2 = read_request(&mut s2).await;
+            s2.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .await
+                .expect("第二个上游写响应失败");
+            s2.flush().await.expect("第二个上游 flush 失败");
+            (req1, req2)
+        });
+
+        let (mut cli, task) = spawn_drive(Bridge::http2http(cfg_to(addr)).unwrap());
+        write_req(&mut cli, b"HEAD /head HTTP/1.1\r\nHost: x\r\n\r\n").await;
+
+        // 逐字节读到头部结束：若实现把上游的 "OK" 也转给了访客，它仍留在
+        // 套接字里，下面的确认读 / 第二次响应会看到它。
+        let mut head = Vec::new();
+        let mut one = [0u8; 1];
+        loop {
+            let n = tokio::time::timeout(TIMEOUT, cli.read(&mut one))
+                .await
+                .expect("HEAD 响应头超时")
+                .expect("HEAD 响应头读失败");
+            assert!(
+                n > 0,
+                "HEAD 响应头未完整就 EOF：{:?}",
+                String::from_utf8_lossy(&head)
+            );
+            head.push(one[0]);
+            if head.ends_with(b"\r\n\r\n") {
+                break;
+            }
+        }
+        let head_text = String::from_utf8_lossy(&head).to_ascii_lowercase();
+        assert!(
+            head_text.starts_with("http/1.1 200 ok"),
+            "HEAD 状态行不对：{head_text:?}"
+        );
+        assert!(
+            head_text.contains("content-length: 2"),
+            "HEAD 应保留上游的 Content-Length 元数据：{head_text:?}"
+        );
+
+        // 正确实现不会再写任何 body 字节；旧实现会立刻转发上游的 "OK"。
+        if let Ok(Ok(n)) =
+            tokio::time::timeout(Duration::from_millis(150), cli.read(&mut one)).await
+        {
+            assert_eq!(
+                n,
+                0,
+                "HEAD 响应后不应有正文，却读到 {:?}（完整头部：{head_text:?}）",
+                String::from_utf8_lossy(&one[..n])
+            );
+        }
+
+        // 同一条访客连接上的第二条请求必须正常。旧实现要么已因 HEAD 等正文
+        // 出错关闭连接，要么先发出 "OK" 导致这里的响应前缀被污染。
+        write_req(
+            &mut cli,
+            b"GET /after-head HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        let rest = read_resp(&mut cli).await;
+        assert!(
+            rest.starts_with(b"HTTP/1.1 200 OK"),
+            "HEAD 后的第二条响应起始被污染：{:?}",
+            String::from_utf8_lossy(&rest)
+        );
+        assert!(
+            rest.ends_with(b"ok"),
+            "第二条响应正文应完整：{:?}",
+            String::from_utf8_lossy(&rest)
+        );
+
+        let r = tokio::time::timeout(TIMEOUT, task)
+            .await
+            .expect("HEAD + GET 后插件应在超时内收尾")
+            .expect("插件任务不应 panic");
+        assert!(r.is_ok(), "HEAD + keep-alive GET 应正常结束：{r:?}");
+
+        let (req1, req2) = tokio::time::timeout(TIMEOUT, upstream)
+            .await
+            .expect("上游任务应在超时内结束")
+            .expect("上游任务不应 panic");
+        assert!(
+            req1.starts_with(b"HEAD /head HTTP/1.1\r\n"),
+            "首个上游请求应是 HEAD：{:?}",
+            String::from_utf8_lossy(&req1)
+        );
+        assert!(
+            req2.starts_with(b"GET /after-head HTTP/1.1\r\n"),
+            "第二个上游请求应是 GET：{:?}",
+            String::from_utf8_lossy(&req2)
+        );
     }
 
     /// （上游 TLS 握手悬挂）：`https2https`

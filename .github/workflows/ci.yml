@@ -181,7 +181,7 @@ jobs:
 
       # 文档数字一致性：Cargo.toml / 四份 README / docs 站 / QUALITY.md 的
       # 版本号与测试总数必须一致。测试总数直接解析上面那份报告，不重跑。
-      # ignored 数按平台取参考值（Linux 12 / Windows 15）；每个 OS 校验本平台锚点。
+      # ignored 数按平台取参考值（Linux 13 / Windows 16）；每个 OS 校验本平台锚点。
       - name: docs numbers are consistent
         run: python3 scripts/check-docs-consistency.py --test-output test-output.txt
         timeout-minutes: 5
@@ -210,9 +210,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@89b12181fb390509a0842a86cc55eeb8eb928c1d # stable
         with:
           targets: ${{ matrix.target }}
-      # ★ 缓存必须按 target 隔离，否则两个矩阵任务会抢同一个 key。
+      # ★ 缓存必须按 target 隔离，否则不同矩阵任务会抢同一个 key。
       # Swatinem/rust-cache 的默认 key 是 `v0-rust-${job}-${os}-...`，
-      # 矩阵里的两个 target 共用 `cross-build` 这个 job 名 ⇒ key 完全相同
+      # 矩阵里的不同 target 共用 `cross-build` 这个 job 名 ⇒ key 完全相同
       # ⇒ x86_64 任务存下来的 `target/release/build/*`（宿主 build script 二进制）
       # 会被 aarch64 任务还原进它那个更老的基础镜像里跑，报
       # `weak version GLIBC_2.28/2.29/2.30 not found` + `gettid` relocation error。
@@ -387,7 +387,7 @@ jobs:
         timeout-minutes: 40
 
   # ---------------------------------------------------------------
-  # fuzz 冒烟：4 个 target 各跑固定时长。崩溃/超时即红，产物作为 artifact。
+  # fuzz 冒烟：6 个 target 各跑固定时长。崩溃/超时即红，产物作为 artifact。
   # 与主流程并行，不阻塞构建与发版。
   # ---------------------------------------------------------------
   fuzz-smoke:

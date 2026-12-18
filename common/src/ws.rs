@@ -44,7 +44,7 @@ pub const FRP_WS_PATH: &str = "/~!frp";
 /// 与官方 frp 的对应关系：官方把这两个字段放在 `transport.websocket` 下，
 /// 名字就是 `host` / `path`，这里保持一致。
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct WebSocketConfig {
     /// 自定义 Host 头。前置代理按 Host 分流时不改就对不上。
     pub host: String,

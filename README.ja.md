@@ -39,7 +39,8 @@ NFrp は [fatedier/frp](https://github.com/fatedier/frp) の Rust 再実装で�
 （3,528 KiB）、nfrp-client 接続・トンネル 100 本では 7.4〜11.5 MiB でした。
 同じホストの公式 frps 0.72.1 はクライアント未接続時 17.6 MiB、100 本で
 21.2〜24.3 MiB（公式側は nfrp-client で接続）で、2.1〜5.1 倍の差であり、
-桁違いではありません。単一バイナリで、実行時依存はありません。測定方法と
+桁違いではありません。これらは round-11 の commit `493e35d` での測定で、
+Round 26 以降は未再測定です。単一バイナリで、実行時依存はありません。測定方法と
 注意点は [QUALITY.md](QUALITY.md) を参照してください。
 
 さらにオプションの拡張レイヤー **NLink v1**（QUIC トランスポートと接続
@@ -50,7 +51,7 @@ NFrp は [fatedier/frp](https://github.com/fatedier/frp) の Rust 再実装で�
 を参照してください。
 
 > **完全なドキュメント**: <https://nu0vo1212.github.io/Rust-Frp/>
-> インストール、すべての設定キー、8 種類のプロキシ、v1 / v2 の wire protocol、
+> インストール、設定リファレンス（v0.72.1 の追加項目を含む）、8 種類のプロキシ、v1 / v2 の wire protocol、
 > ACL / RBAC、監査ログ、HTTP API、セキュリティ修正履歴を収録しています。
 > ソースは [`docs/`](docs/) にあり、ローカルでは
 > `python -m http.server -d docs 8899` で確認できます。
@@ -145,7 +146,40 @@ nfrp-common = "0.7"
 - yamux 多重化（`transport.tcpMux`）。制御接続と作業接続が 1 本の TCP を共有
 - TLS（`transport.tls`）。公式のカスタム先頭バイト偽装を含む。サーバーは自己署名証明書を自動生成し、`certFile` / `keyFile` で差し替え可能。`trustedCaFile` でクライアント証明書（mTLS）を有効化。クライアントは `certFile` / `keyFile` で自身の身元を提示できる
 - WebSocket / WSS（`websocket = true`）。同一ポート上でパスにより自動判別し、HTTP のみ許可するファイアウォールを通過できる
+- HTTP Upgrade トランスポート（`transport.protocol = "http-upgrade"` / `http-upgrade-tls`）: HTTP `101` の後は WebSocket フレームなしで裸のバイナリを送ります。`Upgrade` は `frp` または `websocket` に偽装でき、パスとトークンは `[transport.httpUpgrade]` で設定します。**NFrp 専用:** 公式 frp v0.72.1 は `http-upgrade` プロトコルと `[transport.httpUpgrade]` を拒否するため、両端が NFrp である必要があります。`http-upgrade` は `transport.tls.enable`（既定 `true`）に従うので、平文には `enable = false`、強制 TLS には `http-upgrade-tls` を使ってください。
 - Proxy Protocol v1 / v2。実際のクライアント IP を Nginx / HAProxy / バックエンドへ伝達
+
+### Windows HTTP.sys offload（NFrp 専用、既定で有効）
+
+**NFrp 専用拡張:** 公式 frp v0.72.1 は `[httpSys]` を未知のフィールドとして拒否します。
+Windows の frps は既定でカーネルの **HTTP.sys** を、vhost HTTP / HTTPS（TLS 終端）、
+HTTP.sys の URL プレフィックスへ接続した場合の `websocket` / `wss` と
+`http-upgrade` / `http-upgrade-tls`、および平文の `webServer` / `metricsServer` に使います。
+`webServer.tls` / `metricsServer.tls` は従来の rustls の raw listener のままです。
+
+```toml
+[httpSys]
+enable = true                          # Windows の既定。false で raw listener
+httpUrlPrefixes = ["http://+:80/"]     # 省略時は vhostHTTPPort から導出
+httpsUrlPrefixes = ["https://+:443/"]  # 既存の HTTP.sys SSL バインディングが必要
+```
+
+- プレフィックス省略時は `vhostHTTPPort` / `vhostHTTPSPort` と実効バインドアドレス
+  （`proxyBindAddr`、未設定なら `bindAddr`）から導出します。`127.0.0.1` はループバックのみ、
+  `0.0.0.0` は `+`。HTTPS は既に SSL バインディングがあるポートだけ自動で引き受けます。
+- HTTPS は `LocalMachine\My` へ証明書を入れ、`netsh http add sslcert` でバインドします。
+  非管理者のワイルドカード `+` には URL ACL が必要です。NFrp は証明書ストアや Root ストアを書きません。
+  ```powershell
+  netsh http add urlacl url=http://+:80/ user=DOMAIN\User
+  netsh http add sslcert hostnameport=example.com:443 certhash=<SHA1-thumbprint> appid={00000000-0000-0000-0000-000000000000}
+  netsh http show sslcert
+  ```
+- URL ACL / 証明書 / バインドの失敗は警告を出し、そのポートに raw listener があれば戻ります
+  （明示的な `httpUrlPrefixes` だけのポートには戻り先がありません）。`enable = false` で完全に無効化。
+- 制限: `100` / `101` 以外の interim 応答（`103` など）は破棄、HTTP/2 WebSocket（RFC 8441）非対応、
+  vhost HTTP `CONNECT` は HTTP.sys 側で拒否、リクエスト trailers 非転送、末尾ドット付き `Host` は 400、
+  `vhostHTTPSPort` を HTTP.sys が引き受けると `https` の SNI パススルーは使えず、
+  証明書は全 vhost ドメインをカバーする必要があります。詳細な既知制限は英語/中国語 README を参照。
 
 ### クライアントプラグイン
 
@@ -163,13 +197,13 @@ nfrp-common = "0.7"
 - 資格情報の比較は常に定数時間。HTTP リレーはホップバイホップヘッダーを除去し、`Host` を正規化し、CL+TE スマグリングを拒否
 - ダッシュボードとクライアントのローカル UI は、**非ループバックアドレスにバインドしつつ資格情報がない場合、起動を拒否**します（緊急回避用に `allow_insecure_dashboard` / `allowInsecureRemote`）
 
-セキュリティ修正はすべて 1 つの文書に統合しています（日付順、各回の原文を保持）。
+セキュリティ修正の履歴（第 1〜17 回、v0.6.6 まで）は 1 つの文書に統合しています（日付順、各回の原文を保持）。
 
-**[SECURITY-ALL-FIXES.md](SECURITY-ALL-FIXES.md)** — 第 1 回から第 16 回、2026-10-04 〜 2026-10-25
+**[SECURITY-ALL-FIXES.md](SECURITY-ALL-FIXES.md)** — 第 1 回から第 17 回、2026-10-04 〜 2026-10-26
 
-各回の元レポート（SECURITY-FIXES-ROUND4..16.md）も証跡として残しています。
-統合文書には各回の日付と結論、および「再現 / 修正方法 / 回帰テスト」を
-記録しています。
+各回の元レポートはこの統合文書にまとめられ、独立した `SECURITY-FIXES-ROUND*.md` は
+残っていません。統合文書には各回の日付と結論、および「再現 / 修正方法 / 回帰テスト」を
+記録しています。その後の変更は [CHANGELOG.md](CHANGELOG.md) を参照してください。
 
 ### 運用とスケジューリング
 
@@ -266,14 +300,15 @@ wire format は 0.6.x とバイト単位で同一になります。
 
 ### エンジニアリング品質
 
-自動テスト 2395 件を通過。実際の QUIC スタックのハンドシェイク、エンドツーエンド
+自動テスト 2531 件を通過。実際の QUIC スタックのハンドシェイク、エンドツーエンド
 統合、公式 frpc/frps から取得した暗号文に対する復号回帰を含みます。
 `cargo audit` の脆弱性検出はゼロ、許容している unmaintained 警告が 1 件
-（chrono 0.4.45、修正版なし。詳細は QUALITY.md）。リリース成果物には
-`SHA256SUMS` と Ed25519 署名を添付しています。リポジトリには再現可能な
-`cargo-fuzz` target が 4 つ
-（`config_toml`、`http_head`、`frp_v1_frame`、`frp_v2_frame`）あり、CI は
-ビルドごとに各 60 秒実行し、失敗時はクラッシュ成果物をアップロードします。
+（chrono 0.4.45、修正版なし。詳細は QUALITY.md）。CI リリース成果物には
+`SHA256SUMS`、CycloneDX SBOM、および成果物ごとの cosign keyless `.bundle` 署名を
+添付しています（任意の `release.py` Ed25519 署名は手動/旧来の経路です）。リポジトリには
+再現可能な `cargo-fuzz` target が 6 つ（`config_toml`、`http_head`、`frp_v1_frame`、
+`frp_v2_frame`、`cidr`、`proxy_protocol`）あり、CI はビルドごとに各 60 秒実行し、
+失敗時はクラッシュ成果物をアップロードします。
 
 テスト分布、CI マトリクス、依存関係セキュリティの実際の範囲、リリースゲート、
 手動チェックリストは **[QUALITY.md](QUALITY.md)** にまとめています。
@@ -309,11 +344,17 @@ p2p_port = 7002
 dashboard_port = 7500
 dashboard_user = "admin"
 dashboard_pwd = "強力なパスワードに置き換えてください"
+
+# Windows のみ（NFrp 専用、既定で有効）: HTTP.sys offload
+# [httpSys]
+# enable = true
+# httpUrlPrefixes = ["http://+:8080/"]
+# httpsUrlPrefixes = ["https://+:8443/"]
 ```
 
 ```bash
 ./nfrp-server -c frps.toml
-# コメント付きの完全なサンプル設定を生成:
+# 組み込みのサンプル設定を生成:
 ./nfrp-server --gen-config frps.toml
 ```
 
@@ -330,6 +371,15 @@ name = "ssh"
 type = "tcp"
 local_addr = "127.0.0.1:22"
 remote_port = 6000
+
+# 任意: NFrp 専用の HTTP Upgrade トランスポート。
+# 平文には [transport.tls] enable = false が必要（既定は true）。
+# http-upgrade-tls は TLS を強制。サーバーも NFrp である必要があります。
+# [transport]
+# protocol = "http-upgrade"       # または http-upgrade-tls
+# [transport.httpUpgrade]
+# path = "/~!frp-upgrade"
+# upgrade = "frp"                 # または websocket
 ```
 
 ```bash
@@ -359,20 +409,29 @@ wire magic とバージョン文字列、パッケージ内の `frps` / `frpc` �
 使えます**（camelCase、`localIP` + `localPort` の 2 段式、`[metadatas]` なども
 受け付けます）。
 
-公式から**意図的に外している**点が 2 つあり、どちらも注意が必要です。
+公式から**意図的に外している**既定値・挙動がいくつかあり、注意が必要です。
 
 - `local_addr` は統合形式の `ip:port`（`127.0.0.1:8080`）で、公式の
   `localIP` + `localPort` の 2 段式ではありません。2 段式も受け付けますが、
   2 つの書き方を混在させないでください。
 - ログローテーションは **UTC** の 0 時で行います（公式はローカル時刻）。
   ログのタイムスタンプ自体が UTC だからです。
+- `udpPacketSize` の既定は **65507**（UDP の上限）で、公式の 1500 ではありません。
+  公式と同じ挙動には `udpPacketSize = 1500` を指定してください。
+- Windows の `[httpSys]` は NFrp 専用・既定で有効な offload 層です（公式 frp に HTTP.sys offload はありません）。
+  raw listener が必要なら `enable = false` にします。
 
-コメント付きの完全なサンプルは
+長めのコメント付きサンプルは
 [`assets/frps.toml`](assets/frps.toml) と
-[`assets/frpc.toml`](assets/frpc.toml) にあります。`--gen-config` で生成も
-できます。
+[`assets/frpc.toml`](assets/frpc.toml) にあります。`--gen-config` はより短い組み込みの
+スターターテンプレートを出力します。
 
 ## アップグレード時の注意
+
+**0.7.11（Round 26）以降:**
+
+- **Windows: HTTP.sys offload が既定で有効。** `vhostHTTPSPort` に HTTP.sys の SSL バインディングがあると TLS は HTTP.sys が終端し、そのポートの `https` SNI パススルーと vhost `CONNECT` は使えなくなり、証明書は全 vhost ドメインをカバーする必要があります。非管理者のワイルドカードプレフィックスには URL ACL、HTTPS には `LocalMachine\My` と `netsh http add sslcert` が必要です。`[httpSys] enable = false` で従来の raw listener を維持できます。
+- **NFrp 専用 HTTP 拡張。** `[httpSys]`、`[transport.httpUpgrade]`、`transport.protocol = "http-upgrade"` / `"http-upgrade-tls"` は公式 frp v0.72.1 では未知のフィールド / 不正なプロトコルとして拒否されます。`http-upgrade` は両端が NFrp である必要があり、`httpSys` は NFrp サーバーのオプションです。
 
 0.5.2 以降、**挙動の変更**がいくつかあります。アップグレード前に確認してください。
 
@@ -433,10 +492,11 @@ wire magic とバージョン文字列、パッケージ内の `frps` / `frpc` �
 - **OIDC 配備では TLS が必須**です。OIDC の `privilege_key` は生のアクセストークンで、
   ログインメッセージに平文で現れます。暗号化されていない回路上で受動的に傍受した
   者は誰でも取得できます。
-- **クライアントの `transport.tls` は暗号化のみで、対向の証明書を検証しません**
+- **クライアントの `transport.tls` は既定では暗号化のみで、対向の証明書を検証しません**
   （公式 frp と同じ挙動）。受動的な盗聴は防げますが中間者攻撃は防げません。
-  公衆回線で直接接続し MITM 対策が必要な場合は、**外側**にもう 1 層 TLS を
-  重ねてください。
+  `transport.tls.verifyServerCert = true` と `trustedCaFile`、または上流の
+  `transport.tls.useSystemCa = true` を設定してください（両方なら CA ファイルをシステムルートに追加）。
+  それ以外に MITM 対策が必要な場合は、**外側**にもう 1 層 TLS を重ねてください。
 - **v1 のログイン資格情報の強度は token に完全に依存します**。v0.5.7 以降、
   サーバーは**タイムスタンプの鮮度を検証**し（既定 ±300 秒、上の表を参照）、
   リプレイの範囲を「無期限」から「5 分」に狭めました。ただし窓内でのリプレイは
@@ -470,7 +530,7 @@ wire magic とバージョン文字列、パッケージ内の `frps` / `frpc` �
 ```bash
 cargo fmt --all -- --check                              # フォーマット
 cargo clippy --workspace --all-targets -- -D warnings   # 静的解析、警告 0
-cargo test --workspace                                  # 2395 通過 / 0 失敗 / 16 ignored（Windows）/ 13（Linux）
+cargo test --workspace                                  # 2531 通過 / 0 失敗 / 16 ignored（Windows）/ 13（Linux）
 ```
 
 ignored の件数はプラットフォームで異なります。Windows は 16 件（管理者権限と
@@ -479,7 +539,7 @@ VNet フレームカーソル・HTTP 定長リレー各 1 件、`ignore` 指定�
 Linux は 13 件（マイクロベンチとドキュメント例）です。壊れたテストを飛ばしているのではありません。
 
 CI は push / PR のたびに同じ 3 つのゲートを実行し、さらに 3 つの OS での
-全テスト、2 つの musl ターゲットへのクロスビルド、エンドツーエンドの
+全テスト、3 つの musl ターゲットへのクロスビルド、エンドツーエンドの
 スモークテストを行います。
 
 **詳細は [QUALITY.md](QUALITY.md)** にあります。ターゲット別のテスト表、
@@ -543,10 +603,12 @@ docker run --rm -p 17000:17000 -p 17002:17002/udp \
   管理者権限で手動実行する必要がある。DLL 不在とアクセス拒否のエラー経路は非管理者セッションで
   検証済みだが、今回は実機データプレーンを再実行していない）。
   macOS は未実装で、黙って失敗せず明確なエラーを返す
-- 公式 0.71 の設定フィールドとの整合状況:
+- 公式 frp **v0.72.1** の設定フィールドとの整合状況（完全なフィールド/挙動マトリクス: [run/ROUND24-FEATURE-MATRIX.md](run/ROUND24-FEATURE-MATRIX.md)）:
+
+  **v0.72.1 の追加**: frps/frpc の `metricsServer`、`transport.tls.useSystemCa`（システムルート、`trustedCaFile` と併用可）、`transport.wireProtocol = "v2"`、`virtualNet` と `virtual_net` ビジタープラグイン、`featureGates`。
 
   **実装済み**: TLS 証明書グループ（`transport.tls.certFile` / `keyFile` / `trustedCaFile`、
-  サーバー側 mTLS とクライアント証明書を含む）、`auth.tokenSource`（ファイル / 外部コマンド、
+  サーバー側 mTLS とクライアント証明書を含む。クライアントは `verifyServerCert` と上流の `useSystemCa` も対応）、`auth.tokenSource`（ファイル / 外部コマンド、
   クライアントとサーバー）、`includes`（クライアント設定の取り込み）、`quicBindPort`、
   `enablePrometheus`、`udpPacketSize`（両端。既定は公式の 1500 ではなく 65507 —— 下記参照）、
   クライアントの `useEncryption` / `useCompression`（公式 golib の AES-128-CFB + snappy

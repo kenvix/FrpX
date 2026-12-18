@@ -145,7 +145,8 @@ pub(crate) fn is_resource_conflict(err: &anyhow::Error) -> bool {
 
 /// 按代理类型注册：tcp / udp 绑端口，http / https 注册虚拟主机域名。
 ///
-/// 返回给客户端的 `remote_addr` 文案（frp 用它展示"暴露在哪"）。
+/// 返回给客户端的 `remote_addr` 文案（frp 用它展示"暴露在哪"），格式与
+/// 官方 frps v0.72.1 逐字一致（见 [`canonical_vhost_addr`]）。
 pub(crate) async fn register_proxy(
     cfg: &Arc<ServerConfig>,
     registry: &Arc<Registry>,
@@ -683,7 +684,11 @@ async fn register_tcp(
         client.set_proxy_flags(&m.proxy_name, m.use_encryption, m.use_compression);
         client.set_proxy_bandwidth(&m.proxy_name, &m.bandwidth_limit, &m.bandwidth_limit_mode);
         client.set_proxy_type(&m.proxy_name, &m.proxy_type);
-        return Ok(format!("{proxy_host}:{remote_port}"));
+        // 官方 `TCPProxy.Run`：`remoteAddr = fmt.Sprintf(":%d", realBindPort)`。
+        // 不含 `proxyBindAddr`（bindAddr 只决定监听地址，不是客户端可达地址），
+        // 也不含 `/tcp` 后缀；group / remotePort=0 同样返回实际绑定端口。
+        // 官方 frpc 在展示时会自行拼上 `serverAddr`。
+        return Ok(format!(":{remote_port}"));
     }
 }
 
@@ -718,13 +723,21 @@ async fn spawn_tcp_listener(
 const PORT_REBIND_RETRIES: u32 = 20;
 const PORT_REBIND_BACKOFF: Duration = Duration::from_millis(25);
 
-/// 从回给客户端的 `remote_addr`（TCP `host:port` / UDP `host:port/udp`）解析端口。
+/// 从回给客户端的 `remote_addr` 解析端口。
+///
+/// 官方 v0.72.1 的格式：TCP / UDP 是 `:<port>`；http / https / tcpmux 是
+/// `host:port`（vhost 端口为 80 / 443 时官方只给裸域名，没有端口可解析）。
+/// 同时兼容旧版 NFRP 的 `host:port` 与 `host:port/udp`，旧注册条目在续传 /
+/// 自动端口粘性路径上仍能取回端口。
 fn remote_addr_port(addr: &str) -> Option<u16> {
-    let hostport = addr.trim().strip_suffix("/udp").unwrap_or(addr.trim());
+    let addr = addr.trim();
+    let hostport = addr.strip_suffix("/udp").unwrap_or(addr);
+    // `:<port>` 的 `rsplit_once` 返回空 host；旧格式带 host（含 IPv6 `[::1]`）。
     hostport.rsplit_once(':')?.1.parse().ok()
 }
 
-/// 从 UDP `remote_addr`（`host:port/udp`）解析端口（保留旧名给控制层用）。
+/// 从 UDP `remote_addr`（官方 `:<port>`；兼容旧 `host:port/udp`）解析端口
+/// （保留旧名给控制层用）。
 pub(super) fn udp_port_from_remote_addr(addr: &str) -> Option<u16> {
     remote_addr_port(addr)
 }
@@ -995,7 +1008,9 @@ async fn register_udp_with_resume(
         client.set_proxy_flags(&m.proxy_name, m.use_encryption, m.use_compression);
         client.set_proxy_bandwidth(&m.proxy_name, &m.bandwidth_limit, &m.bandwidth_limit_mode);
         client.set_proxy_type(&m.proxy_name, &m.proxy_type);
-        return Ok(format!("{proxy_host}:{remote_port}/udp"));
+        // 官方 `UDPProxy.Run`：`remoteAddr = fmt.Sprintf(":%d", realBindPort)`，
+        // 没有 `/udp` 后缀（官方 frpc 只在 tcp/udp 展示时拼 `serverAddr`）。
+        return Ok(format!(":{remote_port}"));
     }
 }
 
@@ -1110,6 +1125,19 @@ async fn register_vhost(
         anyhow::bail!("{name} 代理必须配置 custom_domains 或 subdomain");
     }
 
+    // 官方 `NewProxyResp.remote_addr` 用客户端上报的**原始域名**（保留大小写
+    // 与顺序，只跳过空串），而路由表内部用规范化后的小写键查询。`buildDomains`
+    // 还会把 `subdomain + "." + subdomainHost` 追加在 customDomains 之后。
+    let mut display_domains: Vec<String> = m
+        .custom_domains
+        .iter()
+        .filter(|d| !d.is_empty())
+        .cloned()
+        .collect();
+    if !m.subdomain.is_empty() {
+        display_domains.push(format!("{}.{}", m.subdomain, cfg.subdomain_host));
+    }
+
     let mut locations: Vec<String> = match kind {
         VhostKind::TcpMux => vec![String::new()],
         _ if m.locations.is_empty() => vec!["/".to_string()],
@@ -1154,11 +1182,37 @@ async fn register_vhost(
     client.set_proxy_flags(&m.proxy_name, m.use_encryption, m.use_compression);
     client.set_proxy_bandwidth(&m.proxy_name, &m.bandwidth_limit, &m.bandwidth_limit_mode);
     client.set_proxy_type(&m.proxy_name, &m.proxy_type);
-    Ok(domains
-        .iter()
-        .map(|d| format!("{d}:{vhost_port}"))
-        .collect::<Vec<_>>()
-        .join(","))
+    // 官方 `HTTPProxy.Run` 对每个域名再按 `locations` 循环，所以 remote_addr
+    // 里同一域名会重复 len(locations) 次；HTTPS / tcpmux 没有 locations 循环，
+    // 每个域名只出现一次。结果按域名顺序、`CanonicalAddr` 格式化、逗号连接。
+    let per_domain = match kind {
+        VhostKind::Http => m.locations.len().max(1),
+        VhostKind::Https | VhostKind::TcpMux => 1,
+    };
+    let mut remote_addrs = Vec::with_capacity(display_domains.len() * per_domain);
+    for domain in &display_domains {
+        let addr = canonical_vhost_addr(domain, vhost_port);
+        for _ in 0..per_domain {
+            remote_addrs.push(addr.clone());
+        }
+    }
+    Ok(remote_addrs.join(","))
+}
+
+/// 官方 `pkg/util/util.CanonicalAddr`（v0.72.1）：
+///
+/// * 端口为 `80` 或 `443` 时只返回 host（`host` 原样，不加方括号）；
+/// * 否则等价于 Go `net.JoinHostPort(host, port)`：host 含 `:` 时按 IPv6
+///   加方括号，其余直接 `host:port`。
+fn canonical_vhost_addr(host: &str, port: u16) -> String {
+    if port == 80 || port == 443 {
+        return host.to_string();
+    }
+    if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
 }
 
 async fn proxy_accept_loop(listener: TcpListener, remote_port: u16, registry: Arc<Registry>) {
@@ -1671,10 +1725,10 @@ mod tests {
         )
         .await
         .expect("TCP 代理应能占用该端口");
-        assert!(
-            tcp.remote_addr.ends_with(&format!(":{port}")),
-            "{}",
-            tcp.remote_addr
+        assert_eq!(
+            tcp.remote_addr,
+            format!(":{port}"),
+            "官方 TCP remote_addr 是 `:<实际端口>`，不含 host"
         );
         let udp = register_proxy(
             &cfg,
@@ -1684,10 +1738,10 @@ mod tests {
         )
         .await
         .expect("同号 UDP 代理必须能与 TCP 共用数字端口");
-        assert!(
-            udp.remote_addr.ends_with(&format!(":{port}/udp")),
-            "{}",
-            udp.remote_addr
+        assert_eq!(
+            udp.remote_addr,
+            format!(":{port}"),
+            "官方 UDP remote_addr 也是 `:<实际端口>`，没有 `/udp` 后缀"
         );
         assert_eq!(registry.backend_count(PortProtocol::Tcp, port), 1);
         assert_eq!(registry.backend_count(PortProtocol::Udp, port), 1);
@@ -2381,12 +2435,12 @@ mod tests {
         let filler = register_proxy(&cfg, &registry, &client, &proxy("udp", "alice.filler", 0))
             .await
             .expect("filler 注册");
-        assert_eq!(filler.remote_addr, format!("127.0.0.1:{low}/udp"));
+        assert_eq!(filler.remote_addr, format!(":{low}"));
         let m = proxy("udp", "alice.target", 0);
         let first = register_proxy(&cfg, &registry, &client, &m)
             .await
             .expect("目标自动分配注册");
-        assert_eq!(first.remote_addr, format!("127.0.0.1:{high}/udp"));
+        assert_eq!(first.remote_addr, format!(":{high}"));
 
         // 释放低位端口，使"重新分配"一定会拿 low（旧实现续传后就会变端口）。
         assert!(close_proxy_by_name(&registry, &client, "alice.filler"));
@@ -2412,7 +2466,7 @@ mod tests {
             second.remote_addr, first.remote_addr,
             "续传必须复用上次自动分配的 UDP 端口（不能因低位端口释放而漂移）"
         );
-        assert_eq!(second.remote_addr, format!("127.0.0.1:{high}/udp"));
+        assert_eq!(second.remote_addr, format!(":{high}"));
     }
 
     /// Round 14：SUDP 续传同样重新注册 visitor entry（重建 provider 工作连接
@@ -2973,7 +3027,7 @@ mod tests {
             "应回退到唯一空闲的 high；实际 {}",
             second.remote_addr
         );
-        assert_eq!(second.remote_addr, format!("127.0.0.1:{high}/udp"));
+        assert_eq!(second.remote_addr, format!(":{high}"));
         assert_eq!(
             registry.backend_count(PortProtocol::Udp, low),
             1,
@@ -3157,8 +3211,8 @@ mod tests {
             .expect("gb task");
         let oa = ra.expect("Fresh 成员或 Joined 成员应补绑成功，而不是双双失败");
         let ob = rb.expect("后到的成员应复用刚挂上的监听器，而不是报 AddrInUse");
-        assert_eq!(oa.remote_addr, format!("127.0.0.1:{port}"));
-        assert_eq!(ob.remote_addr, format!("127.0.0.1:{port}"));
+        assert_eq!(oa.remote_addr, format!(":{port}"));
+        assert_eq!(ob.remote_addr, format!(":{port}"));
         assert!(a.has_proxy("ga") && b.has_proxy("gb"));
         assert_eq!(registry.backend_count(PortProtocol::Tcp, port), 2);
         assert!(
@@ -3235,7 +3289,7 @@ mod tests {
         let first = register_proxy(&cfg, &registry, &a, &auto_group_tcp_proxy("ga", "k"))
             .await
             .expect("首成员应自动分配到唯一允许端口");
-        assert_eq!(first.remote_addr, format!("127.0.0.1:{port}"));
+        assert_eq!(first.remote_addr, format!(":{port}"));
         assert_eq!(registry.backend_count(PortProtocol::Tcp, port), 1);
         assert_eq!(registry.reserved_ports(), vec![port]);
 
@@ -3244,7 +3298,7 @@ mod tests {
             .expect("同组第二成员必须复用唯一允许端口，而不是报 no available port");
         assert_eq!(
             second.remote_addr,
-            format!("127.0.0.1:{port}"),
+            format!(":{port}"),
             "同组第二成员应复用首成员的端口"
         );
         assert_eq!(
@@ -3311,7 +3365,7 @@ mod tests {
             .await
             .expect("首成员应自动分配到空闲端口");
         let port = remote_addr_port(&first.remote_addr).expect("首成员 remote_addr 应带端口");
-        assert_eq!(first.remote_addr, format!("127.0.0.1:{port}"));
+        assert_eq!(first.remote_addr, format!(":{port}"));
 
         let second = register_proxy(&cfg, &registry, &b, &auto_group_tcp_proxy("gb", "k"))
             .await
@@ -3355,7 +3409,7 @@ mod tests {
         let first = register_proxy(&cfg, &registry, &a, &auto_group_tcp_proxy("ga", "k"))
             .await
             .expect("首成员应自动分配到提示端口");
-        assert_eq!(first.remote_addr, format!("127.0.0.1:{port}"));
+        assert_eq!(first.remote_addr, format!(":{port}"));
 
         let err = register_proxy(
             &cfg,
@@ -3390,7 +3444,7 @@ mod tests {
         let third = register_proxy(&cfg, &registry, &c, &auto_group_tcp_proxy("gc", "k"))
             .await
             .expect("正确 key 的成员应能加入原组");
-        assert_eq!(third.remote_addr, format!("127.0.0.1:{port}"));
+        assert_eq!(third.remote_addr, format!(":{port}"));
         assert_eq!(registry.backend_count(PortProtocol::Tcp, port), 2);
 
         release_group_test_clients(&registry, &[&a, &b, &c]).await;
@@ -3411,7 +3465,7 @@ mod tests {
         let first = register_proxy(&wide, &registry, &a, &group_tcp_proxy("ga", low))
             .await
             .expect("首成员用显式 low 建组");
-        assert_eq!(first.remote_addr, format!("127.0.0.1:{low}"));
+        assert_eq!(first.remote_addr, format!(":{low}"));
         assert_eq!(registry.backend_count(PortProtocol::Tcp, low), 1);
 
         // 配置热重载收窄到只允许 high：同组自动端口成员不能沿用范围外 low。
@@ -3421,7 +3475,7 @@ mod tests {
             .expect("旧组端口不在当前允许范围时应回退正常自动分配");
         assert_eq!(
             second.remote_addr,
-            format!("127.0.0.1:{high}"),
+            format!(":{high}"),
             "不应复用 allowPorts 范围外的旧组端口 low={low}"
         );
         assert_eq!(registry.backend_count(PortProtocol::Tcp, low), 1);
@@ -3506,6 +3560,335 @@ mod tests {
                 "round {round}: 两个并发首成员都必须进同一个端口组"
             );
             release_group_test_clients(&registry, &[&a, &b]).await;
+        }
+    }
+
+    // ---- Round 27：`NewProxyResp.remote_addr` 与官方 frps v0.72.1 逐字一致 ----
+
+    /// 官方 `pkg/util/util.CanonicalAddr`：80/443 省略端口，其它等价于
+    /// Go `net.JoinHostPort`（含冒号的 host 加方括号）。
+    #[test]
+    fn canonical_vhost_addr_matches_official_canonical_addr() {
+        assert_eq!(canonical_vhost_addr("example.com", 80), "example.com");
+        assert_eq!(canonical_vhost_addr("example.com", 443), "example.com");
+        assert_eq!(
+            canonical_vhost_addr("example.com", 8080),
+            "example.com:8080"
+        );
+        assert_eq!(canonical_vhost_addr("::1", 443), "::1");
+        assert_eq!(canonical_vhost_addr("::1", 8443), "[::1]:8443");
+    }
+
+    /// 端口解析器要同时吃官方新格式（`:port` / `host:port`）和旧 NFRP 格式
+    /// （`host:port` / `host:port/udp`），保证续传 / `reservedPorts` 粘性仍能
+    /// 从 `remote_addr` 取回端口；80/443 的裸域名没有端口。
+    #[test]
+    fn remote_addr_port_parses_official_and_legacy_forms() {
+        assert_eq!(remote_addr_port(":44593"), Some(44593));
+        assert_eq!(remote_addr_port("127.0.0.1:44593"), Some(44593));
+        assert_eq!(remote_addr_port("127.0.0.1:44593/udp"), Some(44593));
+        assert_eq!(remote_addr_port("example.com:8080"), Some(8080));
+        assert_eq!(remote_addr_port("[::1]:8080"), Some(8080));
+        assert_eq!(remote_addr_port("example.com"), None);
+        assert_eq!(udp_port_from_remote_addr(":53000"), Some(53000));
+        assert_eq!(
+            udp_port_from_remote_addr("127.0.0.1:53000/udp"),
+            Some(53000)
+        );
+        assert_eq!(udp_port_from_remote_addr("example.com"), None);
+    }
+
+    /// 官方 `TCPProxy.Run` / `UDPProxy.Run`：remote_addr 只返回 `:<实际端口>`。
+    ///
+    /// 覆盖显式端口、`remotePort = 0` 自动分配、`proxyBindAddr = 0.0.0.0`、
+    /// `bindAddr = 0.0.0.0`（proxyBindAddr 留空跟随）；host / `/udp` 后缀都
+    /// 不能出现。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn tcp_udp_remote_addr_is_official_colon_port() {
+        let _auto_port_guard = AUTO_PORT_BIND_LOCK.lock().await;
+        let (tcp_explicit, _) = free_auto_port_pair(PortProtocol::Tcp);
+        // `free_auto_port_pair` 只探测不占位：连续调用会拿到同一对端口。
+        // 先各自 bind 占住，确保 5 个端点互不重复，再统一释放给注册流程。
+        let hold_tcp_explicit = std::net::TcpListener::bind(("127.0.0.1", tcp_explicit)).unwrap();
+        let (tcp_auto, _) = free_auto_port_pair(PortProtocol::Tcp);
+        let hold_tcp_auto = std::net::TcpListener::bind(("127.0.0.1", tcp_auto)).unwrap();
+        let (udp_explicit, _) = free_auto_port_pair(PortProtocol::Udp);
+        let hold_udp_explicit = std::net::UdpSocket::bind(("127.0.0.1", udp_explicit)).unwrap();
+        let (udp_auto, _) = free_auto_port_pair(PortProtocol::Udp);
+        let hold_udp_auto = std::net::UdpSocket::bind(("127.0.0.1", udp_auto)).unwrap();
+        let (bind_only, _) = free_auto_port_pair(PortProtocol::Tcp);
+        let hold_bind_only = std::net::TcpListener::bind(("127.0.0.1", bind_only)).unwrap();
+        drop((
+            hold_tcp_explicit,
+            hold_tcp_auto,
+            hold_udp_explicit,
+            hold_udp_auto,
+            hold_bind_only,
+        ));
+        let registry = Arc::new(Registry::unlimited());
+
+        // proxyBindAddr 显式设为 0.0.0.0：官方 remote_addr 仍只有 `:port`，
+        // 不能把监听地址当客户端可达地址拼进去。
+        let proxy_bind_cfg = Arc::new(ServerConfig {
+            bind_addr: "127.0.0.1".into(),
+            proxy_bind_addr: "0.0.0.0".into(),
+            allow_ports: nfrp_common::config::parse_port_ranges(&format!(
+                "{tcp_explicit},{tcp_auto}"
+            ))
+            .unwrap(),
+            ..Default::default()
+        });
+        let udp_proxy_bind_cfg = Arc::new(ServerConfig {
+            bind_addr: "127.0.0.1".into(),
+            proxy_bind_addr: "0.0.0.0".into(),
+            allow_ports: nfrp_common::config::parse_port_ranges(&format!(
+                "{udp_explicit},{udp_auto}"
+            ))
+            .unwrap(),
+            ..Default::default()
+        });
+        let proxy_bind_client = test_client(&registry, "alice", Limit::unlimited());
+        let tcp = register_proxy(
+            &proxy_bind_cfg,
+            &registry,
+            &proxy_bind_client,
+            &proxy("tcp", "alice.explicit-tcp", tcp_explicit),
+        )
+        .await
+        .expect("显式 TCP 注册");
+        assert_eq!(tcp.remote_addr, format!(":{tcp_explicit}"));
+        let tcp_auto_out = register_proxy(
+            &proxy_bind_cfg,
+            &registry,
+            &proxy_bind_client,
+            &proxy("tcp", "alice.auto-tcp", 0),
+        )
+        .await
+        .expect("自动分配 TCP 注册");
+        assert_eq!(
+            tcp_auto_out.remote_addr,
+            format!(":{tcp_auto}"),
+            "remotePort=0 要返回实际分配到的端口"
+        );
+        let udp = register_proxy(
+            &udp_proxy_bind_cfg,
+            &registry,
+            &proxy_bind_client,
+            &proxy("udp", "alice.explicit-udp", udp_explicit),
+        )
+        .await
+        .expect("显式 UDP 注册");
+        assert_eq!(udp.remote_addr, format!(":{udp_explicit}"));
+        let udp_auto_out = register_proxy(
+            &udp_proxy_bind_cfg,
+            &registry,
+            &proxy_bind_client,
+            &proxy("udp", "alice.auto-udp", 0),
+        )
+        .await
+        .expect("自动分配 UDP 注册");
+        assert_eq!(
+            udp_auto_out.remote_addr,
+            format!(":{udp_auto}"),
+            "UDP remotePort=0 同样返回实际端口且不带 /udp"
+        );
+
+        // proxyBindAddr 留空 = 跟随 bindAddr=0.0.0.0，同样不能出现在 remote_addr。
+        let bind_cfg = Arc::new(ServerConfig {
+            bind_addr: "0.0.0.0".into(),
+            allow_ports: nfrp_common::config::parse_port_ranges(&bind_only.to_string()).unwrap(),
+            ..Default::default()
+        });
+        let bind_client = test_client(&registry, "bob", Limit::unlimited());
+        let out = register_proxy(
+            &bind_cfg,
+            &registry,
+            &bind_client,
+            &proxy("tcp", "bob.bind-follow", bind_only),
+        )
+        .await
+        .expect("bindAddr 跟随注册");
+        assert_eq!(out.remote_addr, format!(":{bind_only}"));
+
+        release_group_test_clients(&registry, &[&proxy_bind_client, &bind_client]).await;
+    }
+
+    /// 官方 vhost `remote_addr` 规则：
+    /// * `CanonicalAddr(domain, vhostPort)`：80/443 只给域名，否则 `domain:port`；
+    /// * http 按 domain × location 展开（多 location 时同一地址重复）；
+    /// * https / tcpmux 每个域名只出现一次（忽略 locations）；
+    /// * 域名保留客户端上报的原始大小写与顺序；subdomain 追加在 customDomains 后。
+    #[tokio::test]
+    async fn vhost_remote_addr_matches_official_canonical_addr() {
+        let registry = vhost_registry();
+        let client = test_client(&registry, "alice", Limit::unlimited());
+        let cfg = Arc::new(ServerConfig {
+            bind_addr: "127.0.0.1".into(),
+            vhost_http_port: Some(18080),
+            vhost_https_port: Some(18443),
+            tcpmux_http_connect_port: Some(18081),
+            subdomain_host: "FRP.Remote.Test".into(),
+            ..Default::default()
+        });
+
+        let http = register_proxy(
+            &cfg,
+            &registry,
+            &client,
+            &NewProxy {
+                proxy_name: "alice.http-format".into(),
+                proxy_type: "http".into(),
+                custom_domains: vec!["B.REMOTE.TEST".into(), "a.remote.test".into()],
+                locations: vec!["/".into(), "/api".into()],
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("http 多域名 / 多 location 注册");
+        assert_eq!(
+            http.remote_addr,
+            "B.REMOTE.TEST:18080,B.REMOTE.TEST:18080,a.remote.test:18080,a.remote.test:18080",
+            "http 要按 domain × location 展开，保留原始大小写与顺序"
+        );
+
+        let http_sub = register_proxy(
+            &cfg,
+            &registry,
+            &client,
+            &NewProxy {
+                proxy_name: "alice.http-sub-format".into(),
+                proxy_type: "http".into(),
+                subdomain: "Sub".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("http subdomain 注册");
+        assert_eq!(http_sub.remote_addr, "Sub.FRP.Remote.Test:18080");
+
+        let https = register_proxy(
+            &cfg,
+            &registry,
+            &client,
+            &NewProxy {
+                proxy_name: "alice.https-format".into(),
+                proxy_type: "https".into(),
+                custom_domains: vec!["secure.remote.test".into()],
+                locations: vec!["/".into(), "/api".into()],
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("https 注册");
+        assert_eq!(
+            https.remote_addr, "secure.remote.test:18443",
+            "https 不走 locations 循环，每个域名只出现一次"
+        );
+
+        let tcpmux = register_proxy(
+            &cfg,
+            &registry,
+            &client,
+            &NewProxy {
+                proxy_name: "alice.tcpmux-format".into(),
+                proxy_type: "tcpmux".into(),
+                multiplexer: "httpconnect".into(),
+                custom_domains: vec!["mux.remote.test".into()],
+                locations: vec!["/".into(), "/api".into()],
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("tcpmux 注册");
+        assert_eq!(
+            tcpmux.remote_addr, "mux.remote.test:18081",
+            "tcpmux 不走 locations 循环，每个域名只出现一次"
+        );
+
+        // vhost 端口为 80 / 443：官方 CanonicalAddr 只返回域名、不带端口。
+        let http80_cfg = Arc::new(ServerConfig {
+            bind_addr: "127.0.0.1".into(),
+            vhost_http_port: Some(80),
+            ..Default::default()
+        });
+        let http80 = register_proxy(
+            &http80_cfg,
+            &registry,
+            &client,
+            &http_proxy("alice.http80-format", &["plain80.remote.test"], ""),
+        )
+        .await
+        .expect("http 端口 80 注册");
+        assert_eq!(http80.remote_addr, "plain80.remote.test");
+
+        let https443_cfg = Arc::new(ServerConfig {
+            bind_addr: "127.0.0.1".into(),
+            vhost_https_port: Some(443),
+            ..Default::default()
+        });
+        let https443 = register_proxy(
+            &https443_cfg,
+            &registry,
+            &client,
+            &NewProxy {
+                proxy_name: "alice.https443-format".into(),
+                proxy_type: "https".into(),
+                custom_domains: vec!["secure443.remote.test".into()],
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("https 端口 443 注册");
+        assert_eq!(https443.remote_addr, "secure443.remote.test");
+
+        let mux443_cfg = Arc::new(ServerConfig {
+            bind_addr: "127.0.0.1".into(),
+            tcpmux_http_connect_port: Some(443),
+            ..Default::default()
+        });
+        let mux443 = register_proxy(
+            &mux443_cfg,
+            &registry,
+            &client,
+            &NewProxy {
+                proxy_name: "alice.mux443-format".into(),
+                proxy_type: "tcpmux".into(),
+                multiplexer: "httpconnect".into(),
+                custom_domains: vec!["mux443.remote.test".into()],
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("tcpmux 端口 443 注册");
+        assert_eq!(mux443.remote_addr, "mux443.remote.test");
+    }
+
+    /// 官方 `STCPProxy` / `XTCPProxy` / `SUDPProxy` 的 `Run()` 不返回地址，
+    /// 因此 visitor 类代理的 `remote_addr` 为空串（HTTP 插件里的
+    /// `NewUserConn.remote_addr` 是另一回事，不受影响）。
+    #[tokio::test]
+    async fn visitor_proxy_remote_addr_is_empty_like_official() {
+        let registry = Arc::new(Registry::unlimited());
+        let cfg = Arc::new(ServerConfig::default());
+        let client = test_client(&registry, "alice", Limit::unlimited());
+        for kind in ["stcp", "xtcp", "sudp"] {
+            let out = register_proxy(
+                &cfg,
+                &registry,
+                &client,
+                &NewProxy {
+                    proxy_name: format!("alice.{kind}-visitor"),
+                    proxy_type: kind.into(),
+                    sk: "shared-secret".into(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{kind} visitor 代理注册失败：{e}"));
+            assert_eq!(
+                out.remote_addr, "",
+                "{kind} 没有公网地址，remote_addr 必须为空"
+            );
         }
     }
 }

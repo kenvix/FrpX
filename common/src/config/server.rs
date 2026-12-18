@@ -12,10 +12,12 @@ use crate::error::Result;
 
 use super::client::{MetricsServerConfig, WebServerConfig, WebTlsConfig};
 use super::defaults::{
-    default_bind_addr, default_control_port, default_heartbeat_timeout, default_log_level,
-    default_log_max_days, default_max_clock_skew, default_nathole_analysis_reserve_hours,
-    default_tcp_keepalive, default_tcp_mux_keepalive_interval, default_transport_protocol,
-    default_true, default_udp_packet_size, default_user_conn_timeout, default_vhost_http_timeout,
+    de_keepalive_seconds, default_bind_addr, default_control_port, default_heartbeat_timeout,
+    default_log_level, default_log_max_days, default_max_clock_skew,
+    default_nathole_analysis_reserve_hours, default_quic_keepalive_period,
+    default_quic_max_idle_timeout, default_quic_max_incoming_streams, default_tcp_keepalive,
+    default_tcp_mux_keepalive_interval, default_transport_protocol, default_true,
+    default_udp_packet_size, default_user_conn_timeout, default_vhost_http_timeout,
     default_webserver_addr, default_work_conn_idle_timeout, default_work_port,
 };
 use super::parse::parse_server;
@@ -148,7 +150,7 @@ impl SshTunnelGatewayConfig {
 /// 非通配前缀时，显式给出 URL 前缀，并确保 HTTP.sys 已有对应 URL ACL / SSL
 /// 证书绑定（HTTPS 的证书必须在 LocalMachine\My 并通过 netsh/http.sys 绑定）。
 #[derive(Clone, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct HttpSysConfig {
     /// Windows 下默认启用 HTTP.sys offload；非 Windows 静默忽略。
     pub enable: bool,
@@ -318,8 +320,31 @@ pub struct ServerConfig {
     /// "0 = 关掉这项"；官方把 0 折算成 30，这里不复刻。
     ///
     /// 只在 `tcp_mux = true` 时有意义（官方注释同）。
-    #[serde(default = "default_tcp_mux_keepalive_interval")]
+    #[serde(
+        default = "default_tcp_mux_keepalive_interval",
+        deserialize_with = "de_keepalive_seconds"
+    )]
     pub tcp_mux_keepalive_interval: u64,
+
+    /// QUIC 心跳间隔（秒，官方 `transport.quic.keepalivePeriod`，默认 10）。
+    ///
+    /// 仅 QUIC 监听使用；0 按官方 `util.EmptyOr` 语义回落默认值 10。
+    #[serde(default = "default_quic_keepalive_period")]
+    pub quic_keepalive_period: u64,
+
+    /// QUIC 连接空闲超时（秒，官方 `transport.quic.maxIdleTimeout`，默认 30）。
+    ///
+    /// 仅 QUIC 监听使用；0 回落默认值 30。
+    #[serde(default = "default_quic_max_idle_timeout")]
+    pub quic_max_idle_timeout: u64,
+
+    /// 一条 QUIC 连接允许客户端同时打开的双向流上限（官方
+    /// `transport.quic.maxIncomingStreams`，默认 100000）。
+    ///
+    /// 默认必须覆盖 quinn 自带的 100：否则一条 QUIC 连接只能承载
+    /// 「1 控制流 + 99 工作流」，再多的工作连接会一直等流配额。
+    #[serde(default = "default_quic_max_incoming_streams")]
+    pub quic_max_incoming_streams: u64,
 
     /// 控制口接下的 TCP 连接的 keepalive 空闲时长（秒，对应 frp
     /// `tcpKeepalive`，官方默认 7200）。
@@ -332,7 +357,10 @@ pub struct ServerConfig {
     ///
     /// 只作用于 TCP 主端口；vhost / dashboard 端口与 KCP / QUIC 不受影响
     /// （与官方只包装主监听器一致）。
-    #[serde(default = "default_tcp_keepalive")]
+    #[serde(
+        default = "default_tcp_keepalive",
+        deserialize_with = "de_keepalive_seconds"
+    )]
     pub tcp_keepalive: u64,
 
     /// frp 兼容模式端口（控制连接与工作连接复用同一个端口）。
@@ -1253,6 +1281,9 @@ impl Default for ServerConfig {
             user_conn_timeout: default_user_conn_timeout(),
             max_pool_count: 0,
             tcp_mux_keepalive_interval: default_tcp_mux_keepalive_interval(),
+            quic_keepalive_period: default_quic_keepalive_period(),
+            quic_max_idle_timeout: default_quic_max_idle_timeout(),
+            quic_max_incoming_streams: default_quic_max_incoming_streams(),
             tcp_keepalive: default_tcp_keepalive(),
             bind_port: None,
             protocol: Protocol::default(),

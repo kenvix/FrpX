@@ -11,7 +11,8 @@
 >
 > **2026-11-23 注（可复现性）**：正文里提到的「66 万次随机 fuzz」「30 万次 fuzz」
 > 是当时的临时变异脚本产出，脚本没有入库，因此这些数字**无法按原样复现**。
-> 仓库内现已提供 4 个可复现的 `cargo-fuzz` target（`fuzz/`），CI 每轮每个跑 60 秒；
+> 仓库内现已提供 6 个可复现的 `cargo-fuzz` target（`fuzz/`：`config_toml`、`http_head`、
+> `frp_v1_frame`、`frp_v2_frame`、`cidr`、`proxy_protocol`），CI 每轮每个跑 60 秒；
 > 想看当前证据请以 `fuzz/` 与 README 的表述为准，正文数字只作历史记录保留。
 
 ---

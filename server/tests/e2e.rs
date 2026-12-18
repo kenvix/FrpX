@@ -3092,6 +3092,204 @@ async fn dashboard_post_rejects_cross_site_form_and_requires_csrf_header() {
     );
 }
 
+/// Round 27：官方 frps SDK / curl 形状的 Basic-auth 写请求（不带浏览器元数据
+/// `Origin` / `Referer` / `Sec-Fetch-Site`，也不带 NFRP 私有的
+/// `X-Nfrp-Csrf`）必须可用；浏览器元数据一旦出现仍强制 CSRF 头；重复 / 逗号
+/// 合并的 `Sec-Fetch-Site`、`X-Nfrp-Csrf` 头逐令牌校验。
+#[tokio::test]
+async fn dashboard_official_sdk_style_writes_and_merged_csrf_headers() {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+
+    let dport = free_port();
+    let cfg = ServerConfig {
+        dashboard_port: Some(dport),
+        dashboard_user: "admin".into(),
+        dashboard_pwd: "s3cret".into(),
+        ..base_cfg()
+    };
+    let (port, registry) = start_server_with_registry(cfg).await;
+    let panel = SocketAddr::from(([127, 0, 0, 1], dport));
+    let cred = STANDARD.encode("admin:s3cret");
+    let origin = format!("http://127.0.0.1:{dport}");
+
+    async fn raw_http(addr: SocketAddr, raw: &[u8]) -> String {
+        let mut stream = None;
+        for _ in 0..50 {
+            match TcpStream::connect(addr).await {
+                Ok(s) => {
+                    stream = Some(s);
+                    break;
+                }
+                Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
+            }
+        }
+        let mut s = stream.expect("面板端口一直连不上");
+        s.write_all(raw).await.expect("写原始请求");
+        let mut resp = Vec::new();
+        tokio::time::timeout(Duration::from_secs(3), s.read_to_end(&mut resp))
+            .await
+            .expect("面板应在 3 秒内回响应")
+            .expect("读响应");
+        String::from_utf8_lossy(&resp).into_owned()
+    }
+
+    // ① 官方 v1 写接口 `DELETE /api/proxies?status=offline`：无浏览器元数据、
+    //    无 `X-Nfrp-Csrf`，仅 Basic Auth → 200。
+    let resp = raw_http(
+        panel,
+        format!(
+            "DELETE /api/proxies?status=offline HTTP/1.1\r\nHost: 127.0.0.1:{dport}\r\n\
+             Authorization: Basic {cred}\r\nConnection: close\r\n\r\n"
+        )
+        .as_bytes(),
+    )
+    .await;
+    assert!(
+        resp.starts_with("HTTP/1.1 200") && resp.contains("\"Code\":200"),
+        "官方 SDK 形状的 DELETE /api/proxies 必须可用：{resp}"
+    );
+
+    // ② 官方 v2 `POST /api/v2/system/prune`：无浏览器元数据、无 CSRF 头 → 200。
+    //    （CL: 0 同时兼容 Windows HTTP.sys；真正无 CL 的形态见 ⑦。）
+    let resp = raw_http(
+        panel,
+        format!(
+            "POST /api/v2/system/prune?type=offline_proxies HTTP/1.1\r\n\
+             Host: 127.0.0.1:{dport}\r\nAuthorization: Basic {cred}\r\n\
+             Content-Length: 0\r\nConnection: close\r\n\r\n"
+        )
+        .as_bytes(),
+    )
+    .await;
+    assert!(
+        resp.starts_with("HTTP/1.1 200") && resp.contains("\"code\":200"),
+        "官方 SDK 形状的 POST /api/v2/system/prune 必须可用：{resp}"
+    );
+
+    // ③ 有 body 的非浏览器 Basic 写请求同样不需要 CSRF 头。
+    let (_c1, run_sdk) = login(port, TOKEN, "sdk-write").await;
+    let body = format!("{{\"run_id\":\"{run_sdk}\",\"reason\":\"sdk\"}}");
+    let resp = raw_http(
+        panel,
+        format!(
+            "POST /api/v2/clients/kick HTTP/1.1\r\nHost: 127.0.0.1:{dport}\r\n\
+             Authorization: Basic {cred}\r\nContent-Type: application/json\r\n\
+             Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .as_bytes(),
+    )
+    .await;
+    assert!(
+        resp.starts_with("HTTP/1.1 200"),
+        "非浏览器 body 写请求必须可用：{resp}"
+    );
+    assert!(
+        registry.client(&run_sdk).is_none(),
+        "非浏览器 body 写请求必须真正执行"
+    );
+
+    // ④ 只有 `Sec-Fetch-Site: same-origin`（浏览器元数据）仍强制 CSRF 头。
+    let (_c2, run_sfs) = login(port, TOKEN, "sdk-sfs").await;
+    let body = format!("{{\"run_id\":\"{run_sfs}\",\"reason\":\"sfs\"}}");
+    let resp = raw_http(
+        panel,
+        format!(
+            "POST /api/clients/kick HTTP/1.1\r\nHost: 127.0.0.1:{dport}\r\n\
+             Authorization: Basic {cred}\r\nSec-Fetch-Site: same-origin\r\n\
+             Content-Type: application/json\r\nContent-Length: {}\r\n\
+             Connection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .as_bytes(),
+    )
+    .await;
+    assert!(
+        resp.starts_with("HTTP/1.1 403"),
+        "仅带 Sec-Fetch-Site 的浏览器请求仍必须带 CSRF 头：{resp}"
+    );
+    assert!(registry.client(&run_sfs).is_some());
+
+    // ⑤ 逗号合并的 Sec-Fetch-Site（HTTP.sys 合并重复头的形态）含 cross-site
+    //    令牌 → 403，即使带了正确 CSRF 头。
+    let (_c3, run_comma) = login(port, TOKEN, "sdk-comma").await;
+    let body = format!("{{\"run_id\":\"{run_comma}\",\"reason\":\"comma\"}}");
+    let resp = raw_http(
+        panel,
+        format!(
+            "POST /api/clients/kick HTTP/1.1\r\nHost: 127.0.0.1:{dport}\r\n\
+             Authorization: Basic {cred}\r\nOrigin: {origin}\r\n\
+             Sec-Fetch-Site: same-origin, cross-site\r\nX-Nfrp-Csrf: 1\r\n\
+             Content-Type: application/json\r\nContent-Length: {}\r\n\
+             Connection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .as_bytes(),
+    )
+    .await;
+    assert!(
+        resp.starts_with("HTTP/1.1 403"),
+        "逗号合并的 cross-site 令牌必须被拒：{resp}"
+    );
+    assert!(registry.client(&run_comma).is_some());
+
+    // ⑥ 重复 CSRF 头（raw 两个 `1`；HTTP.sys 合并成 `1, 1`）都接受。
+    for (i, csrf_headers) in [
+        "X-Nfrp-Csrf: 1\r\nX-Nfrp-Csrf: 1\r\n",
+        "X-Nfrp-Csrf: 1, 1\r\n",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let run = format!("sdk-dup-csrf-{i}");
+        let (_c, run_id) = login(port, TOKEN, &run).await;
+        let body = format!("{{\"run_id\":\"{run_id}\",\"reason\":\"dup-csrf\"}}");
+        let resp = raw_http(
+            panel,
+            format!(
+                "POST /api/clients/kick HTTP/1.1\r\nHost: 127.0.0.1:{dport}\r\n\
+                 Authorization: Basic {cred}\r\nOrigin: {origin}\r\n{csrf_headers}\
+                 Content-Type: application/json\r\nContent-Length: {}\r\n\
+                 Connection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .as_bytes(),
+        )
+        .await;
+        assert!(
+            resp.starts_with("HTTP/1.1 200"),
+            "重复 CSRF 全部为 1 时必须接受（case {i}）：{resp}"
+        );
+        assert!(registry.client(&run_id).is_none());
+    }
+
+    // ⑦ 官方 SDK 的 bodyless POST 如果没有 Content-Length：
+    //    * raw listener（Linux / httpSys 关闭）接受；
+    //    * Windows HTTP.sys offload 目前由内核直接回 411（审计 Round 27 已知
+    //      限制，应用层拦不到）；至少不能变成 401/403/404/405。
+    let resp = raw_http(
+        panel,
+        format!(
+            "POST /api/v2/system/prune?type=offline_proxies HTTP/1.1\r\n\
+             Host: 127.0.0.1:{dport}\r\nAuthorization: Basic {cred}\r\n\
+             Connection: close\r\n\r\n"
+        )
+        .as_bytes(),
+    )
+    .await;
+    if cfg!(target_os = "windows") {
+        assert!(
+            resp.starts_with("HTTP/1.1 411") || resp.starts_with("HTTP/1.1 200"),
+            "Windows bodyless POST 应为 HTTP.sys 411（已知）或 200：{resp}"
+        );
+    } else {
+        assert!(
+            resp.starts_with("HTTP/1.1 200"),
+            "raw 监听下无 Content-Length 的 POST 必须可用：{resp}"
+        );
+    }
+}
+
 /// Round 24 finding #1：面板只监听回环地址时，DNS rebinding（攻击者 Host /
 /// Origin 彼此自洽）不得读写无鉴权面板；localhost / 127.0.0.1 / [::1] 仍可用。
 #[tokio::test]
@@ -4884,6 +5082,417 @@ async fn http_vhost_websocket_upgrade_relays_frames_end_to_end() {
         assert_eq!(got.as_slice(), payload, "第 {i} 帧必须原样回显");
     }
     drop(ws);
+}
+
+// ---------------------------------------------------------------------------
+// Round 27：HTTP.sys 边界回归（Expect / pipelining / HTTP1.0 / 方法 / absolute-form）
+// ---------------------------------------------------------------------------
+
+#[cfg(target_os = "windows")]
+#[tokio::test]
+async fn http_sys_expect_continue_pipelining_http10_methods_and_absolute_form() {
+    let (local, _accepts) = http_sys_echo_backend().await;
+    let vhost_port = free_port();
+    let mut cfg = base_cfg();
+    cfg.vhost_http_port = Some(vhost_port);
+    cfg.http_sys = http_sys_cfg_with_prefix(&format!("http://127.0.0.1:{vhost_port}/"));
+    let port = start_server(cfg).await;
+    let (mut conn, run_id) = login(port, TOKEN, "web").await;
+    let resp = register_proxy(
+        &mut conn,
+        NewProxy {
+            proxy_name: "site".into(),
+            proxy_type: "http".into(),
+            custom_domains: vec!["demo.example.com".into()],
+            ..Default::default()
+        },
+    )
+    .await;
+    assert!(resp.error.is_empty(), "http 注册失败：{}", resp.error);
+    spawn_provider(conn, port, run_id, local);
+
+    // (1) Expect: 100-continue —— HTTP.sys 自己先回 100，桥剥掉 Expect 后把
+    // body 正常送给上游；客户端不能一直等不到 100 而挂住。
+    let mut s = TcpStream::connect(("127.0.0.1", vhost_port)).await.unwrap();
+    s.write_all(
+        b"POST /exp HTTP/1.1\r\nHost: demo.example.com\r\nContent-Length: 5\r\n\
+          Expect: 100-continue\r\nConnection: close\r\n\r\n",
+    )
+    .await
+    .unwrap();
+    let interim = tokio::time::timeout(Duration::from_secs(3), read_http_head(&mut s))
+        .await
+        .expect("Expect: 100-continue 后没等到 100 Continue（客户端会一直等）");
+    assert!(
+        interim.starts_with("HTTP/1.1 100"),
+        "应收到 100 Continue：{interim:?}"
+    );
+    s.write_all(b"hello").await.unwrap();
+    let (head, body) = read_http_response(&mut s).await;
+    assert!(
+        head.starts_with("HTTP/1.1 200 OK"),
+        "Expect 后最终响应：{head}"
+    );
+    assert_eq!(String::from_utf8_lossy(&body), "pong:POST:/exp:hello");
+    drop(s);
+
+    // (2) Pipelining：同一连接里一次性发两条请求，必须按序得到两个完整响应。
+    let mut s = TcpStream::connect(("127.0.0.1", vhost_port)).await.unwrap();
+    s.write_all(
+        b"GET /pipe1 HTTP/1.1\r\nHost: demo.example.com\r\n\r\n\
+          GET /pipe2 HTTP/1.1\r\nHost: demo.example.com\r\nConnection: close\r\n\r\n",
+    )
+    .await
+    .unwrap();
+    let mut raw = Vec::new();
+    tokio::time::timeout(Duration::from_secs(3), s.read_to_end(&mut raw))
+        .await
+        .expect("pipelined 请求没有在第二个响应后关闭连接")
+        .unwrap();
+    let text = String::from_utf8_lossy(&raw);
+    assert_eq!(
+        text.matches("HTTP/1.1 200 OK").count(),
+        2,
+        "两条 pipelined 请求都应得到 200：{text}"
+    );
+    assert!(
+        text.contains("pong:GET:/pipe1:"),
+        "第一条响应体丢失：{text}"
+    );
+    assert!(
+        text.contains("pong:GET:/pipe2:"),
+        "第二条响应体丢失：{text}"
+    );
+    let first = text.find("pong:GET:/pipe1:").unwrap();
+    let second = text.find("pong:GET:/pipe2:").unwrap();
+    assert!(first < second, "pipelined 响应顺序错乱：{text}");
+    drop(s);
+
+    // (3) HTTP/1.0：仍然正确路由并回 200。
+    let mut s = TcpStream::connect(("127.0.0.1", vhost_port)).await.unwrap();
+    s.write_all(b"GET /h10 HTTP/1.0\r\nHost: demo.example.com\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut raw = Vec::new();
+    tokio::time::timeout(Duration::from_secs(3), s.read_to_end(&mut raw))
+        .await
+        .expect("HTTP/1.0 响应超时")
+        .unwrap();
+    let text = String::from_utf8_lossy(&raw);
+    assert!(
+        text.starts_with("HTTP/1.1 200 OK") || text.starts_with("HTTP/1.0 200 OK"),
+        "HTTP/1.0 应 200：{text}"
+    );
+    assert!(text.contains("pong:GET:/h10:"), "HTTP/1.0 body：{text}");
+    drop(s);
+
+    // (4) TRACE / OPTIONS 不应被桥吞掉，按普通 vhost 请求转发。
+    for method in ["TRACE", "OPTIONS"] {
+        let mut s = TcpStream::connect(("127.0.0.1", vhost_port)).await.unwrap();
+        let req =
+            format!("{method} /m HTTP/1.1\r\nHost: demo.example.com\r\nConnection: close\r\n\r\n");
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut raw = Vec::new();
+        tokio::time::timeout(Duration::from_secs(3), s.read_to_end(&mut raw))
+            .await
+            .unwrap_or_else(|_| panic!("{method} 响应超时"))
+            .unwrap();
+        let text = String::from_utf8_lossy(&raw);
+        assert!(
+            text.starts_with("HTTP/1.1 200 OK") && text.contains(&format!("pong:{method}:/m:")),
+            "{method} 应被转发到 vhost 并 200：{text}"
+        );
+    }
+
+    // (5) absolute-form：按 authority 路由（不再拿 `http://...` 去匹配 `/`
+    // 前缀而 404），并且请求目标里的 query 完整保留。
+    let mut s = TcpStream::connect(("127.0.0.1", vhost_port)).await.unwrap();
+    s.write_all(
+        b"GET http://demo.example.com/abs?x=1 HTTP/1.1\r\nHost: demo.example.com\r\n\
+          Connection: close\r\n\r\n",
+    )
+    .await
+    .unwrap();
+    let mut raw = Vec::new();
+    tokio::time::timeout(Duration::from_secs(3), s.read_to_end(&mut raw))
+        .await
+        .expect("absolute-form 响应超时")
+        .unwrap();
+    let text = String::from_utf8_lossy(&raw);
+    assert!(
+        text.starts_with("HTTP/1.1 200 OK"),
+        "absolute-form 应按 authority 路由成功：{text}"
+    );
+    assert!(
+        text.contains("/abs?x=1"),
+        "absolute-form 的 path+query 必须到达上游：{text}"
+    );
+    drop(s);
+}
+
+#[cfg(target_os = "windows")]
+#[tokio::test]
+async fn http_sys_rejects_invalid_upstream_framing_and_strips_hop_headers() {
+    let local = {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = l.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let head_end = loop {
+                        if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break i + 4;
+                        }
+                        let n = match s.read(&mut tmp).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => n,
+                        };
+                        buf.extend_from_slice(&tmp[..n]);
+                    };
+                    let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+                    let path = head.split_whitespace().nth(1).unwrap_or("/").to_string();
+                    let resp: &[u8] = match path.as_str() {
+                        "/clte" => {
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n0\r\n\r\n"
+                        }
+                        "/dupcl" => {
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok"
+                        }
+                        "/badte" => {
+                            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\nConnection: keep-alive\r\n\r\n0\r\n\r\n"
+                        }
+                        "/hop" => {
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive, X-Hop\r\nX-Hop: secret\r\nKeep-Alive: timeout=5\r\nTrailer: X-Trailer\r\n\r\nok"
+                        }
+                        _ => b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    };
+                    let _ = s.write_all(resp).await;
+                });
+            }
+        });
+        addr
+    };
+
+    let vhost_port = free_port();
+    let mut cfg = base_cfg();
+    cfg.vhost_http_port = Some(vhost_port);
+    cfg.http_sys = http_sys_cfg_with_prefix(&format!("http://127.0.0.1:{vhost_port}/"));
+    let port = start_server(cfg).await;
+    let (mut conn, run_id) = login(port, TOKEN, "web").await;
+    let resp = register_proxy(
+        &mut conn,
+        NewProxy {
+            proxy_name: "site".into(),
+            proxy_type: "http".into(),
+            custom_domains: vec!["demo.example.com".into()],
+            ..Default::default()
+        },
+    )
+    .await;
+    assert!(resp.error.is_empty(), "http 注册失败：{}", resp.error);
+    spawn_provider(conn, port, run_id, local);
+
+    // 上游响应 framing 非法（CL+TE / 重复 CL / 不支持的 TE）→ 失败关闭。
+    // raw vhost 在 `validate_response_framing` 失败时回自己的错误页（当前是
+    // 404；曾为 502），桥透传这个最终响应；若 vhost 把非法响应写到 visitor，
+    // 桥自己的 validate_response_framing 会回 502。两者都算拒绝，绝不能被
+    // 当成 200 把含混的边界转发。
+    for path in ["/clte", "/dupcl", "/badte"] {
+        let mut s = TcpStream::connect(("127.0.0.1", vhost_port)).await.unwrap();
+        let req =
+            format!("GET {path} HTTP/1.1\r\nHost: demo.example.com\r\nConnection: close\r\n\r\n");
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut raw = Vec::new();
+        tokio::time::timeout(Duration::from_secs(3), s.read_to_end(&mut raw))
+            .await
+            .unwrap_or_else(|_| panic!("{path} 的 502 响应超时"))
+            .unwrap();
+        let text = String::from_utf8_lossy(&raw);
+        assert!(
+            text.starts_with("HTTP/1.1 404") || text.starts_with("HTTP/1.1 502"),
+            "{path}: 非法上游响应 framing 应被拒绝（404/502）：{text}"
+        );
+    }
+
+    // 响应侧逐跳头（Connection 点名的 X-Hop、Keep-Alive、Trailer）必须剥掉。
+    let mut s = TcpStream::connect(("127.0.0.1", vhost_port)).await.unwrap();
+    s.write_all(b"GET /hop HTTP/1.1\r\nHost: demo.example.com\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut raw = Vec::new();
+    tokio::time::timeout(Duration::from_secs(3), s.read_to_end(&mut raw))
+        .await
+        .expect("hop 响应超时")
+        .unwrap();
+    let text = String::from_utf8_lossy(&raw);
+    let lower = text.to_ascii_lowercase();
+    assert!(text.starts_with("HTTP/1.1 200 OK"), "hop 应 200：{text}");
+    assert!(text.ends_with("ok"), "hop body：{text}");
+    assert!(
+        !lower.contains("x-hop:"),
+        "Connection 点名的 X-Hop 泄漏给客户端：{text}"
+    );
+    assert!(
+        !lower.contains("keep-alive:"),
+        "Keep-Alive 逐跳头泄漏：{text}"
+    );
+    assert!(!lower.contains("trailer:"), "Trailer 逐跳头泄漏：{text}");
+}
+
+#[cfg(target_os = "windows")]
+#[tokio::test]
+async fn http_sys_connect_explains_unsupported_tunnel_with_501() {
+    let (local, _accepts) = http_sys_echo_backend().await;
+    let vhost_port = free_port();
+    let mut cfg = base_cfg();
+    cfg.vhost_http_port = Some(vhost_port);
+    cfg.http_sys = http_sys_cfg_with_prefix(&format!("http://127.0.0.1:{vhost_port}/"));
+    let port = start_server(cfg).await;
+    let (mut conn, run_id) = login(port, TOKEN, "web").await;
+    let resp = register_proxy(
+        &mut conn,
+        NewProxy {
+            proxy_name: "site".into(),
+            proxy_type: "http".into(),
+            custom_domains: vec!["demo.example.com".into()],
+            ..Default::default()
+        },
+    )
+    .await;
+    assert!(resp.error.is_empty(), "http 注册失败：{}", resp.error);
+    spawn_provider(conn, port, run_id, local);
+
+    // origin-form CONNECT 能到桥：HTTP.sys 不能把 200 之后的字节当隧道数据，
+    // 桥明确回 501（而不是先回 200 再丢掉隧道字节）。
+    let mut s = TcpStream::connect(("127.0.0.1", vhost_port)).await.unwrap();
+    s.write_all(b"CONNECT / HTTP/1.1\r\nHost: demo.example.com\r\n\r\n")
+        .await
+        .unwrap();
+    let mut raw = Vec::new();
+    tokio::time::timeout(Duration::from_secs(3), s.read_to_end(&mut raw))
+        .await
+        .expect("CONNECT 501 响应超时")
+        .unwrap();
+    let text = String::from_utf8_lossy(&raw);
+    assert!(
+        text.starts_with("HTTP/1.1 501"),
+        "origin-form CONNECT 应明确 501：{text}"
+    );
+    assert!(
+        text.contains("CONNECT"),
+        "501 响应应解释 CONNECT 限制：{text}"
+    );
+
+    // authority-form CONNECT 在进入 dispatch 前就被 HTTP.sys 以 400 拒绝。
+    let mut s = TcpStream::connect(("127.0.0.1", vhost_port)).await.unwrap();
+    s.write_all(b"CONNECT demo.example.com:443 HTTP/1.1\r\nHost: demo.example.com:443\r\n\r\n")
+        .await
+        .unwrap();
+    let mut raw = Vec::new();
+    tokio::time::timeout(Duration::from_secs(3), s.read_to_end(&mut raw))
+        .await
+        .expect("authority-form CONNECT 400 响应超时")
+        .unwrap();
+    let text = String::from_utf8_lossy(&raw);
+    assert!(
+        text.starts_with("HTTP/1.1 400"),
+        "authority-form CONNECT 应由 HTTP.sys 400：{text}"
+    );
+}
+
+#[cfg(target_os = "windows")]
+#[tokio::test]
+async fn http_sys_early_response_closes_keepalive_connection() {
+    let local = {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = l.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let head_end = loop {
+                        if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break i + 4;
+                        }
+                        let n = match s.read(&mut tmp).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => n,
+                        };
+                        buf.extend_from_slice(&tmp[..n]);
+                    };
+                    let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+                    let path = head.split_whitespace().nth(1).unwrap_or("/").to_string();
+                    if path == "/early413" {
+                        // 不等请求体：立刻回 413 且声称 keep-alive。
+                        let _ = s
+                            .write_all(
+                                b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 7\r\nConnection: keep-alive\r\n\r\ntoo big",
+                            )
+                            .await;
+                        // 保持连接，直到客户端断开（模拟上游 keep-alive）。
+                        let mut junk = [0u8; 256];
+                        loop {
+                            match s.read(&mut junk).await {
+                                Ok(0) | Err(_) => return,
+                                Ok(_) => {}
+                            }
+                        }
+                    }
+                    let _ = s
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                        )
+                        .await;
+                });
+            }
+        });
+        addr
+    };
+
+    let vhost_port = free_port();
+    let mut cfg = base_cfg();
+    cfg.vhost_http_port = Some(vhost_port);
+    cfg.http_sys = http_sys_cfg_with_prefix(&format!("http://127.0.0.1:{vhost_port}/"));
+    let port = start_server(cfg).await;
+    let (mut conn, run_id) = login(port, TOKEN, "web").await;
+    let resp = register_proxy(
+        &mut conn,
+        NewProxy {
+            proxy_name: "site".into(),
+            proxy_type: "http".into(),
+            custom_domains: vec!["demo.example.com".into()],
+            ..Default::default()
+        },
+    )
+    .await;
+    assert!(resp.error.is_empty(), "http 注册失败：{}", resp.error);
+    spawn_provider(conn, port, run_id, local);
+
+    // 只发一部分 body（声明 200 字节），上游马上回 413 并保持 keep-alive。
+    // 桥必须推断出 early-response，回 `Connection: close` 并在响应后关闭；
+    // 否则客户端 keep-alive 复用会把剩余 body 当新请求、或一直等不到结束。
+    let mut s = TcpStream::connect(("127.0.0.1", vhost_port)).await.unwrap();
+    s.write_all(
+        b"POST /early413 HTTP/1.1\r\nHost: demo.example.com\r\nContent-Length: 200\r\n\r\npartial",
+    )
+    .await
+    .unwrap();
+    let (head, body) = read_http_response(&mut s).await;
+    assert!(head.starts_with("HTTP/1.1 413"), "应保留上游 413：{head}");
+    assert!(
+        head.to_ascii_lowercase().contains("connection: close"),
+        "early response 必须带 Connection: close：{head}"
+    );
+    assert_eq!(body, b"too big");
+    let mut rest = Vec::new();
+    tokio::time::timeout(Duration::from_secs(3), s.read_to_end(&mut rest))
+        .await
+        .expect("early response 后连接应关闭，不能挂住 keep-alive 客户端")
+        .unwrap();
+    assert!(rest.is_empty(), "413 之后不应有残留字节：{rest:?}");
 }
 
 // ---------------------------------------------------------------------------

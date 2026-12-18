@@ -49,7 +49,7 @@ const MAX_HANDSHAKE: usize = 16 * 1024;
 ///   `frp` 与 `websocket` / `ws`，这一项主要决定客户端发哪个令牌，并在
 ///   客户端/服务端路径相同时作为选择偏好。
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct HttpUpgradeConfig {
     /// 自定义 Host 头。前置代理按 Host 分流时使用。
     pub host: String,

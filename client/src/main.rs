@@ -78,15 +78,24 @@ async fn main() -> Result<()> {
     // 下面的"构造配置并启动"路径。
     if let Some(cmd) = &cli.command {
         match cmd {
-            Command::Verify(a) => return cmd_verify(a, &cli.allow_unsafe, cli.strict_config),
-            Command::Status(a) => return cmd_status(a, cli.strict_config).await,
+            Command::Verify(a) => {
+                return cmd_verify(
+                    a,
+                    &cli.allow_unsafe,
+                    cli.strict_config,
+                    cli.config.as_deref(),
+                )
+            }
+            Command::Status(a) => {
+                return cmd_status(a, cli.strict_config, cli.config.as_deref()).await
+            }
             Command::Reload(a) => {
                 return cmd_reload(a, cli.config.as_deref(), cli.strict_config).await
             }
-            Command::Stop(a) => return cmd_stop(a, cli.strict_config).await,
+            Command::Stop(a) => return cmd_stop(a, cli.strict_config, cli.config.as_deref()).await,
             Command::Completion(a) => {
                 use std::io::Write as _;
-                let script = cli::render_completion(a.shell);
+                let script = cli::render_completion(a.shell, a.no_descriptions);
                 std::io::stdout().write_all(&script)?;
                 return Ok(());
             }
@@ -339,7 +348,15 @@ async fn main() -> Result<()> {
     // 并进配置而不是单独维护一张表，是因为后面有四个消费者：健康检查、
     // 登录时逐条发 NewProxy、工作连接查本地表、面板列表。并一次，
     // 四处都自然看得见；分开维护就迟早会漏掉其中一处。
-    let store = Arc::new(store::Store::from_config(&cfg)?);
+    let store = Arc::new(
+        if cli.command.as_ref().is_some_and(Command::is_single_proxy) {
+            // single-proxy 没有真实配置文件（官方 cfgFilePath == ""），
+            // 相对 store 路径仍以进程 cwd 为基准。
+            store::Store::from_config(&cfg)?
+        } else {
+            store::Store::from_config_with_config_path(&cfg, &path)?
+        },
+    );
     // 记住**哪些名字来自配置文件**。
     //
     // `merge_initial` 把 store 恢复的动态代理并进了 `cfg.proxies`，
@@ -823,7 +840,11 @@ async fn nathole_discover(
         cfg.nat_hole_stun_server = "stun.easyvoip.com:3478".to_string();
     }
     if let Some(server) = &args.nat_hole_stun_server {
-        cfg.nat_hole_stun_server = server.clone();
+        // 官方 `cmd/frpc/sub/nathole.go`：只有 flag 非空才覆盖配置；
+        // `--nat_hole_stun_server ""` 保留 `Complete()` 的默认 STUN 服务器。
+        if !server.is_empty() {
+            cfg.nat_hole_stun_server = server.clone();
+        }
     }
     let stun_server = cfg.nat_hole_stun_server.trim().to_string();
     if stun_server.is_empty() {

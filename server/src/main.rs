@@ -13,7 +13,7 @@ use nfrp_common::{
 };
 use nfrp_server::{limits_from, Registry};
 
-#[derive(Parser, Debug)]
+#[derive(Parser, Debug, Clone)]
 #[command(
     name = "nfrp-server",
     disable_version_flag = true,
@@ -290,7 +290,7 @@ struct Cli {
     command: Option<Command>,
 }
 
-#[derive(Subcommand, Debug)]
+#[derive(Subcommand, Debug, Clone)]
 enum Command {
     /// 校验配置文件（等价官方 `frps verify -c <配置>` 与 NFrp `--check`）
     Verify(VerifyArgs),
@@ -299,22 +299,39 @@ enum Command {
     Completion(CompletionArgs),
 }
 
-#[derive(Args, Debug)]
+#[derive(Args, Debug, Clone)]
 struct CompletionArgs {
     /// 目标 shell：bash / zsh / fish / powershell
     #[arg(value_enum, value_name = "SHELL")]
     shell: clap_complete::Shell,
 
-    /// 关闭补全描述（与官方同名 flag；clap_complete 生成器始终带描述）
+    /// 关闭补全描述（与官方同名 flag；zsh/fish 等描述型输出会移除描述）
     #[arg(long = "no-descriptions")]
     no_descriptions: bool,
 }
 
-#[derive(Args, Debug)]
+#[derive(Args, Debug, Clone)]
 struct VerifyArgs {
     /// 要校验的配置文件（默认 ./server.toml）
     #[arg(short, long, value_name = "PATH")]
     config: Option<std::path::PathBuf>,
+}
+
+/// `completion --no-descriptions`：清空所有命令/参数描述，供描述型
+/// clap_complete 生成器（zsh/fish 等）输出无描述脚本。
+fn strip_completion_descriptions(cmd: clap::Command) -> clap::Command {
+    let subcommands: Vec<String> = cmd
+        .get_subcommands()
+        .map(|c| c.get_name().to_string())
+        .collect();
+    let mut cmd = cmd
+        .about(None::<&str>)
+        .long_about(None::<&str>)
+        .mut_args(|arg| arg.help(None::<&str>).long_help(None::<&str>));
+    for name in subcommands {
+        cmd = cmd.mut_subcommand(name, strip_completion_descriptions);
+    }
+    cmd
 }
 
 #[tokio::main]
@@ -344,8 +361,16 @@ async fn main() -> Result<()> {
     if let Some(Command::Completion(a)) = &cli.command {
         use std::io::Write as _;
         let mut cmd = Cli::command();
+        if a.no_descriptions {
+            cmd = strip_completion_descriptions(cmd);
+        }
         let mut out = Vec::new();
         clap_complete::generate(a.shell, &mut cmd, "nfrp-server", &mut out);
+        if a.no_descriptions && matches!(a.shell, clap_complete::Shell::Bash) {
+            out.extend_from_slice(
+                b"\n# nfrp-server bash completion: descriptions disabled (--no-descriptions)\n",
+            );
+        }
         std::io::stdout().write_all(&out)?;
         return Ok(());
     }
@@ -647,6 +672,8 @@ async fn main() -> Result<()> {
     let extras = nfrp_server::ServeExtras {
         config_path: path.clone(),
         log_handle,
+        strict_config: cli.strict_config,
+        cli_overrides: Some(reload_cli_overrides(&cli)),
     };
     nfrp_server::serve_with(cfg, registry, extras).await
 }
@@ -809,6 +836,17 @@ fn apply_server_cli_flags(cfg: &mut ServerConfig, cli: &Cli, flags_only: bool) -
         }
     }
     Ok(())
+}
+
+/// 生成热重载时重新应用启动 CLI 覆盖的回调。
+///
+/// 热重载每次都从磁盘重新读取原始文件配置；只有把同一份 CLI 覆盖重新应用到
+/// 新配置，CLI 优先级才会和启动时一致（`--dashboard-user/--dashboard-pwd`、
+/// `--log-level`、以及 bind/vhost 等启动字段）。它与启动路径共用同一个
+/// [`apply_server_cli_flags`]，避免两处 flag 语义漂移。
+fn reload_cli_overrides(cli: &Cli) -> nfrp_server::reload::CliOverrideReapply {
+    let cli = cli.clone();
+    Arc::new(move |cfg| apply_server_cli_flags(cfg, &cli, false))
 }
 
 fn rbac_identity_is_unverifiable(cfg: &ServerConfig) -> bool {
@@ -1241,6 +1279,108 @@ fn check_listener_collisions(listeners: &[BoundPort], transport: ListenerTranspo
     Ok(())
 }
 
+/// 解析 `httpSys.httpUrlPrefixes` / `httpsUrlPrefixes` 中的显式 URL 前缀的 host 与端口。
+///
+/// 只用于启动前冲突检查；完整 URL 合法性由 HTTP.sys 绑定 / http_sys.rs 负责。
+#[cfg(target_os = "windows")]
+fn parse_http_sys_explicit_prefix(raw: &str) -> Option<(String, u16)> {
+    let s = raw.trim();
+    let rest = s
+        .strip_prefix("http://")
+        .or_else(|| s.strip_prefix("https://"))?;
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    if authority.is_empty() {
+        return None;
+    }
+    let (host, port_str) = if let Some(after_bracket) = authority.strip_prefix('[') {
+        let close = after_bracket.find(']')?;
+        let tail = &after_bracket[close + 1..];
+        (&after_bracket[..close], tail.strip_prefix(':')?)
+    } else {
+        let (host, port) = authority.rsplit_once(':')?;
+        (host, port)
+    };
+    if host.is_empty() {
+        return None;
+    }
+    let port = port_str.parse::<u16>().ok().filter(|p| *p > 0)?;
+    Some((host.to_string(), port))
+}
+
+/// 显式 `httpSys` URL 前缀会让 HTTP.sys 先占端口；它们必须与 admin/SSH/VNet/
+/// tcpmux 等 raw TCP 监听做同一套冲突检查，否则 `--check` 会给绿灯而启动时
+/// raw bind 才撞上 HTTP.sys 已占用的端口。
+///
+/// 与同 scheme 的 `vhostHTTPPort` / `vhostHTTPSPort` 同号是**预期接管**，跳过；
+/// 其他同号（包括跨 scheme）都要在预检阶段报出来。
+#[cfg(target_os = "windows")]
+fn check_http_sys_explicit_prefix_collisions(
+    cfg: &ServerConfig,
+    tcp_ports: &[BoundPort],
+    bind_port: u16,
+) -> Result<()> {
+    if !cfg.http_sys.enable {
+        return Ok(());
+    }
+    let wildcard = |host: &str| {
+        let h = normalized_bind_host(host);
+        matches!(h.as_str(), "" | "+" | "*" | "0.0.0.0" | "::" | "localhost")
+    };
+    for (https, prefixes, name) in [
+        (
+            false,
+            &cfg.http_sys.http_url_prefixes,
+            "httpSys.httpUrlPrefixes",
+        ),
+        (
+            true,
+            &cfg.http_sys.https_url_prefixes,
+            "httpSys.httpsUrlPrefixes",
+        ),
+    ] {
+        for raw in prefixes {
+            let Some((host, port)) = parse_http_sys_explicit_prefix(raw) else {
+                // 非法前缀由运行期 warning 处理；这里不额外把 --check 变红。
+                continue;
+            };
+            if port == bind_port {
+                // startup/effective_groups 会跳过与主监听同号的 HTTP.sys 前缀。
+                continue;
+            }
+            let same_scheme_takeover = if https {
+                cfg.vhost_https_port == Some(port)
+            } else {
+                cfg.vhost_http_port == Some(port)
+            };
+            if same_scheme_takeover {
+                continue;
+            }
+            for existing in tcp_ports {
+                if existing.port != port {
+                    continue;
+                }
+                let conflict = wildcard(&host)
+                    || wildcard(&existing.host)
+                    || bind_hosts_overlap_on(
+                        current_bind_platform(),
+                        &existing.host,
+                        &host,
+                        ListenerTransport::Tcp,
+                    );
+                if conflict {
+                    anyhow::bail!(
+                        "{name} 与 {} 不能相同（{port} @ {host} / {}）",
+                        existing.name,
+                        existing.host
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// 启动前把明显不合理 / 互相冲突的配置挡下来。
 ///
 /// 这类错误往往要等很久才会表现为奇怪的运行时故障（比如面板端口和控制端口
@@ -1391,6 +1531,10 @@ fn validate(cfg: &ServerConfig) -> Result<()> {
     // WSL1 按上面的真实 bind 顺序判定，macOS/Linux 按通配覆盖判定，v6only=1
     // 的 BSD 只让 `::` 覆盖 IPv6。
     check_listener_collisions(&tcp_ports, ListenerTransport::Tcp)?;
+    // HTTP.sys 显式 URL 前缀在 Windows 上会先于 raw 监听 bind；它们省略在
+    // `tcp_ports` 构造处会让 `--check` 对冲突配置报绿、启动才在 raw bind 失败。
+    #[cfg(target_os = "windows")]
+    check_http_sys_explicit_prefix_collisions(cfg, &tcp_ports, frp_port)?;
     check_listener_collisions(&udp_ports, ListenerTransport::Udp)?;
     if cfg.max_total_conns > 0 && cfg.max_conns_per_client > cfg.max_total_conns {
         tracing::warn!(
@@ -1563,6 +1707,105 @@ mod tests {
     #[test]
     fn default_config_passes_validation() {
         assert!(validate(&cfg()).is_ok());
+    }
+
+    /// Round 27：CLI 覆盖必须能重新应用到“重新读盘”的文件配置上，否则无关
+    /// 编辑会把 CLI 的 dashboard 凭据 / log_level / bind 端口覆盖回文件值。
+    #[test]
+    fn cli_overrides_reapply_preserves_dashboard_auth_and_log_level() {
+        let cli = Cli::try_parse_from([
+            "nfrp-server",
+            "--dashboard-user",
+            "cliuser",
+            "--dashboard-pwd",
+            "clipw",
+            "--log-level",
+            "debug",
+            "--bind-port",
+            "7100",
+        ])
+        .expect("解析 CLI flags");
+        let file_before = ServerConfig {
+            bind_addr: "127.0.0.1".into(),
+            bind_port: Some(7000),
+            dashboard_port: Some(7500),
+            dashboard_user: "fileuser".into(),
+            dashboard_pwd: "filepw".into(),
+            log_level: "info".into(),
+            ..Default::default()
+        };
+        let mut live = file_before.clone();
+        apply_server_cli_flags(&mut live, &cli, false).expect("启动时应用 CLI flags");
+        assert_eq!(live.log_level, "debug");
+        assert_eq!(live.bind_port, Some(7100));
+        assert_eq!(
+            live.effective_dashboard_creds(),
+            ("cliuser".into(), "clipw".into())
+        );
+
+        // 模拟一次无关编辑后的文件：log_level / 凭据都仍与 CLI 覆盖不同。
+        let mut new = file_before;
+        new.log_level = "warn".into();
+        new.dashboard_user = "fileuser2".into();
+        new.dashboard_pwd = "filepw2".into();
+        reload_cli_overrides(&cli)(&mut new).expect("热重载时重新应用 CLI flags");
+        assert_eq!(new.log_level, "debug");
+        assert_eq!(new.bind_port, Some(7100));
+        assert_eq!(
+            new.effective_dashboard_creds(),
+            ("cliuser".into(), "clipw".into())
+        );
+
+        let auth = Arc::new(std::sync::RwLock::new(Some((
+            "cliuser".to_string(),
+            "clipw".to_string(),
+        ))));
+        let pending = nfrp_server::reload::apply_dynamic(&live, &new, None, &auth);
+        assert!(
+            pending.fields.is_empty(),
+            "CLI 覆盖下无关编辑不得误报需重启：{:?}",
+            pending.fields
+        );
+        assert!(pending.applied.is_empty());
+        assert_eq!(
+            auth.read().unwrap().clone(),
+            Some(("cliuser".to_string(), "clipw".to_string())),
+            "CLI 面板凭据不得被文件值覆盖"
+        );
+    }
+
+    /// Round 27：HTTP.sys 显式 URL 前缀会先占端口，必须与 raw TCP 监听做预检冲突。
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn http_sys_explicit_prefix_collides_with_raw_listeners_in_validate() {
+        let mut c = cfg();
+        c.bind_addr = "127.0.0.1".into();
+        c.metrics_server.addr = "127.0.0.1".into();
+        c.metrics_server.port = 7501;
+        c.http_sys.enable = true;
+        c.http_sys.http_url_prefixes = vec!["http://127.0.0.1:7501/".into()];
+        let e = validate(&c).expect_err("显式 HTTP.sys 前缀与 metricsServer 同号必须报冲突");
+        let e = e.to_string();
+        assert!(
+            e.contains("httpSys.httpUrlPrefixes") && e.contains("metricsServer.port"),
+            "冲突应点名两者：{e}"
+        );
+
+        // 通配前缀（+）同样会占住端口，即使 metrics 绑的是具体回环地址。
+        c.http_sys.http_url_prefixes = vec!["http://+:7501/".into()];
+        let e = validate(&c).expect_err("通配 HTTP.sys 前缀与 metricsServer 同号必须报冲突");
+        assert!(e.to_string().contains("metricsServer.port"), "{e}");
+
+        // 与同 scheme 的 vhostHTTPPort 同号是预期接管，不能误报。
+        let mut c = cfg();
+        c.bind_addr = "127.0.0.1".into();
+        c.vhost_http_port = Some(7502);
+        c.http_sys.http_url_prefixes = vec!["http://127.0.0.1:7502/".into()];
+        assert!(
+            validate(&c).is_ok(),
+            "同 scheme vhost 端口的 HTTP.sys 接管不应误报：{:?}",
+            validate(&c).err()
+        );
     }
 
     /// 官方 `frps verify -c <config>` 的 CLI 形状必须可用；它与 `--check`
@@ -4299,5 +4542,35 @@ port = 48363
             &mut out,
         );
         assert!(String::from_utf8_lossy(&out).contains("nfrp-server"));
+    }
+
+    #[test]
+    fn completion_关闭描述会改变输出() {
+        for shell in [
+            clap_complete::Shell::Bash,
+            clap_complete::Shell::Zsh,
+            clap_complete::Shell::Fish,
+        ] {
+            let mut with = Vec::new();
+            let mut cmd = Cli::command();
+            clap_complete::generate(shell, &mut cmd, "nfrp-server", &mut with);
+            let with = String::from_utf8_lossy(&with).into_owned();
+
+            let mut without = Vec::new();
+            let mut cmd = strip_completion_descriptions(Cli::command());
+            clap_complete::generate(shell, &mut cmd, "nfrp-server", &mut without);
+            if matches!(shell, clap_complete::Shell::Bash) {
+                // 与 main 分支保持一致：bash 静态生成器没有描述，靠标记区分。
+                without.extend_from_slice(
+                    b"\n# nfrp-server bash completion: descriptions disabled (--no-descriptions)\n",
+                );
+            }
+            let without = String::from_utf8_lossy(&without).into_owned();
+
+            assert_ne!(with, without, "{shell:?}");
+            if !matches!(shell, clap_complete::Shell::Bash) {
+                assert!(!without.contains("校验配置文件"), "{shell:?}");
+            }
+        }
     }
 }

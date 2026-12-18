@@ -26,6 +26,8 @@ use crate::http1;
 
 /// 返回 Prometheus 文本的闭包；server 用它导出业务指标，client 用它导出运行时指标。
 pub type MetricsHandler = Arc<dyn Fn() -> String + Send + Sync>;
+/// 可选的来源 IP 准入判定（server 传入 `[acl]` 判定；client 指标监听不接 ACL）。
+pub type MetricsAcl = Arc<dyn Fn(IpAddr) -> bool + Send + Sync>;
 
 const MAX_CONNS: usize = MAX_METRICS_CONNS;
 /// 指标监听的并发上限；HTTP.sys offload 路径复用同一数值。
@@ -50,6 +52,20 @@ pub async fn run_with_tls(
     metrics: Option<MetricsHandler>,
     tls: Option<TlsAcceptor>,
 ) {
+    run_with_tls_and_acl(listener, cfg, metrics, tls, None).await;
+}
+
+/// [`run_with_tls`] 的可选 ACL 版本；server 用它把 `[acl]` 也铺到 metricsServer。
+///
+/// 未通过 ACL 的连接与面板 raw listener 一样**静默关闭**（不返回 403，避免向
+/// 被拒来源暴露端口用途）；ACL 判定先于并发闸门与 Host/Origin 校验。
+pub async fn run_with_tls_and_acl(
+    listener: TcpListener,
+    cfg: Arc<MetricsServerConfig>,
+    metrics: Option<MetricsHandler>,
+    tls: Option<TlsAcceptor>,
+    acl: Option<MetricsAcl>,
+) {
     let local = listener.local_addr().ok();
     let addr = local
         .map(|a| a.to_string())
@@ -73,6 +89,13 @@ pub async fn run_with_tls(
     loop {
         match listener.accept().await {
             Ok((stream, peer)) => {
+                if let Some(allowed) = &acl {
+                    if !allowed(peer.ip()) {
+                        debug!(%peer, "指标服务数据面 IP 访问控制拒绝");
+                        drop(stream);
+                        continue;
+                    }
+                }
                 let Ok(permit) = gate.clone().try_acquire_owned() else {
                     debug!(%peer, limit = MAX_CONNS, "指标服务并发连接已满，直接关闭");
                     drop(stream);

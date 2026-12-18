@@ -131,12 +131,31 @@ fn https_tls_acceptor(
 }
 
 /// 启动主循环时可选的附加信息（只有二进制入口会填，集成测试用默认值）。
-#[derive(Default)]
 pub struct ServeExtras {
     /// 配置文件路径：填了才会启用热重载。
     pub config_path: Option<PathBuf>,
     /// 日志热重载句柄：填了才能热改 `log_level`。
     pub log_handle: Option<nfrp_common::util::LogFilterHandle>,
+    /// 启动时的 `--strict-config` 模式：热重载重读配置文件时必须沿用同一口径。
+    pub strict_config: bool,
+    /// 启动 CLI 覆盖的重新应用函数：热重载 diff 前把它应用到新读到的文件配置，
+    /// 保证 CLI 优先级（面板凭据、`--log-level` 和其它启动 flag）不会因一次
+    /// 无关编辑而丢失。
+    pub cli_overrides: Option<crate::reload::CliOverrideReapply>,
+}
+
+impl Default for ServeExtras {
+    fn default() -> Self {
+        Self {
+            config_path: None,
+            log_handle: None,
+            // 与 CLI 的 `--strict-config` 默认值（true）一致；直接调用
+            // `serve_with(..., ServeExtras::default())` 的嵌入方不能因为默认值
+            // 变成 false 而悄悄放宽未知字段校验。
+            strict_config: true,
+            cli_overrides: None,
+        }
+    }
 }
 
 /// 启动服务端主循环（含 HTTP/HTTPS vhost 端口），直到收到退出信号。
@@ -270,6 +289,23 @@ impl StartupTasks {
     #[cfg(feature = "ssh_gateway")]
     fn track(&mut self, handle: tokio::task::JoinHandle<()>) {
         self.0.push(handle);
+    }
+
+    /// Explicitly abort and join every startup task.
+    ///
+    /// `Drop` 只能发出 `abort()`（异步取消），不能等待任务真正 drop 它们持有的
+    /// 监听器。初始化失败 / 正常退出路径都必须在返回前调用本方法：否则
+    /// `serve_on_with` 返回 `Err` 时，刚打开的 vhost 或 HTTP.sys URL 可能仍被
+    /// 已 abort 但尚未 poll 的任务占用，调用方立即重试就会撞 EADDRINUSE /
+    /// WSAEACCES。
+    async fn shutdown(&mut self) {
+        let handles = std::mem::take(&mut self.0);
+        for handle in &handles {
+            handle.abort();
+        }
+        for handle in handles {
+            let _ = handle.await;
+        }
     }
 }
 
@@ -644,8 +680,25 @@ pub async fn serve_on_with(
     registry: Arc<Registry>,
     extras: ServeExtras,
 ) -> Result<()> {
-    let addr = listener.local_addr().context("取不到监听地址")?;
     let mut tasks = StartupTasks::default();
+    let outcome = serve_on_with_tasks(listener, cfg, registry, extras, &mut tasks).await;
+    // 初始化失败（`?` 提前返回）和正常退出都必须等监听任务真正停止后再返回：
+    // `StartupTasks::drop` 的 `abort()` 只是异步取消，不能保证 socket / HTTP.sys
+    // URL 已释放。放在这里统一收口，覆盖所有早退路径。
+    tasks.shutdown().await;
+    outcome
+}
+
+/// `serve_on_with` 的主体；启动期任务句柄放进调用方持有的 [`StartupTasks`]，
+/// 由外层在返回前显式 abort + join（见 [`StartupTasks::shutdown`]）。
+async fn serve_on_with_tasks(
+    listener: TcpListener,
+    cfg: Arc<ServerConfig>,
+    registry: Arc<Registry>,
+    extras: ServeExtras,
+    tasks: &mut StartupTasks,
+) -> Result<()> {
+    let addr = listener.local_addr().context("取不到监听地址")?;
     // 池超时清理不能依赖“下一次 submit 恰好到来”：静默的客户端会让超时
     // 空闲工作连接及其 fd 滞留到下一次流量。
     {
@@ -738,7 +791,13 @@ pub async fn serve_on_with(
                 raw
             )
         })?;
-        let endpoint = frp::quic::listen_with_alpn(&addr, nfrp_common::nlink::ALPN).await?;
+        let quic_opts = frp::quic::QuicTransportOptions::from_secs(
+            cfg.quic_keepalive_period,
+            cfg.quic_max_idle_timeout,
+            cfg.quic_max_incoming_streams,
+        );
+        let endpoint =
+            frp::quic::listen_with_options(&addr, nfrp_common::nlink::ALPN, quic_opts).await?;
         info!(
             addr = %endpoint.local_addr().map(|a| a.to_string()).unwrap_or_else(|_| addr.to_string()),
             alpn = "nfrp-nlink",
@@ -842,6 +901,10 @@ pub async fn serve_on_with(
     #[cfg(not(target_os = "windows"))]
     let http_sys_wanted = false;
     let mut main_mux = MainPortMux::default();
+    // Windows HTTP.sys：graceful shutdown 时要在 `StartupTasks::drop` 的 abort
+    // 之前先排空在途请求（startup.rs 末尾主循环返回后调用 drain_and_shutdown）。
+    #[cfg(target_os = "windows")]
+    let mut http_sys_bounds: Vec<std::sync::Arc<super::http_sys::HttpSysBound>> = Vec::new();
     if vhost_ports.iter().any(|(port, _)| port.is_some()) || http_sys_wanted {
         let table = Arc::new(VhostTable::default());
         registry.attach_vhosts(table.clone());
@@ -864,7 +927,7 @@ pub async fn serve_on_with(
         let mut http_sys_https_ports: Vec<u16> = Vec::new();
         #[cfg(target_os = "windows")]
         if http_sys_wanted {
-            let bound = super::http_sys::start(
+            let bound = std::sync::Arc::new(super::http_sys::start(
                 &cfg,
                 &registry,
                 table.clone(),
@@ -872,10 +935,11 @@ pub async fn serve_on_with(
                 addr.port(),
                 mux_http,
                 mux_https,
-            );
+            ));
             http_sys_http_ports = bound.http_ports.clone();
             http_sys_https_ports = bound.https_ports.clone();
             if !bound.http_ports.is_empty() || !bound.https_ports.is_empty() {
+                http_sys_bounds.push(std::sync::Arc::clone(&bound));
                 tasks.spawn(async move {
                     let _keep_bound = bound;
                     std::future::pending::<()>().await;
@@ -1015,16 +1079,17 @@ pub async fn serve_on_with(
         let tls_acceptor = https_tls_acceptor(cfg.web_tls(), "加载面板 HTTPS 证书失败")?;
         #[cfg(target_os = "windows")]
         let offloaded = if cfg.http_sys.enable && tls_acceptor.is_none() {
-            let bound = super::http_sys::start_dashboard(
+            let bound = std::sync::Arc::new(super::http_sys::start_dashboard(
                 &cfg,
                 &registry,
                 dashboard_auth.clone(),
                 dash_host,
                 dport,
                 main_port,
-            );
+            ));
             let active = bound.has_queues();
             if active {
+                http_sys_bounds.push(std::sync::Arc::clone(&bound));
                 tasks.spawn(async move {
                     let _keep_bound = bound;
                     std::future::pending::<()>().await;
@@ -1062,6 +1127,8 @@ pub async fn serve_on_with(
                 cfg.clone(),
                 extras.log_handle.clone(),
                 dashboard_auth.clone(),
+                extras.strict_config,
+                extras.cli_overrides.clone(),
             ));
         } else {
             warn!("配置了 hot_reload 但没有传入配置文件路径，已跳过");
@@ -1120,7 +1187,12 @@ pub async fn serve_on_with(
         let qaddr = util::resolve_addr(&format!("{}:{}", cfg.bind_addr, qport))
             .await
             .with_context(|| format!("解析 QUIC 地址 {}:{} 失败", cfg.bind_addr, qport))?;
-        let endpoint = frp::quic::listen(&qaddr)
+        let quic_opts = frp::quic::QuicTransportOptions::from_secs(
+            cfg.quic_keepalive_period,
+            cfg.quic_max_idle_timeout,
+            cfg.quic_max_incoming_streams,
+        );
+        let endpoint = frp::quic::listen_with_options(&qaddr, frp::quic::ALPN, quic_opts)
             .await
             .with_context(|| format!("监听 QUIC {qaddr} 失败"))?;
         info!(
@@ -1224,16 +1296,17 @@ pub async fn serve_on_with(
         });
         #[cfg(target_os = "windows")]
         let offloaded = if cfg.http_sys.enable && tls_acceptor.is_none() {
-            let bound = super::http_sys::start_metrics(
+            let bound = std::sync::Arc::new(super::http_sys::start_metrics(
                 &cfg,
                 &registry,
                 Some(metrics.clone()),
                 ms_addr,
                 ms.port,
                 main_port,
-            );
+            ));
             let active = bound.has_queues();
             if active {
+                http_sys_bounds.push(std::sync::Arc::clone(&bound));
                 tasks.spawn(async move {
                     let _keep_bound = bound;
                     std::future::pending::<()>().await;
@@ -1249,11 +1322,27 @@ pub async fn serve_on_with(
             let listener = TcpListener::bind(addr)
                 .await
                 .with_context(|| format!("监听 metricsServer {addr} 失败（端口可能被占用）"))?;
-            tasks.spawn(nfrp_common::metrics_http::run_with_tls(
+            // metricsServer 同样生效 `[acl]`；HTTP.sys offload 路径在 bridge 里
+            // 已检查 ACL，这里覆盖 raw 监听的回退路径。
+            let acl_registry = registry.clone();
+            let metrics_acl: nfrp_common::metrics_http::MetricsAcl =
+                Arc::new(move |ip| match acl_registry.security().check_ip(ip) {
+                    Ok(()) => true,
+                    Err(reason) => {
+                        acl_registry.audit().record(
+                            crate::audit::AuditEvent::new(crate::audit::kind::LOGIN_DENIED, false)
+                                .ip(ip.to_string())
+                                .detail(format!("{reason}（metricsServer 数据面）")),
+                        );
+                        false
+                    }
+                });
+            tasks.spawn(nfrp_common::metrics_http::run_with_tls_and_acl(
                 listener,
                 Arc::new(ms),
                 Some(metrics),
                 tls_acceptor,
+                Some(metrics_acl),
             ));
         }
     }
@@ -1262,14 +1351,26 @@ pub async fn serve_on_with(
     // EMFILE / WSAECONNRESET 会让 `serve_on_with` 返回 Err，`StartupTasks::drop`
     // 随即 abort 掉 vhost / QUIC / KCP / 面板 / SSH 全部监听器，整个进程退出。
     // 与其它监听循环一致：记日志、有界指数退避、继续监听。
-    serve_main_accept_loop_with(
+    let result = serve_main_accept_loop_with(
         || listener.accept(),
         cfg,
         registry,
         main_mux,
         util::shutdown_signal(),
     )
-    .await
+    .await;
+    // HTTP.sys：正常退出（Ctrl+C）时先停派发、等在途请求完成再关闭队列；
+    // 否则 `StartupTasks::drop` 的 abort 会直接 `HttpSysQueue::shutdown()`，
+    // 而 `HttpShutdownRequestQueue` 会取消已经收到的请求。
+    #[cfg(target_os = "windows")]
+    if !http_sys_bounds.is_empty() {
+        let _ = super::http_sys::drain_and_shutdown(
+            &http_sys_bounds,
+            std::time::Duration::from_secs(5),
+        )
+        .await;
+    }
+    result
 }
 
 /// 主控制端口的 accept 循环本体（`accept` 参数化以便测试注入瞬时错误）。
@@ -2637,5 +2738,99 @@ mod tests {
         let mut disabled = cfg;
         disabled.vnet_port = None;
         preflight(&disabled).expect("未启用 vnet 端口时应放行");
+    }
+
+    fn free_tcp_port_for_startup_test(exclude: u16) -> u16 {
+        loop {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral");
+            let p = l.local_addr().expect("local_addr").port();
+            if p != exclude {
+                return p;
+            }
+        }
+    }
+
+    fn init_failure_cfg(
+        vhost_port: u16,
+        blocked_metrics_port: u16,
+        http_sys: bool,
+    ) -> ServerConfig {
+        ServerConfig {
+            bind_addr: "127.0.0.1".into(),
+            vhost_http_port: Some(vhost_port),
+            http_sys: nfrp_common::config::HttpSysConfig {
+                enable: http_sys,
+                ..Default::default()
+            },
+            metrics_server: nfrp_common::config::MetricsServerConfig {
+                addr: "127.0.0.1".into(),
+                port: blocked_metrics_port,
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    /// Round 27：`serve_on_with` 在初始化中途失败时，必须在返回 `Err` 前真正
+    /// abort + join 已 spawn 的监听任务。旧实现只调用 `JoinHandle::abort()`，
+    /// 返回后 vhost 端口仍可能被尚未 poll 的旧任务占用。
+    #[tokio::test]
+    async fn init_failure_releases_open_listeners_before_returning() {
+        let main = TcpListener::bind("127.0.0.1:0").await.expect("bind main");
+        let main_port = main.local_addr().expect("main addr").port();
+        let vhost_port = free_tcp_port_for_startup_test(main_port);
+        // Occupy metricsServer's port so startup fails *after* the vhost listener
+        // has been spawned and is owned by a StartupTasks handle.
+        let blocker = std::net::TcpListener::bind("127.0.0.1:0").expect("bind metrics blocker");
+        let metrics_port = blocker.local_addr().expect("metrics addr").port();
+        let cfg = init_failure_cfg(vhost_port, metrics_port, false);
+
+        let result = serve_on_with(
+            main,
+            Arc::new(cfg),
+            Arc::new(Registry::unlimited()),
+            ServeExtras::default(),
+        )
+        .await;
+        assert!(result.is_err(), "metricsServer 端口被占用时启动应失败");
+
+        // Must be free synchronously on return; no yield/sleep is allowed here.
+        let rebound = TcpListener::bind(("127.0.0.1", vhost_port))
+            .await
+            .expect("serve_on_with 返回 Err 前必须释放已打开的 vhost 监听器");
+        drop(rebound);
+        drop(blocker);
+    }
+
+    /// Round 27：Windows HTTP.sys URL 绑定也必须随初始化失败释放，不能只等
+    ///  keeper 的异步 abort drop 之后才 release。
+    #[cfg(target_os = "windows")]
+    #[tokio::test]
+    async fn init_failure_releases_http_sys_urls_before_returning() {
+        let main = TcpListener::bind("127.0.0.1:0").await.expect("bind main");
+        let main_port = main.local_addr().expect("main addr").port();
+        let vhost_port = free_tcp_port_for_startup_test(main_port);
+        let blocker = std::net::TcpListener::bind("127.0.0.1:0").expect("bind metrics blocker");
+        let metrics_port = blocker.local_addr().expect("metrics addr").port();
+        let cfg = init_failure_cfg(vhost_port, metrics_port, true);
+
+        let result = serve_on_with(
+            main,
+            Arc::new(cfg),
+            Arc::new(Registry::unlimited()),
+            ServeExtras::default(),
+        )
+        .await;
+        assert!(result.is_err(), "metricsServer 端口被占用时启动应失败");
+
+        // If HTTP.sys took the port (auto prefix http://127.0.0.1:vhost_port/),
+        // its URL group must already be unregistered; otherwise a raw bind fails
+        // with WSAEACCES/10013. If HTTP.sys was unavailable and raw fallback was
+        // used, this also verifies the raw listener was joined.
+        let rebound = TcpListener::bind(("127.0.0.1", vhost_port))
+            .await
+            .expect("HTTP.sys URL / raw listener must be released before Err return");
+        drop(rebound);
+        drop(blocker);
     }
 }

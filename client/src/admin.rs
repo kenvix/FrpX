@@ -55,10 +55,14 @@ use crate::cli::{AdminArgs, ReloadArgs, VerifyArgs};
 /// 本项目**此前已因"假绿灯"栽过一次**：`reject_unimplemented_plugin` 的注释里
 /// 写着 `frpc verify` 对着未实现的插件回"配置校验通过"，用户拿绿灯上线、
 /// 全量连接才逐个失败。
-pub(crate) fn cmd_verify(a: &VerifyArgs, allow_unsafe: &[String], strict: bool) -> Result<()> {
+pub(crate) fn cmd_verify(
+    a: &VerifyArgs,
+    allow_unsafe: &[String],
+    strict: bool,
+    root_config: Option<&std::path::Path>,
+) -> Result<()> {
     let path = a
-        .config
-        .clone()
+        .effective_config(root_config)
         .unwrap_or_else(|| default_config_path("client.toml"));
     if !path.exists() {
         bail!("配置文件不存在：{}", path.display());
@@ -280,8 +284,12 @@ fn load_admin_cfg_path(
     Ok((cfg, base))
 }
 
-fn load_admin_cfg(a: &AdminArgs, strict: bool) -> Result<(ClientConfig, String)> {
-    load_admin_cfg_path(a.config.clone(), strict)
+fn load_admin_cfg(
+    a: &AdminArgs,
+    root_config: Option<&std::path::Path>,
+    strict: bool,
+) -> Result<(ClientConfig, String)> {
+    load_admin_cfg_path(a.effective_config(root_config), strict)
 }
 
 fn admin_headers(cfg: &ClientConfig, csrf: bool) -> Vec<(String, String)> {
@@ -305,8 +313,12 @@ fn header_refs(h: &[(String, String)]) -> Vec<(&str, &str)> {
 }
 
 /// `status` 子命令：打印运行中客户端的状态（走本地管理界面 API）。
-pub(crate) async fn cmd_status(a: &AdminArgs, strict: bool) -> Result<()> {
-    let (cfg, base) = load_admin_cfg(a, strict)?;
+pub(crate) async fn cmd_status(
+    a: &AdminArgs,
+    strict: bool,
+    root_config: Option<&std::path::Path>,
+) -> Result<()> {
+    let (cfg, base) = load_admin_cfg(a, root_config, strict)?;
     let url = format!("{base}/api/status");
     let headers = admin_headers(&cfg, false);
     let opts = nfrp_common::httpc::Options {
@@ -324,8 +336,12 @@ pub(crate) async fn cmd_status(a: &AdminArgs, strict: bool) -> Result<()> {
 }
 
 /// `stop` 子命令：让运行中的客户端退出（走本地管理界面 API）。
-pub(crate) async fn cmd_stop(a: &AdminArgs, strict: bool) -> Result<()> {
-    let (cfg, base) = load_admin_cfg(a, strict)?;
+pub(crate) async fn cmd_stop(
+    a: &AdminArgs,
+    strict: bool,
+    root_config: Option<&std::path::Path>,
+) -> Result<()> {
+    let (cfg, base) = load_admin_cfg(a, root_config, strict)?;
     let url = format!("{base}/api/stop");
     let headers = admin_headers(&cfg, true);
     let opts = nfrp_common::httpc::Options {
@@ -406,10 +422,7 @@ pub(crate) async fn cmd_reload(
     root_config: Option<&std::path::Path>,
     strict: bool,
 ) -> Result<()> {
-    let path = a
-        .config
-        .clone()
-        .or_else(|| root_config.map(std::path::Path::to_path_buf));
+    let path = a.effective_config(root_config);
     let (cfg, base) = load_admin_cfg_path(path, strict)?;
     let timeout = parse_api_timeout(&a.api_timeout)?;
     let url = format!("{base}/api/reload?strictConfig={strict}");
@@ -470,6 +483,20 @@ mod tests {
         // 默认 addr 就是 127.0.0.1
         assert_eq!(cfg.web_server.addr, "127.0.0.1");
         assert!(check_web_server_is_safe(&cfg).is_ok());
+    }
+
+    /// `verify` 与其它子命令一样接受写在子命令前面的根级 `-c`；不能偷偷
+    /// 回落到 cwd 的 `client.toml`。
+    #[test]
+    fn verify_使用根级_config_回落() {
+        let dir = std::env::temp_dir().join(format!("nfrp-root-config-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("frpc.toml");
+        std::fs::write(&path, "serverAddr = \"127.0.0.1\"\n").unwrap();
+        let args = VerifyArgs { config: None };
+        cmd_verify(&args, &[], true, Some(&path)).expect("根级 -c 应被子命令使用");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

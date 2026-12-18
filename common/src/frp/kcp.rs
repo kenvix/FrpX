@@ -18,10 +18,19 @@
 //!
 //! ## 实现范围
 //!
-//! 这是 `ikcp` / `kcp-go` 的精简移植，**只做 Rust 侧两端都用得到的部分**：
-//! 分片与重组、UNA + ACK、快速重传、RTO 计算、窗口探测。
-//! 没做 FEC（kcp-go 里也是可选）和流控的 `nocwnd` 之外的调优开关。
-//! 两端都是 nfrp，所以不需要与 kcp-go 的字节流严格对齐。
+//! KCP 状态机是 `ikcp` / `kcp-go` 的精简移植：分片与重组、UNA + ACK、快速重传、
+//! RTO 计算、窗口探测。
+//!
+//! **FEC 线格式**对齐 kcp-go v5.6.73 的 10 数据分片 + 3 校验分片 Reed-Solomon
+//! 编码（见 [`super::kcp_fec`]）。官方 frp v0.72.1 的 KCP 传输两侧都开了 FEC
+//! （`pkg/util/net/kcp.go` 的 `ListenWithOptions(addr, nil, 10, 3)`、客户端
+//! golib `DialWithOptions(addr, nil, 10, 3)`），所以这里必须同样包一层，才能
+//! 与官方 frpc / frps 互通。
+//!
+//! 其余参数也跟随官方：KCP MTU 取 1350（含 8 字节 FEC 头，对应 kcp-go
+//! `SetMtu(1350)`；纯 KCP 部分为 1342），nodelay `(1, 20, 2, 1)`。接收侧同时
+//! 放行不带 FEC 头的裸 KCP 数据报（与 kcp-go `kcpInput` 的 default 分支一致）；
+//! 这是兼容旧 NFRP 报文 / 测试构造裸包的降级路径，新版发出的一律是 FEC 包。
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -37,6 +46,7 @@ use tokio::{
     time::interval,
 };
 
+use crate::frp::kcp_fec::{self, FecDecoder, FecEncoder, FecPayload};
 use crate::util::RateLimited;
 
 // ---------------------------------------------------------------------------
@@ -60,11 +70,22 @@ const IKCP_WND_RCV: u32 = 128;
 const IKCP_MTU_DEF: usize = 1400;
 const IKCP_INTERVAL: u32 = 10;
 const IKCP_OVERHEAD: usize = 24;
-const IKCP_FASTACK_LIMIT: u32 = 5;
+/// 官方 `SetNoDelay(1, 20, 2, 1)` 的 fastresend 阈值（数据面 / 测试共用）。
+const IKCP_FASTACK_LIMIT: u32 = 2;
+/// 官方 `SetNoDelay` 的 interval（毫秒）。
+const KCP_GO_INTERVAL: u32 = 20;
 const IKCP_THRESH_INIT: u32 = 2;
 const IKCP_THRESH_MIN: u32 = 2;
 const IKCP_PROBE_INIT: u32 = 7000;
 const IKCP_PROBE_LIMIT: u32 = 120_000;
+
+/// 官方 frp 的 KCP UDP 载荷上限（`kcpConn.SetMtu(1350)`）。
+///
+/// 注意 kcp-go 的 `SetMtu` 会先减掉 `headerSize`（这里就是 8 字节 FEC 头），
+/// 所以纯 KCP 部分是 [`KCP_MTU`]，发出的数据报最大才是 1350 字节。
+const KCP_WIRE_MTU: usize = 1350;
+/// 交给 `Kcp` 状态机的 MTU（`KCP_WIRE_MTU - FEC_HEADER_SIZE_PLUS2` = 1342）。
+const KCP_MTU: usize = KCP_WIRE_MTU - kcp_fec::FEC_HEADER_SIZE_PLUS2;
 
 /// KCP **接收侧**单条消息的大小上限。
 ///
@@ -891,10 +912,13 @@ impl KcpStream {
         reader: Option<tokio::task::JoinHandle<()>>,
         on_drop: Option<Box<dyn FnOnce() + Send>>,
     ) -> Self {
-        let mut kcp = Kcp::new(conv, IKCP_MTU_DEF);
-        kcp.set_nodelay(true, IKCP_INTERVAL, IKCP_FASTACK_LIMIT);
+        // 与官方一致的参数：MTU 1350（含 8 字节 FEC 头）、nodelay(1, 20, 2, 1)。
+        let mut kcp = Kcp::new(conv, KCP_MTU);
+        kcp.set_nodelay(true, KCP_GO_INTERVAL, IKCP_FASTACK_LIMIT);
+        let mut fec = FecDecoder::new();
+        let mut fec_encoder = FecEncoder::new();
         if let Some(pkt) = first {
-            let _ = kcp.input(&pkt);
+            let _ = feed_datagram(&mut kcp, &mut fec, &pkt);
         }
         let cands: Vec<std::net::SocketAddr> = candidates.to_vec();
         let fallback: std::net::SocketAddr = "127.0.0.1:0".parse().expect("硬编码地址必然合法");
@@ -910,7 +934,7 @@ impl KcpStream {
             let mut last_switch = std::time::Instant::now();
             loop {
                 // 先把 KCP 想发的东西全发出去
-                pump(&mut kcp, &sock, &peer).await;
+                pump(&mut kcp, &mut fec_encoder, &sock, &peer).await;
                 tokio::select! {
                     Some(data) = net_rx.recv() => {
                         if kcp.send(&data) == 0 { continue; }
@@ -933,7 +957,11 @@ impl KcpStream {
                         } else {
                             continue;
                         }
-                        if kcp.input(&data).is_err() { continue; }
+                        // FEC 数据分片直接交给 KCP；校验分片可能触发 RS 恢复，
+                        // 恢复出的 KCP 报文也在这里一并喂进去。裸 KCP 原样放行。
+                        if feed_datagram(&mut kcp, &mut fec, &data) == 0 {
+                            continue;
+                        }
                         while let Some(msg) = kcp.recv() {
                             if app_tx.send(Bytes::from(msg)).is_err() { return; }
                         }
@@ -955,7 +983,7 @@ impl KcpStream {
                 }
                 // 应用数据 / ACK 都要尽快落地，不等下一个 tick
                 kcp.update(ms_since(&start));
-                pump(&mut kcp, &sock, &peer).await;
+                pump(&mut kcp, &mut fec_encoder, &sock, &peer).await;
                 while let Some(msg) = kcp.recv() {
                     if app_tx.send(Bytes::from(msg)).is_err() {
                         return;
@@ -1158,8 +1186,12 @@ impl KcpListener {
                 }
                 continue;
             }
-            // 新会话：conv 由发起方定，从报文头读出来照抄即可
-            let conv = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
+            // 新会话：conv 由发起方定。FEC 数据分片的 conv 在 8 字节 FEC 头
+            // 之后（kcp-go `Listener.packetInput` 同样从那里取），裸 KCP 则
+            // 直接是前 4 字节。
+            let Some(conv) = conversation_id(&buf[..n]) else {
+                continue;
+            };
             let (tx, rx) = mpsc::unbounded_channel();
             {
                 let mut g = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
@@ -1238,10 +1270,70 @@ fn ms_since(start: &std::time::Instant) -> u32 {
     start.elapsed().as_millis() as u32
 }
 
-async fn pump(kcp: &mut Kcp, sock: &UdpSocket, peer: &std::net::SocketAddr) {
+/// 从一条新会话的首个 UDP 数据报里取 conv（对齐 kcp-go `Listener.packetInput`）。
+///
+/// * FEC 数据分片 / OOB：conv 位于 8 字节 FEC 头之后；
+/// * FEC 校验分片单独到达时没有 conv（官方也会丢掉这种首包）；
+/// * 裸 KCP：conv 就是最前面的 4 字节。
+fn conversation_id(pkt: &[u8]) -> Option<u32> {
+    match kcp_fec::flag_of(pkt) {
+        Some(kcp_fec::TYPE_DATA) => {
+            let body = pkt.get(kcp_fec::FEC_HEADER_SIZE_PLUS2..)?;
+            // 与 kcp-go 一样，数据分片至少要带得下一个完整 KCP 头才建会话。
+            if body.len() < HEADER {
+                return None;
+            }
+            Some(u32::from_le_bytes(body[..4].try_into().ok()?))
+        }
+        Some(kcp_fec::TYPE_OOB) => {
+            // OOB 只要求 conv（4 字节）；NFRP 不发送 OOB，但别把合法首包挡掉。
+            let body = pkt.get(kcp_fec::FEC_HEADER_SIZE_PLUS2..)?;
+            if body.len() < 4 {
+                return None;
+            }
+            Some(u32::from_le_bytes(body[..4].try_into().ok()?))
+        }
+        Some(kcp_fec::TYPE_PARITY) => None,
+        _ => {
+            if pkt.len() < HEADER {
+                return None;
+            }
+            Some(u32::from_le_bytes(pkt[..4].try_into().ok()?))
+        }
+    }
+}
+
+/// 一条 UDP 载荷经过 FEC 解码后，把直接数据 / 恢复出的数据喂给 KCP。
+///
+/// 返回成功喂入的 KCP 报文数（0 可能只是收到了待凑组的校验分片）。
+fn feed_datagram(kcp: &mut Kcp, fec: &mut FecDecoder, datagram: &[u8]) -> usize {
+    let decoded = fec.decode(datagram);
+    let mut accepted = 0usize;
+    let mut feed = |packet: &[u8]| {
+        if kcp.input(packet).is_ok() {
+            accepted += 1;
+        }
+    };
+    match decoded.payload {
+        FecPayload::Raw(packet) | FecPayload::Data(packet) => feed(packet),
+        FecPayload::None => {}
+    }
+    for shard in &decoded.recovered {
+        if let Some(packet) = kcp_fec::recovered_payload(shard) {
+            feed(packet);
+        }
+    }
+    accepted
+}
+
+async fn pump(kcp: &mut Kcp, fec: &mut FecEncoder, sock: &UdpSocket, peer: &std::net::SocketAddr) {
     while let Some(pkt) = kcp.out.pop_front() {
-        if sock.send_to(&pkt, peer).await.is_err() {
-            break;
+        // 每个 KCP 数据报包成 FEC 数据分片；每满 10 个数据分片还会追加 3 个
+        // 校验分片。数据分片先发，校验分片随后（与 kcp-go 的发送顺序一致）。
+        for wire in fec.encode(&pkt) {
+            if sock.send_to(&wire, peer).await.is_err() {
+                return;
+            }
         }
     }
 }
@@ -2049,5 +2141,53 @@ mod tests {
             });
         }
         assert_eq!(s.recv().as_deref(), Some(&b"hello world"[..]));
+    }
+
+    /// FEC 层 + KCP 状态机的联动：丢一个数据分片时，同组校验分片当场恢复，
+    /// **不需要**等 KCP 的 RTO 重传 —— 这里时间完全不前进，重传根本不会触发。
+    #[test]
+    fn fec_recovers_lost_data_shard_into_kcp_without_retransmission() {
+        let conv = 0x1234_5678;
+        let mut a = Kcp::new(conv, KCP_MTU);
+        let mut b = Kcp::new(conv, KCP_MTU);
+        a.set_nodelay(true, 20, 2);
+        b.set_nodelay(true, 20, 2);
+
+        let messages: Vec<Vec<u8>> = (0..10).map(|i| vec![i as u8 + 1; 8]).collect();
+        for m in &messages {
+            assert_eq!(a.send(m), m.len());
+        }
+        a.flush_now(0);
+        assert_eq!(a.out.len(), 10, "10 条小消息应产生 10 个 PUSH 数据报");
+
+        let mut enc = FecEncoder::new();
+        let mut wire = Vec::new();
+        for kcp_pkt in a.out.drain(..) {
+            wire.extend(enc.encode(&kcp_pkt));
+        }
+        assert_eq!(wire.len(), 13, "10 个数据分片 + 3 个校验分片");
+        assert_eq!(kcp_fec::flag_of(&wire[0]), Some(kcp_fec::TYPE_DATA));
+        assert_eq!(kcp_fec::flag_of(&wire[10]), Some(kcp_fec::TYPE_PARITY));
+
+        // 丢掉 seqid=3 的数据分片（第 4 个）。其余 12 个（9 数据 + 3 校验）
+        // 到达后应当恢复出缺失分片并交给 KCP。
+        let mut dec = FecDecoder::new();
+        let mut accepted = 0usize;
+        for (i, pkt) in wire.iter().enumerate() {
+            if i == 3 {
+                continue;
+            }
+            accepted += feed_datagram(&mut b, &mut dec, pkt);
+        }
+        assert_eq!(
+            accepted, 10,
+            "9 个直接数据分片 + 1 个恢复分片应恰好喂入 10 个"
+        );
+
+        let mut got = Vec::new();
+        while let Some(m) = b.recv() {
+            got.push(m);
+        }
+        assert_eq!(got, messages, "FEC 恢复后 10 条消息必须按序完整送达");
     }
 }
