@@ -1017,7 +1017,11 @@ impl TunnelCmd {
             return self.proxy_name.trim().to_string();
         }
         let suffix = run_id.rsplit('_').next().unwrap_or(run_id);
-        let short = &suffix[..suffix.len().min(8)];
+        // run_id 与普通控制握手同口径（`validate_run_id`）允许可打印的非 ASCII
+        // UTF-8，长度上限按字节算。这里不能按字节下标切片：第 8 个字节可能
+        // 落在多字节字符内部（如 `ssh-测试` 的 7..10），直接 panic。按字符
+        // 截断既保证 UTF-8 边界安全，也让 ASCII run_id 的默认名保持不变。
+        let short: String = suffix.chars().take(8).collect();
         format!("sshtunnel-{}-{short}", self.proxy_type)
     }
 
@@ -1670,6 +1674,82 @@ mod tests {
         );
     }
 
+    /// Round 21 verify：Login 插件把 run_id 改写成多字节 UTF-8，且客户端
+    /// 没传 `--proxy_name`（走默认命名）时，SSH 隧道必须正常注册，不能因为
+    /// 默认代理名的字节切片而 panic / 让整个进程 abort。
+    #[tokio::test]
+    async fn ssh_login_plugin_non_ascii_run_id_uses_default_proxy_name() {
+        const RUN_ID: &str = "ssh-测试";
+        let plugin = spawn_http_plugin(|req| {
+            if req["op"] == plugin::OP_LOGIN {
+                let mut content = req["content"].clone();
+                content["run_id"] = serde_json::json!(RUN_ID);
+                serde_json::json!({
+                    "reject": false,
+                    "reject_reason": "",
+                    "unchange": false,
+                    "content": content,
+                })
+            } else {
+                serde_json::json!({
+                    "reject": false,
+                    "reject_reason": "",
+                    "unchange": true,
+                    "content": null,
+                })
+            }
+        })
+        .await;
+        let (mut cfg, _, _) = ssh_test_gateway_cfg();
+        cfg.http_plugins = vec![http_plugin_cfg(
+            "ssh-login-unicode",
+            &plugin,
+            &[plugin::OP_LOGIN],
+        )];
+        let registry = Arc::new(Registry::unlimited());
+        registry.set_plugins(Arc::new(
+            PluginManager::from_config(&cfg.http_plugins).expect("测试插件配置"),
+        ));
+        let (port, key_path, server) = start_gateway_with(cfg, registry.clone()).await;
+        let proxy_port = unused_tcp_port();
+
+        // 不传 --proxy_name：走 `TunnelCmd::proxy_name` 的默认命名分支。
+        let (_ssh, _channel) = exec_ssh_tunnel(
+            port,
+            proxy_port,
+            format!("tcp --remote_port {proxy_port} -u alice --token test-token"),
+        )
+        .await;
+        let registered = wait_until(Duration::from_secs(5), || {
+            registry.client(RUN_ID).is_some_and(|c| c.proxy_count() > 0)
+        })
+        .await;
+        let clients = registry.clients();
+        let requests = plugin.requests();
+        server.abort();
+        let _ = std::fs::remove_file(&key_path);
+
+        assert!(
+            registered,
+            "非 ASCII run_id + 默认代理名应注册成功（旧实现会在 tunnel 任务里 panic）：{clients:?}"
+        );
+        assert_eq!(clients.len(), 1, "只应登记一个虚拟客户端");
+        assert_eq!(clients[0].user, "alice");
+        assert_eq!(clients[0].run_id, RUN_ID, "Login 插件改写的 run_id 应生效");
+        // `ssh-测试` 只有 6 个字符，按字符截断后完整保留（不是按字节取 8）。
+        assert_eq!(
+            clients[0].proxies,
+            vec!["alice.sshtunnel-tcp-ssh-测试".to_string()],
+            "默认代理名必须 char-safe 地由 run_id 生成并带用户前缀"
+        );
+        assert_eq!(
+            requests.len(),
+            1,
+            "只订阅 Login 时不应调用 NewProxy 钩子：{requests:?}"
+        );
+        assert_eq!(requests[0]["op"], plugin::OP_LOGIN);
+    }
+
     /// Login 插件把用户改写成更受限的角色后，RBAC 必须按改写后的角色重新判定。
     #[tokio::test]
     async fn ssh_login_plugin_rewrite_is_rechecked_against_rbac() {
@@ -2013,6 +2093,32 @@ mod tests {
         let n = c.proxy_name("run_0123456789abcdef");
         assert!(n.starts_with("sshtunnel-tcp-"), "{n}");
         assert_eq!(n, c.proxy_name("run_0123456789abcdef"));
+    }
+
+    /// Round 21 verify：Login 插件允许把 run_id 改写成非 ASCII 文本；默认
+    /// 代理名若按字节位置截断，`&suffix[..min(8, len)]` 会落在多字节字符内部
+    /// 并 panic（release 下 `panic = "abort"` 会让整个 frps 退出）。
+    #[test]
+    fn 默认代理名按字符截断非_ascii_run_id() {
+        let c = TunnelCmd::parse("tcp -r 7000").unwrap();
+        // `ssh-测试` 共 10 字节：旧实现按字节切到第 8 个字节，正好在 `试`
+        // （7..10）内部；只有 6 个字符，应完整保留。
+        assert_eq!(c.proxy_name("ssh-测试"), "sshtunnel-tcp-ssh-测试");
+        // 超过 8 个字符时按字符（而非字节）截断，不能切坏多字节字符。
+        assert_eq!(c.proxy_name("run_abc测试defgh"), "sshtunnel-tcp-abc测试def");
+        assert_eq!(c.proxy_name("run_abcdefg测试"), "sshtunnel-tcp-abcdefg测");
+        assert_eq!(c.proxy_name("run_测试测试"), "sshtunnel-tcp-测试测试");
+        // 恰好 8 个多字节字符：完整保留。
+        assert_eq!(
+            c.proxy_name("测试测试测试测试"),
+            "sshtunnel-tcp-测试测试测试测试"
+        );
+        // ASCII run_id 的默认名保持原有行为（取 `_` 后前 8 个字符）。
+        assert_eq!(
+            c.proxy_name("run_0123456789abcdef"),
+            "sshtunnel-tcp-01234567"
+        );
+        assert_eq!(c.proxy_name("run_short"), "sshtunnel-tcp-short");
     }
 
     #[test]
