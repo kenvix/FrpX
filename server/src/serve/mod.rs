@@ -43,4 +43,7 @@ pub use startup::{
 };
 pub use work::admit_user;
 
+// vhost（https / tcpmux）访客连接与 TCP / SUDP 等用户连接共用同一道
+// `NewUserConn` 插件闸；放在这里而不是让 vhost 直接依赖 `bridge` 模块。
+pub(crate) use bridge::{gate_new_user_conn, NewUserConnCtx};
 pub(crate) use register::register_proxy;

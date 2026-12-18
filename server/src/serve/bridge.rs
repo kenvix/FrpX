@@ -92,7 +92,7 @@ impl Drop for ConnGuard<'_> {
 /// 普通用户连接从 [`PendingUser`] 构造；SUDP visitor 不构造 `PendingUser`，
 /// 但必须把同一组身份信息交给插件，否则 `NewUserConn` 策略只能拦住普通连接。
 #[derive(Debug, Clone)]
-pub(super) struct NewUserConnCtx {
+pub(crate) struct NewUserConnCtx {
     pub proxy: String,
     pub proxy_type: String,
     pub client_user: String,
@@ -107,11 +107,15 @@ pub(super) struct NewUserConnCtx {
 
 /// 所有用户连接共用的官方 `[[httpPlugins]]` `NewUserConn` 闸。
 ///
-/// `spawn_bridge`（tcp / udp / vhost / ssh / stcp / xtcp）与 `spawn_sudp_bridge`
-/// 必须都调用本函数，避免 SUDP 成为唯一绕过插件策略的用户连接路径。
+/// 普通配对路径（`spawn_bridge`：tcp / ssh / stcp / xtcp 等）与 SUDP 的
+/// `spawn_sudp_bridge` 都调用本函数；不走 `admit_user` / `spawn_bridge` 的
+/// vhost 访客连接（`vhost::https::handle_https` / `vhost::tcpmux::handle_tcpmux`）
+/// 也必须直接调用它，避免任何一条用户连接路径绕过插件策略。官方对 HTTPS /
+/// tcpmux 的公共 TCP 监听入口（`server/proxy/proxy.go:275-288`）同样先跑
+/// `NewUserConn`，HTTP vhost 则按上游行为不经过本闸。
 /// 插件拒绝（或调用失败）时：`conns_rejected` +1、记审计并返回 `Err`；
 /// 调用方结束这条用户连接，工作连接与配额随作用域释放。
-pub(super) async fn gate_new_user_conn(registry: &Registry, ctx: &NewUserConnCtx) -> Result<()> {
+pub(crate) async fn gate_new_user_conn(registry: &Registry, ctx: &NewUserConnCtx) -> Result<()> {
     if registry.plugins().is_empty() {
         return Ok(());
     }
@@ -152,9 +156,10 @@ pub fn spawn_bridge(user: PendingUser, work: WorkItem, registry: Arc<Registry>) 
     tokio::spawn(async move {
         // 官方 `[[httpPlugins]]`：NewUserConn。
         //
-        // 走 `spawn_bridge` 的用户连接路径（tcp / vhost / ssh / visitor 的
-        // stcp / xtcp）都在这里过闸；SUDP 走 `spawn_sudp_bridge`，那里调用
-        // 同一个 `gate_new_user_conn`。插件拒绝时直接关闭这条用户连接。
+        // 走 `spawn_bridge` 的用户连接路径（tcp / ssh / visitor 的 stcp /
+        // xtcp 等）都在这里过闸；SUDP 走 `spawn_sudp_bridge`，HTTPS / tcpmux
+        // vhost 在各自 handler 里直接调用同一个 `gate_new_user_conn`。
+        // 插件拒绝时直接关闭这条用户连接。
         let ctx = NewUserConnCtx {
             proxy: user.proxy.clone(),
             proxy_type: user.proxy_type.clone(),

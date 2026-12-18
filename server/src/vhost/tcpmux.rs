@@ -11,7 +11,9 @@
 //!
 //! 不变量：认证**先校验、再回 200**（只发一个 407）；凭据一律
 //! `constant_time_eq` 比较；`read_head` 预读的字节必须经 `take_buffered` 补发，
-//! 不能丢；`ConnGuard` 覆盖每一条返回路径。
+//! 不能丢；与官方 `handleUserTCPConnection` 一致，访客连接在索取工作连接前
+//! 必须经过 `[[httpPlugins]]` 的 `NewUserConn` 闸（插件拒绝时不回 HTTP 应答、
+//! 直接关连接）；`ConnGuard` 覆盖每一条返回路径。
 
 use std::{net::SocketAddr, sync::Arc};
 
@@ -24,7 +26,11 @@ use nfrp_common::http_relay::{HeadParts, HttpIo};
 use tokio::io::AsyncWriteExt;
 use tracing::{debug, warn};
 
-use crate::{pool::ConnSlot, registry::Registry};
+use crate::{
+    pool::ConnSlot,
+    registry::Registry,
+    serve::{gate_new_user_conn, NewUserConnCtx},
+};
 
 use super::{
     conn::{
@@ -188,6 +194,29 @@ where
         return Ok(());
     };
 
+    // 官方 `[[httpPlugins]]`：NewUserConn。
+    //
+    // tcpmux 在官方与 HTTPS vhost 共用 `handleUserTCPConnection`
+    // （`server/proxy/proxy.go:275-288`）：先跑 `NewUserConn`，被拒就关闭访客
+    // 连接、不再取工作连接。NFRP 的 tcpmux 不经 `admit_user` / `spawn_bridge`，
+    // 此前直接走到 `wait_work_conn`，插件策略被整条跳过。与官方一致，插件
+    // 拒绝时**不回 HTTP 应答**（也不能先回 200 / 503），直接关连接。
+    //
+    // 放在 `ConnSlot::acquire` 之后、`wait_work_conn` 之前：被拒的连接不消耗
+    // 池里的工作连接。
+    let ctx = NewUserConnCtx {
+        proxy: route.proxy_name.clone(),
+        proxy_type: route.client.proxy_type(&route.proxy_name),
+        client_user: route.client.user.clone(),
+        client_run_id: route.client.run_id(),
+        client_metas: route.client.login_metas(),
+        peer,
+    };
+    if let Err(e) = gate_new_user_conn(&registry, &ctx).await {
+        debug!(%peer, host = %host, proxy = %route.proxy_name, "HTTP 插件拒绝用户连接：{e:#}");
+        return Ok(());
+    }
+
     // 等待时长由服务端 `userConnTimeout`（默认 10 秒）决定，不再硬编码 15 秒。
     let work = match wait_work_conn(&route.client).await {
         WorkConnWait::Ready(w) => *w,
@@ -258,8 +287,117 @@ mod tests {
     //! tcpmux 的凭据解析与按用户名路由的单元测试（选路语义在 `router` 里）。
 
     use super::*;
-    use crate::pool::dummy_client;
+    use crate::pool::{dummy_client, ClientState};
+    use crate::registry::ServerLimits;
     use crate::vhost::router::tests::{route, route_of, table_with};
+    use nfrp_common::config::HttpPluginConfig;
+    use nfrp_common::plugin::{PluginManager, OP_NEW_USER_CONN};
+    use std::collections::HashMap;
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    /// 起一个只回固定 JSON 的 HTTP 插件桩；返回插件 URL 与收到的完整请求。
+    async fn plugin_stub(response: &'static str) -> (String, tokio::task::JoinHandle<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut all = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                let n = stream.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                all.extend_from_slice(&buf[..n]);
+                if let Some(pos) = all.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let head = String::from_utf8_lossy(&all[..pos]).to_string();
+                    let want = head
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.trim()
+                                .eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    if all.len() >= pos + 4 + want {
+                        break;
+                    }
+                }
+            }
+            let body = response.as_bytes();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                response
+            );
+            stream.write_all(resp.as_bytes()).await.unwrap();
+            stream.flush().await.unwrap();
+            String::from_utf8_lossy(&all).to_string()
+        });
+        (format!("http://{addr}/handler"), handle)
+    }
+
+    /// 装上一个只订阅 `NewUserConn` 的插件；返回桩任务（输出为收到的原始请求）。
+    async fn gate_plugin(
+        registry: &Registry,
+        response: &'static str,
+    ) -> tokio::task::JoinHandle<String> {
+        let (url, handle) = plugin_stub(response).await;
+        let plugins = PluginManager::from_config(&[HttpPluginConfig {
+            name: "gate".into(),
+            addr: url,
+            path: String::new(),
+            ops: vec![OP_NEW_USER_CONN.into()],
+            tls_verify: false,
+        }])
+        .expect("构造插件管理器");
+        registry.set_plugins(Arc::new(plugins));
+        handle
+    }
+
+    /// 构造带登录身份与已登记代理元数据的测试客户端（`NewUserConn` 要这些）。
+    fn client_with_proxy(
+        run_id: &str,
+        user: &str,
+        proxy: &str,
+        proxy_type: &str,
+    ) -> Arc<ClientState> {
+        let mut client = dummy_client(run_id);
+        Arc::get_mut(&mut client).unwrap().user = user.to_string();
+        client.set_login_metas(HashMap::from([("tier".to_string(), "gold".to_string())]));
+        let slot = client.reserve_proxy().expect("测试客户端代理名额");
+        client.add_proxy(proxy.to_string(), None, slot);
+        client.set_proxy_type(proxy, proxy_type);
+        client
+    }
+
+    /// 起一条 loopback 访客连接并交给 `handle_tcpmux`。
+    async fn spawn_tcpmux(
+        table: Arc<VhostTable>,
+        registry: Arc<Registry>,
+        passthrough: bool,
+    ) -> (
+        tokio::net::TcpStream,
+        tokio::task::JoinHandle<anyhow::Result<()>>,
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("绑定测试 listener");
+        let addr = listener.local_addr().expect("local addr");
+        let task = tokio::spawn(async move {
+            let (stream, peer) = listener.accept().await.expect("accept");
+            handle_tcpmux(stream, peer, table, passthrough, registry).await
+        });
+        let visitor = tokio::net::TcpStream::connect(addr)
+            .await
+            .expect("连接测试 listener");
+        (visitor, task)
+    }
+
     #[test]
     fn proxy_authorization_解析_basic() {
         fn parts(v: &[&str]) -> HeadParts {
@@ -343,10 +481,6 @@ mod tests {
     /// 立刻回 503，而不是继续去等工作连接。
     #[tokio::test]
     async fn tcpmux_受连接上限约束时回_503() {
-        use crate::registry::ServerLimits;
-        use std::time::Duration;
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
         let registry = Arc::new(Registry::new(ServerLimits {
             max_total_conns: 1,
             ..Default::default()
@@ -392,5 +526,217 @@ mod tests {
             "被拒的 tcpmux 连接必须计入 conns_rejected"
         );
         drop(held);
+    }
+
+    const CONNECT_HEAD: &[u8] =
+        b"CONNECT a.example.com:443 HTTP/1.1\r\nHost: a.example.com:443\r\n\r\n";
+
+    /// Round 21：tcpmux 访客连接同样必须经过 `[[httpPlugins]]` 的
+    /// `NewUserConn` 闸（官方与 HTTPS vhost 共用 `handleUserTCPConnection`）。
+    ///
+    /// 修前 `handle_tcpmux` 认证通过后直接 `ConnSlot::acquire` + `wait_work_conn`，
+    /// 插件拒绝也照样回 200 并透传。这里预放一条空闲工作连接：断言插件收到
+    /// 字段完整的 `NewUserConn`、访客收到 EOF（**不能**先回 200/503）、工作
+    /// 连接没有收到任何字节，拒绝计入 `conns_rejected` 且名额归还。
+    #[tokio::test]
+    async fn tcpmux_new_user_conn_reject_closes_without_work_conn() {
+        let registry = Arc::new(Registry::new(ServerLimits {
+            max_total_conns: 1,
+            ..Default::default()
+        }));
+        let client = client_with_proxy("run-tcpmux-gate", "bob", "mux", "tcpmux");
+        let (up_srv, mut up_cli) = tokio::io::duplex(64 * 1024);
+        assert!(client
+            .submit_work(crate::pool::WorkItem::new(FrpConn::new(
+                Box::pin(up_srv),
+                nfrp_common::frp::WireVersion::V1,
+            )))
+            .is_none());
+        let mut r = route_of(&client, "mux", "a.example.com", &[""]);
+        Arc::get_mut(&mut r).unwrap().kind = VhostKind::TcpMux;
+        let table = Arc::new(table_with(vec![r]));
+
+        let plugin = gate_plugin(
+            &registry,
+            r#"{"reject":true,"reject_reason":"tcpmux visitor blocked","unchange":true}"#,
+        )
+        .await;
+        let before = registry.metrics().conns_rejected.get();
+
+        let (mut visitor, task) = spawn_tcpmux(table, registry.clone(), false).await;
+        let peer = visitor.local_addr().expect("访客 local addr");
+        visitor.write_all(CONNECT_HEAD).await.unwrap();
+        let mut buf = [0u8; 512];
+        let n = tokio::time::timeout(Duration::from_secs(3), visitor.read(&mut buf))
+            .await
+            .expect("插件拒绝后应立即关闭访客连接")
+            .unwrap();
+        assert_eq!(
+            n,
+            0,
+            "被拒的 tcpmux 访客不能收到任何 HTTP 应答（包括 200 / 503）：{:?}",
+            String::from_utf8_lossy(&buf[..n])
+        );
+
+        let raw = tokio::time::timeout(Duration::from_secs(3), plugin)
+            .await
+            .expect("NewUserConn 插件未被调用（tcpmux 绕过了插件闸）")
+            .expect("插件桩任务失败");
+        let (_, body) = raw.split_once("\r\n\r\n").expect("插件请求缺空行");
+        let req: serde_json::Value = serde_json::from_str(body).expect("插件请求体是 JSON");
+        assert_eq!(req["op"], OP_NEW_USER_CONN);
+        assert_eq!(req["content"]["proxy_name"], "mux");
+        assert_eq!(req["content"]["proxy_type"], "tcpmux");
+        assert_eq!(req["content"]["user"]["user"], "bob");
+        assert_eq!(req["content"]["user"]["run_id"], "run-tcpmux-gate");
+        assert_eq!(req["content"]["user"]["metas"]["tier"], "gold");
+        assert_eq!(
+            req["content"]["remote_addr"],
+            peer.to_string(),
+            "NewUserConn.remote_addr 必须是访客对端地址"
+        );
+
+        // 工作连接没有被消费：既没有 StartWorkConn 帧，也没有转发的 CONNECT。
+        let mut up_buf = [0u8; 512];
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), up_cli.read(&mut up_buf))
+                .await
+                .is_err(),
+            "插件拒绝后不应再向工作连接写任何字节"
+        );
+
+        let joined = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("任务应退出")
+            .expect("join 不应失败");
+        assert!(joined.is_ok(), "插件拒绝应正常返回：{joined:?}");
+        assert_eq!(
+            registry.metrics().conns_rejected.get(),
+            before + 1,
+            "NewUserConn 插件拒绝必须计入 conns_rejected"
+        );
+        assert_eq!(registry.metrics().conns_active.get(), 0);
+        assert_eq!(registry.conn_limit.available(), 1, "被拒后连接名额必须归还");
+    }
+
+    /// 闸门必须在 `wait_work_conn` 之前：没有空闲工作连接时，被插件拒绝的
+    /// 访客也应立刻 EOF，而不是先等完 `userConnTimeout`（测试客户端 10 秒）。
+    #[tokio::test]
+    async fn tcpmux_new_user_conn_runs_before_wait_work_conn() {
+        let registry = Arc::new(Registry::new(ServerLimits {
+            max_total_conns: 1,
+            ..Default::default()
+        }));
+        let client = client_with_proxy("run-tcpmux-early", "bob", "mux", "tcpmux");
+        let mut r = route_of(&client, "mux", "a.example.com", &[""]);
+        Arc::get_mut(&mut r).unwrap().kind = VhostKind::TcpMux;
+        let table = Arc::new(table_with(vec![r]));
+        let plugin = gate_plugin(
+            &registry,
+            r#"{"reject":true,"reject_reason":"blocked before wait","unchange":true}"#,
+        )
+        .await;
+
+        let (mut visitor, task) = spawn_tcpmux(table, registry.clone(), false).await;
+        visitor.write_all(CONNECT_HEAD).await.unwrap();
+        let mut buf = [0u8; 64];
+        let n = tokio::time::timeout(Duration::from_secs(2), visitor.read(&mut buf))
+            .await
+            .expect("插件拒绝应立即关连接，不能先挂起等工作连接")
+            .unwrap();
+        assert_eq!(n, 0);
+
+        let _raw = tokio::time::timeout(Duration::from_secs(2), plugin)
+            .await
+            .expect("NewUserConn 插件未被调用")
+            .expect("插件桩任务失败");
+        let joined = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("任务应退出")
+            .expect("join 不应失败");
+        assert!(joined.is_ok(), "插件拒绝应正常返回：{joined:?}");
+        assert_eq!(registry.metrics().conns_rejected.get(), 1);
+        assert_eq!(registry.conn_limit.available(), 1, "被拒后连接名额必须归还");
+    }
+
+    /// 对照：插件放行（`reject:false`）时 `NewUserConn` 被调用一次，tcpmux
+    /// 仍正常回 200 并双向转发字节（闸门不能误伤正常 CONNECT）。
+    #[tokio::test]
+    async fn tcpmux_new_user_conn_allow_still_tunnels() {
+        let registry = Arc::new(Registry::unlimited());
+        let client = client_with_proxy("run-tcpmux-allow", "bob", "mux", "tcpmux");
+        let (up_srv, mut up_cli) = tokio::io::duplex(64 * 1024);
+        assert!(client
+            .submit_work(crate::pool::WorkItem::new(FrpConn::new(
+                Box::pin(up_srv),
+                nfrp_common::frp::WireVersion::V1,
+            )))
+            .is_none());
+        let mut r = route_of(&client, "mux", "a.example.com", &[""]);
+        Arc::get_mut(&mut r).unwrap().kind = VhostKind::TcpMux;
+        let table = Arc::new(table_with(vec![r]));
+
+        let plugin = gate_plugin(
+            &registry,
+            r#"{"reject":false,"reject_reason":"","unchange":true,"content":null}"#,
+        )
+        .await;
+
+        let (mut visitor, task) = spawn_tcpmux(table, registry.clone(), false).await;
+        visitor.write_all(CONNECT_HEAD).await.unwrap();
+
+        // 服务端放行后应回 200（且只在闸门放行之后）。
+        let mut resp = Vec::new();
+        let mut tmp = [0u8; 256];
+        while !resp.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = tokio::time::timeout(Duration::from_secs(3), visitor.read(&mut tmp))
+                .await
+                .expect("放行后应收到 200")
+                .unwrap();
+            assert!(n > 0, "尚未收到完整 200 响应连接就断了");
+            resp.extend_from_slice(&tmp[..n]);
+        }
+        let head = String::from_utf8_lossy(&resp).to_string();
+        assert!(
+            head.starts_with("HTTP/1.1 200 OK"),
+            "放行后应回 200，实际：{head}"
+        );
+
+        let raw = tokio::time::timeout(Duration::from_secs(3), plugin)
+            .await
+            .expect("放行时插件也应收到 NewUserConn")
+            .expect("插件桩任务失败");
+        let (_, body) = raw.split_once("\r\n\r\n").expect("插件请求缺空行");
+        let req: serde_json::Value = serde_json::from_str(body).expect("插件请求体是 JSON");
+        assert_eq!(req["op"], OP_NEW_USER_CONN);
+        assert_eq!(req["content"]["proxy_name"], "mux");
+        assert_eq!(req["content"]["proxy_type"], "tcpmux");
+
+        // 之后就是裸字节隧道：上行应到达工作连接，下行应回到访客。
+        visitor.write_all(b"PING-DATA").await.unwrap();
+        let mut up_buf = vec![0u8; 8192];
+        let mut got_up = Vec::new();
+        while !got_up.windows(9).any(|w| w == b"PING-DATA") {
+            let n = tokio::time::timeout(Duration::from_secs(3), up_cli.read(&mut up_buf))
+                .await
+                .expect("上游应收到隧道上行字节")
+                .unwrap();
+            assert!(n > 0, "上游提前 EOF");
+            got_up.extend_from_slice(&up_buf[..n]);
+        }
+        up_cli.write_all(b"PONG-DATA").await.unwrap();
+        let mut got = Vec::new();
+        let mut vbuf = vec![0u8; 4096];
+        while !got.windows(9).any(|w| w == b"PONG-DATA") {
+            let n = tokio::time::timeout(Duration::from_secs(3), visitor.read(&mut vbuf))
+                .await
+                .expect("访客应收到上游字节")
+                .unwrap();
+            assert!(n > 0, "访客提前 EOF");
+            got.extend_from_slice(&vbuf[..n]);
+        }
+        drop(visitor);
+        drop(up_cli);
+        let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
     }
 }
