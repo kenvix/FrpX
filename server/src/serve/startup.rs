@@ -645,11 +645,18 @@ pub async fn serve_on_with(
     //
     // 编译失败必须**拦住启动**：配置里写错一个 CIDR 就静默退化成
     //   "没有访问控制"，那比起不来危险得多。
+    //
+    // 注意：安全上下文只在启动时编译一次，`reload::watch` 目前不会重建它。
+    // ACL / RBAC / auth / audit / max_clock_skew_secs 等字段的改动只会在
+    // `reload::restart_required_fields` 里被报告为「需重启」，不要在这里假设
+    // 它们会热生效（给 `ServerConfig` 加字段时也别忘了在那边归类）。
     let security = Arc::new(crate::guard::SecurityContext::from_config(&cfg)?);
     registry.set_security(security.clone());
 
     // NLink v1：把配置变成运行期对象。即使 `[nlink]` 没写，这里也会装一个
     // 「全关」的实例，后续所有 `registry.nlink()` 调用都不需要判空。
+    // 同样只在启动时构造一次：`[nlink]` 的任何改动目前都需要重启才生效
+    // （`reload::restart_required_fields` 会报告 `nlink`）。
     let nlink_rt = nlink_runtime_for(&cfg);
     if cfg.nlink.enable {
         if nlink_rt.enabled() {
@@ -749,6 +756,7 @@ pub async fn serve_on_with(
     }
 
     // group 负载均衡策略：默认 roundrobin（与官方 frp 的 channel fan-out 行为一致）。
+    // 也只在启动时安装一次：运行期改 `lb_policy` 由 reload 报告需重启。
     let lb = crate::registry::LbPolicy::parse(&cfg.lb_policy);
     registry.set_lb_policy(lb);
     if lb != crate::registry::LbPolicy::RoundRobin {

@@ -6,10 +6,22 @@
 //! 要么已经在运行中被固化（监听器早就 bind 了），要么改一半会导致
 //! 新旧配置并存的状态机。所以这里明确分成两类：
 //!
-//! * **可热生效**：`log_level`、`dashboard_user` / `dashboard_pwd`
-//!   —— 只是读一下就能生效，改错也不会让进程崩；
-//! * **需要重启**：端口、token、协议、资源上限
-//!   —— 检测到变化就**明确告警**并列出字段，而不是假装生效。
+//! * **可热生效**：`log_level`、`dashboard_user` / `dashboard_pwd`（以及
+//!   `[webServer]` 的 `user` / `password`）—— 只是读一下就能生效，改错也
+//!   不会让进程崩；
+//! * **需要重启**：端口、token、协议、资源上限，以及**所有启动期固化**的
+//!   `auth` / `acl` / `roles` / `audit` / `nlink` / `lb_policy` / `tls_*` /
+//!   `web_server` 监听参数 / `metrics_server` / `http_plugins` /
+//!   `ssh_tunnel_gateway` / `websocket` / `vnet` 等 —— 检测到变化就**明确
+//!   告警**并列出字段，而不是假装生效。
+//!
+//! ## 不变量：重启字段清单必须穷尽
+//!
+//! [`restart_required_fields`] 对 [`ServerConfig`] 做**穷尽解构**：以后给配置
+//! 结构加字段而忘了在这里归类，代码直接编译失败。手工维护的 `changed()`
+//! 清单曾漏掉 ACL / RBAC / auth / audit / NLink / lb_policy 等绝大多数
+//! 启动期字段，导致改完安全策略后日志仍报「配置已热重载」，而运行期实际
+//! 没有任何变化。
 //!
 //! 这样运维改完配置立刻知道"这次要不要重启"。
 
@@ -27,10 +39,13 @@ use crate::dashboard::DashboardAuth;
 /// 轮询配置文件的间隔。
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
 
-/// 需要重启才能生效的字段（用于告警文案）。
+/// 一次重载尝试的结果：哪些字段**没有**热生效（需重启），哪些已经热生效。
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct NeedsRestart {
+    /// 尚未生效（或热更新失败）的字段；其中绝大多数只能重启服务端才会生效。
     pub fields: Vec<&'static str>,
+    /// 本次真正热生效的字段（只用于日志措辞；热字段是 `log_level` 与面板凭据）。
+    pub applied: Vec<&'static str>,
 }
 
 impl NeedsRestart {
@@ -53,11 +68,16 @@ pub fn apply_dynamic(
         match log {
             Some(h) if nfrp_common::util::reload_log_level(h, &new.log_level) => {
                 info!("日志级别已热更新：{} -> {}", old.log_level, new.log_level);
+                out.applied.push("log_level");
             }
-            Some(_) => warn!(
-                "日志级别格式非法，保持 {}：{}",
-                old.log_level, new.log_level
-            ),
+            Some(_) => {
+                warn!(
+                    "日志级别格式非法，保持 {}：{}",
+                    old.log_level, new.log_level
+                );
+                // 没写进去就不能让 watch 打印「已热重载」。
+                out.fields.push("log_level");
+            }
             None => out.fields.push("log_level"),
         }
     }
@@ -109,127 +129,365 @@ pub fn apply_dynamic(
                  确实要关掉鉴权请改 bind_addr 或重启服务端。",
                 reject_reason(old)
             );
-        } else if let Ok(mut g) = auth.write() {
-            *g = if clears_creds {
-                None
-            } else {
-                Some(new_dashboard_creds.clone())
-            };
-            if clears_creds {
-                // 走到这里说明面板只监听回环（或压根没开），关闭鉴权是安全的，
-                // 但仍要让运维在日志里看到这件事 —— 别静默改安全状态。
-                warn!(
-                    "面板鉴权已在热重载中关闭（用户名为空）。当前 bind_addr = {:?}，\
-                     若它不是回环地址请立即检查。",
-                    old.bind_addr
-                );
-            } else {
-                info!("面板鉴权已热更新（用户：{}）", new.dashboard_user);
+        } else {
+            match auth.write() {
+                Ok(mut g) => {
+                    *g = if clears_creds {
+                        None
+                    } else {
+                        Some(new_dashboard_creds.clone())
+                    };
+                    out.applied.push("dashboard_creds");
+                    if clears_creds {
+                        // 走到这里说明面板只监听回环（或压根没开），关闭鉴权是安全的，
+                        // 但仍要让运维在日志里看到这件事 —— 别静默改安全状态。
+                        warn!(
+                            "面板鉴权已在热重载中关闭（用户名为空）。当前 bind_addr = {:?}，\
+                             若它不是回环地址请立即检查。",
+                            old.bind_addr
+                        );
+                    } else {
+                        info!("面板鉴权已热更新（用户：{}）", new.dashboard_user);
+                    }
+                }
+                Err(_) => {
+                    // 锁中毒（某次持锁 panic）时 `auth` 没被改写：不能报成功，
+                    // 如实列为未生效字段。
+                    warn!("面板鉴权热更新失败：DashboardAuth 锁已中毒，新凭据未生效");
+                    out.fields.push("dashboard_user");
+                }
             }
         }
     }
 
-    // ---- 需要重启 ----
-    let mut changed = |field: &'static str, differs: bool| {
-        if differs {
-            out.fields.push(field);
-        }
-    };
-    changed("bind_addr", old.bind_addr != new.bind_addr);
-    changed("bind_port", old.bind_port != new.bind_port);
-    changed("control_port", old.control_port != new.control_port);
-    changed("work_port", old.work_port != new.work_port);
-    // 数据面监听地址 + 用户连接超时 + 空闲池上限：三者都固化在
-    // 每个 `ClientState` / 监听器里，热改没法让已建立的会话回头生效。
-    changed(
-        "proxy_bind_addr",
-        old.proxy_bind_addr != new.proxy_bind_addr,
-    );
-    changed(
-        "user_conn_timeout",
-        old.user_conn_timeout != new.user_conn_timeout,
-    );
-    changed("max_pool_count", old.max_pool_count != new.max_pool_count);
-    // TCP keepalive / yamux 保活：都固化在监听器与已建会话上，
-    // 热改没法回头生效。
-    changed(
-        "tcp_mux_keepalive_interval",
-        old.tcp_mux_keepalive_interval != new.tcp_mux_keepalive_interval,
-    );
-    changed("tcp_keepalive", old.tcp_keepalive != new.tcp_keepalive);
-    changed("token", old.token != new.token);
-    changed("protocol", old.protocol != new.protocol);
-    changed("tcp_mux", old.tcp_mux != new.tcp_mux);
-    changed("tls_force", old.tls_force != new.tls_force);
-    changed(
-        "vhost_http_port",
-        old.vhost_http_port != new.vhost_http_port,
-    );
-    changed(
-        "vhost_https_port",
-        old.vhost_https_port != new.vhost_https_port,
-    );
-    changed(
-        "tcpmux_http_connect_port",
-        old.tcpmux_http_connect_port != new.tcpmux_http_connect_port,
-    );
-    changed(
-        "tcpmux_passthrough",
-        old.tcpmux_passthrough != new.tcpmux_passthrough,
-    );
-    changed("subdomain_host", old.subdomain_host != new.subdomain_host);
-    changed("p2p_port", old.p2p_port != new.p2p_port);
-    changed("dashboard_port", old.dashboard_port != new.dashboard_port);
-    changed(
-        "max_total_conns",
-        old.max_total_conns != new.max_total_conns,
-    );
-    changed("max_clients", old.max_clients != new.max_clients);
-    changed(
-        "max_conns_per_client",
-        old.max_conns_per_client != new.max_conns_per_client,
-    );
-    changed(
-        "max_pending_per_client",
-        old.max_pending_per_client != new.max_pending_per_client,
-    );
-    changed(
-        "max_proxies_per_client",
-        old.max_proxies_per_client != new.max_proxies_per_client,
-    );
-    // 下面这几项都只能在**启动时**固化，中途改一律要重启：
-    // * allow_ports / max_ports_per_client：已经注册上来的代理要不要回头回收？
-    //   变更语义没法自洽，不如明确要求重启；
-    // * vhost_http_timeout / custom_404_page：前者是每个连接的超时参数、
-    //   后者是**启动时读进内存**的一份内容，热改需要重新读盘；
-    // * log_to / max_days：日志订阅者已经按旧目标建好了，换文件等于要重建
-    //   整个 subscriber（tracing 只允许初始化一次）。
-    changed("allow_ports", old.allow_ports != new.allow_ports);
-    changed(
-        "max_ports_per_client",
-        old.max_ports_per_client != new.max_ports_per_client,
-    );
-    changed(
-        "detailed_errors_to_client",
-        old.detailed_errors_to_client != new.detailed_errors_to_client,
-    );
-    changed(
-        "vhost_http_timeout",
-        old.vhost_http_timeout != new.vhost_http_timeout,
-    );
-    changed(
-        "custom_404_page",
-        old.custom_404_page != new.custom_404_page,
-    );
-    changed("log_to", old.log_to != new.log_to);
-    changed("max_days", old.max_days != new.max_days);
-    // `disablePrintColor` 同属日志订阅者，只能启动时固化。
-    changed(
-        "disable_print_color",
-        old.disable_print_color != new.disable_print_color,
-    );
+    // ---- 需要重启 / 启动期固化 ----
+    //
+    // 清单在 [`restart_required_fields`] 里，由**穷尽解构**保证不漏字段 ——
+    // 别再回到手工 `changed("x", ...)` 的写法：那份清单曾漏掉 ACL / RBAC /
+    // auth / audit / NLink / lb_policy 等绝大多数启动期字段。
+    out.fields.extend(restart_required_fields(old, new));
 
     out
+}
+
+/// 所有**不能热生效**的字段（启动期已固化）。
+///
+/// 判据不是"读起来麻烦"，而是"运行期那份状态在启动时已经编译 / 绑定完毕"：
+///
+/// * `acl` / `roles` / `default_role` / `deny_unknown` / `auth` / `audit` /
+///   `max_clock_skew_secs` / `allow_insecure_no_auth`：`serve_on_with` 只在
+///   启动时构造一次 `SecurityContext` 并 `registry.set_security(...)`；
+/// * `nlink`：`NLinkRuntime` 只在启动时构造并 `registry.set_nlink(...)`，
+///   连 NLink 的 QUIC 监听都在启动时 bind；
+/// * `lb_policy`：`registry.set_lb_policy(...)` 只在启动时调用；
+/// * `web_server` / `metrics_server` / `tls_*` / `enable_prometheus` /
+///   `assets_dir` / `pprof_enable` / `http_plugins` / `ssh_tunnel_gateway` /
+///   `websocket` / `vnet` / `vnet_port` / `hot_reload` 等：监听器、证书、
+///   插件集合与启动开关都已在启动时安装；
+/// * 端口 / 地址 / 资源上限 / 超时 / 日志落盘：监听器、连接状态机与日志
+///   subscriber 已按旧值构建。
+///
+/// # 为什么用穷尽解构
+///
+/// `ServerConfig` 有七十多个字段，手工维护 `changed("x", old.x != new.x)` 必然
+/// 漏：Round 23 的 finding 里 `changed()` 只覆盖约一半，ACL / RBAC / auth /
+/// audit / NLink / lb_policy / heartbeat_timeout / enable_prometheus 全被静默
+/// 忽略，`watch` 还打印「配置已热重载」。这里把 `old` 的每个字段都绑定出来：
+/// **给 `ServerConfig` 新增字段却不在这里归类，编译会直接失败**（模式里缺
+/// 字段）；被显式忽略的只有可热字段（`log_level` / `dashboard_user` /
+/// `dashboard_pwd`，以及 `web_server.user|password` 在下方单独剔除）和两个
+/// 解析副产物（`bind_addr_explicitly_set` / `unsupported_fields`）。
+///
+/// 没有 `PartialEq` 的配置段用 [`serialized_differs`] 比较（这些结构体全部
+/// derive `Serialize`，且内部字段没有 `#[serde(skip)]`）；`WebTlsConfig` 的
+/// `present` 是 `#[serde(skip)]` 的解析副产物，额外单独比。
+fn restart_required_fields(old: &ServerConfig, new: &ServerConfig) -> Vec<&'static str> {
+    let ServerConfig {
+        bind_addr,
+        nlink,
+        // 解析副产物：只是「用户是否显式写过 bind_addr」，不参与运行期行为。
+        bind_addr_explicitly_set: _,
+        proxy_bind_addr,
+        control_port,
+        work_port,
+        token,
+        heartbeat_timeout,
+        work_conn_idle_timeout,
+        user_conn_timeout,
+        max_pool_count,
+        tcp_mux_keepalive_interval,
+        tcp_keepalive,
+        bind_port,
+        protocol,
+        tcp_mux,
+        tls_force,
+        tls_cert_file,
+        tls_key_file,
+        tls_trusted_ca_file,
+        tls_use_system_ca,
+        vhost_http_port,
+        vhost_https_port,
+        tcpmux_http_connect_port,
+        tcpmux_passthrough,
+        vhost_http_timeout,
+        custom_404_page,
+        subdomain_host,
+        // 可热生效，单独处理。
+        log_level: _,
+        log_to,
+        max_days,
+        disable_print_color,
+        max_total_conns,
+        max_clients,
+        max_conns_per_client,
+        max_pending_per_client,
+        max_proxies_per_client,
+        lb_policy,
+        kcp_max_sessions,
+        allow_ports,
+        max_ports_per_client,
+        detailed_errors_to_client,
+        transport_protocol,
+        kcp_bind_port,
+        quic_bind_port,
+        p2p_port,
+        dashboard_port,
+        web_server,
+        metrics_server,
+        enable_prometheus,
+        udp_packet_size,
+        assets_dir,
+        pprof_enable,
+        nathole_analysis_data_reserve_hours,
+        http_plugins,
+        ssh_tunnel_gateway,
+        // 可热生效，单独处理。
+        dashboard_user: _,
+        dashboard_pwd: _,
+        allow_insecure_dashboard,
+        allow_insecure_no_auth,
+        max_clock_skew_secs,
+        hot_reload,
+        auth,
+        acl,
+        roles,
+        default_role,
+        deny_unknown,
+        audit,
+        websocket,
+        vnet,
+        vnet_port,
+        // 解析副产物：仅用于启动日志提示「官方配置里哪些字段没实现」。
+        unsupported_fields: _,
+    } = old;
+
+    let mut fields = Vec::new();
+    macro_rules! differs {
+        ($name:literal, $old_value:expr, $new_value:expr) => {
+            if $old_value != $new_value {
+                fields.push($name);
+            }
+        };
+    }
+    macro_rules! differs_serialized {
+        ($name:literal, $old_value:expr, $new_value:expr) => {
+            if serialized_differs($old_value, $new_value) {
+                fields.push($name);
+            }
+        };
+    }
+
+    differs!("bind_addr", bind_addr, &new.bind_addr);
+    // `[nlink]` 有 `PartialEq`：直接比，连将来可能新增的 `#[serde(skip)]` 字段也算上。
+    differs!("nlink", nlink, &new.nlink);
+    differs!("proxy_bind_addr", proxy_bind_addr, &new.proxy_bind_addr);
+    differs!("control_port", control_port, &new.control_port);
+    differs!("work_port", work_port, &new.work_port);
+    differs!("token", token, &new.token);
+    differs!(
+        "heartbeat_timeout",
+        heartbeat_timeout,
+        &new.heartbeat_timeout
+    );
+    differs!(
+        "work_conn_idle_timeout",
+        work_conn_idle_timeout,
+        &new.work_conn_idle_timeout
+    );
+    differs!(
+        "user_conn_timeout",
+        user_conn_timeout,
+        &new.user_conn_timeout
+    );
+    differs!("max_pool_count", max_pool_count, &new.max_pool_count);
+    differs!(
+        "tcp_mux_keepalive_interval",
+        tcp_mux_keepalive_interval,
+        &new.tcp_mux_keepalive_interval
+    );
+    differs!("tcp_keepalive", tcp_keepalive, &new.tcp_keepalive);
+    differs!("bind_port", bind_port, &new.bind_port);
+    differs!("protocol", protocol, &new.protocol);
+    differs!("tcp_mux", tcp_mux, &new.tcp_mux);
+    differs!("tls_force", tls_force, &new.tls_force);
+    differs!("tls_cert_file", tls_cert_file, &new.tls_cert_file);
+    differs!("tls_key_file", tls_key_file, &new.tls_key_file);
+    differs!(
+        "tls_trusted_ca_file",
+        tls_trusted_ca_file,
+        &new.tls_trusted_ca_file
+    );
+    differs!(
+        "tls_use_system_ca",
+        tls_use_system_ca,
+        &new.tls_use_system_ca
+    );
+    differs!("vhost_http_port", vhost_http_port, &new.vhost_http_port);
+    differs!("vhost_https_port", vhost_https_port, &new.vhost_https_port);
+    differs!(
+        "tcpmux_http_connect_port",
+        tcpmux_http_connect_port,
+        &new.tcpmux_http_connect_port
+    );
+    differs!(
+        "tcpmux_passthrough",
+        tcpmux_passthrough,
+        &new.tcpmux_passthrough
+    );
+    differs!(
+        "vhost_http_timeout",
+        vhost_http_timeout,
+        &new.vhost_http_timeout
+    );
+    differs!("custom_404_page", custom_404_page, &new.custom_404_page);
+    differs!("subdomain_host", subdomain_host, &new.subdomain_host);
+    differs!("log_to", log_to, &new.log_to);
+    differs!("max_days", max_days, &new.max_days);
+    differs!(
+        "disable_print_color",
+        disable_print_color,
+        &new.disable_print_color
+    );
+    differs!("max_total_conns", max_total_conns, &new.max_total_conns);
+    differs!("max_clients", max_clients, &new.max_clients);
+    differs!(
+        "max_conns_per_client",
+        max_conns_per_client,
+        &new.max_conns_per_client
+    );
+    differs!(
+        "max_pending_per_client",
+        max_pending_per_client,
+        &new.max_pending_per_client
+    );
+    differs!(
+        "max_proxies_per_client",
+        max_proxies_per_client,
+        &new.max_proxies_per_client
+    );
+    differs!("lb_policy", lb_policy, &new.lb_policy);
+    differs!("kcp_max_sessions", kcp_max_sessions, &new.kcp_max_sessions);
+    differs!("allow_ports", allow_ports, &new.allow_ports);
+    differs!(
+        "max_ports_per_client",
+        max_ports_per_client,
+        &new.max_ports_per_client
+    );
+    differs!(
+        "detailed_errors_to_client",
+        detailed_errors_to_client,
+        &new.detailed_errors_to_client
+    );
+    differs!(
+        "transport_protocol",
+        transport_protocol,
+        &new.transport_protocol
+    );
+    differs!("kcp_bind_port", kcp_bind_port, &new.kcp_bind_port);
+    differs!("quic_bind_port", quic_bind_port, &new.quic_bind_port);
+    differs!("p2p_port", p2p_port, &new.p2p_port);
+    differs!("dashboard_port", dashboard_port, &new.dashboard_port);
+    differs!(
+        "enable_prometheus",
+        enable_prometheus,
+        &new.enable_prometheus
+    );
+    differs!("udp_packet_size", udp_packet_size, &new.udp_packet_size);
+    differs!("assets_dir", assets_dir, &new.assets_dir);
+    differs!("pprof_enable", pprof_enable, &new.pprof_enable);
+    differs!(
+        "nathole_analysis_data_reserve_hours",
+        nathole_analysis_data_reserve_hours,
+        &new.nathole_analysis_data_reserve_hours
+    );
+    differs!("default_role", default_role, &new.default_role);
+    differs!("deny_unknown", deny_unknown, &new.deny_unknown);
+    differs!(
+        "allow_insecure_dashboard",
+        allow_insecure_dashboard,
+        &new.allow_insecure_dashboard
+    );
+    differs!(
+        "allow_insecure_no_auth",
+        allow_insecure_no_auth,
+        &new.allow_insecure_no_auth
+    );
+    differs!(
+        "max_clock_skew_secs",
+        max_clock_skew_secs,
+        &new.max_clock_skew_secs
+    );
+    differs!("hot_reload", hot_reload, &new.hot_reload);
+    differs!("vnet_port", vnet_port, &new.vnet_port);
+
+    // 以下配置段没有 `PartialEq`：按序列化后的字段全集比较。
+    differs_serialized!("auth", auth, &new.auth);
+    differs_serialized!("acl", acl, &new.acl);
+    differs_serialized!("roles", roles, &new.roles);
+    differs_serialized!("audit", audit, &new.audit);
+    differs_serialized!("websocket", websocket, &new.websocket);
+    differs_serialized!("vnet", vnet, &new.vnet);
+
+    // `web_server.user` / `web_server.password` 是热字段（面板凭据可能回退到
+    // 它们），其余字段（监听地址 / 端口 / TLS / 资源目录 / pprof）都固化在启动期。
+    let mut old_ws = web_server.clone();
+    let mut new_ws = new.web_server.clone();
+    old_ws.user.clear();
+    old_ws.password.clear();
+    new_ws.user.clear();
+    new_ws.password.clear();
+    if serialized_differs(&old_ws, &new_ws) || old_ws.tls.present != new_ws.tls.present {
+        fields.push("web_server");
+    }
+
+    // `metrics_server` 有独立监听器与鉴权，凭据也不参与 dashboard 热更新，
+    // 整段都是启动期固化。
+    if serialized_differs(metrics_server, &new.metrics_server)
+        || metrics_server.tls.present != new.metrics_server.tls.present
+    {
+        fields.push("metrics_server");
+    }
+    differs_serialized!("http_plugins", http_plugins, &new.http_plugins);
+    differs_serialized!(
+        "ssh_tunnel_gateway",
+        ssh_tunnel_gateway,
+        &new.ssh_tunnel_gateway
+    );
+
+    fields
+}
+
+/// 对没有 `PartialEq` 的配置段做「字段全集」比较。
+///
+/// 这些结构体全部 derive `Serialize` 且内部没有 `#[serde(skip)]` 字段，
+/// 序列化后的 JSON 值与原结构一一对应（`skip_serializing_if` 只会让空值
+/// 两边都省略，不改变相等性）。序列化理论上不会失败；万一失败则保守地
+/// 当作「有变化」—— 宁可多要一次重启，也不能静默漏报。
+fn serialized_differs<T: serde::Serialize>(old: &T, new: &T) -> bool {
+    match (serde_json::to_value(old), serde_json::to_value(new)) {
+        (Ok(old), Ok(new)) => old != new,
+        _ => true,
+    }
 }
 
 fn mtime(path: &Path) -> Option<u128> {
@@ -371,6 +629,61 @@ fn reject_reason(live: &ServerConfig) -> String {
     )
 }
 
+/// 一次配置变更的处理结果。
+struct ReloadOutcome {
+    pending: NeedsRestart,
+    /// 下次 diff 用的运行期快照：只吸收当次真正热生效的字段，重启字段保持旧值。
+    live: Arc<ServerConfig>,
+}
+
+/// 对一份新配置执行「安全闸门 + 热更新 + 生成新的运行期快照」。
+///
+/// 返回 `None` 表示安全闸门拒绝（整份保持旧配置）。抽出来是为了让 `watch`
+/// 的三条路径（拒绝 / 仅需重启 / 部分或全部热生效）都能被单元测试直接覆盖，
+/// 不用起后台轮询等文件时间戳。
+fn reload_once(
+    current: &Arc<ServerConfig>,
+    new: &ServerConfig,
+    log: Option<&LogFilterHandle>,
+    auth: &DashboardAuth,
+) -> Option<ReloadOutcome> {
+    // 安全校验重跑一次。启动时那道（main.rs::validate / serve.rs 兜底）
+    // 只在启动路径跑过，对"运行期漂移"完全无效 —— 这正是那个
+    // 高危漏洞的成因。这里对新配置**照同样口径**再判一次，不通过就整份拒绝。
+    //
+    // 判据里 `bind_addr` 与 `dashboard_port` 都取 `current`（运行期已生效那份）：
+    //   两者都不可热改，新配置里那个值本次并不生效。**只换 bind_addr 是不够的** ——
+    //   删掉 `dashboard_port` 那一行同样能让判据误以为"面板没开"，而监听器还活着
+    if dashboard_exposed_after_reload(current, new) {
+        return None;
+    }
+
+    let pending = apply_dynamic(current, new, log, auth);
+
+    // 关键：更新基线快照。不更新的话下一次 diff 仍拿启动时那份比，
+    // 会让"改回去"这类操作被误判为"没变化"而静默丢失（不可逆 bug）。
+    // 安全闸门不通过的情形已经在上面提前返回，走不到这里。
+    //
+    // 只有**当次真正热生效**的字段才进入 live 快照；restart-only 字段
+    // （bind_addr / dashboard_port / vhost 端口 / ACL / auth / nlink ...）监听器
+    // 与安全上下文并未重建，不能被新文件的值覆盖，否则下一次热重载的安全判断
+    // 会基于假的地址，diff 也不再提示"仍需重启"。
+    let mut live = (**current).clone();
+    if pending.applied.contains(&"log_level") {
+        live.log_level = new.log_level.clone();
+    }
+    if pending.applied.contains(&"dashboard_creds") {
+        live.dashboard_user = new.dashboard_user.clone();
+        live.dashboard_pwd = new.dashboard_pwd.clone();
+        live.web_server.user = new.web_server.user.clone();
+        live.web_server.password = new.web_server.password.clone();
+    }
+    Some(ReloadOutcome {
+        pending,
+        live: Arc::new(live),
+    })
+}
+
 /// 后台任务：盯着配置文件，变了就重载。
 ///
 /// `current` 是 `&mut Arc<ServerConfig>`：应用成功后**必须**把
@@ -402,46 +715,40 @@ pub async fn watch(
             }
         };
 
-        // 安全校验重跑一次。启动时那道（main.rs::validate / serve.rs 兜底）
-        // 只在启动路径跑过，对"运行期漂移"完全无效 —— 这正是那个
-        // 高危漏洞的成因。这里对新配置**照同样口径**再判一次，不通过就整份拒绝。
-        //
-        // 判据里 `bind_addr` 与 `dashboard_port` 都取 `current`（运行期已生效那份）：
-        //   两者都不可热改，新配置里那个值本次并不生效。**只换 bind_addr 是不够的** ——
-        //   删掉 `dashboard_port` 那一行同样能让判据误以为"面板没开"，而监听器还活着
-        if dashboard_exposed_after_reload(&current, &new) {
+        let Some(ReloadOutcome { pending, live }) =
+            reload_once(&current, &new, log.as_ref(), &auth)
+        else {
             warn!(
                 "热重载被拒：{} 这正是 v0.5.2 修掉的那个漏洞场景，运行期不允许制造它。\
                  已保持旧配置不变。",
                 reject_reason(&current)
             );
             continue;
-        }
+        };
 
-        let pending = apply_dynamic(&current, &new, log.as_ref(), &auth);
+        // 措辞必须与真实结果一致：
+        // * `fields` 为空 ⇒ 全部热生效；
+        // * 只有未生效字段（`applied` 为空）⇒ 明确说「这次没有任何改动生效」，
+        //   不能再报「已热重载」让运维以为 ACL / RBAC / NLink 已落地；
+        // * 混合 ⇒ 说清哪些生效、哪些没生效。
+        // 「需重启（或修正配置）」是因为非法 `log_level` 也会进 `fields`：
+        // 重启救不了写错的级别，得改配置。
         if pending.is_empty() {
             info!("配置已热重载：{}", path.display());
+        } else if pending.applied.is_empty() {
+            warn!(
+                "配置变更未热生效；以下字段需重启服务端（或修正配置）后才能生效，\
+                 本次没有热更新任何字段：{}",
+                pending.fields.join(", ")
+            );
         } else {
             warn!(
-                "配置已部分重载；以下字段需重启服务端才能生效：{}",
+                "配置已部分热重载（已生效：{}）；以下字段需重启服务端（或修正配置）后才能生效：{}",
+                pending.applied.join(", "),
                 pending.fields.join(", ")
             );
         }
-        // 关键：更新基线快照。不更新的话下一次 diff 仍拿启动时那份比，
-        // 会让"改回去"这类操作被误判为"没变化"而静默丢失（不可逆 bug）。
-        // 安全闸门不通过的情形已经在上面 `continue` 掉了，走不到这里。
-        // 只有当次真正热生效的字段才进入 live 快照；restart-only 字段
-        // （bind_addr / dashboard_port / vhost 端口等）监听器并未重绑，
-        // 不能被新文件的值覆盖，否则下一次热重载的安全判断会基于假的地址。
-        let mut live = (*current).clone();
-        if !pending.fields.contains(&"log_level") {
-            live.log_level = new.log_level.clone();
-        }
-        live.dashboard_user = new.dashboard_user.clone();
-        live.dashboard_pwd = new.dashboard_pwd.clone();
-        live.web_server.user = new.web_server.user.clone();
-        live.web_server.password = new.web_server.password.clone();
-        current = Arc::new(live);
+        current = live;
     }
 }
 
@@ -945,5 +1252,429 @@ mod tests {
         assert!(a.is_some());
         assert_eq!(a, mtime(&p), "同一个文件两次读到的 mtime 必须一致");
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    // ==================================================================
+    // Round 23 finding 2：重启字段清单必须穷尽
+    //
+    // 旧 `changed()` 手工清单漏掉 ACL / RBAC / auth / audit / NLink /
+    // lb_policy / heartbeat_timeout / enable_prometheus 等绝大多数启动期字段；
+    // 只改这些字段时 `apply_dynamic` 返回空 `NeedsRestart`，`watch` 还打印
+    // 「配置已热重载」—— 安全策略实际根本没生效。
+    // ==================================================================
+
+    type Mutation = (&'static str, fn(&mut ServerConfig));
+
+    /// 每一条 =（应报告的字段名，只改这一个字段的闭包）。
+    ///
+    /// 顺序与 [`restart_required_fields`] 的报告顺序一致；同一顶层字段有多个
+    /// 子字段时逐项列出（结构体配置段走序列化比较，多个子字段都要证明能触发）。
+    fn restart_only_mutations() -> Vec<Mutation> {
+        use nfrp_common::config::{HttpPluginConfig, PortRange, Protocol};
+        use nfrp_common::security::{FileSource, RoleConfig, ValueSource};
+
+        vec![
+            ("bind_addr", |c| c.bind_addr = "127.0.0.1".into()),
+            ("nlink", |c| c.nlink.enable = true),
+            ("nlink", |c| c.nlink.features.push("resume".into())),
+            ("nlink", |c| c.nlink.resume_ttl = 31),
+            ("nlink", |c| c.nlink.quic_listen = "127.0.0.1:7900".into()),
+            ("nlink", |c| c.nlink.batch_work_conn = 9),
+            ("nlink", |c| {
+                c.nlink.knock.push(nfrp_common::nlink::knock::KnockRule {
+                    port: 9000,
+                    secret: "s".into(),
+                    window: 30,
+                })
+            }),
+            ("nlink", |c| c.nlink.limits.push(Default::default())),
+            ("nlink", |c| c.nlink.identity_ttl = 301),
+            ("proxy_bind_addr", |c| {
+                c.proxy_bind_addr = "127.0.0.1".into()
+            }),
+            ("control_port", |c| c.control_port = 7001),
+            ("work_port", |c| c.work_port = 7002),
+            ("token", |c| c.token = "new-token".into()),
+            ("heartbeat_timeout", |c| c.heartbeat_timeout = 91),
+            ("work_conn_idle_timeout", |c| c.work_conn_idle_timeout = 92),
+            ("user_conn_timeout", |c| c.user_conn_timeout = 93),
+            ("max_pool_count", |c| c.max_pool_count = 7),
+            ("tcp_mux_keepalive_interval", |c| {
+                c.tcp_mux_keepalive_interval = 31
+            }),
+            ("tcp_keepalive", |c| c.tcp_keepalive = 94),
+            ("bind_port", |c| c.bind_port = Some(7003)),
+            ("protocol", |c| c.protocol = Protocol::FrpV2),
+            ("tcp_mux", |c| c.tcp_mux = false),
+            ("tls_force", |c| c.tls_force = true),
+            ("tls_cert_file", |c| {
+                c.tls_cert_file = "/tmp/server.crt".into()
+            }),
+            ("tls_key_file", |c| {
+                c.tls_key_file = "/tmp/server.key".into()
+            }),
+            ("tls_trusted_ca_file", |c| {
+                c.tls_trusted_ca_file = "/tmp/ca.crt".into()
+            }),
+            ("tls_use_system_ca", |c| c.tls_use_system_ca = true),
+            ("vhost_http_port", |c| c.vhost_http_port = Some(8080)),
+            ("vhost_https_port", |c| c.vhost_https_port = Some(8443)),
+            ("tcpmux_http_connect_port", |c| {
+                c.tcpmux_http_connect_port = Some(8081)
+            }),
+            ("tcpmux_passthrough", |c| c.tcpmux_passthrough = true),
+            ("vhost_http_timeout", |c| c.vhost_http_timeout = 61),
+            ("custom_404_page", |c| {
+                c.custom_404_page = "/tmp/404.html".into()
+            }),
+            ("subdomain_host", |c| {
+                c.subdomain_host = "example.com".into()
+            }),
+            ("log_to", |c| c.log_to = "server.log".into()),
+            ("max_days", |c| c.max_days = 8),
+            ("disable_print_color", |c| c.disable_print_color = true),
+            ("max_total_conns", |c| c.max_total_conns = 101),
+            ("max_clients", |c| c.max_clients = 102),
+            ("max_conns_per_client", |c| c.max_conns_per_client = 103),
+            ("max_pending_per_client", |c| c.max_pending_per_client = 104),
+            ("max_proxies_per_client", |c| c.max_proxies_per_client = 105),
+            ("lb_policy", |c| c.lb_policy = "leastconn".into()),
+            ("kcp_max_sessions", |c| c.kcp_max_sessions = 4096),
+            ("allow_ports", |c| {
+                c.allow_ports = vec![PortRange {
+                    start: 20000,
+                    end: 20001,
+                }]
+            }),
+            ("max_ports_per_client", |c| c.max_ports_per_client = 9),
+            ("detailed_errors_to_client", |c| {
+                c.detailed_errors_to_client = false
+            }),
+            ("transport_protocol", |c| {
+                c.transport_protocol = "quic".into()
+            }),
+            ("kcp_bind_port", |c| c.kcp_bind_port = Some(7101)),
+            ("quic_bind_port", |c| c.quic_bind_port = Some(7102)),
+            ("p2p_port", |c| c.p2p_port = Some(7103)),
+            ("dashboard_port", |c| c.dashboard_port = Some(7500)),
+            ("enable_prometheus", |c| c.enable_prometheus = true),
+            ("udp_packet_size", |c| c.udp_packet_size = 1500),
+            ("assets_dir", |c| c.assets_dir = "/tmp/assets".into()),
+            ("pprof_enable", |c| c.pprof_enable = true),
+            ("nathole_analysis_data_reserve_hours", |c| {
+                c.nathole_analysis_data_reserve_hours = 169
+            }),
+            ("default_role", |c| c.default_role = "ops".into()),
+            ("deny_unknown", |c| c.deny_unknown = true),
+            ("allow_insecure_dashboard", |c| {
+                c.allow_insecure_dashboard = true
+            }),
+            ("allow_insecure_no_auth", |c| {
+                c.allow_insecure_no_auth = true
+            }),
+            ("max_clock_skew_secs", |c| c.max_clock_skew_secs = 301),
+            ("hot_reload", |c| c.hot_reload = true),
+            ("vnet_port", |c| c.vnet_port = Some(7800)),
+            ("auth", |c| {
+                c.auth.oidc.issuer = "https://idp.example".into()
+            }),
+            ("auth", |c| c.auth.oidc.audience = "nfrp".into()),
+            ("auth", |c| {
+                c.auth.additional_scopes.push("NewWorkConns".into())
+            }),
+            ("auth", |c| {
+                c.auth.method = nfrp_common::security::AuthMethod::Oidc
+            }),
+            ("auth", |c| c.auth.token = "auth-token".into()),
+            ("auth", |c| {
+                c.auth.token_source = Some(ValueSource {
+                    kind: "file".into(),
+                    file: Some(FileSource {
+                        path: "/tmp/token".into(),
+                    }),
+                    exec: None,
+                })
+            }),
+            ("acl", |c| c.acl.allow.push("10.0.0.0/8".into())),
+            ("acl", |c| c.acl.deny.push("10.0.0.0/8".into())),
+            ("roles", |c| {
+                c.roles.push(RoleConfig {
+                    name: "ops".into(),
+                    ..Default::default()
+                })
+            }),
+            ("roles", |c| {
+                c.roles.push(RoleConfig {
+                    name: "ops".into(),
+                    port_range: Some("20000-30000".into()),
+                    ..Default::default()
+                })
+            }),
+            ("roles", |c| {
+                c.roles.push(RoleConfig {
+                    name: "ops".into(),
+                    allow_manage: true,
+                    ..Default::default()
+                })
+            }),
+            ("audit", |c| c.audit.enable = true),
+            ("audit", |c| c.audit.path = "/tmp/audit.jsonl".into()),
+            ("audit", |c| c.audit.max_entries = 1234),
+            ("audit", |c| c.audit.max_file_mb = 32),
+            ("websocket", |c| c.websocket.host = "ws.example.com".into()),
+            ("websocket", |c| c.websocket.path = "/ws".into()),
+            ("vnet", |c| c.vnet.address = "100.64.0.2".into()),
+            ("vnet", |c| c.vnet.gateway = "100.64.0.1".into()),
+            ("vnet", |c| c.vnet.auto_assign = true),
+            ("vnet", |c| c.vnet.network = "other".into()),
+            ("vnet", |c| c.vnet.subnet = "100.64.0.0/24".into()),
+            ("vnet", |c| c.vnet.mtu = 1300),
+            ("vnet", |c| c.vnet.server_port = 7901),
+            ("web_server", |c| c.web_server.addr = "127.0.0.2".into()),
+            ("web_server", |c| c.web_server.port = 7501),
+            ("web_server", |c| c.web_server.allow_insecure_remote = true),
+            ("web_server", |c| {
+                c.web_server.assets_dir = "/tmp/assets".into()
+            }),
+            ("web_server", |c| c.web_server.pprof_enable = true),
+            ("web_server", |c| {
+                c.web_server.tls.cert_file = "/tmp/web.crt".into()
+            }),
+            ("web_server", |c| c.web_server.tls.present = true),
+            ("metrics_server", |c| {
+                c.metrics_server.addr = "127.0.0.2".into()
+            }),
+            ("metrics_server", |c| c.metrics_server.port = 7600),
+            ("metrics_server", |c| {
+                c.metrics_server.user = "metrics".into()
+            }),
+            ("metrics_server", |c| {
+                c.metrics_server.password = "metrics-secret".into()
+            }),
+            ("metrics_server", |c| c.metrics_server.pprof_enable = true),
+            ("metrics_server", |c| {
+                c.metrics_server.tls.cert_file = "/tmp/metrics.crt".into()
+            }),
+            ("metrics_server", |c| c.metrics_server.tls.present = true),
+            ("http_plugins", |c| {
+                c.http_plugins.push(HttpPluginConfig {
+                    name: "audit".into(),
+                    addr: "127.0.0.1:9000".into(),
+                    path: "/hook".into(),
+                    ops: vec!["Login".into()],
+                    tls_verify: true,
+                })
+            }),
+            ("ssh_tunnel_gateway", |c| {
+                c.ssh_tunnel_gateway.bind_port = 2222
+            }),
+            ("ssh_tunnel_gateway", |c| {
+                c.ssh_tunnel_gateway.private_key_file = "/tmp/ssh.key".into()
+            }),
+            ("ssh_tunnel_gateway", |c| {
+                c.ssh_tunnel_gateway.auto_gen_private_key_path = "/tmp/auto.key".into()
+            }),
+            ("ssh_tunnel_gateway", |c| {
+                c.ssh_tunnel_gateway.authorized_keys_file = "/tmp/authorized".into()
+            }),
+        ]
+    }
+
+    /// 逐项验证：每个不可热改字段**单独**改动都必须被识别为「需重启」，
+    /// 且不能顺手把任何字段报成已热生效。
+    #[test]
+    fn 每个不可热改字段单独改动都需重启() {
+        let old = cfg();
+        let auth: DashboardAuth = Arc::new(std::sync::RwLock::new(None));
+        let mutations = restart_only_mutations();
+        assert!(mutations.len() >= 67);
+        for (name, mutate) in mutations {
+            let mut new = cfg();
+            mutate(&mut new);
+            let pending = apply_dynamic(&old, &new, None, &auth);
+            assert_eq!(
+                pending.fields,
+                vec![name],
+                "{name} 单独改动后应恰好报告 {name}，实际 {:?}",
+                pending.fields
+            );
+            assert!(
+                pending.applied.is_empty(),
+                "{name} 不应被当作已热生效：{:?}",
+                pending.applied
+            );
+        }
+    }
+
+    /// 所有不可热改字段同时改动：清单必须与穷尽清单**逐项且不重复**地一致。
+    ///
+    /// 新增 `ServerConfig` 字段时 `restart_required_fields` 的穷尽解构会先让
+    /// 编译失败；把它归类为重启字段后，还必须补进 `restart_only_mutations()`，
+    /// 否则这里会红。这样「漏报」和「报错字段名」都逃不掉。
+    #[test]
+    fn 所有不可热改字段一起改动也不漏报() {
+        let old = cfg();
+        let mut new = cfg();
+        let mut expected: Vec<&'static str> = Vec::new();
+        for (name, mutate) in restart_only_mutations() {
+            mutate(&mut new);
+            if !expected.contains(&name) {
+                expected.push(name);
+            }
+        }
+        let auth: DashboardAuth = Arc::new(std::sync::RwLock::new(None));
+        let pending = apply_dynamic(&old, &new, None, &auth);
+        assert_eq!(
+            pending.fields, expected,
+            "重启字段必须全部被报告、不重复、不遗漏"
+        );
+        assert!(pending.applied.is_empty(), "这些字段都不能热生效");
+        assert_eq!(expected.len(), 67, "重启字段总数（与穷尽解构一一对应）");
+    }
+
+    /// 面板凭据的两个来源（顶层 `dashboard_*` 与 `[webServer] user/password`）
+    /// 都是热字段：只改它们①不能报"需重启"，②必须真的写进 `auth`。
+    #[test]
+    fn 面板凭据两个来源都是热字段() {
+        let old = cfg();
+        let auth: DashboardAuth = Arc::new(std::sync::RwLock::new(None));
+
+        // ① 顶层字段
+        let mut top = cfg();
+        top.dashboard_user = "admin".into();
+        top.dashboard_pwd = "s3cret".into();
+        let pending = apply_dynamic(&old, &top, None, &auth);
+        assert!(
+            pending.is_empty(),
+            "顶层凭据应可热生效：{:?}",
+            pending.fields
+        );
+        assert_eq!(pending.applied, vec!["dashboard_creds"]);
+        assert_eq!(
+            auth.read().unwrap().clone(),
+            Some(("admin".to_string(), "s3cret".to_string()))
+        );
+
+        // ② [webServer] 回退字段：同样热生效，且不能被当成 `web_server` 需重启。
+        let auth2: DashboardAuth = Arc::new(std::sync::RwLock::new(None));
+        let mut ws = cfg();
+        ws.web_server.user = "webadmin".into();
+        ws.web_server.password = "websecret".into();
+        let pending = apply_dynamic(&old, &ws, None, &auth2);
+        assert!(
+            pending.is_empty(),
+            "webServer 凭据应可热生效，不能报 web_server 需重启：{:?}",
+            pending.fields
+        );
+        assert_eq!(pending.applied, vec!["dashboard_creds"]);
+        assert_eq!(
+            auth2.read().unwrap().clone(),
+            Some(("webadmin".to_string(), "websecret".to_string()))
+        );
+    }
+
+    /// `[webServer]` 里**非凭据**字段仍是启动期固化：与热凭据一起改时，
+    /// 必须分别报告「凭据已热生效」与 `web_server` 需重启，不能混为一谈。
+    #[test]
+    fn web_server非凭据字段与凭据分别归类() {
+        let old = cfg();
+        let mut new = cfg();
+        new.web_server.user = "admin".into();
+        new.web_server.password = "s3cret".into();
+        new.web_server.port = 7501;
+        let auth: DashboardAuth = Arc::new(std::sync::RwLock::new(None));
+        let pending = apply_dynamic(&old, &new, None, &auth);
+        assert_eq!(pending.fields, vec!["web_server"]);
+        assert_eq!(pending.applied, vec!["dashboard_creds"]);
+    }
+
+    /// `live` 快照只吸收真正热生效的字段。
+    ///
+    /// 只改 ACL 时：结果里**没有**任何热生效项（`watch` 不能再打印
+    /// 「配置已热重载」），`live.acl` 必须保持旧值；下一次哪怕只改
+    /// `log_level`，仍要提示 ACL 需重启，直到运维真的重启。
+    #[test]
+    fn 只改重启字段时没有任何热生效项且live不吸收新值() {
+        let current = Arc::new(cfg());
+        let mut new = cfg();
+        new.acl.deny.push("10.0.0.0/8".into());
+        let auth: DashboardAuth = Arc::new(std::sync::RwLock::new(None));
+
+        let outcome = reload_once(&current, &new, None, &auth).expect("安全闸门应放行");
+        assert_eq!(outcome.pending.fields, vec!["acl"]);
+        assert!(
+            outcome.pending.applied.is_empty(),
+            "ACL 不能热生效，watch 不得报成功"
+        );
+        assert!(
+            outcome.live.acl.deny.is_empty(),
+            "ACL 属重启字段，live 快照不能吸收未生效的新值"
+        );
+
+        // 文件里仍是新 ACL，运维顺手又改了一项 log_level：下一次 diff 必须
+        // 继续提示 ACL 需重启（因为 live 里保留的还是旧 ACL）。
+        let mut next = new.clone();
+        next.log_level = "debug".into();
+        let again = reload_once(&outcome.live, &next, None, &auth).expect("仍应放行");
+        assert_eq!(
+            again.pending.fields,
+            vec!["log_level", "acl"],
+            "ACL 未重启前，后续重载仍应继续提示它需重启"
+        );
+        assert!(again.pending.applied.is_empty());
+    }
+
+    /// 混合变更：热字段（面板凭据）生效并写入 `auth` + `live`；
+    /// 启动期字段（审计 / NLink / ACL）如实报告需重启且不进入 `live`。
+    #[test]
+    fn 热字段与重启字段混合时分别列出() {
+        let current = Arc::new(cfg());
+        let mut new = cfg();
+        new.dashboard_user = "admin".into();
+        new.dashboard_pwd = "s3cret".into();
+        new.audit.enable = true;
+        new.nlink.enable = true;
+        new.acl.deny.push("10.0.0.0/8".into());
+        let auth: DashboardAuth = Arc::new(std::sync::RwLock::new(None));
+
+        let outcome = reload_once(&current, &new, None, &auth).expect("面板未监听，应放行");
+        assert_eq!(
+            outcome.pending.fields,
+            vec!["nlink", "acl", "audit"],
+            "安全 / 审计 / NLink 变更必须报告需重启"
+        );
+        assert_eq!(outcome.pending.applied, vec!["dashboard_creds"]);
+        assert_eq!(outcome.live.dashboard_user, "admin");
+        assert_eq!(
+            auth.read().unwrap().clone(),
+            Some(("admin".to_string(), "s3cret".to_string()))
+        );
+        assert!(!outcome.live.audit.enable, "审计开关未热生效");
+        assert!(!outcome.live.nlink.enable, "NLink 开关未热生效");
+        assert!(outcome.live.acl.deny.is_empty(), "ACL 未热生效");
+    }
+
+    /// 安全闸门拒绝时 `reload_once` 返回 `None`，`auth` 保持旧凭据。
+    #[test]
+    fn 安全闸门拒绝时reload_once返回none() {
+        let live = safe_exposed_cfg();
+        let auth: DashboardAuth = Arc::new(std::sync::RwLock::new(Some((
+            "admin".to_string(),
+            "s3cret".to_string(),
+        ))));
+        let mut evil = live.clone();
+        evil.dashboard_user.clear();
+        evil.dashboard_pwd.clear();
+        evil.acl.deny.push("10.0.0.0/8".into());
+
+        assert!(
+            reload_once(&Arc::new(live), &evil, None, &auth).is_none(),
+            "对外面板清空凭据必须整份拒绝"
+        );
+        assert_eq!(
+            auth.read().unwrap().clone(),
+            Some(("admin".to_string(), "s3cret".to_string())),
+            "被拒绝时旧凭据必须保持"
+        );
     }
 }
