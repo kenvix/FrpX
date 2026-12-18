@@ -34,6 +34,7 @@ use std::{
 
 use anyhow::{anyhow, bail, Context, Result};
 use tokio::net::UdpSocket;
+use tokio::time::Instant;
 
 /// 单次查询的默认超时。
 const QUERY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -857,17 +858,144 @@ async fn query(
     let id = u16::from_be_bytes(idb);
 
     let req = build_query(id, name, qtype)?;
-    sock.send_to(&req, server)
+    // 与 Go `net.Dial("udp", server)` 一样先 connect：内核只放行 `server`
+    // 发来的数据报，off-path 的伪造包在进入用户态之前就被丢掉。用户态循环
+    // 里仍会再核对一次来源（见下），双保险。
+    sock.connect(server)
+        .await
+        .with_context(|| format!("连接 DNS {server} 失败"))?;
+    sock.send(&req)
         .await
         .with_context(|| format!("向 DNS {server} 发送查询失败"))?;
 
+    // 一次查询只用一个绝对 deadline：不断到来的无关/过期数据报不能把等待
+    // 时间无限延长。旧实现只 `recv_from` 一次，任何先到的无关/畸形 UDP
+    // 报文都会直接变成查询错误，真实应答晚 1ms 就被丢掉。
+    let deadline = Instant::now() + QUERY_TIMEOUT;
     let mut buf = vec![0u8; MAX_RESP];
-    let (n, _from) = tokio::time::timeout(QUERY_TIMEOUT, sock.recv_from(&mut buf))
-        .await
-        .map_err(|_| anyhow!("等 DNS {server} 的应答超时（{}s）", QUERY_TIMEOUT.as_secs()))?
-        .with_context(|| format!("从 DNS {server} 收应答失败"))?;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            bail!("等 DNS {server} 的应答超时（{}s）", QUERY_TIMEOUT.as_secs());
+        }
+        let (n, from) = match tokio::time::timeout(remaining, sock.recv_from(&mut buf)).await {
+            Err(_) => bail!("等 DNS {server} 的应答超时（{}s）", QUERY_TIMEOUT.as_secs()),
+            Ok(Err(e)) => {
+                return Err(e).with_context(|| format!("从 DNS {server} 收应答失败"));
+            }
+            Ok(Ok(v)) => v,
+        };
+        // 来源不符、事务 ID 不符、QR=0、问题段回显别的查询、头部/问题段
+        // 畸形或截断：都只说明不是本次查询的应答，丢掉后继续等（与 Go
+        // `dnsPacketRoundTrip` 的 `continue` 一致）。
+        if !same_peer(from, server) {
+            continue;
+        }
+        let reply = &buf[..n];
+        if !response_matches(reply, id, name, qtype) {
+            continue;
+        }
+        // 到这里才是一条与本次查询匹配的应答：非零 rcode（NXDOMAIN /
+        // SERVFAIL 等）、NOERROR 但无记录、答案段畸形都应当立即作为错误
+        // 返回，而不是当成噪声继续等到超时。
+        return parse_response(reply, id, name, qtype);
+    }
+}
 
-    parse_response(&buf[..n], id, name, qtype)
+/// 两个 UDP 对端是否同一地址（只比 IP + 端口；IPv6 scope id 是本地选路
+/// 信息，`recv_from` 回填的值与解析出的目标不一定相同，不参与比较）。
+/// 目标写成未指定地址（`0.0.0.0` / `::`）时按同族同端口放行——本机
+/// mock 绑定通配地址时，`recv_from` 回填的是实际接口地址而不是通配地址。
+fn same_peer(a: SocketAddr, b: SocketAddr) -> bool {
+    a.port() == b.port() && (a.ip() == b.ip() || a.ip().is_unspecified() || b.ip().is_unspecified())
+}
+
+/// 从 DNS 报文的 `start` 处读出一个域名（支持压缩指针），返回各标签
+/// （保留原始字节，不要求 UTF-8）与名字结束后的位置。
+fn read_name_labels(buf: &[u8], start: usize) -> Result<(Vec<Vec<u8>>, usize)> {
+    let mut labels = Vec::new();
+    let mut pos = start;
+    let mut end = None;
+    let mut jumps = 0usize;
+    loop {
+        let Some(&len) = buf.get(pos) else {
+            bail!("DNS 名字越界");
+        };
+        if len == 0 {
+            return Ok((labels, end.unwrap_or(pos + 1)));
+        }
+        if len & 0xC0 == 0xC0 {
+            let Some(&lo) = buf.get(pos + 1) else {
+                bail!("DNS 压缩指针越界");
+            };
+            end.get_or_insert(pos + 2);
+            jumps += 1;
+            if jumps > 32 {
+                bail!("DNS 压缩指针成环");
+            }
+            let ptr = (usize::from(len & 0x3F) << 8) | usize::from(lo);
+            if ptr >= buf.len() {
+                bail!("DNS 压缩指针越界");
+            }
+            pos = ptr;
+            continue;
+        }
+        if len & 0xC0 != 0 {
+            bail!("DNS 名字段类型非法（{len:#04x}）");
+        }
+        let n = usize::from(len);
+        let Some(label) = buf.get(pos + 1..pos + 1 + n) else {
+            bail!("DNS 名字越界");
+        };
+        labels.push(label.to_vec());
+        pos += 1 + n;
+    }
+}
+
+/// 应答问题段里的名字是否就是查询名（ASCII 大小写不敏感，忽略末尾根点）。
+fn qname_matches(labels: &[Vec<u8>], name: &str) -> bool {
+    let trimmed = name.strip_suffix('.').unwrap_or(name);
+    let expected: Vec<&[u8]> = if trimmed.is_empty() {
+        Vec::new()
+    } else {
+        trimmed.split('.').map(str::as_bytes).collect()
+    };
+    labels.len() == expected.len()
+        && labels
+            .iter()
+            .zip(expected)
+            .all(|(got, want)| got.as_slice().eq_ignore_ascii_case(want))
+}
+
+/// 这条 UDP 报文是否就是这次查询的应答（而不是过期/无关/畸形的数据报）。
+///
+/// 对齐 Go 1.26 `dnsPacketRoundTrip` + `checkResponse`：头部合法、QR=1、
+/// 事务 ID 相同，问题段还要回显同一个名字 / QTYPE / QCLASS（IN）。任何
+/// 一项不满足都只说明它不是本次查询的应答，应当丢弃并继续等；匹配之后
+/// 的 rcode、答案段与截断错误才由 [`parse_response`] 当作真实应答错误返回。
+fn response_matches(buf: &[u8], id: u16, name: &str, qtype: u16) -> bool {
+    if buf.len() < 12 {
+        return false;
+    }
+    if u16::from_be_bytes([buf[0], buf[1]]) != id {
+        return false;
+    }
+    if u16::from_be_bytes([buf[2], buf[3]]) & 0x8000 == 0 {
+        return false;
+    }
+    // 至少要有 1 个问题，才能像 Go 的 checkResponse 一样确认回显。
+    if u16::from_be_bytes([buf[4], buf[5]]) == 0 {
+        return false;
+    }
+    let Ok((labels, pos)) = read_name_labels(buf, 12) else {
+        return false;
+    };
+    let Some(head) = buf.get(pos..pos + 4) else {
+        return false;
+    };
+    u16::from_be_bytes([head[0], head[1]]) == qtype
+        && u16::from_be_bytes([head[2], head[3]]) == 1
+        && qname_matches(&labels, name)
 }
 
 /// 解析应答，只取我们问的那一类记录。
@@ -2358,5 +2486,317 @@ mod tests {
                 "默认 ndots 下应先命中搜索域候选名，实际：{queried:?}"
             );
         }
+    }
+
+    /// 把点分域名编码成未压缩的 DNS 名字（带末尾 0 标签）。
+    fn encode_dns_name(name: &str) -> Vec<u8> {
+        let mut out = Vec::new();
+        for label in name
+            .trim_end_matches('.')
+            .split('.')
+            .filter(|label| !label.is_empty())
+        {
+            out.push(label.len() as u8);
+            out.extend_from_slice(label.as_bytes());
+        }
+        out.push(0);
+        out
+    }
+
+    /// 造一份最小 DNS 应答：回显 `question`（NAME+QTYPE+QCLASS）并附带
+    /// `answers` 里的 `(RTYPE, RDATA)` 记录。
+    fn build_dns_reply(
+        id: u16,
+        flags: u16,
+        question: &[u8],
+        answers: &[(u16, Vec<u8>)],
+    ) -> Vec<u8> {
+        let mut resp = Vec::new();
+        resp.extend_from_slice(&id.to_be_bytes());
+        resp.extend_from_slice(&flags.to_be_bytes());
+        resp.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT
+        resp.extend_from_slice(&(answers.len() as u16).to_be_bytes());
+        resp.extend_from_slice(&0u16.to_be_bytes()); // NSCOUNT
+        resp.extend_from_slice(&0u16.to_be_bytes()); // ARCOUNT
+        resp.extend_from_slice(question);
+        for (rtype, rdata) in answers {
+            resp.extend_from_slice(&[0xC0, 0x0C]); // 指向问题名
+            resp.extend_from_slice(&rtype.to_be_bytes());
+            resp.extend_from_slice(&1u16.to_be_bytes()); // IN
+            resp.extend_from_slice(&60u32.to_be_bytes()); // TTL
+            resp.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+            resp.extend_from_slice(rdata);
+        }
+        resp
+    }
+
+    fn ip_rdata(ip: IpAddr) -> Vec<u8> {
+        match ip {
+            IpAddr::V4(v4) => v4.octets().to_vec(),
+            IpAddr::V6(v6) => v6.octets().to_vec(),
+        }
+    }
+
+    /// 回归（Round 23）：查询 socket 只 `recv_from` 一次时，先到的过期/
+    /// 无关/畸形 UDP 报文会直接中止查询。这里 mock 对每个查询先发 6 枚噪声
+    /// （错 ID、QR=0、问题段回显别的名字并带诱饵答案、过短、截断头、越界
+    /// 压缩指针），80ms 后才发真实 A/AAAA 应答；resolve_via 必须拿到真实地址。
+    #[tokio::test]
+    async fn dns_忽略过期无关与畸形应答后仍解析成功() {
+        let a_ip: IpAddr = "198.51.100.91".parse().unwrap();
+        let aaaa_ip: IpAddr = "2001:db8::91".parse().unwrap();
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let dns_addr = sock.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 4096];
+            loop {
+                let Ok((n, peer)) = sock.recv_from(&mut buf).await else {
+                    break;
+                };
+                let query = &buf[..n];
+                let Some((_qname, qtype, question_end)) = parse_query_question(query) else {
+                    continue;
+                };
+                let id = u16::from_be_bytes([query[0], query[1]]);
+                let question = &query[12..question_end];
+                let valid_ip = if qtype == 1 { a_ip } else { aaaa_ip };
+                let bait_ip: IpAddr = if qtype == 1 {
+                    "198.18.0.1".parse().unwrap()
+                } else {
+                    "2001:db8:dead::1".parse().unwrap()
+                };
+                let valid = build_dns_reply(id, 0x8180, question, &[(qtype, ip_rdata(valid_ip))]);
+
+                // 1) 过期事务：ID 不匹配，其余完全合法。
+                let mut wrong_id = valid.clone();
+                wrong_id[0..2].copy_from_slice(&(id ^ 0xffff).to_be_bytes());
+                sock.send_to(&wrong_id, peer).await.unwrap();
+
+                // 2) QR=0（把应答头写成查询的样子）。
+                let mut qr0 = valid.clone();
+                qr0[2..4].copy_from_slice(&0x0180u16.to_be_bytes());
+                sock.send_to(&qr0, peer).await.unwrap();
+
+                // 3) 同 ID，但问题段回显别的名字；答案条数与 QTYPE 都匹配，
+                //    旧解析器不校验问题段，会把诱饵答案当成本次结果。
+                let mut wrong_question = encode_dns_name("other.invalid");
+                wrong_question.extend_from_slice(&qtype.to_be_bytes());
+                wrong_question.extend_from_slice(&1u16.to_be_bytes());
+                let bait =
+                    build_dns_reply(id, 0x8180, &wrong_question, &[(qtype, ip_rdata(bait_ip))]);
+                sock.send_to(&bait, peer).await.unwrap();
+
+                // 4) 过短与截断头。
+                sock.send_to(&[0u8; 5], peer).await.unwrap();
+                sock.send_to(&valid[..10], peer).await.unwrap();
+
+                // 5) 头部合法但问题名是指向缓冲区外的压缩指针。
+                let mut bad_pointer = Vec::new();
+                bad_pointer.extend_from_slice(&id.to_be_bytes());
+                bad_pointer.extend_from_slice(&0x8180u16.to_be_bytes());
+                bad_pointer.extend_from_slice(&1u16.to_be_bytes());
+                bad_pointer.extend_from_slice(&[0u8; 6]);
+                bad_pointer.extend_from_slice(&[0xC0, 0xFF]);
+                sock.send_to(&bad_pointer, peer).await.unwrap();
+
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                sock.send_to(&valid, peer).await.unwrap();
+            }
+        });
+
+        let got = resolve_via(&dns_addr.to_string(), "stale-a.test")
+            .await
+            .expect("过期/无关/畸形数据报之后到达的真实应答仍必须被接受");
+        assert_eq!(got, vec![a_ip, aaaa_ip]);
+    }
+
+    /// 回归（Round 23）：来源地址不符的合法应答不能污染查询。mock 先从
+    /// 另一枚 socket 发回一份 ID/问题/答案全对但地址是诱饵的应答，80ms
+    /// 后才从真实 DNS 地址发回正确应答；必须返回真实地址（旧实现不检查
+    /// `from`，会直接采用诱饵地址）。
+    #[tokio::test]
+    async fn dns_忽略来源不符的合法应答() {
+        let real_a: IpAddr = "198.51.100.92".parse().unwrap();
+        let real_aaaa: IpAddr = "2001:db8::92".parse().unwrap();
+        let bait_a: IpAddr = "198.18.0.2".parse().unwrap();
+        let bait_aaaa: IpAddr = "2001:db8:dead::2".parse().unwrap();
+
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let dns_addr = sock.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 4096];
+            loop {
+                let Ok((n, peer)) = sock.recv_from(&mut buf).await else {
+                    break;
+                };
+                let query = &buf[..n];
+                let Some((_qname, qtype, question_end)) = parse_query_question(query) else {
+                    continue;
+                };
+                let id = u16::from_be_bytes([query[0], query[1]]);
+                let question = &query[12..question_end];
+                let (real, bait) = if qtype == 1 {
+                    (real_a, bait_a)
+                } else {
+                    (real_aaaa, bait_aaaa)
+                };
+                // 完全合法、但源地址不是 dns_addr 的诱饵应答。
+                let stray = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                let bait_resp = build_dns_reply(id, 0x8180, question, &[(qtype, ip_rdata(bait))]);
+                stray.send_to(&bait_resp, peer).await.unwrap();
+
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                let valid = build_dns_reply(id, 0x8180, question, &[(qtype, ip_rdata(real))]);
+                sock.send_to(&valid, peer).await.unwrap();
+            }
+        });
+
+        let got = resolve_via(&dns_addr.to_string(), "wrong-source.test")
+            .await
+            .expect("来源不符的诱饵不应答应该被忽略");
+        assert_eq!(
+            got,
+            vec![real_a, real_aaaa],
+            "必须采用真实 DNS 地址发回的应答，而不是 wrong-source 的诱饵"
+        );
+    }
+
+    /// 回归（Round 23）：与事务匹配的否定应答（NXDOMAIN、NOERROR 但无
+    /// 记录）不是“无关报文”，必须立即结束查询并报错，不能继续等到 5s
+    /// 超时。这里先发一枚错 ID 噪声，再发匹配的否定应答。
+    #[tokio::test]
+    async fn dns_匹配的否定应答仍立即完成() {
+        for rcode in [3u8, 0u8] {
+            let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let dns_addr = sock.local_addr().unwrap();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                loop {
+                    let Ok((n, peer)) = sock.recv_from(&mut buf).await else {
+                        break;
+                    };
+                    let query = &buf[..n];
+                    let Some((_qname, _qtype, question_end)) = parse_query_question(query) else {
+                        continue;
+                    };
+                    let id = u16::from_be_bytes([query[0], query[1]]);
+                    let question = &query[12..question_end];
+                    let flags = 0x8180u16 | u16::from(rcode);
+
+                    // 先来一枚错事务 ID 的噪声（旧实现会在这里报错退出）。
+                    let stale = build_dns_reply(id ^ 1, flags, question, &[]);
+                    sock.send_to(&stale, peer).await.unwrap();
+
+                    // 再回与本次事务匹配的否定应答；之后保持静默。
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    let negative = build_dns_reply(id, flags, question, &[]);
+                    sock.send_to(&negative, peer).await.unwrap();
+                }
+            });
+
+            let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let t0 = Instant::now();
+            let err = query(&client, dns_addr, "negative.test.", 1)
+                .await
+                .expect_err("匹配的否定应答应立即返回错误");
+            let elapsed = t0.elapsed();
+            let text = format!("{err:#}");
+            assert!(
+                elapsed < Duration::from_secs(1),
+                "rcode={rcode} 的匹配否定应答不应被当作噪声等到 5s 超时：{elapsed:?} {text}"
+            );
+            if rcode == 3 {
+                assert!(text.contains("错误码 3"), "NXDOMAIN 应报错误码 3：{text}");
+            } else {
+                assert!(
+                    text.contains("没有") && text.contains("所求记录"),
+                    "NOERROR 空答案应报没有记录：{text}"
+                );
+            }
+        }
+    }
+
+    /// Round 23：匹配条件保持“事务 + 问题段回显”语义；匹配后的截断/错误
+    /// 应答仍由 parse_response 作为真实错误返回。
+    #[test]
+    fn 只有事务与问题段都匹配的报文才算本次查询的应答() {
+        let id = 0x4242u16;
+        let mut question = encode_dns_name("example.com");
+        question.extend_from_slice(&1u16.to_be_bytes());
+        question.extend_from_slice(&1u16.to_be_bytes());
+        let valid = build_dns_reply(id, 0x8180, &question, &[(1, vec![1, 2, 3, 4])]);
+
+        assert!(response_matches(&valid, id, "example.com.", 1));
+        assert!(
+            response_matches(&valid, id, "EXAMPLE.COM", 1),
+            "名字比较不区分大小写"
+        );
+        assert!(
+            response_matches(&valid, id, "example.com", 1),
+            "忽略末尾根点"
+        );
+
+        assert!(
+            !response_matches(&valid, id ^ 1, "example.com.", 1),
+            "错事务 ID"
+        );
+        assert!(
+            !response_matches(&valid[..11], id, "example.com.", 1),
+            "短报文"
+        );
+        let mut qr0 = valid.clone();
+        qr0[2..4].copy_from_slice(&0x0180u16.to_be_bytes());
+        assert!(!response_matches(&qr0, id, "example.com.", 1), "QR=0");
+        assert!(
+            !response_matches(&valid, id, "other.example.", 1),
+            "问题名不符"
+        );
+        assert!(
+            !response_matches(&valid, id, "example.com.", 28),
+            "QTYPE 不符"
+        );
+
+        let mut wrong_qtype = question.clone();
+        wrong_qtype[question.len() - 4..question.len() - 2].copy_from_slice(&28u16.to_be_bytes());
+        let wrong_type_reply = build_dns_reply(id, 0x8180, &wrong_qtype, &[(1, vec![1, 2, 3, 4])]);
+        assert!(
+            !response_matches(&wrong_type_reply, id, "example.com.", 1),
+            "回显 QTYPE 不符"
+        );
+
+        let mut wrong_class = question.clone();
+        wrong_class[question.len() - 2..].copy_from_slice(&3u16.to_be_bytes());
+        let wrong_class_reply = build_dns_reply(id, 0x8180, &wrong_class, &[(1, vec![1, 2, 3, 4])]);
+        assert!(
+            !response_matches(&wrong_class_reply, id, "example.com.", 1),
+            "QCLASS 非 IN"
+        );
+
+        // 同事务 ID、QR=1 但问题段压缩指针越界：算无关/畸形，不算匹配。
+        let mut bad_pointer = Vec::new();
+        bad_pointer.extend_from_slice(&id.to_be_bytes());
+        bad_pointer.extend_from_slice(&0x8180u16.to_be_bytes());
+        bad_pointer.extend_from_slice(&1u16.to_be_bytes());
+        bad_pointer.extend_from_slice(&[0u8; 6]);
+        bad_pointer.extend_from_slice(&[0xC0, 0xFF]);
+        assert!(!response_matches(&bad_pointer, id, "example.com.", 1));
+
+        // NXDOMAIN / NOERROR 空答案在分类上仍算“匹配”，随后由 parse_response
+        // 当作真实否定结果报错（不能被 ignore 掉）。
+        let nxdomain = build_dns_reply(id, 0x8183, &question, &[]);
+        assert!(response_matches(&nxdomain, id, "example.com.", 1));
+        assert!(parse_response(&nxdomain, id, "example.com.", 1).is_err());
+        let empty = build_dns_reply(id, 0x8180, &question, &[]);
+        assert!(response_matches(&empty, id, "example.com.", 1));
+        assert!(parse_response(&empty, id, "example.com.", 1).is_err());
+
+        // 问题段匹配但答案被截断：分类仍为匹配 → 真实错误，而不是继续等。
+        assert!(response_matches(
+            &valid[..valid.len() - 1],
+            id,
+            "example.com.",
+            1
+        ));
+        assert!(parse_response(&valid[..valid.len() - 1], id, "example.com.", 1).is_err());
     }
 }

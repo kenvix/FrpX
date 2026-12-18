@@ -32,12 +32,16 @@ const MAGIC_COOKIE: u32 = 0x2112_A442;
 const BINDING_REQUEST: u16 = 0x0001;
 /// Binding Response 的 message type。
 const BINDING_RESPONSE: u16 = 0x0101;
+/// Binding Error Response 的 message type（RFC 5389 §7.3.2；golib 的 `bindingError`）。
+const BINDING_ERROR_RESPONSE: u16 = 0x0111;
 /// XOR-MAPPED-ADDRESS 属性。
 const ATTR_XOR_MAPPED: u16 = 0x0020;
 /// 老式 MAPPED-ADDRESS 属性（RFC 3489）。
 const ATTR_MAPPED: u16 = 0x0001;
 /// RFC 5780 OTHER-ADDRESS：另一个 STUN 监听地址，用于第二映射分类。
 const ATTR_OTHER: u16 = 0x802c;
+/// ERROR-CODE 属性（Binding Error Response 里带错误码）。
+const ATTR_ERROR_CODE: u16 = 0x0009;
 
 /// 单次探测（一个候选地址）的默认超时。
 const TIMEOUT: Duration = Duration::from_secs(3);
@@ -188,12 +192,106 @@ async fn probe_once_within(
     sock.send_to(&build_binding_request(&txn), dst)
         .await
         .with_context(|| format!("向 STUN {dst} 发送 Binding Request 失败"))?;
+
+    // 一次探测只用一个绝对 deadline：持续到来的无关/过期数据报不能把等待
+    // 时间无限延长。旧实现只 `recv_from` 一次，任何先到的旧事务应答或杂包
+    // 都会直接变成这个候选的 Err，当前事务的真实应答随后到达也被丢掉。
+    let deadline = Instant::now() + timeout;
     let mut buf = vec![0u8; 1500];
-    let (n, _) = tokio::time::timeout(timeout, sock.recv_from(&mut buf))
-        .await
-        .map_err(|_| anyhow!("等 STUN {dst} 应答超时（{timeout:?}）"))?
-        .with_context(|| format!("从 STUN {dst} 收应答失败"))?;
-    parse_binding_response_parts(&buf[..n], &txn)
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            bail!("等 STUN {dst} 应答超时（{timeout:?}）");
+        }
+        let (n, from) = match tokio::time::timeout(remaining, sock.recv_from(&mut buf)).await {
+            Err(_) => bail!("等 STUN {dst} 应答超时（{timeout:?}）"),
+            Ok(Err(e)) => {
+                return Err(e).with_context(|| format!("从 STUN {dst} 收应答失败"));
+            }
+            Ok(Ok(v)) => v,
+        };
+        // 来源不符、旧事务 ID、非 Binding 应答、cookie 错误、头部过短/
+        // 畸形：都只说明它不是本次事务的应答，丢掉继续等（golib
+        // `Client.Do` 的 "Unrelated datagrams are discarded"）。
+        if !same_peer(from, dst) {
+            continue;
+        }
+        match correlate_binding_reply(&buf[..n], &txn) {
+            None => continue,
+            // 已确认是本次事务的应答：解析错误 / Binding 错误应答都立即
+            // 作为这个候选的真实失败返回，而不是当噪声忽略。
+            Some(result) => return result,
+        }
+    }
+}
+
+/// 两个 UDP 对端是否同一地址（只比 IP + 端口；IPv6 scope id 是本地选路
+/// 信息，`recv_from` 回填的值与解析出的目标不一定相同，不参与比较）。
+/// 目标写成未指定地址（`0.0.0.0` / `::`）时按同端口放行——本机 mock 绑定
+/// 通配地址时，`recv_from` 回填的是实际接口地址而不是通配地址。
+fn same_peer(a: SocketAddr, b: SocketAddr) -> bool {
+    a.port() == b.port() && (a.ip() == b.ip() || a.ip().is_unspecified() || b.ip().is_unspecified())
+}
+
+/// 报文是否与本次 STUN 事务关联；关联时返回解析结果。
+///
+/// 对齐 golib `BindingTransaction.Process` 的 `isCorrelatedResponse`：长度
+/// 足够、message type 是 Binding 成功/错误应答、magic cookie 与 96 位事务 ID
+/// 均匹配才算关联；否则视为过期/无关数据报（`None`），调用方应继续等待。
+/// 关联后的解析错误、Binding 错误应答都是本次事务的真实结果，由 `Some(Err)`
+/// 返回给调用方。
+fn correlate_binding_reply(
+    buf: &[u8],
+    txn: &[u8; 12],
+) -> Option<Result<(SocketAddr, Option<SocketAddr>)>> {
+    if buf.len() < 20 {
+        return None;
+    }
+    let mtype = u16::from_be_bytes([buf[0], buf[1]]);
+    if mtype != BINDING_RESPONSE && mtype != BINDING_ERROR_RESPONSE {
+        return None;
+    }
+    let cookie = u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]);
+    if cookie != MAGIC_COOKIE {
+        return None;
+    }
+    if &buf[8..20] != txn {
+        return None;
+    }
+    if mtype == BINDING_ERROR_RESPONSE {
+        let code = binding_error_code(buf)
+            .map(|c| format!("，ERROR-CODE={c}"))
+            .unwrap_or_default();
+        return Some(Err(anyhow!(
+            "STUN 服务器返回 Binding 错误应答（type {mtype:#06x}{code}）"
+        )));
+    }
+    Some(parse_binding_response_parts(buf, txn))
+}
+
+/// 从 Binding Error Response 的 ERROR-CODE 属性解出 `class * 100 + number`。
+fn binding_error_code(buf: &[u8]) -> Option<u16> {
+    let len = usize::from(u16::from_be_bytes([buf[2], buf[3]]));
+    let end = 20usize.checked_add(len)?;
+    if end > buf.len() {
+        return None;
+    }
+    let mut pos = 20usize;
+    while pos + 4 <= end {
+        let atype = u16::from_be_bytes([buf[pos], buf[pos + 1]]);
+        let alen = usize::from(u16::from_be_bytes([buf[pos + 2], buf[pos + 3]]));
+        pos += 4;
+        if pos + alen > end {
+            return None;
+        }
+        if atype == ATTR_ERROR_CODE && alen >= 4 {
+            let class = buf[pos + 2] & 0x07;
+            let number = buf[pos + 3];
+            return Some(u16::from(class) * 100 + u16::from(number));
+        }
+        pos += (alen + 3) & !3;
+    }
+    None
 }
 
 /// 像官方 `nathole.Discover` 一样：用同一个 socket 探测所有 STUN 服务器，
@@ -1179,5 +1277,200 @@ mod tests {
         assert_eq!(got, vec![mapped1, mapped2], "应按配置顺序收集全部映射");
         h1.abort();
         h2.abort();
+    }
+
+    /// Round 23：只有关联字段（类型 / cookie / 事务 ID）都匹配的报文才是
+    /// 本次事务的应答；关联后的截断、Binding 错误应答仍作为真实错误返回。
+    #[test]
+    fn 只有关联字段匹配的报文才算本次事务的应答() {
+        let txn = [0x11u8; 12];
+        let mapped: SocketAddr = "203.0.113.40:40004".parse().unwrap();
+        let good = xor_mapped_response(&txn, mapped);
+        let got = correlate_binding_reply(&good, &txn)
+            .expect("合法 Binding 应答应关联")
+            .expect("解析应成功");
+        assert_eq!(got, (mapped, None));
+
+        let mut wrong_txn = txn;
+        wrong_txn[11] ^= 1;
+        assert!(
+            correlate_binding_reply(&good, &wrong_txn).is_none(),
+            "旧事务 ID"
+        );
+        assert!(
+            correlate_binding_reply(&good[..19], &txn).is_none(),
+            "不足 STUN 头"
+        );
+        let mut wrong_cookie = good.clone();
+        wrong_cookie[4] ^= 0xff;
+        assert!(
+            correlate_binding_reply(&wrong_cookie, &txn).is_none(),
+            "magic cookie 错"
+        );
+        let mut wrong_type = good.clone();
+        wrong_type[0..2].copy_from_slice(&BINDING_REQUEST.to_be_bytes());
+        assert!(
+            correlate_binding_reply(&wrong_type, &txn).is_none(),
+            "非 Binding 应答"
+        );
+
+        // 关联成功但长度字段越界：真实错误。
+        let mut truncated = good.clone();
+        let len = u16::from_be_bytes([truncated[2], truncated[3]]);
+        truncated[2..4].copy_from_slice(&(len + 8).to_be_bytes());
+        assert!(matches!(
+            correlate_binding_reply(&truncated, &txn),
+            Some(Err(_))
+        ));
+
+        // Binding Error Response（ERROR-CODE=400）关联成功 → 真实错误。
+        let mut err_resp = Vec::new();
+        err_resp.extend_from_slice(&BINDING_ERROR_RESPONSE.to_be_bytes());
+        err_resp.extend_from_slice(&8u16.to_be_bytes());
+        err_resp.extend_from_slice(&MAGIC_COOKIE.to_be_bytes());
+        err_resp.extend_from_slice(&txn);
+        err_resp.extend_from_slice(&ATTR_ERROR_CODE.to_be_bytes());
+        err_resp.extend_from_slice(&4u16.to_be_bytes());
+        err_resp.extend_from_slice(&[0, 0, 4, 0]); // class=4, number=0 → 400
+        let e = correlate_binding_reply(&err_resp, &txn)
+            .expect("Binding 错误应答应关联")
+            .unwrap_err();
+        let text = format!("{e:#}");
+        assert!(text.contains("错误应答") && text.contains("400"), "{text}");
+    }
+
+    /// 回归（Round 23）：上一个服务器/候选的**迟到应答**不能被当作下一个
+    /// 候选的失败。旧实现只 recv 一次，会把候选 1 的旧事务应答（来自另一
+    /// 地址、事务 ID 不匹配）当成候选 2 的 Err，随后候选 2 的真实应答被丢掉。
+    #[tokio::test]
+    async fn 上一服务器的迟到应答不会中断下一候选的探测() {
+        let mapped1: SocketAddr = "203.0.113.51:41001".parse().unwrap();
+        let mapped2: SocketAddr = "203.0.113.52:41002".parse().unwrap();
+
+        let s1 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let a1 = s1.local_addr().unwrap();
+        let s2 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let a2 = s2.local_addr().unwrap();
+
+        let (s2_seen_tx, s2_seen_rx) = tokio::sync::oneshot::channel::<()>();
+        let h1 = tokio::spawn(async move {
+            let mut buf = [0u8; 1500];
+            let (_n, peer) = s1.recv_from(&mut buf).await.unwrap();
+            let txn: [u8; 12] = buf[8..20].try_into().unwrap();
+            // 等候选 2 也收到请求后，再把候选 1 的旧应答发回给客户端。
+            let _ = s2_seen_rx.await;
+            let _ = s1.send_to(&xor_mapped_response(&txn, mapped1), peer).await;
+        });
+        let h2 = tokio::spawn(async move {
+            let mut buf = [0u8; 1500];
+            let (_n, peer) = s2.recv_from(&mut buf).await.unwrap();
+            let txn: [u8; 12] = buf[8..20].try_into().unwrap();
+            let _ = s2_seen_tx.send(());
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            let _ = s2.send_to(&xor_mapped_response(&txn, mapped2), peer).await;
+        });
+
+        let sock = UdpSocket::bind("0.0.0.0:0").await.unwrap();
+        let got = probe_with_all_resolved_until(
+            &sock,
+            &[
+                ("stale-1.test".to_string(), vec![a1]),
+                ("stale-2.test".to_string(), vec![a2]),
+            ],
+            Instant::now() + Duration::from_millis(2000),
+        )
+        .await
+        .expect("旧服务器的迟到应答应被忽略，候选 2 的真实应答应成功");
+        assert_eq!(got, vec![mapped2]);
+        h1.await.unwrap();
+        h2.await.unwrap();
+    }
+
+    /// 回归（Round 23）：同一个候选等待期间，来源不符、旧事务 ID、非
+    /// Binding 应答、magic cookie 错误、过短/截断的 UDP 噪声都必须被忽略；
+    /// 真实应答稍后到达仍要成功（旧实现会在第一枚噪声上直接失败）。
+    #[tokio::test]
+    async fn 单次探测忽略来源与事务不匹配的噪声后仍成功() {
+        let mapped: SocketAddr = "203.0.113.53:41003".parse().unwrap();
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let server_addr = server.local_addr().unwrap();
+        let h = tokio::spawn(async move {
+            let mut buf = [0u8; 1500];
+            let (n, peer) = server.recv_from(&mut buf).await.unwrap();
+            assert!(n >= 20);
+            let txn: [u8; 12] = buf[8..20].try_into().unwrap();
+            let good = xor_mapped_response(&txn, mapped);
+
+            // 1) 过短/畸形数据报。
+            server.send_to(&[0u8; 7], peer).await.unwrap();
+            server.send_to(&good[..19], peer).await.unwrap();
+
+            // 2) 旧事务的合法 Binding 应答（事务 ID 不匹配）。
+            let mut stale_txn = txn;
+            stale_txn[0] ^= 0xff;
+            server
+                .send_to(&xor_mapped_response(&stale_txn, mapped), peer)
+                .await
+                .unwrap();
+
+            // 3) 同事务 ID 但不是 Binding 应答（例如把请求原样回显）。
+            let mut wrong_type = good.clone();
+            wrong_type[0..2].copy_from_slice(&BINDING_REQUEST.to_be_bytes());
+            server.send_to(&wrong_type, peer).await.unwrap();
+
+            // 4) 同事务 ID 但 magic cookie 错误。
+            let mut wrong_cookie = good.clone();
+            wrong_cookie[4..8].copy_from_slice(&0xDEAD_BEEFu32.to_be_bytes());
+            server.send_to(&wrong_cookie, peer).await.unwrap();
+
+            // 5) 来源地址不符的合法应答（另一枚 socket 发出，事务 ID 正确）。
+            let stray = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            stray.send_to(&good, peer).await.unwrap();
+
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            server.send_to(&good, peer).await.unwrap();
+        });
+
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let got = probe_once_within(&sock, server_addr, Duration::from_secs(2))
+            .await
+            .expect("过期/无关的 UDP 数据报应被忽略，真实应答随后成功");
+        assert_eq!(got.0, mapped);
+        h.await.unwrap();
+    }
+
+    /// 回归（Round 23）：与事务匹配的 Binding Error Response 是真实失败，
+    /// 应立刻返回错误，而不是当噪声继续等到超时。
+    #[tokio::test]
+    async fn 匹配事务的_binding_错误应答立即失败() {
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let server_addr = server.local_addr().unwrap();
+        let h = tokio::spawn(async move {
+            let mut buf = [0u8; 1500];
+            let (_n, peer) = server.recv_from(&mut buf).await.unwrap();
+            let txn: [u8; 12] = buf[8..20].try_into().unwrap();
+            let mut resp = Vec::new();
+            resp.extend_from_slice(&BINDING_ERROR_RESPONSE.to_be_bytes());
+            resp.extend_from_slice(&8u16.to_be_bytes());
+            resp.extend_from_slice(&MAGIC_COOKIE.to_be_bytes());
+            resp.extend_from_slice(&txn);
+            resp.extend_from_slice(&ATTR_ERROR_CODE.to_be_bytes());
+            resp.extend_from_slice(&4u16.to_be_bytes());
+            resp.extend_from_slice(&[0, 0, 4, 0]); // ERROR-CODE=400
+            server.send_to(&resp, peer).await.unwrap();
+        });
+
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let t0 = Instant::now();
+        let err = probe_once_within(&sock, server_addr, Duration::from_secs(3))
+            .await
+            .expect_err("匹配事务的 Binding 错误应答应立即失败");
+        let text = format!("{err:#}");
+        assert!(
+            t0.elapsed() < Duration::from_secs(1),
+            "不应等到超时：{text}"
+        );
+        assert!(text.contains("错误应答"), "{text}");
+        h.await.unwrap();
     }
 }
