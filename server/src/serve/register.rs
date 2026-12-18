@@ -859,6 +859,24 @@ async fn register_udp_with_resume(
         };
         if claim == PortClaim::Joined {
             registry.release_port(PortProtocol::Udp, remote_port, client, &m.proxy_name);
+            // Round 21 验证低危：`remotePort = 0` 时提示端口 / 自动候选只是
+            // "优先选择"。命中同组兄弟的端口时 `reserve_port` 会返回
+            // `Joined`，但 UDP 不共享监听器（不支持 group 负载均衡）；不能
+            // 因此让一次自动分配失败 —— 把该端口当作"提示已被占用"，回退
+            // 重新分配（与上面 reserve / bind 冲突的回退同口径）。
+            // 显式 `remotePort` 仍返回下方错误：用户明确要求复用同组端口，
+            // 而 UDP 无法共享。
+            if m.remote_port == 0 && tried.len() < 32 {
+                debug!(
+                    proxy = %m.proxy_name,
+                    port = remote_port,
+                    "自动分配端口命中同组兄弟，UDP 不共享监听器，回退重新分配"
+                );
+                tried.push(remote_port);
+                requested_port = 0;
+                reuse_resume_port = false;
+                continue;
+            }
             return Err(resource_conflict(anyhow!(
                 "端口 {} 已被同组 [{}] 的其他代理占用；UDP 暂不支持 group 负载均衡，请改用 tcp",
                 remote_port,
@@ -2660,6 +2678,114 @@ mod tests {
                 .client
                 .run_id(),
             new.run_id()
+        );
+    }
+
+    /// Round 21 验证低危：`remotePort = 0` 的 UDP 自动端口提示命中**同组兄弟**
+    /// 的端口时，`reserve_port` 返回 `Joined`。UDP 不共享监听器（无 group 负
+    /// 载均衡），旧实现直接在这里报错；自动分配路径应把提示当作已被占用，
+    /// 回退到新的自动端口并成功注册。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn auto_port_udp_hint_falls_back_when_same_group_sibling_occupies_it() {
+        let _auto_port_guard = AUTO_PORT_BIND_LOCK.lock().await;
+        let (low, high) = free_auto_port_pair(PortProtocol::Udp);
+        let registry = Arc::new(Registry::unlimited());
+        let cfg = Arc::new(ServerConfig {
+            bind_addr: "127.0.0.1".into(),
+            allow_ports: nfrp_common::config::parse_port_ranges(&format!("{low}-{high}"))
+                .expect("解析 allowPorts"),
+            ..Default::default()
+        });
+        let client = test_client(&registry, "alice", Limit::unlimited());
+        let grouped = |name: &str| NewProxy {
+            proxy_name: name.into(),
+            proxy_type: "udp".into(),
+            remote_port: 0,
+            group: "grp".into(),
+            group_key: "k".into(),
+            ..Default::default()
+        };
+        let ga = grouped("alice.ga");
+        let gb = grouped("alice.gb");
+
+        // ga 首次自动分配拿到低位，随后 CloseProxy：端口释放，粘性提示保留。
+        let first = register_proxy(&cfg, &registry, &client, &ga)
+            .await
+            .expect("ga 首次自动分配");
+        assert_eq!(remote_addr_port(&first.remote_addr), Some(low));
+        let (closed, teardown) =
+            close_proxy_by_name_with_teardown(&registry, &client, &ga.proxy_name);
+        assert!(closed, "ga 应被 CloseProxy 摘掉");
+        if let Some(handle) = teardown {
+            let _ = handle.await;
+        }
+        assert_eq!(
+            registry.last_auto_assigned_port("alice", &ga.proxy_name, PortProtocol::Udp),
+            Some(low),
+            "CloseProxy 后 ga 的自动端口提示应保留"
+        );
+
+        // 同组兄弟 gb 自动分配到刚释放的低位（成为该端口唯一的 Fresh 成员）。
+        let sibling = register_proxy(&cfg, &registry, &client, &gb)
+            .await
+            .expect("gb 自动分配");
+        assert_eq!(remote_addr_port(&sibling.remote_addr), Some(low));
+        assert_eq!(registry.backend_count(PortProtocol::Udp, low), 1);
+
+        // ga 重注册仍发 remotePort = 0：粘性提示 low 指向同组兄弟 gb 的端口，
+        // reserve_port 会返回 Joined（UDP 不能共享 gb 的监听器）。旧实现直接
+        // 返回 Joined 错误；这里必须把 low 视为被占并回退到空闲的 high。
+        let second = register_proxy(&cfg, &registry, &client, &ga)
+            .await
+            .expect("自动端口提示命中同组兄弟时应回退重新分配，而不是报 Joined 错误");
+        assert_eq!(
+            remote_addr_port(&second.remote_addr),
+            Some(high),
+            "应回退到唯一空闲的 high；实际 {}",
+            second.remote_addr
+        );
+        assert_eq!(second.remote_addr, format!("127.0.0.1:{high}/udp"));
+        assert_eq!(
+            registry.backend_count(PortProtocol::Udp, low),
+            1,
+            "gb 必须仍独占 low（ga 回退后不能留在同组端口组里）"
+        );
+        assert_eq!(
+            registry.backend_count(PortProtocol::Udp, high),
+            1,
+            "ga 应在 high 上建立新的 UDP 监听器"
+        );
+        assert_eq!(
+            registry
+                .pick(PortProtocol::Udp, low)
+                .expect("low 应仍归 gb")
+                .proxy_name,
+            gb.proxy_name,
+            "low 的后端应仍是同组兄弟 gb"
+        );
+        assert_eq!(
+            registry
+                .pick(PortProtocol::Udp, high)
+                .expect("high 应归 ga")
+                .proxy_name,
+            ga.proxy_name,
+            "high 的后端应是回退后的 ga"
+        );
+        assert_eq!(
+            registry.last_auto_assigned_port("alice", &ga.proxy_name, PortProtocol::Udp),
+            Some(high),
+            "回退成功后粘性提示应更新为 high"
+        );
+        assert_eq!(client.proxy_count(), 2, "gb 与 ga 两条代理都应登记");
+
+        let mut teardown = registry.release_ports_of_teardown(&client);
+        for handle in teardown.drain(..) {
+            let _ = handle.await;
+        }
+        assert!(
+            registry.reserved_ports().is_empty(),
+            "收尾后不应残留端口占位：{:?}",
+            registry.reserved_ports()
         );
     }
 
