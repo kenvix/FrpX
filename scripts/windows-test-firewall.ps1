@@ -96,6 +96,27 @@ function Remove-TempFirewallRules {
 function Add-TempFirewallRules {
     param([string]$Root, [string]$RepoRoot)
 
+    # Earlier firewall popups that the user dismissed created permanent
+    # inbound Block rules for old NFRP test/server paths (notably the stable
+    # nfrp-server.exe). Block rules override plain Allow rules on Windows, so
+    # remove those stale NFRP-specific blocks before adding temporary allows.
+    $staleBlocks = 0
+    $filters = @(Get-NetFirewallApplicationFilter -PolicyStore ActiveStore -ErrorAction SilentlyContinue |
+        Where-Object { $_.Program -match '(?i)\\[^\\]*(nfrp|frp)[^\\]*\.exe$' })
+    foreach ($find in $filters) {
+        $blockRules = @(Get-NetFirewallRule -AssociatedNetFirewallApplicationFilter $find -ErrorAction SilentlyContinue |
+            Where-Object { $_.Action -eq 'Block' -and $_.Direction -eq 'Inbound' })
+        foreach ($br in $blockRules) {
+            try {
+                Remove-NetFirewallRule -Name $br.Name -ErrorAction Stop
+                $staleBlocks++
+            } catch {
+                Write-Warning "Cannot remove stale NFRP block rule $($br.DisplayName): $($_.Exception.Message)"
+            }
+        }
+    }
+    if ($staleBlocks -gt 0) { Write-Host "Removed stale NFRP block rules: $staleBlocks" }
+
     $exes = @(Get-NfrpExecutables -Root $Root -RepoRoot $RepoRoot)
     if ($exes.Count -eq 0) {
         Write-Host 'No NFRP server/test executables found; nothing to allow.'
