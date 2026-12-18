@@ -526,12 +526,16 @@ impl HeadParts {
         self.headers.retain(|(k, _)| !k.eq_ignore_ascii_case(name));
     }
 
-    /// 起始行按空格切出来的第 n 段（请求行是 `方法 目标 版本`）。
+    /// 起始行按 **ASCII 空白** 切出来的第 n 段（请求行是 `方法 目标 版本`）。
     ///
-    /// [`Self::parse`] 已把请求行规范化为**单个空格**分隔的三段，所以这里的
-    /// 结果与 [`Self::to_bytes`] 写出去的起始行逐 token 一致。
+    /// [`Self::parse`] 已把请求行规范化为**单个 ASCII 空格**分隔的三段，且
+    /// 请求目标里不允许 ASCII 控制字符，所以这里只按 ASCII 空白切分：Unicode
+    /// `White_Space`（U+00A0 NBSP、U+2003、U+2028、U+3000 等）属于请求目标，
+    /// 不能当分隔符。否则路由/守卫只看到 `/public`，而 [`Self::to_bytes`]
+    /// 原样转发的却是 `/public<U+00A0>/../admin`，dot-segment 守卫会被绕过。
+    /// 切分结果与 [`Self::to_bytes`] 写出去的起始行逐 token 一致。
     pub fn start_token(&self, n: usize) -> Option<&str> {
-        self.start_line.split_whitespace().nth(n)
+        self.start_line.split_ascii_whitespace().nth(n)
     }
 
     /// 序列化回字节（保留原有头顺序）。
@@ -601,16 +605,20 @@ fn is_status_code(s: &str) -> bool {
 /// `read_head_raw` 只按 `\r\n` 切行，于是 `GET /public<LF>/../admin HTTP/1.1`
 /// 的裸 LF 会留在起始行里。旧代码里：
 ///
-/// * 服务端用 `split_whitespace()` 取路由路径 ⇒ 只看到 `/public`（dot-segment
-///   守卫通过、`locations=["/public"]` 命中）；
-/// * `to_bytes()` 只是把起始行里的 CR/LF **删掉** ⇒ 后端收到
-///   `/public/../admin`，归一化后变成 `/admin`，绕过路由。
+/// * 服务端用 Unicode `split_whitespace()` 取路由路径 ⇒ 对裸 LF 只看到
+///   `/public`，对留在目标里的 U+00A0 等 Unicode 空白也只看到 `/public`
+///   （dot-segment 守卫通过、`locations=["/public"]` 命中）；
+/// * `to_bytes()` 只是把起始行里的 CR/LF **删掉**，Unicode 空白则原样写出
+///   ⇒ 后端收到 `/public/../admin` 或 `/public<U+00A0>/../admin`，归一化后
+///   变成 `/admin`，绕过路由。
 ///
 /// 修法与 Go `net/http` 的 `parseRequestLine` 对齐：请求行必须是
 /// `方法 SP 请求目标 SP HTTP 版本`（**单个**空格分隔，多段即 400），目标里
 /// 不能有控制字符；状态行（`HTTP/1.1 200 OK`）允许 reason-phrase 含空格，
 /// 原样保留。校验通过后重写为规范形式，让路由判断与 `to_bytes` 转发看到
-/// 的是同一串字节。
+/// 的是同一串字节。路由侧取 token 同样只按 ASCII 空白切（见
+/// [`HeadParts::start_token`]），非 ASCII 空白不会被当成 guard/forward 的
+/// 分隔符，两侧口径一致。
 fn canonical_start_line(raw: &str) -> Result<String> {
     // 起始行本身不能含裸 CR/LF/NUL：它们不是合法字符，且会被 `to_bytes`
     // 悄悄删掉，导致"校验的"和"转发的"不是同一行。
@@ -1206,6 +1214,52 @@ mod tests {
             bytes.starts_with("GET /public/hello?x=../admin HTTP/1.1\r\n"),
             "起始行必须保持与 start_token 相同的目标：{bytes:?}"
         );
+    }
+
+    /// Round 21 残留（v18-http-target）：`start_token` 曾用 Unicode
+    /// `split_whitespace()`，而 `canonical_start_line` 只按 ASCII 空格分段。
+    /// U+00A0/U+2003/U+2028/U+3000 等 Unicode `White_Space` 因此会把
+    /// 守卫/路由看到的路径截成 `/public`，`to_bytes()` 却原样转发带
+    /// `/../admin` 的完整目标。`start_token` 只按 ASCII 空白切分后，
+    /// 非 ASCII 空白留在目标里，两侧看到的是同一串字节。
+    #[test]
+    fn 非_ascii_空白不能把请求目标拆成多个_start_token() {
+        for ws in [
+            '\u{00A0}', '\u{0085}', '\u{2003}', '\u{2028}', '\u{202F}', '\u{3000}',
+        ] {
+            let target = format!("/public{ws}/../admin");
+            let line = format!("GET {target} HTTP/1.1");
+            let h = HeadParts::parse(&lines(&[line.as_str(), "Host: a.example.com"]))
+                .unwrap_or_else(|e| panic!("含 U+{:04X} 的合法目标不应被拒：{e}", ws as u32));
+
+            assert_eq!(
+                h.start_token(0),
+                Some("GET"),
+                "U+{:04X} 不应影响方法 token",
+                ws as u32
+            );
+            assert_eq!(
+                h.start_token(1),
+                Some(target.as_str()),
+                "U+{:04X} 必须留在目标里，守卫才能看到 `..` 段",
+                ws as u32
+            );
+            assert_eq!(
+                h.start_token(2),
+                Some("HTTP/1.1"),
+                "U+{:04X} 不应吞掉版本 token",
+                ws as u32
+            );
+            assert_eq!(h.start_token(3), None);
+
+            // 与真正转发出去的起始行逐字节一致：目标不能被截断、重写或规范化。
+            let bytes = String::from_utf8(h.to_bytes()).unwrap();
+            assert!(
+                bytes.starts_with(&format!("GET {target} HTTP/1.1\r\n")),
+                "U+{:04X}：起始行必须原样转发完整目标：{bytes:?}",
+                ws as u32
+            );
+        }
     }
 
     /// 从 `read_head_raw` 的切行方式出发的回归：

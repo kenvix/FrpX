@@ -211,11 +211,11 @@ where
             req.remove("expect");
         }
 
-        // `HeadParts::parse` 已校验请求行并规范化为单空格分隔的三段：这里取
-        // 同一个 `start_token`，路由判断与 `to_bytes` 转发出去的起始行保证逐
-        // token 一致（旧代码这里用 `split_whitespace`，与 `to_bytes` 的
-        // "删掉 CR/LF" 口径不同，裸 LF 能让路由看 `/public`、后端收
-        // `/public/../admin`）。
+        // `HeadParts::parse` 已校验请求行并规范化为单空格分隔的三段，且
+        // `start_token` 只按 ASCII 空白切分：这里取同一个 `start_token`，路由
+        // 判断与 `to_bytes` 转发出去的起始行保证逐 token 一致（旧代码用
+        // Unicode `split_whitespace`，裸 LF / NBSP 等空白能让路由只看
+        // `/public`、后端却收到 `/public/../admin`）。
         let method = req.start_token(0).unwrap_or("").to_string();
         let is_connect = method.eq_ignore_ascii_case("CONNECT");
         // CONNECT 的请求行是 authority-form（`host:port`），不是路径。
@@ -1594,7 +1594,7 @@ where
     // 顺序：**先剥再设置**我们自己的 `Connection`，否则会把刚写的那条也剥掉。
     strip_hop_by_hop(&mut resp);
 
-    let Some(start) = resp.start_line.split_whitespace().nth(1) else {
+    let Some(start) = resp.start_token(1) else {
         return Ok(ForwardAttempt::Done {
             keep_alive: false,
             reusable: false,
@@ -1805,6 +1805,145 @@ mod tests {
                 got.is_err(),
                 "第 {i} 个目标被 400 拒绝后不应再转发给上游：{:?}",
                 got.map(|r| r.map(|n| String::from_utf8_lossy(&up_buf[..n]).to_string()))
+            );
+
+            drop(visitor);
+            let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+        }
+    }
+
+    /// Round 21 残留（v18-http-target）：`start_token` 只按 ASCII 空白切分后，
+    /// U+00A0/U+2003/U+2028/U+3000 等 Unicode `White_Space` 仍属于请求目标。
+    /// 守卫拿到的路径是含 `/../admin` 的完整目标（而不是被空白截成 `/public`）
+    /// ⇒ 命中 `has_dot_segment`，400 且不转发给上游。
+    #[tokio::test]
+    async fn http_目标里的非_ascii_空白不能藏住_dot_segment() {
+        for (i, ws) in ['\u{00A0}', '\u{2003}', '\u{2028}', '\u{3000}']
+            .into_iter()
+            .enumerate()
+        {
+            let registry = Arc::new(Registry::unlimited());
+            let client = dummy_client(&format!("run-http-unicode-ws-guard-{i}"));
+            let (up_srv, mut up_cli) = duplex(64 * 1024);
+            client.submit_work(crate::pool::WorkItem::new(FrpConn::new(
+                Box::pin(up_srv),
+                nfrp_common::frp::WireVersion::V1,
+            )));
+            let table = Arc::new(table_with(vec![route_of(
+                &client,
+                "web",
+                "a.example.com",
+                &["/public"],
+            )]));
+            let (mut visitor, task) =
+                spawn_vhost_http_with_table(table, registry, Some(Duration::from_secs(5))).await;
+
+            let target = format!("/public{ws}/../admin");
+            visitor
+                .write_all(
+                    format!(
+                        "GET {target} HTTP/1.1\r\nHost: a.example.com\r\nConnection: close\r\n\r\n"
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+
+            // 旧行为：守卫与路由只看到 `/public`，请求被转发后这里会等上游而超时。
+            let resp = read_until(
+                &mut visitor,
+                "非法路径".as_bytes(),
+                "含 Unicode 空白的 dot-segment 目标必须立刻回 400",
+            )
+            .await;
+            let text = String::from_utf8_lossy(&resp);
+            assert!(
+                text.starts_with("HTTP/1.1 400 Bad Request"),
+                "U+{:04X} 目标 {target:?} 必须 400，实际：{text}",
+                ws as u32
+            );
+            assert!(
+                text.contains("非法路径"),
+                "U+{:04X} 目标必须由 dot-segment 守卫拒绝，实际：{text}",
+                ws as u32
+            );
+
+            // 被拒的请求不能已经写进上游（旧行为会把完整目标转发给后端）。
+            let mut up_buf = [0u8; 512];
+            let got =
+                tokio::time::timeout(Duration::from_millis(200), up_cli.read(&mut up_buf)).await;
+            assert!(
+                got.is_err(),
+                "U+{:04X} 目标被 400 拒绝后不应再转发给上游：{:?}",
+                ws as u32,
+                got.map(|r| r.map(|n| String::from_utf8_lossy(&up_buf[..n]).to_string()))
+            );
+
+            drop(visitor);
+            let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+        }
+    }
+
+    /// 非 ASCII 空白不是分隔符，因此不含 dot-segment 的合法目标仍要按**完整
+    /// 目标**做 `locations` 匹配并原样转发。这里把 location 设为
+    /// `/public<空白>`：只有路由看到完整 `/public<空白>/hello` 才会命中；
+    /// 旧行为路由只看到 `/public`，会 404。
+    #[tokio::test]
+    async fn http_目标里的非_ascii_空白用于路由且原样转发() {
+        for (i, ws) in ['\u{00A0}', '\u{2003}', '\u{2028}', '\u{3000}']
+            .into_iter()
+            .enumerate()
+        {
+            let registry = Arc::new(Registry::unlimited());
+            let client = dummy_client(&format!("run-http-unicode-ws-route-{i}"));
+            let (up_srv, mut up_cli) = duplex(64 * 1024);
+            client.submit_work(crate::pool::WorkItem::new(FrpConn::new(
+                Box::pin(up_srv),
+                nfrp_common::frp::WireVersion::V1,
+            )));
+            let locations = [format!("/public{ws}")];
+            let location_refs: Vec<&str> = locations.iter().map(String::as_str).collect();
+            let table = Arc::new(table_with(vec![route_of(
+                &client,
+                "web",
+                "a.example.com",
+                &location_refs,
+            )]));
+            let (mut visitor, task) =
+                spawn_vhost_http_with_table(table, registry, Some(Duration::from_secs(5))).await;
+
+            let target = format!("/public{ws}/hello");
+            visitor
+                .write_all(
+                    format!("GET {target} HTTP/1.1\r\nHost: a.example.com\r\n\r\n").as_bytes(),
+                )
+                .await
+                .unwrap();
+
+            let req = read_until(
+                &mut up_cli,
+                b"\r\n\r\n",
+                "上游收到含 Unicode 空白但无 dot-segment 的合法目标",
+            )
+            .await;
+            let req_text = String::from_utf8_lossy(&req);
+            let expected = format!("GET {target} HTTP/1.1\r\n");
+            assert!(
+                req_text.contains(&expected),
+                "U+{:04X} 目标必须原样转发，不能被空白截断：{req_text:?}",
+                ws as u32
+            );
+
+            up_cli
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                .await
+                .unwrap();
+            let resp = read_until(&mut visitor, b"ok", "访客收到含 Unicode 空白目标的响应").await;
+            let resp_text = String::from_utf8_lossy(&resp).to_ascii_lowercase();
+            assert!(
+                resp_text.starts_with("http/1.1 200 ok"),
+                "U+{:04X} 目标应命中路由并得到 200：{resp_text}",
+                ws as u32
             );
 
             drop(visitor);
