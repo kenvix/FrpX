@@ -4456,4 +4456,153 @@ mod tests {
             Some(46001)
         );
     }
+
+    // ---- Round 20：续传接缝上的 `registered_wires` 快照 ----
+
+    fn round20_wire(name: &str, port: u16) -> nfrp_common::frp::msg::NewProxy {
+        nfrp_common::frp::msg::NewProxy {
+            proxy_name: name.to_string(),
+            proxy_type: "tcp".to_string(),
+            remote_port: port,
+            // 生效 NewProxy 才有的字段（客户端级 / 插件改写后的结果）：
+            // 快照必须原样保留，不能丢成裸的客户端上线配置。
+            use_encryption: true,
+            ..Default::default()
+        }
+    }
+
+    /// Round 20 Finding：`registered_wires` 是控制连接的局部变量，而 NLink
+    /// 续传复用的是同一个 `ClientState`。快照若不跨「暂停 → 续传」接缝保存，
+    /// 新控制循环就从空表开始 —— 面板替换近帧上限的代理时，客户端回执为
+    /// 了塞进帧上限会省掉 `previous_proxy`，服务端既无快照也无客户端回报，
+    /// 替换失败回滚只能把续传保住的旧注册 / 端口关掉（客户端随后删本地配置）。
+    #[test]
+    fn round20_resume_seam_keeps_registered_wire_snapshot_for_new_control_loop() {
+        let r = Registry::unlimited();
+        let c = client_with_identity("alice", "cid-r20-snapshot", "run-r20-snapshot");
+        insert_client(&r, &c);
+        let slot = c.reserve_proxy().expect("代理名额");
+        c.add_proxy("alice.target".into(), Some(39101), slot);
+        assert_eq!(
+            r.reserve_port(PortProtocol::Tcp, 39101, "", "", "alice.target", c.clone())
+                .unwrap(),
+            PortClaim::Fresh
+        );
+        // 暂停前控制循环把「上次成功注册的生效配置」存到 ClientState 上。
+        let effective = round20_wire("alice.target", 39101);
+        c.save_registered_wires(HashMap::from([("alice.target".to_string(), effective)]));
+        let sid = suspend_now(&r, c.clone());
+
+        // 暂停窗口内：旧注册 / 端口仍在，快照也在。
+        assert_eq!(r.suspended_count(), 1);
+        assert!(c.has_registered_wire("alice.target"));
+        assert!(r.reserved_ports().contains(&39101));
+
+        // 身份不匹配的续传不能取走会话，快照也不会被消费。
+        assert!(r
+            .take_suspended_if(sid, "bob", "cid-r20-snapshot")
+            .is_none());
+        assert!(r.take_suspended_if(sid, "alice", "other-cid").is_none());
+        assert_eq!(r.suspended_count(), 1);
+        assert!(c.has_registered_wire("alice.target"));
+
+        // 合法续传命中：新控制循环会把快照取走，作为 `registered_wires` 初值。
+        let sess = r
+            .take_suspended_if(sid, "alice", "cid-r20-snapshot")
+            .expect("身份匹配的续传应命中暂停会话");
+        assert!(Arc::ptr_eq(&sess.client, &c));
+        assert!(
+            r.reserved_ports().contains(&39101),
+            "续传接缝不能释放旧端口"
+        );
+        let restored = sess.client.take_registered_wires();
+        assert_eq!(
+            restored.len(),
+            1,
+            "续传后的新控制循环必须能重新填充 registered_wires 快照"
+        );
+        let restored = &restored["alice.target"];
+        assert_eq!(restored.remote_port, 39101);
+        assert!(
+            restored.use_encryption,
+            "恢复的必须是生效 NewProxy（客户端级 / 插件改写后的字段不能丢）"
+        );
+        assert!(
+            !c.has_registered_wire("alice.target"),
+            "take 之后快照清空；下一次暂停会重新保存"
+        );
+
+        // 续传命中后 reattach 到在线表（控制循环同款动作）；资源仍在。
+        c.set_limit_guard(sess.slot);
+        r.reattach(sess.client);
+        assert!(Arc::ptr_eq(&r.get("run-r20-snapshot").unwrap(), &c));
+        assert!(c.has_proxy("alice.target"));
+    }
+
+    /// Round 20：暂停会话被回收（过期 / 新登录顶掉）时，快照必须随
+    /// `ClientState::stop()` 立刻释放，不能跨会话泄漏内存。
+    #[test]
+    fn round20_reclaiming_suspended_session_releases_registered_wire_snapshot() {
+        let r = Registry::unlimited();
+
+        // (a) 同身份全新登录回收暂停会话（续传失败 / 客户端重启路径）。
+        let a = client_with_identity("alice", "cid-r20-reclaim", "run-r20-reclaim");
+        insert_client(&r, &a);
+        a.save_registered_wires(HashMap::from([(
+            "alice.target".to_string(),
+            round20_wire("alice.target", 39201),
+        )]));
+        suspend_now(&r, a.clone());
+        assert!(a.has_registered_wire("alice.target"));
+        assert_eq!(
+            r.reclaim_suspended_for_login("alice", "cid-r20-reclaim", "run-other"),
+            1
+        );
+        assert!(a.is_stopped());
+        assert!(
+            !a.has_registered_wire("alice.target"),
+            "暂停会话被回收后快照必须释放"
+        );
+        assert_eq!(a.saved_registered_wire_count(), 0);
+
+        // (b) 过期条目的 `take_suspended_if` 路径同样走 reclaim → stop。
+        let b = client_with_identity("alice", "cid-r20-expired", "run-r20-expired");
+        insert_client(&r, &b);
+        b.save_registered_wires(HashMap::from([(
+            "alice.target".to_string(),
+            round20_wire("alice.target", 39202),
+        )]));
+        let run_id = b.run_id();
+        assert!(Arc::ptr_eq(&r.detach(&run_id).unwrap(), &b));
+        b.set_suspended(true);
+        let sid = ConnectionId::random();
+        assert!(r.suspend(
+            sid,
+            SuspendedSession {
+                client: b.clone(),
+                slot: b.take_limit_guard(),
+                run_id,
+                user: "alice".into(),
+                client_id: "cid-r20-expired".into(),
+                expires_at: Instant::now() - Duration::from_secs(1),
+            },
+        ));
+        assert!(b.has_registered_wire("alice.target"));
+        assert!(r
+            .take_suspended_if(sid, "alice", "cid-r20-expired")
+            .is_none());
+        assert!(b.is_stopped());
+        assert!(!b.has_registered_wire("alice.target"));
+
+        // (c) 在线 `remove`（正常断开 / 踢出）也清快照。
+        let c = client_with_identity("alice", "cid-r20-online", "run-r20-online");
+        insert_client(&r, &c);
+        c.save_registered_wires(HashMap::from([(
+            "alice.target".to_string(),
+            round20_wire("alice.target", 39203),
+        )]));
+        r.remove("run-r20-online");
+        assert!(!c.has_registered_wire("alice.target"));
+        assert_eq!(c.saved_registered_wire_count(), 0);
+    }
 }
