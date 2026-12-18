@@ -3608,4 +3608,30 @@ mod tests {
             other => panic!("期望 CloseProxy，实际：{other:?}"),
         }
     }
+
+    /// 分帧错误要回明确的 400，而不是把 `read_request` 的错误 `?` 掉直接断连。
+    #[tokio::test]
+    async fn 分帧非法时_handle_回_400_而不是断连() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let (mut client, server) = tokio::io::duplex(16 * 1024);
+        let hub = hub_with(ProxyTable::default());
+        let peer: SocketAddr = "127.0.0.1:54321".parse().unwrap();
+        let task = tokio::spawn(async move { handle(server, peer, hub, false).await });
+
+        // CL=5 但 body 是一整段 JSON：旧实现会把整段交给 JSON 解析器并执行。
+        client
+            .write_all(
+                b"POST /api/proxies/add HTTP/1.1\r\nHost: localhost\r\nX-Nfrp-Client: 1\r\n\
+                  Content-Length: 5\r\n\r\n{\"name\":\"p\",\"type\":\"tcp\",\"local_addr\":\"127.0.0.1:1\"}",
+            )
+            .await
+            .unwrap();
+        let mut out = Vec::new();
+        client.read_to_end(&mut out).await.unwrap();
+        let text = String::from_utf8_lossy(&out);
+        assert!(text.starts_with("HTTP/1.1 400 Bad Request"), "{text}");
+        assert!(!text.contains("已生效"), "{text}");
+        task.await.unwrap().unwrap();
+    }
 }
