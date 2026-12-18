@@ -4,6 +4,7 @@
 //! 并发/所有权契约：纯校验函数，无锁、无共享可变状态；只读配置，不做 I/O、不修改任何全局状态。
 //! 不变量：类型/插件判定的唯一真源在 `parse` 模块（`SUPPORTED_*` / `plugin_type_supported`），本模块只消费。
 
+use crate::auth::oidc::ClientOidcConfig;
 use crate::error::Result;
 
 use super::client::ClientConfig;
@@ -96,6 +97,119 @@ fn bandwidth_limit_is_valid(raw: &str) -> bool {
         .is_some_and(|rest| crate::throttle::parse_bandwidth(rest).is_some())
 }
 
+/// 官方 `validation.ValidateOIDCClientCredentialsConfig`（v0.72.1）。
+///
+/// 与官方逐条对齐：
+/// 1. `clientID` 必填；`tokenEndpointURL` 必填；
+/// 2. `tokenEndpointURL` 必须是带 host 的绝对 URL，且 scheme 只能是 http/https
+///    （与 Go `url.Parse` 一样把 scheme 折叠成小写，`HTTP://host` 也算 http）；
+/// 3. `additionalEndpointParams.scope` 不允许 —— 应改用 `auth.oidc.scope`；
+/// 4. 同时写 `audience` 与 `additionalEndpointParams.audience` 不允许。
+///
+/// 失败项用 `; ` 拼接，与官方 `errors.New(strings.Join(errs, "; "))` 一致。
+/// 调用点在 [`crate::auth::oidc::ClientOidcConfig::validate`]：`verify`、启动与
+/// 运行期（`TokenSource::new`）共用同一条校验；`tokenSource` 模式不走这里
+/// （官方 `validateAuthConfig` 同样只在 `method == oidc && tokenSource == nil`
+/// 时调用）。
+pub fn validate_oidc_client_credentials(oidc: &ClientOidcConfig) -> Result<()> {
+    let mut errs: Vec<&'static str> = Vec::new();
+    if oidc.client_id.is_empty() {
+        errs.push("auth.oidc.clientID is required");
+    }
+    if oidc.token_endpoint_url.is_empty() {
+        errs.push("auth.oidc.tokenEndpointURL is required");
+    } else {
+        match parse_url_scheme_and_host(&oidc.token_endpoint_url) {
+            None => errs.push("auth.oidc.tokenEndpointURL must be an absolute http or https URL"),
+            Some((scheme, _)) if scheme != "http" && scheme != "https" => {
+                errs.push("auth.oidc.tokenEndpointURL must use http or https");
+            }
+            Some(_) => {}
+        }
+    }
+    if oidc.additional_endpoint_params.contains_key("scope") {
+        errs.push(
+            "auth.oidc.additionalEndpointParams.scope is not allowed; use auth.oidc.scope instead",
+        );
+    }
+    if !oidc.audience.is_empty() && oidc.additional_endpoint_params.contains_key("audience") {
+        errs.push(
+            "cannot specify both auth.oidc.audience and auth.oidc.additionalEndpointParams.audience",
+        );
+    }
+    if errs.is_empty() {
+        Ok(())
+    } else {
+        Err(crate::error::Error::Protocol(errs.join("; ")))
+    }
+}
+
+/// 按 Go `net/url.Parse` 在本校验用到的部分拆出 `(小写 scheme, 非空 host)`。
+///
+/// 只接受 `scheme://authority...`：scheme 需符合 RFC 3986；authority 去掉
+/// `userinfo@` 后 host 不能为空；若带端口，端口必须为空或全为数字（Go
+/// `url.Parse` 对 `https://host:bad` 直接报错，官方于是归到"必须是绝对 URL"
+/// 那条）。Go 的 `url.Parse` 不检查端口范围，这里也不检查。
+fn parse_url_scheme_and_host(raw: &str) -> Option<(String, &str)> {
+    let (scheme, rest) = raw.split_once(':')?;
+    let mut bytes = scheme.bytes();
+    let first = bytes.next()?;
+    if !first.is_ascii_alphabetic()
+        || !bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+    {
+        return None;
+    }
+    let authority = rest.strip_prefix("//")?;
+    let end = authority.find(['/', '?', '#']).unwrap_or(authority.len());
+    let hostport = authority[..end]
+        .rsplit_once('@')
+        .map_or(&authority[..end], |(_, hostport)| hostport);
+    if hostport.is_empty() {
+        return None;
+    }
+    if let Some(rest) = hostport.strip_prefix('[') {
+        let (_, after) = rest.split_once(']')?;
+        if !after.is_empty() {
+            let port = after.strip_prefix(':')?;
+            if !port.is_empty() && !port.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+        }
+    } else if let Some((host, port)) = hostport.rsplit_once(':') {
+        if host.is_empty() || (!port.is_empty() && !port.bytes().all(|b| b.is_ascii_digit())) {
+            return None;
+        }
+    }
+    Some((scheme.to_ascii_lowercase(), hostport))
+}
+
+/// 官方 `validation.ValidateClientPluginOptions`（`pkg/config/v1/validation/plugin.go`）。
+///
+/// 官方 `validateProxyBaseConfigForClient` 的最后一步：按插件类型检查必填项。
+/// 只有 `http2https` / `https2http` / `https2https` / `tls2raw` 要求 `localAddr`，
+/// `static_file` / `unix_domain_socket` 要求本地路径；`http_proxy` / `socks5` /
+/// `http2http` / `virtual_net` 官方没有必填项。官方报错是
+/// `plugin <type>: localAddr is required`，外层再由 `ValidateAllClientConfig`
+/// 包一层 `proxy <name>: ...`。
+fn reject_bad_plugin_options(p: &ProxyConfig) -> Result<()> {
+    let key = plugin_key(&p.plugin);
+    let missing = match key.as_str() {
+        "http2https" | "https2http" | "https2https" | "tls2raw" => {
+            (p.plugin_local_addr.is_empty(), "localAddr is required")
+        }
+        "staticfile" => (p.plugin_local_path.is_empty(), "localPath is required"),
+        "unixdomainsocket" => (p.plugin_local_path.is_empty(), "unixPath is required"),
+        _ => return Ok(()),
+    };
+    if missing.0 {
+        return Err(crate::error::Error::Protocol(format!(
+            "proxy {}: plugin {}: {}",
+            p.name, p.plugin, missing.1
+        )));
+    }
+    Ok(())
+}
+
 /// 单条代理的**解码类**自检：类型 + 插件。
 ///
 /// "解码类" = 官方在 JSON 解码阶段就会报错的项（`pkg/config/v1/decode.go` 的
@@ -129,6 +243,7 @@ pub(super) fn reject_structured_proxy(p: &ProxyConfig) -> Result<()> {
             "proxy : name should not be empty".to_string(),
         ));
     }
+    reject_bad_annotations(p)?;
     if let Some(bad) = p.has_invalid_proxy_protocol_version() {
         return Err(crate::error::Error::Protocol(format!(
             "proxy {}: not support proxy protocol version: {bad}",
@@ -176,9 +291,10 @@ pub(super) fn reject_structured_proxy(p: &ProxyConfig) -> Result<()> {
             p.name
         )));
     }
+    reject_bad_plugin_options(p)?;
     reject_bad_domain_config(p)?;
     reject_bad_tcpmux(p)?;
-    reject_bad_annotations(p)
+    Ok(())
 }
 
 /// 单个访客的**结构化**校验（在 `enabled` / `start` 过滤之后执行）。
@@ -188,6 +304,40 @@ pub(super) fn reject_structured_proxy(p: &ProxyConfig) -> Result<()> {
 /// （`destinationIP` 必填且必须是合法 IP）。NFrp 把这一步前移到解析期：
 /// 否则 `verify` 会像本轮报告里那样对着一个注定起不来的 visitor 回绿灯。
 pub(super) fn reject_structured_visitor(v: &VisitorConfig) -> Result<()> {
+    // 官方 `validateVisitorBaseConfig`：`name` / `serverName` / `bindPort`
+    // 都必填。`bindPort` 允许负数（官方把 <= 0 当"不监听本地端口"，常用于
+    // fallback 目标）；只有 0 算没填。
+    if v.name.is_empty() {
+        return Err(crate::error::Error::Protocol(format!(
+            "visitor {}: name is required",
+            v.name
+        )));
+    }
+    if v.server_name.is_empty() {
+        return Err(crate::error::Error::Protocol(format!(
+            "visitor {}: server name is required",
+            v.name
+        )));
+    }
+    if v.bind_port == 0 {
+        return Err(crate::error::Error::Protocol(format!(
+            "visitor {}: bind port is required",
+            v.name
+        )));
+    }
+    // 官方 `validateXTCPVisitorConfig`：`Complete()` 先把空 protocol 补成 quic，
+    // 之后只认 `kcp` / `quic`（大小写敏感）。stcp / sudp 没这个字段，strict
+    // 解码在 `frp_config::normalize_visitor_record` 里已经按 unknown field 拒绝。
+    if v.visitor_type.eq_ignore_ascii_case("xtcp")
+        && !v.protocol.is_empty()
+        && v.protocol != "kcp"
+        && v.protocol != "quic"
+    {
+        return Err(crate::error::Error::Protocol(format!(
+            "visitor {}: protocol should be kcp or quic",
+            v.name
+        )));
+    }
     if !v.is_virtual_net_plugin() {
         return Ok(());
     }

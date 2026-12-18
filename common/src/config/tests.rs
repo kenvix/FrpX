@@ -2031,7 +2031,9 @@ addr = "127.0.0.1:9000"
 path = "/x"
 ops = ["Login", "Bogus"]
 "#;
-    let err = parse_server_toml(bad).expect_err("未知 ops 应被拒").to_string();
+    let err = parse_server_toml(bad)
+        .expect_err("未知 ops 应被拒")
+        .to_string();
     assert!(err.contains("invalid http plugin ops"), "{err}");
 
     let good = r#"
@@ -2056,10 +2058,22 @@ fn 客户端代理语义非法值按官方报错() {
         )
     };
     for (extra, needle) in [
-        ("transport.proxyProtocolVersion = \"v9\"\n", "not support proxy protocol version"),
-        ("transport.bandwidthLimitMode = \"sideways\"\n", "bandwidth limit mode should be client or server"),
-        ("healthCheck.type = \"udp\"\n", "not support health check type"),
-        ("healthCheck.type = \"http\"\n", "health check path should not be empty"),
+        (
+            "transport.proxyProtocolVersion = \"v9\"\n",
+            "not support proxy protocol version",
+        ),
+        (
+            "transport.bandwidthLimitMode = \"sideways\"\n",
+            "bandwidth limit mode should be client or server",
+        ),
+        (
+            "healthCheck.type = \"udp\"\n",
+            "not support health check type",
+        ),
+        (
+            "healthCheck.type = \"http\"\n",
+            "health check path should not be empty",
+        ),
         ("transport.bandwidthLimit = \"abc\"\n", "unit not support"),
         ("transport.bandwidthLimit = \"1XB\"\n", "unit not support"),
     ] {
@@ -2082,7 +2096,9 @@ fn 客户端代理语义非法值按官方报错() {
         let text = format!(
             "serverAddr = \"127.0.0.1\"\n[[proxies]]\nname = \"p\"\ntype = \"tcp\"\nlocalPort = {port}\nremotePort = 6000\n"
         );
-        let err = parse_client_toml(&text).expect_err("localPort 越界应被拒").to_string();
+        let err = parse_client_toml(&text)
+            .expect_err("localPort 越界应被拒")
+            .to_string();
         assert!(err.contains(needle), "{port}: {err}");
     }
 
@@ -2111,7 +2127,9 @@ fn remote_port_越界属于有意提前失败() {
         let text = format!(
             "serverAddr = \"127.0.0.1\"\n[[proxies]]\nname = \"p\"\ntype = \"tcp\"\nlocalPort = 22\nremotePort = {port}\n"
         );
-        let err = parse_client_toml(&text).expect_err("越界 remotePort 提前拒绝").to_string();
+        let err = parse_client_toml(&text)
+            .expect_err("越界 remotePort 提前拒绝")
+            .to_string();
         assert!(err.contains("expected u16"), "{port}: {err}");
     }
     for port in ["0", "1", "65535"] {
@@ -2151,4 +2169,425 @@ fn virtual_net_私有扩展_autoassign_serverport_被识别但受门控() {
         crate::vnet::DEFAULT_VNET_SERVER_PORT
     );
     assert!(validate_virtual_net_preflight(&cfg).is_ok());
+}
+
+/// 白名单里的三条 `gate-vnet-plugin-*` / `gate-vnet-visitor-only-no-gate`：
+/// 只有 `virtual_net` 插件、却没有 `featureGates.VirtualNet` + `virtualNet.address`
+/// 时，官方 verify 接受但运行时静默空转；NFRp 预检拒绝。三种形状分别锁定。
+#[test]
+fn virtual_net_插件缺运行时的三种形状都被预检拒绝() {
+    let proxy_tail =
+        "localPort = 22\nsecretKey = \"sk\"\n[proxies.plugin]\ntype = \"virtual_net\"\n";
+    let cases = [
+        (
+            "no-gate-no-address",
+            format!(
+                "serverAddr = \"127.0.0.1\"\n[[proxies]]\nname = \"p\"\ntype = \"stcp\"\n{proxy_tail}"
+            ),
+        ),
+        (
+            "gate-true-no-address",
+            format!(
+                "serverAddr = \"127.0.0.1\"\nfeatureGates = {{ VirtualNet = true }}\n[[proxies]]\nname = \"p\"\ntype = \"stcp\"\n{proxy_tail}"
+            ),
+        ),
+        (
+            "visitor-only-no-gate",
+            "serverAddr = \"127.0.0.1\"\n[[visitors]]\nname = \"v\"\ntype = \"stcp\"\nserverName = \"p\"\nsecretKey = \"sk\"\nbindPort = -1\n[visitors.plugin]\ntype = \"virtual_net\"\ndestinationIP = \"100.86.0.1\"\n".to_string(),
+        ),
+    ];
+    for (name, text) in cases {
+        let cfg = parse_client_toml(&text)
+            .unwrap_or_else(|e| panic!("{name}: 仅解析应通过（官方 verify 也接受）：{e:#}"));
+        let err = validate_virtual_net_preflight(&cfg)
+            .expect_err(&format!("{name}: 缺运行时必须被预检拒绝"))
+            .to_string();
+        assert!(
+            err.contains("VirtualNet-dependent configuration requires a VirtualNet runtime"),
+            "{name}: {err}"
+        );
+    }
+
+    // 补上 address + 门控后同形状必须放行（官方 full example 只需补这两项）。
+    let gated = format!(
+        "serverAddr = \"127.0.0.1\"\nfeatureGates = {{ VirtualNet = true }}\nvirtualNet.address = \"100.86.1.1/24\"\n[[proxies]]\nname = \"p\"\ntype = \"stcp\"\n{proxy_tail}"
+    );
+    let cfg = parse_client_toml(&gated).expect("补齐门控与 address 后应可解析");
+    assert!(validate_virtual_net_preflight(&cfg).is_ok());
+}
+
+// ---------------------------------------------------------------------------
+// Round 24 config-auth finding 2：OIDC 凭据、访客、strict 字段与插件必填项
+// ---------------------------------------------------------------------------
+
+fn oidc_validate(text: &str) -> Result<(), String> {
+    let cfg = parse_client_toml(text).map_err(|e| e.to_string())?;
+    cfg.auth.validate().map_err(|e| format!("{e:#}"))
+}
+
+/// 官方 `ValidateOIDCClientCredentialsConfig` 的四条规则 + 边界。
+///
+/// `verify` 与启动都走 `ClientAuthConfig::validate` → `ClientOidcConfig::validate`
+/// → [`validate_oidc_client_credentials`]，所以这里在 `parse` 之后显式调
+/// `auth.validate()`，模拟 `cmd_verify` 的完整校验路径。
+#[test]
+fn oidc_凭据校验对齐官方规则() {
+    let head = "serverAddr = \"127.0.0.1\"\n[auth]\nmethod = \"oidc\"\n[auth.oidc]\n";
+    let with = |tail: &str| format!("{head}{tail}");
+    let expect_err = |tail: &str, needle: &str| {
+        let e = oidc_validate(&with(tail)).expect_err(&format!("应拒绝：{tail}"));
+        assert!(e.contains(needle), "{tail}: {e}");
+    };
+
+    expect_err(
+        "tokenEndpointURL = \"https://idp.example/token\"\n",
+        "auth.oidc.clientID is required",
+    );
+    expect_err(
+        "clientID = \"cid\"\n",
+        "auth.oidc.tokenEndpointURL is required",
+    );
+    expect_err(
+        "clientID = \"cid\"\ntokenEndpointURL = \"/token\"\n",
+        "auth.oidc.tokenEndpointURL must be an absolute http or https URL",
+    );
+    expect_err(
+        "clientID = \"cid\"\ntokenEndpointURL = \"https://\"\n",
+        "auth.oidc.tokenEndpointURL must be an absolute http or https URL",
+    );
+    expect_err(
+        "clientID = \"cid\"\ntokenEndpointURL = \"https://idp.example:bad/token\"\n",
+        "auth.oidc.tokenEndpointURL must be an absolute http or https URL",
+    );
+    expect_err(
+        "clientID = \"cid\"\ntokenEndpointURL = \"ftp://idp.example/token\"\n",
+        "auth.oidc.tokenEndpointURL must use http or https",
+    );
+    expect_err(
+        "clientID = \"cid\"\ntokenEndpointURL = \"https://idp.example/token\"\n\
+         [auth.oidc.additionalEndpointParams]\nscope = \"foo\"\n",
+        "auth.oidc.additionalEndpointParams.scope is not allowed; use auth.oidc.scope instead",
+    );
+    expect_err(
+        "clientID = \"cid\"\ntokenEndpointURL = \"https://idp.example/token\"\n\
+         audience = \"a\"\n[auth.oidc.additionalEndpointParams]\naudience = \"b\"\n",
+        "cannot specify both auth.oidc.audience and auth.oidc.additionalEndpointParams.audience",
+    );
+
+    // 合法官方写法：scheme 大小写由 Go `url.Parse` 折叠；只写
+    // additionalEndpointParams.audience（不写 audience 字段）不冲突。
+    for ok in [
+        "clientID = \"cid\"\ntokenEndpointURL = \"https://idp.example/token\"\n",
+        "clientID = \"cid\"\ntokenEndpointURL = \"HTTP://idp.example/token\"\n",
+        "clientID = \"cid\"\ntokenEndpointURL = \"https://idp.example/token\"\n\
+         audience = \"a\"\n",
+        "clientID = \"cid\"\ntokenEndpointURL = \"https://idp.example/token\"\n\
+         [auth.oidc.additionalEndpointParams]\naudience = \"b\"\n",
+        "clientID = \"cid\"\ntokenEndpointURL = \"https://idp.example/token\"\n\
+         [auth.oidc.additionalEndpointParams]\nresource = \"https://api.example/res\"\n",
+    ] {
+        oidc_validate(&with(ok)).unwrap_or_else(|e| panic!("{ok}: {e}"));
+    }
+
+    // tokenSource 模式：不要求 clientID / tokenEndpointURL（官方同样跳过
+    // `ValidateOIDCClientCredentialsConfig`）。
+    let ts = r#"
+serverAddr = "127.0.0.1"
+auth.method = "oidc"
+[auth.oidc.tokenSource]
+type = "file"
+[auth.oidc.tokenSource.file]
+path = "some-token-file.txt"
+"#;
+    oidc_validate(ts).expect("tokenSource 模式不需要 clientID/tokenEndpointURL");
+}
+
+fn visitor_base(tail: &str) -> String {
+    format!(
+        "serverAddr = \"127.0.0.1\"\n[[visitors]]\nname = \"v\"\ntype = \"stcp\"\n\
+         serverName = \"p\"\nsecretKey = \"k\"\nbindPort = 9001\n{tail}"
+    )
+}
+
+/// 官方 `validateVisitorBaseConfig`：name / serverName / bindPort 必填；
+/// `bindPort = -1` 是官方合法的“不监听本地端口”写法（fallback 目标）。
+#[test]
+fn visitor_base_必填项按官方报错() {
+    let cases = [
+        (
+            "serverAddr = \"127.0.0.1\"\n[[visitors]]\nname = \"\"\ntype = \"stcp\"\n\
+             serverName = \"p\"\nsecretKey = \"k\"\nbindPort = 9001\n",
+            "name is required",
+        ),
+        (
+            "serverAddr = \"127.0.0.1\"\n[[visitors]]\nname = \"v\"\ntype = \"stcp\"\n\
+             secretKey = \"k\"\nbindPort = 9001\n",
+            "server name is required",
+        ),
+        (
+            "serverAddr = \"127.0.0.1\"\n[[visitors]]\nname = \"v\"\ntype = \"stcp\"\n\
+             serverName = \"p\"\nsecretKey = \"k\"\nbindPort = 0\n",
+            "bind port is required",
+        ),
+    ];
+    for (text, needle) in cases {
+        let e = parse_client_toml(text)
+            .expect_err(&format!("缺必填项应被拒：{needle}"))
+            .to_string();
+        assert!(e.contains(needle), "{needle}: {e}");
+    }
+
+    parse_client_toml(&visitor_base("")).expect("基准 stcp visitor 应通过");
+    parse_client_toml(
+        "serverAddr = \"127.0.0.1\"\n[[visitors]]\nname = \"v\"\ntype = \"stcp\"\n\
+         serverName = \"p\"\nsecretKey = \"k\"\nbindPort = -1\n",
+    )
+    .expect("bindPort=-1 应通过");
+}
+
+/// 官方 visitor 按类型 strict 解码 + `validateXTCPVisitorConfig`：
+/// stcp / sudp 只认 base 字段；xtcp 才允许 protocol / fallback / natTraversal 等。
+#[test]
+fn visitor_按类型严格字段与_xtcp_protocol() {
+    for (ty, field, extra) in [
+        ("stcp", "protocol", "protocol = \"quic\"\n"),
+        ("stcp", "fallbackTo", "fallbackTo = \"other\"\n"),
+        ("stcp", "fallbackTimeoutMs", "fallbackTimeoutMs = 100\n"),
+        ("stcp", "keepTunnelOpen", "keepTunnelOpen = true\n"),
+        ("stcp", "maxRetriesAnHour", "maxRetriesAnHour = 8\n"),
+        ("stcp", "minRetryInterval", "minRetryInterval = 90\n"),
+        (
+            "stcp",
+            "natTraversal",
+            "[visitors.natTraversal]\ndisableAssistedAddrs = true\n",
+        ),
+        ("sudp", "protocol", "protocol = \"quic\"\n"),
+    ] {
+        let text = format!(
+            "serverAddr = \"127.0.0.1\"\n[[visitors]]\nname = \"v\"\ntype = \"{ty}\"\n\
+             serverName = \"p\"\nsecretKey = \"k\"\nbindPort = 9001\n{extra}"
+        );
+        let e = parse_client_toml(&text)
+            .expect_err(&format!("{ty} 用了 xtcp 私有字段应被拒：{extra}"))
+            .to_string();
+        assert!(e.contains("unknown field"), "{ty}/{field}: {e}");
+        assert!(e.contains(field), "{ty}/{field}: {e}");
+    }
+
+    let xtcp = |extra: &str| {
+        format!(
+            "serverAddr = \"127.0.0.1\"\n[[visitors]]\nname = \"v\"\ntype = \"xtcp\"\n\
+             serverName = \"p\"\nsecretKey = \"k\"\nbindPort = 9001\n{extra}"
+        )
+    };
+    for ok in [
+        "protocol = \"quic\"\n",
+        "protocol = \"kcp\"\n",
+        "protocol = \"\"\n",
+        "fallbackTo = \"other\"\nfallbackTimeoutMs = 500\n",
+        "keepTunnelOpen = true\nmaxRetriesAnHour = 8\nminRetryInterval = 90\n",
+        "[visitors.natTraversal]\ndisableAssistedAddrs = true\n",
+        "protocol = \"quic\"\nfallbackTo = \"other\"\n\
+         [visitors.natTraversal]\ndisableAssistedAddrs = false\n",
+    ] {
+        let cfg = parse_client_toml(&xtcp(ok)).unwrap_or_else(|e| panic!("{ok}: {e:#}"));
+        assert_eq!(cfg.visitors.len(), 1);
+    }
+
+    let e = parse_client_toml(&xtcp("protocol = \"bogus\"\n"))
+        .expect_err("xtcp protocol 只认 kcp/quic")
+        .to_string();
+    assert!(e.contains("protocol should be kcp or quic"), "{e}");
+
+    // 解码期 unknown field 在 enabled 过滤之前；取值校验在过滤之后。
+    let e = parse_client_toml(
+        "serverAddr = \"127.0.0.1\"\n[[visitors]]\nname = \"v\"\ntype = \"stcp\"\n\
+         serverName = \"p\"\nsecretKey = \"k\"\nbindPort = 9001\nenabled = false\n\
+         protocol = \"quic\"\n",
+    )
+    .expect_err("enabled=false 也不能绕过 strict 解码");
+    assert!(e.to_string().contains("unknown field"), "{e}");
+
+    let cfg = parse_client_toml(
+        "serverAddr = \"127.0.0.1\"\n[[visitors]]\nname = \"v\"\ntype = \"xtcp\"\n\
+         serverName = \"p\"\nsecretKey = \"k\"\nbindPort = 9001\nenabled = false\n\
+         protocol = \"bogus\"\n",
+    )
+    .expect(
+        "enabled=false 的非法 protocol 在过滤后被摘掉（官方 ValidateAllClientConfig 在过滤后）",
+    );
+    assert!(cfg.visitors.is_empty());
+}
+
+/// 官方 strict 解码：`requestHeaders` / `responseHeaders` 只有 http 有；
+/// `natTraversal` 只有 xtcp 有（normalize 会提前搬走这些字段，故在 frp_config 拦）。
+#[test]
+fn proxy_按类型严格字段补齐() {
+    let https_with_headers = r#"
+serverAddr = "127.0.0.1"
+[[proxies]]
+name = "p"
+type = "https"
+localPort = 22
+customDomains = ["a.example.com"]
+requestHeaders.set.x = "y"
+"#;
+    let e = parse_client_toml(https_with_headers)
+        .expect_err("https 不接受 requestHeaders")
+        .to_string();
+    assert!(
+        e.contains("unknown field") && e.contains("requestHeaders"),
+        "{e}"
+    );
+
+    let tcp_with_headers = r#"
+serverAddr = "127.0.0.1"
+[[proxies]]
+name = "p"
+type = "tcp"
+localPort = 22
+remotePort = 6000
+responseHeaders.set.x = "y"
+"#;
+    let e = parse_client_toml(tcp_with_headers)
+        .expect_err("tcp 不接受 responseHeaders")
+        .to_string();
+    assert!(
+        e.contains("unknown field") && e.contains("responseHeaders"),
+        "{e}"
+    );
+
+    // http 的 requestHeaders / responseHeaders 是官方合法字段（NFRp 解析接受、
+    // 暂未实现具体头改写）。
+    parse_client_toml(
+        r#"
+serverAddr = "127.0.0.1"
+[[proxies]]
+name = "p"
+type = "http"
+localPort = 8080
+customDomains = ["a.example.com"]
+requestHeaders.set.x = "y"
+responseHeaders.set.x = "y"
+"#,
+    )
+    .expect("http 的 requestHeaders/responseHeaders 应接受");
+
+    for (ty, extra) in [
+        (
+            "tcp",
+            "[proxies.natTraversal]\ndisableAssistedAddrs = true\n",
+        ),
+        (
+            "stcp",
+            "[proxies.natTraversal]\ndisableAssistedAddrs = true\n",
+        ),
+    ] {
+        let text = format!(
+            "serverAddr = \"127.0.0.1\"\n[[proxies]]\nname = \"p\"\ntype = \"{ty}\"\n\
+             localPort = 22\nremotePort = 6000\nsecretKey = \"k\"\n{extra}"
+        );
+        let e = parse_client_toml(&text)
+            .expect_err(&format!("{ty} 不接受 natTraversal"))
+            .to_string();
+        assert!(
+            e.contains("unknown field") && e.contains("natTraversal"),
+            "{ty}: {e}"
+        );
+    }
+    parse_client_toml(
+        r#"
+serverAddr = "127.0.0.1"
+[[proxies]]
+name = "p"
+type = "xtcp"
+localPort = 22
+secretKey = "k"
+[proxies.natTraversal]
+disableAssistedAddrs = true
+"#,
+    )
+    .expect("xtcp 的 natTraversal 应接受");
+
+    // enabled=false 的代理同样要过 strict 解码（官方 decode 在过滤之前）。
+    let e = parse_client_toml(
+        r#"
+serverAddr = "127.0.0.1"
+[[proxies]]
+name = "p"
+type = "https"
+localPort = 22
+customDomains = ["a.example.com"]
+enabled = false
+requestHeaders.set.x = "y"
+"#,
+    )
+    .expect_err("enabled=false 不能绕过 strict 解码")
+    .to_string();
+    assert!(
+        e.contains("unknown field") && e.contains("requestHeaders"),
+        "{e}"
+    );
+}
+
+/// 官方 `ValidateClientPluginOptions`：几类桥接/文件插件缺必填项要在 verify 报错；
+/// 官方没有必填项的插件（http_proxy / socks5 / http2http / virtual_net）不得误伤。
+#[test]
+fn plugin_必填项按官方校验() {
+    let proxy = |plugin: &str, extra: &str| {
+        format!(
+            "serverAddr = \"127.0.0.1\"\n[[proxies]]\nname = \"p\"\ntype = \"tcp\"\n\
+             localPort = 22\nremotePort = 6000\n[proxies.plugin]\ntype = \"{plugin}\"\n{extra}"
+        )
+    };
+    for (plugin, needle, extra) in [
+        (
+            "http2https",
+            "localAddr is required",
+            "localAddr = \"127.0.0.1:80\"\n",
+        ),
+        (
+            "https2http",
+            "localAddr is required",
+            "localAddr = \"127.0.0.1:80\"\n",
+        ),
+        (
+            "https2https",
+            "localAddr is required",
+            "localAddr = \"127.0.0.1:80\"\n",
+        ),
+        (
+            "tls2raw",
+            "localAddr is required",
+            "localAddr = \"127.0.0.1:80\"\n",
+        ),
+        (
+            "static_file",
+            "localPath is required",
+            "localPath = \"./public\"\n",
+        ),
+        (
+            "unix_domain_socket",
+            "unixPath is required",
+            "unixPath = \"/tmp/x.sock\"\n",
+        ),
+    ] {
+        let e = parse_client_toml(&proxy(plugin, ""))
+            .expect_err(&format!("{plugin} 缺必填项应被拒"))
+            .to_string();
+        assert!(e.contains(needle), "{plugin}: {e}");
+        assert!(e.contains(&format!("plugin {plugin}:")), "{plugin}: {e}");
+        parse_client_toml(&proxy(plugin, extra))
+            .unwrap_or_else(|e| panic!("{plugin} 补齐后应通过：{e:#}"));
+    }
+
+    for plugin in ["http_proxy", "socks5", "http2http"] {
+        parse_client_toml(&proxy(plugin, ""))
+            .unwrap_or_else(|e| panic!("{plugin} 官方无必填项：{e:#}"));
+    }
+    parse_client_toml(
+        "serverAddr = \"127.0.0.1\"\n[[proxies]]\nname = \"p\"\ntype = \"stcp\"\n\
+         localPort = 22\nsecretKey = \"k\"\n[proxies.plugin]\ntype = \"virtual_net\"\n",
+    )
+    .expect("virtual_net 插件官方不要求 localAddr");
 }

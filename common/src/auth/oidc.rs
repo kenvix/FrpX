@@ -182,16 +182,11 @@ impl ClientOidcConfig {
             // Client Credentials）。
             return Ok(());
         }
-        if self.client_id.trim().is_empty() {
-            bail!("OIDC 认证需要 auth.oidc.clientID");
-        }
-        if self.token_endpoint_url.trim().is_empty() {
-            bail!(
-                "OIDC 认证需要 auth.oidc.tokenEndpointURL（IdP 的 token 端点，\
-                 比如 https://idp.example.com/realms/x/protocol/openid-connect/token）"
-            );
-        }
-        Ok(())
+        // 官方 `ValidateOIDCClientCredentialsConfig`：clientID / tokenEndpointURL
+        // 必填、URL 必须是带 host 的绝对 http(s) URL、`additionalEndpointParams`
+        // 不能重复写 scope / audience。`verify`、启动与 `TokenSource::new` 都走
+        // 这一条校验；报错文案与官方一致（多项用 `; ` 拼接）。
+        crate::config::validate_oidc_client_credentials(self).map_err(anyhow::Error::from)
     }
 
     fn options(&self) -> httpc::Options {

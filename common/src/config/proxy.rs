@@ -438,6 +438,15 @@ pub struct VisitorConfig {
     #[serde(default, rename = "fallbackTimeoutMs", alias = "fallback_timeout_ms")]
     pub fallback_timeout_ms: i64,
 
+    /// 官方 xtcp visitor 的 `protocol`：打洞协议，只认 `kcp` / `quic`（留空 =
+    /// 官方 `Complete()` 默认的 `quic`）。
+    ///
+    /// NFRP 的原生 P2P 打洞不读取这个值（它按自己的 UDP 栈打洞），但官方
+    /// `validateXTCPVisitorConfig` 会校验它；`verify` 必须与官方一样拒绝
+    /// 非法值。STCP / SUDP visitor 没有该字段，strict 解码会报 unknown field。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub protocol: String,
+
     /// 是否启用这个 visitor（对应 frp `enabled`；`None` / `true` = 启用）。
     ///
     /// 语义与 [`ProxyConfig::enabled`] 相同：官方 `FilterClientConfigurers`
@@ -482,6 +491,7 @@ impl Default for VisitorConfig {
             bind_port: 0,
             fallback_to: String::new(),
             fallback_timeout_ms: 0,
+            protocol: String::new(),
             // 与 serde 保持一致：`None` / `true` = 启用
             enabled: None,
             plugin: String::new(),

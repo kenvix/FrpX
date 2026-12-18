@@ -50,7 +50,8 @@ pub use self::server::{
 };
 pub use self::template::render_config_template;
 pub use self::validate::{
-    validate_domain_config_for_server, validate_remote_proxy, validate_virtual_net_preflight,
+    validate_domain_config_for_server, validate_oidc_client_credentials, validate_remote_proxy,
+    validate_virtual_net_preflight,
 };
 
 #[cfg(test)]

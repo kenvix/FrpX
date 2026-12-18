@@ -304,6 +304,14 @@ fn unknown_field(kind: &str, path: &str, key: &str) -> Error {
     ))
 }
 
+/// 按类型判定的 strict unknown field（与 [`validate_proxy_fields_by_type`]
+/// 的报错口径一致，供 normalize 阶段已提前搬走的字段使用）。
+fn unknown_typed_field(kind: &str, index: usize, ty: &str, official: &str) -> Error {
+    Error::Protocol(format!(
+        "invalid client config: {kind}[{index}] (type {ty}): unknown field `{official}`"
+    ))
+}
+
 /// 把 `name` 子表（大小写不敏感）从 `t` 里摘出来。
 ///
 /// 不存在返回 `Ok(None)`；存在但不是表则明确报错（官方 strict 解码也会因
@@ -933,6 +941,30 @@ fn normalize_proxy_transport(p: &mut toml::Table, path: &str) -> Result<()> {
 fn normalize_proxy_record(p: &mut toml::Table, index: usize) -> Result<()> {
     let path = format!("proxies[{index}]");
     rename_all(p, PROXY_FIELDS);
+    // 官方按代理类型分别 unmarshal：`natTraversal` 只属于 xtcp、`requestHeaders`
+    // / `responseHeaders` 只属于 http。normalize 会把它们提前搬走/丢弃，所以
+    // 必须在搬之前按类型判 unknown field（否则错误类型的配置会被静默忽略）。
+    let ty = p
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or("tcp")
+        .trim()
+        .to_ascii_lowercase();
+    if matches!(
+        ty.as_str(),
+        "tcp" | "udp" | "http" | "https" | "tcpmux" | "stcp" | "xtcp" | "sudp"
+    ) {
+        if ty != "xtcp" && find_key_ci(p, "natTraversal").is_some() {
+            return Err(unknown_typed_field("proxies", index, &ty, "natTraversal"));
+        }
+        if ty != "http" {
+            for official in ["requestHeaders", "responseHeaders"] {
+                if find_key_ci(p, official).is_some() {
+                    return Err(unknown_typed_field("proxies", index, &ty, official));
+                }
+            }
+        }
+    }
     normalize_proxy_transport(p, &path)?;
     normalize_hoisted_table(
         p,
@@ -967,6 +999,34 @@ fn normalize_proxy_record(p: &mut toml::Table, index: usize) -> Result<()> {
 fn normalize_visitor_record(v: &mut toml::Table, index: usize) -> Result<()> {
     let path = format!("visitors[{index}]");
     rename_all(v, VISITOR_FIELDS);
+    // 官方 strict 解码：stcp / sudp visitor 没有 xtcp 的私有字段，写了就是
+    // `json: unknown field`。`natTraversal` / `protocol` 等稍后会被搬走，所以
+    // 在这里按类型先拦。
+    let ty = v
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or("stcp")
+        .trim()
+        .to_ascii_lowercase();
+    let is_known_visitor = matches!(ty.as_str(), "stcp" | "xtcp" | "sudp");
+    let is_xtcp = ty == "xtcp";
+    if is_known_visitor && !is_xtcp {
+        for (key, official) in [
+            ("protocol", "protocol"),
+            ("keepTunnelOpen", "keepTunnelOpen"),
+            ("maxRetriesAnHour", "maxRetriesAnHour"),
+            ("minRetryInterval", "minRetryInterval"),
+            ("fallback_to", "fallbackTo"),
+            ("fallback_timeout_ms", "fallbackTimeoutMs"),
+        ] {
+            if v.contains_key(key) {
+                return Err(unknown_typed_field("visitors", index, &ty, official));
+            }
+        }
+        if find_key_ci(v, "natTraversal").is_some() {
+            return Err(unknown_typed_field("visitors", index, &ty, "natTraversal"));
+        }
+    }
     let plugin_path = format!("{path}.plugin");
     // NFRP 原生写法允许平铺 `plugin = "virtual_net"`（与 `ProxyConfig` 一致）；
     // 官方写法是 `[visitors.plugin] type = "virtual_net"` 子表。只有子表才需要
@@ -1022,6 +1082,8 @@ fn normalize_visitor_record(v: &mut toml::Table, index: usize) -> Result<()> {
     normalize_nat_traversal(v, "client", &path)?;
     // 官方 xtcp visitor 的这几个字段 NFRP 暂未实现；保留「已知字段不被 strict
     // 误杀」的兼容性，但校验类型，避免拼错的值被静默放过。
+    // `protocol` 例外：留给 VisitorConfig 保存，过滤后再按官方
+    // `validateXTCPVisitorConfig` 校验取值（`kcp` / `quic`）。
     for (name, expected) in [
         ("protocol", "string"),
         ("keepTunnelOpen", "bool"),
@@ -1041,6 +1103,10 @@ fn normalize_visitor_record(v: &mut toml::Table, index: usize) -> Result<()> {
         };
         if !ok {
             return Err(invalid_field_type("client", &format!("{path}.{name}")));
+        }
+        // xtcp 的 protocol 放回表里交给 VisitorConfig 保存，过滤后再校验取值。
+        if name == "protocol" && is_xtcp {
+            v.insert("protocol".to_string(), value);
         }
     }
     Ok(())
