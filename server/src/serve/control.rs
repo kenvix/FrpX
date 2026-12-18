@@ -23,7 +23,7 @@ use nfrp_common::{
     auth::oidc::PendingSubjectBinding,
     config::ServerConfig,
     frp::{
-        conn::FrpConn,
+        conn::{FrpConn, CONN_WRITE_TIMEOUT},
         msg::{self, FrpMessage, Login, NewProxy, NewProxyResp, Pong, ServerCmd},
     },
     util,
@@ -106,6 +106,26 @@ struct AdminGrant {
 const ADMIN_GRANT_TTL: Duration = Duration::from_secs(300);
 /// `admin_grants` 的条目上限（LRU 近似：超限时淘汰最旧写入的条目）。
 const ADMIN_GRANT_MAX: usize = 512;
+
+/// 控制连接上的单次回复写统一受 `CONN_WRITE_TIMEOUT` 约束。
+///
+/// 覆盖两条路径：
+/// * 登录后的控制循环回复（`Pong` / `NewProxyResp` / `ReqWorkConn` /
+///   `ServerCmd` / 令牌刷新帧）；
+/// * `handle_control` 在 `registry.insert` 之前发送的 NLink 续传 / 身份帧
+///   与 `max_clients` 拒绝帧（登录前回复）。
+///
+/// 对端不读时，单次写最多阻塞 `CONN_WRITE_TIMEOUT`，随后返回错误让控制循环
+/// 走正常的暂停 / 清理路径，而不是永久停在 `write_all` 上占住任务与连接。
+async fn send_control_msg(conn: &mut FrpConn, msg: &FrpMessage) -> Result<()> {
+    conn.send_msg_with_timeout(msg, CONN_WRITE_TIMEOUT).await
+}
+
+/// [`send_control_msg`] 的 NLink 扩展帧版本。
+async fn send_control_nlink(conn: &mut FrpConn, frame: &nfrp_common::nlink::Frame) -> Result<()> {
+    conn.send_nlink_with_timeout(frame, CONN_WRITE_TIMEOUT)
+        .await
+}
 
 fn prune_admin_grants(grants: &mut std::collections::HashMap<String, AdminGrant>, now: Instant) {
     grants.retain(|_, g| now.saturating_duration_since(g.granted_at) < ADMIN_GRANT_TTL);
@@ -698,7 +718,7 @@ pub(super) async fn handle_control(
                     bounded_resume_detail(&restored, budget),
                 );
             }
-            conn.send_nlink(&resp).await?;
+            send_control_nlink(&mut conn, &resp).await?;
             if resumed_session.is_none() {
                 info!(
                     session = %st.session,
@@ -719,7 +739,7 @@ pub(super) async fn handle_control(
             let frame = nfrp_common::nlink::Frame::new(nfrp_common::nlink::FrameKind::Identity)
                 .with(nfrp_common::nlink::frame::TAG_IDENTITY, token.into_bytes());
             tracing::debug!(run_id = %run_id, "下发 NLink 身份令牌");
-            conn.send_nlink(&frame).await?;
+            send_control_nlink(&mut conn, &frame).await?;
         }
 
         // 一次性续传令牌：**首连也要下发**。
@@ -764,7 +784,7 @@ pub(super) async fn handle_control(
                     }
                 }
                 tracing::debug!(run_id = %run_id, "下发一次性续传令牌 / session id（首连预授）");
-                conn.send_nlink(&frame).await?;
+                send_control_nlink(&mut conn, &frame).await?;
             }
         }
         // 把可能被 reroll 改过 session id 的状态写回，供后面的登记 / 暂停 /
@@ -821,17 +841,23 @@ pub(super) async fn handle_control(
                         client_id = %nfrp_common::util::LogSafe(&client_id),
                         "客户端数量已达上限 {}，拒绝本次登录", limits.max_clients
                     );
-                    let _ = conn
-                        .send_msg(&FrpMessage::NewProxyResp(NewProxyResp {
+                    // 登录前回复：写与优雅关闭都套总时限，慢读对端不能卡住
+                    // `handle_control`（此时尚未登记 ClientState，也没有登录闸门之外的兜底）。
+                    let rejected = send_control_msg(
+                        &mut conn,
+                        &FrpMessage::NewProxyResp(NewProxyResp {
                             proxy_name: String::new(),
                             error: format!(
                                 "too many clients (limit = {}), login rejected",
                                 limits.max_clients
                             ),
                             ..Default::default()
-                        }))
-                        .await;
-                    let _ = conn.shutdown().await;
+                        }),
+                    )
+                    .await;
+                    if rejected.is_ok() {
+                        let _ = conn.shutdown_with_timeout(CONN_WRITE_TIMEOUT).await;
+                    }
                     anyhow::bail!("客户端数量达到上限 {}", limits.max_clients);
                 }
             };
@@ -845,6 +871,9 @@ pub(super) async fn handle_control(
     // 插件 `user_info`。续传命中时也刷新成本次 Login 的值（ClientState 是
     // 复用的旧对象，不能只在首次创建时写）。
     client.set_login_metas(login.metas.clone());
+    // 官方管理 API：hostname / version 来自 Login（不是 metas），记到客户端
+    // 历史表；`firstConnectedAt` 在首次 `Registry::insert` 时已经落盘。
+    registry.note_client_login(&run_id, &login.hostname, &login.version);
     if let Some(st) = &nlink_state {
         client.set_nlink(st.clone());
         // 批量工作连接：只有客户端也协商了才生效。
@@ -871,7 +900,14 @@ pub(super) async fn handle_control(
     }
 
     let mut hb_ticker = tokio::time::interval(Duration::from_secs(5));
-    let mut last_seen = Instant::now();
+    // 官方 `heartbeatWorker`（`server/control.go:647-660`）：独立的 1s 定时器，
+    // 只看 `lastPing`。`hb_ticker` 仍保留 5s 的既有节拍（令牌刷新 / 挂起命令 /
+    // 踢出清理）。
+    let mut heartbeat_ticker = tokio::time::interval(Duration::from_secs(1));
+    // 最近一次通过插件 / 凭证校验的 `Ping` 时刻。官方只在 `handlePing` 里更新
+    // `lastPing`（`server/control.go:799`）；`NewProxy` 等普通消息和 NLink
+    // 扩展帧不续命，否则显式 `heartbeatTimeout` 会被非心跳流量绕过。
+    let mut last_ping = tokio::time::Instant::now();
     // 上一次下发 NLink 身份令牌的时刻。登录时已发过一张，之后在达到半个
     // TTL 时（Ping / ReqWorkConn / 5s tick）重签并推送新令牌，避免默认
     // 300s TTL 到期后所有新工作连接被拒。
@@ -945,7 +981,6 @@ pub(super) async fn handle_control(
                     Ok(nfrp_common::frp::conn::ConnEvent::Msg(m)) => *m,
                     Ok(nfrp_common::frp::conn::ConnEvent::Closed) => break Ok(()),
                     Ok(nfrp_common::frp::conn::ConnEvent::NLink(f)) => {
-                        last_seen = Instant::now();
                         if f.kind == nfrp_common::nlink::FrameKind::ResumeCommit
                             && client.is_resumed_session()
                         {
@@ -1036,7 +1071,6 @@ pub(super) async fn handle_control(
                     }
                     Err(e) => break Err(e),
                 };
-                last_seen = Instant::now();
                 match msg {
                     FrpMessage::NewProxy(mut m) => {
                         // 先归一化线上名，后续的指纹比对 / 回包都用同一个名字。
@@ -1087,15 +1121,19 @@ pub(super) async fn handle_control(
                                 remote = %remote_addr,
                                 "忽略面板替换前遗留的同名 NewProxy（保留面板替换）"
                             );
-                            conn.send_msg(&FrpMessage::NewProxyResp(fit_new_proxy_resp(
-                                NewProxyResp {
-                                    proxy_name: wire_name,
-                                    request_id: response_request_id,
-                                    remote_addr,
-                                    ..Default::default()
-                                },
-                                control_message_body_limit(&conn),
-                            )))
+                            let limit = control_message_body_limit(&conn);
+                            send_control_msg(
+                                &mut conn,
+                                &FrpMessage::NewProxyResp(fit_new_proxy_resp(
+                                    NewProxyResp {
+                                        proxy_name: wire_name,
+                                        request_id: response_request_id,
+                                        remote_addr,
+                                        ..Default::default()
+                                    },
+                                    limit,
+                                )),
+                            )
                             .await?;
                             continue;
                         }
@@ -1132,7 +1170,7 @@ pub(super) async fn handle_control(
                         .await
                         {
                             Ok(true) => break Ok(()),
-                            Ok(false) => {}
+                            Ok(false) => last_ping = tokio::time::Instant::now(),
                             Err(e) => break Err(e),
                         }
                         if let Err(e) = refresh_identity_if_due(
@@ -1543,7 +1581,7 @@ pub(super) async fn handle_control(
                     }
                     // 其他路径（xtcp 打洞协调）要发给客户端的消息，原样下发
                     CtrlCmd::Send(msg) => {
-                        if let Err(e) = conn.send_msg(&msg).await {
+                        if let Err(e) = send_control_msg(&mut conn, &msg).await {
                             break Err(e);
                         }
                     }
@@ -1619,7 +1657,8 @@ pub(super) async fn handle_control(
                             )));
                             continue;
                         };
-                        if let Err(e) = conn.send_msg(&FrpMessage::ServerCmd(cmd)).await {
+                        if let Err(e) = send_control_msg(&mut conn, &FrpMessage::ServerCmd(cmd)).await
+                        {
                             break Err(e);
                         }
                         match add {
@@ -1707,9 +1746,14 @@ pub(super) async fn handle_control(
                     warn!(client_id = %nfrp_common::util::LogSafe(&client_id), "客户端已被面板踢出，断开控制连接");
                     break Ok(());
                 }
+            }
+            _ = heartbeat_ticker.tick() => {
+                // 官方 `heartbeatWorker` 不按 `tcpMux` 开关门：只要
+                // `HeartbeatTimeout > 0` 就执行（`server/control.go:647-660`）。
+                // `tcpMux = true` 只把缺省值改成 -1；显式正数仍须生效，
+                // 否则半开 / 静默会话会一直挂着。
                 if cfg.heartbeat_timeout > 0
-                    && !cfg.tcp_mux
-                    && last_seen.elapsed() > Duration::from_secs(cfg.heartbeat_timeout as u64)
+                    && last_ping.elapsed() > Duration::from_secs(cfg.heartbeat_timeout as u64)
                 {
                     warn!(client_id = %nfrp_common::util::LogSafe(&client_id), "心跳超时 {}s，断开控制连接", cfg.heartbeat_timeout);
                     break Ok(());
@@ -1834,7 +1878,7 @@ async fn refresh_identity_if_due(
     let frame = nfrp_common::nlink::Frame::new(nfrp_common::nlink::FrameKind::Identity)
         .with(nfrp_common::nlink::frame::TAG_IDENTITY, token.into_bytes());
     debug!(run_id, "NLink 身份令牌临近过期，已重签下发");
-    conn.send_nlink(&frame).await?;
+    send_control_nlink(conn, &frame).await?;
     *issued_at = now;
     Ok(())
 }
@@ -2020,7 +2064,7 @@ async fn refresh_resume_token_if_due(
     // 旧令牌已降级为**宽限令牌**（新令牌登记时没有立刻作废旧令牌），所以
     // 不需要回滚 —— 客户端拿旧令牌回来仍能续传成功；若它其实收到了新令牌，
     // 用新令牌同样能续传。
-    conn.send_nlink(&frame).await?;
+    send_control_nlink(conn, &frame).await?;
     // 发送 await 期间也可能被替换 / 停止：此时新会话的令牌已由
     // `cleanup_client` 的存活持有者判断保护（可能位于 previous 宽限位），
     // 这里不再推进本循环的本地刷新状态。
@@ -2071,7 +2115,7 @@ async fn send_admin_rollback(
             "回滚命令超出当前控制连接的帧上限（上限 {limit} 字节）：代理名过长，无法安全下发"
         );
     };
-    conn.send_msg(&FrpMessage::ServerCmd(rollback)).await?;
+    send_control_msg(conn, &FrpMessage::ServerCmd(rollback)).await?;
     Ok(id)
 }
 
@@ -2576,7 +2620,7 @@ async fn handle_new_proxy(
                     ..Default::default()
                 };
                 let resp = fit_new_proxy_resp(resp, control_message_body_limit(conn));
-                conn.send_msg(&FrpMessage::NewProxyResp(resp)).await?;
+                send_control_msg(conn, &FrpMessage::NewProxyResp(resp)).await?;
                 return Ok(None);
             }
         }
@@ -2618,7 +2662,7 @@ async fn handle_new_proxy(
             ..Default::default()
         };
         let resp = fit_new_proxy_resp(resp, control_message_body_limit(conn));
-        conn.send_msg(&FrpMessage::NewProxyResp(resp)).await?;
+        send_control_msg(conn, &FrpMessage::NewProxyResp(resp)).await?;
         return Ok(None);
     }
     // 续传重建的 UDP 自动端口：在第一次 `register_proxy` 之前捕获旧端口，
@@ -2760,7 +2804,7 @@ async fn handle_new_proxy(
         }
     };
     let resp = fit_new_proxy_resp(resp, control_message_body_limit(conn));
-    conn.send_msg(&FrpMessage::NewProxyResp(resp)).await?;
+    send_control_msg(conn, &FrpMessage::NewProxyResp(resp)).await?;
     Ok(registered)
 }
 
@@ -2805,11 +2849,13 @@ async fn handle_ping(
             Err(e) => {
                 warn!("HTTP 插件拒绝心跳或返回无法解析的内容，断开控制连接：{e}");
                 *allow_resume = false;
-                let _ = conn
-                    .send_msg(&FrpMessage::Pong(Pong {
+                let _ = send_control_msg(
+                    conn,
+                    &FrpMessage::Pong(Pong {
                         error: cfg.error_to_client("invalid ping", &e),
-                    }))
-                    .await;
+                    }),
+                )
+                .await;
                 return Ok(true);
             }
         }
@@ -2833,15 +2879,17 @@ async fn handle_ping(
             // 先回一条带错误的 Pong 再断，客户端才拿得到原因；
             // 短句与官方 `handlePing` 的 summary 逐字一致
             // （官方那边同样受 detailedErrorsToClient 控制）。
-            let _ = conn
-                .send_msg(&FrpMessage::Pong(Pong {
+            let _ = send_control_msg(
+                conn,
+                &FrpMessage::Pong(Pong {
                     error: cfg.error_to_client("invalid ping", &e.to_string()),
-                }))
-                .await;
+                }),
+            )
+            .await;
             return Ok(true);
         }
     }
-    conn.send_msg(&FrpMessage::Pong(Pong::default())).await?;
+    send_control_msg(conn, &FrpMessage::Pong(Pong::default())).await?;
     Ok(false)
 }
 
@@ -2907,6 +2955,7 @@ async fn handle_close(
     let released_port = client.stop_proxy(&m.proxy_name);
     if existed {
         registry.metrics().proxies_active.dec();
+        registry.note_proxy_closed(&m.proxy_name);
         if let Some(port) = released_port {
             registry.release_port(proto, port, client, &m.proxy_name);
         }
@@ -2942,9 +2991,9 @@ async fn handle_req_work_conn(conn: &mut FrpConn, client: &Arc<ClientState>) -> 
             n.to_be_bytes().to_vec(),
         );
         debug!(count = n, "用一条 BatchReq 向客户端要工作连接");
-        conn.send_nlink(&frame).await?;
+        send_control_nlink(conn, &frame).await?;
     } else {
-        conn.send_msg(&FrpMessage::ReqWorkConn).await?;
+        send_control_msg(conn, &FrpMessage::ReqWorkConn).await?;
     }
     Ok(())
 }
@@ -3094,8 +3143,14 @@ mod tests {
         },
         security::Role,
     };
-    use std::{collections::HashMap, sync::Arc};
+    use std::{
+        collections::HashMap,
+        pin::Pin,
+        sync::Arc,
+        task::{Context, Poll},
+    };
     use tokio::{
+        io::{AsyncRead, AsyncWrite, ReadBuf},
         sync::mpsc,
         task::JoinHandle,
         time::{timeout, Duration},
@@ -10173,5 +10228,353 @@ mod tests {
             client.resume_token_generation().unwrap_or(0) > generation,
             "刷新后会话上记的代次必须换代"
         );
+    }
+
+    // -------------------------------------------------------------------
+    // Round 25：登录前 / 控制循环回复写超时
+    // -------------------------------------------------------------------
+
+    /// 读方向仍可用、写方向永远 Pending 的对端：模拟只发请求不读响应的慢 peer。
+    struct StalledWrites<S> {
+        inner: S,
+    }
+
+    impl<S> StalledWrites<S> {
+        fn new(inner: S) -> Self {
+            Self { inner }
+        }
+    }
+
+    impl<S: AsyncRead + Unpin> AsyncRead for StalledWrites<S> {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.inner).poll_read(cx, buf)
+        }
+    }
+
+    impl<S: Unpin> AsyncWrite for StalledWrites<S> {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            Poll::Pending
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Pending
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Pending
+        }
+    }
+
+    /// 首连的 NLink `ResumeResp` 在 `registry.insert` 之前发送；对端只发 Login
+    /// 不读后续响应时，写超时必须在登记前把 handler 结束，不能拿一条未登记会话
+    /// 永久占住任务。
+    #[tokio::test(start_paused = true)]
+    async fn prelogin_nlink_reply_write_is_bounded_before_registration() {
+        let cfg = test_cfg(None);
+        let registry = test_registry(&cfg);
+        let run_id = "run-prelogin-nlink-write-timeout";
+        let (server_io, _client_io) = tokio::io::duplex(64 * 1024);
+        let mut server = FrpConn::new(Box::pin(StalledWrites::new(server_io)), WireVersion::V1);
+        server.enable_nlink(nlink_state(ConnectionId::random(), false, None));
+
+        let started = tokio::time::Instant::now();
+        let result = timeout(
+            Duration::from_secs(20),
+            handle_control(
+                server,
+                Login {
+                    user: "alice".into(),
+                    client_id: "cid-prelogin-write".into(),
+                    ..Default::default()
+                },
+                run_id.to_string(),
+                false,
+                Default::default(),
+                WireVersion::V1,
+                "127.0.0.1:40000".parse().unwrap(),
+                Role::unrestricted(),
+                cfg.clone(),
+                registry.clone(),
+                None,
+            ),
+        )
+        .await
+        .expect("登录前 NLink 回复写超时必须及时结束控制任务");
+        let err = result.expect_err("ResumeResp 写不出去时 handle_control 必须失败");
+        assert!(err.to_string().contains("超时"), "应报告写超时：{err:#}");
+        assert!(
+            started.elapsed() >= CONN_WRITE_TIMEOUT,
+            "必须等满 CONN_WRITE_TIMEOUT 才放弃：{:?}",
+            started.elapsed()
+        );
+        assert!(
+            registry.get(run_id).is_none(),
+            "写超时发生在 registry.insert 之前，不能留下 ClientState"
+        );
+    }
+
+    /// 控制循环里回 `Pong` 时对端不读：写超时后控制任务必须退出并返回错误，
+    /// 不能永久停在 `write_all` 上（登录后 handler 也不能被慢 peer 钉住）。
+    #[tokio::test(start_paused = true)]
+    async fn pong_write_timeout_aborts_control_loop() {
+        let cfg = test_cfg(None);
+        let registry = test_registry(&cfg);
+        let run_id = "run-pong-write-timeout";
+        let (server_io, client_io) = tokio::io::duplex(64 * 1024);
+        let server = FrpConn::new(Box::pin(StalledWrites::new(server_io)), WireVersion::V1);
+        let mut client = FrpConn::new(Box::pin(client_io), WireVersion::V1);
+
+        let task = tokio::spawn(handle_control(
+            server,
+            Login {
+                user: "alice".into(),
+                client_id: "cid-pong-write".into(),
+                ..Default::default()
+            },
+            run_id.to_string(),
+            false,
+            Default::default(),
+            WireVersion::V1,
+            "127.0.0.1:40000".parse().unwrap(),
+            Role::unrestricted(),
+            cfg.clone(),
+            registry.clone(),
+            None,
+        ));
+        // 先确认控制会话已真正登记（此时客户端尚未发任何消息）。
+        let _ = wait_registered(&registry, run_id).await;
+        let started = tokio::time::Instant::now();
+        client
+            .send_msg(&FrpMessage::Ping(Default::default()))
+            .await
+            .expect("发送 Ping");
+
+        let result = timeout(Duration::from_secs(20), task)
+            .await
+            .expect("Pong 写超时必须让控制任务及时退出")
+            .expect("控制任务不应 panic");
+        let err = result.expect_err("Pong 写不出去时控制循环必须返回错误");
+        assert!(err.to_string().contains("超时"), "应报告写超时：{err:#}");
+        assert!(
+            started.elapsed() >= CONN_WRITE_TIMEOUT,
+            "必须等满 CONN_WRITE_TIMEOUT 才放弃：{:?}",
+            started.elapsed()
+        );
+        assert!(
+            registry.get(run_id).is_none(),
+            "控制任务退出后必须清理已登记会话（无 NLink 暂停）"
+        );
+    }
+
+    /// Round 25 config-auth F2：`tcpMux = true`（默认）下显式正数
+    /// `heartbeatTimeout` 必须生效 —— 官方 `heartbeatWorker` 不按 `tcpMux`
+    /// 开关门（`server/control.go:647-660`）。客户端不发 `Ping` 时控制循环要在
+    /// 超时后退出；`NewProxy` 等普通消息不能刷新 `lastPing`（官方只在
+    /// `handlePing` 里更新，`:799`）。
+    #[tokio::test(start_paused = true)]
+    async fn round25_tcp_mux_true_explicit_heartbeat_timeout_closes_idle_session() {
+        let mut raw = (*test_cfg(None)).clone();
+        raw.tcp_mux = true;
+        raw.heartbeat_timeout = 2;
+        let cfg = Arc::new(raw);
+        let registry = test_registry(&cfg);
+        let run_id = "run-heartbeat-timeout-mux";
+        let mut sess = spawn_session(
+            &cfg,
+            &registry,
+            run_id,
+            "alice",
+            "cid-heartbeat-timeout-mux",
+            nlink_state(ConnectionId::random(), false, None),
+        )
+        .await;
+        let _client = wait_registered(&registry, run_id).await;
+
+        // 1s 后发一条非 Ping 消息：它不能给心跳续命。
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let port = free_tcp_port();
+        let resp = sess.proxy(tcp_proxy("alice.hb-timeout", port)).await;
+        assert!(resp.error.is_empty(), "NewProxy 应成功：{}", resp.error);
+
+        // timeout = 2：1s tick 在 elapsed == 2s 时还不算超时（官方用 `>`），
+        // 3s 时 elapsed > 2s 必须断开。
+        let result = timeout(Duration::from_secs(5), sess.task)
+            .await
+            .expect("tcpMux=true 下显式 heartbeatTimeout 必须让空闲控制连接超时退出")
+            .expect("控制任务不应 panic");
+        assert!(
+            result.is_ok(),
+            "心跳超时应走正常断开（允许 NLink 续传）：{result:?}"
+        );
+        assert!(
+            registry.get(run_id).is_none(),
+            "未协商续传的会话超时后应从 registry 清理"
+        );
+    }
+
+    /// Round 25 config-auth F2：`tcpMux = true` 的缺省 `heartbeatTimeout`
+    /// 是 `-1`（官方 `Complete()`），控制循环不判超时；旧实现缺省 90。
+    #[tokio::test(start_paused = true)]
+    async fn round25_tcp_mux_true_default_heartbeat_timeout_is_disabled() {
+        let cfg = test_cfg(None);
+        assert!(cfg.tcp_mux);
+        assert_eq!(cfg.heartbeat_timeout, -1);
+        let registry = test_registry(&cfg);
+        let run_id = "run-heartbeat-default-mux";
+        let mut sess = spawn_session(
+            &cfg,
+            &registry,
+            run_id,
+            "alice",
+            "cid-heartbeat-default-mux",
+            nlink_state(ConnectionId::random(), false, None),
+        )
+        .await;
+        let _client = wait_registered(&registry, run_id).await;
+
+        // 超过旧的 90s 缺省仍应存活：缺省是 -1（关闭），不是 90。
+        tokio::time::advance(Duration::from_secs(120)).await;
+        let pong = sess.ping().await;
+        assert!(
+            pong.error.is_empty(),
+            "缺省关闭超时后 Ping 应正常：{pong:?}"
+        );
+        assert!(!sess.task.is_finished(), "缺省 -1 不应因心跳超时退出");
+
+        registry.remove(run_id);
+        sess.close().await;
+    }
+
+    /// Round 25 config-auth F2：`Ping` 通过插件 / 凭证校验后才刷新 `lastPing`，
+    /// 1s 定时器按 `heartbeatTimeout` 判定（不再等 5s `hb_ticker`）；心跳间隔
+    /// 小于超时的会话不能被误杀。
+    #[tokio::test(start_paused = true)]
+    async fn round25_heartbeat_ping_refreshes_last_ping_on_tcp_mux() {
+        let mut raw = (*test_cfg(None)).clone();
+        raw.tcp_mux = true;
+        raw.heartbeat_timeout = 2;
+        let cfg = Arc::new(raw);
+        let registry = test_registry(&cfg);
+        let run_id = "run-heartbeat-ping-refresh";
+        let mut sess = spawn_session(
+            &cfg,
+            &registry,
+            run_id,
+            "alice",
+            "cid-heartbeat-ping-refresh",
+            nlink_state(ConnectionId::random(), false, None),
+        )
+        .await;
+        let _client = wait_registered(&registry, run_id).await;
+
+        // t=1s 发 Ping，lastPing 刷新到 1s。
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(sess.ping().await.error.is_empty(), "第一次 Ping 应成功");
+
+        // t=3s：距 lastPing 恰好 2s（官方 `>`），不应被判超时。
+        tokio::time::advance(Duration::from_secs(2)).await;
+        tokio::task::yield_now().await;
+        assert!(
+            !sess.task.is_finished(),
+            "Ping 后恰好到阈值（elapsed == timeout）不应退出"
+        );
+        assert!(sess.ping().await.error.is_empty(), "第二次 Ping 应成功");
+
+        // 第二次 Ping 在 t=3s 刷新；t=6s 时 elapsed 3s > 2s ⇒ 超时退出。
+        tokio::time::advance(Duration::from_secs(3)).await;
+        let result = timeout(Duration::from_secs(5), sess.task)
+            .await
+            .expect("Ping 停止后应在 1s 定时器上按 heartbeatTimeout 超时退出")
+            .expect("控制任务不应 panic");
+        assert!(result.is_ok(), "心跳超时应走正常断开：{result:?}");
+        assert!(
+            registry.get(run_id).is_none(),
+            "超时的非续传会话应从 registry 清理"
+        );
+    }
+
+    /// `max_clients` 满员的 `NewProxyResp` 是登记前的错误回复；写端卡死时
+    /// 同样必须按 `CONN_WRITE_TIMEOUT` 结束，不能把 `handle_control` 无限挂住。
+    #[tokio::test(start_paused = true)]
+    async fn max_clients_rejection_write_is_bounded_before_registration() {
+        let cfg = test_cfg(None);
+        let registry = Arc::new(Registry::new(crate::registry::ServerLimits {
+            max_clients: 1,
+            ..Default::default()
+        }));
+        registry.set_nlink(Arc::new(crate::nlink::NLinkRuntime::from_config(
+            &cfg,
+            "round6-test-secret",
+        )));
+
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let (conn_limit, backlog_limit, proxy_limit) = registry.limits().per_client();
+        let occupant = Arc::new(ClientState::new(
+            "run-occupant".into(),
+            "cid-occupant".into(),
+            "alice".into(),
+            tx,
+            Duration::from_secs(60),
+            Duration::from_secs(10),
+            Default::default(),
+            false,
+            WireVersion::V1,
+            conn_limit,
+            backlog_limit,
+            0,
+            proxy_limit,
+            "127.0.0.1".parse().unwrap(),
+        ));
+        // 必须把 `Registry::insert` 返回的名额守卫留到作用域结束：立刻 drop
+        // 会归还 `max_clients` 名额，后面的登录就不会再走满员拒绝路径。
+        let _occupant_slot = registry.insert(occupant);
+        assert!(_occupant_slot.is_some(), "先占满唯一的 max_clients 名额");
+
+        let run_id = "run-over-max-clients-write-timeout";
+        let (server_io, _client_io) = tokio::io::duplex(64 * 1024);
+        let server = FrpConn::new(Box::pin(StalledWrites::new(server_io)), WireVersion::V1);
+        let started = tokio::time::Instant::now();
+        let result = timeout(
+            Duration::from_secs(20),
+            handle_control(
+                server,
+                Login {
+                    user: "alice".into(),
+                    client_id: "cid-over-limit".into(),
+                    ..Default::default()
+                },
+                run_id.to_string(),
+                false,
+                Default::default(),
+                WireVersion::V1,
+                "127.0.0.1:40001".parse().unwrap(),
+                Role::unrestricted(),
+                cfg.clone(),
+                registry.clone(),
+                None,
+            ),
+        )
+        .await
+        .expect("max_clients 拒绝帧写超时必须及时结束控制任务");
+        let err = result.expect_err("超过 max_clients 的登录必须被拒");
+        assert!(
+            err.to_string().contains("客户端数量达到上限"),
+            "应保留 max_clients 拒绝原因：{err:#}"
+        );
+        assert!(
+            started.elapsed() >= CONN_WRITE_TIMEOUT,
+            "必须等满 CONN_WRITE_TIMEOUT 才放弃：{:?}",
+            started.elapsed()
+        );
+        assert!(registry.get(run_id).is_none(), "被拒会话不能登记");
+        registry.remove("run-occupant");
     }
 }
