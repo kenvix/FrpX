@@ -1433,15 +1433,17 @@ where
     tokio::pin!(req_body);
 
     let mut req_body_error: Option<anyhow::Error> = None;
+    // 请求体 future 是否已经在初始 select 里返回（Ok 或 Err）。返回后它就是
+    // 已完成的 future，后面响应体循环不能再 poll（会 panic），必须视为 finished。
+    let mut req_body_done = false;
+    let mut req_body_failed = false;
 
     if req_has_body && !head_ready {
         tokio::select! {
+            // 响应头优先：后端提前回 413 后立刻 close/abort 时，写请求体会失败，
+            // 而响应头已经可读 —— 两者同时就绪必须先把响应头接住，不能因为
+            // 请求体分支排在前面就把 413 丢掉（访客只会看到 RST 或 502）。
             biased;
-            r = &mut req_body => {
-                if let Err(e) = r {
-                    req_body_error = Some(e);
-                }
-            }
             h = up.read_head() => {
                 match h {
                     Ok(Some(lines)) => {
@@ -1468,11 +1470,38 @@ where
                     Err(e) => return Err(e),
                 }
             }
+            r = &mut req_body => {
+                req_body_done = true;
+                if let Err(e) = r {
+                    req_body_failed = true;
+                    req_body_error = Some(e);
+                }
+            }
         }
     }
     if let Some(e) = req_body_error {
-        // 与旧实现一致：请求体本身损坏 / 提前断开时没有正常响应可回。
-        return Err(e);
+        // 请求体转发失败时，响应头可能已经可读：典型是后端提前回 413 / 401
+        // 后立刻 close/abort，请求体下一次写才报 BrokenPipe/ConnectionReset。
+        // 再非阻塞地读一次：有完整响应头就按「早期响应」继续转发；没有就
+        // 保持原有语义 —— 返回请求体错误（请求体损坏 / 访客提前断开），不编造 502。
+        debug!(%peer, "请求体转发中断，检查是否已有提前到达的响应头：{e:#}");
+        match poll_once(up.read_head()).await {
+            Poll::Ready(Ok(Some(lines))) => {
+                debug!(%peer, "请求体转发失败但已收到提前响应，继续转发响应");
+                early_response = true;
+                head_ready = true;
+                resp_lines = Some(lines);
+            }
+            // 没读到任何响应字节：没有响应可回，保留原来的请求体错误。
+            Poll::Ready(Ok(None)) => {}
+            Poll::Ready(Err(read_err)) => {
+                debug!(%peer, "请求体转发失败后读响应头也失败：{read_err:#}");
+            }
+            Poll::Pending => {}
+        }
+        if !head_ready {
+            return Err(e);
+        }
     }
 
     // 请求体传完后（或本来就没有请求体）才启动 `vhostHTTPTimeout` 计时：
@@ -1620,8 +1649,8 @@ where
     //
     // 与上面 `framed` 用**同一个**判定（`resp_te_chunked`），避免"判 keep-alive
     // 用一个口径、读 body 用另一个口径"。
-    let mut req_body_finished = !early_response;
-    let mut req_body_ok = true;
+    let mut req_body_finished = req_body_done || !early_response;
+    let mut req_body_ok = !req_body_failed;
     let mut resp_body = Box::pin(async {
         if !no_body {
             relay_body(up, visitor_out, &resp).await?;
@@ -4822,5 +4851,129 @@ mod tests {
         );
         drop(visitor);
         let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+    }
+
+    /// Round 21 extra 回归：后端在请求体仍在上传时回了 413 并立刻关闭连接
+    ///（early response + close，官方 0.72.1 的常见行为），服务端下一次写
+    /// 请求体会失败。此时不能因为请求体错误先被 select 到就丢掉已经可读的
+    /// 413：必须照常把 413 与响应体转发给访客，并关闭访客连接。旧实现的
+    /// biased select 请求体分支优先，返回 Err 后直接关连接，访客只看到 RST。
+    #[tokio::test]
+    async fn 后端提前回_413_并关闭时请求体写失败仍转发_413() {
+        let registry = Arc::new(Registry::unlimited());
+        let client = dummy_client("run-stream-early-413-close");
+        let (up_srv, mut up_cli) = duplex(64 * 1024);
+        client.submit_work(crate::pool::WorkItem::new(FrpConn::new(
+            Box::pin(up_srv),
+            nfrp_common::frp::WireVersion::V1,
+        )));
+        let (mut visitor, task) =
+            spawn_vhost_http_stream(client, registry, Some(Duration::from_secs(5))).await;
+
+        const TOTAL: usize = 1024 * 1024;
+        visitor
+            .write_all(
+                format!(
+                    "POST /early HTTP/1.1\r\nHost: a.example.com\r\nContent-Length: {TOTAL}\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        // 访客持续上传：后端不读请求体时 64 KiB 的 duplex 缓冲会被填满，请求体
+        // 任务会阻塞在写上游上；后端一关闭，该写就以 BrokenPipe 失败。
+        let uploader = tokio::spawn(async move {
+            let chunk = vec![b'x'; 64 * 1024];
+            let mut sent = 0usize;
+            while sent < TOTAL {
+                let n = chunk.len().min(TOTAL - sent);
+                if visitor.write_all(&chunk[..n]).await.is_err() {
+                    break;
+                }
+                sent += n;
+            }
+            visitor
+        });
+
+        // 后端只收请求头，回 413 后立刻关闭（不再读剩下的上传数据）。
+        read_until(&mut up_cli, b"\r\n\r\n", "上游收到请求头").await;
+        up_cli
+            .write_all(
+                b"HTTP/1.1 413 Payload Too Large\r\nContent-Type: text/plain\r\n\
+                  Content-Length: 3\r\nConnection: close\r\n\r\nno!",
+            )
+            .await
+            .unwrap();
+        drop(up_cli);
+
+        let mut visitor = tokio::time::timeout(Duration::from_secs(3), uploader)
+            .await
+            .expect("提前响应后上传任务应及时结束")
+            .expect("上传任务不应 panic");
+        let got = read_until(&mut visitor, b"no!", "提前 413 必须到达访客").await;
+        let text = String::from_utf8_lossy(&got);
+        assert!(
+            text.starts_with("HTTP/1.1 413 Payload Too Large"),
+            "请求体写失败不能吞掉已到达的 413：{text}"
+        );
+        assert!(text.ends_with("no!"), "413 响应体必须完整转发：{text}");
+        assert!(
+            text.to_ascii_lowercase().contains("connection: close"),
+            "请求体未消费完，访客连接必须关闭：{text}"
+        );
+        drop(visitor);
+        let joined = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("转发任务应在提前响应后结束");
+        assert!(joined.expect("转发任务不应 panic").is_ok());
+    }
+
+    /// Round 21 extra 回归（语义保持）：请求体被访客提前截断、后端又没有响应时，
+    /// 仍返回原有的客户端错误并关连接，不能因为 poll 到空响应就编造 502。
+    #[tokio::test]
+    async fn 请求体提前截断且后端无响应时仍返回客户端错误() {
+        let registry = Arc::new(Registry::unlimited());
+        let client = dummy_client("run-stream-body-truncated");
+        let (up_srv, mut up_cli) = duplex(64 * 1024);
+        client.submit_work(crate::pool::WorkItem::new(FrpConn::new(
+            Box::pin(up_srv),
+            nfrp_common::frp::WireVersion::V1,
+        )));
+        let (mut visitor, task) =
+            spawn_vhost_http_stream(client, registry, Some(Duration::from_secs(5))).await;
+
+        visitor
+            .write_all(
+                b"POST /truncated HTTP/1.1\r\nHost: a.example.com\r\nContent-Length: 100\r\n\r\nshort",
+            )
+            .await
+            .unwrap();
+        read_until(&mut up_cli, b"short", "上游收到已转发的部分请求体").await;
+        // 访客写方向 EOF：声明 100 字节的请求体只发了 5 字节。
+        visitor.shutdown().await.unwrap();
+
+        let joined = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("请求体截断后转发任务应及时结束");
+        let err = joined
+            .expect("转发任务不应 panic")
+            .expect_err("没有响应可回时应保留请求体错误，而不是回 502");
+        let text = format!("{err:#}");
+        assert!(
+            text.contains("提前结束"),
+            "错误应说明请求体提前结束：{text}"
+        );
+
+        let mut buf = [0u8; 64];
+        let n = tokio::time::timeout(Duration::from_secs(1), visitor.read(&mut buf))
+            .await
+            .expect("读取访客端不应超时")
+            .unwrap();
+        assert_eq!(
+            n,
+            0,
+            "客户端错误语义下不应编造响应：{:?}",
+            String::from_utf8_lossy(&buf[..n])
+        );
     }
 }
