@@ -1,0 +1,8 @@
+serverAddr = "127.0.0.1"
+serverPort = 7000
+auth.method = "oidc"
+auth.oidc.clientID = "client"
+[auth.oidc.tokenSource]
+type = "file"
+[auth.oidc.tokenSource.file]
+path = "scripts/upstream-corpus/probe/fixtures/token-ok.txt"

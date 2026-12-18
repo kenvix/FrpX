@@ -761,6 +761,72 @@ fn 代理类型用错字段按官方报_unknown_field() {
     }
 }
 
+/// Round 23 追加：官方 `validateAuthTokenSource` 要求 `auth.token` 与
+/// `auth.tokenSource` 互斥（`cannot specify both ...`）；NFRp 原先接受并
+/// "tokenSource 优先 + 告警"，与 `frpc/frps verify` 不一致。
+#[test]
+fn token_与_tokensource_互斥() {
+    let client = |token_field: &str| {
+        format!(
+            "serverAddr = \"127.0.0.1\"\n{token_field}\n\
+             [auth.tokenSource]\ntype = \"file\"\n\
+             [auth.tokenSource.file]\npath = \"scripts/upstream-corpus/probe/fixtures/token-ok.txt\"\n"
+        )
+    };
+    // auth.token（官方写法）与 NFRp/旧版顶层 token 都算冲突。
+    for token_field in ["auth.token = \"abc\"", "token = \"abc\""] {
+        let err = parse_client_toml(&client(token_field))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("cannot specify both auth.token and auth.tokenSource"),
+            "{token_field}: {err}"
+        );
+    }
+    let err = parse_server_toml(
+        "bindPort = 7000\nauth.token = \"abc\"\n\
+         [auth.tokenSource]\ntype = \"file\"\n\
+         [auth.tokenSource.file]\npath = \"x\"\n",
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err.contains("cannot specify both auth.token and auth.tokenSource"),
+        "{err}"
+    );
+
+    // 只有 tokenSource 合法（verify 阶段不读文件）。
+    assert!(parse_client_toml(&client("")).is_ok());
+    assert!(parse_server_toml("bindPort = 7000\n[auth.tokenSource]\ntype = \"file\"\n[auth.tokenSource.file]\npath = \"x\"\n").is_ok());
+
+    // `auth.oidc.tokenSource` 与 `auth.token`（OIDC 控制通道密钥）**不冲突**：
+    // 官方只要求它与 auth.oidc 的其它字段互斥。
+    let oidc_with_control_token = parse_client_toml(
+        "serverAddr = \"127.0.0.1\"\nauth.method = \"oidc\"\nauth.token = \"control-key\"\n\
+         [auth.oidc.tokenSource]\ntype = \"file\"\n[auth.oidc.tokenSource.file]\npath = \"x\"\n",
+    )
+    .expect("auth.token 与 auth.oidc.tokenSource 可共存（控制通道密钥）");
+    assert!(oidc_with_control_token.auth.oidc.token_source.is_some());
+}
+
+/// 官方 `validateAuthConfig`：`auth.additionalScopes` 只认 `HeartBeats` /
+/// `NewWorkConns`；客户端原先完全不校验，非法值 verify 回绿灯。
+#[test]
+fn 客户端_additional_scopes_只认官方两个值() {
+    for bad in ["Foo", "NewWorkConnection", "heartbeats"] {
+        let err = parse_client_toml(&format!(
+            "serverAddr = \"127.0.0.1\"\nauth.additionalScopes = [\"{bad}\"]\n"
+        ))
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("additional scopes"), "{bad}: {err}");
+    }
+    parse_client_toml(
+        "serverAddr = \"127.0.0.1\"\nauth.additionalScopes = [\"HeartBeats\", \"NewWorkConns\"]\n",
+    )
+    .expect("官方两个取值应被接受");
+}
+
 /// 服务端两个新字段：`tcpmuxHTTPConnectPort` / `tcpmuxPassthrough`。
 #[test]
 fn 服务端的_tcpmux_配置项能读进来() {

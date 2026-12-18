@@ -1,0 +1,7 @@
+serverAddr = "127.0.0.1"
+serverPort = 7000
+auth.token = "abc"
+[auth.tokenSource]
+type = "file"
+[auth.tokenSource.file]
+path = "scripts/upstream-corpus/probe/fixtures/token-ok.txt"

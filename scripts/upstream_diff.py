@@ -330,6 +330,7 @@ ERROR_BUCKETS: list[tuple[str, re.Pattern[str]]] = [
     # NFRp 的中文报错同样带 tokenSource。归成一桶后，两侧不会因为
     # "is required / 不能为空 / 缺少" 这类措辞差异被判成 missing 与 other。
     ("value-source", re.compile(r"tokensource|value source", re.I)),
+    ("auth-scope", re.compile(r"additional[ _]?scopes", re.I)),
     ("unsupported-proxy", re.compile(r"unknown proxy type|不受支持|unsupported proxy|invalid proxy", re.I)),
     # 端口越界在 TOML 里表现为 `invalid value: integer ... expected u16`；
     # 必须排在 type 之前，否则会被当成类型错误。

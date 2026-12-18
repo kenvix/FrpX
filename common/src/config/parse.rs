@@ -356,6 +356,23 @@ pub(super) fn finalize_client_config(cfg: &mut ClientConfig) -> Result<()> {
     // 而 `verify` 还会打印 `127.0.0.1:0` 的假绿灯。
     // 幂等：`load` 里 `merge_includes` 后还会再走一次本函数。
     cfg.complete();
+    // 官方 `validateAuthTokenSource`：`auth.token` 与 `auth.tokenSource` 互斥，
+    // 两者同时出现直接报 `cannot specify both auth.token and auth.tokenSource`。
+    // `normalize_client` 已把 `auth.token` 搬到顶层 `token`（NFRp 兼容写法也
+    // 走同一字段），所以必须看合并后的 `effective_token()`。
+    if cfg.auth.token_source.is_some() && !cfg.effective_token().trim().is_empty() {
+        return Err(crate::error::Error::Protocol(
+            "cannot specify both auth.token and auth.tokenSource".to_string(),
+        ));
+    }
+    // 官方 `validateAuthConfig`：additionalScopes 只认 HeartBeats / NewWorkConns。
+    for scope in &cfg.auth.additional_scopes {
+        if scope != "HeartBeats" && scope != "NewWorkConns" {
+            return Err(crate::error::Error::Protocol(format!(
+                "invalid auth additional scopes, optional values are [HeartBeats NewWorkConns], got {scope:?}"
+            )));
+        }
+    }
     // ① 解码类检查：必须在过滤之前（`enabled = false` 不能把未知类型变成合法）。
     reject_unimplemented_types(cfg)?;
     // ①′ 重名检查：上游在加载阶段（过滤之前）就报 `... is duplicated`。
@@ -616,6 +633,13 @@ fn parse_server_toml_rendered(raw: &str) -> Result<ServerConfig> {
     cfg.bind_addr_explicitly_set = bind_addr_explicit;
     // 官方 `Complete()`：空 / 空白的 bindAddr 归一成 0.0.0.0（Round 17）。
     cfg.complete();
+    // 同客户端：`auth.token` 与 `auth.tokenSource` 互斥（官方
+    // `validateAuthTokenSource`）。
+    if cfg.auth.token_source.is_some() && !cfg.effective_auth().token.trim().is_empty() {
+        return Err(crate::error::Error::Protocol(
+            "cannot specify both auth.token and auth.tokenSource".to_string(),
+        ));
+    }
     cfg.web_server.tls.present = web_tls_present;
     cfg.metrics_server.tls.present = metrics_tls_present;
     validate_server_tls_trust(&cfg)?;

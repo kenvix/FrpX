@@ -133,8 +133,9 @@ async fn main() -> Result<()> {
     //   （启动错误用户一定看得到），"令牌来自文件/命令"这类提示放到
     //   日志初始化之后再打。
     //
-    // 语义与官方一致（"mutually exclusive with Token field"）：
-    // 两者都配时以 tokenSource 为准。CLI `-t` 是用户即时意图，优先级最高。
+    // 官方 `validateAuthTokenSource` 要求 `auth.token` 与 `auth.tokenSource`
+    // 互斥（`parse_server_toml` 已按官方报错）。此处保留兜底：若仍同时存在，
+    // 以 tokenSource 为准。CLI `-t` 是用户即时意图，优先级最高。
     let mut token_source_conflict = false;
     let token_source_kind: Option<String> = match &cfg.auth.token_source {
         Some(src) if cli.token.is_none() => {
@@ -233,7 +234,7 @@ async fn main() -> Result<()> {
         }
         if token_source_conflict {
             tracing::warn!(
-                "auth.token 与 auth.tokenSource 同时配置且值不同，按官方语义以 tokenSource 为准"
+                "auth.token 与 auth.tokenSource 同时配置且值不同（配置校验已要求二者互斥；此处兜底），以 tokenSource 为准"
             );
         }
     }

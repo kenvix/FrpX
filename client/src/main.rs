@@ -128,8 +128,10 @@ async fn main() -> Result<()> {
     // `auth.tokenSource` —— 从文件 / 外部命令取 token。
     //
     // 位置很关键：必须在 CLI 的 `-t/--token` **之后**、真正登录**之前**。
-    // 语义与官方 `AuthClientConfig` 一致（注释原文 "mutually exclusive with
-    // Token field"）：两者都配时**以 tokenSource 为准**并告警。
+    // 官方 `validateAuthTokenSource` 要求 `auth.token` 与 `auth.tokenSource`
+    // 互斥（`finalize_client_config` 已在解析阶段报
+    // `cannot specify both auth.token and auth.tokenSource`）。这里保留兜底：
+    // 若仍同时存在（绕过配置解析的构造），以 tokenSource 为准并告警。
     //
     // CLI 显式给了 `-t` 是用户的即时意图，优先级最高；但只要 tokenSource
     // 存在且 CLI 没给，就走 tokenSource。
@@ -169,7 +171,7 @@ async fn main() -> Result<()> {
             if !cfg.token.is_empty() && cfg.token != resolved {
                 warn!(
                     "auth.token 与 auth.tokenSource 同时配置且值不同，\
-                     按官方语义以 tokenSource 为准"
+                     （配置校验已要求二者互斥；此处兜底）以 tokenSource 为准"
                 );
             }
             cfg.token = resolved.clone();
@@ -241,8 +243,10 @@ async fn main() -> Result<()> {
     // 所以这里先预取一次 token、从里面预读 `sub` 初始化生效身份；登录成功后
     // 还会用 `LoginResp.user` 的回显再校准一次（`run_session`）。
     // 预取失败不拦启动：会话登录时会再取（TokenSource 自带缓存 / 重试）。
+    // `prefetch` 会把 tokenSource 的取值暂存给首次登录：官方每个 SetLogin
+    // 只 Resolve 一次，不能让启动预读导致 exec 命令被执行两次。
     if let Some(ts) = &token_source {
-        match ts.token().await {
+        match ts.prefetch().await {
             Ok(token) => {
                 match nfrp_common::auth::oidc::subject_from_access_token_unverified(&token) {
                     Ok(sub) => {
@@ -310,9 +314,10 @@ async fn main() -> Result<()> {
         let name = v.name.clone();
         let rx = session_rx.clone();
         let v = v.clone();
-        // OIDC 下线上身份是服务端验签后的 sub（不是配置里通常为空的 user）；
-        // 用 `wire_user()` 才能与 provider 注册的 `{sub}.{name}` 对上。
-        let user = Arc::new(cfg.wire_user());
+        // visitor 在登录**之前**就启动：不能把此时的 `wire_user()` 拍成快照。
+        // OIDC 的 sub 要等 `LoginResp.user` 回显、登录插件也会改写 user；把共享
+        // 的 `ClientConfig` 传进去，每条连接 / fallback 查表时再取当前身份。
+        let user = cfg.clone();
         let dns_server = cfg.dns_server.clone();
         tokio::spawn(async move {
             if let Err(e) = visitor::run(rx, v, user, dns_server).await {

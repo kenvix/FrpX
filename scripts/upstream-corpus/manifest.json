@@ -1,6 +1,6 @@
 {
   "official_version": "0.72.1",
-  "comment": "上游差分语料库。expect 是官方 frp v0.72.1 的实测期望（作为 oracle 复核）；与 NFRp 主动不同的已登记差异写在 scripts/upstream-diff-whitelist.json。probe/ 下的 81 条来自 Round 22 审计的扩展探针（原只存在于 tmp/scratch，Round 23 固化）。",
+  "comment": "上游差分语料库。expect 是官方 frp v0.72.1 的实测期望（作为 oracle 复核）；与 NFRp 主动不同的已登记差异写在 scripts/upstream-diff-whitelist.json。probe/ 下的 81 条来自 Round 22 审计的扩展探针（原只存在于 tmp/scratch，Round 23 固化）；另有 5 条 token/tokenSource 互斥与 additionalScopes 取值回归（Round 23 发现）。",
   "cases": [
     {
       "id": "server-minimal",
@@ -666,6 +666,36 @@
       "side": "server",
       "file": "official/frps_legacy_full.ini",
       "expect": "accept"
+    },
+    {
+      "id": "tok-client-token-conflict",
+      "side": "client",
+      "file": "probe/tok-client-token-conflict.toml",
+      "expect": "reject"
+    },
+    {
+      "id": "tok-server-token-conflict",
+      "side": "server",
+      "file": "probe/tok-server-token-conflict.toml",
+      "expect": "reject"
+    },
+    {
+      "id": "tok-client-oidc-token-source-conflict",
+      "side": "client",
+      "file": "probe/tok-client-oidc-token-source-conflict.toml",
+      "expect": "reject"
+    },
+    {
+      "id": "tok-client-invalid-scopes",
+      "side": "client",
+      "file": "probe/tok-client-invalid-scopes.toml",
+      "expect": "reject"
+    },
+    {
+      "id": "tok-server-invalid-scopes",
+      "side": "server",
+      "file": "probe/tok-server-invalid-scopes.toml",
+      "expect": "reject"
     }
   ]
 }
