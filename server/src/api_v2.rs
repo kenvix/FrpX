@@ -1058,7 +1058,7 @@ pub fn route_official(
     }
     if path == "/api/proxies" {
         return Some(if m == "DELETE" {
-            official_v1_delete_offline_proxies(&q)
+            official_v1_delete_offline_proxies(registry, &q)
         } else {
             official_v1_method_not_allowed()
         });
@@ -1114,9 +1114,12 @@ pub fn route_official(
     None
 }
 
-fn official_v1_delete_offline_proxies(q: &Query) -> Response {
+fn official_v1_delete_offline_proxies(registry: &Registry, q: &Query) -> Response {
     match q.get("status").map(String::as_str) {
-        Some("offline") => official_v1_ok(serde_json::json!({ "Code": 200, "Msg": "success" })),
+        Some("offline") => {
+            let _ = registry.official_prune_offline_proxies();
+            official_v1_ok(serde_json::json!({ "Code": 200, "Msg": "success" }))
+        }
         _ => official_v1_json(400, "status only support offline"),
     }
 }
@@ -1142,18 +1145,19 @@ fn official_v1_clients(registry: &Registry, q: &Query) -> Response {
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_default();
     let mut items: Vec<serde_json::Value> = registry
-        .clients()
+        .official_clients()
         .into_iter()
         .filter(|c| user.is_empty() || c.user == user)
         .filter(|c| client_id.is_empty() || c.client_id == client_id)
         .filter(|c| run_id.is_empty() || c.run_id == run_id)
-        .filter(|_| match status.as_str() {
+        .filter(|c| match status.as_str() {
             // 官方 `matchStatusFilter`：未知值按"不过滤"处理。
-            "" | "all" | "online" => true,
-            "offline" => false,
+            "" | "all" => true,
+            "online" => c.online,
+            "offline" => !c.online,
             _ => true,
         })
-        .map(|c| client_info_json(registry, &c))
+        .map(|c| client_info_json(&c))
         .collect();
     items.sort_by(|a, b| {
         let key = |v: &serde_json::Value, k: &str| {
@@ -1171,9 +1175,9 @@ fn official_v1_clients(registry: &Registry, q: &Query) -> Response {
 }
 
 fn official_v1_client_detail(registry: &Registry, key: &str) -> Response {
-    let clients = registry.clients();
+    let clients = registry.official_clients();
     match find_client(&clients, key) {
-        Some(c) => official_v1_ok(client_info_json(registry, c)),
+        Some(c) => official_v1_ok(client_info_json(c)),
         None => official_v1_json(404, &format!("client {key} not found")),
     }
 }
@@ -1209,14 +1213,14 @@ fn official_v1_proxy_by_name(registry: &Registry, name: &str) -> Response {
 
 fn official_v1_traffic(registry: &Registry, name: &str) -> Response {
     let views = proxy_views(registry);
-    if find_proxy(&views, None, name).is_none() {
+    let Some(v) = find_proxy(&views, None, name) else {
         return official_v1_json(404, "no proxy info found");
-    }
-    // NFRP 没有单代理 / 逐日流量账本；保留官方 7 天数组形状，值填 0。
+    };
+    let (traffic_in, traffic_out) = v1_traffic_arrays(v);
     official_v1_ok(serde_json::json!({
         "name": name,
-        "trafficIn": [0, 0, 0, 0, 0, 0, 0],
-        "trafficOut": [0, 0, 0, 0, 0, 0, 0],
+        "trafficIn": traffic_in,
+        "trafficOut": traffic_out,
     }))
 }
 
@@ -1234,7 +1238,7 @@ fn official_v2_users(registry: &Registry, q: &Query) -> Response {
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_default();
     let mut users: BTreeMap<String, (i64, i64)> = BTreeMap::new();
-    for c in registry.clients() {
+    for c in registry.official_clients() {
         users.entry(c.user).or_default().0 += 1;
     }
     for v in proxy_views(registry) {
@@ -1289,11 +1293,10 @@ fn official_v2_system_prune(registry: &Registry, q: &Query) -> Response {
     if prune_type != "offline_proxies" {
         return official_v2_err(400, "type must be one of offline_proxies");
     }
-    // NFRP 不保留离线代理统计 → 没有可清的条目；`total` 对齐官方 = 当前总数。
-    let total = proxy_views(registry).len();
+    let (cleared, total) = registry.official_prune_offline_proxies();
     official_v2_ok(serde_json::json!({
         "type": prune_type,
-        "cleared": 0,
+        "cleared": cleared,
         "total": total,
     }))
 }
@@ -1326,16 +1329,20 @@ fn official_v2_item_route(registry: &Registry, method: &str, rest: &str) -> Opti
 }
 
 fn official_v2_client_detail(registry: &Registry, key: &str) -> Response {
-    let clients = registry.clients();
+    let clients = registry.official_clients();
     let Some(client) = find_client(&clients, key) else {
         return official_v2_err(404, &format!("client {key} not found"));
     };
     let views = proxy_views(registry);
-    let owned: Vec<&ProxyView> = views.iter().filter(|v| v.run_id == client.run_id).collect();
+    // 官方 `buildV2ClientStatus` 按 user + clientID 聚合（离线客户端 runID 已清空）。
+    let owned: Vec<&ProxyView> = views
+        .iter()
+        .filter(|v| v.user == client.user && v.client_id == client.client_id)
+        .collect();
     let cur_conns: i64 = owned.iter().map(|v| v.cur_conns).sum();
-    let mut info = client_info_json(registry, client);
+    let mut info = client_info_json(client);
     info["status"] = serde_json::json!({
-        "phase": "online",
+        "phase": if client.online { "online" } else { "offline" },
         "curConns": cur_conns,
         "proxyCount": owned.len(),
     });
@@ -1352,10 +1359,10 @@ fn official_v2_proxy_detail(registry: &Registry, name: &str) -> Response {
 
 fn official_v2_proxy_traffic(registry: &Registry, name: &str) -> Response {
     let views = proxy_views(registry);
-    if find_proxy(&views, None, name).is_none() {
+    let Some(v) = find_proxy(&views, None, name) else {
         return official_v2_err(404, "no proxy info found");
-    }
-    official_v2_ok(v2_proxy_traffic_json(name))
+    };
+    official_v2_ok(v2_proxy_traffic_json(name, v))
 }
 
 fn official_v2_clients_list(registry: &Registry, q: &Query) -> Response {
@@ -1375,17 +1382,17 @@ fn official_v2_clients_list(registry: &Registry, q: &Query) -> Response {
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_default();
     let mut items: Vec<serde_json::Value> = registry
-        .clients()
+        .official_clients()
         .into_iter()
         .filter(|c| user_filter.is_none_or(|u| c.user == u))
         .filter(|c| client_id.is_empty() || c.client_id == client_id)
         .filter(|c| run_id.is_empty() || c.run_id == run_id)
-        .filter(|_| match status.as_str() {
-            "online" => true,
-            "offline" => false,
+        .filter(|c| match status.as_str() {
+            "online" => c.online,
+            "offline" => !c.online,
             _ => true,
         })
-        .map(|c| client_info_json(registry, &c))
+        .map(|c| client_info_json(&c))
         .filter(|v| {
             needle.is_empty()
                 || [
@@ -1452,7 +1459,11 @@ fn official_v2_proxies_list(registry: &Registry, q: &Query) -> Response {
         .filter(|v| proxy_type.is_empty() || v.proxy_type == proxy_type)
         .filter(|v| user_filter.is_none_or(|u| v.user == u))
         .filter(|v| client_id.is_empty() || v.client_id == client_id)
-        .filter(|_| status != "offline")
+        .filter(|v| match status.as_str() {
+            "online" => v.online,
+            "offline" => !v.online,
+            _ => true,
+        })
         .filter(|v| needle.is_empty() || v2_proxy_matches(v, &needle))
         .collect();
     items.sort_by(|a, b| {
@@ -1545,7 +1556,7 @@ fn v2_proxy_matches(v: &ProxyView, needle: &str) -> bool {
         || v.proxy_type.to_ascii_lowercase().contains(needle)
         || v.user.to_ascii_lowercase().contains(needle)
         || v.client_id.to_ascii_lowercase().contains(needle)
-        || "online".contains(needle)
+        || (if v.online { "online" } else { "offline" }).contains(needle)
     {
         return true;
     }
@@ -1565,6 +1576,7 @@ fn v2_proxy_matches(v: &ProxyView, needle: &str) -> bool {
 // 官方数据形状（serverinfo / clients / proxies）
 // ---------------------------------------------------------------------------
 
+#[cfg(test)]
 fn client_key(user: &str, client_id: &str, run_id: &str) -> String {
     // 官方 `composeClientKey`：effectiveID = rawClientID，空则回退 runID。
     let id = if client_id.is_empty() {
@@ -1580,43 +1592,42 @@ fn client_key(user: &str, client_id: &str, run_id: &str) -> String {
 }
 
 fn find_client<'a>(
-    clients: &'a [crate::registry::ClientInfo],
+    clients: &'a [crate::registry::ClientRecord],
     key: &str,
-) -> Option<&'a crate::registry::ClientInfo> {
+) -> Option<&'a crate::registry::ClientRecord> {
     clients
         .iter()
-        .find(|c| client_key(&c.user, &c.client_id, &c.run_id) == key)
+        .find(|c| c.key == key)
         // NFRP 调用方习惯用 run_id / client_id；官方 key 不中时退一步也认。
         .or_else(|| clients.iter().find(|c| c.run_id == key))
+        .or_else(|| clients.iter().find(|c| c.last_run_id == key))
         .or_else(|| clients.iter().find(|c| c.client_id == key))
 }
 
-fn client_info_json(registry: &Registry, c: &crate::registry::ClientInfo) -> serde_json::Value {
+fn client_info_json(c: &crate::registry::ClientRecord) -> serde_json::Value {
     let mut out = serde_json::Map::new();
-    out.insert(
-        "key".into(),
-        client_key(&c.user, &c.client_id, &c.run_id).into(),
-    );
+    out.insert("key".into(), c.key.clone().into());
     out.insert("user".into(), c.user.clone().into());
     out.insert("clientID".into(), c.client_id.clone().into());
     out.insert("runID".into(), c.run_id.clone().into());
-    if let Some(state) = registry.get(&c.run_id) {
-        let wire = state.wire_version().as_str();
-        if !wire.is_empty() {
-            out.insert("wireProtocol".into(), wire.into());
-        }
-        let ip = state.peer_ip().to_string();
-        if !ip.is_empty() {
-            out.insert("clientIP".into(), ip.into());
-        }
+    if !c.version.is_empty() {
+        out.insert("version".into(), c.version.clone().into());
+    }
+    if !c.wire_protocol.is_empty() {
+        out.insert("wireProtocol".into(), c.wire_protocol.clone().into());
+    }
+    if !c.client_ip.is_empty() {
+        out.insert("clientIP".into(), c.client_ip.clone().into());
     }
     // 官方 `ClientInfoResp` 里 hostname 没有 omitempty（无数据时就是空串）；
-    // version / wireProtocol / clientIP 有 omitempty，NFRP 没有的字段直接省略。
-    out.insert("hostname".into(), String::new().into());
-    // NFRP 不记首连 / 最近连接时间戳：给出 0（官方零值 `time.Time` 也编码成 0）。
-    out.insert("firstConnectedAt".into(), 0i64.into());
-    out.insert("lastConnectedAt".into(), 0i64.into());
-    out.insert("online".into(), true.into());
+    // version / wireProtocol / clientIP 有 omitempty。
+    out.insert("hostname".into(), c.hostname.clone().into());
+    out.insert("firstConnectedAt".into(), c.first_connected_at.into());
+    out.insert("lastConnectedAt".into(), c.last_connected_at.into());
+    if c.disconnected_at != 0 {
+        out.insert("disconnectedAt".into(), c.disconnected_at.into());
+    }
+    out.insert("online".into(), c.online.into());
     serde_json::Value::Object(out)
 }
 
@@ -1684,7 +1695,7 @@ fn server_config_json(cfg: &ServerConfig) -> serde_json::Value {
 fn proxy_type_counts(views: &[ProxyView]) -> BTreeMap<String, i64> {
     let mut counts: BTreeMap<String, i64> = BTreeMap::new();
     for v in views {
-        if !v.proxy_type.is_empty() {
+        if v.online && !v.proxy_type.is_empty() {
             *counts.entry(v.proxy_type.clone()).or_default() += 1;
         }
     }
@@ -1694,9 +1705,10 @@ fn proxy_type_counts(views: &[ProxyView]) -> BTreeMap<String, i64> {
 fn server_status_json(registry: &Registry) -> serde_json::Value {
     let snap = registry.observ.snapshot();
     let counts = proxy_type_counts(&proxy_views(registry));
+    let (total_traffic_in, total_traffic_out) = registry.official_today_traffic();
     serde_json::json!({
-        "totalTrafficIn": snap.bytes_up,
-        "totalTrafficOut": snap.bytes_down,
+        "totalTrafficIn": total_traffic_in,
+        "totalTrafficOut": total_traffic_out,
         "curConns": snap.conns_active,
         "clientCounts": snap.clients_active,
         "proxyTypeCount": counts,
@@ -1849,20 +1861,36 @@ fn proxy_conf_json(v: &ProxyView) -> serde_json::Value {
 fn proxy_stats_json(v: &ProxyView) -> serde_json::Value {
     let mut out = serde_json::Map::new();
     out.insert("name".into(), v.name.clone().into());
-    out.insert("conf".into(), proxy_conf_json(v));
+    // 官方 `getProxyStatsByType`：离线代理查不到在线对象，`conf` 为 nil。
+    out.insert(
+        "conf".into(),
+        if v.online {
+            proxy_conf_json(v)
+        } else {
+            serde_json::Value::Null
+        },
+    );
     if !v.user.is_empty() {
         out.insert("user".into(), v.user.clone().into());
     }
     if !v.client_id.is_empty() {
         out.insert("clientID".into(), v.client_id.clone().into());
     }
-    // NFRP 没有单代理 / 今日流量计数。
-    out.insert("todayTrafficIn".into(), 0i64.into());
-    out.insert("todayTrafficOut".into(), 0i64.into());
+    out.insert("todayTrafficIn".into(), v.today_traffic_in.into());
+    out.insert("todayTrafficOut".into(), v.today_traffic_out.into());
     out.insert("curConns".into(), v.cur_conns.into());
-    out.insert("lastStartTime".into(), String::new().into());
-    out.insert("lastCloseTime".into(), String::new().into());
-    out.insert("status".into(), "online".into());
+    out.insert(
+        "lastStartTime".into(),
+        proxy_time_string(v.last_start_at).into(),
+    );
+    out.insert(
+        "lastCloseTime".into(),
+        proxy_time_string(v.last_close_at).into(),
+    );
+    out.insert(
+        "status".into(),
+        if v.online { "online" } else { "offline" }.into(),
+    );
     serde_json::Value::Object(out)
 }
 
@@ -1872,15 +1900,21 @@ fn v2_proxy_json(v: &ProxyView) -> serde_json::Value {
     out.insert("user".into(), v.user.clone().into());
     out.insert("clientID".into(), v.client_id.clone().into());
     out.insert("spec".into(), v2_proxy_spec(v));
-    out.insert(
-        "status".into(),
-        serde_json::json!({
-            "phase": "online",
-            "todayTrafficIn": 0,
-            "todayTrafficOut": 0,
-            "curConns": v.cur_conns,
-        }),
+    let mut status = serde_json::Map::new();
+    status.insert(
+        "phase".into(),
+        if v.online { "online" } else { "offline" }.into(),
     );
+    status.insert("todayTrafficIn".into(), v.today_traffic_in.into());
+    status.insert("todayTrafficOut".into(), v.today_traffic_out.into());
+    status.insert("curConns".into(), v.cur_conns.into());
+    if v.last_start_at != 0 {
+        status.insert("lastStartAt".into(), v.last_start_at.into());
+    }
+    if v.last_close_at != 0 {
+        status.insert("lastCloseAt".into(), v.last_close_at.into());
+    }
+    out.insert("status".into(), serde_json::Value::Object(status));
     serde_json::Value::Object(out)
 }
 
@@ -1888,6 +1922,20 @@ fn v2_proxy_spec(v: &ProxyView) -> serde_json::Value {
     let vhost = &v.vhost;
     let mut spec = serde_json::Map::new();
     spec.insert("type".into(), v.proxy_type.clone().into());
+    // 官方 `buildV2ProxySpec(proxyType, nil)`：离线代理没有实时配置，但已知
+    // 类型仍会输出一个空的 type 块（如 `"tcp": {}`），而不是整块省略。
+    if !v.online {
+        let key = match v.proxy_type.as_str() {
+            "tcp" | "udp" | "http" | "https" | "tcpmux" | "stcp" | "sudp" | "xtcp" => {
+                Some(v.proxy_type.as_str())
+            }
+            _ => None,
+        };
+        if let Some(key) = key {
+            spec.insert(key.into(), serde_json::json!({}));
+        }
+        return serde_json::Value::Object(spec);
+    }
     let mut block = serde_json::Map::new();
     block.insert(
         "transport".into(),
@@ -1973,26 +2021,76 @@ fn utc_date_string(unix_secs: i64) -> String {
     format!("{year:04}-{month:02}-{day:02}")
 }
 
-fn v2_proxy_traffic_json(name: &str) -> serde_json::Value {
-    let now = SystemTime::now()
+/// 官方 v1 `ProxyStatsInfo.lastStartTime/lastCloseTime` 的格式
+/// （Go `"01-02 15:04:05"`）。NFRP 没有本地时区库，这里按 UTC 近似。
+fn proxy_time_string(unix_secs: i64) -> String {
+    if unix_secs <= 0 {
+        return String::new();
+    }
+    let (_, month, day) = civil_date_from_days(unix_secs.div_euclid(86_400));
+    let secs_of_day = unix_secs.rem_euclid(86_400);
+    let hour = secs_of_day / 3600;
+    let minute = (secs_of_day % 3600) / 60;
+    let second = secs_of_day % 60;
+    format!("{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}")
+}
+
+fn now_unix_secs() -> i64 {
+    SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
-    let today = now.div_euclid(86_400);
-    let mut history = Vec::with_capacity(7);
-    for age in (0..7).rev() {
-        history.push(serde_json::json!({
-            "date": utc_date_string((today - age) * 86_400),
-            "trafficIn": 0,
-            "trafficOut": 0,
+        .unwrap_or(0)
+}
+
+/// 在线但还没有官方统计的代理：按官方 7 天空数组形状给零值。
+fn empty_traffic_history() -> Vec<crate::observability::ProxyTrafficPoint> {
+    let today = now_unix_secs().div_euclid(86_400);
+    (0..crate::observability::PROXY_TRAFFIC_DAYS as i64)
+        .rev()
+        .map(|age| crate::observability::ProxyTrafficPoint {
+            day: today - age,
+            traffic_in: 0,
+            traffic_out: 0,
+        })
+        .collect()
+}
+
+fn v2_proxy_traffic_json(name: &str, v: &ProxyView) -> serde_json::Value {
+    let fallback = empty_traffic_history();
+    let history = if v.traffic_history.is_empty() {
+        &fallback
+    } else {
+        &v.traffic_history
+    };
+    let mut points: Vec<serde_json::Value> = Vec::with_capacity(7);
+    for point in history {
+        points.push(serde_json::json!({
+            "date": utc_date_string(point.day * 86_400),
+            "trafficIn": point.traffic_in,
+            "trafficOut": point.traffic_out,
         }));
     }
     serde_json::json!({
         "name": name,
         "unit": "bytes",
         "granularity": "day",
-        "history": history,
+        "history": points,
     })
+}
+
+/// 官方 v1 `/api/traffic/{name}`：`trafficIn/Out` 从今天往前数（索引 0 = 今天）。
+fn v1_traffic_arrays(v: &ProxyView) -> (Vec<u64>, Vec<u64>) {
+    let fallback = empty_traffic_history();
+    let history = if v.traffic_history.is_empty() {
+        &fallback
+    } else {
+        &v.traffic_history
+    };
+    let mut traffic_in: Vec<u64> = history.iter().rev().map(|p| p.traffic_in).collect();
+    let mut traffic_out: Vec<u64> = history.iter().rev().map(|p| p.traffic_out).collect();
+    traffic_in.resize(7, 0);
+    traffic_out.resize(7, 0);
+    (traffic_in, traffic_out)
 }
 
 // ---------------------------------------------------------------------------
@@ -2023,11 +2121,20 @@ struct ProxyView {
     run_id: String,
     remote_port: Option<u16>,
     cur_conns: i64,
+    /// 当前是否在线（已下线但被官方统计保留的代理为 false）。
+    online: bool,
     use_encryption: bool,
     use_compression: bool,
     bandwidth_bytes: u64,
     bandwidth_mode: String,
     vhost: VhostConf,
+    /// 官方 `lastStartAt` / `lastCloseAt`（Unix 秒，0 = 未知 / 无）。
+    last_start_at: i64,
+    last_close_at: i64,
+    today_traffic_in: u64,
+    today_traffic_out: u64,
+    /// 按日流量（旧 → 新，7 天，最后一项为今天）；在线但尚无统计时为空。
+    traffic_history: Vec<crate::observability::ProxyTrafficPoint>,
 }
 
 fn find_proxy<'a>(
@@ -2041,15 +2148,31 @@ fn find_proxy<'a>(
 }
 
 fn proxy_views(registry: &Registry) -> Vec<ProxyView> {
-    // 公网端口（tcp / udp）→ remotePort；`backend_loads` 的在途数累加成 curConns。
-    let mut ports: HashMap<String, (u16, &'static str)> = HashMap::new();
-    let mut loads: HashMap<String, usize> = HashMap::new();
-    for (proto, port) in registry.reserved_port_bindings() {
-        for (name, load) in registry.backend_loads(proto, port) {
-            ports.entry(name.clone()).or_insert((port, proto.as_str()));
-            *loads.entry(name).or_default() += load;
-        }
+    // 官方 `mem.ProxyStatistics`：按代理名保留在线 + 已下线记录，直到 prune。
+    // 在线视图来自真实注册表（刷新 user/clientID/类型/配置），离线视图只保留
+    // 官方统计里有的字段（类型、归属、流量、启停时间）。
+    let mut stats: HashMap<String, crate::observability::ProxyStatsSnapshot> = registry
+        .official_proxy_stats()
+        .into_iter()
+        .map(|stat| (stat.name.clone(), stat))
+        .collect();
+    // 公网端口（tcp / udp）→ remotePort；在途数只取该客户端自己的后端。
+    // 不能按 proxy name 单键：NFRP 允许两个客户端用同一个 wire 名挂在不同
+    // 端口（官方 frps 会拒绝重名，NFRP 不会），只按名字会把端口 / curConns
+    // 归到错误的客户端。`(run_id, proxy_name)` 才是 NFRP 的真实身份。
+    let mut ports: HashMap<(String, String), (u16, &'static str)> = HashMap::new();
+    let mut loads: HashMap<(String, String), usize> = HashMap::new();
+    for backend in registry.port_backend_loads() {
+        let key = (backend.run_id, backend.proxy_name);
+        ports
+            .entry(key.clone())
+            .or_insert((backend.port, backend.proto.as_str()));
+        *loads.entry(key).or_default() += backend.load;
     }
+    // 非端口代理（http/https/tcpmux/stcp/xtcp/sudp）没有 `backend_loads`；
+    // curConns 取 `ConnGuard::for_proxy` 维护的按代理在途连接数。端口代理
+    // 仍用端口后端在途数（`backend_loads`，含排队等工作连接的连接）。
+    let mut series_conns: HashMap<(String, String), i64> = registry.proxy_active_connections();
     // vhost 路由按 (run_id, proxy_name) 聚合：一个代理可有多个域名 / location。
     let mut vhosts: HashMap<(String, String), VhostConf> = HashMap::new();
     if let Some(table) = registry.vhosts() {
@@ -2108,19 +2231,41 @@ fn proxy_views(registry: &Registry) -> Vec<ProxyView> {
             let vhost = vhosts
                 .remove(&(client.run_id.clone(), name.clone()))
                 .unwrap_or_default();
+            let key = (client.run_id.clone(), name.clone());
             if proxy_type.is_empty() {
                 // 兜底：老数据/测试里可能没回填类型，从 vhost 路由或端口协议推断。
                 proxy_type = vhost
                     .kind
                     .map(|k| k.label().to_string())
-                    .or_else(|| ports.get(name).map(|(_, t)| (*t).to_string()))
+                    .or_else(|| ports.get(&key).map(|(_, t)| (*t).to_string()))
                     .unwrap_or_default();
             }
             let remote_port = if matches!(proxy_type.as_str(), "tcp" | "udp") {
-                ports.get(name).map(|(port, _)| *port)
+                ports.get(&key).map(|(port, _)| *port)
             } else {
                 None
             };
+            let cur_conns = if matches!(proxy_type.as_str(), "tcp" | "udp") {
+                loads.get(&key).copied().unwrap_or(0) as i64
+            } else {
+                series_conns
+                    .remove(&(name.clone(), proxy_type.clone()))
+                    .unwrap_or(0)
+                    .max(0)
+            };
+            let stat = stats.get(name).filter(|stat| stat.proxy_type == proxy_type);
+            let (last_start_at, last_close_at, today_traffic_in, today_traffic_out, history) =
+                match stat {
+                    Some(stat) => (
+                        stat.last_start_at,
+                        stat.last_close_at,
+                        stat.today_traffic_in,
+                        stat.today_traffic_out,
+                        stat.history.clone(),
+                    ),
+                    None => (0, 0, 0, 0, Vec::new()),
+                };
+            stats.remove(name);
             out.push(ProxyView {
                 name: name.clone(),
                 proxy_type,
@@ -2128,14 +2273,36 @@ fn proxy_views(registry: &Registry) -> Vec<ProxyView> {
                 client_id: client.client_id.clone(),
                 run_id: client.run_id.clone(),
                 remote_port,
-                cur_conns: loads.get(name).copied().unwrap_or(0) as i64,
+                cur_conns,
+                online: true,
                 use_encryption: flags.0,
                 use_compression: flags.1,
                 bandwidth_bytes: bandwidth.0,
                 bandwidth_mode: bandwidth.1,
                 vhost,
+                last_start_at,
+                last_close_at,
+                today_traffic_in,
+                today_traffic_out,
+                traffic_history: history,
             });
         }
+    }
+    // 只有官方统计里才有的条目 = 已下线代理。
+    for (name, stat) in stats {
+        out.push(ProxyView {
+            name,
+            proxy_type: stat.proxy_type,
+            user: stat.user,
+            client_id: stat.client_id,
+            online: false,
+            last_start_at: stat.last_start_at,
+            last_close_at: stat.last_close_at,
+            today_traffic_in: stat.today_traffic_in,
+            today_traffic_out: stat.today_traffic_out,
+            traffic_history: stat.history,
+            ..ProxyView::default()
+        });
     }
     out.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.run_id.cmp(&b.run_id)));
     out
@@ -2196,6 +2363,7 @@ mod tests {
         c.set_limit_guard(Some(slot));
         let permit = c.reserve_proxy().expect("还有代理名额");
         c.add_proxy(proxy_name.to_string(), Some(port), permit);
+        reg.note_proxy_started(proxy_name, proto.as_str(), user, client_id);
         reg.reserve_port(proto, port, group, "", proxy_name, c.clone())
             .expect("占用端口");
         c
@@ -2876,6 +3044,87 @@ mod tests {
         assert_eq!(two["backends"][0]["proxy_name"], "alice.web");
         assert_eq!(one["backends"][0]["client_id"], "client-one");
         assert_eq!(two["backends"][0]["client_id"], "client-two");
+
+        // 官方代理 API 同样不能把同名代理的 remotePort / curConns 混为一谈。
+        let held = reg
+            .pick_and_hold(PortProtocol::Tcp, 6100)
+            .expect("6100 端口应能取到后端");
+        let (_, v) = v1_resp(&reg, &cfg(), "GET", "/api/proxy/tcp", "");
+        let proxies = v["proxies"].as_array().unwrap();
+        assert_eq!(proxies.len(), 2);
+        let one_v1 = proxies
+            .iter()
+            .find(|p| p["clientID"] == "client-one")
+            .expect("client-one 的代理");
+        let two_v1 = proxies
+            .iter()
+            .find(|p| p["clientID"] == "client-two")
+            .expect("client-two 的代理");
+        assert_eq!(one_v1["conf"]["remotePort"], 6100);
+        assert_eq!(two_v1["conf"]["remotePort"], 6101);
+        assert_eq!(one_v1["curConns"], 1);
+        assert_eq!(two_v1["curConns"], 0);
+
+        let (_, v) = v2_resp(&reg, &cfg(), "GET", "/api/v2/proxies", "?format=official").await;
+        let items = v["data"]["items"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        let one_v2 = items
+            .iter()
+            .find(|p| p["clientID"] == "client-one")
+            .expect("client-one 的代理");
+        let two_v2 = items
+            .iter()
+            .find(|p| p["clientID"] == "client-two")
+            .expect("client-two 的代理");
+        assert_eq!(one_v2["spec"]["tcp"]["remotePort"], 6100);
+        assert_eq!(two_v2["spec"]["tcp"]["remotePort"], 6101);
+        assert_eq!(one_v2["status"]["curConns"], 1);
+        assert_eq!(two_v2["status"]["curConns"], 0);
+        drop(held);
+
+        let (_, v) = v1_resp(&reg, &cfg(), "GET", "/api/proxy/tcp", "");
+        assert!(v["proxies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|p| p["curConns"] == 0));
+    }
+
+    #[tokio::test]
+    async fn 官方_v2_非端口代理_cur_conns_来自连接计数() {
+        let reg = reg();
+        let client = make_client("bob", "client-bob", "run-bob");
+        let slot = reg.insert(client.clone()).expect("登记客户端");
+        client.set_limit_guard(Some(slot));
+        for (name, proxy_type) in [("bob.secret", "stcp"), ("bob.site", "http")] {
+            let permit = client.reserve_proxy().expect("还有代理名额");
+            client.add_proxy(name.to_string(), None, permit);
+            client.set_proxy_type(name, proxy_type);
+            reg.note_proxy_started(name, proxy_type, "bob", "client-bob");
+        }
+        let stcp = reg.metrics().proxy_series("bob.secret", "stcp");
+        stcp.connection_opened();
+        let http = reg.metrics().proxy_series("bob.site", "http");
+        http.connection_opened();
+
+        let (_, v) = v1_resp(&reg, &cfg(), "GET", "/api/proxy/stcp", "");
+        assert_eq!(v["proxies"][0]["curConns"], 1);
+        let (_, v) = v1_resp(&reg, &cfg(), "GET", "/api/proxy/http", "");
+        assert_eq!(v["proxies"][0]["curConns"], 1);
+        let (_, v) = v2_resp(&reg, &cfg(), "GET", "/api/v2/proxies/bob.secret", "").await;
+        assert_eq!(v["data"]["status"]["curConns"], 1);
+        let (_, v) = v2_resp(&reg, &cfg(), "GET", "/api/v2/proxies/bob.site", "").await;
+        assert_eq!(v["data"]["status"]["curConns"], 1);
+        let (_, v) = v2_resp(&reg, &cfg(), "GET", "/api/v2/clients/bob.client-bob", "").await;
+        assert_eq!(v["data"]["status"]["curConns"], 2);
+        assert_eq!(v["data"]["status"]["proxyCount"], 2);
+
+        stcp.connection_closed();
+        http.connection_closed();
+        let (_, v) = v1_resp(&reg, &cfg(), "GET", "/api/proxy/stcp", "");
+        assert_eq!(v["proxies"][0]["curConns"], 0);
+        let (_, v) = v1_resp(&reg, &cfg(), "GET", "/api/proxy/http", "");
+        assert_eq!(v["proxies"][0]["curConns"], 0);
     }
 
     /// 客户端进入 NLink 暂停续传窗口后暂时不在 `clients()` 里，但端口组成员
@@ -2965,6 +3214,7 @@ mod tests {
         let permit = c.reserve_proxy().expect("还有代理名额");
         c.add_proxy(name.to_string(), None, permit);
         c.set_proxy_type(name, proxy_type);
+        reg.note_proxy_started(name, proxy_type, user, client_id);
     }
 
     #[tokio::test]
@@ -3078,7 +3328,8 @@ mod tests {
         assert_eq!(p["curConns"], 0);
         assert_eq!(p["todayTrafficIn"], 0);
         assert_eq!(p["todayTrafficOut"], 0);
-        assert_eq!(p["lastStartTime"], "");
+        assert_eq!(p["lastStartTime"].as_str().unwrap().len(), 14);
+        assert!(p["lastStartTime"].as_str().unwrap().contains(' '));
         assert_eq!(p["lastCloseTime"], "");
         assert_eq!(p["conf"]["name"], "alice.web");
         assert_eq!(p["conf"]["type"], "tcp");
@@ -3146,8 +3397,12 @@ mod tests {
         assert_eq!(alice["runID"], "run-alice");
         assert_eq!(alice["online"], true);
         assert_eq!(alice["hostname"], "");
-        assert_eq!(alice["firstConnectedAt"], 0);
-        assert_eq!(alice["lastConnectedAt"], 0);
+        assert!(alice["firstConnectedAt"].as_i64().unwrap() > 0);
+        assert!(
+            alice["lastConnectedAt"].as_i64().unwrap()
+                >= alice["firstConnectedAt"].as_i64().unwrap()
+        );
+        assert!(alice.get("disconnectedAt").is_none());
         assert_eq!(alice["wireProtocol"], "v1");
         assert_eq!(alice["clientIP"], "127.0.0.1");
         // 空 user 时 key 就是 clientID（官方 composeClientKey）。
@@ -3563,5 +3818,270 @@ mod tests {
             .status,
             200
         );
+    }
+
+    #[tokio::test]
+    async fn 官方_离线代理与客户端历史保留并可按日查流量() {
+        let reg = reg();
+        register_port(
+            &reg,
+            "alice",
+            "client-alice",
+            "run-alice",
+            "alice.web",
+            PortProtocol::Tcp,
+            8600,
+            "",
+        );
+        add_unported_proxy(&reg, "bob", "client-bob", "run-bob", "bob.secret", "stcp");
+        reg.note_client_login("run-alice", "alice-host", "0.72.1");
+        reg.note_client_login("run-bob", "bob-host", "0.72.1");
+        reg.metrics()
+            .proxy_series("alice.web", "tcp")
+            .record_traffic(120, 80);
+
+        // 断开 alice：代理与客户端都从在线表消失，但官方统计仍保留。
+        assert!(reg.remove("run-alice").is_some());
+
+        let (status, v) = v1_resp(&reg, &cfg(), "GET", "/api/proxy/tcp", "");
+        assert_eq!(status, 200);
+        let p = &v["proxies"][0];
+        assert_eq!(p["name"], "alice.web");
+        assert_eq!(p["status"], "offline");
+        assert!(p["conf"].is_null(), "离线代理没有实时 conf：{p}");
+        assert_eq!(p["todayTrafficIn"], 120);
+        assert_eq!(p["todayTrafficOut"], 80);
+        assert_eq!(p["curConns"], 0);
+        assert_eq!(p["lastStartTime"].as_str().unwrap().len(), 14);
+        assert_eq!(p["lastCloseTime"].as_str().unwrap().len(), 14);
+
+        // 单条 / 按名 / 流量路由在离线后仍可查。
+        let (status, v) = v1_resp(&reg, &cfg(), "GET", "/api/proxy/tcp/alice.web", "");
+        assert_eq!(status, 200);
+        assert_eq!(v["status"], "offline");
+        let (status, v) = v1_resp(&reg, &cfg(), "GET", "/api/proxies/alice.web", "");
+        assert_eq!(status, 200);
+        assert_eq!(v["status"], "offline");
+        let (status, v) = v1_resp(&reg, &cfg(), "GET", "/api/traffic/alice.web", "");
+        assert_eq!(status, 200);
+        assert_eq!(v["trafficIn"][0], 120);
+        assert_eq!(v["trafficOut"][0], 80);
+        assert_eq!(v["trafficIn"].as_array().unwrap().len(), 7);
+        assert_eq!(v["trafficIn"][1], 0);
+
+        let (status, v) = v1_resp(&reg, &cfg(), "GET", "/api/clients", "?status=offline");
+        assert_eq!(status, 200);
+        let offline = v.as_array().unwrap();
+        assert_eq!(offline.len(), 1);
+        assert_eq!(offline[0]["key"], "alice.client-alice");
+        assert_eq!(offline[0]["runID"], "");
+        assert_eq!(offline[0]["hostname"], "alice-host");
+        assert_eq!(offline[0]["version"], "0.72.1");
+        assert_eq!(offline[0]["online"], false);
+        assert!(offline[0]["firstConnectedAt"].as_i64().unwrap() > 0);
+        assert!(offline[0]["lastConnectedAt"].as_i64().unwrap() > 0);
+        assert!(offline[0]["disconnectedAt"].as_i64().unwrap() > 0);
+        let (status, v) = v1_resp(&reg, &cfg(), "GET", "/api/clients/alice.client-alice", "");
+        assert_eq!(status, 200);
+        assert_eq!(v["online"], false);
+        // 离线后仍可按旧 run_id 兜底查。
+        let (status, v) = v1_resp(&reg, &cfg(), "GET", "/api/clients/run-alice", "");
+        assert_eq!(status, 200);
+        assert_eq!(v["key"], "alice.client-alice");
+
+        // v2 官方形状：offline phase、spec 空块、todayTraffic 与启停时间。
+        let (status, v) = v2_resp(&reg, &cfg(), "GET", "/api/v2/proxies/alice.web", "").await;
+        assert_eq!(status, 200);
+        assert_eq!(v["data"]["status"]["phase"], "offline");
+        assert_eq!(v["data"]["status"]["todayTrafficIn"], 120);
+        assert_eq!(v["data"]["status"]["todayTrafficOut"], 80);
+        assert!(v["data"]["status"]["lastStartAt"].as_i64().unwrap() > 0);
+        assert!(v["data"]["status"]["lastCloseAt"].as_i64().unwrap() > 0);
+        assert_eq!(
+            v["data"]["spec"],
+            serde_json::json!({"type": "tcp", "tcp": {}})
+        );
+        let (status, v) =
+            v2_resp(&reg, &cfg(), "GET", "/api/v2/proxies/alice.web/traffic", "").await;
+        assert_eq!(status, 200);
+        let history = v["data"]["history"].as_array().unwrap();
+        assert_eq!(history.len(), 7);
+        assert_eq!(history[6]["date"], utc_date_string(now_unix_secs()));
+        assert_eq!(history[6]["trafficIn"], 120);
+        assert_eq!(history[6]["trafficOut"], 80);
+        assert_eq!(history[5]["trafficIn"], 0);
+
+        let (status, v) = v2_resp(
+            &reg,
+            &cfg(),
+            "GET",
+            "/api/v2/clients",
+            "?format=official&status=offline",
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(v["data"]["total"], 1);
+        assert_eq!(v["data"]["items"][0]["key"], "alice.client-alice");
+        assert_eq!(v["data"]["items"][0]["hostname"], "alice-host");
+        assert_eq!(v["data"]["items"][0]["version"], "0.72.1");
+        assert_eq!(v["data"]["items"][0]["online"], false);
+        let (status, v) = v2_resp(
+            &reg,
+            &cfg(),
+            "GET",
+            "/api/v2/clients/alice.client-alice",
+            "",
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(v["data"]["status"]["phase"], "offline");
+        assert_eq!(v["data"]["status"]["proxyCount"], 1);
+        assert_eq!(v["data"]["status"]["curConns"], 0);
+
+        // users 统计含离线客户端 / 离线代理；serverinfo 的在线计数只算在线项。
+        let (_, v) = v2_resp(&reg, &cfg(), "GET", "/api/v2/users", "").await;
+        let alice = v["data"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|u| u["user"] == "alice")
+            .unwrap();
+        assert_eq!(alice["clientCount"], 1);
+        assert_eq!(alice["proxyCount"], 1);
+        let (_, v) = v1_resp(&reg, &cfg(), "GET", "/api/serverinfo", "");
+        assert_eq!(v["clientCounts"], 1, "alice 离线后只剩 bob 在线");
+        assert_eq!(v["proxyTypeCount"], serde_json::json!({"stcp": 1}));
+        assert_eq!(
+            v["totalTrafficIn"], 120,
+            "totalTrafficIn 是今日汇总，含离线代理"
+        );
+        assert_eq!(v["totalTrafficOut"], 80);
+
+        // prune：只清离线代理，返回 (cleared, total-before)。
+        let (status, v) = v2_resp(
+            &reg,
+            &cfg(),
+            "POST",
+            "/api/v2/system/prune",
+            "?type=offline_proxies",
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(
+            v["data"],
+            serde_json::json!({"type": "offline_proxies", "cleared": 1, "total": 2})
+        );
+        assert_eq!(
+            v2_resp(&reg, &cfg(), "GET", "/api/v2/proxies/alice.web", "")
+                .await
+                .0,
+            404
+        );
+        assert_eq!(
+            v2_resp(&reg, &cfg(), "GET", "/api/v2/proxies/alice.web/traffic", "")
+                .await
+                .0,
+            404
+        );
+        let (status, _) = v1_resp(&reg, &cfg(), "GET", "/api/traffic/alice.web", "");
+        assert_eq!(status, 404);
+        let (_, v) = v2_resp(&reg, &cfg(), "GET", "/api/v2/users", "").await;
+        let alice = v["data"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|u| u["user"] == "alice")
+            .unwrap();
+        assert_eq!(alice["clientCount"], 1);
+        assert_eq!(alice["proxyCount"], 0);
+        // 离线客户端不随代理 prune 清除。
+        let (_, v) = v1_resp(&reg, &cfg(), "GET", "/api/clients", "?status=offline");
+        assert_eq!(v.as_array().unwrap().len(), 1);
+        // 再 prune 一次：已无离线项。
+        let (_, v) = v2_resp(
+            &reg,
+            &cfg(),
+            "POST",
+            "/api/v2/system/prune",
+            "?type=offline_proxies",
+        )
+        .await;
+        assert_eq!(v["data"]["cleared"], 0);
+        assert_eq!(v["data"]["total"], 1);
+    }
+
+    #[tokio::test]
+    async fn 官方_v1_delete_offline_只清离线代理() {
+        let reg = reg();
+        register_port(
+            &reg,
+            "alice",
+            "client-alice",
+            "run-alice",
+            "alice.web",
+            PortProtocol::Tcp,
+            8700,
+            "",
+        );
+        add_unported_proxy(&reg, "bob", "client-bob", "run-bob", "bob.secret", "stcp");
+        reg.remove("run-alice");
+
+        let (_, v) = v1_resp(&reg, &cfg(), "GET", "/api/proxy/tcp", "");
+        assert_eq!(v["proxies"].as_array().unwrap().len(), 1);
+        assert_eq!(v["proxies"][0]["status"], "offline");
+        let (status, v) = v1_resp(&reg, &cfg(), "DELETE", "/api/proxies", "?status=offline");
+        assert_eq!(status, 200);
+        assert_eq!(v["Code"], 200);
+        let (_, v) = v1_resp(&reg, &cfg(), "GET", "/api/proxy/tcp", "");
+        assert_eq!(v["proxies"], serde_json::json!([]));
+        let (_, v) = v1_resp(&reg, &cfg(), "GET", "/api/proxy/stcp", "");
+        assert_eq!(v["proxies"].as_array().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn 官方_客户端离线保留首连时间且无_client_id_的断开即清() {
+        let reg = reg();
+        // 显式 clientID：离线后保留；同 key 重连保留 firstConnectedAt。
+        let c1 = make_client("alice", "client-alice", "run-a1");
+        let slot = reg.insert(c1.clone()).expect("登记客户端");
+        c1.set_limit_guard(Some(slot));
+        reg.note_client_login("run-a1", "host-a", "0.72.1");
+        reg.remove("run-a1");
+        let first = reg.official_clients()[0].first_connected_at;
+        assert!(first > 0);
+        let before = reg.official_clients();
+        assert_eq!(before.len(), 1);
+        assert!(!before[0].online);
+        assert_eq!(before[0].run_id, "");
+        assert_eq!(before[0].hostname, "host-a");
+
+        let c2 = make_client("alice", "client-alice", "run-a2");
+        let slot = reg.insert(c2.clone()).expect("登记客户端");
+        c2.set_limit_guard(Some(slot));
+        reg.note_client_login("run-a2", "host-a2", "0.72.1");
+        let after = reg.official_clients();
+        assert_eq!(after.len(), 1, "同 user+clientID 应合并为一条");
+        assert!(after[0].online);
+        assert_eq!(after[0].run_id, "run-a2");
+        assert_eq!(after[0].hostname, "host-a2");
+        assert_eq!(after[0].first_connected_at, first);
+        assert!(after[0].last_connected_at >= after[0].first_connected_at);
+        assert_eq!(after[0].disconnected_at, 0);
+
+        // 空 clientID：断开即删除（官方 setClientOffline 语义）。
+        let empty = make_client("carol", "", "run-c1");
+        let slot = reg.insert(empty.clone()).expect("登记客户端");
+        empty.set_limit_guard(Some(slot));
+        assert_eq!(reg.official_clients().len(), 2);
+        assert_eq!(
+            reg.official_clients()
+                .iter()
+                .find(|c| c.user == "carol")
+                .unwrap()
+                .client_id,
+            "run-c1"
+        );
+        reg.remove("run-c1");
+        assert!(reg.official_clients().iter().all(|c| c.user != "carol"));
     }
 }

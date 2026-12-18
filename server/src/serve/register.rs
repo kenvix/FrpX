@@ -258,6 +258,12 @@ pub(crate) async fn register_proxy_with_resume_port(
                 // 刷新代次：本次续传确实"碰过"它，宽限期对账时不能当成陈旧条目。
                 client.set_proxy_registration(&m.proxy_name, addr.clone(), signature.clone());
                 remember_auto_assigned_port(registry, client, m, &addr);
+                registry.note_proxy_started(
+                    &m.proxy_name,
+                    &m.proxy_type,
+                    &client.user,
+                    &client.client_id,
+                );
                 return Ok(RegisterOutcome {
                     remote_addr: addr,
                     adopted: true,
@@ -363,6 +369,13 @@ pub(crate) async fn register_proxy_with_resume_port(
             registry.forget_nlink_rate_bucket(&client.user, &m.proxy_name);
             anyhow::bail!("客户端已停止或已被替换，代理注册已回滚");
         }
+        // 官方管理 API：记录本代理的最近启动时间 / 归属与今日流量桶。
+        registry.note_proxy_started(
+            &m.proxy_name,
+            &m.proxy_type,
+            &client.user,
+            &client.client_id,
+        );
         client.set_proxy_registration(&m.proxy_name, addr.clone(), signature);
         // 记下 `remotePort = 0` 实际分到的端口：之后被 CloseProxy（健康检查
         // 失败）/ 面板移除时条目会被删掉，但重注册仍能凭它拿回同一公网端口。
@@ -404,6 +417,7 @@ fn close_proxy_by_name_with_teardown(
     let proto = PortProtocol::for_proxy_type(&client.proxy_type(name));
     let port = client.stop_proxy(name);
     registry.metrics().proxies_active.dec();
+    registry.note_proxy_closed(name);
     let teardown = port.and_then(|port| registry.release_port_teardown(proto, port, client, name));
     // Round 22 Finding 2：关闭后立即丢弃该 user + proxy 的 NLink 限流桶。
     // 同名代理重新注册视为新的限流周期（与官方按 Proxy 对象创建限流器的

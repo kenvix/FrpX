@@ -610,6 +610,7 @@ async fn run_tunnel(
     // 归还，而不是等本函数的栈帧退出。旧实现只把它放在局部 `_slot` 里，kick
     // 之后名额要一直等到 SSH 对端断开、本函数返回时才回来。
     client.set_limit_guard(Some(slot));
+    registry.note_client_login(&run_id, &login.hostname, &login.version);
     let mut cleanup = ClientCleanup {
         registry: registry.clone(),
         client: client.clone(),

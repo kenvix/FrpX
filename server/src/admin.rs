@@ -235,6 +235,7 @@ pub async fn remove_proxy(registry: &Arc<Registry>, run_id: &str, name: &str) ->
     let released_port = client.stop_proxy(&wire_name);
     if existed {
         registry.metrics().proxies_active.dec();
+        registry.note_proxy_closed(&wire_name);
         if let Some(port) = released_port {
             registry.release_port(proto, port, &client, &wire_name);
         }

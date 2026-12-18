@@ -4,10 +4,10 @@
 //! 都通过它查找目标。这里同时持有全局资源上限与指标收集器。
 
 use std::{
-    collections::{hash_map::Entry, BTreeMap, HashMap},
+    collections::{hash_map::Entry, BTreeMap, HashMap, HashSet},
     sync::atomic::{AtomicU8, AtomicUsize, Ordering},
     sync::{Arc, Mutex, Weak},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use crate::{
@@ -348,6 +348,62 @@ pub struct ClientInfo {
     pub managed: bool,
 }
 
+/// 官方管理 API 的客户端记录（`mem`/`ClientRegistry` 的等价物，含离线保留项）。
+///
+/// 与 [`ClientInfo`] 不同：这份记录在客户端断开后仍保留（用于
+/// `/api/clients?status=offline`、`/api/v2/clients` 等官方接口），并记录
+/// 来自 `Login` 的 hostname / version、首连 / 最近连接 / 断开时间。
+#[derive(Debug, Clone)]
+pub struct ClientRecord {
+    /// 官方 `composeClientKey(user, clientID)`；空 clientID 时回退 run_id。
+    pub key: String,
+    pub user: String,
+    /// 官方对外 `ClientID()`：raw clientID；为空时回退 run_id。
+    pub client_id: String,
+    /// 在线时为当前 run_id；离线时为空串（与官方 `setClientOffline` 一致）。
+    pub run_id: String,
+    pub version: String,
+    pub wire_protocol: String,
+    pub hostname: String,
+    pub client_ip: String,
+    pub first_connected_at: i64,
+    pub last_connected_at: i64,
+    /// 0 = 尚未断开。
+    pub disconnected_at: i64,
+    pub online: bool,
+    /// 最近一次会话的 run_id：离线后仍保留，供 NFRP 既有按 run_id 查找兜底。
+    pub last_run_id: String,
+    /// 当前在线会话的身份（弱引用）；离线后仍保留最后一次会话的弱引用。
+    /// 同 run_id 被新会话替换后，旧会话迟到的 cleanup 不能把新记录标离线。
+    owner: Weak<ClientState>,
+}
+
+/// 官方客户端历史表的硬上限；超限时淘汰最久未断开的离线项（在线项不淘汰）。
+const MAX_OFFICIAL_CLIENTS: usize = 8192;
+
+#[derive(Debug, Default)]
+struct OfficialClientTable {
+    records: HashMap<String, ClientRecord>,
+    /// 在线 run_id → key，便于按 run_id 更新 / 离线 O(1) 定位。
+    run_index: HashMap<String, String>,
+}
+
+fn unix_now_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// 官方 `composeClientKey`：空 user 时就是 id，空 id 时就是 user。
+fn compose_client_key(user: &str, client_id: &str) -> String {
+    match (user.is_empty(), client_id.is_empty()) {
+        (true, _) => client_id.to_string(),
+        (false, true) => user.to_string(),
+        (false, false) => format!("{user}.{client_id}"),
+    }
+}
+
 pub struct Registry {
     clients: Mutex<HashMap<String, Arc<ClientState>>>,
     /// 自动分配端口粘性表（`remotePort = 0` 的 `reservedPorts` 等价物）。
@@ -415,6 +471,8 @@ pub struct Registry {
     /// 即便在 `clients` / `suspended` 里还看不到它，也会保留令牌。
     /// 弱引用不延长 `ClientState` 的生命周期。
     token_claims: Mutex<HashMap<ConnectionId, Vec<Weak<ClientState>>>>,
+    /// 官方管理 API 的客户端记录（含离线保留项；ClientState 回收后仍保留）。
+    official_clients: Mutex<OfficialClientTable>,
 }
 
 /// 一个暂停中、等待客户端续传的会话。
@@ -457,6 +515,7 @@ impl Registry {
             nlink: Mutex::new(Arc::new(crate::nlink::NLinkRuntime::disabled())),
             suspended: Mutex::new(HashMap::new()),
             token_claims: Mutex::new(HashMap::new()),
+            official_clients: Mutex::new(OfficialClientTable::default()),
         }
     }
 
@@ -565,6 +624,197 @@ impl Registry {
         snap
     }
 
+    // -----------------------------------------------------------------------
+    // 官方管理 API 的历史数据（离线客户端 / 代理、按日流量、启停时间）
+    // -----------------------------------------------------------------------
+
+    /// 记录一次登录的 `Login.hostname` / `Login.version`（含续传后的刷新）。
+    pub fn note_client_login(&self, run_id: &str, hostname: &str, version: &str) {
+        let mut table = self
+            .official_clients
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(key) = table.run_index.get(run_id).cloned() else {
+            return;
+        };
+        if let Some(record) = table.records.get_mut(&key) {
+            if record.run_id == run_id {
+                record.hostname = hostname.to_string();
+                record.version = version.to_string();
+            }
+        }
+    }
+
+    /// 官方管理 API 的客户端记录（在线 + 离线保留项）。
+    pub fn official_clients(&self) -> Vec<ClientRecord> {
+        self.official_clients
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .records
+            .values()
+            .cloned()
+            .collect()
+    }
+
+    fn note_client_online(&self, client: &Arc<ClientState>) {
+        let run_id = client.run_id();
+        let raw_client_id = client.client_id.clone();
+        let resolved_client_id = if raw_client_id.is_empty() {
+            run_id.clone()
+        } else {
+            raw_client_id
+        };
+        let key = compose_client_key(&client.user, &resolved_client_id);
+        let now = unix_now_secs();
+        let mut table = self
+            .official_clients
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // 同一个 run_id 换了身份（如登录身份变化）：旧 key 不能再冒充在线。
+        if let Some(old_key) = table.run_index.remove(&run_id) {
+            if old_key != key {
+                if let Some(old) = table.records.get_mut(&old_key) {
+                    old.online = false;
+                    old.disconnected_at = now;
+                    old.run_id.clear();
+                }
+            }
+        }
+        if !table.records.contains_key(&key) && table.records.len() >= MAX_OFFICIAL_CLIENTS {
+            let victim = table
+                .records
+                .iter()
+                .filter(|(_, record)| !record.online)
+                .min_by_key(|(_, record)| record.disconnected_at)
+                .map(|(key, _)| key.clone());
+            if let Some(victim) = victim {
+                table.records.remove(&victim);
+            }
+        }
+        let record = table
+            .records
+            .entry(key.clone())
+            .or_insert_with(|| ClientRecord {
+                key: key.clone(),
+                user: client.user.clone(),
+                client_id: resolved_client_id.clone(),
+                run_id: run_id.clone(),
+                version: String::new(),
+                wire_protocol: String::new(),
+                hostname: String::new(),
+                client_ip: String::new(),
+                first_connected_at: now,
+                last_connected_at: now,
+                disconnected_at: 0,
+                online: true,
+                last_run_id: run_id.clone(),
+                owner: Arc::downgrade(client),
+            });
+        record.user = client.user.clone();
+        record.client_id = resolved_client_id;
+        record.run_id = run_id.clone();
+        record.last_run_id = run_id.clone();
+        record.owner = Arc::downgrade(client);
+        record.wire_protocol = client.wire_version().as_str().to_string();
+        record.client_ip = client.peer_ip().to_string();
+        if record.first_connected_at == 0 {
+            record.first_connected_at = now;
+        }
+        record.last_connected_at = now;
+        record.disconnected_at = 0;
+        record.online = true;
+        table.run_index.insert(run_id, key);
+    }
+
+    fn note_client_offline(&self, client: &Arc<ClientState>) {
+        let run_id = client.run_id();
+        let raw_client_id_empty = client.client_id.is_empty();
+        let mut table = self
+            .official_clients
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(key) = table.run_index.get(&run_id).cloned() else {
+            return;
+        };
+        let is_current = table.records.get(&key).is_some_and(|record| {
+            record.online
+                && record.run_id == run_id
+                && record
+                    .owner
+                    .upgrade()
+                    .is_some_and(|owner| Arc::ptr_eq(&owner, client))
+        });
+        if !is_current {
+            return;
+        }
+        table.run_index.remove(&run_id);
+        if let Some(record) = table.records.get_mut(&key) {
+            record.online = false;
+            record.disconnected_at = unix_now_secs();
+            record.run_id.clear();
+            record.last_run_id = run_id;
+        }
+        // 官方 `setClientOffline`：没有显式 clientID 的条目断开即删除，避免
+        // 以 runID 为 key 的离线记录越积越多。
+        if raw_client_id_empty {
+            table.records.remove(&key);
+        }
+    }
+
+    /// 只有在线表里确实不再指向 `client`（已摘除 / 被替换 / 暂停）才标离线。
+    fn note_client_offline_if_gone(&self, client: &Arc<ClientState>) {
+        let run_id = client.run_id();
+        let still_online = self
+            .clients
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&run_id)
+            .is_some_and(|online| Arc::ptr_eq(online, client));
+        if !still_online {
+            self.note_client_offline(client);
+        }
+    }
+
+    /// 记录一次 `NewProxy`（官方管理 API 的 `lastStartAt` / 按日流量）。
+    pub fn note_proxy_started(&self, name: &str, proxy_type: &str, user: &str, client_id: &str) {
+        self.observ
+            .metrics()
+            .note_proxy_started(name, proxy_type, user, client_id);
+    }
+
+    /// 记录一次 `CloseProxy` / 兜底回收（官方管理 API 的 `lastCloseAt`）。
+    pub fn note_proxy_closed(&self, name: &str) {
+        self.observ.metrics().note_proxy_closed(name);
+    }
+
+    /// 官方管理 API 的按代理统计（在线 + 离线保留项）。
+    pub fn official_proxy_stats(&self) -> Vec<observability::ProxyStatsSnapshot> {
+        self.observ.metrics().official_proxy_stats()
+    }
+
+    /// 按 `(name, type)` 的在途连接数（官方管理 API 的 `curConns` 用）。
+    pub fn proxy_active_connections(&self) -> HashMap<(String, String), i64> {
+        self.observ.metrics().proxy_active_connections()
+    }
+
+    /// 官方 `PruneOfflineProxies` / `ClearOfflineProxies`：清除所有不在线代理统计。
+    /// 返回 `(cleared, total)`。
+    pub fn official_prune_offline_proxies(&self) -> (usize, usize) {
+        let active: HashSet<String> = {
+            let clients = self.clients.lock().unwrap_or_else(|e| e.into_inner());
+            clients
+                .values()
+                .flat_map(|client| client.proxy_names())
+                .collect()
+        };
+        self.observ.metrics().prune_offline_proxies(&active)
+    }
+
+    /// 官方 `/api/serverinfo` 的 `totalTrafficIn/Out`（今天 UTC 的累计）。
+    pub fn official_today_traffic(&self) -> (u64, u64) {
+        self.observ.metrics().today_traffic_totals()
+    }
+
     /// 挂上 xtcp 牵线中心（只有配置了 `p2p_port` 时才调）。
     pub fn attach_p2p(&self, hub: Arc<P2PHub>) {
         *self.p2p.lock().unwrap_or_else(|e| e.into_inner()) = Some(hub);
@@ -648,6 +898,7 @@ impl Registry {
         }
         self.metrics().clients_total.inc();
         self.metrics().clients_active.inc();
+        self.note_client_online(&client);
         Some(permit.expect("新分支已拿到 permit；替换分支继承了原 guard"))
     }
 
@@ -932,6 +1183,9 @@ impl Registry {
         // 必须趁 `stop()` 清空名册**之前**取数，之后再取永远是 0。
         let proxy_names = c.proxy_names();
         let outstanding = proxy_names.len() as i64;
+        for name in &proxy_names {
+            self.note_proxy_closed(name);
+        }
         c.stop();
         if outstanding > 0 {
             self.metrics().proxies_active.add(-outstanding);
@@ -949,6 +1203,9 @@ impl Registry {
         self.visitors.unregister_client(c);
         // 它占的公网端口（含 group 成员身份）也要收回
         self.release_ports_of(c);
+        // 官方客户端登记表：在线表里已没有它（或已被新会话替换）时标离线，
+        // 保留 hostname / version / 首连 / 最近连接时间供 `/api/clients` 查询。
+        self.note_client_offline_if_gone(c);
     }
 
     /// 控制连接断开、进入续传等待：从在线表摘掉，但**保留全部资源**。
@@ -962,6 +1219,7 @@ impl Registry {
             .unwrap_or_else(|e| e.into_inner())
             .remove(run_id)?;
         self.metrics().clients_active.dec();
+        self.note_client_offline(&c);
         Some(c)
     }
 
@@ -1364,6 +1622,7 @@ impl Registry {
     /// `max_clients` 会在续传瞬间被自己占两次。
     pub fn reattach(&self, client: Arc<ClientState>) {
         let run_id = client.run_id();
+        self.note_client_online(&client);
         self.clients
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1882,6 +2141,28 @@ impl Registry {
             .unwrap_or_default()
     }
 
+    /// 全部端口后端的完整归属（含 `run_id` 与在途数）。
+    ///
+    /// 与 [`Self::backend_loads`] 相比多了 `run_id`：同一 wire 代理名被多个
+    /// 客户端注册在不同端口时，管理 API 仍能各自对应到正确的 `remotePort`
+    /// 与 `curConns`。
+    pub fn port_backend_loads(&self) -> Vec<PortBackendLoad> {
+        let ports = self.ports.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = Vec::new();
+        for ((proto, port), group) in ports.iter() {
+            for backend in &group.members {
+                out.push(PortBackendLoad {
+                    proto: *proto,
+                    port: *port,
+                    run_id: backend.client.run_id(),
+                    proxy_name: backend.proxy_name.clone(),
+                    load: backend.inflight(),
+                });
+            }
+        }
+        out
+    }
+
     /// 某个端口背后有几个后端（面板展示用）。
     pub fn backend_count(&self, proto: PortProtocol, port: u16) -> usize {
         self.ports
@@ -2075,6 +2356,20 @@ pub struct Backend {
     /// "在途"指的是从 `pick` 选中它、到这条转发彻底结束（或被拒）为止 ——
     /// 排队等工作连接的时间也算，因为那同样占着这个后端的能力。
     load: Arc<Load>,
+}
+
+/// 一个端口后端的完整归属（协议 + 端口 + 客户端 run_id + 代理名 + 在途数）。
+///
+/// `backend_loads` 只回 `(proxy_name, load)`；若两个客户端用了同一个 wire
+/// 代理名，仅有名字无法把端口/在途数对应回正确客户端。管理 API 需要
+/// `(run_id, proxy_name)` 才能正确归属。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PortBackendLoad {
+    pub proto: PortProtocol,
+    pub port: u16,
+    pub run_id: String,
+    pub proxy_name: String,
+    pub load: usize,
 }
 
 impl Backend {
