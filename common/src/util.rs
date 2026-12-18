@@ -514,6 +514,125 @@ pub fn canonical_wire_name(user: &str, name: &str) -> String {
     add_user_prefix(user, strip_user_prefix(user, name))
 }
 
+/// 单方向拷贝（带半关闭）：读到 EOF 后对写端 `shutdown`，与
+/// `tokio::io::copy_bidirectional` 的单向语义一致。
+async fn relay_one_direction<R, W>(
+    name: &'static str,
+    mut reader: R,
+    mut writer: W,
+    buf_size: usize,
+) -> std::io::Result<u64>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mut buf = vec![0u8; buf_size];
+    let mut copied = 0u64;
+    loop {
+        let n = match reader.read(&mut buf).await {
+            Ok(n) => n,
+            Err(e) => {
+                tracing::debug!(target: "nfrp::relay", direction = name, copied, "relay read failed: {e}");
+                return Err(e);
+            }
+        };
+        if n == 0 {
+            tracing::debug!(target: "nfrp::relay", direction = name, copied, "relay direction EOF");
+            break;
+        }
+        if let Err(e) = writer.write_all(&buf[..n]).await {
+            tracing::debug!(target: "nfrp::relay", direction = name, copied, bytes = n, "relay write failed: {e}");
+            return Err(e);
+        }
+        copied += n as u64;
+    }
+    if let Err(e) = writer.shutdown().await {
+        tracing::debug!(target: "nfrp::relay", direction = name, copied, "relay shutdown failed: {e}");
+        return Err(e);
+    }
+    tracing::debug!(target: "nfrp::relay", direction = name, copied, "relay direction finished");
+    Ok(copied)
+}
+
+/// 一个方向出错后，另一个方向还可以继续收尾的最长时间。
+///
+/// 早期响应（413 / 401 等）通常已经躺在对端的接收缓冲里；给足让它读完、
+/// 写给访客并等到 EOF 的时间即可。正常半关闭不适用这个期限：一个方向
+/// 正常 EOF 后，另一个方向可以无限期继续（SSE / 长轮询）。
+const RELAY_ERROR_DRAIN_GRACE: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// epoll 路径的双向转发：两个方向独立推进，单方向错误不取消另一方向。
+///
+/// # 为什么不用 `tokio::io::copy_bidirectional`
+///
+/// 它的实现先 poll `a -> b` 并用 `?` 立刻返回错误：如果 `a -> b` 的写先
+/// 失败（典型场景：后端提前回了 413 后 close/abort，上传写才报
+/// BrokenPipe/ConnectionReset），已经可读的 `b -> a` 413 连一次 poll 都
+/// 没有就随 future 一起被丢掉；tokio 文档也明确写着出错时 “Some data read
+/// from either stream may be lost”。官方 frp 的 `libio.Join` 是两个独立
+/// goroutine 各拷一个方向，不会这样吞响应。
+///
+/// 这里改用两个独立 future：任一方向 `Err` 后不取消另一个，而是给它
+/// [`RELAY_ERROR_DRAIN_GRACE`] 把已就绪 / 在途的响应送完；两边都正常
+/// EOF 时仍保持半关闭（各自 `shutdown` 写端）并等另一方向自然结束。
+async fn relay_bidirectional_epoll<A, B>(a: &mut A, b: &mut B) -> std::io::Result<(u64, u64)>
+where
+    A: AsyncRead + AsyncWrite + Unpin,
+    B: AsyncRead + AsyncWrite + Unpin,
+{
+    use tokio::time::{sleep_until, Instant};
+
+    let (mut a_r, mut a_w) = tokio::io::split(&mut *a);
+    let (mut b_r, mut b_w) = tokio::io::split(&mut *b);
+    let a_to_b = relay_one_direction("a->b", &mut a_r, &mut b_w, RELAY_BUF);
+    let b_to_a = relay_one_direction("b->a", &mut b_r, &mut a_w, RELAY_BUF);
+    tokio::pin!(a_to_b);
+    tokio::pin!(b_to_a);
+
+    let mut a_done: Option<std::io::Result<u64>> = None;
+    let mut b_done: Option<std::io::Result<u64>> = None;
+    let mut drain_until: Option<Instant> = None;
+
+    loop {
+        if a_done.is_some() && b_done.is_some() {
+            break;
+        }
+        let deadline = drain_until;
+        tokio::select! {
+            r = &mut a_to_b, if a_done.is_none() => {
+                if r.is_err() {
+                    drain_until.get_or_insert_with(|| Instant::now() + RELAY_ERROR_DRAIN_GRACE);
+                }
+                a_done = Some(r);
+            }
+            r = &mut b_to_a, if b_done.is_none() => {
+                if r.is_err() {
+                    drain_until.get_or_insert_with(|| Instant::now() + RELAY_ERROR_DRAIN_GRACE);
+                }
+                b_done = Some(r);
+            }
+            _ = sleep_until(deadline.unwrap_or_else(Instant::now)), if deadline.is_some() => {
+                break;
+            }
+        }
+    }
+
+    match (a_done, b_done) {
+        (Some(Ok(a)), Some(Ok(b))) => Ok((a, b)),
+        // 与 copy_bidirectional 的优先级一致：a -> b 的错误先返回。
+        (Some(Err(e)), _) => Err(e),
+        (None, Some(Err(e))) => Err(e),
+        // 到点仍有方向没结束：宽限期只会在某个方向 Err 后设置，因此这里
+        // 必有一个 Err 结果命中上面的分支；此分支只是防御性的收尾。
+        _ => Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "relay drain grace expired while one direction was still pending",
+        )),
+    }
+}
+
 /// 双向转发的统一入口（使用 [`RELAY_BUF`] 大小的缓冲）。
 ///
 /// # Linux io_uring 快路径（可选）
@@ -535,7 +654,8 @@ pub fn canonical_wire_name(user: &str, name: &str) -> String {
 /// [`crate::io_uring_relay`] 模块文档。
 ///
 /// 未设置环境变量、未开 feature、或任一端被 TLS / yamux / 加密 / 压缩 / 限流
-/// 包装时，行为与原来完全一致（仍是 `copy_bidirectional`）。
+/// 包装时，走下面的 epoll 双向中继（两个方向独立推进；单方向出错时不取消
+/// 另一方向，见 [`relay_bidirectional_epoll`]）。
 ///
 /// 为了做裸流类型探测，这里要求 `A`/`B: 'static`；现有调用点传的都是拥有所有权的
 /// 流（`TcpStream` / `BoxStream` / `ThrottledStream<...>`），没有借用型流。
@@ -591,7 +711,7 @@ where
         }
     }
 
-    let r = tokio::io::copy_bidirectional_with_sizes(a, b, RELAY_BUF, RELAY_BUF).await;
+    let r = relay_bidirectional_epoll(a, b).await;
 
     // 收尾必须 flush 两端。
     //
@@ -1009,5 +1129,114 @@ mod tests {
             std::time::Duration::from_secs(123),
             "空闲时长读回要一致"
         );
+    }
+
+    /// Round 21 extra 回归：`relay_between` 在 a→b 写失败时不能丢掉 b→a 已就绪
+    /// 的早期响应。
+    ///
+    /// 拓扑：client ↔ relay_a == relay_b ↔ backend。backend 只读 1 KiB 就回
+    /// 413 并关闭；此时 client 还在上传，a→b 的写会以 BrokenPipe 失败，而
+    /// 413 已经躺在 b→a 的接收缓冲里。旧实现走 `copy_bidirectional`，会先
+    /// poll a→b 并立即返回 Err，413 一次都没被 poll 就丢了。
+    #[tokio::test]
+    async fn relay_between_上传写失败时仍转发已就绪的早期响应() {
+        use std::time::Duration;
+        use tokio::io::{duplex, AsyncReadExt, AsyncWriteExt};
+
+        let (client, mut relay_a) = duplex(64 * 1024);
+        let (mut relay_b, mut backend) = duplex(64 * 1024);
+        let (mut client_read, mut client_write) = tokio::io::split(client);
+        let relay = tokio::spawn(async move { relay_between(&mut relay_a, &mut relay_b).await });
+
+        const TOTAL: usize = 1024 * 1024;
+        let uploader = tokio::spawn(async move {
+            let chunk = vec![b'x'; 64 * 1024];
+            let mut sent = 0usize;
+            while sent < TOTAL {
+                let n = chunk.len().min(TOTAL - sent);
+                if client_write.write_all(&chunk[..n]).await.is_err() {
+                    break;
+                }
+                sent += n;
+            }
+        });
+
+        // 后端只读 1 KiB（其余上传数据把 relay_b 的写缓冲填满），然后回 413
+        // 并立刻关闭连接。
+        let mut prefix = vec![0u8; 1024];
+        backend.read_exact(&mut prefix).await.unwrap();
+        const EARLY: &[u8] =
+            b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 3\r\nConnection: close\r\n\r\nno!";
+        backend.write_all(EARLY).await.unwrap();
+        drop(backend);
+
+        let mut got = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), client_read.read_to_end(&mut got))
+            .await
+            .expect("等待早期响应超时")
+            .unwrap();
+        assert_eq!(
+            got, EARLY,
+            "a→b 写失败不能吞掉 b→a 已就绪的 413（旧实现会丢）"
+        );
+
+        let _ = tokio::time::timeout(Duration::from_secs(2), uploader)
+            .await
+            .expect("上传任务应及时结束");
+        let relay_result = tokio::time::timeout(Duration::from_secs(2), relay)
+            .await
+            .expect("relay 任务应及时结束")
+            .expect("relay 任务不应 panic");
+        assert!(
+            relay_result.is_err(),
+            "a→b 写失败仍应把错误返回：{relay_result:?}"
+        );
+    }
+
+    /// `relay_between` 的正常半关闭语义：一个方向 EOF 只 shutdown 对端写端，
+    /// 另一方向仍要完整送达（请求-响应 / SSE 都依赖它）。
+    #[tokio::test]
+    async fn relay_between_保留半关闭双向转发语义() {
+        use std::time::Duration;
+        use tokio::io::{duplex, AsyncReadExt, AsyncWriteExt};
+
+        let (client, mut relay_a) = duplex(64 * 1024);
+        let (mut relay_b, backend) = duplex(64 * 1024);
+        let (mut client_read, mut client_write) = tokio::io::split(client);
+        let (mut backend_read, mut backend_write) = tokio::io::split(backend);
+        let relay = tokio::spawn(async move { relay_between(&mut relay_a, &mut relay_b).await });
+
+        const REQUEST: &[u8] = b"request-payload";
+        const RESPONSE: &[u8] = b"response-payload";
+        let client_task = tokio::spawn(async move {
+            client_write.write_all(REQUEST).await.unwrap();
+            client_write.shutdown().await.unwrap();
+            let mut got = Vec::new();
+            client_read.read_to_end(&mut got).await.unwrap();
+            got
+        });
+        let backend_task = tokio::spawn(async move {
+            let mut got = Vec::new();
+            backend_read.read_to_end(&mut got).await.unwrap();
+            assert_eq!(got, REQUEST, "半关闭后上游必须收到完整请求");
+            backend_write.write_all(RESPONSE).await.unwrap();
+            backend_write.shutdown().await.unwrap();
+        });
+
+        let got = tokio::time::timeout(Duration::from_secs(2), client_task)
+            .await
+            .expect("client 超时")
+            .unwrap();
+        assert_eq!(got, RESPONSE, "半关闭后响应必须完整送回");
+        tokio::time::timeout(Duration::from_secs(2), backend_task)
+            .await
+            .expect("backend 超时")
+            .unwrap();
+        let counts = tokio::time::timeout(Duration::from_secs(2), relay)
+            .await
+            .expect("relay 超时")
+            .expect("relay 不应 panic")
+            .expect("正常半关闭应返回 Ok");
+        assert_eq!(counts, (REQUEST.len() as u64, RESPONSE.len() as u64));
     }
 }
