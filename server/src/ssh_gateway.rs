@@ -482,7 +482,7 @@ async fn run_tunnel(
         bail!("缺少代理命令；示例：tcp --remote_port 7000");
     }
     let cmd = TunnelCmd::parse(command)?;
-    let run_id = util::new_run_id();
+    let generated_run_id = util::new_run_id();
     let user = if !key_user.trim().is_empty() {
         key_user.trim().to_string()
     } else {
@@ -491,17 +491,63 @@ async fn run_tunnel(
     if user.trim().is_empty() && !cmd.token.trim().is_empty() {
         bail!("--token 已提供，但缺少 --user；请用 `-u <user>` 或 authorized_keys 注释指定用户");
     }
-
-    // 没有 SSH 公钥认证时，官方要求虚拟客户端再走一次 frps token 认证。
-    if security.role_for(&user).is_err() {
-        bail!("用户 {user:?} 没有匹配的角色");
-    }
     if let Some(addr) = peer {
         if let Err(e) = security.check_ip(addr.ip()) {
             bail!("SSH 网关来源 {addr} 被 ACL 拒绝：{e}");
         }
     }
-    if require_token || !cmd.token.trim().is_empty() {
+
+    // 官方 `[[httpPlugins]]` 的 Login 钩子：与普通控制连接
+    // （`server_handshake_authz_ext`）同一道闸，且同样先于角色解析与 token
+    // 校验。以前 SSH 网关只跑 NewProxy / CloseProxy，导致只订阅了 Login 的
+    // 插件既拦不住 SSH 隧道，也改写不了登录身份。
+    //
+    // 插件看到的 `privilege_key` 是 SSH 网关的**原始** `--token`（见
+    // `verify_raw_token` 的说明）。插件若改写了 user / metas / privilege_key /
+    // run_id 等字段，后续所有环节都以改写后的 Login 为准。
+    let client_address = peer.map(|p| p.to_string()).unwrap_or_default();
+    let mut login = Login {
+        version: nfrp_common::frp::FRP_WIRE_VERSION.to_string(),
+        hostname: util::hostname(),
+        os: std::env::consts::OS.to_string(),
+        arch: std::env::consts::ARCH.to_string(),
+        user: user.clone(),
+        privilege_key: cmd.token.clone(),
+        timestamp: util::now_unix_secs() as i64,
+        run_id: generated_run_id.clone(),
+        ..Default::default()
+    };
+    let plugins = registry.plugins();
+    if !plugins.is_empty() {
+        let content = plugin::login_content(&login, &client_address)?;
+        match plugins.handle_mutable(plugin::OP_LOGIN, content).await {
+            Ok(mut new_content) => {
+                // 与 `server_handshake_authz_ext` 同口径：`client_address` 不是
+                // `Login` 的字段，先摘掉再把剩余内容作为新的 Login 应用回来。
+                if let Some(obj) = new_content.as_object_mut() {
+                    obj.remove("client_address");
+                }
+                plugin::apply_login_content(&mut login, new_content)?;
+            }
+            Err(e) => bail!("HTTP 插件拒绝登录：{e}"),
+        }
+    }
+
+    // 插件改写后的身份/凭证是唯一真源：RBAC、token 校验、代理命名空间，以及
+    // 之后 NewProxy / CloseProxy / NewUserConn 的 user_info 都必须用同一份。
+    let user = login.user.clone();
+    let run_id = if login.run_id.is_empty() {
+        generated_run_id
+    } else {
+        login.run_id.clone()
+    };
+    validate_tunnel_run_id(&run_id)?;
+    if user.trim().is_empty() && !login.privilege_key.trim().is_empty() {
+        bail!("--token 已提供，但缺少 --user；请用 `-u <user>` 或 authorized_keys 注释指定用户");
+    }
+
+    // 没有 SSH 公钥认证时，官方要求虚拟客户端再走一次 frps token 认证。
+    if require_token || !login.privilege_key.trim().is_empty() {
         // 公钥认证通过时官方不再验 token；只有 authorized_keys 为空才强制。
         // 但用户显式给了 --token 也校验一次，避免“token 写错却静默通过”。
         //
@@ -510,9 +556,12 @@ async fn run_tunnel(
         //   0.7.6 及以前直接调 `verify_login`，导致 token 认证**永远失败**
         //   （报 "token in login doesn't match token from configuration"）。
         security
-            .verify_raw_token(&cmd.token)
+            .verify_raw_token(&login.privilege_key)
             .map_err(|e| anyhow!("SSH 网关 token 认证失败：{e}"))?;
     }
+
+    // 角色只在 Login 插件和认证都通过后解析一次：必须用（可能被改写的）身份。
+    let role = security.role_for(&user)?;
 
     // 虚拟客户端：和普通 frpc 共用 ClientState，工作连接由 SSH channel 提供。
     let (req_tx, mut req_rx) = mpsc::unbounded_channel();
@@ -521,9 +570,14 @@ async fn run_tunnel(
     let peer_ip = peer
         .map(|p| p.ip())
         .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+    let client_id = if login.client_id.is_empty() {
+        format!("ssh-{run_id}")
+    } else {
+        login.client_id.clone()
+    };
     let client = Arc::new(ClientState::new(
         run_id.clone(),
-        format!("ssh-{run_id}"),
+        client_id,
         user.clone(),
         req_tx,
         Duration::from_secs(cfg.work_conn_idle_timeout.clamp(60, 3600)),
@@ -537,8 +591,10 @@ async fn run_tunnel(
         proxy_limit,
         peer_ip,
     ));
-    let role = security.role_for(&user)?;
     client.set_allow_manage(role.allow_manage);
+    // 与普通控制连接一致：把（可能被插件改写的）`Login.metas` 留给后续的
+    // NewWorkConn / NewUserConn 插件 `user_info`，不能只带 user / run_id。
+    client.set_login_metas(login.metas.clone());
     let _slot = registry
         .insert(client.clone())
         .ok_or_else(|| anyhow!("客户端数量已达上限，SSH 隧道被拒绝"))?;
@@ -553,15 +609,9 @@ async fn run_tunnel(
     m.proxy_name = util::canonical_wire_name(&user, &m.proxy_name);
 
     // 与普通客户端一致：先过 HTTP 插件，再过 RBAC。
-    if !registry.plugins().is_empty() {
-        let plugins = registry.plugins();
-        let user_info = plugin::user_info(
-            &Login {
-                user: user.clone(),
-                ..Default::default()
-            },
-            &run_id,
-        );
+    if !plugins.is_empty() {
+        // user_info 用插件改写后的 Login（user + metas）与最终 run_id。
+        let user_info = plugin::user_info(&login, &run_id);
         let content = plugin::content_with_user(&m, user_info)?;
         let v = plugins
             .handle_mutable(plugin::OP_NEW_PROXY, content)
@@ -641,15 +691,8 @@ async fn run_tunnel(
     }
 
     // 通知 CloseProxy 插件（失败不影响清理，官方同语义）。
-    if !registry.plugins().is_empty() {
-        let plugins = registry.plugins();
-        let info = plugin::user_info(
-            &Login {
-                user: user.clone(),
-                ..Default::default()
-            },
-            &run_id,
-        );
+    if !plugins.is_empty() {
+        let info = plugin::user_info(&login, &run_id);
         let content = plugin::content_with_user(
             &nfrp_common::frp::msg::CloseProxy {
                 proxy_name: m.proxy_name.clone(),
@@ -660,6 +703,27 @@ async fn run_tunnel(
     }
     registry.remove(&run_id);
     cleanup.armed = false;
+    Ok(())
+}
+
+/// 与普通控制握手里的 `validate_run_id` 同口径。
+///
+/// SSH 网关的 run_id 原先完全由服务端生成；现在 Login 插件可以改写它，因此
+/// 改写值同样要满足长度与可打印约束（它会被用作 registry 键、日志字段和
+/// 代理默认名的后缀）。
+fn validate_tunnel_run_id(run_id: &str) -> Result<()> {
+    if run_id.is_empty() {
+        bail!("run id cannot be empty");
+    }
+    if run_id.len() > 64 {
+        bail!(
+            "run id is too long: length {} exceeds maximum 64",
+            run_id.len()
+        );
+    }
+    if run_id.chars().any(char::is_control) {
+        bail!("run id contains non-printable character");
+    }
     Ok(())
 }
 
@@ -1044,7 +1108,11 @@ fn load_or_generate_host_key(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nfrp_common::{config::HttpPluginConfig, plugin::PluginManager, security::RoleConfig};
     use russh::client;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    const PLUGIN_REJECT_REASON: &str = "ssh login blocked by Login plugin";
 
     struct AcceptAnyKey;
 
@@ -1059,9 +1127,9 @@ mod tests {
         }
     }
 
-    /// 起一个只用于测试的网关（临时主机密钥、token 模式、空 authorizedKeysFile）。
+    /// 测试网关配置（临时主机密钥、token 模式、空 authorizedKeysFile）。
     #[allow(clippy::field_reassign_with_default)]
-    async fn start_gateway() -> (u16, PathBuf, tokio::task::JoinHandle<()>) {
+    fn ssh_test_gateway_cfg() -> (ServerConfig, PathBuf, u16) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral");
         let port = listener.local_addr().unwrap().port();
         drop(listener);
@@ -1076,13 +1144,29 @@ mod tests {
         cfg.token = "test-token".into();
         cfg.ssh_tunnel_gateway.bind_port = port;
         cfg.ssh_tunnel_gateway.auto_gen_private_key_path = key_path.to_string_lossy().into_owned();
+        (cfg, key_path, port)
+    }
+
+    async fn start_gateway_with(
+        cfg: ServerConfig,
+        registry: Arc<Registry>,
+    ) -> (u16, PathBuf, tokio::task::JoinHandle<()>) {
+        let port = cfg.ssh_tunnel_gateway.bind_port;
+        let key_path = PathBuf::from(&cfg.ssh_tunnel_gateway.auto_gen_private_key_path);
         let cfg = Arc::new(cfg);
-        let registry = Arc::new(Registry::unlimited());
         let security = Arc::new(SecurityContext::from_config(&cfg).expect("security context"));
         let handle = run(cfg, registry, security, "127.0.0.1")
             .await
             .expect("SSH 网关应能启动");
         tokio::time::sleep(Duration::from_millis(80)).await;
+        (port, key_path, handle)
+    }
+
+    /// 起一个只用于测试的网关（临时主机密钥、token 模式、空 authorizedKeysFile）。
+    async fn start_gateway() -> (u16, PathBuf, tokio::task::JoinHandle<()>) {
+        let (cfg, key_path, _) = ssh_test_gateway_cfg();
+        let registry = Arc::new(Registry::unlimited());
+        let (port, _, handle) = start_gateway_with(cfg, registry).await;
         (port, key_path, handle)
     }
 
@@ -1101,6 +1185,529 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         handle.is_closed()
+    }
+
+    type PluginRequests = Arc<Mutex<Vec<serde_json::Value>>>;
+
+    /// 可多次应答的 HTTP 插件桩（`httpc` 每条请求一个 `Connection: close`）。
+    struct TestPlugin {
+        addr: SocketAddr,
+        requests: PluginRequests,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl TestPlugin {
+        fn requests(&self) -> Vec<serde_json::Value> {
+            self.requests
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+        }
+    }
+
+    impl Drop for TestPlugin {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    async fn spawn_http_plugin<F>(handler: F) -> TestPlugin
+    where
+        F: Fn(&serde_json::Value) -> serde_json::Value + Send + Sync + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind plugin");
+        let addr = listener.local_addr().expect("plugin local_addr");
+        let requests: PluginRequests = Arc::new(Mutex::new(Vec::new()));
+        let recorded = requests.clone();
+        let handler = Arc::new(handler);
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let recorded = recorded.clone();
+                let handler = handler.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    let header_end = loop {
+                        let n = match stream.read(&mut chunk).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => n,
+                        };
+                        buf.extend_from_slice(&chunk[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                        if buf.len() > 64 * 1024 {
+                            return;
+                        }
+                    };
+                    let header_text =
+                        String::from_utf8_lossy(&buf[..header_end]).to_ascii_lowercase();
+                    let content_length = header_text
+                        .lines()
+                        .find_map(|line| line.strip_prefix("content-length:"))
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    while buf.len() < header_end + content_length {
+                        let n = match stream.read(&mut chunk).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => n,
+                        };
+                        buf.extend_from_slice(&chunk[..n]);
+                    }
+                    let Ok(req) = serde_json::from_slice::<serde_json::Value>(
+                        &buf[header_end..header_end + content_length],
+                    ) else {
+                        return;
+                    };
+                    recorded
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(req.clone());
+                    let body = serde_json::to_vec(&handler(&req)).expect("plugin response JSON");
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(head.as_bytes()).await;
+                    let _ = stream.write_all(&body).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+        TestPlugin {
+            addr,
+            requests,
+            task,
+        }
+    }
+
+    /// 走真实 SSH 客户端完成 none 认证 + `tcpip-forward` + `exec`，返回仍打开
+    /// 的 SSH 句柄与 session channel（调用方负责读取或等注册完成后清理）。
+    async fn exec_ssh_tunnel(
+        port: u16,
+        proxy_port: u16,
+        command: String,
+    ) -> (client::Handle<AcceptAnyKey>, Channel<client::Msg>) {
+        let mut ssh = client::connect(client_config(), ("127.0.0.1", port), AcceptAnyKey)
+            .await
+            .expect("SSH 连接");
+        let auth = ssh.authenticate_none("v0").await.expect("none 认证");
+        assert!(matches!(auth, client::AuthResult::Success), "{auth:?}");
+        ssh.tcpip_forward("127.0.0.1", proxy_port as u32)
+            .await
+            .expect("tcpip-forward");
+        let channel = ssh
+            .channel_open_session()
+            .await
+            .expect("channel_open_session");
+        channel
+            .exec(true, command)
+            .await
+            .expect("exec tunnel command");
+        (ssh, channel)
+    }
+
+    /// 等 `run_tunnel` 把错误文案写到 channel 并 EOF，返回收到内容。
+    async fn read_channel_output(channel: Channel<client::Msg>) -> String {
+        let mut stream = channel.into_stream();
+        let mut out = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut out))
+            .await
+            .expect("读取 SSH channel 输出超时");
+        String::from_utf8_lossy(&out).into_owned()
+    }
+
+    fn unused_tcp_port() -> u16 {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind free port");
+        listener.local_addr().expect("free port addr").port()
+    }
+
+    fn http_plugin_cfg(name: &str, plugin: &TestPlugin, ops: &[&str]) -> HttpPluginConfig {
+        HttpPluginConfig {
+            name: name.into(),
+            addr: plugin.addr.to_string(),
+            path: "/handler".into(),
+            ops: ops.iter().map(|s| s.to_string()).collect(),
+            tls_verify: false,
+        }
+    }
+
+    async fn wait_until(timeout: Duration, mut cond: impl FnMut() -> bool) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if cond() {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    /// Round 21 security-rbac：只配了 Login 的 httpPlugins 必须能拦住 SSH 隧道。
+    ///
+    /// 回归：`run_tunnel` 以前只跑 NewProxy / CloseProxy，Login-only 插件拒绝
+    /// 所有登录时普通客户端被拒、SSH 隧道却照常注册。
+    #[tokio::test]
+    async fn ssh_login_plugin_reject_blocks_tunnel() {
+        let plugin = spawn_http_plugin(|_req| {
+            serde_json::json!({
+                "reject": true,
+                "reject_reason": PLUGIN_REJECT_REASON,
+                "unchange": true,
+                "content": null,
+            })
+        })
+        .await;
+        let (mut cfg, _, _) = ssh_test_gateway_cfg();
+        cfg.http_plugins = vec![http_plugin_cfg(
+            "ssh-login-gate",
+            &plugin,
+            &[plugin::OP_LOGIN],
+        )];
+        let registry = Arc::new(Registry::unlimited());
+        registry.set_plugins(Arc::new(
+            PluginManager::from_config(&cfg.http_plugins).expect("测试插件配置"),
+        ));
+        let (port, key_path, server) = start_gateway_with(cfg, registry.clone()).await;
+        let proxy_port = unused_tcp_port();
+
+        let (_ssh, channel) = exec_ssh_tunnel(
+            port,
+            proxy_port,
+            format!(
+                "tcp --remote_port {proxy_port} -u alice --token test-token --proxy_name ssh-login-reject"
+            ),
+        )
+        .await;
+        let output = read_channel_output(channel).await;
+        let requests = plugin.requests();
+        let client_count = registry.client_count();
+        server.abort();
+        let _ = std::fs::remove_file(&key_path);
+
+        assert!(
+            output.contains(PLUGIN_REJECT_REASON),
+            "被 Login 插件拒绝的 SSH 客户端应收到 reject_reason，实际输出：{output:?}"
+        );
+        assert_eq!(
+            requests.len(),
+            1,
+            "SSH 登录必须触发且只触发一次 Login 钩子（不应走到 NewProxy）：{requests:?}"
+        );
+        assert_eq!(requests[0]["op"], plugin::OP_LOGIN);
+        assert_eq!(requests[0]["content"]["user"], "alice");
+        assert_eq!(requests[0]["content"]["privilege_key"], "test-token");
+        assert!(requests[0]["content"]["timestamp"].as_i64().unwrap_or(0) > 0);
+        assert!(requests[0]["content"]["run_id"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()));
+        assert!(requests[0]["content"]["client_address"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("127.0.0.1:")));
+        assert_eq!(client_count, 0, "被 Login 插件拒绝后不能登记虚拟客户端");
+        assert!(
+            std::net::TcpListener::bind(("127.0.0.1", proxy_port)).is_ok(),
+            "被 Login 插件拒绝后不能占用远端端口"
+        );
+    }
+
+    /// Login 插件放行（unchange=true）时，token 模式 SSH 认证/注册不受影响。
+    #[tokio::test]
+    async fn ssh_login_plugin_allow_keeps_normal_token_auth() {
+        let plugin = spawn_http_plugin(|_req| {
+            serde_json::json!({
+                "reject": false,
+                "unchange": true,
+                "content": null,
+            })
+        })
+        .await;
+        let (mut cfg, _, _) = ssh_test_gateway_cfg();
+        cfg.http_plugins = vec![http_plugin_cfg(
+            "ssh-login-allow",
+            &plugin,
+            &[plugin::OP_LOGIN],
+        )];
+        let registry = Arc::new(Registry::unlimited());
+        registry.set_plugins(Arc::new(
+            PluginManager::from_config(&cfg.http_plugins).expect("测试插件配置"),
+        ));
+        let (port, key_path, server) = start_gateway_with(cfg, registry.clone()).await;
+        let proxy_port = unused_tcp_port();
+
+        let (_ssh, _channel) = exec_ssh_tunnel(
+            port,
+            proxy_port,
+            format!(
+                "tcp --remote_port {proxy_port} -u alice --token test-token --proxy_name ssh-login-allow"
+            ),
+        )
+        .await;
+        let registered = wait_until(Duration::from_secs(5), || {
+            registry
+                .clients()
+                .iter()
+                .any(|c| c.proxies.iter().any(|p| p == "alice.ssh-login-allow"))
+        })
+        .await;
+        let clients = registry.clients();
+        let requests = plugin.requests();
+        server.abort();
+        let _ = std::fs::remove_file(&key_path);
+
+        assert!(
+            registered,
+            "Login 插件放行时正常 SSH token 认证/注册不能被破坏"
+        );
+        assert_eq!(clients.len(), 1);
+        assert_eq!(clients[0].user, "alice");
+        assert_eq!(
+            clients[0].proxies,
+            vec!["alice.ssh-login-allow".to_string()]
+        );
+        assert_eq!(
+            requests.len(),
+            1,
+            "只订阅 Login 时不应该调用未订阅的 NewProxy 钩子：{requests:?}"
+        );
+        assert_eq!(requests[0]["op"], plugin::OP_LOGIN);
+        assert_eq!(requests[0]["content"]["user"], "alice");
+    }
+
+    /// Login 插件改写的 user / metas / run_id / client_id 必须在 RBAC、代理命名
+    /// 空间和后续 NewProxy 的 `user_info` 中全部生效。
+    #[tokio::test]
+    async fn ssh_login_plugin_rewrite_applies_to_rbac_identity_and_metas() {
+        let plugin = spawn_http_plugin(|req| {
+            if req["op"] == plugin::OP_LOGIN {
+                let mut content = req["content"].clone();
+                content["user"] = serde_json::json!("bob");
+                content["metas"] =
+                    serde_json::json!({"tenant": "rewritten", "via": "login-plugin"});
+                content["run_id"] = serde_json::json!("ssh-run-from-login-plugin");
+                content["client_id"] = serde_json::json!("ssh-client-from-login-plugin");
+                serde_json::json!({
+                    "reject": false,
+                    "reject_reason": "",
+                    "unchange": false,
+                    "content": content,
+                })
+            } else {
+                serde_json::json!({
+                    "reject": false,
+                    "reject_reason": "",
+                    "unchange": true,
+                    "content": null,
+                })
+            }
+        })
+        .await;
+        let (mut cfg, _, _) = ssh_test_gateway_cfg();
+        cfg.http_plugins = vec![http_plugin_cfg(
+            "ssh-login-rewrite",
+            &plugin,
+            &[plugin::OP_LOGIN, plugin::OP_NEW_PROXY],
+        )];
+        // alice 只允许 http；只有插件把身份改写成 bob，tcp 才可能通过 RBAC。
+        cfg.roles = vec![
+            RoleConfig {
+                name: "orig-alice-http-only".into(),
+                users: vec!["alice".into()],
+                allow_proxy_types: vec!["http".into()],
+                allow_visitors: true,
+                ..Default::default()
+            },
+            RoleConfig {
+                name: "rewritten-bob-tcp".into(),
+                users: vec!["bob".into()],
+                allow_proxy_types: vec!["tcp".into()],
+                allow_visitors: true,
+                ..Default::default()
+            },
+        ];
+        cfg.deny_unknown = true;
+        let registry = Arc::new(Registry::unlimited());
+        registry.set_plugins(Arc::new(
+            PluginManager::from_config(&cfg.http_plugins).expect("测试插件配置"),
+        ));
+        let (port, key_path, server) = start_gateway_with(cfg, registry.clone()).await;
+        let proxy_port = unused_tcp_port();
+
+        let (_ssh, _channel) = exec_ssh_tunnel(
+            port,
+            proxy_port,
+            format!(
+                "tcp --remote_port {proxy_port} -u alice --token test-token --proxy_name ssh-login-rewrite"
+            ),
+        )
+        .await;
+        let registered = wait_until(Duration::from_secs(5), || {
+            registry
+                .client("ssh-run-from-login-plugin")
+                .is_some_and(|c| c.proxy_count() > 0)
+        })
+        .await;
+        let clients = registry.clients();
+        let metas = registry
+            .client("ssh-run-from-login-plugin")
+            .map(|c| c.login_metas())
+            .unwrap_or_default();
+        let requests = plugin.requests();
+        server.abort();
+        let _ = std::fs::remove_file(&key_path);
+
+        assert!(
+            registered,
+            "Login 插件把 alice 改写成 bob 后，tcp 隧道应通过 bob 的 RBAC 并注册"
+        );
+        assert_eq!(clients.len(), 1, "只应登记一个虚拟客户端");
+        assert_eq!(
+            clients[0].user, "bob",
+            "ClientState / 面板身份必须用改写后的 user"
+        );
+        assert_eq!(
+            clients[0].run_id, "ssh-run-from-login-plugin",
+            "Login 插件改写的 run_id 必须生效"
+        );
+        assert_eq!(
+            clients[0].client_id, "ssh-client-from-login-plugin",
+            "Login 插件改写的 client_id 必须生效"
+        );
+        assert_eq!(
+            clients[0].proxies,
+            vec!["bob.ssh-login-rewrite".to_string()],
+            "代理命名空间必须用改写后的 user"
+        );
+        assert_eq!(metas.get("tenant").map(String::as_str), Some("rewritten"));
+        assert_eq!(metas.get("via").map(String::as_str), Some("login-plugin"));
+
+        assert_eq!(
+            requests.len(),
+            2,
+            "应依次收到 Login + NewProxy 两条插件请求：{requests:?}"
+        );
+        assert_eq!(requests[0]["op"], plugin::OP_LOGIN);
+        assert_eq!(
+            requests[0]["content"]["user"], "alice",
+            "Login 钩子应看到 SSH 认证得到的原始用户"
+        );
+        assert!(
+            requests[0]["content"]
+                .get("metas")
+                .is_none_or(|m| m.as_object().is_some_and(|o| o.is_empty())),
+            "初始 Login.metas 应为空（SSH 命令没有 metadatas 入口）：{requests:?}"
+        );
+        assert_eq!(requests[0]["content"]["privilege_key"], "test-token");
+        assert!(requests[0]["content"]["timestamp"].as_i64().unwrap_or(0) > 0);
+        assert!(requests[0]["content"]["run_id"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()));
+        assert!(requests[0]["content"]["client_address"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("127.0.0.1:")));
+
+        assert_eq!(requests[1]["op"], plugin::OP_NEW_PROXY);
+        assert_eq!(
+            requests[1]["content"]["user"]["user"], "bob",
+            "NewProxy.user_info 必须用改写后的 user"
+        );
+        assert_eq!(
+            requests[1]["content"]["user"]["run_id"], "ssh-run-from-login-plugin",
+            "NewProxy.user_info 必须用最终 run_id"
+        );
+        assert_eq!(
+            requests[1]["content"]["user"]["metas"],
+            serde_json::json!({"tenant": "rewritten", "via": "login-plugin"}),
+            "NewProxy.user_info 必须带改写后的 metas"
+        );
+    }
+
+    /// Login 插件把用户改写成更受限的角色后，RBAC 必须按改写后的角色重新判定。
+    #[tokio::test]
+    async fn ssh_login_plugin_rewrite_is_rechecked_against_rbac() {
+        let plugin = spawn_http_plugin(|req| {
+            if req["op"] == plugin::OP_LOGIN {
+                let mut content = req["content"].clone();
+                content["user"] = serde_json::json!("carol");
+                serde_json::json!({
+                    "reject": false,
+                    "reject_reason": "",
+                    "unchange": false,
+                    "content": content,
+                })
+            } else {
+                serde_json::json!({
+                    "reject": false,
+                    "reject_reason": "",
+                    "unchange": true,
+                    "content": null,
+                })
+            }
+        })
+        .await;
+        let (mut cfg, _, _) = ssh_test_gateway_cfg();
+        cfg.http_plugins = vec![http_plugin_cfg(
+            "ssh-login-restrict",
+            &plugin,
+            &[plugin::OP_LOGIN],
+        )];
+        cfg.roles = vec![
+            RoleConfig {
+                name: "alice-any".into(),
+                users: vec!["alice".into()],
+                allow_visitors: true,
+                ..Default::default()
+            },
+            RoleConfig {
+                name: "carol-http-only".into(),
+                users: vec!["carol".into()],
+                allow_proxy_types: vec!["http".into()],
+                allow_visitors: true,
+                ..Default::default()
+            },
+        ];
+        cfg.deny_unknown = true;
+        let registry = Arc::new(Registry::unlimited());
+        registry.set_plugins(Arc::new(
+            PluginManager::from_config(&cfg.http_plugins).expect("测试插件配置"),
+        ));
+        let (port, key_path, server) = start_gateway_with(cfg, registry.clone()).await;
+        let proxy_port = unused_tcp_port();
+
+        let (_ssh, channel) = exec_ssh_tunnel(
+            port,
+            proxy_port,
+            format!(
+                "tcp --remote_port {proxy_port} -u alice --token test-token --proxy_name ssh-login-restrict"
+            ),
+        )
+        .await;
+        let output = read_channel_output(channel).await;
+        let requests = plugin.requests();
+        let client_count = registry.client_count();
+        server.abort();
+        let _ = std::fs::remove_file(&key_path);
+
+        assert!(
+            output.contains("不允许注册 tcp 类型代理"),
+            "改写后的受限角色（carol 只允许 http）必须对 tcp 隧道生效，实际输出：{output:?}"
+        );
+        assert_eq!(
+            requests.len(),
+            1,
+            "RBAC 拒绝发生在 NewProxy 之前时不应有代理注册钩子：{requests:?}"
+        );
+        assert_eq!(requests[0]["op"], plugin::OP_LOGIN);
+        assert_eq!(client_count, 0, "RBAC 拒绝后不应留下虚拟客户端");
+        assert!(
+            std::net::TcpListener::bind(("127.0.0.1", proxy_port)).is_ok(),
+            "RBAC 拒绝后不应占用远端端口"
+        );
     }
 
     /// 回归：token 模式的空闲 none-auth SSH 会话不能在 setup 阶段挂 24h；
