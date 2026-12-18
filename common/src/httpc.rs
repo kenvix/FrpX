@@ -40,6 +40,15 @@ use crate::frp::tls::crypto_provider;
 /// 响应体上限，防止对端灌爆内存。
 const MAX_BODY: usize = 8 * 1024 * 1024;
 
+/// 单个响应头的上限（含结束标记），与 `http_relay::MAX_HEAD` 对齐。
+const MAX_RESPONSE_HEAD: usize = 64 * 1024;
+
+/// 最多跳过的 1xx 中间响应份数。
+///
+/// 正常只会遇到 0–2 份（`100 Continue` / `102 Processing` / `103 Early Hints`）；
+/// 宽上限用于防止恶意对端无限发 1xx 拖住解析（外层请求还有总 deadline）。
+const MAX_INTERIM_RESPONSES: usize = 64;
+
 /// 一次请求的可选项。
 #[derive(Debug, Clone, Default)]
 pub struct Options {
@@ -436,12 +445,7 @@ async fn connect_via_proxy(target: &Url, opts: &Options, deadline: Instant) -> R
         stream.write_all(req.as_bytes()).await?;
         stream.flush().await.ok();
         let head = read_until_headers_end(&mut stream).await?;
-        let status = head
-            .lines()
-            .next()
-            .and_then(|l| l.split_whitespace().nth(1))
-            .and_then(|s| s.parse::<u16>().ok())
-            .unwrap_or(0);
+        let status = status_code(&head).unwrap_or(0);
         if status != 200 {
             bail!("代理拒绝 CONNECT {connect_authority}：HTTP {status}");
         }
@@ -803,48 +807,109 @@ async fn read_all(mut stream: BoxStream) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-/// 只读到响应头结束（用于 CONNECT 的 200 响应）。
+/// 只读到**最终**响应头结束（用于 CONNECT 的 200 响应）。
+///
+/// 跳过 1xx 中间响应（101 除外）并在同一次调用里继续读下一份响应头；每份头
+/// 与累计跳过的份数都有上限，防止恶意代理无限发 1xx 拖住建连。
 async fn read_until_headers_end(stream: &mut BoxStream) -> Result<String> {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 1024];
+    let mut interim = 0usize;
     loop {
+        if let Some(sep) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            let head_len = sep + 4;
+            if head_len > MAX_RESPONSE_HEAD {
+                bail!("响应头 {head_len} 字节，超过上限 {MAX_RESPONSE_HEAD}");
+            }
+            let head = String::from_utf8_lossy(&buf[..sep]).to_string();
+            let status = status_code(&head).ok_or_else(|| {
+                anyhow!("响应状态行无法解析：{}", head.lines().next().unwrap_or(""))
+            })?;
+            if !is_interim_status(status) {
+                return Ok(head);
+            }
+            if interim >= MAX_INTERIM_RESPONSES {
+                bail!("1xx 中间响应超过 {MAX_INTERIM_RESPONSES} 份");
+            }
+            interim += 1;
+            buf.drain(..head_len);
+            continue;
+        }
+        if buf.len() >= MAX_RESPONSE_HEAD {
+            bail!("响应头超过 {MAX_RESPONSE_HEAD} 字节（未见到结束符）");
+        }
         let n = stream.read(&mut chunk).await?;
         if n == 0 {
-            break;
+            if interim > 0 {
+                bail!("收到 {interim} 份 1xx 中间响应后连接关闭，没有最终响应头");
+            }
+            bail!("读取响应头时连接提前关闭（已读 {} 字节）", buf.len());
         }
         buf.extend_from_slice(&chunk[..n]);
-        if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.len() > 64 * 1024 {
-            break;
-        }
     }
-    Ok(String::from_utf8_lossy(&buf).to_string())
 }
 
-/// 解析 HTTP 响应（headers + body，支持 chunked）。
-fn parse_response(raw: &[u8]) -> Result<Response> {
-    let sep = raw
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .ok_or_else(|| anyhow!("响应里没有头部结束标记"))?;
-    let head = String::from_utf8_lossy(&raw[..sep]).to_string();
-    let body_raw = &raw[sep + 4..];
+/// 1xx 中间响应（101 Switching Protocols 除外，它是最终的协议切换响应）。
+fn is_interim_status(status: u16) -> bool {
+    (100..200).contains(&status) && status != 101
+}
 
-    let status = head
-        .lines()
+/// 状态行取第 2 段并解析成状态码。
+fn status_code(head: &str) -> Option<u16> {
+    head.lines()
         .next()
         .and_then(|l| l.split_whitespace().nth(1))
         .and_then(|s| s.parse::<u16>().ok())
-        .ok_or_else(|| anyhow!("响应状态行无法解析：{}", head.lines().next().unwrap_or("")))?;
+}
 
-    let chunked = header(&head, "transfer-encoding")
-        .map(|v| v.to_ascii_lowercase().contains("chunked"))
-        .unwrap_or(false);
-    let body = if chunked {
-        decode_chunked(body_raw)?
-    } else {
-        body_raw.to_vec()
-    };
-    Ok(Response { status, body })
+/// 解析 HTTP 响应（headers + body，支持 chunked）。
+///
+/// 1xx 中间响应（101 除外）不是最终响应：RFC 9110 §15.2 允许最终响应之前有
+/// 多份 1xx（例如 103 Early Hints）。必须逐份跳过它们，并用**最终响应**的
+/// 头部判断 framing、取其后的 body。旧实现把第一份头当最终响应：103 之后的
+/// 200 被整体当成 body、状态码却是 103，OIDC / HTTP 插件 / CONNECT 全部失败。
+fn parse_response(raw: &[u8]) -> Result<Response> {
+    let mut rest = raw;
+    let mut interim = 0usize;
+    loop {
+        let sep = rest
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .ok_or_else(|| {
+                if interim == 0 {
+                    anyhow!("响应里没有头部结束标记")
+                } else {
+                    anyhow!("收到 {interim} 份 1xx 中间响应后没有最终响应头")
+                }
+            })?;
+        let head_len = sep + 4;
+        if head_len > MAX_RESPONSE_HEAD {
+            bail!("响应头 {head_len} 字节，超过上限 {MAX_RESPONSE_HEAD}");
+        }
+        let head = String::from_utf8_lossy(&rest[..sep]).to_string();
+        let status = status_code(&head)
+            .ok_or_else(|| anyhow!("响应状态行无法解析：{}", head.lines().next().unwrap_or("")))?;
+        let body_raw = &rest[head_len..];
+
+        if is_interim_status(status) {
+            if interim >= MAX_INTERIM_RESPONSES {
+                bail!("1xx 中间响应超过 {MAX_INTERIM_RESPONSES} 份");
+            }
+            interim += 1;
+            rest = body_raw;
+            continue;
+        }
+
+        let chunked = header(&head, "transfer-encoding")
+            .map(|v| v.to_ascii_lowercase().contains("chunked"))
+            .unwrap_or(false);
+        let body = if chunked {
+            decode_chunked(body_raw)?
+        } else {
+            body_raw.to_vec()
+        };
+        return Ok(Response { status, body });
+    }
 }
 
 fn header(head: &str, name: &str) -> Option<String> {
@@ -1298,6 +1363,81 @@ mod tests {
     #[test]
     fn 缺头部结束标记时报错() {
         assert!(parse_response(b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n").is_err());
+    }
+
+    /// Round 24 common-http-runtime F1：1xx（101 除外）是中间响应，必须跳过，
+    /// 且 framing / body 只看最终响应。旧实现返回第一份 103 并把后续 200 当 body。
+    #[test]
+    fn round24_响应解析跳过_1xx_并用最终响应定帧() {
+        // 100 + 103（故意带冲突/错误的 framing 头）之后才是最终 200 + chunked。
+        // 若沿用 103 的 `Transfer-Encoding: chunked` 去解最终 body 就会报错；
+        // 若按 103 的 `Content-Length: 99` 读，body 也会错。
+        let raw = b"HTTP/1.1 100 Continue\r\n\r\n\
+                    HTTP/1.1 103 Early Hints\r\n\
+                    Link: </app.js>; rel=preload\r\n\
+                    Content-Length: 99\r\n\
+                    Transfer-Encoding: chunked\r\n\r\n\
+                    HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                    Transfer-Encoding: chunked\r\n\r\n\
+                    3\r\n{\"a\r\n4\r\n\":1}\r\n0\r\n\r\n";
+        let r = parse_response(raw).unwrap();
+        assert_eq!(r.status, 200);
+        assert_eq!(r.body, b"{\"a\":1}");
+        assert_eq!(r.json().unwrap(), serde_json::json!({"a": 1}));
+
+        // 最终 200 不是 chunked（103 却声称 chunked）：body 必须原样是最终头之后的内容。
+        let raw = b"HTTP/1.1 103 Early Hints\r\nTransfer-Encoding: chunked\r\n\r\n\
+                    HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                    Content-Length: 14\r\n\r\n{\"jwks_uri\":1}";
+        let r = parse_response(raw).unwrap();
+        assert_eq!(r.status, 200);
+        assert_eq!(r.body, br#"{"jwks_uri":1}"#);
+    }
+
+    /// 101 Switching Protocols 是最终的协议切换响应，不能在它之后继续等下一份
+    /// HTTP 响应头（否则会把升级后的裸字节当成响应头解析）。
+    #[test]
+    fn round24_响应解析把_101_当最终响应() {
+        let raw = b"HTTP/1.1 101 Switching Protocols\r\n\
+                    Upgrade: websocket\r\nConnection: Upgrade\r\n\r\nraw-bytes";
+        let r = parse_response(raw).unwrap();
+        assert_eq!(r.status, 101);
+        assert_eq!(r.body, b"raw-bytes");
+
+        // 1xx 之后出现 101：停在 101，后续字节全算 body。
+        let raw = b"HTTP/1.1 103 Early Hints\r\nLink: </a>\r\n\r\n\
+                    HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\nframe";
+        let r = parse_response(raw).unwrap();
+        assert_eq!(r.status, 101);
+        assert_eq!(r.body, b"frame");
+    }
+
+    /// 跳过 1xx 必须有界：超过上限就报错；全部是 1xx、没有最终响应也要报错
+    /// （不能把最后一份 1xx 悄悄当最终响应，也不能无限循环）。
+    #[test]
+    fn round24_响应解析_1xx_有界且缺最终响应时报错() {
+        let mut raw = Vec::new();
+        for _ in 0..=MAX_INTERIM_RESPONSES {
+            raw.extend_from_slice(b"HTTP/1.1 103 Early Hints\r\nLink: </a>\r\n\r\n");
+        }
+        raw.extend_from_slice(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}");
+        let err = parse_response(&raw).unwrap_err().to_string();
+        assert!(
+            err.contains("1xx") && err.contains("超过"),
+            "超过上限应报 1xx 数量错误：{err}"
+        );
+
+        let only_interim = b"HTTP/1.1 103 Early Hints\r\nLink: </a>; rel=preload\r\n\r\n";
+        let err = parse_response(only_interim).unwrap_err().to_string();
+        assert!(err.contains("没有最终响应"), "{err}");
+
+        // 单份响应头超过 64 KiB 也拒绝（与 server vhost 的 MAX_HEAD 一致）。
+        let mut huge = b"HTTP/1.1 200 OK\r\nX-Pad: ".to_vec();
+        let pad = vec![b'a'; MAX_RESPONSE_HEAD];
+        huge.extend_from_slice(&pad);
+        huge.extend_from_slice(b"\r\n\r\n");
+        let err = parse_response(&huge).unwrap_err().to_string();
+        assert!(err.contains("超过上限"), "{err}");
     }
 
     /// 坏掉的 chunked 要报错，不能悄悄丢掉后半截（那样 JSON 会莫名其妙残缺）。
@@ -2171,5 +2311,205 @@ mod tests {
             "{}",
             cap.request_head
         );
+    }
+
+    // ------------------------------------------------------------------
+    // Round 24 common-http-runtime F1：httpc 的 1xx 中间响应
+    // ------------------------------------------------------------------
+
+    /// 真实 TCP 回归（审计的 103→200 JSON 探针）：`get` 必须跳过 103、返回
+    /// 最终 200 与 JSON body；103 上故意塞入错误的 CL/TE，确认最终头定帧。
+    #[tokio::test]
+    async fn round24_get_跳过_103_返回最终_200_json() {
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let head = read_request_head(&mut s).await;
+            assert!(
+                head.starts_with("GET /.well-known/openid-configuration HTTP/1.1\r\n"),
+                "{head}"
+            );
+            s.write_all(
+                b"HTTP/1.1 103 Early Hints\r\n\
+                  Link: </app.js>; rel=preload\r\n\
+                  Content-Length: 99\r\n\
+                  Transfer-Encoding: chunked\r\n\r\n\
+                  HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                  Content-Length: 14\r\nConnection: close\r\n\r\n{\"jwks_uri\":1}",
+            )
+            .await
+            .unwrap();
+            s.shutdown().await.ok();
+        });
+
+        let opts = Options {
+            timeout_secs: 5,
+            ..Default::default()
+        };
+        let resp = tokio::time::timeout(
+            Duration::from_secs(8),
+            get(
+                &format!("http://127.0.0.1:{port}/.well-known/openid-configuration"),
+                &[],
+                &opts,
+            ),
+        )
+        .await
+        .expect("请求不应超时")
+        .expect("103 之后应返回最终 200，而不是 103");
+        assert_eq!(resp.status, 200, "103 不能被当成最终状态码");
+        assert_eq!(resp.body, br#"{"jwks_uri":1}"#);
+        assert_eq!(resp.json().unwrap()["jwks_uri"], 1);
+        server.await.unwrap();
+    }
+
+    /// 真实 TLS 回归：HTTP CONNECT 代理先回 103 Early Hints 再回 200
+    /// Connection established，隧道必须照常建立、内层 HTTPS 请求成功。
+    #[tokio::test]
+    async fn round24_connect_代理先回_103_再回_200_时隧道仍建立() {
+        use tokio::net::TcpListener;
+
+        let (cfg, ca_pem) = tls_server_material(&["127.0.0.1"]);
+        let ca = TempPem::new("connect-103", &ca_pem);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_port = listener.local_addr().unwrap().port();
+        let target_port = proxy_port;
+        let acceptor = tokio_rustls::TlsAcceptor::from(cfg);
+        let server = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let connect_head = read_request_head(&mut s).await;
+            assert!(
+                connect_head.starts_with(&format!("CONNECT 127.0.0.1:{target_port} HTTP/1.1\r\n")),
+                "{connect_head}"
+            );
+            s.write_all(
+                b"HTTP/1.1 103 Early Hints\r\nLink: </x>; rel=preload\r\n\r\n\
+                  HTTP/1.1 200 Connection established\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            s.flush().await.ok();
+            let mut tls = acceptor
+                .accept(s)
+                .await
+                .expect("CONNECT 收到最终 200 后，隧道内 TLS 握手应成功");
+            let inner = read_request_head(&mut tls).await;
+            tls.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                .await
+                .unwrap();
+            tls.shutdown().await.ok();
+            inner
+        });
+
+        let opts = Options {
+            trusted_ca_file: ca.path_string(),
+            proxy_url: format!("http://127.0.0.1:{proxy_port}"),
+            timeout_secs: 5,
+            ..Default::default()
+        };
+        let resp = tokio::time::timeout(
+            Duration::from_secs(8),
+            get(
+                &format!("https://127.0.0.1:{target_port}/token"),
+                &[],
+                &opts,
+            ),
+        )
+        .await
+        .expect("请求不应超时")
+        .expect("CONNECT 代理的 103 之后应继续等到最终 200，并成功进入 TLS 隧道");
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.body, b"{}");
+        let inner = server.await.unwrap();
+        assert!(inner.starts_with("GET /token HTTP/1.1\r\n"), "{inner}");
+    }
+
+    /// `read_until_headers_end`（CONNECT 用）必须跳过 1xx、只返回最终头；
+    /// 无论 1xx / 最终头如何分片到达。
+    #[tokio::test]
+    async fn round24_connect_头读取跳过_1xx_只返回最终头() {
+        let (mut peer, srv) = tokio::io::duplex(4096);
+        let mut stream: BoxStream = Box::pin(srv);
+        let writer = tokio::spawn(async move {
+            for chunk in [
+                &b"HTTP/1.1 100 Continue\r\n\r\n"[..],
+                &b"HTTP/1.1 103 Early Hints\r\nLink: </a>; rel=preload\r\n"[..],
+                &b"\r\nHTTP/1.1 200 Connection established\r\nProxy-Agent: t\r\n\r\n"[..],
+            ] {
+                peer.write_all(chunk).await.unwrap();
+                peer.flush().await.unwrap();
+                tokio::task::yield_now().await;
+            }
+            peer
+        });
+        let head =
+            tokio::time::timeout(Duration::from_secs(5), read_until_headers_end(&mut stream))
+                .await
+                .expect("不应挂起")
+                .expect("应跳过 1xx 并返回最终 200 头");
+        assert!(
+            head.starts_with("HTTP/1.1 200 Connection established\r\n"),
+            "{head}"
+        );
+        assert!(head.ends_with("Proxy-Agent: t"), "{head}");
+        assert!(!head.contains("103") && !head.contains("100"), "{head}");
+        let _keep_alive = writer.await.unwrap();
+    }
+
+    /// `read_until_headers_end` 的 1xx 份数与单头大小都有上限：恶意代理不能
+    /// 无限发 1xx 或一个永不结束的超长头拖住 CONNECT；只有 1xx 就 EOF 也报错。
+    #[tokio::test]
+    async fn round24_connect_头读取_1xx_与头大小有上限() {
+        // 1xx 份数超过 MAX_INTERIM_RESPONSES：报错而不是继续读。
+        let mut raw = Vec::new();
+        for _ in 0..=MAX_INTERIM_RESPONSES {
+            raw.extend_from_slice(b"HTTP/1.1 103 Early Hints\r\n\r\n");
+        }
+        raw.extend_from_slice(b"HTTP/1.1 200 OK\r\n\r\n");
+        let (mut peer, srv) = tokio::io::duplex(64 * 1024);
+        let mut stream: BoxStream = Box::pin(srv);
+        let writer = tokio::spawn(async move {
+            let _ = peer.write_all(&raw).await;
+            peer
+        });
+        let err = tokio::time::timeout(Duration::from_secs(5), read_until_headers_end(&mut stream))
+            .await
+            .expect("1xx 超限应快速报错，不能挂起")
+            .expect_err("1xx 份数超限必须报错");
+        assert!(err.to_string().contains("1xx"), "{err:#}");
+        let _keep_alive = writer.await.unwrap();
+
+        // 没有头结束符且超过 64 KiB：报错，不能无限读。
+        let (mut peer, srv) = tokio::io::duplex(256 * 1024);
+        let mut stream: BoxStream = Box::pin(srv);
+        let writer = tokio::spawn(async move {
+            let _ = peer.write_all(&vec![b'A'; MAX_RESPONSE_HEAD + 8]).await;
+            peer
+        });
+        let err = tokio::time::timeout(Duration::from_secs(5), read_until_headers_end(&mut stream))
+            .await
+            .expect("超长头应快速报错，不能挂起")
+            .expect_err("超过 64 KiB 的响应头必须报错");
+        assert!(err.to_string().contains("超过"), "{err:#}");
+        let _keep_alive = writer.await.unwrap();
+
+        // 只有 103 就 EOF：报错并说明没有最终响应头。
+        let (mut peer, srv) = tokio::io::duplex(4096);
+        let mut stream: BoxStream = Box::pin(srv);
+        let writer = tokio::spawn(async move {
+            let _ = peer
+                .write_all(b"HTTP/1.1 103 Early Hints\r\nLink: </a>\r\n\r\n")
+                .await;
+            drop(peer);
+        });
+        let err = tokio::time::timeout(Duration::from_secs(5), read_until_headers_end(&mut stream))
+            .await
+            .expect("EOF 应快速返回")
+            .expect_err("只有 1xx、没有最终响应头必须报错");
+        assert!(err.to_string().contains("没有最终响应"), "{err:#}");
+        writer.await.unwrap();
     }
 }

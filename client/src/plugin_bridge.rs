@@ -398,7 +398,7 @@ impl Bridge {
                 let Some(resp_lines) = resp_head else {
                     bail!("上游 {} 在返回任何响应之前就关闭了连接", self.local_addr);
                 };
-                let r = HeadParts::parse(&resp_lines)?;
+                let mut r = HeadParts::parse(&resp_lines)?;
 
                 // **上游响应 framing 校验**（Round 23 client-plugins-web finding2）。
                 //
@@ -436,8 +436,20 @@ impl Bridge {
 
                 let code = r.start_token(1).unwrap_or("");
                 // 1xx 中间响应（103 Early Hints / 102 Processing）不是最终
-                // 响应：原样转给客户端后继续等同一上游的下一份响应头。
+                // 响应：转发给客户端后继续等同一上游的下一份响应头。
+                //
+                // Round 24 common-http-runtime 观测：此前这里直接
+                // `write_all(&r.to_bytes())`，绕过了下面的 `strip_hop_by_hop`
+                // —— 上游 1xx 上的 `Connection: close, X-Hop`、点名的 `X-Hop`、
+                // 以及 1xx 不允许出现的 `Content-Length` / `Transfer-Encoding`
+                // 全都原样泄漏给访客（server vhost 的 1xx 路径已剥）。
+                // 与 server 路径 / RFC 9110 §15.2 / Go 的 `excludedHeadersNoBody`
+                // 对齐：1xx 无正文，先剥逐跳头，再删这两个 framing 头。
+                // （101 是协议切换的**最终**响应，走下面正常响应路径。）
                 if code.starts_with('1') && code != "101" {
+                    nfrp_common::http_relay::strip_hop_by_hop(&mut r);
+                    r.remove("content-length");
+                    r.remove("transfer-encoding");
                     io.stream.write_all(&r.to_bytes()).await?;
                     io.stream.flush().await?;
                     continue;
@@ -2519,6 +2531,80 @@ mod tests {
             "上游该收到明文原样"
         );
         assert_eq!(out, b"raw-bytes-not-http", "回程也要原样");
+    }
+
+    /// Round 24 common-http-runtime 附加观测：客户端桥接转发 1xx 时也必须像
+    /// server vhost 那样先剥逐跳头、删掉 1xx 不允许的 framing 头，再写出去。
+    ///
+    /// 旧实现直接 `write_all(&r.to_bytes())`：`Connection: close, X-Secret`、
+    /// 被点名的 `X-Secret`、`Content-Length: 99`、`Transfer-Encoding: chunked`
+    /// 全部原样到达访客；访客还可能因 `Connection: close` 提前关连接。
+    /// 同时确认 103 之后的最终 200 与响应体仍完整送达。
+    #[tokio::test]
+    async fn round24_客户端转发_1xx_剥掉逐跳头与_framing_头() {
+        const REPLY: &[u8] = b"HTTP/1.1 103 Early Hints\r\n\
+            Link: </style.css>; rel=preload\r\n\
+            Connection: close, X-Secret\r\n\
+            X-Secret: leak\r\n\
+            Content-Length: 99\r\n\
+            Transfer-Encoding: chunked\r\n\r\n\
+            HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+
+        let (up, got) = fake_upstream(REPLY).await;
+        let b = Bridge::http2http(cfg_to(up)).unwrap();
+        let (out, r) = drive(
+            b,
+            b"GET /one HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        r.expect("1xx 之后的最终 200 应正常转发并收尾");
+        let text = String::from_utf8(out).expect("响应应是 UTF-8");
+        let (interim, rest) = text
+            .split_once("\r\n\r\n")
+            .unwrap_or_else(|| panic!("响应头不完整：{text:?}"));
+        assert!(
+            interim.starts_with("HTTP/1.1 103 Early Hints\r\n"),
+            "103 的状态行应原样到达访客：{text:?}"
+        );
+        assert!(
+            interim.ends_with("Link: </style.css>; rel=preload"),
+            "103 的 Link 头必须转发：{interim:?}"
+        );
+        let low = interim.to_ascii_lowercase();
+        for banned in [
+            "\r\nconnection:",
+            "\r\nx-secret:",
+            "\r\ncontent-length:",
+            "\r\ntransfer-encoding:",
+        ] {
+            assert!(
+                !low.contains(banned),
+                "1xx 不应带逐跳头 / framing 头 {banned:?}：{interim:?}"
+            );
+        }
+        assert!(
+            !low.contains("leak") && !low.contains("close"),
+            "被 Connection 点名的头与 close 不应出现在 1xx 上：{interim:?}"
+        );
+        let rest_low = rest.to_ascii_lowercase();
+        assert!(
+            rest_low.starts_with("http/1.1 200 ok\r\n"),
+            "103 之后必须继续转发真正的最终 200：{text:?}"
+        );
+        assert!(
+            rest_low.ends_with("\r\n\r\nok"),
+            "最终响应体必须完整到达访客：{text:?}"
+        );
+        // 最终 200 的 framing 仍按原样（唯一 CL=2）转发，body 是 `ok`。
+        assert!(rest_low.contains("\r\ncontent-length: 2\r\n"), "{text:?}");
+        let req = tokio::time::timeout(TIMEOUT, got)
+            .await
+            .expect("上游没收到请求")
+            .expect("假上游任务 panic");
+        assert!(
+            String::from_utf8_lossy(&req).starts_with("GET /one HTTP/1.1\r\n"),
+            "上游应收到访客请求"
+        );
     }
 
     // ---- 一个"永远不返回证书"的解析器，只为把 ServerConfig 造出来 ----
