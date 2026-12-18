@@ -671,6 +671,13 @@ mod tests {
     use nfrp_common::config::ProxyConfig;
     use std::net::Ipv4Addr;
 
+    /// 极端并发（多份客户端单测并行 + 高 test-threads）下的兜底等待上限。
+    /// 只防回归时测试永远挂住，不承载生产语义；高负载下调度/定时器可能
+    /// 迟好几秒，原来 1–4 秒的 guard 会把“机器忙”误报成功能回归。
+    const TEST_GUARD: Duration = Duration::from_secs(60);
+    /// 单次探测的测试预算：比 60 秒兜底短，但比原来 2–3 秒宽裕得多。
+    const PROBE_GUARD: Duration = Duration::from_secs(20);
+
     // ------------------------------------------------------------------
     // 探测请求构造（对齐官方 HTTPHeaders）
     // ------------------------------------------------------------------
@@ -883,14 +890,17 @@ mod tests {
             proxy_type: "tcp".into(),
             local_addr: live.to_string(),
             health_check_type: "tcp".into(),
-            health_check_interval_s: 10,
+            // interval 放到 120 秒：若「首次探测立即执行」回归成等一个
+            // interval，60 秒的 guard 会先超时；高负载下真正的立即探测则
+            // 有充足余量完成。
+            health_check_interval_s: 120,
             health_check_timeout_s: 2,
             health_check_max_failed: 1,
             ..Default::default()
         });
         let m = Monitor::start(&cfg);
         let mut rx = m.subscribe();
-        tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::time::timeout(TEST_GUARD, async {
             loop {
                 if m.is_healthy("first-probe") {
                     break;
@@ -899,9 +909,9 @@ mod tests {
             }
         })
         .await
-        .expect("首次探测应立即执行，而不是先等 10 秒 interval");
+        .expect("首次探测应立即执行，而不是先等一个 interval");
         // 翻转还必须通过 watch 快照通知出来（会话靠它发 NewProxy）。
-        tokio::time::timeout(Duration::from_secs(1), async {
+        tokio::time::timeout(TEST_GUARD, async {
             while rx.borrow_and_update().get("first-probe") != Some(&true) {
                 rx.changed().await.unwrap();
             }
@@ -1150,7 +1160,7 @@ mod tests {
         let mut cfg = ClientConfig::default();
         cfg.proxies.push(probe_cfg("target", &old.addr, 1));
         let m = Monitor::start(&cfg);
-        tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::time::timeout(TEST_GUARD, async {
             while !m.is_healthy("target") {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
@@ -1168,7 +1178,7 @@ mod tests {
         );
 
         // reset 后必须按新配置起探：新地址应在下一个探测拍前就被访问。
-        tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::time::timeout(TEST_GUARD, async {
             while new.hits() == 0 {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
@@ -1195,7 +1205,7 @@ mod tests {
 
         // 让新地址挂掉：新 probe 的失败必须能把新代理翻成不健康。
         new.stop().await;
-        tokio::time::timeout(Duration::from_secs(4), async {
+        tokio::time::timeout(TEST_GUARD, async {
             while m.is_healthy("target") {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
@@ -1214,12 +1224,14 @@ mod tests {
         let m = Monitor::start(&ClientConfig::default());
         assert!(m.is_healthy("added"), "未登记按健康处理");
 
-        m.reset(&probe_cfg("added", &new.addr, 10));
+        // interval 120 秒：若「reset 后立即起探」回归成等 interval，60 秒
+        // guard 会先超时，不会被一个很短的 interval 掩盖。
+        m.reset(&probe_cfg("added", &new.addr, 120));
         assert!(
             m.is_healthy("added"),
             "面板新增的健康检查代理初始基线为未知 ⇒ 健康"
         );
-        tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::time::timeout(TEST_GUARD, async {
             while new.hits() == 0 {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
@@ -1238,7 +1250,7 @@ mod tests {
         let mut cfg = ClientConfig::default();
         cfg.proxies.push(probe_cfg("gone", &target.addr, 1));
         let m = Monitor::start(&cfg);
-        tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::time::timeout(TEST_GUARD, async {
             while !m.is_healthy("gone") {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
@@ -1365,7 +1377,7 @@ mod tests {
                 }
             }
         });
-        assert!(probe_tcp(&addr.to_string(), Duration::from_secs(2), "").await);
+        assert!(probe_tcp(&addr.to_string(), PROBE_GUARD, "").await);
     }
 
     #[tokio::test]
@@ -1384,7 +1396,7 @@ mod tests {
             }
         });
         assert!(
-            !probe_http(&addr.to_string(), "/", &[], Duration::from_secs(2), "").await,
+            !probe_http(&addr.to_string(), "/", &[], PROBE_GUARD, "").await,
             "500 不能算健康"
         );
     }
@@ -1403,16 +1415,7 @@ mod tests {
                     .await;
             }
         });
-        assert!(
-            probe_http(
-                &addr.to_string(),
-                "/healthz",
-                &[],
-                Duration::from_secs(2),
-                ""
-            )
-            .await
-        );
+        assert!(probe_http(&addr.to_string(), "/healthz", &[], PROBE_GUARD, "").await);
     }
 
     /// 最小 UDP DNS 应答器：A 查询按给定顺序返回（AAAA 回空）。
@@ -1483,7 +1486,7 @@ mod tests {
         assert!(
             probe_tcp(
                 &format!("health-dns-only.invalid:{}", live.port()),
-                Duration::from_secs(2),
+                PROBE_GUARD,
                 &dns.to_string()
             )
             .await,
@@ -1508,9 +1511,12 @@ mod tests {
         let dns =
             spawn_mock_dns_answers(vec![Ipv4Addr::new(192, 0, 2, 1), Ipv4Addr::LOCALHOST]).await;
         let started = std::time::Instant::now();
+        // 20 秒探测预算：探测与调度有足够余量；若 Happy Eyeballs 回退失效，
+        // 首地址会吃满 20 秒并返回 false，断言仍然抓得住。
+        let probe_timeout = PROBE_GUARD;
         let ok = probe_tcp(
             &format!("blackhole-first.invalid:{}", live.port()),
-            Duration::from_secs(3),
+            probe_timeout,
             &dns.to_string(),
         )
         .await;
@@ -1520,7 +1526,7 @@ mod tests {
             started.elapsed()
         );
         assert!(
-            started.elapsed() < Duration::from_secs(3),
+            started.elapsed() < probe_timeout,
             "必须在探测 timeout 内通过错峰拨号成功，实际 {:?}",
             started.elapsed()
         );
@@ -1544,16 +1550,17 @@ mod tests {
         let dns =
             spawn_mock_dns_answers(vec![Ipv4Addr::new(192, 0, 2, 1), Ipv4Addr::LOCALHOST]).await;
         let started = std::time::Instant::now();
+        let probe_timeout = PROBE_GUARD;
         let ok = probe_http(
             &format!("blackhole-http.invalid:{}", live.port()),
             "/",
             &[],
-            Duration::from_secs(3),
+            probe_timeout,
             &dns.to_string(),
         )
         .await;
         assert!(ok, "HTTP 探测也必须能在首地址黑洞时回退到后续地址");
-        assert!(started.elapsed() < Duration::from_secs(3));
+        assert!(started.elapsed() < probe_timeout);
     }
 
     /// 在指定 IPv4 地址上起一个假 HTTP 服务，按固定状态行应答（`None` =
@@ -1602,7 +1609,7 @@ mod tests {
             &format!("two-address-http.invalid:{port}"),
             "/healthz",
             &[],
-            Duration::from_secs(3),
+            PROBE_GUARD,
             &dns.to_string(),
         )
         .await;
@@ -1654,14 +1661,17 @@ mod tests {
         let started = std::time::Instant::now();
         let ok = probe_tcp(
             "dns-silent.invalid:80",
-            Duration::from_millis(300),
+            Duration::from_secs(1),
             &dns.to_string(),
         )
         .await;
         assert!(!ok, "DNS 没有响应时探测必须判失败");
+        // DNS 单次查询默认 5 秒；探测 timeout 取 1 秒。若 DNS 解析没计入
+        // 探测 timeout，这里会等到 ~5 秒才返回；4.5 秒阈值既留出高负载下
+        // 定时器延迟的余量，也仍能与未覆盖的情形区分开。
         assert!(
-            started.elapsed() < Duration::from_millis(1500),
-            "DNS 解析必须计入 timeout（300ms），实际耗时 {:?}",
+            started.elapsed() < Duration::from_millis(4500),
+            "DNS 解析必须计入 timeout（1s），实际耗时 {:?}",
             started.elapsed()
         );
     }

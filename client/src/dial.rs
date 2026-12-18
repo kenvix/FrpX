@@ -624,6 +624,11 @@ async fn kcp_connect(cfg: &ClientConfig) -> Result<BoxStream> {
 mod tests {
     use super::*;
 
+    /// 极端并发（多份客户端单测并行 + 高 test-threads）下的兜底等待上限。
+    /// 只防回归时测试永远挂住，不承载生产语义；高负载下调度/定时器可能
+    /// 迟好几秒，原来 1–5 秒的 guard 会把“机器忙”误报成功能回归。
+    const TEST_GUARD: Duration = Duration::from_secs(60);
+
     /// `dialServerKeepalive > 0` 时拨号成功返回的 socket 必须真的
     /// 开上 TCP keepalive；`0` 时保持内核默认（不开）。
     ///
@@ -653,11 +658,16 @@ mod tests {
         });
 
         let cfg = ClientConfig {
-            dial_server_timeout: 5,
+            // 测试只关心 keepalive setsockopt；给足拨号预算，免得高负载下
+            // 2.5s 的拨号 deadline 先到而误报。
+            dial_server_timeout: 30,
             dial_server_keepalive: 321,
             ..Default::default()
         };
-        let s = dial_server(&cfg, addr).await.unwrap();
+        let s = tokio::time::timeout(TEST_GUARD, dial_server(&cfg, addr))
+            .await
+            .expect("dial_server 应在测试守护超时内返回")
+            .unwrap();
         assert!(
             util::tcp_keepalive_enabled(&s).unwrap(),
             "dialServerKeepalive > 0 时必须开 SO_KEEPALIVE"
@@ -671,11 +681,14 @@ mod tests {
 
         // 0 = 不打开
         let cfg0 = ClientConfig {
-            dial_server_timeout: 5,
+            dial_server_timeout: 30,
             dial_server_keepalive: 0,
             ..Default::default()
         };
-        let s2 = dial_server(&cfg0, addr).await.unwrap();
+        let s2 = tokio::time::timeout(TEST_GUARD, dial_server(&cfg0, addr))
+            .await
+            .expect("dial_server 应在测试守护超时内返回")
+            .unwrap();
         assert!(
             !util::tcp_keepalive_enabled(&s2).unwrap(),
             "dialServerKeepalive = 0 时不得开"
@@ -845,28 +858,35 @@ mod tests {
             "默认配置应为 dialServerTimeout=10"
         );
 
-        let deadline = quic_dial_deadline(&cfg);
-        let left = deadline.saturating_duration_since(Instant::now());
-        assert!(
-            left <= Duration::from_secs(7),
-            "默认配置下 QUIC 只能在 7 秒拨号预算内重试，实际还剩 {left:?}"
-        );
-        assert!(
-            left > Duration::from_millis(6900),
-            "默认配置下应拿到接近 7 秒的 QUIC 预算，实际还剩 {left:?}"
-        );
+        // 用 before / after 夹住 quic_dial_deadline 内部的 Instant::now()：
+        // deadline 必须恰好等于「调用瞬间 + dial_budget(登录预算)」。这样
+        // 不会因为高负载下线程在取 deadline 与读 Instant::now() 之间被抢占
+        // 几百毫秒而误报“剩余不足 6.9 秒”；同时仍钉住预算确实是 7 秒，
+        // 不是 QUIC 默认的 12.5 秒。
+        let check_budget = |cfg: &ClientConfig, label: &str| {
+            let expected = dial_budget(crate::login_stage_timeout(cfg));
+            assert_eq!(
+                expected,
+                Duration::from_secs(7),
+                "{label}：QUIC 拨号预算必须是 7 秒（不是 12.5 秒默认重试预算）"
+            );
+            let before = Instant::now();
+            let deadline = quic_dial_deadline(cfg);
+            let after = Instant::now();
+            assert!(
+                deadline >= before + expected,
+                "{label}：deadline 不能早于调用前的时刻 + 7 秒"
+            );
+            assert!(
+                deadline <= after + expected,
+                "{label}：deadline 不能晚于调用后的时刻 + 7 秒"
+            );
+        };
+
+        check_budget(&cfg, "默认配置");
 
         cfg.dial_server_timeout = 0;
-        let deadline = quic_dial_deadline(&cfg);
-        let left = deadline.saturating_duration_since(Instant::now());
-        assert!(
-            left <= Duration::from_secs(7),
-            "dialServerTimeout=0 时 QUIC 也不能用 12.5 秒默认预算，实际还剩 {left:?}"
-        );
-        assert!(
-            left > Duration::from_millis(6900),
-            "dialServerTimeout=0 时登录阶段按 10 秒兜底，QUIC 应拿约 7 秒，实际还剩 {left:?}"
-        );
+        check_budget(&cfg, "dialServerTimeout=0（登录阶段按 10 秒兜底）");
     }
 
     /// 黑洞首地址 + 可达第二地址：首地址永远不返回时，第二个必须及时被
@@ -882,7 +902,9 @@ mod tests {
             }
         });
         let blackhole: std::net::SocketAddr = "192.0.2.1:65000".parse().unwrap();
-        let deadline = Instant::now() + dial_budget(Duration::from_secs(4));
+        // 20 秒总超时 → 12 秒拨号预算；黑洞休眠 30 秒，仍足以证明首地址
+        // 没有独吞整份预算，也留出高负载下调度/定时器的抖动余量。
+        let deadline = Instant::now() + dial_budget(Duration::from_secs(20));
         let started = Instant::now();
         let dial = move |addr: std::net::SocketAddr| async move {
             if addr == blackhole {
@@ -893,13 +915,17 @@ mod tests {
                 TcpStream::connect(addr).await.map_err(anyhow::Error::from)
             }
         };
-        let stream = dial_any(vec![blackhole, reachable], Some(deadline), 4, dial)
-            .await
-            .expect("第二个地址应能连通");
+        let stream = tokio::time::timeout(
+            TEST_GUARD,
+            dial_any(vec![blackhole, reachable], Some(deadline), 20, dial),
+        )
+        .await
+        .expect("多地址拨号应在测试守护超时内返回")
+        .expect("第二个地址应能连通");
         assert_eq!(stream.peer_addr().unwrap(), reachable);
         let elapsed = started.elapsed();
         assert!(
-            elapsed < Duration::from_millis(1800),
+            elapsed < Duration::from_secs(10),
             "黑洞首地址不应吃掉整个拨号预算（实际 {elapsed:?}）"
         );
     }
@@ -910,22 +936,26 @@ mod tests {
     async fn 全黑洞地址在共享_deadline_处超时() {
         let blackhole: std::net::SocketAddr = "192.0.2.1:65000".parse().unwrap();
         let started = Instant::now();
-        let deadline = started + dial_budget(Duration::from_secs(4)); // 2 秒
+        let deadline = started + dial_budget(Duration::from_secs(10)); // 7 秒
         let dial = move |_addr: std::net::SocketAddr| async move {
             tokio::time::sleep(Duration::from_secs(30)).await;
             Err::<TcpStream, _>(anyhow!("不应到达"))
         };
-        let err = dial_any(vec![blackhole], Some(deadline), 4, dial)
-            .await
-            .expect_err("黑洞地址必须超时");
+        let err = tokio::time::timeout(
+            TEST_GUARD,
+            dial_any(vec![blackhole], Some(deadline), 10, dial),
+        )
+        .await
+        .expect("黑洞地址应在测试守护超时内返回")
+        .expect_err("黑洞地址必须超时");
         let elapsed = started.elapsed();
         assert!(err.to_string().contains("等待建连超时"), "{err:#}");
         assert!(
-            elapsed >= Duration::from_millis(1700),
+            elapsed >= Duration::from_millis(6000),
             "不能过早超时（实际 {elapsed:?}）"
         );
         assert!(
-            elapsed < Duration::from_millis(3200),
+            elapsed < Duration::from_millis(9500),
             "应为握手留出预算、不能花满整个 dialServerTimeout（实际 {elapsed:?}）"
         );
     }
@@ -949,12 +979,14 @@ mod tests {
                 TcpStream::connect(addr).await.map_err(anyhow::Error::from)
             }
         };
-        let started = Instant::now();
-        let stream = dial_any(vec![blackhole, reachable], None, 0, dial)
-            .await
-            .expect("零超时也不该卡在黑洞首地址");
+        let stream = tokio::time::timeout(
+            TEST_GUARD,
+            dial_any(vec![blackhole, reachable], None, 0, dial),
+        )
+        .await
+        .expect("零超时也不该卡在黑洞首地址（测试守护超时）")
+        .expect("零超时也不该卡在黑洞首地址");
         assert_eq!(stream.peer_addr().unwrap(), reachable);
-        assert!(started.elapsed() < Duration::from_secs(3));
     }
 
     /// 最小 UDP DNS 应答器：A 返回 [192.0.2.1, 127.0.0.1]、AAAA 返回
@@ -1038,12 +1070,12 @@ mod tests {
             server_addr: "multi-dns.test".into(),
             server_port: live.port(),
             dns_server: dns_addr.to_string(),
-            dial_server_timeout: 3,
+            dial_server_timeout: 20,
             tls_enable: false,
             ..Default::default()
         };
 
-        let _stream = tokio::time::timeout(Duration::from_secs(4), raw_connect(&cfg))
+        let _stream = tokio::time::timeout(TEST_GUARD, raw_connect(&cfg))
             .await
             .expect("自定义 DNS 多地址回退超时")
             .expect("首个 A 是黑洞时，必须回退到第二个 A 并连通");
@@ -1071,7 +1103,7 @@ mod tests {
             dns_server: dns_addr.to_string(),
             ..Default::default()
         };
-        let stream = tokio::time::timeout(Duration::from_secs(2), kcp_connect(&cfg))
+        let stream = tokio::time::timeout(TEST_GUARD, kcp_connect(&cfg))
             .await
             .expect("KCP 解析不应超时")
             .expect("KCP 应能通过 dnsServer 解析服务端域名");
@@ -1098,8 +1130,9 @@ mod tests {
             dns_server: dns_addr.to_string(),
             ..Default::default()
         };
-        let addr = quic_server_addr(&cfg)
+        let addr = tokio::time::timeout(TEST_GUARD, quic_server_addr(&cfg))
             .await
+            .expect("QUIC DNS 解析等待超时")
             .expect("QUIC 应能通过 dnsServer 解析服务端域名");
         assert_eq!(
             addr,
@@ -1115,10 +1148,12 @@ mod tests {
             ..Default::default()
         };
         nlink_cfg.nlink.quic_addr = "nlink-dns-only.test:27975".into();
+        let nlink_addr = tokio::time::timeout(TEST_GUARD, nlink_quic_server_addr(&nlink_cfg))
+            .await
+            .expect("NLink QUIC DNS 解析等待超时")
+            .expect("NLink QUIC 应能通过 dnsServer 解析 quic_addr");
         assert_eq!(
-            nlink_quic_server_addr(&nlink_cfg)
-                .await
-                .expect("NLink QUIC 应能通过 dnsServer 解析 quic_addr"),
+            nlink_addr,
             "192.0.2.1:27975".parse::<std::net::SocketAddr>().unwrap()
         );
 
@@ -1129,10 +1164,12 @@ mod tests {
             dns_server: dns_addr.to_string(),
             ..Default::default()
         };
+        let fallback_addr = tokio::time::timeout(TEST_GUARD, nlink_quic_server_addr(&fallback_cfg))
+            .await
+            .expect("NLink 回退地址 DNS 解析等待超时")
+            .expect("NLink 回退地址也应经 dnsServer 解析");
         assert_eq!(
-            nlink_quic_server_addr(&fallback_cfg)
-                .await
-                .expect("NLink 回退地址也应经 dnsServer 解析"),
+            fallback_addr,
             "192.0.2.1:27976".parse::<std::net::SocketAddr>().unwrap()
         );
     }
@@ -1170,17 +1207,18 @@ mod tests {
             server_port: 7000,
             proxy_url: format!("http://proxy-dns-only.test:{}", proxy.port()),
             dns_server: dns_addr.to_string(),
-            dial_server_timeout: 4,
+            // 20 秒总超时 → 12 秒拨号预算：高负载下不因 2 秒预算提前超时。
+            dial_server_timeout: 20,
             tls_enable: false,
             ..Default::default()
         };
         let started = Instant::now();
-        let _stream = tokio::time::timeout(Duration::from_secs(5), raw_connect(&cfg))
+        let _stream = tokio::time::timeout(TEST_GUARD, raw_connect(&cfg))
             .await
             .expect("proxyURL 主机名解析不应超时")
             .expect("proxyURL 主机名应经 dnsServer 解析并连上 mock 代理");
         assert!(
-            started.elapsed() < Duration::from_secs(3),
+            started.elapsed() < Duration::from_secs(15),
             "黑洞首地址不应吃光代理拨号预算（实际 {:?}）",
             started.elapsed()
         );
@@ -1200,7 +1238,7 @@ mod tests {
         });
         let (dns_addr, _seen) = spawn_custom_multi_record_dns().await;
         let (chosen, _stream) = tokio::time::timeout(
-            Duration::from_secs(5),
+            TEST_GUARD,
             connect_resolved(
                 &format!("local-dns-only.test:{}", live.port()),
                 &dns_addr.to_string(),

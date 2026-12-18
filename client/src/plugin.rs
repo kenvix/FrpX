@@ -960,6 +960,44 @@ mod static_file {
 mod tests {
     use super::*;
 
+    /// 极端并发（多份客户端单测并行 + 高 test-threads）下的 I/O / join
+    /// 兜底等待上限；只防回归时测试挂死，不承载生产语义。
+    const IO_GUARD: std::time::Duration = std::time::Duration::from_secs(30);
+
+    /// 测试用临时目录：pid + 进程内序号 + 纳秒时间戳，每次创建唯一；Drop
+    /// 时递归清理（断言失败 panic 也会走到）。旧实现只用 pid：若两份测试
+    /// 碰到同一 pid 或残留目录，就会读写同一批文件并互相删目录。
+    struct TestTempDir(std::path::PathBuf);
+
+    impl TestTempDir {
+        fn new(label: &str) -> Self {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            use std::time::{SystemTime, UNIX_EPOCH};
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let unique = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "nfrp-plugin-{label}-{}-{unique}-{seq}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&path).expect("创建插件测试临时目录");
+            Self(path)
+        }
+
+        fn path(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TestTempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     fn proxy(plugin: &str) -> ProxyConfig {
         ProxyConfig {
             name: "p".into(),
@@ -1173,19 +1211,18 @@ mod tests {
 
     #[test]
     fn static_file_blocks_path_traversal() {
-        // 带 pid：并行跑多份 cargo test 时不会互相删掉对方的临时目录。
-        let dir = std::env::temp_dir().join(format!("nfrp_plugin_test-{}", std::process::id()));
-        std::fs::create_dir_all(dir.join("sub")).unwrap();
-        std::fs::write(dir.join("ok.txt"), b"hello").unwrap();
-        std::fs::write(dir.join("sub/deep.txt"), b"deep").unwrap();
+        let dir = TestTempDir::new("static-traversal");
+        std::fs::create_dir_all(dir.path().join("sub")).unwrap();
+        std::fs::write(dir.path().join("ok.txt"), b"hello").unwrap();
+        std::fs::write(dir.path().join("sub/deep.txt"), b"deep").unwrap();
 
         // 正常文件
-        let (st, body, _) = static_file::build_response(&dir, "", "/ok.txt");
+        let (st, body, _) = static_file::build_response(dir.path(), "", "/ok.txt");
         assert_eq!(st, "200 OK");
         assert_eq!(body, b"hello");
 
         // 子目录里的文件
-        let (st, _, _) = static_file::build_response(&dir, "", "/sub/deep.txt");
+        let (st, _, _) = static_file::build_response(dir.path(), "", "/sub/deep.txt");
         assert_eq!(st, "200 OK");
 
         // 穿越尝试：../ 会被规范化后挡在 root 之外
@@ -1195,7 +1232,7 @@ mod tests {
             "/sub/../../Cargo.toml",
             "/./../Cargo.toml",
         ] {
-            let (st, _, _) = static_file::build_response(&dir, "", evil);
+            let (st, _, _) = static_file::build_response(dir.path(), "", evil);
             assert!(
                 st == "403 Forbidden" || st == "404 Not Found",
                 "{evil} 必须被拒绝，实际却是 {st}"
@@ -1203,12 +1240,10 @@ mod tests {
         }
 
         // strip_prefix 生效
-        let (st, _, _) = static_file::build_response(&dir, "/static", "/static/ok.txt");
+        let (st, _, _) = static_file::build_response(dir.path(), "/static", "/static/ok.txt");
         assert_eq!(st, "200 OK");
-        let (st, _, _) = static_file::build_response(&dir, "/static", "/ok.txt");
+        let (st, _, _) = static_file::build_response(dir.path(), "/static", "/ok.txt");
         assert_eq!(st, "404 Not Found", "没带前缀不该命中");
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// **`static_file` 必须拒绝 NTFS 备用数据流（ADS）写法。**
@@ -1238,9 +1273,8 @@ mod tests {
     /// 3. **`../` 的既有防护不受影响**。
     #[test]
     fn static_file_rejects_ntfs_ads() {
-        let dir = std::env::temp_dir().join(format!("nfrp_plugin_ads_test-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("data.txt"), b"INSIDE").unwrap();
+        let dir = TestTempDir::new("ads");
+        std::fs::write(dir.path().join("data.txt"), b"INSIDE").unwrap();
 
         // ---- ① 含冒号的形态一律拒绝（ADS）----
         for evil in [
@@ -1250,7 +1284,7 @@ mod tests {
             "/data.txt:stream",
             "/::$DATA",
         ] {
-            let (st, body, _) = static_file::build_response(&dir, "", evil);
+            let (st, body, _) = static_file::build_response(dir.path(), "", evil);
             assert_eq!(
                 st,
                 "403 Forbidden",
@@ -1264,30 +1298,26 @@ mod tests {
         }
 
         // ---- ② 正常文件仍然可读（不能修得过头）----
-        let (st, body, _) = static_file::build_response(&dir, "", "/data.txt");
+        let (st, body, _) = static_file::build_response(dir.path(), "", "/data.txt");
         assert_eq!(st, "200 OK", "正常文件必须照常可读");
         assert_eq!(body, b"INSIDE");
 
         // ---- ③ `../` 的既有防护不受影响 ----
         for evil in ["/../Cargo.toml", "/sub/../../Cargo.toml"] {
-            let (st, _, _) = static_file::build_response(&dir, "", evil);
+            let (st, _, _) = static_file::build_response(dir.path(), "", evil);
             assert!(
                 st == "403 Forbidden" || st == "404 Not Found",
                 "{evil:?} 的穿越防护不能因为本次修改而失效"
             );
         }
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn request_with_query_string_still_finds_the_file() {
-        let dir = std::env::temp_dir().join(format!("nfrp_plugin_q-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("a.txt"), b"x").unwrap();
-        let (st, _, _) = static_file::build_response(&dir, "", "/a.txt?v=1");
+        let dir = TestTempDir::new("query");
+        std::fs::write(dir.path().join("a.txt"), b"x").unwrap();
+        let (st, _, _) = static_file::build_response(dir.path(), "", "/a.txt?v=1");
         assert_eq!(st, "200 OK", "query 必须被剥掉");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// `leftover` 必须排在工作流的最前面：否则与 `StartWorkConn` 粘在同一个
@@ -1375,7 +1405,7 @@ mod tests {
         let mut resp = Vec::new();
         let mut b = [0u8; 256];
         loop {
-            let n = tokio::time::timeout(std::time::Duration::from_secs(4), s.read(&mut b))
+            let n = tokio::time::timeout(IO_GUARD, s.read(&mut b))
                 .await
                 .expect("读响应头超时")
                 .unwrap();
@@ -1433,21 +1463,21 @@ mod tests {
         );
         peer.write_all(b"PING").await.unwrap();
         let mut pong = [0u8; 4];
-        tokio::time::timeout(
-            std::time::Duration::from_secs(4),
-            peer.read_exact(&mut pong),
-        )
-        .await
-        .expect("读隧道回显超时")
-        .unwrap();
+        tokio::time::timeout(IO_GUARD, peer.read_exact(&mut pong))
+            .await
+            .expect("读隧道回显超时")
+            .unwrap();
         assert_eq!(&pong, b"PONG");
         drop(peer);
-        tokio::time::timeout(std::time::Duration::from_secs(4), serve)
+        tokio::time::timeout(IO_GUARD, serve)
             .await
             .expect("http_proxy 收尾超时")
             .unwrap()
             .unwrap();
-        upstream.await.unwrap();
+        tokio::time::timeout(IO_GUARD, upstream)
+            .await
+            .expect("上游任务收尾超时")
+            .unwrap();
         assert!(
             seen.load(std::sync::atomic::Ordering::Relaxed) > 0,
             "http_proxy 的目标主机名必须经 dnsServer 解析"
@@ -1486,13 +1516,10 @@ mod tests {
         });
         peer.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
         let mut method = [0u8; 2];
-        tokio::time::timeout(
-            std::time::Duration::from_secs(4),
-            peer.read_exact(&mut method),
-        )
-        .await
-        .expect("SOCKS5 方法协商超时")
-        .unwrap();
+        tokio::time::timeout(IO_GUARD, peer.read_exact(&mut method))
+            .await
+            .expect("SOCKS5 方法协商超时")
+            .unwrap();
         assert_eq!(method, [0x05, 0x00]);
 
         let host = b"socks-upstream.invalid";
@@ -1501,32 +1528,29 @@ mod tests {
         req.extend_from_slice(&port.to_be_bytes());
         peer.write_all(&req).await.unwrap();
         let mut reply = [0u8; 10];
-        tokio::time::timeout(
-            std::time::Duration::from_secs(4),
-            peer.read_exact(&mut reply),
-        )
-        .await
-        .expect("SOCKS5 CONNECT 应答超时")
-        .unwrap();
+        tokio::time::timeout(IO_GUARD, peer.read_exact(&mut reply))
+            .await
+            .expect("SOCKS5 CONNECT 应答超时")
+            .unwrap();
         assert_eq!(&reply[..2], &[0x05, 0x00], "SOCKS5 CONNECT 应成功");
 
         peer.write_all(b"PING").await.unwrap();
         let mut pong = [0u8; 4];
-        tokio::time::timeout(
-            std::time::Duration::from_secs(4),
-            peer.read_exact(&mut pong),
-        )
-        .await
-        .expect("读 SOCKS5 隧道回显超时")
-        .unwrap();
+        tokio::time::timeout(IO_GUARD, peer.read_exact(&mut pong))
+            .await
+            .expect("读 SOCKS5 隧道回显超时")
+            .unwrap();
         assert_eq!(&pong, b"PONG");
         drop(peer);
-        tokio::time::timeout(std::time::Duration::from_secs(4), serve)
+        tokio::time::timeout(IO_GUARD, serve)
             .await
             .expect("socks5 收尾超时")
             .unwrap()
             .unwrap();
-        upstream.await.unwrap();
+        tokio::time::timeout(IO_GUARD, upstream)
+            .await
+            .expect("上游任务收尾超时")
+            .unwrap();
         assert!(
             seen.load(std::sync::atomic::Ordering::Relaxed) > 0,
             "socks5 的 DOMAIN 目标主机名必须经 dnsServer 解析"
@@ -1539,7 +1563,7 @@ mod tests {
     #[tokio::test]
     async fn unix_domain_socket_plugin_relays_leftover_first() {
         use std::path::{Path, PathBuf};
-        use std::time::{Duration, SystemTime, UNIX_EPOCH};
+        use std::time::{SystemTime, UNIX_EPOCH};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::UnixListener;
 
@@ -1580,17 +1604,20 @@ mod tests {
             plugin.serve(Box::pin(stream), b"ping".to_vec(), &ctx).await
         });
 
-        let got = tokio::time::timeout(Duration::from_secs(5), got_rx)
+        let got = tokio::time::timeout(IO_GUARD, got_rx)
             .await
-            .expect("Unix 套接字对端应在 5 秒内收到数据")
+            .expect("Unix 套接字对端应在测试守护超时内收到数据")
             .expect("对端通道关闭");
         assert_eq!(&got, b"pingpong", "leftover 必须先到 Unix 套接字对端");
-        tokio::time::timeout(Duration::from_secs(5), serve)
+        tokio::time::timeout(IO_GUARD, serve)
             .await
-            .expect("relay 应在 5 秒内结束")
+            .expect("relay 应在测试守护超时内结束")
             .expect("serve 任务不应 panic")
             .expect("serve 应当成功");
-        accept.await.unwrap();
+        tokio::time::timeout(IO_GUARD, accept)
+            .await
+            .expect("UDS 对端 accept 任务收尾超时")
+            .unwrap();
 
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_dir(&dir);
@@ -1642,7 +1669,7 @@ mod tests {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     #[tokio::test]
     async fn unix_domain_socket_plugin_connects_abstract_socket() {
-        use std::time::{Duration, SystemTime, UNIX_EPOCH};
+        use std::time::{SystemTime, UNIX_EPOCH};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::UnixListener;
 
@@ -1694,17 +1721,20 @@ mod tests {
             plugin.serve(Box::pin(stream), b"ping".to_vec(), &ctx).await
         });
 
-        let got = tokio::time::timeout(Duration::from_secs(5), got_rx)
+        let got = tokio::time::timeout(IO_GUARD, got_rx)
             .await
-            .expect("抽象 Unix 套接字对端应在 5 秒内收到数据")
+            .expect("抽象 Unix 套接字对端应在测试守护超时内收到数据")
             .expect("对端通道关闭");
         assert_eq!(&got, b"pingpong", "leftover 必须先到抽象 Unix 套接字对端");
-        tokio::time::timeout(Duration::from_secs(5), serve)
+        tokio::time::timeout(IO_GUARD, serve)
             .await
-            .expect("relay 应在 5 秒内结束")
+            .expect("relay 应在测试守护超时内结束")
             .expect("serve 任务不应 panic")
             .expect("serve 应当成功");
-        accept.await.unwrap();
+        tokio::time::timeout(IO_GUARD, accept)
+            .await
+            .expect("UDS 对端 accept 任务收尾超时")
+            .unwrap();
     }
 
     /// Unix：配置了 `proxyProtocolVersion` 时必须先把 PROXY 头写进**本地上游**
@@ -1713,7 +1743,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn unix_domain_socket_plugin_writes_proxy_header_before_leftover() {
-        use std::time::{Duration, SystemTime, UNIX_EPOCH};
+        use std::time::{SystemTime, UNIX_EPOCH};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::UnixListener;
 
@@ -1773,9 +1803,9 @@ mod tests {
             plugin.serve(Box::pin(stream), b"ping".to_vec(), &ctx).await
         });
 
-        let got = tokio::time::timeout(Duration::from_secs(5), got_rx)
+        let got = tokio::time::timeout(IO_GUARD, got_rx)
             .await
-            .expect("Unix 套接字对端应在 5 秒内收到数据")
+            .expect("Unix 套接字对端应在测试守护超时内收到数据")
             .expect("对端通道关闭");
         assert_eq!(
             &got[..expected_header.len()],
@@ -1793,18 +1823,21 @@ mod tests {
         assert_eq!(decoded.dst(), Some(dst));
 
         let mut reply = [0u8; 4];
-        tokio::time::timeout(Duration::from_secs(5), peer.read_exact(&mut reply))
+        tokio::time::timeout(IO_GUARD, peer.read_exact(&mut reply))
             .await
             .expect("等待 UDS 回包超时")
             .expect("读取 UDS 回包失败");
         assert_eq!(&reply, b"pong");
 
-        tokio::time::timeout(Duration::from_secs(5), serve)
+        tokio::time::timeout(IO_GUARD, serve)
             .await
-            .expect("relay 应在 5 秒内结束")
+            .expect("relay 应在测试守护超时内结束")
             .expect("serve 任务不应 panic")
             .expect("serve 应当成功");
-        accept.await.unwrap();
+        tokio::time::timeout(IO_GUARD, accept)
+            .await
+            .expect("UDS 对端 accept 任务收尾超时")
+            .unwrap();
 
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_dir(&dir);
@@ -1819,7 +1852,7 @@ mod tests {
     #[cfg(windows)]
     #[tokio::test]
     async fn unix_domain_socket_windows_writes_proxy_v2_then_relays() {
-        use std::time::{Duration, SystemTime, UNIX_EPOCH};
+        use std::time::{SystemTime, UNIX_EPOCH};
 
         let unique = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -1885,9 +1918,9 @@ mod tests {
             plugin.serve(Box::pin(stream), b"ping".to_vec(), &ctx).await
         });
 
-        let got = tokio::time::timeout(Duration::from_secs(10), got_rx)
+        let got = tokio::time::timeout(IO_GUARD, got_rx)
             .await
-            .expect("AF_UNIX 后端应在 10 秒内收到数据")
+            .expect("AF_UNIX 后端应在测试守护超时内收到数据")
             .expect("AF_UNIX 后端通道关闭");
         assert_eq!(
             &got[..expected_header.len()],
@@ -1905,18 +1938,21 @@ mod tests {
         assert_eq!(decoded.dst(), Some(dst));
 
         let mut reply = [0u8; 4];
-        tokio::time::timeout(Duration::from_secs(5), peer.read_exact(&mut reply))
+        tokio::time::timeout(IO_GUARD, peer.read_exact(&mut reply))
             .await
             .expect("等待 UDS 回包超时")
             .expect("读取 UDS 回包失败");
         assert_eq!(&reply, b"pong");
 
-        tokio::time::timeout(Duration::from_secs(5), serve)
+        tokio::time::timeout(IO_GUARD, serve)
             .await
-            .expect("relay 应在 5 秒内结束")
+            .expect("relay 应在测试守护超时内结束")
             .expect("serve 任务不应 panic")
             .expect("serve 应当成功");
-        accept.await.unwrap();
+        tokio::time::timeout(IO_GUARD, accept)
+            .await
+            .expect("UDS 对端 accept 任务收尾超时")
+            .unwrap();
 
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_dir(&dir);
