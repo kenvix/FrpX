@@ -62,8 +62,8 @@
 //! * 限额释放后，新中继仍会先尝试固定缓冲（每条中继独立判断），不需要重启；
 //! * 若连 `io_uring_setup` 都被 memlock 拒绝（旧内核或极小 hard limit），
 //!   `Auto` 仍回退 epoll、`Require` 仍报错——退化只免掉 buffer pin，ring 自身
-//!   的页仍占 memlock。WSL2 6.18 实测：8 MiB 下 20 条并发全部留在 io_uring
-//!   （15 条固定缓冲 + 5 条普通 READ/WRITE）；64 KiB 下空 ring 约能建 8 个，
+//!   的页仍占 memlock。WSL2 6.18 实测：8 MiB 下 16 条并发全部留在 io_uring
+//!   （15 条固定缓冲 + 1 条普通 READ/WRITE）；64 KiB 下空 ring 约能建 8 个，
 //!   再多仍会在 setup 处 ENOMEM，需把 `ulimit -l` 提到与并发规模匹配。
 //!
 //! 想保留固定缓冲（`READ_FIXED` / `WRITE_FIXED`）可提高进程的 locked-memory
@@ -1526,14 +1526,16 @@ mod imp {
         }
 
         /// x41 的规模回归：默认每条中继注册 4 × 128 KiB = 512 KiB，8 MiB 的
-        /// `RLIMIT_MEMLOCK` 只够 15 条固定缓冲中继。`require` 下并发 20 条裸
-        /// TCP 中继必须全部成功：第 16 条起在同 ring 内退化为普通 READ/WRITE，
-        /// 而不是修复前那样返回 `ENOMEM`。在默认限额（如 64 MiB）下全部走
-        /// 固定缓冲；把进程 memlock 降到 8 MiB 后跑本测试可实际命中退化
-        /// （`fallbacks = 5`），同时验证不会回退 epoll（relay 计数 +20）。
-        /// 64 KiB 时内核只够约 8 个空 ring，测试自动降到 4 条并发，仍覆盖
-        /// 「注册 ENOMEM → 同 ring 退化」；超过空 ring 上限的 setup 失败属于
-        /// 文档写明的残余限制（`Auto` 回退 epoll / `Require` 报错）。
+        /// `RLIMIT_MEMLOCK` 只够 15 条固定缓冲中继。`require` 下并发数取
+        /// 「固定缓冲容量 + 1」：8 MiB 时 16 条（15 固定 + 1 退化），默认
+        /// 64 MiB 时封顶 20 条（全部固定）；全部必须成功，第 16 条起在同
+        /// ring 内退化为普通 READ/WRITE，而不是修复前那样返回 `ENOMEM`。
+        /// 把进程 memlock 降到 8 MiB 后跑本测试可实际命中退化
+        /// （`fallbacks = 1`）。64 KiB 时内核只够约 8 个空 ring，测试降到
+        /// 4 条并发，仍覆盖「注册 ENOMEM → 同 ring 退化」；超过空 ring 上限
+        /// 的 setup 失败属于文档写明的残余限制（`Auto` 回退 epoll /
+        /// `Require` 报错）。并发数按 `RLIMIT_MEMLOCK` 自适应，避免 8 MiB 下
+        /// 「15 条固定缓冲 + 20 个 ring 自身页」贴边造成偶发 setup ENOMEM。
         #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
         async fn require_many_concurrent_relays_survive_low_memlock() {
             if IoUring::new(8).is_err() {
@@ -1545,9 +1547,16 @@ mod imp {
             let before_relays = super::super::io_uring_relay_count();
             let before_fallbacks = super::super::io_uring_buffer_fallback_count();
             let soft_memlock = memlock_limit().map(|(soft, _)| soft).unwrap_or(u64::MAX);
-            // 极小 memlock 下 ring 自身页也不够 20 个空 ring：缩小并发数，
-            // 只验证退化路径，不要求绕过内核 io_uring_setup 的限额。
-            let relays = if soft_memlock < 512 * 1024 { 4 } else { 20 };
+            // 并发数跨过固定缓冲容量：先给 ring 自身页留 512 KiB，再 +1 条让
+            // 最后一条只能走普通 READ/WRITE。8 MiB => 16 条（15 固定 + 1 退化）；
+            // 64 MiB 及以上封顶 20 条（全部固定）。极小限额下空 ring 本身只够
+            // 约 8 个（64 KiB 实测），缩到 4 条避免撞 io_uring_setup 而非注册。
+            let fixed_capacity = (soft_memlock / (512 * 1024)).saturating_sub(1);
+            let relays = if soft_memlock < 1024 * 1024 {
+                4
+            } else {
+                (fixed_capacity as usize + 1).clamp(1, 20)
+            };
             let mut tasks = Vec::with_capacity(relays);
             for _ in 0..relays {
                 tasks.push(tokio::spawn(async move {
@@ -1851,8 +1860,22 @@ mod imp {
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn auto_falls_back_when_kernel_lacks_io_uring() {
             // 探测「io_uring 能否建立 ring」；能建立则无法在本机触发 Setup 失败。
-            if IoUring::new(8).is_ok() {
-                eprintln!("skip: 本机内核支持 io_uring；回退路径在 WSL1/无 uring 内核上验证");
+            let probe = match IoUring::new(8) {
+                Ok(_) => {
+                    eprintln!("skip: 本机内核支持 io_uring；回退路径在 WSL1/无 uring 内核上验证");
+                    return;
+                }
+                Err(e) => e,
+            };
+            // ENOMEM 多半是 RLIMIT_MEMLOCK 瞬时不足（例如前一个测试进程刚退出、
+            // ring 页尚未回收），不代表内核不支持；此时 ring 随后可能装好，
+            // 而 register_buffers 的 ENOMEM 现在会合法退化，`require` 会启动
+            // 中继并等待数据，原「必须报错」断言会永久阻塞。这类资源性失败
+            // 跳过；ENOSYS/EPERM 等真正的内核/安装失败仍走下面的断言。
+            if probe.raw_os_error() == Some(libc::ENOMEM) {
+                eprintln!(
+                    "skip: io_uring_setup 因 RLIMIT_MEMLOCK/ENOMEM 失败，非内核不支持；限额释放后可覆盖"
+                );
                 return;
             }
             let _lock = ENV_LOCK.lock().await;
