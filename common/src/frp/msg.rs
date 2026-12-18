@@ -903,10 +903,36 @@ impl UdpAddr {
         let ip: std::net::IpAddr = self.ip.parse().ok()?;
         // mapped 地址统一成 V4：回写（`send_to`）和 `seen_ips` 比较都用
         // 同一个视角，官方 frpc 在 v1 回包里给出的就是 `127.0.0.1`。
-        Some(std::net::SocketAddr::new(
-            canonicalize_udp_ip(ip),
-            self.port,
-        ))
+        match canonicalize_udp_ip(ip) {
+            std::net::IpAddr::V4(v4) => Some(std::net::SocketAddr::V4(
+                std::net::SocketAddrV4::new(v4, self.port),
+            )),
+            std::net::IpAddr::V6(v6) => {
+                // Round 25：zone 必须落进 `SocketAddrV6::scope_id`，否则
+                // link-local / 带 scope 的 IPv6 `send_to` 无法选择接口。
+                // 数字 zone 直接当接口索引；接口名复用 dns 模块的本地接口表
+                // （Unix `if_nametoindex`、Windows FriendlyName → IfIndex）。
+                // 解析不到时保留旧行为退化为 scope_id=0：`SocketAddr` 装不下
+                // 接口名字符串，返回 None 会让带未知 zone 的包在转发中途被丢。
+                let scope_id = if self.zone.is_empty() {
+                    0
+                } else {
+                    match crate::dns::parse_scope_id(&self.zone) {
+                        Some(id) => id,
+                        None => {
+                            tracing::trace!(
+                                zone = %self.zone,
+                                "UDP 地址的 IPv6 zone 无法解析为接口索引，scope_id 退化为 0"
+                            );
+                            0
+                        }
+                    }
+                };
+                Some(std::net::SocketAddr::V6(std::net::SocketAddrV6::new(
+                    v6, self.port, 0, scope_id,
+                )))
+            }
+        }
     }
 
     /// 用作会话 map 的 key（与 frp 的 `UDPAddr.String()` 语义一致）。
@@ -2310,6 +2336,95 @@ mod tests {
         assert_eq!(v6.key(), "[fe80::1%eth0]:53");
         assert_eq!(v6.to_socket().unwrap().port(), 53);
         assert!(v6.to_socket().unwrap().is_ipv6());
+    }
+
+    /// Round 25：`to_socket()` 必须把 `Zone` 落进 `SocketAddrV6::scope_id`
+    /// （旧实现用 `SocketAddr::new` 恒丢成 0，link-local UDP 无法选接口）。
+    #[test]
+    fn udp_addr_to_socket_保留_scoped_ipv6_的_scope_id() {
+        let a: UdpAddr = serde_json::from_str(r#"{"IP":"fe80::1","Port":53,"Zone":"7"}"#).unwrap();
+        let s = a.to_socket().expect("link-local + 数字 zone 应能解析");
+        let std::net::SocketAddr::V6(v6) = s else {
+            panic!("应得到 IPv6 socket 地址：{s:?}");
+        };
+        assert_eq!(v6.ip().to_string(), "fe80::1");
+        assert_eq!(v6.port(), 53);
+        assert_eq!(v6.scope_id(), 7, "Zone=7 必须保留为 scope_id=7：{s:?}");
+
+        // 与 from_socket 往返：非零 scope 不能在中转时丢失。
+        let scoped = std::net::SocketAddr::V6(std::net::SocketAddrV6::new(
+            "fe80::1".parse().unwrap(),
+            5353,
+            0,
+            12,
+        ));
+        let encoded = UdpAddr::from_socket(&scoped);
+        assert_eq!(encoded.zone, "12");
+        assert_eq!(encoded.to_socket(), Some(scoped));
+
+        // Zone 为空 / "0" 都对应 scope 0；IPv4 忽略 zone；mapped 地址仍归一成 V4。
+        for zone in ["", "0"] {
+            let z = UdpAddr {
+                ip: "fe80::1".into(),
+                port: 1,
+                zone: zone.into(),
+            };
+            let std::net::SocketAddr::V6(v6) = z.to_socket().unwrap() else {
+                panic!("应得到 IPv6 socket 地址");
+            };
+            assert_eq!(v6.scope_id(), 0, "zone={zone:?}");
+        }
+        let v4 = UdpAddr {
+            ip: "203.0.113.7".into(),
+            port: 53,
+            zone: "7".into(),
+        };
+        assert_eq!(v4.to_socket(), Some("203.0.113.7:53".parse().unwrap()));
+        let mapped = UdpAddr {
+            ip: "::ffff:203.0.113.7".into(),
+            port: 53,
+            zone: "7".into(),
+        };
+        assert_eq!(mapped.to_socket(), Some("203.0.113.7:53".parse().unwrap()));
+
+        // 查不到的接口名不能丢地址：保留旧行为退化为 scope_id=0。
+        let unknown = UdpAddr {
+            ip: "fe80::1".into(),
+            port: 53,
+            zone: "round25-no-such-interface".into(),
+        };
+        let std::net::SocketAddr::V6(v6) = unknown.to_socket().expect("未知 zone 仍应返回地址")
+        else {
+            panic!("应得到 IPv6 socket 地址");
+        };
+        assert_eq!(v6.scope_id(), 0);
+    }
+
+    /// 接口名 zone 在能查到本地接口时也要落进 scope_id（数字 zone 的补充）。
+    #[test]
+    fn udp_addr_to_socket_接口名_zone_解析成_scope_id() {
+        #[cfg(windows)]
+        let candidate = crate::dns::windows_iface::all().into_iter().next();
+        #[cfg(unix)]
+        let candidate = ["lo", "lo0"]
+            .into_iter()
+            .find_map(|name| crate::dns::parse_scope_id(name).map(|id| (name.to_string(), id)));
+        #[cfg(not(any(unix, windows)))]
+        let candidate: Option<(String, u32)> = None;
+
+        if let Some((name, index)) = candidate {
+            let a = UdpAddr {
+                ip: "fe80::1".into(),
+                port: 53,
+                zone: name.clone(),
+            };
+            let std::net::SocketAddr::V6(v6) =
+                a.to_socket().expect("可解析的接口名 zone 应返回地址")
+            else {
+                panic!("应得到 IPv6 socket 地址");
+            };
+            assert_eq!(v6.scope_id(), index, "接口名 {name:?} 的 scope_id 不对");
+        }
     }
 
     /// Round 23：`request_id` 是可选扩展字段；空串不序列化（老报文逐字节不变），

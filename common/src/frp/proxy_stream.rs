@@ -379,6 +379,15 @@ fn poll_read_init<S: AsyncRead + Unpin>(
     }
 }
 
+/// CFB IV 没读满 16 字节就遇到内层 EOF：与 Go `io.ReadFull` 的
+/// `io.ErrUnexpectedEOF` 对齐，不能当成干净 EOF。
+fn truncated_iv_eof(received: usize) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::UnexpectedEof,
+        format!("proxy stream: CFB IV 被截断（已收到 {received}/{IV_LEN} 字节）"),
+    )
+}
+
 impl<S: AsyncRead + Unpin> AsyncRead for ProxyStream<S> {
     fn poll_read(
         self: Pin<&mut Self>,
@@ -403,7 +412,14 @@ impl<S: AsyncRead + Unpin> AsyncRead for ProxyStream<S> {
                 if e.read_cfb.is_none() {
                     let n = match poll_read_init(&mut this.inner, cx, &mut e.iv_buf[e.iv_len..]) {
                         Poll::Pending => return Poll::Pending,
-                        Poll::Ready(Ok(0)) => return Poll::Ready(Ok(())), // 连 IV 都没收齐就 EOF
+                        Poll::Ready(Ok(0)) => {
+                            // 空流（一个字节都没读）仍是干净 EOF；只收到半截 IV
+                            // 是截断，Go 的 io.ReadFull 会返回 ErrUnexpectedEOF。
+                            if e.iv_len == 0 {
+                                return Poll::Ready(Ok(()));
+                            }
+                            return Poll::Ready(Err(truncated_iv_eof(e.iv_len)));
+                        }
                         Poll::Ready(Ok(n)) => n,
                         Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
                     };
@@ -493,7 +509,13 @@ impl<S: AsyncRead + Unpin> AsyncRead for ProxyStream<S> {
                 if e.read_cfb.is_none() {
                     let n = match poll_read_init(&mut this.inner, cx, &mut e.iv_buf[e.iv_len..]) {
                         Poll::Pending => return Poll::Pending,
-                        Poll::Ready(Ok(0)) => return Poll::Ready(Ok(())), // EOF
+                        Poll::Ready(Ok(0)) => {
+                            // 与仅加密路径同口径：空流是干净 EOF，半截 IV 是截断。
+                            if e.iv_len == 0 {
+                                return Poll::Ready(Ok(()));
+                            }
+                            return Poll::Ready(Err(truncated_iv_eof(e.iv_len)));
+                        }
                         Poll::Ready(Ok(n)) => n,
                         Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
                     };
@@ -512,17 +534,30 @@ impl<S: AsyncRead + Unpin> AsyncRead for ProxyStream<S> {
             c.inbuf.reserve(READ_CHUNK);
             let old_len = c.inbuf.len();
             let cap = c.inbuf.spare_capacity_mut().len().min(READ_CHUNK);
-            let n = {
+            let read_res = {
                 let spare = &mut c.inbuf.spare_capacity_mut()[..cap];
-                match poll_read_uninit(&mut this.inner, cx, spare) {
-                    Poll::Pending => return Poll::Pending,
-                    Poll::Ready(Ok(0)) => {
-                        tracing::trace!("ProxyStream 读到 EOF");
-                        return Poll::Ready(Ok(())); // EOF
+                poll_read_uninit(&mut this.inner, cx, spare)
+            };
+            let n = match read_res {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Ok(0)) => {
+                    // 走到这里时循环顶部的 c.out 已经交付完、inbuf 里已收全的
+                    // chunk 也解过了；EOF 时若还剩下字节，只能是不完整的
+                    // CFB IV 或 Snappy 帧（chunk 头 / 流标识 / payload 被截断）。
+                    // 必须报错，不能把半截帧当干净 EOF 静默丢掉。
+                    if let Some(e) = this.enc.as_ref() {
+                        if e.read_cfb.is_none() && e.iv_len != 0 {
+                            return Poll::Ready(Err(truncated_iv_eof(e.iv_len)));
+                        }
                     }
-                    Poll::Ready(Ok(n)) => n,
-                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                    if !c.inbuf.is_empty() {
+                        return Poll::Ready(Err(truncated_snappy_eof(c.inbuf.len())));
+                    }
+                    tracing::trace!("ProxyStream 读到 EOF");
+                    return Poll::Ready(Ok(())); // EOF
                 }
+                Poll::Ready(Ok(n)) => n,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
             };
             // safety: poll_read_uninit 返回的 n 字节已由内层初始化。
             unsafe { c.inbuf.set_len(old_len + n) };
@@ -556,6 +591,14 @@ fn snappy_corrupt(msg: impl Into<String>) -> io::Error {
         io::ErrorKind::InvalidData,
         format!("snappy: {}", msg.into()),
     )
+}
+
+/// Snappy 帧还没收全就遇到内层 EOF：与 Go snappy framing Reader 的
+/// `ErrCorrupt` 对齐（`InvalidData`），避免半截 chunk/流标识被当成干净结束。
+fn truncated_snappy_eof(remaining: usize) -> io::Error {
+    snappy_corrupt(format!(
+        "数据流在 chunk/流标识结束前遇到 EOF（仍有 {remaining} 字节未完成）"
+    ))
 }
 
 /// CRC-32C（Castagnoli）查表。`snap` 1.1.2 的 crc32 模块是私有的，
@@ -786,6 +829,44 @@ mod tests {
         got
     }
 
+    /// 把一段线上字节喂给 `ProxyStream`，一直读到干净 EOF 或首个错误；
+    /// 返回已交付的明文与最终错误（用于同时断言"先交付、后报错"）。
+    async fn read_wire_to_end(
+        wire: Vec<u8>,
+        key: Option<[u8; KEY_LEN]>,
+        compress: bool,
+    ) -> (Vec<u8>, Option<io::Error>) {
+        let (a, mut b) = tokio::io::duplex(64 * 1024);
+        let mut r = ProxyStream::new(a, key, compress);
+        let writer = tokio::spawn(async move {
+            b.write_all(&wire).await.expect("写入测试 wire 失败");
+            b.shutdown().await.expect("关闭测试 wire 失败");
+        });
+        let mut got = Vec::new();
+        let err = loop {
+            let mut buf = [0u8; 1024];
+            match tokio::time::timeout(std::time::Duration::from_secs(5), r.read(&mut buf))
+                .await
+                .expect("读取不应超时")
+            {
+                Ok(0) => break None,
+                Ok(n) => got.extend_from_slice(&buf[..n]),
+                Err(e) => break Some(e),
+            }
+        };
+        writer.await.expect("写任务 panic");
+        (got, err)
+    }
+
+    /// 手工构造 CFB 加密的线上字节（IV 前缀 + 密文），用于精确控制截断位置。
+    fn encrypt_wire_with_iv(key: &[u8; KEY_LEN], iv: &[u8; IV_LEN], plain: &[u8]) -> Vec<u8> {
+        let mut wire = iv.to_vec();
+        let mut cipher = plain.to_vec();
+        Cfb::new(key, iv).encrypt(&mut cipher);
+        wire.extend_from_slice(&cipher);
+        wire
+    }
+
     #[tokio::test]
     async fn 加密往返一致() {
         let p = b"hello nfrp encrypted data plane 1234567890";
@@ -862,15 +943,181 @@ mod tests {
             }
         }
 
-        // IV 没到齐就 EOF：返回 EOF，不能把半截 IV 当密文。
-        let mut r = ProxyStream::new(
-            StepReader::new(wire[..IV_LEN - 1].to_vec(), 1),
-            Some(key),
-            false,
-        );
-        let mut b = [0u8; 8];
-        let n = r.read(&mut b).await.unwrap();
-        assert_eq!(n, 0, "半截 IV 后的 EOF 必须干净返回");
+        // IV 没到齐就 EOF：Go io.ReadFull 会返回 ErrUnexpectedEOF，不能把半截
+        // IV 当成干净 EOF（否则整条加密流会被静默当作 0 字节结束）。
+        for partial in [1usize, IV_LEN / 2, IV_LEN - 1] {
+            let mut r = ProxyStream::new(
+                StepReader::new(wire[..partial].to_vec(), 1),
+                Some(key),
+                false,
+            );
+            let mut b = [0u8; 8];
+            let e = r
+                .read(&mut b)
+                .await
+                .expect_err("半截 IV 后的 EOF 必须返回截断错误");
+            assert_eq!(
+                e.kind(),
+                io::ErrorKind::UnexpectedEof,
+                "partial={partial}: {e}"
+            );
+        }
+
+        // 空流，以及正好只有完整 IV、没有密文的流，仍然是干净 EOF。
+        for clean_wire in [Vec::new(), iv.to_vec()] {
+            let mut r = ProxyStream::new(StepReader::new(clean_wire, 1), Some(key), false);
+            let mut b = [0u8; 8];
+            let n = r.read(&mut b).await.expect("空流 / 仅完整 IV 应干净 EOF");
+            assert_eq!(n, 0);
+        }
+    }
+
+    /// 仅加密 / 加密+压缩两条读路径：半截 IV 必须报 UnexpectedEof；
+    /// 空流和"只有完整 IV、没有密文"的流仍是干净 EOF。
+    #[tokio::test]
+    async fn 数据面_cfb_半截_iv_报错而空流与完整_iv_干净_eof() {
+        let key = key_of("partial-iv-paths");
+        for compress in [false, true] {
+            for partial in [1usize, 7, IV_LEN - 1] {
+                let (got, err) = read_wire_to_end(vec![0x5a; partial], Some(key), compress).await;
+                assert!(
+                    got.is_empty(),
+                    "compress={compress} partial={partial}: 半截 IV 不应交付明文"
+                );
+                let e = err.unwrap_or_else(|| {
+                    panic!("compress={compress} partial={partial}: 半截 IV 不能干净 EOF")
+                });
+                assert_eq!(
+                    e.kind(),
+                    io::ErrorKind::UnexpectedEof,
+                    "compress={compress} partial={partial}: {e}"
+                );
+            }
+
+            let (got, err) = read_wire_to_end(Vec::new(), Some(key), compress).await;
+            assert!(got.is_empty());
+            assert!(
+                err.is_none(),
+                "compress={compress}: 空流必须干净 EOF: {err:?}"
+            );
+
+            let (got, err) = read_wire_to_end(vec![0x5a; IV_LEN], Some(key), compress).await;
+            assert!(got.is_empty());
+            assert!(
+                err.is_none(),
+                "compress={compress}: 仅完整 IV 必须干净 EOF: {err:?}"
+            );
+        }
+    }
+
+    /// 半截 Snappy 流标识 / chunk 头 / chunk 体 / 可跳过块必须报 InvalidData，
+    /// 不能伪装成干净 EOF。
+    #[tokio::test]
+    async fn snappy_截断帧不能伪装成干净_eof() {
+        let id = stream_id();
+        let partial_stream_id_header = id[..3].to_vec();
+        let mut partial_stream_id_payload = stream_id();
+        partial_stream_id_payload.truncate(8);
+        let mut partial_chunk_header = id.clone();
+        partial_chunk_header.extend_from_slice(&[0x01, 0x10]);
+        let mut chunk_header_without_body = id.clone();
+        chunk_header_without_body.extend_from_slice(&[0x01, 0x0c, 0x00, 0x00]);
+        let mut partial_chunk_body = id.clone();
+        partial_chunk_body.extend_from_slice(&[0x01, 0x0c, 0x00, 0x00, 0xaa, 0xbb, 0xcc]);
+        let mut partial_skippable = id.clone();
+        partial_skippable.extend_from_slice(&[0xfe, 0x20, 0x00, 0x00, 1, 2, 3]);
+        let mut partial_compressed = id.clone();
+        let plain = b"hello hello hello hello";
+        let block = snap::raw::Encoder::new()
+            .compress_vec(plain)
+            .expect("snappy 原始编码");
+        let mut compressed_chunk = data_chunk(0x00, &block, plain);
+        compressed_chunk.pop(); // 最后 1 字节被截断
+        partial_compressed.extend_from_slice(&compressed_chunk);
+
+        let cases = [
+            ("partial stream id header", partial_stream_id_header),
+            ("partial stream id payload", partial_stream_id_payload),
+            ("partial chunk header", partial_chunk_header),
+            ("chunk header without payload", chunk_header_without_body),
+            ("partial chunk body", partial_chunk_body),
+            ("partial skippable chunk", partial_skippable),
+            ("partial compressed payload", partial_compressed),
+        ];
+        for (name, wire) in cases {
+            let (got, err) = read_wire_to_end(wire, None, true).await;
+            assert!(got.is_empty(), "{name}: 截断前没有完整块，不应交付数据");
+            let e = err.unwrap_or_else(|| panic!("{name}: 截断 Snappy 帧不能干净 EOF"));
+            assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{name}: {e}");
+        }
+
+        // 只有完整流标识、没有任何数据块，仍是干净 EOF。
+        let (got, err) = read_wire_to_end(stream_id(), None, true).await;
+        assert!(got.is_empty());
+        assert!(err.is_none(), "只有流标识时仍应干净 EOF: {err:?}");
+    }
+
+    /// 截断之前已经解出的完整块必须先交付；随后才在 EOF 上返回 InvalidData。
+    #[tokio::test]
+    async fn snappy_截断流先交付已解出明文再报错() {
+        let payload = b"prefix must survive";
+        let mut plain_wire = stream_id();
+        plain_wire.extend_from_slice(&data_chunk(0x01, payload, payload));
+        // 声明 16 字节 chunk、实际只有 1 字节。
+        plain_wire.extend_from_slice(&[0x01, 0x10, 0x00, 0x00, 0xaa]);
+
+        for enc in [false, true] {
+            let key = enc.then(|| key_of("snappy-prefix"));
+            let wire = match key {
+                Some(k) => encrypt_wire_with_iv(&k, &[0x33; IV_LEN], &plain_wire),
+                None => plain_wire.clone(),
+            };
+            let (got, err) = read_wire_to_end(wire, key, true).await;
+            assert_eq!(
+                got, payload,
+                "enc={enc}: 截断前的完整块必须先交付，不能被错误吞掉"
+            );
+            let e = err.unwrap_or_else(|| panic!("enc={enc}: 截断的后续 chunk 必须报错"));
+            assert_eq!(e.kind(), io::ErrorKind::InvalidData, "enc={enc}: {e}");
+        }
+    }
+
+    /// 正常关闭的完整流（明文 / 仅加密 / 仅压缩 / 加密+压缩，含空载荷与跨块
+    /// 载荷）读到 EOF 必须是干净的 `Ok(0)`，不能把正常结束误判为截断。
+    #[tokio::test]
+    async fn 完整数据面流读到_eof_仍是干净结束() {
+        for (enc, compress) in [(false, false), (true, false), (false, true), (true, true)] {
+            for payload in [
+                Vec::new(),
+                b"clean eof payload".to_vec(),
+                vec![0x5au8; 70 * 1024],
+            ] {
+                let key = enc.then(|| key_of("clean-eof"));
+                let (a, b) = tokio::io::duplex(64 * 1024);
+                let mut r = ProxyStream::new(a, key, compress);
+                let p = payload.clone();
+                let writer = tokio::spawn(async move {
+                    let mut w = ProxyStream::new(b, key, compress);
+                    w.write_all(&p).await.expect("写失败");
+                    w.shutdown().await.expect("shutdown 失败");
+                });
+                let mut got = Vec::new();
+                let res = tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    r.read_to_end(&mut got),
+                )
+                .await
+                .expect("读取超时");
+                res.expect("完整流读到 EOF 不应报错");
+                writer.await.expect("写任务 panic");
+                assert_eq!(
+                    got.len(),
+                    payload.len(),
+                    "enc={enc} compress={compress}: 明文长度不符"
+                );
+                assert_eq!(got, payload, "enc={enc} compress={compress}");
+            }
+        }
     }
 
     /// 加密-only 多段写入（含交替 flush）必须跨 `pending_out` 复用保持 CFB 状态。
