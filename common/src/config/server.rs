@@ -16,7 +16,7 @@ use super::defaults::{
     default_log_max_days, default_max_clock_skew, default_nathole_analysis_reserve_hours,
     default_tcp_keepalive, default_tcp_mux_keepalive_interval, default_transport_protocol,
     default_true, default_udp_packet_size, default_user_conn_timeout, default_vhost_http_timeout,
-    default_work_conn_idle_timeout, default_work_port,
+    default_webserver_addr, default_work_conn_idle_timeout, default_work_port,
 };
 use super::parse::parse_server;
 use super::ports::{de_port_ranges, port_allowed, PortRange};
@@ -825,7 +825,7 @@ impl std::fmt::Debug for ServerConfig {
 }
 
 impl ServerConfig {
-    /// 官方 `Complete()` 的 `bindAddr` 归一化（Round 17）。
+    /// 官方 `Complete()` 的监听地址归一化（Round 17/18）。
     ///
     /// 上游 `pkg/config/v1/server.go:112`：
     /// `c.BindAddr = util.EmptyOr(c.BindAddr, "0.0.0.0")`。
@@ -834,8 +834,19 @@ impl ServerConfig {
     /// `resolve_addr(":port")` 失败；Windows 则把它解析成一个链路本地主机名地址，
     /// 只绑一张网卡（IPv4 客户端连不上）。
     ///
-    /// 在解析收尾调用（TOML 与 legacy INI 都走）：空串 / 全空白归一成 `0.0.0.0`，
-    /// 非空值去掉两侧空白（与 `validate` / startup 里既有 `.trim()` 比较口径一致）。
+    /// Round 18：`.trim()` 必须覆盖**所有**实际参与 bind 的监听地址，而不只是
+    /// `bindAddr`。`validate()` 比较时自己会 trim，所以 `proxyBindAddr =
+    /// " 127.0.0.1 "` / `webServer.addr` / `metricsServer.addr` 能过 `--check`，
+    /// 但 startup 拿原始字符串拼 `"host:port"` 交给 `resolve_addr` 会解析失败。
+    ///
+    /// 归一规则：
+    /// * `bind_addr`：空 / 全空白 ⇒ `0.0.0.0`，否则去两侧空白；
+    /// * `proxy_bind_addr`：去两侧空白；全空白 ⇒ `""`（表示跟随 `bind_addr`，
+    ///   不能改成 `0.0.0.0`）；
+    /// * `web_server.addr` / `metrics_server.addr`：去两侧空白；空 / 全空白 ⇒
+    ///   默认回环 `127.0.0.1`（官方 `Complete()` 的 `util.EmptyOr` 口径）。
+    ///
+    /// 在解析收尾调用（TOML 与 legacy INI 都走）。
     /// **不修改 [`Self::bind_addr_explicitly_set`]**：显式写空值仍算“用户写过
     /// bindAddr”（无 token 时按对外监听拒绝启动），没写仍是 `false`（走默认值
     /// 的告警分支）。
@@ -845,6 +856,21 @@ impl ServerConfig {
             default_bind_addr()
         } else {
             trimmed.to_string()
+        };
+        // 空白 = 未配置 = 跟随 bind_addr（`effective_proxy_bind_addr` 的既有语义）。
+        self.proxy_bind_addr = self.proxy_bind_addr.trim().to_string();
+        // 面板 / metrics 的默认地址是回环；全空白按官方 Complete() 回落默认值。
+        let web = self.web_server.addr.trim();
+        self.web_server.addr = if web.is_empty() {
+            default_webserver_addr()
+        } else {
+            web.to_string()
+        };
+        let metrics = self.metrics_server.addr.trim();
+        self.metrics_server.addr = if metrics.is_empty() {
+            default_webserver_addr()
+        } else {
+            metrics.to_string()
         };
     }
 
@@ -1433,5 +1459,94 @@ mod tests {
         let cfg = crate::config::parse_server("[common]\nbind_port = 48360\n").expect("INI 解析");
         assert_eq!(cfg.bind_addr, "0.0.0.0");
         assert!(!cfg.bind_addr_explicitly_set);
+    }
+
+    /// Round 18：`proxyBindAddr` 也走 `complete()` 的 trim。
+    ///
+    /// 非空值去掉两侧空白（否则 `--check` 的 validate 自己 trim 能过，startup
+    /// 却拿 `" 127.0.0.1 :port"` 去 `resolve_addr` 失败）；全空白等价于未配置、
+    /// 跟随 `bind_addr`，不能归一成 `0.0.0.0`。
+    #[test]
+    fn 空白代理监听地址在_complete_中去掉并保留跟随语义() {
+        let cfg = crate::config::parse_server_toml(
+            "bindAddr = \"127.0.0.1\"\nproxyBindAddr = \"  127.0.0.2  \"\n",
+        )
+        .expect("解析应当成功");
+        assert_eq!(cfg.proxy_bind_addr, "127.0.0.2");
+        assert_eq!(cfg.effective_proxy_bind_addr(), "127.0.0.2");
+
+        // 全空白 = 未配置 = 跟随 bindAddr（不是 0.0.0.0）。
+        let cfg = crate::config::parse_server_toml(
+            "bindAddr = \"127.0.0.1\"\nproxyBindAddr = \"   \\t \"\n",
+        )
+        .expect("解析应当成功");
+        assert_eq!(cfg.proxy_bind_addr, "");
+        assert_eq!(cfg.effective_proxy_bind_addr(), "127.0.0.1");
+
+        // legacy INI 同样：非空值 trim，空白值既不进配置也不影响跟随语义。
+        let cfg = crate::config::parse_server(
+            "[common]\nbind_addr = 127.0.0.1\nproxy_bind_addr =   127.0.0.2   \n",
+        )
+        .expect("INI 解析");
+        assert_eq!(cfg.proxy_bind_addr, "127.0.0.2");
+        assert_eq!(cfg.effective_proxy_bind_addr(), "127.0.0.2");
+
+        let cfg =
+            crate::config::parse_server("[common]\nbind_addr = 127.0.0.1\nproxy_bind_addr =    \n")
+                .expect("INI 解析");
+        assert_eq!(cfg.proxy_bind_addr, "");
+        assert_eq!(cfg.effective_proxy_bind_addr(), "127.0.0.1");
+    }
+
+    /// Round 18：`webServer.addr` / `metricsServer.addr` 的空白同样在
+    /// `complete()` 里去掉；空 / 全空白按官方 `Complete()` 回落默认回环
+    /// `127.0.0.1`。否则 `--check` 通过、startup 解析带空格的 `host:port` 失败。
+    #[test]
+    fn 空白面板与指标监听地址在_complete_中归一() {
+        let cfg = crate::config::parse_server_toml(
+            r#"
+bindAddr = "127.0.0.1"
+bindPort = 48360
+[webServer]
+addr = "  127.0.0.2  "
+port = 48361
+user = "admin"
+password = "pw123456"
+[metricsServer]
+addr = "  127.0.0.3  "
+port = 48362
+"#,
+        )
+        .expect("解析应当成功");
+        assert_eq!(cfg.web_server.addr, "127.0.0.2");
+        assert_eq!(cfg.effective_dashboard_addr(), "127.0.0.2");
+        assert_eq!(cfg.metrics_server.addr, "127.0.0.3");
+        assert_eq!(cfg.metrics_server.effective_addr(), "127.0.0.3");
+
+        // 空 / 全空白 ⇒ 默认回环；不能留下带空格的地址。
+        for raw in [
+            "[webServer]\naddr = \"   \"\nport = 48361\n",
+            "[webServer]\naddr = \"\"\nport = 48361\n",
+        ] {
+            let cfg = crate::config::parse_server_toml(raw).expect("解析应当成功");
+            assert_eq!(cfg.web_server.addr, "127.0.0.1", "输入 {raw:?}");
+            assert_eq!(cfg.effective_dashboard_addr(), "127.0.0.1");
+        }
+        for raw in [
+            "[metricsServer]\naddr = \"   \"\nport = 48362\n",
+            "[metricsServer]\naddr = \"\"\nport = 48362\n",
+        ] {
+            let cfg = crate::config::parse_server_toml(raw).expect("解析应当成功");
+            assert_eq!(cfg.metrics_server.addr, "127.0.0.1", "输入 {raw:?}");
+            assert_eq!(cfg.metrics_server.effective_addr(), "127.0.0.1");
+        }
+
+        // legacy INI 的 `dashboard_addr` 会转成 `webServer.addr`，也要是 trim 后的。
+        let cfg = crate::config::parse_server(
+            "[common]\nbind_addr = 127.0.0.1\ndashboard_addr =   127.0.0.2   \ndashboard_port = 48361\ndashboard_user = admin\ndashboard_pwd = pw123456\n",
+        )
+        .expect("INI 解析");
+        assert_eq!(cfg.web_server.addr, "127.0.0.2");
+        assert_eq!(cfg.effective_dashboard_addr(), "127.0.0.2");
     }
 }

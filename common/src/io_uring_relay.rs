@@ -239,7 +239,15 @@ mod imp {
     /// 只拆已知的透明层：
     /// * `TcpStream`；
     /// * `BoxStream`（可嵌套：服务端会把 `into_stream()` 的 `BoxStream` 再 `Box::pin` 一次）；
-    /// * 前缀已经消费完的 `PrefixedStream<...>`（服务端明文探测会套 1~2 层）。
+    /// * 前缀已经消费完的 `PrefixedStream<...>`：递归拆 `BoxStream`，并对连续
+    ///   的 `PrefixedStream` 层最多匹配到 5 层（Rust 的 `Any` 只能 downcast 到
+    ///   具体单态类型，无法对 `PrefixedStream<S>` 做真正的泛型递归）。
+    ///
+    /// Round 18：主端口 HTTP/HTTPS mux（`vhostHTTPPort == bindPort`）读走首部后
+    /// 会再套一层 `PrefixedStream`；和 `handle_conn` / TLS 首字节探测的层叠加后，
+    /// 明文工作连接可能有 3 层连续前缀（`PrefixedStream<PrefixedStream<
+    /// PrefixedStream<TcpStream>>>`）。只匹配 2 层会让 `raw_tcp_pair` 返回
+    /// `None`，io_uring 快路径静默退回 epoll（`NFRP_IO_URING=require` 也不会报错）。
     ///
     /// 任何其它类型（TLS、yamux、ProxyStream、ThrottledStream…）返回 `None`，
     /// 调用方回退 epoll。前缀还没消费完的 `PrefixedStream` 也返回 `None` ——
@@ -251,38 +259,39 @@ mod imp {
         if let Some(stream) = any.downcast_mut::<BoxStream>() {
             return tcp_fd_from_any(box_stream_inner_mut(stream).as_any_mut());
         }
-        if let Some(stream) = any.downcast_mut::<PrefixedStream<BoxStream>>() {
-            if !stream.prefix_exhausted() {
-                return None;
-            }
-            return tcp_fd_from_any(box_stream_inner_mut(stream.inner_mut()).as_any_mut());
+        // 连续 PrefixedStream 层：每层都必须已消费完前缀，最内层再递归拆
+        // （TcpStream 直接返回 fd；BoxStream 回到上面的 BoxStream 分支继续）。
+        // 枚举到 5 层：生产最多 3 层，给以后新增探测层留余量。
+        macro_rules! try_prefixed_layers {
+            ($any:expr, $($ty:ty),+ $(,)?) => {
+                $(
+                    if let Some(stream) = $any.downcast_mut::<$ty>() {
+                        if stream.prefix_exhausted() {
+                            if let Some(fd) = tcp_fd_from_any(stream.inner_mut()) {
+                                return Some(fd);
+                            }
+                        }
+                    }
+                )+
+            };
         }
-        if let Some(stream) = any.downcast_mut::<PrefixedStream<TcpStream>>() {
-            if !stream.prefix_exhausted() {
-                return None;
-            }
-            return Some(stream.inner_mut().as_raw_fd());
-        }
-        if let Some(stream) = any.downcast_mut::<PrefixedStream<PrefixedStream<BoxStream>>>() {
-            if !stream.prefix_exhausted() {
-                return None;
-            }
-            let inner = stream.inner_mut();
-            if !inner.prefix_exhausted() {
-                return None;
-            }
-            return tcp_fd_from_any(box_stream_inner_mut(inner.inner_mut()).as_any_mut());
-        }
-        if let Some(stream) = any.downcast_mut::<PrefixedStream<PrefixedStream<TcpStream>>>() {
-            if !stream.prefix_exhausted() {
-                return None;
-            }
-            let inner = stream.inner_mut();
-            if !inner.prefix_exhausted() {
-                return None;
-            }
-            return Some(inner.inner_mut().as_raw_fd());
-        }
+        try_prefixed_layers!(
+            any,
+            PrefixedStream<TcpStream>,
+            PrefixedStream<BoxStream>,
+            PrefixedStream<PrefixedStream<TcpStream>>,
+            PrefixedStream<PrefixedStream<BoxStream>>,
+            PrefixedStream<PrefixedStream<PrefixedStream<TcpStream>>>,
+            PrefixedStream<PrefixedStream<PrefixedStream<BoxStream>>>,
+            PrefixedStream<PrefixedStream<PrefixedStream<PrefixedStream<TcpStream>>>>,
+            PrefixedStream<PrefixedStream<PrefixedStream<PrefixedStream<BoxStream>>>>,
+            PrefixedStream<
+                PrefixedStream<PrefixedStream<PrefixedStream<PrefixedStream<TcpStream>>>>,
+            >,
+            PrefixedStream<
+                PrefixedStream<PrefixedStream<PrefixedStream<PrefixedStream<BoxStream>>>>,
+            >,
+        );
         None
     }
 
@@ -959,6 +968,9 @@ mod imp {
                 eprintln!("skip: 当前内核/环境不支持 io_uring");
                 return;
             }
+            // `io_uring_relay_count()` 是进程级全局计数；与 ENV_LOCK 同步，
+            // 避免 `relay_between_env_switch` 的「off 不增长」断言被并行测试干扰。
+            let _lock = ENV_LOCK.lock().await;
             let payload = sample_payload(2 * 1024 * 1024 + 123);
             let (_, counts) = roundtrip_with_relay(
                 |a, b| async move { relay_tcp_io_uring(&a, &b).await },
@@ -975,6 +987,8 @@ mod imp {
                 eprintln!("skip: 当前内核/环境不支持 io_uring");
                 return;
             }
+            // 见 `uring_roundtrip_and_half_close`：与全局计数断言串行化。
+            let _lock = ENV_LOCK.lock().await;
             let payload = sample_payload(256 * 1024 + 7);
             for slots in [1usize, 2] {
                 for fixed in [true, false] {
@@ -1007,6 +1021,8 @@ mod imp {
                 eprintln!("skip: 当前内核/环境不支持 io_uring");
                 return;
             }
+            // 见 `uring_roundtrip_and_half_close`：与全局计数断言串行化。
+            let _lock = ENV_LOCK.lock().await;
             const LEN: usize = 4 * 1024 * 1024 + 321;
             let client_data = sample_payload(LEN);
 
@@ -1183,6 +1199,86 @@ mod imp {
             // 普通包装（非 TcpStream）：返回 None
             let (mut ca, _ra) = tokio::io::duplex(64);
             assert!(tcp_fd_from_any(&mut ca as &mut dyn Any).is_none());
+        }
+
+        /// Round 18：主端口 mux 读走首部后，`dispatch_main_conn` 的
+        /// `PrefixedStream(head)` + `handle_conn` + `tls::accept_server` 会留下
+        /// **3 层连续**已消费前缀（`PrefixedStream<PrefixedStream<
+        /// PrefixedStream<TcpStream>>>`）。`raw_tcp_pair` 必须仍能识别出两侧
+        /// 裸 TcpStream，否则 io_uring 快路径在 auto/require 下都会静默退回
+        /// epoll（`require` 也不会报错）。
+        #[tokio::test]
+        async fn raw_tcp_pair_unwraps_three_nested_prefixed_layers() {
+            // 裸 3 层形态（wire-crypto 审计的测试）：PS<PS<PS<TcpStream>>>。
+            let (mut client, server) = tcp_pair().await;
+            let server_fd = server.as_raw_fd();
+            client.write_all(b"abc").await.unwrap();
+            let mut prefixed = PrefixedStream::new(
+                vec![b'a'],
+                PrefixedStream::new(vec![b'b'], PrefixedStream::new(vec![b'c'], server)),
+            );
+            let mut got = [0u8; 3];
+            prefixed.read_exact(&mut got).await.unwrap();
+            assert_eq!(&got, b"abc");
+            // 直接传 3 层具体类型（未装箱）也必须识别。
+            assert_eq!(
+                raw_tcp_pair(&mut client, &mut prefixed),
+                Some((client.as_raw_fd(), server_fd)),
+                "3 层连续已消费 PrefixedStream 必须仍走 io_uring 快路径"
+            );
+            // 再包一层 BoxStream（bridge 里的类型擦除）同样识别。
+            let mut boxed: BoxStream = Box::pin(prefixed);
+            assert_eq!(
+                raw_tcp_pair(&mut client, &mut boxed),
+                Some((client.as_raw_fd(), server_fd))
+            );
+
+            // 4 层（全空前缀 = 已消费）也应识别：给以后新增探测层留余量。
+            let (mut client4, server4) = tcp_pair().await;
+            let server4_fd = server4.as_raw_fd();
+            let mut four = PrefixedStream::new(
+                Vec::new(),
+                PrefixedStream::new(
+                    Vec::new(),
+                    PrefixedStream::new(Vec::new(), PrefixedStream::new(Vec::new(), server4)),
+                ),
+            );
+            assert_eq!(
+                raw_tcp_pair(&mut client4, &mut four),
+                Some((client4.as_raw_fd(), server4_fd)),
+                "4 层连续已消费前缀也应识别"
+            );
+
+            // 任一层前缀没消费完 ⇒ 不能当裸 fd（会丢前缀字节）。
+            let (mut client5, server5) = tcp_pair().await;
+            let inner = PrefixedStream::new(vec![b'z'], server5);
+            let mut outer = PrefixedStream::new(Vec::new(), PrefixedStream::new(Vec::new(), inner));
+            assert!(
+                raw_tcp_pair(&mut client5, &mut outer).is_none(),
+                "最内层前缀尚未消费时必须回退 epoll"
+            );
+
+            // 真实 mux+明文栈（`vhostHTTPPort == bindPort`、`tcpMux=false`）：
+            // dispatch 的 head 层（PS<TcpStream>）→ handle_conn 的 PS<PS<TcpStream>>
+            // → tls 的 PS<BoxStream> → bridge 再 Box::pin。3 层前缀，其中两层
+            // 相邻、第三层隔着 BoxStream。
+            let (mut client6, server6) = tcp_pair().await;
+            let server6_fd = server6.as_raw_fd();
+            client6.write_all(b"0123456789XYabcdefgh").await.unwrap();
+            let mut ok = [0u8; 1];
+            let mut s0 = PrefixedStream::new(b"0123456789".to_vec(), server6);
+            s0.read_exact(&mut ok).await.unwrap();
+            let mut b1: BoxStream = Box::pin(PrefixedStream::new(vec![ok[0]], s0));
+            b1.read_exact(&mut ok).await.unwrap();
+            let mut b2: BoxStream = Box::pin(PrefixedStream::new(vec![ok[0]], b1));
+            let mut drain = [0u8; 14];
+            b2.read_exact(&mut drain).await.unwrap();
+            let mut b3: BoxStream = Box::pin(b2);
+            assert_eq!(
+                raw_tcp_pair(&mut client6, &mut b3),
+                Some((client6.as_raw_fd(), server6_fd)),
+                "真实 mux+明文工作连接栈必须仍能识别裸 TcpStream"
+            );
         }
 
         /// 内核不支持 io_uring 时（WSL1 4.4 等）：
