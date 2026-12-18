@@ -26,7 +26,9 @@ use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
 use futures::stream::{FuturesUnordered, StreamExt};
-use rustls::pki_types::CertificateDer;
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::{DigitallySignedStruct, SignatureScheme};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::Instant;
@@ -177,13 +179,13 @@ async fn request_inner(
     });
 
     let mut stream: BoxStream = if via_proxy {
-        connect_via_proxy(&hostport, target, opts, deadline).await?
+        connect_via_proxy(target, opts, deadline).await?
     } else {
         Box::pin(connect_tcp(&hostport, opts, deadline).await?)
     };
 
     if target.tls {
-        let name = rustls::pki_types::ServerName::try_from(target.host.clone())
+        let name = tls_server_name(&target.host)
             .map_err(|e| anyhow!("无效的 TLS 主机名 {}：{e:?}", target.host))?;
         let cfg = client_tls_config(opts)?;
         stream = Box::pin(
@@ -377,18 +379,13 @@ async fn connect_tcp(hostport: &str, opts: &Options, deadline: Instant) -> Resul
 ///
 /// 其它 scheme 会**明确报错**而不是悄悄直连 —— 静默直连会绕过用户刻意
 /// 配置的网络路径，属于安全上的意外。
-async fn connect_via_proxy(
-    hostport: &str,
-    target: &Url,
-    opts: &Options,
-    deadline: Instant,
-) -> Result<BoxStream> {
+async fn connect_via_proxy(target: &Url, opts: &Options, deadline: Instant) -> Result<BoxStream> {
+    let target_port = target.port.unwrap_or(if target.tls { 443 } else { 80 });
     let proxy = Url::parse(&opts.proxy_url)?;
     let scheme = proxy.raw_scheme.as_str();
     if scheme.eq_ignore_ascii_case("socks5") || scheme.eq_ignore_ascii_case("socks5h") {
         // OIDC 的 `proxyURL` 与官方一致也支持 SOCKS5。复用 net_proxy 现有实现
         // （含用户名/密码认证、IPv4/IPv6/域名）；域名交给代理解析。
-        let target_port = target.port.unwrap_or(if target.tls { 443 } else { 80 });
         let proxy_port = proxy.port.unwrap_or(1080);
         return crate::net_proxy::connect_with_deadline(
             &opts.proxy_url,
@@ -417,7 +414,7 @@ async fn connect_via_proxy(
     let mut stream: BoxStream =
         Box::pin(connect_tcp(&host_port(&proxy.host, pport), opts, deadline).await?);
     if proxy.tls {
-        let name = rustls::pki_types::ServerName::try_from(proxy.host.clone())
+        let name = tls_server_name(&proxy.host)
             .map_err(|e| anyhow!("无效的代理主机名 {}：{e:?}", proxy.host))?;
         stream = Box::pin(
             TlsConnector::from(client_tls_config(opts)?)
@@ -428,11 +425,14 @@ async fn connect_via_proxy(
     }
 
     if target.tls {
+        let connect_authority = authority_host_port(&target.host, target_port);
         let auth_line = proxy
             .proxy_auth_header()
             .map(|a| format!("Proxy-Authorization: {a}\r\n"))
             .unwrap_or_default();
-        let req = format!("CONNECT {hostport} HTTP/1.1\r\nHost: {hostport}\r\n{auth_line}\r\n");
+        let req = format!(
+            "CONNECT {connect_authority} HTTP/1.1\r\nHost: {connect_authority}\r\n{auth_line}\r\n"
+        );
         stream.write_all(req.as_bytes()).await?;
         stream.flush().await.ok();
         let head = read_until_headers_end(&mut stream).await?;
@@ -443,10 +443,337 @@ async fn connect_via_proxy(
             .and_then(|s| s.parse::<u16>().ok())
             .unwrap_or(0);
         if status != 200 {
-            bail!("代理拒绝 CONNECT {hostport}：HTTP {status}");
+            bail!("代理拒绝 CONNECT {connect_authority}：HTTP {status}");
         }
     }
     Ok(stream)
+}
+
+/// 把 URL 主机里 IPv6 zone 的 `%25`（RFC 6874）还原成内部拨号用的 `%`。
+///
+/// 只在确实出现 `%25` 时做百分号解码：未转义的 `%12` 是原始 zone id，
+/// 不能当成百分号转义（否则 `%12` 会变成控制字符）。
+pub(crate) fn decode_url_ipv6_zone(host: &str) -> String {
+    if host.contains("%25") {
+        percent_decode(host)
+    } else {
+        host.to_string()
+    }
+}
+
+/// `Host` / `CONNECT` / 代理绝对 URI 里的主机部分。
+///
+/// * IPv6 字面量加方括号（`::1` → `[::1]`）；
+/// * 按 RFC 6874 / Go `net/http` 的 `removeZone`，发出时去掉 `%zone`
+///   （zone 只在本地拨号时有意义，代理/对端无法使用）。
+pub(crate) fn authority_host(host: &str) -> String {
+    let host = host.trim();
+    let host = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    if host.contains(':') {
+        let ip = host.split('%').next().unwrap_or(host);
+        format!("[{ip}]")
+    } else {
+        host.to_string()
+    }
+}
+
+/// `host:port` 形式的 authority（CONNECT 请求目标 / `Host`），IPv6 加方括号并去 zone。
+pub(crate) fn authority_host_port(host: &str, port: u16) -> String {
+    format!("{}:{port}", authority_host(host))
+}
+
+/// 构造 rustls 的 `ServerName`：剥掉 IPv6 方括号与 `%zone`。
+///
+/// 与 Go `crypto/tls.hostnameInSNI` 一致：IP 字面量交给 rustls 作为
+/// `IpAddress`（按证书的 IP SAN 校验；rustls 对 IP 不发 SNI），域名照常发 SNI。
+/// rustls 的 `DnsName` / `IpAddr` 都不认识 `[::1]` 或 `fe80::1%eth0`。
+///
+/// 另外兼容末段全数字的域名（`idp.123` / `idp.corp.10`）：rustls-pki-types 的
+/// `DnsName` 按 WHATWG 的“末段全数字 = IPv4”启发式拒绝它们，但 Go / X.509
+/// 都接受这种合法 DNS 名并照常发 SNI。见 [`numeric_final_label_server_name`]。
+pub fn tls_server_name(
+    host: &str,
+) -> std::result::Result<ServerName<'static>, rustls::pki_types::InvalidDnsNameError> {
+    let host = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    let sni = host.split('%').next().unwrap_or(host);
+    match ServerName::try_from(sni.to_string()) {
+        Ok(name) => Ok(name),
+        Err(err) => numeric_final_label_server_name(sni).ok_or(err),
+    }
+}
+
+/// 最后一个标签是否全数字（允许末尾一个 `.`）。
+fn has_numeric_final_label(host: &str) -> bool {
+    let body = host.strip_suffix('.').unwrap_or(host);
+    let Some(last) = body.rsplit('.').next() else {
+        return false;
+    };
+    !last.is_empty() && last.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// 让末段全数字的合法 DNS 名通过 rustls-pki-types 的 `DnsName` 校验。
+///
+/// `rustls-pki-types 1.15` 的 `DnsName::validate` 把 `idp.123` 当成可能的
+/// IPv4（WHATWG URL 主机规则）而拒绝，`ServerName::try_from` 的 IP 回退也
+/// 不认它；Go `crypto/tls` 没有这条限制。这里**只绕过最后一条启发式**：
+///
+/// 1. 把最后一个标签的末位数字临时换成 `a`，先交给 `DnsName::try_from`
+///    完成其余全部校验（空标签、长度、非法字符、末尾连字符……）；
+/// 2. 拿到 owned `DnsName` 后把该字节改回原数字 —— 长度不变、仍是合法
+///    ASCII/UTF-8，`DnsName` 的 `&str` 仍指向同一块堆内存。
+///
+/// 仅在名字确实以全数字标签结尾（允许末尾一个 `.`）时才会走这里；
+/// 真 IPv4 会先被 `ServerName::try_from` 识别成 `IpAddress`，不会进来。
+fn numeric_final_label_server_name(host: &str) -> Option<ServerName<'static>> {
+    use rustls::pki_types::DnsName;
+
+    if !has_numeric_final_label(host) {
+        return None;
+    }
+    let (body, trailing_dot) = match host.strip_suffix('.') {
+        Some(body) => (body, true),
+        None => (host, false),
+    };
+    let last_idx = body.len() - 1;
+    let original = body.as_bytes()[last_idx];
+
+    let mut probe = String::with_capacity(host.len());
+    probe.push_str(&body[..last_idx]);
+    probe.push('a');
+    if trailing_dot {
+        probe.push('.');
+    }
+    let dns = DnsName::try_from(probe).ok()?;
+
+    // SAFETY: `DnsName::try_from(String)` 内部是 `String`，我们只把一个
+    // ASCII 字节 `a` 原地改成另一个 ASCII 数字；字节长度、堆地址都不变。
+    // 此刻没有任何借自 `dns` 的 `&str` 仍在使用（临时 `as_ref()` 已结束），
+    // 改完后的 `idp.123` 是合法 DNS 名，只是不满足 pki-types 那条额外启发式。
+    unsafe {
+        let ptr = dns.as_ref().as_ptr() as *mut u8;
+        ptr.add(last_idx).write(original);
+    }
+    Some(ServerName::DnsName(dns))
+}
+
+/// 在 rustls 默认的 `WebPkiServerVerifier` 外再包一层：证书链、有效期、EKU、
+/// 普通域名/IP 的主机名校验仍全部由 webpki 完成；只有 webpki 自己也会误拒的
+/// “末段全数字 DNS 名”才补做一次 DNS SAN 匹配。
+///
+/// `rustls-webpki 0.103` 的 `is_valid_dns_id` 和 pki-types 一样，对参考名和
+/// 证书 SAN 都拒绝末段全数字；但 RFC 5280 / Go `crypto/x509` 接受 `idp.123`。
+#[derive(Debug)]
+struct NumericFinalLabelDnsVerifier {
+    inner: Arc<dyn ServerCertVerifier>,
+}
+
+impl ServerCertVerifier for NumericFinalLabelDnsVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        ocsp_response: &[u8],
+        now: UnixTime,
+    ) -> std::result::Result<ServerCertVerified, rustls::Error> {
+        match self.inner.verify_server_cert(
+            end_entity,
+            intermediates,
+            server_name,
+            ocsp_response,
+            now,
+        ) {
+            Ok(verified) => Ok(verified),
+            Err(rustls::Error::InvalidCertificate(err))
+                if matches!(
+                    err,
+                    rustls::CertificateError::NotValidForName
+                        | rustls::CertificateError::NotValidForNameContext { .. }
+                ) =>
+            {
+                // webpki 的链 / 有效期 / EKU 校验都已通过，只差名字匹配
+                // （末段全数字时 webpki 校验参考名必失败）。补做 DNS SAN 匹配。
+                if let ServerName::DnsName(dns) = server_name {
+                    if has_numeric_final_label(dns.as_ref())
+                        && certificate_matches_dns_san(end_entity, dns.as_ref())
+                    {
+                        return Ok(ServerCertVerified::assertion());
+                    }
+                }
+                Err(rustls::Error::InvalidCertificate(err))
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.inner.supported_verify_schemes()
+    }
+
+    fn requires_raw_public_keys(&self) -> bool {
+        self.inner.requires_raw_public_keys()
+    }
+
+    fn root_hint_subjects(&self) -> Option<&[rustls::DistinguishedName]> {
+        self.inner.root_hint_subjects()
+    }
+}
+
+/// 证书里的 DNS SAN 是否与 `host` 匹配。只在末段全数字的兜底路径使用：
+/// 精确匹配，或证书最左标签为整段 `*` 的通配；ASCII 大小写不敏感，忽略
+/// 参考名 / 展示名末尾的一个 `.`。解析失败时保守返回 false。
+fn certificate_matches_dns_san(cert_der: &CertificateDer<'_>, host: &str) -> bool {
+    let Some(sans) = certificate_dns_sans(cert_der.as_ref()) else {
+        return false;
+    };
+    let host = host.strip_suffix('.').unwrap_or(host);
+    sans.iter().any(|san| dns_name_matches(host, san))
+}
+
+fn dns_name_matches(host: &str, presented: &[u8]) -> bool {
+    let Ok(presented) = std::str::from_utf8(presented) else {
+        return false;
+    };
+    let presented = presented.strip_suffix('.').unwrap_or(presented);
+    if host.is_empty() || presented.is_empty() {
+        return false;
+    }
+    if let Some(suffix) = presented.strip_prefix("*.") {
+        // 通配只匹配最左一个标签（与 Go / 常见 X.509 校验一致）。
+        match host.split_once('.') {
+            Some((first, rest)) => !first.is_empty() && rest.eq_ignore_ascii_case(suffix),
+            None => false,
+        }
+    } else {
+        host.eq_ignore_ascii_case(presented)
+    }
+}
+
+/// 极简 DER TLV 读取器（单字节 tag + 短/长长度），只用于从 X.509 证书里取
+/// subjectAltName 的 dNSName；其它结构一律按“不符合预期”保守拒绝。
+struct DerReader<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> DerReader<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self { data, pos: 0 }
+    }
+
+    fn peek_tag(&self) -> Option<u8> {
+        self.data.get(self.pos).copied()
+    }
+
+    fn read_tlv(&mut self) -> Option<(u8, &'a [u8])> {
+        let tag = *self.data.get(self.pos)?;
+        let first = *self.data.get(self.pos + 1)?;
+        self.pos += 2;
+        let len = if first & 0x80 == 0 {
+            first as usize
+        } else {
+            let n = (first & 0x7f) as usize;
+            if n == 0 || n > 4 {
+                return None;
+            }
+            let mut len = 0usize;
+            for _ in 0..n {
+                len = (len << 8) | (*self.data.get(self.pos)? as usize);
+                self.pos += 1;
+            }
+            len
+        };
+        let end = self.pos.checked_add(len)?;
+        let value = self.data.get(self.pos..end)?;
+        self.pos = end;
+        Some((tag, value))
+    }
+
+    fn read_sequence(&mut self) -> Option<&'a [u8]> {
+        let (tag, value) = self.read_tlv()?;
+        (tag == 0x30).then_some(value)
+    }
+}
+
+/// 取出证书 `subjectAltName` 扩展里的全部 `dNSName`（不含其它 GeneralName）。
+fn certificate_dns_sans(cert_der: &[u8]) -> Option<Vec<&[u8]>> {
+    const SAN_OID: &[u8] = &[0x55, 0x1d, 0x11]; // 2.5.29.17
+
+    let mut cert = DerReader::new(cert_der);
+    let cert_seq = cert.read_sequence()?;
+    let mut cert_fields = DerReader::new(cert_seq);
+    let tbs = cert_fields.read_sequence()?;
+
+    let mut fields = DerReader::new(tbs);
+    if fields.peek_tag() == Some(0xa0) {
+        fields.read_tlv()?; // version [0] EXPLICIT
+    }
+    // serialNumber, signature, issuer, validity, subject, subjectPublicKeyInfo
+    for _ in 0..6 {
+        fields.read_tlv()?;
+    }
+
+    let mut out = Vec::new();
+    while let Some((tag, value)) = fields.read_tlv() {
+        if tag != 0xa3 {
+            continue; // issuerUniqueID [1] / subjectUniqueID [2]
+        }
+        let mut explicit = DerReader::new(value);
+        let ext_seq = explicit.read_sequence()?; // SEQUENCE OF Extension
+        let mut exts = DerReader::new(ext_seq);
+        while let Some((ext_tag, ext)) = exts.read_tlv() {
+            if ext_tag != 0x30 {
+                return None;
+            }
+            let mut ext_fields = DerReader::new(ext);
+            let (oid_tag, oid) = ext_fields.read_tlv()?;
+            if oid_tag != 0x06 {
+                return None;
+            }
+            let (mut tag, mut value) = ext_fields.read_tlv()?;
+            if tag == 0x01 {
+                (tag, value) = ext_fields.read_tlv()?;
+            }
+            if tag != 0x04 {
+                return None;
+            }
+            if oid == SAN_OID {
+                let mut san_wrap = DerReader::new(value);
+                let general_names = san_wrap.read_sequence()?;
+                let mut names = DerReader::new(general_names);
+                while let Some((name_tag, name)) = names.read_tlv() {
+                    if name_tag == 0x82 {
+                        out.push(name);
+                    }
+                }
+            }
+        }
+    }
+    Some(out)
 }
 
 /// 把 `host` + `port` 拼成 resolver / CONNECT 可接受的字符串（IPv6 加方括号）。
@@ -642,19 +969,7 @@ impl Url {
         } else {
             tail
         };
-        let (host, port) = match authority.rsplit_once(':') {
-            // 注意 IPv6 是 [::1]:8080 的形式
-            Some((h, p)) if !h.ends_with(']') || authority.starts_with('[') => {
-                match p.parse::<u16>() {
-                    Ok(p) => (
-                        h.trim_matches(|c| c == '[' || c == ']').to_string(),
-                        Some(p),
-                    ),
-                    Err(_) => (authority.to_string(), None),
-                }
-            }
-            _ => (authority.to_string(), None),
-        };
+        let (host, port) = parse_host_port(authority)?;
         if host.is_empty() {
             bail!("URL 里没有主机名：{s}");
         }
@@ -688,12 +1003,13 @@ impl Url {
         &self.path_and_query
     }
 
-    /// `Host:` 头里的值（非默认端口才带端口）。
+    /// `Host:` 头里的值（非默认端口才带端口；IPv6 加方括号并去 `%zone`）。
     pub fn host_header(&self) -> String {
+        let host = authority_host(&self.host);
         let dflt = if self.tls { 443 } else { 80 };
         match self.port {
-            Some(p) if p != dflt => format!("{}:{}", self.host, p),
-            _ => self.host.clone(),
+            Some(p) if p != dflt => format!("{host}:{p}"),
+            _ => host,
         }
     }
 
@@ -702,6 +1018,77 @@ impl Url {
         let scheme = if self.tls { "https" } else { "http" };
         format!("{}://{}{}", scheme, self.host_header(), self.path_and_query)
     }
+}
+
+/// 解析 URL authority 里的 `host[:port]`。
+///
+/// * `[::1]` / `[::1]:8080` / `[fe80::1%25eth0]:8080`：host 不带方括号，
+///   方括号里的 zone 按 RFC 6874 把 `%25` 还原成 `%`（内部拨号用）；
+/// * 非方括号：`host[:port]`；也兼容 `::1` / `::1:8080` 这种未加括号的
+///   IPv6 写法（按最后一个 `:` 尝试拆端口，与 Go `url.Parse` 一致）；
+/// * 端口非法、方括号未闭合或有尾随垃圾时明确报错，而不是把坏主机名
+///   悄悄传给 resolver。
+fn parse_host_port(authority: &str) -> Result<(String, Option<u16>)> {
+    if let Some(rest) = authority.strip_prefix('[') {
+        let (host, tail) = rest
+            .split_once(']')
+            .ok_or_else(|| anyhow!("URL 的 IPv6 字面量缺少 `]`：{authority}"))?;
+        let port = match tail {
+            "" => None,
+            _ => {
+                let p = tail
+                    .strip_prefix(':')
+                    .ok_or_else(|| anyhow!("URL 主机 `]` 之后只能是 `:port`：{authority}"))?;
+                if p.is_empty() {
+                    None
+                } else {
+                    Some(
+                        p.parse::<u16>()
+                            .with_context(|| format!("URL 端口不是数字：{p:?}"))?,
+                    )
+                }
+            }
+        };
+        let host = decode_url_ipv6_zone(host);
+        if host.is_empty() {
+            bail!("URL 里没有主机名：{authority}");
+        }
+        if !is_ipv6_literal(&host) {
+            bail!("URL 方括号里的主机不是合法 IPv6 字面量：{authority}");
+        }
+        return Ok((host, port));
+    }
+
+    if let Some((h, p)) = authority.rsplit_once(':') {
+        if p.is_empty() && !h.contains(':') {
+            return Ok((h.to_string(), None));
+        }
+        if let Ok(port) = p.parse::<u16>() {
+            // `::1` 的最后一段 `1` 也能解析成端口，但整体才是合法 IPv6
+            // 字面量（`:` 不是 IPv6）；`::1:8080` 则按最后一个 `:` 拆端口。
+            if h.contains(':') && !is_ipv6_literal(h) && is_ipv6_literal(authority) {
+                return Ok((decode_url_ipv6_zone(authority), None));
+            }
+            if h.is_empty() {
+                bail!("URL 里没有主机名：{authority}");
+            }
+            return Ok((decode_url_ipv6_zone(h), Some(port)));
+        }
+        if is_ipv6_literal(authority) {
+            return Ok((decode_url_ipv6_zone(authority), None));
+        }
+        bail!("URL 端口不是数字：{p:?}（{authority}）");
+    }
+    Ok((decode_url_ipv6_zone(authority), None))
+}
+
+/// IPv6 字面量（允许 `%zone`；`Ipv6Addr` 自己不认识 zone）。
+fn is_ipv6_literal(host: &str) -> bool {
+    host.split('%')
+        .next()
+        .unwrap_or(host)
+        .parse::<std::net::Ipv6Addr>()
+        .is_ok()
 }
 
 // ---------------------------------------------------------------------------
@@ -735,9 +1122,29 @@ fn client_tls_config(opts: &Options) -> Result<Arc<rustls::ClientConfig>> {
                 .with_context(|| format!("加载 CA 文件 {} 里的证书失败", opts.trusted_ca_file))?;
         }
     }
+    let verifier = build_httpc_server_cert_verifier(roots)?;
     Ok(Arc::new(
-        builder.with_root_certificates(roots).with_no_client_auth(),
+        builder
+            .dangerous()
+            .with_custom_certificate_verifier(verifier)
+            .with_no_client_auth(),
     ))
+}
+
+/// 构造 HTTP 客户端（OIDC / 插件 / 自检）用的证书校验器。
+///
+/// 与 rustls 默认一样用 `WebPkiServerVerifier` 校验证书链与主机名，只额外
+/// 支持 webpki 自己也会误拒的末段全数字 DNS 名（如 `idp.123`）。
+fn build_httpc_server_cert_verifier(
+    roots: rustls::RootCertStore,
+) -> Result<Arc<dyn ServerCertVerifier>> {
+    let inner = rustls::client::WebPkiServerVerifier::builder_with_provider(
+        Arc::new(roots),
+        crypto_provider(),
+    )
+    .build()
+    .map_err(|e| anyhow!("构造 TLS 证书校验器失败：{e:?}"))?;
+    Ok(Arc::new(NumericFinalLabelDnsVerifier { inner }))
 }
 
 /// 从 PEM 文件里读出所有 CERTIFICATE 块。
@@ -1127,6 +1534,641 @@ mod tests {
             attempts.load(Ordering::SeqCst),
             3,
             "错峰应让三个地址都在 deadline 前得到尝试机会"
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // Round 21：方括号 IPv6 字面量（Host / SNI / 代理 / scope）
+    // ------------------------------------------------------------------
+
+    /// 读一个 HTTP 请求头（到 `\r\n\r\n` 为止），原样返回。
+    async fn read_request_head<S>(s: &mut S) -> String
+    where
+        S: tokio::io::AsyncRead + Unpin,
+    {
+        let mut buf = Vec::new();
+        let mut one = [0u8; 512];
+        while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = s.read(&mut one).await.expect("读请求头失败");
+            assert!(n > 0, "客户端在发完请求头前关闭了连接");
+            buf.extend_from_slice(&one[..n]);
+        }
+        String::from_utf8_lossy(&buf).to_string()
+    }
+
+    /// 测试用临时 PEM 文件；Drop 时删掉。
+    struct TempPem(std::path::PathBuf);
+
+    impl TempPem {
+        fn new(tag: &str, pem: &str) -> Self {
+            let uniq = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let path = std::env::temp_dir().join(format!(
+                "nfrp-httpc-{tag}-{}-{uniq}.pem",
+                std::process::id()
+            ));
+            std::fs::write(&path, pem).unwrap();
+            Self(path)
+        }
+
+        fn path_string(&self) -> String {
+            self.0.to_string_lossy().into_owned()
+        }
+    }
+
+    impl Drop for TempPem {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    /// 生成一张带指定 SAN（IP 或 DNS）的服务端证书（由临时 CA 签发），返回
+    /// `(ServerConfig, ca_pem, server_cert_der)`。
+    fn tls_server_material_full(
+        sans: &[&str],
+    ) -> (Arc<rustls::ServerConfig>, String, CertificateDer<'static>) {
+        use rcgen::{
+            BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, KeyPair,
+            KeyUsagePurpose,
+        };
+
+        let ca_key = KeyPair::generate().unwrap();
+        let mut ca_params = CertificateParams::new(vec!["nfrp-httpc-test-ca".to_string()]).unwrap();
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        ca_params.key_usages = vec![
+            KeyUsagePurpose::KeyCertSign,
+            KeyUsagePurpose::CrlSign,
+            KeyUsagePurpose::DigitalSignature,
+        ];
+        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+
+        let server_key = KeyPair::generate().unwrap();
+        let mut server_params =
+            CertificateParams::new(sans.iter().map(|s| s.to_string()).collect::<Vec<_>>()).unwrap();
+        server_params
+            .extended_key_usages
+            .push(ExtendedKeyUsagePurpose::ServerAuth);
+        let server_cert = server_params
+            .signed_by(&server_key, &ca_cert, &ca_key)
+            .unwrap();
+
+        let cfg = rustls::ServerConfig::builder_with_provider(crypto_provider())
+            .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![server_cert.der().clone()],
+                rustls::pki_types::PrivatePkcs8KeyDer::from(server_key.serialize_der()).into(),
+            )
+            .expect("构造测试 TLS 服务端配置失败");
+        (Arc::new(cfg), ca_cert.pem(), server_cert.der().clone())
+    }
+
+    /// 生成一张带指定 SAN（IP 或 DNS）的服务端证书（由临时 CA 签发），返回
+    /// `(ServerConfig, ca_pem)`；测试用 `trusted_ca_file` 信任该 CA。
+    fn tls_server_material(sans: &[&str]) -> (Arc<rustls::ServerConfig>, String) {
+        let (cfg, ca_pem, _cert) = tls_server_material_full(sans);
+        (cfg, ca_pem)
+    }
+
+    fn ipv6_tls_server_material() -> (Arc<rustls::ServerConfig>, String) {
+        tls_server_material(&["::1"])
+    }
+
+    /// 纯函数：URL 解析、Host / 绝对 URI、SNI 与 scope 的规范化。
+    #[test]
+    fn url_ipv6_方括号_host_sni_与_scope_规范化() {
+        // 显式端口：Host / 绝对 URI 必须带方括号（修复前是 `::1:53701`）。
+        let u = Url::parse("http://[::1]:53701/api/status").unwrap();
+        assert_eq!(u.host, "::1");
+        assert_eq!(u.port, Some(53701));
+        assert_eq!(u.host_header(), "[::1]:53701");
+        assert_eq!(u.full(), "http://[::1]:53701/api/status");
+        assert_eq!(host_port(&u.host, 53701), "[::1]:53701");
+
+        // 无端口：修复前 host 是 "[::1]"（带方括号），TLS SNI 直接报
+        // InvalidDnsNameError。
+        let u = Url::parse("https://[::1]/token").unwrap();
+        assert_eq!(u.host, "::1");
+        assert_eq!(u.port, None);
+        assert_eq!(u.host_header(), "[::1]");
+        assert_eq!(u.full(), "https://[::1]/token");
+        let name = tls_server_name(&u.host).unwrap();
+        assert_eq!(name.to_str(), "::1");
+        assert!(
+            matches!(name, rustls::pki_types::ServerName::IpAddress(_)),
+            "IPv6 字面量应作为 IpAddress（按 IP SAN 校验、不发 SNI）"
+        );
+
+        // 显式默认端口仍按既有规则省略端口，但方括号不能丢。
+        let u = Url::parse("https://[::1]:443/token").unwrap();
+        assert_eq!(u.port, Some(443));
+        assert_eq!(u.host_header(), "[::1]");
+        assert_eq!(u.full(), "https://[::1]/token");
+        let u = Url::parse("https://[::1]:8443/token").unwrap();
+        assert_eq!(u.host_header(), "[::1]:8443");
+        assert_eq!(u.full(), "https://[::1]:8443/token");
+
+        // IPv4-mapped IPv6 也是 IPv6 字面量。
+        let u = Url::parse("http://[::ffff:127.0.0.1]:8080/").unwrap();
+        assert_eq!(u.host, "::ffff:127.0.0.1");
+        assert_eq!(u.host_header(), "[::ffff:127.0.0.1]:8080");
+
+        // RFC 6874 zone：URL 里写 %25，内部拨号用 %；SNI / Host 去 zone。
+        let u = Url::parse("http://[fe80::1%25eth0]:8080/x").unwrap();
+        assert_eq!(u.host, "fe80::1%eth0");
+        assert_eq!(u.host_header(), "[fe80::1]:8080");
+        assert_eq!(u.full(), "http://[fe80::1]:8080/x");
+        assert_eq!(host_port(&u.host, 8080), "[fe80::1%eth0]:8080");
+        assert_eq!(tls_server_name(&u.host).unwrap().to_str(), "fe80::1");
+        // `%2512` 解码一次后必须是原始 zone id `%12`，不能把 `%12` 再当转义。
+        let u = Url::parse("http://[fe80::1%2512]:8080/x").unwrap();
+        assert_eq!(u.host, "fe80::1%12");
+        assert_eq!(host_port(&u.host, 8080), "[fe80::1%12]:8080");
+        assert_eq!(u.host_header(), "[fe80::1]:8080");
+        // 兼容调用方直接给未转义 zone（%eth0）的写法。
+        let u = Url::parse("http://[fe80::1%eth0]:8080/x").unwrap();
+        assert_eq!(u.host, "fe80::1%eth0");
+        assert_eq!(host_port(&u.host, 8080), "[fe80::1%eth0]:8080");
+
+        // 兼容未加方括号的 IPv6（旧实现已能连 `::1:port`，但 Host 缺括号）。
+        let u = Url::parse("http://::1:53701/x").unwrap();
+        assert_eq!((u.host.as_str(), u.port), ("::1", Some(53701)));
+        assert_eq!(u.host_header(), "[::1]:53701");
+        let u = Url::parse("http://::1/x").unwrap();
+        assert_eq!((u.host.as_str(), u.port), ("::1", None));
+        assert_eq!(u.host_header(), "[::1]");
+
+        // 畸形 authority 明确报错（不能把坏主机悄悄交给 resolver）。
+        for bad in [
+            "http://[::1/",
+            "http://[::1]junk/",
+            "http://[::1]:abc/",
+            "http://[::1]:65536/",
+            "http://[not-ipv6]:80/",
+            "http://[]/",
+            "http://::zz/",
+        ] {
+            assert!(Url::parse(bad).is_err(), "必须拒绝：{bad}");
+        }
+    }
+
+    /// x39-httpc：末段全数字的合法 DNS 名（`idp.123`）不能被 pki-types 的
+    /// WHATWG 启发式挡住；真 IP 仍走 `IpAddress`，真非法名仍拒绝。
+    #[test]
+    fn tls_server_name_允许末段全数字的合法域名() {
+        for host in ["idp.123", "idp.corp.10", "123", "idp.123."] {
+            let name = tls_server_name(host).unwrap_or_else(|e| panic!("{host} 应被接受：{e:?}"));
+            assert!(
+                matches!(name, rustls::pki_types::ServerName::DnsName(_)),
+                "{host} 应为 DnsName（照常发 SNI）：{name:?}"
+            );
+            assert_eq!(name.to_str(), host);
+        }
+        for host in [
+            "idp.1.example",
+            "idp.0x1f",
+            "idp.example.com",
+            "ip.1.example",
+        ] {
+            assert!(tls_server_name(host).is_ok(), "{host} 不应被误伤");
+        }
+        assert!(matches!(
+            tls_server_name("127.0.0.1").unwrap(),
+            rustls::pki_types::ServerName::IpAddress(_)
+        ));
+        assert!(matches!(
+            tls_server_name("::1").unwrap(),
+            rustls::pki_types::ServerName::IpAddress(_)
+        ));
+        for host in ["idp.123-", "idp..123", "idp.123/x", "idp.123 "] {
+            assert!(tls_server_name(host).is_err(), "{host} 应被拒绝");
+        }
+    }
+
+    /// x39-httpc：构造出的 `DnsName` 能通过真实 webpki 校验（证书 DNS SAN
+    /// 就是 `idp.123`）；名字不匹配时仍失败。
+    #[test]
+    fn 末段全数字域名_按_dns_san_校验证书() {
+        let (_cfg, ca_pem, cert_der) = tls_server_material_full(&["idp.123"]);
+        let ca = TempPem::new("numeric-verify", &ca_pem);
+        let mut roots = rustls::RootCertStore::empty();
+        for cert in read_pem_certs(&ca.path_string()).unwrap() {
+            roots.add(cert).unwrap();
+        }
+        let verifier = build_httpc_server_cert_verifier(roots).unwrap();
+        let name = tls_server_name("idp.123").unwrap();
+        verifier
+            .verify_server_cert(
+                &cert_der,
+                &[],
+                &name,
+                &[],
+                rustls::pki_types::UnixTime::now(),
+            )
+            .expect("DNS SAN=idp.123 的证书应能通过校验");
+        let other = tls_server_name("idp.124").unwrap();
+        assert!(
+            verifier
+                .verify_server_cert(
+                    &cert_der,
+                    &[],
+                    &other,
+                    &[],
+                    rustls::pki_types::UnixTime::now(),
+                )
+                .is_err(),
+            "名字不匹配时仍应校验失败"
+        );
+    }
+
+    /// x39-httpc：`https://idp.123:<port>/token` 修复前在 ClientHello 之前就报
+    /// InvalidDnsNameError；现在应发出带 `SNI: idp.123` 的 ClientHello。
+    ///
+    /// （rustls 作服务端时自己的 SNI 解析也沿用同一条 WHATWG 启发式，会拒绝
+    /// `idp.123`；Go/OpenSSL 等官方对端则正常，所以这里只抓 ClientHello 验证
+    /// 客户端行为，证书校验由上面的 webpki 测试覆盖。）
+    #[tokio::test]
+    async fn https_末段全数字主机名_会发出含_sni_的_clienthello() {
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let mut filled = 0usize;
+            loop {
+                let n = tokio::time::timeout(Duration::from_secs(3), s.read(&mut buf[filled..]))
+                    .await
+                    .expect("应收到 ClientHello")
+                    .unwrap();
+                assert!(n > 0, "客户端没发 ClientHello 就关了连接");
+                filled += n;
+                if filled >= 5 {
+                    let body_len = u16::from_be_bytes([buf[3], buf[4]]) as usize;
+                    if filled >= 5 + body_len {
+                        break;
+                    }
+                }
+                assert!(filled < buf.len(), "ClientHello 过大");
+            }
+            buf.truncate(filled);
+            buf
+        });
+
+        let dns = spawn_mock_dns_a(&["127.0.0.1"]).await;
+        let opts = Options {
+            dns_server: dns.to_string(),
+            timeout_secs: 5,
+            ..Default::default()
+        };
+        // 假 server 只抓 ClientHello 就关连接，TLS 握手必然以 EOF 结束；
+        // 关键是错误不能再是 ClientHello 之前的“无效的 TLS 主机名”。
+        let err = tokio::time::timeout(
+            Duration::from_secs(8),
+            get(&format!("https://idp.123:{port}/token"), &[], &opts),
+        )
+        .await
+        .expect("请求不应超时")
+        .expect_err("只读 ClientHello 的假 server 不会完成握手");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("TLS 握手失败"), "应进入 TLS 连接阶段：{msg}");
+        assert!(!msg.contains("无效的 TLS 主机名"), "{msg}");
+
+        let hello = server.await.unwrap();
+        // SNI 扩展 wire 编码是 host_name 长度(2 字节) + 主机名；确认
+        // ClientHello 里带 `idp.123`（修复前根本不会发出 ClientHello）。
+        let needle = b"idp.123";
+        assert!(
+            hello.windows(needle.len()).any(|w| w == needle),
+            "ClientHello 的 SNI 扩展应包含 idp.123"
+        );
+    }
+
+    /// 报告里的显式端口复现：`Host: [::1]:port`，请求行仍是 origin-form。
+    #[tokio::test]
+    async fn ipv6_直连_http_显式端口_host_带方括号() {
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("[::1]:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let head = read_request_head(&mut s).await;
+            s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                .await
+                .unwrap();
+            s.shutdown().await.ok();
+            head
+        });
+
+        let opts = Options {
+            timeout_secs: 5,
+            ..Default::default()
+        };
+        let resp = tokio::time::timeout(
+            Duration::from_secs(8),
+            get(&format!("http://[::1]:{port}/api/status"), &[], &opts),
+        )
+        .await
+        .expect("请求不应超时")
+        .expect("直连 IPv6 HTTP 应成功");
+        assert_eq!(resp.status, 200);
+        let head = server.await.unwrap();
+        assert!(head.starts_with("GET /api/status HTTP/1.1\r\n"), "{head}");
+        assert!(
+            head.contains(&format!("\r\nHost: [::1]:{port}\r\n")),
+            "Host 必须带方括号：{head}"
+        );
+    }
+
+    /// 报告里的无端口 HTTPS 复现：按 `https://[::1]/token` 解析，再把 port
+    /// 指到本地临时端口（避免测试绑定 443）。修复前 host 为 `[::1]`，TLS SNI
+    /// 直接失败；现在应按 IP SAN 校验成功，且与 Go 一样不发 SNI。
+    #[tokio::test]
+    async fn ipv6_直连_https_无端口_url_的_sni_与_ip_san() {
+        use tokio::net::TcpListener;
+
+        let (cfg, ca_pem) = ipv6_tls_server_material();
+        let ca = TempPem::new("direct-https", &ca_pem);
+        let listener = TcpListener::bind("[::1]:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let acceptor = tokio_rustls::TlsAcceptor::from(cfg);
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut tls = acceptor.accept(tcp).await.expect("客户端应能完成 TLS 握手");
+            let sni = tls.get_ref().1.server_name().map(str::to_string);
+            let head = read_request_head(&mut tls).await;
+            tls.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                .await
+                .unwrap();
+            tls.shutdown().await.ok();
+            (sni, head)
+        });
+
+        let mut url = Url::parse("https://[::1]/token").unwrap();
+        assert_eq!(url.host, "::1");
+        assert_eq!(url.port, None);
+        url.port = Some(port);
+
+        let opts = Options {
+            trusted_ca_file: ca.path_string(),
+            timeout_secs: 5,
+            ..Default::default()
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let resp = tokio::time::timeout(
+            Duration::from_secs(8),
+            request_inner("GET", &url, &[], None, &opts, deadline),
+        )
+        .await
+        .expect("请求不应超时")
+        .expect("无端口解析出的 IPv6 target 应能通过 IP SAN 校验并完成 TLS");
+        assert_eq!(resp.status, 200);
+        let (sni, head) = server.await.unwrap();
+        assert_eq!(sni, None, "IP 字面量按 Go 语义不发 SNI");
+        assert!(head.starts_with("GET /token HTTP/1.1\r\n"), "{head}");
+        assert!(
+            head.contains(&format!("\r\nHost: [::1]:{port}\r\n")),
+            "{head}"
+        );
+    }
+
+    /// 无端口 HTTPS 目标经 HTTP CONNECT 代理：`CONNECT [::1]:443` 之后在
+    /// 隧道内做 TLS（IP SAN，不发 SNI），Host 为 `[::1]`。不需要绑定 443。
+    #[tokio::test]
+    async fn ipv6_https_无端口_目标_经_http_connect_代理_tls_正常() {
+        use tokio::net::TcpListener;
+
+        let (cfg, ca_pem) = ipv6_tls_server_material();
+        let ca = TempPem::new("connect-no-port", &ca_pem);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_port = listener.local_addr().unwrap().port();
+        let acceptor = tokio_rustls::TlsAcceptor::from(cfg);
+        let server = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let head = read_request_head(&mut s).await;
+            assert!(
+                head.starts_with("CONNECT [::1]:443 HTTP/1.1\r\n"),
+                "CONNECT 目标应带方括号：{head}"
+            );
+            assert!(head.contains("\r\nHost: [::1]:443\r\n"), "{head}");
+            s.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                .await
+                .unwrap();
+            let mut tls = acceptor
+                .accept(s)
+                .await
+                .expect("隧道内到 [::1] 的 TLS 握手应成功");
+            let sni = tls.get_ref().1.server_name().map(str::to_string);
+            let inner = read_request_head(&mut tls).await;
+            tls.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                .await
+                .unwrap();
+            tls.shutdown().await.ok();
+            (sni, inner)
+        });
+
+        let opts = Options {
+            trusted_ca_file: ca.path_string(),
+            proxy_url: format!("http://127.0.0.1:{proxy_port}"),
+            timeout_secs: 5,
+            ..Default::default()
+        };
+        let resp = tokio::time::timeout(
+            Duration::from_secs(8),
+            get("https://[::1]/token", &[], &opts),
+        )
+        .await
+        .expect("请求不应超时")
+        .expect("HTTPS 无端口 IPv6 目标经 CONNECT 代理应成功");
+        assert_eq!(resp.status, 200);
+        let (sni, inner) = server.await.unwrap();
+        assert_eq!(sni, None, "IP 字面量不应发 SNI");
+        assert!(inner.starts_with("GET /token HTTP/1.1\r\n"), "{inner}");
+        assert!(inner.contains("\r\nHost: [::1]\r\n"), "{inner}");
+    }
+
+    /// 明文 HTTP 走 IPv6 HTTP 代理：请求行是带方括号的绝对 URI，Host 带端口。
+    #[tokio::test]
+    async fn ipv6_http_代理_绝对_uri_与_host_带方括号() {
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("[::1]:0").await.unwrap();
+        let proxy_port = listener.local_addr().unwrap().port();
+        let target_port = proxy_port.wrapping_add(1);
+        let server = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let head = read_request_head(&mut s).await;
+            s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                .await
+                .unwrap();
+            s.shutdown().await.ok();
+            head
+        });
+
+        let opts = Options {
+            proxy_url: format!("http://[::1]:{proxy_port}"),
+            timeout_secs: 5,
+            ..Default::default()
+        };
+        let resp = tokio::time::timeout(
+            Duration::from_secs(8),
+            get(
+                &format!("http://[::1]:{target_port}/api/status?x=1"),
+                &[],
+                &opts,
+            ),
+        )
+        .await
+        .expect("请求不应超时")
+        .expect("经 IPv6 HTTP 代理的请求应成功");
+        assert_eq!(resp.status, 200);
+        let head = server.await.unwrap();
+        let expected_line = format!("GET http://[::1]:{target_port}/api/status?x=1 HTTP/1.1\r\n");
+        assert!(
+            head.starts_with(&expected_line),
+            "绝对 URI 应为 {expected_line:?}：{head}"
+        );
+        assert!(
+            head.contains(&format!("\r\nHost: [::1]:{target_port}\r\n")),
+            "{head}"
+        );
+    }
+
+    struct HttpsProxyCapture {
+        proxy_sni: Option<String>,
+        target_sni: Option<String>,
+        request_head: String,
+    }
+
+    /// 扮演 HTTPS 代理：与客户端完成代理 TLS，读 CONNECT、回 200，再在隧道里
+    /// 作为 `[::1]` 目标完成第二次 TLS，读取内层请求。
+    async fn serve_https_proxy_ipv6(
+        listener: tokio::net::TcpListener,
+        cfg: Arc<rustls::ServerConfig>,
+        expected_target_port: u16,
+    ) -> HttpsProxyCapture {
+        let acceptor = tokio_rustls::TlsAcceptor::from(cfg);
+        let (tcp, _) = listener.accept().await.expect("代理应收到连接");
+        let mut proxy_tls = acceptor
+            .accept(tcp)
+            .await
+            .expect("到 IPv6 代理的 TLS 握手应成功");
+        let proxy_sni = proxy_tls.get_ref().1.server_name().map(str::to_string);
+        let connect_head = read_request_head(&mut proxy_tls).await;
+        let expected = format!("CONNECT [::1]:{expected_target_port} HTTP/1.1\r\n");
+        assert!(
+            connect_head.starts_with(&expected),
+            "CONNECT 应为 {expected:?}：{connect_head}"
+        );
+        assert!(
+            connect_head.contains(&format!("\r\nHost: [::1]:{expected_target_port}\r\n")),
+            "代理 CONNECT 的 Host 应带方括号：{connect_head}"
+        );
+        proxy_tls
+            .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+            .await
+            .unwrap();
+        proxy_tls.flush().await.ok();
+
+        let mut target_tls = acceptor
+            .accept(proxy_tls)
+            .await
+            .expect("隧道内到目标的 TLS 握手应成功");
+        let target_sni = target_tls.get_ref().1.server_name().map(str::to_string);
+        let request_head = read_request_head(&mut target_tls).await;
+        target_tls
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+            .await
+            .unwrap();
+        target_tls.shutdown().await.ok();
+        HttpsProxyCapture {
+            proxy_sni,
+            target_sni,
+            request_head,
+        }
+    }
+
+    /// HTTPS 代理地址是 `[::1]:port`：到代理的 SNI 必须能解析（IP SAN 校验），
+    /// CONNECT 目标与会话内的 Host 都带方括号。
+    #[tokio::test]
+    async fn ipv6_https_代理_tls_与_connect_目标都带方括号() {
+        let (cfg, ca_pem) = ipv6_tls_server_material();
+        let ca = TempPem::new("https-proxy", &ca_pem);
+        let listener = tokio::net::TcpListener::bind("[::1]:0").await.unwrap();
+        let proxy_port = listener.local_addr().unwrap().port();
+        let target_port: u16 = 18443;
+        let server = tokio::spawn(serve_https_proxy_ipv6(listener, cfg, target_port));
+
+        let opts = Options {
+            trusted_ca_file: ca.path_string(),
+            proxy_url: format!("https://[::1]:{proxy_port}"),
+            timeout_secs: 5,
+            ..Default::default()
+        };
+        let resp = tokio::time::timeout(
+            Duration::from_secs(8),
+            get(&format!("https://[::1]:{target_port}/token"), &[], &opts),
+        )
+        .await
+        .expect("请求不应超时")
+        .expect("HTTPS 代理 + IPv6 目标应成功");
+        assert_eq!(resp.status, 200);
+        let cap = server.await.unwrap();
+        assert_eq!(cap.proxy_sni, None, "代理主机是 IP 字面量，不应发 SNI");
+        assert_eq!(cap.target_sni, None, "目标主机是 IP 字面量，不应发 SNI");
+        assert!(
+            cap.request_head.starts_with("GET /token HTTP/1.1\r\n"),
+            "{}",
+            cap.request_head
+        );
+        assert!(
+            cap.request_head
+                .contains(&format!("\r\nHost: [::1]:{target_port}\r\n")),
+            "{}",
+            cap.request_head
+        );
+    }
+
+    /// 无端口 HTTPS 代理 `https://[::1]`（默认 443）：修复前 `Url::parse` 把
+    /// host 留成 `[::1]`，到代理的 SNI 直接 `InvalidDnsNameError`。
+    /// 环境绑不到 `[::1]:443`（被占用或需要权限）时跳过。
+    #[tokio::test]
+    async fn ipv6_https_代理_无端口_url_的_sni() {
+        let Ok(listener) = tokio::net::TcpListener::bind("[::1]:443").await else {
+            eprintln!("跳过：无法绑定 [::1]:443（被占用或需要权限）");
+            return;
+        };
+        let (cfg, ca_pem) = ipv6_tls_server_material();
+        let ca = TempPem::new("https-proxy-default", &ca_pem);
+        let target_port: u16 = 18443;
+        let server = tokio::spawn(serve_https_proxy_ipv6(listener, cfg, target_port));
+
+        let opts = Options {
+            trusted_ca_file: ca.path_string(),
+            proxy_url: "https://[::1]".to_string(),
+            timeout_secs: 5,
+            ..Default::default()
+        };
+        let resp = tokio::time::timeout(
+            Duration::from_secs(8),
+            get(&format!("https://[::1]:{target_port}/token"), &[], &opts),
+        )
+        .await
+        .expect("请求不应超时")
+        .expect("无端口 HTTPS 代理 https://[::1] 的 TLS SNI 应正常");
+        assert_eq!(resp.status, 200);
+        let cap = server.await.unwrap();
+        assert_eq!(cap.proxy_sni, None);
+        assert_eq!(cap.target_sni, None);
+        assert!(
+            cap.request_head.starts_with("GET /token HTTP/1.1\r\n"),
+            "{}",
+            cap.request_head
         );
     }
 }

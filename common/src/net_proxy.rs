@@ -101,7 +101,7 @@ async fn connect_inner(
             let raw = connect_target(&phost, pport, dns_server, deadline, "连接代理").await?;
             let mut stream: BoxStream = Box::pin(raw);
             if scheme == "https" {
-                let name = rustls::pki_types::ServerName::try_from(phost.clone())
+                let name = crate::httpc::tls_server_name(&phost)
                     .map_err(|e| anyhow!("无效的代理主机名 {phost}：{e:?}"))?;
                 // 官方 `libnet.ParseProxyURL` 对 https 代理用 Go 默认
                 // `tls.Config{}`（校验系统根）；不能用跳过校验的 frp
@@ -157,11 +157,21 @@ async fn connect_target(
 
 /// 把 `host` + `port` 拼成可交给 resolver 的字符串（IPv6 需加方括号）。
 fn host_port(host: &str, port: u16) -> String {
-    let host = host.trim();
-    if host.contains(':') && !host.starts_with('[') {
+    let host = normalize_target_host(host);
+    if host.contains(':') {
         format!("[{host}]:{port}")
     } else {
         format!("{host}:{port}")
+    }
+}
+
+/// 目标主机规范化：调用方可能把 IPv6 写成 `[::1]`（例如 `serverAddr`），
+/// 方括号里的 `%25` 按 RFC 6874 还原成 `%`；裸 `%12` 保持原样。
+fn normalize_target_host(host: &str) -> String {
+    let host = host.trim();
+    match host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
+        Some(h) => crate::httpc::decode_url_ipv6_zone(h),
+        None => host.to_string(),
     }
 }
 
@@ -185,12 +195,24 @@ fn split_host_port(hostport: &str, scheme: &str) -> Result<(String, u16)> {
     // IPv6 字面量：[::1]:8080
     if let Some(rest) = hostport.strip_prefix('[') {
         if let Some((h, tail)) = rest.split_once(']') {
-            let port = tail.strip_prefix(':').filter(|p| !p.is_empty());
-            let p = match port {
-                Some(p) => p.parse().context("代理端口不是数字")?,
-                None => default_port(scheme),
+            let p = match tail {
+                "" => default_port(scheme),
+                _ => {
+                    let p = tail
+                        .strip_prefix(':')
+                        .ok_or_else(|| anyhow!("代理地址 `]` 之后只能是 `:port`：{hostport}"))?;
+                    if p.is_empty() {
+                        default_port(scheme)
+                    } else {
+                        p.parse().context("代理端口不是数字")?
+                    }
+                }
             };
-            return Ok((h.to_string(), p));
+            let host = crate::httpc::decode_url_ipv6_zone(h);
+            if host.is_empty() {
+                bail!("代理地址里没有主机名：{hostport}");
+            }
+            return Ok((host, p));
         }
         bail!("代理地址的 IPv6 字面量没有闭合的 `]`：{hostport}");
     }
@@ -220,7 +242,7 @@ async fn http_connect(
     host: &str,
     port: u16,
 ) -> Result<BoxStream> {
-    let target = format!("{host}:{port}");
+    let target = crate::httpc::authority_host_port(host, port);
     let mut req = format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n");
     if let Some((user, pass)) = userinfo {
         // Basic 认证：base64(user:pass)。这里只编码、不校验 —— 校验是代理的事。
@@ -335,28 +357,7 @@ async fn socks5_connect(
     }
 
     // ② CONNECT 请求
-    let mut req = vec![0x05u8, 0x01, 0x00];
-    let ip: Option<std::net::IpAddr> = host.parse().ok();
-    match ip {
-        Some(std::net::IpAddr::V4(v4)) => {
-            req.push(0x01);
-            req.extend_from_slice(&v4.octets());
-        }
-        Some(std::net::IpAddr::V6(v6)) => {
-            req.push(0x04);
-            req.extend_from_slice(&v6.octets());
-        }
-        None => {
-            // 域名交给代理解析（socks5h 语义；socks5 下 Go 也是这么做的）
-            if host.len() > 255 {
-                bail!("SOCKS5 目标主机名过长（{} 字节）", host.len());
-            }
-            req.push(0x03);
-            req.push(host.len() as u8);
-            req.extend_from_slice(host.as_bytes());
-        }
-    }
-    req.extend_from_slice(&port.to_be_bytes());
+    let req = socks5_connect_request(host, port)?;
     stream
         .write_all(&req)
         .await
@@ -395,6 +396,40 @@ async fn socks5_connect(
         .context("读 SOCKS5 绑定地址失败")?;
 
     Ok(stream)
+}
+
+/// SOCKS5 CONNECT 的地址部分（ATYP + ADDR + PORT）。
+///
+/// 带 `%zone` 的 IPv6 字面量按 IP 发 `ATYP=0x04`：zone 是本地接口概念，
+/// SOCKS5 报文里没有它；不剥掉会因 `IpAddr` 解析失败而被错当成域名。
+fn socks5_connect_request(host: &str, port: u16) -> Result<Vec<u8>> {
+    let host = normalize_target_host(host);
+    let mut req = vec![0x05u8, 0x01, 0x00];
+    let ip: Option<std::net::IpAddr> = host.parse().ok().or_else(|| {
+        let (addr, _zone) = host.split_once('%')?;
+        addr.parse().ok()
+    });
+    match ip {
+        Some(std::net::IpAddr::V4(v4)) => {
+            req.push(0x01);
+            req.extend_from_slice(&v4.octets());
+        }
+        Some(std::net::IpAddr::V6(v6)) => {
+            req.push(0x04);
+            req.extend_from_slice(&v6.octets());
+        }
+        None => {
+            // 域名交给代理解析（socks5h 语义；socks5 下 Go 也是这么做的）
+            if host.len() > 255 {
+                bail!("SOCKS5 目标主机名过长（{} 字节）", host.len());
+            }
+            req.push(0x03);
+            req.push(host.len() as u8);
+            req.extend_from_slice(host.as_bytes());
+        }
+    }
+    req.extend_from_slice(&port.to_be_bytes());
+    Ok(req)
 }
 
 fn socks5_err(code: u8) -> &'static str {
@@ -442,10 +477,29 @@ mod tests {
             ("::1".into(), 9050)
         );
         assert_eq!(
+            split_host_port("[::1]", "https").unwrap(),
+            ("::1".into(), 443)
+        );
+        assert_eq!(
+            split_host_port("[::1]:", "https").unwrap(),
+            ("::1".into(), 443)
+        );
+        // RFC 6874 zone：`%25` 还原成内部拨号用的 `%`；原始 `%12` 不变。
+        assert_eq!(
+            split_host_port("[::1%25eth0]:9050", "socks5").unwrap(),
+            ("::1%eth0".into(), 9050)
+        );
+        assert_eq!(
+            split_host_port("[fe80::1%12]:1080", "socks5").unwrap(),
+            ("fe80::1%12".into(), 1080)
+        );
+        assert_eq!(
             split_host_port("1.2.3.4:", "http").unwrap(),
             ("1.2.3.4".into(), 8080)
         );
         assert!(split_host_port("proxy:abc", "http").is_err());
+        assert!(split_host_port("[::1]junk", "http").is_err());
+        assert!(split_host_port("[]:80", "http").is_err());
     }
 
     /// 空 proxy_url ⇒ 直连（不走代理）。用本机一个必然拒绝的端口验证
@@ -689,5 +743,144 @@ mod tests {
         stream.read_exact(&mut got).await.unwrap();
         assert_eq!(&got, b"hi");
         task.await.unwrap();
+    }
+
+    // ------------------------------------------------------------------
+    // Round 21：IPv6 目标 / 代理地址（方括号、CONNECT、SOCKS5、scope）
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn 目标_host_port_保留_scope_并给_ipv6_加方括号() {
+        assert_eq!(host_port("fe80::1%eth0", 8080), "[fe80::1%eth0]:8080");
+        assert_eq!(host_port("[fe80::1%25eth0]", 8080), "[fe80::1%eth0]:8080");
+        assert_eq!(host_port("[::1]", 443), "[::1]:443");
+        assert_eq!(host_port("proxy.lan", 8080), "proxy.lan:8080");
+    }
+
+    /// SOCKS5 CONNECT 请求的编码：IPv6 用 ATYP=0x04；带 `%zone` 时丢 zone
+    /// 但仍按 IP 发送，不能因为 `IpAddr` 不认 `%` 就当成域名。
+    #[test]
+    fn socks5_请求_ipv6_目标_使用_atyp_0x04() {
+        let scoped = socks5_connect_request("fe80::1%eth0", 8080).unwrap();
+        assert_eq!(&scoped[..4], &[0x05, 0x01, 0x00, 0x04]);
+        assert_eq!(
+            &scoped[4..20],
+            &"fe80::1".parse::<std::net::Ipv6Addr>().unwrap().octets()
+        );
+        assert_eq!(&scoped[20..22], &8080u16.to_be_bytes());
+
+        let loopback = socks5_connect_request("[::1]", 443).unwrap();
+        assert_eq!(&loopback[..4], &[0x05, 0x01, 0x00, 0x04]);
+        assert_eq!(
+            &loopback[4..20],
+            &"::1".parse::<std::net::Ipv6Addr>().unwrap().octets()
+        );
+
+        let v4 = socks5_connect_request("127.0.0.1", 80).unwrap();
+        assert_eq!(&v4[..4], &[0x05, 0x01, 0x00, 0x01]);
+        let domain = socks5_connect_request("example.com", 443).unwrap();
+        assert_eq!(domain[3], 0x03);
+        assert_eq!(domain[4] as usize, "example.com".len());
+    }
+
+    /// HTTP 代理的 CONNECT 目标 / Host：IPv6 加方括号；zone 按 RFC 6874 /
+    /// Go `removeZone` 去掉（代理无法使用本机 zone）。
+    #[tokio::test]
+    async fn http_connect_的_ipv6_目标与代理都带方括号且去_scope() {
+        use tokio::net::TcpListener;
+
+        for (host, expected) in [
+            ("::1", "[::1]:443"),
+            ("[::1]", "[::1]:443"),
+            ("fe80::1%eth0", "[fe80::1]:443"),
+            ("[fe80::1%25eth0]", "[fe80::1]:443"),
+        ] {
+            let listener = TcpListener::bind("[::1]:0").await.unwrap();
+            let proxy_port = listener.local_addr().unwrap().port();
+            let proxy_task = tokio::spawn(async move {
+                let (mut s, _) = listener.accept().await.unwrap();
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 512];
+                while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = s.read(&mut tmp).await.unwrap();
+                    assert!(n > 0, "代理客户端在发完 CONNECT 前就关闭了连接");
+                    buf.extend_from_slice(&tmp[..n]);
+                }
+                let head = String::from_utf8_lossy(&buf).to_string();
+                s.write_all(b"HTTP/1.1 200 Connection established\r\n\r\nok")
+                    .await
+                    .unwrap();
+                head
+            });
+
+            // 代理自身也写成方括号 IPv6，顺便覆盖 proxyURL 的 IPv6 解析。
+            let proxy = format!("http://[::1]:{proxy_port}");
+            let mut stream = connect(&proxy, host, 443, None, "")
+                .await
+                .unwrap_or_else(|e| panic!("经 IPv6 HTTP 代理连接 {host} 失败：{e:#}"));
+            let mut got = [0u8; 2];
+            stream.read_exact(&mut got).await.unwrap();
+            assert_eq!(&got, b"ok");
+
+            let head = proxy_task.await.unwrap();
+            let expected_head = format!("CONNECT {expected} HTTP/1.1\r\n");
+            assert!(
+                head.starts_with(&expected_head),
+                "目标 {host} 的 CONNECT 应为 {expected_head:?}：{head}"
+            );
+            assert!(
+                head.contains(&format!("\r\nHost: {expected}\r\n")),
+                "目标 {host}：{head}"
+            );
+        }
+    }
+
+    /// SOCKS5 代理收到 `::1` / 带 scope 的 IPv6 目标时发 ATYP=0x04 + 16 字节
+    /// 地址；修复前带 scope 的会被当成域名。
+    #[tokio::test]
+    async fn socks5_目标_ipv6_以及带_scope_的_ipv6_都发_atyp_0x04() {
+        use tokio::net::TcpListener;
+
+        for (host, expected_ip) in [
+            ("::1", "::1".parse::<std::net::Ipv6Addr>().unwrap()),
+            (
+                "fe80::1%eth0",
+                "fe80::1".parse::<std::net::Ipv6Addr>().unwrap(),
+            ),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let task = tokio::spawn(async move {
+                let (mut s, _) = listener.accept().await.unwrap();
+                let mut hello = [0u8; 2];
+                s.read_exact(&mut hello).await.unwrap();
+                let mut methods = vec![0u8; hello[1] as usize];
+                s.read_exact(&mut methods).await.unwrap();
+                s.write_all(&[0x05, 0x00]).await.unwrap();
+                let mut req = [0u8; 4];
+                s.read_exact(&mut req).await.unwrap();
+                let mut addr = [0u8; 18];
+                s.read_exact(&mut addr).await.unwrap();
+                s.write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0])
+                    .await
+                    .unwrap();
+                s.write_all(b"ok").await.unwrap();
+                (req, addr)
+            });
+
+            let proxy = format!("socks5://127.0.0.1:{port}");
+            let mut stream = connect(&proxy, host, 8080, None, "")
+                .await
+                .unwrap_or_else(|e| panic!("经 SOCKS5 连接 {host} 失败：{e:#}"));
+            let mut got = [0u8; 2];
+            stream.read_exact(&mut got).await.unwrap();
+            assert_eq!(&got, b"ok");
+
+            let (req, addr) = task.await.unwrap();
+            assert_eq!(&req[..3], &[0x05, 0x01, 0x00]);
+            assert_eq!(req[3], 0x04, "IPv6 字面量必须使用 ATYP=0x04（host {host}）");
+            assert_eq!(&addr[..16], &expected_ip.octets(), "host {host}");
+            assert_eq!(u16::from_be_bytes([addr[16], addr[17]]), 8080);
+        }
     }
 }
