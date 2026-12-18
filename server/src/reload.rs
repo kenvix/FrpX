@@ -31,7 +31,7 @@ use std::{
     time::{Duration, UNIX_EPOCH},
 };
 
-use nfrp_common::{config::ServerConfig, util::LogFilterHandle};
+use nfrp_common::{config::ServerConfig, security::ServerAuthConfig, util::LogFilterHandle};
 use tracing::{info, warn};
 
 use crate::dashboard::DashboardAuth;
@@ -440,8 +440,13 @@ fn restart_required_fields(old: &ServerConfig, new: &ServerConfig) -> Vec<&'stat
     differs!("hot_reload", hot_reload, &new.hot_reload);
     differs!("vnet_port", vnet_port, &new.vnet_port);
 
-    // 以下配置段没有 `PartialEq`：按序列化后的字段全集比较。
-    differs_serialized!("auth", auth, &new.auth);
+    // `auth` 不能用 `serialized_differs` 直接比：启动时 `auth.tokenSource`
+    // 会被解析进 `auth.token`，live 快照里的 `auth.token` 是已解析值，而
+    // 重载从文件读到的 `new` 还是原始值（`auth.token` 为空）。见
+    // [`auth_section_differs`] 与 Round 24 finding 2。
+    if auth_section_differs(auth, &new.auth) {
+        fields.push("auth");
+    }
     differs_serialized!("acl", acl, &new.acl);
     differs_serialized!("roles", roles, &new.roles);
     differs_serialized!("audit", audit, &new.audit);
@@ -487,6 +492,39 @@ fn serialized_differs<T: serde::Serialize>(old: &T, new: &T) -> bool {
     match (serde_json::to_value(old), serde_json::to_value(new)) {
         (Ok(old), Ok(new)) => old != new,
         _ => true,
+    }
+}
+
+/// 比较 `[auth]` 段：正确处理 `auth.tokenSource` 在运行期被解析造成的差异。
+///
+/// 启动时 `main.rs` 会把 `auth.tokenSource` 解析成 `auth.token`（并清空
+/// 顶层 `token`），所以 `reload::watch` 持有的 live 快照里 `auth.token` 是
+/// **已解析值**；而每次重载重新 `ServerConfig::load` 得到的 `new` 仍是
+/// **原始配置**（`auth.token` 为空、`tokenSource` 原样保留）。直接比较整段
+/// 会把「已解析 vs 未解析」当成真实变更：哪怕配置文件一字未改，也会永远
+/// 报 `auth` 需重启，永远看不到「配置已热重载」（Round 24 finding 2）。
+///
+/// 这里只在两边 `tokenSource` **相同且存在**时忽略 `auth.token` 的差异：
+///
+/// * `tokenSource` 本身仍参与比较（路径 / 类型 / args / env 一变即报 `auth`）；
+/// * 新增 / 删除 `tokenSource`、或本来就无 `tokenSource` 时，`auth.token`
+///   照常比较（真实 token 变更仍会报 `auth`）；
+/// * `auth` 的其它字段（`method` / `additionalScopes` / `oidc` 等）始终比较。
+///
+/// 注意：热重载不会重新解析 `tokenSource`（`auth` 仍是启动期固化字段），
+/// `watch` 也只盯配置文件的 mtime；光改 token 源文件内容本身不会进入这里。
+/// 要换 token 请改 `tokenSource` 配置（会被报 `auth`）或重启服务端。
+fn auth_section_differs(old: &ServerAuthConfig, new: &ServerAuthConfig) -> bool {
+    if old.token_source.is_some() && old.token_source == new.token_source {
+        // 两边 tokenSource 相同 ⇒ 抹平「live 里是解析值、new 里是空串」
+        // 这一项；其余字段仍按序列化全集逐项比较。
+        let mut old = old.clone();
+        let mut new = new.clone();
+        old.token.clear();
+        new.token.clear();
+        serialized_differs(&old, &new)
+    } else {
+        serialized_differs(old, new)
     }
 }
 
@@ -1675,6 +1713,262 @@ mod tests {
             auth.read().unwrap().clone(),
             Some(("admin".to_string(), "s3cret".to_string())),
             "被拒绝时旧凭据必须保持"
+        );
+    }
+
+    // ==================================================================
+    // Round 24 finding 2：`auth.tokenSource` 的「运行期已解析 vs 文件原始值」
+    //
+    // 启动时 main.rs 把 tokenSource 解析进 auth.token；live 快照里是解析值，
+    // 而 watch 每次 ServerConfig::load 得到的 new 仍是原始配置（auth.token
+    // 为空）。旧实现直接 serialized_differs(old.auth, new.auth)，二者只因
+    // 此永远不同：未改文件报 auth、只改 log_level 也会多报 auth，且 reload
+    // 不吸收 auth ⇒ 永久误报。
+    // ==================================================================
+
+    /// 模拟 `main.rs` 启动时对 `auth.tokenSource` 的解析：值写进
+    /// `auth.token`，顶层 `token` 清空。`watch` 持有的 live 快照就是这个形状。
+    fn resolve_token_source_like_startup(mut cfg: ServerConfig) -> ServerConfig {
+        let resolved = cfg
+            .auth
+            .token_source
+            .as_ref()
+            .expect("测试配置应含 auth.tokenSource")
+            .resolve()
+            .expect("测试 tokenSource 应可解析");
+        cfg.auth.token = resolved;
+        cfg.token.clear();
+        cfg
+    }
+
+    struct ReloadTempDir {
+        path: PathBuf,
+    }
+
+    impl ReloadTempDir {
+        fn new(tag: &str) -> Self {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let path = std::env::temp_dir().join(format!(
+                "nfrp-reload-token-source-{tag}-{}-{nanos}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&path).expect("创建临时目录");
+            Self { path }
+        }
+    }
+
+    impl Drop for ReloadTempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn write_token_source_config(
+        dir: &ReloadTempDir,
+        file_name: &str,
+        token_path: &Path,
+        log_level: &str,
+    ) -> PathBuf {
+        let path = dir.path.join(file_name);
+        let token_path = token_path.to_string_lossy().replace('\\', "/");
+        let text = format!(
+            concat!(
+                "bind_port = 7000\n",
+                "hot_reload = true\n",
+                "log_level = {log_level:?}\n",
+                "[auth.tokenSource]\n",
+                "type = \"file\"\n",
+                "[auth.tokenSource.file]\n",
+                "path = {token_path:?}\n",
+            ),
+            log_level = log_level,
+            token_path = token_path,
+        );
+        std::fs::write(&path, text).expect("写测试配置");
+        path
+    }
+
+    /// 未改文件 / 只改 log_level 时不能再捎带一个假的 `auth` 需重启。
+    #[test]
+    fn token_source_unchanged_does_not_report_auth_restart() {
+        let dir = ReloadTempDir::new("unchanged");
+        let token_file = dir.path.join("token.txt");
+        std::fs::write(&token_file, "s3cret-token\n").expect("写 token 文件");
+        let cfg_path = write_token_source_config(&dir, "server.toml", &token_file, "info");
+
+        let raw = ServerConfig::load(&cfg_path).expect("加载原始配置");
+        assert!(
+            raw.auth.token.is_empty() && raw.token.is_empty(),
+            "原始配置的 auth.token / 顶层 token 应由启动期解析，解析前为空"
+        );
+        assert!(raw.auth.token_source.is_some());
+        let live = resolve_token_source_like_startup(raw.clone());
+        assert_eq!(live.auth.token, "s3cret-token");
+        assert!(live.token.is_empty(), "启动解析后顶层 token 会被清空");
+        let auth: DashboardAuth = Arc::new(std::sync::RwLock::new(None));
+
+        // 文件一字未改：旧实现固定返回 ["auth"]。
+        let pending = apply_dynamic(&live, &raw, None, &auth);
+        assert!(
+            pending.is_empty(),
+            "tokenSource 未变时不应报告任何需重启字段：{:?}",
+            pending.fields
+        );
+        assert!(pending.applied.is_empty());
+
+        // 只改 log_level：旧实现会多报 auth。
+        let cfg_path = write_token_source_config(&dir, "server.toml", &token_file, "debug");
+        let raw2 = ServerConfig::load(&cfg_path).expect("加载只改日志级别的配置");
+        assert_eq!(raw2.log_level, "debug");
+        let pending = apply_dynamic(&live, &raw2, None, &auth);
+        assert_eq!(
+            pending.fields,
+            vec!["log_level"],
+            "只改 log_level 时旧实现多报的 auth 必须消失"
+        );
+        assert!(pending.applied.is_empty());
+    }
+
+    /// `reload_once` 的 live 快照只吸收热字段并保留已解析 token；下一次
+    /// diff 不能再因为 auth.token 的「已解析 vs 空」而永续报 auth。
+    #[test]
+    fn token_source_unchanged_keeps_reload_snapshot_clean() {
+        let dir = ReloadTempDir::new("snapshot");
+        let token_file = dir.path.join("token.txt");
+        std::fs::write(&token_file, "s3cret-token\n").expect("写 token 文件");
+        let cfg_path = write_token_source_config(&dir, "server.toml", &token_file, "info");
+        let raw = ServerConfig::load(&cfg_path).expect("加载原始配置");
+        let live = Arc::new(resolve_token_source_like_startup(raw.clone()));
+        let auth: DashboardAuth = Arc::new(std::sync::RwLock::new(None));
+
+        let outcome = reload_once(&live, &raw, None, &auth).expect("安全闸门应放行");
+        assert!(
+            outcome.pending.is_empty(),
+            "未改动配置不应报告 auth：{:?}",
+            outcome.pending.fields
+        );
+        assert_eq!(
+            outcome.live.auth.token, "s3cret-token",
+            "live 快照仍应保留启动时解析出的 token"
+        );
+
+        // 同一文件改成只改 log_level（没有 reload handle ⇒ log_level 停在
+        // fields，但 auth 不能被顺带报出来）。
+        let cfg_path = write_token_source_config(&dir, "server.toml", &token_file, "debug");
+        let raw2 = ServerConfig::load(&cfg_path).expect("加载只改日志级别的配置");
+        let outcome = reload_once(&live, &raw2, None, &auth).expect("仍应放行");
+        assert_eq!(outcome.pending.fields, vec!["log_level"]);
+        assert_eq!(
+            outcome.live.log_level, "info",
+            "没写进日志过滤器前不能吸收新值"
+        );
+        assert_eq!(outcome.live.auth.token, "s3cret-token");
+
+        // 文件未再改（仍只差 log_level）：继续只提示 log_level，不能因为
+        // live.auth.token 仍是解析值而永久附加 auth。
+        let again = reload_once(&outcome.live, &raw2, None, &auth).expect("仍应放行");
+        assert_eq!(
+            again.pending.fields,
+            vec!["log_level"],
+            "未重启前只应继续提示 log_level，不能永久附加 auth"
+        );
+        assert_eq!(again.live.auth.token, "s3cret-token");
+    }
+
+    /// 真变化仍要报：tokenSource 路径 / 类型参数、auth 其它字段、去掉
+    /// tokenSource 改静态 token，一个都不能被「抹平 token」顺手吞掉。
+    #[test]
+    fn real_token_source_and_auth_changes_still_report_auth() {
+        let dir = ReloadTempDir::new("changed");
+        let token_a = dir.path.join("token-a.txt");
+        let token_b = dir.path.join("token-b.txt");
+        std::fs::write(&token_a, "token-a\n").expect("写 token A");
+        std::fs::write(&token_b, "token-b\n").expect("写 token B");
+        let cfg_a = write_token_source_config(&dir, "a.toml", &token_a, "info");
+        let raw_a = ServerConfig::load(&cfg_a).expect("加载配置 A");
+        let live = resolve_token_source_like_startup(raw_a.clone());
+        let auth: DashboardAuth = Arc::new(std::sync::RwLock::new(None));
+
+        // tokenSource.file.path 变化 ⇒ auth 需重启。
+        let cfg_b = write_token_source_config(&dir, "b.toml", &token_b, "info");
+        let raw_b = ServerConfig::load(&cfg_b).expect("加载配置 B");
+        assert_eq!(
+            apply_dynamic(&live, &raw_b, None, &auth).fields,
+            vec!["auth"],
+            "tokenSource 路径变化必须报告 auth 需重启"
+        );
+
+        // tokenSource 的 type / exec 参数变化 ⇒ 同样报 auth。
+        let mut changed_source = raw_a.clone();
+        let source = changed_source
+            .auth
+            .token_source
+            .as_mut()
+            .expect("配置 A 含 tokenSource");
+        source.kind = "exec".into();
+        source.exec = Some(nfrp_common::security::ExecSource {
+            command: "token-helper".into(),
+            args: vec!["--rotate".into()],
+            env: Vec::new(),
+        });
+        assert_eq!(
+            apply_dynamic(&live, &changed_source, None, &auth).fields,
+            vec!["auth"],
+            "tokenSource type / exec 参数变化必须报告 auth 需重启"
+        );
+
+        // tokenSource 没变、auth 其它字段变了 ⇒ 仍报 auth。
+        let mut changed_auth = raw_a.clone();
+        changed_auth
+            .auth
+            .additional_scopes
+            .push("HeartBeats".into());
+        assert_eq!(
+            apply_dynamic(&live, &changed_auth, None, &auth).fields,
+            vec!["auth"],
+            "tokenSource 相同时 auth 其它字段变化不能被忽略"
+        );
+
+        // 去掉 tokenSource、改成直接 token ⇒ auth 需重启。
+        let removed = ServerConfig {
+            auth: nfrp_common::security::ServerAuthConfig {
+                token: "new-static-token".into(),
+                ..Default::default()
+            },
+            ..raw_a.clone()
+        };
+        let fields = apply_dynamic(&live, &removed, None, &auth).fields;
+        assert_eq!(
+            fields,
+            vec!["auth"],
+            "删除 tokenSource 改静态 token 必须报告 auth 需重启"
+        );
+    }
+
+    /// 没有 tokenSource 时，`auth.token` 的真实变化仍必须报告（别修得过头）。
+    #[test]
+    fn auth_token_change_without_token_source_still_reports_auth() {
+        let mut old = cfg();
+        old.auth.token = "old-token".into();
+        let mut new = old.clone();
+        new.auth.token = "new-token".into();
+        let auth: DashboardAuth = Arc::new(std::sync::RwLock::new(None));
+        assert_eq!(
+            apply_dynamic(&old, &new, None, &auth).fields,
+            vec!["auth"],
+            "无 tokenSource 时 auth.token 变化必须报告 auth"
+        );
+        // 顶层 `token` 的变化由单独的 `token` 字段报告（既有行为）。
+        let mut top_old = cfg();
+        top_old.token = "old-top-token".into();
+        let mut top_new = top_old.clone();
+        top_new.token = "new-top-token".into();
+        assert_eq!(
+            apply_dynamic(&top_old, &top_new, None, &auth).fields,
+            vec!["token"]
         );
     }
 }
