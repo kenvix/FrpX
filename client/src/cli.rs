@@ -72,9 +72,18 @@ pub(crate) struct Cli {
     /// 认证 token（覆盖配置）
     #[arg(short, long, value_name = "TOKEN")]
     pub(crate) token: Option<String>,
-    /// 官方不安全的可选特性（如 TokenSourceExec），逗号分隔
-    #[arg(long, value_name = "FEATURES")]
-    pub(crate) allow_unsafe: Option<String>,
+    /// 官方不安全的可选特性（如 TokenSourceExec），可重复或逗号分隔
+    ///
+    /// `global = true`：与官方 frpc 的 persistent flag 一致，写在子命令
+    /// （`verify`）前后都认 —— `frpc verify --allow-unsafe TokenSourceExec -c cfg`。
+    #[arg(
+        long,
+        value_name = "FEATURES",
+        global = true,
+        value_delimiter = ',',
+        action = clap::ArgAction::Append
+    )]
+    pub(crate) allow_unsafe: Vec<String>,
 }
 
 /// 子命令（对齐原版 frpc 的命令面）。
@@ -107,4 +116,93 @@ pub(crate) struct AdminArgs {
     /// 客户端配置文件（用于取 [webServer] 的地址，默认 ./client.toml）
     #[arg(short, long, value_name = "PATH")]
     pub(crate) config: Option<std::path::PathBuf>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Round 22 finding 2：官方 `--allow-unsafe` 是 root 的 persistent flag，
+    /// 放在 `verify` 前后都必须能解析。
+    #[test]
+    fn verify_接受写在子命令前后的_allow_unsafe() {
+        for argv in [
+            vec![
+                "nfrp-client",
+                "verify",
+                "--allow-unsafe",
+                "TokenSourceExec",
+                "-c",
+                "client.toml",
+            ],
+            vec![
+                "nfrp-client",
+                "--allow-unsafe",
+                "TokenSourceExec",
+                "verify",
+                "-c",
+                "client.toml",
+            ],
+            vec![
+                "nfrp-client",
+                "verify",
+                "-c",
+                "client.toml",
+                "--allow-unsafe",
+                "TokenSourceExec",
+            ],
+        ] {
+            let cli = Cli::try_parse_from(argv.iter().copied())
+                .unwrap_or_else(|e| panic!("{argv:?}: {e}"));
+            assert_eq!(cli.allow_unsafe, vec!["TokenSourceExec".to_string()]);
+            match cli.command {
+                Some(Command::Verify(a)) => {
+                    assert_eq!(
+                        a.config.as_deref(),
+                        Some(std::path::Path::new("client.toml"))
+                    );
+                }
+                other => panic!("应解析为 verify 子命令：{other:?}"),
+            }
+        }
+    }
+
+    /// 官方 `StringSliceVarP` 支持逗号列表与重复出现，两种写法都要接受。
+    #[test]
+    fn allow_unsafe_支持逗号列表和重复出现() {
+        let cli = Cli::try_parse_from([
+            "nfrp-client",
+            "verify",
+            "--allow-unsafe",
+            "OtherFeature,TokenSourceExec",
+            "--allow-unsafe",
+            "ThirdFeature",
+            "-c",
+            "client.toml",
+        ])
+        .expect("逗号列表 + 重复 flag 应可解析");
+        assert_eq!(
+            cli.allow_unsafe,
+            vec![
+                "OtherFeature".to_string(),
+                "TokenSourceExec".to_string(),
+                "ThirdFeature".to_string()
+            ]
+        );
+    }
+
+    /// 不带子命令的启动路径仍能解析同一个 flag（不能因为 global 而丢掉）。
+    #[test]
+    fn 启动路径仍接受_allow_unsafe() {
+        let cli = Cli::try_parse_from([
+            "nfrp-client",
+            "--allow-unsafe",
+            "TokenSourceExec",
+            "-c",
+            "client.toml",
+        ])
+        .expect("启动路径的 --allow-unsafe 应可解析");
+        assert_eq!(cli.allow_unsafe, vec!["TokenSourceExec".to_string()]);
+        assert!(cli.command.is_none());
+    }
 }

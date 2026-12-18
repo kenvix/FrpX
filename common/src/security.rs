@@ -16,6 +16,7 @@
 
 use std::net::IpAddr;
 
+use anyhow::Context as _;
 use serde::{Deserialize, Serialize};
 
 use crate::auth::oidc::{
@@ -230,6 +231,18 @@ impl ClientAuthConfig {
         }
         Ok(())
     }
+
+    /// 校验 `auth.tokenSource` 的形状与 `TokenSourceExec` 安全门。
+    ///
+    /// `nfrp-client verify` 与真正启动共用这一条路径；**只做形状校验，
+    /// 不读取文件、不执行命令**（与官方 `frpc verify` 一致 —— 文件可能只在
+    /// 服务真正启动时才挂载进来）。
+    pub fn validate_token_source(&self, allow_unsafe: &[String]) -> anyhow::Result<()> {
+        if let Some(src) = &self.token_source {
+            validate_token_source(src, allow_unsafe)?;
+        }
+        Ok(())
+    }
 }
 
 // ===========================================================================
@@ -418,6 +431,36 @@ impl ValueSource {
         }
         Ok(t)
     }
+}
+
+/// `--allow-unsafe` 是否显式放行了某个不安全特性。
+///
+/// 官方用 `StringSlice`：可重复、可逗号分隔。NFRp 还保留了既有的大小写
+/// 不敏感匹配（官方区分大小写），且对每项做 `trim`，兼容 `A, B` 写法。
+pub fn allow_unsafe_feature_enabled(allow_unsafe: &[String], feature: &str) -> bool {
+    allow_unsafe
+        .iter()
+        .flat_map(|value| value.split(','))
+        .any(|f| f.trim().eq_ignore_ascii_case(feature))
+}
+
+/// 官方 `validateAuthTokenSource` 中与 `nfrp-client verify` / 启动共用的部分：
+/// 先校验 [`ValueSource`] 的形状，再检查 `exec` 是否被
+/// `--allow-unsafe TokenSourceExec` 放行。
+///
+/// **只校验配置，不取值**：不读取 `file.path`，也不执行 `exec.command`。
+/// 真正解析发生在启动流程里（见 `client/src/main.rs`）。
+pub fn validate_token_source(src: &ValueSource, allow_unsafe: &[String]) -> anyhow::Result<()> {
+    // 先检查形状：把 "type 写错 / 缺子段 / 路径为空" 报在安全门之前，
+    // 与启动时的既有错误信息保持一致。
+    src.validate()
+        .with_context(|| "auth.tokenSource 配置有误")?;
+    if src.kind == "exec" && !allow_unsafe_feature_enabled(allow_unsafe, "TokenSourceExec") {
+        anyhow::bail!(
+            "auth.tokenSource 使用 exec 需要显式 --allow-unsafe TokenSourceExec（官方默认拒绝执行外部命令）"
+        );
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -2324,6 +2367,87 @@ value = "https://vault:8200"
             ..Default::default()
         };
         assert!(v.validate().unwrap_err().to_string().contains("command"));
+    }
+
+    /// Round 22 finding 2：启动与 `verify` 共用同一条 tokenSource 校验路径。
+    /// 形状错误必须被拒；`exec` 只有显式 `--allow-unsafe TokenSourceExec` 才放行。
+    #[test]
+    fn tokensource_安全门只放行显式白名单() {
+        let exec = ValueSource {
+            kind: "exec".into(),
+            exec: Some(ExecSource {
+                command: "/usr/local/bin/get-token".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let no_flag: Vec<String> = Vec::new();
+        let e =
+            validate_token_source(&exec, &no_flag).expect_err("exec 没有 --allow-unsafe 必须被拒");
+        let e = format!("{e:#}");
+        assert!(e.contains("TokenSourceExec"), "要提示缺哪个特性：{e}");
+        assert!(e.contains("--allow-unsafe"), "要提示怎么修：{e}");
+
+        assert!(validate_token_source(&exec, &["OtherFeature".into()]).is_err());
+        assert!(validate_token_source(&exec, &["TokenSourceExec".into()]).is_ok());
+        // 官方 StringSlice 语义：逗号列表、重复项、NFRp 既有的大小写不敏感。
+        assert!(validate_token_source(&exec, &["Other,TokenSourceExec".into()]).is_ok());
+        assert!(validate_token_source(&exec, &["Other".into(), "TokenSourceExec".into()]).is_ok());
+        assert!(validate_token_source(&exec, &["TokenSourceExec, Other".into()]).is_ok());
+        assert!(validate_token_source(&exec, &["tokensourceexec".into()]).is_ok());
+
+        // file 不需要安全门。
+        let file = ValueSource {
+            kind: "file".into(),
+            file: Some(FileSource {
+                path: "/etc/nfrp/token".into(),
+            }),
+            ..Default::default()
+        };
+        assert!(validate_token_source(&file, &no_flag).is_ok());
+
+        // 形状错误：无论有没有 allow-unsafe 都要报 auth.tokenSource 配置有误。
+        let allowed = vec!["TokenSourceExec".to_string()];
+        for bad in [
+            ValueSource {
+                kind: "env".into(),
+                ..Default::default()
+            },
+            ValueSource::default(),
+            ValueSource {
+                kind: "file".into(),
+                file: Some(FileSource { path: "  ".into() }),
+                ..Default::default()
+            },
+            ValueSource {
+                kind: "exec".into(),
+                exec: Some(ExecSource::default()),
+                ..Default::default()
+            },
+        ] {
+            for allowed in [no_flag.as_slice(), allowed.as_slice()] {
+                let e = format!("{:#}", validate_token_source(&bad, allowed).unwrap_err());
+                assert!(e.contains("auth.tokenSource"), "错误要指出配置段：{e}");
+                assert!(e.contains("配置有误"), "错误要说明是配置有误：{e}");
+            }
+        }
+    }
+
+    #[test]
+    fn allow_unsafe_匹配可重复和逗号列表() {
+        assert!(!allow_unsafe_feature_enabled(&[], "TokenSourceExec"));
+        assert!(!allow_unsafe_feature_enabled(
+            &["Other".to_string()],
+            "TokenSourceExec"
+        ));
+        assert!(allow_unsafe_feature_enabled(
+            &["Other,TokenSourceExec".to_string()],
+            "TokenSourceExec"
+        ));
+        assert!(allow_unsafe_feature_enabled(
+            &["Other".to_string(), " TokenSourceExec ".to_string()],
+            "TokenSourceExec"
+        ));
     }
 
     /// file 类型：要去掉首尾空白（文件末尾常有换行，不 trim 就对不上）。

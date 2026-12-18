@@ -19,6 +19,14 @@ use crate::cli::{AdminArgs, VerifyArgs};
 ///
 /// **必须跑完整启动校验，不能只解析配置**。
 ///
+/// # round 22：tokenSource 也不能漏
+///
+/// `auth.tokenSource` 的形状（type / 必填子段 / 空 path / 空 command）与
+/// `exec` 的 `--allow-unsafe TokenSourceExec` 安全门原先只在启动时检查，
+/// `verify` 会给出假绿灯。现在 `verify` 调用与启动共用的
+/// [`nfrp_common::security::validate_token_source`]（形状 + 安全门），
+/// **只校验、不读取文件也不执行命令** —— 与官方 `frpc verify` 一致。
+///
 /// # 原先为什么错了
 ///
 /// 原实现只调 `parse_client` 就报"配置校验通过"，而真正启动还会跑
@@ -45,7 +53,7 @@ use crate::cli::{AdminArgs, VerifyArgs};
 /// 本项目**此前已因"假绿灯"栽过一次**：`reject_unimplemented_plugin` 的注释里
 /// 写着 `frpc verify` 对着未实现的插件回"配置校验通过"，用户拿绿灯上线、
 /// 全量连接才逐个失败。
-pub(crate) fn cmd_verify(a: &VerifyArgs) -> Result<()> {
+pub(crate) fn cmd_verify(a: &VerifyArgs, allow_unsafe: &[String]) -> Result<()> {
     let path = a
         .config
         .clone()
@@ -70,6 +78,11 @@ pub(crate) fn cmd_verify(a: &VerifyArgs) -> Result<()> {
             // 插件却没有 VirtualNet 运行时。现在两边共用同一个函数，且都在
             // 打印「配置校验通过」之前执行。
             let preflight: Result<()> = (|| {
+                // 与启动时一致：tokenSource 的形状与 TokenSourceExec 安全门
+                // 也要在 verify 就报（官方 `frpc verify` 同样会校验它们）。
+                // 只做形状校验，**不读取文件 / 不执行命令**：官方 verify 也
+                // 不解析 tokenSource，预检成功不代表运行时文件已就绪。
+                cfg.auth.validate_token_source(allow_unsafe)?;
                 // 与启动时一致：OIDC 必填项等认证配置错误也要在 verify 就报。
                 cfg.auth.validate()?;
                 check_web_server_is_safe(&cfg)?;

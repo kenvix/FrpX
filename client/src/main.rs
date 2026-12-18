@@ -73,7 +73,7 @@ async fn main() -> Result<()> {
     // 子命令不跑隧道：处理完直接退出。
     if let Some(cmd) = &cli.command {
         return match cmd {
-            Command::Verify(a) => cmd_verify(a),
+            Command::Verify(a) => cmd_verify(a, &cli.allow_unsafe),
             Command::Status(a) => cmd_status(a).await,
             Command::Stop(a) => cmd_stop(a).await,
         };
@@ -137,20 +137,10 @@ async fn main() -> Result<()> {
         if cli.token.is_some() {
             debug!("命令行给了 -t/--token，本次忽略 auth.tokenSource");
         } else {
-            // 先校验配置形状，把"写错 type / 缺子段"报在取 token 之前，
-            // 错误信息才对得上用户写的配置
-            src.validate()
-                .with_context(|| "auth.tokenSource 配置有误")?;
-            if src.kind == "exec"
-                && !cli.allow_unsafe.as_deref().is_some_and(|v| {
-                    v.split(',')
-                        .any(|f| f.trim().eq_ignore_ascii_case("TokenSourceExec"))
-                })
-            {
-                bail!(
-                    "auth.tokenSource 使用 exec 需要显式 --allow-unsafe TokenSourceExec（官方默认拒绝执行外部命令）"
-                );
-            }
+            // 先校验配置形状与 `TokenSourceExec` 安全门（与 `verify` 共用
+            // `validate_token_source`），把"写错 type / 缺子段 / 没开
+            // --allow-unsafe"报在取 token 之前，错误信息才对得上用户写的配置。
+            nfrp_common::security::validate_token_source(&src, &cli.allow_unsafe)?;
             match src.kind.as_str() {
                 "file" => {
                     let p = src
