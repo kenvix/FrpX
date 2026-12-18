@@ -119,31 +119,41 @@ impl VhostRoute {
 
     /// 本路由所属负载均衡组的身份；非分组路由为 `None`。
     ///
-    /// 组身份 = `kind + domain + locations + routeByHTTPUser + group +
-    /// httpUser + httpPassword`：
-    /// 同名 group 但域名 / 路径 / 作用域 / 认证配置不同不算同一组，不能把
-    /// 不同路由混在一起轮询（官方 `HTTPGroup` / `HTTPSGroup` / `TCPMuxGroup`
-    /// 同样要求组内成员的路由参数完全一致）。
+    /// 组身份 = `kind + domain + locations + routeByHTTPUser + group`；
+    /// **tcpmux 组**额外把 `httpUser + httpPassword` 计入身份。同名 group 但
+    /// 域名 / 路径 / 作用域不同不算同一组，不能把不同路由混在一起轮询（官方
+    /// `HTTPGroup` / `HTTPSGroup` / `TCPMuxGroup` 同样要求组内成员的路由参数
+    /// 一致）。
     ///
-    /// 认证字段必须计入组身份：tcpmux 的认证发生在**选中成员之后**，只比
+    /// 认证字段只对 tcpmux 计入：tcpmux 的认证发生在**选中成员之后**，只比
     /// 选中成员自己的 `http_user` / `http_pwd`。若不同凭据的成员能共享组，
     /// 认证结果（甚至"要不要认证"）就会随轮询游标变化。官方 `TCPMuxGroup`
     /// 要求组内成员 username/password 完全相同，不一致直接
-    /// `ErrGroupParamsInvalid`；这里把认证字段纳入组身份，并在 `register`
-    /// 对不一致成员给出同名错误（见那里）。
+    /// `ErrGroupParamsInvalid`；这里把认证字段纳入 tcpmux 组身份，并在
+    /// `register` 对不一致成员给出同名错误（见那里）。
+    ///
+    /// HTTP / HTTPS 组不比较认证字段：官方 `HTTPGroup` 只比较 group、domain、
+    /// location、routeByHTTPUser，整组用**首个成员**的 RouteConfig 认证；
+    /// `HTTPSGroup` 只比较 group、domain（HTTPS 不读 httpUser/httpPassword）。
+    /// 因此这里把非 tcpmux 组的认证字段归一成空串，成员可带不同凭据加入；
+    /// HTTP 的组级认证在 `register` 加入时同步为首成员凭据（见那里）。
     fn group_scope(&self) -> Option<VhostGroupKey> {
         if self.group.is_empty() {
             return None;
         }
         let mut locations = self.locations.clone();
         locations.sort();
+        let (http_user, http_pwd) = match self.kind {
+            VhostKind::TcpMux => (self.http_user.clone(), self.http_pwd.clone()),
+            VhostKind::Http | VhostKind::Https => (String::new(), String::new()),
+        };
         Some(VhostGroupKey {
             kind: self.kind,
             domain: self.domain.clone(),
             locations,
             route_by_http_user: self.route_by_http_user.clone(),
-            http_user: self.http_user.clone(),
-            http_pwd: self.http_pwd.clone(),
+            http_user,
+            http_pwd,
             group: self.group.clone(),
         })
     }
@@ -151,9 +161,11 @@ impl VhostRoute {
 
 /// 一个 vhost 负载均衡组的身份（组内成员这些项必须全同）。
 ///
-/// `http_user` / `http_pwd` 自 Round 21 起也参与组身份：认证是组级属性，
-/// 不能随轮询选中哪条路由而改变（官方 `TCPMuxGroup` 要求组内成员
-/// username/password 相同，否则 `ErrGroupParamsInvalid`）。
+/// `http_user` / `http_pwd` 只对 tcpmux 有值：认证是组级属性，不能随轮询
+/// 选中哪条路由而改变（官方 `TCPMuxGroup` 要求组内成员 username/password
+/// 相同，否则 `ErrGroupParamsInvalid`）。HTTP / HTTPS 组恒为空串，允许成员
+/// 携带不同凭据（官方 `HTTPGroup` 以首成员 RouteConfig 认证整组，
+/// `HTTPSGroup` 不使用这两个字段）。
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct VhostGroupKey {
     kind: VhostKind,
@@ -370,7 +382,7 @@ impl VhostTable {
     /// `same_client(&b.client, &client) && b.proxy_name == proxy_name`）。
     /// 也就是说"这条代理是不是我的"这个判断，仓库里**已经有一处写对了**，
     /// 只是没铺到 vhost。本函数与下面的 `remove_proxy` 就是把那半截补上。
-    pub fn register(&self, route: Arc<VhostRoute>) -> Result<()> {
+    pub fn register(&self, mut route: Arc<VhostRoute>) -> Result<()> {
         let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
         let list = if let Some(suffix) = route.domain.strip_prefix("*.") {
             g.wildcard.entry(suffix.to_string()).or_default()
@@ -444,10 +456,12 @@ impl VhostTable {
             // ---- 负载均衡组（Round 10）----
             //
             // 官方 `loadBalancer.group`：同组、同 `kind + domain + locations
-            // + routeByHTTPUser + httpUser + httpPassword`、同租户、且
-            // `group_key` 一致的成员共用一条路由，由 `lookup` 轮询分摊。
-            // 校验通过 ⇒ 允许共存（`continue`）；不是同一组身份时退回原来的
-            // 冲突规则（认证配置不一致时下面给出 `group params invalid`）。
+            // + routeByHTTPUser`、同租户、且 `group_key` 一致的成员共用一条
+            // 路由，由 `lookup` 轮询分摊。tcpmux 还要求 `httpUser +
+            // httpPassword` 一致（官方 `TCPMuxGroup`）；HTTP/HTTPS 不比较
+            // 认证字段（官方 `HTTPGroup` 用首成员凭据认证整组）。校验通过
+            // ⇒ 允许共存（`continue`）；不是同一组身份时退回原来的冲突规则
+            // （tcpmux 认证配置不一致时下面给出 `group params invalid`）。
             if !same_proxy && duplicate {
                 if let (Some(existing_scope), Some(route_scope)) =
                     (existing.group_scope(), route.group_scope())
@@ -473,6 +487,28 @@ impl VhostTable {
                                 "vhost 负载均衡组 group_key 校验失败"
                             );
                         } else {
+                            // HTTPGroup 的组级认证 = **首个成员**注册时的
+                            // RouteConfig.Username/Password。NFRP 每个成员各持
+                            // 一条 VhostRoute，`handle_http` 只校验轮询选中成员
+                            // 的 http_user/http_pwd；因此后加入的 HTTP 成员在
+                            // 这里把认证字段同步成首成员的值，轮询到任一成员
+                            // 都等价于官方首成员认证（首成员离组后剩余成员仍
+                            // 沿用该组凭据，与官方 vhost 路由保留首成员
+                            // RouteConfig 一致）。HTTPS 不读这两个字段，保留
+                            // 成员自身配置即可。
+                            if route.kind == VhostKind::Http {
+                                if let Some(inner) = Arc::get_mut(&mut route) {
+                                    inner.http_user = existing.http_user.clone();
+                                    inner.http_pwd = existing.http_pwd.clone();
+                                } else {
+                                    debug!(
+                                        domain = %route.domain,
+                                        group = %route.group,
+                                        proxy = %route.proxy_name,
+                                        "vhost HTTP 组成员路由被共享，无法同步首成员认证配置"
+                                    );
+                                }
+                            }
                             debug!(
                                 domain = %route.domain,
                                 group = %route.group,
@@ -489,15 +525,22 @@ impl VhostTable {
                     // 同组名 / 同 routeByHTTPUser / 同租户，但 `http_user` 或
                     // `http_pwd` 不同：官方 `TCPMuxGroup` 返回
                     // `ErrGroupParamsInvalid`（`group params invalid`），拒绝
-                    // 新成员加入。
+                    // 新成员加入。（HTTP/HTTPS 组不比较认证字段，差异在上方
+                    // `existing_scope == route_scope` 的加入分支里处理。）
                     //
                     // Round 21 前认证字段不在组身份里，这类成员会共享同一个
                     // 组：`handle_tcpmux` 只校验**轮询选中成员**自己的凭据，
                     // 于是匿名 / 错密码的 CONNECT 会随游标落到空凭据或不同
                     // 凭据的成员上（实测 6/12 匿名 CONNECT 拿到 200）。现在
                     // 显式拒绝，保证一个组只有一套认证门。
-                    let auth_mismatch = existing.http_user != route.http_user
-                        || existing.http_pwd != route.http_pwd;
+                    let auth_mismatch = route.kind == VhostKind::TcpMux
+                        && (!nfrp_common::frp::msg::constant_time_eq(
+                            &existing.http_user,
+                            &route.http_user,
+                        ) || !nfrp_common::frp::msg::constant_time_eq(
+                            &existing.http_pwd,
+                            &route.http_pwd,
+                        ));
                     if auth_mismatch
                         && existing.group == route.group
                         && existing.route_by_http_user == route.route_by_http_user
@@ -1696,12 +1739,13 @@ pub(crate) mod tests {
         }
     }
 
-    /// 认证字段计入的是共享的 `VhostGroupKey`：http 组不一致的认证配置同样
-    /// 被显式拒绝（不再把不同认证门的成员混进同一个轮询组）。
+    /// HTTP 组与官方 `HTTPGroup` 一致：成员 `httpUser`/`httpPassword` 可以
+    /// 不同，整组用**首个成员**的凭据认证（后加入成员在注册时同步为首成员
+    /// 凭据，故无论轮询选中哪条路由，`handle_http` 校验的都是首成员那一套）。
     #[test]
-    fn http_group_scope_also_includes_http_credentials() {
+    fn http_group_allows_differing_credentials_and_uses_first_member_auth() {
         let t = VhostTable::default();
-        let me = dummy_client("http-auth-scope");
+        let me = dummy_client("http-group-auth");
         let mk = |name: &str, user: &str, pwd: &str| {
             let mut r = grouped_route(&me, name, "group.test", "webgrp", "k");
             let inner = Arc::get_mut(&mut r).expect("route_of 返回独立 Arc");
@@ -1709,20 +1753,91 @@ pub(crate) mod tests {
             inner.http_pwd = pwd.into();
             r
         };
-        t.register(mk("web-a", "alice", "s3cret")).unwrap();
-        let err = t
-            .register(mk("web-b", "bob", "s3cret"))
-            .expect_err("http 组成员 httpUser 不一致应被拒");
-        assert!(
-            err.to_string().contains("group params invalid"),
-            "应报 group params invalid：{err}"
-        );
-        t.register(mk("web-c", "alice", "s3cret"))
-            .expect("认证配置一致的成员应能加入");
+        t.register(mk("web-a", "alice", "s3cret"))
+            .expect("HTTP 组首成员应注册成功");
+        t.register(mk("web-b", "bob", "b3cret"))
+            .expect("官方 HTTPGroup 接受认证配置不同的成员，不能报 group params invalid");
+        t.register(mk("web-c", "", ""))
+            .expect("带空凭据的成员同样可加入（整组仍以首成员凭据为准）");
+
+        let hits = lookup_names(&t, 6);
+        assert_eq!(hits.iter().filter(|n| n.as_str() == "web-a").count(), 2);
+        assert_eq!(hits.iter().filter(|n| n.as_str() == "web-b").count(), 2);
+        assert_eq!(hits.iter().filter(|n| n.as_str() == "web-c").count(), 2);
+        for _ in 0..6 {
+            let (route, _) = t
+                .lookup("group.test", "/", None, VhostKind::Http)
+                .expect("HTTP 组内应命中");
+            assert_eq!(
+                (route.http_user.as_str(), route.http_pwd.as_str()),
+                ("alice", "s3cret"),
+                "HTTP 组必须按首成员凭据认证（官方 HTTPGroup 语义），实际选中 {}",
+                route.proxy_name
+            );
+        }
+    }
+
+    /// 首成员为空凭据时，后加入成员自己的凭据不能让整组变成"已认证"：
+    /// 官方 HTTPGroup 注册的是首成员的空凭据 RouteConfig，整组匿名。
+    #[test]
+    fn http_group_with_anonymous_first_member_stays_unauthenticated() {
+        let t = VhostTable::default();
+        let me = dummy_client("http-group-anon-first");
+        let mk = |name: &str, user: &str, pwd: &str| {
+            let mut r = grouped_route(&me, name, "group.test", "webgrp", "k");
+            let inner = Arc::get_mut(&mut r).expect("route_of 返回独立 Arc");
+            inner.http_user = user.into();
+            inner.http_pwd = pwd.into();
+            r
+        };
+        t.register(mk("anon-a", "", "")).unwrap();
+        t.register(mk("cred-b", "bob", "b3cret"))
+            .expect("首成员匿名时带凭据的成员仍可加入（官方接受）");
 
         let hits = lookup_names(&t, 4);
-        assert_eq!(hits.iter().filter(|n| n.as_str() == "web-a").count(), 2);
-        assert_eq!(hits.iter().filter(|n| n.as_str() == "web-c").count(), 2);
+        assert_eq!(hits.iter().filter(|n| n.as_str() == "anon-a").count(), 2);
+        assert_eq!(hits.iter().filter(|n| n.as_str() == "cred-b").count(), 2);
+        for _ in 0..4 {
+            let (route, _) = t
+                .lookup("group.test", "/", None, VhostKind::Http)
+                .expect("HTTP 组内应命中");
+            assert!(
+                route.http_user.is_empty() && route.http_pwd.is_empty(),
+                "首成员匿名 ⇒ 整组匿名，不能因轮询到带凭据成员而要求认证"
+            );
+        }
+    }
+
+    /// HTTPS 组与官方 `HTTPSGroup` 一致：只比较 group/domain（外加 NFRP 的
+    /// locations/routeByHTTPUser），不比较 httpUser/httpPassword；HTTPS 数据面
+    /// 也不读这两个字段，因此不同凭据的成员可以共存并轮询。
+    #[test]
+    fn https_group_ignores_http_credentials_in_scope() {
+        let t = VhostTable::default();
+        let me = dummy_client("https-group-auth");
+        let mk = |name: &str, user: &str, pwd: &str| {
+            let mut r = grouped_route(&me, name, "group.test", "webgrp", "k");
+            let inner = Arc::get_mut(&mut r).expect("route_of 返回独立 Arc");
+            inner.kind = VhostKind::Https;
+            inner.http_user = user.into();
+            inner.http_pwd = pwd.into();
+            r
+        };
+        t.register(mk("secure-a", "alice", "s3cret")).unwrap();
+        t.register(mk("secure-b", "bob", "b3cret"))
+            .expect("HTTPSGroup 不比较认证字段（HTTPS 也不读它们）");
+
+        let hits: Vec<String> = (0..4)
+            .map(|_| {
+                t.lookup("group.test", "/", None, VhostKind::Https)
+                    .expect("HTTPS 组内应命中")
+                    .0
+                    .proxy_name
+                    .clone()
+            })
+            .collect();
+        assert_eq!(hits.iter().filter(|n| n.as_str() == "secure-a").count(), 2);
+        assert_eq!(hits.iter().filter(|n| n.as_str() == "secure-b").count(), 2);
     }
 
     // ------------------------------------------------------------------
