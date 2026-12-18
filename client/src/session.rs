@@ -218,6 +218,7 @@ async fn handle_nlink_frame(
 ) -> bool {
     use nfrp_common::nlink::frame::{
         FrameKind, TAG_CODE, TAG_COUNT, TAG_DETAIL, TAG_IDENTITY, TAG_OK, TAG_RESUME_TOKEN,
+        TAG_SESSION,
     };
 
     let mut resume_ok = false;
@@ -235,6 +236,18 @@ async fn handle_nlink_frame(
                 .and_then(|v| v.first().copied())
                 .map(|b| b != 0)
                 .unwrap_or(false);
+            // 服务端在发现 session id 冲突时会换发随机 id 并在这里回传；
+            // 客户端必须同步，下一次断线续传的 preamble 才能带上新 id
+            // （令牌绑定的也是新 id）。未换发时回传值与原 id 相同，幂等。
+            if let Some(raw) = frame.tlvs.get(TAG_SESSION) {
+                if let Ok(bytes) = <[u8; 16]>::try_from(raw) {
+                    let sid = nfrp_common::nlink::session::ConnectionId::from_bytes(bytes);
+                    if nlink.session() != sid {
+                        debug!("服务端换发了新的 NLink session id，已同步到本地状态");
+                    }
+                    nlink.set_session(sid);
+                }
+            }
             // 服务端在这条帧里同时下发了**下一轮**用的一次性令牌，无论本次
             // 续传成功与否都有。存下来，下次断线重连时带回去。
             if let Some(tok) = frame.tlvs.get_str(TAG_RESUME_TOKEN) {

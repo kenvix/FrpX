@@ -559,6 +559,17 @@ impl PendingTokens {
             .map(|v| v.generation)
     }
 
+    /// 该 `session` 是否登记有待用令牌条目（含已过期但尚未被清理的条目）。
+    ///
+    /// 续传校验用它回答"这个 session 是不是发过令牌"：只要登记过，就说明
+    /// 它是一张由令牌保护的新式会话 —— 缺少 `TAG_RESUME_TOKEN` 的请求不能
+    /// 借"我是旧客户端"降级通过，哪怕握手时故意省略了 `resume-token` 能力位。
+    /// 条目过期并不改变这一点：过期令牌本来也续不上，缺令牌更不该放行。
+    pub fn has_pending(&self, session: ConnectionId) -> bool {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.contains_key(&session)
+    }
+
     /// 消费一个令牌：**校验 + 删除在同一个临界区内完成**。
     ///
     /// 返回 `Ok(())` 表示令牌有效且已被消费；之后同一个令牌再来就是失败。

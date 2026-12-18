@@ -365,6 +365,12 @@ pub const MATRIX: &[MatrixRow] = &[
         note: "仅双方确认该位时发长度前缀名单；旧服务端回退 legacy，特殊名字跳过对账以免误关代理",
     },
     MatrixRow {
+        feature: "resume-token",
+        level: Support::Full,
+        e2e: "nlink_续传令牌_缺少令牌不能凭会话标识续传",
+        note: "协商该位后登录/续传必下发一次性令牌且续传必须出示；待用令牌存在时省略能力位也不能降级，旧客户端无待用令牌时仍按旧式校验",
+    },
+    MatrixRow {
         feature: "port-knock",
         level: Support::Full,
         e2e: "nlink_端口敲门_不敲门连不上敲门后能连",

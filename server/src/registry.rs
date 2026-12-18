@@ -699,6 +699,63 @@ impl Registry {
         })
     }
 
+    /// `session` 是否还被 `owner` 之外的**存活会话**占用：在线表、暂停表，
+    /// 或续传令牌归属登记里还有别的 `ClientState`（不看待用令牌表）。
+    fn session_has_other_live_owner(
+        &self,
+        session: ConnectionId,
+        owner: &Arc<ClientState>,
+    ) -> bool {
+        let owned_by_other = |other: &Arc<ClientState>| {
+            !Arc::ptr_eq(other, owner)
+                && !other.is_stopped()
+                && other.nlink().is_some_and(|st| st.session == session)
+        };
+        let online: Vec<Arc<ClientState>> = self
+            .clients
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .cloned()
+            .collect();
+        if online.iter().any(owned_by_other) {
+            return true;
+        }
+        let waiting = self
+            .suspended
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&session)
+            .is_some_and(|e| !Arc::ptr_eq(&e.client, owner));
+        waiting || self.has_other_token_claim(owner, session)
+    }
+
+    /// `session` 是否已被 `owner` 之外的会话占用：在线 / 暂停会话、待用
+    /// 续传令牌条目，或令牌归属登记。
+    ///
+    /// 全新登录 / 续传失败后，服务端要用它决定能否把新签发的续传令牌绑到
+    /// 客户端带来的 session id 上：只要别的持有者（在线会话、暂停会话、
+    /// 待用令牌或预登记归属）还在用这个 id，就换一个随机 session id 并通过
+    /// `TAG_SESSION` 告知客户端；否则就会像 Round 23 的 F2 那样，任何拿到
+    /// `session_id + user + client_id` 的有效登录都能为别人的会话签出一张
+    /// 令牌，等对方断线后 hijack 其监听器与端口。
+    pub fn resume_session_occupied(&self, session: ConnectionId, owner: &Arc<ClientState>) -> bool {
+        self.nlink().resume_tokens.has_pending(session)
+            || self.session_has_other_live_owner(session, owner)
+    }
+
+    /// `session` 是否仍被 `owner` 之外的存活会话占用（不看待用令牌表）。
+    ///
+    /// 换过 session id 的登录在回收旧暂停会话后，用它判断旧 session 的待用
+    /// 令牌是否已经无人持有，可以顺手丢弃（否则会留到 TTL 才清）。
+    pub fn resume_session_has_live_owner(
+        &self,
+        session: ConnectionId,
+        owner: &Arc<ClientState>,
+    ) -> bool {
+        self.session_has_other_live_owner(session, owner)
+    }
+
     /// 摘除 `client` 自己的令牌归属登记（最终回收时调用）。
     fn release_token_claim(&self, client: &Arc<ClientState>) {
         let Some(session) = client.nlink().map(|st| st.session) else {
@@ -990,11 +1047,38 @@ impl Registry {
     /// 会话签发了新令牌，且旧循环的迟到刷新可能已把该条目变成旧代次。若这里
     /// `forget_generation`，会把新会话的令牌一并删掉；留给新会话 cleanup / TTL。
     pub fn reclaim_suspended_for_login(&self, user: &str, client_id: &str, run_id: &str) -> usize {
+        self.reclaim_suspended_for_login_except(user, client_id, run_id, None)
+    }
+
+    /// 同 [`Self::reclaim_suspended_for_login`]，但**保留** `keep_session`
+    /// 这条仍由待用续传令牌保护的暂停会话。
+    ///
+    /// 用于“续传没命中、退回全新登录”的路径。若本次连接带来的 `session_id`
+    /// 仍是某条暂停会话的 id 且它有待用令牌，而客户端没有出示能通过校验的
+    /// 令牌，那么它可能只是个知道 `session_id + user + client_id` 的冒名者：
+    /// 此时直接把受害者的暂停会话回收，等于让一次无令牌尝试毁掉对方的隧道。
+    /// 保留这条暂停会话，让真正的客户端之后还能带令牌回来续传；合法客户端
+    /// 若确实丢了令牌，紧随其后的 `NewProxy` 冲突回收会兜底（同 user 的
+    /// 资源冲突仍按既有语义处理）。旧客户端（无待用令牌）不受影响，仍按
+    /// 身份立即回收。
+    pub fn reclaim_suspended_for_login_except(
+        &self,
+        user: &str,
+        client_id: &str,
+        run_id: &str,
+        keep_session: Option<ConnectionId>,
+    ) -> usize {
         let entries: Vec<SuspendedSession> = {
             let mut g = self.suspended.lock().unwrap_or_else(|e| e.into_inner());
+            let token_protected_keep =
+                keep_session.filter(|id| self.nlink().resume_tokens.has_pending(*id));
             let ids: Vec<ConnectionId> = g
                 .iter()
-                .filter(|(_, e)| e.user == user && (e.client_id == client_id || e.run_id == run_id))
+                .filter(|(id, e)| {
+                    e.user == user
+                        && (e.client_id == client_id || e.run_id == run_id)
+                        && token_protected_keep != Some(**id)
+                })
                 .map(|(id, _)| *id)
                 .collect();
             ids.into_iter().filter_map(|id| g.remove(&id)).collect()

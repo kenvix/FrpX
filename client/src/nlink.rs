@@ -22,14 +22,18 @@ use nfrp_common::nlink::frame::{Preamble, TAG_RESUME_TOKEN, TAG_TRACE_ID};
 use nfrp_common::nlink::session::{ConnectionId, TraceId};
 use nfrp_common::nlink::{
     Caps, FeatureSet, CAP_BATCH_WORK, CAP_QUIC, CAP_QUIC_MIGRATION, CAP_RESUME,
-    CAP_RESUME_COMMIT_V2, CAP_TRACE, FLAG_QUIC, FLAG_RESUME,
+    CAP_RESUME_COMMIT_V2, CAP_RESUME_TOKEN, CAP_TRACE, FLAG_QUIC, FLAG_RESUME,
 };
 
 /// 客户端 NLink 状态。
 #[derive(Debug)]
 pub struct ClientNLink {
     /// 进程级 connection id（续传 / QUIC 迁移共用）。
-    pub session: ConnectionId,
+    ///
+    /// 绝大多数时候进程启动时随机生成后不再变化；但服务端在协商了
+    /// `resume-token` 后可能因 session id 冲突而换发新的 id（通过
+    /// `ResumeResp` 的 `TAG_SESSION` 下发），因此这里用 `Mutex` 允许更新。
+    session: Mutex<ConnectionId>,
     /// 本次进程的 trace id。
     pub trace: TraceId,
     /// 编译期实现 ∩ 运行期开启。
@@ -75,7 +79,7 @@ impl ClientNLink {
         enabled.enabled = Caps::new(bits);
 
         Self {
-            session: ConnectionId::random(),
+            session: Mutex::new(ConnectionId::random()),
             trace: TraceId::random(),
             features: enabled,
             enabled: n.enable,
@@ -90,7 +94,7 @@ impl ClientNLink {
     /// 全部关闭的实例（`[nlink]` 没写时用）。
     pub fn disabled() -> Self {
         Self {
-            session: ConnectionId::random(),
+            session: Mutex::new(ConnectionId::random()),
             trace: TraceId::random(),
             features: FeatureSet::default(),
             enabled: false,
@@ -111,7 +115,7 @@ impl ClientNLink {
         if !self.want_preamble() {
             return None;
         }
-        let mut pre = Preamble::new(self.features.active(), self.session);
+        let mut pre = Preamble::new(self.features.active(), self.session());
         if self.resume {
             pre.flags |= FLAG_RESUME;
         }
@@ -151,6 +155,19 @@ impl ClientNLink {
     /// 保存服务端新下发的续传令牌（覆盖旧值 —— 旧令牌已在上一次重连时作废）。
     pub fn set_resume_token(&self, token: String) {
         *self.resume_token.lock().unwrap_or_else(|e| e.into_inner()) = Some(token);
+    }
+
+    /// 当前使用的 connection id。
+    pub fn session(&self) -> ConnectionId {
+        *self.session.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// 采用服务端在 `ResumeResp`（`TAG_SESSION`）里回传的 connection id。
+    ///
+    /// 服务端发现客户端带来的 id 已被别的会话占用时会换发随机 id；客户端
+    /// 必须同步，否则下一次断线续传会带着旧 id 和绑定新 id 的令牌回来。
+    pub fn set_session(&self, session: ConnectionId) {
+        *self.session.lock().unwrap_or_else(|e| e.into_inner()) = session;
     }
 
     /// 取当前持有的续传令牌（重连时放进 preamble）。
@@ -214,7 +231,7 @@ mod tests {
             Some(16),
             "trace id 必须搭在 preamble 里"
         );
-        assert_eq!(pre.session, n.session);
+        assert_eq!(pre.session, n.session());
     }
 
     #[test]
@@ -229,6 +246,10 @@ mod tests {
         assert!(
             caps.contains(CAP_RESUME_COMMIT_V2),
             "开 resume 必须同时声明 v2 编码子能力"
+        );
+        assert!(
+            caps.contains(CAP_RESUME_TOKEN),
+            "开 resume 必须同时声明一次性令牌强制子能力"
         );
         assert!(caps.contains(CAP_BATCH_WORK));
         let pre = n.preamble().unwrap();
@@ -251,6 +272,18 @@ mod tests {
         assert!(n.identity().is_none());
         n.set_identity("v1.1.abc".into());
         assert_eq!(n.identity().as_deref(), Some("v1.1.abc"));
+    }
+
+    #[test]
+    fn 服务端换发_session_id_后可同步更新() {
+        let n = ClientNLink::from_config(&enabled_cfg());
+        let old = n.session();
+        let new = ConnectionId::random();
+        assert_ne!(old, new);
+        n.set_session(new);
+        assert_eq!(n.session(), new);
+        // 下一次 preamble 必须使用更新后的 id，令牌绑定的是它。
+        assert_eq!(n.preamble().unwrap().session, new);
     }
 
     #[test]

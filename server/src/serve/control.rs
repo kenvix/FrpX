@@ -417,7 +417,7 @@ pub(super) async fn handle_control(
     // 协商本身已经在握手阶段完成（preamble 进、LoginResp._nlink 出），
     // 这里只做三件必须已经拿到 `ClientState` 才能做的事：
     // 落能力位、发身份令牌、处理续传。
-    let nlink_state = conn.nlink().cloned();
+    let mut nlink_state = conn.nlink().cloned();
     let rt = registry.nlink();
     // 新登录的一次性续传令牌会在 `Registry::insert` 之前先签发并通过
     // ResumeResp 下发；提前把 NLink 状态写到 `fresh_client` 上，后续
@@ -445,7 +445,10 @@ pub(super) async fn handle_control(
     // 最近一次签发（含滚动刷新）的续传令牌代次；记到会话上供最终回收时
     // 只删自己那一代（见 Registry::cleanup_client / PendingTokens::forget_generation）。
     let mut resume_token_generation: Option<u64> = None;
-    if let Some(st) = &nlink_state {
+    // 若因为 session id 冲突而换发了新的 connection id，这里记下旧 id，
+    // 待回收同身份旧暂停会话后清掉它可能残留的待用令牌。
+    let mut rerolled_session_from: Option<nfrp_common::nlink::ConnectionId> = None;
+    if let Some(mut st) = nlink_state.clone() {
         info!(
             caps = %st.caps,
             trace = %st.trace,
@@ -467,6 +470,16 @@ pub(super) async fn handle_control(
             // 顺序很关键：令牌校验必须**先于** take_suspended_if。反过来的话，
             // 一个带错令牌的请求已经把会话取走了，合法客户端回来时就续不上了。
             let presented = preamble_token.as_deref();
+            // Round 23 F1：缺令牌不能再默认 token_ok=true。
+            //
+            // * 协商了 `resume-token` 子能力 ⇒ 本会话一定收到过令牌，续传
+            //   必须出示（哪怕待用表恰好为空，也不降级回旧式标识校验）；
+            // * 没有这一位的旧客户端 ⇒ 仅当该 session 没有待用令牌时，
+            //   才允许旧式校验。存在待用令牌说明它曾被令牌保护，省略能力位
+            //   不能把这次续传降级成只认 session_id + user + client_id。
+            let token_cap = resume_token_required_by_peer(&st);
+            let pending_token = rt.resume_tokens.has_pending(st.session);
+            let token_required = token_cap || pending_token;
             let token_ok = match presented {
                 Some(tok) => rt
                     .resume_tokens
@@ -487,14 +500,23 @@ pub(super) async fn handle_control(
                         e
                     })
                     .is_ok(),
-                None => {
-                    // 老客户端（0.7.1 及以前）不会带令牌。为了不把它们的续传
-                    // 直接废掉，这里仍然放行，但明确记一条 warn —— 运维能看到
-                    // 自己正在用弱凭证形式，也知道升级后会更强。
+                None if token_required => {
                     warn!(
                         session = %st.session,
                         client_id = %nfrp_common::util::LogSafe(&client_id),
-                        "续传请求没有携带一次性令牌（客户端可能是 0.7.1 或更早），按旧式会话标识校验"
+                        token_cap,
+                        pending_token,
+                        "续传请求缺少一次性令牌，拒绝续传（不能省略令牌降级为旧式会话标识校验）"
+                    );
+                    false
+                }
+                None => {
+                    // 真正的旧客户端（未协商 resume-token 且该 session 从未
+                    // 签发过令牌）。保留旧式会话标识校验，明确记一条 warn。
+                    warn!(
+                        session = %st.session,
+                        client_id = %nfrp_common::util::LogSafe(&client_id),
+                        "续传请求没有携带一次性令牌（旧客户端未协商 resume-token 且无待用令牌），按旧式会话标识校验"
                     );
                     true
                 }
@@ -551,16 +573,40 @@ pub(super) async fn handle_control(
                     }
                 }
             }
+            // Round 23 F2：续传没命中时，本次连接会按全新会话登记。若客户端
+            // 带来的 session id 仍被别的在线 / 暂停会话、待用令牌或预登记
+            // 归属占用，就不能把新令牌绑到这个 id 上 —— 否则任何拿到
+            // victim 的 session_id + user + client_id 且能通过登录认证的人，
+            // 都能替在线 victim 签出一张令牌，等它断线后 hijack 其监听器。
+            // 换一个随机 session id，并通过 ResumeResp 的 TAG_SESSION 告知
+            // 客户端（新客户端会据此更新下一次 preamble）。
+            if resumed_session.is_none() {
+                if let Some(old_session) =
+                    reroll_conflicting_resume_session(&registry, &mut conn, &mut st, &fresh_client)
+                {
+                    rerolled_session_from = Some(old_session);
+                }
+            }
             let mut resp =
                 nfrp_common::nlink::Frame::new(nfrp_common::nlink::FrameKind::ResumeResp).with(
                     nfrp_common::nlink::frame::TAG_OK,
                     vec![u8::from(resumed_session.is_some())],
                 );
+            if resume_token_required_by_peer(&st) {
+                // 告知客户端服务端实际绑定的 session id。未换发时与 preamble
+                // 一致（幂等）；换发后客户端必须用新 id 做下一次续传。
+                resp = resp.with(
+                    nfrp_common::nlink::frame::TAG_SESSION,
+                    st.session.as_bytes().to_vec(),
+                );
+            }
             // 无论本次是否续传成功，都签发**下一轮**用的一次性令牌。
             //
             // 续传成功 ⇒ 客户端拿新令牌，下次断线用；旧令牌已在 consume 时作废。
             // 续传失败 ⇒ 仍给一个新令牌，让客户端这次建立的会话也能在未来续传
-            //            （否则第一次连上就没凭证，等于续传永远用不了）。
+            //            （否则第一次连上就没凭证，等于续传永远用不了）；但
+            //            只在 session id 没被别的持有者占用时（或已换发新 id）
+            //            才签发，见上面的 reroll。
             //
             // 令牌通过这条帧下发，因为此刻控制连接还在 —— 断了就发不出去了，
             // 所以必须"提前给"而不是"断线时给"。
@@ -572,20 +618,26 @@ pub(super) async fn handle_control(
                 .as_ref()
                 .map(|sess| sess.client.clone())
                 .unwrap_or_else(|| fresh_client.clone());
-            if let Some((tok, generation)) = issue_owned_resume_token(
-                &registry,
-                st.session,
-                &login.user,
-                &client_id,
-                rt.resume_token_ttl_secs(),
-                &token_owner,
-            ) {
-                resume_token_last_issued = Some(tok.clone());
-                resume_token_generation = Some(generation);
-                resp = resp.with(
-                    nfrp_common::nlink::frame::TAG_RESUME_TOKEN,
-                    tok.into_bytes(),
-                );
+            //
+            // 只有协商了 `resume-token` 子能力的连接才签发 / 登记待用令牌：
+            // 旧客户端不认识令牌，也不会回传，签了只会让待用表与旧式回退
+            // 纠缠不清（旧式回退现在要求“没有待用令牌”）。
+            if resume_token_required_by_peer(&st) {
+                if let Some((tok, generation)) = issue_owned_resume_token(
+                    &registry,
+                    st.session,
+                    &login.user,
+                    &client_id,
+                    rt.resume_token_ttl_secs(),
+                    &token_owner,
+                ) {
+                    resume_token_last_issued = Some(tok.clone());
+                    resume_token_generation = Some(generation);
+                    resp = resp.with(
+                        nfrp_common::nlink::frame::TAG_RESUME_TOKEN,
+                        tok.into_bytes(),
+                    );
+                }
             }
             if resumed_session.is_some() {
                 // 代理名可能多到让 `TAG_DETAIL` 超过单帧上限（8192）：0.7.1
@@ -634,7 +686,14 @@ pub(super) async fn handle_control(
         // 如果这里不补，客户端第一次连上就永远拿不到令牌，续传等于白做。
         //
         // 两条路径不会重复发：`st.resume` 为真时走上面那一支，为假时走这里。
-        if !st.resume {
+        if !st.resume && resume_token_required_by_peer(&st) {
+            // 首连（未带 FLAG_RESUME）：同样先解决 session id 冲突，绝不
+            // 为别人正在用的 id 签发令牌。
+            if let Some(old_session) =
+                reroll_conflicting_resume_session(&registry, &mut conn, &mut st, &fresh_client)
+            {
+                rerolled_session_from = Some(old_session);
+            }
             if let Some((tok, generation)) = issue_owned_resume_token(
                 &registry,
                 st.session,
@@ -652,11 +711,18 @@ pub(super) async fn handle_control(
                         .with(
                             nfrp_common::nlink::frame::TAG_RESUME_TOKEN,
                             tok.into_bytes(),
+                        )
+                        .with(
+                            nfrp_common::nlink::frame::TAG_SESSION,
+                            st.session.as_bytes().to_vec(),
                         );
                 tracing::debug!(run_id = %run_id, "下发一次性续传令牌（首连预授）");
                 conn.send_nlink(&frame).await?;
             }
         }
+        // 把可能被 reroll 改过 session id 的状态写回，供后面的登记 / 暂停 /
+        // 刷新逻辑与 `conn.nlink()` 共用同一份。
+        nlink_state = Some(st);
     }
 
     // 续传命中 → 复用同一份 ClientState（名额沿用暂停时保留的那个）；
@@ -670,13 +736,35 @@ pub(super) async fn handle_control(
             // 全新登录（没有命中 NLink 续传）：旧进程重启或续传失败留下的
             // 暂停会话还占着端口 / 域名 / visitor 名。按身份先回收同一
             // 客户端的暂停会话，避免紧随其后的 `NewProxy` 撞上"已被占用"。
-            let reclaimed = registry.reclaim_suspended_for_login(&login.user, &client_id, &run_id);
+            //
+            // 但本次带来的 session id 若仍是一条**有待用令牌**的暂停会话，
+            // 且续传未命中（没出示正确令牌），不要把它回收：否则一次无令牌
+            // 尝试就能毁掉受害者仍可续传的隧道。真正的客户端之后还能带令牌
+            // 回来；确实丢了令牌的合法客户端由后续 NewProxy 冲突回收兜底。
+            let attempted_session =
+                rerolled_session_from.or_else(|| nlink_state.as_ref().map(|st| st.session));
+            let reclaimed = registry.reclaim_suspended_for_login_except(
+                &login.user,
+                &client_id,
+                &run_id,
+                attempted_session,
+            );
             if reclaimed > 0 {
                 info!(
                     client_id = %nfrp_common::util::LogSafe(&client_id),
                     reclaimed,
                     "全新登录回收了同身份的暂停会话（重启 / 续传失败），已释放其端口与域名"
                 );
+            }
+            if let Some(old_session) = rerolled_session_from {
+                // 本次会话换了 session id：旧 id 的待用令牌不再对应任何存活
+                // 持有者（同身份旧暂停会话刚被回收 / 只剩一条陈旧令牌）时
+                // 趁机清掉，别让旧 id 一直“看起来有待用令牌”。若旧 id 还有
+                // 在线的其他持有者（例如 attacker 登录时真正的 victim 仍
+                // 在线），必须保留它的令牌。
+                if !registry.resume_session_has_live_owner(old_session, &fresh_client) {
+                    rt.resume_tokens.forget(old_session);
+                }
             }
             let slot = match registry.insert(fresh_client.clone()) {
                 Some(slot) => slot,
@@ -1727,6 +1815,48 @@ fn issue_owned_resume_token(
     Some((token, generation))
 }
 
+/// 本次连接是否协商了“一次性续传令牌必须出示”的认证子能力。
+///
+/// 该位是 `resume` 的子能力（启用 `resume` 时自动声明），所以要求两个位
+/// 同时在交集里；只声明 `resume-token` 而没有 `resume` 的连接不参与续传。
+fn resume_token_required_by_peer(st: &nfrp_common::frp::conn::NLinkState) -> bool {
+    st.caps.contains(nfrp_common::nlink::CAP_RESUME)
+        && st.caps.contains(nfrp_common::nlink::CAP_RESUME_TOKEN)
+}
+
+/// 全新会话（续传未命中 / 首连）若带来的 `session` 已被别的持有者占用，就
+/// 换一个随机 `session` 并同步到 `conn` 与 `fresh_client`；返回被换掉的旧 id。
+///
+/// Round 23 F2：签发续传令牌前必须保证这个 id 只属于本次会话。若别的在线 /
+/// 暂停会话、待用令牌或预登记归属还在用它，把新令牌绑上去就等于替别人签了
+/// 一张“等它断线就能续传”的票。只有协商了 `resume-token` 的连接才换发：
+/// 旧客户端不认 `TAG_SESSION`，换 id 会让它下一次提前把旧 id 带回来。
+fn reroll_conflicting_resume_session(
+    registry: &Registry,
+    conn: &mut FrpConn,
+    st: &mut nfrp_common::frp::conn::NLinkState,
+    fresh_client: &Arc<ClientState>,
+) -> Option<nfrp_common::nlink::ConnectionId> {
+    if !resume_token_required_by_peer(st)
+        || !registry.resume_session_occupied(st.session, fresh_client)
+    {
+        return None;
+    }
+    let old_session = st.session;
+    st.session = nfrp_common::nlink::ConnectionId::random();
+    // 客户端带来的令牌绑定的是旧 session：本次校验已消费 / 已失效。
+    st.resume_token = None;
+    conn.enable_nlink(st.clone());
+    fresh_client.set_nlink(st.clone());
+    info!(
+        old_session = %old_session,
+        new_session = %st.session,
+        client_id = %nfrp_common::util::LogSafe(&fresh_client.client_id),
+        "续传未命中且 session id 已被占用：换发随机 session id，避免替他人会话签发续传令牌"
+    );
+    Some(old_session)
+}
+
 /// 本次续传刷新是否已经不再属于当前控制循环：被同 run_id 新会话替换、
 /// 已被停止（`cleanup_client` 会先 `stop()`），或在线表已经指向另一个
 /// `ClientState`（`Registry::insert` 先换表、随后才 `mark_replaced`，这段
@@ -1771,7 +1901,11 @@ async fn refresh_resume_token_if_due(
     let Some(session) = session else {
         return Ok(());
     };
-    if !client.nlink_has(nfrp_common::nlink::CAP_RESUME) {
+    // 只有协商了 `resume-token` 子能力的连接才会签发 / 使用一次性令牌；
+    // 旧客户端没有令牌，别给它们凭空滚动一张永远不会回传的票。
+    if !client.nlink_has(nfrp_common::nlink::CAP_RESUME)
+        || !client.nlink_has(nfrp_common::nlink::CAP_RESUME_TOKEN)
+    {
         return Ok(());
     }
     // 入口检查：调用方可能刚跨过 `handle_ping` / `refresh_identity_if_due`
@@ -2876,7 +3010,7 @@ mod tests {
         },
         nlink::{
             session::{ConnectionId, TraceId},
-            Caps, CAP_RESUME,
+            Caps, CAP_RESUME, CAP_RESUME_TOKEN,
         },
         security::Role,
     };
@@ -2911,7 +3045,14 @@ mod tests {
     }
 
     fn nlink_state(session: ConnectionId, resume: bool, resume_token: Option<&str>) -> NLinkState {
-        let mut st = NLinkState::new(Caps(CAP_RESUME), session, TraceId::random());
+        // 与当前客户端一致：启用 resume 时自动声明 resume-token 子能力，
+        // 所以默认测试会话走“一次性令牌强制出示”的新路径；需要旧式回退的
+        // 用例自己把 caps 改回 `Caps(CAP_RESUME)`。
+        let mut st = NLinkState::new(
+            Caps(CAP_RESUME | CAP_RESUME_TOKEN),
+            session,
+            TraceId::random(),
+        );
         st.resume = resume;
         st.resume_token = resume_token.map(str::to_string);
         st
@@ -3202,6 +3343,32 @@ mod tests {
             .to_string()
     }
 
+    /// 从控制连接读出下一条 NLink ResumeResp（不校验 ok）。
+    async fn read_resume_resp(conn: &mut FrpConn) -> nfrp_common::nlink::Frame {
+        timeout(Duration::from_secs(8), async {
+            loop {
+                match conn.recv_event().await.expect("读取控制消息") {
+                    ConnEvent::NLink(f) if f.kind == nfrp_common::nlink::FrameKind::ResumeResp => {
+                        return f;
+                    }
+                    ConnEvent::NLink(_) | ConnEvent::Msg(_) => continue,
+                    ConnEvent::Closed => panic!("等待 ResumeResp 前控制连接已关闭"),
+                }
+            }
+        })
+        .await
+        .expect("等待 ResumeResp 帧超时")
+    }
+
+    fn resume_resp_ok(frame: &nfrp_common::nlink::Frame) -> bool {
+        frame
+            .tlvs
+            .get(nfrp_common::nlink::frame::TAG_OK)
+            .and_then(|v| v.first().copied())
+            .map(|b| b != 0)
+            .unwrap_or(false)
+    }
+
     /// 固定 `client_id` 重启（新 run_id / 新 session id）：登录时按身份回收
     /// 旧暂停会话，新会话在同一端口上的 `NewProxy` 直接成功。
     #[tokio::test]
@@ -3321,6 +3488,217 @@ mod tests {
         retry.close().await;
     }
 
+    /// Round 23 F1：有待用令牌的暂停会话，缺 `TAG_RESUME_TOKEN` 必须拒绝续传
+    /// （ok=0），且本次失败不能取走 / 回收暂停会话；随后带正确令牌仍可续上。
+    #[tokio::test]
+    async fn resume_token_missing_is_rejected_and_keeps_suspended_session() {
+        let cfg = test_cfg(None);
+        let registry = test_registry(&cfg);
+        let port = free_tcp_port();
+        let session = ConnectionId::random();
+
+        let mut old = spawn_session(
+            &cfg,
+            &registry,
+            "run-token-old",
+            "alice",
+            "cid-token",
+            nlink_state(session, true, None),
+        )
+        .await;
+        let token = read_resume_token(&mut old.conn).await;
+        let resp = old.proxy(tcp_proxy("alice.web", port)).await;
+        assert!(resp.error.is_empty(), "首连注册应成功：{}", resp.error);
+        let old_client = wait_registered(&registry, "run-token-old").await;
+        old.close().await;
+        assert_eq!(registry.suspended_count(), 1);
+
+        // 不带令牌回来：token_ok=false，不能 take_suspended_if / 复用旧对象。
+        let mut missing = spawn_session(
+            &cfg,
+            &registry,
+            "run-token-missing",
+            "alice",
+            "cid-token",
+            nlink_state(session, true, None),
+        )
+        .await;
+        let frame = read_resume_resp(&mut missing.conn).await;
+        assert!(!resume_resp_ok(&frame), "缺少一次性令牌时续传必须失败");
+        assert!(
+            frame
+                .tlvs
+                .get(nfrp_common::nlink::frame::TAG_DETAIL)
+                .is_none(),
+            "续传未命中时不能回传受害者代理列表"
+        );
+        let new_session = frame
+            .tlvs
+            .get(nfrp_common::nlink::frame::TAG_SESSION)
+            .expect("协商 resume-token 时 ResumeResp 应回传实际 session id");
+        assert_ne!(
+            new_session,
+            session.as_bytes(),
+            "原 session 已被占用时必须换发新 id，不能替它签令牌"
+        );
+        let missing_client = wait_registered(&registry, "run-token-missing").await;
+        assert!(!Arc::ptr_eq(&missing_client, &old_client));
+        assert!(
+            old_client.is_suspended(),
+            "缺令牌的失败尝试不得取走 / 回收仍待续传的暂停会话"
+        );
+        assert!(registry.reserved_ports().contains(&port));
+        registry.remove("run-token-missing");
+        missing.close().await;
+
+        // 带正确令牌回来：仍能命中暂停会话并复用同一个 ClientState。
+        let mut resumed = spawn_session(
+            &cfg,
+            &registry,
+            "run-token-resumed",
+            "alice",
+            "cid-token",
+            nlink_state(session, true, Some(token.as_str())),
+        )
+        .await;
+        let frame = read_resume_resp(&mut resumed.conn).await;
+        assert!(resume_resp_ok(&frame), "带正确一次性令牌的续传必须成功");
+        let resumed_client = wait_registered(&registry, "run-token-resumed").await;
+        assert!(Arc::ptr_eq(&resumed_client, &old_client));
+        assert!(resumed_client.has_proxy("alice.web"));
+        registry.remove("run-token-resumed");
+        resumed.close().await;
+    }
+
+    /// Round 23 F2：攻击者用合法登录 + 受害者在线 session id 做全新登录时，
+    /// 服务端必须给他换一个随机 session id 并为新 id 签发令牌，而不是替受害者
+    /// 的在线 session 签一张令牌（之后可用来续传 hijack 其监听器）。
+    #[tokio::test]
+    async fn fresh_login_for_foreign_online_session_gets_new_session_and_own_token() {
+        let cfg = test_cfg(None);
+        let registry = test_registry(&cfg);
+        let port = free_tcp_port();
+        let session = ConnectionId::random();
+
+        let mut victim = spawn_session(
+            &cfg,
+            &registry,
+            "run-f2-victim",
+            "alice",
+            "cid-f2",
+            nlink_state(session, true, None),
+        )
+        .await;
+        let victim_token = read_resume_token(&mut victim.conn).await;
+        let resp = victim.proxy(tcp_proxy("alice.victim", port)).await;
+        assert!(resp.error.is_empty(), "受害者注册应成功：{}", resp.error);
+        let victim_client = wait_registered(&registry, "run-f2-victim").await;
+
+        // 攻击者全新登录（不带 FLAG_RESUME），带受害者的 session id 与同一身份。
+        let mut attacker = spawn_session(
+            &cfg,
+            &registry,
+            "run-f2-attacker",
+            "alice",
+            "cid-f2",
+            nlink_state(session, false, None),
+        )
+        .await;
+        let frame = read_resume_resp(&mut attacker.conn).await;
+        assert!(!resume_resp_ok(&frame), "首连预授的 ok 必须为 0");
+        let new_session_bytes = frame
+            .tlvs
+            .get(nfrp_common::nlink::frame::TAG_SESSION)
+            .expect("首连预授也应回传实际 session id")
+            .to_vec();
+        assert_ne!(
+            new_session_bytes,
+            session.as_bytes(),
+            "受害者 session 仍在线：必须换发新 id"
+        );
+        let attacker_token = frame
+            .tlvs
+            .get_str(nfrp_common::nlink::frame::TAG_RESUME_TOKEN)
+            .expect("攻击者的新会话应拿到自己的令牌");
+        let new_session = ConnectionId::from_bytes(
+            new_session_bytes
+                .as_slice()
+                .try_into()
+                .expect("TAG_SESSION 必须是 16 字节"),
+        );
+        let rt = registry.nlink();
+        assert!(
+            rt.resume_key
+                .verify(
+                    &attacker_token,
+                    new_session,
+                    "alice",
+                    "cid-f2",
+                    std::time::SystemTime::now()
+                )
+                .is_ok(),
+            "新令牌必须绑定换发后的 session id"
+        );
+        assert!(
+            rt.resume_key
+                .verify(
+                    &attacker_token,
+                    session,
+                    "alice",
+                    "cid-f2",
+                    std::time::SystemTime::now()
+                )
+                .is_err(),
+            "新令牌不能绑定受害者仍在线使用的 session id"
+        );
+
+        // 受害者断线 → 正常进入暂停（攻击者占用的是另一个 id，不冲突）。
+        victim.close().await;
+        assert_eq!(registry.suspended_count(), 1);
+        assert!(victim_client.is_suspended());
+
+        // 攻击者拿自己刚得到的令牌 + 受害者 session id 回来：不能命中。
+        let mut attacker_resume = spawn_session(
+            &cfg,
+            &registry,
+            "run-f2-attacker-resume",
+            "alice",
+            "cid-f2",
+            nlink_state(session, true, Some(attacker_token.as_str())),
+        )
+        .await;
+        let frame = read_resume_resp(&mut attacker_resume.conn).await;
+        assert!(
+            !resume_resp_ok(&frame),
+            "攻击者为新 session 拿到的令牌不能续传受害者的 session"
+        );
+        assert!(victim_client.is_suspended(), "受害者暂停会话必须保留");
+        assert!(registry.reserved_ports().contains(&port));
+        registry.remove("run-f2-attacker-resume");
+        attacker_resume.close().await;
+
+        // 受害者带自己的原令牌回来：成功复用自己的代理与监听器。
+        let mut resumed = spawn_session(
+            &cfg,
+            &registry,
+            "run-f2-resumed",
+            "alice",
+            "cid-f2",
+            nlink_state(session, true, Some(victim_token.as_str())),
+        )
+        .await;
+        let frame = read_resume_resp(&mut resumed.conn).await;
+        assert!(resume_resp_ok(&frame), "受害者带原令牌必须仍能续传");
+        let resumed_client = wait_registered(&registry, "run-f2-resumed").await;
+        assert!(Arc::ptr_eq(&resumed_client, &victim_client));
+        assert!(resumed_client.has_proxy("alice.victim"));
+        assert!(registry.reserved_ports().contains(&port));
+        registry.remove("run-f2-resumed");
+        resumed.close().await;
+        registry.remove("run-f2-attacker");
+        attacker.close().await;
+    }
+
     /// 合法 NLink 续传仍要沿用同一个 `ClientState` / 监听器 / 端口：
     /// 同一 session id、同配置的 `NewProxy` 必须被 `adopted`，不重复计数、
     /// 不重新 bind，也不能被新加的"全新登录回收"误伤。
@@ -3341,6 +3719,8 @@ mod tests {
             nlink_state(session, true, None),
         )
         .await;
+        // 协商了 resume-token 的会话，续传必须出示登录时下发的一次性令牌。
+        let resume_token = read_resume_token(&mut old.conn).await;
         let resp = old.proxy(tcp_proxy("alice.web", port)).await;
         assert!(resp.error.is_empty(), "首连注册应成功：{}", resp.error);
         let old_client = wait_registered(&registry, old_run).await;
@@ -3356,7 +3736,7 @@ mod tests {
             new_run,
             "alice",
             "cid-valid",
-            nlink_state(session, true, None),
+            nlink_state(session, true, Some(resume_token.as_str())),
         )
         .await;
         let resumed_client = wait_registered(&registry, new_run).await;
@@ -3417,6 +3797,7 @@ mod tests {
             nlink_state(session, true, None),
         )
         .await;
+        let resume_token = read_resume_token(&mut old.conn).await;
         let resp = old.proxy(tcp_proxy("alice.web", port)).await;
         assert!(resp.error.is_empty(), "首连注册应成功：{}", resp.error);
         let old_client = wait_registered(&registry, old_run).await;
@@ -3434,7 +3815,7 @@ mod tests {
             "alice",
             "cid-rbac-cap",
             role,
-            nlink_state(session, true, None),
+            nlink_state(session, true, Some(resume_token.as_str())),
         )
         .await;
         let resumed_client = wait_registered(&registry, new_run).await;
@@ -4029,7 +4410,7 @@ mod tests {
         let registry = test_registry(&cfg);
         let (client, _tx) = plain_client(&registry, "alice", "cid-id-refresh", "run-id-refresh");
         let mut st = NLinkState::new(
-            Caps(CAP_RESUME | nfrp_common::nlink::CAP_IDENTITY),
+            Caps(CAP_RESUME | CAP_RESUME_TOKEN | nfrp_common::nlink::CAP_IDENTITY),
             ConnectionId::random(),
             TraceId::random(),
         );
@@ -4176,7 +4557,7 @@ mod tests {
         let cfg = Arc::new(raw);
         let registry = test_registry(&cfg);
         let mut st = nlink_state(ConnectionId::random(), true, None);
-        st.caps = Caps(CAP_RESUME | nfrp_common::nlink::CAP_IDENTITY);
+        st.caps = Caps(CAP_RESUME | CAP_RESUME_TOKEN | nfrp_common::nlink::CAP_IDENTITY);
 
         let mut sess =
             spawn_session(&cfg, &registry, "run-id-live", "alice", "cid-id-live", st).await;
@@ -4241,6 +4622,7 @@ mod tests {
             nlink_state(session, true, None),
         )
         .await;
+        let resume_token = read_resume_token(&mut old.conn).await;
         let resp = old.proxy(tcp_proxy("alice.abrupt", port)).await;
         assert!(resp.error.is_empty(), "首连注册应成功：{}", resp.error);
         let old_client = wait_registered(&registry, run_id).await;
@@ -4275,7 +4657,7 @@ mod tests {
             new_run,
             "alice",
             "cid-abrupt-tcp",
-            nlink_state(session, true, None),
+            nlink_state(session, true, Some(resume_token.as_str())),
         )
         .await;
         let resumed_client = wait_registered(&registry, new_run).await;
@@ -4362,7 +4744,7 @@ mod tests {
         let run_id = "run-ttl";
 
         let mut st = nlink_state(session, true, None);
-        st.caps = Caps(CAP_RESUME | nfrp_common::nlink::CAP_IDENTITY);
+        st.caps = Caps(CAP_RESUME | CAP_RESUME_TOKEN | nfrp_common::nlink::CAP_IDENTITY);
         let mut sess = spawn_session(&cfg, &registry, run_id, "alice", "cid-ttl", st).await;
 
         let mut resume_token: Option<String> = None;
@@ -5519,11 +5901,12 @@ mod tests {
         run_id: &str,
         client_id: &str,
         session_id: ConnectionId,
+        resume_token: Option<&str>,
     ) -> Session {
         let (server_io, client_io) = tokio::io::duplex(1024 * 1024);
         let mut server = FrpConn::new(Box::pin(server_io), WireVersion::V2);
         let mut client = FrpConn::new(Box::pin(client_io), WireVersion::V2);
-        let st = nlink_state(session_id, true, None);
+        let st = nlink_state(session_id, true, resume_token);
         server.enable_nlink(st.clone());
         client.enable_nlink(st);
         let login = Login {
@@ -8354,8 +8737,10 @@ mod tests {
         let client_id = "cid-r20-resume-snapshot";
         let old_run = "run-r20-resume-snapshot-old";
         let mut old =
-            spawn_resume_admin_session_v2(&cfg, &registry, old_run, client_id, session_id).await;
+            spawn_resume_admin_session_v2(&cfg, &registry, old_run, client_id, session_id, None)
+                .await;
         let old_client = wait_registered(&registry, old_run).await;
+        let resume_token = read_resume_token(&mut old.conn).await;
         // 旧 NewProxy 的 v2 载荷恰好是 65,536 上限：完整回执（带外层名 +
         // previous_proxy）必然超限，新客户端会丢掉 previous_proxy。
         let old_wire = padded_new_proxy(
@@ -8376,8 +8761,15 @@ mod tests {
         );
 
         let new_run = "run-r20-resume-snapshot-new";
-        let mut resumed =
-            spawn_resume_admin_session_v2(&cfg, &registry, new_run, client_id, session_id).await;
+        let mut resumed = spawn_resume_admin_session_v2(
+            &cfg,
+            &registry,
+            new_run,
+            client_id,
+            session_id,
+            Some(resume_token.as_str()),
+        )
+        .await;
         let c = wait_registered(&registry, new_run).await;
         assert!(Arc::ptr_eq(&c, &old_client), "续传应复用同一个 ClientState");
         assert!(c.is_resumed_session());
@@ -8699,8 +9091,10 @@ mod tests {
         let client_id = "cid-r21-resume-near-limit";
         let old_run = "run-r21-resume-near-limit-old";
         let mut old =
-            spawn_resume_admin_session_v2(&cfg, &registry, old_run, client_id, session_id).await;
+            spawn_resume_admin_session_v2(&cfg, &registry, old_run, client_id, session_id, None)
+                .await;
         let old_client = wait_registered(&registry, old_run).await;
+        let resume_token = read_resume_token(&mut old.conn).await;
         for (i, port) in old_ports.iter().enumerate() {
             let name = format!("alice.near-{i:02}");
             let wire = padded_new_proxy(&name, *port, nfrp_common::frp::wire::MAX_FRAME_PAYLOAD);
@@ -8723,8 +9117,15 @@ mod tests {
         );
 
         let new_run = "run-r21-resume-near-limit-new";
-        let mut resumed =
-            spawn_resume_admin_session_v2(&cfg, &registry, new_run, client_id, session_id).await;
+        let mut resumed = spawn_resume_admin_session_v2(
+            &cfg,
+            &registry,
+            new_run,
+            client_id,
+            session_id,
+            Some(resume_token.as_str()),
+        )
+        .await;
         let c = wait_registered(&registry, new_run).await;
         assert!(Arc::ptr_eq(&c, &old_client), "续传应复用同一个 ClientState");
         let survivor = "alice.near-15";
@@ -8909,8 +9310,10 @@ mod tests {
         let client_id = "cid-r21-resume-preplugin-shrink";
         let old_run = "run-r21-resume-preplugin-shrink-old";
         let mut old =
-            spawn_resume_admin_session_v2(&cfg, &registry, old_run, client_id, session_id).await;
+            spawn_resume_admin_session_v2(&cfg, &registry, old_run, client_id, session_id, None)
+                .await;
         let old_client = wait_registered(&registry, old_run).await;
+        let resume_token = read_resume_token(&mut old.conn).await;
         let shrunk = "alice.shrunk";
         let shrunk_port = old_ports[16];
 
@@ -8979,8 +9382,15 @@ mod tests {
         );
 
         let new_run = "run-r21-resume-preplugin-shrink-new";
-        let mut resumed =
-            spawn_resume_admin_session_v2(&cfg, &registry, new_run, client_id, session_id).await;
+        let mut resumed = spawn_resume_admin_session_v2(
+            &cfg,
+            &registry,
+            new_run,
+            client_id,
+            session_id,
+            Some(resume_token.as_str()),
+        )
+        .await;
         let c = wait_registered(&registry, new_run).await;
         assert!(Arc::ptr_eq(&c, &old_client), "续传应复用同一个 ClientState");
         assert!(c.has_proxy(shrunk), "前提：被插件改小的旧注册仍随续传保留");

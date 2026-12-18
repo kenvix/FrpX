@@ -64,6 +64,14 @@ pub const TAG_CHUNK: u16 = TAG_BASE + 19;
 pub const TAG_CHUNKS: u16 = TAG_BASE + 20;
 /// 续传令牌（一次性）。登录成功时由服务端下发，重连时客户端带回。
 pub const TAG_RESUME_TOKEN: u16 = TAG_BASE + 21;
+/// 服务端为当前会话实际绑定的 `session_id`（16 字节，`ResumeResp` 携带）。
+///
+/// 协商了 [`CAP_RESUME_TOKEN`](crate::nlink::CAP_RESUME_TOKEN) 时，服务端在
+/// 登录 / 续传的 `ResumeResp` 里回传这个值。绝大多数时候与 preamble 里的
+/// 相同；当客户端带来的 `session_id` 已被别的在线 / 暂停会话或待用令牌占用
+/// 时，服务端会换一个随机 id 并在这里告知，客户端据此更新下一次 preamble
+/// 使用的 connection id。旧客户端不认这个 tag，直接忽略。
+pub const TAG_SESSION: u16 = TAG_BASE + 23;
 /// `ResumeCommit` 的无歧义名单载荷（v2）：TLV 值是长度前缀的名字列表。
 ///
 /// 只有双方协商了 [`CAP_RESUME_COMMIT_V2`](crate::nlink::CAP_RESUME_COMMIT_V2)，

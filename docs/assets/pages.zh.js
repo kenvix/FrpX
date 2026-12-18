@@ -1452,6 +1452,11 @@ TLV*            每项：u16 tag + u32 len + len 字节载荷</code></pre>
 <td>长度前缀、无歧义；只在服务端回显该能力位时发送，旧服务端走 legacy 安全回退</td>
 </tr>
 <tr>
+<td>续传令牌强制</td>
+<td><code>TAG_RESUME_TOKEN</code> + <code>TAG_SESSION</code>，经 <code>resume-token</code> 能力位协商</td>
+<td>启用 <code>resume</code> 时自动声明；协商后登录 / 续传必下发令牌且续传必须出示；冲突时服务端换发 session id 并经 <code>ResumeResp</code> 回传；旧客户端无待用令牌时保留旧式回退</td>
+</tr>
+<tr>
 <td>零信任身份</td>
 <td><code>NewWorkConn._nlink</code> 令牌</td>
 <td>格式 <code>v1.&lt;exp&gt;.&lt;hmac&gt;</code>，绑定 <code>run_id + user + 过期时间</code></td>
@@ -1526,6 +1531,8 @@ TLV*            每项：u16 tag + u32 len + len 字节载荷</code></pre>
 <h2>续传的认证边界</h2>
 <p>续传必须出示<strong>服务端签发的一次性令牌</strong>，仅持有 <code>session_id</code> 不足以完成续传。</p>
 <p>令牌格式为 <code>r1.&lt;exp&gt;.&lt;nonce&gt;.&lt;sig&gt;</code>，使用 HMAC-SHA256，绑定 <code>session + user + client_id + 过期时间 + 随机 nonce</code>。随机 nonce 使同一会话重复签发的令牌互不相同。令牌登记在待用表中，<strong>消费即作废</strong>；校验与删除在同一步完成，避免拆成两步产生竞态。</p>
+<p>令牌强制由 <code>resume-token</code> 子能力门控（启用 <code>resume</code> 时自动声明并协商）。协商了该位的客户端，续传必须携带 <code>TAG_RESUME_TOKEN</code>；即使待用表里暂时没有对应条目，也不会退回只认 <code>session_id + user + client_id</code> 的旧式校验。未声明该位的旧客户端不会收到令牌，仅在<strong>该 session 没有待用令牌</strong>时才允许旧式回退；只要该 session 仍登记有待用令牌，省略能力位 / 省略令牌一律拒绝，避免用“我像旧客户端”把新式会话降级。</p>
+<p>服务端在 <code>ResumeResp</code> 里用 <code>TAG_SESSION</code> 回传本次会话实际绑定的 <code>session_id</code>。当客户端带来的 id 已被别的在线 / 暂停会话或待用令牌占用时，服务端会换发随机 id，并为新 id 单独签发令牌，绝不替别人的会话签令牌；客户端据此更新下一次 preamble 使用的 id。无令牌的续传尝试不会取走或回收仍有待用令牌的暂停会话，真正的客户端随后带令牌回来仍可续上。</p>
 <p>令牌在登录成功时随 <code>ResumeResp</code> 下发。断线瞬间控制连接已不存在，无法再发送任何内容，因此必须提前给出。</p>
 <p>即便如此仍有一个边界需要使用者判断：当 <code>transport.tls.force = false</code>（默认值）时，链路上的观察者可以窃取令牌并抢先消费。真实客户端随后会续传失败并告警——该行为可检测，但无法阻止。</p>
 <p>处置方式：</p>

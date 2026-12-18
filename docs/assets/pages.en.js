@@ -1454,6 +1454,11 @@ TLV*            each: u16 tag + u32 len + len bytes</code></pre>
 <td>length-prefixed and unambiguous; sent only when the server echoes the bit, with a safe legacy fallback for old servers</td>
 </tr>
 <tr>
+<td>Enforced resume tokens</td>
+<td><code>TAG_RESUME_TOKEN</code> + <code>TAG_SESSION</code>, negotiated via the <code>resume-token</code> capability</td>
+<td>declared automatically with <code>resume</code>; after negotiation login / resume always issues a token and resume must present it; on a session-id conflict the server re-rolls the id and returns it in <code>ResumeResp</code>; old clients without a pending token keep the legacy fallback</td>
+</tr>
+<tr>
 <td>Zero-trust identity</td>
 <td><code>NewWorkConn._nlink</code> token</td>
 <td>form <code>v1.&lt;exp&gt;.&lt;hmac&gt;</code>, bound to <code>run_id + user + expiry</code></td>
@@ -1528,6 +1533,8 @@ TLV*            each: u16 tag + u32 len + len bytes</code></pre>
 <h2>Authentication boundary of resume</h2>
 <p>A resume must present a <strong>one-time token issued by the server</strong>; holding only the <code>session_id</code> is no longer sufficient.</p>
 <p>The token has the form <code>r1.&lt;exp&gt;.&lt;nonce&gt;.&lt;sig&gt;</code>, uses HMAC-SHA256, and is bound to <code>session + user + client_id + expiry + random nonce</code>. The random nonce makes tokens issued repeatedly for the same session distinct. The token is registered in a pending table and <strong>is invalidated on first use</strong>; verification and deletion happen in one step to avoid a race.</p>
+<p>Token enforcement is gated by the <code>resume-token</code> sub-capability (declared and negotiated automatically when <code>resume</code> is enabled). A client that negotiated it must present <code>TAG_RESUME_TOKEN</code> to resume; even if the pending table temporarily has no entry, the server does not fall back to identifier-only (<code>session_id + user + client_id</code>) validation. Old clients that did not advertise the bit never receive a token and may use the legacy fallback only while <strong>the session has no pending token</strong>. As soon as a pending token exists for the session, omitting the capability bit or the token is rejected, so “I look like an old client” cannot downgrade a token-protected session.</p>
+<p>The server returns the session id it actually bound to in <code>ResumeResp</code> via <code>TAG_SESSION</code>. When the id supplied by the client is still held by another online / suspended session or pending token, the server re-rolls a random id and issues a token for that new id only — never for someone else's session. The client updates the id used in its next preamble accordingly. A tokenless resume attempt does not take or reclaim a suspended session that still has a pending token, so the real client can still return with its token afterwards.</p>
 <p>The token is delivered in <code>ResumeResp</code> at login time. At the moment the connection drops, nothing can be sent any more, so it must be provided in advance.</p>
 <p>One boundary still requires the operator's judgement: with <code>transport.tls.force = false</code> (the default), an observer on the path can steal the token and consume it first. The real client then fails to resume and raises an alert — detectable, but not preventable.</p>
 <p>Mitigations:</p>

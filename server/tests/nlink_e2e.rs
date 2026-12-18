@@ -31,7 +31,10 @@ use nfrp_common::{
         WireVersion,
     },
     nlink::{
-        frame::{FrameKind, Preamble, TAG_COUNT, TAG_DETAIL, TAG_IDENTITY, TAG_OK, TAG_TRACE_ID},
+        frame::{
+            FrameKind, Preamble, TAG_COUNT, TAG_DETAIL, TAG_IDENTITY, TAG_OK, TAG_RESUME_TOKEN,
+            TAG_SESSION, TAG_TRACE_ID,
+        },
         knock::{build_knock, KnockRule},
         parse_features,
         policy::{
@@ -39,8 +42,8 @@ use nfrp_common::{
             DirectDecision, FailureCode, XtcpPolicy, MATRIX,
         },
         session::{ConnectionId, IdentityKey, TraceId},
-        Caps, CAP_BATCH_WORK, CAP_IDENTITY, CAP_RESUME, CAP_RESUME_COMMIT_V2, CAP_TRACE,
-        CAP_XTCP_POLICY, FLAG_RESUME,
+        Caps, CAP_BATCH_WORK, CAP_IDENTITY, CAP_RESUME, CAP_RESUME_COMMIT_V2, CAP_RESUME_TOKEN,
+        CAP_TRACE, CAP_XTCP_POLICY, FLAG_RESUME,
     },
     security::Credential,
     util,
@@ -761,6 +764,7 @@ async fn nlink_断线续传_端口与代理状态保留() {
         .await
         .expect("第一次登录");
     assert!(caps.contains(CAP_RESUME));
+    let token = read_resume_token(&mut conn).await;
     let first = register_proxy(&mut conn, tcp_proxy("resume", remote, echo)).await;
     assert!(first.error.is_empty(), "{}", first.error);
     let old_addr = first.remote_addr.clone();
@@ -795,9 +799,10 @@ async fn nlink_断线续传_端口与代理状态保留() {
     drop(probe);
 
     // 同一个 connection id + FLAG_RESUME 重连：必须命中，并换发新 run_id。
-    let (mut conn2, run_id2, caps2) = login_with_preamble(port, "resume-user", Some(pre))
-        .await
-        .expect("续传登录");
+    let (mut conn2, run_id2, caps2) =
+        login_with_preamble(port, "resume-user", Some(with_resume_token(pre, &token)))
+            .await
+            .expect("续传登录");
     assert!(caps2.contains(CAP_RESUME));
     let resp = loop {
         match next_event(&mut conn2, 2000).await.expect("读事件") {
@@ -887,6 +892,7 @@ async fn nlink_续传回执名单超单帧上限仍能恢复且不泄漏名额()
     let (mut conn, _run_id, _caps) = login_with_preamble(port, "resume-big", Some(pre.clone()))
         .await
         .expect("第一次登录");
+    let token = read_resume_token(&mut conn).await;
 
     // 100 个长名 stcp 代理（不占公网端口）⇒ 名单远超单帧 8192 字节上限。
     let mut names: Vec<String> = Vec::new();
@@ -920,9 +926,10 @@ async fn nlink_续传回执名单超单帧上限仍能恢复且不泄漏名额()
     assert!(saved, "断开后应当写入续传状态");
 
     // 同一 connection id + 身份回来续传：必须收到（未超限的）ResumeResp 并恢复全部代理。
-    let (mut conn2, run_id2, _caps2) = login_with_preamble(port, "resume-big", Some(pre))
-        .await
-        .expect("超大名单的续传登录不应在握手阶段被 8192 上限打断");
+    let (mut conn2, run_id2, _caps2) =
+        login_with_preamble(port, "resume-big", Some(with_resume_token(pre, &token)))
+            .await
+            .expect("超大名单的续传登录不应在握手阶段被 8192 上限打断");
     let resp = loop {
         match next_event(&mut conn2, 2000).await.expect("读事件") {
             ConnEvent::NLink(f) if f.kind == FrameKind::ResumeResp => break f,
@@ -1001,6 +1008,7 @@ async fn nlink_断线续传_身份不匹配不能抢会话_删除的代理会释
     let (mut conn, _run_id, _caps) = login_with_preamble(port, "resume-user", Some(pre.clone()))
         .await
         .expect("第一次登录");
+    let token = read_resume_token(&mut conn).await;
     let resp = register_proxy(&mut conn, tcp_proxy("victim", remote, echo)).await;
     assert!(resp.error.is_empty(), "{}", resp.error);
     drop(conn);
@@ -1039,9 +1047,10 @@ async fn nlink_断线续传_身份不匹配不能抢会话_删除的代理会释
     tokio::time::sleep(Duration::from_millis(150)).await;
 
     // 受害者带正确 user/client_id 回来：仍然能续上（说明会话没被抢走）。
-    let (mut victim, vrun, _vcaps) = login_with_preamble(port, "resume-user", Some(pre))
-        .await
-        .expect("受害者续传登录");
+    let (mut victim, vrun, _vcaps) =
+        login_with_preamble(port, "resume-user", Some(with_resume_token(pre, &token)))
+            .await
+            .expect("受害者续传登录");
     let vresp = loop {
         match next_event(&mut victim, 2000).await.expect("读事件") {
             ConnEvent::NLink(f) if f.kind == FrameKind::ResumeResp => break f,
@@ -1111,7 +1120,9 @@ async fn nlink_旧客户端续传_宽限期后回收已删除的代理() {
     let (port, registry) = start_server(cfg).await;
 
     let session = ConnectionId::random();
-    let pre = pre2(session);
+    // 旧客户端：未协商 resume-token，也不回传令牌 —— 只凭 session_id +
+    // user + client_id 的旧式续传必须继续可用。
+    let pre = legacy_pre(session);
     let (mut conn, _run, _caps) = login_with_preamble(port, "old-client", Some(pre.clone()))
         .await
         .expect("第一次登录");
@@ -1274,6 +1285,119 @@ async fn nlink_续传令牌只能用一次() {
     assert!(!ok3, "同一张一次性令牌不能被用来续传第二次（防重放）");
 }
 
+/// Round 23 F1/F2：协商 `resume-token` 后，续传必须出示一次性令牌。
+///
+/// * 缺 `TAG_RESUME_TOKEN` 不能默认放行，也不能因为省略 `resume-token`
+///   能力位就降级成“只认 session_id + user + client_id”；
+/// * 无令牌的尝试不得取走 / 回收仍待续传的暂停会话（其监听端口继续保留），
+///   也不能替受害者当前在线的 session id 签发一张可续传的令牌（服务端换发
+///   随机 session id 并通过 `TAG_SESSION` 告知）；
+/// * 真正的客户端随后带令牌回来仍必须续传成功并拿回原代理。
+#[tokio::test]
+async fn nlink_续传令牌_缺少令牌不能凭会话标识续传() {
+    let echo = echo_service().await;
+    let remote = free_port();
+    let cfg = nlink_cfg(&["resume"]);
+    let (port, registry) = start_server(cfg).await;
+
+    let ok = |f: &nfrp_common::nlink::Frame| {
+        f.tlvs
+            .get(TAG_OK)
+            .and_then(|v| v.first().copied())
+            .map(|b| b != 0)
+            .unwrap_or(false)
+    };
+
+    let session = ConnectionId::random();
+    let pre = pre2(session);
+    let (mut conn, _run, caps) = login_with_preamble(port, "token-user", Some(pre.clone()))
+        .await
+        .expect("第一次登录");
+    assert!(
+        caps.contains(CAP_RESUME_TOKEN),
+        "启用 resume 的新客户端必须自动声明 resume-token：{caps}"
+    );
+    let token = read_resume_token(&mut conn).await;
+    let resp = register_proxy(&mut conn, tcp_proxy("guard", remote, echo)).await;
+    assert!(resp.error.is_empty(), "{}", resp.error);
+    drop(conn);
+    wait_resume_saved(&registry).await;
+
+    // 1) 新客户端不带令牌回来（有 FLAG_RESUME、也声明了 resume-token）：拒绝，
+    //    不能把暂停会话取走；服务端为这次全新会话换发随机 id 并另行下发令牌。
+    let (mut missing, _r1, _c1) = login_with_preamble(port, "token-user", Some(pre.clone()))
+        .await
+        .expect("无令牌续传登录");
+    let resp = read_resume_resp(&mut missing).await;
+    assert!(!ok(&resp), "缺少 TAG_RESUME_TOKEN 时不能 ok=1");
+    assert!(
+        resp.tlvs.get(TAG_DETAIL).is_none(),
+        "续传未命中时不能把受害者的代理列表当作续传回执下发"
+    );
+    let new_session = resp
+        .tlvs
+        .get(TAG_SESSION)
+        .expect("协商 resume-token 时 ResumeResp 应回传实际 session id");
+    assert_ne!(
+        new_session,
+        session.as_bytes(),
+        "原 session 已被占用时必须换发新的 session id，不能替它签令牌"
+    );
+    assert!(
+        registry.reserved_ports().contains(&remote),
+        "无令牌尝试不得回收仍待续传的暂停会话（监听端口必须保留）"
+    );
+    assert_eq!(
+        registry.suspended_count(),
+        1,
+        "无令牌尝试后，真正待续传的暂停会话仍应保留"
+    );
+    drop(missing);
+
+    // 2) 攻击者省略 resume-token 能力位伪装旧客户端，同样不能降级：
+    //    该 session 仍登记有待用令牌，缺少 TAG_RESUME_TOKEN 必须拒绝。
+    let mut downgraded = pre.clone();
+    downgraded.caps = Caps(CAP_RESUME);
+    let (mut legacy, _r2, caps2) = login_with_preamble(port, "token-user", Some(downgraded))
+        .await
+        .expect("省略能力位的续传登录");
+    assert!(!caps2.contains(CAP_RESUME_TOKEN), "{caps2}");
+    let resp = read_resume_resp(&mut legacy).await;
+    assert!(
+        !ok(&resp),
+        "有待用令牌的 session 不能因省略 resume-token 能力位而降级放行"
+    );
+    drop(legacy);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        registry.reserved_ports().contains(&remote),
+        "降级尝试不得回收 / 取走原暂停会话"
+    );
+
+    // 3) 合法客户端带原令牌回来：仍能命中暂停会话并拿回原代理。
+    let (mut victim, run, _c3) =
+        login_with_preamble(port, "token-user", Some(with_resume_token(pre, &token)))
+            .await
+            .expect("带令牌续传登录");
+    let resp = read_resume_resp(&mut victim).await;
+    assert!(ok(&resp), "带正确一次性令牌的续传必须成功");
+    assert!(
+        resp.tlvs
+            .get_str(TAG_DETAIL)
+            .unwrap_or_default()
+            .lines()
+            .any(|n| n.ends_with(".guard")),
+        "合法续传必须拿回原代理"
+    );
+    assert!(
+        registry
+            .get(&run)
+            .is_some_and(|c| c.proxy_names().iter().any(|n| n.ends_with(".guard"))),
+        "续传后原代理必须仍在线"
+    );
+    assert!(registry.reserved_ports().contains(&remote));
+}
+
 /// `ResumeCommit` 分片：代理名多到超过单帧上限时，仍然能完成对账。
 ///
 /// # 这条测试盯着什么
@@ -1351,6 +1475,7 @@ async fn nlink_resume_commit_特殊名字经_v2_无损对账() {
     let (mut conn, _run, _caps) = login_with_preamble(port, "resume-special", Some(pre.clone()))
         .await
         .expect("第一次登录");
+    let token = read_resume_token(&mut conn).await;
 
     // stcp 不占公网端口；名字分别含 `\n`、`\r\n`、首尾空白与超长（必须跨帧）。
     let locals = [
@@ -1383,9 +1508,10 @@ async fn nlink_resume_commit_特殊名字经_v2_无损对账() {
     assert!(saved, "断开后应当写入续传状态");
 
     // 同一 connection id + 身份回来续传。
-    let (mut conn2, run2, caps2) = login_with_preamble(port, "resume-special", Some(pre))
-        .await
-        .expect("续传登录");
+    let (mut conn2, run2, caps2) =
+        login_with_preamble(port, "resume-special", Some(with_resume_token(pre, &token)))
+            .await
+            .expect("续传登录");
     let resumed = loop {
         match next_event(&mut conn2, 2000).await.expect("读事件") {
             ConnEvent::NLink(f) if f.kind == FrameKind::ResumeResp => break f,
@@ -1488,6 +1614,7 @@ async fn nlink_resume_commit_v2_仅协商后发送_旧服务端安全回退() {
         let (mut conn, _run, caps) = login_with_preamble(port, "r16-commit-new", Some(pre.clone()))
             .await
             .expect("第一次登录");
+        let token = read_resume_token(&mut conn).await;
         assert!(
             caps.contains(CAP_RESUME_COMMIT_V2),
             "启用 resume 的新服务端必须自动声明 v2 能力位：{caps}"
@@ -1499,9 +1626,10 @@ async fn nlink_resume_commit_v2_仅协商后发送_旧服务端安全回退() {
         drop(conn);
         wait_resume_saved(&registry).await;
 
-        let (mut conn2, run2, caps2) = login_with_preamble(port, "r16-commit-new", Some(pre))
-            .await
-            .expect("续传登录");
+        let (mut conn2, run2, caps2) =
+            login_with_preamble(port, "r16-commit-new", Some(with_resume_token(pre, &token)))
+                .await
+                .expect("续传登录");
         assert!(
             caps2.contains(CAP_RESUME_COMMIT_V2),
             "续传登录也必须协商出 v2 能力位：{caps2}"
@@ -1763,6 +1891,32 @@ async fn expect_resume_ok(conn: &mut FrpConn) -> nfrp_common::nlink::Frame {
     }
 }
 
+/// 读一条 `ResumeResp`（不校验 `ok`）。
+async fn read_resume_resp(conn: &mut FrpConn) -> nfrp_common::nlink::Frame {
+    loop {
+        match next_event(conn, 2000).await.expect("读事件") {
+            ConnEvent::NLink(f) if f.kind == FrameKind::ResumeResp => return f,
+            ConnEvent::NLink(_) => continue,
+            _ => panic!("等 ResumeResp 时收到别的消息"),
+        }
+    }
+}
+
+/// 读下一条 `ResumeResp` 里的一次性续传令牌。
+async fn read_resume_token(conn: &mut FrpConn) -> String {
+    read_resume_resp(conn)
+        .await
+        .tlvs
+        .get_str(TAG_RESUME_TOKEN)
+        .expect("ResumeResp 必须携带一次性续传令牌")
+}
+
+/// 给 preamble 挂上一次性续传令牌。
+fn with_resume_token(mut pre: Preamble, token: &str) -> Preamble {
+    pre.tlvs.push(TAG_RESUME_TOKEN, token.as_bytes().to_vec());
+    pre
+}
+
 // ---------------------------------------------------------------------------
 // 9. 端口敲门
 // ---------------------------------------------------------------------------
@@ -2011,7 +2165,7 @@ async fn nlink_兼容边界_官方忽略的字段与报错的字段() {
     let caps = nfrp_common::nlink::compiled_caps();
     let gaps = matrix_gaps(caps);
     assert!(gaps.is_empty(), "能力位没有对应的矩阵行：{gaps:?}");
-    assert_eq!(MATRIX.len(), 12, "矩阵必须有 12 行");
+    assert_eq!(MATRIX.len(), 13, "矩阵必须有 13 行");
     for row in MATRIX {
         assert!(!row.e2e.is_empty(), "{} 没有 e2e 用例名", row.feature);
     }

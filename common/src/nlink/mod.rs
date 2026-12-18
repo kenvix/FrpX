@@ -115,6 +115,18 @@ pub const CAP_COMPAT_PROBE: u64 = 1 << 10;
 /// [`frame::encode_resume_commit_for_peer`]），避免旧服务端把缺失的
 /// `TAG_DETAIL` 当空名单而关掉全部代理。
 pub const CAP_RESUME_COMMIT_V2: u64 = 1 << 11;
+/// 能力位：续传必须出示一次性令牌（`TAG_RESUME_TOKEN`）。
+///
+/// 这是 `resume` 的**认证子能力**：启用 `resume` 时自动声明。协商到这一位
+/// 的连接，服务端一定会在登录 / 续传回执里下发新的令牌，下一次续传必须
+/// 出示；`ResumeResp` 还会带上服务端实际绑定的 `TAG_SESSION`（冲突时服务端
+/// 会换一个随机 session id，绝不为别人正在用的 id 签发令牌）。
+///
+/// 没有这一位的旧客户端（0.7.11 及更早）不会收到令牌，仍走
+/// `session_id + user + client_id` 的旧式续传。旧式回退只对“没有协商这一位
+/// **且** 该 session 没有待用令牌”的连接开放：只要存在待用令牌，缺少
+/// `TAG_RESUME_TOKEN` 就一律拒绝，省略能力位不能把新会话降级成旧式校验。
+pub const CAP_RESUME_TOKEN: u64 = 1 << 12;
 
 /// 本版本实现的全部能力。
 pub const ALL_CAPS: u64 = CAP_QUIC
@@ -128,7 +140,8 @@ pub const ALL_CAPS: u64 = CAP_QUIC
     | CAP_PORT_KNOCK
     | CAP_XTCP_POLICY
     | CAP_COMPAT_PROBE
-    | CAP_RESUME_COMMIT_V2;
+    | CAP_RESUME_COMMIT_V2
+    | CAP_RESUME_TOKEN;
 
 /// 能力位图。未知位一律忽略（前向兼容）。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -177,6 +190,7 @@ impl Caps {
             (CAP_BATCH_WORK, "batch-work-conn"),
             (CAP_RESUME, "resume"),
             (CAP_RESUME_COMMIT_V2, "resume-commit-v2"),
+            (CAP_RESUME_TOKEN, "resume-token"),
             (CAP_PORT_KNOCK, "port-knock"),
             (CAP_XTCP_POLICY, "xtcp-policy"),
             (CAP_COMPAT_PROBE, "compat-probe"),
@@ -404,8 +418,14 @@ pub fn parse_features(names: &[String]) -> (Caps, Vec<String>) {
         ("batch-work-conn", CAP_BATCH_WORK),
         // v2 是 resume 的传输编码子能力：启用 resume 就自动声明它。
         // 旧服务端不认识这一位，交集会自动把它滤掉，客户端据此回退。
-        ("resume", CAP_RESUME | CAP_RESUME_COMMIT_V2),
+        // `resume-token` 是 resume 的认证子能力：启用 resume 就自动声明它。
+        // 旧服务端不认识这一位，交集会自动把它滤掉（回退旧式会话标识校验）。
+        (
+            "resume",
+            CAP_RESUME | CAP_RESUME_COMMIT_V2 | CAP_RESUME_TOKEN,
+        ),
         ("resume-commit-v2", CAP_RESUME_COMMIT_V2),
+        ("resume-token", CAP_RESUME_TOKEN),
         ("port-knock", CAP_PORT_KNOCK),
         ("xtcp-policy", CAP_XTCP_POLICY),
         ("compat-probe", CAP_COMPAT_PROBE),
@@ -444,13 +464,14 @@ mod tests {
             "batch-work-conn".into(),
             "resume".into(),
             "resume-commit-v2".into(),
+            "resume-token".into(),
             "port-knock".into(),
             "xtcp-policy".into(),
             "compat-probe".into(),
         ]);
         assert!(unknown.is_empty());
         assert_eq!(caps.bits(), ALL_CAPS);
-        assert_eq!(caps.names().len(), 12);
+        assert_eq!(caps.names().len(), 13);
     }
 
     #[test]
@@ -462,10 +483,17 @@ mod tests {
             resume.contains(CAP_RESUME_COMMIT_V2),
             "启用 resume 必须顺带声明 v2 编码，否则新服务端之间也不会协商它"
         );
+        assert!(
+            resume.contains(CAP_RESUME_TOKEN),
+            "启用 resume 必须顺带声明一次性令牌子能力，否则新客户端仍会被旧式校验降级"
+        );
         // 单独写子能力名也要能解析（显式配置 / 前向兼容）。
         let (only_v2, unknown) = parse_features(&["resume-commit-v2".into()]);
         assert!(unknown.is_empty());
         assert_eq!(only_v2, Caps(CAP_RESUME_COMMIT_V2));
+        let (only_token, unknown) = parse_features(&["resume-token".into()]);
+        assert!(unknown.is_empty());
+        assert_eq!(only_token, Caps(CAP_RESUME_TOKEN));
         // 0.7.10/0.7.11 旧服务端只认识 CAP_RESUME：新客户端声明的新位在交集里被滤掉。
         assert_eq!(
             Caps::agree(Caps::ALL, Caps(CAP_RESUME), Caps::ALL),

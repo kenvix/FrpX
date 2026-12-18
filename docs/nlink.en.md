@@ -97,6 +97,7 @@ A peer that does not recognise a `kind` or `tag` must skip it rather than fail. 
 | Multiplexing | QUIC streams | one QUIC connection carries several tunnels, free of TCP head-of-line blocking |
 | Session resume | `session_id` + one-time token + server-side table | keeps entries for `resume_ttl` seconds (default 30), restoring listeners, ports, vhosts and visitors |
 | ResumeCommit v2 encoding | `TAG_COMMIT_NAMES_V2`, negotiated via the `resume-commit-v2` capability | length-prefixed and unambiguous; sent only when the server echoes the bit, with a safe legacy fallback for old servers |
+| Enforced resume tokens | `TAG_RESUME_TOKEN` + `TAG_SESSION`, negotiated via the `resume-token` capability | declared automatically with `resume`; after negotiation login / resume always issues a token and resume must present it; on a session-id conflict the server re-rolls the id and returns it in `ResumeResp`; old clients without a pending token keep the legacy fallback |
 | Zero-trust identity | `NewWorkConn._nlink` token | form `v1.<exp>.<hmac>`, bound to `run_id + user + expiry` |
 | Fine-grained rate limiting | bridge token bucket | per user × proxy, burst-friendly; relay chunks shrink automatically at low rates |
 | Port knocking | 33-byte data-plane sequence | the port stays invisible until a correct knock grants a temporary per-IP allowance |
@@ -147,6 +148,10 @@ Both limits are defensive: without them a client could keep sending chunks and f
 A resume must present a **one-time token issued by the server**; holding only the `session_id` is no longer sufficient.
 
 The token has the form `r1.<exp>.<nonce>.<sig>`, uses HMAC-SHA256, and is bound to `session + user + client_id + expiry + random nonce`. The random nonce makes tokens issued repeatedly for the same session distinct. The token is registered in a pending table and **is invalidated on first use**; verification and deletion happen in one step to avoid a race.
+
+Token enforcement is gated by the `resume-token` sub-capability (declared and negotiated automatically when `resume` is enabled). A client that negotiated it must present `TAG_RESUME_TOKEN` to resume; even if the pending table temporarily has no entry, the server does not fall back to identifier-only (`session_id + user + client_id`) validation. Old clients that did not advertise the bit never receive a token and may use the legacy fallback only while **the session has no pending token**. As soon as a pending token exists for the session, omitting the capability bit or the token is rejected, so “I look like an old client” cannot downgrade a token-protected session.
+
+The server returns the session id it actually bound to in `ResumeResp` via `TAG_SESSION`. When the id supplied by the client is still held by another online / suspended session or pending token, the server re-rolls a random id and issues a token for that new id only — never for someone else's session. The client updates the id used in its next preamble accordingly. A tokenless resume attempt does not take or reclaim a suspended session that still has a pending token, so the real client can still return with its token afterwards.
 
 The token is delivered in `ResumeResp` at login time. At the moment the connection drops, nothing can be sent any more, so it must be provided in advance.
 
