@@ -13,7 +13,7 @@
 ```bash
 cargo fmt --all -- --check                 # 格式
 cargo clippy --workspace --all-targets -- -D warnings   # 静态检查，当前 0 告警
-cargo test --workspace                     # 1858 个测试通过
+cargo test --workspace                     # 1895 个测试通过
 ```
 
 三项全绿才算过。CI 上跑的是同一组命令，参数一致，不存在"本地过了 CI 不过"。
@@ -26,11 +26,11 @@ cargo test --workspace                     # 1858 个测试通过
 
 | 目标 | 通过 | 忽略 |
 |---|---|---|
-| `nfrp-client` 单元测试 | 305 |  |
+| `nfrp-client` 单元测试 | 313 |  |
 | `nfrp-client` 开机自启端到端（真进程） | 2 |  |
 | `nfrp-client` 官方 frps WebSocket 互操作 | 1 |  |
 | `nfrp-client` Windows 调试栈溢出端到端 | 1 |  |
-| `nfrp-common` 单元测试（lib） | 834 | 3（Wintun 真机） |
+| `nfrp-common` 单元测试（lib） | 845 | 3（Wintun 真机） |
 | `nfrp-common` OIDC 空 sub 身份 | 5 |  |
 | `nfrp-common` 集成测试（OIDC） | 13 |  |
 | `nfrp-common` 线协议 golden（字节字面量） | 5 |  |
@@ -38,14 +38,14 @@ cargo test --workspace                     # 1858 个测试通过
 | `nfrp-common` QUIC P-521 | 1 |  |
 | `nfrp-common` TLS P-521 | 5 |  |
 | `nfrp-common` scoped IPv6 TLS | 1 |  |
-| `nfrp-server` 单元测试（lib） | 577 | 1（手动微基准） |
+| `nfrp-server` 单元测试（lib） | 594 | 1（手动微基准） |
 | `nfrp-server` 单元测试（bin） | 39 |  |
-| `nfrp-server` 端到端集成测试 | 41 |  |
+| `nfrp-server` 端到端集成测试 | 42 |  |
 | `nfrp-server` NLink 端到端 | 19 |  |
 | `nfrp-server` QUIC 握手超时 | 1 |  |
 | 文档测试（common） | 2 | 5 |
 | 文档测试（server） | 0 | 5 |
-| **合计** | **1858** | **14**（Windows）/ **11**（Linux） |
+| **合计** | **1895** | **14**（Windows）/ **11**（Linux） |
 
 <!-- test-ignored: windows=14 linux=11 -->
 
