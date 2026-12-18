@@ -2187,7 +2187,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn poll_read_makes_progress_while_write_side_is_backpressured() {
         use std::time::Duration;
-        use tokio::io::AsyncWriteExt;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         const OUTBOX: usize = 1024 * 1024;
         const RESPONSE: usize = 512 * 1024;
@@ -2195,7 +2195,6 @@ mod tests {
         let (client_io, server_io) = tokio::io::duplex(64 * 1024);
         let outbox: Vec<u8> = (0..OUTBOX).map(|i| (i % 251) as u8).collect();
         let response: Vec<u8> = (0..RESPONSE).map(|i| (i % 241) as u8).collect();
-        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
 
         let expect_outbox = outbox.clone();
         let server_response = response.clone();
@@ -2207,80 +2206,41 @@ mod tests {
                 .write_all(&server_response)
                 .await
                 .expect("服务端写回显");
+            server.flush().await.expect("服务端刷新回显");
             let mut got = vec![0u8; expect_outbox.len()];
             server
                 .read_exact(&mut got)
                 .await
                 .expect("服务端读客户端 outbox");
             assert_eq!(got, expect_outbox, "反向字节流必须逐字节无损");
-            // 客户端在读完 response 后通知；否则服务端可能在客户端读完前
-            // drop server_io，导致客户端最后一个 poll_read 看到提前 EOF。
-            let _ = done_rx.await;
         });
 
-        let mut client = WsStream::new(client_io, true, Vec::new());
-        let mut cx = Context::from_waker(std::task::Waker::noop());
-        let mut sent = 0usize;
-        let mut got: Vec<u8> = Vec::with_capacity(response.len());
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-        while sent < outbox.len() || got.len() < response.len() {
-            let mut progressed = false;
-            while sent < outbox.len() {
-                match Pin::new(&mut client).poll_write(&mut cx, &outbox[sent..]) {
-                    Poll::Ready(Ok(n)) => {
-                        assert!(n > 0, "poll_write 不得返回 0");
-                        sent += n;
-                        progressed = true;
-                    }
-                    Poll::Ready(Err(e)) => panic!("客户端 poll_write 出错：{e}"),
-                    Poll::Pending => break,
-                }
-            }
-            let mut chunk = [0u8; 16 * 1024];
-            let mut rb = ReadBuf::new(&mut chunk);
-            match Pin::new(&mut client).poll_read(&mut cx, &mut rb) {
-                Poll::Ready(Ok(())) => {
-                    let n = rb.filled().len();
-                    assert!(
-                        n > 0,
-                        "对端响应还没写完就 EOF（sent {sent}/{}）",
-                        outbox.len()
-                    );
-                    got.extend_from_slice(rb.filled());
-                    progressed = true;
-                }
-                Poll::Ready(Err(e)) => panic!("客户端 poll_read 出错：{e}"),
-                Poll::Pending => {}
-            }
-            if !progressed {
-                assert!(
-                    tokio::time::Instant::now() < deadline,
-                    "写侧背压时读侧不前进：sent {sent}/{}，收到 {}/{}（读写互锁）",
-                    outbox.len(),
-                    got.len(),
-                    response.len()
-                );
-                tokio::time::sleep(Duration::from_millis(1)).await;
-            }
-        }
-        assert_eq!(got, response, "对端响应必须逐字节无损");
-        let _ = done_tx.send(());
-        // tx 可能仍有已接受但未真正写出的尾字节；继续 poll_flush，
-        // 否则服务端 read_exact 会一直等到 5 秒超时（测试自身死锁）。
-        let flush_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        loop {
-            match Pin::new(&mut client).poll_flush(&mut cx) {
-                Poll::Ready(Ok(())) => break,
-                Poll::Ready(Err(e)) => panic!("客户端 poll_flush 出错：{e}"),
-                Poll::Pending => {
-                    assert!(
-                        tokio::time::Instant::now() < flush_deadline,
-                        "服务端读侧未排空 outbox，poll_flush 卡住"
-                    );
-                    tokio::time::sleep(Duration::from_millis(1)).await;
-                }
-            }
-        }
+        // 用 split + join 让读写两半分别获得调度；手写单线程 poll 循环在测试
+        // 并行/繁忙时可能错过唤醒，造成测试自身假死锁（生产 async 调用不会）。
+        let client = WsStream::new(client_io, true, Vec::new());
+        let (mut reader, mut writer) = tokio::io::split(client);
+        let client_outbox = outbox.clone();
+        let (_, got_result) = tokio::time::timeout(Duration::from_secs(10), async {
+            let write = async {
+                writer
+                    .write_all(&client_outbox)
+                    .await
+                    .expect("客户端写 outbox");
+                writer.shutdown().await.expect("客户端关闭写侧");
+            };
+            let read = async {
+                let mut got = Vec::with_capacity(response.len());
+                reader
+                    .read_to_end(&mut got)
+                    .await
+                    .expect("客户端读 response");
+                got
+            };
+            tokio::join!(write, read)
+        })
+        .await
+        .expect("写侧背压时读写应完成（读写互锁）");
+        assert_eq!(got_result, response, "对端响应必须逐字节无损");
         tokio::time::timeout(Duration::from_secs(5), server)
             .await
             .expect("服务端不能卡住")
