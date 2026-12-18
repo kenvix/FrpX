@@ -70,39 +70,105 @@ pub const MAX_FRAME: usize = 1024 * 1024;
 /// 一个 IP 报文的字节数上限（IPv4 头 20 + 载荷 65535，取整 65536）。
 pub const MAX_IP_PACKET: usize = 65536;
 
-/// 把一帧组好（4 字节小端长度 + 载荷）。
-pub fn encode_frame(payload: &[u8]) -> anyhow::Result<Vec<u8>> {
+/// 把一帧追加到 `out` 尾部（4 字节小端长度 + 载荷），复用已有容量。
+///
+/// 校验规则与 [`encode_frame`] 一致：空载荷与超过 [`MAX_FRAME`] 的载荷都报错，
+/// 且校验失败时不会往 `out` 里写半个帧。批量发送应复用一个 `out` 缓冲，避免
+/// 每帧分配一个临时 `Vec`。
+pub fn encode_frame_into(out: &mut Vec<u8>, payload: &[u8]) -> anyhow::Result<()> {
     if payload.is_empty() {
         anyhow::bail!("vnet 帧长度不能为 0");
     }
     if payload.len() > MAX_FRAME {
         anyhow::bail!("vnet 帧过大：{} > {MAX_FRAME}", payload.len());
     }
-    let mut out = Vec::with_capacity(4 + payload.len());
+    out.reserve(4 + payload.len());
     out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
     out.extend_from_slice(payload);
+    Ok(())
+}
+
+/// 把一帧组好（4 字节小端长度 + 载荷）。
+pub fn encode_frame(payload: &[u8]) -> anyhow::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    encode_frame_into(&mut out, payload)?;
     Ok(out)
+}
+
+/// 借用式帧游标：顺序切出 `buf` 里的完整帧，**不复制载荷**。
+///
+/// 与 [`take_frame`] 的区别：
+/// * `take_frame` 每帧都要 `to_vec()` 一份载荷、再 `drain(..)` 一次；一条
+///   `read` 拿到 N 帧时，这是 N 次分配，且 `drain` 会把后面的整段缓冲搬 N 次
+///   （O(N²) 的 memmove）。
+/// * 本游标只借用原缓冲，逐帧零分配；调用方处理完一次 `read` 的全部帧后，用
+///   [`FrameCursor::finish`] 取已消费字节数，再 `drain(..consumed)` 一次。
+///
+/// 校验与 [`take_frame`] 完全一致：长度 0 或超过 [`MAX_FRAME`] 立即报错；
+/// 字节不够一帧时返回 `Ok(None)` 且不移动游标，调用方保留
+/// `buf[position()..]` 等下一次 `read` 补齐即可。
+#[derive(Debug)]
+pub struct FrameCursor<'a> {
+    buf: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> FrameCursor<'a> {
+    /// 从 `buf` 的帧头开始切帧。
+    pub fn new(buf: &'a [u8]) -> Self {
+        Self { buf, pos: 0 }
+    }
+
+    /// 已消费的字节数（下一帧头在 `buf` 中的偏移）。
+    pub fn position(&self) -> usize {
+        self.pos
+    }
+
+    /// 取下一帧的载荷切片；`Ok(None)` 表示剩余字节还不够一帧。
+    ///
+    /// 返回的切片借用 `buf`，在调用方改动 `buf`（例如 `drain`）之前有效。
+    pub fn next_frame(&mut self) -> anyhow::Result<Option<&'a [u8]>> {
+        let off = self.pos;
+        let Some(head) = self.buf.get(off..).and_then(|rest| rest.get(..4)) else {
+            return Ok(None);
+        };
+        let n = u32::from_le_bytes([head[0], head[1], head[2], head[3]]) as usize;
+        if n == 0 {
+            anyhow::bail!("vnet 帧长度为 0");
+        }
+        if n > MAX_FRAME {
+            anyhow::bail!("vnet 帧过大：{n} > {MAX_FRAME}");
+        }
+        let start = off + 4;
+        let Some(end) = start.checked_add(n) else {
+            return Ok(None);
+        };
+        let Some(payload) = self.buf.get(start..end) else {
+            return Ok(None);
+        };
+        self.pos = end;
+        Ok(Some(payload))
+    }
+
+    /// 结束解码，返回已消费的字节数；调用方据此 `drain(..consumed)` 一次。
+    pub fn finish(self) -> usize {
+        self.pos
+    }
 }
 
 /// 从缓冲区里取出一帧。返回 `Ok(None)` 表示"还不够一帧，继续读"。
 ///
 /// 消费掉的那部分会从 `buf` 头部移除，所以循环调用即可。
+///
+/// 每次调用都会分配一份载荷并 `drain` 一次；一次 `read` 里有多帧时请改用
+/// [`FrameCursor`]，整批只 `drain` 一次且不做逐帧分配。
 pub fn take_frame(buf: &mut Vec<u8>) -> anyhow::Result<Option<Vec<u8>>> {
-    if buf.len() < 4 {
+    let mut cursor = FrameCursor::new(buf);
+    let Some(payload) = cursor.next_frame()?.map(|p| p.to_vec()) else {
         return Ok(None);
-    }
-    let n = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
-    if n == 0 {
-        anyhow::bail!("vnet 帧长度为 0");
-    }
-    if n > MAX_FRAME {
-        anyhow::bail!("vnet 帧过大：{n} > {MAX_FRAME}");
-    }
-    if buf.len() < 4 + n {
-        return Ok(None);
-    }
-    let payload = buf[4..4 + n].to_vec();
-    buf.drain(..4 + n);
+    };
+    let consumed = cursor.finish();
+    buf.drain(..consumed);
     Ok(Some(payload))
 }
 
@@ -724,6 +790,248 @@ mod tests {
         }
         assert_eq!(out, vec![0, 1, 2, 3, 4]);
         assert!(buf.is_empty());
+    }
+
+    /// `encode_frame_into` 复用缓冲逐帧追加，结果必须与 `encode_frame` 逐字节一致；
+    /// 校验失败时不能往缓冲里留下半个帧。
+    #[test]
+    fn encode_frame_into_追加到复用缓冲() {
+        let mut out = Vec::with_capacity(8192);
+        let cap = out.capacity();
+        let mut expected = Vec::new();
+        for payload in [&b"abc"[..], &[0x5Au8; 1400][..]] {
+            encode_frame_into(&mut out, payload).unwrap();
+            expected.extend_from_slice(&encode_frame(payload).unwrap());
+        }
+        assert_eq!(out, expected);
+        assert_eq!(out.capacity(), cap, "容量足够时不能重新分配");
+
+        let before = out.clone();
+        assert!(encode_frame_into(&mut out, &[]).is_err());
+        assert!(
+            encode_frame_into(&mut out, &vec![0u8; MAX_FRAME + 1]).is_err(),
+            "超过 MAX_FRAME 的帧必须被拒绝"
+        );
+        assert_eq!(out, before, "校验失败不能写入半个帧");
+    }
+
+    /// 游标按借用切片解帧：粘包一次全出、位置逐步推进；载荷指针必须落在
+    /// 原缓冲内部（是借用，不是每帧 `to_vec()` 拷贝出来的）。
+    #[test]
+    fn 帧游标_粘包零拷贝并推进位置() {
+        let payloads: Vec<Vec<u8>> = vec![vec![1; 1], vec![2; 5], vec![3; 1300]];
+        let mut wire = Vec::new();
+        let mut offsets = Vec::new();
+        for p in &payloads {
+            offsets.push(wire.len() + 4);
+            wire.extend_from_slice(&encode_frame(p).unwrap());
+        }
+        let base = wire.as_ptr() as usize;
+        let mut cursor = FrameCursor::new(&wire);
+        for (i, expected) in payloads.iter().enumerate() {
+            let frame = cursor.next_frame().unwrap().expect("完整帧应当可解");
+            assert_eq!(frame, expected.as_slice());
+            assert_eq!(
+                frame.as_ptr() as usize,
+                base + offsets[i],
+                "载荷必须借用原缓冲，不能是拷贝出的新 Vec"
+            );
+            assert_eq!(cursor.position(), offsets[i] + expected.len());
+        }
+        assert!(cursor.next_frame().unwrap().is_none());
+        assert_eq!(cursor.finish(), wire.len());
+    }
+
+    /// 游标遇到半帧：不消费任何字节、位置停在半帧帧头；保留下来的尾巴补上
+    /// 剩余字节后可继续解出，等价于跨两次 `read` 的重组。
+    #[test]
+    fn 帧游标_半帧不推进位置() {
+        let first = encode_frame(&[7u8; 16]).unwrap();
+        let second = encode_frame(&[9u8; 300]).unwrap();
+        let split = second.len() / 2;
+        let mut wire = first.clone();
+        wire.extend_from_slice(&second[..split]);
+
+        let mut cursor = FrameCursor::new(&wire);
+        assert_eq!(cursor.next_frame().unwrap().unwrap(), [7u8; 16].as_slice());
+        assert!(cursor.next_frame().unwrap().is_none(), "半帧必须返回未就绪");
+        assert_eq!(cursor.position(), first.len(), "半帧不能推进游标");
+        let consumed = cursor.finish();
+        assert_eq!(&wire[consumed..], &second[..split]);
+
+        // 模拟下一次 read：保留半帧 + 追加剩余字节，然后从半帧帧头重试。
+        let mut next = wire[consumed..].to_vec();
+        next.extend_from_slice(&second[split..]);
+        let mut cursor = FrameCursor::new(&next);
+        assert_eq!(cursor.next_frame().unwrap().unwrap(), [9u8; 300].as_slice());
+        assert!(cursor.next_frame().unwrap().is_none());
+        assert_eq!(cursor.finish(), next.len());
+    }
+
+    /// 非法帧头（0 长度 / 超过 MAX_FRAME）立即报错且不推进游标；坏帧之前的
+    /// 完整帧仍正常返回，位置停在坏帧帧头。
+    #[test]
+    fn 帧游标_非法帧头报错且不消费() {
+        let zero = vec![0u8; 4];
+        let mut cursor = FrameCursor::new(&zero);
+        let err = cursor.next_frame().unwrap_err().to_string();
+        assert!(err.contains("长度为 0"), "{err}");
+        assert_eq!(cursor.finish(), 0);
+
+        let too_big = ((MAX_FRAME + 1) as u32).to_le_bytes().to_vec();
+        let mut cursor = FrameCursor::new(&too_big);
+        let err = cursor.next_frame().unwrap_err().to_string();
+        assert!(err.contains("帧过大"), "{err}");
+        assert_eq!(cursor.finish(), 0);
+
+        let first = encode_frame(&[1u8; 8]).unwrap();
+        let mut wire = first.clone();
+        wire.extend_from_slice(&zero);
+        let mut cursor = FrameCursor::new(&wire);
+        assert_eq!(cursor.next_frame().unwrap().unwrap(), [1u8; 8].as_slice());
+        assert!(cursor.next_frame().is_err(), "第二帧头非法必须报错");
+        assert_eq!(cursor.finish(), first.len(), "游标只能停在坏帧帧头");
+    }
+
+    /// 帧长边界：恰好 `MAX_FRAME` 必须可解，`MAX_FRAME + 1` 必须被拒。
+    #[test]
+    fn 帧游标_最大帧边界() {
+        let payload = vec![0x5Au8; MAX_FRAME];
+        let frame = encode_frame(&payload).unwrap();
+        let mut cursor = FrameCursor::new(&frame);
+        assert_eq!(
+            cursor.next_frame().unwrap().unwrap(),
+            payload.as_slice(),
+            "MAX_FRAME 大小的帧必须可解"
+        );
+        assert_eq!(cursor.finish(), 4 + MAX_FRAME);
+
+        let mut over = ((MAX_FRAME + 1) as u32).to_le_bytes().to_vec();
+        over.resize(4 + MAX_FRAME + 1, 0);
+        let mut cursor = FrameCursor::new(&over);
+        assert!(cursor.next_frame().is_err(), "MAX_FRAME + 1 必须被拒");
+    }
+
+    /// 游标与 `take_frame` 在「多帧 + 半帧尾巴」输入上的帧序列与剩余字节一致。
+    #[test]
+    fn 帧游标_与_take_frame_结果一致() {
+        let mut wire = Vec::new();
+        for i in 0..17u8 {
+            wire.extend_from_slice(&encode_frame(&vec![i; 30 + i as usize * 17]).unwrap());
+        }
+        let tail = encode_frame(&[0xEEu8; 64]).unwrap();
+        let split = 9;
+        wire.extend_from_slice(&tail[..split]);
+
+        let mut by_take = wire.clone();
+        let mut taken = Vec::new();
+        while let Some(pkt) = take_frame(&mut by_take).unwrap() {
+            taken.push(pkt);
+        }
+        let mut cursor = FrameCursor::new(&wire);
+        let mut borrowed = Vec::new();
+        while let Some(pkt) = cursor.next_frame().unwrap() {
+            borrowed.push(pkt.to_vec());
+        }
+        let consumed = cursor.finish();
+        assert_eq!(taken, borrowed);
+        assert_eq!(
+            &wire[consumed..],
+            by_take.as_slice(),
+            "剩余半帧必须与 take_frame 逐字节一致"
+        );
+        assert_eq!(by_take.len(), split);
+    }
+
+    /// 微基准（默认忽略）：对比批量拆帧的旧 `take_frame` 与新 `FrameCursor`。
+    ///
+    /// 运行：
+    /// `cargo test -p nfrp-common --release --lib 微基准_批量拆帧 -- --ignored --nocapture`
+    #[test]
+    #[ignore = "perf microbench：需 --release --ignored --nocapture"]
+    fn 微基准_批量拆帧_游标与_take_frame() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        const BATCHES: usize = 2048;
+        const FRAMES: usize = 64;
+        const PAYLOAD: usize = 1400;
+
+        let payload = vec![0xA5u8; PAYLOAD];
+        let mut template = Vec::with_capacity(FRAMES * (PAYLOAD + 4));
+        for _ in 0..FRAMES {
+            encode_frame_into(&mut template, &payload).unwrap();
+        }
+        // 2048 批 × 64 帧 × 1400 B：模拟 2048 次 read 各自拿到一整批。
+        let batches: Vec<Vec<u8>> = (0..BATCHES).map(|_| template.clone()).collect();
+        let mut scratch = Vec::with_capacity(template.len());
+        let mut sum = 0usize;
+
+        // ① 旧形状：每帧 take_frame（to_vec + drain），缓冲每批重新填回。
+        let t = Instant::now();
+        for batch in &batches {
+            scratch.clear();
+            scratch.extend_from_slice(batch);
+            while let Some(pkt) = take_frame(&mut scratch).unwrap() {
+                sum += black_box(pkt.len());
+            }
+            assert!(scratch.is_empty());
+        }
+        let legacy = t.elapsed();
+
+        // ② 新形状：游标借用切片，0 分配 / 0 拷贝。
+        let t = Instant::now();
+        for batch in &batches {
+            let mut cursor = FrameCursor::new(batch);
+            while let Some(pkt) = cursor.next_frame().unwrap() {
+                sum += black_box(pkt.len());
+            }
+            assert_eq!(cursor.finish(), batch.len());
+        }
+        let cursor_time = t.elapsed();
+
+        // ③ 新服务端形状：游标 + 每帧仅一次 to_vec。每批都重新填回 `scratch`
+        // （与 ④ 相同的输入成本），差别只在拆帧方式和分配次数。
+        let mut owned = Vec::with_capacity(FRAMES);
+        let t = Instant::now();
+        for batch in &batches {
+            scratch.clear();
+            scratch.extend_from_slice(batch);
+            let mut cursor = FrameCursor::new(&scratch);
+            while let Some(pkt) = cursor.next_frame().unwrap() {
+                owned.push(black_box(pkt.to_vec()));
+            }
+            assert_eq!(cursor.finish(), scratch.len());
+            for pkt in owned.drain(..) {
+                sum += black_box(pkt.len());
+            }
+        }
+        let clone_time = t.elapsed();
+
+        // ④ 旧服务端形状：take_frame（to_vec + drain）后再 to_vec 一次。
+        let mut legacy_owned = Vec::with_capacity(FRAMES);
+        let t = Instant::now();
+        for batch in &batches {
+            scratch.clear();
+            scratch.extend_from_slice(batch);
+            while let Some(pkt) = take_frame(&mut scratch).unwrap() {
+                legacy_owned.push(black_box(pkt.to_vec()));
+            }
+            for pkt in legacy_owned.drain(..) {
+                sum += black_box(pkt.len());
+            }
+        }
+        let legacy_server = t.elapsed();
+
+        let frames = BATCHES * FRAMES;
+        let bytes = frames * PAYLOAD;
+        assert_eq!(sum, 4 * bytes);
+        eprintln!(
+            "take_frame (to_vec + drain): {legacy:?}  ({frames} frames, {bytes} payload bytes)"
+        );
+        eprintln!("FrameCursor (borrowed):      {cursor_time:?}  (0 alloc/frame)");
+        eprintln!("FrameCursor + to_vec (new):  {clone_time:?}  (1 alloc/frame)");
+        eprintln!("take_frame + to_vec (old):   {legacy_server:?}  (2 alloc/frame)");
     }
 
     // ---- IP 头解析 ----

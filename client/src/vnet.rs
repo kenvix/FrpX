@@ -35,8 +35,8 @@ use anyhow::{Context, Result};
 use nfrp_common::auth::oidc::TokenSource;
 use nfrp_common::config::ClientConfig;
 use nfrp_common::vnet::{
-    open_tun, read_json_line, take_frame, Subnet, Tun, VnetRegister, VnetRegisterResp, MAX_FRAME,
-    MAX_IP_PACKET,
+    encode_frame_into, open_tun, read_json_line, FrameCursor, Subnet, Tun, VnetRegister,
+    VnetRegisterResp, MAX_IP_PACKET,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
@@ -313,15 +313,8 @@ impl FrameBatch {
 
     /// 按线格式 `[len: u32 LE][payload]` 直接追加，避免 `encode_frame` 的临时分配。
     fn push(&mut self, payload: &[u8]) -> Result<()> {
-        if payload.is_empty() {
-            anyhow::bail!("vnet 帧长度不能为 0");
-        }
-        if payload.len() > MAX_FRAME {
-            anyhow::bail!("vnet 帧过大：{} > {MAX_FRAME}", payload.len());
-        }
-        self.buf
-            .extend_from_slice(&(payload.len() as u32).to_le_bytes());
-        self.buf.extend_from_slice(payload);
+        // 校验与 `encode_frame` 共用同一份实现（空载荷 / 超过 MAX_FRAME 拒绝）。
+        encode_frame_into(&mut self.buf, payload)?;
         self.packets += 1;
         Ok(())
     }
@@ -429,29 +422,39 @@ where
             return Ok(());
         }
         pending.extend_from_slice(&sock_buf[..n]);
-        while let Some(pkt) = take_frame(&mut pending)? {
-            if pkt.len() > MAX_TUN_PACKET {
-                // 坏帧按帧边界丢弃（帧长已知，后面仍是完整帧），不能
-                // 因为一个超限包把 relay 循环/连接整个拆掉。Windows
-                // Wintun 会因 65536 字节的包永久杀掉驱动接收线程。
-                dropped_oversize += 1;
-                // 限频告警：第 1 个、2 的幂（≤4096）以及每 4096 个。
-                if dropped_oversize == 1
-                    || (dropped_oversize.is_power_of_two() && dropped_oversize <= 4096)
-                    || dropped_oversize.is_multiple_of(4096)
-                {
-                    warn!(
-                        dropped = dropped_oversize,
-                        len = pkt.len(),
-                        limit = MAX_TUN_PACKET,
-                        "vnet 帧超过 TUN 单包上限，丢弃（不中断转发循环）"
-                    );
+        // 游标只借用 `pending`：帧载荷直接 `write_all` 给 TUN（零拷贝、零分配），
+        // 整次 read 的全部帧处理完后只 `drain` 一次。旧实现每帧 `to_vec()` 一份
+        // 再 `drain(..)` 一次，批量里有 N 帧就是 O(N²) 的 memmove。
+        let consumed = {
+            let mut frames = FrameCursor::new(&pending);
+            while let Some(pkt) = frames.next_frame()? {
+                if pkt.len() > MAX_TUN_PACKET {
+                    // 坏帧按帧边界丢弃（帧长已知，后面仍是完整帧），不能
+                    // 因为一个超限包把 relay 循环/连接整个拆掉。Windows
+                    // Wintun 会因 65536 字节的包永久杀掉驱动接收线程。
+                    dropped_oversize += 1;
+                    // 限频告警：第 1 个、2 的幂（≤4096）以及每 4096 个。
+                    if dropped_oversize == 1
+                        || (dropped_oversize.is_power_of_two() && dropped_oversize <= 4096)
+                        || dropped_oversize.is_multiple_of(4096)
+                    {
+                        warn!(
+                            dropped = dropped_oversize,
+                            len = pkt.len(),
+                            limit = MAX_TUN_PACKET,
+                            "vnet 帧超过 TUN 单包上限，丢弃（不中断转发循环）"
+                        );
+                    }
+                    continue;
                 }
-                continue;
+                // 写进 TUN 就等于把包交给内核协议栈 —— 内核自己会做去重、
+                // 校验和检查、以及"这不是给我的包"的判断，我们不用管。
+                tun_wr.write_all(pkt).await.context("写 TUN 失败")?;
             }
-            // 写进 TUN 就等于把包交给内核协议栈 —— 内核自己会做去重、
-            // 校验和检查、以及"这不是给我的包"的判断，我们不用管。
-            tun_wr.write_all(&pkt).await.context("写 TUN 失败")?;
+            frames.finish()
+        };
+        if consumed > 0 {
+            pending.drain(..consumed);
         }
     }
 }
@@ -486,6 +489,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nfrp_common::vnet::MAX_FRAME;
 
     /// 回归测试（对应官方 v0.71.1 的 VNet 重连退避）：
     /// 连续失败要指数增长，但必须有 300 秒硬上限。
@@ -786,6 +790,63 @@ mod tests {
             .expect("relay 任务不能 panic");
         assert!(res.is_ok(), "relay 应返回 Ok：{:?}", res.err());
         assert_eq!(*written.lock().unwrap(), payloads);
+    }
+
+    /// Round 22 性能回归：一次 read 里同时有多个完整帧 + 下一帧的半帧时，
+    /// 完整帧只能各写一次，半帧必须留在 `pending` 里等下一次 read 补齐
+    /// （游标解码 + 每次 read 只 drain 一次后，不重不漏、不改顺序）。
+    #[tokio::test]
+    async fn relay_socket_到_tun_一次_read_多帧加半帧不重不漏() {
+        let payloads: Vec<Vec<u8>> = (0..5).map(|i| vec![0x40 + i as u8; 700 + i * 13]).collect();
+        let mut wire = Vec::new();
+        for p in &payloads[..4] {
+            wire.extend_from_slice(&nfrp_common::vnet::encode_frame(p).unwrap());
+        }
+        let fifth = nfrp_common::vnet::encode_frame(&payloads[4]).unwrap();
+        let split = fifth.len() / 2;
+        wire.extend_from_slice(&fifth[..split]);
+
+        let written = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut mock = MockTun {
+            incoming: std::collections::VecDeque::new(),
+            written: written.clone(),
+        };
+        let (mut peer, sock_rd) = tokio::io::duplex(64 * 1024);
+        let task =
+            tokio::spawn(async move { relay_io(sock_rd, tokio::io::sink(), &mut mock).await });
+
+        // 前 4 帧 + 第 5 帧的前半段一次写入；relay 应在一次 read 里解出 4 帧，
+        // 把半帧留在 pending。
+        peer.write_all(&wire).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if written.lock().unwrap().len() >= 4 {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("前 4 个完整帧应先被写出");
+        assert_eq!(
+            *written.lock().unwrap(),
+            payloads[..4],
+            "半帧不能提前写出，完整帧不能重复或乱序"
+        );
+
+        // 补齐第 5 帧；不能因为半帧已被消费就丢帧。
+        peer.write_all(&fifth[split..]).await.unwrap();
+        drop(peer);
+        let res = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("对端 EOF 后 relay 应退出")
+            .expect("relay 任务不能 panic");
+        assert!(res.is_ok(), "relay 应返回 Ok：{:?}", res.err());
+        assert_eq!(
+            *written.lock().unwrap(),
+            payloads,
+            "5 个包必须各写一次且内容不变"
+        );
     }
 
     /// 回归（Round 21 extra x28-wintun）：socket → TUN 收到 65536 字节的 vnet

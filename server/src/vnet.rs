@@ -31,7 +31,7 @@ use std::sync::{Arc, RwLock};
 use anyhow::{Context, Result};
 use nfrp_common::config::ServerConfig;
 use nfrp_common::vnet::{
-    self, encode_frame, take_frame, IpPool, Subnet, Switch, VnetRegister, VnetRegisterResp,
+    self, encode_frame_into, FrameCursor, IpPool, Subnet, Switch, VnetRegister, VnetRegisterResp,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -630,8 +630,17 @@ where
                 return Ok::<(), anyhow::Error>(());
             }
             pending.extend_from_slice(&chunk[..n]);
-            while let Some(pkt) = take_frame(pending)? {
-                route(&pkt);
+            // 游标只借用 `pending`：整次 read 的全部帧处理完后只 `drain` 一次，
+            // 不再每帧 `to_vec()` + `drain(..)`（旧实现是 O(批²) 搬运）。
+            let consumed = {
+                let mut frames = FrameCursor::new(pending.as_slice());
+                while let Some(pkt) = frames.next_frame()? {
+                    route(pkt);
+                }
+                frames.finish()
+            };
+            if consumed > 0 {
+                pending.drain(..consumed);
             }
         }
     };
@@ -641,11 +650,13 @@ where
         loop {
             // 先把待发队列里已经攒好的包一次性写出去
             while let Ok(pkt) = rx.try_recv() {
-                write_buf.extend_from_slice(&encode_frame(&pkt)?);
+                // 直接追加到复用的 `write_buf`，不再为每帧 `encode_frame`
+                // 分配一个临时 `Vec`。
+                encode_frame_into(&mut write_buf, &pkt)?;
             }
             if write_buf.is_empty() {
                 match rx.recv().await {
-                    Some(pkt) => write_buf.extend_from_slice(&encode_frame(&pkt)?),
+                    Some(pkt) => encode_frame_into(&mut write_buf, &pkt)?,
                     None => return Ok::<(), anyhow::Error>(()),
                 }
                 continue;
@@ -897,6 +908,7 @@ pub fn client_server_port(cfg: &nfrp_common::config::ClientConfig) -> Option<u16
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nfrp_common::vnet::{encode_frame, take_frame};
 
     fn hub() -> VnetHub {
         let cfg = ServerConfig {
@@ -1683,6 +1695,76 @@ mod tests {
         assert_eq!(frames, outbound);
 
         // 待发队列关闭（tx drop）后 relay 应正常结束。
+        drop(tx);
+        let res = tokio::time::timeout(std::time::Duration::from_secs(2), task)
+            .await
+            .expect("待发队列关闭后 relay_frames 应返回")
+            .expect("relay 任务不能 panic");
+        assert!(res.is_ok(), "正常关闭应返回 Ok：{:?}", res.err());
+    }
+
+    /// Round 22 性能回归：一次 read 里解出多个完整帧并留下下一帧的半帧时，
+    /// 完整帧必须各路由一次（不能因未消费缓冲而重复），半帧必须保留到下一次
+    /// read 补齐。锁住「游标解码 + 每次 read 只 drain 一次」的缓冲状态。
+    #[tokio::test]
+    async fn relay_frames_一次_read_多帧加半帧不重不漏() {
+        let (sock, mut peer_sock) = tokio::io::duplex(64 * 1024);
+        let (reader, writer) = tokio::io::split(sock);
+        let (tx, rx) = mpsc::channel::<Vec<u8>>(16);
+
+        let payloads: Vec<Vec<u8>> = (0..5)
+            .map(|i| {
+                fake_udp(
+                    Ipv4Addr::new(100, 64, 0, 3),
+                    Ipv4Addr::new(100, 64, 0, 2),
+                    &vec![0x50 + i as u8; 120 + i * 37],
+                )
+            })
+            .collect();
+        let mut wire = Vec::new();
+        for p in &payloads[..4] {
+            wire.extend_from_slice(&encode_frame(p).unwrap());
+        }
+        let fifth = encode_frame(&payloads[4]).unwrap();
+        let split = fifth.len() / 2;
+        wire.extend_from_slice(&fifth[..split]);
+
+        let (routed_tx, mut routed_rx) = mpsc::channel::<Vec<u8>>(16);
+        let mut pending = Vec::new();
+        let task = tokio::spawn(async move {
+            relay_frames(reader, writer, rx, &mut pending, "test", move |pkt| {
+                let _ = routed_tx.try_send(pkt.to_vec());
+            })
+            .await
+        });
+
+        // 一次写入：4 个完整帧 + 第 5 帧的前半段。
+        peer_sock.write_all(&wire).await.unwrap();
+        let mut got = Vec::new();
+        for i in 0..4 {
+            let p = tokio::time::timeout(std::time::Duration::from_secs(2), routed_rx.recv())
+                .await
+                .unwrap_or_else(|_| panic!("第 {} 个完整帧没有路由出去", i + 1))
+                .expect("route 通道应收到包");
+            got.push(p);
+        }
+        assert_eq!(got, payloads[..4], "半帧不能提前路由，完整帧不能重复或乱序");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(
+            routed_rx.try_recv().is_err(),
+            "半帧补齐前不能多路由任何一帧"
+        );
+
+        // 补齐第 5 帧；不能因为半帧已被消费就丢帧，也不能重放前 4 帧。
+        peer_sock.write_all(&fifth[split..]).await.unwrap();
+        let p = tokio::time::timeout(std::time::Duration::from_secs(2), routed_rx.recv())
+            .await
+            .expect("补齐半帧后应路由第 5 帧")
+            .expect("route 通道应收到第 5 帧");
+        assert_eq!(p, payloads[4]);
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(routed_rx.try_recv().is_err(), "5 帧只能各路由一次");
+
         drop(tx);
         let res = tokio::time::timeout(std::time::Duration::from_secs(2), task)
             .await
