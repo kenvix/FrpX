@@ -1,0 +1,4 @@
+serverAddr = "127.0.0.1"
+serverPort = 7000
+transport.heartbeatInterval = -1
+transport.heartbeatTimeout = -1

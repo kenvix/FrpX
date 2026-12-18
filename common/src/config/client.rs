@@ -121,13 +121,20 @@ pub struct ClientConfig {
     #[serde(default)]
     pub metas: std::collections::HashMap<String, String>,
 
-    /// 心跳间隔（秒）。
-    #[serde(default = "default_heartbeat_interval")]
-    pub heartbeat_interval: u64,
+    /// 心跳间隔（秒，官方 `transport.heartbeatInterval`）。
+    ///
+    /// 有符号：负数表示关闭心跳；`0` 按 `tcpMux` 回落默认值（`tcpMux = true`
+    /// 时是 `-1`，否则 `30`）。解析时由 [`Self::complete`] 归一，与官方
+    /// `ClientTransportConfig.Complete()` 对齐。`Default` 构造仍给 30。
+    #[serde(default)]
+    pub heartbeat_interval: i64,
 
-    /// 多久没收到 Pong 就认为连接已死（秒）。
-    #[serde(default = "default_heartbeat_timeout")]
-    pub heartbeat_timeout: u64,
+    /// 多久没收到 Pong 就认为连接已死（秒，官方 `transport.heartbeatTimeout`）。
+    ///
+    /// 有符号：负数表示关闭超时判定；`0` 按 `tcpMux` 回落默认值（`tcpMux =
+    /// true` 时是 `-1`，否则 `90`）。
+    #[serde(default)]
+    pub heartbeat_timeout: i64,
 
     /// 控制连接断开后的重连间隔（秒）。
     #[serde(default = "default_reconnect_interval")]
@@ -985,6 +992,34 @@ impl ClientConfig {
         } else {
             addr.to_string()
         };
+        // 官方 `LogConfig.Complete()` / `ClientTransportConfig.Complete()`：
+        // 显式空串分别回落 info / tcp（与“没写”同义）。
+        if self.log_level.is_empty() {
+            self.log_level = default_log_level();
+        }
+        if self.transport_protocol.is_empty() {
+            self.transport_protocol = default_transport_protocol();
+        }
+        // 官方 `ClientTransportConfig.Complete()`：心跳的 `0`/缺省值按 `tcpMux`
+        // 归一 —— `tcpMux` 默认 true 时应用层心跳关闭（`-1`），只有显式关掉
+        // `tcpMux` 才回落到 30/90。负数原样保留（官方允许用负数关闭）。
+        //
+        // serde 缺省给 0，所以这里能区分“没写 / 写了 0”与显式正数；直接构造
+        // `ClientConfig::default()` 的调用方拿到的是 30/90，不会被这里改写。
+        let (default_interval, default_timeout) = if self.tcp_mux {
+            (-1, -1)
+        } else {
+            (
+                super::defaults::DEFAULT_HEARTBEAT_INTERVAL,
+                super::defaults::DEFAULT_HEARTBEAT_TIMEOUT,
+            )
+        };
+        if self.heartbeat_interval == 0 {
+            self.heartbeat_interval = default_interval;
+        }
+        if self.heartbeat_timeout == 0 {
+            self.heartbeat_timeout = default_timeout;
+        }
     }
 
     /// 是否让控制连接（以及它上面的工作连接）走 WebSocket 传输。
@@ -1089,6 +1124,26 @@ impl ClientConfig {
         {
             return Err(crate::error::Error::Protocol(
                 "VirtualNet feature is not enabled; enable it by setting the appropriate feature gate flag"
+                    .to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// 官方 `validateTransportConfig` 的 `heartbeatTimeout` 约束。
+    ///
+    /// 只有**两者都为正数**时才比较（任一方 <= 0 表示关闭，官方直接跳过）。
+    /// 必须在 [`Self::complete`] 之后调用，这样缺省值/显式 0 已按 `tcpMux`
+    /// 归一成官方口径：例如 `tcpMux = true`（默认）且只写
+    /// `heartbeatTimeout = 10` 时，heartbeatInterval 已归为 `-1`，不能拿
+    /// NFRp 的 30 秒默认去误判超时小于间隔。
+    pub fn validate_heartbeat_timeout(&self) -> Result<()> {
+        if self.heartbeat_interval > 0
+            && self.heartbeat_timeout > 0
+            && self.heartbeat_timeout < self.heartbeat_interval
+        {
+            return Err(crate::error::Error::Protocol(
+                "invalid transport.heartbeatTimeout, heartbeat timeout should not less than heartbeat interval"
                     .to_string(),
             ));
         }

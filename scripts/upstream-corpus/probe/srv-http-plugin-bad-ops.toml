@@ -1,0 +1,6 @@
+bindPort = 7000
+[[httpPlugins]]
+name = "p"
+addr = "127.0.0.1:9000"
+path = "/x"
+ops = ["Login", "Bogus"]

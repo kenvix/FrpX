@@ -1888,3 +1888,267 @@ fn max_clock_skew_secs_的_json_别名与重复冲突() {
     assert!(err.contains("duplicate field"), "{err}");
     assert!(err.contains("max_clock_skew_secs"), "{err}");
 }
+
+// ---------------------------------------------------------------------------
+// Round 24：官方 v0.72.1 verify-time 校验补齐
+// ---------------------------------------------------------------------------
+
+/// 官方 `validateLogConfig`（客户端 + 服务端）：非法级别必须拒绝，合法级别
+/// 与空串（`Complete()` 回落 info）必须接受。之前 NFRp 把非法级别交给
+/// `EnvFilter`，解析失败后静默回落 info，`verify` 仍回绿灯。
+#[test]
+fn log_level_只认官方五个值且空串回落_info() {
+    for bad in ["verbose", "INFO", "warning", "trace,debug"] {
+        let client = format!("serverAddr = \"127.0.0.1\"\nlog.level = {bad:?}\n");
+        let err = parse_client_toml(&client)
+            .expect_err(&format!("client log.level={bad:?} 应被拒"))
+            .to_string();
+        assert!(err.contains("invalid log level"), "{bad}: {err}");
+
+        let server = format!("bindPort = 7000\nlog.level = {bad:?}\n");
+        let err = parse_server_toml(&server)
+            .expect_err(&format!("server log.level={bad:?} 应被拒"))
+            .to_string();
+        assert!(err.contains("invalid log level"), "{bad}: {err}");
+    }
+
+    for good in ["trace", "debug", "info", "warn", "error"] {
+        let client = format!("serverAddr = \"127.0.0.1\"\nlog.level = {good:?}\n");
+        assert_eq!(parse_client_toml(&client).unwrap().log_level, good);
+        let server = format!("bindPort = 7000\nlog.level = {good:?}\n");
+        assert_eq!(parse_server_toml(&server).unwrap().log_level, good);
+    }
+
+    // 官方 `LogConfig.Complete()`：显式空串 = 未配置 → info。
+    let c = parse_client_toml("serverAddr = \"127.0.0.1\"\nlog.level = \"\"\n").unwrap();
+    assert_eq!(c.log_level, "info");
+    let s = parse_server_toml("bindPort = 7000\nlog.level = \"\"\n").unwrap();
+    assert_eq!(s.log_level, "info");
+}
+
+/// 官方 `validateTransportConfig` 的心跳约束：
+/// `heartbeatInterval > 0 && heartbeatTimeout > 0 && timeout < interval` 才拒绝；
+/// 任一方 <= 0（关闭）或按 `tcpMux` 回落成 `-1` 时不比较。
+#[test]
+fn 客户端心跳超时小于间隔按官方口径被拒() {
+    for bad in [
+        "transport.heartbeatInterval = 60\ntransport.heartbeatTimeout = 10\n",
+        "transport.heartbeatInterval = 10\ntransport.heartbeatTimeout = 5\n",
+        "transport.tcpMux = false\ntransport.heartbeatInterval = 60\ntransport.heartbeatTimeout = 10\n",
+        // tcpMux=false 时缺省 interval 是 30，10 < 30 也要拒。
+        "transport.tcpMux = false\ntransport.heartbeatTimeout = 10\n",
+    ] {
+        let text = format!("serverAddr = \"127.0.0.1\"\n{bad}");
+        let err = parse_client_toml(&text)
+            .expect_err(&format!("应报 heartbeatTimeout：{bad}"))
+            .to_string();
+        assert!(err.contains("invalid transport.heartbeatTimeout"), "{err}");
+    }
+
+    // 官方 v0.72.1：tcpMux 默认 true ⇒ 缺省 heartbeatInterval 归为 -1，
+    // 只写 heartbeatTimeout=10 是**合法官方配置**，不能被 NFRp 的 30 秒默认误拒。
+    let c = parse_client_toml("serverAddr = \"127.0.0.1\"\ntransport.heartbeatTimeout = 10\n")
+        .expect("tcpMux=true 仅写 timeout 应接受");
+    assert_eq!(c.heartbeat_interval, -1);
+    assert_eq!(c.heartbeat_timeout, 10);
+
+    // 明确大于等于间隔 / 任一方关闭 / 负数关闭都应接受。
+    for good in [
+        "transport.heartbeatInterval = 5\ntransport.heartbeatTimeout = 10\n",
+        "transport.heartbeatInterval = 30\ntransport.heartbeatTimeout = 30\n",
+        "transport.heartbeatInterval = 0\ntransport.heartbeatTimeout = 10\n",
+        "transport.tcpMux = false\ntransport.heartbeatInterval = -1\ntransport.heartbeatTimeout = 10\n",
+        "transport.tcpMux = false\ntransport.heartbeatInterval = 60\ntransport.heartbeatTimeout = -1\n",
+    ] {
+        let text = format!("serverAddr = \"127.0.0.1\"\n{good}");
+        parse_client_toml(&text).unwrap_or_else(|e| panic!("应接受：{good}: {e:#}"));
+    }
+}
+
+#[test]
+fn 心跳字段_零值默认与负数按官方_complete_归一() {
+    let c = parse_client_toml(
+        "serverAddr = \"127.0.0.1\"\ntransport.heartbeatInterval = 0\ntransport.heartbeatTimeout = 0\n",
+    )
+    .unwrap();
+    assert_eq!(
+        (c.heartbeat_interval, c.heartbeat_timeout),
+        (-1, -1),
+        "tcpMux 默认 true 时 0 回落 -1"
+    );
+
+    let c = parse_client_toml(
+        "serverAddr = \"127.0.0.1\"\ntransport.tcpMux = false\ntransport.heartbeatInterval = 0\ntransport.heartbeatTimeout = 0\n",
+    )
+    .unwrap();
+    assert_eq!(
+        (c.heartbeat_interval, c.heartbeat_timeout),
+        (30, 90),
+        "tcpMux=false 时 0 回落 30/90"
+    );
+
+    let c = parse_client_toml(
+        "serverAddr = \"127.0.0.1\"\ntransport.heartbeatInterval = -1\ntransport.heartbeatTimeout = -1\n",
+    )
+    .expect("官方明确支持负数关闭心跳");
+    assert_eq!((c.heartbeat_interval, c.heartbeat_timeout), (-1, -1));
+
+    // 服务端官方字段同样允许负数（`Set negative value to disable it`）。
+    let s = parse_server_toml("bindPort = 7000\ntransport.heartbeatTimeout = -1\n").unwrap();
+    assert_eq!(s.heartbeat_timeout, -1);
+    let s = parse_server_toml("bindPort = 7000\ntransport.heartbeatTimeout = 0\n").unwrap();
+    assert_eq!(s.heartbeat_timeout, 90);
+}
+
+/// 官方 `validateTransportConfig`：`transport.protocol` 只认五种，且空串按
+/// `Complete()` 回落 tcp。
+#[test]
+fn transport_protocol_只认官方五种且空串回落_tcp() {
+    for bad in ["foo", "ws", "websockets", "udp"] {
+        let text = format!("serverAddr = \"127.0.0.1\"\ntransport.protocol = {bad:?}\n");
+        let err = parse_client_toml(&text)
+            .expect_err(&format!("transport.protocol={bad:?} 应被拒"))
+            .to_string();
+        assert!(err.contains("invalid transport.protocol"), "{bad}: {err}");
+    }
+    for good in ["tcp", "kcp", "quic", "websocket", "wss"] {
+        let text = format!("serverAddr = \"127.0.0.1\"\ntransport.protocol = {good:?}\n");
+        let c = parse_client_toml(&text).unwrap_or_else(|e| panic!("{good}: {e:#}"));
+        assert_eq!(c.transport_protocol, good);
+    }
+    let c = parse_client_toml("serverAddr = \"127.0.0.1\"\ntransport.protocol = \"\"\n").unwrap();
+    assert_eq!(c.transport_protocol, "tcp");
+}
+
+/// 官方 `ValidateServerConfig`：`httpPlugins[*].ops` 只认六个事件名。
+#[test]
+fn http_plugin_ops_只认官方六个事件() {
+    let bad = r#"
+bindPort = 7000
+[[httpPlugins]]
+name = "p"
+addr = "127.0.0.1:9000"
+path = "/x"
+ops = ["Login", "Bogus"]
+"#;
+    let err = parse_server_toml(bad).expect_err("未知 ops 应被拒").to_string();
+    assert!(err.contains("invalid http plugin ops"), "{err}");
+
+    let good = r#"
+bindPort = 7000
+[[httpPlugins]]
+name = "p"
+addr = "127.0.0.1:9000"
+path = "/x"
+ops = ["Login", "NewProxy", "CloseProxy", "Ping", "NewWorkConn", "NewUserConn"]
+"#;
+    let c = parse_server_toml(good).expect("官方六个 ops 应全部接受");
+    assert_eq!(c.http_plugins[0].ops.len(), 6);
+}
+
+/// 官方 `validateProxyBaseConfigForClient` 的客户端代理语义校验：这些配置
+/// 官方 `frpc verify` 拒绝，而 NFRp 之前回绿灯（值被忽略或运行期才暴露）。
+#[test]
+fn 客户端代理语义非法值按官方报错() {
+    let base = |extra: &str| {
+        format!(
+            "serverAddr = \"127.0.0.1\"\n[[proxies]]\nname = \"p\"\ntype = \"tcp\"\nlocalPort = 22\nremotePort = 6000\n{extra}"
+        )
+    };
+    for (extra, needle) in [
+        ("transport.proxyProtocolVersion = \"v9\"\n", "not support proxy protocol version"),
+        ("transport.bandwidthLimitMode = \"sideways\"\n", "bandwidth limit mode should be client or server"),
+        ("healthCheck.type = \"udp\"\n", "not support health check type"),
+        ("healthCheck.type = \"http\"\n", "health check path should not be empty"),
+        ("transport.bandwidthLimit = \"abc\"\n", "unit not support"),
+        ("transport.bandwidthLimit = \"1XB\"\n", "unit not support"),
+    ] {
+        let err = parse_client_toml(&base(extra))
+            .expect_err(&format!("{extra} 应被拒"))
+            .to_string();
+        assert!(err.contains(needle), "{extra}: {err}");
+    }
+
+    // 空代理名（官方 `name should not be empty`）。
+    let err = parse_client_toml(
+        "serverAddr = \"127.0.0.1\"\n[[proxies]]\nname = \"\"\ntype = \"tcp\"\nlocalPort = 22\nremotePort = 6000\n",
+    )
+    .expect_err("空 name 应被拒")
+    .to_string();
+    assert!(err.contains("name should not be empty"), "{err}");
+
+    // localPort 越界（官方 `ValidatePort` 0..65535）；NFRp 合并成 local_addr 后仍要查。
+    for (port, needle) in [(70000, "port number 70000"), (-1, "port number -1")] {
+        let text = format!(
+            "serverAddr = \"127.0.0.1\"\n[[proxies]]\nname = \"p\"\ntype = \"tcp\"\nlocalPort = {port}\nremotePort = 6000\n"
+        );
+        let err = parse_client_toml(&text).expect_err("localPort 越界应被拒").to_string();
+        assert!(err.contains(needle), "{port}: {err}");
+    }
+
+    // 合法官方写法不能被误伤：NFRp 既有的带宽扩展单位、大小写宽容的 v2 依旧接受。
+    for extra in [
+        "transport.proxyProtocolVersion = \"v2\"\n",
+        "transport.proxyProtocolVersion = \"V2\"\n",
+        "transport.bandwidthLimitMode = \"server\"\n",
+        "transport.bandwidthLimit = \"1MB\"\n",
+        "transport.bandwidthLimit = \"1.5KB\"\n",
+        "transport.bandwidthLimit = \"1GB\"\n",
+        "transport.bandwidthLimit = \"0\"\n",
+        "healthCheck.type = \"http\"\nhealthCheck.path = \"/healthz\"\n",
+        "healthCheck.type = \"tcp\"\n",
+    ] {
+        parse_client_toml(&base(extra)).unwrap_or_else(|e| panic!("{extra} 应接受：{e:#}"));
+    }
+}
+
+/// 白名单里的 11 条差异中，3 条 remotePort 范围属于**有意提前失败**：
+/// 官方 `int` 在 verify 接受 -1/65536/70000，NFRp `u16` 直接在解析拒绝。
+/// 这里锁定“拒绝早、合法值照常”的契约，避免有人把 u16 改成 int 后失去保护。
+#[test]
+fn remote_port_越界属于有意提前失败() {
+    for port in ["-1", "65536", "70000"] {
+        let text = format!(
+            "serverAddr = \"127.0.0.1\"\n[[proxies]]\nname = \"p\"\ntype = \"tcp\"\nlocalPort = 22\nremotePort = {port}\n"
+        );
+        let err = parse_client_toml(&text).expect_err("越界 remotePort 提前拒绝").to_string();
+        assert!(err.contains("expected u16"), "{port}: {err}");
+    }
+    for port in ["0", "1", "65535"] {
+        let text = format!(
+            "serverAddr = \"127.0.0.1\"\n[[proxies]]\nname = \"p\"\ntype = \"tcp\"\nlocalPort = 22\nremotePort = {port}\n"
+        );
+        let c = parse_client_toml(&text).unwrap_or_else(|e| panic!("{port}: {e:#}"));
+        assert_eq!(c.proxies[0].remote_port, port.parse::<u16>().unwrap());
+    }
+}
+
+/// 白名单里的 VirtualNet 私有扩展（`autoAssign` / `serverPort`）是有意差异：
+/// 官方 v0.72.1 的 `VirtualNetConfig` 只有 `address`，会报 unknown field；
+/// NFRp 认识它们，并且仍要求 `featureGates.VirtualNet` 门控。
+#[test]
+fn virtual_net_私有扩展_autoassign_serverport_被识别但受门控() {
+    let cfg = parse_client_toml(
+        "serverAddr = \"127.0.0.1\"\nfeatureGates = { VirtualNet = true }\n[virtualNet]\nautoAssign = true\n",
+    )
+    .expect("autoAssign 是 NFRp 扩展，应被接受");
+    assert!(cfg.virtual_net.auto_assign);
+    assert!(cfg.virtual_net.is_enabled());
+    assert!(validate_virtual_net_preflight(&cfg).is_ok());
+
+    let err = parse_client_toml("serverAddr = \"127.0.0.1\"\n[virtualNet]\nautoAssign = true\n")
+        .expect_err("autoAssign 未开门控应被拒")
+        .to_string();
+    assert!(err.contains("VirtualNet feature is not enabled"), "{err}");
+
+    let cfg = parse_client_toml(
+        "serverAddr = \"127.0.0.1\"\nfeatureGates = { VirtualNet = true }\nvirtualNet.address = \"100.86.1.1/24\"\nvirtualNet.serverPort = 0\n",
+    )
+    .expect("serverPort 是 NFRp 扩展，0 回落到默认端口");
+    assert_eq!(cfg.virtual_net.server_port, 0);
+    assert_eq!(
+        cfg.virtual_net.effective_server_port(),
+        crate::vnet::DEFAULT_VNET_SERVER_PORT
+    );
+    assert!(validate_virtual_net_preflight(&cfg).is_ok());
+}

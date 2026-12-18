@@ -1618,8 +1618,15 @@ pub(crate) async fn run_session(deps: SessionDeps) -> Result<()> {
         );
     }
 
-    let mut ticker = interval(Duration::from_secs(cfg.heartbeat_interval.max(1)));
-    ticker.tick().await; // 丢掉立即触发的第一次
+    // 官方 `control.go`：`heartbeatInterval > 0` 才发送 Ping，`heartbeatInterval`
+    // 与 `heartbeatTimeout` 都 > 0 才做 Pong 超时判定；负数表示关闭。
+    let mut ticker = if cfg.heartbeat_interval > 0 {
+        let mut t = interval(Duration::from_secs(cfg.heartbeat_interval as u64));
+        t.tick().await; // 丢掉立即触发的第一次
+        Some(t)
+    } else {
+        None
+    };
     let mut last_pong = std::time::Instant::now();
 
     loop {
@@ -1773,7 +1780,14 @@ pub(crate) async fn run_session(deps: SessionDeps) -> Result<()> {
                 .await?;
                 let _ = reg;
             }
-            _ = ticker.tick() => {
+            _ = async {
+                match ticker.as_mut() {
+                    Some(t) => {
+                        t.tick().await;
+                    }
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
                 let ts = util::now_unix_secs() as i64;
                 let mut ping = Ping { timestamp: ts, ..Default::default() };
                 if cfg
@@ -1787,7 +1801,9 @@ pub(crate) async fn run_session(deps: SessionDeps) -> Result<()> {
                 }
                 conn.send_msg(&FrpMessage::Ping(ping))
                 .await?;
-                if last_pong.elapsed() > Duration::from_secs(cfg.heartbeat_timeout) {
+                if cfg.heartbeat_timeout > 0
+                    && last_pong.elapsed() > Duration::from_secs(cfg.heartbeat_timeout as u64)
+                {
                     bail!("{} 秒未收到 Pong，判定连接已死", cfg.heartbeat_timeout);
                 }
             }

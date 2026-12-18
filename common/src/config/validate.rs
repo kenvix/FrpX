@@ -14,6 +14,88 @@ use super::parse::{
 };
 use super::proxy::{ProxyConfig, VisitorConfig};
 
+/// 官方 `validation.SupportedLogLevels`（顺序/拼写必须与官方报错一致）。
+pub(crate) const SUPPORTED_LOG_LEVELS: &[&str] = &["trace", "debug", "info", "warn", "error"];
+/// 官方 `validation.SupportedTransportProtocols`。
+pub(crate) const SUPPORTED_TRANSPORT_PROTOCOLS: &[&str] =
+    &["tcp", "kcp", "quic", "websocket", "wss"];
+/// 官方 `validation.SupportedHTTPPluginOps`。
+pub(crate) const SUPPORTED_HTTP_PLUGIN_OPS: &[&str] = &[
+    "Login",
+    "NewProxy",
+    "CloseProxy",
+    "Ping",
+    "NewWorkConn",
+    "NewUserConn",
+];
+
+/// 官方 `validateLogConfig`：日志级别只认五个小写值。
+///
+/// 以前 NFRp 把非法级别交给 `EnvFilter` 解析失败后**静默回落 info**，于是
+/// `frpc verify` / `frps --check` 回绿灯、运行时却换了日志级别 —— 与官方
+/// `invalid log level, optional values are [...]` 的拒绝行为不一致。
+pub(crate) fn validate_log_level(level: &str) -> Result<()> {
+    if !SUPPORTED_LOG_LEVELS.contains(&level) {
+        return Err(crate::error::Error::Protocol(
+            "invalid log level, optional values are [trace debug info warn error]".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// 官方 `validateTransportConfig`：`transport.protocol` 只认五种。
+pub(crate) fn validate_transport_protocol(protocol: &str) -> Result<()> {
+    if !SUPPORTED_TRANSPORT_PROTOCOLS.contains(&protocol) {
+        return Err(crate::error::Error::Protocol(
+            "invalid transport.protocol, optional values are [tcp kcp quic websocket wss]"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// 官方 `ValidateServerConfig`：`httpPlugins[*].ops` 只认六个事件名。
+pub(crate) fn validate_http_plugin_ops(cfg: &super::server::ServerConfig) -> Result<()> {
+    for plugin in &cfg.http_plugins {
+        for op in &plugin.ops {
+            if !SUPPORTED_HTTP_PLUGIN_OPS.contains(&op.as_str()) {
+                return Err(crate::error::Error::Protocol(
+                    "invalid http plugin ops, optional values are [Login NewProxy CloseProxy Ping NewWorkConn NewUserConn]"
+                        .to_string(),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 从 `local_addr` 里取端口文本（官方 `localIP` + `localPort` 合并后的形态）。
+fn local_addr_port_text(addr: &str) -> Option<&str> {
+    let addr = addr.trim();
+    if let Some(rest) = addr.strip_prefix('[') {
+        return rest.split_once("]:").map(|(_, port)| port);
+    }
+    addr.rsplit_once(':').map(|(_, port)| port)
+}
+
+/// 判断 `bandwidthLimit` 是否至少是 NFRp 能理解的非零速率。
+///
+/// 官方只认 `MB` / `KB` 大写后缀；NFRp 的 `parse_bandwidth` 额外支持 `0`、
+/// 纯数字、`GB` / `KiB` / 大小写等既有扩展（见 `throttle::parse_bandwidth`）。
+/// 这里只拦“完全解析不了”的值（如 `abc` / `1XB`），不收紧 NFRp 的兼容写法。
+fn bandwidth_limit_is_valid(raw: &str) -> bool {
+    let t = raw.trim();
+    if t.is_empty() || t == "0" {
+        return true;
+    }
+    if crate::throttle::parse_bandwidth(t).is_some() {
+        return true;
+    }
+    // 官方允许负值（解析成负的 int64，运行时按不限流处理）。
+    t.strip_prefix('-')
+        .is_some_and(|rest| crate::throttle::parse_bandwidth(rest).is_some())
+}
+
 /// 单条代理的**解码类**自检：类型 + 插件。
 ///
 /// "解码类" = 官方在 JSON 解码阶段就会报错的项（`pkg/config/v1/decode.go` 的
@@ -39,6 +121,61 @@ fn reject_decoded_proxy(p: &ProxyConfig) -> Result<()> {
 /// 在过滤**后** —— 所以"禁用但暂时不完整"的配置块不该被这两项拦住。
 /// 见 [`parse_client`] 里的执行顺序。
 pub(super) fn reject_structured_proxy(p: &ProxyConfig) -> Result<()> {
+    // 官方 `validateProxyBaseConfigForClient` 的检查顺序：name → annotations →
+    // proxyProtocolVersion → bandwidthLimitMode → localPort → healthCheck →
+    // plugin。NFRp 之前漏了其中大部分，导致这些配置 `verify` 假绿灯。
+    if p.name.is_empty() {
+        return Err(crate::error::Error::Protocol(
+            "proxy : name should not be empty".to_string(),
+        ));
+    }
+    if let Some(bad) = p.has_invalid_proxy_protocol_version() {
+        return Err(crate::error::Error::Protocol(format!(
+            "proxy {}: not support proxy protocol version: {bad}",
+            p.name
+        )));
+    }
+    let mode = p.bandwidth_limit_mode.trim();
+    if !mode.is_empty()
+        && !mode.eq_ignore_ascii_case("client")
+        && !mode.eq_ignore_ascii_case("server")
+    {
+        return Err(crate::error::Error::Protocol(format!(
+            "proxy {}: bandwidth limit mode should be client or server",
+            p.name
+        )));
+    }
+    if p.plugin.trim().is_empty() {
+        if let Some(port_text) = local_addr_port_text(&p.local_addr) {
+            if let Ok(port) = port_text.trim().parse::<i64>() {
+                if !(0..=65535).contains(&port) {
+                    return Err(crate::error::Error::Protocol(format!(
+                        "proxy {}: localPort: port number {} must be in the range 0..65535",
+                        p.name, port
+                    )));
+                }
+            }
+        }
+    }
+    let hc_type = p.health_check_type.trim().to_ascii_lowercase();
+    if !hc_type.is_empty() && hc_type != "tcp" && hc_type != "http" {
+        return Err(crate::error::Error::Protocol(format!(
+            "proxy {}: not support health check type: {}",
+            p.name, p.health_check_type
+        )));
+    }
+    if hc_type == "http" && p.health_check_url.trim().is_empty() {
+        return Err(crate::error::Error::Protocol(format!(
+            "proxy {}: health check path should not be empty",
+            p.name
+        )));
+    }
+    if !bandwidth_limit_is_valid(&p.bandwidth_limit) {
+        return Err(crate::error::Error::Protocol(format!(
+            "proxy {}: unmarshal ProxyConfig error: unit not support",
+            p.name
+        )));
+    }
     reject_bad_domain_config(p)?;
     reject_bad_tcpmux(p)?;
     reject_bad_annotations(p)

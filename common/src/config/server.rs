@@ -200,8 +200,11 @@ pub struct ServerConfig {
     pub token: String,
 
     /// 心跳超时（秒）：超过该时间没收到客户端任何消息则断开控制连接。
-    #[serde(default = "default_heartbeat_timeout")]
-    pub heartbeat_timeout: u64,
+    ///
+    /// 有符号：官方 `ServerTransportConfig.Complete()` 允许写负数关闭超时
+    /// （`0` 表示回落到默认 90）。解析时由 [`Self::complete`] 归一。
+    #[serde(default)]
+    pub heartbeat_timeout: i64,
 
     /// 池中空闲工作连接的存活时间（秒）。
     #[serde(default = "default_work_conn_idle_timeout")]
@@ -880,6 +883,15 @@ impl ServerConfig {
         } else {
             metrics.to_string()
         };
+        // 官方 `LogConfig.Complete()`：显式空串回落 info。
+        if self.log_level.is_empty() {
+            self.log_level = default_log_level();
+        }
+        // 官方 `ServerTransportConfig.Complete()`：0 / 缺省 = 90；负数保留为
+        // “关闭超时”（`tcpMux = true` 时控制面本来也跳过心跳超时检查）。
+        if self.heartbeat_timeout == 0 {
+            self.heartbeat_timeout = default_heartbeat_timeout();
+        }
     }
 
     /// frp 模式实际监听的端口。

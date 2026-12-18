@@ -1671,7 +1671,7 @@ pub(super) async fn handle_control(
                 }
                 if cfg.heartbeat_timeout > 0
                     && !cfg.tcp_mux
-                    && last_seen.elapsed() > Duration::from_secs(cfg.heartbeat_timeout)
+                    && last_seen.elapsed() > Duration::from_secs(cfg.heartbeat_timeout as u64)
                 {
                     warn!(client_id = %nfrp_common::util::LogSafe(&client_id), "心跳超时 {}s，断开控制连接", cfg.heartbeat_timeout);
                     break Ok(());

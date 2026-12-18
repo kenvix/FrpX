@@ -8,8 +8,13 @@ pub const DEFAULT_BIND_ADDR: &str = "0.0.0.0";
 pub const DEFAULT_CONTROL_PORT: u16 = 7000;
 pub const DEFAULT_WORK_PORT: u16 = 7001;
 
-pub const DEFAULT_HEARTBEAT_INTERVAL: u64 = 30;
-pub const DEFAULT_HEARTBEAT_TIMEOUT: u64 = 90;
+/// 官方 `ClientTransportConfig.Complete()` 在 `tcpMux = false` 时的默认心跳间隔。
+///
+/// 心跳字段是有符号的：官方文档允许写负数来**关闭**心跳/超时，且 `0` 会按
+/// `tcpMux` 回落到默认值（`tcpMux = true` 时两者都是 `-1`）。见
+/// [`crate::config::ClientConfig::complete`]。
+pub const DEFAULT_HEARTBEAT_INTERVAL: i64 = 30;
+pub const DEFAULT_HEARTBEAT_TIMEOUT: i64 = 90;
 pub const DEFAULT_WORK_CONN_IDLE_TIMEOUT: u64 = 60;
 pub const DEFAULT_RECONNECT_INTERVAL: u64 = 5;
 pub const DEFAULT_LOG_LEVEL: &str = "info";
@@ -133,10 +138,10 @@ pub(super) fn default_control_port() -> u16 {
 pub(super) fn default_work_port() -> u16 {
     DEFAULT_WORK_PORT
 }
-pub(super) fn default_heartbeat_timeout() -> u64 {
+pub(super) fn default_heartbeat_timeout() -> i64 {
     DEFAULT_HEARTBEAT_TIMEOUT
 }
-pub(super) fn default_heartbeat_interval() -> u64 {
+pub(super) fn default_heartbeat_interval() -> i64 {
     DEFAULT_HEARTBEAT_INTERVAL
 }
 pub(super) fn default_work_conn_idle_timeout() -> u64 {

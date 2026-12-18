@@ -14,7 +14,8 @@ use super::server::ServerConfig;
 use super::template::render_config_template;
 use super::validate::{
     reject_duplicate_names, reject_structured_proxy, reject_structured_visitor,
-    reject_unimplemented_types,
+    reject_unimplemented_types, validate_http_plugin_ops, validate_log_level,
+    validate_transport_protocol,
 };
 
 fn validate_client_tls_trust(cfg: &ClientConfig) -> Result<()> {
@@ -365,6 +366,8 @@ pub(super) fn finalize_client_config(cfg: &mut ClientConfig) -> Result<()> {
             "cannot specify both auth.token and auth.tokenSource".to_string(),
         ));
     }
+    // 官方 `validateLogConfig`：非法级别不再静默回落 info。
+    validate_log_level(&cfg.log_level)?;
     // 官方 `validateAuthConfig`：additionalScopes 只认 HeartBeats / NewWorkConns。
     for scope in &cfg.auth.additional_scopes {
         if scope != "HeartBeats" && scope != "NewWorkConns" {
@@ -382,6 +385,9 @@ pub(super) fn finalize_client_config(cfg: &mut ClientConfig) -> Result<()> {
     cfg.apply_enabled_filter();
     // ③ 结构化校验与 featureGates：官方 `ValidateAllClientConfig` 在过滤之后。
     cfg.validate_feature_gates()?;
+    // 官方 `validateTransportConfig`：协议枚举与心跳超时约束。
+    validate_transport_protocol(&cfg.transport_protocol)?;
+    cfg.validate_heartbeat_timeout()?;
     for p in &cfg.proxies {
         reject_structured_proxy(p)?;
     }
@@ -444,6 +450,8 @@ fn parse_server_rendered(raw: &str) -> Result<ServerConfig> {
         // 官方 `Complete()`：空 / 空白的 bindAddr 归一成 0.0.0.0。
         cfg.complete();
         validate_server_tls_trust(&cfg)?;
+        validate_log_level(&cfg.log_level)?;
+        validate_http_plugin_ops(&cfg)?;
         return Ok(cfg);
     }
     parse_server_toml_rendered(raw)
@@ -633,6 +641,9 @@ fn parse_server_toml_rendered(raw: &str) -> Result<ServerConfig> {
     cfg.bind_addr_explicitly_set = bind_addr_explicit;
     // 官方 `Complete()`：空 / 空白的 bindAddr 归一成 0.0.0.0（Round 17）。
     cfg.complete();
+    // 官方 `ValidateServerConfig`：日志级别与 httpPlugins ops 枚举。
+    validate_log_level(&cfg.log_level)?;
+    validate_http_plugin_ops(&cfg)?;
     // 同客户端：`auth.token` 与 `auth.tokenSource` 互斥（官方
     // `validateAuthTokenSource`）。
     if cfg.auth.token_source.is_some() && !cfg.effective_auth().token.trim().is_empty() {
