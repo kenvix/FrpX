@@ -357,7 +357,7 @@ async fn work_conn_flow(
     // 服务端下发的名字是**线上全名**（带 `{user}.` 前缀），本地映射表按配置里的
     // 原始 `name` 建 —— 统一走 `resolve_uploaded_proxy`。
     let (proxy_name, proxy) =
-        resolve_uploaded_proxy(&link.cfg.user, &start.proxy_name, &proxies)
+        resolve_uploaded_proxy(&link.cfg.wire_user(), &start.proxy_name, &proxies)
             .ok_or_else(|| anyhow!("服务端指定了未知代理：{}", start.proxy_name))?;
     let proxy = proxy.clone();
 

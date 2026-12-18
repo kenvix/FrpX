@@ -95,6 +95,18 @@ pub struct ClientConfig {
     #[serde(default)]
     pub user: String,
 
+    /// 服务端在 `LoginResp.user` 里回显的**实际生效登录身份**（运行时状态）。
+    ///
+    /// OIDC 下服务端用验签后的 `sub` 覆盖客户端自报的 `Login.user`，并拿它做
+    /// `{user}.` 命名空间。客户端配置的 `user` 通常为空（或与 sub 不同），
+    /// 所以线上代理名必须用 `wire_user()` 而不是直接读 `user`。`None` 表示
+    /// 服务端没有回显（官方 frps / 尚未登录），此时回退到配置里的 `user`。
+    ///
+    /// 用共享 `Arc<RwLock>` 而不是给每个调用点各传一份：`cfg` 在会话、面板、
+    /// visitor、P2P 之间共享，登录成功回写后所有路径立刻看到同一个身份。
+    #[serde(skip)]
+    pub effective_user: std::sync::Arc<std::sync::RwLock<Option<String>>>,
+
     /// 附加元数据，原样随 `Login` 消息发给服务端（对应 frp 的 `[metadatas]`）。
     ///
     /// 为什么要有它：很多 frp 平台（LoliaFRP、OpenFrp 之类）不给全局 auth token，
@@ -558,6 +570,7 @@ impl Default for ClientConfig {
             nlink: crate::nlink::ClientNLinkConfig::default(),
             client_id: default_client_id(),
             user: String::new(),
+            effective_user: Default::default(),
             metas: Default::default(),
             heartbeat_interval: default_heartbeat_interval(),
             heartbeat_timeout: default_heartbeat_timeout(),
@@ -999,6 +1012,34 @@ impl ClientConfig {
             &self.token
         } else {
             &self.auth.token
+        }
+    }
+
+    /// 线上全名 `{user}.` 使用的身份前缀。
+    ///
+    /// 优先取服务端 `LoginResp.user` 回显的实际生效登录身份，其次回退配置
+    /// 里的顶层 `user`（官方 frps 不回显时保持原行为）。
+    ///
+    /// **凡是拼/剥代理全名的地方都必须用它**：OIDC 下服务端以验签后的 `sub`
+    /// 覆盖 `Login.user` 并作为 `{user}.` 命名空间；客户端配置 `user` 常为空
+    /// （或与 sub 不同），直接读 `cfg.user` 会让客户端按无前缀名字查本地表，
+    /// 把服务端回显的 `{sub}.{name}` 误判为"已删除代理"。
+    pub fn wire_user(&self) -> String {
+        match self.effective_user.read() {
+            Ok(g) => g.clone().unwrap_or_else(|| self.user.clone()),
+            Err(e) => e.into_inner().clone().unwrap_or_else(|| self.user.clone()),
+        }
+    }
+
+    /// 记下服务端回显的实际生效登录身份；`None` 退回配置里的 `user`。
+    ///
+    /// 登录成功后以 `LoginResp.user` 回显为准更新；重连到不回显的官方 frps
+    /// 时客户端可以保留启动时从 OIDC token 预读的 sub（发出去的 `{sub}.`
+    /// 全名会被官方 frps 原样回显，同样自洽）。
+    pub fn set_effective_user(&self, user: Option<String>) {
+        match self.effective_user.write() {
+            Ok(mut g) => *g = user,
+            Err(e) => *e.into_inner() = user,
         }
     }
 

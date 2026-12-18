@@ -228,6 +228,29 @@ async fn main() -> Result<()> {
         }
         nfrp_common::security::AuthMethod::Token => None,
     };
+    // OIDC 下服务端会用验签后的 `sub` 覆盖客户端自报的 `user`，并拿它当
+    // `{user}.` 线上命名空间。visitor / fallback 的 target 在启动时就固定了，
+    // 所以这里先预取一次 token、从里面预读 `sub` 初始化生效身份；登录成功后
+    // 还会用 `LoginResp.user` 的回显再校准一次（`run_session`）。
+    // 预取失败不拦启动：会话登录时会再取（TokenSource 自带缓存 / 重试）。
+    if let Some(ts) = &token_source {
+        match ts.token().await {
+            Ok(token) => {
+                match nfrp_common::auth::oidc::subject_from_access_token_unverified(&token) {
+                    Ok(sub) => {
+                        info!(sub = %sub, "已预取 OIDC access token：线上身份按 sub 前缀处理");
+                        cfg.set_effective_user(Some(sub));
+                    }
+                    Err(e) => {
+                        warn!("无法从 OIDC access token 预读 sub，线上身份等登录回显校准：{e:#}")
+                    }
+                }
+            }
+            Err(e) => {
+                warn!("启动时预取 OIDC access token 失败（登录时会再试）：{e:#}")
+            }
+        }
+    }
 
     // 动态代理（面板 / Web API 加过的）从 store 里恢复，**并进 `cfg.proxies`**。
     //
@@ -279,7 +302,9 @@ async fn main() -> Result<()> {
         let name = v.name.clone();
         let rx = session_rx.clone();
         let v = v.clone();
-        let user = Arc::new(cfg.user.clone());
+        // OIDC 下线上身份是服务端验签后的 sub（不是配置里通常为空的 user）；
+        // 用 `wire_user()` 才能与 provider 注册的 `{sub}.{name}` 对上。
+        let user = Arc::new(cfg.wire_user());
         let dns_server = cfg.dns_server.clone();
         tokio::spawn(async move {
             if let Err(e) = visitor::run(rx, v, user, dns_server).await {

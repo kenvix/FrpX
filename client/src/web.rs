@@ -989,7 +989,7 @@ async fn add_live(
 
         match msg {
             FrpMessage::NewProxyResp(r) => {
-                let raw = util::strip_user_prefix(&cfg.user, &r.proxy_name).to_string();
+                let raw = util::strip_user_prefix(&cfg.wire_user(), &r.proxy_name).to_string();
                 let outcome = ctx.attempts.finish(&raw);
                 let own = raw == p.name && outcome.is_some_and(|o| o.id == own_id);
                 let stale = outcome.is_some_and(|o| o.stale);
@@ -1122,7 +1122,7 @@ async fn remove_live(
     // 状态 / 旧任务；`ServerCmd(remove_proxy)` 路径早已这么做，这里补齐。
     health.remove(name);
     // 通知服务端把端口 / 域名收回去。用的是**线上全名**（带 `{user}.` 前缀）。
-    let wire_name = util::add_user_prefix(&cfg.user, name);
+    let wire_name = util::add_user_prefix(&cfg.wire_user(), name);
     if let Err(e) = conn
         .send_msg(&FrpMessage::CloseProxy(CloseProxy {
             proxy_name: wire_name,
@@ -1166,7 +1166,7 @@ fn status_json(hub: &Arc<Hub>) -> String {
     serde_json::json!({
         "data": {
             "client_id": hub.cfg.client_id,
-            "user": hub.cfg.user,
+            "user": hub.cfg.wire_user(),
             "server": format!("{}:{}", hub.cfg.server_addr, hub.cfg.server_port),
             "connected": connected,
             "run_id": run_id,

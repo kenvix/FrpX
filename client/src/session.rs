@@ -311,7 +311,7 @@ async fn handle_p2p_control(
             // 而本地映射表按配置里的原始 `name` 建 —— 必须走
             // `resolve_uploaded_proxy` 剥前缀，否则这里会打印
             // 「收到未知代理的打洞通知，忽略」，xtcp 静默退化成中继。
-            match resolve_uploaded_proxy(&cfg.user, &m.proxy_name, proxies) {
+            match resolve_uploaded_proxy(&cfg.wire_user(), &m.proxy_name, proxies) {
                 Some((raw, proxy)) => {
                     debug!(proxy = %raw, "本端作为 provider 参与打洞");
                     let cfg = cfg.clone();
@@ -348,7 +348,7 @@ async fn handshake_once(
     nlink: &nlink::ClientNLink,
     with_preamble: bool,
     previous_run_id: Option<&str>,
-) -> Result<(FrpConn, String, bool, msg::NfrpCaps)> {
+) -> Result<(FrpConn, String, bool, msg::NfrpCaps, Option<String>)> {
     let stream = link.connect().await?;
     // 私有能力只是**声明支持**，真正开不开看服务端回显 ——
     // 连官方 frps / 第三方 frps 时对方不会回显，行为与不开完全一致。
@@ -374,7 +374,9 @@ async fn handshake_once(
     } else {
         None
     };
-    conn::client_handshake_with_run_id(
+    // 第五项是服务端回显的实际生效登录身份（OIDC 是 sub；官方 frps 不回显
+    // 时为 None）。线上全名必须按它来，见 `ClientConfig::wire_user`。
+    conn::client_handshake_with_run_id_user(
         stream,
         link.wire,
         cred,
@@ -530,8 +532,9 @@ async fn apply_health_changes(
 ) -> Result<(Vec<String>, Vec<String>)> {
     let (register, close) = health_changes(last_health, &next_health, proxies);
     *last_health = next_health;
+    let wire_user = cfg.wire_user();
     for name in &close {
-        let wire_name = util::add_user_prefix(&cfg.user, name);
+        let wire_name = util::add_user_prefix(&wire_user, name);
         info!(proxy = %name, "健康检查未通过：向服务端注销代理（CloseProxy）");
         conn.send_msg(&FrpMessage::CloseProxy(CloseProxy {
             proxy_name: wire_name,
@@ -584,8 +587,9 @@ fn note_new_proxy_resp(
     health: &health::Monitor,
     hub: Option<&Arc<web::Hub>>,
 ) {
-    let raw = util::strip_user_prefix(&cfg.user, &r.proxy_name).to_string();
-    let local = resolve_uploaded_proxy(&cfg.user, &r.proxy_name, proxies)
+    let wire_user = cfg.wire_user();
+    let raw = util::strip_user_prefix(&wire_user, &r.proxy_name).to_string();
+    let local = resolve_uploaded_proxy(&wire_user, &r.proxy_name, proxies)
         .map(|(_, p)| p.local_addr.clone())
         .unwrap_or_else(|| "?".to_string());
     if !r.error.is_empty() {
@@ -633,11 +637,12 @@ pub(crate) async fn handle_new_proxy_resp(
     hub: Option<&Arc<web::Hub>>,
     conn: &mut FrpConn,
 ) -> Result<bool> {
-    let raw = util::strip_user_prefix(&cfg.user, &r.proxy_name).to_string();
+    let wire_user = cfg.wire_user();
+    let raw = util::strip_user_prefix(&wire_user, &r.proxy_name).to_string();
     if r.error.is_empty() && proxies.get(&raw).is_none() {
         // 用服务端回显的线上全名去关；`canonical_wire_name` 对带不带前缀的
         // 回显都幂等，避免剥过前缀后再补一层导致的错名。
-        let wire_name = util::canonical_wire_name(&cfg.user, &r.proxy_name);
+        let wire_name = util::canonical_wire_name(&wire_user, &r.proxy_name);
         warn!(
             proxy = %raw,
             wire = %wire_name,
@@ -778,7 +783,7 @@ pub(crate) async fn settle_server_cmd(
             if let Some(h) = hub {
                 h.forget_proxy(name);
             }
-            let wire_name = util::add_user_prefix(&cfg.user, name);
+            let wire_name = util::add_user_prefix(&cfg.wire_user(), name);
             debug!(proxy = %name, wire = %wire_name, "面板删除 / 回滚：补发幂等 CloseProxy");
             conn.send_msg(&FrpMessage::CloseProxy(CloseProxy {
                 proxy_name: wire_name,
@@ -899,14 +904,25 @@ pub(crate) async fn run_session(deps: SessionDeps) -> Result<()> {
             Err(e) => Err(e),
         }
     };
-    let (mut conn, run_id, udp_binary, caps) = tokio::time::timeout(login_timeout, handshake)
-        .await
-        .map_err(|_| {
-            anyhow!(
-                "等待登录应答超时（{} 秒）：服务端未回 LoginResp",
-                login_timeout.as_secs()
-            )
-        })??;
+    let (mut conn, run_id, udp_binary, caps, effective_user) =
+        tokio::time::timeout(login_timeout, handshake)
+            .await
+            .map_err(|_| {
+                anyhow!(
+                    "等待登录应答超时（{} 秒）：服务端未回 LoginResp",
+                    login_timeout.as_secs()
+                )
+            })??;
+    // 服务端可能用验签后的 OIDC `sub`（或 httpPlugins 改写后的 user）覆盖
+    // 客户端自报的 `Login.user`。后续注册 / 解析 `{user}.{name}` 全名必须用
+    // 服务端实际生效的身份，否则 OIDC 空 cfg.user 时客户端把回显的
+    // `{sub}.{name}` 当成"已删除代理"。
+    // 服务端未回显（官方 frps / 旧版 NFRP）时不要清掉启动时从 OIDC token
+    // 预读的 sub：客户端按 sub 发全名，官方 frps 原样回显，仍然自洽；
+    // 若没有预读值则继续回退配置里的 `user`。
+    if let Some(user) = effective_user {
+        cfg.set_effective_user(Some(user));
+    }
     link.udp_binary
         .store(udp_binary, std::sync::atomic::Ordering::Relaxed);
     // v1 大报文上限同样只认服务端回显（官方 frps / 旧版 NFrp 不回显 ⇒ false）。
@@ -1181,7 +1197,7 @@ pub(crate) async fn run_session(deps: SessionDeps) -> Result<()> {
         };
         match msg {
             Some(FrpMessage::NewProxyResp(r)) => {
-                let raw = util::strip_user_prefix(&cfg.user, &r.proxy_name).to_string();
+                let raw = util::strip_user_prefix(&cfg.wire_user(), &r.proxy_name).to_string();
                 let outcome = attempts.finish(&raw);
                 let stale = outcome.is_some_and(|o| o.stale);
                 let has_newer = outcome.is_some_and(|o| o.has_newer);
@@ -1294,7 +1310,7 @@ pub(crate) async fn run_session(deps: SessionDeps) -> Result<()> {
                 // 名单覆盖），不必再注销。
                 continue;
             }
-            let wire_name = util::add_user_prefix(&cfg.user, name);
+            let wire_name = util::add_user_prefix(&cfg.wire_user(), name);
             info!(
                 proxy = %name,
                 "续传会话：暂停期间健康检查已失败，向服务端注销暂停前的旧注册（CloseProxy）"
@@ -1332,7 +1348,7 @@ pub(crate) async fn run_session(deps: SessionDeps) -> Result<()> {
             .nlink()
             .is_some_and(|st| st.caps.contains(nfrp_common::nlink::CAP_RESUME))
     {
-        let names = resume_commit_names(&proxies, &registered, &health, &cfg.user);
+        let names = resume_commit_names(&proxies, &registered, &health, &cfg.wire_user());
         let peer_caps = conn.nlink().map(|st| st.caps).unwrap_or_default();
         let plan = nfrp_common::nlink::frame::encode_resume_commit_for_peer(&names, peer_caps);
         if !plan.skipped.is_empty() {
@@ -1417,7 +1433,7 @@ pub(crate) async fn run_session(deps: SessionDeps) -> Result<()> {
                     }
                     // 健康恢复后补发的 NewProxy，或其它重注册路径的响应。
                     FrpMessage::NewProxyResp(r) => {
-                        let raw = util::strip_user_prefix(&cfg.user, &r.proxy_name).to_string();
+                        let raw = util::strip_user_prefix(&cfg.wire_user(), &r.proxy_name).to_string();
                         let outcome = attempts.finish(&raw);
                         // 同样回查本地表：健康恢复后发出的 NewProxy 在回执到达前
                         // 也可能被面板删掉，迟到的成功回执必须补 CloseProxy。
@@ -1556,6 +1572,7 @@ pub(crate) async fn run_session(deps: SessionDeps) -> Result<()> {
 mod tests {
     use super::*;
     use nfrp_common::config::ProxyConfig;
+    use nfrp_common::frp::WireVersion;
 
     use crate::tests::full_tcp_config;
 
@@ -1620,6 +1637,52 @@ mod tests {
     fn 未知代理返回_none() {
         let m = registry::ProxyTable::from_iter(local_map(&["web-a"]).into_values());
         assert!(resolve_uploaded_proxy("alice", "alice.nope", &m).is_none());
+    }
+
+    /// Round 22：OIDC 下服务端用 `sub` 覆盖 `Login.user`。客户端配置的 `user`
+    /// 为空时，必须用 `LoginResp.user` 回显的 sub 拼/剥线上全名；否则旧实现
+    /// 会把服务端回显的 `alice@example.com.oidc-tcp` 当成"已删除代理"并补发
+    /// `CloseProxy`，隧道永远起不来。
+    #[tokio::test]
+    async fn oidc_echoed_sub_resolves_new_proxy_resp_instead_of_deleting_it() {
+        let mut cfg = ClientConfig::default();
+        cfg.user.clear(); // 真实 OIDC 配置通常不写顶层 user
+        cfg.set_effective_user(Some("alice@example.com".into()));
+
+        let mut proxy = full_tcp_config();
+        proxy.name = "oidc-tcp".into();
+        let proxies = registry::ProxyTable::from_iter([proxy.clone()]);
+
+        // 注册请求必须按服务端生效身份（sub）加前缀。
+        let msg = effective_new_proxy(&proxy, &cfg);
+        assert_eq!(
+            msg.proxy_name, "alice@example.com.oidc-tcp",
+            "NewProxy 的线上全名必须带 OIDC sub 前缀"
+        );
+        assert!(
+            resolve_uploaded_proxy(&cfg.wire_user(), &msg.proxy_name, &proxies).is_some(),
+            "服务端回显的 sub 前缀名必须能解析回本地原始名"
+        );
+
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let mut conn = FrpConn::new(Box::pin(client_io), WireVersion::V1);
+        let mut peer = FrpConn::new(Box::pin(server_io), WireVersion::V1);
+        let health = health::Monitor::detached();
+        let resp = NewProxyResp {
+            proxy_name: "alice@example.com.oidc-tcp".into(),
+            remote_addr: "127.0.0.1:7000".into(),
+            error: String::new(),
+        };
+        let kept = handle_new_proxy_resp(&resp, &cfg, &proxies, &health, None, &mut conn)
+            .await
+            .expect("处理 NewProxyResp 不应报错");
+        assert!(kept, "回显名解析成功：本地代理仍在，不能当成已删除");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), peer.recv_msg())
+                .await
+                .is_err(),
+            "解析成功后不应向服务端补发 CloseProxy 注销刚注册的代理"
+        );
     }
 
     /// 注册窗口期（`pending` 非空）到达的 `NatHoleResp` 必须立即交到等待者，

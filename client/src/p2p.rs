@@ -754,7 +754,7 @@ pub async fn serve_as_provider(
         &cfg.dns_server,
     )
     .await;
-    let local_proxy_name = nfrp_common::util::strip_user_prefix(&cfg.user, &m.proxy_name);
+    let local_proxy_name = nfrp_common::util::strip_user_prefix(&cfg.wire_user(), &m.proxy_name);
     let meta = P2PStreamMeta {
         wire_proxy_name: m.proxy_name.clone(),
         src,
@@ -1300,11 +1300,7 @@ pub async fn official_provider(
     let outcome = ProviderOutcome::new(&route.bus, sid);
     let (sock, mapped) = official_prepare(&route.stun_servers, &route.dns_server).await?;
     let txn = nfrp_common::util::new_run_id();
-    let wire_proxy_name = if cfg.user.is_empty() {
-        proxy.name.clone()
-    } else {
-        format!("{}.{}", cfg.user, proxy.name)
-    };
+    let wire_proxy_name = nfrp_common::util::add_user_prefix(&cfg.wire_user(), &proxy.name);
     let req = NatHoleClient {
         transaction_id: txn.clone(),
         proxy_name: wire_proxy_name,

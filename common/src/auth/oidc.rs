@@ -1073,6 +1073,18 @@ fn subject_from_claims(payload: &serde_json::Value) -> Result<String> {
     }
 }
 
+/// 客户端从 access token 的 payload 里**预读** `sub`（不验签）。
+///
+/// 仅用于登录前预判线上命名身份（把 `{sub}.` 前缀提前告诉 visitor / 面板）；
+/// 真正的验签、`aud` / `iss` / `exp` 校验仍在服务端 `OidcVerifier` 完成。
+/// 返回语义与 [`subject_from_claims`] 完全一致：缺失 / `null` / 空串都归一成
+/// `""`，非字符串报错。token 不是 JWT 时返回错误，调用方应回退到
+/// "登录后以 `LoginResp.user` 回显为准"。
+pub fn subject_from_access_token_unverified(token: &str) -> Result<String> {
+    let parsed = parse_jwt(token)?;
+    subject_from_claims(&parsed.payload)
+}
+
 const SUPPORTED_ALGS: &[&str] = &[
     "RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "ES256", "ES384",
 ];

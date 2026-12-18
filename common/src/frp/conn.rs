@@ -1219,6 +1219,44 @@ pub async fn client_handshake_with_run_id(
     pre: Option<nlink::Preamble>,
     previous_run_id: Option<&str>,
 ) -> Result<(FrpConn, String, bool, msg::NfrpCaps)> {
+    let (conn, run_id, udp_binary, caps, _effective_user) = client_handshake_with_run_id_user(
+        stream,
+        version,
+        cred,
+        client_id,
+        user,
+        metas,
+        pool_count,
+        caps,
+        pre,
+        previous_run_id,
+    )
+    .await?;
+    Ok((conn, run_id, udp_binary, caps))
+}
+
+/// [`client_handshake_with_run_id`] + 服务端回显的实际生效登录身份。
+///
+/// 返回的第五项就是 `LoginResp.user`：`Some(sub)`（OIDC）或 `Some(改写后的
+/// user)`（token + 登录插件）；`None` 表示对端没回显（官方 frps），调用方应
+/// 回退到配置里的 `user`。注意 `Some("")` 是**已验签的空身份**，不能和
+/// `None` 混为一谈。
+///
+/// 单独加一个返回第五项的函数而不是改所有旧调用点：绝大多数测试 / 兼容
+/// 路径只关心原来的四项。
+#[allow(clippy::too_many_arguments)]
+pub async fn client_handshake_with_run_id_user(
+    stream: BoxStream,
+    version: WireVersion,
+    cred: &crate::security::Credential,
+    client_id: &str,
+    user: &str,
+    metas: &std::collections::HashMap<String, String>,
+    pool_count: i32,
+    caps: msg::NfrpCaps,
+    pre: Option<nlink::Preamble>,
+    previous_run_id: Option<&str>,
+) -> Result<(FrpConn, String, bool, msg::NfrpCaps, Option<String>)> {
     let mut conn = FrpConn::new(stream, version);
     let ts = now_unix_secs() as i64;
     let mut login = build_login(cred, client_id, user, metas, pool_count, ts);
@@ -1256,7 +1294,13 @@ pub async fn client_handshake_with_run_id(
         // v1 大报文上限同样只认服务端回显（官方 / 旧版 NFrp 不回显 ⇒ 保持 10,240）。
         conn.set_udp_large(accepted.udp_large);
         apply_nlink_ack(&mut conn, &login_resp);
-        return Ok((conn, login_resp.run_id, accepted.udp_binary, accepted));
+        return Ok((
+            conn,
+            login_resp.run_id,
+            accepted.udp_binary,
+            accepted,
+            login_resp.user,
+        ));
     }
 
     // ---------------------------------------------------------------- v2
@@ -1315,7 +1359,13 @@ pub async fn client_handshake_with_run_id(
     // 5) 私有能力：仍然只认服务端回显的那一份
     let accepted = login_resp.nfrp.clone().unwrap_or_default();
     apply_nlink_ack(&mut conn, &login_resp);
-    Ok((conn, login_resp.run_id, udp_binary, accepted))
+    Ok((
+        conn,
+        login_resp.run_id,
+        udp_binary,
+        accepted,
+        login_resp.user,
+    ))
 }
 
 /// 服务端对一次 preamble 的协商结果。
@@ -1975,6 +2025,10 @@ where
     conn.send_msg(&FrpMessage::LoginResp(LoginResp {
         version: super::FRP_WIRE_VERSION.to_string(),
         run_id: effective_run_id.clone(),
+        // 回显**已生效**的登录身份（OIDC 是验签后的 sub；token 模式是
+        // 插件改写后的 user）。客户端配置里的 `user` 常为空或与之不同，
+        // 没有这个回显它就无法按服务端的 `{user}.` 命名空间解析回显全名。
+        user: Some(login.user.clone()),
         nfrp: if caps.any() { Some(caps.clone()) } else { None },
         #[cfg(feature = "nlink")]
         nlink: negotiated.as_ref().map(|n| n.ack.clone()),

@@ -33,7 +33,9 @@ use crate::{
 /// `cfg.use_encryption || proxy.use_encryption` 包装工作连接，服务端只能从
 /// `NewProxy` 的字段得知要不要解密/解压。两边算得不一样就是"能连上但数据全乱"。
 pub(crate) fn effective_new_proxy(p: &ProxyConfig, cfg: &ClientConfig) -> NewProxy {
-    let mut wire = NewProxy::from_config(p, &cfg.user);
+    // 线上全名必须用服务端回显的实际生效身份（OIDC = sub），不是配置里的
+    // `user`（OIDC 下常为空）；否则服务端按 sub 补前缀后回显的名字客户端剥不掉。
+    let mut wire = NewProxy::from_config(p, &cfg.wire_user());
     wire.use_encryption |= cfg.use_encryption;
     wire.use_compression |= cfg.use_compression;
     wire
@@ -219,8 +221,15 @@ pub(crate) async fn apply_server_cmd(
             } else if cmd.reason == "rollback" || !cmd.rollback_of.is_empty() {
                 remove_rollback(proxies, cfg, store, cmd, panel)
             } else {
-                remove_dynamic_by_name(proxies, &cfg.user, store, panel, &requested, &cmd.reason)
-                    .map(ServerCmdOutcome::Removed)
+                remove_dynamic_by_name(
+                    proxies,
+                    &cfg.wire_user(),
+                    store,
+                    panel,
+                    &requested,
+                    &cmd.reason,
+                )
+                .map(ServerCmdOutcome::Removed)
             }
         }
         other => Err(anyhow!("未知命令：{other}")),
@@ -357,7 +366,7 @@ fn remove_rollback(
     panel: &mut PanelAddState,
 ) -> Result<ServerCmdOutcome> {
     let requested = cmd.proxy_name.as_str();
-    let candidates = remove_candidates(proxies, &cfg.user, requested);
+    let candidates = remove_candidates(proxies, &cfg.wire_user(), requested);
     let target = if cmd.rollback_of.is_empty() {
         // 旧服务端（Round 17 及更早）：回滚只带名字，按旧行为删除当前条目。
         candidates.into_iter().next()
@@ -390,7 +399,8 @@ fn remove_rollback(
             return Ok(ServerCmdOutcome::RollbackSkipped(name));
         }
         // 没有快照（例如升级前应用的新增）：退回普通按名删除。
-        let removed = remove_dynamic_by_name(proxies, &cfg.user, store, panel, &name, &cmd.reason)?;
+        let removed =
+            remove_dynamic_by_name(proxies, &cfg.wire_user(), store, panel, &name, &cmd.reason)?;
         return Ok(ServerCmdOutcome::Removed(removed));
     };
 
@@ -429,12 +439,14 @@ fn remove_rollback(
         // 收到新增回执前就超时清扫（它此时还不知道有没有旧配置，所以无条件
         // 带 restore=true）。新条目从未在服务端注册成功 ⇒ 删掉本地 / store
         // 条目并走普通 `CloseProxy`，不能留下一个服务端不认识的代理。
-        let removed = remove_dynamic_by_name(proxies, &cfg.user, store, panel, &name, &cmd.reason)?;
+        let removed =
+            remove_dynamic_by_name(proxies, &cfg.wire_user(), store, panel, &name, &cmd.reason)?;
         return Ok(ServerCmdOutcome::Removed(removed));
     }
 
     // 回滚但服务端没有恢复旧注册（本来就没有旧配置，或恢复失败）：删除。
-    let removed = remove_dynamic_by_name(proxies, &cfg.user, store, panel, &name, &cmd.reason)?;
+    let removed =
+        remove_dynamic_by_name(proxies, &cfg.wire_user(), store, panel, &name, &cmd.reason)?;
     Ok(ServerCmdOutcome::Removed(removed))
 }
 

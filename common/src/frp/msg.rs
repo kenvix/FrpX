@@ -216,6 +216,17 @@ pub struct LoginResp {
     pub run_id: String,
     #[serde(default, skip_serializing_if = "is_empty_str")]
     pub error: String,
+    /// 服务端实际生效的登录身份（NFRP 扩展，官方 frps 不回显）。
+    ///
+    /// OIDC 下服务端以验签后的 `sub` 覆盖 `Login.user`（`resolve_login_identity`），
+    /// token 模式下也可能是 `httpPlugins` 改写后的 `user`。客户端配置的
+    /// `user` 常为空或与它不同，必须靠这里的回显才能算出与服务端一致的
+    /// `{user}.{name}` 线上全名。`None` = 对端未回显，客户端回退配置 `user`。
+    ///
+    /// 注意要区分 `None`（官方 frps）与 `Some("")`（OIDC 空 `sub`）：后者
+    /// 是**已经验证过的空身份**，客户端不能再用自报的 `user` 补前缀。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
     /// 服务端**确认**启用的 NFrp 私有能力（见 [`NfrpCaps`]）。
     ///
     /// 只有这里出现了的能力才算协商成功。官方 frps 不会回这个字段。

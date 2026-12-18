@@ -73,6 +73,7 @@ fn v1_login_resp_omits_empty_optional_fields() {
         version: "0.71.0".into(),
         run_id: "r".into(),
         error: String::new(),
+        user: None,
         nfrp: None,
         #[cfg(feature = "nlink")]
         nlink: None,
