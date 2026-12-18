@@ -49,9 +49,13 @@ pub enum CtrlCmd {
     /// 服务端据此决定要不要把刚开的资源收回去。
     /// 另一端被 drop（比如控制连接断了）时 `ack` 会返回 Err，
     /// 调用方据此把这次操作判为失败。
+    ///
+    /// `add_proxy` 成功时回传 `Some(remote_addr)`（由控制循环在注册完成后
+    /// 填写，服务端注册使用的有效配置可能带客户端级加密标志）；其它命令
+    /// 成功回传 `None`。
     ServerCmd {
         cmd: Box<nfrp_common::frp::msg::ServerCmd>,
-        ack: tokio::sync::oneshot::Sender<Result<(), String>>,
+        ack: tokio::sync::oneshot::Sender<Result<Option<String>, String>>,
     },
 }
 

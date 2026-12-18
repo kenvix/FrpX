@@ -7,18 +7,21 @@
 //!
 //! 三个操作都走同一条纪律：**先问客户端，再动服务端**，且客户端说不行就回滚。
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex as StdMutex, OnceLock},
+    time::Duration,
+};
 
 use nfrp_common::{
     config::{ProxyConfig, ServerConfig},
     frp::msg::{self, NewProxy, ServerCmd},
 };
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, Mutex as AsyncMutex, OwnedMutexGuard};
 
 use crate::{
     pool::{ClientState, CtrlCmd},
     registry::{PortProtocol, Registry},
-    serve::control::proxy_signature,
 };
 
 /// 等客户端回执的最长时间。
@@ -64,6 +67,12 @@ pub async fn add_proxy(
         ));
     }
 
+    // 同名面板新增必须串行：A 失败后的回滚回执不能把随后成功的 B 关掉，
+    // 两个 admin 任务并发时也避免两个 `ServerCmd` 在客户端 / 控制循环里交错。
+    // 锁只护 `(run_id, 线上名)` 这一条代理，不阻塞其它名字 / 其它客户端。
+    let wire = NewProxy::from_config(&proxy, &client.user);
+    let _add_lock = AdminAddLock::acquire((run_id.to_string(), wire.proxy_name.clone())).await;
+
     // **面板路径也必须过 RBAC 的逐条代理检查**。
     //
     // `sec.check_proxy()`（角色允许的代理类型 / 端口范围 / maxProxies）
@@ -93,7 +102,6 @@ pub async fn add_proxy(
     //
     // 注意查的是**线上全名**（`NewProxy::from_config` 的 `proxy_name` =
     // `{user}.{name}`），而不是面板传入的本地名。
-    let wire = NewProxy::from_config(&proxy, &client.user);
     let used_proxies = client
         .proxy_count()
         .saturating_sub(usize::from(client.has_proxy(&wire.proxy_name)));
@@ -109,7 +117,7 @@ pub async fn add_proxy(
     let name = proxy.name.clone();
 
     // 1) 客户端先认下这条代理
-    ask(
+    let remote = ask(
         &client,
         ServerCmd {
             id: new_cmd_id(),
@@ -117,6 +125,7 @@ pub async fn add_proxy(
             proxy_name: name.clone(),
             proxy: Some(serde_json::to_value(&proxy).map_err(|e| e.to_string())?),
             reason: "dashboard".to_string(),
+            ..Default::default()
         },
     )
     .await
@@ -129,7 +138,8 @@ pub async fn add_proxy(
         } else {
             format!("客户端拒绝新增代理：{e}")
         }
-    })?;
+    })?
+    .unwrap_or_default();
 
     // 2) 服务端开端口 / 注册域名由**控制循环**在收到客户端回执后完成
     //    （`serve::control::finish_admin_add`），不再由本 admin 任务在循环
@@ -143,20 +153,13 @@ pub async fn add_proxy(
     // 现在注册在控制循环里串行执行，并且循环记住成功的面板替换（
     // `AdminGrant`），会把替换后才迟到的旧 `NewProxy` 当成过期请求忽略。
     //
-    // 3) 新配置注册失败时循环自己负责回滚：先幂等 `close_proxy_by_name`
-    //    （清掉可能已成功的旧在途注册），再给客户端发 `ServerCmd(remove)`；
-    //    客户端也会在 Removed 上补一条幂等 `CloseProxy` 兜底。
-    let signature = proxy_signature(&wire);
-    let remote = client.reusable_proxy(&wire.proxy_name, &signature);
-    if remote.is_none() {
-        tracing::warn!(
-            %run_id,
-            proxy = %name,
-            wire = %wire.proxy_name,
-            "面板新增已成功，但读取不到新注册的 remote_addr"
-        );
-    }
-    let remote = remote.unwrap_or_default();
+    // 3) 新配置注册失败时循环自己负责回滚：把新注册的残留清掉，再按客户端
+    //    上报的旧配置 / 控制循环保存的旧快照**恢复旧注册**，然后给客户端发
+    //    `ServerCmd(remove, rollback_of = 本次 add id)`；旧配置恢复成功时
+    //    `rollback_restore = true`，客户端据此恢复本地旧配置与 store。
+    //    回滚回执带代次，晚于同名成功新增的回滚不会按名关闭新代理。
+    //    成功时 `remote_addr` 直接由 ack 带回（带客户端级加密标志的有效
+    //    配置指纹与 admin 这里的朴素指纹可能不同，不能再按指纹反查）。
     Ok(format!("代理 [{name}] 已生效：{remote}"))
 }
 
@@ -248,7 +251,7 @@ pub async fn remove_proxy(registry: &Arc<Registry>, run_id: &str, name: &str) ->
     )
     .await
     {
-        Ok(()) => {
+        Ok(_) => {
             tracing::info!(%run_id, proxy = %name, "面板移除代理成功");
             // 面板下发的删除也进审计链（同上）。
             registry.audit().record(
@@ -316,8 +319,9 @@ pub async fn kick(registry: &Arc<Registry>, run_id: &str, reason: &str) -> Admin
     ))
 }
 
-/// 下发一条命令并等回执。
-async fn ask(client: &Arc<ClientState>, cmd: ServerCmd) -> Result<(), String> {
+/// 下发一条命令并等回执；`add_proxy` 会通过回执带回服务端注册成功的
+/// `remote_addr`，其它命令返回 `None`。
+async fn ask(client: &Arc<ClientState>, cmd: ServerCmd) -> Result<Option<String>, String> {
     let (tx, rx) = oneshot::channel();
     let sent = client.req_tx().send(CtrlCmd::ServerCmd {
         cmd: Box::new(cmd),
@@ -336,6 +340,59 @@ async fn ask(client: &Arc<ClientState>, cmd: ServerCmd) -> Result<(), String> {
 
 fn new_cmd_id() -> String {
     nfrp_common::util::new_run_id()
+}
+
+/// `(run_id, 线上代理名)` → 串行化同名面板新增的异步锁。
+fn admin_add_locks() -> &'static StdMutex<HashMap<(String, String), Arc<AsyncMutex<()>>>> {
+    static LOCKS: OnceLock<StdMutex<HashMap<(String, String), Arc<AsyncMutex<()>>>>> =
+        OnceLock::new();
+    LOCKS.get_or_init(|| StdMutex::new(HashMap::new()))
+}
+
+/// 持有一把按名字的异步锁，并在 drop 时清理空闲的 map 条目。
+///
+/// 不自引用地保存 `OwnedMutexGuard` 与 `Arc`：drop 时先放锁，再在 map 锁内
+/// 确认没有其它等待者（Arc 强引用只剩 map + self 两份）后移除条目，避免
+/// 高 churn 的长连接让锁表无限增长，也避免移除仍被等待者引用的锁。
+struct AdminAddLock {
+    key: (String, String),
+    lock: Arc<AsyncMutex<()>>,
+    guard: Option<OwnedMutexGuard<()>>,
+}
+
+impl AdminAddLock {
+    async fn acquire(key: (String, String)) -> Self {
+        let lock = {
+            let mut map = admin_add_locks().lock().unwrap_or_else(|e| e.into_inner());
+            map.entry(key.clone())
+                .or_insert_with(|| Arc::new(AsyncMutex::new(())))
+                .clone()
+        };
+        // 先把等待者也放进 `Self` 里再 await：即便调用方在排队时被取消
+        // （HTTP 任务 abort），它的 Drop 也会顺手清掉无人持有的 map 条目。
+        let mut pending = Self {
+            key,
+            lock,
+            guard: None,
+        };
+        pending.guard = Some(pending.lock.clone().lock_owned().await);
+        pending
+    }
+}
+
+impl Drop for AdminAddLock {
+    fn drop(&mut self) {
+        // 先释放异步锁，再清理锁表：等待者会在它自己的 guard drop 时清理。
+        self.guard.take();
+        let mut map = admin_add_locks().lock().unwrap_or_else(|e| e.into_inner());
+        if Arc::strong_count(&self.lock) <= 2
+            && map
+                .get(&self.key)
+                .is_some_and(|l| Arc::ptr_eq(l, &self.lock))
+        {
+            map.remove(&self.key);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -599,7 +656,7 @@ maxProxies = 1
                     cmd.proxy_name, "web",
                     "客户端侧的名字契约是本地名（无 alice. 前缀）"
                 );
-                let _ = ack.send(Ok(()));
+                let _ = ack.send(Ok(None));
             }
             _ => panic!("下发的应当是 ServerCmd"),
         }
@@ -620,7 +677,7 @@ maxProxies = 1
         match rx.recv().await.expect("第二次删除命令") {
             CtrlCmd::ServerCmd { cmd, ack } => {
                 assert_eq!(cmd.proxy_name, "web");
-                let _ = ack.send(Ok(()));
+                let _ = ack.send(Ok(None));
             }
             _ => panic!("下发的应当是 ServerCmd"),
         }
@@ -688,10 +745,10 @@ maxProxies = 1
                 let p2: ProxyConfig =
                     serde_json::from_value(cmd.proxy.clone().expect("proxy 配置")).unwrap();
                 let wire = NewProxy::from_config(&p2, "alice");
-                crate::serve::control::finish_admin_add(&cfg, &r, &c, "c1", "web", &wire)
+                crate::serve::control::finish_admin_add(&cfg, &r, &c, "c1", "web", &wire, None)
                     .await
                     .expect("控制循环应完成面板新增注册");
-                let _ = ack.send(Ok(()));
+                let _ = ack.send(Ok(Some("127.0.0.1:18080".to_string())));
             }
             other => {
                 let res = tokio::time::timeout(Duration::from_secs(3), runner).await;
