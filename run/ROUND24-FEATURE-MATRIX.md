@@ -59,38 +59,41 @@ Status legend:
   verification**, **v2 binary UDP codec**, **pre-login mux gate**, **xtcp
   allowUsers precheck/session check**, **HTTP vhost 404**, and **tcpmux
   password-only auth** are present.
-* **New high-confidence gaps found this round (fix status in §10.1):**
-  1. **Official admin API endpoints are absent.** NFRP has its own documented
-     API instead; `/api/serverinfo`, `/api/proxy/{type}`, `/api/v2/users`,
-     `/api/v2/system/info`, client `/api/reload`, `/api/config`,
-     `/api/proxy/{name}/config`, `/api/store/*` all return 404 on NFRP where
-     official returns 200 (probe table in §8).
-  2. **Prometheus metric names/labels differ.** Official exposes
-     `frp_server_{client_counts,proxy_counts,proxy_counts_detailed,connection_counts,traffic_in,traffic_out}`;
-     NFRP exposes aggregate `nfrp_*` only, without per-proxy labels or Go/process
-     metrics. Official dashboards/alerts keyed on `frp_server_*` will show no
-     data.
-  3. **`frpc` configuration hot reload is missing.** NFRP's docs advertise
-     `nfrp-client reload`, but the CLI has no `reload` subcommand, the client
-     web API has no `/api/reload` / `/api/config`, and no runtime config reload
-     exists. Official `frpc reload` (and v0.72's certificate refresh on reload)
-     therefore cannot be used. (NFRP does refresh `https2*` certs lazily when
-     mtime/size changes; see §5.)
-  4. ~~**Visitor xtcp tuning fields are accepted then ignored**~~ — **fixed in
-     round 24** (`r24-xtcp-tuning`, landed in `5b24a05`): `protocol` selects
-     QUIC/KCP (overriding NFRP's `xtcp_transport` when set), `keepTunnelOpen`
-     runs a background keepalive, retries are gated by
-     `maxRetriesAnHour`/`minRetryInterval`, and
-     `natTraversal.disableAssistedAddrs` suppresses official NatHole assisted
-     addresses for visitors and xtcp providers.
-  5. **CLI surface**: official `frpc` has `reload`, single-proxy shortcuts
+* **High-confidence gaps found this round and their current status** (all
+  originally reproduced against the official v0.72.1 binaries; post-fix probes
+  and caveats in §7–§10):
+  1. ~~**Official server admin API absent**~~ — **fixed** in `211a3d5`:
+     `/api/serverinfo`, `/api/proxy/{type}[/{name}]`, `/api/proxies/{name}`,
+     `/api/traffic/{name}`, `/api/clients[/{key}]`, `DELETE /api/proxies`, and
+     `/api/v2/{users,system/info,system/prune,clients/{key},proxies/{name}[/traffic]}`
+     now exist. Caveats: v2 list paths default to NFRP's envelope unless
+     `?format=official`; no per-proxy traffic/timestamps or offline stats;
+     writes require NFRP CSRF headers; see §8.1.
+  2. ~~**Official client admin API absent**~~ — **fixed** in `5b24a05` +
+     `02e5ae2`: `/api/reload`, `/api/config` GET/PUT,
+     `/api/proxy/{name}/config`, `/api/visitor/{name}/config`, and
+     `/api/store/proxies` CRUD; store visitors are GET-only (501 writes). CSRF
+     headers still required; see §8.2.
+  3. ~~**Prometheus `frp_server_*` series absent**~~ — **fixed** in `5e17fdb`:
+     six official frps business series with official names/labels/HELP/TYPE are
+     emitted alongside `nfrp_*` (bounded 8192 per-proxy series, zero-history
+     retention, vhost/visitor attribution). Residual: no Go runtime/process
+     metrics on NFRP server; see §7.4.
+  4. ~~**`frpc` hot reload missing**~~ — **fixed** in `5b24a05`:
+     `nfrp-client reload`, `GET /api/reload`, `/api/config` GET/PUT now exist.
+     Caveats: proxy-set changes rebuild the control session (brief reconnect),
+     strict config is always strict, unchanged `https2*` certs still use lazy
+     mtime refresh, no reload-error status field; see §5 / §8.2.
+  5. ~~**Visitor xtcp tuning fields ignored**~~ — **fixed** in `5b24a05`
+     (`r24-xtcp-tuning`): `protocol` override, `keepTunnelOpen`, retry limiting,
+     `natTraversal.disableAssistedAddrs`; see §3.4.
+  6. **CLI surface**: `frps verify` **fixed** (`1a52f72`); `frpc reload`
+     **fixed** (`5b24a05`). Still absent: single-proxy shortcuts
      (`tcp`/`udp`/`http`/`https`/`tcpmux`/`stcp`/`sudp`/`xtcp`), `nathole`,
-     `completion`; NFRP client has only `verify`/`status`/`stop`. Official-only
-     flags: 24 on frps, 2 on frpc (`--config-dir`, `--strict-config`), per
-     upstream_diff (known `cli/*-official-only-flags` rows; NFRP parses the same
-     settings from TOML). `frps verify` was absent and **was added this round**
-     (`1a52f72`); NFRP's `--check` remains as an extension.
-* **New gaps fixed this round:** (a) official v0.72.1 accepts **JSON and YAML**
+     `completion`, `--config-dir`, `--strict-config`, and 24 official frps
+     flags (config-file equivalents exist; upstream_diff reports known
+     `cli/*-official-only-flags`).
+* **New gaps fixed by this task's own commits:** (a) official v0.72.1 accepts **JSON and YAML**
   config files (`pkg/config/load.go:108-217` detected via extension/content;
   `frps verify -c frps.json|frps.yaml` exits 0). NFRP previously parsed only
   TOML (and legacy INI). Added `serde_norway`-based YAML + `serde_json` JSON
@@ -100,6 +103,12 @@ Status legend:
   (`1a52f72`), mapping to the same check-only path as `--check`, with
   `--allow-unsafe` persistent flag; test
   `official_verify_subcommand_and_check_are_equivalent`.
+* **Remaining report-only gaps:** pre-login error-reply write deadline is not
+  universal; client single-proxy/`nathole`/`completion` commands and
+  `--config-dir`/`--strict-config` flags; no Go runtime/process metrics on the
+  NFRP server `/metrics`; YAML 1.1 vs 1.2 scalar resolution is permissive; and
+  the admin-API compatibility caveats in §8 (envelopes, CSRF headers, zero
+  traffic/timestamps, store visitors).
 * **Known/intentional differences remain** (all pre-existing, see §10):
   `webServer /healthz` returns `ok\n` instead of an empty body (metricsServer
   `/healthz` matches official); `pprof` on non-Unix returns 501 and only
@@ -315,7 +324,7 @@ plugins" counts the 9 bridge plugins.
 | `httpPlugins` ops: `Login`, `NewProxy`, `CloseProxy`, `Ping`, `NewWorkConn`, `NewUserConn` | server calls configured HTTP endpoint; reject / `unchange=false` content replacement | Implemented in `common/src/plugin.rs` (same response model; round 21 malformed-link handling; round 23 bridge framing) |
 | `httpPlugins.tlsVerify` | verify plugin TLS cert | Implemented (`httpc`); default false; SNI/custom CA config |
 | `httpPlugins` 10 s timeout | yes | yes (`common/src/plugin.rs`) |
-| `https2http` / `https2https` cert/key refresh | v0.72 `frpc reload` re-reads unchanged-proxy certs; on failure keeps previous and reports status/log error | NFRP caches inbound TLS by file **mtime+size** and rebuilds lazily on new connections; failure keeps `last_good` and logs warning (`client/src/plugin.rs:227-343`). Differences: (a) NFRP refreshes without reload; (b) no proactive reload; (c) no status field for reload error; (d) only new connections see the new cert (same as official) |
+| `https2http` / `https2https` cert/key refresh | v0.72 `frpc reload` re-reads unchanged-proxy certs; on failure keeps previous and reports status/log error | NFRP now has `nfrp-client reload` / `GET /api/reload` (`5b24a05`). Unchanged-proxy certs remain cached by file **mtime+size** and rebuild lazily on new connections; failure keeps `last_good` and logs a warning (`client/src/plugin.rs:227-343`). Changed proxies are recreated by reload (pick up new cert). Residual differences: no proactive reload-time cert read for unchanged proxies, and no proxy-status field carrying the reload error (log only). Only new connections see a new cert (same as official) |
 | generated self-signed cert (`crtPath=""`) | unchanged on reload | `tls_bridge` generates/reuses in-memory config (test `tls_bridge_without_cert_generates_and_reuses_in_memory_config`) |
 | `https2http` cert used for outbound HTTPS verify? | `https2http` has `trustedCaFile` etc | Implemented |
 | `http2https` / `https2https` HTTP/2 | configurable `enableHTTP2` default true | Implemented; bridge h2 prior-knowledge / TLS via rustls; tests round 10/21 |
@@ -329,9 +338,9 @@ were checked one by one:
 | # | Official change | NFRP status / evidence |
 |---|---|---|
 | 0.72.0-1 | frpc verifies server certs with **system CAs**, optionally combined with `trustedCaFile` | P: `common/src/frp/tls.rs:256-374,699-768`; native roots are combined with file CAs; native failure falls back to file CA only if file valid; tests `official_use_system_ca_*`; validation requires TLS/wss and client-only |
-| 0.72.0-2 | `frpc reload` refreshes `https2http`/`https2https` certs for unchanged proxies, keeps old on failure, reports error in status/logs | Partial: lazy mtime-based refresh + last-good fallback implemented and tested (`tls_bridge_reuses_tls_config_across_connections_and_reloads_on_cert_change`); **no client reload command/API** and **no reload error in status** (G-REPORT #3, #5) |
+| 0.72.0-2 | `frpc reload` refreshes `https2http`/`https2https` certs for unchanged proxies, keeps old on failure, reports error in status/logs | Partial P: `nfrp-client reload` + `/api/reload` now exist (`5b24a05`), and `https2*` uses lazy mtime-based refresh + last-good fallback (`tls_bridge_reuses_tls_config_across_connections_and_reloads_on_cert_change`). Residual: unchanged proxies are not proactively re-read at reload time (new connection triggers the cache check), and reload errors are logged but not surfaced in proxy status |
 | 0.72.0-3 | `metricsServer` added to frps **and frpc**: separate listener for `/healthz`, `/metrics`, optional pprof; defaults 127.0.0.1; disabled unless port set; own credentials/TLS; frps serves business metrics without `enablePrometheus`; frpc runtime metrics only; deprecated webServer endpoints | P: probe §7. `common/src/metrics_http.rs`, server `serve/startup.rs:1109-1132`, client `main.rs:448-485`; auth/TLS/pprof tests; `--check` validates TLS |
-| 0.72.0-4 | frpc reload changes not lost during reconnect; config source updates with control handoff | N/A — client reload absent (G-REPORT #3); reconnect state/proxy table handling tested separately |
+| 0.72.0-4 | frpc reload changes not lost during reconnect; config source updates with control handoff | P*: reload is applied in the client main loop, updates the pending proxy table even while disconnected, and rebuilds the control session on proxy-set changes (`client/src/reload.rs`). This is a full-session rebuild (brief reconnect) rather than official's selective control handoff; unchanged proxies keep their state where possible. Tests in `client/src/reload.rs` |
 | 0.72.0-5 | yamux busy-loop / blocked-write close fixes | Rust yamux 0.13 vs Go fatedier/yamux 0.3.1: cannot map one-to-one; NFRP mux has its own keepalive/watchdog/stream cap tests (round 21/23). No direct repro of upstream Go bug in NFRP |
 | 0.72.0-6 | frps closes replaced/failed control session mux context immediately | P*: NFRP mux session lifecycle / control replacement tests round 21–23; server control channel is per-session |
 | 0.72.0-7 | xlog prefix data race | Rust `tracing` has no shared mutable prefix; NFRP log fields safe; round 21 log sanitization |
@@ -431,7 +440,7 @@ without Basic Auth; results identical unless noted:
 |---|---|---|---|
 | `GET /healthz` anonymous | 200, empty body, no Content-Type | 200, empty body, `text/plain; charset=utf-8` | P (status/body empty; header extra benign) |
 | `GET /metrics` no auth | 401 `Unauthorized` | 401 `Unauthorized` | P |
-| `GET /metrics` auth | 200; `frp_server_client_counts` + Go runtime/process metrics | 200; `nfrp_*` aggregate metrics | **G-REPORT** metric names/labels |
+| `GET /metrics` auth | 200; `frp_server_*` business + Go runtime/process metrics | 200; `frp_server_*` business + `nfrp_*` extra metrics | P for business series (`5e17fdb`); Go/process runtime series still absent (D) |
 | `GET /` `/api/status` (any auth) | 404 | 404 | P (metricsServer has no dashboard/API) |
 | `GET /debug/pprof/` no auth / auth | 401 / 200 HTML | 401 / 200 HTML | P status |
 | `GET /debug/pprof` (no slash) | 404 | 404 | P |
@@ -450,7 +459,7 @@ Both also implement Basic Auth for one-sided credentials (password-only) and
 | Endpoint | Official v0.72.1 | NFRP |
 |---|---|---|
 | `GET /healthz` | 200 empty | 200 `ok\n`; headers `text/plain`; NFRP also exposes `/api/healthz` |
-| `GET /metrics` with `enablePrometheus = true` | 200 `frp_server_*` + Go/process metrics | 200 `nfrp_*` aggregate metrics |
+| `GET /metrics` with `enablePrometheus = true` | 200 `frp_server_*` + Go/process metrics | 200 `frp_server_*` + `nfrp_*` metrics |
 | `GET /metrics` without flag | 404 (`404 page not found`) | 404 with hint text `enablePrometheus = true` |
 | `/api/status` etc | official server API (see §8) | custom API (see §8) |
 
@@ -475,7 +484,7 @@ business metrics (`client/src/runtime_metrics.rs`).
 | unhealthy → CloseProxy; recovered → NewProxy; health state per generation | yes | P; round 10/15/16/21 health race fixes; `r24-alias-remove-health` in progress |
 | status in client web | official `/api/status` per-proxy | NFRP `/api/status` `healthy` field |
 
-### 7.4 Prometheus metric gap — exact evidence
+### 7.4 Prometheus metric parity (was G5; fixed in `5e17fdb`)
 
 Official `server/metrics` probe (with `enablePrometheus=true`):
 `frp_server_client_counts`, `frp_server_proxy_counts` (`type`),
@@ -484,7 +493,7 @@ Official `server/metrics` probe (with `enablePrometheus=true`):
 plus Go/process/promhttp metrics. Source:
 `pkg/metrics/prometheus/server.go:54-145`.
 
-NFRP `GET /metrics` probe (with `enablePrometheus=true`):
+NFRP `GET /metrics` probe **before** `5e17fdb` (with `enablePrometheus=true`):
 `nfrp_clients_total`, `nfrp_clients_rejected`, `nfrp_proxies_total`,
 `nfrp_proxy_failures`, `nfrp_conns_total`, `nfrp_conns_rejected`,
 `nfrp_bytes_up_total`, `nfrp_bytes_down_total`, `nfrp_http_requests_total`,
@@ -493,62 +502,129 @@ NFRP `GET /metrics` probe (with `enablePrometheus=true`):
 `nfrp_clients_active`, `nfrp_proxies_active`, `nfrp_conns_active`,
 `nfrp_uptime_seconds`.
 
-No `frp_server_*` series, no per-proxy `name`/`type` labels, no Go
-`go_memstats_*`/`process_*` (server). NFRP's aggregate counters are not
-expressible as official per-proxy series without adding per-proxy traffic/counter
-tracking; this is a **report-only gap**. If dashboards must work, either alias
-the six names (needs per-proxy labels) or document the NFRP names.
+After `5e17fdb`, NFRP emits the same six official frps business series with the
+official names / HELP / TYPE / label order alongside the old `nfrp_*` metrics:
+
+* `frp_server_client_counts` = current online clients;
+* `frp_server_proxy_counts{type}` = current proxy count by type;
+* `frp_server_proxy_counts_detailed{name,type}` = current 0/1 per proxy (label
+  series retained at 0 after close, bounded to 8192 entries with LRU over idle
+  labels);
+* `frp_server_connection_counts{name,type}`;
+* `frp_server_traffic_in{name,type}` / `frp_server_traffic_out{name,type}`.
+
+Values derive from the registry's live counters; vhost/visitor traffic and
+connections are attributed to per-proxy labels, HTTP vhost traffic is counted,
+and `proxies_active` now decrements for non-port proxies on close/admin remove.
+Both `/metrics` paths (`webServer` and `metricsServer`) call
+`registry.metrics_snapshot()`. Evidence:
+`server/src/observability.rs:81-190,575-780,1085-1230`; tests
+`official_frp_server_metrics_use_official_names_labels_and_values`,
+`official_empty_vectors_emit_no_family_like_go_client`; post-fix live probe:
+`/metrics` contains `frp_server_client_counts 0` when no clients.
+
+Residual: NFRP server `/metrics` has **no Go runtime/process/promhttp series**
+(`go_gc_*`, `go_memstats_*`, `go_goroutines`, `go_info`, `process_*`,
+`promhttp_metric_handler_requests_*`), which official's scrape also contains.
+An official dashboard that uses only the six `frp_server_*` series now works;
+one that relies on Go/process series does not. Per-proxy traffic is a single
+cumulative series set (no daily date buckets; official admin API traffic dates
+are zero/empty — see §8).
 
 ## 8. Admin / management API matrix
 
 Official routes: `server/api_router.go:27-70` and `client/api_router.go:27-70`.
 NFRP routes: server `server/src/dashboard.rs` + `server/src/api_v2.rs`; client
-`client/src/web.rs:739-790`.
+`client/src/web.rs:739-860` (official-compatible handlers at `:749-848`).
 
-### 8.1 Server admin API
+### 8.1 Server admin API (fixed in `211a3d5`; caveats below)
 
-| Official v0.72.1 route | Official probe | NFRP probe | NFRP equivalent / gap |
+Official v0.72.1 routes are now dispatched ahead of the NFRP-native routes by
+`server/src/api_v2.rs:1029-1115` (`route_official`), after the same Basic Auth /
+CSRF / loopback-Host gates as the NFRP dashboard
+(`server/src/dashboard.rs:479-530`). The pre-fix probe (in
+`probe-metrics/`, preserved in this report) showed NFRP returning 404 for every
+official route while official returned 200; the **post-fix** probe at
+127.0.0.1:17601 returned:
+
+| Official v0.72.1 route | Official pre-fix probe | NFRP post-fix probe (`211a3d5`) | Status / caveat |
 |---|---|---|---|
-| `GET /healthz` (anonymous) | 200 empty | 200 `ok\n` | Present; body differs |
-| `GET /metrics` (`enablePrometheus`) | 200 | 200 | Present; metric names differ |
-| `GET /api/serverinfo` | 200 JSON (version/bindPort/.../clientCounts/proxyTypeCount) | **404** | No equivalent; custom `/api/status` has different shape |
-| `GET /api/proxy/{type}` | 200 `{"proxies":[]}` | **404** | No equivalent |
-| `GET /api/proxy/{type}/{name}` | 200 | **404** | No equivalent |
-| `GET /api/proxies/{name}` | 200 | **404** | No equivalent |
-| `GET /api/traffic/{name}` | 200 | **404** | No equivalent |
-| `GET /api/clients` | 200 | **404** | Custom `/api/v2/clients` differs |
-| `GET /api/clients/{key}` | 200 | **404** | No equivalent |
-| `DELETE /api/proxies` | yes | **404** | Custom `/api/proxies/remove` POST |
-| `GET /api/v2/users`, `/api/v2/system/info`, `POST /api/v2/system/prune` | 200 | **404** | `/api/v2/status` etc are custom |
-| `GET /api/v2/clients[/{key}]`, `/api/v2/proxies[/{name}[/traffic]]` | 200 | **404** | Custom `/api/v2/clients`, `/api/v2/proxies`, `/api/v2/visitors`, `/api/v2/ports`, `/api/v2/audit` with different envelope |
+| `GET /healthz` (anonymous) | 200 empty | 200 `ok\n` | functional parity; body differs (documented) |
+| `GET /metrics` (`enablePrometheus`) | 200 business + Go runtime | 200 `frp_server_*` + `nfrp_*` | business parity `5e17fdb`; no Go runtime (see §7.4) |
+| `GET /api/serverinfo` | 200 JSON | **200** `{"bindPort":17600,"clientCounts":0,...,"version":"0.72.1",...}` | P; values reflect NFRP effective config/defaults (probe: `maxPoolCount=0`, `heartbeatTimeout=90` vs official `5`/`-1` under default tcpMux). |
+| `GET /api/proxy/tcp` | 200 `{"proxies":[]}` | **200** `{"proxies":[]}` | P; traffic fields are zero/empty (no per-proxy history) |
+| `GET /api/proxy/{type}/{name}`, `GET /api/proxies/{name}` | 200/404 | **implemented** (official v1 envelope) | P; tests cover encodings/unknown names |
+| `GET /api/traffic/{name}` | 200 | **implemented**, totals from cumulative bytes | P for shape; per-proxy traffic/dates are zero/empty (no daily history; UTC dates) |
+| `GET /api/clients`, `GET /api/clients/{key}` | 200 | **implemented**; filters `user`/`clientId`/`runId`/`status` | P for online clients; `status=offline` matches none (no offline proxy/client store; total = online count) |
+| `DELETE /api/proxies?status=offline` | 200 | **implemented**; requires CSRF header; returns `{"Code":200,"Msg":"success"}` | P shape; `cleared` is 0 (no offline proxies) |
+| `GET /api/v2/users`, `GET /api/v2/system/info` | 200 official envelope | **200** official envelope | P |
+| `POST /api/v2/system/prune` | 200/400 | **implemented** (`?type=offline_proxies`); requires CSRF header; `cleared` 0 | P shape / zero stats |
+| `GET /api/v2/clients/{key}`, `GET /api/v2/proxies/{name}`, `GET /api/v2/proxies/{name}/traffic` | 200 | **implemented** official item shape | P shape; traffic zero/empty |
+| `GET /api/v2/clients`, `GET /api/v2/proxies` | 200 official `{code,msg,data}` | **200** NFRP `{api,data,pagination}` by default; `?format=official` (or `?envelope=official`) returns official `{code,msg,data}` | **Caveat:** official SDKs that do not send `format=official` get the NFRP envelope on the two list routes |
+| NFRP-native routes (`/api/status`, `/api/v2/status`, `/api/v2/visitors`, `/api/v2/ports`, `/api/v2/audit`, `POST /api/proxies/add|remove`, `POST /api/clients/kick`) | no official equivalents | unchanged | NFRP extensions; `POST /api/proxies/add` still works after official dispatch |
 
-Observed official `/api/serverinfo`: `{"version":"0.72.1","bindPort":17600,...,"totalTrafficIn":0,"totalTrafficOut":0,"curConns":0,"clientCounts":0,"proxyTypeCount":{}}`.
-Observed NFRP `/api/status`: `{"clients":[],"limits":{...},"status":{...},"proxies":[...],...}`.
-Observed NFRP `/api/v2/users`: 404 JSON
-`{"api":"v2","error":{"code":"not_found","message":"API v2 里没有 /api/v2/users（可用：...）"}}`.
-The NFRP custom API is documented in `docs/assets/pages.js` "HTTP API" and works
-with its own dashboard; the official API is not aliased. **Report-only gap**.
+Post-fix probe lines (exact): `/api/serverinfo` 200 len=302;
+`/api/proxy/tcp` 200 `{"proxies":[]}`; `/api/clients` 200 `[]`;
+`/api/v2/users` 200 `{"code":200,"data":{"items":[],"page":1,"pageSize":50,"total":0},"msg":"success"}`;
+`/api/v2/system/info` 200; `/api/v2/clients?format=official` 200 official
+envelope; `/api/v2/clients?all=1` 200 NFRP
+`{"api":"v2","data":[],"pagination":{...}}`; `/api/status` remains the NFRP
+schema. The old pre-fix NFRP 404 bodies (`{"api":"v2","error":...}`) in the
+earlier probe are historical evidence of the gap; they are no longer the
+current response.
 
-### 8.2 Client admin API
+Additional caveats from the implementation:
 
-| Official v0.72.1 route | Official probe | NFRP probe | NFRP equivalent / gap |
-|---|---|---|---|
-| `GET /healthz` | 200 empty | 200 `ok` | present; body differs; NFRP also `/api/healthz` |
-| `GET /api/status` | 200 JSON (official schema) | 200 custom JSON `{"data":{...}}` | present, different schema |
-| `GET /api/reload` | **200** (empty) | **404** | Missing; no client reload |
-| `GET /api/config` | 200 raw config text | **404** | Missing |
-| `PUT /api/config` | yes | **404** | Missing |
-| `GET /api/proxy/{name}/config` | 200/404 official envelope | **404** | Missing |
-| `GET /api/visitor/{name}/config` | official | **404** | Missing |
-| `GET/POST /api/store/proxies[/{name}]`, visitors | present only if store source | **404** | NFRP has its own `/api/proxies[/add|remove]`; no visitor/store management HTTP |
-| `POST /api/stop` | 200 | 403 without `X-Nfrp-Client: 1`, 200 with | present; NFRP CSRF hardening documented |
-| `GET /api/proxies`, `POST /api/proxies/add|remove` | no official equivalents | 200 | NFRP extension |
+* **CSRF headers**: official-style POST/DELETE writes (`POST /api/v2/system/prune`,
+  `DELETE /api/proxies`, and the existing NFRP write routes) require
+  `X-Nfrp-Csrf: 1` (and same-origin `Origin` when present), not sent by official
+  frp clients/SDKs. The dashboard/curl with the header works.
+* **No per-proxy traffic/timestamps or offline stats**: traffic in responses is
+  zero/empty (due to missing history) and traffic dates are UTC; totals are
+  cumulative `bytes_up`/`bytes_down`, not daily buckets; `cleared`/offline
+  totals are 0; `/api/v2/clients` & `/api/v2/proxies` default envelope differs.
 
-Client probe used `probe-client-api/`: official `frpc` returned 200 for
-`/api/reload`, `/api/config`, `/api/proxy/demo/config` (404 proxy not found on
-that route because official status empty) and `/api/store/proxies` 404 (store
-not configured); NFRP returned 404 for all four. `/api/status` official was `{}`
-while disconnected; NFRP returns its full connection/proxy state.
+### 8.2 Client admin API (fixed in `5b24a05` + `02e5ae2`; caveats below)
+
+The pre-fix probe (in `probe-client-api/`) showed NFRP 404 for `/api/reload`,
+`/api/config`, `/api/proxy/demo/config`, `/api/store/proxies`; official `frpc`
+returned 200/404 according to state. After `5b24a05` + `02e5ae2`, a post-fix
+probe at 127.0.0.1:17631 returned:
+
+| Official v0.72.1 route | NFRP post-fix probe | Status / caveat |
+|---|---|---|
+| `GET /healthz` | 200 `ok` | functional; body differs; NFRP also `/api/healthz` |
+| `GET /api/status` | 200 custom NFRP JSON | **unchanged custom schema**; official's `/api/status` is a different shape (see G9) |
+| `GET /api/reload` | **200 empty** | P; reloads config of the running process, works even while disconnected; error official envelope (400 invalid / 500 apply); `strictConfig` parsed but NFRP is always strict |
+| `GET /api/config` | **200** raw config text (259 bytes in probe) | P; reads the startup `-c` file |
+| `PUT /api/config` | **implemented** (200 empty; writes file only, no auto reload; empty body 400) | P; requires `X-Nfrp-Client: 1` CSRF header; official SDK does not send it |
+| `GET /api/proxy/{name}/config` | **200** official proxy-definition JSON (`{"name":"demo","tcp":{...}}`); unknown 404 official envelope | P; probe `demo` 200 |
+| `GET /api/visitor/{name}/config` | **implemented**; current reloaded visitor snapshot | P |
+| `GET /api/store/proxies`, `GET/POST/PUT/DELETE /api/store/proxies/{name}` | **implemented** when `[store] path` enabled; with store disabled probe returned official `{"Code":404,"Msg":"store disabled: ..."}` | P for store proxies; writes require `X-Nfrp-Client: 1` |
+| `GET /api/store/visitors`, `GET /api/store/visitors/{name}` | store disabled: 404 official envelope; store enabled: empty list / 404 detail | **Caveat:** NFRP store persists proxies only; visitor store is not implemented |
+| `POST/PUT/DELETE /api/store/visitors*` | **501** official error envelope (`store visitors API is not supported by NFRP`) | Caveat; GET list/detail available only when store enabled |
+| `POST /api/stop` | 403 without `X-Nfrp-Client: 1`, 200 with | existing NFRP CSRF hardening; official clients/SDKs do not send the header |
+| NFRP-native `/api/proxies`, `POST /api/proxies/add|remove` | 200 | NFRP extension; still present |
+
+Client probe output (post-fix): `GET /api/reload` 200 len=0;
+`GET /api/config` 200 text/plain len=259; `GET /api/proxy/demo/config` 200
+len=271; `GET /api/store/proxies` (store disabled) 404
+`{"Code":404,"Msg":"store disabled: store API is disabled"}`;
+`POST /api/store/visitors` 501
+`{"Code":501,"Msg":"store visitors API is not supported by NFRP (only proxies are stored)"}`.
+
+Reload semantics/caveats (from `client/src/reload.rs` header):
+* Only proxies / visitors / `start` are applied; global parameters keep their
+  startup values. Validation failure rejects the whole reload and old config
+  stays active. Changes are applied in the client main loop, including while
+  disconnected.
+* Changing the proxy set rebuilds the control connection (brief reconnect)
+  rather than official's selective proxy restart/control handoff. Unchanged
+  proxies keep state where possible.
+* Unknown config fields are always strict, even if `strictConfig=false`.
+* Unchanged `https2http`/`https2https` proxies still refresh certs lazily via
+  mtime+size cache on new connections; reload does not proactively re-read them
+  and does not surface reload cert errors in proxy status (logs only).
 
 ## 9. SSH gateway, TLS and NAT traversal
 
@@ -595,19 +671,19 @@ while disconnected; NFRP returns its full connection/proxy state.
 
 ## 10. Gap ledger, known divergences, caveats
 
-### 10.1 New gaps found this round
+### 10.1 New gaps found this round and resolution
 
 | ID | Gap | Severity | Evidence | Action |
 |---|---|---|---|---|
 | G1 | NFRP rejected official JSON/YAML config files | High for config compatibility | `probe-formats/`: official `frps verify -c frps.json`/`.yaml` exit 0; NFRP pre-fix `toml error: TOML parse error at line 1, column 1` | **Fixed** in `746e9f7`, 5 tests + `includes` + CLI verify probes |
-| G2 | Official server admin API absent (`/api/serverinfo`, `/api/proxy/*`, `/api/v2/users`, `/api/v2/system/info`, `/api/v2/clients`, `/api/v2/proxies`) | High for tooling compatibility | Official probe 200; NFRP 404 (see §8.1) | Report-only; custom NFRP API works and is documented |
-| G3 | Official client admin API absent (`/api/reload`, `/api/config`, `/api/proxy/{name}/config`, `/api/store/*`) | High for tooling + reload | Official probe 200/404 according to state; NFRP 404 (see §8.2) | Report-only; tied to G4 |
-| G4 | `frpc` hot reload missing; docs advertise `nfrp-client reload` but CLI has no `reload` subcommand; no runtime reload/cert refresh status | High feature gap | `nfrp-client --help` commands = verify/status/stop; `nfrp-client reload --help` → `error: unrecognized subcommand 'reload'`; `docs/assets/pages.js` CLI table lists `nfrp-client reload`; upstream `client/api_router.go:36-39`, `client/service.go` | Report-only; NFRP still lazily refreshes `https2*` certs on mtime |
-| G5 | Official Prometheus series names/labels (`frp_server_*`) not exposed; NFRP emits only `nfrp_*` aggregate | Medium/High for dashboards | `/metrics` probes both sides (§7.4) | Report-only; needs per-proxy counters |
+| G2 | Official server admin API absent (`/api/serverinfo`, `/api/proxy/*`, `/api/v2/users`, `/api/v2/system/info`, `/api/v2/clients`, `/api/v2/proxies`) | High for tooling compatibility | Pre-fix: official 200, NFRP 404 (§8.1). Post-fix probe: `/api/serverinfo`, `/api/proxy/tcp`, `/api/clients`, `/api/v2/users`, `/api/v2/system/info` all 200 | **Fixed** in `211a3d5` (`feat: round 24 add official server admin API compatibility`); caveats: v2 list envelope defaults to NFRP unless `?format=official`, zero traffic/timestamps/offline stats, CSRF header required — see §8.1 |
+| G3 | Official client admin API absent (`/api/reload`, `/api/config`, `/api/proxy/{name}/config`, `/api/store/*`) | High for tooling + reload | Pre-fix: official 200/404, NFRP 404 (§8.2). Post-fix probe: `/api/reload` 200, `/api/config` 200, `/api/proxy/demo/config` 200, store disabled 404 official envelope, visitor store write 501 | **Fixed** in `5b24a05` + `02e5ae2`; caveats: CSRF headers for writes, store visitors GET-only (501 writes), no auto-reload on `PUT /api/config`, `/api/status` schema unchanged — see §8.2 |
+| G4 | `frpc` hot reload missing; docs advertise `nfrp-client reload` but CLI has no `reload` subcommand; no runtime reload/cert refresh status | High feature gap | Pre-fix `nfrp-client --help` had only verify/status/stop. Now `nfrp-client reload` parses; `GET /api/reload` 200; `GET /api/config` 200; reload hooks in `client/src/reload.rs` / main loop | **Fixed** in `5b24a05`. Caveats: proxy-set changes rebuild control session; strict always; unchanged `https2*` certs use lazy mtime cache and reload cert errors are log-only (no status field) |
+| G5 | Official Prometheus series names/labels (`frp_server_*`) not exposed; NFRP emits only `nfrp_*` aggregate | Medium/High for dashboards | Pre-fix `/metrics` probe had only `nfrp_*`; post-fix has `frp_server_*` six business series (§7.4) | **Fixed** in `5e17fdb`: official names/labels/HELP/TYPE + nfrp_*; tests and post-fix probe. Residual: no Go/process runtime metrics on NFRP server |
 | G6 | Visitor xtcp tuning fields ignored (`protocol`, `keepTunnelOpen`, `maxRetriesAnHour`, `minRetryInterval`, `natTraversal.disableAssistedAddrs`) | Medium | NFRP source comments + normalize code (`frp_config.rs`); official `pkg/config/v1/visitor.go:143-166`, `pkg/nathole/controller.go` | **Fixed** in `5b24a05` (`r24-xtcp-tuning`): protocol override, proactive keepalive, official token-bucket retry limiting, and assisted-address gating for visitor + provider; tests cover defaults/retention, QUIC/KCP override, retry bucket, proactive keepalive, and assisted filtering |
-| G7 | CLI: frpc single-proxy commands, `nathole`, `completion` absent; `--config-dir`, `--strict-config` absent; 24 official frps flags absent. (`frps verify` subcommand was absent; fixed in `1a52f72`) | Low/Medium (config-file equivalents exist) | `upstream_diff --only cli`: pass 14 / known 14 / diff 0; `--help` probes; official-only-flags rows; `nfrp-server verify -c frps.json` passes after fix | **`frps verify` fixed** `1a52f72`; remaining report-only |
+| G7 | CLI: frpc single-proxy commands, `nathole`, `completion` absent; `--config-dir`, `--strict-config` absent; 24 official frps flags absent. (`frps verify` fixed `1a52f72`; `frpc reload` fixed `5b24a05`) | Low/Medium (config-file equivalents exist) | `upstream_diff --only cli`: pass 14 / known 14 / diff 0; `--help` probes; official-only-flags rows; `nfrp-server verify -c frps.json` passes after fix; `nfrp-client --help` now lists `reload` | **`frps verify` + `frpc reload` fixed**; remaining report-only |
 | G8 | Prelogin error-reply write bound incomplete: only `START_WORK_CONN_ERROR_TIMEOUT` path has timeout; `reject_with` / invalid `NewWorkConn` reply writes have no explicit write deadline | Low | `server/src/serve/work.rs:124` has timeout; `work.rs:432-438` and invalid work-conn writes in `serve/conn.rs`/`work.rs` not wrapped | Report; no exploit demonstrated, upstream v0.72.1 added `connWriteTimeout` for all pre-login replies |
-| G9 | Official `frpc` web/admin body schemas differ (`/api/status` official `{}` vs NFRP custom envelope) | Medium (covered by G2/G3) | §8.2 | Report; NFRP schema is its own documented API |
+| G9 | Official admin API compatibility caveats remain: v2 list routes default to NFRP envelope unless `?format=official`; `/api/status` still NFRP schema; per-proxy traffic/timestamps zero/empty; offline stats `cleared=0`; totals cumulative not daily; CSRF headers required on writes; store visitors not persisted | Medium (partial compatibility) | Post-fix probes and source in §8; `client/src/reload.rs` header; `server/src/api_v2.rs` envelope dispatch | Report-only caveats; item routes and official business flows work, but arbitrary official dashboards/SDKs need the above adaptations |
 | G10 | YAML 1.1 vs 1.2 scalar resolution: NFRP accepts unquoted `name: y` as string; official Go YAML rejects it as bool | Low (permissive) | `probe-formats/frpc.yaml`: NFRP verify passes `[y]`; official `frpc verify` errors `cannot unmarshal bool into ... name` | Report; quote ambiguous YAML scalars |
 
 ### 10.2 Existing / intentional divergences (not new)
@@ -648,11 +724,13 @@ while disconnected; NFRP returns its full connection/proxy state.
 * **NFRP-only config/behavior**: NLink v1 (`[nlink]`, extension frames and
   preamble), `p2p_port`/private P2P rendezvous, `xtcp_transport`, `lbPolicy`
   (`leastconn`), `[acl]`, `[[roles]]`, `[audit]`, `[limits]`, `websocket` block,
-  `verifyServerCert` alias, `allow_insecure_*` escape hatches, dashboard API v2
-  custom shape, multiple new metrics.
-* **Admin write endpoints** are POST-only custom paths; NFRP dashboard v2
-  requires explicit enumeration on list endpoints (`?all=1` / page), an NFRP
-  hardening choice, not official behavior.
+  `verifyServerCert` alias, `allow_insecure_*` escape hatches, custom NFRP API
+  paths and multiple new `nfrp_*` metrics.
+* **Admin API compatibility mode**: NFRP now serves both its native dashboard
+  API and official-compatible routes. Native v2 list endpoints still require
+  explicit enumeration (`?all=1` / page) and return the NFRP envelope by default;
+  official-compatible list shape requires `?format=official`. Write endpoints
+  retain NFRP CSRF headers. See G9 / §8 for the residual caveats.
 
 ### 10.3 Verification caveats
 
@@ -672,34 +750,43 @@ while disconnected; NFRP returns its full connection/proxy state.
   reports 0 vulnerabilities / 1 allowed chrono warning after that commit.
 * `upstream_diff.py` CLI comparison printed `diff 0 / fail 0` but marks
   official-only flags and NFRP extension flags as `ok/known` without checking
-  subcommands (`verify`, `reload`, single-proxy commands); those were separately
-  probed here.
+  subcommands (`verify`, `reload`, single-proxy commands); `verify`/`reload`
+  were separately probed here. The comparison was run before the final
+  `frpc reload` commit; `nfrp-client --help` post-fix lists `reload`, and
+  `upstream_diff --only cli` still reports pass 14 / known 14 / diff 0 for flags.
 * No source-level feature can prove all edge behavior; rows marked `P*` are
   source/test inspection, not exhaustive live differential proof. The live
   probes cover metricsServer, webServer, client admin API, config formats and
   CLI help.
 * This report checks behavior of **official v0.72.1** and NFRP at the commits
-  above. Round 24 parallel work (`r24-verify-validators`, `r24-alias-remove-health`,
-  `r24-relay-perf`, etc.) was in the working tree during the build/tests; the
-  matrix's own code commits are `746e9f7` and `1a52f72`, and the final hand-off
-  hash is in the lead's merge commit.
+  above. The post-fix admin API/client API/metrics probes were run against the
+  rebuilt `C:/t-frp/debug` binaries at 19:19–19:22 on 2026-12-18; pre-fix probe
+  outputs remain in the report as historical evidence. The matrix's own code
+  commits are `746e9f7` and `1a52f72`; the admin API, metrics, reload and xtcp
+  tuning implementations are later Round 24 commits (`211a3d5`, `5b24a05`,
+  `02e5ae2`, `5e17fdb`, `c347629`). The final hand-off hash is in the lead's
+  merge commit.
 
 ### 10.4 Suggested follow-ups (report-only gaps)
 
-1. Implement official server/client admin API adapters (or at least
-   `/api/serverinfo`, `/api/proxy/{type}`, `/api/traffic/{name}`, `/api/clients`,
-   and client `/api/reload` + `/api/config`). This is the largest compatibility
-   surface still missing for third-party frp dashboards/automation.
-2. Alias official Prometheus series (`frp_server_*`) — needs per-proxy counters
-   and labels, or document a migration table.
-3. Add `frpc reload` (and optionally `/api/config`), honoring v0.72 cert refresh
-   and per-proxy status error reporting (`ReloadError`), plus visitor reload.
+1. Harden the newly added official admin API compatibility: decide whether
+   `/api/v2/clients` and `/api/v2/proxies` should default to the official
+   envelope for official callers, add per-proxy traffic/timestamps/offline
+   stats, and document CSRF headers for official SDKs. Store visitor persistence
+   remains a 501 write path.
+2. Add server Go/process/promhttp metric families (or document the subset) so
+   official `/metrics` scrapes that use runtime metrics work unchanged.
+3. Improve reload parity: proactively re-read unchanged `https2*` certs at
+   reload time and surface cert reload errors in proxy status (`ReloadError`),
+   and consider selective control handoff instead of rebuilding the control
+   session on proxy-set changes; `strictConfig=false` remains strict.
 4. ~~Wire `VisitorConfig.protocol`/`keepTunnelOpen`/retry fields or explicitly
    document as no-op; same for `natTraversal.disableAssistedAddrs`.~~
    **Implemented** in round 24 (`r24-xtcp-tuning`, `5b24a05`).
-5. Add client single-proxy CLI shortcuts / `reload` / `nathole` if CLI parity
-   is desired; `--config-dir` / `--strict-config` can be mapped or documented.
-   (`frps verify` already added in `1a52f72`.)
+5. Add client single-proxy CLI shortcuts / `nathole` / `completion` and
+   `--config-dir` / `--strict-config` if CLI parity is desired; 24 official
+   frps flags remain aliases to TOML settings. (`frps verify` added in
+   `1a52f72`; `frpc reload` added in `5b24a05`.)
 6. Bound pre-login error reply writes with a `connWriteTimeout` equivalent to
    v0.72.1.
 
@@ -711,6 +798,17 @@ while disconnected; NFRP returns its full connection/proxy state.
   (`feat: round 24 support official JSON/YAML config formats`).
 * `frps verify` subcommand: `1a52f72c20d34d99ee90aec39abdd4565204460d`
   (`feat: round 24 add official frps verify subcommand`).
+* Official server admin API: `211a3d52fcc29a5587db427a1aee48cc3a3ceff4`
+  (`feat: round 24 add official server admin API compatibility`).
+* Official `frp_server_*` Prometheus metrics: `5e17fdb1b96527b5372cef9c8218e88a87bdad41`
+  (`feat: round 24 expose official frp_server Prometheus metrics`).
+* Client `nfrp-client reload` + `/api/reload` + `/api/config` + xtcp tuning:
+  `5b24a056fff99aba1dce49629d6346059a996ca7`
+  (`feat: round 24 add nfrp-client reload and client config admin API`).
+* Client visitor/store admin APIs: `02e5ae2f18ccfd54af064d0d8aa60a8490349a0b`
+  (`feat: round 24 add official client visitor and store admin APIs`).
+* Matrix xtcp update by `r24-xtcp-tuning`: `c347629452ceccfb78de95de900e44d4216ed5bd`
+  (`docs: round 24 mark xtcp visitor tuning implemented`).
 * Dependency lock/vet sync (serde_norway, rustix): `5ef4fc18b55005c39173560bec29675cddd29f5e`
   (`fix: round 24 bump rustix to 1.1.6 and gate cargo-audit warnings`) on top of
   `746e9f7`; includes `Cargo.lock` + `supply-chain/config.toml`.
