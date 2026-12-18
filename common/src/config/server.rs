@@ -710,7 +710,15 @@ pub struct ServerConfig {
     ///
     /// 与官方 frp 的默认值不同：官方**完全不校验**。对需要与
     ///   时钟严重不准的官方客户端互通的场景，把它设为 0 即可。
-    #[serde(default = "default_max_clock_skew")]
+    ///
+    /// # 配置键两种写法都认
+    ///
+    /// 文档与 `check_freshness` 的报错文案写的是 `maxClockSkewSecs`，这里通过
+    /// `alias` 接受；NFrp 原生的 `max_clock_skew_secs` 继续有效。TOML 里两种
+    /// 写法同时出现时由 `frp_config::normalize_server` 按「原生键优先」把
+    /// camelCase 折叠到 snake_case（不撞 serde 的 duplicate field）。直接经
+    /// serde（例如 JSON）解码时，两个键同时出现则会报 duplicate field。
+    #[serde(default = "default_max_clock_skew", alias = "maxClockSkewSecs")]
     pub max_clock_skew_secs: u64,
     /// 是否监听配置文件变化并自动重载可动态生效的字段。
     #[serde(default)]

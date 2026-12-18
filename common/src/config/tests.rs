@@ -1621,3 +1621,93 @@ subnet = "100.86.0.0/24"
     assert_eq!(cfg.vnet_listen_port(), Some(7501));
     assert!(cfg.vnet_enabled());
 }
+
+// ---------------------------------------------------------------------------
+// maxClockSkewSecs / max_clock_skew_secs（Round 21 auth-token）
+// ---------------------------------------------------------------------------
+
+/// 文档与 `check_freshness` 的报错文案写的是 `maxClockSkewSecs`，而 serde 字段
+/// 名是 snake_case。两种写法都必须能通过 `--check` 同一条解析路径，并且真的
+/// 落到登录时间窗口上（`0` = 关闭校验，不写 = 默认 ±300 秒）。
+#[test]
+fn max_clock_skew_secs_的文档写法与原生写法都生效() {
+    assert_eq!(
+        parse_server_toml("bindPort = 7000\n")
+            .unwrap()
+            .max_clock_skew_secs,
+        300,
+        "不写时默认 ±300 秒"
+    );
+
+    // 文档/报错文案里的 camelCase（`--check` 走 parse_server -> toml 路径）
+    let camel = parse_server("bindPort = 7000\nmaxClockSkewSecs = 0\n")
+        .expect("文档里的 maxClockSkewSecs 必须能解析（0 是逃生开关）");
+    assert_eq!(camel.max_clock_skew_secs, 0);
+    assert!(
+        camel.unsupported_fields.is_empty(),
+        "maxClockSkewSecs 已实现，不该被报未实现：{:?}",
+        camel.unsupported_fields
+    );
+
+    let camel = parse_server_toml("bindPort = 7000\nmaxClockSkewSecs = 900\n").unwrap();
+    assert_eq!(camel.max_clock_skew_secs, 900);
+
+    // NFRp 原生 snake_case 继续有效
+    let snake = parse_server_toml("bindPort = 7000\nmax_clock_skew_secs = 600\n").unwrap();
+    assert_eq!(snake.max_clock_skew_secs, 600);
+
+    // 官方 Go 解码按 ASCII 大小写折叠：大小写变体也要认。
+    for key in [
+        "MaxClockSkewSecs",
+        "MAXCLOCKSKEWSECS",
+        "MAX_CLOCK_SKEW_SECS",
+    ] {
+        let text = format!("bindPort = 7000\n{key} = 120\n");
+        let cfg = parse_server_toml(&text).unwrap_or_else(|e| panic!("{key} 应能解析：{e}"));
+        assert_eq!(cfg.max_clock_skew_secs, 120, "键 {key} 未生效");
+    }
+
+    // 折叠大小写不等于放过拼写错误：别的名字仍是 unknown field。
+    let err = parse_server_toml("bindPort = 7000\nmaxClockSkew = 10\n")
+        .expect_err("拼错的名字不能被静默接受")
+        .to_string();
+    assert!(err.contains("unknown field"), "{err}");
+    assert!(err.contains("maxClockSkew"), "{err}");
+}
+
+/// TOML 两套写法同时出现：沿用 `frp_config` 的「NFrp 原生键优先」规则，
+/// snake_case 生效、camelCase 被 normalizer 丢弃，不能撞出 serde 的
+/// `duplicate field`；与文件里的先后顺序无关。
+#[test]
+fn max_clock_skew_secs_两种写法同时出现时原生键优先() {
+    for text in [
+        "bindPort = 7000\nmaxClockSkewSecs = 900\nmax_clock_skew_secs = 30\n",
+        "bindPort = 7000\nmax_clock_skew_secs = 30\nmaxClockSkewSecs = 900\n",
+    ] {
+        let cfg = parse_server_toml(text).unwrap_or_else(|e| panic!("混写不能报 duplicate：{e}"));
+        assert_eq!(
+            cfg.max_clock_skew_secs, 30,
+            "两套写法同时出现时应以原生 snake_case 为准"
+        );
+    }
+}
+
+/// JSON（直接 serde 解码）侧：camelCase 别名同样生效；两个键同时出现时
+/// serde 必须明确报 `duplicate field`，而不是任选其一或静默回落到默认值。
+#[test]
+fn max_clock_skew_secs_的_json_别名与重复冲突() {
+    let camel: ServerConfig = serde_json::from_str(r#"{"maxClockSkewSecs": 0}"#)
+        .expect("JSON 的 camelCase 别名也应被 serde alias 接受");
+    assert_eq!(camel.max_clock_skew_secs, 0);
+
+    let snake: ServerConfig = serde_json::from_str(r#"{"max_clock_skew_secs": 42}"#).unwrap();
+    assert_eq!(snake.max_clock_skew_secs, 42);
+
+    let err = serde_json::from_str::<ServerConfig>(
+        r#"{"maxClockSkewSecs": 900, "max_clock_skew_secs": 30}"#,
+    )
+    .expect_err("JSON 两个键同时出现必须报重复冲突")
+    .to_string();
+    assert!(err.contains("duplicate field"), "{err}");
+    assert!(err.contains("max_clock_skew_secs"), "{err}");
+}

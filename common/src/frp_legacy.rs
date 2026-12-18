@@ -374,6 +374,31 @@ fn put_int(out: &mut toml::Table, sec: &IniSection, ini_key: &str, native: &str)
     Ok(())
 }
 
+/// 整数键，接受多个候选的 INI 键名（按顺序优先，第一个非空者生效）。
+///
+/// `IniSection` 的键名在解析时折叠成 ASCII 小写，所以 camelCase 的键要以
+/// 全小写形式传入（`maxClockSkewSecs` → `maxclockskewsecs`）。同一配置项
+/// 同时有 camelCase 与 snake_case 两种写法时，调用方把原生 snake_case 放
+/// 前面即可保持「原生键优先」。
+fn put_int_any(
+    out: &mut toml::Table,
+    sec: &IniSection,
+    ini_keys: &[&str],
+    native: &str,
+) -> Result<()> {
+    let Some((ini_key, raw)) = ini_keys
+        .iter()
+        .find_map(|key| sec.non_empty(key).map(|raw| (*key, raw)))
+    else {
+        return Ok(());
+    };
+    let n: i64 = raw
+        .parse()
+        .map_err(|_| err(&sec.name, ini_key, &format!("需要整数，实际是 {raw:?}")))?;
+    out.insert(native.to_string(), Value::Integer(n));
+    Ok(())
+}
+
 /// 布尔键：非空才写入。
 fn put_bool(out: &mut toml::Table, sec: &IniSection, ini_key: &str, native: &str) -> Result<()> {
     let Some(raw) = sec.non_empty(ini_key) else {
@@ -1156,6 +1181,16 @@ pub fn legacy_server_to_value(text: &str) -> Result<Value> {
         out.insert("allow_ports".to_string(), Value::Array(arr));
     }
     put_int(out, common, "max_ports_per_client", "max_ports_per_client")?;
+    // 登录时间戳允许偏差：文档与 `check_freshness` 的报错文案写 camelCase
+    // `maxClockSkewSecs`，NFrp 原生是 `max_clock_skew_secs`。legacy INI 的
+    // 键名会折成小写，所以 camelCase 按 `maxclockskewsecs` 查。此前这里没有
+    // 映射：两种写法都被静默丢弃，运维照着报错改 INI 也不生效。
+    put_int_any(
+        out,
+        common,
+        &["max_clock_skew_secs", "maxclockskewsecs"],
+        "max_clock_skew_secs",
+    )?;
     put_bool(
         out,
         common,
@@ -2533,5 +2568,36 @@ dashboard_tls_key_file = /tmp/dk.pem
         assert!(s.web_server.tls.is_configured());
         assert_eq!(s.web_server.tls.cert_file, "/tmp/dc.pem");
         assert_eq!(s.web_server.tls.key_file, "/tmp/dk.pem");
+    }
+
+    /// Round 21 auth-token：legacy INI 也要认文档/报错文案里的
+    /// `maxClockSkewSecs` 与原生 `max_clock_skew_secs`，且值真的落到配置里
+    /// （此前两种写法都被静默丢弃）。同时写时原生 snake_case 优先。
+    #[test]
+    fn ini_的_max_clock_skew_secs_两种写法都生效() {
+        for (key, expected) in [
+            ("max_clock_skew_secs", 0u64),
+            ("maxClockSkewSecs", 0),
+            ("maxClockSkewSecs", 900),
+            ("MAXCLOCKSKEWSECS", 120),
+        ] {
+            let text = format!("[common]\nbind_port = 7000\n{key} = {expected}\n");
+            let cfg = parse_server(&text).unwrap_or_else(|e| panic!("INI 键 {key} 应能解析：{e}"));
+            assert_eq!(cfg.max_clock_skew_secs, expected, "INI 键 {key} 未生效");
+        }
+
+        for text in [
+            "[common]\nbind_port = 7000\nmax_clock_skew_secs = 30\nmaxClockSkewSecs = 900\n",
+            "[common]\nbind_port = 7000\nmaxClockSkewSecs = 900\nmax_clock_skew_secs = 30\n",
+        ] {
+            let cfg = parse_server(text).expect("两套写法同时出现不应报错");
+            assert_eq!(cfg.max_clock_skew_secs, 30, "原生 snake_case 优先");
+        }
+
+        // 类型错误不能静默忽略（与其他整数键同口径）。
+        let err = parse_server("[common]\nbind_port = 7000\nmaxClockSkewSecs = abc\n")
+            .expect_err("非整数必须报错")
+            .to_string();
+        assert!(err.contains("需要整数"), "{err}");
     }
 }

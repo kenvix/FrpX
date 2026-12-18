@@ -87,7 +87,7 @@ keepTunnelOpen keepalivePeriod keyFile keyPath knock knock_secret lb_policy leve
 loadBalancer localAddr localIP localPath localPort local_addr locations log log_level log_to
 loginFailExit login_fail_exit maxDays maxEntries maxFailed maxFileMB maxIdleTimeout
 maxIncomingStreams maxPoolCount maxPortsPerClient maxProxies maxRetriesAnHour max_clients
-max_clock_skew_secs max_conns_per_client max_days max_pending_per_client max_pool_count
+ max_clock_skew_secs maxClockSkewSecs max_conns_per_client max_days max_pending_per_client max_pool_count
 max_ports_per_client max_proxies_per_client max_total_conns metadatas metas method
 metricsServer minRetryInterval mtu multiplexer name natHoleStunServer natTraversal
 natholeAnalysisDataReserveHours nathole_analysis_data_reserve_hours network nlink oidc ops
@@ -1349,6 +1349,10 @@ const SERVER_TOP: Renames = &[
     ("allowPorts", "allow_ports"),
     ("maxPortsPerClient", "max_ports_per_client"),
     ("detailedErrorsToClient", "detailed_errors_to_client"),
+    // 登录时间戳窗口：文档和报错文案写的是 camelCase `maxClockSkewSecs`，
+    // 解析器只认 `max_clock_skew_secs`。缺这一行会让按错误提示改配置的用户
+    // 直接吃 `unknown field`。两种写法同时出现时保留原生 snake_case。
+    ("maxClockSkewSecs", "max_clock_skew_secs"),
     ("subdomainHost", "subdomain_host"),
     ("transportProtocol", "transport_protocol"),
     // 数据面监听地址与"等用户连接配工作连接"的超时（官方顶层键）。
