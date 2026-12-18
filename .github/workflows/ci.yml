@@ -143,7 +143,7 @@ jobs:
 
       # 文档数字一致性：Cargo.toml / 四份 README / docs 站 / QUALITY.md 的
       # 版本号与测试总数必须一致。测试总数直接解析上面那份报告，不重跑。
-      # ignored 数按平台取参考值（Linux 10 / Windows 13）。
+      # ignored 数按平台取参考值（Linux 11 / Windows 14）。
       - name: docs numbers are consistent
         if: runner.os == 'Linux'
         run: python3 scripts/check-docs-consistency.py --test-output test-output.txt

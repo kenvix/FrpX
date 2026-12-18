@@ -321,6 +321,10 @@ def replace_block(text: str, new_block: str) -> str:
 
 
 def main() -> int:
+    # Windows 默认 GBK 控制台输出 ✅ 会抛 UnicodeEncodeError；统一按 UTF-8。
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
     ap = argparse.ArgumentParser()
     ap.add_argument("--check", action="store_true", help="只检查是否漂移，不写文件")
     args = ap.parse_args()
