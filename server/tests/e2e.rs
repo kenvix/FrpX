@@ -2812,6 +2812,143 @@ async fn dashboard_healthz_is_public_but_other_paths_need_auth() {
     );
 }
 
+/// Round 22 finding #2：服务端面板 POST 必须严格按 CL/TE 分帧。
+///
+/// 用真实在线客户端验证：`Content-Length: 0` + 同包 JSON、冲突重复 CL、
+/// 非法 CL、CL+TE 的裸 JSON 都只能得到 400 且**踢不掉**客户端；只有精确
+/// CL（或 Go 口径下 `Transfer-Encoding: chunked` 的合法分块体）才真正执行。
+#[tokio::test]
+async fn dashboard_post_enforces_strict_cl_te_framing() {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+
+    let dport = free_port();
+    let cfg = ServerConfig {
+        dashboard_port: Some(dport),
+        dashboard_user: "admin".into(),
+        dashboard_pwd: "s3cret".into(),
+        ..base_cfg()
+    };
+    let (port, registry) = start_server_with_registry(cfg).await;
+    let panel = SocketAddr::from(([127, 0, 0, 1], dport));
+    let (_conn, run_id) = login(port, TOKEN, "alice").await;
+    let cred = STANDARD.encode("admin:s3cret");
+
+    async fn raw_http(addr: SocketAddr, raw: &[u8]) -> String {
+        let mut stream = None;
+        for _ in 0..50 {
+            match TcpStream::connect(addr).await {
+                Ok(s) => {
+                    stream = Some(s);
+                    break;
+                }
+                Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
+            }
+        }
+        let mut s = stream.expect("面板端口一直连不上");
+        s.write_all(raw).await.expect("写原始请求");
+        // 写端半关：表示客户端不会再发 body。CL+TE 的裸 JSON 需要 EOF 才会
+        // 结束 chunked 解帧并得到明确 400（否则服务端只能等待合法终止块）。
+        s.shutdown().await.expect("半关写端");
+        let mut resp = Vec::new();
+        s.read_to_end(&mut resp).await.expect("读响应");
+        String::from_utf8_lossy(&resp).into_owned()
+    }
+
+    fn post(cred: &str, headers: &str, body: &str) -> Vec<u8> {
+        format!(
+            "POST /api/clients/kick HTTP/1.1\r\nHost: panel\r\nAuthorization: Basic {cred}\r\n{headers}\r\n{body}"
+        )
+        .into_bytes()
+    }
+
+    let body = format!("{{\"run_id\":\"{run_id}\",\"reason\":\"framing-live\"}}");
+
+    // ① CL=0 + 同包 JSON：body 必须为空 → 400，且不能踢掉客户端。
+    let resp = raw_http(panel, &post(&cred, "Content-Length: 0\r\n", &body)).await;
+    assert!(
+        resp.starts_with("HTTP/1.1 400"),
+        "CL=0+JSON 必须 400：{resp}"
+    );
+    assert!(
+        resp.contains("缺少 run_id"),
+        "CL=0 时 JSON 不得进入处理函数：{resp}"
+    );
+    assert!(
+        registry.client(&run_id).is_some(),
+        "Content-Length: 0 之后的 JSON 不得被执行"
+    );
+
+    // ② 重复且不一致的 CL：必须 400，不能取第一个。
+    let headers = format!("Content-Length: 0\r\nContent-Length: {}\r\n", body.len());
+    let resp = raw_http(panel, &post(&cred, &headers, &body)).await;
+    assert!(
+        resp.starts_with("HTTP/1.1 400"),
+        "重复 CL 不一致必须 400：{resp}"
+    );
+    assert!(registry.client(&run_id).is_some(), "重复 CL 不一致不得执行");
+
+    // ③ 非法 CL（旧实现 `unwrap_or(0)`）：必须 400。
+    let resp = raw_http(panel, &post(&cred, "Content-Length: nope\r\n", &body)).await;
+    assert!(resp.starts_with("HTTP/1.1 400"), "非法 CL 必须 400：{resp}");
+    assert!(
+        registry.client(&run_id).is_some(),
+        "非法 CL 不得当 0 / 当全量 body 执行"
+    );
+
+    // ④ CL+TE：CL=0 + TE: chunked，但 body 是裸 JSON → chunked 解帧失败 → 400。
+    let resp = raw_http(
+        panel,
+        &post(
+            &cred,
+            "Content-Length: 0\r\nTransfer-Encoding: chunked\r\n",
+            &body,
+        ),
+    )
+    .await;
+    assert!(
+        resp.starts_with("HTTP/1.1 400"),
+        "CL+TE 的裸 JSON 必须 400：{resp}"
+    );
+    assert!(
+        registry.client(&run_id).is_some(),
+        "CL+TE 的裸 JSON 不得被执行"
+    );
+
+    // ⑤ 精确 CL 的合法 POST 仍要能踢人（不能一律拒绝 POST）。
+    let headers = format!("Content-Length: {}\r\n", body.len());
+    let resp = raw_http(panel, &post(&cred, &headers, &body)).await;
+    assert!(
+        resp.starts_with("HTTP/1.1 200"),
+        "合法 CL POST 必须照常工作：{resp}"
+    );
+    assert!(resp.contains("已踢出"), "{resp}");
+    assert!(
+        registry.client(&run_id).is_none(),
+        "合法 CL POST 必须真正踢出客户端"
+    );
+
+    // ⑥ Go `fixLength` 口径：CL+TE 以 TE 为准，合法 chunked 体必须执行
+    //    （即使 CL 与 chunked 体长度不一致）。
+    let (_conn2, run_id2) = login(port, TOKEN, "bob").await;
+    let body2 = format!("{{\"run_id\":\"{run_id2}\",\"reason\":\"chunked-live\"}}");
+    let chunked = format!("{:X}\r\n{body2}\r\n0\r\n\r\n", body2.len());
+    let raw = post(
+        &cred,
+        "Content-Length: 1\r\nTransfer-Encoding: chunked\r\n",
+        &chunked,
+    );
+    let resp = raw_http(panel, &raw).await;
+    assert!(
+        resp.starts_with("HTTP/1.1 200"),
+        "合法 chunked+CL 必须 200：{resp}"
+    );
+    assert!(resp.contains("已踢出"), "{resp}");
+    assert!(
+        registry.client(&run_id2).is_none(),
+        "合法 chunked+CL 必须按 TE 执行"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // v1 线协议（官方默认协议）
 // ---------------------------------------------------------------------------

@@ -10,9 +10,9 @@ use std::{
 };
 
 #[cfg(test)]
-use tokio::net::TcpStream;
+use tokio::{io::AsyncReadExt, net::TcpStream};
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    io::{AsyncRead, AsyncWrite, AsyncWriteExt},
     net::TcpListener,
 };
 use tokio_rustls::TlsAcceptor;
@@ -23,7 +23,7 @@ use crate::{
     observability::{encode_json, encode_prometheus, Snapshot},
     registry::Registry,
 };
-use nfrp_common::config::ServerConfig;
+use nfrp_common::{config::ServerConfig, http1};
 
 /// 面板的鉴权信息；`None` 表示不校验（只建议在回环地址上这样配）。
 pub type DashboardAuth = Arc<RwLock<Option<(String, String)>>>;
@@ -84,9 +84,6 @@ const SEC_HEADERS: &[(&str, &str)] = &[
     ),
 ];
 
-/// 单条请求行的最大长度。
-const MAX_LINE: usize = 8 * 1024;
-
 /// 面板能同时处理的连接数上限。
 ///
 /// 面板是个"低频管理界面"，不是业务数据面 —— 正常使用下并发个位数就够。
@@ -96,7 +93,7 @@ const MAX_LINE: usize = 8 * 1024;
 /// 取 128 是个很松的值：正常永远碰不到，但足以挡住洪水式连接。
 const MAX_DASHBOARD_CONNS: usize = 128;
 
-/// 读完整请求头的总超时。
+/// 读**整条请求**（请求头 + 按 CL/TE 分帧后的请求体）的总超时。
 ///
 /// 没有它的话，128 个连接各发一个字节就能长期占满上面那道并发闸门
 /// （slowloris）—— 而面板与业务同进程，会连带拖累业务。
@@ -237,60 +234,52 @@ async fn handle<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    // 读到"请求头结束"为止，如果带了 `Content-Length`，还要把**请求体读全**。
+    // 请求的**分帧**统一交给 `common::http1::read_request` —— 与客户端面板、
+    // 指标服务走同一套 RFC 9112 / Go `fixLength` 口径：
     //
-    // 只按 `\r\n\r\n` 收尾是不够的，会踩两个坑：
-    // * 请求体被拆到第二个 TCP 段里 → 我们提前收手，body 被截断，
-    //   JSON 解析失败；
-    // * 更隐蔽的：客户端发来了数据而我们没读完就关 socket，
-    //   内核会回 RST 而不是 FIN —— Windows 上表现为客户端拿到
-    //   `ConnectionResetError`，连已经写出去的响应都一起丢了。
-    //   鉴权失败的 POST 就正好卡在这条上：面板明明回了 401，客户端却看不到。
-    let mut buf = Vec::with_capacity(1024);
-    let mut chunk = [0u8; 1024];
-    // 读头阶段加**整体超时**。
+    // * `Content-Length` 是**精确边界**：只取声明的那 N 字节，同包多出来的
+    //   尾随字节不会被当成 body；声明 0 就是空 body，后面写什么 JSON 都不算数；
+    // * 重复 `Content-Length` 必须一致，非法数值（`nope`、`+5`、溢出）一律 400；
+    // * `Transfer-Encoding` 只接受末尾为 `chunked` 的形态；CL+TE 时按 Go
+    //   以 TE 为准（CL 本身仍须合法一致），非 chunked 的原始 JSON 会 400；
+    // * 头部/体积超限分别回 431/413，而不是截断后碰运气。
     //
-    // 原先这个循环没有任何时限 —— 128 个连接各发一个字节就能长期占满
-    // 面板的并发闸门（`MAX_DASHBOARD_CONNS`），构成 slowloris。
-    // 面板与业务跑在**同一个进程**里，被占满会连带拖累业务。
+    // 旧实现自己按 `\r\n\r\n` 扫缓冲、只取第一个 CL 并把解析失败 `unwrap_or(0)`，
+    // 然后 `body_of` 把空行之后**所有**字节都交给 JSON 解析器 ——
+    // `Content-Length: 0` + 同包 JSON 也会被执行（Round 22 finding #2）。
     //
-    // 取 10s 与 vhost 路径同一量级；正常面板请求是毫秒级，无可感知影响。
-    let read_head = async {
-        loop {
-            let n = stream.read(&mut chunk).await?;
-            if n == 0 {
-                break;
-            }
-            buf.extend_from_slice(&chunk[..n]);
-            let head_done = buf.windows(4).any(|w| w == b"\r\n\r\n");
-            if !head_done {
-                if buf.len() > MAX_LINE * 4 {
-                    break;
-                }
-                continue;
-            }
-            // 头齐了：按 Content-Length 补齐请求体（没有该字段就当作没有体）
-            let want = content_length_of(&String::from_utf8_lossy(&buf));
-            let have = buf_body_len(&buf);
-            if have >= want || buf.len() > MAX_LINE * 4 {
-                break;
-            }
-        }
-        Ok::<(), std::io::Error>(())
-    };
-    match tokio::time::timeout(HEAD_READ_TIMEOUT, read_head).await {
-        Ok(Ok(())) => {}
-        Ok(Err(e)) => return Err(e.into()),
-        Err(_) => {
-            debug!(%peer, "面板读头超时（{:?}），断开", HEAD_READ_TIMEOUT);
+    // 读取带整体超时：既覆盖请求头，也覆盖分帧后的 body，避免慢速连接
+    // 长期占满 `MAX_DASHBOARD_CONNS`（面板与业务同进程）。
+    let req = match tokio::time::timeout(HEAD_READ_TIMEOUT, http1::read_request(&mut stream)).await
+    {
+        Ok(Ok(req)) => req,
+        Ok(Err(http1::ReadError::BadRequest { status, message })) => {
+            debug!(%peer, status, %message, "面板拒绝了分帧非法的 HTTP 请求");
+            send(
+                &mut stream,
+                status,
+                "text/plain; charset=utf-8",
+                format!("{message}\n").as_bytes(),
+                SEC_HEADERS,
+                false,
+            )
+            .await?;
             return Ok(());
         }
-    }
-    let req = String::from_utf8_lossy(&buf).to_string();
-    let (method, path) = parse_request_line(&req);
-    let given = basic_auth_of(&req);
-    let body = body_of(&req);
-    let query = query_of(&req);
+        Ok(Err(http1::ReadError::Io(e))) => return Err(e.into()),
+        Err(_) => {
+            debug!(%peer, "面板读请求超时（{:?}），断开", HEAD_READ_TIMEOUT);
+            return Ok(());
+        }
+    };
+
+    // 别再自己扫描原始字符串：方法、路径、query、body 都取严格解析结果。
+    // `Request::body` 已按分帧精确截断，绝不含尾随字节 / 流水线请求。
+    let method = req.method.as_str();
+    let path = req.path.as_str();
+    let query = req.query.as_str();
+    let body = req.body.as_str();
+    let given = http1::basic_auth(req.authorization().as_deref());
 
     // `HEAD` 只回响应头，不回 body。
     // 见 [`send`] 的 `head_only` 参数说明。
@@ -299,7 +288,7 @@ where
     // 安全相关头必须唯一。出现两个以上 Authorization
     // 直接当畸形请求拒掉，而不是“取第一个”——否则与前置代理 / WAF 的
     // 取值口径一旦相反，就是鉴权差异（请求走私类问题的典型前提）。
-    if unique_header(&req, "authorization").is_err() {
+    if req.headers_all("authorization").len() > 1 {
         send(
             &mut stream,
             400,
@@ -400,7 +389,7 @@ where
     // 否则 `DELETE /api/v2/clients` 会先撞上这道总闸、拿到一段纯文本 405，
     // 而调用方（都按信封解析）看到的是"响应体解析不了"—— 版本化 API 的
     // 错误格式必须是**全路径一致**的，不能一半信封一半纯文本。
-    if !matches!(method.as_str(), "GET" | "HEAD" | "POST") && !path.starts_with(api_v2::PREFIX) {
+    if !matches!(method, "GET" | "HEAD" | "POST") && !path.starts_with(api_v2::PREFIX) {
         send(
             &mut stream,
             405,
@@ -420,7 +409,7 @@ where
     // * **v1 分支之前** —— v2 自带一套完整的路由和错误信封，不需要 v1 的
     //   路径表参与；而 `route` 对非 `/api/v2/` 的路径返回 `None`，
     //   v1 那些老路径一个字节都不会被碰到。
-    if let Some(resp) = api_v2::route(&registry, &cfg, &method, &path, &query, body).await {
+    if let Some(resp) = api_v2::route(&registry, &cfg, method, path, query, body).await {
         send(
             &mut stream,
             resp.status,
@@ -441,7 +430,7 @@ where
     // 路径集中写在 `ADMIN_PATHS` 一张表里，散在 match 里迟早漏一个，
     // 而漏掉的那一个就是后门。
     if method == "POST" {
-        if let Some((_, op)) = ADMIN_PATHS.iter().find(|(p, _)| *p == path.as_str()) {
+        if let Some((_, op)) = ADMIN_PATHS.iter().find(|(p, _)| *p == path) {
             let outcome = admin_dispatch(*op, &registry, &cfg, body).await;
             let (code, payload) = match outcome {
                 Ok(msg) => (200, format!("{{\"ok\":true,\"message\":{:?}}}", msg)),
@@ -481,7 +470,7 @@ where
     }
 
     let snapshot = registry.observ.snapshot();
-    match path.as_str() {
+    match path {
         // 官方 frps 的 `webServer.pprofEnable`：在面板监听器上挂 Go pprof。
         // Rust 侧用 pprof-rs 输出同格式的 protobuf，路径与参数保持一致。
         "/debug/pprof" | "/debug/pprof/" => {
@@ -519,7 +508,7 @@ where
                 )
                 .await?;
             } else {
-                let secs = match nfrp_common::pprof_http::parse_profile_seconds(&query) {
+                let secs = match nfrp_common::pprof_http::parse_profile_seconds(query) {
                     Ok(secs) => secs,
                     Err(e) => {
                         let text = format!("{e}\n");
@@ -740,104 +729,6 @@ async fn admin_dispatch(
     }
 }
 
-/// 请求头里的 `Content-Length`（没有就当 0）。
-fn content_length_of(req: &str) -> usize {
-    header_value(req, "content-length")
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(0)
-}
-
-/// 已经收到的请求体字节数。
-fn buf_body_len(buf: &[u8]) -> usize {
-    let sep = b"\r\n\r\n";
-    match buf.windows(4).position(|w| w == sep) {
-        Some(i) => buf.len() - (i + 4),
-        None => 0,
-    }
-}
-
-/// 取请求体：HTTP 头结束（空行）之后的全部内容。
-fn body_of(req: &str) -> &str {
-    match req.find("\r\n\r\n") {
-        Some(i) => &req[i + 4..],
-        None => "",
-    }
-}
-
-fn parse_request_line(req: &str) -> (String, String) {
-    let mut parts = req.split_whitespace();
-    let method = parts.next().unwrap_or("").to_ascii_uppercase();
-    let target = parts.next().unwrap_or("/").to_string();
-    // 去掉 query string
-    let path = target.split('?').next().unwrap_or("/").to_string();
-    (method, if path.is_empty() { "/".into() } else { path })
-}
-
-/// 请求行里的 query string（`?` 之后的部分，不含 `?`）。
-///
-/// `parse_request_line` 会把 query 丢掉（v1 的路径表是按纯路径匹配的），
-/// 但 v2 的分页/过滤全靠它，所以单独再抽一次。没带 query 就是空串。
-fn query_of(req: &str) -> String {
-    let target = req.split_whitespace().nth(1).unwrap_or("");
-    match target.split_once('?') {
-        Some((_, q)) => q.to_string(),
-        None => String::new(),
-    }
-}
-
-fn header_value(req: &str, name: &str) -> Option<String> {
-    // 只看**头区**，body 行不得参与解析。
-    //
-    // `req` 是整个读缓冲的转码（见 `handle` 里的读循环）—— 与请求头同一批
-    // 到达的请求体字节也在里面。原先逐行扫描整个缓冲，于是写在 body 里的
-    // `Authorization: Basic ...` 会被当成头参与鉴权（实测：同段发送
-    // 时 control=401 / body 行=200）。这与标准 HTTP 语义、以及上游中间件
-    // （反代/WAF/网关只按头区判定）的口径不一致，属解析卫生问题；
-    // 按纵深防御收紧到头区（`\r\n\r\n` 之前）。
-    let head = req.split("\r\n\r\n").next().unwrap_or(req);
-    for line in head.lines() {
-        if let Some((k, v)) = line.split_once(':') {
-            if k.trim().eq_ignore_ascii_case(name) {
-                return Some(v.trim().to_string());
-            }
-        }
-    }
-    None
-}
-
-/// 安全相关头：**必须唯一**。重复即为畸形请求。
-///
-/// 为什么不能“取第一个就算了”：面板前面经常挂 Nginx / WAF / SSO 网关，
-/// 上游与 NFrp 对“哪个 `Authorization` 生效”理解一旦相反，就是鉴权差异，
-/// 属于请求走私类问题的经典前置条件。
-///
-/// 返回 `Err(())` 表示同名头出现两次以上，调用方应直接回 400。
-fn unique_header(req: &str, name: &str) -> std::result::Result<Option<String>, ()> {
-    let head = req.split("\r\n\r\n").next().unwrap_or(req);
-    let mut it = head
-        .lines()
-        .filter_map(|l| l.split_once(':'))
-        .filter(|(k, _)| k.trim().eq_ignore_ascii_case(name))
-        .map(|(_, v)| v.trim().to_string());
-
-    match (it.next(), it.next()) {
-        (None, _) => Ok(None),
-        (Some(v), None) => Ok(Some(v)),
-        _ => Err(()),
-    }
-}
-
-fn basic_auth_of(req: &str) -> Option<String> {
-    use base64::{engine::general_purpose::STANDARD, Engine as _};
-    let raw = header_value(req, "authorization")?;
-    let (scheme, value) = raw.split_once(' ')?;
-    if !scheme.eq_ignore_ascii_case("basic") {
-        return None;
-    }
-    let decoded = STANDARD.decode(value.trim().as_bytes()).ok()?;
-    String::from_utf8(decoded).ok()
-}
-
 /// 定长比较：避免通过响应时间推测密码。
 fn constant_time_eq(a: &str, b: &str) -> bool {
     nfrp_common::frp::msg::constant_time_eq(a, b)
@@ -893,6 +784,13 @@ const fn concat_headers_allow() -> [(&'static str, &'static str); SEC_HEADERS.le
 ///
 /// `Content-Length` **仍然按真实 body 长度发送** —— 这正是 HEAD 的语义：
 /// 告诉对端 GET 会拿到多少字节，但不真的发。
+///
+/// # 响应收尾
+///
+/// 写完响应后先 `shutdown` 写方向，再短暂读掉对端可能还在发送的剩余字节
+/// （例如 CL=0 之后迟到的 JSON、被拒绝的畸形请求的 body）。带着未读数据
+/// 直接关闭，Windows 会回 RST 而不是 FIN，客户端可能连已经写出的响应都
+/// 收不到。与客户端面板 / 指标服务的 `finish_response` 保持同一收尾动作。
 async fn send<S>(
     stream: &mut S,
     code: u16,
@@ -902,22 +800,9 @@ async fn send<S>(
     head_only: bool,
 ) -> anyhow::Result<()>
 where
-    S: AsyncWrite + Unpin,
+    S: AsyncRead + AsyncWrite + Unpin,
 {
-    let reason = match code {
-        200 => "OK",
-        400 => "Bad Request",
-        401 => "Unauthorized",
-        403 => "Forbidden",
-        404 => "Not Found",
-        405 => "Method Not Allowed",
-        409 => "Conflict",
-        500 => "Internal Server Error",
-        502 => "Bad Gateway",
-        503 => "Service Unavailable",
-        504 => "Gateway Timeout",
-        _ => "Status",
-    };
+    let reason = http1::reason(code);
     let mut out = format!(
         "HTTP/1.1 {code} {reason}\r\n\
          Content-Type: {content_type}\r\n\
@@ -935,6 +820,10 @@ where
         stream.write_all(body).await?;
     }
     stream.flush().await?;
+    // 顺序同 `client/src/web.rs::finish_response`：先 FIN（让按 EOF 读的
+    // 客户端立刻看到响应结束），再 drain 残留输入，避免 close 触发 RST。
+    let _ = stream.shutdown().await;
+    http1::drain_briefly(stream).await;
     Ok(())
 }
 
@@ -1297,30 +1186,31 @@ refresh(); setInterval(refresh, 3000);
 mod tests {
     use super::*;
 
-    #[test]
-    fn request_line_parsing_drops_query_and_method_is_uppercased() {
-        assert_eq!(
-            parse_request_line("get /api/status?x=1 HTTP/1.1\r\n"),
-            ("GET".to_string(), "/api/status".to_string())
-        );
-        assert_eq!(
-            parse_request_line("GET / HTTP/1.1"),
-            ("GET".to_string(), "/".to_string())
-        );
-        assert_eq!(parse_request_line(""), ("".to_string(), "/".to_string()));
-    }
+    /// 请求行与 query 现在由公共 `http1` 解析器统一给出（面板不再手写一份）。
+    /// 这里钉住面板依赖的字段：方法转大写、path 去掉 query、query 单独给出。
+    #[tokio::test]
+    async fn request_line_and_query_come_from_strict_parser() {
+        let (mut client, mut server) = tokio::io::duplex(4096);
+        client
+            .write_all(b"get /api/status?x=1 HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n")
+            .await
+            .unwrap();
+        client.shutdown().await.unwrap();
+        let req = http1::read_request(&mut server).await.expect("解析请求");
+        assert_eq!(req.method, "GET");
+        assert_eq!(req.path, "/api/status");
+        assert_eq!(req.query, "x=1");
 
-    /// v2 的分页与过滤全靠 query，抽错了就是"翻页永远翻不动"。
-    #[test]
-    fn query_extraction() {
-        assert_eq!(
-            query_of("GET /api/v2/clients?page=2&page_size=5 HTTP/1.1\r\n"),
-            "page=2&page_size=5"
-        );
-        assert_eq!(query_of("GET /api/v2/clients HTTP/1.1"), "");
-        // 只有一个 `?` 也算"没有 query"，不能把它当成 query 传下去
-        assert_eq!(query_of("GET /api/v2/clients? HTTP/1.1"), "");
-        assert_eq!(query_of(""), "");
+        // 只有一个 `?` 没有内容：query 是空串；path 不能被 `?` 吃掉。
+        let (mut client, mut server) = tokio::io::duplex(4096);
+        client
+            .write_all(b"GET /api/v2/clients? HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n")
+            .await
+            .unwrap();
+        client.shutdown().await.unwrap();
+        let req = http1::read_request(&mut server).await.unwrap();
+        assert_eq!(req.path, "/api/v2/clients");
+        assert_eq!(req.query, "");
     }
 
     async fn http_get(addr: SocketAddr, path: &str, auth: Option<(&str, &str)>) -> String {
@@ -1346,6 +1236,64 @@ mod tests {
         let mut buf = Vec::new();
         s.read_to_end(&mut buf).await.expect("读响应");
         String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    /// 拼一条带 Basic 凭据的面板 POST 原始请求（`headers` 每项不带结尾 CRLF）。
+    fn panel_post_raw(path: &str, headers: &[&str], body: &str) -> Vec<u8> {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        let cred = STANDARD.encode("u:p");
+        let mut raw =
+            format!("POST {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Basic {cred}\r\n");
+        for h in headers {
+            raw.push_str(h);
+            raw.push_str("\r\n");
+        }
+        raw.push_str("\r\n");
+        raw.push_str(body);
+        raw.into_bytes()
+    }
+
+    /// 把原始请求直接喂给生产 `handle`（内存 duplex，不需要端口竞态）。
+    /// 写完后半关写端，表示客户端不会再发送任何 body 字节。
+    async fn raw_dashboard(registry: Arc<Registry>, raw: Vec<u8>) -> String {
+        let (mut client, server) = tokio::io::duplex(512 * 1024);
+        let auth: DashboardAuth = Arc::new(RwLock::new(Some(("u".into(), "p".into()))));
+        let cfg = Arc::new(ServerConfig::default());
+        let peer: SocketAddr = "127.0.0.1:50001".parse().unwrap();
+        let task = tokio::spawn(async move { handle(server, peer, registry, auth, cfg).await });
+        client.write_all(&raw).await.expect("写请求");
+        client.shutdown().await.expect("半关写端");
+        let mut out = Vec::new();
+        client.read_to_end(&mut out).await.expect("读响应");
+        task.await.expect("handle task").expect("handle result");
+        String::from_utf8_lossy(&out).into_owned()
+    }
+
+    /// 放一个在线客户端进 Registry，给面板 POST 的“执行/不执行”断言用。
+    fn online_client(run_id: &str) -> Arc<crate::pool::ClientState> {
+        use crate::{
+            pool::{ClientState, CtrlCmd},
+            registry::ServerLimits,
+        };
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<CtrlCmd>();
+        std::mem::forget(rx);
+        let (conn, backlog, proxy) = ServerLimits::default().per_client();
+        Arc::new(ClientState::new(
+            run_id.to_string(),
+            run_id.to_string(),
+            "alice".to_string(),
+            tx,
+            std::time::Duration::from_secs(60),
+            std::time::Duration::from_secs(10),
+            Default::default(),
+            false,
+            nfrp_common::frp::WireVersion::V1,
+            conn,
+            backlog,
+            0,
+            proxy,
+            "127.0.0.1".parse().unwrap(),
+        ))
     }
 
     /// v2 走**完整 HTTP 链路**（真实 socket + 鉴权）也必须能跑。
@@ -1422,15 +1370,229 @@ mod tests {
         srv.abort();
     }
 
+    // ==================================================================
+    // Round 22 finding #2：面板 POST 必须走严格 CL/TE 分帧
+    // ==================================================================
+
+    /// `Content-Length: 0` + 同包 JSON 必须把 body 视为空；缺 CL 同理。
+    /// 合法 CL 的 POST 仍然要真能踢人（不能靠“一律拒绝 POST”蒙混过关）。
+    #[tokio::test]
+    async fn 面板_post_cl0_之后的_json_不执行_合法_cl_仍生效() {
+        let registry = Arc::new(Registry::unlimited());
+        let run_id = "framing-cl0";
+        registry.insert(online_client(run_id)).expect("插入客户端");
+        let body = format!("{{\"run_id\":\"{run_id}\",\"reason\":\"cl0\"}}");
+
+        // ① 审计原始复现：CL=0，但同一段里跟着完整 JSON。
+        let resp = raw_dashboard(
+            registry.clone(),
+            panel_post_raw("/api/clients/kick", &["Content-Length: 0"], &body),
+        )
+        .await;
+        assert!(
+            resp.starts_with("HTTP/1.1 400"),
+            "CL=0+JSON 必须 400（body 为空）：{resp}"
+        );
+        assert!(
+            resp.contains("缺少 run_id"),
+            "CL=0 时 JSON 不得进入处理函数：{resp}"
+        );
+        assert!(
+            registry.client(run_id).is_some(),
+            "Content-Length: 0 之后的 JSON 不得被执行"
+        );
+
+        // ② 完全没有 CL：按 RFC 没有请求体，后面的字节不属于本请求。
+        let resp = raw_dashboard(
+            registry.clone(),
+            panel_post_raw("/api/clients/kick", &[], &body),
+        )
+        .await;
+        assert!(
+            resp.starts_with("HTTP/1.1 400"),
+            "缺 CL+JSON 必须 400：{resp}"
+        );
+        assert!(
+            resp.contains("缺少 run_id"),
+            "缺 CL 时 body 必须为空：{resp}"
+        );
+        assert!(
+            registry.client(run_id).is_some(),
+            "没有 CL 声明的 body 不得被执行"
+        );
+
+        // ③ CL 小于实际 body：只取声明的字节，截断的 JSON 解析失败。
+        let short = format!("Content-Length: {}", body.len() - 1);
+        let resp = raw_dashboard(
+            registry.clone(),
+            panel_post_raw("/api/clients/kick", &[short.as_str()], &body),
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 400"), "截断 CL 应 400：{resp}");
+        assert!(
+            registry.client(run_id).is_some(),
+            "CL 之外的尾随字节不得补全 JSON"
+        );
+
+        // ④ 精确 CL：合法 POST 必须照常执行。
+        let cl = format!("Content-Length: {}", body.len());
+        let resp = raw_dashboard(
+            registry.clone(),
+            panel_post_raw("/api/clients/kick", &[cl.as_str()], &body),
+        )
+        .await;
+        assert!(
+            resp.starts_with("HTTP/1.1 200"),
+            "合法 CL POST 必须照常工作：{resp}"
+        );
+        assert!(resp.contains("已踢出"), "{resp}");
+        assert!(
+            registry.client(run_id).is_none(),
+            "合法 CL POST 必须真正踢出客户端"
+        );
+    }
+
+    /// 重复 CL 必须完全一致；不一致（含逗号列表）与非法 CL 一律 400，
+    /// 不得 `unwrap_or(0)` 或把全量 body 交给 JSON。
+    #[tokio::test]
+    async fn 面板_post_重复_cl_与非法_cl_回_400_且不执行() {
+        let registry = Arc::new(Registry::unlimited());
+        let run_id = "framing-cl";
+        registry.insert(online_client(run_id)).expect("插入客户端");
+        let body = format!("{{\"run_id\":\"{run_id}\",\"reason\":\"bad-cl\"}}");
+        let len = body.len();
+        let second_cl = format!("Content-Length: {len}");
+        let mismatch_list = format!("Content-Length: {len}, 0");
+
+        let cases: Vec<Vec<&str>> = vec![
+            vec!["Content-Length: 0", second_cl.as_str()],
+            vec![second_cl.as_str(), "Content-Length: 0"],
+            vec![mismatch_list.as_str()],
+            vec!["Content-Length: nope"],
+            vec!["Content-Length: +5"],
+            vec!["Content-Length: -1"],
+            vec!["Content-Length: 5x"],
+            vec!["Content-Length: 0x10"],
+            vec!["Content-Length: 99999999999999999999999999999999999999"],
+        ];
+        for headers in cases {
+            let resp = raw_dashboard(
+                registry.clone(),
+                panel_post_raw("/api/clients/kick", &headers, &body),
+            )
+            .await;
+            assert!(
+                resp.starts_with("HTTP/1.1 400"),
+                "headers={headers:?} 应 400，实际：{resp}"
+            );
+            assert!(
+                registry.client(run_id).is_some(),
+                "畸形 CL 不得执行：headers={headers:?}"
+            );
+        }
+
+        // 等值重复（以及 `N, N` 列表）按 RFC/Go 应接受并执行。
+        let resp = raw_dashboard(
+            registry.clone(),
+            panel_post_raw(
+                "/api/clients/kick",
+                &[second_cl.as_str(), second_cl.as_str()],
+                &body,
+            ),
+        )
+        .await;
+        assert!(
+            resp.starts_with("HTTP/1.1 200"),
+            "等值重复 CL 应接受：{resp}"
+        );
+        assert!(resp.contains("已踢出"), "{resp}");
+        assert!(registry.client(run_id).is_none());
+
+        // 逗号列表但值不相等：同样 400，不能取第一个。
+        let run_id2 = "framing-cl-list";
+        registry.insert(online_client(run_id2)).expect("插入客户端");
+        let body2 = format!("{{\"run_id\":\"{run_id2}\",\"reason\":\"cl-list\"}}");
+        let bad_list = format!("Content-Length: 0, {}", body2.len());
+        let resp = raw_dashboard(
+            registry.clone(),
+            panel_post_raw("/api/clients/kick", &[bad_list.as_str()], &body2),
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 400"), "{resp}");
+        assert!(registry.client(run_id2).is_some());
+    }
+
+    /// CL+TE 按 Go `fixLength`：以 TE 为准，但 CL 本身仍须合法一致。
+    /// `CL: 0` + `TE: chunked` + 裸 JSON 解帧失败 → 400 且不执行；
+    /// 合法 chunked body（即使 CL 不一致）→ 按 chunked 执行。
+    #[tokio::test]
+    async fn 面板_post_cl_te_按_go_口径_拒绝裸_json_并接受合法_chunked() {
+        let registry = Arc::new(Registry::unlimited());
+        let victim = "framing-clte";
+        registry.insert(online_client(victim)).expect("插入客户端");
+        let body = format!("{{\"run_id\":\"{victim}\",\"reason\":\"cl-te\"}}");
+
+        // ① 审计原始复现：CL=0 + TE: chunked，但 body 是裸 JSON。
+        let resp = raw_dashboard(
+            registry.clone(),
+            panel_post_raw(
+                "/api/clients/kick",
+                &["Content-Length: 0", "Transfer-Encoding: chunked"],
+                &body,
+            ),
+        )
+        .await;
+        assert!(
+            resp.starts_with("HTTP/1.1 400"),
+            "CL+TE 裸 JSON 必须 400：{resp}"
+        );
+        assert!(
+            registry.client(victim).is_some(),
+            "CL+TE 的裸 JSON 不得被执行"
+        );
+
+        // ② 不支持的 TE（chunked 不在末尾等）一律 400。
+        for te in ["gzip", "chunked, gzip", "chunked, identity"] {
+            let h = format!("Transfer-Encoding: {te}");
+            let resp = raw_dashboard(
+                registry.clone(),
+                panel_post_raw("/api/clients/kick", &[h.as_str()], &body),
+            )
+            .await;
+            assert!(resp.starts_with("HTTP/1.1 400"), "TE={te} 应 400：{resp}");
+            assert!(
+                registry.client(victim).is_some(),
+                "不支持的 TE 不得执行：{te}"
+            );
+        }
+
+        // ③ 合法 chunked + 一个与 chunked 体长度不一致的合法 CL：Go 以 TE 为准。
+        let chunked = format!("{:X}\r\n{body}\r\n0\r\n\r\n", body.len());
+        let headers = ["Content-Length: 1", "Transfer-Encoding: chunked"];
+        let resp = raw_dashboard(
+            registry.clone(),
+            panel_post_raw("/api/clients/kick", &headers, &chunked),
+        )
+        .await;
+        assert!(
+            resp.starts_with("HTTP/1.1 200"),
+            "合法 chunked 应被执行：{resp}"
+        );
+        assert!(resp.contains("已踢出"), "{resp}");
+        assert!(
+            registry.client(victim).is_none(),
+            "合法 chunked + CL 必须按 TE 执行"
+        );
+    }
+
     #[test]
     fn header_lookup_is_case_insensitive() {
-        let req = "GET / HTTP/1.1\r\nHost: x\r\nAuthorization: Basic abc\r\n\r\n";
-        assert_eq!(
-            header_value(req, "authorization"),
-            Some("Basic abc".to_string())
+        let req = http1::parse_str(
+            "GET / HTTP/1.1\r\nHost: x\r\nAuthorization: Basic abc\r\nContent-Length: 0\r\n\r\n",
         );
-        assert_eq!(header_value(req, "HOST"), Some("x".to_string()));
-        assert_eq!(header_value(req, "missing"), None);
+        assert_eq!(req.header("authorization"), Some("Basic abc".to_string()));
+        assert_eq!(req.header("HOST"), Some("x".to_string()));
+        assert_eq!(req.header("missing"), None);
     }
 
     /// **body 行不得参与头解析/鉴权**。
@@ -1449,34 +1611,39 @@ mod tests {
             "GET /api/status HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\n\r\n{body}",
             body.len()
         );
+        let req = http1::parse_str(&req);
+        assert_eq!(req.authorization(), None, "body 行不能当 Authorization 头");
         assert_eq!(
-            header_value(&req, "authorization"),
+            http1::basic_auth(req.authorization().as_deref()),
             None,
-            "body 行不能当 Authorization 头"
+            "body 凭据不得通过鉴权解析"
         );
-        assert_eq!(basic_auth_of(&req), None, "body 凭据不得通过鉴权解析");
 
         // 修的是"只认头区"，不是"拒绝一切"：头区里的 Authorization 必须照常取到
-        let ok = format!("GET / HTTP/1.1\r\nAuthorization: Basic {cred}\r\n\r\nbody-尾");
-        assert_eq!(
-            header_value(&ok, "authorization"),
-            Some(format!("Basic {cred}"))
+        let ok = format!(
+            "GET / HTTP/1.1\r\nAuthorization: Basic {cred}\r\nContent-Length: 0\r\n\r\nbody-尾"
         );
-        assert_eq!(basic_auth_of(&ok), Some("u:p".to_string()));
+        let ok = http1::parse_str(&ok);
+        assert_eq!(ok.authorization(), Some(format!("Basic {cred}")));
+        assert_eq!(
+            http1::basic_auth(ok.authorization().as_deref()),
+            Some("u:p".to_string())
+        );
     }
 
     #[test]
     fn basic_auth_is_decoded() {
         use base64::{engine::general_purpose::STANDARD, Engine as _};
         let cred = STANDARD.encode(b"admin:s3cret");
-        let req = format!("GET / HTTP/1.1\r\nAuthorization: Basic {cred}\r\n\r\n");
-        assert_eq!(basic_auth_of(&req), Some("admin:s3cret".to_string()));
+        assert_eq!(
+            http1::basic_auth(Some(&format!("Basic {cred}"))),
+            Some("admin:s3cret".to_string())
+        );
     }
 
     #[test]
     fn bearer_token_is_not_treated_as_basic() {
-        let req = "GET / HTTP/1.1\r\nAuthorization: Bearer x\r\n\r\n";
-        assert_eq!(basic_auth_of(req), None);
+        assert_eq!(http1::basic_auth(Some("Bearer x")), None);
     }
 
     /// 回归：早先的实现只比对用户名就放行，等于没有密码。
@@ -1485,21 +1652,12 @@ mod tests {
         use base64::{engine::general_purpose::STANDARD, Engine as _};
         let expect_cred = String::from("admin:s3cret");
 
-        let build = |raw: &[u8]| -> String {
-            let mut s = String::from(
-                "GET / HTTP/1.1
-Authorization: Basic ",
-            );
-            s.push_str(&STANDARD.encode(raw));
-            s.push_str(
-                "
-
-",
-            );
-            s
-        };
         let matches = |raw: &[u8]| -> bool {
-            basic_auth_of(&build(raw))
+            let req = http1::parse_str(&format!(
+                "GET / HTTP/1.1\r\nAuthorization: Basic {}\r\nContent-Length: 0\r\n\r\n",
+                STANDARD.encode(raw)
+            ));
+            http1::basic_auth(req.authorization().as_deref())
                 .map(|g| constant_time_eq(&g, &expect_cred))
                 .unwrap_or(false)
         };
@@ -1816,28 +1974,33 @@ Authorization: Basic ",
 
     #[test]
     fn 重复_authorization_被判为畸形() {
-        let one = "GET / HTTP/1.1\r\nAuthorization: Basic YQ==\r\n\r\n";
+        let one = http1::parse_str(
+            "GET / HTTP/1.1\r\nAuthorization: Basic YQ==\r\nContent-Length: 0\r\n\r\n",
+        );
         assert_eq!(
-            unique_header(one, "authorization"),
-            Ok(Some("Basic YQ==".to_string()))
+            one.headers_all("authorization"),
+            vec!["Basic YQ==".to_string()],
+            "单个 Authorization 必须能取到"
         );
 
-        let two = "GET / HTTP/1.1\r\nAuthorization: Basic bad\r\nAuthorization: Basic good\r\n\r\n";
-        assert!(
-            unique_header(two, "authorization").is_err(),
-            "出现两个 Authorization 必须报错（不能取第一个）"
+        let two = http1::parse_str(
+            "GET / HTTP/1.1\r\nAuthorization: Basic bad\r\nAuthorization: Basic good\r\nContent-Length: 0\r\n\r\n",
+        );
+        assert_eq!(
+            two.headers_all("authorization").len(),
+            2,
+            "出现两个 Authorization 必须全部枚举（不能只看第一个）"
         );
 
         // 反向顺序也一样
-        let two2 =
-            "GET / HTTP/1.1\r\nAuthorization: Basic good\r\nAuthorization: Basic bad\r\n\r\n";
-        assert!(unique_header(two2, "authorization").is_err());
-
-        // 没有该头 ⇒ Ok(None)
-        assert_eq!(
-            unique_header("GET / HTTP/1.1\r\n\r\n", "authorization"),
-            Ok(None)
+        let two2 = http1::parse_str(
+            "GET / HTTP/1.1\r\nAuthorization: Basic good\r\nAuthorization: Basic bad\r\nContent-Length: 0\r\n\r\n",
         );
+        assert_eq!(two2.headers_all("authorization").len(), 2);
+
+        // 没有该头 ⇒ 空
+        let none = http1::parse_str("GET / HTTP/1.1\r\nContent-Length: 0\r\n\r\n");
+        assert!(none.headers_all("authorization").is_empty());
     }
 
     #[test]
