@@ -4749,3 +4749,128 @@ async fn official_frp_server_prometheus_metrics_on_web_and_metrics_servers() {
         }
     }
 }
+
+/// Round 25：HTTP vhost 的 101 升级（WebSocket）端到端 —— 客户端经真实控制
+/// 连接 / 工作连接把 `Upgrade` 请求送到内网 WebSocket 后端，101 之后按裸字节
+/// 双向转发。握手头必须保留（不能回 `Connection: keep-alive`、不能丢
+/// `Upgrade`），升级后的 WebSocket 帧必须能原样双向往返。
+#[tokio::test]
+async fn http_vhost_websocket_upgrade_relays_frames_end_to_end() {
+    // 内网 WebSocket 回显后端：`ws::accept` 自己校验 Upgrade 握手并生成 101，
+    // 收到什么数据帧就原样回什么。
+    let local = {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = l.accept().await {
+                tokio::spawn(async move {
+                    let mut ws = match nfrp_common::ws::accept(stream).await {
+                        Ok(ws) => ws,
+                        Err(e) => {
+                            eprintln!("测试 WS 后端握手失败：{e}");
+                            return;
+                        }
+                    };
+                    let mut buf = vec![0u8; 8192];
+                    loop {
+                        match ws.read(&mut buf).await {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                if ws.write_all(&buf[..n]).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Err(e) => {
+                                eprintln!("测试 WS 后端读失败：{e}");
+                                break;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        addr
+    };
+
+    let mut cfg = base_cfg();
+    cfg.vhost_http_port = Some(free_port());
+    let vhost_port = cfg.vhost_http_port.unwrap();
+    let port = start_server(cfg).await;
+
+    let (mut conn, run_id) = login(port, TOKEN, "web-ws").await;
+    let resp = register_proxy(
+        &mut conn,
+        NewProxy {
+            proxy_name: "ws-site".into(),
+            proxy_type: "http".into(),
+            custom_domains: vec!["ws.example.com".into()],
+            ..Default::default()
+        },
+    )
+    .await;
+    assert!(resp.error.is_empty(), "http 注册失败：{}", resp.error);
+    spawn_provider(conn, port, run_id, local);
+
+    // (1) 裸握手：逐字检查 101 的 `Connection: Upgrade` / `Upgrade: websocket`
+    // （`ws::connect` 只校验状态码与 accept key，不检查这两个头）。
+    let mut raw = TcpStream::connect(("127.0.0.1", vhost_port))
+        .await
+        .expect("连接 vhost 端口");
+    raw.write_all(
+        b"GET /ws HTTP/1.1\r\nHost: ws.example.com\r\n\
+          Upgrade: websocket\r\nConnection: Upgrade\r\n\
+          Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+          Sec-WebSocket-Version: 13\r\n\r\n",
+    )
+    .await
+    .unwrap();
+    let head = read_http_head(&mut raw).await;
+    let lower = head.to_ascii_lowercase();
+    assert!(
+        head.starts_with("HTTP/1.1 101 Switching Protocols\r\n"),
+        "升级应收到 101（旧实现会回 Connection: keep-alive 的普通响应）：{head:?}"
+    );
+    assert!(
+        lower.contains("\r\nconnection: upgrade\r\n"),
+        "101 必须回 Connection: Upgrade：{head:?}"
+    );
+    assert!(
+        lower.contains("\r\nupgrade: websocket\r\n"),
+        "101 必须保留 Upgrade: websocket：{head:?}"
+    );
+    assert!(
+        !lower.contains("connection: keep-alive"),
+        "101 不能是 Connection: keep-alive：{head:?}"
+    );
+    drop(raw);
+
+    // (2) 真 WebSocket 客户端：握手 + 多帧（含 4 KiB）经 NFRP 转发到内网
+    // WebSocket 服务端并原样回显。
+    let stream = TcpStream::connect(("127.0.0.1", vhost_port))
+        .await
+        .expect("连接 vhost 端口");
+    let mut ws = tokio::time::timeout(
+        Duration::from_secs(5),
+        nfrp_common::ws::connect(stream, "ws.example.com", "/ws", &[]),
+    )
+    .await
+    .expect("经 vhost 的 WebSocket 握手超时")
+    .expect("经 vhost 的 WebSocket 握手失败");
+
+    let big = vec![b'w'; 4096];
+    let payloads: [&[u8]; 3] = [b"hello-websocket", b"second-frame", big.as_slice()];
+    for (i, payload) in payloads.iter().enumerate() {
+        let payload = *payload;
+        tokio::time::timeout(Duration::from_secs(5), ws.write_all(payload))
+            .await
+            .unwrap_or_else(|_| panic!("第 {i} 帧发送超时"))
+            .unwrap_or_else(|e| panic!("第 {i} 帧发送失败：{e}"));
+        let mut got = vec![0u8; payload.len()];
+        tokio::time::timeout(Duration::from_secs(5), ws.read_exact(&mut got))
+            .await
+            .unwrap_or_else(|_| panic!("第 {i} 帧回显超时"))
+            .unwrap_or_else(|e| panic!("第 {i} 帧读取失败：{e}"));
+        assert_eq!(got.as_slice(), payload, "第 {i} 帧必须原样回显");
+    }
+    drop(ws);
+}

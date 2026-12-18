@@ -36,7 +36,8 @@ use nfrp_common::frp::{
 // HTTP 报文的读写原语住在 common 里 —— 客户端的 http2http / https2http 那组插件
 // 需要**一模一样**的能力（读头、按框架读体、原样转发），复制一份就得修两遍 bug。
 use nfrp_common::http_relay::{
-    body_length, is_chunked, relay_body, strip_hop_by_hop, wants_keep_alive, HeadParts, HttpIo,
+    body_length, is_chunked, relay_body, strip_hop_by_hop, wants_keep_alive, wants_upgrade,
+    HeadParts, HttpIo,
 };
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf, ReadHalf, WriteHalf};
 use tracing::{debug, warn};
@@ -477,9 +478,16 @@ where
         //
         // 工具在 `common::http_relay` 里本来就有（`strip_hop_by_hop`），
         // 客户端 `plugin_bridge` 一直在用，只有这条服务端路径漏了。
-        // 服务端不支持 WebSocket 升级，所以可以整批摘掉；`Content-Length` /
-        // `Transfer-Encoding` 这类端到端 framing 头一个不动（`Trailer` 本来
-        // 就属于 `HOP_BY_HOP`，口径与既有实现一致）。
+        // `Content-Length` / `Transfer-Encoding` 这类端到端 framing 头一个
+        // 不动（`Trailer` 本来就属于 `HOP_BY_HOP`，口径与既有实现一致）。
+        //
+        // **升级请求是例外**：`Connection: Upgrade` + `Upgrade: websocket`
+        // 必须原样送到上游，否则上游看不到升级意愿、永远回不了 101（与 Go
+        // `httputil.ReverseProxy` 一致：先按常规剥逐跳头，再只为升级请求恢复
+        // 这两个头；`Connection` 里点名的其他字段照常剥掉）。
+        // 必须在 `strip_hop_by_hop` 之前判定 —— 剥完就看不到原始升级意愿了。
+        let upgrading = wants_upgrade(&req);
+        let upgrade_value = req.get("upgrade").map(str::to_string);
         strip_hop_by_hop(&mut req);
 
         // **同名头去重**。
@@ -491,6 +499,12 @@ where
         let dropped = req.dedup_headers();
         if dropped > 0 {
             debug!(%peer, dropped, "转发前剥掉了重复的同名请求头");
+        }
+        if upgrading {
+            req.set("connection", "Upgrade");
+            if let Some(v) = &upgrade_value {
+                req.set("upgrade", v);
+            }
         }
 
         if !route.rewrite_host.is_empty() {
@@ -533,13 +547,22 @@ where
             http_timeout: opts.http_timeout,
             registry: &registry,
         };
-        let keep_alive =
-            forward_http_request(&mut io, &mut visitor_out, &req, &route, &forward_meta).await?;
-        if !keep_alive {
-            return Ok(());
+        match forward_http_request(&mut io, &mut visitor_out, &req, &route, &forward_meta).await? {
+            ForwardOutcome::KeepAlive(keep_alive) => {
+                if !keep_alive {
+                    return Ok(());
+                }
+                // 上游工作连接由 `forward_http_request` 在响应完整结束后放回
+                // 有界空闲池；下一条请求若命中同一条路由，直接复用该流而不是
+                // 重新 `StartWorkConn`。
+            }
+            ForwardOutcome::Upgraded { upstream, guard } => {
+                // 101 之后这条访客连接不再是 HTTP：交出访客两半与上游流，转入
+                // 裸字节双向中继。先把 `ConnGuard`（活跃连接计数）带进中继，
+                // 直到升级隧道结束才释放，与 CONNECT 的粒度一致。
+                return relay_upgraded_http(io, visitor_out, upstream, guard, peer, &route).await;
+            }
         }
-        // 上游工作连接由 `forward_http_request` 在响应完整结束后放回有界空闲池；
-        // 下一条请求若命中同一条路由，直接复用该流而不是重新 `StartWorkConn`。
     }
 }
 
@@ -1177,6 +1200,21 @@ enum ForwardAttempt {
     /// 从池里取出的连接在读到响应头之前就断了，且访客请求体尚未被消费。
     /// 是否真的换新连接重试由 `stale_retry_is_safe` 决定。
     Stale,
+    /// 最终响应是 `101 Switching Protocols`：101 报头已经转发并 flush。
+    /// 这条上游流**不能再入池**，要交给调用方做裸字节双向中继。
+    Upgraded,
+}
+
+/// 一条 HTTP 请求的最终处置。
+enum ForwardOutcome {
+    /// 响应已按 HTTP 帧转发完；值表示访客连接能否继续复用。
+    KeepAlive(bool),
+    /// 101 协议升级：101 头已经发出，上游流与活跃连接守卫都交给调用方，
+    /// 由 [`relay_upgraded_http`] 继续裸字节中继（连接不再回到 HTTP 池）。
+    Upgraded {
+        upstream: Upstream,
+        guard: Option<ConnGuard>,
+    },
 }
 
 /// 复用连接失效时，这条请求能否安全换一条新工作连接重放。
@@ -1353,7 +1391,7 @@ async fn forward_http_request<S>(
     req: &HeadParts,
     route: &Arc<VhostRoute>,
     meta: &HttpForwardMeta<'_>,
-) -> Result<bool>
+) -> Result<ForwardOutcome>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -1367,7 +1405,7 @@ where
     let mut counted = false;
     // `ConnGuard` / `http_requests` 是「一条访客请求」的粒度：复用池里的连接
     // 仍算一次请求；stale 重建也不重复计数。
-    let mut _guard: Option<ConnGuard> = None;
+    let mut conn_guard: Option<ConnGuard> = None;
 
     loop {
         let mut from_pool = false;
@@ -1384,13 +1422,13 @@ where
             }
             match acquire_fresh_upstream(route, peer, registry, visitor_out).await? {
                 Some(up) => break up,
-                None => return Ok(false),
+                None => return Ok(ForwardOutcome::KeepAlive(false)),
             }
         };
 
         if !counted {
             registry.metrics().http_requests.inc();
-            _guard = ConnGuard::for_proxy(registry, &route.proxy_name, route.kind.label());
+            conn_guard = ConnGuard::for_proxy(registry, &route.proxy_name, route.kind.label());
             counted = true;
         }
 
@@ -1413,7 +1451,15 @@ where
                 if reusable && pool_enabled {
                     http_upstream_pool().put(pool_key.clone(), upstream);
                 }
-                return Ok(keep_alive);
+                return Ok(ForwardOutcome::KeepAlive(keep_alive));
+            }
+            ForwardAttempt::Upgraded => {
+                // 101 之后上游流已不再是 HTTP/1.1 请求-响应流：**不入池**，
+                // 连同活跃连接守卫一起交给 `handle_http` 做裸字节中继。
+                return Ok(ForwardOutcome::Upgraded {
+                    upstream,
+                    guard: conn_guard,
+                });
             }
             ForwardAttempt::Stale => {
                 // 无请求体的 POST 等非幂等请求可能已经被后端执行过；此时宁可直接
@@ -1428,7 +1474,7 @@ where
                 visitor_out
                     .write_all(&simple_response("502 Bad Gateway", "后端连接失效\n"))
                     .await?;
-                return Ok(false);
+                return Ok(ForwardOutcome::KeepAlive(false));
             }
         }
     }
@@ -1901,6 +1947,9 @@ where
     // **必须在剥逐跳头之前**记下后端是否还愿意复用连接：剥完 `Connection`
     // 就看不到 `close` 了。这个决定只影响后端池，不影响转发给访客的头。
     let backend_keep_alive = wants_keep_alive(&resp);
+    // 101 的 `Upgrade` 与请求侧同理：逐跳头照常剥，但升级协议名要补回去，
+    // 所以先留一份原值。
+    let resp_upgrade = resp.get("upgrade").map(str::to_string);
 
     // **响应侧也要剥逐跳头**。
     //
@@ -1921,6 +1970,34 @@ where
         });
     };
     let code: u32 = start.parse().unwrap_or(200);
+
+    // ---- 101 Switching Protocols：协议切换，之后不再是 HTTP ----
+    //
+    // 与 Go `httputil.ReverseProxy.handleUpgradeResponse` 对齐：101 是最终
+    // 响应，但 101 之后这条连接就是**裸字节**了。`Connection` / `Upgrade`
+    // 是升级语义必需的逐跳头：常规剥完后把 `Connection` 固定补回 `Upgrade`、
+    // 按原值补回 `Upgrade`（绝不能再写 `Connection: keep-alive`）。101 报头
+    // flush 后返回 `Upgraded`，由 `handle_http` 用 [`relay_upgraded_http`]
+    // 接管两端做双向裸字节中继；这条上游流**不能入池**。
+    if code == 101 {
+        resp.set("connection", "Upgrade");
+        if let Some(v) = &resp_upgrade {
+            resp.set("upgrade", v);
+        }
+        // RFC 9110 §15.2：1xx 不能带 Content-Length / Transfer-Encoding。
+        resp.remove("content-length");
+        resp.remove("transfer-encoding");
+        for (k, v) in &route.resp_headers {
+            if !v.is_empty() {
+                resp.set(k, v);
+            }
+        }
+        visitor_out.write_all(&resp.to_bytes()).await?;
+        visitor_out.flush().await?;
+        debug!(%peer, proxy = %route.proxy_name, "内网服务返回 101，转入裸字节双向中继");
+        return Ok(ForwardAttempt::Upgraded);
+    }
+
     let informational = (100..200).contains(&code);
     let no_body = informational || code == 204 || code == 304 || is_head;
 
@@ -2011,6 +2088,58 @@ where
         keep_alive,
         reusable,
     })
+}
+
+/// 101 升级之后的裸字节双向中继。
+///
+/// 调用前 [`forward_attempt`] 已经把 101 报头转发并 flush，且确认不再按
+/// HTTP 帧解析这条连接。这里接管访客的两半与整条上游流：
+///
+/// * 先把两边 `HttpIo` 的**预读缓冲**交给对方（WebSocket 客户端紧跟请求头
+///   的首帧、上游紧跟 101 头的首帧，以及 103 之后提前到达的字节都可能已经
+///   躺在缓冲里）；不交出去就会永久丢失。
+/// * 再把拆开的读 / 写半 `unsplit` 回完整流，用与 CONNECT 相同的
+///   [`nfrp_common::util::relay_between`] 做双向对拷（保留半关闭与单方向
+///   出错时的收尾语义）。
+/// * 101 之后不套 `vhostHTTPTimeout`：升级连接本来就是长连接，空闲是正常
+///   的；等待 101 报头的那段时间仍受该超时约束（在 [`forward_attempt`] 里）。
+/// * 访客断开后 `relay_between` 读到 EOF 并关闭上游写端，上游流随函数返回
+///   被丢弃；被取消时两端的流也一起释放。升级过的流**绝不入池**。
+///
+/// `_guard` 故意按值持有到中继结束：101 连接的活跃连接计数要覆盖整个隧道
+/// 生命周期（与 CONNECT 一致），而不是在 101 头发出后立刻减回去。
+async fn relay_upgraded_http<S>(
+    mut io: HttpIo<ReadHalf<S>>,
+    mut visitor_out: WriteHalf<S>,
+    mut upstream: Upstream,
+    _guard: Option<ConnGuard>,
+    peer: SocketAddr,
+    route: &VhostRoute,
+) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + 'static,
+{
+    let early_visitor = io.take_buffered();
+    if !early_visitor.is_empty() {
+        debug!(%peer, bytes = early_visitor.len(), "101 升级后把访客预读字节交给上游");
+        upstream.write.write_all(&early_visitor).await?;
+    }
+    let early_upstream = upstream.read.take_buffered();
+    if !early_upstream.is_empty() {
+        debug!(%peer, bytes = early_upstream.len(), "101 升级后把上游预读字节交给访客");
+        visitor_out.write_all(&early_upstream).await?;
+    }
+    // 预读字节必须在 `unsplit` 之后不会再有 `HttpIo` 缓冲参与；这里一起 flush。
+    upstream.write.flush().await?;
+    visitor_out.flush().await?;
+
+    let mut visitor = io.stream.unsplit(visitor_out);
+    let mut upstream = upstream.read.stream.unsplit(upstream.write);
+    let r = nfrp_common::util::relay_between(&mut visitor, &mut upstream).await;
+    if let Err(e) = &r {
+        debug!(%peer, proxy = %route.proxy_name, "HTTP 101 升级隧道中断：{e}");
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -5722,10 +5851,28 @@ mod tests {
             spawn_vhost_http_stream(client, registry, Some(Duration::from_millis(200))).await;
 
         visitor
-            .write_all(b"GET /ws HTTP/1.1\r\nHost: a.example.com\r\n\r\n")
+            .write_all(
+                b"GET /ws HTTP/1.1\r\nHost: a.example.com\r\n\
+                  Connection: keep-alive, Upgrade\r\nUpgrade: websocket\r\n\
+                  Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+                  Sec-WebSocket-Version: 13\r\n\r\n",
+            )
             .await
             .unwrap();
-        read_until(&mut up_cli, b"\r\n\r\n", "上游收到升级请求").await;
+        let up_req = read_until(&mut up_cli, b"\r\n\r\n", "上游收到升级请求").await;
+        let up_req_text = String::from_utf8_lossy(&up_req).to_ascii_lowercase();
+        assert!(
+            up_req_text.contains("\r\nconnection: upgrade\r\n"),
+            "升级请求必须把 Connection 恢复成 Upgrade：{up_req_text:?}"
+        );
+        assert!(
+            up_req_text.contains("\r\nupgrade: websocket\r\n"),
+            "升级请求必须原样保留 Upgrade：{up_req_text:?}"
+        );
+        assert!(
+            up_req_text.contains("\r\nsec-websocket-key: dghlihnhbxbszsbub25jzq==\r\n"),
+            "端到端握手头不能丢：{up_req_text:?}"
+        );
         up_cli
             .write_all(b"HTTP/1.1 103 Early Hints\r\nLink: </app.js>\r\n\r\n")
             .await
@@ -5746,6 +5893,19 @@ mod tests {
             switched_text.starts_with("HTTP/1.1 101 Switching Protocols\r\n"),
             "101 必须作为最终响应转发：{switched_text:?}"
         );
+        let switched_lower = switched_text.to_ascii_lowercase();
+        assert!(
+            switched_lower.contains("\r\nconnection: upgrade\r\n"),
+            "101 必须回 Connection: Upgrade，不能是 keep-alive：{switched_text:?}"
+        );
+        assert!(
+            switched_lower.contains("\r\nupgrade: websocket\r\n"),
+            "101 必须保留 Upgrade: websocket：{switched_text:?}"
+        );
+        assert!(
+            !switched_lower.contains("connection: keep-alive"),
+            "101 不能写 Connection: keep-alive：{switched_text:?}"
+        );
 
         // 101 之后代理不应再自动补写任何 HTTP 响应（例如 200ms 超时后的 502）。
         // 它要么保留访客连接等下一请求、要么关闭，两者都不该出现额外字节。
@@ -5760,7 +5920,253 @@ mod tests {
             Ok(Err(_)) => {}
         }
         drop(visitor);
+        drop(up_cli);
         let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+    }
+
+    /// 101 升级必须转成**裸字节双向中继**：
+    ///
+    /// 1. 升级请求保留 `Connection: Upgrade` + `Upgrade: websocket`，其余逐跳
+    ///    头照常剥离；101 响应回 `Connection: Upgrade` + 原始 `Upgrade`（不能
+    ///    回 `keep-alive`）。
+    /// 2. 101 之后客户端 / 上游的裸字节（含紧跟在 101 报头后的预读帧、请求头
+    ///    之后提前发出的首帧）双向原样转发；大一点的帧也不能截断。
+    /// 3. 101 之后的空闲不再受 `vhostHTTPTimeout` 约束（这里是 150ms 超时下
+    ///    空闲 320ms 仍可继续收发）；上游正常 EOF 会以半关闭方式传给访客，
+    ///    任务在两端关闭后收尾。
+    #[tokio::test]
+    async fn http_101_升级保留_upgrade_头并裸字节双向中继预读与后续帧() {
+        async fn read_exact_n(stream: &mut DuplexStream, n: usize, what: &str) -> Vec<u8> {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+            let mut got = Vec::with_capacity(n);
+            let mut buf = [0u8; 4096];
+            while got.len() < n {
+                let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+                assert!(
+                    !left.is_zero(),
+                    "等待 {what} 超时，已收到 {}/{} 字节",
+                    got.len(),
+                    n
+                );
+                match tokio::time::timeout(left, stream.read(&mut buf)).await {
+                    Ok(Ok(0)) => {
+                        panic!("等待 {what} 时流提前 EOF，已收到 {}/{} 字节", got.len(), n)
+                    }
+                    Ok(Ok(k)) => got.extend_from_slice(&buf[..k]),
+                    Ok(Err(e)) => panic!("等待 {what} 时读失败：{e}"),
+                    Err(_) => panic!("等待 {what} 超时，已收到 {}/{} 字节", got.len(), n),
+                }
+            }
+            got
+        }
+
+        let registry = Arc::new(Registry::unlimited());
+        let client = dummy_client("run-http-101-upgrade-relay");
+        let (up_srv, mut up_cli) = duplex(64 * 1024);
+        client.submit_work(crate::pool::WorkItem::new(FrpConn::new(
+            Box::pin(up_srv),
+            nfrp_common::frp::WireVersion::V1,
+        )));
+        // 超时压到 150ms：既覆盖「等 101 报头」的预算，也验证 101 之后的空闲
+        // 不会被这个 HTTP 超时误杀。
+        let (mut visitor, task) =
+            spawn_vhost_http_stream(client, registry, Some(Duration::from_millis(150))).await;
+
+        // 请求头 + 首帧一次写入：首帧不能因为 `read_head` 把它读进预读缓冲而丢。
+        visitor
+            .write_all(
+                b"GET /ws HTTP/1.1\r\nHost: a.example.com\r\n\
+                  Connection: keep-alive, Upgrade\r\nUpgrade: websocket\r\n\
+                  Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+                  Sec-WebSocket-Version: 13\r\n\r\nCLIENT-EARLY",
+            )
+            .await
+            .unwrap();
+        let up_req = read_until(&mut up_cli, b"\r\n\r\n", "上游收到升级请求头").await;
+        let up_req_text = String::from_utf8_lossy(&up_req).to_ascii_lowercase();
+        // 这条工作连接前面还带着 StartWorkConn 的帧（与生产同一条流），因此
+        // 只看其中的 HTTP 请求行而不是要求整个读取缓冲以它开头。
+        assert!(
+            up_req_text.contains("get /ws http/1.1\r\n"),
+            "上游应收到升级请求行：{up_req_text:?}"
+        );
+        assert!(
+            up_req_text.contains("\r\nconnection: upgrade\r\n"),
+            "升级请求必须把 Connection 恢复为 Upgrade：{up_req_text:?}"
+        );
+        assert!(
+            up_req_text.contains("\r\nupgrade: websocket\r\n"),
+            "升级请求必须保留 Upgrade: websocket：{up_req_text:?}"
+        );
+        assert!(
+            up_req_text.contains("\r\nsec-websocket-key: dghlihnhbxbszsbub25jzq==\r\n"),
+            "Sec-WebSocket-Key 必须原样到达上游：{up_req_text:?}"
+        );
+
+        // 101 报头 + 首帧一次写入：上游预读缓冲里的字节必须交给访客。
+        up_cli
+            .write_all(
+                b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\n\
+                  Upgrade: websocket\r\n\
+                  Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n\
+                  UPSTREAM-EARLY",
+            )
+            .await
+            .unwrap();
+        let switched = read_until(&mut visitor, b"UPSTREAM-EARLY", "访客收到 101 与上游首帧").await;
+        let switched_text = String::from_utf8_lossy(&switched).to_string();
+        let switched_lower = switched_text.to_ascii_lowercase();
+        assert!(
+            switched_text.starts_with("HTTP/1.1 101 Switching Protocols\r\n"),
+            "{switched_text:?}"
+        );
+        assert!(
+            switched_lower.contains("\r\nconnection: upgrade\r\n"),
+            "101 必须是 Connection: Upgrade：{switched_text:?}"
+        );
+        assert!(
+            switched_lower.contains("\r\nupgrade: websocket\r\n"),
+            "101 必须保留 Upgrade: websocket：{switched_text:?}"
+        );
+        assert!(
+            !switched_lower.contains("connection: keep-alive"),
+            "101 不能写 Connection: keep-alive：{switched_text:?}"
+        );
+        assert!(
+            !switched_lower.contains("content-length:")
+                && !switched_lower.contains("transfer-encoding:"),
+            "101 是 1xx 无正文响应，不能带 framing 头：{switched_text:?}"
+        );
+        // 请求头后紧跟的首帧（原本在 `HttpIo` 预读缓冲里）必须交给上游。
+        read_until(&mut up_cli, b"CLIENT-EARLY", "上游收到访客预读首帧").await;
+
+        // 101 之后空闲 320ms（> 150ms 的 vhostHTTPTimeout）仍能继续收发。
+        tokio::time::sleep(Duration::from_millis(320)).await;
+        visitor.write_all(b"CLIENT-LATE").await.unwrap();
+        read_until(&mut up_cli, b"CLIENT-LATE", "空闲后访客帧仍到达上游").await;
+        up_cli.write_all(b"UPSTREAM-LATE").await.unwrap();
+        read_until(&mut visitor, b"UPSTREAM-LATE", "空闲后上游帧仍到达访客").await;
+
+        // 双向各 8 KiB 裸字节：不能按 HTTP 解析、不能截断。
+        let client_payload: Vec<u8> = (0..8192).map(|i| b'a' + (i % 26) as u8).collect();
+        let mut expected_client = b"CLIENT-BIG:".to_vec();
+        expected_client.extend_from_slice(&client_payload);
+        visitor.write_all(&expected_client).await.unwrap();
+        let got_by_upstream = read_exact_n(
+            &mut up_cli,
+            expected_client.len(),
+            "上游收到 8KiB 客户端负载",
+        )
+        .await;
+        assert_eq!(got_by_upstream, expected_client);
+
+        let upstream_payload: Vec<u8> = (0..8192).map(|i| b'A' + (i % 26) as u8).collect();
+        let mut expected_upstream = b"UPSTREAM-BIG:".to_vec();
+        expected_upstream.extend_from_slice(&upstream_payload);
+        up_cli.write_all(&expected_upstream).await.unwrap();
+        let got_by_visitor = read_exact_n(
+            &mut visitor,
+            expected_upstream.len(),
+            "访客收到 8KiB 上游负载",
+        )
+        .await;
+        assert_eq!(got_by_visitor, expected_upstream);
+
+        // 上游关闭 → 访客读到 EOF（半关闭语义）；visitor 关闭后中继任务结束。
+        drop(up_cli);
+        let mut tail = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), visitor.read_to_end(&mut tail))
+            .await
+            .expect("上游关闭后访客应收到 EOF")
+            .unwrap();
+        assert!(tail.is_empty(), "EOF 前不应再出现额外字节：{tail:?}");
+        drop(visitor);
+        let res = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("101 中继任务应在两端关闭后结束");
+        res.expect("handle_http 任务不应 panic").unwrap();
+    }
+
+    /// 升级请求在拿到 101 之前仍走 `vhostHTTPTimeout`：后端不响应时回 502，
+    /// 不能因为请求带 `Upgrade` 就无限等。
+    #[tokio::test]
+    async fn http_101_升级请求在响应头前仍受_vhost_http_timeout_约束() {
+        let registry = Arc::new(Registry::unlimited());
+        let client = dummy_client("run-http-101-timeout");
+        let (up_srv, mut up_cli) = duplex(64 * 1024);
+        client.submit_work(crate::pool::WorkItem::new(FrpConn::new(
+            Box::pin(up_srv),
+            nfrp_common::frp::WireVersion::V1,
+        )));
+        let (mut visitor, task) =
+            spawn_vhost_http_stream(client, registry, Some(Duration::from_millis(150))).await;
+
+        visitor
+            .write_all(
+                b"GET /ws HTTP/1.1\r\nHost: a.example.com\r\n\
+                  Connection: Upgrade\r\nUpgrade: websocket\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        read_until(&mut up_cli, b"\r\n\r\n", "上游收到升级请求").await;
+        let got = read_until(&mut visitor, b"502 Bad Gateway", "等待 101 超时后回 502").await;
+        let text = String::from_utf8_lossy(&got);
+        assert!(text.starts_with("HTTP/1.1 502 Bad Gateway\r\n"), "{text:?}");
+        assert!(text.contains("超时"), "{text:?}");
+        assert!(
+            !text.contains("101 Switching Protocols"),
+            "超时前不应编造 101：{text:?}"
+        );
+        drop(visitor);
+        drop(up_cli);
+        let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+    }
+
+    /// 101 升级后访客先断开：访客 EOF 必须传到上游写端（半关闭），而不是把
+    /// 上游流晾着；两端都关闭后任务收尾。
+    #[tokio::test]
+    async fn http_101_升级后访客断开传达到上游() {
+        let registry = Arc::new(Registry::unlimited());
+        let client = dummy_client("run-http-101-cancel");
+        let (up_srv, mut up_cli) = duplex(64 * 1024);
+        client.submit_work(crate::pool::WorkItem::new(FrpConn::new(
+            Box::pin(up_srv),
+            nfrp_common::frp::WireVersion::V1,
+        )));
+        let (mut visitor, task) =
+            spawn_vhost_http_stream(client, registry, Some(Duration::from_millis(150))).await;
+
+        visitor
+            .write_all(
+                b"GET /ws HTTP/1.1\r\nHost: a.example.com\r\n\
+                  Connection: Upgrade\r\nUpgrade: websocket\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        read_until(&mut up_cli, b"\r\n\r\n", "上游收到升级请求").await;
+        up_cli
+            .write_all(
+                b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\n\
+                  Upgrade: websocket\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        read_until(&mut visitor, b"\r\n\r\n", "访客收到 101").await;
+
+        // 访客断开：中继应关闭上游写端，上游读到 EOF（随后仍可往上游写）。
+        drop(visitor);
+        let mut buf = [0u8; 64];
+        let n = tokio::time::timeout(Duration::from_secs(2), up_cli.read(&mut buf))
+            .await
+            .expect("访客断开后上游应读到 EOF")
+            .unwrap();
+        assert_eq!(n, 0, "访客断开应表现为上游读端 EOF");
+
+        drop(up_cli);
+        let res = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("访客断开且上游关闭后中继任务应收尾");
+        res.expect("handle_http 任务不应 panic").unwrap();
     }
 
     /// 1xx 不设数量上限（Go 1.24+ 对经 `Got1xxResponse` 交付的 1xx 去掉了旧的
