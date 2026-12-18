@@ -556,7 +556,11 @@ fn proxy_auth_from_line(l: &str) -> Option<String> {
 
 /// 校验 HTTP 代理的 Basic 认证；不需要认证时直接放行。
 fn basic_ok(header_value: Option<&str>, user: &str, passwd: &str) -> bool {
-    if user.is_empty() {
+    // 官方 `http_proxy.go` 只要 `HTTPUser` 或 `HTTPPassword` **任一**非空就要求
+    // 认证（`if HTTPUser == "" && HTTPPassword == "" { return true }`）。
+    // 此前这里只看用户名：只配 `httpPassword` 时等同于完全敞开，与官方、
+    // `static_file` 和面板认证的「任一非空」口径不一致。
+    if user.is_empty() && passwd.is_empty() {
         return true;
     }
     let Some(v) = header_value else {
@@ -587,6 +591,10 @@ fn constant_time_eq(a: &str, b: &str) -> bool {
 
 mod http_proxy {
     use super::*;
+    use nfrp_common::http_relay::{
+        strip_hop_by_hop, transfer_encoding_is_unsupported, validate_request_framing,
+        wants_keep_alive, HeadParts, HttpIo,
+    };
 
     pub async fn serve(
         stream: BoxStream,
@@ -595,66 +603,213 @@ mod http_proxy {
         passwd: &str,
         dns_server: &str,
     ) -> Result<()> {
-        let mut io = Io::new(stream, leftover);
+        let mut io = HttpIo::with_prefill(stream, leftover);
 
-        // 请求行 + 头部
-        let request_line = io.line().await?;
+        // 请求行 + 头部。官方 `http.Server` 设了 60s 的 `ReadHeaderTimeout`；
+        // 这里用同样的上限，半截请求头不会把任务永久占住。
+        let lines = tokio::time::timeout(std::time::Duration::from_secs(60), io.read_head())
+            .await
+            .context("等待 HTTP 代理请求头超时")??;
+        let Some(lines) = lines else {
+            // 对端连上就关（健康检查 / 空连接）：安静收尾，与官方 Handle 一致。
+            return Ok(());
+        };
+
         let mut proxy_auth: Option<String> = None;
-        loop {
-            let l = io.line().await?;
-            if l.is_empty() {
-                break;
-            }
-            if let Some(v) = proxy_auth_from_line(&l) {
+        for l in &lines {
+            if let Some(v) = proxy_auth_from_line(l) {
                 proxy_auth = Some(v);
             }
         }
 
         if !basic_ok(proxy_auth.as_deref(), user, passwd) {
-            io.inner
-                .write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"frpc\"\r\nContent-Length: 0\r\n\r\n")
+            io.stream
+                .write_all(
+                    b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
                 .await?;
             bail!("HTTP 代理认证失败");
         }
 
-        let parts: Vec<&str> = request_line.split_whitespace().collect();
-        if parts.len() < 2 {
-            bail!("畸形的 HTTP 请求行：{request_line:?}");
-        }
-        let (method, target) = (parts[0], parts[1]);
+        let mut req = HeadParts::parse(&lines)?;
+        let method = req.start_token(0).unwrap_or("").to_string();
+        let target = req.start_token(1).unwrap_or("").to_string();
 
         if method.eq_ignore_ascii_case("CONNECT") {
             // 隧道模式：连上就回 200，之后纯转发
-            let Some((host, port)) = parse_authority(target, 443) else {
+            let Some((host, port)) = parse_authority(&target, 443) else {
                 bail!("CONNECT 目标格式不对：{target}");
             };
             let mut upstream = connect_upstream(&host, port, dns_server).await?;
-            io.inner
+            io.stream
                 .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
                 .await?;
-            util::relay_between(&mut io.inner, &mut upstream).await?;
+            // `leftover` / 预读缓冲里可能已经带着隧道首包；直接 relay 会把
+            // 它们丢掉，必须先拼回客户端流的最前面。
+            let pending = io.take_buffered();
+            let mut client = with_leftover(io.stream, pending);
+            util::relay_between(&mut client, &mut upstream).await?;
             return Ok(());
         }
 
-        // 绝对 URI 模式：GET http://host/path HTTP/1.1
-        let (host, port) = match target.strip_prefix("http://") {
-            Some(rest) => {
-                let authority = rest.split('/').next().unwrap_or(rest);
-                parse_authority(authority, 80)
-            }
-            None => None,
-        }
-        .ok_or_else(|| anyhow!("http_proxy 需要绝对 URI 或 CONNECT，收到：{request_line}"))?;
+        // 绝对 URI 模式：GET http://host:port/path?query HTTP/1.1
+        let Some((authority, origin)) = split_absolute_http_target(&target) else {
+            bail!(
+                "http_proxy 需要绝对 URI 或 CONNECT，收到：{}",
+                req.start_line
+            );
+        };
+        let Some((host, port)) = parse_authority(&authority, 80) else {
+            bail!("http_proxy 目标主机格式不对：{target}");
+        };
 
+        // RFC 7230 §3.3.3 / 官方 Go net/http：请求同时带 `Transfer-Encoding`
+        // 与 `Content-Length` 时以 TE 为准（官方实测上游只收到
+        // `Transfer-Encoding: chunked`，CL 被忽略）。这里同样先删掉 CL 再
+        // 校验，否则会把官方能正常转发的 CL+TE 误判成 400。
+        if req.get("transfer-encoding").is_some()
+            && req.count("content-length") > 0
+            && !transfer_encoding_is_unsupported(&req)
+        {
+            req.remove("content-length");
+        }
+
+        // 其余冲突 framing（重复 CL、无法识别的 TE）在连接上游之前失败关闭，
+        // 避免双方对请求体边界理解不一致。
+        if let Err(why) = validate_request_framing(&req) {
+            write_plain_error(&mut io.stream, "400 Bad Request", &format!("{why}\n")).await?;
+            bail!("http_proxy 请求 framing 非法：{why}");
+        }
+
+        let head = forward_request_head(&mut req, &authority, &origin)?;
         let mut upstream = connect_upstream(&host, port, dns_server).await?;
-        // 原样转发请求行与头部 —— 绝对 URI 大多数服务端都能接受
-        let mut head = String::new();
-        head.push_str(&request_line);
-        head.push_str("\r\nHost: ");
-        head.push_str(&host);
-        head.push_str("\r\nConnection: close\r\n\r\n");
-        upstream.write_all(head.as_bytes()).await?;
-        util::relay_between(&mut io.inner, &mut upstream).await?;
+        upstream.write_all(&head).await?;
+        // 读头阶段预读进缓冲的正文（或 leftover 里的首包）必须排在后续字节
+        // 之前送给上游；否则 CL/TE 保住了，正文却少了开头。
+        let pending = io.take_buffered();
+        let mut client = with_leftover(io.stream, pending);
+        util::relay_between(&mut client, &mut upstream).await?;
+        Ok(())
+    }
+
+    /// 把非 CONNECT 的代理请求改写成发给上游的报文。
+    ///
+    /// Round 24 之前这里只保留请求行，另拼一个不带端口的 `Host` 和
+    /// `Connection: close`：`X-Probe` / `Cookie` / `Authorization` 等端到端头
+    /// 全丢，`Content-Length` / `Transfer-Encoding` 也没了，POST 正文会被上游
+    /// 当成下一条请求。现在与官方 `removeProxyHeaders` + `DefaultTransport`
+    /// 的口径对齐：
+    ///
+    /// * 请求行改成 origin-form（`GET /path?q HTTP/1.1`）；
+    /// * `Host` 取绝对 URI 的 authority（保留非默认端口，覆盖客户端原值）；
+    /// * 端到端头原样保留（含重复头），逐跳头与 `Proxy-*` 摘除；
+    /// * `Content-Length` / `Transfer-Encoding` framing 保留，正文由调用方
+    ///   原样流式转发，不经过分块/解块改写；
+    /// * `Connection` 是逐跳头：按客户端意图（`req.Close`）重新表达，
+    ///   HTTP/1.1 keep-alive 不写 Connection，HTTP/1.0 才显式 keep-alive。
+    pub(super) fn forward_request_head(
+        req: &mut HeadParts,
+        authority: &str,
+        origin: &str,
+    ) -> Result<Vec<u8>> {
+        let method = req.start_token(0).unwrap_or("").to_string();
+        let version = req.start_token(2).unwrap_or("HTTP/1.1").to_string();
+        let client_wants_close = !wants_keep_alive(req);
+        let http_1_0 = version.eq_ignore_ascii_case("HTTP/1.0");
+
+        // `Connection` 里点名的字段也会被 `strip_hop_by_hop` 摘掉；若点的
+        // 恰好是 framing 头，必须先留底再补回，不能让剥逐跳头把体边界丢掉。
+        let cl_values: Vec<String> = req
+            .get_all("content-length")
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let te_values: Vec<String> = req
+            .get_all("transfer-encoding")
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+
+        // 逐跳头（Connection 及其点名项、Keep-Alive、Proxy-*、TE、Trailer、
+        // Upgrade）全部摘除。`Transfer-Encoding` 不在 HOP_BY_HOP 里，chunked
+        // 的线格式后面还要原样交给上游。
+        strip_hop_by_hop(req);
+        // 官方 removeProxyHeaders 还删了非标准的复数写法 `Trailers`；标准
+        // 的 `Trailer` 已随 HOP_BY_HOP 摘掉，这里保持同一口径。
+        req.remove("trailers");
+
+        if req.count("content-length") == 0 {
+            for v in cl_values {
+                req.headers.push(("Content-Length".to_string(), v));
+            }
+        }
+        if req.count("transfer-encoding") == 0 {
+            for v in te_values {
+                req.headers.push(("Transfer-Encoding".to_string(), v));
+            }
+        }
+
+        // 绝对 URI → origin-form；Host 保留端口。官方 `RoundTrip` 用的是
+        // `req.URL.Host`，客户端自己写的 Host 在绝对 URI 模式下不作数。
+        req.start_line = format!("{method} {origin} {version}");
+        req.remove("host");
+        // 放在请求行之后（与官方 `Request.Write` 的字段顺序一致），
+        // 便于对原始报文的测试按 `请求行\r\nHost: ...` 检查。
+        req.headers
+            .insert(0, ("Host".to_string(), authority.to_string()));
+
+        // 官方先 `req.Header.Del("Connection")`，再由 Transport 按 `req.Close`
+        // 决定是否补 `Connection: close`；keep-alive 的 HTTP/1.1 请求不写
+        // Connection（默认长连接），HTTP/1.0 才需要显式 keep-alive。
+        if client_wants_close {
+            req.set("Connection", "close");
+        } else if http_1_0 {
+            req.set("Connection", "keep-alive");
+        }
+
+        Ok(req.to_bytes())
+    }
+
+    /// 把绝对形式 `http://host:port/path?q` 拆成 `(authority, origin-form)`。
+    ///
+    /// * authority 不带 userinfo；`Host` 要保留显式写出的端口（含 IPv6 方括号）；
+    /// * origin-form 不含 fragment，空路径补 `/`，空路径 + 查询串补 `/?q`
+    ///   （对齐 Go `URL.RequestURI`）。
+    pub(super) fn split_absolute_http_target(target: &str) -> Option<(String, String)> {
+        let scheme = target.get(..7)?;
+        if !scheme.eq_ignore_ascii_case("http://") {
+            return None;
+        }
+        let rest = &target[7..];
+        let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let authority = rest[..end]
+            .rsplit_once('@')
+            .map(|(_, host)| host)
+            .unwrap_or(&rest[..end]);
+        if authority.is_empty() {
+            return None;
+        }
+
+        let after = &rest[end..];
+        let after = after.split('#').next().unwrap_or("");
+        let origin = if after.is_empty() {
+            "/".to_string()
+        } else if after.starts_with('?') {
+            format!("/{after}")
+        } else {
+            after.to_string()
+        };
+        Some((authority.to_string(), origin))
+    }
+
+    async fn write_plain_error(stream: &mut BoxStream, status: &str, body: &str) -> Result<()> {
+        let head = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        stream.write_all(head.as_bytes()).await?;
+        stream.write_all(body.as_bytes()).await?;
+        stream.flush().await?;
         Ok(())
     }
 
@@ -702,7 +857,10 @@ mod socks5 {
         let mut methods = vec![0u8; nmethods as usize];
         io.read_exact(&mut methods).await?;
 
-        let need_auth = !user.is_empty();
+        // 与官方 `socks5.go` 的 `opts.Username != "" || opts.Password != ""`
+        // 一致：只配密码时同样要求用户名密码子协商（此前只看 user，会把
+        // 仅配了 password 的 SOCKS5 代理变成匿名开放代理）。
+        let need_auth = !user.is_empty() || !passwd.is_empty();
         if need_auth {
             if !methods.contains(&USERPASS) {
                 io.inner.write_all(&[0x05, NO_METHOD]).await?;
@@ -1127,7 +1285,31 @@ mod tests {
         assert!(!basic_ok(None, "alice", "pw"), "没带凭据必须拒绝");
         assert!(
             basic_ok(None, "", ""),
-            "不配用户名 = 不要求认证（内网场景常见）"
+            "用户名和密码都不配 = 不要求认证（内网场景常见）"
+        );
+        // Round 24 client-plugins-web finding 1：官方只要 user / password
+        // 任一非空就要求认证（`if HTTPUser == "" && HTTPPassword == ""`）；
+        // 旧实现只看 user，只配 httpPassword 时匿名请求直接被放行。
+        let secret_only = format!("Basic {}", STANDARD.encode(b":secret"));
+        assert!(
+            !basic_ok(None, "", "secret"),
+            "只配密码时没带凭据必须拒绝，不能当成匿名开放代理"
+        );
+        assert!(
+            basic_ok(Some(&secret_only), "", "secret"),
+            "只配密码时用空用户名 + 该密码（`:secret`）必须可以通过"
+        );
+        assert!(
+            !basic_ok(Some(&secret_only), "", "wrong"),
+            "只配密码时仍然要校验密码"
+        );
+        assert!(
+            !basic_ok(Some(&good), "", "secret"),
+            "只配密码时空用户名/错误用户名的凭据必须拒绝"
+        );
+        assert!(
+            !basic_ok(None, "alice", ""),
+            "只配用户名时没带凭据同样必须拒绝"
         );
         assert!(!basic_ok(Some("Bearer x"), "a", "b"), "非 Basic 不认");
         assert!(
@@ -1417,6 +1599,148 @@ mod tests {
         }
     }
 
+    /// 在 duplex 上跑一个插件，返回客户端侧流与 serve 任务。
+    fn spawn_plugin(
+        cfg: &ProxyConfig,
+        leftover: Vec<u8>,
+    ) -> (tokio::io::DuplexStream, tokio::task::JoinHandle<Result<()>>) {
+        let plugin = Plugin::from_proxy(cfg)
+            .expect("配了插件应有结果")
+            .expect("测试插件应可构造");
+        let (peer, stream) = tokio::io::duplex(64 * 1024);
+        let serve = tokio::spawn(async move {
+            let ctx = Ctx {
+                proxy_name: "plugin-test",
+                src: None,
+                dns_server: "",
+                proxy_header: None,
+            };
+            plugin.serve(Box::pin(stream), leftover, &ctx).await
+        });
+        (peer, serve)
+    }
+
+    async fn wait_serve(serve: tokio::task::JoinHandle<Result<()>>) -> Result<()> {
+        tokio::time::timeout(IO_GUARD, serve)
+            .await
+            .expect("serve 收尾超时")
+            .expect("serve 任务不应 panic")
+    }
+
+    async fn read_to_end_guarded<S: tokio::io::AsyncRead + Unpin>(s: &mut S) -> Vec<u8> {
+        use tokio::io::AsyncReadExt;
+        let mut out = Vec::new();
+        tokio::time::timeout(IO_GUARD, s.read_to_end(&mut out))
+            .await
+            .expect("读响应到 EOF 超时")
+            .unwrap();
+        out
+    }
+
+    fn header_values(head: &str, name: &str) -> Vec<String> {
+        head.split("\r\n")
+            .skip(1)
+            .filter_map(|l| l.split_once(':'))
+            .filter(|(k, _)| k.trim().eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.trim().to_string())
+            .collect()
+    }
+
+    fn split_http_message(raw: &[u8]) -> (String, String) {
+        let text = String::from_utf8_lossy(raw);
+        let (head, body) = text
+            .split_once("\r\n\r\n")
+            .unwrap_or_else(|| panic!("HTTP 报文缺少头部结束符：{text:?}"));
+        (head.to_string(), body.to_string())
+    }
+
+    /// 从上游侧读取**一条完整请求**（头 + 按 CL / chunked framing 的正文），
+    /// 保留原始字节，供测试断言代理实际转发了哪些头、正文有没有变形。
+    async fn read_one_http_request(conn: &mut tokio::net::TcpStream) -> Vec<u8> {
+        use tokio::io::AsyncReadExt;
+        let mut raw = Vec::new();
+        let mut buf = [0u8; 4096];
+        let head_end = loop {
+            let n = tokio::time::timeout(IO_GUARD, conn.read(&mut buf))
+                .await
+                .expect("等待上游请求头超时")
+                .unwrap();
+            assert!(
+                n > 0,
+                "上游在收到完整请求头前 EOF：{:?}",
+                String::from_utf8_lossy(&raw)
+            );
+            raw.extend_from_slice(&buf[..n]);
+            if let Some(i) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                break i + 4;
+            }
+        };
+
+        let head = String::from_utf8_lossy(&raw[..head_end]).to_string();
+        let lines: Vec<String> = head
+            .split("\r\n")
+            .filter(|l| !l.is_empty())
+            .map(str::to_string)
+            .collect();
+        let req =
+            nfrp_common::http_relay::HeadParts::parse(&lines).expect("上游收到的请求头应合法");
+
+        if nfrp_common::http_relay::is_chunked(&req) {
+            loop {
+                let body = &raw[head_end..];
+                if body == &b"0\r\n\r\n"[..] || body.ends_with(b"\r\n0\r\n\r\n") {
+                    break;
+                }
+                let n = tokio::time::timeout(IO_GUARD, conn.read(&mut buf))
+                    .await
+                    .expect("等待上游 chunked 正文超时")
+                    .unwrap();
+                assert!(
+                    n > 0,
+                    "上游 chunked 正文未完整就 EOF：{:?}",
+                    String::from_utf8_lossy(&raw)
+                );
+                raw.extend_from_slice(&buf[..n]);
+            }
+        } else if let Some(cl) = nfrp_common::http_relay::body_length(&req) {
+            while raw.len() < head_end + cl {
+                let n = tokio::time::timeout(IO_GUARD, conn.read(&mut buf))
+                    .await
+                    .expect("等待上游请求正文超时")
+                    .unwrap();
+                assert!(
+                    n > 0,
+                    "上游请求正文未完整就 EOF：{:?}",
+                    String::from_utf8_lossy(&raw)
+                );
+                raw.extend_from_slice(&buf[..n]);
+            }
+        }
+        raw
+    }
+
+    /// 一次性上游：完整读走一条请求、把原始请求字节发回测试，再回固定响应
+    /// 并关连接（模拟真实 HTTP/1.1 源的 `Connection: close` 收尾）。
+    async fn spawn_recording_http_target(
+        response: &'static [u8],
+    ) -> (u16, tokio::sync::oneshot::Receiver<Vec<u8>>) {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let (mut conn, _) = tokio::time::timeout(IO_GUARD, listener.accept())
+                .await
+                .expect("等待上游连接超时")
+                .unwrap();
+            let raw = read_one_http_request(&mut conn).await;
+            let _ = tx.send(raw);
+            let _ = conn.write_all(response).await;
+            let _ = conn.shutdown().await;
+        });
+        (port, rx)
+    }
+
     /// `http_proxy` 的 CONNECT 目标主机名必须经 `dnsServer` 解析；mock DNS 把
     /// 黑洞地址放第一位，同时验证多地址 Happy Eyeballs 能回退到 127.0.0.1。
     #[tokio::test]
@@ -1482,6 +1806,504 @@ mod tests {
             seen.load(std::sync::atomic::Ordering::Relaxed) > 0,
             "http_proxy 的目标主机名必须经 dnsServer 解析"
         );
+    }
+
+    /// Round 24 client-plugins-web finding 1：只配 `httpPassword` 时官方要求
+    /// 认证；旧实现 `basic_ok` 只看用户名，CONNECT 与普通 GET 都匿名放行。
+    #[tokio::test]
+    async fn http_proxy_仅密码时必须认证() {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let mut cfg = proxy("http_proxy");
+        cfg.plugin_passwd = "secret".into();
+        assert!(cfg.plugin_user.is_empty(), "本测试只配密码");
+
+        let wrong = format!("Basic {}", STANDARD.encode(b":wrong"));
+        let cases = [
+            (
+                "CONNECT 无凭据",
+                "CONNECT 127.0.0.1:9 HTTP/1.1\r\nHost: 127.0.0.1:9\r\n\r\n".to_string(),
+            ),
+            (
+                "CONNECT 错密码",
+                format!(
+                    "CONNECT 127.0.0.1:9 HTTP/1.1\r\nHost: 127.0.0.1:9\r\nProxy-Authorization: {wrong}\r\n\r\n"
+                ),
+            ),
+            (
+                "GET 无凭据",
+                "GET http://127.0.0.1:9/x HTTP/1.1\r\nHost: 127.0.0.1:9\r\n\r\n".to_string(),
+            ),
+            (
+                "GET 错密码",
+                format!(
+                    "GET http://127.0.0.1:9/x HTTP/1.1\r\nHost: 127.0.0.1:9\r\nProxy-Authorization: {wrong}\r\n\r\n"
+                ),
+            ),
+        ];
+        for (name, req) in cases {
+            let (mut peer, serve) = spawn_plugin(&cfg, Vec::new());
+            peer.write_all(req.as_bytes()).await.unwrap();
+            let head = read_http_head(&mut peer).await;
+            assert!(
+                head.starts_with("HTTP/1.1 407"),
+                "{name}: 只配密码时必须回 407，实际：{head:?}"
+            );
+            assert!(
+                head.to_ascii_lowercase().contains("proxy-authenticate:"),
+                "{name}: 407 必须带 Proxy-Authenticate：{head:?}"
+            );
+            drop(peer);
+            assert!(
+                wait_serve(serve).await.is_err(),
+                "{name}: 认证失败应结束 serve"
+            );
+        }
+
+        // 用官方语义的空用户名 + 密码（Basic base64(":secret")）应真正通过，
+        // 证明「只配密码」不是把所有请求一律 407。
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let upstream = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut ping = [0u8; 4];
+            s.read_exact(&mut ping).await.unwrap();
+            assert_eq!(&ping, b"PING");
+            s.write_all(b"PONG").await.unwrap();
+            s.shutdown().await.unwrap();
+        });
+        let good = format!("Basic {}", STANDARD.encode(b":secret"));
+        let (mut peer, serve) = spawn_plugin(&cfg, Vec::new());
+        peer.write_all(
+            format!(
+                "CONNECT 127.0.0.1:{port} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nProxy-Authorization: {good}\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let head = read_http_head(&mut peer).await;
+        assert!(
+            head.starts_with("HTTP/1.1 200"),
+            "`:secret` 应通过认证并建立 CONNECT 隧道，实际：{head:?}"
+        );
+        peer.write_all(b"PING").await.unwrap();
+        let mut pong = [0u8; 4];
+        tokio::time::timeout(IO_GUARD, peer.read_exact(&mut pong))
+            .await
+            .expect("读隧道回显超时")
+            .unwrap();
+        assert_eq!(&pong, b"PONG");
+        drop(peer);
+        wait_serve(serve).await.expect("CONNECT 隧道应收尾成功");
+        tokio::time::timeout(IO_GUARD, upstream)
+            .await
+            .expect("上游任务收尾超时")
+            .unwrap();
+    }
+
+    /// Round 24 client-plugins-web finding 2：非 CONNECT 必须转发端到端头、
+    /// 改成 origin-form、`Host` 保留端口，并且只剥逐跳头 / 代理认证头。
+    ///
+    /// 同时用「只配密码 + 正确凭据」配置，顺带锁住非 CONNECT 路径的认证通过
+    /// 分支，以及 `Proxy-Authorization` 不会泄漏给上游。
+    #[tokio::test]
+    async fn http_proxy_非_connect_转发端到端头与_host端口() {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        use tokio::io::AsyncWriteExt;
+
+        let response: &'static [u8] =
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK";
+        let (port, got_rx) = spawn_recording_http_target(response).await;
+        let mut cfg = proxy("http_proxy");
+        cfg.plugin_passwd = "secret".into();
+        let auth = format!("Basic {}", STANDARD.encode(b":secret"));
+        let req = format!(
+            "GET http://127.0.0.1:{port}/hello?x=1#frag HTTP/1.1\r\n\
+             Host: wrong.invalid\r\n\
+             X-Probe: keep-me\r\n\
+             X-Multi: first\r\n\
+             X-Multi: second\r\n\
+             Cookie: session=abc\r\n\
+             Accept: text/plain\r\n\
+             Authorization: Bearer keep\r\n\
+             Connection: close, X-Hop\r\n\
+             X-Hop: drop-me\r\n\
+             Keep-Alive: timeout=5\r\n\
+             Proxy-Connection: keep-alive\r\n\
+             Proxy-Authenticate: Basic realm=\"x\"\r\n\
+             Proxy-Authorization: {auth}\r\n\
+             TE: trailers\r\n\
+             Trailer: X-Trailer\r\n\
+             Upgrade: h2c\r\n\
+             \r\n"
+        );
+        let (mut peer, serve) = spawn_plugin(&cfg, Vec::new());
+        peer.write_all(req.as_bytes()).await.unwrap();
+        let resp = read_to_end_guarded(&mut peer).await;
+        assert_eq!(resp, response, "上游响应应原样回给访客");
+        drop(peer);
+        wait_serve(serve).await.expect("非 CONNECT 请求应正常收尾");
+
+        let raw = tokio::time::timeout(IO_GUARD, got_rx)
+            .await
+            .expect("等待上游记录超时")
+            .expect("上游记录通道关闭");
+        let (head, body) = split_http_message(&raw);
+        assert_eq!(body, "", "GET 不应凭空产生正文");
+        assert_eq!(
+            head.lines().next(),
+            Some("GET /hello?x=1 HTTP/1.1"),
+            "请求行必须改成 origin-form，且去掉 fragment"
+        );
+        assert_eq!(
+            header_values(&head, "host"),
+            vec![format!("127.0.0.1:{port}")],
+            "Host 必须取绝对 URI 的 authority 并保留端口，不能沿用客户端伪造值"
+        );
+        assert_eq!(header_values(&head, "x-probe"), vec!["keep-me"]);
+        assert_eq!(header_values(&head, "x-multi"), vec!["first", "second"]);
+        assert_eq!(header_values(&head, "cookie"), vec!["session=abc"]);
+        assert_eq!(header_values(&head, "accept"), vec!["text/plain"]);
+        assert_eq!(
+            header_values(&head, "authorization"),
+            vec!["Bearer keep"],
+            "普通 Authorization 是端到端头，不能当代理认证头误删"
+        );
+        assert_eq!(
+            header_values(&head, "connection"),
+            vec!["close"],
+            "客户端要求 close 时，Connection 应重写为 close"
+        );
+        for gone in [
+            "x-hop",
+            "keep-alive",
+            "proxy-connection",
+            "proxy-authenticate",
+            "proxy-authorization",
+            "te",
+            "trailer",
+            "upgrade",
+        ] {
+            assert!(
+                header_values(&head, gone).is_empty(),
+                "{gone} 是逐跳 / 代理头，不应到达上游：{head:?}"
+            );
+        }
+        assert!(
+            !head.to_ascii_lowercase().contains("wrong.invalid"),
+            "绝对 URI 模式下客户端 Host 不应残留：{head:?}"
+        );
+    }
+
+    /// Round 24 client-plugins-web finding 2：Content-Length POST 的正文必须
+    /// 完整到达上游，不能被当成下一条请求或丢掉。
+    #[tokio::test]
+    async fn http_proxy_非_connect_转发_content_length_post_正文() {
+        use tokio::io::AsyncWriteExt;
+
+        let response: &'static [u8] =
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK";
+        let (port, got_rx) = spawn_recording_http_target(response).await;
+        let cfg = proxy("http_proxy");
+        let body = r#"{"a":1}"#;
+        assert_eq!(body.len(), 7);
+        let req = format!(
+            "POST http://127.0.0.1:{port}/submit?dry=1 HTTP/1.1\r\n\
+             Host: 127.0.0.1\r\n\
+             Content-Type: application/json\r\n\
+             Content-Length: {}\r\n\
+             X-Probe: keep-me\r\n\
+             Connection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let (mut peer, serve) = spawn_plugin(&cfg, Vec::new());
+        peer.write_all(req.as_bytes()).await.unwrap();
+        let resp = read_to_end_guarded(&mut peer).await;
+        assert_eq!(resp, response, "上游响应应原样回给访客");
+        drop(peer);
+        wait_serve(serve).await.expect("POST 应正常收尾");
+
+        let raw = tokio::time::timeout(IO_GUARD, got_rx)
+            .await
+            .expect("等待上游记录超时")
+            .expect("上游记录通道关闭");
+        let (head, got_body) = split_http_message(&raw);
+        assert_eq!(
+            got_body, body,
+            "Content-Length 请求的正文必须完整到达上游，不能丢、不能重复"
+        );
+        assert_eq!(
+            head.lines().next(),
+            Some("POST /submit?dry=1 HTTP/1.1"),
+            "POST 请求行同样要改成 origin-form"
+        );
+        assert_eq!(header_values(&head, "content-length"), vec!["7"]);
+        assert_eq!(
+            header_values(&head, "content-type"),
+            vec!["application/json"]
+        );
+        assert_eq!(header_values(&head, "x-probe"), vec!["keep-me"]);
+        assert_eq!(
+            header_values(&head, "host"),
+            vec![format!("127.0.0.1:{port}")]
+        );
+        assert!(
+            header_values(&head, "transfer-encoding").is_empty(),
+            "CL POST 不应凭空多出 Transfer-Encoding：{head:?}"
+        );
+    }
+
+    /// Round 24 client-plugins-web finding 2：chunked POST 的 `Transfer-Encoding`
+    /// 头与原始分块线格式必须都保留，不能丢 TE 或把正文重新分块/丢掉。
+    #[tokio::test]
+    async fn http_proxy_非_connect_转发_chunked_post_正文() {
+        use tokio::io::AsyncWriteExt;
+
+        let response: &'static [u8] =
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK";
+        let (port, got_rx) = spawn_recording_http_target(response).await;
+        let cfg = proxy("http_proxy");
+        let body = "5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
+        let req = format!(
+            "POST http://127.0.0.1:{port}/stream HTTP/1.1\r\n\
+             Host: ignored\r\n\
+             Content-Type: text/plain\r\n\
+             Transfer-Encoding: chunked\r\n\
+             Trailer: X-Checksum\r\n\
+             Connection: close\r\n\r\n{body}"
+        );
+        let (mut peer, serve) = spawn_plugin(&cfg, Vec::new());
+        peer.write_all(req.as_bytes()).await.unwrap();
+        let resp = read_to_end_guarded(&mut peer).await;
+        assert_eq!(resp, response, "上游响应应原样回给访客");
+        drop(peer);
+        wait_serve(serve).await.expect("chunked POST 应正常收尾");
+
+        let raw = tokio::time::timeout(IO_GUARD, got_rx)
+            .await
+            .expect("等待上游记录超时")
+            .expect("上游记录通道关闭");
+        let (head, got_body) = split_http_message(&raw);
+        assert_eq!(got_body, body, "chunked 正文与分块边界都必须原样到达上游");
+        assert_eq!(
+            head.lines().next(),
+            Some("POST /stream HTTP/1.1"),
+            "chunked POST 请求行同样要改成 origin-form"
+        );
+        assert_eq!(
+            header_values(&head, "transfer-encoding"),
+            vec!["chunked"],
+            "Transfer-Encoding 是请求体 framing，必须保留"
+        );
+        assert!(
+            header_values(&head, "content-length").is_empty(),
+            "chunked POST 不应凭空多出 Content-Length：{head:?}"
+        );
+        assert!(
+            header_values(&head, "trailer").is_empty(),
+            "Trailer 是逐跳头，应被摘掉：{head:?}"
+        );
+        assert_eq!(
+            header_values(&head, "host"),
+            vec![format!("127.0.0.1:{port}")]
+        );
+    }
+
+    /// 同时带 `Content-Length` 与 `Transfer-Encoding` 时，官方 Go net/http 以
+    /// TE 为准并忽略 CL（实测 official frpc v0.72.1 上游只收到
+    /// `Transfer-Encoding: chunked`）。这里也必须按同一口径转发，不能把
+    /// 官方能正常处理的请求误判成 400。
+    #[tokio::test]
+    async fn http_proxy_非_connect_同时带_cl_te_时按_te_转发() {
+        use tokio::io::AsyncWriteExt;
+
+        let response: &'static [u8] =
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK";
+        let (port, got_rx) = spawn_recording_http_target(response).await;
+        let cfg = proxy("http_proxy");
+        let body = "5\r\nhello\r\n0\r\n\r\n";
+        let req = format!(
+            "POST http://127.0.0.1:{port}/both HTTP/1.1\r\n\
+             Host: ignored\r\n\
+             Content-Length: 7\r\n\
+             Transfer-Encoding: chunked\r\n\
+             Connection: close\r\n\r\n{body}"
+        );
+        let (mut peer, serve) = spawn_plugin(&cfg, Vec::new());
+        peer.write_all(req.as_bytes()).await.unwrap();
+        let resp = read_to_end_guarded(&mut peer).await;
+        assert_eq!(resp, response, "上游响应应原样回给访客");
+        drop(peer);
+        wait_serve(serve).await.expect("CL+TE 请求应正常收尾");
+
+        let raw = tokio::time::timeout(IO_GUARD, got_rx)
+            .await
+            .expect("等待上游记录超时")
+            .expect("上游记录通道关闭");
+        let (head, got_body) = split_http_message(&raw);
+        assert_eq!(got_body, body, "应按 TE chunked 原样转发正文");
+        assert_eq!(header_values(&head, "transfer-encoding"), vec!["chunked"]);
+        assert!(
+            header_values(&head, "content-length").is_empty(),
+            "TE 存在时 CL 必须忽略并删除（与官方一致）：{head:?}"
+        );
+        assert_eq!(head.lines().next(), Some("POST /both HTTP/1.1"));
+    }
+
+    /// `StartWorkConn` 粘包时首个请求可能整个在 `leftover` 里；读头之后
+    /// 缓冲里残余的正文必须接回中继，不能只剩头、把正文吞掉。
+    #[tokio::test]
+    async fn http_proxy_非_connect_保留_leftover_首包与正文() {
+        let response: &'static [u8] =
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK";
+        let (port, got_rx) = spawn_recording_http_target(response).await;
+        let cfg = proxy("http_proxy");
+        let body = r#"{"a":1}"#;
+        let req = format!(
+            "POST http://127.0.0.1:{port}/leftover HTTP/1.1\r\n\
+             Host: ignored\r\n\
+             Content-Length: {}\r\n\
+             Connection: close\r\n\r\n{body}",
+            body.len()
+        );
+        // 整个请求（含正文）作为 leftover 交给 serve，模拟工作连接首包粘包。
+        let (mut peer, serve) = spawn_plugin(&cfg, req.into_bytes());
+        let resp = read_to_end_guarded(&mut peer).await;
+        assert_eq!(resp, response, "leftover 请求的响应应正常回给访客");
+        drop(peer);
+        wait_serve(serve).await.expect("leftover 请求应正常收尾");
+
+        let raw = tokio::time::timeout(IO_GUARD, got_rx)
+            .await
+            .expect("等待上游记录超时")
+            .expect("上游记录通道关闭");
+        let (head, got_body) = split_http_message(&raw);
+        assert_eq!(got_body, body, "leftover 缓冲里的正文不能丢");
+        assert_eq!(
+            head.lines().next(),
+            Some("POST /leftover HTTP/1.1"),
+            "leftover 请求同样要改写为 origin-form"
+        );
+    }
+
+    /// 纯函数锁：绝对 URI 拆分要涵盖端口、IPv6、空路径、query、fragment、
+    /// userinfo 与大小写 scheme；Host 必须不带 userinfo 但保留显式端口。
+    #[test]
+    fn absolute_http_target_拆分为_authority_与_origin_form() {
+        let split = super::http_proxy::split_absolute_http_target;
+        assert_eq!(
+            split("http://example.com:8080/a?x=1"),
+            Some(("example.com:8080".into(), "/a?x=1".into()))
+        );
+        assert_eq!(
+            split("HTTP://EXAMPLE.COM/a"),
+            Some(("EXAMPLE.COM".into(), "/a".into())),
+            "scheme 大小写不敏感，Host 保留原样且默认端口不补"
+        );
+        assert_eq!(
+            split("http://example.com"),
+            Some(("example.com".into(), "/".into())),
+            "空路径补 /"
+        );
+        assert_eq!(
+            split("http://example.com?x=1"),
+            Some(("example.com".into(), "/?x=1".into())),
+            "空路径带 query 补 /?x=1"
+        );
+        assert_eq!(
+            split("http://example.com/a?x=1#frag"),
+            Some(("example.com".into(), "/a?x=1".into())),
+            "origin-form 不带 fragment"
+        );
+        assert_eq!(
+            split("http://[::1]:8080/a"),
+            Some(("[::1]:8080".into(), "/a".into())),
+            "IPv6 方括号与端口原样保留"
+        );
+        assert_eq!(
+            split("http://user:pass@example.com:81/a"),
+            Some(("example.com:81".into(), "/a".into())),
+            "authority 不带 userinfo"
+        );
+        assert_eq!(split("https://example.com/a"), None);
+        assert_eq!(split("http:///a"), None);
+        assert_eq!(split("/relative"), None);
+    }
+
+    /// 纯函数锁：头改写必须同时做到 (a) 端到端头/重复头保留，(b) 逐跳与
+    /// Proxy-* 摘掉，(c) Connection 点名的 framing 头不能连带丢失。
+    #[test]
+    fn 非_connect_请求头改写保留框定头并剥逐跳头() {
+        use nfrp_common::http_relay::HeadParts;
+
+        let lines: Vec<String> = [
+            "POST http://example.com:8080/submit?x=1 HTTP/1.1",
+            "Host: spoofed.invalid",
+            "Content-Length: 5",
+            "Connection: close, Content-Length, X-Hop",
+            "X-Hop: drop-me",
+            "X-Keep: one",
+            "X-Keep: two",
+            "Proxy-Authorization: Basic YTpi",
+            "Proxy-Connection: keep-alive",
+            "Keep-Alive: timeout=5",
+            "TE: trailers",
+            "Upgrade: h2c",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let mut req = HeadParts::parse(&lines).unwrap();
+        let head =
+            super::http_proxy::forward_request_head(&mut req, "example.com:8080", "/submit?x=1")
+                .unwrap();
+        let head = String::from_utf8(head).unwrap();
+        assert!(
+            head.starts_with("POST /submit?x=1 HTTP/1.1\r\n"),
+            "必须改成 origin-form：{head:?}"
+        );
+        assert_eq!(header_values(&head, "host"), vec!["example.com:8080"]);
+        assert_eq!(
+            header_values(&head, "content-length"),
+            vec!["5"],
+            "即便 Connection 点名 Content-Length，framing 头也必须补回"
+        );
+        assert_eq!(header_values(&head, "connection"), vec!["close"]);
+        assert_eq!(header_values(&head, "x-keep"), vec!["one", "two"]);
+        assert!(header_values(&head, "x-hop").is_empty());
+        assert!(header_values(&head, "proxy-authorization").is_empty());
+        assert!(header_values(&head, "proxy-connection").is_empty());
+        assert!(header_values(&head, "keep-alive").is_empty());
+        assert!(header_values(&head, "te").is_empty());
+        assert!(header_values(&head, "upgrade").is_empty());
+
+        // HTTP/1.1 keep-alive：Connection 是逐跳头应被摘掉，官方此时不补
+        // Connection（默认长连接）；HTTP/1.0 无 keep-alive 才补 close。
+        for (start, conn, expect) in [
+            (
+                "GET http://example.com/a HTTP/1.1",
+                "Connection: keep-alive, X-Hop",
+                None,
+            ),
+            ("GET http://example.com/a HTTP/1.0", "", Some("close")),
+        ] {
+            let mut lines = vec![start.to_string(), "Host: x".to_string()];
+            if !conn.is_empty() {
+                lines.push(conn.to_string());
+            }
+            let mut req = HeadParts::parse(&lines).unwrap();
+            let head =
+                super::http_proxy::forward_request_head(&mut req, "example.com", "/a").unwrap();
+            let head = String::from_utf8(head).unwrap();
+            let got = header_values(&head, "connection");
+            assert_eq!(
+                got,
+                expect.map(|s| vec![s.to_string()]).unwrap_or_default(),
+                "{start} / {conn}: Connection 语义不对：{head:?}"
+            );
+        }
     }
 
     /// `socks5` 的 ATYP=DOMAIN 目标主机名同样必须经 `dnsServer` 解析。
@@ -1555,6 +2377,115 @@ mod tests {
             seen.load(std::sync::atomic::Ordering::Relaxed) > 0,
             "socks5 的 DOMAIN 目标主机名必须经 dnsServer 解析"
         );
+    }
+
+    /// Round 24 client-plugins-web finding 1：只配 `password` 的 SOCKS5 也必须
+    /// 走 RFC 1929 子协商。官方 `socks5.go` 的条件是
+    /// `opts.Username != "" || opts.Password != ""`；旧实现只看 user，会把
+    /// 只配密码的代理变成接受 no-auth 的匿名开放代理。
+    #[tokio::test]
+    async fn socks5_仅密码时必须认证() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let mut cfg = proxy("socks5");
+        cfg.plugin_passwd = "secret".into();
+        assert!(cfg.plugin_user.is_empty(), "本测试只配密码");
+
+        // 1) 客户端只提供 no-auth：必须回 05 ff（无可用方法），不能 05 00。
+        let (mut peer, serve) = spawn_plugin(&cfg, Vec::new());
+        peer.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+        let mut method = [0u8; 2];
+        tokio::time::timeout(IO_GUARD, peer.read_exact(&mut method))
+            .await
+            .expect("SOCKS5 方法协商超时")
+            .unwrap();
+        assert_eq!(
+            method,
+            [0x05, 0xff],
+            "只配密码时不能接受 no-auth（否则可匿名使用）"
+        );
+        drop(peer);
+        assert!(
+            wait_serve(serve).await.is_err(),
+            "认证方式谈不拢应结束 serve"
+        );
+
+        // 2) 提供 userpass：空用户名 + secret 必须通过，并能正常 CONNECT。
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let upstream = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut ping = [0u8; 4];
+            s.read_exact(&mut ping).await.unwrap();
+            assert_eq!(&ping, b"PING");
+            s.write_all(b"PONG").await.unwrap();
+            s.shutdown().await.unwrap();
+        });
+        let (mut peer, serve) = spawn_plugin(&cfg, Vec::new());
+        peer.write_all(&[0x05, 0x02, 0x00, 0x02]).await.unwrap();
+        let mut method = [0u8; 2];
+        tokio::time::timeout(IO_GUARD, peer.read_exact(&mut method))
+            .await
+            .expect("SOCKS5 方法协商超时")
+            .unwrap();
+        assert_eq!(method, [0x05, 0x02], "应选择用户名密码认证");
+        // RFC 1929：VER=1, ULEN=0, PLEN=6, "secret"（对应官方 `:secret`）。
+        peer.write_all(&[0x01, 0x00, 0x06, b's', b'e', b'c', b'r', b'e', b't'])
+            .await
+            .unwrap();
+        let mut auth_reply = [0u8; 2];
+        tokio::time::timeout(IO_GUARD, peer.read_exact(&mut auth_reply))
+            .await
+            .expect("SOCKS5 用户名密码子协商超时")
+            .unwrap();
+        assert_eq!(
+            auth_reply,
+            [0x01, 0x00],
+            "空用户名 + secret 应通过 RFC 1929 认证"
+        );
+        let mut req = vec![0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1];
+        req.extend_from_slice(&port.to_be_bytes());
+        peer.write_all(&req).await.unwrap();
+        let mut reply = [0u8; 10];
+        tokio::time::timeout(IO_GUARD, peer.read_exact(&mut reply))
+            .await
+            .expect("SOCKS5 CONNECT 应答超时")
+            .unwrap();
+        assert_eq!(&reply[..2], &[0x05, 0x00], "SOCKS5 CONNECT 应成功");
+        peer.write_all(b"PING").await.unwrap();
+        let mut pong = [0u8; 4];
+        tokio::time::timeout(IO_GUARD, peer.read_exact(&mut pong))
+            .await
+            .expect("读 SOCKS5 隧道回显超时")
+            .unwrap();
+        assert_eq!(&pong, b"PONG");
+        drop(peer);
+        wait_serve(serve).await.expect("SOCKS5 隧道应收尾成功");
+        tokio::time::timeout(IO_GUARD, upstream)
+            .await
+            .expect("上游任务收尾超时")
+            .unwrap();
+
+        // 3) 密码错：必须回 01 01 并结束 serve。
+        let (mut peer, serve) = spawn_plugin(&cfg, Vec::new());
+        peer.write_all(&[0x05, 0x01, 0x02]).await.unwrap();
+        let mut method = [0u8; 2];
+        tokio::time::timeout(IO_GUARD, peer.read_exact(&mut method))
+            .await
+            .expect("SOCKS5 方法协商超时")
+            .unwrap();
+        assert_eq!(method, [0x05, 0x02]);
+        peer.write_all(&[0x01, 0x00, 0x05, b'w', b'r', b'o', b'n', b'g'])
+            .await
+            .unwrap();
+        let mut auth_reply = [0u8; 2];
+        tokio::time::timeout(IO_GUARD, peer.read_exact(&mut auth_reply))
+            .await
+            .expect("SOCKS5 用户名密码子协商超时")
+            .unwrap();
+        assert_eq!(auth_reply, [0x01, 0x01], "错误密码必须被拒绝");
+        drop(peer);
+        assert!(wait_serve(serve).await.is_err(), "密码校验失败应结束 serve");
     }
 
     /// 端到端（仅 Unix）：`unix_domain_socket` 插件必须把 `leftover` 转给
