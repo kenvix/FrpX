@@ -227,14 +227,20 @@ impl TunnelSession for p2p::P2PSession {
 type PunchFuture = Pin<Box<dyn Future<Output = Result<Arc<dyn TunnelSession>>> + Send>>;
 type PunchFn = Arc<dyn Fn() -> PunchFuture + Send + Sync>;
 
-/// 管理键：`(user, visitor name, target, secret_key, route generation)`。
+/// 管理键：`(user, visitor name, target, secret_key, route generation,
+/// effective protocol, disableAssistedAddrs)`。
 ///
 /// **不能拿 `run_id` 当会话代号**：控制连接重连时客户端会把上次的 `run_id`
 /// 原样带回去，服务端也沿用同一个值（官方 frpc/frps 的"替换旧会话"语义）。
 /// 但重连后 `P2PRoute` / `PunchBus` 已经是新建的一整套，旧 manager 手里的
 /// `PunchBus` 接收端早随旧控制连接没了。按 [`p2p::P2PRoute::generation`]
 /// 做键，才能保证新会话一定拿到新 manager；会话结束时还会按代号清理。
-type TunnelKey = (String, String, String, String, u64);
+///
+/// 仅改 visitor 配置的 reload 不会重建控制会话（route generation 不变），
+/// 却可能改 `protocol` / `natTraversal.disableAssistedAddrs`；它们决定
+/// manager 里的 punch 闭包。把实际生效值也编进键，reload 后才会换用新
+/// punch，而不是复用旧 manager。
+type TunnelKey = (String, String, String, String, u64, u8, bool);
 
 /// 打洞失败后的最短重试间隔。
 ///
@@ -610,18 +616,30 @@ fn tunnel_manager_for_with_punch(
     target: &str,
     punch: PunchFn,
 ) -> Arc<TunnelManager> {
+    // visitor-only reload 保持同一个 route generation，但可能把协议从
+    // quic 改成 kcp，或改 disableAssistedAddrs；这两项生效值必须参与缓存
+    // 键，否则 reload 后的新 punch 闭包永远不会被用到。
+    let protocol = p2p::visitor_effective_transport(cfg, route.transport);
+    let disable_assisted_addrs = cfg.nat_traversal.disable_assisted_addrs;
     let key: TunnelKey = (
         user.to_string(),
         cfg.name.clone(),
         target.to_string(),
         cfg.secret_key.clone(),
         route.generation,
+        protocol.to_u8(),
+        disable_assisted_addrs,
     );
     let mut map = tunnel_managers().lock().unwrap_or_else(|e| e.into_inner());
-    // 同一 visitor/target 旧控制会话（route generation 不同）的 manager 不再
-    // 复用；顺手从表里摘掉，避免反复重连导致表无限增长（已在途的 Arc 不受影响）。
+    // 同一 visitor/target 旧控制会话（route generation 不同）或 reload 改了
+    // 协议/assisted-address 调优的 manager 不再复用；顺手从表里摘掉，避免
+    // 反复重连或 reload 导致表无限增长（已在途的 Arc 不受影响）。
     map.retain(|k, _| {
-        !(k.0 == key.0 && k.1 == key.1 && k.2 == key.2 && k.3 == key.3 && k.4 != key.4)
+        !(k.0 == key.0
+            && k.1 == key.1
+            && k.2 == key.2
+            && k.3 == key.3
+            && (k.4 != key.4 || k.5 != key.5 || k.6 != key.6))
     });
     if let Some(existing) = map.get(&key) {
         return Arc::clone(existing);
@@ -641,6 +659,56 @@ pub(crate) fn clear_tunnel_managers(generation: u64) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .retain(|k, _| k.4 != generation);
+}
+
+/// 一个 visitor 的外围任务集合（目前只有 `keepTunnelOpen` worker）。
+///
+/// 这些 worker 以前是 fire-and-forget 的 `tokio::spawn`，`main` 只跟踪外层
+/// `visitor::run` 的 `JoinHandle`：reload/移除时 abort 外层任务并不会结束
+/// worker（它仍持有 `session_rx` 和旧目标，继续打洞/重试）。现在 `run` 把
+/// 每个附属任务的 `JoinHandle` 登记到这里，`main` 的 visitor 任务集合一并
+/// 持有它并在 reload 时 `abort` + `await`；即使外层任务在清理前就被取消，
+/// `Drop` 也会兜底 abort 尚未停止的 worker。
+#[derive(Default)]
+pub(crate) struct VisitorAuxTasks {
+    handles: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+}
+
+impl VisitorAuxTasks {
+    fn spawn(&self, fut: impl Future<Output = ()> + Send + 'static) {
+        let handle = tokio::spawn(fut);
+        self.handles
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(handle);
+    }
+
+    /// abort 并等待本 visitor 的所有附属任务真正退出。
+    pub(crate) async fn stop_all(&self) {
+        let handles: Vec<_> = {
+            let mut guard = self.handles.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *guard)
+        };
+        for handle in &handles {
+            handle.abort();
+        }
+        for handle in handles {
+            let _ = handle.await;
+        }
+    }
+}
+
+impl Drop for VisitorAuxTasks {
+    fn drop(&mut self) {
+        for handle in self
+            .handles
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain(..)
+        {
+            handle.abort();
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -698,11 +766,13 @@ impl RetryLimiter {
     }
 }
 
-/// 官方 `keepTunnelOpenWorker` 的入口（`run` 在 `keepTunnelOpen = true` 时 spawn）。
+/// 官方 `keepTunnelOpenWorker` 的入口（`run` 在 `keepTunnelOpen = true` 时
+/// spawn，并把 `JoinHandle` 登记到 [`VisitorAuxTasks`] 供 reload 回收）。
 fn spawn_keep_tunnel_open(
     session_rx: watch::Receiver<Option<Arc<ClientSession>>>,
     cfg: VisitorConfig,
     identity: WireIdentity,
+    aux: &VisitorAuxTasks,
 ) {
     let factory_cfg = cfg.clone();
     let make_punch: KeepAlivePunchFactory = Arc::new(move |route, target| {
@@ -719,7 +789,7 @@ fn spawn_keep_tunnel_open(
             factory_cfg.nat_traversal.disable_assisted_addrs,
         )
     });
-    tokio::spawn(keep_tunnel_open_worker(
+    aux.spawn(keep_tunnel_open_worker(
         session_rx,
         cfg,
         identity,
@@ -875,6 +945,54 @@ pub async fn run<U: Into<WireIdentity>>(
     user: U,
     dns_server: String,
 ) -> Result<()> {
+    let aux = Arc::new(VisitorAuxTasks::default());
+    let result = run_inner(session_rx, cfg, user, dns_server, &aux).await;
+    // 裸 `run` 没有调用方继续持有 `aux`：即使 bindPort <= 0 的 keepalive
+    // worker 已登记，这里返回后 aux 也会被 drop，所以显式 stop_all（被 abort
+    // 时则由 `Drop` 兜底 abort）——不会留下无人跟踪的 detached worker。
+    // main 走 run_tracked，由 VisitorTask 持有 aux 直到 reload/移除。
+    aux.stop_all().await;
+    result
+}
+
+/// 与 [`run`] 相同，但把 `keepTunnelOpen` 等附属任务的 `JoinHandle` 登记到
+/// 调用方持有的 `aux`：main 在 reload/移除时先 abort/await 外层任务，再调用
+/// [`VisitorAuxTasks::stop_all`] abort/await worker，确保旧 worker 不会在
+/// visitor 重载后继续打洞。
+pub(crate) async fn run_tracked<U: Into<WireIdentity>>(
+    session_rx: watch::Receiver<Option<Arc<ClientSession>>>,
+    cfg: VisitorConfig,
+    user: U,
+    dns_server: String,
+    aux: Arc<VisitorAuxTasks>,
+) -> Result<()> {
+    let keep_aux = is_keepalive_only_visitor(&cfg);
+    let result = run_inner(session_rx, cfg, user, dns_server, &aux).await;
+    // bindPort <= 0 且 keepTunnelOpen 的 xtcp visitor 在 run_inner 里登记
+    // worker 后立即返回（没有 listener 要等）；worker 仍登记在 aux 中，由
+    // main 的 VisitorTask 持有，直到 reload/移除时 stop_all。其余返回路径
+    // （校验失败、监听错误、监听循环结束）都当场停掉 worker。
+    if result.is_err() || !keep_aux {
+        aux.stop_all().await;
+    }
+    result
+}
+
+/// `bindPort <= 0` 且开启 `keepTunnelOpen` 的 xtcp visitor：没有本地 listener
+/// 可等，运行期由保活 worker 支撑。`run_inner` 登记 worker 后立即返回，worker
+/// 的 `JoinHandle` 留在 `VisitorAuxTasks` 里，必须由持有 aux 的调用方在
+/// reload/移除时 `stop_all`。
+fn is_keepalive_only_visitor(cfg: &VisitorConfig) -> bool {
+    cfg.visitor_type == "xtcp" && cfg.keep_tunnel_open && cfg.bind_port <= 0
+}
+
+async fn run_inner<U: Into<WireIdentity>>(
+    session_rx: watch::Receiver<Option<Arc<ClientSession>>>,
+    cfg: VisitorConfig,
+    user: U,
+    dns_server: String,
+    aux: &VisitorAuxTasks,
+) -> Result<()> {
     if cfg.server_name.is_empty() {
         bail!("visitor [{}] 未配置 server_name（目标代理名）", cfg.name);
     }
@@ -905,7 +1023,7 @@ pub async fn run<U: Into<WireIdentity>>(
     // 本地端口（bindPort = -1 的 fallback 目标同样会主动保活）。它跟随
     // `session_rx` 的控制会话换代；未配置时完全沿用按需打洞的旧行为。
     if cfg.visitor_type == "xtcp" && cfg.keep_tunnel_open {
-        spawn_keep_tunnel_open(session_rx.clone(), cfg.clone(), identity.clone());
+        spawn_keep_tunnel_open(session_rx.clone(), cfg.clone(), identity.clone(), aux);
     }
 
     // 先登记再决定是否监听：`bindPort = -1` 的 visitor 本身就是给别人做
@@ -922,6 +1040,16 @@ pub async fn run<U: Into<WireIdentity>>(
             target = %target,
             "bind_port <= 0，visitor 不监听本地端口（可供 fallbackTo 使用）"
         );
+        if is_keepalive_only_visitor(&cfg) {
+            // 旧实现在这里 return 后把 worker 留成 fire-and-forget 的 detached
+            // task；现在 worker 的 JoinHandle 已在 aux 中，由持有 aux 的
+            // main VisitorTask 在 reload/移除时 stop_all（裸 `run` 返回时会
+            // 自行 stop_all）。
+            info!(
+                visitor = %cfg.name,
+                "keepTunnelOpen 保活任务随 visitor 任务集合跟踪（bind_port <= 0）"
+            );
+        }
         return Ok(());
     }
 
@@ -2340,5 +2468,201 @@ mod tests {
         task.abort();
         clear_tunnel_managers(generation);
         drop(session_tx);
+    }
+
+    /// Round 25：visitor-only reload 不重建控制会话（`route.generation` 不变），
+    /// 但 `protocol` / `disableAssistedAddrs` 是可热改的 xtcp 调优字段。它们
+    /// 必须参与 [`TunnelKey`]，否则 reload 后仍复用旧 manager 的 punch 闭包。
+    #[tokio::test]
+    async fn round25_reload_tuning_change_does_not_reuse_stale_tunnel_manager() {
+        let cc = Arc::new(ClientConfig {
+            server_addr: "127.0.0.1".into(),
+            server_port: 1,
+            tcp_mux: false,
+            tls_enable: false,
+            p2p_enable: true,
+            p2p_port: Some(12345),
+            ..Default::default()
+        });
+        let (route, _punch_rx) = p2p::setup(&cc).await.expect("p2p setup 应给出 route");
+        clear_tunnel_managers(route.generation);
+        let mut cfg = VisitorConfig {
+            name: unique("xtcp-reload-tuning"),
+            visitor_type: "xtcp".into(),
+            server_name: "target".into(),
+            secret_key: "reload-sk".into(),
+            protocol: "quic".into(),
+            ..Default::default()
+        };
+        let online = Arc::new(AtomicBool::new(true));
+        let old_calls = Arc::new(AtomicUsize::new(0));
+        let old_manager = tunnel_manager_for_with_punch(
+            &route,
+            &cfg,
+            "alice",
+            "alice.target",
+            switchable_punch(old_calls.clone(), online.clone()),
+        );
+
+        // 与 visitor-only reload 一致：route.generation 不变，只改 protocol。
+        cfg.protocol = "kcp".into();
+        let new_calls = Arc::new(AtomicUsize::new(0));
+        let new_manager = tunnel_manager_for_with_punch(
+            &route,
+            &cfg,
+            "alice",
+            "alice.target",
+            switchable_punch(new_calls.clone(), online.clone()),
+        );
+        assert!(
+            !Arc::ptr_eq(&old_manager, &new_manager),
+            "protocol quic -> kcp 后不得复用旧 TunnelManager/punch 闭包"
+        );
+        let _stream = new_manager
+            .acquire(None)
+            .await
+            .expect("protocol 改变后的新 manager 应能打洞");
+        assert_eq!(
+            old_calls.load(Ordering::SeqCst),
+            0,
+            "新协议 manager 不得再调用旧协议 punch"
+        );
+        assert_eq!(
+            new_calls.load(Ordering::SeqCst),
+            1,
+            "新协议 manager 必须调用 reload 后的新 punch"
+        );
+
+        // 只改 disableAssistedAddrs（protocol 保持 kcp）同样要换 manager。
+        cfg.nat_traversal.disable_assisted_addrs = true;
+        let assisted_calls = Arc::new(AtomicUsize::new(0));
+        let assisted_manager = tunnel_manager_for_with_punch(
+            &route,
+            &cfg,
+            "alice",
+            "alice.target",
+            switchable_punch(assisted_calls.clone(), online.clone()),
+        );
+        assert!(
+            !Arc::ptr_eq(&new_manager, &assisted_manager),
+            "disableAssistedAddrs 改变后不得复用旧 TunnelManager/punch 闭包"
+        );
+
+        clear_tunnel_managers(route.generation);
+    }
+
+    /// Round 25：外层 run 任务被 reload abort 后，keepTunnelOpen worker 也必须
+    /// 被取消，而不是变成 detached task 继续用旧目标打洞/重试。
+    #[tokio::test]
+    async fn round25_aborted_run_task_stops_keep_tunnel_open_worker() {
+        fn alive() -> usize {
+            tokio::runtime::Handle::current()
+                .metrics()
+                .num_alive_tasks()
+        }
+        let before = alive();
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("reserve port");
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+        let (_session_tx, session_rx) = watch::channel::<Option<Arc<ClientSession>>>(None);
+        let cfg = VisitorConfig {
+            name: unique("xtcp-keepalive-abort"),
+            visitor_type: "xtcp".into(),
+            server_name: "target".into(),
+            secret_key: "keepalive-sk".into(),
+            keep_tunnel_open: true,
+            bind_addr: "127.0.0.1".into(),
+            bind_port: i32::from(port),
+            ..Default::default()
+        };
+        let run_task = tokio::spawn(run(
+            session_rx,
+            cfg,
+            Arc::new(format!("alice-{}", std::process::id())),
+            String::new(),
+        ));
+        let mut during = before;
+        for _ in 0..200 {
+            during = alive();
+            if during >= before + 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            during,
+            before + 2,
+            "运行中的 xtcp visitor 应有外层 run + keepTunnelOpen 两个任务"
+        );
+
+        run_task.abort();
+        let _ = run_task.await;
+        let mut after = alive();
+        for _ in 0..200 {
+            after = alive();
+            if after == before {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        eprintln!("round25 aborted run alive_tasks: before={before} during={during} after={after}");
+        assert_eq!(
+            after, before,
+            "abort run 后 keepTunnelOpen worker 必须退出：alive_tasks {before} -> {during} -> {after}"
+        );
+    }
+
+    /// Round 25：`bindPort = -1` 的 xtcp visitor 不监听本地端口，但官方语义下
+    /// `keepTunnelOpen` worker 仍应保活。`run_tracked` 返回后 worker 的
+    /// JoinHandle 留在调用方持有的 aux 中；reload/移除时 `stop_all` 必须让它退出。
+    #[tokio::test]
+    async fn round25_bind_port_negative_keepalive_is_tracked_and_stopped() {
+        fn alive() -> usize {
+            tokio::runtime::Handle::current()
+                .metrics()
+                .num_alive_tasks()
+        }
+        let before = alive();
+        let (_session_tx, session_rx) = watch::channel::<Option<Arc<ClientSession>>>(None);
+        let cfg = VisitorConfig {
+            name: unique("xtcp-keepalive-no-listen"),
+            visitor_type: "xtcp".into(),
+            server_name: "target".into(),
+            secret_key: "keepalive-sk".into(),
+            keep_tunnel_open: true,
+            bind_port: -1,
+            ..Default::default()
+        };
+        let aux = Arc::new(VisitorAuxTasks::default());
+        run_tracked(
+            session_rx,
+            cfg,
+            Arc::new(format!("alice-{}", std::process::id())),
+            String::new(),
+            aux.clone(),
+        )
+        .await
+        .expect("bindPort=-1 的 xtcp visitor 应登记 worker 后返回");
+
+        let mut during = before;
+        for _ in 0..200 {
+            during = alive();
+            if during == before + 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            during,
+            before + 1,
+            "run 返回后 bindPort=-1 的 keepTunnelOpen worker 仍应由 aux 跟踪存活"
+        );
+
+        aux.stop_all().await;
+        let after = alive();
+        assert_eq!(
+            after, before,
+            "stop_all 后 bindPort=-1 的 keepTunnelOpen worker 必须退出：alive_tasks {before} -> {during} -> {after}"
+        );
     }
 }
