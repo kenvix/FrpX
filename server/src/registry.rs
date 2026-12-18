@@ -901,6 +901,17 @@ impl Registry {
     /// 都不回收，保留暂停会话并让原注册错误返回。否则同 user 的新会话可以
     /// 用错误的 `group_key`（甚至换一个组名 / 不带组）把仍在续传窗口内的
     /// 组路由整条顶掉。
+    ///
+    /// 整会话回收还会删掉暂停会话的**全部** vhost 路由，所以候选若只与
+    /// 其中一条普通兄弟路由 / TCP 端口 / visitor 冲突、却没有通过该会话
+    /// 全部分组路由的组认证，就不能整会话清理（否则分组域名会变空，错误
+    /// `group_key` 的候选随后可作为首个成员抢注）。此时：
+    /// * vhost 候选改为**路由级**回收，只摘掉与本次 `NewProxy` 真正冲突且
+    ///   可回收的路由（分组兄弟路由原样保留，仍归暂停会话所有）；
+    /// * 非 vhost 候选无法只摘路由，保留暂停会话并让原注册错误返回。
+    ///
+    /// 只有候选已通过全部分组路由的组认证时，才执行原有整会话回收。返回值
+    /// 是「整会话回收的会话数 + 路由级回收的会话数」，调用方据此重试。
     pub fn reclaim_suspended_conflicts(
         &self,
         cfg: &nfrp_common::config::ServerConfig,
@@ -917,13 +928,32 @@ impl Registry {
                 .collect()
         };
         let mut conflicting: Vec<ConnectionId> = Vec::new();
+        let mut route_scoped = 0usize;
         for (id, client) in &candidates {
-            if self.suspended_conflicts_with(client, cfg, auto_ports, user, m) {
+            if !self.suspended_conflicts_with(client, cfg, auto_ports, user, m) {
+                continue;
+            }
+            // 整会话清理会连带 `cleanup_client` 里的 `unregister_client`，把该
+            // 暂停会话**所有**分组 vhost 路由一起删掉。候选只有通过这些分组
+            // 路由的组凭据校验时，才允许整会话回收；否则错误 group_key 的
+            // 候选可借普通兄弟路由 / 端口 / visitor 冲突清空分组域名后再抢注
+            // 为首个成员。
+            if self.candidate_authorized_for_suspended_groups(client, user, m) {
                 conflicting.push(*id);
+                continue;
+            }
+            // 未通过组认证：改用**路由级**回收，只摘掉本次 NewProxy 真正冲突
+            // 且有权回收的 vhost 路由；受保护的分组兄弟路由原样保留，仍归
+            // 暂停会话所有并可在 TTL 内续传。非 vhost 的端口 / visitor 冲突
+            // 无法只摘路由，只能保留暂停会话并让原注册错误返回。
+            if let Some(removed) = self.remove_reclaimable_vhost_conflicts(client, cfg, user, m) {
+                if removed > 0 {
+                    route_scoped += 1;
+                }
             }
         }
         if conflicting.is_empty() {
-            return reclaimed;
+            return reclaimed + route_scoped;
         }
         let entries: Vec<SuspendedSession> = {
             let mut g = self.suspended.lock().unwrap_or_else(|e| e.into_inner());
@@ -933,7 +963,59 @@ impl Registry {
             self.reclaim_suspended(e);
             reclaimed += 1;
         }
-        reclaimed
+        reclaimed + route_scoped
+    }
+
+    /// 候选 `m` 是否通过了暂停会话 `client` 名下**全部**分组 vhost 路由的
+    /// 组认证（同租户 + 同组名 + 正确 `group_key`；tcpmux 组还要
+    /// `httpUser` / `httpPassword` 一致）。
+    ///
+    /// 整会话回收会删掉该会话的全部分组路由，所以只要它还有分组路由，回收
+    /// 前就必须通过本检查。没有分组路由 / 没有 vhost 表时返回 `true`。
+    fn candidate_authorized_for_suspended_groups(
+        &self,
+        client: &Arc<ClientState>,
+        user: &str,
+        m: &nfrp_common::frp::msg::NewProxy,
+    ) -> bool {
+        let Some(table) = self.vhosts() else {
+            return true;
+        };
+        // 组认证只看 user / group / group_key / http_user / http_pwd；
+        // kind 与 locations 只是 `VhostReclaimProbe` 的占位字段（非 vhost
+        // 候选的端口 / visitor 冲突也要过这道门，不能装作没有分组路由）。
+        let locations: [String; 0] = [];
+        let probe = vhost_reclaim_probe(
+            m,
+            user,
+            vhost_kind_for_proxy(&m.proxy_type).unwrap_or(VhostKind::Http),
+            &locations,
+        );
+        table.candidate_authorized_for_client_groups(client, &probe)
+    }
+
+    /// 候选 `m` 是 vhost 时，对暂停会话 `client` 做**路由级**回收：只摘掉
+    /// 与 `m` 真正冲突且可回收的 vhost 路由，保留其它路由（含分组兄弟路由）。
+    ///
+    /// 返回 `Some(摘掉的路由条数)`；`m` 不是 vhost 类型（或没有 vhost 表）时
+    /// 返回 `None`，调用方不能做路由级回收。只读冲突判定见
+    /// [`VhostTable::remove_reclaimable_conflicting_routes`]。
+    fn remove_reclaimable_vhost_conflicts(
+        &self,
+        client: &Arc<ClientState>,
+        cfg: &nfrp_common::config::ServerConfig,
+        user: &str,
+        m: &nfrp_common::frp::msg::NewProxy,
+    ) -> Option<usize> {
+        let kind = vhost_kind_for_proxy(&m.proxy_type)?;
+        let domains = vhost_reclaim_domains(cfg, m);
+        if domains.is_empty() {
+            return Some(0);
+        }
+        let locations = vhost_reclaim_locations(kind, m);
+        let table = self.vhosts()?;
+        let probe = vhost_reclaim_probe(m, user, kind, &locations);
+        Some(table.remove_reclaimable_conflicting_routes(client, &domains, &probe))
     }
 
     /// 暂停会话 `client` 是否占着与 `m` 冲突的资源。
@@ -954,7 +1036,7 @@ impl Registry {
         user: &str,
         m: &nfrp_common::frp::msg::NewProxy,
     ) -> bool {
-        match m.proxy_type.as_str() {
+        let conflicts = match m.proxy_type.as_str() {
             "tcp" | "udp" => {
                 let proto = PortProtocol::for_proxy_type(&m.proxy_type);
                 let ports = self.ports.lock().unwrap_or_else(|e| e.into_inner());
@@ -966,71 +1048,43 @@ impl Registry {
                         None => port >= 1024,
                         Some(ranges) => ranges.iter().any(|r| r.start <= port && port <= r.end),
                     };
-                    return ports.iter().any(|((p, port), pg)| {
+                    ports.iter().any(|((p, port), pg)| {
                         *p == proto
                             && in_allowed(*port)
                             && pg.members.iter().any(|b| same_client(&b.client, client))
-                    });
+                    })
+                } else {
+                    ports
+                        .get(&(proto, m.remote_port))
+                        .is_some_and(|pg| pg.members.iter().any(|b| same_client(&b.client, client)))
                 }
-                ports
-                    .get(&(proto, m.remote_port))
-                    .is_some_and(|pg| pg.members.iter().any(|b| same_client(&b.client, client)))
             }
             "http" | "https" | "tcpmux" => {
-                let kind = match m.proxy_type.as_str() {
-                    "http" => VhostKind::Http,
-                    "https" => VhostKind::Https,
-                    _ => VhostKind::TcpMux,
-                };
-                let mut domains: Vec<String> = m
-                    .custom_domains
-                    .iter()
-                    .map(|d| d.trim().to_ascii_lowercase())
-                    .filter(|d| !d.is_empty())
-                    .collect();
-                if !m.subdomain.is_empty() && !cfg.subdomain_host.is_empty() {
-                    domains.push(format!(
-                        "{}.{}",
-                        m.subdomain.trim().to_ascii_lowercase(),
-                        cfg.subdomain_host.trim().to_ascii_lowercase()
-                    ));
-                }
+                let kind = vhost_kind_for_proxy(&m.proxy_type).expect("vhost 分支必有对应 kind");
+                let domains = vhost_reclaim_domains(cfg, m);
                 if domains.is_empty() {
-                    return false;
+                    false
+                } else {
+                    let locations = vhost_reclaim_locations(kind, m);
+                    let Some(table) = self.vhosts() else {
+                        return false;
+                    };
+                    let probe = vhost_reclaim_probe(m, user, kind, &locations);
+                    domains.iter().any(|domain| {
+                        table
+                            .reclaimable_conflict_owners(domain, &probe)
+                            .iter()
+                            .any(|owner| same_client(owner, client))
+                    })
                 }
-                let locations: Vec<String> = match kind {
-                    VhostKind::TcpMux => vec![String::new()],
-                    _ if m.locations.is_empty() => vec!["/".to_string()],
-                    _ => m.locations.clone(),
-                };
-                let Some(table) = self.vhosts() else {
-                    return false;
-                };
-                let probe = VhostReclaimProbe {
-                    kind,
-                    locations: &locations,
-                    route_by_http_user: &m.route_by_http_user,
-                    http_user: &m.http_user,
-                    http_pwd: &m.http_pwd,
-                    group: &m.group,
-                    group_key: &m.group_key,
-                    // 候选路由属于**新会话**；用调用方传入的新会话 user
-                    // 与暂停路由的 owner 比较，避免跨租户同名组被误判可回收。
-                    user,
-                };
-                domains.iter().any(|domain| {
-                    table
-                        .reclaimable_conflict_owners(domain, &probe)
-                        .iter()
-                        .any(|owner| same_client(owner, client))
-                })
             }
             "stcp" | "xtcp" | "sudp" => self
                 .visitors
                 .get(&m.proxy_name)
                 .is_some_and(|e| same_client(&e.client, client)),
             _ => false,
-        }
+        };
+        conflicts
     }
 
     /// 续传过期 / 被拒绝时回收资源。
@@ -1671,6 +1725,68 @@ impl Drop for LoadGuard {
 /// 一个客户端可以注册多个代理，判代理要再加上 `proxy_name`。
 fn same_client(a: &Arc<ClientState>, b: &Arc<ClientState>) -> bool {
     Arc::ptr_eq(a, b)
+}
+
+/// `http` / `https` / `tcpmux` 对应的 vhost 类型；其余代理类型返回 `None`。
+fn vhost_kind_for_proxy(proxy_type: &str) -> Option<VhostKind> {
+    match proxy_type {
+        "http" => Some(VhostKind::Http),
+        "https" => Some(VhostKind::Https),
+        "tcpmux" => Some(VhostKind::TcpMux),
+        _ => None,
+    }
+}
+
+/// 候选 `NewProxy` 在服务端会注册的规范域名（小写），与
+/// `serve::register::register_vhost` 的 `custom_domains` / `subdomain` 规则一致。
+fn vhost_reclaim_domains(
+    cfg: &nfrp_common::config::ServerConfig,
+    m: &nfrp_common::frp::msg::NewProxy,
+) -> Vec<String> {
+    let mut domains: Vec<String> = m
+        .custom_domains
+        .iter()
+        .map(|d| d.trim().to_ascii_lowercase())
+        .filter(|d| !d.is_empty())
+        .collect();
+    if !m.subdomain.is_empty() && !cfg.subdomain_host.is_empty() {
+        domains.push(format!(
+            "{}.{}",
+            m.subdomain.trim().to_ascii_lowercase(),
+            cfg.subdomain_host.trim().to_ascii_lowercase()
+        ));
+    }
+    domains
+}
+
+/// 候选路由在路由表里使用的路径集合（与 `register_vhost` 的默认值一致）。
+fn vhost_reclaim_locations(kind: VhostKind, m: &nfrp_common::frp::msg::NewProxy) -> Vec<String> {
+    match kind {
+        VhostKind::TcpMux => vec![String::new()],
+        _ if m.locations.is_empty() => vec!["/".to_string()],
+        _ => m.locations.clone(),
+    }
+}
+
+/// 由候选 `NewProxy` 的组凭据构造 vhost 回收谓词用的 probe。
+fn vhost_reclaim_probe<'a>(
+    m: &'a nfrp_common::frp::msg::NewProxy,
+    user: &'a str,
+    kind: VhostKind,
+    locations: &'a [String],
+) -> VhostReclaimProbe<'a> {
+    VhostReclaimProbe {
+        kind,
+        locations,
+        route_by_http_user: &m.route_by_http_user,
+        http_user: &m.http_user,
+        http_pwd: &m.http_pwd,
+        group: &m.group,
+        group_key: &m.group_key,
+        // 候选路由属于**新会话**；用调用方传入的新会话 user 与暂停路由的
+        // owner 比较，避免跨租户同名组被误判可回收。
+        user,
+    }
 }
 
 /// 端口申领的结果。
@@ -4097,6 +4213,302 @@ mod tests {
         );
         assert!(victim.is_stopped());
         assert_eq!(r.suspended_count(), 0);
+    }
+
+    /// Round 21 sibling follow-up：暂停会话同时有普通路由和受保护分组路由时，
+    /// 普通兄弟候选只能触发**路由级**回收，不能整会话清理；受保护的分组
+    /// 路由必须原样保留，错误 group_key 的候选无法借兄弟路由抢注，正确 key
+    /// 的候选仍按组身份直接加入。
+    #[test]
+    fn reclaim_suspended_conflicts_route_scopes_plain_sibling_and_preserves_group_key() {
+        use crate::vhost::{VhostKind, VhostRoute};
+        use nfrp_common::frp::msg::NewProxy;
+
+        const PLAIN_DOMAIN: &str = "x21-sibling-plain.test";
+        const PLAIN2_DOMAIN: &str = "x21-sibling-plain2.test";
+        const GROUP_DOMAIN: &str = "x21-sibling-group.test";
+        const GROUP: &str = "siblinggrp";
+        const KEY: &str = "secret-key";
+
+        let route = |client: &Arc<ClientState>,
+                     name: &str,
+                     domain: &str,
+                     group: &str,
+                     group_key: &str|
+         -> Arc<VhostRoute> {
+            Arc::new(VhostRoute {
+                proxy_name: name.into(),
+                client: client.clone(),
+                domain: domain.into(),
+                locations: vec!["/".into()],
+                http_user: "alice".into(),
+                http_pwd: "s3cret".into(),
+                route_by_http_user: String::new(),
+                rewrite_host: String::new(),
+                req_headers: Default::default(),
+                resp_headers: Default::default(),
+                kind: VhostKind::Http,
+                group: group.into(),
+                group_key: group_key.into(),
+                pool_epoch: std::sync::atomic::AtomicU64::new(0),
+            })
+        };
+
+        let r = Registry::unlimited();
+        let cfg = nfrp_common::config::ServerConfig::default();
+        let table = Arc::new(VhostTable::default());
+        r.attach_vhosts(table.clone());
+
+        let victim = client_with_identity("alice", "cid-sibling-victim", "run-sibling-victim");
+        insert_client(&r, &victim);
+        for (name, domain, group, key) in [
+            ("alice.sibling-plain", PLAIN_DOMAIN, "", ""),
+            ("alice.sibling-plain2", PLAIN2_DOMAIN, "", ""),
+            ("alice.sibling-group", GROUP_DOMAIN, GROUP, KEY),
+        ] {
+            let slot = victim.reserve_proxy().expect("代理名额");
+            victim.add_proxy(name.into(), None, slot);
+            table
+                .register(route(&victim, name, domain, group, key))
+                .expect("注册暂停会话的路由");
+            r.metrics().proxies_active.inc();
+        }
+        suspend_now(&r, victim.clone());
+
+        let plain_owner = || -> Arc<ClientState> {
+            table
+                .lookup(PLAIN_DOMAIN, "/", None, VhostKind::Http)
+                .expect("普通兄弟路由仍在路由表中")
+                .0
+                .client
+                .clone()
+        };
+        let plain2_owner = || -> Arc<ClientState> {
+            table
+                .lookup(PLAIN2_DOMAIN, "/", None, VhostKind::Http)
+                .expect("另一条普通路由仍在路由表中")
+                .0
+                .client
+                .clone()
+        };
+        let group_owner = || -> Arc<ClientState> {
+            table
+                .lookup(GROUP_DOMAIN, "/", None, VhostKind::Http)
+                .expect("受保护分组路由仍在路由表中")
+                .0
+                .client
+                .clone()
+        };
+        assert!(Arc::ptr_eq(&plain_owner(), &victim));
+        assert!(Arc::ptr_eq(&group_owner(), &victim));
+        assert_eq!(r.suspended_count(), 1);
+
+        let group_candidate = |name: &str, key: &str, http_user: &str, http_pwd: &str| NewProxy {
+            proxy_name: name.into(),
+            proxy_type: "http".into(),
+            custom_domains: vec![GROUP_DOMAIN.into()],
+            group: GROUP.into(),
+            group_key: key.into(),
+            http_user: http_user.into(),
+            http_pwd: http_pwd.into(),
+            ..Default::default()
+        };
+        let plain_sibling = NewProxy {
+            proxy_name: "alice.attacker-plain".into(),
+            proxy_type: "http".into(),
+            custom_domains: vec![PLAIN_DOMAIN.into()],
+            ..Default::default()
+        };
+
+        // ① 直接错误 key：仍不能回收，暂停会话原样保留。
+        let wrong_key = group_candidate(
+            "alice.attacker-group-wrong",
+            "wrong-key",
+            "mallory",
+            "wrong",
+        );
+        assert_eq!(
+            r.reclaim_suspended_conflicts(&cfg, "alice", None, &wrong_key),
+            0
+        );
+        assert!(!victim.is_stopped());
+        assert_eq!(r.suspended_count(), 1);
+        assert!(Arc::ptr_eq(&group_owner(), &victim));
+
+        // ② 普通兄弟路由冲突：只做路由级回收。PLAIN 被摘掉，PLAIN2 与受保护
+        // 分组路由都保留，暂停会话不停止（仍可续传）。
+        assert_eq!(
+            r.reclaim_suspended_conflicts(&cfg, "alice", None, &plain_sibling),
+            1,
+            "普通兄弟路由冲突应只做路由级回收并返回待重试"
+        );
+        assert!(!victim.is_stopped(), "路由级回收不能停止暂停会话");
+        assert_eq!(r.suspended_count(), 1, "暂停会话必须仍在续传窗口");
+        assert!(table
+            .lookup(PLAIN_DOMAIN, "/", None, VhostKind::Http)
+            .is_none());
+        assert!(Arc::ptr_eq(&plain2_owner(), &victim));
+        assert!(
+            Arc::ptr_eq(&group_owner(), &victim),
+            "普通兄弟冲突不得连带删掉受保护分组路由"
+        );
+
+        // ③ 分组路由仍在：错误 key 候选不能注册成功，只能作为真实冲突失败；
+        // 分组路由继续归暂停会话所有。
+        let wrong_newcomer =
+            client_with_identity("alice", "cid-sibling-wrong", "run-sibling-wrong");
+        let err = table
+            .register(route(
+                &wrong_newcomer,
+                "alice.attacker-group-wrong",
+                GROUP_DOMAIN,
+                GROUP,
+                "wrong-key",
+            ))
+            .expect_err("错误 groupKey 必须被已有分组路由拒绝");
+        assert!(
+            err.to_string().contains("已被占用"),
+            "错误应为组身份冲突文案：{err}"
+        );
+        assert!(Arc::ptr_eq(&group_owner(), &victim));
+        assert_eq!(
+            r.reclaim_suspended_conflicts(&cfg, "alice", None, &wrong_key),
+            0
+        );
+        assert!(!victim.is_stopped());
+
+        // ④ 正确 key + 相同组参数：直接作为新成员加入，不回收暂停成员；
+        // lookup 跳过暂停中的旧成员。普通兄弟候选此时已被摘掉，不再冲突。
+        let right = group_candidate("alice.good-group", KEY, "alice", "s3cret");
+        assert_eq!(
+            r.reclaim_suspended_conflicts(&cfg, "alice", None, &right),
+            0,
+            "正确 key 应直接加入同组，而不是回收旧成员"
+        );
+        let newcomer = client_with_identity("alice", "cid-sibling-good", "run-sibling-good");
+        table
+            .register(route(
+                &newcomer,
+                "alice.good-group",
+                GROUP_DOMAIN,
+                GROUP,
+                KEY,
+            ))
+            .expect("正确 groupKey 的成员应能直接加入");
+        let (picked, _) = table
+            .lookup(GROUP_DOMAIN, "/", None, VhostKind::Http)
+            .expect("组内应命中");
+        assert!(
+            Arc::ptr_eq(&picked.client, &newcomer),
+            "lookup 必须跳过暂停中的旧成员"
+        );
+        assert_eq!(r.suspended_count(), 1);
+        assert!(!victim.is_stopped());
+        assert!(Arc::ptr_eq(&plain2_owner(), &victim));
+    }
+
+    /// Round 21 sibling follow-up：非 vhost（TCP 端口）兄弟冲突无法做路由级
+    /// 回收，因此在候选未通过暂停会话全部分组路由的组认证时必须保留整个
+    /// 暂停会话（分组路由不能被整会话清理删掉）；候选通过组认证后才走原有
+    /// 整会话回收。
+    #[test]
+    fn reclaim_suspended_conflicts_requires_group_auth_for_port_sibling() {
+        use crate::vhost::{VhostKind, VhostRoute};
+        use nfrp_common::frp::msg::NewProxy;
+
+        const DOMAIN: &str = "x21-port-sibling-group.test";
+        const PORT: u16 = 39551;
+
+        let r = Registry::unlimited();
+        let cfg = nfrp_common::config::ServerConfig::default();
+        let table = Arc::new(VhostTable::default());
+        r.attach_vhosts(table.clone());
+
+        let victim = client_with_identity(
+            "alice",
+            "cid-port-sibling-victim",
+            "run-port-sibling-victim",
+        );
+        insert_client(&r, &victim);
+        let slot = victim.reserve_proxy().expect("代理名额");
+        victim.add_proxy("alice.port-sibling".into(), Some(PORT), slot);
+        assert_eq!(
+            r.reserve_port(
+                PortProtocol::Tcp,
+                PORT,
+                "",
+                "",
+                "alice.port-sibling",
+                victim.clone()
+            )
+            .unwrap(),
+            PortClaim::Fresh
+        );
+        let slot = victim.reserve_proxy().expect("代理名额");
+        victim.add_proxy("alice.port-sibling-group".into(), None, slot);
+        table
+            .register(Arc::new(VhostRoute {
+                proxy_name: "alice.port-sibling-group".into(),
+                client: victim.clone(),
+                domain: DOMAIN.into(),
+                locations: vec!["/".into()],
+                http_user: String::new(),
+                http_pwd: String::new(),
+                route_by_http_user: String::new(),
+                rewrite_host: String::new(),
+                req_headers: Default::default(),
+                resp_headers: Default::default(),
+                kind: VhostKind::Http,
+                group: "portgrp".into(),
+                group_key: "secret-key".into(),
+                pool_epoch: std::sync::atomic::AtomicU64::new(0),
+            }))
+            .expect("注册暂停会话的受保护分组路由");
+        r.metrics().proxies_active.add(2);
+        suspend_now(&r, victim.clone());
+
+        let group_owner = || -> Arc<ClientState> {
+            table
+                .lookup(DOMAIN, "/", None, VhostKind::Http)
+                .expect("分组路由仍在路由表中")
+                .0
+                .client
+                .clone()
+        };
+        let port_sibling = NewProxy {
+            proxy_name: "alice.port-sibling-new".into(),
+            proxy_type: "tcp".into(),
+            remote_port: PORT,
+            ..Default::default()
+        };
+        assert_eq!(
+            r.reclaim_suspended_conflicts(&cfg, "alice", None, &port_sibling),
+            0,
+            "普通 TCP 兄弟冲突不能让未认证候选整会话回收"
+        );
+        assert!(!victim.is_stopped());
+        assert_eq!(r.suspended_count(), 1);
+        assert!(r.reserved_ports().contains(&PORT));
+        assert!(Arc::ptr_eq(&group_owner(), &victim));
+
+        // 候选携带该分组路由的正确 key：已通过全部分组路由认证，允许原有
+        // 整会话回收（端口释放、分组路由清掉、会话停止）。
+        let authorized_port_sibling = NewProxy {
+            proxy_name: "alice.port-sibling-new".into(),
+            proxy_type: "tcp".into(),
+            remote_port: PORT,
+            group: "portgrp".into(),
+            group_key: "secret-key".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            r.reclaim_suspended_conflicts(&cfg, "alice", None, &authorized_port_sibling),
+            1
+        );
+        assert!(victim.is_stopped());
+        assert_eq!(r.suspended_count(), 0);
+        assert!(!r.reserved_ports().contains(&PORT));
+        assert!(table.lookup(DOMAIN, "/", None, VhostKind::Http).is_none());
     }
 
     /// Round 7：`remote_port == 0` 的自动端口回收必须按候选范围识别占着候选

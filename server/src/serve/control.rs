@@ -5024,6 +5024,168 @@ mod tests {
         attacker.close().await;
     }
 
+    /// Round 21 sibling follow-up：暂停会话同时挂着普通代理与受保护分组代理
+    /// 时，普通兄弟代理的冲突回收只能做**路由级**回收（保留分组路由）；随后
+    /// 错误 groupKey 的会话仍不能抢注分组域名，正确 key 的会话仍按组身份加入。
+    ///
+    /// 修复前 `reclaim_suspended_conflicts` 会整会话清理，普通兄弟冲突把
+    /// 分组路由一起删掉，错误 key 的候选随后成为空桶里的首个成员。
+    #[tokio::test]
+    async fn suspended_vhost_group_plain_sibling_reclaim_preserves_group_key() {
+        let cfg = test_cfg(Some(18080));
+        let registry = test_registry(&cfg);
+        let table = Arc::new(VhostTable::default());
+        registry.attach_vhosts(table.clone());
+        const PLAIN_DOMAIN: &str = "x21-sibling-plain.example";
+        const GROUP_DOMAIN: &str = "x21-sibling-group.example";
+        let session = ConnectionId::random();
+
+        let plain_proxy = |name: &str| NewProxy {
+            proxy_name: name.into(),
+            proxy_type: "http".into(),
+            custom_domains: vec![PLAIN_DOMAIN.into()],
+            ..Default::default()
+        };
+        let group_proxy = |name: &str, key: &str| NewProxy {
+            proxy_name: name.into(),
+            proxy_type: "http".into(),
+            custom_domains: vec![GROUP_DOMAIN.into()],
+            group: "x21sibgrp".into(),
+            group_key: key.into(),
+            ..Default::default()
+        };
+        let group_owner = || -> Arc<ClientState> {
+            table
+                .lookup(GROUP_DOMAIN, "/", None, VhostKind::Http)
+                .expect("分组路由应仍在路由表中")
+                .0
+                .client
+                .clone()
+        };
+
+        let mut victim = spawn_session(
+            &cfg,
+            &registry,
+            "run-x21-sibling-victim",
+            "alice",
+            "cid-x21-sibling-victim",
+            nlink_state(session, true, None),
+        )
+        .await;
+        let victim_client = wait_registered(&registry, "run-x21-sibling-victim").await;
+        assert!(
+            read_resume_token(&mut victim.conn).await.len() > 8,
+            "暂停前应拿到续传令牌"
+        );
+        let resp = victim.proxy(plain_proxy("victim-plain")).await;
+        assert!(
+            resp.error.is_empty(),
+            "暂停前的普通代理应注册成功：{}",
+            resp.error
+        );
+        let resp = victim
+            .proxy(group_proxy("victim-group", "secret-key"))
+            .await;
+        assert!(
+            resp.error.is_empty(),
+            "暂停前的分组代理应注册成功：{}",
+            resp.error
+        );
+        assert!(Arc::ptr_eq(&group_owner(), &victim_client));
+        victim.close().await;
+        assert_eq!(registry.suspended_count(), 1, "断线后应进入续传窗口");
+        assert!(victim_client.is_suspended());
+
+        // 同 user、不同 client_id、普通兄弟路由（未带 group / key）：可以回收
+        // 普通路由并重试成功，但只能路由级回收，不能停止整个暂停会话。
+        let mut attacker = spawn_session(
+            &cfg,
+            &registry,
+            "run-x21-sibling-attacker",
+            "alice",
+            "cid-x21-sibling-attacker",
+            nlink_state(ConnectionId::random(), true, None),
+        )
+        .await;
+        let attacker_client = wait_registered(&registry, "run-x21-sibling-attacker").await;
+        let resp = attacker.proxy(plain_proxy("attacker-plain")).await;
+        assert!(
+            resp.error.is_empty(),
+            "普通兄弟路由应走路由级回收并重试成功：{}",
+            resp.error
+        );
+        assert_eq!(registry.suspended_count(), 1, "普通兄弟冲突不得整会话回收");
+        assert!(victim_client.is_suspended());
+        assert!(!victim_client.is_stopped(), "路由级回收不能停止暂停会话");
+        assert!(attacker_client.has_proxy("alice.attacker-plain"));
+        let (plain_route, _) = table
+            .lookup(PLAIN_DOMAIN, "/", None, VhostKind::Http)
+            .expect("普通兄弟域名应已归候选");
+        assert!(Arc::ptr_eq(&plain_route.client, &attacker_client));
+        assert!(
+            Arc::ptr_eq(&group_owner(), &victim_client),
+            "普通兄弟冲突后，受保护的分组路由必须仍归暂停会话"
+        );
+
+        // 错误 groupKey：普通兄弟路由已被摘掉，但分组路由还在；错误 key 仍
+        // 被真实冲突拒绝，既不能注册也不能再触发整会话回收。
+        let resp = attacker
+            .proxy(group_proxy("attacker-group-wrong", "wrong-key"))
+            .await;
+        assert!(!resp.error.is_empty(), "错误 groupKey 必须被拒绝");
+        assert!(
+            resp.error.contains("已被占用"),
+            "错误应为组身份冲突文案：{}",
+            resp.error
+        );
+        assert_eq!(
+            registry.suspended_count(),
+            1,
+            "错误 groupKey 不得回收仍保留分组路由的暂停会话"
+        );
+        assert!(victim_client.is_suspended());
+        assert!(!victim_client.is_stopped());
+        assert!(!attacker_client.has_proxy("alice.attacker-group-wrong"));
+        assert!(
+            Arc::ptr_eq(&group_owner(), &victim_client),
+            "错误 key 尝试后分组域名仍必须归暂停会话"
+        );
+
+        // 正确 groupKey：直接加入同组，不回收旧成员；lookup 跳过暂停成员。
+        let mut good = spawn_session(
+            &cfg,
+            &registry,
+            "run-x21-sibling-good",
+            "alice",
+            "cid-x21-sibling-good",
+            nlink_state(ConnectionId::random(), true, None),
+        )
+        .await;
+        let good_client = wait_registered(&registry, "run-x21-sibling-good").await;
+        let resp = good.proxy(group_proxy("good-group", "secret-key")).await;
+        assert!(
+            resp.error.is_empty(),
+            "正确 groupKey 应能直接加入暂停中的组：{}",
+            resp.error
+        );
+        assert_eq!(registry.suspended_count(), 1);
+        assert!(victim_client.is_suspended());
+        assert!(!victim_client.is_stopped());
+        assert!(good_client.has_proxy("alice.good-group"));
+        let (picked, _) = table
+            .lookup(GROUP_DOMAIN, "/", None, VhostKind::Http)
+            .expect("组路由应命中");
+        assert!(
+            Arc::ptr_eq(&picked.client, &good_client),
+            "lookup 必须跳过暂停成员，把请求交给新成员"
+        );
+
+        registry.remove("run-x21-sibling-good");
+        good.close().await;
+        registry.remove("run-x21-sibling-attacker");
+        attacker.close().await;
+    }
+
     // ------------------------------------------------------------------
     // Round 17：面板替换 / 回滚与在途 NewProxy 的串行化
     // ------------------------------------------------------------------

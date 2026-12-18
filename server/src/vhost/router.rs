@@ -125,6 +125,14 @@ impl VhostRoute {
     /// `HTTPGroup` / `HTTPSGroup` / `TCPMuxGroup` 同样要求组内成员的路由参数
     /// 一致）。
     ///
+    /// `routeByHTTPUser` 同时是官方 `HTTPGroup` / `TCPMuxGroup` 的**组参数**：
+    /// 同租户 + 同名 group 的成员 routeBy 必须一致，否则官方在比较 `group_key`
+    /// 之前就返回 `ErrGroupParamsInvalid`。scope 里带着 routeBy 会让不同
+    /// routeBy 的成员得到不同 scope，所以不能只在 `existing_scope ==
+    /// route_scope` 的分支里校验；`register` 在「同租户不同作用域可共存」之前
+    /// 另做组参数一致性校验（官方 `HTTPSGroup` 只比较 group/domain，不比较
+    /// routeBy，故 HTTPS 维持按 scope 区分）。
+    ///
     /// 认证字段只对 tcpmux 计入：tcpmux 的认证发生在**选中成员之后**，只比
     /// 选中成员自己的 `http_user` / `http_pwd`。若不同凭据的成员能共享组，
     /// 认证结果（甚至"要不要认证"）就会随轮询游标变化。官方 `TCPMuxGroup`
@@ -156,6 +164,25 @@ impl VhostRoute {
             http_pwd,
             group: self.group.clone(),
         })
+    }
+
+    /// 本条分组路由的组凭据是否接受候选 `probe`（**只比组认证字段**）。
+    ///
+    /// 同租户 + 同组名 + 相同 `group_key`；tcpmux 组还要求
+    /// `httpUser` / `httpPassword` 一致（HTTP / HTTPS 组用首成员凭据，
+    /// 不比较候选的认证字段）。`domain` / `locations` /
+    /// `routeByHTTPUser` 属于组参数而不是组凭据：知道密钥的候选即使想
+    /// 换作用域，也仍持有该组密钥，可用于「整会话回收前是否已授权」的
+    /// 判断（见 [`VhostTable::candidate_authorized_for_client_groups`]）。
+    ///
+    /// 调用方必须先确认 `self.group` 非空。
+    fn group_auth_matches(&self, probe: &VhostReclaimProbe<'_>) -> bool {
+        self.client.user == probe.user
+            && self.group == probe.group
+            && nfrp_common::frp::msg::constant_time_eq(&self.group_key, &probe.group_key)
+            && (self.kind != VhostKind::TcpMux
+                || (nfrp_common::frp::msg::constant_time_eq(&self.http_user, &probe.http_user)
+                    && nfrp_common::frp::msg::constant_time_eq(&self.http_pwd, &probe.http_pwd)))
     }
 }
 
@@ -907,53 +934,105 @@ impl VhostTable {
         let candidate_scope = probe_group_scope(domain, probe);
         let mut owners: Vec<Arc<ClientState>> = Vec::new();
         for existing in list {
-            if existing.kind != probe.kind {
+            if !reclaimable_conflict(existing, &candidate_scope, probe) {
                 continue;
-            }
-            let duplicate = existing
-                .locations
-                .iter()
-                .any(|a| probe.locations.iter().any(|b| a == b));
-            if !duplicate {
-                continue;
-            }
-            // 暂停回收只允许同 user（跨租户不能靠一次 NewProxy 拆掉别人的
-            // 暂停会话）；候选 `user` 必须来自新会话的登录身份。
-            if existing.client.user != probe.user {
-                continue;
-            }
-            if !existing.group.is_empty() {
-                // 暂停中的分组路由：新会话必须通过同一个组的身份 + 认证。
-                let mut group_auth_matches = existing.group == probe.group
-                    && nfrp_common::frp::msg::constant_time_eq(
-                        &existing.group_key,
-                        probe.group_key,
-                    );
-                if group_auth_matches && existing.kind == VhostKind::TcpMux {
-                    // tcpmux 的认证是组级属性：凭据不一致时 register 返回
-                    // group params invalid，同样不能靠回收暂停会话绕过。
-                    group_auth_matches = nfrp_common::frp::msg::constant_time_eq(
-                        &existing.http_user,
-                        probe.http_user,
-                    ) && nfrp_common::frp::msg::constant_time_eq(
-                        &existing.http_pwd,
-                        probe.http_pwd,
-                    );
-                }
-                if !group_auth_matches {
-                    continue;
-                }
-                // 组身份与组参数完全一致：register 会作为新成员加入，
-                // 不是冲突，不需要也不应该回收暂停成员。
-                if existing.group_scope() == candidate_scope {
-                    continue;
-                }
             }
             if !owners.iter().any(|o| Arc::ptr_eq(o, &existing.client)) {
                 owners.push(existing.client.clone());
             }
         }
         owners
+    }
+
+    /// 候选 `probe` 是否已通过暂停会话 `client` **全部**分组 vhost 路由的
+    /// 组认证（同租户 + 同组名 + 正确 `group_key`；tcpmux 组还要求
+    /// `httpUser` / `httpPassword` 一致）。
+    ///
+    /// 整会话回收会经 `cleanup_client` 删除该会话的**所有** vhost 路由，其中
+    /// 也包括受 `group_key` 保护的分组路由。只看 `reclaimable_conflict_owners`
+    /// 的逐路由判定不够：只要暂停会话还挂着一条普通兄弟路由（或 TCP / UDP
+    /// 端口 / visitor），候选就能借那条冲突触发整会话清理，再以错误 key
+    /// 抢注已变空的分组域名。因此整会话清理前必须确认候选持有该会话每个
+    /// 分组路由的组凭据。
+    ///
+    /// 只比较组凭据（见 [`VhostRoute::group_auth_matches`]），不要求候选与
+    /// 各分组路由的 `domain` / `locations` / `routeByHTTPUser` 相同：持有全部
+    /// 组密钥的候选本来就有资格重新注册这些组。没有分组路由时返回 `true`
+    /// （沿用原有重启兜底回收语义）。
+    ///
+    /// 只读：只拿 `inner` 读锁。
+    pub fn candidate_authorized_for_client_groups(
+        &self,
+        client: &Arc<ClientState>,
+        probe: &VhostReclaimProbe<'_>,
+    ) -> bool {
+        let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        g.exact
+            .values()
+            .chain(g.wildcard.values())
+            .flatten()
+            .filter(|route| Arc::ptr_eq(&route.client, client) && !route.group.is_empty())
+            .all(|route| route.group_auth_matches(probe))
+    }
+
+    /// 只对与候选 `probe` 真正冲突且**可回收**的路由做路由级摘除，保留暂停
+    /// 会话的其它路由（尤其是受保护的分组兄弟路由），返回摘掉的路由条数。
+    ///
+    /// 与 [`Self::reclaimable_conflict_owners`] 共用 [`reclaimable_conflict`]
+    /// 谓词，因此不会删掉：
+    /// * 同组、同组身份（本可加入）的分组路由；
+    /// * 组名不同 / 未带组 / `group_key` 错误 / tcpmux 认证不一致 / 跨租户的
+    ///   分组路由；
+    /// * 其它域名、路径、kind 或不归 `client` 所有的路由。
+    ///
+    /// 供 `Registry::reclaim_suspended_conflicts` 在候选**没有**通过暂停会话
+    /// 全部分组路由认证时使用：此时不能整会话清理，否则分组路由会被连带删掉
+    /// 并向错误 group_key 的候选开放空桶；改为只摘掉普通兄弟路由（或候选
+    /// 恰好持有该组密钥、但组参数不同的分组路由），分组路由原样保留。
+    ///
+    /// `domains` 须已归一化为小写精确域名（含 `*.` 通配形式）。只拿 `inner`
+    /// 写锁；锁外递增被摘路由的池代次并清 HTTP 上游池。
+    pub fn remove_reclaimable_conflicting_routes(
+        &self,
+        client: &Arc<ClientState>,
+        domains: &[String],
+        probe: &VhostReclaimProbe<'_>,
+    ) -> usize {
+        let removed_routes: Vec<Arc<VhostRoute>> = {
+            let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
+            let mut removed_routes: Vec<Arc<VhostRoute>> = Vec::new();
+            for domain in domains {
+                let candidate_scope = probe_group_scope(domain, probe);
+                let list = if let Some(suffix) = domain.strip_prefix("*.") {
+                    g.wildcard.get_mut(suffix)
+                } else {
+                    g.exact.get_mut(domain)
+                };
+                let Some(list) = list else {
+                    continue;
+                };
+                list.retain(|existing| {
+                    let hit = Arc::ptr_eq(&existing.client, client)
+                        && reclaimable_conflict(existing, &candidate_scope, probe);
+                    if hit {
+                        removed_routes.push(Arc::clone(existing));
+                    }
+                    !hit
+                });
+            }
+            g.exact.retain(|_, list| !list.is_empty());
+            g.wildcard.retain(|_, list| !list.is_empty());
+            g.prune_group_rr();
+            removed_routes
+        };
+        let removed = removed_routes.len();
+        for route in &removed_routes {
+            route.bump_pool_epoch();
+        }
+        for route in &removed_routes {
+            super::http::purge_route_upstreams(route);
+        }
+        removed
     }
 }
 
@@ -1001,6 +1080,49 @@ fn probe_group_scope(domain: &str, probe: &VhostReclaimProbe<'_>) -> Option<Vhos
         http_pwd,
         group: probe.group.to_string(),
     })
+}
+
+/// 一条现有路由是否与候选 `probe` 构成**可回收**的真实冲突。
+///
+/// 判定口径（[`VhostTable::reclaimable_conflict_owners`] 与
+/// [`VhostTable::remove_reclaimable_conflicting_routes`] 共用）：
+/// * 同 `kind`、路径集合有交集、同租户（`user`）；
+/// * 非分组旧路由：直接算真实冲突；
+/// * 分组旧路由：候选必须通过该组的组认证（`group` / `group_key` /
+///   tcpmux 认证）；通过后若组参数也完全一致（`group_scope` 相等），
+///   `register` 会直接加入而不是冲突，不算可回收；组参数不同才算冲突。
+///
+/// 组认证不通过的候选（错误 key / 换组名 / 不带组 / tcpmux 认证不一致 /
+/// 跨租户）一律不算可回收，避免借回收绕过组密钥。
+fn reclaimable_conflict(
+    existing: &VhostRoute,
+    candidate_scope: &Option<VhostGroupKey>,
+    probe: &VhostReclaimProbe<'_>,
+) -> bool {
+    if existing.kind != probe.kind {
+        return false;
+    }
+    if !existing
+        .locations
+        .iter()
+        .any(|a| probe.locations.iter().any(|b| a == b))
+    {
+        return false;
+    }
+    if existing.client.user != probe.user {
+        return false;
+    }
+    if !existing.group.is_empty() {
+        if !existing.group_auth_matches(probe) {
+            return false;
+        }
+        // 组身份与组参数完全一致：register 会作为新成员加入，不是冲突，
+        // 不需要也不应该回收暂停成员。
+        if existing.group_scope().as_ref() == candidate_scope.as_ref() {
+            return false;
+        }
+    }
+    true
 }
 #[cfg(test)]
 pub(crate) mod tests {
@@ -2455,5 +2577,212 @@ pub(crate) mod tests {
         let o = mux_owners(&p);
         assert_eq!(o.len(), 1, "tcpmux 认证通过但 scope 不同的真实冲突可回收");
         assert!(Arc::ptr_eq(&o[0], &mux_victim));
+    }
+
+    /// Round 21 sibling follow-up：候选未通过暂停会话**全部**分组路由的组
+    /// 认证时，不能整会话回收；vhost 路由级回收只摘掉真正冲突的普通兄弟
+    /// 路由（或候选已授权但组参数不同的分组路由），受保护的分组路由原样
+    /// 保留并继续归暂停会话所有。
+    #[test]
+    fn candidate_group_gate_and_route_scoped_removal_preserve_sibling_groups() {
+        #[allow(clippy::too_many_arguments)]
+        fn probe<'a>(
+            locations: &'a [String],
+            group: &'a str,
+            group_key: &'a str,
+            http_user: &'a str,
+            http_pwd: &'a str,
+            route_by_http_user: &'a str,
+            user: &'a str,
+        ) -> VhostReclaimProbe<'a> {
+            VhostReclaimProbe {
+                kind: VhostKind::Http,
+                locations,
+                route_by_http_user,
+                http_user,
+                http_pwd,
+                group,
+                group_key,
+                user,
+            }
+        }
+
+        let victim = owner_with_user("sibling-victim-run", "alice");
+        let table = VhostTable::default();
+        let mut group_route = route_of(&victim, "victim-group", "group.test", &["/"]);
+        {
+            let inner = Arc::get_mut(&mut group_route).expect("route_of 返回独立 Arc");
+            inner.group = "sibling-grp".into();
+            inner.group_key = "secret-key".into();
+            inner.http_user = "alice".into();
+            inner.http_pwd = "s3cret".into();
+        }
+        table
+            .register(route_of(&victim, "victim-plain", "plain.test", &["/"]))
+            .expect("注册普通兄弟路由");
+        table
+            .register(route_of(&victim, "victim-plain2", "plain2.test", &["/"]))
+            .expect("注册第二条普通兄弟路由");
+        table.register(group_route).expect("注册受保护分组路由");
+
+        let locations = vec!["/".to_string()];
+        let group_owner = || -> Arc<ClientState> {
+            table
+                .lookup("group.test", "/", None, VhostKind::Http)
+                .expect("分组路由仍在路由表中")
+                .0
+                .client
+                .clone()
+        };
+
+        // 未带组 / 错误 key 的普通兄弟候选不能通过全部分组路由的认证；正确
+        // key 可以通过（作用域不同也仍持有密钥）；跨租户不能通过。
+        let plain_probe = probe(&locations, "", "", "", "", "", "alice");
+        assert!(
+            !table.candidate_authorized_for_client_groups(&victim, &plain_probe),
+            "普通候选未持有分组密钥，不能整会话回收"
+        );
+        let wrong_key = probe(
+            &locations,
+            "sibling-grp",
+            "wrong-key",
+            "alice",
+            "s3cret",
+            "",
+            "alice",
+        );
+        assert!(
+            !table.candidate_authorized_for_client_groups(&victim, &wrong_key),
+            "错误 groupKey 不能通过全部分组路由认证"
+        );
+        let right_key = probe(
+            &locations,
+            "sibling-grp",
+            "secret-key",
+            "alice",
+            "s3cret",
+            "",
+            "alice",
+        );
+        assert!(
+            table.candidate_authorized_for_client_groups(&victim, &right_key),
+            "正确 groupKey 可对全部分组路由授权"
+        );
+        let right_key_other_scope = probe(
+            &locations,
+            "sibling-grp",
+            "secret-key",
+            "alice",
+            "s3cret",
+            "visitor",
+            "alice",
+        );
+        assert!(
+            table.candidate_authorized_for_client_groups(&victim, &right_key_other_scope),
+            "组认证只看密钥 / 租户 / tcpmux 凭据，不要求作用域相同"
+        );
+        let other_user = probe(
+            &locations,
+            "sibling-grp",
+            "secret-key",
+            "alice",
+            "s3cret",
+            "",
+            "bob",
+        );
+        assert!(
+            !table.candidate_authorized_for_client_groups(&victim, &other_user),
+            "跨租户不能通过组认证"
+        );
+
+        // 没有分组路由的会话直接视为已授权（保留原有普通 vhost 回收语义）。
+        let plain_only = VhostTable::default();
+        let plain_victim = owner_with_user("sibling-plain-only-run", "alice");
+        plain_only
+            .register(route_of(&plain_victim, "only", "only.test", &["/"]))
+            .expect("注册普通路由");
+        assert!(plain_only.candidate_authorized_for_client_groups(&plain_victim, &plain_probe));
+
+        // 普通兄弟候选只摘掉冲突的那条普通路由；另一条普通路由和分组路由
+        // 都必须保留（整会话清理会误删分组路由）。
+        let plain_domains = vec!["plain.test".to_string()];
+        assert_eq!(
+            table.remove_reclaimable_conflicting_routes(&victim, &plain_domains, &plain_probe),
+            1,
+            "只应摘掉 plain.test 这一条冲突路由"
+        );
+        assert!(table
+            .lookup("plain.test", "/", None, VhostKind::Http)
+            .is_none());
+        assert!(table
+            .lookup("plain2.test", "/", None, VhostKind::Http)
+            .is_some());
+        assert!(Arc::ptr_eq(&group_owner(), &victim));
+
+        // 错误 key 的候选不能摘掉分组路由；正确 key 但组参数（作用域）不同
+        // 才是可回收的真实冲突，路由级回收也只摘这一条。
+        let group_domains = vec!["group.test".to_string()];
+        assert_eq!(
+            table.remove_reclaimable_conflicting_routes(&victim, &group_domains, &wrong_key),
+            0,
+            "错误 groupKey 不得摘掉分组路由"
+        );
+        assert!(Arc::ptr_eq(&group_owner(), &victim));
+        assert_eq!(
+            table.remove_reclaimable_conflicting_routes(
+                &victim,
+                &group_domains,
+                &right_key_other_scope
+            ),
+            1,
+            "正确 key 且组参数不同的真实冲突可路由级回收"
+        );
+        assert!(table
+            .lookup("group.test", "/", None, VhostKind::Http)
+            .is_none());
+        assert!(table
+            .lookup("plain2.test", "/", None, VhostKind::Http)
+            .is_some());
+
+        // tcpmux 组把 httpUser / httpPassword 计入组认证：凭据不一致时即使
+        // groupKey 正确也不能整会话回收。
+        let mux_victim = owner_with_user("sibling-mux-run", "alice");
+        let mut mux_route = route_of(&mux_victim, "mux-victim", "mux.test", &[""]);
+        {
+            let inner = Arc::get_mut(&mut mux_route).expect("route_of 返回独立 Arc");
+            inner.kind = VhostKind::TcpMux;
+            inner.group = "muxgrp".into();
+            inner.group_key = "secret-key".into();
+            inner.http_user = "alice".into();
+            inner.http_pwd = "s3cret".into();
+        }
+        let mux = VhostTable::default();
+        mux.register(mux_route).expect("注册 tcpmux 分组路由");
+        let mux_locations = vec![String::new()];
+        let mut mux_wrong_creds = probe(
+            &mux_locations,
+            "muxgrp",
+            "secret-key",
+            "alice",
+            "wrong",
+            "",
+            "alice",
+        );
+        mux_wrong_creds.kind = VhostKind::TcpMux;
+        assert!(
+            !mux.candidate_authorized_for_client_groups(&mux_victim, &mux_wrong_creds),
+            "tcpmux 凭据不一致不能通过组认证"
+        );
+        let mut mux_right = probe(
+            &mux_locations,
+            "muxgrp",
+            "secret-key",
+            "alice",
+            "s3cret",
+            "",
+            "alice",
+        );
+        mux_right.kind = VhostKind::TcpMux;
+        assert!(mux.candidate_authorized_for_client_groups(&mux_victim, &mux_right));
     }
 }
