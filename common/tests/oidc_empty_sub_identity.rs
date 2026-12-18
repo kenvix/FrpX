@@ -122,10 +122,11 @@ async fn oidc_empty_sub_cannot_claim_named_rbac_role_via_login_user() {
         "authorize 必须收到已验证的空 subject，而不是客户端自报的 admin"
     );
 
-    let client_err = client_task
-        .await
-        .expect("client task 不应 panic")
-        .expect_err("客户端应收到授权失败的 LoginResp");
+    // `FrpConn` 没有实现 `Debug`，不能直接 `expect_err`（Ok 元组不可打印）。
+    let client_err = match client_task.await.expect("client task 不应 panic") {
+        Ok(_) => panic!("客户端应收到授权失败的 LoginResp"),
+        Err(e) => e,
+    };
     let text = client_err.to_string();
     assert!(
         text.contains("没有匹配到任何角色"),
