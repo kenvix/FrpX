@@ -527,7 +527,7 @@ async fn 缺失_null_空_sub_的_token_可登录并完成后续校验() {
             "",
             "{label}: 后续校验返回空 subject"
         );
-        auth.verify_followup(&tok, "新工作连接", &run_id)
+        auth.verify_followup(&tok, 0, "新工作连接", &run_id, 300)
             .unwrap_or_else(|e| panic!("{label}: verify_followup 必须通过：{e:#}"));
         auth.forget_session_if(&run_id, generation);
         assert_eq!(

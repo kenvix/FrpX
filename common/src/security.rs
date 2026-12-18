@@ -148,15 +148,22 @@ impl ServerAuthConfig {
         Ok(())
     }
 
-    /// 是否要在心跳上复核 token。
+    /// 是否要在心跳上复核凭证（`additionalScopes` 含 `HeartBeats`）。
+    ///
+    /// **与认证方式无关**：官方 `TokenAuthSetterVerifier.VerifyPing` 与
+    /// `OidcAuthConsumer.VerifyPing` 都只看这个 scope。此前这里额外门了
+    /// `method == Oidc`，于是 token 模式显式开了 `HeartBeats` 也永远不复核
+    /// （Round 23 config-auth F1）。
     pub fn check_heartbeats(&self) -> bool {
-        self.method == AuthMethod::Oidc && self.additional_scopes.iter().any(|s| s == "HeartBeats")
+        self.additional_scopes.iter().any(|s| s == "HeartBeats")
     }
 
-    /// 是否要在新工作连接上复核 token。
+    /// 是否要在新工作连接上复核凭证（`additionalScopes` 含 `NewWorkConns`）。
+    ///
+    /// 同样与认证方式无关：官方 token / OIDC 的 `VerifyNewWorkConn` 都以
+    /// 这个 scope 为开关。
     pub fn check_new_work_conns(&self) -> bool {
-        self.method == AuthMethod::Oidc
-            && self.additional_scopes.iter().any(|s| s == "NewWorkConns")
+        self.additional_scopes.iter().any(|s| s == "NewWorkConns")
     }
 }
 
@@ -876,14 +883,49 @@ impl AuthProvider {
     /// 校验登录**之后**的凭证（心跳 / 新工作连接）。
     ///
     /// 为什么需要：登录时校验过就永久信任的模型下，任何能连上控制端口的人
-    /// 只要在同一个 `run_id` 上发消息就能搭便车。OIDC 方式下这里要求
-    /// **验签通过且 `sub` 与本会话登录时一致**。
+    /// 只要在同一个 `run_id` 上发消息就能搭便车。
     ///
-    /// `run_id` 是必需的：旧实现只查一个全局 subject 集合，
-    /// 于是"自己登录过一次"就能给**别人的** run_id 背书。
-    pub fn verify_followup(&self, cred: &str, what: &str, run_id: &str) -> anyhow::Result<()> {
+    /// 两种认证方式**都**走这里（由 `additionalScopes` 或"带了凭证"触发，
+    /// 见 `server/src/serve/work.rs`、`server/src/serve/control.rs`）：
+    ///
+    /// * **token**：对齐官方 `TokenAuthSetterVerifier.VerifyPing` /
+    ///   `VerifyNewWorkConn` —— 用常量时间比较 `auth_key(secret, ts)` 与
+    ///   `cred`，不一致时报官方原句
+    ///   `token in heartbeat/NewWorkConn doesn't match token from configuration`。
+    ///   官方不复核时间戳；NFRP 额外要求 `ts` 落在 `maxClockSkewSecs` 窗口内，
+    ///   否则嗅探到的旧心跳/工作连接凭证可被无限期重放。
+    /// * **OIDC**：验签通过，且 `sub` 必须与本会话（`run_id`）登录时一致。
+    ///   OIDC 的时间有效性由 JWT 的 `exp/nbf` 负责，`ts` 只用于 token 方式
+    ///   （官方 frpc 的 OIDC `SetPing` / `SetNewWorkConn` 不回填 `Timestamp`）。
+    ///
+    /// `skew` 是必需参数：想校验凭证就必须同时给出新鲜性窗口，没有
+    /// "只比内容不查时间"的入口可误用。`run_id` 也是必需的：OIDC 要求
+    /// 凭证的 subject 绑定到**本会话**，不能只查一个全局 subject 集合。
+    pub fn verify_followup(
+        &self,
+        cred: &str,
+        ts: i64,
+        what: &str,
+        run_id: &str,
+        skew: u64,
+    ) -> anyhow::Result<()> {
         match self {
-            Self::Token(_) => Ok(()), // 与官方一致：token 方式不复核
+            Self::Token(secret) => {
+                // 先比凭证再查新鲜性：空凭证 / 垃圾凭证拿到的是官方那句
+                // "token in ... doesn't match ..."；用**正确**凭证配过期
+                // 时间戳才报时间戳偏差 —— 两种失败在日志里仍分得开。
+                let expected = crate::frp::msg::auth_key(secret, ts);
+                if !crate::frp::msg::constant_time_eq(&expected, cred) {
+                    let label = match what {
+                        "心跳" => "heartbeat",
+                        "新工作连接" => "NewWorkConn",
+                        other => other,
+                    };
+                    anyhow::bail!("token in {label} doesn't match token from configuration");
+                }
+                check_freshness(ts, skew, what)?;
+                Ok(())
+            }
             Self::Oidc(v) => {
                 v.verify_post_login(cred, what, run_id)?;
                 Ok(())
@@ -2149,6 +2191,19 @@ mod tests {
         assert!(a.check_heartbeats());
         assert!(!a.check_new_work_conns());
 
+        // Round 23 config-auth F1：`additionalScopes` 是否生效与认证方式无关。
+        // 旧实现额外门了 `method == Oidc`，token 模式开 scope 也永远不生效。
+        let token_mode = ServerAuthConfig {
+            method: AuthMethod::Token,
+            token: "shared-secret".into(),
+            additional_scopes: vec!["HeartBeats".into(), "NewWorkConns".into()],
+            ..Default::default()
+        };
+        assert!(token_mode.check_heartbeats());
+        assert!(token_mode.check_new_work_conns());
+        assert!(!ServerAuthConfig::default().check_heartbeats());
+        assert!(!ServerAuthConfig::default().check_new_work_conns());
+
         let bad = ServerAuthConfig {
             method: AuthMethod::Oidc,
             oidc: ServerOidcConfig {
@@ -2297,6 +2352,80 @@ mod tests {
             "一小时前的报文必须被时间窗口拦下（M3）"
         );
         let _ = stolen_key;
+    }
+
+    /// Round 23 config-auth F1：token 模式的 `additionalScopes` 必须真的
+    /// 复核 Ping / NewWorkConn 凭证。
+    ///
+    /// 对齐官方 `TokenAuthSetterVerifier.VerifyPing` / `VerifyNewWorkConn`：
+    /// 比较 `auth_key(token, ts)`，不一致时返回官方原句。NFRP 额外要求
+    /// `ts` 在窗口内（官方不复核时间戳，旧报文可无限重放）。
+    #[test]
+    fn token_模式_followup_校验官方证明并查新鲜性() {
+        let token = "followup-token-abcdef";
+        let a = AuthProvider::token(token);
+        let n = now();
+        let good = crate::frp::msg::auth_key(token, n);
+
+        // 正确凭证 + 新鲜时间戳：两种后续消息都通过。
+        assert!(a.verify_followup(&good, n, "心跳", "run-1", 300).is_ok());
+        assert!(a
+            .verify_followup(&good, n, "新工作连接", "run-1", 300)
+            .is_ok());
+
+        // 垃圾 / 空 / 别的 token 派生 / 错时间戳派生：按官方文案拒绝。
+        for bad in [
+            "garbage".to_string(),
+            String::new(),
+            crate::frp::msg::auth_key("other-token", n),
+            crate::frp::msg::auth_key(token, n - 3600),
+        ] {
+            let err = a
+                .verify_followup(&bad, n, "心跳", "run-1", 300)
+                .expect_err("错误的心跳凭证必须被拒");
+            assert!(
+                err.to_string()
+                    .contains("token in heartbeat doesn't match token from configuration"),
+                "应返回官方 heartbeat 错误：{err}"
+            );
+            let err = a
+                .verify_followup(&bad, n, "新工作连接", "run-1", 300)
+                .expect_err("错误的工作连接凭证必须被拒");
+            assert!(
+                err.to_string()
+                    .contains("token in NewWorkConn doesn't match token from configuration"),
+                "应返回官方 NewWorkConn 错误：{err}"
+            );
+        }
+
+        // 内容正确但时间戳过期（重放一小时前的报文）：因新鲜性被拒。
+        let stale_ts = n - 3600;
+        let stale_good = crate::frp::msg::auth_key(token, stale_ts);
+        let err = a
+            .verify_followup(&stale_good, stale_ts, "心跳", "run-1", 300)
+            .expect_err("旧时间戳的后续凭证必须被拒");
+        assert!(err.to_string().contains("偏差"), "{err}");
+
+        // `skew = 0` 是显式关闭新鲜性校验的逃生开关。
+        assert!(a
+            .verify_followup(&stale_good, stale_ts, "心跳", "run-1", 0)
+            .is_ok());
+
+        // 空 token（认证未开启）时，`NewWorkConns` 的空凭证也没有"空证明"：
+        // 官方比的是 `auth_key("", ts)`（非空），空串必须被拒。
+        let no_secret = AuthProvider::token("");
+        assert!(no_secret
+            .verify_followup("", n, "新工作连接", "run-1", 300)
+            .is_err());
+        assert!(no_secret
+            .verify_followup(
+                &crate::frp::msg::auth_key("", n),
+                n,
+                "新工作连接",
+                "run-1",
+                300
+            )
+            .is_ok());
     }
 
     // ------------------------------------------------------------------

@@ -2607,13 +2607,13 @@ async fn handle_ping(
             }
         }
     }
-    // OIDC + additionalScopes 含 HeartBeats 时，每个心跳上的
-    // token 都要重新验签、且 subject 与登录时一致。
-    // 少了这一步，"登录时验过一次"就等于之后永久信任。
-    if sec.auth_cfg.check_heartbeats()
-        && sec.auth_method() == nfrp_common::security::AuthMethod::Oidc
-    {
-        if let Err(e) = sec.verify_followup(&p.privilege_key, "心跳", run_id) {
+    // `additionalScopes` 含 HeartBeats 时，每个心跳上的凭证都要复核：
+    // token 模式比 `auth_key(token, ts)` 并查时间戳新鲜性，OIDC 验签且
+    // subject 与登录时一致。判据**与 auth method 无关**（官方 token / OIDC
+    // 的 VerifyPing 都只看这个 scope）。少了这一步，"登录时验过一次"就
+    // 等于之后永久信任。
+    if sec.auth_cfg.check_heartbeats() {
+        if let Err(e) = sec.verify_followup(&p.privilege_key, p.timestamp, "心跳", run_id) {
             registry.audit().record(
                 crate::audit::AuditEvent::new(crate::audit::kind::LOGIN_DENIED, false)
                     .client(run_id.to_string())
@@ -3077,8 +3077,16 @@ mod tests {
 
         /// 发一条 `Ping` 并读回 `Pong`（跳过 NLink 扩展帧）。
         async fn ping(&mut self) -> nfrp_common::frp::msg::Pong {
+            self.ping_with(nfrp_common::frp::msg::Ping::default()).await
+        }
+
+        /// 发一条指定内容的 `Ping` 并读回 `Pong`（心跳凭证 scope 回归用）。
+        async fn ping_with(
+            &mut self,
+            ping: nfrp_common::frp::msg::Ping,
+        ) -> nfrp_common::frp::msg::Pong {
             self.conn
-                .send_msg(&FrpMessage::Ping(nfrp_common::frp::msg::Ping::default()))
+                .send_msg(&FrpMessage::Ping(ping))
                 .await
                 .expect("发送 Ping");
             timeout(Duration::from_secs(5), async {
@@ -9050,5 +9058,116 @@ mod tests {
             "只有注册 + 失败新增各调用一次插件；从快照恢复不应再跑插件"
         );
         resumed.close().await;
+    }
+
+    // ------------------------------------------------------------------
+    // Round 23 config-auth F1：token 模式 HeartBeats scope 必须复核心跳凭证
+    // ------------------------------------------------------------------
+
+    fn heartbeat_cfg(scopes: &[&str]) -> Arc<ServerConfig> {
+        let mut raw = (*test_cfg(None)).clone();
+        raw.token = "r23-heartbeat-token".into();
+        raw.auth.additional_scopes = scopes.iter().map(|s| s.to_string()).collect();
+        Arc::new(raw)
+    }
+
+    fn heartbeat_registry(cfg: &Arc<ServerConfig>) -> Arc<Registry> {
+        let registry = test_registry(cfg);
+        registry.set_security(Arc::new(
+            crate::guard::SecurityContext::from_config(cfg).expect("构造心跳测试安全上下文"),
+        ));
+        registry
+    }
+
+    /// Round 23 config-auth F1：token 模式 + `HeartBeats` 时，每个 Ping 都必须
+    /// 带 `auth_key(token, ts)` 且时间戳新鲜；垃圾/过期凭证要回带错误的 Pong
+    /// 并断开（与官方 `VerifyPing` 对齐，另加新鲜性）。
+    ///
+    /// 修前 `check_heartbeats()` 额外门了 `method == Oidc`：token 模式开了
+    /// `HeartBeats` 也永远不进复核，垃圾凭证照样收到 `Pong{error:""}`。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn round23_token_heartbeats_scope_verifies_proof_with_freshness() {
+        let token = "r23-heartbeat-token";
+        let now = nfrp_common::util::now_unix_secs() as i64;
+
+        // 正确凭证 + 新鲜时间戳 ⇒ Pong 无 error。
+        let cfg = heartbeat_cfg(&["HeartBeats"]);
+        let registry = heartbeat_registry(&cfg);
+        let mut sess = spawn_admin_session(&cfg, &registry, "run-hb-good").await;
+        let _c = wait_registered(&registry, "run-hb-good").await;
+        let pong = sess
+            .ping_with(nfrp_common::frp::msg::Ping {
+                privilege_key: msg::auth_key(token, now),
+                timestamp: now,
+            })
+            .await;
+        assert!(pong.error.is_empty(), "正确心跳凭证应通过：{pong:?}");
+        sess.close().await;
+
+        // 垃圾凭证（时间戳新鲜）⇒ 官方同款错误 Pong。
+        let cfg = heartbeat_cfg(&["HeartBeats"]);
+        let registry = heartbeat_registry(&cfg);
+        let mut sess = spawn_admin_session(&cfg, &registry, "run-hb-bad").await;
+        let _c = wait_registered(&registry, "run-hb-bad").await;
+        let pong = sess
+            .ping_with(nfrp_common::frp::msg::Ping {
+                privilege_key: "garbage".into(),
+                timestamp: now,
+            })
+            .await;
+        assert!(
+            pong.error
+                .contains("token in heartbeat doesn't match token from configuration"),
+            "垃圾心跳凭证应回官方错误：{pong:?}"
+        );
+        sess.close().await;
+
+        // 空凭证 ⇒ 同样拒（官方比 `auth_key(token, ts)` 与 "" 不等）。
+        let cfg = heartbeat_cfg(&["HeartBeats"]);
+        let registry = heartbeat_registry(&cfg);
+        let mut sess = spawn_admin_session(&cfg, &registry, "run-hb-empty").await;
+        let _c = wait_registered(&registry, "run-hb-empty").await;
+        let pong = sess
+            .ping_with(nfrp_common::frp::msg::Ping {
+                privilege_key: String::new(),
+                timestamp: now,
+            })
+            .await;
+        assert!(
+            pong.error
+                .contains("token in heartbeat doesn't match token from configuration"),
+            "空心跳凭证应被拒：{pong:?}"
+        );
+        sess.close().await;
+
+        // 凭证内容正确但时间戳过期（重放旧 Ping）⇒ 新鲜性拒绝。
+        let stale_ts = now - 3600;
+        let cfg = heartbeat_cfg(&["HeartBeats"]);
+        let registry = heartbeat_registry(&cfg);
+        let mut sess = spawn_admin_session(&cfg, &registry, "run-hb-stale").await;
+        let _c = wait_registered(&registry, "run-hb-stale").await;
+        let pong = sess
+            .ping_with(nfrp_common::frp::msg::Ping {
+                privilege_key: msg::auth_key(token, stale_ts),
+                timestamp: stale_ts,
+            })
+            .await;
+        assert!(
+            !pong.error.is_empty() && pong.error.contains("偏差"),
+            "过期心跳凭证应被新鲜性窗口拒绝：{pong:?}"
+        );
+        sess.close().await;
+
+        // 未开 HeartBeats scope：空 Ping 仍按官方默认放行。
+        let cfg = heartbeat_cfg(&[]);
+        let registry = heartbeat_registry(&cfg);
+        let mut sess = spawn_admin_session(&cfg, &registry, "run-hb-default").await;
+        let _c = wait_registered(&registry, "run-hb-default").await;
+        let pong = sess.ping().await;
+        assert!(
+            pong.error.is_empty(),
+            "未开 HeartBeats 时空 Ping 必须放行：{pong:?}"
+        );
+        sess.close().await;
     }
 }

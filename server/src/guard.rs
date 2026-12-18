@@ -280,10 +280,18 @@ impl SecurityContext {
 
     /// ② 心跳 / 工作连接的后续复核。判据与登录一致，走同一份当前校验器。
     ///
-    /// `run_id` 必需：要求 token 的 subject 与**该会话**登录时的一致。
-    pub fn verify_followup(&self, key: &str, what: &str, run_id: &str) -> anyhow::Result<()> {
+    /// `ts` / `skew` 必须一起传入：token 模式下这里比 `auth_key(token, ts)`
+    /// 并校验 `ts` 的新鲜性（`skew` 来自本上下文，调用方漏不掉时间窗口）。
+    /// `run_id` 必需：OIDC 要求 token 的 subject 与**该会话**登录时的一致。
+    pub fn verify_followup(
+        &self,
+        key: &str,
+        ts: i64,
+        what: &str,
+        run_id: &str,
+    ) -> anyhow::Result<()> {
         let auth = self.auth();
-        auth.verify_followup(key, what, run_id)
+        auth.verify_followup(key, ts, what, run_id, self.max_clock_skew_secs)
     }
 
     /// 会话结束时解除 OIDC subject 绑定。

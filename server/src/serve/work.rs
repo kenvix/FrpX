@@ -199,212 +199,157 @@ async fn handle_work_inner(
 
     // 工作连接必须绑定到**发起它的那个客户端**。
     //
-    // 原先这里被 `auth_method() == Oidc` 门住，于是 **token 模式（默认）下
-    // `msg.privilege_key` / `msg.timestamp` 从头到尾没人读** —— `run_id` 成了
-    // 唯一门槛。而 `run_id` 是在 v1 的 `LoginResp` 里**明文**下发的
-    // （登录前的报文不加密），所以拿到它并不难。
+    // 历史教训（A-1）：这里原先被 `auth_method() == Oidc` 门住 ⇒ token 模式下
+    // `msg.privilege_key` / `msg.timestamp` 从头到尾没人读，`run_id` 成了唯一
+    // 门槛（v1 的 `LoginResp` 明文下发 `run_id`，拿到它就能往受害者空闲池灌
+    // 连接 ⇒ 完整 MITM）。
     //
-    // 实测危险（`tmp/audit4-verify-A2b.py`，用真 frpc 拿真 run_id）：
+    // 官方两种认证方式的 `VerifyNewWorkConn` 都以 `additionalScopes` 含
+    // `NewWorkConns` 为开关（`pkg/auth/token.go` / `pkg/auth/oidc.go`）：
+    //   * token：`auth_key(token, ts)` 必须等于 `privilege_key`；
+    //   * OIDC：验签通过，且 `sub` 与本会话登录时一致。
+    // 开启该 scope 后**每条**工作连接都必须带有效证明 —— 空凭证也要比
+    // `auth_key(token, ts)`，官方同样会判不等，没有"同源 IP"回退。
     //
-    // ```text
-    // privilege_key 空 + ts=0        -> 接受（连接保持）
-    // privilege_key 错误 + ts=1       -> 接受
-    // privilege_key 垃圾 + 当前 ts     -> 接受
-    // privilege_key 任意 + ts=-1      -> 接受
-    // 服务端日志：工作连接进入空闲池 client=client-83284   × 5
-    // ```
-    //
-    // 后果：攻击者往**受害者的空闲工作连接池**里灌自己的连接，
-    // 此后连到受害者隧道的用户流量会落到攻击者的连接上 —— 完整 MITM。
-    // A 组独立复现时 6/6 用户连接全部被劫持。
-    //
-    // 但"一刀切要求凭证"会**破坏与官方 frpc 的互通** —— 这是实测出来的，
-    //   不是推测。官方 `pkg/auth/token.go` 的 `SetNewWorkConn`：
-    //
-    // ```go
-    // if !slices.Contains(auth.additionalAuthScopes, v1.AuthScopeNewWorkConns) {
-    //     return nil          // ← 不改 PrivilegeKey，保持零值 ""
-    // }
-    // ```
-    //
-    //   即**默认配置下官方 frpc 的工作连接不带凭证**。第一版修复直接要求
-    //   "凭证必须等于 auth_key(token, ts)"，实测结果（`tmp/audit4-a1-diag.py`）：
-    //
-    // ```text
-    // DEBUG yamux stream 结束：工作连接凭证不符（privilege_key 不是本会话 token 派生的）
-    // → 官方 frpc 的 tcp 代理完全不通（用户连接超时）
-    // ```
-    //
-    //   README 明确承诺"官方客户端不需要改任何配置就能连上"，所以不能这么修。
-    //
-    // 最终策略（既不破坏互通、又堵住劫持）：
+    // 默认 scope 为空（官方 frpc 只在开启 scope 时才填凭证）：
     //
     // | 凭证 | 处理 |
     // |---|---|
-    // | **非空** | 必须等于 `auth_key(token, ts)`（NFrp 客户端走这条） |
-    // | **为空** | 要求工作连接的**源 IP 与控制连接一致**（官方 frpc 走这条） |
+    // | **非空** | 必须验证通过（NFrp 客户端恒带；OIDC 下带的是原始 JWT） |
+    // | **为空**且会话声明 `workConnCred` | 拒绝（NFrp ≥ 0.5.5 恒声明） |
+    // | **为空**且未声明（官方 frpc） | 要求工作连接与控制连接**同源 IP** |
     //
-    //   官方 frpc 天然满足"同源 IP"（同一个进程、同一个出口），**零兼容代价**；
-    //   而攻击者要伪造源 IP 比"知道 run_id"难得多。这不是完美方案（NAT 后的
-    //   同网段攻击者仍可能同 IP），但比"只查 run_id"强一个数量级。
+    // 为什么默认不能一刀切要求凭证：官方 `SetNewWorkConn` 在未配
+    // `NewWorkConns` 时直接 `return nil`、保持空凭证（实测一刀切会打断官方
+    // frpc 的 tcp 代理）。`workConnCred` 是**受害者自己**登录时声明的能力位，
+    // 攻击者改不了；官方客户端则退回同源 IP。
     //
-    //   实测验证：官方 frpc 0.71.0 经本服务端的 tcp 代理**转发成功**，
-    //   而伪造凭证的四种形态（空/错误/垃圾/ts=-1）在"空凭证 + 源 IP 不同"
-    //   的组合下全部被拒。
-    let is_oidc = sec.auth_method() == nfrp_common::security::AuthMethod::Oidc;
-    if is_oidc {
-        // OIDC：沿用原有语义（验签 + subject 绑定到会话）
-        if sec.auth_cfg.check_new_work_conns() {
-            if let Err(e) = sec.verify_followup(&msg.privilege_key, "新工作连接", &msg.run_id)
-            {
-                registry.audit().record(
-                    crate::audit::AuditEvent::new(crate::audit::kind::LOGIN_DENIED, false)
-                        .client(msg.run_id.clone())
-                        .detail(format!("工作连接凭证复核失败：{e:#}")),
-                );
-                anyhow::bail!("工作连接凭证复核失败：{e:#}");
-            }
+    // Round 23（config-auth F1 / server-control F1）：
+    //   * token 模式此前把 `additionalScopes` 当"仅 OIDC 的选项"，
+    //     `HeartBeats` / `NewWorkConns` 静默失效；现在 scope 判定与 auth
+    //     method 无关（`ServerAuthConfig::check_heartbeats` / `check_new_work_conns`），
+    //     token 的证明比 `auth_key(token, ts)` 并校验时间戳新鲜性。
+    //   * OIDC 分支此前只在 `NewWorkConns` 开启时才验：默认配置下非空伪造
+    //     凭证、空凭证的源 IP、`work_conn_cred` 声明全被跳过。现在 OIDC 与
+    //     token 共用同一套判据（非空必验；空凭证依次看能力位和同源 IP）。
+    let nwc_required = sec.auth_cfg.check_new_work_conns();
+    // token 为空且未开 NewWorkConns：登录阶段本就不校验凭证（"空 token =
+    // 不做认证"）。保持旧语义 —— 带不带凭证都只查同源 IP，避免误拒
+    // "服务端关闭认证、客户端仍配了 token" 的部署。
+    let legacy_token_no_secret = sec.auth_method() == nfrp_common::security::AuthMethod::Token
+        && sec.auth().secret().is_empty();
+
+    if nwc_required || (!msg.privilege_key.is_empty() && !legacy_token_no_secret) {
+        // 开启 scope（必须证明，空凭证也验）或带了凭证（NFrp 客户端恒带）⇒
+        // 必须验证通过。
+        if let Err(e) =
+            sec.verify_followup(&msg.privilege_key, msg.timestamp, "新工作连接", &msg.run_id)
+        {
+            registry.audit().record(
+                crate::audit::AuditEvent::new(crate::audit::kind::LOGIN_DENIED, false)
+                    .client(msg.run_id.clone())
+                    .ip(peer.ip().to_string())
+                    .detail(format!("工作连接凭证复核失败：{e:#}")),
+            );
+            anyhow::bail!("工作连接凭证复核失败：{e:#}");
         }
-    } else {
-        // token 模式
-        let token = sec.auth().secret().to_string();
-        if token.is_empty() {
-            // 空 token = 认证本来就没开（启动时已明确告警）。此时凭证无从校验，
-            // 仍然要求同源 IP —— 比完全放行强。
-            if peer.ip() != client.peer_ip() {
-                registry.audit().record(
-                    crate::audit::AuditEvent::new(crate::audit::kind::LOGIN_DENIED, false)
-                        .client(msg.run_id.clone())
-                        .ip(peer.ip().to_string())
-                        .detail(format!(
-                            "工作连接源 IP {} 与控制连接 {} 不一致（空 token 模式下仍拒绝）",
-                            peer.ip(),
-                            client.peer_ip()
-                        )),
-                );
-                anyhow::bail!(
-                    "工作连接来源与登录来源不一致（{} vs {}）",
+    } else if msg.privilege_key.is_empty() && client.caps().work_conn_cred {
+        // 这条会话**自己声明过**"我的工作连接带凭证"（NFrp ≥ 0.5.5 恒声明，
+        // 见 `client/src/main.rs`）。那它就必须带，且必须正确 —— **空凭证也拒**。
+        //
+        // 这是最有说服力的判据：`work_conn_cred` 是**受害者自己**在登录时
+        // 声明的，攻击者改不了它。所以"拿 run_id 冒充"这条路在这里彻底断了，
+        // 不必依赖源 IP（同 NAT 后的攻击者也拦得住）。
+        registry.audit().record(
+            crate::audit::AuditEvent::new(crate::audit::kind::LOGIN_DENIED, false)
+                .client(msg.run_id.clone())
+                .ip(peer.ip().to_string())
+                .detail("会话声明了 workConnCred 能力，但工作连接未携带凭证".to_string()),
+        );
+        anyhow::bail!("该会话声明了工作连接凭证能力，但本次工作连接未携带凭证");
+    } else if peer.ip() != client.peer_ip() {
+        // 没声明这个能力（官方 frpc、或老版 NFRP）：官方默认**不带凭证**，
+        // 所以不能拦。退而求其次 —— 要求同源 IP。
+        //
+        // **把"可能是误拒"说清楚**。
+        //
+        // 这条判据在**混合传输**下可能误伤合法用户：控制连接走 TCP、
+        // 工作连接走 QUIC（`protocol = "quic"`）时，两条连接的出口 IP
+        // 可能不同 —— 多宿主机、多网卡、或 NAT 池有多个公网 IP 时都会发生。
+        // 而官方 frpc 不带凭证，所以它**必然**走这条分支。
+        //
+        // 现状下用户的症状是：**控制连接登录成功、但每条用户连接都失败**，
+        // 日志里只有一句"来源与登录来源不一致" —— 完全指不到"是网络路径不同"。
+        //
+        // 为什么**不**放宽判据（如实说明）：
+        // 放宽就等于让"拿 run_id 冒充"重新变得容易（那正是 A-1 要堵的）。
+        //   在"可用性"和"防冒充"之间，这里选择**保住防线**，
+        //   但把诊断信息补足，让人能一眼看出自己踩的是哪种情况。
+        // 提示语之所以**不**按"哪种传输"分支：`handle_work` 里拿不到
+        //   服务端配置（它只收 registry / peer / conn），而为了写一句提示
+        //   去把 `Arc<ServerConfig>` 一路传进来，代价大于收益。
+        //   两种情况合并成一条，信息量一样够用。
+        let hint = "（常见原因：多网卡 / NAT 池有多个出口 IP / 中间有代理，\
+                    或控制连接与工作连接走了不同传输（TCP vs QUIC/KCP）\
+                    导致出口 IP 不同；\
+                    升级到 NFrp ≥0.5.5 客户端可改用凭证校验，不再依赖源 IP）";
+        registry.audit().record(
+            crate::audit::AuditEvent::new(crate::audit::kind::LOGIN_DENIED, false)
+                .client(msg.run_id.clone())
+                .ip(peer.ip().to_string())
+                .detail(format!(
+                    "工作连接源 IP {} 与控制连接 {} 不一致（无凭证时必须同源）",
                     peer.ip(),
                     client.peer_ip()
-                );
-            }
-        } else if !msg.privilege_key.is_empty() {
-            // 带了凭证 ⇒ **必须正确**。这是 NFrp 客户端的路径，
-            // 也是攻击者最容易露馅的地方（凭证 = md5(token+ts)，猜不出来）。
-            //
-            // **改调 `verify_login`**。
-            //
-            //   原先这里是就地手写 `auth_key(token, ts)` 比对 —— 内容判对了，
-            // 但**不知道有"新鲜性"这回事**（M3 的时间窗口只加在主登录一处）。
-            //   实测：**一年前**的 `NewWorkConn` 凭证仍被接受，并且打通了
-            //   完整双向 MITM（用户的明文落到攻击者手里、回包由攻击者伪造）。
-            //
-            //   改调 `verify_login` 而不是在这里补一行 `check_freshness`，
-            //   是刻意的：前者的 `skew` 是**必需参数**，想校验凭证就必然
-            //   带上时间窗口 —— 堵掉"下次又有人忘了加"的可能。
-            //   token 模式下 `verify_login` 判的正是同一件事
-            //   （`expected = auth_key(secret, ts)` 再定长比较），语义等价。
-            if let Err(e) = sec.verify_login(&msg.privilege_key, msg.timestamp, &msg.run_id) {
-                registry.audit().record(
-                    crate::audit::AuditEvent::new(crate::audit::kind::LOGIN_DENIED, false)
-                        .client(msg.run_id.clone())
-                        .ip(peer.ip().to_string())
-                        .detail(format!("工作连接凭证校验失败：{e:#}")),
-                );
-                anyhow::bail!(
-                    "工作连接凭证不符（privilege_key 不是本会话 token 派生的，或已过期）"
-                );
-            }
-        } else if client.caps().work_conn_cred {
-            // 这条会话**自己声明过**"我的工作连接带凭证"
-            //   （NFrp ≥ 0.5.5 恒声明，见 `client/src/main.rs`）。
-            //   那它就必须带，且必须正确 —— **空凭证也拒**。
-            //
-            //   这是最有说服力的判据：`work_conn_cred` 是**受害者自己**在
-            //   登录时声明的，攻击者改不了它。所以"拿 run_id 冒充"这条路
-            //   在这里彻底断了，不必依赖源 IP（同 NAT 后的攻击者也拦得住）。
-            registry.audit().record(
-                crate::audit::AuditEvent::new(crate::audit::kind::LOGIN_DENIED, false)
-                    .client(msg.run_id.clone())
-                    .ip(peer.ip().to_string())
-                    .detail("会话声明了 workConnCred 能力，但工作连接未携带凭证".to_string()),
-            );
-            anyhow::bail!("该会话声明了工作连接凭证能力，但本次工作连接未携带凭证");
-        } else if peer.ip() != client.peer_ip() {
-            // 没声明这个能力（官方 frpc、或老版 NFrp）：官方默认**不带凭证**，
-            // 所以不能拦。退而求其次 —— 要求同源 IP。
-            //
-            // **把"可能是误拒"说清楚**。
-            //
-            // 这条判据在**混合传输**下可能误伤合法用户：控制连接走 TCP、
-            // 工作连接走 QUIC（`protocol = "quic"`）时，两条连接的出口 IP
-            // 可能不同 —— 多宿主机、多网卡、或 NAT 池有多个公网 IP 时都会发生。
-            // 而官方 frpc 不带凭证，所以它**必然**走这条分支。
-            //
-            // 现状下用户的症状是：**控制连接登录成功、但每条用户连接都失败**，
-            // 日志里只有一句"来源与登录来源不一致" —— 完全指不到"是网络路径不同"。
-            //
-            // 为什么**不**放宽判据（如实说明）：
-            // 放宽就等于让"拿 run_id 冒充"重新变得容易（那正是 A-1 要堵的）。
-            //   在"可用性"和"防冒充"之间，这里选择**保住防线**，
-            //   但把诊断信息补足，让人能一眼看出自己踩的是哪种情况。
-            // 提示语之所以**不**按"哪种传输"分支：`handle_work` 里拿不到
-            //   服务端配置（它只收 registry / peer / conn），而为了写一句提示
-            //   去把 `Arc<ServerConfig>` 一路传进来，代价大于收益。
-            //   两种情况合并成一条，信息量一样够用。
-            let hint = "（常见原因：多网卡 / NAT 池有多个出口 IP / 中间有代理，\
-                        或控制连接与工作连接走了不同传输（TCP vs QUIC/KCP）\
-                        导致出口 IP 不同；\
-                        升级到 NFrp ≥0.5.5 客户端可改用凭证校验，不再依赖源 IP）";
-            registry.audit().record(
-                crate::audit::AuditEvent::new(crate::audit::kind::LOGIN_DENIED, false)
-                    .client(msg.run_id.clone())
-                    .ip(peer.ip().to_string())
-                    .detail(format!(
-                        "工作连接源 IP {} 与控制连接 {} 不一致（无凭证时必须同源）",
-                        peer.ip(),
-                        client.peer_ip()
-                    )),
-            );
-            warn!(
-                run_id = %msg.run_id,
-                work_ip = %peer.ip(),
-                control_ip = %client.peer_ip(),
-                "工作连接与控制连接来源 IP 不一致，已拒绝 —— 若你确认是同一台机器，\
-                 多半是两条连接走了不同网络路径"
-            );
-            anyhow::bail!(
-                "工作连接来源与登录来源不一致（{} vs {}）—— 无凭证时必须同源。{hint}",
-                peer.ip(),
-                client.peer_ip()
-            );
+                )),
+        );
+        warn!(
+            run_id = %msg.run_id,
+            work_ip = %peer.ip(),
+            control_ip = %client.peer_ip(),
+            "工作连接与控制连接来源 IP 不一致，已拒绝 —— 若你确认是同一台机器，\
+             多半是两条连接走了不同网络路径"
+        );
+        anyhow::bail!(
+            "工作连接来源与登录来源不一致（{} vs {}）—— 无凭证时必须同源。{hint}",
+            peer.ip(),
+            client.peer_ip()
+        );
+    } else {
+        // **放行分支也必须审计**。
+        //
+        // 原先这条"无凭证 + 同源 IP ⇒ 放行"的路径**零审计** ——
+        // 上面三条拒绝路径全都记了审计事件，唯独**真正放行**的这条什么都没记。
+        //
+        // 为什么这条特别值得记：它正是 A-1（工作连接凭证）修复的**兼容回退**
+        // 分支，也是**最弱**的一条认证路径 —— 只靠源 IP 判断。
+        // 攻击者若与受害者在同一出口 IP（同 NAT、同办公网、云上同 VPC），
+        // 这里就是唯一还能拦住他的地方，而它**原本在日志里完全不可见**。
+        //
+        // ⇒ 事后审计时，"哪些工作连接是靠最弱判据放行的"必须是可回答的。
+        //   记成 `detail` 而不是独立事件类型，是为了不改变既有事件 schema
+        //   （避免下游解析器被新类型打乱）。
+        let detail = if msg.privilege_key.is_empty() {
+            format!(
+                "工作连接以**无凭证 + 同源 IP** 放行（客户端未声明 workConnCred 能力，\
+                 判据仅源 IP={}）；若要收紧请升级客户端到 ≥0.5.5",
+                peer.ip()
+            )
         } else {
-            // **放行分支也必须审计**。
-            //
-            // 原先这条"无凭证 + 同源 IP ⇒ 放行"的路径**零审计** ——
-            // 上面三条拒绝路径全都记了审计事件，唯独**真正放行**的这条什么都没记。
-            //
-            // 为什么这条特别值得记：它正是 A-1（工作连接凭证）修复的**兼容回退**
-            // 分支，也是**最弱**的一条认证路径 —— 只靠源 IP 判断。
-            // 攻击者若与受害者在同一出口 IP（同 NAT、同办公网、云上同 VPC），
-            // 这里就是唯一还能拦住他的地方，而它**原本在日志里完全不可见**。
-            //
-            // ⇒ 事后审计时，"哪些工作连接是靠最弱判据放行的"必须是可回答的。
-            //   记成 `detail` 而不是独立事件类型，是为了不改变既有事件 schema
-            //   （避免下游解析器被新类型打乱）。
-            registry.audit().record(
-                crate::audit::AuditEvent::new(crate::audit::kind::LOGIN, true)
-                    .client(msg.run_id.clone())
-                    .user(client.user.clone())
-                    .ip(peer.ip().to_string())
-                    .target(msg.run_id.clone())
-                    .detail(format!(
-                        "工作连接以**无凭证 + 同源 IP** 放行（客户端未声明 workConnCred 能力，\
-                         判据仅源 IP={}）；若要收紧请升级客户端到 ≥0.5.5",
-                        peer.ip()
-                    )),
-            );
-        }
+            format!(
+                "工作连接在空 token（认证未开启）模式下以同源 IP={} 放行；\
+                 凭证未校验",
+                peer.ip()
+            )
+        };
+        registry.audit().record(
+            crate::audit::AuditEvent::new(crate::audit::kind::LOGIN, true)
+                .client(msg.run_id.clone())
+                .user(client.user.clone())
+                .ip(peer.ip().to_string())
+                .target(msg.run_id.clone())
+                .detail(detail),
+        );
     }
     // 工作连接必须与控制连接用同一套线协议 —— 与官方 frps 的
     // `work connection wire protocol mismatch` 检查对齐。
@@ -2193,5 +2138,345 @@ mod tests {
                 "wire={wire:?}: 回包 {body_len} 字节超过上限 {limit}"
             );
         }
+    }
+
+    // ------------------------------------------------------------------
+    // Round 23：additionalScopes（token + OIDC）与 OIDC 默认工作连接认证
+    // ------------------------------------------------------------------
+
+    fn oidc_test_registry(
+        scopes: &[&str],
+        run_id: &str,
+        caps: nfrp_common::frp::msg::NfrpCaps,
+        verifier: &Arc<nfrp_common::auth::oidc::OidcVerifier>,
+    ) -> Arc<Registry> {
+        let mut cfg = ServerConfig::default();
+        cfg.auth.method = nfrp_common::security::AuthMethod::Oidc;
+        cfg.auth.oidc.issuer = "https://idp.test".into();
+        cfg.auth.additional_scopes = scopes.iter().map(|s| s.to_string()).collect();
+        let registry = Arc::new(Registry::unlimited());
+        let sec = crate::guard::SecurityContext::from_config(&cfg).expect("构造 OIDC 安全上下文");
+        *sec.auth.write().unwrap_or_else(|e| e.into_inner()) =
+            nfrp_common::security::AuthProvider::Oidc(verifier.clone());
+        registry.set_security(Arc::new(sec));
+        let client = test_client_with_caps(run_id, "victim", &registry, caps, false);
+        assert!(registry.insert(client).is_some(), "登记客户端");
+        registry
+    }
+
+    fn token_test_registry(
+        token: &str,
+        scopes: &[&str],
+        run_id: &str,
+        caps: nfrp_common::frp::msg::NfrpCaps,
+    ) -> Arc<Registry> {
+        let mut cfg = ServerConfig::default();
+        cfg.token = token.into();
+        cfg.auth.additional_scopes = scopes.iter().map(|s| s.to_string()).collect();
+        let registry = Arc::new(Registry::unlimited());
+        registry.set_security(Arc::new(
+            crate::guard::SecurityContext::from_config(&cfg).expect("构造 token 安全上下文"),
+        ));
+        let client = test_client_with_caps(run_id, "victim", &registry, caps, false);
+        assert!(registry.insert(client).is_some(), "登记客户端");
+        registry
+    }
+
+    async fn handle_work_for_auth(
+        registry: &Arc<Registry>,
+        run_id: &str,
+        privilege_key: &str,
+        timestamp: i64,
+        peer: &str,
+    ) -> Result<()> {
+        let (server_io, _client_io) = tokio::io::duplex(64 * 1024);
+        handle_work(
+            FrpConn::new(Box::pin(server_io), WireVersion::V1),
+            NewWorkConn {
+                run_id: run_id.into(),
+                privilege_key: privilege_key.into(),
+                timestamp,
+                ..Default::default()
+            },
+            &registry.security(),
+            registry.clone(),
+            peer.parse().expect("peer"),
+            &ServerConfig::default(),
+        )
+        .await
+    }
+
+    /// Round 23 config-auth F1：token 模式 + `NewWorkConns` 时，空凭证不能
+    /// 被"同源 IP"/能力位回退放行 —— 官方比对 `auth_key(token, ts)` 与 `""`
+    /// 同样失败；凭证还必须新鲜。
+    #[tokio::test]
+    async fn round23_token_new_work_conns_scope_requires_proof_with_freshness() {
+        let token = "r23-workconn-secret";
+        let now = nfrp_common::util::now_unix_secs() as i64;
+        let plain = nfrp_common::frp::msg::NfrpCaps::default();
+
+        // 空凭证：同源 IP、未声明能力位（官方 frpc 形态）也必须拒。
+        for (run, peer) in [
+            ("run-nwc-empty-same", "127.0.0.1:40000"),
+            ("run-nwc-empty-other", "198.51.100.7:45678"),
+        ] {
+            let registry = token_test_registry(token, &["NewWorkConns"], run, plain.clone());
+            let err = handle_work_for_auth(&registry, run, "", 0, peer)
+                .await
+                .expect_err("NewWorkConns 开启时空凭证必须被拒");
+            assert!(
+                err.to_string()
+                    .contains("token in NewWorkConn doesn't match token from configuration"),
+                "应返回官方 NewWorkConn 错误：{err:#}"
+            );
+        }
+
+        // 垃圾凭证。
+        let registry = token_test_registry(token, &["NewWorkConns"], "run-nwc-bad", plain.clone());
+        let err = handle_work_for_auth(&registry, "run-nwc-bad", "garbage", now, "127.0.0.1:40000")
+            .await
+            .expect_err("垃圾凭证必须被拒");
+        assert!(err.to_string().contains("token in NewWorkConn"), "{err:#}");
+
+        // 内容正确但时间戳过期（重放）：拒。
+        let stale_ts = now - 3600;
+        let stale = auth_key(token, stale_ts);
+        let registry =
+            token_test_registry(token, &["NewWorkConns"], "run-nwc-stale", plain.clone());
+        let err = handle_work_for_auth(
+            &registry,
+            "run-nwc-stale",
+            &stale,
+            stale_ts,
+            "127.0.0.1:40000",
+        )
+        .await
+        .expect_err("过期凭证必须被拒");
+        assert!(err.to_string().contains("偏差"), "{err:#}");
+
+        // 正确且新鲜的凭证：即使不同源 IP 也接受（凭证已认证，不依赖 IP）。
+        let key = auth_key(token, now);
+        let registry = token_test_registry(token, &["NewWorkConns"], "run-nwc-good", plain);
+        handle_work_for_auth(&registry, "run-nwc-good", &key, now, "198.51.100.7:45678")
+            .await
+            .expect("正确凭证应被接受");
+    }
+
+    /// Round 23：token 模式默认 scope（不带凭证的官方 frpc 互通）不能回归。
+    #[tokio::test]
+    async fn round23_token_default_scope_keeps_official_interop_and_claim_gate() {
+        let token = "r23-default-token";
+        let now = nfrp_common::util::now_unix_secs() as i64;
+        let plain = nfrp_common::frp::msg::NfrpCaps::default();
+        let cred = nfrp_common::frp::msg::NfrpCaps {
+            work_conn_cred: true,
+            ..Default::default()
+        };
+
+        // 官方 frpc（无凭证、无能力位）+ 同源 IP ⇒ 放行；异源 ⇒ 拒。
+        let registry = token_test_registry(token, &[], "run-def-official", plain.clone());
+        handle_work_for_auth(&registry, "run-def-official", "", 0, "127.0.0.1:40000")
+            .await
+            .expect("官方默认同源空凭证应放行");
+        let registry = token_test_registry(token, &[], "run-def-other", plain.clone());
+        assert!(
+            handle_work_for_auth(&registry, "run-def-other", "", 0, "198.51.100.7:45678")
+                .await
+                .is_err(),
+            "异源空凭证必须被拒"
+        );
+
+        // 声明 workConnCred 的会话空凭证 ⇒ 拒。
+        let registry = token_test_registry(token, &[], "run-def-caps", cred);
+        assert!(
+            handle_work_for_auth(&registry, "run-def-caps", "", 0, "127.0.0.1:40000")
+                .await
+                .is_err(),
+            "声明 workConnCred 的会话空凭证必须被拒"
+        );
+
+        // 非空伪造凭证 ⇒ 拒；非空正确凭证 ⇒ 接受（即使异源 IP）。
+        let registry = token_test_registry(token, &[], "run-def-forged", plain.clone());
+        assert!(
+            handle_work_for_auth(
+                &registry,
+                "run-def-forged",
+                "garbage",
+                now,
+                "127.0.0.1:40000"
+            )
+            .await
+            .is_err(),
+            "非空伪造凭证必须被拒"
+        );
+        let key = auth_key(token, now);
+        let registry = token_test_registry(token, &[], "run-def-good", plain);
+        handle_work_for_auth(&registry, "run-def-good", &key, now, "198.51.100.7:45678")
+            .await
+            .expect("正确凭证应被接受");
+    }
+
+    /// Round 23 server-control F1：OIDC 默认配置（`additionalScopes=[]`）下，
+    /// 非空（伪造）凭证也必须始终走 `verify_followup`，不能只在
+    /// `NewWorkConns` 开启时才验。
+    #[tokio::test]
+    async fn round23_oidc_default_forged_nonempty_credential_rejected() {
+        let verifier =
+            nfrp_common::auth::oidc::OidcVerifier::new(nfrp_common::auth::oidc::ServerOidcConfig {
+                issuer: "https://idp.test".into(),
+                ..Default::default()
+            })
+            .expect("构造 OIDC verifier");
+        verifier.bind_subject_for_test("run-oidc-forged", "victim");
+        let registry = oidc_test_registry(
+            &[],
+            "run-oidc-forged",
+            nfrp_common::frp::msg::NfrpCaps::default(),
+            &verifier,
+        );
+        let err = handle_work_for_auth(
+            &registry,
+            "run-oidc-forged",
+            "not-a-valid-oidc-jwt",
+            1,
+            "127.0.0.1:40000",
+        )
+        .await
+        .expect_err("OIDC 默认配置下伪造凭证必须被拒");
+        assert!(
+            err.to_string().contains("工作连接凭证复核失败"),
+            "应走 verify_followup 拒绝：{err:#}"
+        );
+    }
+
+    /// Round 23 server-control F1：OIDC 默认配置下的空凭证判据 ——
+    /// 声明 `workConnCred` ⇒ 拒；未声明 ⇒ 必须同源 IP（保留官方互通）；
+    /// 带正确 JWT ⇒ 验签 + subject 绑定通过，不依赖源 IP。
+    #[tokio::test]
+    async fn round23_oidc_default_empty_credential_requires_claim_or_same_source_ip() {
+        let verifier =
+            nfrp_common::auth::oidc::OidcVerifier::new(nfrp_common::auth::oidc::ServerOidcConfig {
+                issuer: "https://idp.test".into(),
+                ..Default::default()
+            })
+            .expect("构造 OIDC verifier");
+        let caps_cred = nfrp_common::frp::msg::NfrpCaps {
+            work_conn_cred: true,
+            ..Default::default()
+        };
+
+        // 1) 声明 workConnCred（NFrp 客户端）却空凭证 ⇒ 拒（即使同源 IP）。
+        verifier.bind_subject_for_test("run-oidc-caps", "victim");
+        let registry = oidc_test_registry(&[], "run-oidc-caps", caps_cred, &verifier);
+        let err = handle_work_for_auth(&registry, "run-oidc-caps", "", 0, "127.0.0.1:40000")
+            .await
+            .expect_err("声明 workConnCred 的 OIDC 会话空凭证必须被拒");
+        assert!(
+            err.to_string().contains("未携带凭证"),
+            "应命中能力位判据：{err:#}"
+        );
+
+        // 2) 未声明能力位 + 不同源 IP ⇒ 拒（旧实现从任意 IP 接受）。
+        verifier.bind_subject_for_test("run-oidc-ip", "victim");
+        let registry = oidc_test_registry(
+            &[],
+            "run-oidc-ip",
+            nfrp_common::frp::msg::NfrpCaps::default(),
+            &verifier,
+        );
+        let err = handle_work_for_auth(&registry, "run-oidc-ip", "", 0, "198.51.100.7:45678")
+            .await
+            .expect_err("异源空凭证必须被拒");
+        assert!(err.to_string().contains("来源"), "{err:#}");
+
+        // 3) 未声明能力位 + 同源 IP（官方 frpc 默认）⇒ 放行（互通回退保留）。
+        verifier.bind_subject_for_test("run-oidc-official", "victim");
+        let registry = oidc_test_registry(
+            &[],
+            "run-oidc-official",
+            nfrp_common::frp::msg::NfrpCaps::default(),
+            &verifier,
+        );
+        handle_work_for_auth(&registry, "run-oidc-official", "", 0, "127.0.0.1:40000")
+            .await
+            .expect("官方同源空凭证应放行");
+
+        // 4) 正确 JWT（即使不同源 IP）⇒ 验签 + subject 绑定通过。
+        let tok = verifier.issue_token_for_test("victim");
+        verifier.bind_subject_for_test("run-oidc-valid", "victim");
+        let registry = oidc_test_registry(
+            &[],
+            "run-oidc-valid",
+            nfrp_common::frp::msg::NfrpCaps::default(),
+            &verifier,
+        );
+        handle_work_for_auth(&registry, "run-oidc-valid", &tok, 0, "198.51.100.7:45678")
+            .await
+            .expect("正确 JWT 不依赖源 IP");
+    }
+
+    /// Round 23 server-control F1：OIDC + `NewWorkConns` 时，空凭证即使
+    /// 同源 IP / 未声明能力位也须拒（官方 `VerifyNewWorkConn` 对 `""` 失败）；
+    /// 正确 JWT 仍需 subject 绑定，别的 subject 合法 JWT 也要拒。
+    #[tokio::test]
+    async fn round23_oidc_new_work_conns_scope_requires_nonempty_proof() {
+        let verifier =
+            nfrp_common::auth::oidc::OidcVerifier::new(nfrp_common::auth::oidc::ServerOidcConfig {
+                issuer: "https://idp.test".into(),
+                ..Default::default()
+            })
+            .expect("构造 OIDC verifier");
+        let tok = verifier.issue_token_for_test("victim");
+        let plain = nfrp_common::frp::msg::NfrpCaps::default();
+
+        // 空凭证 + 同源 IP + 未声明能力位：scope 开启时必须拒。
+        verifier.bind_subject_for_test("run-nwc-empty", "victim");
+        let registry =
+            oidc_test_registry(&["NewWorkConns"], "run-nwc-empty", plain.clone(), &verifier);
+        let err = handle_work_for_auth(&registry, "run-nwc-empty", "", 0, "127.0.0.1:40000")
+            .await
+            .expect_err("NewWorkConns 开启时 OIDC 空凭证必须被拒");
+        assert!(
+            err.to_string().contains("工作连接凭证复核失败"),
+            "应走 verify_followup 拒绝：{err:#}"
+        );
+
+        // 伪造非空凭证：拒。
+        verifier.bind_subject_for_test("run-nwc-forged", "victim");
+        let registry = oidc_test_registry(
+            &["NewWorkConns"],
+            "run-nwc-forged",
+            plain.clone(),
+            &verifier,
+        );
+        assert!(
+            handle_work_for_auth(
+                &registry,
+                "run-nwc-forged",
+                "not-a-valid-oidc-jwt",
+                1,
+                "127.0.0.1:40000"
+            )
+            .await
+            .is_err(),
+            "伪造凭证必须被拒"
+        );
+
+        // 正确 JWT + 绑定 subject：不同源 IP 也接受。
+        verifier.bind_subject_for_test("run-nwc-valid", "victim");
+        let registry =
+            oidc_test_registry(&["NewWorkConns"], "run-nwc-valid", plain.clone(), &verifier);
+        handle_work_for_auth(&registry, "run-nwc-valid", &tok, 0, "198.51.100.7:45678")
+            .await
+            .expect("正确 JWT 应被接受");
+
+        // 另一个 subject 的合法 JWT：subject 绑定不一致 ⇒ 拒。
+        let other = verifier.issue_token_for_test("other");
+        verifier.bind_subject_for_test("run-nwc-sub", "victim");
+        let registry = oidc_test_registry(&["NewWorkConns"], "run-nwc-sub", plain, &verifier);
+        let err = handle_work_for_auth(&registry, "run-nwc-sub", &other, 0, "127.0.0.1:40000")
+            .await
+            .expect_err("subject 不一致必须被拒");
+        assert!(err.to_string().contains("不一致"), "{err:#}");
     }
 }
