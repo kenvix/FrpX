@@ -22,9 +22,12 @@
 //!
 //! # 安全
 //!
-//! * 只接受 `UDP 53` 的明文查询（与系统 stub resolver 一致）；
-//! * 校验事务 ID 与问题段回显，避免被无关应答污染；
-//! * 有超时（默认 5 秒）与重试上限，不会卡死启动流程。
+//! * 只接受 `UDP 53` 的明文查询（与系统 stub resolver 一致）；UDP 应答带
+//!   TC=1（被截断）时按 Go `PreferGo` resolver 的语义用同一查询重试 TCP 53
+//!   （RFC 5966，2 字节长度前缀封帧）；
+//! * 校验事务 ID 与问题段回显，避免被无关应答污染（UDP 与 TCP 回退共用）；
+//! * 有超时（默认 5 秒；UDP 与必要的 TCP 回退共用同一个绝对截止时间）与
+//!   重试上限，不会卡死启动流程。
 
 use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6},
@@ -33,13 +36,21 @@ use std::{
 };
 
 use anyhow::{anyhow, bail, Context, Result};
-use tokio::net::UdpSocket;
-use tokio::time::Instant;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpStream, UdpSocket},
+    time::Instant,
+};
 
 /// 单次查询的默认超时。
 const QUERY_TIMEOUT: Duration = Duration::from_secs(5);
 /// MCU 上限，防止畸形应答把内存吃穿。
 const MAX_RESP: usize = 4096;
+/// DNS over TCP 的应答由 2 字节大端长度前缀封帧（RFC 1035 §4.2.2），因此
+/// 单条应答天然上限为 65535 字节。TCP 回退按前缀里的实际长度分配与读取，
+/// **不沿用** UDP 的 4096 字节 `MAX_RESP` 接收缓冲，否则合法的 4 KiB+ 应答
+/// 会被错误拒绝。
+const MAX_TCP_RESP: usize = u16::MAX as usize;
 
 /// 操作系统 hosts 文件路径。
 ///
@@ -364,7 +375,7 @@ fn parse_scoped_ip(s: &str) -> Option<ScopedIp> {
 /// 需要的 Win32 原型。只定义到 `Ipv6IfIndex` 为止的字段（与 Go
 /// `internal/syscall/windows.IpAdapterAddresses` 同布局）。
 #[cfg(windows)]
-mod windows_iface {
+pub(crate) mod windows_iface {
     use std::ffi::c_void;
 
     #[repr(C)]
@@ -500,14 +511,18 @@ mod windows_iface {
     }
 
     /// 供测试：枚举到的全部 `(FriendlyName, 接口索引)`。
-    #[cfg(test)]
-    pub(super) fn all() -> Vec<(String, u32)> {
+    #[cfg(all(test, windows))]
+    pub(crate) fn all() -> Vec<(String, u32)> {
         adapters()
     }
 }
 
 /// 把 `%zone` 解析成 `SocketAddrV6::scope_id`。
-fn parse_scope_id(zone: &str) -> Option<u32> {
+///
+/// 同时供 `frp::msg::UdpAddr::to_socket` 复用来还原线协议上的 zone；
+/// 数字 zone 原样接受，接口名在 Unix 走 `if_nametoindex`、Windows 走
+/// FriendlyName → IfIndex，查不到返回 `None`。
+pub(crate) fn parse_scope_id(zone: &str) -> Option<u32> {
     let zone = zone.trim();
     if zone.is_empty() {
         return None;
@@ -652,11 +667,16 @@ async fn resolve_hosts_or_dns(
     // resolver 一样不再尝试后面的搜索域。单个查询失败不立刻放弃：A 失败
     // 但 AAAA 可用、或反过来，都应能解析出可用地址；两类都为空才尝试
     // 下一个候选。
+    let mut last_failure: Option<String> = None;
     for candidate in &candidates {
         let (a, aaaa) = tokio::join!(
             query_fresh(server_addr, candidate, 1),
             query_fresh(server_addr, candidate, 28)
         );
+        // 两族都失败时保留原因：尤其是 TC=1 后 TCP 重试失败/超时，不能只给
+        // 一句笼统的“没能解析出”，否则线上无法区分 NXDOMAIN 与 TCP 被拦。
+        let a_err = a.as_ref().err().map(|e| format!("{e:#}"));
+        let aaaa_err = aaaa.as_ref().err().map(|e| format!("{e:#}"));
         let mut addrs: Vec<ScopedIp> = a
             .unwrap_or_default()
             .into_iter()
@@ -666,11 +686,26 @@ async fn resolve_hosts_or_dns(
         if !addrs.is_empty() {
             return Ok(addrs);
         }
+        let reasons: Vec<String> = [("A", a_err), ("AAAA", aaaa_err)]
+            .into_iter()
+            .filter_map(|(qtype, err)| err.map(|e| format!("{qtype} 查询：{e}")))
+            .collect();
+        last_failure = if reasons.is_empty() {
+            None
+        } else {
+            Some(format!("{}：{}", candidate, reasons.join("；")))
+        };
     }
-    bail!(
-        "自定义 DNS {server} 没能解析出 {name} 的任何 A/AAAA 记录（已尝试候选名：{}）",
-        candidates.join("、")
-    );
+    match last_failure {
+        Some(failure) => bail!(
+            "自定义 DNS {server} 没能解析出 {name} 的任何 A/AAAA 记录（已尝试候选名：{}；最后一次失败：{failure}）",
+            candidates.join("、")
+        ),
+        None => bail!(
+            "自定义 DNS {server} 没能解析出 {name} 的任何 A/AAAA 记录（已尝试候选名：{}）",
+            candidates.join("、")
+        ),
+    }
 }
 
 /// 用一条**独立**的 UDP socket 发一次查询。
@@ -845,11 +880,25 @@ fn build_query(id: u16, name: &str, qtype: u16) -> Result<Vec<u8>> {
     Ok(buf)
 }
 
+/// 单次查询（默认超时 [`QUERY_TIMEOUT`]）；见 [`query_with_timeout`]。
 async fn query(
     sock: &UdpSocket,
     server: SocketAddr,
     name: &str,
     qtype: u16,
+) -> Result<Vec<IpAddr>> {
+    query_with_timeout(sock, server, name, qtype, QUERY_TIMEOUT).await
+}
+
+/// 向 `server` 发一次查询：先走 UDP；若匹配到的 UDP 应答带 TC=1（被截断），
+/// 再用**同一份查询报文**经 TCP 重试。整个查询（UDP 轮询 + 必要的 TCP
+/// 回退）共用同一个 `timeout` 绝对截止时间。
+async fn query_with_timeout(
+    sock: &UdpSocket,
+    server: SocketAddr,
+    name: &str,
+    qtype: u16,
+    timeout: Duration,
 ) -> Result<Vec<IpAddr>> {
     // 事务 ID 用系统随机数：可预测的 ID 会让应答伪造容易得多
     let mut idb = [0u8; 2];
@@ -868,18 +917,19 @@ async fn query(
         .await
         .with_context(|| format!("向 DNS {server} 发送查询失败"))?;
 
-    // 一次查询只用一个绝对 deadline：不断到来的无关/过期数据报不能把等待
-    // 时间无限延长。旧实现只 `recv_from` 一次，任何先到的无关/畸形 UDP
-    // 报文都会直接变成查询错误，真实应答晚 1ms 就被丢掉。
-    let deadline = Instant::now() + QUERY_TIMEOUT;
+    // 一次查询只用一个绝对 deadline（含 TC=1 后的 TCP 重试）：不断到来的
+    // 无关/过期数据报不能把等待时间无限延长，TCP 回退也不会把总耗时翻倍。
+    // 旧实现只 `recv_from` 一次，任何先到的无关/畸形 UDP 报文都会直接
+    // 变成查询错误，真实应答晚 1ms 就被丢掉。
+    let deadline = Instant::now() + timeout;
     let mut buf = vec![0u8; MAX_RESP];
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            bail!("等 DNS {server} 的应答超时（{}s）", QUERY_TIMEOUT.as_secs());
+            bail!("等 DNS {server} 的应答超时（{timeout:?}）");
         }
         let (n, from) = match tokio::time::timeout(remaining, sock.recv_from(&mut buf)).await {
-            Err(_) => bail!("等 DNS {server} 的应答超时（{}s）", QUERY_TIMEOUT.as_secs()),
+            Err(_) => bail!("等 DNS {server} 的应答超时（{timeout:?}）"),
             Ok(Err(e)) => {
                 return Err(e).with_context(|| format!("从 DNS {server} 收应答失败"));
             }
@@ -898,7 +948,103 @@ async fn query(
         // 到这里才是一条与本次查询匹配的应答：非零 rcode（NXDOMAIN /
         // SERVFAIL 等）、NOERROR 但无记录、答案段畸形都应当立即作为错误
         // 返回，而不是当成噪声继续等到超时。
+        //
+        // TC=1 说明这条 UDP 应答被截断（典型是记录超过 512 字节），其中的
+        // 答案可能只是完整记录的前缀；对齐 Go `PreferGo` resolver 的
+        // `exchange`：不采用截断的 UDP 结果，改用同一查询经 TCP 重试
+        // （RFC 5966）。rcode 等最终结果以 TCP 应答为准。
+        if response_truncated(reply) {
+            return query_tcp(server, &req, id, name, qtype, deadline).await;
+        }
         return parse_response(reply, id, name, qtype);
+    }
+}
+
+/// DNS 应答头里的 TC（truncated）位：UDP 应答不完整，需要改走 TCP。
+fn response_truncated(buf: &[u8]) -> bool {
+    buf.get(2..4)
+        .is_some_and(|flags| u16::from_be_bytes([flags[0], flags[1]]) & 0x0200 != 0)
+}
+
+/// UDP 应答带 TC=1 后，用**同一份查询报文**（同事务 ID / 问题段）经 TCP
+/// 重试。TCP 请求与应答都由 2 字节大端长度前缀封帧（RFC 1035 §4.2.2 /
+/// RFC 5966）。
+///
+/// `deadline` 是 UDP 阶段就已确定的绝对截止时间：连接、发送与读取完整
+/// 应答都必须在此之前完成。连接被拒、超时、半帧 EOF、长度前缀为 0、
+/// 应答与查询不匹配、TCP 应答仍带 TC=1 都返回带上下文的错误；与 Go
+/// resolver 一致，**不**回退去用可能缺少记录的 UDP 截断应答。
+async fn query_tcp(
+    server: SocketAddr,
+    req: &[u8],
+    id: u16,
+    name: &str,
+    qtype: u16,
+    deadline: Instant,
+) -> Result<Vec<IpAddr>> {
+    let req_len = u16::try_from(req.len()).map_err(|_| {
+        anyhow!(
+            "DNS 查询报文过长（{} 字节），无法用 2 字节长度前缀封帧",
+            req.len()
+        )
+    })?;
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        bail!("DNS {server} 的 UDP 应答被截断（TC=1），但没有剩余时间重试 TCP");
+    }
+    let mut stream = match tokio::time::timeout(remaining, TcpStream::connect(server)).await {
+        Err(_) => bail!("DNS {server} 的 UDP 应答被截断（TC=1），TCP 重试连接超时"),
+        Ok(Err(e)) => {
+            return Err(e).with_context(|| {
+                format!("DNS {server} 的 UDP 应答被截断（TC=1），TCP 重试连接失败")
+            });
+        }
+        Ok(Ok(stream)) => stream,
+    };
+
+    let exchange = async {
+        let mut framed = Vec::with_capacity(req.len() + 2);
+        framed.extend_from_slice(&req_len.to_be_bytes());
+        framed.extend_from_slice(req);
+        stream
+            .write_all(&framed)
+            .await
+            .context("TCP 重试发送查询失败")?;
+
+        let mut len_buf = [0u8; 2];
+        stream
+            .read_exact(&mut len_buf)
+            .await
+            .context("TCP 重试读取应答长度前缀失败")?;
+        let len = usize::from(u16::from_be_bytes(len_buf));
+        if len == 0 {
+            bail!("TCP 重试应答的长度前缀为 0");
+        }
+        if len > MAX_TCP_RESP {
+            bail!("TCP 重试应答长度 {len} 超过上限 {MAX_TCP_RESP}");
+        }
+        // 只按长度前缀声明的实际大小分配（≤ 64 KiB）；`read_exact` 负责
+        // 重组被拆成任意多段到达的 TCP 流。
+        let mut reply = vec![0u8; len];
+        stream
+            .read_exact(&mut reply)
+            .await
+            .context("TCP 重试读取应答正文失败（长度前缀与实际字节数不符）")?;
+        if !response_matches(&reply, id, name, qtype) {
+            bail!("TCP 重试应答与本次查询不匹配（事务 ID 或问题段回显不符）");
+        }
+        if response_truncated(&reply) {
+            bail!("TCP 重试应答仍带 TC=1（截断）");
+        }
+        parse_response(&reply, id, name, qtype)
+    };
+
+    match tokio::time::timeout_at(deadline, exchange).await {
+        Err(_) => bail!("DNS {server} 的 UDP 应答被截断（TC=1），TCP 重试等待应答超时"),
+        Ok(Ok(addrs)) => Ok(addrs),
+        Ok(Err(e)) => Err(e.context(format!(
+            "DNS {server} 的 UDP 应答被截断（TC=1），TCP 重试失败"
+        ))),
     }
 }
 
@@ -1101,7 +1247,11 @@ fn rcode_text(c: u16) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{Arc, Mutex};
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+    };
+    use tokio::net::TcpListener;
 
     #[test]
     fn 拼出来的查询报文合法() {
@@ -2798,5 +2948,320 @@ mod tests {
             1
         ));
         assert!(parse_response(&valid[..valid.len() - 1], id, "example.com.", 1).is_err());
+
+        // TC=1（截断）标志只由应答头第 3~4 字节决定。
+        assert!(!response_truncated(&valid));
+        let mut tc = valid.clone();
+        tc[2..4].copy_from_slice(&0x8380u16.to_be_bytes());
+        assert!(response_truncated(&tc));
+    }
+
+    /// Round 25 TCP 回退 mock 的 TCP 行为。
+    #[derive(Clone, Copy)]
+    enum TcpMockMode {
+        /// 读取带长度前缀的查询后回一份完整应答（长度前缀 + 正文分小段写出）。
+        Reply,
+        /// 同 `Reply`，但 TCP 应答仍带 TC=1（服务端仍没给出完整答案）。
+        ReplyTruncated,
+        /// 同 `Reply`，但 TCP 应答的事务 ID 与查询不符（应被共享匹配器拒绝）。
+        ReplyWrongId,
+        /// 读取查询后立刻关闭连接（模拟 TCP 重试失败）。
+        Close,
+        /// 读取查询后保持连接但不回包（模拟 TCP 重试等待超时）。
+        Silent,
+    }
+
+    /// 起一个 UDP 带 TC=1 + TCP 的 mock DNS。
+    ///
+    /// UDP 对每次查询都回带 TC=1 的截断应答，里面只有一条**诱饵**记录（A 为
+    /// 192.0.2.254，AAAA 为 2001:db8:dead::254），完整 TCP 应答里不会出现它；
+    /// TCP 读 2 字节长度前缀的查询后按 `mode` 行为。成功用例因此能证明解析
+    /// 结果来自 TCP 全量答案，失败用例能证明没有悄悄采用含有诱饵的截断 UDP
+    /// 答案。
+    ///
+    /// 返回 `(dns 地址, UDP 收到的原始查询报文, TCP 收到的原始查询报文,
+    /// TCP 已接受连接数)`。
+    async fn spawn_udp_tc_tcp_mock(
+        a_records: Vec<IpAddr>,
+        aaaa_records: Vec<IpAddr>,
+        mode: TcpMockMode,
+    ) -> (
+        SocketAddr,
+        Arc<Mutex<Vec<Vec<u8>>>>,
+        Arc<Mutex<Vec<Vec<u8>>>>,
+        Arc<AtomicUsize>,
+    ) {
+        // Windows 的保留端口段（Hyper-V/WinNAT excluded port ranges）会让 UDP
+        // 先选到的临时端口在 TCP 上 bind 失败（WSAEACCES 10013）。先让 OS 选
+        // 一个能绑 TCP 的端口，再在同一端口上绑 UDP；若该端口碰巧已被别的
+        // UDP socket 占用则重试。
+        let mut attempts = 0;
+        let (tcp, udp, addr) = loop {
+            attempts += 1;
+            let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = tcp.local_addr().unwrap();
+            match UdpSocket::bind(addr).await {
+                Ok(udp) => break (tcp, udp, addr),
+                Err(_) if attempts < 16 => {}
+                Err(e) => panic!("无法在同一端口 {addr} 上同时绑定 TCP/UDP mock DNS：{e}"),
+            }
+        };
+        let udp_seen = Arc::new(Mutex::new(Vec::new()));
+        let tcp_seen = Arc::new(Mutex::new(Vec::new()));
+        let tcp_accepts = Arc::new(AtomicUsize::new(0));
+
+        let udp_seen_task = udp_seen.clone();
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; MAX_RESP];
+            loop {
+                let Ok((n, peer)) = udp.recv_from(&mut buf).await else {
+                    break;
+                };
+                let query = &buf[..n];
+                let Some((_qname, qtype, question_end)) = parse_query_question(query) else {
+                    continue;
+                };
+                udp_seen_task.lock().unwrap().push(query.to_vec());
+                let id = u16::from_be_bytes([query[0], query[1]]);
+                let question = &query[12..question_end];
+                let bait: Vec<(u16, Vec<u8>)> = match qtype {
+                    1 => vec![(1, ip_rdata("192.0.2.254".parse().unwrap()))],
+                    28 => vec![(28, ip_rdata("2001:db8:dead::254".parse().unwrap()))],
+                    _ => Vec::new(),
+                };
+                // QR+RD+RA+TC；ANCOUNT 里只有诱饵，正常客户端必须丢弃它去重试 TCP。
+                let reply = build_dns_reply(id, 0x8380, question, &bait);
+                let _ = udp.send_to(&reply, peer).await;
+            }
+        });
+
+        let tcp_seen_task = tcp_seen.clone();
+        let tcp_accepts_task = tcp_accepts.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = tcp.accept().await else {
+                    break;
+                };
+                tcp_accepts_task.fetch_add(1, Ordering::SeqCst);
+                let mut len_buf = [0u8; 2];
+                if stream.read_exact(&mut len_buf).await.is_err() {
+                    continue;
+                }
+                let mut query = vec![0u8; usize::from(u16::from_be_bytes(len_buf))];
+                if stream.read_exact(&mut query).await.is_err() {
+                    continue;
+                }
+                let Some((_qname, qtype, question_end)) = parse_query_question(&query) else {
+                    continue;
+                };
+                tcp_seen_task.lock().unwrap().push(query.clone());
+                match mode {
+                    TcpMockMode::Reply
+                    | TcpMockMode::ReplyTruncated
+                    | TcpMockMode::ReplyWrongId => {
+                        let id = u16::from_be_bytes([query[0], query[1]]);
+                        let question = &query[12..question_end];
+                        let rdata: Vec<(u16, Vec<u8>)> = match qtype {
+                            1 => a_records.iter().map(|ip| (1, ip_rdata(*ip))).collect(),
+                            28 => aaaa_records.iter().map(|ip| (28, ip_rdata(*ip))).collect(),
+                            _ => Vec::new(),
+                        };
+                        let reply_id = if matches!(mode, TcpMockMode::ReplyWrongId) {
+                            id ^ 1
+                        } else {
+                            id
+                        };
+                        let flags = if matches!(mode, TcpMockMode::ReplyTruncated) {
+                            0x8380
+                        } else {
+                            0x8180
+                        };
+                        let reply = build_dns_reply(reply_id, flags, question, &rdata);
+                        let mut framed = Vec::with_capacity(reply.len() + 2);
+                        framed.extend_from_slice(&(reply.len() as u16).to_be_bytes());
+                        framed.extend_from_slice(&reply);
+                        // 把长度前缀与正文拆成小段逐次写出（中间让出调度）：
+                        // 客户端必须用 read_exact 重组分片的 TCP 应答。
+                        for chunk in framed.chunks(7) {
+                            if stream.write_all(chunk).await.is_err() {
+                                break;
+                            }
+                            let _ = stream.flush().await;
+                            tokio::task::yield_now().await;
+                        }
+                    }
+                    TcpMockMode::Close => {
+                        let _ = stream.shutdown().await;
+                    }
+                    TcpMockMode::Silent => {
+                        tokio::time::sleep(Duration::from_secs(10)).await;
+                    }
+                }
+            }
+        });
+
+        (addr, udp_seen, tcp_seen, tcp_accepts)
+    }
+
+    /// 回归（Round 25）：UDP 应答带 TC=1 时不能当成最终答案；必须复用同一
+    /// 查询报文（同事务 ID、同问题段）经 TCP 重试（2 字节长度前缀），并在
+    /// 分片到达的 TCP 应答下拿回 A + AAAA 的全部记录；UDP 截断应答里的诱饵
+    /// 记录（192.0.2.254 / 2001:db8:dead::254）不能漏进结果。
+    #[tokio::test]
+    async fn dns_udp_截断应答后回退_tcp_并解析完整应答() {
+        let a_records: Vec<IpAddr> = vec![
+            "198.51.100.101".parse().unwrap(),
+            "198.51.100.102".parse().unwrap(),
+        ];
+        let aaaa_records: Vec<IpAddr> = vec![
+            "2001:db8::101".parse().unwrap(),
+            "2001:db8::102".parse().unwrap(),
+        ];
+        let (dns_addr, udp_seen, tcp_seen, tcp_accepts) =
+            spawn_udp_tc_tcp_mock(a_records.clone(), aaaa_records.clone(), TcpMockMode::Reply)
+                .await;
+
+        let got = resolve_via(&dns_addr.to_string(), "truncated.test.")
+            .await
+            .expect("UDP 应答带 TC=1 时应回退 TCP 并返回完整记录");
+
+        let mut expected = a_records;
+        expected.extend(aaaa_records);
+        assert_eq!(
+            got, expected,
+            "必须返回 TCP 应答里的全部 A/AAAA 记录，且不含 UDP 诱饵记录"
+        );
+        assert_eq!(
+            tcp_accepts.load(Ordering::SeqCst),
+            2,
+            "A 与 AAAA 两次截断查询都必须发起 TCP 重试"
+        );
+        let udp_queries = udp_seen.lock().unwrap().clone();
+        let tcp_queries = tcp_seen.lock().unwrap().clone();
+        assert_eq!(udp_queries.len(), 2);
+        assert_eq!(tcp_queries.len(), 2);
+        for q in &tcp_queries {
+            assert!(
+                udp_queries.contains(q),
+                "TCP 重试必须原样复用 UDP 查询（同事务 ID/问题段）：{q:?}"
+            );
+        }
+    }
+
+    /// Round 25：UDP TC=1 后 TCP 重试失败（读到请求即关闭）必须返回带上下文
+    /// 的错误，而不是悄悄采用含诱饵记录的 UDP 截断应答，也不能拖到 5s 超时。
+    #[tokio::test]
+    async fn dns_tcp_重试失败时报错而不回退截断应答() {
+        let (dns_addr, _udp_seen, _tcp_seen, tcp_accepts) =
+            spawn_udp_tc_tcp_mock(Vec::new(), Vec::new(), TcpMockMode::Close).await;
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let t0 = Instant::now();
+        let err = query(&client, dns_addr, "tcp-fail.test.", 1)
+            .await
+            .expect_err("TCP 重试失败时不能把截断 UDP 应答当最终结果");
+        let elapsed = t0.elapsed();
+        let text = format!("{err:#}");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "TCP 重试失败应快速返回：{elapsed:?} {text}"
+        );
+        assert!(text.contains("TC=1"), "错误应说明 UDP 应答被截断：{text}");
+        assert!(text.contains("TCP 重试"), "错误应说明 TCP 重试失败：{text}");
+        assert_eq!(tcp_accepts.load(Ordering::SeqCst), 1, "必须确实尝试过 TCP");
+
+        // 公共入口（resolve_via）也必须报错，并把 TC=1 后 TCP 重试失败的原因
+        // 带进错误里，而不是只剩笼统的“没能解析出”。
+        let err = resolve_via(&dns_addr.to_string(), "tcp-fail.test.")
+            .await
+            .expect_err("TCP 重试失败时 resolve_via 必须报错，不能采用截断 UDP 答案");
+        let text = format!("{err:#}");
+        assert!(
+            text.contains("TCP 重试") && text.contains("TC=1"),
+            "resolve_via 的错误应保留 TCP 重试失败原因：{text}"
+        );
+    }
+
+    /// Round 25：TCP 重试与 UDP 共用同一个绝对 deadline；TCP 接受连接但不
+    /// 回包时，query 必须在给定总超时内失败并给出 TCP 超时上下文，而不是
+    /// 立即失败或另等一个 5s 超时。
+    #[tokio::test]
+    async fn dns_tcp_重试受同一绝对超时约束() {
+        let (dns_addr, _udp_seen, tcp_seen, tcp_accepts) =
+            spawn_udp_tc_tcp_mock(Vec::new(), Vec::new(), TcpMockMode::Silent).await;
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let t0 = Instant::now();
+        let err = query_with_timeout(
+            &client,
+            dns_addr,
+            "tcp-timeout.test.",
+            1,
+            Duration::from_millis(250),
+        )
+        .await
+        .expect_err("TCP 重试等待应答必须受 query 总超时约束");
+        let elapsed = t0.elapsed();
+        let text = format!("{err:#}");
+        assert!(
+            elapsed >= Duration::from_millis(180) && elapsed < Duration::from_secs(2),
+            "应在总超时附近失败，而不是立刻失败或等满 5s：{elapsed:?} {text}"
+        );
+        assert!(
+            text.contains("TCP 重试") && text.contains("超时"),
+            "错误应说明 TCP 重试超时：{text}"
+        );
+        assert_eq!(tcp_accepts.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            tcp_seen.lock().unwrap().len(),
+            1,
+            "TCP 重试必须已把完整的长度前缀查询帧送到服务端"
+        );
+    }
+
+    /// Round 25：TCP 回退受 16 位长度前缀限制（最大 65535 字节），不应沿用
+    /// UDP 的 4096 字节 `MAX_RESP` 接收缓冲而拒绝合法的 4 KiB+ 完整应答。
+    #[tokio::test]
+    async fn dns_tcp_回退可解析超过_udp_缓冲上限的完整应答() {
+        let a_records: Vec<IpAddr> = (0..300)
+            .map(|i| IpAddr::V4(Ipv4Addr::new(198, 51, 100, (i % 250 + 1) as u8)))
+            .collect();
+        let (dns_addr, udp_seen, tcp_seen, _) =
+            spawn_udp_tc_tcp_mock(a_records.clone(), Vec::new(), TcpMockMode::Reply).await;
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let got = query(&client, dns_addr, "large-tcp.test.", 1)
+            .await
+            .expect("4 KiB 以上的 TCP DNS 应答也应被接受");
+        assert_eq!(got, a_records, "300 条 A 记录（> 4096 字节）必须全部返回");
+        let udp_queries = udp_seen.lock().unwrap().clone();
+        let tcp_queries = tcp_seen.lock().unwrap().clone();
+        assert_eq!(udp_queries.len(), 1);
+        assert_eq!(tcp_queries.len(), 1);
+        assert_eq!(
+            tcp_queries[0], udp_queries[0],
+            "大应答的 TCP 重试同样必须原样复用查询"
+        );
+    }
+
+    /// Round 25：TCP 重试应答同样要经过共享的应答匹配与 TC 校验——错事务
+    /// ID 的 TCP 应答必须报错，TCP 应答仍带 TC=1 也不能被当成完整答案。
+    #[tokio::test]
+    async fn dns_tcp_重试应答仍须通过共享匹配与截断校验() {
+        for (mode, expected) in [
+            (TcpMockMode::ReplyWrongId, "不匹配"),
+            (TcpMockMode::ReplyTruncated, "仍带 TC=1"),
+        ] {
+            let (dns_addr, _udp_seen, _tcp_seen, _) =
+                spawn_udp_tc_tcp_mock(vec!["198.51.100.111".parse().unwrap()], Vec::new(), mode)
+                    .await;
+            let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let err = query(&client, dns_addr, "tcp-invalid.test.", 1)
+                .await
+                .expect_err("TCP 重试应答无效时必须报错");
+            let text = format!("{err:#}");
+            assert!(text.contains(expected), "应报 {expected}：{text}");
+            assert!(
+                text.contains("TCP 重试"),
+                "错误应说明发生在 TCP 重试：{text}"
+            );
+        }
     }
 }
