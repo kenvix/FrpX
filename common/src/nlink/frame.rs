@@ -67,11 +67,13 @@ pub const TAG_RESUME_TOKEN: u16 = TAG_BASE + 21;
 /// `ResumeCommit` 的无歧义名单载荷（v2）：TLV 值是长度前缀的名字列表。
 ///
 /// 只有双方协商了 [`CAP_RESUME_COMMIT_V2`](crate::nlink::CAP_RESUME_COMMIT_V2)，
-/// 且名单里出现旧换行格式承载不了的名字（含 `\n` / `\r`、空名、或单个名字
-/// 超过 [`COMMIT_CHUNK_BUDGET`]）时才会使用；普通名单仍走 [`TAG_DETAIL`] 的
-/// 换行格式。对端未回显该能力位时（0.7.10/0.7.11 旧服务端不认识新 tag，
-/// 只会读 `TAG_DETAIL`），[`encode_resume_commit_for_peer`] 会退回旧格式或
-/// 跳过本次对账，绝不发送只有 v2 tag 的帧。
+/// 才会使用：名单里出现旧换行格式承载不了的名字（含 `\n` / `\r`、空名、或
+/// 单个名字超过 [`COMMIT_CHUNK_BUDGET`]），或者旧换行按名字边界分片会超过
+/// Round 21 之前的 1030 片上界、改用 v2 后总量仍在预算内时，整份名单改用
+/// v2。其余普通名单仍走 [`TAG_DETAIL`] 的换行格式。对端未回显该能力位时
+/// （0.7.10/0.7.11 旧服务端不认识新 tag，只会读 `TAG_DETAIL`），
+/// [`encode_resume_commit_for_peer`] 会退回旧格式或跳过本次对账，绝不发送
+/// 只有 v2 tag 的帧。
 pub const TAG_COMMIT_NAMES_V2: u16 = TAG_BASE + 22;
 
 /// `ResumeCommit` 名单的**总字节预算**（不是片数）。
@@ -86,26 +88,56 @@ pub const TAG_COMMIT_NAMES_V2: u16 = TAG_BASE + 22;
 /// 硬编码成"片数"有个隐患：`MAX_FRAME` 将来变大或变小，56 KiB 的实际承载
 /// 能力会跟着漂移，而代码里的常量不会跟着变。
 ///
-/// 改成字节预算后，片数由 `总字节 / 单片预算` 自动推出，语义更稳。
+/// 改成字节预算后，片数由最坏情况的旧换行片长和总字节预算一起推出
+/// （见 [`MAX_COMMIT_CHUNKS`]），语义更稳。
 ///
 /// 取 8 MiB：按每名 40 字节算可容纳约 20 万个代理名 —— 远超任何单机 frps 的
 /// 实际承载量，同时这个量级的内存占用对服务端是完全可接受的（而且只有**续传
 /// 会话**才会走到这条路径）。
 pub const MAX_COMMIT_BYTES: usize = 8 * 1024 * 1024;
 
-/// 由字节预算推出的片数上限。
+/// 旧换行格式按名字边界分片时的最小平均片长（保守下界）。
 ///
-/// 仍然保留一个片数常量供协议字段（`u16`）使用：`TAG_CHUNKS` 是 u16，
-/// 不能超过 65535。8 MiB / 7.5 KiB ≈ 1093 片，远在 u16 范围内。
+/// 记第 `i` 片载荷为 `used_i`，下一片首名的长度为 `first_{i+1}`。贪心分片
+/// 之所以没把首名并进第 `i` 片，是因为
+/// `used_i + 1 + first_{i+1} > COMMIT_CHUNK_BUDGET`，即
+/// `used_i + first_{i+1} >= COMMIT_CHUNK_BUDGET`；又 `used_{i+1} >= first_{i+1}`，
+/// 所以相邻两片 `used_i + used_{i+1} >= COMMIT_CHUNK_BUDGET`，平均每片至少占
+/// 半个预算。取整到 `(COMMIT_CHUNK_BUDGET + 1) / 2 = 4075`：长度 4075 B 的
+/// 名字放不下两个（`4075 + 1 + 4075 = 8151 > 8150`），一片只装一个正好达到
+/// 这个下界，因此 4075 也是旧换行分片能达到的最小平均片长。
+const COMMIT_CHUNK_MIN_LEGACY_BYTES: usize = COMMIT_CHUNK_BUDGET.div_ceil(2);
+
+/// `ResumeCommit` 的最大片数。
+///
+/// 不能直接用 `MAX_COMMIT_BYTES.div_ceil(COMMIT_CHUNK_BUDGET)`：旧换行格式只在
+/// **名字边界**切分，4075 B 的名字每片只能装一个，单片只用到约一半预算
+/// （`8 MiB / 8150 ≈ 1030` 会低估最坏情况近一倍）。
+///
+/// 改按最坏情况的平均片长推导：`ceil(8 MiB / 4075) = 2059`。`TAG_CHUNKS` 是
+/// u16，2059 远小于 65535；而 2059 片 × 4075 B = 8,386,350 B ≤ 8,388,608 B。
+/// 2060 片至少需要 `1030 × 8150` 字节（相邻两片合计至少一个满预算），已超
+/// 预算；2059 片可由 1 B / 8149 B 交替名字构造（见测试），所以 2059 正好
+/// 覆盖旧格式在 8 MiB 预算内的最坏情况，没有放宽字节预算。真正的总量上限
+/// 仍由 [`CommitAssembler`] 的累计字节检查执行。
 pub const MAX_COMMIT_CHUNKS: u16 = {
-    let n = MAX_COMMIT_BYTES.div_ceil(COMMIT_CHUNK_BUDGET) as u32;
-    // 编译期断言：必须能用 u16 表示
-    if n > u16::MAX as u32 {
+    let n = MAX_COMMIT_BYTES.div_ceil(COMMIT_CHUNK_MIN_LEGACY_BYTES);
+    // 超出 u16 时饱和（当前常量下不会触发；片数仍受 u16 协议字段约束）
+    if n > u16::MAX as usize {
         u16::MAX
     } else {
         n as u16
     }
 };
+
+/// Round 21 之前（0.7.11 的 Round 16–20）`MAX_COMMIT_CHUNKS` 的旧值：1030。
+///
+/// 当时按 `8 MiB / 8150 B` 向上取整得到。对端回显了
+/// [`CAP_RESUME_COMMIT_V2`](crate::nlink::CAP_RESUME_COMMIT_V2) 只说明它认识
+/// v2 编码，不代表它已经带上新的 2059 片上界；所以旧换行分片一旦超过这个
+/// 旧值，只要 v2 载荷仍在 [`MAX_COMMIT_BYTES`] 内（此时 v2 字节分片至多
+/// 1030 片），就改发 v2 —— 新对端和旧版 v2 对端都能收下。
+pub const LEGACY_V2_PEER_MAX_COMMIT_CHUNKS: usize = 1030;
 
 /// 一个 TLV 项。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -317,6 +349,17 @@ fn encode_commit_names_v2(names: &[String]) -> Vec<u8> {
     out
 }
 
+/// v2 载荷的精确字节数（含魔数、条数和每条 4 字节长度前缀）。
+///
+/// 用 `checked_add` 防止极端大名单下溢出；正常名单远小于 `usize` 上限。
+fn commit_names_v2_payload_len(names: &[String]) -> Option<usize> {
+    names
+        .iter()
+        .try_fold(COMMIT_V2_MAGIC.len() + 4, |acc, name| {
+            acc.checked_add(4)?.checked_add(name.len())
+        })
+}
+
 fn read_commit_u32(payload: &[u8], pos: &mut usize) -> Result<u32> {
     let end = pos
         .checked_add(4)
@@ -392,7 +435,8 @@ pub fn decode_commit_names(encoding: CommitEncoding, payload: &[u8]) -> Result<V
 /// [`MAX_FRAME`]，客户端只能**拒绝发送**并记日志 —— 续传照样成功，但
 /// "已删除的代理立即可回收"这个对账能力就静默降级成 10 秒宽限期。
 ///
-/// 分片后不再有名单长度上限（只受 [`MAX_COMMIT_CHUNKS`] 约束）。
+/// 分片后不再有名单长度上限（只受 [`MAX_COMMIT_CHUNKS`] 与 [`MAX_COMMIT_BYTES`]
+/// 约束；后者才是真正的总量上限）。
 ///
 /// # 切分规则
 ///
@@ -448,6 +492,26 @@ pub fn split_commit_names(names: &[String], budget: usize) -> Vec<Vec<String>> {
     out
 }
 
+/// 旧换行格式按名字边界分片后的片数。
+///
+/// 与 [`split_commit_names`] 的贪心规则一致，但只计数、不克隆名字；调用方
+/// 必须保证每个名字都已通过 [`legacy_commit_name_ok`]（长度 ≤ 单片预算，
+/// 不会进入超长名字的兜底切分）。
+fn legacy_commit_chunk_count(names: &[String]) -> usize {
+    let mut chunks = 0usize;
+    let mut cur_len = 0usize;
+    for name in names {
+        let add = name.len() + usize::from(cur_len != 0);
+        if cur_len != 0 && cur_len + add > COMMIT_CHUNK_BUDGET {
+            chunks += 1;
+            cur_len = name.len();
+        } else {
+            cur_len += add;
+        }
+    }
+    chunks + usize::from(cur_len != 0)
+}
+
 /// v2 载荷的原始分片：按字节切（名字可以跨帧，由 `CommitAssembler` 拼回后再解码）。
 fn split_commit_payload(payload: &[u8], budget: usize) -> Vec<&[u8]> {
     payload.chunks(budget.max(1)).collect()
@@ -496,8 +560,12 @@ pub struct ResumeCommitPlan {
 /// 不剩"并关掉该会话的全部代理。因此发送端不能仅凭名字内容决定用 v2：
 ///
 /// * 对端回显了 [`CAP_RESUME_COMMIT_V2`](crate::nlink::CAP_RESUME_COMMIT_V2)：
-///   普通名字仍走旧换行格式（线上格式与 0.7.1 相同）；只要有一个名字无法
-///   被旧换行格式无损承载，整份名单改用 v2 长度前缀编码。
+///   普通名字通常仍走旧换行格式（线上格式与 0.7.1 相同）。只要有一个名字
+///   无法被旧换行格式无损承载，整份名单改用 v2 长度前缀编码；或者旧换行
+///   按名字边界分片会超过 Round 21 之前的旧上限、而 v2 载荷仍在
+///   [`MAX_COMMIT_BYTES`] 内时，也改用 v2（见
+///   [`LEGACY_V2_PEER_MAX_COMMIT_CHUNKS`]），这样旧版 v2 对端不必先升级
+///   就能完成对账。
 /// * 对端未回显（旧服务端）：最多只能用旧换行格式。全部名字都能被旧服务端
 ///   的 `lines().map(str::trim)` 无损还原时照常发送（普通名单完全兼容）；
 ///   否则**整份名单都不发送**（`frames` 为空，`skipped` 为全部名字）。
@@ -511,10 +579,18 @@ pub fn encode_resume_commit_for_peer(
     peer_caps: crate::nlink::Caps,
 ) -> ResumeCommitPlan {
     if peer_caps.contains(crate::nlink::CAP_RESUME_COMMIT_V2) {
-        let frames = if names.iter().all(|n| legacy_commit_name_ok(n)) {
-            encode_resume_commit_legacy(names)
-        } else {
+        let all_legacy_ok = names.iter().all(|n| legacy_commit_name_ok(n));
+        // 普通名单仍优先走旧换行格式。但旧格式按名字边界分片，最坏情况每片
+        // 只装约一半预算；一旦超过旧版 1030 片上界，只要 v2 载荷仍在总预算
+        // 内就改发 v2：字节流分片能填满每片（至多 1030 片），新对端和只认
+        // 旧上限的 v2 对端都收得下。
+        let use_v2 = !all_legacy_ok
+            || (legacy_commit_chunk_count(names) > LEGACY_V2_PEER_MAX_COMMIT_CHUNKS
+                && commit_names_v2_payload_len(names).is_some_and(|len| len <= MAX_COMMIT_BYTES));
+        let frames = if use_v2 {
             encode_resume_commit_v2(names)
+        } else {
+            encode_resume_commit_legacy(names)
         };
         return ResumeCommitPlan {
             frames,
@@ -536,8 +612,9 @@ pub fn encode_resume_commit_for_peer(
 /// 把一份名单编码成一条或多条 `ResumeCommit` 帧，**假定对端支持 v2**。
 ///
 /// * 普通名单（无 `\n` / `\r`、无空名、单个名字 ≤ [`COMMIT_CHUNK_BUDGET`]）
-///   仍用 0.7.1 的换行格式：只有一片时不带 `TAG_CHUNK` / `TAG_CHUNKS`，
-///   老服务端照常解析。
+///   默认仍用 0.7.1 的换行格式：只有一片时不带 `TAG_CHUNK` / `TAG_CHUNKS`，
+///   老服务端照常解析。旧换行分片超过旧版 1030 片上界且 v2 载荷仍在预算内时
+///   改用 v2（Round 21，见 [`encode_resume_commit_for_peer`]）。
 /// * 换行格式承载不了的名字（嵌入 `\n` / `\r`、空名、或单个名字超预算）
 ///   改用 v2 长度前缀格式（`TAG_COMMIT_NAMES_V2`），名字可跨帧分片后由
 ///   服务端拼回，长度只受 [`MAX_COMMIT_BYTES`] 总预算约束。
@@ -1550,5 +1627,138 @@ mod tests {
             .push(0, 2, CommitEncoding::Legacy, &too_big)
             .unwrap_err();
         assert!(format!("{e:#}").contains("超过上限"), "{e:#}");
+    }
+
+    // ---- Round 21：旧换行填充率与片数上限 ----
+
+    /// Round 21 回归：1031 个 4075 B 名字（共 4,201,325 B，仅约半个预算）
+    /// 在旧换行格式下必须一片一个名字（`4075 + 1 + 4075 > 8150`），共 1031 片。
+    /// 旧上限 1030 会把它们全部拒掉；新上限 2059 必须全部收下。
+    #[test]
+    fn 回归_1031_个_4075_字节名字不再被分片上限拒绝() {
+        let names: Vec<String> = (0..1031)
+            .map(|i| format!("p{i:05}-{}", "x".repeat(4075 - 7)))
+            .collect();
+        assert!(names.iter().all(|n| n.len() == 4075));
+        let total_name_bytes: usize = names.iter().map(String::len).sum();
+        assert_eq!(total_name_bytes, 4_201_325);
+        assert!(total_name_bytes <= MAX_COMMIT_BYTES);
+
+        let legacy_chunks = split_commit_names(&names, COMMIT_CHUNK_BUDGET);
+        assert_eq!(legacy_chunks.len(), 1031, "4075 B 名字必须一片一个");
+        assert_eq!(legacy_commit_chunk_count(&names), legacy_chunks.len());
+        assert_eq!(legacy_chunks.len(), LEGACY_V2_PEER_MAX_COMMIT_CHUNKS + 1);
+        assert_eq!(MAX_COMMIT_CHUNKS as usize, 2059);
+        assert_eq!(LEGACY_V2_PEER_MAX_COMMIT_CHUNKS, 1030);
+
+        // 未协商 v2（0.7.10/0.7.11 旧服务端）：仍走 legacy；新服务端必须收下
+        // 1031 片（旧上限 1030 会全拒）。
+        let old = crate::nlink::Caps(CAP_RESUME);
+        let plan = encode_resume_commit_for_peer(&names, old);
+        assert!(plan.skipped.is_empty());
+        assert_eq!(plan.frames.len(), 1031);
+        assert!(plan.frames.iter().all(|f| {
+            f.tlvs.get(TAG_DETAIL).is_some() && f.tlvs.get(TAG_COMMIT_NAMES_V2).is_none()
+        }));
+        assert_eq!(
+            resume_commit_names(&plan.frames),
+            names,
+            "1031 片旧换行格式必须能被新服务端全部收齐"
+        );
+
+        // 协商了 v2 的对端：旧换行 1031 片超过旧版 1030 上限，改用 v2 后只有
+        // 517 片（≤ 1030），所以即便对端还是 Round 21 之前的 v2 服务端也能收下。
+        let modern = crate::nlink::Caps(CAP_RESUME | CAP_RESUME_COMMIT_V2);
+        let plan = encode_resume_commit_for_peer(&names, modern);
+        assert!(plan.skipped.is_empty());
+        assert!(
+            plan.frames.iter().all(|f| {
+                f.tlvs.get(TAG_COMMIT_NAMES_V2).is_some() && f.tlvs.get(TAG_DETAIL).is_none()
+            }),
+            "旧换行超过 1030 片且 v2 总量在预算内时应改用 v2"
+        );
+        assert_eq!(plan.frames.len(), 517);
+        assert!(plan.frames.len() <= LEGACY_V2_PEER_MAX_COMMIT_CHUNKS);
+        assert_eq!(
+            resume_commit_names(&plan.frames),
+            names,
+            "v2 回退必须无损往返"
+        );
+
+        // 1030 × 4075 B 未超过旧上限：仍保持 legacy，不因协商了 v2 就改变格式。
+        let below: Vec<String> = names[..1030].to_vec();
+        let plan = encode_resume_commit_for_peer(&below, modern);
+        assert_eq!(plan.frames.len(), 1030);
+        assert!(plan.frames.iter().all(|f| f.tlvs.get(TAG_DETAIL).is_some()));
+        assert_eq!(resume_commit_names(&plan.frames), below);
+    }
+
+    /// 旧换行分片的最坏情况：1 B 与 8149 B 名字交替，两者无法同片
+    /// （`1 + 1 + 8149 > 8150`），于是 1030 个短名 + 1029 个长名产生 2059 片、
+    /// 总载荷 8,386,351 B（仍在 8 MiB 预算内）。新上限必须刚好覆盖它；
+    /// 对端协商 v2 时，v2 的长度前缀会让总量超预算，所以仍应保留 legacy，
+    /// 而不是为了回退 v2 把一份本来合法的名单变成超预算。
+    #[test]
+    fn 旧换行最坏填充_2059_片仍在上限内且可收齐() {
+        assert_eq!(COMMIT_CHUNK_MIN_LEGACY_BYTES, 4075);
+        assert_eq!(MAX_COMMIT_CHUNKS as usize, 2059);
+        const {
+            assert!(2058 * COMMIT_CHUNK_MIN_LEGACY_BYTES <= MAX_COMMIT_BYTES);
+            assert!(2059 * COMMIT_CHUNK_MIN_LEGACY_BYTES > MAX_COMMIT_BYTES);
+        }
+
+        let long = |i: usize| -> String {
+            let prefix = format!("L{i:04}-");
+            format!("{prefix}{}", "x".repeat(8149 - prefix.len()))
+        };
+        let mut names: Vec<String> = Vec::with_capacity(2059);
+        for i in 0..1029 {
+            names.push("z".to_string());
+            names.push(long(i));
+        }
+        names.push("z".to_string());
+        assert_eq!(names.len(), 2059);
+
+        let chunks = split_commit_names(&names, COMMIT_CHUNK_BUDGET);
+        assert_eq!(chunks.len(), 2059, "构造出的最坏名单必须正好 2059 片");
+        assert_eq!(legacy_commit_chunk_count(&names), chunks.len());
+        let payload_bytes: usize = chunks.iter().map(|c| c.join("\n").len()).sum();
+        assert_eq!(payload_bytes, 8_386_351);
+        assert!(payload_bytes <= MAX_COMMIT_BYTES);
+        assert!(chunks
+            .iter()
+            .all(|c| c.join("\n").len() <= COMMIT_CHUNK_BUDGET));
+
+        // 旧对端（未协商 v2）只能走 legacy：新服务端的 MAX_COMMIT_CHUNKS 必须放行。
+        let old = crate::nlink::Caps(CAP_RESUME);
+        let plan = encode_resume_commit_for_peer(&names, old);
+        assert!(plan.skipped.is_empty());
+        assert_eq!(plan.frames.len(), 2059);
+        assert!(plan.frames.iter().all(|f| {
+            f.tlvs.get(TAG_DETAIL).is_some() && f.tlvs.get(TAG_COMMIT_NAMES_V2).is_none()
+        }));
+        assert_eq!(
+            resume_commit_names(&plan.frames),
+            names,
+            "最坏旧格式名单必须无损收齐"
+        );
+
+        // 现代对端：v2 载荷带 4 B/名长度前缀，会超过 8 MiB 总预算。
+        let v2_len = commit_names_v2_payload_len(&names).unwrap();
+        assert!(v2_len > MAX_COMMIT_BYTES, "前提：v2 载荷应超出总预算");
+        let modern = crate::nlink::Caps(CAP_RESUME | CAP_RESUME_COMMIT_V2);
+        let plan = encode_resume_commit_for_peer(&names, modern);
+        assert!(
+            plan.frames.iter().all(|f| f.tlvs.get(TAG_DETAIL).is_some()),
+            "v2 载荷超预算时应保留 legacy，新服务端能收下 2059 片"
+        );
+        assert_eq!(plan.frames.len(), 2059);
+        assert_eq!(resume_commit_names(&plan.frames), names);
+
+        // 上限提高后，组装器只是 2059 个槽位（< 64 KiB 固定开销）+ ≤ 8 MiB 载荷。
+        assert!(
+            MAX_COMMIT_CHUNKS as usize * std::mem::size_of::<Option<Vec<u8>>>() <= 64 * 1024,
+            "2059 个分片槽位必须只是小常数级开销"
+        );
     }
 }
