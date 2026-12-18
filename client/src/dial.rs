@@ -337,9 +337,11 @@ fn redact_proxy(url: &str) -> String {
 /// `x/net/websocket.Handler` 要求 `Origin` 非空（缺了直接 403）；这里必须和官方
 /// 一样带端口，`http://<authority>` 才是合法的 Origin。
 fn ws_host_authority(host: &str, port: u16) -> String {
-    if host.contains(':') && !host.starts_with('[') {
-        // 裸 IPv6 字面量：`::1` -> `[::1]:7000`；不加方括号的话
-        // `http://::1:7000` 不是合法 URL。
+    // 裸 / 方括号 / 带 `%zone` 的 IPv6 都先规范成无括号无 zone 的地址：
+    // Host 与 `Origin` 里的 IPv6 字面量必须加方括号，而 `%zone` 只对本地
+    // socket 选接口有意义（Go `url.ParseRequestURI` 也不认 `Host` 里的裸 zone）。
+    let host = tls::normalize_server_name(host);
+    if host.contains(':') {
         format!("[{host}]:{port}")
     } else {
         format!("{host}:{port}")
@@ -362,12 +364,35 @@ fn websocket_host_authority(cfg: &ClientConfig) -> String {
     if cfg.websocket_tls() {
         // 官方 wss 的 websocket Host 取 TLS 的 ServerName（serverAddr 是 IP、
         // tls.serverName 是域名时，必须发域名，否则反代 vhost 404）。
-        if cfg.tls_server_name.trim().is_empty() {
-            return cfg.server_addr.clone();
-        }
-        return cfg.tls_server_name.clone();
+        let host = if cfg.tls_server_name.trim().is_empty() {
+            &cfg.server_addr
+        } else {
+            &cfg.tls_server_name
+        };
+        // 官方 wss 的 URI host 不带端口；IPv6 字面量仍必须加方括号并剥掉 zone。
+        let host = tls::normalize_server_name(host);
+        return if host.contains(':') {
+            format!("[{host}]")
+        } else {
+            host.to_string()
+        };
     }
     ws_host_authority(&cfg.server_addr, cfg.server_port)
+}
+
+/// TLS 握手的 SNI / 证书校验名：显式 `tls.serverName` 优先，留空回退 `serverAddr`。
+///
+/// `serverAddr` 可能是带 `%zone` 的 IPv6 字面量（`fe80::...%55` 或
+/// `[fe80::...%55]`）。rustls 的 `ServerName` 既不能带方括号也不认 zone；
+/// 交给 [`tls::normalize_server_name`] 剥成普通 IP 后按 IP ServerName 处理
+/// （不发 SNI，开启证书校验时按去掉 zone 的 IP SAN 匹配）。
+pub(crate) fn tls_server_name_for_connect(cfg: &ClientConfig) -> &str {
+    let raw = if cfg.tls_server_name.trim().is_empty() {
+        &cfg.server_addr
+    } else {
+        &cfg.tls_server_name
+    };
+    tls::normalize_server_name(raw)
 }
 
 pub(crate) async fn raw_connect(cfg: &ClientConfig) -> Result<BoxStream> {
@@ -443,11 +468,7 @@ pub(crate) async fn raw_connect(cfg: &ClientConfig) -> Result<BoxStream> {
         })?
     };
 
-    let name = if cfg.tls_server_name.is_empty() {
-        &cfg.server_addr
-    } else {
-        &cfg.tls_server_name
-    };
+    let name = tls_server_name_for_connect(cfg);
     // `protocol = "wss"` 自带 TLS，不用再写一遍 `transport.tls.enable`。
     let tls_on = cfg.tls_enable || cfg.websocket_tls();
 
@@ -737,6 +758,66 @@ mod tests {
 
         assert_eq!(ws_host_authority("::1", 7000), "[::1]:7000");
         assert_eq!(ws_host_authority("[::1]", 7000), "[::1]:7000");
+        assert_eq!(
+            ws_host_authority("fe80::1%55", 7000),
+            "[fe80::1]:7000",
+            "scoped IPv6 的 Host/Origin authority 要去 zone 并加方括号"
+        );
+        assert_eq!(ws_host_authority("[fe80::1%55]", 7000), "[fe80::1]:7000");
+
+        let mut wss_v6 = ClientConfig {
+            transport_protocol: "wss".into(),
+            server_addr: "::1".into(),
+            server_port: 7000,
+            ..Default::default()
+        };
+        assert_eq!(
+            websocket_host_authority(&wss_v6),
+            "[::1]",
+            "wss 的 IPv6 Host/Origin 必须加方括号（官方由 uri.Host 派生）"
+        );
+        wss_v6.server_addr = "fe80::1%55".into();
+        assert_eq!(websocket_host_authority(&wss_v6), "[fe80::1]");
+        wss_v6.tls_server_name = "[fe80::1%12]".into();
+        assert_eq!(websocket_host_authority(&wss_v6), "[fe80::1]");
+    }
+
+    /// Round 21 client-dial：默认 TLS 的 SNI / 证书校验名取 `serverAddr`；
+    /// 当它是 scoped IPv6 字面量（裸写或带方括号）时必须剥掉方括号和 `%zone`，
+    /// 否则 rustls 在发出 ClientHello 之前就报 InvalidDnsNameError。
+    /// 显式 `tls.serverName` 仍优先，普通地址 / 域名保持原样。
+    #[test]
+    fn tls_server_name_strips_scoped_ipv6_and_prefers_tls_server_name() {
+        let mut cfg = ClientConfig {
+            server_addr: "fe80::bb74:a864:2f8b:7cc9%55".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            tls_server_name_for_connect(&cfg),
+            "fe80::bb74:a864:2f8b:7cc9",
+            "默认 TLS 回退 serverAddr；zone 必须剥掉，否则 rustls 不认"
+        );
+
+        cfg.server_addr = "[fe80::bb74:a864:2f8b:7cc9%55]".into();
+        assert_eq!(
+            tls_server_name_for_connect(&cfg),
+            "fe80::bb74:a864:2f8b:7cc9",
+            "带方括号的 scoped IPv6 也要剥成普通 IP"
+        );
+
+        cfg.server_addr = "127.0.0.1".into();
+        assert_eq!(tls_server_name_for_connect(&cfg), "127.0.0.1");
+        cfg.server_addr = "::1".into();
+        assert_eq!(tls_server_name_for_connect(&cfg), "::1");
+
+        cfg.tls_server_name = "tls.example.com".into();
+        assert_eq!(
+            tls_server_name_for_connect(&cfg),
+            "tls.example.com",
+            "显式 tls.serverName 优先于 serverAddr"
+        );
+        cfg.tls_server_name = "[fe80::1%12]".into();
+        assert_eq!(tls_server_name_for_connect(&cfg), "fe80::1");
     }
 
     /// 拨号预算必须从 `dialServerTimeout` 里给握手留出时间：默认 10 秒 →

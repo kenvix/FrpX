@@ -10,7 +10,7 @@
 //! 用于伪装，服务端据此判断这是 TLS 连接。可通过
 //! `transport.tls.disableCustomTLSFirstByte = true` 关掉。
 
-use std::net::IpAddr;
+use std::net::Ipv6Addr;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -382,10 +382,15 @@ fn build_verifying_client_config(
     client_cert_file: &str,
     client_key_file: &str,
 ) -> Result<Arc<rustls::ClientConfig>> {
+    // 与 httpc / OIDC 共用同一套校验器：链、有效期、EKU 仍由 webpki 校验，只额外
+    // 接受末段全数字的合法 DNS 名（`idp.123`），避免 `tlsServerName` 能发 SNI
+    // 却被 webpki 的 WHATWG IPv4 启发式拒绝。
+    let verifier = crate::httpc::server_cert_verifier(roots)?;
     let builder = rustls::ClientConfig::builder_with_provider(crypto_provider())
         .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
         .map_err(|e| anyhow!("TLS 协议版本配置失败：{e}"))?
-        .with_root_certificates(roots);
+        .dangerous()
+        .with_custom_certificate_verifier(verifier);
     let cfg = match load_client_identity(client_cert_file, client_key_file)? {
         Some((certs, key)) => builder
             .with_client_auth_cert(certs, key)
@@ -582,12 +587,45 @@ fn load_client_ca_verifier(
     Ok(verifier)
 }
 
-/// 把主机名转成 rustls 的 ServerName（IP 和域名是两种不同的变体）。
-fn to_server_name(host: &str) -> Result<ServerName<'static>> {
-    if let Ok(ip) = host.parse::<IpAddr>() {
-        return Ok(ServerName::from(ip));
+/// 把 `tlsServerName` / 默认 `serverAddr` 规范成可交给 rustls 的主机名。
+///
+/// 与 Go `crypto/tls` 的 scoped IPv6 行为对齐：剥掉 IPv6 字面量的方括号，
+/// 并只对合法 IPv6 字面量剥掉 `%zone`（`fe80::1%55`、`[fe80::1%eth0]`
+/// → `fe80::1`）。普通域名里的 `%` 不动，仍由 rustls 按 DNS 名校验。
+///
+/// zone 只对本地 socket 选接口有意义；rustls 的 `ServerName` 没有 zone 概念，
+/// TLS SNI 与证书里的 IP SAN 也都不带 zone。因此开启证书校验时，scoped 地址
+/// 按去掉 zone 后的 IP 匹配 IP SAN；若证书只签了 DNS 名，请显式配 `tlsServerName`。
+pub fn normalize_server_name(host: &str) -> &str {
+    let host = host.trim();
+    let host = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    if let Some((ip, _zone)) = host.split_once('%') {
+        // 只有 `%` 前是合法 IPv6 时才当 zone 去掉；`example.com%foo` 不是
+        // IP 字面量，`%` 会留给 rustls 的 DNS 名校验（并合理报错）。
+        if ip.parse::<Ipv6Addr>().is_ok() {
+            return ip;
+        }
     }
-    ServerName::try_from(host.to_string()).map_err(|e| anyhow!("无效的 SNI 名称 {host}：{e:?}"))
+    host
+}
+
+/// 把主机名转成 rustls 的 ServerName（IP 和域名是两种不同的变体）。
+///
+/// IP / 域名分流与“末段全数字的合法域名”（`idp.123`）沿用
+/// [`crate::httpc::tls_server_name`]，与 OIDC 等其他客户端 TLS 入口保持一致。
+/// 但先经 [`normalize_server_name`] 只剥合法 IPv6 的 `%zone`，不把任意域名里的
+/// `%` 静默当成 zone 丢掉（`httpc` helper 自己会无条件 `split('%')`）。
+fn to_server_name(host: &str) -> Result<ServerName<'static>> {
+    let host = normalize_server_name(host);
+    if host.contains('%') {
+        // `%` 前不是合法 IPv6：按原样交给 rustls 的 DNS 名校验并报错。
+        return ServerName::try_from(host.to_string())
+            .map_err(|e| anyhow!("无效的 SNI 名称 {host}：{e:?}"));
+    }
+    crate::httpc::tls_server_name(host).map_err(|e| anyhow!("无效的 SNI 名称 {host}：{e:?}"))
 }
 
 /// 服务端：探测首字节，按需升级到 TLS。
@@ -822,6 +860,14 @@ mod tests {
     /// 构造 `ServerConfig`。返回值顺序：服务端 cert、服务端 key、客户端 cert、
     /// 客户端 key、CA cert。
     fn write_mtls_pki(dir: &std::path::Path) -> (String, String, String, String, String) {
+        write_mtls_pki_with_server_san(dir, "localhost")
+    }
+
+    /// 同 [`write_mtls_pki`]，但指定服务端证书的 SAN（IP 字面量会写成 IP SAN）。
+    fn write_mtls_pki_with_server_san(
+        dir: &std::path::Path,
+        server_san: &str,
+    ) -> (String, String, String, String, String) {
         use rcgen::{
             BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, KeyPair,
             KeyUsagePurpose,
@@ -838,7 +884,7 @@ mod tests {
         let ca_cert = ca_params.self_signed(&ca_key).unwrap();
 
         let server_key = KeyPair::generate().unwrap();
-        let mut server_params = CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+        let mut server_params = CertificateParams::new(vec![server_san.to_string()]).unwrap();
         server_params
             .extended_key_usages
             .push(ExtendedKeyUsagePurpose::ServerAuth);
@@ -1212,6 +1258,177 @@ mod tests {
         assert!(
             configure_server_tls(&cert, &key, "another-ca.pem").is_err(),
             "换另一组文件必须明确报错，不能悄悄替换全局 TLS 配置"
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Round 21 client-dial：`serverAddr = "fe80::...%55"`（或带方括号）原先被
+    /// 原样交给 rustls，`IpAddr::from_str` 不认 `%`、`DnsName` 也拒绝 `%`，
+    /// 握手在发出 ClientHello 前就报 InvalidDnsNameError。剥掉方括号和 zone 后
+    /// 必须作为 IP `ServerName`（不发 SNI，按 IP SAN 校验）使用，zone 不参与匹配。
+    #[test]
+    fn scoped_ipv6_server_name_strips_brackets_and_zone() {
+        for host in [
+            "fe80::1%12",
+            "fe80::1%55",
+            "fe80::1%Ethernet",
+            "[fe80::1%12]",
+            "[fe80::1%55]",
+            "  [fe80::1%eth0]  ",
+        ] {
+            let name = to_server_name(host).unwrap_or_else(|e| panic!("{host} 应能解析：{e:#}"));
+            assert_eq!(name.to_str(), "fe80::1", "{host} 的 zone 必须被剥掉");
+            assert!(
+                matches!(name, ServerName::IpAddress(_)),
+                "{host} 必须作为 IP ServerName，不能当 DNS 名发 SNI"
+            );
+        }
+        assert_eq!(normalize_server_name("fe80::1%55"), "fe80::1");
+        assert_eq!(normalize_server_name("[fe80::1%55]"), "fe80::1");
+        assert_eq!(normalize_server_name("[fe80::1%eth0]"), "fe80::1");
+
+        // 普通 IPv4 / IPv6 / 域名保持原样。
+        for host in ["127.0.0.1", "::1", "[::1]"] {
+            let name = to_server_name(host).unwrap();
+            assert!(
+                matches!(name, ServerName::IpAddress(_)),
+                "{host} 应仍是 IP ServerName"
+            );
+        }
+        assert_eq!(
+            to_server_name("example.com").unwrap().to_str(),
+            "example.com"
+        );
+        assert_eq!(normalize_server_name("example.com"), "example.com");
+        // 与 httpc 共用的“末段全数字 DNS 名”兼容（`idp.123` 是合法 DNS 名，
+        // 不能被 pki-types 的 WHATWG IPv4 启发式挡住）。
+        let numeric = to_server_name("idp.123").unwrap();
+        assert_eq!(numeric.to_str(), "idp.123");
+        assert!(matches!(numeric, ServerName::DnsName(_)));
+        assert_eq!(
+            to_server_name("idp.corp.10.").unwrap().to_str(),
+            "idp.corp.10."
+        );
+
+        // `%` 前不是合法 IPv6 时不能当 zone 静默剥掉（普通域名里的 `%` 仍不合法）。
+        assert_eq!(
+            normalize_server_name("example.com%zone"),
+            "example.com%zone"
+        );
+        assert!(to_server_name("example.com%zone").is_err());
+        assert!(to_server_name("fe80::zz%12").is_err());
+    }
+
+    /// 回归：带 zone 的 `serverName` 必须真的发出 ClientHello 并完成 TLS 握手。
+    /// 修复前 `to_server_name` 直接报 InvalidDnsNameError，服务端永远等不到
+    /// ClientHello。用内存双工流测试，不依赖宿主机是否有 link-local 网卡。
+    #[tokio::test]
+    async fn scoped_ipv6_server_name_completes_tls_handshake() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        for server_name in ["fe80::1%55", "[fe80::1%55]", "fe80::1%eth0"] {
+            let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+            let server = tokio::spawn(async move {
+                let mut stream = accept_server(server_io, true, false)
+                    .await
+                    .unwrap_or_else(|e| panic!("服务端 TLS 握手失败：{e:#}"));
+                let mut got = [0u8; 4];
+                stream.read_exact(&mut got).await.unwrap();
+                stream.write_all(b"pong").await.unwrap();
+                stream.flush().await.unwrap();
+                got
+            });
+            let opts = ClientTlsOptions {
+                enable: true,
+                server_name,
+                disable_custom_first_byte: false,
+                verify: false,
+                use_system_ca: false,
+                trusted_ca_file: "",
+                client_cert_file: "",
+                client_key_file: "",
+            };
+            let mut stream = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                connect_client(client_io, &opts),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("{server_name}: 握手超时（修复前 ClientHello 未发出）"))
+            .unwrap_or_else(|e| panic!("{server_name}: 带 zone 的 TLS 握手必须成功：{e:#}"));
+            stream.write_all(b"ping").await.unwrap();
+            stream.flush().await.unwrap();
+            let mut reply = [0u8; 4];
+            stream.read_exact(&mut reply).await.unwrap();
+            assert_eq!(&reply, b"pong", "{server_name}: TLS 双向数据必须正常");
+            assert_eq!(&server.await.unwrap(), b"ping");
+        }
+    }
+
+    /// 开启证书校验时，scoped IPv6 的 ServerName 按**去掉 zone 的 IP SAN** 匹配
+    /// （证书的 IP SAN 写 `fe80::1`，不会带 `%55`）。这与 `to_server_name` 的
+    /// 规范化一致；若证书只签了 DNS 名，仍需显式配置 `tlsServerName`。
+    #[test]
+    fn scoped_ipv6_server_name_verifies_ip_san_without_zone() {
+        let d = temp_dir("scoped-ip-san");
+        let (sc, sk, _cc, _ck, ca) = write_mtls_pki_with_server_san(&d, "fe80::1");
+
+        let server_cfg = server_config_from_pem(&sc, &sk).unwrap();
+        let client_cfg = client_config_verifying(&ca, "fe80::1%55", "", "").unwrap();
+        let mut server = rustls::ServerConnection::new(server_cfg).unwrap();
+        let mut client =
+            rustls::ClientConnection::new(client_cfg, to_server_name("fe80::1%55").unwrap())
+                .unwrap();
+        assert!(
+            drive_tls_handshake(&mut client, &mut server),
+            "scoped IPv6 的证书校验应按去掉 zone 的 IP SAN 匹配"
+        );
+
+        // 同证书换另一个 IP：scope 不参与匹配，IP SAN 不匹配仍必须拒绝。
+        let server_cfg = server_config_from_pem(&sc, &sk).unwrap();
+        let client_cfg = client_config_verifying(&ca, "fe80::2%55", "", "").unwrap();
+        let mut server = rustls::ServerConnection::new(server_cfg).unwrap();
+        let mut client =
+            rustls::ClientConnection::new(client_cfg, to_server_name("fe80::2%55").unwrap())
+                .unwrap();
+        assert!(
+            !drive_tls_handshake(&mut client, &mut server),
+            "IP SAN 不匹配时必须拒绝"
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// 末段全数字的合法 DNS 名（`idp.123`）走校验型客户端配置时，证书仍按
+    /// DNS SAN 校验（webpki 本体也受 WHATWG 启发式影响，由共享的
+    /// [`crate::httpc::server_cert_verifier`] 兜底），与 `httpc` / OIDC 行为一致。
+    #[test]
+    fn numeric_final_dns_server_name_verifies_dns_san() {
+        let d = temp_dir("numeric-dns-san");
+        let (sc, sk, _cc, _ck, ca) = write_mtls_pki_with_server_san(&d, "idp.123");
+        let server_cfg = server_config_from_pem(&sc, &sk).unwrap();
+        // rustls 作服务端时自己的 SNI 解析也受 WHATWG 启发式影响，会拒绝
+        // `idp.123`（Go/OpenSSL 对端正常）。关掉 SNI 扩展，但客户端仍用该名字
+        // 做证书校验，以验证校验型客户端配置本身；SNI 构造由上面的 to_server_name 覆盖。
+        let mut client_cfg = (*client_config_verifying(&ca, "idp.123", "", "").unwrap()).clone();
+        client_cfg.enable_sni = false;
+        let mut server = rustls::ServerConnection::new(server_cfg).unwrap();
+        let mut client =
+            rustls::ClientConnection::new(Arc::new(client_cfg), to_server_name("idp.123").unwrap())
+                .unwrap();
+        assert!(
+            drive_tls_handshake(&mut client, &mut server),
+            "末段全数字域名的证书应按 DNS SAN 通过校验"
+        );
+
+        let server_cfg = server_config_from_pem(&sc, &sk).unwrap();
+        let mut client_cfg = (*client_config_verifying(&ca, "idp.124", "", "").unwrap()).clone();
+        client_cfg.enable_sni = false;
+        let mut server = rustls::ServerConnection::new(server_cfg).unwrap();
+        let mut client =
+            rustls::ClientConnection::new(Arc::new(client_cfg), to_server_name("idp.124").unwrap())
+                .unwrap();
+        assert!(
+            !drive_tls_handshake(&mut client, &mut server),
+            "DNS SAN 不匹配时必须拒绝"
         );
         let _ = std::fs::remove_dir_all(&d);
     }

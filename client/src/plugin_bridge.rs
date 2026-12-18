@@ -541,7 +541,10 @@ impl Bridge {
             return Ok(Box::pin(tcp));
         }
         let host = host_part(&self.local_addr);
-        let name = rustls::pki_types::ServerName::try_from(host.to_string())
+        // 与 OIDC / 控制连接共用同一套 ServerName 规则：剥 IPv6 方括号与 `%zone`
+        // （scoped IPv6 的 `%` 不是 DNS 名的一部分），并兼容 `idp.123` 这类
+        // 末段全数字的合法 DNS 名。
+        let name = nfrp_common::httpc::tls_server_name(host)
             .map_err(|e| anyhow!("上游地址 {host} 不能用作 TLS 名字：{e}"))?;
         let conn = tokio::time::timeout(
             UPSTREAM_DIAL_TIMEOUT,
@@ -786,6 +789,26 @@ mod tests {
         assert_eq!(host_part("example.com"), "example.com");
         assert_eq!(host_part("[::1]:8080"), "::1");
         assert_eq!(host_part("  a.b:1  "), "a.b");
+    }
+
+    /// Round 21 dial-sni + httpc-ipv6：上游 `localAddr` 是 scoped IPv6 时，
+    /// TLS 名字必须剥掉 `%zone`（`ServerName` 不认 `%`）；末段全数字的合法域名
+    /// 与 OIDC / 控制连接一样走 `httpc::tls_server_name`，不能因 WHATWG 启发式失败。
+    #[test]
+    fn 上游_tls_名字支持_scoped_ipv6_与数字尾段域名() {
+        for (addr, expected, is_ip) in [
+            ("[fe80::1%12]:443", "fe80::1", true),
+            ("[::1]:8443", "::1", true),
+            ("idp.123:443", "idp.123", false),
+        ] {
+            let name = nfrp_common::httpc::tls_server_name(host_part(addr)).unwrap();
+            assert_eq!(name.to_str(), expected, "{addr} 的 TLS 名字不对");
+            assert_eq!(
+                matches!(name, rustls::pki_types::ServerName::IpAddress(_)),
+                is_ip,
+                "{addr} 的 ServerName 变体不对"
+            );
+        }
     }
 
     #[test]

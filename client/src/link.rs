@@ -25,6 +25,7 @@ use tracing::{info, warn};
 
 use crate::dial::{
     nlink_quic_server_addr, outbound_ip, quic_dial_deadline, quic_server_addr, raw_connect,
+    tls_server_name_for_connect,
 };
 
 /// 与服务端之间的连接工厂。
@@ -106,11 +107,7 @@ impl ServerLink {
                 let deadline =
                     (Instant::now() + Duration::from_secs(5)).min(quic_dial_deadline(&cfg));
                 let addr = nlink_quic_server_addr(&cfg).await?;
-                let server_name = if cfg.tls_server_name.trim().is_empty() {
-                    cfg.server_addr.as_str()
-                } else {
-                    cfg.tls_server_name.as_str()
-                };
+                let server_name = tls_server_name_for_connect(&cfg);
                 let tls_cfg =
                     frp::tls::client_tls_config_from_options(&frp::tls::ClientTlsOptions {
                         enable: cfg.tls_enable,
@@ -154,11 +151,7 @@ impl ServerLink {
             // 在 deadline 前返回 QUIC 专属错误。
             let deadline = quic_dial_deadline(&cfg);
             let addr = quic_server_addr(&cfg).await?;
-            let server_name = if cfg.tls_server_name.trim().is_empty() {
-                cfg.server_addr.as_str()
-            } else {
-                cfg.tls_server_name.as_str()
-            };
+            let server_name = tls_server_name_for_connect(&cfg);
             let tls_cfg = frp::tls::client_tls_config_from_options(&frp::tls::ClientTlsOptions {
                 enable: cfg.tls_enable,
                 server_name,
@@ -412,6 +405,24 @@ mod tests {
         );
     }
 
+    /// Round 21 dial-sni：QUIC（标准 / NLink）的 `serverName` 也不能带 IPv6
+    /// 方括号或 `%zone`——quinn 内部 `ServerName::try_from` 与 rustls 一样不认。
+    /// 显式 `tls.serverName` 仍优先，普通地址 / 域名保持原样。
+    #[test]
+    fn quic_server_name_strips_scoped_ipv6_and_prefers_tls_server_name() {
+        let mut cfg = ClientConfig {
+            server_addr: "fe80::1%55".into(),
+            ..Default::default()
+        };
+        assert_eq!(tls_server_name_for_connect(&cfg), "fe80::1");
+        cfg.server_addr = "[fe80::1%55]".into();
+        assert_eq!(tls_server_name_for_connect(&cfg), "fe80::1");
+        cfg.server_addr = "127.0.0.1".into();
+        assert_eq!(tls_server_name_for_connect(&cfg), "127.0.0.1");
+        cfg.tls_server_name = "tls.example.com".into();
+        assert_eq!(tls_server_name_for_connect(&cfg), "tls.example.com");
+    }
+
     #[test]
     fn migration_target_只认真实出站_ip_变化() {
         let wildcard_v4: std::net::SocketAddr = "0.0.0.0:57403".parse().unwrap();
@@ -592,10 +603,10 @@ mod tests {
             .expect("绑定 UDP 黑洞");
         cfg.server_port = held.local_addr().expect("黑洞地址").port();
         let addr = quic_server_addr(&cfg).await.expect("解析本地 QUIC 地址");
-        let server_name = cfg.server_addr.clone();
+        let server_name = tls_server_name_for_connect(&cfg);
         let tls_cfg = frp::tls::client_tls_config_from_options(&frp::tls::ClientTlsOptions {
             enable: cfg.tls_enable,
-            server_name: &server_name,
+            server_name,
             disable_custom_first_byte: true,
             verify: cfg.tls_verify_server_cert,
             trusted_ca_file: &cfg.tls_trusted_ca_file,
@@ -613,7 +624,7 @@ mod tests {
             None,
             frp::quic::ALPN,
             tls_cfg,
-            &server_name,
+            server_name,
             deadline,
         )
         .await
