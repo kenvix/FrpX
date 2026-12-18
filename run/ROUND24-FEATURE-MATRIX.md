@@ -59,7 +59,7 @@ Status legend:
   verification**, **v2 binary UDP codec**, **pre-login mux gate**, **xtcp
   allowUsers precheck/session check**, **HTTP vhost 404**, and **tcpmux
   password-only auth** are present.
-* **New high-confidence gaps reported (not fixed here):**
+* **New high-confidence gaps found this round (fix status in §10.1):**
   1. **Official admin API endpoints are absent.** NFRP has its own documented
      API instead; `/api/serverinfo`, `/api/proxy/{type}`, `/api/v2/users`,
      `/api/v2/system/info`, client `/api/reload`, `/api/config`,
@@ -80,20 +80,23 @@ Status legend:
      `protocol`, `keepTunnelOpen`, `maxRetriesAnHour`, `minRetryInterval` and
      `natTraversal.disableAssistedAddrs`. NFRP has a private `xtcp_transport`
      default and does not implement keep-tunnel-open/retry throttling.
-  5. **CLI surface**: official `frps verify` subcommand is absent (NFRP uses
-     `--check`), and official `frpc` has `reload`, single-proxy shortcuts
+  5. **CLI surface**: official `frpc` has `reload`, single-proxy shortcuts
      (`tcp`/`udp`/`http`/`https`/`tcpmux`/`stcp`/`sudp`/`xtcp`), `nathole`,
      `completion`; NFRP client has only `verify`/`status`/`stop`. Official-only
      flags: 24 on frps, 2 on frpc (`--config-dir`, `--strict-config`), per
      upstream_diff (known `cli/*-official-only-flags` rows; NFRP parses the same
-     settings from TOML).
-* **New gap fixed this round:** official v0.72.1 accepts **JSON and YAML**
+     settings from TOML). `frps verify` was absent and **was added this round**
+     (`1a52f72`); NFRP's `--check` remains as an extension.
+* **New gaps fixed this round:** (a) official v0.72.1 accepts **JSON and YAML**
   config files (`pkg/config/load.go:108-217` detected via extension/content;
   `frps verify -c frps.json|frps.yaml` exits 0). NFRP previously parsed only
   TOML (and legacy INI). Added `serde_norway`-based YAML + `serde_json` JSON
   decoding feeding the *same* normalize/strict/default pipeline, including
   `includes` files, with 5 regression tests in `common/src/config/parse.rs`
-  (commit at the bottom).
+  (commit at the bottom). (b) `frps verify -c <config>` subcommand added
+  (`1a52f72`), mapping to the same check-only path as `--check`, with
+  `--allow-unsafe` persistent flag; test
+  `official_verify_subcommand_and_check_are_equivalent`.
 * **Known/intentional differences remain** (all pre-existing, see §10):
   `webServer /healthz` returns `ok\n` instead of an empty body (metricsServer
   `/healthz` matches official); `pprof` on non-Unix returns 501 and only
@@ -598,7 +601,7 @@ while disconnected; NFRP returns its full connection/proxy state.
 | G4 | `frpc` hot reload missing; docs advertise `nfrp-client reload` but CLI has no `reload` subcommand; no runtime reload/cert refresh status | High feature gap | `nfrp-client --help` commands = verify/status/stop; `nfrp-client reload --help` → `error: unrecognized subcommand 'reload'`; `docs/assets/pages.js` CLI table lists `nfrp-client reload`; upstream `client/api_router.go:36-39`, `client/service.go` | Report-only; NFRP still lazily refreshes `https2*` certs on mtime |
 | G5 | Official Prometheus series names/labels (`frp_server_*`) not exposed; NFRP emits only `nfrp_*` aggregate | Medium/High for dashboards | `/metrics` probes both sides (§7.4) | Report-only; needs per-proxy counters |
 | G6 | Visitor xtcp tuning fields ignored (`protocol`, `keepTunnelOpen`, `maxRetriesAnHour`, `minRetryInterval`, `natTraversal.disableAssistedAddrs`) | Medium | NFRP source comments + normalize code (`frp_config.rs:774-791,1023-1045`); official `pkg/config/v1/visitor.go:143-166`, `pkg/nathole/controller.go` | Known accepted-but-ignored; report |
-| G7 | CLI: `frps verify` subcommand absent; frpc single-proxy commands, `nathole`, `completion` absent; `--config-dir`, `--strict-config` absent; 24 official frps flags absent | Low/Medium (config-file equivalents exist) | `upstream_diff --only cli`: pass 14 / known 14 / diff 0; `--help` probes; official-only-flags rows | Report-only |
+| G7 | CLI: frpc single-proxy commands, `nathole`, `completion` absent; `--config-dir`, `--strict-config` absent; 24 official frps flags absent. (`frps verify` subcommand was absent; fixed in `1a52f72`) | Low/Medium (config-file equivalents exist) | `upstream_diff --only cli`: pass 14 / known 14 / diff 0; `--help` probes; official-only-flags rows; `nfrp-server verify -c frps.json` passes after fix | **`frps verify` fixed** `1a52f72`; remaining report-only |
 | G8 | Prelogin error-reply write bound incomplete: only `START_WORK_CONN_ERROR_TIMEOUT` path has timeout; `reject_with` / invalid `NewWorkConn` reply writes have no explicit write deadline | Low | `server/src/serve/work.rs:124` has timeout; `work.rs:432-438` and invalid work-conn writes in `serve/conn.rs`/`work.rs` not wrapped | Report; no exploit demonstrated, upstream v0.72.1 added `connWriteTimeout` for all pre-login replies |
 | G9 | Official `frpc` web/admin body schemas differ (`/api/status` official `{}` vs NFRP custom envelope) | Medium (covered by G2/G3) | §8.2 | Report; NFRP schema is its own documented API |
 | G10 | YAML 1.1 vs 1.2 scalar resolution: NFRP accepts unquoted `name: y` as string; official Go YAML rejects it as bool | Low (permissive) | `probe-formats/frpc.yaml`: NFRP verify passes `[y]`; official `frpc verify` errors `cannot unmarshal bool into ... name` | Report; quote ambiguous YAML scalars |
@@ -658,8 +661,9 @@ while disconnected; NFRP returns its full connection/proxy state.
   JSON/YAML tested in unit test with `ClientConfig::load`.
 * `serde_norway` is a maintained fork of deprecated `serde_yaml`; it adds
   `unsafe-libyaml-norway` (no cargo-audit warning) + `ryu`. `Cargo.lock` and
-  `supply-chain/config.toml` exemptions are committed by `r24-rustix-audit` on
-  top of `746e9f7`; this matrix's commit does not include lock/vet changes.
+  `supply-chain/config.toml` exemptions were committed by `r24-rustix-audit` in
+  `5ef4fc1` on top of `746e9f7`; cargo-vet reports 366 exemptions and cargo-audit
+  reports 0 vulnerabilities / 1 allowed chrono warning after that commit.
 * `upstream_diff.py` CLI comparison printed `diff 0 / fail 0` but marks
   official-only flags and NFRP extension flags as `ok/known` without checking
   subcommands (`verify`, `reload`, single-proxy commands); those were separately
@@ -671,8 +675,8 @@ while disconnected; NFRP returns its full connection/proxy state.
 * This report checks behavior of **official v0.72.1** and NFRP at the commits
   above. Round 24 parallel work (`r24-verify-validators`, `r24-alias-remove-health`,
   `r24-relay-perf`, etc.) was in the working tree during the build/tests; the
-  matrix's own code commit is `746e9f7`, and the final hand-off hash is in the
-  lead's merge commit.
+  matrix's own code commits are `746e9f7` and `1a52f72`, and the final hand-off
+  hash is in the lead's merge commit.
 
 ### 10.4 Suggested follow-ups (report-only gaps)
 
@@ -686,8 +690,9 @@ while disconnected; NFRP returns its full connection/proxy state.
    and per-proxy status error reporting (`ReloadError`), plus visitor reload.
 4. Wire `VisitorConfig.protocol`/`keepTunnelOpen`/retry fields or explicitly
    document as no-op; same for `natTraversal.disableAssistedAddrs`.
-5. Add `frps verify` alias and client single-proxy CLI shortcuts if CLI parity
+5. Add client single-proxy CLI shortcuts / `reload` / `nathole` if CLI parity
    is desired; `--config-dir` / `--strict-config` can be mapped or documented.
+   (`frps verify` already added in `1a52f72`.)
 6. Bound pre-login error reply writes with a `connWriteTimeout` equivalent to
    v0.72.1.
 
@@ -697,7 +702,10 @@ while disconnected; NFRP returns its full connection/proxy state.
   message is `docs: round 24 feature/behavior matrix against frp v0.72.1`.
 * Config format fix: `746e9f75330192a3c5daf1d0dfbca0943d9db79e`
   (`feat: round 24 support official JSON/YAML config formats`).
-* Dependency lock/vet sync (serde_norway, rustix): `r24-rustix-audit` commit on
-  top of `746e9f7`; see its commit message / `Cargo.lock` + `supply-chain/config.toml`.
+* `frps verify` subcommand: `1a52f72c20d34d99ee90aec39abdd4565204460d`
+  (`feat: round 24 add official frps verify subcommand`).
+* Dependency lock/vet sync (serde_norway, rustix): `5ef4fc18b55005c39173560bec29675cddd29f5e`
+  (`fix: round 24 bump rustix to 1.1.6 and gate cargo-audit warnings`) on top of
+  `746e9f7`; includes `Cargo.lock` + `supply-chain/config.toml`.
 * Feature-matrix baseline: NFRP `44abafe` + Round 24 commits; official source
   tag `v0.72.1` commit `e5b06c767f624883bfde83313ff244100d73630b`.
