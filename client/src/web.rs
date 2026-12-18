@@ -39,7 +39,7 @@ use nfrp_common::{
     http1, util,
 };
 use tokio::{
-    io::{AsyncRead, AsyncWrite},
+    io::{AsyncRead, AsyncWrite, AsyncWriteExt},
     net::TcpListener,
     sync::{mpsc, oneshot},
 };
@@ -632,6 +632,29 @@ async fn pprof_decision(hub: &Arc<Hub>, req: &http1::Request) -> Option<Decision
     }
 }
 
+/// 写完响应后的统一收尾：先半关写方向，再短暂读掉对端可能还在发送的字节。
+///
+/// 为什么**每条**响应都要做，而不只是 4xx：2xx 之后同样可能还有字节进到
+/// 接收队列 —— 客户端在 `Content-Length` 之外多发的 1 字节，或者响应写出
+/// 之后（实测 +2~+30ms）才到的流水线下一条请求。带着未读数据 `close`，
+/// Windows 会回 RST，把已经写出的 2xx 也冲掉（客户端只看到 10053 / 0 字节）。
+/// 原先只在 `d.code >= 400` 时 drain，`GET /api/status`、`GET /healthz` 这类
+/// 成功响应正是漏掉的那一半（v03-http1-framing）。
+///
+/// 延迟：`http1::send` 已经把响应写完并 flush，drain 只影响 socket 何时关闭。
+/// 先 `shutdown` 写方向，让按 EOF 收尾的客户端立刻看到响应末尾，不必等满
+/// `drain_briefly` 的 300ms 空闲窗口；对端正常关闭时下一次 read 直接 EOF，
+/// drain 也会马上返回。本服务仍是 `Connection: close`，没有 keep-alive 状态。
+async fn finish_response<S>(stream: &mut S)
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    // 对端已关时 shutdown 可能报 NotConnected；响应已经写完，忽略即可，
+    // 后面的 drain 才是避免 RST 的关键。
+    let _ = stream.shutdown().await;
+    http1::drain_briefly(stream).await;
+}
+
 async fn handle<S>(mut stream: S, peer: SocketAddr, hub: Arc<Hub>, hsts: bool) -> anyhow::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -648,7 +671,7 @@ where
             };
             let body = err_body(code, &message);
             http1::send(&mut stream, status, CT_JSON, body.as_bytes(), &[]).await?;
-            http1::drain_briefly(&mut stream).await;
+            finish_response(&mut stream).await;
             debug!(%peer, status, %message, "客户端管理界面拒绝了分帧非法的 HTTP 请求");
             return Ok(());
         }
@@ -657,11 +680,7 @@ where
     let d = decide(&hub, &req, peer).await;
     let extra = d.response_headers(hsts);
     http1::send(&mut stream, d.code, d.ctype, &d.body, &extra).await?;
-    // 4xx 可能在客户端还没发完（例如 CL:0 后 150ms 才发 body）时就回了：
-    // 写完响应后短暂读掉剩余的字节再关闭，避免 RST 把响应冲掉。
-    if d.code >= 400 {
-        http1::drain_briefly(&mut stream).await;
-    }
+    finish_response(&mut stream).await;
     debug!(%peer, method = %req.method, path = %req.path, code = d.code, "客户端管理界面请求已处理");
     Ok(())
 }
@@ -3639,5 +3658,108 @@ mod tests {
         assert!(text.starts_with("HTTP/1.1 400 Bad Request"), "{text}");
         assert!(!text.contains("已生效"), "{text}");
         task.await.unwrap().unwrap();
+    }
+
+    /// 起一个只服务一条连接的**真实 TCP** 管理界面，返回 `(地址, 服务端任务)`。
+    ///
+    /// 迟到的尾随字节/RST 只在真实 TCP 上才能复现：`duplex` 没有 RST 语义。
+    async fn spawn_web_once(hub: Arc<Hub>) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let (stream, peer) = listener.accept().await.expect("accept");
+            let _ = handle(stream, peer, hub, false).await;
+        });
+        (addr, task)
+    }
+
+    /// 把响应读到 EOF；失败时把错误与已读字节一起报出来 —— Windows 上旧行为
+    /// 就是 `ConnectionAbortedError(10053)` + 0 字节。
+    async fn read_web_response(client: &mut tokio::net::TcpStream) -> String {
+        use tokio::io::AsyncReadExt as _;
+
+        let mut out = Vec::new();
+        let read = tokio::time::timeout(Duration::from_secs(3), client.read_to_end(&mut out))
+            .await
+            .expect("读取管理界面响应超时");
+        let text = String::from_utf8_lossy(&out).into_owned();
+        assert!(
+            read.is_ok(),
+            "读取响应失败（Windows 上通常是带着未读数据 close 触发的 RST/10053）：\
+             {read:?}，已收 {} 字节：{text:?}",
+            out.len()
+        );
+        text
+    }
+
+    /// 回归（v03-http1-framing）：2xx 之后迟到的尾随字节不能把响应冲掉。
+    ///
+    /// 旧实现只在 `d.code >= 400` 时 drain。`GET /api/status` 正常 200 之后，
+    /// 声明长度之外多出的 1 字节在响应已写出后才到达；`handle` 直接 close
+    /// 时 Windows 回 RST，客户端只看到 10053 / 空响应。
+    #[tokio::test]
+    async fn 成功响应后迟到的尾随字节不会冲掉_2xx() {
+        use tokio::io::AsyncWriteExt as _;
+
+        let hub = hub_with(ProxyTable::from_iter([proxy("web")]));
+        let (addr, task) = spawn_web_once(hub).await;
+        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        client
+            .write_all(b"GET /api/status HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        // 先等响应写出（旧实现此时已经 close）；再发 1 个未声明的尾随字节，
+        // 覆盖 verify 里 +2~+30ms 的迟到尾随场景。
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let _ = client.write_all(b"X").await;
+        // 先等 RST 来得及到达再读 —— 旧实现下这正是响应被丢掉的窗口。
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        let text = read_web_response(&mut client).await;
+        assert!(text.starts_with("HTTP/1.1 200 OK"), "{text}");
+        assert!(text.contains("\"connected\""), "首个响应体不该丢：{text}");
+        tokio::time::timeout(Duration::from_secs(3), task)
+            .await
+            .expect("服务端任务应结束")
+            .unwrap();
+    }
+
+    /// 回归（v03-http1-framing）：2xx 之后迟到的流水线下一条请求不能冲掉
+    /// 首个响应；一条连接仍只处理一条请求（第二个不执行、不额外回包）。
+    #[tokio::test]
+    async fn 成功响应后迟到的流水线请求不会冲掉首个响应() {
+        use tokio::io::AsyncWriteExt as _;
+
+        let hub = hub_with(ProxyTable::from_iter([proxy("web")]));
+        let (addr, task) = spawn_web_once(hub).await;
+        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        client
+            .write_all(b"GET /api/status HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        // 第二条请求在首个 2xx 响应写出之后（+20ms）才到，旧实现下会被 RST
+        // 连累把首个响应一起冲掉。
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let _ = client
+            .write_all(b"GET /api/proxies HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        let text = read_web_response(&mut client).await;
+        assert!(text.starts_with("HTTP/1.1 200 OK"), "{text}");
+        assert!(text.contains("\"connected\""), "首个响应体不该丢：{text}");
+        assert_eq!(
+            text.matches("HTTP/1.1 ").count(),
+            1,
+            "一条连接只应回一条响应：{text}"
+        );
+        assert!(
+            !text.contains("\"data\":["),
+            "第二个请求 /api/proxies 不应被执行：{text}"
+        );
+        tokio::time::timeout(Duration::from_secs(3), task)
+            .await
+            .expect("服务端任务应结束")
+            .unwrap();
     }
 }

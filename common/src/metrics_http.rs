@@ -7,7 +7,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 use tokio_rustls::TlsAcceptor;
@@ -208,11 +208,17 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     http1::send(stream, code, content_type, body, extra).await?;
-    // 4xx 可能在客户端还没发完请求体时就已经写出；短暂读掉剩余字节再关闭，
-    // 避免带未读数据 close 触发 RST、把响应冲掉。
-    if code >= 400 {
-        http1::drain_briefly(stream).await;
-    }
+    // 每条响应都要收尾，而不只是 4xx：2xx 之后同样可能还有字节进到接收队列
+    // （未声明的尾随 body、响应写出后才到的流水线下一条请求）。带着未读数据
+    // close 会触发 Windows RST，把已经写出的 2xx 冲掉（v03-http1-framing：
+    // 旧实现只在 code>=400 时 drain，`/healthz` 的 200 会丢成 10053/0 字节）。
+    //
+    // 响应已由 send 写完并 flush；先 shutdown 写方向，让按 EOF 收尾的客户端
+    // 立刻看到响应末尾，不必等满 drain_briefly 的 300ms 空闲窗口；对端正常
+    // 关闭时 drain 的下一次 read 直接 EOF，也会马上返回。本服务仍是
+    // `Connection: close` 的一请求一连接。
+    let _ = stream.shutdown().await;
+    http1::drain_briefly(stream).await;
     Ok(())
 }
 
@@ -330,6 +336,8 @@ mod tests {
         a.write_all(req.as_bytes()).await.unwrap();
         let mut out = Vec::new();
         a.read_to_end(&mut out).await.unwrap();
+        // 客户端读到 EOF 后关掉自己这一端，服务端 drain 才能立刻看到 EOF。
+        drop(a);
         task.await.unwrap();
         String::from_utf8_lossy(&out).into_owned()
     }
@@ -392,5 +400,47 @@ mod tests {
         assert!(call(c, &request("/", None))
             .await
             .starts_with("HTTP/1.1 404"));
+    }
+
+    /// 回归（v03-http1-framing）：2xx 之后迟到的尾随字节不能把响应冲掉。
+    ///
+    /// 旧实现只在 `code >= 400` 时 drain；`/healthz` 的 200 在声明
+    /// `Content-Length: 0` 之后才收到多余字节时会直接 close → Windows RST
+    /// → 客户端只看到 10053 / 0 字节。
+    #[tokio::test]
+    async fn success_response_survives_late_trailing_bytes() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let c = cfg("", "", false);
+        let task = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            let _ = handle_connection(&mut stream, c, None).await;
+        });
+
+        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        client
+            .write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n")
+            .await
+            .unwrap();
+        // 等 200 写出（旧实现此时已 close），再发声明之外迟到的 body 字节。
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let _ = client.write_all(b"late").await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        let mut out = Vec::new();
+        let read = tokio::time::timeout(Duration::from_secs(3), client.read_to_end(&mut out))
+            .await
+            .expect("读取指标服务响应超时");
+        let text = String::from_utf8_lossy(&out);
+        assert!(
+            read.is_ok(),
+            "读取响应失败（Windows 上旧行为是 10053/0 字节）：{read:?}，已收 {} 字节：{text:?}",
+            out.len()
+        );
+        assert!(text.starts_with("HTTP/1.1 200"), "{text}");
+        tokio::time::timeout(Duration::from_secs(3), task)
+            .await
+            .expect("服务端任务应结束")
+            .unwrap();
     }
 }
