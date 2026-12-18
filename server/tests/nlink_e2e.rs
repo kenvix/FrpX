@@ -9,6 +9,8 @@
 //! 只有依赖外部环境的部分（真实对称 NAT、官方 Go 服务端）用"能证明行为一致"
 //! 的等价断言，并在 `MATRIX` 的 `note` 里写明限制。
 
+#![cfg(feature = "nlink")]
+
 use std::{
     collections::HashSet,
     net::SocketAddr,

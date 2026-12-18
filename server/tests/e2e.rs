@@ -13,21 +13,23 @@ use std::{
     time::Duration,
 };
 
+#[cfg(feature = "kcp")]
+use nfrp_common::frp::{kcp::KcpStream, stream::BoxStream};
 use nfrp_common::{
     config::ServerConfig,
     frp::{
         conn::{self, FrpConn},
-        kcp::KcpStream,
         msg::{FrpMessage, NewProxy, NewProxyResp, NewWorkConn, UdpPacket},
-        stream::BoxStream,
         v1, WireVersion,
     },
     util,
 };
 use nfrp_server::{registry::PortProtocol, serve_on, Registry};
+#[cfg(feature = "kcp")]
+use tokio::net::UdpSocket;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpListener, TcpStream, UdpSocket},
+    net::{TcpListener, TcpStream},
 };
 
 const TOKEN: &str = "e2e-token";
@@ -1262,6 +1264,7 @@ async fn sudp_visitor_is_rejected_by_new_user_conn_plugin() {
 ///
 /// 服务端按**源地址**区分会话（conv 只是该会话内的标识），所以多条流共用
 /// 同一个 conv 不会串味 —— 真客户端也用固定 conv，靠 UDP 端口区分连接。
+#[cfg(feature = "kcp")]
 const KCP_CONV: u32 = 0x5A5A_0001;
 
 /// 起一个服务端：TCP 在 `port`，**KCP 在独立的 `kport`**。
@@ -1269,6 +1272,7 @@ const KCP_CONV: u32 = 0x5A5A_0001;
 /// KCP 与 QUIC 的分工差别就在这一点上：QUIC 复用 `bindPort`，而 KCP 是裸 UDP
 /// 上的可靠传输、没有"先握手再分流"的能力，只能另开端口靠源地址区分客户端
 /// （对应官方 frps 的 `kcpBindPort`）。
+#[cfg(feature = "kcp")]
 async fn start_server_kcp(cfg: ServerConfig, port: u16) -> u16 {
     let listener = TcpListener::bind(("127.0.0.1", port))
         .await
@@ -1284,12 +1288,14 @@ async fn start_server_kcp(cfg: ServerConfig, port: u16) -> u16 {
 }
 
 /// 建一条 KCP 流：每条 frp 连接（控制 / 工作 / visitor）各占一条。
+#[cfg(feature = "kcp")]
 async fn kcp_stream(kaddr: SocketAddr) -> BoxStream {
     let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.expect("绑定本地 UDP"));
     Box::pin(KcpStream::connect(sock, kaddr, KCP_CONV).await)
 }
 
 /// 在 KCP 传输上完成一次 frp v2 登录。
+#[cfg(feature = "kcp")]
 async fn login_kcp(kaddr: SocketAddr, token: &str, user: &str) -> (FrpConn, String) {
     let (conn, run_id, _udp_binary, _caps) = conn::client_handshake(
         kcp_stream(kaddr).await,
@@ -1307,6 +1313,7 @@ async fn login_kcp(kaddr: SocketAddr, token: &str, user: &str) -> (FrpConn, Stri
 }
 
 /// 客户端侧的 KCP 工作连接：`NewWorkConn` -> `StartWorkConn` -> 连内网 -> 双向转发。
+#[cfg(feature = "kcp")]
 async fn serve_work_conn_kcp(
     kaddr: SocketAddr,
     run_id: &str,
@@ -1323,6 +1330,7 @@ async fn serve_work_conn_kcp(
     Ok(())
 }
 
+#[cfg(feature = "kcp")]
 #[tokio::test]
 async fn tcp_proxy_roundtrip_over_kcp_transport() {
     let port = free_port_both();
@@ -3352,6 +3360,7 @@ async fn try_work_conn(
         privilege_key: privilege_key.to_string(),
         timestamp: ts,
         // 这条测试走的是标准 frp 路径（没协商 NLink），令牌留空即可。
+        #[cfg(feature = "nlink")]
         nlink: Default::default(),
     }))
     .await

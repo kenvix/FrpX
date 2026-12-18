@@ -788,6 +788,7 @@ pub enum P2PSession {
         conn: Connection,
     },
     /// 官方 NatHole KCP：KCP 上跑 yamux，每个本地连接开一条 yamux stream。
+    #[cfg(feature = "kcp")]
     OfficialKcp {
         mux: nfrp_common::frp::mux::MuxSession,
     },
@@ -810,6 +811,7 @@ impl P2PSession {
             // 用 `try_open_stream` 保留 `MuxOpenError::StreamLimit` 的类型信息：
             // visitor 的 TunnelManager 据此知道"会话仍健康、只是并发流已满"，
             // 应当新建另一条隧道而不是把这条缓存会话当成故障拆掉。
+            #[cfg(feature = "kcp")]
             Self::OfficialKcp { mux } => Ok(mux.try_open_stream().await?),
             Self::Single(slot) => {
                 let mut g = slot.lock().await;

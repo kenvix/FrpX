@@ -20,12 +20,11 @@ use std::{
 };
 
 use anyhow::{Context, Result};
+#[cfg(feature = "kcp")]
+use nfrp_common::frp::stream::BoxStream;
 use nfrp_common::{
     config::{is_quic, ServerConfig, WebTlsConfig},
-    frp::{
-        self,
-        stream::{BoxStream, PrefixedStream},
-    },
+    frp::{self, stream::PrefixedStream},
     util,
 };
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
@@ -39,7 +38,9 @@ use crate::{
     vhost::{self, VhostTable},
 };
 
-use super::conn::{handle_conn, handle_stream, serve_quic_connection};
+#[cfg(feature = "kcp")]
+use super::conn::handle_stream;
+use super::conn::{handle_conn, serve_quic_connection};
 
 /// **认证前连接失败日志的折叠器**。
 ///
@@ -266,6 +267,7 @@ impl StartupTasks {
         self.0.push(tokio::spawn(fut));
     }
 
+    #[cfg(feature = "ssh_gateway")]
     fn track(&mut self, handle: tokio::task::JoinHandle<()>) {
         self.0.push(handle);
     }
