@@ -6,8 +6,8 @@
 //! `Arc<ServerLink>`、run_id、`ProxyTable` 与健康检查器；任务之间不共享可变缓冲，
 //! 连接结束即释放。
 //! 不变量：服务端下发的 `proxy_name` 必须经 `resolve_uploaded_proxy` 剥前缀；
-//! 握手残留 `leftover` 必须始终先拼回 work 流，再统一包 `ProxyStream` 与
-//! `ThrottledStream`（明文也要，否则会绕过限流）。
+//! 启用限流 / 加解密 / 压缩时，握手残留 `leftover` 必须先拼回 work 流，再
+//! 统一包 `ProxyStream` 与 `ThrottledStream`（纯明文无限流才允许直写）。
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -93,11 +93,15 @@ fn wrap_work_stream(stream: BoxStream, eff_enc: bool, eff_comp: bool, token: &st
 /// 限流后，与内网连接双向转发。
 ///
 /// `leftover` 是读 `StartWorkConn` 时随 16 KiB `fill()` 一起读进来的
-/// frps → frpc 字节，可能已经是密文 / 压缩流前缀。它**必须先拼回工作流**，
-/// 不能直接写给 `local_stream`：
-/// * 明文路径下直接写会绕过 `ThrottledStream`，client 模式 `bandwidthLimit`
-///   每条工作连接会少扣最多约 16 KiB（Round 21 common-throttle）；
-/// * 加密 / 压缩路径下直接写会把密文 / 压缩前缀当明文喂给内网服务。
+/// frps → frpc 字节，可能已经是密文 / 压缩流前缀。只要启用了限流或
+/// 加密 / 压缩，就必须先拼回工作流，不能直接写给 `local_stream`：
+/// * 明文 + 限流：直接写会绕过 `ThrottledStream`，client 模式
+///   `bandwidthLimit` 每条工作连接会少扣最多约 16 KiB（Round 21 common-throttle）；
+/// * 加密 / 压缩：直接写会把密文 / 压缩前缀当明文喂给内网服务。
+///
+/// 三者都没启用（无限流、纯明文）时保留旧的直写路径：没有可绕过的包装，且
+/// 能让 `relay_between` 继续把两端识别为裸 `TcpStream` 走 io_uring 快路径
+/// （前缀未消费的 `PrefixedStream` 会让 `raw_tcp_pair` 退回 epoll）。
 async fn relay_work_conn(
     mut local_stream: BoxStream,
     work: BoxStream,
@@ -107,6 +111,14 @@ async fn relay_work_conn(
     token: &str,
     limiter: &Option<Arc<throttle::SharedLimiter>>,
 ) -> std::io::Result<(u64, u64)> {
+    if limiter.is_none() && !eff_enc && !eff_comp {
+        if !leftover.is_empty() {
+            local_stream.write_all(&leftover).await?;
+        }
+        let mut work = work;
+        return util::relay_between(&mut work, &mut local_stream).await;
+    }
+
     let work: BoxStream = if leftover.is_empty() {
         work
     } else {
@@ -545,11 +557,13 @@ async fn work_conn_flow(
     }
 
     // leftover 是读 StartWorkConn 时多读到的字节，它属于 **frps → frpc** 方向。
-    // 必须始终当作 work 流的前缀拼回去，交给 `relay_work_conn` 统一包
-    // `ProxyStream`（加密 / 压缩）和 `ThrottledStream`（带宽限流）：
-    //   * 明文时直接写给内网服务虽然字节正确，但会绕过限流 —— 旧实现因此让
-    //     每条工作连接的前 ~16 KiB 免费（Round 21 common-throttle）；
+    // 只要启用了限流或加密 / 压缩，就必须当作 work 流的前缀拼回去，交给
+    // `relay_work_conn` 统一包 `ProxyStream` 和 `ThrottledStream`：
+    //   * 明文 + 限流时直接写给内网服务虽然字节正确，但会绕过限流 —— 旧实现
+    //     因此让每条工作连接的前 ~16 KiB 免费（Round 21 common-throttle）；
     //   * 加密 / 压缩时它是密文 / 压缩流前缀，直接写会把内网服务破坏成乱码。
+    // 三者都没启用（无限流、纯明文）时 helper 保留旧的直写快路径：没有包装可
+    // 绕过，也避免未消费前缀使裸 TcpStream 的 io_uring 探测失效。
     //
     // 数据面加密 / 压缩（官方 transport.useEncryption / useCompression）
     // 包在**工作连接**这一侧（`work` = 到 frps 的那条连接），内网服务那一侧
@@ -1088,6 +1102,39 @@ mod tests {
                 "enc={eff_enc} comp={eff_comp}: leftover 必须被计费；8 KiB @ {RATE} B/s 应等待约 2 s（旧明文直写只需 <0.3 s），实际 {elapsed:?}, chunks={chunks:?}"
             );
         }
+
+        // 无限流 + 无加密 / 压缩：允许走旧的明文直写快路径（保住裸 TcpStream
+        // 的 io_uring 识别），但字节顺序与完整性必须不变。
+        let (work, leftover) = coalesced_start_work_conn(false, false, &payload).await;
+        assert_eq!(leftover, payload, "无限流明文 leftover 应原样保留");
+        let (local_frp, local_peer) = tokio::io::duplex(64 * 1024);
+        let reader = tokio::spawn(async move {
+            let mut got = Vec::new();
+            let mut peer = local_peer;
+            peer.read_to_end(&mut got).await.unwrap();
+            got
+        });
+        let relayed = tokio::time::timeout(
+            Duration::from_secs(5),
+            relay_work_conn(
+                Box::pin(local_frp),
+                work,
+                leftover,
+                false,
+                false,
+                "leftover-throttle-token",
+                &None,
+            ),
+        )
+        .await
+        .expect("无限流明文转发不应挂住")
+        .expect("无限流明文转发不应出错");
+        assert_eq!(reader.await.unwrap(), payload, "无限流明文 leftover 不能丢");
+        assert_eq!(
+            relayed,
+            (0, 0),
+            "无限流明文快路径把 leftover 直接写给 local，不计入 relay_between 的字节数"
+        );
     }
 
     /// 工作连接（中继）的数据面加密 / 压缩用**控制通道 token** 派生密钥（官方
