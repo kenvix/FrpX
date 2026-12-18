@@ -1377,7 +1377,7 @@ fn official_v2_clients_list(registry: &Registry, q: &Query) -> Response {
     let mut items: Vec<serde_json::Value> = registry
         .clients()
         .into_iter()
-        .filter(|c| user_filter.map_or(true, |u| c.user == u))
+        .filter(|c| user_filter.is_none_or(|u| c.user == u))
         .filter(|c| client_id.is_empty() || c.client_id == client_id)
         .filter(|c| run_id.is_empty() || c.run_id == run_id)
         .filter(|_| match status.as_str() {
@@ -1450,7 +1450,7 @@ fn official_v2_proxies_list(registry: &Registry, q: &Query) -> Response {
     let mut items: Vec<ProxyView> = proxy_views(registry)
         .into_iter()
         .filter(|v| proxy_type.is_empty() || v.proxy_type == proxy_type)
-        .filter(|v| user_filter.map_or(true, |u| v.user == u))
+        .filter(|v| user_filter.is_none_or(|u| v.user == u))
         .filter(|v| client_id.is_empty() || v.client_id == client_id)
         .filter(|_| status != "offline")
         .filter(|v| needle.is_empty() || v2_proxy_matches(v, &needle))
@@ -1626,10 +1626,10 @@ fn format_bandwidth_bytes(bytes: u64) -> String {
     if bytes == 0 {
         return String::new();
     }
-    if bytes % MB == 0 {
+    if bytes.is_multiple_of(MB) {
         return format!("{}MB", bytes / MB);
     }
-    if bytes % KB == 0 {
+    if bytes.is_multiple_of(KB) {
         return format!("{}KB", bytes / KB);
     }
     let kb = format!("{:.3}", bytes as f64 / KB as f64);
@@ -2037,7 +2037,7 @@ fn find_proxy<'a>(
 ) -> Option<&'a ProxyView> {
     views
         .iter()
-        .find(|v| v.name == name && proxy_type.map_or(true, |t| v.proxy_type == t))
+        .find(|v| v.name == name && proxy_type.is_none_or(|t| v.proxy_type == t))
 }
 
 fn proxy_views(registry: &Registry) -> Vec<ProxyView> {

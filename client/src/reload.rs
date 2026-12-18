@@ -1253,9 +1253,11 @@ mod tests {
 
     #[test]
     fn desired_proxies_keeps_dynamic_entries_and_applies_start() {
-        let mut cfg = ClientConfig::default();
-        cfg.start = vec!["cfg-a".into()];
-        cfg.proxies = vec![proxy("cfg-a"), proxy("cfg-b")];
+        let mut cfg = ClientConfig {
+            start: vec!["cfg-a".into()],
+            proxies: vec![proxy("cfg-a"), proxy("cfg-b")],
+            ..ClientConfig::default()
+        };
         let store = store::Store::from_config(&cfg).expect("store 构造");
         let current = entries(&[
             ("cfg-a", ProxyOrigin::Config),
@@ -1282,11 +1284,13 @@ mod tests {
 
     #[test]
     fn desired_proxies_respects_start_and_enabled_for_visitors() {
-        let mut cfg = ClientConfig::default();
-        cfg.start = vec!["v-keep".into()];
         let mut disabled = visitor("v-disabled");
         disabled.enabled = Some(false);
-        cfg.visitors = vec![visitor("v-keep"), visitor("v-other"), disabled];
+        let mut cfg = ClientConfig {
+            start: vec!["v-keep".into()],
+            visitors: vec![visitor("v-keep"), visitor("v-other"), disabled],
+            ..ClientConfig::default()
+        };
         let eff: Vec<String> = effective_visitors(&cfg)
             .into_iter()
             .map(|v| v.name)
@@ -1361,13 +1365,15 @@ mod tests {
         let table = ProxyTable::from_iter([proxy("keep")]);
         let mut current_visitors = vec![visitor("v1")];
 
-        let mut new_cfg = ClientConfig::default();
-        new_cfg.proxies = vec![proxy("keep")];
         let mut changed_v1 = visitor("v1");
         changed_v1.secret_key = "changed".into();
         let mut v2 = visitor("v2");
         v2.bind_port = 12345;
-        new_cfg.visitors = vec![changed_v1, v2];
+        let new_cfg = ClientConfig {
+            proxies: vec![proxy("keep")],
+            visitors: vec![changed_v1, v2],
+            ..ClientConfig::default()
+        };
 
         let outcome = apply_loaded_config(
             &new_cfg,

@@ -272,7 +272,7 @@ wire format is then byte-for-byte identical to 0.6.x.
 
 ### Engineering quality
 
-2058 automated tests, including real QUIC stack handshakes, end-to-end
+2202 automated tests, including real QUIC stack handshakes, end-to-end
 integration, and decryption regressions against ciphertext captured from
 official frpc/frps; `cargo audit` reports no vulnerabilities and one allowed
 unmaintained warning (chrono 0.4.45, no fixed release; see QUALITY.md);
@@ -478,7 +478,7 @@ Other things to note:
 ```bash
 cargo fmt --all -- --check                              # formatting
 cargo clippy --workspace --all-targets -- -D warnings   # static analysis, 0 warnings
-cargo test --workspace                                  # 2058 passed / 0 failed / 15 ignored (Windows) / 12 (Linux)
+cargo test --workspace                                  # 2202 passed / 0 failed / 16 ignored (Windows) / 13 (Linux)
 ```
 
 The ignored count differs by platform: Windows has 16 (3 Wintun device tests

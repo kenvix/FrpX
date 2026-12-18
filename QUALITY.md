@@ -13,7 +13,7 @@
 ```bash
 cargo fmt --all -- --check                 # 格式
 cargo clippy --workspace --all-targets -- -D warnings   # 静态检查，当前 0 告警
-cargo test --workspace                     # 2058 个测试通过
+cargo test --workspace                     # 2202 个测试通过
 ```
 
 三项全绿才算过。CI 上跑的是同一组命令，参数一致，不存在"本地过了 CI 不过"。
@@ -26,14 +26,17 @@ cargo test --workspace                     # 2058 个测试通过
 
 | 目标 | 通过 | 忽略 |
 |---|---|---|
-| `nfrp-client` 单元测试 | 336 |  |
+| `nfrp-client` 单元测试 | 381 |  |
 | `nfrp-client` 开机自启端到端（真进程） | 2 |  |
 | `nfrp-client` 官方 frps WebSocket 互操作 | 1 |  |
 | `nfrp-client` OIDC tokenSource | 4 |  |
+| `nfrp-client` tokenSource exec 大管道排空 | 2 |  |
+| `nfrp-client` verify 官方配置校验 | 2 |  |
 | `nfrp-client` Windows 调试栈溢出端到端 | 1 |  |
 | `nfrp-client` verify tokenSource/TokenSourceExec | 4 |  |
-| `nfrp-common` 单元测试（lib） | 894 | 5（Wintun 真机 + 3 手动微基准） |
+| `nfrp-common` 单元测试（lib） | 940 | 5（Wintun 真机 + 3 手动微基准） |
 | `nfrp-common` HTTP relay 分配回归 | 1 |  |
+| `nfrp-common` 默认 relay 分配回归 | 1 |  |
 | `nfrp-common` OIDC 空 sub 身份 | 5 |  |
 | `nfrp-common` 集成测试（OIDC） | 13 |  |
 | `nfrp-common` OIDC 空 sub 身份回显 | 6 |  |
@@ -43,17 +46,18 @@ cargo test --workspace                     # 2058 个测试通过
 | `nfrp-common` TLS P-521 | 5 |  |
 | `nfrp-common` scoped IPv6 TLS | 1 |  |
 | `nfrp-common` VNet frame cursor | 1 |  |
-| `nfrp-server` 单元测试（lib） | 655 | 1（手动微基准） |
-| `nfrp-server` 单元测试（bin） | 39 |  |
+| `nfrp-server` 单元测试（lib） | 693 | 1（手动微基准） |
+| `nfrp-server` 单元测试（bin） | 40 |  |
 | `nfrp-server` tokenSource 检查 | 3 |  |
-| `nfrp-server` 端到端集成测试 | 44 |  |
+| `nfrp-server` 端到端集成测试 | 47 |  |
 | `nfrp-server` 访客长名拒绝 | 4 |  |
-| `nfrp-server` NLink 端到端 | 20 |  |
+| `nfrp-server` NLink 端到端 | 22 |  |
 | `nfrp-server` QUIC 握手超时 | 1 |  |
 | `nfrp-server` 热重载需重启字段回归 | 4 |  |
+| `nfrp-server` 热重载 tokenSource 回归 | 4 |  |
 | 文档测试（common） | 2 | 5 |
 | 文档测试（server） | 0 | 5 |
-| **合计** | **2058** | **16**（Windows）/ **13**（Linux） |
+| **合计** | **2202** | **16**（Windows）/ **13**（Linux） |
 
 <!-- test-ignored: windows=16 linux=13 -->
 

@@ -1217,7 +1217,10 @@ mod tests {
         .expect("官方 frps verify 子命令应可解析");
         assert!(matches!(verify.command, Some(Command::Verify(_))));
         assert_eq!(
-            verify.command.as_ref().and_then(|Command::Verify(a)| a.config.clone()),
+            verify
+                .command
+                .as_ref()
+                .and_then(|Command::Verify(a)| a.config.clone()),
             Some("server.toml".into())
         );
         assert_eq!(verify.allow_unsafe.as_deref(), Some("TokenSourceExec"));

@@ -727,12 +727,9 @@ fn json_value_to_toml(value: serde_json::Value) -> Result<toml::Value> {
                 }
             }
             serde_json::Value::String(s) => toml::Value::String(s),
-            serde_json::Value::Array(items) => toml::Value::Array(
-                items
-                    .into_iter()
-                    .map(convert)
-                    .collect::<Result<Vec<_>>>()?,
-            ),
+            serde_json::Value::Array(items) => {
+                toml::Value::Array(items.into_iter().map(convert).collect::<Result<Vec<_>>>()?)
+            }
             serde_json::Value::Object(map) => {
                 let mut table = toml::map::Map::new();
                 for (key, value) in map {
@@ -2322,14 +2319,9 @@ metricsServer:
                 "client-json",
                 r#"{"serverAddr":"127.0.0.1","bogusField":1}"#,
             ),
-            (
-                "client-yaml",
-                "serverAddr: 127.0.0.1\nbogusField: 1\n",
-            ),
+            ("client-yaml", "serverAddr: 127.0.0.1\nbogusField: 1\n"),
         ] {
-            let err = parse_client(raw)
-                .expect_err(kind)
-                .to_string();
+            let err = parse_client(raw).expect_err(kind).to_string();
             assert!(
                 err.contains("bogusField") && err.contains("unknown field"),
                 "{kind}: {err}"
@@ -2339,9 +2331,7 @@ metricsServer:
             ("server-json", r#"{"bindPort":17620,"bogusField":1}"#),
             ("server-yaml", "bindPort: 17620\nbogusField: 1\n"),
         ] {
-            let err = parse_server(raw)
-                .expect_err(kind)
-                .to_string();
+            let err = parse_server(raw).expect_err(kind).to_string();
             assert!(
                 err.contains("bogusField") && err.contains("unknown field"),
                 "{kind}: {err}"
@@ -2354,10 +2344,8 @@ metricsServer:
     /// 经 `LoadConfigureFromFile`，并不限定 TOML）。
     #[test]
     fn json_and_yaml_include_files_are_merged() {
-        let dir = std::env::temp_dir().join(format!(
-            "nfrp-r24-config-formats-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("nfrp-r24-config-formats-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 
@@ -2429,8 +2417,13 @@ metricsServer:
             .to_string();
         assert!(err.contains("yaml") || err.contains("toml"), "{err}");
 
-        let err = parse_client("[]").expect_err("顶层数组不是配置对象").to_string();
-        assert!(err.contains("mapping") || err.contains("table") || err.contains("toml"), "{err}");
+        let err = parse_client("[]")
+            .expect_err("顶层数组不是配置对象")
+            .to_string();
+        assert!(
+            err.contains("mapping") || err.contains("table") || err.contains("toml"),
+            "{err}"
+        );
 
         // 原有 TOML 失败路径不能因为新增 YAML 兜底而变成“通过”。
         assert!(parse_client("serverAddr = \n").is_err());
