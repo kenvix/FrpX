@@ -274,8 +274,10 @@ wire format is then byte-for-byte identical to 0.6.x.
 
 2058 automated tests, including real QUIC stack handshakes, end-to-end
 integration, and decryption regressions against ciphertext captured from
-official frpc/frps; `cargo audit` reports zero hits; release artifacts ship
-with `SHA256SUMS` and an Ed25519 signature. The repository also carries four
+official frpc/frps; `cargo audit` reports no vulnerabilities and one allowed
+unmaintained warning (chrono 0.4.45, no fixed release; see QUALITY.md);
+release artifacts ship with `SHA256SUMS` and an Ed25519 signature. The
+repository also carries four
 reproducible `cargo-fuzz` targets (`config_toml`, `http_head`, `frp_v1_frame`,
 `frp_v2_frame`); CI runs each for 60 seconds per build and uploads crash
 artifacts on failure.

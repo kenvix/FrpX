@@ -112,10 +112,26 @@ jobs:
       # **下一次不用靠人想起来**。
       #
       # 用 rustsec/audit-check 而不是裸 `cargo install cargo-audit`：
-      # 前者带缓存、失败时会把公告直接写进 job summary。
+      # 前者带缓存、会把公告直接写进 job summary。但它的结论只按
+      # vulnerability（critical）判定：unmaintained / unsound warning 只留下
+      # annotation，check 仍是 success、job 不会红（rustix 1.1.5 的
+      # RUSTSEC-2026-0486 就是 unsound warning，cargo audit 与这个 action
+      # 都 exit 0）。
       - uses: rustsec/audit-check@69366f33c96575abad1ee0dba8212993eecbe998 # v2
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
+
+      # 再把 warning 当成失败：固定 cargo-audit 0.23.0，`--deny warnings`
+      # 之后只有 chrono 0.4.45 的 unmaintained（RUSTSEC-2026-0543，上游没有
+      # 修复版本，经 russh-util 进入依赖图）被显式放行。出现新的 warning
+      # 会红灯：要么升级消除，要么带理由加进 --ignore 并同步更新 QUALITY.md。
+      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+        with:
+          tool: cargo-audit@0.23.0
+
+      - name: cargo audit (warnings are errors, only known no-fix advisory ignored)
+        run: cargo audit --deny warnings --ignore RUSTSEC-2026-0543
+        timeout-minutes: 10
 
   # ---------------------------------------------------------------
   # 供应链基线：cargo-vet store（supply-chain/）必须与 Cargo.lock 同步。

@@ -122,6 +122,9 @@ Wintun 设备测试（所在模块是 `#![cfg(target_os = "windows")]`，Linux �
 8. fuzz 冒烟：4 个 `cargo-fuzz` target 各跑 60 秒，崩溃产物作为 artifact
 9. 供应链基线：`cargo vet --locked`（`supply-chain/` 与 `Cargo.lock` 必须同步；
    exemption 过期或新依赖没有覆盖时直接红灯）
+10. 依赖告警门禁：`cargo audit --deny warnings --ignore RUSTSEC-2026-0543`
+    （`rustsec/audit-check` 只对 vulnerability 判红，warning 由这一步显式拦截；
+    唯一放行的是 chrono 的无修复 unmaintained 告警）
 
 `e2e_nathole_netns.py` 需要 root 与 iproute2/iptables，**不进 CI**，手动跑。
 
@@ -136,16 +139,25 @@ cosign 签名失败即红灯，不会"警告后继续"。
 
 | 工具 | 实际管什么 | 当前状态 |
 |---|---|---|
-| `cargo audit` | 与**已公开的 RUSTSEC 公告**做比对 | 0 命中（330 个依赖） |
+| `cargo audit` | 与**已公开的 RUSTSEC 公告**做比对 | **0 条 vulnerability、1 条 allowed warning**（`chrono 0.4.45` unmaintained，RUSTSEC-2026-0543，上游无修复版本；366 个依赖；cargo-audit 0.23.0 / RustSec DB 2026-12-17） |
 | `cargo deny` | 许可证、来源、重复依赖 | 通过 |
-| `cargo vet` | 人工审计记录 | **只有 363 条 exemption；`cargo vet --locked` 通过** |
+| `cargo vet` | 人工审计记录 | **只有 366 条 exemption；`cargo vet --locked` 通过** |
 
-**关键澄清**：`cargo vet` 的 363 条 exemption 的意思是「**暂时接受、未经人工审计**」，
+**关键澄清**：`cargo vet` 的 366 条 exemption 的意思是「**暂时接受、未经人工审计**」，
 **不等于"依赖经过人工审计"**。本仓库任何地方都不该被读成后者。
-当前 363 条 exemption 与 `Cargo.lock` 的 363 个包一一对应，CI 的
+当前 366 条 exemption 与 `Cargo.lock` 的 366 个包一一对应，CI 的
 `cargo vet --locked` 会在 store 与 lockfile 不同步时直接红灯。
 
-`cargo audit` 0 命中也不等于"没有漏洞"——它只能发现**已经公开并收录**的公告。
+**`cargo audit` 的 exit 0 只表示"没有 vulnerability"**：`unmaintained` / `unsound`
+的 warning 默认只打印、不改变退出码（`rustix 1.1.5` 的 unsound
+RUSTSEC-2026-0486 就曾在 exit 0 下被漏掉；锁文件已升到 1.1.6）。CI 因此另外跑
+`cargo audit --deny warnings --ignore RUSTSEC-2026-0543`，把 warning 当失败；当前
+唯一放行的是 `chrono 0.4.45` 的无修复 unmaintained 告警（经 `russh-util` 进入
+SSH 网关的依赖图）。将来出现新的 warning 会直接红灯，必须升级消除，或带理由加进
+`--ignore` 并同步更新本节。
+
+`cargo audit` 的 "0 条 vulnerability" 也不等于"没有漏洞"——它只能发现**已经公开
+并收录**的公告。
 
 ---
 

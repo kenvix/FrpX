@@ -268,8 +268,10 @@ wire format は 0.6.x とバイト単位で同一になります。
 
 自動テスト 2058 件を通過。実際の QUIC スタックのハンドシェイク、エンドツーエンド
 統合、公式 frpc/frps から取得した暗号文に対する復号回帰を含みます。
-`cargo audit` の検出はゼロ。リリース成果物には `SHA256SUMS` と Ed25519 署名を
-添付しています。リポジトリには再現可能な `cargo-fuzz` target が 4 つ
+`cargo audit` の脆弱性検出はゼロ、許容している unmaintained 警告が 1 件
+（chrono 0.4.45、修正版なし。詳細は QUALITY.md）。リリース成果物には
+`SHA256SUMS` と Ed25519 署名を添付しています。リポジトリには再現可能な
+`cargo-fuzz` target が 4 つ
 （`config_toml`、`http_head`、`frp_v1_frame`、`frp_v2_frame`）あり、CI は
 ビルドごとに各 60 秒実行し、失敗時はクラッシュ成果物をアップロードします。
 
