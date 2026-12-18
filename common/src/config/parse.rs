@@ -399,7 +399,7 @@ fn parse_server_rendered(raw: &str) -> Result<ServerConfig> {
         // 也算“用户写过 bindAddr”，与 TOML 路径的键存在性判定一致（Round 17）。
         let bind_addr_explicit = crate::frp_legacy::parse_ini(raw)
             .and_then(|ini| {
-                ini.section("common")
+                ini.common_section()
                     .map(|section| section.get("bind_addr").is_some())
             })
             .unwrap_or(false);

@@ -74,7 +74,11 @@ use crate::error::{Error, Result};
 ///
 /// 只实现 `gopkg.in/ini.v1` 在 frp 这条链路里**真正用到**的行为，不追求全兼容：
 ///
-/// * `Insensitive: false` —— 键名与段名**大小写敏感**；
+/// * **段名保留原始拼写**（官方 `InsensitiveSections: false`）—— `[MyProxy]`
+///   产出的代理名就是 `MyProxy`，`start` / `serverName` 也按原始大小写精确匹配；
+///   只有 `[common]` / `DEFAULT` 这两个特殊段名额外接受大小写变体（NFRP 兼容扩展）；
+/// * **键名折叠为 ASCII 小写**后再查（官方 `InsensitiveKeys: false` 其实区分大小写，
+///   但 NFRP 一直把 `Server_Addr` 当 `server_addr`，是更宽容的兼容扩展）；
 /// * `IgnoreInlineComment: true` —— **不**剥行内注释（`a = b # c` 的值就是 `b # c`）；
 /// * 段前的裸键归 `DEFAULT` 段（对齐 ini.v1），而 `DEFAULT` 段会被当成"不是代理"跳过；
 /// * 同名段/键重复出现时**合并/覆盖**（取最后一个），与 ini.v1 的 `KeysHash()` 一致。
@@ -86,7 +90,7 @@ pub struct Ini {
 /// INI 里的一个 `[section]`。
 #[derive(Debug, Clone)]
 pub struct IniSection {
-    /// 段名（不含方括号）。
+    /// 段名（不含方括号，**保留原始大小写**；代理/访客/range 的名字直接由它决定）。
     pub name: String,
     /// `(折叠小写的键, 原始写法的键, 值)`，保序；值已 trim。
     ///
@@ -160,9 +164,25 @@ impl IniSection {
 }
 
 impl Ini {
-    /// 取段。
+    /// 按**原始大小写**取段（官方 legacy 加载用 `InsensitiveSections: false`）。
+    ///
+    /// 特殊段 `[common]` 走 [`Self::common_section`]；命名代理/访客段不折叠大小写。
     pub fn section(&self, name: &str) -> Option<&IniSection> {
         self.sections.iter().find(|s| s.name == name)
+    }
+
+    /// 取 `[common]` 段。
+    ///
+    /// 先精确找小写 `common`（官方 `GetSection("common")` 只认这个写法）；
+    /// 没有时再按 ASCII 大小写不敏感找 `[Common]` / `[COMMON]`（NFRP 兼容扩展）。
+    /// 两种写法同时存在时，`[common]` 是 common 段，其它大小写变体仍是普通代理段
+    /// （与官方只把精确小写 `common` 当公共段的语义一致）。
+    pub fn common_section(&self) -> Option<&IniSection> {
+        self.section("common").or_else(|| {
+            self.sections
+                .iter()
+                .find(|s| s.name.eq_ignore_ascii_case("common"))
+        })
     }
 
     /// 全部段（保序）。
@@ -171,9 +191,34 @@ impl Ini {
     }
 }
 
+/// go-ini 的 `DEFAULT` 段名（段前裸键）。
+const DEFAULT_SECTION: &str = "DEFAULT";
+
+/// go-ini `hasSurroundedQuote`：首尾是同一个引号字节，且中间不再出现该字节。
+///
+/// 注意官方**不**做 `\"` 反转义（`UnescapeValueDoubleQuotes` 默认 false）：
+/// 值里有内嵌同种引号时整串保持原样，不会剥外层引号。
+fn has_surrounded_quote(s: &str, quote: u8) -> bool {
+    let b = s.as_bytes();
+    b.len() >= 2 && b[0] == quote && b[b.len() - 1] == quote && !b[1..b.len() - 1].contains(&quote)
+}
+
+/// 对应 go-ini `readValue` 的 "Trim single and double quotes"。
+///
+/// `PreserveSurroundedQuote` 默认 false：只剥**一对**匹配的外层单/双引号。
+/// 剥完后引号内的空白原样保留（外层空白在调用方已经 trim 过）。
+fn strip_surrounded_quotes(value: &str) -> &str {
+    if has_surrounded_quote(value, b'\'') || has_surrounded_quote(value, b'"') {
+        &value[1..value.len() - 1]
+    } else {
+        value
+    }
+}
+
 /// 拆 `key = value` 或 `key : value`（以先出现的那个分隔符为准）。
 ///
-/// 值**不做行内注释剥离** —— frp 用的是 `IgnoreInlineComment: true`。
+/// 值**不做行内注释剥离** —— frp 用的是 `IgnoreInlineComment: true`；
+/// 但会像 go-ini `readValue` 一样剥掉一对外层匹配引号（`"7000"` → `7000`）。
 fn split_key_value(line: &str) -> Option<(&str, &str)> {
     let eq = line.find('=');
     let colon = line.find(':');
@@ -184,7 +229,8 @@ fn split_key_value(line: &str) -> Option<(&str, &str)> {
         (None, None) => return None,
     };
     let (k, v) = line.split_at(pos);
-    Some((k.trim(), v[1..].trim()))
+    let value = strip_surrounded_quotes(v[1..].trim());
+    Some((k.trim(), value))
 }
 
 // ---------------------------------------------------------------------------
@@ -193,20 +239,25 @@ fn split_key_value(line: &str) -> Option<(&str, &str)> {
 
 /// 这份文本是不是原版 frp 的 legacy INI 配置。
 ///
-/// 判定规则与 `pkg/config/load.go: DetectLegacyINIFormat` **完全一致**：
-/// 能被 INI 解析，且存在 `[common]` 段。
+/// 判定规则对应 `pkg/config/load.go: DetectLegacyINIFormat`：能被 INI 解析，
+/// 且存在 `[common]` 段（官方精确匹配小写；只写 `[Common]` 时官方会落入 TOML
+/// 分支并报错，NFRP 作为兼容扩展仍按 legacy 解析）。
 ///
 /// 注意官方是**先嗅探 INI、再考虑 TOML**（`LoadClientConfigResult` 里第一个分支
 /// 就是它），所以一份"恰好有 `[common]` 段"的 TOML 也会被当成 INI —— 我们保持
 /// 同样的顺序，不做"更聪明"的判断，否则两边行为会分叉。
 pub fn is_legacy_ini(text: &str) -> bool {
     parse_ini(text)
-        .map(|i| i.section("common").is_some())
+        .map(|i| i.common_section().is_some())
         .unwrap_or(false)
 }
 
 /// 解析 INI（内部入口，带游标实现）。
 pub fn parse_ini(text: &str) -> Option<Ini> {
+    // go-ini `parser.BOM()`：Windows 编辑器加的 UTF-8 BOM 不是配置内容。
+    // 不剥掉会把 `\u{feff}[common]` 当成一行无法解析的键值，整份 INI 被误判成 TOML。
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+
     let mut sections: Vec<IniSection> = Vec::new();
     let mut cur: Option<usize> = None;
 
@@ -221,16 +272,14 @@ pub fn parse_ini(text: &str) -> Option<Ini> {
             if name.is_empty() {
                 return None;
             }
-            // **段名统一小写**。
+            // **段名保留原始大小写**。
             //
-            // 官方 frp 用 `go-ini` 解析，它把段名与键名都做了 `strings.ToLower`
-            // （见 `ini.LoadSources` 的 `strings.ToLower(k)`）。而这里原先
-            // **严格区分大小写** ⇒ `[Common]`、`[RDP]` 这类写法在官方能用、
-            // 在 NFrp 会"段找不到"。
-            //
-            // 对安全的影响不是"报错"，而是**静默失效**：
-            // 段名匹配不上时那条代理**整个不被加载**，用户以为隧道开着。
-            let name = name.to_ascii_lowercase();
+            // 官方 legacy 加载用 `ini.LoadSources(LoadOptions{InsensitiveSections:
+            // false, ...})`，`SectionStrings()` / `section.Name()` 返回的就是原始
+            // 段名：`[MyProxy]` 才是代理名 `MyProxy`。旧实现把段名统一小写，导致
+            // `start = MyProxy` 匹配不上、线上注册名也变成 `myproxy`，还会把
+            // `[MyProxy]` 与 `[myproxy]` 合并成一条。这里只按**精确**段名合并重复段；
+            // `[common]` / `DEFAULT` 的特殊匹配见 `Ini::common_section` 与入口处。
             cur = Some(match sections.iter().position(|s| s.name == name) {
                 Some(i) => i,
                 None => {
@@ -249,9 +298,8 @@ pub fn parse_ini(text: &str) -> Option<Ini> {
             return None;
         }
 
-        // **键名统一小写**。
-        //
-        // 同段名那条：官方 `go-ini` 对键名也做 `strings.ToLower`。
+        // **键名统一小写**（NFRP 兼容扩展；官方 `InsensitiveKeys: false` 其实
+        // 只认 `ini` tag 里的小写键名，但 `Server_Addr` 在 NFRP 历来可用）。
         // 而这里原先严格区分大小写，于是 `admin_addr` / `Admin_Addr` /
         // `ADMIN_ADDR` 只有一种写法能生效。
         //
@@ -262,9 +310,8 @@ pub fn parse_ini(text: &str) -> Option<Ini> {
         //   形成鲜明对比 —— INI 路径既大小写敏感、又不报未知键，
         //   两个特性叠加就成了"静默失效"的温床。
         //
-        // 段名与键名现在都小写；`.truncate` 前的 `key` 已由
-        //   `split_key_value` 做过 trim。这里再做一次 `to_ascii_lowercase`
-        //   是幂等的，对已是小写的输入零影响。
+        // `.truncate` 前的 `key` 已由 `split_key_value` 做过 trim；这里再做一次
+        // `to_ascii_lowercase` 是幂等的，对已是小写的输入零影响。段名不再折小写。
         let key = raw_key.to_ascii_lowercase();
 
         // 段前内容归 DEFAULT 段（ini.v1 语义），它不会被当作代理
@@ -273,7 +320,7 @@ pub fn parse_ini(text: &str) -> Option<Ini> {
             None => {
                 let i = sections.len();
                 sections.push(IniSection {
-                    name: "default".to_string(),
+                    name: DEFAULT_SECTION.to_string(),
                     keys: Vec::new(),
                 });
                 cur = Some(i);
@@ -847,18 +894,25 @@ pub fn parse_range_numbers(range_str: &str) -> Result<Vec<i64>> {
     Ok(numbers)
 }
 
+/// 是否 `[range:...]` 模板段。与官方 `strings.HasPrefix(name, "range:")` 一样
+/// **区分大小写**：段名保留原始拼写后，`[Range:Web]` 在官方不是模板段，这里也不当模板。
+fn is_range_section_name(name: &str) -> bool {
+    name.starts_with("range:")
+}
+
 /// 展开 `[range:名字]` 模板段。
 ///
 /// 迁移自 `legacy.renderRangeProxyTemplates`：把 `local_port` / `remote_port`
 /// 的区间**按位配对**，生成 `名字_0`、`名字_1`… 这些新段（追加在文件末尾，
 /// 与官方的 `f.NewSection` 一致），原 `range:` 段本身不参与后续遍历。
+/// 前缀保留段名里的原始大小写（`[range:Web]` → `Web_0`）。
 fn expand_range_sections(ini: &Ini) -> Result<Vec<IniSection>> {
     let mut out: Vec<IniSection> = ini.sections().to_vec();
 
     for sec in ini
         .sections()
         .iter()
-        .filter(|s| s.name.starts_with("range:"))
+        .filter(|s| is_range_section_name(&s.name))
     {
         let local_raw = sec.non_empty("local_port").unwrap_or("");
         let remote_raw = sec.non_empty("remote_port").unwrap_or("");
@@ -886,7 +940,12 @@ fn expand_range_sections(ini: &Ini) -> Result<Vec<IniSection>> {
             )));
         }
 
-        let prefix = sec.name.trim_start_matches("range:").trim().to_string();
+        let prefix = sec
+            .name
+            .strip_prefix("range:")
+            .unwrap_or(&sec.name)
+            .trim()
+            .to_string();
         for i in 0..locals.len() {
             let mut t = sec.clone();
             t.name = format!("{prefix}_{i}");
@@ -910,8 +969,12 @@ pub fn legacy_client_to_value(text: &str) -> Result<Value> {
     let ini = parse_ini(text)
         .ok_or_else(|| Error::Protocol("不是合法的 ini 配置（存在无法解析的行）".to_string()))?;
     let common = ini
-        .section("common")
+        .common_section()
         .ok_or_else(|| Error::Protocol("配置里找不到 [common] 段".to_string()))?;
+    // 真正被选中的 common 段名：优先精确小写 `common`，否则是兼容扩展的
+    // `[Common]` / `[COMMON]`。`[common]` 与 `[Common]` 同时存在时只跳过前者，
+    // 后者仍是一条普通代理（与官方只把小写 `common` 当公共段一致）。
+    let common_name = common.name.clone();
 
     let mut root = toml::Table::new();
     common_section_to_table(common, &mut root)?;
@@ -923,11 +986,11 @@ pub fn legacy_client_to_value(text: &str) -> Result<Value> {
     let mut seen: HashSet<String> = HashSet::new();
 
     for sec in &sections {
-        // `DEFAULT`（段前裸键）与 `common` 不是代理；`range:` 已被展开
-        //
-        // 段名从本版起统一小写，所以这里必须用小写的
-        //   `"default"` —— 否则段前的裸键会被**当成一个代理**去加载。
-        if sec.name == "common" || sec.name == "default" || sec.name.starts_with("range:") {
+        // `DEFAULT`（段前裸键）、被选中的 common 段与 `range:` 模板不是代理。
+        if sec.name == common_name
+            || sec.name == DEFAULT_SECTION
+            || is_range_section_name(&sec.name)
+        {
             continue;
         }
 
@@ -972,7 +1035,7 @@ pub fn legacy_server_to_value(text: &str) -> Result<Value> {
     let ini = parse_ini(text)
         .ok_or_else(|| Error::Protocol("不是合法的 ini 配置（存在无法解析的行）".to_string()))?;
     let common = ini
-        .section("common")
+        .common_section()
         .ok_or_else(|| Error::Protocol("配置里找不到 [common] 段".to_string()))?;
 
     let mut root = toml::Table::new();
@@ -1152,6 +1215,8 @@ pub fn legacy_server_to_value(text: &str) -> Result<Value> {
     //
     // 漏掉这一步，老 frps.ini 里的 user-manager / port-manager 等登录、注册
     // 门禁会**静默不生效**，而 `--check` 与官方 `verify` 都仍报合法。
+    // 段名保留原始大小写后，`plugin.` 前缀与后缀都和官方 `strings.HasPrefix` /
+    // `section.Name()[len("plugin."):]` 一样区分大小写（`[Plugin.x]` 不是插件段）。
     let mut http_plugins: Vec<Value> = Vec::new();
     for sec in ini.sections() {
         let Some(suffix) = sec.name.strip_prefix("plugin.") else {
@@ -1296,45 +1361,42 @@ remote_port = 27064
 
         assert_eq!(cfg.proxies.len(), 1);
         let p = &cfg.proxies[0];
-        // 段名现在**统一小写**。
+        // 段名**保留原始大小写**。
         //
-        // 这份 INI 里写的是 `[MCCC]`，而官方 frp 用 `go-ini` 解析 ——
-        // go-ini 对段名做 `strings.ToLower`，`SectionStrings()` 返回的就是
-        // 小写名，官方 `Name: name` 于是也得到 `mccc`。
-        // ⇒ 改成小写**不是**偏离官方，而是**修正**成一个本就该一致的行为
-        //   （改之前 `[MCCC]` 在官方是 `mccc`、在 NFrp 是 `MCCC`，
-        //     同一份配置在两个实现里产生不同的代理名）。
-        assert_eq!(p.name, "mccc", "段名小写化，与官方 go-ini 一致");
+        // 这份 INI 里写的是 `[MCCC]`。官方 legacy 加载显式传
+        // `InsensitiveSections: false`，`section.Name()` 就是 `MCCC`；
+        // 官方注册到 frps 的代理名也是 `MCCC`（Round 21 实测）。
+        assert_eq!(p.name, "MCCC", "段名保留原始大小写，与官方 go-ini 一致");
         assert_eq!(p.proxy_type, "tcp");
         assert_eq!(p.local_addr, "127.0.0.1:25565");
         assert_eq!(p.remote_port, 27064);
     }
 
-    /// INI 的**段名与键名必须大小写不敏感**。
+    /// INI 的**键名大小写不敏感**（NFRP 兼容扩展），但**段名保留原始大小写**
+    /// （官方 `InsensitiveSections: false`）。
     ///
-    /// 官方 `go-ini` 对两者都做 `strings.ToLower`，而 NFrp 原先严格区分大小写
-    /// ⇒ 同一份配置在两个实现里行为不同，而且是**静默失效**
-    /// （取不到值就落到默认值，配置看起来"配了"）。
+    /// 旧实现把段名也折成小写，`[Web01]` 于是变成 `web01`：`start` / 访客
+    /// `serverName` 匹配不上，线上注册名也跟着改名（Round 21）。
     #[test]
-    fn ini_的段名与键名必须大小写不敏感() {
-        // 键名的大小写变体都要认
+    fn ini_键名大小写不敏感且段名保留原始大小写() {
+        // 键名的大小写变体都要认（官方 legacy 其实只认小写 tag，NFRP 更宽容）
         for key in ["server_addr", "Server_Addr", "SERVER_ADDR", "sErVeR_aDdR"] {
             let text = format!("[common]\n{key} = example.com\n");
             let cfg = parse_client(&text).expect("应能解析");
-            assert_eq!(
-                cfg.server_addr, "example.com",
-                "键名 {key} 必须被识别（官方 go-ini 会小写化）"
-            );
+            assert_eq!(cfg.server_addr, "example.com", "键名 {key} 必须被识别");
         }
 
-        // 段名的大小写变体都要认
+        // 段名不再折叠：`[proxy]` / `[Proxy]` / `[PROXY]` 各自保留原样。
         for sec in ["proxy", "Proxy", "PROXY"] {
             let text = format!(
                 "[common]\nserver_addr = x\n\n[{sec}]\ntype = tcp\nlocal_port = 80\nremote_port = 8080\n"
             );
             let cfg = parse_client(&text).expect("应能解析");
             assert_eq!(cfg.proxies.len(), 1, "段 [{sec}] 必须被识别为一条代理");
-            assert_eq!(cfg.proxies[0].name, "proxy", "代理名统一小写");
+            assert_eq!(
+                cfg.proxies[0].name, sec,
+                "段 [{sec}] 的代理名必须保留原始大小写"
+            );
         }
 
         // 安全键的拼写变体：`tls_enable` 写错大小写时原先会静默走默认值
@@ -1342,7 +1404,7 @@ remote_port = 27064
         let cfg = parse_client(text).expect("应能解析");
         assert!(cfg.tls_enable, "TLS_Enable 必须等同于 tls_enable");
 
-        // 反向：段前的裸键仍归 default 段、**不得**被当成代理
+        // 反向：段前的裸键仍归 `DEFAULT` 段、**不得**被当成代理
         //
         // 注意 `[common]` 仍要写全（server_addr 从它读），裸键那份只是
         // 用来验证"不会被当成一条代理"。
@@ -1354,18 +1416,236 @@ remote_port = 27064
             cfg.proxies.iter().map(|p| &p.name).collect::<Vec<_>>()
         );
 
-        // 大小写不敏感的核心价值：**同一份配置在官方与 NFrp 上行为一致**。
-        //   下面这份是"大小写混写"的真实样子，必须完整可用。
-        let mixed = "[Common]\nServer_Addr = frp.example.com\nServer_Port = 7000\nLogin_Fail_Exit = false\n\n[Web01]\nTYPE = tcp\nLocal_IP = 127.0.0.1\nLocal_Port = 80\nRemote_Port = 8080\n";
+        // 键名可混写，但代理名仍按 `[Web01]` 的原始拼写保留。
+        let mixed = "[common]\nServer_Addr = frp.example.com\nServer_Port = 7000\nLogin_Fail_Exit = false\n\n[Web01]\nTYPE = tcp\nLocal_IP = 127.0.0.1\nLocal_Port = 80\nRemote_Port = 8080\n";
         let cfg = parse_client(mixed).expect("混写大小写的配置必须能解析");
         assert_eq!(cfg.server_addr, "frp.example.com");
         assert_eq!(cfg.server_port, 7000);
         assert!(!cfg.login_fail_exit);
         assert_eq!(cfg.proxies.len(), 1);
-        assert_eq!(cfg.proxies[0].name, "web01");
+        assert_eq!(cfg.proxies[0].name, "Web01");
         assert_eq!(cfg.proxies[0].proxy_type, "tcp");
         assert_eq!(cfg.proxies[0].local_addr, "127.0.0.1:80");
         assert_eq!(cfg.proxies[0].remote_port, 8080);
+    }
+
+    /// `[Common]` 仅作为 NFRP 兼容扩展保留：官方 `GetSection("common")` 精确
+    /// 匹配小写，只写 `[Common]` 时官方会走 TOML 分支并报错；NFRP 没有小写
+    /// `[common]` 时仍把它当公共段。两种写法同时存在时，`[common]` 才是公共段，
+    /// `[Common]` 按官方语义是一条普通代理，不能一并吞掉。
+    #[test]
+    fn ini_common_段兼容大小写但优先精确小写() {
+        // 只有 `[Common]`：兼容扩展仍按 legacy 解析。
+        let only_upper = "[Common]\nServer_Addr = 127.0.0.1\nServer_Port = 7000\n";
+        assert!(is_legacy_ini(only_upper));
+        let cfg = parse_client(only_upper).expect("仅 [Common] 的配置应能解析");
+        assert_eq!(cfg.server_port, 7000);
+        assert!(cfg.proxies.is_empty());
+
+        // 两者同时存在：小写 `[common]` 提供公共配置，`[Common]` 是名为 Common
+        // 的代理（它自己的 `server_addr` 等键不影响公共段）。
+        let both = "[common]\nserver_addr = 127.0.0.1\nserver_port = 7000\n\n[Common]\nserver_addr = 10.0.0.1\nserver_port = 9999\ntype = tcp\nlocal_ip = 127.0.0.1\nlocal_port = 80\nremote_port = 8080\n";
+        let cfg = parse_client(both).expect("[common] + [Common] 应能解析");
+        assert_eq!(cfg.server_addr, "127.0.0.1");
+        assert_eq!(cfg.server_port, 7000);
+        assert_eq!(cfg.proxies.len(), 1);
+        assert_eq!(cfg.proxies[0].name, "Common");
+        assert_eq!(cfg.proxies[0].remote_port, 8080);
+
+        // `DEFAULT` 仍被跳过；小写 `[default]` 在官方不是默认段，而是普通代理名。
+        let default_case = "[common]\nserver_addr = x\n\n[DEFAULT]\ntype = tcp\nlocal_port = 1\n\n[default]\ntype = tcp\nlocal_port = 2\nremote_port = 8080\n";
+        let cfg = parse_client(default_case).expect("[default] 作为代理名应能解析");
+        assert_eq!(
+            cfg.proxies
+                .iter()
+                .map(|p| p.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["default"]
+        );
+    }
+
+    /// Round 21：`[MyProxy]` 的原始段名必须一路保留到 `start` 匹配与线路报文
+    /// （`NewProxy.proxy_name`）。`start` / `serverName` 与官方一样区分大小写。
+    #[test]
+    fn ini_混合大小写代理名_start_精确匹配且线上名保留() {
+        use crate::frp::msg::NewProxy;
+
+        let start_exact = "[common]\nserver_addr = 127.0.0.1\nserver_port = 7000\nstart = MyProxy\n\n[MyProxy]\ntype = tcp\nlocal_ip = 127.0.0.1\nlocal_port = 80\nremote_port = 18080\n\n[drop]\ntype = tcp\nlocal_port = 81\nremote_port = 18081\n";
+        let cfg = parse_client(start_exact).expect("混合大小写代理名 + start 应能解析");
+        assert_eq!(cfg.start, vec!["MyProxy".to_string()]);
+        assert_eq!(cfg.proxies.len(), 1, "start = MyProxy 必须选中 [MyProxy]");
+        assert_eq!(cfg.proxies[0].name, "MyProxy");
+        // 不设 user 时线上名就是代理名；设 user 时按官方规则拼 `{user}.{name}`，
+        // 大小写不能被折掉。
+        assert_eq!(
+            NewProxy::from_config(&cfg.proxies[0], "").proxy_name,
+            "MyProxy"
+        );
+        assert_eq!(
+            NewProxy::from_config(&cfg.proxies[0], "alice").proxy_name,
+            "alice.MyProxy"
+        );
+
+        // `start` 区分大小写：小写 `myproxy` 匹配不到 `[MyProxy]`（官方同样如此）。
+        let start_lower = start_exact.replace("start = MyProxy", "start = myproxy");
+        let cfg = parse_client(&start_lower).expect("start 大小写不匹配也应能解析");
+        assert!(
+            cfg.proxies.is_empty(),
+            "start = myproxy 不应匹配 [MyProxy]（官方按原始段名精确匹配）"
+        );
+
+        // 不写 start：`[MyProxy]` 与 `[myproxy]` 是两个独立代理，不能合并成一个。
+        let both_cases = "[common]\nserver_addr = x\n\n[MyProxy]\ntype = tcp\nlocal_port = 80\nremote_port = 18080\n\n[myproxy]\ntype = tcp\nlocal_port = 81\nremote_port = 18081\n";
+        let cfg = parse_client(both_cases).expect("大小写不同的两个代理段应能解析");
+        assert_eq!(
+            cfg.proxies
+                .iter()
+                .map(|p| p.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["MyProxy", "myproxy"]
+        );
+        assert_eq!(cfg.proxies[0].remote_port, 18080);
+        assert_eq!(cfg.proxies[1].remote_port, 18081);
+
+        // 访客名与 `serverName` 同样保留原始大小写，`start` 精确匹配。
+        let visitor = "[common]\nserver_addr = x\nstart = MyVisitor,MyProxy\n\n[MyVisitor]\ntype = stcp\nrole = visitor\nserver_name = MyProxy\nbind_port = 9001\n\n[MyProxy]\ntype = stcp\nsk = s\n";
+        let cfg = parse_client(visitor).expect("混合大小写访客 + start 应能解析");
+        assert_eq!(cfg.proxies.len(), 1);
+        assert_eq!(cfg.proxies[0].name, "MyProxy");
+        assert_eq!(cfg.visitors.len(), 1);
+        assert_eq!(cfg.visitors[0].name, "MyVisitor");
+        assert_eq!(
+            cfg.visitors[0].server_name, "MyProxy",
+            "访客 serverName 必须保留 provider 的原始大小写"
+        );
+    }
+
+    /// 混合大小写代理名经过 `enabled` 过滤后仍保持原名；被禁用的条目照常移除。
+    ///
+    /// 说明：官方 legacy `BaseProxyConf` 没有 `enabled` 字段，NFRP 的 legacy
+    /// 转换也未映射它（两者行为一致）；这里验证的是公共过滤路径不会把名字改小写。
+    #[test]
+    fn ini_混合大小写名字经过_enabled_过滤保持原名() {
+        let mut cfg = parse_client(
+            "[common]\nserver_addr = x\n\n[MyProxy]\ntype = tcp\nlocal_port = 80\nremote_port = 8080\n",
+        )
+        .expect("应能解析");
+        assert_eq!(cfg.proxies.len(), 1);
+        assert_eq!(cfg.proxies[0].name, "MyProxy");
+        assert_eq!(cfg.proxies[0].enabled, None);
+
+        cfg.apply_enabled_filter();
+        assert_eq!(cfg.proxies.len(), 1);
+        assert_eq!(cfg.proxies[0].name, "MyProxy", "enabled 过滤不得改动代理名");
+
+        cfg.proxies[0].enabled = Some(false);
+        cfg.apply_enabled_filter();
+        assert!(cfg.proxies.is_empty(), "enabled=false 的代理应被移除");
+    }
+
+    /// `[range:Web]` 展开出的 `Web_0` / `Web_1` 也保留原始大小写，`start` 精确匹配。
+    #[test]
+    fn ini_range_展开的名字保留原始大小写() {
+        let raw = "[common]\nserver_addr = x\nstart = Web_0\n\n[range:Web]\ntype = tcp\nlocal_port = 8000-8001\nremote_port = 6000-6001\n";
+        let cfg = parse_client(raw).expect("混合大小写 range 名应能解析");
+        assert_eq!(
+            cfg.proxies
+                .iter()
+                .map(|p| p.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Web_0"],
+            "range 前缀保留大小写，start 精确匹配 Web_0"
+        );
+        assert_eq!(cfg.proxies[0].remote_port, 6000);
+
+        // 官方只看精确小写 `range:`：`[Range:Web]` 是普通代理名，不展开。
+        let not_range = "[common]\nserver_addr = x\n\n[Range:Web]\ntype = tcp\nlocal_port = 8000\nremote_port = 6000\n";
+        let cfg = parse_client(not_range).expect("非小写 range: 段按普通代理解析");
+        assert_eq!(cfg.proxies.len(), 1);
+        assert_eq!(cfg.proxies[0].name, "Range:Web");
+    }
+
+    /// Round 21（config-template-legacy）：go-ini `readValue` 会剥掉一对外层
+    /// 匹配的单/双引号（`PreserveSurroundedQuote` 默认 false），再交给类型转换。
+    /// 引号内的字符串/整数/布尔/列表都要按官方行为生效。
+    #[test]
+    fn ini_值的一对外层引号按_go_ini_规则剥掉() {
+        let raw = r#"[common]
+server_addr = "127.0.0.1"
+server_port = "7000"
+tls_enable = "true"
+token = "s3cr3t"
+start = "MyProxy"
+
+[MyProxy]
+type = "http"
+local_ip = "127.0.0.1"
+local_port = "80"
+remote_port = "8080"
+custom_domains = "a.example.com, b.example.com"
+"#;
+        let cfg = parse_client(raw).expect("带外层引号的 legacy INI 应能解析");
+        assert_eq!(cfg.server_addr, "127.0.0.1");
+        assert_eq!(cfg.server_port, 7000);
+        assert!(
+            cfg.tls_enable,
+            "tls_enable = \"true\" 应等价于 tls_enable = true"
+        );
+        assert_eq!(cfg.effective_token(), "s3cr3t");
+        assert_eq!(cfg.start, vec!["MyProxy".to_string()]);
+        assert_eq!(cfg.proxies.len(), 1);
+        assert_eq!(cfg.proxies[0].name, "MyProxy");
+        assert_eq!(cfg.proxies[0].local_addr, "127.0.0.1:80");
+        assert_eq!(cfg.proxies[0].remote_port, 8080);
+        assert_eq!(
+            cfg.proxies[0].custom_domains,
+            vec!["a.example.com".to_string(), "b.example.com".to_string()]
+        );
+
+        // 单引号同样剥；引号里的 `=`、`:`、空格按 go-ini 语义保留。
+        let ini = parse_ini("[common]\ntoken = 's3cr3t'\nuser = \" a=b:c \"\nplugin = \"\"\n")
+            .expect("引号边界值应能解析");
+        let common = ini.section("common").expect("common");
+        assert_eq!(common.get("token"), Some("s3cr3t"));
+        assert_eq!(common.get("user"), Some(" a=b:c "));
+        assert_eq!(common.get("plugin"), Some(""));
+
+        // 官方不剥不匹配/内嵌同种引号的值：保持字面量（含外层引号）。
+        let cases = [
+            ("token = \"a\"b\"", "\"a\"b\""),
+            ("token = \"abc'", "\"abc'"),
+            ("token = 'abc\"", "'abc\""),
+            ("token = \"", "\""),
+            ("token = \"a\\\"b\"", "\"a\\\"b\""),
+        ];
+        for (line, expected) in cases {
+            let ini = parse_ini(&format!("[common]\n{line}\n")).expect("应能解析");
+            assert_eq!(
+                ini.section("common").unwrap().get("token"),
+                Some(expected),
+                "非法/内嵌引号的值应保持字面量：{line}"
+            );
+        }
+    }
+
+    /// Round 21（config-template-legacy）：go-ini `parser.BOM()` 会吃掉 UTF-8 BOM；
+    /// 否则 `\u{feff}[common]` 嗅探不到，整份 legacy 配置会掉进 TOML 报错。
+    #[test]
+    fn ini_带_utf8_bom_的配置仍按_legacy_解析() {
+        let text = "\u{feff}[common]\nserver_addr = \"127.0.0.1\"\nserver_port = \"7000\"\n\n[MyProxy]\ntype = tcp\nlocal_port = 80\nremote_port = 8080\n";
+        assert!(
+            is_legacy_ini(text),
+            "带 BOM 且含 [common] 的文本应按 legacy 嗅探"
+        );
+        let cfg = parse_client(text).expect("带 BOM 的 legacy 配置应能解析");
+        assert_eq!(cfg.server_addr, "127.0.0.1");
+        assert_eq!(cfg.server_port, 7000);
+        assert_eq!(cfg.proxies.len(), 1);
+        assert_eq!(cfg.proxies[0].name, "MyProxy");
+
+        let srv = parse_server("\u{feff}[common]\nbind_port = \"7000\"\n")
+            .expect("带 BOM 的 frps.ini 应能解析");
+        assert_eq!(srv.bind_port, Some(7000));
     }
 
     /// 关键默认值：INI 不写 `tls_enable` 时，官方 frpc 是**开 TLS** 的
