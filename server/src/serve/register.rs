@@ -10,8 +10,9 @@
 //! 端口 accept 循环每轮只读安全上下文与 nlink（短锁），不持有跨 await 的锁。
 //!
 //! 不变量：代理名 / 端口 / 域名在注册成功后由 `ClientState` 唯一持有，
-//! `close_proxy_by_name` 是唯一的回收写者；`PortClaim::Fresh` 才 bind，
-//! `Joined` 只复用已有监听器。
+//! `close_proxy_by_name` 是唯一的回收写者；TCP 端口组的监听器通常由
+//! `PortClaim::Fresh` 成员 bind 后交给端口托管，监听器尚未就绪时加入的
+//! `Joined` 成员会补 bind。任何成员返回成功前，端口组必须已有监听器。
 
 use std::{
     future::Future,
@@ -477,8 +478,10 @@ async fn register_tcp(
         } else {
             requested_port
         };
-        // group 共享端口时**只有第一个成员**能 bind，后来者直接复用已有监听器：
-        // 再 bind 一次必然是 `Address already in use`，组里就永远只剩一个后端。
+        // group 共享端口时通常只有第一个成员 bind，后来者直接复用已有监听器。
+        // 但 `Joined` 只代表进了成员表：`Fresh` 成员还在 bind（甚至已经失败）
+        // 时 `handle` 仍为 `None`，这时加入的成员必须自己补 bind；否则
+        // `Fresh` 失败后组里只剩没有监听器的 `Joined` 成员（详见下方）。
         let claim = match registry.reserve_port(
             PortProtocol::Tcp,
             remote_port,
@@ -508,7 +511,20 @@ async fn register_tcp(
             }
         };
 
-        if claim == PortClaim::Fresh {
+        // `Joined` 不能直接当“监听器已在运行”：`PortGroup` 在 `reserve_port`
+        // 时就建立了，而监听器要等 `Fresh` 成员 resolve → bind → attach 之后
+        // 才存在。若 `Fresh` 的 bind 失败（例如端口被外部进程占着，重试 500ms
+        // 后放弃），它只摘掉自己；此时组里若只剩 `Joined` 成员，`handle` 永远
+        // 是 `None` —— 客户端却已收到“注册成功”，端口被占着却没人监听。
+        //
+        // 对齐官方 `TCPGroup.Listen`：`len(tg.lns) == 0` 时由当前成员去
+        // `net.Listen`，有监听器后其余成员才只加入共享。所以监听器未就绪
+        // （`Fresh`，或 `handle == None` 的 `Joined`）时都实际尝试 bind：
+        // 绑定成功就由这个成员 attach；若别的成员抢先挂上监听器，则改按
+        // `Joined` 复用（`bind_tcp_or_join` 返回 `AlreadyListening`）。
+        let listener_pending = claim == PortClaim::Fresh
+            || !registry.has_listener(PortProtocol::Tcp, remote_port, client, &m.proxy_name);
+        if listener_pending {
             let addr = match util::resolve_addr(&format!("{proxy_host}:{remote_port}")).await {
                 Ok(a) => a,
                 Err(e) => {
@@ -538,13 +554,25 @@ async fn register_tcp(
                 registry.release_port(PortProtocol::Tcp, remote_port, client, &m.proxy_name);
                 anyhow::bail!("客户端已停止或已被替换，代理注册已取消");
             }
-            let bind_retries = if requested_port != 0 {
+            // `Joined` 的监听器可能由正在 bind 的 `Fresh` 成员马上挂上；即便
+            // 端口本来只是自动候选（`requested_port == 0`），也给同样的重试
+            // 窗口去确认监听器出现，而不是立刻把它当冲突换端口。
+            let bind_retries = if requested_port != 0 || claim == PortClaim::Joined {
                 PORT_REBIND_RETRIES
             } else {
                 0
             };
-            let listener = match bind_tcp_with_retry(addr, bind_retries).await {
-                Ok(l) => l,
+            let binding = match bind_tcp_or_join(
+                addr,
+                bind_retries,
+                registry,
+                remote_port,
+                client,
+                &m.proxy_name,
+            )
+            .await
+            {
+                Ok(b) => b,
                 Err(e) => {
                     registry.release_port(PortProtocol::Tcp, remote_port, client, &m.proxy_name);
                     if requested_port == 0 && tried.len() < 32 {
@@ -567,19 +595,22 @@ async fn register_tcp(
                     ));
                 }
             };
-            // bind 也是 await，再查一次；此时监听器已在本地绑定，回滚直接
-            // drop（关掉 socket），不能 spawn 出去。
-            if client_gone(client) {
-                drop(listener);
-                registry.release_port(PortProtocol::Tcp, remote_port, client, &m.proxy_name);
-                anyhow::bail!("客户端已停止或已被替换，代理注册已取消");
-            }
-            // 监听器交给**端口**（而不是这个客户端）托管：组里其他成员还在时，
-            // 创建者掉线不该把端口一起带走。若端口组在这最后一段窗口里也被
-            // 回收，helper 会 abort 并等刚 spawn 的监听任务退出。
-            if !spawn_tcp_listener(listener, remote_port, registry, client, &m.proxy_name).await {
-                registry.release_port(PortProtocol::Tcp, remote_port, client, &m.proxy_name);
-                anyhow::bail!("端口 {remote_port} 的占位在绑定期间已被回收，代理注册已取消");
+            if let TcpBindOutcome::Bound(listener) = binding {
+                // bind 也是 await，再查一次；此时监听器已在本地绑定，回滚直接
+                // drop（关掉 socket），不能 spawn 出去。
+                if client_gone(client) {
+                    drop(listener);
+                    registry.release_port(PortProtocol::Tcp, remote_port, client, &m.proxy_name);
+                    anyhow::bail!("客户端已停止或已被替换，代理注册已取消");
+                }
+                // 监听器交给**端口**（而不是这个客户端）托管：组里其他成员还在时，
+                // 创建者掉线不该把端口一起带走。若端口组在这最后一段窗口里也被
+                // 回收，helper 会 abort 并等刚 spawn 的监听任务退出。
+                if !spawn_tcp_listener(listener, remote_port, registry, client, &m.proxy_name).await
+                {
+                    registry.release_port(PortProtocol::Tcp, remote_port, client, &m.proxy_name);
+                    anyhow::bail!("端口 {remote_port} 的占位在绑定期间已被回收，代理注册已取消");
+                }
             }
         }
 
@@ -679,26 +710,58 @@ fn anyhow_is_addr_in_use(err: &anyhow::Error) -> bool {
         .any(is_addr_in_use)
 }
 
-/// 绑定 TCP 监听器，遇到 `AddrInUse` 时短暂重试（旧 listener abort 后等待
-/// 它真正退出；正常新端口第一次就成功，不增加延迟）。
-async fn bind_tcp_with_retry(
+/// TCP 端口组取得监听器的结果。
+enum TcpBindOutcome {
+    /// 当前成员 bind 成功；调用方要 spawn accept 循环并 `attach_listener`。
+    Bound(TcpListener),
+    /// bind 期间别的成员已经挂上了监听器，当前成员按 `Joined` 复用即可。
+    AlreadyListening,
+}
+
+/// 为 TCP 端口组取得监听器：自己 bind，或确认别的成员已经挂上。
+///
+/// 正常由 `Fresh` 成员绑定；但 `Joined` 到达时监听器可能还没 attach
+/// （`Fresh` 正在 [`PORT_REBIND_RETRIES`] 的重试窗口里，或已经 bind 失败
+/// 退出）。这时当前成员也走 bind 路径 —— 成功了就由它接管监听器，失败则
+/// 由调用方回滚并返回错误，绝不能让 `Joined` 在 `handle == None` 时直接
+/// 报成功（官方 `TCPGroup.Listen` 也是在 `len(tg.lns) == 0` 时自己 bind）。
+///
+/// 遇到 `AddrInUse` 时短暂重试（旧 listener abort 后等待它真正退出）。
+/// 每轮重试前先看监听器是否已就绪：另一个成员可能刚 bind + attach 成功，
+/// 此时返回 [`TcpBindOutcome::AlreadyListening`]，不必白等满整个重试窗口。
+async fn bind_tcp_or_join(
     addr: std::net::SocketAddr,
     retries: u32,
-) -> std::io::Result<TcpListener> {
+    registry: &Registry,
+    remote_port: u16,
+    client: &Arc<ClientState>,
+    proxy_name: &str,
+) -> std::io::Result<TcpBindOutcome> {
     let mut attempt = 0u32;
     loop {
+        if registry.has_listener(PortProtocol::Tcp, remote_port, client, proxy_name) {
+            return Ok(TcpBindOutcome::AlreadyListening);
+        }
         match TcpListener::bind(addr).await {
-            Ok(listener) => return Ok(listener),
+            Ok(listener) => return Ok(TcpBindOutcome::Bound(listener)),
             Err(e) if is_addr_in_use(&e) && attempt < retries => {
                 attempt += 1;
                 tokio::time::sleep(PORT_REBIND_BACKOFF).await;
             }
-            Err(e) => return Err(e),
+            Err(e) => {
+                // 最后一次尝试失败时，别的成员可能刚好在这期间 bind + attach
+                // 成功（我们撞上的是它已经绑好的端口）；这种“失败”应按
+                // Joined 复用，而不是把已经活着的组员判死。
+                if registry.has_listener(PortProtocol::Tcp, remote_port, client, proxy_name) {
+                    return Ok(TcpBindOutcome::AlreadyListening);
+                }
+                return Err(e);
+            }
         }
     }
 }
 
-/// 绑定 UDP socket，遇到 `AddrInUse` 时短暂重试（同 [`bind_tcp_with_retry`]）。
+/// 绑定 UDP socket，遇到 `AddrInUse` 时短暂重试（同 [`bind_tcp_or_join`]）。
 async fn bind_udp_with_retry(
     proxy_host: &str,
     port: u16,
@@ -2598,5 +2661,177 @@ mod tests {
                 .run_id(),
             new.run_id()
         );
+    }
+
+    // ---- Round 21：TCP group 监听器未就绪时 Joined 不能直接报成功 ----
+
+    fn group_tcp_proxy(name: &str, port: u16) -> NewProxy {
+        NewProxy {
+            proxy_name: name.into(),
+            proxy_type: "tcp".into(),
+            remote_port: port,
+            group: "grp".into(),
+            group_key: "k".into(),
+            ..Default::default()
+        }
+    }
+
+    async fn wait_tcp_group_members(registry: &Registry, port: u16, want: usize) {
+        timeout(Duration::from_secs(3), async {
+            while registry.backend_count(PortProtocol::Tcp, port) != want {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("等待端口 {port} 的组成员数达到 {want} 超时"));
+    }
+
+    /// Round 21：`Fresh` 的 bind 失败后，`Joined` 成员不能留下一个
+    /// `handle == None` 的端口组却已向客户端回了“注册成功”。
+    ///
+    /// 外部占位者让 `ga`（Fresh）的 OS bind 在 20 × 25ms 重试后失败；`gb`
+    /// 在重试窗口内以 Joined 加入。旧实现在加入成员表时就立刻成功，`ga`
+    /// 失败只摘掉自己 ⇒ 端口仍被 `gb` 占着，但没有任何监听器，外部占位
+    /// 释放后连接被拒。修复后 `gb` 发现监听器未就绪会自己尝试 bind，
+    /// 失败则回滚并返回错误。成功返回前端口组一定有监听器。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn tcp_group_joined_member_does_not_succeed_when_fresh_bind_fails() {
+        let _auto_port_guard = AUTO_PORT_BIND_LOCK.lock().await;
+        let (port, _) = free_auto_port_pair(PortProtocol::Tcp);
+        let holder = std::net::TcpListener::bind(("127.0.0.1", port)).expect("外部占位目标端口");
+        let cfg = bound_config(&port.to_string());
+        let registry = Arc::new(Registry::unlimited());
+        let a = test_client_with_run(&registry, "alice", "run-group-bind-a", Limit::unlimited());
+        let b = test_client_with_run(&registry, "alice", "run-group-bind-b", Limit::unlimited());
+
+        let task_a = tokio::spawn({
+            let (cfg, registry, a) = (cfg.clone(), registry.clone(), a.clone());
+            async move { register_proxy(&cfg, &registry, &a, &group_tcp_proxy("ga", port)).await }
+        });
+        wait_tcp_group_members(&registry, port, 1).await;
+        let task_b = tokio::spawn({
+            let (cfg, registry, b) = (cfg.clone(), registry.clone(), b.clone());
+            async move { register_proxy(&cfg, &registry, &b, &group_tcp_proxy("gb", port)).await }
+        });
+        wait_tcp_group_members(&registry, port, 2).await;
+
+        let ra = timeout(Duration::from_secs(3), task_a)
+            .await
+            .expect("ga 注册不得挂起")
+            .expect("ga task");
+        let rb = timeout(Duration::from_secs(3), task_b)
+            .await
+            .expect("gb 注册不得挂起")
+            .expect("gb task");
+
+        let ea = ra.expect_err("外部占位未释放，ga 的 Fresh bind 应失败");
+        let eb = rb.expect_err(
+            "监听器未就绪时 Joined 不能直接报成功（旧实现会 Ok，留下 handle=None 的空组）",
+        );
+        assert!(
+            ea.to_string().contains("监听"),
+            "ga 错误应说明监听失败：{ea}"
+        );
+        assert!(
+            eb.to_string().contains("监听"),
+            "gb 错误应说明监听失败：{eb}"
+        );
+        assert!(
+            registry.reserved_ports().is_empty(),
+            "两个成员都失败后端口组必须回滚：{:?}",
+            registry.reserved_ports()
+        );
+        assert_eq!(registry.backend_count(PortProtocol::Tcp, port), 0);
+        assert_eq!(a.proxy_count(), 0, "ga 失败后不得留下代理记录");
+        assert_eq!(b.proxy_count(), 0, "gb 失败后不得留下代理记录");
+
+        // 外部占位释放后端口应可重新绑定：没有遗留“空占位”或孤儿监听器。
+        drop(holder);
+        let probe = TcpListener::bind(("127.0.0.1", port))
+            .await
+            .expect("回滚后端口应可重新绑定");
+        drop(probe);
+    }
+
+    /// Round 21：`Fresh` 还在 bind 重试窗口、`Joined` 已加入时释放外部占位，
+    /// 组必须由其中一个成员补上监听器（官方 `TCPGroup.Listen` 同样在
+    /// `len(tg.lns) == 0` 时由当前成员 bind），而不是 `Fresh` 失败后剩下
+    /// 一个无人监听的 `Joined` 端口组。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn tcp_group_join_promotes_a_listener_when_fresh_bind_stalls_then_frees() {
+        let _auto_port_guard = AUTO_PORT_BIND_LOCK.lock().await;
+        let (port, _) = free_auto_port_pair(PortProtocol::Tcp);
+        let holder = std::net::TcpListener::bind(("127.0.0.1", port)).expect("外部占位目标端口");
+        let cfg = bound_config(&port.to_string());
+        let registry = Arc::new(Registry::unlimited());
+        let a = test_client_with_run(
+            &registry,
+            "alice",
+            "run-group-promote-a",
+            Limit::unlimited(),
+        );
+        let b = test_client_with_run(
+            &registry,
+            "alice",
+            "run-group-promote-b",
+            Limit::unlimited(),
+        );
+
+        let task_a = tokio::spawn({
+            let (cfg, registry, a) = (cfg.clone(), registry.clone(), a.clone());
+            async move { register_proxy(&cfg, &registry, &a, &group_tcp_proxy("ga", port)).await }
+        });
+        wait_tcp_group_members(&registry, port, 1).await;
+        let task_b = tokio::spawn({
+            let (cfg, registry, b) = (cfg.clone(), registry.clone(), b.clone());
+            async move { register_proxy(&cfg, &registry, &b, &group_tcp_proxy("gb", port)).await }
+        });
+        wait_tcp_group_members(&registry, port, 2).await;
+
+        // 此时 ga 还在 500ms bind 重试窗口里，gb 已加入但 handle 仍为 None；
+        // 释放外部占位，让其中某个成员补绑成功。
+        drop(holder);
+
+        let ra = timeout(Duration::from_secs(3), task_a)
+            .await
+            .expect("ga 注册不得挂起")
+            .expect("ga task");
+        let rb = timeout(Duration::from_secs(3), task_b)
+            .await
+            .expect("gb 注册不得挂起")
+            .expect("gb task");
+        let oa = ra.expect("Fresh 成员或 Joined 成员应补绑成功，而不是双双失败");
+        let ob = rb.expect("后到的成员应复用刚挂上的监听器，而不是报 AddrInUse");
+        assert_eq!(oa.remote_addr, format!("127.0.0.1:{port}"));
+        assert_eq!(ob.remote_addr, format!("127.0.0.1:{port}"));
+        assert!(a.has_proxy("ga") && b.has_proxy("gb"));
+        assert_eq!(registry.backend_count(PortProtocol::Tcp, port), 2);
+        assert!(
+            registry.has_listener(PortProtocol::Tcp, port, &a, "ga"),
+            "ga 成功返回前端口组必须已有监听器"
+        );
+        assert!(
+            registry.has_listener(PortProtocol::Tcp, port, &b, "gb"),
+            "gb 成功返回前端口组必须已有监听器"
+        );
+
+        // 端到端确认监听器真的在 accept：旧实现中 gb 提前报成功、ga 失败
+        // 后组里 handle 仍是 None，这里 connect 会 refused。
+        let stream = timeout(
+            Duration::from_secs(2),
+            tokio::net::TcpStream::connect(("127.0.0.1", port)),
+        )
+        .await
+        .expect("连接监听端口超时")
+        .expect("成功返回的代理端口必须真的可连接");
+        drop(stream);
+
+        // 收尾：释放两个成员并等监听任务退出，避免给后续测试留下占位。
+        let mut teardown = registry.release_ports_of_teardown(&a);
+        teardown.extend(registry.release_ports_of_teardown(&b));
+        for handle in teardown {
+            let _ = handle.await;
+        }
+        assert!(registry.reserved_ports().is_empty());
     }
 }

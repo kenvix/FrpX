@@ -1034,7 +1034,8 @@ impl Registry {
     /// 混入他人的负载均衡组、分走该端口的流量份额（跨租户流量劫持）。
     /// 官方的 `TCPGroup.Listen` 在加入分支上做同样的校验。
     ///
-    /// 返回值决定调用方要不要 bind 监听器 —— 见 [`PortClaim`]。
+    /// 返回值决定调用方要不要 bind 监听器 —— 见 [`PortClaim`]；`Joined`
+    /// 仍需用 [`Self::has_listener`] 确认监听器是否真的就绪。
     pub fn reserve_port(
         &self,
         proto: PortProtocol,
@@ -1127,8 +1128,10 @@ impl Registry {
 
     /// 把某个端口的监听器交给注册表托管。
     ///
-    /// 调用方（`register_tcp` / `register_udp`）在 `PortClaim::Fresh` 的路径上
-    /// bind 成功后调它。之后监听器的存活就只跟"端口还有没有后端"有关，
+    /// 调用方（`register_tcp` / `register_udp`）在 bind 成功后调它；TCP 端口
+    /// 组的监听器通常由 `Fresh` 成员绑定，但监听器尚未就绪时加入的 `Joined`
+    /// 成员也会补 bind 并调用这里（见 [`Self::has_listener`]）。之后监听器的
+    /// 存活就只跟"端口还有没有后端"有关，
     /// 与创建它的那个客户端是否掉线无关。
     ///
     /// 返回 `Err(handle)` 表示该端口上已经**没有这条代理的占位**：`cleanup_client`
@@ -1161,6 +1164,31 @@ impl Registry {
         }
         pg.handle = Some(handle);
         Ok(())
+    }
+
+    /// 该端口组当前是否已有托管中的监听器，并且 `(client, proxy_name)` 仍是成员。
+    ///
+    /// `reserve_port` 在 `Fresh` 成员 resolve / bind / `attach_listener` 之前
+    /// 就已经建立了 `PortGroup`。这段窗口里 `handle` 还是 `None` —— 此时返回
+    /// `Joined` 的调用方不能直接复用一个尚不存在的监听器：`Fresh` 的 bind 一旦
+    /// 失败，它只会摘掉自己，组里剩下的 `Joined` 成员就永远没人负责监听。
+    /// `register_tcp` 用它判断“监听器是否真的就绪”，未就绪则自己补 bind
+    /// （对齐官方 `TCPGroup.Listen` 的 `len(tg.lns) == 0` 分支）。
+    pub fn has_listener(
+        &self,
+        proto: PortProtocol,
+        port: u16,
+        client: &Arc<ClientState>,
+        proxy_name: &str,
+    ) -> bool {
+        let g = self.ports.lock().unwrap_or_else(|e| e.into_inner());
+        g.get(&(proto, port)).is_some_and(|pg| {
+            pg.handle.is_some()
+                && pg
+                    .members
+                    .iter()
+                    .any(|b| same_client(&b.client, client) && b.proxy_name == proxy_name)
+        })
     }
 
     /// `remotePort = 0` 时按 `allowPorts` / RBAC 角色端口范围选择一个尚未被
@@ -1601,10 +1629,16 @@ pub enum PortClaim {
     /// 这个端口之前没人占：调用方**必须**去 bind 监听器，再交回
     /// [`Registry::attach_listener`]。
     Fresh,
-    /// 加入了已存在的 group：监听器已经在跑了，**不要再 bind**。
+    /// 加入了已存在的 group：通常监听器已经在跑了，**不要再 bind**。
     ///
     /// 再 bind 一次必然返回 `Address already in use`，于是组里永远只有
     /// 第一个成员能成为后端 —— 那正是"配了 group 却完全不负载均衡"的根因。
+    ///
+    /// 但 `Joined` 只表示成员表里加了一条，**不保证监听器已经 attach**：
+    /// `Fresh` 成员还要 resolve / bind / [`Registry::attach_listener`]。这段
+    /// 窗口里 `PortGroup::handle` 仍是 `None`；调用方须先用
+    /// [`Registry::has_listener`] 确认监听器就绪，未就绪则自己补 bind（或失败
+    /// 回滚），不能拿 `Joined` 直接回客户端“注册成功”。
     Joined,
 }
 
@@ -1692,6 +1726,9 @@ struct PortGroup {
     ///
     /// 归**端口**所有而不是归某个客户端：组里还有别的成员时，
     /// 创建监听器的那个成员掉线不能把整个端口一起带走。
+    /// `handle == None` 表示端口组已经建立、但监听器尚未 attach（`Fresh`
+    /// 成员还在 resolve / bind / spawn，或它的 bind 已经失败）：`Joined`
+    /// 成员不能把这种状态当成“监听器已在运行”。
     /// 监听器任务。用 `JoinHandle` 而不是 `AbortHandle`：Round 15 起
     /// 重注册 / 续传重建要 **abort 后 await 它退出**，确认 socket 已经被
     /// drop，再对同一端口 bind（`AbortHandle::abort()` 只是异步调度，
@@ -4823,5 +4860,60 @@ mod tests {
         r.remove("run-r20-online");
         assert!(!c.has_registered_wire("alice.target"));
         assert_eq!(c.saved_registered_wire_count(), 0);
+    }
+
+    /// Round 21：`has_listener` 必须同时确认监听器已 attach 且调用者仍是成员 ——
+    /// `Joined` 的 TCP 成员靠它决定“复用已有监听器”还是“自己补 bind”，
+    /// 不能在 `handle == None` 时误报就绪。
+    #[tokio::test]
+    async fn has_listener_tracks_attach_and_membership() {
+        let r = Registry::unlimited();
+        let a = client("a");
+        let b = client("b");
+        assert_eq!(
+            r.reserve_port(PortProtocol::Tcp, 6500, "web", "", "a", a.clone())
+                .unwrap(),
+            PortClaim::Fresh
+        );
+        assert!(
+            !r.has_listener(PortProtocol::Tcp, 6500, &a, "a"),
+            "Fresh 还没 attach 时 handle 是 None，不能算监听器就绪"
+        );
+        assert!(
+            !r.has_listener(PortProtocol::Tcp, 6500, &b, "b"),
+            "还没加入的成员不能拿别人的监听器判就绪"
+        );
+
+        let h = tokio::spawn(async { std::future::pending::<()>().await });
+        let h_abort = h.abort_handle();
+        r.attach_listener(PortProtocol::Tcp, 6500, &a, "a", h)
+            .expect("Fresh 成员 attach 监听器");
+        assert!(r.has_listener(PortProtocol::Tcp, 6500, &a, "a"));
+        assert!(
+            !r.has_listener(PortProtocol::Tcp, 6500, &b, "b"),
+            "非成员不能仅凭端口上有监听器就判就绪"
+        );
+
+        assert_eq!(
+            r.reserve_port(PortProtocol::Tcp, 6500, "web", "", "b", b.clone())
+                .unwrap(),
+            PortClaim::Joined
+        );
+        assert!(
+            r.has_listener(PortProtocol::Tcp, 6500, &b, "b"),
+            "加入已有监听器的组后 Joined 才可复用"
+        );
+
+        // 创建者退出但组里还有 b：监听器归端口托管，仍算就绪。
+        r.release_port(PortProtocol::Tcp, 6500, &a, "a");
+        assert!(r.has_listener(PortProtocol::Tcp, 6500, &b, "b"));
+
+        let teardown = r
+            .release_port_teardown(PortProtocol::Tcp, 6500, &b, "b")
+            .expect("最后一个成员退出应收回监听器");
+        let _ = teardown.await;
+        assert!(h_abort.is_finished(), "最后一个成员退出后监听任务应已停止");
+        assert!(!r.has_listener(PortProtocol::Tcp, 6500, &b, "b"));
+        assert!(!r.has_listener(PortProtocol::Tcp, 6500, &a, "a"));
     }
 }
