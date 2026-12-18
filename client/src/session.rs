@@ -28,7 +28,7 @@ use tokio::time::interval;
 use tracing::{debug, error, info, warn};
 
 use crate::{
-    commands::{apply_server_cmd, ServerCmdOutcome},
+    commands::{apply_server_cmd, effective_new_proxy, PanelAddState, ServerCmdOutcome},
     health,
     link::{spawn_quic_migrator, ServerLink},
     login_stage_timeout, nlink, p2p, registry, store, visitor, web,
@@ -515,9 +515,7 @@ async fn apply_health_changes(
     }
     for name in &register {
         let Some(p) = proxies.get(name) else { continue };
-        let mut msg = NewProxy::from_config(&p, &cfg.user);
-        msg.use_encryption |= cfg.use_encryption;
-        msg.use_compression |= cfg.use_compression;
+        let msg = effective_new_proxy(&p, cfg);
         info!(proxy = %name, "健康检查恢复：重新向服务端注册代理（NewProxy）");
         conn.send_msg(&FrpMessage::NewProxy(msg)).await?;
     }
@@ -688,6 +686,17 @@ pub(crate) async fn settle_server_cmd(
             }
             last_health.remove(name);
         }
+        Ok(ServerCmdOutcome::Restored(name)) => {
+            // 面板替换失败、本地恢复了覆盖前的旧配置：替换期间的在途尝试
+            // 一律作废，健康状态按恢复后的旧配置重置。服务端已经把旧注册
+            // 恢复好了，**不能**再补 CloseProxy（否则会把旧监听器注销）。
+            attempts.replace(name);
+            match proxies.get(name) {
+                Some(p) => health.reset(&p),
+                None => health.remove(name),
+            }
+            last_health.remove(name);
+        }
         Ok(ServerCmdOutcome::Removed(name)) => {
             // 替换前仍在途的同名尝试都过期：迟到的成功回执会按“本地已删”
             // 走 CloseProxy，迟到失败回执只丢弃。
@@ -701,6 +710,9 @@ pub(crate) async fn settle_server_cmd(
             }))
             .await?;
         }
+        // 回滚针对的旧新增已被更晚的新增替换（或已删除）：当前条目保持不动，
+        // 健康状态 / 在途尝试也不要再动；更不能补 CloseProxy 把新条目关掉。
+        Ok(ServerCmdOutcome::RollbackSkipped(_)) => {}
         Err(_) => {}
     }
     Ok(())
@@ -900,6 +912,8 @@ pub(crate) async fn run_session(deps: SessionDeps) -> Result<()> {
     let mut pending: HashSet<String> = HashSet::new();
     // 每个代理名在途的 `NewProxy` 尝试账本（见 [`ProxyAttempts`]）。
     let mut attempts = ProxyAttempts::default();
+    // 面板 `add_proxy` 的回滚/尝试归属账本（见 [`PanelAddState`]）。
+    let mut panel = PanelAddState::default();
     // 本次会话里已经确认可用的代理：收到成功 `NewProxyResp`（新注册或被续传
     // 会话沿用），或在注册窗口内被面板 `ServerCmd` 新增（服务端 admin 路径
     // 已经直接 `register_proxy` 过它）。续传对账只上报「已注册 ∩ 当前健康」
@@ -911,6 +925,10 @@ pub(crate) async fn run_session(deps: SessionDeps) -> Result<()> {
     let mut skipped_unhealthy: Vec<String> = Vec::new();
     // 服务端通过 ResumeResp 确认本次续传命中；注册等待期间顺带读取。
     let mut resumed = false;
+    // Round 18：初始 `NewProxy` 先只编码进发送缓冲、不在这里阻塞写。随后
+    // 的循环一边非阻塞推进写、一边读 `NewProxyResp`，两边都不会因为只写不读
+    // 而把对端的 TCP 缓冲区写满（几个 60 KB 长名字就能触发互锁）。
+    conn.begin_buffered_send();
     for p in &active_proxies {
         if !last_health.get(&p.name).copied().unwrap_or(true) {
             skipped_unhealthy.push(p.name.clone());
@@ -923,21 +941,34 @@ pub(crate) async fn run_session(deps: SessionDeps) -> Result<()> {
             }
             continue;
         }
-        let mut msg = NewProxy::from_config(p, &cfg.user);
         // 官方语义：`[transport].useEncryption` 是**客户端级**开关，作用于所有代理。
         // 代理级字段是 NFRP 的扩展（允许单条代理单独开），两者取或。
         // 服务端就是按这个字段决定要不要解密/解压的，漏传会导致"客户端加密、
         // 服务端明文透传"—— 用户看到的是能连上但数据全乱。
-        msg.use_encryption |= cfg.use_encryption;
-        msg.use_compression |= cfg.use_compression;
+        let msg = effective_new_proxy(p, &cfg);
         conn.send_msg(&FrpMessage::NewProxy(msg)).await?;
         attempts.begin(&p.name);
         pending.insert(p.name.clone());
     }
 
-    while !pending.is_empty() {
+    // 与旧实现同样的「15 秒等不到下一条回执就判超时」语义；写缓冲推进的
+    // 1ms 轮询不算事件，只有真正读到控制消息 / 帧 / 健康翻转才重置窗口。
+    let mut reg_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        // 非阻塞推进注册发送缓冲：写不出去（socket 满）就先别死等写，
+        // 转去读服务端回执 / 处理其它事件，下一轮再试写。
+        if conn.has_buffered_output() {
+            let _ = conn.poll_flush_outbox()?;
+        }
+        if pending.is_empty() && !conn.has_buffered_output() {
+            break;
+        }
+        let left = reg_deadline.saturating_duration_since(tokio::time::Instant::now());
+        if left.is_zero() {
+            bail!("等待 NewProxyResp 超时");
+        }
         let event = tokio::select! {
-            ev = tokio::time::timeout(Duration::from_secs(15), conn.recv_event()) => {
+            ev = tokio::time::timeout(left, conn.recv_event()) => {
                 ev.context("等待 NewProxyResp 超时")??
             }
             Some(req) = async {
@@ -949,6 +980,7 @@ pub(crate) async fn run_session(deps: SessionDeps) -> Result<()> {
                 // 注册等待期间 visitor 已经可能发起打洞：请求必须立刻发出去，
                 // 否则要等全部 NewProxyResp 到齐才开始走控制连接。
                 conn.send_msg(&req).await?;
+                reg_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
                 continue;
             }
             _ = health_rx.changed() => {
@@ -971,9 +1003,16 @@ pub(crate) async fn run_session(deps: SessionDeps) -> Result<()> {
                     attempts.begin(name);
                 }
                 pending.extend(reg);
+                reg_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+                continue;
+            }
+            // 写缓冲还没推完、且暂时没有可读事件：1ms 后重试非阻塞写。
+            // （不能只等 recv_event：对端可能正阻塞在写回显我们的请求。）
+            _ = tokio::time::sleep(Duration::from_millis(1)), if conn.has_buffered_output() => {
                 continue;
             }
         };
+        reg_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
         let msg = match event {
             nfrp_common::frp::conn::ConnEvent::Msg(m) => Some(*m),
             nfrp_common::frp::conn::ConnEvent::Closed => None,
@@ -981,6 +1020,7 @@ pub(crate) async fn run_session(deps: SessionDeps) -> Result<()> {
                 // 注册窗口期内就可能收到身份令牌 / 续传回执，必须立刻处理：
                 // 令牌丢了会导致之后每一条工作连接都被服务端拒绝。
                 resumed |= handle_nlink_frame(&f, &nlink, &link, &run_id, &proxies, &health).await;
+                reg_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
                 continue;
             }
         };
@@ -1033,7 +1073,8 @@ pub(crate) async fn run_session(deps: SessionDeps) -> Result<()> {
                     warn!(op = %cmd.op, "收到未协商的私有管理命令，忽略");
                     continue;
                 }
-                let resp = apply_server_cmd(&proxies, &cfg.user, &store, &cmd, &mut conn).await;
+                let resp =
+                    apply_server_cmd(&proxies, &cfg, &store, &cmd, &mut panel, &mut conn).await;
                 // 健康探测 / 尝试账本 / 续传基线统一同步；Removed 还会补发
                 // 幂等 CloseProxy（回滚时清理旧在途 NewProxy 的服务端注册）。
                 settle_server_cmd(
@@ -1052,7 +1093,9 @@ pub(crate) async fn run_session(deps: SessionDeps) -> Result<()> {
                 // 代理当成"上次会话残留、本次已删掉"而回收。
                 if let Ok(outcome) = &resp {
                     match outcome {
-                        ServerCmdOutcome::Added(name) => {
+                        // 面板新增 / 回滚恢复：服务端侧都已经持有一条注册
+                        // （新增由 admin 直接注册；恢复由控制循环重新注册旧配置）。
+                        ServerCmdOutcome::Added(name) | ServerCmdOutcome::Restored(name) => {
                             skipped_unhealthy.retain(|n| n != name);
                             registered.insert(name.clone());
                         }
@@ -1060,6 +1103,9 @@ pub(crate) async fn run_session(deps: SessionDeps) -> Result<()> {
                             skipped_unhealthy.retain(|n| n != name);
                             registered.remove(name);
                         }
+                        // 回滚针对的是已被更晚新增替换掉的旧尝试：当前条目
+                        // （由更晚的 `Added` 记过 `registered`）保持不动。
+                        ServerCmdOutcome::RollbackSkipped(_) => {}
                     }
                 }
                 if let Err(e) = &resp {
@@ -1075,6 +1121,8 @@ pub(crate) async fn run_session(deps: SessionDeps) -> Result<()> {
             None => bail!("服务端在代理注册完成前断开"),
         }
     }
+    // 注册窗口结束：发送缓冲此时必须已全部写出（循环退出条件保证）。
+    conn.end_buffered_send();
 
     // 续传会话的特殊情况：启动时因不健康被跳过、本次**没有重新注册**的代理，
     // 其暂停前的旧注册仍被服务端挂着（端口 / 域名 / 负载均衡组）。健康状态
@@ -1235,7 +1283,9 @@ pub(crate) async fn run_session(deps: SessionDeps) -> Result<()> {
                             warn!(op = %cmd.op, "收到未协商的私有管理命令，忽略");
                             continue;
                         }
-                        let resp = apply_server_cmd(&proxies, &cfg.user, &store, &cmd, &mut conn).await;
+                        let resp =
+                            apply_server_cmd(&proxies, &cfg, &store, &cmd, &mut panel, &mut conn)
+                                .await;
                         // 注册窗口结束后新增 / 替换动态代理时，同样重置旧配置
                         // 残留的健康状态与探测任务；删除 / 回滚时补发幂等
                         // CloseProxy，清掉服务端可能残留的旧在途注册。
@@ -1274,6 +1324,7 @@ pub(crate) async fn run_session(deps: SessionDeps) -> Result<()> {
                 let mut web_ctx = web::RequestContext {
                     attempts: &mut attempts,
                     last_health: &mut last_health,
+                    panel: &mut panel,
                     hub: hub.as_ref(),
                     server_cmd: caps.server_cmd,
                 };
@@ -1981,6 +2032,7 @@ mod tests {
                                     proxy_name: "panel-added".into(),
                                     proxy: Some(serde_json::to_value(&added).unwrap()),
                                     reason: "dashboard".into(),
+                                    ..Default::default()
                                 }))
                                 .await
                                 .expect("发送面板新增命令");
@@ -2363,6 +2415,7 @@ mod tests {
                                     proxy_name: "target".into(),
                                     proxy: Some(serde_json::to_value(&replacement).unwrap()),
                                     reason: "dashboard".into(),
+                                    ..Default::default()
                                 }))
                                 .await
                                 .expect("发送面板替换命令");
@@ -2753,6 +2806,7 @@ mod tests {
                                 proxy_name: "panel-added".into(),
                                 proxy: Some(serde_json::to_value(&added).unwrap()),
                                 reason: "dashboard".into(),
+                                ..Default::default()
                             }))
                             .await
                             .expect("发送面板新增");
@@ -2914,6 +2968,7 @@ mod tests {
                                     proxy_name: "target".into(),
                                     proxy: Some(serde_json::to_value(&replacement).unwrap()),
                                     reason: "dashboard".into(),
+                                    ..Default::default()
                                 }))
                                 .await
                                 .expect("发送面板替换");
@@ -3145,6 +3200,7 @@ mod tests {
                                         proxy_name: "target".into(),
                                         proxy: Some(serde_json::to_value(&replacement).unwrap()),
                                         reason: "dashboard".into(),
+                                        ..Default::default()
                                     }))
                                     .await
                                     .expect("发送面板替换");
@@ -3276,5 +3332,530 @@ mod tests {
             closed.is_empty(),
             "旧 NewProxy 的失败回执不应触发 CloseProxy / 其它注销：{closed:?}"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // Round 18：长名字初始注册读写互锁 / 面板替换回滚恢复 / 迟到回滚归属
+    // -----------------------------------------------------------------------
+
+    /// Round 18 Finding 1（server-control #2）：10 个 60 KB 名字的初始注册。
+    ///
+    /// 旧实现先把所有 `NewProxy` 写完再开始读；假服务端与真实服务端一样
+    /// "读一条 → 回显全名的 `NewProxyResp` → 再读下一条"。名字足够长时
+    /// 两边都会把对端接收缓冲区写满，谁都不读 ⇒ 启动永久卡死。
+    /// 修复后客户端边推进发送缓冲边读回执，10 条必须全部完成。
+    #[tokio::test]
+    #[allow(clippy::field_reassign_with_default)]
+    async fn round18_initial_registration_of_ten_60kb_names_does_not_deadlock() {
+        use nfrp_common::config::Protocol;
+        use nfrp_common::frp::conn::ConnEvent;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<Vec<String>>();
+        let server = tokio::spawn(async move {
+            let mut conn =
+                accept_control_with_nlink(&listener, "run-r18-long-names", false, &[]).await;
+            let mut seen: Vec<String> = Vec::new();
+            let mut done_tx = Some(done_tx);
+            while let Ok(ev) = conn.recv_event().await {
+                match ev {
+                    ConnEvent::Msg(m) => {
+                        if let FrpMessage::NewProxy(np) = *m {
+                            // 与真实服务端一致：必须先完整读入这条 NewProxy，
+                            // 再写回显全名的 NewProxyResp，之后才读下一条。
+                            conn.send_msg(&FrpMessage::NewProxyResp(NewProxyResp {
+                                proxy_name: np.proxy_name.clone(),
+                                remote_addr: "127.0.0.1:7000".into(),
+                                error: String::new(),
+                            }))
+                            .await
+                            .expect("回 NewProxyResp");
+                            seen.push(np.proxy_name);
+                            if seen.len() == 10 {
+                                if let Some(tx) = done_tx.take() {
+                                    let _ = tx.send(seen.clone());
+                                }
+                            }
+                        }
+                    }
+                    ConnEvent::NLink(_) => {}
+                    ConnEvent::Closed => break,
+                }
+            }
+        });
+
+        let mut cfg = ClientConfig::default();
+        cfg.server_addr = "127.0.0.1".into();
+        cfg.server_port = port;
+        cfg.tls_enable = false;
+        cfg.tcp_mux = false;
+        cfg.pool_count = 0;
+        cfg.heartbeat_interval = 3600;
+        cfg.heartbeat_timeout = 7200;
+        cfg.user = "alice".into();
+        // 60 KB 的名字超过 v1 的 10 KB 单条上限，必须走 v2 的 64 KiB 帧。
+        cfg.protocol = Protocol::FrpV2;
+        cfg.nlink.enable = true;
+        for i in 0..10 {
+            let mut name = "x".repeat(59_997);
+            name.push_str(&format!("{i:03}"));
+            cfg.proxies.push(ProxyConfig {
+                name,
+                proxy_type: "tcp".into(),
+                local_addr: "127.0.0.1:1".into(),
+                remote_port: 0,
+                ..Default::default()
+            });
+        }
+        let cfg = Arc::new(cfg);
+
+        let health = health::Monitor::detached();
+        let store = Arc::new(store::Store::from_config(&cfg).expect("store"));
+        let proxies = registry::ProxyTable::from_iter(cfg.proxies.iter().cloned());
+        let (session_tx, _session_rx) =
+            tokio::sync::watch::channel::<Option<Arc<ClientSession>>>(None);
+        let session = tokio::spawn(run_session(SessionDeps {
+            cfg: cfg.clone(),
+            session_tx,
+            health,
+            logged_in_once: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            token_source: None,
+            store,
+            proxies,
+            hub: None,
+            previous_run_id: Arc::new(std::sync::Mutex::new(None)),
+        }));
+
+        let seen = tokio::time::timeout(Duration::from_secs(20), done_rx)
+            .await
+            .expect("10 x 60KB 初始注册卡死（客户端写满后不读 / 服务端写完才读）")
+            .expect("服务端任务提前退出");
+        assert_eq!(seen.len(), 10, "10 个长名字代理必须全部注册完成：{seen:?}");
+        assert!(
+            seen.iter()
+                .all(|n| n.starts_with("alice.") && n.len() == 60_006),
+            "收到的应是带 user 前缀的 60 KB 全名"
+        );
+
+        session.abort();
+        let _ = session.await;
+        let _ = tokio::time::timeout(Duration::from_secs(3), server).await;
+    }
+
+    /// Round 18 Finding 1（client-core #1）：面板替换的新配置在服务端注册失败，
+    /// 服务端恢复旧注册并下发 `rollback_restore=true` 的回滚。客户端必须把
+    /// 覆盖前的旧配置恢复回本地表，并且**不能**补发 `CloseProxy` 把服务端
+    /// 刚恢复的旧监听器注销掉。
+    #[tokio::test]
+    #[allow(clippy::field_reassign_with_default)]
+    async fn round18_rollback_restore_keeps_old_local_config_and_sends_no_close_proxy() {
+        use nfrp_common::frp::conn::ConnEvent;
+        use nfrp_common::frp::msg::{ServerCmd, CMD_ADD_PROXY, CMD_REMOVE_PROXY};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let mut conn =
+                accept_control_with_nlink(&listener, "run-r18-rb-restore", false, &[]).await;
+            let mut closed: Vec<String> = Vec::new();
+            let mut sent_add = false;
+            let mut add_resp: Option<msg::ServerCmdResp> = None;
+            while let Ok(ev) = conn.recv_event().await {
+                match ev {
+                    ConnEvent::Msg(m) => match *m {
+                        FrpMessage::NewProxy(np) => {
+                            assert_eq!(np.proxy_name, "alice.target");
+                            assert_eq!(np.remote_port, 7000, "初始注册的应是旧配置");
+                            conn.send_msg(&FrpMessage::NewProxyResp(NewProxyResp {
+                                proxy_name: np.proxy_name.clone(),
+                                remote_addr: "127.0.0.1:7000".into(),
+                                error: String::new(),
+                            }))
+                            .await
+                            .expect("回旧配置的 NewProxyResp");
+                            if !sent_add {
+                                sent_add = true;
+                                let replacement = ProxyConfig {
+                                    name: "target".into(),
+                                    proxy_type: "tcp".into(),
+                                    local_addr: "127.0.0.1:18082".into(),
+                                    remote_port: 7001,
+                                    ..Default::default()
+                                };
+                                conn.send_msg(&FrpMessage::ServerCmd(ServerCmd {
+                                    id: "cmd-r18-add".into(),
+                                    op: CMD_ADD_PROXY.into(),
+                                    proxy_name: "target".into(),
+                                    proxy: Some(serde_json::to_value(&replacement).unwrap()),
+                                    reason: "dashboard".into(),
+                                    ..Default::default()
+                                }))
+                                .await
+                                .expect("发送替换新增");
+                            }
+                        }
+                        FrpMessage::ServerCmdResp(resp) if resp.id == "cmd-r18-add" => {
+                            assert!(resp.error.is_empty(), "{}", resp.error);
+                            assert_eq!(
+                                resp.previous_proxy
+                                    .as_ref()
+                                    .and_then(|v| v.get("remote_port"))
+                                    .and_then(|v| v.as_u64()),
+                                Some(7000),
+                                "新增回执必须带覆盖前的旧配置（服务端据此恢复旧注册）"
+                            );
+                            add_resp = Some(resp);
+                            conn.send_msg(&FrpMessage::ServerCmd(ServerCmd {
+                                id: "cmd-r18-rb".into(),
+                                op: CMD_REMOVE_PROXY.into(),
+                                proxy_name: "target".into(),
+                                reason: "rollback".into(),
+                                rollback_of: "cmd-r18-add".into(),
+                                rollback_restore: true,
+                                ..Default::default()
+                            }))
+                            .await
+                            .expect("发送回滚");
+                        }
+                        FrpMessage::ServerCmdResp(resp) if resp.id == "cmd-r18-rb" => {
+                            assert!(resp.error.is_empty(), "{}", resp.error);
+                            tokio::time::sleep(Duration::from_millis(300)).await;
+                            break;
+                        }
+                        FrpMessage::CloseProxy(cp) => closed.push(cp.proxy_name),
+                        other => {
+                            let _ = other;
+                        }
+                    },
+                    ConnEvent::NLink(_) => {}
+                    ConnEvent::Closed => break,
+                }
+            }
+            (closed, add_resp)
+        });
+
+        let mut cfg = ClientConfig::default();
+        cfg.server_addr = "127.0.0.1".into();
+        cfg.server_port = port;
+        cfg.tls_enable = false;
+        cfg.tcp_mux = false;
+        cfg.pool_count = 0;
+        cfg.heartbeat_interval = 3600;
+        cfg.heartbeat_timeout = 7200;
+        cfg.user = "alice".into();
+        cfg.nlink.enable = true;
+        let cfg = Arc::new(cfg);
+
+        let health = health::Monitor::detached();
+        let store = Arc::new(store::Store::from_config(&cfg).expect("store"));
+        let proxies = registry::ProxyTable::default();
+        proxies.load_dynamic([ProxyConfig {
+            name: "target".into(),
+            proxy_type: "tcp".into(),
+            local_addr: "127.0.0.1:1".into(),
+            remote_port: 7000,
+            ..Default::default()
+        }]);
+        let proxies_for_assert = proxies.clone();
+        let (session_tx, _session_rx) =
+            tokio::sync::watch::channel::<Option<Arc<ClientSession>>>(None);
+        let session = tokio::spawn(run_session(SessionDeps {
+            cfg: cfg.clone(),
+            session_tx,
+            health: health.clone(),
+            logged_in_once: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            token_source: None,
+            store,
+            proxies,
+            hub: None,
+            previous_run_id: Arc::new(std::sync::Mutex::new(None)),
+        }));
+
+        let (closed, add_resp) = tokio::time::timeout(Duration::from_secs(10), server)
+            .await
+            .expect("假服务端等回滚回执超时")
+            .expect("假服务端任务 panic");
+        assert!(add_resp.is_some(), "应收到新增回执");
+        assert!(
+            closed.is_empty(),
+            "服务端已恢复旧注册时客户端不能再补 CloseProxy：{closed:?}"
+        );
+        assert_eq!(
+            proxies_for_assert
+                .get("target")
+                .expect("旧配置必须被恢复")
+                .remote_port,
+            7000,
+            "回滚后本地必须恢复覆盖前的旧配置，而不是只剩空表"
+        );
+        assert!(
+            health.is_healthy("target"),
+            "恢复旧配置后健康状态必须重置（旧探测状态不能毒化恢复后的条目）"
+        );
+
+        session.abort();
+        let _ = session.await;
+    }
+
+    /// Round 18 Finding 2（client-core #2）：A(bad) 与 B(good) 两条同名新增
+    /// 重叠；B 已成功生效后 A 的迟到回滚才到。客户端必须按 `rollback_of`
+    /// 认出 A 已被 B 替换：保留 B、**不**补 `CloseProxy`（否则服务端 B 的
+    /// 监听器会被关掉）。
+    #[tokio::test]
+    #[allow(clippy::field_reassign_with_default)]
+    async fn round18_late_rollback_of_failed_add_keeps_later_successful_add() {
+        use nfrp_common::frp::conn::ConnEvent;
+        use nfrp_common::frp::msg::{ServerCmd, CMD_ADD_PROXY, CMD_REMOVE_PROXY};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let mut conn =
+                accept_control_with_nlink(&listener, "run-r18-rb-overlap", false, &[]).await;
+            let mut closed: Vec<String> = Vec::new();
+            let mut sent_b = false;
+            let mut sent_rollback = false;
+            let mut rollback_resp: Option<msg::ServerCmdResp> = None;
+            let a = ServerCmd {
+                id: "cmd-a".into(),
+                op: CMD_ADD_PROXY.into(),
+                proxy_name: "target".into(),
+                proxy: Some(
+                    serde_json::to_value(ProxyConfig {
+                        name: "target".into(),
+                        proxy_type: "tcp".into(),
+                        local_addr: "127.0.0.1:18081".into(),
+                        remote_port: 7001,
+                        ..Default::default()
+                    })
+                    .unwrap(),
+                ),
+                reason: "dashboard".into(),
+                ..Default::default()
+            };
+            let b = ServerCmd {
+                id: "cmd-b".into(),
+                op: CMD_ADD_PROXY.into(),
+                proxy_name: "target".into(),
+                proxy: Some(
+                    serde_json::to_value(ProxyConfig {
+                        name: "target".into(),
+                        proxy_type: "tcp".into(),
+                        local_addr: "127.0.0.1:18082".into(),
+                        remote_port: 7002,
+                        ..Default::default()
+                    })
+                    .unwrap(),
+                ),
+                reason: "dashboard".into(),
+                ..Default::default()
+            };
+            conn.send_msg(&FrpMessage::ServerCmd(a))
+                .await
+                .expect("发送 A");
+            while let Ok(ev) = conn.recv_event().await {
+                match ev {
+                    ConnEvent::Msg(m) => match *m {
+                        FrpMessage::ServerCmdResp(resp) => match resp.id.as_str() {
+                            "cmd-a" => {
+                                assert!(resp.error.is_empty(), "{}", resp.error);
+                                if !sent_b {
+                                    sent_b = true;
+                                    conn.send_msg(&FrpMessage::ServerCmd(b.clone()))
+                                        .await
+                                        .expect("发送 B");
+                                }
+                            }
+                            "cmd-b" => {
+                                assert!(resp.error.is_empty(), "{}", resp.error);
+                                if !sent_rollback {
+                                    sent_rollback = true;
+                                    // B 已成功生效后才下发 A 的迟到回滚。
+                                    conn.send_msg(&FrpMessage::ServerCmd(ServerCmd {
+                                        id: "cmd-rb-a".into(),
+                                        op: CMD_REMOVE_PROXY.into(),
+                                        proxy_name: "target".into(),
+                                        reason: "rollback".into(),
+                                        rollback_of: "cmd-a".into(),
+                                        rollback_restore: false,
+                                        ..Default::default()
+                                    }))
+                                    .await
+                                    .expect("发送 A 的迟到回滚");
+                                }
+                            }
+                            "cmd-rb-a" => {
+                                assert!(
+                                    resp.error.is_empty(),
+                                    "A 的迟到回滚必须仍回成功（跳过而不是报错）：{}",
+                                    resp.error
+                                );
+                                rollback_resp = Some(resp);
+                                tokio::time::sleep(Duration::from_millis(350)).await;
+                                break;
+                            }
+                            other => panic!("意外的 ServerCmdResp id={other}"),
+                        },
+                        FrpMessage::CloseProxy(cp) => closed.push(cp.proxy_name),
+                        other => {
+                            let _ = other;
+                        }
+                    },
+                    ConnEvent::NLink(_) => {}
+                    ConnEvent::Closed => break,
+                }
+            }
+            (closed, rollback_resp)
+        });
+
+        let mut cfg = ClientConfig::default();
+        cfg.server_addr = "127.0.0.1".into();
+        cfg.server_port = port;
+        cfg.tls_enable = false;
+        cfg.tcp_mux = false;
+        cfg.pool_count = 0;
+        cfg.heartbeat_interval = 3600;
+        cfg.heartbeat_timeout = 7200;
+        cfg.user = "alice".into();
+        cfg.nlink.enable = true;
+        let cfg = Arc::new(cfg);
+
+        let health = health::Monitor::detached();
+        let store = Arc::new(store::Store::from_config(&cfg).expect("store"));
+        let proxies = registry::ProxyTable::default();
+        let proxies_for_assert = proxies.clone();
+        let (session_tx, _session_rx) =
+            tokio::sync::watch::channel::<Option<Arc<ClientSession>>>(None);
+        let session = tokio::spawn(run_session(SessionDeps {
+            cfg: cfg.clone(),
+            session_tx,
+            health,
+            logged_in_once: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            token_source: None,
+            store,
+            proxies,
+            hub: None,
+            previous_run_id: Arc::new(std::sync::Mutex::new(None)),
+        }));
+
+        let (closed, rollback_resp) = tokio::time::timeout(Duration::from_secs(10), server)
+            .await
+            .expect("假服务端等迟到回滚回执超时")
+            .expect("假服务端任务 panic");
+        assert!(rollback_resp.is_some(), "应收到迟到回滚的成功回执");
+        assert!(
+            closed.is_empty(),
+            "A 的迟到回滚不能补 CloseProxy 把后来成功的 B 关掉：{closed:?}"
+        );
+        assert_eq!(
+            proxies_for_assert
+                .get("target")
+                .expect("后来成功的 B 必须留在本地表")
+                .remote_port,
+            7002,
+            "A 的迟到回滚不能删掉 B 的配置"
+        );
+
+        session.abort();
+        let _ = session.await;
+    }
+
+    /// Round 18 Finding 3：客户端级 `use_encryption` / `use_compression` 打开时，
+    /// 面板 `ServerCmd(add_proxy)` 的回执必须把**有效开关**告诉服务端，否则
+    /// 服务端按明文注册、客户端按加密写工作连接 ⇒ 能连上但数据全乱。
+    #[tokio::test]
+    #[allow(clippy::field_reassign_with_default)]
+    async fn round18_dashboard_add_response_carries_client_level_transport_flags() {
+        use nfrp_common::frp::conn::ConnEvent;
+        use nfrp_common::frp::msg::{ServerCmd, CMD_ADD_PROXY};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let mut conn =
+                accept_control_with_nlink(&listener, "run-r18-enc-add", false, &[]).await;
+            let added = ProxyConfig {
+                name: "dyn".into(),
+                proxy_type: "tcp".into(),
+                local_addr: "127.0.0.1:1".into(),
+                remote_port: 7000,
+                ..Default::default()
+            };
+            conn.send_msg(&FrpMessage::ServerCmd(ServerCmd {
+                id: "cmd-r18-enc".into(),
+                op: CMD_ADD_PROXY.into(),
+                proxy_name: "dyn".into(),
+                proxy: Some(serde_json::to_value(&added).unwrap()),
+                reason: "dashboard".into(),
+                ..Default::default()
+            }))
+            .await
+            .expect("发送面板新增");
+            while let Ok(ev) = conn.recv_event().await {
+                if let ConnEvent::Msg(m) = ev {
+                    if let FrpMessage::ServerCmdResp(resp) = *m {
+                        if resp.id == "cmd-r18-enc" {
+                            return resp;
+                        }
+                    }
+                }
+            }
+            panic!("控制连接在收到 ServerCmdResp 前关闭");
+        });
+
+        let mut cfg = ClientConfig::default();
+        cfg.server_addr = "127.0.0.1".into();
+        cfg.server_port = port;
+        cfg.tls_enable = false;
+        cfg.tcp_mux = false;
+        cfg.pool_count = 0;
+        cfg.heartbeat_interval = 3600;
+        cfg.heartbeat_timeout = 7200;
+        cfg.user = "alice".into();
+        cfg.nlink.enable = true;
+        cfg.use_encryption = true;
+        cfg.use_compression = true;
+        let cfg = Arc::new(cfg);
+
+        let health = health::Monitor::detached();
+        let store = Arc::new(store::Store::from_config(&cfg).expect("store"));
+        let proxies = registry::ProxyTable::default();
+        let proxies_for_assert = proxies.clone();
+        let (session_tx, _session_rx) =
+            tokio::sync::watch::channel::<Option<Arc<ClientSession>>>(None);
+        let session = tokio::spawn(run_session(SessionDeps {
+            cfg: cfg.clone(),
+            session_tx,
+            health,
+            logged_in_once: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            token_source: None,
+            store,
+            proxies,
+            hub: None,
+            previous_run_id: Arc::new(std::sync::Mutex::new(None)),
+        }));
+
+        let resp = tokio::time::timeout(Duration::from_secs(10), server)
+            .await
+            .expect("等面板新增回执超时")
+            .expect("假服务端任务 panic");
+        assert!(resp.error.is_empty(), "{}", resp.error);
+        assert!(
+            resp.use_encryption,
+            "客户端级 use_encryption=true 必须随 add 回执带给服务端"
+        );
+        assert!(
+            resp.use_compression,
+            "客户端级 use_compression=true 必须随 add 回执带给服务端"
+        );
+        assert!(resp.previous_proxy.is_none());
+        assert!(
+            proxies_for_assert.get("dyn").is_some(),
+            "面板新增应已进入本地表"
+        );
+
+        session.abort();
+        let _ = session.await;
     }
 }

@@ -615,6 +615,20 @@ pub struct ServerCmd {
     /// 给人看的理由（会进客户端日志）。
     #[serde(default, skip_serializing_if = "is_empty_str")]
     pub reason: String,
+    /// 回滚命令专用：失败的那次 `add_proxy` 的 [`ServerCmd::id`]。
+    ///
+    /// 客户端据此判断"这条回滚针对的是哪次新增"：同一代理名可能有两次
+    /// 重叠的面板新增，旧的那次失败回滚不能把后来成功的新条目删掉。
+    /// 旧服务端不下发该字段（空串）⇒ 客户端退化为按名字删除的旧行为。
+    #[serde(default, skip_serializing_if = "is_empty_str")]
+    pub rollback_of: String,
+    /// 回滚命令专用：服务端是否已经把**覆盖前的旧注册**恢复（或原样保留）。
+    ///
+    /// `true` ⇒ 客户端应恢复本地快照里的旧动态配置，且**不能**补发
+    /// `CloseProxy`（否则会把服务端刚恢复好的旧监听器注销掉）；
+    /// `false` ⇒ 普通删除（本来就没有旧配置，或服务端恢复旧注册失败）。
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub rollback_restore: bool,
 }
 
 impl NewProxy {
@@ -727,6 +741,20 @@ pub struct ServerCmdResp {
     /// 空串表示成功。
     #[serde(default, skip_serializing_if = "is_empty_str")]
     pub error: String,
+    /// `add_proxy` 成功时：客户端实际会使用的数据面加密开关。
+    ///
+    /// 是代理级 `useEncryption` 与客户端级 `[transport].useEncryption` 取或
+    /// 之后的结果 —— 服务端只能从客户端这里得知客户端级开关，必须把它写进
+    /// 注册的 `NewProxy`，否则客户端加密工作连接、服务端却按明文透传。
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub use_encryption: bool,
+    /// `add_proxy` 成功时：客户端实际会使用的数据面压缩开关（同上）。
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub use_compression: bool,
+    /// `add_proxy` 成功覆盖了已有动态代理时：旧条目的线上 `NewProxy`（含
+    /// 客户端级加密/压缩开关）。服务端注册失败回滚时据此原样恢复旧注册。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_proxy: Option<serde_json::Value>,
 }
 
 // ---------------------------------------------------------------------------

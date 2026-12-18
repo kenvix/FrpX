@@ -19,6 +19,7 @@
 use super::stream::BoxStream;
 use anyhow::{anyhow, bail, Result};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::task::Poll;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::util::now_unix_secs;
@@ -143,6 +144,18 @@ pub struct FrpConn {
     nlink: Option<NLinkState>,
     /// `detect_version` 吃到的 preamble，等握手阶段取走。
     nlink_pending: Option<nlink::Preamble>,
+    /// 注册窗口的"只入队"发送模式（见 [`FrpConn::begin_buffered_send`]）。
+    ///
+    /// 初始 `NewProxy` 可能很长（v2 单帧上限 64 KiB），而服务端处理每条
+    /// `NewProxy` 时是"读完一条 → 写回一条回显全名的 `NewProxyResp`"。
+    /// 双方都先把自己要写的写完再读，TCP 收发缓冲区一满就会互相等待。
+    /// 打开这个模式后 `send_msg` 只编码入队、不阻塞在写满的 socket 上，
+    /// 调用方就能一边非阻塞推进写、一边 `recv_event` 读回执。
+    buffered_send: bool,
+    /// 已按当前加密状态封好、还没写出去的字节（仅 `buffered_send` 期间使用）。
+    outbox: Vec<u8>,
+    /// `outbox` 里已经写出的字节数（写一半被取消也能接着写，不会重发/截断）。
+    outbox_pos: usize,
 }
 
 /// 一条连接上的 NLink 状态。
@@ -208,6 +221,9 @@ impl FrpConn {
             v1_max_msg_len: v1::DEFAULT_MAX_MSG_LENGTH,
             nlink: None,
             nlink_pending: None,
+            buffered_send: false,
+            outbox: Vec::new(),
+            outbox_pos: 0,
         }
     }
 
@@ -559,6 +575,14 @@ impl FrpConn {
     /// `MAX_FRAME_PAYLOAD`（65,536，含 2 字节消息号）。UDP 载荷超过当前上限时
     /// 截断并 `warn!`，绝不让对端因为长度检查失败而断开工作连接。
     pub async fn send_msg(&mut self, m: &FrpMessage) -> Result<()> {
+        // 注册窗口：只编码入队，立刻返回；由调用方把 `poll_flush_outbox` 与
+        // `recv_event` 交替推进，避免"两边都在写、谁都不读"的死锁。
+        // UDP 报文有各自的按链路上限截断逻辑，仍走下面的普通路径。
+        if self.buffered_send && !matches!(m, FrpMessage::UdpPacket(_)) {
+            let enc = self.encode_outbound_message(m)?;
+            self.outbox.extend_from_slice(&enc);
+            return Ok(());
+        }
         match self.version {
             WireVersion::V2 => {
                 if let FrpMessage::UdpPacket(pkt) = m {
@@ -772,6 +796,11 @@ impl FrpConn {
 
     /// 把一段**明文**写出去（内部按当前加密状态处理）。
     async fn write_bytes(&mut self, data: &[u8]) -> Result<()> {
+        // 若还有缓冲的注册请求没写完，先（按序）把缓冲全部写出去，
+        // 否则后面的帧会插到半条帧中间，把线协议写坏。
+        if !self.outbox.is_empty() {
+            self.flush_outbox().await?;
+        }
         match &mut self.crypto {
             ControlCrypto::None => self.stream.write_all(data).await?,
             ControlCrypto::V1(c) => {
@@ -785,6 +814,111 @@ impl FrpConn {
         }
         self.stream.flush().await?;
         Ok(())
+    }
+
+    /// 按当前加密状态封装一段明文，返回应写到线上的字节。
+    fn seal_outbound(&mut self, plain: &[u8]) -> Result<Vec<u8>> {
+        Ok(match &mut self.crypto {
+            ControlCrypto::None => plain.to_vec(),
+            ControlCrypto::V1(c) => c.encrypt(plain),
+            ControlCrypto::V2(v) => v.writer.seal(plain)?,
+        })
+    }
+
+    /// 把一条**非 UDP** 消息编码成完整线上字节（含加密），用于注册窗口的
+    /// 发送缓冲。与 [`FrpConn::send_msg`] 的 v1/v2 编码保持一致。
+    fn encode_outbound_message(&mut self, m: &FrpMessage) -> Result<Vec<u8>> {
+        let plain = match self.version {
+            WireVersion::V2 => {
+                let payload = m.encode()?;
+                wire::encode_frame(FRAME_MESSAGE, &payload)
+            }
+            WireVersion::V1 => {
+                let byte = v1::type_byte(m.type_id()).ok_or_else(|| {
+                    anyhow!(
+                        "消息 {} 在 frp v1 里没有对应的类型字节（它是 v2 独有的）",
+                        m.name()
+                    )
+                })?;
+                v1::encode_msg(byte, &m.encode_body()?)
+            }
+        };
+        self.seal_outbound(&plain)
+    }
+
+    /// 进入注册窗口的"只入队"发送模式：`send_msg` 立即返回，字节进 outbox。
+    pub fn begin_buffered_send(&mut self) {
+        self.buffered_send = true;
+    }
+
+    /// 退出"只入队"模式。调用前应保证 outbox 已 flush 干净。
+    pub fn end_buffered_send(&mut self) {
+        self.buffered_send = false;
+    }
+
+    /// outbox 里是否还有未写完（或未 flush 完）的字节。
+    pub fn has_buffered_output(&self) -> bool {
+        !self.outbox.is_empty()
+    }
+
+    /// 非阻塞推进 outbox：`Ok(true)` 表示已全部写出并 flush。
+    ///
+    /// 用 noop waker 轮询一次 `poll_write`/`poll_flush`：返回 `false` 时调用方
+    /// 应去读对端回执（或短暂让出）后再试，绝不能在这里空等写就绪 ——
+    /// 那正是"对端写满回显、本端写满请求"互锁的场景。
+    pub fn poll_flush_outbox(&mut self) -> Result<bool> {
+        if self.outbox.is_empty() {
+            return Ok(true);
+        }
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        match self.poll_outbox(&mut cx) {
+            Poll::Ready(Ok(())) => Ok(true),
+            Poll::Ready(Err(e)) => Err(e),
+            Poll::Pending => Ok(false),
+        }
+    }
+
+    /// 阻塞地把 outbox 全部写出（退出注册窗口时使用）。
+    pub async fn flush_outbox(&mut self) -> Result<()> {
+        std::future::poll_fn(|cx| self.poll_outbox(cx)).await
+    }
+
+    fn poll_outbox(&mut self, cx: &mut std::task::Context<'_>) -> Poll<Result<()>> {
+        if self.outbox.is_empty() {
+            return Poll::Ready(Ok(()));
+        }
+        loop {
+            if self.outbox_pos < self.outbox.len() {
+                match self
+                    .stream
+                    .as_mut()
+                    .poll_write(cx, &self.outbox[self.outbox_pos..])
+                {
+                    Poll::Ready(Ok(0)) => {
+                        return Poll::Ready(Err(std::io::Error::new(
+                            std::io::ErrorKind::WriteZero,
+                            "outbox 写入返回 0 字节",
+                        )
+                        .into()));
+                    }
+                    Poll::Ready(Ok(n)) => {
+                        self.outbox_pos += n;
+                        continue;
+                    }
+                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e.into())),
+                    Poll::Pending => return Poll::Pending,
+                }
+            }
+            match self.stream.as_mut().poll_flush(cx) {
+                Poll::Ready(Ok(())) => {
+                    self.outbox.clear();
+                    self.outbox_pos = 0;
+                    return Poll::Ready(Ok(()));
+                }
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e.into())),
+                Poll::Pending => return Poll::Pending,
+            }
+        }
     }
 
     /// 从套接字补数据；返回 false 表示 EOF。

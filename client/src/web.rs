@@ -34,7 +34,7 @@ use nfrp_common::{
     config::{ClientConfig, ProxyConfig},
     frp::{
         conn::FrpConn,
-        msg::{CloseProxy, FrpMessage, NewProxy},
+        msg::{CloseProxy, FrpMessage},
     },
     http1, util,
 };
@@ -47,7 +47,7 @@ use tokio_rustls::TlsAcceptor;
 use tracing::{debug, info, warn};
 
 use crate::{
-    commands::apply_server_cmd,
+    commands::{apply_server_cmd, effective_new_proxy, PanelAddState},
     health,
     registry::ProxyTable,
     session::{handle_new_proxy_resp, route_new_proxy_resp, settle_server_cmd, ProxyAttempts},
@@ -747,6 +747,9 @@ async fn route(
 pub struct RequestContext<'a> {
     pub attempts: &'a mut ProxyAttempts,
     pub last_health: &'a mut health::HealthSnapshot,
+    /// 面板新增的回滚 / 尝试归属账本（等 `NewProxyResp` 期间也会处理
+    /// `ServerCmd`，必须与主循环共用同一份）。
+    pub panel: &'a mut PanelAddState,
     pub hub: Option<&'a Arc<Hub>>,
     pub server_cmd: bool,
 }
@@ -835,6 +838,10 @@ async fn handle_request_inner(
             }
             let r = remove_live(conn, proxies, store, health, cfg, &reply, &name).await;
             let touched = r.is_ok();
+            if touched {
+                // 本机 Web 删除后，该名字不再属于任何面板新增尝试。
+                ctx.panel.forget(&name);
+            }
             let _ = reply.send(r);
             touched.then_some(name)
         }
@@ -857,11 +864,9 @@ async fn add_live(
     if proxies.get(&p.name).is_some() {
         return Err(format!("已存在同名代理 [{}]", p.name));
     }
-    let mut wire = NewProxy::from_config(&p, &cfg.user);
     // 客户端级 [transport] 开关也必须随动态新增的代理上报，否则服务端
     // 不知道数据面已加密/压缩；work_conn 侧仍按 cfg 包装，会直接乱码。
-    wire.use_encryption |= cfg.use_encryption;
-    wire.use_compression |= cfg.use_compression;
+    let wire = effective_new_proxy(&p, cfg);
 
     // 调用方若在排队/运行期间已断开（oneshot receiver 被 drop），别让它
     // "报错却生效"：在真正产生副作用（改本地表 / 发 NewProxy / 落盘）之前
@@ -967,6 +972,9 @@ async fn add_live(
                     if let Err(e) = store.put_local(&p) {
                         warn!(proxy = %p.name, error = %e, "写入 store 失败：重启后这条代理会丢失");
                     }
+                    // 这条是**本机 Web 新增**，不是面板 `ServerCmd` 新增：
+                    // 清掉同名残留的面板尝试记账（若之前面板新增已被删）。
+                    ctx.panel.forget(&p.name);
                     info!(proxy = %p.name, remote = %r.remote_addr, "管理界面新增代理成功");
                     return Ok(format!("代理 [{}] 已生效：{}", p.name, r.remote_addr));
                 }
@@ -1014,7 +1022,7 @@ async fn add_live(
                     warn!(op = %cmd.op, "等待 NewProxyResp 期间收到未协商的私有管理命令，忽略");
                     continue;
                 }
-                let resp = apply_server_cmd(proxies, &cfg.user, store, &cmd, conn).await;
+                let resp = apply_server_cmd(proxies, cfg, store, &cmd, &mut *ctx.panel, conn).await;
                 let attempts = &mut *ctx.attempts;
                 let last_health = &mut *ctx.last_health;
                 settle_server_cmd(&resp, proxies, health, last_health, attempts, cfg, conn)
@@ -1303,10 +1311,12 @@ mod tests {
     fn request_ctx<'a>(
         attempts: &'a mut ProxyAttempts,
         last_health: &'a mut health::HealthSnapshot,
+        panel: &'a mut PanelAddState,
     ) -> RequestContext<'a> {
         RequestContext {
             attempts,
             last_health,
+            panel,
             hub: None,
             server_cmd: false,
         }
@@ -1950,7 +1960,8 @@ mod tests {
         let handler = tokio::spawn(async move {
             let mut attempts = ProxyAttempts::default();
             let mut last_health = health::HealthSnapshot::new();
-            let mut ctx = request_ctx(&mut attempts, &mut last_health);
+            let mut panel = PanelAddState::default();
+            let mut ctx = request_ctx(&mut attempts, &mut last_health, &mut panel);
             let _ = handle_request_inner(
                 Request::AddProxy {
                     proxy,
@@ -2111,7 +2122,8 @@ mod tests {
         let (mut conn, mut peer) = frp_pair();
         let mut attempts = ProxyAttempts::default();
         let mut last_health = health::HealthSnapshot::new();
-        let mut ctx = request_ctx(&mut attempts, &mut last_health);
+        let mut panel = PanelAddState::default();
+        let mut ctx = request_ctx(&mut attempts, &mut last_health, &mut panel);
         let _ = tokio::time::timeout(
             Duration::from_millis(500),
             handle_request_inner(
@@ -2140,7 +2152,8 @@ mod tests {
         let (mut conn2, mut peer2) = frp_pair();
         let mut attempts2 = ProxyAttempts::default();
         let mut last_health2 = health::HealthSnapshot::new();
-        let mut ctx2 = request_ctx(&mut attempts2, &mut last_health2);
+        let mut panel2 = PanelAddState::default();
+        let mut ctx2 = request_ctx(&mut attempts2, &mut last_health2, &mut panel2);
         let _ = tokio::time::timeout(
             Duration::from_millis(500),
             handle_request_inner(
@@ -2295,7 +2308,8 @@ mod tests {
         let (mut conn, mut peer) = frp_pair();
         let mut attempts = ProxyAttempts::default();
         let mut last_health = health::HealthSnapshot::new();
-        let mut ctx = request_ctx(&mut attempts, &mut last_health);
+        let mut panel = PanelAddState::default();
+        let mut ctx = request_ctx(&mut attempts, &mut last_health, &mut panel);
         let (reply_tx, reply_rx) = oneshot::channel::<Result<String, String>>();
         let (started_tx, _started_rx) = oneshot::channel();
         let req = Request::RemoveProxy {
@@ -2430,6 +2444,7 @@ mod tests {
                                     proxy_name: "x".into(),
                                     proxy: Some(serde_json::to_value(&new_x).unwrap()),
                                     reason: "dashboard".into(),
+                                    ..Default::default()
                                 }))
                                 .await
                                 .unwrap();
@@ -2606,9 +2621,11 @@ mod tests {
         });
         let mut attempts = ProxyAttempts::default();
         let mut last_health = health::HealthSnapshot::new();
+        let mut panel = PanelAddState::default();
         let mut ctx = RequestContext {
             attempts: &mut attempts,
             last_health: &mut last_health,
+            panel: &mut panel,
             hub: Some(&hub),
             server_cmd: false,
         };

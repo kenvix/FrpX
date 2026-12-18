@@ -7,18 +7,37 @@
 //! 不变量：远程命令只能动动态代理（不得覆盖 / 删除配置来源的条目），且远程下发
 //! 的配置必须过 `validate_remote_proxy(_, true)` 的本机资源字段黑名单。
 
+use std::collections::HashMap;
+
 use anyhow::{anyhow, Result};
 use nfrp_common::{
-    config::ProxyConfig,
+    config::{ClientConfig, ProxyConfig},
     frp::{
         conn::FrpConn,
-        msg::{self, FrpMessage},
+        msg::{self, FrpMessage, NewProxy},
     },
     util,
 };
 use tracing::{info, warn};
 
-use crate::{registry, store};
+use crate::{
+    registry,
+    store::{self, StoreOrigin, StoredProxy},
+};
+
+/// 把代理配置搬成线协议 `NewProxy`，并把**客户端级**传输开关
+/// （`[transport] useEncryption` / `useCompression`）取或进去。
+///
+/// 启动注册、健康恢复、本机 Web 新增、服务端 `ServerCmd` 新增、以及回执里的
+/// `previous_proxy` 都必须用这一份实现：客户端 `work_conn` 侧按
+/// `cfg.use_encryption || proxy.use_encryption` 包装工作连接，服务端只能从
+/// `NewProxy` 的字段得知要不要解密/解压。两边算得不一样就是"能连上但数据全乱"。
+pub(crate) fn effective_new_proxy(p: &ProxyConfig, cfg: &ClientConfig) -> NewProxy {
+    let mut wire = NewProxy::from_config(p, &cfg.user);
+    wire.use_encryption |= cfg.use_encryption;
+    wire.use_compression |= cfg.use_compression;
+    wire
+}
 
 /// 一条 `ServerCmd` 成功执行后，实际在本地代理表上动了哪条代理。
 ///
@@ -36,6 +55,80 @@ use crate::{registry, store};
 pub(crate) enum ServerCmdOutcome {
     Added(String),
     Removed(String),
+    /// 回滚成功：恢复了覆盖前的动态配置（服务端也恢复了旧注册，**不要**再补
+    /// `CloseProxy`，否则会把刚恢复好的旧监听器注销掉）。
+    Restored(String),
+    /// 回滚对应的那次新增已不再是当前本地条目（被更晚的新增替换、已删除，
+    /// 或本地快照缺失）：保持现状，不补 `CloseProxy`。
+    RollbackSkipped(String),
+}
+
+/// 一次 `add_proxy` 覆盖前的动态条目（回滚时恢复）。
+#[derive(Debug, Clone)]
+struct PanelAddPrevious {
+    config: ProxyConfig,
+    /// 覆盖前 store 里的条目（保留原来源 Remote/Local，恢复时按原样写回）。
+    stored: Option<StoredProxy>,
+    /// 覆盖前该条目的 `ServerCmd(add_proxy)` ID；非面板新增（配置恢复 /
+    /// 本机 Web 新增）为空串。
+    add_id: String,
+}
+
+/// 一次成功的 `ServerCmd(add_proxy)` 的本地快照。
+#[derive(Debug, Clone)]
+struct PanelAddSnapshot {
+    /// 这次新增命令的 ID（回滚命令的 `rollback_of` 与之对应）。
+    attempt_id: String,
+    /// 本次新增写入本地表的原始配置（确认当前条目仍属于这次尝试）。
+    added: ProxyConfig,
+    /// 覆盖前的动态配置；没有旧动态条目时为 `None`。
+    previous: Option<PanelAddPrevious>,
+    /// 覆盖前旧配置的线上 `NewProxy` 形态（含客户端级加密/压缩），交给
+    /// 服务端在注册失败时恢复旧注册。
+    previous_wire: Option<serde_json::Value>,
+}
+
+/// 面板新增尝试账本：按名字记「当前条目属于哪次 `add_proxy`」以及覆盖前的
+/// 配置快照，供服务端注册失败回滚时恢复本地表 / store 与判断回滚归属。
+///
+/// 为什么需要 `attempt_id`：同名可以有两次重叠的面板新增（A 失败、B 成功）。
+/// A 的迟到回滚只带名字；若直接把当前条目删掉，就会误杀已经成功的 B。
+#[derive(Debug, Default)]
+pub(crate) struct PanelAddState {
+    /// `本地名 -> 最近一次成功应用的面板新增命令 ID`。
+    add_ids: HashMap<String, String>,
+    /// `本地名 -> 最近一次面板新增的回滚快照`。
+    snapshots: HashMap<String, PanelAddSnapshot>,
+}
+
+impl PanelAddState {
+    fn add_id(&self, name: &str) -> &str {
+        self.add_ids.get(name).map(String::as_str).unwrap_or("")
+    }
+
+    /// 该名字已不再由面板新增建立（本机 Web 删除 / 替换）时丢掉记账。
+    pub(crate) fn forget(&mut self, name: &str) {
+        self.add_ids.remove(name);
+        self.snapshots.remove(name);
+    }
+}
+
+fn proxy_config_eq(a: &ProxyConfig, b: &ProxyConfig) -> bool {
+    serde_json::to_value(a).ok() == serde_json::to_value(b).ok()
+}
+
+/// 一次 remove 命令可能命中的本地名：先原样，再剥本端 `user` 前缀（旧服务端
+/// 转发的可能是面板上的线上全名）。只返回当前确实存在的名字。
+fn remove_candidates(proxies: &registry::ProxyTable, user: &str, requested: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    if proxies.get(requested).is_some() {
+        out.push(requested.to_string());
+    }
+    let local = util::strip_user_prefix(user, requested);
+    if local != requested && proxies.get(local).is_some() {
+        out.push(local.to_string());
+    }
+    out
 }
 
 /// 执行一条服务端下发的管理命令，并把回执发回去。
@@ -44,80 +137,31 @@ pub(crate) enum ServerCmdOutcome {
 /// 收不到就只能在超时后报「已下发但结果未知」，体验很差。
 pub(crate) async fn apply_server_cmd(
     proxies: &registry::ProxyTable,
-    user: &str,
+    cfg: &ClientConfig,
     store: &store::Store,
     cmd: &msg::ServerCmd,
+    panel: &mut PanelAddState,
     conn: &mut FrpConn,
 ) -> Result<ServerCmdOutcome> {
     let result = match cmd.op.as_str() {
-        msg::CMD_ADD_PROXY => add_proxy_cmd(proxies, store, cmd).map(ServerCmdOutcome::Added),
+        msg::CMD_ADD_PROXY => {
+            add_proxy_cmd(proxies, cfg, store, panel, cmd).map(ServerCmdOutcome::Added)
+        }
         msg::CMD_REMOVE_PROXY => {
             let requested = cmd.proxy_name.clone();
             if requested.is_empty() {
                 Err(anyhow!("remove_proxy 缺少 proxy_name"))
+            } else if cmd.reason == "rollback" || !cmd.rollback_of.is_empty() {
+                remove_rollback(proxies, cfg, store, cmd, panel)
             } else {
-                // **只许删动态代理，不许删配置里的**。
-                //
-                // 配置文件的语义是"本机用户写下的意图"，服务端不该有能力让它
-                // 在运行期失效。实弹（`tmp/f2_remove_config_proxy.py`）：
-                // 面板对配置里的 `victim-ssh` 发一条 remove，端口立刻连不上，
-                // 客户端日志 `按服务端命令移除代理 proxy=victim-ssh total=0`。
-                //
-                // `remove_dynamic` 会对配置来源的条目返回 Err（带人话原因）。
-                //
-                // **列表名字必须能直接删**。
-                //
-                // 面板列表展示的是线上全名 `{user}.{name}`；服务端
-                // 下发的已是本地名，这里再兜一层：原样查不到时，剥掉本客户端
-                // `user` 前缀再查 —— 覆盖"客户端先升级、服务端还是旧版"的
-                // 滚动升级窗口（旧服务端转发的就是面板给的全名）。
-                // 修复前客户端拿全名查本地表 ⇒ 拒删，而服务端侧已经摘干净 ⇒
-                // 两端状态分裂、接口回 502 把"半成功"表达成失败。
-                let mut name = requested.clone();
-                let mut removed = proxies.remove_dynamic(&name);
-                if matches!(removed, Ok(None)) {
-                    let local = util::strip_user_prefix(user, &requested);
-                    if local != requested {
-                        let local = local.to_string();
-                        let again = proxies.remove_dynamic(&local);
-                        if !matches!(again, Ok(None)) {
-                            name = local;
-                            removed = again;
-                        }
-                    }
-                }
-                match removed {
-                    Err(e) => Err(anyhow!(e)),
-                    Ok(None) => {
-                        // 把当前有哪些代理一并报回去 —— 面板上最常见的失败原因
-                        // 就是名字打错，光说"没有"用户没法自查
-                        let have = proxies.names().join(", ");
-                        Err(anyhow!(
-                            "本地没有名为 [{requested}] 的代理（当前有：{}）",
-                            if have.is_empty() {
-                                "无".to_string()
-                            } else {
-                                have
-                            }
-                        ))
-                    }
-                    Ok(Some(_)) => {
-                        // store 里也要删 —— 否则下次启动它又"复活"，而用户已经
-                        // 在面板上明确删过一次了
-                        if let Err(e) = store.remove(&name) {
-                            warn!(proxy = %name, error = %e, "从 store 删除失败（内存里已移除）");
-                        }
-                        info!(proxy = %name, total = proxies.len(), reason = %cmd.reason, "按服务端命令移除代理");
-                        Ok(name)
-                    }
-                }
-                .map(ServerCmdOutcome::Removed)
+                remove_dynamic_by_name(proxies, &cfg.user, store, panel, &requested, &cmd.reason)
+                    .map(ServerCmdOutcome::Removed)
             }
         }
         other => Err(anyhow!("未知命令：{other}")),
     };
 
-    let resp = msg::ServerCmdResp {
+    let mut resp = msg::ServerCmdResp {
         id: cmd.id.clone(),
         op: cmd.op.clone(),
         proxy_name: cmd.proxy_name.clone(),
@@ -126,16 +170,228 @@ pub(crate) async fn apply_server_cmd(
             .map_err(|e| e.to_string())
             .err()
             .unwrap_or_default(),
+        ..Default::default()
     };
+    // `add_proxy` 成功时把**客户端实际使用的有效开关**与覆盖前的旧线上配置
+    // 交还服务端：客户端级 `[transport]` 开关只有客户端知道，服务端必须把
+    // 它写进注册的 `NewProxy`；旧配置则供替换失败时原样恢复。
+    if cmd.op == msg::CMD_ADD_PROXY {
+        if let Ok(ServerCmdOutcome::Added(name)) = &result {
+            if let Some(p) = proxies.get(name) {
+                resp.use_encryption = p.use_encryption || cfg.use_encryption;
+                resp.use_compression = p.use_compression || cfg.use_compression;
+            }
+            resp.previous_proxy = panel
+                .snapshots
+                .get(name)
+                .filter(|s| s.attempt_id == cmd.id)
+                .and_then(|s| s.previous_wire.clone());
+        }
+    }
     // 命令本身失败了也要**先把回执发出去**，再让上层记日志
     conn.send_msg(&FrpMessage::ServerCmdResp(resp)).await?;
     result
 }
 
+/// 普通 `remove_proxy`（含旧服务端的回滚命令）：只许删动态代理，不许删配置里的。
+fn remove_dynamic_by_name(
+    proxies: &registry::ProxyTable,
+    user: &str,
+    store: &store::Store,
+    panel: &mut PanelAddState,
+    requested: &str,
+    reason: &str,
+) -> Result<String> {
+    // **只许删动态代理，不许删配置里的**。
+    //
+    // 配置文件的语义是"本机用户写下的意图"，服务端不该有能力让它
+    // 在运行期失效。实弹（`tmp/f2_remove_config_proxy.py`）：
+    // 面板对配置里的 `victim-ssh` 发一条 remove，端口立刻连不上，
+    // 客户端日志 `按服务端命令移除代理 proxy=victim-ssh total=0`。
+    //
+    // `remove_dynamic` 会对配置来源的条目返回 Err（带人话原因）。
+    //
+    // **列表名字必须能直接删**。
+    //
+    // 面板列表展示的是线上全名 `{user}.{name}`；服务端
+    // 下发的已是本地名，这里再兜一层：原样查不到时，剥掉本客户端
+    // `user` 前缀再查 —— 覆盖"客户端先升级、服务端还是旧版"的
+    // 滚动升级窗口（旧服务端转发的就是面板给的全名）。
+    // 修复前客户端拿全名查本地表 ⇒ 拒删，而服务端侧已经摘干净 ⇒
+    // 两端状态分裂、接口回 502 把"半成功"表达成失败。
+    let mut name = requested.to_string();
+    let mut removed = proxies.remove_dynamic(&name);
+    if matches!(removed, Ok(None)) {
+        let local = util::strip_user_prefix(user, requested);
+        if local != requested {
+            let local = local.to_string();
+            let again = proxies.remove_dynamic(&local);
+            if !matches!(again, Ok(None)) {
+                name = local;
+                removed = again;
+            }
+        }
+    }
+    match removed {
+        Err(e) => Err(anyhow!(e)),
+        Ok(None) => {
+            // 把当前有哪些代理一并报回去 —— 面板上最常见的失败原因
+            // 就是名字打错，光说"没有"用户没法自查
+            let have = proxies.names().join(", ");
+            Err(anyhow!(
+                "本地没有名为 [{requested}] 的代理（当前有：{}）",
+                if have.is_empty() {
+                    "无".to_string()
+                } else {
+                    have
+                }
+            ))
+        }
+        Ok(Some(_)) => {
+            // store 里也要删 —— 否则下次启动它又"复活"，而用户已经
+            // 在面板上明确删过一次了
+            if let Err(e) = store.remove(&name) {
+                warn!(proxy = %name, error = %e, "从 store 删除失败（内存里已移除）");
+            }
+            panel.forget(&name);
+            info!(proxy = %name, total = proxies.len(), reason = %reason, "按服务端命令移除代理");
+            Ok(name)
+        }
+    }
+}
+
+/// 处理服务端回滚命令（`reason == "rollback"` 或带 `rollback_of`）。
+///
+/// 语义：
+/// * `rollback_of` 与当前本地条目的新增 ID 不一致 ⇒ 回滚的是已被更晚新增
+///   替换掉的旧尝试：保持现状、不补 `CloseProxy`；
+/// * `rollback_restore == true` 且快照里有旧动态配置 ⇒ 恢复本地表与 store，
+///   且**不补** `CloseProxy`（服务端已恢复旧注册）；
+/// * 否则按普通删除处理（并补 `CloseProxy`，由会话层执行）。
+fn remove_rollback(
+    proxies: &registry::ProxyTable,
+    cfg: &ClientConfig,
+    store: &store::Store,
+    cmd: &msg::ServerCmd,
+    panel: &mut PanelAddState,
+) -> Result<ServerCmdOutcome> {
+    let requested = cmd.proxy_name.as_str();
+    let candidates = remove_candidates(proxies, &cfg.user, requested);
+    let target = if cmd.rollback_of.is_empty() {
+        // 旧服务端（Round 17 及更早）：回滚只带名字，按旧行为删除当前条目。
+        candidates.into_iter().next()
+    } else {
+        candidates
+            .into_iter()
+            .find(|name| panel.add_id(name) == cmd.rollback_of)
+    };
+    let Some(name) = target else {
+        info!(
+            proxy = %requested,
+            rollback_of = %cmd.rollback_of,
+            "回滚针对的新增已不是当前本地条目（被更晚新增替换或已删除），保持现状"
+        );
+        return Ok(ServerCmdOutcome::RollbackSkipped(requested.to_string()));
+    };
+    let snapshot = panel
+        .snapshots
+        .get(&name)
+        .filter(|s| s.attempt_id == panel.add_id(&name))
+        .cloned();
+    let Some(snapshot) = snapshot else {
+        if cmd.rollback_restore {
+            // 服务端已恢复旧注册，但本地没有快照可恢复：不要乱删本地条目，
+            // 也不要发 CloseProxy 把服务端刚恢复的旧注册注销掉。
+            warn!(
+                proxy = %name,
+                "回滚要求恢复旧配置，但本地没有新增快照；保持本地条目不动"
+            );
+            return Ok(ServerCmdOutcome::RollbackSkipped(name));
+        }
+        // 没有快照（例如升级前应用的新增）：退回普通按名删除。
+        let removed = remove_dynamic_by_name(proxies, &cfg.user, store, panel, &name, &cmd.reason)?;
+        return Ok(ServerCmdOutcome::Removed(removed));
+    };
+
+    // 当前本地条目必须仍是那次失败新增写下的配置；否则说明它已被别的路径
+    // 改动，保守跳过而不是覆盖。
+    let current_matches = proxies
+        .get(&name)
+        .is_some_and(|current| proxy_config_eq(&current, &snapshot.added));
+    if !current_matches {
+        warn!(
+            proxy = %name,
+            rollback_of = %cmd.rollback_of,
+            "本地条目已不是失败新增的配置，跳过回滚"
+        );
+        panel.forget(&name);
+        return Ok(ServerCmdOutcome::RollbackSkipped(name));
+    }
+
+    if cmd.rollback_restore {
+        if let Some(prev) = &snapshot.previous {
+            proxies.remove_dynamic(&name).map_err(anyhow::Error::msg)?;
+            proxies
+                .insert_dynamic(prev.config.clone())
+                .map_err(anyhow::Error::msg)?;
+            restore_store_entry(store, &name, prev);
+            if prev.add_id.is_empty() {
+                panel.add_ids.remove(&name);
+            } else {
+                panel.add_ids.insert(name.clone(), prev.add_id.clone());
+            }
+            panel.snapshots.remove(&name);
+            info!(proxy = %name, "面板替换失败：已恢复覆盖前的动态代理配置");
+            return Ok(ServerCmdOutcome::Restored(name));
+        }
+        // `rollback_restore=true` 但新增前没有旧动态配置：只可能是服务端在
+        // 收到新增回执前就超时清扫（它此时还不知道有没有旧配置，所以无条件
+        // 带 restore=true）。新条目从未在服务端注册成功 ⇒ 删掉本地 / store
+        // 条目并走普通 `CloseProxy`，不能留下一个服务端不认识的代理。
+        let removed = remove_dynamic_by_name(proxies, &cfg.user, store, panel, &name, &cmd.reason)?;
+        return Ok(ServerCmdOutcome::Removed(removed));
+    }
+
+    // 回滚但服务端没有恢复旧注册（本来就没有旧配置，或恢复失败）：删除。
+    let removed = remove_dynamic_by_name(proxies, &cfg.user, store, panel, &name, &cmd.reason)?;
+    Ok(ServerCmdOutcome::Removed(removed))
+}
+
+/// 把覆盖前的 store 条目按原来源写回（或删除失败新增写入的条目）。
+fn restore_store_entry(store: &store::Store, name: &str, prev: &PanelAddPrevious) {
+    match &prev.stored {
+        Some(stored) => {
+            let r = match stored.origin {
+                StoreOrigin::Local => store.put_local(&stored.proxy),
+                StoreOrigin::Remote => store.put(&stored.proxy),
+                StoreOrigin::Unmarked => {
+                    // 旧文件没有来源标记：按恢复时的同一口径挑校验规则，
+                    // 不能让本机插件 / 非回环地址的旧条目恢复后被当成 Remote。
+                    if nfrp_common::config::validate_remote_proxy(&stored.proxy, true).is_ok() {
+                        store.put(&stored.proxy)
+                    } else {
+                        store.put_local(&stored.proxy)
+                    }
+                }
+            };
+            if let Err(e) = r {
+                warn!(proxy = %name, error = %e, "恢复旧代理到 store 失败");
+            }
+        }
+        None => {
+            if let Err(e) = store.remove(name) {
+                warn!(proxy = %name, error = %e, "从 store 删除失败新增条目失败");
+            }
+        }
+    }
+}
+
 /// 面板新增代理：把配置塞进本地表，再补发一条 `NewProxy` 让服务端开端口。
 fn add_proxy_cmd(
     proxies: &registry::ProxyTable,
+    cfg: &ClientConfig,
     store: &store::Store,
+    panel: &mut PanelAddState,
     cmd: &msg::ServerCmd,
 ) -> Result<String> {
     // 命令里带的是 `serde_json::Value` 而不是 `ProxyConfig`：
@@ -173,6 +429,19 @@ fn add_proxy_cmd(
     // 把用户的隧道永久打掉了（实弹 `tmp/f3b_rollback_kills_config_proxy.py`）。
     //
     // 只在第一步拒绝，整条链就断了 —— 用户的配置代理从头到尾没被动过。
+    //
+    // Round 18：即使覆盖的是**动态**代理，也要先把旧配置快照下来 ——
+    // 服务端新注册失败回滚时，客户端必须把旧配置恢复回去（否则"已回滚"
+    // 之后本地只剩空表，原本能用的代理被一次失败替换永久删掉）。
+    let previous = proxies.get(&name).map(|old| (*old).clone());
+    let previous_wire = previous
+        .as_ref()
+        .and_then(|old| serde_json::to_value(effective_new_proxy(old, cfg)).ok());
+    let previous_stored = store
+        .dynamic()
+        .into_iter()
+        .find(|stored| stored.proxy.name == name);
+    let previous_add_id = panel.add_id(&name).to_string();
     let existed = proxies
         .insert_dynamic(p.clone())
         .map_err(|e| anyhow::anyhow!(e))?
@@ -186,6 +455,26 @@ fn add_proxy_cmd(
         // 告诉面板"失败"反而会让用户以为隧道没起来。
         warn!(proxy = %name, error = %e, "写入 store 失败：重启后这条代理会丢失");
     }
+    // 记录本次新增的命令 ID 与回滚快照。`cmd.id` 为空（极旧服务端）时
+    // 仍记下快照，但新增 ID 记为空，回滚按旧行为走。
+    if !cmd.id.is_empty() {
+        panel.add_ids.insert(name.clone(), cmd.id.clone());
+    } else {
+        panel.add_ids.remove(&name);
+    }
+    panel.snapshots.insert(
+        name.clone(),
+        PanelAddSnapshot {
+            attempt_id: cmd.id.clone(),
+            added: p.clone(),
+            previous: previous.map(|config| PanelAddPrevious {
+                config,
+                stored: previous_stored,
+                add_id: previous_add_id,
+            }),
+            previous_wire,
+        },
+    );
     info!(proxy = %name, r#type = %p.proxy_type, total = proxies.len(), reason = %cmd.reason, "按服务端命令新增代理");
     Ok(name)
 }
@@ -197,6 +486,7 @@ mod tests {
 
     use nfrp_common::config::ClientConfig;
     use nfrp_common::frp;
+    use nfrp_common::frp::msg::NewProxy;
 
     // -----------------------------------------------------------------------
     // 面板下发的管理命令（ServerCmd）
@@ -240,12 +530,32 @@ mod tests {
             proxy_name: name.to_string(),
             proxy: Some(serde_json::to_value(&p).expect("序列化")),
             reason: "dashboard".to_string(),
+            ..Default::default()
         }
     }
 
     /// 测试用的"不落盘"的 store（`[store] path` 没配就是它）。
     fn no_store() -> store::Store {
         store::Store::from_config(&ClientConfig::default()).expect("默认配置永远不该失败")
+    }
+
+    fn cfg_for(user: &str) -> ClientConfig {
+        ClientConfig {
+            user: user.to_string(),
+            ..Default::default()
+        }
+    }
+
+    /// 旧用例的便捷入口：每次调用用独立账本（不跨调用保留回滚状态）。
+    async fn apply_cmd(
+        proxies: &registry::ProxyTable,
+        user: &str,
+        store: &store::Store,
+        cmd: &msg::ServerCmd,
+        conn: &mut FrpConn,
+    ) -> Result<ServerCmdOutcome> {
+        let mut panel = PanelAddState::default();
+        apply_server_cmd(proxies, &cfg_for(user), store, cmd, &mut panel, conn).await
     }
 
     /// 造一条带某个插件字段的服务端管理命令。
@@ -265,6 +575,7 @@ mod tests {
             proxy_name: name.to_string(),
             proxy: Some(serde_json::to_value(&p).expect("序列化")),
             reason: "dashboard".to_string(),
+            ..Default::default()
         }
     }
 
@@ -311,7 +622,7 @@ mod tests {
             let (mut me, _peer) = cmd_pair();
             let table = registry::ProxyTable::default();
             let cmd = add_cmd_with("evil", set);
-            let err = apply_server_cmd(&table, "", &no_store(), &cmd, &mut me)
+            let err = apply_cmd(&table, "", &no_store(), &cmd, &mut me)
                 .await
                 .expect_err(&format!("{field} 必须被拒绝"));
             let msg = err.to_string();
@@ -340,7 +651,7 @@ mod tests {
             let (mut me, _peer) = cmd_pair();
             let table = registry::ProxyTable::default();
             let cmd = add_cmd_with("ssrf", |p| p.local_addr = bad.to_string());
-            let err = apply_server_cmd(&table, "", &no_store(), &cmd, &mut me)
+            let err = apply_cmd(&table, "", &no_store(), &cmd, &mut me)
                 .await
                 .expect_err(&format!("{bad} 必须被拒绝"));
             assert!(
@@ -375,7 +686,7 @@ mod tests {
             let (mut me, _peer) = cmd_pair();
             let table = registry::ProxyTable::default();
             let cmd = add_cmd_with("local-ok", |p| p.local_addr = ok.to_string());
-            apply_server_cmd(&table, "", &no_store(), &cmd, &mut me)
+            apply_cmd(&table, "", &no_store(), &cmd, &mut me)
                 .await
                 .unwrap_or_else(|e| panic!("{ok} 是合法的本机地址，不该被拒：{e}"));
             assert_eq!(table.len(), 1, "{ok} 应当成功加入");
@@ -387,7 +698,7 @@ mod tests {
             let (mut me, _peer) = cmd_pair();
             let table = registry::ProxyTable::default();
             let cmd = add_cmd_with("local-bad", |p| p.local_addr = bad_host.to_string());
-            let err = apply_server_cmd(&table, "", &no_store(), &cmd, &mut me)
+            let err = apply_cmd(&table, "", &no_store(), &cmd, &mut me)
                 .await
                 .expect_err(&format!(
                     "{bad_host} 必须被拒（E-1）：它的解析结果取决于本机 hosts 与 DNS，\
@@ -463,7 +774,7 @@ mod tests {
                 p.local_addr = String::new();
                 set(p);
             });
-            let err = apply_server_cmd(&table, "", &no_store(), &cmd, &mut me)
+            let err = apply_cmd(&table, "", &no_store(), &cmd, &mut me)
                 .await
                 .expect_err(&format!("{label} 必须被拒绝（哪怕 local_addr 为空）"));
             assert!(
@@ -485,7 +796,7 @@ mod tests {
             p.local_addr = "127.0.0.1:8080".to_string();
             p.remote_port = 6100;
         });
-        apply_server_cmd(&table, "", &no_store(), &cmd, &mut me)
+        apply_cmd(&table, "", &no_store(), &cmd, &mut me)
             .await
             .expect("普通的回环代理应当照常放行");
         assert_eq!(table.len(), 1);
@@ -530,7 +841,7 @@ mod tests {
         let (mut me, _peer) = cmd_pair();
         let table = registry::ProxyTable::default();
         let cmd = add_cmd_with("bad-type", |p| p.proxy_type = "not-a-thing".to_string());
-        let err = apply_server_cmd(&table, "", &no_store(), &cmd, &mut me)
+        let err = apply_cmd(&table, "", &no_store(), &cmd, &mut me)
             .await
             .expect_err("不支持的代理类型必须被拒绝");
         assert!(
@@ -545,7 +856,7 @@ mod tests {
     async fn 管理命令_新增代理() {
         let (mut me, mut peer) = cmd_pair();
         let table = registry::ProxyTable::default();
-        apply_server_cmd(&table, "", &no_store(), &add_cmd("panel-web"), &mut me)
+        apply_cmd(&table, "", &no_store(), &add_cmd("panel-web"), &mut me)
             .await
             .expect("新增应当成功");
 
@@ -572,7 +883,7 @@ mod tests {
             proxy_name: "nope".to_string(),
             ..Default::default()
         };
-        apply_server_cmd(&table, "", &no_store(), &cmd, &mut me)
+        apply_cmd(&table, "", &no_store(), &cmd, &mut me)
             .await
             .expect_err("移除不存在的代理应当失败");
 
@@ -601,7 +912,7 @@ mod tests {
             op: "format_disk".to_string(),
             ..Default::default()
         };
-        apply_server_cmd(&table, "", &no_store(), &cmd, &mut me)
+        apply_cmd(&table, "", &no_store(), &cmd, &mut me)
             .await
             .expect_err("未知命令必须失败");
         assert!(expect_cmd_resp(&mut peer).await.error.contains("未知命令"));
@@ -622,7 +933,7 @@ mod tests {
             ..Default::default()
         }]);
 
-        apply_server_cmd(&table, "", &no_store(), &add_cmd("new"), &mut me)
+        apply_cmd(&table, "", &no_store(), &add_cmd("new"), &mut me)
             .await
             .expect("新增");
         let _ = expect_cmd_resp(&mut peer).await;
@@ -635,7 +946,7 @@ mod tests {
             proxy_name: "new".to_string(),
             ..Default::default()
         };
-        apply_server_cmd(&table, "", &no_store(), &cmd, &mut me)
+        apply_cmd(&table, "", &no_store(), &cmd, &mut me)
             .await
             .expect("移除动态代理");
         let _ = expect_cmd_resp(&mut peer).await;
@@ -650,7 +961,7 @@ mod tests {
             proxy_name: "old".to_string(),
             ..Default::default()
         };
-        apply_server_cmd(&table, "", &no_store(), &cmd, &mut me)
+        apply_cmd(&table, "", &no_store(), &cmd, &mut me)
             .await
             .expect_err("删配置代理必须被拒（F2）");
         let resp = expect_cmd_resp(&mut peer).await;
@@ -680,7 +991,7 @@ mod tests {
             p.remote_port = 9999;
             p.local_addr = "127.0.0.1:9".into();
         });
-        apply_server_cmd(&table, "", &no_store(), &cmd, &mut me)
+        apply_cmd(&table, "", &no_store(), &cmd, &mut me)
             .await
             .expect_err("覆盖配置代理必须被拒（F3）");
         let resp = expect_cmd_resp(&mut peer).await;
@@ -724,16 +1035,16 @@ mod tests {
         let user = "probeuser";
 
         // 动态加两条（`add_proxy_cmd` 会把它们放进"可被远程删除"的表）
-        apply_server_cmd(&table, user, &no_store(), &add_cmd("web"), &mut me)
+        apply_cmd(&table, user, &no_store(), &add_cmd("web"), &mut me)
             .await
             .expect("动态添加 web");
-        apply_server_cmd(&table, user, &no_store(), &add_cmd("web2"), &mut me)
+        apply_cmd(&table, user, &no_store(), &add_cmd("web2"), &mut me)
             .await
             .expect("动态添加 web2");
         assert_eq!(table.len(), 2);
 
         // ① 旧服务端行为：下发**全名** `probeuser.web` —— 必须容错到本地名
-        apply_server_cmd(
+        apply_cmd(
             &table,
             user,
             &no_store(),
@@ -748,14 +1059,14 @@ mod tests {
         );
 
         // ② 对照：下发本地名
-        apply_server_cmd(&table, user, &no_store(), &remove_cmd("web2"), &mut me)
+        apply_cmd(&table, user, &no_store(), &remove_cmd("web2"), &mut me)
             .await
             .expect("本地名删除应成功");
         assert_eq!(table.len(), 0);
 
         // ③ 窥探面：不相干的名字不能被"剥前缀"误删
         //     （user=probeuser，删 "alice.web" 时 strip 是恒等 ⇒ 仍应报"没有"）
-        let err = apply_server_cmd(&table, user, &no_store(), &remove_cmd("alice.web"), &mut me)
+        let err = apply_cmd(&table, user, &no_store(), &remove_cmd("alice.web"), &mut me)
             .await
             .expect_err("别人的前缀不该被剥");
         assert!(
@@ -784,16 +1095,15 @@ mod tests {
         }]);
         let user = "alice";
 
-        apply_server_cmd(&table, user, &no_store(), &add_cmd("alice.web"), &mut me)
+        apply_cmd(&table, user, &no_store(), &add_cmd("alice.web"), &mut me)
             .await
             .expect("动态添加 alice.web");
         assert_eq!(table.len(), 2, "配置 web 与动态 alice.web 同时存在");
 
         // 服务端下发本地名 `alice.web`：精确命中动态条目，只删它。
-        let outcome =
-            apply_server_cmd(&table, user, &no_store(), &remove_cmd("alice.web"), &mut me)
-                .await
-                .expect("删除动态 alice.web");
+        let outcome = apply_cmd(&table, user, &no_store(), &remove_cmd("alice.web"), &mut me)
+            .await
+            .expect("删除动态 alice.web");
         assert_eq!(
             outcome,
             ServerCmdOutcome::Removed("alice.web".to_string()),
@@ -807,10 +1117,10 @@ mod tests {
 
         // 滚动升级窗口：旧服务端下发带前缀的 `alice.alice.web`，剥一层后
         // 才命中动态 `alice.web`；返回值同样必须是实际删掉的本地名。
-        apply_server_cmd(&table, user, &no_store(), &add_cmd("alice.web"), &mut me)
+        apply_cmd(&table, user, &no_store(), &add_cmd("alice.web"), &mut me)
             .await
             .expect("再次动态添加 alice.web");
-        let outcome = apply_server_cmd(
+        let outcome = apply_cmd(
             &table,
             user,
             &no_store(),
@@ -828,5 +1138,396 @@ mod tests {
             table.get("web").is_some(),
             "剥前缀兜底同样不能误伤配置代理 web"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // Round 18：面板替换失败的旧配置恢复 + 重叠新增的归属判断
+    // -----------------------------------------------------------------------
+
+    fn dynamic_proxy(name: &str, port: u16) -> ProxyConfig {
+        ProxyConfig {
+            name: name.to_string(),
+            proxy_type: "tcp".to_string(),
+            local_addr: "127.0.0.1:8080".to_string(),
+            remote_port: port,
+            ..Default::default()
+        }
+    }
+
+    fn rollback_cmd(
+        id: &str,
+        name: &str,
+        rollback_of: &str,
+        rollback_restore: bool,
+    ) -> msg::ServerCmd {
+        msg::ServerCmd {
+            id: id.to_string(),
+            op: msg::CMD_REMOVE_PROXY.to_string(),
+            proxy_name: name.to_string(),
+            reason: "rollback".to_string(),
+            rollback_of: rollback_of.to_string(),
+            rollback_restore,
+            ..Default::default()
+        }
+    }
+
+    fn add_cmd_with_id(id: &str, name: &str, port: u16) -> msg::ServerCmd {
+        msg::ServerCmd {
+            id: id.to_string(),
+            op: msg::CMD_ADD_PROXY.to_string(),
+            proxy_name: name.to_string(),
+            proxy: Some(serde_json::to_value(dynamic_proxy(name, port)).expect("序列化")),
+            reason: "dashboard".to_string(),
+            ..Default::default()
+        }
+    }
+
+    /// Round 18 Finding 1：同名替换的新配置服务端注册失败后，服务端恢复旧注册
+    /// 并下发 `rollback_restore=true`；客户端必须把覆盖前的动态配置与 store
+    /// 原样恢复（含原 store 来源），而不是把旧代理一起删掉。
+    #[tokio::test]
+    async fn round18_failed_replacement_rollback_restores_old_dynamic_proxy_and_store() {
+        let dir = std::env::temp_dir().join(format!("nfrp-cmd-r18-restore-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("store.json");
+        let mut cfg = cfg_for("alice");
+        cfg.store.path = path.to_string_lossy().into_owned();
+        let store = store::Store::from_config(&cfg).expect("store");
+        let old = dynamic_proxy("target", 7000);
+        // 旧条目是本机 Web 加的（Local 来源）：回滚恢复后来源不能被改成 Remote。
+        store.put_local(&old).expect("写入旧 store 条目");
+        let table = registry::ProxyTable::default();
+        table.load_dynamic([old]);
+        let mut panel = PanelAddState::default();
+        let (mut me, mut peer) = cmd_pair();
+
+        let add = add_cmd_with_id("cmd-add-target", "target", 7001);
+        let outcome = apply_server_cmd(&table, &cfg, &store, &add, &mut panel, &mut me)
+            .await
+            .expect("替换新增应先在本地生效");
+        assert_eq!(outcome, ServerCmdOutcome::Added("target".into()));
+        let resp = expect_cmd_resp(&mut peer).await;
+        assert!(resp.error.is_empty(), "{}", resp.error);
+        assert_eq!(
+            table.get("target").expect("新配置").remote_port,
+            7001,
+            "新增后本地应是新配置"
+        );
+        let previous: NewProxy = serde_json::from_value(
+            resp.previous_proxy
+                .clone()
+                .expect("覆盖已有动态代理时必须带 previous_proxy"),
+        )
+        .expect("previous_proxy 应为 NewProxy");
+        assert_eq!(previous.proxy_name, "alice.target");
+        assert_eq!(previous.remote_port, 7000, "previous_proxy 应是旧配置");
+
+        let rb = rollback_cmd("cmd-rb-target", "target", "cmd-add-target", true);
+        let outcome = apply_server_cmd(&table, &cfg, &store, &rb, &mut panel, &mut me)
+            .await
+            .expect("回滚应成功");
+        assert_eq!(
+            outcome,
+            ServerCmdOutcome::Restored("target".into()),
+            "带 rollback_restore 的匹配回滚应恢复旧配置"
+        );
+        let resp = expect_cmd_resp(&mut peer).await;
+        assert!(resp.error.is_empty(), "{}", resp.error);
+        assert_eq!(
+            table.get("target").expect("旧配置应被恢复").remote_port,
+            7000,
+            "回滚后必须恢复覆盖前的旧代理配置，不能只剩空表"
+        );
+        let stored = store.dynamic();
+        assert_eq!(stored.len(), 1, "store 里也应只剩恢复后的旧条目");
+        assert_eq!(stored[0].proxy.remote_port, 7000);
+        assert_eq!(
+            stored[0].origin,
+            StoreOrigin::Local,
+            "恢复 store 时不能丢掉原来源（Local 条目不应被写成 Remote）"
+        );
+
+        // 同一条回滚重复到达：当前条目已不是失败新增的配置（旧 add id 已恢复
+        // 为 Local 条目的空 ID），必须幂等跳过。
+        let outcome = apply_server_cmd(&table, &cfg, &store, &rb, &mut panel, &mut me)
+            .await
+            .expect("重复回滚也应回成功");
+        assert_eq!(outcome, ServerCmdOutcome::RollbackSkipped("target".into()));
+        let resp = expect_cmd_resp(&mut peer).await;
+        assert!(resp.error.is_empty(), "{}", resp.error);
+        assert_eq!(
+            table.get("target").expect("旧配置仍在").remote_port,
+            7000,
+            "重复回滚不能把已恢复的旧代理删掉"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Round 18 Finding 2：A(bad) 之后 B(good) 成功新增；A 的迟到回滚
+    /// （`rollback_of` 指向 A）不能删掉当前属于 B 的本地条目。
+    #[tokio::test]
+    async fn round18_rollback_of_older_add_keeps_later_add() {
+        let cfg = cfg_for("alice");
+        let table = registry::ProxyTable::default();
+        let store = no_store();
+        let mut panel = PanelAddState::default();
+        let (mut me, mut peer) = cmd_pair();
+
+        let a = add_cmd_with_id("cmd-a", "target", 7001);
+        apply_server_cmd(&table, &cfg, &store, &a, &mut panel, &mut me)
+            .await
+            .expect("A 本地应用");
+        let _ = expect_cmd_resp(&mut peer).await;
+        let b = add_cmd_with_id("cmd-b", "target", 7002);
+        apply_server_cmd(&table, &cfg, &store, &b, &mut panel, &mut me)
+            .await
+            .expect("B 本地应用");
+        let _ = expect_cmd_resp(&mut peer).await;
+        assert_eq!(
+            table.get("target").expect("B 在表").remote_port,
+            7002,
+            "B 应已替换 A"
+        );
+
+        let rb_a = rollback_cmd("cmd-rb-a", "target", "cmd-a", false);
+        let outcome = apply_server_cmd(&table, &cfg, &store, &rb_a, &mut panel, &mut me)
+            .await
+            .expect("A 的迟到回滚应回成功");
+        assert_eq!(
+            outcome,
+            ServerCmdOutcome::RollbackSkipped("target".into()),
+            "A 的回滚不能动当前属于 B 的条目"
+        );
+        let resp = expect_cmd_resp(&mut peer).await;
+        assert!(resp.error.is_empty(), "{}", resp.error);
+        assert_eq!(
+            table.get("target").expect("B 必须还在").remote_port,
+            7002,
+            "B 的本地配置必须被保留"
+        );
+        assert!(
+            !matches!(outcome, ServerCmdOutcome::Removed(_)),
+            "跳过回滚时不能返回 Removed，否则会话层会补发 CloseProxy 把 B 的监听器关掉"
+        );
+
+        // 对照：B 自己的回滚（`rollback_of` 匹配）仍然正常删除。
+        let rb_b = rollback_cmd("cmd-rb-b", "target", "cmd-b", false);
+        let outcome = apply_server_cmd(&table, &cfg, &store, &rb_b, &mut panel, &mut me)
+            .await
+            .expect("B 的回滚应成功");
+        assert_eq!(outcome, ServerCmdOutcome::Removed("target".into()));
+        let _ = expect_cmd_resp(&mut peer).await;
+        assert!(table.get("target").is_none(), "B 的回滚应删掉 B");
+    }
+
+    /// Round 18 Finding 2 / 超时清扫：服务端在客户端还没回 add 回执时超时，
+    /// 此时它不知道有没有旧配置，会无条件带 `rollback_restore=true`。
+    /// 本地快照显示新增前没有旧动态配置 ⇒ 必须删掉新条目（并让会话层补
+    /// `CloseProxy`），不能当成"无可回滚"而留下服务端从未注册的代理。
+    #[tokio::test]
+    async fn round18_rollback_restore_without_previous_removes_new_add() {
+        let cfg = cfg_for("alice");
+        let table = registry::ProxyTable::default();
+        let store = no_store();
+        let mut panel = PanelAddState::default();
+        let (mut me, mut peer) = cmd_pair();
+
+        let add = add_cmd_with_id("cmd-new", "fresh", 7010);
+        apply_server_cmd(&table, &cfg, &store, &add, &mut panel, &mut me)
+            .await
+            .expect("新增");
+        let _ = expect_cmd_resp(&mut peer).await;
+        assert!(table.get("fresh").is_some());
+
+        let rb = rollback_cmd("cmd-rb-new", "fresh", "cmd-new", true);
+        let outcome = apply_server_cmd(&table, &cfg, &store, &rb, &mut panel, &mut me)
+            .await
+            .expect("超时清扫回滚应成功");
+        assert_eq!(
+            outcome,
+            ServerCmdOutcome::Removed("fresh".into()),
+            "没有旧配置时回滚应删除新条目（并走普通 CloseProxy）"
+        );
+        let resp = expect_cmd_resp(&mut peer).await;
+        assert!(resp.error.is_empty(), "{}", resp.error);
+        assert!(table.get("fresh").is_none(), "超时新增的条目必须被删掉");
+    }
+
+    /// Round 18 Finding 2 / 服务端恢复失败：`rollback_restore=false` 的匹配
+    /// 回滚仍是普通删除（依赖会话层补 `CloseProxy`），不能误走"恢复旧配置"。
+    #[tokio::test]
+    async fn round18_rollback_without_restore_removes_replacement() {
+        let cfg = cfg_for("alice");
+        let table = registry::ProxyTable::default();
+        table.load_dynamic([dynamic_proxy("target", 7000)]);
+        let store = no_store();
+        let mut panel = PanelAddState::default();
+        let (mut me, mut peer) = cmd_pair();
+
+        let add = add_cmd_with_id("cmd-add", "target", 7001);
+        apply_server_cmd(&table, &cfg, &store, &add, &mut panel, &mut me)
+            .await
+            .expect("替换新增");
+        let _ = expect_cmd_resp(&mut peer).await;
+
+        let rb = rollback_cmd("cmd-rb", "target", "cmd-add", false);
+        let outcome = apply_server_cmd(&table, &cfg, &store, &rb, &mut panel, &mut me)
+            .await
+            .expect("回滚");
+        assert_eq!(
+            outcome,
+            ServerCmdOutcome::Removed("target".into()),
+            "服务端没能恢复旧注册时应删掉新条目"
+        );
+        let _ = expect_cmd_resp(&mut peer).await;
+        assert!(table.get("target").is_none());
+    }
+
+    /// 滚动升级：旧服务端（Round 17 及更早）的回滚命令只有 `reason=rollback`、
+    /// 没有 `rollback_of` / `rollback_restore`，必须保持按名字删除的旧行为。
+    #[tokio::test]
+    async fn round18_legacy_rollback_without_rollback_of_still_removes() {
+        let cfg = cfg_for("alice");
+        let table = registry::ProxyTable::default();
+        table.load_dynamic([dynamic_proxy("target", 7000)]);
+        let store = no_store();
+        let mut panel = PanelAddState::default();
+        let (mut me, mut peer) = cmd_pair();
+
+        let add = add_cmd_with_id("cmd-legacy-add", "target", 7001);
+        apply_server_cmd(&table, &cfg, &store, &add, &mut panel, &mut me)
+            .await
+            .expect("新增");
+        let _ = expect_cmd_resp(&mut peer).await;
+
+        let legacy = msg::ServerCmd {
+            id: "cmd-legacy-rb".into(),
+            op: msg::CMD_REMOVE_PROXY.into(),
+            proxy_name: "target".into(),
+            reason: "rollback".into(),
+            ..Default::default()
+        };
+        let outcome = apply_server_cmd(&table, &cfg, &store, &legacy, &mut panel, &mut me)
+            .await
+            .expect("旧式回滚");
+        assert_eq!(outcome, ServerCmdOutcome::Removed("target".into()));
+        let resp = expect_cmd_resp(&mut peer).await;
+        assert!(resp.error.is_empty(), "{}", resp.error);
+        assert!(table.get("target").is_none(), "旧式回滚仍按名字删除");
+    }
+
+    /// 服务端恢复了旧注册（`rollback_restore=true`），但客户端没有对应快照
+    /// （例如新增根本没应用到本地）：不能乱删当前条目，也不能补 `CloseProxy`。
+    #[tokio::test]
+    async fn round18_rollback_restore_with_missing_snapshot_keeps_entry() {
+        let cfg = cfg_for("alice");
+        let table = registry::ProxyTable::default();
+        let store = no_store();
+        let mut panel = PanelAddState::default();
+        let (mut me, mut peer) = cmd_pair();
+
+        let add = add_cmd_with_id("cmd-lost", "kept", 7010);
+        apply_server_cmd(&table, &cfg, &store, &add, &mut panel, &mut me)
+            .await
+            .expect("新增");
+        let _ = expect_cmd_resp(&mut peer).await;
+        // 模拟本地快照丢失。
+        panel.snapshots.remove("kept");
+
+        let rb = rollback_cmd("cmd-rb-lost", "kept", "cmd-lost", true);
+        let outcome = apply_server_cmd(&table, &cfg, &store, &rb, &mut panel, &mut me)
+            .await
+            .expect("缺快照的回滚应回成功");
+        assert_eq!(outcome, ServerCmdOutcome::RollbackSkipped("kept".into()));
+        let resp = expect_cmd_resp(&mut peer).await;
+        assert!(resp.error.is_empty(), "{}", resp.error);
+        assert!(
+            table.get("kept").is_some(),
+            "缺快照时不能把服务端已恢复的旧注册对应条目乱删"
+        );
+    }
+
+    /// Round 18 Finding 3：面板/API 新增的 `ServerCmdResp` 必须带上客户端级
+    /// `use_encryption` / `use_compression`（代理级取或客户端级），否则服务端
+    /// 按未加密/未压缩注册，而客户端 work conn 仍按 cfg 包装 ⇒ 数据全乱。
+    #[tokio::test]
+    async fn round18_add_response_reports_effective_client_level_flags() {
+        let mut cfg = cfg_for("alice");
+        cfg.use_encryption = true;
+        cfg.use_compression = true;
+        let table = registry::ProxyTable::default();
+        table.load_dynamic([ProxyConfig {
+            name: "target".to_string(),
+            proxy_type: "tcp".to_string(),
+            local_addr: "127.0.0.1:8080".to_string(),
+            remote_port: 7000,
+            use_encryption: true,
+            ..Default::default()
+        }]);
+        let store = no_store();
+        let mut panel = PanelAddState::default();
+        let (mut me, mut peer) = cmd_pair();
+
+        let add = add_cmd_with_id("cmd-enc", "target", 7001);
+        apply_server_cmd(&table, &cfg, &store, &add, &mut panel, &mut me)
+            .await
+            .expect("新增");
+        let resp = expect_cmd_resp(&mut peer).await;
+        assert!(resp.error.is_empty(), "{}", resp.error);
+        assert!(
+            resp.use_encryption,
+            "客户端级 use_encryption=true 必须随 add 回执告诉服务端"
+        );
+        assert!(
+            resp.use_compression,
+            "客户端级 use_compression=true 必须随 add 回执告诉服务端"
+        );
+        let previous: NewProxy = serde_json::from_value(
+            resp.previous_proxy
+                .clone()
+                .expect("覆盖动态代理时应带 previous_proxy"),
+        )
+        .expect("previous_proxy 应为 NewProxy");
+        assert!(
+            previous.use_encryption && previous.use_compression,
+            "旧配置的 previous_proxy 同样要带客户端级有效开关（服务端恢复旧注册时要用）"
+        );
+        assert_eq!(previous.remote_port, 7000);
+
+        // 没有覆盖旧条目时 previous_proxy 为空。
+        let add_new = add_cmd_with_id("cmd-enc2", "fresh", 7002);
+        apply_server_cmd(&table, &cfg, &store, &add_new, &mut panel, &mut me)
+            .await
+            .expect("新增 fresh");
+        let resp = expect_cmd_resp(&mut peer).await;
+        assert!(resp.use_encryption && resp.use_compression);
+        assert!(
+            resp.previous_proxy.is_none(),
+            "没有旧动态条目时 previous_proxy 应为空"
+        );
+
+        // 对照：客户端级全关 + 代理级显式打开 ⇒ 有效开关仍应为 true。
+        let cfg_off = cfg_for("alice");
+        let table2 = registry::ProxyTable::default();
+        let (mut me2, mut peer2) = cmd_pair();
+        let mut proxy_on = dynamic_proxy("proxy-on", 7003);
+        proxy_on.use_encryption = true;
+        let cmd_on = msg::ServerCmd {
+            id: "cmd-proxy-on".into(),
+            op: msg::CMD_ADD_PROXY.into(),
+            proxy_name: "proxy-on".into(),
+            proxy: Some(serde_json::to_value(&proxy_on).unwrap()),
+            reason: "dashboard".into(),
+            ..Default::default()
+        };
+        apply_server_cmd(&table2, &cfg_off, &store, &cmd_on, &mut panel, &mut me2)
+            .await
+            .expect("新增 proxy-on");
+        let resp = expect_cmd_resp(&mut peer2).await;
+        assert!(
+            resp.use_encryption,
+            "代理级 use_encryption=true 也必须出现在有效开关里"
+        );
+        assert!(!resp.use_compression);
     }
 }
