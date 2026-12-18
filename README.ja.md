@@ -266,7 +266,7 @@ wire format は 0.6.x とバイト単位で同一になります。
 
 ### エンジニアリング品質
 
-自動テスト 1968 件を通過。実際の QUIC スタックのハンドシェイク、エンドツーエンド
+自動テスト 2058 件を通過。実際の QUIC スタックのハンドシェイク、エンドツーエンド
 統合、公式 frpc/frps から取得した暗号文に対する復号回帰を含みます。
 `cargo audit` の検出はゼロ。リリース成果物には `SHA256SUMS` と Ed25519 署名を
 添付しています。リポジトリには再現可能な `cargo-fuzz` target が 4 つ
@@ -464,17 +464,17 @@ wire magic とバージョン文字列、パッケージ内の `frps` / `frpc` �
 
 ## 品質保証
 
-<!-- test-ignored: windows=15 linux=12 -->
+<!-- test-ignored: windows=16 linux=13 -->
 ```bash
 cargo fmt --all -- --check                              # フォーマット
 cargo clippy --workspace --all-targets -- -D warnings   # 静的解析、警告 0
-cargo test --workspace                                  # 1968 通過 / 0 失敗 / 15 ignored（Windows）/ 12（Linux）
+cargo test --workspace                                  # 2058 通過 / 0 失敗 / 15 ignored（Windows）/ 12（Linux）
 ```
 
-ignored の件数はプラットフォームで異なります。Windows は 15 件（管理者権限と
-`wintun.dll` が必要な Wintun テスト 3 件、手動マイクロベンチ `bench_vhost_lookup`
-と VNet フレームカーソル各 1 件、`ignore` 指定のドキュメント例 10 件）、Linux は
-12 件（マイクロベンチとドキュメント例）です。壊れたテストを飛ばしているのではありません。
+ignored の件数はプラットフォームで異なります。Windows は 16 件（管理者権限と
+`wintun.dll` が必要な Wintun テスト 3 件、手動マイクロベンチ `bench_vhost_lookup`・
+VNet フレームカーソル・HTTP 定長リレー各 1 件、`ignore` 指定のドキュメント例 10 件）、
+Linux は 13 件（マイクロベンチとドキュメント例）です。壊れたテストを飛ばしているのではありません。
 
 CI は push / PR のたびに同じ 3 つのゲートを実行し、さらに 3 つの OS での
 全テスト、2 つの musl ターゲットへのクロスビルド、エンドツーエンドの
@@ -499,11 +499,12 @@ CI マトリクス、依存関係セキュリティが実際にどこまでカ�
   `--features nfrp-common/io-uring` でビルドし、`NFRP_IO_URING=auto`（または `require`；
   未設定 / `off` は epoll のまま）を設定すると、両端が裸の `TcpStream` のときだけ使われます。
   TLS / yamux / 暗号化 / 圧縮 / 帯域制限は epoll のままです。`auto` のフォールバックは
-  ring のセットアップ失敗時のみで、固定バッファの READ/WRITE（splice なし）を使います。
-  WSL2 ループバックでのスループット向上は未確定です（[QUALITY.md](QUALITY.md) 参照）。
-  Linux TUN は引き続き `AsyncFd` で 1 パケットごとに read/write（io_uring なし）、
-  Windows Wintun は専用のブロッキング `WaitForMultipleObjectsEx` スレッド + 有界 `mpsc`
-  チャネルで、IOCP ではありません。
+  ring のセットアップ失敗時のみで、既定は固定バッファの READ/WRITE、任意で
+  `NFRP_IO_URING_SPLICE=1`（既定オフ）により `IORING_OP_SPLICE` の pipe ゼロコピーを
+  有効化し、非対応時は ring 内で自動フォールバックします。WSL2 ループバックでの
+  スループット向上は未確定です（[QUALITY.md](QUALITY.md) 参照）。Linux TUN は引き続き
+  `AsyncFd` で 1 パケットごとに read/write（io_uring なし）、Windows Wintun は専用の
+  ブロッキング `WaitForMultipleObjectsEx` スレッド + バイト予算 RX キューで、IOCP ではありません。
 - **再現**：`python3 scripts/bench_mem.py --nfrp-bin-dir target/release`（Linux VmRSS、
   `--official-frps ...` で公式比較）、`python3 scripts/bench_relay.py --nfrp-bin-dir target/release`
   （ループバック TCP goodput、`--official-bin-dir ...` / `--encrypt` / `--no-tcp-mux` / `--rss`）。

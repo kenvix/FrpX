@@ -272,7 +272,7 @@ quic = true
 
 ### Качество инженерии
 
-1968 автоматических тестов, включая рукопожатие на реальном стеке QUIC,
+2058 автоматических тестов, включая рукопожатие на реальном стеке QUIC,
 сквозную интеграцию и регрессии расшифровки на шифртексте, снятом с
 официальных frpc/frps; `cargo audit` не находит ничего; релизные артефакты
 сопровождаются `SHA256SUMS` и подписью Ed25519. В репозитории есть четыре
@@ -478,16 +478,16 @@ NFrp работает на любой стороне официального fr
 
 ## Гарантии качества
 
-<!-- test-ignored: windows=15 linux=12 -->
+<!-- test-ignored: windows=16 linux=13 -->
 ```bash
 cargo fmt --all -- --check                              # форматирование
 cargo clippy --workspace --all-targets -- -D warnings   # статический анализ, 0 предупреждений
-cargo test --workspace                                  # 1968 пройдено / 0 провалено / 15 ignored (Windows) / 12 (Linux)
+cargo test --workspace                                  # 2058 пройдено / 0 провалено / 15 ignored (Windows) / 12 (Linux)
 ```
 
-Число ignored зависит от платформы: в Windows 15 (3 теста Wintun, которым нужны
-права администратора и `wintun.dll`, 2 ручных микробенчмарка `bench_vhost_lookup`
-и VNet-курсора, плюс 10 примеров документации с `ignore`); в Linux 12
+Число ignored зависит от платформы: в Windows 16 (3 теста Wintun, которым нужны
+права администратора и `wintun.dll`, 3 ручных микробенчмарка `bench_vhost_lookup`,
+VNet-курсора и HTTP fixed-relay, плюс 10 примеров документации с `ignore`); в Linux 13
 (микробенчмарки и примеры документации). Это не сломанные пропущенные тесты.
 
 CI запускает те же три проверки на каждый push / PR, плюс полный набор тестов
@@ -513,8 +513,10 @@ CI, что именно покрывает проверка зависимост
   `--features nfrp-common/io-uring` и задайте `NFRP_IO_URING=auto` (или `require`;
   без переменной / `off` остаётся epoll); он работает только когда оба конца — голые
   `TcpStream`. TLS / yamux / шифрование / сжатие / ограничение полосы остаются на epoll.
-  `auto` откатывается на epoll только при ошибке установки ring; это fixed-buffer
-  READ/WRITE (без splice), а выигрыш на loopback WSL2 не доказан (см. [QUALITY.md](QUALITY.md)).
+  `auto` откатывается на epoll только при ошибке установки ring; по умолчанию это
+  fixed-buffer READ/WRITE, опционально `NFRP_IO_URING_SPLICE=1` (по умолчанию выкл.)
+  включает `IORING_OP_SPLICE` pipe zero-copy с автоматическим fallback внутри ring;
+  выигрыш на loopback WSL2 не доказан (см. [QUALITY.md](QUALITY.md)).
   TUN в Linux по-прежнему `AsyncFd` с одним read/write на пакет (без io_uring);
   Wintun в Windows — выделенный блокирующий поток `WaitForMultipleObjectsEx` и
   ограниченный канал `mpsc`, не IOCP.

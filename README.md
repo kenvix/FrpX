@@ -272,7 +272,7 @@ wire format is then byte-for-byte identical to 0.6.x.
 
 ### Engineering quality
 
-1968 automated tests, including real QUIC stack handshakes, end-to-end
+2058 automated tests, including real QUIC stack handshakes, end-to-end
 integration, and decryption regressions against ciphertext captured from
 official frpc/frps; `cargo audit` reports zero hits; release artifacts ship
 with `SHA256SUMS` and an Ed25519 signature. The repository also carries four
@@ -472,18 +472,18 @@ Other things to note:
 
 ## Quality assurance
 
-<!-- test-ignored: windows=15 linux=12 -->
+<!-- test-ignored: windows=16 linux=13 -->
 ```bash
 cargo fmt --all -- --check                              # formatting
 cargo clippy --workspace --all-targets -- -D warnings   # static analysis, 0 warnings
-cargo test --workspace                                  # 1968 passed / 0 failed / 15 ignored (Windows) / 12 (Linux)
+cargo test --workspace                                  # 2058 passed / 0 failed / 15 ignored (Windows) / 12 (Linux)
 ```
 
-The ignored count differs by platform: Windows has 15 (3 Wintun device tests
-that need administrator rights and `wintun.dll`, two manual microbenchmarks
-`bench_vhost_lookup` and `vnet` frame-cursor, plus 10 doc examples marked
-`ignore`); Linux has 12 (the microbenchmarks plus the 10 doc examples). None
-of them are broken tests.
+The ignored count differs by platform: Windows has 16 (3 Wintun device tests
+that need administrator rights and `wintun.dll`, three manual microbenchmarks
+`bench_vhost_lookup`, VNet frame-cursor and HTTP fixed-relay, plus 10 doc
+examples marked `ignore`); Linux has 13 (the microbenchmarks plus the 10 doc
+examples). None of them are broken tests.
 
 CI runs the same three gates on every push / PR, plus the full test suite on
 three operating systems, cross-builds for two musl targets, and an end-to-end
@@ -509,10 +509,11 @@ re-validation are in [QUALITY.md](QUALITY.md).
   (or `require`; unset/`off` keeps the epoll path). It only engages when both ends
   are bare `TcpStream`s; TLS, yamux, encryption, compression and bandwidth throttling
   still use epoll. `auto` falls back to epoll only if ring setup fails; it uses
-  fixed-buffer `READ`/`WRITE` (no splice), and its WSL2 loopback gain was not
-  conclusive (see [QUALITY.md](QUALITY.md)). Linux TUN still uses `AsyncFd` with one
+  fixed-buffer `READ`/`WRITE`, and optionally (default off) `NFRP_IO_URING_SPLICE=1`
+  enables `IORING_OP_SPLICE` pipe zero-copy with automatic in-ring fallback. Its WSL2
+  loopback gain was not conclusive (see [QUALITY.md](QUALITY.md)). Linux TUN still uses `AsyncFd` with one
   read/write syscall per packet (no io_uring); Windows Wintun uses a dedicated
-  blocking `WaitForMultipleObjectsEx` thread plus a bounded `mpsc` channel, not IOCP.
+  blocking `WaitForMultipleObjectsEx` thread plus a byte-bounded RX queue, not IOCP.
 - **Reproduce:** `python3 scripts/bench_mem.py --nfrp-bin-dir target/release`
   (Linux VmRSS; add `--official-frps ...` for a comparison) and
   `python3 scripts/bench_relay.py --nfrp-bin-dir target/release` (loopback TCP

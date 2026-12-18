@@ -13,7 +13,7 @@
 ```bash
 cargo fmt --all -- --check                 # 格式
 cargo clippy --workspace --all-targets -- -D warnings   # 静态检查，当前 0 告警
-cargo test --workspace                     # 1968 个测试通过
+cargo test --workspace                     # 2058 个测试通过
 ```
 
 三项全绿才算过。CI 上跑的是同一组命令，参数一致，不存在"本地过了 CI 不过"。
@@ -26,12 +26,14 @@ cargo test --workspace                     # 1968 个测试通过
 
 | 目标 | 通过 | 忽略 |
 |---|---|---|
-| `nfrp-client` 单元测试 | 319 |  |
+| `nfrp-client` 单元测试 | 336 |  |
 | `nfrp-client` 开机自启端到端（真进程） | 2 |  |
 | `nfrp-client` 官方 frps WebSocket 互操作 | 1 |  |
+| `nfrp-client` OIDC tokenSource | 4 |  |
 | `nfrp-client` Windows 调试栈溢出端到端 | 1 |  |
-| `nfrp-client` verify tokenSource/TokenSourceExec | 3 |  |
-| `nfrp-common` 单元测试（lib） | 868 | 4（Wintun 真机 + 手动微基准） |
+| `nfrp-client` verify tokenSource/TokenSourceExec | 4 |  |
+| `nfrp-common` 单元测试（lib） | 894 | 5（Wintun 真机 + 3 手动微基准） |
+| `nfrp-common` HTTP relay 分配回归 | 1 |  |
 | `nfrp-common` OIDC 空 sub 身份 | 5 |  |
 | `nfrp-common` 集成测试（OIDC） | 13 |  |
 | `nfrp-common` OIDC 空 sub 身份回显 | 6 |  |
@@ -41,23 +43,25 @@ cargo test --workspace                     # 1968 个测试通过
 | `nfrp-common` TLS P-521 | 5 |  |
 | `nfrp-common` scoped IPv6 TLS | 1 |  |
 | `nfrp-common` VNet frame cursor | 1 |  |
-| `nfrp-server` 单元测试（lib） | 623 | 1（手动微基准） |
+| `nfrp-server` 单元测试（lib） | 655 | 1（手动微基准） |
 | `nfrp-server` 单元测试（bin） | 39 |  |
-| `nfrp-server` 端到端集成测试 | 43 |  |
+| `nfrp-server` tokenSource 检查 | 3 |  |
+| `nfrp-server` 端到端集成测试 | 44 |  |
 | `nfrp-server` 访客长名拒绝 | 4 |  |
-| `nfrp-server` NLink 端到端 | 19 |  |
+| `nfrp-server` NLink 端到端 | 20 |  |
 | `nfrp-server` QUIC 握手超时 | 1 |  |
+| `nfrp-server` 热重载需重启字段回归 | 4 |  |
 | 文档测试（common） | 2 | 5 |
 | 文档测试（server） | 0 | 5 |
-| **合计** | **1968** | **15**（Windows）/ **12**（Linux） |
+| **合计** | **2058** | **16**（Windows）/ **13**（Linux） |
 
-<!-- test-ignored: windows=15 linux=12 -->
+<!-- test-ignored: windows=16 linux=13 -->
 
-**关于 ignored 数**：Windows 的 15 条 = 3 条**需要管理员权限与 `wintun.dll`** 的
+**关于 ignored 数**：Windows 的 16 条 = 3 条**需要管理员权限与 `wintun.dll`** 的
 Wintun 设备测试（所在模块是 `#![cfg(target_os = "windows")]`，Linux 根本不编译）
-+ 2 条手动微基准（`server` 的 `bench_vhost_lookup`，`--release --ignored --nocapture`；
-  `common` 的 `微基准_批量拆帧_游标与_take_frame`）
-+ 10 条文档示例里明确标注 `ignore` 的代码块；Linux 只有后两类共 12 条（不是失败/
++ 3 条手动微基准（`server` 的 `bench_vhost_lookup`，`--release --ignored --nocapture`；
+  `common` 的 `微基准_批量拆帧_游标与_take_frame` 与 `微基准_定长中继_scratch_与_take`）
++ 10 条文档示例里明确标注 `ignore` 的代码块；Linux 只有后两类共 13 条（不是失败/
 被跳过的问题测试）。Wintun 真机测试在有权限的环境里可以用 `cargo test -- --ignored`
 单独跑。
 
@@ -405,14 +409,16 @@ round-11 的包级 3 值大 593,408 B（+9.4%）/ 460,800 B（+9.0%），来自 
   `NFRP_IO_URING=off|auto|require`（不设置即 Off；`1`/`on`/`true` 等价于
   `auto`；`require` 在安装失败时报错）。TLS / yamux / 加密 / 压缩 / 限流等
   包装层仍走 epoll。`auto` 只在**安装阶段**失败时回退 epoll（此时还没读走
-  字节），运行期错误直接返回。没有 `IORING_OP_SPLICE`：仍经过用户态固定缓冲，
-  不是零拷贝。WSL2（内核 6.18）上做过真实 server+client e2e、strace 与
-  SHA-256 校验，WSL1（4.4）验证 `ENOSYS` → `auto` 回退；WSL2 回环 8 次中位数
-  epoll 131.6 vs uring-fixed 122.0 vs uring-rw 129.1 MiB/s，**吞吐提升未定论**
-  （噪声大、非裸机），但系统调用数明显更少。
+  字节），运行期错误直接返回。另可设置 `NFRP_IO_URING_SPLICE=1`（默认关）启用
+  `IORING_OP_SPLICE` 的 socket→pipe→socket 零拷贝路径；启动时 pipe 探针遇
+  `EINVAL`/`ENOSYS`/`EOPNOTSUPP` 会在同一 ring 内回退固定缓冲 READ/WRITE。
+  WSL2（内核 6.18）上做过真实 server+client e2e、strace 与 SHA-256 校验，
+  WSL1（4.4）验证 `ENOSYS` → `auto` 回退；WSL2 回环中位数 epoll 131.6 vs
+  uring-fixed 122.0 vs uring-rw 129.1 vs splice 约 116 MiB/s，**吞吐提升未定论**
+  （噪声大、非裸机，splice 在 6.18 常经 io-wq），但系统调用/操作数明显更少。
 * **Windows Wintun**：不是 IOCP —— 专用阻塞线程 `WaitForMultipleObjectsEx` +
-  有界 `mpsc::channel(256)`；发送满环时回退到 sleep（源码写 1 ms，round-11 实测
-  约 15 ms）。Wintun 只暴露 waitable event，没有 completion handle。
+  字节预算 RX 队列（round-12 起为 4 MiB，旧版 256 槽）；满环时使用可复用
+  `timeBeginPeriod(1)` 高精度 timer 重试。Wintun 只暴露 waitable event，没有 completion handle。
 * **Linux TUN**：`AsyncFd` + 每包一次非阻塞 `read` / `write`，没有 io_uring、
   没有批量收包。
 * **relay**：默认 `copy_bidirectional_with_sizes(..., 128 KiB, 128 KiB)`；每条

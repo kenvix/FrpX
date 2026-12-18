@@ -238,7 +238,7 @@ quic = true
 
 ### 工程质量
 
-1968 个自动化测试，含真实 QUIC 栈握手、端到端集成、官方抓包密文解密回归；
+2058 个自动化测试，含真实 QUIC 栈握手、端到端集成、官方抓包密文解密回归；
 `cargo audit` 0 命中；发布产物附 `SHA256SUMS` + Ed25519 签名。仓库内有 4 个可复现的
 `cargo-fuzz` target（`config_toml`、`http_head`、`frp_v1_frame`、`frp_v2_frame`），
 CI 每轮每个跑 60 秒，失败时上传崩溃产物。
@@ -397,16 +397,16 @@ NFrp 可运行在官方 frp 的任一侧，双向实测通过：
 
 ## 质量保障
 
-<!-- test-ignored: windows=15 linux=12 -->
+<!-- test-ignored: windows=16 linux=13 -->
 ```bash
 cargo fmt --all -- --check                              # 格式
 cargo clippy --workspace --all-targets -- -D warnings   # 静态检查，0 告警
-cargo test --workspace                                  # 1968 通过 / 0 失败 / 15 ignored（Windows）/ 12（Linux）
+cargo test --workspace                                  # 2058 通过 / 0 失败 / 15 ignored（Windows）/ 12（Linux）
 ```
 
-ignored 数按平台不同：Windows 15 条（3 条需要管理员权限与 `wintun.dll` 的
-Wintun 设备测试、2 条手动微基准 `bench_vhost_lookup` 与 VNet 批量拆帧微基准，
-外加 10 条标了 `ignore` 的文档示例）；Linux 12 条（微基准 + 文档示例）。
+ignored 数按平台不同：Windows 16 条（3 条需要管理员权限与 `wintun.dll` 的
+Wintun 设备测试、3 条手动微基准 `bench_vhost_lookup`、VNet 批量拆帧与 HTTP 定长中继，
+外加 10 条标了 `ignore` 的文档示例）；Linux 13 条（微基准 + 文档示例）。
 都不是被跳过的问题测试。
 
 CI 在每次 push / PR 上跑同样的三道门，外加三系统全量测试、两个 musl 目标交叉构建
@@ -428,10 +428,11 @@ CI 在每次 push / PR 上跑同样的三道门，外加三系统全量测试、
   中继后端：用 `--features nfrp-common/io-uring` 编译并设置 `NFRP_IO_URING=auto`
   （或 `require`；不设置/`off` 保持 epoll）才启用，只对两端都是裸 `TcpStream` 的连接
   生效；TLS / yamux / 加密 / 压缩 / 限流仍走 epoll。`auto` 仅在 ring 安装失败时回退
-  epoll；它是固定缓冲 READ/WRITE（没有 splice），WSL2 回环的吞吐收益未定论（见
-  [QUALITY.md](QUALITY.md)）。Linux TUN 仍是 `AsyncFd` 每包一次 read/write（没有
-  io_uring）；Windows Wintun 是专用阻塞线程（`WaitForMultipleObjectsEx`）+ 有界
-  `mpsc` 通道，不是 IOCP。
+  epoll；默认走固定缓冲 READ/WRITE，另可设 `NFRP_IO_URING_SPLICE=1`（默认关）启用
+  `IORING_OP_SPLICE` pipe 零拷贝，不支持时在 ring 内自动回退；WSL2 回环的吞吐收益
+  未定论（见 [QUALITY.md](QUALITY.md)）。Linux TUN 仍是 `AsyncFd` 每包一次 read/write
+  （没有 io_uring）；Windows Wintun 是专用阻塞线程（`WaitForMultipleObjectsEx`）+
+  字节预算 RX 队列，不是 IOCP。
 - **复现**：`python3 scripts/bench_mem.py --nfrp-bin-dir target/release`（Linux VmRSS，
   可加 `--official-frps ...`）；`python3 scripts/bench_relay.py --nfrp-bin-dir target/release`
   （回环 TCP goodput，可加 `--official-bin-dir ...`、`--encrypt`、`--no-tcp-mux`、`--rss`）。
