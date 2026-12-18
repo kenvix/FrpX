@@ -34,6 +34,27 @@ pub type DashboardAuth = Arc<RwLock<Option<(String, String)>>>;
 /// 实现与测试都引它，避免哪天改了字面量而测试还在测旧路径。
 pub const HEALTHZ_PATH: &str = "/api/healthz";
 
+/// 面板写操作（所有 POST，含 `/api/v2/*`）必须携带的自定义请求头。
+///
+/// # 为什么光有 Basic Auth 不够（Round 23 finding #1）
+///
+/// 浏览器会把**缓存的 HTTP Basic 凭据**自动重放到跨站请求上。于是管理员只要
+/// 访问过面板、又打开了一个攻击者页面，对方就能用一个自动提交的
+/// `<form method="POST" enctype="text/plain">` 打 `/api/clients/kick`：
+/// 表单字段会被拼成合法 JSON，请求里还带着 `Origin` 与缓存的 `Authorization`。
+///
+/// 两道独立的闸门（缺一不可）：
+///
+/// * HTML 表单**不能设置自定义请求头**，所以跨站表单一定过不了这一关；
+/// * 跨站 `fetch` 带自定义头必须先过 CORS 预检，而面板不回应预检
+///   （`OPTIONS` 不在允许的方法里）⇒ 跨站脚本也发不出写请求。
+///
+/// 本机脚本 / curl 调用方显式带上 `X-Nfrp-Csrf: 1` 即可。
+pub const CSRF_HEADER: &str = "x-nfrp-csrf";
+
+/// [`CSRF_HEADER`] 的唯一合法取值。
+pub const CSRF_HEADER_VALUE: &str = "1";
+
 /// Prometheus 指标名前缀。
 const METRIC_PREFIX: &str = "nfrp";
 
@@ -118,6 +139,7 @@ pub async fn run_with_tls(
     tls: Option<TlsAcceptor>,
 ) {
     let addr = listener.local_addr().ok();
+    let is_tls = tls.is_some();
     tracing::info!(
         "面板已启动：{}  （/ 面板、/metrics 指标、/api/status 状态，{}）",
         addr.map(|a| a.to_string()).unwrap_or_default(),
@@ -203,13 +225,13 @@ pub async fn run_with_tls(
                             .await
                             {
                                 Ok(Ok(tls_stream)) => {
-                                    handle(tls_stream, peer, registry, auth, cfg).await
+                                    handle(tls_stream, peer, registry, auth, cfg, true).await
                                 }
                                 Ok(Err(e)) => Err(anyhow::anyhow!("面板 TLS 握手失败：{e}")),
                                 Err(_) => Err(anyhow::anyhow!("面板 TLS 握手超时")),
                             }
                         }
-                        None => handle(stream, peer, registry, auth, cfg).await,
+                        None => handle(stream, peer, registry, auth, cfg, is_tls).await,
                     };
                     if let Err(e) = result {
                         debug!(%peer, "面板连接结束：{e:#}");
@@ -230,6 +252,7 @@ async fn handle<S>(
     registry: Arc<Registry>,
     auth: DashboardAuth,
     cfg: Arc<ServerConfig>,
+    tls: bool,
 ) -> anyhow::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -381,6 +404,37 @@ where
                 .await?;
                 return Ok(());
             }
+        }
+    }
+
+    // ---- CSRF 防线：所有 POST（v1 与 v2）在**任何 dispatch 之前**统一校验 ----
+    //
+    // Round 23 finding #1：Basic Auth 不是 CSRF 防线。浏览器会把缓存的 Basic
+    // 凭据自动重放到跨站 `<form enctype="text/plain">` POST 上，表单字段还能
+    // 拼成合法 JSON 直接打 `/api/clients/kick` 等写接口。
+    //
+    // 1. **Origin（没有就看 Referer）必须与本请求的 Host 同源**，scheme 取
+    //    监听器实际使用的 http/https —— 跨站页面（含同机另一端口）来的写请求
+    //    一律 403；
+    // 2. **必须带自定义头 `X-Nfrp-Csrf: 1`**。HTML 表单设置不了自定义头；跨站
+    //    fetch 想加它要先过 CORS 预检，而面板不回预检 ⇒ 跨站脚本也发不出写请求。
+    //
+    // 没有 Origin/Referer 的 curl / 脚本请求只要带上该头仍可正常使用。
+    // 这一步排在 v2 路由与 v1 写表**之前**：被拒的请求一个副作用都不会产生。
+    if method == "POST" {
+        if let Err(reason) = csrf_check(&req, if tls { "https" } else { "http" }) {
+            debug!(%peer, %path, reason, "面板拒绝了未通过 CSRF 校验的写请求");
+            let (code, ctype, body) = csrf_forbidden_response(path, &reason);
+            send(
+                &mut stream,
+                code,
+                ctype,
+                body.as_bytes(),
+                SEC_HEADERS,
+                head_only,
+            )
+            .await?;
+            return Ok(());
         }
     }
 
@@ -662,6 +716,203 @@ where
     }
     debug!(%peer, %method, %path, "面板请求已处理");
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// CSRF 防线（写操作来源校验）
+// ---------------------------------------------------------------------------
+
+/// CSRF 校验失败时的响应。
+///
+/// v1 回纯文本（与 401/405 的现有格式一致）；v2 回它自己的统一错误信封
+/// （`code: "forbidden"`）—— 版本化 API 的错误格式必须全路径一致，不能
+/// 一半信封一半纯文本。
+fn csrf_forbidden_response(path: &str, reason: &str) -> (u16, &'static str, String) {
+    if path.starts_with(api_v2::PREFIX) {
+        (
+            403,
+            "application/json; charset=utf-8",
+            serde_json::json!({
+                "api": "v2",
+                "error": { "code": "forbidden", "message": reason },
+            })
+            .to_string(),
+        )
+    } else {
+        (403, "text/plain; charset=utf-8", format!("{reason}\n"))
+    }
+}
+
+/// 写请求的 CSRF 校验：Origin/Referer 同源校验 + 自定义头。
+///
+/// `scheme` 是面板监听器实际使用的 scheme（`http` 或 `https`）。
+/// 返回 `Err(人话原因)` 时调用方必须回 403，且**不得**进入 dispatch。
+fn csrf_check(req: &http1::Request, scheme: &str) -> Result<(), String> {
+    // 重复 Host：只有所有值一致才接受。否则"我们取第一个、前置代理取最后
+    // 一个"会制造来源校验分歧。
+    let hosts = req.headers_all("host");
+    let host: Option<&str> = match hosts.as_slice() {
+        [] => None,
+        [only] => Some(only.as_str()),
+        rest if rest.iter().all(|h| h.eq_ignore_ascii_case(&rest[0])) => Some(rest[0].as_str()),
+        _ => return Err("写操作被拒绝：Host 头有多个不一致的值，无法校验来源".to_string()),
+    };
+
+    // 浏览器发跨站请求一定带 Origin（表单 / fetch 都带）；部分场景只有
+    // Referer。两条都校验，且**不论出现几条都逐条校验**——只看第一个会
+    // 留下"我们放行、中间层按后一个判跨站"的认知差。
+    let origins = req.headers_all("origin");
+    let referers = req.headers_all("referer");
+    if !origins.is_empty() || !referers.is_empty() {
+        let Some(host) = host else {
+            return Err(
+                "写操作被拒绝：请求带了 Origin/Referer 却没有 Host，无法确认同源".to_string(),
+            );
+        };
+        for origin in &origins {
+            if !origin_matches_host(origin, scheme, host) {
+                return Err(format!(
+                    "写操作被拒绝：跨站来源（Origin {origin:?} 与本面板 {scheme}://{host} 不同源）"
+                ));
+            }
+        }
+        for referer in &referers {
+            if !referer_matches_host(referer, scheme, host) {
+                return Err(format!(
+                    "写操作被拒绝：跨站来源（Referer {referer:?} 与本面板 {scheme}://{host} 不同源）"
+                ));
+            }
+        }
+    }
+
+    // 没带 Origin/Referer（例如 Referrer-Policy: no-referrer 的旧浏览器、或
+    // 中间层剥掉了来源头）时，浏览器自己的 Sec-Fetch-Site 仍然可信：只要它
+    // 明确说 cross-site 就拒绝。缺这个头（curl / 老浏览器）不拦。
+    if let Some(site) = req
+        .headers_all("sec-fetch-site")
+        .iter()
+        .find(|s| s.trim().eq_ignore_ascii_case("cross-site"))
+    {
+        return Err(format!(
+            "写操作被拒绝：Sec-Fetch-Site={site:?} 表示这是跨站请求"
+        ));
+    }
+
+    // 自定义头：表单设置不了它，跨站 fetch 必须过 CORS 预检。
+    let tokens = req.headers_all(CSRF_HEADER);
+    if tokens.is_empty() {
+        return Err(format!(
+            "写操作必须带自定义请求头 {CSRF_HEADER}: {CSRF_HEADER_VALUE}（防止跨站表单盲打）"
+        ));
+    }
+    if !tokens.iter().all(|token| token.trim() == CSRF_HEADER_VALUE) {
+        return Err(format!(
+            "写操作的 {CSRF_HEADER} 头取值必须是 {CSRF_HEADER_VALUE}"
+        ));
+    }
+    Ok(())
+}
+
+/// `Origin` 是否与本请求的 `Host` + 监听器 `scheme` 同源。
+///
+/// `Host` 与 `Origin` 都按 RFC 3986 的 authority 规范化后比较：主机名大小写
+/// 不敏感，默认端口（http 80 / https 443）缺省与显式写法等价。多一条路径、
+/// 用户信息、`Origin: null`、端口不同、scheme 不同都算不同源。
+fn origin_matches_host(origin: &str, scheme: &str, host_header: &str) -> bool {
+    let Some((origin_scheme, authority)) = origin.trim().split_once("://") else {
+        return false;
+    };
+    if !origin_scheme.eq_ignore_ascii_case(scheme) {
+        return false;
+    }
+    let Some(default_port) = default_port_for_scheme(scheme) else {
+        return false;
+    };
+    let (Some((origin_host, origin_port)), Some((host, host_port))) = (
+        normalize_authority(authority, default_port),
+        normalize_authority(host_header, default_port),
+    ) else {
+        return false;
+    };
+    origin_host.eq_ignore_ascii_case(&host) && origin_port == host_port
+}
+
+/// `Referer` 是否与本请求的 `Host` + 监听器 `scheme` 同源。
+///
+/// `Referer` 是完整 URL（可带路径 / query / fragment），只取其中的 origin
+/// 部分按 [`origin_matches_host`] 比较。
+fn referer_matches_host(referer: &str, scheme: &str, host_header: &str) -> bool {
+    let referer = referer.trim();
+    let Some((referer_scheme, rest)) = referer.split_once("://") else {
+        return false;
+    };
+    if !referer_scheme.eq_ignore_ascii_case(scheme) {
+        return false;
+    }
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..end];
+    origin_matches_host(
+        &format!("{referer_scheme}://{authority}"),
+        scheme,
+        host_header,
+    )
+}
+
+/// 某种 scheme 的默认端口。
+fn default_port_for_scheme(scheme: &str) -> Option<u16> {
+    if scheme.eq_ignore_ascii_case("http") {
+        Some(80)
+    } else if scheme.eq_ignore_ascii_case("https") {
+        Some(443)
+    } else {
+        None
+    }
+}
+
+/// 把 `host[:port]` authority 规范化成 `(小写主机名, 端口)`。
+///
+/// 解析从严：带 `/ ? # @ ,`、空白或控制字符、未加方括号的 IPv6、空端口、
+/// 非数字端口一律返回 `None`（调用方按"不同源"拒绝）。
+fn normalize_authority(authority: &str, default_port: u16) -> Option<(String, u16)> {
+    let authority = authority.trim();
+    if authority.is_empty()
+        || authority
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
+        || authority.contains(['/', '?', '#', '@', ','])
+    {
+        return None;
+    }
+    let (host, port) = if let Some(rest) = authority.strip_prefix('[') {
+        // IPv6 字面量：`[::1]` / `[::1]:7500`
+        let (host, after) = rest.split_once(']')?;
+        if !host.contains(':') {
+            return None;
+        }
+        let port = match after {
+            "" => default_port,
+            _ => after.strip_prefix(':')?.parse::<u16>().ok()?,
+        };
+        (host, port)
+    } else {
+        if authority.contains(['[', ']']) {
+            return None;
+        }
+        match authority.rsplit_once(':') {
+            Some((host, port)) => {
+                // 未加方括号的 IPv6（`::1`）在这里会因 host 含 `:` 被拒。
+                if host.contains(':') {
+                    return None;
+                }
+                (host, port.parse::<u16>().ok()?)
+            }
+            None => (authority, default_port),
+        }
+    };
+    if host.is_empty() {
+        return None;
+    }
+    Some((host.to_ascii_lowercase(), port))
 }
 
 // ---------------------------------------------------------------------------
@@ -1056,7 +1307,7 @@ fn html_page() -> String {
     </div>
   </section>
   <footer>Prometheus 指标：<code>GET /metrics</code> · 状态接口：<code>GET /api/status</code>
-    · 管理接口：<code>POST /api/proxies/add</code> / <code>/api/proxies/remove</code> / <code>/api/clients/kick</code></footer>
+    · 管理接口（需带 <code>X-Nfrp-Csrf: 1</code> 头）：<code>POST /api/proxies/add</code> / <code>/api/proxies/remove</code> / <code>/api/clients/kick</code></footer>
 </main>
 <script>
 const KB = 1024, MB = 1024*1024, GB = 1024*1024*1024;
@@ -1146,7 +1397,9 @@ async function call(path, payload){
   const out = document.getElementById('outcome');
   out.textContent = '请求中…';
   try {
-    const r = await fetch(path, {method:'POST', headers:{'Content-Type':'application/json'},
+    // 写请求必须带 CSRF 自定义头（HTML 表单设不了它；同源页面 fetch 自动带
+    // 同源 Origin，过服务端的 Origin/Host 校验）。
+    const r = await fetch(path, {method:'POST', headers:{'Content-Type':'application/json', 'X-Nfrp-Csrf':'1'},
                                  body: JSON.stringify(payload)});
     const j = await r.json();
     out.textContent = j.ok ? ('成功：'+j.message) : ('失败：'+j.error);
@@ -1267,6 +1520,9 @@ mod tests {
     }
 
     /// 通用请求：可以指定方法，用于测 HEAD / POST 的语义。
+    ///
+    /// POST 自动带 CSRF 自定义头（所有写请求都必须带；要测缺失场景时用
+    /// [`panel_post_with_headers`] 自己拼原始请求）。
     async fn http_req(
         addr: SocketAddr,
         method: &str,
@@ -1279,6 +1535,9 @@ mod tests {
             let cred = STANDARD.encode(format!("{u}:{p}"));
             req.push_str(&format!("Authorization: Basic {cred}\r\n"));
         }
+        if method == "POST" {
+            req.push_str(&format!("{CSRF_HEADER}: {CSRF_HEADER_VALUE}\r\n"));
+        }
         req.push_str("Content-Length: 0\r\n\r\n");
         let mut s = TcpStream::connect(addr).await.expect("连上面板");
         s.write_all(req.as_bytes()).await.expect("写请求");
@@ -1287,12 +1546,14 @@ mod tests {
         String::from_utf8_lossy(&buf).into_owned()
     }
 
-    /// 拼一条带 Basic 凭据的面板 POST 原始请求（`headers` 每项不带结尾 CRLF）。
-    fn panel_post_raw(path: &str, headers: &[&str], body: &str) -> Vec<u8> {
+    /// 拼一条带 Basic 凭据、Host 可指定、头完全自选的面板 POST 原始请求。
+    ///
+    /// `headers` 每项不带结尾 CRLF；**不会**自动补 CSRF 头（调用方负责）。
+    fn panel_post_with_headers(host: &str, path: &str, headers: &[String], body: &str) -> Vec<u8> {
         use base64::{engine::general_purpose::STANDARD, Engine as _};
         let cred = STANDARD.encode("u:p");
         let mut raw =
-            format!("POST {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Basic {cred}\r\n");
+            format!("POST {path} HTTP/1.1\r\nHost: {host}\r\nAuthorization: Basic {cred}\r\n");
         for h in headers {
             raw.push_str(h);
             raw.push_str("\r\n");
@@ -1302,14 +1563,29 @@ mod tests {
         raw.into_bytes()
     }
 
+    /// 常规面板 POST：自动带 CSRF 头（所有写请求都必须带）。
+    ///
+    /// `headers` 每项不带结尾 CRLF。
+    fn panel_post_raw(path: &str, headers: &[&str], body: &str) -> Vec<u8> {
+        let mut all: Vec<String> = vec![format!("{CSRF_HEADER}: {CSRF_HEADER_VALUE}")];
+        all.extend(headers.iter().map(|h| (*h).to_string()));
+        panel_post_with_headers("localhost", path, &all, body)
+    }
+
     /// 把原始请求直接喂给生产 `handle`（内存 duplex，不需要端口竞态）。
     /// 写完后半关写端，表示客户端不会再发送任何 body 字节。
     async fn raw_dashboard(registry: Arc<Registry>, raw: Vec<u8>) -> String {
+        raw_dashboard_with_tls(registry, raw, false).await
+    }
+
+    /// 同 [`raw_dashboard`]，但可指定监听器是否为 TLS（决定 Origin 该用 http 还是 https）。
+    async fn raw_dashboard_with_tls(registry: Arc<Registry>, raw: Vec<u8>, tls: bool) -> String {
         let (mut client, server) = tokio::io::duplex(512 * 1024);
         let auth: DashboardAuth = Arc::new(RwLock::new(Some(("u".into(), "p".into()))));
         let cfg = Arc::new(ServerConfig::default());
         let peer: SocketAddr = "127.0.0.1:50001".parse().unwrap();
-        let task = tokio::spawn(async move { handle(server, peer, registry, auth, cfg).await });
+        let task =
+            tokio::spawn(async move { handle(server, peer, registry, auth, cfg, tls).await });
         client.write_all(&raw).await.expect("写请求");
         client.shutdown().await.expect("半关写端");
         let mut out = Vec::new();
@@ -1368,7 +1644,7 @@ mod tests {
                     let auth = auth.clone();
                     tokio::spawn(async move {
                         let cfg = Arc::new(ServerConfig::default());
-                        let _ = handle(stream, peer, registry, auth, cfg).await;
+                        let _ = handle(stream, peer, registry, auth, cfg, false).await;
                     });
                 }
             })
@@ -1634,6 +1910,531 @@ mod tests {
         );
     }
 
+    // ==================================================================
+    // Round 23 finding #1：面板写操作的 CSRF 防线
+    // ==================================================================
+
+    /// `Origin` 与 `Host` 的同源判定（scheme / 端口 / 默认端口 / IPv6 / 畸形）。
+    #[test]
+    fn csrf_origin_同源判定() {
+        for (origin, scheme, host) in [
+            ("http://localhost:7500", "http", "localhost:7500"),
+            ("http://127.0.0.1:7500", "http", "127.0.0.1:7500"),
+            ("http://[::1]:7500", "http", "[::1]:7500"),
+            ("http://localhost", "http", "localhost"),
+            ("http://localhost", "http", "localhost:80"),
+            ("http://localhost:80", "http", "localhost"),
+            ("https://dash.example.com", "https", "dash.example.com"),
+            ("https://dash.example.com:443", "https", "dash.example.com"),
+            ("http://LOCALHOST:7500", "http", "localhost:7500"),
+            ("http://localhost:7500", "http", "LOCALHOST:7500"),
+        ] {
+            assert!(
+                origin_matches_host(origin, scheme, host),
+                "应判同源：{origin} vs {host}（{scheme}）"
+            );
+        }
+
+        for (origin, scheme, host) in [
+            ("http://evil.example", "http", "localhost:7500"),
+            ("http://localhost:7501", "http", "localhost:7500"),
+            ("http://localhost.evil.example", "http", "localhost"),
+            ("https://localhost:7500", "http", "localhost:7500"),
+            ("http://localhost:7500", "https", "localhost:7500"),
+            ("http://localhost@evil.example", "http", "localhost"),
+            ("http://localhost:7500/", "http", "localhost:7500"),
+            ("http://localhost:7500/x", "http", "localhost:7500"),
+            (
+                "http://localhost:7500, http://evil.example",
+                "http",
+                "localhost:7500",
+            ),
+            ("null", "http", "localhost"),
+            ("", "http", "localhost"),
+            ("localhost:7500", "http", "localhost:7500"),
+            ("http://localhost:notaport", "http", "localhost:7500"),
+            ("http://localhost:", "http", "localhost"),
+            ("http://", "http", "localhost"),
+            ("http://[::1]:7500", "http", "127.0.0.1:7500"),
+            ("http://127.0.0.1:7500", "http", "localhost:7500"),
+            ("http://localhost:7500", "http", "localhost:7500/evil"),
+        ] {
+            assert!(
+                !origin_matches_host(origin, scheme, host),
+                "应判不同源：{origin} vs {host}（{scheme}）"
+            );
+        }
+    }
+
+    /// `Referer` 只取其中的 origin 部分比较；路径 / query / fragment 不影响。
+    #[test]
+    fn csrf_referer_同源判定() {
+        assert!(referer_matches_host(
+            "http://localhost:7500/",
+            "http",
+            "localhost:7500"
+        ));
+        assert!(referer_matches_host(
+            "http://localhost:7500/a/b?x=1#frag",
+            "http",
+            "localhost:7500"
+        ));
+        assert!(referer_matches_host(
+            "http://localhost:7500",
+            "http",
+            "localhost:7500"
+        ));
+        assert!(referer_matches_host(
+            "https://dash.example.com/x",
+            "https",
+            "dash.example.com"
+        ));
+
+        assert!(!referer_matches_host(
+            "http://evil.example/attack.html",
+            "http",
+            "localhost:7500"
+        ));
+        assert!(!referer_matches_host(
+            "http://localhost:7501/",
+            "http",
+            "localhost:7500"
+        ));
+        assert!(!referer_matches_host(
+            "https://localhost:7500/",
+            "http",
+            "localhost:7500"
+        ));
+        assert!(!referer_matches_host(
+            "http://localhost@evil.example/",
+            "http",
+            "localhost"
+        ));
+        assert!(!referer_matches_host(
+            "http://localhost:7500.evil.example/",
+            "http",
+            "localhost:7500"
+        ));
+        assert!(!referer_matches_host("null", "http", "localhost:7500"));
+        assert!(!referer_matches_host("", "http", "localhost:7500"));
+        assert!(!referer_matches_host(
+            "localhost:7500/",
+            "http",
+            "localhost:7500"
+        ));
+    }
+
+    /// 缺失 / 重复且不一致的 `Host` 不能让来源校验出现歧义。
+    #[test]
+    fn csrf_check_对_host_歧义从严() {
+        let only_origin = http1::parse_str(
+            "POST /api/clients/kick HTTP/1.1\r\nOrigin: http://localhost\r\n\
+             X-Nfrp-Csrf: 1\r\nContent-Length: 0\r\n\r\n",
+        );
+        assert!(
+            csrf_check(&only_origin, "http").is_err(),
+            "带 Origin 却没有 Host 时无法确认同源，应拒绝"
+        );
+
+        let duplicate_ok = http1::parse_str(
+            "POST /api/clients/kick HTTP/1.1\r\nHost: localhost\r\nHost: localhost\r\n\
+             Origin: http://localhost\r\nX-Nfrp-Csrf: 1\r\nContent-Length: 0\r\n\r\n",
+        );
+        assert!(
+            csrf_check(&duplicate_ok, "http").is_ok(),
+            "重复但一致的 Host 仍可校验"
+        );
+
+        let duplicate_evil = http1::parse_str(
+            "POST /api/clients/kick HTTP/1.1\r\nHost: localhost\r\nHost: evil.example\r\n\
+             X-Nfrp-Csrf: 1\r\nContent-Length: 0\r\n\r\n",
+        );
+        assert!(
+            csrf_check(&duplicate_evil, "http").is_err(),
+            "重复且不一致的 Host 必须拒绝"
+        );
+    }
+
+    /// 跨站 `text/plain` 表单（浏览器自动重放缓存 Basic 凭据）必须 403 且
+    /// **不执行**；Origin/Referer 不同源即使带自定义头也拒；同源面板 fetch
+    /// 与显式带头的脚本仍可用。v1 与 v2 都覆盖。
+    #[tokio::test]
+    async fn 面板_post_csrf_跨站_text_plain_表单被拒_同源仍可用() {
+        let registry = Arc::new(Registry::unlimited());
+        for id in [
+            "csrf-v1",
+            "csrf-v2",
+            "csrf-bad-origin",
+            "csrf-bad-referer",
+            "csrf-null-origin",
+            "csrf-no-header",
+            "csrf-wrong-token",
+            "csrf-two-origins",
+            "csrf-sfs",
+            "csrf-two-tokens",
+            "csrf-tls-http",
+            "csrf-v1-ok",
+            "csrf-v2-ok",
+            "csrf-cli",
+            "csrf-referer-ok",
+            "csrf-tls-ok",
+        ] {
+            registry.insert(online_client(id)).expect("插入客户端");
+        }
+        let kick_body = |id: &str| format!("{{\"run_id\":\"{id}\",\"reason\":\"csrf-test\"}}");
+        // 不会自动补 CSRF 头；`extra` 之外的 Content-Length 由这里按 body 精确给出。
+        let raw = |host: &str, path: &str, extra: &[&str], body: &str| -> Vec<u8> {
+            let mut headers: Vec<String> = extra.iter().map(|h| (*h).to_string()).collect();
+            headers.push(format!("Content-Length: {}", body.len()));
+            panel_post_with_headers(host, path, &headers, body)
+        };
+
+        // ① 审计原始复现：跨站页面用 enctype=text/plain 的表单自动提交，字段
+        //    拼成合法 JSON；浏览器带着 Origin/Referer 并重放缓存 Basic 凭据。
+        //    HTML 表单加不了自定义头 → 403，客户端不得被踢。
+        let body = kick_body("csrf-v1");
+        let resp = raw_dashboard(
+            registry.clone(),
+            raw(
+                "localhost",
+                "/api/clients/kick",
+                &[
+                    "Content-Type: text/plain",
+                    "Origin: http://evil.example",
+                    "Referer: http://evil.example/attack.html",
+                    "Sec-Fetch-Site: cross-site",
+                ],
+                &body,
+            ),
+        )
+        .await;
+        assert!(
+            resp.starts_with("HTTP/1.1 403"),
+            "跨站 text/plain 表单必须 403：{resp}"
+        );
+        assert!(
+            resp.contains("跨站来源") || resp.contains("不同源"),
+            "拒绝原因要说明是跨站来源：{resp}"
+        );
+        assert!(
+            registry.client("csrf-v1").is_some(),
+            "被拒的跨站表单不得踢人"
+        );
+
+        // ② 同一攻击打 v2：也不得执行，且 403 仍是 v2 的统一错误信封。
+        let body = kick_body("csrf-v2");
+        let resp = raw_dashboard(
+            registry.clone(),
+            raw(
+                "localhost",
+                "/api/v2/clients/kick",
+                &[
+                    "Content-Type: text/plain",
+                    "Origin: http://evil.example",
+                    "Referer: http://evil.example/attack.html",
+                    "Sec-Fetch-Site: cross-site",
+                ],
+                &body,
+            ),
+        )
+        .await;
+        assert!(
+            resp.starts_with("HTTP/1.1 403"),
+            "v2 跨站表单必须 403：{resp}"
+        );
+        assert!(
+            resp.contains("\"api\":\"v2\""),
+            "v2 403 仍是 v2 信封：{resp}"
+        );
+        assert!(resp.contains("\"code\":\"forbidden\""), "{resp}");
+        assert!(
+            registry.client("csrf-v2").is_some(),
+            "v2 被拒的跨站表单不得踢人"
+        );
+
+        // ③ 即便能带自定义头（例如某个 CORS 配置失误），Origin 不同源仍拒。
+        let body = kick_body("csrf-bad-origin");
+        let resp = raw_dashboard(
+            registry.clone(),
+            raw(
+                "localhost",
+                "/api/clients/kick",
+                &["Origin: http://evil.example", "X-Nfrp-Csrf: 1"],
+                &body,
+            ),
+        )
+        .await;
+        assert!(
+            resp.starts_with("HTTP/1.1 403"),
+            "Origin 不同源时必须 403：{resp}"
+        );
+        assert!(registry.client("csrf-bad-origin").is_some());
+
+        // ④ 没有 Origin 时看 Referer：跨站 Referer 同样 403。
+        let body = kick_body("csrf-bad-referer");
+        let resp = raw_dashboard(
+            registry.clone(),
+            raw(
+                "localhost",
+                "/api/clients/kick",
+                &["Referer: http://evil.example/attack.html", "X-Nfrp-Csrf: 1"],
+                &body,
+            ),
+        )
+        .await;
+        assert!(
+            resp.starts_with("HTTP/1.1 403"),
+            "Referer 不同源时必须 403：{resp}"
+        );
+        assert!(registry.client("csrf-bad-referer").is_some());
+
+        // ⑤ 沙箱 iframe / file:// 发来的 `Origin: null` 不是同源。
+        let body = kick_body("csrf-null-origin");
+        let resp = raw_dashboard(
+            registry.clone(),
+            raw(
+                "localhost",
+                "/api/clients/kick",
+                &["Origin: null", "X-Nfrp-Csrf: 1"],
+                &body,
+            ),
+        )
+        .await;
+        assert!(
+            resp.starts_with("HTTP/1.1 403"),
+            "Origin: null 必须 403：{resp}"
+        );
+        assert!(registry.client("csrf-null-origin").is_some());
+
+        // ⑥ 同源 Origin 但缺自定义头：也要 403（所有 POST 都强制）。
+        let body = kick_body("csrf-no-header");
+        let resp = raw_dashboard(
+            registry.clone(),
+            raw(
+                "localhost",
+                "/api/clients/kick",
+                &["Origin: http://localhost"],
+                &body,
+            ),
+        )
+        .await;
+        assert!(
+            resp.starts_with("HTTP/1.1 403"),
+            "缺 CSRF 头的同源 POST 也必须 403：{resp}"
+        );
+        assert!(resp.contains(CSRF_HEADER), "{resp}");
+        assert!(registry.client("csrf-no-header").is_some());
+
+        // ⑦ 自定义头取值不对（不是 `1`）：403。
+        let body = kick_body("csrf-wrong-token");
+        let resp = raw_dashboard(
+            registry.clone(),
+            raw(
+                "localhost",
+                "/api/clients/kick",
+                &["Origin: http://localhost", "X-Nfrp-Csrf: 0"],
+                &body,
+            ),
+        )
+        .await;
+        assert!(
+            resp.starts_with("HTTP/1.1 403"),
+            "CSRF 头取值不对必须 403：{resp}"
+        );
+        assert!(registry.client("csrf-wrong-token").is_some());
+
+        // ⑧ 重复 Origin：一条同源、一条跨站，逐条校验必须拒。
+        let body = kick_body("csrf-two-origins");
+        let resp = raw_dashboard(
+            registry.clone(),
+            raw(
+                "localhost",
+                "/api/clients/kick",
+                &[
+                    "Origin: http://localhost",
+                    "Origin: http://evil.example",
+                    "X-Nfrp-Csrf: 1",
+                ],
+                &body,
+            ),
+        )
+        .await;
+        assert!(
+            resp.starts_with("HTTP/1.1 403"),
+            "多 Origin 中有一条跨站必须 403：{resp}"
+        );
+        assert!(registry.client("csrf-two-origins").is_some());
+
+        // ⑨ 无 Origin/Referer 但浏览器明确标了 Sec-Fetch-Site: cross-site。
+        let body = kick_body("csrf-sfs");
+        let resp = raw_dashboard(
+            registry.clone(),
+            raw(
+                "localhost",
+                "/api/clients/kick",
+                &["Sec-Fetch-Site: cross-site", "X-Nfrp-Csrf: 1"],
+                &body,
+            ),
+        )
+        .await;
+        assert!(
+            resp.starts_with("HTTP/1.1 403"),
+            "Sec-Fetch-Site: cross-site 必须 403：{resp}"
+        );
+        assert!(registry.client("csrf-sfs").is_some());
+
+        // ⑩ 重复 CSRF 头（一条对、一条错）：逐条校验必须拒。
+        let body = kick_body("csrf-two-tokens");
+        let resp = raw_dashboard(
+            registry.clone(),
+            raw(
+                "localhost",
+                "/api/clients/kick",
+                &[
+                    "Origin: http://localhost",
+                    "X-Nfrp-Csrf: 1",
+                    "X-Nfrp-Csrf: 0",
+                ],
+                &body,
+            ),
+        )
+        .await;
+        assert!(
+            resp.starts_with("HTTP/1.1 403"),
+            "多条 CSRF 头取值不一致必须 403：{resp}"
+        );
+        assert!(registry.client("csrf-two-tokens").is_some());
+
+        // ⑪ CSRF 闸门在路由之前：跨站 POST 只读端点回 403，而不是 405/200。
+        let resp = raw_dashboard(
+            registry.clone(),
+            raw(
+                "localhost",
+                "/api/status",
+                &["Origin: http://evil.example"],
+                "",
+            ),
+        )
+        .await;
+        assert!(
+            resp.starts_with("HTTP/1.1 403"),
+            "跨站 POST 只读端点也必须先被 CSRF 闸门拒：{resp}"
+        );
+
+        // ⑫ HTTPS 监听器只认 https Origin；`http://localhost` 要拒。
+        let body = kick_body("csrf-tls-http");
+        let resp = raw_dashboard_with_tls(
+            registry.clone(),
+            raw(
+                "localhost",
+                "/api/clients/kick",
+                &["Origin: http://localhost", "X-Nfrp-Csrf: 1"],
+                &body,
+            ),
+            true,
+        )
+        .await;
+        assert!(
+            resp.starts_with("HTTP/1.1 403"),
+            "HTTPS 监听器的写请求 Origin 必须是 https：{resp}"
+        );
+        assert!(registry.client("csrf-tls-http").is_some());
+
+        // ---- 对照：同源面板与显式带头的脚本必须照常工作 ----
+
+        // ⑬ 同源面板 fetch：Host 带端口，Origin 同 scheme/主机/端口。
+        let body = kick_body("csrf-v1-ok");
+        let resp = raw_dashboard(
+            registry.clone(),
+            raw(
+                "127.0.0.1:7500",
+                "/api/clients/kick",
+                &[
+                    "Origin: http://127.0.0.1:7500",
+                    "Content-Type: application/json",
+                    "X-Nfrp-Csrf: 1",
+                ],
+                &body,
+            ),
+        )
+        .await;
+        assert!(
+            resp.starts_with("HTTP/1.1 200"),
+            "同源面板的 v1 写请求必须仍可用：{resp}"
+        );
+        assert!(resp.contains("已踢出"), "{resp}");
+        assert!(registry.client("csrf-v1-ok").is_none());
+
+        // ⑭ v2 同源面板写请求同样可用。
+        let body = kick_body("csrf-v2-ok");
+        let resp = raw_dashboard(
+            registry.clone(),
+            raw(
+                "127.0.0.1:7500",
+                "/api/v2/clients/kick",
+                &["Origin: http://127.0.0.1:7500", "X-Nfrp-Csrf: 1"],
+                &body,
+            ),
+        )
+        .await;
+        assert!(
+            resp.starts_with("HTTP/1.1 200"),
+            "同源面板的 v2 写请求必须仍可用：{resp}"
+        );
+        assert!(resp.contains("\"api\":\"v2\""), "{resp}");
+        assert!(registry.client("csrf-v2-ok").is_none());
+
+        // ⑮ curl / 脚本：不带 Origin/Referer，但显式带 CSRF 头 → 放行。
+        let body = kick_body("csrf-cli");
+        let resp = raw_dashboard(
+            registry.clone(),
+            raw("localhost", "/api/clients/kick", &["X-Nfrp-Csrf: 1"], &body),
+        )
+        .await;
+        assert!(
+            resp.starts_with("HTTP/1.1 200"),
+            "带 CSRF 头的脚本请求必须仍可用：{resp}"
+        );
+        assert!(registry.client("csrf-cli").is_none());
+
+        // ⑯ 只有同源 Referer（没有 Origin）+ CSRF 头 → 放行。
+        let body = kick_body("csrf-referer-ok");
+        let resp = raw_dashboard(
+            registry.clone(),
+            raw(
+                "localhost:7500",
+                "/api/clients/kick",
+                &["Referer: http://localhost:7500/", "X-Nfrp-Csrf: 1"],
+                &body,
+            ),
+        )
+        .await;
+        assert!(
+            resp.starts_with("HTTP/1.1 200"),
+            "同源 Referer + CSRF 头必须仍可用：{resp}"
+        );
+        assert!(registry.client("csrf-referer-ok").is_none());
+
+        // ⑰ HTTPS 监听器 + https 同源 Origin + CSRF 头 → 放行。
+        let body = kick_body("csrf-tls-ok");
+        let resp = raw_dashboard_with_tls(
+            registry.clone(),
+            raw(
+                "localhost",
+                "/api/clients/kick",
+                &["Origin: https://localhost", "X-Nfrp-Csrf: 1"],
+                &body,
+            ),
+            true,
+        )
+        .await;
+        assert!(
+            resp.starts_with("HTTP/1.1 200"),
+            "HTTPS 同源写请求必须仍可用：{resp}"
+        );
+        assert!(registry.client("csrf-tls-ok").is_none());
+    }
+
     #[test]
     fn header_lookup_is_case_insensitive() {
         let req = http1::parse_str(
@@ -1747,6 +2548,22 @@ mod tests {
         assert!(html.contains("refresh()"));
         assert_eq!(html.matches("<script>").count(), 1);
         assert_eq!(html.matches("</script>").count(), 1);
+    }
+
+    /// 内嵌面板自己的写请求必须带 CSRF 自定义头，否则同源按钮也会被服务端的
+    /// CSRF 闸门拦下（修复不能只挡攻击者、把面板自己挡在门外）。
+    #[test]
+    fn 内嵌面板的写请求带_csrf_头() {
+        let html = html_page();
+        let needle = format!("'{}':'{}'", CSRF_HEADER, CSRF_HEADER_VALUE).to_ascii_lowercase();
+        assert!(
+            html.to_ascii_lowercase().contains(&needle),
+            "面板 JS 的 POST fetch 必须带 `{CSRF_HEADER}: {CSRF_HEADER_VALUE}`"
+        );
+        assert!(
+            html.contains("X-Nfrp-Csrf: 1"),
+            "页脚也要提示命令行调用方带这个头"
+        );
     }
 
     // ==================================================================
@@ -1905,7 +2722,7 @@ mod tests {
                 let auth = auth.clone();
                 let cfg = cfg.clone();
                 tokio::spawn(async move {
-                    let _ = handle(stream, peer, registry, auth, cfg).await;
+                    let _ = handle(stream, peer, registry, auth, cfg, false).await;
                 });
             }
         });

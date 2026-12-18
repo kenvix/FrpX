@@ -2859,7 +2859,7 @@ async fn dashboard_post_enforces_strict_cl_te_framing() {
 
     fn post(cred: &str, headers: &str, body: &str) -> Vec<u8> {
         format!(
-            "POST /api/clients/kick HTTP/1.1\r\nHost: panel\r\nAuthorization: Basic {cred}\r\n{headers}\r\n{body}"
+            "POST /api/clients/kick HTTP/1.1\r\nHost: panel\r\nAuthorization: Basic {cred}\r\nX-Nfrp-Csrf: 1\r\n{headers}\r\n{body}"
         )
         .into_bytes()
     }
@@ -2949,6 +2949,144 @@ async fn dashboard_post_enforces_strict_cl_te_framing() {
     assert!(
         registry.client(&run_id2).is_none(),
         "合法 chunked+CL 必须按 TE 执行"
+    );
+}
+
+/// Round 23 finding #1：在真实面板监听器（完整 Basic Auth）上，跨站
+/// `enctype=text/plain` 表单 POST 不得再踢掉客户端；面板同源 fetch 带的
+/// `Origin` + `X-Nfrp-Csrf: 1` 仍必须照常工作。v1 与 v2 都验证。
+#[tokio::test]
+async fn dashboard_post_rejects_cross_site_form_and_requires_csrf_header() {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+
+    let dport = free_port();
+    let cfg = ServerConfig {
+        dashboard_port: Some(dport),
+        dashboard_user: "admin".into(),
+        dashboard_pwd: "s3cret".into(),
+        ..base_cfg()
+    };
+    let (port, registry) = start_server_with_registry(cfg).await;
+    let panel = SocketAddr::from(([127, 0, 0, 1], dport));
+    let cred = STANDARD.encode("admin:s3cret");
+    let same_origin = format!("http://127.0.0.1:{dport}");
+    // 攻击者页面来自另一来源（即使也在 localhost，端口不同就是跨源）。
+    let attacker_origin = "http://localhost:65000";
+
+    async fn raw_http(addr: SocketAddr, raw: &[u8]) -> String {
+        let mut stream = None;
+        for _ in 0..50 {
+            match TcpStream::connect(addr).await {
+                Ok(s) => {
+                    stream = Some(s);
+                    break;
+                }
+                Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
+            }
+        }
+        let mut s = stream.expect("面板端口一直连不上");
+        s.write_all(raw).await.expect("写原始请求");
+        let mut resp = Vec::new();
+        tokio::time::timeout(Duration::from_secs(3), s.read_to_end(&mut resp))
+            .await
+            .expect("面板应在 3 秒内回响应")
+            .expect("读响应");
+        String::from_utf8_lossy(&resp).into_owned()
+    }
+
+    // 跨站表单：浏览器会带 Origin/Referer 并重放缓存的 Basic 凭据；
+    // HTML 表单加不了自定义头。text/plain 字段拼成合法 JSON（含攻击者常用的
+    // `x` 字段，服务端会忽略未知键）。
+    let form_post = |path: &str, run_id: &str| -> Vec<u8> {
+        let body = format!("{{\"run_id\":\"{run_id}\",\"reason\":\"csrf-form\",\"x\":\"=\"}}\r\n");
+        format!(
+            "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{dport}\r\n\
+             Authorization: Basic {cred}\r\nContent-Type: text/plain\r\n\
+             Origin: {attacker_origin}\r\nReferer: {attacker_origin}/attack.html\r\n\
+             Sec-Fetch-Site: cross-site\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .into_bytes()
+    };
+    // 面板自己的 fetch：同源 Origin + 自定义 CSRF 头 + JSON。
+    let panel_post = |path: &str, run_id: &str, csrf: bool| -> Vec<u8> {
+        let body = format!("{{\"run_id\":\"{run_id}\",\"reason\":\"panel-fetch\"}}");
+        let csrf_line = if csrf { "X-Nfrp-Csrf: 1\r\n" } else { "" };
+        format!(
+            "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{dport}\r\n\
+             Authorization: Basic {cred}\r\nOrigin: {same_origin}\r\n\
+             Content-Type: application/json\r\n{csrf_line}Content-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .into_bytes()
+    };
+
+    let (_c1, run_v1) = login(port, TOKEN, "csrf-v1").await;
+    let (_c2, run_v2) = login(port, TOKEN, "csrf-v2").await;
+    let (_c3, run_v1_ok) = login(port, TOKEN, "csrf-v1-ok").await;
+    let (_c4, run_v2_ok) = login(port, TOKEN, "csrf-v2-ok").await;
+    let (_c5, run_missing) = login(port, TOKEN, "csrf-missing").await;
+
+    // ① 跨站 text/plain 表单打 v1：403，客户端还在。
+    let resp = raw_http(panel, &form_post("/api/clients/kick", &run_v1)).await;
+    assert!(
+        resp.starts_with("HTTP/1.1 403"),
+        "v1 跨站表单必须 403：{resp}"
+    );
+    assert!(
+        registry.client(&run_v1).is_some(),
+        "v1 跨站表单不得踢掉在线客户端"
+    );
+
+    // ② 同一表单打 v2：403 + v2 统一错误信封，客户端还在。
+    let resp = raw_http(panel, &form_post("/api/v2/clients/kick", &run_v2)).await;
+    assert!(
+        resp.starts_with("HTTP/1.1 403"),
+        "v2 跨站表单必须 403：{resp}"
+    );
+    assert!(
+        resp.contains("\"api\":\"v2\""),
+        "v2 403 仍须是 v2 信封：{resp}"
+    );
+    assert!(resp.contains("\"code\":\"forbidden\""), "{resp}");
+    assert!(
+        registry.client(&run_v2).is_some(),
+        "v2 跨站表单不得踢掉在线客户端"
+    );
+
+    // ③ 同源 Origin 但缺自定义头：403。
+    let resp = raw_http(panel, &panel_post("/api/clients/kick", &run_missing, false)).await;
+    assert!(
+        resp.starts_with("HTTP/1.1 403"),
+        "缺 CSRF 头的同源 POST 必须 403：{resp}"
+    );
+    assert!(
+        registry.client(&run_missing).is_some(),
+        "缺 CSRF 头的写请求不得执行"
+    );
+
+    // ④ 同源 Origin + CSRF 头（面板自己的 fetch）→ v1 正常踢人。
+    let resp = raw_http(panel, &panel_post("/api/clients/kick", &run_v1_ok, true)).await;
+    assert!(
+        resp.starts_with("HTTP/1.1 200"),
+        "同源 + CSRF 头的 v1 写请求必须仍可用：{resp}"
+    );
+    assert!(resp.contains("已踢出"), "{resp}");
+    assert!(
+        registry.client(&run_v1_ok).is_none(),
+        "合法同源 v1 写请求必须真正执行"
+    );
+
+    // ⑤ 同源 Origin + CSRF 头 → v2 正常踢人。
+    let resp = raw_http(panel, &panel_post("/api/v2/clients/kick", &run_v2_ok, true)).await;
+    assert!(
+        resp.starts_with("HTTP/1.1 200"),
+        "同源 + CSRF 头的 v2 写请求必须仍可用：{resp}"
+    );
+    assert!(resp.contains("\"api\":\"v2\""), "{resp}");
+    assert!(
+        registry.client(&run_v2_ok).is_none(),
+        "合法同源 v2 写请求必须真正执行"
     );
 }
 

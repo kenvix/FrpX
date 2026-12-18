@@ -108,6 +108,14 @@ vhost_http_timeout = 60
 #   POST /api/proxies/add     给某个客户端动态加一条代理（JSON: run_id + proxy）
 #   POST /api/proxies/remove  移除某条代理（JSON: run_id + name），端口随即收回
 #   POST /api/clients/kick    断开某个客户端（JSON: run_id）
+# ★ 所有 POST 写请求（v1 / v2 一样）还必须带自定义请求头 `X-Nfrp-Csrf: 1`：
+#   浏览器不会给跨站 HTML 表单带自定义头，跨站 fetch 带它又要先过 CORS 预检
+#   （面板不回应预检）⇒ 缓存的 Basic 凭据不会被跨站页面借去盲打写接口。
+#   浏览器同源面板的 fetch 会自动带同源 Origin（须与请求 Host 及实际监听的
+#   http/https scheme 一致，否则 403）；curl / 脚本可以不带 Origin，但必须加头：
+#     curl -u admin:口令 -H 'X-Nfrp-Csrf: 1' -H 'Content-Type: application/json' \
+#          -d '{"run_id":"<当前 run_id>","reason":"ops"}' \
+#          http://127.0.0.1:7500/api/clients/kick
 # 动态管理依赖对端也是 nfrp frpc（能力协商，官方 frpc 连上来会被标为不可管理）。
 # dashboard_port = 7500
 # dashboard_user = "admin"
@@ -126,10 +134,11 @@ vhost_http_timeout = 60
 #   POST /api/v2/proxies/add    同 v1 的三条写接口，但错误码统一
 #   POST /api/v2/proxies/remove
 #   POST /api/v2/clients/kick
+#   以上三条 v2 写请求同样要带 `X-Nfrp-Csrf: 1`，Origin/Referer 校验规则与 v1 相同。
 #   成功： {"api":"v2","data":…,"pagination":{"page":1,"page_size":20,"total":…}}
 #   失败： {"api":"v2","error":{"code":"not_found","message":"…"}}
 #   错误码是**稳定契约**（bad_request / not_found / method_not_allowed /
-#   admin_failed / internal），文案可以随便改，脚本请按 code 分支。
+#   forbidden / admin_failed / internal），文案可以随便改，脚本请按 code 分支。
 #   单页上限 500；非法分页参数直接 400，不会悄悄退回第一页。
 
 # ---- 配置热重载 ----
