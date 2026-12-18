@@ -151,7 +151,12 @@ async fn handle_work_inner(
     // 而且过期就作废。官方 frpc 不会协商这个能力，所以永远走不到这里。
     if client.nlink_has(nfrp_common::nlink::CAP_IDENTITY) {
         let rt = registry.nlink();
+        // `nlink` feature 关掉时 NewWorkConn 没有同名字段，只提供 `nlink()`
+        // 只读访问器（恒为 None）；两种配置下都要能编译。
+        #[cfg(feature = "nlink")]
         let token = msg.nlink.clone().unwrap_or_default();
+        #[cfg(not(feature = "nlink"))]
+        let token = msg.nlink().unwrap_or_default().to_string();
         if let Err(e) = rt.identity.verify(
             &token,
             &msg.run_id,
@@ -650,6 +655,34 @@ pub(super) async fn handle_visitor(
         .await;
     }
 
+    // 5b) 待配对名额（`max_pending_per_client`）
+    //
+    // `handle_visitor` 不经过 `admit_user` / `submit_user` 的待配对队列，
+    // 而是直接 `acquire_work_conn()`；若不在这里占用 `try_acquire_backlog`，
+    // `max_pending_per_client` 对 stcp / xtcp / sudp 就完全不生效（TCP 的
+    // `submit_user` 与 vhost 的 `wait_work_conn` 都会占这枚名额）。
+    // 待配对中的 visitor 同样持有 visitor 连接、`ConnSlot` 与 task 直到
+    // `userConnTimeout`，所以必须封顶。
+    //
+    // 空闲池里已有工作连接时马上就能配对，不占名额 —— 与 `submit_user`
+    //（有空闲就直接配对、不入队）和 vhost `wait_work_conn` 的语义一致。
+    // 名额只覆盖「等 provider 工作连接」这一段：拿到 / 超时后即归还
+    //（活跃连接由 `ConnSlot` 计数，不靠这个名额）。
+    let pending_permit = match entry.client.try_acquire_backlog() {
+        Some(p) => Some(p),
+        None if entry.client.idle_work_conns() > 0 => None,
+        None => {
+            registry.metrics().conns_rejected.inc();
+            return reject(
+                &mut conn,
+                &proxy_name,
+                "server is busy: too many pending connections".to_string(),
+                &registry,
+            )
+            .await;
+        }
+    };
+
     // 6) 先回成功（官方 frps 也是先 PutConn 再回 ok，之后才去池里取工作连接）
     // Visitor 的 visitor 连接继承其控制会话协商出的 UDP 能力（SUDP 二进制
     // codec 是 v2 握手协商 / v1 私有能力回显的结果；v1 `udp_large` 同理）。
@@ -687,7 +720,11 @@ pub(super) async fn handle_visitor(
     //   失败要手工回滚"的脆弱写法。
 
     // 7) 向 provider 要一条工作连接并配对
-    let Some(work) = entry.client.acquire_work_conn().await else {
+    let work = entry.client.acquire_work_conn().await;
+    // 无论拿到工作连接还是等待超时，待配对名额都在这里归还（与 vhost
+    // `wait_work_conn` 一致）；后续活跃连接由 `ConnSlot` 计数。
+    drop(pending_permit);
+    let Some(work) = work else {
         anyhow::bail!("provider [{proxy_name}] 没有可用的工作连接，visitor 连接关闭");
     };
 
@@ -1571,5 +1608,278 @@ mod tests {
         assert_eq!(from, udp_addr);
 
         server_task.abort();
+    }
+
+    // -----------------------------------------------------------------------
+    // Round 21 extra x32：visitor 配对必须受 `max_pending_per_client` 约束
+    // -----------------------------------------------------------------------
+
+    fn pending_limited_registry() -> Arc<Registry> {
+        Arc::new(Registry::new(crate::registry::ServerLimits {
+            max_pending_per_client: 1,
+            ..Default::default()
+        }))
+    }
+
+    /// 同 [`test_client`]，但可指定 `userConnTimeout`，便于测「等待超时后
+    /// 待配对名额归还」。
+    fn test_client_with_user_timeout(
+        run_id: &str,
+        user: &str,
+        registry: &Registry,
+        user_conn_timeout: Duration,
+    ) -> Arc<ClientState> {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        std::mem::forget(rx);
+        let (conn_limit, backlog, proxy_limit) = registry.limits().per_client();
+        Arc::new(ClientState::new(
+            run_id.into(),
+            run_id.into(),
+            user.into(),
+            tx,
+            Duration::from_secs(60),
+            user_conn_timeout,
+            nfrp_common::frp::msg::NfrpCaps::default(),
+            false,
+            WireVersion::V1,
+            conn_limit,
+            backlog,
+            0,
+            proxy_limit,
+            "127.0.0.1".parse().unwrap(),
+        ))
+    }
+
+    /// 为 `provider` 注册一条 visitor 表项。
+    fn register_visitor_for(
+        registry: &Arc<Registry>,
+        provider: &Arc<ClientState>,
+        proxy_type: &str,
+    ) {
+        registry
+            .visitors
+            .register(VisitorEntry {
+                proxy_name: format!("bob.{proxy_type}"),
+                secret_key: "visitor-secret".into(),
+                allow_users: vec![],
+                provider_user: "bob".into(),
+                client: provider.clone(),
+                proxy_type: proxy_type.into(),
+            })
+            .expect("注册 visitor 条目");
+    }
+
+    /// 起一条 visitor 连接（`bob` 身份），返回测试侧连接与 `handle_visitor` 任务。
+    async fn spawn_visitor(
+        proxy_type: &str,
+        registry: &Arc<Registry>,
+        peer: SocketAddr,
+    ) -> (FrpConn, tokio::task::JoinHandle<Result<()>>) {
+        let visitor_run_id = "visitor-run";
+        let visitor = test_client(visitor_run_id, "bob", registry);
+        let _ = registry.insert(visitor);
+
+        let (vis_srv, vis_peer) = tokio::io::duplex(256 * 1024);
+        let server_conn = FrpConn::new(Box::pin(vis_srv), WireVersion::V1);
+        let visitor_conn = FrpConn::new(Box::pin(vis_peer), WireVersion::V1);
+
+        let ts = nfrp_common::util::now_unix_secs() as i64;
+        let msg = NewVisitorConn {
+            run_id: visitor_run_id.into(),
+            proxy_name: format!("bob.{proxy_type}"),
+            sign_key: auth_key("visitor-secret", ts),
+            timestamp: ts,
+            ..Default::default()
+        };
+        let registry = registry.clone();
+        let task = tokio::spawn(async move {
+            handle_visitor(
+                server_conn,
+                msg,
+                registry,
+                Arc::new(ServerConfig::default()),
+                peer,
+            )
+            .await
+        });
+        (visitor_conn, task)
+    }
+
+    /// 读取 `NewVisitorConnResp`（不要求 `error` 为空）。
+    async fn recv_visitor_resp(conn: &mut FrpConn) -> NewVisitorConnResp {
+        let msg = tokio::time::timeout(Duration::from_secs(3), conn.recv_msg())
+            .await
+            .expect("等待 NewVisitorConnResp 超时")
+            .expect("读取 NewVisitorConnResp 失败")
+            .expect("应收到 NewVisitorConnResp");
+        match msg {
+            FrpMessage::NewVisitorConnResp(resp) => resp,
+            other => panic!("期望 NewVisitorConnResp，收到 {}", other.name()),
+        }
+    }
+
+    /// **回归**：`max_pending_per_client = 1` 时，第二个等待 provider 工作连接
+    /// 的 visitor 必须立刻被拒，而不是无限排队。
+    ///
+    /// 旧行为：`handle_visitor` 直接 `acquire_work_conn()`，从不
+    /// `try_acquire_backlog`，所以任意多个 visitor 全都被接受（回 success），
+    /// 各自占住 visitor 连接 / `ConnSlot` / task 直到 `userConnTimeout`。
+    #[tokio::test]
+    async fn visitor_pending_limit_rejects_excess_stcp_xtcp_sudp() {
+        for proxy_type in ["stcp", "xtcp", "sudp"] {
+            let registry = pending_limited_registry();
+            // 300ms 让超时段落不用等默认 10s。
+            let provider = test_client_with_user_timeout(
+                "provider-run",
+                "bob",
+                &registry,
+                Duration::from_millis(300),
+            );
+            register_visitor_for(&registry, &provider, proxy_type);
+            let peer: SocketAddr = "198.51.100.7:45678".parse().unwrap();
+
+            // 1) 没有工作连接：第一条 visitor 被接受并等在池外，占住唯一待配对名额。
+            let (mut first_visitor, first_task) = spawn_visitor(proxy_type, &registry, peer).await;
+            let first_resp = recv_visitor_resp(&mut first_visitor).await;
+            assert_eq!(first_resp.error, "", "{proxy_type}: 第一条 visitor 应通过");
+            assert!(
+                provider.try_acquire_backlog().is_none(),
+                "{proxy_type}: 等待中的 visitor 必须占用待配对名额"
+            );
+
+            // 2) 第二个 visitor：名额已满 ⇒ 立即回 server is busy 并关闭，不再排队。
+            let before_conns_rejected = registry.metrics().conns_rejected.get();
+            let before_visitor_rejected = registry.metrics().visitor_rejected.get();
+            let (mut second_visitor, second_task) =
+                spawn_visitor(proxy_type, &registry, peer).await;
+            let second_resp = recv_visitor_resp(&mut second_visitor).await;
+            assert!(
+                second_resp.error.contains("server is busy"),
+                "{proxy_type}: 待配对队列满应回 server is busy，实际：{:?}",
+                second_resp.error
+            );
+            assert!(
+                second_resp.error.contains("pending"),
+                "{proxy_type}: 文案应点明是待配对名额：{:?}",
+                second_resp.error
+            );
+            let err = tokio::time::timeout(Duration::from_secs(2), second_task)
+                .await
+                .expect("被拒的 visitor 任务应立刻结束")
+                .expect("handle_visitor 任务不应 panic");
+            assert!(err.is_err(), "{proxy_type}: 第二条 visitor 必须被拒");
+            assert_eq!(
+                registry.metrics().conns_rejected.get(),
+                before_conns_rejected + 1,
+                "{proxy_type}: 待配对满的拒绝必须计入 conns_rejected"
+            );
+            assert_eq!(
+                registry.metrics().visitor_rejected.get(),
+                before_visitor_rejected + 1,
+                "{proxy_type}: 待配对满的拒绝必须计入 visitor_rejected"
+            );
+            assert!(
+                provider.try_acquire_backlog().is_none(),
+                "{proxy_type}: 被拒方不得归还第一条 visitor 占用的名额"
+            );
+
+            // 3) provider 补一条工作连接：第一条配对成功，名额随之归还。
+            let (work_srv, work_peer) = tokio::io::duplex(256 * 1024);
+            let mut work = FrpConn::new(Box::pin(work_srv), WireVersion::V1);
+            let mut work_peer = FrpConn::new(Box::pin(work_peer), WireVersion::V1);
+            work.set_udp_codec(provider.udp_codec_is_binary());
+            work.set_udp_large(provider.caps().udp_large);
+            assert!(
+                provider.submit_work(WorkItem::new(work)).is_none(),
+                "无排队用户时工作连接应进入空闲池"
+            );
+            let start = tokio::time::timeout(Duration::from_secs(3), work_peer.recv_msg())
+                .await
+                .expect("等待配对后的 StartWorkConn 超时")
+                .expect("读取 StartWorkConn 失败")
+                .expect("应收到 StartWorkConn");
+            match start {
+                FrpMessage::StartWorkConn(s) => {
+                    assert_eq!(s.proxy_name, format!("bob.{proxy_type}"))
+                }
+                other => panic!("期望 StartWorkConn，收到 {}", other.name()),
+            }
+            tokio::time::timeout(Duration::from_secs(3), first_task)
+                .await
+                .expect("第一条 visitor 配对后应返回")
+                .expect("handle_visitor 任务不应 panic")
+                .expect("第一条 visitor 配对应成功");
+            assert!(
+                provider.try_acquire_backlog().is_some(),
+                "{proxy_type}: 配对成功后待配对名额应归还"
+            );
+
+            // 4) 再来的 visitor 又能等待；等满 userConnTimeout 后名额再次归还。
+            let (mut third_visitor, third_task) = spawn_visitor(proxy_type, &registry, peer).await;
+            let third_resp = recv_visitor_resp(&mut third_visitor).await;
+            assert_eq!(
+                third_resp.error, "",
+                "{proxy_type}: 名额归还后新的 visitor 应被接受"
+            );
+            assert!(
+                provider.try_acquire_backlog().is_none(),
+                "{proxy_type}: 超时等待中的 visitor 应占住名额"
+            );
+            let err = tokio::time::timeout(Duration::from_secs(3), third_task)
+                .await
+                .expect("等待 userConnTimeout 超时")
+                .expect("handle_visitor 任务不应 panic");
+            assert!(err.is_err(), "{proxy_type}: 等不到工作连接应超时退出");
+            assert!(
+                provider.try_acquire_backlog().is_some(),
+                "{proxy_type}: 等待超时后待配对名额必须归还"
+            );
+
+            drop((work_peer, first_visitor, second_visitor, third_visitor));
+        }
+    }
+
+    /// 池里已有空闲工作连接时 visitor 立即配对、不占待配对名额；不能因为别处
+    /// 已占满 `max_pending_per_client` 而误拒（与 vhost `wait_work_conn` 一致）。
+    #[tokio::test]
+    async fn visitor_with_idle_work_conn_needs_no_pending_permit() {
+        let registry = pending_limited_registry();
+        let provider = test_client("provider-run", "bob", &registry);
+        register_visitor_for(&registry, &provider, "stcp");
+        let peer: SocketAddr = "198.51.100.7:45678".parse().unwrap();
+
+        // 待配对名额已被占满（模拟队列里已有一条在等）。
+        let held = provider.try_acquire_backlog().expect("占住唯一待配对名额");
+        // 但池里已有一条空闲工作连接，visitor 可以立刻配对、无需入队。
+        let (work_srv, work_peer) = tokio::io::duplex(256 * 1024);
+        let mut work = FrpConn::new(Box::pin(work_srv), WireVersion::V1);
+        let mut work_peer = FrpConn::new(Box::pin(work_peer), WireVersion::V1);
+        work.set_udp_codec(provider.udp_codec_is_binary());
+        work.set_udp_large(provider.caps().udp_large);
+        assert!(
+            provider.submit_work(WorkItem::new(work)).is_none(),
+            "空闲工作连接应进入池"
+        );
+        assert_eq!(provider.idle_work_conns(), 1);
+
+        let (mut visitor_conn, task) = spawn_visitor("stcp", &registry, peer).await;
+        let resp = recv_visitor_resp(&mut visitor_conn).await;
+        assert_eq!(
+            resp.error, "",
+            "池里已有空闲工作连接时不能因待配对名额满而误拒: {:?}",
+            resp.error
+        );
+        let start = tokio::time::timeout(Duration::from_secs(3), work_peer.recv_msg())
+            .await
+            .expect("等待 StartWorkConn 超时")
+            .expect("读取 StartWorkConn 失败")
+            .expect("应收到 StartWorkConn");
+        assert!(matches!(start, FrpMessage::StartWorkConn(_)));
+        tokio::time::timeout(Duration::from_secs(3), task)
+            .await
+            .expect("visitor 配对后应返回")
+            .expect("handle_visitor 任务不应 panic")
+            .expect("已有空闲工作连接应配对成功");
+        drop(held);
     }
 }
