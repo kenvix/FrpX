@@ -1344,7 +1344,7 @@ PAGES_ZH['nlink'] = `
   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/></svg>
   <div>
     <strong>状态：自 v0.7.4 起提供，默认关闭</strong>
-    <p>全部能力已实现，并由 <code>server/tests/nlink_e2e.rs</code> 的 17 条端到端用例逐项覆盖。 服务端与客户端都必须显式配置 <code>[nlink] enable = true</code> 才会启用；未启用时行为与 0.6.x 一致。</p>
+    <p>全部能力已实现，并由 <code>server/tests/nlink_e2e.rs</code> 的 20 条端到端用例逐项覆盖。 服务端与客户端都必须显式配置 <code>[nlink] enable = true</code> 才会启用；未启用时行为与 0.6.x 一致。</p>
   </div>
 </div>
 <h2>适用范围</h2>
@@ -1676,7 +1676,7 @@ quic = true        # 经 QUIC 连接服务端（需服务端配置 quic_listen�
 <h3>4. 双栈共存</h3>
 <p>同一端口可识别两种握手，判定仅依赖首字节：<code>NFRPLNK1</code>、<code>FRP\\0\\x02\\r\\n</code> 与 <code>{</code> 三者互不重叠。扩展握手失败时自动回退，用户无感知。</p>
 <h3>5. 可测试性</h3>
-<p>兼容性矩阵的每一行都有对应的端到端用例。NLink 相关用例共 17 条，覆盖续传、身份、敲门、限流、QUIC、门控与旧客户端回退。矩阵本身也有测试校验：用例名对不上即判 CI 失败。</p>
+<p>兼容性矩阵的每一行都有对应的端到端用例。NLink 相关用例共 20 条，覆盖续传、身份、敲门、限流、QUIC、门控与旧客户端回退。矩阵本身也有测试校验：用例名对不上即判 CI 失败。</p>
 <h2>明确不做</h2>
 <div class="table-wrap">
 <table>

@@ -1346,7 +1346,7 @@ PAGES_EN['nlink'] = `
   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/></svg>
   <div>
     <strong>Status: available since v0.7.4, disabled by default</strong>
-    <p>Every capability is implemented and covered by the 17 end-to-end cases in <code>server/tests/nlink_e2e.rs</code>. Both the server and the client must set <code>[nlink] enable = true</code> explicitly. When disabled, behaviour is identical to 0.6.x.</p>
+    <p>Every capability is implemented and covered by the 20 end-to-end cases in <code>server/tests/nlink_e2e.rs</code>. Both the server and the client must set <code>[nlink] enable = true</code> explicitly. When disabled, behaviour is identical to 0.6.x.</p>
   </div>
 </div>
 <h2>Scope</h2>
@@ -1678,7 +1678,7 @@ quic = true        # connect to the server over QUIC (requires quic_listen)</cod
 <h3>4. Dual-stack coexistence</h3>
 <p>Two handshakes are recognised on the same port using only the first byte: <code>NFRPLNK1</code>, <code>FRP\\0\\x02\\r\\n</code>, and <code>{</code> never overlap. If the extension handshake fails, the client falls back transparently.</p>
 <h3>5. Testability</h3>
-<p>Every row of the compatibility matrix has a matching end-to-end case. There are 17 NLink cases covering resume, identity, knocking, rate limiting, QUIC, gating, and old-client fallback. The matrix itself is checked by a test: a case-name mismatch fails CI.</p>
+<p>Every row of the compatibility matrix has a matching end-to-end case. There are 20 NLink cases covering resume, identity, knocking, rate limiting, QUIC, gating, and old-client fallback. The matrix itself is checked by a test: a case-name mismatch fails CI.</p>
 <h2>Explicitly out of scope</h2>
 <div class="table-wrap">
 <table>
