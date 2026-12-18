@@ -166,7 +166,7 @@ impl VhostRoute {
 /// 相同，否则 `ErrGroupParamsInvalid`）。HTTP / HTTPS 组恒为空串，允许成员
 /// 携带不同凭据（官方 `HTTPGroup` 以首成员 RouteConfig 认证整组，
 /// `HTTPSGroup` 不使用这两个字段）。
-#[derive(Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, Hash)]
 struct VhostGroupKey {
     kind: VhostKind,
     domain: String,
@@ -177,6 +177,22 @@ struct VhostGroupKey {
     http_pwd: String,
     group: String,
 }
+
+// 手写 `PartialEq`：tcpmux 组的 `http_user` / `http_pwd` 也用常量时间比较
+// （与 `group_key` / `handle_tcpmux` 的凭据比较同一口径），其余字段仍可用 `==`。
+impl PartialEq for VhostGroupKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.kind == other.kind
+            && self.domain == other.domain
+            && self.locations == other.locations
+            && self.route_by_http_user == other.route_by_http_user
+            && nfrp_common::frp::msg::constant_time_eq(&self.http_user, &other.http_user)
+            && nfrp_common::frp::msg::constant_time_eq(&self.http_pwd, &other.http_pwd)
+            && self.group == other.group
+    }
+}
+
+impl Eq for VhostGroupKey {}
 
 #[derive(Default)]
 struct VhostInner {
