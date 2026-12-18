@@ -1642,6 +1642,18 @@ fn resume_token_refresh_due(
     now.saturating_duration_since(issued_at) >= ttl / 2
 }
 
+/// 本次续传刷新是否已经不再属于当前控制循环：被同 run_id 新会话替换、
+/// 已被停止（`cleanup_client` 会先 `stop()`），或在线表已经指向另一个
+/// `ClientState`（`Registry::insert` 先换表、随后才 `mark_replaced`，这段
+/// 窗口里 `is_replaced()` 还是 false）。
+fn resume_refresh_superseded(client: &Arc<ClientState>, registry: &Registry) -> bool {
+    client.is_replaced()
+        || client.is_stopped()
+        || registry
+            .get(&client.run_id())
+            .is_some_and(|current| !Arc::ptr_eq(&current, client))
+}
+
 /// 若一次性续传令牌已到刷新点，重签一张并通过 `ResumeResp` 下发。
 ///
 /// 客户端在 `client/src/session.rs::handle_nlink_frame` 里处理 `ResumeResp`
@@ -1671,10 +1683,22 @@ async fn refresh_resume_token_if_due(
     if !client.nlink_has(nfrp_common::nlink::CAP_RESUME) {
         return Ok(());
     }
+    // 入口检查：调用方可能刚跨过 `handle_ping` / `refresh_identity_if_due`
+    // 等 await，同 run_id 的新登录也许已经完成替换。被替换的旧循环再刷新
+    // 会签出比新会话更晚的一代（把新会话令牌挤到 previous），旧 cleanup
+    // 随后若按这一代回收会误删整条，所以这里先确认仍归本循环所有。
+    if resume_refresh_superseded(client, registry) {
+        return Ok(());
+    }
     let rt = registry.nlink();
     let ttl = rt.resume_token_ttl();
     let now = tokio::time::Instant::now();
     if !resume_token_refresh_due(*issued_at, now, ttl) {
+        return Ok(());
+    }
+    // 判定到期与签发之间再核对一次，避免向已被替换 / 停止的旧连接签发
+    // 一代比新会话更晚的令牌。
+    if resume_refresh_superseded(client, registry) {
         return Ok(());
     }
     let Some((tok, generation)) =
@@ -1701,6 +1725,12 @@ async fn refresh_resume_token_if_due(
     // 不需要回滚 —— 客户端拿旧令牌回来仍能续传成功；若它其实收到了新令牌，
     // 用新令牌同样能续传。
     conn.send_nlink(&frame).await?;
+    // 发送 await 期间也可能被替换 / 停止：此时新会话的令牌已由
+    // `cleanup_client` 的存活持有者判断保护（可能位于 previous 宽限位），
+    // 这里不再推进本循环的本地刷新状态。
+    if resume_refresh_superseded(client, registry) {
+        return Ok(());
+    }
     *last_issued = Some(tok);
     *issued_at = now;
     Ok(())
@@ -4426,6 +4456,162 @@ mod tests {
                 std::time::SystemTime::now(),
             )
             .expect_err("旧令牌消费成功后，新令牌也必须随之作废（防重放）");
+    }
+
+    /// Round 21：被同 run_id 新会话替换（或已被停止）的旧控制循环，可能在
+    /// `handle_ping` / `refresh_identity_if_due` 等 await 之后才轮到半程刷新。
+    /// 刷新入口必须先看 `is_replaced()` / `is_stopped()` / 在线表 owner，
+    /// 否则旧循环会签出比新会话更晚的一代（把新会话令牌挤到 previous），
+    /// 随后旧 cleanup 按自己的新代次回收时会把整条删掉，新会话下次断线
+    /// 续传必失败。这里直接驱动刷新入口验证“旧循环不再签发 / 下发”。
+    #[tokio::test]
+    async fn resume_token_refresh_gated_for_replaced_and_stopped_loop() {
+        let cfg = test_cfg(None);
+        let registry = test_registry(&cfg);
+        let rt = registry.nlink();
+        let session = ConnectionId::random();
+        let run_id = "run-refresh-gate";
+        let client_id = "cid-refresh-gate";
+
+        let (old, _tx) = plain_client(&registry, "alice", client_id, run_id);
+        old.set_nlink(nlink_state(session, false, None));
+        let (t0, g0) = crate::nlink::issue_resume_token(
+            &rt,
+            session,
+            "alice",
+            client_id,
+            rt.resume_token_ttl_secs(),
+        )
+        .expect("旧会话首次签发");
+        old.set_resume_token_generation(g0);
+        let slot = registry.insert(old.clone()).expect("insert old");
+        old.set_limit_guard(Some(slot));
+
+        // 同 run_id 的新登录完成替换：先签 T_F，再 insert（旧会话被 mark_replaced
+        // + stop；cleanup 时旧代次 g0 与当前 g_F 不同，所以不删条目）。
+        let (fresh, _tx2) = plain_client(&registry, "alice", client_id, run_id);
+        fresh.set_nlink(nlink_state(session, false, None));
+        let (tf, gf) = crate::nlink::issue_resume_token(
+            &rt,
+            session,
+            "alice",
+            client_id,
+            rt.resume_token_ttl_secs(),
+        )
+        .expect("新会话签发");
+        fresh.set_resume_token_generation(gf);
+        let slot = registry.insert(fresh.clone()).expect("insert fresh");
+        fresh.set_limit_guard(Some(slot));
+        assert!(gf > g0, "新会话代次必须晚于旧会话");
+        assert!(
+            old.is_replaced() && old.is_stopped(),
+            "替换后旧会话应已标记替换并停止"
+        );
+
+        let (server_io, client_io) = tokio::io::duplex(64 * 1024);
+        let mut server = FrpConn::new(Box::pin(server_io), WireVersion::V1);
+        let mut peer = FrpConn::new(Box::pin(client_io), WireVersion::V1);
+        let st = nlink_state(session, false, None);
+        server.enable_nlink(st.clone());
+        peer.enable_nlink(st);
+
+        let mut issued_at = tokio::time::Instant::now() - Duration::from_secs(1801);
+        let mut last_issued = Some(t0.clone());
+        refresh_resume_token_if_due(
+            &mut server,
+            &old,
+            &registry,
+            Some(session),
+            "alice",
+            client_id,
+            &mut issued_at,
+            &mut last_issued,
+        )
+        .await
+        .expect("被替换的旧循环刷新应是空操作");
+        assert_eq!(
+            old.resume_token_generation(),
+            Some(g0),
+            "旧循环不得再签发一代比新会话更晚的令牌"
+        );
+        assert_eq!(
+            rt.resume_tokens.generation(session),
+            Some(gf),
+            "令牌表当前条目仍必须是新会话的 g_F"
+        );
+        assert!(
+            timeout(Duration::from_millis(120), peer.recv_event())
+                .await
+                .is_err(),
+            "被替换的旧循环不应再下发 ResumeResp"
+        );
+
+        // 旧 guard 以 owner 身份退出：remove_if_owner 返回 None → cleanup_client(old)。
+        drop(crate::registry::ClientGuard::new_with_owner(
+            registry.clone(),
+            run_id.to_string(),
+            old.clone(),
+        ));
+        rt.resume_tokens
+            .consume(
+                session,
+                &tf,
+                "alice",
+                client_id,
+                &rt.resume_key,
+                std::time::SystemTime::now(),
+            )
+            .expect("旧循环 no-op 刷新 + 回收后，新会话的 T_F 必须仍可用");
+
+        // 已被 stop（如被面板踢出）但尚未退出循环的会话同样不能再刷新。
+        let stopped_session = ConnectionId::random();
+        let stopped_run = "run-refresh-stopped";
+        let stopped_client_id = "cid-refresh-stopped";
+        let (stopped, _tx3) = plain_client(&registry, "alice", stopped_client_id, stopped_run);
+        stopped.set_nlink(nlink_state(stopped_session, false, None));
+        let (ts, gs) = crate::nlink::issue_resume_token(
+            &rt,
+            stopped_session,
+            "alice",
+            stopped_client_id,
+            rt.resume_token_ttl_secs(),
+        )
+        .expect("停止前签发");
+        stopped.set_resume_token_generation(gs);
+        stopped.stop();
+
+        let (server_io2, client_io2) = tokio::io::duplex(64 * 1024);
+        let mut server2 = FrpConn::new(Box::pin(server_io2), WireVersion::V1);
+        let mut peer2 = FrpConn::new(Box::pin(client_io2), WireVersion::V1);
+        let st2 = nlink_state(stopped_session, false, None);
+        server2.enable_nlink(st2.clone());
+        peer2.enable_nlink(st2);
+        let mut issued_at2 = tokio::time::Instant::now() - Duration::from_secs(1801);
+        let mut last_issued2 = Some(ts);
+        refresh_resume_token_if_due(
+            &mut server2,
+            &stopped,
+            &registry,
+            Some(stopped_session),
+            "alice",
+            stopped_client_id,
+            &mut issued_at2,
+            &mut last_issued2,
+        )
+        .await
+        .expect("已停止的会话刷新应是空操作");
+        assert_eq!(
+            stopped.resume_token_generation(),
+            Some(gs),
+            "stop 后旧循环不得再签出无人回收的令牌"
+        );
+        assert_eq!(rt.resume_tokens.generation(stopped_session), Some(gs));
+        assert!(
+            timeout(Duration::from_millis(120), peer2.recv_event())
+                .await
+                .is_err(),
+            "已停止的会话不应再下发 ResumeResp"
+        );
     }
 
     /// Round 10：**刷新丢失后的续传** —— 服务端已滚动签发 T1（并登记进
