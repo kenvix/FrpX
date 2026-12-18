@@ -81,7 +81,7 @@ featureGates features file force gateway group groupKey group_key header_len hea
 health_check_http_headers health_check_interval_s health_check_max_failed
 health_check_timeout_s health_check_type health_check_url heartbeatInterval heartbeatTimeout
 heartbeat_interval heartbeat_timeout host hostHeaderRewrite host_header_rewrite hot_reload
-httpHeaders httpPassword httpPlugins httpUser httpUpgrade http_upgrade http_pwd http_user identity_ttl includes
+httpHeaders httpPassword httpPlugins httpUser httpSys http_sys httpUpgrade http_upgrade http_pwd http_user identity_ttl includes
 insecureSkipVerify intervalSeconds issuer kcpBindPort kcp_bind_port kcp_max_sessions
 keepTunnelOpen keepalivePeriod keyFile keyPath knock knock_secret lb_policy level limits
 loadBalancer localAddr localIP localPath localPort local_addr locations log log_level log_to

@@ -135,6 +135,55 @@ impl SshTunnelGatewayConfig {
     }
 }
 
+/// Windows HTTP.sys 内核态 HTTP/HTTPS offload 配置（`[httpSys]`）。
+///
+/// 仅在 Windows 上生效；其他平台会静默忽略整个段。Windows 默认尝试使用
+/// HTTP.sys 承载 vhost HTTP/HTTPS、frp WebSocket transport 与
+/// `http-upgrade` transport；绑定/证书/URL ACL 失败时会打印 warning 并回退
+/// 到原有的用户态 TCP listener。设 `enable = false` 可完全关闭 offload。
+///
+/// `httpUrlPrefixes` / `httpsUrlPrefixes` 为空时分别从 `vhostHTTPPort` /
+/// `vhostHTTPSPort` 派生 `http://+:{port}/` / `https://+:{port}/`（与主监听
+/// 端口复用的情况除外）。需要复用 IIS/HTTP.sys 已占用的 80/443 或使用
+/// 非通配前缀时，显式给出 URL 前缀，并确保 HTTP.sys 已有对应 URL ACL / SSL
+/// 证书绑定（HTTPS 的证书必须在 LocalMachine\My 并通过 netsh/http.sys 绑定）。
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct HttpSysConfig {
+    /// Windows 下默认启用 HTTP.sys offload；非 Windows 静默忽略。
+    pub enable: bool,
+
+    /// HTTP URL 前缀列表，例如 `http://+:80/` 或
+    /// `http://127.0.0.1:8080/`。留空时由 `vhostHTTPPort` 派生。
+    #[serde(rename = "httpUrlPrefixes", alias = "http_url_prefixes")]
+    pub http_url_prefixes: Vec<String>,
+
+    /// HTTPS URL 前缀列表，例如 `https://+:443/`。HTTP.sys 在本端终止 TLS，
+    /// 请求按普通 `http` vhost 路由（不再做 SNI 透传）。
+    #[serde(rename = "httpsUrlPrefixes", alias = "https_url_prefixes")]
+    pub https_url_prefixes: Vec<String>,
+}
+
+impl Default for HttpSysConfig {
+    fn default() -> Self {
+        Self {
+            enable: true,
+            http_url_prefixes: Vec::new(),
+            https_url_prefixes: Vec::new(),
+        }
+    }
+}
+
+impl std::fmt::Debug for HttpSysConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HttpSysConfig")
+            .field("enable", &self.enable)
+            .field("http_url_prefixes", &self.http_url_prefixes)
+            .field("https_url_prefixes", &self.https_url_prefixes)
+            .finish()
+    }
+}
+
 /// 服务端配置，对应 `server.toml`。
 ///
 /// 手工实现 `Debug`（见文件下方），`token` 与 `dashboard_pwd`
@@ -802,6 +851,10 @@ pub struct ServerConfig {
     #[serde(default)]
     pub http_upgrade: crate::http_upgrade::HttpUpgradeConfig,
 
+    /// Windows HTTP.sys offload（`[httpSys]`）。非 Windows 静默忽略。
+    #[serde(default, rename = "httpSys", alias = "http_sys")]
+    pub http_sys: HttpSysConfig,
+
     /// VirtualNet 虚拟网络（`[vnet]`）。
     #[serde(default)]
     pub vnet: crate::vnet::VirtualNetConfig,
@@ -1261,6 +1314,7 @@ impl Default for ServerConfig {
             audit: Default::default(),
             websocket: Default::default(),
             http_upgrade: Default::default(),
+            http_sys: Default::default(),
             vnet: Default::default(),
             vnet_port: None,
             unsupported_fields: Vec::new(),

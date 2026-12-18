@@ -808,6 +808,30 @@ impl HttpSysQueue {
     /// bodies are de-chunked by HTTP.sys; `has_body`/`Content-Length` are not
     /// required to call this (a bodyless request simply returns 0).
     pub fn read_body(&self, request_id: u64, buf: &mut [u8]) -> io::Result<usize> {
+        self.read_body_with_flags(request_id, buf, 0)
+    }
+
+    /// Like [`Self::read_body`], but uses `HTTP_RECEIVE_REQUEST_ENTITY_BODY_FLAG_FILL_BUFFER`.
+    ///
+    /// For request bodies (especially HTTP/2 requests without Content-Length) this
+    /// lets HTTP.sys wait for a full buffer or the request END_STREAM, so the caller
+    /// gets `Ok(0)` at the body boundary instead of blocking forever on a partial
+    /// chunk. Do not use it for opaque upgraded streams, where data can legitimately
+    /// stay shorter than the buffer until the peer closes.
+    pub fn read_body_fill(&self, request_id: u64, buf: &mut [u8]) -> io::Result<usize> {
+        self.read_body_with_flags(
+            request_id,
+            buf,
+            windows_sys::Win32::Networking::HttpServer::HTTP_RECEIVE_REQUEST_ENTITY_BODY_FLAG_FILL_BUFFER,
+        )
+    }
+
+    fn read_body_with_flags(
+        &self,
+        request_id: u64,
+        buf: &mut [u8],
+        flags: u32,
+    ) -> io::Result<usize> {
         let handle = self.queue_handle()?;
         if buf.is_empty() {
             return Err(invalid_input(
@@ -820,7 +844,7 @@ impl HttpSysQueue {
             HttpReceiveRequestEntityBody(
                 handle,
                 request_id,
-                0,
+                flags,
                 buf.as_mut_ptr() as *mut c_void,
                 len,
                 &mut received,

@@ -51,7 +51,7 @@ pub use self::proxy::{
     VisitorTransportConfig,
 };
 pub use self::server::{
-    dashboard_auth_enabled, has_dashboard_creds, HttpPluginConfig, ServerConfig,
+    dashboard_auth_enabled, has_dashboard_creds, HttpPluginConfig, HttpSysConfig, ServerConfig,
     SshTunnelGatewayConfig,
 };
 pub use self::template::render_config_template;

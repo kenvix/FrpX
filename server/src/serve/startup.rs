@@ -858,7 +858,9 @@ pub async fn serve_on_with(
 
         // Windows：优先尝试 HTTP.sys offload；绑定失败 warning 后继续走 raw listener。
         // HTTP.sys 成功接管的端口必须跳过下面的 raw bind，否则会抢同一端口。
+        #[cfg(target_os = "windows")]
         let mut http_sys_http_ports: Vec<u16> = Vec::new();
+        #[cfg(target_os = "windows")]
         let mut http_sys_https_ports: Vec<u16> = Vec::new();
         #[cfg(target_os = "windows")]
         if http_sys_wanted {
@@ -897,14 +899,13 @@ pub async fn serve_on_with(
                 );
                 continue;
             }
-            let mut opts = vhost::VhostOpts::new(kind, cfg.tcpmux_passthrough);
-            if kind == vhost::VhostKind::Http {
-                // 官方只给 http vhost 的 ReverseProxy 配了 ResponseHeaderTimeout，
-                // https 是纯透传、tcpmux 是 CONNECT 回合，都没有"读响应头"这一步。
-                opts = opts
-                    .with_timeout(cfg.vhost_http_timeout())
-                    .with_not_found_page(not_found_page.clone());
-            }
+            // 官方只给 http vhost 的 ReverseProxy 配了 ResponseHeaderTimeout，
+            // https 是纯透传、tcpmux 是 CONNECT 回合，都没有"读响应头"这一步。
+            let opts = if kind == vhost::VhostKind::Http {
+                http_opts.clone()
+            } else {
+                vhost::VhostOpts::new(kind, cfg.tcpmux_passthrough)
+            };
             let muxed = match kind {
                 vhost::VhostKind::Http => mux_http,
                 vhost::VhostKind::Https => mux_https,

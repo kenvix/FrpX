@@ -150,7 +150,7 @@ fn not_found_response(opts: &VhostOpts) -> Vec<u8> {
 /// 对 `visitor` 泛型化**只是为了测试**：生产路径传的是 `TcpStream`，测试里传
 /// `tokio::io::duplex` 的内存管道，就能不起真实端口地验证超时 / 404 这些分支。
 /// 泛型是零成本的（编译期单态化），没有引入任何动态分发。
-pub(super) async fn handle_http<S>(
+pub(crate) async fn handle_http<S>(
     visitor: S,
     peer: SocketAddr,
     table: Arc<VhostTable>,

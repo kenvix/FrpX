@@ -28,6 +28,8 @@
 mod bridge;
 mod conn;
 pub(crate) mod control;
+#[cfg(target_os = "windows")]
+mod http_sys;
 mod preauth;
 mod register;
 mod startup;
