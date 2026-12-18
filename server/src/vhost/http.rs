@@ -671,7 +671,8 @@ struct HttpForwardMeta<'a> {
 /// 只有同时满足下面条件的流才会入池，否则丢弃：
 /// * 响应头按 RFC 口径可安全分帧（有 `Content-Length` / chunked / 明确无正文）；
 /// * 后端响应没有 `Connection: close`（`wants_keep_alive` 为真）；
-/// * 响应不是 1xx 中间态；
+/// * 最终响应不是 101 协议切换（1xx 中间态会先转发、再继续读最终响应；只有
+///   最终响应参与入池判定，见 [`forward_attempt`]）；
 /// * 请求体已完整转发、响应体已完整转发、缓冲区没有多出来的字节。
 ///
 /// 容量：同 key 最多 5 条，全局最多 64 条；空闲 60 秒后由单个后台回收任务清理。
@@ -1515,21 +1516,32 @@ where
     // `vhostHTTPTimeout` 卡的是"连上了却不回响应头"（进程卡死、死循环），
     // 超时回 502，与 Go `httputil.ReverseProxy` 对 `ResponseHeaderTimeout`
     // 的处理一致（也是 502，不是 504）。
+    //
+    // 1xx 可以有多份：这里的 `vhostHTTPTimeout` 对齐 Go `ResponseHeaderTimeout`
+    // 的**总预算**语义 —— 从开始等最终响应头起计时，后续每读一份 1xx 都消耗
+    // 同一份预算（而不是每份都重新计满）；后端无限发 1xx 也会在超时后回 502。
+    // Go 1.24+ 对经 `Got1xxResponse` 交付的 1xx 不设数量上限（只受单个响应头
+    // 大小与这份超时预算约束），这里同样不设计数上限。
+    let mut resp_head_deadline: Option<tokio::time::Instant> = None;
     if !head_ready {
         let head = match http_timeout {
-            Some(t) => match tokio::time::timeout(t, up.read_head()).await {
-                Ok(r) => r,
-                Err(_) => {
-                    debug!(%peer, "等待内网服务响应头超时（{} 秒）", t.as_secs());
-                    visitor_out
-                        .write_all(&simple_response("502 Bad Gateway", "内网服务响应超时\n"))
-                        .await?;
-                    return Ok(ForwardAttempt::Done {
-                        keep_alive: false,
-                        reusable: false,
-                    });
+            Some(t) => {
+                let deadline = tokio::time::Instant::now() + t;
+                resp_head_deadline = Some(deadline);
+                match tokio::time::timeout_at(deadline, up.read_head()).await {
+                    Ok(r) => r,
+                    Err(_) => {
+                        debug!(%peer, "等待内网服务响应头超时（{} 秒）", t.as_secs());
+                        visitor_out
+                            .write_all(&simple_response("502 Bad Gateway", "内网服务响应超时\n"))
+                            .await?;
+                        return Ok(ForwardAttempt::Done {
+                            keep_alive: false,
+                            reusable: false,
+                        });
+                    }
                 }
-            },
+            }
             None => up.read_head().await,
         };
         resp_lines = match head {
@@ -1555,6 +1567,177 @@ where
         });
     };
     let mut resp = HeadParts::parse(&resp_lines)?;
+
+    // ---- 1xx 中间响应：逐份转发后继续读最终响应 ----
+    //
+    // Round 23 F1：旧实现把第一份响应头直接当最终响应 —— 收到
+    // `103 Early Hints` 就把 `no_body` 当定帧、转发一次并 `Done`，后端真正的
+    // 200 被留在上游缓冲里（访客只看到 103；keep-alive 访客的下一条请求还会
+    // 在 `read_head` 里干等 60 秒）。
+    //
+    // RFC 9110 §15.2：1xx 是**中间**响应，之后还会有最终响应（1xx 可以有多份）。
+    // 与 Go `net/http` transport + `httputil.ReverseProxy` 对齐：
+    //   * 1xx 逐份转发并立刻 flush（103 Early Hints 必须在最终响应之前到达）；
+    //   * 剥逐跳头，并去掉 1xx 不允许出现的 `Content-Length` /
+    //     `Transfer-Encoding`（Go 的 `excludedHeadersNoBody` 同样去掉这两个）；
+    //   * 不写 `Connection`、不套 `route.resp_headers`（官方只在最终响应的
+    //     `ModifyResponse` 上设置；访客连接是否复用由最终响应决定）；
+    //   * 读到第一个非 1xx 响应为止；**101 Switching Protocols 是协议切换的
+    //     最终响应**，不能在它之后再等一份 HTTP 响应头，所以提前 break；
+    //   * 只有最终响应才走下面的 framing / keep-alive / 上游入池判定
+    //     （`reusable` 用最终响应的 `informational`，1xx 本身绝不入池）；
+    //   * 1xx 不设数量上限（Go 1.24+ 对经 `Got1xxResponse` 交付的 1xx 不再有
+    //     5 份上限），但每读一份 1xx 都消耗**同一份** `vhostHTTPTimeout` 总
+    //     预算（见上面的 `resp_head_deadline`），所以无限 1xx 也会超时回 502。
+    //
+    // 请求体可能还没转发完：之后每次读下一份响应头都要继续与 `req_body`
+    // 并发推进（`req_body` 是 pinned future，不 poll 不会前进），否则「先回
+    // 103、读完请求体才回最终响应」的后端会和我们互相等待。
+    loop {
+        let code: u32 = resp
+            .start_token(1)
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(200);
+        if !(100..200).contains(&code) || code == 101 {
+            break;
+        }
+        // 与最终响应同口径先校验 framing（1xx 无正文，校验直接放行），再剥
+        // 逐跳头、去掉 1xx 上不该出现的 framing 头。
+        if let Err(why) = nfrp_common::http_relay::validate_response_framing(&resp) {
+            warn!(%peer, proxy = %route.proxy_name, "1xx 响应 framing 不合法，拒绝转发：{why}");
+            visitor_out
+                .write_all(&simple_response(
+                    "502 Bad Gateway",
+                    "内网服务返回的响应报头不合法（framing 走私风险）\n",
+                ))
+                .await?;
+            return Ok(ForwardAttempt::Done {
+                keep_alive: false,
+                reusable: false,
+            });
+        }
+        strip_hop_by_hop(&mut resp);
+        // RFC 9110 §15.2：1xx 不能带 Content-Length / Transfer-Encoding；Go 的
+        // `net/http` server 写 1xx 时同样把这两个头排除（excludedHeadersNoBody）。
+        resp.remove("content-length");
+        resp.remove("transfer-encoding");
+        visitor_out.write_all(&resp.to_bytes()).await?;
+        // 立刻 flush：103 的意义就是在最终响应到达前把提示送到访客。
+        visitor_out.flush().await?;
+
+        // 读下一份响应头。请求体还没发完时与它并发；发完（或本来就没有请求
+        // 体）之后才套 `http_timeout`（与首份响应头同一规则：慢上传期间后端
+        // 在等请求体，不算超时）。
+        let next_lines: Option<Vec<String>> = loop {
+            if req_has_body && !req_body_done {
+                let (head, body_err) = tokio::select! {
+                    biased;
+                    h = up.read_head() => (Some(h), None),
+                    r = &mut req_body => {
+                        req_body_done = true;
+                        (None, r.err())
+                    }
+                };
+                if let Some(e) = body_err {
+                    debug!(%peer, "转发 1xx 后请求体转发中断：{e:#}");
+                    // 与首份响应头的请求体出错分支一致：最终响应可能已经可读
+                    // （后端提前回 413/401 后 close），先非阻塞地收一次。
+                    match poll_once(up.read_head()).await {
+                        Poll::Ready(Ok(Some(lines))) => {
+                            req_body_failed = true;
+                            break Some(lines);
+                        }
+                        _ => {
+                            visitor_out
+                                .write_all(&simple_response("502 Bad Gateway", "转发请求体失败\n"))
+                                .await?;
+                            return Ok(ForwardAttempt::Done {
+                                keep_alive: false,
+                                reusable: false,
+                            });
+                        }
+                    }
+                }
+                let Some(h) = head else {
+                    // 请求体正常发完：下一轮按超时规则等最终响应头。
+                    continue;
+                };
+                break match h {
+                    Ok(Some(lines)) => Some(lines),
+                    Ok(None) => {
+                        debug!(%peer, "转发 1xx 后上游未返回最终响应即关闭");
+                        None
+                    }
+                    Err(e) => {
+                        debug!(%peer, "转发 1xx 后读最终响应头失败：{e:#}");
+                        None
+                    }
+                };
+            }
+            let head = match http_timeout {
+                Some(t) => {
+                    // 后续响应头继续用同一份总预算（第一次等响应头时设下的
+                    // deadline）；若此前是 early response（1xx 先于请求体到
+                    // 达），则从现在开始计。
+                    let deadline =
+                        *resp_head_deadline.get_or_insert_with(|| tokio::time::Instant::now() + t);
+                    match tokio::time::timeout_at(deadline, up.read_head()).await {
+                        Ok(r) => r,
+                        Err(_) => {
+                            debug!(%peer, "等待内网服务最终响应头超时（{} 秒）", t.as_secs());
+                            visitor_out
+                                .write_all(&simple_response(
+                                    "502 Bad Gateway",
+                                    "内网服务响应超时\n",
+                                ))
+                                .await?;
+                            return Ok(ForwardAttempt::Done {
+                                keep_alive: false,
+                                reusable: false,
+                            });
+                        }
+                    }
+                }
+                None => up.read_head().await,
+            };
+            break match head {
+                Ok(Some(lines)) => Some(lines),
+                Ok(None) => {
+                    debug!(%peer, "转发 1xx 后上游未返回最终响应即关闭");
+                    None
+                }
+                Err(e) => {
+                    debug!(%peer, "转发 1xx 后读最终响应头失败：{e:#}");
+                    None
+                }
+            };
+        };
+        let Some(next_lines) = next_lines else {
+            visitor_out
+                .write_all(&simple_response("502 Bad Gateway", "内网服务没有响应\n"))
+                .await?;
+            return Ok(ForwardAttempt::Done {
+                keep_alive: false,
+                reusable: false,
+            });
+        };
+        resp = match HeadParts::parse(&next_lines) {
+            Ok(r) => r,
+            Err(e) => {
+                warn!(%peer, proxy = %route.proxy_name, "1xx 后的响应头非法，回 502：{e:#}");
+                visitor_out
+                    .write_all(&simple_response(
+                        "502 Bad Gateway",
+                        "内网服务返回的响应报头不合法\n",
+                    ))
+                    .await?;
+                return Ok(ForwardAttempt::Done {
+                    keep_alive: false,
+                    reusable: false,
+                });
+            }
+        };
+    }
 
     // **响应侧的 framing 校验**。
     //
@@ -5206,5 +5389,350 @@ mod tests {
             "客户端错误语义下不应编造响应：{:?}",
             String::from_utf8_lossy(&buf[..n])
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // Round 23 F1：1xx 中间响应不是最终响应
+    // -----------------------------------------------------------------------
+
+    /// 后端 `103 Early Hints` 之后还有真正的 `200` + 响应体：两份响应头都必须
+    /// 转发（103 要在 200 到达前就 flush），访客 / 上游 keep-alive 都必须继续
+    /// 可用，且上游连接只能在**最终**响应完整转发后才入池。
+    ///
+    /// 旧实现把第一份 1xx 当最终响应（`no_body` + `Done`）就返回：访客只看到
+    /// 103，200 留在上游缓冲里；keep-alive 访客的下一条请求还会干等 60 秒。
+    #[tokio::test]
+    async fn http_103_后继续转发最终_200_且_keep_alive_可复用() {
+        let registry = Arc::new(Registry::unlimited());
+        let client = dummy_client("run-http-103-keepalive");
+        let (up_srv, mut up_cli) = duplex(64 * 1024);
+        client.submit_work(crate::pool::WorkItem::new(FrpConn::new(
+            Box::pin(up_srv),
+            nfrp_common::frp::WireVersion::V1,
+        )));
+        let client_for_assert = client.clone();
+        let (mut visitor, task) =
+            spawn_vhost_http_stream(client, registry, Some(Duration::from_secs(5))).await;
+
+        visitor
+            .write_all(b"GET /hints HTTP/1.1\r\nHost: a.example.com\r\n\r\n")
+            .await
+            .unwrap();
+        read_until(&mut up_cli, b"\r\n\r\n", "上游收到第一条请求").await;
+
+        // 只发 103，暂不发 200：103 必须已经被 flush 到访客，不能等到最终响应
+        // 一起发。顺带塞进 1xx 上不该出现的 framing 头 / 逐跳头，确认被剔除。
+        up_cli
+            .write_all(
+                b"HTTP/1.1 103 Early Hints\r\n\
+                  Link: </style.css>; rel=preload\r\n\
+                  Connection: keep-alive, X-Hop\r\n\
+                  X-Hop: leak-me\r\n\
+                  Content-Length: 99\r\n\
+                  Transfer-Encoding: chunked\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let interim = read_until(&mut visitor, b"\r\n\r\n", "访客在最终响应前收到 103").await;
+        let interim_text = String::from_utf8_lossy(&interim);
+        assert!(
+            interim_text.starts_with("HTTP/1.1 103 Early Hints\r\n"),
+            "103 的状态行必须原样到达访客：{interim_text:?}"
+        );
+        assert!(
+            interim_text.contains("Link: </style.css>; rel=preload\r\n"),
+            "103 的 Link 头必须转发：{interim_text:?}"
+        );
+        let interim_lower = interim_text.to_ascii_lowercase();
+        for banned in [
+            "\r\nconnection:",
+            "\r\nx-hop:",
+            "\r\ncontent-length:",
+            "\r\ntransfer-encoding:",
+        ] {
+            assert!(
+                !interim_lower.contains(banned),
+                "1xx 不应带逐跳头 / framing 头 {banned:?}：{interim_text:?}"
+            );
+        }
+        assert!(
+            !interim_text.contains("200 OK") && !interim_text.contains("one"),
+            "此时只应收到 103（200 还没发）：{interim_text:?}"
+        );
+
+        up_cli
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\none")
+            .await
+            .unwrap();
+        let final_resp = read_until(&mut visitor, b"one", "访客在 103 后收到最终 200").await;
+        let final_text = String::from_utf8_lossy(&final_resp);
+        assert!(
+            final_text.starts_with("HTTP/1.1 200 OK\r\n"),
+            "103 之后必须继续转发真正的最终 200：{final_text:?}"
+        );
+        assert!(
+            final_text.ends_with("one"),
+            "最终响应体必须完整到达访客：{final_text:?}"
+        );
+        assert!(
+            final_text
+                .to_ascii_lowercase()
+                .contains("connection: keep-alive"),
+            "最终 200 按帧可定界，keep-alive 访客连接应继续复用：{final_text:?}"
+        );
+
+        // 第二条请求必须复用**最终 200 之后**才入池的同一条上游连接。测试只
+        // 预置了一条工作连接：若 103 之后就错误入池 / 根本没入池，这里会读到
+        // 错位数据或等 userConnTimeout 后回 502。
+        visitor
+            .write_all(b"GET /two HTTP/1.1\r\nHost: a.example.com\r\n\r\n")
+            .await
+            .unwrap();
+        let req2 = read_until(&mut up_cli, b"\r\n\r\n", "同一上游连接收到第二条请求").await;
+        let req2_text = String::from_utf8_lossy(&req2);
+        assert!(
+            req2_text.contains("GET /two HTTP/1.1\r\n"),
+            "第二条请求应复用最终 200 之后入池的上游连接：{req2_text:?}"
+        );
+        up_cli
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\ntwo")
+            .await
+            .unwrap();
+        let resp2 = read_until(&mut visitor, b"two", "访客收到第二条响应").await;
+        assert!(String::from_utf8_lossy(&resp2).starts_with("HTTP/1.1 200 OK"));
+        assert_eq!(
+            client_for_assert.idle_work_conns(),
+            0,
+            "两条请求只应消耗预置的那一条工作连接"
+        );
+        drop(visitor);
+        let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+    }
+
+    /// 103 与请求体并发：后端回 103 后**等请求体收完**才回最终响应（中间件
+    /// 先回 Early Hints、控制器再读 body 的常见形态）。读下一份响应头时必须
+    /// 继续推进 pinned 的 `req_body`，否则双方互等直到超时。
+    ///
+    /// 103 在请求体发完前到达 ⇒ 沿用既有 early-response 语义：最终响应发
+    /// `Connection: close`，不把未消费完的请求体当成下一条请求。
+    #[tokio::test]
+    async fn http_103_提前到达时仍继续转发剩余请求体() {
+        let registry = Arc::new(Registry::unlimited());
+        let client = dummy_client("run-http-103-early-body");
+        let (up_srv, mut up_cli) = duplex(64 * 1024);
+        client.submit_work(crate::pool::WorkItem::new(FrpConn::new(
+            Box::pin(up_srv),
+            nfrp_common::frp::WireVersion::V1,
+        )));
+        let (mut visitor, task) =
+            spawn_vhost_http_stream(client, registry, Some(Duration::from_secs(5))).await;
+
+        visitor
+            .write_all(
+                b"POST /upload HTTP/1.1\r\nHost: a.example.com\r\n\
+                  Content-Length: 10\r\n\r\n01234",
+            )
+            .await
+            .unwrap();
+        read_until(&mut up_cli, b"01234", "上游收到首批请求体").await;
+
+        up_cli
+            .write_all(b"HTTP/1.1 103 Early Hints\r\nLink: </upload.js>\r\n\r\n")
+            .await
+            .unwrap();
+        let interim = read_until(&mut visitor, b"\r\n\r\n", "访客收到提前到达的 103").await;
+        let interim_text = String::from_utf8_lossy(&interim);
+        assert!(
+            interim_text.starts_with("HTTP/1.1 103 Early Hints\r\n"),
+            "{interim_text:?}"
+        );
+        assert!(
+            interim_text.contains("Link: </upload.js>\r\n"),
+            "{interim_text:?}"
+        );
+
+        // 后端等剩下的 5 字节请求体，收到后才回最终 200。
+        visitor.write_all(b"56789").await.unwrap();
+        read_until(&mut up_cli, b"56789", "上游收到剩余请求体").await;
+        up_cli
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+            .await
+            .unwrap();
+        let got = read_until(&mut visitor, b"ok", "访客收到 103 之后的最终响应").await;
+        let text = String::from_utf8_lossy(&got);
+        assert!(
+            text.contains("HTTP/1.1 200 OK\r\n"),
+            "103 后必须继续转发最终 200：{text:?}"
+        );
+        assert!(text.ends_with("ok"), "最终响应体必须完整：{text:?}");
+        assert!(
+            text.to_ascii_lowercase().contains("connection: close"),
+            "103 在请求体发完前到达，最终响应必须关闭访客连接：{text:?}"
+        );
+        drop(visitor);
+        let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+    }
+
+    /// 101 Switching Protocols 是协议切换的**最终**响应（对齐 Go transport
+    /// 把它当 terminal status）：103 之后收到 101 就结束响应读取，不能再等
+    /// 下一份 HTTP 响应头 —— 否则只回 101 的后端会被多读一次，直到
+    /// `vhostHTTPTimeout` 超时给访客补一个 502。
+    #[tokio::test]
+    async fn http_101_是最终响应_103_之后不再等下一份响应头() {
+        let registry = Arc::new(Registry::unlimited());
+        let client = dummy_client("run-http-101-terminal");
+        let (up_srv, mut up_cli) = duplex(64 * 1024);
+        client.submit_work(crate::pool::WorkItem::new(FrpConn::new(
+            Box::pin(up_srv),
+            nfrp_common::frp::WireVersion::V1,
+        )));
+        // 超时故意压短：若把 101 当 1xx 继续读，200ms 后会多写一个 502。
+        let (mut visitor, task) =
+            spawn_vhost_http_stream(client, registry, Some(Duration::from_millis(200))).await;
+
+        visitor
+            .write_all(b"GET /ws HTTP/1.1\r\nHost: a.example.com\r\n\r\n")
+            .await
+            .unwrap();
+        read_until(&mut up_cli, b"\r\n\r\n", "上游收到升级请求").await;
+        up_cli
+            .write_all(b"HTTP/1.1 103 Early Hints\r\nLink: </app.js>\r\n\r\n")
+            .await
+            .unwrap();
+        let interim = read_until(&mut visitor, b"\r\n\r\n", "访客收到 103").await;
+        assert!(String::from_utf8_lossy(&interim).starts_with("HTTP/1.1 103 Early Hints\r\n"));
+
+        up_cli
+            .write_all(
+                b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\n\
+                  Upgrade: websocket\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let switched = read_until(&mut visitor, b"\r\n\r\n", "访客收到最终 101").await;
+        let switched_text = String::from_utf8_lossy(&switched);
+        assert!(
+            switched_text.starts_with("HTTP/1.1 101 Switching Protocols\r\n"),
+            "101 必须作为最终响应转发：{switched_text:?}"
+        );
+
+        // 101 之后代理不应再自动补写任何 HTTP 响应（例如 200ms 超时后的 502）。
+        // 它要么保留访客连接等下一请求、要么关闭，两者都不该出现额外字节。
+        let mut extra = [0u8; 128];
+        match tokio::time::timeout(Duration::from_millis(800), visitor.read(&mut extra)).await {
+            Err(_) => {}
+            Ok(Ok(0)) => {}
+            Ok(Ok(n)) => panic!(
+                "101 之后不应再等下一份响应头并补写字节：{:?}",
+                String::from_utf8_lossy(&extra[..n])
+            ),
+            Ok(Err(_)) => {}
+        }
+        drop(visitor);
+        let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+    }
+
+    /// 1xx 不设数量上限（Go 1.24+ 对经 `Got1xxResponse` 交付的 1xx 去掉了旧的
+    /// 5 份上限）：连发 10 份 103 也必须逐份转发，然后照常转到最终 200。
+    #[tokio::test]
+    async fn http_多份_1xx_不设数量上限且最终_200_照常转发() {
+        let registry = Arc::new(Registry::unlimited());
+        let client = dummy_client("run-http-1xx-many");
+        let (up_srv, mut up_cli) = duplex(64 * 1024);
+        client.submit_work(crate::pool::WorkItem::new(FrpConn::new(
+            Box::pin(up_srv),
+            nfrp_common::frp::WireVersion::V1,
+        )));
+        let (mut visitor, task) =
+            spawn_vhost_http_stream(client, registry, Some(Duration::from_secs(5))).await;
+
+        visitor
+            .write_all(b"GET /many HTTP/1.1\r\nHost: a.example.com\r\n\r\n")
+            .await
+            .unwrap();
+        read_until(&mut up_cli, b"\r\n\r\n", "上游收到请求").await;
+        let mut many = Vec::new();
+        for i in 1..=10 {
+            many.extend_from_slice(
+                format!("HTTP/1.1 103 Early Hints\r\nX-N: {i}\r\n\r\n").as_bytes(),
+            );
+        }
+        many.extend_from_slice(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+        up_cli.write_all(&many).await.unwrap();
+
+        let got = read_until(&mut visitor, b"ok", "10 份 1xx 之后仍应收到最终 200").await;
+        let text = String::from_utf8_lossy(&got);
+        assert_eq!(
+            text.matches("HTTP/1.1 103 Early Hints").count(),
+            10,
+            "每份 1xx 都必须转发（不能按 5 份截断）：{text:?}"
+        );
+        assert!(
+            text.contains("HTTP/1.1 200 OK\r\n") && text.ends_with("ok"),
+            "全部 1xx 之后必须转发最终 200 与响应体：{text:?}"
+        );
+        drop(visitor);
+        let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+    }
+
+    /// `vhostHTTPTimeout` 是等最终响应头的**总预算**（对齐 Go
+    /// `ResponseHeaderTimeout`），不是每份 1xx 都重置一次：后端每 200ms 发一份
+    /// 103（单次间隔始终小于 800ms 超时）时，也必须在总预算耗尽后回 502，
+    /// 否则无限 1xx 能永久占住访客连接。
+    #[tokio::test]
+    async fn http_1xx_持续到来时共享响应头超时总预算() {
+        let registry = Arc::new(Registry::unlimited());
+        let client = dummy_client("run-http-1xx-deadline");
+        let (up_srv, mut up_cli) = duplex(64 * 1024);
+        client.submit_work(crate::pool::WorkItem::new(FrpConn::new(
+            Box::pin(up_srv),
+            nfrp_common::frp::WireVersion::V1,
+        )));
+        let (mut visitor, task) =
+            spawn_vhost_http_stream(client, registry, Some(Duration::from_millis(800))).await;
+
+        visitor
+            .write_all(b"GET /trickle HTTP/1.1\r\nHost: a.example.com\r\n\r\n")
+            .await
+            .unwrap();
+        read_until(&mut up_cli, b"\r\n\r\n", "上游收到请求").await;
+        up_cli
+            .write_all(b"HTTP/1.1 103 Early Hints\r\nLink: </a>\r\n\r\n")
+            .await
+            .unwrap();
+        let writer = tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                if up_cli
+                    .write_all(b"HTTP/1.1 103 Early Hints\r\nLink: </a>\r\n\r\n")
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+
+        let got = read_until(
+            &mut visitor,
+            b"502 Bad Gateway",
+            "1xx 持续到来也必须在总预算耗尽后回 502",
+        )
+        .await;
+        let text = String::from_utf8_lossy(&got);
+        let interim = text.matches("HTTP/1.1 103 Early Hints").count();
+        assert!(
+            (1..5).contains(&interim),
+            "800ms 总预算 / 200ms 间隔下应只转发 1..4 份 103 就超时：{interim} 份，{text:?}"
+        );
+        assert!(text.contains("502 Bad Gateway"), "{text:?}");
+        assert!(text.contains("超时"), "应是响应头超时路径：{text:?}");
+        assert!(
+            !text.contains("200 OK"),
+            "超时后的 502 是最终响应，不能再拼入其他状态行：{text:?}"
+        );
+        drop(visitor);
+        let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), writer).await;
     }
 }
