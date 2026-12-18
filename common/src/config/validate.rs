@@ -1213,7 +1213,11 @@ fn reject_bad_domain_config(p: &ProxyConfig) -> Result<()> {
     if !matches!(p.proxy_type.as_str(), "http" | "https" | "tcpmux") {
         return Ok(());
     }
-    let has_custom_domain = p.custom_domains.iter().any(|d| !d.trim().is_empty());
+    // 官方 `validateDomainConfigForClient` 是 `len(c.CustomDomains) == 0`：
+    // 列表里只要有一项就算「写了 customDomains」，哪怕它是空串（YAML
+    // `customDomains: [null]` 经 Go JSON 解码后就是 `[""]`，官方 frpc verify
+    // 通过）。NFRP 以前按「存在非空项」判断，误拒了 `[null]` / `[""]`。
+    let has_custom_domain = !p.custom_domains.is_empty();
     if !has_custom_domain && p.subdomain.trim().is_empty() {
         return Err(crate::error::Error::Protocol(format!(
             "代理 [{}] 是 {} 代理：subdomain 和 customDomains 不能同时为空\

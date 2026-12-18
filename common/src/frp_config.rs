@@ -359,6 +359,10 @@ fn hoist_from_table(t: &mut toml::Table, sub: &mut toml::Table, pairs: Renames) 
 /// [`hoist_from_table`] 搬走，剩下的同义重复键静默丢弃（官方 JSON 解码也是
 /// 大小写不敏感、后者覆盖前者）。
 fn reject_leftover(table: &toml::Table, allowed: &[&str], kind: &str, path: &str) -> Result<()> {
+    // 官方 `--strict-config=false`：已知子表里拼错/未知的字段一律忽略。
+    if !crate::config::strict_config_enabled() {
+        return Ok(());
+    }
     for key in table.keys() {
         if !allowed.iter().any(|a| a.eq_ignore_ascii_case(key)) {
             return Err(unknown_field(kind, path, key));
@@ -666,12 +670,53 @@ fn normalize_web_and_metrics_server_tables(t: &mut toml::Table) {
     normalize_named_table_ci(t, "metricsServer", metrics_fields, TLS_FIELDS);
 }
 
-/// 把整数或数字字符串统一成端口号的十进制写法。
-fn port_text(v: &Value) -> Option<String> {
+/// 官方 `localPort` 的 Go 类型是 `int`：JSON 解码只接受整数（以及经 JSON
+/// 编码后看起来是整数的 float，如 TOML 的 `1.0`），字符串 / 布尔 / 非整
+/// 浮点都要报错。NFRP 以前用 `port_text` 把任意字符串也当端口拼进
+/// `local_addr`，导致 `localPort: "22"` / `true` 在官方被拒而 NFRP 放行；
+/// 这里按官方类型语义收紧，错误里点名 `localPort` 与类型。
+fn port_text(v: &Value, path: &str) -> Result<String> {
     if let Some(i) = v.as_integer() {
-        return Some(i.to_string());
+        return Ok(i.to_string());
     }
-    v.as_str().map(|s| s.trim().to_string())
+    if let Some(f) = v.as_float() {
+        // Go encoding/json 对 float 字段的整数值输出无小数点（1.0 → "1"）；
+        // 非整数值（1.5）或非有限值进 int 字段会失败。
+        if f.is_finite() && f.fract() == 0.0 && f.abs() < 1e21 {
+            let text = if f == 0.0 { "0".to_string() } else { format!("{f}") };
+            return Ok(text);
+        }
+        return Err(crate::error::Error::Protocol(format!(
+            "{path}: localPort: cannot unmarshal number {f} into int (official localPort is int)"
+        )));
+    }
+    Err(crate::error::Error::Protocol(format!(
+        "{path}: localPort: cannot unmarshal {} into int (official localPort is int)",
+        toml_value_type(v)
+    )))
+}
+
+/// 官方 `localIP` 的 Go 类型是 `string`；数字 / 布尔 / 数组等进 string 字段
+/// 会被 JSON 解码拒绝（NFRP 以前 `as_str().unwrap_or("")` 把它们当空串）。
+fn local_ip_text(v: &Value, path: &str) -> Result<String> {
+    v.as_str().map(|s| s.trim().to_string()).ok_or_else(|| {
+        crate::error::Error::Protocol(format!(
+            "{path}: localIP: cannot unmarshal {} into string (official localIP is string)",
+            toml_value_type(v)
+        ))
+    })
+}
+
+fn toml_value_type(v: &Value) -> &'static str {
+    match v {
+        Value::String(_) => "string",
+        Value::Integer(_) => "number",
+        Value::Float(_) => "number",
+        Value::Boolean(_) => "bool",
+        Value::Datetime(_) => "string",
+        Value::Array(_) => "array",
+        Value::Table(_) => "object",
+    }
 }
 
 /// IPv6 字面量必须带方括号，否则 `::1` + `22` 拼出来的 `::1:22` 没法解析。
@@ -686,30 +731,33 @@ fn bracket_if_v6(host: &str) -> String {
 /// `localIP` + `localPort` 两段式 → NFrp 的 `local_addr = "ip:port"` 合并式。
 ///
 /// 只补不覆盖：`local_addr` 已经写了就原样保留（顺手清掉那两个 frp 键，免得留冗余）。
-fn merge_local_addr(p: &mut toml::Table) {
+fn merge_local_addr(p: &mut toml::Table, path: &str) -> Result<()> {
     if p.contains_key("local_addr") {
         p.remove("local_ip");
         p.remove("local_port");
-        return;
+        return Ok(());
     }
     let ip = p.remove("local_ip");
     let port = p.remove("local_port");
 
     let addr = match (ip, port) {
         (Some(ip_v), Some(port_v)) => {
-            let host = ip_v.as_str().unwrap_or("").trim().to_string();
-            match port_text(&port_v) {
-                Some(pt) if host.is_empty() => format!("127.0.0.1:{}", pt),
-                Some(pt) => format!("{}:{}", bracket_if_v6(&host), pt),
-                None if !host.is_empty() => host,
-                None => return,
+            let host = local_ip_text(&ip_v, path)?;
+            let pt = port_text(&port_v, path)?;
+            if host.is_empty() {
+                format!("127.0.0.1:{pt}")
+            } else {
+                format!("{}:{}", bracket_if_v6(&host), pt)
             }
         }
         // 只给 localIP：原样留着当地址，让下游解析给出明确的错误
-        (Some(ip_v), None) => match ip_v.as_str() {
-            Some(s) if !s.trim().is_empty() => s.trim().to_string(),
-            _ => return,
-        },
+        (Some(ip_v), None) => {
+            let host = local_ip_text(&ip_v, path)?;
+            if host.is_empty() {
+                return Ok(());
+            }
+            host
+        }
         // frp 的 localIP/localPort 都带默认值，可以全省略 —— 那种写法只在插件
         // 代理上成立（插件本身就是本地服务）。按 frp 的默认值补齐，免得用户从
         // frp 搬过来的插件配置直接死在 "missing field local_addr" 上。
@@ -717,16 +765,14 @@ fn merge_local_addr(p: &mut toml::Table) {
             if p.contains_key("plugin") {
                 "127.0.0.1:0".to_string()
             } else {
-                return;
+                return Ok(());
             }
         }
-        (None, Some(port_v)) => match port_text(&port_v) {
-            Some(pt) => format!("127.0.0.1:{}", pt),
-            None => return,
-        },
+        (None, Some(port_v)) => format!("127.0.0.1:{}", port_text(&port_v, path)?),
     };
 
     p.insert("local_addr".to_string(), Value::String(addr));
+    Ok(())
 }
 
 /// 把一张已知子表 `name`（如 `loadBalancer` / `healthCheck`）里的字段按 `pairs`
@@ -907,7 +953,7 @@ fn normalize_plugin(p: &mut toml::Table, kind: &str, path: &str) -> Result<()> {
             }
         }
     }
-    if let Some(extra) = sub.keys().next() {
+    if let Some(extra) = sub.keys().next().filter(|_| crate::config::strict_config_enabled()) {
         return Err(unknown_field(kind, &plugin_path, extra));
     }
     Ok(())
@@ -967,10 +1013,12 @@ fn normalize_proxy_record(p: &mut toml::Table, index: usize) -> Result<()> {
         .unwrap_or("tcp")
         .trim()
         .to_ascii_lowercase();
-    if matches!(
-        ty.as_str(),
-        "tcp" | "udp" | "http" | "https" | "tcpmux" | "stcp" | "xtcp" | "sudp"
-    ) {
+    if crate::config::strict_config_enabled()
+        && matches!(
+            ty.as_str(),
+            "tcp" | "udp" | "http" | "https" | "tcpmux" | "stcp" | "xtcp" | "sudp"
+        )
+    {
         if ty != "xtcp" && find_key_ci(p, "nat_traversal").is_some() {
             return Err(unknown_typed_field("proxies", index, &ty, "natTraversal"));
         }
@@ -1009,7 +1057,7 @@ fn normalize_proxy_record(p: &mut toml::Table, index: usize) -> Result<()> {
     take_header_operations(p, "responseHeaders", "client", &path)?;
     normalize_nat_traversal(p, "client", &path)?;
     rename(p, "metadatas", "metas");
-    merge_local_addr(p);
+    merge_local_addr(p, &path)?;
     Ok(())
 }
 
@@ -1027,7 +1075,7 @@ fn normalize_visitor_record(v: &mut toml::Table, index: usize) -> Result<()> {
         .to_ascii_lowercase();
     let is_known_visitor = matches!(ty.as_str(), "stcp" | "xtcp" | "sudp");
     let is_xtcp = ty == "xtcp";
-    if is_known_visitor && !is_xtcp {
+    if crate::config::strict_config_enabled() && is_known_visitor && !is_xtcp {
         for (key, official) in [
             ("protocol", "protocol"),
             ("keep_tunnel_open", "keepTunnelOpen"),

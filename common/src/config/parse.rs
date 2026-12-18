@@ -4,6 +4,7 @@
 //! 并发/所有权契约：纯解析函数，无锁、无共享可变状态；只读传入的文本，不写文件、不改全局状态。
 //! 不变量：支持清单与插件判定**只在本模块定义**（`SUPPORTED_*` / `plugin_key`），其他模块必须复用而不是另写一套。
 
+use std::cell::Cell;
 use std::path::{Path, PathBuf};
 
 use crate::error::Result;
@@ -17,6 +18,46 @@ use super::validate::{
     reject_unimplemented_types, validate_http_plugin_ops, validate_log_level,
     validate_transport_protocol,
 };
+
+/// YAML 1.1 解码器（对齐官方 go-yaml v2 的标量解析/merge/标签语义）。
+/// 实现见 `parse/yaml.rs`；也可以用 `serde_norway` 的 1.2 语义，但会把
+/// 未加引号的 `y`/`yes`/`010`/`1_000` 当成字符串，与官方不一致。
+mod yaml;
+
+// ---------------------------------------------------------------------------
+// 官方 `--strict-config`（默认 true）：未知字段是报错还是忽略
+// ---------------------------------------------------------------------------
+//
+// 官方 `frpc/frps --strict-config=false` 会把未知字段静默忽略（`DisallowUnknownFields`
+// / `toml.StrictMissingError` 只在 strict=true 时启用；includes 文件也走同一
+// 开关）。NFrp 的配置校验传统上始终按 strict 解析，所以默认行为不变；这里
+// 用线程局部开关把"本次解析是否 strict"传进 `deserialize_strict` 与
+// `frp_config` 的 unknown-field 分支，无需给每个解析函数加参数。
+//
+// 只在同步解析期间置位：`with_strict_config` 是同步闭包，离开作用域即恢复，
+// 不跨 await，也不会泄漏到其它请求/测试线程。
+thread_local! {
+    static STRICT_CONFIG_MODE: Cell<bool> = const { Cell::new(true) };
+}
+
+/// 当前线程的配置解析是否处于官方 strict 模式（默认 true）。
+pub(crate) fn strict_config_enabled() -> bool {
+    STRICT_CONFIG_MODE.with(Cell::get)
+}
+
+/// 在指定的 strict 模式下运行同步配置解析（`--strict-config=false` 时忽略
+/// 未知字段）。恢复现场由 `Drop` 保证，即使闭包提前返回/报错。
+pub fn with_strict_config<T>(strict: bool, f: impl FnOnce() -> Result<T>) -> Result<T> {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            STRICT_CONFIG_MODE.with(|mode| mode.set(self.0));
+        }
+    }
+    let previous = STRICT_CONFIG_MODE.with(|mode| mode.replace(strict));
+    let _restore = Restore(previous);
+    f()
+}
 
 fn validate_client_tls_trust(cfg: &ClientConfig) -> Result<()> {
     // 官方 0.72.1 `validateTransportConfig`：wss 自始至终启用 TLS，其余
@@ -140,10 +181,14 @@ fn deserialize_strict<T: DeserializeOwned>(value: &toml::Value, kind: &str) -> R
         ignored.push(path.to_string());
     })
     .map_err(|e| crate::error::Error::Protocol(format!("{kind} config: {e}")))?;
-    if let Some(path) = ignored.first() {
-        return Err(crate::error::Error::Protocol(format!(
-            "invalid {kind} config: unknown field `{path}`"
-        )));
+    // 官方 `--strict-config=false`：未知字段只忽略、不报错（默认 strict 保持
+    // 原样）。`serde_ignored` 已经完成反序列化，故直接放行即可。
+    if strict_config_enabled() {
+        if let Some(path) = ignored.first() {
+            return Err(crate::error::Error::Protocol(format!(
+                "invalid {kind} config: unknown field `{path}`"
+            )));
+        }
     }
     Ok(parsed)
 }
@@ -427,6 +472,39 @@ pub fn parse_server(raw: &str) -> Result<ServerConfig> {
     parse_server_rendered(&rendered)
 }
 
+/// 同 [`parse_client`]，但按官方 `--strict-config` 决定未知字段是报错还是
+/// 忽略（`strict = false` 对应 `--strict-config=false`）。
+pub fn parse_client_with_strict(raw: &str, strict: bool) -> Result<ClientConfig> {
+    with_strict_config(strict, || parse_client(raw))
+}
+
+/// 同 [`parse_client_toml`]，但按官方 `--strict-config` 决定未知字段行为。
+pub fn parse_client_toml_with_strict(raw: &str, strict: bool) -> Result<ClientConfig> {
+    with_strict_config(strict, || parse_client_toml(raw))
+}
+
+/// 同 [`parse_server`]，但按官方 `--strict-config` 决定未知字段行为。
+pub fn parse_server_with_strict(raw: &str, strict: bool) -> Result<ServerConfig> {
+    with_strict_config(strict, || parse_server(raw))
+}
+
+/// 同 [`parse_server_toml`]，但按官方 `--strict-config` 决定未知字段行为。
+pub fn parse_server_toml_with_strict(raw: &str, strict: bool) -> Result<ServerConfig> {
+    with_strict_config(strict, || parse_server_toml(raw))
+}
+
+/// 读取客户端配置（含模板 / includes），并按官方 `--strict-config` 决定未知
+/// 字段是报错还是忽略。`includes` 与主配置共用同一个 strict 开关，与官方
+/// `LoadClientConfigResult` → `LoadAdditionalClientConfigs` 一致。
+pub fn load_client_config(path: impl AsRef<Path>, strict: bool) -> Result<ClientConfig> {
+    with_strict_config(strict, || ClientConfig::load(path))
+}
+
+/// 读取服务端配置，并按官方 `--strict-config` 决定未知字段行为。
+pub fn load_server_config(path: impl AsRef<Path>, strict: bool) -> Result<ServerConfig> {
+    with_strict_config(strict, || ServerConfig::load(path))
+}
+
 /// [`parse_server`] 的内层实现：输入**已经渲染过**的配置文本。
 fn parse_server_rendered(raw: &str) -> Result<ServerConfig> {
     if crate::frp_legacy::is_legacy_ini(raw) {
@@ -599,10 +677,31 @@ fn parse_client_toml_rendered(raw: &str) -> Result<ClientConfig> {
     // （`poolCount` → `pool_count` 之类），拿原始键名对照清单才准。
     let unsupported = crate::frp_config::unsupported_fields(&value);
     crate::frp_config::normalize_client(&mut value)?;
+    // 官方 `ClientConfig` 的零值经过 `Complete()` 会把空 / 缺失的 `serverAddr`
+    // 归一成 `127.0.0.1`；空文件、只有注释、顶层 `null` 的 YAML/JSON 都等于
+    // 空配置，官方 `frpc verify` 直接通过。NFRP 的 `server_addr` 没有 serde
+    // default，这里补一个空串占位，交给后面的 `complete()` 归一（不能直接写
+    // 127.0.0.1，否则会绕过 `complete()` 的单一真源）；`unsupported_fields`
+    // 已在补键之前扫描，不会把占位算成用户字段。
+    if let Some(table) = value.as_table_mut() {
+        let has_server_addr = table
+            .keys()
+            .any(|k| k.eq_ignore_ascii_case("server_addr") || k.eq_ignore_ascii_case("serverAddr"));
+        if !has_server_addr {
+            table.insert(
+                "server_addr".to_string(),
+                toml::Value::String(String::new()),
+            );
+        }
+    }
     // Round 23：官方按代理类型分结构 unmarshal；NFRp 是扁平结构，需要在这里
     // 补上"字段不属于该类型 → unknown field"的 strict 语义（否则 `http` 写
     // `remotePort` 会被静默忽略并回绿灯）。
-    crate::frp_config::validate_proxy_fields_by_type(&value)?;
+    // 非 strict（官方 `--strict-config=false`）时，类型专属字段写错位置属于
+    // "未知字段"，应被忽略而不是报错。
+    if strict_config_enabled() {
+        crate::frp_config::validate_proxy_fields_by_type(&value)?;
+    }
     let web_tls_present = has_tls_table(&value, "webServer");
     let metrics_tls_present = has_tls_table(&value, "metricsServer");
     let mut cfg: ClientConfig = deserialize_strict(&value, "client")?;
@@ -674,10 +773,21 @@ fn decode_config_value(raw: &str) -> Result<toml::Value> {
 
     if raw.trim_start().starts_with('{') {
         let value: serde_json::Value = serde_json::from_str(raw)?;
+        if value.is_null() {
+            // 官方 `json.Unmarshal("null", &cfg)` 是空操作：零值配置随后由
+            // `Complete()` 填默认值。
+            return json_value_to_toml(serde_json::Value::Object(serde_json::Map::new()));
+        }
         return json_value_to_toml(value);
     }
 
-    match serde_norway::from_str::<serde_json::Value>(raw) {
+    match yaml::from_str(raw) {
+        // 空文档 / 只有注释 / `null` / `~`：官方 `yaml.Unmarshal` 得到 nil，
+        // 再 `json.Marshal(nil)` → `null`，严格解码到 struct 是空操作 —— 即
+        // 空配置，等价于空 mapping（随后 `Complete()` 补默认值）。
+        Ok(serde_json::Value::Null) => {
+            json_value_to_toml(serde_json::Value::Object(serde_json::Map::new()))
+        }
         Ok(value) if value.is_object() => json_value_to_toml(value),
         // YAML 标量/序列不可能是顶层配置；对“其实是写坏的 TOML”保留 TOML
         // 的原始语法错误，比一个 "invalid type: string" 更有指向性。
@@ -688,14 +798,43 @@ fn decode_config_value(raw: &str) -> Result<toml::Value> {
     }
 }
 
-/// 把 JSON（以及经 `serde_norway` 解出的 YAML）数据转成 TOML 数据模型。
+/// 把 JSON（以及经 `yaml` 模块按 YAML 1.1 解出的 YAML）数据转成 TOML 数据模型。
 ///
 /// * 映射值里的 `null` 视为“未设置”并删掉该键，让后续默认值照常生效
 ///   （Go 的 JSON/YAML 解码对 pointer / slice / map 的 null 也是零值语义）。
-/// * 数组里的 `null` 没有对应的 TOML 值，直接报错而不是静默变成空串。
+/// * 数组里的 `null` 在 Go 的 `encoding/json` 里是“目标类型的零值”：字符串
+///   数组得到 `""`（官方 `includes: [null]`、`customDomains: [null]` 都通过），
+///   结构体数组得到零值结构体。TOML 没有 null，这里按目标字段折成零值：
+///   普通数组元素 → 空串；`allowPorts` → `{ start = 0, end = 0 }`；
+///   `httpPlugins` / `httpHeaders` → 空表（字段都有 serde 默认值，等价零值）。
+///   结构体字段没有默认值时（如 `proxies` / `visitors` 的 `name`）仍会像官方
+///   一样报错（官方是 “type is required”，NFRP 是 missing field）。
 /// * 数字保持整数 / 浮点两类；TOML 的整数是 `i64`，越界直接报错。
 fn json_value_to_toml(value: serde_json::Value) -> Result<toml::Value> {
-    fn convert(value: serde_json::Value) -> Result<toml::Value> {
+    /// 数组里的 `null` 折成目标类型的零值；`field` 是数组所在键（任意嵌套层级）。
+    fn null_array_element(field: Option<&str>) -> toml::Value {
+        let normalized: String = field
+            .unwrap_or("")
+            .chars()
+            .filter(|c| *c != '_')
+            .flat_map(char::to_lowercase)
+            .collect();
+        match normalized.as_str() {
+            // 官方 types.PortsRange 的零值：{Start:0, End:0, Single:0}。
+            "allowports" => {
+                let mut table = toml::map::Map::new();
+                table.insert("start".to_string(), toml::Value::Integer(0));
+                table.insert("end".to_string(), toml::Value::Integer(0));
+                toml::Value::Table(table)
+            }
+            // HttpPluginConfig / HttpHeader 的所有字段都有 serde 默认值，空表即零值。
+            "httpplugins" | "httpheaders" => toml::Value::Table(toml::map::Map::new()),
+            // 其余按 Go 的 string 零值。
+            _ => toml::Value::String(String::new()),
+        }
+    }
+
+    fn convert(value: serde_json::Value, field: Option<&str>) -> Result<toml::Value> {
         Ok(match value {
             serde_json::Value::Null => {
                 return Err(crate::error::Error::Protocol(
@@ -728,7 +867,15 @@ fn json_value_to_toml(value: serde_json::Value) -> Result<toml::Value> {
             }
             serde_json::Value::String(s) => toml::Value::String(s),
             serde_json::Value::Array(items) => {
-                toml::Value::Array(items.into_iter().map(convert).collect::<Result<Vec<_>>>()?)
+                let mut out = Vec::with_capacity(items.len());
+                for item in items {
+                    if item.is_null() {
+                        out.push(null_array_element(field));
+                    } else {
+                        out.push(convert(item, None)?);
+                    }
+                }
+                toml::Value::Array(out)
             }
             serde_json::Value::Object(map) => {
                 let mut table = toml::map::Map::new();
@@ -736,14 +883,15 @@ fn json_value_to_toml(value: serde_json::Value) -> Result<toml::Value> {
                     if value.is_null() {
                         continue;
                     }
-                    table.insert(key, convert(value)?);
+                    let converted = convert(value, Some(&key))?;
+                    table.insert(key, converted);
                 }
                 toml::Value::Table(table)
             }
         })
     }
 
-    let value = convert(value)?;
+    let value = convert(value, None)?;
     if !value.is_table() {
         return Err(crate::error::Error::Protocol(
             "config root must be a mapping/table".to_string(),
@@ -2428,5 +2576,407 @@ metricsServer:
         // 原有 TOML 失败路径不能因为新增 YAML 兜底而变成“通过”。
         assert!(parse_client("serverAddr = \n").is_err());
         assert!(parse_server("bindPort = [1,\n").is_err());
+    }
+
+    // ---- Round 25：YAML 1.1 标量解析对齐官方 go-yaml v2 ----
+
+    /// 官方 `k8s.io/apimachinery/pkg/util/yaml` → `sigs.k8s.io/yaml` →
+    /// `go.yaml.in/yaml/v2` 把未加引号的 `y/Y/yes/Yes/YES/on/On/ON` 解析成
+    /// `true`、`n/N/no/No/NO/off/Off/OFF` 解析成 `false`；只有表里列出的
+    /// 精确大小写算布尔（`yEs` / `TrUe` 仍是字符串）。
+    #[test]
+    fn yaml_11_bool_words_resolve_like_official_go_yaml_v2() {
+        for (word, expected) in [
+            ("y", true),
+            ("Y", true),
+            ("yes", true),
+            ("Yes", true),
+            ("YES", true),
+            ("on", true),
+            ("On", true),
+            ("ON", true),
+            ("true", true),
+            ("True", true),
+            ("TRUE", true),
+            ("n", false),
+            ("N", false),
+            ("no", false),
+            ("No", false),
+            ("NO", false),
+            ("off", false),
+            ("Off", false),
+            ("OFF", false),
+            ("false", false),
+            ("False", false),
+            ("FALSE", false),
+        ] {
+            let raw = format!("serverAddr: 127.0.0.1\ntransport:\n  tcpMux: {word}\n");
+            let cfg = parse_client(&raw).unwrap_or_else(|e| panic!("tcpMux: {word}: {e}"));
+            assert_eq!(cfg.tcp_mux, expected, "tcpMux: {word}");
+        }
+        // 混合大小写不在 go-yaml v2 的 resolveMap 里 → 字符串，进 bool 字段失败。
+        for word in ["yEs", "TrUe", "oN", "nO"] {
+            let raw = format!("serverAddr: 127.0.0.1\ntransport:\n  tcpMux: {word}\n");
+            assert!(
+                parse_client(&raw).is_err(),
+                "tcpMux: {word} 官方按字符串处理，应该拒绝"
+            );
+        }
+        // 此前 serde_norway 把 yes/on/off 当字符串，误拒了这些官方合法配置。
+        for (word, expected) in [
+            ("y", Some(true)),
+            ("yes", Some(true)),
+            ("on", Some(true)),
+            ("n", Some(false)),
+            ("no", Some(false)),
+            ("off", Some(false)),
+        ] {
+            let raw = format!(
+                "serverAddr: 127.0.0.1\nproxies:\n  - name: p\n    type: tcp\n    enabled: {word}\n    localIP: 127.0.0.1\n    localPort: 22\n    remotePort: 6000\n"
+            );
+            let cfg = parse_client(&raw).unwrap_or_else(|e| panic!("enabled: {word}: {e}"));
+            if expected == Some(true) {
+                assert_eq!(cfg.proxies.len(), 1, "enabled: {word}");
+                assert_eq!(cfg.proxies[0].enabled, Some(true), "enabled: {word}");
+            } else {
+                // enabled=false 的代理在 finalize 的 enabled 过滤里被摘掉（官方行为）。
+                assert!(cfg.proxies.is_empty(), "enabled: {word} 应被过滤");
+            }
+        }
+        // 引号里的 yes 保持字符串，不能隐式转成布尔。
+        let err = parse_client("serverAddr: 127.0.0.1\ntransport:\n  tcpMux: \"yes\"\n")
+            .expect_err("quoted yes 应是字符串")
+            .to_string();
+        assert!(err.contains("boolean") || err.contains("bool"), "{err}");
+    }
+
+    /// 引号 / 块标量 / 显式标签：`name: y`（bool）在官方会被拒，`name: "y"`、
+    /// `!!str y`、`! y` 则仍是字符串；数字/日期在 string 字段同样按 JSON 类型
+    /// 拒绝；`!!bool "yes"`、`!!int "010"` 等显式标签按 go-yaml v2 转换。
+    #[test]
+    fn yaml_scalar_quoting_and_tags_follow_official() {
+        let parse_name = |literal: &str| {
+            parse_client(&format!(
+                "serverAddr: 127.0.0.1\nproxies:\n  - name: {literal}\n    type: tcp\n    localIP: 127.0.0.1\n    localPort: 22\n    remotePort: 6000\n"
+            ))
+        };
+        for (literal, expected) in [
+            ("\"y\"", "y"),
+            ("'y'", "y"),
+            ("\"yes\"", "yes"),
+            ("'true'", "true"),
+            ("\"010\"", "010"),
+            ("\"null\"", "null"),
+            ("\"\\u0079\"", "y"),
+            ("!!str y", "y"),
+            ("!!str 123", "123"),
+            ("! y", "y"),
+            ("!foo y", "y"),
+            ("2024-01-02", "2024-01-02"),
+            ("1:30", "1:30"),
+        ] {
+            let cfg = parse_name(literal).unwrap_or_else(|e| panic!("name: {literal}: {e}"));
+            assert_eq!(cfg.proxies[0].name, expected, "name: {literal}");
+        }
+        // 未加引号的 YAML 1.1 bool / 数字进 string 字段：官方报 cannot unmarshal
+        // bool/number into ... string；NFRP 同样在 strict 反序列化阶段拒绝。
+        for literal in [
+            "y", "Y", "yes", "No", "on", "OFF", "true", "false", "123", "010",
+        ] {
+            let err = parse_name(literal)
+                .expect_err(&format!("未加引号的 {literal} 不是字符串"))
+                .to_string();
+            assert!(
+                err.contains("boolean") || err.contains("integer") || err.contains("bool"),
+                "name: {literal}: {err}"
+            );
+        }
+        for bad in ["!!bool y", "!!int \"010\""] {
+            let err = parse_name(bad)
+                .expect_err(&format!("{bad} 不是字符串"))
+                .to_string();
+            assert!(
+                err.contains("boolean") || err.contains("integer"),
+                "name: {bad}: {err}"
+            );
+        }
+        // 显式标签在类型字段上按 go-yaml v2 的兼容规则转换。
+        let cfg = parse_client("serverAddr: 127.0.0.1\ntransport:\n  tcpMux: !!bool \"yes\"\n")
+            .expect("!!bool \"yes\" 应解析成 true");
+        assert!(cfg.tcp_mux);
+        let cfg = parse_client("serverAddr: 127.0.0.1\nserverPort: !!int \"010\"\n")
+            .expect("!!int \"010\" 应解析成 8");
+        assert_eq!(cfg.server_port, 8);
+        let cfg = parse_client("serverAddr: 127.0.0.1\nserverPort: !!float 1\n")
+            .expect("!!float 1 应解析成 int 1");
+        assert_eq!(cfg.server_port, 1);
+        // 非有限浮点在官方 JSON 编码阶段报 unsupported value。
+        for literal in [".inf", "+.Inf", "-.INF", ".nan", ".NaN"] {
+            let err = parse_name(literal)
+                .expect_err("Inf/NaN 不能进 string 字段")
+                .to_string();
+            assert!(err.contains("unsupported value"), "{literal}: {err}");
+        }
+        // 空值 / 显式 null → 未设置，name 校验报空（官方 proxy : name should not be empty）。
+        for literal in ["", "null", "~"] {
+            let raw = format!(
+                "serverAddr: 127.0.0.1\nproxies:\n  - name: {literal}\n    type: tcp\n    localIP: 127.0.0.1\n    localPort: 22\n    remotePort: 6000\n"
+            );
+            let err = parse_client(&raw).unwrap_err().to_string();
+            assert!(err.contains("name"), "name: {literal:?}: {err}");
+        }
+    }
+
+    /// YAML 1.1 数字：`010` 是八进制 8、`08`/`018` 回落成十进制 8/18、
+    /// `1_000` 是 1000、`0x10`/`0o10`/`0b101` 是 16/8/5；整数值的 float
+    /// （`1.0`、`1e3`、`1.5e1`）经官方 JSON 编码折成整数后进 int 字段合法。
+    #[test]
+    fn yaml_11_number_resolution_matches_official_go_yaml_v2() {
+        for (literal, expected) in [
+            ("010", 8u16),
+            ("0123", 83),
+            ("08", 8),
+            ("018", 18),
+            ("0x10", 16),
+            ("0x1_000", 4096),
+            ("0o10", 8),
+            ("0b101", 5),
+            ("1_000", 1000),
+            ("1__2", 12),
+            ("+22", 22),
+            ("1.0", 1),
+            ("1e3", 1000),
+            ("1.5e1", 15),
+        ] {
+            let cfg = parse_client(&format!("serverAddr: 127.0.0.1\nserverPort: {literal}\n"))
+                .unwrap_or_else(|e| panic!("serverPort: {literal}: {e}"));
+            assert_eq!(cfg.server_port, expected, "serverPort: {literal}");
+        }
+        // go-yaml v2 的 ParseFloat 对下溢到 0 不报 ErrRange → 仍是数字 0，
+        // 再由 complete() 归一成 7000（官方 frpc verify 同样接受）。
+        for literal in ["1e-400", "0e400", "0.0"] {
+            let cfg = parse_client(&format!("serverAddr: 127.0.0.1\nserverPort: {literal}\n"))
+                .unwrap_or_else(|e| panic!("serverPort: {literal}: {e}"));
+            assert_eq!(cfg.server_port, 7000, "serverPort: {literal}");
+        }
+        let cfg = parse_client(
+            "serverAddr: 127.0.0.1\nproxies:\n  - name: p\n    type: tcp\n    localIP: 127.0.0.1\n    localPort: 010\n    remotePort: 1_000\n",
+        )
+        .expect("嵌套的八进制/下划线端口应能解析");
+        assert_eq!(cfg.proxies[0].local_addr, "127.0.0.1:8");
+        assert_eq!(cfg.proxies[0].remote_port, 1000);
+        // localIP/localPort 的类型也要对齐官方（Go: string / int）：带引号的
+        // 端口、布尔、非整浮点、bool/number 的 localIP 官方都拒绝；NFRP 以前
+        // 会把它们静默拼进 local_addr 或当成空 host。
+        for literal in ["\"22\"", "true", "1.5", "0x1p2", "[22]"] {
+            let raw = format!(
+                "serverAddr: 127.0.0.1\nproxies:\n  - name: p\n    type: tcp\n    localIP: 127.0.0.1\n    localPort: {literal}\n    remotePort: 6000\n"
+            );
+            let err = parse_client(&raw)
+                .expect_err(&format!("localPort: {literal} 类型不对，官方拒绝"))
+                .to_string();
+            assert!(err.contains("localPort"), "localPort: {literal}: {err}");
+        }
+        for literal in ["true", "123", "[1]"] {
+            let raw = format!(
+                "serverAddr: 127.0.0.1\nproxies:\n  - name: p\n    type: tcp\n    localIP: {literal}\n    localPort: 22\n    remotePort: 6000\n"
+            );
+            let err = parse_client(&raw)
+                .expect_err(&format!("localIP: {literal} 类型不对，官方拒绝"))
+                .to_string();
+            assert!(err.contains("localIP"), "localIP: {literal}: {err}");
+        }
+
+        for literal in ["\"22\"", "true", "1.5", "1:30", "0x1p2", "1e400"] {
+            let raw = format!("serverAddr: 127.0.0.1\nserverPort: {literal}\n");
+            assert!(parse_client(&raw).is_err(), "serverPort: {literal} 应被拒");
+        }
+        // JSON 路径不走 YAML 1.1：Go encoding/json 把 1.0 / 1e3 当浮点，
+        // 官方对 int 字段是拒绝的（`cannot unmarshal number 1.0 into int`）。
+        assert!(parse_client(r#"{"serverAddr":"127.0.0.1","serverPort":1.0}"#).is_err());
+        assert!(parse_client(r#"{"serverAddr":"127.0.0.1","serverPort":1e3}"#).is_err());
+    }
+
+    /// 上游 `TestYAMLMergeInStrictMode` 的完整形状：顶层 `.common: &common`
+    /// 提供 anchor（顶层 `.` 键被忽略），proxy 里 `<<: *common` 合并；strict
+    /// 模式必须接受。另覆盖 merge 的顺序语义（合并覆盖先写的同名键，merge
+    /// 后写的显式键覆盖合并值）、非法 merge、多 document 只取第一个、重复键
+    /// 后写者胜。
+    #[test]
+    fn yaml_merge_anchors_dot_keys_and_duplicates_match_official() {
+        let upstream = r#"
+serverAddr: "127.0.0.1"
+serverPort: 7000
+
+.common: &common
+  type: stcp
+  secretKey: "test-secret"
+  localIP: 127.0.0.1
+  transport:
+    useEncryption: true
+    useCompression: true
+
+proxies:
+- name: ssh
+  localPort: 22
+  <<: *common
+- name: web
+  localPort: 80
+  <<: *common
+"#;
+        let cfg = parse_client(upstream).expect("上游 YAML merge 严格模式 fixture 必须通过");
+        assert_eq!(cfg.server_addr, "127.0.0.1");
+        assert_eq!(cfg.server_port, 7000);
+        assert_eq!(cfg.proxies.len(), 2);
+        for (i, (name, port)) in [("ssh", 22u16), ("web", 80)].into_iter().enumerate() {
+            let p = &cfg.proxies[i];
+            assert_eq!(p.name, name);
+            assert_eq!(p.proxy_type, "stcp");
+            assert_eq!(p.secret_key, "test-secret");
+            assert_eq!(p.local_addr, format!("127.0.0.1:{port}"));
+            assert!(p.use_encryption, "{name} 继承 transport.useEncryption");
+            assert!(p.use_compression, "{name} 继承 transport.useCompression");
+        }
+
+        // 顶层 `.` 键被忽略；嵌套的 `.foo` 仍是未知字段（与官方一致）。
+        let err = parse_client(
+            "serverAddr: 127.0.0.1\nproxies:\n  - name: p\n    type: tcp\n    localIP: 127.0.0.1\n    localPort: 22\n    remotePort: 6000\n    .foo: bar\n",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains(".foo") && err.contains("unknown field"),
+            "{err}"
+        );
+
+        // merge 写入覆盖先前显式键；merge 后写的显式键覆盖 merge。
+        let base = ".a: &a\n  name: from-merge\n  type: tcp\n  localIP: 127.0.0.1\n  localPort: 22\n  remotePort: 6000\n";
+        let before =
+            format!("serverAddr: 127.0.0.1\n{base}proxies:\n  - name: before\n    <<: *a\n");
+        assert_eq!(
+            parse_client(&before).expect("merge 覆盖先写键").proxies[0].name,
+            "from-merge"
+        );
+        let after = format!("serverAddr: 127.0.0.1\n{base}proxies:\n  - <<: *a\n    name: after\n");
+        assert_eq!(
+            parse_client(&after)
+                .expect("merge 后写键覆盖 merge")
+                .proxies[0]
+                .name,
+            "after"
+        );
+        // 非法 merge 与官方同样报错。
+        let err = parse_client(
+            "serverAddr: 127.0.0.1\nproxies:\n  - <<: plain\n    name: p\n    type: tcp\n    localIP: 127.0.0.1\n    localPort: 22\n    remotePort: 6000\n",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("merge"), "{err}");
+
+        // 重复 key：yaml.v2 的 map 解码是后者覆盖（非 duplicate 报错）。
+        let cfg = parse_client("serverAddr: 127.0.0.1\nserverPort: 7001\nserverPort: 7002\n")
+            .expect("重复 serverPort 官方接受（last wins）");
+        assert_eq!(cfg.server_port, 7002);
+        let cfg = parse_client(
+            "serverAddr: 127.0.0.1\nproxies:\n  - name: first\n    name: second\n    type: tcp\n    localIP: 127.0.0.1\n    localPort: 22\n    remotePort: 6000\n",
+        )
+        .expect("重复 name 官方接受（last wins）");
+        assert_eq!(cfg.proxies[0].name, "second");
+        // 后写的 bool 覆盖先写的字符串 → 进 string 字段失败（官方同样报 bool）。
+        let err = parse_client(
+            "serverAddr: 127.0.0.1\nproxies:\n  - name: \"y\"\n    name: y\n    type: tcp\n    localIP: 127.0.0.1\n    localPort: 22\n    remotePort: 6000\n",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("boolean") || err.contains("bool"), "{err}");
+
+        // 只取第一个 document；后续 document 完全忽略（官方 yaml.Unmarshal 语义）。
+        let cfg = parse_client(
+            "serverAddr: 127.0.0.1\nserverPort: 7001\n---\nserverPort: 9999\nbogusField: 1\n",
+        )
+        .expect("第二个 YAML document 应被忽略");
+        assert_eq!(cfg.server_port, 7001);
+    }
+
+    /// 空文件 / 只有注释 / 顶层 `null`（YAML、JSON）在官方是零值配置，
+    /// `Complete()` 后 `serverAddr = 127.0.0.1`、`serverPort = 7000`。此前
+    /// NFRP 因 `ClientConfig.server_addr` 没有 serde default，连空 TOML 都报
+    /// `missing field server_addr`；现在在 parse 层补空串占位，由 `complete()`
+    /// 统一归一。
+    #[test]
+    fn empty_and_null_only_configs_match_official_defaults() {
+        for raw in [
+            "",
+            "   \n",
+            "# comment only\n",
+            "null\n",
+            "~\n",
+            "---\n",
+            "{}",
+            "{ }\n",
+            "--- {}\n",
+        ] {
+            let cfg = parse_client(raw).unwrap_or_else(|e| panic!("client {raw:?}: {e}"));
+            assert_eq!(cfg.server_addr, "127.0.0.1", "client {raw:?}");
+            assert_eq!(cfg.server_port, 7000, "client {raw:?}");
+            let srv = parse_server(raw).unwrap_or_else(|e| panic!("server {raw:?}: {e}"));
+            assert_eq!(srv.bind_addr, "0.0.0.0", "server {raw:?}");
+            assert_eq!(srv.frp_bind_port(), 7000, "server {raw:?}");
+        }
+        // 顶层标量/序列仍不是配置对象（官方反序列化进 struct 报错）。
+        assert!(parse_client("\"y\"").is_err());
+        assert!(parse_client("[]").is_err());
+        // 显式 null 的 serverAddr 同样落到 Complete 默认值。
+        let cfg = parse_client("serverAddr: null\n").expect("serverAddr: null 应是空配置");
+        assert_eq!(cfg.server_addr, "127.0.0.1");
+        assert_eq!(cfg.server_port, 7000);
+    }
+
+    /// 数组里的 `null` 在 Go JSON 解码里是目标类型的零值。此前 NFRP 一律报
+    /// `config contains null where TOML has no null value`，误拒了官方合法的
+    /// `includes: [null]`、`customDomains: [null]`、`allowPorts: [null]` 等。
+    /// 字符串/结构体（字段有默认值）折成零值；`proxies: [null]` 两边都拒绝。
+    #[test]
+    fn null_array_elements_follow_go_zero_values() {
+        let cfg = parse_client("serverAddr: 127.0.0.1\nincludes: [null]\n")
+            .expect("includes: [null] 官方接受（null → \"\"）");
+        assert_eq!(cfg.includes, vec![String::new()]);
+
+        let cfg = parse_client(
+            "serverAddr: 127.0.0.1\nproxies:\n  - name: s\n    type: stcp\n    localIP: 127.0.0.1\n    localPort: 22\n    secretKey: k\n    allowUsers: [null]\n",
+        )
+        .expect("allowUsers: [null] 官方接受");
+        assert_eq!(cfg.proxies[0].allow_users, vec![String::new()]);
+
+        // 官方 validateDomainConfigForClient 判的是 len(customDomains) == 0：
+        // `[null]` → `[""]` 仍算写了 customDomains，frpc verify 通过。
+        for domains in ["[null]", "[\"\"]"] {
+            let cfg = parse_client(&format!(
+                "serverAddr: 127.0.0.1\nproxies:\n  - name: h\n    type: http\n    localIP: 127.0.0.1\n    localPort: 80\n    customDomains: {domains}\n"
+            ))
+            .unwrap_or_else(|e| panic!("customDomains: {domains} 官方接受: {e}"));
+            assert_eq!(cfg.proxies[0].custom_domains, vec![String::new()]);
+        }
+
+        let srv = parse_server("bindPort: 7000\nallowPorts: [null]\n")
+            .expect("allowPorts: [null] 官方接受（零值 PortsRange {0,0}）");
+        assert_eq!(
+            srv.allow_ports,
+            vec![crate::config::PortRange { start: 0, end: 0 }]
+        );
+        let srv = parse_server("bindPort: 7000\nhttpPlugins: [null]\n")
+            .expect("httpPlugins: [null] 官方接受（零值 HTTPPluginOptions）");
+        assert_eq!(srv.http_plugins.len(), 1);
+        assert!(srv.http_plugins[0].name.is_empty());
+        assert!(srv.http_plugins[0].ops.is_empty());
+
+        // JSON 与 YAML 共用同一转换，行为一致。
+        let cfg = parse_client(r#"{"serverAddr":"127.0.0.1","includes":[null]}"#)
+            .expect("JSON includes: [null] 同样接受");
+        assert_eq!(cfg.includes, vec![String::new()]);
+
+        // 零值 proxy 没有 name/type：官方报 type is required，NFRP 同样拒绝。
+        assert!(parse_client("serverAddr: 127.0.0.1\nproxies: [null]\n").is_err());
+        assert!(parse_server("bindPort: 7000\nhttpPlugins: [null, {name: p, addr: 127.0.0.1:9, path: /, ops: [Login]}]\n").is_ok());
     }
 }
