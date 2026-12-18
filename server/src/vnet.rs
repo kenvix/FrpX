@@ -33,7 +33,7 @@ use nfrp_common::config::ServerConfig;
 use nfrp_common::vnet::{
     self, encode_frame, take_frame, IpPool, Subnet, Switch, VnetRegister, VnetRegisterResp,
 };
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
@@ -591,6 +591,79 @@ pub async fn run(listener: TcpListener, hub: Arc<VnetHub>, registry: Arc<Registr
     }
 }
 
+/// 一条 VirtualNet 连接的双向帧转发：socket → 路由，以及 路由 → socket。
+///
+/// # 为什么两个方向必须并发
+///
+/// 旧实现在一个 `loop` 里先 `write_all` 再 `select!` 读：一旦对端不读、本端
+/// socket 发送缓冲写满，任务就停在 `write_all` 上，连 socket 的读都不再 poll。
+/// 若对端此刻也在 `write_all` 上等我们读，两边就互相等死（全双工批量流量下
+/// 默认 socket 缓冲即可触发，且 relay 路径没有超时）。
+///
+/// 现在把两个方向做成两个独立的 future，由同一个 `tokio::select!` 并发 poll：
+/// 写方向在 `write_all` 上等待时，读方向仍会继续收帧、继续 `route`。任一边以
+/// EOF / 待发队列关闭 / 错误结束，`select!` 返回并丢弃另一个 future，两个
+/// socket 半部一起关闭，与旧实现"读到 EOF 或队列关闭就结束会话"的语义一致。
+///
+/// * `pending` 是注册行之后 `buf` 里可能剩下的半帧/整帧，必须接着拆；
+/// * `route` 在读循环里调用；`hub.route` 自身不阻塞（`try_send`），不会卡住
+///   `select!` 的另一分支。
+async fn relay_frames<R, W, F>(
+    mut reader: R,
+    mut writer: W,
+    mut rx: mpsc::Receiver<Vec<u8>>,
+    pending: &mut Vec<u8>,
+    client: &str,
+    mut route: F,
+) -> Result<()>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+    F: FnMut(&[u8]),
+{
+    let reader_loop = async {
+        let mut chunk = vec![0u8; 64 * 1024];
+        loop {
+            let n = reader.read(&mut chunk).await?;
+            if n == 0 {
+                debug!(client, "VirtualNet 对端关闭");
+                return Ok::<(), anyhow::Error>(());
+            }
+            pending.extend_from_slice(&chunk[..n]);
+            while let Some(pkt) = take_frame(pending)? {
+                route(&pkt);
+            }
+        }
+    };
+
+    let writer_loop = async {
+        let mut write_buf: Vec<u8> = Vec::new();
+        loop {
+            // 先把待发队列里已经攒好的包一次性写出去
+            while let Ok(pkt) = rx.try_recv() {
+                write_buf.extend_from_slice(&encode_frame(&pkt)?);
+            }
+            if write_buf.is_empty() {
+                match rx.recv().await {
+                    Some(pkt) => write_buf.extend_from_slice(&encode_frame(&pkt)?),
+                    None => return Ok::<(), anyhow::Error>(()),
+                }
+                continue;
+            }
+            // 本次 write_all / flush 可以 Pending 很久（对端不读）；期间
+            // reader_loop 仍由 select! 继续 poll，不会停下收包。
+            writer.write_all(&write_buf).await?;
+            writer.flush().await?;
+            write_buf.clear();
+        }
+    };
+
+    tokio::select! {
+        res = reader_loop => res,
+        res = writer_loop => res,
+    }
+}
+
 /// 一条 VirtualNet 客户端连接的完整生命周期。
 async fn serve_conn(
     mut stream: TcpStream,
@@ -672,7 +745,7 @@ async fn serve_conn(
             }
         }
     };
-    let (tx, mut rx) = mpsc::channel::<Vec<u8>>(PEER_QUEUE);
+    let (tx, rx) = mpsc::channel::<Vec<u8>>(PEER_QUEUE);
     // **身份键不再用客户端自报的字符串**。
     //
     // # 问题
@@ -756,88 +829,24 @@ async fn serve_conn(
             .detail(format!("ip={} network={}", joined.ip, reg.network)),
     );
 
-    // ⑤ 转发主循环：一个任务同时管收发。
+    // ⑤ 转发主循环：读写两个方向并发推进（见 [`relay_frames`]）。
     //
-    // 收：从 socket 读 → 拆帧 → 按目的地址转发。
+    // 收：从 socket 读 → 拆帧 → 按目的地址转发（用 `session_key`，不是显示名）。
     // 发：自己的队列 → 封帧 → 写 socket。
     //
-    // 只用一个任务（而不是读/写各一个）是为了让"写"永远是顺序的 ——
-    // IP 报文之间没有顺序依赖，但少一个 `Arc<Mutex<TcpStream>>` 就少一处死锁。
-    let mut write_buf: Vec<u8> = Vec::new();
-    let mut chunk = vec![0u8; 64 * 1024];
-    loop {
-        // 先把待发队列里已经攒好的包一次性写出去
-        while let Ok(pkt) = rx.try_recv() {
-            write_buf.extend_from_slice(&encode_frame(&pkt)?);
-        }
-        if !write_buf.is_empty() {
-            stream.write_all(&write_buf).await?;
-            stream.flush().await?;
-            write_buf.clear();
-        }
-
-        tokio::select! {
-            maybe = rx.recv() => {
-                let Some(pkt) = maybe else { break };
-                write_buf.extend_from_slice(&encode_frame(&pkt)?);
-            }
-            n = stream.read(&mut chunk) => {
-                let n = n?;
-                if n == 0 {
-                    debug!(client = %reg.client, "VirtualNet 对端关闭");
-                    break;
-                }
-                buf.extend_from_slice(&chunk[..n]);
-                while let Some(pkt) = take_frame(&mut buf)? {
-                    // 这里原先传的是
-                    //    `&reg.client`（**显示名**），而身份建立时用的是
-                    //    `session_key`（`"{client}-{run_id}"`，见上面 `:510`）。
-                    //
-                    // # 后果（实测，C 组 `tmp/audit7/c/c03_vnet_key.py`）
-                    //
-                    // `route()` 的第一步是**源地址校验**（本文件 `:266`）：
-                    //
-                    // ```ignore
-                    // if !g.routes.ips_of(&g.network, from).contains(&h.src) {
-                    //     g.dropped_spoofed += 1;   // 计入"防冒充"
-                    //     return false;             // 丢弃
-                    // }
-                    // ```
-                    //
-                    // 而 `ips_of` 是**精确匹配**（`common/src/vnet.rs:532`：
-                    // `o.as_str() == client`）—— owner 是 `"laptop-3f2a…"`，
-                    // 传进去的是 `"laptop"` ⇒ 恒不匹配 ⇒ `ips_of` 恒空
-                    // ⇒ **每一个包都被判成冒充并丢弃**。
-                    //
-                    // 实测日志原文（连它**自己**的地址都被判成冒充）：
-                    // ```text
-                    // 虚拟网络源地址不属于发送者，丢弃（防冒充）
-                    //   from=laptop src=100.64.0.254
-                    // ```
-                    //
-                    // # 两重影响
-                    //
-                    // 1. **功能面**：广播 / 网关 ICMP / 单播 A→B **全部不可达**
-                    //    —— VNet 转发整条失效。
-                    // 2. **可观测性面**：`dropped_spoofed` 是 F4 之后
-                    //    "有人在冒充"的**唯一信号**，现在对**每个合法包**都自增
-                    //    ⇒ 真实的冒充告警被噪音淹没，指标**失去判别力**。
-                    //
-                    // # 为什么前几轮没发现
-                    //
-                    // `session_key` 是修 F4（同名客户端互相踢掉）时引入的，
-                    // 但**只改了建立侧**，查找侧（这条转发路径）漏改了。
-                    // ⇒ "引入一个新的键"时必须把它**所有**使用点一起改，
-                    //   否则就会出现这种"一半新键、一半旧名"的错配。
-                    //
-                    // 安全姿态：这是 **fail-closed**（拒绝一切），不是放行，
-                    //   所以不构成越权；主要损失是可用性与告警可信度。
-                    hub.route(&session_key, &pkt);
-                }
-            }
-        }
-    }
-    Ok(())
+    // 写方向卡在 `write_all` 上（对端接收缓冲满）时，读方向仍会继续被 poll，
+    // 不会出现"双方都在 write_all 上等对方读"的全双工死锁。
+    let (reader, writer) = stream.into_split();
+    relay_frames(reader, writer, rx, &mut buf, &reg.client, |pkt| {
+        // 这里原先传的是 `&reg.client`（**显示名**），而身份建立时用的是
+        // `session_key`（`"{client}-{run_id}"`）。`route()` 第一步是按
+        // `session_key` 做源地址校验，而 `Switch::ips_of` 是精确匹配：传显示名
+        // 会让 `ips_of` 恒空，**每个合法包都被判成冒充并丢弃**（实测见
+        // `tmp/audit7/c/c03_vnet_key.py`）。安全姿态是 fail-closed，但 VNet
+        // 转发整条失效、`dropped_spoofed` 告警也被噪音淹没。
+        hub.route(&session_key, pkt);
+    })
+    .await
 }
 
 /// 确保客户端离开时一定被注销。
@@ -1476,5 +1485,343 @@ mod tests {
         let p3 = fake_udp(ja.ip, jc.ip, b"other");
         assert!(h.route(&sk("a"), &p3));
         assert_eq!(rxc.try_recv().unwrap(), p3);
+    }
+
+    /// 回归（Round 21 extra x29-vnet）：写 socket 方向因对端不读而卡在 `write_all`
+    /// 时，读方向仍必须继续收帧并 `route`；等对端开始读后待发包也要完整送达。
+    ///
+    /// 旧实现在一个 loop 里先 `write_all` 再 `select!`：对端不读时它停在
+    /// `write_all` 上，连 socket 的读都不再 poll，于是对端同时在等我们读就会
+    /// 全双工死锁。
+    #[tokio::test]
+    async fn relay_frames_写_socket_阻塞时仍继续读并路由() {
+        // socket 侧只有 64 B 容量：预置的待发包一写就把对端接收缓冲塞满。
+        let (sock, mut peer_sock) = tokio::io::duplex(64);
+        let (reader, writer) = tokio::io::split(sock);
+        let (tx, rx) = mpsc::channel::<Vec<u8>>(16);
+        let expected_out: Vec<Vec<u8>> = (0..8)
+            .map(|i| {
+                fake_udp(
+                    Ipv4Addr::new(100, 64, 0, 2),
+                    Ipv4Addr::new(100, 64, 0, 3),
+                    &vec![0x30 + i as u8; 1400],
+                )
+            })
+            .collect();
+        for p in &expected_out {
+            tx.try_send(p.clone()).unwrap();
+        }
+        let (routed_tx, mut routed_rx) = mpsc::channel::<Vec<u8>>(16);
+        let mut pending = Vec::new();
+        let task = tokio::spawn(async move {
+            relay_frames(reader, writer, rx, &mut pending, "test", move |pkt| {
+                let _ = routed_tx.try_send(pkt.to_vec());
+            })
+            .await
+        });
+
+        // 等写方向确实卡住（8 个包 = 8 * (1400 + 4) B >> 64 B 缓冲）。
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(!task.is_finished(), "写方向应卡在 write_all 上");
+
+        // 对端发来一个完整帧；即使写方向还卡着，读方向也必须把它路由出去。
+        let inbound = fake_udp(
+            Ipv4Addr::new(100, 64, 0, 3),
+            Ipv4Addr::new(100, 64, 0, 2),
+            b"while-write-blocked",
+        );
+        peer_sock
+            .write_all(&encode_frame(&inbound).unwrap())
+            .await
+            .unwrap();
+        let got = tokio::time::timeout(std::time::Duration::from_secs(2), routed_rx.recv())
+            .await
+            .expect("写 socket 阻塞时读方向仍应继续读并 route")
+            .expect("route 通道应收到包");
+        assert_eq!(got, inbound, "路由出去的包必须原样不变");
+
+        // 现在开始读 socket：写方向的 8 个包必须按顺序、完整地送达。
+        let mut wire = Vec::new();
+        let mut buf = [0u8; 4096];
+        let mut frames = Vec::new();
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while frames.len() < expected_out.len() {
+                let n = peer_sock.read(&mut buf).await.unwrap();
+                assert!(n > 0, "收到意外 EOF");
+                wire.extend_from_slice(&buf[..n]);
+                while let Some(pkt) = take_frame(&mut wire).unwrap() {
+                    frames.push(pkt);
+                }
+            }
+        })
+        .await
+        .expect("对端开始读后待发包应全部送达");
+        assert_eq!(frames, expected_out);
+
+        // 待发队列关闭（tx drop）后 relay 应正常结束。
+        drop(tx);
+        let res = tokio::time::timeout(std::time::Duration::from_secs(2), task)
+            .await
+            .expect("待发队列关闭后 relay_frames 应返回")
+            .expect("relay 任务不能 panic");
+        assert!(res.is_ok(), "正常关闭应返回 Ok：{:?}", res.err());
+    }
+
+    /// 回归（Round 21 extra x29-vnet）：对端关闭（sock 读方向 EOF）时，即使
+    /// 写方向卡在 `write_all` 上也要及时结束会话，不能因为等对端读而看不到 EOF。
+    #[tokio::test]
+    async fn relay_frames_对端_eof_时取消阻塞的写并退出() {
+        let (sock, mut peer_sock) = tokio::io::duplex(64);
+        let (reader, writer) = tokio::io::split(sock);
+        let (tx, rx) = mpsc::channel::<Vec<u8>>(16);
+        for i in 0..4u8 {
+            tx.try_send(fake_udp(
+                Ipv4Addr::new(100, 64, 0, 2),
+                Ipv4Addr::new(100, 64, 0, 3),
+                &vec![0x60 + i; 1400],
+            ))
+            .unwrap();
+        }
+        let mut pending = Vec::new();
+        let task = tokio::spawn(async move {
+            relay_frames(reader, writer, rx, &mut pending, "test", |_pkt| {}).await
+        });
+
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(!task.is_finished(), "写方向应卡在 write_all 上");
+
+        // 对端半关闭自己的写侧：本端读到 EOF。即使本端写方向还 Pending，
+        // 也必须及时返回（旧实现会一直卡在 write_all 上）。
+        peer_sock.shutdown().await.unwrap();
+
+        let res = tokio::time::timeout(std::time::Duration::from_secs(2), task)
+            .await
+            .expect("对端 EOF 后 relay_frames 必须及时退出，不能被 write_all 卡住")
+            .expect("relay 任务不能 panic");
+        assert!(res.is_ok(), "正常 EOF 应返回 Ok：{:?}", res.err());
+        drop(tx);
+    }
+
+    /// 本端读方向必须保留注册行之后 `buf` 里剩下的半帧（`pending`），并与后续
+    /// 字节拼成完整帧后按原样路由；写方向把队列里的包按帧格式完整写出，队列
+    /// 关闭后正常返回。
+    #[tokio::test]
+    async fn relay_frames_保留注册后残留半帧并正确编解码() {
+        let (sock, mut peer_sock) = tokio::io::duplex(64 * 1024);
+        let (reader, writer) = tokio::io::split(sock);
+        let (tx, rx) = mpsc::channel::<Vec<u8>>(16);
+        let outbound: Vec<Vec<u8>> = vec![
+            fake_udp(
+                Ipv4Addr::new(100, 64, 0, 2),
+                Ipv4Addr::new(100, 64, 0, 3),
+                b"outbound-1",
+            ),
+            fake_udp(
+                Ipv4Addr::new(100, 64, 0, 2),
+                Ipv4Addr::new(100, 64, 0, 3),
+                b"outbound-2",
+            ),
+        ];
+        for p in &outbound {
+            tx.try_send(p.clone()).unwrap();
+        }
+
+        let first = fake_udp(
+            Ipv4Addr::new(100, 64, 0, 3),
+            Ipv4Addr::new(100, 64, 0, 2),
+            b"first",
+        );
+        let second = fake_udp(
+            Ipv4Addr::new(100, 64, 0, 3),
+            Ipv4Addr::new(100, 64, 0, 2),
+            b"second",
+        );
+        let mut wire = encode_frame(&first).unwrap();
+        wire.extend_from_slice(&encode_frame(&second).unwrap());
+
+        // 模拟注册行读完后残留的半个帧：前 7 字节在 pending 里，其余由后续
+        // socket 读补上。
+        let split_at = 7;
+        let mut pending = wire[..split_at].to_vec();
+        let second_half = wire[split_at..].to_vec();
+
+        let (routed_tx, mut routed_rx) = mpsc::channel::<Vec<u8>>(16);
+        let task = tokio::spawn(async move {
+            relay_frames(reader, writer, rx, &mut pending, "test", move |pkt| {
+                let _ = routed_tx.try_send(pkt.to_vec());
+            })
+            .await
+        });
+
+        peer_sock.write_all(&second_half).await.unwrap();
+        let mut got = Vec::new();
+        for i in 0..2 {
+            let p = tokio::time::timeout(std::time::Duration::from_secs(2), routed_rx.recv())
+                .await
+                .unwrap_or_else(|_| panic!("第 {} 个残留帧没有路由出去", i + 1))
+                .expect("route 通道应收到包");
+            got.push(p);
+        }
+        assert_eq!(got, vec![first, second], "残留半帧必须与后续字节拼成完整帧");
+
+        // 写方向：两个包应按 [len][payload] 完整到达对端。
+        let mut wire_in = Vec::new();
+        let mut buf = [0u8; 4096];
+        let mut frames = Vec::new();
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while frames.len() < outbound.len() {
+                let n = peer_sock.read(&mut buf).await.unwrap();
+                assert!(n > 0, "收到意外 EOF");
+                wire_in.extend_from_slice(&buf[..n]);
+                while let Some(pkt) = take_frame(&mut wire_in).unwrap() {
+                    frames.push(pkt);
+                }
+            }
+        })
+        .await
+        .expect("写方向应把两个包按帧格式完整送出");
+        assert_eq!(frames, outbound);
+
+        // 待发队列关闭（tx drop）后 relay 应正常结束。
+        drop(tx);
+        let res = tokio::time::timeout(std::time::Duration::from_secs(2), task)
+            .await
+            .expect("待发队列关闭后 relay_frames 应返回")
+            .expect("relay 任务不能 panic");
+        assert!(res.is_ok(), "正常关闭应返回 Ok：{:?}", res.err());
+    }
+
+    /// 用真实 TCP 连接注册一个 VNet 成员，返回注册应答（默认 `SecurityContext`
+    /// 是空 token，注册无需凭证）。
+    async fn register_test_peer(stream: &mut TcpStream, name: &str) -> VnetRegisterResp {
+        let ts = nfrp_common::util::now_unix_secs() as i64;
+        let reg = VnetRegister {
+            client: name.to_string(),
+            network: "default".to_string(),
+            address: String::new(),
+            token: String::new(),
+            timestamp: ts,
+        };
+        stream.write_all(&reg.to_line().unwrap()).await.unwrap();
+        let mut buf = Vec::with_capacity(256);
+        let line = vnet::read_json_line(stream, &mut buf, 8 * 1024)
+            .await
+            .expect("读注册应答");
+        VnetRegisterResp::from_line(&line).expect("解析注册应答")
+    }
+
+    /// 端到端回归（Round 21 extra x29-vnet）：真实 `serve_conn` + loopback TCP，
+    /// 复现 x29 报告里的全双工死锁场景。
+    ///
+    /// A 只写不读：B 先向 A 灌 400 个满 MTU 包（约 560 KiB），把 A 方向的服务端
+    /// 发送缓冲写满、让服务端写 A 的 `write_all` 停在 Pending；随后 A 再发 10 个
+    /// 包给 B，B 必须能在超时内收到。旧实现里服务端任务 A 卡在 `write_all` 上后
+    /// 不再读 A 的 socket，A 后来发的包永远到不了 B（B 读超时）。
+    ///
+    /// 用默认 TCP 缓冲 + 真实注册/路由/JoinGuard 走完整条链路，补足
+    /// `relay_frames` 内存 duplex 回归之外的接线覆盖。
+    #[tokio::test]
+    async fn serve_conn_真实_tcp_a_方向写阻塞时仍把_a_的包路由给_b() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let h = Arc::new(hub());
+        let sec = Arc::new(SecurityContext::default());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hub_for_accept = h.clone();
+        let accept_task = tokio::spawn(async move {
+            let mut tasks = Vec::new();
+            for _ in 0..2 {
+                let (stream, peer) = listener.accept().await.expect("accept");
+                let hub = hub_for_accept.clone();
+                let sec = sec.clone();
+                tasks.push(tokio::spawn(async move {
+                    serve_conn(stream, peer, hub, sec).await
+                }));
+            }
+            tasks
+        });
+
+        let mut a = TcpStream::connect(addr).await.unwrap();
+        let mut b = TcpStream::connect(addr).await.unwrap();
+        let ra = register_test_peer(&mut a, "e2e-duplex-a").await;
+        let rb = register_test_peer(&mut b, "e2e-duplex-b").await;
+        assert!(ra.ok, "A 注册失败：{}", ra.error);
+        assert!(rb.ok, "B 注册失败：{}", rb.error);
+        let aip: Ipv4Addr = ra.address.parse().unwrap();
+        let bip: Ipv4Addr = rb.address.parse().unwrap();
+
+        // 分开 A/B 的读写半部：A 只写不读，是复现死锁的关键。
+        let (a_rd, mut a_wr) = a.into_split();
+        let (mut b_rd, mut b_wr) = b.into_split();
+
+        // B 向 A 灌 400 个满 MTU 包，把 A 方向的服务端发送缓冲写满；B 的写任务
+        // 先不等待完成（随后 B 自己还要读 A 发来的包）。
+        let flood: Vec<u8> = (0..400)
+            .flat_map(|i| {
+                let pkt = fake_udp(bip, aip, &vec![0xB0 ^ (i as u8 & 0x0F); 1380]);
+                encode_frame(&pkt).unwrap()
+            })
+            .collect();
+        let flood_task = tokio::spawn(async move {
+            let _ = b_wr.write_all(&flood).await;
+            b_wr
+        });
+
+        // 给服务端任务 A 时间把发送缓冲写满并停在 write_all 上（A 故意不读）。
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+
+        // A 发 10 个包给 B。即使 A 方向的 write_all 仍阻塞，服务端也必须继续
+        // 读 A 的 socket 并路由给 B。
+        let expected: Vec<Vec<u8>> = (0..10)
+            .map(|i| fake_udp(aip, bip, &vec![0x40 + i; 1200]))
+            .collect();
+        let mut a_wire = Vec::new();
+        for p in &expected {
+            a_wire.extend_from_slice(&encode_frame(p).unwrap());
+        }
+        a_wr.write_all(&a_wire).await.unwrap();
+
+        let mut buf = vec![0u8; 4096];
+        let mut acc = Vec::new();
+        let mut got = Vec::new();
+        tokio::time::timeout(std::time::Duration::from_secs(8), async {
+            while got.len() < expected.len() {
+                let n = b_rd.read(&mut buf).await.expect("读 B socket");
+                assert!(n > 0, "B 连接被意外关闭");
+                acc.extend_from_slice(&buf[..n]);
+                while let Some(p) = take_frame(&mut acc).expect("拆帧") {
+                    got.push(p);
+                }
+            }
+        })
+        .await
+        .expect("A 方向 write_all 阻塞时，A 发给 B 的包仍应被服务端读取并路由到 B");
+        assert_eq!(got, expected);
+
+        // 清理：关掉 B 的灌包任务与两端 socket；serve_conn 必须都能结束，
+        // JoinGuard 把两个成员都注销（验证 EOF/关连接语义没有被并发重构改坏）。
+        flood_task.abort();
+        let _ = flood_task.await;
+        drop(a_rd);
+        drop(a_wr);
+        drop(b_rd);
+        let tasks = tokio::time::timeout(std::time::Duration::from_secs(5), accept_task)
+            .await
+            .expect("accept 任务应已完成")
+            .expect("accept 任务不能 panic");
+        for t in tasks {
+            let res = tokio::time::timeout(std::time::Duration::from_secs(5), t)
+                .await
+                .expect("客户端断开后 serve_conn 必须结束")
+                .expect("serve_conn 任务不能 panic");
+            // 强制断开时 write_all 可能报 BrokenPipe，这里只要求任务能结束。
+            let _ = res;
+        }
+        assert_eq!(
+            h.stats().unwrap().peers,
+            0,
+            "两条连接结束后成员/路由必须被 JoinGuard 回收"
+        );
     }
 }
