@@ -62,7 +62,32 @@ pub(crate) const AUTO_PORT_RESERVATION_TTL: Duration = Duration::from_secs(24 * 
 /// 代理 → CloseProxy → 换名重来」会让这张表随 churn 无界增长。表里只是
 /// **提示**（端口归属仍由 `ports` 表裁决），淘汰最旧条目不会造成端口泄漏或
 /// 双重归属，最多让该代理下次自动分配时换一个端口。
+///
+/// 条目数之外还受 [`AUTO_PORT_RESERVATION_MAX_BYTES`] 的字节预算约束，
+/// 两者谁先触发就按 LRU 淘汰。
 pub(crate) const AUTO_PORT_RESERVATION_CAP: usize = 4096;
+
+/// 自动分配端口粘性表保留内容的**总估算字节预算**（LRU 淘汰）。
+///
+/// 只按条目数封顶不够：`user` / `proxy_name` 都来自线上，v2 单帧允许
+/// ~64 KiB，4096 条各带两份 64 KiB 名字会钉住约 0.5–1 GiB 长达 24h。
+/// 现在键只保留一份（`Arc<AutoPortKey>` 同时被哈希表与 LRU 表引用），并且
+/// 用该预算按字节淘汰最久未使用的条目：
+/// * 普通短名（每条约几十字节）仍能完整用到 [`AUTO_PORT_RESERVATION_CAP`]；
+/// * 64 KiB 级长名最多保留十几条，总占用被压到约 1 MiB；
+/// * 单条成本就超过整个预算的键直接放弃粘性（只影响这条提示，不影响注册）。
+///
+/// 上限包含名字字符串字节数与每条的固定开销估算
+/// （[`AUTO_PORT_RESERVATION_ENTRY_OVERHEAD`]），见
+/// [`Registry::auto_port_reservation_bytes`]。
+pub(crate) const AUTO_PORT_RESERVATION_MAX_BYTES: usize = 1024 * 1024;
+
+/// 每条粘性记录在名字字符串之外的固定开销估算：`Arc<AutoPortKey>` 控制块、
+/// 哈希桶 / BTree 节点里的 `Arc` 指针、`AutoPortEntry` 本体与分配器余量。
+///
+/// 预算只需要是一个保守的数量级边界（不需要精确到字节）；把它计入后，
+/// 条目数上限本身也不会在键很短时悄悄允许 `cap × 固定开销` 的额外内存。
+const AUTO_PORT_RESERVATION_ENTRY_OVERHEAD: usize = 160;
 
 /// 自动分配端口粘性的键：用户 + 线上代理名 + 协议。
 ///
@@ -83,6 +108,14 @@ impl AutoPortKey {
             proxy_name: proxy_name.to_string(),
             proto,
         }
+    }
+
+    /// 这条键在粘性表里的估算保留成本（两个名字的字节数 + 固定开销）。
+    fn retained_cost(&self) -> usize {
+        self.user
+            .len()
+            .saturating_add(self.proxy_name.len())
+            .saturating_add(AUTO_PORT_RESERVATION_ENTRY_OVERHEAD)
     }
 }
 
@@ -109,9 +142,14 @@ struct AutoPortEntry {
 /// 结果决定。因此过期 / 淘汰 / 被占用都只意味着「这次换一个自动端口」，
 /// 不会造成端口双重归属。
 struct AutoPortReservations {
-    entries: HashMap<AutoPortKey, AutoPortEntry>,
-    /// `lru_seq -> key`，用于 O(log n) 找到最久未使用的条目。
-    order: BTreeMap<u64, AutoPortKey>,
+    /// 每个键只在这里持有唯一一份（`Arc`）；LRU 表只克隆指针。
+    entries: HashMap<Arc<AutoPortKey>, AutoPortEntry>,
+    /// `lru_seq -> 同一个 Arc`，用于 O(log n) 找到最久未使用的条目。
+    order: BTreeMap<u64, Arc<AutoPortKey>>,
+    /// 当前保留键的估算字节数；与 `entries` 同步增减。
+    retained_bytes: usize,
+    /// 保留键的总估算字节预算（见 [`AUTO_PORT_RESERVATION_MAX_BYTES`]）。
+    max_bytes: usize,
     next_seq: u64,
     cap: usize,
     ttl: Duration,
@@ -119,9 +157,16 @@ struct AutoPortReservations {
 
 impl AutoPortReservations {
     fn new(cap: usize, ttl: Duration) -> Self {
+        Self::with_budget(cap, ttl, AUTO_PORT_RESERVATION_MAX_BYTES)
+    }
+
+    /// 指定字节预算构造（测试用；生产走 [`Self::new`] 的默认预算）。
+    fn with_budget(cap: usize, ttl: Duration, max_bytes: usize) -> Self {
         Self {
             entries: HashMap::new(),
             order: BTreeMap::new(),
+            retained_bytes: 0,
+            max_bytes: max_bytes.max(1),
             next_seq: 0,
             cap: cap.max(1),
             ttl,
@@ -140,13 +185,15 @@ impl AutoPortReservations {
     fn remove(&mut self, key: &AutoPortKey) {
         if let Some(e) = self.entries.remove(key) {
             self.order.remove(&e.lru_seq);
+            self.retained_bytes = self.retained_bytes.saturating_sub(key.retained_cost());
         }
     }
 
     /// 惰性清理所有过期条目，返回清掉的条数。
     fn prune_expired(&mut self, now: Instant) -> usize {
         let ttl = self.ttl;
-        let expired: Vec<AutoPortKey> = self
+        // 只克隆 Arc 指针：长名字不会在清理时再被深拷贝两次。
+        let expired: Vec<Arc<AutoPortKey>> = self
             .entries
             .iter()
             .filter(|(_, e)| Self::is_expired(e, now, ttl))
@@ -160,19 +207,43 @@ impl AutoPortReservations {
 
     /// 记录 / 刷新一条提示（成功自动分配时调用）。
     fn remember(&mut self, key: AutoPortKey, port: u16, now: Instant) {
-        if let Some(old) = self.entries.get(&key) {
+        let cost = key.retained_cost();
+        // 单条就超过整表预算：放弃这条提示（查找 / 保活自然当它不存在），
+        // 而不是为它清空整张表的其它提示。
+        if cost > self.max_bytes {
+            return;
+        }
+        let key = Arc::new(key);
+        if let Some((stored, old)) = self.entries.get_key_value(&key) {
             // 更新已有条目：先摘掉旧 LRU 位置，避免 order 里留下失效项。
+            let stored = stored.clone();
             self.order.remove(&old.lru_seq);
-        } else {
-            // 到上限才做整表过期清理（平时查找 / 周期清理也会惰性清）。
-            if self.entries.len() >= self.cap {
-                self.prune_expired(now);
+            let seq = self.alloc_seq();
+            if let Some(entry) = self.entries.get_mut(&key) {
+                entry.port = port;
+                entry.updated_at = now;
+                entry.lru_seq = seq;
+                entry.closed = false;
             }
-            while self.entries.len() >= self.cap {
-                let Some((_, oldest_key)) = self.order.pop_first() else {
-                    break;
-                };
-                self.entries.remove(&oldest_key);
+            self.order.insert(seq, stored);
+            return;
+        }
+        // 到条目上限或字节预算才做整表过期清理（平时查找 / 周期清理也会惰性清）。
+        if self.entries.len() >= self.cap
+            || self.retained_bytes.saturating_add(cost) > self.max_bytes
+        {
+            self.prune_expired(now);
+        }
+        while self.entries.len() >= self.cap
+            || self.retained_bytes.saturating_add(cost) > self.max_bytes
+        {
+            let Some((_, oldest_key)) = self.order.pop_first() else {
+                break;
+            };
+            if self.entries.remove(&oldest_key).is_some() {
+                self.retained_bytes = self
+                    .retained_bytes
+                    .saturating_sub(oldest_key.retained_cost());
             }
         }
         let seq = self.alloc_seq();
@@ -186,6 +257,7 @@ impl AutoPortReservations {
             },
         );
         self.order.insert(seq, key);
+        self.retained_bytes = self.retained_bytes.saturating_add(cost);
     }
 
     /// 取提示（同时更新 LRU 次序；过期条目在这里被惰性清除）。
@@ -193,7 +265,9 @@ impl AutoPortReservations {
     /// 只更新 LRU 不延长期限：期限只由成功自动分配 / 释放保活刷新。
     fn lookup(&mut self, key: &AutoPortKey, now: Instant) -> Option<u16> {
         let ttl = self.ttl;
-        let e = self.entries.get(key).copied()?;
+        let (stored, e) = self.entries.get_key_value(key)?;
+        let e = *e;
+        let stored = stored.clone();
         if Self::is_expired(&e, now, ttl) {
             self.remove(key);
             return None;
@@ -203,7 +277,7 @@ impl AutoPortReservations {
         if let Some(entry) = self.entries.get_mut(key) {
             entry.lru_seq = seq;
         }
-        self.order.insert(seq, key.clone());
+        self.order.insert(seq, stored);
         Some(e.port)
     }
 
@@ -215,9 +289,11 @@ impl AutoPortReservations {
     /// 迟到的释放把同 key 的**新一代**自动分配（已换到别的端口）误标成已释放、
     /// 或覆盖它的时间戳。`None` 表示无条件保活（测试 / 无端口上下文）。
     fn touch(&mut self, key: &AutoPortKey, expected_port: Option<u16>, now: Instant) -> bool {
-        let Some(e) = self.entries.get(key).copied() else {
+        let Some((stored, e)) = self.entries.get_key_value(key) else {
             return false;
         };
+        let e = *e;
+        let stored = stored.clone();
         if expected_port.is_some_and(|port| port != e.port) {
             return false;
         }
@@ -228,7 +304,7 @@ impl AutoPortReservations {
             entry.lru_seq = seq;
             entry.closed = true;
         }
-        self.order.insert(seq, key.clone());
+        self.order.insert(seq, stored);
         true
     }
 
@@ -236,6 +312,11 @@ impl AutoPortReservations {
     fn len(&mut self, now: Instant) -> usize {
         self.prune_expired(now);
         self.entries.len()
+    }
+
+    /// 当前保留键的估算字节数（名字字节 + 每条的固定开销）。
+    fn retained_bytes(&self) -> usize {
+        self.retained_bytes
     }
 
     #[cfg(test)]
@@ -273,7 +354,8 @@ pub struct Registry {
     ///
     /// 放在 `Registry` 而不是 `ClientState`：上游按代理名 server-wide 保留
     /// 24h，普通重连 / 同 run_id 替换 / 会话回收之后仍应优先拿回旧端口。
-    /// 键为 `(user, 线上代理名, 协议)`；有界 LRU + 24h 过期，过期项惰性清理。
+    /// 键为 `(user, 线上代理名, 协议)`；条目数与保留字节双界 LRU + 24h 过期，
+    /// 过期项惰性清理（见 [`AutoPortReservations`]）。
     auto_port_reservations: Mutex<AutoPortReservations>,
     /// 公网端口占用表，以 `(protocol, port)` 为键。
     ///
@@ -1399,6 +1481,15 @@ impl Registry {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .len(Instant::now())
+    }
+
+    /// 当前自动分配端口粘性表保留的估算字节数（名字字节 + 每条的固定开销；
+    /// 测试 / 观测用）。该值始终不超过 [`AUTO_PORT_RESERVATION_MAX_BYTES`]。
+    pub fn auto_port_reservation_bytes(&self) -> usize {
+        self.auto_port_reservations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retained_bytes()
     }
 }
 
@@ -4217,6 +4308,125 @@ mod tests {
             r.last_auto_assigned_port("alice", "alice.churn-0", PortProtocol::Tcp),
             None,
             "最旧条目应已被 LRU 淘汰"
+        );
+    }
+
+    /// Round 18：条目数封顶之外还要按**保留字节**封顶。
+    ///
+    /// 线上 `user` / wire `proxy_name` 都可接近 v2 的 64 KiB 帧上限；旧实现
+    /// 把两者在 HashMap 与 BTreeMap 各存一份，4096 条能钉住约 0.5–1 GiB。
+    /// 现在键只保留一份（`Arc`），且 64 KiB 级长名 churn 时由字节预算先触发
+    /// LRU 淘汰；最新条目仍保留、最旧条目被淘汰，普通短名的行为不变。
+    #[test]
+    fn auto_port_reservation_long_name_churn_is_byte_bounded() {
+        const USER_BYTES: usize = 64_000;
+        const NAME_BYTES: usize = 64_002;
+        let r = Registry::unlimited();
+        let user = "u".repeat(USER_BYTES);
+        let long_name = |i: usize| {
+            let suffix = format!("-{i:05}");
+            format!("{}{}", "n".repeat(NAME_BYTES - suffix.len()), suffix)
+        };
+        let total = AUTO_PORT_RESERVATION_CAP + 128;
+        for i in 0..total {
+            r.remember_auto_assigned_port(
+                &user,
+                &long_name(i),
+                PortProtocol::Tcp,
+                47000 + (i % 1000) as u16,
+            );
+        }
+        let count = r.auto_port_reservation_count();
+        let bytes = r.auto_port_reservation_bytes();
+        assert!(count > 0);
+        assert!(
+            count < 32,
+            "64 KiB 名称下应由字节预算先封顶，而不是保留 {count} 条"
+        );
+        assert!(
+            bytes <= AUTO_PORT_RESERVATION_MAX_BYTES,
+            "保留字节 {bytes} 超过预算 {}",
+            AUTO_PORT_RESERVATION_MAX_BYTES
+        );
+        // 没有字节界时，4096 条 × (~128 KiB 名字) 会占用约 0.5–1 GiB。
+        assert!(
+            bytes < 2 * 1024 * 1024,
+            "64 KiB 名称 churn 后仍保留过多字节：{bytes}"
+        );
+        let last = total - 1;
+        assert_eq!(
+            r.last_auto_assigned_port(&user, &long_name(last), PortProtocol::Tcp),
+            Some(47000 + (last % 1000) as u16),
+            "最新写入的长名提示必须保留"
+        );
+        assert_eq!(
+            r.last_auto_assigned_port(&user, &long_name(0), PortProtocol::Tcp),
+            None,
+            "最旧的长名提示应已被字节预算 LRU 淘汰"
+        );
+        assert!(r.auto_port_reservation_bytes() <= AUTO_PORT_RESERVATION_MAX_BYTES);
+    }
+
+    /// 字节预算本身也按 LRU 淘汰；刷新已有键不重复计字节；单条超过整表预算
+    /// 的键直接放弃粘性（不能为它清空已有表）。
+    #[test]
+    fn auto_port_reservation_byte_budget_evicts_lru_and_skips_oversized_key() {
+        let t0 = Instant::now();
+        let ttl = AUTO_PORT_RESERVATION_TTL;
+        // 每条成本 = 160 固定开销 + 5 字节 user + 100 字节名字 = 265；
+        // 预算 600 只能放两条。
+        let mut m = AutoPortReservations::with_budget(16, ttl, 600);
+        let k1 = auto_key("alice", &"a".repeat(100), PortProtocol::Tcp);
+        let k2 = auto_key("alice", &"b".repeat(100), PortProtocol::Tcp);
+        let k3 = auto_key("alice", &"c".repeat(100), PortProtocol::Tcp);
+        m.remember(k1.clone(), 45000, t0);
+        m.remember(k2.clone(), 45001, t0);
+        assert_eq!(m.retained_bytes(), 530);
+        // 命中 k1 刷新 LRU；插入 k3 时应淘汰 k2 而不是 k1。
+        assert_eq!(m.lookup(&k1, t0), Some(45000));
+        m.remember(k3.clone(), 45002, t0);
+        assert_eq!(m.retained_bytes(), 530, "字节账必须与 entries 同步");
+        assert_eq!(m.len(t0), 2);
+        assert_eq!(m.lookup(&k1, t0), Some(45000), "最近命中过的 k1 应保留");
+        assert_eq!(m.lookup(&k2, t0), None, "字节预算下也应淘汰最久未用的 k2");
+        assert_eq!(m.lookup(&k3, t0), Some(45002));
+
+        // 刷新已有键不能重复累加字节。
+        m.remember(k3.clone(), 45003, t0);
+        assert_eq!(m.retained_bytes(), 530);
+
+        // 单条成本超过整表预算：放弃这条提示，已有表保持不变。
+        let huge = auto_key("alice", &"h".repeat(1_000), PortProtocol::Tcp);
+        m.remember(huge.clone(), 45004, t0);
+        assert_eq!(m.retained_bytes(), 530);
+        assert_eq!(m.len(t0), 2);
+        assert_eq!(m.lookup(&huge, t0), None);
+        assert_eq!(m.lookup(&k1, t0), Some(45000));
+        assert_eq!(m.lookup(&k3, t0), Some(45003));
+    }
+
+    /// Round 15/16 的 `ResumeCommit` v2 依赖约 16 KiB 的代理名；Round 18 没有用
+    /// 「拒绝 >255 字节名字」来修内存，16 KiB 名称的自动端口粘性仍要生效。
+    #[test]
+    fn auto_port_reservation_keeps_16kib_wire_names_sticky() {
+        let r = Registry::unlimited();
+        let user = "resume-special";
+        let name = format!("{user}.long-{}", "x".repeat(16 * 1024));
+        r.remember_auto_assigned_port(user, &name, PortProtocol::Tcp, 48000);
+        assert_eq!(r.auto_port_reservation_count(), 1);
+        assert!(
+            r.auto_port_reservation_bytes() >= name.len() + user.len(),
+            "16 KiB 名称应真的被保留，而不是被长度阈值跳过"
+        );
+        assert_eq!(
+            r.last_auto_assigned_port(user, &name, PortProtocol::Tcp),
+            Some(48000)
+        );
+        r.touch_auto_assigned_port(user, &name, PortProtocol::Tcp);
+        assert_eq!(
+            r.last_auto_assigned_port(user, &name, PortProtocol::Tcp),
+            Some(48000),
+            "16 KiB 名称的提示也要能被 release 路径保活"
         );
     }
 

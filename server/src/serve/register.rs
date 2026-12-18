@@ -1185,6 +1185,7 @@ mod tests {
     use crate::guard::SecurityContext;
     use crate::limits::Limit;
     use crate::pool::CtrlCmd;
+    use crate::registry::AUTO_PORT_RESERVATION_MAX_BYTES;
     use nfrp_common::{
         config::PortRange,
         frp::msg::NewProxy,
@@ -2122,6 +2123,68 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn close_proxy_reuses_auto_assigned_tcp_port() {
         auto_port_sticky_across_close_proxy(PortProtocol::Tcp).await;
+    }
+
+    /// Round 18：长代理名（Round 15/16 `ResumeCommit` v2 测试里已有 ~16 KiB 的名字）
+    /// 不能因为粘性表的内存修复被拒绝。自动端口粘性改由字节预算控制；16 KiB
+    /// 名称仍应正常注册、`CloseProxy` 后保活，并在重注册时拿回原端口。
+    ///
+    /// 这也是「不设 255 字节名字上限」的选择的回归保护：官方 frp 同样没有
+    /// 255 字节的代理名限制，直接拒绝会破坏既有 ResumeCommit v2 用例。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn auto_port_sticky_for_16kib_proxy_name() {
+        let _auto_port_guard = AUTO_PORT_BIND_LOCK.lock().await;
+        let (low, high) = free_auto_port_pair(PortProtocol::Tcp);
+        let registry = Arc::new(Registry::unlimited());
+        let cfg = Arc::new(ServerConfig {
+            bind_addr: "127.0.0.1".into(),
+            allow_ports: nfrp_common::config::parse_port_ranges(&format!("{low}-{high}"))
+                .expect("解析 allowPorts"),
+            ..Default::default()
+        });
+        let client = test_client(&registry, "alice", Limit::unlimited());
+        // filler 占住低位，target（16 KiB 名称）自动分到高位。
+        let filler = register_proxy(&cfg, &registry, &client, &proxy("tcp", "alice.filler", 0))
+            .await
+            .expect("filler 注册");
+        assert_eq!(remote_addr_port(&filler.remote_addr), Some(low));
+        let name = format!("alice.long-{}", "x".repeat(16 * 1024));
+        assert!(name.len() > 255, "前提：名称超过 255 字节");
+        let m = proxy("tcp", &name, 0);
+        let first = register_proxy(&cfg, &registry, &client, &m)
+            .await
+            .expect("16 KiB 代理名应仍可注册（不能因粘性表内存修复被拒绝）");
+        assert_eq!(
+            remote_addr_port(&first.remote_addr),
+            Some(high),
+            "长名 target 应分到高位 {high}"
+        );
+
+        assert!(close_proxy_by_name(&registry, &client, &name));
+        assert!(close_proxy_by_name(&registry, &client, "alice.filler"));
+        assert_eq!(
+            registry.last_auto_assigned_port("alice", &name, PortProtocol::Tcp),
+            Some(high),
+            "16 KiB 名称的粘性提示应保留"
+        );
+        let bytes = registry.auto_port_reservation_bytes();
+        assert!(
+            bytes >= name.len(),
+            "长名提示应真的被保留（当前 {bytes} 字节）"
+        );
+        assert!(
+            bytes <= AUTO_PORT_RESERVATION_MAX_BYTES,
+            "长名提示不能突破字节预算：{bytes} > {AUTO_PORT_RESERVATION_MAX_BYTES}"
+        );
+
+        let second = register_proxy(&cfg, &registry, &client, &m)
+            .await
+            .expect("长名 CloseProxy 后重注册应成功");
+        assert_eq!(
+            second.remote_addr, first.remote_addr,
+            "16 KiB 名称的自动端口粘性仍须生效（应回到高位 {high}）"
+        );
+        assert_eq!(remote_addr_port(&second.remote_addr), Some(high));
     }
 
     /// 自动分配提示只是“提示”：必须按当前的 allowPorts / 角色范围校验，
