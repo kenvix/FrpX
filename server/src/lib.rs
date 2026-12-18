@@ -15,6 +15,9 @@ pub mod api_v2;
 pub mod audit;
 pub mod dashboard;
 pub mod guard;
+// Windows HTTP.sys 请求队列低层 FFI；尚未接入启动流程 / vhost 桥。
+#[cfg(target_os = "windows")]
+pub mod httpsys_ffi;
 pub mod limits;
 pub mod nathole_official;
 pub mod nlink;

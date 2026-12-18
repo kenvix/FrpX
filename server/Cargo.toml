@@ -59,6 +59,19 @@ tokio-rustls = { workspace = true }
 socket2 = { workspace = true }
 tracing = { workspace = true }
 
+# Windows HTTP.sys 请求队列 FFI（`httpsys_ffi` 模块）。仅 Windows 目标引入，
+# 版本与工作区已有 windows-sys 0.61.2 对齐；HttpCreateRequestQueue 需要
+# Win32_Security feature，HTTP 请求/响应结构需要 Win32_System_IO /
+# Win32_Networking_WinSock。该依赖只服务尚未接入启动流程的低层模块。
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "=0.61.2", features = [
+    "Win32_Networking_HttpServer",
+    "Win32_Foundation",
+    "Win32_System_IO",
+    "Win32_Networking_WinSock",
+    "Win32_Security",
+] }
+
 [lib]
 name = "nfrp_server"
 path = "src/lib.rs"
