@@ -6,8 +6,8 @@
 //!
 //! 锁顺序契约：`VhostTable::inner` 的 `RwLock<VhostInner>` 是**唯一**路由表锁。
 //! 读者（`lookup` / `contains_domain` / `conflicting_owners`）只拿读锁，
-//! 每个请求的路由查找可以并发进行；写者（`register` / `remove_proxy` /
-//! `unregister_client`）拿写锁。持锁期间**不**获取任何其它锁（`ClientState`
+//! 每个请求的路由查找可以并发进行；写者（`register` / `register_many` /
+//! `remove_proxy` / `unregister_client`）拿写锁。持锁期间**不**获取任何其它锁（`ClientState`
 //! 的连接池锁、`Registry` 的锁都只在锁外调用），因此不存在与连接计数原子量
 //! 或连接池锁的嵌套关系。调用方也不得在持有其它锁时回调本模块。
 //! 需要失效 HTTP 上游连接池（`super::http::purge_*`）时，也一律在释放路由表
@@ -16,7 +16,7 @@
 //! 不变量：`inner.exact` / `inner.wildcard` 里的空 `Vec` 在注销路径上立即清掉，
 //! map 不堆只增不减的 key；`VhostRoute.client` 恒为服务端握手后持有的
 //! `Arc<ClientState>`，归属判定只用 `Arc::ptr_eq`，绝不读客户端自报字段。
-//! 写者只有 `register` / `remove_proxy` / `unregister_client`，`lookup` /
+//! 写者只有 `register` / `register_many` / `remove_proxy` / `unregister_client`，`lookup` /
 //! `contains_domain` 只读；`routes` 只追加/替换，不原地改字段。
 
 use std::{
@@ -397,6 +397,93 @@ fn choose_candidate(g: &VhostInner, matched: Matched<'_>) -> (Arc<VhostRoute>, S
 }
 
 impl VhostTable {
+    /// 一次注册多条路由：整体成功，否则回滚本次尝试的全部改动。
+    ///
+    /// 多域名 `NewProxy`（`customDomains` + `subdomain`）必须作为一笔事务生效。
+    /// 早先 `register_vhost` 逐域名调用 [`Self::register`]；后续域名冲突时前面
+    /// 已插入的路由留在表里，而 `client.add_proxy` 尚未执行 ⇒ 域名在线却不在
+    /// `ClientState.proxies` 中，既绕过 `maxProxies` / `proxies_active` 记账，
+    /// 也隐藏于 `/api/status`。
+    ///
+    /// 这里在**同一次** `inner` 写锁内注册全部路由：任何一条失败都会按逆序
+    /// 恢复本次触及的域名桶（包括被本次尝试替换掉的原路由）与组轮询游标，
+    /// 使失败等价于从未尝试。成功后才在锁外清掉被替换旧路由的 HTTP 上游池。
+    pub fn register_many(&self, routes: Vec<Arc<VhostRoute>>) -> Result<()> {
+        let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        // 组游标总量很小，整体快照最稳妥：回滚时连同本轮 `prune_group_rr`
+        // 可能删掉的旧游标一起恢复。持写锁期间没有读者能改动它。
+        let group_rr_before: Vec<(VhostGroupKey, u64)> = g
+            .group_rr
+            .iter()
+            .map(|(scope, cursor)| (scope.clone(), cursor.load(Ordering::Relaxed)))
+            .collect();
+        // 每步只快照本次碰到的桶（精确 / 通配 + 域名键），回滚按逆序恢复。
+        let mut undo: Vec<(bool, String, Vec<Arc<VhostRoute>>)> = Vec::with_capacity(routes.len());
+        let mut replaced_all: Vec<Arc<VhostRoute>> = Vec::new();
+        for route in routes {
+            let (wildcard, key) = match route.domain.strip_prefix("*.") {
+                Some(suffix) => (true, suffix.to_string()),
+                None => (false, route.domain.clone()),
+            };
+            let before = if wildcard {
+                g.wildcard.get(&key).cloned().unwrap_or_default()
+            } else {
+                g.exact.get(&key).cloned().unwrap_or_default()
+            };
+            match Self::register_locked(&mut g, route) {
+                Ok(replaced) => {
+                    undo.push((wildcard, key, before));
+                    replaced_all.extend(replaced);
+                }
+                Err(err) => {
+                    // 失败这一步本身也可能在 `entry(...).or_default()` 里新建了
+                    // 空桶后才 bail（尚未调用 `undo.push`）；先把它恢复到调用前，
+                    // 再逆序恢复此前成功的那几步。
+                    let map = if wildcard {
+                        &mut g.wildcard
+                    } else {
+                        &mut g.exact
+                    };
+                    if before.is_empty() {
+                        map.remove(&key);
+                    } else {
+                        map.insert(key, before);
+                    }
+                    for (wildcard, key, before) in undo.into_iter().rev() {
+                        // 空 `Vec` = 本次尝试前这个桶不存在（或为空），
+                        // 回滚时直接删 key，不留下空桶。
+                        let map = if wildcard {
+                            &mut g.wildcard
+                        } else {
+                            &mut g.exact
+                        };
+                        if before.is_empty() {
+                            map.remove(&key);
+                        } else {
+                            map.insert(key, before);
+                        }
+                    }
+                    g.group_rr = group_rr_before
+                        .into_iter()
+                        .map(|(scope, cursor)| (scope, AtomicU64::new(cursor)))
+                        .collect();
+                    drop(g);
+                    return Err(err);
+                }
+            }
+        }
+        drop(g);
+        for old in replaced_all {
+            super::http::purge_route_upstreams(&old);
+        }
+        Ok(())
+    }
+
+    /// 注册单条路由；等价于 [`Self::register_many`] 只传入这一条。
+    pub fn register(&self, route: Arc<VhostRoute>) -> Result<()> {
+        self.register_many(vec![route])
+    }
+
     /// 注册路由；同一域名 + 同一路径前缀冲突时报错（与 frp 行为一致）。
     ///
     /// **"这条路由是不是我的"必须同时比客户端身份，
@@ -426,8 +513,10 @@ impl VhostTable {
     /// `same_client(&b.client, &client) && b.proxy_name == proxy_name`）。
     /// 也就是说"这条代理是不是我的"这个判断，仓库里**已经有一处写对了**，
     /// 只是没铺到 vhost。本函数与下面的 `remove_proxy` 就是把那半截补上。
-    pub fn register(&self, mut route: Arc<VhostRoute>) -> Result<()> {
-        let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
+    fn register_locked(
+        g: &mut VhostInner,
+        mut route: Arc<VhostRoute>,
+    ) -> Result<Vec<Arc<VhostRoute>>> {
         let list = if let Some(suffix) = route.domain.strip_prefix("*.") {
             g.wildcard.entry(suffix.to_string()).or_default()
         } else {
@@ -676,13 +765,7 @@ impl VhostTable {
             g.group_rr.entry(scope).or_insert_with(|| AtomicU64::new(0));
         }
         g.prune_group_rr();
-        drop(g);
-        // 锁外清池：同一代理名 CloseProxy+NewProxy / 直接重发 NewProxy 后，
-        // 旧注册的池项不能被新路由复用（见 `PoolKey` 的说明）。
-        for old in replaced {
-            super::http::purge_route_upstreams(&old);
-        }
-        Ok(())
+        Ok(replaced)
     }
 
     /// 摘掉某一条代理注册的全部路由（客户端主动 `CloseProxy`）。
@@ -1464,6 +1547,135 @@ pub(crate) mod tests {
         let list = { t.inner.read().unwrap().exact.get("x.com").cloned().unwrap() };
         assert_eq!(list.len(), 1, "同一客户端的同名代理重复注册应替换而非堆积");
         assert_eq!(list[0].locations, vec!["/new"]);
+    }
+
+    /// Round 22 security finding #1：`register_many` 必须原子：后续域名冲突时
+    /// 回滚本次已插入的精确 / 通配路由，且不碰别人的原路由。
+    ///
+    /// 旧 `register_vhost` 逐域名调用 `register`，后续域名冲突时前面的路由
+    /// 留在表里在线可用，却因 `client.add_proxy` 尚未执行而不计入 maxProxies。
+    #[test]
+    fn register_many_rolls_back_all_inserted_routes_on_conflict() {
+        let t = VhostTable::default();
+        let victim = dummy_client("victim");
+        let me = dummy_client("me");
+        t.register(route_of(&victim, "victim-web", "occupied.example", &["/"]))
+            .expect("先占住 occupied.example");
+
+        let err = t
+            .register_many(vec![
+                route_of(&me, "squat", "squat.example", &["/"]),
+                route_of(&me, "wild", "*.wild.example", &["/"]),
+                route_of(&me, "squat", "occupied.example", &["/"]),
+            ])
+            .expect_err("后续域名冲突，整批必须失败");
+        assert!(err.to_string().contains("已被占用"), "{err}");
+        assert!(
+            t.lookup("squat.example", "/", None, VhostKind::Http)
+                .is_none(),
+            "先插入的精确域名必须回滚，不能成为孤儿路由"
+        );
+        assert!(
+            t.lookup("a.wild.example", "/", None, VhostKind::Http)
+                .is_none(),
+            "先插入的通配域名也必须回滚"
+        );
+        // 冲突域名仍是原占用者，且表里没有空桶残留。
+        let (hit, _) = t
+            .lookup("occupied.example", "/", None, VhostKind::Http)
+            .expect("原路由仍在");
+        assert!(Arc::ptr_eq(&hit.client, &victim));
+        let g = t.inner.read().unwrap();
+        assert!(!g.exact.contains_key("squat.example"), "不得留下空桶");
+        assert!(!g.wildcard.contains_key("wild.example"), "不得留下空桶");
+    }
+
+    /// 回滚不能简单调用 `remove_proxy(client, proxy_name)`：本次尝试若已替换
+    /// 同一客户端的同名旧路由，失败后必须恢复旧路由原来的内容。
+    #[test]
+    fn register_many_rollback_restores_replaced_same_owner_route() {
+        let t = VhostTable::default();
+        let me = dummy_client("me");
+        let other = dummy_client("other");
+        t.register(route_of(&me, "same", "x.com", &["/old"]))
+            .unwrap();
+        t.register(route_of(&other, "taken", "taken.com", &["/"]))
+            .unwrap();
+
+        let err = t
+            .register_many(vec![
+                // 与已有同 owner + 同 proxy_name：会替换掉 /old 那条。
+                route_of(&me, "same", "x.com", &["/new"]),
+                route_of(&me, "same", "taken.com", &["/"]),
+            ])
+            .expect_err("第二条冲突");
+        assert!(err.to_string().contains("已被占用"), "{err}");
+
+        let list = {
+            t.inner
+                .read()
+                .unwrap()
+                .exact
+                .get("x.com")
+                .cloned()
+                .expect("x.com 桶")
+        };
+        assert_eq!(list.len(), 1, "原有路由必须恢复且不重复");
+        assert_eq!(list[0].locations, vec!["/old"], "被替换前的旧路由必须恢复");
+        assert!(t.lookup("x.com", "/old", None, VhostKind::Http).is_some());
+        assert!(
+            t.lookup("x.com", "/new", None, VhostKind::Http).is_none(),
+            "失败的 /new 不能残留"
+        );
+        assert!(Arc::ptr_eq(&list[0].client, &me));
+        // 只回滚本次尝试，原占用者不受影响。
+        assert!(t.lookup("taken.com", "/", None, VhostKind::Http).is_some());
+    }
+
+    /// 加入已有 vhost 组也是本次尝试的改动：后续域名失败时成员必须撤回，
+    /// 本次新建组的轮询游标也不能残留。
+    #[test]
+    fn register_many_rollback_withdraws_group_members_and_cursors() {
+        let t = VhostTable::default();
+        let me = dummy_client("me");
+        let other = dummy_client("other");
+        let mut existing = route_of(&me, "member-a", "group.example", &["/"]);
+        {
+            let r = Arc::get_mut(&mut existing).unwrap();
+            r.group = "g".into();
+            r.group_key = "secret".into();
+        }
+        t.register(existing).expect("首个组成员");
+        t.register(route_of(&other, "taken", "taken.example", &["/"]))
+            .unwrap();
+        let rr_before = t.inner.read().unwrap().group_rr.len();
+
+        let mut joining = route_of(&me, "member-b", "group.example", &["/"]);
+        {
+            let r = Arc::get_mut(&mut joining).unwrap();
+            r.group = "g".into();
+            r.group_key = "secret".into();
+        }
+        let mut fresh_group = route_of(&me, "fresh", "fresh.example", &["/"]);
+        {
+            let r = Arc::get_mut(&mut fresh_group).unwrap();
+            r.group = "g2".into();
+            r.group_key = "secret".into();
+        }
+        let err = t
+            .register_many(vec![
+                joining,
+                fresh_group,
+                route_of(&me, "clash", "taken.example", &["/"]),
+            ])
+            .expect_err("第三条冲突");
+        assert!(err.to_string().contains("已被占用"), "{err}");
+
+        let g = t.inner.read().unwrap();
+        let members = g.exact.get("group.example").expect("原组域名桶");
+        assert_eq!(members.len(), 1, "本次加入的组成员必须撤回");
+        assert_eq!(members[0].proxy_name, "member-a");
+        assert_eq!(g.group_rr.len(), rr_before, "新建组的轮询游标不得残留");
     }
 
     // ------------------------------------------------------------------

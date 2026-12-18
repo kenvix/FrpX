@@ -360,6 +360,7 @@ pub(crate) async fn register_proxy_with_resume_port(
                     &m.proxy_name,
                 );
             }
+            registry.forget_nlink_rate_bucket(&client.user, &m.proxy_name);
             anyhow::bail!("客户端已停止或已被替换，代理注册已回滚");
         }
         client.set_proxy_registration(&m.proxy_name, addr.clone(), signature);
@@ -404,6 +405,10 @@ fn close_proxy_by_name_with_teardown(
     let port = client.stop_proxy(name);
     registry.metrics().proxies_active.dec();
     let teardown = port.and_then(|port| registry.release_port_teardown(proto, port, client, name));
+    // Round 22 Finding 2：关闭后立即丢弃该 user + proxy 的 NLink 限流桶。
+    // 同名代理重新注册视为新的限流周期（与官方按 Proxy 对象创建限流器的
+    // 生命周期一致）；漏调时由 5s sweep / LRU 上限兜底。
+    registry.forget_nlink_rate_bucket(&client.user, name);
     (true, teardown)
 }
 
@@ -469,6 +474,41 @@ async fn register_tcp(
     };
     let mut reuse_auto_port = requested_port != 0 && !explicit_port;
     let mut tried: Vec<u16> = Vec::new();
+    // Round 22：`remotePort = 0` 的非空 group 成员应先复用同组已有端口。
+    //
+    // 官方 frp 的 TCP group 以组名为键：首成员拿到端口后记录 `realPort`，
+    // 后续成员即使仍发 `remotePort = 0` 也直接加入同一个 `TCPGroup`，共享
+    // 这个真实端口。本实现的端口组按 `(proto, port)` 存放；不先反查的话，
+    // 第二个成员会跳过已占用端口去 `pick_free_allowed_port` —— 窄
+    // `allowPorts` 下直接 "no available port"，不限制时则把同组拆到两个
+    // 端口上（每个端口只到达一个后端）。
+    //
+    // 只复用同租户、同组名、仍有成员且仍在当前允许范围内的端口组；命中后
+    // 成员已加入该组（与随后 `reserve_port` 的 `Joined` 同一语义）。组名
+    // 存在但 `group_key` 不符时保留 reserve_port 的冲突错误；没有可用同组
+    // （组已释放 / 不在当前范围，例如热重载收窄 allowPorts）则返回 None，
+    // 照常走下面的自动分配。
+    let mut prejoined: Option<(u16, PortClaim)> = None;
+    if !explicit_port && !m.group.is_empty() {
+        match registry.join_existing_tcp_group(
+            &m.group,
+            &m.group_key,
+            &m.proxy_name,
+            client.clone(),
+            auto_ports.as_deref(),
+            (requested_port != 0).then_some(requested_port),
+        ) {
+            Ok(Some((port, claim))) => {
+                requested_port = port;
+                prejoined = Some((port, claim));
+                // 同组端口已经固定：监听器失败时不能再偷偷回退到另一个
+                // 自动端口，否则又把一个组拆成两个端口。
+                reuse_auto_port = false;
+            }
+            Ok(None) => {}
+            Err(e) => return Err(resource_conflict(anyhow!("{e}"))),
+        }
+    }
     loop {
         let remote_port = if requested_port == 0 {
             let candidate = registry
@@ -482,33 +522,36 @@ async fn register_tcp(
         // 但 `Joined` 只代表进了成员表：`Fresh` 成员还在 bind（甚至已经失败）
         // 时 `handle` 仍为 `None`，这时加入的成员必须自己补 bind；否则
         // `Fresh` 失败后组里只剩没有监听器的 `Joined` 成员（详见下方）。
-        let claim = match registry.reserve_port(
-            PortProtocol::Tcp,
-            remote_port,
-            &m.group,
-            &m.group_key,
-            &m.proxy_name,
-            client.clone(),
-        ) {
-            Ok(c) => c,
-            Err(e) => {
-                if requested_port == 0 && tried.len() < 32 {
-                    tried.push(remote_port);
-                    continue;
+        let claim = match prejoined.take() {
+            Some((port, claim)) if port == remote_port => claim,
+            _ => match registry.reserve_port(
+                PortProtocol::Tcp,
+                remote_port,
+                &m.group,
+                &m.group_key,
+                &m.proxy_name,
+                client.clone(),
+            ) {
+                Ok(c) => c,
+                Err(e) => {
+                    if requested_port == 0 && tried.len() < 32 {
+                        tried.push(remote_port);
+                        continue;
+                    }
+                    if reuse_auto_port {
+                        debug!(
+                            proxy = %m.proxy_name,
+                            port = remote_port,
+                            "重注册复用的自动端口已被占用，退回重新分配：{e}"
+                        );
+                        tried.push(remote_port);
+                        requested_port = 0;
+                        reuse_auto_port = false;
+                        continue;
+                    }
+                    return Err(resource_conflict(anyhow!("{e}")));
                 }
-                if reuse_auto_port {
-                    debug!(
-                        proxy = %m.proxy_name,
-                        port = remote_port,
-                        "重注册复用的自动端口已被占用，退回重新分配：{e}"
-                    );
-                    tried.push(remote_port);
-                    requested_port = 0;
-                    reuse_auto_port = false;
-                    continue;
-                }
-                return Err(resource_conflict(anyhow!("{e}")));
-            }
+            },
         };
 
         // `Joined` 不能直接当“监听器已在运行”：`PortGroup` 在 `reserve_port`
@@ -1052,9 +1095,10 @@ async fn register_vhost(
     };
     // 长前缀优先匹配（frp 的路由优先级规则）
     locations.sort_by_key(|a| std::cmp::Reverse(a.len()));
-    for domain in &domains {
-        table
-            .register(Arc::new(VhostRoute {
+    let routes: Vec<Arc<VhostRoute>> = domains
+        .iter()
+        .map(|domain| {
+            Arc::new(VhostRoute {
                 proxy_name: m.proxy_name.clone(),
                 client: client.clone(),
                 domain: domain.clone(),
@@ -1071,9 +1115,13 @@ async fn register_vhost(
                 group: m.group.clone(),
                 group_key: m.group_key.clone(),
                 pool_epoch: std::sync::atomic::AtomicU64::new(0),
-            }))
-            .map_err(resource_conflict)?;
-    }
+            })
+        })
+        .collect();
+    // 多域名必须整体生效：任一路由注册失败时由 `register_many` 回滚本次已插入
+    // 的其它域名，否则这些路由会在线服务却未进 `ClientState.proxies`（绕过
+    // maxProxies、proxies_active 不计、/api/status 看不到）。
+    table.register_many(routes).map_err(resource_conflict)?;
     client.add_proxy(m.proxy_name.clone(), None, slot);
     // vhost（http / https / tcpmux）此前**既没记类型，也没记
     // 加密/压缩标志** —— tcp / stcp / xtcp 都记了，只有这三条漏了。
@@ -1677,6 +1725,48 @@ mod tests {
         close_proxy_by_name(&registry, &server_client, "bw-client");
     }
 
+    /// Round 22 Finding 2：CloseProxy / 面板移除 / 对账回收共用的
+    /// `close_proxy_by_name` 必须立刻丢掉该 user + proxy 的 NLink 限流桶。
+    #[test]
+    fn close_proxy_by_name_forgets_nlink_rate_bucket() {
+        use nfrp_common::nlink::ratelimit::RateLimitRule;
+        use nfrp_common::nlink::ServerNLinkConfig;
+
+        let registry = Arc::new(Registry::unlimited());
+        let client = test_client(&registry, "alice", Limit::unlimited());
+        let slot = client.reserve_proxy().expect("代理名额");
+        client.add_proxy("alice.web".into(), None, slot);
+        let cfg = ServerConfig {
+            nlink: ServerNLinkConfig {
+                enable: true,
+                features: vec!["rate-limit".into()],
+                limits: vec![RateLimitRule {
+                    user: "*".into(),
+                    proxy: "*".into(),
+                    rate: 1000,
+                    burst: 1000,
+                }],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        registry.set_nlink(Arc::new(crate::nlink::NLinkRuntime::from_config(&cfg, "s")));
+        let rt = registry.nlink();
+        assert!(rt.rate_limit_enabled());
+        assert!(rt
+            .limiter
+            .acquire_at("alice", "alice.web", 1000, Instant::now())
+            .is_zero());
+        assert_eq!(rt.limiter.bucket_count(), 1);
+
+        assert!(close_proxy_by_name(&registry, &client, "alice.web"));
+        assert_eq!(
+            rt.limiter.bucket_count(),
+            0,
+            "CloseProxy 路径应立即释放该代理的 NLink 限流桶"
+        );
+    }
+
     #[test]
     fn accept_backoff_grows_and_caps() {
         assert_eq!(accept_backoff(1), Duration::from_millis(5));
@@ -1850,6 +1940,123 @@ mod tests {
             "{err}"
         );
         assert_eq!(client.proxy_count(), 0);
+    }
+
+    /// Round 22 security finding #1：多域名 `NewProxy` 必须原子注册。
+    ///
+    /// 旧实现逐域名 `table.register`，后一个域名冲突时前面已插入的路由不会
+    /// 回滚；`client.add_proxy` 又只在循环之后调用 ⇒ 这些域名在线可用，但不在
+    /// `ClientState.proxies` 里，绕过 `maxProxies` 且 `/api/status` 不可见。
+    ///
+    /// 这里走真实 `register_proxy` + 已挂载的 `VhostTable`：客户端 A 占住
+    /// `occupied.example`，客户端 B 在 `max_proxies_per_client = 1` 下反复用
+    /// 新的首域名 + 冲突的第二域名注册。每次失败后首域名都不得仍可路由，
+    /// 且 B 的配额必须完好，之后仍能成功注册一条代理。
+    #[tokio::test]
+    async fn vhost_multi_domain_conflict_rolls_back_and_keeps_max_proxies_accounted() {
+        let registry = Arc::new(Registry::new(crate::registry::ServerLimits {
+            max_proxies_per_client: 1,
+            ..Default::default()
+        }));
+        registry.attach_vhosts(Arc::new(crate::vhost::VhostTable::default()));
+        let table = registry.vhosts().expect("vhost 表");
+        let cfg = vhost_config(18080, "frp.example.com");
+        let metrics = registry.metrics();
+
+        let owner = test_client(&registry, "alice", Limit::unlimited());
+        register_proxy(
+            &cfg,
+            &registry,
+            &owner,
+            &http_proxy("owner", &["occupied.example"], ""),
+        )
+        .await
+        .expect("A 先占用 occupied.example");
+        metrics.proxies_total.inc();
+        metrics.proxies_active.inc();
+        let active_after_owner = metrics.proxies_active.get();
+        assert_eq!(owner.proxy_count(), 1);
+
+        let squat = test_client(&registry, "bob", Limit::unlimited());
+        let mut squatted = Vec::new();
+        for attempt in 0..3 {
+            let first = format!("squat-{attempt}.example");
+            let err = register_proxy(
+                &cfg,
+                &registry,
+                &squat,
+                &http_proxy(
+                    &format!("squat-{attempt}"),
+                    &[first.as_str(), "occupied.example"],
+                    "",
+                ),
+            )
+            .await
+            .expect_err("第二个域名冲突，整条 NewProxy 必须失败");
+            assert!(err.to_string().contains("已被占用"), "{err}");
+
+            // 关键回归：前面的域名没有成为在线但未记账的孤儿路由。
+            assert!(
+                table
+                    .lookup(&first, "/", None, crate::vhost::VhostKind::Http,)
+                    .is_none(),
+                "attempt {attempt}: 冲突失败后 {first} 不得仍可路由"
+            );
+            assert_eq!(
+                squat.proxy_count(),
+                0,
+                "attempt {attempt}: 失败尝试不得留下代理记录"
+            );
+            assert_eq!(
+                metrics.proxies_active.get(),
+                active_after_owner,
+                "attempt {attempt}: 失败尝试不得改变 proxies_active"
+            );
+            squatted.push(first);
+        }
+
+        // 失败尝试不能偷偷花掉 B 的 maxProxies=1 名额：现在再注册应成功。
+        let out = register_proxy(
+            &cfg,
+            &registry,
+            &squat,
+            &http_proxy("real", &["real.example"], ""),
+        )
+        .await
+        .expect("失败尝试后 B 仍应有 1 个可用代理名额");
+        assert!(
+            out.remote_addr.contains("real.example"),
+            "{}",
+            out.remote_addr
+        );
+        metrics.proxies_total.inc();
+        metrics.proxies_active.inc();
+        assert_eq!(squat.proxy_count(), 1);
+        assert!(table
+            .lookup("real.example", "/", None, crate::vhost::VhostKind::Http)
+            .is_some());
+        for domain in &squatted {
+            assert!(
+                table
+                    .lookup(domain, "/", None, crate::vhost::VhostKind::Http)
+                    .is_none(),
+                "成功注册另一条代理后，旧失败尝试的孤儿域名 {domain} 仍不得出现"
+            );
+        }
+
+        // 配额确实按 1 生效：B 再注册第二条代理必须被拒且不留下路由。
+        let err = register_proxy(
+            &cfg,
+            &registry,
+            &squat,
+            &http_proxy("extra", &["extra.example"], ""),
+        )
+        .await
+        .expect_err("max_proxies_per_client = 1 必须拦住第二条代理");
+        assert!(err.to_string().contains("代理数量已达上限"), "{err}");
+        assert!(table
+            .lookup("extra.example", "/", None, crate::vhost::VhostKind::Http)
+            .is_none());
     }
 
     // ---- Round 14：NLink 续传复用的数据面失效 ----
@@ -2959,5 +3166,246 @@ mod tests {
             let _ = handle.await;
         }
         assert!(registry.reserved_ports().is_empty());
+    }
+
+    // ---- Round 22 finding 1：TCP group + remotePort = 0 共享自动分配端口 ----
+
+    fn auto_group_tcp_proxy(name: &str, key: &str) -> NewProxy {
+        NewProxy {
+            proxy_name: name.into(),
+            proxy_type: "tcp".into(),
+            remote_port: 0,
+            group: "grp".into(),
+            group_key: key.into(),
+            ..Default::default()
+        }
+    }
+
+    async fn release_group_test_clients(registry: &Registry, clients: &[&Arc<ClientState>]) {
+        let mut teardown = Vec::new();
+        for client in clients {
+            teardown.extend(registry.release_ports_of_teardown(client));
+        }
+        for handle in teardown {
+            let _ = handle.await;
+        }
+        assert!(
+            registry.reserved_ports().is_empty(),
+            "收尾后不应残留端口占位：{:?}",
+            registry.reserved_ports()
+        );
+    }
+
+    /// Round 22 finding 1：窄 `allowPorts`（只允许一个端口）下，两个
+    /// `remotePort = 0` 的同组 TCP 成员必须都注册成功并落在同一个端口上。
+    ///
+    /// 旧实现：首成员占用唯一允许端口 P；第二成员仍从 `pick_free_allowed_port`
+    /// 选端口，P 已被占 ⇒ 直接 `no available port`（官方会复用 P）。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn auto_port_tcp_group_shares_the_only_allowed_port() {
+        let _auto_port_guard = AUTO_PORT_BIND_LOCK.lock().await;
+        let (port, _) = free_auto_port_pair(PortProtocol::Tcp);
+        let cfg = bound_config(&port.to_string());
+        let registry = Arc::new(Registry::unlimited());
+        let a = test_client_with_run(&registry, "alice", "run-group-auto-a", Limit::unlimited());
+        let b = test_client_with_run(&registry, "alice", "run-group-auto-b", Limit::unlimited());
+
+        let first = register_proxy(&cfg, &registry, &a, &auto_group_tcp_proxy("ga", "k"))
+            .await
+            .expect("首成员应自动分配到唯一允许端口");
+        assert_eq!(first.remote_addr, format!("127.0.0.1:{port}"));
+        assert_eq!(registry.backend_count(PortProtocol::Tcp, port), 1);
+        assert_eq!(registry.reserved_ports(), vec![port]);
+
+        let second = register_proxy(&cfg, &registry, &b, &auto_group_tcp_proxy("gb", "k"))
+            .await
+            .expect("同组第二成员必须复用唯一允许端口，而不是报 no available port");
+        assert_eq!(
+            second.remote_addr,
+            format!("127.0.0.1:{port}"),
+            "同组第二成员应复用首成员的端口"
+        );
+        assert_eq!(
+            registry.reserved_ports(),
+            vec![port],
+            "同组只能占用一个端口（不能偷偷另分端口）"
+        );
+        assert_eq!(
+            registry.backend_count(PortProtocol::Tcp, port),
+            2,
+            "两个成员必须进入同一个端口组的后端表"
+        );
+        assert!(a.has_proxy("ga") && b.has_proxy("gb"));
+        assert!(registry.has_listener(PortProtocol::Tcp, port, &a, "ga"));
+        assert!(registry.has_listener(PortProtocol::Tcp, port, &b, "gb"));
+
+        // 轮询取两次应覆盖两个成员：同组共享而不是各自另开端口组。
+        let mut names: Vec<String> = (0..2)
+            .map(|_| {
+                registry
+                    .pick(PortProtocol::Tcp, port)
+                    .expect("端口组应有两个后端")
+                    .proxy_name
+            })
+            .collect();
+        names.sort();
+        assert_eq!(names, vec!["ga".to_string(), "gb".to_string()]);
+
+        release_group_test_clients(&registry, &[&a, &b]).await;
+    }
+
+    /// Round 22 finding 1（未配置 `allowPorts`）：两个 `remotePort = 0` 的
+    /// 同组成员必须拿到同一个自动分配端口。
+    ///
+    /// 旧实现会分别自动分到相邻的两个端口（例如 1024、1025），于是同一组
+    /// 的流量被拆到两个监听器上，一个端口只能到达一个后端（官方两个成员
+    /// 共享同一个 `realPort`）。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn auto_port_tcp_group_without_allow_ports_shares_one_port() {
+        let _auto_port_guard = AUTO_PORT_BIND_LOCK.lock().await;
+        let cfg = Arc::new(ServerConfig {
+            bind_addr: "127.0.0.1".into(),
+            ..Default::default()
+        });
+        assert!(
+            cfg.allow_ports.is_empty(),
+            "前提：未配置 allowPorts（空 = 不限制）"
+        );
+        let registry = Arc::new(Registry::unlimited());
+        let a = test_client_with_run(
+            &registry,
+            "alice",
+            "run-group-noallow-a",
+            Limit::unlimited(),
+        );
+        let b = test_client_with_run(
+            &registry,
+            "alice",
+            "run-group-noallow-b",
+            Limit::unlimited(),
+        );
+
+        let first = register_proxy(&cfg, &registry, &a, &auto_group_tcp_proxy("ga", "k"))
+            .await
+            .expect("首成员应自动分配到空闲端口");
+        let port = remote_addr_port(&first.remote_addr).expect("首成员 remote_addr 应带端口");
+        assert_eq!(first.remote_addr, format!("127.0.0.1:{port}"));
+
+        let second = register_proxy(&cfg, &registry, &b, &auto_group_tcp_proxy("gb", "k"))
+            .await
+            .expect("第二成员应复用同组端口");
+        assert_eq!(
+            remote_addr_port(&second.remote_addr),
+            Some(port),
+            "未配置 allowPorts 时两个同组成员也必须共用同一端口：first={} second={}",
+            first.remote_addr,
+            second.remote_addr
+        );
+        assert_eq!(registry.reserved_ports(), vec![port]);
+        assert_eq!(registry.backend_count(PortProtocol::Tcp, port), 2);
+
+        release_group_test_clients(&registry, &[&a, &b]).await;
+    }
+
+    /// Round 22 finding 1：同组但 `group_key` 不匹配的自动端口成员必须被拒，
+    /// 且不能悄悄再分配一个端口另起同名组（旧实现会 success，把同一组拆成
+    /// 两个端口，group_key 校验实际上被绕过）。
+    ///
+    /// 这里用未配置 `allowPorts` 的配置 + 给首成员一个自动端口提示来固定
+    /// 端口：旧实现下第二成员会分到 1024 并成功（若 P != 1024），修复后应
+    /// 返回与显式端口冲突相同的 `reserve_port` 文案。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn auto_port_tcp_group_wrong_key_is_rejected_without_new_port() {
+        let _auto_port_guard = AUTO_PORT_BIND_LOCK.lock().await;
+        let (port, _) = free_auto_port_pair(PortProtocol::Tcp);
+        let cfg = Arc::new(ServerConfig {
+            bind_addr: "127.0.0.1".into(),
+            ..Default::default()
+        });
+        assert!(cfg.allow_ports.is_empty());
+        let registry = Arc::new(Registry::unlimited());
+        // 让首成员的自动端口落到确定的空闲端口 P（等价于它上次自动分配过 P）。
+        registry.remember_auto_assigned_port("alice", "ga", PortProtocol::Tcp, port);
+        let a = test_client_with_run(&registry, "alice", "run-group-key-a", Limit::unlimited());
+        let b = test_client_with_run(&registry, "alice", "run-group-key-b", Limit::unlimited());
+        let c = test_client_with_run(&registry, "alice", "run-group-key-c", Limit::unlimited());
+
+        let first = register_proxy(&cfg, &registry, &a, &auto_group_tcp_proxy("ga", "k"))
+            .await
+            .expect("首成员应自动分配到提示端口");
+        assert_eq!(first.remote_addr, format!("127.0.0.1:{port}"));
+
+        let err = register_proxy(
+            &cfg,
+            &registry,
+            &b,
+            &auto_group_tcp_proxy("gb", "wrong-key"),
+        )
+        .await
+        .expect_err("同组 group_key 不一致的自动端口成员必须被拒");
+        assert!(
+            err.to_string().contains("已被占用"),
+            "应保留端口冲突 / group_key 校验错误，实际：{err}"
+        );
+        assert!(
+            err.to_string().contains(&port.to_string()),
+            "错误应指出冲突的是哪个端口，实际：{err}"
+        );
+        assert_eq!(registry.backend_count(PortProtocol::Tcp, port), 1);
+        assert_eq!(
+            registry.reserved_ports(),
+            vec![port],
+            "错 key 不能另分新端口（否则同名组被拆成两个端口）"
+        );
+        assert_eq!(b.proxy_count(), 0, "被拒成员不得留下代理记录");
+        assert_eq!(
+            registry.last_auto_assigned_port("alice", "gb", PortProtocol::Tcp),
+            None,
+            "被拒的自动端口注册不应记下粘性提示"
+        );
+
+        // 错误 key 的尝试不能污染组：正确 key 的成员仍加入原端口。
+        let third = register_proxy(&cfg, &registry, &c, &auto_group_tcp_proxy("gc", "k"))
+            .await
+            .expect("正确 key 的成员应能加入原组");
+        assert_eq!(third.remote_addr, format!("127.0.0.1:{port}"));
+        assert_eq!(registry.backend_count(PortProtocol::Tcp, port), 2);
+
+        release_group_test_clients(&registry, &[&a, &b, &c]).await;
+    }
+
+    /// Round 22 finding 1（当前限制校验）：已有组端口若已不在当前允许的
+    /// `allowPorts` 范围内，不能被"复用"绕过限制；应回退正常自动分配。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn auto_port_tcp_group_port_outside_current_allow_ports_falls_back_to_auto() {
+        let _auto_port_guard = AUTO_PORT_BIND_LOCK.lock().await;
+        let (low, high) = free_auto_port_pair(PortProtocol::Tcp);
+        let registry = Arc::new(Registry::unlimited());
+        let a = test_client_with_run(&registry, "alice", "run-group-range-a", Limit::unlimited());
+        let b = test_client_with_run(&registry, "alice", "run-group-range-b", Limit::unlimited());
+
+        // 旧配置允许 low-high：首成员用显式 low 建组。
+        let wide = bound_config(&format!("{low}-{high}"));
+        let first = register_proxy(&wide, &registry, &a, &group_tcp_proxy("ga", low))
+            .await
+            .expect("首成员用显式 low 建组");
+        assert_eq!(first.remote_addr, format!("127.0.0.1:{low}"));
+        assert_eq!(registry.backend_count(PortProtocol::Tcp, low), 1);
+
+        // 配置热重载收窄到只允许 high：同组自动端口成员不能沿用范围外 low。
+        let narrow = bound_config(&high.to_string());
+        let second = register_proxy(&narrow, &registry, &b, &auto_group_tcp_proxy("gb", "k"))
+            .await
+            .expect("旧组端口不在当前允许范围时应回退正常自动分配");
+        assert_eq!(
+            second.remote_addr,
+            format!("127.0.0.1:{high}"),
+            "不应复用 allowPorts 范围外的旧组端口 low={low}"
+        );
+        assert_eq!(registry.backend_count(PortProtocol::Tcp, low), 1);
+        assert_eq!(registry.backend_count(PortProtocol::Tcp, high), 1);
+        assert_eq!(registry.reserved_ports(), vec![low, high]);
+
+        release_group_test_clients(&registry, &[&a, &b]).await;
     }
 }
