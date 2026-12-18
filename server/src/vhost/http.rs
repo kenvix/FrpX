@@ -6316,10 +6316,7 @@ mod tests {
         let reader = tokio::spawn(async move {
             let mut got = Vec::new();
             let mut buf = [0u8; 4096];
-            loop {
-                let Ok(n) = up_cli_r.read(&mut buf).await else {
-                    break;
-                };
+            while let Ok(n) = up_cli_r.read(&mut buf).await {
                 if n == 0 {
                     break;
                 }

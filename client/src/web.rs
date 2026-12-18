@@ -390,7 +390,7 @@ pub async fn run_with_tls(listener: TcpListener, hub: Arc<Hub>, tls: Option<TlsA
     // 与 server 面板同口径：只看**实际 bind** 的地址；取不到时退回配置值。
     let loopback_only = match addr {
         Some(a) => a.ip().is_loopback(),
-        None => nfrp_common::util::is_loopback_addr(&hub.cfg.web_server.effective_addr()),
+        None => nfrp_common::util::is_loopback_addr(hub.cfg.web_server.effective_addr()),
     };
     let binding = PanelBinding {
         scheme: if secure { "https" } else { "http" },

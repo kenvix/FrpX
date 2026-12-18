@@ -1567,7 +1567,6 @@ mod tests {
             let mut rb = ReadBuf::new(&mut buf);
             let r = Pin::new(&mut ws).poll_read(&mut cx, &mut rb);
             let filled = rb.filled().to_vec();
-            drop(rb);
             let pending = ws.pending_write_bytes();
             max_pending = max_pending.max(pending);
             assert!(
