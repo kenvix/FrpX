@@ -399,6 +399,41 @@ impl Bridge {
                     bail!("上游 {} 在返回任何响应之前就关闭了连接", self.local_addr);
                 };
                 let r = HeadParts::parse(&resp_lines)?;
+
+                // **上游响应 framing 校验**（Round 23 client-plugins-web finding2）。
+                //
+                // 服务端 `vhost/http.rs` 早就用 `validate_response_framing` 拒绝
+                // 重复 CL / CL+TE / 不支持的 TE；客户端桥接此前只校验了请求侧，
+                // 解析完响应头就把上游的 framing 原样透传。而 NFrp 自己按
+                // `body_length()`（只取第一个 CL）或 `is_chunked` 读正文 ——
+                // 访客与 NFrp 对响应边界的理解可能不同 ⇒ 响应走私 / 连接去同步。
+                //
+                // 必须**在写这份响应头之前**校验（也在剥逐跳头之前，否则
+                // `Connection` 点名的头已经被剥掉，判据看到的不是原始报头）。
+                // 失败关闭：回 502 + Connection: close，与 server 路径一致。
+                // （1xx/204/304 本来就没有正文，helper 会放行。）
+                if let Err(why) = nfrp_common::http_relay::validate_response_framing(&r) {
+                    debug!(
+                        proxy = %ctx.proxy_name,
+                        "上游响应 framing 非法，拒绝转发并回 502：{why}"
+                    );
+                    let body = format!("上游返回的响应报头不合法（framing 走私风险）：{why}\n");
+                    io.stream
+                        .write_all(
+                            format!(
+                                "HTTP/1.1 502 Bad Gateway\r\n\
+                                 Content-Type: text/plain; charset=utf-8\r\n\
+                                 Content-Length: {}\r\n\
+                                 Connection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                            .as_bytes(),
+                        )
+                        .await?;
+                    io.stream.flush().await?;
+                    return Ok(());
+                }
+
                 let code = r.start_token(1).unwrap_or("");
                 // 1xx 中间响应（103 Early Hints / 102 Processing）不是最终
                 // 响应：原样转给客户端后继续等同一上游的下一份响应头。
@@ -1719,6 +1754,150 @@ mod tests {
         let resp = String::from_utf8(out).unwrap();
         assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"), "{resp}");
         assert!(resp.ends_with("ok"), "响应体要原样搬回来：{resp}");
+    }
+
+    /// Round 23 client-plugins-web finding2：上游响应 framing 非法时，必须在
+    /// 转发响应头之前回 502 并关连接，不能把冲突的 CL / TE 原样透传给访客。
+    ///
+    /// 回归前这里直接 `HeadParts::parse` 后就 `to_bytes()` 转发：NFrp 按
+    /// `body_length()`（只取第一个 CL）读正文，访客却同时收到两个 CL 或
+    /// CL+TE —— 两边对响应边界的理解分叉，就是响应走私 / 连接去同步。
+    ///
+    /// 三类都覆盖：重复 CL（CL.CL）、CL+TE、不支持的 TE（未知 token /
+    /// chunked 不是最后一个）。访客请求特意用 `Connection: keep-alive`，
+    /// 以验证 502 不只是写了 `Connection: close`，而且确实收尾关连接。
+    #[tokio::test]
+    async fn 上游响应_framing_非法时回_502_且不透传冲突头() {
+        for (name, reply) in [
+            (
+                "重复 Content-Length",
+                &b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 10\r\n\
+                   Connection: close\r\n\r\nHELLO"[..],
+            ),
+            (
+                "Content-Length + Transfer-Encoding",
+                &b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\
+                   Connection: close\r\n\r\n5\r\nHELLO\r\n0\r\n\r\n"[..],
+            ),
+            (
+                "未知 Transfer-Encoding",
+                &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: xchunked\r\n\
+                   Connection: close\r\n\r\n5\r\nHELLO\r\n0\r\n\r\n"[..],
+            ),
+            (
+                "chunked 后还有别的编码",
+                &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked, gzip\r\n\
+                   Connection: close\r\n\r\n5\r\nHELLO\r\n0\r\n\r\n"[..],
+            ),
+        ] {
+            let (up, got) = fake_upstream(reply).await;
+            let b = Bridge::http2http(cfg_to(up)).unwrap();
+            let (out, r) = drive(
+                b,
+                b"GET /one HTTP/1.1\r\nHost: x\r\nConnection: keep-alive\r\n\r\n",
+            )
+            .await;
+            r.unwrap_or_else(|e| {
+                panic!("{name}: 非法响应应回 502 后正常收尾，不能把错误上抛：{e:#}")
+            });
+
+            let text =
+                String::from_utf8(out).unwrap_or_else(|_| panic!("{name}: 502 响应不是 UTF-8"));
+            let (head, body) = text
+                .split_once("\r\n\r\n")
+                .unwrap_or_else(|| panic!("{name}: 502 响应头不完整：{text:?}"));
+            let low = head.to_ascii_lowercase();
+
+            assert!(
+                head.starts_with("HTTP/1.1 502 Bad Gateway\r\n"),
+                "{name}: 必须在转发上游响应头之前回 502，实际：{head:?}"
+            );
+            // 访客只能看到 502 自己的一条 CL，不能看到上游那两条冲突的 CL 或 TE。
+            let cl: Vec<&str> = low
+                .lines()
+                .filter_map(|l| l.strip_prefix("content-length:"))
+                .map(str::trim)
+                .collect();
+            assert_eq!(
+                cl.len(),
+                1,
+                "{name}: 502 应只有一条 Content-Length：{head:?}"
+            );
+            assert_eq!(
+                cl[0].parse::<usize>().unwrap(),
+                body.len(),
+                "{name}: 502 的 Content-Length 必须等于响应体长度"
+            );
+            assert!(
+                low.contains("connection: close"),
+                "{name}: 502 必须声明 Connection: close：{head:?}"
+            );
+            assert!(
+                !low.contains("transfer-encoding"),
+                "{name}: 502 不能带上游的 Transfer-Encoding：{head:?}"
+            );
+            assert!(
+                !body.contains("HELLO"),
+                "{name}: 上游正文不该被按 NFrp 单方面的 framing 读出来转发：{body:?}"
+            );
+            assert!(
+                body.contains("framing"),
+                "{name}: 502 响应体应说明 framing 非法：{body:?}"
+            );
+
+            let req = tokio::time::timeout(TIMEOUT, got)
+                .await
+                .unwrap_or_else(|_| panic!("{name}: 上游没收到请求"))
+                .expect("假上游任务 panic");
+            assert!(
+                String::from_utf8_lossy(&req).starts_with("GET /one HTTP/1.1\r\n"),
+                "{name}: 上游应收到访客的请求"
+            );
+        }
+    }
+
+    /// 对照：合法的 `Transfer-Encoding: chunked`（含 RFC 允许的
+    /// `identity, chunked`）不能被新增的响应 framing 校验误拒。
+    #[tokio::test]
+    async fn 上游合法_chunked_响应仍照常转发() {
+        for (te, reply) in [
+            (
+                "chunked",
+                &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nHELLO\r\n0\r\n\r\n"[..],
+            ),
+            (
+                "identity, chunked",
+                &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: identity, chunked\r\n\r\n\
+                   5\r\nHELLO\r\n0\r\n\r\n"[..],
+            ),
+        ] {
+            let (up, got) = fake_upstream(reply).await;
+            let b = Bridge::http2http(cfg_to(up)).unwrap();
+            let (out, r) = drive(
+                b,
+                b"GET /one HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+            )
+            .await;
+            r.unwrap_or_else(|e| panic!("TE={te}: 合法 chunked 响应应正常转发：{e:#}"));
+            let text = String::from_utf8(out).unwrap();
+            assert!(
+                text.starts_with("HTTP/1.1 200 OK\r\n"),
+                "TE={te}: 合法响应被误拒：{text:?}"
+            );
+            assert!(
+                text.to_ascii_lowercase().contains("transfer-encoding:"),
+                "TE={te}: Transfer-Encoding 应保留：{text:?}"
+            );
+            assert!(
+                text.ends_with("5\r\nHELLO\r\n0\r\n\r\n"),
+                "TE={te}: chunked 体要原样搬回：{text:?}"
+            );
+            let req = tokio::time::timeout(TIMEOUT, got)
+                .await
+                .expect("上游没收到请求")
+                .expect("假上游任务 panic");
+            assert!(!req.is_empty(), "TE={te}: 上游应收到请求");
+        }
     }
 
     /// Round 21 extra（x14-plugin-bridge）：上游按请求回显 `Connection: close`
