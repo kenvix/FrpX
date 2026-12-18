@@ -33,9 +33,12 @@
 //! 在本地完成。失败时官方客户端会按 `fallbackTo = "stcp"` 回退中继。
 
 use std::{
-    collections::HashMap,
+    collections::{hash_map::Entry, HashMap},
     net::SocketAddr,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, OnceLock,
+    },
     time::{Duration, Instant},
 };
 
@@ -82,6 +85,16 @@ const DEFAULT_ANALYSIS_RESERVE_HOURS: u64 = 168;
 /// 分析记录上限：保留期再长也不能让内存无限增长。
 /// 每条只有两三个 `String`，8192 条约几 MB，足够覆盖一台 frps 的常见规模。
 const MAX_ANALYSIS_RECORDS: usize = 8192;
+/// 洞记录条数上限：和 [`MAX_ANALYSIS_RECORDS`] 对齐，也给默认 168h 保留期
+/// 兜底。每条 `HoleRecords` 最多 21 个 `BehaviorScore`（`Vec` 扩容后堆上
+/// 最多约 1 KiB），4096 条约几 MiB；另有字节预算兜住超长 key。
+const MAX_HOLE_RECORDS: usize = 4096;
+/// 洞记录估算字节预算。指纹 key 来自客户端 `mapped_addrs` 的首个主机名，
+/// 单条消息上限 64 KiB，光靠条数上限挡不住超长 key；超出后同样按 LRU 淘汰。
+const MAX_HOLE_RECORDS_BYTES: usize = 8 * 1024 * 1024;
+/// `hole_records` 周期清理间隔：访问路径按这个间隔惰性扫表，后台任务也按
+/// 同一间隔主动清理，避免完全没有新握手时过期记录一直滞留。
+const HOLE_RECORDS_PRUNE_INTERVAL: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone)]
 struct AnalysisRecord {
@@ -107,17 +120,25 @@ fn analysis_reserve() -> &'static Mutex<Duration> {
 pub fn configure_analysis_reserve(hours: u64) {
     let secs = hours.saturating_mul(3600);
     *analysis_reserve().lock().unwrap_or_else(|e| e.into_inner()) = Duration::from_secs(secs);
+    {
+        let mut cache = hole_cache().lock().unwrap_or_else(|e| e.into_inner());
+        // 保留期变了：别沿用旧窗口下“刚清理过”的时间闸门，下一次访问 /
+        // 后台清理立即按新窗口扫一遍。
+        cache.last_prune = None;
+        if hours == 0 {
+            cache.clear();
+        }
+    }
     if hours == 0 {
         analysis().lock().unwrap_or_else(|e| e.into_inner()).clear();
-        hole_records()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
         report_infos()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
     }
+    // 在 `serve_with` 的 async 上下文里第一次调用时启动后台周期清理；
+    // 单测 / 无 Tokio 运行时的调用方仍由访问路径的 `maybe_prune` 兜底。
+    spawn_hole_record_pruner();
 }
 
 fn analysis_key(visitor: &ClientState, provider: &ClientState, proxy: &str) -> String {
@@ -546,9 +567,158 @@ impl HoleRecords {
     }
 }
 
-fn hole_records() -> &'static Mutex<HashMap<String, HoleRecords>> {
-    static RECORDS: OnceLock<Mutex<HashMap<String, HoleRecords>>> = OnceLock::new();
-    RECORDS.get_or_init(|| Mutex::new(HashMap::new()))
+/// 有界的官方 `hole_records` 缓存。
+///
+/// * 条数受 [`MAX_HOLE_RECORDS`] 限制、估算字节受
+///   [`MAX_HOLE_RECORDS_BYTES`] 限制，超出后按 `last_update` 从旧到新淘汰
+///   （刚访问的 key 不参与本次淘汰）；
+/// * `natholeAnalysisDataReserveHours` 到期项由 [`Self::maybe_prune`] 按
+///   [`HOLE_RECORDS_PRUNE_INTERVAL`] 的间隔清理，后台任务也会主动清理；
+/// * 保留期为 0 时按官方语义“不保留历史”：整表清空，本次推荐用栈上的
+///   临时 [`HoleRecords`] 计算、不写回。
+struct HoleCache {
+    records: HashMap<String, HoleRecords>,
+    /// 按 [`hole_entry_bytes`] 估算的已保留字节数（含 key 与 HashMap 槽位）。
+    bytes: usize,
+    /// 最近一次按保留期清理的时间；`None` 表示下一次访问时立即清理。
+    last_prune: Option<Instant>,
+}
+
+fn hole_cache() -> &'static Mutex<HoleCache> {
+    static CACHE: OnceLock<Mutex<HoleCache>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        Mutex::new(HoleCache {
+            records: HashMap::new(),
+            bytes: 0,
+            last_prune: None,
+        })
+    })
+}
+
+/// 估算一条 `hole_records` 记录占用的字节数：key 堆内存、`String` /
+/// `HoleRecords` 结构体、`scores` 堆内存，再留一点 HashMap 槽位余量。
+fn hole_entry_bytes(key: &str, records: &HoleRecords) -> usize {
+    key.len()
+        + std::mem::size_of::<String>()
+        + std::mem::size_of::<HoleRecords>()
+        + records.scores.capacity() * std::mem::size_of::<BehaviorScore>()
+        + 16
+}
+
+impl HoleCache {
+    fn clear(&mut self) {
+        self.records.clear();
+        self.bytes = 0;
+    }
+
+    /// 清掉超过保留期的项（`reserve == 0` 时等价于全部清空），返回清掉的条数。
+    fn prune_expired(&mut self, reserve: Duration, now: Instant) -> usize {
+        if reserve.is_zero() {
+            let removed = self.records.len();
+            self.clear();
+            return removed;
+        }
+        let before = self.records.len();
+        let mut freed = 0usize;
+        self.records.retain(|key, records| {
+            if now.saturating_duration_since(records.last_update) < reserve {
+                true
+            } else {
+                freed += hole_entry_bytes(key, records);
+                false
+            }
+        });
+        self.bytes = self.bytes.saturating_sub(freed);
+        before - self.records.len()
+    }
+
+    /// 距上次清理超过 [`HOLE_RECORDS_PRUNE_INTERVAL`] 才真正扫表，避免每次
+    /// 握手都 O(n) 遍历；`last_prune == None`（首次 / 保留期刚变）立即扫。
+    fn maybe_prune(&mut self, reserve: Duration, now: Instant) -> usize {
+        let due = self
+            .last_prune
+            .is_none_or(|last| now.saturating_duration_since(last) >= HOLE_RECORDS_PRUNE_INTERVAL);
+        if !due {
+            return 0;
+        }
+        let removed = self.prune_expired(reserve, now);
+        self.last_prune = Some(now);
+        removed
+    }
+
+    fn get_or_insert(&mut self, key: &str, c: &NatFeature, v: &NatFeature) -> &mut HoleRecords {
+        match self.records.entry(key.to_string()) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                let records = HoleRecords::new(c, v);
+                self.bytes += hole_entry_bytes(key, &records);
+                entry.insert(records)
+            }
+        }
+    }
+
+    /// 条数 / 字节双上限：超出后按 `last_update` 从旧到新淘汰。本次刚访问的
+    /// `keep` 不参与淘汰（同一时钟刻度下批量写入也能保住本次推荐用的记录）。
+    fn enforce_limits(&mut self, keep: &str) {
+        if self.records.len() <= MAX_HOLE_RECORDS && self.bytes <= MAX_HOLE_RECORDS_BYTES {
+            return;
+        }
+        let mut items: Vec<(String, Instant)> = self
+            .records
+            .iter()
+            .filter(|(key, _)| key.as_str() != keep)
+            .map(|(key, records)| (key.clone(), records.last_update))
+            .collect();
+        items.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        for (key, _) in items {
+            if self.records.len() <= MAX_HOLE_RECORDS && self.bytes <= MAX_HOLE_RECORDS_BYTES {
+                break;
+            }
+            if let Some(records) = self.records.remove(&key) {
+                self.bytes = self.bytes.saturating_sub(hole_entry_bytes(&key, &records));
+            }
+        }
+    }
+}
+
+/// 立即按当前保留期清理 `hole_records`（后台周期任务用），并刷新时间闸门。
+fn prune_hole_records_now() -> usize {
+    let reserve = *analysis_reserve().lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    let mut cache = hole_cache().lock().unwrap_or_else(|e| e.into_inner());
+    let removed = cache.prune_expired(reserve, now);
+    cache.last_prune = Some(now);
+    removed
+}
+
+/// 启动 `hole_records` 的后台周期清理任务（进程内只启动一次）。
+///
+/// `serve_with` 在 async 上下文里调用 `configure_analysis_reserve`，首次
+/// 配对（`get_recommand_behaviors`）也会兜底调用一次；这里借当前 Tokio
+/// 运行时 spawn 一个每 [`HOLE_RECORDS_PRUNE_INTERVAL`] 扫一次的任务：即使
+/// 没有新握手，过期记录也会被主动清掉。单测 / 无运行时调用方没有后台
+/// 任务，由访问路径上的 [`HoleCache::maybe_prune`] 兜底。
+fn spawn_hole_record_pruner() {
+    static STARTED: AtomicBool = AtomicBool::new(false);
+    if STARTED.load(Ordering::Acquire) {
+        return;
+    }
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    if STARTED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    handle.spawn(async move {
+        let mut ticker = tokio::time::interval(HOLE_RECORDS_PRUNE_INTERVAL);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // `interval` 的第一次 tick 立即返回，先消费掉；之后每 60 秒清一次。
+        ticker.tick().await;
+        loop {
+            ticker.tick().await;
+            prune_hole_records_now();
+        }
+    });
 }
 
 fn fingerprint_key(
@@ -574,18 +744,14 @@ fn fingerprint_key(
     )
 }
 
-/// 官方 `Analyzer.GetRecommandBehaviors`：选 mode/index，并按方向交换行为。
-fn get_recommand_behaviors(
-    key: &str,
+/// 用给定记录选 mode/index，并按方向交换行为。
+///
+/// 记录由调用方决定是否写回全局缓存：保留期为 0 时 `get_recommand_behaviors`
+/// 只传一份栈上的临时 [`HoleRecords`]，不落表。
+fn recommend_behavior(
     c: &NatFeature,
-    v: &NatFeature,
+    records: &mut HoleRecords,
 ) -> (i64, usize, RecommandBehavior, RecommandBehavior) {
-    let mut g = hole_records().lock().unwrap_or_else(|e| e.into_inner());
-    let reserve = *analysis_reserve().lock().unwrap_or_else(|e| e.into_inner());
-    g.retain(|_, r| reserve.is_zero() || r.last_update.elapsed() < reserve);
-    let records = g
-        .entry(key.to_string())
-        .or_insert_with(|| HoleRecords::new(c, v));
     let (mode, index) = records.recommend();
     let behaviors = behaviors_by_mode(mode);
     let (mut c_behavior, mut v_behavior) = behaviors
@@ -615,9 +781,48 @@ fn get_recommand_behaviors(
     (mode, index, c_behavior, v_behavior)
 }
 
+/// 官方 `Analyzer.GetRecommandBehaviors`：选 mode/index，并按方向交换行为。
+///
+/// `natholeAnalysisDataReserveHours = 0` 按官方“不保留历史”处理：清空旧记录，
+/// 本次推荐用一份临时记录计算、不写回。其余保留期下缓存同时受条数与估算
+/// 字节预算约束，超过后按最久未更新淘汰。
+fn get_recommand_behaviors(
+    key: &str,
+    c: &NatFeature,
+    v: &NatFeature,
+) -> (i64, usize, RecommandBehavior, RecommandBehavior) {
+    // `serve_on` 等没经过 `configure_analysis_reserve` 的入口，也在首次配对
+    // 时兜底启动后台周期清理（进程内只 spawn 一次）。
+    spawn_hole_record_pruner();
+    let reserve = *analysis_reserve().lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    let mut cache = hole_cache().lock().unwrap_or_else(|e| e.into_inner());
+    if reserve.is_zero() {
+        cache.clear();
+        cache.last_prune = Some(now);
+        let mut records = HoleRecords::new(c, v);
+        return recommend_behavior(c, &mut records);
+    }
+    cache.maybe_prune(reserve, now);
+    let result = {
+        let records = cache.get_or_insert(key, c, v);
+        recommend_behavior(c, records)
+    };
+    cache.enforce_limits(key);
+    result
+}
+
 fn report_success(key: &str, mode: i64, index: usize) {
-    let mut g = hole_records().lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(r) = g.get_mut(key) {
+    let reserve = *analysis_reserve().lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    let mut cache = hole_cache().lock().unwrap_or_else(|e| e.into_inner());
+    if reserve.is_zero() {
+        cache.clear();
+        cache.last_prune = Some(now);
+        return;
+    }
+    cache.maybe_prune(reserve, now);
+    if let Some(r) = cache.records.get_mut(key) {
         r.report_success(mode, index);
     }
 }
@@ -1231,6 +1436,32 @@ pub(crate) fn analysis_snapshot() -> Vec<(String, u64, u64)> {
         .collect()
 }
 
+/// 测试用：清空 `hole_records` 并复位周期清理闸门。
+#[cfg(test)]
+fn clear_hole_records() {
+    let mut cache = hole_cache().lock().unwrap_or_else(|e| e.into_inner());
+    cache.clear();
+    cache.last_prune = None;
+}
+
+#[cfg(test)]
+fn hole_records_len() -> usize {
+    hole_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .records
+        .len()
+}
+
+/// 测试用：按同样的字节口径移除一条 `hole_records`。
+#[cfg(test)]
+fn remove_hole_record(key: &str) {
+    let mut cache = hole_cache().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(records) = cache.records.remove(key) {
+        cache.bytes = cache.bytes.saturating_sub(hole_entry_bytes(key, &records));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1272,6 +1503,7 @@ mod tests {
     fn 分析记录受保留期与_0_小时开关控制() {
         let _l = test_lock().blocking_lock();
         clear_analysis();
+        clear_hole_records();
         configure_analysis_reserve(1);
         record_analysis("a|b|p", false);
         record_analysis("a|b|p", true);
@@ -1283,7 +1515,9 @@ mod tests {
         // 0 小时 = 不保留历史（与官方“保留 0 小时”一致），不能装作默认 168。
         configure_analysis_reserve(0);
         assert!(analysis_snapshot().is_empty());
+        assert_eq!(hole_records_len(), 0);
         configure_analysis_reserve(168);
+        clear_hole_records();
     }
 
     #[test]
@@ -1318,10 +1552,9 @@ mod tests {
 
     #[test]
     fn mode_选择与端口预测范围() {
-        hole_records()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
+        let _l = test_lock().blocking_lock();
+        configure_analysis_reserve(168);
+        clear_hole_records();
         let c = classify_nat_feature(&["1.1.1.1:1000".into(), "1.1.1.1:1002".into()], &[]).unwrap();
         let v = classify_nat_feature(&["2.2.2.2:2000".into(), "2.2.2.2:2000".into()], &[]).unwrap();
         let (mode, index, cb, vb) = get_recommand_behaviors("t-hard-easy", &c, &v);
@@ -1353,6 +1586,7 @@ mod tests {
     /// 这里把 6 个分支的**首个 mode**都钉死，任何一条被改坏都会红。
     #[test]
     fn mode_选择的六个分支与官方一致() {
+        let _l = test_lock().blocking_lock();
         // 不用 clear()：全局表被别的测试共用，清了会让它们拿不到自己的条目
         // （`nat_report_成功会回写分数` 就是这么被搞挂的）。
         // 这里每个用例都用唯一的 session 名，天然隔离。
@@ -1429,10 +1663,9 @@ mod tests {
 
     #[test]
     fn 公网一侧永远做_receiver() {
-        hole_records()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
+        let _l = test_lock().blocking_lock();
+        configure_analysis_reserve(168);
+        clear_hole_records();
         let c = classify_nat_feature(
             &["127.0.0.1:1000".into(), "127.0.0.1:1000".into()],
             &["127.0.0.1".into()],
@@ -1448,18 +1681,21 @@ mod tests {
 
     #[test]
     fn nat_report_成功会回写分数() {
+        let _l = test_lock().blocking_lock();
         // 这张表是**全局共享**的，多个测试并发跑时会互相 `clear()`。
         //   原先的写法是「clear → 写入 → 之后再去表里读」，中间被别的测试
         //   清一次就 `unwrap()` 到 None（实测确实偶发失败）。
         //   现在改用唯一的 session 名避免撞车，且不再 clear 别人的数据。
+        configure_analysis_reserve(168);
         let sid = format!("t-report-{}", std::process::id());
         let c = classify_nat_feature(&["1.1.1.1:1000".into(), "1.1.1.1:1002".into()], &[]).unwrap();
         let v = classify_nat_feature(&["2.2.2.2:2000".into(), "2.2.2.2:2000".into()], &[]).unwrap();
         let (mode, index, _, _) = get_recommand_behaviors(&sid, &c, &v);
         let score = |m, i| {
-            hole_records()
+            hole_cache()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
+                .records
                 .get(&sid)
                 .expect("刚写入的 session 必须还在表里")
                 .scores
@@ -1472,10 +1708,233 @@ mod tests {
         report_success(&sid, mode, index);
         assert_eq!(score(mode, index), (before + 2).min(10));
         // 用完即清，别给后面的测试留垃圾
-        hole_records()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&sid);
+        remove_hole_record(&sid);
+    }
+
+    /// Round 22：`hole_records` 也遵循 `natholeAnalysisDataReserveHours = 0`
+    /// 的“不保留历史”语义：切到 0 清掉旧记录，之后的配对只做临时推荐、
+    /// 不把记录写回全局表（旧实现把 0 当成 keep-all，挂上就永久不清）。
+    #[test]
+    fn hole_records_保留期为_0_时清空且不写回() {
+        let _l = test_lock().blocking_lock();
+        clear_hole_records();
+        configure_analysis_reserve(1);
+        let c = classify_nat_feature(&["1.1.1.1:1000".into(), "1.1.1.1:1002".into()], &[]).unwrap();
+        let v = classify_nat_feature(&["2.2.2.2:2000".into(), "2.2.2.2:2000".into()], &[]).unwrap();
+
+        let (mode, index, cb, vb) = get_recommand_behaviors("t-reserve-keep", &c, &v);
+        assert_eq!((mode, index), (1, 0), "HardNAT + 规律端口应先试 mode1");
+        assert_eq!(cb.role, SENDER);
+        assert_eq!(vb.role, RECEIVER);
+        assert_eq!(hole_records_len(), 1, "非 0 保留期应记录 fingerprint");
+
+        configure_analysis_reserve(0);
+        assert_eq!(hole_records_len(), 0, "configure(0) 必须清空 hole_records");
+        assert_eq!(
+            hole_cache().lock().unwrap_or_else(|e| e.into_inner()).bytes,
+            0,
+            "清空时字节计数也要归零"
+        );
+
+        // 0 保留期下仍要给出正确推荐，但只在栈上算、不写回全局表。
+        let (mode0, index0, cb0, vb0) = get_recommand_behaviors("t-reserve-zero", &c, &v);
+        assert_eq!((mode0, index0), (mode, index));
+        assert_eq!(cb0.role, SENDER);
+        assert_eq!(vb0.role, RECEIVER);
+        assert_eq!(hole_records_len(), 0, "reserve=0 时不得保留 hole_records");
+
+        // 之后到达的成功回报也不能把记录“复活”出来。
+        report_success("t-reserve-zero", mode0, index0);
+        assert_eq!(hole_records_len(), 0);
+
+        configure_analysis_reserve(168);
+        clear_hole_records();
+    }
+
+    /// Round 22：`hole_records` 必须有条数上限；超出后按最久未更新淘汰，
+    /// 且刚访问（本次推荐）的 key 不能被自己挤掉。
+    #[test]
+    fn hole_records_超过条数上限按最久未更新淘汰() {
+        let _l = test_lock().blocking_lock();
+        configure_analysis_reserve(168);
+        clear_hole_records();
+        let c = classify_nat_feature(&["1.1.1.1:1000".into(), "1.1.1.1:1002".into()], &[]).unwrap();
+        let v = classify_nat_feature(&["2.2.2.2:2000".into(), "2.2.2.2:2000".into()], &[]).unwrap();
+        let now = Instant::now();
+        {
+            let mut cache = hole_cache().lock().unwrap_or_else(|e| e.into_inner());
+            for i in 0..MAX_HOLE_RECORDS {
+                let mut records = HoleRecords::new(&c, &v);
+                // 越早写入越旧：lru-0 最旧，lru-(MAX-1) 最新。
+                records.last_update = now - Duration::from_secs((MAX_HOLE_RECORDS - i) as u64);
+                let key = format!("lru-{i}");
+                cache.bytes += hole_entry_bytes(&key, &records);
+                cache.records.insert(key, records);
+            }
+            assert!(
+                cache.bytes <= MAX_HOLE_RECORDS_BYTES,
+                "测试构造的 {} 条不应先撞字节预算（{} > {}）",
+                MAX_HOLE_RECORDS,
+                cache.bytes,
+                MAX_HOLE_RECORDS_BYTES
+            );
+            assert_eq!(cache.records.len(), MAX_HOLE_RECORDS);
+        }
+
+        // 刷新最旧的一条：lru-1 变成最旧。
+        report_success("lru-0", 0, 0);
+        let _ = get_recommand_behaviors("lru-new", &c, &v);
+        {
+            let cache = hole_cache().lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(
+                cache.records.len(),
+                MAX_HOLE_RECORDS,
+                "超出条数上限后必须淘汰回上限"
+            );
+            assert!(
+                cache.records.contains_key("lru-0"),
+                "刚访问过的键不能先被淘汰"
+            );
+            assert!(
+                !cache.records.contains_key("lru-1"),
+                "应淘汰最久未更新的 lru-1"
+            );
+            assert!(cache.records.contains_key("lru-new"));
+        }
+
+        // 再访问 lru-2 刷新它，新键应淘汰下一个最旧的 lru-3。
+        let _ = get_recommand_behaviors("lru-2", &c, &v);
+        let _ = get_recommand_behaviors("lru-new2", &c, &v);
+        {
+            let cache = hole_cache().lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(cache.records.len(), MAX_HOLE_RECORDS);
+            assert!(cache.records.contains_key("lru-2"), "访问会刷新 LRU 位置");
+            assert!(
+                !cache.records.contains_key("lru-3"),
+                "应淘汰最久未更新的 lru-3"
+            );
+            assert!(cache.records.contains_key("lru-new"));
+            assert!(cache.records.contains_key("lru-new2"));
+            assert!(cache.bytes <= MAX_HOLE_RECORDS_BYTES);
+        }
+        clear_hole_records();
+    }
+
+    /// Round 22：保留期到期后由周期清理删除（而不是永久保留）；清理按
+    /// 时间闸门周期触发，后台任务入口 `prune_hole_records_now` 也可主动触发。
+    #[test]
+    fn hole_records_过期项由周期清理删除() {
+        let _l = test_lock().blocking_lock();
+        configure_analysis_reserve(1); // 1 小时保留期
+        clear_hole_records();
+        let c = classify_nat_feature(&["1.1.1.1:1000".into(), "1.1.1.1:1002".into()], &[]).unwrap();
+        let v = classify_nat_feature(&["2.2.2.2:2000".into(), "2.2.2.2:2000".into()], &[]).unwrap();
+
+        let _ = get_recommand_behaviors("aged-key", &c, &v);
+        let _ = get_recommand_behaviors("fresh-key", &c, &v);
+        {
+            let mut cache = hole_cache().lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(cache.records.len(), 2);
+            cache.records.get_mut("aged-key").unwrap().last_update =
+                Instant::now() - Duration::from_secs(2 * 3600);
+        }
+
+        // 未到清理间隔：访问路径不扫表（过期项暂时留着）。
+        let _ = get_recommand_behaviors("within-window", &c, &v);
+        assert!(
+            hole_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .records
+                .contains_key("aged-key"),
+            "清理间隔未到时不应每次访问都全表扫"
+        );
+
+        // 后台周期任务入口：不管有没有新访问，直接清掉过期项。
+        assert_eq!(prune_hole_records_now(), 1);
+        {
+            let cache = hole_cache().lock().unwrap_or_else(|e| e.into_inner());
+            assert!(
+                !cache.records.contains_key("aged-key"),
+                "超过 1h 保留期的记录必须被清掉"
+            );
+            assert!(cache.records.contains_key("fresh-key"));
+            assert!(cache.records.contains_key("within-window"));
+        }
+
+        // 访问路径的周期闸门：把“上次清理时间”拨到 60 秒之前，下一次
+        // 访问应再次触发清理。
+        {
+            let mut cache = hole_cache().lock().unwrap_or_else(|e| e.into_inner());
+            cache.records.get_mut("fresh-key").unwrap().last_update =
+                Instant::now() - Duration::from_secs(2 * 3600);
+            cache.last_prune =
+                Some(Instant::now() - HOLE_RECORDS_PRUNE_INTERVAL - Duration::from_secs(1));
+        }
+        let _ = get_recommand_behaviors("trigger-key", &c, &v);
+        {
+            let cache = hole_cache().lock().unwrap_or_else(|e| e.into_inner());
+            assert!(
+                !cache.records.contains_key("fresh-key"),
+                "到期项应由访问路径的周期清理删除"
+            );
+            assert!(cache.records.contains_key("trigger-key"));
+        }
+
+        configure_analysis_reserve(168);
+        clear_hole_records();
+    }
+
+    /// Round 22：指纹 key 可以来自很长的 `mapped_addrs` 主机名，必须有
+    /// 估算字节预算兜底；超出后同样按 LRU 淘汰，且保留本次访问的 key。
+    #[test]
+    fn hole_records_超过字节预算也按最久未更新淘汰() {
+        let _l = test_lock().blocking_lock();
+        configure_analysis_reserve(168);
+        clear_hole_records();
+        let c = classify_nat_feature(&["1.1.1.1:1000".into(), "1.1.1.1:1002".into()], &[]).unwrap();
+        let v = classify_nat_feature(&["2.2.2.2:2000".into(), "2.2.2.2:2000".into()], &[]).unwrap();
+        let now = Instant::now();
+        let long_host = "h".repeat(100_000);
+        {
+            let mut cache = hole_cache().lock().unwrap_or_else(|e| e.into_inner());
+            let mut i = 0usize;
+            while cache.bytes <= MAX_HOLE_RECORDS_BYTES {
+                let mut records = HoleRecords::new(&c, &v);
+                records.last_update = now - Duration::from_secs((10_000 - i) as u64);
+                let key = format!("big-{i:04}-{long_host}");
+                cache.bytes += hole_entry_bytes(&key, &records);
+                cache.records.insert(key, records);
+                i += 1;
+                assert!(i < 200, "测试自检：字节预算应只允许不到 200 条超长 key");
+            }
+            assert!(
+                cache.records.len() < MAX_HOLE_RECORDS,
+                "本用例先撞字节预算（{} 条），不应触发条数上限",
+                cache.records.len()
+            );
+        }
+        let before_len = hole_records_len();
+        let _ = get_recommand_behaviors("small-new", &c, &v);
+        {
+            let cache = hole_cache().lock().unwrap_or_else(|e| e.into_inner());
+            assert!(
+                cache.bytes <= MAX_HOLE_RECORDS_BYTES,
+                "新记录触发字节预算淘汰后必须回到预算内：{} > {}",
+                cache.bytes,
+                MAX_HOLE_RECORDS_BYTES
+            );
+            assert!(
+                cache.records.len() <= before_len,
+                "应淘汰至少一条超长 key 后再保留新记录"
+            );
+            assert!(cache.records.contains_key("small-new"));
+            assert!(
+                !cache.records.keys().any(|k| k.starts_with("big-0000-")),
+                "最旧的超长 key 应先被淘汰"
+            );
+        }
+        clear_hole_records();
     }
 
     fn take_nat_hole_resp(rx: &mut mpsc::UnboundedReceiver<CtrlCmd>) -> NatHoleResp {
