@@ -239,6 +239,11 @@ column 9` for YAML. Files are retained in
 * Mapping-level `null` is dropped before TOML conversion (Go treats null as
   zero/unset); array-level `null` is a hard error. Integers outside `i64` and
   non-finite numbers are rejected.
+* YAML scalar resolution is parser-specific: official uses `sigs.k8s.io/yaml`
+  (YAML 1.1 bool words), `serde_norway` is YAML 1.2-style. Example observed:
+  unquoted proxy `name: y` is accepted as `"y"` by NFRP but rejected by official
+  `frpc verify` (`cannot unmarshal bool into ... name`); NFRP is more permissive
+  here, so existing official YAML configs still work when quoted/valid.
 * The fix is in this round's `fix: round 24 support official JSON/YAML config
   formats` commit; tests:
   `official_json_and_yaml_configs_parse_for_client_and_server`,
@@ -596,6 +601,7 @@ while disconnected; NFRP returns its full connection/proxy state.
 | G7 | CLI: `frps verify` subcommand absent; frpc single-proxy commands, `nathole`, `completion` absent; `--config-dir`, `--strict-config` absent; 24 official frps flags absent | Low/Medium (config-file equivalents exist) | `upstream_diff --only cli`: pass 14 / known 14 / diff 0; `--help` probes; official-only-flags rows | Report-only |
 | G8 | Prelogin error-reply write bound incomplete: only `START_WORK_CONN_ERROR_TIMEOUT` path has timeout; `reject_with` / invalid `NewWorkConn` reply writes have no explicit write deadline | Low | `server/src/serve/work.rs:124` has timeout; `work.rs:432-438` and invalid work-conn writes in `serve/conn.rs`/`work.rs` not wrapped | Report; no exploit demonstrated, upstream v0.72.1 added `connWriteTimeout` for all pre-login replies |
 | G9 | Official `frpc` web/admin body schemas differ (`/api/status` official `{}` vs NFRP custom envelope) | Medium (covered by G2/G3) | §8.2 | Report; NFRP schema is its own documented API |
+| G10 | YAML 1.1 vs 1.2 scalar resolution: NFRP accepts unquoted `name: y` as string; official Go YAML rejects it as bool | Low (permissive) | `probe-formats/frpc.yaml`: NFRP verify passes `[y]`; official `frpc verify` errors `cannot unmarshal bool into ... name` | Report; quote ambiguous YAML scalars |
 
 ### 10.2 Existing / intentional divergences (not new)
 
