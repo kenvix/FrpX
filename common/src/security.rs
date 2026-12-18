@@ -325,6 +325,47 @@ pub struct ExecEnvVar {
 /// 这里必须有 —— 否则一个卡住的子进程会让客户端**永远起不来**。
 const EXEC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// 超时并 kill 之后，留给管道读线程收尾的上限。
+///
+/// 直接子进程被 kill 后管道写端就关了，读线程通常立刻 EOF；但只要（孙）进程
+/// 还握着写端，无界 `join` 就可能一直等下去。有了这个宽限，10 秒超时始终有界。
+const EXEC_DRAIN_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// 在独立线程里把一根管道读到 EOF，结果经 channel 交回。
+///
+/// stdout 与 stderr 必须**并发**读：只 `try_wait` 不看管道时，子进程一旦写满
+/// 管道缓冲区（Windows 匿名管道默认几 KiB，Unix 通常 64 KiB）就会阻塞在
+/// `write`，永远等不到它退出（Round 24 config-auth finding 1）。
+fn spawn_pipe_reader<R>(
+    mut pipe: R,
+    thread_name: &str,
+) -> std::io::Result<std::sync::mpsc::Receiver<std::io::Result<Vec<u8>>>>
+where
+    R: std::io::Read + Send + 'static,
+{
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name(thread_name.to_string())
+        .spawn(move || {
+            let mut buf = Vec::new();
+            let res = std::io::Read::read_to_end(&mut pipe, &mut buf).map(|_| buf);
+            let _ = tx.send(res);
+        })?;
+    Ok(rx)
+}
+
+/// 超时 kill 之后，用有限宽限把读线程的 EOF 结果收掉。
+///
+/// 收不到就放手（线程会随管道关闭自行退出）—— 不能为了 join 把超时再无限拉长。
+fn drain_readers_with_grace(
+    stdout_rx: std::sync::mpsc::Receiver<std::io::Result<Vec<u8>>>,
+    stderr_rx: std::sync::mpsc::Receiver<std::io::Result<Vec<u8>>>,
+) {
+    let grace = std::time::Instant::now() + EXEC_DRAIN_GRACE;
+    let _ = stdout_rx.recv_timeout(grace.saturating_duration_since(std::time::Instant::now()));
+    let _ = stderr_rx.recv_timeout(grace.saturating_duration_since(std::time::Instant::now()));
+}
+
 impl ValueSource {
     /// 校验配置本身是否自洽。启动时先调它，把配置错误报在**取 token 之前**。
     pub fn validate(&self) -> anyhow::Result<()> {
@@ -392,7 +433,22 @@ impl ValueSource {
 
     /// 跑子进程取 stdout。**不经 shell**（`command` 与 `args` 分开传）。
     fn run_exec(&self, e: &ExecSource) -> anyhow::Result<String> {
+        self.run_exec_with_timeout(e, EXEC_TIMEOUT)
+    }
+
+    /// [`run_exec`](Self::run_exec) 的可测试版本：超时显式传入，其余语义完全一致。
+    ///
+    /// stdout / stderr 各由一个读线程并发排空，主线程只等退出与总截止时间：
+    /// 子进程写满管道不会再卡死；超过截止时间仍然 kill + wait，并返回原来的错误文案。
+    /// 每次调用只运行一次命令（不重试、不缓存），保持 tokenSource 的一次性语义。
+    fn run_exec_with_timeout(
+        &self,
+        e: &ExecSource,
+        timeout: std::time::Duration,
+    ) -> anyhow::Result<String> {
         use std::process::{Command, Stdio};
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
 
         let mut cmd = Command::new(&e.command);
         cmd.args(&e.args)
@@ -410,44 +466,109 @@ impl ValueSource {
             .spawn()
             .map_err(|err| anyhow::anyhow!("tokenSource 命令 [{}] 启动失败：{err}", e.command))?;
 
-        // 带超时地等：用线程轮询 `try_wait`，超时直接 kill。
-        // 不用 `wait_timeout` 之类要额外依赖的写法。
-        let started = std::time::Instant::now();
-        loop {
+        // 先拿走两根管道并立刻起读线程，之后才进入等退出的循环。
+        // 顺序反过来（先等退出、退出后才读）就是 Round 24 finding 1 的死锁。
+        let stdout = child.stdout.take().expect("stdout 已设为 piped");
+        let stderr = child.stderr.take().expect("stderr 已设为 piped");
+        let stdout_rx = match spawn_pipe_reader(stdout, "nfrp-tokensource-stdout") {
+            Ok(rx) => rx,
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                anyhow::bail!("读取 tokenSource 命令 [{}] 输出失败：{err}", e.command);
+            }
+        };
+        let stderr_rx = match spawn_pipe_reader(stderr, "nfrp-tokensource-stderr") {
+            Ok(rx) => rx,
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                anyhow::bail!("读取 tokenSource 命令 [{}] 输出失败：{err}", e.command);
+            }
+        };
+
+        let deadline = Instant::now() + timeout;
+
+        // 等退出。读线程在后台排空两根管道，所以子进程不会卡在 write 上。
+        let status = loop {
             match child.try_wait() {
-                Ok(Some(_)) => break,
+                Ok(Some(status)) => break status,
                 Ok(None) => {
-                    if started.elapsed() > EXEC_TIMEOUT {
+                    let now = Instant::now();
+                    if now >= deadline {
                         let _ = child.kill();
                         let _ = child.wait();
+                        drain_readers_with_grace(stdout_rx, stderr_rx);
                         anyhow::bail!(
                             "tokenSource 命令 [{}] 超过 {} 秒未结束，已强制终止",
                             e.command,
-                            EXEC_TIMEOUT.as_secs()
+                            timeout.as_secs()
                         );
                     }
-                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    std::thread::sleep((deadline - now).min(Duration::from_millis(20)));
                 }
                 Err(err) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
                     anyhow::bail!("等待 tokenSource 命令 [{}] 失败：{err}", e.command);
                 }
             }
-        }
+        };
 
-        let out = child.wait_with_output().map_err(|err| {
-            anyhow::anyhow!("读取 tokenSource 命令 [{}] 输出失败：{err}", e.command)
-        })?;
-        if !out.status.success() {
+        // 子进程已退出；再用同一个总截止时间收齐读线程的结果。不能无界 join：
+        // 孙进程若还握着管道写端，等满剩余时间就按超时报错，10 秒上限不被突破。
+        let collect = |rx: mpsc::Receiver<std::io::Result<Vec<u8>>>| {
+            let remain = deadline.saturating_duration_since(Instant::now());
+            match rx.recv_timeout(remain) {
+                Ok(res) => Some(res),
+                Err(mpsc::RecvTimeoutError::Timeout) => None,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    Some(Err(std::io::Error::other("输出读取线程异常结束")))
+                }
+            }
+        };
+        let stdout = collect(stdout_rx);
+        let stderr = collect(stderr_rx);
+
+        let stdout = match stdout {
+            Some(Ok(buf)) => Some(buf),
+            Some(Err(err)) => {
+                anyhow::bail!("读取 tokenSource 命令 [{}] 输出失败：{err}", e.command);
+            }
+            None => None,
+        };
+        let stderr = match stderr {
+            Some(Ok(buf)) => Some(buf),
+            Some(Err(err)) => {
+                anyhow::bail!("读取 tokenSource 命令 [{}] 输出失败：{err}", e.command);
+            }
+            None => None,
+        };
+        let (stdout, stderr) = match (stdout, stderr) {
+            (Some(stdout), Some(stderr)) => (stdout, stderr),
+            _ => {
+                // 子进程已经退出，但管道写端还被（孙）进程握着，到总截止时间仍未 EOF。
+                let _ = child.kill();
+                let _ = child.wait();
+                anyhow::bail!(
+                    "tokenSource 命令 [{}] 超过 {} 秒未结束，已强制终止",
+                    e.command,
+                    timeout.as_secs()
+                );
+            }
+        };
+
+        if !status.success() {
             // 只截断打尾部，避免把巨量 stderr 灌进日志
-            let err_text = String::from_utf8_lossy(&out.stderr);
+            let err_text = String::from_utf8_lossy(&stderr);
             let brief: String = err_text.chars().take(300).collect();
             anyhow::bail!(
                 "tokenSource 命令 [{}] 退出码非 0（{}）：{brief}",
                 e.command,
-                out.status
+                status
             );
         }
-        let t = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let t = String::from_utf8_lossy(&stdout).trim().to_string();
         if t.is_empty() {
             anyhow::bail!("tokenSource 命令 [{}] 没有输出任何内容", e.command);
         }
@@ -2790,6 +2911,380 @@ value = "https://vault:8200"
             ..Default::default()
         };
         assert_eq!(v.resolve().unwrap(), "env-token-xyz");
+    }
+
+    // ==================================================================
+    // Round 24 config-auth finding 1：tokenSource exec 必须并发排空 stdout/stderr
+    // ==================================================================
+
+    #[cfg(any(windows, unix))]
+    mod exec_pipe_regression {
+        use super::*;
+        use std::path::{Path, PathBuf};
+        use std::time::{Duration, Instant};
+
+        /// 单个管道里塞的填充字节数：256 KiB 远大于 Windows 匿名管道（几 KiB）
+        /// 与 Unix pipe（通常 64 KiB）的缓冲区，足以让旧实现死锁。
+        const PIPE_PAD_BYTES: usize = 256 * 1024;
+
+        /// 回归用的临时目录（Drop 清理）；每个测试独立，并行不互踩。
+        struct ExecTempDir(PathBuf);
+
+        impl ExecTempDir {
+            fn new(tag: &str) -> Self {
+                let nanos = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                let dir = std::env::temp_dir()
+                    .join(format!("nfrp-ts-exec-{tag}-{}-{nanos}", std::process::id()));
+                std::fs::create_dir_all(&dir).expect("创建 tokenSource 测试目录");
+                Self(dir)
+            }
+
+            fn path(&self) -> &Path {
+                &self.0
+            }
+        }
+
+        impl Drop for ExecTempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        fn exec_source(command: String, args: Vec<String>) -> ValueSource {
+            ValueSource {
+                kind: "exec".into(),
+                exec: Some(ExecSource {
+                    command,
+                    args,
+                    env: Vec::new(),
+                }),
+                ..Default::default()
+            }
+        }
+
+        /// 写一个约 256 KiB 的填充文件到临时目录，返回路径。
+        fn write_pad_file(dir: &Path) -> PathBuf {
+            let path = dir.join("pad.txt");
+            let line = format!("{}\n", "A".repeat(64));
+            std::fs::write(&path, line.repeat(PIPE_PAD_BYTES / 65 + 1)).unwrap();
+            path
+        }
+
+        #[cfg(windows)]
+        fn exec_script(dir: &Path, name: &str, body: &str) -> (String, Vec<String>) {
+            let script = dir.join(format!("{name}.cmd"));
+            std::fs::write(&script, format!("@echo off\r\n{body}\r\n")).unwrap();
+            (
+                "cmd.exe".to_string(),
+                vec!["/c".to_string(), script.to_string_lossy().into_owned()],
+            )
+        }
+
+        #[cfg(unix)]
+        fn exec_script(dir: &Path, name: &str, body: &str) -> (String, Vec<String>) {
+            let script = dir.join(format!("{name}.sh"));
+            std::fs::write(&script, format!("#!/bin/sh\n{body}\n")).unwrap();
+            (
+                "/bin/sh".to_string(),
+                vec![script.to_string_lossy().into_owned()],
+            )
+        }
+
+        #[cfg(windows)]
+        fn pad_to_stdout(pad: &Path) -> String {
+            format!("type \"{}\"", pad.display())
+        }
+
+        #[cfg(unix)]
+        fn pad_to_stdout(pad: &Path) -> String {
+            format!("cat \"{}\"", pad.display())
+        }
+
+        #[cfg(windows)]
+        fn pad_to_stderr(pad: &Path) -> String {
+            format!("type \"{}\" 1>&2", pad.display())
+        }
+
+        #[cfg(unix)]
+        fn pad_to_stderr(pad: &Path) -> String {
+            format!("cat \"{}\" >&2", pad.display())
+        }
+
+        #[cfg(windows)]
+        fn exit_with_code(code: u32) -> String {
+            format!("exit /b {code}")
+        }
+
+        #[cfg(unix)]
+        fn exit_with_code(code: u32) -> String {
+            format!("exit {code}")
+        }
+
+        /// 一个保证活过 10 秒、能被直接 kill 的子进程（不套 shell，避免留下
+        /// 还握着管道写端的孙进程干扰计时）。
+        #[cfg(windows)]
+        fn sleeper_command() -> (String, Vec<String>) {
+            let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
+            let ping = PathBuf::from(root).join("System32").join("ping.exe");
+            (
+                ping.to_string_lossy().into_owned(),
+                vec!["-n".into(), "30".into(), "127.0.0.1".into()],
+            )
+        }
+
+        #[cfg(unix)]
+        fn sleeper_command() -> (String, Vec<String>) {
+            ("sleep".to_string(), vec!["30".to_string()])
+        }
+
+        /// Round 24 config-auth finding 1 原始复现：stdout 是 token，stderr 写满
+        /// 256 KiB。修复前没人读 stderr，子进程卡在 `write` 上直到 10 秒超时。
+        #[test]
+        fn tokensource_exec_大_stderr_不会卡死() {
+            let d = ExecTempDir::new("large-stderr");
+            let pad = write_pad_file(d.path());
+            let (command, args) = exec_script(
+                d.path(),
+                "large_stderr",
+                &format!("echo needle-token\n{}", pad_to_stderr(&pad)),
+            );
+            let started = Instant::now();
+            let token = exec_source(command, args)
+                .resolve()
+                .expect("stderr 写满管道时 exec tokenSource 仍应成功");
+            let elapsed = started.elapsed();
+            assert_eq!(token, "needle-token");
+            assert!(
+                elapsed < Duration::from_secs(5),
+                "大 stderr 不应再等到 10 秒超时：{elapsed:?}"
+            );
+        }
+
+        /// 大 stdout：token 在 256 KiB 填充之后，必须完整排空后才能 trim 出 token。
+        #[test]
+        fn tokensource_exec_大_stdout_不会卡死() {
+            let d = ExecTempDir::new("large-stdout");
+            let pad = write_pad_file(d.path());
+            let (command, args) = exec_script(
+                d.path(),
+                "large_stdout",
+                &format!("{}\necho needle-token", pad_to_stdout(&pad)),
+            );
+            let started = Instant::now();
+            let token = exec_source(command, args)
+                .resolve()
+                .expect("stdout 写满管道时 exec tokenSource 仍应成功");
+            let elapsed = started.elapsed();
+            assert!(
+                token.len() > PIPE_PAD_BYTES,
+                "stdout 的填充不能被截断：{}",
+                token.len()
+            );
+            assert!(token.ends_with("needle-token"), "尾部 token 必须保留");
+            assert!(
+                elapsed < Duration::from_secs(5),
+                "大 stdout 不应再等到 10 秒超时：{elapsed:?}"
+            );
+        }
+
+        /// stdout 与 stderr 同时写满：两个读线程都必须并发排空，先写 stdout 再写
+        /// stderr 的串行读法仍会死锁。
+        #[test]
+        fn tokensource_exec_stdout_stderr_同时写满也能排空() {
+            let d = ExecTempDir::new("both-pipes");
+            let pad = write_pad_file(d.path());
+            let (command, args) = exec_script(
+                d.path(),
+                "both_pipes",
+                &format!(
+                    "echo needle-token\n{}\n{}",
+                    pad_to_stdout(&pad),
+                    pad_to_stderr(&pad)
+                ),
+            );
+            let started = Instant::now();
+            let token = exec_source(command, args)
+                .resolve()
+                .expect("stdout/stderr 同时写满时 exec tokenSource 仍应成功");
+            let elapsed = started.elapsed();
+            assert!(
+                token.starts_with("needle-token"),
+                "stdout 头部 token 必须保留"
+            );
+            assert!(token.len() > PIPE_PAD_BYTES, "stdout 的填充不能被截断");
+            assert!(
+                elapsed < Duration::from_secs(5),
+                "双管道写满不应再等到 10 秒超时：{elapsed:?}"
+            );
+        }
+
+        /// 非 0 退出 + 大 stderr：仍按原错误文案报退出码，stderr 只截断前 300 字符，
+        /// 且不能因为 stderr 没排空而先触发超时。
+        #[test]
+        fn tokensource_exec_大_stderr_非零退出保留退出码与截断尾部() {
+            let d = ExecTempDir::new("large-stderr-fail");
+            let pad = write_pad_file(d.path());
+            let (command, args) = exec_script(
+                d.path(),
+                "large_stderr_fail",
+                &format!(
+                    "echo boom-detail 1>&2\n{}\n{}",
+                    pad_to_stderr(&pad),
+                    exit_with_code(7)
+                ),
+            );
+            let started = Instant::now();
+            let err = format!("{:#}", exec_source(command, args).resolve().unwrap_err());
+            let elapsed = started.elapsed();
+            assert!(err.contains("退出码非 0"), "{err}");
+            assert!(
+                err.contains("boom-detail"),
+                "stderr 内容应进入错误文案：{err}"
+            );
+            assert!(!err.contains("超过"), "大 stderr 不应走到超时：{err}");
+            let brief = err.rsplit_once('：').map(|(_, tail)| tail).unwrap_or("");
+            assert!(
+                brief.starts_with("boom-detail"),
+                "应保留 stderr 开头：{brief:?}"
+            );
+            assert!(
+                brief.chars().count() <= 300,
+                "stderr 只截断前 300 字符，实际 {}",
+                brief.chars().count()
+            );
+            assert!(
+                elapsed < Duration::from_secs(5),
+                "非 0 退出不应再等到 10 秒超时：{elapsed:?}"
+            );
+        }
+
+        /// 大 stderr 但 stdout 为空：必须先排空 stderr 拿到退出，再报原来的
+        /// “没有输出任何内容”错误（而不是 10 秒超时）。
+        #[test]
+        fn tokensource_exec_大_stderr_空_stdout_保留原错误() {
+            let d = ExecTempDir::new("large-stderr-empty");
+            let pad = write_pad_file(d.path());
+            let (command, args) = exec_script(
+                d.path(),
+                "large_stderr_empty",
+                &format!("{}\n{}", pad_to_stderr(&pad), exit_with_code(0)),
+            );
+            let started = Instant::now();
+            let err = exec_source(command, args)
+                .resolve()
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("没有输出任何内容"), "{err}");
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "大 stderr 不应再等到 10 秒超时"
+            );
+        }
+
+        /// 超时必须仍然生效：到点 kill、及时返回，并保留原错误文案。
+        /// 用可注入的短超时验证 kill 路径，避免单测为每个用例等 10 秒。
+        #[test]
+        fn tokensource_exec_超时仍会_kill_并保留原错误文案() {
+            let (command, args) = sleeper_command();
+            let source = exec_source(command, args);
+            let exec = source.exec.as_ref().expect("exec 段");
+            let started = Instant::now();
+            let err = source
+                .run_exec_with_timeout(exec, Duration::from_millis(300))
+                .expect_err("睡 30 秒的 helper 必须在 300ms 超时");
+            let elapsed = started.elapsed();
+            let err = err.to_string();
+            assert!(err.contains("tokenSource 命令"), "{err}");
+            assert!(err.contains("超过"), "{err}");
+            assert!(err.contains("已强制终止"), "{err}");
+            assert!(
+                elapsed >= Duration::from_millis(250),
+                "不能提前报超时：{elapsed:?}"
+            );
+            assert!(
+                elapsed < Duration::from_secs(6),
+                "超时后必须 kill 并及时返回：{elapsed:?}"
+            );
+        }
+
+        /// 默认超时就是 10 秒：真实等满 10 秒后 kill，错误文案与修复前逐字一致。
+        #[test]
+        fn tokensource_exec_默认十秒超时并强制终止() {
+            assert_eq!(EXEC_TIMEOUT, Duration::from_secs(10));
+            let (command, args) = sleeper_command();
+            let source = exec_source(command, args);
+            let started = Instant::now();
+            let err = source
+                .resolve()
+                .expect_err("睡 30 秒的 helper 必须 10 秒超时");
+            let elapsed = started.elapsed();
+            assert!(
+                err.to_string().contains("超过 10 秒未结束，已强制终止"),
+                "{err}"
+            );
+            assert!(
+                elapsed >= Duration::from_secs(9),
+                "10 秒超时不能被提前触发：{elapsed:?}"
+            );
+            assert!(
+                elapsed < Duration::from_secs(15),
+                "10 秒超时后必须及时返回：{elapsed:?}"
+            );
+        }
+
+        /// 一次性语义：每次 `resolve()` 恰好执行一次命令（不重试、不缓存），
+        /// 失败也只执行一次。
+        #[test]
+        fn tokensource_exec_每次_resolve_只执行一次且失败不重试() {
+            let d = ExecTempDir::new("one-shot");
+            let counter = d.path().join("count.txt");
+            let (command, args) = exec_script(
+                d.path(),
+                "one_shot",
+                &format!("echo x>>\"{}\"\necho one-shot-token", counter.display()),
+            );
+            let source = exec_source(command, args);
+            assert_eq!(source.resolve().unwrap(), "one-shot-token");
+            assert_eq!(source.resolve().unwrap(), "one-shot-token");
+            let lines = std::fs::read_to_string(&counter).unwrap().lines().count();
+            assert_eq!(lines, 2, "每次 resolve 恰好执行一次命令，不能缓存或重试");
+
+            let fail_counter = d.path().join("fail-count.txt");
+            let (command, args) = exec_script(
+                d.path(),
+                "one_shot_fail",
+                &format!(
+                    "echo x>>\"{}\"\necho boom 1>&2\n{}",
+                    fail_counter.display(),
+                    exit_with_code(5)
+                ),
+            );
+            let err = exec_source(command, args)
+                .resolve()
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("退出码非 0"), "{err}");
+            let lines = std::fs::read_to_string(&fail_counter)
+                .unwrap()
+                .lines()
+                .count();
+            assert_eq!(lines, 1, "失败后不得重试：一次 resolve 只执行一次命令");
+        }
+
+        /// 启动失败仍报原错误文案。
+        #[test]
+        fn tokensource_exec_启动失败保留原错误文案() {
+            let missing = "/nonexistent/nfrp-no-such-token-source-command";
+            let err = exec_source(missing.into(), Vec::new())
+                .resolve()
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("启动失败"), "{err}");
+            assert!(err.contains(missing), "{err}");
+        }
     }
 
     /// 安全：`ValueSource` 的 Debug 输出**不能**包含 token 本身。
