@@ -183,6 +183,11 @@ const OIDC_TOKEN_REQUEST_TIMEOUT_SECS: u64 = 20;
 ///
 /// 这个上限独立于登录阶段的 `login_stage_timeout`（默认 10 秒）：
 /// `LoginResp` 的读取另有完整的一份登录预算，慢 IdP / 回退重试不会吃掉它。
+///
+/// 调用方必须在**建立 tcpMux / QUIC 会话之前**完成取 token：服务端对多路
+/// 复用会话有 30 秒登录前闸门（官方 `prelogin_gate.go`），建链后才等慢 IdP
+/// 会让闸门先关闭会话，45 秒预算被截成一次重试（`run_session` 先取凭证再
+/// `ServerLink::open`）。
 pub const OIDC_TOKEN_FETCH_TIMEOUT: Duration =
     Duration::from_secs(OIDC_TOKEN_REQUEST_TIMEOUT_SECS * 2 + 5);
 

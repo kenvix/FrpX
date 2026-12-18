@@ -77,6 +77,12 @@ fn nlink_quic_requested(cfg: &ClientConfig) -> bool {
 }
 
 impl ServerLink {
+    /// 建立控制链路（TCP / TLS / yamux / QUIC）。
+    ///
+    /// **调用方必须在 `open` 之前取好 OIDC access token**：`tcpMux` 的 yamux
+    /// 会话与 QUIC 连接建立后，服务端就开始计登录前闸门（默认 30 秒）。
+    /// 若建链后才去等最长 45 秒的 token 获取，慢 IdP 会被闸门先关掉，登录
+    /// 变成一次重试；`run_session` 因此先 `current_credential` 再调用这里。
     pub(crate) async fn open(
         cfg: Arc<ClientConfig>,
         token_source: Option<Arc<nfrp_common::auth::oidc::TokenSource>>,

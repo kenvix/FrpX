@@ -816,6 +816,33 @@ pub(crate) async fn run_session(deps: SessionDeps) -> Result<()> {
     // 与握手。否则 KCP/UDP（建"连接"不发包）或"TCP 已建立但服务端不回"会
     // **永久挂住** —— 既不退出也不重试，比直接退出更糟，开机自启时无从恢复。
     let login_timeout = login_stage_timeout(&cfg);
+
+    // 每次（重）连都先取一次凭证：OIDC 的 access token 会过期，
+    // 复用上一次的会让"重连"变成"用过期 token 再失败一次"。
+    // TokenSource 内部有缓存，没到期时不会真的去打 IdP。
+    //
+    // **必须在 `ServerLink::open` 之前取**：`tcpMux`（默认开）的 yamux 会话、
+    // 标准 QUIC 与 NLink QUIC 一旦建好，服务端的登录前闸门
+    // （`PRE_LOGIN_TIMEOUT`，默认 30 秒，从会话建立起算）就开始计时。
+    // 如果先建链再去等最多 45 秒（`OIDC_TOKEN_FETCH_TIMEOUT`）的 token，
+    // 慢 IdP 会让服务端先关闭会话（yamux 分支还可能先被首字节探测的 10 秒
+    // 超时断开），登录被截成下一轮重试 —— token 预算并没有真正生效。
+    // 先取 token 再建链，闸门只覆盖真正的握手 / 等 LoginResp，与
+    // `login_timeout`（默认 10 秒）匹配。
+    //
+    // 取 token 也必须在下面 `timeout(login_timeout, handshake)` 之外：
+    // OIDC token 获取有自己的有界预算（`OIDC_TOKEN_FETCH_TIMEOUT`：单次
+    // 请求沿用 httpc 的 20 秒，Basic→Form 回退时最多两次），而
+    // `login_timeout`（默认 10 秒）要完整留给 `link.connect()` 与
+    // `LoginResp` 的等待。旧实现把两者放在同一个 `timeout` 里，慢 IdP
+    // 或回退重试会在 httpc 的 20 秒预算用完前就被登录死线取消。
+    // 与上游 frpc 一致：先取 token，再建链给读取 LoginResp 设完整死线。
+    //
+    // 整个登录仍是有界的：取 token ≤ TokenSource 的 fetch_timeout（默认 45 秒）
+    // + 拨号 ≤ login_timeout（`ServerLink::open` 的外层 timeout）
+    // + 握手 / 等 LoginResp ≤ login_timeout。
+    let cred = current_credential(&cfg, &token_source).await?;
+
     let link = Arc::new(
         tokio::time::timeout(
             login_timeout,
@@ -841,22 +868,6 @@ pub(crate) async fn run_session(deps: SessionDeps) -> Result<()> {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
-    // 每次（重）连都在这里重新取一次凭证：OIDC 的 access token 会过期，
-    // 复用上一次的会让"重连"变成"用过期 token 再失败一次"。
-    // TokenSource 内部有缓存，没到期时不会真的去打 IdP。
-    //
-    // **取 token 必须在下面 `timeout(login_timeout, handshake)` 之外**：
-    // OIDC token 获取有自己的有界预算（`OIDC_TOKEN_FETCH_TIMEOUT`：单次
-    // 请求沿用 httpc 的 20 秒，Basic→Form 回退时最多两次），而
-    // `login_timeout`（默认 10 秒）要完整留给 `link.connect()` 与
-    // `LoginResp` 的等待。旧实现把两者放在同一个 `timeout` 里，慢 IdP
-    // 或回退重试会在 httpc 的 20 秒预算用完前就被登录死线取消。
-    // 与上游 frpc 一致：先取 token，再给读取 LoginResp 设完整死线。
-    //
-    // 整个登录仍是有界的：拨号 ≤ login_timeout（`ServerLink::open` 的
-    // 外层 timeout）+ 取 token ≤ TokenSource 的 fetch_timeout（默认 45 秒）
-    // + 握手 / 等 LoginResp ≤ login_timeout。
-    let cred = current_credential(&cfg, &token_source).await?;
     let handshake = async {
         match handshake_once(
             &cfg,
@@ -4513,12 +4524,99 @@ mod tests {
         privilege_key: String,
     }
 
+    /// 在任意一条已建立的流（裸 TCP / yamux 控制流）上读一帧明文 v1 Login，
+    /// 返回其中的 `privilege_key`。
+    ///
+    /// NLink 的 `install()` 是进程级 OnceLock：同进程其它测试可能已用
+    /// `nlink.enable = true` 初始化过它，于是客户端在 Login 之前可能先发
+    /// 36 字节 preamble。两种形态都接受：有 `NFRPLNK1` 魔术字就跳过
+    /// preamble，再读 v1 Login；没有就直接把这 8 字节当帧头。
+    async fn read_oidc_login<S>(socket: &mut S) -> Option<SeenOidcLogin>
+    where
+        S: tokio::io::AsyncRead + Unpin,
+    {
+        use tokio::io::AsyncReadExt;
+        let mut head = [0u8; 9];
+        let mut first = [0u8; 8];
+        if socket.read_exact(&mut first).await.is_err() {
+            return None;
+        }
+        if first == nfrp_common::nlink::MAGIC {
+            let fixed_rest = nfrp_common::nlink::frame::PREAMBLE_FIXED - first.len();
+            let mut rest = vec![0u8; fixed_rest];
+            if socket.read_exact(&mut rest).await.is_err() {
+                return None;
+            }
+            let tlv_len = u16::from_be_bytes([rest[26], rest[27]]) as usize;
+            let mut tlvs = vec![0u8; tlv_len];
+            if socket.read_exact(&mut tlvs).await.is_err() {
+                return None;
+            }
+            if socket.read_exact(&mut head).await.is_err() {
+                return None;
+            }
+        } else {
+            head[..8].copy_from_slice(&first);
+            if socket.read_exact(&mut head[8..9]).await.is_err() {
+                return None;
+            }
+        }
+        assert_eq!(
+            head[0],
+            nfrp_common::frp::v1::TYPE_LOGIN,
+            "OIDC 登录首帧必须是明文 Login"
+        );
+        let len = i64::from_be_bytes(head[1..9].try_into().unwrap());
+        assert!(
+            (0..=1024 * 1024).contains(&len),
+            "Login 正文长度异常：{len}"
+        );
+        let mut body = vec![0u8; len as usize];
+        if socket.read_exact(&mut body).await.is_err() {
+            return None;
+        }
+        let login: serde_json::Value = serde_json::from_slice(&body).expect("Login 是 JSON");
+        Some(SeenOidcLogin {
+            privilege_key: login["privilege_key"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string(),
+        })
+    }
+
+    /// 假服务端回一条成功的 LoginResp（含 NLink ack）。
+    async fn send_oidc_login_resp<S>(socket: &mut S)
+    where
+        S: tokio::io::AsyncWrite + Unpin,
+    {
+        use tokio::io::AsyncWriteExt;
+        // 回显 NLink ack：否则客户端会把“服务端没回显”当成对端不支持
+        // 而调用 `mark_fallback()`，改掉进程级 OnceLock 的全局状态，
+        // 影响同进程并行运行的其它 NLink 用例。
+        let resp = nfrp_common::frp::msg::LoginResp {
+            version: nfrp_common::frp::FRP_WIRE_VERSION.to_string(),
+            run_id: "run-oidc-slow-idp".to_string(),
+            #[cfg(feature = "nlink")]
+            nlink: Some(nfrp_common::nlink::LoginAck {
+                version: nfrp_common::nlink::PROTOCOL_VERSION,
+                caps: nfrp_common::nlink::compiled_caps().bits(),
+                trace_id: String::new(),
+                session: String::new(),
+            }),
+            ..Default::default()
+        };
+        let body = serde_json::to_vec(&resp).expect("序列化 LoginResp");
+        let frame = nfrp_common::frp::v1::encode_msg(nfrp_common::frp::v1::TYPE_LOGIN_RESP, &body);
+        let _ = socket.write_all(&frame).await;
+        let _ = socket.flush().await;
+    }
+
     /// 假 frps：读一帧明文 v1 Login，记录 `privilege_key`；`reply_login` 为真
     /// 时回一条成功的 LoginResp，否则保持沉默（用来验证 LoginResp 等待有界）。
     async fn spawn_oidc_login_server(
         reply_login: bool,
     ) -> (u16, tokio::sync::oneshot::Receiver<SeenOidcLogin>) {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::io::AsyncReadExt;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let (tx, rx) = tokio::sync::oneshot::channel();
@@ -4526,77 +4624,12 @@ mod tests {
             let Ok((mut socket, _)) = listener.accept().await else {
                 return;
             };
-            // NLink 的 `install()` 是进程级 OnceLock：同进程其它测试可能已用
-            // `nlink.enable = true` 初始化过它，于是客户端在 Login 之前可能先发
-            // 36 字节 preamble。两种形态都接受：有 `NFRPLNK1` 魔术字就跳过
-            // preamble，再读 v1 Login；没有就直接把这 8 字节当帧头。
-            let mut head = [0u8; 9];
-            let mut first = [0u8; 8];
-            if socket.read_exact(&mut first).await.is_err() {
+            let Some(seen) = read_oidc_login(&mut socket).await else {
                 return;
-            }
-            if first == nfrp_common::nlink::MAGIC {
-                let fixed_rest = nfrp_common::nlink::frame::PREAMBLE_FIXED - first.len();
-                let mut rest = vec![0u8; fixed_rest];
-                if socket.read_exact(&mut rest).await.is_err() {
-                    return;
-                }
-                let tlv_len = u16::from_be_bytes([rest[26], rest[27]]) as usize;
-                let mut tlvs = vec![0u8; tlv_len];
-                if socket.read_exact(&mut tlvs).await.is_err() {
-                    return;
-                }
-                if socket.read_exact(&mut head).await.is_err() {
-                    return;
-                }
-            } else {
-                head[..8].copy_from_slice(&first);
-                if socket.read_exact(&mut head[8..9]).await.is_err() {
-                    return;
-                }
-            }
-            assert_eq!(
-                head[0],
-                nfrp_common::frp::v1::TYPE_LOGIN,
-                "OIDC 登录首帧必须是明文 Login"
-            );
-            let len = i64::from_be_bytes(head[1..9].try_into().unwrap());
-            assert!(
-                (0..=1024 * 1024).contains(&len),
-                "Login 正文长度异常：{len}"
-            );
-            let mut body = vec![0u8; len as usize];
-            if socket.read_exact(&mut body).await.is_err() {
-                return;
-            }
-            let login: serde_json::Value = serde_json::from_slice(&body).expect("Login 是 JSON");
-            let seen = SeenOidcLogin {
-                privilege_key: login["privilege_key"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .to_string(),
             };
             let _ = tx.send(seen);
             if reply_login {
-                // 回显 NLink ack：否则客户端会把“服务端没回显”当成对端不支持
-                // 而调用 `mark_fallback()`，改掉进程级 OnceLock 的全局状态，
-                // 影响同进程并行运行的其它 NLink 用例。
-                let resp = nfrp_common::frp::msg::LoginResp {
-                    version: nfrp_common::frp::FRP_WIRE_VERSION.to_string(),
-                    run_id: "run-oidc-slow-idp".to_string(),
-                    nlink: Some(nfrp_common::nlink::LoginAck {
-                        version: nfrp_common::nlink::PROTOCOL_VERSION,
-                        caps: nfrp_common::nlink::compiled_caps().bits(),
-                        trace_id: String::new(),
-                        session: String::new(),
-                    }),
-                    ..Default::default()
-                };
-                let body = serde_json::to_vec(&resp).expect("序列化 LoginResp");
-                let frame =
-                    nfrp_common::frp::v1::encode_msg(nfrp_common::frp::v1::TYPE_LOGIN_RESP, &body);
-                let _ = socket.write_all(&frame).await;
-                let _ = socket.flush().await;
+                send_oidc_login_resp(&mut socket).await;
             }
             // 保持连接直到客户端关闭（成功用例由测试 abort；超时用例由客户端 drop）。
             let mut tmp = [0u8; 1024];
@@ -4608,6 +4641,62 @@ mod tests {
             }
         });
         (port, rx)
+    }
+
+    /// 假 frps 的 `tcpMux`（yamux）分支：从收到 TCP 起就启动登录前闸门，
+    /// `prelogin_gate` 内必须出现第一条控制流，否则整条会话关闭。
+    ///
+    /// 真实服务端在 yamux / QUIC 会话建立时启动 30 秒的 `PRE_LOGIN_TIMEOUT`
+    /// （官方 `prelogin_gate.go`）；测试里缩短到几秒，以便用慢 IdP 验证客户端
+    /// **先取 token 再建链**，而不是建链后才去等 token。第三个通道返回
+    /// `true` 表示控制流在闸门内到达，`false` 表示闸门先超时。
+    async fn spawn_oidc_mux_login_server(
+        prelogin_gate: Duration,
+        reply_login: bool,
+    ) -> (
+        u16,
+        tokio::sync::oneshot::Receiver<SeenOidcLogin>,
+        tokio::sync::oneshot::Receiver<bool>,
+    ) {
+        use tokio::io::AsyncReadExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let (gate_tx, gate_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let Ok((socket, _)) = listener.accept().await else {
+                return;
+            };
+            let mut acceptor = nfrp_common::frp::mux::serve(Box::pin(socket), None);
+            let gate_deadline = tokio::time::Instant::now() + prelogin_gate;
+            let mut ctrl = match tokio::time::timeout_at(gate_deadline, acceptor.accept()).await {
+                Ok(Some(stream)) => {
+                    let _ = gate_tx.send(true);
+                    stream
+                }
+                // 客户端在闸门内没开控制流（或 yamux 会话直接断了）：关会话。
+                _ => {
+                    let _ = gate_tx.send(false);
+                    return;
+                }
+            };
+            let Some(seen) = read_oidc_login(&mut ctrl).await else {
+                return;
+            };
+            let _ = tx.send(seen);
+            if reply_login {
+                send_oidc_login_resp(&mut ctrl).await;
+            }
+            // 保持控制流直到客户端关闭，避免客户端在 LoginResp 之后立刻看到 EOF。
+            let mut tmp = [0u8; 1024];
+            loop {
+                match ctrl.read(&mut tmp).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+            }
+        });
+        (port, rx, gate_rx)
     }
 
     /// `dialServerTimeout = 2s` 的 OIDC 客户端配置。
@@ -4863,6 +4952,72 @@ mod tests {
         );
         assert!(!logged_in_once.load(std::sync::atomic::Ordering::SeqCst));
         drop(login_rx);
+    }
+
+    /// Round 22（auth-oidc / tcpMux 登录前闸门）：默认 `tcpMux = true` 时，
+    /// OIDC token 必须在建立 yamux 会话之前取好。
+    ///
+    /// 服务端对多路复用会话有登录前闸门（官方 `prelogin_gate.go`：会话建立后
+    /// 30 秒内必须完成登录）。旧实现先 `ServerLink::open` 建好 TCP / yamux，
+    /// 再去等最多 45 秒的 token；只要 IdP 比闸门慢，服务端就先把会话关掉，
+    /// 慢 IdP 的成功登录被截成下一轮重试。这里把假服务端闸门缩短为 4 秒、
+    /// IdP 延迟 6 秒：客户端必须先等 token 回来才建链，并在闸门内完成登录。
+    #[tokio::test]
+    #[allow(clippy::field_reassign_with_default)]
+    async fn round22_slow_idp_with_default_tcpmux_logs_in_before_prelogin_gate() {
+        let idp_delay = Duration::from_secs(6);
+        let prelogin_gate = Duration::from_secs(4);
+        let (idp_base, _seen_idp) = spawn_slow_idp(vec![SlowIdpStep {
+            status: 200,
+            delay: idp_delay,
+        }])
+        .await;
+        let (port, login_rx, gate_rx) = spawn_oidc_mux_login_server(prelogin_gate, true).await;
+
+        assert!(
+            ClientConfig::default().tcp_mux,
+            "默认配置必须开启 tcpMux（本回归用例针对默认行为）"
+        );
+        let mut base = (*oidc_session_cfg(port, &idp_base)).clone();
+        base.tcp_mux = true;
+        let cfg = Arc::new(base);
+        let token_source = TokenSource::new(cfg.auth.oidc.clone()).expect("TokenSource");
+        let (session, logged_in_once) = spawn_oidc_session(cfg, token_source);
+
+        let started = tokio::time::Instant::now();
+        let login = tokio::time::timeout(Duration::from_secs(12), login_rx)
+            .await
+            .expect("IdP 延迟超过登录前闸门时仍应完成登录（旧实现先建链会被闸门截成重试）")
+            .expect("假服务端应收到 Login 帧");
+        assert_eq!(
+            login.privilege_key, SLOW_IDP_TOKEN,
+            "OIDC 登录的 privilege_key 必须是 access token 原文"
+        );
+        assert!(
+            started.elapsed() >= idp_delay,
+            "必须先等 IdP 6 秒拿到 token 才建链 / 发出 Login（实际 {:?}）",
+            started.elapsed()
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), gate_rx)
+                .await
+                .expect("等待登录前闸门结果超时")
+                .expect("闸门结果通道"),
+            "控制流必须在服务端登录前闸门内到达（闸门应等 token 取完后建链才开始计时）"
+        );
+        assert!(
+            wait_logged_in(&logged_in_once, Duration::from_secs(3)).await,
+            "LoginResp 应被接受、logged_in_once 应置真（实际耗时 {:?}）",
+            started.elapsed()
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(12),
+            "慢 IdP 只应等待一次 token 获取，不应被闸门截成重试（实际 {:?}）",
+            started.elapsed()
+        );
+
+        session.abort();
+        let _ = session.await;
     }
 
     /// Round 21 extra（x12-health）：面板替换失败、服务端恢复旧注册期间，替换
