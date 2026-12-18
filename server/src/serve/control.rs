@@ -18,7 +18,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use nfrp_common::{
     auth::oidc::PendingSubjectBinding,
     config::ServerConfig,
@@ -1760,9 +1760,14 @@ enum NewProxyPluginResult {
 /// 跑 `[[httpPlugins]]` 的 `NewProxy` 可变钩子。
 ///
 /// 客户端 `NewProxy`、面板新增与回滚恢复客户端回报的 `previous_proxy` 共用
-/// 这一份实现：插件是第一道闸，拒绝 / 调用失败都算注册失败；成功时以插件
-/// 改写后的内容为准，并把名字重新归一化为线上全名。插件响应解析失败仍是
-/// 连接级错误（与原先的内联实现一致）。
+/// 这一份实现：插件是第一道闸，拒绝 / 调用失败 / 返回的 `content` 无法解析
+/// 都算这一次注册失败（回 `NewProxyResp { error }`，不拆控制连接）；成功时
+/// 以插件改写后的内容为准，并把名字重新归一化为线上全名。
+///
+/// 官方 frps 的 HTTP 插件把 `content` 反序列化到具体类型，失败时
+/// `PluginManager.NewProxy` 返回错误，`handleNewProxy` 仍只回一条
+/// `NewProxyResp { error }` 并保留控制连接。这里保持一致：插件返回的 JSON
+/// 信封合法、但 `content` 字段类型不对，也只拒绝这一条代理。
 async fn run_new_proxy_plugins(
     registry: &Arc<Registry>,
     client: &Arc<ClientState>,
@@ -1783,7 +1788,16 @@ async fn run_new_proxy_plugins(
         Ok(v) => v,
         Err(e) => return Ok(NewProxyPluginResult::Rejected(e.to_string())),
     };
-    m = serde_json::from_value(v).context("插件返回的 NewProxy 内容无法解析")?;
+    m = match serde_json::from_value::<NewProxy>(v) {
+        Ok(m) => m,
+        Err(e) => {
+            let reason = format!(
+                "send {} request to plugin error: 插件返回的 NewProxy 内容无法解析：{e}",
+                nfrp_common::plugin::OP_NEW_PROXY
+            );
+            return Ok(NewProxyPluginResult::Rejected(reason));
+        }
+    };
     m.proxy_name = util::canonical_wire_name(&client.user, &m.proxy_name);
     Ok(NewProxyPluginResult::Allowed(Box::new(m)))
 }
@@ -2441,19 +2455,26 @@ async fn handle_ping(
         let plugins = registry.plugins();
         let user = nfrp_common::plugin::user_info(login, run_id);
         let content = nfrp_common::plugin::content_with_user(&p, user)?;
-        match plugins
+        let parsed = match plugins
             .handle_mutable(nfrp_common::plugin::OP_PING, content)
             .await
         {
-            Ok(v) => {
-                p = serde_json::from_value(v).context("插件返回的 Ping 内容无法解析")?;
-            }
+            Ok(v) => serde_json::from_value::<nfrp_common::frp::msg::Ping>(v).map_err(|e| {
+                format!(
+                    "send {} request to plugin error: 插件返回的 Ping 内容无法解析：{e}",
+                    nfrp_common::plugin::OP_PING
+                )
+            }),
+            Err(e) => Err(e.to_string()),
+        };
+        match parsed {
+            Ok(new_ping) => p = new_ping,
             Err(e) => {
-                warn!("HTTP 插件拒绝心跳，断开控制连接：{e:#}");
+                warn!("HTTP 插件拒绝心跳或返回无法解析的内容，断开控制连接：{e}");
                 *allow_resume = false;
                 let _ = conn
                     .send_msg(&FrpMessage::Pong(Pong {
-                        error: cfg.error_to_client("invalid ping", &e.to_string()),
+                        error: cfg.error_to_client("invalid ping", &e),
                     }))
                     .await;
                 return Ok(true);
@@ -2919,6 +2940,28 @@ mod tests {
             })
             .await
             .expect("等待 NewProxyResp 超时")
+        }
+
+        /// 发一条 `Ping` 并读回 `Pong`（跳过 NLink 扩展帧）。
+        async fn ping(&mut self) -> nfrp_common::frp::msg::Pong {
+            self.conn
+                .send_msg(&FrpMessage::Ping(nfrp_common::frp::msg::Ping::default()))
+                .await
+                .expect("发送 Ping");
+            timeout(Duration::from_secs(5), async {
+                loop {
+                    match self.conn.recv_event().await.expect("读取控制消息") {
+                        ConnEvent::NLink(_) => continue,
+                        ConnEvent::Msg(msg) => match *msg {
+                            FrpMessage::Pong(p) => return p,
+                            other => panic!("等待 Pong 时收到 {}", other.name()),
+                        },
+                        ConnEvent::Closed => panic!("收到 Pong 前控制连接已关闭"),
+                    }
+                }
+            })
+            .await
+            .expect("等待 Pong 超时")
         }
 
         /// 关闭客户端一侧控制连接，等 `handle_control` 退出。
@@ -7670,5 +7713,228 @@ mod tests {
         );
         assert_eq!(c.proxy_count(), 1);
         resumed.close().await;
+    }
+
+    // ------------------------------------------------------------------
+    // Round 21 extra：httpPlugins 返回类型不对的 content
+    // ------------------------------------------------------------------
+
+    /// 一个对所有请求都回固定 JSON 的 `httpPlugins` 测试桩；返回 `(addr, 调用次数)`。
+    ///
+    /// 用合法 JSON 信封包住类型不对的 `content`，验证插件“返回了畸形内容”时
+    /// 服务端只拒绝当前操作 / 心跳，而不是把解析错误当成连接级错误。
+    async fn spawn_fixed_json_plugin(
+        response_body: &'static str,
+    ) -> (std::net::SocketAddr, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let calls = Arc::new(AtomicUsize::new(0));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind fixed-response plugin");
+        let addr = listener
+            .local_addr()
+            .expect("fixed-response plugin local_addr");
+        let calls_ref = calls.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let calls = calls_ref.clone();
+                tokio::spawn(async move {
+                    let mut all = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    loop {
+                        let n = stream.read(&mut buf).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        all.extend_from_slice(&buf[..n]);
+                        let Some(head_end) = all.windows(4).position(|w| w == b"\r\n\r\n") else {
+                            continue;
+                        };
+                        let head = String::from_utf8_lossy(&all[..head_end]).to_ascii_lowercase();
+                        let want = head
+                            .lines()
+                            .find_map(|l| {
+                                l.strip_prefix("content-length:")
+                                    .and_then(|v| v.trim().parse::<usize>().ok())
+                            })
+                            .unwrap_or(0);
+                        if all.len() >= head_end + 4 + want {
+                            break;
+                        }
+                    }
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        response_body.len()
+                    );
+                    let _ = stream.write_all(head.as_bytes()).await;
+                    let _ = stream.write_all(response_body.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+        (addr, calls)
+    }
+
+    /// Round 21 extra x15-plugin-http：`httpPlugins` 返回合法 JSON 信封、但
+    /// `content` 字段类型不对时，不能在 `serde_json::from_value(...)?` 处把
+    /// 错误冒泡成连接级错误（控制循环 `break Err`，客户端 5 秒重连并反复
+    /// 失败）。官方只回一条 `NewProxyResp { error }` 并保留控制连接。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn round21_malformed_new_proxy_plugin_content_keeps_control_link() {
+        use std::sync::atomic::Ordering;
+
+        let cfg = test_cfg(None);
+        let registry = test_registry(&cfg);
+        let run_id = "run-r21-malformed-newproxy";
+        let mut sess = spawn_admin_session(&cfg, &registry, run_id).await;
+        let c = wait_registered(&registry, run_id).await;
+        let keep_port = free_tcp_port();
+        let keep = sess.proxy(tcp_proxy("alice.keep", keep_port)).await;
+        assert!(
+            keep.error.is_empty(),
+            "前置：alice.keep 应注册成功：{keep:?}"
+        );
+        assert_eq!(registry.reserved_ports(), vec![keep_port]);
+
+        // (a) 与官方 probe 相同的坏内容：合法信封，但 remote_port 是字符串。
+        let (bad_port_addr, bad_port_calls) = spawn_fixed_json_plugin(
+            r#"{"unchange":false,"content":{"proxy_name":"alice.badport","proxy_type":"tcp","remote_port":"not-a-number"}}"#,
+        )
+        .await;
+        registry.set_plugins(Arc::new(
+            nfrp_common::plugin::PluginManager::from_config(&[
+                nfrp_common::config::HttpPluginConfig {
+                    name: "malformed-port".into(),
+                    addr: bad_port_addr.to_string(),
+                    path: "/handler".into(),
+                    ops: vec![nfrp_common::plugin::OP_NEW_PROXY.into()],
+                    tls_verify: false,
+                },
+            ])
+            .expect("构造插件管理器"),
+        ));
+        let bad_port = free_tcp_port();
+        let resp = sess.proxy(tcp_proxy("alice.badport", bad_port)).await;
+        assert_eq!(resp.proxy_name, "alice.badport");
+        assert!(
+            !resp.error.is_empty(),
+            "畸形 content 必须回 error（不能被当成注册成功）：{resp:?}"
+        );
+        assert!(
+            resp.error.contains("send NewProxy request to plugin error")
+                && resp.error.contains("插件返回的 NewProxy 内容无法解析"),
+            "error 应说明插件返回的 NewProxy content 无法解析：{}",
+            resp.error
+        );
+        assert_eq!(
+            bad_port_calls.load(Ordering::SeqCst),
+            1,
+            "同一条 NewProxy 只调用一次插件；若控制连接被拆客户端会重连并重复调用"
+        );
+        assert!(!sess.task.is_finished(), "畸形插件响应不能断开控制连接");
+        assert!(c.has_proxy("alice.keep"), "既有代理不能随坏响应一起掉");
+        assert!(!c.has_proxy("alice.badport"));
+        assert_eq!(
+            registry.reserved_ports(),
+            vec![keep_port],
+            "畸形 content 被拒后不能遗留坏代理的端口绑定"
+        );
+        let pong = sess.ping().await;
+        assert!(
+            pong.error.is_empty(),
+            "坏响应后控制循环仍应能正常处理 Ping/Pong：{pong:?}"
+        );
+
+        // (b) 合法信封，但 content 整个不是对象。
+        let (bad_shape_addr, bad_shape_calls) =
+            spawn_fixed_json_plugin(r#"{"unchange":false,"content":"not-a-proxy-object"}"#).await;
+        registry.set_plugins(Arc::new(
+            nfrp_common::plugin::PluginManager::from_config(&[
+                nfrp_common::config::HttpPluginConfig {
+                    name: "malformed-shape".into(),
+                    addr: bad_shape_addr.to_string(),
+                    path: "/handler".into(),
+                    ops: vec![nfrp_common::plugin::OP_NEW_PROXY.into()],
+                    tls_verify: false,
+                },
+            ])
+            .expect("构造插件管理器"),
+        ));
+        let resp = sess
+            .proxy(tcp_proxy("alice.badshape", free_tcp_port()))
+            .await;
+        assert_eq!(resp.proxy_name, "alice.badshape");
+        assert!(
+            !resp.error.is_empty() && resp.error.contains("插件返回的 NewProxy 内容无法解析"),
+            "content 不是对象时也必须回可读的 NewProxy 错误：{resp:?}"
+        );
+        assert_eq!(bad_shape_calls.load(Ordering::SeqCst), 1);
+        assert!(!sess.task.is_finished(), "畸形插件响应不能断开控制连接");
+        assert!(c.has_proxy("alice.keep"));
+        assert!(!c.has_proxy("alice.badshape"));
+        assert_eq!(registry.reserved_ports(), vec![keep_port]);
+        let pong = sess.ping().await;
+        assert!(
+            pong.error.is_empty(),
+            "第二种坏 content 后控制循环仍应可用：{pong:?}"
+        );
+        sess.close().await;
+    }
+
+    /// Round 21 extra x15-plugin-http：`Ping` 钩子返回类型不对的 `content` 时，
+    /// 不能静默 `?` 掉控制循环；应与插件拒绝走同一分支：先回带 error 的
+    /// `Pong`（让客户端看到原因），再干净断开且禁止续传。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn round21_malformed_ping_plugin_content_reports_pong_error() {
+        use std::sync::atomic::Ordering;
+
+        let cfg = test_cfg(None);
+        let registry = test_registry(&cfg);
+        let (ping_addr, ping_calls) = spawn_fixed_json_plugin(
+            r#"{"unchange":false,"content":{"privilege_key":123,"timestamp":"not-a-number"}}"#,
+        )
+        .await;
+        registry.set_plugins(Arc::new(
+            nfrp_common::plugin::PluginManager::from_config(&[
+                nfrp_common::config::HttpPluginConfig {
+                    name: "malformed-ping".into(),
+                    addr: ping_addr.to_string(),
+                    path: "/handler".into(),
+                    ops: vec![nfrp_common::plugin::OP_PING.into()],
+                    tls_verify: false,
+                },
+            ])
+            .expect("构造插件管理器"),
+        ));
+        let run_id = "run-r21-malformed-ping";
+        let mut sess = spawn_admin_session(&cfg, &registry, run_id).await;
+        let _c = wait_registered(&registry, run_id).await;
+
+        let pong = sess.ping().await;
+        assert!(
+            pong.error.contains("invalid ping") || pong.error.contains("Ping"),
+            "畸形 Ping content 必须回带原因的错误 Pong：{pong:?}"
+        );
+        assert!(
+            pong.error.contains("插件返回的 Ping 内容无法解析"),
+            "Pong.error 应说明插件返回的 Ping content 无法解析：{}",
+            pong.error
+        );
+        assert_eq!(ping_calls.load(Ordering::SeqCst), 1);
+        // 与插件拒绝同一策略：带错 Pong 后干净退出（不允许续传）。
+        let Session { task, conn: _conn } = sess;
+        let res = timeout(Duration::from_secs(5), task)
+            .await
+            .expect("控制任务未在超时内退出")
+            .expect("控制任务 panic");
+        assert!(
+            res.is_ok(),
+            "可预期的插件内容错误不应表现成连接级错误：{res:?}"
+        );
     }
 }
