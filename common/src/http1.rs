@@ -479,6 +479,9 @@ struct ChunkedDecoder {
     body: Vec<u8>,
     /// `Size` / `Trailers` / `DataCrlf` 状态下的半行缓存。
     line: Vec<u8>,
+    /// `Size` 状态下是否已见过 chunk-size 的首个非空白字节。
+    /// 见过之后只需等 CRLF 交给 [`Self::on_line`] 做完整校验。
+    size_started: bool,
     trailer_bytes: usize,
     /// 终止空行之后还有多余字节（例如流水线里的下一条请求）。
     trailing: bool,
@@ -490,6 +493,7 @@ impl ChunkedDecoder {
             state: ChunkState::Size,
             body: Vec::new(),
             line: Vec::new(),
+            size_started: false,
             trailer_bytes: 0,
             trailing: false,
         }
@@ -589,6 +593,23 @@ impl ChunkedDecoder {
                         if self.line.len() > MAX_HEAD {
                             return Err(ReadError::reject(400, "chunked 分块行过长"));
                         }
+                        // 合法 chunk-size 必须以十六进制数字开头
+                        // （`<hex>[;ext]\r\n`）。漏了 chunk-size 的裸 JSON
+                        // （首个非空白字节是 `{`）在这里就立即 400，不必等到
+                        // CRLF 或对端半关写端 —— 单次 sendall、不 shutdown 的
+                        // 客户端也能立刻收到响应，而不是挂到读超时。
+                        if self.state == ChunkState::Size
+                            && !self.size_started
+                            && !b.is_ascii_whitespace()
+                        {
+                            self.size_started = true;
+                            if !b.is_ascii_hexdigit() {
+                                return Err(ReadError::reject(
+                                    400,
+                                    format!("非法的 chunk-size 起始字节: {:?}", b as char),
+                                ));
+                            }
+                        }
                         if self.line.ends_with(b"\r\n") {
                             completed = true;
                             break;
@@ -642,6 +663,7 @@ impl ChunkedDecoder {
                         return Err(ReadError::reject(400, "chunk 数据后缺少 CRLF"));
                     }
                     self.line.clear();
+                    self.size_started = false;
                     self.state = ChunkState::Size;
                 }
                 ChunkState::Done => {
@@ -1394,6 +1416,43 @@ mod framing_tests {
         .expect("不该超时")
         .unwrap();
         assert_eq!(r.body, "hello world");
+    }
+
+    /// Round 22 dashboard framing 跟进：chunk-size 行必须以十六进制数字开头。
+    /// 漏了 chunk-size 的裸 JSON（首个非空白字节是 `{`）或其它非 hex 首字节应
+    /// **立即**回 400 —— 不等 CRLF、也不等对端半关写端（单次 sendall、不
+    /// shutdown 的探针否则会挂到读超时）。合法 ASCII 空白前缀与扩展不受影响。
+    #[tokio::test]
+    async fn chunk_size_非法首字节立即回_400_无需_crlf_或_eof() {
+        // 写端保持打开（不 shutdown），且 chunk-size 后没有 CRLF：只有首字节。
+        for first in [b'{', b';', b'"'] {
+            let (mut client, mut server) = tokio::io::duplex(4096);
+            let mut raw = b"POST /x HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+            raw.push(first);
+            client.write_all(&raw).await.unwrap();
+            let res = tokio::time::timeout(Duration::from_secs(1), read_request(&mut server))
+                .await
+                .expect("非 hex 首字节应立即拒绝，不能等到 CRLF/EOF");
+            assert_reject(res, 400);
+            drop(client);
+        }
+
+        // 非 ASCII 首字节（NBSP）也不是合法 chunk-size 开头。
+        let (mut client, mut server) = tokio::io::duplex(4096);
+        client
+            .write_all(b"POST /x HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n\xc2\xa0")
+            .await
+            .unwrap();
+        let res = tokio::time::timeout(Duration::from_secs(1), read_request(&mut server))
+            .await
+            .expect("NBSP 首字节应立即拒绝");
+        assert_reject(res, 400);
+        drop(client);
+
+        // 对照：ASCII 空白前缀 + chunk extension 的合法 chunk-size 仍接受。
+        let raw = b"POST /x HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n \t5;ext=1\r\nhello\r\n0\r\n\r\n";
+        let r = read_raw(raw).await.unwrap();
+        assert_eq!(r.body, "hello");
     }
 
     #[tokio::test]
