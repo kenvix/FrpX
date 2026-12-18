@@ -28,8 +28,8 @@
 //!
 //! ## 已知取舍
 //!
-//! * NFRP 的配置解析**始终**是 strict 的（TOML / JSON / YAML 未知字段都报错），
-//!   因此 `strictConfig=false` 也按 strict 处理（不会放宽）；
+//! * 官方 `strictConfig` 查询参数真正生效：`false` 时按 `--strict-config=false`
+//!   的语义忽略未知字段（TOML / JSON / YAML 都走同一个 `load_client_config`）；
 //! * 代理集合变化会让控制会话断开并立即重连（官方是选择性重启变化的代理，
 //!   未变代理不中断）。NFRP 的控制会话状态机没有 "control handoff"，整段重建
 //!   是当前架构下最不容易出半新半旧状态的做法；
@@ -162,8 +162,8 @@ impl ReloadOutcome {
 
 /// 交给 main 循环执行的 reload 请求。
 pub struct ReloadRequest {
-    /// 官方 `strictConfig` 查询参数。NFRP 的解析始终 strict；保留该字段是为了
-    /// 让 admin API / CLI 的协议形状与官方一致。
+    /// 官方 `strictConfig` 查询参数：`true`（默认）= 未知字段报错；`false` =
+    /// 未知字段忽略（与 `--strict-config=false` 同一条解析路径）。
     pub strict: bool,
     pub reply: oneshot::Sender<Result<ReloadOutcome, ReloadError>>,
 }
@@ -870,8 +870,9 @@ fn load_and_validate(
     path: &Path,
     allow_unsafe: &[String],
     virtual_net_runtime_enabled: bool,
+    strict: bool,
 ) -> Result<ClientConfig, ReloadError> {
-    let new_cfg = ClientConfig::load(path).map_err(|e| {
+    let new_cfg = nfrp_common::config::load_client_config(path, strict).map_err(|e| {
         ReloadError::invalid_argument(format!("重载配置 {} 失败：{e:#}", path.display()))
     })?;
 
@@ -1017,9 +1018,8 @@ pub struct ReloadDisposition {
 /// 成功返回 `restart_session=true` 时旧会话仍在运行（随后会被 abort）。
 pub async fn handle_request(req: ReloadRequest, ctx: ReloadApplyCtx<'_>) -> ReloadDisposition {
     let ReloadRequest { strict, reply } = req;
-    // NFRP 的配置解析始终 strict；这里只记录调用方意图，便于排查。
     if !strict {
-        debug!("reload: strictConfig=false（NFRP 始终按 strict 解析）");
+        debug!("reload: strictConfig=false（忽略未知字段）");
     }
 
     let Some((path, allow_unsafe, _)) = admin_snapshot() else {
@@ -1029,9 +1029,10 @@ pub async fn handle_request(req: ReloadRequest, ctx: ReloadApplyCtx<'_>) -> Relo
     };
     let vnet_runtime = ctx.cfg.virtual_net.is_enabled();
 
-    let loaded =
-        tokio::task::spawn_blocking(move || load_and_validate(&path, &allow_unsafe, vnet_runtime))
-            .await;
+    let loaded = tokio::task::spawn_blocking(move || {
+        load_and_validate(&path, &allow_unsafe, vnet_runtime, strict)
+    })
+    .await;
     let new_cfg = match loaded {
         Ok(Ok(cfg)) => cfg,
         Ok(Err(e)) => {

@@ -38,7 +38,10 @@ use std::{sync::Arc, time::Duration};
 use anyhow::{anyhow, bail, Context, Result};
 use clap::Parser;
 use nfrp_common::{
-    config::{default_config_path, ClientConfig, Protocol, VisitorConfig},
+    config::{
+        default_config_path, load_client_config, parse_client_with_strict, ClientConfig, Protocol,
+        VisitorConfig,
+    },
     frp::conn,
     util,
 };
@@ -52,7 +55,7 @@ pub(crate) use work_conn::spawn_work_conn;
 
 use crate::{
     admin::{check_web_server_is_safe, cmd_reload, cmd_status, cmd_stop, cmd_verify},
-    cli::{Cli, Command},
+    cli::{Cli, Command, NatholeArgs, NatholeCommand},
     session::{run_session, SessionDeps},
 };
 
@@ -71,14 +74,27 @@ async fn main() -> Result<()> {
         println!("{}", nfrp_common::frp::FRP_WIRE_VERSION);
         return Ok(());
     }
-    // 子命令不跑隧道：处理完直接退出。
+    // 子命令：管理类 / 补全 / nathole 处理完直接退出；single-proxy 命令继续走
+    // 下面的"构造配置并启动"路径。
     if let Some(cmd) = &cli.command {
-        return match cmd {
-            Command::Verify(a) => cmd_verify(a, &cli.allow_unsafe),
-            Command::Status(a) => cmd_status(a).await,
-            Command::Reload(a) => cmd_reload(a, cli.config.as_deref()).await,
-            Command::Stop(a) => cmd_stop(a).await,
-        };
+        match cmd {
+            Command::Verify(a) => return cmd_verify(a, &cli.allow_unsafe, cli.strict_config),
+            Command::Status(a) => return cmd_status(a, cli.strict_config).await,
+            Command::Reload(a) => {
+                return cmd_reload(a, cli.config.as_deref(), cli.strict_config).await
+            }
+            Command::Stop(a) => return cmd_stop(a, cli.strict_config).await,
+            Command::Completion(a) => {
+                use std::io::Write as _;
+                let script = cli::render_completion(a.shell);
+                std::io::stdout().write_all(&script)?;
+                return Ok(());
+            }
+            Command::Nathole(a) => {
+                return nathole_discover(a, cli.config.as_deref(), cli.strict_config).await
+            }
+            _ => debug_assert!(cmd.is_single_proxy()),
+        }
     }
 
     if cli.print_example {
@@ -91,35 +107,87 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
-    let path = cli
-        .config
-        .clone()
-        .unwrap_or_else(|| default_config_path("client.toml"));
-    if !path.exists() {
-        bail!(
-            "配置文件不存在：{}\n可先执行：{} --gen-config {}",
-            path.display(),
-            std::env::args()
-                .next()
-                .unwrap_or_else(|| "nfrp-client".into()),
-            path.display()
-        );
+    // 官方 `--config-dir`：仅根命令（没有子命令）时生效；为目录里每个文件各跑
+    // 一个 frpc 服务。用子进程实现，每个服务有独立的进程级管理状态
+    // （reload/admin state），与官方"每个文件一个 frpc service"等价。
+    if cli.command.is_none() {
+        if let Some(dir) = &cli.config_dir {
+            return run_config_dir(dir, &cli).await;
+        }
     }
-    let mut cfg =
-        ClientConfig::load(&path).with_context(|| format!("读取配置 {} 失败", path.display()))?;
-    if let Some(p) = &cli.protocol {
-        cfg.protocol = p.parse::<Protocol>().map_err(anyhow::Error::msg)?;
-    }
-    if let Some(a) = &cli.server_addr {
-        cfg.server_addr = a.clone();
-    }
-    if let Some(p) = cli.server_port {
-        cfg.server_port = p;
-    }
-    if let Some(t) = &cli.token {
-        cfg.token = t.clone();
-        cfg.auth.token = t.clone();
-    }
+
+    let (path, mut cfg) = if let Some(cmd) = &cli.command {
+        // single-proxy 快捷命令：官方不读 `-c`（`-c` 只是 root 的持久 flag），
+        // 配置完全来自命令行 flags。这里构造官方风格 JSON 并走 v0.72.1 的
+        // JSON 解码 + 校验管线（与配置文件同一套默认值/校验）。
+        let json = cmd
+            .single_proxy_config_json(&cli)
+            .ok_or_else(|| anyhow!("内部错误：非 single-proxy 命令走到 single-proxy 配置构造路径"))?
+            .map_err(anyhow::Error::msg)?;
+        let cfg = parse_client_with_strict(&json, cli.strict_config)
+            .context("解析 single-proxy 命令行参数失败")?;
+        // single-proxy 没有配置文件；reload / `/api/config` 的路径相关行为按
+        // "无配置文件"处理（官方同样不读 cfgFile）。
+        (std::path::PathBuf::from("<single-proxy>"), cfg)
+    } else {
+        let path = cli
+            .config
+            .clone()
+            .unwrap_or_else(|| default_config_path("client.toml"));
+        if !path.exists() {
+            bail!(
+                "配置文件不存在：{}\n可先执行：{} --gen-config {}",
+                path.display(),
+                std::env::args()
+                    .next()
+                    .unwrap_or_else(|| "nfrp-client".into()),
+                path.display()
+            );
+        }
+        // 官方 `--strict-config`（默认 true）；false 时未知字段按官方语义忽略。
+        let mut cfg = load_client_config(&path, cli.strict_config)
+            .with_context(|| format!("读取配置 {} 失败", path.display()))?;
+        if let Some(p) = &cli.protocol {
+            cfg.protocol = p.parse::<Protocol>().map_err(anyhow::Error::msg)?;
+        }
+        if let Some(a) = &cli.server_addr {
+            cfg.server_addr = a.clone();
+        }
+        if let Some(p) = cli.server_port {
+            cfg.server_port = p;
+        }
+        if let Some(t) = &cli.token {
+            cfg.token = t.clone();
+            cfg.auth.token = t.clone();
+        }
+        // 与官方 single-proxy 同名的其余 flag 也作为普通启动的覆盖项；没给
+        // （`Option::None`）时不动配置文件里的值。
+        if let Some(v) = &cli.log_file {
+            cfg.log_to = v.clone();
+        }
+        if let Some(v) = cli.log_max_days {
+            cfg.max_days = v;
+        }
+        if let Some(v) = cli.disable_log_color {
+            cfg.disable_print_color = v;
+        }
+        if let Some(v) = &cli.tls_server_name {
+            cfg.tls_server_name = v.clone();
+        }
+        if let Some(v) = &cli.dns_server {
+            cfg.dns_server = v.clone();
+        }
+        if let Some(v) = cli.tls_enable {
+            cfg.tls_enable = v;
+        }
+        if let Some(v) = &cli.user {
+            cfg.user = v.clone();
+        }
+        if let Some(v) = &cli.client_id {
+            cfg.client_id = v.clone();
+        }
+        (path, cfg)
+    };
 
     let level = cli
         .log_level
@@ -679,6 +747,118 @@ async fn main() -> Result<()> {
             }
         }
     }
+}
+
+/// 官方 `frpc --config-dir <dir>`：递归扫描目录里的每个文件，各启动一个
+/// 独立的 `nfrp-client -c <file>` 子进程（等价官方 `runMultipleClients` 的
+/// "one frpc service for each file"）。
+///
+/// 用子进程而不是进程内并发：`reload` / `/api/config` 等管理状态是进程级
+/// 静态量，多客户端同进程会互相覆盖；子进程天然隔离，且每个客户端保持
+/// 原来的日志 / 信号 / reload 行为。
+///
+/// 语义对齐官方：目录不存在或为空则静默成功（exit 0）；单个配置文件失败
+/// 只打印 `frpc service error for config file [path]`，等其余全部结束后仍
+/// 返回成功；`--strict-config` 与 `--allow-unsafe` 传给每个子进程。
+async fn run_config_dir(dir: &std::path::Path, cli: &Cli) -> Result<()> {
+    let files = cli::config_dir_files(dir);
+    if files.is_empty() {
+        return Ok(());
+    }
+    let exe = std::env::current_exe().context("定位 nfrp-client 可执行文件失败")?;
+    let mut children = Vec::new();
+    for file in files {
+        let mut command = std::process::Command::new(&exe);
+        command.arg("--config").arg(&file);
+        command.arg(format!("--strict-config={}", cli.strict_config));
+        for feature in &cli.allow_unsafe {
+            command.arg("--allow-unsafe").arg(feature);
+        }
+        match command.spawn() {
+            Ok(child) => children.push((file, child)),
+            Err(e) => eprintln!(
+                "frpc service error for config file [{}]: {e}",
+                file.display()
+            ),
+        }
+    }
+    // 先全部启动、再逐个等待（不是串行启动）；与官方 WaitGroup 一样会等所有
+    // 子服务结束。单个子进程非 0 退出只报告、不改变父进程的 exit 0。
+    for (file, mut child) in children {
+        match child.wait() {
+            Ok(status) if status.success() => {}
+            Ok(status) => eprintln!(
+                "frpc service error for config file [{}] (exit {status})",
+                file.display()
+            ),
+            Err(e) => eprintln!(
+                "frpc service error for config file [{}]: {e}",
+                file.display()
+            ),
+        }
+    }
+    Ok(())
+}
+
+/// 官方 `frpc nathole discover`：向 STUN 服务器探测两个映射地址并打印 NAT
+/// 类型 / 行为 / 外部地址 / 本地地址 / 是否公网。
+///
+/// 配置加载与官方一致：读 `-c`（默认 `client.toml`），读不到就退回默认
+/// ClientCommonConfig；`--nat-hole-stun-server` 覆盖配置里的 STUN 服务器，
+/// `-l/--nat-hole-local-addr` 指定本地绑定地址。默认 STUN 服务器沿用官方
+/// `Complete()` 的 `stun.easyvoip.com:3478`。
+async fn nathole_discover(
+    args: &NatholeArgs,
+    config: Option<&std::path::Path>,
+    strict: bool,
+) -> Result<()> {
+    let NatholeCommand::Discover = args.command;
+    let config_path = config
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_else(|| default_config_path("client.toml"));
+    // 官方先 `LoadClientConfig(cfgFile)`，失败时静默改用空配置 + Complete。
+    let mut cfg = match load_client_config(&config_path, strict) {
+        Ok(cfg) => cfg,
+        Err(_) => ClientConfig::default(),
+    };
+    if cfg.nat_hole_stun_server.trim().is_empty() {
+        // 官方 `ClientCommonConfig.Complete()` 默认值。
+        cfg.nat_hole_stun_server = "stun.easyvoip.com:3478".to_string();
+    }
+    if let Some(server) = &args.nat_hole_stun_server {
+        cfg.nat_hole_stun_server = server.clone();
+    }
+    let stun_server = cfg.nat_hole_stun_server.trim().to_string();
+    if stun_server.is_empty() {
+        bail!("nat_hole_stun_server can not be empty");
+    }
+
+    let bind = cli::nathole_discover_bind_addr(args.nat_hole_local_addr.as_deref().unwrap_or(""));
+    let socket = tokio::net::UdpSocket::bind(&bind)
+        .await
+        .with_context(|| format!("绑定本地 UDP 地址 {bind} 失败"))?;
+    let local_addr = socket.local_addr().context("读取本地 UDP 地址失败")?;
+    let mapped: Vec<String> =
+        match nfrp_common::stun::probe_with_all(&socket, &stun_server, &cfg.dns_server).await {
+            Ok(addrs) => addrs.iter().map(ToString::to_string).collect(),
+            Err(e) => bail!("discover error: {e:#}"),
+        };
+    if mapped.len() < 2 {
+        bail!(
+            "discover error: can not get enough addresses, need 2, got: {}",
+            cli::go_string_slice(&mapped)
+        );
+    }
+    let local_ips = cli::nathole_local_ips();
+    let feature = cli::classify_nat_feature(&mapped, &local_ips)
+        .map_err(|e| anyhow!("classify nat feature error: {e:#}"))?;
+    println!("STUN server: {stun_server}");
+    println!("Your NAT type is: {}", feature.nat_type);
+    println!("Behavior is: {}", feature.behavior);
+    println!("External address is: {}", cli::go_string_slice(&mapped));
+    println!("Local address is: {local_addr}");
+    println!("Public Network: {}", feature.public_network);
+    Ok(())
 }
 
 /// 首次登录**连不上**时的重试间隔：1、2、4、8、10、10… 秒。

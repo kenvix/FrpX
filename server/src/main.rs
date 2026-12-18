@@ -6,7 +6,7 @@
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, CommandFactory, Parser, Subcommand};
 use nfrp_common::{
     config::{default_config_path, ServerConfig},
     util,
@@ -39,6 +39,22 @@ struct Cli {
     #[arg(short, long, value_name = "PATH")]
     config: Option<std::path::PathBuf>,
 
+    /// 严格配置解析模式：未知字段报错（官方 `--strict_config`，默认 true）
+    ///
+    /// `--strict-config=false` / `--strict_config=false` 时按官方语义忽略
+    /// 未知字段。
+    #[arg(
+        long = "strict-config",
+        alias = "strict_config",
+        value_name = "BOOL",
+        default_value_t = true,
+        num_args = 0..=1,
+        default_missing_value = "true",
+        action = clap::ArgAction::Set,
+        global = true
+    )]
+    strict_config: bool,
+
     /// 打印一份示例配置到标准输出
     #[arg(long)]
     print_example: bool,
@@ -47,30 +63,229 @@ struct Cli {
     #[arg(long, value_name = "PATH")]
     gen_config: Option<std::path::PathBuf>,
 
-    /// 覆盖配置里的日志级别
-    #[arg(long, value_name = "LEVEL")]
+    /// 覆盖配置里的日志级别（官方 `--log_level`）
+    #[arg(
+        long = "log-level",
+        alias = "log_level",
+        value_name = "LEVEL",
+        global = true
+    )]
     log_level: Option<String>,
 
-    /// 覆盖配置里的线协议（frp-v2 / nfrp）
-    #[arg(long, value_name = "PROTOCOL")]
+    /// 覆盖配置里的线协议（frp-v2 / nfrp；NFRP 扩展）
+    #[arg(long, value_name = "PROTOCOL", global = true)]
     protocol: Option<String>,
 
-    /// 监听端口（覆盖配置）
-    #[arg(short, long, value_name = "PORT")]
-    port: Option<u16>,
+    /// 控制/工作复用端口（官方 `-p/--bind_port`；NFRP 旧拼写 `--port` 保留为别名）
+    #[arg(
+        short = 'p',
+        long = "bind-port",
+        alias = "bind_port",
+        alias = "port",
+        value_name = "PORT",
+        global = true
+    )]
+    bind_port: Option<u16>,
 
-    /// 认证 token（覆盖配置）
-    #[arg(short, long, value_name = "TOKEN")]
+    /// 认证 token（官方 `-t/--token`）
+    #[arg(short = 't', long, value_name = "TOKEN", global = true)]
     token: Option<String>,
-    /// 官方不安全的可选特性（如 TokenSourceExec），逗号分隔
-    #[arg(long, value_name = "FEATURES", global = true)]
-    allow_unsafe: Option<String>,
+
+    /// 官方不安全的可选特性（如 TokenSourceExec），可重复或逗号分隔
+    #[arg(
+        long = "allow-unsafe",
+        alias = "allow_unsafe",
+        value_name = "FEATURES",
+        global = true,
+        value_delimiter = ',',
+        action = clap::ArgAction::Append
+    )]
+    allow_unsafe: Vec<String>,
+
+    // ---- 官方 frps flags（v0.72.1 `RegisterServerConfigFlags`）----
+    /// 监听地址（官方 `--bind_addr`，默认 0.0.0.0）
+    #[arg(
+        long = "bind-addr",
+        alias = "bind_addr",
+        value_name = "ADDR",
+        global = true
+    )]
+    bind_addr: Option<String>,
+
+    /// KCP 监听 UDP 端口（官方 `--kcp_bind_port`）
+    #[arg(
+        long = "kcp-bind-port",
+        alias = "kcp_bind_port",
+        value_name = "PORT",
+        global = true
+    )]
+    kcp_bind_port: Option<u16>,
+
+    /// QUIC 监听 UDP 端口（官方 `--quic_bind_port`）
+    #[arg(
+        long = "quic-bind-port",
+        alias = "quic_bind_port",
+        value_name = "PORT",
+        global = true
+    )]
+    quic_bind_port: Option<u16>,
+
+    /// 代理/虚拟主机监听地址（官方 `--proxy_bind_addr`，默认 0.0.0.0）
+    #[arg(
+        long = "proxy-bind-addr",
+        alias = "proxy_bind_addr",
+        value_name = "ADDR",
+        global = true
+    )]
+    proxy_bind_addr: Option<String>,
+
+    /// HTTP 虚拟主机端口（官方 `--vhost_http_port`）
+    #[arg(
+        long = "vhost-http-port",
+        alias = "vhost_http_port",
+        value_name = "PORT",
+        global = true
+    )]
+    vhost_http_port: Option<u16>,
+
+    /// HTTPS 虚拟主机端口（官方 `--vhost_https_port`）
+    #[arg(
+        long = "vhost-https-port",
+        alias = "vhost_https_port",
+        value_name = "PORT",
+        global = true
+    )]
+    vhost_https_port: Option<u16>,
+
+    /// vhost HTTP 响应头超时秒数（官方 `--vhost_http_timeout`，默认 60）
+    #[arg(
+        long = "vhost-http-timeout",
+        alias = "vhost_http_timeout",
+        value_name = "SECS",
+        global = true
+    )]
+    vhost_http_timeout: Option<u64>,
+
+    /// 面板监听地址（官方 `--dashboard_addr`，默认 0.0.0.0）
+    #[arg(
+        long = "dashboard-addr",
+        alias = "dashboard_addr",
+        value_name = "ADDR",
+        global = true
+    )]
+    dashboard_addr: Option<String>,
+
+    /// 面板端口（官方 `--dashboard_port`，0/不写 = 不启用）
+    #[arg(
+        long = "dashboard-port",
+        alias = "dashboard_port",
+        value_name = "PORT",
+        global = true
+    )]
+    dashboard_port: Option<u16>,
+
+    /// 面板用户名（官方 `--dashboard_user`，默认 admin）
+    #[arg(
+        long = "dashboard-user",
+        alias = "dashboard_user",
+        value_name = "USER",
+        global = true
+    )]
+    dashboard_user: Option<String>,
+
+    /// 面板密码（官方 `--dashboard_pwd`，默认 admin）
+    #[arg(
+        long = "dashboard-pwd",
+        alias = "dashboard_pwd",
+        value_name = "PASSWORD",
+        global = true
+    )]
+    dashboard_pwd: Option<String>,
+
+    /// 开启 Prometheus 指标（官方 `--enable_prometheus`）
+    #[arg(long = "enable-prometheus", alias = "enable_prometheus", value_name = "BOOL", num_args = 0..=1, default_missing_value = "true", global = true)]
+    enable_prometheus: Option<bool>,
+
+    /// 日志文件路径（官方 `--log_file`，默认 console）
+    #[arg(
+        long = "log-file",
+        alias = "log_file",
+        value_name = "PATH",
+        global = true
+    )]
+    log_file: Option<String>,
+
+    /// 日志保留天数（官方 `--log_max_days`，默认 3）
+    #[arg(
+        long = "log-max-days",
+        alias = "log_max_days",
+        value_name = "DAYS",
+        global = true
+    )]
+    log_max_days: Option<i64>,
+
+    /// 禁用控制台 ANSI 颜色（官方 `--disable_log_color`）
+    #[arg(long = "disable-log-color", alias = "disable_log_color", value_name = "BOOL", num_args = 0..=1, default_missing_value = "true", global = true)]
+    disable_log_color: Option<bool>,
+
+    /// 泛域名后缀（官方 `--subdomain_host`）
+    #[arg(
+        long = "subdomain-host",
+        alias = "subdomain_host",
+        value_name = "HOST",
+        global = true
+    )]
+    subdomain_host: Option<String>,
+
+    /// 允许客户端申请的端口范围（官方 `--allow_ports`，如 `20000-30000`）
+    #[arg(
+        long = "allow-ports",
+        alias = "allow_ports",
+        value_name = "RANGES",
+        global = true
+    )]
+    allow_ports: Option<String>,
+
+    /// 单个客户端最多端口数（官方 `--max_ports_per_client`）
+    #[arg(
+        long = "max-ports-per-client",
+        alias = "max_ports_per_client",
+        value_name = "N",
+        global = true
+    )]
+    max_ports_per_client: Option<i64>,
+
+    /// 强制客户端使用 TLS（官方 `--tls_only`，对应 transport.tls.force）
+    #[arg(long = "tls-only", alias = "tls_only", value_name = "BOOL", num_args = 0..=1, default_missing_value = "true", global = true)]
+    tls_only: Option<bool>,
+
+    /// 面板 TLS 证书（官方 `--dashboard_tls_cert_file`）
+    #[arg(
+        long = "dashboard-tls-cert-file",
+        alias = "dashboard_tls_cert_file",
+        value_name = "PATH",
+        global = true
+    )]
+    dashboard_tls_cert_file: Option<String>,
+
+    /// 面板 TLS 私钥（官方 `--dashboard_tls_key_file`）
+    #[arg(
+        long = "dashboard-tls-key-file",
+        alias = "dashboard_tls_key_file",
+        value_name = "PATH",
+        global = true
+    )]
+    dashboard_tls_key_file: Option<String>,
+
+    /// 开启面板 TLS（官方 `--dashboard_tls_mode`；需同时给证书/私钥）
+    #[arg(long = "dashboard-tls-mode", alias = "dashboard_tls_mode", value_name = "BOOL", num_args = 0..=1, default_missing_value = "true", global = true)]
+    dashboard_tls_mode: Option<bool>,
 
     /// 只检查配置文件是否合法，不真正启动（用于 systemd reload 前的预检 / CI）
     #[arg(long)]
     check: bool,
 
-    /// 子命令（与官方 `frps` 对齐，目前只有 `verify`）
+    /// 子命令（与官方 `frps` 对齐：`verify`、`completion`）
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -79,6 +294,20 @@ struct Cli {
 enum Command {
     /// 校验配置文件（等价官方 `frps verify -c <配置>` 与 NFrp `--check`）
     Verify(VerifyArgs),
+
+    /// 生成 shell 自动补全脚本（官方 `frps completion bash|zsh|fish|powershell`）
+    Completion(CompletionArgs),
+}
+
+#[derive(Args, Debug)]
+struct CompletionArgs {
+    /// 目标 shell：bash / zsh / fish / powershell
+    #[arg(value_enum, value_name = "SHELL")]
+    shell: clap_complete::Shell,
+
+    /// 关闭补全描述（与官方同名 flag；clap_complete 生成器始终带描述）
+    #[arg(long = "no-descriptions")]
+    no_descriptions: bool,
 }
 
 #[derive(Args, Debug)]
@@ -112,6 +341,15 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
+    if let Some(Command::Completion(a)) = &cli.command {
+        use std::io::Write as _;
+        let mut cmd = Cli::command();
+        let mut out = Vec::new();
+        clap_complete::generate(a.shell, &mut cmd, "nfrp-server", &mut out);
+        std::io::stdout().write_all(&out)?;
+        return Ok(());
+    }
+
     if cli.print_example {
         println!("{}", ServerConfig::example_toml());
         return Ok(());
@@ -122,11 +360,23 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
+    let verify_only = matches!(cli.command, Some(Command::Verify(_)));
+    let explicit_config = cli.config.is_some();
     let path = cli
         .config
         .clone()
         .unwrap_or_else(|| default_config_path("server.toml"));
-    if !path.exists() {
+    let (path, mut cfg) = if path.exists() {
+        // 官方 `--strict-config`（默认 true）；false 时未知字段按官方语义忽略。
+        let cfg = nfrp_common::config::load_server_config(&path, cli.strict_config)
+            .with_context(|| format!("读取配置 {} 失败", path.display()))?;
+        (Some(path), cfg)
+    } else if !explicit_config && !verify_only {
+        // 官方 frps 不传 `-c` 时完全由 flags 配置（v0.72.1 `RegisterServerConfigFlags`）；
+        // NFRP 传统上默认读 ./server.toml。保留"默认文件存在则优先读文件"的
+        // 既有行为，文件不存在时回落到官方 flags 模式（默认 + 显式 flags）。
+        (None, ServerConfig::default())
+    } else {
         anyhow::bail!(
             "配置文件不存在：{}\n可先执行：{} --gen-config {}",
             path.display(),
@@ -135,21 +385,12 @@ async fn main() -> Result<()> {
                 .unwrap_or_else(|| "nfrp-server".into()),
             path.display()
         );
-    }
-    let mut cfg =
-        ServerConfig::load(&path).with_context(|| format!("读取配置 {} 失败", path.display()))?;
-    if let Some(p) = &cli.protocol {
-        cfg.protocol = p
-            .parse::<nfrp_common::config::Protocol>()
-            .map_err(anyhow::Error::msg)?;
-    }
-    if let Some(port) = cli.port {
-        cfg.bind_port = Some(port);
-    }
-    if let Some(token) = &cli.token {
-        cfg.token = token.clone();
-        cfg.auth.token = token.clone();
-    }
+    };
+    let flags_only = path.is_none();
+    // 所有官方 frps flags 在这里落到 ServerConfig 上；已有 NFRP 覆盖项
+    // （--protocol/--port/--token/--log-level）同样保留。flags-only 模式用
+    // 官方 flag 默认值补齐；读文件时只覆盖显式给出的 flag。
+    apply_server_cli_flags(&mut cfg, &cli, flags_only)?;
 
     // `auth.tokenSource` —— 服务端的**期望 token** 也能来自外部源。
     //
@@ -168,7 +409,7 @@ async fn main() -> Result<()> {
             src.validate()
                 .with_context(|| "auth.tokenSource 配置有误")?;
             if src.kind == "exec"
-                && !cli.allow_unsafe.as_deref().is_some_and(|v| {
+                && !cli.allow_unsafe.iter().any(|v| {
                     v.split(',')
                         .any(|f| f.trim().eq_ignore_ascii_case("TokenSourceExec"))
                 })
@@ -392,7 +633,10 @@ async fn main() -> Result<()> {
         // 等于给了一个**假绿灯** —— 而它恰好在安全相关配置上最容易被信。
         validate(&cfg)?;
         nfrp_server::serve::preflight(&cfg)?;
-        println!("配置 {} 合法", path.display());
+        match &path {
+            Some(path) => println!("配置 {} 合法", path.display()),
+            None => println!("命令行参数配置合法（未使用配置文件）"),
+        }
         return Ok(());
     }
     validate(&cfg)?;
@@ -401,7 +645,7 @@ async fn main() -> Result<()> {
     let registry = Arc::new(Registry::new(limits_from(&cfg)));
     registry.set_plugins(plugin_manager);
     let extras = nfrp_server::ServeExtras {
-        config_path: Some(path.clone()),
+        config_path: path.clone(),
         log_handle,
     };
     nfrp_server::serve_with(cfg, registry, extras).await
@@ -447,6 +691,126 @@ async fn main() -> Result<()> {
 /// （所有人都匹配不上角色）。正确做法是新增一种角色匹配方式并让
 /// 两者共存、文档说明迁移路径 —— 那是独立的架构改动，不该塞进一个
 /// 安全修复版本里。本版先做**诚实告警**，把"你以为的"和"实际的"对齐。
+/// 把官方 frps 命令行 flags（v0.72.1 `RegisterServerConfigFlags`）应用到
+/// `ServerConfig`，并保留 NFRP 自己的 `--protocol` / `--port`（作为
+/// `--bind-port` 的别名）/ `--token` / `--log-level` 覆盖项。
+///
+/// `flags_only = true`（没传 `-c` 且默认 `server.toml` 不存在）时按官方
+/// flag 默认值填 `ServerConfig::default()`；读文件时只覆盖显式给出的 flag，
+/// 避免官方默认值（如 dashboard 0.0.0.0/admin）盖掉配置文件里的值。
+fn apply_server_cli_flags(cfg: &mut ServerConfig, cli: &Cli, flags_only: bool) -> Result<()> {
+    if let Some(p) = &cli.protocol {
+        cfg.protocol = p
+            .parse::<nfrp_common::config::Protocol>()
+            .map_err(anyhow::Error::msg)?;
+    }
+    if let Some(port) = cli.bind_port {
+        cfg.bind_port = Some(port);
+    } else if flags_only {
+        cfg.bind_port = Some(7000);
+    }
+    if let Some(token) = &cli.token {
+        cfg.token = token.clone();
+        cfg.auth.token = token.clone();
+        // 热重载据此区分「CLI 覆盖的 token」与文件里的静态 token（Round 25）；
+        // 仅仅两处字段相等不足以判断 —— `[auth] token` 经 hoist 后也如此。
+        cfg.token_from_cli = true;
+    }
+    if let Some(addr) = &cli.bind_addr {
+        cfg.bind_addr = addr.trim().to_string();
+        cfg.bind_addr_explicitly_set = true;
+    } else if flags_only {
+        cfg.bind_addr = "0.0.0.0".to_string();
+    }
+    if let Some(port) = cli.kcp_bind_port {
+        cfg.kcp_bind_port = (port > 0).then_some(port);
+    }
+    if let Some(port) = cli.quic_bind_port {
+        cfg.quic_bind_port = (port > 0).then_some(port);
+    }
+    if let Some(addr) = &cli.proxy_bind_addr {
+        cfg.proxy_bind_addr = addr.clone();
+    } else if flags_only {
+        cfg.proxy_bind_addr = "0.0.0.0".to_string();
+    }
+    if let Some(port) = cli.vhost_http_port {
+        cfg.vhost_http_port = (port > 0).then_some(port);
+    }
+    if let Some(port) = cli.vhost_https_port {
+        cfg.vhost_https_port = (port > 0).then_some(port);
+    }
+    if let Some(timeout) = cli.vhost_http_timeout {
+        cfg.vhost_http_timeout = timeout;
+    }
+
+    // 官方 dashboard_* flags 写的是 `c.WebServer.*`；NFRP 同时有历史顶层
+    // `dashboard_*` 字段，两个都写，保证 effective_dashboard_* 与面板安全
+    // 检查看到同一份值。
+    if let Some(addr) = &cli.dashboard_addr {
+        cfg.web_server.addr = addr.clone();
+    } else if flags_only {
+        cfg.web_server.addr = "0.0.0.0".to_string();
+    }
+    if let Some(port) = cli.dashboard_port {
+        cfg.dashboard_port = (port > 0).then_some(port);
+        cfg.web_server.port = port;
+    }
+    let dashboard_user = cli
+        .dashboard_user
+        .clone()
+        .or_else(|| flags_only.then(|| "admin".to_string()));
+    let dashboard_pwd = cli
+        .dashboard_pwd
+        .clone()
+        .or_else(|| flags_only.then(|| "admin".to_string()));
+    if let Some(user) = dashboard_user {
+        cfg.dashboard_user = user.clone();
+        cfg.web_server.user = user;
+    }
+    if let Some(pwd) = dashboard_pwd {
+        cfg.dashboard_pwd = pwd.clone();
+        cfg.web_server.password = pwd;
+    }
+    if let Some(enabled) = cli.enable_prometheus {
+        cfg.enable_prometheus = enabled;
+    }
+    if let Some(to) = &cli.log_file {
+        cfg.log_to = to.clone();
+    }
+    if let Some(days) = cli.log_max_days {
+        cfg.max_days = days;
+    }
+    if let Some(disabled) = cli.disable_log_color {
+        cfg.disable_print_color = disabled;
+    }
+    if let Some(level) = &cli.log_level {
+        cfg.log_level = level.clone();
+    }
+    if let Some(host) = &cli.subdomain_host {
+        cfg.subdomain_host = host.clone();
+    }
+    if let Some(ranges) = &cli.allow_ports {
+        cfg.allow_ports =
+            nfrp_common::config::parse_port_ranges(ranges).map_err(anyhow::Error::msg)?;
+    }
+    if let Some(max) = cli.max_ports_per_client {
+        cfg.max_ports_per_client = max;
+    }
+    if let Some(tls_only) = cli.tls_only {
+        cfg.tls_force = tls_only;
+    }
+    if cli.dashboard_tls_mode == Some(true) {
+        cfg.web_server.tls.present = true;
+        if let Some(cert) = &cli.dashboard_tls_cert_file {
+            cfg.web_server.tls.cert_file = cert.clone();
+        }
+        if let Some(key) = &cli.dashboard_tls_key_file {
+            cfg.web_server.tls.key_file = key.clone();
+        }
+    }
+    Ok(())
+}
+
 fn rbac_identity_is_unverifiable(cfg: &ServerConfig) -> bool {
     !cfg.roles.is_empty() && !cfg.effective_auth().token.is_empty()
 }
@@ -1217,13 +1581,13 @@ mod tests {
         .expect("官方 frps verify 子命令应可解析");
         assert!(matches!(verify.command, Some(Command::Verify(_))));
         assert_eq!(
-            verify
-                .command
-                .as_ref()
-                .and_then(|Command::Verify(a)| a.config.clone()),
+            verify.command.as_ref().and_then(|cmd| match cmd {
+                Command::Verify(a) => a.config.clone(),
+                _ => None,
+            }),
             Some("server.toml".into())
         );
-        assert_eq!(verify.allow_unsafe.as_deref(), Some("TokenSourceExec"));
+        assert_eq!(verify.allow_unsafe, vec!["TokenSourceExec".to_string()]);
 
         let old = Cli::try_parse_from(["nfrp-server", "--check", "-c", "server.toml"])
             .expect("NFRP 原有 --check 仍可解析");
@@ -3769,5 +4133,169 @@ port = 48363
             "trim 后的监听地址应通过预检：{:?}",
             validate(&c).err()
         );
+    }
+
+    // ---- Round 25：官方 frps flags / strict-config / completion ----
+
+    #[test]
+    fn official_frps_flags_解析并落到_server_config() {
+        let cli = Cli::try_parse_from([
+            "nfrp-server",
+            "--bind-addr",
+            "127.0.0.1",
+            "-p",
+            "17100",
+            "--kcp-bind-port",
+            "17101",
+            "--quic-bind-port",
+            "17102",
+            "--proxy-bind-addr",
+            "127.0.0.2",
+            "--vhost-http-port",
+            "18080",
+            "--vhost-https-port",
+            "18443",
+            "--vhost-http-timeout",
+            "42",
+            "--dashboard-addr",
+            "127.0.0.3",
+            "--dashboard-port",
+            "17500",
+            "--dashboard-user",
+            "boss",
+            "--dashboard-pwd",
+            "s3cret",
+            "--enable-prometheus",
+            "--log-file",
+            "console",
+            "--log-level",
+            "debug",
+            "--log-max-days",
+            "9",
+            "--disable-log-color",
+            "-t",
+            "a-sufficiently-long-token-123456",
+            "--subdomain-host",
+            "example.com",
+            "--allow-ports",
+            "20000-20002,21000",
+            "--max-ports-per-client",
+            "5",
+            "--tls-only",
+            "--dashboard-tls-cert-file",
+            "dash.pem",
+            "--dashboard-tls-key-file",
+            "dash.key",
+            "--dashboard-tls-mode",
+        ])
+        .expect("官方 frps flags 应全部可解析");
+        let mut cfg = ServerConfig::default();
+        apply_server_cli_flags(&mut cfg, &cli, true).expect("flags 应可应用");
+        assert_eq!(cfg.bind_addr, "127.0.0.1");
+        assert!(cfg.bind_addr_explicitly_set);
+        assert_eq!(cfg.bind_port, Some(17100));
+        assert_eq!(cfg.frp_bind_port(), 17100);
+        assert_eq!(cfg.kcp_bind_port, Some(17101));
+        assert_eq!(cfg.quic_bind_port, Some(17102));
+        assert_eq!(cfg.proxy_bind_addr, "127.0.0.2");
+        assert_eq!(cfg.vhost_http_port, Some(18080));
+        assert_eq!(cfg.vhost_https_port, Some(18443));
+        assert_eq!(cfg.vhost_http_timeout, 42);
+        assert_eq!(cfg.dashboard_port, Some(17500));
+        assert_eq!(cfg.web_server.port, 17500);
+        assert_eq!(cfg.web_server.addr, "127.0.0.3");
+        assert_eq!(cfg.dashboard_user, "boss");
+        assert_eq!(cfg.dashboard_pwd, "s3cret");
+        assert_eq!(cfg.web_server.user, "boss");
+        assert_eq!(cfg.web_server.password, "s3cret");
+        assert!(cfg.enable_prometheus);
+        assert_eq!(cfg.log_to, "console");
+        assert_eq!(cfg.log_level, "debug");
+        assert_eq!(cfg.max_days, 9);
+        assert!(cfg.disable_print_color);
+        assert_eq!(
+            cfg.effective_auth().token,
+            "a-sufficiently-long-token-123456"
+        );
+        assert!(
+            cfg.token_from_cli,
+            "CLI -t 覆盖必须记录 token_from_cli 标记（热重载据此区分 CLI 与文件 token）"
+        );
+        assert_eq!(cfg.subdomain_host, "example.com");
+        assert_eq!(
+            nfrp_common::config::format_port_ranges(&cfg.allow_ports),
+            "20000-20002,21000"
+        );
+        assert_eq!(cfg.max_ports_per_client, 5);
+        assert!(cfg.tls_force);
+        assert!(cfg.web_server.tls.present);
+        assert_eq!(cfg.web_server.tls.cert_file, "dash.pem");
+        assert_eq!(cfg.web_server.tls.key_file, "dash.key");
+    }
+
+    #[test]
+    fn flags_only_默认值对齐官方且旧_port_别名仍可用() {
+        let cli = Cli::try_parse_from(["nfrp-server"]).unwrap();
+        let mut cfg = ServerConfig::default();
+        apply_server_cli_flags(&mut cfg, &cli, true).unwrap();
+        assert!(
+            !cfg.token_from_cli,
+            "没给 -t 时不得把文件/默认 token 标成 CLI 覆盖"
+        );
+        assert_eq!(cfg.bind_port, Some(7000));
+        assert_eq!(cfg.bind_addr, "0.0.0.0");
+        assert_eq!(cfg.proxy_bind_addr, "0.0.0.0");
+        assert_eq!(cfg.web_server.addr, "0.0.0.0");
+        assert_eq!(cfg.dashboard_user, "admin");
+        assert_eq!(cfg.dashboard_pwd, "admin");
+        assert_eq!(cfg.web_server.user, "admin");
+        assert_eq!(cfg.web_server.password, "admin");
+        assert_eq!(cfg.dashboard_port, None);
+
+        let old = Cli::try_parse_from(["nfrp-server", "--port", "17123"]).unwrap();
+        let mut cfg = ServerConfig::default();
+        apply_server_cli_flags(&mut cfg, &old, false).unwrap();
+        assert_eq!(cfg.bind_port, Some(17123));
+        // 读文件模式只覆盖显式 flag，不拿官方默认值盖掉配置。
+        let mut cfg = ServerConfig::default();
+        cfg.bind_addr = "10.0.0.1".into();
+        cfg.proxy_bind_addr = "10.0.0.2".into();
+        apply_server_cli_flags(&mut cfg, &cli, false).unwrap();
+        assert_eq!(cfg.bind_addr, "10.0.0.1");
+        assert_eq!(cfg.proxy_bind_addr, "10.0.0.2");
+    }
+
+    #[test]
+    fn strict_config_与_completion_解析() {
+        for argv in [
+            vec!["nfrp-server", "--strict-config=false"],
+            vec!["nfrp-server", "--strict_config=false"],
+            vec![
+                "nfrp-server",
+                "verify",
+                "-c",
+                "s.toml",
+                "--strict-config=false",
+            ],
+        ] {
+            let cli = Cli::try_parse_from(argv.iter().copied()).unwrap();
+            assert!(!cli.strict_config, "{argv:?}");
+        }
+        assert!(Cli::try_parse_from(["nfrp-server"]).unwrap().strict_config);
+
+        for shell in ["bash", "zsh", "fish", "powershell"] {
+            let cli = Cli::try_parse_from(["nfrp-server", "completion", shell])
+                .unwrap_or_else(|e| panic!("{shell}: {e}"));
+            assert!(matches!(cli.command, Some(Command::Completion(_))));
+        }
+        let mut cmd = Cli::command();
+        let mut out = Vec::new();
+        clap_complete::generate(
+            clap_complete::Shell::Bash,
+            &mut cmd,
+            "nfrp-server",
+            &mut out,
+        );
+        assert!(String::from_utf8_lossy(&out).contains("nfrp-server"));
     }
 }

@@ -55,7 +55,7 @@ use crate::cli::{AdminArgs, ReloadArgs, VerifyArgs};
 /// 本项目**此前已因"假绿灯"栽过一次**：`reject_unimplemented_plugin` 的注释里
 /// 写着 `frpc verify` 对着未实现的插件回"配置校验通过"，用户拿绿灯上线、
 /// 全量连接才逐个失败。
-pub(crate) fn cmd_verify(a: &VerifyArgs, allow_unsafe: &[String]) -> Result<()> {
+pub(crate) fn cmd_verify(a: &VerifyArgs, allow_unsafe: &[String], strict: bool) -> Result<()> {
     let path = a
         .config
         .clone()
@@ -66,7 +66,7 @@ pub(crate) fn cmd_verify(a: &VerifyArgs, allow_unsafe: &[String]) -> Result<()> 
     // 走与真正启动相同的 `ClientConfig::load`：模板渲染（`.Envs` 等）、
     // `includes` 合并、重名检查都在这里；不再自己读原文调 `parse_client`，
     // 否则 `verify` 与启动会走两条逐渐漂移的路径。
-    match ClientConfig::load(&path) {
+    match nfrp_common::config::load_client_config(&path, strict) {
         Ok(cfg) => {
             // 与启动同口径的启动期校验。
             //
@@ -266,19 +266,22 @@ fn admin_base(cfg: &ClientConfig) -> Result<String> {
 }
 
 /// 读配置、算出管理界面地址。
-fn load_admin_cfg_path(path: Option<std::path::PathBuf>) -> Result<(ClientConfig, String)> {
+fn load_admin_cfg_path(
+    path: Option<std::path::PathBuf>,
+    strict: bool,
+) -> Result<(ClientConfig, String)> {
     let path = path.unwrap_or_else(|| default_config_path("client.toml"));
     if !path.exists() {
         bail!("配置文件不存在：{}", path.display());
     }
-    let cfg =
-        ClientConfig::load(&path).with_context(|| format!("读取配置 {} 失败", path.display()))?;
+    let cfg = nfrp_common::config::load_client_config(&path, strict)
+        .with_context(|| format!("读取配置 {} 失败", path.display()))?;
     let base = admin_base(&cfg)?;
     Ok((cfg, base))
 }
 
-fn load_admin_cfg(a: &AdminArgs) -> Result<(ClientConfig, String)> {
-    load_admin_cfg_path(a.config.clone())
+fn load_admin_cfg(a: &AdminArgs, strict: bool) -> Result<(ClientConfig, String)> {
+    load_admin_cfg_path(a.config.clone(), strict)
 }
 
 fn admin_headers(cfg: &ClientConfig, csrf: bool) -> Vec<(String, String)> {
@@ -302,8 +305,8 @@ fn header_refs(h: &[(String, String)]) -> Vec<(&str, &str)> {
 }
 
 /// `status` 子命令：打印运行中客户端的状态（走本地管理界面 API）。
-pub(crate) async fn cmd_status(a: &AdminArgs) -> Result<()> {
-    let (cfg, base) = load_admin_cfg(a)?;
+pub(crate) async fn cmd_status(a: &AdminArgs, strict: bool) -> Result<()> {
+    let (cfg, base) = load_admin_cfg(a, strict)?;
     let url = format!("{base}/api/status");
     let headers = admin_headers(&cfg, false);
     let opts = nfrp_common::httpc::Options {
@@ -321,8 +324,8 @@ pub(crate) async fn cmd_status(a: &AdminArgs) -> Result<()> {
 }
 
 /// `stop` 子命令：让运行中的客户端退出（走本地管理界面 API）。
-pub(crate) async fn cmd_stop(a: &AdminArgs) -> Result<()> {
-    let (cfg, base) = load_admin_cfg(a)?;
+pub(crate) async fn cmd_stop(a: &AdminArgs, strict: bool) -> Result<()> {
+    let (cfg, base) = load_admin_cfg(a, strict)?;
     let url = format!("{base}/api/stop");
     let headers = admin_headers(&cfg, true);
     let opts = nfrp_common::httpc::Options {
@@ -401,14 +404,15 @@ fn parse_api_timeout(raw: &str) -> Result<Duration> {
 pub(crate) async fn cmd_reload(
     a: &ReloadArgs,
     root_config: Option<&std::path::Path>,
+    strict: bool,
 ) -> Result<()> {
     let path = a
         .config
         .clone()
         .or_else(|| root_config.map(std::path::Path::to_path_buf));
-    let (cfg, base) = load_admin_cfg_path(path)?;
+    let (cfg, base) = load_admin_cfg_path(path, strict)?;
     let timeout = parse_api_timeout(&a.api_timeout)?;
-    let url = format!("{base}/api/reload?strictConfig=true");
+    let url = format!("{base}/api/reload?strictConfig={strict}");
     let headers = admin_headers(&cfg, false);
     let opts = nfrp_common::httpc::Options {
         insecure_skip_verify: cfg.web_server.tls.is_enabled(),

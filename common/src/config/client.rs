@@ -643,7 +643,7 @@ impl Default for ClientConfig {
 
 /// 动态代理的持久化配置（`[store]`）。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct StoreConfig {
     /// 落盘路径。留空 = 不持久化（与老版本一致）。
     ///
@@ -662,7 +662,7 @@ pub struct StoreConfig {
 /// `trustedCaFile` / `serverName` 也一并接受，保证官方 TOML 能直接解析；
 /// 当前 Web 面板不做客户端证书认证，因此这两个字段不参与服务端监听。
 #[derive(Clone, Default, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct WebTlsConfig {
     /// 配置里是否真的出现了 `[...tls]` 表。官方用 `*TLSConfig` 区分“没写”
     /// 与“写了空表”：空表会走校验并因缺 certFile/keyFile 被拒绝。
@@ -741,7 +741,7 @@ impl std::fmt::Debug for WebTlsConfig {
 /// 与 `webServer` 不同，它不提供面板页面或管理 API；`[metricsServer.tls]`
 /// 与 `[webServer.tls]` 使用同一套证书字段。
 #[derive(Clone, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct MetricsServerConfig {
     /// 默认仅监听回环（官方 `Complete()`：空值回落到 `127.0.0.1`）。
     pub addr: String,
@@ -813,7 +813,7 @@ impl MetricsServerConfig {
 ///
 /// 官方 frpc 也有同名段落，字段名保持一致（`addr` / `port` / `user` / `password`）。
 #[derive(Clone, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct WebServerConfig {
     /// 监听地址。**默认 `127.0.0.1`** —— 这个界面能动态开端口，
     /// 默认暴露到公网等于把内网敞开，需要远程访问请显式写 `0.0.0.0`

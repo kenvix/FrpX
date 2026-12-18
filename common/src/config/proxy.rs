@@ -26,7 +26,6 @@ use super::defaults::{
 ///
 /// 字段名保持一致（`name` / `value`），所以官方配置可以直接搬过来。
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
 pub struct HttpHeader {
     #[serde(default)]
     pub name: String,
@@ -40,7 +39,6 @@ pub struct HttpHeader {
 /// 故意不在这里声明 —— 声明了却不生效，等于给用户一个"我加密了"的假象，
 /// 那比配置报错危险得多。至今为止它们是"未知字段被忽略"，行为不变。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ProxyTransportConfig {
     /// 与顶层 `proxyProtocolVersion` 是同一件事，两种写法都认
     /// （官方 frp 放这里，老式 INI 放代理顶层）。
@@ -54,7 +52,6 @@ pub struct ProxyTransportConfig {
 
 /// 单个代理的配置。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ProxyConfig {
     /// 代理名，全局唯一（服务端用它匹配工作连接）。
     pub name: String,
@@ -362,7 +359,7 @@ impl ProxyConfig {
 /// `disableAssistedAddrs` 开关。`NatTraversal` 本身在官方是可选指针（nil 与
 /// 全 false 等价），这里用默认全 false 的结构体承载。
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct NatTraversalConfig {
     /// 官方 `nathole.PrepareOptions.DisableAssistedAddrs`：开启后
     /// `Prepare` 返回的 `AssistedAddrs` 为空（默认 false：发送本机网卡地址）。
@@ -386,7 +383,7 @@ impl NatTraversalConfig {
 /// 把连上来的流量通过服务端送到远端的 provider，最后到达 provider 的内网服务。
 /// 官方访客的 `[visitors.transport]`：只影响 visitor -> frps 这一条连接。
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct VisitorTransportConfig {
     #[serde(default, rename = "useEncryption", alias = "use_encryption")]
     pub use_encryption: bool,
@@ -395,7 +392,6 @@ pub struct VisitorTransportConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct VisitorConfig {
     /// visitor 自己的名字（仅本地使用，可与 provider 的代理名不同）。
     ///

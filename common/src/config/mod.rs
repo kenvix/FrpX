@@ -21,6 +21,8 @@ mod server;
 mod template;
 mod validate;
 
+pub(crate) use self::parse::strict_config_enabled;
+
 #[cfg(test)]
 mod tests;
 
@@ -34,9 +36,11 @@ pub use self::defaults::{
     DEFAULT_WORK_CONN_IDLE_TIMEOUT, DEFAULT_WORK_PORT, MAX_UDP_PACKET_SIZE,
 };
 pub use self::parse::{
-    default_config_path, is_visitor_type, parse_client, parse_client_toml, parse_server,
-    parse_server_toml, plugin_type_supported, unimplemented_plugin_types,
-    visitor_plugin_type_supported, OFFICIAL_PLUGIN_TYPES, SUPPORTED_PLUGIN_TYPES,
+    default_config_path, is_visitor_type, load_client_config, load_server_config, parse_client,
+    parse_client_toml, parse_client_toml_with_strict, parse_client_with_strict, parse_server,
+    parse_server_toml, parse_server_toml_with_strict, parse_server_with_strict,
+    plugin_type_supported, unimplemented_plugin_types, visitor_plugin_type_supported,
+    with_strict_config, OFFICIAL_PLUGIN_TYPES, SUPPORTED_PLUGIN_TYPES,
     SUPPORTED_VISITOR_PLUGIN_TYPES, SUPPORTED_VISITOR_TYPES,
 };
 pub use self::ports::{format_port_ranges, parse_port_ranges, port_allowed, PortRange};
