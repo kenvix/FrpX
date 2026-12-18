@@ -476,7 +476,7 @@ async fn main() -> Result<()> {
     let previous_run_id = Arc::new(std::sync::Mutex::new(None));
 
     loop {
-        let fut = run_session(SessionDeps {
+        let deps = SessionDeps {
             cfg: cfg.clone(),
             session_tx: session_tx.clone(),
             health: health.clone(),
@@ -486,10 +486,28 @@ async fn main() -> Result<()> {
             proxies: proxies.clone(),
             hub: hub.clone(),
             previous_run_id: previous_run_id.clone(),
-        });
+            register_timeouts: Default::default(),
+        };
+        // Round 19：`run_session` 的握手 future 在 debug 构建下非常大（TLS +
+        // frp-v2 握手 + 整段会话状态机）。直接在本函数里 `.await` 会让它
+        // 跟着 `#[tokio::main]` 的主 future 在**主线程 1 MiB 栈**上轮询：
+        // Windows debug 实测 `protocol = "frp-v2"` + `tls_enable = true` +
+        // `tcp_mux = false` 会在打印「开始握手」后栈溢出（0xc00000fd）。
+        // `Box::pin` 只把 future 状态搬上堆，轮询栈仍在主线程，所以不够。
+        // 这里用 `tokio::spawn` 把整段会话放到 tokio worker 线程（默认 2 MiB
+        // 栈）上执行，main 只 await `JoinHandle`；关停/stop 时 abort 并等它
+        // 收尾，保持原来 select 的取消语义。
+        let mut session = tokio::spawn(async move { run_session(deps).await });
         let mut retry_delay = Duration::from_secs(cfg.reconnect_interval);
         tokio::select! {
-            r = fut => {
+            joined = &mut session => {
+                let r = match joined {
+                    Ok(r) => r,
+                    // 任务 panic 仍按原语义在 main 上继续展开/中止进程，
+                    // 不能悄悄变成「会话出错 → 无限重连」把 panic 藏起来。
+                    Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+                    Err(e) => Err(anyhow!("会话任务异常结束：{e}")),
+                };
                 match r {
                     Ok(()) => {
                         info!("与控制服务端的会话结束");
@@ -549,10 +567,14 @@ async fn main() -> Result<()> {
                 }
             }
             _ = &mut shutdown => {
+                session.abort();
+                let _ = session.await;
                 info!("客户端已停止");
                 return Ok(());
             }
             _ = wait_stop(&mut stop_rx) => {
+                session.abort();
+                let _ = session.await;
                 info!("收到 stop 命令（来自本地管理界面），客户端退出");
                 return Ok(());
             }
