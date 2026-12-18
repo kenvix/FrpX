@@ -35,11 +35,11 @@ use nfrp_common::{
         msg::{FrpMessage, Ping, UdpPacket},
         stream::BoxStream,
     },
-    util,
+    socket, util,
 };
 use tokio::{
     io::AsyncWriteExt,
-    net::{TcpListener, TcpStream, UdpSocket},
+    net::{TcpListener, TcpStream},
     sync::watch,
 };
 use tracing::{debug, info, warn};
@@ -681,7 +681,7 @@ async fn run_sudp(
     target: String,
     addr: std::net::SocketAddr,
 ) -> Result<()> {
-    let sock = UdpSocket::bind(addr).await.with_context(|| {
+    let sock = socket::bind_udp_dualstack(addr).with_context(|| {
         format!(
             "SUDP visitor [{}] 绑定本地 UDP {addr} 失败（端口可能被占用）",
             cfg.name
@@ -747,8 +747,12 @@ async fn run_sudp(
                                 debug!(visitor = %cfg.name, "SUDP 回包缺少访客地址，丢弃");
                                 continue;
                             };
-                            if let Err(e) = sock.send_to(pkt.payload(), dst).await {
-                                debug!(%dst, "SUDP 回写访客失败：{e}");
+                            // 回包目标可能是已归一的纯 V4 地址；Windows 的 AF_INET6
+                            // 双栈 socket 只接受 sockaddr_in6，回写前按 socket 家族
+                            // 换成 V4-mapped V6（与 server/src/udp_proxy.rs 一致）。
+                            let send_dst = socket::udp_send_target(&sock, dst);
+                            if let Err(e) = sock.send_to(pkt.payload(), send_dst).await {
+                                debug!(%dst, %send_dst, "SUDP 回写访客失败：{e}");
                             }
                         }
                         Ok(Some(_)) => {} // Ping 之类控制帧，本端自己消化
@@ -1054,6 +1058,7 @@ async fn transfer_to_fallback(
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, AtomicUsize};
+    use tokio::net::UdpSocket;
 
     fn unique(prefix: &str) -> String {
         let nanos = std::time::SystemTime::now()

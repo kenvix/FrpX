@@ -118,6 +118,7 @@ pub mod pprof_http;
 pub mod protocol;
 pub mod proxy_protocol;
 pub mod security;
+pub mod socket;
 pub mod stun;
 pub mod throttle;
 pub mod transport;
