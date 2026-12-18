@@ -17,10 +17,10 @@
          （**不估算**；构建/测试失败直接非零退出）
        - 与 QUALITY.md 的命令注释、合计行、四份 README 的命令注释与正文比对
     3. 忽略测试数（`ignored`），按平台取参考值
-       - 参考值来自机器可读锚点 `<!-- test-ignored: windows=14 linux=11 -->`，
-         分别写在 QUALITY.md 与四份 README 里
-       - Linux 有 1 条手动微基准 + 10 条文档示例，共 11；Windows 另加 3 条
-         `cfg(target_os = "windows")` 的 Wintun 测试，共 14。只按当前平台比对，
+       - 参考值来自机器可读锚点 `<!-- test-ignored: windows=16 linux=13 -->`，
+        分别写在 QUALITY.md 与四份 README 里
+       - Linux 有 3 条手动微基准 + 10 条文档示例，共 13；Windows 另加 3 条
+         `cfg(target_os = "windows")` 的 Wintun 测试，共 16。只按当前平台比对，
          不要求两边相同
     4. 四份 README、server/README.md、docs/index.html 与 docs/assets/i18n.js
        都写到的空载服务端常驻内存数字（本仓库实际存在的“体积/占用”数字）

@@ -213,6 +213,10 @@ criteria = "safe-to-deploy"
 version = "4.6.6"
 criteria = "safe-to-deploy"
 
+[[exemptions.clap_complete]]
+version = "4.6.12"
+criteria = "safe-to-deploy"
+
 [[exemptions.clap_derive]]
 version = "4.6.4"
 criteria = "safe-to-deploy"
@@ -511,6 +515,10 @@ criteria = "safe-to-deploy"
 
 [[exemptions.iana-time-zone-haiku]]
 version = "0.1.2"
+criteria = "safe-to-deploy"
+
+[[exemptions.if-addrs]]
+version = "0.15.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.indexmap]]

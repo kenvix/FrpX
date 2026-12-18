@@ -62,6 +62,7 @@ cargo test --workspace                     # 2395 个测试通过
 | `nfrp-server` NLink 端到端 | 22 |  |
 | `nfrp-server` QUIC 握手超时 | 1 |  |
 | `nfrp-server` 热重载需重启字段回归 | 4 |  |
+| `nfrp-server` 热重载 CLI token 回归 | 5 |  |
 | `nfrp-server` 热重载 tokenSource 回归 | 4 |  |
 | 文档测试（common） | 2 | 5 |
 | 文档测试（server） | 0 | 5 |
@@ -151,13 +152,13 @@ cosign 签名失败即红灯，不会"警告后继续"。
 
 | 工具 | 实际管什么 | 当前状态 |
 |---|---|---|
-| `cargo audit` | 与**已公开的 RUSTSEC 公告**做比对 | **0 条 vulnerability、1 条 allowed warning**（`chrono 0.4.45` unmaintained，RUSTSEC-2026-0543，上游无修复版本；366 个依赖；cargo-audit 0.23.0 / RustSec DB 2026-12-17） |
+| `cargo audit` | 与**已公开的 RUSTSEC 公告**做比对 | **0 条 vulnerability、1 条 allowed warning**（`chrono 0.4.45` unmaintained，RUSTSEC-2026-0543，上游无修复版本；368 个依赖；cargo-audit 0.23.0 / RustSec DB 2026-12-17） |
 | `cargo deny` | 许可证、来源、重复依赖 | 通过 |
-| `cargo vet` | 人工审计记录 | **只有 366 条 exemption；`cargo vet --locked` 通过** |
+| `cargo vet` | 人工审计记录 | **只有 368 条 exemption；`cargo vet --locked` 通过** |
 
-**关键澄清**：`cargo vet` 的 366 条 exemption 的意思是「**暂时接受、未经人工审计**」，
+**关键澄清**：`cargo vet` 的 368 条 exemption 的意思是「**暂时接受、未经人工审计**」，
 **不等于"依赖经过人工审计"**。本仓库任何地方都不该被读成后者。
-当前 366 条 exemption 与 `Cargo.lock` 的 366 个包一一对应，CI 的
+当前 368 条 exemption 与 `Cargo.lock` 的 368 个包一一对应，CI 的
 `cargo vet --locked` 会在 store 与 lockfile 不同步时直接红灯。
 
 **`cargo audit` 的 exit 0 只表示"没有 vulnerability"**：`unmaintained` / `unsound`
