@@ -21,7 +21,10 @@ use portable_atomic::{AtomicI64, AtomicU64, Ordering};
 // 原子计数器 / 计量表
 // ---------------------------------------------------------------------------
 
-/// 单调递增计数器（Prometheus 的 `counter`）。
+/// 计数器（Prometheus 的 `counter`）。
+///
+/// 正常只增；唯一的回退是 P2P 一次已记成功的尝试被后到的失败回报改判
+/// （见 [`Metrics::reclassify_p2p_success_as_failed`]），净计数仍是一次。
 #[derive(Debug, Default)]
 pub struct Counter(AtomicU64);
 
@@ -31,6 +34,11 @@ impl Counter {
     }
     pub fn inc_by(&self, n: u64) {
         self.0.fetch_add(n, Ordering::Relaxed);
+    }
+    /// 回退一次计数。只用于“同一尝试被改判”，不能让计数器常态化下降；
+    /// 调用方必须先保证对应的 `inc` 已经发生（见 `reclassify_p2p_success_as_failed`）。
+    pub fn dec(&self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
     }
     pub fn get(&self) -> u64 {
         self.0.load(Ordering::Relaxed)
@@ -114,6 +122,18 @@ impl Metrics {
         } else {
             self.p2p_failed.inc();
         }
+    }
+
+    /// 把一次已经记入 `p2p_success` 的尝试改判为失败（visitor 握手超时并回退中继）。
+    ///
+    /// 官方 NatHole 由 provider / visitor 各自回报：provider 现在只在入站
+    /// QUIC 握手 / KCP 首包之后才报成功，但 visitor 的握手超时仍可能晚于
+    /// 该成功回报到达。`nathole_official::handle_report` 只在同一 sid 的首次
+    /// 成功仍处于修正窗口时调用这里一次：成功计数回退 1、失败计数加 1，
+    /// 因此每个尝试的终态净计数仍恰好是 1。
+    pub fn reclassify_p2p_success_as_failed(&self) {
+        self.p2p_success.dec();
+        self.p2p_failed.inc();
     }
 }
 
@@ -492,6 +512,13 @@ mod tests {
         let s = reg.snapshot();
         assert_eq!((s.p2p_success, s.p2p_failed), (1, 2));
         assert!(encode_prometheus(&s, "nfrp").contains("nfrp_p2p_failed_total 2\n"));
+
+        // 同一尝试先记成功、随后被失败回报改判：成功 -1、失败 +1，净增量仍是 1。
+        m.reclassify_p2p_success_as_failed();
+        let s = reg.snapshot();
+        assert_eq!((s.p2p_success, s.p2p_failed), (0, 3));
+        assert!(encode_prometheus(&s, "nfrp").contains("nfrp_p2p_success_total 0\n"));
+        assert!(encode_prometheus(&s, "nfrp").contains("nfrp_p2p_failed_total 3\n"));
     }
 
     // ------------------------------------------------------------------

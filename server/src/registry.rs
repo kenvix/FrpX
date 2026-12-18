@@ -6,7 +6,7 @@
 use std::{
     collections::{hash_map::Entry, BTreeMap, HashMap},
     sync::atomic::{AtomicU8, AtomicUsize, Ordering},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Weak},
     time::{Duration, Instant},
 };
 
@@ -406,6 +406,15 @@ pub struct Registry {
     /// 与 `nlink` 分开放：`nlink` 会在配置热重载时整体替换，而这里挂的是
     /// **活的监听器与端口** —— 被热重载顺手丢掉就会永久泄漏。
     suspended: Mutex<HashMap<ConnectionId, SuspendedSession>>,
+    /// 已在签发续传令牌前登记归属的会话持有者（弱引用）。
+    ///
+    /// 新登录在 `Registry::insert` 之前就必须先签发令牌并通过 `ResumeResp`
+    /// 下发；旧控制循环可能在这段预登记窗口里迟到刷新或回收。若旧 cleanup
+    /// 只按自己的代次 `forget_generation`，会把刚签发的新令牌一并删掉；
+    /// 这里让新会话在签发前先登记归属，[`Self::has_other_live_token_owner`]
+    /// 即便在 `clients` / `suspended` 里还看不到它，也会保留令牌。
+    /// 弱引用不延长 `ClientState` 的生命周期。
+    token_claims: Mutex<HashMap<ConnectionId, Vec<Weak<ClientState>>>>,
 }
 
 /// 一个暂停中、等待客户端续传的会话。
@@ -447,6 +456,7 @@ impl Registry {
             plugins: Mutex::new(Arc::new(PluginManager::default())),
             nlink: Mutex::new(Arc::new(crate::nlink::NLinkRuntime::disabled())),
             suspended: Mutex::new(HashMap::new()),
+            token_claims: Mutex::new(HashMap::new()),
         }
     }
 
@@ -558,15 +568,27 @@ impl Registry {
             if let Some(old) = g.get(&run_id).cloned() {
                 // 同一 run_id 的新控制连接替换旧会话：沿用原 client 名额，
                 // 待旧控制任务退出时归还它自己的 Permit。
-                g.insert(run_id, client);
+                g.insert(run_id, client.clone());
                 let inherited = old.take_limit_guard().or(Some(LimitGuard(None)));
                 (Some(old), inherited)
             } else {
                 let permit = self.client_limit.try_acquire()?;
-                g.insert(run_id, client);
+                g.insert(run_id, client.clone());
                 (None, Some(LimitGuard(Some(permit))))
             }
         };
+        // 新登录的续传令牌在 `insert` 之前就已签发并下发；若调用方还没登记
+        // 令牌归属（旧调用顺序 / 测试直接调 `insert`），这里补登记一次。
+        // 新会话尚未写入 `nlink` 时，同 run_id 替换沿用它即将接管的旧 session。
+        if client.resume_token_generation().is_some() {
+            let session = client
+                .nlink()
+                .map(|st| st.session)
+                .or_else(|| old.as_ref().and_then(|o| o.nlink()).map(|st| st.session));
+            if let Some(session) = session {
+                self.claim_resume_token_owner(session, &client);
+            }
+        }
         if let Some(old) = old {
             old.mark_replaced();
             // 先收回旧代理/端口，新会话随后可以立即重新注册同一端口。
@@ -632,6 +654,66 @@ impl Registry {
         c
     }
 
+    /// 在签发续传令牌**之前**登记 `client` 是 `session` 的令牌持有者。
+    ///
+    /// 新登录的令牌在 `Registry::insert` 之前签发，旧控制循环的 cleanup
+    /// 可能与 `insert` 并发；此时 `clients` / `suspended` 都还看不到新会话，
+    /// 仅靠它们判断「还有别的存活持有者」会漏掉刚签发的新令牌。提前登记
+    /// （弱引用）后，旧循环的 cleanup 会保留令牌。同一对象重复登记只留一条；
+    /// `client` drop 后弱引用失效，`cleanup_client` 也会主动摘除自己那一份。
+    pub fn claim_resume_token_owner(&self, session: ConnectionId, client: &Arc<ClientState>) {
+        let mut g = self.token_claims.lock().unwrap_or_else(|e| e.into_inner());
+        let claims = g.entry(session).or_default();
+        claims.retain(|w| w.upgrade().is_some_and(|c| !c.is_stopped()));
+        if !claims
+            .iter()
+            .any(|w| w.upgrade().is_some_and(|c| Arc::ptr_eq(&c, client)))
+        {
+            claims.push(Arc::downgrade(client));
+        }
+    }
+
+    /// `session` 是否还有除 `client` 外的存活续传令牌归属登记。
+    ///
+    /// 登记由 [`Self::claim_resume_token_owner`] 在签发令牌前写入，因此新登录
+    /// 即使还没 `Registry::insert`（不在 `clients` / `suspended` 里），旧会话
+    /// 的 cleanup 也能看到它，不能按旧代次把新令牌一起删掉。登记按 `Arc`
+    /// 身份区分，不延长 `ClientState` 寿命（弱引用）。
+    pub fn has_other_token_claim(&self, client: &Arc<ClientState>, session: ConnectionId) -> bool {
+        let mut g = self.token_claims.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(claims) = g.get_mut(&session) else {
+            return false;
+        };
+        claims.retain(|w| w.upgrade().is_some_and(|c| !c.is_stopped()));
+        claims.iter().any(|w| {
+            w.upgrade()
+                .is_some_and(|other| !Arc::ptr_eq(&other, client) && !other.is_stopped())
+        })
+    }
+
+    /// 摘除 `client` 自己的令牌归属登记（最终回收时调用）。
+    fn release_token_claim(&self, client: &Arc<ClientState>) {
+        let Some(session) = client.nlink().map(|st| st.session) else {
+            return;
+        };
+        let mut g = self.token_claims.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(claims) = g.get_mut(&session) {
+            claims.retain(|w| w.upgrade().is_some_and(|c| !Arc::ptr_eq(&c, client)));
+            if claims.is_empty() {
+                g.remove(&session);
+            }
+        }
+    }
+
+    /// 丢掉已死 / 已停止的令牌归属登记，避免 churn 留下空表项（5s sweep 调用）。
+    fn prune_token_claims(&self) {
+        let mut g = self.token_claims.lock().unwrap_or_else(|e| e.into_inner());
+        g.retain(|_, claims| {
+            claims.retain(|w| w.upgrade().is_some_and(|c| !c.is_stopped()));
+            !claims.is_empty()
+        });
+    }
+
     /// 同 NLink `session` 是否还有**另一个**存活且已拿到续传令牌代次的
     /// `ClientState`（在线或暂停等待续传）。
     ///
@@ -642,6 +724,10 @@ impl Registry {
     /// `forget_generation`，会把整条（含新会话的令牌）删掉，新会话下次
     /// 断线拿着自己的令牌回来续传就会失败。只要还有别的存活持有者，
     /// 令牌条目就归它，旧会话不能删；等它自己最终回收时再清理。
+    ///
+    /// 除在线 / 暂停表外还查 [`Self::token_claims`]：新登录在 `insert` 之前
+    /// 已经签发了令牌并按 [`Self::claim_resume_token_owner`] 登记归属，这段
+    /// 预登记窗口里它两边都不在，只能靠归属登记识别。
     fn has_other_live_token_owner(&self, client: &Arc<ClientState>, session: ConnectionId) -> bool {
         let owns_token = |other: &Arc<ClientState>| {
             !Arc::ptr_eq(other, client)
@@ -669,6 +755,7 @@ impl Registry {
             .get(&session)
             .map(|e| e.client.clone());
         waiting.is_some_and(|other| owns_token(&other))
+            || self.has_other_token_claim(client, session)
     }
 
     /// 回收一个客户端的全部外部资源（代理 / 域名 / visitor / 端口）。
@@ -677,12 +764,29 @@ impl Registry {
     /// 这两件事由调用方按语义处理 —— 正常下线要在摘表后减一次；
     /// 续传过期回收时它早就不在表里了，不能再减。
     fn cleanup_client(&self, c: &Arc<ClientState>) {
+        self.cleanup_client_with(c, false);
+    }
+
+    /// 同 [`Self::cleanup_client`]，但**保留**本会话的续传令牌条目。
+    ///
+    /// 用于 [`Self::reclaim_suspended_for_login`]：全新登录在回收同身份旧暂停
+    /// 会话**之前**已经签发了本次会话的新令牌（且旧循环可能刚把该条目覆盖成
+    /// 自己更晚的一代）。此时按旧代次 `forget_generation` 会把新令牌一并删掉；
+    /// 条目留给新会话自己的 cleanup / TTL 清理。
+    fn cleanup_client_preserving_token(&self, c: &Arc<ClientState>) {
+        self.cleanup_client_with(c, true);
+    }
+
+    fn cleanup_client_with(&self, c: &Arc<ClientState>, preserve_token: bool) {
         // 从在线表摘除 / 被替换 / 被踢 ⇒ 立刻归还 `max_clients` 名额。
         // 不能等最后一个 `Arc<ClientState>` 释放：迟到的端口后端 / vhost /
         // visitor 记录可能还持有旧对象，名额就会被一起钉住（即使在线表与
         // `clients_active` 都已经减过）。同 run_id 替换时名额已先被
         // `Registry::insert` 移到新 ClientState，这里的 take 返回 None。
         c.take_limit_guard();
+        // 自己的令牌归属登记先摘掉；若新登录已在 insert 前登记，别的存活
+        // 归属仍在，下面的 `has_other_live_token_owner` 会保留令牌。
+        self.release_token_claim(c);
         // NLink 续传令牌：会话**最终回收**（续传到期 / 被拒绝 / 被踢 / 被替换 /
         // 普通断开）时立刻丢弃本会话那一代令牌，而不是等 1h TTL 到点。
         //
@@ -694,7 +798,13 @@ impl Registry {
         // 整条删掉会让新会话下次断线续传失败。从未签过令牌的会话代次为 0，
         // 不会误删任何条目。
         if let (Some(generation), Some(st)) = (c.resume_token_generation(), c.nlink()) {
-            if self.has_other_live_token_owner(c, st.session) {
+            if preserve_token {
+                debug!(
+                    session = %st.session,
+                    generation,
+                    "登录回收旧暂停会话：保留续传令牌条目（可能属于已签发的新会话）"
+                );
+            } else if self.has_other_live_token_owner(c, st.session) {
                 debug!(
                     session = %st.session,
                     generation,
@@ -835,6 +945,7 @@ impl Registry {
         // 自动分配端口粘性也按 24h 过期：周期清理顺手清一次，查找 / 写入时
         // 还有惰性清理兜底。返回值签名不变（调用方只关心前三类）。
         self.prune_expired_auto_ports();
+        self.prune_token_claims();
         (sessions, tokens, resume_meta)
     }
 
@@ -854,6 +965,10 @@ impl Registry {
     ///
     /// 只在"本次没有成功续传"的分支调用，因此不会碰合法 NLink 续传的会话。
     /// 返回实际回收的会话数。
+    ///
+    /// 回收时不按旧代次忘掉续传令牌：调用方（全新登录）在回收之前已经为本次
+    /// 会话签发了新令牌，且旧循环的迟到刷新可能已把该条目变成旧代次。若这里
+    /// `forget_generation`，会把新会话的令牌一并删掉；留给新会话 cleanup / TTL。
     pub fn reclaim_suspended_for_login(&self, user: &str, client_id: &str, run_id: &str) -> usize {
         let entries: Vec<SuspendedSession> = {
             let mut g = self.suspended.lock().unwrap_or_else(|e| e.into_inner());
@@ -866,7 +981,9 @@ impl Registry {
         };
         let n = entries.len();
         for e in entries {
-            self.reclaim_suspended(e);
+            let SuspendedSession { client, slot, .. } = e;
+            self.cleanup_client_preserving_token(&client);
+            drop(slot);
         }
         n
     }
@@ -4911,6 +5028,314 @@ mod tests {
                 std::time::SystemTime::now(),
             )
             .expect("新会话暂停等待续传时，旧循环回收不得删掉它的令牌");
+    }
+
+    /// Round 21 后续：新登录在 `Registry::insert` 之前就已写入 NLink 状态、
+    /// 登记令牌归属并签发 T_F；旧循环在预登记窗口迟到刷新出更晚一代 g_old
+    /// 时，insert 的 cleanup 不能把 T_F 一起删掉（真实 handle_control 顺序）。
+    #[test]
+    fn preinsert_claimed_fresh_token_survives_old_late_refresh_at_insert() {
+        let (r, rt) = resume_registry();
+        let sid = ConnectionId::random();
+        let run_id = "run-preinsert-real-online";
+        let client_id = "cid-preinsert-real-online";
+
+        let old = client_with_identity("alice", client_id, run_id);
+        old.set_nlink(nlink_state_for(sid));
+        let (_t0, g0) = crate::nlink::issue_resume_token(
+            &rt,
+            sid,
+            "alice",
+            client_id,
+            rt.resume_token_ttl_secs(),
+        )
+        .expect("旧会话首次签发");
+        old.set_resume_token_generation(g0);
+        insert_client(&r, &old);
+
+        // 新登录：写 nlink、claim 归属、签 T_F 都在 insert 之前。
+        let fresh = client_with_identity("alice", client_id, run_id);
+        fresh.set_nlink(nlink_state_for(sid));
+        r.claim_resume_token_owner(sid, &fresh);
+        let (tf, gf) = crate::nlink::issue_resume_token(
+            &rt,
+            sid,
+            "alice",
+            client_id,
+            rt.resume_token_ttl_secs(),
+        )
+        .expect("新会话签发");
+        fresh.set_resume_token_generation(gf);
+        assert!(gf > g0, "新会话代次必须晚于旧会话");
+        assert!(
+            r.has_other_token_claim(&old, sid),
+            "新登录 claim 后，旧循环应能看到同 session 的另一存活归属"
+        );
+
+        // 旧循环在 fresh 尚未 insert 时迟到刷新出 g_old > g_F，把 T_F 挤到 previous。
+        let (_t_old, g_old) = crate::nlink::issue_resume_token(
+            &rt,
+            sid,
+            "alice",
+            client_id,
+            rt.resume_token_ttl_secs(),
+        )
+        .expect("旧循环迟到签发");
+        old.set_resume_token_generation(g_old);
+        assert!(g_old > gf);
+
+        insert_client(&r, &fresh);
+        assert!(
+            old.is_replaced() && old.is_stopped(),
+            "insert 必须替换并停止旧会话"
+        );
+        assert!(r.remove_if_owner(run_id, &old).is_none());
+        assert!(
+            Arc::ptr_eq(&r.get(run_id).expect("新会话仍在线"), &fresh),
+            "旧会话回收不能把新会话从在线表摘掉"
+        );
+        rt.resume_tokens
+            .consume(
+                sid,
+                &tf,
+                "alice",
+                client_id,
+                &rt.resume_key,
+                std::time::SystemTime::now(),
+            )
+            .expect("预登记窗口后 T_F（previous 宽限位）必须仍可续传");
+    }
+
+    /// Round 21 后续：新登录已 claim 并签发 T_F、但尚未 insert 时，旧会话先被
+    /// 普通回收（非续传断开 / 被踢 / 自清理）。`clients` / `suspended` 里都
+    /// 还没有新会话，只能靠令牌归属登记保住 T_F。
+    #[test]
+    fn preinsert_claim_survives_old_owner_cleanup_before_fresh_insert() {
+        let (r, rt) = resume_registry();
+        let sid = ConnectionId::random();
+        let run_id = "run-preinsert-claim-cleanup";
+        let client_id = "cid-preinsert-claim-cleanup";
+
+        let old = client_with_identity("alice", client_id, run_id);
+        old.set_nlink(nlink_state_for(sid));
+        let (_t0, g0) = crate::nlink::issue_resume_token(
+            &rt,
+            sid,
+            "alice",
+            client_id,
+            rt.resume_token_ttl_secs(),
+        )
+        .expect("旧会话首次签发");
+        old.set_resume_token_generation(g0);
+        insert_client(&r, &old);
+
+        let fresh = client_with_identity("alice", client_id, run_id);
+        fresh.set_nlink(nlink_state_for(sid));
+        r.claim_resume_token_owner(sid, &fresh);
+        let (tf, gf) = crate::nlink::issue_resume_token(
+            &rt,
+            sid,
+            "alice",
+            client_id,
+            rt.resume_token_ttl_secs(),
+        )
+        .expect("新会话签发");
+        fresh.set_resume_token_generation(gf);
+
+        // 旧循环在 fresh 还没 insert 时迟到刷新出更晚的一代。
+        let (_t_old, g_old) = crate::nlink::issue_resume_token(
+            &rt,
+            sid,
+            "alice",
+            client_id,
+            rt.resume_token_ttl_secs(),
+        )
+        .expect("旧循环迟到签发");
+        old.set_resume_token_generation(g_old);
+        assert!(g_old > gf);
+        assert_eq!(rt.resume_tokens.generation(sid), Some(g_old));
+
+        // 旧在线会话先被回收；此时 fresh 既不在 online 也不在 suspended。
+        assert!(r.remove(run_id).is_some());
+        assert!(old.is_stopped());
+        assert!(r.get(run_id).is_none());
+        assert_eq!(
+            rt.resume_tokens.generation(sid),
+            Some(g_old),
+            "旧 owner 清理不得按 g_old 删掉已由新 owner claim 的令牌条目"
+        );
+
+        insert_client(&r, &fresh);
+        rt.resume_tokens
+            .consume(
+                sid,
+                &tf,
+                "alice",
+                client_id,
+                &rt.resume_key,
+                std::time::SystemTime::now(),
+            )
+            .expect("旧 owner 在 insert 前回收后，T_F 仍必须可续传");
+    }
+
+    /// Round 21 后续：旧循环在预登记窗口迟到刷新后断线暂停；全新登录随后
+    /// `reclaim_suspended_for_login` 回收旧暂停会话（此时新会话尚未 insert、
+    /// 也还没 claim）。reclaim 不能按旧代次 `forget_generation` 删掉 T_F。
+    #[test]
+    fn preinsert_login_reclaim_of_suspended_old_keeps_fresh_token() {
+        let (r, rt) = resume_registry();
+        let sid = ConnectionId::random();
+        let run_id = "run-preinsert-reclaim";
+        let client_id = "cid-preinsert-reclaim";
+
+        let old = client_with_identity("alice", client_id, run_id);
+        old.set_nlink(nlink_state_for(sid));
+        let (t0, g0) = crate::nlink::issue_resume_token(
+            &rt,
+            sid,
+            "alice",
+            client_id,
+            rt.resume_token_ttl_secs(),
+        )
+        .expect("旧会话首次签发");
+        old.set_resume_token_generation(g0);
+        insert_client(&r, &old);
+        // 新登录 preamble 已消费旧令牌；随后签发的 T_F 才是新会话的凭证。
+        rt.resume_tokens
+            .consume(
+                sid,
+                &t0,
+                "alice",
+                client_id,
+                &rt.resume_key,
+                std::time::SystemTime::now(),
+            )
+            .expect("旧令牌应可消费");
+
+        // 新会话此时还没有 nlink / claim / insert（旧探针 / 旧调用方顺序）。
+        let fresh = client_with_identity("alice", client_id, run_id);
+        let (tf, gf) = crate::nlink::issue_resume_token(
+            &rt,
+            sid,
+            "alice",
+            client_id,
+            rt.resume_token_ttl_secs(),
+        )
+        .expect("新会话签发");
+        fresh.set_resume_token_generation(gf);
+
+        // 旧循环在断线前迟到刷新出 g_old > g_F，把 T_F 挤到 previous。
+        let (_t_old, g_old) = crate::nlink::issue_resume_token(
+            &rt,
+            sid,
+            "alice",
+            client_id,
+            rt.resume_token_ttl_secs(),
+        )
+        .expect("旧循环迟到签发");
+        old.set_resume_token_generation(g_old);
+        assert!(g_old > gf);
+
+        // 旧控制连接发送失败：暂停旧会话，等续传。
+        let detached = r.detach(run_id).expect("旧会话应能从在线表摘除");
+        assert!(Arc::ptr_eq(&detached, &old));
+        old.set_suspended(true);
+        let entry = SuspendedSession {
+            client: old.clone(),
+            slot: old.take_limit_guard(),
+            run_id: run_id.into(),
+            user: "alice".into(),
+            client_id: client_id.into(),
+            expires_at: Instant::now() + Duration::from_secs(60),
+        };
+        assert!(r.suspend(sid, entry), "旧会话应能进入暂停等待表");
+
+        // 全新登录在 insert 之前回收同身份暂停会话。
+        assert_eq!(r.reclaim_suspended_for_login("alice", client_id, run_id), 1);
+        assert!(old.is_stopped(), "旧暂停会话应被回收并停止");
+        assert_eq!(
+            rt.resume_tokens.generation(sid),
+            Some(g_old),
+            "登录回收旧暂停会话时不得删掉新会话的续传令牌条目"
+        );
+
+        fresh.set_nlink(nlink_state_for(sid));
+        insert_client(&r, &fresh);
+        rt.resume_tokens
+            .consume(
+                sid,
+                &tf,
+                "alice",
+                client_id,
+                &rt.resume_key,
+                std::time::SystemTime::now(),
+            )
+            .expect("登录回收旧暂停会话后，T_F（previous 宽限位）必须仍可续传");
+    }
+
+    /// Round 21 后续：按旧探针顺序（fresh 在 insert 后才写 nlink、未显式
+    /// claim），`Registry::insert` 也要在 cleanup 旧会话前替新会话补登记令牌
+    /// 归属；否则 insert cleanup 看不到 fresh 的 nlink，会把 T_F 一起删掉。
+    #[test]
+    fn preinsert_insert_claims_fresh_owner_before_nlink_is_visible() {
+        let (r, rt) = resume_registry();
+        let sid = ConnectionId::random();
+        let run_id = "run-preinsert-insert-claim";
+        let client_id = "cid-preinsert-insert-claim";
+
+        let old = client_with_identity("alice", client_id, run_id);
+        old.set_nlink(nlink_state_for(sid));
+        let (_t0, g0) = crate::nlink::issue_resume_token(
+            &rt,
+            sid,
+            "alice",
+            client_id,
+            rt.resume_token_ttl_secs(),
+        )
+        .expect("旧会话首次签发");
+        old.set_resume_token_generation(g0);
+        insert_client(&r, &old);
+
+        // 新会话只签了 T_F / 记了代次，还没写 nlink（更没 claim）。
+        let fresh = client_with_identity("alice", client_id, run_id);
+        let (tf, gf) = crate::nlink::issue_resume_token(
+            &rt,
+            sid,
+            "alice",
+            client_id,
+            rt.resume_token_ttl_secs(),
+        )
+        .expect("新会话签发");
+        fresh.set_resume_token_generation(gf);
+        let (_t_old, g_old) = crate::nlink::issue_resume_token(
+            &rt,
+            sid,
+            "alice",
+            client_id,
+            rt.resume_token_ttl_secs(),
+        )
+        .expect("旧循环迟到签发");
+        old.set_resume_token_generation(g_old);
+        assert!(g_old > gf);
+
+        insert_client(&r, &fresh);
+        assert!(
+            old.is_replaced() && old.is_stopped(),
+            "insert 必须替换并停止旧会话"
+        );
+        // 旧实现：fresh 的 nlink 在 insert 返回后才写入。
+        fresh.set_nlink(nlink_state_for(sid));
+        assert!(r.remove_if_owner(run_id, &old).is_none());
+        rt.resume_tokens
+            .consume(
+                sid,
+                &tf,
+                "alice",
+                client_id,
+                &rt.resume_key,
+                std::time::SystemTime::now(),
+            )
+            .expect("insert 前缺少 nlink 的新会话令牌也必须保留");
     }
 
     // ---- Round 17：自动分配端口粘性迁到 Registry（按 user/代理名/协议，24h + 有界 LRU）----

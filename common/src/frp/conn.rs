@@ -156,6 +156,13 @@ pub struct FrpConn {
     outbox: Vec<u8>,
     /// `outbox` 里已经写出的字节数（写一半被取消也能接着写，不会重发/截断）。
     outbox_pos: usize,
+    /// 最近一次轮询时，底层 `WsStream` 里已接受但还没写进 socket 的字节数。
+    ///
+    /// `WsStream::poll_write` 把数据收进它的 `tx` 就报告已消费，此时
+    /// `outbox_pos` 可能已经到 `outbox.len()`，但 `tx` 还要慢慢排空。把这段
+    /// 也算进 [`Self::buffered_output_remaining`]，注册循环才能看到尾部排空
+    /// 的真实进展，而不是在最后一段（≤256 KiB）上误报写停滞。
+    ws_pending: usize,
 }
 
 /// 一条连接上的 NLink 状态。
@@ -224,6 +231,7 @@ impl FrpConn {
             buffered_send: false,
             outbox: Vec::new(),
             outbox_pos: 0,
+            ws_pending: 0,
         }
     }
 
@@ -888,10 +896,17 @@ impl FrpConn {
 
     /// outbox 里还剩多少字节没有交给底层流（用于判断非阻塞写是否有进展）。
     ///
-    /// `outbox_pos` 之前的字节已经写进 socket；剩下的为 0 但
-    /// [`Self::has_buffered_output`] 仍为真，表示还在等 `poll_flush`。
+    /// `outbox_pos` 之前的字节已经交给底层流；当它是 `WsStream` 时，这些字节
+    /// 只是进了 `WsStream::tx`，还要算上 `tx` 里尚未写进 socket 的部分。
+    /// 因此剩下的为 0 就等价于所有 outbox 字节都已写进底层流（并 flush 完）；
+    /// 若 [`Self::has_buffered_output`] 仍为真，表示还在等 `poll_flush`。
     pub fn buffered_output_remaining(&self) -> usize {
-        self.outbox.len().saturating_sub(self.outbox_pos)
+        self.outbox.len().saturating_sub(self.outbox_pos) + self.ws_pending
+    }
+
+    /// 刷新底层 `WsStream` 的待写字节数（非 `WsStream` 时为 0）。
+    fn refresh_ws_pending(&mut self) {
+        self.ws_pending = crate::ws::pending_write_bytes_of(&mut self.stream).unwrap_or(0);
     }
 
     /// 非阻塞推进 outbox：`Ok(true)` 表示已全部写出并 flush。
@@ -901,10 +916,13 @@ impl FrpConn {
     /// 那正是"对端写满回显、本端写满请求"互锁的场景。
     pub fn poll_flush_outbox(&mut self) -> Result<bool> {
         if self.outbox.is_empty() {
+            self.ws_pending = 0;
             return Ok(true);
         }
         let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-        match self.poll_outbox(&mut cx) {
+        let res = self.poll_outbox(&mut cx);
+        self.refresh_ws_pending();
+        match res {
             Poll::Ready(Ok(())) => Ok(true),
             Poll::Ready(Err(e)) => Err(e),
             Poll::Pending => Ok(false),
@@ -913,7 +931,9 @@ impl FrpConn {
 
     /// 阻塞地把 outbox 全部写出（退出注册窗口时使用）。
     pub async fn flush_outbox(&mut self) -> Result<()> {
-        std::future::poll_fn(|cx| self.poll_outbox(cx)).await
+        let res = std::future::poll_fn(|cx| self.poll_outbox(cx)).await;
+        self.refresh_ws_pending();
+        res
     }
 
     fn poll_outbox(&mut self, cx: &mut std::task::Context<'_>) -> Poll<Result<()>> {
@@ -4279,5 +4299,115 @@ mod tests {
             "客户端应通过错误 LoginResp 拿到原因，而不是只看到断链：{client_err:#}"
         );
         plugin_task.await.unwrap();
+    }
+
+    /// Round 22 / v05-ws-origin-outbox：outbox 已全部交给 `WsStream::tx`
+    /// 之后的尾部排空也必须计入 `buffered_output_remaining()`。
+    ///
+    /// 旧实现只返回 `outbox.len() - outbox_pos`：最后一段进入 `tx` 后剩余量
+    /// 提前归零，注册循环的 `progressed = drained || after < before` 看不到
+    /// `poll_flush` 的持续进展；慢上行（每 tick 远小于 256 KiB 的 `tx` 软上限）
+    /// 会在尾部误报「没有写入进展」。这里用带额度的慢 writer + 真正的
+    /// `WsStream<BoxStream>` 验证剩余量随每次底层写进展下降，并在排空后归零。
+    #[tokio::test]
+    async fn buffered_output_remaining_counts_ws_tx_drain_progress() {
+        use std::sync::{Arc, Mutex};
+        use std::task::{Context, Poll};
+        use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+
+        const PER_TICK: usize = 8 * 1024;
+
+        struct SlowWriter {
+            state: Arc<Mutex<SlowState>>,
+        }
+        struct SlowState {
+            budget: usize,
+        }
+        impl AsyncRead for SlowWriter {
+            fn poll_read(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                _buf: &mut ReadBuf<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Pending
+            }
+        }
+        impl AsyncWrite for SlowWriter {
+            fn poll_write(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<std::io::Result<usize>> {
+                let mut st = self.state.lock().unwrap();
+                if st.budget == 0 {
+                    return Poll::Pending;
+                }
+                let n = st.budget.min(buf.len());
+                st.budget -= n;
+                Poll::Ready(Ok(n))
+            }
+
+            fn poll_flush(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let state = Arc::new(Mutex::new(SlowState { budget: PER_TICK }));
+        // 生产路径里控制流是 `WsStream<BoxStream>`：先把慢 writer 装箱，再套
+        // WsStream 并装箱，`pending_write_bytes_of` 的 downcast 才会命中。
+        let raw: BoxStream = Box::pin(SlowWriter {
+            state: state.clone(),
+        });
+        let ws = crate::ws::WsStream::new(raw, true, Vec::new());
+        let stream: BoxStream = Box::pin(ws);
+        let mut sender = FrpConn::new(stream, WireVersion::V2);
+        sender.begin_buffered_send();
+        let msg = new_proxy_with_v2_payload_len(wire::MAX_FRAME_PAYLOAD);
+        for _ in 0..12 {
+            sender.send_msg(&msg).await.expect("初始 NewProxy 入队");
+        }
+        assert!(
+            sender.buffered_output_remaining() > 3 * 256 * 1024,
+            "测试 outbox 必须远大于 WsStream 的 tx 软上限"
+        );
+
+        let mut tail_seen = false;
+        let mut finished = false;
+        for _ in 0..10_000 {
+            // 每次只加一小段写额度，模拟慢上行。
+            state.lock().unwrap().budget += PER_TICK;
+            let before = sender.buffered_output_remaining();
+            let drained = sender.poll_flush_outbox().expect("poll_flush_outbox");
+            let after = sender.buffered_output_remaining();
+            if drained {
+                assert_eq!(after, 0, "flush 完成后 remaining 必须归零");
+                finished = true;
+                break;
+            }
+            if sender.outbox_pos == sender.outbox.len() {
+                assert!(
+                    after > 0,
+                    "outbox 已全部交给 WsStream::tx 且还没排空时，remaining 不能是 0（before={before}）"
+                );
+                assert!(
+                    after < before,
+                    "底层写出 {PER_TICK} 字节后，尾部 remaining 必须下降：{before} -> {after}"
+                );
+                tail_seen = true;
+            }
+        }
+        assert!(finished, "慢上行应在预算内排空");
+        assert!(tail_seen, "测试必须经过 outbox_pos==len 的尾部阶段");
+        assert_eq!(sender.buffered_output_remaining(), 0);
     }
 }

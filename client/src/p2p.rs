@@ -87,6 +87,16 @@ use tracing::{debug, info, warn};
 const PUNCH_TIMEOUT: Duration = Duration::from_secs(20);
 #[cfg(not(test))]
 const PUNCH_TIMEOUT: Duration = Duration::from_secs(8);
+/// 官方 NatHole 一次尝试里 STUN 探测（DNS + 同族候选重试 + OTHER-ADDRESS +
+/// IPv4→IPv6 回退）的总预算。
+///
+/// provider 是在收到 `NatHoleSid` 之后才做 STUN，而 visitor 从发出
+/// `NatHoleVisitor` 起只等 `PUNCH_TIMEOUT`（生产 8s）就认定官方 NatHole
+/// 失败并回退中继。这里必须把整段 STUN 发现（含两个地址族回退）约束在
+/// 8s 以内：旧实现每个候选 3s、IPv4/IPv6 各跑一遍，3 个静默 A + 活的 AAAA
+/// 要 9s+，visitor 早已超时。6s = 两个地址族各 3s（单候选仍是一次原
+/// `TIMEOUT`），给 StartWorkConn / NatHoleClient / NatHoleResp 的往返留 2s。
+const NATHOLE_STUN_BUDGET: Duration = Duration::from_secs(6);
 /// 打洞包的发送间隔：比 QUIC 的重传间隔密一些，保证洞一直是热的。
 const PUNCH_INTERVAL: Duration = Duration::from_millis(50);
 /// 牵线阶段 HELLO 的重发间隔（UDP 会丢包，且要等慢一拍的对端）。
@@ -338,6 +348,58 @@ impl PunchBus {
     ) -> std::sync::MutexGuard<'_, HashMap<String, tokio::sync::oneshot::Sender<NatHoleResp>>> {
         self.waiters.lock().unwrap_or_else(|e| e.into_inner())
     }
+}
+
+/// 官方 provider 一次尝试的终态回报守卫。
+///
+/// 创建后，只有连接真正建立（QUIC 握手完成 / KCP 收到对端首包）时才调用
+/// [`ProviderOutcome::success`] 发送 `NatHoleReport{success:true}`；其余任何
+/// 离开路径（`?` 错误、提前 return、future 被取消）都会在 Drop 时补发一次
+/// `success:false`。这样 provider 的成功回报不可能早于连接建立，且每个尝试
+/// 最多回报一次（重复回报是否计数仍由服务端按 sid 一次性认领决定）。
+struct ProviderOutcome<'a> {
+    bus: &'a PunchBus,
+    sid: &'a str,
+    reported: bool,
+}
+
+impl<'a> ProviderOutcome<'a> {
+    fn new(bus: &'a PunchBus, sid: &'a str) -> Self {
+        Self {
+            bus,
+            sid,
+            reported: false,
+        }
+    }
+
+    /// 连接已建立：发送唯一一次成功回报（消费守卫，之后不会再补发失败）。
+    fn success(mut self) {
+        self.bus.report(self.sid, true);
+        self.reported = true;
+    }
+}
+
+impl Drop for ProviderOutcome<'_> {
+    fn drop(&mut self) {
+        if !self.reported {
+            self.bus.report(self.sid, false);
+        }
+    }
+}
+
+/// 等 `establish` 真正成功后才为官方 provider 回报 `success = true`。
+///
+/// `outcome` 被消费：`establish` 出错/被取消时守卫 Drop 发送一次
+/// `success = false`；只有它返回 `Ok` 才发送成功回报。把“连接建立”与
+/// “回报成功”绑在同一个 future 的完成点上，避免再出现 MakeHole 一成功就
+/// 先报成功、visitor 随后握手超时回退中继却已计入 `p2p_success` 的竞态。
+async fn provider_established<T>(
+    outcome: ProviderOutcome<'_>,
+    establish: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
+    let established = establish.await?;
+    outcome.success();
+    Ok(established)
 }
 
 /// 本次会话里 P2P 需要的全部上下文。
@@ -854,11 +916,27 @@ async fn private_visitor_stream(
 
 /// 官方 NatHole 路径：与 frps 的 `pkg/nathole` 互通。
 async fn official_prepare(servers: &str, dns_server: &str) -> Result<(UdpSocket, Vec<String>)> {
+    official_prepare_with_budget(servers, dns_server, NATHOLE_STUN_BUDGET).await
+}
+
+/// [`official_prepare`] 的预算注入版本（单测用短预算验证 deadline 生效）。
+///
+/// 两个地址族共享同一个总预算：IPv4 先试（保持上游 udp4 语义），最多用掉
+/// 一半；IPv6 回退拿到的是**剩余**预算。否则 3 个静默 A 记录会用 3×3s
+/// 吃光 visitor 的 8s 等待窗口，活的 AAAA 根本轮不到。
+async fn official_prepare_with_budget(
+    servers: &str,
+    dns_server: &str,
+    budget: Duration,
+) -> Result<(UdpSocket, Vec<String>)> {
     // 优先保持上游的 udp4 语义；只有 IPv4 路径不可用时才回退 IPv6 socket
     //（例如 STUN 域名只有 AAAA，或 A 记录不可达而 AAAA 可达）。双栈域名
     // IPv6 在前时，IPv4 socket 的 `probe_with_all` 会按地址族选 A 答案。
+    let start = Instant::now();
+    let deadline = start + budget;
+    let first_family_deadline = start + budget / 2;
     let mut last_err = None;
-    for bind in ["0.0.0.0:0", "[::]:0"] {
+    for (idx, bind) in ["0.0.0.0:0", "[::]:0"].into_iter().enumerate() {
         let sock = match UdpSocket::bind(bind).await {
             Ok(s) => s,
             Err(e) => {
@@ -866,7 +944,14 @@ async fn official_prepare(servers: &str, dns_server: &str) -> Result<(UdpSocket,
                 continue;
             }
         };
-        match nfrp_common::stun::probe_with_all(&sock, servers, dns_server).await {
+        let pass_deadline = if idx == 0 {
+            first_family_deadline
+        } else {
+            deadline
+        };
+        match nfrp_common::stun::probe_with_all_until(&sock, servers, dns_server, pass_deadline)
+            .await
+        {
             Ok(addrs) => {
                 let mut mapped: Vec<String> = addrs.iter().map(ToString::to_string).collect();
                 // 官方 Prepare 要求 >=2 个映射地址做 NAT 类型分类；只有一个 STUN
@@ -1156,6 +1241,9 @@ async fn official_visitor_session(
                 Box::pin(kcp_stream),
                 nfrp_common::frp::mux::MuxKeepalive::from_secs(10),
             );
+            // KCP 本身没有 QUIC 那样的握手：这里按“本地 KCP 会话已创建”先回报。
+            // provider 在 kcp_accept 收到对端首包后才回报成功；若它一直没收到
+            // 首包而超时失败，服务端会用后到的失败回报把这里的成功改判为失败。
             route.bus.report(&resp.sid, true);
             return Ok(P2PSession::OfficialKcp { mux });
         }
@@ -1204,6 +1292,10 @@ pub async fn official_provider(
     start: &nfrp_common::frp::msg::StartWorkConn,
     limiter: Option<Arc<SharedLimiter>>,
 ) -> Result<()> {
+    // provider 收到 sid 就算一次尝试开始：之后任何失败（STUN、配对、MakeHole、
+    // 入站 accept、future 被取消）都会由守卫补发一次 success=false；只有
+    // QUIC 握手完成 / KCP 收到对端首包后才发 success=true。
+    let outcome = ProviderOutcome::new(&route.bus, sid);
     let (sock, mapped) = official_prepare(&route.stun_servers, &route.dns_server).await?;
     let txn = nfrp_common::util::new_run_id();
     let wire_proxy_name = if cfg.user.is_empty() {
@@ -1224,22 +1316,13 @@ pub async fn official_provider(
         .map_err(|_| anyhow!("等待官方 NatHole 配对响应超时"))?
         .map_err(|_| anyhow!("NatHole 配对通道关闭"))?;
     if !resp.error.is_empty() {
-        route.bus.report(sid, false);
         bail!("官方 NatHole 配对失败：{}", resp.error);
     }
     if resp.candidate_addrs.is_empty() {
-        route.bus.report(sid, false);
         bail!("官方 NatHole 响应没有候选地址");
     }
     let key = proxy.secret_key.as_bytes();
-    let (sock, raddr) = match official_make_hole(sock, &resp, key, &route.dns_server).await {
-        Ok(v) => v,
-        Err(e) => {
-            route.bus.report(&resp.sid, false);
-            return Err(e);
-        }
-    };
-    route.bus.report(&resp.sid, true);
+    let (sock, raddr) = official_make_hole(sock, &resp, key, &route.dns_server).await?;
     let cfg = cfg.clone();
     let proxy = proxy.clone();
     let proxy_name = proxy_name.to_string();
@@ -1259,8 +1342,13 @@ pub async fn official_provider(
     if resp.protocol == "kcp" {
         #[cfg(feature = "kcp")]
         {
-            let kcp_stream =
-                kcp_accept(sock, &[raddr], Some(raddr.ip()), "", PUNCH_TIMEOUT, 1).await?;
+            // kcp_accept 返回说明已收到对端从牵线候选地址发来的首个数据报，
+            // 连接此时才真正建立：在此之前（含 accept 超时）只回失败。
+            let kcp_stream = provider_established(
+                outcome,
+                kcp_accept(sock, &[raddr], Some(raddr.ip()), "", PUNCH_TIMEOUT, 1),
+            )
+            .await?;
             let mut acceptor = nfrp_common::frp::mux::serve(
                 Box::pin(kcp_stream),
                 nfrp_common::frp::mux::MuxKeepalive::from_secs(10),
@@ -1298,7 +1386,13 @@ pub async fn official_provider(
         Arc::new(TokioRuntime),
     )
     .context("创建 NatHole QUIC endpoint 失败")?;
-    let conn = quic_accept(&endpoint, Some(raddr.ip()), Instant::now() + PUNCH_TIMEOUT).await?;
+    // 只有 QUIC 握手完成（quic_accept 返回 Connection）才算连接建立；超时 /
+    // 握手失败 / endpoint 创建失败都会走守卫的失败回报。
+    let conn = provider_established(
+        outcome,
+        quic_accept(&endpoint, Some(raddr.ip()), Instant::now() + PUNCH_TIMEOUT),
+    )
+    .await?;
     loop {
         match conn.accept_bi().await {
             Ok((send, recv)) => {
@@ -2961,6 +3055,79 @@ mod tests {
         task.await.unwrap();
     }
 
+    /// 回归（Round 21 v28）：官方 provider 只能在连接真正建立后回报成功。
+    ///
+    /// provider 用 [`ProviderOutcome`] + [`provider_established`] 把成功回报
+    /// 绑在 QUIC accept / KCP accept 的完成点上：future 未完成时不得发
+    /// success=true；accept 失败/超时或 future 被取消时必须补发一次
+    /// success=false。旧实现 MakeHole 一成功就先发 true，visitor 随后握手
+    /// 超时回退中继时 counters 仍记成 p2p_success。
+    #[tokio::test]
+    async fn provider_success_is_reported_only_after_establishment() {
+        let (bus, mut rx) = PunchBus::new();
+
+        // 1) 建立失败（如 quic_accept 超时）：只发一次 false。
+        let failed: Result<()> =
+            provider_established(ProviderOutcome::new(&bus, "sid-failed"), async {
+                bail!("等待入站 P2P 连接超时（打洞未成功）")
+            })
+            .await;
+        assert!(failed.is_err());
+        match rx.try_recv().expect("建立失败应回报一次") {
+            FrpMessage::NatHoleReport(m) => {
+                assert_eq!(m.sid, "sid-failed");
+                assert!(!m.success, "连接建立失败必须回报 success=false");
+            }
+            other => panic!("unexpected message: {}", other.name()),
+        }
+        assert!(rx.try_recv().is_err(), "失败只能回报一次");
+
+        // 2) 建立尚未完成时不得提前报成功；完成后才发唯一一次 true。
+        let (established_tx, established_rx) = tokio::sync::oneshot::channel::<()>();
+        let task_bus = bus.clone();
+        let task = tokio::spawn(async move {
+            provider_established(ProviderOutcome::new(&task_bus, "sid-ok"), async move {
+                established_rx.await.map_err(|_| anyhow!("建立信号丢失"))?;
+                Ok::<_, anyhow::Error>(())
+            })
+            .await
+        });
+        tokio::task::yield_now().await;
+        assert!(
+            rx.try_recv().is_err(),
+            "连接建立完成前不得发送任何终态回报（尤其不能提前报成功）"
+        );
+        established_tx.send(()).unwrap();
+        task.await.unwrap().expect("建立应成功");
+        match rx.try_recv().expect("建立成功应回报一次") {
+            FrpMessage::NatHoleReport(m) => {
+                assert_eq!(m.sid, "sid-ok");
+                assert!(m.success, "连接建立成功才回报 success=true");
+            }
+            other => panic!("unexpected message: {}", other.name()),
+        }
+        assert!(rx.try_recv().is_err(), "成功只能回报一次");
+
+        // 3) 建立 future 被取消（例如外层 timeout 到期）：守卫 Drop 补发 false。
+        let cancelled = tokio::time::timeout(
+            Duration::from_millis(50),
+            provider_established::<()>(ProviderOutcome::new(&bus, "sid-cancelled"), async {
+                std::future::pending::<()>().await;
+                Ok(())
+            }),
+        )
+        .await;
+        assert!(cancelled.is_err(), "等待建立应超时（future 被取消）");
+        match rx.try_recv().expect("取消也应回报一次失败") {
+            FrpMessage::NatHoleReport(m) => {
+                assert_eq!(m.sid, "sid-cancelled");
+                assert!(!m.success);
+            }
+            other => panic!("unexpected message: {}", other.name()),
+        }
+        assert!(rx.try_recv().is_err());
+    }
+
     /// x31：KCP+yamux 的"并发 stream 已满"必须能被 visitor 识别为
     /// `TunnelOpenError::Full`（经 `anyhow` 的 downcast），而普通错误不能。
     #[test]
@@ -2976,5 +3143,285 @@ mod tests {
         let closed: anyhow::Error = nfrp_common::frp::mux::MuxOpenError::SessionClosed.into();
         assert!(!is_session_full_error(&closed));
         assert!(!is_session_full_error(&anyhow::anyhow!("其他错误")));
+    }
+
+    /// 官方 NatHole 预算回归测试用的 XOR-MAPPED-ADDRESS Binding Response。
+    fn xor_mapped_response(txn: &[u8; 12], mapped: SocketAddr) -> Vec<u8> {
+        const MAGIC_COOKIE: u32 = 0x2112_A442;
+        let c = MAGIC_COOKIE.to_be_bytes();
+        let mut attr = vec![0x00u8, if mapped.is_ipv4() { 0x01 } else { 0x02 }];
+        let enc_port = mapped.port() ^ ((MAGIC_COOKIE >> 16) as u16);
+        attr.extend_from_slice(&enc_port.to_be_bytes());
+        match mapped.ip() {
+            std::net::IpAddr::V4(ip) => {
+                let mut oct = ip.octets();
+                for i in 0..4 {
+                    oct[i] ^= c[i];
+                }
+                attr.extend_from_slice(&oct);
+            }
+            std::net::IpAddr::V6(ip) => {
+                let mut oct = ip.octets();
+                for i in 0..4 {
+                    oct[i] ^= c[i];
+                }
+                for i in 0..12 {
+                    oct[4 + i] ^= txn[i];
+                }
+                attr.extend_from_slice(&oct);
+            }
+        }
+        let mut resp = Vec::new();
+        resp.extend_from_slice(&0x0101u16.to_be_bytes());
+        resp.extend_from_slice(&((attr.len() + 4) as u16).to_be_bytes());
+        resp.extend_from_slice(&MAGIC_COOKIE.to_be_bytes());
+        resp.extend_from_slice(txn);
+        resp.extend_from_slice(&0x0020u16.to_be_bytes());
+        resp.extend_from_slice(&(attr.len() as u16).to_be_bytes());
+        resp.extend_from_slice(&attr);
+        resp
+    }
+
+    /// IPv4 loopback 上的最小 STUN responder：对每个 Binding Request 回
+    /// XOR-MAPPED-ADDRESS = `mapped`。返回 `(端口, 后台任务)`。
+    async fn spawn_mock_stun_v4(mapped: SocketAddr) -> (u16, tokio::task::JoinHandle<()>) {
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = sock.local_addr().unwrap().port();
+        let task = tokio::spawn(async move {
+            let mut buf = [0u8; 1500];
+            loop {
+                let Ok((n, peer)) = sock.recv_from(&mut buf).await else {
+                    break;
+                };
+                if n < 20 {
+                    continue;
+                }
+                let Ok(txn) = <[u8; 12]>::try_from(&buf[8..20]) else {
+                    continue;
+                };
+                let _ = sock.send_to(&xor_mapped_response(&txn, mapped), peer).await;
+            }
+        });
+        (port, task)
+    }
+
+    /// 官方 NatHole 预算测试用的最小 DNS：A / AAAA 按给定记录作答；
+    /// 查询名等于 `drop_name` 时直接丢弃、不应答（模拟 DNS 黑洞）。
+    async fn spawn_mock_dns_nathole(
+        a_records: &'static [&'static str],
+        aaaa_records: &'static [&'static str],
+        drop_name: &'static str,
+    ) -> SocketAddr {
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = sock.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 4096];
+            loop {
+                let Ok((n, peer)) = sock.recv_from(&mut buf).await else {
+                    break;
+                };
+                let query = &buf[..n];
+                if query.len() < 12 {
+                    continue;
+                }
+                let mut labels: Vec<String> = Vec::new();
+                let mut pos = 12;
+                while pos < query.len() && query[pos] != 0 {
+                    let len = query[pos] as usize;
+                    if pos + 1 + len > query.len() {
+                        break;
+                    }
+                    labels
+                        .push(String::from_utf8_lossy(&query[pos + 1..pos + 1 + len]).into_owned());
+                    pos += 1 + len;
+                }
+                if pos + 5 > query.len() {
+                    continue;
+                }
+                let qname = labels.join(".");
+                if !drop_name.is_empty() && drop_name.eq_ignore_ascii_case(&qname) {
+                    continue;
+                }
+                let qtype = u16::from_be_bytes([query[pos + 1], query[pos + 2]]);
+                let question = &query[12..pos + 5];
+                let records: Vec<Vec<u8>> = match qtype {
+                    1 => a_records
+                        .iter()
+                        .map(|s| s.parse::<std::net::Ipv4Addr>().unwrap().octets().to_vec())
+                        .collect(),
+                    28 => aaaa_records
+                        .iter()
+                        .map(|s| s.parse::<std::net::Ipv6Addr>().unwrap().octets().to_vec())
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                let mut resp = Vec::new();
+                resp.extend_from_slice(&query[..2]);
+                resp.extend_from_slice(&0x8180u16.to_be_bytes());
+                resp.extend_from_slice(&1u16.to_be_bytes());
+                resp.extend_from_slice(&(records.len() as u16).to_be_bytes());
+                resp.extend_from_slice(&0u16.to_be_bytes());
+                resp.extend_from_slice(&0u16.to_be_bytes());
+                resp.extend_from_slice(question);
+                for rdata in records {
+                    resp.extend_from_slice(&[0xC0, 0x0C]);
+                    resp.extend_from_slice(&qtype.to_be_bytes());
+                    resp.extend_from_slice(&1u16.to_be_bytes());
+                    resp.extend_from_slice(&60u32.to_be_bytes());
+                    resp.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+                    resp.extend_from_slice(&rdata);
+                }
+                let _ = sock.send_to(&resp, peer).await;
+            }
+        });
+        addr
+    }
+
+    /// 同一端口上绑 3 个静默 IPv4 候选（127.0.0.2..4）与 1 个活的 IPv6
+    /// STUN（::1）。返回 `(端口, 静默 socket, IPv6 responder)`；环境不支持
+    /// 这些 loopback 地址时返回 None。
+    async fn bind_dead_v4_and_live_v6(
+        mapped6: SocketAddr,
+    ) -> Option<(u16, Vec<UdpSocket>, tokio::task::JoinHandle<()>)> {
+        for p in 46000u16..46400 {
+            let mut dead = Vec::new();
+            let mut ok = true;
+            for ip in ["127.0.0.2", "127.0.0.3", "127.0.0.4"] {
+                match UdpSocket::bind(format!("{ip}:{p}")).await {
+                    Ok(s) => dead.push(s),
+                    Err(_) => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if !ok {
+                continue;
+            }
+            if let Ok(live6) = UdpSocket::bind(format!("[::1]:{p}")).await {
+                let task = tokio::spawn(async move {
+                    let mut buf = [0u8; 1500];
+                    loop {
+                        let Ok((n, peer)) = live6.recv_from(&mut buf).await else {
+                            break;
+                        };
+                        if n < 20 {
+                            continue;
+                        }
+                        let Ok(txn) = <[u8; 12]>::try_from(&buf[8..20]) else {
+                            continue;
+                        };
+                        let _ = live6
+                            .send_to(&xor_mapped_response(&txn, mapped6), peer)
+                            .await;
+                    }
+                });
+                return Some((p, dead, task));
+            }
+        }
+        None
+    }
+
+    /// Round 21 verify 回归（P2P 侧）：3 个静默 A + 1 个活的 AAAA 时，
+    /// `official_prepare` 必须在共享预算内完成 IPv4→IPv6 回退。旧实现
+    /// IPv4 pass 每个候选 3s（共 9s）后才轮到 IPv6，visitor 8s 已超时。
+    #[tokio::test]
+    async fn official_prepare_ipv4_to_ipv6_fallback_stays_within_nathole_budget() {
+        let mapped6: SocketAddr = "[2001:db8::7]:54321".parse().unwrap();
+        let Some((port, dead, responder)) = bind_dead_v4_and_live_v6(mapped6).await else {
+            return;
+        };
+        let dns = spawn_mock_dns_nathole(
+            &["127.0.0.2", "127.0.0.3", "127.0.0.4"],
+            &["::1"],
+            "never-drop.invalid",
+        )
+        .await;
+        let server = format!("dual-dead.test:{port}");
+        let t0 = Instant::now();
+        let (sock, addrs) =
+            official_prepare_with_budget(&server, &dns.to_string(), Duration::from_millis(1200))
+                .await
+                .expect("IPv4 候选全部静默时应在共享预算内回退 IPv6 并成功");
+        let elapsed = t0.elapsed();
+
+        assert!(
+            sock.local_addr().unwrap().is_ipv6(),
+            "回退后应是 IPv6 socket"
+        );
+        assert_eq!(addrs, vec![mapped6.to_string(), mapped6.to_string()]);
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "3 静默 A + 活 AAAA 的 STUN 发现应在预算内完成（旧实现 9s+），实际 {elapsed:?}"
+        );
+
+        // IPv4 pass 确实逐个尝试了 3 个 A 候选（而不是一看不通就跳 IPv6）。
+        let mut got_v4 = 0;
+        let mut buf = [0u8; 1500];
+        for s in &dead {
+            if tokio::time::timeout(Duration::from_millis(100), s.recv_from(&mut buf))
+                .await
+                .is_ok()
+            {
+                got_v4 += 1;
+            }
+        }
+        assert_eq!(got_v4, 3, "3 个静默 A 都应在 IPv4 pass 内被尝试");
+        responder.abort();
+    }
+
+    /// Round 21 verify 回归（P2P 侧）：第一台 STUN 健康、第二台 DNS 黑洞时，
+    /// `official_prepare` 不应等满自定义 DNS 的 5s 超时（旧实现 pre-resolve
+    /// 全部服务器，健康首台被拖到 5.02s）；并发解析 + 成功后短宽限期。
+    #[tokio::test]
+    async fn official_prepare_does_not_wait_for_blackholed_second_stun_dns() {
+        let mapped: SocketAddr = "203.0.113.7:54321".parse().unwrap();
+        let (port, responder) = spawn_mock_stun_v4(mapped).await;
+        let dns = spawn_mock_dns_nathole(&["127.0.0.1"], &[], "slow.test").await;
+        let servers = format!("fast.test:{port},slow.test:{port}");
+        let t0 = Instant::now();
+        let (sock, addrs) =
+            official_prepare_with_budget(&servers, &dns.to_string(), Duration::from_secs(3))
+                .await
+                .expect("首台 STUN 健康时必须成功，不能被后续黑洞 DNS 的 5s 拖住");
+        let elapsed = t0.elapsed();
+        assert!(sock.local_addr().unwrap().is_ipv4());
+        assert_eq!(addrs, vec![mapped.to_string(), mapped.to_string()]);
+        assert!(
+            elapsed < Duration::from_millis(1500),
+            "健康首台不应被后续慢 DNS 拖住（旧实现 5.02s），实际 {elapsed:?}"
+        );
+        responder.abort();
+    }
+
+    /// Round 21 verify 回归（P2P 侧）：DNS 全黑洞时，两个地址族的 STUN 探测
+    /// 共享同一个总预算，不会各等一个 5s DNS 查询（旧实现 10s+）。
+    #[tokio::test]
+    async fn official_prepare_shared_budget_bounds_both_families_on_dns_timeout() {
+        let dns = spawn_mock_dns_nathole(&["127.0.0.1"], &[], "slow.test").await;
+        let t0 = Instant::now();
+        let e = official_prepare_with_budget(
+            "slow.test:3478",
+            &dns.to_string(),
+            Duration::from_millis(700),
+        )
+        .await
+        .expect_err("DNS 全黑洞时官方 NatHole 的 STUN 探测应失败");
+        let elapsed = t0.elapsed();
+        assert!(format!("{e:#}").contains("STUN 探测失败"), "{e:#}");
+        assert!(
+            elapsed < Duration::from_millis(1800),
+            "IPv4+IPv6 两趟应共享 700ms 预算（旧实现要 10s+），实际 {elapsed:?}"
+        );
+    }
+
+    /// 生产环境 visitor 等 `NatHoleResp` 的超时是 8s（`PUNCH_TIMEOUT`）；
+    /// STUN 预算（含 IPv4→IPv6 回退）必须留在它里面，并保留一次原 3s 单候选
+    /// 超时的完整窗口给第一个地址族。
+    #[test]
+    fn nathole_stun_budget_fits_inside_visitor_wait() {
+        let visitor_wait = Duration::from_secs(8);
+        assert!(NATHOLE_STUN_BUDGET < visitor_wait);
+        assert!(NATHOLE_STUN_BUDGET / 2 >= Duration::from_secs(3));
     }
 }

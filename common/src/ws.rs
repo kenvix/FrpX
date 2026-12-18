@@ -471,7 +471,7 @@ impl<S> std::fmt::Debug for WsStream<S> {
 }
 
 impl<S> WsStream<S> {
-    fn new(inner: S, is_client: bool, leftover: Vec<u8>) -> Self {
+    pub(crate) fn new(inner: S, is_client: bool, leftover: Vec<u8>) -> Self {
         Self {
             inner,
             is_client,
@@ -488,6 +488,32 @@ impl<S> WsStream<S> {
     pub fn into_inner(self) -> S {
         self.inner
     }
+
+    /// `tx` 里已接受但还没写进底层流的字节数（含 WebSocket 帧头）。
+    pub fn pending_write_bytes(&self) -> usize {
+        self.tx.len() - self.tx_off
+    }
+}
+
+/// 若 `stream` 是生产路径里的 `WsStream<BoxStream>`（或外面再套了一层
+/// `BoxStream`），返回其 `tx` 里已接受、尚未写进底层流的字节数；其它流返回
+/// `None`。
+///
+/// 客户端 `ws + tcpMux=false` 的控制流就是 `WsStream<BoxStream>`（`ws::connect`
+/// 拿到的是 `BoxStream`，返回值再整体装箱）。`Any` 只能 downcast 到具体单态
+/// 类型，无法对泛型 `WsStream<S>` 做递归匹配，所以这里只匹配这一个具体类型
+/// （与 `io_uring_relay` 探测 `PrefixedStream` 层的做法一致）。
+pub(crate) fn pending_write_bytes_of(stream: &mut crate::frp::stream::BoxStream) -> Option<usize> {
+    // SAFETY: 只对 Pin 内部做可变借用做类型探测，不移动其中的值。
+    let inner = unsafe { Pin::into_inner_unchecked(stream.as_mut()) };
+    let any: &mut dyn std::any::Any = inner.as_any_mut();
+    if let Some(ws) = any.downcast_mut::<WsStream<crate::frp::stream::BoxStream>>() {
+        return Some(ws.pending_write_bytes());
+    }
+    if let Some(nested) = any.downcast_mut::<crate::frp::stream::BoxStream>() {
+        return pending_write_bytes_of(nested);
+    }
+    None
 }
 
 /// 已解析出的帧头（不含载荷）。
@@ -768,8 +794,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for WsStream<S> {
                         match this.poll_drain(cx) {
                             Poll::Ready(Ok(())) => {}
                             Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                            // 底层写缓冲满：Pong 仍排在队首不会丢，等下次可写
-                            Poll::Pending => return Poll::Pending,
+                            // 底层写缓冲满：Pong 仍排在队首不会丢，等下次可写；
+                            // 但不能因此停止读对端（读侧继续走，写就绪 waker
+                            // 已由 poll_drain 登记）。
+                            Poll::Pending => {}
                         }
                         continue;
                     }
@@ -790,18 +818,21 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for WsStream<S> {
 
             // raw 里没有完整帧：在等底层读之前，必须把排队的控制帧再试一遍。
             //
-            // `tx` 非空时若直接 poll 底层读并返回 Pending，Pong 就只挂在
-            // 自己的队列里、没有被任何 waker 驱动；必须由本函数继续 drain。
+            // 写侧 Pending 时**不能**直接返回 Pending：背压期间 `tx` 会长期
+            // 非空（WRITE_BUFFER 软上限就是靠它做背压），若因此不再 poll 底层
+            // 读，对端回显把发送缓冲写满后也不再读 → 两方向同时停住（ws +
+            // tcpMux=false 的初始 NewProxy 注册死锁）。poll_drain Pending 只
+            // 说明写就绪 waker 已登记；下面继续 poll 底层读，读就绪 waker 也
+            // 会登记，任一方向可进展都能唤醒本任务。
             if !this.tx.is_empty() {
                 match this.poll_drain(cx) {
                     Poll::Ready(Ok(())) => {}
                     Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                    // waker 已由底层 poll_write 登记：对端腾空写缓冲后会唤醒
-                    // 本任务，届时再进 poll_read 继续 drain。
-                    Poll::Pending => return Poll::Pending,
+                    Poll::Pending => {}
                 }
             }
-            // 到此 `tx` 已清空；下面若 Pending，登记的是底层读就绪 waker。
+            // 到此若下面返回 Pending：读就绪 waker 已登记；若写侧仍 Pending，
+            // 写就绪 waker 也已在 poll_drain 里登记。
 
             // raw 里没有完整帧：读一批进来
             let mut chunk = [0u8; 16 * 1024];
@@ -875,10 +906,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for WsStream<S> {
         let room = WRITE_BUFFER - pending;
         let n = buf.len().min(WRITE_CHUNK).min(room.max(WRITE_MIN));
         debug_assert!(n > 0);
-        if this.tx_off == this.tx.len() {
-            this.tx.clear();
-            this.tx_off = 0;
-        }
+        this.compact_tx();
         let frame = build_frame(OP_BINARY, &buf[..n], this.is_client);
         this.tx.extend_from_slice(&frame);
         // 这些字节已经复制进内部队列，可以报告为已消费；如果底层这次只写出
@@ -910,6 +938,25 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for WsStream<S> {
 }
 
 impl<S: AsyncWrite + Unpin> WsStream<S> {
+    /// 回收 `tx` 里已经写出的前缀。
+    ///
+    /// 慢上行上队列会长期非空（写侧持续接新帧、`poll_drain` 还没排空）：只在
+    /// `tx` 全空时 `clear()` 会让 `Vec` 留着从头到尾的已写字节，随连接累计
+    /// 写入量无界增长。每排掉至少一个 [`WRITE_CHUNK`] 就压缩一次，剩余未写
+    /// 字节最多约 [`WRITE_BUFFER`]，移动成本被每次 ≥64 KiB 的进展摊薄。
+    fn compact_tx(&mut self) {
+        if self.tx_off == 0 {
+            return;
+        }
+        if self.tx_off >= self.tx.len() {
+            self.tx.clear();
+            self.tx_off = 0;
+        } else if self.tx_off >= WRITE_CHUNK {
+            self.tx.drain(..self.tx_off);
+            self.tx_off = 0;
+        }
+    }
+
     /// 把 `tx[tx_off..]` 尽量写进底层流。
     fn poll_drain(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         while self.tx_off < self.tx.len() {
@@ -922,11 +969,13 @@ impl<S: AsyncWrite + Unpin> WsStream<S> {
                         "WebSocket 底层流写不进数据",
                     )))
                 }
-                Poll::Ready(Ok(n)) => self.tx_off += n,
+                Poll::Ready(Ok(n)) => {
+                    self.tx_off += n;
+                    self.compact_tx();
+                }
             }
         }
-        self.tx.clear();
-        self.tx_off = 0;
+        self.compact_tx();
         Poll::Ready(Ok(()))
     }
 }
@@ -1190,7 +1239,8 @@ mod tests {
     }
 
     /// 写缓冲满时 Ping 触发的 Pong 会留在 `tx` 里；随后即使**没有业务数据**、
-    /// 也没有任何 write/flush，下一次 `poll_read` 也必须继续把 Pong 冲出去。
+    /// 也没有任何 write/flush，下一次 `poll_read` 也必须继续把 Pong 冲出去；
+    /// 同时读侧不能因为 `tx` 非空 / 写侧 Pending 就停止登记读就绪 waker。
     ///
     /// 旧实现：`poll_read` 只在解析到 `OP_PING` 时 drain 一次；写侧 Pending
     /// 后返回 Pending，下一次 poll 直接去 poll 底层读并返回 Pending，
@@ -1288,7 +1338,10 @@ mod tests {
                 st.write_waker.is_some(),
                 "返回 Pending 前必须登记写就绪 waker，否则没人唤醒读任务"
             );
-            assert!(st.read_waker.is_none(), "写侧阻塞时还没轮到底层读");
+            assert!(
+                st.read_waker.is_some(),
+                "写侧阻塞时仍必须 poll 底层读并登记读就绪 waker，否则对端回显写满后会互锁"
+            );
         }
 
         // 对端把写缓冲读空（这里直接清空 mock 的 output，不触发任何 wake，
@@ -2121,5 +2174,172 @@ mod tests {
             .expect("服务端不能卡住")
             .expect("服务端任务 panic");
         assert_eq!(got, outbox, "慢上行下字节流必须无损送达");
+    }
+
+    /// Round 22 / v05-ws-origin-outbox：写侧背压时 `poll_read` 仍必须尝试读对端。
+    ///
+    /// 复刻 ws + tcpMux=false 的注册死锁：客户端还有几 MB 的 `NewProxy` outbox
+    /// 堵在 `WsStream::tx`，底层写缓冲已满；服务端此刻正阻塞在回写 60 KB 的
+    /// `NewProxyResp` 上（对端发送缓冲也满了）。旧 `poll_read` 看到 `tx` 非空
+    /// 且 `poll_drain` Pending 就直接返回 Pending，永远不 poll 底层读 —— 客户
+    /// 端不读，服务端不读，两个方向同时停住。这里用 duplex 背靠背写满接收
+    /// 缓冲，双方都必须能完成。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn poll_read_makes_progress_while_write_side_is_backpressured() {
+        use std::time::Duration;
+        use tokio::io::AsyncWriteExt;
+
+        const OUTBOX: usize = 1024 * 1024;
+        const RESPONSE: usize = 512 * 1024;
+
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let outbox: Vec<u8> = (0..OUTBOX).map(|i| (i % 251) as u8).collect();
+        let response: Vec<u8> = (0..RESPONSE).map(|i| (i % 241) as u8).collect();
+
+        let expect_outbox = outbox.clone();
+        let server_response = response.clone();
+        let server = tokio::spawn(async move {
+            let mut server = WsStream::new(server_io, false, Vec::new());
+            // 对端先写响应（对应服务端回显 NewProxyResp），把客户端读侧的
+            // 接收缓冲填满；此时服务端还没开始读客户端的 outbox。
+            server
+                .write_all(&server_response)
+                .await
+                .expect("服务端写回显");
+            let mut got = vec![0u8; expect_outbox.len()];
+            server
+                .read_exact(&mut got)
+                .await
+                .expect("服务端读客户端 outbox");
+            assert_eq!(got, expect_outbox, "反向字节流必须逐字节无损");
+        });
+
+        let mut client = WsStream::new(client_io, true, Vec::new());
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        let mut sent = 0usize;
+        let mut got: Vec<u8> = Vec::with_capacity(response.len());
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while sent < outbox.len() || got.len() < response.len() {
+            let mut progressed = false;
+            while sent < outbox.len() {
+                match Pin::new(&mut client).poll_write(&mut cx, &outbox[sent..]) {
+                    Poll::Ready(Ok(n)) => {
+                        assert!(n > 0, "poll_write 不得返回 0");
+                        sent += n;
+                        progressed = true;
+                    }
+                    Poll::Ready(Err(e)) => panic!("客户端 poll_write 出错：{e}"),
+                    Poll::Pending => break,
+                }
+            }
+            let mut chunk = [0u8; 16 * 1024];
+            let mut rb = ReadBuf::new(&mut chunk);
+            match Pin::new(&mut client).poll_read(&mut cx, &mut rb) {
+                Poll::Ready(Ok(())) => {
+                    let n = rb.filled().len();
+                    assert!(
+                        n > 0,
+                        "对端响应还没写完就 EOF（sent {sent}/{}）",
+                        outbox.len()
+                    );
+                    got.extend_from_slice(rb.filled());
+                    progressed = true;
+                }
+                Poll::Ready(Err(e)) => panic!("客户端 poll_read 出错：{e}"),
+                Poll::Pending => {}
+            }
+            if !progressed {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "写侧背压时读侧不前进：sent {sent}/{}，收到 {}/{}（读写互锁）",
+                    outbox.len(),
+                    got.len(),
+                    response.len()
+                );
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }
+        assert_eq!(got, response, "对端响应必须逐字节无损");
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("服务端不能卡住")
+            .expect("服务端任务 panic");
+    }
+
+    /// 长时间饱和写（`tx` 永远排不到空）时，已经写出去的 `tx` 前缀必须回收；
+    /// 否则 `tx` 这个 `Vec` 会按累计写入量无限增长（慢上行内存无界）。
+    #[test]
+    fn sustained_backpressure_compacts_drained_tx_prefix() {
+        use std::sync::{Arc, Mutex};
+        use std::task::Waker;
+
+        const TOTAL: usize = 4 * 1024 * 1024;
+        const PER_TICK: usize = 16 * 1024;
+        // 软上限 + 两次最多一次 WRITE_CHUNK 的追加（含帧头 + 已写但未压缩的前缀）。
+        const MAX_TX_LEN: usize = WRITE_BUFFER + 2 * WRITE_CHUNK + 64;
+
+        let state = Arc::new(Mutex::new(BudgetState {
+            output: Vec::new(),
+            budget: PER_TICK,
+            per_call: PER_TICK,
+            write_waker: None,
+        }));
+        let mut ws = WsStream::new(
+            BudgetWriter {
+                state: state.clone(),
+            },
+            true,
+            Vec::new(),
+        );
+        let payload: Vec<u8> = (0..TOTAL).map(|i| (i % 251) as u8).collect();
+        let mut off = 0usize;
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut max_tx_len = 0usize;
+
+        while off < payload.len() {
+            while off < payload.len() {
+                match Pin::new(&mut ws).poll_write(&mut cx, &payload[off..]) {
+                    Poll::Ready(Ok(n)) => {
+                        assert!(n > 0);
+                        off += n;
+                    }
+                    Poll::Ready(Err(e)) => panic!("poll_write 出错：{e}"),
+                    Poll::Pending => break,
+                }
+            }
+            max_tx_len = max_tx_len.max(ws.tx.len());
+            assert!(
+                ws.tx.len() <= MAX_TX_LEN,
+                "tx 已写出的前缀必须被回收，否则慢上行内存随累计写入量无界增长：tx.len()={}，off={off}/{TOTAL}",
+                ws.tx.len()
+            );
+            // 每次只补一小段额度：tx 始终非空，已写前缀若不压缩就会一直残留。
+            state.lock().unwrap().budget += PER_TICK;
+        }
+        assert!(max_tx_len <= MAX_TX_LEN);
+
+        // 收尾：放开额度，排空并校验帧流无损。
+        {
+            let mut st = state.lock().unwrap();
+            st.per_call = 0;
+            st.budget = usize::MAX / 4;
+        }
+        loop {
+            match Pin::new(&mut ws).poll_flush(&mut cx) {
+                Poll::Ready(Ok(())) => break,
+                Poll::Ready(Err(e)) => panic!("poll_flush 出错：{e}"),
+                Poll::Pending => {}
+            }
+        }
+        let mut rest = std::mem::take(&mut state.lock().unwrap().output);
+        let mut decoded = Vec::with_capacity(TOTAL);
+        while let Some((op, _fin, body)) = take_frame(&mut rest, false).expect("客户端帧必须合法")
+        {
+            assert_eq!(op, OP_BINARY);
+            assert!(body.len() <= WRITE_CHUNK);
+            decoded.extend_from_slice(&body);
+        }
+        assert!(rest.is_empty(), "解析后不应有残余字节");
+        assert_eq!(decoded, payload, "分帧写出的字节流必须无损");
     }
 }

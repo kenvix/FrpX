@@ -4239,6 +4239,98 @@ mod tests {
         let _ = server.await;
     }
 
+    /// Round 22 / v05-ws-origin-outbox：`ws` + `tcpMux=false` 时大的初始
+    /// `NewProxy` outbox 不能死锁。
+    ///
+    /// 64 × 60 KB 名字的初始 outbox 约 3.84 MB。`WsStream::poll_write` 把
+    /// `tx` 维持在 256 KiB 软上限后，客户端写侧常态 Pending；服务端同时
+    /// 在回显 60 KB 的 `NewProxyResp`，它自己的发送缓冲很快满掉。旧
+    /// `WsStream::poll_read` 在 `tx` 非空且 `poll_drain` Pending 时直接返回
+    /// Pending，客户端于是不读回执 → 服务端不读后续 NewProxy → 客户端 tx
+    /// 排不空，30 s 后报「写注册请求超时」。修复后读侧在写背压时仍会读，
+    /// 两个方向都能继续推进。
+    async fn ws_long_name_registration_completes(proxies: usize) {
+        use nfrp_common::frp::conn::ConnEvent;
+        use nfrp_common::frp::msg::NewProxyResp;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<usize>();
+        let server = tokio::spawn(async move {
+            let (raw, _) = listener.accept().await.expect("假服务端 accept");
+            let ws = nfrp_common::ws::accept(raw)
+                .await
+                .expect("假服务端 WS 升级");
+            let mut conn =
+                control_handshake_with_nlink(Box::pin(ws), "run-r21-ws-outbox", false, &[]).await;
+            let mut seen = 0usize;
+            let mut done_tx = Some(done_tx);
+            while let Ok(ev) = conn.recv_event().await {
+                match ev {
+                    ConnEvent::Msg(m) => {
+                        if let FrpMessage::NewProxy(np) = *m {
+                            // 与真实服务端一致：读完一条 NewProxy 才回显全名的 NewProxyResp。
+                            conn.send_msg(&FrpMessage::NewProxyResp(NewProxyResp {
+                                proxy_name: np.proxy_name,
+                                remote_addr: "127.0.0.1:7000".into(),
+                                error: String::new(),
+                            }))
+                            .await
+                            .expect("回 NewProxyResp");
+                            seen += 1;
+                            if seen == proxies {
+                                if let Some(tx) = done_tx.take() {
+                                    let _ = tx.send(seen);
+                                }
+                            }
+                        }
+                    }
+                    ConnEvent::NLink(_) => {}
+                    ConnEvent::Closed => break,
+                }
+            }
+            seen
+        });
+
+        let mut cfg = (*long_name_registration_cfg(port, proxies)).clone();
+        cfg.tcp_mux = false;
+        cfg.transport_protocol = "websocket".into();
+        let session = spawn_session_with_timeouts(
+            Arc::new(cfg),
+            RegisterTimeouts {
+                reply: Duration::from_secs(8),
+                write_stall: Duration::from_secs(5),
+            },
+        );
+
+        let got = tokio::time::timeout(Duration::from_secs(25), done_rx)
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "ws+tcpMux=false：{proxies} × 60 KB 初始 NewProxy 注册卡死（约 768 KiB 写上限互锁）"
+                )
+            })
+            .unwrap_or_else(|_| {
+                panic!(
+                    "ws+tcpMux=false：{proxies} × 60 KB：服务端任务提前结束（客户端可能写停滞超时）"
+                )
+            });
+        assert_eq!(got, proxies, "全部 NewProxy 都必须收到回执");
+
+        session.abort();
+        let _ = session.await;
+        let _ = tokio::time::timeout(Duration::from_secs(3), server).await;
+    }
+
+    /// Round 22 / v05-ws-origin-outbox 回归：`ws + tcpMux=false` 的大初始
+    /// outbox。10 条（600 KB）验证常规大批次，64 条（3.84 MB）覆盖 v05 在
+    /// ~768 KiB 处复现的读写互锁。两者都必须全部注册完成。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn round21_ws_without_mux_large_initial_outbox_does_not_deadlock() {
+        ws_long_name_registration_completes(10).await;
+        ws_long_name_registration_completes(64).await;
+    }
+
     /// Round 19（cross-cutting #1）：初始 `NewProxy` 超过 v2 帧上限时，
     /// `run_session` 必须在本地拿到编码错误并退出，而不是把超限帧写出去
     /// 让服务端 `take_frame` 断开整条控制连接（旧缓冲编码路径没有上限检查）。

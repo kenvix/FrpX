@@ -647,6 +647,11 @@ fn pending_attempts() -> &'static Mutex<HashMap<String, Instant>> {
 
 /// 等待客户端 `NatHoleReport` 的窗口，与 `report_infos` 的 60 秒一致。
 const ATTEMPT_TTL: Duration = Duration::from_secs(60);
+/// 首次成功回报之后，仍允许后到的失败回报把这次尝试改判为失败的窗口。
+///
+/// 两个客户端的终态回报都在打洞的几秒内到达；60 秒与 `report_infos` /
+/// `pending_attempts` 的 TTL 一致，只需要覆盖先后到达的竞态。
+const RECONCILE_TTL: Duration = Duration::from_secs(60);
 
 fn note_pending_attempt(sid: &str) {
     let now = Instant::now();
@@ -660,6 +665,45 @@ fn claim_pending_attempt(sid: &str) -> bool {
     let now = Instant::now();
     let mut g = pending_attempts().lock().unwrap_or_else(|e| e.into_inner());
     g.retain(|_, at| now.saturating_duration_since(*at) < ATTEMPT_TTL);
+    g.remove(sid).is_some()
+}
+
+/// 已回报成功、仍可能被后到的失败回报改判的官方尝试（sid -> 成功回报时间）。
+///
+/// provider 只在 QUIC 握手 / KCP 首包之后才回报成功，但 visitor 的握手超时
+/// 可能几乎同时发生：visitor 已决定回退中继并回报 `false` 时，provider 的
+/// 入站 accept 可能刚好完成并先回报了 `true`。首个 `true` 先照常计成功；
+/// 同一 sid 随后的 `false` 会把这次成功改判为失败（成功计数 -1、失败 +1），
+/// 而不是被“已回报”丢弃。重复的 `true` / `false` 仍不重复计数。
+fn provisional_successes() -> &'static Mutex<HashMap<String, Instant>> {
+    static SUCCESSES: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+    SUCCESSES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn note_provisional_success(sid: &str) {
+    let now = Instant::now();
+    let mut g = provisional_successes()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    g.retain(|_, at| now.saturating_duration_since(*at) < RECONCILE_TTL);
+    g.entry(sid.to_string()).or_insert(now);
+}
+
+fn has_provisional_success(sid: &str) -> bool {
+    let now = Instant::now();
+    let mut g = provisional_successes()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    g.retain(|_, at| now.saturating_duration_since(*at) < RECONCILE_TTL);
+    g.contains_key(sid)
+}
+
+fn take_provisional_success(sid: &str) -> bool {
+    let now = Instant::now();
+    let mut g = provisional_successes()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    g.retain(|_, at| now.saturating_duration_since(*at) < RECONCILE_TTL);
     g.remove(sid).is_some()
 }
 
@@ -677,6 +721,9 @@ fn fail_pending_attempt(registry: &Registry, sid: &str) {
 ///
 /// 每个已下发 sid 的官方或私有尝试只计一次：首次匹配的回报更新
 /// `p2p_success` / `p2p_failed`，重复或过期的 `NatHoleReport` 只记 debug。
+/// 官方尝试的首次成功是“暂定”的：若同一 sid 随后收到 `success = false`
+/// （典型是 visitor 的 QUIC 握手超时、已回退中继），则把这次成功改判为
+/// 失败——成功计数 -1、失败计数 +1——净计数仍恰好是 1。
 pub fn handle_report(registry: &Registry, m: &NatHoleReport) {
     if m.sid.is_empty() {
         return;
@@ -689,34 +736,63 @@ pub fn handle_report(registry: &Registry, m: &NatHoleReport) {
     // 先认领官方尝试；若没有，再看是不是本服务端私有牵线下发的 sid。
     // 两者都用一次性移除实现去重，所以重复回报不会重复计数。
     let official_attempt = claim_pending_attempt(&m.sid);
-    let private_attempt = if official_attempt || info.is_some() {
-        false
-    } else {
-        registry.p2p().is_some_and(|hub| hub.claim_outcome(&m.sid))
-    };
-    if let Some(info) = info {
-        if m.success {
-            report_success(&info.key, info.mode, info.index);
+
+    // 1) 首次回报的官方尝试（配对分析记录可能因超过 60 秒已过期）。
+    if info.is_some() || official_attempt {
+        if let Some(info) = info {
+            if m.success {
+                report_success(&info.key, info.mode, info.index);
+            }
+            info!(
+                sid = %m.sid,
+                success = m.success,
+                mode = info.mode,
+                index = info.index,
+                "官方 NatHole 打洞结果回报"
+            );
+        } else {
+            info!(
+                sid = %m.sid,
+                success = m.success,
+                official = official_attempt,
+                "NatHole 打洞结果回报（无配对分析记录）"
+            );
         }
-        info!(
-            sid = %m.sid,
-            success = m.success,
-            mode = info.mode,
-            index = info.index,
-            "官方 NatHole 打洞结果回报"
-        );
         registry.metrics().record_p2p_outcome(m.success);
-    } else if official_attempt || private_attempt {
+        if m.success {
+            note_provisional_success(&m.sid);
+        }
+        return;
+    }
+
+    // 2) 首次回报是成功、后到的失败回报：把先记的成功改判为失败（只一次）。
+    //    这是 provider 的入站 accept 完成与 visitor 握手超时撞在一起的竞态。
+    if !m.success && take_provisional_success(&m.sid) {
+        registry.metrics().reclassify_p2p_success_as_failed();
+        info!(
+            sid = %m.sid,
+            success = false,
+            "NatHole 打洞结果回报：后到的失败回报把先前的成功改判为失败（visitor 已回退中继）"
+        );
+        return;
+    }
+    if m.success && has_provisional_success(&m.sid) {
+        debug!(sid = %m.sid, success = true, "NatHoleReport 对应尝试不存在或已回报");
+        return;
+    }
+
+    // 3) 私有 RTNL 尝试：visitor 在连接真正建立/失败后回报一次。
+    if registry.p2p().is_some_and(|hub| hub.claim_outcome(&m.sid)) {
         info!(
             sid = %m.sid,
             success = m.success,
-            official = official_attempt,
+            official = false,
             "NatHole 打洞结果回报（无配对分析记录）"
         );
         registry.metrics().record_p2p_outcome(m.success);
-    } else {
-        debug!(sid = %m.sid, success = m.success, "NatHoleReport 对应尝试不存在或已回报");
+        return;
     }
+    debug!(sid = %m.sid, success = m.success, "NatHoleReport 对应尝试不存在或已回报");
 }
 
 fn get_range_ports(addrs: &[String], difference: i64, max_number: i64) -> Vec<PortsRange> {
@@ -1566,13 +1642,6 @@ mod tests {
         handle_report(
             &registry,
             &NatHoleReport {
-                sid: sid.clone(),
-                success: false,
-            },
-        );
-        handle_report(
-            &registry,
-            &NatHoleReport {
                 sid: "unknown-sid".into(),
                 success: false,
             },
@@ -1583,7 +1652,47 @@ mod tests {
                 registry.metrics().p2p_failed.get()
             ),
             (1, 0),
-            "同一 sid 只会计一次；未知 sid 的回报不得计数"
+            "重复成功 / 未知 sid 的回报不得再次计数"
+        );
+        // 随后到达的失败回报（visitor 握手超时、已回退中继）把这次成功改判为
+        // 失败：成功 -1、失败 +1，净计数仍是一次。
+        handle_report(
+            &registry,
+            &NatHoleReport {
+                sid: sid.clone(),
+                success: false,
+            },
+        );
+        assert_eq!(
+            (
+                registry.metrics().p2p_success.get(),
+                registry.metrics().p2p_failed.get()
+            ),
+            (0, 1),
+            "后到的失败回报必须把先记的成功改判为失败"
+        );
+        // 改判之后重复的 false / true 都不得再改判。
+        handle_report(
+            &registry,
+            &NatHoleReport {
+                sid: sid.clone(),
+                success: false,
+            },
+        );
+        handle_report(
+            &registry,
+            &NatHoleReport {
+                sid: sid.clone(),
+                success: true,
+            },
+        );
+        assert_eq!(
+            (
+                registry.metrics().p2p_success.get(),
+                registry.metrics().p2p_failed.get()
+            ),
+            (0, 1),
+            "同一 sid 净计数仍恰好一次：改判后的重复/矛盾回报不得再改动"
         );
     }
 
@@ -1633,7 +1742,7 @@ mod tests {
     /// * 配对校验失败（provider 回空的 mapped_addrs）由服务端记一次
     ///   `p2p_failed`；随后迟到的 `NatHoleReport{success:false}` 不得重复计；
     /// * 配对建立后客户端回报失败 → 记一次 `p2p_failed`；
-    /// * 重复回报、成功/失败矛盾回报、空/未知 sid 都不再计数。
+    /// * 重复回报、失败之后到达的成功回报、空/未知 sid 都不再改计数。
     #[tokio::test]
     async fn failed_reports_and_validation_errors_are_counted_once() {
         let _guard = test_lock().lock().await;
@@ -1704,7 +1813,8 @@ mod tests {
             ),
             (0, 2)
         );
-        // 重复/矛盾/空/未知回报都不得改变计数。
+        // 重复/失败后到达的成功/空/未知回报都不得改变计数（失败是最终结论，
+        // 不会被后到的成功反改）。
         for report in [
             NatHoleReport {
                 sid: sid2.clone(),
@@ -1731,7 +1841,106 @@ mod tests {
                 registry.metrics().p2p_failed.get()
             ),
             (0, 2),
-            "同一 sid 只计首个回报；空/未知 sid 不计数"
+            "同一 sid 只计一次；失败后到达的成功与空/未知 sid 都不再改动"
+        );
+    }
+
+    /// Round 21 v28：provider 在连接建立后先回报成功，visitor 随后因 QUIC
+    /// 握手超时回报失败并回退中继。后到的失败必须把先记的成功改判为失败
+    /// （成功 -1、失败 +1），之后重复/相反的回报都不得再改；净计数仍为 1。
+    ///
+    /// 这里用 `start_session` 直接制造“只有 pending_attempt、没有配对分析
+    /// 记录”的官方尝试，覆盖 `handle_report` 的第二条官方分支。
+    #[tokio::test]
+    async fn late_visitor_failure_reclassifies_provider_success_once() {
+        let _guard = test_lock().lock().await;
+        clear_sessions();
+        let registry = Arc::new(Registry::unlimited());
+        let (visitor, _vrx) = client("visitor", "1.2.3.4");
+        let (provider, _prx) = client("provider", "5.6.7.8");
+        let entry = Arc::new(VisitorEntry {
+            proxy_name: "xtcp-test".into(),
+            secret_key: "sk".into(),
+            allow_users: vec![],
+            provider_user: "provider".into(),
+            client: provider,
+            proxy_type: "xtcp".into(),
+        });
+        let m = NatHoleVisitor {
+            transaction_id: "v-txn".into(),
+            proxy_name: "xtcp-test".into(),
+            mapped_addrs: vec!["1.2.3.4:1000".into()],
+            ..Default::default()
+        };
+        start_session(
+            &registry,
+            &visitor,
+            &entry,
+            &m,
+            "203.0.113.5:40002".parse().unwrap(),
+        )
+        .unwrap();
+        let sid = lock_sessions().keys().next().cloned().unwrap();
+
+        // provider 的“入站 accept 已完成”成功回报先到。
+        handle_report(
+            &registry,
+            &NatHoleReport {
+                sid: sid.clone(),
+                success: true,
+            },
+        );
+        assert_eq!(
+            (
+                registry.metrics().p2p_success.get(),
+                registry.metrics().p2p_failed.get()
+            ),
+            (1, 0)
+        );
+        // visitor 的 QUIC 握手超时失败回报后到：改判为失败。
+        handle_report(
+            &registry,
+            &NatHoleReport {
+                sid: sid.clone(),
+                success: false,
+            },
+        );
+        assert_eq!(
+            (
+                registry.metrics().p2p_success.get(),
+                registry.metrics().p2p_failed.get()
+            ),
+            (0, 1),
+            "后到的 visitor 失败必须把 provider 的成功改判为失败"
+        );
+        // 改判后重复失败、再报成功、空/未知 sid 都不得再改变净计数。
+        for report in [
+            NatHoleReport {
+                sid: sid.clone(),
+                success: false,
+            },
+            NatHoleReport {
+                sid: sid.clone(),
+                success: true,
+            },
+            NatHoleReport {
+                sid: String::new(),
+                success: false,
+            },
+            NatHoleReport {
+                sid: "unknown-sid".into(),
+                success: true,
+            },
+        ] {
+            handle_report(&registry, &report);
+        }
+        assert_eq!(
+            (
+                registry.metrics().p2p_success.get(),
+                registry.metrics().p2p_failed.get()
+            ),
+            (0, 1),
+            "同一 sid 净计数恰好一次"
         );
     }
 }

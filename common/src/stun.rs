@@ -24,6 +24,7 @@ use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
 use tokio::net::UdpSocket;
+use tokio::time::Instant;
 
 /// STUN magic cookie（RFC 5389 §6）。
 const MAGIC_COOKIE: u32 = 0x2112_A442;
@@ -38,8 +39,24 @@ const ATTR_MAPPED: u16 = 0x0001;
 /// RFC 5780 OTHER-ADDRESS：另一个 STUN 监听地址，用于第二映射分类。
 const ATTR_OTHER: u16 = 0x802c;
 
-/// 单次探测的默认超时。
+/// 单次探测（一个候选地址）的默认超时。
 const TIMEOUT: Duration = Duration::from_secs(3);
+
+/// [`probe_with_all`] 的默认总预算：一次地址族探测（DNS + 同族候选重试 +
+/// OTHER-ADDRESS 跟随）最多花这么久。
+///
+/// 单个候选最多仍等 [`TIMEOUT`]；候选多时每个候选平分剩余预算，而不是
+/// 各自再等一个完整 3s。官方 NatHole 的 IPv4→IPv6 回退由调用方用
+/// [`probe_with_all_until`] 把两个地址族放进同一个更大的总预算。
+pub const PROBE_WITH_ALL_BUDGET: Duration = Duration::from_secs(3);
+
+/// 已有服务器成功之后，最多再等其它尚未完成的 DNS 多久。
+///
+/// 典型场景：第一台 STUN 健康、后面配置的 STUN DNS 黑洞。此前会先把所有
+/// 服务器串行解析完（每次 5s），健康的第一台也被拖住；并发解析后，慢 DNS
+/// 仍可能拖住「收集所有服务器映射」，这里给一个短宽限期，超时就用已经
+/// 成功的映射返回，不再等满整个预算 / 5s DNS 超时。
+const DNS_GRACE_AFTER_SUCCESS: Duration = Duration::from_millis(500);
 
 /// 向 STUN 服务器探测本机的公网映射地址。
 ///
@@ -156,6 +173,15 @@ async fn resolve_candidates_for_socket(
 }
 
 async fn probe_once(sock: &UdpSocket, dst: SocketAddr) -> Result<(SocketAddr, Option<SocketAddr>)> {
+    probe_once_within(sock, dst, TIMEOUT).await
+}
+
+/// 同 [`probe_once`]，但单次等待受 `timeout` 约束（由调用方按剩余预算分配）。
+async fn probe_once_within(
+    sock: &UdpSocket,
+    dst: SocketAddr,
+    timeout: Duration,
+) -> Result<(SocketAddr, Option<SocketAddr>)> {
     let mut txn = [0u8; 12];
     ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut txn)
         .expect("系统随机数不可用");
@@ -163,9 +189,9 @@ async fn probe_once(sock: &UdpSocket, dst: SocketAddr) -> Result<(SocketAddr, Op
         .await
         .with_context(|| format!("向 STUN {dst} 发送 Binding Request 失败"))?;
     let mut buf = vec![0u8; 1500];
-    let (n, _) = tokio::time::timeout(TIMEOUT, sock.recv_from(&mut buf))
+    let (n, _) = tokio::time::timeout(timeout, sock.recv_from(&mut buf))
         .await
-        .map_err(|_| anyhow!("等 STUN {dst} 应答超时（{}s）", TIMEOUT.as_secs()))?
+        .map_err(|_| anyhow!("等 STUN {dst} 应答超时（{timeout:?}）"))?
         .with_context(|| format!("从 STUN {dst} 收应答失败"))?;
     parse_binding_response_parts(&buf[..n], &txn)
 }
@@ -175,10 +201,42 @@ async fn probe_once(sock: &UdpSocket, dst: SocketAddr) -> Result<(SocketAddr, Op
 ///
 /// 与 [`probe_with`] 一样按 `sock` 的地址族筛选每个服务器的全部解析结果，
 /// 并逐个尝试同族候选；这样 IPv6 在前的双栈域名不会在 IPv4 socket 上报 10047。
+///
+/// 整个探测受 [`PROBE_WITH_ALL_BUDGET`] 约束；需要和调用方的其它步骤共享
+/// 预算时用 [`probe_with_all_until`]。
 pub async fn probe_with_all(
     sock: &UdpSocket,
     servers: &str,
     dns_server: &str,
+) -> Result<Vec<SocketAddr>> {
+    probe_with_all_until(
+        sock,
+        servers,
+        dns_server,
+        Instant::now() + PROBE_WITH_ALL_BUDGET,
+    )
+    .await
+}
+
+/// 与 [`probe_with_all`] 相同，但整个探测（所有服务器的 DNS 解析、同族候选
+/// 重试、OTHER-ADDRESS 跟随）共用一个绝对 `deadline`，到点即停。
+///
+/// 实现要点：
+///
+/// * 每台 STUN 服务器的 DNS 解析**并发**启动（各用独立 UDP socket），慢解析
+///   不会挡在已就绪的其它服务器前面，也不会再出现「先串行等完所有 5s DNS
+///   才发第一个 Binding Request」；
+/// * 探测按配置顺序进行。第 i 台服务器最多使用「剩余预算 / 尚未处理的服务器
+///   数」，同族候选之间再平分这份切片——第一个静默 A 记录不会吃掉整个窗口，
+///   后面的活候选与 IPv6 回退才来得及；
+/// * 一旦某台服务器成功，等其它尚未完成的 DNS 最多
+///   [`DNS_GRACE_AFTER_SUCCESS`]：正常服务器还来得及贡献第二个映射，黑洞
+///   DNS 则不再拖住已有结果。
+pub async fn probe_with_all_until(
+    sock: &UdpSocket,
+    servers: &str,
+    dns_server: &str,
+    deadline: Instant,
 ) -> Result<Vec<SocketAddr>> {
     let list: Vec<&str> = servers
         .split(',')
@@ -188,26 +246,156 @@ pub async fn probe_with_all(
     if list.is_empty() {
         bail!("没有配置 STUN 服务器");
     }
-    let mut resolved: Vec<(String, Vec<SocketAddr>)> = Vec::new();
-    let mut resolve_errs: Vec<String> = Vec::new();
-    for server in list {
-        match crate::dns::resolve_all_with(dns_server, server).await {
-            Ok(addrs) => resolved.push((server.to_string(), addrs)),
-            Err(e) => resolve_errs.push(format!("{server}: {e:#}")),
+    let ipv4 = sock
+        .local_addr()
+        .context("读取 STUN 本地 socket 地址失败")?
+        .is_ipv4();
+
+    // 所有服务器的 DNS 解析并发启动：每个任务各自 `resolve_all_with`
+    //（自定义 DNS 每次查询用独立 socket），互不阻塞。结果按配置顺序消费，
+    // 所以最终映射地址的顺序与旧实现一致。
+    let mut resolutions: Vec<tokio::task::JoinHandle<Result<Vec<SocketAddr>>>> = list
+        .iter()
+        .map(|server| {
+            let server = server.to_string();
+            let dns_server = dns_server.to_string();
+            tokio::spawn(async move { crate::dns::resolve_all_with(&dns_server, &server).await })
+        })
+        .collect();
+
+    let mut out = Vec::new();
+    let mut last_err: Option<String> = None;
+    let mut first_success: Option<Instant> = None;
+
+    for (idx, server) in list.iter().enumerate() {
+        let now = Instant::now();
+        let remaining = deadline.saturating_duration_since(now);
+        let servers_left = (list.len() - idx) as u32;
+        // 这台服务器（含 DNS 等待 + 候选探测 + OTHER）最多能用剩余预算的
+        // 1/剩余服务器数；最后一台可以用到 deadline。
+        let slot_deadline = now + remaining / servers_left;
+
+        let handle = &mut resolutions[idx];
+        // 已经成功过：尚未完成的 DNS 最多再等一个 grace；已解析好的直接探测。
+        let waiting_deadline = match first_success {
+            Some(at) if !handle.is_finished() => slot_deadline.min(at + DNS_GRACE_AFTER_SUCCESS),
+            _ => slot_deadline,
+        };
+        if !handle.is_finished() && waiting_deadline <= Instant::now() {
+            handle.abort();
+            last_err = Some(format!("{server}: STUN DNS 解析超出总预算，已放弃"));
+            continue;
+        }
+        let resolved = match tokio::time::timeout_at(waiting_deadline, &mut *handle).await {
+            Ok(Ok(Ok(addrs))) => addrs,
+            Ok(Ok(Err(e))) => {
+                last_err = Some(format!("{server}: 解析 STUN 服务器地址失败：{e:#}"));
+                continue;
+            }
+            Ok(Err(e)) => {
+                last_err = Some(format!("{server}: STUN DNS 解析任务失败：{e}"));
+                continue;
+            }
+            Err(_) => {
+                handle.abort();
+                last_err = Some(format!(
+                    "{server}: 等待 STUN DNS 解析超时（总预算内未完成）"
+                ));
+                continue;
+            }
+        };
+        if resolved.is_empty() {
+            last_err = Some(format!("{server}: DNS 没有解析出 STUN 服务器的任何地址"));
+            continue;
+        }
+        let candidates = same_family_candidates(&resolved, ipv4);
+        if candidates.is_empty() {
+            last_err = Some(format!(
+                "{server}: 解析出的 {} 个地址都与本地 {} socket 不同地址族",
+                resolved.len(),
+                if ipv4 { "IPv4" } else { "IPv6" }
+            ));
+            continue;
+        }
+        match probe_candidates_until(sock, ipv4, server, &candidates, slot_deadline).await {
+            Ok(mapped) => {
+                for addr in mapped {
+                    if !out.contains(&addr) {
+                        out.push(addr);
+                    }
+                }
+                first_success.get_or_insert_with(Instant::now);
+            }
+            Err(e) => last_err = Some(format!("{e:#}")),
         }
     }
-    match probe_with_all_resolved(sock, &resolved).await {
-        Ok(out) => Ok(out),
-        Err(e) if resolve_errs.is_empty() => Err(e),
-        Err(_) if resolved.is_empty() => Err(anyhow!(
-            "所有 STUN 服务器都探测失败：{}",
-            resolve_errs.join("；")
-        )),
-        Err(e) => Err(anyhow!(
-            "{e:#}；另有 STUN 服务器解析失败：{}",
-            resolve_errs.join("；")
-        )),
+
+    // 还没跑完的 DNS 任务（宽限期 / 预算到点后放弃的）一并取消，不留给后台。
+    for handle in &resolutions {
+        handle.abort();
     }
+
+    if out.is_empty() {
+        bail!(
+            "所有 STUN 服务器都探测失败（或 STUN 探测总预算已用尽）：{}",
+            last_err.unwrap_or_else(|| "（无）".into())
+        );
+    }
+    Ok(out)
+}
+
+/// 用同一个 socket 依次探测同一台服务器的同族候选，全部等待都不超过 `deadline`。
+///
+/// 候选之间**平分**剩余预算（每个候选最多 [`TIMEOUT`]），避免一个静默地址
+/// 吃掉整份预算。某个候选成功后，若响应带同族 OTHER-ADDRESS 再跟随探测一次
+/// （也受 `deadline` 约束）；返回该服务器收集到的全部映射地址。
+async fn probe_candidates_until(
+    sock: &UdpSocket,
+    ipv4: bool,
+    server: &str,
+    candidates: &[SocketAddr],
+    deadline: Instant,
+) -> Result<Vec<SocketAddr>> {
+    let total = candidates.len();
+    let mut last_err = None;
+    for (idx, dst) in candidates.iter().enumerate() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            last_err = Some(anyhow!(
+                "STUN 探测总预算已用尽（{server} 还有 {} 个候选未尝试）",
+                total - idx
+            ));
+            break;
+        }
+        let candidates_left = (total - idx) as u32;
+        let timeout = (remaining / candidates_left).min(TIMEOUT);
+        match probe_once_within(sock, *dst, timeout).await {
+            Ok((mapped, other)) => {
+                let mut out = vec![mapped];
+                // OTHER-ADDRESS 也必须在同一个 socket 的地址族内；跨族地址在
+                // IPv4 socket 上同样会 send_to 失败，直接忽略即可。
+                if let Some(other) = other {
+                    if other.is_ipv4() == ipv4 {
+                        let remain_other = deadline.saturating_duration_since(Instant::now());
+                        if !remain_other.is_zero() {
+                            if let Ok((m2, _)) =
+                                probe_once_within(sock, other, remain_other.min(TIMEOUT)).await
+                            {
+                                if !out.contains(&m2) {
+                                    out.push(m2);
+                                }
+                            }
+                        }
+                    }
+                }
+                return Ok(out);
+            }
+            Err(e) => last_err = Some(anyhow!("{e:#}")),
+        }
+    }
+    Err(last_err
+        .unwrap_or_else(|| anyhow!("没有可用的候选地址"))
+        .context(format!("STUN 服务器 {server} 的全部候选地址都探测失败")))
 }
 
 /// 对已经解析出的候选列表做探测（[`probe_with_all`] 的筛选/重试核心）。
@@ -215,9 +403,19 @@ pub async fn probe_with_all(
 /// 每项是 `(原始服务器字符串, 解析出的全部地址)`；只尝试与 `sock` 同地址族的
 /// 候选，同族候选全部失败时才换下一个服务器。把解析与探测拆开也便于测试
 /// 构造 IPv6 在前的解析结果（模拟系统 resolver 的 getaddrinfo 顺序）。
+#[cfg(test)]
 async fn probe_with_all_resolved(
     sock: &UdpSocket,
     servers: &[(String, Vec<SocketAddr>)],
+) -> Result<Vec<SocketAddr>> {
+    probe_with_all_resolved_until(sock, servers, Instant::now() + PROBE_WITH_ALL_BUDGET).await
+}
+
+#[cfg(test)]
+async fn probe_with_all_resolved_until(
+    sock: &UdpSocket,
+    servers: &[(String, Vec<SocketAddr>)],
+    deadline: Instant,
 ) -> Result<Vec<SocketAddr>> {
     let ipv4 = sock
         .local_addr()
@@ -225,7 +423,11 @@ async fn probe_with_all_resolved(
         .is_ipv4();
     let mut out = Vec::new();
     let mut last_err = None;
-    for (server, all) in servers {
+    let total = servers.len();
+    for (idx, (server, all)) in servers.iter().enumerate() {
+        let now = Instant::now();
+        let remaining = deadline.saturating_duration_since(now);
+        let slot_deadline = now + remaining / ((total - idx) as u32).max(1);
         let candidates = same_family_candidates(all, ipv4);
         if candidates.is_empty() {
             last_err = Some(format!(
@@ -235,34 +437,15 @@ async fn probe_with_all_resolved(
             ));
             continue;
         }
-        let mut server_err = None;
-        let mut got = None;
-        for dst in candidates {
-            match probe_once(sock, dst).await {
-                Ok(pair) => {
-                    got = Some(pair);
-                    break;
-                }
-                Err(e) => server_err = Some(format!("{server}: {e:#}")),
-            }
-        }
-        let Some((mapped, other)) = got else {
-            last_err = server_err.or(last_err);
-            continue;
-        };
-        if !out.contains(&mapped) {
-            out.push(mapped);
-        }
-        // OTHER-ADDRESS 也必须在同一个 socket 的地址族内；跨族地址在 IPv4
-        // socket 上同样会 send_to 失败，直接忽略即可（它不能用于当前映射）。
-        if let Some(other) = other {
-            if other.is_ipv4() == ipv4 {
-                if let Ok((m2, _)) = probe_once(sock, other).await {
-                    if !out.contains(&m2) {
-                        out.push(m2);
+        match probe_candidates_until(sock, ipv4, server, &candidates, slot_deadline).await {
+            Ok(mapped) => {
+                for addr in mapped {
+                    if !out.contains(&addr) {
+                        out.push(addr);
                     }
                 }
             }
+            Err(e) => last_err = Some(format!("{e:#}")),
         }
     }
     if out.is_empty() {
@@ -522,6 +705,16 @@ mod tests {
         a_records: &'static [&'static str],
         aaaa_records: &'static [&'static str],
     ) -> SocketAddr {
+        spawn_mock_dns_dropping(a_records, aaaa_records, None).await
+    }
+
+    /// 同 [`spawn_mock_dns`]，但查询名（忽略末尾根点）等于 `drop_name` 时
+    /// 直接丢弃、不应答，用来模拟 DNS 黑洞（自定义 DNS 要等满 5s 才超时）。
+    async fn spawn_mock_dns_dropping(
+        a_records: &'static [&'static str],
+        aaaa_records: &'static [&'static str],
+        drop_name: Option<&'static str>,
+    ) -> SocketAddr {
         let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let addr = sock.local_addr().unwrap();
         tokio::spawn(async move {
@@ -534,11 +727,22 @@ mod tests {
                 if query.len() < 12 {
                     continue;
                 }
+                let mut labels: Vec<String> = Vec::new();
                 let mut pos = 12;
                 while pos < query.len() && query[pos] != 0 {
-                    pos += 1 + query[pos] as usize;
+                    let len = query[pos] as usize;
+                    if pos + 1 + len > query.len() {
+                        break;
+                    }
+                    labels
+                        .push(String::from_utf8_lossy(&query[pos + 1..pos + 1 + len]).into_owned());
+                    pos += 1 + len;
                 }
                 if pos + 5 > query.len() {
+                    continue;
+                }
+                let qname = labels.join(".");
+                if drop_name.is_some_and(|name| name.eq_ignore_ascii_case(&qname)) {
                     continue;
                 }
                 let qtype = u16::from_be_bytes([query[pos + 1], query[pos + 2]]);
@@ -811,5 +1015,169 @@ mod tests {
         if let Some(h6) = h6 {
             h6.abort();
         }
+    }
+
+    /// Round 21 verify 回归：3 个静默 A + 1 个活的 AAAA 时，旧实现每个候选
+    /// 各等一个 3s（共 9s）才轮到 IPv6 回退。现在 `probe_with_all_until` 的
+    /// deadline 约束整个探测（候选平分剩余预算），IPv4 在预算内失败后
+    /// IPv6 立即成功。
+    #[tokio::test]
+    async fn probe_with_all_until_bounds_silent_candidates_before_ipv6_fallback() {
+        let mut port = 0u16;
+        let mut dead = Vec::new();
+        let mut live6 = None;
+        'find: for p in 46000u16..46200 {
+            let mut tmp = Vec::new();
+            let mut ok = true;
+            for ip in ["127.0.0.2", "127.0.0.3", "127.0.0.4"] {
+                match UdpSocket::bind(format!("{ip}:{p}")).await {
+                    Ok(s) => tmp.push(s),
+                    Err(_) => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if !ok {
+                continue;
+            }
+            if let Ok(v6) = UdpSocket::bind(format!("[::1]:{p}")).await {
+                port = p;
+                dead = tmp;
+                live6 = Some(v6);
+                break 'find;
+            }
+        }
+        if port == 0 {
+            return; // 环境不支持 127.0.0.2..4 或 ::1 loopback，跳过
+        }
+        let live6 = live6.unwrap();
+        let mapped6: SocketAddr = "[2001:db8::7]:54321".parse().unwrap();
+        let h6 = spawn_mock_stun_on(live6, mapped6).await;
+        let dns =
+            spawn_mock_dns_dropping(&["127.0.0.2", "127.0.0.3", "127.0.0.4"], &["::1"], None).await;
+        let server = format!("dual-dead.test:{port}");
+
+        // 旧实现里 IPv4 会花 3×3s=9s；这里整段只给 600ms。
+        let t0 = Instant::now();
+        let v4 = UdpSocket::bind("0.0.0.0:0").await.unwrap();
+        let r4 = probe_with_all_until(
+            &v4,
+            &server,
+            &dns.to_string(),
+            Instant::now() + Duration::from_millis(600),
+        )
+        .await;
+        let v4_elapsed = t0.elapsed();
+        assert!(r4.is_err(), "3 个静默 A 应在预算内失败：{r4:?}");
+        assert!(
+            v4_elapsed < Duration::from_millis(1500),
+            "3 个静默 A 不能各等 3s（旧实现 9s），实际 {v4_elapsed:?}"
+        );
+        // 3 个 A 候选都被实际尝试过（而不是第一个超时后就放弃整个 pass）。
+        let mut got_v4 = 0;
+        let mut buf = [0u8; 1500];
+        for s in &dead {
+            if tokio::time::timeout(Duration::from_millis(100), s.recv_from(&mut buf))
+                .await
+                .is_ok()
+            {
+                got_v4 += 1;
+            }
+        }
+        assert_eq!(got_v4, 3, "3 个 A 候选都应在 IPv4 pass 内被尝试");
+
+        let v6 = UdpSocket::bind("[::]:0").await.unwrap();
+        let r6 = probe_with_all_until(
+            &v6,
+            &server,
+            &dns.to_string(),
+            Instant::now() + Duration::from_millis(600),
+        )
+        .await
+        .expect("IPv4 静默后 IPv6 回退应能在预算内成功");
+        assert_eq!(r6, vec![mapped6]);
+        assert!(
+            t0.elapsed() < Duration::from_millis(2000),
+            "整段 IPv4→IPv6 回退应远低于 8s 等待窗口，实际 {:?}",
+            t0.elapsed()
+        );
+        h6.abort();
+    }
+
+    /// Round 21 verify 回归：第一台 STUN 健康、第二台的 DNS 黑洞（自定义 DNS
+    /// 要 5s 才超时）时，不能等满第二台 DNS 才返回。并发解析 + 成功后短
+    /// 宽限期，健康首台的结果应很快返回，不再被拖 5s。
+    #[tokio::test]
+    async fn probe_with_all_until_returns_promptly_when_later_stun_dns_is_blackholed() {
+        let mapped = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7)), 54321);
+        let live = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = live.local_addr().unwrap().port();
+        let h = spawn_mock_stun_on(live, mapped).await;
+        let dns = spawn_mock_dns_dropping(&["127.0.0.1"], &[], Some("slow.test")).await;
+        let v4 = UdpSocket::bind("0.0.0.0:0").await.unwrap();
+        let servers = format!("fast.test:{port},slow.test:{port}");
+
+        let t0 = Instant::now();
+        let got = probe_with_all_until(
+            &v4,
+            &servers,
+            &dns.to_string(),
+            Instant::now() + Duration::from_secs(3),
+        )
+        .await
+        .expect("首台 STUN 健康时应返回其映射");
+        let elapsed = t0.elapsed();
+        assert_eq!(got, vec![mapped]);
+        assert!(
+            elapsed < Duration::from_millis(1500),
+            "健康的第二台之后接黑洞 DNS 不应再等 5s 超时，实际 {elapsed:?}"
+        );
+        h.abort();
+    }
+
+    /// Round 21 verify 回归：DNS 全黑洞时，整个 `probe_with_all_until` 也受
+    /// deadline 约束，不会等满自定义 DNS 的 5s QUERY_TIMEOUT。
+    #[tokio::test]
+    async fn probe_with_all_until_bounds_blackholed_dns_by_deadline() {
+        let dns = spawn_mock_dns_dropping(&["127.0.0.1"], &[], Some("slow.test")).await;
+        let v4 = UdpSocket::bind("0.0.0.0:0").await.unwrap();
+        let t0 = Instant::now();
+        let e = probe_with_all_until(
+            &v4,
+            "slow.test:3478",
+            &dns.to_string(),
+            Instant::now() + Duration::from_millis(400),
+        )
+        .await
+        .expect_err("DNS 黑洞应在 deadline 内失败");
+        let elapsed = t0.elapsed();
+        assert!(format!("{e:#}").contains("总预算"), "{e:#}");
+        assert!(
+            elapsed < Duration::from_millis(1500),
+            "黑洞 DNS 不应等满 5s QUERY_TIMEOUT，实际 {elapsed:?}"
+        );
+    }
+
+    /// 并发解析 / 预算切片不能破坏正常的「多台 STUN 都收集映射」语义：
+    /// 两台都健康时仍应把两个映射都返回（用于 HardNAT 分类）。
+    #[tokio::test]
+    async fn probe_with_all_until_still_collects_all_fast_servers() {
+        let mapped1 = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7)), 54321);
+        let mapped2 = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 8)), 1234);
+        let s1 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let p1 = s1.local_addr().unwrap().port();
+        let h1 = spawn_mock_stun_on(s1, mapped1).await;
+        let s2 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let p2 = s2.local_addr().unwrap().port();
+        let h2 = spawn_mock_stun_on(s2, mapped2).await;
+        let servers = format!("127.0.0.1:{p1},127.0.0.1:{p2}");
+        let v4 = UdpSocket::bind("0.0.0.0:0").await.unwrap();
+        let got = probe_with_all_until(&v4, &servers, "", Instant::now() + Duration::from_secs(2))
+            .await
+            .expect("两台健康 STUN 都应被收集");
+        assert_eq!(got, vec![mapped1, mapped2], "应按配置顺序收集全部映射");
+        h1.abort();
+        h2.abort();
     }
 }
