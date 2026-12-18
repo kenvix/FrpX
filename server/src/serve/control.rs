@@ -4685,6 +4685,159 @@ mod tests {
         drop((a, b, bad));
     }
 
+    /// Round 21 extra：暂停中的 vhost 分组成员不能被同 user、新 `client_id` 但
+    /// 携带错误 `groupKey` 的新会话借冲突回收顶掉。
+    ///
+    /// 修复前：错误 key 的注册返回 resource conflict ⇒ control 回收暂停会话 ⇒
+    /// 重试时域名桶为空、错误 key 的候选成了首个成员而注册成功。修复后：错误
+    /// key 仍被拒、暂停会话原样保留（仍可续传）；正确 key 的成员直接作为新
+    /// 成员加入，`lookup` 跳过暂停成员，且旧会话之后仍能用原续传令牌恢复。
+    #[tokio::test]
+    async fn suspended_vhost_group_wrong_key_keeps_session_and_correct_key_joins() {
+        let cfg = test_cfg(Some(18080));
+        let registry = test_registry(&cfg);
+        let table = Arc::new(VhostTable::default());
+        registry.attach_vhosts(table.clone());
+        let domain = "x17-suspended-group.example";
+        let session = ConnectionId::random();
+
+        let group_proxy = |name: &str, key: &str| NewProxy {
+            proxy_name: name.into(),
+            proxy_type: "http".into(),
+            custom_domains: vec![domain.into()],
+            group: "x17grp".into(),
+            group_key: key.into(),
+            ..Default::default()
+        };
+        let route_owner = || -> Arc<ClientState> {
+            table
+                .lookup(domain, "/", None, VhostKind::Http)
+                .expect("组路由应仍在路由表中")
+                .0
+                .client
+                .clone()
+        };
+
+        let mut victim = spawn_session(
+            &cfg,
+            &registry,
+            "run-x17-victim",
+            "alice",
+            "cid-x17-victim",
+            nlink_state(session, true, None),
+        )
+        .await;
+        let victim_client = wait_registered(&registry, "run-x17-victim").await;
+        let resume_token = read_resume_token(&mut victim.conn).await;
+        let resp = victim.proxy(group_proxy("victim-web", "secret-key")).await;
+        assert!(
+            resp.error.is_empty(),
+            "暂停前的组首成员应注册成功：{}",
+            resp.error
+        );
+        assert!(Arc::ptr_eq(&route_owner(), &victim_client));
+        victim.close().await;
+        assert_eq!(registry.suspended_count(), 1, "断线后应进入续传窗口");
+        assert!(victim_client.is_suspended());
+
+        // 同 user、不同 client_id，但 groupKey 错误的新会话：不能被当作重启回收旧会话。
+        let mut attacker = spawn_session(
+            &cfg,
+            &registry,
+            "run-x17-attacker",
+            "alice",
+            "cid-x17-attacker",
+            nlink_state(ConnectionId::random(), true, None),
+        )
+        .await;
+        let attacker_client = wait_registered(&registry, "run-x17-attacker").await;
+        assert_eq!(
+            registry.suspended_count(),
+            1,
+            "登录阶段不应按身份误回收旧会话"
+        );
+        let resp = attacker
+            .proxy(group_proxy("attacker-web", "wrong-key"))
+            .await;
+        assert!(!resp.error.is_empty(), "错误 groupKey 必须被拒绝");
+        assert!(
+            resp.error.contains("已被占用"),
+            "错误应仍是组身份冲突文案：{}",
+            resp.error
+        );
+        assert_eq!(
+            registry.suspended_count(),
+            1,
+            "错误 groupKey 不得回收暂停中的组会话"
+        );
+        assert!(victim_client.is_suspended(), "旧会话应仍在续传窗口");
+        assert!(!victim_client.is_stopped(), "旧会话不得被停止");
+        assert!(
+            Arc::ptr_eq(&route_owner(), &victim_client),
+            "错误 key 尝试后域名路由仍必须归暂停会话"
+        );
+        assert!(!attacker_client.has_proxy("alice.attacker-web"));
+
+        // 正确 groupKey：直接加入同一组，不回收旧成员；lookup 跳过暂停成员。
+        let mut good = spawn_session(
+            &cfg,
+            &registry,
+            "run-x17-good",
+            "alice",
+            "cid-x17-good",
+            nlink_state(ConnectionId::random(), true, None),
+        )
+        .await;
+        let good_client = wait_registered(&registry, "run-x17-good").await;
+        let resp = good.proxy(group_proxy("good-web", "secret-key")).await;
+        assert!(
+            resp.error.is_empty(),
+            "正确 groupKey 应能直接加入暂停中的组：{}",
+            resp.error
+        );
+        assert_eq!(
+            registry.suspended_count(),
+            1,
+            "正确 key 加入不应回收暂停成员"
+        );
+        assert!(victim_client.is_suspended());
+        assert!(!victim_client.is_stopped());
+        assert!(good_client.has_proxy("alice.good-web"));
+        let (picked, _) = table
+            .lookup(domain, "/", None, VhostKind::Http)
+            .expect("组路由应命中");
+        assert!(
+            Arc::ptr_eq(&picked.client, &good_client),
+            "lookup 必须跳过暂停成员，把请求交给新成员"
+        );
+
+        // 旧会话仍可凭原续传令牌恢复：证明保留下来的是真正可续传的暂停会话。
+        let mut resumed = spawn_session(
+            &cfg,
+            &registry,
+            "run-x17-resumed",
+            "alice",
+            "cid-x17-victim",
+            nlink_state(session, true, Some(resume_token.as_str())),
+        )
+        .await;
+        let resumed_client = wait_registered(&registry, "run-x17-resumed").await;
+        assert_eq!(registry.suspended_count(), 0, "暂停会话必须仍可续传");
+        assert!(
+            Arc::ptr_eq(&resumed_client, &victim_client),
+            "续传应复用原 ClientState"
+        );
+        assert!(resumed_client.is_resumed_session());
+        let _ = read_resume_token(&mut resumed.conn).await;
+
+        registry.remove("run-x17-resumed");
+        resumed.close().await;
+        registry.remove("run-x17-good");
+        good.close().await;
+        registry.remove("run-x17-attacker");
+        attacker.close().await;
+    }
+
     // ------------------------------------------------------------------
     // Round 17：面板替换 / 回滚与在途 NewProxy 的串行化
     // ------------------------------------------------------------------
