@@ -143,6 +143,48 @@ fn admin_grant_is_newer(
         .is_some_and(|g| g.epoch > failed_epoch)
 }
 
+/// 解析客户端回报的 `ServerCmdResp.previous_proxy`（仅在服务端没有
+/// `registered_wires` 快照时作为兜底）。
+///
+/// Round 19 起，客户端为把回执塞进帧上限可能省掉 `previous_proxy.proxy_name`
+/// （名字由服务端用正在等待的 `add_proxy` 的线上名回填）；旧客户端仍会带
+/// 完整名字。带了名字时必须与本次面板新增的线上名一致，避免拿别条代理的
+/// 旧配置来恢复。
+fn parse_previous_proxy(
+    raw: Option<&serde_json::Value>,
+    wire_name: &str,
+    user: &str,
+    add_id: &str,
+) -> Option<NewProxy> {
+    let raw = raw?;
+    match serde_json::from_value::<NewProxy>(raw.clone()) {
+        Ok(mut p) => {
+            p.proxy_name = if p.proxy_name.is_empty() {
+                wire_name.to_string()
+            } else {
+                util::canonical_wire_name(user, &p.proxy_name)
+            };
+            if p.proxy_name != wire_name {
+                warn!(
+                    add_id = %add_id,
+                    expected = %wire_name,
+                    got = %p.proxy_name,
+                    "ServerCmdResp.previous_proxy 的 proxy_name 与本次新增不一致，忽略"
+                );
+                return None;
+            }
+            Some(p)
+        }
+        Err(e) => {
+            warn!(
+                add_id = %add_id,
+                "ServerCmdResp.previous_proxy 无法解析为 NewProxy：{e:#}"
+            );
+            None
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 控制连接
 // ---------------------------------------------------------------------------
@@ -844,24 +886,10 @@ pub(super) async fn handle_control(
                         let effective_enc = r.use_encryption;
                         let effective_comp = r.use_compression;
                         // 客户端告知它在覆盖前看到的旧动态配置（有效 NewProxy
-                        // 形态，已带客户端级加密 / 压缩开关）。解析失败只告警，
-                        // 服务端自己的 `registered_wires` 快照仍是兜底。
-                        let previous_from_client = r.previous_proxy.as_ref().and_then(|v| {
-                            match serde_json::from_value::<NewProxy>(v.clone()) {
-                                Ok(mut p) => {
-                                    p.proxy_name =
-                                        util::canonical_wire_name(&client.user, &p.proxy_name);
-                                    Some(p)
-                                }
-                                Err(e) => {
-                                    warn!(
-                                        add_id = %add_id,
-                                        "ServerCmdResp.previous_proxy 无法解析为 NewProxy：{e:#}"
-                                    );
-                                    None
-                                }
-                            }
-                        });
+                        // 形态，已带客户端级加密 / 压缩开关）。先原样留着：服务端
+                        // 自己的 `registered_wires` 快照优先，只有快照缺失时才在
+                        // Add 分支里解析它作兜底（并重过插件 / RBAC 闸）。
+                        let previous_raw = r.previous_proxy.clone();
                         match pending_cmds.remove(&r.id) {
                             Some(PendingServerCmd::Ack { ack }) => {
                                 let _ = ack.send(client_outcome.map(|()| None));
@@ -931,13 +959,25 @@ pub(super) async fn handle_control(
                                         )));
                                         continue;
                                     }
-                                    // 替换前先把旧配置 / 旧注册快照出来：新注册失败时
-                                    // 要把它原样恢复。优先用客户端回报的旧配置
-                                    // （它能还原客户端准备恢复的那一份），否则用
-                                    // 服务端最近一次成功注册的快照。
-                                    let old_wire = previous_from_client
-                                        .filter(|p| p.proxy_name == wire_name)
-                                        .or_else(|| registered_wires.get(&wire_name).cloned());
+                                    // 替换前先把旧配置 / 旧注册快照出来：新注册
+                                    // 失败时要把它原样恢复。
+                                    //
+                                    // **优先服务端 `registered_wires` 快照**：它
+                                    // 是上次成功注册的最终配置（已经过插件与
+                                    // RBAC），不会被客户端伪造；客户端回报的
+                                    // `previous_proxy` 只在快照缺失时兜底，而且
+                                    // 恢复前还要重过插件与 RBAC（见
+                                    // `authorize_restored_wire`）。
+                                    let snapshot = registered_wires.get(&wire_name).cloned();
+                                    let previous_from_snapshot = snapshot.is_some();
+                                    let old_wire = snapshot.or_else(|| {
+                                        parse_previous_proxy(
+                                            previous_raw.as_ref(),
+                                            &wire_name,
+                                            &client.user,
+                                            &add_id,
+                                        )
+                                    });
                                     admin_grants.remove(&wire_name);
                                     registered_wires.remove(&wire_name);
                                     // 客户端已认下新配置，现在由控制循环自己注册：
@@ -951,6 +991,10 @@ pub(super) async fn handle_control(
                                         &local_name,
                                         &wire,
                                         old_wire.as_ref(),
+                                        previous_from_snapshot,
+                                        &role,
+                                        &sec,
+                                        &login,
                                     )
                                     .await
                                     {
@@ -974,15 +1018,19 @@ pub(super) async fn handle_control(
                                                         &run_id,
                                                         &local_name,
                                                         Some(old),
+                                                        previous_from_snapshot,
                                                         "面板新增回执超时",
+                                                        &role,
+                                                        &sec,
+                                                        &login,
                                                     )
                                                     .await
                                                     {
-                                                        Ok(_) => {
+                                                        Ok(restored_wire) => {
                                                             restored = true;
                                                             registered_wires.insert(
-                                                                old.proxy_name.clone(),
-                                                                old.clone(),
+                                                                restored_wire.proxy_name.clone(),
+                                                                restored_wire,
                                                             );
                                                         }
                                                         Err(e) => warn!(
@@ -1045,13 +1093,11 @@ pub(super) async fn handle_control(
                                         Err(failure) => {
                                             let error = failure.error;
                                             let restored = failure.restored_old;
-                                            if restored {
-                                                if let Some(old) = old_wire.as_ref() {
-                                                    registered_wires.insert(
-                                                        old.proxy_name.clone(),
-                                                        old.clone(),
-                                                    );
-                                                }
+                                            if let Some(old) = failure.restored_wire {
+                                                registered_wires.insert(
+                                                    old.proxy_name.clone(),
+                                                    old,
+                                                );
                                             }
                                             // 失败回滚：先让客户端把刚认下的配置
                                             // 摘掉（或让客户端恢复旧配置）；等它
@@ -1494,6 +1540,9 @@ pub(crate) struct AdminAddFailure {
     pub error: String,
     /// 旧配置是否已经恢复（或原本就没被拆掉）。
     pub restored_old: bool,
+    /// 实际恢复注册的配置（可能是插件改写后的最终形态），供控制循环更新
+    /// `registered_wires` 快照。未恢复时为 `None`。
+    pub restored_wire: Option<NewProxy>,
 }
 
 /// 下发一条回滚 `remove_proxy` 命令，返回它的命令 id。
@@ -1521,10 +1570,107 @@ async fn send_admin_rollback(
     Ok(id)
 }
 
+/// `[[httpPlugins]]` 的 `NewProxy` 可变钩子结果。
+enum NewProxyPluginResult {
+    /// 插件放行，带上（可能被改写的）最终配置。
+    Allowed(Box<NewProxy>),
+    /// 插件拒绝 / 调用失败（含原因）：按注册被拒处理，不是连接级错误。
+    Rejected(String),
+}
+
+/// 跑 `[[httpPlugins]]` 的 `NewProxy` 可变钩子。
+///
+/// 客户端 `NewProxy`、面板新增与回滚恢复客户端回报的 `previous_proxy` 共用
+/// 这一份实现：插件是第一道闸，拒绝 / 调用失败都算注册失败；成功时以插件
+/// 改写后的内容为准，并把名字重新归一化为线上全名。插件响应解析失败仍是
+/// 连接级错误（与原先的内联实现一致）。
+async fn run_new_proxy_plugins(
+    registry: &Arc<Registry>,
+    client: &Arc<ClientState>,
+    login: &Login,
+    run_id: &str,
+    mut m: NewProxy,
+) -> Result<NewProxyPluginResult> {
+    if registry.plugins().is_empty() {
+        return Ok(NewProxyPluginResult::Allowed(Box::new(m)));
+    }
+    let plugins = registry.plugins();
+    let user = nfrp_common::plugin::user_info(login, run_id);
+    let content = nfrp_common::plugin::content_with_user(&m, user)?;
+    let v = match plugins
+        .handle_mutable(nfrp_common::plugin::OP_NEW_PROXY, content)
+        .await
+    {
+        Ok(v) => v,
+        Err(e) => return Ok(NewProxyPluginResult::Rejected(e.to_string())),
+    };
+    m = serde_json::from_value(v).context("插件返回的 NewProxy 内容无法解析")?;
+    m.proxy_name = util::canonical_wire_name(&client.user, &m.proxy_name);
+    Ok(NewProxyPluginResult::Allowed(Box::new(m)))
+}
+
+/// 回滚恢复前的授权复核。
+///
+/// 客户端回报的 `previous_proxy` 是服务端不掌握的输入：必须像一次正常
+/// `NewProxy` 那样重跑插件闸（并以插件输出为准）和 `check_proxy`，否则受限
+/// 角色可以靠伪造它恢复出超出 `allowProxyTypes` / `portRange` /
+/// `allowVisitors` / `maxProxies` 的代理。
+///
+/// 服务端 `registered_wires` 快照则是上次成功注册的最终配置（插件改写后、
+/// 当时已过 RBAC），只需按当前角色重查 `check_proxy`；不再重跑插件，避免
+/// 非幂等改写（例如“端口 +1”）在恢复时被叠加两次。
+#[allow(clippy::too_many_arguments)]
+async fn authorize_restored_wire(
+    registry: &Arc<Registry>,
+    client: &Arc<ClientState>,
+    run_id: &str,
+    login: &Login,
+    role: &nfrp_common::security::Role,
+    sec: &Arc<crate::guard::SecurityContext>,
+    expected_name: &str,
+    wire: NewProxy,
+    previous_from_snapshot: bool,
+) -> Result<NewProxy, String> {
+    let mut wire = wire;
+    if !previous_from_snapshot {
+        wire = match run_new_proxy_plugins(registry, client, login, run_id, wire)
+            .await
+            .map_err(|e| format!("旧配置未通过 NewProxy 插件校验：{e}"))?
+        {
+            NewProxyPluginResult::Allowed(wire) => *wire,
+            NewProxyPluginResult::Rejected(reason) => {
+                return Err(format!("旧配置未通过 NewProxy 插件校验：{reason}"));
+            }
+        };
+        // 恢复的必须是本次失败新增覆盖的那条同名旧代理：插件可以改类型 /
+        // 端口 / 域名，但不能把恢复目标改到别的名字上（否则会和客户端本地
+        // 恢复的旧配置、以及 pending 回滚清理对不上）。
+        if wire.proxy_name != expected_name {
+            wire.proxy_name = expected_name.to_string();
+        }
+    }
+    // 与正常 `NewProxy` 路径同口径：同名旧代理按“可复用”先扣掉名额。
+    let used_proxies = client
+        .proxy_count()
+        .saturating_sub(usize::from(client.has_proxy(&wire.proxy_name)));
+    sec.check_proxy(
+        role,
+        &wire.proxy_name,
+        &wire.proxy_type,
+        wire.remote_port,
+        used_proxies,
+    )
+    .map_err(|e| format!("旧配置被角色权限模型拒绝：{e}"))?;
+    Ok(wire)
+}
+
 /// 把面板替换前的旧配置重新注册回来。
 ///
 /// 旧注册还在且指纹一致时直接沿用（例如新注册在拆旧之前就失败）；否则
-/// 重新走 `register_proxy`，并把指标 / 审计按一次成功恢复记账。
+/// 先重跑授权复核（插件 + RBAC），再重新走 `register_proxy`，并把指标 /
+/// 审计按一次成功恢复记账。返回实际恢复注册的最终配置（可能经插件改写），
+/// 供控制循环更新 `registered_wires` 快照。
+#[allow(clippy::too_many_arguments)]
 async fn restore_admin_previous(
     cfg: &Arc<ServerConfig>,
     registry: &Arc<Registry>,
@@ -1532,8 +1678,12 @@ async fn restore_admin_previous(
     run_id: &str,
     local_name: &str,
     previous: Option<&NewProxy>,
+    previous_from_snapshot: bool,
     reason: &str,
-) -> Result<String, String> {
+    role: &nfrp_common::security::Role,
+    sec: &Arc<crate::guard::SecurityContext>,
+    login: &Login,
+) -> Result<NewProxy, String> {
     let Some(old) = previous else {
         return Err("没有可恢复的旧配置".to_string());
     };
@@ -1545,9 +1695,42 @@ async fn restore_admin_previous(
             remote = %remote,
             "面板替换回滚：旧注册仍完好，直接沿用"
         );
-        return Ok(remote);
+        return Ok(old.clone());
     }
-    match crate::serve::register_proxy(cfg, registry, client, old).await {
+    let old = match authorize_restored_wire(
+        registry,
+        client,
+        run_id,
+        login,
+        role,
+        sec,
+        &old.proxy_name,
+        old.clone(),
+        previous_from_snapshot,
+    )
+    .await
+    {
+        Ok(wire) => wire,
+        Err(re) => {
+            let closed = close_proxy_by_name(registry, client, &old.proxy_name);
+            warn!(
+                %run_id,
+                proxy = %local_name,
+                closed,
+                error = %re,
+                reason,
+                "面板替换回滚：旧配置未通过授权校验，不恢复并已回收同名残留"
+            );
+            registry.audit().record(
+                crate::audit::AuditEvent::new(crate::audit::kind::ADMIN_ACTION, false)
+                    .client(run_id.to_string())
+                    .target(local_name.to_string())
+                    .detail(format!("{reason}：旧配置未通过授权校验，未恢复：{re}")),
+            );
+            return Err(re);
+        }
+    };
+    match crate::serve::register_proxy(cfg, registry, client, &old).await {
         Ok(outcome) => {
             if !outcome.adopted {
                 registry.metrics().proxies_total.inc();
@@ -1567,7 +1750,7 @@ async fn restore_admin_previous(
                     .target(local_name.to_string())
                     .detail(format!("{reason}：旧配置已恢复 remote={remote}")),
             );
-            Ok(remote)
+            Ok(old)
         }
         Err(e) => {
             let closed = close_proxy_by_name(registry, client, &old.proxy_name);
@@ -1589,6 +1772,7 @@ async fn restore_admin_previous(
 /// `previous_wire` **恢复旧配置**（旧监听器 / 域名 / 端口 / 指标一起回来），
 /// 最后把错误交还面板。只有没有旧配置可恢复（例如全新名字，或旧客户端
 /// 没上报 `previous_proxy`）时才保持"清掉同名旧在途注册"的旧行为。
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn finish_admin_add(
     cfg: &Arc<ServerConfig>,
     registry: &Arc<Registry>,
@@ -1597,6 +1781,10 @@ pub(crate) async fn finish_admin_add(
     local_name: &str,
     wire: &NewProxy,
     previous_wire: Option<&NewProxy>,
+    previous_from_snapshot: bool,
+    role: &nfrp_common::security::Role,
+    sec: &Arc<crate::guard::SecurityContext>,
+    login: &Login,
 ) -> Result<String, AdminAddFailure> {
     match crate::serve::register_proxy(cfg, registry, client, wire).await {
         Ok(outcome) => {
@@ -1624,6 +1812,11 @@ pub(crate) async fn finish_admin_add(
             });
             let mut closed = false;
             let mut restored_old = old_intact;
+            let mut restored_wire = if old_intact {
+                previous_wire.cloned()
+            } else {
+                None
+            };
             let mut restore_error: Option<String> = None;
             if !old_intact {
                 closed = close_proxy_by_name(registry, client, &wire.proxy_name);
@@ -1635,11 +1828,18 @@ pub(crate) async fn finish_admin_add(
                         run_id,
                         local_name,
                         previous_wire,
+                        previous_from_snapshot,
                         "面板替换失败",
+                        role,
+                        sec,
+                        login,
                     )
                     .await
                     {
-                        Ok(_) => restored_old = true,
+                        Ok(restored) => {
+                            restored_old = true;
+                            restored_wire = Some(restored);
+                        }
                         Err(re) => restore_error = Some(re),
                     }
                 }
@@ -1664,6 +1864,7 @@ pub(crate) async fn finish_admin_add(
             Err(AdminAddFailure {
                 error,
                 restored_old,
+                restored_wire,
             })
         }
     }
@@ -1794,25 +1995,19 @@ async fn handle_new_proxy(
     // 名字 / 类型。放在权限检查之前，让插件成为第一道闸；
     // 之后仍然要过 RBAC，插件不能借改写绕过角色限制。
     if !registry.plugins().is_empty() {
-        let plugins = registry.plugins();
-        let user = nfrp_common::plugin::user_info(login, run_id);
-        let content = nfrp_common::plugin::content_with_user(&m, user)?;
-        match plugins
-            .handle_mutable(nfrp_common::plugin::OP_NEW_PROXY, content)
-            .await
-        {
-            Ok(v) => {
-                m = serde_json::from_value(v).context("插件返回的 NewProxy 内容无法解析")?;
-                m.proxy_name = util::canonical_wire_name(&client.user, &m.proxy_name);
-            }
-            Err(e) => {
+        // 传进插件后 `m` 会被 move 走；拒绝分支的日志 / 回包沿用归一化后的原名。
+        let plugin_proxy_name = m.proxy_name.clone();
+        match run_new_proxy_plugins(registry, client, login, run_id, m).await? {
+            NewProxyPluginResult::Allowed(rewritten) => m = *rewritten,
+            NewProxyPluginResult::Rejected(reason) => {
                 registry.metrics().proxy_failures.inc();
-                let reason = e.to_string();
-                warn!(proxy = %m.proxy_name, "HTTP 插件拒绝代理注册：{reason}");
+                warn!(proxy = %plugin_proxy_name, "HTTP 插件拒绝代理注册：{reason}");
                 conn.send_msg(&FrpMessage::NewProxyResp(NewProxyResp {
-                    proxy_name: m.proxy_name.clone(),
-                    error: cfg
-                        .error_to_client(&format!("new proxy [{}] error", m.proxy_name), &reason),
+                    proxy_name: plugin_proxy_name.clone(),
+                    error: cfg.error_to_client(
+                        &format!("new proxy [{}] error", plugin_proxy_name),
+                        &reason,
+                    ),
                     ..Default::default()
                 }))
                 .await?;
@@ -4234,9 +4429,46 @@ mod tests {
         registry: &Arc<Registry>,
         run_id: &str,
     ) -> Session {
-        let (server_io, client_io) = tokio::io::duplex(64 * 1024);
-        let mut server = FrpConn::new(Box::pin(server_io), WireVersion::V1);
-        let mut client = FrpConn::new(Box::pin(client_io), WireVersion::V1);
+        spawn_admin_session_with_role(cfg, registry, run_id, Role::unrestricted()).await
+    }
+
+    /// 同 [`spawn_admin_session`]，但使用指定的 RBAC 角色。
+    async fn spawn_admin_session_with_role(
+        cfg: &Arc<ServerConfig>,
+        registry: &Arc<Registry>,
+        run_id: &str,
+        role: Role,
+    ) -> Session {
+        spawn_admin_session_with_role_wire(cfg, registry, run_id, role, WireVersion::V1).await
+    }
+
+    /// 同 [`spawn_admin_session`]，但控制连接走 v2（近帧上限的 `NewProxy` 测试用）。
+    async fn spawn_admin_session_v2(
+        cfg: &Arc<ServerConfig>,
+        registry: &Arc<Registry>,
+        run_id: &str,
+    ) -> Session {
+        spawn_admin_session_with_role_wire(
+            cfg,
+            registry,
+            run_id,
+            Role::unrestricted(),
+            WireVersion::V2,
+        )
+        .await
+    }
+
+    async fn spawn_admin_session_with_role_wire(
+        cfg: &Arc<ServerConfig>,
+        registry: &Arc<Registry>,
+        run_id: &str,
+        role: Role,
+        wire_version: WireVersion,
+    ) -> Session {
+        // v2 近 64 KiB 的 NewProxy / ServerCmdResp 需要足够的管道容量。
+        let (server_io, client_io) = tokio::io::duplex(1024 * 1024);
+        let mut server = FrpConn::new(Box::pin(server_io), wire_version);
+        let mut client = FrpConn::new(Box::pin(client_io), wire_version);
         let st = nlink_state(ConnectionId::random(), false, None);
         server.enable_nlink(st.clone());
         client.enable_nlink(st);
@@ -4254,9 +4486,9 @@ mod tests {
                 server_cmd: true,
                 ..Default::default()
             },
-            WireVersion::V1,
+            wire_version,
             "127.0.0.1:40000".parse().unwrap(),
-            Role::unrestricted(),
+            role,
             cfg.clone(),
             registry.clone(),
             None,
@@ -5122,5 +5354,682 @@ mod tests {
         assert_eq!(c.proxy_count(), 1);
         assert_eq!(registry.metrics().proxies_active.get(), 1);
         sess.close().await;
+    }
+
+    // ------------------------------------------------------------------
+    // Round 19：回滚恢复的 RBAC / 插件复核与近帧上限旧配置
+    // ------------------------------------------------------------------
+
+    /// 把一个 `NewProxy` 的 v2 载荷（2 字节类型号 + JSON）垫到指定大小。
+    fn padded_new_proxy(name: &str, port: u16, target_payload: usize) -> NewProxy {
+        let mut base = tcp_proxy(name, port);
+        let payload_len = |m: &NewProxy| {
+            FrpMessage::NewProxy(m.clone())
+                .encode()
+                .expect("编码 NewProxy")
+                .len()
+        };
+        assert!(
+            payload_len(&base) <= target_payload,
+            "目标载荷 {target_payload} 小于空 NewProxy 的 {}",
+            payload_len(&base)
+        );
+        let mut lo = 0usize;
+        let mut hi = target_payload;
+        while lo < hi {
+            let mid = (lo + hi).div_ceil(2);
+            base.annotations.insert("pad".into(), "x".repeat(mid));
+            if payload_len(&base) <= target_payload {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        base.annotations.insert("pad".into(), "x".repeat(lo));
+        assert_eq!(payload_len(&base), target_payload, "垫到目标载荷");
+        base
+    }
+
+    /// 一个总是拒绝 `NewProxy` 的 HTTP 插件（回滚恢复的插件闸测试用）。
+    async fn spawn_new_proxy_reject_plugin(reason: &'static str) -> std::net::SocketAddr {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind plugin");
+        let addr = listener.local_addr().expect("plugin local_addr");
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut all = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    loop {
+                        let n = stream.read(&mut buf).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        all.extend_from_slice(&buf[..n]);
+                        let Some(head_end) = all.windows(4).position(|w| w == b"\r\n\r\n") else {
+                            continue;
+                        };
+                        let head = String::from_utf8_lossy(&all[..head_end]).to_ascii_lowercase();
+                        let want = head
+                            .lines()
+                            .find_map(|l| {
+                                l.strip_prefix("content-length:")
+                                    .and_then(|v| v.trim().parse::<usize>().ok())
+                            })
+                            .unwrap_or(0);
+                        if all.len() >= head_end + 4 + want {
+                            break;
+                        }
+                    }
+                    let body = serde_json::json!({
+                        "reject": true,
+                        "reject_reason": reason,
+                        "unchange": true,
+                    })
+                    .to_string();
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(head.as_bytes()).await;
+                    let _ = stream.write_all(body.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+        addr
+    }
+
+    async fn expect_rollback(sess: &mut Session, add_id: &str) -> ServerCmd {
+        let rollback = match recv_control_msg(&mut sess.conn).await {
+            FrpMessage::ServerCmd(cmd) => cmd,
+            other => panic!("期望回滚 ServerCmd，实际 {}", other.name()),
+        };
+        assert_eq!(rollback.op, msg::CMD_REMOVE_PROXY);
+        assert_eq!(rollback.reason, "rollback");
+        assert_eq!(rollback.rollback_of, add_id);
+        rollback
+    }
+
+    /// Round 19 Finding 1a：客户端伪造的 `previous_proxy` 端口越出角色
+    /// `portRange` 时不能恢复（旧实现直接 register_proxy，越权监听器能绑上）。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn round19_rollback_restore_rechecks_role_port_range() {
+        let (p_old, p_new) = free_port_pair();
+        let mut raw = (*test_cfg(None)).clone();
+        raw.allow_ports = nfrp_common::config::parse_port_ranges(&format!("{p_old},{p_new}"))
+            .expect("构造 allowPorts");
+        let cfg = Arc::new(raw);
+        let registry = test_registry(&cfg);
+        let run_id = "run-r19-rbac-port-range";
+        let role = Role {
+            name: "narrow-port".into(),
+            users: vec!["alice".into()],
+            allow_proxy_types: vec!["tcp".into()],
+            port_range: Some(nfrp_common::security::PortRange {
+                lo: p_new,
+                hi: p_new,
+            }),
+            allow_manage: true,
+            allow_visitors: true,
+            max_proxies: 0,
+        };
+        let mut sess = spawn_admin_session_with_role(&cfg, &registry, run_id, role).await;
+        let c = wait_registered(&registry, run_id).await;
+
+        // 占住 p_new，让面板新增在服务端注册阶段失败（旧端口 p_old 仍是空的）。
+        let filler = sess.proxy(tcp_proxy("alice.filler", p_new)).await;
+        assert!(
+            filler.error.is_empty(),
+            "前置：filler 应注册成功：{filler:?}"
+        );
+        assert_eq!(registry.reserved_ports(), vec![p_new]);
+
+        let add = tokio::spawn({
+            let cfg = cfg.clone();
+            let registry = registry.clone();
+            let run_id = run_id.to_string();
+            async move {
+                crate::admin::add_proxy(&cfg, &registry, &run_id, admin_new_proxy(p_new)).await
+            }
+        });
+        let cmd = match recv_control_msg(&mut sess.conn).await {
+            FrpMessage::ServerCmd(cmd) => cmd,
+            other => panic!("期望 ServerCmd，实际 {}", other.name()),
+        };
+        let forged_old = tcp_proxy("alice.target", p_old);
+        sess.conn
+            .send_msg(&FrpMessage::ServerCmdResp(server_cmd_resp_with_previous(
+                &cmd,
+                Some(&forged_old),
+                false,
+                false,
+            )))
+            .await
+            .expect("回 ServerCmdResp");
+        let rollback = expect_rollback(&mut sess, &cmd.id).await;
+        assert!(
+            !rollback.rollback_restore,
+            "越出角色端口范围的旧配置不能恢复，不能告诉客户端 restore=true"
+        );
+        sess.conn
+            .send_msg(&FrpMessage::ServerCmdResp(ok_server_cmd_resp(&rollback)))
+            .await
+            .expect("回滚 ServerCmdResp");
+
+        let res = timeout(Duration::from_secs(5), add)
+            .await
+            .expect("add_proxy 超时")
+            .expect("add 任务 panic");
+        let e = res.expect_err("新端口被占用，替换应失败");
+        assert!(
+            e.contains("权限模型") && e.contains("恢复失败"),
+            "错误应说明旧配置未通过角色权限校验：{e}"
+        );
+        assert_eq!(
+            registry.reserved_ports(),
+            vec![p_new],
+            "只能剩 filler 的 p_new，越权旧端口 p_old={p_old} 不能绑定"
+        );
+        assert!(c.has_proxy("alice.filler"));
+        assert!(!c.has_proxy("alice.target"));
+        assert_eq!(c.proxy_count(), 1);
+        sess.close().await;
+    }
+
+    /// Round 19 Finding 1b：`previous_proxy` 的类型越出角色 `allowProxyTypes`
+    /// 时不能恢复（角色只允许 http，客户端却回报 tcp 旧配置）。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn round19_rollback_restore_rechecks_role_proxy_types() {
+        let p_old = free_tcp_port();
+        let cfg = test_cfg(None);
+        let registry = test_registry(&cfg);
+        let run_id = "run-r19-rbac-type";
+        let role = Role {
+            name: "http-only".into(),
+            users: vec!["alice".into()],
+            allow_proxy_types: vec!["http".into()],
+            port_range: None,
+            allow_manage: true,
+            allow_visitors: false,
+            max_proxies: 0,
+        };
+        let mut sess = spawn_admin_session_with_role(&cfg, &registry, run_id, role).await;
+        let c = wait_registered(&registry, run_id).await;
+        // http 新增在 test_cfg(None) 下必然失败（没配 vhost_http_port），
+        // 从而走到 `finish_admin_add` 的恢复分支。
+        let new_http = nfrp_common::config::ProxyConfig {
+            name: "target".into(),
+            proxy_type: "http".into(),
+            local_addr: "127.0.0.1:1".into(),
+            ..Default::default()
+        };
+        let add = tokio::spawn({
+            let cfg = cfg.clone();
+            let registry = registry.clone();
+            let run_id = run_id.to_string();
+            async move { crate::admin::add_proxy(&cfg, &registry, &run_id, new_http).await }
+        });
+        let cmd = match recv_control_msg(&mut sess.conn).await {
+            FrpMessage::ServerCmd(cmd) => cmd,
+            other => panic!("期望 ServerCmd，实际 {}", other.name()),
+        };
+        let forged_old = tcp_proxy("alice.target", p_old);
+        sess.conn
+            .send_msg(&FrpMessage::ServerCmdResp(server_cmd_resp_with_previous(
+                &cmd,
+                Some(&forged_old),
+                false,
+                false,
+            )))
+            .await
+            .expect("回 ServerCmdResp");
+        let rollback = expect_rollback(&mut sess, &cmd.id).await;
+        assert!(!rollback.rollback_restore);
+        sess.conn
+            .send_msg(&FrpMessage::ServerCmdResp(ok_server_cmd_resp(&rollback)))
+            .await
+            .expect("回滚 ServerCmdResp");
+        let res = timeout(Duration::from_secs(5), add)
+            .await
+            .expect("add_proxy 超时")
+            .expect("add 任务 panic");
+        let e = res.expect_err("http 新增必然失败");
+        assert!(
+            e.contains("tcp") || e.contains("权限模型"),
+            "错误应指明 tcp 旧配置被角色类型限制拒绝：{e}"
+        );
+        assert!(
+            registry.reserved_ports().is_empty(),
+            "不能为禁用的 tcp 旧配置绑端口"
+        );
+        assert!(!c.has_proxy("alice.target"));
+        sess.close().await;
+    }
+
+    /// Round 19 Finding 1c：角色 `allowVisitors=false` 时，客户端回报 stcp
+    /// 旧配置也不能借回滚恢复。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn round19_rollback_restore_rechecks_allow_visitors() {
+        let cfg = test_cfg(None);
+        let registry = test_registry(&cfg);
+        let run_id = "run-r19-rbac-visitors";
+        let role = Role {
+            name: "no-visitors".into(),
+            users: vec!["alice".into()],
+            allow_proxy_types: vec!["http".into(), "stcp".into()],
+            port_range: None,
+            allow_manage: true,
+            allow_visitors: false,
+            max_proxies: 0,
+        };
+        let mut sess = spawn_admin_session_with_role(&cfg, &registry, run_id, role).await;
+        let c = wait_registered(&registry, run_id).await;
+        let new_http = nfrp_common::config::ProxyConfig {
+            name: "target".into(),
+            proxy_type: "http".into(),
+            local_addr: "127.0.0.1:1".into(),
+            ..Default::default()
+        };
+        let add = tokio::spawn({
+            let cfg = cfg.clone();
+            let registry = registry.clone();
+            let run_id = run_id.to_string();
+            async move { crate::admin::add_proxy(&cfg, &registry, &run_id, new_http).await }
+        });
+        let cmd = match recv_control_msg(&mut sess.conn).await {
+            FrpMessage::ServerCmd(cmd) => cmd,
+            other => panic!("期望 ServerCmd，实际 {}", other.name()),
+        };
+        let forged_old = NewProxy {
+            proxy_name: "alice.target".into(),
+            proxy_type: "stcp".into(),
+            sk: "secret".into(),
+            ..Default::default()
+        };
+        sess.conn
+            .send_msg(&FrpMessage::ServerCmdResp(server_cmd_resp_with_previous(
+                &cmd,
+                Some(&forged_old),
+                false,
+                false,
+            )))
+            .await
+            .expect("回 ServerCmdResp");
+        let rollback = expect_rollback(&mut sess, &cmd.id).await;
+        assert!(!rollback.rollback_restore);
+        sess.conn
+            .send_msg(&FrpMessage::ServerCmdResp(ok_server_cmd_resp(&rollback)))
+            .await
+            .expect("回滚 ServerCmdResp");
+        let res = timeout(Duration::from_secs(5), add)
+            .await
+            .expect("add_proxy 超时")
+            .expect("add 任务 panic");
+        let e = res.expect_err("http 新增必然失败");
+        assert!(
+            e.contains("访客类") || e.contains("权限模型"),
+            "错误应说明 allowVisitors=false 拒绝了旧 stcp 配置：{e}"
+        );
+        assert!(!c.has_proxy("alice.target"));
+        sess.close().await;
+    }
+
+    /// 对照：角色允许时，快照缺失下客户端回报的 `previous_proxy` 仍能兜底恢复。
+    /// 新客户端在回执里省掉 `previous_proxy.proxy_name`，服务端必须用 pending
+    /// 的线上名回填后通过同一套授权检查并恢复。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn round19_rollback_client_previous_fallback_and_name_fill_still_work() {
+        let (p_old, p_new) = free_port_pair();
+        let mut raw = (*test_cfg(None)).clone();
+        raw.allow_ports = nfrp_common::config::parse_port_ranges(&format!("{p_old},{p_new}"))
+            .expect("构造 allowPorts");
+        let cfg = Arc::new(raw);
+        let registry = test_registry(&cfg);
+        let run_id = "run-r19-fallback-ok";
+        let role = Role {
+            name: "wide-enough".into(),
+            users: vec!["alice".into()],
+            allow_proxy_types: vec!["tcp".into()],
+            port_range: Some(nfrp_common::security::PortRange {
+                lo: p_old.min(p_new),
+                hi: p_old.max(p_new),
+            }),
+            allow_manage: true,
+            allow_visitors: true,
+            max_proxies: 0,
+        };
+        let mut sess = spawn_admin_session_with_role(&cfg, &registry, run_id, role).await;
+        let c = wait_registered(&registry, run_id).await;
+        let filler = sess.proxy(tcp_proxy("alice.filler", p_new)).await;
+        assert!(
+            filler.error.is_empty(),
+            "前置：filler 应注册成功：{filler:?}"
+        );
+
+        let add = tokio::spawn({
+            let cfg = cfg.clone();
+            let registry = registry.clone();
+            let run_id = run_id.to_string();
+            async move {
+                crate::admin::add_proxy(&cfg, &registry, &run_id, admin_new_proxy(p_new)).await
+            }
+        });
+        let cmd = match recv_control_msg(&mut sess.conn).await {
+            FrpMessage::ServerCmd(cmd) => cmd,
+            other => panic!("期望 ServerCmd，实际 {}", other.name()),
+        };
+        let old = tcp_proxy("alice.target", p_old);
+        let mut old_value = serde_json::to_value(&old).expect("序列化旧配置");
+        old_value
+            .as_object_mut()
+            .expect("NewProxy JSON 是对象")
+            .remove("proxy_name");
+        // 模拟大回执裁剪后的新客户端：外层 proxy_name 与 previous_proxy 内层
+        // proxy_name 都被省掉。
+        let resp = ServerCmdResp {
+            id: cmd.id.clone(),
+            op: cmd.op.clone(),
+            proxy_name: String::new(),
+            error: String::new(),
+            previous_proxy: Some(old_value),
+            ..Default::default()
+        };
+        sess.conn
+            .send_msg(&FrpMessage::ServerCmdResp(resp))
+            .await
+            .expect("回 ServerCmdResp");
+        let rollback = expect_rollback(&mut sess, &cmd.id).await;
+        assert!(
+            rollback.rollback_restore,
+            "在角色允许且快照缺失时，客户端回报的旧配置应被回填名字并恢复"
+        );
+        sess.conn
+            .send_msg(&FrpMessage::ServerCmdResp(ok_server_cmd_resp(&rollback)))
+            .await
+            .expect("回滚 ServerCmdResp");
+        let res = timeout(Duration::from_secs(5), add)
+            .await
+            .expect("add_proxy 超时")
+            .expect("add 任务 panic");
+        let e = res.expect_err("新端口被占用，替换应失败");
+        assert!(
+            e.contains("已回滚") && e.contains("恢复旧配置"),
+            "兜底恢复应成功并如实告知：{e}"
+        );
+        let ports = registry.reserved_ports();
+        assert!(
+            ports.contains(&p_old) && ports.contains(&p_new),
+            "{ports:?}"
+        );
+        assert!(
+            c.reusable_proxy("alice.target", &proxy_signature(&old))
+                .is_some(),
+            "回填名字后的旧配置应与原 tcp 配置指纹一致"
+        );
+        sess.close().await;
+    }
+
+    /// Round 19 Finding 1d：客户端回报的旧配置必须重过 NewProxy 插件闸；
+    /// 插件拒绝时不能恢复（旧实现完全跳过插件）。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn round19_rollback_restore_runs_new_proxy_plugin_gate() {
+        let (p_old, p_new) = free_port_pair();
+        let mut raw = (*test_cfg(None)).clone();
+        // 新端口 p_new 不在 allowPorts ⇒ 新注册失败；p_old 允许，若插件闸
+        // 被跳过就会真的绑上。
+        raw.allow_ports =
+            nfrp_common::config::parse_port_ranges(&p_old.to_string()).expect("构造 allowPorts");
+        let cfg = Arc::new(raw);
+        let registry = test_registry(&cfg);
+        let plugin_addr = spawn_new_proxy_reject_plugin("old proxy blocked by plugin").await;
+        registry.set_plugins(Arc::new(
+            nfrp_common::plugin::PluginManager::from_config(&[
+                nfrp_common::config::HttpPluginConfig {
+                    name: "rollback-gate".into(),
+                    addr: plugin_addr.to_string(),
+                    path: "/handler".into(),
+                    ops: vec![nfrp_common::plugin::OP_NEW_PROXY.into()],
+                    tls_verify: false,
+                },
+            ])
+            .expect("构造插件管理器"),
+        ));
+        let run_id = "run-r19-plugin-gate";
+        let mut sess = spawn_admin_session(&cfg, &registry, run_id).await;
+        let c = wait_registered(&registry, run_id).await;
+
+        let add = tokio::spawn({
+            let cfg = cfg.clone();
+            let registry = registry.clone();
+            let run_id = run_id.to_string();
+            async move {
+                crate::admin::add_proxy(&cfg, &registry, &run_id, admin_new_proxy(p_new)).await
+            }
+        });
+        let cmd = match recv_control_msg(&mut sess.conn).await {
+            FrpMessage::ServerCmd(cmd) => cmd,
+            other => panic!("期望 ServerCmd，实际 {}", other.name()),
+        };
+        let old = tcp_proxy("alice.target", p_old);
+        sess.conn
+            .send_msg(&FrpMessage::ServerCmdResp(server_cmd_resp_with_previous(
+                &cmd,
+                Some(&old),
+                false,
+                false,
+            )))
+            .await
+            .expect("回 ServerCmdResp");
+        let rollback = expect_rollback(&mut sess, &cmd.id).await;
+        assert!(
+            !rollback.rollback_restore,
+            "插件拒绝的旧配置不能恢复，必须让客户端删掉这次尝试"
+        );
+        sess.conn
+            .send_msg(&FrpMessage::ServerCmdResp(ok_server_cmd_resp(&rollback)))
+            .await
+            .expect("回滚 ServerCmdResp");
+        let res = timeout(Duration::from_secs(5), add)
+            .await
+            .expect("add_proxy 超时")
+            .expect("add 任务 panic");
+        let e = res.expect_err("新端口不在 allowPorts，替换应失败");
+        assert!(
+            e.contains("插件") && e.contains("恢复失败"),
+            "错误应说明旧配置被 NewProxy 插件拒绝：{e}"
+        );
+        assert!(
+            registry.reserved_ports().is_empty(),
+            "插件拒绝后不能留下 p_old 监听器"
+        );
+        assert!(!c.has_proxy("alice.target"));
+        sess.close().await;
+    }
+
+    /// Round 19 Finding 1e：服务端 `registered_wires` 快照优先于客户端
+    /// 回报的 `previous_proxy` —— 客户端即使伪造了别的旧端口，也只恢复
+    /// 服务端真正登记过的那一份。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn round19_rollback_prefers_registered_snapshot_over_client_previous() {
+        let (p_old, p_new, p_evil) = {
+            loop {
+                let a = free_tcp_port();
+                let b = free_tcp_port();
+                let c = free_tcp_port();
+                if a != b && b != c && a != c {
+                    break (a, b, c);
+                }
+            }
+        };
+        let mut raw = (*test_cfg(None)).clone();
+        raw.allow_ports = nfrp_common::config::parse_port_ranges(&format!("{p_old},{p_evil}"))
+            .expect("构造 allowPorts");
+        let cfg = Arc::new(raw);
+        let registry = test_registry(&cfg);
+        let run_id = "run-r19-snapshot-priority";
+        let mut sess = spawn_admin_session(&cfg, &registry, run_id).await;
+        let c = wait_registered(&registry, run_id).await;
+        let old = tcp_proxy("alice.target", p_old);
+        assert!(
+            sess.proxy(old.clone()).await.error.is_empty(),
+            "前置：旧代理应能注册"
+        );
+        assert_eq!(registry.reserved_ports(), vec![p_old]);
+
+        let add = tokio::spawn({
+            let cfg = cfg.clone();
+            let registry = registry.clone();
+            let run_id = run_id.to_string();
+            async move {
+                crate::admin::add_proxy(&cfg, &registry, &run_id, admin_new_proxy(p_new)).await
+            }
+        });
+        let cmd = match recv_control_msg(&mut sess.conn).await {
+            FrpMessage::ServerCmd(cmd) => cmd,
+            other => panic!("期望 ServerCmd，实际 {}", other.name()),
+        };
+        let forged_old = tcp_proxy("alice.target", p_evil);
+        sess.conn
+            .send_msg(&FrpMessage::ServerCmdResp(server_cmd_resp_with_previous(
+                &cmd,
+                Some(&forged_old),
+                false,
+                false,
+            )))
+            .await
+            .expect("回 ServerCmdResp");
+        let rollback = expect_rollback(&mut sess, &cmd.id).await;
+        assert!(rollback.rollback_restore);
+        sess.conn
+            .send_msg(&FrpMessage::ServerCmdResp(ok_server_cmd_resp(&rollback)))
+            .await
+            .expect("回滚 ServerCmdResp");
+        let res = timeout(Duration::from_secs(5), add)
+            .await
+            .expect("add_proxy 超时")
+            .expect("add 任务 panic");
+        let e = res.expect_err("p_new 不在 allowPorts，替换应失败");
+        assert!(e.contains("已回滚") && e.contains("恢复旧配置"), "{e}");
+        assert_eq!(
+            registry.reserved_ports(),
+            vec![p_old],
+            "必须恢复服务端快照里的 p_old={p_old}，不能用客户端伪造的 p_evil={p_evil}"
+        );
+        assert!(c
+            .reusable_proxy("alice.target", &proxy_signature(&old))
+            .is_some());
+        assert!(c
+            .reusable_proxy("alice.target", &proxy_signature(&forged_old))
+            .is_none());
+        sess.close().await;
+    }
+
+    /// Round 19 Finding 2：旧 `NewProxy` 已贴近 v2 帧上限时，新客户端回执会
+    /// 省掉 `previous_proxy` 与外层 `proxy_name`；服务端必须用快照恢复旧注册，
+    /// 而不是让面板等 5s 超时或丢旧监听器。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn round19_near_limit_previous_proxy_restores_from_snapshot_without_timeout() {
+        let (p_old, p_new) = free_port_pair();
+        let mut raw = (*test_cfg(None)).clone();
+        raw.allow_ports =
+            nfrp_common::config::parse_port_ranges(&p_old.to_string()).expect("构造 allowPorts");
+        let cfg = Arc::new(raw);
+        let registry = test_registry(&cfg);
+        let run_id = "run-r19-near-limit";
+        let mut sess = spawn_admin_session_v2(&cfg, &registry, run_id).await;
+        let c = wait_registered(&registry, run_id).await;
+        // 旧 NewProxy 的 v2 载荷恰好是 65,536 上限；完整回执（再带外层
+        // proxy_name + envelope）必然超限，新客户端会丢掉 previous_proxy。
+        let old = padded_new_proxy(
+            "alice.target",
+            p_old,
+            nfrp_common::frp::wire::MAX_FRAME_PAYLOAD,
+        );
+        let old_resp = sess.proxy(old.clone()).await;
+        assert!(
+            old_resp.error.is_empty(),
+            "前置：近帧上限的旧代理应能注册：{old_resp:?}"
+        );
+        assert_eq!(registry.reserved_ports(), vec![p_old]);
+
+        let add = tokio::spawn({
+            let cfg = cfg.clone();
+            let registry = registry.clone();
+            let run_id = run_id.to_string();
+            async move {
+                crate::admin::add_proxy(&cfg, &registry, &run_id, admin_new_proxy(p_new)).await
+            }
+        });
+        let cmd = match recv_control_msg(&mut sess.conn).await {
+            FrpMessage::ServerCmd(cmd) => cmd,
+            other => panic!("期望 ServerCmd，实际 {}", other.name()),
+        };
+        // 模拟新版客户端裁剪后的回执：既不重复外层 proxy_name，也不带
+        // previous_proxy（服务端快照兜底）。
+        let mut resp = server_cmd_resp_with_previous(&cmd, None, false, false);
+        resp.proxy_name.clear();
+        sess.conn
+            .send_msg(&FrpMessage::ServerCmdResp(resp))
+            .await
+            .expect("回裁剪后的 ServerCmdResp");
+        let rollback = expect_rollback(&mut sess, &cmd.id).await;
+        assert!(
+            rollback.rollback_restore,
+            "快照里仍有近帧上限的旧配置，必须恢复并置 restore=true"
+        );
+        sess.conn
+            .send_msg(&FrpMessage::ServerCmdResp(ok_server_cmd_resp(&rollback)))
+            .await
+            .expect("回滚 ServerCmdResp");
+        let res = timeout(Duration::from_secs(5), add)
+            .await
+            .expect("add_proxy 不能在回执超时后才结束")
+            .expect("add 任务 panic");
+        let e = res.expect_err("p_new 不在 allowPorts，替换应失败");
+        assert!(
+            e.contains("已回滚") && e.contains("恢复旧配置") && !e.contains("超时"),
+            "应正常失败并已恢复旧配置，而不是超时：{e}"
+        );
+        assert_eq!(
+            registry.reserved_ports(),
+            vec![p_old],
+            "近帧上限旧配置必须从快照原样恢复"
+        );
+        assert!(
+            c.reusable_proxy("alice.target", &proxy_signature(&old))
+                .is_some(),
+            "恢复出的旧配置必须保留原来的大 annotations 指纹"
+        );
+        assert_eq!(c.proxy_count(), 1);
+        assert_eq!(registry.metrics().proxies_active.get(), 1);
+        sess.close().await;
+    }
+
+    /// 新客户端会省掉 `previous_proxy.proxy_name` / 外层 `proxy_name`；
+    /// 服务端解析时必须用 pending 的线上名回填，并拒绝名字不匹配的旧配置。
+    #[test]
+    fn round19_previous_proxy_name_is_filled_from_pending_wire_name() {
+        let mut v = serde_json::to_value(tcp_proxy("alice.target", 7000)).unwrap();
+        v.as_object_mut().unwrap().remove("proxy_name");
+        let parsed = parse_previous_proxy(Some(&v), "alice.target", "alice", "add-1")
+            .expect("缺 proxy_name 时应用 pending 线上名回填");
+        assert_eq!(parsed.proxy_name, "alice.target");
+        assert_eq!(parsed.remote_port, 7000);
+
+        let other = serde_json::to_value(tcp_proxy("alice.other", 7001)).unwrap();
+        assert!(
+            parse_previous_proxy(Some(&other), "alice.target", "alice", "add-1").is_none(),
+            "名字与本次新增不一致的 previous_proxy 必须忽略"
+        );
+        assert!(
+            parse_previous_proxy(None, "alice.target", "alice", "add-1").is_none(),
+            "没有 previous_proxy 时返回 None"
+        );
     }
 }

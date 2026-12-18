@@ -131,6 +131,65 @@ fn remove_candidates(proxies: &registry::ProxyTable, user: &str, requested: &str
     out
 }
 
+/// 当前控制连接单条非 UDP 消息体（JSON）可承载的字节上限。
+///
+/// v2 帧载荷 = 2 字节消息号 + JSON（上限 `wire::MAX_FRAME_PAYLOAD`）；
+/// v1 的消息体上限由协商决定（默认 10,240，协商 `udp_large` 后 66,060）。
+fn outbound_message_body_limit(conn: &FrpConn) -> usize {
+    match conn.version() {
+        nfrp_common::frp::WireVersion::V2 => nfrp_common::frp::wire::MAX_FRAME_PAYLOAD - 2,
+        nfrp_common::frp::WireVersion::V1 => conn.v1_max_msg_len().max(0) as usize,
+    }
+}
+
+fn response_body_fits(resp: &msg::ServerCmdResp, limit: usize) -> bool {
+    serde_json::to_vec(resp).is_ok_and(|body| body.len() <= limit)
+}
+
+/// 把 `ServerCmdResp` 收缩进当前线协议的帧上限。
+///
+/// Round 19：同名替换时 `previous_proxy` 里有一份旧 `NewProxy`（含完整
+/// `proxy_name`），外层 `ServerCmdResp.proxy_name` 又重复了一遍新名字；
+/// 60 KB 的名字会让回执超过 v2 的 65,536 / v1 的 66,060，服务端收不到回执
+/// 只能等 5 s 超时。先原样尝试；放不下时按信息的重要程度依次省掉冗余字段：
+///
+/// 1. 有 `previous_proxy` 时外层 `proxy_name` 是重复的（服务端用正在等待的
+///    `add_proxy` 的线上名配对），先清掉；
+/// 2. 仍超限时清掉 `previous_proxy.proxy_name`（服务端同样用 pending 的
+///    `wire_name` 回填）；
+/// 3. 仍超限（旧配置的元数据 / 注解本身就占满一帧）时整条丢掉
+///    `previous_proxy`，服务端会回退到自己的 `registered_wires` 快照恢复；
+/// 4. 还放不下时连外层 `proxy_name` 也省掉（服务端按 `id` 配对，不依赖它）。
+///
+/// 返回的是能放进 `limit` 的最完整形态；若只剩 id/op/error 仍超限（例如
+/// 超长错误文案），交给 `send_msg` 的大小检查报本地错误，绝不悄悄写出
+/// 对端必拒的超限帧。
+fn fit_server_cmd_resp(mut resp: msg::ServerCmdResp, limit: usize) -> msg::ServerCmdResp {
+    if response_body_fits(&resp, limit) {
+        return resp;
+    }
+    let outer_name = resp.proxy_name.clone();
+    if resp.previous_proxy.is_some() {
+        resp.proxy_name.clear();
+        if response_body_fits(&resp, limit) {
+            return resp;
+        }
+        if let Some(serde_json::Value::Object(map)) = resp.previous_proxy.as_mut() {
+            map.remove("proxy_name");
+            if response_body_fits(&resp, limit) {
+                return resp;
+            }
+        }
+        resp.previous_proxy = None;
+        resp.proxy_name = outer_name;
+        if response_body_fits(&resp, limit) {
+            return resp;
+        }
+    }
+    resp.proxy_name.clear();
+    resp
+}
+
 /// 执行一条服务端下发的管理命令，并把回执发回去。
 ///
 /// **无论成功失败都必须回一条** `ServerCmdResp`：面板是同步等回包的，
@@ -188,7 +247,10 @@ pub(crate) async fn apply_server_cmd(
                 .and_then(|s| s.previous_wire.clone());
         }
     }
-    // 命令本身失败了也要**先把回执发出去**，再让上层记日志
+    // 命令本身失败了也要**先把回执发出去**，再让上层记日志。
+    // 回执里的旧配置可能很大：先按当前线协议上限裁掉冗余字段，避免
+    // 超限帧被对端拒收 / 在注册窗口里写坏连接。
+    let resp = fit_server_cmd_resp(resp, outbound_message_body_limit(conn));
     conn.send_msg(&FrpMessage::ServerCmdResp(resp)).await?;
     result
 }
@@ -379,8 +441,16 @@ fn restore_store_entry(store: &store::Store, name: &str, prev: &PanelAddPrevious
             }
         }
         None => {
-            if let Err(e) = store.remove(name) {
-                warn!(proxy = %name, error = %e, "从 store 删除失败新增条目失败");
+            // 覆盖前条目只在内存里（例如本机 Web 新增还在等 NewProxyResp，
+            // 尚未落盘时被面板新增覆盖）：回滚恢复了内存配置，也要把这份
+            // 旧配置重新落盘。旧条目没有 store 记录，按本机来源写回 ——
+            // 它可能带插件 / 非回环 local_addr，不能按 Remote 的校验口径拒绝。
+            if prev.config.name == name {
+                if let Err(e) = store.put_local(&prev.config) {
+                    warn!(proxy = %name, error = %e, "恢复旧代理到 store 失败");
+                }
+            } else {
+                warn!(proxy = %name, "回滚快照的配置名与回滚目标不一致，无法写回 store");
             }
         }
     }
@@ -1529,5 +1599,387 @@ mod tests {
             "代理级 use_encryption=true 也必须出现在有效开关里"
         );
         assert!(!resp.use_compression);
+    }
+
+    // -----------------------------------------------------------------------
+    // Round 19：大 `previous_proxy` 回执的帧上限裁剪
+    // -----------------------------------------------------------------------
+
+    fn cmd_pair_v2() -> (FrpConn, FrpConn) {
+        let (a, b) = tokio::io::duplex(1024 * 1024);
+        (
+            FrpConn::new(Box::pin(a), frp::WireVersion::V2),
+            FrpConn::new(Box::pin(b), frp::WireVersion::V2),
+        )
+    }
+
+    fn cmd_pair_v1_large() -> (FrpConn, FrpConn) {
+        let (a, b) = tokio::io::duplex(1024 * 1024);
+        let mut a = FrpConn::new(Box::pin(a), frp::WireVersion::V1);
+        let mut b = FrpConn::new(Box::pin(b), frp::WireVersion::V1);
+        a.set_v1_max_msg_len(frp::v1::LARGE_UDP_MAX_MSG_LENGTH);
+        b.set_v1_max_msg_len(frp::v1::LARGE_UDP_MAX_MSG_LENGTH);
+        (a, b)
+    }
+
+    /// 把旧动态 `ProxyConfig` 的 `NewProxy` v2 载荷（2 字节类型号 + JSON）垫到
+    /// 指定大小，用来构造贴近 65,536 上限的替换场景。
+    fn padded_old_proxy(cfg: &ClientConfig, name: &str, target_payload: usize) -> ProxyConfig {
+        let mut old = dynamic_proxy(name, 7000);
+        let payload_len = |p: &ProxyConfig| {
+            FrpMessage::NewProxy(effective_new_proxy(p, cfg))
+                .encode()
+                .expect("编码 NewProxy")
+                .len()
+        };
+        assert!(
+            payload_len(&old) <= target_payload,
+            "目标载荷小于空 NewProxy 的 {}",
+            payload_len(&old)
+        );
+        let mut lo = 0usize;
+        let mut hi = target_payload;
+        while lo < hi {
+            let mid = (lo + hi).div_ceil(2);
+            old.annotations.insert("pad".into(), "x".repeat(mid));
+            if payload_len(&old) <= target_payload {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        old.annotations.insert("pad".into(), "x".repeat(lo));
+        assert_eq!(payload_len(&old), target_payload, "垫到目标载荷");
+        old
+    }
+
+    async fn recv_cmd_resp_within(peer: &mut FrpConn, within: Duration) -> msg::ServerCmdResp {
+        let got = tokio::time::timeout(within, peer.recv_msg())
+            .await
+            .expect("回执必须在超时内到达")
+            .expect("读回执");
+        match got {
+            Some(FrpMessage::ServerCmdResp(r)) => r,
+            other => panic!("应当是 ServerCmdResp，实际：{other:?}"),
+        }
+    }
+
+    /// Round 19 Finding 2a：60 KB 长名字替换。旧 `NewProxy` 与新外层
+    /// `proxy_name` 各带一份 60 KB 名字，会把 v2 回执撑到 ~120 KB；清掉重复的
+    /// 外层名字后应能放进 65,536 并正常收到回执。
+    #[tokio::test]
+    async fn round19_long_name_replacement_fits_v2_response() {
+        let cfg = cfg_for("alice");
+        let name = "x".repeat(60_000);
+        let table = registry::ProxyTable::default();
+        table.load_dynamic([dynamic_proxy(&name, 7000)]);
+        let store = no_store();
+        let mut panel = PanelAddState::default();
+        let (mut me, mut peer) = cmd_pair_v2();
+        assert_eq!(
+            outbound_message_body_limit(&me),
+            frp::wire::MAX_FRAME_PAYLOAD - 2,
+            "v2 消息体上限应扣除 2 字节类型号"
+        );
+
+        let add = add_cmd_with_id("cmd-add-long", &name, 7001);
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(5),
+            apply_server_cmd(&table, &cfg, &store, &add, &mut panel, &mut me),
+        )
+        .await
+        .expect("长名字替换不能卡在发送上")
+        .expect("长名字替换应能发出回执");
+        assert_eq!(outcome, ServerCmdOutcome::Added(name.clone()));
+
+        let resp = recv_cmd_resp_within(&mut peer, Duration::from_secs(5)).await;
+        assert!(resp.error.is_empty(), "{}", resp.error);
+        let encoded = FrpMessage::ServerCmdResp(resp.clone())
+            .encode()
+            .expect("编码回执");
+        assert!(
+            encoded.len() <= frp::wire::MAX_FRAME_PAYLOAD,
+            "回执帧载荷 {} 仍超过 v2 上限 {}",
+            encoded.len(),
+            frp::wire::MAX_FRAME_PAYLOAD
+        );
+        assert!(
+            resp.proxy_name.is_empty(),
+            "有 previous_proxy 时应省掉重复的外层 proxy_name"
+        );
+        let previous: NewProxy = serde_json::from_value(
+            resp.previous_proxy
+                .clone()
+                .expect("去掉重复外层名字后 previous_proxy 应仍放得下"),
+        )
+        .expect("previous_proxy 应为 NewProxy");
+        assert_eq!(previous.remote_port, 7000, "旧配置应保留旧端口");
+        assert_eq!(
+            previous.proxy_name,
+            format!("alice.{name}"),
+            "previous_proxy 内层名字应保留（服务端据此匹配本次新增）"
+        );
+        // 对照：若外层名字不去重，回执确实会超出上限。
+        let mut full = resp.clone();
+        full.proxy_name = name.clone();
+        assert!(
+            FrpMessage::ServerCmdResp(full)
+                .encode()
+                .expect("encode")
+                .len()
+                > frp::wire::MAX_FRAME_PAYLOAD
+        );
+        assert_eq!(
+            table.get(&name).expect("新配置").remote_port,
+            7001,
+            "本地新增仍应生效"
+        );
+    }
+
+    /// Round 19 Finding 2b：v1 默认 10,240 上限下，60 KB 名字替换连
+    /// `previous_proxy` 里的名字也放不下；此时应再省掉内层名字（服务端用
+    /// pending 的线上名回填），回执仍能送达且旧配置信息不丢。
+    #[tokio::test]
+    async fn round19_long_name_v1_default_limit_drops_inner_previous_name() {
+        let cfg = cfg_for("alice");
+        let name = "x".repeat(60_000);
+        let table = registry::ProxyTable::default();
+        table.load_dynamic([dynamic_proxy(&name, 7000)]);
+        let store = no_store();
+        let mut panel = PanelAddState::default();
+        let (mut me, mut peer) = cmd_pair();
+        assert_eq!(
+            outbound_message_body_limit(&me),
+            frp::v1::DEFAULT_MAX_MSG_LENGTH as usize,
+            "未协商 udp_large 的 v1 上限应是 10,240"
+        );
+
+        let add = add_cmd_with_id("cmd-add-long-v1", &name, 7001);
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(5),
+            apply_server_cmd(&table, &cfg, &store, &add, &mut panel, &mut me),
+        )
+        .await
+        .expect("v1 长名字替换不能卡在发送上")
+        .expect("v1 长名字替换应通过裁剪发出回执");
+        assert_eq!(outcome, ServerCmdOutcome::Added(name.clone()));
+
+        let resp = recv_cmd_resp_within(&mut peer, Duration::from_secs(5)).await;
+        assert!(resp.error.is_empty(), "{}", resp.error);
+        let body = FrpMessage::ServerCmdResp(resp.clone())
+            .encode_body()
+            .expect("编码回执体");
+        assert!(
+            body.len() <= frp::v1::DEFAULT_MAX_MSG_LENGTH as usize,
+            "v1 回执体 {} 超过默认上限 10,240",
+            body.len()
+        );
+        assert!(resp.proxy_name.is_empty(), "外层 proxy_name 已在下沉前省掉");
+        let raw_previous = resp
+            .previous_proxy
+            .clone()
+            .expect("去掉两层冗余名字后旧配置本身应仍放得下");
+        assert!(
+            raw_previous.get("proxy_name").is_none(),
+            "previous_proxy 内层名字应被省掉，由服务端回填"
+        );
+        let previous: NewProxy =
+            serde_json::from_value(raw_previous).expect("previous_proxy 应为 NewProxy");
+        assert_eq!(previous.remote_port, 7000);
+        assert!(previous.proxy_name.is_empty());
+        assert_eq!(
+            table.get(&name).expect("新配置").remote_port,
+            7001,
+            "本地新增仍应生效"
+        );
+    }
+
+    /// Round 19 Finding 2b（协商 udp_large 的 v1）：上限 66,060 下，60 KB 名字
+    /// 替换去掉重复外层名字后应能连同 `previous_proxy` 一起放下（对照默认
+    /// 10,240 的裁剪分支）。
+    #[tokio::test]
+    async fn round19_long_name_v1_large_limit_fits_with_previous_proxy() {
+        let cfg = cfg_for("alice");
+        let name = "x".repeat(60_000);
+        let table = registry::ProxyTable::default();
+        table.load_dynamic([dynamic_proxy(&name, 7000)]);
+        let store = no_store();
+        let mut panel = PanelAddState::default();
+        let (mut me, mut peer) = cmd_pair_v1_large();
+        assert_eq!(outbound_message_body_limit(&me), 66_060);
+
+        let add = add_cmd_with_id("cmd-add-long-v1-large", &name, 7001);
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(5),
+            apply_server_cmd(&table, &cfg, &store, &add, &mut panel, &mut me),
+        )
+        .await
+        .expect("v1 udp_large 长名字替换不能卡在发送上")
+        .expect("66,060 上限下应能发出裁剪后的回执");
+        assert_eq!(outcome, ServerCmdOutcome::Added(name.clone()));
+
+        let resp = recv_cmd_resp_within(&mut peer, Duration::from_secs(5)).await;
+        assert!(resp.error.is_empty(), "{}", resp.error);
+        let body = FrpMessage::ServerCmdResp(resp.clone())
+            .encode_body()
+            .expect("编码回执体");
+        assert!(
+            body.len() <= frp::v1::LARGE_UDP_MAX_MSG_LENGTH as usize,
+            "v1 回执体 {} 超过 udp_large 上限 66,060",
+            body.len()
+        );
+        assert!(resp.proxy_name.is_empty(), "重复的外层名字应被省掉");
+        let previous: NewProxy = serde_json::from_value(
+            resp.previous_proxy
+                .clone()
+                .expect("66,060 上限下去掉外层名字后旧配置应仍放得下"),
+        )
+        .expect("previous_proxy 应为 NewProxy");
+        assert_eq!(previous.remote_port, 7000);
+        assert_eq!(previous.proxy_name, format!("alice.{name}"));
+        assert_eq!(
+            table.get(&name).expect("新配置").remote_port,
+            7001,
+            "本地新增仍应生效"
+        );
+    }
+
+    /// Round 19 Finding 2c：旧配置元数据 / 注解本身已占满 65,536 帧时，
+    /// 任何形式的 `previous_proxy` 都放不下，回执必须省略它并保留外层名字；
+    /// 服务端会回退 `registered_wires` 快照。注册窗口的缓冲发送路径同样
+    /// 不能把超限帧塞进 outbox。
+    #[tokio::test]
+    async fn round19_near_limit_annotation_replacement_omits_previous_proxy() {
+        let cfg = cfg_for("alice");
+        let old = padded_old_proxy(&cfg, "target", frp::wire::MAX_FRAME_PAYLOAD);
+        let old_value =
+            serde_json::to_value(effective_new_proxy(&old, &cfg)).expect("序列化旧配置");
+        let table = registry::ProxyTable::default();
+        table.load_dynamic([old]);
+        let store = no_store();
+        let mut panel = PanelAddState::default();
+        let (mut me, mut peer) = cmd_pair_v2();
+
+        // 模拟注册窗口：回执走 buffered outbox（只入队、随后统一 flush）。
+        me.begin_buffered_send();
+        let add = add_cmd_with_id("cmd-add-near", "target", 7001);
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(5),
+            apply_server_cmd(&table, &cfg, &store, &add, &mut panel, &mut me),
+        )
+        .await
+        .expect("近上限替换不能卡在 outbox 编码上")
+        .expect("近上限替换应能入队回执");
+        me.end_buffered_send();
+        assert_eq!(outcome, ServerCmdOutcome::Added("target".into()));
+        me.flush_outbox().await.expect("flush 裁剪后的回执");
+
+        let resp = recv_cmd_resp_within(&mut peer, Duration::from_secs(5)).await;
+        assert!(resp.error.is_empty(), "{}", resp.error);
+        let encoded = FrpMessage::ServerCmdResp(resp.clone())
+            .encode()
+            .expect("编码回执");
+        assert!(
+            encoded.len() <= frp::wire::MAX_FRAME_PAYLOAD,
+            "回执帧载荷 {} 超过 v2 上限 {}",
+            encoded.len(),
+            frp::wire::MAX_FRAME_PAYLOAD
+        );
+        assert!(
+            resp.previous_proxy.is_none(),
+            "旧配置已占满一帧时只能省略 previous_proxy，让服务端用 registered_wires 快照"
+        );
+        assert_eq!(
+            resp.proxy_name, "target",
+            "丢弃 previous_proxy 后应保留外层名字（服务端用于日志 / 兼容）"
+        );
+        // 对照：带完整 previous_proxy 的回执一定超 v2 上限。
+        let full = msg::ServerCmdResp {
+            previous_proxy: Some(old_value),
+            proxy_name: "target".into(),
+            ..resp.clone()
+        };
+        assert!(
+            FrpMessage::ServerCmdResp(full)
+                .encode()
+                .expect("encode")
+                .len()
+                > frp::wire::MAX_FRAME_PAYLOAD
+        );
+        assert_eq!(
+            table.get("target").expect("新配置").remote_port,
+            7001,
+            "本地新增仍应生效"
+        );
+    }
+
+    /// 限流上限函数本身的口径：v1 默认 10,240 / 协商 udp_large 66,060；
+    /// v2 是帧上限减去 2 字节类型号。
+    #[tokio::test]
+    async fn round19_outbound_body_limit_matches_active_wire_version() {
+        let (v2, _) = cmd_pair_v2();
+        assert_eq!(outbound_message_body_limit(&v2), 65_534);
+
+        let (v1, _) = cmd_pair();
+        assert_eq!(outbound_message_body_limit(&v1), 10_240);
+
+        let (v1_large, _) = cmd_pair_v1_large();
+        assert_eq!(
+            outbound_message_body_limit(&v1_large),
+            frp::v1::LARGE_UDP_MAX_MSG_LENGTH as usize
+        );
+        assert_eq!(outbound_message_body_limit(&v1_large), 66_060);
+    }
+
+    /// Round 19（配合本机 Web 新增在途场景）：覆盖前旧动态条目只存在于内存、
+    /// 尚未落盘时，回滚恢复了内存配置也必须把它按 Local 来源写回 store；
+    /// 旧实现在这里执行 `store.remove`，导致"内存里恢复了、store 里仍为空"。
+    #[tokio::test]
+    async fn round19_rollback_restore_persists_inflight_unstored_previous_to_local() {
+        let dir = std::env::temp_dir().join(format!("nfrp-cmd-r19-store-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("store.json");
+        let mut cfg = cfg_for("alice");
+        cfg.store.path = path.to_string_lossy().into_owned();
+        let store = store::Store::from_config(&cfg).expect("store");
+        let old = dynamic_proxy("target", 7000);
+        let table = registry::ProxyTable::default();
+        // 模拟本机 Web 新增仍在等 NewProxyResp：内存表已有条目，但 store 尚未落盘。
+        table.load_dynamic([old]);
+        assert!(store.dynamic().is_empty(), "前置：store 里还没有旧条目");
+        let mut panel = PanelAddState::default();
+        let (mut me, mut peer) = cmd_pair();
+
+        let add = add_cmd_with_id("cmd-add-inflight", "target", 7001);
+        apply_server_cmd(&table, &cfg, &store, &add, &mut panel, &mut me)
+            .await
+            .expect("面板新增应先在本地生效");
+        let resp = expect_cmd_resp(&mut peer).await;
+        assert!(resp.error.is_empty(), "{}", resp.error);
+        assert!(
+            resp.previous_proxy.is_some(),
+            "覆盖内存里的旧动态条目时仍应带 previous_proxy"
+        );
+
+        let rb = rollback_cmd("cmd-rb-inflight", "target", "cmd-add-inflight", true);
+        let outcome = apply_server_cmd(&table, &cfg, &store, &rb, &mut panel, &mut me)
+            .await
+            .expect("回滚应成功");
+        assert_eq!(outcome, ServerCmdOutcome::Restored("target".into()));
+        let resp = expect_cmd_resp(&mut peer).await;
+        assert!(resp.error.is_empty(), "{}", resp.error);
+        assert_eq!(
+            table.get("target").expect("旧配置应恢复到内存").remote_port,
+            7000
+        );
+        let stored = store.dynamic();
+        assert_eq!(stored.len(), 1, "恢复的旧配置必须写回 store，不能是空");
+        assert_eq!(stored[0].proxy.remote_port, 7000);
+        assert_eq!(
+            stored[0].origin,
+            StoreOrigin::Local,
+            "在途 Web 新增的旧条目只能按本机 Local 来源写回"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

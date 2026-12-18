@@ -732,10 +732,18 @@ impl ServerCmd {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ServerCmdResp {
     /// 对应 [`ServerCmd::id`]。
+    ///
+    /// 服务端按它把回执对回等待中的命令，不依赖 `proxy_name`；超长回执可以
+    /// 省略外层 `proxy_name`（见该字段说明）。
     #[serde(default, skip_serializing_if = "is_empty_str")]
     pub id: String,
     #[serde(default, skip_serializing_if = "is_empty_str")]
     pub op: String,
+    /// 目标代理名。
+    ///
+    /// `add_proxy` 成功且带 `previous_proxy` 时，客户端为节省帧空间可以省略
+    /// 这个外层名字（旧 `NewProxy` 里已经有一份）；服务端按等待中的
+    /// `add_proxy` 的线上名配对。回执超过帧上限时外层名字本身也可能被省略。
     #[serde(default, skip_serializing_if = "is_empty_str")]
     pub proxy_name: String,
     /// 空串表示成功。
@@ -753,6 +761,12 @@ pub struct ServerCmdResp {
     pub use_compression: bool,
     /// `add_proxy` 成功覆盖了已有动态代理时：旧条目的线上 `NewProxy`（含
     /// 客户端级加密/压缩开关）。服务端注册失败回滚时据此原样恢复旧注册。
+    ///
+    /// 该字段只是**快照缺失时的兜底**：服务端优先用自己保存的
+    /// `registered_wires` 快照，并对客户端回报的内容重跑 NewProxy 插件与 RBAC。
+    /// 回执要超出当前线协议上限（v2 帧 65,536 / v1 消息体 66,060 或默认
+    /// 10,240）时，客户端会依次省略其中的 `proxy_name`（服务端用 pending
+    /// 的线上名回填），再不行就整条省略（服务端回退 `registered_wires`）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub previous_proxy: Option<serde_json::Value>,
 }

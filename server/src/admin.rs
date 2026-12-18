@@ -153,8 +153,9 @@ pub async fn add_proxy(
     // 现在注册在控制循环里串行执行，并且循环记住成功的面板替换（
     // `AdminGrant`），会把替换后才迟到的旧 `NewProxy` 当成过期请求忽略。
     //
-    // 3) 新配置注册失败时循环自己负责回滚：把新注册的残留清掉，再按客户端
-    //    上报的旧配置 / 控制循环保存的旧快照**恢复旧注册**，然后给客户端发
+    // 3) 新配置注册失败时循环自己负责回滚：把新注册的残留清掉，再按控制
+    //    循环保存的旧快照（优先）或客户端上报的旧配置（仅在快照缺失时兜底，
+    //    且恢复前重过插件 / RBAC 闸）**恢复旧注册**，然后给客户端发
     //    `ServerCmd(remove, rollback_of = 本次 add id)`；旧配置恢复成功时
     //    `rollback_restore = true`，客户端据此恢复本地旧配置与 store。
     //    回滚回执带代次，晚于同名成功新增的回滚不会按名关闭新代理。
@@ -746,9 +747,23 @@ maxProxies = 1
                 let p2: ProxyConfig =
                     serde_json::from_value(cmd.proxy.clone().expect("proxy 配置")).unwrap();
                 let wire = NewProxy::from_config(&p2, "alice");
-                crate::serve::control::finish_admin_add(&cfg, &r, &c, "c1", "web", &wire, None)
-                    .await
-                    .expect("控制循环应完成面板新增注册");
+                let sec = r.security();
+                let role = sec.role_for("alice").expect("解析 guest 角色");
+                crate::serve::control::finish_admin_add(
+                    &cfg,
+                    &r,
+                    &c,
+                    "c1",
+                    "web",
+                    &wire,
+                    None,
+                    false,
+                    &role,
+                    &sec,
+                    &nfrp_common::frp::msg::Login::default(),
+                )
+                .await
+                .expect("控制循环应完成面板新增注册");
                 let _ = ack.send(Ok(Some("127.0.0.1:18080".to_string())));
             }
             other => {
