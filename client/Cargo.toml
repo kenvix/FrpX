@@ -48,6 +48,7 @@ base64 = { workspace = true }
 # store 落盘用 JSON（与配置同一套 serde，不引入新依赖）
 serde = { workspace = true }
 clap = { workspace = true }
+clap_complete = { workspace = true }
 futures = { workspace = true }
 tokio = { workspace = true }
 serde_json = { workspace = true }

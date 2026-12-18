@@ -481,6 +481,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "clap_complete"
+version = "4.6.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6a35200383f20018d41c14d1ab19c1727c697f544492143f7d93aa39f0187848"
+dependencies = [
+ "clap",
+]
+
+[[package]]
 name = "clap_derive"
 version = "4.6.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1447,6 +1456,7 @@ dependencies = [
  "anyhow",
  "base64",
  "clap",
+ "clap_complete",
  "futures",
  "if-addrs",
  "nfrp-common",
@@ -1502,6 +1512,7 @@ dependencies = [
  "toml",
  "tracing",
  "tracing-subscriber",
+ "unsafe-libyaml-norway",
  "webpki-roots 0.26.11",
  "yamux",
 ]
@@ -1513,6 +1524,7 @@ dependencies = [
  "anyhow",
  "base64",
  "clap",
+ "clap_complete",
  "futures",
  "nfrp-common",
  "portable-atomic",

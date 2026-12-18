@@ -69,6 +69,7 @@ futures = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 serde_norway = { workspace = true }
+unsafe-libyaml-norway = { workspace = true }
 serde_ignored = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
@@ -103,3 +104,6 @@ required-features = ["io-uring"]
 # 属性测试：让 proptest 去撞"想不到的输入"，与表驱动单测互补。
 # 只在测试目标里编译，不进发布产物，也不影响 MSRV（MSRV 门只 build 不 test）。
 proptest = "1"
+# Round 25：写超时测试用暂停时钟（`start_paused` / `tokio::time::advance`），
+# 避免真的等 5s 的 `CONN_WRITE_TIMEOUT`。
+tokio = { workspace = true, features = ["test-util"] }

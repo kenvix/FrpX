@@ -115,10 +115,15 @@ snap = "1.1"
 # CPU profiling（官方 frps/frpc 的 pprofEnable；输出 Go pprof 兼容格式）
 pprof = { version = "0.15", default-features = false, features = ["prost-codec", "frame-pointer"] }
 clap = { version = "4.5", features = ["derive"] }
+clap_complete = "4.5"
 futures = "0.3"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 serde_norway = "0.9"
+# 配置 YAML 的 YAML 1.1 标量解析直接用它的 libyaml 事件流（serde_norway 的
+# 公共 API 不暴露 plain/quoted 样式，无法对齐官方 go-yaml v2 的解析规则）。
+# 它本来就是 serde_norway 的传递依赖，这里只是提为直接依赖。
+unsafe-libyaml-norway = "0.2.15"
 serde_ignored = "0.1"
 thiserror = "2.0"
 # 只启用实际用到的特性（相比 "full" 显著减小体积与编译时间）：

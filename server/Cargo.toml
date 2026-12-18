@@ -49,6 +49,7 @@ russh = { workspace = true, optional = true }
 rand010 = { package = "rand", version = "0.10", default-features = false, features = ["sys_rng"], optional = true }
 rand = { workspace = true }
 clap = { workspace = true }
+clap_complete = { workspace = true }
 futures = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
