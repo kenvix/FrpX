@@ -1174,12 +1174,11 @@ pub fn start_session(
                 "等待 provider 的 NatHoleClient 超时"
             );
             fail_pending_attempt(&registry_for_timeout, &sid_for_timeout);
-            s.visitor_client
-                .forward_to_client(FrpMessage::NatHoleResp(NatHoleResp {
-                    transaction_id: txn,
-                    error: "wait for provider NatHoleClient timeout".to_string(),
-                    ..Default::default()
-                }));
+            send_error(
+                &s.visitor_client,
+                &txn,
+                "wait for provider NatHoleClient timeout",
+            );
         }
     });
 
@@ -1350,9 +1349,11 @@ pub fn handle_client(
         visitor_role = v_behavior.role,
         "官方 NatHole 配对成功，已按 NAT 分类下发 mode {mode} index {index}"
     );
-    s.visitor_client
-        .forward_to_client(FrpMessage::NatHoleResp(visitor_resp));
-    provider_client.forward_to_client(FrpMessage::NatHoleResp(provider_resp));
+    // visitor / provider 的协商上限可能不同（如 v2 visitor + v1 provider）：
+    // 响应里带着各自的 transaction_id 与对方的候选地址，必须按收件人各自
+    // 的当前控制帧上限收缩，不能在任一侧写出会让 `CtrlCmd::Send` 失败的帧。
+    forward_nat_hole_resp(&s.visitor_client, visitor_resp);
+    forward_nat_hole_resp(provider_client, provider_resp);
     true
 }
 
@@ -1403,12 +1404,303 @@ fn detect_behavior(
     }
 }
 
-fn send_error(client: &ClientState, txn: &str, err: impl Into<String>) {
-    client.forward_to_client(FrpMessage::NatHoleResp(NatHoleResp {
-        transaction_id: txn.to_string(),
-        error: err.into(),
+/// 该客户端当前控制连接上单条非 UDP 消息体（JSON）的字节上限。
+///
+/// 与 `serve/control.rs::control_message_body_limit` 和
+/// `pool.rs::registered_wire_fallback_body_limit` 同口径：v2 为帧负载减 2 字节
+/// 类型号（65,534）；v1 默认 10,240，协商 `udp_large` 后 66,060。
+/// `ClientState::caps().udp_large` 只在 v1 协商成功时置位，因此这里可以据此
+/// 判断当前会话实际能收多大的消息体。
+pub(crate) fn control_message_body_limit(client: &ClientState) -> usize {
+    match client.wire_version() {
+        nfrp_common::frp::WireVersion::V2 => nfrp_common::frp::wire::MAX_FRAME_PAYLOAD - 2,
+        nfrp_common::frp::WireVersion::V1 if client.caps().udp_large => {
+            nfrp_common::frp::v1::LARGE_UDP_MAX_MSG_LENGTH as usize
+        }
+        nfrp_common::frp::WireVersion::V1 => nfrp_common::frp::v1::DEFAULT_MAX_MSG_LENGTH as usize,
+    }
+}
+
+fn nat_hole_resp_fits(resp: &NatHoleResp, limit: usize) -> bool {
+    serde_json::to_vec(resp).is_ok_and(|body| body.len() <= limit)
+}
+
+fn nat_hole_client_fits(msg: &NatHoleClient, limit: usize) -> bool {
+    serde_json::to_vec(msg).is_ok_and(|body| body.len() <= limit)
+}
+
+/// 返回 `s` 最长的 UTF-8 前缀字节数（0 也视为合法结果），使 `fits(prefix)` 为真。
+///
+/// 只在字符边界上二分，避免把多字节 UTF-8 截成非法字节；`fits` 必须对前缀
+/// 长度单调（JSON 编码长度随前缀变长不会变短）。
+fn longest_utf8_prefix_fitting(s: &str, mut fits: impl FnMut(&str) -> bool) -> Option<usize> {
+    if fits(s) {
+        return Some(s.len());
+    }
+    let bounds: Vec<usize> = s.char_indices().map(|(i, _)| i).collect();
+    let (mut lo, mut hi) = (0usize, bounds.len());
+    let mut best = None;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if fits(&s[..bounds[mid]]) {
+            best = Some(bounds[mid]);
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    best
+}
+
+/// 在响应其它字段已经定下来后，尽量把失败 `error` 放回去。
+///
+/// 先尝试完整 error / 字符边界上的最长前缀，再退回固定的 `"error"`；放不下
+/// 返回 `false`，由调用方继续精简其它字段。
+fn restore_error_if_needed(resp: &mut NatHoleResp, full_error: &str, limit: usize) -> bool {
+    if full_error.is_empty() {
+        return false;
+    }
+    let mut probe = resp.clone();
+    if let Some(end) = longest_utf8_prefix_fitting(full_error, |prefix| {
+        probe.error.clear();
+        probe.error.push_str(prefix);
+        nat_hole_resp_fits(&probe, limit)
+    }) {
+        if end > 0 {
+            resp.error.clear();
+            resp.error.push_str(&full_error[..end]);
+            return true;
+        }
+    }
+    probe.error = "error".to_string();
+    if nat_hole_resp_fits(&probe, limit) {
+        resp.error = "error".to_string();
+        return true;
+    }
+    false
+}
+
+/// 对 `0..=len` 二分查找使 `fits(n)` 为真的最大 `n`（要求 `fits` 随 `n` 单调）。
+fn max_fitting_prefix_count(len: usize, mut fits: impl FnMut(usize) -> bool) -> usize {
+    let (mut lo, mut hi) = (0usize, len);
+    let mut best = 0usize;
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2;
+        if fits(mid) {
+            best = mid;
+            lo = mid + 1;
+        } else if mid == 0 {
+            break;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    best
+}
+
+/// 把一条 `NatHoleResp` 收缩进 `limit` 字节，优先保住客户端关联与失败语义。
+///
+/// 收缩顺序：先只截短 `error`（保留 `transaction_id`）；再从尾部截断
+/// `candidate_addrs`、`assisted_addrs`（保留前缀，仍可继续打洞）；再丢仅用于
+/// PROXY 头 / 插件 XFF 的 NFRP 扩展字段；再省 `detect_behavior` 的可选探测
+/// 参数和 `protocol`；再丢整个探测行为；最后才放弃 `transaction_id` / `sid`。任一步
+/// 放得下就停，确保交给 `CtrlCmd::Send` 的消息不会超过对端当前控制帧上限
+/// （否则 `send_msg` 报错会让整条控制连接退出）。
+pub(crate) fn fit_nat_hole_resp(mut resp: NatHoleResp, limit: usize) -> NatHoleResp {
+    if nat_hole_resp_fits(&resp, limit) {
+        return resp;
+    }
+    // 先取出 error：后续步骤里 `resp.error` 暂时为空，是否失败由 `had_error` 记住。
+    let full_error = std::mem::take(&mut resp.error);
+    let had_error = !full_error.is_empty();
+
+    // 1) 只缩短 error，尽量保留 transaction_id（官方 / NFRP 客户端都按它找等待者）。
+    //    空 error 会被客户端当成成功，所以只有留下非空前缀时才在这里返回。
+    if had_error && !resp.transaction_id.is_empty() {
+        let mut probe = resp.clone();
+        if let Some(end) = longest_utf8_prefix_fitting(&full_error, |prefix| {
+            probe.error.clear();
+            probe.error.push_str(prefix);
+            nat_hole_resp_fits(&probe, limit)
+        }) {
+            if end > 0 {
+                resp.error.push_str(&full_error[..end]);
+                return resp;
+            }
+        }
+    }
+
+    // 2) candidate_addrs 保留前缀、从尾部截断（顺序不变，仍可继续打洞）。
+    if !resp.candidate_addrs.is_empty() {
+        let candidates = std::mem::take(&mut resp.candidate_addrs);
+        let mut probe = resp.clone();
+        let best = max_fitting_prefix_count(candidates.len(), |count| {
+            probe.candidate_addrs = candidates[..count].to_vec();
+            nat_hole_resp_fits(&probe, limit)
+        });
+        resp.candidate_addrs = candidates[..best].to_vec();
+    }
+    if had_error {
+        if restore_error_if_needed(&mut resp, &full_error, limit) {
+            return resp;
+        }
+    } else if nat_hole_resp_fits(&resp, limit) {
+        return resp;
+    }
+
+    // 3) assisted_addrs 同样保留前缀、从尾部截断。
+    if !resp.assisted_addrs.is_empty() {
+        let assisted = std::mem::take(&mut resp.assisted_addrs);
+        let mut probe = resp.clone();
+        let best = max_fitting_prefix_count(assisted.len(), |count| {
+            probe.assisted_addrs = assisted[..count].to_vec();
+            nat_hole_resp_fits(&probe, limit)
+        });
+        resp.assisted_addrs = assisted[..best].to_vec();
+    }
+    if had_error {
+        if restore_error_if_needed(&mut resp, &full_error, limit) {
+            return resp;
+        }
+    } else if nat_hole_resp_fits(&resp, limit) {
+        return resp;
+    }
+
+    // 4) 丢仅用于 PROXY 头 / 插件 XFF 的 NFRP 扩展字段。
+    resp.src_addr.clear();
+    resp.src_port = 0;
+    resp.dst_addr.clear();
+    resp.dst_port = 0;
+    if had_error {
+        if restore_error_if_needed(&mut resp, &full_error, limit) {
+            return resp;
+        }
+    } else if nat_hole_resp_fits(&resp, limit) {
+        return resp;
+    }
+
+    // 5) 先省可选探测参数，再省协议名（官方客户端默认 quic）。
+    resp.detect_behavior.candidate_ports.clear();
+    resp.detect_behavior.send_random_ports = 0;
+    resp.detect_behavior.listen_random_ports = 0;
+    if had_error {
+        if restore_error_if_needed(&mut resp, &full_error, limit) {
+            return resp;
+        }
+    } else if nat_hole_resp_fits(&resp, limit) {
+        return resp;
+    }
+    resp.protocol.clear();
+    if had_error {
+        if restore_error_if_needed(&mut resp, &full_error, limit) {
+            return resp;
+        }
+    } else if nat_hole_resp_fits(&resp, limit) {
+        return resp;
+    }
+
+    // 6) 还放不下就丢掉整个探测行为（`role` / `mode` / `read_timeout`），
+    //    尽量保住 transaction_id —— 客户端只有拿到匹配的 ID 才会认这条响应。
+    resp.detect_behavior = NatHoleDetectBehavior::default();
+    if had_error {
+        if restore_error_if_needed(&mut resp, &full_error, limit) {
+            return resp;
+        }
+    } else if nat_hole_resp_fits(&resp, limit) {
+        return resp;
+    }
+
+    // 7) 最后才放弃事务 ID；随后尽量把非空 error 放回去，保住失败语义。
+    resp.transaction_id.clear();
+    if had_error {
+        if restore_error_if_needed(&mut resp, &full_error, limit) {
+            return resp;
+        }
+    } else if nat_hole_resp_fits(&resp, limit) {
+        return resp;
+    }
+
+    // 8) 再放弃 sid，只留下 error（如有）。
+    resp.sid.clear();
+    if had_error {
+        if restore_error_if_needed(&mut resp, &full_error, limit) {
+            return resp;
+        }
+    } else if nat_hole_resp_fits(&resp, limit) {
+        return resp;
+    }
+
+    // 极端兜底：连空壳 + 错误字都放不下（例如测试里把 limit 设得极小）时，
+    // 至少返回一条必定能编码的消息，绝不再让发送端超限。
+    let fallback = NatHoleResp {
+        error: if had_error {
+            "error".to_string()
+        } else {
+            String::new()
+        },
         ..Default::default()
-    }));
+    };
+    if nat_hole_resp_fits(&fallback, limit) {
+        fallback
+    } else {
+        NatHoleResp::default()
+    }
+}
+
+/// 把私有路径要下发给 provider 的 `NatHoleClient` 收缩到其控制连接的消息体上限内。
+///
+/// `transaction_id` 是访客侧事务号；私有路径里 provider 只按 `sid` / `proxy_name`
+/// 处理（不会用 visitor 的 transaction_id 去等 `NatHoleResp`），所以先在 UTF-8
+/// 字符边界上截短它。仍放不下时再丢掉只用于 PROXY 头 / 插件 XFF 的
+/// `src_*` / `dst_*`。`sid` 与 `proxy_name` 是会话标识与路由键，必须保留；
+/// 若靠它们仍放不下，返回 `None`，调用方明确拒绝访客而不是写出超限帧。
+pub(crate) fn fit_nat_hole_client(mut msg: NatHoleClient, limit: usize) -> Option<NatHoleClient> {
+    if nat_hole_client_fits(&msg, limit) {
+        return Some(msg);
+    }
+    let txn = std::mem::take(&mut msg.transaction_id);
+    if let Some(end) = longest_utf8_prefix_fitting(&txn, |prefix| {
+        let mut probe = msg.clone();
+        probe.transaction_id.clear();
+        probe.transaction_id.push_str(prefix);
+        nat_hole_client_fits(&probe, limit)
+    }) {
+        msg.transaction_id = txn[..end].to_string();
+        if nat_hole_client_fits(&msg, limit) {
+            return Some(msg);
+        }
+    }
+    msg.src_addr.clear();
+    msg.src_port = 0;
+    msg.dst_addr.clear();
+    msg.dst_port = 0;
+    if nat_hole_client_fits(&msg, limit) {
+        Some(msg)
+    } else {
+        None
+    }
+}
+
+/// 按目标客户端当前控制帧上限收缩并发送一条 `NatHoleResp`。
+///
+/// 所有回给 visitor / provider 的 `NatHoleResp` 都必须走这里（或 [`send_error`]）：
+/// 上层直接 `forward_to_client` 一旦超过对端协商上限，`CtrlCmd::Send` 的
+/// `send_msg` 报错就会把对端整条控制连接带断。
+pub(crate) fn forward_nat_hole_resp(client: &ClientState, resp: NatHoleResp) {
+    let limit = control_message_body_limit(client);
+    client.forward_to_client(FrpMessage::NatHoleResp(fit_nat_hole_resp(resp, limit)));
+}
+
+/// 给某个客户端回一条 `NatHoleResp{error}`，并保证不超出它的控制帧上限。
+pub(crate) fn send_error(client: &ClientState, txn: &str, err: impl Into<String>) {
+    forward_nat_hole_resp(
+        client,
+        NatHoleResp {
+            transaction_id: txn.to_string(),
+            error: err.into(),
+            ..Default::default()
+        },
+    );
 }
 
 /// 清理会话表（测试与进程退出前用；正常超时由 spawn 的任务负责）。
@@ -1472,7 +1764,12 @@ mod tests {
     use nfrp_common::frp::{conn::FrpConn, WireVersion};
     use tokio::sync::mpsc;
 
-    fn client(user: &str, ip: &str) -> (Arc<ClientState>, mpsc::UnboundedReceiver<CtrlCmd>) {
+    fn client_with(
+        user: &str,
+        ip: &str,
+        wire: WireVersion,
+        udp_large: bool,
+    ) -> (Arc<ClientState>, mpsc::UnboundedReceiver<CtrlCmd>) {
         let (tx, rx) = mpsc::unbounded_channel();
         let (conn, backlog, proxy) = ServerLimits::default().per_client();
         let c = Arc::new(ClientState::new(
@@ -1482,9 +1779,12 @@ mod tests {
             tx,
             Duration::from_secs(60),
             Duration::from_secs(10),
-            Default::default(),
+            nfrp_common::frp::msg::NfrpCaps {
+                udp_large,
+                ..Default::default()
+            },
             false,
-            WireVersion::V1,
+            wire,
             conn,
             backlog,
             0,
@@ -1492,6 +1792,10 @@ mod tests {
             ip.parse().unwrap(),
         ));
         (c, rx)
+    }
+
+    fn client(user: &str, ip: &str) -> (Arc<ClientState>, mpsc::UnboundedReceiver<CtrlCmd>) {
+        client_with(user, ip, WireVersion::V1, false)
     }
 
     fn test_lock() -> &'static tokio::sync::Mutex<()> {
@@ -2413,5 +2717,248 @@ mod tests {
             (0, 1),
             "同一 sid 净计数恰好一次"
         );
+    }
+
+    /// Round 24 F1：长 transaction_id 在 `NatHoleResp` 里按收件人的控制帧
+    /// 上限收缩 —— 先缩 error，再裁候选地址，最后才放弃事务号；正常响应保持
+    /// 原样，失败响应在任何上限下都保留非空 error。
+    #[test]
+    fn round24_fit_nat_hole_resp_keeps_correlation_and_error_within_limit() {
+        let base = NatHoleResp {
+            transaction_id: "txn".into(),
+            sid: "s".repeat(32),
+            protocol: "quic".into(),
+            candidate_addrs: vec!["1.2.3.4:1000".into()],
+            assisted_addrs: vec!["192.168.1.10:1001".into()],
+            detect_behavior: NatHoleDetectBehavior {
+                role: "sender".into(),
+                mode: 1,
+                ttl: 7,
+                send_delay_ms: 10,
+                read_timeout_ms: 5000,
+                candidate_ports: vec![PortsRange {
+                    from: 1000,
+                    to: 1010,
+                }],
+                send_random_ports: 3,
+                listen_random_ports: 2,
+            },
+            src_addr: "203.0.113.5".into(),
+            src_port: 40002,
+            ..Default::default()
+        };
+        let before = serde_json::to_vec(&base).unwrap();
+        let unchanged = fit_nat_hole_resp(base.clone(), 10_240);
+        assert_eq!(
+            serde_json::to_vec(&unchanged).unwrap(),
+            before,
+            "放得下的正常响应必须逐字节保持原样"
+        );
+
+        // 长事务号成功响应：v2 上限完整保留；v1 上限放不下完整 ID 时必须先保 sid。
+        let long = NatHoleResp {
+            transaction_id: "x".repeat(20_000),
+            ..base.clone()
+        };
+        let fitted = fit_nat_hole_resp(long.clone(), 65_534);
+        assert_eq!(fitted.transaction_id, long.transaction_id);
+        assert!(serde_json::to_vec(&fitted).unwrap().len() <= 65_534);
+
+        let fitted = fit_nat_hole_resp(long.clone(), 10_240);
+        let body = serde_json::to_vec(&fitted).unwrap();
+        assert!(body.len() <= 10_240);
+        assert_eq!(fitted.sid, long.sid, "收紧时 sid 必须保留到最后一档");
+        assert!(
+            fitted.transaction_id.len() < long.transaction_id.len(),
+            "20KB 事务号在 v1 上限下必须收缩，实际 {}",
+            fitted.transaction_id.len()
+        );
+
+        // 失败响应：无论 v1 还是 v2 上限，error 必须留在线上且非空。
+        let failed = NatHoleResp {
+            transaction_id: "x".repeat(20_000),
+            error: "wait for provider NatHoleClient timeout".into(),
+            ..Default::default()
+        };
+        for limit in [10_240usize, 65_534] {
+            let fitted = fit_nat_hole_resp(failed.clone(), limit);
+            let body = serde_json::to_vec(&fitted).unwrap();
+            assert!(body.len() <= limit, "limit {limit}: body {}", body.len());
+            assert_eq!(
+                fitted.error, "wait for provider NatHoleClient timeout",
+                "limit {limit} 下 error 文本必须保留（可截短但不能变空）"
+            );
+        }
+
+        // 候选列表远大于帧：从尾部裁掉，保留前缀与事务号 / sid / 来源地址。
+        let many = NatHoleResp {
+            transaction_id: "v-txn".into(),
+            candidate_addrs: (0..2_000)
+                .map(|i| format!("1.2.3.4:{}", 1000 + i))
+                .collect(),
+            ..base.clone()
+        };
+        let fitted = fit_nat_hole_resp(many.clone(), 10_240);
+        let body = serde_json::to_vec(&fitted).unwrap();
+        assert!(body.len() <= 10_240);
+        assert_eq!(fitted.transaction_id, "v-txn");
+        assert_eq!(fitted.sid, many.sid);
+        assert_eq!(fitted.src_addr, "203.0.113.5");
+        assert_eq!(fitted.src_port, 40002);
+        assert!(!fitted.candidate_addrs.is_empty());
+        assert!(fitted.candidate_addrs.len() < many.candidate_addrs.len());
+        assert_eq!(
+            fitted.candidate_addrs.as_slice(),
+            &many.candidate_addrs[..fitted.candidate_addrs.len()],
+            "候选地址必须保留前缀而不是乱序挑几个"
+        );
+    }
+
+    /// Round 24 F1：`NatHoleClient` 先按需截短 transaction_id（UTF-8 字符
+    /// 边界），再丢可选来源字段；sid / proxy_name 保留，放不下时返回 None。
+    #[test]
+    fn round24_fit_nat_hole_client_truncates_utf8_and_drops_optional_fields() {
+        let base = NatHoleClient {
+            transaction_id: "x".repeat(20_000),
+            proxy_name: "p2p".into(),
+            sid: "s".repeat(32),
+            src_addr: "203.0.113.9".into(),
+            src_port: 40001,
+            ..Default::default()
+        };
+        let full = fit_nat_hole_client(base.clone(), 65_534).expect("v2 上限应放得下");
+        assert_eq!(full.transaction_id, base.transaction_id);
+        let fitted = fit_nat_hole_client(base.clone(), 10_240).expect("截 txn 后应放得下");
+        let body = serde_json::to_vec(&fitted).unwrap();
+        assert!(body.len() <= 10_240);
+        assert!(!fitted.transaction_id.is_empty());
+        assert!(fitted.transaction_id.len() < base.transaction_id.len());
+        assert!(base.transaction_id.starts_with(&fitted.transaction_id));
+        assert_eq!(fitted.proxy_name, "p2p");
+        assert_eq!(fitted.sid, base.sid);
+        assert_eq!(fitted.src_addr, "203.0.113.9");
+        assert_eq!(fitted.src_port, 40001);
+
+        // 多字节事务号：只能截在 UTF-8 字符边界。
+        let mut unicode = base.clone();
+        unicode.transaction_id = "汉".repeat(5_000);
+        let fitted = fit_nat_hole_client(unicode.clone(), 10_240).expect("多字节 ID 应能截短");
+        assert!(serde_json::to_vec(&fitted).unwrap().len() <= 10_240);
+        assert!(!fitted.transaction_id.is_empty());
+        assert!(fitted.transaction_id.chars().all(|c| c == '汉'));
+        assert!(unicode.transaction_id.starts_with(&fitted.transaction_id));
+        assert_eq!(fitted.transaction_id.len() % 3, 0);
+        assert!(fitted.transaction_id.len() < unicode.transaction_id.len());
+
+        // 上限再小：事务号清空后丢可选 src 字段；sid / proxy_name 保留。
+        let fitted = fit_nat_hole_client(base.clone(), 100).expect("丢可选字段后应放得下");
+        let body = serde_json::to_vec(&fitted).unwrap();
+        assert!(body.len() <= 100);
+        assert!(fitted.transaction_id.is_empty());
+        assert_eq!(fitted.proxy_name, "p2p");
+        assert_eq!(fitted.sid, base.sid);
+        assert!(fitted.src_addr.is_empty());
+        assert_eq!(fitted.src_port, 0);
+        assert!(
+            fit_nat_hole_client(base, 30).is_none(),
+            "sid / proxy_name 本身都放不下时必须返回 None"
+        );
+    }
+
+    /// Round 24 F1：官方路径同样按对端控制帧上限收缩 —— v2 visitor 的 20KB
+    /// transaction_id 原样回显；v1 provider 的响应里 visitor 的巨型候选地址
+    /// 列表从尾部截断，保住 transaction_id / sid / 来源地址，且两条消息都能
+    /// 真正经对应版本的 `FrpConn::send_msg` 写出。
+    #[tokio::test]
+    async fn round24_official_nathole_responses_fit_each_peer_frame() {
+        let _guard = test_lock().lock().await;
+        clear_sessions();
+        let registry = Arc::new(Registry::unlimited());
+
+        let (visitor, mut vrx) = client_with("visitor", "1.2.3.4", WireVersion::V2, false);
+        let (provider, mut prx) = client("provider", "5.6.7.8");
+        let sid = "sid-round24".to_string();
+        let visitor_mapped: Vec<String> = (0..1_500)
+            .map(|i| format!("1.2.3.4:{}", 1000 + i))
+            .collect();
+        lock_sessions().insert(
+            sid.clone(),
+            Session {
+                sid: sid.clone(),
+                proxy_name: "xtcp-test".into(),
+                visitor_client: visitor.clone(),
+                provider_client: provider.clone(),
+                visitor_txn: "v".repeat(20_000),
+                visitor_protocol: "quic".into(),
+                visitor_mapped: visitor_mapped.clone(),
+                visitor_assisted: Vec::new(),
+                visitor_peer: "203.0.113.5:40002".parse().unwrap(),
+                created: Instant::now(),
+            },
+        );
+        let client_txn = "c".repeat(64);
+        let cm = NatHoleClient {
+            transaction_id: client_txn.clone(),
+            proxy_name: "xtcp-test".into(),
+            sid: sid.clone(),
+            // 官方 classify 至少需要两个地址；两个相同地址会被 build_response 去重。
+            mapped_addrs: vec!["5.6.7.8:2000".into(), "5.6.7.8:2000".into()],
+            ..Default::default()
+        };
+        assert!(handle_client(&registry, &provider, &cm));
+        assert!(lock_sessions().is_empty());
+
+        let vresp = take_nat_hole_resp(&mut vrx);
+        assert_eq!(
+            vresp.transaction_id,
+            "v".repeat(20_000),
+            "v2 visitor 的完整事务号必须原样回显"
+        );
+        assert_eq!(vresp.sid, sid);
+        assert_eq!(vresp.candidate_addrs, vec!["5.6.7.8:2000".to_string()]);
+        let vbody = FrpMessage::NatHoleResp(vresp.clone())
+            .encode_body()
+            .unwrap();
+        assert!(vbody.len() <= 65_534);
+        let (local, _remote) = tokio::io::duplex(128 * 1024);
+        let mut vconn = FrpConn::new(Box::pin(local), WireVersion::V2);
+        vconn
+            .send_msg(&FrpMessage::NatHoleResp(vresp))
+            .await
+            .expect("v2 visitor 响应应可发送");
+
+        let presp = take_nat_hole_resp(&mut prx);
+        assert_eq!(
+            presp.transaction_id, client_txn,
+            "provider 事务号必须保留，不能先丢"
+        );
+        assert_eq!(presp.sid, sid);
+        assert_eq!(presp.src_addr, "203.0.113.5");
+        assert_eq!(presp.src_port, 40002);
+        assert!(!presp.detect_behavior.role.is_empty(), "探测行为应尽量保留");
+        assert!(!presp.candidate_addrs.is_empty());
+        assert!(
+            presp.candidate_addrs.len() < visitor_mapped.len(),
+            "巨型候选地址列表必须被裁短"
+        );
+        assert_eq!(
+            presp.candidate_addrs.as_slice(),
+            &visitor_mapped[..presp.candidate_addrs.len()],
+            "候选地址必须保留前缀"
+        );
+        let pbody = FrpMessage::NatHoleResp(presp.clone())
+            .encode_body()
+            .unwrap();
+        assert!(
+            pbody.len() <= 10_240,
+            "v1 provider 响应 body {} 超限",
+            pbody.len()
+        );
+        let (local, _remote) = tokio::io::duplex(128 * 1024);
+        let mut pconn = FrpConn::new(Box::pin(local), WireVersion::V1);
+        pconn
+            .send_msg(&FrpMessage::NatHoleResp(presp))
+            .await
+            .expect("v1 provider 响应应可发送");
     }
 }

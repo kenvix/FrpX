@@ -793,11 +793,9 @@ pub async fn handle_nat_hole_visitor(
         let err = err.into();
         registry.metrics().record_p2p_outcome(false);
         warn!(%err, "xtcp 打洞被拒绝");
-        client.forward_to_client(FrpMessage::NatHoleResp(NatHoleResp {
-            transaction_id: txn.to_string(),
-            error: err,
-            ..Default::default()
-        }));
+        // 经统一入口按访客当前控制帧上限收缩：超长的 transaction_id / 错误
+        // 文本不能把拒绝回包本身撑爆，否则访客控制循环同样会断开。
+        crate::nathole_official::send_error(client, txn, err);
     }
 
     // 1) provider 必须已经注册了这个 xtcp 代理
@@ -817,10 +815,13 @@ pub async fn handle_nat_hole_visitor(
     if m.pre_check {
         return match crate::nathole_official::precheck(&entry, &visitor_client.user) {
             Ok(()) => {
-                visitor_client.forward_to_client(FrpMessage::NatHoleResp(NatHoleResp {
-                    transaction_id: m.transaction_id.clone(),
-                    ..Default::default()
-                }));
+                crate::nathole_official::forward_nat_hole_resp(
+                    visitor_client,
+                    NatHoleResp {
+                        transaction_id: m.transaction_id.clone(),
+                        ..Default::default()
+                    },
+                );
                 Ok(())
             }
             Err(err) => {
@@ -906,6 +907,46 @@ pub async fn handle_nat_hole_visitor(
     };
 
     let sid = nfrp_common::util::new_run_id();
+    // 5) 先按 provider 当前控制连接的消息体上限收缩 `NatHoleClient`，
+    //    放不下就拒绝，不能等下发后才让 `CtrlCmd::Send` 报错。
+    //
+    // 访客的 `transaction_id` 完全由客户端填（v2 / `udp_large` 会话可带 ~20KB），
+    // 而 v1 provider 的控制帧只有 10,240 字节；原样复制会让 `CtrlCmd::Send`
+    // 在 `send_msg` 报错，直接 `break` 掉 provider 的整条控制循环。这里先对
+    // provider 侧按需截短 `transaction_id`（私有路径它只作透传，provider 按
+    // `sid` / `proxy_name` 处理），再丢掉可选的来源地址；`sid` / `proxy_name`
+    // 放不下时返回 None，明确拒绝本次请求而不是写出超限帧。
+    let provider_limit = crate::nathole_official::control_message_body_limit(&entry.client);
+    let Some(provider_msg) = crate::nathole_official::fit_nat_hole_client(
+        NatHoleClient {
+            transaction_id: m.transaction_id.clone(),
+            proxy_name: proxy_name.clone(),
+            sid: sid.clone(),
+            // 私有 xtcp 路径没有中继工作连接可带 StartWorkConn 的来源地址；
+            // 用 visitor 控制连接的 peer 补上，provider 才能在 P2P 直连上写
+            // PROXY 头 / 插件 XFF（此前这两项在私有路径上整体缺失）。
+            src_addr: peer.ip().to_string(),
+            src_port: peer.port(),
+            ..Default::default()
+        },
+        provider_limit,
+    ) else {
+        refuse(
+            registry,
+            visitor_client,
+            &m.transaction_id,
+            "nat hole notification to provider exceeds its control frame limit; falling back to relay is required",
+        );
+        return Ok(());
+    };
+    if provider_msg.transaction_id != m.transaction_id {
+        debug!(
+            proxy = %proxy_name,
+            original = m.transaction_id.len(),
+            sent = provider_msg.transaction_id.len(),
+            "provider 控制帧放不下完整 transaction_id，已截短后下发 NatHoleClient"
+        );
+    }
     // 把两个角色的 HELLO 来源钉在各自的
     //   控制连接 IP 上（控制连接过了 token 鉴权，伪造不了）。
     if !hub.create(&sid, visitor_client.peer_ip(), entry.client.peer_ip()) {
@@ -920,36 +961,29 @@ pub async fn handle_nat_hole_visitor(
         return Ok(());
     }
 
-    // 5) 回给 visitor：拿到 sid 后去 UDP 端口发 HELLO
-    visitor_client.forward_to_client(FrpMessage::NatHoleResp(NatHoleResp {
-        transaction_id: m.transaction_id.clone(),
-        sid: sid.clone(),
-        protocol: P2P_PROTOCOL.to_string(),
-        detect_behavior: NatHoleDetectBehavior {
-            // role/mode 沿用 Go 版的语义：visitor 是主动打的一方
-            role: "sender".to_string(),
-            mode: 1,
-            // 给足一次 QUIC 握手的时间
-            read_timeout_ms: 10_000,
+    // 6) 回给 visitor：拿到 sid 后去 UDP 端口发 HELLO
+    crate::nathole_official::forward_nat_hole_resp(
+        visitor_client,
+        NatHoleResp {
+            transaction_id: m.transaction_id.clone(),
+            sid: sid.clone(),
+            protocol: P2P_PROTOCOL.to_string(),
+            detect_behavior: NatHoleDetectBehavior {
+                // role/mode 沿用 Go 版的语义：visitor 是主动打的一方
+                role: "sender".to_string(),
+                mode: 1,
+                // 给足一次 QUIC 握手的时间
+                read_timeout_ms: 10_000,
+                ..Default::default()
+            },
             ..Default::default()
         },
-        ..Default::default()
-    }));
+    );
 
-    // 6) 通知 provider：同样去 UDP 端口发 HELLO，之后由服务端牵线
+    // 7) 通知 provider：同样去 UDP 端口发 HELLO，之后由服务端牵线
     entry
         .client
-        .forward_to_client(FrpMessage::NatHoleClient(NatHoleClient {
-            transaction_id: m.transaction_id.clone(),
-            proxy_name: proxy_name.clone(),
-            sid,
-            // 私有 xtcp 路径没有中继工作连接可带 StartWorkConn 的来源地址；
-            // 用 visitor 控制连接的 peer 补上，provider 才能在 P2P 直连上写
-            // PROXY 头 / 插件 XFF（此前这两项在私有路径上整体缺失）。
-            src_addr: peer.ip().to_string(),
-            src_port: peer.port(),
-            ..Default::default()
-        }));
+        .forward_to_client(FrpMessage::NatHoleClient(provider_msg));
 
     debug!(proxy = %proxy_name, txn = %m.transaction_id, "已为 xtcp 会话生成 sid，通知双方打洞");
     Ok(())
@@ -966,26 +1000,62 @@ mod tests {
         "203.0.113.9:40001".parse().expect("测试 peer 地址")
     }
 
-    fn client(user: &str) -> Arc<ClientState> {
+    fn client_with_wire(
+        user: &str,
+        wire: nfrp_common::frp::WireVersion,
+        udp_large: bool,
+    ) -> (
+        Arc<ClientState>,
+        mpsc::UnboundedReceiver<crate::pool::CtrlCmd>,
+    ) {
         let (tx, rx) = mpsc::unbounded_channel::<crate::pool::CtrlCmd>();
-        std::mem::forget(rx);
         let (conn, backlog, proxy) = ServerLimits::default().per_client();
-        Arc::new(ClientState::new(
-            "run".into(),
-            "id".into(),
-            user.to_string(),
-            tx,
-            Duration::from_secs(60),
-            Duration::from_secs(10),
-            Default::default(),
-            false,
-            nfrp_common::frp::WireVersion::V1,
-            conn,
-            backlog,
-            0,
-            proxy,
-            "127.0.0.1".parse::<std::net::IpAddr>().unwrap(),
-        ))
+        (
+            Arc::new(ClientState::new(
+                "run".into(),
+                "id".into(),
+                user.to_string(),
+                tx,
+                Duration::from_secs(60),
+                Duration::from_secs(10),
+                nfrp_common::frp::msg::NfrpCaps {
+                    udp_large,
+                    ..Default::default()
+                },
+                false,
+                wire,
+                conn,
+                backlog,
+                0,
+                proxy,
+                "127.0.0.1".parse::<std::net::IpAddr>().unwrap(),
+            )),
+            rx,
+        )
+    }
+
+    fn client(user: &str) -> Arc<ClientState> {
+        let (client, rx) = client_with_wire(user, nfrp_common::frp::WireVersion::V1, false);
+        std::mem::forget(rx);
+        client
+    }
+
+    /// 用真实的对端 `FrpConn`（同一线协议与同一协商上限）验证一条下行消息
+    /// 确实能被 `send_msg` 写出 —— 这正是 `CtrlCmd::Send` 失败的判据。
+    async fn assert_control_msg_fits(
+        wire: nfrp_common::frp::WireVersion,
+        udp_large: bool,
+        msg: &FrpMessage,
+        what: &str,
+    ) {
+        let (local, _remote) = tokio::io::duplex(128 * 1024);
+        let mut conn = nfrp_common::frp::conn::FrpConn::new(Box::pin(local), wire);
+        if udp_large {
+            conn.set_udp_large(true);
+        }
+        conn.send_msg(msg)
+            .await
+            .unwrap_or_else(|e| panic!("{what}: 超限帧会导致 CtrlCmd::Send 断开控制循环：{e:#}"));
     }
 
     /// 构造一条 **时间戳新鲜** 的 `NatHoleVisitor`（签名由 `sk` 算出）。
@@ -2147,6 +2217,274 @@ mod tests {
         assert_eq!(hub.len(), 1, "双方 main 都已应答，但 linger 期内仍应保留");
         wait_hub_empty(&hub, Duration::from_secs(2)).await;
         task.abort();
+    }
+
+    /// Round 24 F1：任意长的 visitor `transaction_id` 不能再把 provider 的
+    /// `NatHoleClient` 撑过它的控制帧上限。
+    ///
+    /// 对 v1 默认（10,240）、v1 `udp_large`（66,060）、v2（65,534）三种 provider
+    /// 会话：20,000 字节的 transaction_id 在 NatHoleClient 中按对端上限保留或
+    /// 截短（截短后必须是原 ID 的前缀），visitor 自己的 NatHoleResp 则原样回显
+    /// 完整 ID。消息还必须能真正经对应版本的 `FrpConn::send_msg` 写出，验证的
+    /// 正是 `CtrlCmd::Send` 的失败判据。
+    #[tokio::test]
+    async fn round24_long_transaction_id_fits_each_provider_frame() {
+        use nfrp_common::frp::WireVersion;
+        let long_txn = "x".repeat(20_000);
+        for (wire, udp_large, limit, keeps_full_txn) in [
+            (WireVersion::V1, false, 10_240usize, false),
+            (WireVersion::V1, true, 66_060usize, true),
+            (WireVersion::V2, false, 65_534usize, true),
+        ] {
+            let registry = Arc::new(Registry::unlimited());
+            let (provider, mut prx) = client_with_wire("bob", wire, udp_large);
+            let (visitor, mut vrx) = client_with_wire("bob", WireVersion::V2, false);
+            registry
+                .visitors
+                .register(VisitorEntry {
+                    proxy_name: "p2p".into(),
+                    secret_key: "real-key".into(),
+                    allow_users: vec![],
+                    provider_user: "bob".into(),
+                    client: provider,
+                    proxy_type: "xtcp".into(),
+                })
+                .unwrap();
+            let hub = P2PHub::new();
+            registry.attach_p2p(hub.clone());
+
+            let mut m = nat_hole_visitor("p2p", "real-key");
+            m.transaction_id = long_txn.clone();
+            handle_nat_hole_visitor(&registry, &visitor, &m, test_peer())
+                .await
+                .expect("处理不应失败");
+
+            let vresp = match expect_msg(&mut vrx, "visitor 必须收到 NatHoleResp").await {
+                FrpMessage::NatHoleResp(r) => r,
+                other => panic!("visitor 收到的是别的消息：{other:?}"),
+            };
+            assert!(
+                vresp.error.is_empty(),
+                "成功响应不应带错误：{}",
+                vresp.error
+            );
+            assert!(!vresp.sid.is_empty());
+            assert_eq!(
+                vresp.transaction_id, long_txn,
+                "{wire:?}/udp_large={udp_large}: visitor 的 NatHoleResp 必须原样回显完整 transaction_id 供客户端配对"
+            );
+            let vbody = FrpMessage::NatHoleResp(vresp.clone())
+                .encode_body()
+                .unwrap();
+            assert!(
+                vbody.len() <= 65_534,
+                "v2 visitor 响应 {} 字节超限",
+                vbody.len()
+            );
+
+            let pmsg = expect_msg(&mut prx, "provider 必须收到 NatHoleClient").await;
+            let FrpMessage::NatHoleClient(c) = pmsg.clone() else {
+                panic!("provider 收到的是别的消息：{pmsg:?}");
+            };
+            assert_eq!(c.proxy_name, "p2p");
+            assert_eq!(c.sid, vresp.sid);
+            assert_eq!(c.src_addr, "203.0.113.9");
+            assert_eq!(c.src_port, 40001);
+            let body = FrpMessage::NatHoleClient(c.clone()).encode_body().unwrap();
+            assert!(
+                body.len() <= limit,
+                "{wire:?}/udp_large={udp_large}: NatHoleClient body {} 超过 provider 上限 {limit}",
+                body.len()
+            );
+            if keeps_full_txn {
+                assert_eq!(c.transaction_id, long_txn, "上限足以容纳完整 ID 时不应截断");
+            } else {
+                assert!(
+                    !c.transaction_id.is_empty() && c.transaction_id.len() < long_txn.len(),
+                    "v1 默认上限应按需截短过长的 transaction_id，实际 {} 字节",
+                    c.transaction_id.len()
+                );
+                assert!(
+                    long_txn.starts_with(&c.transaction_id),
+                    "截短后的 transaction_id 必须是原值的前缀"
+                );
+            }
+            assert_control_msg_fits(wire, udp_large, &pmsg, "长 transaction_id 的 NatHoleClient")
+                .await;
+            assert_eq!(hub.len(), 1, "合法请求仍应创建私有打洞会话");
+        }
+    }
+
+    /// Round 24 F1：v1 会话上“长但合法”（仍在 10,240 内）的 transaction_id
+    /// 仍原样往返：修复不能对正常官方 / NFRP ID 做无谓截断。
+    #[tokio::test]
+    async fn round24_v1_long_but_fitting_transaction_id_is_preserved() {
+        use nfrp_common::frp::WireVersion;
+        let registry = Arc::new(Registry::unlimited());
+        let (provider, mut prx) = client_with_wire("bob", WireVersion::V1, false);
+        let (visitor, mut vrx) = client_with_wire("bob", WireVersion::V1, false);
+        registry
+            .visitors
+            .register(VisitorEntry {
+                proxy_name: "p2p".into(),
+                secret_key: "real-key".into(),
+                allow_users: vec![],
+                provider_user: "bob".into(),
+                client: provider,
+                proxy_type: "xtcp".into(),
+            })
+            .unwrap();
+        let hub = P2PHub::new();
+        registry.attach_p2p(hub.clone());
+
+        let txn = "y".repeat(8_000);
+        let mut m = nat_hole_visitor("p2p", "real-key");
+        m.transaction_id = txn.clone();
+        handle_nat_hole_visitor(&registry, &visitor, &m, test_peer())
+            .await
+            .expect("处理不应失败");
+
+        let vresp = match expect_msg(&mut vrx, "visitor 必须收到 NatHoleResp").await {
+            FrpMessage::NatHoleResp(r) => r,
+            other => panic!("visitor 收到的是别的消息：{other:?}"),
+        };
+        assert!(vresp.error.is_empty(), "{}", vresp.error);
+        assert_eq!(
+            vresp.transaction_id, txn,
+            "10,240 内可容纳的 ID 必须原样回显"
+        );
+        assert!(
+            FrpMessage::NatHoleResp(vresp.clone())
+                .encode_body()
+                .unwrap()
+                .len()
+                <= 10_240
+        );
+
+        let pmsg = expect_msg(&mut prx, "provider 必须收到 NatHoleClient").await;
+        let FrpMessage::NatHoleClient(c) = pmsg.clone() else {
+            panic!("provider 收到的是别的消息：{pmsg:?}");
+        };
+        assert_eq!(c.transaction_id, txn, "放得下的长 ID 不应被截断");
+        assert_eq!(c.sid, vresp.sid);
+        assert!(
+            FrpMessage::NatHoleClient(c).encode_body().unwrap().len() <= 10_240,
+            "NatHoleClient 必须在 v1 上限内"
+        );
+        assert_control_msg_fits(
+            WireVersion::V1,
+            false,
+            &pmsg,
+            "v1 可容纳的长 transaction_id",
+        )
+        .await;
+    }
+
+    /// Round 24 F1：provider 帧还可能被超长 `proxy_name` 占满 —— 先按需截
+    /// transaction_id；仍放不下（连空 txn + 无可选字段都超过上限）就明确
+    /// 拒绝访客，不向 provider 下发超限 NatHoleClient，也不留下半条 hub 会话。
+    #[tokio::test]
+    async fn round24_huge_proxy_name_fits_or_refuses_before_notifying_provider() {
+        use nfrp_common::frp::WireVersion;
+
+        // (a) 9,800 字节的代理名 + 512 字节 txn：完整组合放不下 v1 默认上限，
+        //     但只截 transaction_id 就放得下 -> 仍通知 provider，body 不超限。
+        let name = "p".repeat(9_800);
+        let registry = Arc::new(Registry::unlimited());
+        let (provider, mut prx) = client_with_wire("bob", WireVersion::V1, false);
+        let (visitor, mut vrx) = client_with_wire("bob", WireVersion::V2, false);
+        registry
+            .visitors
+            .register(VisitorEntry {
+                proxy_name: name.clone(),
+                secret_key: "real-key".into(),
+                allow_users: vec![],
+                provider_user: "bob".into(),
+                client: provider,
+                proxy_type: "xtcp".into(),
+            })
+            .unwrap();
+        let hub = P2PHub::new();
+        registry.attach_p2p(hub.clone());
+        let mut m = nat_hole_visitor(&name, "real-key");
+        m.transaction_id = "z".repeat(512);
+        handle_nat_hole_visitor(&registry, &visitor, &m, test_peer())
+            .await
+            .expect("处理不应失败");
+
+        let vresp = match expect_msg(&mut vrx, "visitor 必须收到 NatHoleResp").await {
+            FrpMessage::NatHoleResp(r) => r,
+            other => panic!("visitor 收到的是别的消息：{other:?}"),
+        };
+        assert!(vresp.error.is_empty(), "{}", vresp.error);
+        assert_eq!(vresp.transaction_id, m.transaction_id);
+        let pmsg = expect_msg(&mut prx, "provider 必须收到 NatHoleClient").await;
+        let FrpMessage::NatHoleClient(c) = pmsg.clone() else {
+            panic!("provider 收到的是别的消息：{pmsg:?}");
+        };
+        assert_eq!(c.proxy_name, name, "proxy_name 是路由键，必须原样保留");
+        assert_eq!(c.sid, vresp.sid);
+        assert_eq!(
+            c.src_addr, "203.0.113.9",
+            "只截 txn 就能放下时保留可选来源地址"
+        );
+        let body = FrpMessage::NatHoleClient(c.clone()).encode_body().unwrap();
+        assert!(body.len() <= 10_240, "body {} 超 v1 上限", body.len());
+        assert!(
+            c.transaction_id.len() < 512 && m.transaction_id.starts_with(&c.transaction_id),
+            "放不下时必须截短 transaction_id（且保留前缀），实际 {} 字节",
+            c.transaction_id.len()
+        );
+        assert_control_msg_fits(WireVersion::V1, false, &pmsg, "超长 proxy_name + 长 txn").await;
+        assert_eq!(hub.len(), 1);
+
+        // (b) 10,400 字节的代理名：即使清空 transaction_id、丢掉 src 字段也放不下
+        //     10,240，只能回 error 让访客回退中继；不能写出超限帧。
+        let name = "q".repeat(10_400);
+        let registry = Arc::new(Registry::unlimited());
+        let (provider, mut prx) = client_with_wire("bob", WireVersion::V1, false);
+        let (visitor, mut vrx) = client_with_wire("bob", WireVersion::V2, false);
+        registry
+            .visitors
+            .register(VisitorEntry {
+                proxy_name: name.clone(),
+                secret_key: "real-key".into(),
+                allow_users: vec![],
+                provider_user: "bob".into(),
+                client: provider,
+                proxy_type: "xtcp".into(),
+            })
+            .unwrap();
+        let hub = P2PHub::new();
+        registry.attach_p2p(hub.clone());
+        let mut m = nat_hole_visitor(&name, "real-key");
+        m.transaction_id = "w".repeat(512);
+        handle_nat_hole_visitor(&registry, &visitor, &m, test_peer())
+            .await
+            .expect("处理不应失败");
+
+        let vresp = match expect_msg(&mut vrx, "visitor 必须收到错误 NatHoleResp").await {
+            FrpMessage::NatHoleResp(r) => r,
+            other => panic!("visitor 收到的是别的消息：{other:?}"),
+        };
+        assert!(
+            !vresp.error.is_empty(),
+            "放不下时必须明确拒绝并让访客回退中继"
+        );
+        assert!(vresp.sid.is_empty(), "被拒请求不能下发 sid");
+        let vbody = FrpMessage::NatHoleResp(vresp).encode_body().unwrap();
+        assert!(
+            vbody.len() <= 65_534,
+            "错误回包 {} 字节超 v2 上限",
+            vbody.len()
+        );
+        assert!(
+            matches!(prx.try_recv(), Err(mpsc::error::TryRecvError::Empty)),
+            "放不下时不能向 provider 下发超限 NatHoleClient"
+        );
+        assert_eq!(hub.len(), 0, "被拒请求不能留下 hub 会话");
+        assert_eq!(hub.pending_outcomes(), 0, "被拒请求不能遗留 outcome");
+        assert_eq!(registry.metrics().p2p_failed.get(), 1);
     }
 
     /// 从控制通道里取一条下行消息；不是 Send 就炸。
