@@ -6,7 +6,8 @@
 //! `Arc<ServerLink>`、run_id、`ProxyTable` 与健康检查器；任务之间不共享可变缓冲，
 //! 连接结束即释放。
 //! 不变量：服务端下发的 `proxy_name` 必须经 `resolve_uploaded_proxy` 剥前缀；
-//! 加密 / 压缩开启时 `leftover` 必须先拼回 work 流再包 `ProxyStream`。
+//! 握手残留 `leftover` 必须始终先拼回 work 流，再统一包 `ProxyStream` 与
+//! `ThrottledStream`（明文也要，否则会绕过限流）。
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -86,6 +87,41 @@ fn wrap_work_stream(stream: BoxStream, eff_enc: bool, eff_comp: bool, token: &st
     Box::pin(nfrp_common::frp::proxy_stream::ProxyStream::new(
         stream, key, eff_comp,
     ))
+}
+
+/// 把 `StartWorkConn` 的残留字节并回工作流，套上数据面加密 / 压缩与代理级
+/// 限流后，与内网连接双向转发。
+///
+/// `leftover` 是读 `StartWorkConn` 时随 16 KiB `fill()` 一起读进来的
+/// frps → frpc 字节，可能已经是密文 / 压缩流前缀。它**必须先拼回工作流**，
+/// 不能直接写给 `local_stream`：
+/// * 明文路径下直接写会绕过 `ThrottledStream`，client 模式 `bandwidthLimit`
+///   每条工作连接会少扣最多约 16 KiB（Round 21 common-throttle）；
+/// * 加密 / 压缩路径下直接写会把密文 / 压缩前缀当明文喂给内网服务。
+async fn relay_work_conn(
+    mut local_stream: BoxStream,
+    work: BoxStream,
+    leftover: Vec<u8>,
+    eff_enc: bool,
+    eff_comp: bool,
+    token: &str,
+    limiter: &Option<Arc<throttle::SharedLimiter>>,
+) -> std::io::Result<(u64, u64)> {
+    let work: BoxStream = if leftover.is_empty() {
+        work
+    } else {
+        Box::pin(nfrp_common::frp::stream::PrefixedStream::new(
+            leftover, work,
+        ))
+    };
+    // 包装顺序：PrefixedStream → ProxyStream → ThrottledStream（由
+    // `relay_throttled_shared` 套上）。限流在最外层，因此 leftover 也会在
+    // 被读出时进入同一个共享令牌桶。
+    let mut work = wrap_work_stream(work, eff_enc, eff_comp, token);
+    match limiter {
+        Some(lim) => throttle::relay_throttled_shared(local_stream, work, lim.clone()).await,
+        None => util::relay_between(&mut work, &mut local_stream).await,
+    }
 }
 
 /// 官方 NatHole 信令工作连接上等待 `NatHoleSid` 的上限。
@@ -508,35 +544,17 @@ async fn work_conn_flow(
         }
     }
 
-    // 加密/压缩时 leftover 必须进 ProxyStream，不能直接写给内网服务！
-    //
     // leftover 是读 StartWorkConn 时多读到的字节，它属于 **frps → frpc** 方向。
-    // 明文时它就是用户请求的开头，直接写给内网服务是对的；
-    // **但开了加密/压缩时它是密文/压缩流的前缀**，直接写会把内网服务
-    // 破坏成倒时间头（实测：本地 HTTP 服务报 "Exception occurred during
-    // processing of request"，然后不返回响应，客户端看到的就是超时）。
+    // 必须始终当作 work 流的前缀拼回去，交给 `relay_work_conn` 统一包
+    // `ProxyStream`（加密 / 压缩）和 `ThrottledStream`（带宽限流）：
+    //   * 明文时直接写给内网服务虽然字节正确，但会绕过限流 —— 旧实现因此让
+    //     每条工作连接的前 ~16 KiB 免费（Round 21 common-throttle）；
+    //   * 加密 / 压缩时它是密文 / 压缩流前缀，直接写会把内网服务破坏成乱码。
     //
-    // 正确做法：把 leftover 当作 work 流的**前缀**，先拼回去，再包 ProxyStream。
-    let need_wrap_early = eff_enc || eff_comp;
-    if !leftover.is_empty() && !need_wrap_early {
-        local_stream.write_all(&leftover).await?;
-    }
-    let work: nfrp_common::frp::stream::BoxStream = if need_wrap_early {
-        Box::pin(nfrp_common::frp::stream::PrefixedStream::new(
-            leftover, work,
-        ))
-    } else {
-        work
-    };
-
     // 数据面加密 / 压缩（官方 transport.useEncryption / useCompression）
-    //
-    // 位置很关键：包在**工作连接**这一侧（`work` = 到 frps 的那条连接），
-    // 内网服务那一侧（`local_stream`）保持明文 —— 与官方 `wrapWorkConn` 的
-    // 包装方向一致。
-    //
-    // 不配时**一个字节都不多走**：`need_wrap_early` 为假直接走原路径，
-    // 行为与之前完全一致。
+    // 包在**工作连接**这一侧（`work` = 到 frps 的那条连接），内网服务那一侧
+    // （`local_stream`）保持明文 —— 与官方 `wrapWorkConn` 的包装方向一致。
+    // 不配时一个字节都不多走：`wrap_work_stream` 原样返回。
     // 官方语义：客户端级 `[transport]` 开关 + NFRP 的代理级开关，取或。
     if eff_enc || eff_comp {
         debug!(
@@ -546,7 +564,6 @@ async fn work_conn_flow(
             "数据面已启用加密/压缩"
         );
     }
-    let work = wrap_work_stream(work, eff_enc, eff_comp, link.cfg.effective_token());
 
     // 带宽限流：只有 `bandwidthLimitMode` 不是 `server` 时由 frpc 执行。
     // 官方语义（client/proxy/proxy.go）：
@@ -555,22 +572,26 @@ async fn work_conn_flow(
     //
     // limiter 挂在 `ProxyTable` 的条目上（每代理一个 Arc），这里不能再按连接
     // 新建；`bandwidth_limiter` 已经按 mode 过滤，server 模式为 None。
-    let r = match &limiter {
-        Some(lim) => {
-            debug!(
-                proxy = %start.proxy_name,
-                limit = lim.rate(),
-                "按 {} 字节/秒限速",
-                lim.rate()
-            );
-            // 工作连接一侧（`work`，含加密/压缩包装）被套上共享令牌桶。
-            throttle::relay_throttled_shared(local_stream, work, lim.clone()).await
-        }
-        None => {
-            let mut work = work;
-            util::relay_between(&mut work, &mut local_stream).await
-        }
-    };
+    if let Some(lim) = &limiter {
+        debug!(
+            proxy = %start.proxy_name,
+            limit = lim.rate(),
+            "按 {} 字节/秒限速",
+            lim.rate()
+        );
+    }
+    // 工作连接一侧（`work`，已含 leftover、加密/压缩包装）由 helper 套上共享
+    // 令牌桶；无论明文还是加密/压缩，leftover 都从 `ThrottledStream` 读出。
+    let r = relay_work_conn(
+        Box::pin(local_stream),
+        work,
+        leftover,
+        eff_enc,
+        eff_comp,
+        link.cfg.effective_token(),
+        &limiter,
+    )
+    .await;
     if let Err(e) = r {
         debug!(proxy = %start.proxy_name, "转发中断：{e}");
     }
@@ -870,6 +891,203 @@ mod tests {
             elapsed >= Duration::from_millis(300),
             "40KB/s 读 20KB 应等待约 0.5 秒，实际 {elapsed:?} —— 限流没生效？"
         );
+    }
+
+    /// Round 21 common-throttle：构造一条与真实 frps 相同的「`StartWorkConn`
+    /// 与首段业务数据粘在同一个 TCP 读里」的工作连接，返回
+    /// `client_work_conn_with` 交出的 `(work, leftover)`。
+    ///
+    /// `eff_enc` / `eff_comp` 开启时，`StartWorkConn` 之后的数据用与服务端相同
+    /// 的 `ProxyStream` 包装（加密密钥由 token 派生），这样 `leftover` 就是
+    /// 线上真实的密文 / 压缩前缀。
+    struct WriteOnly<W>(W);
+
+    impl<W: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for WriteOnly<W> {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            std::pin::Pin::new(&mut self.0).poll_write(cx, buf)
+        }
+
+        fn poll_flush(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.0).poll_flush(cx)
+        }
+
+        fn poll_shutdown(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.0).poll_shutdown(cx)
+        }
+    }
+
+    impl<W: Unpin> tokio::io::AsyncRead for WriteOnly<W> {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            _buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    async fn coalesced_start_work_conn(
+        eff_enc: bool,
+        eff_comp: bool,
+        payload: &[u8],
+    ) -> (BoxStream, Vec<u8>) {
+        const TOKEN: &str = "leftover-throttle-token";
+        let start = FrpMessage::StartWorkConn(StartWorkConn {
+            proxy_name: "alice.tcp".into(),
+            ..Default::default()
+        });
+        let body = start.encode_body().expect("StartWorkConn 可序列化");
+        let type_byte = v1::type_byte(start.type_id()).expect("v1 有 StartWorkConn 类型字节");
+        let frame = v1::encode_msg(type_byte, &body);
+
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let (mut server_read, mut server_write) = tokio::io::split(server_io);
+        // 在开始客户端握手之前一次性写入 `StartWorkConn` + 紧随的数据，然后
+        // 只关闭服务端写端：`FrpConn::fill()` 的单次 16 KiB 读仍会同时拿到
+        // 两者并随后看到 EOF（真实 frps 的半关闭语义）。
+        server_write.write_all(&frame).await.unwrap();
+        if eff_enc || eff_comp {
+            let key = eff_enc.then(|| v1::derive_key(TOKEN.as_bytes()));
+            let mut proxy = nfrp_common::frp::proxy_stream::ProxyStream::new(
+                WriteOnly(server_write),
+                key,
+                eff_comp,
+            );
+            proxy.write_all(payload).await.unwrap();
+            proxy.flush().await.unwrap();
+            proxy.shutdown().await.unwrap();
+            drop(proxy);
+        } else {
+            server_write.write_all(payload).await.unwrap();
+            server_write.shutdown().await.unwrap();
+            drop(server_write);
+        }
+        // 服务端读端必须活到客户端把 `NewWorkConn` 写完：提前关闭会让客户端
+        // 握手写端报 broken pipe。用后台任务把它读干，客户端关闭写端后自然退出。
+        let drain = tokio::spawn(async move {
+            let mut scratch = [0u8; 256];
+            loop {
+                match server_read.read(&mut scratch).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+            }
+        });
+
+        let (work, leftover, _start) = conn::client_work_conn_with(
+            Box::pin(client_io),
+            WireVersion::V1,
+            "run-bw-leftover",
+            &nfrp_common::security::Credential::Token(TOKEN.to_string()),
+            0,
+            None,
+            v1::DEFAULT_MAX_MSG_LENGTH,
+        )
+        .await
+        .expect("合并写入的 StartWorkConn 握手应成功");
+        drop(drain);
+        (work, leftover)
+    }
+
+    /// Round 21 common-throttle：`StartWorkConn` 与首段业务字节粘在同一个
+    /// `FrpConn::fill()` 读里时，明文路径的 `leftover` 也必须经过
+    /// `ThrottledStream`，不能在限流器安装前直接写给内网服务（旧实现会让
+    /// 每条工作连接前 ~16 KiB 免费）。加密 / 压缩路径同时验证字节完整，
+    /// 并确认 `leftover` 作为密文 / 压缩前缀也被计费。
+    #[tokio::test]
+    async fn 合并到达的_leftover_也经过限流_明文与加密压缩() {
+        const RATE: u64 = 4096;
+        const PAYLOAD_LEN: usize = 8192;
+        // xorshift 伪随机字节：不可压缩，保证加密 / 压缩后的线上 leftover
+        // 仍大于一个限流窗口，且内容校验能发现任何错位。
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let payload: Vec<u8> = (0..PAYLOAD_LEN)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state >> 24) as u8
+            })
+            .collect();
+
+        for (eff_enc, eff_comp) in [(false, false), (true, false), (false, true), (true, true)] {
+            let (work, leftover) = coalesced_start_work_conn(eff_enc, eff_comp, &payload).await;
+            assert!(
+                !leftover.is_empty(),
+                "enc={eff_enc} comp={eff_comp}: 合并写的首段数据应进入 leftover"
+            );
+            if !eff_enc && !eff_comp {
+                assert_eq!(leftover, payload, "明文 leftover 应原样等于业务首段");
+            } else {
+                assert_ne!(leftover, payload, "加密/压缩后 leftover 应是线上编码字节");
+            }
+
+            let (local_frp, mut local_peer) = tokio::io::duplex(64 * 1024);
+            let reader = tokio::spawn(async move {
+                let mut buf = vec![0u8; 64 * 1024];
+                let mut got = Vec::new();
+                let mut chunks = Vec::new();
+                loop {
+                    let n = local_peer.read(&mut buf).await.unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    chunks.push(n);
+                    got.extend_from_slice(&buf[..n]);
+                }
+                (got, chunks)
+            });
+
+            let limiter = Some(Arc::new(throttle::SharedLimiter::new(RATE)));
+            let started = tokio::time::Instant::now();
+            let relayed = tokio::time::timeout(
+                Duration::from_secs(10),
+                relay_work_conn(
+                    Box::pin(local_frp),
+                    work,
+                    leftover.clone(),
+                    eff_enc,
+                    eff_comp,
+                    "leftover-throttle-token",
+                    &limiter,
+                ),
+            )
+            .await
+            .expect("限流转发不应挂住")
+            .expect("限流转发不应出错");
+            let elapsed = started.elapsed();
+            let (got, chunks) = reader.await.unwrap();
+
+            assert_eq!(
+                got, payload,
+                "enc={eff_enc} comp={eff_comp}: leftover 之后的数据必须完整还原"
+            );
+            assert_eq!(
+                relayed,
+                (0, PAYLOAD_LEN as u64),
+                "enc={eff_enc} comp={eff_comp}: 只有 frps→local 方向有数据"
+            );
+            if !eff_enc && !eff_comp {
+                assert!(
+                    chunks.iter().all(|&n| n <= RATE as usize),
+                    "明文每次读都不能超过一个限流窗口（rate={RATE}），实际 chunks={chunks:?}"
+                );
+            }
+            assert!(
+                elapsed >= Duration::from_millis(700),
+                "enc={eff_enc} comp={eff_comp}: leftover 必须被计费；8 KiB @ {RATE} B/s 应等待约 2 s（旧明文直写只需 <0.3 s），实际 {elapsed:?}, chunks={chunks:?}"
+            );
+        }
     }
 
     /// 工作连接（中继）的数据面加密 / 压缩用**控制通道 token** 派生密钥（官方
