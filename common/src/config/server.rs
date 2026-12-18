@@ -66,7 +66,6 @@ where
 /// `addr + path?version=0.1.0&op=...` 发一个 JSON POST，插件可以拒绝
 /// （`reject`）或改写（`unchange = false`）请求内容。
 #[derive(Clone, Serialize, Deserialize, Default)]
-#[serde(deny_unknown_fields)]
 pub struct HttpPluginConfig {
     /// 插件名，只用于日志与排障。
     #[serde(default)]
@@ -104,7 +103,6 @@ impl std::fmt::Debug for HttpPluginConfig {
 ///
 /// `bind_port > 0` 才启用；其余字段与官方同名。
 #[derive(Clone, Serialize, Deserialize, Default)]
-#[serde(deny_unknown_fields)]
 pub struct SshTunnelGatewayConfig {
     #[serde(default, rename = "bindPort", alias = "bind_port")]
     pub bind_port: u16,
@@ -199,10 +197,27 @@ pub struct ServerConfig {
     #[serde(default)]
     pub token: String,
 
-    /// 心跳超时（秒）：超过该时间没收到客户端任何消息则断开控制连接。
+    /// token 是否由启动期 CLI `-t/--token` 覆盖（运行期标记，不来自配置文件）。
     ///
-    /// 有符号：官方 `ServerTransportConfig.Complete()` 允许写负数关闭超时
-    /// （`0` 表示回落到默认 90）。解析时由 [`Self::complete`] 归一。
+    /// `apply_server_cli_flags` 会把 CLI token 同时写进 `token` 与
+    /// `auth.token`。官方写法 `[auth] token = ...` 经 `normalize_server` 的
+    /// `hoist` 之后同样会同时落在两处，所以单看字段形状无法区分「CLI 覆盖」
+    /// 与「文件里的静态 token」。热重载持有的是启动后的 live 快照，需要这个
+    /// 标记才能精确判断 token 是否被启动期固定，避免把未改配置误报为
+    /// `token` / `auth` 需重启（Round 25）。
+    ///
+    /// `#[serde(skip)]`：只用于运行期比较，不进配置文件、不参与序列化；解析
+    /// 得到的配置与 `ServerConfig::default()` 都是 `false`。热重载的 live
+    /// 快照从当前配置克隆，因此会保留该标记。
+    #[serde(skip)]
+    pub token_from_cli: bool,
+
+    /// 心跳超时（秒）：超过该时间没收到客户端 `Ping` 则断开控制连接。
+    ///
+    /// 有符号：官方 `ServerTransportConfig.Complete()` 允许写负数关闭超时；
+    /// `0` 按 `tcpMux` 回落默认值（`tcpMux = true` 时 `-1`，否则 `90`）。
+    /// 显式正数**不受 `tcpMux` 影响**，控制循环始终按它判定超时。
+    /// 解析时由 [`Self::complete`] 归一。
     #[serde(default)]
     pub heartbeat_timeout: i64,
 
@@ -887,10 +902,16 @@ impl ServerConfig {
         if self.log_level.is_empty() {
             self.log_level = default_log_level();
         }
-        // 官方 `ServerTransportConfig.Complete()`：0 / 缺省 = 90；负数保留为
-        // “关闭超时”（`tcpMux = true` 时控制面本来也跳过心跳超时检查）。
+        // 官方 `ServerTransportConfig.Complete()`（`pkg/config/v1/server.go:189-193`）：
+        // `tcpMux = true` 时 0 / 缺省回落 `-1`（应用层心跳缺省关闭），
+        // `tcpMux = false` 时回落 90；显式正数 / 负数原样保留。
+        // 显式正数在 `tcpMux = true` 下同样由控制循环强制执行。
         if self.heartbeat_timeout == 0 {
-            self.heartbeat_timeout = default_heartbeat_timeout();
+            self.heartbeat_timeout = if self.tcp_mux {
+                -1
+            } else {
+                default_heartbeat_timeout()
+            };
         }
     }
 
@@ -1163,7 +1184,11 @@ impl Default for ServerConfig {
             control_port: default_control_port(),
             work_port: default_work_port(),
             token: String::new(),
-            heartbeat_timeout: default_heartbeat_timeout(),
+            // 只有 main 的 apply_server_cli_flags 在真正给了 `-t` 后才置 true。
+            token_from_cli: false,
+            // 官方无配置文件（flags-only）时 tcpMux 缺省 true、heartbeatTimeout
+            // 经 `Complete()` 回落 `-1`；`Default` 与之一致。
+            heartbeat_timeout: -1,
             work_conn_idle_timeout: default_work_conn_idle_timeout(),
             user_conn_timeout: default_user_conn_timeout(),
             max_pool_count: 0,

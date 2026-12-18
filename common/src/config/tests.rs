@@ -1993,11 +1993,60 @@ fn 心跳字段_零值默认与负数按官方_complete_归一() {
     .expect("官方明确支持负数关闭心跳");
     assert_eq!((c.heartbeat_interval, c.heartbeat_timeout), (-1, -1));
 
-    // 服务端官方字段同样允许负数（`Set negative value to disable it`）。
+    // 服务端官方字段同样允许负数（`Set negative value to disable it`）；`0`
+    // 按 `tcpMux` 归一：默认 `tcpMux = true` ⇒ `-1`（官方 Complete），
+    // `tcpMux = false` ⇒ 90。
     let s = parse_server_toml("bindPort = 7000\ntransport.heartbeatTimeout = -1\n").unwrap();
     assert_eq!(s.heartbeat_timeout, -1);
     let s = parse_server_toml("bindPort = 7000\ntransport.heartbeatTimeout = 0\n").unwrap();
-    assert_eq!(s.heartbeat_timeout, 90);
+    assert_eq!(s.heartbeat_timeout, -1, "tcpMux 默认 true 时 0 回落 -1");
+    let s = parse_server_toml(
+        "bindPort = 7000\ntransport.tcpMux = false\ntransport.heartbeatTimeout = 0\n",
+    )
+    .unwrap();
+    assert_eq!(s.heartbeat_timeout, 90, "tcpMux=false 时 0 回落 90");
+}
+
+/// Round 25 config-auth F2：服务端 `heartbeatTimeout` 的缺省 / 显式值按官方
+/// `ServerTransportConfig.Complete()` 归一 —— `tcpMux = true`（默认）时缺省
+/// `-1`，`tcpMux = false` 时缺省 90；显式正数在两种 tcpMux 下都原样保留
+/// （运行时由控制循环独立于 tcpMux 强制执行）。
+#[test]
+fn 服务端心跳缺省按_tcp_mux_归一且显式正数保留() {
+    let s = parse_server_toml("bindPort = 7000\n").unwrap();
+    assert_eq!(s.heartbeat_timeout, -1, "tcpMux 默认 true 时缺省应为 -1");
+    assert!(s.tcp_mux);
+
+    let s = parse_server_toml("bindPort = 7000\ntransport.tcpMux = false\n").unwrap();
+    assert_eq!(s.heartbeat_timeout, 90, "tcpMux=false 时缺省应回落到 90");
+    assert!(!s.tcp_mux);
+
+    for (text, want) in [
+        ("bindPort = 7000\ntransport.heartbeatTimeout = 2\n", 2),
+        (
+            "bindPort = 7000\ntransport.tcpMux = false\ntransport.heartbeatTimeout = 2\n",
+            2,
+        ),
+        ("bindPort = 7000\ntransport.heartbeatTimeout = 0\n", -1),
+        (
+            "bindPort = 7000\ntransport.tcpMux = false\ntransport.heartbeatTimeout = 0\n",
+            90,
+        ),
+        ("bindPort = 7000\ntransport.heartbeatTimeout = -1\n", -1),
+        (
+            "bindPort = 7000\ntransport.tcpMux = false\ntransport.heartbeatTimeout = -5\n",
+            -5,
+        ),
+    ] {
+        let s = parse_server_toml(text).unwrap_or_else(|e| panic!("{text}: {e:#}"));
+        assert_eq!(s.heartbeat_timeout, want, "{text}");
+    }
+
+    assert_eq!(
+        ServerConfig::default().heartbeat_timeout,
+        -1,
+        "Default 应与官方 flags-only / 默认配置（tcpMux=true）一致"
+    );
 }
 
 /// 官方 `validateTransportConfig`：`transport.protocol` 只认五种，且空串按
