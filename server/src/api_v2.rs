@@ -24,7 +24,12 @@ use std::{collections::BTreeMap, sync::Arc};
 
 use nfrp_common::config::{ProxyConfig, ServerConfig};
 
-use crate::{admin, audit::AuditFilter, observability::encode_json, registry::Registry};
+use crate::{
+    admin,
+    audit::AuditFilter,
+    observability::encode_json,
+    registry::{PortProtocol, Registry},
+};
 
 /// 所有 v2 路径的前缀。
 pub const PREFIX: &str = "/api/v2";
@@ -306,7 +311,7 @@ async fn dispatch(
         ("GET", "/clients") => clients_response(registry, q),
         ("GET", "/proxies") => proxies_response(registry, q),
         ("GET", "/visitors") => visitors_response(registry, q),
-        ("GET", "/ports") => Ok(ports_response(registry)),
+        ("GET", "/ports") => ports_response(registry, q),
         ("GET", "/audit") => audit_response(registry, q),
         ("POST", "/proxies/add") => add_proxy_response(registry, cfg, body).await,
         ("POST", "/proxies/remove") => remove_proxy_response(registry, body).await,
@@ -465,7 +470,7 @@ fn clients_response(registry: &Registry, q: &Query) -> Result<Response, ApiError
 ///
 /// # 问题
 ///
-/// `/clients`、`/proxies`、`/visitors`、`/audit` 原先在**不传 `user` 时返回全平台数据**：
+/// `/clients`、`/proxies`、`/visitors`、`/ports`、`/audit` 原先在**不传 `user` 时返回全平台数据**：
 ///
 /// ```text
 /// .filter(|c| user.is_empty() || c.user == user)   // user 为空 ⇒ 全部放行
@@ -609,29 +614,161 @@ fn visitors_response(registry: &Registry, q: &Query) -> Result<Response, ApiErro
     ))
 }
 
-fn ports_response(registry: &Registry) -> Response {
+/// 一个端口后端所属的客户端身份，用于把 `backends` 与 `/clients`、`/proxies` 对齐。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BackendOwner {
+    client_id: String,
+    run_id: String,
+    user: String,
+}
+
+/// `/ports` 的单条后端记录。
+///
+/// `client_id` / `run_id` / `user` 允许为 `None`：无法唯一确认归属时宁可为
+/// `null`，也不能把代理名或别的客户端 id 硬塞进来。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PortBackend {
+    proxy_name: String,
+    client_id: Option<String>,
+    run_id: Option<String>,
+    user: Option<String>,
+    load: usize,
+}
+
+/// 在线客户端的 `proxy_name -> 归属` 索引（同一 wire 名可能被多个客户端注册）。
+fn proxy_owners(registry: &Registry) -> BTreeMap<String, Vec<BackendOwner>> {
+    let mut owners: BTreeMap<String, Vec<BackendOwner>> = BTreeMap::new();
+    for c in registry.clients() {
+        for name in &c.proxies {
+            owners.entry(name.clone()).or_default().push(BackendOwner {
+                client_id: c.client_id.clone(),
+                run_id: c.run_id.clone(),
+                user: c.user.clone(),
+            });
+        }
+    }
+    owners
+}
+
+/// 解析一个端口组里各后端的真实客户端身份。
+///
+/// `backend_loads` 只回 `(proxy_name, load)`，真实 `client_id` 在端口组成员的
+/// `ClientState` 上。正常情况下用 `clients()` 的 `proxy_name` 索引做唯一 join；
+/// 单成员端口以及“同一 wire 名被多个客户端注册”的歧义项，再通过 `pick` 取回
+/// 端口组里真正的成员来补全。`pick` 只读选中并推进组内轮询游标，不增加在途计数。
+fn resolve_port_backends(
+    registry: &Registry,
+    proto: PortProtocol,
+    port: u16,
+    owners: &BTreeMap<String, Vec<BackendOwner>>,
+) -> Vec<PortBackend> {
+    let loads = registry.backend_loads(proto, port);
+    let single = loads.len() == 1;
+    let mut out: Vec<PortBackend> = loads
+        .into_iter()
+        .map(|(proxy_name, load)| {
+            let owner = match owners.get(&proxy_name).map(Vec::as_slice) {
+                Some([only]) => Some(only.clone()),
+                _ => None,
+            };
+            PortBackend {
+                proxy_name,
+                client_id: owner.as_ref().map(|o| o.client_id.clone()),
+                run_id: owner.as_ref().map(|o| o.run_id.clone()),
+                user: owner.as_ref().map(|o| o.user.clone()),
+                load,
+            }
+        })
+        .collect();
+
+    // 单成员端口用 `pick` 精确覆盖（即使该客户端不在 `clients()` 里，例如
+    // NLink 暂停续传窗口）；多成员里未能唯一 join 的项也用它补全。
+    let mut attempts = if single { 1 } else { out.len() };
+    while attempts > 0 && (single || out.iter().any(|b| b.client_id.is_none())) {
+        attempts -= 1;
+        let Some(picked) = registry.pick(proto, port) else {
+            break;
+        };
+        let picked_load = picked.inflight();
+        let pending_same_name = out
+            .iter()
+            .filter(|b| b.client_id.is_none() && b.proxy_name == picked.proxy_name)
+            .count();
+        let slot = if single || pending_same_name == 1 {
+            out.iter_mut()
+                .find(|b| (single || b.client_id.is_none()) && b.proxy_name == picked.proxy_name)
+        } else {
+            out.iter_mut().find(|b| {
+                b.client_id.is_none() && b.proxy_name == picked.proxy_name && b.load == picked_load
+            })
+        };
+        if let Some(slot) = slot {
+            slot.client_id = Some(picked.client.client_id.clone());
+            slot.run_id = Some(picked.client.run_id());
+            slot.user = Some(picked.client.user.clone());
+        }
+    }
+    out
+}
+
+fn ports_response(registry: &Registry, q: &Query) -> Result<Response, ApiError> {
+    // 端口列表会带出完整 wire 代理名（含 user 前缀）、真实 client_id / run_id /
+    // user 与公网端口 ⇒ 与 /proxies 一样，全量枚举必须显式 ?all=1 或带过滤条件。
+    require_explicit_enumeration(q, "/api/v2/ports")?;
+    let user = q.get("user").map(String::as_str).unwrap_or("");
+    let client = q.get("client").map(String::as_str).unwrap_or("");
+    let needle = q
+        .get("q")
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    let owners = proxy_owners(registry);
+
     let ports: Vec<serde_json::Value> = registry
         .reserved_port_bindings()
         .into_iter()
-        .map(|(proto, p)| {
+        .filter_map(|(proto, p)| {
             // 同 group 的几个代理会共享一个端口，`backends` 就是它们 ——
-            // 面板上"这个端口后面挂着谁"全靠它。TCP / UDP 端口空间独立，
+            // 面板上“这个端口后面挂着谁”全靠它。TCP / UDP 端口空间独立，
             // 同一个数字端口可能各有一条记录，因此必须带上 protocol。
-            let backends: Vec<serde_json::Value> = registry
-                .backend_loads(proto, p)
-                .into_iter()
-                .map(
-                    |(client_id, load)| serde_json::json!({ "client_id": client_id, "load": load }),
-                )
-                .collect();
-            serde_json::json!({
-                "port": p,
-                "protocol": proto.as_str(),
-                "backends": backends,
+            //
+            // 每条 backend 同时给出：
+            // * `proxy_name`：线上全名（带 user 前缀，等于 `/proxies` 的 `name`）；
+            // * `client_id` / `run_id` / `user`：真实客户端身份，可与 `/clients`、
+            //   `/proxies` 的同名字段直接 join。
+            //
+            // 过滤条件与 /proxies 相同（user / client / q）；被过滤的端口只回
+            // 命中的 backend，全部不命中时整个端口不出现。
+            let backends: Vec<serde_json::Value> =
+                resolve_port_backends(registry, proto, p, &owners)
+                    .into_iter()
+                    .filter(|b| {
+                        (user.is_empty() || b.user.as_deref() == Some(user))
+                            && (client.is_empty()
+                                || b.run_id.as_deref() == Some(client)
+                                || b.client_id.as_deref() == Some(client))
+                            && (needle.is_empty()
+                                || b.proxy_name.to_ascii_lowercase().contains(&needle))
+                    })
+                    .map(|b| {
+                        serde_json::json!({
+                            "proxy_name": b.proxy_name,
+                            "client_id": b.client_id,
+                            "run_id": b.run_id,
+                            "user": b.user,
+                            "load": b.load,
+                        })
+                    })
+                    .collect();
+            (!backends.is_empty()).then(|| {
+                serde_json::json!({
+                    "port": p,
+                    "protocol": proto.as_str(),
+                    "backends": backends,
+                })
             })
         })
         .collect();
-    data_response(serde_json::Value::Array(ports))
+    Ok(data_response(serde_json::Value::Array(ports)))
 }
 
 fn audit_response(registry: &Registry, q: &Query) -> Result<Response, ApiError> {
@@ -772,6 +909,8 @@ async fn kick_response(registry: &Arc<Registry>, body: &str) -> Result<Response,
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pool::ClientState;
+    use crate::registry::ServerLimits;
     use crate::vhost::VhostTable;
 
     fn reg() -> Arc<Registry> {
@@ -780,6 +919,58 @@ mod tests {
 
     fn cfg() -> Arc<ServerConfig> {
         Arc::new(ServerConfig::default())
+    }
+
+    /// 造一个只用于 API 单测的客户端（不建立真实控制连接）。
+    fn make_client(user: &str, client_id: &str, run_id: &str) -> Arc<ClientState> {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<crate::CtrlCmd>();
+        std::mem::forget(rx);
+        let (conn, backlog, proxy) = ServerLimits::default().per_client();
+        Arc::new(ClientState::new(
+            run_id.into(),
+            client_id.into(),
+            user.into(),
+            tx,
+            std::time::Duration::from_secs(60),
+            std::time::Duration::from_secs(10),
+            Default::default(),
+            false,
+            nfrp_common::frp::WireVersion::V1,
+            conn,
+            backlog,
+            0,
+            proxy,
+            "127.0.0.1".parse::<std::net::IpAddr>().unwrap(),
+        ))
+    }
+
+    /// 登记一个在线客户端，并把它的一条代理挂到真实的 `Registry` 端口表上。
+    #[allow(clippy::too_many_arguments)]
+    fn register_port(
+        reg: &Registry,
+        user: &str,
+        client_id: &str,
+        run_id: &str,
+        proxy_name: &str,
+        proto: PortProtocol,
+        port: u16,
+        group: &str,
+    ) -> Arc<ClientState> {
+        let c = make_client(user, client_id, run_id);
+        let slot = reg.insert(c.clone()).expect("登记客户端");
+        c.set_limit_guard(Some(slot));
+        let permit = c.reserve_proxy().expect("还有代理名额");
+        c.add_proxy(proxy_name.to_string(), Some(port), permit);
+        reg.reserve_port(proto, port, group, "", proxy_name, c.clone())
+            .expect("占用端口");
+        c
+    }
+
+    async fn ports_data(reg: &Arc<Registry>, query: &str) -> (u16, serde_json::Value) {
+        let r = route(reg, &cfg(), "GET", "/api/v2/ports", query, "")
+            .await
+            .expect("v2 路径");
+        (r.status, body_of(&r))
     }
 
     fn body_of(r: &Response) -> serde_json::Value {
@@ -1030,6 +1221,7 @@ mod tests {
             "/api/v2/clients",
             "/api/v2/proxies",
             "/api/v2/visitors",
+            "/api/v2/ports",
             "/api/v2/audit",
         ] {
             // 不带任何参数 ⇒ 必须 400，并告诉调用方怎么显式确认
@@ -1062,8 +1254,9 @@ mod tests {
             assert_eq!(r.status, 400, "{path} 的 ?user= 为空时仍需显式确认");
         }
 
-        // `/status` 与 `/version` 只回聚合计数 ⇒ **不适用**该门槛
-        for path in ["/api/v2/status", "/api/v2/version", "/api/v2/ports"] {
+        // `/status` 与 `/version` 只回聚合计数 ⇒ **不适用**该门槛；
+        // `/ports` 会带出 wire 代理名与真实客户端标识，因此已并入上面的门槛循环。
+        for path in ["/api/v2/status", "/api/v2/version"] {
             let r = route(&reg(), &cfg(), "GET", path, "", "")
                 .await
                 .expect("v2 路径");
@@ -1165,13 +1358,317 @@ mod tests {
         assert_eq!(body_of(&r)["data"]["api"], "v2");
     }
 
+    /// `/ports` 也应要求显式 `?all=1`：它带出 wire 代理名、client_id、user 和端口。
     #[tokio::test]
-    async fn 端口列表可枚举() {
-        let r = route(&reg(), &cfg(), "GET", "/api/v2/ports", "", "")
-            .await
-            .expect("v2 路径");
-        let v = body_of(&r);
+    async fn 端口列表需显式枚举() {
+        let reg = reg();
+        let (status, v) = ports_data(&reg, "").await;
+        assert_eq!(status, 400);
+        let msg = v["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        assert!(msg.contains("all=1"), "提示要点明 ?all=1：{msg}");
+
+        let (status, v) = ports_data(&reg, "?all=1").await;
+        assert_eq!(status, 200);
         assert!(v["data"].is_array());
+    }
+
+    /// `/ports` 的 `backends` 必须给出真实 `client_id`（不是 wire 代理名），
+    /// 并带 `proxy_name` / `run_id` / `user`，能与 `/proxies`、`/clients` 直接 join。
+    #[tokio::test]
+    async fn 端口后端返回真实客户端标识且可连接其他读接口() {
+        let reg = reg();
+        register_port(
+            &reg,
+            "alice",
+            "client-alice",
+            "run-alice",
+            "alice.web",
+            PortProtocol::Tcp,
+            6000,
+            "",
+        );
+        register_port(
+            &reg,
+            "bob",
+            "client-bob",
+            "run-bob",
+            "bob.api",
+            PortProtocol::Tcp,
+            6001,
+            "",
+        );
+        // 同 group 的两个成员共享 6002；各自有独立的 client_id / run_id / 代理名。
+        register_port(
+            &reg,
+            "alice",
+            "client-alice-a",
+            "run-alice-a",
+            "alice.web-a",
+            PortProtocol::Tcp,
+            6002,
+            "web",
+        );
+        register_port(
+            &reg,
+            "alice",
+            "client-alice-b",
+            "run-alice-b",
+            "alice.web-b",
+            PortProtocol::Tcp,
+            6002,
+            "web",
+        );
+
+        let (status, v) = ports_data(&reg, "?all=1").await;
+        assert_eq!(status, 200);
+        let ports = v["data"].as_array().unwrap().clone();
+        assert_eq!(ports.len(), 3, "6000、6001 与共享的 6002 各一条：{ports:?}");
+
+        let port = |n: u64| {
+            ports
+                .iter()
+                .find(|p| p["port"] == n)
+                .unwrap_or_else(|| panic!("缺端口 {n}: {ports:?}"))
+        };
+        let solo = &port(6000)["backends"][0];
+        assert_eq!(solo["proxy_name"], "alice.web");
+        assert_eq!(
+            solo["client_id"], "client-alice",
+            "不能把 wire 代理名当成 client_id"
+        );
+        assert_eq!(solo["run_id"], "run-alice");
+        assert_eq!(solo["user"], "alice");
+        assert_eq!(solo["load"], 0);
+        assert_eq!(port(6001)["backends"][0]["client_id"], "client-bob");
+
+        let group = port(6002)["backends"].as_array().unwrap();
+        assert_eq!(group.len(), 2);
+        let mut got: Vec<(&str, &str, &str, &str)> = group
+            .iter()
+            .map(|b| {
+                (
+                    b["proxy_name"].as_str().unwrap(),
+                    b["client_id"].as_str().unwrap(),
+                    b["run_id"].as_str().unwrap(),
+                    b["user"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        got.sort_unstable();
+        assert_eq!(
+            got,
+            vec![
+                ("alice.web-a", "client-alice-a", "run-alice-a", "alice"),
+                ("alice.web-b", "client-alice-b", "run-alice-b", "alice"),
+            ]
+        );
+
+        // 每个 backend 的 (proxy_name, client_id, run_id, user) 都应能在
+        // /proxies 与 /clients 中找到同一条记录（一致 join）。
+        let proxies = body_of(
+            &route(&reg, &cfg(), "GET", "/api/v2/proxies", "?all=1", "")
+                .await
+                .expect("v2 路径"),
+        );
+        let clients = body_of(
+            &route(&reg, &cfg(), "GET", "/api/v2/clients", "?all=1", "")
+                .await
+                .expect("v2 路径"),
+        );
+        let proxy_rows = proxies["data"].as_array().unwrap();
+        let client_rows = clients["data"].as_array().unwrap();
+        for p in &ports {
+            for b in p["backends"].as_array().unwrap() {
+                assert!(
+                    proxy_rows.iter().any(|row| {
+                        row.get("name") == b.get("proxy_name")
+                            && row.get("client_id") == b.get("client_id")
+                            && row.get("run_id") == b.get("run_id")
+                            && row.get("user") == b.get("user")
+                    }),
+                    "backend {b} 在 /proxies 里应能按同名字段 join"
+                );
+                assert!(
+                    client_rows.iter().any(|row| {
+                        row.get("client_id") == b.get("client_id")
+                            && row.get("run_id") == b.get("run_id")
+                            && row.get("user") == b.get("user")
+                            && row
+                                .get("proxy_names")
+                                .and_then(serde_json::Value::as_array)
+                                .is_some_and(|names| {
+                                    names.iter().any(|n| Some(n) == b.get("proxy_name"))
+                                })
+                    }),
+                    "backend {b} 在 /clients 里应能 join"
+                );
+            }
+        }
+    }
+
+    /// 过滤条件与 `/proxies` 同口径：user / client（run_id 或 client_id）/ q，
+    /// 且只回命中的 backend，不能拿一个被忽略的过滤条件绕过 `?all=1`。
+    #[tokio::test]
+    async fn 端口列表的过滤条件与_proxies_同口径() {
+        let reg = reg();
+        for args in [
+            (
+                "alice",
+                "client-alice",
+                "run-alice",
+                "alice.web",
+                6000u16,
+                "",
+            ),
+            ("bob", "client-bob", "run-bob", "bob.api", 6001, ""),
+            (
+                "alice",
+                "client-alice-a",
+                "run-alice-a",
+                "alice.web-a",
+                6002,
+                "web",
+            ),
+            (
+                "alice",
+                "client-alice-b",
+                "run-alice-b",
+                "alice.web-b",
+                6002,
+                "web",
+            ),
+        ] {
+            register_port(
+                &reg,
+                args.0,
+                args.1,
+                args.2,
+                args.3,
+                PortProtocol::Tcp,
+                args.4,
+                args.5,
+            );
+        }
+
+        let numbers = |v: &serde_json::Value| -> Vec<u64> {
+            let mut p: Vec<u64> = v["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|x| x["port"].as_u64().unwrap())
+                .collect();
+            p.sort_unstable();
+            p
+        };
+
+        let (status, v) = ports_data(&reg, "?user=alice").await;
+        assert_eq!(status, 200);
+        assert_eq!(numbers(&v), vec![6000, 6002]);
+        assert!(
+            v["data"].as_array().unwrap().iter().all(|p| p["backends"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|b| b["user"] == "alice")),
+            "按 user 过滤后不得混入其他租户"
+        );
+
+        let (status, v) = ports_data(&reg, "?client=client-bob").await;
+        assert_eq!(status, 200);
+        assert_eq!(numbers(&v), vec![6001]);
+
+        // client 参数也接受 run_id（与 /proxies 一致）。
+        let (status, v) = ports_data(&reg, "?client=run-bob").await;
+        assert_eq!(status, 200);
+        assert_eq!(numbers(&v), vec![6001]);
+
+        // 共享端口的 group 成员按 client 过滤只回命中成员。
+        let (status, v) = ports_data(&reg, "?client=client-alice-a").await;
+        assert_eq!(status, 200);
+        assert_eq!(numbers(&v), vec![6002]);
+        let members = v["data"][0]["backends"].as_array().unwrap();
+        assert_eq!(members.len(), 1);
+        assert_eq!(members[0]["client_id"], "client-alice-a");
+
+        // q 对 wire 代理名做大小写不敏感的子串匹配。
+        let (status, v) = ports_data(&reg, "?q=WEB").await;
+        assert_eq!(status, 200);
+        assert_eq!(numbers(&v), vec![6000, 6002]);
+
+        let (status, v) = ports_data(&reg, "?user=bob&q=api").await;
+        assert_eq!(status, 200);
+        assert_eq!(numbers(&v), vec![6001]);
+
+        let (status, v) = ports_data(&reg, "?user=nobody").await;
+        assert_eq!(status, 200);
+        assert!(v["data"].as_array().unwrap().is_empty());
+    }
+
+    /// 同一 wire 代理名可以被同租户的两个客户端分别注册。不同端口的单成员
+    /// 后端仍必须回各自的真实 client_id，不能按名字随便配一个。
+    #[tokio::test]
+    async fn 同名代理在不同端口上仍各自返回真实客户端标识() {
+        let reg = reg();
+        register_port(
+            &reg,
+            "alice",
+            "client-one",
+            "run-one",
+            "alice.web",
+            PortProtocol::Tcp,
+            6100,
+            "",
+        );
+        register_port(
+            &reg,
+            "alice",
+            "client-two",
+            "run-two",
+            "alice.web",
+            PortProtocol::Tcp,
+            6101,
+            "",
+        );
+        let (status, v) = ports_data(&reg, "?all=1").await;
+        assert_eq!(status, 200);
+        let ports = v["data"].as_array().unwrap();
+        let one = ports.iter().find(|p| p["port"] == 6100).unwrap();
+        let two = ports.iter().find(|p| p["port"] == 6101).unwrap();
+        assert_eq!(one["backends"][0]["proxy_name"], "alice.web");
+        assert_eq!(two["backends"][0]["proxy_name"], "alice.web");
+        assert_eq!(one["backends"][0]["client_id"], "client-one");
+        assert_eq!(two["backends"][0]["client_id"], "client-two");
+    }
+
+    /// 客户端进入 NLink 暂停续传窗口后暂时不在 `clients()` 里，但端口组成员
+    /// 仍活着；`/ports` 仍应回真实身份，过滤也仍要生效。
+    #[tokio::test]
+    async fn 暂停续传期间端口仍返回真实客户端身份() {
+        let reg = reg();
+        register_port(
+            &reg,
+            "alice",
+            "client-alice",
+            "run-alice",
+            "alice.web",
+            PortProtocol::Tcp,
+            6200,
+            "",
+        );
+        let detached = reg.detach("run-alice").expect("detach 在线客户端");
+        assert!(reg.clients().is_empty(), "暂停后不在在线客户端表里");
+
+        let (status, v) = ports_data(&reg, "?all=1").await;
+        assert_eq!(status, 200);
+        assert_eq!(v["data"][0]["backends"][0]["client_id"], "client-alice");
+
+        let (status, v) = ports_data(&reg, "?user=alice").await;
+        assert_eq!(status, 200);
+        assert_eq!(v["data"].as_array().unwrap().len(), 1);
+        drop(detached);
     }
 
     #[test]
