@@ -802,10 +802,18 @@ impl Registry {
     pub fn official_prune_offline_proxies(&self) -> (usize, usize) {
         let active: HashSet<String> = {
             let clients = self.clients.lock().unwrap_or_else(|e| e.into_inner());
-            clients
+            let mut active: HashSet<String> = clients
                 .values()
                 .flat_map(|client| client.proxy_names())
-                .collect()
+                .collect();
+            drop(clients);
+            // NLink 暂停续传窗口内：监听器 / 端口仍活着，不能把它们算作
+            // "离线代理"清掉，否则续传成功后流量历史与启停时间会丢。
+            let suspended = self.suspended.lock().unwrap_or_else(|e| e.into_inner());
+            for session in suspended.values() {
+                active.extend(session.client.proxy_names());
+            }
+            active
         };
         self.observ.metrics().prune_offline_proxies(&active)
     }

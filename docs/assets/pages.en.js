@@ -1121,7 +1121,7 @@ PAGES_EN['api'] = `
 <thead><tr><th>Path</th><th>Notes</th></tr></thead>
 <tbody>
 <tr><td><code>/api/v2/status</code></td><td>State summary</td></tr>
-<tr><td><code>/api/v2/proxies</code></td><td>Proxy listing; a full enumeration requires an explicit confirmation parameter</td></tr>
+<tr><td><code>/api/v2/proxies</code></td><td>Proxy listing (official envelope by default; native shape via <code>?format=nfrp&amp;all=1</code>)</td></tr>
 <tr><td><code>/api/v2/audit</code></td><td>Audit event queries</td></tr>
 </tbody>
 </table>
@@ -1130,8 +1130,8 @@ PAGES_EN['api'] = `
 <div class="callout warn">
 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><path d="M12 9v4M12 17h.01"/></svg>
 <div>
-<strong>The v2 API is deliberately not shape-compatible with official frps</strong>
-<p>Official 0.71 returns <code>{"code":0,"msg":"","data":...}</code>; this implementation returns <code>{"api":"v2","data":...}</code> and signals failures with <code>{"error":{"code","message"}}</code>. Field names and the success/failure test both differ, so it is <strong>not a drop-in client API</strong>. In addition, <code>/api/v2/proxies</code> returns 400 without <code>all=1</code> instead of listing everything by default - on a large cluster a full pull would overwhelm the dashboard, so the caller must opt in.</p>
+<strong>Official-compatible list envelopes, with the native v2 shape still available</strong>
+<p><code>/api/v2/clients</code> and <code>/api/v2/proxies</code> default to the official frps v0.72.1 <code>{"code":200,"msg":"success","data":{"total":...,"page":1,"pageSize":50,"items":[...]}}</code> envelope, so official SDKs and dashboards work without extra parameters. Other NFRP v2 endpoints keep <code>{"api":"v2","data":...}</code> and report failures as <code>{"error":{"code","message"}}</code>. To request the native NFRP list shape instead, add <code>?format=nfrp</code> (or <code>?envelope=nfrp</code>) together with <code>?all=1</code> or a filter, or use a native-only parameter such as <code>all</code>, <code>page_size</code>, or <code>client</code>. Native full enumeration still requires <code>all=1</code>.</p>
 </div>
 </div>
 

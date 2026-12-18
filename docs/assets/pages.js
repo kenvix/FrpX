@@ -1049,12 +1049,13 @@ PAGES['api'] = `
   "api": "v2",
   "data": { ... }
 }</code></pre>
+<p><code>/api/v2/clients</code> and <code>/api/v2/proxies</code> default to the official frps v0.72.1 <code>{"code":200,"msg":"success","data":{"total":...,"page":1,"pageSize":50,"items":[...]}}</code> envelope, so official SDKs and dashboards work unchanged. Add <code>?format=nfrp&amp;all=1</code> (or <code>?envelope=nfrp&amp;all=1</code>) to get the native NFRP <code>{"api":"v2","data":...}</code> list shape instead; native full enumeration still requires <code>all=1</code>.</p>
 <div class="table-wrap">
 <table>
 <thead><tr><th>Path</th><th>Notes</th></tr></thead>
 <tbody>
 <tr><td><code>/api/v2/status</code></td><td>State summary</td></tr>
-<tr><td><code>/api/v2/proxies</code></td><td>Proxy listing; a full enumeration requires an explicit confirmation parameter</td></tr>
+<tr><td><code>/api/v2/proxies</code></td><td>Proxy listing (official envelope by default; native shape via <code>?format=nfrp&amp;all=1</code>)</td></tr>
 <tr><td><code>/api/v2/audit</code></td><td>Audit event queries</td></tr>
 </tbody>
 </table>

@@ -1874,7 +1874,8 @@ mod tests {
         assert!(resp.contains("\"api\":\"v2\""), "缺少版本标识：{resp}");
 
         // ③ query 要真的生效：非法的分页参数必须被拒，而不是悄悄回第一页。
-        let resp = http_get(addr, "/api/v2/clients?page=0", Some(("u", "p"))).await;
+        // 原生 NFRP 形状用 `?all=1` 显式选择（默认已是官方信封）。
+        let resp = http_get(addr, "/api/v2/clients?all=1&page=0", Some(("u", "p"))).await;
         assert!(resp.starts_with("HTTP/1.1 400"), "{resp}");
         assert!(resp.contains("bad_request"), "{resp}");
 

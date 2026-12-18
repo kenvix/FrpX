@@ -2464,6 +2464,99 @@ mod tests {
     // 官方 frps v0.72.1 Prometheus 指标名 / 标签
     // ------------------------------------------------------------------
 
+    #[test]
+    fn daily_traffic_rolls_utc_days_and_retains_seven_days() {
+        let traffic = DailyTraffic::default();
+        let day = 20_000i64;
+        traffic.add(day - 1, 10, 20);
+        traffic.add(day, 30, 40);
+        traffic.add(day, 1, 2);
+        let snap = traffic.snapshot(day);
+        assert_eq!(snap.len(), PROXY_TRAFFIC_DAYS);
+        assert_eq!(snap[0].day, day - 6);
+        assert_eq!(snap[5].day, day - 1);
+        assert_eq!((snap[5].traffic_in, snap[5].traffic_out), (10, 20));
+        assert_eq!(snap[6].day, day);
+        assert_eq!((snap[6].traffic_in, snap[6].traffic_out), (31, 42));
+        assert_eq!((snap[0].traffic_in, snap[0].traffic_out), (0, 0));
+
+        // 第 8 天与第 1 天复用同一槽位：轮换后旧日计数清零，不串到新日期。
+        let future = day + 7;
+        traffic.add(future, 5, 6);
+        let snap = traffic.snapshot(future);
+        assert_eq!(snap[0].day, future - 6);
+        assert_eq!((snap[0].traffic_in, snap[0].traffic_out), (0, 0));
+        assert_eq!(snap[6].day, future);
+        assert_eq!((snap[6].traffic_in, snap[6].traffic_out), (5, 6));
+
+        traffic.reset();
+        assert!(traffic
+            .snapshot(future)
+            .iter()
+            .all(|p| p.traffic_in == 0 && p.traffic_out == 0));
+    }
+
+    #[test]
+    fn official_proxy_stats_track_start_close_traffic_and_type_reset() {
+        let metrics = Metrics::new();
+        metrics.note_proxy_started("p", "tcp", "u", "c");
+        let snap = metrics.official_proxy_stats();
+        assert_eq!(snap.len(), 1);
+        assert_eq!(snap[0].name, "p");
+        assert_eq!(snap[0].proxy_type, "tcp");
+        assert_eq!(snap[0].user, "u");
+        assert_eq!(snap[0].client_id, "c");
+        assert!(snap[0].online);
+        assert!(snap[0].last_start_at > 0);
+        assert_eq!(snap[0].last_close_at, 0);
+        assert_eq!(snap[0].history.len(), PROXY_TRAFFIC_DAYS);
+
+        metrics.proxy_series("p", "tcp").record_traffic(11, 22);
+        metrics.proxy_series("p", "tcp").record_traffic(3, 4);
+        let snap = &metrics.official_proxy_stats()[0];
+        assert_eq!((snap.today_traffic_in, snap.today_traffic_out), (14, 26));
+        assert_eq!(
+            (
+                snap.history.last().unwrap().traffic_in,
+                snap.history.last().unwrap().traffic_out
+            ),
+            (14, 26)
+        );
+        assert_eq!(metrics.today_traffic_totals(), (14, 26));
+
+        metrics.note_proxy_closed("p");
+        let snap = &metrics.official_proxy_stats()[0];
+        assert!(!snap.online);
+        assert!(snap.last_close_at > 0);
+        assert_eq!((snap.today_traffic_in, snap.today_traffic_out), (14, 26));
+
+        // 同名换类型：官方 NewProxy 语义是整个统计重建（流量归零）。
+        metrics.note_proxy_started("p", "http", "u", "c");
+        let snap = &metrics.official_proxy_stats()[0];
+        assert_eq!(snap.proxy_type, "http");
+        assert!(snap.online);
+        assert_eq!(snap.last_close_at, 0);
+        assert_eq!((snap.today_traffic_in, snap.today_traffic_out), (0, 0));
+        assert!(snap
+            .history
+            .iter()
+            .all(|p| p.traffic_in == 0 && p.traffic_out == 0));
+    }
+
+    #[test]
+    fn prune_offline_proxies_counts_only_offline_and_keeps_active() {
+        let metrics = Metrics::new();
+        metrics.note_proxy_started("online", "tcp", "u", "c");
+        metrics.note_proxy_started("offline", "tcp", "u", "c");
+        metrics.note_proxy_closed("offline");
+        let active: HashSet<String> = ["online".to_string()].into_iter().collect();
+        assert_eq!(metrics.prune_offline_proxies(&active), (1, 2));
+        let snap = metrics.official_proxy_stats();
+        assert_eq!(snap.len(), 1);
+        assert_eq!(snap[0].name, "online");
+        assert_eq!(metrics.prune_offline_proxies(&active), (0, 1));
+    }
+
     fn proxy_label(name: &str, proxy_type: &str) -> ProxyLabel {
         ProxyLabel {
             name: name.to_string(),

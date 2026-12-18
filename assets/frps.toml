@@ -126,8 +126,8 @@ vhost_http_timeout = 60
 # API v2（v0.3.4 新增；v1 的路径与响应**一个字节都没改**）：
 #   GET  /api/v2/version        API 版本与本进程支持的线协议
 #   GET  /api/v2/status         概览（指标 / 计数 / 上限 / 特性开关）
-#   GET  /api/v2/clients        客户端列表，分页 ?page=1&page_size=20
-#   GET  /api/v2/proxies        代理列表，分页，可加 ?user= ?client= ?q=
+#   GET  /api/v2/clients        默认官方信封；原生形状用 ?format=nfrp&all=1&page_size=20
+#   GET  /api/v2/proxies        默认官方信封；原生形状用 ?format=nfrp&all=1（支持 ?user= ?client= ?q=）
 #   GET  /api/v2/visitors       访客（stcp/xtcp 接入）列表
 #   GET  /api/v2/ports          已占端口及其背后的客户端
 #   GET  /api/v2/audit          审计日志查询，可加 ?kind= ?user= ?ok=
@@ -135,7 +135,11 @@ vhost_http_timeout = 60
 #   POST /api/v2/proxies/remove
 #   POST /api/v2/clients/kick
 #   以上三条 v2 写请求同样要带 `X-Nfrp-Csrf: 1`，Origin/Referer 校验规则与 v1 相同。
-#   成功： {"api":"v2","data":…,"pagination":{"page":1,"page_size":20,"total":…}}
+#   `/api/v2/clients`、`/api/v2/proxies` 默认返回官方 frp v0.72.1 的
+#   `{"code":200,"msg":"success","data":{"total":…,"page":1,"pageSize":50,"items":[…]}}`
+#   信封（官方 SDK / dashboard 无需改参数）；加 `?format=nfrp` / `?envelope=nfrp`
+#   或原生参数 `all` / `page_size` / `client` 时改用下面的 NFRP 原生形状。
+#   其余 v2 接口成功： {"api":"v2","data":…,"pagination":{"page":1,"page_size":20,"total":…}}
 #   失败： {"api":"v2","error":{"code":"not_found","message":"…"}}
 #   错误码是**稳定契约**（bad_request / not_found / method_not_allowed /
 #   forbidden / admin_failed / internal），文案可以随便改，脚本请按 code 分支。

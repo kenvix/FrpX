@@ -551,16 +551,16 @@ official route while official returned 200; the **post-fix** probe at
 |---|---|---|---|
 | `GET /healthz` (anonymous) | 200 empty | 200 `ok\n` | functional parity; body differs (documented) |
 | `GET /metrics` (`enablePrometheus`) | 200 business + Go runtime | 200 `frp_server_*` + `nfrp_*` | business parity `5e17fdb`; no Go runtime (see §7.4) |
-| `GET /api/serverinfo` | 200 JSON | **200** `{"bindPort":17600,"clientCounts":0,...,"version":"0.72.1",...}` | P; values reflect NFRP effective config/defaults (probe: `maxPoolCount=0`, `heartbeatTimeout=90` vs official `5`/`-1` under default tcpMux). |
-| `GET /api/proxy/tcp` | 200 `{"proxies":[]}` | **200** `{"proxies":[]}` | P; traffic fields are zero/empty (no per-proxy history) |
+| `GET /api/serverinfo` | 200 JSON | **200** `{"bindPort":17600,"clientCounts":0,...,"version":"0.72.1",...}` | P; `totalTrafficIn/Out` are today's per-proxy totals (UTC day); default `heartbeatTimeout=-1` matches official tcpMux defaults (`a99ab55`); `maxPoolCount` reports NFRP's effective setting (default 0 = unlimited vs official 5). |
+| `GET /api/proxy/tcp` | 200 `{"proxies":[]}` | **200** `{"proxies":[]}` | P; includes retained offline stats; `todayTraffic*`, `curConns`, `lastStartTime`/`lastCloseTime` populated. Duplicate wire names resolve `remotePort`/`curConns` by `(run_id, name)`; non-port `curConns` from per-proxy connection counters. |
 | `GET /api/proxy/{type}/{name}`, `GET /api/proxies/{name}` | 200/404 | **implemented** (official v1 envelope) | P; tests cover encodings/unknown names |
-| `GET /api/traffic/{name}` | 200 | **implemented**, totals from cumulative bytes | P for shape; per-proxy traffic/dates are zero/empty (no daily history; UTC dates) |
-| `GET /api/clients`, `GET /api/clients/{key}` | 200 | **implemented**; filters `user`/`clientId`/`runId`/`status` | P for online clients; `status=offline` matches none (no offline proxy/client store; total = online count) |
-| `DELETE /api/proxies?status=offline` | 200 | **implemented**; requires CSRF header; returns `{"Code":200,"Msg":"success"}` | P shape; `cleared` is 0 (no offline proxies) |
-| `GET /api/v2/users`, `GET /api/v2/system/info` | 200 official envelope | **200** official envelope | P |
-| `POST /api/v2/system/prune` | 200/400 | **implemented** (`?type=offline_proxies`); requires CSRF header; `cleared` 0 | P shape / zero stats |
-| `GET /api/v2/clients/{key}`, `GET /api/v2/proxies/{name}`, `GET /api/v2/proxies/{name}/traffic` | 200 | **implemented** official item shape | P shape; traffic zero/empty |
-| `GET /api/v2/clients`, `GET /api/v2/proxies` | 200 official `{code,msg,data}` | **200** NFRP `{api,data,pagination}` by default; `?format=official` (or `?envelope=official`) returns official `{code,msg,data}` | **Caveat:** official SDKs that do not send `format=official` get the NFRP envelope on the two list routes |
+| `GET /api/traffic/{name}` | 200 | **implemented**; per-proxy 7-day bucket arrays (today first) | P for shape; UTC day boundaries (official uses local date) |
+| `GET /api/clients`, `GET /api/clients/{key}` | 200 | **implemented**; filters `user`/`clientId`/`runId`/`status` | P; online + offline retained records (explicit clientID); `hostname`/`version` from Login, `firstConnectedAt`/`lastConnectedAt`/`disconnectedAt`, `clientIP`/`wireProtocol`; offline `runID` cleared per official. Entries without explicit clientID are dropped on disconnect (official `setClientOffline`). |
+| `DELETE /api/proxies?status=offline` | 200 | **implemented**; requires CSRF header; returns `{"Code":200,"Msg":"success"}`, clears retained offline proxies | P shape; prune count observable via `/api/v2/system/prune` |
+| `GET /api/v2/users`, `GET /api/v2/system/info` | 200 official envelope | **200** official envelope | P; `/users` counts offline clients/proxies; server status `totalTraffic*` is today's total, `clientCounts`/`proxyTypeCount` stay online-only |
+| `POST /api/v2/system/prune` | 200/400 | **implemented** (`?type=offline_proxies`); requires CSRF header; `cleared`/`total` from retained offline stats | P |
+| `GET /api/v2/clients/{key}`, `GET /api/v2/proxies/{name}`, `GET /api/v2/proxies/{name}/traffic` | 200 | **implemented** official item shape | P; offline items stay queryable, `phase:"offline"`, empty type block in `spec`, real traffic/timestamps |
+| `GET /api/v2/clients`, `GET /api/v2/proxies` | 200 official `{code,msg,data}` | **200 official `{code,msg,data}` by default**; native NFRP `{api,data,pagination}` via `?format=nfrp`/`?envelope=nfrp` (+`all=1`/filter) or native `all`/`page_size`/`client` params | P; official SDKs work unmodified; native callers opt out explicitly |
 | NFRP-native routes (`/api/status`, `/api/v2/status`, `/api/v2/visitors`, `/api/v2/ports`, `/api/v2/audit`, `POST /api/proxies/add|remove`, `POST /api/clients/kick`) | no official equivalents | unchanged | NFRP extensions; `POST /api/proxies/add` still works after official dispatch |
 
 Post-fix probe lines (exact): `/api/serverinfo` 200 len=302;
@@ -579,10 +579,15 @@ Additional caveats from the implementation:
   `DELETE /api/proxies`, and the existing NFRP write routes) require
   `X-Nfrp-Csrf: 1` (and same-origin `Origin` when present), not sent by official
   frp clients/SDKs. The dashboard/curl with the header works.
-* **No per-proxy traffic/timestamps or offline stats**: traffic in responses is
-  zero/empty (due to missing history) and traffic dates are UTC; totals are
-  cumulative `bytes_up`/`bytes_down`, not daily buckets; `cleared`/offline
-  totals are 0; `/api/v2/clients` & `/api/v2/proxies` default envelope differs.
+* **Residual fidelity limits (Round 25)**: per-proxy traffic buckets and
+  "today" totals use **UTC** day boundaries (official uses server local date);
+  per-proxy stats are keyed by wire name like official `mem.ProxyStatistics`,
+  so two NFRP clients sharing one wire name also share traffic buckets (their
+  `remotePort`/`curConns` are still resolved per `(run_id, name)`). Login
+  `hostname`/`version` need the `note_client_login` hook; clients that never
+  reach it (unit-level inserts) show empty values. `maxPoolCount` default 0
+  remains NFRP's "unlimited" (official defaults 5). CSRF headers still apply
+  to official-style writes.
 
 ### 8.2 Client admin API (fixed in `5b24a05` + `02e5ae2`; caveats below)
 
@@ -683,7 +688,7 @@ Reload semantics/caveats (from `client/src/reload.rs` header):
 | G6 | Visitor xtcp tuning fields ignored (`protocol`, `keepTunnelOpen`, `maxRetriesAnHour`, `minRetryInterval`, `natTraversal.disableAssistedAddrs`) | Medium | NFRP source comments + normalize code (`frp_config.rs`); official `pkg/config/v1/visitor.go:143-166`, `pkg/nathole/controller.go` | **Fixed** in `5b24a05` (`r24-xtcp-tuning`): protocol override, proactive keepalive, official token-bucket retry limiting, and assisted-address gating for visitor + provider; tests cover defaults/retention, QUIC/KCP override, retry bucket, proactive keepalive, and assisted filtering |
 | G7 | CLI: frpc single-proxy commands, `nathole`, `completion` absent; `--config-dir`, `--strict-config` absent; 24 official frps flags absent. (`frps verify` fixed `1a52f72`; `frpc reload` fixed `5b24a05`) | Low/Medium (config-file equivalents exist) | `upstream_diff --only cli`: pass 14 / known 14 / diff 0; `--help` probes; official-only-flags rows; `nfrp-server verify -c frps.json` passes after fix; `nfrp-client --help` now lists `reload` | **`frps verify` + `frpc reload` fixed**; remaining report-only |
 | G8 | Prelogin error-reply write bound incomplete: only `START_WORK_CONN_ERROR_TIMEOUT` path has timeout; `reject_with` / invalid `NewWorkConn` reply writes have no explicit write deadline | Low | `server/src/serve/work.rs:124` has timeout; `work.rs:432-438` and invalid work-conn writes in `serve/conn.rs`/`work.rs` not wrapped | Report; no exploit demonstrated, upstream v0.72.1 added `connWriteTimeout` for all pre-login replies |
-| G9 | Official admin API compatibility caveats remain: v2 list routes default to NFRP envelope unless `?format=official`; `/api/status` still NFRP schema; per-proxy traffic/timestamps zero/empty; offline stats `cleared=0`; totals cumulative not daily; CSRF headers required on writes; store visitors not persisted | Medium (partial compatibility) | Post-fix probes and source in §8; `client/src/reload.rs` header; `server/src/api_v2.rs` envelope dispatch | Report-only caveats; item routes and official business flows work, but arbitrary official dashboards/SDKs need the above adaptations |
+| G9 | Official admin API compatibility caveats: v2 list routes originally defaulted to NFRP envelope; per-proxy traffic/timestamps zero; offline stats `cleared=0`; totals cumulative; duplicate wire-name attribution; non-port `curConns=0` | Medium (partial compatibility) | Post-fix probes and source in §8; `client/src/reload.rs` header; `server/src/api_v2.rs` envelope dispatch | **Fixed in `3c6e1c9`**: timestamps, 7-day per-proxy traffic (UTC days), offline proxy/client history + prune counts, Login hostname/version, today totals, `(run_id,name)` remotePort/curConns and non-port `curConns`; official v2 list envelope is the default with `?format=nfrp` native opt-out. Residual: UTC dates, shared name-keyed traffic for duplicate wire names, CSRF headers, store visitors 501 |
 | G10 | YAML 1.1 vs 1.2 scalar resolution: NFRP accepts unquoted `name: y` as string; official Go YAML rejects it as bool | Low (permissive) | `probe-formats/frpc.yaml`: NFRP verify passes `[y]`; official `frpc verify` errors `cannot unmarshal bool into ... name` | Report; quote ambiguous YAML scalars |
 
 ### 10.2 Existing / intentional divergences (not new)
@@ -769,11 +774,12 @@ Reload semantics/caveats (from `client/src/reload.rs` header):
 
 ### 10.4 Suggested follow-ups (report-only gaps)
 
-1. Harden the newly added official admin API compatibility: decide whether
-   `/api/v2/clients` and `/api/v2/proxies` should default to the official
-   envelope for official callers, add per-proxy traffic/timestamps/offline
-   stats, and document CSRF headers for official SDKs. Store visitor persistence
-   remains a 501 write path.
+1. ~~Harden official admin API compatibility~~ **implemented in `3c6e1c9`**:
+   `/api/v2/clients` and `/api/v2/proxies` now default to the official envelope
+   (`?format=nfrp`/`?all=1` keeps the native shape), per-proxy traffic,
+   timestamps and offline stats are retained, and client Login metadata is
+   exposed. CSRF headers remain required for official-style writes; store
+   visitor persistence remains a 501 write path.
 2. Add server Go/process/promhttp metric families (or document the subset) so
    official `/metrics` scrapes that use runtime metrics work unchanged.
 3. Improve reload parity: proactively re-read unchanged `https2*` certs at

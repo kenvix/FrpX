@@ -321,26 +321,23 @@ async fn dispatch(
     let out = match (m.as_str(), rest) {
         ("GET", "" | "/") | ("GET", "/version") => Ok(version_response()),
         ("GET", "/status") => Ok(status_response(registry)),
-        // `/clients` / `/proxies` 与 NFRP 自己的 v2 列表同路径：默认保持
-        // NFRP 形状（`{api,data,pagination}`），显式 `?format=official` 时
-        // 才返回官方 v0.72.1 的 `{code,msg,data:{total,page,pageSize,items}}`。
-        ("GET", "/clients") if wants_official_envelope(q) => {
-            Ok(official_v2_clients_list(registry, q))
-        }
-        ("GET", "/proxies") if wants_official_envelope(q) => {
-            Ok(official_v2_proxies_list(registry, q))
-        }
-        ("GET", "/clients") => clients_response(registry, q),
-        ("GET", "/proxies") => proxies_response(registry, q),
+        // `/clients` / `/proxies` 与官方 v0.72.1 的 v2 列表同路径：默认回
+        // 官方 `{code,msg,data:{total,page,pageSize,items}}`，让不改参数的
+        // 官方 SDK / dashboard 直接可用。NFRP 原生形状
+        // (`{api,data,pagination}`) 仍可通过 `?format=nfrp` / `?envelope=nfrp`
+        // 或任一原生参数（`all`、`page_size`、`client`）显式取得。
+        ("GET", "/clients") if wants_native_envelope(q) => clients_response(registry, q),
+        ("GET", "/proxies") if wants_native_envelope(q) => proxies_response(registry, q),
+        ("GET", "/clients") => Ok(official_v2_clients_list(registry, q)),
+        ("GET", "/proxies") => Ok(official_v2_proxies_list(registry, q)),
         ("GET", "/visitors") => visitors_response(registry, q),
         ("GET", "/ports") => ports_response(registry, q),
         ("GET", "/audit") => audit_response(registry, q),
         // 官方 frp v0.72.1 `/api/v2/*` 兼容路由。
         //
         // 这几条与 NFRP 自定义路由**不冲突**，直接返回官方 `{code,msg,data}`
-        // 信封；与 NFRP 同路径的 `/clients`、`/proxies` 列表默认仍回 NFRP
-        // 形状，只有显式 `?format=official` 才切到官方形状（避免破坏既有
-        // NFRP 调用方）。
+        // 信封；与 NFRP 同路径的 `/clients`、`/proxies` 列表默认也走官方
+        // 形状，原生形状用 `?format=nfrp` / `?all=1` 等显式选择。
         ("GET", "/users") => Ok(official_v2_users(registry, q)),
         ("GET", "/system/info") => Ok(official_v2_system_info(registry, cfg)),
         ("POST", "/system/prune") => Ok(official_v2_system_prune(registry, q)),
@@ -1006,17 +1003,23 @@ fn official_v2_err(status: u16, msg: &str) -> Response {
     )
 }
 
-/// NFRP 的 `/api/v2/clients`、`/api/v2/proxies` 与官方列表同路径但信封不同。
-/// 默认继续回 NFRP 形状；显式 `?format=official`（或 `?envelope=official`）
-/// 才切换到官方的 `{code,msg,data:{total,page,pageSize,items}}` 形状。
-fn wants_official_envelope(q: &Query) -> bool {
-    let is_official = |v: &str| {
-        v.eq_ignore_ascii_case("official")
-            || v.eq_ignore_ascii_case("frp")
-            || v.eq_ignore_ascii_case("v0.72.1")
+/// NFRP 的 `/api/v2/clients`、`/api/v2/proxies` 与官方列表同路径，默认回
+/// 官方 `{code,msg,data:{total,page,pageSize,items}}`。
+///
+/// NFRP 原生形状（`{api,data,pagination}`，全量枚举要求 `all=1`）仍可选：
+/// `?format=nfrp` / `?envelope=nfrp`，或使用原生参数 `all` / `page_size` /
+/// `client`（官方 v0.72.1 没有这些拼写）时自动保持原形状。
+fn wants_native_envelope(q: &Query) -> bool {
+    let is_native = |v: &str| {
+        v.eq_ignore_ascii_case("nfrp")
+            || v.eq_ignore_ascii_case("native")
+            || v.eq_ignore_ascii_case("v2")
     };
-    q.get("format").is_some_and(|v| is_official(v))
-        || q.get("envelope").is_some_and(|v| is_official(v))
+    q.get("format").is_some_and(|v| is_native(v))
+        || q.get("envelope").is_some_and(|v| is_native(v))
+        || q.get("all").is_some()
+        || q.get("page_size").is_some()
+        || q.get("client").is_some()
 }
 
 /// 官方 frp v0.72.1 的 **v1** 管理路由（`/api/serverinfo`、`/api/proxy/{type}`、
@@ -2452,7 +2455,29 @@ mod tests {
 
     #[tokio::test]
     async fn 分页参数非法要报错而不是静默用默认值() {
-        for bad in ["?page=0", "?page=abc", "?page_size=0", "?page_size=abc"] {
+        // 默认官方信封：分页参数拼写是 `page` / `pageSize`，错误也用官方
+        // `{code:400,msg,data:null}` 形状。
+        for (bad, needle) in [
+            ("?page=0", "page must be a positive integer"),
+            ("?page=abc", "page must be a positive integer"),
+            ("?pageSize=0", "pageSize must be a positive integer"),
+            ("?all=1&page=0", "page"),
+        ] {
+            let r = route(&reg(), &cfg(), "GET", "/api/v2/clients", bad, "")
+                .await
+                .expect("v2 路径");
+            assert_eq!(r.status, 400, "{bad} 应当被拒");
+            let v = body_of(&r);
+            if bad.starts_with("?all=") {
+                assert_eq!(v["error"]["code"], code::BAD_REQUEST, "{bad}: {v}");
+            } else {
+                assert_eq!(v["code"], 400, "{bad}: {v}");
+                assert!(v["msg"].as_str().unwrap().contains(needle), "{bad}: {v}");
+                assert!(v["data"].is_null(), "{bad}: {v}");
+            }
+        }
+        // 原生 NFRP 形状（`page_size` 拼写）仍回 NFRP 错误信封。
+        for bad in ["?page_size=0", "?page_size=abc"] {
             let r = route(&reg(), &cfg(), "GET", "/api/v2/clients", bad, "")
                 .await
                 .expect("v2 路径");
@@ -2620,13 +2645,25 @@ mod tests {
     /// 读接口直接喂出了写接口所需的全部标识。
     #[tokio::test]
     async fn 读接口不得默认全量枚举() {
-        for path in [
-            "/api/v2/clients",
-            "/api/v2/proxies",
-            "/api/v2/visitors",
-            "/api/v2/ports",
-            "/api/v2/audit",
-        ] {
+        // `/clients`、`/proxies` 现在默认走官方信封：不带参数必须 200，且是
+        // `{code,msg,data:{items}}`。原生 NFRP 门禁仍可通过 `?all=1` 选择。
+        for path in ["/api/v2/clients", "/api/v2/proxies"] {
+            let r = route(&reg(), &cfg(), "GET", path, "", "")
+                .await
+                .expect("v2 路径");
+            assert_eq!(r.status, 200, "{path} 默认应回官方列表");
+            let v = body_of(&r);
+            assert_eq!(v["code"], 200, "{path} 默认应是官方信封：{v}");
+            assert!(v["data"]["items"].is_array(), "{path}: {v}");
+
+            for q in ["?all=1", "?user=alice", "?user=", "?format=nfrp&all=1"] {
+                let r = route(&reg(), &cfg(), "GET", path, q, "")
+                    .await
+                    .expect("v2 路径");
+                assert_eq!(r.status, 200, "{path} {q} 应放行原生列表");
+            }
+        }
+        for path in ["/api/v2/visitors", "/api/v2/ports", "/api/v2/audit"] {
             // 不带任何参数 ⇒ 必须 400，并告诉调用方怎么显式确认
             let r = route(&reg(), &cfg(), "GET", path, "", "")
                 .await
@@ -3637,7 +3674,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 官方_v2_列表可显式切到官方信封且默认仍回_nfrp_形状() {
+    async fn 官方_v2_列表默认官方信封且原生形状可显式选择() {
         let reg = reg();
         register_port(
             &reg,
@@ -3652,9 +3689,18 @@ mod tests {
         add_unported_proxy(&reg, "bob", "client-bob", "run-bob", "bob.secret", "stcp");
         let c = cfg();
 
-        // 默认：NFRP 既有形状 + 仍需 ?all=1。
-        let (status, _) = v2_resp(&reg, &c, "GET", "/api/v2/clients", "").await;
-        assert_eq!(status, 400, "NFRP 默认仍然要求 all=1");
+        // 默认：官方形状，官方 SDK / dashboard 不带参数即可直接用。
+        let (status, v) = v2_resp(&reg, &c, "GET", "/api/v2/clients", "").await;
+        assert_eq!(status, 200);
+        assert_eq!(v["code"], 200);
+        assert_eq!(v["msg"], "success");
+        assert_eq!(v["data"]["items"].as_array().unwrap().len(), 2);
+        let (status, v) = v2_resp(&reg, &c, "GET", "/api/v2/proxies", "").await;
+        assert_eq!(status, 200);
+        assert_eq!(v["code"], 200);
+        assert_eq!(v["data"]["total"], 2);
+
+        // 原生 NFRP 形状：?all=1 / ?format=nfrp / ?envelope=nfrp 均可选。
         let (status, v) = v2_resp(&reg, &c, "GET", "/api/v2/clients", "?all=1").await;
         assert_eq!(status, 200);
         assert_eq!(v["api"], "v2");
@@ -3665,8 +3711,20 @@ mod tests {
         assert_eq!(status, 200);
         assert_eq!(v["api"], "v2");
         assert!(v["data"].is_array());
+        let (status, v) = v2_resp(&reg, &c, "GET", "/api/v2/clients", "?format=nfrp&all=1").await;
+        assert_eq!(status, 200);
+        assert_eq!(v["api"], "v2");
+        assert!(v["data"].is_array());
+        let (status, v) = v2_resp(&reg, &c, "GET", "/api/v2/proxies", "?envelope=nfrp&all=1").await;
+        assert_eq!(status, 200);
+        assert_eq!(v["api"], "v2");
+        // 原生 `?all=1` 仍是全量枚举的确认；缺它时原生入口照旧 400。
+        let (status, v) = v2_resp(&reg, &c, "GET", "/api/v2/clients", "?format=nfrp").await;
+        assert_eq!(status, 400);
+        assert_eq!(v["error"]["code"], code::BAD_REQUEST);
 
-        // ?format=official：官方 {code,msg,data:{total,page,pageSize,items}}。
+        // 显式 `?format=official` / `?envelope=official` 仍是官方信封的别名
+        // （默认已经是官方形状，显式写法保持兼容）。
         let (status, v) = v2_resp(&reg, &c, "GET", "/api/v2/clients", "?format=official").await;
         assert_eq!(status, 200);
         assert_eq!(v["code"], 200);

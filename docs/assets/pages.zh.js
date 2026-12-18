@@ -1119,7 +1119,7 @@ PAGES_ZH['api'] = `
 <thead><tr><th>路径</th><th>说明</th></tr></thead>
 <tbody>
 <tr><td><code>/api/v2/status</code></td><td>状态摘要</td></tr>
-<tr><td><code>/api/v2/proxies</code></td><td>代理列表（全量列举需显式确认参数）</td></tr>
+<tr><td><code>/api/v2/proxies</code></td><td>代理列表（默认官方信封；原生形状用 <code>?format=nfrp&amp;all=1</code>）</td></tr>
 <tr><td><code>/api/v2/audit</code></td><td>审计事件查询</td></tr>
 </tbody>
 </table>
@@ -1128,8 +1128,8 @@ PAGES_ZH['api'] = `
 <div class="callout warn">
 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><path d="M12 9v4M12 17h.01"/></svg>
 <div>
-<strong>与官方 frps 的 v2 API 故意不一致</strong>
-<p>官方 0.71 的 <code>/api/v2</code> 响应形状是 <code>{"code":0,"msg":"","data":...}</code>，本实现用 <code>{"api":"v2","data":...}</code> 并在错误时给出 <code>{"error":{"code","message"}}</code>；两者字段名与成功/失败判定方式都不同，<strong>不是可直接替换的客户端接口</strong>。另外 <code>/api/v2/proxies</code> 在不带 <code>all=1</code> 时返回 400，而不是默认返回全量列表——大集群上一次性拉全量会把面板拖垮，这里要求调用方显式确认。</p>
+<strong>列表默认官方信封，同时保留 NFRP 原生 v2 形状</strong>
+<p><code>/api/v2/clients</code> 与 <code>/api/v2/proxies</code> 默认返回官方 frp v0.72.1 的 <code>{"code":200,"msg":"success","data":{"total":...,"page":1,"pageSize":50,"items":[...]}}</code> 信封，官方 SDK / dashboard 无需额外参数即可使用。其余 NFRP v2 接口仍使用 <code>{"api":"v2","data":...}</code>，失败时返回 <code>{"error":{"code","message"}}</code>。要取 NFRP 原生列表形状，请加 <code>?format=nfrp</code>（或 <code>?envelope=nfrp</code>）并同时带 <code>?all=1</code> 或过滤条件，或使用原生参数 <code>all</code> / <code>page_size</code> / <code>client</code>；原生全量枚举仍要求 <code>all=1</code>。</p>
 </div>
 </div>
 
