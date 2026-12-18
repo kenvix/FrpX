@@ -803,6 +803,27 @@ pub struct ServerCmdResp {
 // UDP 数据包（UDP 代理专用：走**专用工作连接**，一端一个）
 // ---------------------------------------------------------------------------
 
+/// 把 IP 归一到 Go `net.IP.To4()` 优先的视角。
+///
+/// 官方 frp 的 v1 JSON 走 `net.IP.MarshalText`（`IP.String()`），v2 二进制走
+/// `validateBinaryUDPAddr` 的 `To4()` 分支：两者都会把 IPv4-mapped IPv6
+/// （`::ffff:a.b.c.d`）当作**纯 IPv4**，`::ffff:127.0.0.1` 在线上的形态是
+/// `"127.0.0.1"` / family 4，而不是 family 6。
+///
+/// 双栈 UDP socket（`proxyBindAddr="::"`）收到 IPv4 报文时，内核交给用户态的
+/// 恰恰是 `::ffff:a.b.c.d`；不做这层归一就会发出 Go 侧不认可的地址形态：
+/// v1 下 frpc 回包会把地址规范化成 `127.0.0.1`，导致 `seen_ips` 字面比较落空；
+/// v2 下 `To4()` 非空又带着 zone，触发 `IPv4 zone is forbidden`。
+pub fn canonicalize_udp_ip(ip: std::net::IpAddr) -> std::net::IpAddr {
+    match ip {
+        std::net::IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => std::net::IpAddr::V4(v4),
+            None => std::net::IpAddr::V6(v6),
+        },
+        v4 => v4,
+    }
+}
+
 /// Go `net.UDPAddr` 的 JSON 形态。
 ///
 /// Go 结构体没有 json tag，所以字段名就是 `IP` / `Port` / `Zone`，
@@ -818,6 +839,13 @@ pub struct UdpAddr {
 }
 
 impl UdpAddr {
+    /// 从 socket 地址构造线上形态，字段口径与 Go 的 `sockaddrToUDP` +
+    /// `net.IP.MarshalText` / `validateBinaryUDPAddr` 对齐：
+    ///
+    /// * IPv4-mapped IPv6（双栈 `[::]` socket 上的 IPv4 访客）→ 纯 IPv4，
+    ///   zone 恒为空（Go 的 `To4()` 优先；mapped 地址带 zone 在 v2 里非法）；
+    /// * IPv6 的 `scope_id == 0` → 空 zone（Go `zoneCache.name(0) == ""`），
+    ///   不再写 `"0"`；真正带 scope 的 IPv6 仍保留十进制 scope id。
     pub fn from_socket(addr: &std::net::SocketAddr) -> Self {
         match addr {
             std::net::SocketAddr::V4(v4) => Self {
@@ -825,17 +853,35 @@ impl UdpAddr {
                 port: v4.port(),
                 zone: String::new(),
             },
-            std::net::SocketAddr::V6(v6) => Self {
-                ip: v6.ip().to_string(),
-                port: v6.port(),
-                zone: v6.scope_id().to_string(),
-            },
+            std::net::SocketAddr::V6(v6) => {
+                if let Some(v4) = v6.ip().to_ipv4_mapped() {
+                    return Self {
+                        ip: v4.to_string(),
+                        port: v6.port(),
+                        zone: String::new(),
+                    };
+                }
+                Self {
+                    ip: v6.ip().to_string(),
+                    port: v6.port(),
+                    zone: if v6.scope_id() == 0 {
+                        String::new()
+                    } else {
+                        v6.scope_id().to_string()
+                    },
+                }
+            }
         }
     }
 
     pub fn to_socket(&self) -> Option<std::net::SocketAddr> {
         let ip: std::net::IpAddr = self.ip.parse().ok()?;
-        Some(std::net::SocketAddr::new(ip, self.port))
+        // mapped 地址统一成 V4：回写（`send_to`）和 `seen_ips` 比较都用
+        // 同一个视角，官方 frpc 在 v1 回包里给出的就是 `127.0.0.1`。
+        Some(std::net::SocketAddr::new(
+            canonicalize_udp_ip(ip),
+            self.port,
+        ))
     }
 
     /// 用作会话 map 的 key（与 frp 的 `UDPAddr.String()` 语义一致）。
@@ -860,21 +906,26 @@ impl UdpAddr {
     /// 这样 `[::1]:8080` 只有唯一一种解读。IPv4 保持原样
     /// （`1.2.3.4:80` 本就无歧义，且**不改它**才能与既有 map 语义、
     /// 以及官方 frp 的 v4 行为完全一致）。
+    ///
+    /// **Round 21**：IPv4-mapped IPv6 按 Go `net.IP.To4()` 的视角归成纯 IPv4
+    /// 再拼 key（`::ffff:127.0.0.1` → `127.0.0.1:port`）。否则同一个访客会因
+    /// 服务端/官方 frpc 的表示差异得到两个 key（`[::ffff:127.0.0.1]:port` 与
+    /// `127.0.0.1:port`），建出两条会话、各开一个本地 socket。
     pub fn key(&self) -> String {
         // 判据用"解析出来的地址是不是 v6"，而不是"串里有没有冒号" ——
-        // 后者对畸形输入会误判。
-        let is_v6 = self
-            .ip
-            .parse::<std::net::IpAddr>()
-            .is_ok_and(|a| a.is_ipv6());
-        if is_v6 {
-            if self.zone.is_empty() {
-                format!("[{}]:{}", self.ip, self.port)
-            } else {
-                format!("[{}%{}]:{}", self.ip, self.zone, self.port)
+        // 后者对畸形输入会误判。畸形输入沿用旧的 IPv4 形态拼接。
+        let Ok(ip) = self.ip.parse::<std::net::IpAddr>() else {
+            return format!("{}:{}", self.ip, self.port);
+        };
+        match canonicalize_udp_ip(ip) {
+            std::net::IpAddr::V4(v4) => format!("{}:{}", v4, self.port),
+            std::net::IpAddr::V6(v6) => {
+                if self.zone.is_empty() {
+                    format!("[{}]:{}", v6, self.port)
+                } else {
+                    format!("[{}%{}]:{}", v6, self.zone, self.port)
+                }
             }
-        } else {
-            format!("{}:{}", self.ip, self.port)
         }
     }
 }
@@ -1069,8 +1120,12 @@ pub fn max_udp_binary_payload(
 /// JSON 版把载荷做 base64：固定字段之外每 3 字节变成 4 个字符，且 padding
 /// 也占满 4 个字符。这里用空载荷序列化结果作基线，按 `4 * ceil(n / 3)`
 /// 反推，与逐字节试出来的边界一致：上限 10,240 时 IPv4 remote-only 为
-/// 7,638 B、`[2001:db8::1]:65535`（zone `"0"`）为 7,635 B、完整长度 IPv6
-/// 为 7,614 B（与 round-11 探针输出完全一致）。`None` 表示连空载荷都放不下。
+/// 7,638 B、`[2001:db8::1]:65535`（scope 0 ⇒ 空 zone）为 7,638 B、完整长度
+/// IPv6 为 7,617 B。`None` 表示连空载荷都放不下。
+///
+/// （round-11 探针时 scope 0 被错写成 `"Zone":"0"`，对应值是 7,635 / 7,614；
+/// Round 21 归一成 Go 的空 zone 后每个 IPv6 地址的 JSON 少 1 字节，边界随之
+/// 抬高到 7,638 / 7,617，与官方 frp 发出的 `"Zone":""` 一致。）
 pub fn max_json_udp_payload(pkt: &UdpPacket, limit: usize) -> Option<usize> {
     // 不能直接 clone 整个 pkt：那会把 65,507 B 的载荷也复制一遍（JSON 发送
     // 热路径上每个包都要算一次上限）。只复制地址，载荷留空测固定字段长度。
@@ -1131,7 +1186,11 @@ fn put_udp_addr(out: &mut Vec<u8>, addr: &UdpAddr) -> Result<(), crate::error::E
         .ip
         .parse()
         .map_err(|_| Error::Protocol(format!("非法 IP：{}", addr.ip)))?;
-    match ip {
+    // 与官方 `validateBinaryUDPAddr` 一致：先看 `To4()`，IPv4-mapped IPv6
+    // 必须写 family 4；此时 zone 必须为空，否则就是官方那句
+    // "IPv4 zone is forbidden"。只按 `parse` 的 V4/V6 分支判断会把 mapped
+    // 地址写成 family 6 + zone，官方 frpc 重新编码回包时便会报错断连。
+    match canonicalize_udp_ip(ip) {
         std::net::IpAddr::V4(v4) => {
             if !addr.zone.is_empty() {
                 return Err(Error::Protocol("IPv4 不允许带 zone".into()));
@@ -1160,7 +1219,8 @@ fn udp_addr_wire_len(addr: &UdpAddr) -> Result<usize, crate::error::Error> {
         .ip
         .parse()
         .map_err(|_| Error::Protocol(format!("非法 IP：{}", addr.ip)))?;
-    match ip {
+    // 与 `put_udp_addr` 同一口径（含 mapped → family 4 / zone 校验）。
+    match canonicalize_udp_ip(ip) {
         std::net::IpAddr::V4(_) => {
             if !addr.zone.is_empty() {
                 return Err(Error::Protocol("IPv4 不允许带 zone".into()));
@@ -1217,7 +1277,9 @@ fn take_udp_addr(body: &[u8], i: &mut usize) -> Result<UdpAddr, crate::error::Er
         std::net::IpAddr::V6(std::net::Ipv6Addr::from(octets))
     };
     Ok(UdpAddr {
-        ip: ip.to_string(),
+        // 老 NFRP 对端可能发来 family 6 的 mapped 地址；这里也收敛到 V4，
+        // 后续 `key()` / `to_socket()` / 再编码的视角一致。
+        ip: canonicalize_udp_ip(ip).to_string(),
         port,
         zone,
     })
@@ -1639,9 +1701,13 @@ mod tests {
         assert!(extra.udp_large);
     }
 
-    /// Round 12：v1 消息上限下 UDP 载荷的精确边界 —— 与 round-11 探针实测值一致。
+    /// Round 12 / 21：v1 消息上限下 UDP 载荷的精确边界。
+    ///
+    /// Round 21 起 scope 0 的 IPv6 地址写成空 zone（Go 口径），因此 IPv6 的
+    /// JSON / 二进制边界各比 round-11 探针（当时误写 `"Zone":"0"`）高 1 字节：
+    /// 二进制 10,216 → 10,217，JSON 7,635 → 7,638、7,614 → 7,617。
     #[test]
-    fn v1_udp_载荷上限边界与_round11_探针一致() {
+    fn v1_udp_载荷上限边界与_go_规范地址一致() {
         assert_eq!(MAX_UDP_PAYLOAD_SIZE, 65_507);
         assert_eq!(MAX_UDP_BINARY_BODY_SIZE, 66_060);
         assert_eq!(crate::frp::v1::LARGE_UDP_MAX_MSG_LENGTH, 66_060);
@@ -1651,19 +1717,19 @@ mod tests {
         assert_eq!(max_json_udp_payload(&v4, 10240), Some(7_638));
 
         let v6 = UdpPacket::new(b"", &"[2001:db8::1]:65535".parse().unwrap());
-        assert_eq!(v6.remote_addr.as_ref().unwrap().zone, "0");
-        assert_eq!(max_udp_binary_payload(&v6, 10240).unwrap(), Some(10_216));
-        assert_eq!(max_json_udp_payload(&v6, 10240), Some(7_635));
+        assert_eq!(v6.remote_addr.as_ref().unwrap().zone, "");
+        assert_eq!(max_udp_binary_payload(&v6, 10240).unwrap(), Some(10_217));
+        assert_eq!(max_json_udp_payload(&v6, 10240), Some(7_638));
 
         let v6_full_remote = "[ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff]:65535";
         let v6_max = UdpPacket::new(b"", &v6_full_remote.parse().unwrap());
-        assert_eq!(max_json_udp_payload(&v6_max, 10240), Some(7_614));
+        assert_eq!(max_json_udp_payload(&v6_max, 10240), Some(7_617));
 
         // 与直接序列化核对：预测值放得下、+1 字节放不下。
         for (remote, max) in [
             ("127.0.0.1:65535", 7_638usize),
-            ("[2001:db8::1]:65535", 7_635),
-            (v6_full_remote, 7_614),
+            ("[2001:db8::1]:65535", 7_638),
+            (v6_full_remote, 7_617),
         ] {
             let addr = remote.parse().unwrap();
             let ok = serde_json::to_vec(&UdpPacket::new(&vec![0x5au8; max], &addr)).unwrap();
@@ -2041,5 +2107,186 @@ mod tests {
         let s = a.to_socket().expect("应能解析");
         assert_eq!(s.port(), 443);
         assert!(s.is_ipv6());
+    }
+
+    // ------------------------------------------------------------------
+    // Round 21：双栈 UDP 的 IPv4-mapped 地址 / scope 0 归一
+    // ------------------------------------------------------------------
+
+    /// 双栈 UDP socket 上的 IPv4 访客（`::ffff:a.b.c.d` + scope 0）必须按官方
+    /// Go 的形态编码：v1 JSON 是点分 IPv4 + 空 `Zone`，v2 二进制是 family 4。
+    ///
+    /// 旧实现会写出 `"IP":"::ffff:127.0.0.1","Zone":"0"` / family 6 + zone，
+    /// 官方 frpc 的 v1 回包把地址规范化成 `127.0.0.1`（`net.IP.MarshalText`
+    /// 走 `To4()`），与 `seen_ips` 记下的 `V6(::ffff:127.0.0.1)` 字面不等而被丢；
+    /// v2 回包时 `To4()!=nil` 又带着 zone，触发 `IPv4 zone is forbidden`。
+    #[test]
+    fn udp_addr_from_socket_mapped_ipv4_归一为纯_v4_且_scope_0_无_zone() {
+        let mapped: std::net::SocketAddr = "[::ffff:127.0.0.1]:36977".parse().unwrap();
+        assert!(mapped.is_ipv6(), "前提：解析出来是 V6 mapped 形态");
+
+        let addr = UdpAddr::from_socket(&mapped);
+        assert_eq!(
+            addr,
+            UdpAddr {
+                ip: "127.0.0.1".into(),
+                port: 36977,
+                zone: String::new(),
+            },
+            "mapped 地址应归成 V4，且 zone 为空（Go To4 优先、zoneCache.name(0)==\"\"）"
+        );
+        assert_eq!(addr.key(), "127.0.0.1:36977");
+        assert_eq!(
+            addr.to_socket(),
+            Some("127.0.0.1:36977".parse().unwrap()),
+            "to_socket 必须回到 V4，seen_ips / send_to 才能用同一视角"
+        );
+
+        // v1 JSON：逐字节对照官方 Go `net.UDPAddr`（IP 点分、Zone 空串）。
+        let pkt = UdpPacket::new(b"hi", &mapped);
+        assert_eq!(
+            serde_json::to_string(&pkt).unwrap(),
+            r#"{"c":"aGk=","r":{"IP":"127.0.0.1","Port":36977,"Zone":""}}"#
+        );
+
+        // v2 二进制：family 4 + 4 字节 IP，不是 family 6 + 16 字节 mapped。
+        let body = encode_udp_binary(&pkt).unwrap();
+        assert_eq!(
+            body,
+            vec![0x02, 4, 127, 0, 0, 1, 0x90, 0x71, 0, 0, 2, b'h', b'i']
+        );
+        assert_eq!(
+            decode_udp_binary(&body).unwrap(),
+            UdpPacket {
+                content: Some(b"hi".to_vec()),
+                local_addr: None,
+                remote_addr: Some(UdpAddr {
+                    ip: "127.0.0.1".into(),
+                    port: 36977,
+                    zone: String::new(),
+                }),
+            }
+        );
+        // 尺寸预算也按 family 4：v1 默认 10,240 上限下可带 10,229 B 载荷。
+        assert_eq!(max_udp_binary_payload(&pkt, 10240).unwrap(), Some(10_229));
+    }
+
+    /// scope 0 的普通 IPv6 现在发空 zone；真正非零的 scope_id 仍按原样保留。
+    #[test]
+    fn udp_addr_from_socket_scope_0_为空_非零_scope_仍保留() {
+        let v6: std::net::SocketAddr = "[2001:db8::1]:443".parse().unwrap();
+        let a = UdpAddr::from_socket(&v6);
+        assert_eq!(
+            a.zone, "",
+            "scope_id == 0 对应 Go 的 zoneCache.name(0) == \"\""
+        );
+        assert_eq!(a.key(), "[2001:db8::1]:443");
+        assert_eq!(
+            serde_json::to_string(&UdpPacket::new(b"", &v6)).unwrap(),
+            r#"{"c":"","r":{"IP":"2001:db8::1","Port":443,"Zone":""}}"#
+        );
+        // 二进制也按 zone 长度 0 编码：family 6 + 16B IP + port + zoneLen 0。
+        let body = encode_udp_binary(&UdpPacket::new(b"", &v6)).unwrap();
+        assert_eq!(body.len(), 1 + 20 + 2);
+        assert_eq!(body[0], 0x02);
+        assert_eq!(body[1], 6);
+        assert_eq!(body[18..], [0x01, 0xbb, 0, 0, 0]);
+
+        let scoped = std::net::SocketAddr::V6(std::net::SocketAddrV6::new(
+            "fe80::1".parse().unwrap(),
+            5353,
+            0,
+            7,
+        ));
+        let s = UdpAddr::from_socket(&scoped);
+        assert_eq!(s.ip, "fe80::1");
+        assert_eq!(s.zone, "7", "非零 scope_id 的既有数字字符串行为不变");
+    }
+
+    /// v2 编码器对 mapped 地址同样走 Go `To4()` 分支：family 4；若还带 zone，
+    /// 与官方 `validateBinaryUDPAddr` 一样拒绝（`IPv4 zone is forbidden`），
+    /// 长度预算与编码器同口径。
+    #[test]
+    fn udp_binary_mapped_地址按_go_的_to4_编码且_mapped_zone_报错() {
+        let mapped = |zone: &str| UdpPacket {
+            content: Some(vec![1]),
+            local_addr: None,
+            remote_addr: Some(UdpAddr {
+                ip: "::ffff:203.0.113.7".into(),
+                port: 53,
+                zone: zone.into(),
+            }),
+        };
+        let pkt = mapped("");
+        let body = encode_udp_binary(&pkt).unwrap();
+        assert_eq!(
+            &body[..9],
+            &[0x02, 4, 203, 0, 113, 7, 0, 53, 0],
+            "mapped 必须写 family 4 且 zoneLen 为 0"
+        );
+        assert_eq!(udp_binary_body_len(&pkt).unwrap(), 1 + 8 + 2 + 1);
+        assert_eq!(max_udp_binary_payload(&pkt, 10240).unwrap(), Some(10_229));
+        assert_eq!(
+            decode_udp_binary(&body).unwrap().remote_addr.unwrap(),
+            UdpAddr {
+                ip: "203.0.113.7".into(),
+                port: 53,
+                zone: String::new(),
+            }
+        );
+
+        // Go：`addr.IP.To4() != nil && addr.Zone != ""` → "IPv4 zone is forbidden"。
+        for bad in [mapped("0"), mapped("eth0")] {
+            let err = encode_udp_binary(&bad).expect_err("mapped + zone 必须报错");
+            assert!(err.to_string().contains("IPv4"), "{err}");
+            assert!(encode_udp_binary_with_headroom(&bad, 9).is_err());
+            assert!(udp_binary_body_len(&bad).is_err());
+            assert!(max_udp_binary_payload(&bad, 10240).is_err());
+        }
+
+        // 老对端可能仍发来 family 6 的 mapped 地址；解码时收敛成 V4，之后再编码
+        // 与 Go 一致地写 family 4。
+        let mut raw = vec![0x02, 6];
+        raw.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 203, 0, 113, 7]);
+        raw.extend_from_slice(&[0, 53, 0, 0, 1, 1]);
+        let decoded = decode_udp_binary(&raw).unwrap();
+        assert_eq!(
+            decoded.remote_addr.as_ref().unwrap().ip,
+            "203.0.113.7"
+        );
+        assert_eq!(
+            encode_udp_binary(&decoded).unwrap()[..9],
+            [0x02, 4, 203, 0, 113, 7, 0, 53, 0]
+        );
+    }
+
+    /// `key()` 与 `to_socket()` 对 mapped 地址的归一：mapped 与纯 V4 是同一个
+    /// 访客、同一个会话 key（官方 frpc 在 v1 回包里会把它写成 `127.0.0.1`）。
+    #[test]
+    fn udp_addr_key_与_to_socket_归一_mapped_地址() {
+        let mapped = UdpAddr {
+            ip: "::ffff:203.0.113.7".into(),
+            port: 53,
+            zone: "0".into(),
+        };
+        let v4 = UdpAddr {
+            ip: "203.0.113.7".into(),
+            port: 53,
+            zone: String::new(),
+        };
+        assert_eq!(mapped.key(), "203.0.113.7:53");
+        assert_eq!(mapped.key(), v4.key(), "mapped 与纯 V4 必须共用一个会话");
+        assert_eq!(mapped.to_socket(), Some("203.0.113.7:53".parse().unwrap()));
+        assert_eq!(v4.to_socket(), Some("203.0.113.7:53".parse().unwrap()));
+
+        // 真正的 IPv6（非 mapped）仍带方括号与 zone，不受影响。
+        let v6 = UdpAddr {
+            ip: "fe80::1".into(),
+            port: 53,
+            zone: "eth0".into(),
+        };
+        assert_eq!(v6.key(), "[fe80::1%eth0]:53");
+        assert_eq!(v6.to_socket().unwrap().port(), 53);
+        assert!(v6.to_socket().unwrap().is_ipv6());
     }
 }

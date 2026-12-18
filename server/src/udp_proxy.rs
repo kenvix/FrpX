@@ -24,7 +24,7 @@ use std::{
 use anyhow::{Context, Result};
 use nfrp_common::frp::{
     conn::FrpConn,
-    msg::{FrpMessage, Ping, StartWorkConn, UdpPacket},
+    msg::{canonicalize_udp_ip, FrpMessage, Ping, StartWorkConn, UdpPacket},
 };
 use tokio::{net::UdpSocket, sync::mpsc, time::interval};
 use tracing::{debug, info, warn};
@@ -48,7 +48,11 @@ struct SeenVisitorIps {
 
 impl SeenVisitorIps {
     /// 记下一个"真的给我们发过包"的访客 IP。
+    ///
+    /// Round 21：按 Go `net.IP.To4()` 的视角归一，IPv4-mapped IPv6（双栈
+    /// `proxyBindAddr="::"` 监听上的 IPv4 访客）与纯 IPv4 记为同一个地址。
     fn record(&self, ip: IpAddr) {
+        let ip = canonicalize_udp_ip(ip);
         if let Ok(mut g) = self.inner.lock() {
             if g.len() >= MAX_SEEN_VISITOR_IPS {
                 // 满了就清空重建：UDP 访客地址本就易变，清空最多让极少数
@@ -68,6 +72,10 @@ impl SeenVisitorIps {
     /// 锁中毒时返回 `true`（放行）：这里的选择是"宁可少拦，不要卡死转发"。
     ///   UDP 代理断掉是**确定的**服务中断，而漏拦一个回包只是少一层加固。
     fn allows(&self, ip: IpAddr) -> bool {
+        // 与 `record` 同一口径：官方 frpc 的 v1 回包会把 mapped 地址写成
+        // `127.0.0.1`，而双栈 socket 的 `recv_from` 给的是 `::ffff:127.0.0.1`；
+        // 不归一就会把正常回包当成"从未见过"丢弃。
+        let ip = canonicalize_udp_ip(ip);
         match self.inner.lock() {
             Ok(g) => g.contains(&ip),
             Err(_) => true,
@@ -492,9 +500,10 @@ mod tests {
         assert!(seen.allows(ip("203.0.113.7")));
     }
 
-    /// IPv4 / IPv6 各自独立，不能互相串。
+    /// IPv4 / IPv6 各自独立，不能互相串；但 IPv4-mapped IPv6 就是同一个 IPv4
+    /// （Go `net.IP.To4()` 语义）。
     #[test]
-    fn v4_与_v6_互不放行() {
+    fn v4_与_v6_仍互相隔离而_mapped_视为同一个_v4() {
         let seen = SeenVisitorIps::default();
         seen.record(ip("203.0.113.7"));
         assert!(seen.allows(ip("203.0.113.7")));
@@ -502,9 +511,20 @@ mod tests {
             !seen.allows(ip("2001:db8::1")),
             "v6 地址不得被 v4 的登记放行"
         );
+        // Round 21：双栈 socket 的 recv_from 给 `::ffff:203.0.113.7`，而官方
+        // frpc 的 v1 回包把它规范成 `203.0.113.7`；两者必须是同一个访客。
         assert!(
-            !seen.allows(ip("::ffff:203.0.113.7")),
-            "v4-mapped v6 也是不同地址"
+            seen.allows(ip("::ffff:203.0.113.7")),
+            "mapped 地址与纯 v4 是同一个访客，回包才能放行"
+        );
+
+        // 反向：先记下 mapped 形状，纯 v4 的客户端回包同样放行。
+        let seen = SeenVisitorIps::default();
+        seen.record(ip("::ffff:203.0.113.7"));
+        assert!(seen.allows(ip("203.0.113.7")));
+        assert!(
+            !seen.allows(ip("2001:db8::1")),
+            "归一只影响 mapped，真正的 v6 仍不得串访"
         );
     }
 
@@ -637,6 +657,71 @@ mod tests {
         assert_eq!(pkt.payload(), b"after-reset");
         assert!(!reader.is_finished(), "读任务应在瞬时错误后继续运行");
         reader.abort();
+    }
+
+    /// Round 21：双栈 `[::]` 监听上的 IPv4 访客在 `recv_from` 里是
+    /// `::ffff:a.b.c.d`（scope 0）。发出的 UdpPacket 必须已归一成 Go 的形态
+    /// （纯 IPv4 + 空 zone），`seen_ips` 必须放行官方 frpc 回包里的 `127.0.0.1`，
+    /// 且 `to_socket` 归一成 V4 后能真的把响应写回 IPv4 访客。
+    #[tokio::test]
+    async fn 双栈_udp_监听上的_ipv4_访客被归一且可回写() {
+        use nfrp_common::frp::msg::UdpAddr;
+
+        let Ok(udp) = UdpSocket::bind("[::]:0").await else {
+            // 无 IPv6 的裁剪环境：跳过（不是失败）。
+            eprintln!("跳过：本机无法绑定 [::]:0");
+            return;
+        };
+        let port = udp.local_addr().unwrap().port();
+        let server_addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+        let visitor = UdpSocket::bind("127.0.0.1:0").await.expect("bind visitor");
+        let visitor_addr = visitor.local_addr().unwrap();
+        visitor
+            .send_to(b"ping-v4", server_addr)
+            .await
+            .expect("访客发包");
+
+        let mut buf = [0u8; 64];
+        let (n, raw_src) = tokio::time::timeout(Duration::from_secs(3), udp.recv_from(&mut buf))
+            .await
+            .expect("双栈 socket 应收到 IPv4 访客报文")
+            .expect("recv_from 失败");
+        assert_eq!(&buf[..n], b"ping-v4");
+
+        // 双栈常见的是 V6 mapped（Windows / Linux 均如此），但即便平台直接
+        // 给出 V4，线上编码也必须是纯 V4 + 空 zone。
+        let pkt = UdpPacket::new(&buf[..n], &raw_src);
+        let remote = pkt.remote_addr.as_ref().expect("remote_addr");
+        assert_eq!(
+            remote,
+            &UdpAddr {
+                ip: "127.0.0.1".into(),
+                port: visitor_addr.port(),
+                zone: String::new(),
+            },
+            "原始 src={raw_src:?} 必须被规范成 127.0.0.1 + 空 zone"
+        );
+        let json = serde_json::to_string(&pkt).unwrap();
+        assert!(json.contains(r#""IP":"127.0.0.1""#), "{json}");
+        assert!(json.contains(r#""Zone":"""#), "{json}");
+        assert!(!json.contains("::ffff"), "{json}");
+
+        // 读循环记下的是原始 src；官方 frpc 的 v1 回包会把地址写成 127.0.0.1。
+        let seen = SeenVisitorIps::default();
+        seen.record(raw_src.ip());
+        let dst = remote.to_socket().expect("to_socket");
+        assert!(seen.allows(dst.ip()), "mapped 访客的回包必须被放行");
+        assert_eq!(dst, visitor_addr, "to_socket 归一后应等于访客的 V4 地址");
+
+        // 双栈 socket 用 V4 目标 send_to 应能送到 IPv4 访客（与官方 Go 相同）。
+        udp.send_to(b"pong-v4", dst).await.expect("回写 IPv4 访客");
+        let mut rbuf = [0u8; 64];
+        let (rn, from) = tokio::time::timeout(Duration::from_secs(3), visitor.recv_from(&mut rbuf))
+            .await
+            .expect("访客应收到回包")
+            .expect("访客 recv_from 失败");
+        assert_eq!(&rbuf[..rn], b"pong-v4");
+        assert_eq!(from, server_addr, "回包应来自双栈监听端口");
     }
 
     /// 回归：接收任务退出时必须唤醒主 select，否则主循环还挂在

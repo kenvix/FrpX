@@ -3001,13 +3001,16 @@ mod tests {
     }
 
     /// Round 12：v1 二进制 UDP 未协商 `udp_large`（旧版 NFrp 对端）时，
-    /// 发送端按 10,240 消息上限截断载荷（IPv4 10,229 / IPv6 10,216），
+    /// 发送端按 10,240 消息上限截断载荷（IPv4 10,229 / IPv6 10,217），
     /// 接收端正常解出截断后的包 —— 不再因为超限而断开工作连接。
+    ///
+    /// Round 21：scope 0 的 IPv6 现在写空 zone（Go 口径），IPv6 地址比旧
+    /// `Zone:"0"` 时短 1 字节，因此二进制边界从 10,216 变为 10,217。
     #[tokio::test]
     async fn v1_二进制_旧对端按_10240_安全截断() {
         for (remote, want) in [
             ("127.0.0.1:65535", 10_229usize),
-            ("[2001:db8::1]:65535", 10_216),
+            ("[2001:db8::1]:65535", 10_217),
         ] {
             let (a, b) = tokio::io::duplex(256 * 1024);
             let mut sender = FrpConn::new(Box::pin(a), WireVersion::V1);
@@ -3043,13 +3046,16 @@ mod tests {
     }
 
     /// Round 12：v1 JSON（官方 frp 对端 / 未协商二进制）按 10,240 消息上限
-    /// 截断载荷：IPv4 7,638 / IPv6(zone "0") 7,635 / 最长 IPv6 7,614。
+    /// 截断载荷：IPv4 7,638 / IPv6(空 zone) 7,638 / 最长 IPv6 7,617。
+    ///
+    /// Round 21：scope 0 的 IPv6 现在写空 zone（Go 口径），每个 IPv6 地址的
+    /// JSON 少 1 字节，边界从 7,635 / 7,614 抬到 7,638 / 7,617。
     #[tokio::test]
     async fn v1_json_官方对端按_10240_安全截断() {
         for (remote, want) in [
             ("127.0.0.1:65535", 7_638usize),
-            ("[2001:db8::1]:65535", 7_635),
-            ("[ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff]:65535", 7_614),
+            ("[2001:db8::1]:65535", 7_638),
+            ("[ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff]:65535", 7_617),
         ] {
             let (a, b) = tokio::io::duplex(256 * 1024);
             let mut sender = FrpConn::new(Box::pin(a), WireVersion::V1);
@@ -3156,7 +3162,7 @@ mod tests {
             }
         }
 
-        // IPv6 local + remote 各带 zone "0"：body 65,552 + 2 = 65,554 > 65,536。
+        // IPv6 local + remote（scope 0 ⇒ 空 zone）：body 65,550 + 2 = 65,552 > 65,536。
         let (a, b) = tokio::io::duplex(256 * 1024);
         let mut sender = FrpConn::new(Box::pin(a), WireVersion::V2);
         let mut receiver = FrpConn::new(Box::pin(b), WireVersion::V2);
@@ -3169,7 +3175,7 @@ mod tests {
         ));
         let limit = wire::MAX_FRAME_PAYLOAD - 2;
         let want = msg::max_udp_binary_payload(&pkt, limit).unwrap().unwrap();
-        assert_eq!(want, msg::MAX_UDP_PAYLOAD_SIZE - 18);
+        assert_eq!(want, msg::MAX_UDP_PAYLOAD_SIZE - 16);
         sender
             .send_msg(&FrpMessage::UdpPacket(pkt.clone()))
             .await
