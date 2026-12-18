@@ -8,7 +8,7 @@
 //! （`open`、`run_session`）写入，其余使用方只读；`quic` 的 `Endpoint` 必须与
 //! `Connection` 同生共死（只留 Connection 会在 drop 时断链）。
 
-use std::{sync::Arc, time::Duration};
+use std::{net::IpAddr, sync::Arc, time::Duration};
 
 use anyhow::{anyhow, bail, Context, Result};
 use nfrp_common::{
@@ -245,45 +245,120 @@ impl ServerLink {
     }
 }
 
+/// 检查 QUIC 出口 IP 是否变化的周期。
+///
+/// 5 秒是"WiFi 切 4G 后用户能忍受的空窗"与"不要无谓唤醒"之间的折中：
+/// 迁移本身是一次 `rebind`，不重建连接，所以快慢只影响切换后的恢复时间。
+const QUIC_MIGRATION_INTERVAL: Duration = Duration::from_secs(5);
+
+/// 根据上一次确认的出口 IP，判断这一轮是否需要迁移 QUIC 连接。
+///
+/// **不能**拿 `endpoint.local_addr()` 的 IP 当"上次出口"：NLink QUIC 以
+/// `bind = None` 建连，初始 socket 绑在通配地址（`0.0.0.0` / `::`）上，
+/// `local_addr()` 的 IP 只是通配地址，不是路由选出的真实出口。此前直接拿它
+/// 和 `outbound_ip()` 比较，通配地址永远不相等，于是首个 tick（立刻触发）
+/// 就会无谓地 rebind，在登录握手中途换掉 UDP 五元组，并打出误导性的
+/// "出口已变化"日志。
+///
+/// 因此改为记录上一次真实的**出站** IP（任务启动时由 `outbound_ip` 探测）：
+/// - 还没有基线（启动探测失败）→ 本次只建立基线，不迁移；
+/// - 出站 IP 与基线相同 → 不迁移；
+/// - 出站 IP 真的变了 → 返回 `新出口:0` 作为迁移目标；
+/// - 当前本地地址已是新出口（非通配且等于出站 IP）→ 无需重复迁移。
+fn migration_target(
+    last_outbound: Option<IpAddr>,
+    current_local: std::net::SocketAddr,
+    outbound: IpAddr,
+) -> Option<std::net::SocketAddr> {
+    let previous = last_outbound?;
+    if previous == outbound {
+        return None;
+    }
+    if !current_local.ip().is_unspecified() && current_local.ip() == outbound {
+        return None;
+    }
+    Some(std::net::SocketAddr::new(outbound, 0))
+}
+
+/// 迁移器的单轮：探测真实出站 IP，仅在它相对基线发生变化时 rebind。
+///
+/// 返回 `false` 表示链路已经不是 QUIC（例如 NLink QUIC 建连失败、回退到了
+/// TCP），看门狗应退出；探测失败（`None`）时保留原基线，下一轮继续试。
+async fn poll_quic_migration<F, Fut>(
+    link: &ServerLink,
+    last_outbound: &mut Option<IpAddr>,
+    server: std::net::SocketAddr,
+    probe_outbound: &mut F,
+) -> bool
+where
+    F: FnMut(std::net::SocketAddr) -> Fut,
+    Fut: std::future::Future<Output = Option<IpAddr>>,
+{
+    let Some(cur) = link.quic_local_addr() else {
+        return false;
+    };
+    let Some(ip) = probe_outbound(server).await else {
+        return true;
+    };
+    match migration_target(*last_outbound, cur, ip) {
+        // 首次观察或出口未变：只刷新基线，不扰动在途连接。
+        None => *last_outbound = Some(ip),
+        Some(target) => match link.rebind_quic(target).await {
+            Ok(()) => {
+                *last_outbound = Some(ip);
+                info!(from = %cur, to = %target, "QUIC 连接已迁移到新的本地出口");
+            }
+            // 迁移失败时保留旧基线：下一轮若出口仍不同会再试一次。
+            Err(e) => warn!("QUIC 连接迁移失败：{e:#}"),
+        },
+    }
+    true
+}
+
+/// NLink QUIC 迁移看门狗主循环。
+///
+/// 抽成独立函数是为了让测试能注入"出站 IP 探测"并直接驱动单轮逻辑。
+/// 基线在进入 ticker 之前就用任务启动时的 `outbound_ip` 建立，所以首次
+/// tick（Tokio 的 `interval` 第一拍立即触发）在出口未变时不会 rebind。
+async fn run_quic_migrator<F, Fut>(
+    link: std::sync::Weak<ServerLink>,
+    server: std::net::SocketAddr,
+    period: Duration,
+    mut probe_outbound: F,
+) where
+    F: FnMut(std::net::SocketAddr) -> Fut,
+    Fut: std::future::Future<Output = Option<IpAddr>>,
+{
+    let mut last_outbound = probe_outbound(server).await;
+    let mut ticker = interval(period);
+    loop {
+        ticker.tick().await;
+        let Some(link) = link.upgrade() else {
+            break;
+        };
+        if !poll_quic_migration(&link, &mut last_outbound, server, &mut probe_outbound).await {
+            break;
+        }
+    }
+}
+
 /// 网络切换自动迁移：每 5 秒看一次"到服务端的出口 IP 变了没"。
 ///
 /// 用一个 `Weak` 持有 `ServerLink`：会话结束、链路被回收后这个任务自己退出，
 /// 不会因为"迁移器还活着"把整条连接（以及它的 QUIC endpoint）留着不放。
-///
-/// 5 秒是"WiFi 切 4G 后用户能忍受的空窗"与"不要无谓唤醒"之间的折中：
-/// 迁移本身是一次 `rebind`，不重建连接，所以快慢只影响切换后的恢复时间。
 pub(crate) fn spawn_quic_migrator(link: std::sync::Weak<ServerLink>, cfg: Arc<ClientConfig>) {
     tokio::spawn(async move {
         let Ok(server) = nlink_quic_server_addr(&cfg).await else {
             return;
         };
-        let mut ticker = interval(Duration::from_secs(5));
-        loop {
-            ticker.tick().await;
-            let Some(link) = link.upgrade() else {
-                break;
-            };
-            let Some(cur) = link.quic_local_addr() else {
-                break;
-            };
-            let Some(ip) = outbound_ip(server).await else {
-                continue;
-            };
-            if ip == cur.ip() {
-                continue;
-            }
-            let target = std::net::SocketAddr::new(ip, 0);
-            match link.rebind_quic(target).await {
-                Ok(()) => info!(from = %cur, to = %target, "QUIC 连接已迁移到新的本地出口"),
-                Err(e) => warn!("QUIC 连接迁移失败：{e:#}"),
-            }
-        }
+        run_quic_migrator(link, server, QUIC_MIGRATION_INTERVAL, outbound_ip).await;
     });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[test]
     fn nlink_quic_门控看运行期开关与编译期能力() {
@@ -307,5 +382,168 @@ mod tests {
             !nlink_quic_requested(&cfg),
             "显式关掉 quic 时即使 features 里写了也不应尝试"
         );
+    }
+
+    #[test]
+    fn migration_target_只认真实出站_ip_变化() {
+        let wildcard_v4: std::net::SocketAddr = "0.0.0.0:57403".parse().unwrap();
+        let wildcard_v6: std::net::SocketAddr = "[::]:57403".parse().unwrap();
+        let a: IpAddr = "127.0.0.1".parse().unwrap();
+        let b: IpAddr = "127.0.0.2".parse().unwrap();
+        let c: IpAddr = "2001:db8::1".parse().unwrap();
+
+        // 没有基线（启动探测失败）：第一次观察只建立基线，不迁移。
+        assert_eq!(migration_target(None, wildcard_v4, a), None);
+        assert_eq!(migration_target(None, wildcard_v6, c), None);
+
+        // 首个 tick：基线来自启动时的 outbound_ip，通配 local_addr 不能让它误判。
+        assert_eq!(migration_target(Some(a), wildcard_v4, a), None);
+        assert_eq!(migration_target(Some(c), wildcard_v6, c), None);
+
+        // 真实出口 IP 变化：必须返回新 IP + 由内核选端口。
+        assert_eq!(
+            migration_target(Some(a), wildcard_v4, b),
+            Some("127.0.0.2:0".parse().unwrap())
+        );
+        assert_eq!(
+            migration_target(Some(a), wildcard_v6, c),
+            Some("[2001:db8::1]:0".parse().unwrap())
+        );
+
+        // 基线已更新到当前出口：保持不变时不再迁移。
+        let bound_b: std::net::SocketAddr = "127.0.0.2:4567".parse().unwrap();
+        assert_eq!(migration_target(Some(b), bound_b, b), None);
+        assert_eq!(
+            migration_target(Some(b), bound_b, a),
+            Some("127.0.0.1:0".parse().unwrap())
+        );
+
+        // 已经绑定在新出口上（非通配），无需重复迁移。
+        assert_eq!(migration_target(Some(a), bound_b, b), None);
+    }
+
+    /// 真实 QUIC 连接上的探测：首次 tick 的 `local_addr` 是通配地址，不能因此
+    /// 触发迁移；只有出站 IP 真的变化（用回环别名 127.0.0.2 模拟 WiFi→4G）
+    /// 才必须 rebind 到新 IP，且连接仍能收发。
+    #[tokio::test]
+    async fn quic_迁移器_首次通配_tick_不迁移_出口变化才迁移() {
+        let server = frp::quic::listen_with_alpn(
+            &"127.0.0.1:0".parse().expect("服务端地址"),
+            nfrp_common::nlink::ALPN,
+        )
+        .await
+        .expect("监听 NLink QUIC");
+        let server_addr = server.local_addr().expect("服务端本地地址");
+        let accept = frp::quic::spawn_stream_acceptor(server, |mut stream, _peer| async move {
+            let mut buf = [0u8; 64];
+            loop {
+                match stream.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if stream.write_all(&buf[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+
+        let (endpoint, conn) = frp::quic::connect_with_timeout_alpn(
+            &server_addr,
+            None,
+            nfrp_common::nlink::ALPN,
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("NLink QUIC 握手");
+        let link = ServerLink {
+            cfg: Arc::new(ClientConfig::default()),
+            wire: frp::WireVersion::V2,
+            mux: None,
+            quic: Some((endpoint, conn)),
+            udp_binary: std::sync::atomic::AtomicBool::new(false),
+            udp_large: std::sync::atomic::AtomicBool::new(false),
+            nlink_caps: AtomicU64::new(0),
+            token_source: None,
+        };
+
+        let before = link.quic_local_addr().expect("QUIC 当前本地地址");
+        assert!(
+            before.ip().is_unspecified(),
+            "bind=None 的初始 local_addr 应是通配地址（0.0.0.0/::），实际 {before}"
+        );
+        let outbound_a = outbound_ip(server_addr).await.expect("探测出站 IP");
+        let outbound_b: IpAddr = "127.0.0.2".parse().expect("回环别名");
+        assert_ne!(outbound_a, outbound_b);
+
+        // 模拟任务启动时的基线探测：第一次 tick 出口没变，通配 local_addr 不能让
+        // 迁移器误以为出口变了。
+        let mut baseline = Some(outbound_a);
+        let mut unchanged = |_: std::net::SocketAddr| async move { Some(outbound_a) };
+        assert!(poll_quic_migration(&link, &mut baseline, server_addr, &mut unchanged).await);
+        let after_first_tick = link.quic_local_addr().expect("tick 后本地地址");
+        assert_eq!(
+            after_first_tick, before,
+            "首个 tick 出口未变时不得 rebind（端口和通配 IP 都应保持）"
+        );
+        assert_eq!(baseline, Some(outbound_a));
+
+        // 真实出口变化：必须迁到新 IP 的新端口。
+        let mut changed = |_: std::net::SocketAddr| async move { Some(outbound_b) };
+        assert!(poll_quic_migration(&link, &mut baseline, server_addr, &mut changed).await);
+        let after_change = link.quic_local_addr().expect("迁移后本地地址");
+        assert_eq!(after_change.ip(), outbound_b, "出口 IP 变化必须触发 rebind");
+        assert_ne!(
+            after_change.port(),
+            before.port(),
+            "rebind 之后本地 UDP 端口必须真的换掉"
+        );
+        assert_eq!(baseline, Some(outbound_b), "迁移成功后基线应更新");
+
+        // 迁移后同一条 QUIC 连接（CID）应仍能收发数据。
+        let conn = &link.quic.as_ref().expect("QUIC").1;
+        let mut buf = [0u8; 64];
+        let mut ok = false;
+        for _ in 0..40 {
+            let Ok((mut send, mut recv)) = conn.open_bi().await else {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                continue;
+            };
+            if send.write_all(b"after").await.is_err() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                continue;
+            }
+            match tokio::time::timeout(Duration::from_millis(300), recv.read(&mut buf)).await {
+                Ok(Ok(Some(n))) if &buf[..n] == b"after" => {
+                    ok = true;
+                    break;
+                }
+                _ => tokio::time::sleep(Duration::from_millis(50)).await,
+            }
+        }
+        assert!(ok, "迁移后 QUIC 连接必须仍能收发数据");
+
+        // 出口再切一次：基线应已更新，所以还能检测到下一次真实变化。
+        let mut changed_back = |_: std::net::SocketAddr| async move { Some(outbound_a) };
+        assert!(poll_quic_migration(&link, &mut baseline, server_addr, &mut changed_back).await);
+        let after_back = link.quic_local_addr().expect("再次迁移后本地地址");
+        assert_eq!(after_back.ip(), outbound_a, "第二次真实变化也必须迁移");
+        assert_ne!(after_back.port(), after_change.port());
+
+        // 出口不变时再 tick 一次：不应再换端口。
+        let mut stable = |_: std::net::SocketAddr| async move { Some(outbound_a) };
+        assert!(poll_quic_migration(&link, &mut baseline, server_addr, &mut stable).await);
+        assert_eq!(
+            link.quic_local_addr(),
+            Some(after_back),
+            "出口稳定时不得重复 rebind"
+        );
+
+        link.quic
+            .as_ref()
+            .expect("QUIC")
+            .0
+            .close(0u32.into(), b"bye");
+        accept.abort();
     }
 }
