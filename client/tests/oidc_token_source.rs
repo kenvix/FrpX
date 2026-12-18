@@ -222,6 +222,14 @@ fn exec_count(counter: &Path) -> usize {
         .unwrap_or(0)
 }
 
+fn verify_output(config: &Path) -> std::process::Output {
+    let mut cmd = Command::new(BIN);
+    cmd.args(["--allow-unsafe", "TokenSourceExec", "verify", "-c"])
+        .arg(config);
+    hide_window(&mut cmd);
+    cmd.output().expect("运行 nfrp-client verify")
+}
+
 fn args_toml(args: &[String]) -> String {
     args.iter()
         .map(|a| toml_str(a))
@@ -383,4 +391,42 @@ fn exec_token_source_startup_requires_allow_unsafe_before_running_command() {
         0,
         "安全门拒绝前不应执行 auth.oidc.tokenSource.exec 命令"
     );
+}
+
+/// 官方 `ExecSource.Validate` 还会拒绝空的 env name 和含 `=` 的 env name。
+/// NFRP 以前只在 `execute` 时查空 name（且不查 `=`），`verify` 会给这类配置
+/// 假的绿灯；这里锁死 `auth.oidc.tokenSource` 的 `verify` 形状校验也覆盖它们。
+#[test]
+fn verify_rejects_invalid_exec_env_names_in_oidc_token_source() {
+    let dir = TempDir::new("verify-env");
+    let command = if cfg!(windows) {
+        "cmd.exe"
+    } else {
+        "/bin/true"
+    };
+    for (bad_name, needle) in [("", "不能为空"), ("A=B", "不能包含")] {
+        let token_source = format!(
+            "type = \"exec\"\n[auth.oidc.tokenSource.exec]\ncommand = {}\n\
+             env = [{{ name = {}, value = \"v\" }}]\n",
+            toml_str(command),
+            toml_str(bad_name)
+        );
+        let cfg = write_config(dir.path(), 7000, &token_source, "", 60);
+        let out = verify_output(&cfg);
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "env name={bad_name:?} 应被 verify 拒绝（官方 ExecSource.Validate）：\n{text}"
+        );
+        assert!(
+            text.contains("auth.oidc.tokenSource") && text.contains("env"),
+            "错误要指出 auth.oidc.tokenSource.exec.env：\n{text}"
+        );
+        assert!(text.contains(needle), "要说明 env 形状错在哪：\n{text}");
+    }
 }

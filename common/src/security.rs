@@ -339,6 +339,17 @@ impl ValueSource {
                 if e.command.trim().is_empty() {
                     anyhow::bail!("tokenSource.exec.command 不能为空");
                 }
+                // 官方 `ExecSource.Validate`：env name 不能为空，也不能含 '='。
+                // 以前只在真正 `run_exec` 时查空 name、且不查 '='，于是
+                // `frpc verify` / 启动预检都会放行一份官方拒绝的配置。
+                for kv in &e.env {
+                    if kv.name.trim().is_empty() {
+                        anyhow::bail!("tokenSource.exec.env 的名字不能为空");
+                    }
+                    if kv.name.contains('=') {
+                        anyhow::bail!("tokenSource.exec.env 的名字不能包含 '='");
+                    }
+                }
             }
             "" => anyhow::bail!("tokenSource 缺少 type（只支持 \"file\" / \"exec\"）"),
             other => {
@@ -2405,6 +2416,26 @@ value = "https://vault:8200"
             ..Default::default()
         };
         assert!(v.validate().unwrap_err().to_string().contains("command"));
+
+        // type=exec 的 env 形状：空 name / name 含 '=' 都要在 validate 阶段拒绝
+        // （官方 ExecSource.Validate 的语义，verify 也必须报）。
+        for (bad_name, needle) in [("", "不能为空"), ("A=B", "不能包含")] {
+            let v = ValueSource {
+                kind: "exec".into(),
+                exec: Some(ExecSource {
+                    command: "get-token".into(),
+                    env: vec![ExecEnvVar {
+                        name: bad_name.into(),
+                        value: "v".into(),
+                    }],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let e = v.validate().unwrap_err().to_string();
+            assert!(e.contains("env"), "要指出是 exec.env：{e}");
+            assert!(e.contains(needle), "要说明 env 形状哪里错：{e}");
+        }
     }
 
     /// Round 22 finding 2：启动与 `verify` 共用同一条 tokenSource 校验路径。
