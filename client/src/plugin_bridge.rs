@@ -283,6 +283,19 @@ impl Bridge {
         S: AsyncRead + AsyncWrite + Unpin + 'static,
     {
         let mut up = self.dial_upstream(ctx.dns_server).await?;
+        // 官方 `TLS2RawPlugin.Handle`：TLS 握手完成、拨通 localAddr 之后，先写
+        // `connInfo.ProxyProtocolHeader`，再开始对拷。和 `unix_domain_socket`
+        // 一样，PROXY 头写向**本地上游**这一侧。
+        if let Some(head) = ctx.proxy_header.as_deref() {
+            up.write_all(head)
+                .await
+                .context("向 tls2raw 上游写 PROXY 头失败")?;
+            debug!(
+                proxy = %ctx.proxy_name,
+                bytes = head.len(),
+                "已向 tls2raw 上游发送 PROXY 协议头"
+            );
+        }
         debug!(proxy = %ctx.proxy_name, upstream = %self.local_addr, "tls2raw：TLS 已终止，开始裸对流拷");
         util::relay_between(stream, &mut up).await?;
         Ok(())
@@ -304,6 +317,9 @@ impl Bridge {
             };
             let mut req = HeadParts::parse(&lines)?;
             let client_keep = wants_keep_alive(&req);
+            let client_http_1_0 = req
+                .start_token(2)
+                .is_some_and(|v| v.eq_ignore_ascii_case("HTTP/1.0"));
             let upgrading = wants_upgrade(&req);
 
             // **请求侧 framing 校验**。
@@ -410,7 +426,20 @@ impl Bridge {
             // 只能靠关连接来表示"体到这儿结束"。必须**在写响应头之前**告诉客户端。
             let framed =
                 has_no_body(&resp) || is_chunked(&resp) || body_length(&resp).is_some() || switched;
-            let keep = client_keep && wants_keep_alive(&resp) && framed;
+            // 访客侧的 keep-alive 只看**访客自己**还想不想复用、以及这条响应
+            // 的边界能不能界定，**不看上游响应里的 `Connection`**。
+            //
+            // 上游那条连接是我们自己用 `Connection: close` 新拨的（见
+            // `rewrite_request`），每条请求用完即弃；Go `net/http`、nginx 等
+            // 合规后端会照请求回 `Connection: close`。那个 close 只描述**上游
+            // 那一跳**，不代表访客也要关。原先的
+            // `keep = client_keep && wants_keep_alive(&resp) && framed` 把回显的
+            // close 当成访客的意愿，于是每条响应都回 `Connection: close` 并退出
+            // 循环，同一访客连接上的第二条请求直接 EOF（官方 frpc 不会）。
+            let keep = client_keep && framed;
+            let server_http_1_0 = resp
+                .start_token(0)
+                .is_some_and(|v| v.eq_ignore_ascii_case("HTTP/1.0"));
 
             // **响应侧剥逐跳头**。
             //
@@ -442,6 +471,12 @@ impl Bridge {
                 }
             } else if !keep {
                 resp.set("Connection", "close");
+            } else if client_http_1_0 || server_http_1_0 {
+                // HTTP/1.0 默认短连接：要复用得显式回 `Connection: keep-alive`
+                // （官方 Go `http.Server` 在 1.0 keep-alive 请求上正是这么回的）。
+                // 上游若是 1.0 响应，原样转给 1.1 访客时也按 1.0 的规则补上，
+                // 否则访客会按 1.0 的默认语义把连接关掉。
+                resp.set("Connection", "keep-alive");
             }
 
             io.stream.write_all(&resp.to_bytes()).await?;
@@ -740,6 +775,7 @@ mod tests {
             proxy_name: "p",
             src: Some("203.0.113.7:1234".parse().unwrap()),
             dns_server: "",
+            proxy_header: None,
         }
     }
 
@@ -1401,7 +1437,14 @@ mod tests {
         )
         .await;
         let (mut cli, task) = spawn_drive(Bridge::plain(cfg_to(addr), false, false));
-        write_req(&mut cli, b"GET / HTTP/1.1\r\nHost: x\r\n\r\n").await;
+        // 这一条上游回显 `Connection: close`（插件自己按 close 要来的），
+        // 而访客没要求关；`read_resp` 靠 EOF 判断响应结束，所以让访客自己
+        // `Connection: close`，才能等到插件收尾。
+        write_req(
+            &mut cli,
+            b"GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+        )
+        .await;
         let out = read_resp(&mut cli).await; // TIMEOUT = 5s，2s 的响应在窗口内
         assert!(
             out.starts_with(b"HTTP/1.1 200"),
@@ -1446,6 +1489,7 @@ mod tests {
             proxy_name: "p",
             src: Some("203.0.113.7:1234".parse().unwrap()),
             dns_server: "",
+            proxy_header: None,
         }
     }
 
@@ -1531,6 +1575,74 @@ mod tests {
         out
     }
 
+    /// 从流里读出一条完整响应（响应头 + 按 `Content-Length` 声明的体），
+    /// **不等 EOF**。
+    ///
+    /// 用于同一访客连接上连发两条请求的用例：连接被 keep-alive 保留时
+    /// `read_resp` 会一直等到 60s 的读头超时，没法判断第一条响应到哪儿结束。
+    async fn read_one_response<S: AsyncRead + Unpin>(s: &mut S) -> Vec<u8> {
+        let mut got = Vec::new();
+        let mut b = [0u8; 4096];
+        let head_end = loop {
+            if let Some(i) = find_subslice(&got, b"\r\n\r\n") {
+                break i + 4;
+            }
+            let n = tokio::time::timeout(TIMEOUT, s.read(&mut b))
+                .await
+                .expect("访客读响应头超时")
+                .expect("访客读响应头出错");
+            assert!(
+                n > 0,
+                "访客读响应头时遇到 EOF：{:?}",
+                String::from_utf8_lossy(&got)
+            );
+            got.extend_from_slice(&b[..n]);
+        };
+        let head = String::from_utf8_lossy(&got[..head_end]).to_ascii_lowercase();
+        let want: usize = head
+            .lines()
+            .find_map(|l| l.strip_prefix("content-length:"))
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(0);
+        while got.len() < head_end + want {
+            let n = tokio::time::timeout(TIMEOUT, s.read(&mut b))
+                .await
+                .expect("访客读响应体超时")
+                .expect("访客读响应体出错");
+            assert!(
+                n > 0,
+                "访客读响应体时遇到 EOF：{:?}",
+                String::from_utf8_lossy(&got)
+            );
+            got.extend_from_slice(&b[..n]);
+        }
+        got
+    }
+
+    /// 连续 accept `count` 条上游连接，每条读一条请求、回固定响应，返回
+    /// 每条连接实际收到的原始请求。
+    ///
+    /// 桥接插件每条请求都新拨一条上游连接（既定设计），所以同一访客连接上
+    /// 的 `count` 条请求会对应 `count` 次 accept。
+    async fn fake_upstream_many(
+        reply: &'static [u8],
+        count: usize,
+    ) -> (SocketAddr, tokio::task::JoinHandle<Vec<Vec<u8>>>) {
+        let l = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("绑定假上游失败");
+        let addr = l.local_addr().unwrap();
+        let h = tokio::spawn(async move {
+            let mut got = Vec::with_capacity(count);
+            for _ in 0..count {
+                let (s, _) = l.accept().await.expect("假上游 accept 失败");
+                got.push(serve_one(s, reply).await);
+            }
+            got
+        });
+        (addr, h)
+    }
+
     /// 把桥接插件接到内存管道的一端，喂一段原始请求，返回 `(响应, serve 结果)`。
     async fn drive(b: Bridge, req: &[u8]) -> (Vec<u8>, Result<()>) {
         let (mut cli, srv) = tokio::io::duplex(64 * 1024);
@@ -1577,6 +1689,189 @@ mod tests {
         assert!(resp.ends_with("ok"), "响应体要原样搬回来：{resp}");
     }
 
+    /// Round 21 extra（x14-plugin-bridge）：上游按请求回显 `Connection: close`
+    /// 时，不能把访客的 keep-alive 一起关掉。
+    ///
+    /// 回归前 `keep = client_keep && wants_keep_alive(&resp) && framed` 会因
+    /// 上游回显 close 变成 false：第一条响应被写上 `Connection: close`，循环
+    /// 直接退出，同一访客连接上的第二条请求读到 EOF（官方 frpc 是 200）。
+    /// 上游连接本来就是插件按 `Connection: close` 新拨、每条请求用完即弃，
+    /// 上游回什么 Connection 都只描述那一跳，不能代表访客。
+    ///
+    /// 同时覆盖上游**不回** Connection 的对照组，并断言两条上游连接都确实
+    /// 收到 `Connection: close`，证明修的只是访客侧判定、没有改上游语义。
+    #[tokio::test]
+    async fn 上游回显_connection_close_时同一访客连接可以连发两条请求() {
+        const ECHO_CLOSE: &[u8] =
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+        const NO_CONNECTION: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+
+        for (mode, reply) in [("echo-close", ECHO_CLOSE), ("no-connection", NO_CONNECTION)] {
+            let (up, got) = fake_upstream_many(reply, 2).await;
+            let b = Bridge::http2http(cfg_to(up)).unwrap();
+            let (mut cli, srv) = tokio::io::duplex(64 * 1024);
+            let task = tokio::spawn(async move {
+                let ctx = real_ctx();
+                b.serve(Box::pin(srv), Vec::new(), &ctx).await
+            });
+
+            write_req(&mut cli, b"GET /one HTTP/1.1\r\nHost: x\r\n\r\n").await;
+            let first = read_one_response(&mut cli).await;
+            let first_low = String::from_utf8_lossy(&first).to_ascii_lowercase();
+            assert!(
+                first.starts_with(b"HTTP/1.1 200 OK\r\n") && first.ends_with(b"\r\n\r\nok"),
+                "{mode}: 第一条响应不完整：{:?}",
+                String::from_utf8_lossy(&first)
+            );
+            assert!(
+                !first_low.contains("connection: close"),
+                "{mode}: 上游回显的 close 不该转给访客：{first_low}"
+            );
+
+            write_req(&mut cli, b"GET /two HTTP/1.1\r\nHost: x\r\n\r\n").await;
+            let second = read_one_response(&mut cli).await;
+            assert!(
+                second.starts_with(b"HTTP/1.1 200 OK\r\n") && second.ends_with(b"\r\n\r\nok"),
+                "{mode}: 同一访客连接上的第二条请求没拿到完整响应：{:?}",
+                String::from_utf8_lossy(&second)
+            );
+
+            drop(cli);
+            let r = tokio::time::timeout(TIMEOUT, task)
+                .await
+                .unwrap_or_else(|_| panic!("{mode}: 访客断开后插件应收尾"))
+                .expect("插件任务 panic");
+            assert!(r.is_ok(), "{mode}: 插件应正常收尾：{r:?}");
+
+            let reqs = tokio::time::timeout(TIMEOUT, got)
+                .await
+                .unwrap_or_else(|_| panic!("{mode}: 上游没收到两条请求"))
+                .expect("假上游任务 panic");
+            assert_eq!(reqs.len(), 2, "{mode}");
+            for (i, req) in reqs.iter().enumerate() {
+                let req = String::from_utf8_lossy(req);
+                assert!(
+                    req.to_ascii_lowercase().contains("connection: close"),
+                    "{mode}: 第 {} 条上游请求仍应是 Connection: close：{req}",
+                    i + 1
+                );
+            }
+        }
+    }
+
+    /// Round 21 extra：HTTP/1.0 访客显式 `Connection: keep-alive` 时，即使
+    /// 上游回显 `Connection: close`，也要能复用同一连接，并且响应里要
+    /// **显式**回 `Connection: keep-alive`（HTTP/1.0 默认短连接，不回的话
+    /// 访客会按 1.0 语义把连接关掉，与官方 Go `http.Server` 不一致）。
+    #[tokio::test]
+    async fn http10_keepalive_访客不受上游回显_close_影响() {
+        let (up, got) = fake_upstream_many(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+            2,
+        )
+        .await;
+        let b = Bridge::http2http(cfg_to(up)).unwrap();
+        let (mut cli, srv) = tokio::io::duplex(64 * 1024);
+        let task = tokio::spawn(async move {
+            let ctx = real_ctx();
+            b.serve(Box::pin(srv), Vec::new(), &ctx).await
+        });
+
+        write_req(
+            &mut cli,
+            b"GET /one HTTP/1.0\r\nHost: x\r\nConnection: keep-alive\r\n\r\n",
+        )
+        .await;
+        let first = read_one_response(&mut cli).await;
+        let first_low = String::from_utf8_lossy(&first).to_ascii_lowercase();
+        assert!(
+            first.ends_with(b"\r\n\r\nok"),
+            "HTTP/1.0 第一条响应不完整：{first_low}"
+        );
+        assert!(
+            first_low.contains("connection: keep-alive"),
+            "HTTP/1.0 keep-alive 响应必须显式回 Connection: keep-alive：{first_low}"
+        );
+        assert!(
+            !first_low.contains("connection: close"),
+            "HTTP/1.0 keep-alive 响应不能回 Connection: close：{first_low}"
+        );
+
+        write_req(
+            &mut cli,
+            b"GET /two HTTP/1.0\r\nHost: x\r\nConnection: keep-alive\r\n\r\n",
+        )
+        .await;
+        let second = read_one_response(&mut cli).await;
+        assert!(
+            second.ends_with(b"\r\n\r\nok"),
+            "HTTP/1.0 同一连接上的第二条请求失败：{:?}",
+            String::from_utf8_lossy(&second)
+        );
+
+        drop(cli);
+        let r = tokio::time::timeout(TIMEOUT, task)
+            .await
+            .expect("访客断开后插件应收尾")
+            .expect("插件任务 panic");
+        assert!(r.is_ok(), "{r:?}");
+        let reqs = tokio::time::timeout(TIMEOUT, got)
+            .await
+            .expect("上游没收到两条请求")
+            .expect("假上游任务 panic");
+        assert_eq!(reqs.len(), 2);
+    }
+
+    /// Round 21 extra：上游回的是 HTTP/1.0 响应时，状态行原样转给 HTTP/1.1
+    /// 访客；按 1.0 的规则必须显式 `Connection: keep-alive` 才能复用
+    /// （官方 Go `http.Server` 会按访客版本回 1.1 状态行，效果相同）。
+    #[tokio::test]
+    async fn 上游http10响应回显_close_时向http11访客声明_keepalive() {
+        let (up, got) = fake_upstream_many(
+            b"HTTP/1.0 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+            2,
+        )
+        .await;
+        let b = Bridge::http2http(cfg_to(up)).unwrap();
+        let (mut cli, srv) = tokio::io::duplex(64 * 1024);
+        let task = tokio::spawn(async move {
+            let ctx = real_ctx();
+            b.serve(Box::pin(srv), Vec::new(), &ctx).await
+        });
+
+        write_req(&mut cli, b"GET /one HTTP/1.1\r\nHost: x\r\n\r\n").await;
+        let first = read_one_response(&mut cli).await;
+        let first_low = String::from_utf8_lossy(&first).to_ascii_lowercase();
+        assert!(
+            first.starts_with(b"HTTP/1.0 200 OK\r\n") && first.ends_with(b"\r\n\r\nok"),
+            "第一条响应不完整：{first_low}"
+        );
+        assert!(
+            first_low.contains("connection: keep-alive"),
+            "HTTP/1.0 响应给 HTTP/1.1 访客时必须声明 keep-alive：{first_low}"
+        );
+        assert!(
+            !first_low.contains("connection: close"),
+            "不能把上游回显的 close 转给访客：{first_low}"
+        );
+
+        write_req(&mut cli, b"GET /two HTTP/1.1\r\nHost: x\r\n\r\n").await;
+        let second = read_one_response(&mut cli).await;
+        assert!(
+            second.ends_with(b"\r\n\r\nok"),
+            "同一访客连接上的第二条请求失败：{:?}",
+            String::from_utf8_lossy(&second)
+        );
+
+        drop(cli);
+        task.await.unwrap().unwrap();
+        let reqs = tokio::time::timeout(TIMEOUT, got)
+            .await
+            .expect("上游没收到两条请求")
+            .expect("假上游任务 panic");
+        assert_eq!(reqs.len(), 2);
+    }
+
     /// 桥接插件的 `localAddr` 主机名必须经 `dnsServer` 解析，并且多地址走
     /// Happy Eyeballs（mock DNS 首位是黑洞，250ms 后应回退到 127.0.0.1）。
     #[tokio::test]
@@ -1594,6 +1889,7 @@ mod tests {
                 proxy_name: "bridge-dns",
                 src: None,
                 dns_server: &dns_server,
+                proxy_header: None,
             };
             b.serve(Box::pin(srv), Vec::new(), &ctx).await
         });
@@ -1647,6 +1943,7 @@ mod tests {
                 proxy_name: "tls2raw-dns",
                 src: None,
                 dns_server: &dns_server,
+                proxy_header: None,
             };
             b.serve(Box::pin(srv), Vec::new(), &ctx).await
         });
@@ -1671,6 +1968,74 @@ mod tests {
             seen.load(std::sync::atomic::Ordering::Relaxed) > 0,
             "tls2raw 上游主机名必须经 dnsServer 解析"
         );
+    }
+
+    /// `tls2raw` 配了 `proxyProtocolVersion`：TLS 握手完成、拨通 `localAddr`
+    /// 之后必须先写 PROXY 头，再转发明文业务字节（官方
+    /// `TLS2RawPlugin.Handle` 的行为；此前 NFRP 完全没写）。
+    #[tokio::test]
+    async fn tls2raw_先写_proxy_头再转发业务字节() {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up = l.local_addr().unwrap();
+
+        let src: SocketAddr = "203.0.113.7:4321".parse().unwrap();
+        let dst: SocketAddr = "127.0.0.1:18080".parse().unwrap();
+        let header = nfrp_common::proxy_protocol::encode(&src, &dst, "v2").unwrap();
+        let expected_header = header.clone();
+        let expected_len = expected_header.len();
+        let payload = b"raw-bytes-not-http";
+
+        let got = tokio::spawn(async move {
+            let (mut s, _) = l.accept().await.unwrap();
+            let mut buf = vec![0u8; expected_len + payload.len()];
+            s.read_exact(&mut buf).await.unwrap();
+            s.write_all(&buf).await.unwrap();
+            s.flush().await.unwrap();
+            buf
+        });
+        let b = Bridge::tls2raw(cfg_to(up)).expect("tls2raw 应可构造");
+
+        let (cli, srv) = tokio::io::duplex(64 * 1024);
+        let task = tokio::spawn(async move {
+            let ctx = Ctx {
+                proxy_name: "tls2raw-proxy-header",
+                src: Some(src),
+                dns_server: "",
+                proxy_header: Some(header),
+            };
+            b.serve(Box::pin(srv), Vec::new(), &ctx).await
+        });
+        let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+        let tls = TlsConnector::from(nfrp_common::frp::tls::client_config().unwrap())
+            .connect(name, cli)
+            .await
+            .expect("与插件做 TLS 握手失败");
+        let mut tls = Box::pin(tls);
+        write_req(&mut tls, payload).await;
+        tls.shutdown().await.expect("关掉 TLS 写方向失败");
+        let out = read_resp(&mut tls).await;
+        let r = tokio::time::timeout(TIMEOUT, task)
+            .await
+            .expect("tls2raw 收尾超时")
+            .expect("tls2raw 任务 panic");
+        r.expect("tls2raw 应正常收尾");
+
+        let got = got.await.unwrap();
+        assert_eq!(
+            &got[..expected_len],
+            &expected_header[..],
+            "tls2raw 上游必须先收到 PROXY v2 头"
+        );
+        assert_eq!(
+            &got[expected_len..],
+            &payload[..],
+            "PROXY 头之后才是明文业务字节"
+        );
+        let (decoded, n) = nfrp_common::proxy_protocol::decode_v2(&got).unwrap();
+        assert_eq!(n, expected_len);
+        assert_eq!(decoded.src(), Some(src));
+        assert_eq!(decoded.dst(), Some(dst));
+        assert_eq!(out, got, "回显应原样返回");
     }
 
     #[tokio::test]
