@@ -184,7 +184,7 @@ fn authorized(cfg: &MetricsServerConfig, req: &http1::Request) -> bool {
 
 async fn unauthorized<S>(stream: &mut S) -> anyhow::Result<()>
 where
-    S: AsyncWrite + Unpin,
+    S: AsyncRead + AsyncWrite + Unpin,
 {
     tokio::time::sleep(AUTH_FAIL_DELAY).await;
     respond(
@@ -205,9 +205,14 @@ async fn respond<S>(
     extra: &[(&str, &str)],
 ) -> anyhow::Result<()>
 where
-    S: AsyncWrite + Unpin,
+    S: AsyncRead + AsyncWrite + Unpin,
 {
     http1::send(stream, code, content_type, body, extra).await?;
+    // 4xx 可能在客户端还没发完请求体时就已经写出；短暂读掉剩余字节再关闭，
+    // 避免带未读数据 close 触发 RST、把响应冲掉。
+    if code >= 400 {
+        http1::drain_briefly(stream).await;
+    }
     Ok(())
 }
 
@@ -229,7 +234,7 @@ fn is_enabled_pprof_path(path: &str) -> bool {
 
 async fn handle_pprof<S>(stream: &mut S, req: &http1::Request) -> anyhow::Result<()>
 where
-    S: AsyncWrite + Unpin,
+    S: AsyncRead + AsyncWrite + Unpin,
 {
     match req.path.as_str() {
         "/debug/pprof/" => {

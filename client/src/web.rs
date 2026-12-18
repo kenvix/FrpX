@@ -648,6 +648,7 @@ where
             };
             let body = err_body(code, &message);
             http1::send(&mut stream, status, CT_JSON, body.as_bytes(), &[]).await?;
+            http1::drain_briefly(&mut stream).await;
             debug!(%peer, status, %message, "客户端管理界面拒绝了分帧非法的 HTTP 请求");
             return Ok(());
         }
@@ -656,6 +657,11 @@ where
     let d = decide(&hub, &req, peer).await;
     let extra = d.response_headers(hsts);
     http1::send(&mut stream, d.code, d.ctype, &d.body, &extra).await?;
+    // 4xx 可能在客户端还没发完（例如 CL:0 后 150ms 才发 body）时就回了：
+    // 写完响应后短暂读掉剩余的字节再关闭，避免 RST 把响应冲掉。
+    if d.code >= 400 {
+        http1::drain_briefly(&mut stream).await;
+    }
     debug!(%peer, method = %req.method, path = %req.path, code = d.code, "客户端管理界面请求已处理");
     Ok(())
 }

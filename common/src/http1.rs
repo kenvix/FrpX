@@ -324,12 +324,32 @@ async fn drain_unread<S>(stream: &mut S)
 where
     S: AsyncRead + Unpin,
 {
-    const IDLE: Duration = Duration::from_millis(50);
+    drain_for(stream, Duration::from_millis(50)).await;
+}
+
+/// 回完 4xx 响应后，把对端可能还在发送的剩余字节短暂读掉，再关闭连接。
+///
+/// 典型场景：`Content-Length: 0` 的请求在 150ms 后才把 body 发过来，或
+/// `Content-Length: 5` 只先发了 5 字节 —— 我们已经按声明长度/业务校验回了
+/// 400，但客户端还在 `sendall`。此时直接 close 会让 Windows 发 RST，把刚写
+/// 出的 400 冲掉（x38 原探针的 CL0 / CL5 split 变体）。调用方应在 **写完**
+/// 4xx 之后调用本函数，最多等 300ms 没有新字节 / 总计 2×MAX_BODY 字节。
+pub async fn drain_briefly<S>(stream: &mut S)
+where
+    S: AsyncRead + Unpin,
+{
+    drain_for(stream, Duration::from_millis(300)).await;
+}
+
+async fn drain_for<S>(stream: &mut S, idle: Duration)
+where
+    S: AsyncRead + Unpin,
+{
     const LIMIT: usize = MAX_BODY * 2;
     let mut sink = [0u8; 4096];
     let mut total = 0usize;
     while total < LIMIT {
-        match tokio::time::timeout(IDLE, stream.read(&mut sink)).await {
+        match tokio::time::timeout(idle, stream.read(&mut sink)).await {
             Ok(Ok(0)) | Err(_) => break,
             Ok(Ok(n)) => total += n,
             Ok(Err(_)) => break,
