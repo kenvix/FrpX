@@ -170,7 +170,7 @@ impl Plugin {
             }),
             #[cfg(unix)]
             Plugin::UnixSocket(path) => {
-                let mut sock = tokio::net::UnixStream::connect(&path)
+                let mut sock = tokio::net::UnixStream::connect(unix_socket_target(&path).as_ref())
                     .await
                     .with_context(|| format!("连接 Unix 套接字 {} 失败", path.display()))?;
                 // `StartWorkConn` 的读取可能把用户首包一起读进 `leftover`；直接
@@ -329,6 +329,33 @@ fn with_leftover(stream: BoxStream, leftover: Vec<u8>) -> BoxStream {
             leftover, stream,
         ))
     }
+}
+
+/// 把配置里的 Unix 套接字路径转换成 `tokio::net::UnixStream` 能识别的形式。
+///
+/// Linux / Android 的抽象命名空间套接字在 Go / frp 配置里写前导 `@`
+/// （官方 `unixPath = "@name"`）；Go 的 `SockaddrUnix` 会把它当作抽象名，
+/// 而 tokio 只把前导 NUL 字节当作抽象名。不转换的话 `@name` 会被当成当前
+/// 目录下名为 `@name` 的普通文件，连接必报 ENOENT —— 官方 frpc 能连上的
+/// 配置到 NFRP 就是 100% 失败。这里与 Go 保持同一判据：仅在 Linux / Android
+/// 上把前导 `@` 换成前导 NUL，其余字节原样保留；普通文件系统路径以及已经
+/// 用前导 NUL 写的 tokio 形式都不动。其它 Unix 平台没有抽象命名空间，
+/// `@name` 仍按普通相对路径处理。
+#[cfg(unix)]
+fn unix_socket_target(path: &Path) -> std::borrow::Cow<'_, Path> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+
+        let bytes = path.as_os_str().as_bytes();
+        if let Some(name) = bytes.strip_prefix(b"@") {
+            let mut raw = Vec::with_capacity(bytes.len());
+            raw.push(0);
+            raw.extend_from_slice(name);
+            return std::borrow::Cow::Owned(PathBuf::from(std::ffi::OsString::from_vec(raw)));
+        }
+    }
+    std::borrow::Cow::Borrowed(path)
 }
 
 /// 带预读缓冲的读写器：握手阶段读出来的多余字节要还给后续流程。
@@ -1499,6 +1526,116 @@ mod tests {
 
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_dir(&dir);
+    }
+
+    /// Linux / Android 的 Go 风格抽象套接字名（`@name`）必须映射成 tokio
+    /// 认识的前导 NUL 形式；普通文件系统路径与已有的前导 NUL 写法保持不变。
+    #[cfg(unix)]
+    #[test]
+    fn unix_socket_target_maps_abstract_name_on_linux_only() {
+        use std::borrow::Cow;
+        use std::os::unix::ffi::OsStrExt;
+
+        for (path, expected) in [
+            ("/tmp/app.sock", &b"/tmp/app.sock"[..]),
+            ("/tmp/@app.sock", &b"/tmp/@app.sock"[..]),
+            ("app.sock", &b"app.sock"[..]),
+            ("\0already-abstract", &b"\0already-abstract"[..]),
+        ] {
+            let got = unix_socket_target(Path::new(path));
+            assert!(
+                matches!(got, Cow::Borrowed(_)),
+                "{path:?} 不是前导 @，必须原样返回"
+            );
+            assert_eq!(got.as_os_str().as_bytes(), expected);
+        }
+
+        let got = unix_socket_target(Path::new("@nfrp-abstract"));
+        if cfg!(any(target_os = "linux", target_os = "android")) {
+            assert!(
+                matches!(got, Cow::Owned(_)),
+                "@name 在 Linux 上要转成 NUL 形式"
+            );
+            assert_eq!(got.as_os_str().as_bytes(), b"\0nfrp-abstract");
+        } else {
+            assert!(
+                matches!(got, Cow::Borrowed(_)),
+                "非 Linux 的 Unix 没有抽象命名空间，@name 仍是普通路径"
+            );
+            assert_eq!(got.as_os_str().as_bytes(), b"@nfrp-abstract");
+        }
+    }
+
+    /// 端到端（Linux / Android）：配置写官方 `unixPath = "@name"` 时必须能连上
+    /// 抽象命名空间套接字，并把 leftover 先送到对端。
+    ///
+    /// 不修时 tokio 会把 `@name` 当普通文件路径，连接报 ENOENT；绑定端用
+    /// tokio 的前导 NUL 写法模拟官方 `net.Listen("unix", "@name")` 的服务端。
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[tokio::test]
+    async fn unix_domain_socket_plugin_connects_abstract_socket() {
+        use std::time::{Duration, SystemTime, UNIX_EPOCH};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::UnixListener;
+
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        // 抽象套接字没有文件系统条目：名字要短（sun_path 上限 108 字节）且唯一。
+        let name = format!("nfrp-abs-{}-{unique}", std::process::id());
+        let listener = UnixListener::bind(format!("\0{name}")).unwrap();
+
+        let (got_tx, got_rx) = tokio::sync::oneshot::channel();
+        let accept = tokio::spawn(async move {
+            let (mut conn, peer) = listener.accept().await.unwrap();
+            assert!(
+                peer.as_pathname().is_none(),
+                "对端应是抽象套接字，不是文件路径"
+            );
+            let mut buf = [0u8; 8];
+            conn.read_exact(&mut buf).await.unwrap();
+            let _ = got_tx.send(buf);
+        });
+
+        // 走配置解析出的真实入口：`from_proxy` 必须保留 `@name` 原文，
+        // 由 serve 里的 `unix_socket_target` 在连接前转换成 NUL 形式。
+        let p = ProxyConfig {
+            name: "uds-abs-test".into(),
+            proxy_type: "tcp".into(),
+            plugin: "unix_domain_socket".into(),
+            plugin_local_path: format!("@{name}"),
+            ..Default::default()
+        };
+        let plugin = Plugin::from_proxy(&p)
+            .expect("配了插件就要有结果")
+            .expect("Go 风格的 @abstract 配置应被接受");
+        assert!(matches!(plugin, Plugin::UnixSocket(_)));
+
+        let (mut peer, stream) = tokio::io::duplex(1024);
+        peer.write_all(b"pong").await.unwrap();
+        peer.shutdown().await.unwrap();
+
+        let serve = tokio::spawn(async move {
+            let ctx = Ctx {
+                proxy_name: "uds-abs-test",
+                src: None,
+                dns_server: "",
+            };
+            plugin.serve(Box::pin(stream), b"ping".to_vec(), &ctx).await
+        });
+
+        let got = tokio::time::timeout(Duration::from_secs(5), got_rx)
+            .await
+            .expect("抽象 Unix 套接字对端应在 5 秒内收到数据")
+            .expect("对端通道关闭");
+        assert_eq!(&got, b"pingpong", "leftover 必须先到抽象 Unix 套接字对端");
+        tokio::time::timeout(Duration::from_secs(5), serve)
+            .await
+            .expect("relay 应在 5 秒内结束")
+            .expect("serve 任务不应 panic")
+            .expect("serve 应当成功");
+        accept.await.unwrap();
     }
 
     // -----------------------------------------------------------------------
