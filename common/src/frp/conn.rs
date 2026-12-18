@@ -622,6 +622,24 @@ impl FrpConn {
     /// `MAX_FRAME_PAYLOAD`（65,536，含 2 字节消息号）。UDP 载荷超过当前上限时
     /// 截断并 `warn!`，绝不让对端因为长度检查失败而断开工作连接。
     pub async fn send_msg(&mut self, m: &FrpMessage) -> Result<()> {
+        // Round 25：`StartWorkConn` 的可选地址字段可能让一条**恰好贴着**
+        // `NewProxy` 帧上限注册成功的代理，在首条工作连接消息上超限
+        // （v1 默认 10,240 / v2 65,534；实测多出 18 字节）。注册时已经接受
+        // 了代理名，`proxy_name` 又是客户端路由键，不能截断；这里按当前连接
+        // 的实际消息体上限收缩可选字段（见 [`fit_start_work_conn`]）。
+        //
+        // 只影响 `StartWorkConn`：其它消息（尤其 `NewProxy` / `NewProxyResp`）
+        // 仍原样交给各自的 fit 逻辑，超限时继续报错。
+        let fitted = match m {
+            FrpMessage::StartWorkConn(start) => {
+                let limit = json_message_body_limit(self);
+                (!start_work_conn_fits(start, limit))
+                    .then(|| FrpMessage::StartWorkConn(fit_start_work_conn(start.clone(), limit)))
+            }
+            _ => None,
+        };
+        let m = fitted.as_ref().unwrap_or(m);
+
         // 注册窗口：只编码入队，立刻返回；由调用方把 `poll_flush_outbox` 与
         // `recv_event` 交替推进，避免"两边都在写、谁都不读"的死锁。
         // UDP 报文有各自的按链路上限截断逻辑，仍走下面的普通路径。
@@ -1157,6 +1175,200 @@ fn check_v2_frame_payload(len: usize) -> Result<()> {
         bail!("v2 帧负载 {} 字节超过上限 {}", len, wire::MAX_FRAME_PAYLOAD);
     }
     Ok(())
+}
+
+/// 当前连接上一条非 UDP JSON 消息体（不含 v1 9 字节帧头 / v2 2 字节类型号）
+/// 能占用的上限。
+///
+/// 与 `server/src/serve/work.rs::visitor_resp_body_limit`、
+/// `server/src/nathole_official.rs::control_message_body_limit` 同口径：
+/// v2 是帧负载上限减 2 字节类型号；v1 是会话协商的 `v1_max_msg_len`
+/// （默认 10,240，协商 `udp_large` 后 66,060）。
+fn json_message_body_limit(conn: &FrpConn) -> usize {
+    match conn.version {
+        WireVersion::V2 => wire::MAX_FRAME_PAYLOAD - 2,
+        WireVersion::V1 => conn.v1_max_msg_len.max(0) as usize,
+    }
+}
+
+/// `StartWorkConn` 的 JSON 消息体能否放进 `limit` 字节。
+fn start_work_conn_fits(msg: &StartWorkConn, limit: usize) -> bool {
+    serde_json::to_vec(msg).is_ok_and(|body| body.len() <= limit)
+}
+
+/// `StartWorkConn` 收缩后仍不够时的 `error` 截断：返回 `full_error` 在 UTF-8
+/// 字符边界上的最长前缀长度，使 `probe` 序列化后不超过 `limit`。
+///
+/// `None` 表示连空 `error` 的 `probe` 都放不下；`Some(0)` 表示空 `error`
+/// 放得下，只是没有任何非空前缀能放下。
+fn longest_start_work_conn_error_prefix(
+    probe: &StartWorkConn,
+    full_error: &str,
+    limit: usize,
+) -> Option<usize> {
+    if !start_work_conn_fits(probe, limit) {
+        return None;
+    }
+    let mut bounds: Vec<usize> = full_error.char_indices().map(|(i, _)| i).collect();
+    bounds.push(full_error.len());
+    let (mut lo, mut hi) = (0usize, bounds.len() - 1);
+    let mut best = 0usize;
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2;
+        let mut candidate = probe.clone();
+        candidate.error = full_error[..bounds[mid]].to_string();
+        if start_work_conn_fits(&candidate, limit) {
+            best = bounds[mid];
+            lo = mid + 1;
+        } else if mid == 0 {
+            break;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    Some(best)
+}
+
+/// 把 `StartWorkConn` 收缩进当前连接的 JSON 消息体上限。
+///
+/// 收缩顺序按"信息价值"从低到高，尽量保留路由与来源信息：
+///
+/// 1. `dst_addr`、`dst_port`：只用于 PROXY protocol 的目的端；客户端在
+///    `dst_addr` 为空时本来就回落 `127.0.0.1`，丢了也只是目的端口变成默认值；
+/// 2. `src_port`、`src_addr`：客户端只有在两者都非零时才写 PROXY 头，所以
+///    先丢 `src_port` 能尽量保留 `src_addr`（NFRP 客户端还用它区分 xtcp
+///    中继 / NatHole 工作连接，避免误等 5 秒）；两者都丢时客户端按既有分支
+///    跳过 PROXY 头；
+/// 3. `error`：只有错误帧（及极少数带 `error` 的帧）会用到；按 UTF-8 字符
+///    边界截到能放下的最长前缀，非空优先；`proxy_name` 是客户端路由键，
+///    始终原样保留，绝不截断。
+///
+/// 正常大小的消息原样返回，不产生额外变更。所有可选字段都已清空、`error`
+/// 也截到最短后仍放不下时（只可能是 `proxy_name` 本身超过当前上限，例如
+/// 绕过 `NewProxy` 检查直接构造的消息），返回当前最优形态，由 `send_msg`
+/// 继续走原来的超限报错路径。
+fn fit_start_work_conn(mut msg: StartWorkConn, limit: usize) -> StartWorkConn {
+    let original_len = match serde_json::to_vec(&msg) {
+        Ok(body) => body.len(),
+        Err(_) => return msg,
+    };
+    if original_len <= limit {
+        return msg;
+    }
+    let proxy_name_bytes = msg.proxy_name.len();
+    let mut dropped: Vec<&'static str> = Vec::new();
+
+    // 1) 目的地址（仅 PROXY protocol 用）：先 addr 后 port。
+    if !msg.dst_addr.is_empty() {
+        msg.dst_addr.clear();
+        dropped.push("dst_addr");
+        if start_work_conn_fits(&msg, limit) {
+            tracing::debug!(
+                proxy_name_bytes,
+                original_body = original_len,
+                limit,
+                dropped = ?dropped,
+                "StartWorkConn 超出当前连接消息体上限，已省略可选字段"
+            );
+            return msg;
+        }
+    }
+    if msg.dst_port != 0 {
+        msg.dst_port = 0;
+        dropped.push("dst_port");
+        if start_work_conn_fits(&msg, limit) {
+            tracing::debug!(
+                proxy_name_bytes,
+                original_body = original_len,
+                limit,
+                dropped = ?dropped,
+                "StartWorkConn 超出当前连接消息体上限，已省略可选字段"
+            );
+            return msg;
+        }
+    }
+
+    // 2) 来源地址（PROXY protocol / 插件 / NatHole 判定）：先丢端口，尽量保留 IP。
+    if msg.src_port != 0 {
+        msg.src_port = 0;
+        dropped.push("src_port");
+        if start_work_conn_fits(&msg, limit) {
+            tracing::debug!(
+                proxy_name_bytes,
+                original_body = original_len,
+                limit,
+                dropped = ?dropped,
+                "StartWorkConn 超出当前连接消息体上限，已省略可选字段"
+            );
+            return msg;
+        }
+    }
+    if !msg.src_addr.is_empty() {
+        msg.src_addr.clear();
+        dropped.push("src_addr");
+        if start_work_conn_fits(&msg, limit) {
+            tracing::debug!(
+                proxy_name_bytes,
+                original_body = original_len,
+                limit,
+                dropped = ?dropped,
+                "StartWorkConn 超出当前连接消息体上限，已省略可选字段"
+            );
+            return msg;
+        }
+    }
+
+    // 3) 只剩 error 可缩；proxy_name 必须原样保留。
+    if !msg.error.is_empty() {
+        let full_error = std::mem::take(&mut msg.error);
+        let mut probe = msg.clone();
+        let Some(end) = longest_start_work_conn_error_prefix(&probe, &full_error, limit) else {
+            // 空 error 都放不下：保留原 error，让调用方看到原始超限错误。
+            msg.error = full_error;
+            return msg;
+        };
+        if end > 0 {
+            probe.error = full_error[..end].to_string();
+            let fitted_body = serde_json::to_vec(&probe)
+                .map(|body| body.len())
+                .unwrap_or(usize::MAX);
+            tracing::debug!(
+                proxy_name_bytes,
+                original_body = original_len,
+                fitted_body,
+                limit,
+                dropped = ?dropped,
+                error_truncated = true,
+                "StartWorkConn 超出当前连接消息体上限，已截短 error"
+            );
+            return probe;
+        }
+        // 连一个字符都放不下时退到固定短句；短句也放不下才留空。
+        let mut fallback = probe.clone();
+        fallback.error = "error".to_string();
+        if start_work_conn_fits(&fallback, limit) {
+            tracing::debug!(
+                proxy_name_bytes,
+                original_body = original_len,
+                limit,
+                dropped = ?dropped,
+                error_truncated = true,
+                "StartWorkConn 超出当前连接消息体上限，error 退化为短句"
+            );
+            return fallback;
+        }
+        tracing::debug!(
+            proxy_name_bytes,
+            original_body = original_len,
+            limit,
+            dropped = ?dropped,
+            error_truncated = true,
+            "StartWorkConn 超出当前连接消息体上限，error 已清空"
+        );
+        return probe;
+    }
+
+    msg
 }
 
 /// 从缓冲区里切出一个 v2 帧（`8 字节头 + payload`）。
@@ -4688,5 +4900,253 @@ mod tests {
             "必须等满 CONN_WRITE_TIMEOUT 才放弃：{:?}",
             started.elapsed()
         );
+    }
+
+    // -------------------------------------------------------------------
+    // Round 25：贴上限 TCP 代理名的 StartWorkConn 必须装进工作连接上限
+    // -------------------------------------------------------------------
+
+    /// 以真实 TCP `NewProxy`（`proxy_type` + `remote_port`）为口径，返回某个
+    /// 消息体上限下能被服务端接收的最长代理名。
+    fn max_accepted_tcp_proxy_name_len(limit: usize) -> usize {
+        let probe = msg::NewProxy {
+            proxy_name: "x".into(),
+            proxy_type: "tcp".into(),
+            remote_port: 7000,
+            ..Default::default()
+        };
+        let one_char_body = serde_json::to_vec(&probe).unwrap().len();
+        assert!(
+            limit >= one_char_body - 1,
+            "limit={limit} 连最小 NewProxy 都放不下"
+        );
+        limit - (one_char_body - 1)
+    }
+
+    fn tcp_new_proxy(name: &str) -> msg::NewProxy {
+        msg::NewProxy {
+            proxy_name: name.into(),
+            proxy_type: "tcp".into(),
+            remote_port: 7000,
+            ..Default::default()
+        }
+    }
+
+    fn bridge_style_start(name: &str) -> StartWorkConn {
+        StartWorkConn {
+            proxy_name: name.into(),
+            src_addr: "127.0.0.1".into(),
+            src_port: 40000,
+            dst_addr: String::new(),
+            dst_port: 7000,
+            error: String::new(),
+        }
+    }
+
+    /// Round 25：v1 默认 / v1 udp_large / v2 三条上限下，贴着 `NewProxy`
+    /// 帧上限注册成功的代理名都能通过工作连接发送；收缩只动可选地址字段，
+    /// `proxy_name` 始终逐字保留。
+    #[test]
+    fn fit_start_work_conn_贴上限_tcp_名_v1_v1_large_v2() {
+        let limits = [
+            ("v1 default", v1::DEFAULT_MAX_MSG_LENGTH as usize),
+            ("v1 udp_large", v1::LARGE_UDP_MAX_MSG_LENGTH as usize),
+            ("v2", wire::MAX_FRAME_PAYLOAD - 2),
+        ];
+        for (label, limit) in limits {
+            let max_name = max_accepted_tcp_proxy_name_len(limit);
+            let name = "n".repeat(max_name);
+            let np = tcp_new_proxy(&name);
+            assert_eq!(
+                serde_json::to_vec(&np).unwrap().len(),
+                limit,
+                "{label}: 最长可接收名必须正好顶到 NewProxy 上限"
+            );
+
+            // 整条消息原本放得下的边界：一个可选字段都不应被删。
+            let full_overhead = serde_json::to_vec(&bridge_style_start("x")).unwrap().len() - 1;
+            let exact_name = "n".repeat(limit - full_overhead);
+            let exact = bridge_style_start(&exact_name);
+            assert_eq!(serde_json::to_vec(&exact).unwrap().len(), limit, "{label}");
+            let fitted = fit_start_work_conn(exact.clone(), limit);
+            assert_eq!(fitted.proxy_name, exact_name, "{label}");
+            assert_eq!(
+                fitted.src_addr, "127.0.0.1",
+                "{label}: 未超限不应丢来源地址"
+            );
+            assert_eq!(fitted.src_port, 40000, "{label}: 未超限不应丢来源端口");
+            assert_eq!(fitted.dst_port, 7000, "{label}: 未超限不应丢目的端口");
+
+            // 只多 1 字节：丢 dst_port 就能装下，来源地址 / 端口必须完整保留。
+            let one_over_name = "n".repeat(limit - full_overhead + 1);
+            let one_over = bridge_style_start(&one_over_name);
+            assert_eq!(
+                serde_json::to_vec(&one_over).unwrap().len(),
+                limit + 1,
+                "{label}"
+            );
+            let fitted = fit_start_work_conn(one_over, limit);
+            assert!(start_work_conn_fits(&fitted, limit), "{label}");
+            assert_eq!(fitted.proxy_name, one_over_name, "{label}");
+            assert_eq!(
+                fitted.src_addr, "127.0.0.1",
+                "{label}: 只超 1 字节不应丢 IP"
+            );
+            assert_eq!(fitted.src_port, 40000, "{label}: 只超 1 字节不应丢端口");
+            assert_eq!(fitted.dst_port, 0, "{label}: 应优先丢 PROXY 目的端口");
+
+            // 贴 NewProxy 上限：完整 StartWorkConn 超出 18 字节；丢 dst_port 后
+            // 仍差 2 字节，再丢 src_port 即可，src_addr 仍保留。
+            let max_msg = bridge_style_start(&name);
+            assert_eq!(
+                serde_json::to_vec(&max_msg).unwrap().len(),
+                limit + 18,
+                "{label}: 复现 finding 的 +18 字节"
+            );
+            let fitted = fit_start_work_conn(max_msg, limit);
+            assert!(start_work_conn_fits(&fitted, limit), "{label}");
+            assert_eq!(fitted.proxy_name, name, "{label}: 代理名必须原样保留");
+            assert_eq!(fitted.src_addr, "127.0.0.1", "{label}: 尽量保留来源 IP");
+            assert_eq!(fitted.src_port, 0, "{label}: 来源端口被让出");
+            assert_eq!(fitted.dst_port, 0, "{label}: 目的端口被让出");
+
+            // NFRP 扩展里 IPv6 来源（最长 39 字符）开销更大：必要时 src_addr
+            // 也要让出，仍必须装进上限且保留完整代理名。
+            let ipv6 = StartWorkConn {
+                proxy_name: name.clone(),
+                src_addr: "2001:db8:ffff:ffff:ffff:ffff:ffff:ffff".into(),
+                src_port: 40000,
+                dst_port: 7000,
+                ..Default::default()
+            };
+            assert!(serde_json::to_vec(&ipv6).unwrap().len() > limit, "{label}");
+            let fitted = fit_start_work_conn(ipv6, limit);
+            assert!(start_work_conn_fits(&fitted, limit), "{label}");
+            assert_eq!(
+                fitted.proxy_name, name,
+                "{label}: IPv6 来源也必须保留代理名"
+            );
+            assert!(
+                fitted.src_addr.is_empty(),
+                "{label}: IPv6 来源在贴上限时应让出"
+            );
+            assert_eq!(fitted.src_port, 0, "{label}");
+            assert_eq!(fitted.dst_port, 0, "{label}");
+        }
+    }
+
+    /// Round 25：error 超限时只在字符边界截断，且 `proxy_name` 不参与截断。
+    #[test]
+    fn fit_start_work_conn_超长_error_按_utf8_边界截断() {
+        for limit in [64usize, 101, 1024] {
+            let full_error = format!("拒绝原因：{}", "错".repeat(limit * 2));
+            let msg = StartWorkConn {
+                error: full_error.clone(),
+                ..Default::default()
+            };
+            assert!(serde_json::to_vec(&msg).unwrap().len() > limit);
+            let fitted = fit_start_work_conn(msg, limit);
+            assert!(start_work_conn_fits(&fitted, limit), "limit={limit}");
+            assert!(!fitted.error.is_empty(), "limit={limit}: 应保留非空 error");
+            assert!(
+                full_error.starts_with(&fitted.error),
+                "limit={limit}: error 必须是原文的字符边界前缀"
+            );
+            assert!(fitted.error.len() < full_error.len(), "limit={limit}");
+            assert_eq!(
+                fitted.error.chars().count() * 3,
+                fitted.error.len(),
+                "limit={limit}: 不得切出半个 UTF-8 字符"
+            );
+            assert!(fitted.proxy_name.is_empty());
+        }
+    }
+
+    /// Round 25：真实 `FrpConn::send_msg` / `recv_msg` 在 v1 默认、v1
+    /// `udp_large`、v2 下都能发出贴上限的 StartWorkConn；同时确认只放宽
+    /// StartWorkConn —— 同样贴上限的 NewProxy 多 1 字节仍按原逻辑报超限。
+    #[tokio::test]
+    async fn send_msg_fit_near_limit_start_work_conn_v1_v1_large_v2() {
+        for (wire, limit) in [
+            (WireVersion::V1, v1::DEFAULT_MAX_MSG_LENGTH as usize),
+            (WireVersion::V1, v1::LARGE_UDP_MAX_MSG_LENGTH as usize),
+            (WireVersion::V2, wire::MAX_FRAME_PAYLOAD - 2),
+        ] {
+            let max_name = max_accepted_tcp_proxy_name_len(limit);
+            let name = "n".repeat(max_name);
+            let start = FrpMessage::StartWorkConn(bridge_style_start(&name));
+            assert!(
+                start.encode_body().unwrap().len() > limit,
+                "{wire:?}: 未收缩的 StartWorkConn 必须复现超限"
+            );
+
+            let (server_io, peer_io) = tokio::io::duplex(limit * 4);
+            let mut server = FrpConn::new(Box::pin(server_io), wire);
+            let mut peer = FrpConn::new(Box::pin(peer_io), wire);
+            if wire == WireVersion::V1 {
+                server.set_v1_max_msg_len(limit as i64);
+                peer.set_v1_max_msg_len(limit as i64);
+            }
+            assert_eq!(json_message_body_limit(&server), limit, "{wire:?}");
+
+            // 只放宽 StartWorkConn：NewProxy 多 1 字节仍是原来的超限错误。
+            let too_long_new_proxy = FrpMessage::NewProxy(tcp_new_proxy(&format!("{name}x")));
+            assert!(too_long_new_proxy.encode_body().unwrap().len() > limit);
+            let err = server
+                .send_msg(&too_long_new_proxy)
+                .await
+                .expect_err("NewProxy 仍必须按原上限拒绝超限帧");
+            assert!(
+                err.to_string().contains("超过上限") || err.to_string().contains("上限"),
+                "{wire:?}: 超限错误文案异常：{err:#}"
+            );
+
+            // 普通小消息原样通过：可选地址字段一个都不丢。
+            let small = FrpMessage::StartWorkConn(StartWorkConn {
+                proxy_name: "alice.tcp".into(),
+                src_addr: "203.0.113.9".into(),
+                src_port: 40001,
+                dst_port: 7000,
+                ..Default::default()
+            });
+            server
+                .send_msg(&small)
+                .await
+                .expect("普通 StartWorkConn 应正常发送");
+            let got = tokio::time::timeout(std::time::Duration::from_secs(5), peer.recv_msg())
+                .await
+                .expect("等待普通 StartWorkConn 超时")
+                .expect("读取普通 StartWorkConn 失败")
+                .expect("对端在 StartWorkConn 前关闭");
+            match got {
+                FrpMessage::StartWorkConn(s) => {
+                    assert_eq!(s.proxy_name, "alice.tcp", "{wire:?}");
+                    assert_eq!(s.src_addr, "203.0.113.9", "{wire:?}");
+                    assert_eq!(s.src_port, 40001, "{wire:?}");
+                    assert_eq!(s.dst_port, 7000, "{wire:?}");
+                }
+                other => panic!("期望 StartWorkConn，收到 {}", other.name()),
+            }
+
+            // 贴 NewProxy 上限的长名也必须真正到达对端（修复前 send_msg 报错）。
+            server
+                .send_msg(&start)
+                .await
+                .expect("贴上限 StartWorkConn 必须能发送");
+            let got = tokio::time::timeout(std::time::Duration::from_secs(5), peer.recv_msg())
+                .await
+                .expect("等待贴上限 StartWorkConn 超时")
+                .expect("读取贴上限 StartWorkConn 失败")
+                .expect("对端在贴上限 StartWorkConn 前关闭");
+            match got {
+                FrpMessage::StartWorkConn(s) => {
+                    assert_eq!(s.proxy_name, name, "{wire:?}: proxy_name 必须逐字保留");
+                    assert_eq!(s.src_addr, "127.0.0.1", "{wire:?}");
+                    assert_eq!(s.src_port, 0, "{wire:?}: dst/src 端口让出后仍应收到帧");
+                    assert_eq!(s.dst_port, 0, "{wire:?}");
+                }
+                other => panic!("期望 StartWorkConn，收到 {}", other.name()),
+            }
+        }
     }
 }

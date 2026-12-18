@@ -559,8 +559,9 @@ mod tests {
     use nfrp_common::frp::WireVersion;
 
     use super::*;
-    use crate::pool::WorkItem;
+    use crate::pool::{PendingUser, WorkItem};
     use crate::registry::Registry;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     /// Round 12：SUDP 的 server 模式限流必须按 provider 工作连接上的**整帧字节**
     /// 计费（v1 JSON 下 16B payload 约 90B 整帧），而不是只扣
@@ -684,5 +685,157 @@ mod tests {
         drop(provider_client);
         task.abort();
         let _ = task.await;
+    }
+
+    /// Round 25：贴 `NewProxy` 帧上限的 TCP 代理名在 v1 默认 / v1 `udp_large`
+    /// / v2 下，`bridge` 发出的真实 `StartWorkConn` 必须能到达对端并继续转发。
+    ///
+    /// 修复前 `bridge` 的 `src_*/dst_*` 使消息体超出工作连接上限 18 字节，
+    /// `send_msg` 返回 Err，访客连接被直接丢掉；这里既断言收到完整代理名，
+    /// 也做一次 `ping`/`pong` 双向转发确认没有只是"握手成功"。
+    #[tokio::test]
+    async fn round25_bridge_贴上限_tcp_名_v1_v1_large_v2_可转发() {
+        use nfrp_common::frp::msg::NewProxy;
+
+        for (wire, limit) in [
+            (
+                WireVersion::V1,
+                nfrp_common::frp::v1::DEFAULT_MAX_MSG_LENGTH as usize,
+            ),
+            (
+                WireVersion::V1,
+                nfrp_common::frp::v1::LARGE_UDP_MAX_MSG_LENGTH as usize,
+            ),
+            (
+                WireVersion::V2,
+                nfrp_common::frp::wire::MAX_FRAME_PAYLOAD - 2,
+            ),
+        ] {
+            // 与服务端注册口径一致：proxy_type=tcp、remote_port=7000 的 NewProxy
+            // 正好装满当前消息体上限时允许的最长代理名。
+            let probe = FrpMessage::NewProxy(NewProxy {
+                proxy_name: "x".into(),
+                proxy_type: "tcp".into(),
+                remote_port: 7000,
+                ..Default::default()
+            });
+            let max_name_len = limit - (probe.encode_body().unwrap().len() - 1);
+            let name = "n".repeat(max_name_len);
+            let new_proxy = FrpMessage::NewProxy(NewProxy {
+                proxy_name: name.clone(),
+                proxy_type: "tcp".into(),
+                remote_port: 7000,
+                ..Default::default()
+            });
+            assert_eq!(
+                new_proxy.encode_body().unwrap().len(),
+                limit,
+                "{wire:?}: 代理名必须正好顶到 NewProxy 上限"
+            );
+            let start_before_fit = FrpMessage::StartWorkConn(StartWorkConn {
+                proxy_name: name.clone(),
+                src_addr: "203.0.113.9".into(),
+                src_port: 40001,
+                dst_port: 7000,
+                ..Default::default()
+            });
+            assert!(
+                start_before_fit.encode_body().unwrap().len() > limit,
+                "{wire:?}: 未收缩的 StartWorkConn 必须复现 finding 的 +18 字节"
+            );
+
+            let (mut user_client, user_server) = tokio::io::duplex(64 * 1024);
+            let (work_peer_io, work_server_io) = tokio::io::duplex(limit * 4);
+            let mut work_peer = FrpConn::new(Box::pin(work_peer_io), wire);
+            let mut work_server = FrpConn::new(Box::pin(work_server_io), wire);
+            if wire == WireVersion::V1 {
+                // 与 handle_work 继承 udp_large 后的真实工作连接一致。
+                work_peer.set_v1_max_msg_len(limit as i64);
+                work_server.set_v1_max_msg_len(limit as i64);
+            }
+
+            let registry = Arc::new(Registry::unlimited());
+            let peer: SocketAddr = "203.0.113.9:40001".parse().unwrap();
+            let user = PendingUser {
+                proxy: name.clone(),
+                proxy_type: "tcp".into(),
+                client_user: "alice".into(),
+                client_run_id: "round25-long-name-run".into(),
+                client_metas: Default::default(),
+                use_encryption: false,
+                use_compression: false,
+                bandwidth_limiter: None,
+                data_key: None,
+                remote_port: 7000,
+                stream: Box::pin(user_server),
+                peer,
+                at: Instant::now(),
+                slot: None,
+                queue_permit: None,
+                load: None,
+            };
+            let work = WorkItem::new(work_server);
+            let task = tokio::spawn({
+                let registry = registry.clone();
+                async move { bridge(user, work, &registry).await }
+            });
+
+            let got = match tokio::time::timeout(Duration::from_secs(5), work_peer.recv_msg()).await
+            {
+                Ok(Ok(Some(msg))) => msg,
+                other => {
+                    let bridge_end = tokio::time::timeout(Duration::from_secs(5), task).await;
+                    panic!(
+                        "{wire:?}: provider 未收到 StartWorkConn 就结束了：recv={other:?}, bridge={bridge_end:?}"
+                    );
+                }
+            };
+            match got {
+                FrpMessage::StartWorkConn(s) => {
+                    assert_eq!(s.proxy_name, name, "{wire:?}: 代理名必须逐字保留");
+                    assert_eq!(
+                        s.src_addr, "203.0.113.9",
+                        "{wire:?}: 贴上限时仍应尽量保留来源 IP"
+                    );
+                    assert_eq!(s.src_port, 0, "{wire:?}: 来源端口应作为可选字段被让出");
+                    assert_eq!(s.dst_port, 0, "{wire:?}: 目的端口应作为可选字段被让出");
+                }
+                other => panic!("期望 StartWorkConn，收到 {}", other.name()),
+            }
+            // 读完 StartWorkConn 后把 FrpConn 退回裸流（连同可能预读的字节），
+            // 与 bridge 进入 relay 之后的真实形态一致。
+            let (work_stream, leftover) = work_peer.into_stream();
+            let mut work_peer = Box::pin(nfrp_common::frp::stream::PrefixedStream::new(
+                leftover,
+                work_stream,
+            ));
+
+            // StartWorkConn 之后必须真的进入双向转发，而不是只把首帧发出去。
+            user_client.write_all(b"ping").await.expect("访客写 ping");
+            let mut buf = [0u8; 4];
+            tokio::time::timeout(Duration::from_secs(5), work_peer.read_exact(&mut buf))
+                .await
+                .expect("等待 provider 收到 ping 超时")
+                .expect("provider 读取 ping 失败");
+            assert_eq!(&buf, b"ping", "{wire:?}");
+            work_peer
+                .write_all(b"pong")
+                .await
+                .expect("provider 写 pong");
+            let mut buf = [0u8; 4];
+            tokio::time::timeout(Duration::from_secs(5), user_client.read_exact(&mut buf))
+                .await
+                .expect("等待访客收到 pong 超时")
+                .expect("访客读取 pong 失败");
+            assert_eq!(&buf, b"pong", "{wire:?}");
+
+            drop(user_client);
+            drop(work_peer);
+            let result = tokio::time::timeout(Duration::from_secs(5), task)
+                .await
+                .expect("bridge 收尾超时")
+                .expect("bridge 任务 panic");
+            result.expect("bridge 应正常结束");
+        }
     }
 }
