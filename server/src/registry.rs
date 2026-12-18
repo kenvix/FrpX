@@ -470,6 +470,14 @@ impl Registry {
         *self.nlink.lock().unwrap_or_else(|e| e.into_inner()) = rt;
     }
 
+    /// 释放某条代理在 NLink 限流器里的令牌桶。
+    ///
+    /// `CloseProxy` / 会话回收路径调用：代理关闭后桶状态不再需要保留。
+    /// 即使漏调，5s 周期 sweep 的 idle TTL 与 LRU 上限也会兜底。
+    pub(crate) fn forget_nlink_rate_bucket(&self, user: &str, proxy: &str) {
+        self.nlink().limiter.forget(user, proxy);
+    }
+
     /// 安装 / 替换 HTTP 插件集合（启动装载与配置热重载共用）。
     pub fn set_plugins(&self, plugins: Arc<PluginManager>) {
         *self.plugins.lock().unwrap_or_else(|e| e.into_inner()) = plugins;
@@ -822,10 +830,16 @@ impl Registry {
         // 但被 kill / 断网时它根本发不出这条消息，只有这里能兜底 ——
         // 否则面板上的"生效代理"只增不减，跑几天全是水分。
         // 必须趁 `stop()` 清空名册**之前**取数，之后再取永远是 0。
-        let outstanding = c.proxy_names().len() as i64;
+        let proxy_names = c.proxy_names();
+        let outstanding = proxy_names.len() as i64;
         c.stop();
         if outstanding > 0 {
             self.metrics().proxies_active.add(-outstanding);
+        }
+        // Round 22 Finding 2：客户端被回收 / 踢出 / 续传超时后，其各代理的
+        // NLink 限流桶也一并释放，避免只能等 10 分钟空闲 TTL。
+        for name in &proxy_names {
+            self.forget_nlink_rate_bucket(&c.user, name);
         }
         // 客户端的 http/https 域名要一并回收，否则域名会一直被占着
         if let Some(t) = self.vhosts() {
@@ -946,6 +960,12 @@ impl Registry {
         // 还有惰性清理兜底。返回值签名不变（调用方只关心前三类）。
         self.prune_expired_auto_ports();
         self.prune_token_claims();
+        // Round 22 Finding 2：NLink 限流令牌桶也按空闲 TTL 清理；查询 / 插入
+        // 路径在上限压力下还有惰性清理兜底（`RateLimiter::acquire_at`）。
+        let pruned_buckets = rt.limiter.sweep();
+        if pruned_buckets > 0 {
+            debug!(pruned_buckets, "回收空闲的 NLink 限流令牌桶");
+        }
         (sessions, tokens, resume_meta)
     }
 
@@ -1267,6 +1287,24 @@ impl Registry {
         client: Arc<ClientState>,
     ) -> Result<PortClaim, String> {
         let mut g = self.ports.lock().unwrap_or_else(|e| e.into_inner());
+        Self::reserve_port_locked(&mut g, proto, port, group, group_key, proxy_name, client)
+    }
+
+    /// [`Self::reserve_port`] 的已持锁实现（调用方必须持有 `ports` 锁）。
+    ///
+    /// 单独拆出来是给 [`Self::join_existing_tcp_group`] 用：反查同组端口与
+    /// 加入成员必须在**同一次加锁**里完成，否则反查到的组可能在 `reserve`
+    /// 之前刚好释放 / 被独占代理替代（stale），无法区分"组过期应回退自动
+    /// 分配"和"group_key 真的不匹配应报错"。
+    fn reserve_port_locked(
+        g: &mut HashMap<(PortProtocol, u16), PortGroup>,
+        proto: PortProtocol,
+        port: u16,
+        group: &str,
+        group_key: &str,
+        proxy_name: &str,
+        client: Arc<ClientState>,
+    ) -> Result<PortClaim, String> {
         match g.entry((proto, port)) {
             Entry::Vacant(v) => {
                 v.insert(PortGroup::new(group, group_key, client, proxy_name));
@@ -1345,6 +1383,108 @@ impl Registry {
                 ))
             }
         }
+    }
+
+    /// `remotePort = 0` 的 TCP 组成员：尝试加入同租户同名的现有端口组。
+    ///
+    /// 官方 frp 的 `TCPGroup` 以 `group` 为键：首成员拿到的真实端口记在
+    /// `tg.realPort` 上，后续成员即使也发 `remotePort = 0`、只要 `groupKey`
+    /// 正确且请求端口相同（都是 0）就直接加入并复用 `realPort`，不再向端口
+    /// 管理器申请第二个端口（`server/group/tcp.go` 的 `else` 分支）。本实现
+    /// 的端口组以 `(protocol, port)` 为键，所以自动分配前必须反查同组端口：
+    /// 否则窄 `allowPorts` 下后来者会报 "no available port"，不限制时则把
+    /// 同一组拆到两个端口上（一个端口只能到达一个后端）。
+    ///
+    /// 候选必须同时满足：
+    /// - 协议为 TCP，组名非空且与 `group` 相同、归属当前 `client.user`
+    ///   （跨租户同名组互不影响，保持既有"同租户才能共享"的边界）；
+    /// - 组内仍有成员（空组在 `release_port_teardown` 里就会被移除，这里再
+    ///   防一手）；
+    /// - 端口仍在当前允许范围内（`allow`：`allowPorts` 与角色 `portRange`
+    ///   的交集，`None` 表示未限制）—— 热重载收窄范围后不能继续复用范围外
+    ///   的旧端口。注意这里**不**套用自动分配"从 1024 起"的下限：若组由
+    ///   显式端口成员建在低端口，`remotePort = 0` 的成员按官方语义应加入
+    ///   现有端口，而不是另选新端口。
+    ///
+    /// 命中同组且 `group_key` 正确时，把成员加入该组并返回
+    /// `Some((port, PortClaim::Joined))`；存在同组端口但 key 都不匹配时返回
+    /// 与 [`Self::reserve_port`] 相同的冲突错误（保留 group-key 校验语义，
+    /// 不能静默换一个端口另起同名组）；没有任何可用同组（组已释放 / 不在
+    /// 当前范围）时返回 `None`，调用方照常自动分配。`preferred_port`（自动
+    /// 端口粘性提示）若命中候选则优先选它，避免历史遗留多个同名组端口时
+    /// 来回跳。
+    pub fn join_existing_tcp_group(
+        &self,
+        group: &str,
+        group_key: &str,
+        proxy_name: &str,
+        client: Arc<ClientState>,
+        allow: Option<&[nfrp_common::config::PortRange]>,
+        preferred_port: Option<u16>,
+    ) -> Result<Option<(u16, PortClaim)>, String> {
+        if group.is_empty() {
+            return Ok(None);
+        }
+        let mut g = self.ports.lock().unwrap_or_else(|e| e.into_inner());
+        let mut candidates: Vec<u16> = g
+            .iter()
+            .filter_map(|(&(proto, port), pg)| {
+                (proto == PortProtocol::Tcp
+                    && pg.name == group
+                    && pg.owner_user == client.user
+                    && !pg.members.is_empty()
+                    && group_port_within_limits(port, allow))
+                .then_some(port)
+            })
+            .collect();
+        candidates.sort_unstable();
+        if candidates.is_empty() {
+            return Ok(None);
+        }
+        let matching: Vec<u16> = candidates
+            .iter()
+            .copied()
+            .filter(|port| {
+                g.get(&(PortProtocol::Tcp, *port))
+                    .is_some_and(|pg| nfrp_common::frp::msg::constant_time_eq(&pg.key, group_key))
+            })
+            .collect();
+        if matching.is_empty() {
+            // 同名组确实存在，只是 key 不对：交给 `reserve_port_locked` 走
+            // 同一套判定与同一句对外错误。不能把这次注册当成"没有组"去
+            // 重新自动分配 —— 那会让错 key 的成员另起一个同名端口组。
+            let port = preferred_port
+                .filter(|p| candidates.contains(p))
+                .unwrap_or(candidates[0]);
+            return Self::reserve_port_locked(
+                &mut g,
+                PortProtocol::Tcp,
+                port,
+                group,
+                group_key,
+                proxy_name,
+                client,
+            )
+            .map(|claim| Some((port, claim)));
+        }
+        let port = preferred_port
+            .filter(|p| matching.contains(p))
+            .unwrap_or(matching[0]);
+        let claim = Self::reserve_port_locked(
+            &mut g,
+            PortProtocol::Tcp,
+            port,
+            group,
+            group_key,
+            proxy_name,
+            client,
+        )?;
+        debug!(
+            port,
+            group = %group,
+            "remotePort = 0 的 TCP 成员复用同组现有端口"
+        );
+        Ok(Some((port, claim)))
     }
 
     /// 把某个端口的监听器交给注册表托管。
@@ -1958,6 +2098,20 @@ impl PortProtocol {
 impl std::fmt::Display for PortProtocol {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.as_str())
+    }
+}
+
+/// 反查已有组端口时的"当前允许范围"校验。
+///
+/// `allow` 与 [`Registry::pick_free_allowed_port`] 同源：`None` = `allowPorts`
+/// 与角色 `portRange` 都未限制，`Some(ranges)` = 必须落在交集内。与自动分配
+/// 新端口不同，这里不再套用 `1024` 下限：`remotePort = 0` 的后来成员只是
+/// 复用组里已存在的真实端口（官方 `TCPGroup` 同样直接复用 `realPort`），
+/// 即使那个端口是显式配置在低端口上的。
+fn group_port_within_limits(port: u16, allow: Option<&[nfrp_common::config::PortRange]>) -> bool {
+    match allow {
+        Some(ranges) => ranges.iter().any(|r| r.start <= port && port <= r.end),
+        None => true,
     }
 }
 
@@ -4739,6 +4893,45 @@ mod tests {
         (r, rt)
     }
 
+    /// 造一个开启了 NLink 限流、但桶表使用短空闲 TTL 的 Registry。
+    fn nlink_rate_registry(
+        idle_ttl: Duration,
+        limits: Vec<nfrp_common::nlink::ratelimit::RateLimitRule>,
+    ) -> (Registry, Arc<crate::nlink::NLinkRuntime>) {
+        use nfrp_common::nlink::ratelimit::RateLimiter;
+        use nfrp_common::nlink::ServerNLinkConfig;
+        let cfg = nfrp_common::config::ServerConfig {
+            nlink: ServerNLinkConfig {
+                enable: true,
+                features: vec!["rate-limit".into()],
+                limits: limits.clone(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let r = Registry::unlimited();
+        let mut rt = crate::nlink::NLinkRuntime::from_config(&cfg, "s");
+        rt.limiter = RateLimiter::with_limits(limits, 64, 1024 * 1024, idle_ttl);
+        r.set_nlink(Arc::new(rt));
+        let rt = r.nlink();
+        assert!(rt.rate_limit_enabled(), "rate-limit 能力应已开启");
+        (r, rt)
+    }
+
+    fn rate_rule(
+        user: &str,
+        proxy: &str,
+        rate: u64,
+        burst: u64,
+    ) -> nfrp_common::nlink::ratelimit::RateLimitRule {
+        nfrp_common::nlink::ratelimit::RateLimitRule {
+            user: user.into(),
+            proxy: proxy.into(),
+            rate,
+            burst,
+        }
+    }
+
     fn nlink_state_for(session: ConnectionId) -> nfrp_common::frp::conn::NLinkState {
         use nfrp_common::nlink::{Caps, CAP_RESUME};
         nfrp_common::frp::conn::NLinkState::new(
@@ -5744,6 +5937,70 @@ mod tests {
         assert_eq!(
             r.last_auto_assigned_port("alice", "fresh", PortProtocol::Tcp),
             Some(46001)
+        );
+    }
+
+    /// Round 22 Finding 2：NLink 限流桶按「用户×代理」无限增长；5s 周期清理
+    /// 必须顺手清掉空闲且已回满的桶，尚未回满的桶不能提前重置。
+    #[test]
+    fn sweep_expired_prunes_idle_nlink_rate_limit_buckets() {
+        let limits = vec![
+            rate_rule("slow", "*", 1, 10_000),
+            rate_rule("*", "*", 1000, 1000),
+        ];
+        let (r, rt) = nlink_rate_registry(Duration::from_millis(30), limits);
+        let now = Instant::now();
+        assert!(rt
+            .limiter
+            .acquire_at("slow", "slow.web", 10_000, now)
+            .is_zero());
+        assert!(rt
+            .limiter
+            .acquire_at("alice", "alice.web", 1, now)
+            .is_zero());
+        assert_eq!(rt.limiter.bucket_count(), 2);
+
+        std::thread::sleep(Duration::from_millis(60));
+        let _ = r.sweep_expired();
+        assert_eq!(
+            rt.limiter.bucket_count(),
+            1,
+            "周期清理只应删掉已回满且空闲的 alice.web 桶"
+        );
+        // slow 桶 60ms 只回血 0.06/10000 字节，不能被 TTL 提前重置成满额。
+        let wait =
+            rt.limiter
+                .acquire_at("slow", "slow.web", 10_000, now + Duration::from_millis(60));
+        assert!(wait >= Duration::from_secs(9_900), "实际 {wait:?}");
+    }
+
+    /// Round 22 Finding 2：客户端回收（断开 / 被踢 / 续传超时）必须立即释放
+    /// 它名下各代理的 NLink 限流桶，而不是等空闲 TTL 到期。
+    #[test]
+    fn cleanup_client_forgets_nlink_rate_limit_buckets() {
+        let (r, rt) = nlink_rate_registry(
+            Duration::from_secs(600),
+            vec![rate_rule("*", "*", 1000, 1000)],
+        );
+        let c = client_with_identity("alice", "cid-r22-rl", "run-r22-rl");
+        insert_client(&r, &c);
+        let metrics = r.metrics();
+        for name in ["alice.web", "alice.ssh"] {
+            let slot = c.reserve_proxy().expect("代理名额");
+            c.add_proxy(name.into(), None, slot);
+            metrics.proxies_active.inc();
+            assert!(rt
+                .limiter
+                .acquire_at("alice", name, 1000, Instant::now())
+                .is_zero());
+        }
+        assert_eq!(rt.limiter.bucket_count(), 2);
+
+        r.remove("run-r22-rl");
+        assert_eq!(
+            rt.limiter.bucket_count(),
+            0,
+            "cleanup_client 应释放该客户端所有代理的限流桶"
         );
     }
 
