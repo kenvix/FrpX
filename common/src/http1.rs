@@ -215,7 +215,7 @@ where
         if let Some(i) = find_crlfcrlf(&buf, scan_from) {
             let end = i + 4;
             if end > MAX_HEAD {
-                drain_after_reject(stream).await;
+                drain_unread(stream).await;
                 return Err(ReadError::reject(
                     431,
                     format!("请求头 {end} 字节，超过上限 {MAX_HEAD} 字节"),
@@ -225,7 +225,7 @@ where
             break;
         }
         if buf.len() >= MAX_HEAD {
-            drain_after_reject(stream).await;
+            drain_unread(stream).await;
             return Err(ReadError::reject(
                 431,
                 format!("请求头超过上限 {MAX_HEAD} 字节"),
@@ -241,7 +241,7 @@ where
     let framing = match framing_of(&head) {
         Ok(f) => f,
         Err(e) => {
-            drain_after_reject(stream).await;
+            drain_unread(stream).await;
             return Err(e);
         }
     };
@@ -265,7 +265,14 @@ where
             }
             // 关键：只取声明的 n 字节。`buf` 里多出来的（与头同包到达的
             // 额外字节 / 流水线里的下一条请求）不属于当前请求。
-            String::from_utf8_lossy(&buf[head_end..need]).into_owned()
+            let body = String::from_utf8_lossy(&buf[head_end..need]).into_owned();
+            // 已经多读到了不属于本请求的字节，说明对端可能还在写（CL 比实际
+            // body 短）。把接收缓冲里剩下的读掉再回响应，否则带着未读数据
+            // close 会让 Windows 回 RST，把 400 冲掉（live：CL=5 + 3KB body）。
+            if buf.len() > need {
+                drain_unread(stream).await;
+            }
+            body
         }
         Framing::Chunked => {
             let mut decoder = ChunkedDecoder::new();
@@ -274,7 +281,7 @@ where
             loop {
                 if let Err(e) = decoder.feed(&pending) {
                     pending.clear();
-                    drain_after_reject(stream).await;
+                    drain_unread(stream).await;
                     return Err(e);
                 }
                 pending.clear();
@@ -287,7 +294,12 @@ where
                 }
                 pending.extend_from_slice(&chunk[..got]);
             }
-            String::from_utf8_lossy(&decoder.finish()).into_owned()
+            let trailing = decoder.trailing;
+            let body = String::from_utf8_lossy(&decoder.finish()).into_owned();
+            if trailing {
+                drain_unread(stream).await;
+            }
+            body
         }
     };
 
@@ -303,12 +315,12 @@ fn find_crlfcrlf(buf: &[u8], from: usize) -> Option<usize> {
         .map(|i| start + i)
 }
 
-/// 出错要回 4xx 时，把对端已经发来的剩余字节读掉一小会儿再返回。
+/// 把对端已经发来的剩余字节读掉一小会儿（错误响应或声明长度之外还有数据时）。
 ///
 /// 若带着未读的接收数据直接 close，Windows（以及半关时的 Linux）可能回 RST，
 /// 把刚写出的 400/413 冲掉 —— x38 的 chunked 探针就丢过响应。这里只用于错误
 /// 路径，最多等 50ms 没有新数据 / 总计 2×MAX_BODY 字节，且不保留内容。
-async fn drain_after_reject<S>(stream: &mut S)
+async fn drain_unread<S>(stream: &mut S)
 where
     S: AsyncRead + Unpin,
 {
@@ -434,6 +446,8 @@ struct ChunkedDecoder {
     /// `Size` / `Trailers` / `DataCrlf` 状态下的半行缓存。
     line: Vec<u8>,
     trailer_bytes: usize,
+    /// 终止空行之后还有多余字节（例如流水线里的下一条请求）。
+    trailing: bool,
 }
 
 impl ChunkedDecoder {
@@ -443,6 +457,7 @@ impl ChunkedDecoder {
             body: Vec::new(),
             line: Vec::new(),
             trailer_bytes: 0,
+            trailing: false,
         }
     }
 
@@ -522,6 +537,9 @@ impl ChunkedDecoder {
     fn feed(&mut self, mut input: &[u8]) -> Result<(), ReadError> {
         loop {
             if self.state == ChunkState::Done {
+                if !input.is_empty() {
+                    self.trailing = true;
+                }
                 return Ok(()); // 终止空行之后的字节（流水线）不属于本请求
             }
             match self.state {
@@ -592,7 +610,12 @@ impl ChunkedDecoder {
                     self.line.clear();
                     self.state = ChunkState::Size;
                 }
-                ChunkState::Done => return Ok(()),
+                ChunkState::Done => {
+                    if !input.is_empty() {
+                        self.trailing = true;
+                    }
+                    return Ok(());
+                }
             }
         }
     }
