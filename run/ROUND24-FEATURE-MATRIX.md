@@ -76,10 +76,13 @@ Status legend:
      exists. Official `frpc reload` (and v0.72's certificate refresh on reload)
      therefore cannot be used. (NFRP does refresh `https2*` certs lazily when
      mtime/size changes; see §5.)
-  4. **Visitor xtcp tuning fields are accepted then ignored**:
-     `protocol`, `keepTunnelOpen`, `maxRetriesAnHour`, `minRetryInterval` and
-     `natTraversal.disableAssistedAddrs`. NFRP has a private `xtcp_transport`
-     default and does not implement keep-tunnel-open/retry throttling.
+  4. ~~**Visitor xtcp tuning fields are accepted then ignored**~~ — **fixed in
+     round 24** (`r24-xtcp-tuning`, landed in `5b24a05`): `protocol` selects
+     QUIC/KCP (overriding NFRP's `xtcp_transport` when set), `keepTunnelOpen`
+     runs a background keepalive, retries are gated by
+     `maxRetriesAnHour`/`minRetryInterval`, and
+     `natTraversal.disableAssistedAddrs` suppresses official NatHole assisted
+     addresses for visitors and xtcp providers.
   5. **CLI surface**: official `frpc` has `reload`, single-proxy shortcuts
      (`tcp`/`udp`/`http`/`https`/`tcpmux`/`stcp`/`sudp`/`xtcp`), `nathole`,
      `completion`; NFRP client has only `verify`/`status`/`stop`. Official-only
@@ -177,7 +180,7 @@ bandwidth unit/mode, proxyProtocolVersion validation — `f67e51f`). `P/F`.
 | `tcpmux` | `customDomains`, `subdomain`, `httpUser`, `httpPassword`, `routeByHTTPUser`, `multiplexer` (`httpconnect`) | P; HTTP CONNECT; password-only auth fixed; group auth scope requires matching user/password; passthrough |
 | `stcp` | `secretKey`, `allowUsers` | P; default allow only owner; encrypted relay; round 23 visitor rekey |
 | `sudp` | `secretKey`, `allowUsers` | P; UDP data plane; visitor pending cap |
-| `xtcp` | `secretKey`, `allowUsers`, `natTraversal.disableAssistedAddrs` | P for key/allowUsers + QUIC/KCP; `disableAssistedAddrs` accepted-but-ignored (K) |
+| `xtcp` | `secretKey`, `allowUsers`, `natTraversal.disableAssistedAddrs` | P for key/allowUsers + QUIC/KCP; provider `disableAssistedAddrs` now controls the `NatHoleClient` assisted-address list (round 24) |
 | plugin (any type) | 10 official plugin names listed in §5 | P/G; see §5 |
 
 Official type map: `pkg/config/v1/proxy.go:255-407`. NFRP `SUPPORTED_PROXY_TYPES`
@@ -196,17 +199,18 @@ XTCP adds `protocol` (default quic), `keepTunnelOpen`, `maxRetriesAnHour`
 (default 1000), `natTraversal.disableAssistedAddrs`.
 Visitor plugin: `virtual_net` with `destinationIP`.
 
-NFRP: `common/src/config/proxy.rs:360-513`; all base + fallback fields parsed.
-Round 24 validation now rejects bad XTCP visitor field types (`f67e51f`).
+NFRP: `common/src/config/proxy.rs`; all base + fallback + tuning fields parsed.
+Round 24 validation rejects bad XTCP visitor field types (`f67e51f`) and the
+tuning fields are now retained by `VisitorConfig` (`r24-xtcp-tuning`).
 Statuses:
 
 | Field | NFRP |
 |---|---|
 | `name/type/enabled/transport/secretKey/serverUser/serverName/bindAddr/bindPort` | P |
 | `fallbackTo` / `fallbackTimeoutMs` | P (round 10/21/22 tests; default 1000 ms; fallback chain cycle guard) |
-| `protocol` | K: accepted, type-checked, then ignored; NFRP uses top-level `xtcp_transport` for both provider/visitor (`client/src/p2p.rs:479-488`) |
-| `keepTunnelOpen`, `maxRetriesAnHour`, `minRetryInterval` | K: accepted, type-checked, then ignored (`frp_config.rs:1023-1045`) |
-| `natTraversal.disableAssistedAddrs` | K: accepted, type-checked, then ignored (`frp_config.rs:774-791`) |
+| `protocol` | **P**: explicit `kcp`/`quic` overrides NFRP's top-level `xtcp_transport`; empty inherits it (both default `quic`). Sent in `NatHoleVisitor.protocol` and selects the visitor's QUIC/KCP tunnel session (`client/src/p2p.rs`). |
+| `keepTunnelOpen`, `maxRetriesAnHour`, `minRetryInterval` | **P**: background keepalive starts an immediate hole punch (no local connection needed), probes every `minRetryInterval` (default 90 s), retries via a token bucket of `maxRetriesAnHour`/hour (default 8) and enforces the official 10 s minimum between makeNatHole starts; follows reconnects by P2PRoute generation. |
+| `natTraversal.disableAssistedAddrs` | **P**: official NatHole `Prepare` sends local non-loopback IPv4 interfaces (same UDP port, max 10) in `AssistedAddrs` by default, or omits them when true; applies to visitor `NatHoleVisitor` and xtcp provider `NatHoleClient`. Private RTNL has no assisted-address concept. |
 | `plugin.type=virtual_net` + `destinationIP` | P/D: recognized; routed through NFRP native VirtualNet rather than official stcp/visitor-plugin data plane |
 
 ### 3.5 Configuration formats and `verify`
@@ -282,7 +286,7 @@ is what official `frpc` uses.
 |---|---|---|
 | `stcp` visitor | local TCP listen, `secretKey`, `serverName/serverUser`, `fallbackTo` target | Implemented (round 23 visitor rekey) |
 | `sudp` visitor | local UDP listen, secret UDP relay | Implemented; dual-stack test round 21 |
-| `xtcp` visitor | P2P session (QUIC/KCP), STUN, fallback modes, fallbackTo | Implemented: QUIC + official NatHole QUIC/KCP, fallback; `protocol`/keepTunnelOpen/retry fields K (see §3.4) |
+| `xtcp` visitor | P2P session (QUIC/KCP), STUN, fallback modes, fallbackTo | Implemented: QUIC + official NatHole QUIC/KCP, fallback, `protocol`, `keepTunnelOpen`/retry limiting, `disableAssistedAddrs` (see §3.4; round 24) |
 | `virtual_net` visitor plugin (`destinationIP`) | official VNet visitor via virtual client/controller | Recognized; NFRP routes via native `[virtualNet]` + `[vnet] serverPort`; destination IP parsed/validated, native subnet routing. Documented extension (`common/src/config/proxy.rs:448-466`; `docs/assets/pages.js` VNet section) |
 
 ### 4.3 Client plugins (official names: `pkg/config/v1/proxy_plugin.go:24-43`)
@@ -600,7 +604,7 @@ while disconnected; NFRP returns its full connection/proxy state.
 | G3 | Official client admin API absent (`/api/reload`, `/api/config`, `/api/proxy/{name}/config`, `/api/store/*`) | High for tooling + reload | Official probe 200/404 according to state; NFRP 404 (see §8.2) | Report-only; tied to G4 |
 | G4 | `frpc` hot reload missing; docs advertise `nfrp-client reload` but CLI has no `reload` subcommand; no runtime reload/cert refresh status | High feature gap | `nfrp-client --help` commands = verify/status/stop; `nfrp-client reload --help` → `error: unrecognized subcommand 'reload'`; `docs/assets/pages.js` CLI table lists `nfrp-client reload`; upstream `client/api_router.go:36-39`, `client/service.go` | Report-only; NFRP still lazily refreshes `https2*` certs on mtime |
 | G5 | Official Prometheus series names/labels (`frp_server_*`) not exposed; NFRP emits only `nfrp_*` aggregate | Medium/High for dashboards | `/metrics` probes both sides (§7.4) | Report-only; needs per-proxy counters |
-| G6 | Visitor xtcp tuning fields ignored (`protocol`, `keepTunnelOpen`, `maxRetriesAnHour`, `minRetryInterval`, `natTraversal.disableAssistedAddrs`) | Medium | NFRP source comments + normalize code (`frp_config.rs:774-791,1023-1045`); official `pkg/config/v1/visitor.go:143-166`, `pkg/nathole/controller.go` | Known accepted-but-ignored; report |
+| G6 | Visitor xtcp tuning fields ignored (`protocol`, `keepTunnelOpen`, `maxRetriesAnHour`, `minRetryInterval`, `natTraversal.disableAssistedAddrs`) | Medium | NFRP source comments + normalize code (`frp_config.rs`); official `pkg/config/v1/visitor.go:143-166`, `pkg/nathole/controller.go` | **Fixed** in `5b24a05` (`r24-xtcp-tuning`): protocol override, proactive keepalive, official token-bucket retry limiting, and assisted-address gating for visitor + provider; tests cover defaults/retention, QUIC/KCP override, retry bucket, proactive keepalive, and assisted filtering |
 | G7 | CLI: frpc single-proxy commands, `nathole`, `completion` absent; `--config-dir`, `--strict-config` absent; 24 official frps flags absent. (`frps verify` subcommand was absent; fixed in `1a52f72`) | Low/Medium (config-file equivalents exist) | `upstream_diff --only cli`: pass 14 / known 14 / diff 0; `--help` probes; official-only-flags rows; `nfrp-server verify -c frps.json` passes after fix | **`frps verify` fixed** `1a52f72`; remaining report-only |
 | G8 | Prelogin error-reply write bound incomplete: only `START_WORK_CONN_ERROR_TIMEOUT` path has timeout; `reject_with` / invalid `NewWorkConn` reply writes have no explicit write deadline | Low | `server/src/serve/work.rs:124` has timeout; `work.rs:432-438` and invalid work-conn writes in `serve/conn.rs`/`work.rs` not wrapped | Report; no exploit demonstrated, upstream v0.72.1 added `connWriteTimeout` for all pre-login replies |
 | G9 | Official `frpc` web/admin body schemas differ (`/api/status` official `{}` vs NFRP custom envelope) | Medium (covered by G2/G3) | §8.2 | Report; NFRP schema is its own documented API |
@@ -632,9 +636,11 @@ while disconnected; NFRP returns its full connection/proxy state.
   Documented in `client/src/runtime_metrics.rs`.
 * **Client `metricsServer` pprof**: `/debug/pprof/symbol` returns
   `num_symbols: 0`; `/debug/pprof/trace` text only (approximation).
-* **`xtcp` visitor `protocol` / keepTunnelOpen / retries**: source comments
-  explicitly say `暂未实现`; accepted and type-checked for config compatibility.
-* **`natTraversal.disableAssistedAddrs`**: accepted/type-checked/ignored.
+* **`xtcp` visitor tuning**: `protocol` overrides `xtcp_transport` only when
+  explicitly set (empty keeps NFRP's top-level default); `keepTunnelOpen` uses
+  the official 8/hour + 90 s defaults and 10 s minimum makeNatHole spacing;
+  `natTraversal.disableAssistedAddrs` gates official NatHole assisted addresses
+  (visitor + xtcp provider; the private RTNL path has no assisted concept).
 * **VirtualNet**: native `vnet_port` design vs official visitor-plugin
   controller; NFRP adds `autoAssign`, `network`, `subnet`, `mtu`, `gateway`,
   `serverPort`; official `virtualNet` only `address`. Preflight is intentionally
@@ -688,8 +694,9 @@ while disconnected; NFRP returns its full connection/proxy state.
    and labels, or document a migration table.
 3. Add `frpc reload` (and optionally `/api/config`), honoring v0.72 cert refresh
    and per-proxy status error reporting (`ReloadError`), plus visitor reload.
-4. Wire `VisitorConfig.protocol`/`keepTunnelOpen`/retry fields or explicitly
-   document as no-op; same for `natTraversal.disableAssistedAddrs`.
+4. ~~Wire `VisitorConfig.protocol`/`keepTunnelOpen`/retry fields or explicitly
+   document as no-op; same for `natTraversal.disableAssistedAddrs`.~~
+   **Implemented** in round 24 (`r24-xtcp-tuning`, `5b24a05`).
 5. Add client single-proxy CLI shortcuts / `reload` / `nathole` if CLI parity
    is desired; `--config-dir` / `--strict-config` can be mapped or documented.
    (`frps verify` already added in `1a52f72`.)
