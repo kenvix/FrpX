@@ -330,6 +330,46 @@ fn redact_proxy(url: &str) -> String {
     }
 }
 
+/// WebSocket 握手用的 authority：`host:port`，IPv6 字面量加方括号。
+///
+/// 官方 `DialHookWebsocket` 在未配 host 时取拨号 `addr`（`serverAddr:serverPort`），
+/// 它既是 `Host` 头，也是默认 `Origin` 的 authority。官方 frps v0.72.1 的
+/// `x/net/websocket.Handler` 要求 `Origin` 非空（缺了直接 403）；这里必须和官方
+/// 一样带端口，`http://<authority>` 才是合法的 Origin。
+fn ws_host_authority(host: &str, port: u16) -> String {
+    if host.contains(':') && !host.starts_with('[') {
+        // 裸 IPv6 字面量：`::1` -> `[::1]:7000`；不加方括号的话
+        // `http://::1:7000` 不是合法 URL。
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+/// 客户端 WebSocket 握手的 `host`（`Host` 头 + `ws::connect` 派生 `Origin` 的
+/// authority）。
+///
+/// 取值顺序与官方 frpc 对齐：
+///
+/// * 显式配置了 `transport.websocket.host`：原样使用（NFRP 扩展，反代按 Host
+///   分流时用）；
+/// * `wss`：官方取 `tls.serverName`（留空时退回 `serverAddr`），都不带端口；
+/// * 明文 `websocket`：官方取拨号地址 `serverAddr:serverPort`。
+fn websocket_host_authority(cfg: &ClientConfig) -> String {
+    if !cfg.websocket.host.trim().is_empty() {
+        return cfg.websocket.host.clone();
+    }
+    if cfg.websocket_tls() {
+        // 官方 wss 的 websocket Host 取 TLS 的 ServerName（serverAddr 是 IP、
+        // tls.serverName 是域名时，必须发域名，否则反代 vhost 404）。
+        if cfg.tls_server_name.trim().is_empty() {
+            return cfg.server_addr.clone();
+        }
+        return cfg.tls_server_name.clone();
+    }
+    ws_host_authority(&cfg.server_addr, cfg.server_port)
+}
+
 pub(crate) async fn raw_connect(cfg: &ClientConfig) -> Result<BoxStream> {
     // KCP 是另一条路：裸 UDP 上的可靠传输，TLS / WebSocket 那几层跟它没关系
     if is_kcp(&cfg.transport_protocol) {
@@ -508,19 +548,9 @@ pub(crate) async fn raw_connect(cfg: &ClientConfig) -> Result<BoxStream> {
         );
     }
 
-    let host = if cfg.websocket.host.trim().is_empty() {
-        // 官方 wss 的 websocket Host 取 TLS 的 ServerName（serverAddr 是 IP、
-        // tls.serverName 是域名时，必须发域名，否则反代 vhost 404）。
-        if cfg.websocket_tls() && !cfg.tls_server_name.trim().is_empty() {
-            cfg.tls_server_name.as_str()
-        } else {
-            cfg.server_addr.as_str()
-        }
-    } else {
-        cfg.websocket.host.as_str()
-    };
+    let host = websocket_host_authority(cfg);
     let path = cfg.websocket.effective_path();
-    let ws = ws::connect(stream, host, path, &[])
+    let ws = ws::connect(stream, &host, path, &[])
         .await
         .with_context(|| format!("WebSocket 握手失败（{host}{path}）"))?;
     info!(%host, %path, tls = tls_on, "控制连接改走 WebSocket 传输");
@@ -652,6 +682,61 @@ mod tests {
 
         assert!(parse_local_bind("not-an-ip").is_err());
         assert!(parse_local_bind("").is_err());
+    }
+
+    /// Round 21 ws-origin：默认明文 `websocket` 的 Host（以及 `ws::connect` 从它
+    /// 派生的 Origin authority）必须和官方 frpc 一样是 `serverAddr:serverPort`；
+    /// wss 沿用 `tls.serverName`（留空回退 `serverAddr`，官方都不带端口）；
+    /// 显式 `transport.websocket.host` 仍优先。IPv6 字面量要加方括号。
+    #[test]
+    fn websocket_host_authority_matches_official_default() {
+        let mut cfg = ClientConfig {
+            transport_protocol: "websocket".into(),
+            server_addr: "127.0.0.1".into(),
+            server_port: 7000,
+            ..Default::default()
+        };
+        assert_eq!(
+            websocket_host_authority(&cfg),
+            "127.0.0.1:7000",
+            "官方 ws 的 host 是拨号地址 serverAddr:serverPort"
+        );
+
+        cfg.server_addr = "::1".into();
+        assert_eq!(
+            websocket_host_authority(&cfg),
+            "[::1]:7000",
+            "IPv6 authority 必须加方括号，否则 Origin 不是合法 URL"
+        );
+
+        let mut wss = ClientConfig {
+            transport_protocol: "wss".into(),
+            server_addr: "127.0.0.1".into(),
+            server_port: 7000,
+            tls_server_name: "ws.example.com".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            websocket_host_authority(&wss),
+            "ws.example.com",
+            "官方 wss 的 Host 取 TLS ServerName，不带端口"
+        );
+        wss.tls_server_name.clear();
+        assert_eq!(
+            websocket_host_authority(&wss),
+            "127.0.0.1",
+            "tls.serverName 留空时官方退回 serverAddr"
+        );
+
+        wss.websocket.host = "edge.example.com".into();
+        assert_eq!(
+            websocket_host_authority(&wss),
+            "edge.example.com",
+            "显式 transport.websocket.host 优先"
+        );
+
+        assert_eq!(ws_host_authority("::1", 7000), "[::1]:7000");
+        assert_eq!(ws_host_authority("[::1]", 7000), "[::1]:7000");
     }
 
     /// 拨号预算必须从 `dialServerTimeout` 里给握手留出时间：默认 10 秒 →
