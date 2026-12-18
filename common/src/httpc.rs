@@ -1122,7 +1122,7 @@ fn client_tls_config(opts: &Options) -> Result<Arc<rustls::ClientConfig>> {
                 .with_context(|| format!("加载 CA 文件 {} 里的证书失败", opts.trusted_ca_file))?;
         }
     }
-    let verifier = build_httpc_server_cert_verifier(roots)?;
+    let verifier = server_cert_verifier(roots)?;
     Ok(Arc::new(
         builder
             .dangerous()
@@ -1131,13 +1131,14 @@ fn client_tls_config(opts: &Options) -> Result<Arc<rustls::ClientConfig>> {
     ))
 }
 
-/// 构造 HTTP 客户端（OIDC / 插件 / 自检）用的证书校验器。
+/// 构造支持末段全数字 DNS 名（`idp.123`）的证书校验器。
 ///
 /// 与 rustls 默认一样用 `WebPkiServerVerifier` 校验证书链与主机名，只额外
 /// 支持 webpki 自己也会误拒的末段全数字 DNS 名（如 `idp.123`）。
-fn build_httpc_server_cert_verifier(
-    roots: rustls::RootCertStore,
-) -> Result<Arc<dyn ServerCertVerifier>> {
+///
+/// 供 `httpc` 自己以及 `frp::tls` 的校验型客户端配置复用：
+/// `builder.dangerous().with_custom_certificate_verifier(server_cert_verifier(roots)?)`。
+pub fn server_cert_verifier(roots: rustls::RootCertStore) -> Result<Arc<dyn ServerCertVerifier>> {
     let inner = rustls::client::WebPkiServerVerifier::builder_with_provider(
         Arc::new(roots),
         crypto_provider(),
@@ -1758,7 +1759,7 @@ mod tests {
         for cert in read_pem_certs(&ca.path_string()).unwrap() {
             roots.add(cert).unwrap();
         }
-        let verifier = build_httpc_server_cert_verifier(roots).unwrap();
+        let verifier = server_cert_verifier(roots).unwrap();
         let name = tls_server_name("idp.123").unwrap();
         verifier
             .verify_server_cert(
