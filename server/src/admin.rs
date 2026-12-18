@@ -228,9 +228,14 @@ pub async fn remove_proxy(registry: &Arc<Registry>, run_id: &str, name: &str) ->
     // 参照：`serve.rs` 的 `CloseProxy` 分支也是同样的写法问题（一并在本轮修了）。
     // `stop_proxy` 会把代理从表里摘掉，协议要在它之前取。
     let proto = PortProtocol::for_proxy_type(&client.proxy_type(&wire_name));
+    let existed = client.has_proxy(&wire_name);
     if let Some(port) = client.stop_proxy(&wire_name) {
         registry.metrics().proxies_active.dec();
         registry.release_port(proto, port, &client, &wire_name);
+    }
+    if existed {
+        // Round 22 Finding 2：面板移除代理后同样立即释放 NLink 限流桶。
+        registry.forget_nlink_rate_bucket(&client.user, &wire_name);
     }
 
     // 客户端那侧：失败也只是它表里多留一条（服务端已经不放流量进来了），
