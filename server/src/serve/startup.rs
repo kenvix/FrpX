@@ -21,7 +21,7 @@ use std::{
 
 use anyhow::{Context, Result};
 use nfrp_common::{
-    config::{is_quic, ServerConfig},
+    config::{is_quic, ServerConfig, WebTlsConfig},
     frp::{
         self,
         stream::{BoxStream, PrefixedStream},
@@ -106,6 +106,29 @@ pub(super) fn nlink_runtime_for(cfg: &ServerConfig) -> Arc<crate::nlink::NLinkRu
     ))
 }
 
+/// 把 `[webServer.tls]` / `[metricsServer.tls]` 的证书对装载成 HTTPS acceptor。
+///
+/// [`preflight`]（`--check`）与真正启动的 `serve_on_with` 共用这一条路径：
+/// 证书/私钥能否装载（文件存在、是合法 PEM、能组成 rustls 服务端配置）只在这里
+/// 判定，避免预检与启动口径漂移（Round 21：`--check` 曾放过坏掉的
+/// `metricsServer.tls`，启动却在 bind 控制端口之后才报错退出）。
+///
+/// `failure` 是错误文案的前缀（`加载面板 HTTPS 证书失败` /
+/// `加载 metricsServer HTTPS 证书失败`），只用于报错，不参与逻辑。
+fn https_tls_acceptor(
+    tls: &WebTlsConfig,
+    failure: &str,
+) -> Result<Option<tokio_rustls::TlsAcceptor>> {
+    match tls.files()? {
+        Some((cert, key)) => {
+            let config = frp::tls::server_config_from_pem_with_ca(cert, key, "")
+                .with_context(|| format!("{failure}（{cert} / {key}）"))?;
+            Ok(Some(tokio_rustls::TlsAcceptor::from(config)))
+        }
+        None => Ok(None),
+    }
+}
+
 /// 启动主循环时可选的附加信息（只有二进制入口会填，集成测试用默认值）。
 #[derive(Default)]
 pub struct ServeExtras {
@@ -172,9 +195,12 @@ pub fn preflight(cfg: &ServerConfig) -> Result<()> {
         &cfg.tls_trusted_ca_file,
     )?;
     // 面板 HTTPS 也在启动/`--check` 阶段验一遍证书，不能等到 bind 后才发现。
-    if let Some((cert, key)) = cfg.web_tls().files()? {
-        let _ = frp::tls::server_config_from_pem_with_ca(cert, key, "")
-            .with_context(|| format!("加载面板 HTTPS 证书失败（{cert} / {key}）"))?;
+    let _ = https_tls_acceptor(cfg.web_tls(), "加载面板 HTTPS 证书失败")?;
+    // metricsServer HTTPS 与启动同口径（Round 21）：启用了 metricsServer 时，
+    // 证书/私钥必须在 `--check` 阶段就实际装载成功，不能等控制端口 bind 之后
+    // 才发现坏证书（那时已经打印过「已启动」，进程接着 exit 1）。
+    if cfg.metrics_server.is_enabled() {
+        let _ = https_tls_acceptor(&cfg.metrics_server.tls, "加载 metricsServer HTTPS 证书失败")?;
     }
     #[cfg(feature = "ssh_gateway")]
     crate::ssh_gateway::validate_config(cfg)?;
@@ -792,14 +818,7 @@ pub async fn serve_on_with(
             .with_context(|| format!("监听 {addr} 失败（面板端口可能被占用）"))?;
         // 官方 `[webServer.tls]`：cert/key 同时配置时整个面板只接受 HTTPS。
         // 证书加载失败直接阻止启动，不能静默退回 HTTP。
-        let tls_acceptor = match cfg.web_tls().files()? {
-            Some((cert, key)) => {
-                let tls = frp::tls::server_config_from_pem_with_ca(cert, key, "")
-                    .with_context(|| format!("加载面板 HTTPS 证书失败（{cert} / {key}）"))?;
-                Some(tokio_rustls::TlsAcceptor::from(tls))
-            }
-            None => None,
-        };
+        let tls_acceptor = https_tls_acceptor(cfg.web_tls(), "加载面板 HTTPS 证书失败")?;
         tasks.spawn(dashboard::run_with_tls(
             listener,
             registry.clone(),
@@ -972,16 +991,7 @@ pub async fn serve_on_with(
         let addr = util::resolve_addr(&format!("{ms_addr}:{}", ms.port))
             .await
             .with_context(|| format!("解析 metricsServer 地址 {ms_addr}:{} 失败", ms.port))?;
-        let tls_acceptor = match ms.tls.files()? {
-            Some((cert, key)) => {
-                let tls =
-                    frp::tls::server_config_from_pem_with_ca(cert, key, "").with_context(|| {
-                        format!("加载 metricsServer HTTPS 证书失败（{cert} / {key}）")
-                    })?;
-                Some(tokio_rustls::TlsAcceptor::from(tls))
-            }
-            None => None,
-        };
+        let tls_acceptor = https_tls_acceptor(&ms.tls, "加载 metricsServer HTTPS 证书失败")?;
         let listener = TcpListener::bind(addr)
             .await
             .with_context(|| format!("监听 metricsServer {addr} 失败（端口可能被占用）"))?;
@@ -1863,5 +1873,182 @@ mod tests {
     async fn mux_dispatch_closes_short_g_prefix_on_timeout_and_eof() {
         short_g_connection_closes(false).await;
         short_g_connection_closes(true).await;
+    }
+
+    // -----------------------------------------------------------------------
+    // Round 21：`--check`（preflight）必须与启动同口径校验 metricsServer.tls
+    // -----------------------------------------------------------------------
+
+    fn metrics_tls_dir(tag: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("nfrp-metrics-tls-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// 写一对 rcgen 自签证书，返回 `(cert, key)` 路径。
+    fn write_valid_metrics_tls(dir: &std::path::Path) -> (String, String) {
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let cert_path = dir.join("metrics-cert.pem");
+        let key_path = dir.join("metrics-key.pem");
+        std::fs::write(&cert_path, cert.cert.pem()).unwrap();
+        std::fs::write(&key_path, cert.key_pair.serialize_pem()).unwrap();
+        (
+            cert_path.to_string_lossy().into_owned(),
+            key_path.to_string_lossy().into_owned(),
+        )
+    }
+
+    fn metrics_cfg(port: u16, cert: &str, key: &str) -> ServerConfig {
+        ServerConfig {
+            bind_addr: "127.0.0.1".into(),
+            metrics_server: nfrp_common::config::MetricsServerConfig {
+                port,
+                tls: WebTlsConfig {
+                    present: true,
+                    cert_file: cert.into(),
+                    key_file: key.into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    /// Round 21 回归：`--check` 走 `preflight`，缺失 / 非 PEM 的 metricsServer
+    /// 证书必须在这里报错，不能等启动 bind 控制端口之后才失败。
+    #[test]
+    fn preflight_rejects_missing_or_malformed_metrics_tls() {
+        let dir = metrics_tls_dir("reject");
+        let (good_cert, good_key) = write_valid_metrics_tls(&dir);
+        let bad_cert = dir.join("bad-cert.pem");
+        let bad_key = dir.join("bad-key.pem");
+        std::fs::write(&bad_cert, "not a pem").unwrap();
+        std::fs::write(&bad_key, "not a pem").unwrap();
+        let bad_cert = bad_cert.to_string_lossy().into_owned();
+        let bad_key = bad_key.to_string_lossy().into_owned();
+        let missing_cert = dir.join("missing-cert.pem").to_string_lossy().into_owned();
+        let missing_key = dir.join("missing-key.pem").to_string_lossy().into_owned();
+
+        let cases = [
+            (
+                "cert 与 key 都缺失",
+                missing_cert.clone(),
+                missing_key.clone(),
+            ),
+            ("只缺 cert", missing_cert.clone(), good_key.clone()),
+            ("只缺 key", good_cert.clone(), missing_key.clone()),
+            ("cert 非 PEM", bad_cert.clone(), good_key.clone()),
+            ("key 非 PEM", good_cert.clone(), bad_key.clone()),
+            ("cert 与 key 都非 PEM", bad_cert.clone(), bad_key.clone()),
+        ];
+        for (name, cert, key) in cases {
+            let cfg = metrics_cfg(18443, &cert, &key);
+            let err = preflight(&cfg).expect_err(name);
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("加载 metricsServer HTTPS 证书失败"),
+                "{name}: 错误文案应说明 metricsServer HTTPS 证书加载失败，实际：{msg}"
+            );
+            assert!(
+                msg.contains(&cert) && msg.contains(&key),
+                "{name}: 错误文案应带上出错的 cert/key 路径，实际：{msg}"
+            );
+        }
+    }
+
+    /// Round 21 回归：合法自签 metrics 证书必须通过 `preflight`，并且真的能被
+    /// 启动路径的同一加载器构造成 HTTPS acceptor（不是只检查文件存在）。
+    #[test]
+    fn preflight_accepts_valid_metrics_tls() {
+        let dir = metrics_tls_dir("valid");
+        let (cert, key) = write_valid_metrics_tls(&dir);
+        let cfg = metrics_cfg(18443, &cert, &key);
+        preflight(&cfg).expect("合法 metricsServer TLS 应通过 --check");
+        let acceptor =
+            https_tls_acceptor(&cfg.metrics_server.tls, "加载 metricsServer HTTPS 证书失败")
+                .expect("合法证书应能装载");
+        assert!(
+            acceptor.is_some(),
+            "配置了 cert/key 时启动路径应得到 HTTPS acceptor"
+        );
+    }
+
+    /// Round 21：metricsServer 禁用（port = 0）时启动路径根本不加载 TLS，
+    /// `--check` 也不应因为一段未启用的坏证书而误报（与启动同口径）。
+    #[test]
+    fn preflight_skips_metrics_tls_when_server_disabled() {
+        let dir = metrics_tls_dir("disabled");
+        let bad = dir.join("bad.pem");
+        std::fs::write(&bad, "not a pem").unwrap();
+        let bad = bad.to_string_lossy().into_owned();
+        let cfg = metrics_cfg(0, &bad, &bad);
+        preflight(&cfg).expect("metricsServer.port = 0 时不加载 TLS，--check 应与启动一致地放行");
+    }
+
+    /// 共享加载函数不得改变 webServer.tls 的既有错误文案（控制组：坏的面板
+    /// 证书仍须在预检被拒绝）。
+    #[test]
+    fn preflight_still_rejects_malformed_web_tls() {
+        let dir = metrics_tls_dir("web");
+        let bad = dir.join("bad.pem");
+        std::fs::write(&bad, "not a pem").unwrap();
+        let bad = bad.to_string_lossy().into_owned();
+        let cfg = ServerConfig {
+            bind_addr: "127.0.0.1".into(),
+            web_server: nfrp_common::config::WebServerConfig {
+                port: 18443,
+                tls: WebTlsConfig {
+                    present: true,
+                    cert_file: bad.clone(),
+                    key_file: bad.clone(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let err = preflight(&cfg).expect_err("坏的面板证书必须被 --check 拒绝");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("加载面板 HTTPS 证书失败"), "实际：{msg}");
+    }
+
+    /// Round 21 回归：同一条坏 metricsServer 证书，`--check`（preflight）与真实
+    /// 启动（serve_on）必须返回完全相同的错误 —— 这正是原先缺失的「启动同口径」。
+    #[tokio::test]
+    async fn metrics_tls_preflight_error_matches_startup() {
+        let dir = metrics_tls_dir("parity");
+        let bad_cert = dir.join("bad-cert.pem");
+        let bad_key = dir.join("bad-key.pem");
+        std::fs::write(&bad_cert, "not a pem").unwrap();
+        std::fs::write(&bad_key, "not a pem").unwrap();
+        let cfg = metrics_cfg(
+            18443,
+            &bad_cert.to_string_lossy(),
+            &bad_key.to_string_lossy(),
+        );
+
+        let check_err = preflight(&cfg).expect_err("--check 必须拒绝坏 metrics 证书");
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let startup_err = tokio::time::timeout(
+            Duration::from_secs(5),
+            serve_on(listener, Arc::new(cfg), Arc::new(Registry::unlimited())),
+        )
+        .await
+        .expect("坏 metrics 证书时启动必须立即失败，而不是挂起")
+        .expect_err("启动同样必须因 metricsServer HTTPS 证书失败而退出");
+
+        let check_msg = format!("{check_err:#}");
+        let startup_msg = format!("{startup_err:#}");
+        assert!(
+            check_msg.contains("加载 metricsServer HTTPS 证书失败"),
+            "预检错误文案应点明 metricsServer HTTPS 证书：{check_msg}"
+        );
+        assert_eq!(
+            check_msg, startup_msg,
+            "预检与启动必须对同一份坏证书给出同一条错误"
+        );
     }
 }
