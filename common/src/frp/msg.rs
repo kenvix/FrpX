@@ -603,7 +603,10 @@ pub struct ServerCmd {
     pub op: String,
     /// 目标代理名（**不带** `{user}.` 前缀，客户端自己会加）。
     ///
-    /// `add_proxy` 时若与 `proxy.name` 不一致，以 `proxy.name` 为准。
+    /// `add_proxy` 时若与 `proxy.name` 不一致，以 `proxy.name` 为准；
+    /// 新服务端为省帧空间可以完全省略这个重复字段（`proxy` 里已经有一份
+    /// `name`）。`remove_proxy`（含回滚）没有 `proxy`，仍必须携带它。
+    /// 统一用 [`ServerCmd::local_proxy_name`] 取实际目标名。
     #[serde(default, skip_serializing_if = "is_empty_str")]
     pub proxy_name: String,
     /// `add_proxy` 时携带的整条代理配置（原版 frp `[[proxies]]` 的 JSON 形态）。
@@ -711,6 +714,31 @@ impl NewProxy {
 }
 
 impl ServerCmd {
+    /// 命令实际操作的本地代理名（**不带** `{user}.` 前缀）。
+    ///
+    /// `add_proxy` 时以 `proxy.name` 为准：新服务端可以省略重复的外层
+    /// `proxy_name` 以躲开线协议帧上限；旧服务端两份都带时也按同一口径
+    /// （与字段注释里"不一致以 `proxy.name` 为准"一致）。解析不出配置里的
+    /// 名字（缺字段 / 类型不对 / 空串）时退回外层字段，至少让错误回执能带上
+    /// 原来的名字和 id。
+    ///
+    /// `remove_proxy` / 回滚没有 `proxy` 字段，直接返回外层 `proxy_name`。
+    pub fn local_proxy_name(&self) -> &str {
+        if self.op == CMD_ADD_PROXY {
+            if let Some(name) = self
+                .proxy
+                .as_ref()
+                .and_then(|p| p.get("name"))
+                .and_then(|v| v.as_str())
+            {
+                if !name.is_empty() {
+                    return name;
+                }
+            }
+        }
+        &self.proxy_name
+    }
+
     /// 把 `proxy` 字段反序列化成配置类型。
     ///
     /// 放在这里而不是客户端里，是为了让「命令里的 JSON → 代理配置」只有一份实现：
@@ -1771,6 +1799,70 @@ mod tests {
         let json = String::from_utf8(bytes[2..].to_vec()).unwrap();
         assert!(json.contains("\"proxy_name\":\"ssh\""));
         assert!(!json.contains("use_encryption"), "omitempty 应省略 false");
+    }
+
+    /// 新服务端可以省略 `ServerCmd(add_proxy).proxy_name`（`proxy.name` 已经
+    /// 有一份）；客户端解析/回执必须以 `proxy.name` 为准，同时兼容旧服务端
+    /// 两份都带（或两份不一致）的报文。`remove_proxy` / 回滚没有 `proxy`，
+    /// 仍用外层 `proxy_name`。
+    #[test]
+    fn server_cmd_add_local_name_prefers_proxy_name_and_accepts_omitted_outer_field() {
+        let proxy = crate::config::ProxyConfig {
+            name: "from-proxy".into(),
+            proxy_type: "tcp".into(),
+            local_addr: "127.0.0.1:8080".into(),
+            remote_port: 7000,
+            ..Default::default()
+        };
+        let proxy_json = serde_json::to_value(&proxy).unwrap();
+
+        let omitted = ServerCmd {
+            id: "cmd-omitted".into(),
+            op: CMD_ADD_PROXY.into(),
+            proxy: Some(proxy_json.clone()),
+            ..Default::default()
+        };
+        assert_eq!(omitted.local_proxy_name(), "from-proxy");
+        let encoded = FrpMessage::ServerCmd(omitted).encode().unwrap();
+        let decoded = match FrpMessage::decode(TYPE_SERVER_CMD, &encoded[2..]).unwrap() {
+            FrpMessage::ServerCmd(cmd) => cmd,
+            other => panic!("应为 ServerCmd，实际 {}", other.name()),
+        };
+        assert!(decoded.proxy_name.is_empty(), "省略的外层名字应可解码为空");
+        assert_eq!(
+            decoded.local_proxy_name(),
+            "from-proxy",
+            "省略外层字段后必须使用 proxy.name"
+        );
+
+        // 旧服务端两份都发：即使外层与 proxy.name 不一致，也以 proxy.name 为准。
+        let old = ServerCmd {
+            id: "cmd-old".into(),
+            op: CMD_ADD_PROXY.into(),
+            proxy_name: "stale-outer".into(),
+            proxy: Some(proxy_json.clone()),
+            ..Default::default()
+        };
+        assert_eq!(old.local_proxy_name(), "from-proxy");
+
+        // 解析不出 proxy.name 时才退回外层字段（错误回执仍带 id / 原名）。
+        let fallback = ServerCmd {
+            op: CMD_ADD_PROXY.into(),
+            proxy_name: "fallback".into(),
+            proxy: None,
+            ..Default::default()
+        };
+        assert_eq!(fallback.local_proxy_name(), "fallback");
+
+        // remove / 回滚没有 proxy，外层字段就是目标名。
+        let remove = ServerCmd {
+            id: "cmd-rm".into(),
+            op: CMD_REMOVE_PROXY.into(),
+            proxy_name: "target".into(),
+            proxy: Some(proxy_json),
+            ..Default::default()
+        };
+        assert_eq!(remove.local_proxy_name(), "target");
     }
 
     /// stcp 代理注册：`sk` / `allow_users` 的 JSON 字段名必须与 Go 一致。

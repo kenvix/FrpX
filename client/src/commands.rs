@@ -223,7 +223,9 @@ pub(crate) async fn apply_server_cmd(
     let mut resp = msg::ServerCmdResp {
         id: cmd.id.clone(),
         op: cmd.op.clone(),
-        proxy_name: cmd.proxy_name.clone(),
+        // 新服务端的 `add_proxy` 可以省略重复的外层 `proxy_name`；回执里回填
+        // 实际目标名（`proxy.name`），旧服务端两份都带时也保持旧行为。
+        proxy_name: cmd.local_proxy_name().to_string(),
         error: result
             .as_ref()
             .map_err(|e| e.to_string())
@@ -422,7 +424,12 @@ fn remove_rollback(
 /// 把覆盖前的 store 条目按原来源写回（或删除失败新增写入的条目）。
 fn restore_store_entry(store: &store::Store, name: &str, prev: &PanelAddPrevious) {
     match &prev.stored {
-        Some(stored) => {
+        // 只有与覆盖前**内存配置**一致的那条 store 记录才能代表旧来源。
+        // `start` / `enabled` 过滤只会把 store 行从运行态摘掉，行本身仍留在
+        // `Store::dynamic()`；本机 Web 新增的同名条目在途时若 store 里还躺着
+        // 一条被过滤的旧行，按名字查到的就是它 —— 直接写回会把恢复后的
+        // Web 配置覆盖成旧配置，还会把 Local 来源写成旧来源。
+        Some(stored) if proxy_config_eq(&stored.proxy, &prev.config) => {
             let r = match stored.origin {
                 StoreOrigin::Local => store.put_local(&stored.proxy),
                 StoreOrigin::Remote => store.put(&stored.proxy),
@@ -440,7 +447,13 @@ fn restore_store_entry(store: &store::Store, name: &str, prev: &PanelAddPrevious
                 warn!(proxy = %name, error = %e, "恢复旧代理到 store 失败");
             }
         }
-        None => {
+        stale => {
+            if stale.is_some() {
+                warn!(
+                    proxy = %name,
+                    "store 中同名条目与回滚前的内存配置不一致（可能已被启动过滤），忽略该旧行并写回恢复后的配置"
+                );
+            }
             // 覆盖前条目只在内存里（例如本机 Web 新增还在等 NewProxyResp，
             // 尚未落盘时被面板新增覆盖）：回滚恢复了内存配置，也要把这份
             // 旧配置重新落盘。旧条目没有 store 记录，按本机来源写回 ——
@@ -507,10 +520,15 @@ fn add_proxy_cmd(
     let previous_wire = previous
         .as_ref()
         .and_then(|old| serde_json::to_value(effective_new_proxy(old, cfg)).ok());
-    let previous_stored = store
-        .dynamic()
-        .into_iter()
-        .find(|stored| stored.proxy.name == name);
+    // 只认与覆盖前内存配置一致的同名 store 行：启动 `start` / `enabled`
+    // 过滤会留下不在运行态、但仍留在 store 里的旧行；若在途本机 Web 新增
+    // 尚未落盘，按名字直接查会把这条 stale 旧行当成"旧配置的 store 记录"。
+    let previous_stored = previous.as_ref().and_then(|prev| {
+        store
+            .dynamic()
+            .into_iter()
+            .find(|stored| stored.proxy.name == name && proxy_config_eq(&stored.proxy, prev))
+    });
     let previous_add_id = panel.add_id(&name).to_string();
     let existed = proxies
         .insert_dynamic(p.clone())
@@ -1981,5 +1999,164 @@ mod tests {
             "在途 Web 新增的旧条目只能按本机 Local 来源写回"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Round 20：`start` / `enabled` 启动过滤只会把 store 行从运行态摘掉，
+    /// 行本身仍留在 `Store::dynamic()`。本机 Web 新增还在等 `NewProxyResp`
+    /// （尚未落盘）时，同名面板新增若在 store 里按名字查到那条被过滤的旧行，
+    /// 回滚时会把 6900 的旧行写回去，覆盖内存里已恢复的 7000 Web 配置。
+    ///
+    /// 现在只有与覆盖前内存配置一致的 store 行才代表旧来源；stale 行必须
+    /// 忽略，恢复后的 Web 配置按 Local 重新落盘，重启后仍是 7000。
+    #[tokio::test]
+    #[allow(clippy::field_reassign_with_default)]
+    async fn round20_rollback_restore_ignores_stale_filtered_store_row_and_persists_web_local() {
+        let dir =
+            std::env::temp_dir().join(format!("nfrp-cmd-r20-stale-store-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("store.json");
+        let mut cfg = cfg_for("alice");
+        cfg.store.path = path.to_string_lossy().into_owned();
+        let store = store::Store::from_config(&cfg).expect("store");
+        // 被启动过滤掉的旧行：同名、6900、而且来源是 Remote（若恢复时直接
+        // 沿用 stored.origin，会使 Web 配置在重启时按远程口径校验失败）。
+        store
+            .put(&dynamic_proxy("target", 6900))
+            .expect("写入 stale 旧 store 行");
+
+        // 在途本机 Web 新增：内存表是 7000，且带只有本机来源才允许的非回环
+        // `local_addr`；store 里仍是上面那条被过滤的旧行。
+        let mut web = dynamic_proxy("target", 7000);
+        web.local_addr = "10.1.2.3:8080".to_string();
+        let table = registry::ProxyTable::default();
+        table.load_dynamic([web.clone()]);
+        assert_eq!(
+            store.dynamic()[0].proxy.remote_port,
+            6900,
+            "前置：store 里是与内存 7000 不一致的 stale 旧行"
+        );
+        let mut panel = PanelAddState::default();
+        let (mut me, mut peer) = cmd_pair();
+
+        let add = add_cmd_with_id("cmd-add-stale-row", "target", 7001);
+        let outcome = apply_server_cmd(&table, &cfg, &store, &add, &mut panel, &mut me)
+            .await
+            .expect("面板新增应先在本地生效");
+        assert_eq!(outcome, ServerCmdOutcome::Added("target".into()));
+        let resp = expect_cmd_resp(&mut peer).await;
+        assert!(resp.error.is_empty(), "{}", resp.error);
+        assert_eq!(
+            resp.previous_proxy
+                .as_ref()
+                .expect("previous_proxy")
+                .get("remote_port")
+                .and_then(|v| v.as_u64()),
+            Some(7000),
+            "previous_proxy 必须来自覆盖前的内存 Web 配置，而不是 stale store 行"
+        );
+
+        let rb = rollback_cmd("cmd-rb-stale-row", "target", "cmd-add-stale-row", true);
+        let outcome = apply_server_cmd(&table, &cfg, &store, &rb, &mut panel, &mut me)
+            .await
+            .expect("回滚应成功");
+        assert_eq!(outcome, ServerCmdOutcome::Restored("target".into()));
+        let resp = expect_cmd_resp(&mut peer).await;
+        assert!(resp.error.is_empty(), "{}", resp.error);
+
+        let live = table.get("target").expect("恢复后的 Web 配置应在本地表");
+        assert_eq!(live.remote_port, 7000, "内存必须恢复回 Web 配置");
+        assert_eq!(live.local_addr, "10.1.2.3:8080");
+
+        let stored = store.dynamic();
+        assert_eq!(stored.len(), 1, "store 应有唯一一条恢复后的配置");
+        assert_eq!(
+            stored[0].proxy.remote_port, 7000,
+            "store 必须写回恢复后的 Web 配置，不能被 stale 的 6900 覆盖"
+        );
+        assert_eq!(
+            stored[0].origin,
+            StoreOrigin::Local,
+            "恢复的 Web 配置必须按 Local 来源落盘"
+        );
+
+        // 重启视角：带非回环 local_addr 的 Web 配置必须能按 Local 口径恢复。
+        let reloaded = store::Store::from_config(&cfg).expect("重新加载 store");
+        let entries = reloaded.dynamic();
+        assert_eq!(entries.len(), 1, "重启后 Web 配置不能丢");
+        assert_eq!(entries[0].proxy.remote_port, 7000);
+        assert_eq!(entries[0].proxy.local_addr, "10.1.2.3:8080");
+        assert_eq!(entries[0].origin, StoreOrigin::Local);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Round 20 对照：与覆盖前内存配置**一致**的同名 store 行仍代表旧来源，
+    /// 回滚恢复时必须保留 Remote（不能因为新加的 stale 过滤把原来源改成 Local）。
+    #[tokio::test]
+    async fn round20_rollback_restore_keeps_origin_for_matching_stored_row() {
+        let dir =
+            std::env::temp_dir().join(format!("nfrp-cmd-r20-keep-origin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("store.json");
+        let mut cfg = cfg_for("alice");
+        cfg.store.path = path.to_string_lossy().into_owned();
+        let store = store::Store::from_config(&cfg).expect("store");
+        let old = dynamic_proxy("target", 7000);
+        store.put(&old).expect("写入旧的 Remote store 行");
+        let table = registry::ProxyTable::default();
+        table.load_dynamic([old]);
+        let mut panel = PanelAddState::default();
+        let (mut me, mut peer) = cmd_pair();
+
+        let add = add_cmd_with_id("cmd-add-match", "target", 7001);
+        apply_server_cmd(&table, &cfg, &store, &add, &mut panel, &mut me)
+            .await
+            .expect("面板新增应先在本地生效");
+        let resp = expect_cmd_resp(&mut peer).await;
+        assert!(resp.error.is_empty(), "{}", resp.error);
+
+        let rb = rollback_cmd("cmd-rb-match", "target", "cmd-add-match", true);
+        let outcome = apply_server_cmd(&table, &cfg, &store, &rb, &mut panel, &mut me)
+            .await
+            .expect("回滚应成功");
+        assert_eq!(outcome, ServerCmdOutcome::Restored("target".into()));
+        let resp = expect_cmd_resp(&mut peer).await;
+        assert!(resp.error.is_empty(), "{}", resp.error);
+
+        let stored = store.dynamic();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].proxy.remote_port, 7000);
+        assert_eq!(
+            stored[0].origin,
+            StoreOrigin::Remote,
+            "匹配的旧 Remote 行恢复后来源应保持 Remote"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Round 20：新服务端省略 `ServerCmd(add_proxy)` 重复的 `proxy_name` 后，
+    /// 客户端必须从 `proxy.name` 取目标名，并在回执里回填实际名字。
+    /// 旧服务端（两份都带）由其它已有用例覆盖。
+    #[tokio::test]
+    async fn round20_add_command_without_outer_proxy_name_uses_proxy_name() {
+        let cfg = cfg_for("alice");
+        let table = registry::ProxyTable::default();
+        let store = no_store();
+        let mut panel = PanelAddState::default();
+        let (mut me, mut peer) = cmd_pair();
+
+        let mut add = add_cmd_with_id("cmd-no-outer-name", "target", 7001);
+        add.proxy_name.clear();
+        let outcome = apply_server_cmd(&table, &cfg, &store, &add, &mut panel, &mut me)
+            .await
+            .expect("省略外层 proxy_name 的 add_proxy 必须能正常执行");
+        assert_eq!(outcome, ServerCmdOutcome::Added("target".into()));
+        let resp = expect_cmd_resp(&mut peer).await;
+        assert!(resp.error.is_empty(), "{}", resp.error);
+        assert_eq!(
+            resp.proxy_name, "target",
+            "回执必须回填 proxy.name，不能留下空名字"
+        );
+        assert_eq!(table.get("target").expect("新增应落表").remote_port, 7001);
     }
 }

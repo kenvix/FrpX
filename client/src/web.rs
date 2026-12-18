@@ -2856,4 +2856,207 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// Round 20（common-http-runtime Finding 2）：非缓冲的 v1 `send_msg` 原先
+    /// 不检查消息体上限。本机 Web 新增一条超过当前协商上限（`udp_large`
+    /// 66,060）的代理时，帧被原样写出、服务端 `take_msg_with_limit` 失败并
+    /// 断开整条控制连接，所有隧道随重连一起掉。
+    ///
+    /// 现在 add_live 必须在本地报错并撤回本地改动：恰好 66,060 的消息正常
+    /// 注册；66,061 的消息一个字节都不写，控制连接仍能继续收发。
+    #[tokio::test]
+    #[allow(clippy::field_reassign_with_default)]
+    async fn round20_web_add_v1_rejects_oversize_new_proxy_without_dropping_control_link() {
+        use nfrp_common::frp::v1::LARGE_UDP_MAX_MSG_LENGTH;
+        const LIMIT: usize = LARGE_UDP_MAX_MSG_LENGTH as usize;
+
+        fn v1_large_pair() -> (FrpConn, FrpConn) {
+            let (a, b) = tokio::io::duplex(256 * 1024);
+            let mut a = FrpConn::new(Box::pin(a), nfrp_common::frp::WireVersion::V1);
+            let mut b = FrpConn::new(Box::pin(b), nfrp_common::frp::WireVersion::V1);
+            a.set_v1_max_msg_len(LARGE_UDP_MAX_MSG_LENGTH);
+            b.set_v1_max_msg_len(LARGE_UDP_MAX_MSG_LENGTH);
+            (a, b)
+        }
+
+        // 构造一条本机 Web 可提交的配置，使 `effective_new_proxy` 的 v1 JSON
+        // 消息体恰好等于 `target` 字节（与 conn 边界测试同一量法）。
+        fn web_proxy_with_v1_body_len(
+            cfg: &ClientConfig,
+            name: &str,
+            target: usize,
+        ) -> ProxyConfig {
+            let mut p = ProxyConfig {
+                name: name.into(),
+                proxy_type: "tcp".into(),
+                local_addr: "127.0.0.1:1".into(),
+                remote_port: 7000,
+                ..Default::default()
+            };
+            p.annotations.insert("pad".into(), String::new());
+            let wire_len = |p: &ProxyConfig| {
+                FrpMessage::NewProxy(effective_new_proxy(p, cfg))
+                    .encode_body()
+                    .expect("编码 NewProxy body")
+                    .len()
+            };
+            let with_empty = wire_len(&p);
+            assert!(with_empty <= target);
+            p.annotations
+                .insert("pad".into(), "x".repeat(target - with_empty));
+            assert_eq!(
+                wire_len(&p),
+                target,
+                "构造出的 NewProxy v1 body 必须精确到目标长度"
+            );
+            p
+        }
+
+        let cfg = Arc::new(ClientConfig {
+            user: "alice".into(),
+            ..Default::default()
+        });
+
+        // ---- 1) 恰好 66,060：正常发到假服务端并完成注册 ----
+        let at_limit = web_proxy_with_v1_body_len(&cfg, "atlimit", LIMIT);
+        let pad_at_limit = at_limit.annotations["pad"].len();
+        let proxies = ProxyTable::default();
+        let store = Arc::new(Store::from_config(&cfg).expect("默认配置不落盘"));
+        let health = health::Monitor::detached();
+        let run_id = Arc::new("run-r20-web-v1-limit".to_string());
+        let (reply_tx, reply_rx) = oneshot::channel::<Result<String, String>>();
+        let (started_tx, _started_rx) = oneshot::channel();
+        let req = Request::AddProxy {
+            proxy: Box::new(at_limit),
+            reply: reply_tx,
+            started: started_tx,
+        };
+        let (mut conn, mut peer) = v1_large_pair();
+        let handler_cfg = cfg.clone();
+        let handler_proxies = proxies.clone();
+        let handler_store = store.clone();
+        let handler_health = health.clone();
+        let handler_run_id = run_id.clone();
+        let handler = tokio::spawn(async move {
+            let mut attempts = ProxyAttempts::default();
+            let mut last_health = health::HealthSnapshot::new();
+            let mut panel = PanelAddState::default();
+            let mut ctx = RequestContext {
+                attempts: &mut attempts,
+                last_health: &mut last_health,
+                panel: &mut panel,
+                hub: None,
+                server_cmd: false,
+            };
+            handle_request_inner(
+                req,
+                &mut conn,
+                None,
+                &handler_run_id,
+                &handler_proxies,
+                &handler_store,
+                &handler_health,
+                &handler_cfg,
+                &mut ctx,
+            )
+            .await
+        });
+
+        let peer_task = tokio::spawn(async move {
+            let got = tokio::time::timeout(Duration::from_secs(3), peer.recv_msg())
+                .await
+                .expect("等恰好 66,060 的 NewProxy 超时")
+                .expect("读取 NewProxy 出错")
+                .expect("应收到 NewProxy");
+            match got {
+                FrpMessage::NewProxy(np) => {
+                    assert_eq!(np.proxy_name, "alice.atlimit");
+                    assert_eq!(
+                        np.annotations.get("pad").map(|s| s.len()),
+                        Some(pad_at_limit),
+                        "恰好 66,060 的 v1 消息应原样到达，不能被截断"
+                    );
+                }
+                other => panic!("期望 NewProxy，收到 {}", other.name()),
+            }
+            peer.send_msg(&FrpMessage::NewProxyResp(NewProxyResp {
+                proxy_name: "alice.atlimit".into(),
+                remote_addr: "127.0.0.1:7000".into(),
+                error: String::new(),
+            }))
+            .await
+            .expect("回 NewProxyResp");
+        });
+
+        let touched = tokio::time::timeout(Duration::from_secs(5), handler)
+            .await
+            .expect("等待 at-limit add 完成超时")
+            .expect("handler 任务 panic");
+        peer_task.await.expect("peer 任务 panic");
+        assert_eq!(touched.as_deref(), Some("atlimit"));
+        let out = reply_rx
+            .await
+            .expect("回执")
+            .expect("恰好 66,060 的本地 Web 新增应成功");
+        assert!(out.contains("已生效"), "{out}");
+        assert!(proxies.get("atlimit").is_some(), "恰好到上限的代理应生效");
+
+        // ---- 2) 多 1 字节（66,061）：本地报错，零字节写出，控制连接仍可用 ----
+        let over_limit = web_proxy_with_v1_body_len(&cfg, "over", LIMIT + 1);
+        let proxies = ProxyTable::default();
+        let store = Arc::new(Store::from_config(&cfg).expect("默认配置不落盘"));
+        let health = health::Monitor::detached();
+        let run_id = Arc::new("run-r20-web-v1-over".to_string());
+        let (reply_tx, reply_rx) = oneshot::channel::<Result<String, String>>();
+        let (started_tx, _started_rx) = oneshot::channel();
+        let req = Request::AddProxy {
+            proxy: Box::new(over_limit),
+            reply: reply_tx,
+            started: started_tx,
+        };
+        let (mut conn, mut peer) = v1_large_pair();
+        let mut attempts = ProxyAttempts::default();
+        let mut last_health = health::HealthSnapshot::new();
+        let mut panel = PanelAddState::default();
+        let mut ctx = request_ctx(&mut attempts, &mut last_health, &mut panel);
+        let _ = tokio::time::timeout(
+            Duration::from_secs(2),
+            handle_request_inner(
+                req, &mut conn, None, &run_id, &proxies, &store, &health, &cfg, &mut ctx,
+            ),
+        )
+        .await
+        .expect("超限 add 应在本地立刻失败，不能等 NewProxyResp 超时");
+        let err = reply_rx
+            .await
+            .expect("回执")
+            .expect_err("66,061 的 NewProxy 必须被本地拒绝");
+        assert!(
+            err.contains("66061") && err.contains("66060") && err.contains("超过上限"),
+            "错误必须指出超限长度与上限：{err}"
+        );
+        assert!(
+            proxies.get("over").is_none(),
+            "本地拒绝后必须撤回刚塞入代理表的条目"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), peer.recv_msg())
+                .await
+                .is_err(),
+            "超限消息不应向控制连接写出任何字节（否则服务端会断开整条连接）"
+        );
+
+        // 控制连接仍然健在：后续消息照常到达。
+        conn.send_msg(&FrpMessage::Ping(nfrp_common::frp::msg::Ping {
+            ..Default::default()
+        }))
+        .await
+        .expect("本地拒绝超限消息后控制连接仍应可发送");
+        let got = tokio::time::timeout(Duration::from_secs(3), peer.recv_msg())
+            .await
+            .expect("接收后续 Ping 超时")
+            .expect("读取后续 Ping 出错")
+            .expect("应收到后续 Ping");
+        assert!(matches!(got, FrpMessage::Ping(_)), "应收到后续 Ping");
+    }
 }
