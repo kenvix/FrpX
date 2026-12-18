@@ -78,7 +78,11 @@ fn ensure_rooted(name: &str) -> String {
     }
 }
 
-/// Go `avoidDNS`：空名字与 `.onion` 不走 DNS 查询。
+/// Go `avoidDNS`：空名字与（去掉一个末尾根点后）以 `.onion` 结尾的名字
+/// 不走 DNS 查询。与 Go 1.26 一样，它只在 `nameList` 里**逐个候选名**
+/// 判断，而不是对输入名一票否决：非根名的 `www.onion` 仍会尝试
+/// `www.onion.<search>`（如 `www.onion.go.dev.`），只有裸名
+/// `www.onion.` 与追加后仍以 `.onion.` 结尾的候选会被跳过。
 fn avoid_dns(name: &str) -> bool {
     if name.is_empty() {
         return true;
@@ -114,7 +118,7 @@ fn hostname() -> Option<String> {
 /// 自定义 DNS 解析时的候选名展开配置（`/etc/resolv.conf` 的
 /// `search` / `domain` / `options ndots:`）。
 ///
-/// 只处理候选名展开，语义对齐 Go 1.20 的 `net.dnsConfig.nameList`：官方
+/// 只处理候选名展开，语义对齐 Go 1.26 的 `net.dnsConfig.nameList`：官方
 /// frpc 配了 `dnsServer` 后会安装 `net.Resolver{PreferGo: true}`，它仍然
 /// 读取 `/etc/resolv.conf` 的搜索域和 `ndots`（自定义的 `Dial` 只替换了
 /// 向哪个服务器发查询）。行为：
@@ -122,7 +126,15 @@ fn hostname() -> Option<String> {
 /// * 带末尾根点的名字只查它本身，不追加搜索域；
 /// * 名字里的点数 `>= ndots` 时先查裸名，再逐个追加搜索域；
 /// * 点数 `< ndots` 时先逐个追加搜索域，最后才查裸名；
-/// * `.onion` 和超过 DNS 长度上限的名字不做 DNS 查询。
+/// * `avoidDNS` 逐候选名生效：`.onion` 裸名（以及追加搜索域后仍以
+///   `.onion` 结尾的候选）跳过，但 `www.onion` 仍会尝试
+///   `www.onion.<search>`；带末尾根点的 `.onion.` 只查自身并直接跳过；
+/// * 输入名或追加搜索域后的候选超过 DNS 长度上限时跳过 / 不查询。
+///
+/// `domain .` 与 Go 的 `dnsReadConfig` 一样保留为搜索后缀 `"."`（它不走
+/// `search .` 那种过滤，因此 `search` 非空，不会回退到主机名默认搜索域）。
+/// Go 的 `nameList` 对后缀 `"."` 仍按字符串拼接，所以 `nameList("foo")`
+/// 得到 `["foo..", "foo."]`；本实现同样保留这个候选列表。
 ///
 /// `nameserver` 仍用调用方显式配置的 `dnsServer`；`timeout` / `attempts`
 /// 等其它 resolv.conf 选项暂不处理。
@@ -146,8 +158,10 @@ impl Default for SearchConfig {
 impl SearchConfig {
     /// 解析 `/etc/resolv.conf` 内容里与候选名展开有关的配置。
     ///
-    /// 对齐 Go `dnsReadConfig`：`search` / `domain` 后者覆盖前者；
-    /// `search .` 的根域会被忽略；`ndots:` 只取前导 ASCII 数字并钳到
+    /// 对齐 Go 1.26 `dnsReadConfig`：`search` / `domain` 后者覆盖前者；
+    /// `search .` 的根域会被跳过（search 因此为空时，调用方仍会按 Go 的
+    /// `dnsDefaultSearch` 回退到主机名域）；`domain .` 则**保留**根域后缀
+    /// `"."`，也不触发主机名回退；`ndots:` 只取前导 ASCII 数字并钳到
     /// 0..=15（无效值按 Go `dtoi` 的语义变成 0）。行内 `#` / `;` 注释也认。
     fn from_resolv_conf(content: &str) -> Self {
         let mut cfg = Self::default();
@@ -165,10 +179,11 @@ impl SearchConfig {
                 "domain" => {
                     if let Some(domain) = fields.next() {
                         cfg.search.clear();
-                        let rooted = ensure_rooted(domain);
-                        if rooted != "." {
-                            cfg.search.push(rooted);
-                        }
+                        // Go `dnsReadConfig` 的 `domain` 分支是
+                        // `conf.search = []string{ensureRooted(f[1])}`：不像
+                        // `search` 那样过滤 `"."`，所以 `domain .` 会留下
+                        // `search = ["."]`，不会触发主机名默认搜索域。
+                        cfg.search.push(ensure_rooted(domain));
                     }
                 }
                 "search" => {
@@ -239,40 +254,50 @@ impl SearchConfig {
         cfg.with_default_search(hostname)
     }
 
-    /// 按 Go `dnsConfig.nameList` 生成要依次查询的候选名（均带末尾根点）。
+    /// 按 Go 1.26 `dnsConfig.nameList` 生成要依次查询的候选名（均带末尾根点）。
+    ///
+    /// 与 Go 一样先做长度 / 根点判断，再按 `ndots` 顺序生成候选；`avoidDNS`
+    /// 对裸名和每个追加搜索域后的候选分别判断，而不是在入口处整体跳过
+    /// `.onion` 或空名（Go 的 resolver 在进入 `nameList` 前才用
+    /// `isDomainName` 拒绝空输入；这里由 `build_query` 在发送前拒绝）。
+    /// 因此 `www.onion` 仍会尝试 `www.onion.go.dev.`，而空名字会像 Go
+    /// `nameList("")` 一样按 `.` 生成候选。
     ///
     /// 去重（Go 不显式去重，但重复尝试没有意义）；其它条件与 Go 一致：
-    /// 根点、`ndots` 顺序、追加后总长不超过 254 字节、`.onion` / 空名跳过。
+    /// 根点、`ndots` 顺序、追加后总长不超过 254 字节。`search` 里的 `"."`
+    /// （来自 `domain .`）不特殊处理，字符串拼接会得到 `name..`，与 Go
+    /// `nameList` 的候选完全一致。
     fn candidates(&self, name: &str) -> Vec<String> {
-        if avoid_dns(name) {
-            return Vec::new();
-        }
         let len = name.len();
-        let rooted = name.ends_with('.');
+        let rooted = len > 0 && name.ends_with('.');
         if len > 254 || (len == 254 && !rooted) {
             return Vec::new();
         }
         if rooted {
+            if avoid_dns(name) {
+                return Vec::new();
+            }
             return vec![name.to_string()];
         }
         let has_ndots = name.bytes().filter(|&b| b == b'.').count() >= self.ndots;
+        let rooted_name = format!("{name}.");
         let mut out: Vec<String> = Vec::with_capacity(self.search.len() + 1);
         let mut push = |candidate: String| {
             if !out.contains(&candidate) {
                 out.push(candidate);
             }
         };
-        if has_ndots {
-            push(format!("{name}."));
+        if has_ndots && !avoid_dns(&rooted_name) {
+            push(rooted_name.clone());
         }
         for suffix in &self.search {
-            let candidate = format!("{name}.{suffix}");
-            if candidate.len() <= 254 {
+            let candidate = format!("{rooted_name}{suffix}");
+            if !avoid_dns(&candidate) && candidate.len() <= 254 {
                 push(candidate);
             }
         }
-        if !has_ndots {
-            push(format!("{name}."));
+        if !has_ndots && !avoid_dns(&rooted_name) {
+            push(rooted_name);
         }
         out
     }
@@ -616,7 +641,7 @@ async fn resolve_hosts_or_dns(
     let candidates = search.candidates(name);
     if candidates.is_empty() {
         bail!(
-            "自定义 DNS {server} 没能解析出 {name} 的任何 A/AAAA 记录（空名、.onion 或超过 254 字节的名字不查 DNS）"
+            "自定义 DNS {server} 没能解析出 {name} 的任何 A/AAAA 记录（没有可查询的候选名：名字或候选超过 254 字节，或候选都以 .onion 结尾）"
         );
     }
 
@@ -797,7 +822,11 @@ fn build_query(id: u16, name: &str, qtype: u16) -> Result<Vec<u8>> {
     buf.extend_from_slice(&0u16.to_be_bytes()); // NSCOUNT
     buf.extend_from_slice(&0u16.to_be_bytes()); // ARCOUNT
 
-    let trimmed = name.trim_end_matches('.');
+    // 只去掉一个末尾根点：Go `nameList` 在 `domain .` 下会生成 `name..`，
+    // 而 `dnsmessage.Name.pack` 把连续空标签当成 `errZeroSegLen`（该候选
+    // 打包失败、不发查询），随后再试 `name.`。这里不能 `trim_end_matches('.')`
+    // 把 `name..` 悄悄归一化成 `name.`，否则会在 NXDOMAIN 后重复发送同一查询。
+    let trimmed = name.strip_suffix('.').unwrap_or(name);
     if trimmed.is_empty() {
         bail!("要解析的域名为空");
     }
@@ -965,6 +994,14 @@ mod tests {
     fn 非法域名要报错() {
         assert!(build_query(1, "", 1).is_err());
         assert!(build_query(1, &"a".repeat(64), 1).is_err(), "标签超 63");
+        assert!(
+            build_query(1, "foo..", 1).is_err(),
+            "连续末尾根点（domain . 生成的候选）与 Go dnsmessage 一样打包失败"
+        );
+        assert!(
+            build_query(1, "foo.", 1).is_ok(),
+            "单个末尾根点仍按正常根名查询"
+        );
     }
 
     #[test]
@@ -1690,6 +1727,25 @@ mod tests {
                 .is_empty(),
             "search . 的根域应被跳过"
         );
+        assert_eq!(
+            SearchConfig::from_resolv_conf("domain .\n").search,
+            vec!["."],
+            "domain . 与 Go 一样保留根后缀，不按 search . 的规则过滤"
+        );
+        assert_eq!(
+            SearchConfig::from_resolv_conf("domain .\n")
+                .with_default_search(Some("host.hostname.example"))
+                .search,
+            vec!["."],
+            "domain . 的 search 非空，不触发主机名默认搜索域"
+        );
+        assert_eq!(
+            SearchConfig::from_resolv_conf("domain localdomain\nsearch .\n")
+                .with_default_search(Some("host.hostname.example"))
+                .search,
+            vec!["hostname.example."],
+            "search . 跳过根域后 search 为空，按 Go dnsDefaultSearch 回退主机名域"
+        );
         assert_eq!(SearchConfig::from_resolv_conf("options ndots:0\n").ndots, 0);
         assert_eq!(
             SearchConfig::from_resolv_conf("options ndots:16\n").ndots,
@@ -1820,10 +1876,20 @@ mod tests {
             "带根点的 254 字节名字仍按根名查询"
         );
 
-        assert!(cfg.candidates("").is_empty());
-        assert!(
-            cfg.candidates("foo.onion").is_empty(),
-            ".onion 与 Go 一样不查 DNS"
+        assert_eq!(
+            cfg.candidates(""),
+            vec![".a.", "."],
+            "空名字与 Go nameList 一样不整体跳过；默认 ndots=1 时先试搜索域候选"
+        );
+        assert_eq!(
+            SearchConfig::default().candidates(""),
+            vec!["."],
+            "无搜索域时空名字生成根候选 .（发送前由 build_query 拒绝）"
+        );
+        assert_eq!(
+            cfg.candidates("foo.onion"),
+            vec!["foo.onion.a."],
+            "非根 .onion 仅跳过裸名，仍尝试追加搜索域后的候选（Go 1.26 逐候选 avoidDNS）"
         );
         assert!(
             cfg.candidates("Foo.Onion.").is_empty(),
@@ -1833,6 +1899,105 @@ mod tests {
             cfg.candidates("notonion"),
             vec!["notonion.a.", "notonion."],
             "普通含 onion 字样的名字不受影响"
+        );
+    }
+
+    /// Round 22：逐项对齐 Go 1.26 `net.dnsConfig.nameList` 的 `avoidDNS`
+    /// 候选级判断与 `domain .` 根后缀语义（依据 go1.26.0 的 `nameList` /
+    /// `avoidDNS` / `dnsReadConfig` 源码及 `TestNameListAvoidDNS`）。
+    #[test]
+    fn 候选名对齐_go_1_26_name_list_的_onion_与根域语义() {
+        // Go 1.26 自带的 TestNameListAvoidDNS：c := &dnsConfig{search:
+        // []string{"go.dev.", "onion."}}，零值 ndots=0，因此裸名在前。
+        let go_test_case = SearchConfig {
+            search: vec!["go.dev.".to_string(), "onion.".to_string()],
+            ndots: 0,
+        };
+        assert_eq!(
+            go_test_case.candidates("www"),
+            vec!["www.", "www.go.dev."],
+            "www 跳过以 .onion 结尾的 www.onion.，保留裸名与 go.dev 候选"
+        );
+        assert_eq!(
+            go_test_case.candidates("www.onion"),
+            vec!["www.onion.go.dev."],
+            "www.onion 仍尝试 www.onion.go.dev.；裸名与 .onion 后缀候选被跳过"
+        );
+
+        // 真实 resolv.conf 的默认 ndots=1：短名先试搜索域。
+        let cfg = SearchConfig::from_resolv_conf("search go.dev onion\n");
+        assert_eq!(cfg.ndots, 1);
+        assert_eq!(
+            cfg.candidates("www"),
+            vec!["www.go.dev.", "www."],
+            "ndots=1 时短名先搜索域；onion 后缀候选仍被跳过"
+        );
+        assert_eq!(
+            cfg.candidates("www.onion"),
+            vec!["www.onion.go.dev."],
+            "非根 .onion 仅跳过裸名，搜索域候选照常查询"
+        );
+        assert_eq!(
+            cfg.candidates("www.ONION"),
+            vec!["www.ONION.go.dev."],
+            ".onion 判断大小写不敏感"
+        );
+        assert_eq!(
+            SearchConfig::from_resolv_conf("search a\n").candidates("www.onion"),
+            vec!["www.onion.a."],
+            "搜索域不是 .onion 时 www.onion 会按搜索域展开"
+        );
+        assert!(
+            SearchConfig::from_resolv_conf("search onion\n")
+                .candidates("www.onion")
+                .is_empty(),
+            "输入裸名与追加后的候选都以 .onion 结尾时没有可查询候选"
+        );
+        assert!(
+            cfg.candidates("www.onion.").is_empty(),
+            "带根点的 .onion 只查自身且被跳过"
+        );
+        assert_eq!(
+            cfg.candidates("onion"),
+            vec!["onion.go.dev.", "onion."],
+            "单标签 onion 不以 .onion 结尾，仍按搜索域查询"
+        );
+        assert_eq!(
+            cfg.candidates("notonion"),
+            vec!["notonion.go.dev.", "notonion."],
+            "不以 .onion 为最后标签的 notonion 不受影响"
+        );
+        assert_eq!(
+            cfg.candidates(".onion"),
+            vec![".onion.go.dev."],
+            "以点开头的 .onion 同样只跳过裸名，仍尝试搜索域候选"
+        );
+        assert_eq!(
+            cfg.candidates(""),
+            vec![".go.dev.", "."],
+            "空名字按 Go nameList 生成根候选；.onion 后缀候选被跳过"
+        );
+
+        // domain .：Go 的 domain 分支保留 "."；nameList 不做特殊拼接，
+        // 所以得到 name.. 与 name. 两个候选（与 go1.26.0 源码逐行一致）。
+        let root = SearchConfig::from_resolv_conf("domain .\n");
+        assert_eq!(root.search, vec!["."]);
+        assert_eq!(
+            root.candidates("foo"),
+            vec!["foo..", "foo."],
+            "domain . 的候选为 foo.. 与 foo.，不是 foo. 与 foo.."
+        );
+        assert_eq!(
+            root.candidates("foo.bar"),
+            vec!["foo.bar.", "foo.bar.."],
+            "ndots=1 时带点名字先查裸名，再追加根后缀得到 foo.bar.."
+        );
+        assert_eq!(
+            root.clone()
+                .with_default_search(Some("host.hostname.example"))
+                .search,
+            vec!["."],
+            "domain . 不触发主机名默认搜索域"
         );
     }
 
@@ -1988,6 +2153,114 @@ mod tests {
             queries_by_name(&seen2),
             vec![("host.sub.a".to_string(), vec![1, 28])],
             "ndots=2 时一个点的名字先查搜索域"
+        );
+    }
+
+    /// Round 22：Go 1.26 `nameList` 对 `.onion` 是逐候选过滤：`www.onion`
+    /// 的裸名被跳过，但 `www.onion.go.dev.` 仍会查询；`www` 则跳过
+    /// `www.onion.` 后缀候选，回退裸名。
+    #[tokio::test]
+    async fn onion_裸名被跳过但仍查询搜索域追加后的候选() {
+        let hosts = TempHostsFile::new("onion-search", "");
+
+        let (dns_addr, seen) = spawn_named_mock_dns(mock_answers(&[
+            ("www.onion.go.dev", "198.51.100.71"),
+            ("www.onion", "198.51.100.72"),
+            ("www.onion.onion", "198.51.100.73"),
+        ]))
+        .await;
+        let got = resolve_via_with_hosts(
+            &dns_addr.to_string(),
+            "www.onion",
+            Some(hosts.path()),
+            &SearchConfig::from_resolv_conf("search go.dev onion\n"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            got,
+            vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 71))],
+            "www.onion 应通过搜索域候选 www.onion.go.dev 解析"
+        );
+        assert_eq!(
+            queries_by_name(&seen),
+            vec![("www.onion.go.dev".to_string(), vec![1, 28])],
+            "只查询搜索域候选；不查裸 www.onion 与 www.onion.onion"
+        );
+
+        let (dns_addr2, seen2) = spawn_named_mock_dns(mock_answers(&[
+            ("www.onion", "198.51.100.74"),
+            ("www", "198.51.100.75"),
+        ]))
+        .await;
+        let got = resolve_via_with_hosts(
+            &dns_addr2.to_string(),
+            "www",
+            Some(hosts.path()),
+            &SearchConfig::from_resolv_conf("search go.dev onion\n"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            got,
+            vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 75))],
+            "www 跳过 www.onion. 后缀候选后应回退裸名并命中"
+        );
+        assert_eq!(
+            queries_by_name(&seen2),
+            vec![
+                ("www.go.dev".to_string(), vec![1, 28]),
+                ("www".to_string(), vec![1, 28]),
+            ],
+            "www 跳过以 .onion 结尾的 www.onion 后缀候选，继续裸名回退"
+        );
+    }
+
+    /// Round 22：`domain .` 与 Go 一样保留根后缀 "."，候选为 `probe..`
+    /// 与 `probe.`；不会像 `search .` 那样回退到主机名推导的搜索域。
+    #[tokio::test]
+    async fn domain_点根后缀不触发主机名默认搜索域() {
+        let cfg = SearchConfig::from_resolv_conf("domain .\n")
+            .with_default_search(Some("host.hostname.example"));
+        assert_eq!(cfg.search, vec!["."]);
+        assert_eq!(cfg.candidates("probe"), vec!["probe..", "probe."]);
+
+        // 对照：Go 1.26 的 `search .` 过滤根域后 search 为空，仍走
+        // dnsDefaultSearch 的主机名回退。
+        let search_dot = SearchConfig::from_resolv_conf("search .\n")
+            .with_default_search(Some("host.hostname.example"));
+        assert_eq!(
+            search_dot.candidates("probe"),
+            vec!["probe.hostname.example.", "probe."]
+        );
+
+        let (dns_addr, seen) =
+            spawn_named_mock_dns(mock_answers(&[("probe", "198.51.100.81")])).await;
+        let hosts = TempHostsFile::new("domain-dot", "");
+        let got = resolve_via_with_hosts(&dns_addr.to_string(), "probe", Some(hosts.path()), &cfg)
+            .await
+            .unwrap();
+        assert_eq!(got, vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 81))]);
+        assert_eq!(
+            queries_by_name(&seen),
+            vec![("probe".to_string(), vec![1, 28])],
+            "候选 probe.. 打包失败后只发送 probe.，不查主机名默认搜索域"
+        );
+
+        // 全部 NXDOMAIN 时也只发送一次 probe.：Go 的 dnsmessage 对 probe..
+        // 打包失败、不发查询，不会因归一化而重复尝试。
+        let (dns_addr2, seen2) = spawn_named_mock_dns(Vec::new()).await;
+        let err = resolve_via_with_hosts(&dns_addr2.to_string(), "probe", Some(hosts.path()), &cfg)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("probe.."),
+            "错误应列出 domain . 生成的 Go 候选 probe..：{err}"
+        );
+        assert_eq!(
+            queries_by_name(&seen2),
+            vec![("probe".to_string(), vec![1, 28])],
+            "probe.. 打包失败不发查询；NXDOMAIN 后不会重复发送 probe."
         );
     }
 
