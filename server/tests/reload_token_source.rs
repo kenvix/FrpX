@@ -235,8 +235,13 @@ fn real_token_source_changes_still_require_restart() {
 fn real_token_changes_without_token_source_are_still_reported() {
     let auth = empty_auth();
 
-    let mut old_auth = ServerConfig::default();
-    old_auth.auth.token = "old-auth-token".into();
+    let old_auth = ServerConfig {
+        auth: nfrp_common::security::ServerAuthConfig {
+            token: "old-auth-token".into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
     let mut new_auth = old_auth.clone();
     new_auth.auth.token = "new-auth-token".into();
     assert_eq!(
@@ -245,8 +250,10 @@ fn real_token_changes_without_token_source_are_still_reported() {
         "无 tokenSource 时 auth.token 变化必须报告 auth"
     );
 
-    let mut old_top = ServerConfig::default();
-    old_top.token = "old-top-token".into();
+    let old_top = ServerConfig {
+        token: "old-top-token".into(),
+        ..Default::default()
+    };
     let mut new_top = old_top.clone();
     new_top.token = "new-top-token".into();
     assert_eq!(
