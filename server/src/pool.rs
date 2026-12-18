@@ -202,6 +202,11 @@ impl RegisteredWire {
     pub fn client_wire(&self) -> &NewProxy {
         self.client_wire.as_deref().unwrap_or(&self.wire)
     }
+
+    /// 生效配置（插件改写后、实际注册成功的 `NewProxy`）。
+    pub fn wire(&self) -> &NewProxy {
+        &self.wire
+    }
 }
 
 impl From<NewProxy> for RegisteredWire {
