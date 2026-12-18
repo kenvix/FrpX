@@ -16,7 +16,7 @@ use crate::{
     observability::{self, Metrics},
     p2p::P2PHub,
     pool::ClientState,
-    vhost::{VhostKind, VhostTable},
+    vhost::{VhostKind, VhostReclaimProbe, VhostTable},
     visitor::VisitorTable,
 };
 use nfrp_common::nlink::session::ConnectionId;
@@ -842,6 +842,15 @@ impl Registry {
     ///
     /// `auto_ports` 语义与 [`Self::pick_free_allowed_port`] 一致：`None` =
     /// 不限制（1024..=65535），`Some(&[])` = 一个候选都没有。
+    ///
+    /// vhost 分组路由的回收还要求候选路由通过该组的身份与认证校验：
+    /// 同组、同 `routeByHTTPUser` 且 `group_key` 正确时，`register` 会直接
+    /// 把它作为新成员加入，无需回收；**tcpmux 组**还要求 `httpUser` /
+    /// `httpPassword` 一致（HTTP / HTTPS 组不比较这两个字段，整组用首成员
+    /// 凭据）。组名不同、没带 group、密钥不一致或 tcpmux 认证配置不一致时
+    /// 都不回收，保留暂停会话并让原注册错误返回。否则同 user 的新会话可以
+    /// 用错误的 `group_key`（甚至换一个组名 / 不带组）把仍在续传窗口内的
+    /// 组路由整条顶掉。
     pub fn reclaim_suspended_conflicts(
         &self,
         cfg: &nfrp_common::config::ServerConfig,
@@ -859,7 +868,7 @@ impl Registry {
         };
         let mut conflicting: Vec<ConnectionId> = Vec::new();
         for (id, client) in &candidates {
-            if self.suspended_conflicts_with(client, cfg, auto_ports, m) {
+            if self.suspended_conflicts_with(client, cfg, auto_ports, user, m) {
                 conflicting.push(*id);
             }
         }
@@ -881,11 +890,18 @@ impl Registry {
     ///
     /// 判据分别镜像 `reserve_port` / `VhostTable::register` / `VisitorTable::register`
     /// 的冲突分支；只读，不修改任何表。
+    ///
+    /// vhost 分支把候选路由的 `group` / `group_key` / 认证 scope 一并交给
+    /// [`VhostTable::reclaimable_conflict_owners`]：暂停中的分组路由只有
+    /// 在候选路由确实与本组身份 + 密钥匹配、但组参数不同（`register`
+    /// 会报冲突）时才可回收；组密钥错误或 tcpmux 认证配置不一致属于认证
+    /// 失败，不能靠回收暂停会话绕过。
     fn suspended_conflicts_with(
         &self,
         client: &Arc<ClientState>,
         cfg: &nfrp_common::config::ServerConfig,
         auto_ports: Option<&[nfrp_common::config::PortRange]>,
+        user: &str,
         m: &nfrp_common::frp::msg::NewProxy,
     ) -> bool {
         match m.proxy_type.as_str() {
@@ -940,9 +956,21 @@ impl Registry {
                 let Some(table) = self.vhosts() else {
                     return false;
                 };
+                let probe = VhostReclaimProbe {
+                    kind,
+                    locations: &locations,
+                    route_by_http_user: &m.route_by_http_user,
+                    http_user: &m.http_user,
+                    http_pwd: &m.http_pwd,
+                    group: &m.group,
+                    group_key: &m.group_key,
+                    // 候选路由属于**新会话**；用调用方传入的新会话 user
+                    // 与暂停路由的 owner 比较，避免跨租户同名组被误判可回收。
+                    user,
+                };
                 domains.iter().any(|domain| {
                     table
-                        .conflicting_owners(domain, kind, &locations)
+                        .reclaimable_conflict_owners(domain, &probe)
                         .iter()
                         .any(|owner| same_client(owner, client))
                 })
@@ -3791,6 +3819,197 @@ mod tests {
         );
         assert!(victim.is_stopped());
         assert!(!r.reserved_ports().contains(&39701));
+    }
+
+    /// Round 21 extra：暂停中的 vhost 分组路由不能被错误 groupKey / 认证配置
+    /// 的候选路由借 `reclaim_suspended_conflicts` 回收。
+    ///
+    /// 旧 `conflicting_owners` 只看 domain + kind + locations，同 user、不同
+    /// `client_id` 的新会话即使 `groupKey` 错误（甚至换组名 / 不带组）也能让
+    /// 回收返回 1：整条暂停会话被拆掉，重试时新路由成了空域名桶里的第一条，
+    /// 错误 key 再也不会被比较。这里同时钉住正确 key 的「直接加入」路径：
+    /// 不能误回收，`lookup` 也应跳过暂停中的旧成员。
+    #[test]
+    fn reclaim_suspended_conflicts_respects_vhost_group_key_and_auth_scope() {
+        use crate::vhost::{VhostKind, VhostRoute};
+        use nfrp_common::frp::msg::NewProxy;
+
+        const DOMAIN: &str = "x17-group.test";
+
+        let grouped_http_route = |client: &Arc<ClientState>,
+                                  name: &str,
+                                  group: &str,
+                                  group_key: &str,
+                                  http_user: &str,
+                                  http_pwd: &str,
+                                  route_by_http_user: &str|
+         -> Arc<VhostRoute> {
+            Arc::new(VhostRoute {
+                proxy_name: name.into(),
+                client: client.clone(),
+                domain: DOMAIN.into(),
+                locations: vec!["/".into()],
+                http_user: http_user.into(),
+                http_pwd: http_pwd.into(),
+                route_by_http_user: route_by_http_user.into(),
+                rewrite_host: String::new(),
+                req_headers: Default::default(),
+                resp_headers: Default::default(),
+                kind: VhostKind::Http,
+                group: group.into(),
+                group_key: group_key.into(),
+                pool_epoch: std::sync::atomic::AtomicU64::new(0),
+            })
+        };
+
+        // 同 user、不同 client_id 的新会话候选；组身份 / 认证 / scope 可任意换。
+        let candidate = |group: &str,
+                         group_key: &str,
+                         http_user: &str,
+                         http_pwd: &str,
+                         route_by_http_user: &str|
+         -> NewProxy {
+            NewProxy {
+                proxy_name: "alice.attacker-web".into(),
+                proxy_type: "http".into(),
+                custom_domains: vec![DOMAIN.into()],
+                group: group.into(),
+                group_key: group_key.into(),
+                http_user: http_user.into(),
+                http_pwd: http_pwd.into(),
+                route_by_http_user: route_by_http_user.into(),
+                ..Default::default()
+            }
+        };
+
+        let r = Registry::unlimited();
+        let cfg = nfrp_common::config::ServerConfig::default();
+        let table = Arc::new(VhostTable::default());
+        r.attach_vhosts(table.clone());
+
+        let victim = client_with_identity("alice", "cid-x17-victim", "run-x17-victim");
+        insert_client(&r, &victim);
+        let slot = victim.reserve_proxy().expect("代理名额");
+        victim.add_proxy("alice.victim-web".into(), None, slot);
+        table
+            .register(grouped_http_route(
+                &victim,
+                "alice.victim-web",
+                "x17grp",
+                "secret-key",
+                "alice",
+                "s3cret",
+                "",
+            ))
+            .expect("注册暂停会话的分组路由");
+        r.metrics().proxies_active.inc();
+        suspend_now(&r, victim.clone());
+
+        let route_owner = || -> Arc<ClientState> {
+            table
+                .lookup(DOMAIN, "/", None, VhostKind::Http)
+                .expect("暂停会话的组路由仍在路由表中")
+                .0
+                .client
+                .clone()
+        };
+        assert!(Arc::ptr_eq(&route_owner(), &victim));
+        assert_eq!(r.suspended_count(), 1);
+
+        // ① 同组 + 错误 groupKey：同 user 的新会话不能回收，否则密钥检查被绕过。
+        let wrong_key = candidate("x17grp", "wrong-key", "alice", "s3cret", "");
+        assert_eq!(
+            r.reclaim_suspended_conflicts(&cfg, "alice", None, &wrong_key),
+            0,
+            "错误 groupKey 不能回收仍可续传的组会话"
+        );
+        assert!(!victim.is_stopped());
+        assert_eq!(r.suspended_count(), 1, "暂停会话必须仍在续传窗口");
+        assert!(Arc::ptr_eq(&route_owner(), &victim));
+
+        // ② 换组名 / 不带组：同样不能绕过组身份；`register` 会报冲突，但这不是
+        // 可回收的冲突（否则只要换个组名就又能顶掉暂停会话）。
+        for (group, key) in [
+            ("other-grp", "secret-key"),
+            ("other-grp", "wrong-key"),
+            ("", ""),
+        ] {
+            let m = candidate(group, key, "alice", "s3cret", "");
+            assert_eq!(
+                r.reclaim_suspended_conflicts(&cfg, "alice", None, &m),
+                0,
+                "组名 {group:?} 的候选不能借回收顶掉暂停中的组路由"
+            );
+            assert!(!victim.is_stopped());
+            assert_eq!(r.suspended_count(), 1);
+        }
+
+        // ③ `routeByHTTPUser` 与 group / groupKey 一起构成认证 scope：换掉
+        // `routeByHTTPUser` 后 `register` 不会进入组密钥比较，若回收谓词只看
+        // scope 是否相等，错误 groupKey 就能绕过检查。
+        let spoof_scope = candidate("x17grp", "wrong-key", "alice", "s3cret", "visitor");
+        assert_eq!(
+            r.reclaim_suspended_conflicts(&cfg, "alice", None, &spoof_scope),
+            0
+        );
+        assert!(!victim.is_stopped());
+
+        // ④ HTTP 组不比较 `httpUser` / `httpPassword`：同组同 groupKey 但凭据
+        // 不同仍是合法加入（register 会把首成员凭据同步给新成员），不能回收。
+        // tcpmux 组的凭据不一致见 router.rs 的
+        // `reclaimable_conflict_owners_respects_group_key_and_auth_scope`。
+        for (http_user, http_pwd) in [("alice", "wrong"), ("", "")] {
+            let m = candidate("x17grp", "secret-key", http_user, http_pwd, "");
+            assert_eq!(
+                r.reclaim_suspended_conflicts(&cfg, "alice", None, &m),
+                0,
+                "HTTP 组不同凭据仍可加入，不能回收暂停中的组会话"
+            );
+            assert!(!victim.is_stopped());
+        }
+
+        // ⑤ 正确 groupKey + 相同组参数：`register` 直接作为新成员加入，不回收；
+        // `lookup` 应跳过暂停中的旧成员，把请求交给新会话。
+        let right = candidate("x17grp", "secret-key", "alice", "s3cret", "");
+        assert_eq!(
+            r.reclaim_suspended_conflicts(&cfg, "alice", None, &right),
+            0,
+            "正确 key 应直接加入同组，而不是回收旧成员"
+        );
+        assert!(!victim.is_stopped());
+        assert_eq!(r.suspended_count(), 1);
+        let newcomer = client_with_identity("alice", "cid-x17-new", "run-x17-new");
+        table
+            .register(grouped_http_route(
+                &newcomer,
+                "alice.new-web",
+                "x17grp",
+                "secret-key",
+                "alice",
+                "s3cret",
+                "",
+            ))
+            .expect("正确组身份的新成员应能直接加入");
+        let (picked, _) = table
+            .lookup(DOMAIN, "/", None, VhostKind::Http)
+            .expect("组内应命中");
+        assert!(
+            Arc::ptr_eq(&picked.client, &newcomer),
+            "lookup 必须跳过暂停中的旧成员，不能继续把流量分给旧对象"
+        );
+        assert_eq!(r.suspended_count(), 1);
+        assert!(!victim.is_stopped());
+
+        // ⑥ 同组 + 正确 groupKey，但组参数（`routeByHTTPUser`）不同：`register`
+        // 会按真实冲突处理；候选已通过组认证，仍可回收后重试。
+        let different_scope = candidate("x17grp", "secret-key", "alice", "s3cret", "visitor");
+        assert_eq!(
+            r.reclaim_suspended_conflicts(&cfg, "alice", None, &different_scope),
+            1,
+            "同组认证通过但组 scope 不同的真实冲突仍应回收"
+        );
+        assert!(victim.is_stopped());
+        assert_eq!(r.suspended_count(), 0);
     }
 
     /// Round 7：`remote_port == 0` 的自动端口回收必须按候选范围识别占着候选

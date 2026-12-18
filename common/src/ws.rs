@@ -98,6 +98,33 @@ const MAX_FRAME: usize = 16 * 1024 * 1024;
 /// "对端发 16 MiB 的 Ping ⇒ 我们回 16 MiB 的 Pong"这种放大型 DoS。
 const MAX_CONTROL_PAYLOAD: usize = 125;
 
+/// `poll_write` 单次最多接受的载荷，也就是单个数据帧的最大载荷。
+///
+/// 旧实现把调用方 buf 全塞进一帧并返回 `Ok(buf.len())`：`poll_outbox` 一次
+/// 调用就把整份 outbox（初始注册可以是几 MB）报成「已消费」，
+/// `buffered_output_remaining()` 立刻归零，而 `poll_drain` 还在慢慢写。注册
+/// 循环的 `write_stall` 只看 outbox 剩余量，于是把「正在持续写」误判成
+/// 「没有进展」；>16 MiB 的 outbox 还会变成一个超过 [`MAX_FRAME`]、被对端
+/// 拒收的单帧。
+///
+/// 拆成 ≤64 KiB 的帧后：调用方拿到的是部分写字节数，outbox 随底层真实写出
+/// 而减少；同时单帧永远小于 [`MAX_FRAME`]。代价只是多几个 6 字节帧头。
+const WRITE_CHUNK: usize = 64 * 1024;
+
+/// `WsStream::tx` 里尚未写进底层流的字节软上限。
+///
+/// 不能无限往 `tx` 里接数据，否则又会把整份 outbox 一次性搬空。队列空出多少
+/// 才再接受多少（每批至少 [`WRITE_MIN`]），所以慢速底层流每排掉一段字节，
+/// 下一轮 `poll_outbox` 就能看到 `outbox_pos` 前进。256 KiB 足够让正常写路径
+/// 不逐帧停顿（yamux 常用 128 KiB 写块），又远小于几 MB 的初始 outbox。
+const WRITE_BUFFER: usize = 256 * 1024;
+
+/// 队列接近上限时一次 `poll_write` 最少接受的字节数。
+///
+/// 避免底层极慢、每次只排掉少量字节时连续拆出 1 字节载荷的小帧；队列超过
+/// 软上限 [`WRITE_BUFFER`] 的量最多就是一个 `WRITE_MIN` 的帧。
+const WRITE_MIN: usize = 4 * 1024;
+
 const OP_CONT: u8 = 0x0;
 const OP_TEXT: u8 = 0x1;
 const OP_BINARY: u8 = 0x2;
@@ -792,20 +819,35 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for WsStream<S> {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = self.as_mut().get_mut();
-        // 先把上一次没写完的帧冲干净
-        if let Poll::Ready(()) = this.poll_drain(cx)? {
-            // 新数据：整帧写出去才算消费
-            let frame = build_frame(OP_BINARY, buf, this.is_client);
-            this.tx = frame;
-            this.tx_off = 0;
-            // 帧已经完整复制进内部 tx；即使底层这次只写出一部分，
-            // 也必须报告输入已被消费，否则调用方会重试同一 buf，再追加
-            // 一份完整帧，造成重复/放大。
-            let _ = this.poll_drain(cx)?;
-            Poll::Ready(Ok(buf.len()))
-        } else {
-            Poll::Pending
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
         }
+        // 先把已排队的帧尽量写出去。即使这里 Pending，只要队列还没到上限，
+        // 下面仍可再接新数据（写就绪 waker 已由 poll_drain 登记）。
+        let _ = this.poll_drain(cx)?;
+        let pending = this.tx.len() - this.tx_off;
+        if pending >= WRITE_BUFFER {
+            // 队列已满：等底层写就绪。底层排掉多少，下一轮 poll_write 就能
+            // 再接受多少，outbox 剩余量才会跟着 drain 的进展下降。
+            return Poll::Pending;
+        }
+        // 每次最多接受一个 WRITE_CHUNK 的字节，返回**实际接受**的字节数
+        // （允许部分写）：调用方（poll_outbox / write_all）会带着剩余部分
+        // 再来。这样既不会把 >16 MiB 的 outbox 合成一个超过 MAX_FRAME 的帧，
+        // 也不会一次把整份 outbox 报成「已消费」而掩盖后续 flush 的进展。
+        let room = WRITE_BUFFER - pending;
+        let n = buf.len().min(WRITE_CHUNK).min(room.max(WRITE_MIN));
+        debug_assert!(n > 0);
+        if this.tx_off == this.tx.len() {
+            this.tx.clear();
+            this.tx_off = 0;
+        }
+        let frame = build_frame(OP_BINARY, &buf[..n], this.is_client);
+        this.tx.extend_from_slice(&frame);
+        // 这些字节已经复制进内部队列，可以报告为已消费；如果底层这次只写出
+        // 一部分，剩下的是 tx[tx_off..]，由后续 poll_write / poll_flush 继续排。
+        let _ = this.poll_drain(cx)?;
+        Poll::Ready(Ok(n))
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -1647,5 +1689,322 @@ mod tests {
             .await
             .expect_err("截断的控制帧必须报错");
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData, "{err}");
+    }
+
+    // ------------------------------------------------------------------
+    // Round 21 extra x01-outbox：写进度 / 超大数据分帧
+    // ------------------------------------------------------------------
+
+    /// 只在 `budget` 字节额度内接受的写端：额度耗尽就 Pending（模拟慢上行）。
+    /// 外层测试可以随时给 `budget` 充值，再 poll 验证 `WsStream` 是否把底层
+    /// 排掉的字节如实暴露成下一次 `poll_write` 可接受的新数据。
+    struct BudgetWriter {
+        state: std::sync::Arc<std::sync::Mutex<BudgetState>>,
+    }
+
+    struct BudgetState {
+        output: Vec<u8>,
+        /// 还能写进底层流的字节数。
+        budget: usize,
+        /// 额度充足时每次 poll_write 最多接受多少；0 = 不限。
+        per_call: usize,
+        /// 额度耗尽时登记写就绪 waker。
+        write_waker: Option<std::task::Waker>,
+    }
+
+    impl AsyncWrite for BudgetWriter {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            let mut st = self.state.lock().unwrap();
+            let mut cap = st.budget;
+            if st.per_call > 0 {
+                cap = cap.min(st.per_call);
+            }
+            if cap == 0 {
+                st.write_waker = Some(cx.waker().clone());
+                return Poll::Pending;
+            }
+            let n = cap.min(buf.len());
+            st.output.extend_from_slice(&buf[..n]);
+            st.budget -= n;
+            Poll::Ready(Ok(n))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    /// `poll_write` 必须报告部分写（≤ [`WRITE_CHUNK`]），并且只有底层真的排掉
+    /// 数据后下一次 `poll_write` 才会再接受新字节。
+    ///
+    /// 旧实现一次接受整个 1 MiB 并返回 `Ok(len)`，`poll_outbox` 的
+    /// `buffered_output_remaining()` 立刻归零，注册循环的 `write_stall` 看不到
+    /// 后续 flush 的持续进展（x01-outbox 的 400ms 误报根因）。
+    #[test]
+    fn poll_write_caps_bytes_and_reports_drain_progress() {
+        use std::task::Waker;
+
+        let state = std::sync::Arc::new(std::sync::Mutex::new(BudgetState {
+            output: Vec::new(),
+            budget: 128 * 1024,
+            per_call: 128 * 1024,
+            write_waker: None,
+        }));
+        let mut ws = WsStream::new(
+            BudgetWriter {
+                state: state.clone(),
+            },
+            true,
+            Vec::new(),
+        );
+        let buf = vec![0xA5u8; 1024 * 1024];
+        let mut off = 0usize;
+        let mut cx = Context::from_waker(Waker::noop());
+
+        loop {
+            match Pin::new(&mut ws).poll_write(&mut cx, &buf[off..]) {
+                Poll::Ready(Ok(n)) => {
+                    assert!(n > 0, "Ready(Ok(0)) 会让 poll_outbox 报 WriteZero");
+                    assert!(
+                        n <= WRITE_CHUNK,
+                        "单次 poll_write 最多只能接受 {WRITE_CHUNK} 字节，实际 {n}"
+                    );
+                    off += n;
+                    assert!(off < buf.len(), "1 MiB 数据不该在一次调用里被全部接受");
+                }
+                Poll::Ready(Err(e)) => panic!("poll_write 出错：{e}"),
+                Poll::Pending => break,
+            }
+        }
+        assert_eq!(
+            state.lock().unwrap().output.len(),
+            128 * 1024,
+            "底层额度耗尽后，WsStream 最多只能把 128 KiB 交给底层"
+        );
+        assert!(
+            state.lock().unwrap().write_waker.is_some(),
+            "队列满返回 Pending 前必须登记写就绪 waker"
+        );
+
+        // 模拟底层 socket 又排掉 4 KiB：不调用 flush，只充值额度再 poll_write。
+        // 旧实现里 outbox 早已一次吞完，这里不会再接受新字节；修复后 drain
+        // 腾出的空间会立刻变成新的部分写，outbox 剩余量随之前进。
+        state.lock().unwrap().budget += 4096;
+        let before = buf.len() - off;
+        match Pin::new(&mut ws).poll_write(&mut cx, &buf[off..]) {
+            Poll::Ready(Ok(n)) => {
+                assert!(
+                    n >= 4096,
+                    "底层新排出 4 KiB 后，至少应能再接受 4 KiB 的新数据，实际 {n}"
+                );
+                off += n;
+            }
+            other => panic!("充值额度后应能继续接受数据，实际 {other:?}"),
+        }
+        assert!(
+            buf.len() - off < before,
+            "outbox（未交给 WsStream 的字节数）必须随 drain 进展下降：{before} -> {}",
+            buf.len() - off
+        );
+        assert!(off < buf.len(), "此时仍应是部分写，而不是一次吞完");
+    }
+
+    /// > [`MAX_FRAME`]（16 MiB）的一整块输入必须被拆成多个 ≤ [`WRITE_CHUNK`]
+    /// 的合法 WebSocket 帧；旧实现会合成一个 16 MiB+ 的单帧，NFRP 服务端按
+    /// `MAX_FRAME` 直接拒收（x01-outbox 的第二个后果）。
+    #[tokio::test]
+    async fn oversized_write_is_split_into_frames_below_max_frame() {
+        use tokio::io::AsyncWriteExt;
+
+        let state = std::sync::Arc::new(std::sync::Mutex::new(BudgetState {
+            output: Vec::new(),
+            budget: usize::MAX / 4,
+            per_call: 0,
+            write_waker: None,
+        }));
+        let mut ws = WsStream::new(
+            BudgetWriter {
+                state: state.clone(),
+            },
+            true,
+            Vec::new(),
+        );
+        let payload: Vec<u8> = (0..(MAX_FRAME + 123)).map(|i| (i % 251) as u8).collect();
+        ws.write_all(&payload).await.unwrap();
+        ws.flush().await.unwrap();
+
+        let mut rest = std::mem::take(&mut state.lock().unwrap().output);
+        let mut decoded = Vec::with_capacity(payload.len());
+        let mut frames = 0usize;
+        while let Some((op, fin, body)) =
+            take_frame(&mut rest, false).expect("客户端发出的帧必须合法")
+        {
+            assert_eq!(op, OP_BINARY);
+            assert!(fin, "每个数据帧都应带 FIN");
+            assert!(
+                body.len() <= WRITE_CHUNK,
+                "单帧载荷 {} 超过 WRITE_CHUNK {WRITE_CHUNK}",
+                body.len()
+            );
+            assert!(body.len() <= MAX_FRAME, "单帧载荷不能超过 MAX_FRAME");
+            decoded.extend_from_slice(&body);
+            frames += 1;
+        }
+        assert!(rest.is_empty(), "解析后不应有残余字节");
+        assert!(frames > 1, "16 MiB+ 的输入必须拆成多帧，实际 {frames} 帧");
+        assert_eq!(decoded, payload, "拆帧后的字节流必须逐字节无损");
+    }
+
+    /// 慢但持续有进展的上行必须让 outbox 剩余量持续下降。
+    ///
+    /// 复刻 x01-outbox 的注册场景：初始 outbox ≈3.84 MB、底层每 50 ms 只能
+    /// 写 128 KiB、write_stall=400 ms。旧实现第一次 `poll_write` 就把整份
+    /// outbox 报成已消费（remaining=0），之后 `poll_flush` 的慢速排空不再体现
+    /// 为 outbox 进展 → 会话误报「没有写入进展」。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn slow_uplink_still_reports_outbox_progress_within_write_stall() {
+        use std::future::Future;
+        use std::time::Duration;
+
+        const PER_TICK: usize = 128 * 1024;
+        const TICK: Duration = Duration::from_millis(50);
+        const WRITE_STALL: Duration = Duration::from_millis(400);
+        let outbox: Vec<u8> = vec![0x5A; 64 * 60_000];
+
+        /// 底层每 `interval` 最多写 `per_tick` 字节，预算耗尽就 Pending。
+        struct RateLimitedWriter<S> {
+            inner: S,
+            budget: usize,
+            per_tick: usize,
+            interval: Duration,
+            next: Option<Pin<Box<tokio::time::Sleep>>>,
+        }
+        impl<S> RateLimitedWriter<S> {
+            fn new(inner: S, per_tick: usize, interval: Duration) -> Self {
+                Self {
+                    inner,
+                    budget: per_tick,
+                    per_tick,
+                    interval,
+                    next: None,
+                }
+            }
+        }
+        impl<S: AsyncRead + Unpin> AsyncRead for RateLimitedWriter<S> {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.inner).poll_read(cx, buf)
+            }
+        }
+        impl<S: AsyncWrite + Unpin> AsyncWrite for RateLimitedWriter<S> {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                let this = self.as_mut().get_mut();
+                if this.budget == 0 {
+                    if this.next.is_none() {
+                        this.next = Some(Box::pin(tokio::time::sleep(this.interval)));
+                    }
+                    if this.next.as_mut().unwrap().as_mut().poll(cx).is_pending() {
+                        return Poll::Pending;
+                    }
+                    this.next = None;
+                    this.budget = this.per_tick;
+                }
+                let n = buf.len().min(this.budget);
+                match Pin::new(&mut this.inner).poll_write(cx, &buf[..n]) {
+                    Poll::Ready(Ok(k)) => {
+                        this.budget -= k;
+                        Poll::Ready(Ok(k))
+                    }
+                    other => other,
+                }
+            }
+
+            fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.inner).poll_flush(cx)
+            }
+
+            fn poll_shutdown(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.inner).poll_shutdown(cx)
+            }
+        }
+
+        let (client_raw, server_raw) = tokio::io::duplex(256 * 1024);
+        let expect_len = outbox.len();
+        let server = tokio::spawn(async move {
+            let mut server_ws = accept(server_raw).await.expect("服务端 WS 升级");
+            let mut got = vec![0u8; expect_len];
+            server_ws
+                .read_exact(&mut got)
+                .await
+                .expect("服务端读完 outbox");
+            got
+        });
+        let slow = RateLimitedWriter::new(client_raw, PER_TICK, TICK);
+        let mut ws = connect(slow, "127.0.0.1:7000", FRP_WS_PATH, &[])
+            .await
+            .expect("客户端 WS 升级");
+
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        let mut pos = 0usize;
+        let mut last_progress = tokio::time::Instant::now();
+        loop {
+            let before = outbox.len() - pos;
+            while pos < outbox.len() {
+                match Pin::new(&mut ws).poll_write(&mut cx, &outbox[pos..]) {
+                    Poll::Ready(Ok(n)) => {
+                        assert!(n > 0);
+                        assert!(n <= WRITE_CHUNK, "单次接受 {n} 超过 WRITE_CHUNK");
+                        pos += n;
+                    }
+                    Poll::Ready(Err(e)) => panic!("poll_write 出错：{e}"),
+                    Poll::Pending => break,
+                }
+            }
+            let mut drained = false;
+            if pos == outbox.len() {
+                match Pin::new(&mut ws).poll_flush(&mut cx) {
+                    Poll::Ready(Ok(())) => drained = true,
+                    Poll::Ready(Err(e)) => panic!("poll_flush 出错：{e}"),
+                    Poll::Pending => {}
+                }
+            }
+            if drained || outbox.len() - pos < before {
+                last_progress = tokio::time::Instant::now();
+            }
+            if drained {
+                break;
+            }
+            let stalled = last_progress.elapsed();
+            assert!(
+                stalled <= WRITE_STALL,
+                "底层持续有写进展，却 {stalled:?} 没有 outbox 进度（pos {pos}/{}）",
+                outbox.len()
+            );
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+
+        let got = tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("服务端不能卡住")
+            .expect("服务端任务 panic");
+        assert_eq!(got, outbox, "慢上行下字节流必须无损送达");
     }
 }

@@ -20,7 +20,7 @@ use nfrp_common::{
         kcp::KcpStream,
         msg::{FrpMessage, NewProxy, NewProxyResp, NewWorkConn, UdpPacket},
         stream::BoxStream,
-        WireVersion,
+        v1, WireVersion,
     },
     util,
 };
@@ -2611,6 +2611,163 @@ async fn dashboard_healthz_is_public_but_other_paths_need_auth() {
 // 功能测试全绿也证明不了这些：只要两端用的是同一套错误实现，自环测试照样过。
 // 所以下面除了自环，还靠 `conn.rs` 里那条"盯着线上字节解密"的测试兜底。
 
+/// 完成一次 frp **v1** 登录并声明 `udp_large`（默认 `privateCaps = true` 的
+/// NFRP 客户端在 v1 下协商的就是这个能力位），返回按 66,060 上限工作的控制连接。
+async fn login_v1_udp_large(port: u16, user: &str) -> (FrpConn, String) {
+    login_v1_udp_large_with(port, user, true).await
+}
+
+/// 同 [`login_v1_udp_large`]，但只协商 `udp_large`（UDP 报文仍走 JSON）：
+/// 给 SUDP 用例用，`UdpPacket` 内容可直接断言、不受 binary 编码干扰。
+async fn login_v1_udp_large_json(port: u16, user: &str) -> (FrpConn, String) {
+    login_v1_udp_large_with(port, user, false).await
+}
+
+async fn login_v1_udp_large_with(port: u16, user: &str, udp_binary: bool) -> (FrpConn, String) {
+    let stream = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("连接服务端");
+    let caps = nfrp_common::frp::msg::NfrpCaps {
+        udp_binary,
+        udp_large: true,
+        ..Default::default()
+    };
+    let (conn, run_id, negotiated_binary, accepted) = conn::client_handshake(
+        Box::pin(stream),
+        WireVersion::V1,
+        &nfrp_common::security::Credential::Token(TOKEN.to_string()),
+        "e2e-client-v1-udp-large",
+        user,
+        &empty_metas(),
+        0,
+        caps,
+    )
+    .await
+    .expect("v1 udp_large 登录");
+    assert_eq!(
+        udp_binary, negotiated_binary,
+        "v1 udp_binary 必须按声明回显"
+    );
+    assert!(
+        accepted.udp_large,
+        "v1 会话必须回显 udp_large：{accepted:?}"
+    );
+    assert!(conn.udp_large_cap());
+    assert_eq!(
+        conn.v1_max_msg_len(),
+        v1::LARGE_UDP_MAX_MSG_LENGTH,
+        "控制连接必须按协商的 66,060 上限工作"
+    );
+    (conn, run_id)
+}
+
+/// v1 工作连接：`client_work_conn` 的 `udp_large` 版本。
+///
+/// 默认 10,240 上限的 [`serve_work_conn_with`] 读不了 60 KB 名字的
+/// `StartWorkConn`，所以长名用例必须显式传会话协商值。
+async fn serve_work_conn_v1_large(
+    port: u16,
+    run_id: &str,
+    local: SocketAddr,
+) -> anyhow::Result<()> {
+    let stream = TcpStream::connect(("127.0.0.1", port)).await?;
+    let ts = util::now_unix_secs() as i64;
+    let (mut work, leftover, _start) = conn::client_work_conn_with(
+        Box::pin(stream),
+        WireVersion::V1,
+        run_id,
+        &nfrp_common::security::Credential::Token(TOKEN.to_string()),
+        ts,
+        None,
+        v1::LARGE_UDP_MAX_MSG_LENGTH,
+    )
+    .await?;
+    let mut dst = TcpStream::connect(local).await?;
+    if !leftover.is_empty() {
+        dst.write_all(&leftover).await?;
+    }
+    util::relay_between(&mut work, &mut dst).await?;
+    Ok(())
+}
+
+/// 同 [`spawn_provider_with`]，但工作连接按 v1 `udp_large` 上限握手。
+fn spawn_provider_v1_large(mut conn: FrpConn, port: u16, run_id: String, local: SocketAddr) {
+    tokio::spawn(async move {
+        while let Ok(Some(msg)) = conn.recv_msg().await {
+            if matches!(msg, FrpMessage::ReqWorkConn) {
+                let run = run_id.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = serve_work_conn_v1_large(port, &run, local).await {
+                        eprintln!("v1 udp_large 工作连接出错：{e:#}");
+                    }
+                });
+            }
+        }
+    });
+}
+
+/// v1 `udp_large` 的 SUDP provider 工作连接：等 `StartWorkConn` 后按
+/// `UdpPacket` 帧回 `echo:`（同 [`serve_sudp_work_conn`]，但握手按 66,060）。
+async fn serve_sudp_work_conn_v1_large(port: u16, run_id: &str) -> anyhow::Result<()> {
+    let stream = TcpStream::connect(("127.0.0.1", port)).await?;
+    let ts = util::now_unix_secs() as i64;
+    let (stream, leftover, start) = conn::client_work_conn_with(
+        Box::pin(stream),
+        WireVersion::V1,
+        run_id,
+        &nfrp_common::security::Credential::Token(TOKEN.to_string()),
+        ts,
+        None,
+        v1::LARGE_UDP_MAX_MSG_LENGTH,
+    )
+    .await?;
+    assert!(
+        start.proxy_name.len() > 10_000,
+        "长名 SUDP 的 StartWorkConn 应带 11 KB+ 的线上全名，实际 {} 字节",
+        start.proxy_name.len()
+    );
+    let mut work = FrpConn::new(stream, WireVersion::V1);
+    // StartWorkConn 之后紧跟着 visitor 的第一帧：leftover 不能丢。
+    work.push_leftover(leftover, false);
+    work.set_udp_codec(false);
+    while let Ok(Some(msg)) = work.recv_msg().await {
+        let FrpMessage::UdpPacket(pkt) = msg else {
+            continue;
+        };
+        let Some(src) = pkt.remote_addr.as_ref().and_then(|a| a.to_socket()) else {
+            continue;
+        };
+        let reply = format!("echo:{}", String::from_utf8_lossy(pkt.payload()));
+        if work
+            .send_msg(&FrpMessage::UdpPacket(UdpPacket::new(
+                reply.as_bytes(),
+                &src,
+            )))
+            .await
+            .is_err()
+        {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// 同 [`spawn_provider_v1_large`]，但工作连接走 SUDP 的 `UdpPacket` 帧应答。
+fn spawn_sudp_provider_v1_large(mut conn: FrpConn, port: u16, run_id: String) {
+    tokio::spawn(async move {
+        while let Ok(Some(msg)) = conn.recv_msg().await {
+            if matches!(msg, FrpMessage::ReqWorkConn) {
+                let run = run_id.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = serve_sudp_work_conn_v1_large(port, &run).await {
+                        eprintln!("v1 udp_large SUDP 工作连接出错：{e:#}");
+                    }
+                });
+            }
+        }
+    });
+}
+
 /// v1 上跑完整的 tcp 隧道：登录 -> 注册 -> 工作连接 -> 数据往返。
 #[tokio::test]
 async fn tcp_proxy_roundtrip_over_wire_v1() {
@@ -2694,6 +2851,251 @@ async fn wire_v1_and_v2_coexist_on_one_port() {
         roundtrip(SocketAddr::from(([127, 0, 0, 1], port2)), b"ping").await,
         b"v2:ping",
         "v2 通道应连到 v2 后端"
+    );
+}
+
+/// Round 21 wire-v2：v1 工作连接握手必须继承协商出的 `udp_large` 上限。
+///
+/// 60 KB 的代理名在控制连接上可以注册成功（协商后上限 66,060），但工作连接是
+/// 新建的 `FrpConn`：旧实现用默认 10,240 去读 `StartWorkConn`，客户端报
+/// `frp v1 消息长度 ... 超过上限 10240`，隧道一条流量都过不去。这里真起服务端，
+/// 用 60 KB 名字走完 登录 → 注册 → 工作连接 → 数据往返。
+#[tokio::test]
+async fn v1_udp_large_60kb_proxy_name_work_handshake_roundtrip() {
+    let port = start_server(base_cfg()).await;
+    let local = echo_service().await;
+    let long_name = format!("alice.{}", "x".repeat(60_000));
+    let remote_port = free_port();
+
+    let (mut ctrl, run_id) = login_v1_udp_large(port, "alice").await;
+    let resp = tokio::time::timeout(
+        Duration::from_secs(10),
+        register_proxy(
+            &mut ctrl,
+            NewProxy {
+                proxy_name: long_name.clone(),
+                proxy_type: "tcp".into(),
+                remote_port,
+                ..Default::default()
+            },
+        ),
+    )
+    .await
+    .expect("v1 60 KB 名字注册超时");
+    assert!(
+        resp.error.is_empty(),
+        "60 KB 名字应能在 v1 udp_large 下注册：{}",
+        resp.error
+    );
+    assert_eq!(resp.proxy_name, long_name, "回执应保留 60 KB 线上全名");
+
+    spawn_provider_v1_large(ctrl, port, run_id, local);
+
+    let echoed = tokio::time::timeout(
+        Duration::from_secs(10),
+        roundtrip(
+            SocketAddr::from(([127, 0, 0, 1], remote_port)),
+            b"hello-v1-long",
+        ),
+    )
+    .await
+    .expect("v1 60 KB 名字工作连接数据往返超时");
+    assert_eq!(
+        echoed, b"hello-v1-long",
+        "v1 udp_large 长名代理必须能转发数据（工作连接握手不能仍按 10,240 读）"
+    );
+}
+
+/// Round 21 wire-v2：v1 visitor 握手（含服务端首条 `NewVisitorConn` 解析）
+/// 必须继承协商出的 `udp_large` 上限。
+///
+/// 60 KB 的 `proxy_name` 会让 `NewVisitorConn` 与 `NewVisitorConnResp` 都超过
+/// 默认 10,240；`udp_large` 在控制会话上协商，服务端要在解析 visitor 首条消息
+/// 之前按 `run_id` 查到它，客户端也要用同一上限收发握手消息。
+#[tokio::test]
+async fn v1_udp_large_60kb_proxy_name_visitor_handshake_roundtrip() {
+    let port = start_server(base_cfg()).await;
+    let local = echo_service().await;
+    let long_name = format!("alice.{}", "y".repeat(60_000));
+    let secret = "long-name-secret";
+
+    let (mut provider, provider_run) = login_v1_udp_large(port, "alice").await;
+    let resp = tokio::time::timeout(
+        Duration::from_secs(10),
+        register_proxy(
+            &mut provider,
+            NewProxy {
+                proxy_name: long_name.clone(),
+                proxy_type: "stcp".into(),
+                sk: secret.into(),
+                allow_users: vec!["guest".into()],
+                ..Default::default()
+            },
+        ),
+    )
+    .await
+    .expect("v1 60 KB 名字 stcp 注册超时");
+    assert!(
+        resp.error.is_empty(),
+        "60 KB 名字的 stcp 代理应能在 v1 udp_large 下注册：{}",
+        resp.error
+    );
+    assert_eq!(resp.proxy_name, long_name);
+    spawn_provider_v1_large(provider, port, provider_run, local);
+
+    let (mut visitor_ctrl, visitor_run) = login_v1_udp_large(port, "guest").await;
+    tokio::spawn(async move { while visitor_ctrl.recv_msg().await.ok().flatten().is_some() {} });
+
+    let stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let (mut tunnel, leftover) = tokio::time::timeout(
+        Duration::from_secs(10),
+        conn::client_visitor_conn_with_transport(
+            Box::pin(stream),
+            WireVersion::V1,
+            &visitor_run,
+            &long_name,
+            secret,
+            false,
+            false,
+            v1::LARGE_UDP_MAX_MSG_LENGTH,
+        ),
+    )
+    .await
+    .expect("v1 60 KB 名字 visitor 握手超时")
+    .expect("v1 udp_large 下 60 KB 名字 visitor 应接入成功");
+    assert!(leftover.is_empty());
+    tunnel.write_all(b"visitor-v1-long").await.unwrap();
+    let mut buf = [0u8; 64];
+    let n = tokio::time::timeout(Duration::from_secs(10), tunnel.read(&mut buf))
+        .await
+        .expect("v1 visitor 长名数据读回超时")
+        .expect("读回显");
+    assert_eq!(
+        &buf[..n],
+        b"visitor-v1-long",
+        "v1 udp_large 长名 visitor 必须能转发数据"
+    );
+}
+
+/// 反向对照：控制会话**没有**协商 `udp_large` 时，服务端解析 v1 visitor 首条
+/// 消息仍必须按默认 10,240 拒绝 60 KB 名字，不能"见到大消息就放行"。
+#[tokio::test]
+async fn v1_visitor_60kb_name_still_requires_negotiated_udp_large() {
+    let port = start_server(base_cfg()).await;
+    let long_name = format!("alice.{}", "z".repeat(60_000));
+
+    // 普通 v1 登录（没有 udp_large），控制会话上限是 10,240。
+    let (_ctrl, visitor_run) = login_with(port, TOKEN, "guest", WireVersion::V1).await;
+    let stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let result = tokio::time::timeout(
+        Duration::from_secs(10),
+        conn::client_visitor_conn_with_transport(
+            Box::pin(stream),
+            WireVersion::V1,
+            &visitor_run,
+            &long_name,
+            "any-secret",
+            false,
+            false,
+            // 客户端按 66,060 发，让消息真的到达服务端解析；服务端应因会话
+            // 未协商 `udp_large` 而按 10,240 拒绝。
+            v1::LARGE_UDP_MAX_MSG_LENGTH,
+        ),
+    )
+    .await
+    .expect("未协商 udp_large 时服务端应很快拒绝 60 KB visitor，而不是挂住");
+    assert!(
+        result.is_err(),
+        "控制会话未协商 udp_large 时，60 KB 的 NewVisitorConn 必须被拒"
+    );
+}
+
+/// Round 21 x08：v1 `udp_large` 的 **SUDP** visitor 链路也必须按协商上限
+/// 完成 `NewVisitorConn` / `NewVisitorConnResp` 握手并真正转发 `UdpPacket`。
+///
+/// 11 KB+ 的代理名越过默认 10,240：控制会话协商了 `udp_large`，服务端解析
+/// visitor 首条消息前按 `run_id` 查到 66,060，provider 工作连接也按同一上限
+/// 读取长名 `StartWorkConn`。这是 x08 指出的「只测 stcp 不测 SUDP」补口。
+#[tokio::test]
+async fn v1_udp_large_11kb_proxy_name_sudp_visitor_handshake_relays_frames() {
+    let port = start_server(base_cfg()).await;
+    let long_name = format!("alice.sudp-{}", "s".repeat(11_000));
+    let secret = "long-sudp-secret";
+
+    let (mut provider, provider_run) = login_v1_udp_large_json(port, "alice").await;
+    let resp = tokio::time::timeout(
+        Duration::from_secs(10),
+        register_proxy(
+            &mut provider,
+            NewProxy {
+                proxy_name: long_name.clone(),
+                proxy_type: "sudp".into(),
+                sk: secret.into(),
+                allow_users: vec!["guest".into()],
+                ..Default::default()
+            },
+        ),
+    )
+    .await
+    .expect("v1 11 KB 名字 sudp 注册超时");
+    assert!(
+        resp.error.is_empty(),
+        "11 KB 名字的 sudp 代理应能在 v1 udp_large 下注册：{}",
+        resp.error
+    );
+    assert_eq!(resp.proxy_name, long_name);
+    spawn_sudp_provider_v1_large(provider, port, provider_run);
+
+    let (mut visitor_ctrl, visitor_run) = login_v1_udp_large_json(port, "guest").await;
+    tokio::spawn(async move { while visitor_ctrl.recv_msg().await.ok().flatten().is_some() {} });
+
+    let stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let (tunnel, leftover) = tokio::time::timeout(
+        Duration::from_secs(10),
+        conn::client_visitor_conn_with_transport(
+            Box::pin(stream),
+            WireVersion::V1,
+            &visitor_run,
+            &long_name,
+            secret,
+            false,
+            false,
+            v1::LARGE_UDP_MAX_MSG_LENGTH,
+        ),
+    )
+    .await
+    .expect("v1 11 KB 名字 SUDP visitor 握手超时")
+    .expect("v1 udp_large 下 11 KB 名字 SUDP visitor 应接入成功");
+    assert!(leftover.is_empty());
+
+    let mut v = FrpConn::new(tunnel, WireVersion::V1);
+    // 本用例只协商 udp_large，不协商 udp_binary：UdpPacket 仍走 JSON。
+    v.set_udp_codec(false);
+    let peer: SocketAddr = "10.9.9.9:4321".parse().unwrap();
+    v.send_msg(&FrpMessage::UdpPacket(UdpPacket::new(
+        b"hello-long-sudp",
+        &peer,
+    )))
+    .await
+    .expect("发送 UdpPacket");
+
+    let reply = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match v.recv_msg().await {
+                Ok(Some(FrpMessage::UdpPacket(pkt))) => break pkt,
+                Ok(Some(_)) => continue,
+                other => panic!("SUDP 读帧失败：{other:?}"),
+            }
+        }
+    })
+    .await
+    .expect("SUDP 回包超时：服务端没有把长名 visitor 的帧搬到 provider");
+
+    assert_eq!(reply.payload(), &b"echo:hello-long-sudp"[..]);
+    assert_eq!(
+        reply.remote_addr.as_ref().and_then(|a| a.to_socket()),
+        Some(peer),
+        "回包必须带回访客地址"
     );
 }
 

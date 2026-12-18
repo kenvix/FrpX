@@ -569,9 +569,24 @@ pub(super) async fn handle_frp_stream(
     // 高延迟链路 + OIDC 首次验签（JWKS 已在启动时预热）。超时即断开，
     // 对合法用户无任何可感知影响。
     // 把登录时间戳窗口传进握手（0 = 关闭校验）。
+    //
+    // v1 的工作连接 / visitor 首条消息可能带被 `udp_large` 放宽的 10 KB+
+    // 代理名；`udp_large` 属于 `run_id` 对应的控制会话，所以解析首条消息
+    // 之前必须按 `run_id` 查到该会话的 v1 消息上限（查不到 / 未协商仍按
+    // 10,240）。工作连接、visitor 都是独立的新连接，不继承控制连接的状态。
+    let v1_limit_registry = registry.clone();
+    let v1_run_id_max_msg_len = move |run_id: &str| -> Option<i64> {
+        v1_limit_registry.get(run_id).map(|client| {
+            if client.caps().udp_large {
+                frp::v1::LARGE_UDP_MAX_MSG_LENGTH
+            } else {
+                frp::v1::DEFAULT_MAX_MSG_LENGTH
+            }
+        })
+    };
     let plugins = registry.plugins();
     let nlink_mask = registry.nlink().enabled_mask();
-    let handshake = conn::server_handshake_authz_ext(
+    let handshake = conn::server_handshake_authz_ext_with_v1_limit(
         stream,
         &auth_snapshot,
         &run_id,
@@ -580,6 +595,7 @@ pub(super) async fn handle_frp_stream(
         Some(&plugins),
         Some(peer),
         nlink_mask,
+        Some(&v1_run_id_max_msg_len),
     );
     let hs_result = tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake).await;
     // 认证阶段到此结束（成功/失败/超时都算），立刻释放未认证名额 ——

@@ -1431,6 +1431,57 @@ pub enum ServerAccept {
     Visitor { conn: FrpConn, msg: NewVisitorConn },
 }
 
+/// v1 第一条消息应使用的长度上限；`Ok(None)` 表示消息体还没收全、需要继续读。
+///
+/// 默认是官方 10,240。`udp_large` 是**控制会话**协商出来的，而工作连接 /
+/// visitor 是新建的连接：它们的首条消息（`NewWorkConn` / `NewVisitorConn`）
+/// 可能带 10 KB+ 的代理名。这两类消息都带 `run_id`，所以先按 `run_id` 查到
+/// 该会话协商出的上限再解析；查不到会话 / 未协商时仍按 10,240 拒绝，与官方
+/// v1 对端的行为一致。
+///
+/// 只有这两类首消息才可能因 `udp_large` 合法超过默认上限；`Login`、`NewProxy`
+/// 等其它类型仍按默认上限判断（`Login` 时 `udp_large` 尚未协商，不可能生效）。
+fn v1_first_msg_max_len(buf: &[u8], lookup: Option<V1RunIdMaxMsgLen<'_>>) -> Result<Option<i64>> {
+    // 头不全：按默认上限等着（超长 / 未知类型的报错仍由 take_msg_with_limit 给出）。
+    if buf.len() < 9 {
+        return Ok(Some(v1::DEFAULT_MAX_MSG_LENGTH));
+    }
+    let type_byte = buf[0];
+    if type_byte != v1::TYPE_NEW_WORK_CONN && type_byte != v1::TYPE_NEW_VISITOR_CONN {
+        return Ok(Some(v1::DEFAULT_MAX_MSG_LENGTH));
+    }
+    let Some(lookup) = lookup else {
+        return Ok(Some(v1::DEFAULT_MAX_MSG_LENGTH));
+    };
+    let len = i64::from_be_bytes(buf[1..9].try_into().expect("9 字节 v1 头"));
+    if len < 0 {
+        return Ok(Some(v1::DEFAULT_MAX_MSG_LENGTH));
+    }
+    if len > v1::LARGE_UDP_MAX_MSG_LENGTH {
+        // 已超过协商后的最大上限：用大上限解析，报错文案才是对端实际被允许的 66,060。
+        return Ok(Some(v1::LARGE_UDP_MAX_MSG_LENGTH));
+    }
+    let len = len as usize;
+    if buf.len() < 9 + len {
+        // 消息体还没收全：先别把「超过 10,240」提前报出去，继续读。
+        return Ok(None);
+    }
+    // 只窥探 `run_id`；未知字段由 serde 忽略。解析失败 / 没有 run_id 时
+    // 退回默认上限，让正常的解析错误在调用方暴露出来。
+    #[derive(serde::Deserialize)]
+    struct RunIdOnly {
+        #[serde(default)]
+        run_id: String,
+    }
+    let Ok(peek) = serde_json::from_slice::<RunIdOnly>(&buf[9..9 + len]) else {
+        return Ok(Some(v1::DEFAULT_MAX_MSG_LENGTH));
+    };
+    let limit = lookup(&peek.run_id)
+        .unwrap_or(v1::DEFAULT_MAX_MSG_LENGTH)
+        .clamp(v1::DEFAULT_MAX_MSG_LENGTH, v1::LARGE_UDP_MAX_MSG_LENGTH);
+    Ok(Some(limit))
+}
+
 /// 服务端握手。**自动探测**对端是 v1 还是 v2（与官方 frps 一致）。
 ///
 /// * `run_id` —— 本次会话的标识，会写进 LoginResp 下发给客户端。
@@ -1483,6 +1534,14 @@ where
     .await
 }
 
+/// 服务端解析 v1 第一条消息前，按其中的 `run_id` 查询该控制会话协商出的
+/// v1 单条消息上限（`Some(66_060)` = 协商了 `udp_large`；`None` = 未知会话）。
+///
+/// `udp_large` 属于**控制会话**，而工作连接 / visitor 是独立的新连接：它们的
+/// 第一条消息（`NewWorkConn` / `NewVisitorConn`）可能带 10 KB+ 的代理名，
+/// 必须在解析**之前**先按 `run_id` 拿到协商值，否则会被默认的 10,240 提前拒掉。
+pub type V1RunIdMaxMsgLen<'a> = &'a (dyn Fn(&str) -> Option<i64> + Send + Sync);
+
 /// [`server_handshake_authz`] + 官方 `[[httpPlugins]]` 的 Login 钩子。
 ///
 /// 插件在**认证之前**执行：它可以拒绝登录（`reject`）或改写登录内容
@@ -1507,6 +1566,41 @@ pub async fn server_handshake_authz_ext<F>(
     plugins: Option<&crate::plugin::PluginManager>,
     peer: Option<std::net::SocketAddr>,
     nlink_enabled: Option<u64>,
+) -> Result<ServerAccept>
+where
+    F: FnOnce(&str) -> std::result::Result<crate::security::Role, String>,
+{
+    server_handshake_authz_ext_with_v1_limit(
+        stream,
+        auth,
+        run_id,
+        authorize,
+        max_clock_skew_secs,
+        plugins,
+        peer,
+        nlink_enabled,
+        None,
+    )
+    .await
+}
+
+/// [`server_handshake_authz_ext`] + 按 `run_id` 查询 v1 首条消息上限。
+///
+/// 服务端接入路径（`server/src/serve/conn.rs`）用它在解析 v1 首条
+/// `NewWorkConn` / `NewVisitorConn` **之前**查该 `run_id` 对应控制会话的
+/// `udp_large` 协商结果。其它调用方（测试 / 尚未接入 registry 的调用）
+/// 走 [`server_handshake_authz_ext`]，首条消息仍按默认 10,240 解析。
+#[allow(clippy::too_many_arguments)]
+pub async fn server_handshake_authz_ext_with_v1_limit<F>(
+    stream: BoxStream,
+    auth: &crate::security::AuthProvider,
+    run_id: &str,
+    authorize: F,
+    max_clock_skew_secs: u64,
+    plugins: Option<&crate::plugin::PluginManager>,
+    peer: Option<std::net::SocketAddr>,
+    nlink_enabled: Option<u64>,
+    v1_run_id_max_msg_len: Option<V1RunIdMaxMsgLen<'_>>,
 ) -> Result<ServerAccept>
 where
     F: FnOnce(&str) -> std::result::Result<crate::security::Role, String>,
@@ -1583,12 +1677,30 @@ where
     } else {
         // v1：第一条就是消息本身（类型字节 + 长度 + JSON），已由探测阶段
         // 留在缓冲区里，这里直接解析。
+        //
+        // 工作连接 / visitor 是独立的新连接，但 `udp_large` 由它们所属的
+        // **控制会话**协商。首条消息可能带 10 KB+ 的代理名：先按 `run_id`
+        // 查到协商上限，再用它解析；查不到会话 / 未协商仍按默认 10,240。
         loop {
+            let max_len = match v1_first_msg_max_len(&conn.raw, v1_run_id_max_msg_len)? {
+                Some(max_len) => max_len,
+                None => {
+                    // 大消息体还没收全：先别急着按默认上限报「超过 10,240」。
+                    if !conn.fill().await? {
+                        conn.ensure_clean_eof()?;
+                        bail!("客户端在发送第一条消息前断开");
+                    }
+                    continue;
+                }
+            };
             let taken = {
                 let buf = &mut conn.raw;
-                v1::take_msg(buf)?
+                v1::take_msg_with_limit(buf, max_len)?
             };
             if let Some((byte, body)) = taken {
+                // 按控制会话协商值解析成功的首条消息：同一上限也要落到本连接，
+                // 后续错误响应（例如长名 visitor 被拒）才能用它发送。
+                conn.set_v1_max_msg_len(max_len);
                 break (v1::type_id(byte).expect("take_msg 已校验"), body, None);
             }
             if !conn.fill().await? {
@@ -1915,6 +2027,7 @@ pub async fn client_work_conn(
         &crate::security::Credential::Token(token.to_string()),
         ts,
         None,
+        v1::DEFAULT_MAX_MSG_LENGTH,
     )
     .await
 }
@@ -1937,8 +2050,13 @@ pub async fn client_work_conn_with(
     // 关掉 `nlink` feature 时这个参数用不上（下面整段被 cfg 掉），
     // 但签名保持一致，免得调用点也要跟着写 `#[cfg]`。
     #[cfg_attr(not(feature = "nlink"), allow(unused_variables))] nlink_identity: Option<&str>,
+    // 本会话协商出的 v1 单条消息上限（默认 10,240；`udp_large` 后 66,060）。
+    // `StartWorkConn` 带线上全名，长名代理必须按协商值收发，否则握手就被
+    // 默认上限拒掉。v2 用固定帧上限，这个参数不影响它。
+    v1_max_msg_len: i64,
 ) -> Result<(BoxStream, Vec<u8>, StartWorkConn)> {
     let mut conn = FrpConn::new(stream, version);
+    conn.set_v1_max_msg_len(v1_max_msg_len);
     // v2 要求每条连接都先发魔术字；v1 什么都不发，直接上消息
     conn.write_magic().await?;
     let privilege_key = credential.wire_value(ts);
@@ -1988,11 +2106,23 @@ pub async fn client_visitor_conn(
     secret_key: &str,
 ) -> Result<(BoxStream, Vec<u8>)> {
     client_visitor_conn_with_transport(
-        stream, version, run_id, proxy_name, secret_key, false, false,
+        stream,
+        version,
+        run_id,
+        proxy_name,
+        secret_key,
+        false,
+        false,
+        v1::DEFAULT_MAX_MSG_LENGTH,
     )
     .await
 }
 
+/// 同 [`client_visitor_conn`]，可指定加解密 / 压缩与 v1 消息上限。
+///
+/// `v1_max_msg_len` 填会话协商值（默认 10,240；协商 `udp_large` 后 66,060）：
+/// `NewVisitorConn` 的 `proxy_name` 与回包都可能因长代理名超过默认上限，
+/// 握手连接必须继承控制会话的协商结果，而不能用 `FrpConn::new` 的默认值。
 #[allow(clippy::too_many_arguments)]
 pub async fn client_visitor_conn_with_transport(
     stream: BoxStream,
@@ -2002,8 +2132,10 @@ pub async fn client_visitor_conn_with_transport(
     secret_key: &str,
     use_encryption: bool,
     use_compression: bool,
+    v1_max_msg_len: i64,
 ) -> Result<(BoxStream, Vec<u8>)> {
     let mut conn = FrpConn::new(stream, version);
+    conn.set_v1_max_msg_len(v1_max_msg_len);
     conn.write_magic().await?;
 
     let ts = now_unix_secs() as i64;
@@ -3777,6 +3909,256 @@ mod tests {
                 matches!(&got, FrpMessage::Ping(p) if p.timestamp == 7),
                 "应收到 Ping，实际 {got:?}"
             );
+        }
+    }
+
+    /// Round 21：v1 工作连接 / visitor 的首条消息可能带 10 KB+ 的代理名，
+    /// 其合法上限取决于 `run_id` 对应控制会话的 `udp_large` 协商结果。
+    ///
+    /// 这个纯函数是服务端首条消息解析的唯一判据：协商了 `udp_large` 的会话
+    /// 放宽到 66,060；查不到会话 / 未协商仍是 10,240；消息体没收全时必须返回
+    /// `None`（不能提前把后面才到的 60 KB 消息按 10,240 判死）。
+    #[test]
+    fn v1_首条消息上限按_run_id_协商值决定() {
+        let long_name = format!("alice.{}", "x".repeat(60_000));
+        let body = serde_json::to_vec(&NewVisitorConn {
+            run_id: "visitor-run".to_string(),
+            proxy_name: long_name.clone(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(
+            body.len() > v1::DEFAULT_MAX_MSG_LENGTH as usize
+                && body.len() <= v1::LARGE_UDP_MAX_MSG_LENGTH as usize,
+            "测试数据应落在 10,240 与 66,060 之间：{}",
+            body.len()
+        );
+        let frame = v1::encode_msg(v1::TYPE_NEW_VISITOR_CONN, &body);
+
+        let large = |run: &str| (run == "visitor-run").then_some(v1::LARGE_UDP_MAX_MSG_LENGTH);
+        let lookup: V1RunIdMaxMsgLen<'_> = &large;
+        assert_eq!(
+            v1_first_msg_max_len(&frame, Some(lookup)).unwrap(),
+            Some(v1::LARGE_UDP_MAX_MSG_LENGTH),
+            "协商 udp_large 的会话必须按 66,060 读首条 visitor 消息"
+        );
+        assert_eq!(
+            v1_first_msg_max_len(&frame, None).unwrap(),
+            Some(v1::DEFAULT_MAX_MSG_LENGTH),
+            "没有查询能力（旧调用方）时仍按 10,240"
+        );
+        assert_eq!(
+            v1_first_msg_max_len(&frame[..frame.len() - 1], Some(lookup)).unwrap(),
+            None,
+            "消息体没收全时不能提前按 10,240 判超限"
+        );
+        assert_eq!(
+            v1_first_msg_max_len(&frame[..20], Some(lookup)).unwrap(),
+            None,
+            "头已完整、体没收全的大消息同样要继续等"
+        );
+
+        // 未知 run_id / 会话未协商 udp_large → 默认上限。
+        let default_only = |_: &str| Some(v1::DEFAULT_MAX_MSG_LENGTH);
+        assert_eq!(
+            v1_first_msg_max_len(&frame, Some(&default_only)).unwrap(),
+            Some(v1::DEFAULT_MAX_MSG_LENGTH),
+            "会话未协商 udp_large，服务端必须按 10,240 拒绝 60 KB 首消息"
+        );
+        let unknown = |_: &str| None;
+        assert_eq!(
+            v1_first_msg_max_len(&frame, Some(&unknown)).unwrap(),
+            Some(v1::DEFAULT_MAX_MSG_LENGTH),
+            "查不到 run_id 对应会话时按默认上限"
+        );
+
+        // 非工作 / visitor 类型（Login、NewProxy…）始终按默认上限：Login 时
+        // udp_large 尚未协商，不可能生效。
+        let login_frame = v1::encode_msg(v1::TYPE_LOGIN, &body);
+        assert_eq!(
+            v1_first_msg_max_len(&login_frame, Some(lookup)).unwrap(),
+            Some(v1::DEFAULT_MAX_MSG_LENGTH),
+            "Login 不能因查询器而放宽到 66,060"
+        );
+
+        // 超过最大上限：用 66,060 解析，错误文案才是对端实际被允许的上限。
+        let over = v1::encode_msg(
+            v1::TYPE_NEW_VISITOR_CONN,
+            &vec![b' '; v1::LARGE_UDP_MAX_MSG_LENGTH as usize + 1],
+        );
+        assert_eq!(
+            v1_first_msg_max_len(&over, Some(lookup)).unwrap(),
+            Some(v1::LARGE_UDP_MAX_MSG_LENGTH)
+        );
+
+        // 短消息也按会话协商值（连接状态要继承上限，后续回包 / 错误响应用它）。
+        let short = v1::encode_msg(v1::TYPE_NEW_VISITOR_CONN, b"{\"run_id\":\"visitor-run\"}");
+        assert_eq!(
+            v1_first_msg_max_len(&short, Some(lookup)).unwrap(),
+            Some(v1::LARGE_UDP_MAX_MSG_LENGTH),
+            "短首消息的会话协商了 udp_large 时，连接上限也应是 66,060"
+        );
+        assert_eq!(
+            v1_first_msg_max_len(&short, Some(&default_only)).unwrap(),
+            Some(v1::DEFAULT_MAX_MSG_LENGTH)
+        );
+    }
+
+    /// Round 21：`client_work_conn_with` 必须按传入的会话上限读取
+    /// `StartWorkConn`。长名代理的 `StartWorkConn` 超过默认 10,240：旧实现
+    /// 固定用默认值，客户端在握手阶段就报「超过上限 10240」，隧道无流量。
+    #[tokio::test]
+    async fn v1_工作连接握手按传入上限读取长名_start_work_conn() {
+        let long_name = format!("alice.{}", "w".repeat(60_000));
+        for (limit, expect_ok) in [
+            (v1::LARGE_UDP_MAX_MSG_LENGTH, true),
+            (v1::DEFAULT_MAX_MSG_LENGTH, false),
+        ] {
+            let (client_io, server_io) = tokio::io::duplex(256 * 1024);
+            let client_task = tokio::spawn(async move {
+                client_work_conn_with(
+                    Box::pin(client_io),
+                    WireVersion::V1,
+                    "run-1",
+                    &crate::security::Credential::Token(TOKEN.to_string()),
+                    0,
+                    None,
+                    limit,
+                )
+                .await
+            });
+            let mut server = FrpConn::new(Box::pin(server_io), WireVersion::V1);
+            match server.recv_msg().await.unwrap() {
+                Some(FrpMessage::NewWorkConn(_)) => {}
+                other => panic!("应收到 NewWorkConn，实际 {other:?}"),
+            }
+            server.set_udp_large(true);
+            server
+                .send_msg(&FrpMessage::StartWorkConn(StartWorkConn {
+                    proxy_name: long_name.clone(),
+                    ..Default::default()
+                }))
+                .await
+                .expect("服务端按 udp_large 发长名 StartWorkConn");
+            let got = tokio::time::timeout(std::time::Duration::from_secs(3), client_task)
+                .await
+                .expect("客户端握手不应挂住")
+                .unwrap();
+            if expect_ok {
+                let (_stream, _leftover, start) =
+                    got.expect("按协商上限应能读出长名 StartWorkConn");
+                assert_eq!(start.proxy_name, long_name);
+            } else {
+                // Ok 里的 `BoxStream` 没有 `Debug`，不能用 `expect_err`。
+                let err = got
+                    .err()
+                    .expect("仍按 10,240 时 60 KB 的 StartWorkConn 应被拒");
+                assert!(
+                    err.to_string().contains("10240"),
+                    "错误应指出默认上限：{err:#}"
+                );
+            }
+        }
+    }
+
+    /// Round 21：服务端解析 v1 visitor 首条消息前按 `run_id` 查协商上限，
+    /// 客户端 `client_visitor_conn_with_transport` 用同一上限收发长名握手消息。
+    ///
+    /// 未协商 `udp_large` 的会话仍必须按默认 10,240 拒绝 60 KB 首消息。
+    #[tokio::test]
+    async fn v1_visitor_握手按_run_id_协商上限解析长名() {
+        use crate::frp::msg::NewVisitorConnResp;
+        use crate::security::{AuthProvider, Role};
+        use std::time::Duration;
+
+        let long_name = format!("alice.{}", "v".repeat(60_000));
+        for negotiated in [true, false] {
+            let (client_io, server_io) = tokio::io::duplex(256 * 1024);
+            let client_name = long_name.clone();
+            let client_task = tokio::spawn(async move {
+                client_visitor_conn_with_transport(
+                    Box::pin(client_io),
+                    WireVersion::V1,
+                    "visitor-run",
+                    &client_name,
+                    "secret",
+                    false,
+                    false,
+                    v1::LARGE_UDP_MAX_MSG_LENGTH,
+                )
+                .await
+            });
+            let lookup = |run: &str| {
+                (run == "visitor-run").then_some(if negotiated {
+                    v1::LARGE_UDP_MAX_MSG_LENGTH
+                } else {
+                    v1::DEFAULT_MAX_MSG_LENGTH
+                })
+            };
+            let accept = server_handshake_authz_ext_with_v1_limit(
+                Box::pin(server_io),
+                &AuthProvider::Token(String::new()),
+                "server-run",
+                |_| Ok(Role::unrestricted()),
+                0,
+                None,
+                None,
+                None,
+                Some(&lookup),
+            )
+            .await;
+            if negotiated {
+                let ServerAccept::Visitor { mut conn, msg } =
+                    accept.expect("协商 udp_large 时服务端应能解析 60 KB 的 NewVisitorConn")
+                else {
+                    panic!("应得到 Visitor");
+                };
+                assert_eq!(msg.proxy_name, long_name);
+                assert_eq!(msg.run_id, "visitor-run");
+                assert_eq!(
+                    conn.v1_max_msg_len(),
+                    v1::LARGE_UDP_MAX_MSG_LENGTH,
+                    "首条消息解析成功后连接也要继承 66,060，长名回包才能发出"
+                );
+                conn.send_msg(&FrpMessage::NewVisitorConnResp(NewVisitorConnResp {
+                    proxy_name: long_name.clone(),
+                    error: String::new(),
+                }))
+                .await
+                .expect("长名 NewVisitorConnResp 应按 66,060 发出");
+                let (mut server_stream, _leftover) = conn.into_stream();
+                let (mut tunnel, leftover) =
+                    tokio::time::timeout(Duration::from_secs(3), client_task)
+                        .await
+                        .expect("客户端握手超时")
+                        .unwrap()
+                        .expect("客户端应按 66,060 收下长名回包");
+                assert!(leftover.is_empty());
+                tunnel.write_all(b"visitor-v1-long").await.unwrap();
+                tunnel.flush().await.unwrap();
+                let mut buf = [0u8; 15];
+                server_stream.read_exact(&mut buf).await.unwrap();
+                assert_eq!(&buf, b"visitor-v1-long");
+            } else {
+                // `ServerAccept` 没有 `Debug`，不能用 `expect_err`。
+                let err = accept
+                    .err()
+                    .expect("未协商 udp_large 时 60 KB 首消息应按 10,240 拒绝");
+                assert!(
+                    err.to_string().contains("10240"),
+                    "错误应指出默认上限：{err:#}"
+                );
+                let client_err = tokio::time::timeout(Duration::from_secs(3), client_task)
+                    .await
+                    .expect("客户端不应挂住")
+                    .unwrap()
+                    .err()
+                    .expect("客户端应看到服务端拒绝");
+                assert!(
+                    client_err.to_string().contains("握手完成前断开"),
+                    "客户端应看到握手前断开：{client_err:#}"
+                );
+            }
         }
     }
 }

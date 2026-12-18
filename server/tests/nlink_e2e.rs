@@ -291,6 +291,7 @@ async fn serve_work_conn(
         &Credential::Token(TOKEN.to_string()),
         ts,
         identity,
+        nfrp_common::frp::v1::DEFAULT_MAX_MSG_LENGTH,
     )
     .await?;
     let mut dst = TcpStream::connect(local).await?;
@@ -526,6 +527,7 @@ async fn nlink_身份令牌_伪造与过期都被拒() {
             &Credential::Token(TOKEN.to_string()),
             ts,
             Some(token.as_str()),
+            nfrp_common::frp::v1::DEFAULT_MAX_MSG_LENGTH,
         ),
     )
     .await
@@ -561,6 +563,7 @@ async fn nlink_身份令牌_伪造与过期都被拒() {
             &Credential::Token(TOKEN.to_string()),
             ts,
             Some("v1.9999999999.deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef"),
+            nfrp_common::frp::v1::DEFAULT_MAX_MSG_LENGTH,
         ),
     )
     .await
@@ -590,6 +593,7 @@ async fn nlink_身份令牌_伪造与过期都被拒() {
             &Credential::Token(TOKEN.to_string()),
             ts,
             Some(expired.as_str()),
+            nfrp_common::frp::v1::DEFAULT_MAX_MSG_LENGTH,
         ),
     )
     .await

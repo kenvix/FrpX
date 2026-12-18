@@ -779,6 +779,9 @@ async fn open_sudp_work_conn(
         &cfg.secret_key,
         cfg.transport.use_encryption,
         cfg.transport.use_compression,
+        // 握手连接继承控制会话协商出的 v1 消息上限：长名代理的
+        // `NewVisitorConn` / `NewVisitorConnResp` 会超过默认 10,240。
+        session.link.v1_max_msg_len(),
     )
     .await
     .with_context(|| {
@@ -966,6 +969,9 @@ async fn handle_user(
         &cfg.secret_key,
         cfg.transport.use_encryption,
         cfg.transport.use_compression,
+        // 同上：visitor 握手（发出 `NewVisitorConn`、接收 `NewVisitorConnResp`）
+        // 必须用控制会话协商出的 v1 消息上限。
+        session.link.v1_max_msg_len(),
     )
     .await
     .with_context(|| {

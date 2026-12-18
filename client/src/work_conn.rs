@@ -293,9 +293,18 @@ async fn work_conn_flow(
     let cred = current_credential(&link.cfg, &link.token_source).await?;
     // NLink 身份令牌：协商了才带（`identity()` 为 None 时字段不出现）。
     let identity = nlink.identity();
-    let (mut work, mut leftover, start) =
-        conn::client_work_conn_with(stream, link.wire, &run_id, &cred, ts, identity.as_deref())
-            .await?;
+    let (mut work, mut leftover, start) = conn::client_work_conn_with(
+        stream,
+        link.wire,
+        &run_id,
+        &cred,
+        ts,
+        identity.as_deref(),
+        // 握手连接同样继承控制会话协商出的 v1 消息上限：长名代理的
+        // `StartWorkConn` 会超过默认 10,240，必须按协商值收发。
+        link.v1_max_msg_len(),
+    )
+    .await?;
 
     // 服务端下发的名字是**线上全名**（带 `{user}.` 前缀），本地映射表按配置里的
     // 原始 `name` 建 —— 统一走 `resolve_uploaded_proxy`。

@@ -218,6 +218,19 @@ impl ServerLink {
         conn.set_udp_large(self.udp_large.load(ord));
     }
 
+    /// 本会话协商出的 v1 单条消息上限（默认 10,240；`udp_large` 后 66,060）。
+    ///
+    /// 工作连接 / visitor 的**握手连接**也要继承它：`StartWorkConn`、
+    /// `NewVisitorConn`、`NewVisitorConnResp` 都带线上全名，长名代理会在
+    /// 握手阶段就超过默认上限。v2 使用固定帧上限，这个值对它不起作用。
+    pub(crate) fn v1_max_msg_len(&self) -> i64 {
+        if self.udp_large.load(std::sync::atomic::Ordering::Relaxed) {
+            frp::v1::LARGE_UDP_MAX_MSG_LENGTH
+        } else {
+            frp::v1::DEFAULT_MAX_MSG_LENGTH
+        }
+    }
+
     /// 本会话协商出来的 NLink 能力位。
     pub(crate) fn nlink_caps(&self) -> nfrp_common::nlink::Caps {
         nfrp_common::nlink::Caps(self.nlink_caps.load(std::sync::atomic::Ordering::Relaxed))
