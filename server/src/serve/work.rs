@@ -472,16 +472,148 @@ pub(super) async fn reject_with(
 ) -> Result<()> {
     registry.metrics().visitor_rejected.inc();
     // 日志始终保留完整详情（排障需要），但对端只看到脱敏后的文案
-    let shown = client_msg.unwrap_or_else(|| err.clone());
-    let _ = conn
-        .send_msg(&FrpMessage::NewVisitorConnResp(NewVisitorConnResp {
+    let shown = shorten_visitor_error_name(client_msg.unwrap_or_else(|| err.clone()), proxy_name);
+    // Round 21 验证低危：回包必须装进当前线协议上限（v2 65,534；v1 默认
+    // 10,240 / `udp_large` 66,060）。旧实现把超限帧直接交给 `send_msg`，又用
+    // `let _ =` 静默丢掉错误后 shutdown —— visitor 只看到握手前断开，拿不到
+    // 拒绝原因。现在先按上限收缩（保留完整 error，必要时截短 name）。
+    let resp = fit_visitor_conn_resp(
+        NewVisitorConnResp {
             proxy_name: proxy_name.to_string(),
             error: shown,
-        }))
-        .await;
+        },
+        visitor_resp_body_limit(conn),
+    );
+    if let Err(e) = conn.send_msg(&FrpMessage::NewVisitorConnResp(resp)).await {
+        // 不覆盖原拒绝错误；但要留痕，别再"静默"丢掉。
+        warn!(error = %e, "回送 NewVisitorConnResp 拒绝帧失败");
+    }
     // 必须优雅关闭：直接 drop 会变成 RST，对端读不到 error，只会看到 connection reset
     let _ = conn.shutdown().await;
     anyhow::bail!("visitor 接入被拒绝：{err}");
+}
+
+/// 回给 visitor 的拒绝文案里，长代理名只保留可辨识的短前缀。
+///
+/// `NewVisitorConnResp` 已经带着完整 `proxy_name`；`allow_users` 拒绝的
+/// detailed 文案还会把名字再写进 `error`。60 KB 的名字重复一次就会把回包
+/// 撑到 ~120 KB，超过 v2 帧上限（65,536）与 v1 `udp_large`（66,060）。
+///
+/// 短名逐字不变，因此普通长度代理的拒绝文案与旧版完全一致。
+fn shorten_visitor_error_name(shown: String, proxy_name: &str) -> String {
+    let short = nfrp_common::security::error_display_name(proxy_name);
+    if short == proxy_name {
+        shown
+    } else {
+        shown.replace(proxy_name, &short)
+    }
+}
+
+/// 当前 visitor 连接上 `NewVisitorConnResp` 的 JSON 消息体上限。
+///
+/// v2 帧载荷 = 2 字节消息号 + JSON，上限 `MAX_FRAME_PAYLOAD`（65,536）；
+/// v1 的消息体上限由控制会话协商决定（默认 10,240，`udp_large` 66,060）。
+fn visitor_resp_body_limit(conn: &FrpConn) -> usize {
+    match conn.version() {
+        nfrp_common::frp::WireVersion::V2 => nfrp_common::frp::wire::MAX_FRAME_PAYLOAD - 2,
+        nfrp_common::frp::WireVersion::V1 => conn.v1_max_msg_len().max(0) as usize,
+    }
+}
+
+fn visitor_resp_fits(resp: &NewVisitorConnResp, limit: usize) -> bool {
+    serde_json::to_vec(resp).is_ok_and(|body| body.len() <= limit)
+}
+
+/// 在其余字段不变的前提下，`value` 能放进 `probe` 指定字段的最长前缀
+/// （只在 UTF-8 字符边界上切）；`None` 表示该字段为空时整条消息都已超限。
+fn longest_prefix_fitting_visitor_resp(
+    mut probe: NewVisitorConnResp,
+    value: &str,
+    set: impl Fn(&mut NewVisitorConnResp, &str),
+    limit: usize,
+) -> Option<usize> {
+    set(&mut probe, "");
+    if !visitor_resp_fits(&probe, limit) {
+        return None;
+    }
+    // 只在字符边界上二分，避免把多字节 UTF-8 截成非法字节。
+    let mut bounds: Vec<usize> = value.char_indices().map(|(i, _)| i).collect();
+    bounds.push(value.len());
+    let (mut lo, mut hi) = (0usize, bounds.len() - 1);
+    let mut best = Some(0);
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2;
+        set(&mut probe, &value[..bounds[mid]]);
+        if visitor_resp_fits(&probe, limit) {
+            best = Some(bounds[mid]);
+            lo = mid + 1;
+        } else if mid == 0 {
+            break;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    best
+}
+
+/// 把 `NewVisitorConnResp` 收缩进当前 visitor 连接的帧上限。
+///
+/// 与 `NewProxyResp` 不同，visitor 客户端只凭 `error` 非空判定拒绝，
+/// `proxy_name` 只是回显、不参与匹配。收缩顺序因此是：
+///
+/// 1. 保留完整 `error`，把 `proxy_name` 截短到能放下（正常 60 KB 长名在
+///    [`shorten_visitor_error_name`] 后这一步都不会触发）；
+/// 2. `error` 连空 `proxy_name` 都放不下时，才把 `error` 截到最长非空前缀
+///    —— 空 `error` 会被客户端当成接入成功，绝不能截成空串；
+/// 3. 极端兜底（上限小于 JSON 骨架）：退回固定短句。
+///
+/// 正常大小的回执原样返回，不产生额外拷贝。
+fn fit_visitor_conn_resp(resp: NewVisitorConnResp, limit: usize) -> NewVisitorConnResp {
+    if visitor_resp_fits(&resp, limit) {
+        return resp;
+    }
+    let full_error = resp.error;
+    let full_name = resp.proxy_name;
+
+    // 1) 优先保留完整 error，把 proxy_name 截成能放下的最长前缀。
+    let mut fitted = NewVisitorConnResp {
+        proxy_name: String::new(),
+        error: full_error.clone(),
+    };
+    if let Some(end) = longest_prefix_fitting_visitor_resp(
+        fitted.clone(),
+        &full_name,
+        |r, s| r.proxy_name = s.to_string(),
+        limit,
+    ) {
+        fitted.proxy_name = full_name[..end].to_string();
+        return fitted;
+    }
+
+    // 2) 完整 error 连空 proxy_name 都放不下：截到最长非空前缀。
+    fitted.proxy_name.clear();
+    fitted.error.clear();
+    if let Some(end) = longest_prefix_fitting_visitor_resp(
+        fitted.clone(),
+        &full_error,
+        |r, s| r.error = s.to_string(),
+        limit,
+    ) {
+        if end > 0 {
+            fitted.error = full_error[..end].to_string();
+            return fitted;
+        }
+    }
+
+    // 3) 连非空 error 都放不下（理论上限极小）：至少保证 ERROR 非空且不超限。
+    fitted.error = "visitor connection failed".to_string();
+    if !visitor_resp_fits(&fitted, limit) {
+        fitted.error = "denied".to_string();
+    }
+    if !visitor_resp_fits(&fitted, limit) {
+        fitted.error.clear();
+    }
+    fitted
 }
 
 /// 处理一条 visitor 连接：校验 -> 回 Resp -> 与 provider 的工作连接配对。
@@ -1882,5 +2014,184 @@ mod tests {
             .expect("handle_visitor 任务不应 panic")
             .expect("已有空闲工作连接应配对成功");
         drop(held);
+    }
+
+    // -----------------------------------------------------------------------
+    // Round 21 验证低危：长名 visitor 拒绝回包必须装进当前线协议上限并到达
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn shorten_visitor_error_name_只缩短长名() {
+        let long = format!("alice.{}", "n".repeat(60_000));
+        let detail = format!("visitor connection of [{long}] user not allowed");
+        let shown = shorten_visitor_error_name(detail, &long);
+        assert!(
+            shown.contains("user not allowed"),
+            "缩短名字后仍应保留完整拒绝原因"
+        );
+        assert!(shown.contains('…'), "长名应带省略号：{shown}");
+        assert!(!shown.contains(&long), "error 不得再重复 60 KB 完整名字");
+        assert!(
+            shown.len() < 512,
+            "缩短后的 error 应远小于帧上限，实际 {} 字节",
+            shown.len()
+        );
+
+        let short = "alice.web";
+        let detail = format!("visitor connection of [{short}] user not allowed");
+        assert_eq!(
+            shorten_visitor_error_name(detail.clone(), short),
+            detail,
+            "短名的拒绝文案必须逐字不变"
+        );
+    }
+
+    #[test]
+    fn fit_visitor_conn_resp_正常大小原样返回() {
+        let resp = NewVisitorConnResp {
+            proxy_name: "alice.web".into(),
+            error: "visitor connection failed".into(),
+        };
+        let fitted = fit_visitor_conn_resp(resp.clone(), 1024);
+        assert_eq!(fitted.proxy_name, resp.proxy_name);
+        assert_eq!(fitted.error, resp.error);
+    }
+
+    #[test]
+    fn fit_visitor_conn_resp_优先保留完整_error_只截短_proxy_name() {
+        let name = "n".repeat(400);
+        let error = "visitor connection of [alice.web] user not allowed".to_string();
+        let full = NewVisitorConnResp {
+            proxy_name: name.clone(),
+            error: error.clone(),
+        };
+        let full_len = serde_json::to_vec(&full).unwrap().len();
+        // 留出的空间足以放下完整 error（~60 B），但放不下完整长名。
+        let limit = full_len - 30;
+        let fitted = fit_visitor_conn_resp(full, limit);
+        assert_eq!(
+            fitted.error, error,
+            "visitor 客户端只靠 error 判定拒绝，必须完整保留"
+        );
+        assert!(fitted.proxy_name.len() < name.len(), "proxy_name 应被截短");
+        assert!(
+            name.starts_with(&fitted.proxy_name),
+            "应保留 proxy_name 的合法前缀"
+        );
+        assert!(visitor_resp_fits(&fitted, limit));
+    }
+
+    #[test]
+    fn fit_visitor_conn_resp_error_自身超限时截到非空且_utf8_合法前缀() {
+        let error = "拒绝原因".repeat(100);
+        let full = NewVisitorConnResp {
+            proxy_name: "n".repeat(200),
+            error: error.clone(),
+        };
+        // 空 proxy_name + 完整 error（~1,228 B）都放不下，只能截断 error。
+        let limit = 101;
+        let fitted = fit_visitor_conn_resp(full, limit);
+        assert!(
+            fitted.proxy_name.is_empty(),
+            "放不下完整 error 时应让出 proxy_name"
+        );
+        assert!(
+            !fitted.error.is_empty(),
+            "error 绝不能截成空串（会被当成成功）"
+        );
+        assert!(fitted.error.len() < error.len(), "error 应被截短");
+        assert!(error.starts_with(&fitted.error), "截断必须落在字符边界");
+        assert_eq!(
+            fitted.error.chars().count() * 3,
+            fitted.error.len(),
+            "不得切出半个 UTF-8 字符"
+        );
+        assert!(visitor_resp_fits(&fitted, limit));
+    }
+
+    #[test]
+    fn fit_visitor_conn_resp_极小上限也不_panic() {
+        let resp = NewVisitorConnResp {
+            proxy_name: "n".repeat(100),
+            error: "x".repeat(100),
+        };
+        for limit in [0usize, 10, 28, 40, 100, 200] {
+            let fitted = fit_visitor_conn_resp(resp.clone(), limit);
+            if limit >= 28 {
+                assert!(visitor_resp_fits(&fitted, limit), "limit={limit}");
+            }
+        }
+    }
+
+    /// 旧实现：60 KB 名字的 allow_users 详细拒绝文案（error 里又重复一次名字）
+    /// 让回包 ~120 KB；`reject_with` 把 `send_msg` 的 Err 静默丢掉并 shutdown，
+    /// 对端只读到 EOF。现在 v1（默认 10,240 / `udp_large` 66,060）与 v2
+    /// （65,534）都必须收到带完整拒绝原因、且消息体不超限的 `NewVisitorConnResp`。
+    #[tokio::test]
+    async fn reject_with_长名拒绝回包_v1_v2_都装得下且到达对端() {
+        for (wire, limit, name_bytes) in [
+            (
+                WireVersion::V1,
+                nfrp_common::frp::v1::DEFAULT_MAX_MSG_LENGTH as usize,
+                9_000usize,
+            ),
+            (
+                WireVersion::V1,
+                nfrp_common::frp::v1::LARGE_UDP_MAX_MSG_LENGTH as usize,
+                60_000usize,
+            ),
+            (
+                WireVersion::V2,
+                nfrp_common::frp::wire::MAX_FRAME_PAYLOAD - 2,
+                60_000usize,
+            ),
+        ] {
+            let registry = Registry::unlimited();
+            let name = format!("alice.{}", "n".repeat(name_bytes));
+            let (server_io, peer_io) = tokio::io::duplex(limit * 4);
+            let mut server = FrpConn::new(Box::pin(server_io), wire);
+            let mut peer = FrpConn::new(Box::pin(peer_io), wire);
+            if wire == WireVersion::V1 {
+                server.set_v1_max_msg_len(limit as i64);
+                peer.set_v1_max_msg_len(limit as i64);
+            }
+
+            let err = reject_with(
+                &mut server,
+                &name,
+                format!("visitor connection of [{name}] user [guest] not allowed"),
+                &registry,
+                Some(format!("visitor connection of [{name}] user not allowed")),
+            )
+            .await
+            .expect_err("必须拒绝");
+            assert!(
+                err.to_string().contains("user [guest] not allowed"),
+                "服务端日志仍须保留完整详情"
+            );
+
+            let Some(FrpMessage::NewVisitorConnResp(resp)) =
+                peer.recv_msg().await.expect("读取响应")
+            else {
+                panic!("wire={wire:?}: 旧实现超限后静默丢弃，对端没收到 NewVisitorConnResp");
+            };
+            assert!(
+                resp.error.contains("user not allowed"),
+                "wire={wire:?}: 回包应带完整拒绝原因：{:?}",
+                resp.error
+            );
+            assert_eq!(
+                resp.proxy_name, name,
+                "wire={wire:?}: error 缩短后应保留完整 proxy_name"
+            );
+            let body_len = FrpMessage::NewVisitorConnResp(resp.clone())
+                .encode_body()
+                .unwrap()
+                .len();
+            assert!(
+                body_len <= limit,
+                "wire={wire:?}: 回包 {body_len} 字节超过上限 {limit}"
+            );
+        }
     }
 }
