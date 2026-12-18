@@ -100,7 +100,20 @@ where
 {
     let req = match tokio::time::timeout(READ_TIMEOUT, http1::read_request(&mut stream)).await {
         Ok(Ok(req)) => req,
-        Ok(Err(e)) => return Err(e.into()),
+        // 分帧非法：明确回 4xx 而不是直接断连。
+        Ok(Err(http1::ReadError::BadRequest { status, message })) => {
+            let body = format!("{message}\n");
+            respond(
+                &mut stream,
+                status,
+                "text/plain; charset=utf-8",
+                body.as_bytes(),
+                &[],
+            )
+            .await?;
+            return Ok(());
+        }
+        Ok(Err(http1::ReadError::Io(e))) => return Err(e.into()),
         Err(_) => {
             respond(
                 &mut stream,

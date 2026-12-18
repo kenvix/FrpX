@@ -636,7 +636,23 @@ async fn handle<S>(mut stream: S, peer: SocketAddr, hub: Arc<Hub>, hsts: bool) -
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let req = http1::read_request(&mut stream).await?;
+    let req = match http1::read_request(&mut stream).await {
+        Ok(req) => req,
+        // 分帧不合法不是“连接断了”：回一个明确的 4xx，别让浏览器只看到
+        // 连接重置（旧实现会把所有错误都 `?` 掉）。
+        Err(http1::ReadError::BadRequest { status, message }) => {
+            let code = match status {
+                413 => "payload_too_large",
+                431 => "request_header_fields_too_large",
+                _ => "bad_request",
+            };
+            let body = err_body(code, &message);
+            http1::send(&mut stream, status, CT_JSON, body.as_bytes(), &[]).await?;
+            debug!(%peer, status, %message, "客户端管理界面拒绝了分帧非法的 HTTP 请求");
+            return Ok(());
+        }
+        Err(http1::ReadError::Io(e)) => return Err(e.into()),
+    };
     let d = decide(&hub, &req, peer).await;
     let extra = d.response_headers(hsts);
     http1::send(&mut stream, d.code, d.ctype, &d.body, &extra).await?;

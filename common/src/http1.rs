@@ -7,10 +7,16 @@
 //!
 //! # 三个踩过的坑，改的时候别踩回去
 //!
-//! 1. **必须按 `Content-Length` 把请求体读全**。只读到 `\r\n\r\n` 就收手的话，
-//!    跨 TCP 段过来的请求体会被截断（JSON 解析莫名失败）；更糟的是我们没读完
-//!    就关 socket，内核回的是 **RST 而不是 FIN** —— Windows 上客户端连已经
-//!    写出来的响应都收不到，表现为"面板明明回了 401，我却只看到连接被重置"。
+//! 1. **必须按 `Content-Length` 把请求体读全，而且只能读声明的那么多**。
+//!    只读到 `\r\n\r\n` 就收手的话，跨 TCP 段过来的请求体会被截断（JSON 解析
+//!    莫名失败）；更糟的是我们没读完就关 socket，内核回的是 **RST 而不是
+//!    FIN** —— Windows 上客户端连已经写出来的响应都收不到，表现为"面板明明
+//!    回了 401，我却只看到连接被重置"。反过来，把 `\r\n\r\n` 之后的**全部**
+//!    字节都当 body（旧实现）会把多出来的字节/流水线请求一起交给 JSON 解析器
+//!    —— `Content-Length: 0` 也能把 76 字节 JSON 执行掉。现在 `body` 精确等于
+//!    分帧结果：CL 只取 n 字节、重复 CL 必须一致、`Transfer-Encoding: chunked`
+//!    按块解码（同时带 CL 时以 TE 为准），非法/超限分帧回 400/413/431。
+//!    详见 [`read_request`] 的规则说明。
 //! 2. **Basic Auth 要连密码一起比**，只比用户名等于把面板敞开；而且必须**定长比较**，
 //!    否则能通过响应耗时逐字节把密码试出来。
 //! 3. **健康探针必须在鉴权之前放行**（由调用方决定顺序）。k8s / docker / LB 的
@@ -18,6 +24,7 @@
 //!    容器因此被反复重启。
 
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
@@ -36,6 +43,69 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 ///
 /// 统一到 64 KiB：与 `http_relay` 一致，且仍是"远小于任何真实请求头"的量级。
 pub const MAX_HEAD: usize = crate::http_relay::MAX_HEAD;
+
+/// 请求体（分帧/解码后）允许的最大字节数。
+///
+/// 旧实现没有独立上限：总缓冲到 `MAX_HEAD * 4` 就 `break`，大于 256 KiB 的
+/// 请求体会在任意字节被截断后再交给 JSON 解析器，结果取决于读包怎么切。
+/// 现在先分帧、再按上限明确回 413。
+pub const MAX_BODY: usize = MAX_HEAD * 4;
+
+/// [`read_request`] 的失败原因。
+///
+/// 与普通的 `io::Error` 分开：`BadRequest` 是报文/分帧本身不合法，调用方应当
+/// 回一个 4xx（并关闭连接），而不是静默断开让对端只看到连接重置。
+#[derive(Debug)]
+pub enum ReadError {
+    /// 底层连接错误（例如 TLS 流中断）。
+    Io(std::io::Error),
+    /// 请求不合法；`status` 是建议回给对端的状态码（400 / 413 / 431）。
+    BadRequest { status: u16, message: String },
+}
+
+impl ReadError {
+    fn reject(status: u16, message: impl Into<String>) -> Self {
+        Self::BadRequest {
+            status,
+            message: message.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for ReadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Io(e) => write!(f, "读取 HTTP 请求失败：{e}"),
+            Self::BadRequest { status, message } => write!(f, "HTTP {status}：{message}"),
+        }
+    }
+}
+
+impl std::error::Error for ReadError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(e) => Some(e),
+            Self::BadRequest { .. } => None,
+        }
+    }
+}
+
+impl From<std::io::Error> for ReadError {
+    fn from(e: std::io::Error) -> Self {
+        Self::Io(e)
+    }
+}
+
+/// 请求体的分帧方式（RFC 9112 §6.3 / Go `net/http` 的 `fixLength`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Framing {
+    /// 没有 `Content-Length`、也没有 `Transfer-Encoding`：没有请求体。
+    None,
+    /// `Content-Length: n`：精确读 n 字节；多余的字节不属于本请求。
+    Length(usize),
+    /// `Transfer-Encoding: chunked`：按 chunked 解帧。
+    Chunked,
+}
 
 /// 一条已经读完的请求。
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -111,58 +181,490 @@ fn headers_all_in_head(head: &str, name: &str) -> Vec<String> {
     out
 }
 
-/// 读一条完整的 HTTP 请求（到请求体读完为止；每个连接只处理一条）。
-pub async fn read_request<S>(stream: &mut S) -> std::io::Result<Request>
+/// 读一条完整的 HTTP 请求（请求体按声明长度/分帧读全；每个连接只处理一条）。
+///
+/// 分帧规则（与 RFC 9112 / Go `net/http` 对齐）：
+/// * `Content-Length` 是**精确长度**：`Request::body` 只取声明的那些字节，
+///   多出来的字节（例如流水线里的下一条请求）不会混进 body；
+/// * 重复的 `Content-Length` 必须完全一致（也支持 `5, 5` 这种等值列表），
+///   不一致、非纯十进制、溢出都回 400 —— 不再 `unwrap_or(0)`；
+/// * `Transfer-Encoding` 只支持末尾为 `chunked` 的形态（前面允许 `identity`）；
+///   同时带 `Content-Length` 时按 RFC/Go 以 `Transfer-Encoding` 为准，
+///   但 CL 本身仍必须语法正确且各值一致（与 Go 1.25 的 `fixLength` 一致）；
+/// * 头部最多 `MAX_HEAD` 字节（含请求行与结尾空行），请求体最多 `MAX_BODY`
+///   字节；超限分别回 431 / 413，而不是截断后碰运气。
+///
+/// 失败时返回 [`ReadError::BadRequest`]，调用方负责回相应的 4xx 响应。
+pub async fn read_request<S>(stream: &mut S) -> Result<Request, ReadError>
 where
     S: AsyncRead + Unpin,
 {
-    let mut buf: Vec<u8> = Vec::with_capacity(1024);
+    let mut buf: Vec<u8> = Vec::with_capacity(2048);
     let mut chunk = [0u8; 2048];
-    let mut want_body = 0usize;
+    let mut scan_from = 0usize;
+    let head_end;
 
+    // 第一阶段：只读到头部结束符，并在这里就卡 MAX_HEAD。
     loop {
         let n = stream.read(&mut chunk).await?;
         if n == 0 {
-            break;
+            return Err(ReadError::reject(400, "对端在请求头结束前关闭了连接"));
         }
         buf.extend_from_slice(&chunk[..n]);
 
-        if buf.len() > MAX_HEAD * 4 {
+        if let Some(i) = find_crlfcrlf(&buf, scan_from) {
+            let end = i + 4;
+            if end > MAX_HEAD {
+                drain_after_reject(stream).await;
+                return Err(ReadError::reject(
+                    431,
+                    format!("请求头 {end} 字节，超过上限 {MAX_HEAD} 字节"),
+                ));
+            }
+            head_end = end;
             break;
         }
-        let Some(off) = body_offset(&buf) else {
-            continue;
-        };
-        if want_body == 0 {
-            // 头齐了才谈得上请求体长度
-            let head = String::from_utf8_lossy(&buf[..off]).to_string();
-            want_body = header_in_head(&head, "content-length")
-                .and_then(|v| v.parse::<usize>().ok())
-                .unwrap_or(0);
+        if buf.len() >= MAX_HEAD {
+            drain_after_reject(stream).await;
+            return Err(ReadError::reject(
+                431,
+                format!("请求头超过上限 {MAX_HEAD} 字节"),
+            ));
         }
-        if buf.len() - off >= want_body {
-            break;
-        }
+        // 下一轮从上次扫描的末尾往前退 3 字节即可，避免每次从头扫（1 字节
+        // 一包时旧的 `windows(4)` 是 O(n²)）。只有没找到结束符时才会走到这。
+        scan_from = buf.len().saturating_sub(3);
     }
-    Ok(parse(&buf))
+
+    // 头部不含结尾的空行，保持与旧 `Request.head` 完全一致。
+    let head = String::from_utf8_lossy(&buf[..head_end - 4]).into_owned();
+    let framing = match framing_of(&head) {
+        Ok(f) => f,
+        Err(e) => {
+            drain_after_reject(stream).await;
+            return Err(e);
+        }
+    };
+
+    let body = match framing {
+        Framing::None => String::new(),
+        Framing::Length(n) => {
+            let need = head_end + n;
+            while buf.len() < need {
+                let got = stream.read(&mut chunk).await?;
+                if got == 0 {
+                    return Err(ReadError::reject(
+                        400,
+                        format!(
+                            "请求体不完整：声明 {n} 字节，实际 {} 字节",
+                            buf.len() - head_end
+                        ),
+                    ));
+                }
+                buf.extend_from_slice(&chunk[..got]);
+            }
+            // 关键：只取声明的 n 字节。`buf` 里多出来的（与头同包到达的
+            // 额外字节 / 流水线里的下一条请求）不属于当前请求。
+            String::from_utf8_lossy(&buf[head_end..need]).into_owned()
+        }
+        Framing::Chunked => {
+            let mut decoder = ChunkedDecoder::new();
+            // 头后面可能已经跟着一部分（甚至全部）chunked 体。
+            let mut pending = buf.split_off(head_end);
+            loop {
+                if let Err(e) = decoder.feed(&pending) {
+                    pending.clear();
+                    drain_after_reject(stream).await;
+                    return Err(e);
+                }
+                pending.clear();
+                if decoder.is_done() {
+                    break;
+                }
+                let got = stream.read(&mut chunk).await?;
+                if got == 0 {
+                    return Err(ReadError::reject(400, "chunked 请求体在终止块之前结束"));
+                }
+                pending.extend_from_slice(&chunk[..got]);
+            }
+            String::from_utf8_lossy(&decoder.finish()).into_owned()
+        }
+    };
+
+    Ok(build_request(&head, body))
 }
 
-/// `\r\n\r\n` 之后第一个字节的下标。
-fn body_offset(buf: &[u8]) -> Option<usize> {
-    buf.windows(4).position(|w| w == b"\r\n\r\n").map(|i| i + 4)
+/// 在 `buf[from..]` 里找 `\r\n\r\n` 的起始下标。
+fn find_crlfcrlf(buf: &[u8], from: usize) -> Option<usize> {
+    let start = from.min(buf.len());
+    buf[start..]
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|i| start + i)
+}
+
+/// 出错要回 4xx 时，把对端已经发来的剩余字节读掉一小会儿再返回。
+///
+/// 若带着未读的接收数据直接 close，Windows（以及半关时的 Linux）可能回 RST，
+/// 把刚写出的 400/413 冲掉 —— x38 的 chunked 探针就丢过响应。这里只用于错误
+/// 路径，最多等 50ms 没有新数据 / 总计 2×MAX_BODY 字节，且不保留内容。
+async fn drain_after_reject<S>(stream: &mut S)
+where
+    S: AsyncRead + Unpin,
+{
+    const IDLE: Duration = Duration::from_millis(50);
+    const LIMIT: usize = MAX_BODY * 2;
+    let mut sink = [0u8; 4096];
+    let mut total = 0usize;
+    while total < LIMIT {
+        match tokio::time::timeout(IDLE, stream.read(&mut sink)).await {
+            Ok(Ok(0)) | Err(_) => break,
+            Ok(Ok(n)) => total += n,
+            Ok(Err(_)) => break,
+        }
+    }
+}
+
+/// 解析请求头里的分帧信息（`Content-Length` / `Transfer-Encoding`）。
+fn framing_of(head: &str) -> Result<Framing, ReadError> {
+    // 请求行和每个头字段都不允许含裸 CR/LF —— 否则同一个头在“按 CRLF 切行”
+    // 的我们与别的实现眼里可能是两行，重复 CL 就能藏起来。
+    for line in head.split("\r\n") {
+        if line.contains('\r') || line.contains('\n') {
+            return Err(ReadError::reject(400, "请求头里含裸 CR/LF"));
+        }
+    }
+
+    let mut cl_tokens: Vec<&str> = Vec::new();
+    let mut te_values: Vec<&str> = Vec::new();
+    for line in head.split("\r\n").skip(1) {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        let name = name.trim();
+        if name.eq_ignore_ascii_case("content-length") {
+            // RFC 9110 §8.6：允许 `Content-Length: 5, 5` 这种等值列表。
+            cl_tokens.extend(value.split(',').map(str::trim));
+        } else if name.eq_ignore_ascii_case("transfer-encoding") {
+            te_values.push(value.trim());
+        }
+    }
+
+    let content_length = match cl_tokens.first().copied() {
+        Some(first) => {
+            if first.is_empty() || !first.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(ReadError::reject(
+                    400,
+                    format!("非法的 Content-Length: {first:?}"),
+                ));
+            }
+            if cl_tokens.iter().any(|t| *t != first) {
+                return Err(ReadError::reject(
+                    400,
+                    format!("重复的 Content-Length 取值不一致: {cl_tokens:?}"),
+                ));
+            }
+            let n = first.parse::<usize>().map_err(|_| {
+                ReadError::reject(400, format!("Content-Length 数值溢出: {first:?}"))
+            })?;
+            Some(n)
+        }
+        None => None,
+    };
+
+    if !te_values.is_empty() {
+        // 与 Go 1.25 `parseTransferEncoding` 的口径对齐：只支持 chunked，
+        // 前面的 token 只允许等价于“不编码”的 identity；其余形态一律 400。
+        let mut tokens: Vec<String> = Vec::new();
+        for value in &te_values {
+            tokens.extend(
+                value
+                    .split(',')
+                    .map(|t| t.trim().to_ascii_lowercase())
+                    .filter(|t| !t.is_empty()),
+            );
+        }
+        let last_is_chunked = tokens.last().is_some_and(|t| t == "chunked");
+        let prefix_ok = tokens[..tokens.len().saturating_sub(1)]
+            .iter()
+            .all(|t| t == "identity");
+        if !last_is_chunked || !prefix_ok {
+            return Err(ReadError::reject(
+                400,
+                format!("不支持的 Transfer-Encoding: {}", te_values.join(", ")),
+            ));
+        }
+        // RFC 9112 §6.3：TE 与 CL 同时出现时以 TE 为准；Go 会删掉 CL 后按
+        // chunked 读。这里已经校验过 CL 语法/一致性，直接忽略它。
+        return Ok(Framing::Chunked);
+    }
+
+    match content_length {
+        Some(n) if n > MAX_BODY => Err(ReadError::reject(
+            413,
+            format!("请求体 {n} 字节，超过上限 {MAX_BODY} 字节"),
+        )),
+        Some(n) => Ok(Framing::Length(n)),
+        None => Ok(Framing::None),
+    }
+}
+
+/// chunked 请求体解码器：增量喂字节，解出的 body 精确等于各块数据之和。
+///
+/// 支持 chunk extension、trailer；十六进制大小写、空块、跨 TCP 段/逐字节
+/// 切分都与包边界无关。任何语法错误回 400，解出的 body 超过 [`MAX_BODY`]
+/// 回 413。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChunkState {
+    /// 等 chunk-size 行（`<hex>[;ext]\r\n`）。
+    Size,
+    /// 正在读 `n` 字节 chunk 数据。
+    Data(usize),
+    /// chunk 数据后必须紧跟 `\r\n`。
+    DataCrlf,
+    /// size=0 之后，读 trailer 行直到空行。
+    Trailers,
+    /// 已见到终止空行。
+    Done,
+}
+
+struct ChunkedDecoder {
+    state: ChunkState,
+    body: Vec<u8>,
+    /// `Size` / `Trailers` / `DataCrlf` 状态下的半行缓存。
+    line: Vec<u8>,
+    trailer_bytes: usize,
+}
+
+impl ChunkedDecoder {
+    fn new() -> Self {
+        Self {
+            state: ChunkState::Size,
+            body: Vec::new(),
+            line: Vec::new(),
+            trailer_bytes: 0,
+        }
+    }
+
+    fn is_done(&self) -> bool {
+        self.state == ChunkState::Done
+    }
+
+    fn finish(self) -> Vec<u8> {
+        self.body
+    }
+
+    /// 刚在 `line` 里凑出一个完整 CRLF 行（行尾 CRLF 还在 `line` 里）。
+    /// 按当前状态解析它并推进状态机。
+    fn on_line(&mut self) -> Result<(), ReadError> {
+        let mut line = std::mem::take(&mut self.line);
+        debug_assert!(line.ends_with(b"\r\n"));
+        line.truncate(line.len() - 2);
+        if line.iter().any(|&b| b == b'\r' || b == b'\n') {
+            return Err(ReadError::reject(400, "chunked 行内出现裸 CR/LF"));
+        }
+        match self.state {
+            ChunkState::Size => {
+                let text = std::str::from_utf8(&line)
+                    .map_err(|_| ReadError::reject(400, "chunk-size 不是 ASCII"))?;
+                // chunk extension 从第一个 `;` 开始，长度只取前面。
+                let size_text = text.split(';').next().unwrap_or("").trim();
+                if size_text.is_empty() || !size_text.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err(ReadError::reject(
+                        400,
+                        format!("非法的 chunk-size: {text:?}"),
+                    ));
+                }
+                let size = usize::from_str_radix(size_text, 16).map_err(|_| {
+                    ReadError::reject(400, format!("chunk-size 数值溢出: {size_text:?}"))
+                })?;
+                if size == 0 {
+                    self.state = ChunkState::Trailers;
+                } else {
+                    let end = self.body.len().checked_add(size).ok_or_else(|| {
+                        ReadError::reject(413, format!("chunked 请求体超过上限 {MAX_BODY} 字节"))
+                    })?;
+                    if end > MAX_BODY {
+                        return Err(ReadError::reject(
+                            413,
+                            format!("chunked 请求体超过上限 {MAX_BODY} 字节"),
+                        ));
+                    }
+                    self.state = ChunkState::Data(size);
+                }
+            }
+            ChunkState::Trailers => {
+                if line.is_empty() {
+                    self.state = ChunkState::Done;
+                    return Ok(());
+                }
+                let Some(colon) = line.iter().position(|&b| b == b':') else {
+                    return Err(ReadError::reject(400, "chunked trailer 不是头字段"));
+                };
+                let name = &line[..colon];
+                if name.is_empty() || name.iter().any(|b| !is_tchar(*b)) {
+                    return Err(ReadError::reject(400, "chunked trailer 字段名非法"));
+                }
+                self.trailer_bytes = self.trailer_bytes.saturating_add(line.len() + 2);
+                if self.trailer_bytes > MAX_HEAD {
+                    return Err(ReadError::reject(
+                        400,
+                        format!("chunked trailer 超过上限 {MAX_HEAD} 字节"),
+                    ));
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// 喂入一段新读到的字节；状态跨调用保留，所以分片/逐字节到达结果相同。
+    fn feed(&mut self, mut input: &[u8]) -> Result<(), ReadError> {
+        loop {
+            if self.state == ChunkState::Done {
+                return Ok(()); // 终止空行之后的字节（流水线）不属于本请求
+            }
+            match self.state {
+                ChunkState::Size | ChunkState::Trailers => {
+                    if input.is_empty() {
+                        return Ok(());
+                    }
+                    let mut taken = 0usize;
+                    let mut completed = false;
+                    for &b in input {
+                        self.line.push(b);
+                        taken += 1;
+                        if self.line.len() > MAX_HEAD {
+                            return Err(ReadError::reject(400, "chunked 分块行过长"));
+                        }
+                        if self.line.ends_with(b"\r\n") {
+                            completed = true;
+                            break;
+                        }
+                    }
+                    input = &input[taken..];
+                    if !completed {
+                        return Ok(());
+                    }
+                    self.on_line()?;
+                    // 外层循环把 `input` 里剩下的字节按新状态继续处理。
+                }
+                ChunkState::Data(remaining) => {
+                    if input.is_empty() {
+                        return Ok(());
+                    }
+                    let take = remaining.min(input.len());
+                    if self.body.len().saturating_add(take) > MAX_BODY {
+                        return Err(ReadError::reject(
+                            413,
+                            format!("chunked 请求体超过上限 {MAX_BODY} 字节"),
+                        ));
+                    }
+                    self.body.extend_from_slice(&input[..take]);
+                    input = &input[take..];
+                    self.state = if take == remaining {
+                        ChunkState::DataCrlf
+                    } else {
+                        ChunkState::Data(remaining - take)
+                    };
+                }
+                ChunkState::DataCrlf => {
+                    if input.is_empty() {
+                        return Ok(());
+                    }
+                    let mut taken = 0usize;
+                    let mut completed = false;
+                    for &b in input {
+                        self.line.push(b);
+                        taken += 1;
+                        if self.line.len() == 2 {
+                            completed = true;
+                            break;
+                        }
+                    }
+                    input = &input[taken..];
+                    if !completed {
+                        return Ok(());
+                    }
+                    if self.line != b"\r\n" {
+                        return Err(ReadError::reject(400, "chunk 数据后缺少 CRLF"));
+                    }
+                    self.line.clear();
+                    self.state = ChunkState::Size;
+                }
+                ChunkState::Done => return Ok(()),
+            }
+        }
+    }
+}
+
+/// HTTP 头字段名的合法字符（RFC 9110 `tchar`）。
+fn is_tchar(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
+}
+
+/// 一次性解一段完整的 chunked 字节（供 [`parse_str`] 的纯文本 fixture 用）。
+fn decode_chunked_all(raw: &[u8]) -> Result<Vec<u8>, ReadError> {
+    let mut decoder = ChunkedDecoder::new();
+    decoder.feed(raw)?;
+    if decoder.is_done() {
+        Ok(decoder.finish())
+    } else {
+        Err(ReadError::reject(400, "chunked 请求体不完整"))
+    }
 }
 
 /// 把原始字节解析成 [`Request`]。
+///
+/// 与 [`read_request`] 不同，这里没有连接可等：带 `Content-Length` 时只取
+/// 声明的前 n 字节（不足就取现有的），带 `Transfer-Encoding: chunked` 时
+/// 尝试解码；没有分帧头时保留旧行为（`\r\n\r\n` 之后全算 body），方便
+/// 单元测试用一段文本直接构造请求。
 pub fn parse(buf: &[u8]) -> Request {
     parse_str(&String::from_utf8_lossy(buf))
 }
 
 /// 纯文本版本的解析（[`parse`] 的正文，抽出来便于单测）。
 pub fn parse_str(raw: &str) -> Request {
-    let (head, body) = match raw.find("\r\n\r\n") {
+    let (head, rest) = match raw.find("\r\n\r\n") {
         Some(i) => (&raw[..i], &raw[i + 4..]),
         None => (raw, ""),
     };
+    let body = match framing_of(head) {
+        Ok(Framing::None) => rest.to_string(),
+        Ok(Framing::Length(n)) => {
+            let bytes = rest.as_bytes();
+            let end = n.min(bytes.len());
+            String::from_utf8_lossy(&bytes[..end]).into_owned()
+        }
+        Ok(Framing::Chunked) => match decode_chunked_all(rest.as_bytes()) {
+            Ok(body) => String::from_utf8_lossy(&body).into_owned(),
+            Err(_) => String::new(),
+        },
+        Err(_) => String::new(),
+    };
+    build_request(head, body)
+}
+
+/// 用已经分好帧的 head/body 组装 [`Request`]。
+fn build_request(head: &str, body: String) -> Request {
     let req_line = head.split("\r\n").next().unwrap_or("");
     let mut parts = req_line.split_whitespace();
     let method = parts.next().unwrap_or("").to_ascii_uppercase();
@@ -179,7 +681,7 @@ pub fn parse_str(raw: &str) -> Request {
             path.into()
         },
         query: query.into(),
-        body: body.into(),
+        body,
         head: head.to_string(),
     }
 }
@@ -278,10 +780,12 @@ pub fn reason(code: u16) -> &'static str {
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        408 => "Request Timeout",
         409 => "Conflict",
         413 => "Payload Too Large",
         415 => "Unsupported Media Type",
         429 => "Too Many Requests",
+        431 => "Request Header Fields Too Large",
         500 => "Internal Server Error",
         501 => "Not Implemented",
         502 => "Bad Gateway",
@@ -448,7 +952,7 @@ mod tests {
         let (mut client, mut server) = tokio::io::duplex(4096);
         let writer = tokio::spawn(async move {
             client
-                .write_all(b"POST /x HTTP/1.1\r\nContent-Length: 11\r\n\r\n")
+                .write_all(b"POST /x HTTP/1.1\r\nContent-Length: 13\r\n\r\n")
                 .await
                 .unwrap();
             client.flush().await.unwrap();
@@ -557,5 +1061,371 @@ mod max_head_tests {
             "MAX_HEAD 应在 4 KiB ~ 1 MiB 之间，实际 {}",
             super::MAX_HEAD
         );
+    }
+}
+
+/// 请求分帧回归（round 21 extra x38-http1 / round 21 http1）。
+///
+/// 盯住的是“包怎么切不改变结果”：CL 是精确上界、重复/非法 CL 拒绝、
+/// TE+CL 以 TE 为准、chunked 增量解码、头部/体积上限明确回 4xx。
+#[cfg(test)]
+mod framing_tests {
+    use super::*;
+
+    /// 一次写完并关闭写端，再等 `read_request` 结束。
+    async fn read_raw(raw: &[u8]) -> Result<Request, ReadError> {
+        let (mut client, mut server) = tokio::io::duplex(512 * 1024);
+        let data = raw.to_vec();
+        let writer = tokio::spawn(async move {
+            let _ = client.write_all(&data).await;
+            let _ = client.flush().await;
+            drop(client);
+        });
+        let res = tokio::time::timeout(Duration::from_secs(10), read_request(&mut server))
+            .await
+            .expect("read_request 不该超时");
+        writer.await.unwrap();
+        res
+    }
+
+    /// 分几包写，每包之间留 10ms；用于验证结果与 TCP 分段无关。
+    async fn read_split(parts: &[&[u8]]) -> Result<Request, ReadError> {
+        let (mut client, mut server) = tokio::io::duplex(512 * 1024);
+        let parts: Vec<Vec<u8>> = parts.iter().map(|p| p.to_vec()).collect();
+        let writer = tokio::spawn(async move {
+            for part in parts {
+                let _ = client.write_all(&part).await;
+                let _ = client.flush().await;
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            drop(client);
+        });
+        let res = tokio::time::timeout(Duration::from_secs(10), read_request(&mut server))
+            .await
+            .expect("read_request 不该超时");
+        writer.await.unwrap();
+        res
+    }
+
+    fn assert_reject(res: Result<Request, ReadError>, status: u16) {
+        match res {
+            Err(ReadError::BadRequest { status: got, .. }) => {
+                assert_eq!(got, status, "拒绝状态码不对");
+            }
+            other => panic!("应当以 HTTP {status} 拒绝，实际：{other:?}"),
+        }
+    }
+
+    /// 每次 `poll_read` 只给 1 字节的 `AsyncRead`：逐字节到达也不能改变结果。
+    struct Trickle<'a> {
+        data: &'a [u8],
+        pos: usize,
+    }
+
+    impl tokio::io::AsyncRead for Trickle<'_> {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            let me = self.get_mut();
+            if me.pos < me.data.len() && buf.remaining() > 0 {
+                let end = (me.pos + 1).min(me.data.len());
+                buf.put_slice(&me.data[me.pos..end]);
+                me.pos = end;
+            }
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn content_length_是精确上限_多余字节不进_body() {
+        let r = read_raw(b"POST /x HTTP/1.1\r\nContent-Length: 5\r\n\r\n{\"a\":1}")
+            .await
+            .unwrap();
+        assert_eq!(r.body, "{\"a\":", "CL=5 时只能看到前 5 字节");
+        assert_eq!(r.head, "POST /x HTTP/1.1\r\nContent-Length: 5");
+    }
+
+    #[tokio::test]
+    async fn content_length_零_时同包_body_不进请求体() {
+        let r = read_raw(b"POST /x HTTP/1.1\r\nContent-Length: 0\r\n\r\n{\"name\":\"p\"}")
+            .await
+            .unwrap();
+        assert_eq!(r.body, "", "CL=0 时后面的 JSON 不能被当成请求体");
+    }
+
+    #[tokio::test]
+    async fn content_length_一_分两包到达时只取一个字节() {
+        let r = read_split(&[
+            b"POST /x HTTP/1.1\r\nContent-Length: 1\r\n\r\n",
+            b"{\"name\":\"p\",\"type\":\"tcp\"}",
+        ])
+        .await
+        .unwrap();
+        assert_eq!(r.body, "{");
+    }
+
+    #[tokio::test]
+    async fn 精确_content_length_分三包到达仍读全() {
+        let body = b"{\"name\":\"p\"}";
+        let head = format!("POST /x HTTP/1.1\r\nContent-Length: {}\r\n\r\n", body.len());
+        let r = read_split(&[head.as_bytes(), &body[..4], &body[4..]])
+            .await
+            .unwrap();
+        assert_eq!(r.body, "{\"name\":\"p\"}");
+    }
+
+    #[tokio::test]
+    async fn 相同重复_content_length_接受() {
+        for raw in [
+            &b"POST /x HTTP/1.1\r\nContent-Length: 5\r\ncontent-length: 5\r\n\r\nhello!"[..],
+            &b"POST /x HTTP/1.1\r\nContent-Length: 5, 5\r\n\r\nhello!"[..],
+            &b"POST /x HTTP/1.1\r\nContent-Length: 05\r\nContent-Length: 05\r\n\r\nhello!"[..],
+        ] {
+            let r = read_raw(raw)
+                .await
+                .unwrap_or_else(|e| panic!("应接受 {raw:?}：{e}"));
+            assert_eq!(r.body, "hello", "raw={raw:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn 不一致的重复_content_length_回_400() {
+        for raw in [
+            &b"POST /x HTTP/1.1\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\nhello!"[..],
+            &b"POST /x HTTP/1.1\r\nContent-Length: 5, 6\r\n\r\nhello!"[..],
+            &b"POST /x HTTP/1.1\r\nContent-Length: 05\r\nContent-Length: 5\r\n\r\nhello!"[..],
+        ] {
+            assert_reject(read_raw(raw).await, 400);
+        }
+    }
+
+    #[tokio::test]
+    async fn 非法_content_length_回_400_不再当零() {
+        for value in [
+            "",
+            "abc",
+            "+5",
+            "-1",
+            "5x",
+            "5 5",
+            "0x10",
+            "1_0",
+            "99999999999999999999999999999999999999",
+        ] {
+            let raw = format!("POST /x HTTP/1.1\r\nContent-Length: {value}\r\n\r\nhello");
+            assert_reject(read_raw(raw.as_bytes()).await, 400);
+        }
+    }
+
+    #[tokio::test]
+    async fn 请求体短于_content_length_时_400() {
+        assert_reject(
+            read_raw(b"POST /x HTTP/1.1\r\nContent-Length: 10\r\n\r\nabc").await,
+            400,
+        );
+    }
+
+    #[tokio::test]
+    async fn 没有_cl_也没有_te_时没有请求体() {
+        let r = read_raw(b"POST /x HTTP/1.1\r\n\r\n{\"name\":\"p\"}")
+            .await
+            .unwrap();
+        assert_eq!(r.body, "");
+    }
+
+    #[tokio::test]
+    async fn 流水线第二条请求不会混进_body() {
+        let r = read_raw(
+            b"POST /x HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}GET /next HTTP/1.1\r\nHost: x\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        assert_eq!(r.body, "{}");
+        assert_eq!(r.method, "POST");
+        assert_eq!(r.path, "/x");
+    }
+
+    #[tokio::test]
+    async fn 缺少头部结束符就_eof_回_400() {
+        assert_reject(read_raw(b"GET / HTTP/1.1\r\nHost: x\r\n").await, 400);
+        assert_reject(read_raw(b"").await, 400);
+    }
+
+    #[tokio::test]
+    async fn 头里裸_lf_不能藏第二个_cl() {
+        assert_reject(
+            read_raw(b"POST /x HTTP/1.1\r\nContent-Length: 5\nContent-Length: 6\r\n\r\nhello!")
+                .await,
+            400,
+        );
+    }
+
+    #[tokio::test]
+    async fn chunked_请求体解码为_json() {
+        let raw = b"POST /x HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n\
+                    5\r\n{\"a\":\r\n2\r\n1}\r\n0\r\n\r\n";
+        let r = read_raw(raw).await.unwrap();
+        assert_eq!(r.body, "{\"a\":1}");
+    }
+
+    #[tokio::test]
+    async fn chunked_分片到达_扩展与_trailer_都接受() {
+        let r = read_split(&[
+            b"POST /x HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n",
+            b"A;ext=1\r\nhello",
+            b" worl\r\n",
+            b"2\r\nd!\r\n0\r\nX-Trace: 1\r\n",
+            b"\r\n",
+        ])
+        .await
+        .unwrap();
+        assert_eq!(r.body, "hello world!");
+    }
+
+    #[tokio::test]
+    async fn chunked_逐字节到达与整包到达结果一致() {
+        let raw = b"POST /x HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n\
+                    5;foo=bar\r\nhello\r\n6\r\n world\r\n0\r\nX-A: b\r\n\r\n";
+        let r = tokio::time::timeout(
+            Duration::from_secs(5),
+            read_request(&mut Trickle { data: raw, pos: 0 }),
+        )
+        .await
+        .expect("不该超时")
+        .unwrap();
+        assert_eq!(r.body, "hello world");
+    }
+
+    #[tokio::test]
+    async fn cl_逐字节到达只取声明字节() {
+        let raw = b"POST /x HTTP/1.1\r\nContent-Length: 5\r\n\r\nhello-world";
+        let r = read_request(&mut Trickle { data: raw, pos: 0 })
+            .await
+            .unwrap();
+        assert_eq!(r.body, "hello");
+    }
+
+    #[tokio::test]
+    async fn transfer_encoding_chunked_优先于_content_length() {
+        // Go net/http 的 fixLength：chunked 时忽略 CL（但 CL 本身仍要合法、一致）。
+        let raw = b"POST /x HTTP/1.1\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n\
+                    5\r\nhello\r\n0\r\n\r\n";
+        assert_eq!(read_raw(raw).await.unwrap().body, "hello");
+
+        // identity, chunked 是 RFC 合法形态（http_relay 同样接受）。
+        let raw = b"POST /x HTTP/1.1\r\nTransfer-Encoding: identity, chunked\r\n\r\n\
+                    5\r\nhello\r\n0\r\n\r\n";
+        assert_eq!(read_raw(raw).await.unwrap().body, "hello");
+    }
+
+    #[tokio::test]
+    async fn 不支持的_transfer_encoding_回_400() {
+        for te in [
+            "gzip",
+            "chunked, gzip",
+            "chunked, identity",
+            "chunked, chunked",
+            "identity",
+            "xchunked",
+            "",
+        ] {
+            let raw = format!("POST /x HTTP/1.1\r\nTransfer-Encoding: {te}\r\n\r\n0\r\n\r\n");
+            assert_reject(read_raw(raw.as_bytes()).await, 400);
+        }
+    }
+
+    #[tokio::test]
+    async fn chunked_同时带非法_content_length_回_400() {
+        assert_reject(
+            read_raw(
+                b"POST /x HTTP/1.1\r\nTransfer-Encoding: chunked\r\nContent-Length: abc\r\n\r\n0\r\n\r\n",
+            )
+            .await,
+            400,
+        );
+        assert_reject(
+            read_raw(
+                b"POST /x HTTP/1.1\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\n0\r\n\r\n",
+            )
+            .await,
+            400,
+        );
+    }
+
+    #[tokio::test]
+    async fn 非法_chunked_回_400() {
+        let cases: &[&[u8]] = &[
+            b"POST /x HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\nZZ\r\nhello\r\n0\r\n\r\n",
+            b"POST /x HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhelloX\r\n0\r\n\r\n",
+            b"POST /x HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n",
+            b"POST /x HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nNoColon\r\n\r\n",
+            b"POST /x HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhel",
+        ];
+        for raw in cases {
+            assert_reject(read_raw(raw).await, 400);
+        }
+    }
+
+    #[tokio::test]
+    async fn 超过体积上限分别回_413() {
+        let raw = format!(
+            "POST /x HTTP/1.1\r\nContent-Length: {}\r\n\r\n",
+            MAX_BODY + 1
+        );
+        assert_reject(read_raw(raw.as_bytes()).await, 413);
+
+        // 单个 chunk 就超过上限：不必真的把 256 KiB 数据发完。
+        assert_reject(
+            read_raw(b"POST /x HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\nF0001\r\n").await,
+            413,
+        );
+        // 各 chunk 单独不超、累计超限：1 + 0x40001 > MAX_BODY。
+        assert_reject(
+            read_raw(b"POST /x HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\n40001\r\n")
+                .await,
+            413,
+        );
+    }
+
+    #[tokio::test]
+    async fn 恰好_max_body_的请求体可接受() {
+        let mut raw =
+            format!("POST /x HTTP/1.1\r\nContent-Length: {MAX_BODY}\r\n\r\n").into_bytes();
+        raw.extend(std::iter::repeat(b'a').take(MAX_BODY));
+        let r = read_raw(&raw).await.unwrap();
+        assert_eq!(r.body.len(), MAX_BODY);
+    }
+
+    #[tokio::test]
+    async fn 请求头超限回_431_并严格按_max_head() {
+        let prefix = "GET / HTTP/1.1\r\nHost: x\r\nX-Pad: ";
+        let suffix = "\r\n\r\n";
+        let over = format!("{prefix}{}{suffix}", "a".repeat(MAX_HEAD));
+        assert_reject(read_raw(over.as_bytes()).await, 431);
+
+        let exact = format!(
+            "{prefix}{}{suffix}",
+            "a".repeat(MAX_HEAD - prefix.len() - suffix.len())
+        );
+        assert_eq!(exact.len(), MAX_HEAD);
+        assert_eq!(read_raw(exact.as_bytes()).await.unwrap().method, "GET");
+    }
+
+    #[test]
+    fn parse_str_按_content_length_与_chunked_切_body() {
+        let r = parse_str("POST /x HTTP/1.1\r\nContent-Length: 1\r\n\r\n{\"a\":1}");
+        assert_eq!(r.body, "{");
+        let r = parse_str(
+            "POST /x HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n",
+        );
+        assert_eq!(r.body, "hello");
+        let r =
+            parse_str("POST /x HTTP/1.1\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\nhello");
+        assert_eq!(r.body, "");
+        // 没有分帧头的纯文本 fixture：保留旧的“空行之后全算 body”宽松行为。
+        let r = parse_str("POST /x HTTP/1.1\r\n\r\n{\"a\":1}");
+        assert_eq!(r.body, "{\"a\":1}");
     }
 }
