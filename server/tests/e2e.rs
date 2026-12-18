@@ -2846,11 +2846,14 @@ async fn dashboard_post_enforces_strict_cl_te_framing() {
         }
         let mut s = stream.expect("面板端口一直连不上");
         s.write_all(raw).await.expect("写原始请求");
-        // 写端半关：表示客户端不会再发 body。CL+TE 的裸 JSON 需要 EOF 才会
-        // 结束 chunked 解帧并得到明确 400（否则服务端只能等待合法终止块）。
-        s.shutdown().await.expect("半关写端");
+        // 故意**不半关写端**：审计探针 / 中间层就是单次 sendall 后直接等响应。
+        // CL=0 后的同包 JSON 必须被忽略；CL+TE 的裸 JSON 必须在看到首个非
+        // hex 的 chunk-size 字节时立刻 400，不能等 EOF 或读超时。
         let mut resp = Vec::new();
-        s.read_to_end(&mut resp).await.expect("读响应");
+        tokio::time::timeout(Duration::from_secs(3), s.read_to_end(&mut resp))
+            .await
+            .expect("面板应在 3 秒内回响应（CL+TE 裸 JSON 不得等到 EOF）")
+            .expect("读响应");
         String::from_utf8_lossy(&resp).into_owned()
     }
 
