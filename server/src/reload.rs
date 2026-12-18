@@ -211,6 +211,7 @@ fn restart_required_fields(old: &ServerConfig, new: &ServerConfig) -> Vec<&'stat
         control_port,
         work_port,
         token,
+        token_from_cli,
         heartbeat_timeout,
         work_conn_idle_timeout,
         user_conn_timeout,
@@ -303,7 +304,18 @@ fn restart_required_fields(old: &ServerConfig, new: &ServerConfig) -> Vec<&'stat
     differs!("proxy_bind_addr", proxy_bind_addr, &new.proxy_bind_addr);
     differs!("control_port", control_port, &new.control_port);
     differs!("work_port", work_port, &new.work_port);
-    differs!("token", token, &new.token);
+    // `token` / `auth` 里的 token 值在 live 快照中可能已被启动过程改写：
+    // CLI `-t/--token` 同时写入 `token` 与 `auth.token`；`auth.tokenSource`
+    // 则在启动时被解析进 `auth.token`。不能拿这种运行期值和文件原始字段逐项
+    // 比较，否则配置文件一字未改也会每次报告 `token` / `auth` 需重启
+    // （Round 25）。这里统一按「有效 token」比较，并把启动期已固定/已解析的
+    // 情形交给 [`tokens_are_pinned_at_startup`] 判定。
+    let tokens_pinned = tokens_are_pinned_at_startup(old, new, *token_from_cli);
+    let same_effective_token = effective_token(old) == effective_token(new);
+    let effective_token_changed = !tokens_pinned && !same_effective_token;
+    if effective_token_changed && token != &new.token {
+        fields.push("token");
+    }
     differs!(
         "heartbeat_timeout",
         heartbeat_timeout,
@@ -441,10 +453,10 @@ fn restart_required_fields(old: &ServerConfig, new: &ServerConfig) -> Vec<&'stat
     differs!("vnet_port", vnet_port, &new.vnet_port);
 
     // `auth` 不能用 `serialized_differs` 直接比：启动时 `auth.tokenSource`
-    // 会被解析进 `auth.token`，live 快照里的 `auth.token` 是已解析值，而
-    // 重载从文件读到的 `new` 还是原始值（`auth.token` 为空）。见
-    // [`auth_section_differs`] 与 Round 24 finding 2。
-    if auth_section_differs(auth, &new.auth) {
+    // 会被解析进 `auth.token`，CLI `-t` 还会同时覆盖顶层 `token` 与
+    // `auth.token`；live 快照里是运行期值，而重载从文件读到的 `new` 还是
+    // 原始值。见 [`auth_section_differs`] 与 Round 24 / Round 25。
+    if auth_section_differs(auth, &new.auth, tokens_pinned || same_effective_token) {
         fields.push("auth");
     }
     differs_serialized!("acl", acl, &new.acl);
@@ -495,16 +507,29 @@ fn serialized_differs<T: serde::Serialize>(old: &T, new: &T) -> bool {
     }
 }
 
-/// 比较 `[auth]` 段：正确处理 `auth.tokenSource` 在运行期被解析造成的差异。
+/// 比较 `[auth]` 段：正确处理 `auth.tokenSource` 与 CLI `-t` 在启动期
+/// 改写 live token 造成的差异。
 ///
 /// 启动时 `main.rs` 会把 `auth.tokenSource` 解析成 `auth.token`（并清空
-/// 顶层 `token`），所以 `reload::watch` 持有的 live 快照里 `auth.token` 是
-/// **已解析值**；而每次重载重新 `ServerConfig::load` 得到的 `new` 仍是
-/// **原始配置**（`auth.token` 为空、`tokenSource` 原样保留）。直接比较整段
-/// 会把「已解析 vs 未解析」当成真实变更：哪怕配置文件一字未改，也会永远
-/// 报 `auth` 需重启，永远看不到「配置已热重载」（Round 24 finding 2）。
+/// 顶层 `token`）；用 CLI `-t/--token` 覆盖时则会同时写入 `token` 与
+/// `auth.token`。所以 `reload::watch` 持有的 live 快照里 token 是**运行期
+/// 值**；而每次重载重新 `ServerConfig::load` 得到的 `new` 仍是**原始配置**
+/// （token 为空、`tokenSource` 原样保留，或只写文件里的静态 token）。直接
+/// 比较整段会把「已解析 / CLI 覆盖 vs 未解析」当成真实变更：哪怕配置文件
+/// 一字未改，也会永远报 `auth`（以及 `token`）需重启，永远看不到「配置已
+/// 热重载」（Round 24 finding 2 / Round 25）。
 ///
-/// 这里只在两边 `tokenSource` **相同且存在**时忽略 `auth.token` 的差异：
+/// 满足以下任一情形时忽略 `auth.token` 的**值**（仍比较其余全部字段）：
+///
+/// * 两边 `tokenSource` **相同且存在**：`auth.token` 是启动时的解析值，
+///   `new` 里为空（Round 24）；
+/// * live 的 token 是 CLI `-t` 覆盖的形态（见
+///   [`tokens_are_pinned_at_startup`]）：CLI 优先级高于文件，文件里的 token
+///   值本来就不生效（Round 25）；
+/// * 或者两边**有效 token 相同**，只是写在不同字段 / 写法不同（`[auth]
+///   token` 与顶层 `token` 的优先级由 [`effective_token`] 统一折算）。
+///
+/// 不满足上述条件时整段照常比较：
 ///
 /// * `tokenSource` 本身仍参与比较（路径 / 类型 / args / env 一变即报 `auth`）；
 /// * 新增 / 删除 `tokenSource`、或本来就无 `tokenSource` 时，`auth.token`
@@ -514,18 +539,62 @@ fn serialized_differs<T: serde::Serialize>(old: &T, new: &T) -> bool {
 /// 注意：热重载不会重新解析 `tokenSource`（`auth` 仍是启动期固化字段），
 /// `watch` 也只盯配置文件的 mtime；光改 token 源文件内容本身不会进入这里。
 /// 要换 token 请改 `tokenSource` 配置（会被报 `auth`）或重启服务端。
-fn auth_section_differs(old: &ServerAuthConfig, new: &ServerAuthConfig) -> bool {
-    if old.token_source.is_some() && old.token_source == new.token_source {
-        // 两边 tokenSource 相同 ⇒ 抹平「live 里是解析值、new 里是空串」
-        // 这一项；其余字段仍按序列化全集逐项比较。
-        let mut old = old.clone();
-        let mut new = new.clone();
-        old.token.clear();
-        new.token.clear();
-        serialized_differs(&old, &new)
+fn auth_section_differs(
+    old: &ServerAuthConfig,
+    new: &ServerAuthConfig,
+    ignore_token_values: bool,
+) -> bool {
+    if ignore_token_values {
+        // token 值不参与比较（已由启动解析 / CLI 固定，或只是换了写法）：
+        // 抹平 `auth.token`，其余字段仍按序列化全集逐项比较。
+        let mut old_auth = old.clone();
+        let mut new_auth = new.clone();
+        old_auth.token.clear();
+        new_auth.token.clear();
+        serialized_differs(&old_auth, &new_auth)
     } else {
         serialized_differs(old, new)
     }
+}
+
+/// 与 [`ServerConfig::effective_auth`] 相同的 token 取值优先级：`[auth] token`
+/// 非空时优先，顶层 `token` 兜底。
+fn effective_token(cfg: &ServerConfig) -> &str {
+    if cfg.auth.token.is_empty() {
+        &cfg.token
+    } else {
+        &cfg.auth.token
+    }
+}
+
+/// live 快照里的 token 值是否已被启动过程固定，不能直接与文件原始字段比较。
+///
+/// `main.rs` 在启动时有两类改写：
+///
+/// * 把 `auth.tokenSource` 解析进 `auth.token` 并清空顶层 `token`（Round 24）；
+/// * 用 CLI `-t/--token` 覆盖时**同时**写入 `token` 与 `auth.token`（Round 25）。
+///
+/// 两种情况下 live 里的 token 值都不等于文件里的原样值：前者是「已解析 vs
+/// 空」，后者是「CLI 值 vs 文件值 / 空」。若直接比较字段，配置文件一字未改
+/// 也会每次报告 `token` / `auth` 需重启。返回 true 时只比较 token 的**来源**
+/// （`tokenSource`）与 `auth` 的其它字段，token 值本身不参与 diff。
+///
+/// CLI 覆盖不能只看 `old.token == old.auth.token` 来猜：官方 `[auth] token`
+/// 经 `normalize_server` 的 `hoist` 也会同时落到顶层与 `[auth]` 两处
+/// （`ServerConfig::load` 后两字段相等），与 CLI 覆盖形状完全相同。因此由
+/// [`ServerConfig::token_from_cli`] 显式记录该事实；`#[serde(skip)]` 标记只由
+/// `main.rs::apply_server_cli_flags` 在真正收到 `-t/--token` 时设置。
+///
+/// `tokenSource` 相同且存在时同样无需看新配置的 token 值（`new` 里为空，
+/// 运行期值只可能来自启动解析或 CLI 覆盖）。
+fn tokens_are_pinned_at_startup(
+    old: &ServerConfig,
+    new: &ServerConfig,
+    token_from_cli: bool,
+) -> bool {
+    let same_token_source =
+        old.auth.token_source.is_some() && old.auth.token_source == new.auth.token_source;
+    token_from_cli || same_token_source
 }
 
 fn mtime(path: &Path) -> Option<u128> {
@@ -1970,5 +2039,269 @@ mod tests {
             apply_dynamic(&top_old, &top_new, None, &auth).fields,
             vec!["token"]
         );
+    }
+
+    // ==================================================================
+    // Round 25：CLI `-t/--token` 与热重载
+    //
+    // `apply_server_cli_flags` 在启动时把 CLI token 同时写入 `token` 与
+    // `auth.token`；live 快照里两处都是 CLI 值，而文件里可能两处都没有（或
+    // 另有被覆盖的静态 token）。旧实现直接拿运行期字段与文件原始字段比较，
+    // 于是 hot_reload=true + -t 时，配置文件一字未改也会每次报告 `token`
+    // （以及无 tokenSource 时的 `auth`）需重启。
+    // ==================================================================
+
+    /// 模拟 `main.rs::apply_server_cli_flags` 的 CLI `-t` 覆盖：同一个值同时
+    /// 写入 `token` 与 `auth.token`，并置上 `token_from_cli` 标记（live 快照
+    /// 的真实形状）。
+    fn with_cli_token(mut cfg: ServerConfig, token: &str) -> ServerConfig {
+        cfg.token = token.into();
+        cfg.auth.token = token.into();
+        cfg.token_from_cli = true;
+        cfg
+    }
+
+    fn file_token_source(path: &str) -> nfrp_common::security::ValueSource {
+        nfrp_common::security::ValueSource {
+            kind: "file".into(),
+            file: Some(nfrp_common::security::FileSource { path: path.into() }),
+            exec: None,
+        }
+    }
+
+    /// 文件里没有 token、只有 CLI `-t`：未改文件不得报告 token/auth。
+    #[test]
+    fn cli_token_without_file_token_does_not_report_restart() {
+        let live = with_cli_token(cfg(), "cli-only-token");
+        let raw = cfg();
+        assert!(raw.token.is_empty() && raw.auth.token.is_empty());
+        let auth: DashboardAuth = Arc::new(std::sync::RwLock::new(None));
+
+        let pending = apply_dynamic(&live, &raw, None, &auth);
+        assert!(
+            pending.is_empty(),
+            "CLI -t 覆盖下未改配置不应报告 token/auth 需重启：{:?}",
+            pending.fields
+        );
+        assert!(pending.applied.is_empty());
+    }
+
+    /// 文件里本来有 token（顶层 / `[auth]` / 两处 / tokenSource）但被 CLI `-t`
+    /// 覆盖：只要文件未改，同样不得报告 token/auth。旧实现全部误报。
+    #[test]
+    fn cli_token_with_unchanged_file_tokens_does_not_report_restart() {
+        let auth: DashboardAuth = Arc::new(std::sync::RwLock::new(None));
+
+        // ① 文件只有顶层 token（被 CLI 覆盖）。
+        let mut raw = cfg();
+        raw.token = "file-token".into();
+        let live = with_cli_token(raw.clone(), "cli-token");
+        let pending = apply_dynamic(&live, &raw, None, &auth);
+        assert!(
+            pending.is_empty(),
+            "CLI 覆盖文件顶层 token 时不得误报：{:?}",
+            pending.fields
+        );
+
+        // ② 文件只有 [auth] token（被 CLI 覆盖）。
+        let mut raw = cfg();
+        raw.auth.token = "file-token".into();
+        let live = with_cli_token(raw.clone(), "cli-token");
+        let pending = apply_dynamic(&live, &raw, None, &auth);
+        assert!(
+            pending.is_empty(),
+            "CLI 覆盖 [auth] token 时不得误报：{:?}",
+            pending.fields
+        );
+
+        // ③ 文件两处写相同 token（被 CLI 覆盖）。
+        let mut raw = cfg();
+        raw.token = "file-token".into();
+        raw.auth.token = "file-token".into();
+        let live = with_cli_token(raw.clone(), "cli-token");
+        let pending = apply_dynamic(&live, &raw, None, &auth);
+        assert!(
+            pending.is_empty(),
+            "CLI 覆盖文件两处 token 时不得误报：{:?}",
+            pending.fields
+        );
+
+        // ④ 文件用 tokenSource、CLI 仍是最高优先级：tokenSource 未变 ⇒ 不报。
+        let mut raw = cfg();
+        raw.auth.token_source = Some(file_token_source("/tmp/nfrp-token"));
+        let live = with_cli_token(raw.clone(), "cli-token");
+        let pending = apply_dynamic(&live, &raw, None, &auth);
+        assert!(
+            pending.is_empty(),
+            "CLI 覆盖 tokenSource 时未改配置不得误报：{:?}",
+            pending.fields
+        );
+    }
+
+    /// CLI `-t` 生效时，auth 的其它字段 / tokenSource 真变了仍必须报 `auth`。
+    #[test]
+    fn cli_token_real_auth_changes_still_report_restart() {
+        let auth: DashboardAuth = Arc::new(std::sync::RwLock::new(None));
+        let live = with_cli_token(cfg(), "cli-token");
+
+        // ① auth.method 变化 ⇒ auth 需重启。
+        let mut new = cfg();
+        new.auth.method = nfrp_common::security::AuthMethod::Oidc;
+        assert_eq!(
+            apply_dynamic(&live, &new, None, &auth).fields,
+            vec!["auth"],
+            "CLI 生效时 auth.method 变化仍须报告 auth"
+        );
+
+        // ② additionalScopes 变化 ⇒ auth 需重启。
+        let mut new = cfg();
+        new.auth.additional_scopes.push("HeartBeats".into());
+        assert_eq!(
+            apply_dynamic(&live, &new, None, &auth).fields,
+            vec!["auth"],
+            "CLI 生效时 additionalScopes 变化仍须报告 auth"
+        );
+
+        // ③ 新增 tokenSource ⇒ auth 需重启。
+        let mut new = cfg();
+        new.auth.token_source = Some(file_token_source("/tmp/nfrp-token"));
+        assert_eq!(
+            apply_dynamic(&live, &new, None, &auth).fields,
+            vec!["auth"],
+            "CLI 生效时新增 tokenSource 仍须报告 auth"
+        );
+
+        // ④ tokenSource 路径变化（live 带 CLI 覆盖 + 旧 tokenSource）⇒ auth。
+        let mut old_raw = cfg();
+        old_raw.auth.token_source = Some(file_token_source("/tmp/old-token"));
+        let live = with_cli_token(old_raw, "cli-token");
+        let mut new = cfg();
+        new.auth.token_source = Some(file_token_source("/tmp/new-token"));
+        assert_eq!(
+            apply_dynamic(&live, &new, None, &auth).fields,
+            vec!["auth"],
+            "CLI 生效时 tokenSource 路径变化仍须报告 auth"
+        );
+    }
+
+    /// 有效 token 没变，只是从顶层 `token` 挪到 `[auth] token`（或反过来）：
+    /// 运行期 token 相同，不应要求重启。
+    #[test]
+    fn effective_token_moved_between_token_fields_does_not_report_restart() {
+        let auth: DashboardAuth = Arc::new(std::sync::RwLock::new(None));
+
+        let mut old = cfg();
+        old.token = "same-token".into();
+        let mut new = cfg();
+        new.auth.token = "same-token".into();
+        let pending = apply_dynamic(&old, &new, None, &auth);
+        assert!(
+            pending.is_empty(),
+            "顶层 token 挪到 [auth] token 且值未变不应报重启：{:?}",
+            pending.fields
+        );
+
+        let mut old = cfg();
+        old.auth.token = "same-token".into();
+        let mut new = cfg();
+        new.token = "same-token".into();
+        let pending = apply_dynamic(&old, &new, None, &auth);
+        assert!(
+            pending.is_empty(),
+            "[auth] token 挪到顶层 token 且值未变不应报重启：{:?}",
+            pending.fields
+        );
+    }
+
+    /// 有效 token 真变了（非 CLI 覆盖 / 非 tokenSource 解析）：仍须报告；按
+    /// `[auth].token` 优先的有效值判定，字段归因与真实变化一致。
+    #[test]
+    fn effective_token_changes_still_report_restart() {
+        let auth: DashboardAuth = Arc::new(std::sync::RwLock::new(None));
+
+        // ① 只有 [auth].token 生效：改它 → auth；只改被压住的顶层 token → 不报。
+        let mut old = cfg();
+        old.token = "top-old".into();
+        old.auth.token = "auth-old".into();
+
+        let mut new = old.clone();
+        new.token = "top-new".into();
+        assert!(
+            apply_dynamic(&old, &new, None, &auth).is_empty(),
+            "顶层 token 被非空 [auth].token 压住时，只改顶层不改变有效 token"
+        );
+
+        let mut new = old.clone();
+        new.auth.token = "auth-new".into();
+        assert_eq!(
+            apply_dynamic(&old, &new, None, &auth).fields,
+            vec!["auth"],
+            "[auth].token 变化必须报告 auth"
+        );
+
+        // ② 去掉 [auth].token、换成新的顶层 token ⇒ 有效 token 变、来源也变：
+        //    token 与 auth 都要报告。
+        let mut new = cfg();
+        new.token = "top-new".into();
+        assert_eq!(
+            apply_dynamic(&old, &new, None, &auth).fields,
+            vec!["token", "auth"],
+            "有效 token 从 [auth].token 换到顶层且值变化时必须同时报告 token/auth"
+        );
+    }
+
+    /// 没有 `token_from_cli` 标记时，两处 token 相等只是普通配置（官方
+    /// `[auth] token` 经 `hoist` 加载后就是两处相等），token 真变必须照报；
+    /// 不能靠字段形状猜 CLI 覆盖。
+    #[test]
+    fn equal_token_fields_without_cli_marker_still_report_token_changes() {
+        let auth: DashboardAuth = Arc::new(std::sync::RwLock::new(None));
+        let mut old = cfg();
+        old.token = "same-old".into();
+        old.auth.token = "same-old".into();
+
+        // 未改配置不报。
+        assert!(apply_dynamic(&old, &old, None, &auth).is_empty());
+
+        // 文件删掉两处 token（真实移除）→ token 与 auth 都要报。
+        let new = cfg();
+        assert_eq!(
+            apply_dynamic(&old, &new, None, &auth).fields,
+            vec!["token", "auth"],
+            "无 CLI 标记时删除两处 token 必须报告 token/auth"
+        );
+
+        // 文件把两处都改成新值 → token 与 auth 都要报。
+        let mut new = old.clone();
+        new.token = "same-new".into();
+        new.auth.token = "same-new".into();
+        assert_eq!(
+            apply_dynamic(&old, &new, None, &auth).fields,
+            vec!["token", "auth"],
+            "无 CLI 标记时两处 token 同改必须报告 token/auth"
+        );
+    }
+
+    /// 有 `token_from_cli` 标记时 token 值被 CLI 固定：文件两处写相同 token
+    /// （官方 `[auth] token` 加载后的形状）不变也不误报；auth 其它字段仍报。
+    #[test]
+    fn cli_marker_pins_token_values_even_when_file_writes_both_equal() {
+        let auth: DashboardAuth = Arc::new(std::sync::RwLock::new(None));
+        let mut live = cfg();
+        live.token = "cli-token".into();
+        live.auth.token = "cli-token".into();
+        live.token_from_cli = true;
+
+        let mut new = cfg();
+        new.token = "file-token".into();
+        new.auth.token = "file-token".into();
+        assert!(
+            apply_dynamic(&live, &new, None, &auth).is_empty(),
+            "CLI 覆盖下文件两处 token 相等且未改不得误报：{:?}",
+            apply_dynamic(&live, &new, None, &auth).fields
+        );
+
+        new.auth.additional_scopes.push("HeartBeats".into());
+        assert_eq!(apply_dynamic(&live, &new, None, &auth).fields, vec!["auth"]);
     }
 }
