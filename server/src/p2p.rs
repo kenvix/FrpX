@@ -14,7 +14,7 @@
 //! ```
 
 use std::{
-    collections::{hash_map::Entry, HashMap},
+    collections::HashMap,
     net::{IpAddr, SocketAddr},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -75,6 +75,21 @@ const PAIR_SETTLE: Duration = Duration::from_millis(300);
 /// 且这段时间内没有新的 HELLO，才会真正 finish（清理会话）。
 const ANSWER_LINGER: Duration = Duration::from_millis(1000);
 
+/// 会话表最多保留多少条进行中的打洞会话。
+///
+/// 与官方 nathole 控制器的 `MAX_SESSIONS` 同值：每条会话最多带两个角色各
+/// [`MAX_SAMPLES`] 个观测地址，2048 条约占用 1 MiB 量级。达到上限后拒绝新的
+/// `NatHoleVisitor`（调用方回明确 error 让客户端回退中继），而不是无界增长。
+const MAX_SESSIONS: usize = 2048;
+
+/// 待回报 `outcomes` 表最多保留多少条。
+///
+/// outcome 的 [`OUTCOME_TTL`]（120 s）比 [`SESSION_TTL`]（60 s）长，会话结束或
+/// 被回收后项仍要留到客户端回报，因此不能只靠 [`MAX_SESSIONS`] 约束。满表时
+/// 淘汰最早插入的一条：丢一条待回报项只会让一次迟到的回报不再计数，不会像
+/// 拒绝会话那样让合法打洞失败。
+const MAX_OUTCOMES: usize = MAX_SESSIONS * 2;
+
 /// 一次打洞会话里两个 peer 的公网地址。
 struct Session {
     /// 会话创建时间：刚 create 出来、两端都还没到的时候全靠它保命。
@@ -108,9 +123,9 @@ struct Session {
 }
 
 impl Session {
-    fn new(visitor_ip: IpAddr, provider_ip: IpAddr) -> Self {
+    fn new(created: Instant, visitor_ip: IpAddr, provider_ip: IpAddr) -> Self {
         Self {
-            created: Instant::now(),
+            created,
             visitor_ip,
             provider_ip,
             visitor: None,
@@ -238,14 +253,42 @@ pub enum PairEvent {
 }
 
 /// 全部进行中的打洞会话。
+///
+/// 两张表都有条数上限，并由 TTL 与 [`P2PHub::next_deadline`] 驱动清理，见
+/// [`MAX_SESSIONS`]、[`MAX_OUTCOMES`] 与 [`P2PHub::poll`]。
 #[derive(Default)]
 pub struct P2PHub {
     sessions: Mutex<HashMap<String, Session>>,
     /// 已下发 sid、仍在等待客户端 `NatHoleReport` 的私有打洞尝试。
     ///
     /// [`P2PHub::claim_outcome`] 摘除匹配项并返回 `true`；同一 sid 的重复
-    /// 或迟到回报返回 `false`，所以每次尝试只会被计数一次。
+    /// 或迟到回报返回 `false`，所以每次尝试只会被计数一次。条数受
+    /// [`MAX_OUTCOMES`] 限制，过期项由 `poll` / `claim_outcome` / 满表 `create` 清理。
     outcomes: Mutex<HashMap<String, Instant>>,
+}
+
+/// 清掉已超过 [`OUTCOME_TTL`] 的待回报项。
+///
+/// `poll` / `claim_outcome` / 满表时的 `create` 共用；没有过期项时只读扫描，
+/// 不重建表，避免每次调用都做 O(n) retain。
+fn prune_outcomes(outcomes: &mut HashMap<String, Instant>, now: Instant) {
+    if outcomes
+        .values()
+        .any(|at| now.saturating_duration_since(*at) >= OUTCOME_TTL)
+    {
+        outcomes.retain(|_, at| now.saturating_duration_since(*at) < OUTCOME_TTL);
+    }
+}
+
+/// outcome 表满时淘汰最早插入（时间戳最小）的一条。
+fn evict_oldest_outcome(outcomes: &mut HashMap<String, Instant>) {
+    if let Some(oldest) = outcomes
+        .iter()
+        .min_by(|a, b| a.1.cmp(b.1).then_with(|| a.0.cmp(b.0)))
+        .map(|(sid, _)| sid.clone())
+    {
+        outcomes.remove(&oldest);
+    }
 }
 
 impl P2PHub {
@@ -257,16 +300,31 @@ impl P2PHub {
     ///
     /// `visitor_ip` / `provider_ip` 是两端**控制连接**的源 IP：之后该角色
     /// 的 HELLO 必须来自这个 IP（见 [`Session`] 的字段注释）。
-    pub fn create(&self, sid: &str, visitor_ip: IpAddr, provider_ip: IpAddr) {
+    ///
+    /// 返回 `false` 表示会话表已满（[`MAX_SESSIONS`]），调用方必须拒绝本次
+    /// 请求（回 `NatHoleResp{error}` 让客户端回退中继），且不要再通知 provider。
+    /// 同一 sid 已存在时幂等返回 `true`（不重置原会话、不重复登记 outcome）。
+    /// outcome 表满时淘汰最旧的一条，不阻断新会话。
+    pub fn create(&self, sid: &str, visitor_ip: IpAddr, provider_ip: IpAddr) -> bool {
+        let now = Instant::now();
         let mut g = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        self.reap_locked(&mut g);
-        if let Entry::Vacant(slot) = g.entry(sid.to_string()) {
-            slot.insert(Session::new(visitor_ip, provider_ip));
-            let now = Instant::now();
-            let mut outcomes = self.outcomes.lock().unwrap_or_else(|e| e.into_inner());
-            outcomes.retain(|_, at| now.saturating_duration_since(*at) < OUTCOME_TTL);
-            outcomes.insert(sid.to_string(), now);
+        self.reap_locked(&mut g, now);
+        if g.contains_key(sid) {
+            return true;
         }
+        if g.len() >= MAX_SESSIONS {
+            return false;
+        }
+        let mut outcomes = self.outcomes.lock().unwrap_or_else(|e| e.into_inner());
+        if outcomes.len() >= MAX_OUTCOMES {
+            prune_outcomes(&mut outcomes, now);
+            if outcomes.len() >= MAX_OUTCOMES {
+                evict_oldest_outcome(&mut outcomes);
+            }
+        }
+        outcomes.insert(sid.to_string(), now);
+        g.insert(sid.to_string(), Session::new(now, visitor_ip, provider_ip));
+        true
     }
 
     /// 认领一条私有打洞尝试的终态回报。
@@ -277,7 +335,7 @@ impl P2PHub {
     pub fn claim_outcome(&self, sid: &str) -> bool {
         let now = Instant::now();
         let mut outcomes = self.outcomes.lock().unwrap_or_else(|e| e.into_inner());
-        outcomes.retain(|_, at| now.saturating_duration_since(*at) < OUTCOME_TTL);
+        prune_outcomes(&mut outcomes, now);
         outcomes.remove(sid).is_some()
     }
 
@@ -294,8 +352,9 @@ impl P2PHub {
         addr: SocketAddr,
         transport: p2p::Transport,
     ) -> RegisterOutcome {
+        let now = Instant::now();
         let mut g = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        self.reap_locked(&mut g);
+        self.reap_locked(&mut g, now);
         let Some(session) = g.get_mut(sid) else {
             return RegisterOutcome::NoSession;
         };
@@ -325,7 +384,6 @@ impl P2PHub {
             .get(role.peer())
             .map(|s| s.addrs.clone())
             .unwrap_or_default();
-        let now = Instant::now();
         if session.paired_at.is_none() {
             session.paired_at = Some(now);
             return RegisterOutcome::Ready {
@@ -379,7 +437,11 @@ impl P2PHub {
     /// `now` 由调用方传入，方便单测在不 sleep 的情况下推进状态机。
     pub fn poll(&self, now: Instant) -> Vec<PairEvent> {
         let mut g = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        self.reap_locked(&mut g);
+        self.reap_locked(&mut g, now);
+        {
+            let mut outcomes = self.outcomes.lock().unwrap_or_else(|e| e.into_inner());
+            prune_outcomes(&mut outcomes, now);
+        }
         let mut out = Vec::new();
         let mut finished = Vec::new();
         for (sid, session) in g.iter_mut() {
@@ -419,9 +481,10 @@ impl P2PHub {
         out
     }
 
-    /// 主循环下一次需要主动醒来（发首次 PEERS / 回收会话 / reap TTL）的最早时刻。
+    /// 主循环下一次需要主动醒来（发首次 PEERS / 回收会话 / 清理过期 outcome）的最早时刻。
     pub fn next_deadline(&self) -> Option<Instant> {
         let g = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let outcomes = self.outcomes.lock().unwrap_or_else(|e| e.into_inner());
         let mut next: Option<Instant> = None;
         fn sooner(next: &mut Option<Instant>, d: Instant) {
             *next = Some((*next).map_or(d, |cur| cur.min(d)));
@@ -446,12 +509,16 @@ impl P2PHub {
                 }
             }
         }
+        // outcome 到 TTL 也要醒一次：`poll` 会清掉过期项；否则流量停下后
+        // outcomes 只能等下一次请求（create/claim）才被 retain。
+        for at in outcomes.values() {
+            sooner(&mut next, *at + OUTCOME_TTL);
+        }
         next
     }
 
     /// 回收超时会话，避免一个永不过期的 sid 把内存慢慢吃满。
-    fn reap_locked(&self, g: &mut HashMap<String, Session>) {
-        let now = Instant::now();
+    fn reap_locked(&self, g: &mut HashMap<String, Session>, now: Instant) {
         g.retain(|_, s| {
             // 空会话（created 起算）也要活到 TTL，否则 HELLO 还没到就被回收了
             if now.duration_since(s.created) >= SESSION_TTL {
@@ -841,7 +908,17 @@ pub async fn handle_nat_hole_visitor(
     let sid = nfrp_common::util::new_run_id();
     // 把两个角色的 HELLO 来源钉在各自的
     //   控制连接 IP 上（控制连接过了 token 鉴权，伪造不了）。
-    hub.create(&sid, visitor_client.peer_ip(), entry.client.peer_ip());
+    if !hub.create(&sid, visitor_client.peer_ip(), entry.client.peer_ip()) {
+        // 会话表满：此时还没给 visitor 下发 sid，也没有通知 provider，按普通
+        // 预检失败处理即可（记一次 p2p_failed，客户端回退中继）。
+        refuse(
+            registry,
+            visitor_client,
+            &m.transaction_id,
+            "too many concurrent xtcp hole punching sessions; falling back to relay is required",
+        );
+        return Ok(());
+    }
 
     // 5) 回给 visitor：拿到 sid 后去 UDP 端口发 HELLO
     visitor_client.forward_to_client(FrpMessage::NatHoleResp(NatHoleResp {
@@ -1036,6 +1113,162 @@ mod tests {
             ),
             RegisterOutcome::NoSession
         ));
+    }
+
+    /// Round 23 finding 2：私有 P2P hub 的 `sessions` / `outcomes` 必须有界。
+    ///
+    /// 原状：5000 次带签名的 `NatHoleVisitor` 会留下 5000 条 sessions 与 5000 条
+    /// pending outcomes。现在会话表满就拒绝新请求（调用方回 error 让客户端回退
+    /// 中继），outcome 表满则淘汰最旧的一条；任何时刻两张表都不超过上限。
+    #[test]
+    fn hub_caps_sessions_and_outcomes_under_5000_creates() {
+        let hub = P2PHub::new();
+        let ip: IpAddr = "203.0.113.1".parse().unwrap();
+
+        // 阶段一：只 create 不完成。前 MAX_SESSIONS 个成功，之后全部被拒。
+        let mut accepted = 0usize;
+        for i in 0..5000u32 {
+            let sid = format!("sid-{i:016x}");
+            if hub.create(&sid, ip, ip) {
+                accepted += 1;
+                assert!(hub.len() <= MAX_SESSIONS, "sessions 超过上限");
+                assert!(hub.pending_outcomes() <= MAX_OUTCOMES, "outcomes 超过上限");
+            }
+        }
+        assert_eq!(accepted, MAX_SESSIONS, "5000 次 create 只能接受上限条会话");
+        assert_eq!(hub.len(), MAX_SESSIONS, "sessions 必须有上限");
+        assert_eq!(
+            hub.pending_outcomes(),
+            MAX_SESSIONS,
+            "被拒的 create 不应留下 outcome"
+        );
+        assert!(
+            !hub.create("sid-overflow", ip, ip),
+            "会话表满时必须返回 false，让调用方拒绝新请求"
+        );
+        assert_eq!(hub.len(), MAX_SESSIONS);
+        assert_eq!(hub.pending_outcomes(), MAX_SESSIONS);
+
+        // 阶段二：结束全部会话（outcome 仍等回报），再 create+finish，把 outcome
+        // 表推到上限；超出后按最旧优先淘汰，条数不再增长。
+        let live: Vec<String> = {
+            let g = hub.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            g.keys().cloned().collect()
+        };
+        for sid in &live {
+            hub.finish(sid);
+        }
+        assert_eq!(hub.len(), 0);
+        assert_eq!(hub.pending_outcomes(), MAX_SESSIONS);
+
+        let extra = MAX_OUTCOMES - MAX_SESSIONS + 1;
+        for i in 0..extra {
+            let sid = format!("sweep-{i:016x}");
+            assert!(hub.create(&sid, ip, ip), "会话表为空时新请求应被接受");
+            hub.finish(&sid);
+            assert!(hub.len() <= MAX_SESSIONS);
+            assert!(
+                hub.pending_outcomes() <= MAX_OUTCOMES,
+                "outcomes 必须有上限"
+            );
+        }
+        assert_eq!(hub.len(), 0);
+        assert_eq!(
+            hub.pending_outcomes(),
+            MAX_OUTCOMES,
+            "outcomes 满表后淘汰最旧项，而不是继续增长"
+        );
+        let outcomes = hub.outcomes.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(
+            !outcomes.contains_key("sid-0000000000000000"),
+            "outcome 满表时应先淘汰最旧的项"
+        );
+        assert!(
+            outcomes.contains_key(&format!("sweep-{:016x}", extra - 1)),
+            "刚插入的最新 outcome 不能被淘汰"
+        );
+    }
+
+    /// 流量停下后 outcome 仍要按 TTL 清除：`next_deadline` 必须把它们的到期时刻
+    /// 算进去（否则只剩 outcomes 时主循环会永远阻塞在 `recv_from`），`poll`
+    /// 到点统一 prune；`claim_outcome` 与满表 `create` 也不能把过期项当有效项。
+    #[test]
+    fn hub_prunes_outcomes_at_ttl_and_schedules_their_deadline() {
+        let hub = P2PHub::new();
+        let ip: IpAddr = "203.0.113.1".parse().unwrap();
+        assert!(hub.next_deadline().is_none(), "空 hub 不应有唤醒时刻");
+
+        let created = Instant::now();
+        assert!(hub.create("ttl-sid", ip, ip));
+        hub.finish("ttl-sid");
+        assert_eq!(hub.len(), 0, "会话已结束");
+        assert_eq!(hub.pending_outcomes(), 1, "outcome 仍等客户端回报");
+
+        let deadline = hub.next_deadline().expect("只剩 outcome 时也必须安排唤醒");
+        assert!(
+            deadline >= created + OUTCOME_TTL && deadline <= Instant::now() + OUTCOME_TTL,
+            "next_deadline 应包含 outcome 的 TTL 到期时刻"
+        );
+        assert!(
+            deadline > Instant::now() + SESSION_TTL,
+            "会话已结束，唤醒应由 outcome 的 120s TTL 而不是 60s 会话 TTL 驱动"
+        );
+
+        // 未到 TTL：保留，迟到回报仍可认领；唤醒时刻不变。
+        assert!(hub
+            .poll(created + OUTCOME_TTL - Duration::from_secs(1))
+            .is_empty());
+        assert_eq!(hub.pending_outcomes(), 1);
+        assert_eq!(hub.next_deadline(), Some(deadline));
+
+        // 到点：poll 清掉过期 outcome，之后不再安排唤醒。
+        let past = created + OUTCOME_TTL + Duration::from_secs(1);
+        assert!(hub.poll(past).is_empty());
+        assert_eq!(hub.pending_outcomes(), 0, "TTL 到点后 outcomes 必须被清空");
+        assert!(hub.next_deadline().is_none(), "清空后不应再安排唤醒");
+        assert!(!hub.claim_outcome("ttl-sid"), "过期 outcome 不能被认领");
+
+        // claim 路径同样清掉过期项；一条未知 sid 的回报也会顺手 sweep。
+        assert!(hub.create("old-a", ip, ip));
+        assert!(hub.create("old-b", ip, ip));
+        hub.finish("old-a");
+        hub.finish("old-b");
+        {
+            let mut outcomes = hub.outcomes.lock().unwrap_or_else(|e| e.into_inner());
+            for at in outcomes.values_mut() {
+                *at = Instant::now() - OUTCOME_TTL - Duration::from_secs(1);
+            }
+        }
+        assert!(!hub.claim_outcome("unknown-sid"));
+        assert_eq!(hub.pending_outcomes(), 0, "claim 应清掉全部过期 outcome");
+
+        // create 在 outcome 表满时先清过期项，再决定是否淘汰仍然有效的旧项。
+        {
+            let mut outcomes = hub.outcomes.lock().unwrap_or_else(|e| e.into_inner());
+            let now = Instant::now();
+            for i in 0..MAX_OUTCOMES {
+                let at = if i == 0 {
+                    now - OUTCOME_TTL - Duration::from_secs(1)
+                } else {
+                    now
+                };
+                outcomes.insert(format!("bulk-{i:016x}"), at);
+            }
+        }
+        assert!(hub.create("fresh-sid", ip, ip));
+        assert_eq!(hub.pending_outcomes(), MAX_OUTCOMES);
+        {
+            let outcomes = hub.outcomes.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(
+                !outcomes.contains_key("bulk-0000000000000000"),
+                "满表 create 应先清掉过期项"
+            );
+            assert!(
+                outcomes.contains_key("bulk-0000000000000001"),
+                "仍有效的 outcome 不应被淘汰"
+            );
+            assert!(outcomes.contains_key("fresh-sid"));
+        }
     }
 
     /// HELLO 的来源 IP 必须与该角色
@@ -1477,6 +1710,94 @@ mod tests {
             ),
             (0, 3)
         );
+    }
+
+    /// 会话表满时 `handle_nat_hole_visitor` 必须明确拒绝：回 `NatHoleResp{error}`、
+    /// 不分配 sid、不通知 provider（否则 provider 会等一个永远不会来的 HELLO）。
+    #[tokio::test]
+    async fn full_hub_refuses_new_visitor_and_falls_back_to_relay() {
+        let registry = Arc::new(Registry::unlimited());
+        let (ptx, mut prx) = mpsc::unbounded_channel::<crate::pool::CtrlCmd>();
+        let (conn, backlog, proxy) = ServerLimits::default().per_client();
+        let provider = Arc::new(ClientState::new(
+            "run-p".into(),
+            "p".into(),
+            "bob".into(),
+            ptx,
+            Duration::from_secs(60),
+            Duration::from_secs(10),
+            Default::default(),
+            false,
+            nfrp_common::frp::WireVersion::V1,
+            conn,
+            backlog,
+            0,
+            proxy,
+            "127.0.0.1".parse::<std::net::IpAddr>().unwrap(),
+        ));
+        registry
+            .visitors
+            .register(VisitorEntry {
+                proxy_name: "p2p".into(),
+                secret_key: "real-key".into(),
+                allow_users: vec![],
+                provider_user: "bob".into(),
+                client: provider,
+                proxy_type: "xtcp".into(),
+            })
+            .unwrap();
+        let hub = P2PHub::new();
+        let ip: IpAddr = "127.0.0.1".parse().unwrap();
+        for i in 0..MAX_SESSIONS {
+            assert!(
+                hub.create(&format!("full-{i:016x}"), ip, ip),
+                "填满会话表时前 MAX_SESSIONS 条都应成功"
+            );
+        }
+        registry.attach_p2p(hub.clone());
+
+        let (vtx, mut vrx) = mpsc::unbounded_channel::<crate::pool::CtrlCmd>();
+        let (vconn, vbacklog, vproxy) = ServerLimits::default().per_client();
+        let visitor = Arc::new(ClientState::new(
+            "run-v".into(),
+            "v".into(),
+            "bob".into(),
+            vtx,
+            Duration::from_secs(60),
+            Duration::from_secs(10),
+            Default::default(),
+            false,
+            nfrp_common::frp::WireVersion::V1,
+            vconn,
+            vbacklog,
+            0,
+            vproxy,
+            "127.0.0.1".parse::<std::net::IpAddr>().unwrap(),
+        ));
+
+        handle_nat_hole_visitor(
+            &registry,
+            &visitor,
+            &nat_hole_visitor("p2p", "real-key"),
+            test_peer(),
+        )
+        .await
+        .expect("处理过程不应返回 IO 错误");
+
+        assert_eq!(hub.len(), MAX_SESSIONS, "满表后不能再新增会话");
+        match expect_msg(&mut vrx, "visitor 必须收到明确的错误回复").await {
+            FrpMessage::NatHoleResp(r) => {
+                assert!(!r.error.is_empty(), "满表时必须回 error 让客户端回退中继");
+                assert!(r.sid.is_empty(), "被拒请求不能下发 sid");
+            }
+            other => panic!("visitor 收到的是别的消息：{other:?}"),
+        }
+        assert!(
+            matches!(prx.try_recv(), Err(mpsc::error::TryRecvError::Empty)),
+            "被拒请求不应通知 provider 发起打洞"
+        );
+        assert_eq!(registry.metrics().p2p_failed.get(), 1);
+        assert_eq!(registry.metrics().p2p_success.get(), 0);
     }
 
     /// 私有 RTNL 的终态只由首个匹配 sid 的 `NatHoleReport` 计数：
