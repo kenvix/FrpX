@@ -349,6 +349,7 @@ pub fn find_subslice(hay: &[u8], needle: &[u8]) -> Option<usize> {
 }
 
 /// 解析后的请求 / 响应头。
+#[derive(Debug)]
 pub struct HeadParts {
     /// 起始行（请求行或状态行）。
     pub start_line: String,
@@ -359,9 +360,17 @@ pub struct HeadParts {
 impl HeadParts {
     pub fn parse(lines: &[String]) -> Result<Self> {
         let mut it = lines.iter();
-        let start_line = it.next().cloned().ok_or_else(|| anyhow!("空头部"))?;
+        let start_line = canonical_start_line(it.next().ok_or_else(|| anyhow!("空头部"))?)?;
         let mut headers = Vec::new();
         for line in it {
+            // `read_head_raw` 只按 `\r\n` 切行。裸 CR / LF / NUL 会原样留在
+            // 行里：`get()` 等校验函数看得到它们，而 `to_bytes()` 又会把
+            // 这些字节**删掉** —— "校验时一个值、转发时另一个值"的口径差
+            // 正是请求走私/绕过路由的温床。这里直接拒绝，保证解析出的每一行
+            // 都已经是规范化后的值。
+            if line.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+                bail!("HTTP 头字段行含裸 CR/LF/NUL: {line:?}");
+            }
             if let Some((k, v)) = line.split_once(':') {
                 headers.push((k.trim().to_string(), v.trim().to_string()));
             }
@@ -518,6 +527,9 @@ impl HeadParts {
     }
 
     /// 起始行按空格切出来的第 n 段（请求行是 `方法 目标 版本`）。
+    ///
+    /// [`Self::parse`] 已把请求行规范化为**单个空格**分隔的三段，所以这里的
+    /// 结果与 [`Self::to_bytes`] 写出去的起始行逐 token 一致。
     pub fn start_token(&self, n: usize) -> Option<&str> {
         self.start_line.split_whitespace().nth(n)
     }
@@ -525,8 +537,11 @@ impl HeadParts {
     /// 序列化回字节（保留原有头顺序）。
     ///
     /// 这里是**最后一道防线**：即便某个头绕过了 [`Self::set`] 直接塞进
-    /// `headers`（比如 `HeadParts::parse` 从线路上读进来的畸形行），
-    /// 序列化时也会把 CRLF 剥掉，绝不让报文结构被撑开。
+    /// `headers`（比如调用方手工构造的 `HeadParts`），序列化时也会把 CRLF
+    /// 剥掉，绝不让报文结构被撑开。
+    ///
+    /// 从线路读进来的头已经由 [`Self::parse`] 拒绝裸 CR/LF 并规范化起始行，
+    /// 正常路径上这里的 `strip_crlf` 是幂等的；它只兜手工构造 / 改写后的值。
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut s = String::with_capacity(256);
         s.push_str(&strip_crlf(&self.start_line));
@@ -555,6 +570,82 @@ fn strip_crlf(s: &str) -> String {
         .collect()
 }
 
+/// RFC 7230 的 token 字符（method / header 名）。
+fn is_tchar(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
+}
+
+/// 形如 `HTTP/1.1` 的版本串（数字.数字；与 Go `net/http` 的宽松口径一致）。
+fn is_http_version(s: &str) -> bool {
+    let Some(rest) = s.strip_prefix("HTTP/") else {
+        return false;
+    };
+    let Some((major, minor)) = rest.split_once('.') else {
+        return false;
+    };
+    !major.is_empty()
+        && !minor.is_empty()
+        && major.bytes().all(|b| b.is_ascii_digit())
+        && minor.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// 状态行里的三位状态码。
+fn is_status_code(s: &str) -> bool {
+    s.len() == 3 && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// 校验并规范化 HTTP 起始行。
+///
+/// # 为什么要做
+///
+/// `read_head_raw` 只按 `\r\n` 切行，于是 `GET /public<LF>/../admin HTTP/1.1`
+/// 的裸 LF 会留在起始行里。旧代码里：
+///
+/// * 服务端用 `split_whitespace()` 取路由路径 ⇒ 只看到 `/public`（dot-segment
+///   守卫通过、`locations=["/public"]` 命中）；
+/// * `to_bytes()` 只是把起始行里的 CR/LF **删掉** ⇒ 后端收到
+///   `/public/../admin`，归一化后变成 `/admin`，绕过路由。
+///
+/// 修法与 Go `net/http` 的 `parseRequestLine` 对齐：请求行必须是
+/// `方法 SP 请求目标 SP HTTP 版本`（**单个**空格分隔，多段即 400），目标里
+/// 不能有控制字符；状态行（`HTTP/1.1 200 OK`）允许 reason-phrase 含空格，
+/// 原样保留。校验通过后重写为规范形式，让路由判断与 `to_bytes` 转发看到
+/// 的是同一串字节。
+fn canonical_start_line(raw: &str) -> Result<String> {
+    // 起始行本身不能含裸 CR/LF/NUL：它们不是合法字符，且会被 `to_bytes`
+    // 悄悄删掉，导致"校验的"和"转发的"不是同一行。
+    if raw.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+        bail!("HTTP 起始行含裸 CR/LF/NUL: {raw:?}");
+    }
+    let mut parts = raw.split(' ');
+    let first = parts.next().unwrap_or("");
+    let second = parts.next();
+    // 响应状态行：`HTTP/1.1 200 OK` / `HTTP/1.1 204`。reason-phrase 可以含
+    // 空格与 HTAB，保持原样（不重排、不 trim），避免改动上游响应。
+    if is_http_version(first) && second.is_some_and(is_status_code) {
+        return Ok(raw.to_string());
+    }
+    let target = second.ok_or_else(|| anyhow!("HTTP 请求行缺少请求目标: {raw:?}"))?;
+    let version = parts
+        .next()
+        .ok_or_else(|| anyhow!("HTTP 请求行缺少 HTTP 版本: {raw:?}"))?;
+    if parts.next().is_some() {
+        bail!("HTTP 请求行必须恰好由单个空格分成 `方法 目标 版本` 三段: {raw:?}");
+    }
+    if first.is_empty() || !first.bytes().all(is_tchar) {
+        bail!("HTTP 方法非法: {first:?}");
+    }
+    // 请求目标不能为空，也不能含控制字符（官方 frp 的 Go net/http 会经
+    // `url.ParseRequestURI` 以 400 拒绝；裸 CR/LF/TAB 都在此列）。
+    if target.is_empty() || target.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        bail!("HTTP 请求目标为空或含控制字符: {target:?}");
+    }
+    if !is_http_version(version) {
+        bail!("HTTP 版本非法: {version:?}");
+    }
+    Ok(format!("{first} {target} {version}"))
+}
+
 /// 这条请求/响应还打算复用连接吗（HTTP/1.1 默认复用，1.0 要显式 `keep-alive`）。
 pub fn wants_keep_alive(parts: &HeadParts) -> bool {
     let conn = parts
@@ -564,7 +655,15 @@ pub fn wants_keep_alive(parts: &HeadParts) -> bool {
     if conn.split(',').any(|t| t.trim() == "close") {
         return false;
     }
-    if parts.start_line.to_ascii_uppercase().contains("HTTP/1.0") {
+    // 用规范化后的版本 token 判断，别对整条起始行做 `contains`：请求目标里的
+    // `?v=HTTP/1.0` 不该把一个 HTTP/1.1 请求当成 1.0（与 Go 按 `req.Proto`
+    // 判定一致）。
+    let version = if parts.start_line.to_ascii_uppercase().starts_with("HTTP/") {
+        parts.start_token(0) // 响应：`HTTP/1.1 200 OK`
+    } else {
+        parts.start_token(2) // 请求：`GET / HTTP/1.1`
+    };
+    if version.is_some_and(|v| v.eq_ignore_ascii_case("HTTP/1.0")) {
         return conn.split(',').any(|t| t.trim() == "keep-alive");
     }
     true
@@ -1057,6 +1156,132 @@ mod tests {
     }
 
     // ------------------------------------------------------------------
+    // Round 21：起始行里的裸 CR/LF / 控制字符
+    //
+    // `read_head_raw` 只按 `\r\n` 切行，`GET /public<LF>/../admin HTTP/1.1`
+    // 的裸 LF 会留在 start_line 里。旧代码路由用 `split_whitespace()` 只看
+    // 到 `/public`，而 `to_bytes()` 把 LF 删掉后后端收到
+    // `/public/../admin` ⇒ dot-segment 守卫被绕过。
+    // ------------------------------------------------------------------
+
+    /// 请求目标里的裸 CR/LF（及其他控制字符）必须整条拒绝，不能等到
+    /// `to_bytes` 时悄悄删掉再转发。
+    #[test]
+    fn 请求目标里的裸_cr_lf_和控制字符必须被拒() {
+        for bad in [
+            "GET /public\n/../admin HTTP/1.1",
+            "GET /public\r/../admin HTTP/1.1",
+            "GET /public\r\n/../admin HTTP/1.1",
+            "GET /public\t/../admin HTTP/1.1",
+            "GET /public\x0b/../admin HTTP/1.1",
+            "GET /public\x00/../admin HTTP/1.1",
+            "GET /public\x7f/../admin HTTP/1.1",
+            // 单个空格分隔的三段，多了/少了都不行（与 Go net/http 一致）
+            "GET /public /../admin HTTP/1.1",
+            "GET  /public HTTP/1.1",
+            "GET /public HTTP/1.1 extra",
+            "GET /public",
+            "/public HTTP/1.1",
+            "GET  HTTP/1.1",
+            "GET /public HTTP/1.1 ",
+        ] {
+            let err = HeadParts::parse(&lines(&[bad])).unwrap_err();
+            assert!(
+                !err.to_string().is_empty(),
+                "非法起始行 {bad:?} 必须被拒绝且给出原因"
+            );
+        }
+
+        // 对照：合法请求行原样通过，规范化后 start_token 与 to_bytes 一致。
+        let ok = HeadParts::parse(&lines(&[
+            "GET /public/hello?x=../admin HTTP/1.1",
+            "Host: a.example.com",
+        ]))
+        .unwrap();
+        assert_eq!(ok.start_token(0), Some("GET"));
+        assert_eq!(ok.start_token(1), Some("/public/hello?x=../admin"));
+        assert_eq!(ok.start_token(2), Some("HTTP/1.1"));
+        let bytes = String::from_utf8(ok.to_bytes()).unwrap();
+        assert!(
+            bytes.starts_with("GET /public/hello?x=../admin HTTP/1.1\r\n"),
+            "起始行必须保持与 start_token 相同的目标：{bytes:?}"
+        );
+    }
+
+    /// 从 `read_head_raw` 的切行方式出发的回归：
+    /// 裸 LF 不会切开起始行；解析必须拒绝，而不是留下一个"路由看到 /public、
+    /// 转发出去是 /public/../admin"的起始行。
+    #[tokio::test]
+    async fn 裸_lf_目标经_read_head_后仍被拒绝() {
+        let (mut a, b) = duplex(256);
+        a.write_all(b"GET /public\n/../admin HTTP/1.1\r\nHost: x\r\n\r\n")
+            .await
+            .unwrap();
+        let mut io = HttpIo::new(b);
+        let lines = io.read_head().await.unwrap().unwrap();
+        assert_eq!(lines.len(), 2, "裸 LF 不是行分隔符：{lines:?}");
+        assert!(lines[0].contains('\n'), "{lines:?}");
+        assert!(
+            HeadParts::parse(&lines).is_err(),
+            "带裸 LF 的起始行必须被拒绝，否则路由/转发会各看一半"
+        );
+    }
+
+    /// 嵌入的 CRLF 按 `read_head_raw` 的切行规则会拆成两行：第一行缺版本，
+    /// 必须拒绝；不能拿第一行去路由。
+    #[test]
+    fn 目标里的_crlf_被拆成两行后也必须被拒() {
+        let split = lines(&["GET /public", "/../admin HTTP/1.1", "Host: x"]);
+        assert!(HeadParts::parse(&split).is_err());
+    }
+
+    /// 头字段行里的裸 CR/LF/NUL 同样必须拒绝：旧行为是校验看到带 LF 的值、
+    /// 转发时又删掉 LF，两个值不一致。
+    #[test]
+    fn 头字段行里的裸_cr_lf_必须被拒() {
+        for bad in [
+            "X-Note: a\nb",
+            "X-Note: a\rb",
+            "X-Note: a\0b",
+            "X-Note: a\r\nX-Injected: 1",
+        ] {
+            assert!(
+                HeadParts::parse(&lines(&["GET / HTTP/1.1", bad])).is_err(),
+                "含裸 CR/LF/NUL 的头字段行必须被拒：{bad:?}"
+            );
+        }
+        // 正常值（含 HTAB）不受影响
+        let ok = HeadParts::parse(&lines(&["GET / HTTP/1.1", "X-Note: a\tb"])).unwrap();
+        assert_eq!(ok.get("x-note"), Some("a\tb"));
+    }
+
+    /// 响应状态行允许 reason-phrase 带空格，原样保留；请求行严格三段。
+    #[test]
+    fn 状态行原样保留_请求行的绝对形式与星号形式合法() {
+        let resp =
+            HeadParts::parse(&lines(&["HTTP/1.1 404 Not Found", "Content-Length: 0"])).unwrap();
+        assert_eq!(resp.start_line, "HTTP/1.1 404 Not Found");
+        assert_eq!(
+            String::from_utf8(resp.to_bytes()).unwrap(),
+            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"
+        );
+        let no_reason = HeadParts::parse(&lines(&["HTTP/1.1 204"])).unwrap();
+        assert_eq!(no_reason.start_line, "HTTP/1.1 204");
+
+        // 代理模式绝对形式、OPTIONS *、CONNECT authority 都是合法目标。
+        for line in [
+            "GET http://a.example.com/public?x=1 HTTP/1.1",
+            "OPTIONS * HTTP/1.1",
+            "CONNECT a.example.com:443 HTTP/1.1",
+        ] {
+            assert!(
+                HeadParts::parse(&lines(&[line])).is_ok(),
+                "合法请求行不应被误拒：{line:?}"
+            );
+        }
+    }
+
+    // ------------------------------------------------------------------
     // H2：重复 Content-Length / 同名头去重
     // ------------------------------------------------------------------
 
@@ -1190,6 +1415,14 @@ mod tests {
         assert!(!wants_keep_alive(&ka(&[
             "GET / HTTP/1.1",
             "Connection: TE, CLOSE"
+        ])));
+        // 请求目标（query）里出现 `HTTP/1.0` 不改变版本判定：与 Go 按 Proto 判定一致。
+        assert!(wants_keep_alive(&ka(&["GET /x?v=HTTP/1.0 HTTP/1.1"])));
+        // 响应侧仍按状态行版本判定。
+        assert!(!wants_keep_alive(&ka(&["HTTP/1.0 200 OK"])));
+        assert!(wants_keep_alive(&ka(&[
+            "HTTP/1.0 200 OK",
+            "Connection: keep-alive"
         ])));
     }
 

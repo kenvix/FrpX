@@ -172,7 +172,21 @@ where
         else {
             return Ok(());
         };
-        let mut req = HeadParts::parse(&lines)?;
+        let mut req = match HeadParts::parse(&lines) {
+            Ok(req) => req,
+            Err(e) => {
+                // 起始行非法（裸 CR/LF/控制字符、不是单空格分隔的三段……）。
+                // 这类报头在 `HeadParts::parse` 里就被拒绝；这里显式回 400，
+                // 而不是只把连接关掉 —— 与官方 frp 经 Go net/http 的口感一致。
+                // 关键：绝不能让路由用 `split_whitespace` 看到的路径与
+                // `to_bytes` 转发出去的目标不是同一个。
+                debug!(%peer, "HTTP 请求行非法，回 400：{e:#}");
+                visitor_out
+                    .write_all(&simple_response("400 Bad Request", "非法的 HTTP 请求行\n"))
+                    .await?;
+                return Ok(());
+            }
+        };
 
         // ---- `Expect: 100-continue` ----
         //
@@ -197,12 +211,12 @@ where
             req.remove("expect");
         }
 
-        let method = req
-            .start_line
-            .split_whitespace()
-            .next()
-            .unwrap_or("")
-            .to_string();
+        // `HeadParts::parse` 已校验请求行并规范化为单空格分隔的三段：这里取
+        // 同一个 `start_token`，路由判断与 `to_bytes` 转发出去的起始行保证逐
+        // token 一致（旧代码这里用 `split_whitespace`，与 `to_bytes` 的
+        // "删掉 CR/LF" 口径不同，裸 LF 能让路由看 `/public`、后端收
+        // `/public/../admin`）。
+        let method = req.start_token(0).unwrap_or("").to_string();
         let is_connect = method.eq_ignore_ascii_case("CONNECT");
         // CONNECT 的请求行是 authority-form（`host:port`），不是路径。
         // 路由时把它当成 `/`，域名取 authority；否则 `locations = ["/"]`
@@ -210,11 +224,7 @@ where
         let path = if is_connect {
             "/".to_string()
         } else {
-            req.start_line
-                .split_whitespace()
-                .nth(1)
-                .unwrap_or("/")
-                .to_string()
+            req.start_token(1).unwrap_or("/").to_string()
         };
         // `Host` 头里可能带端口，也可能写成 IPv6 的 `[::1]:8080`。
         // 原先直接 `split(':').next()` —— 对 IPv6 会切出一个孤零零的 `[`，
@@ -1705,6 +1715,138 @@ mod tests {
             .max_by_key(|l| l.len());
         assert!(hit.is_some(), "前缀匹配确实会命中");
         assert!(has_dot_segment("/public/../admin"));
+    }
+
+    // -----------------------------------------------------------------------
+    // Round 21：裸 CR/LF 请求目标 —— 路由与转发必须看同一份路径
+    // -----------------------------------------------------------------------
+
+    /// `GET /public<LF>/../admin HTTP/1.1` 旧行为：路由用 `split_whitespace()`
+    /// 只看到 `/public`（`locations=["/public"]` 命中、dot-segment 守卫通过），
+    /// 而 `to_bytes()` 只是把 LF 删掉，后端收到 `/public/../admin`，归一化后
+    /// 变成 `/admin` —— 绕过路由。修复后起始行在公共解析层被拒、这里回 400，
+    /// 且不再消耗/写入上游连接；既有 dot-segment 形态保持 400。
+    #[tokio::test]
+    async fn http_目标里的裸_cr_lf_必须_400_而不是按空白拆路由() {
+        let targets: &[&[u8]] = &[
+            b"/public\n/../admin",
+            b"/public\r/../admin",
+            b"/public\t/../admin",
+            b"/public/../admin",
+            b"/public%2f..%2fadmin",
+        ];
+        for (i, target) in targets.iter().enumerate() {
+            let registry = Arc::new(Registry::unlimited());
+            let client = dummy_client(&format!("run-http-bare-crlf-{i}"));
+            let (up_srv, mut up_cli) = duplex(64 * 1024);
+            client.submit_work(crate::pool::WorkItem::new(FrpConn::new(
+                Box::pin(up_srv),
+                nfrp_common::frp::WireVersion::V1,
+            )));
+            let table = Arc::new(table_with(vec![route_of(
+                &client,
+                "web",
+                "a.example.com",
+                &["/public"],
+            )]));
+            let (mut visitor, task) =
+                spawn_vhost_http_with_table(table, registry, Some(Duration::from_secs(5))).await;
+
+            let mut raw = b"GET ".to_vec();
+            raw.extend_from_slice(target);
+            raw.extend_from_slice(b" HTTP/1.1\r\nHost: a.example.com\r\nConnection: close\r\n\r\n");
+            visitor.write_all(&raw).await.unwrap();
+
+            let mut buf = vec![0u8; 4096];
+            let n = tokio::time::timeout(Duration::from_secs(3), visitor.read(&mut buf))
+                .await
+                .expect("非法目标必须立刻回 400，不能去等上游")
+                .unwrap();
+            let text = String::from_utf8_lossy(&buf[..n]);
+            assert!(
+                text.starts_with("HTTP/1.1 400 Bad Request"),
+                "第 {i} 个目标 {target:?} 必须 400，实际：{text}"
+            );
+
+            // 被拒的请求不能已经写进上游（旧行为会转发 `/public/../admin`）。
+            let mut up_buf = [0u8; 512];
+            let got =
+                tokio::time::timeout(Duration::from_millis(200), up_cli.read(&mut up_buf)).await;
+            assert!(
+                got.is_err(),
+                "第 {i} 个目标被 400 拒绝后不应再转发给上游：{:?}",
+                got.map(|r| r.map(|n| String::from_utf8_lossy(&up_buf[..n]).to_string()))
+            );
+
+            drop(visitor);
+            let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+        }
+    }
+
+    /// 与官方 frp 的 query 语义对齐：`?` 之后不是路径，`..` 不触发
+    /// dot-segment 守卫；查询串里的 `HTTP/1.0` 也不改变 keep-alive 判定。
+    /// 合法目标必须原样转发给上游。
+    #[tokio::test]
+    async fn http_查询串里的_dot_segment_不误伤且原样转发() {
+        let targets: &[&str] = &[
+            "/public/hello",
+            "/public?next=/../admin",
+            "/public/hello?x=..%2fadmin&v=HTTP/1.0",
+        ];
+        for (i, target) in targets.iter().enumerate() {
+            let registry = Arc::new(Registry::unlimited());
+            let client = dummy_client(&format!("run-http-query-dots-{i}"));
+            let (up_srv, mut up_cli) = duplex(64 * 1024);
+            client.submit_work(crate::pool::WorkItem::new(FrpConn::new(
+                Box::pin(up_srv),
+                nfrp_common::frp::WireVersion::V1,
+            )));
+            let table = Arc::new(table_with(vec![route_of(
+                &client,
+                "web",
+                "a.example.com",
+                &["/public"],
+            )]));
+            let (mut visitor, task) =
+                spawn_vhost_http_with_table(table, registry, Some(Duration::from_secs(5))).await;
+
+            visitor
+                .write_all(
+                    format!("GET {target} HTTP/1.1\r\nHost: a.example.com\r\n\r\n").as_bytes(),
+                )
+                .await
+                .unwrap();
+
+            let req = read_until(&mut up_cli, b"\r\n\r\n", "上游收到合法目标请求").await;
+            let req_line = String::from_utf8_lossy(&req)
+                .lines()
+                .next()
+                .unwrap_or("")
+                .to_string();
+            assert_eq!(
+                req_line,
+                format!("GET {target} HTTP/1.1"),
+                "第 {i} 个合法目标必须原样转发，不能丢 query 或改写目标"
+            );
+
+            // 上游回 keep-alive 的 200；访客请求也是 keep-alive，所以响应
+            // 不该被贴上 `Connection: close`（query 里的 `HTTP/1.0` 若被
+            // 误当成版本，就会在这里变成 close）。
+            up_cli
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                .await
+                .unwrap();
+            let resp = read_until(&mut visitor, b"ok", "访客收到合法目标的响应").await;
+            let resp_text = String::from_utf8_lossy(&resp).to_ascii_lowercase();
+            assert!(resp_text.starts_with("http/1.1 200 ok"), "{resp_text}");
+            assert!(
+                !resp_text.contains("connection: close"),
+                "第 {i} 个合法目标被误判成短连接：{resp_text}"
+            );
+
+            drop(visitor);
+            let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+        }
     }
 
     // -----------------------------------------------------------------------
