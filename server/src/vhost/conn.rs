@@ -18,6 +18,7 @@ use nfrp_common::{frp::stream::PrefixedStream, throttle};
 
 use crate::{
     limits::Permit,
+    observability::ProxySeriesHandle,
     pool::{ClientState, WorkItem},
     registry::Registry,
 };
@@ -67,11 +68,20 @@ pub(super) fn wrap_work_stream(
 }
 
 /// 累计一次转发的流量。
-pub(super) fn record_bytes(registry: &Registry, r: &std::io::Result<(u64, u64)>) {
+///
+/// 同时更新旧的 `bytes_up` / `bytes_down` 聚合计数器与官方
+/// `frp_server_traffic_in/out{name,type}` 按代理计数器。
+pub(super) fn record_bytes(
+    registry: &Registry,
+    proxy: &str,
+    proxy_type: &str,
+    r: &std::io::Result<(u64, u64)>,
+) {
     let m = registry.metrics();
     if let Ok((up, down)) = r {
         m.bytes_up.inc_by(*up);
         m.bytes_down.inc_by(*down);
+        m.proxy_series(proxy, proxy_type).record_traffic(*up, *down);
     }
 }
 
@@ -79,19 +89,42 @@ pub(super) fn record_bytes(registry: &Registry, r: &std::io::Result<(u64, u64)>)
 ///
 /// `handle_http` 有六七个提前 `return` 的分支（404 / 401 / 502…），
 /// 用手动 decrement 必然会在某条路径上漏掉，时间长了 gauge 就飘上天。
-pub(super) struct ConnGuard(Arc<Registry>);
+pub(super) struct ConnGuard {
+    registry: Arc<Registry>,
+    /// 官方 `frp_server_connection_counts{name,type}` 的按代理序列。
+    series: Option<ProxySeriesHandle>,
+}
 
 impl ConnGuard {
     pub(super) fn new(registry: &Arc<Registry>) -> Option<Self> {
         registry.metrics().conns_active.inc();
         registry.metrics().conns_total.inc();
-        Some(Self(registry.clone()))
+        Some(Self {
+            registry: registry.clone(),
+            series: None,
+        })
+    }
+
+    /// 带代理身份的守卫：维护聚合 `conns_active` 与官方按代理连接数。
+    pub(super) fn for_proxy(
+        registry: &Arc<Registry>,
+        proxy: &str,
+        proxy_type: &str,
+    ) -> Option<Self> {
+        let mut guard = Self::new(registry)?;
+        let series = registry.metrics().proxy_series(proxy, proxy_type);
+        series.connection_opened();
+        guard.series = Some(series);
+        Some(guard)
     }
 }
 
 impl Drop for ConnGuard {
     fn drop(&mut self) {
-        self.0.metrics().conns_active.dec();
+        self.registry.metrics().conns_active.dec();
+        if let Some(series) = &self.series {
+            series.connection_closed();
+        }
     }
 }
 

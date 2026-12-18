@@ -25,6 +25,7 @@ use nfrp_common::{
 use tracing::{debug, warn};
 
 use crate::{
+    observability::ProxySeriesHandle,
     pool::{PendingUser, WorkItem},
     registry::Registry,
 };
@@ -61,6 +62,8 @@ pub(super) struct ConnGuard<'a> {
     registry: &'a Registry,
     /// 结束时要把流量统计一起记账（`relay_between` 的返回值）。
     bytes: std::cell::Cell<(u64, u64)>,
+    /// 官方 `frp_server_*` 的按 `(name, type)` 序列；`new` 只记聚合指标时为 None。
+    series: Option<ProxySeriesHandle>,
 }
 
 impl<'a> ConnGuard<'a> {
@@ -69,7 +72,17 @@ impl<'a> ConnGuard<'a> {
         Self {
             registry,
             bytes: std::cell::Cell::new((0, 0)),
+            series: None,
         }
+    }
+
+    /// 带代理身份的守卫：同时维护旧聚合指标与官方按代理序列。
+    pub(super) fn for_proxy(registry: &'a Registry, proxy: &str, proxy_type: &str) -> Self {
+        let mut guard = Self::new(registry);
+        let series = registry.metrics().proxy_series(proxy, proxy_type);
+        series.connection_opened();
+        guard.series = Some(series);
+        guard
     }
 
     /// 记下本次转发的字节数（由 relay 的返回值提供）。
@@ -84,6 +97,10 @@ impl Drop for ConnGuard<'_> {
         self.registry.metrics().bytes_up.inc_by(up);
         self.registry.metrics().bytes_down.inc_by(down);
         self.registry.metrics().conns_active.dec();
+        if let Some(series) = &self.series {
+            series.record_traffic(up, down);
+            series.connection_closed();
+        }
     }
 }
 
@@ -181,6 +198,7 @@ pub fn spawn_bridge(user: PendingUser, work: WorkItem, registry: Arc<Registry>) 
 pub async fn bridge(user: PendingUser, work: WorkItem, registry: &Arc<Registry>) -> Result<()> {
     let PendingUser {
         proxy,
+        proxy_type,
         remote_port,
         client_user,
         stream: mut user_stream,
@@ -196,7 +214,7 @@ pub async fn bridge(user: PendingUser, work: WorkItem, registry: &Arc<Registry>)
     // **配对成功这一刻**建守卫 ⇒ +1，且保证**只有一次**。
     //   于是 `admit_user` 与 `handle_work` 里那两处 inc 都不需要了
     //   （它们分别在"用户到达"和"工作连接配对"时各加一次，导致 +2/-1）。
-    let guard = ConnGuard::new(registry);
+    let guard = ConnGuard::for_proxy(registry, &proxy, &proxy_type);
 
     work_conn
         .send_msg(&FrpMessage::StartWorkConn(StartWorkConn {
@@ -368,7 +386,7 @@ async fn sudp_bridge(
     // 配对成功这一刻建守卫 ⇒ +1，且离开作用域必然 -1。
     //   原先 `finish_conn` 只在最后一行调用，而下面 `?` 提前返回时会漏掉
     //   （审计报告指出的 `:1905` / `:1913` 两处）。
-    let guard = ConnGuard::new(registry);
+    let guard = ConnGuard::for_proxy(registry, &ctx.proxy, &ctx.proxy_type);
 
     // 与官方 frps 一致：拿到工作连接后**先**发 `StartWorkConn` 告诉客户端
     //   "这条连接服务哪个代理"，之后才谈业务帧。

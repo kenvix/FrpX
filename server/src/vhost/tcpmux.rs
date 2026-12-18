@@ -245,7 +245,7 @@ where
         .await
         .context("发送 StartWorkConn 失败")?;
     registry.metrics().tcpmux_conns.inc();
-    let _guard = ConnGuard::new(&registry);
+    let _guard = ConnGuard::for_proxy(&registry, &route.proxy_name, route.kind.label());
 
     debug!(%peer, %host, proxy = %route.proxy_name, passthrough, "tcpmux 隧道开始");
     let (stream, leftover) = work_conn.into_stream();
@@ -276,7 +276,7 @@ where
 
     let mut visitor = io.stream;
     let r = nfrp_common::util::relay_between(&mut visitor, &mut upstream).await;
-    record_bytes(&registry, &r);
+    record_bytes(&registry, &route.proxy_name, route.kind.label(), &r);
     if let Err(e) = r {
         debug!(%peer, %host, "tcpmux 隧道中断：{e}");
     }

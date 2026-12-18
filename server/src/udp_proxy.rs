@@ -390,6 +390,9 @@ where
 {
     // 越界回写只 warn 一次，之后降 debug（防日志刷屏）
     let mut warned_off_path = false;
+    // 官方 `frp_server_traffic_in/out{name,type="udp"}` 的按代理序列：
+    // 会话开始时取一次，热路径只做原子加（不再查表 / 加锁）。
+    let series = metrics.proxy_series(proxy_name, "udp");
 
     loop {
         tokio::select! {
@@ -401,7 +404,9 @@ where
                         // 与官方 `udp.go` 的 reader 一致：从工作连接读到
                         // `UDPPacket` 即按 payload 长度计入下行；地址校验和
                         // 实际写回失败都不影响「已经从工作连接收到」的字节数。
-                        metrics.bytes_down.inc_by(pkt.payload().len() as u64);
+                        let down_len = pkt.payload().len() as u64;
+                        metrics.bytes_down.inc_by(down_len);
+                        series.traffic_out(down_len);
                         if let Some(dst) = pkt.remote_addr.as_ref().and_then(|a| a.to_socket()) {
                             // 只回写给"真的给我们发过包的访客 IP"。
                             //
@@ -450,6 +455,7 @@ where
                     break Err(e).context("UDP 报文写往工作连接失败");
                 }
                 metrics.bytes_up.inc_by(payload_len);
+                series.traffic_in(payload_len);
             }
             _ = keepalive.tick() => {
                 let _ = conn.send_msg(&FrpMessage::Ping(Ping::default())).await;

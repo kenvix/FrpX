@@ -1121,7 +1121,9 @@ pub async fn serve_on_with(
             .with_context(|| format!("监听 metricsServer {addr} 失败（端口可能被占用）"))?;
         let reg = registry.clone();
         let metrics: nfrp_common::metrics_http::MetricsHandler = Arc::new(move || {
-            crate::observability::encode_prometheus(&reg.observ.snapshot(), "nfrp")
+            // 与 webServer `/metrics` 同源：带上当前在线代理表，输出官方
+            // `frp_server_*` 别名 + 旧 `nfrp_*` 指标。
+            crate::observability::encode_prometheus(&reg.metrics_snapshot(), "nfrp")
         });
         tasks.spawn(nfrp_common::metrics_http::run_with_tls(
             listener,

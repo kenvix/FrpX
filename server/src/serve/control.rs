@@ -2896,21 +2896,28 @@ async fn handle_close(
     //
     // `dec()` 挪到这里 —— **确实摘掉了才减**。
     // `stop_proxy` 会把代理从表里摘掉，协议要在它之前取。
-    let proto = crate::registry::PortProtocol::for_proxy_type(&client.proxy_type(&m.proxy_name));
+    let proxy_type = client.proxy_type(&m.proxy_name);
+    let proto = crate::registry::PortProtocol::for_proxy_type(&proxy_type);
     let existed = client.has_proxy(&m.proxy_name);
-    if let Some(port) = client.stop_proxy(&m.proxy_name) {
-        registry.metrics().proxies_active.dec();
-        registry.release_port(proto, port, client, &m.proxy_name);
-    } else {
-        // 名字对不上：什么都没清理。留一条 debug 便于排查
-        // （不改指标 —— 这正是 M8 的修法）。
-        debug!(proxy = %m.proxy_name, "CloseProxy 的名字不在本客户端的表里，未做任何清理");
-    }
+    // `stop_proxy` 返回 `None` **不一定**表示代理不存在：`http` / `https` /
+    // `tcpmux` / `stcp` / `xtcp` / `sudp` 没有公网端口，成功摘除也返回 None。
+    // 旧代码只在 `Some(port)` 分支 `proxies_active.dec()`，因此客户端主动关闭
+    // 这类代理时 gauge 不回落（只能等整条控制连接断开才被 cleanup 兜底）。
+    // 官方 `frp_server_proxy_counts` 以真实在线代理表为准，这里同步修正旧 gauge。
+    let released_port = client.stop_proxy(&m.proxy_name);
     if existed {
+        registry.metrics().proxies_active.dec();
+        if let Some(port) = released_port {
+            registry.release_port(proto, port, client, &m.proxy_name);
+        }
         // Round 22 Finding 2：关闭代理后立刻释放其 NLink 限流桶（否则要等
         // 空闲 TTL）。对 stcp/xtcp 这类无公网端口的代理，`stop_proxy`
         // 的返回值是 `None`，所以这里用 `existed` 而不是端口分支判断。
         registry.forget_nlink_rate_bucket(&client.user, &m.proxy_name);
+    } else {
+        // 名字对不上：什么都没清理。留一条 debug 便于排查
+        // （不改指标 —— 这正是 M8 的修法）。
+        debug!(proxy = %m.proxy_name, "CloseProxy 的名字不在本客户端的表里，未做任何清理");
     }
     // 官方 `[[httpPlugins]]`：CloseProxy 是**通知型** op，
     // 插件失败/拒绝只记日志，不影响本地清理（官方同语义）。

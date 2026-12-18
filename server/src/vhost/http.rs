@@ -23,7 +23,7 @@ use std::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex, OnceLock, Weak,
     },
-    task::Poll,
+    task::{Context as TaskContext, Poll},
     time::{Duration, Instant},
 };
 
@@ -38,10 +38,11 @@ use nfrp_common::frp::{
 use nfrp_common::http_relay::{
     body_length, is_chunked, relay_body, strip_hop_by_hop, wants_keep_alive, HeadParts, HttpIo,
 };
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf, ReadHalf, WriteHalf};
 use tracing::{debug, warn};
 
 use crate::{
+    observability::{Metrics, ProxySeriesHandle},
     pool::{ClientState, ConnSlot},
     registry::Registry,
 };
@@ -595,7 +596,7 @@ where
         .context("发送 StartWorkConn 失败")?;
 
     registry.metrics().http_requests.inc();
-    let _guard = ConnGuard::new(registry);
+    let _guard = ConnGuard::for_proxy(registry, &route.proxy_name, route.kind.label());
 
     let (stream, leftover) = work_conn.into_stream();
     let mut upstream = wrap_work_stream(
@@ -616,7 +617,7 @@ where
     // 隧道是裸字节，读 / 写两半需要重新合回一条流。
     let mut visitor = io.stream.unsplit(visitor_out);
     let r = nfrp_common::util::relay_between(&mut visitor, &mut upstream).await;
-    record_bytes(registry, &r);
+    record_bytes(registry, &route.proxy_name, route.kind.label(), &r);
     if let Err(e) = r {
         debug!(%peer, "HTTP CONNECT 隧道中断：{e}");
     }
@@ -709,6 +710,75 @@ fn upstream_pool_enabled() -> bool {
 struct Upstream {
     read: HttpIo<ReadHalf<BoxStream>>,
     write: WriteHalf<BoxStream>,
+}
+
+/// 给 HTTP 上游工作流套一层字节统计。
+///
+/// 官方 HTTP proxy 用 `StatsConn` 统计 workConn 的读写字节并写入
+/// `frp_server_traffic_{in,out}`。NFRP 的 HTTP 上游池会复用同一条 workConn
+/// 承载多条请求，所以不能等连接关闭时一次性结算 —— 这里在每次 `poll_read`
+/// / `poll_write` 成功后立刻把字节记到同一套原子计数器（旧 `bytes_*` 与
+/// 按代理 `traffic_*` 同步增加）。
+///
+/// 位置在 `wrap_work_stream` 之后：与官方 `StatsConn` 一样统计已经过
+/// 加密 / 压缩 / 限速包装的线上字节。
+struct CountedUpstreamStream {
+    inner: BoxStream,
+    metrics: Arc<Metrics>,
+    series: ProxySeriesHandle,
+}
+
+impl AsyncRead for CountedUpstreamStream {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        let before = buf.filled().len();
+        let poll = this.inner.as_mut().poll_read(cx, buf);
+        if let Poll::Ready(Ok(())) = &poll {
+            let n = buf.filled().len().saturating_sub(before) as u64;
+            if n > 0 {
+                this.metrics.bytes_down.inc_by(n);
+                this.series.traffic_out(n);
+            }
+        }
+        poll
+    }
+}
+
+impl AsyncWrite for CountedUpstreamStream {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let this = self.get_mut();
+        let poll = this.inner.as_mut().poll_write(cx, buf);
+        if let Poll::Ready(Ok(n)) = &poll {
+            if *n > 0 {
+                let n = *n as u64;
+                this.metrics.bytes_up.inc_by(n);
+                this.series.traffic_in(n);
+            }
+        }
+        poll
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        self.get_mut().inner.as_mut().poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        self.get_mut().inner.as_mut().poll_shutdown(cx)
+    }
 }
 
 struct IdleEntry {
@@ -1264,7 +1334,13 @@ where
         registry.security().auth_cfg.token.as_str(),
         route.client.proxy_bandwidth_limiter(&route.proxy_name),
     );
-    let (up_read, up_write) = tokio::io::split(upstream);
+    let metrics = registry.metrics();
+    let counted: BoxStream = Box::pin(CountedUpstreamStream {
+        inner: upstream,
+        series: metrics.proxy_series(&route.proxy_name, route.kind.label()),
+        metrics,
+    });
+    let (up_read, up_write) = tokio::io::split(counted);
     Ok(Some(Upstream {
         read: HttpIo::new(up_read),
         write: up_write,
@@ -1314,7 +1390,7 @@ where
 
         if !counted {
             registry.metrics().http_requests.inc();
-            _guard = ConnGuard::new(registry);
+            _guard = ConnGuard::for_proxy(registry, &route.proxy_name, route.kind.label());
             counted = true;
         }
 

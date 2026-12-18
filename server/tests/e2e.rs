@@ -4550,3 +4550,163 @@ async fn psf_全状态机枚举_不崩不挂不泄漏() {
         }
     }
 }
+
+/// Round 24：官方 frps v0.72.1 的 `frp_server_*` 业务指标必须同时在
+/// `webServer /metrics`（`enablePrometheus = true`）与 `metricsServer /metrics`
+/// 上以官方名称 / 标签 / 值暴露，同时保留旧的 `nfrp_*` 聚合指标。
+///
+/// 用真实 tcp 转发验证：`proxy_counts*` 来自在线代理表，`traffic_*` 与
+/// `connection_counts` 来自实际转发（负载字节与聚合 `nfrp_bytes_*` 一致）。
+#[tokio::test]
+async fn official_frp_server_prometheus_metrics_on_web_and_metrics_servers() {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+
+    async fn fetch(addr: SocketAddr, path: &str, cred: &str) -> Result<String, String> {
+        let mut s = TcpStream::connect(addr)
+            .await
+            .map_err(|e| format!("connect {addr}: {e}"))?;
+        let req = format!(
+            "GET {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Basic {cred}\r\nConnection: close\r\n\r\n"
+        );
+        s.write_all(req.as_bytes())
+            .await
+            .map_err(|e| format!("write: {e}"))?;
+        let mut resp = Vec::new();
+        s.read_to_end(&mut resp)
+            .await
+            .map_err(|e| format!("read: {e}"))?;
+        let text = String::from_utf8_lossy(&resp).into_owned();
+        if text.starts_with("HTTP/1.1 200") {
+            Ok(text)
+        } else {
+            Err(text)
+        }
+    }
+
+    let dport = free_port();
+    let msport = free_port();
+    let mut cfg = base_cfg();
+    cfg.dashboard_port = Some(dport);
+    cfg.dashboard_user = "admin".into();
+    cfg.dashboard_pwd = "s3cret".into();
+    cfg.enable_prometheus = true;
+    // metricsServer 与 webServer 同时开：两条 `/metrics` 路径必须同源。
+    cfg.metrics_server.port = msport;
+    cfg.metrics_server.user = "monitor".into();
+    cfg.metrics_server.password = "secret".into();
+    let (port, _registry) = start_server_with_registry(cfg).await;
+
+    let local = echo_service().await;
+    let (mut conn, run_id) = login(port, TOKEN, "alice").await;
+    let remote_port = free_port();
+    let resp = register_proxy(
+        &mut conn,
+        NewProxy {
+            proxy_name: "prom-echo".into(),
+            proxy_type: "tcp".into(),
+            remote_port,
+            ..Default::default()
+        },
+    )
+    .await;
+    assert!(resp.error.is_empty(), "代理注册失败：{}", resp.error);
+    assert_eq!(resp.proxy_name, "alice.prom-echo");
+    spawn_provider(conn, port, run_id, local);
+
+    let web = SocketAddr::from(([127, 0, 0, 1], dport));
+    let metrics = SocketAddr::from(([127, 0, 0, 1], msport));
+    let web_cred = STANDARD.encode("admin:s3cret");
+    let ms_cred = STANDARD.encode("monitor:secret");
+
+    // 先等在线代理出现在官方系列里（metricsServer 的监听也可能刚绑定）。
+    let body = {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let text = fetch(metrics, "/metrics", &ms_cred)
+                .await
+                .unwrap_or_default();
+            if text.contains("frp_server_proxy_counts{type=\"tcp\"} 1\n")
+                && text.contains(
+                    "frp_server_proxy_counts_detailed{name=\"alice.prom-echo\",type=\"tcp\"} 1\n",
+                )
+            {
+                break text;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "metricsServer /metrics 5s 内未暴露官方 proxy_counts：\n{text}"
+            );
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    };
+    assert!(body.contains("frp_server_client_counts 1\n"), "{body}");
+    // 旧指标必须仍在（向后兼容）。
+    assert!(body.contains("nfrp_clients_active 1\n"), "{body}");
+    assert!(body.contains("nfrp_proxies_active 1\n"), "{body}");
+    assert!(body.contains("# TYPE nfrp_conns_active gauge\n"), "{body}");
+
+    let payload = b"hello-prom-metrics";
+    assert_eq!(
+        roundtrip(SocketAddr::from(([127, 0, 0, 1], remote_port)), payload).await,
+        payload,
+        "tcp 转发必须仍然正常"
+    );
+    let len = payload.len();
+    let traffic_in =
+        format!("frp_server_traffic_in{{name=\"alice.prom-echo\",type=\"tcp\"}} {len}\n");
+    let traffic_out =
+        format!("frp_server_traffic_out{{name=\"alice.prom-echo\",type=\"tcp\"}} {len}\n");
+    let connection_zero =
+        "frp_server_connection_counts{name=\"alice.prom-echo\",type=\"tcp\"} 0\n".to_string();
+
+    for (which, addr, cred) in [
+        ("webServer", web, web_cred.as_str()),
+        ("metricsServer", metrics, ms_cred.as_str()),
+    ] {
+        let body = {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                let text = fetch(addr, "/metrics", cred).await.unwrap_or_default();
+                if text.contains(&traffic_in)
+                    && text.contains(&traffic_out)
+                    && text.contains(&connection_zero)
+                {
+                    break text;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "{which} /metrics 5s 内未等到官方 traffic/connection 序列：\n{text}"
+                );
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+        };
+        // 官方 HELP/TYPE 与标签顺序（Go client 按 label 名字典序）。
+        assert!(
+            body.contains("# TYPE frp_server_traffic_in counter\n"),
+            "{which}:\n{body}"
+        );
+        assert!(
+            body.contains("# TYPE frp_server_connection_counts gauge\n"),
+            "{which}:\n{body}"
+        );
+        assert!(
+            body.contains(
+                "frp_server_connection_counts{name=\"alice.prom-echo\",type=\"tcp\"} 0\n"
+            ),
+            "{which}:\n{body}"
+        );
+        // 官方 traffic 与旧聚合字节计数来自同一次转发，值必须一致。
+        assert!(body.contains(&traffic_in), "{which}:\n{body}");
+        assert!(body.contains(&traffic_out), "{which}:\n{body}");
+        assert!(
+            body.contains(&format!("nfrp_bytes_up_total {len}\n")),
+            "{which}:\n{body}"
+        );
+        assert!(
+            body.contains(&format!("nfrp_bytes_down_total {len}\n")),
+            "{which}:\n{body}"
+        );
+        // 官方 `traffic_in/out` 与旧 `bytes_up/down` 同口径且包含旧聚合名称。
+        assert!(body.contains("nfrp_uptime_seconds "), "{which}:\n{body}");
+    }
+}

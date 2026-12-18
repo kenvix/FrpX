@@ -522,6 +522,49 @@ impl Registry {
         self.observ.metrics()
     }
 
+    /// 当前真实在线的代理 `(name, type)` 标签（官方 Prometheus 指标用）。
+    ///
+    /// 不从 `proxies_active` 反推类型：直接读每个 `ClientState` 的代理表，
+    /// 因此即便旧 gauge 因异常路径出现偏差，官方 `frp_server_proxy_counts*`
+    /// 仍与 `/api/status` 里看到的代理列表一致。
+    pub fn active_proxy_labels(&self) -> Vec<observability::ProxyLabel> {
+        let clients: Vec<Arc<ClientState>> = self
+            .clients
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .cloned()
+            .collect();
+        let mut labels = Vec::new();
+        for client in clients {
+            for name in client.proxy_names() {
+                labels.push(observability::ProxyLabel {
+                    proxy_type: client.proxy_type(&name),
+                    name,
+                });
+            }
+        }
+        labels.sort_by(|a, b| {
+            a.name
+                .cmp(&b.name)
+                .then_with(|| a.proxy_type.cmp(&b.proxy_type))
+        });
+        labels
+    }
+
+    /// `/metrics` 用快照：在普通计数快照之上附带当前在线代理表。
+    ///
+    /// 抓取前把在线代理登记进按代理序列表（不改变计数），这样从未建立过连接
+    /// 的代理在在线期间也能被 `frp_server_proxy_counts*` 看到；关闭后序列保留
+    /// 为 0，与官方 GaugeVec 的行为一致。
+    pub fn metrics_snapshot(&self) -> observability::Snapshot {
+        let active = self.active_proxy_labels();
+        self.observ.remember_active_proxies(&active);
+        let mut snap = self.observ.snapshot();
+        snap.active_proxies = active;
+        snap
+    }
+
     /// 挂上 xtcp 牵线中心（只有配置了 `p2p_port` 时才调）。
     pub fn attach_p2p(&self, hub: Arc<P2PHub>) {
         *self.p2p.lock().unwrap_or_else(|e| e.into_inner()) = Some(hub);
