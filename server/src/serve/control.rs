@@ -273,6 +273,15 @@ fn fit_new_proxy_resp(mut resp: NewProxyResp, limit: usize) -> NewProxyResp {
             return resp;
         }
     }
+    // request_id 只是可选的关联优化：连缩短后的 error 都放不下时先丢掉它，
+    // 让回执仍能保持非空 error 的“失败”语义（客户端退回按名字 / FIFO 结算）。
+    resp.request_id.clear();
+    if let Some(end) = max_error_prefix_fitting(&resp, &full_error, limit) {
+        if !had_error || end > 0 {
+            resp.error = full_error[..end].to_string();
+            return resp;
+        }
+    }
     // 极端兜底：连非空 error 都放不下时，至少保证帧不超限且语义仍是失败。
     resp.error = "error".to_string();
     if !new_proxy_resp_fits(&resp, limit) {
@@ -994,6 +1003,17 @@ pub(super) async fn handle_control(
                     FrpMessage::NewProxy(mut m) => {
                         // 先归一化线上名，后续的指纹比对 / 回包都用同一个名字。
                         m.proxy_name = util::canonical_wire_name(&client.user, &m.proxy_name);
+                        // 可选请求关联 ID：只接受短的 ASCII 标识，避免客户端用超长
+                        // ID 把回执帧撑爆（超长 / 非法就当没带，客户端退回按名/FIFO）。
+                        if m.request_id.len() > 64
+                            || !m
+                                .request_id
+                                .bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+                        {
+                            m.request_id.clear();
+                        }
+                        let response_request_id = m.request_id.clone();
                         let wire_name = m.proxy_name.clone();
                         let sig = proxy_signature(&m);
                         // 插件改写前的客户端本地配置：注册成功后与生效 wire 一起
@@ -1032,6 +1052,7 @@ pub(super) async fn handle_control(
                             conn.send_msg(&FrpMessage::NewProxyResp(fit_new_proxy_resp(
                                 NewProxyResp {
                                     proxy_name: wire_name,
+                                    request_id: response_request_id,
                                     remote_addr,
                                     ..Default::default()
                                 },
@@ -2467,6 +2488,9 @@ async fn handle_new_proxy(
     peer: SocketAddr,
     sec: &Arc<crate::guard::SecurityContext>,
 ) -> Result<Option<NewProxy>> {
+    // 客户端可选关联 ID（`NewProxy.request_id`）：所有回执原样带回，客户端
+    // 据此把回执对回在途尝试；插件改写 `proxy_name` / 帧上限省略名字都不影响。
+    let request_id = m.request_id.clone();
     // 命名空间隔离：代理对外（注册表 / 工作连接 / 访问控制）用
     // `{user}.{name}` 这个全名。
     //
@@ -2502,6 +2526,7 @@ async fn handle_new_proxy(
                 warn!(proxy = %plugin_proxy_name, "HTTP 插件拒绝代理注册：{reason}");
                 let resp = NewProxyResp {
                     proxy_name: plugin_proxy_name.clone(),
+                    request_id: request_id.clone(),
                     error: new_proxy_error_to_client(cfg, &plugin_proxy_name, &reason),
                     ..Default::default()
                 };
@@ -2540,6 +2565,7 @@ async fn handle_new_proxy(
         warn!(proxy = %name, "代理注册被权限模型拒绝：{e:#}");
         let resp = NewProxyResp {
             proxy_name: name.clone(),
+            request_id: request_id.clone(),
             // 详细错误里往往带着"别人的代理名 / 端口占用"这类
             // 信息，detailedErrorsToClient = false 时必须脱敏。
             // 短句与官方 `handleNewProxy` 的 summary 逐字一致（长名截断）。
@@ -2665,6 +2691,7 @@ async fn handle_new_proxy(
             (
                 NewProxyResp {
                     proxy_name: name.clone(),
+                    request_id: request_id.clone(),
                     remote_addr,
                     ..Default::default()
                 },
@@ -2677,6 +2704,7 @@ async fn handle_new_proxy(
             (
                 NewProxyResp {
                     proxy_name: name.clone(),
+                    request_id: request_id.clone(),
                     // 同上：`detailedErrorsToClient = false` 时只回短句；
                     // 长名不重复进 error，避免回包超帧。
                     error: new_proxy_error_to_client(cfg, &name, &e.to_string()),
@@ -9579,5 +9607,71 @@ mod tests {
             "未开 HeartBeats 时空 Ping 必须放行：{pong:?}"
         );
         sess.close().await;
+    }
+
+    /// Round 23：`NewProxy.request_id` 在所有回执路径原样回显（客户端据此把
+    /// 插件改名 / 空 proxy_name 的回执精确对回在途尝试）；超长 / 非法 ID 被
+    /// 忽略以免撑爆回执帧。`fit_new_proxy_resp` 在省掉名字时尽量保留 ID，
+    /// 装不下时先丢 ID、仍保持非空 error 的失败语义。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn round23_new_proxy_resp_echoes_request_id_and_fit_keeps_failure_semantics() {
+        let cfg = test_cfg(None);
+        let registry = test_registry(&cfg);
+        let mut sess = spawn_admin_session(&cfg, &registry, "run-r23-req-id").await;
+        let _c = wait_registered(&registry, "run-r23-req-id").await;
+        let mut m = tcp_proxy("alice.rid", 0);
+        m.request_id = "nfrp-7".into();
+        let resp = sess.proxy(m).await;
+        assert_eq!(
+            resp.request_id, "nfrp-7",
+            "成功 NewProxyResp 必须回显 request_id"
+        );
+        assert!(resp.error.is_empty(), "{resp:?}");
+
+        let mut m2 = tcp_proxy("alice.rid2", 0);
+        m2.request_id = "x".repeat(100);
+        let resp2 = sess.proxy(m2).await;
+        assert_eq!(resp2.request_id, "", "超长 request_id 应被忽略");
+        assert!(resp2.error.is_empty(), "{resp2:?}");
+        sess.close().await;
+
+        let name = "x".repeat(100);
+        let resp = NewProxyResp {
+            proxy_name: name.clone(),
+            request_id: "nfrp-7".into(),
+            error: "new proxy [x] error".into(),
+            ..Default::default()
+        };
+        let name_only = serde_json::to_vec(&NewProxyResp {
+            proxy_name: name,
+            ..Default::default()
+        })
+        .unwrap()
+        .len();
+        let fitted = fit_new_proxy_resp(resp.clone(), name_only + 2);
+        assert!(
+            fitted.proxy_name.is_empty(),
+            "名字放不下时应省掉 proxy_name"
+        );
+        assert_eq!(
+            fitted.request_id, "nfrp-7",
+            "省掉名字后仍有空间，应保留 request_id 给客户端精确匹配"
+        );
+        assert!(!fitted.error.is_empty(), "失败回执的 error 必须非空");
+        assert!(serde_json::to_vec(&fitted).unwrap().len() <= name_only + 2);
+
+        let bare = serde_json::to_vec(&NewProxyResp {
+            error: "x".into(),
+            ..Default::default()
+        })
+        .unwrap()
+        .len();
+        let fitted = fit_new_proxy_resp(resp, bare);
+        assert!(
+            fitted.request_id.is_empty(),
+            "连非空 error 都放不下时先丢可选的 request_id"
+        );
+        assert!(!fitted.error.is_empty(), "丢 ID 后仍必须保持失败语义");
+        assert!(serde_json::to_vec(&fitted).unwrap().len() <= bare);
     }
 }

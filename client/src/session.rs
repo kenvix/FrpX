@@ -108,7 +108,7 @@ impl Drop for P2PTunnelSessionGuard {
 /// 把服务端下发的**线上全名**翻译回本地配置里的原始代理名，并取出配置。
 ///
 /// 命名契约（与官方 frp 一致，别改）：
-/// - 客户端 `NewProxy.proxy_name` 发的是**线上全名** `{user}.{name}`（见 [`NewProxy::from_config`]）；
+/// - 客户端 `NewProxy.proxy_name` 发的是**线上全名** `{user}.{name}`（见 `NewProxy::from_config`）；
 /// - 服务端回显（`NewProxyResp`）与主动下发（`StartWorkConn`、`NatHoleClient`）
 ///   用的**也是同一个全名**；
 /// - 而本地映射表 [`run_session`] 里是按配置里的**原始 `name`** 建的。
@@ -122,8 +122,8 @@ pub(crate) fn resolve_uploaded_proxy(
     wire_name: &str,
     proxies: &registry::ProxyTable,
 ) -> Option<(String, Arc<ProxyConfig>)> {
-    let raw = util::strip_user_prefix(user, wire_name).to_string();
-    proxies.get(&raw).map(|p| (raw, p))
+    // 先按服务端确认的插件改写别名匹配，再退回剥 `{user}.` 前缀的旧规则。
+    proxies.resolve_uploaded(user, wire_name)
 }
 
 /// 取本次连接要用的登录凭证。
@@ -433,13 +433,17 @@ fn health_changes(
 }
 
 /// 一次尚未收到 `NewProxyResp` 的 `NewProxy` 尝试。
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct ProxyAttempt {
     /// 尝试 ID（单调递增，仅用于日志 / 区分同一代理名的多次在途尝试）。
     id: u64,
     /// 发出该尝试时该名字的世代。`ServerCmd(add_proxy)` 成功替换同名代理时
     /// 递增；旧世代的回执（尤其失败回执）不能再影响替换后的新代理。
     epoch: u64,
+    /// 本次尝试对应的**本地**代理名（配置里的原始 `name`）。
+    local_name: String,
+    /// 随 `NewProxy.request_id` 发出去的关联 ID（服务端原样回显）。
+    request_id: String,
 }
 
 /// 收到一条 `NewProxyResp` 后对在途尝试的结算结果。
@@ -452,34 +456,68 @@ pub(crate) struct AttemptOutcome {
     pub(crate) has_newer: bool,
 }
 
-/// 按代理名记的 `NewProxy` 尝试账本。
+/// 一条 `NewProxyResp` 的匹配结果。
 ///
-/// `NewProxyResp` 只有代理名、没有请求 ID；服务端在同一条控制连接上按顺序
-/// 处理 `NewProxy` 并逐个回包，所以同名尝试可以用 FIFO 匹配：收到回执时弹出
-/// 最早的那次尝试。`ServerCmd(add_proxy)` 成功替换同名代理时递增该名字的
-/// 世代，使替换发生前仍在途的旧尝试被识别为过期 —— 旧配置的失败回执不能
-/// 把面板刚加好、服务端已直接注册的健康新代理从 `registered` 中删掉，
-/// 否则 `ResumeCommit` 漏报它，服务端对账会把这个健康替换回收掉。
+/// `local_name` 是这条回执**归属的本地代理**：优先来自匹配到的在途尝试
+/// （插件改名 / 回显名为空也能对回原请求），没有匹配时退回"剥前缀后的回显名"。
+/// `wire_name` 是服务端回显的最终线上全名（回显为空时为 `None`）。
+#[derive(Debug, Clone, Default)]
+pub(crate) struct MatchedNewProxyResp {
+    pub(crate) outcome: Option<AttemptOutcome>,
+    pub(crate) local_name: String,
+    pub(crate) wire_name: Option<String>,
+}
+
+/// `NewProxy` 在途尝试账本。
+///
+/// 三个关联层次：
+/// 1. **request_id**：客户端在 `NewProxy.request_id` 里带一个本次控制连接内
+///    唯一的 ID，NFRP 服务端原样回显到 `NewProxyResp.request_id`。这是最可靠
+///    的关联，插件改名 / 失败回执省略 `proxy_name` 都不受影响；
+/// 2. **回显名**：旧服务端（或官方 frps）不回显 request_id 时，按回显名找同名
+///    的最早在途尝试；
+/// 3. **全局 FIFO**：连名字也没有（近帧上限的失败回执省略 `proxy_name`）或
+///    名字被插件改写后对不上任何本地名时，按发送顺序弹出最早的在途尝试。
+///    服务端在一条控制连接上按顺序处理 `NewProxy` 并逐条回包，这个顺序就是
+///    回执的归属。
+///
+/// `ServerCmd(add_proxy)` 成功替换同名代理时递增该名字的世代，使替换发生前
+/// 仍在途的旧尝试被识别为过期 —— 旧配置的失败回执不能把面板刚加好、服务端
+/// 已直接注册的健康新代理从 `registered` 中删掉，否则 `ResumeCommit` 漏报它，
+/// 服务端对账会把这个健康替换回收掉。
 #[derive(Default)]
 pub(crate) struct ProxyAttempts {
     next_id: u64,
     /// `代理名 -> 当前世代`；没有记录 = 世代 0，从未被 `ServerCmd` 替换。
     epochs: HashMap<String, u64>,
-    /// `代理名 -> 尚未收到回执的尝试（FIFO）`。
-    outstanding: HashMap<String, VecDeque<ProxyAttempt>>,
+    /// 全部在途尝试，按 `NewProxy` 发送顺序排（跨代理名全局 FIFO）。
+    outstanding: VecDeque<ProxyAttempt>,
+    /// 最近被 Web 新增超时 / 失败撤回的尝试名及次数：迟到回执对不上任何在途
+    /// 尝试时，不能把它错配给队首的别的代理。
+    abandoned: HashMap<String, u64>,
 }
 
 impl ProxyAttempts {
     /// 发出 `NewProxy` 前登记一次尝试，返回尝试 ID。
+    ///
+    /// 对应的 `NewProxy.request_id` 用 [`Self::request_id_for`] 取。
     pub(crate) fn begin(&mut self, name: &str) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
         let epoch = *self.epochs.get(name).unwrap_or(&0);
-        self.outstanding
-            .entry(name.to_string())
-            .or_default()
-            .push_back(ProxyAttempt { id, epoch });
+        let attempt = ProxyAttempt {
+            id,
+            epoch,
+            local_name: name.to_string(),
+            request_id: Self::request_id_for(id),
+        };
+        self.outstanding.push_back(attempt);
         id
+    }
+
+    /// 尝试 ID 对应的线上 `request_id`（写入 `NewProxy.request_id`）。
+    pub(crate) fn request_id_for(id: u64) -> String {
+        format!("nfrp-{id}")
     }
 
     /// `ServerCmd(add_proxy)` 成功替换同名代理：该名字此前发出的尝试全部
@@ -488,25 +526,114 @@ impl ProxyAttempts {
         *self.epochs.entry(name.to_string()).or_insert(0) += 1;
     }
 
-    /// 收到某名字的 `NewProxyResp`：弹出最早的在途尝试并结算。
-    ///
-    /// `None` 表示没有对应的在途尝试（对端多发 / 没有记录），调用方按旧行为
-    /// 保守处理。
-    pub(crate) fn finish(&mut self, name: &str) -> Option<AttemptOutcome> {
-        let (attempt, has_newer, empty) = {
-            let q = self.outstanding.get_mut(name)?;
-            let attempt = q.pop_front()?;
-            (attempt, !q.is_empty(), q.is_empty())
-        };
-        if empty {
-            self.outstanding.remove(name);
-        }
-        let current_epoch = *self.epochs.get(name).unwrap_or(&0);
-        Some(AttemptOutcome {
+    fn outcome_for(&self, attempt: &ProxyAttempt) -> AttemptOutcome {
+        let current_epoch = *self.epochs.get(&attempt.local_name).unwrap_or(&0);
+        let has_newer = self
+            .outstanding
+            .iter()
+            .any(|a| a.local_name == attempt.local_name);
+        AttemptOutcome {
             id: attempt.id,
             stale: attempt.epoch != current_epoch,
             has_newer,
-        })
+        }
+    }
+
+    /// 收到一条 `NewProxyResp`，按 request_id → 回显名 → 全局 FIFO 的顺序
+    /// 找到归属尝试并结算。
+    ///
+    /// `wire_user` 只用于旧对端的回显名剥前缀。没有对应在途尝试时返回
+    /// `outcome: None`，`local_name` 为剥前缀后的回显名（可能为空）。
+    pub(crate) fn match_response(
+        &mut self,
+        r: &NewProxyResp,
+        wire_user: &str,
+    ) -> MatchedNewProxyResp {
+        let wire_name = (!r.proxy_name.is_empty()).then(|| r.proxy_name.clone());
+        let echoed = util::strip_user_prefix(wire_user, &r.proxy_name).to_string();
+
+        // 1) 请求 ID 精确匹配。带了 ID 却查不到（例如 Web 新增已超时撤回、
+        //    或来自旧连接的迟到回执）时，不能再按名字 / FIFO 去消费别的在途
+        //    尝试 —— 那些尝试会收到各自带 ID 的回执。
+        if !r.request_id.is_empty() {
+            if let Some(pos) = self
+                .outstanding
+                .iter()
+                .position(|a| a.request_id == r.request_id)
+            {
+                let attempt = self.outstanding.remove(pos).expect("position 有效");
+                let outcome = self.outcome_for(&attempt);
+                return MatchedNewProxyResp {
+                    outcome: Some(outcome),
+                    local_name: attempt.local_name,
+                    wire_name,
+                };
+            }
+            return MatchedNewProxyResp {
+                outcome: None,
+                local_name: echoed,
+                wire_name,
+            };
+        }
+
+        // 2) 旧对端：回显名命中同名在途尝试（同名多条按发送顺序）。
+        if !echoed.is_empty() {
+            if let Some(pos) = self.outstanding.iter().position(|a| a.local_name == echoed) {
+                let attempt = self.outstanding.remove(pos).expect("position 有效");
+                let outcome = self.outcome_for(&attempt);
+                return MatchedNewProxyResp {
+                    outcome: Some(outcome),
+                    local_name: attempt.local_name,
+                    wire_name,
+                };
+            }
+            // 已被 Web 新增撤回的尝试的迟到回执：只按回显名归属，不动 FIFO。
+            if let Some(count) = self.abandoned.get_mut(&echoed) {
+                if *count > 1 {
+                    *count -= 1;
+                } else {
+                    self.abandoned.remove(&echoed);
+                }
+                return MatchedNewProxyResp {
+                    outcome: None,
+                    local_name: echoed,
+                    wire_name,
+                };
+            }
+        }
+
+        // 3) 回显名为空（近帧上限的失败回执）：按发送顺序取最早的在途尝试。
+        //
+        // 4) 回显名非空却对不上任何在途尝试：
+        //    * 成功回执：几乎只可能是插件改写了名字（旧服务端不回显 request_id
+        //      时），按全局 FIFO 归给最早的在途尝试；
+        //    * 失败回执：也可能是别的代理的并发 / 迟到失败回执（例如 Web 新增
+        //      等待期间别的代理的健康恢复失败）。把它错配到队首尝试会让真正
+        //      的新增误判失败；这里保持 `outcome=None`，只按回显名处理。新服务端
+        //      回显 request_id 时改名失败已在上面的精确匹配里结算。
+        if echoed.is_empty() || r.error.is_empty() {
+            if let Some(attempt) = self.outstanding.pop_front() {
+                let outcome = self.outcome_for(&attempt);
+                return MatchedNewProxyResp {
+                    outcome: Some(outcome),
+                    local_name: attempt.local_name,
+                    wire_name,
+                };
+            }
+        }
+        MatchedNewProxyResp {
+            outcome: None,
+            local_name: echoed,
+            wire_name,
+        }
+    }
+
+    /// 按名字结算最早的未回执尝试（仅测试 / 纯逻辑兼容用）。
+    #[cfg(test)]
+    pub(crate) fn finish(&mut self, name: &str) -> Option<AttemptOutcome> {
+        let pos = self.outstanding.iter().position(|a| a.local_name == name)?;
+        let attempt = self.outstanding.remove(pos).expect("position 有效");
+        Some(self.outcome_for(&attempt))
     }
 
     /// 撤回一次**还没有收到回执**的尝试（Web 新增在发送失败 / 超时后放弃）。
@@ -514,14 +641,32 @@ impl ProxyAttempts {
     /// 不撤回的话，账本里会留着一条永远不会被结算的尝试，之后同名的新
     /// `NewProxyResp` 会错配到它并把真正的新尝试误判为更晚一代。
     pub(crate) fn abandon(&mut self, name: &str, id: u64) {
-        if let Some(q) = self.outstanding.get_mut(name) {
-            if let Some(pos) = q.iter().position(|a| a.id == id) {
-                q.remove(pos);
-            }
-            if q.is_empty() {
-                self.outstanding.remove(name);
-            }
+        if let Some(pos) = self.outstanding.iter().position(|a| a.id == id) {
+            self.outstanding.remove(pos);
+            *self.abandoned.entry(name.to_string()).or_insert(0) += 1;
         }
+    }
+}
+
+/// 给 `NewProxy` 盖上本次尝试的 `request_id`，但只在加完仍能放进当前线协议
+/// 的单条消息上限时。
+///
+/// 贴近帧上限的长名原本就占满整帧（v1 `udp_large` 66,060 / v2 65,536）；
+/// 再塞一个可选 ID 会把原本合法的请求顶出上限（v1 本地报错 / v2 帧超限）。
+/// 这种情况下放弃 ID，回执退回按回显名 / 全局 FIFO 匹配。
+pub(crate) fn stamp_request_id(conn: &FrpConn, msg: &mut NewProxy, id: u64) {
+    msg.request_id = ProxyAttempts::request_id_for(id);
+    let limit = match conn.version() {
+        nfrp_common::frp::WireVersion::V2 => {
+            nfrp_common::frp::wire::MAX_FRAME_PAYLOAD.saturating_sub(2)
+        }
+        nfrp_common::frp::WireVersion::V1 => conn.v1_max_msg_len().max(0) as usize,
+    };
+    let fits = FrpMessage::NewProxy(msg.clone())
+        .encode_body()
+        .is_ok_and(|body| body.len() <= limit);
+    if !fits {
+        msg.request_id.clear();
     }
 }
 
@@ -542,24 +687,32 @@ async fn apply_health_changes(
     hub: Option<&Arc<web::Hub>>,
     last_health: &mut health::HealthSnapshot,
     next_health: health::HealthSnapshot,
+    attempts: &mut ProxyAttempts,
 ) -> Result<(Vec<String>, Vec<String>)> {
     let (register, close) = health_changes(last_health, &next_health, proxies);
     *last_health = next_health;
     let wire_user = cfg.wire_user();
     for name in &close {
-        let wire_name = util::add_user_prefix(&wire_user, name);
+        // 插件改写过的代理要用服务端确认过的线上名注销，否则关不掉真实注册。
+        let wire_name = proxies.wire_name(name, &wire_user);
         info!(proxy = %name, "健康检查未通过：向服务端注销代理（CloseProxy）");
         conn.send_msg(&FrpMessage::CloseProxy(CloseProxy {
             proxy_name: wire_name,
         }))
         .await?;
+        proxies.clear_wire_alias(name);
         if let Some(h) = hub {
             h.note_proxy_err(name, "健康检查未通过，已向服务端注销");
         }
     }
     for name in &register {
         let Some(p) = proxies.get(name) else { continue };
-        let msg = effective_new_proxy(&p, cfg);
+        let mut msg = effective_new_proxy(&p, cfg);
+        // 先登记在途尝试，再把它的 request_id 带进 NewProxy；回执到达时按
+        // ID / FIFO 结算到这次尝试（插件改名 / 回显名为空也能对上）。
+        let id = attempts.begin(name);
+        stamp_request_id(conn, &mut msg, id);
+        proxies.clear_wire_alias(name);
         info!(proxy = %name, "健康检查恢复：重新向服务端注册代理（NewProxy）");
         conn.send_msg(&FrpMessage::NewProxy(msg)).await?;
     }
@@ -585,50 +738,111 @@ fn resume_commit_names(
         .list()
         .into_iter()
         .filter(|p| registered.contains(&p.name) && health.is_healthy(&p.name))
-        .map(|p| NewProxy::from_config(&p, user).proxy_name)
+        // 插件改写过的名字：续传对账必须报服务端实际持有的线上名。
+        .map(|p| proxies.wire_name(&p.name, user))
         .collect();
     // 集合语义与顺序无关；排序让线上名单 / 日志 / 测试断言稳定。
     names.sort();
     names
 }
 
-/// 统一处理一条 `NewProxyResp`（首轮注册 / 健康恢复重注册共用）。
+/// 统一处理一条已经归属到本地代理 `local` 的 `NewProxyResp`
+/// （首轮注册 / 健康恢复重注册共用）。
 fn note_new_proxy_resp(
+    local: &str,
+    wire_name: Option<&str>,
     r: &NewProxyResp,
-    cfg: &ClientConfig,
     proxies: &registry::ProxyTable,
     health: &health::Monitor,
     hub: Option<&Arc<web::Hub>>,
 ) {
-    let wire_user = cfg.wire_user();
-    let raw = util::strip_user_prefix(&wire_user, &r.proxy_name).to_string();
-    let local = resolve_uploaded_proxy(&wire_user, &r.proxy_name, proxies)
-        .map(|(_, p)| p.local_addr.clone())
+    let wire = wire_name.unwrap_or(r.proxy_name.as_str());
+    let local_addr = proxies
+        .get(local)
+        .map(|p| p.local_addr.clone())
         .unwrap_or_else(|| "?".to_string());
     if !r.error.is_empty() {
-        error!(proxy = %raw, "代理注册失败：{}", r.error);
+        error!(proxy = %local, wire = %wire, "代理注册失败：{}", r.error);
         if let Some(h) = hub {
-            h.note_proxy_err(&raw, &r.error);
+            h.note_proxy_err(local, &r.error);
         }
         return;
     }
     // 恢复注册的响应到达前健康可能又翻转了：此时 CloseProxy 已经发出，
     // 面板不能还显示「已注册」。
-    if health.is_healthy(&raw) {
-        info!(proxy = %raw, remote = %r.remote_addr, local, "代理注册成功");
+    if health.is_healthy(local) {
+        info!(proxy = %local, wire = %wire, remote = %r.remote_addr, local = %local_addr, "代理注册成功");
         if let Some(h) = hub {
-            h.note_proxy_ok(&raw);
+            h.note_proxy_ok(local);
         }
     } else {
         warn!(
-            proxy = %raw,
+            proxy = %local,
+            wire = %wire,
             remote = %r.remote_addr,
             "代理注册成功，但健康检查已失败（已发送 CloseProxy）"
         );
         if let Some(h) = hub {
-            h.note_proxy_err(&raw, "健康检查未通过，已向服务端注销");
+            h.note_proxy_err(local, "健康检查未通过，已向服务端注销");
         }
     }
+}
+
+/// 处理一条已经匹配到具体本地代理（`local`）与最终线上名（`wire_name`）的
+/// `NewProxyResp`。返回服务端是否确实持有**本地仍然存在**的这条代理。
+///
+/// 服务端可能因为 HTTP 插件改写了 `proxy_name`，也可能在近帧上限的失败回执
+/// 里省略 `proxy_name`。所以这里一律用 `local` 查本地表 / 记健康状态，并把
+/// 服务端回显的最终线上名登记成别名，供 `StartWorkConn` / `NatHoleClient` /
+/// `CloseProxy` / `ResumeCommit` 使用。
+async fn handle_new_proxy_resp_for(
+    local: &str,
+    wire_name: Option<&str>,
+    r: &NewProxyResp,
+    cfg: &ClientConfig,
+    proxies: &registry::ProxyTable,
+    health: &health::Monitor,
+    hub: Option<&Arc<web::Hub>>,
+    conn: &mut FrpConn,
+) -> Result<bool> {
+    let wire_user = cfg.wire_user();
+    let wire_for_close = wire_name
+        .filter(|w| !w.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| proxies.wire_name(local, &wire_user));
+    if r.error.is_empty() && proxies.get(local).is_none() {
+        warn!(
+            proxy = %local,
+            wire = %wire_for_close,
+            "收到已删除代理的注册成功回执：向服务端补发 CloseProxy 注销迟到的注册"
+        );
+        conn.send_msg(&FrpMessage::CloseProxy(CloseProxy {
+            proxy_name: wire_for_close,
+        }))
+        .await?;
+        proxies.clear_wire_alias(local);
+        if let Some(h) = hub {
+            h.note_proxy_err(local, "代理已被删除，已向服务端注销迟到的注册");
+        }
+        return Ok(false);
+    }
+    if r.error.is_empty() {
+        // 成功回执里的回显名就是服务端最终生效的线上名（插件改写后）。
+        // 只在与本地原名不同时记别名；普通响应清掉可能残留的旧别名。
+        let renamed = wire_name
+            .is_some_and(|w| !w.is_empty() && util::strip_user_prefix(&wire_user, w) != local);
+        if renamed {
+            if let Some(w) = wire_name {
+                proxies.set_wire_alias(local, w);
+            }
+        } else {
+            proxies.clear_wire_alias(local);
+        }
+    } else {
+        proxies.clear_wire_alias(local);
+    }
+    note_new_proxy_resp(local, wire_name, r, proxies, health, hub);
+    Ok(r.error.is_empty() && health.is_healthy(local))
 }
 
 /// 处理一条 `NewProxyResp`，返回服务端是否确实持有**本地仍然存在**的这条
@@ -642,6 +856,7 @@ fn note_new_proxy_resp(
 ///
 /// 因此成功回执到达后必须回查本地表：代理不在了就立刻补发 `CloseProxy`
 /// 注销服务端那份注册。
+#[allow(dead_code)] // 只在单测里直接调用；路径统一走 handle_new_proxy_resp_for
 pub(crate) async fn handle_new_proxy_resp(
     r: &NewProxyResp,
     cfg: &ClientConfig,
@@ -651,27 +866,11 @@ pub(crate) async fn handle_new_proxy_resp(
     conn: &mut FrpConn,
 ) -> Result<bool> {
     let wire_user = cfg.wire_user();
-    let raw = util::strip_user_prefix(&wire_user, &r.proxy_name).to_string();
-    if r.error.is_empty() && proxies.get(&raw).is_none() {
-        // 用服务端回显的线上全名去关；`canonical_wire_name` 对带不带前缀的
-        // 回显都幂等，避免剥过前缀后再补一层导致的错名。
-        let wire_name = util::canonical_wire_name(&wire_user, &r.proxy_name);
-        warn!(
-            proxy = %raw,
-            wire = %wire_name,
-            "收到已删除代理的注册成功回执：向服务端补发 CloseProxy 注销迟到的注册"
-        );
-        conn.send_msg(&FrpMessage::CloseProxy(CloseProxy {
-            proxy_name: wire_name,
-        }))
-        .await?;
-        if let Some(h) = hub {
-            h.note_proxy_err(&raw, "代理已被删除，已向服务端注销迟到的注册");
-        }
-        return Ok(false);
-    }
-    note_new_proxy_resp(r, cfg, proxies, health, hub);
-    Ok(r.error.is_empty() && health.is_healthy(&raw))
+    let local = resolve_uploaded_proxy(&wire_user, &r.proxy_name, proxies)
+        .map(|(name, _)| name)
+        .unwrap_or_else(|| util::strip_user_prefix(&wire_user, &r.proxy_name).to_string());
+    let wire_name = (!r.proxy_name.is_empty()).then_some(r.proxy_name.as_str());
+    handle_new_proxy_resp_for(&local, wire_name, r, cfg, proxies, health, hub, conn).await
 }
 
 /// 结算并路由一条**不属于当前 Web 新增尝试**的 `NewProxyResp`。
@@ -682,24 +881,34 @@ pub(crate) async fn handle_new_proxy_resp(
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn route_new_proxy_resp(
     r: &NewProxyResp,
-    raw: &str,
-    outcome: Option<AttemptOutcome>,
+    matched: &MatchedNewProxyResp,
     cfg: &ClientConfig,
     proxies: &registry::ProxyTable,
     health: &health::Monitor,
     hub: Option<&Arc<web::Hub>>,
     conn: &mut FrpConn,
 ) -> Result<bool> {
-    if outcome.is_some_and(|o| o.stale) && !r.error.is_empty() {
+    if matched.outcome.is_some_and(|o| o.stale) && !r.error.is_empty() {
         debug!(
-            proxy = %raw,
-            attempt = outcome.map(|o| o.id).unwrap_or(0),
+            proxy = %matched.local_name,
+            wire = %matched.wire_name.as_deref().unwrap_or(""),
+            attempt = matched.outcome.map(|o| o.id).unwrap_or(0),
             error = %r.error,
             "忽略已被同名面板替换的旧 NewProxyResp 失败回执"
         );
         return Ok(false);
     }
-    handle_new_proxy_resp(r, cfg, proxies, health, hub, conn).await
+    handle_new_proxy_resp_for(
+        &matched.local_name,
+        matched.wire_name.as_deref(),
+        r,
+        cfg,
+        proxies,
+        health,
+        hub,
+        conn,
+    )
+    .await
 }
 
 /// 把一条 `ServerCmd` 的执行结果同步到会话状态。
@@ -739,6 +948,9 @@ pub(crate) async fn settle_server_cmd(
     match resp {
         Ok(ServerCmdOutcome::Added(name)) => {
             attempts.replace(name);
+            // 面板新增的线上名以命令里的 `ProxyConfig.name` 为准（服务端对
+            // 插件改写会重置回原名），清掉可能残留的旧别名。
+            proxies.clear_wire_alias(name);
             match proxies.get(name) {
                 Some(p) => health.reset(&p),
                 None => health.remove(name),
@@ -764,6 +976,7 @@ pub(crate) async fn settle_server_cmd(
             // （幂等），被关掉时正好补回，避免“本地显示旧配置已恢复且健康、
             // 服务端却没有旧监听器”的静默断流。
             attempts.replace(name);
+            proxies.clear_wire_alias(name);
             let health_observed_replacement = last_health.contains_key(name);
             let restored = proxies.get(name);
             match &restored {
@@ -777,9 +990,10 @@ pub(crate) async fn settle_server_cmd(
                         proxy = %name,
                         "回滚恢复旧配置：替换配置的健康探测可能已关闭旧注册，补发 NewProxy 重新注册"
                     );
-                    conn.send_msg(&FrpMessage::NewProxy(effective_new_proxy(p, cfg)))
-                        .await?;
-                    attempts.begin(name);
+                    let mut msg = effective_new_proxy(p, cfg);
+                    let id = attempts.begin(name);
+                    stamp_request_id(conn, &mut msg, id);
+                    conn.send_msg(&FrpMessage::NewProxy(msg)).await?;
                     re_registered.push(name.clone());
                 }
             }
@@ -796,12 +1010,13 @@ pub(crate) async fn settle_server_cmd(
             if let Some(h) = hub {
                 h.forget_proxy(name);
             }
-            let wire_name = util::add_user_prefix(&cfg.wire_user(), name);
+            let wire_name = proxies.wire_name(name, &cfg.wire_user());
             debug!(proxy = %name, wire = %wire_name, "面板删除 / 回滚：补发幂等 CloseProxy");
             conn.send_msg(&FrpMessage::CloseProxy(CloseProxy {
                 proxy_name: wire_name,
             }))
             .await?;
+            proxies.clear_wire_alias(name);
         }
         // 回滚针对的旧新增已被更晚的新增替换（或已删除）：当前条目保持不动，
         // 健康状态 / 在途尝试也不要再动；更不能补 CloseProxy 把新条目关掉。
@@ -1078,9 +1293,10 @@ pub(crate) async fn run_session(deps: SessionDeps) -> Result<()> {
         // 代理级字段是 NFRP 的扩展（允许单条代理单独开），两者取或。
         // 服务端就是按这个字段决定要不要解密/解压的，漏传会导致"客户端加密、
         // 服务端明文透传"—— 用户看到的是能连上但数据全乱。
-        let msg = effective_new_proxy(p, &cfg);
+        let mut msg = effective_new_proxy(p, &cfg);
+        let id = attempts.begin(&p.name);
+        stamp_request_id(&conn, &mut msg, id);
         conn.send_msg(&FrpMessage::NewProxy(msg)).await?;
-        attempts.begin(&p.name);
         pending.insert(p.name.clone());
     }
 
@@ -1178,13 +1394,11 @@ pub(crate) async fn run_session(deps: SessionDeps) -> Result<()> {
                     hub.as_ref(),
                     &mut last_health,
                     next,
+                    &mut attempts,
                 )
                 .await?;
                 for name in closed {
                     registered.remove(&name);
-                }
-                for name in &reg {
-                    attempts.begin(name);
                 }
                 pending.extend(reg);
                 reply_deadline = Some(tokio::time::Instant::now() + reply_timeout);
@@ -1210,13 +1424,14 @@ pub(crate) async fn run_session(deps: SessionDeps) -> Result<()> {
         };
         match msg {
             Some(FrpMessage::NewProxyResp(r)) => {
-                let raw = util::strip_user_prefix(&cfg.wire_user(), &r.proxy_name).to_string();
-                let outcome = attempts.finish(&raw);
+                let matched = attempts.match_response(&r, &cfg.wire_user());
+                let raw = matched.local_name.clone();
+                let outcome = matched.outcome;
                 let stale = outcome.is_some_and(|o| o.stale);
                 let has_newer = outcome.is_some_and(|o| o.has_newer);
                 // 同一名字可能有多条在途 `NewProxy`（健康反复翻转 / 面板替换）：
                 // 只有最后一条也收到回执后才能把名字从 `pending` 移除。
-                if !has_newer {
+                if !has_newer && !raw.is_empty() {
                     pending.remove(&raw);
                 }
                 // 只有服务端明确确认成功、本地代理仍在、且此刻仍然健康，
@@ -1225,8 +1440,7 @@ pub(crate) async fn run_session(deps: SessionDeps) -> Result<()> {
                 // `CloseProxy`，不要把它当成本次持有的注册。
                 let held = route_new_proxy_resp(
                     &r,
-                    &raw,
-                    outcome,
+                    &matched,
                     &cfg,
                     &proxies,
                     &health,
@@ -1235,11 +1449,16 @@ pub(crate) async fn run_session(deps: SessionDeps) -> Result<()> {
                 )
                 .await?;
                 if held {
-                    registered.insert(raw);
-                } else if (!stale && !has_newer) || proxies.get(&raw).is_none() {
+                    if !raw.is_empty() {
+                        registered.insert(raw);
+                    }
+                } else if (!stale && !has_newer) || (!raw.is_empty() && proxies.get(&raw).is_none())
+                {
                     // 若还有更晚的在途尝试，先别清 `registered`：等那条回执
                     // 落地时再按它的成败决定（避免中间态误删）。
-                    registered.remove(&raw);
+                    if !raw.is_empty() {
+                        registered.remove(&raw);
+                    }
                 }
             }
             Some(FrpMessage::ReqWorkConn) => {
@@ -1446,15 +1665,13 @@ pub(crate) async fn run_session(deps: SessionDeps) -> Result<()> {
                     }
                     // 健康恢复后补发的 NewProxy，或其它重注册路径的响应。
                     FrpMessage::NewProxyResp(r) => {
-                        let raw = util::strip_user_prefix(&cfg.wire_user(), &r.proxy_name).to_string();
-                        let outcome = attempts.finish(&raw);
+                        let matched = attempts.match_response(&r, &cfg.wire_user());
                         // 同样回查本地表：健康恢复后发出的 NewProxy 在回执到达前
                         // 也可能被面板删掉，迟到的成功回执必须补 CloseProxy。
                         // 面板替换后的旧失败回执由 helper 识别并忽略。
                         let _ = route_new_proxy_resp(
                             &r,
-                            &raw,
-                            outcome,
+                            &matched,
                             &cfg,
                             &proxies,
                             &health,
@@ -1550,13 +1767,10 @@ pub(crate) async fn run_session(deps: SessionDeps) -> Result<()> {
                     hub.as_ref(),
                     &mut last_health,
                     next,
+                    &mut attempts,
                 )
                 .await?;
-                // 健康恢复会补发 `NewProxy`：登记在途尝试，供之后识别
-                // “已被面板替换的旧回执”。
-                for name in reg {
-                    attempts.begin(&name);
-                }
+                let _ = reg;
             }
             _ = ticker.tick() => {
                 let ts = util::now_unix_secs() as i64;
@@ -1694,6 +1908,7 @@ mod tests {
             proxy_name: "alice@example.com.oidc-tcp".into(),
             remote_addr: "127.0.0.1:7000".into(),
             error: String::new(),
+            ..Default::default()
         };
         let kept = handle_new_proxy_resp(&resp, &cfg, &proxies, &health, None, &mut conn)
             .await
@@ -1966,6 +2181,7 @@ mod tests {
                             proxy_name: np.proxy_name.clone(),
                             remote_addr: "127.0.0.1:6200".into(),
                             error: String::new(),
+                            ..Default::default()
                         },
                     ))
                     .await
@@ -2133,6 +2349,7 @@ mod tests {
                                     proxy_name: np.proxy_name.clone(),
                                     remote_addr: "127.0.0.1:6200".into(),
                                     error: String::new(),
+                                    ..Default::default()
                                 },
                             ))
                             .await
@@ -2323,6 +2540,7 @@ mod tests {
                                         proxy_name: "alice.initial".into(),
                                         remote_addr: "127.0.0.1:6200".into(),
                                         error: String::new(),
+                                        ..Default::default()
                                     },
                                 ))
                                 .await
@@ -2454,6 +2672,7 @@ mod tests {
                     proxy_name: wire.to_string(),
                     remote_addr: "127.0.0.1:6200".into(),
                     error: String::new(),
+                    ..Default::default()
                 }))
                 .await
                 .expect("回 NewProxyResp");
@@ -2713,6 +2932,7 @@ mod tests {
                                     proxy_name: "alice.initial".into(),
                                     remote_addr: "127.0.0.1:6200".into(),
                                     error: String::new(),
+                                    ..Default::default()
                                 }))
                                 .await
                                 .expect("回初始 NewProxyResp");
@@ -2892,6 +3112,7 @@ mod tests {
                                     proxy_name: "alice.victim".into(),
                                     remote_addr: "127.0.0.1:6200".into(),
                                     error: String::new(),
+                                    ..Default::default()
                                 }))
                                 .await
                                 .expect("回迟到的 NewProxyResp");
@@ -3050,6 +3271,7 @@ mod tests {
                                     proxy_name: np.proxy_name.clone(),
                                     remote_addr: "127.0.0.1:6200".into(),
                                     error: String::new(),
+                                    ..Default::default()
                                 }))
                                 .await
                                 .expect("回 NewProxyResp");
@@ -3281,6 +3503,7 @@ mod tests {
                                     proxy_name: "alice.initial".into(),
                                     remote_addr: "127.0.0.1:6200".into(),
                                     error: String::new(),
+                                    ..Default::default()
                                 }))
                                 .await
                                 .expect("回初始 NewProxyResp");
@@ -3420,6 +3643,174 @@ mod tests {
         assert!(a.finish("x").is_none(), "没有在途尝试后应返回 None");
     }
 
+    /// Round 23：`NewProxyResp` 关联优先用 request_id；没有 ID 的旧对端按回显名
+    /// 匹配；空回显名（近帧上限的失败回执）与旧对端的插件改名成功回执按全局
+    /// FIFO 结算；对不上任何在途尝试的失败回执不能吃掉队首尝试。
+    #[test]
+    fn new_proxy_resp_matches_request_id_then_name_then_fifo() {
+        let mut a = ProxyAttempts::default();
+        let first = a.begin("first");
+        let second = a.begin("second");
+        // request_id 精确匹配：回显名被插件改写且不是队首，也能结算到 second。
+        let m = a.match_response(
+            &NewProxyResp {
+                proxy_name: "alice.renamed".into(),
+                request_id: ProxyAttempts::request_id_for(second),
+                ..Default::default()
+            },
+            "alice",
+        );
+        assert_eq!(m.outcome.expect("按 ID 应匹配").id, second);
+        assert_eq!(m.local_name, "second");
+        assert_eq!(m.wire_name.as_deref(), Some("alice.renamed"));
+        // 空回显名（帧上限被省略）且没有 ID：按发送顺序弹最早在途尝试。
+        let m = a.match_response(
+            &NewProxyResp {
+                proxy_name: String::new(),
+                error: "new proxy [x] error".into(),
+                ..Default::default()
+            },
+            "alice",
+        );
+        assert_eq!(m.outcome.expect("空名应按 FIFO 匹配").id, first);
+        assert_eq!(m.local_name, "first");
+        assert!(m.wire_name.is_none());
+        assert!(a
+            .match_response(&NewProxyResp::default(), "alice")
+            .outcome
+            .is_none());
+
+        // 旧对端：回显名匹配同名尝试。
+        let mut b = ProxyAttempts::default();
+        let id = b.begin("target");
+        let m = b.match_response(
+            &NewProxyResp {
+                proxy_name: "alice.target".into(),
+                ..Default::default()
+            },
+            "alice",
+        );
+        assert_eq!(m.outcome.expect("按名应匹配").id, id);
+
+        // 旧服务端的插件改名成功回执（无 request_id）：按全局 FIFO 结算。
+        let mut c = ProxyAttempts::default();
+        let id = c.begin("target");
+        let m = c.match_response(
+            &NewProxyResp {
+                proxy_name: "alice.renamed".into(),
+                remote_addr: "127.0.0.1:7000".into(),
+                ..Default::default()
+            },
+            "alice",
+        );
+        assert_eq!(m.outcome.expect("改名成功按 FIFO 匹配").id, id);
+        assert_eq!(m.local_name, "target");
+
+        // 对不上任何在途尝试的失败回执（foreign）不能吃掉队首尝试。
+        let mut d = ProxyAttempts::default();
+        let z = d.begin("z");
+        let m = d.match_response(
+            &NewProxyResp {
+                proxy_name: "alice.other".into(),
+                error: "other failed".into(),
+                ..Default::default()
+            },
+            "alice",
+        );
+        assert!(m.outcome.is_none());
+        assert_eq!(m.local_name, "other");
+        let m = d.match_response(
+            &NewProxyResp {
+                proxy_name: "alice.z".into(),
+                ..Default::default()
+            },
+            "alice",
+        );
+        assert_eq!(m.outcome.expect("foreign 回执不能吃掉 z 的尝试").id, z);
+    }
+
+    /// 未知 request_id（迟到 / 已撤回）和已 abandon 的尝试都不能错配队首。
+    #[test]
+    fn unknown_request_id_and_abandoned_attempts_do_not_steal_fifo_slot() {
+        let mut a = ProxyAttempts::default();
+        let z = a.begin("z");
+        let m = a.match_response(
+            &NewProxyResp {
+                proxy_name: "alice.other".into(),
+                request_id: "nfrp-999".into(),
+                error: "late".into(),
+                ..Default::default()
+            },
+            "alice",
+        );
+        assert!(m.outcome.is_none());
+        assert_eq!(m.local_name, "other");
+        let m = a.match_response(
+            &NewProxyResp {
+                proxy_name: "alice.z".into(),
+                ..Default::default()
+            },
+            "alice",
+        );
+        assert_eq!(m.outcome.expect("未知 ID 不能消费 z").id, z);
+
+        let mut b = ProxyAttempts::default();
+        let slow = b.begin("slow");
+        b.abandon("slow", slow);
+        let other = b.begin("other");
+        let m = b.match_response(
+            &NewProxyResp {
+                proxy_name: "alice.slow".into(),
+                error: "late".into(),
+                ..Default::default()
+            },
+            "alice",
+        );
+        assert!(m.outcome.is_none());
+        assert_eq!(m.local_name, "slow");
+        let m = b.match_response(
+            &NewProxyResp {
+                proxy_name: "alice.other".into(),
+                ..Default::default()
+            },
+            "alice",
+        );
+        assert_eq!(m.outcome.expect("other 仍在途").id, other);
+    }
+
+    /// 插件改名后的线上别名：下发名解析与反向取线上名都要用别名。
+    #[test]
+    fn wire_alias_resolves_plugin_renamed_wire_names() {
+        let proxies = registry::ProxyTable::from_iter([ProxyConfig {
+            name: "target".into(),
+            proxy_type: "tcp".into(),
+            local_addr: "127.0.0.1:1".into(),
+            remote_port: 7000,
+            ..Default::default()
+        }]);
+        assert_eq!(proxies.wire_name("target", "alice"), "alice.target");
+        assert_eq!(
+            resolve_uploaded_proxy("alice", "alice.target", &proxies)
+                .expect("别名前按默认名可解析")
+                .0,
+            "target"
+        );
+        proxies.set_wire_alias("target", "alice.renamed");
+        assert_eq!(proxies.wire_name("target", "alice"), "alice.renamed");
+        let (local, p) = resolve_uploaded_proxy("alice", "alice.renamed", &proxies)
+            .expect("服务端确认的改写名必须解析回本地 target");
+        assert_eq!(local, "target");
+        assert_eq!(p.name, "target");
+        assert_eq!(
+            resolve_uploaded_proxy("alice", "alice.target", &proxies)
+                .expect("旧线上名仍按剥前缀的旧规则命中")
+                .0,
+            "target"
+        );
+        proxies.clear_wire_alias("target");
+        assert_eq!(proxies.wire_name("target", "alice"), "alice.target");
+    }
+
     /// Round 16：续传注册窗口内，面板 `ServerCmd(add_proxy)` 用新配置替换
     /// 一条仍健康的动态代理；替换前发出的那条 `NewProxy` 的回执（这里是
     /// **失败**回执）在 `ServerCmdResp` 之后才到。
@@ -3461,6 +3852,7 @@ mod tests {
                                         proxy_name: "alice.initial".into(),
                                         remote_addr: "127.0.0.1:6200".into(),
                                         error: String::new(),
+                                        ..Default::default()
                                     }))
                                     .await
                                     .expect("回 initial 的 NewProxyResp");
@@ -3509,6 +3901,7 @@ mod tests {
                                     proxy_name: "alice.target".into(),
                                     remote_addr: String::new(),
                                     error: "old target registration failed".into(),
+                                    ..Default::default()
                                 }))
                                 .await
                                 .expect("回旧 target 的失败 NewProxyResp");
@@ -3661,6 +4054,7 @@ mod tests {
                                 proxy_name: np.proxy_name.clone(),
                                 remote_addr: "127.0.0.1:7000".into(),
                                 error: String::new(),
+                                ..Default::default()
                             }))
                             .await
                             .expect("回 NewProxyResp");
@@ -3766,6 +4160,7 @@ mod tests {
                                 proxy_name: np.proxy_name.clone(),
                                 remote_addr: "127.0.0.1:7000".into(),
                                 error: String::new(),
+                                ..Default::default()
                             }))
                             .await
                             .expect("回旧配置的 NewProxyResp");
@@ -4313,6 +4708,7 @@ mod tests {
                                 proxy_name: np.proxy_name,
                                 remote_addr: "127.0.0.1:7000".into(),
                                 error: String::new(),
+                                ..Default::default()
                             }))
                             .await
                             .expect("回 NewProxyResp");
@@ -4387,6 +4783,7 @@ mod tests {
                                 proxy_name: np.proxy_name,
                                 remote_addr: "127.0.0.1:7000".into(),
                                 error: String::new(),
+                                ..Default::default()
                             }))
                             .await
                             .expect("回 NewProxyResp");
@@ -5193,6 +5590,7 @@ mod tests {
                                 proxy_name: np.proxy_name.clone(),
                                 remote_addr: "127.0.0.1:7000".into(),
                                 error: String::new(),
+                                ..Default::default()
                             }))
                             .await
                             .expect("回 NewProxyResp");
@@ -5346,5 +5744,309 @@ mod tests {
 
         session.abort();
         let _ = session.await;
+    }
+
+    // -----------------------------------------------------------------------
+    // Round 23 Finding 2：无名 / 被插件改名的 NewProxyResp 匹配
+    // -----------------------------------------------------------------------
+
+    /// 近帧上限的长名被拒时，服务端为装进帧会清空
+    /// `NewProxyResp.proxy_name`。客户端必须仍能把回执结算到在途尝试：不能等
+    /// 满回执窗口后断开控制连接并无限重连。
+    ///
+    /// 这里故意让假服务端不回显 `request_id`（模拟旧服务端），验证空名时的
+    /// 全局 FIFO 回退。
+    #[tokio::test]
+    #[allow(clippy::field_reassign_with_default)]
+    async fn unnamed_new_proxy_resp_error_settles_registration_without_stalling() {
+        use nfrp_common::config::Protocol;
+        use nfrp_common::frp::conn::ConnEvent;
+        use nfrp_common::nlink::frame::{FrameKind, TAG_DETAIL};
+
+        crate::tests::install_test_nlink();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (commit_tx, mut commit_rx) = tokio::sync::oneshot::channel::<Vec<String>>();
+        let (seen_tx, mut seen_rx) = tokio::sync::oneshot::channel::<(usize, String)>();
+        let (alive_tx, mut alive_rx) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let mut conn =
+                accept_control_with_nlink(&listener, "run-r23-unnamed-resp", false, &[]).await;
+            let mut commit_tx = Some(commit_tx);
+            let mut seen_tx = Some(seen_tx);
+            let mut alive_tx = Some(alive_tx);
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+            loop {
+                let ev = match tokio::time::timeout_at(deadline, conn.recv_event()).await {
+                    Ok(Ok(ev)) => ev,
+                    _ => break,
+                };
+                match ev {
+                    ConnEvent::Msg(m) => match *m {
+                        FrpMessage::NewProxy(np) => {
+                            if let Some(tx) = seen_tx.take() {
+                                let _ = tx.send((np.proxy_name.len(), np.request_id.clone()));
+                            }
+                            // 服务端 fit_new_proxy_resp 在名字占满整帧时省掉
+                            // proxy_name、只保留非空 error；旧服务端不回显 ID。
+                            conn.send_msg(&FrpMessage::NewProxyResp(NewProxyResp {
+                                proxy_name: String::new(),
+                                error: "new proxy [x] error".into(),
+                                ..Default::default()
+                            }))
+                            .await
+                            .expect("回空名失败回执");
+                        }
+                        FrpMessage::Ping(_) => {
+                            if let Some(tx) = alive_tx.take() {
+                                let _ = tx.send(());
+                            }
+                            break;
+                        }
+                        other => panic!("注册后只应收到 Ping，实际 {}", other.name()),
+                    },
+                    ConnEvent::NLink(f) if f.kind == FrameKind::ResumeCommit => {
+                        let names = f
+                            .tlvs
+                            .get_str(TAG_DETAIL)
+                            .unwrap_or_default()
+                            .lines()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                            .collect::<Vec<_>>();
+                        if let Some(tx) = commit_tx.take() {
+                            let _ = tx.send(names);
+                        }
+                    }
+                    ConnEvent::NLink(_) => {}
+                    ConnEvent::Closed => break,
+                }
+            }
+        });
+
+        let mut cfg = ClientConfig::default();
+        cfg.server_addr = "127.0.0.1".into();
+        cfg.server_port = port;
+        cfg.tls_enable = false;
+        cfg.tcp_mux = false;
+        cfg.pool_count = 0;
+        cfg.heartbeat_interval = 1;
+        cfg.heartbeat_timeout = 60;
+        cfg.user = "alice".into();
+        cfg.protocol = Protocol::FrpV2;
+        cfg.nlink.enable = true;
+        cfg.nlink.resume = true;
+        // 足够长、加 request_id 后仍能放进 v2 帧；回显名 + error 则放不下。
+        let long_name = "x".repeat(65_300);
+        cfg.proxies.push(ProxyConfig {
+            name: long_name,
+            proxy_type: "tcp".into(),
+            local_addr: "127.0.0.1:1".into(),
+            remote_port: 7000,
+            ..Default::default()
+        });
+        let cfg = Arc::new(cfg);
+
+        let health = health::Monitor::detached();
+        let store = Arc::new(store::Store::from_config(&cfg).expect("store"));
+        let proxies = registry::ProxyTable::from_iter(cfg.proxies.iter().cloned());
+        let (session_tx, _session_rx) =
+            tokio::sync::watch::channel::<Option<Arc<ClientSession>>>(None);
+        let session = tokio::spawn(run_session(SessionDeps {
+            cfg: cfg.clone(),
+            session_tx,
+            health,
+            logged_in_once: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            token_source: None,
+            store,
+            proxies,
+            hub: None,
+            previous_run_id: Arc::new(std::sync::Mutex::new(None)),
+            register_timeouts: RegisterTimeouts {
+                reply: Duration::from_millis(300),
+                write_stall: Duration::from_secs(5),
+            },
+        }));
+
+        let names = tokio::time::timeout(TEST_WAIT, &mut commit_rx)
+            .await
+            .expect("空 proxy_name 的失败回执没有被匹配：注册窗口超时并断开控制连接")
+            .expect("假服务端通道关闭");
+        assert!(
+            names.is_empty(),
+            "被服务端拒绝的代理不应进入 ResumeCommit：{names:?}"
+        );
+        let (len, request_id) = tokio::time::timeout(TEST_WAIT, &mut seen_rx)
+            .await
+            .expect("等 NewProxy 超时")
+            .expect("假服务端未看到 NewProxy");
+        assert_eq!(
+            len,
+            "alice.".len() + 65_300,
+            "长名应按 {{user}}. 前缀原样到达服务端"
+        );
+        assert!(
+            !request_id.is_empty(),
+            "未顶到帧上限的长名 NewProxy 应带 request_id（供服务端精确回显）"
+        );
+        tokio::time::timeout(TEST_WAIT, &mut alive_rx)
+            .await
+            .expect("失败回执结算后控制连接应保持存活并继续发心跳")
+            .expect("假服务端未等到 Ping");
+
+        session.abort();
+        let _ = session.await;
+        let _ = tokio::time::timeout(TEST_WAIT, server).await;
+    }
+
+    /// 服务端 HTTP 插件改写 `proxy_name` 后：回执要按 request_id 结算到原
+    /// 尝试；线上别名必须用于 ResumeCommit / CloseProxy；不能因为本地找不到
+    /// 改写后的名字就补发 CloseProxy 把刚注册的代理关掉。
+    #[tokio::test]
+    #[allow(clippy::field_reassign_with_default)]
+    async fn plugin_renamed_new_proxy_resp_settles_and_tracks_wire_alias() {
+        use nfrp_common::frp::conn::ConnEvent;
+        use nfrp_common::frp::msg::{ServerCmd, CMD_REMOVE_PROXY};
+        use nfrp_common::nlink::frame::{FrameKind, TAG_DETAIL};
+
+        crate::tests::install_test_nlink();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (commit_tx, mut commit_rx) = tokio::sync::oneshot::channel::<Vec<String>>();
+        let (closed_tx, mut closed_rx) = tokio::sync::oneshot::channel::<String>();
+        let server = tokio::spawn(async move {
+            let mut conn = accept_control_with_nlink(&listener, "run-r23-rename", false, &[]).await;
+            let mut commit_tx = Some(commit_tx);
+            let mut closed_tx = Some(closed_tx);
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+            loop {
+                let ev = match tokio::time::timeout_at(deadline, conn.recv_event()).await {
+                    Ok(Ok(ev)) => ev,
+                    _ => break,
+                };
+                match ev {
+                    ConnEvent::Msg(m) => match *m {
+                        FrpMessage::NewProxy(np) => {
+                            assert_eq!(np.proxy_name, "alice.target");
+                            assert!(!np.request_id.is_empty(), "NewProxy 应带 request_id");
+                            conn.send_msg(&FrpMessage::NewProxyResp(NewProxyResp {
+                                // 插件把名字改写成 renamed；服务端回显最终线上名。
+                                proxy_name: "alice.renamed".into(),
+                                request_id: np.request_id.clone(),
+                                remote_addr: "127.0.0.1:7000".into(),
+                                ..Default::default()
+                            }))
+                            .await
+                            .expect("回改名后的成功回执");
+                        }
+                        FrpMessage::ServerCmdResp(r) => {
+                            assert_eq!(r.id, "cmd-r23-remove");
+                            assert!(r.error.is_empty(), "删除回执应成功：{}", r.error);
+                        }
+                        FrpMessage::CloseProxy(cp) => {
+                            if let Some(tx) = closed_tx.take() {
+                                let _ = tx.send(cp.proxy_name);
+                            }
+                            break;
+                        }
+                        other => panic!("意外消息 {}", other.name()),
+                    },
+                    ConnEvent::NLink(f) if f.kind == FrameKind::ResumeCommit => {
+                        let names = f
+                            .tlvs
+                            .get_str(TAG_DETAIL)
+                            .unwrap_or_default()
+                            .lines()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                            .collect::<Vec<_>>();
+                        if let Some(tx) = commit_tx.take() {
+                            let _ = tx.send(names);
+                        }
+                        conn.send_msg(&FrpMessage::ServerCmd(ServerCmd {
+                            id: "cmd-r23-remove".into(),
+                            op: CMD_REMOVE_PROXY.into(),
+                            proxy_name: "target".into(),
+                            ..Default::default()
+                        }))
+                        .await
+                        .expect("下发删除");
+                    }
+                    ConnEvent::NLink(_) => {}
+                    ConnEvent::Closed => break,
+                }
+            }
+        });
+
+        let target = ProxyConfig {
+            name: "target".into(),
+            proxy_type: "tcp".into(),
+            local_addr: "127.0.0.1:1".into(),
+            remote_port: 7000,
+            ..Default::default()
+        };
+        let mut cfg = ClientConfig::default();
+        cfg.server_addr = "127.0.0.1".into();
+        cfg.server_port = port;
+        cfg.tls_enable = false;
+        cfg.tcp_mux = false;
+        cfg.pool_count = 0;
+        cfg.heartbeat_interval = 3600;
+        cfg.heartbeat_timeout = 7200;
+        cfg.user = "alice".into();
+        cfg.nlink.enable = true;
+        cfg.nlink.resume = true;
+        cfg.proxies.push(target.clone());
+        let cfg = Arc::new(cfg);
+
+        let health = health::Monitor::detached();
+        let store = Arc::new(store::Store::from_config(&cfg).expect("store"));
+        // 动态来源：后面的面板 remove_proxy 才能删掉它。
+        let proxies = registry::ProxyTable::default();
+        proxies.load_dynamic([target]);
+        let proxies_for_assert = proxies.clone();
+        let (session_tx, _session_rx) =
+            tokio::sync::watch::channel::<Option<Arc<ClientSession>>>(None);
+        let session = tokio::spawn(run_session(SessionDeps {
+            cfg: cfg.clone(),
+            session_tx,
+            health,
+            logged_in_once: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            token_source: None,
+            store,
+            proxies,
+            hub: None,
+            previous_run_id: Arc::new(std::sync::Mutex::new(None)),
+            register_timeouts: RegisterTimeouts::default(),
+        }));
+
+        let names = tokio::time::timeout(TEST_WAIT, &mut commit_rx)
+            .await
+            .expect("改名回执未结算导致 ResumeCommit 超时")
+            .expect("假服务端通道关闭");
+        assert_eq!(
+            names,
+            vec!["alice.renamed".to_string()],
+            "ResumeCommit 必须报服务端实际持有的插件改写名，而不是本地原名"
+        );
+        let closed = tokio::time::timeout(TEST_WAIT, &mut closed_rx)
+            .await
+            .expect("面板删除后应按线上别名发 CloseProxy")
+            .expect("假服务端未看到 CloseProxy");
+        assert_eq!(
+            closed, "alice.renamed",
+            "被插件改名的代理必须用服务端确认的线上名注销"
+        );
+        assert_eq!(
+            proxies_for_assert.wire_name("target", "alice"),
+            "alice.target",
+            "删除并清理别名后回到默认名"
+        );
+
+        session.abort();
+        let _ = session.await;
+        let _ = tokio::time::timeout(TEST_WAIT, server).await;
     }
 }

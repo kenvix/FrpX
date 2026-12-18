@@ -78,6 +78,18 @@ impl ProxyEntry {
 #[derive(Clone, Default)]
 pub struct ProxyTable {
     inner: Arc<RwLock<HashMap<String, ProxyEntry>>>,
+    /// 本地代理名 → 服务端确认的**实际线上全名**（仅在该名字被 NewProxy
+    /// 插件改写时存在）。
+    ///
+    /// `NewProxyResp` 回显的 `proxy_name` 是插件改写后的最终名；之后服务端
+    /// 下发的 `StartWorkConn` / `NatHoleClient` 以及客户端发出的 `CloseProxy`
+    /// / `ResumeCommit` 都必须用这个名字，而不是按本地 `name` 重新拼
+    /// `{user}.`。没有别名时按默认规则拼前缀。
+    ///
+    /// 单独一张表（而不是挂在 `ProxyEntry` 上）：面板删除 / 回滚会先把条目从
+    /// 表里摘掉，调用方随后还要用别名补发 `CloseProxy`；条目没了别名不能跟着
+    /// 消失。重新插入同名条目或会话里清别名时再删掉。
+    wire_aliases: Arc<RwLock<HashMap<String, String>>>,
 }
 
 impl ProxyTable {
@@ -89,6 +101,7 @@ impl ProxyTable {
             .collect::<HashMap<_, _>>();
         Self {
             inner: Arc::new(RwLock::new(map)),
+            wire_aliases: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
@@ -125,6 +138,67 @@ impl ProxyTable {
     /// 这条代理的来源（不存在时 `None`）。
     pub fn origin_of(&self, name: &str) -> Option<ProxyOrigin> {
         self.read().get(name).map(|e| e.origin)
+    }
+
+    /// 记下服务端确认的最终线上全名（`NewProxyResp` 回显的 `proxy_name`）。
+    pub fn set_wire_alias(&self, name: &str, wire_name: &str) {
+        let mut g = match self.wire_aliases.write() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+        g.insert(name.to_string(), wire_name.to_string());
+    }
+
+    /// 清除别名（回退到 `{wire_user}.{name}`）。
+    pub fn clear_wire_alias(&self, name: &str) {
+        let mut g = match self.wire_aliases.write() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+        g.remove(name);
+    }
+
+    /// 该本地代理在线上使用的名字：优先用服务端确认的插件改写名，否则
+    /// 按当前生效身份拼 `{wire_user}.{name}`。
+    ///
+    /// `CloseProxy` / `ResumeCommit` / 健康注销等所有"按本地名找线上名"的
+    /// 地方都必须用它：插件改名后继续拼原名会关错 / 漏报，服务端会留下
+    /// 孤儿注册或在续传对账时把它当成已删除。
+    pub fn wire_name(&self, name: &str, wire_user: &str) -> String {
+        if let Some(alias) = self
+            .wire_aliases
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(name)
+            .cloned()
+        {
+            return alias;
+        }
+        nfrp_common::util::add_user_prefix(wire_user, name)
+    }
+
+    /// 把服务端下发 / 回显的线上全名解析回本地代理名与配置。
+    ///
+    /// 先按服务端确认的插件改写别名精确匹配，再退回"剥 `{user}.` 前缀后查
+    /// 本地表"的旧规则。别名只有在本会话收到成功 `NewProxyResp` 后才会写入。
+    pub fn resolve_uploaded(
+        &self,
+        wire_user: &str,
+        wire_name: &str,
+    ) -> Option<(String, Arc<ProxyConfig>)> {
+        let alias_name = self
+            .wire_aliases
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .find_map(|(name, alias)| (alias == wire_name).then(|| name.clone()));
+        if let Some(name) = alias_name {
+            if let Some(p) = self.get(&name) {
+                return Some((name, p));
+            }
+        }
+        let raw = nfrp_common::util::strip_user_prefix(wire_user, wire_name);
+        self.get(raw).map(|p| (raw.to_string(), p))
     }
 
     /// 拿读锁；锁被写脏时**照用不误**。
@@ -173,6 +247,10 @@ impl ProxyTable {
                 ));
             }
         }
+        // 新配置换掉同名旧条目：旧的插件改写别名作废（重新注册后由
+        // NewProxyResp 再写）。在持有 inner 写锁时锁 wire_aliases 是安全的
+        // （没有反过来的加锁顺序）。
+        self.clear_wire_alias(&p.name);
         Ok(
             g.insert(p.name.clone(), ProxyEntry::new(p, ProxyOrigin::Dynamic))
                 .map(|e| e.cfg),
@@ -202,6 +280,7 @@ impl ProxyTable {
     ///
     /// 远程下发的路径必须走 [`Self::insert_dynamic`] —— 那个会拒绝覆盖配置代理。
     pub fn insert(&self, p: ProxyConfig) -> Option<ProxyConfig> {
+        self.clear_wire_alias(&p.name);
         let mut g = match self.inner.write() {
             Ok(g) => g,
             Err(e) => e.into_inner(),

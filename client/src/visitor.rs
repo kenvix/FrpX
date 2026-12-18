@@ -28,7 +28,7 @@ use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use nfrp_common::{
-    config::VisitorConfig,
+    config::{ClientConfig, VisitorConfig},
     frp::{
         conn,
         conn::FrpConn,
@@ -89,35 +89,82 @@ struct LocalVisitor {
     target: String,
 }
 
-fn local_visitors() -> &'static Mutex<HashMap<(String, String), LocalVisitor>> {
-    static VISITORS: OnceLock<Mutex<HashMap<(String, String), LocalVisitor>>> = OnceLock::new();
+/// visitor 线上目标名使用的身份来源。
+///
+/// visitor 是进程级的，可能在登录之前就启动：OIDC 身份要等 `LoginResp.user`
+/// 回显、登录插件还会改写 `user`。启动时把 `cfg.wire_user()` 拍成 `Arc<String>`
+/// 会让这些 visitor 永久用旧身份拼目标名。生产路径持有共享的 `ClientConfig`，
+/// 在每条连接 / fallback 查表时现取 `cfg.wire_user()`；单测仍可用固定字符串。
+#[derive(Clone)]
+pub enum WireIdentity {
+    Fixed(Arc<String>),
+    Config(Arc<ClientConfig>),
+}
+
+impl WireIdentity {
+    /// 当前生效的线上身份前缀（`serverUser` 非空时由调用方另行覆盖）。
+    pub fn current_user(&self) -> String {
+        match self {
+            Self::Fixed(user) => user.as_str().to_string(),
+            Self::Config(cfg) => cfg.wire_user(),
+        }
+    }
+}
+
+impl From<Arc<String>> for WireIdentity {
+    fn from(user: Arc<String>) -> Self {
+        Self::Fixed(user)
+    }
+}
+
+impl From<Arc<ClientConfig>> for WireIdentity {
+    fn from(cfg: Arc<ClientConfig>) -> Self {
+        Self::Config(cfg)
+    }
+}
+
+/// 某条 visitor 当前应访问的线上目标名：`serverUser` 优先，否则用当前的
+/// `wire_user()`（登录后是服务端回显的生效身份，而非启动时快照）。
+fn visitor_target(cfg: &VisitorConfig, wire_user: &str) -> String {
+    let prefix_user = if cfg.server_user.is_empty() {
+        wire_user
+    } else {
+        cfg.server_user.as_str()
+    };
+    util::add_user_prefix(prefix_user, &cfg.server_name)
+}
+
+fn local_visitors() -> &'static Mutex<HashMap<String, LocalVisitor>> {
+    static VISITORS: OnceLock<Mutex<HashMap<String, LocalVisitor>>> = OnceLock::new();
     VISITORS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn register_local_visitor(user: &str, cfg: &VisitorConfig, target: &str) {
+fn register_local_visitor(cfg: &VisitorConfig) {
+    // 只按 visitor 名登记（配置校验保证 `[[visitors]].name` 不重复）；target
+    // 在查表时按当时的 wire_user 现算，登录回写 / 插件改写后自然跟上。
     local_visitors()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .insert(
-            (user.to_string(), cfg.name.clone()),
+            cfg.name.clone(),
             LocalVisitor {
                 cfg: cfg.clone(),
-                target: target.to_string(),
+                target: String::new(),
             },
         );
 }
 
 /// 查找本地 fallback visitor；短暂等待启动竞态（main 里各 visitor 是并发 spawn 的）。
 async fn lookup_local_visitor(user: &str, name: &str) -> Result<LocalVisitor> {
-    let key = (user.to_string(), name.to_string());
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     loop {
-        if let Some(v) = local_visitors()
+        if let Some(mut v) = local_visitors()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get(&key)
+            .get(name)
             .cloned()
         {
+            v.target = visitor_target(&v.cfg, user);
             return Ok(v);
         }
         if tokio::time::Instant::now() >= deadline {
@@ -544,10 +591,10 @@ pub(crate) fn clear_tunnel_managers(generation: u64) {
 ///
 /// 本地监听是**进程级**的（跨重连只绑一次）；具体用哪条控制会话，
 /// 每个本地连接到来时从 `session_rx` 里取当前有效的那一份。
-pub async fn run(
+pub async fn run<U: Into<WireIdentity>>(
     session_rx: watch::Receiver<Option<Arc<ClientSession>>>,
     cfg: VisitorConfig,
-    user: Arc<String>,
+    user: U,
     dns_server: String,
 ) -> Result<()> {
     if cfg.server_name.is_empty() {
@@ -556,14 +603,10 @@ pub async fn run(
     if cfg.secret_key.is_empty() {
         bail!("visitor [{}] 未配置 secret_key", cfg.name);
     }
-    // 与官方 frpc 一致：目标代理名带 user 前缀；
-    // 优先用 visitor 自己的 `serverUser`，没配才退回本客户端的顶层 `user`。
-    let prefix_user = if cfg.server_user.is_empty() {
-        user.as_str()
-    } else {
-        cfg.server_user.as_str()
-    };
-    let target = util::add_user_prefix(prefix_user, &cfg.server_name);
+    // 与官方 frpc 一致：目标代理名带 user 前缀；优先用 visitor 自己的
+    // `serverUser`，没配才退回本客户端当前生效的 `wire_user()`。
+    let identity: WireIdentity = user.into();
+    let target = visitor_target(&cfg, &identity.current_user());
 
     // 官方 v0.72.1 的 `[visitors.plugin] type = "virtual_net"`：
     // 它不像普通 stcp visitor 那样在本地监听端口、再为每个连接向 `serverName`
@@ -582,7 +625,7 @@ pub async fn run(
 
     // 先登记再决定是否监听：`bindPort = -1` 的 visitor 本身就是给别人做
     // fallback 用的（上游同样保留内部 listener），必须能被 `fallbackTo` 找到。
-    register_local_visitor(user.as_str(), &cfg, &target);
+    register_local_visitor(&cfg);
 
     if cfg.bind_port <= 0 {
         // 与官方 frp 一致：`bindPort <= 0` 表示不监听本地端口（只用于给别的 visitor 做 fallback）。
@@ -625,7 +668,7 @@ pub async fn run(
     // SUDP：数据面是 UDP。本地开 UDP socket，每个访客地址复用一条持久工作连接。
     if cfg.visitor_type == "sudp" {
         let mut rx = session_rx;
-        return run_sudp(&mut rx, cfg, target, addr).await;
+        return run_sudp(&mut rx, cfg, identity, addr).await;
     }
 
     let listener = TcpListener::bind(addr)
@@ -651,10 +694,9 @@ pub async fn run(
         user_conn.set_nodelay(true).ok();
         let mut rx = session_rx.clone();
         let cfg = cfg.clone();
-        let target = target.clone();
-        let user = user.clone();
+        let identity = identity.clone();
         tokio::spawn(async move {
-            if let Err(e) = handle_user(&mut rx, cfg, target, user, user_conn, peer, 0).await {
+            if let Err(e) = handle_user(&mut rx, cfg, identity, user_conn, peer, 0).await {
                 debug!(%peer, "visitor 连接结束：{e:#}");
             }
         });
@@ -678,9 +720,10 @@ pub async fn run(
 async fn run_sudp(
     session_rx: &mut watch::Receiver<Option<Arc<ClientSession>>>,
     cfg: VisitorConfig,
-    target: String,
+    identity: WireIdentity,
     addr: std::net::SocketAddr,
 ) -> Result<()> {
+    let initial_target = visitor_target(&cfg, &identity.current_user());
     let sock = socket::bind_udp_dualstack(addr).with_context(|| {
         format!(
             "SUDP visitor [{}] 绑定本地 UDP {addr} 失败（端口可能被占用）",
@@ -690,7 +733,7 @@ async fn run_sudp(
     info!(
         visitor = %cfg.name,
         %addr,
-        server_name = %target,
+        server_name = %initial_target,
         kind = "sudp",
         "SUDP visitor 已开始监听"
     );
@@ -707,6 +750,9 @@ async fn run_sudp(
                 }
             }
         };
+        // 每次（重）建通道都按当前生效身份算目标名：登录前的空 user / 旧
+        // OIDC sub 或登录插件改写后的身份，都会在这里自然生效。
+        let target = visitor_target(&cfg, &identity.current_user());
         let mut udp_conn = match open_sudp_work_conn(&session, &cfg, &target).await {
             Ok(c) => c,
             Err(e) => {
@@ -810,8 +856,7 @@ async fn open_sudp_work_conn(
 async fn handle_user(
     session_rx: &mut watch::Receiver<Option<Arc<ClientSession>>>,
     cfg: VisitorConfig,
-    target: String,
-    user_id: Arc<String>,
+    identity: WireIdentity,
     mut user_conn: TcpStream,
     peer: std::net::SocketAddr,
     depth: usize,
@@ -819,6 +864,10 @@ async fn handle_user(
     debug!(visitor = %cfg.name, %peer, "收到本地连接，等待控制会话就绪");
 
     let session = wait_session(session_rx).await?;
+    // 连接建立时才解析目标名：visitor 在登录前就启动了，登录回显 / 插件
+    // 改写后的 `wire_user()` 到这里才拿得到（而不是启动时快照）。
+    let wire_user = identity.current_user();
+    let target = visitor_target(&cfg, &wire_user);
 
     // xtcp 先试真 P2P：打通了数据就不经过服务端，带宽不再受它限制。
     //
@@ -855,7 +904,7 @@ async fn handle_user(
                     return transfer_to_fallback(
                         session_rx,
                         &cfg,
-                        &user_id,
+                        &identity,
                         user_conn,
                         peer,
                         depth,
@@ -877,7 +926,7 @@ async fn handle_user(
                     // 真正的 STUN/NatHole/打洞在独立后台任务里跑 —— 超时回退不会
                     // 取消打洞；建好的会话留在缓存里，下一条连接直接 `open_stream`
                     // 复用，不再重新 STUN/打洞。
-                    let manager = tunnel_manager_for(route, &cfg, user_id.as_str(), &target);
+                    let manager = tunnel_manager_for(route, &cfg, &wire_user, &target);
                     match manager.acquire(cfg.effective_fallback_timeout()).await {
                         Ok(stream) => {
                             // P2P 直连不是中继流：官方 xtcp visitor 的
@@ -909,7 +958,7 @@ async fn handle_user(
                                 return transfer_to_fallback(
                                     session_rx,
                                     &cfg,
-                                    &user_id,
+                                    &identity,
                                     user_conn,
                                     peer,
                                     depth,
@@ -931,7 +980,7 @@ async fn handle_user(
                     return transfer_to_fallback(
                         session_rx,
                         &cfg,
-                        &user_id,
+                        &identity,
                         user_conn,
                         peer,
                         depth,
@@ -951,7 +1000,7 @@ async fn handle_user(
                     return transfer_to_fallback(
                         session_rx,
                         &cfg,
-                        &user_id,
+                        &identity,
                         user_conn,
                         peer,
                         depth,
@@ -1009,7 +1058,7 @@ async fn handle_user(
 async fn transfer_to_fallback(
     session_rx: &mut watch::Receiver<Option<Arc<ClientSession>>>,
     cfg: &VisitorConfig,
-    user_id: &Arc<String>,
+    identity: &WireIdentity,
     user_conn: TcpStream,
     peer: std::net::SocketAddr,
     depth: usize,
@@ -1028,7 +1077,8 @@ async fn transfer_to_fallback(
             cfg.name
         );
     }
-    let target = lookup_local_visitor(user_id.as_str(), name).await?;
+    // 按当前生效身份查本地 visitor；登录后 `wire_user()` 可能已经变了。
+    let target = lookup_local_visitor(&identity.current_user(), name).await?;
     if target.cfg.visitor_type == "sudp" {
         bail!(
             "fallbackTo 指向 sudp visitor [{name}] 不受支持（SUDP 数据面是 UDP）；请指向 stcp/xtcp visitor"
@@ -1045,8 +1095,7 @@ async fn transfer_to_fallback(
     Box::pin(handle_user(
         session_rx,
         target.cfg,
-        target.target,
-        user_id.clone(),
+        identity.clone(),
         user_conn,
         peer,
         depth + 1,
@@ -1501,8 +1550,6 @@ mod tests {
             fallback_timeout_ms: 150,
             ..Default::default()
         };
-        let target = util::add_user_prefix(user.as_str(), &xtcp_cfg.server_name);
-
         // 假打洞：1200ms 后才成功，远超 150ms 的 fallbackTimeoutMs。
         let punch_calls = Arc::new(AtomicUsize::new(0));
         let punch_done = Arc::new(AtomicBool::new(false));
@@ -1538,12 +1585,19 @@ mod tests {
         let (user1_client, user1_server) = connect_user().await;
         let mut rx1 = session_tx.subscribe();
         let cfg1 = xtcp_cfg.clone();
-        let target1 = target.clone();
         let user1 = user.clone();
         let peer1: std::net::SocketAddr = "127.0.0.1:1".parse().unwrap();
         let started = std::time::Instant::now();
         let task1 = tokio::spawn(async move {
-            handle_user(&mut rx1, cfg1, target1, user1, user1_server, peer1, 0).await
+            handle_user(
+                &mut rx1,
+                cfg1,
+                WireIdentity::Fixed(user1),
+                user1_server,
+                peer1,
+                0,
+            )
+            .await
         });
 
         // fallback 的 handle_user 会通过 session.link.connect() 连到假服务端；
@@ -1580,11 +1634,18 @@ mod tests {
         let (mut user2_client, user2_server) = connect_user().await;
         let mut rx2 = session_tx.subscribe();
         let cfg2 = xtcp_cfg.clone();
-        let target2 = target.clone();
         let user2 = user.clone();
         let peer2: std::net::SocketAddr = "127.0.0.1:2".parse().unwrap();
         let task2 = tokio::spawn(async move {
-            handle_user(&mut rx2, cfg2, target2, user2, user2_server, peer2, 0).await
+            handle_user(
+                &mut rx2,
+                cfg2,
+                WireIdentity::Fixed(user2),
+                user2_server,
+                peer2,
+                0,
+            )
+            .await
         });
 
         let mut fake_peer = tokio::time::timeout(Duration::from_secs(2), peer_rx.recv())
@@ -1725,5 +1786,164 @@ mod tests {
             "visitor 应通过 dnsServer 解析 bind_addr 并在 127.0.0.1:{port} 上监听"
         );
         task.abort();
+    }
+
+    /// Round 23 Finding 1：visitor 在登录前启动，不能把启动时的 `wire_user()`
+    /// 冻结成 `Arc<String>`。OIDC 预取失败后由 `LoginResp` 回写、或 token 模式
+    /// 登录插件改写 user 后，之后的 visitor 连接与 fallback 查表都必须用当前
+    /// 生效身份拼目标名。
+    #[tokio::test]
+    async fn late_effective_user_is_used_for_visitor_target_and_fallback_lookup() {
+        use nfrp_common::frp::conn::{self, ServerAccept};
+        use nfrp_common::frp::msg::NewVisitorConnResp;
+        use nfrp_common::security::{AuthProvider, Role};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (seen_tx, seen_rx) = tokio::sync::oneshot::channel::<String>();
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept visitor");
+            let accepted = conn::server_handshake_authz_ext(
+                Box::pin(stream),
+                &AuthProvider::Token(String::new()),
+                "server-run",
+                |_| Ok(Role::unrestricted()),
+                0,
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("假服务端 visitor 握手");
+            let ServerAccept::Visitor { mut conn, msg } = accepted else {
+                panic!("应得到 Visitor 握手");
+            };
+            let _ = seen_tx.send(msg.proxy_name.clone());
+            conn.send_msg(&FrpMessage::NewVisitorConnResp(NewVisitorConnResp {
+                proxy_name: msg.proxy_name,
+                error: String::new(),
+            }))
+            .await
+            .expect("回 NewVisitorConnResp");
+            let _ = stop_rx.await;
+        });
+
+        let client_cfg = Arc::new(ClientConfig {
+            server_addr: "127.0.0.1".into(),
+            server_port: port,
+            tcp_mux: false,
+            tls_enable: false,
+            ..Default::default()
+        });
+        let (session_tx, _session_rx) = watch::channel::<Option<Arc<ClientSession>>>(None);
+        let visitor_cfg = VisitorConfig {
+            name: unique("late-user"),
+            visitor_type: "stcp".into(),
+            server_name: "echo".into(),
+            secret_key: "sk".into(),
+            bind_port: -1,
+            ..Default::default()
+        };
+        // 启动时还没登录：OIDC 配置常见的空 wire_user。
+        assert_eq!(client_cfg.wire_user(), "");
+        run(
+            session_tx.subscribe(),
+            visitor_cfg.clone(),
+            client_cfg.clone(),
+            String::new(),
+        )
+        .await
+        .expect("登记 fallback visitor");
+        assert_eq!(
+            lookup_local_visitor("", &visitor_cfg.name)
+                .await
+                .unwrap()
+                .target,
+            "echo",
+            "登录前按空身份拼目标"
+        );
+
+        // 模拟 OIDC prefetch 失败后 LoginResp 回显 / 登录插件改写 user：
+        // visitor 没有重启，之后查表与建连都必须看到新身份。
+        client_cfg.set_effective_user(Some("alice".into()));
+        assert_eq!(
+            lookup_local_visitor(&client_cfg.wire_user(), &visitor_cfg.name)
+                .await
+                .expect("按当前生效身份应能查到本地 visitor")
+                .target,
+            "alice.echo",
+            "fallback 查表必须按当前 wire_user 算 target，而不是启动快照"
+        );
+        // token 模式登录插件再次改写 user。
+        client_cfg.set_effective_user(Some("plugin-user".into()));
+        assert_eq!(
+            lookup_local_visitor(&client_cfg.wire_user(), &visitor_cfg.name)
+                .await
+                .unwrap()
+                .target,
+            "plugin-user.echo"
+        );
+
+        // 真正建一条 visitor 连接：NewVisitorConn 的 proxy_name 必须是新目标。
+        client_cfg.set_effective_user(Some("alice".into()));
+        let link = crate::link::ServerLink::open(client_cfg.clone(), None)
+            .await
+            .expect("构造控制链路");
+        let session = Arc::new(ClientSession {
+            link: Arc::new(link),
+            run_id: Arc::new("visitor-run".into()),
+            p2p: None,
+        });
+        let _ = session_tx.send(Some(session));
+        let user_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let user_addr = user_listener.local_addr().unwrap();
+        let user_client = TcpStream::connect(user_addr).await.unwrap();
+        let (user_server, peer) = user_listener.accept().await.unwrap();
+        let mut rx = session_tx.subscribe();
+        let task_cfg = visitor_cfg.clone();
+        let task_identity = client_cfg.clone();
+        let task = tokio::spawn(async move {
+            handle_user(
+                &mut rx,
+                task_cfg,
+                WireIdentity::Config(task_identity),
+                user_server,
+                peer,
+                0,
+            )
+            .await
+        });
+        let seen = tokio::time::timeout(Duration::from_secs(10), seen_rx)
+            .await
+            .expect("visitor 握手超时")
+            .expect("假服务端未收到 NewVisitorConn");
+        assert_eq!(
+            seen, "alice.echo",
+            "visitor 连接必须按登录后的当前 wire_user 拼目标"
+        );
+        task.abort();
+        drop(user_client);
+        let _ = stop_tx.send(());
+        let _ = tokio::time::timeout(Duration::from_secs(5), server).await;
+    }
+
+    /// `serverUser` 显式覆盖优先于当前 `wire_user`，且不随登录身份变化。
+    #[test]
+    fn visitor_server_user_override_is_stable_across_wire_user_changes() {
+        let cfg = VisitorConfig {
+            name: "fixed".into(),
+            server_name: "echo".into(),
+            server_user: "carol".into(),
+            ..Default::default()
+        };
+        assert_eq!(visitor_target(&cfg, ""), "carol.echo");
+        assert_eq!(visitor_target(&cfg, "alice"), "carol.echo");
+        let dynamic = VisitorConfig {
+            server_user: String::new(),
+            ..cfg
+        };
+        assert_eq!(visitor_target(&dynamic, "alice"), "alice.echo");
+        assert_eq!(visitor_target(&dynamic, "plugin-user"), "plugin-user.echo");
     }
 }

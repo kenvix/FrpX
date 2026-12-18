@@ -245,6 +245,15 @@ pub struct LoginResp {
 pub struct NewProxy {
     #[serde(default, skip_serializing_if = "is_empty_str")]
     pub proxy_name: String,
+    /// 客户端为这次 `NewProxy` 尝试生成的关联 ID（可选）。
+    ///
+    /// `NewProxyResp` 只有代理名、没有请求 ID；服务端（HTTP 插件）可以改写
+    /// `proxy_name`，近帧上限的失败回执还会为了装进帧而省略名字。客户端因此
+    /// 无法只靠回显名把回执对回在途尝试。带请求 ID 时服务端原样回显，客户端
+    /// 就能精确结算；官方 frps / 旧服务端不认识这个字段会忽略它，客户端再退
+    /// 回按名字 / 发送顺序的 FIFO 匹配。空串不序列化，报文与旧版逐字节一致。
+    #[serde(default, skip_serializing_if = "is_empty_str")]
+    pub request_id: String,
     #[serde(default, skip_serializing_if = "is_empty_str")]
     pub proxy_type: String,
     #[serde(default, skip_serializing_if = "is_false")]
@@ -336,6 +345,11 @@ pub struct NewProxy {
 pub struct NewProxyResp {
     #[serde(default, skip_serializing_if = "is_empty_str")]
     pub proxy_name: String,
+    /// 对应 `NewProxy.request_id` 的回显（可选，NFRP 扩展）。
+    ///
+    /// 旧服务端 / 官方 frps 不回显时为空，客户端按回显名或发送顺序结算。
+    #[serde(default, skip_serializing_if = "is_empty_str")]
+    pub request_id: String,
     #[serde(default, skip_serializing_if = "is_empty_str")]
     pub remote_addr: String,
     #[serde(default, skip_serializing_if = "is_empty_str")]
@@ -2296,5 +2310,50 @@ mod tests {
         assert_eq!(v6.key(), "[fe80::1%eth0]:53");
         assert_eq!(v6.to_socket().unwrap().port(), 53);
         assert!(v6.to_socket().unwrap().is_ipv6());
+    }
+
+    /// Round 23：`request_id` 是可选扩展字段；空串不序列化（老报文逐字节不变），
+    /// 没有该字段的旧 JSON 也能正常解码。
+    #[test]
+    fn request_id_is_optional_and_roundtrips() {
+        let np = NewProxy {
+            proxy_name: "alice.x".into(),
+            proxy_type: "tcp".into(),
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&np).unwrap();
+        assert!(
+            !json.contains("request_id"),
+            "空 request_id 不应写进报文：{json}"
+        );
+        let decoded: NewProxy = serde_json::from_str(&json).unwrap();
+        assert!(decoded.request_id.is_empty());
+
+        let np = NewProxy {
+            request_id: "nfrp-7".into(),
+            ..np
+        };
+        let json = serde_json::to_string(&np).unwrap();
+        assert!(json.contains("\"request_id\":\"nfrp-7\""));
+        assert_eq!(
+            serde_json::from_str::<NewProxy>(&json).unwrap().request_id,
+            "nfrp-7"
+        );
+
+        let resp = NewProxyResp {
+            proxy_name: "alice.x".into(),
+            request_id: "nfrp-7".into(),
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&resp).unwrap();
+        assert!(json.contains("\"request_id\":\"nfrp-7\""));
+        assert_eq!(
+            serde_json::from_str::<NewProxyResp>(&json)
+                .unwrap()
+                .request_id,
+            "nfrp-7"
+        );
+        let decoded: NewProxyResp = serde_json::from_str(r#"{"proxy_name":"alice.x"}"#).unwrap();
+        assert!(decoded.request_id.is_empty());
     }
 }
