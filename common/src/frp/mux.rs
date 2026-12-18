@@ -8,12 +8,12 @@
 
 use std::io;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use anyhow::{anyhow, bail, Result};
+use anyhow::Result;
 use futures::future::poll_fn;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{mpsc, oneshot};
@@ -25,6 +25,77 @@ use super::stream::BoxStream;
 /// 开流请求的应答通道。
 type OpenReq = oneshot::Sender<std::result::Result<yamux::Stream, yamux::ConnectionError>>;
 
+/// 单条 yamux 会话的硬上限（交给 rust-yamux 的 `max_num_streams`）。
+///
+/// rust-yamux 默认只有 512：达到上限后 `Connection::poll_new_outbound` 返回
+/// `TooManyStreams`，crate 随即把整条连接切到 `Cleanup`，**所有活跃 stream
+/// 一起被拆掉**；服务端收到第 `max+1` 条 SYN 时也直接 `GoAway` 终止整条会话。
+/// 官方 frp 的 xtcp/KCP 与 tcpMux 用 Go yamux（只有 256 条待 ACK 的
+/// AcceptBacklog，没有 512 条总流数上限），因此这里把硬上限提高到 12288。
+/// 同时对端如果也是 nfrp：本端 `MuxSession` 在 4096 条并发流时就主动拒绝
+/// 新开流（见 [`MUX_SOFT_STREAM_LIMIT`]），不会走到这个硬上限。
+const MUX_HARD_STREAM_LIMIT: usize = 12_288;
+
+/// 本端 `MuxSession` 主动执行的**并发** stream 软上限。
+///
+/// `open_stream` 用它在调用 yamux 之前就拒绝新开流并返回
+/// [`MuxOpenError::StreamLimit`]，所以绝不会触发 yamux 的 `TooManyStreams`
+/// 清理路径，已有 stream 继续可用。它比硬上限低 3 倍，额外覆盖：
+/// - `MuxSession::new` 之外（直接调 `serve`）的对端仍可把流用在硬上限内；
+/// - yamux 已经 drop、但还没在下一次 `poll` 里回收的内部 stream（如写端
+///   被反压时积压的 CloseStream 命令）。
+pub const MUX_SOFT_STREAM_LIMIT: usize = 4_096;
+
+/// 与硬上限匹配的整条连接接收窗口（yamux 要求 >= 256 KiB × max_num_streams）。
+/// 12288 × 256 KiB = 3 GiB，32 位 `usize` 也放得下。
+const MUX_MAX_RECEIVE_WINDOW: usize = MUX_HARD_STREAM_LIMIT * yamux::DEFAULT_CREDIT as usize;
+
+/// 打开一条 yamux stream 可能失败的原因。
+///
+/// 与普通字符串错误的区别是 [`MuxOpenError::StreamLimit`]：它表示**会话仍然
+/// 健康**，只是本端主动限制的单会话并发流配额已满。上层（xtcp 的
+/// `TunnelManager`）应当新建另一条隧道，而不是把这个缓存会话当成故障丢掉
+/// （丢句柄也不能拆掉已有流：驱动会服务到它们结束，见 `drive_client`）。
+#[derive(Debug)]
+pub enum MuxOpenError {
+    /// 本端 `MuxSession` 的软上限已满；已有 stream 不受影响，等它们结束后
+    /// 即可继续开流。
+    StreamLimit { limit: usize },
+    /// 会话驱动已经退出 / 请求通道已关闭。
+    SessionClosed,
+    /// yamux 自己返回的开流错误（例如连接已断）。
+    Yamux(yamux::ConnectionError),
+}
+
+impl MuxOpenError {
+    /// 是否只是"本会话已满"（会话仍健康，已有流不受影响）。
+    pub fn is_stream_limit(&self) -> bool {
+        matches!(self, Self::StreamLimit { .. })
+    }
+}
+
+impl std::fmt::Display for MuxOpenError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::StreamLimit { limit } => write!(
+                f,
+                "yamux 会话的并发 stream 已达上限（{limit} 条），请新建隧道"
+            ),
+            Self::SessionClosed => f.write_str("yamux 会话已关闭，无法开流"),
+            Self::Yamux(e) => write!(f, "yamux 打开 stream 失败：{e}"),
+        }
+    }
+}
+
+impl std::error::Error for MuxOpenError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Yamux(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
 fn mux_config() -> Config {
     // 默认 `split_send_size` 只有 16 KiB：单流打满时每 16 KiB 就要走一遍
     // "分配缓冲 + 加锁 + 写 frame 头 + 唤醒驱动任务"的流程。这里提高到 128 KiB。
@@ -34,6 +105,11 @@ fn mux_config() -> Config {
     // tcpMux 开）为 z 56.4 / 官方 69.1 MiB/s（10 / 6 样本合并中位数）。
     // 16 KiB → 128 KiB 的独立 A/B sweep 还没做；多流场景本来就够快。
     let mut cfg = Config::default();
+    // x31：默认 512 条上限一旦触顶，yamux 会清掉整条连接（所有活跃流）。
+    // 先放宽到硬上限，并把整条连接的接收窗口一起提高以满足 yamux 的
+    // `max_connection_receive_window >= 256 KiB × max_num_streams` 不变量。
+    cfg.set_max_connection_receive_window(Some(MUX_MAX_RECEIVE_WINDOW));
+    cfg.set_max_num_streams(MUX_HARD_STREAM_LIMIT);
     cfg.set_split_send_size(128 * 1024);
     cfg
 }
@@ -61,8 +137,12 @@ const SESSION_TICK: Duration = Duration::from_secs(2);
 /// 攻击者只发一个 `0x00`（让服务端建立会话）后静默，或只开一条注定
 /// 握手超时的流（12 字节），会话就能被**无限期**挂住 —— 实测量化：
 /// ① 只发 0x00 的连接 50s 后仍存活，500 条可线性囤积（+515 句柄 / +6.4MB）；
-/// ② 未认证开流 ≈9.5 KiB/条、单会话上限 512 条、跨会话无全局上限，
+/// ② 未认证开流 ≈9.5 KiB/条、跨会话无全局上限；旧 yamux 单会话上限 512 条时
 ///    攻击者 129 KB 流量 + 22 个 fd 就能把服务端内存抬 +100 MB。
+///
+/// x31 把 yamux 硬上限提高到 12288（见 [`MUX_HARD_STREAM_LIMIT`]）后，未认证流
+/// 仍受 `MuxAcceptor` 通道容量（8）与全局 `PREAUTH_MAX`（2048）反压，不会因为
+/// 单会话上限提高就按流数线性囤积。
 ///
 /// # 为什么 30s 是安全的
 ///
@@ -125,16 +205,63 @@ impl MuxKeepalive {
 
 /// 会话活跃度：驱动器与交出去的流共享。
 struct SessionState {
-    /// 已交出且尚未 drop 的流数量。
+    /// 已交出（或正为 `open_stream` 预约）且尚未 drop 的流数量。
     active: AtomicUsize,
     /// 最近一次交出流的时刻。
     last_open: Mutex<tokio::time::Instant>,
+    /// 活跃流归零时发一条通知。只有客户端驱动需要（"所有 `MuxSession`
+    /// 句柄释放后把已有流服务到结束"），服务端创建时不装接收端。
+    drained_tx: Option<mpsc::UnboundedSender<()>>,
+    /// 客户端驱动已经不再接收新开流请求（`req_rx` 关闭）。只有进入排空
+    /// 阶段后才发归零通知，避免正常长连接上每次活跃流归零都往无界队列
+    /// 里积一条消息。
+    requests_closed: AtomicBool,
+}
+
+/// 活跃流计数的一个名额；drop 时归还，并在归零时唤醒等待排空的驱动。
+struct SlotGuard {
+    state: Arc<SessionState>,
+}
+
+impl SlotGuard {
+    /// 无条件占用一个名额（服务端 accept 路径）。
+    fn acquire(state: Arc<SessionState>) -> Self {
+        state.active.fetch_add(1, Ordering::AcqRel);
+        Self { state }
+    }
+
+    /// 仅在当前活跃数 `< limit` 时占用名额（客户端 `open_stream` 的软上限）。
+    fn try_acquire(state: Arc<SessionState>, limit: usize) -> Option<Self> {
+        // 跨版本兼容：`fetch_update` 在新的 rustc 里被标记 deprecated（建议
+        // 改用 `try_update`），但 MSRV 1.89 还没有 `try_update`；与
+        // `server/src/registry.rs` 的 `LoadGuard` 一样用 allow 兼容两边。
+        #[allow(deprecated)]
+        state
+            .active
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n < limit).then_some(n + 1)
+            })
+            .ok()
+            .map(|_| Self { state })
+    }
+}
+
+impl Drop for SlotGuard {
+    fn drop(&mut self) {
+        if self.state.active.fetch_sub(1, Ordering::AcqRel) == 1
+            && self.state.requests_closed.load(Ordering::Acquire)
+        {
+            if let Some(tx) = &self.state.drained_tx {
+                let _ = tx.send(());
+            }
+        }
+    }
 }
 
 /// 包一层计数：被 drop 时告诉会话"这条流结束了"。
 struct CountedStream<S> {
     inner: S,
-    state: Arc<SessionState>,
+    _slot: SlotGuard,
 }
 
 impl<S: AsyncRead + Unpin> AsyncRead for CountedStream<S> {
@@ -162,12 +289,6 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for CountedStream<S> {
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.inner).poll_shutdown(cx)
-    }
-}
-
-impl<S> Drop for CountedStream<S> {
-    fn drop(&mut self) {
-        self.state.active.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -239,6 +360,8 @@ fn serve_with_timeouts(
     let state = Arc::new(SessionState {
         active: AtomicUsize::new(0),
         last_open: Mutex::new(tokio::time::Instant::now()),
+        drained_tx: None,
+        requests_closed: AtomicBool::new(false),
     });
     let last_recv = Arc::new(Mutex::new(tokio::time::Instant::now()));
     let tap = TapStream {
@@ -290,10 +413,10 @@ fn serve_with_timeouts(
                     if let Ok(mut t) = share.last_open.lock() {
                         *t = tokio::time::Instant::now();
                     }
-                    share.active.fetch_add(1, Ordering::Relaxed);
+                    let slot = SlotGuard::acquire(share.clone());
                     let counted = CountedStream {
                         inner: s.compat(),
-                        state: share.clone(),
+                        _slot: slot,
                     };
                     if tx.send(Box::pin(counted)).await.is_err() {
                         break;
@@ -312,10 +435,14 @@ fn serve_with_timeouts(
 
 /// 客户端：在一条底层流上按需开新的 yamux stream。
 ///
-/// 会话本身跑在后台任务里，通过 channel 请求开流。
+/// 会话本身跑在后台任务里，通过 channel 请求开流。本端并发流达到
+/// [`MUX_SOFT_STREAM_LIMIT`] 时 `try_open_stream`/`open_stream` 返回
+/// "会话已满"错误而**不会**触发 yamux 的整连接清理；所有 `MuxSession`
+/// 句柄释放后，驱动仍会把已经交出去的流服务到结束。
 #[derive(Clone)]
 pub struct MuxSession {
     req_tx: mpsc::Sender<OpenReq>,
+    state: Arc<SessionState>,
 }
 
 impl MuxSession {
@@ -326,21 +453,52 @@ impl MuxSession {
             inner: stream,
             last_recv: last_recv.clone(),
         };
+        let (drained_tx, drained_rx) = mpsc::unbounded_channel();
+        let state = Arc::new(SessionState {
+            active: AtomicUsize::new(0),
+            last_open: Mutex::new(tokio::time::Instant::now()),
+            drained_tx: Some(drained_tx),
+            requests_closed: AtomicBool::new(false),
+        });
         let conn = Connection::new(tap.compat(), mux_config(), Mode::Client);
-        tokio::spawn(drive_client(conn, req_rx, keepalive, last_recv));
-        Self { req_tx }
+        tokio::spawn(drive_client(
+            conn,
+            req_rx,
+            keepalive,
+            last_recv,
+            state.clone(),
+            drained_rx,
+        ));
+        Self { req_tx, state }
     }
 
     /// 打开一条新的 stream（控制连接、工作连接都走这里）。
     pub async fn open_stream(&self) -> Result<BoxStream> {
+        self.try_open_stream().await.map_err(anyhow::Error::new)
+    }
+
+    /// 与 [`open_stream`](Self::open_stream) 相同，但保留可判别的错误类型：
+    /// 上层据此区分"会话已满但仍健康"（新建隧道）与"会话真的坏了"（失效重建）。
+    pub async fn try_open_stream(&self) -> std::result::Result<BoxStream, MuxOpenError> {
+        // 先在 yamux 之外抢一个并发名额：抢不到就直接报"满"，绝不调用
+        // `poll_new_outbound`（对 512 上限的 yamux 来说，那一步会清掉整条连接）。
+        let slot = SlotGuard::try_acquire(self.state.clone(), MUX_SOFT_STREAM_LIMIT).ok_or(
+            MuxOpenError::StreamLimit {
+                limit: MUX_SOFT_STREAM_LIMIT,
+            },
+        )?;
         let (tx, rx) = oneshot::channel();
         self.req_tx
             .send(tx)
             .await
-            .map_err(|_| anyhow!("yamux 会话已关闭，无法开流"))?;
-        match rx.await.map_err(|_| anyhow!("yamux 会话已关闭"))? {
-            Ok(s) => Ok(Box::pin(s.compat())),
-            Err(e) => bail!("yamux 打开 stream 失败：{e}"),
+            .map_err(|_| MuxOpenError::SessionClosed)?;
+        match rx.await.map_err(|_| MuxOpenError::SessionClosed)? {
+            // slot 随流一起归还；若这里提前返回/被取消，slot 的 Drop 也会归还。
+            Ok(s) => Ok(Box::pin(CountedStream {
+                inner: s.compat(),
+                _slot: slot,
+            })),
+            Err(e) => Err(MuxOpenError::Yamux(e)),
         }
     }
 }
@@ -354,6 +512,8 @@ async fn drive_client<S>(
     mut req_rx: mpsc::Receiver<OpenReq>,
     keepalive: Option<MuxKeepalive>,
     last_recv: Arc<Mutex<tokio::time::Instant>>,
+    state: Arc<SessionState>,
+    mut drained_rx: mpsc::UnboundedReceiver<()>,
 ) where
     S: futures::AsyncRead + futures::AsyncWrite + Unpin,
 {
@@ -368,6 +528,11 @@ async fn drive_client<S>(
         t
     });
     let mut pending: Option<OpenReq> = None;
+    // 所有 `MuxSession` 句柄都释放后（`req_rx` 关闭）不再接收新的开流请求，
+    // 但仍要把已交出去的流服务到结束：它们可能正被上层 relay 持有（例如
+    // 缓存会话因"满"被换下，或 `ServerLink` 被替换）。旧实现一看到 `req_rx`
+    // 关闭就 break 并 drop `Connection`，把所有仍然活跃的 stream 连坐关掉。
+    let mut requests_open = true;
 
     enum Ev {
         /// 收到入站 stream。frp 服务端不会主动向客户端开流，直接丢弃即可。
@@ -377,10 +542,16 @@ async fn drive_client<S>(
             OpenReq,
             std::result::Result<yamux::Stream, yamux::ConnectionError>,
         ),
+        /// 所有 `MuxSession` 句柄已释放；驱动转入"只排空、不开新流"阶段。
+        RequestsClosed,
         Closed,
     }
 
     loop {
+        if !requests_open && state.active.load(Ordering::Acquire) == 0 {
+            break;
+        }
+        let allow_drain = !requests_open;
         let fut = poll_fn(|cx| {
             // 1) 驱动会话，顺带取入站 stream（客户端模式下通常没有）
             match conn.poll_next_inbound(cx) {
@@ -392,11 +563,23 @@ async fn drive_client<S>(
                 std::task::Poll::Pending => {}
             }
 
+            if !requests_open {
+                // 只排空：连接仍要持续 poll 才能把在途数据写出去 / 读到 FIN。
+                return std::task::Poll::Pending;
+            }
+
             // 2) 处理开流请求（每条分支都会返回，所以不需要循环）
             if pending.is_none() {
                 match req_rx.poll_recv(cx) {
                     std::task::Poll::Ready(Some(tx)) => pending = Some(tx),
-                    std::task::Poll::Ready(None) => return std::task::Poll::Ready(Ev::Closed),
+                    std::task::Poll::Ready(None) => {
+                        requests_open = false;
+                        // 置位后再返回 RequestsClosed：此后最后一条活跃流 drop
+                        // 才会发归零通知（见 SlotGuard::drop）；驱动在循环顶部
+                        // 也会检查 active==0，不会漏掉置位前已归零的情况。
+                        state.requests_closed.store(true, Ordering::Release);
+                        return std::task::Poll::Ready(Ev::RequestsClosed);
+                    }
                     std::task::Poll::Pending => return std::task::Poll::Pending,
                 }
             }
@@ -432,8 +615,29 @@ async fn drive_client<S>(
                     }
                     continue;
                 }
+                _ = drained_rx.recv(), if allow_drain => {
+                    // 最后一条活跃流 drop 时驱动会被唤醒并退出。
+                    if state.active.load(Ordering::Acquire) == 0 {
+                        break;
+                    }
+                    continue;
+                }
             },
-            None => fut.await,
+            None => {
+                if allow_drain {
+                    tokio::select! {
+                        ev = fut => ev,
+                        _ = drained_rx.recv() => {
+                            if state.active.load(Ordering::Acquire) == 0 {
+                                break;
+                            }
+                            continue;
+                        }
+                    }
+                } else {
+                    fut.await
+                }
+            }
         };
 
         match ev {
@@ -447,6 +651,12 @@ async fn drive_client<S>(
             }
             Ev::Outbound(tx, r) => {
                 let _ = tx.send(r);
+            }
+            Ev::RequestsClosed => {
+                tracing::debug!(
+                    "yamux 会话句柄已全部释放，继续服务 {} 条活跃 stream 至结束",
+                    state.active.load(Ordering::Acquire)
+                );
             }
             Ev::Closed => break,
         }
@@ -601,5 +811,255 @@ mod tests {
         );
         let r = tokio::time::timeout(Duration::from_millis(300), acc.accept()).await;
         assert!(r.is_err(), "保活关闭后，静默会话在短窗口内不得被关");
+    }
+
+    /// x31：rust-yamux 默认 `max_num_streams = 512` 时，第 513 条
+    /// `open_stream` 会触发 `TooManyStreams` 并清掉整条连接（所有活跃流一起
+    /// 断开）。现在必须能正常开出 513 条并保持全部可用。
+    #[tokio::test]
+    async fn 超过原512流上限时513条并发流仍全部可用() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        const N: usize = 513;
+        let (srv, cli) = tokio::io::duplex(1024 * 1024);
+        let mut acc = serve_with_timeouts(
+            Box::pin(srv),
+            Duration::from_millis(20),
+            Duration::from_secs(3600),
+            None,
+        );
+        let session = MuxSession::new(Box::pin(cli), None);
+        let mut client_streams = Vec::with_capacity(N);
+        let mut server_streams = Vec::with_capacity(N);
+        for i in 0..N {
+            let mut s = tokio::time::timeout(Duration::from_secs(5), session.open_stream())
+                .await
+                .unwrap_or_else(|_| panic!("第 {} 条流 open 超时", i + 1))
+                .unwrap_or_else(|e| panic!("第 {} 条流 open 失败：{e}", i + 1));
+            s.write_all(&[i as u8]).await.expect("写");
+            let mut srv_s = tokio::time::timeout(Duration::from_secs(5), acc.accept())
+                .await
+                .unwrap_or_else(|_| panic!("第 {} 条流 accept 超时", i + 1))
+                .unwrap_or_else(|| panic!("第 {} 条流前会话已关闭", i + 1));
+            let mut b = [0u8; 1];
+            srv_s.read_exact(&mut b).await.expect("服务端读");
+            assert_eq!(b[0], i as u8);
+            // 回写 = 给客户端捎带 ACK，避免 256 条待 ACK 上限干扰本测试。
+            srv_s.write_all(&[i as u8]).await.expect("服务端回写");
+            srv_s.flush().await.expect("flush");
+            let mut echo = [0u8; 1];
+            s.read_exact(&mut echo).await.expect("客户端读回显");
+            assert_eq!(echo[0], i as u8);
+            client_streams.push(s);
+            server_streams.push(srv_s);
+        }
+        assert_eq!(client_streams.len(), 513, "必须能同时持有 513 条活跃流");
+        // 首尾流仍可用：再写读一轮，确认没有被第 513 次 open 连坐拆掉。
+        for idx in [0usize, N - 1] {
+            client_streams[idx]
+                .write_all(b"z")
+                .await
+                .expect("旧流仍可写");
+            client_streams[idx].flush().await.expect("flush");
+            let mut b = [0u8; 1];
+            server_streams[idx]
+                .read_exact(&mut b)
+                .await
+                .expect("旧流仍可读");
+            assert_eq!(&b, b"z");
+            server_streams[idx].write_all(b"q").await.expect("回写");
+            server_streams[idx].flush().await.expect("flush");
+            let mut q = [0u8; 1];
+            client_streams[idx]
+                .read_exact(&mut q)
+                .await
+                .expect("旧流回显");
+            assert_eq!(&q, b"q");
+        }
+    }
+
+    /// x31：达到 4096 条并发流软上限后，第 4097 次 open 立即返回
+    /// `StreamLimit`（不调用 yamux 的 `poll_new_outbound`，所以不会触发整连接
+    /// 清理）；已有流全部继续可用，释放一条后可以立刻再开一条。
+    #[tokio::test]
+    async fn 达到软上限后开流被非破坏性拒绝且旧流继续可用() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (srv, cli) = tokio::io::duplex(1024 * 1024);
+        let mut acc = serve_with_timeouts(
+            Box::pin(srv),
+            Duration::from_millis(20),
+            Duration::from_secs(3600),
+            None,
+        );
+        let session = MuxSession::new(Box::pin(cli), None);
+        let mut held = Vec::with_capacity(MUX_SOFT_STREAM_LIMIT);
+        for i in 0..MUX_SOFT_STREAM_LIMIT {
+            let mut s = tokio::time::timeout(Duration::from_secs(10), session.open_stream())
+                .await
+                .unwrap_or_else(|_| panic!("第 {} 条流 open 超时", i + 1))
+                .unwrap_or_else(|e| panic!("第 {} 条流 open 失败：{e}", i + 1));
+            s.write_all(b"x").await.expect("写");
+            let mut peer = tokio::time::timeout(Duration::from_secs(10), acc.accept())
+                .await
+                .unwrap_or_else(|_| panic!("第 {} 条流 accept 超时", i + 1))
+                .unwrap_or_else(|| panic!("第 {} 条流前会话已关闭", i + 1));
+            let mut b = [0u8; 1];
+            peer.read_exact(&mut b).await.expect("服务端读");
+            peer.write_all(b"x").await.expect("服务端回写 ACK");
+            peer.flush().await.expect("flush");
+            s.read_exact(&mut b).await.expect("客户端读回显");
+            held.push((s, peer));
+        }
+
+        // 第 4097 条：立即被软上限拒绝，不得等待、不得把连接拆掉。
+        let err = tokio::time::timeout(Duration::from_secs(1), session.open_stream())
+            .await
+            .expect("软上限拒绝必须是立即的（不能卡在 yamux 的 ACK 等待上）")
+            .err()
+            .expect("达到软上限后新开流应返回错误");
+        assert!(
+            matches!(
+                err.downcast_ref::<MuxOpenError>(),
+                Some(e) if e.is_stream_limit()
+            ),
+            "应返回 MuxOpenError::StreamLimit，实际：{err:#}"
+        );
+
+        // 已有流仍可用（首尾各验证一次）。
+        for idx in [0usize, held.len() - 1] {
+            held[idx].0.write_all(b"a").await.expect("旧流仍可写");
+            held[idx].0.flush().await.expect("flush");
+            let mut b = [0u8; 1];
+            held[idx].1.read_exact(&mut b).await.expect("旧流仍可读");
+            assert_eq!(&b, b"a");
+        }
+
+        // 释放一条 ⇒ 软上限按并发数回收，立刻可以再开一条。
+        drop(held.pop().expect("至少一条"));
+        let mut replacement = tokio::time::timeout(Duration::from_secs(2), session.open_stream())
+            .await
+            .expect("释放一条流后开流不应超时")
+            .expect("释放一条流后应能立刻再开");
+        replacement.write_all(b"r").await.expect("写替换流");
+        replacement.flush().await.expect("flush");
+        let mut peer = tokio::time::timeout(Duration::from_secs(2), acc.accept())
+            .await
+            .expect("应能 accept 替换流")
+            .expect("会话已关闭");
+        let mut b = [0u8; 1];
+        peer.read_exact(&mut b).await.expect("读替换流");
+        assert_eq!(&b, b"r");
+    }
+
+    /// x31：所有 `MuxSession` 句柄释放后，驱动不能立即 drop 连接；已经交出去
+    /// 的活跃流必须继续被服务到结束（缓存会话因"满"被换下 / `ServerLink`
+    /// 被替换时，旧连接上的 relay 不能连坐断开），最后一条流结束后才退出。
+    #[tokio::test]
+    async fn 会话句柄释放后活跃流仍被服务到结束() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (srv, cli) = tokio::io::duplex(64 * 1024);
+        let mut acc = serve_with_timeouts(
+            Box::pin(srv),
+            Duration::from_millis(20),
+            Duration::from_secs(3600), // 关掉空闲看门狗，只验证客户端驱动的排空
+            None,
+        );
+        let mut stream = {
+            let session = MuxSession::new(Box::pin(cli), None);
+            let mut s = session.open_stream().await.expect("开流");
+            s.write_all(b"x").await.expect("触发 SYN");
+            s
+        };
+        let mut peer = acc.accept().await.expect("服务端应收到流");
+        let mut b = [0u8; 1];
+        peer.read_exact(&mut b)
+            .await
+            .expect("句柄释放后服务端仍能读");
+        assert_eq!(&b, b"x");
+        peer.write_all(b"y").await.expect("服务端回写");
+        peer.flush().await.expect("flush");
+        stream
+            .read_exact(&mut b)
+            .await
+            .expect("句柄释放后客户端仍能读");
+        assert_eq!(&b, b"y");
+
+        // 最后一条流结束 ⇒ 驱动排空并退出 ⇒ 对端 accept 看到会话关闭。
+        drop((stream, peer));
+        let end = tokio::time::timeout(Duration::from_secs(2), acc.accept())
+            .await
+            .expect("活跃流结束后驱动应尽快退出并关闭连接");
+        assert!(matches!(end, None), "不应再交出流");
+    }
+
+    /// x31 相关：rust-yamux 的 `MAX_ACK_BACKLOG = 256` 只是让第 257 次开流
+    /// 等待对端 ACK（不是错误、也不拆会话）；对端一写回（ACK 随 DATA 捎带）
+    /// 就应放行，并保证新旧流都还能用。
+    #[tokio::test]
+    async fn 待确认流达256条时新开流等待而不是拆会话() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (srv, cli) = tokio::io::duplex(1024 * 1024);
+        let mut acc = serve_with_timeouts(
+            Box::pin(srv),
+            Duration::from_millis(20),
+            Duration::from_secs(3600),
+            None,
+        );
+        let session = MuxSession::new(Box::pin(cli), None);
+        let mut held = Vec::with_capacity(256);
+        for i in 0..256 {
+            let mut s = tokio::time::timeout(Duration::from_secs(2), session.open_stream())
+                .await
+                .unwrap_or_else(|_| panic!("第 {} 条流 open 超时", i + 1))
+                .unwrap_or_else(|e| panic!("第 {} 条流 open 失败：{e}", i + 1));
+            s.write_all(b"x").await.expect("写");
+            let mut peer = tokio::time::timeout(Duration::from_secs(2), acc.accept())
+                .await
+                .unwrap_or_else(|_| panic!("第 {} 条流 accept 超时", i + 1))
+                .unwrap_or_else(|| panic!("第 {} 条流前会话已关闭", i + 1));
+            let mut b = [0u8; 1];
+            peer.read_exact(&mut b).await.expect("服务端读");
+            // 故意不回写：服务端只读不写时 ACK 不会随 DATA/WindowUpdate 捎带。
+            held.push((s, peer));
+        }
+
+        // 第 257 条：待 ACK 流已满 256，yamux 应返回 Pending 等待，而不是错误。
+        let session2 = session.clone();
+        let mut opener = tokio::spawn(async move { session2.open_stream().await });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(120), &mut opener)
+                .await
+                .is_err(),
+            "257 次开流应等待对端 ACK（不能提前成功）"
+        );
+        // 对端在任意一条已接受流上写 1 字节：DATA 带 ACK，释放一个待 ACK 名额。
+        held[0].1.write_all(b"a").await.expect("服务端写回 ACK");
+        held[0].1.flush().await.expect("flush");
+        let mut s257 = tokio::time::timeout(Duration::from_secs(2), opener)
+            .await
+            .expect("对端回 ACK 后第 257 次开流应完成")
+            .expect("opener 任务 join 失败")
+            .expect("第 257 次开流失败");
+
+        // 新流可用，旧流也没有被拆。
+        s257.write_all(b"y").await.expect("写新流");
+        s257.flush().await.expect("flush");
+        let mut peer257 = tokio::time::timeout(Duration::from_secs(2), acc.accept())
+            .await
+            .expect("应能 accept 第 257 条流")
+            .expect("会话已关闭");
+        let mut b = [0u8; 1];
+        peer257.read_exact(&mut b).await.expect("读新流");
+        assert_eq!(&b, b"y");
+        held[0].0.write_all(b"b").await.expect("旧流仍可写");
+        held[0].0.flush().await.expect("flush");
+        let mut c = [0u8; 1];
+        held[0].1.read_exact(&mut c).await.expect("旧流仍可读");
+        assert_eq!(&c, b"b");
+
+        drop((s257, peer257, held, session));
     }
 }

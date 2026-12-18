@@ -144,14 +144,35 @@ async fn lookup_local_visitor(user: &str, name: &str) -> Result<LocalVisitor> {
 // 现在由 [`TunnelManager`] 在独立任务里建隧道；等待者只等 `fallbackTimeoutMs`。
 // 超时后打洞继续跑，建好的会话存进 `Ready`，下一条连接直接 `open_stream` 复用。
 
+/// 一次 `open_stream` 失败的两类语义。
+enum TunnelOpenError {
+    /// 会话本身仍健康，只是本会话的并发 stream 配额已满（如 KCP+yamux 的
+    /// 4096 软上限）。旧会话上的活跃流继续可用，只需再建一条新隧道。
+    Full,
+    /// 会话真的失效（连接断开 / 打洞通道损坏），需要作废并重建。
+    Failed(anyhow::Error),
+}
+
 /// 一条可在其上反复开流的 P2P 隧道会话（`P2PSession` 的 trait object 版本）。
 trait TunnelSession: Send + Sync {
-    fn open_stream(&self) -> Pin<Box<dyn Future<Output = Result<BoxStream>> + Send + '_>>;
+    fn open_stream(
+        &self,
+    ) -> Pin<Box<dyn Future<Output = std::result::Result<BoxStream, TunnelOpenError>> + Send + '_>>;
 }
 
 impl TunnelSession for p2p::P2PSession {
-    fn open_stream(&self) -> Pin<Box<dyn Future<Output = Result<BoxStream>> + Send + '_>> {
-        Box::pin(p2p::P2PSession::open_stream(self))
+    fn open_stream(
+        &self,
+    ) -> Pin<Box<dyn Future<Output = std::result::Result<BoxStream, TunnelOpenError>> + Send + '_>>
+    {
+        Box::pin(async move {
+            match p2p::P2PSession::open_stream(self).await {
+                Ok(stream) => Ok(stream),
+                // KCP+yamux 的"会话已满"不是故障：旧会话上的活跃流仍然可用。
+                Err(e) if p2p::is_session_full_error(&e) => Err(TunnelOpenError::Full),
+                Err(e) => Err(TunnelOpenError::Failed(e)),
+            }
+        })
     }
 }
 
@@ -311,7 +332,18 @@ impl TunnelManager {
                     };
                     match opened {
                         Ok(stream) => return Ok(stream),
-                        Err(e) => {
+                        Err(TunnelOpenError::Full) => {
+                            // 会话仍健康，只是并发 stream 到了软上限：把它从缓存
+                            // 入口换下（旧会话上的活跃流由 MuxSession 驱动继续
+                            // 服务到结束），立刻打一条新隧道。不进入 Failed 的
+                            // 500ms 退避，否则下一个连接只会白白超时回退。
+                            debug!("缓存的 P2P 隧道并发 stream 已满，保留活跃流并新建隧道");
+                            self.invalidate(&session);
+                            if deadline.is_some_and(|d| tokio::time::Instant::now() >= d) {
+                                return Err(Self::timeout_error(timeout));
+                            }
+                        }
+                        Err(TunnelOpenError::Failed(e)) => {
                             debug!(error = %e, "复用的 P2P 隧道已失效，准备重新建立");
                             self.invalidate(&session);
                             if deadline.is_some_and(|d| tokio::time::Instant::now() >= d) {
@@ -388,7 +420,11 @@ impl TunnelManager {
         self.changed.send_replace(generation);
     }
 
-    /// 把开流失败的那条 `Ready` 会话摘掉（只摘自己试过的那条，别误伤新会话）。
+    /// 把开流失败/已满的那条 `Ready` 会话摘掉（只摘自己试过的那条，别误伤新会话）。
+    ///
+    /// 摘掉只是不再把它当作缓存入口。KCP+yamux 的 `MuxSession` 驱动在所有
+    /// 句柄释放后仍会把已经交出去的流服务到结束，所以旧会话上的活跃 relay
+    /// 不会因为这里换下缓存而断开；新连接会走新打的隧道。
     fn invalidate(&self, session: &Arc<dyn TunnelSession>) {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if let TunnelState::Ready {
@@ -1054,12 +1090,17 @@ mod tests {
     }
 
     impl TunnelSession for FakeTunnel {
-        fn open_stream(&self) -> Pin<Box<dyn Future<Output = Result<BoxStream>> + Send + '_>> {
+        fn open_stream(
+            &self,
+        ) -> Pin<
+            Box<dyn Future<Output = std::result::Result<BoxStream, TunnelOpenError>> + Send + '_>,
+        > {
             let tx = self.peer_tx.clone();
             Box::pin(async move {
                 let (a, b) = tokio::io::duplex(64 * 1024);
-                tx.send(b)
-                    .map_err(|_| anyhow::anyhow!("fake tunnel peer receiver dropped"))?;
+                tx.send(b).map_err(|_| {
+                    TunnelOpenError::Failed(anyhow::anyhow!("fake tunnel peer receiver dropped"))
+                })?;
                 Ok(Box::pin(a) as BoxStream)
             })
         }
@@ -1069,7 +1110,11 @@ mod tests {
     struct NoopTunnel;
 
     impl TunnelSession for NoopTunnel {
-        fn open_stream(&self) -> Pin<Box<dyn Future<Output = Result<BoxStream>> + Send + '_>> {
+        fn open_stream(
+            &self,
+        ) -> Pin<
+            Box<dyn Future<Output = std::result::Result<BoxStream, TunnelOpenError>> + Send + '_>,
+        > {
             Box::pin(async move {
                 let (stream, _peer) = tokio::io::duplex(1024);
                 Ok(Box::pin(stream) as BoxStream)
@@ -1091,6 +1136,97 @@ mod tests {
                 Ok(Arc::new(NoopTunnel) as Arc<dyn TunnelSession>)
             })
         })
+    }
+
+    /// 每次 `open_stream` 计数、超过 `limit` 就报"会话已满"的假隧道；
+    /// 用来复现 KCP+yamux 达到并发流软上限时的换隧道行为（x31）。
+    struct BoundedTunnel {
+        peer_tx: tokio::sync::mpsc::UnboundedSender<tokio::io::DuplexStream>,
+        opened: AtomicUsize,
+        limit: usize,
+    }
+
+    impl TunnelSession for BoundedTunnel {
+        fn open_stream(
+            &self,
+        ) -> Pin<
+            Box<dyn Future<Output = std::result::Result<BoxStream, TunnelOpenError>> + Send + '_>,
+        > {
+            let tx = self.peer_tx.clone();
+            Box::pin(async move {
+                if self.opened.fetch_add(1, Ordering::SeqCst) >= self.limit {
+                    return Err(TunnelOpenError::Full);
+                }
+                let (a, b) = tokio::io::duplex(64 * 1024);
+                tx.send(b).map_err(|_| {
+                    TunnelOpenError::Failed(anyhow::anyhow!("bounded tunnel peer dropped"))
+                })?;
+                Ok(Box::pin(a) as BoxStream)
+            })
+        }
+    }
+
+    /// x31：缓存的 KCP+yamux 会话达到并发流上限时，必须
+    /// 1) 立刻新建另一条隧道（不走 Failed 的 500ms 退避）；
+    /// 2) 旧会话上的活跃 stream 继续可读写（不能连坐拆掉）。
+    #[tokio::test]
+    async fn full_tunnel_is_replaced_without_killing_active_streams() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let punches = Arc::new(AtomicUsize::new(0));
+        let (peer_tx, mut peer_rx) =
+            tokio::sync::mpsc::unbounded_channel::<tokio::io::DuplexStream>();
+        let punch: PunchFn = {
+            let punches = punches.clone();
+            let peer_tx = peer_tx.clone();
+            Arc::new(move || {
+                let punches = punches.clone();
+                let peer_tx = peer_tx.clone();
+                Box::pin(async move {
+                    punches.fetch_add(1, Ordering::SeqCst);
+                    Ok(Arc::new(BoundedTunnel {
+                        peer_tx,
+                        opened: AtomicUsize::new(0),
+                        limit: 1,
+                    }) as Arc<dyn TunnelSession>)
+                })
+            })
+        };
+        let manager = Arc::new(TunnelManager::new(punch));
+
+        // 第一条隧道（每条只允许 1 条并发流）→ 第一条流。
+        let mut first = tokio::time::timeout(Duration::from_secs(2), manager.acquire(None))
+            .await
+            .expect("首条隧道建立超时")
+            .expect("首条流应成功");
+        let mut first_peer = peer_rx.recv().await.expect("第一条流的对端");
+        assert_eq!(punches.load(Ordering::SeqCst), 1);
+
+        // 第二次 acquire 撞上"已满"：必须立刻打新隧道，而不是 500ms 退避。
+        let started = std::time::Instant::now();
+        let second = tokio::time::timeout(Duration::from_secs(2), manager.acquire(None))
+            .await
+            .expect("满会话后应立刻新建隧道，而不是卡住")
+            .expect("第二条流应由新隧道提供");
+        let second_peer = peer_rx.recv().await.expect("第二条流的对端");
+        assert_eq!(punches.load(Ordering::SeqCst), 2, "满会话必须触发新打洞");
+        assert!(
+            started.elapsed() < Duration::from_millis(400),
+            "换隧道不应走 Failed 的 500ms 退避：{:?}",
+            started.elapsed()
+        );
+
+        // 旧隧道上的第一条流不能被换缓存动作连坐断开。
+        first.write_all(b"alive").await.expect("旧流仍可写");
+        first.flush().await.expect("flush");
+        let mut got = [0u8; 5];
+        tokio::time::timeout(Duration::from_secs(2), first_peer.read_exact(&mut got))
+            .await
+            .expect("旧流读超时")
+            .expect("旧流仍可读");
+        assert_eq!(&got, b"alive", "满会话换下后旧流必须继续可用");
+
+        drop((first, first_peer, second, second_peer));
     }
 
     /// Round 9：控制连接重连时服务端**沿用同一个 run_id**，但 P2PRoute /

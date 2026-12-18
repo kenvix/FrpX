@@ -736,7 +736,10 @@ impl P2PSession {
                     _endpoint: endpoint.clone(),
                 }) as BoxStream)
             }
-            Self::OfficialKcp { mux } => mux.open_stream().await,
+            // 用 `try_open_stream` 保留 `MuxOpenError::StreamLimit` 的类型信息：
+            // visitor 的 TunnelManager 据此知道"会话仍健康、只是并发流已满"，
+            // 应当新建另一条隧道而不是把这条缓存会话当成故障拆掉。
+            Self::OfficialKcp { mux } => Ok(mux.try_open_stream().await?),
             Self::Single(slot) => {
                 let mut g = slot.lock().await;
                 g.take()
@@ -745,6 +748,15 @@ impl P2PSession {
             }
         }
     }
+}
+
+/// 这次开流失败是否只是"本会话的并发 stream 配额已满"（会话本身仍健康）。
+///
+/// `MuxSession::try_open_stream` 在达到软上限时直接返回该错误，不会让
+/// rust-yamux 走到 `TooManyStreams` 的整连接清理路径；已有流继续可用。
+pub(crate) fn is_session_full_error(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<nfrp_common::frp::mux::MuxOpenError>()
+        .is_some_and(|e| e.is_stream_limit())
 }
 
 /// visitor 侧：建立可复用的 P2P 隧道会话（供 visitor 的后台任务调用）。
@@ -1116,6 +1128,8 @@ async fn official_visitor_session(
         {
             // 官方 NatHole 的 KCP 会话固定用 conv=1，并在上面再跑 yamux；
             // yamux 会话可反复 `open_stream`，每个本地连接开一条 stream。
+            // yamux 的 512 流上限已提高，且 `MuxSession` 在 4096 条并发流时
+            // 以 `StreamLimit` 非破坏性拒绝（由 TunnelManager 换新隧道）。
             let conv = 1;
             let kcp_stream = kcp::KcpStream::spawn(Arc::new(sock), raddr, conv, None);
             let mux = nfrp_common::frp::mux::MuxSession::new(
@@ -2913,5 +2927,22 @@ mod tests {
             "单 STUN 映射地址按官方 Prepare 语义重复一次"
         );
         task.await.unwrap();
+    }
+
+    /// x31：KCP+yamux 的"并发 stream 已满"必须能被 visitor 识别为
+    /// `TunnelOpenError::Full`（经 `anyhow` 的 downcast），而普通错误不能。
+    #[test]
+    fn session_full_error_is_recognized() {
+        let full: anyhow::Error = nfrp_common::frp::mux::MuxOpenError::StreamLimit {
+            limit: nfrp_common::frp::mux::MUX_SOFT_STREAM_LIMIT,
+        }
+        .into();
+        assert!(
+            is_session_full_error(&full),
+            "StreamLimit 必须被识别为会话满"
+        );
+        let closed: anyhow::Error = nfrp_common::frp::mux::MuxOpenError::SessionClosed.into();
+        assert!(!is_session_full_error(&closed));
+        assert!(!is_session_full_error(&anyhow::anyhow!("其他错误")));
     }
 }
