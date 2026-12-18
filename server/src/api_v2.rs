@@ -20,7 +20,11 @@
 //! 所以 [`route`] 对任何非 `/api/v2/` 的路径都返回 `None`，由 v1 的
 //! 老代码去处理。
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::Arc,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 use nfrp_common::config::{ProxyConfig, ServerConfig};
 
@@ -29,6 +33,7 @@ use crate::{
     audit::AuditFilter,
     observability::encode_json,
     registry::{PortProtocol, Registry},
+    vhost::VhostKind,
 };
 
 /// 所有 v2 路径的前缀。
@@ -257,10 +262,18 @@ const GET_PATHS: &[&str] = &[
     "/visitors",
     "/ports",
     "/audit",
+    // 官方 frp v0.72.1 管理 API（见本文件末尾「官方管理 API 兼容层」）
+    "/users",
+    "/system/info",
 ];
 
 /// 只接受 POST 的路径（写操作）。
-const POST_PATHS: &[&str] = &["/proxies/add", "/proxies/remove", "/clients/kick"];
+const POST_PATHS: &[&str] = &[
+    "/proxies/add",
+    "/proxies/remove",
+    "/clients/kick",
+    "/system/prune",
+];
 
 /// 尝试按 v2 处理一条请求。
 ///
@@ -308,15 +321,41 @@ async fn dispatch(
     let out = match (m.as_str(), rest) {
         ("GET", "" | "/") | ("GET", "/version") => Ok(version_response()),
         ("GET", "/status") => Ok(status_response(registry)),
+        // `/clients` / `/proxies` 与 NFRP 自己的 v2 列表同路径：默认保持
+        // NFRP 形状（`{api,data,pagination}`），显式 `?format=official` 时
+        // 才返回官方 v0.72.1 的 `{code,msg,data:{total,page,pageSize,items}}`。
+        ("GET", "/clients") if wants_official_envelope(q) => {
+            Ok(official_v2_clients_list(registry, q))
+        }
+        ("GET", "/proxies") if wants_official_envelope(q) => {
+            Ok(official_v2_proxies_list(registry, q))
+        }
         ("GET", "/clients") => clients_response(registry, q),
         ("GET", "/proxies") => proxies_response(registry, q),
         ("GET", "/visitors") => visitors_response(registry, q),
         ("GET", "/ports") => ports_response(registry, q),
         ("GET", "/audit") => audit_response(registry, q),
+        // 官方 frp v0.72.1 `/api/v2/*` 兼容路由。
+        //
+        // 这几条与 NFRP 自定义路由**不冲突**，直接返回官方 `{code,msg,data}`
+        // 信封；与 NFRP 同路径的 `/clients`、`/proxies` 列表默认仍回 NFRP
+        // 形状，只有显式 `?format=official` 才切到官方形状（避免破坏既有
+        // NFRP 调用方）。
+        ("GET", "/users") => Ok(official_v2_users(registry, q)),
+        ("GET", "/system/info") => Ok(official_v2_system_info(registry, cfg)),
+        ("POST", "/system/prune") => Ok(official_v2_system_prune(registry, q)),
         ("POST", "/proxies/add") => add_proxy_response(registry, cfg, body).await,
         ("POST", "/proxies/remove") => remove_proxy_response(registry, body).await,
         ("POST", "/clients/kick") => kick_response(registry, body).await,
         _ => {
+            // 官方的**单条**路由（`/api/v2/clients/{key}`、
+            // `/api/v2/proxies/{name}`、`/api/v2/proxies/{name}/traffic`）
+            // 与 NFRP 现有路径不冲突：NFRP 没有 GET 这个形状的同名路由，
+            // 所以在这里直接接管。非 GET 不接管 —— `POST /api/v2/clients/kick`、
+            // `POST /api/v2/proxies/add|remove` 仍是 NFRP 的写接口。
+            if let Some(r) = official_v2_item_route(registry, m.as_str(), rest) {
+                return Ok(r);
+            }
             // 路径对但方法不对，要给 405 而不是 404 ——
             // 前者能让调用方立刻发现自己漏了 POST，后者会被误当成"接口写错了"
             if GET_PATHS.contains(&rest) || POST_PATHS.contains(&rest) {
@@ -379,7 +418,7 @@ fn version_response() -> Response {
 }
 
 fn status_response(registry: &Registry) -> Response {
-    let snap = registry.observ.snapshot();
+    let snap = registry.metrics_snapshot();
     let clients = registry.clients();
     let proxy_count: usize = clients.iter().map(|c| c.proxies.len()).sum();
     let limits = registry.limits();
@@ -904,6 +943,1202 @@ async fn kick_response(registry: &Arc<Registry>, body: &str) -> Result<Response,
         .await
         .map(action_ok)
         .map_err(admin_error)
+}
+
+// ---------------------------------------------------------------------------
+// 官方 frp v0.72.1 管理 API 兼容层
+// ---------------------------------------------------------------------------
+//
+// 背景见 run/ROUND24-FEATURE-MATRIX.md §8：NFRP 原有的 `/api/status`、
+// `/api/v2/*` 是自研形状，官方 frps 的仪表盘 / SDK / 工具认的是另一套路由与
+// JSON。这里在**不改动**现有 NFRP 路由（除显式 `?format=official` 的列表）
+// 的前提下，按官方 v0.72.1 的 `server/api_router.go`、`server/http/controller*.go`
+// 和 `server/http/model/*.go` 复刻路由与响应形状。
+//
+// 两类信封要分清：
+//
+// * v1 路由成功时回**裸 JSON**（数组 / 对象），失败时回
+//   `{"Code":<status>,"Msg":"..."}`（官方 `GeneralResponse` 没有 json tag，
+//   所以键名是大写 —— 这不是笔误，官方实测就是 `{"Code":404,"Msg":...}`）；
+// * v2 路由一律 `{"code":<status>,"msg":"...","data":...}`：成功 `code=200`、
+//   `msg="success"`；失败 `data=null`。
+//
+// 数据映射（「在现有数据上尽量对齐」）：
+//
+// * `totalTrafficIn/Out` ← 全局 `bytes_up`/`bytes_down`（官方是「今日」计数，
+//   NFRP 只有进程累计值 —— 语义近似，非逐日重置）；
+// * `curConns` ← `conns_active`（聚合）、`curConns`（单代理）← 端口组在途数；
+// * `clientCounts` ← `clients_active`；`proxyTypeCount` ← 在线代理按类型计数；
+// * 客户端 `key` 按官方 `composeClientKey(user, clientID)` 计算
+//   （空 user 时就是 clientID；否则 `user.clientID`）；
+// * NFRP 记录里没有「离线代理统计」：`cleared` 恒为 0，`total` 是当前在线数；
+// * NFRP 不记单代理流量 / 首连时间 / 客户端版本与主机名：相应字段为 0 / 空；
+// * `conf` 由在线注册表（类型、加密/压缩、带宽）+ 端口表（remotePort）+
+//   vhost 路由表（域名 / locations / headers / group）拼出，缺的字段按官方
+//   `omitempty` 省略。
+
+fn official_v1_json(status: u16, msg: &str) -> Response {
+    Response::json(
+        status,
+        serde_json::json!({ "Code": status, "Msg": msg }).to_string(),
+    )
+}
+
+fn official_v1_ok(v: serde_json::Value) -> Response {
+    Response::json(200, v.to_string())
+}
+
+fn official_v1_method_not_allowed() -> Response {
+    official_v1_json(405, "Method Not Allowed")
+}
+
+fn official_v2_ok(data: serde_json::Value) -> Response {
+    Response::json(
+        200,
+        serde_json::json!({ "code": 200, "msg": "success", "data": data }).to_string(),
+    )
+}
+
+fn official_v2_err(status: u16, msg: &str) -> Response {
+    Response::json(
+        status,
+        serde_json::json!({ "code": status, "msg": msg, "data": null }).to_string(),
+    )
+}
+
+/// NFRP 的 `/api/v2/clients`、`/api/v2/proxies` 与官方列表同路径但信封不同。
+/// 默认继续回 NFRP 形状；显式 `?format=official`（或 `?envelope=official`）
+/// 才切换到官方的 `{code,msg,data:{total,page,pageSize,items}}` 形状。
+fn wants_official_envelope(q: &Query) -> bool {
+    let is_official = |v: &str| {
+        v.eq_ignore_ascii_case("official")
+            || v.eq_ignore_ascii_case("frp")
+            || v.eq_ignore_ascii_case("v0.72.1")
+    };
+    q.get("format").is_some_and(|v| is_official(v))
+        || q.get("envelope").is_some_and(|v| is_official(v))
+}
+
+/// 官方 frp v0.72.1 的 **v1** 管理路由（`/api/serverinfo`、`/api/proxy/{type}`、
+/// `/api/proxies/{name}`、`/api/traffic/{name}`、`/api/clients[/{key}]`、
+/// `DELETE /api/proxies`）。
+///
+/// 返回 `None` 表示不是这些路由（或该路径/方法仍归 NFRP 自己管，例如
+/// `POST /api/proxies/add|remove`、`POST /api/clients/kick`），调用方继续走
+/// 原来的 v1 分发。`/api/v2/*` 的官方路由在 [`dispatch`] 里处理。
+pub fn route_official(
+    registry: &Arc<Registry>,
+    cfg: &Arc<ServerConfig>,
+    method: &str,
+    path: &str,
+    query: &str,
+) -> Option<Response> {
+    // HEAD 按 GET 处理：响应体由面板的 send(..., head_only) 统一剥掉。
+    let m = if method.eq_ignore_ascii_case("HEAD") {
+        "GET".to_string()
+    } else {
+        method.to_ascii_uppercase()
+    };
+    let m = m.as_str();
+    let q = parse_query(query);
+
+    if path == "/api/serverinfo" {
+        return Some(if m == "GET" {
+            official_v1_ok(server_info_json(registry, cfg))
+        } else {
+            official_v1_method_not_allowed()
+        });
+    }
+    if path == "/api/clients" {
+        return Some(if m == "GET" {
+            official_v1_clients(registry, &q)
+        } else {
+            official_v1_method_not_allowed()
+        });
+    }
+    if path == "/api/proxies" {
+        return Some(if m == "DELETE" {
+            official_v1_delete_offline_proxies(&q)
+        } else {
+            official_v1_method_not_allowed()
+        });
+    }
+    if let Some(raw) = path.strip_prefix("/api/clients/") {
+        // `POST /api/clients/kick` 仍是 NFRP 的写接口。
+        if m != "GET" {
+            return None;
+        }
+        let key = nfrp_common::http1::percent_decode(raw);
+        return Some(official_v1_client_detail(registry, &key));
+    }
+    if let Some(raw) = path.strip_prefix("/api/proxies/") {
+        // `POST /api/proxies/add|remove` 仍是 NFRP 的写接口。
+        if m != "GET" {
+            return None;
+        }
+        let name = nfrp_common::http1::percent_decode(raw);
+        if name.is_empty() || name.contains('/') {
+            return Some(official_v1_json(404, "no proxy info found"));
+        }
+        return Some(official_v1_proxy_by_name(registry, &name));
+    }
+    if let Some(raw) = path.strip_prefix("/api/proxy/") {
+        let (type_raw, name_raw) = match raw.split_once('/') {
+            Some((t, n)) => (t, Some(n)),
+            None => (raw, None),
+        };
+        if type_raw.is_empty() {
+            return None;
+        }
+        let proxy_type = nfrp_common::http1::percent_decode(type_raw);
+        let name = name_raw.map(nfrp_common::http1::percent_decode);
+        return Some(match (m, name) {
+            ("GET", None) => official_v1_proxies_by_type(registry, &proxy_type),
+            ("GET", Some(name)) if !name.is_empty() => {
+                official_v1_proxy_by_type_and_name(registry, &proxy_type, &name)
+            }
+            ("GET", Some(_)) => official_v1_json(404, "no proxy info found"),
+            _ => official_v1_method_not_allowed(),
+        });
+    }
+    if let Some(raw) = path.strip_prefix("/api/traffic/") {
+        if m != "GET" {
+            return Some(official_v1_method_not_allowed());
+        }
+        let name = nfrp_common::http1::percent_decode(raw);
+        if name.is_empty() || name.contains('/') {
+            return Some(official_v1_json(404, "no proxy info found"));
+        }
+        return Some(official_v1_traffic(registry, &name));
+    }
+    None
+}
+
+fn official_v1_delete_offline_proxies(q: &Query) -> Response {
+    match q.get("status").map(String::as_str) {
+        Some("offline") => official_v1_ok(serde_json::json!({ "Code": 200, "Msg": "success" })),
+        _ => official_v1_json(400, "status only support offline"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 官方 v1 读接口
+// ---------------------------------------------------------------------------
+
+fn official_v1_clients(registry: &Registry, q: &Query) -> Response {
+    let user = q.get("user").map(String::as_str).unwrap_or("");
+    let client_id = q
+        .get("clientId")
+        .or_else(|| q.get("clientID"))
+        .map(String::as_str)
+        .unwrap_or("");
+    let run_id = q
+        .get("runId")
+        .or_else(|| q.get("runID"))
+        .map(String::as_str)
+        .unwrap_or("");
+    let status = q
+        .get("status")
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    let mut items: Vec<serde_json::Value> = registry
+        .clients()
+        .into_iter()
+        .filter(|c| user.is_empty() || c.user == user)
+        .filter(|c| client_id.is_empty() || c.client_id == client_id)
+        .filter(|c| run_id.is_empty() || c.run_id == run_id)
+        .filter(|_| match status.as_str() {
+            // 官方 `matchStatusFilter`：未知值按"不过滤"处理。
+            "" | "all" | "online" => true,
+            "offline" => false,
+            _ => true,
+        })
+        .map(|c| client_info_json(registry, &c))
+        .collect();
+    items.sort_by(|a, b| {
+        let key = |v: &serde_json::Value, k: &str| {
+            v.get(k)
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .to_string()
+        };
+        key(a, "user")
+            .cmp(&key(b, "user"))
+            .then_with(|| key(a, "clientID").cmp(&key(b, "clientID")))
+            .then_with(|| key(a, "key").cmp(&key(b, "key")))
+    });
+    official_v1_ok(serde_json::Value::Array(items))
+}
+
+fn official_v1_client_detail(registry: &Registry, key: &str) -> Response {
+    let clients = registry.clients();
+    match find_client(&clients, key) {
+        Some(c) => official_v1_ok(client_info_json(registry, c)),
+        None => official_v1_json(404, &format!("client {key} not found")),
+    }
+}
+
+fn official_v1_proxies_by_type(registry: &Registry, proxy_type: &str) -> Response {
+    let items: Vec<serde_json::Value> = proxy_views(registry)
+        .iter()
+        .filter(|v| v.proxy_type == proxy_type)
+        .map(proxy_stats_json)
+        .collect();
+    official_v1_ok(serde_json::json!({ "proxies": items }))
+}
+
+fn official_v1_proxy_by_type_and_name(
+    registry: &Registry,
+    proxy_type: &str,
+    name: &str,
+) -> Response {
+    let views = proxy_views(registry);
+    match find_proxy(&views, Some(proxy_type), name) {
+        Some(v) => official_v1_ok(proxy_stats_json(v)),
+        None => official_v1_json(404, "no proxy info found"),
+    }
+}
+
+fn official_v1_proxy_by_name(registry: &Registry, name: &str) -> Response {
+    let views = proxy_views(registry);
+    match find_proxy(&views, None, name) {
+        Some(v) => official_v1_ok(proxy_stats_json(v)),
+        None => official_v1_json(404, "no proxy info found"),
+    }
+}
+
+fn official_v1_traffic(registry: &Registry, name: &str) -> Response {
+    let views = proxy_views(registry);
+    if find_proxy(&views, None, name).is_none() {
+        return official_v1_json(404, "no proxy info found");
+    }
+    // NFRP 没有单代理 / 逐日流量账本；保留官方 7 天数组形状，值填 0。
+    official_v1_ok(serde_json::json!({
+        "name": name,
+        "trafficIn": [0, 0, 0, 0, 0, 0, 0],
+        "trafficOut": [0, 0, 0, 0, 0, 0, 0],
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// 官方 v2 读 / 写接口
+// ---------------------------------------------------------------------------
+
+fn official_v2_users(registry: &Registry, q: &Query) -> Response {
+    let (page, page_size) = match official_page_params(q) {
+        Ok(p) => p,
+        Err(msg) => return official_v2_err(400, &msg),
+    };
+    let needle = q
+        .get("q")
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    let mut users: BTreeMap<String, (i64, i64)> = BTreeMap::new();
+    for c in registry.clients() {
+        users.entry(c.user).or_default().0 += 1;
+    }
+    for v in proxy_views(registry) {
+        users.entry(v.user).or_default().1 += 1;
+    }
+    let items: Vec<serde_json::Value> = users
+        .into_iter()
+        .filter(|(user, _)| needle.is_empty() || user.to_ascii_lowercase().contains(&needle))
+        .map(|(user, (client_count, proxy_count))| {
+            serde_json::json!({
+                "user": user,
+                "clientCount": client_count,
+                "proxyCount": proxy_count,
+            })
+        })
+        .collect();
+    let total = items.len();
+    let page_items: Vec<serde_json::Value> = paginate_official(items, page, page_size);
+    official_v2_ok(serde_json::json!({
+        "total": total,
+        "page": page,
+        "pageSize": page_size,
+        "items": page_items,
+    }))
+}
+
+fn official_v2_system_info(registry: &Registry, cfg: &ServerConfig) -> Response {
+    let mut config = server_config_json(cfg);
+    // v2 的 `config` / `status` 字段没有 `omitempty`，两个可选字段要补默认值。
+    if config.get("allowPortsStr").is_none() {
+        config["allowPortsStr"] = String::new().into();
+    }
+    if config.get("tlsForce").is_none() {
+        config["tlsForce"] = false.into();
+    }
+    let status = server_status_json(registry);
+    official_v2_ok(serde_json::json!({
+        "version": nfrp_common::frp::FRP_WIRE_VERSION,
+        "config": config,
+        "status": status,
+    }))
+}
+
+fn official_v2_system_prune(registry: &Registry, q: &Query) -> Response {
+    let prune_type = q
+        .get("type")
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    if prune_type.is_empty() {
+        return official_v2_err(400, "type is required");
+    }
+    if prune_type != "offline_proxies" {
+        return official_v2_err(400, "type must be one of offline_proxies");
+    }
+    // NFRP 不保留离线代理统计 → 没有可清的条目；`total` 对齐官方 = 当前总数。
+    let total = proxy_views(registry).len();
+    official_v2_ok(serde_json::json!({
+        "type": prune_type,
+        "cleared": 0,
+        "total": total,
+    }))
+}
+
+/// 官方 v2 的**单条**路由；返回 `None` 表示 `rest` 不是这些路径（或不是 GET，
+/// 交回 NFRP 的写接口 / 404 逻辑）。
+fn official_v2_item_route(registry: &Registry, method: &str, rest: &str) -> Option<Response> {
+    if method != "GET" {
+        return None;
+    }
+    if let Some(raw) = rest.strip_prefix("/clients/") {
+        if raw.is_empty() {
+            return Some(official_v2_err(404, "client  not found"));
+        }
+        let key = nfrp_common::http1::percent_decode(raw);
+        return Some(official_v2_client_detail(registry, &key));
+    }
+    if let Some(raw) = rest.strip_prefix("/proxies/") {
+        if let Some(raw_name) = raw.strip_suffix("/traffic") {
+            let name = nfrp_common::http1::percent_decode(raw_name);
+            return Some(official_v2_proxy_traffic(registry, &name));
+        }
+        if raw.is_empty() {
+            return Some(official_v2_err(404, "no proxy info found"));
+        }
+        let name = nfrp_common::http1::percent_decode(raw);
+        return Some(official_v2_proxy_detail(registry, &name));
+    }
+    None
+}
+
+fn official_v2_client_detail(registry: &Registry, key: &str) -> Response {
+    let clients = registry.clients();
+    let Some(client) = find_client(&clients, key) else {
+        return official_v2_err(404, &format!("client {key} not found"));
+    };
+    let views = proxy_views(registry);
+    let owned: Vec<&ProxyView> = views.iter().filter(|v| v.run_id == client.run_id).collect();
+    let cur_conns: i64 = owned.iter().map(|v| v.cur_conns).sum();
+    let mut info = client_info_json(registry, client);
+    info["status"] = serde_json::json!({
+        "phase": "online",
+        "curConns": cur_conns,
+        "proxyCount": owned.len(),
+    });
+    official_v2_ok(info)
+}
+
+fn official_v2_proxy_detail(registry: &Registry, name: &str) -> Response {
+    let views = proxy_views(registry);
+    match find_proxy(&views, None, name) {
+        Some(v) => official_v2_ok(v2_proxy_json(v)),
+        None => official_v2_err(404, "no proxy info found"),
+    }
+}
+
+fn official_v2_proxy_traffic(registry: &Registry, name: &str) -> Response {
+    let views = proxy_views(registry);
+    if find_proxy(&views, None, name).is_none() {
+        return official_v2_err(404, "no proxy info found");
+    }
+    official_v2_ok(v2_proxy_traffic_json(name))
+}
+
+fn official_v2_clients_list(registry: &Registry, q: &Query) -> Response {
+    let (page, page_size) = match official_page_params(q) {
+        Ok(p) => p,
+        Err(msg) => return official_v2_err(400, &msg),
+    };
+    let status = match official_v2_status_filter(q) {
+        Ok(s) => s,
+        Err(msg) => return official_v2_err(400, &msg),
+    };
+    let user_filter = q.get("user").map(String::as_str);
+    let client_id = q.get("clientID").map(String::as_str).unwrap_or("");
+    let run_id = q.get("runID").map(String::as_str).unwrap_or("");
+    let needle = q
+        .get("q")
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    let mut items: Vec<serde_json::Value> = registry
+        .clients()
+        .into_iter()
+        .filter(|c| user_filter.map_or(true, |u| c.user == u))
+        .filter(|c| client_id.is_empty() || c.client_id == client_id)
+        .filter(|c| run_id.is_empty() || c.run_id == run_id)
+        .filter(|_| match status.as_str() {
+            "online" => true,
+            "offline" => false,
+            _ => true,
+        })
+        .map(|c| client_info_json(registry, &c))
+        .filter(|v| {
+            needle.is_empty()
+                || [
+                    "key",
+                    "user",
+                    "clientID",
+                    "runID",
+                    "version",
+                    "wireProtocol",
+                    "hostname",
+                    "clientIP",
+                ]
+                .iter()
+                .any(|k| {
+                    v.get(*k)
+                        .and_then(serde_json::Value::as_str)
+                        .is_some_and(|s| s.to_ascii_lowercase().contains(&needle))
+                })
+        })
+        .collect();
+    items.sort_by(|a, b| {
+        let key = |v: &serde_json::Value, k: &str| {
+            v.get(k)
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .to_string()
+        };
+        key(a, "user")
+            .cmp(&key(b, "user"))
+            .then_with(|| key(a, "clientID").cmp(&key(b, "clientID")))
+            .then_with(|| key(a, "key").cmp(&key(b, "key")))
+    });
+    let total = items.len();
+    let page_items = paginate_official(items, page, page_size);
+    official_v2_ok(serde_json::json!({
+        "total": total,
+        "page": page,
+        "pageSize": page_size,
+        "items": page_items,
+    }))
+}
+
+fn official_v2_proxies_list(registry: &Registry, q: &Query) -> Response {
+    let (page, page_size) = match official_page_params(q) {
+        Ok(p) => p,
+        Err(msg) => return official_v2_err(400, &msg),
+    };
+    let status = match official_v2_status_filter(q) {
+        Ok(s) => s,
+        Err(msg) => return official_v2_err(400, &msg),
+    };
+    let proxy_type = match official_v2_proxy_type_filter(q) {
+        Ok(t) => t,
+        Err(msg) => return official_v2_err(400, &msg),
+    };
+    let user_filter = q.get("user").map(String::as_str);
+    let client_id = q.get("clientID").map(String::as_str).unwrap_or("");
+    let needle = q
+        .get("q")
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    let mut items: Vec<ProxyView> = proxy_views(registry)
+        .into_iter()
+        .filter(|v| proxy_type.is_empty() || v.proxy_type == proxy_type)
+        .filter(|v| user_filter.map_or(true, |u| v.user == u))
+        .filter(|v| client_id.is_empty() || v.client_id == client_id)
+        .filter(|_| status != "offline")
+        .filter(|v| needle.is_empty() || v2_proxy_matches(v, &needle))
+        .collect();
+    items.sort_by(|a, b| {
+        a.proxy_type
+            .cmp(&b.proxy_type)
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    let total = items.len();
+    let page_items: Vec<serde_json::Value> = items
+        .iter()
+        .skip((page - 1).saturating_mul(page_size))
+        .take(page_size)
+        .map(v2_proxy_json)
+        .collect();
+    official_v2_ok(serde_json::json!({
+        "total": total,
+        "page": page,
+        "pageSize": page_size,
+        "items": page_items,
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// 官方路由的参数 / 分页校验
+// ---------------------------------------------------------------------------
+
+/// 官方 v2 分页默认值（`controller_v2.go`）。
+const OFFICIAL_V2_DEFAULT_PAGE_SIZE: usize = 50;
+const OFFICIAL_V2_MAX_PAGE_SIZE: usize = 200;
+const OFFICIAL_V2_PROXY_TYPES: &[&str] = &[
+    "tcp", "udp", "http", "https", "tcpmux", "stcp", "xtcp", "sudp",
+];
+
+fn official_page_params(q: &Query) -> Result<(usize, usize), String> {
+    fn positive(q: &Query, key: &str, default: usize) -> Result<usize, String> {
+        match q.get(key).map(String::as_str) {
+            None | Some("") => Ok(default),
+            Some(raw) => match raw.parse::<usize>() {
+                Ok(v) if v >= 1 => Ok(v),
+                _ => Err(format!("{key} must be a positive integer")),
+            },
+        }
+    }
+    let page = positive(q, "page", 1)?;
+    let page_size = positive(q, "pageSize", OFFICIAL_V2_DEFAULT_PAGE_SIZE)?;
+    if page_size > OFFICIAL_V2_MAX_PAGE_SIZE {
+        return Err(format!(
+            "pageSize must be between 1 and {OFFICIAL_V2_MAX_PAGE_SIZE}"
+        ));
+    }
+    if page > usize::MAX / page_size {
+        return Err("page is too large".to_string());
+    }
+    Ok((page, page_size))
+}
+
+fn paginate_official<T>(items: Vec<T>, page: usize, page_size: usize) -> Vec<T> {
+    items
+        .into_iter()
+        .skip((page - 1).saturating_mul(page_size))
+        .take(page_size)
+        .collect()
+}
+
+fn official_v2_status_filter(q: &Query) -> Result<String, String> {
+    let status = q
+        .get("status")
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    match status.as_str() {
+        "" | "all" | "online" | "offline" => Ok(status),
+        _ => Err("status must be one of all, online, offline".to_string()),
+    }
+}
+
+fn official_v2_proxy_type_filter(q: &Query) -> Result<String, String> {
+    let proxy_type = q
+        .get("type")
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if proxy_type.is_empty() || OFFICIAL_V2_PROXY_TYPES.contains(&proxy_type.as_str()) {
+        Ok(proxy_type)
+    } else {
+        Err("type must be one of tcp, udp, http, https, tcpmux, stcp, xtcp, sudp".to_string())
+    }
+}
+
+fn v2_proxy_matches(v: &ProxyView, needle: &str) -> bool {
+    if v.name.to_ascii_lowercase().contains(needle)
+        || v.proxy_type.to_ascii_lowercase().contains(needle)
+        || v.user.to_ascii_lowercase().contains(needle)
+        || v.client_id.to_ascii_lowercase().contains(needle)
+        || "online".contains(needle)
+    {
+        return true;
+    }
+    if let Some(port) = v.remote_port {
+        if port.to_string().contains(needle) {
+            return true;
+        }
+    }
+    v.vhost
+        .domains
+        .iter()
+        .chain(v.vhost.locations.iter())
+        .any(|s| s.to_ascii_lowercase().contains(needle))
+}
+
+// ---------------------------------------------------------------------------
+// 官方数据形状（serverinfo / clients / proxies）
+// ---------------------------------------------------------------------------
+
+fn client_key(user: &str, client_id: &str, run_id: &str) -> String {
+    // 官方 `composeClientKey`：effectiveID = rawClientID，空则回退 runID。
+    let id = if client_id.is_empty() {
+        run_id
+    } else {
+        client_id
+    };
+    match (user.is_empty(), id.is_empty()) {
+        (true, _) => id.to_string(),
+        (false, true) => user.to_string(),
+        (false, false) => format!("{user}.{id}"),
+    }
+}
+
+fn find_client<'a>(
+    clients: &'a [crate::registry::ClientInfo],
+    key: &str,
+) -> Option<&'a crate::registry::ClientInfo> {
+    clients
+        .iter()
+        .find(|c| client_key(&c.user, &c.client_id, &c.run_id) == key)
+        // NFRP 调用方习惯用 run_id / client_id；官方 key 不中时退一步也认。
+        .or_else(|| clients.iter().find(|c| c.run_id == key))
+        .or_else(|| clients.iter().find(|c| c.client_id == key))
+}
+
+fn client_info_json(registry: &Registry, c: &crate::registry::ClientInfo) -> serde_json::Value {
+    let mut out = serde_json::Map::new();
+    out.insert(
+        "key".into(),
+        client_key(&c.user, &c.client_id, &c.run_id).into(),
+    );
+    out.insert("user".into(), c.user.clone().into());
+    out.insert("clientID".into(), c.client_id.clone().into());
+    out.insert("runID".into(), c.run_id.clone().into());
+    if let Some(state) = registry.get(&c.run_id) {
+        let wire = state.wire_version().as_str();
+        if !wire.is_empty() {
+            out.insert("wireProtocol".into(), wire.into());
+        }
+        let ip = state.peer_ip().to_string();
+        if !ip.is_empty() {
+            out.insert("clientIP".into(), ip.into());
+        }
+    }
+    // 官方 `ClientInfoResp` 里 hostname 没有 omitempty（无数据时就是空串）；
+    // version / wireProtocol / clientIP 有 omitempty，NFRP 没有的字段直接省略。
+    out.insert("hostname".into(), String::new().into());
+    // NFRP 不记首连 / 最近连接时间戳：给出 0（官方零值 `time.Time` 也编码成 0）。
+    out.insert("firstConnectedAt".into(), 0i64.into());
+    out.insert("lastConnectedAt".into(), 0i64.into());
+    out.insert("online".into(), true.into());
+    serde_json::Value::Object(out)
+}
+
+fn format_bandwidth_bytes(bytes: u64) -> String {
+    const KB: u64 = 1024;
+    const MB: u64 = 1024 * 1024;
+    if bytes == 0 {
+        return String::new();
+    }
+    if bytes % MB == 0 {
+        return format!("{}MB", bytes / MB);
+    }
+    if bytes % KB == 0 {
+        return format!("{}KB", bytes / KB);
+    }
+    let kb = format!("{:.3}", bytes as f64 / KB as f64);
+    format!("{}KB", kb.trim_end_matches('0').trim_end_matches('.'))
+}
+
+fn effective_bandwidth_mode(mode: &str) -> &str {
+    if mode.trim().is_empty() {
+        "client"
+    } else {
+        mode
+    }
+}
+
+fn allow_ports_string(cfg: &ServerConfig) -> String {
+    cfg.allow_ports
+        .iter()
+        .map(|r| {
+            if r.start == r.end {
+                r.start.to_string()
+            } else {
+                format!("{}-{}", r.start, r.end)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn server_config_json(cfg: &ServerConfig) -> serde_json::Value {
+    let mut v = serde_json::json!({
+        "bindPort": cfg.frp_bind_port(),
+        "vhostHTTPPort": cfg.vhost_http_port.unwrap_or(0),
+        "vhostHTTPSPort": cfg.vhost_https_port.unwrap_or(0),
+        "tcpmuxHTTPConnectPort": cfg.tcpmux_http_connect_port.unwrap_or(0),
+        "kcpBindPort": cfg.kcp_bind_port.unwrap_or(0),
+        "quicBindPort": cfg.quic_bind_port.unwrap_or(0),
+        "subdomainHost": cfg.subdomain_host,
+        "maxPoolCount": cfg.max_pool_count as i64,
+        "maxPortsPerClient": cfg.max_ports_per_client,
+        "heartbeatTimeout": cfg.heartbeat_timeout,
+    });
+    let allow_ports = allow_ports_string(cfg);
+    if !allow_ports.is_empty() {
+        v["allowPortsStr"] = allow_ports.into();
+    }
+    if cfg.tls_force {
+        v["tlsForce"] = true.into();
+    }
+    v
+}
+
+fn proxy_type_counts(views: &[ProxyView]) -> BTreeMap<String, i64> {
+    let mut counts: BTreeMap<String, i64> = BTreeMap::new();
+    for v in views {
+        if !v.proxy_type.is_empty() {
+            *counts.entry(v.proxy_type.clone()).or_default() += 1;
+        }
+    }
+    counts
+}
+
+fn server_status_json(registry: &Registry) -> serde_json::Value {
+    let snap = registry.observ.snapshot();
+    let counts = proxy_type_counts(&proxy_views(registry));
+    serde_json::json!({
+        "totalTrafficIn": snap.bytes_up,
+        "totalTrafficOut": snap.bytes_down,
+        "curConns": snap.conns_active,
+        "clientCounts": snap.clients_active,
+        "proxyTypeCount": counts,
+    })
+}
+
+fn server_info_json(registry: &Registry, cfg: &ServerConfig) -> serde_json::Value {
+    let mut v = server_config_json(cfg);
+    v["version"] = nfrp_common::frp::FRP_WIRE_VERSION.into();
+    let status = server_status_json(registry);
+    if let (Some(dst), Some(src)) = (v.as_object_mut(), status.as_object()) {
+        for (k, val) in src {
+            dst.insert(k.clone(), val.clone());
+        }
+    }
+    v
+}
+
+fn string_array(values: &[String]) -> serde_json::Value {
+    serde_json::Value::Array(
+        values
+            .iter()
+            .cloned()
+            .map(serde_json::Value::String)
+            .collect(),
+    )
+}
+
+fn insert_if_nonempty_vec(
+    map: &mut serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    values: &[String],
+) {
+    if !values.is_empty() {
+        map.insert(key.into(), string_array(values));
+    }
+}
+
+fn insert_header_operations(
+    map: &mut serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    headers: &BTreeMap<String, String>,
+) {
+    if headers.is_empty() {
+        return;
+    }
+    let set: serde_json::Map<String, serde_json::Value> = headers
+        .iter()
+        .map(|(k, v)| (k.clone(), serde_json::Value::String(v.clone())))
+        .collect();
+    map.insert(key.into(), serde_json::json!({ "set": set }));
+}
+
+/// 官方 v1 `ProxyStatsInfo.conf`（在线代理）。字段与官方 `TCPOutConf` 等
+/// `model/*OutConf` 对齐：通用的 base + `RemotePort` / `DomainConfig` 等。
+fn proxy_conf_json(v: &ProxyView) -> serde_json::Value {
+    let vhost = &v.vhost;
+    let mut transport = serde_json::Map::new();
+    if v.use_encryption {
+        transport.insert("useEncryption".into(), true.into());
+    }
+    if v.use_compression {
+        transport.insert("useCompression".into(), true.into());
+    }
+    transport.insert(
+        "bandwidthLimit".into(),
+        format_bandwidth_bytes(v.bandwidth_bytes).into(),
+    );
+    transport.insert(
+        "bandwidthLimitMode".into(),
+        effective_bandwidth_mode(&v.bandwidth_mode)
+            .to_string()
+            .into(),
+    );
+    let mut load_balancer = serde_json::Map::new();
+    load_balancer.insert("group".into(), vhost.group.clone().into());
+    if !vhost.group_key.is_empty() {
+        load_balancer.insert("groupKey".into(), vhost.group_key.clone().into());
+    }
+    let mut conf = serde_json::Map::new();
+    conf.insert("name".into(), v.name.clone().into());
+    conf.insert("type".into(), v.proxy_type.clone().into());
+    conf.insert("transport".into(), serde_json::Value::Object(transport));
+    conf.insert(
+        "loadBalancer".into(),
+        serde_json::Value::Object(load_balancer),
+    );
+    conf.insert(
+        "healthCheck".into(),
+        serde_json::json!({ "type": "", "intervalSeconds": 0 }),
+    );
+    conf.insert("localIP".into(), "127.0.0.1".into());
+    conf.insert("plugin".into(), serde_json::Value::Null);
+    let mut domains = vhost.domains.clone();
+    domains.sort();
+    match v.proxy_type.as_str() {
+        "tcp" | "udp" => {
+            if let Some(port) = v.remote_port {
+                conf.insert("remotePort".into(), port.into());
+            }
+        }
+        "http" => {
+            insert_if_nonempty_vec(&mut conf, "customDomains", &domains);
+            insert_if_nonempty_vec(&mut conf, "locations", &vhost.locations);
+            if !vhost.host_header_rewrite.is_empty() {
+                conf.insert(
+                    "hostHeaderRewrite".into(),
+                    vhost.host_header_rewrite.clone().into(),
+                );
+            }
+            if !vhost.http_user.is_empty() {
+                conf.insert("httpUser".into(), vhost.http_user.clone().into());
+            }
+            if !vhost.http_password.is_empty() {
+                conf.insert("httpPassword".into(), vhost.http_password.clone().into());
+            }
+            if !vhost.route_by_http_user.is_empty() {
+                conf.insert(
+                    "routeByHTTPUser".into(),
+                    vhost.route_by_http_user.clone().into(),
+                );
+            }
+            insert_header_operations(&mut conf, "requestHeaders", &vhost.request_headers);
+            insert_header_operations(&mut conf, "responseHeaders", &vhost.response_headers);
+        }
+        "https" => {
+            insert_if_nonempty_vec(&mut conf, "customDomains", &domains);
+        }
+        "tcpmux" => {
+            insert_if_nonempty_vec(&mut conf, "customDomains", &domains);
+            if !vhost.http_user.is_empty() {
+                conf.insert("httpUser".into(), vhost.http_user.clone().into());
+            }
+            if !vhost.http_password.is_empty() {
+                conf.insert("httpPassword".into(), vhost.http_password.clone().into());
+            }
+            if !vhost.route_by_http_user.is_empty() {
+                conf.insert(
+                    "routeByHTTPUser".into(),
+                    vhost.route_by_http_user.clone().into(),
+                );
+            }
+            conf.insert("multiplexer".into(), "httpconnect".into());
+        }
+        _ => {}
+    }
+    serde_json::Value::Object(conf)
+}
+
+fn proxy_stats_json(v: &ProxyView) -> serde_json::Value {
+    let mut out = serde_json::Map::new();
+    out.insert("name".into(), v.name.clone().into());
+    out.insert("conf".into(), proxy_conf_json(v));
+    if !v.user.is_empty() {
+        out.insert("user".into(), v.user.clone().into());
+    }
+    if !v.client_id.is_empty() {
+        out.insert("clientID".into(), v.client_id.clone().into());
+    }
+    // NFRP 没有单代理 / 今日流量计数。
+    out.insert("todayTrafficIn".into(), 0i64.into());
+    out.insert("todayTrafficOut".into(), 0i64.into());
+    out.insert("curConns".into(), v.cur_conns.into());
+    out.insert("lastStartTime".into(), String::new().into());
+    out.insert("lastCloseTime".into(), String::new().into());
+    out.insert("status".into(), "online".into());
+    serde_json::Value::Object(out)
+}
+
+fn v2_proxy_json(v: &ProxyView) -> serde_json::Value {
+    let mut out = serde_json::Map::new();
+    out.insert("name".into(), v.name.clone().into());
+    out.insert("user".into(), v.user.clone().into());
+    out.insert("clientID".into(), v.client_id.clone().into());
+    out.insert("spec".into(), v2_proxy_spec(v));
+    out.insert(
+        "status".into(),
+        serde_json::json!({
+            "phase": "online",
+            "todayTrafficIn": 0,
+            "todayTrafficOut": 0,
+            "curConns": v.cur_conns,
+        }),
+    );
+    serde_json::Value::Object(out)
+}
+
+fn v2_proxy_spec(v: &ProxyView) -> serde_json::Value {
+    let vhost = &v.vhost;
+    let mut spec = serde_json::Map::new();
+    spec.insert("type".into(), v.proxy_type.clone().into());
+    let mut block = serde_json::Map::new();
+    block.insert(
+        "transport".into(),
+        serde_json::json!({
+            "useEncryption": v.use_encryption,
+            "useCompression": v.use_compression,
+            "bandwidthLimit": format_bandwidth_bytes(v.bandwidth_bytes),
+            "bandwidthLimitMode": effective_bandwidth_mode(&v.bandwidth_mode),
+        }),
+    );
+    block.insert(
+        "loadBalancer".into(),
+        serde_json::json!({ "group": vhost.group.as_str() }),
+    );
+    let mut domains = vhost.domains.clone();
+    domains.sort();
+    match v.proxy_type.as_str() {
+        "tcp" | "udp" => {
+            if let Some(port) = v.remote_port {
+                block.insert("remotePort".into(), port.into());
+            }
+            spec.insert(v.proxy_type.clone(), serde_json::Value::Object(block));
+        }
+        "http" => {
+            insert_if_nonempty_vec(&mut block, "customDomains", &domains);
+            insert_if_nonempty_vec(&mut block, "locations", &vhost.locations);
+            if !vhost.host_header_rewrite.is_empty() {
+                block.insert(
+                    "hostHeaderRewrite".into(),
+                    vhost.host_header_rewrite.clone().into(),
+                );
+            }
+            spec.insert("http".into(), serde_json::Value::Object(block));
+        }
+        "https" => {
+            insert_if_nonempty_vec(&mut block, "customDomains", &domains);
+            spec.insert("https".into(), serde_json::Value::Object(block));
+        }
+        "tcpmux" => {
+            insert_if_nonempty_vec(&mut block, "customDomains", &domains);
+            if !vhost.route_by_http_user.is_empty() {
+                block.insert(
+                    "routeByHTTPUser".into(),
+                    vhost.route_by_http_user.clone().into(),
+                );
+            }
+            block.insert("multiplexer".into(), "httpconnect".into());
+            spec.insert("tcpmux".into(), serde_json::Value::Object(block));
+        }
+        "stcp" => {
+            spec.insert("stcp".into(), serde_json::Value::Object(block));
+        }
+        "sudp" => {
+            spec.insert("sudp".into(), serde_json::Value::Object(block));
+        }
+        "xtcp" => {
+            spec.insert("xtcp".into(), serde_json::Value::Object(block));
+        }
+        _ => {}
+    }
+    serde_json::Value::Object(spec)
+}
+
+/// 把 Unix 天数（1970-01-01 起）转成公历 `(年, 月, 日)`。
+///
+/// 官方 `history[].date` 用服务器**本地**日期；NFRP 没引 chrono / time，
+/// 这里按 UTC 计算（东八区 00:00–08:00 之间会差一天，属已知近似）。
+fn civil_date_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let month = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32;
+    (if month <= 2 { year + 1 } else { year }, month, day)
+}
+
+fn utc_date_string(unix_secs: i64) -> String {
+    let (year, month, day) = civil_date_from_days(unix_secs.div_euclid(86_400));
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
+fn v2_proxy_traffic_json(name: &str) -> serde_json::Value {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let today = now.div_euclid(86_400);
+    let mut history = Vec::with_capacity(7);
+    for age in (0..7).rev() {
+        history.push(serde_json::json!({
+            "date": utc_date_string((today - age) * 86_400),
+            "trafficIn": 0,
+            "trafficOut": 0,
+        }));
+    }
+    serde_json::json!({
+        "name": name,
+        "unit": "bytes",
+        "granularity": "day",
+        "history": history,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// 在线代理视图：把注册表 / 端口表 / vhost 路由表的信息拼成官方 conf 所需数据
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Default)]
+struct VhostConf {
+    kind: Option<VhostKind>,
+    domains: Vec<String>,
+    locations: Vec<String>,
+    host_header_rewrite: String,
+    http_user: String,
+    http_password: String,
+    route_by_http_user: String,
+    group: String,
+    group_key: String,
+    request_headers: BTreeMap<String, String>,
+    response_headers: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct ProxyView {
+    name: String,
+    proxy_type: String,
+    user: String,
+    client_id: String,
+    run_id: String,
+    remote_port: Option<u16>,
+    cur_conns: i64,
+    use_encryption: bool,
+    use_compression: bool,
+    bandwidth_bytes: u64,
+    bandwidth_mode: String,
+    vhost: VhostConf,
+}
+
+fn find_proxy<'a>(
+    views: &'a [ProxyView],
+    proxy_type: Option<&str>,
+    name: &str,
+) -> Option<&'a ProxyView> {
+    views
+        .iter()
+        .find(|v| v.name == name && proxy_type.map_or(true, |t| v.proxy_type == t))
+}
+
+fn proxy_views(registry: &Registry) -> Vec<ProxyView> {
+    // 公网端口（tcp / udp）→ remotePort；`backend_loads` 的在途数累加成 curConns。
+    let mut ports: HashMap<String, (u16, &'static str)> = HashMap::new();
+    let mut loads: HashMap<String, usize> = HashMap::new();
+    for (proto, port) in registry.reserved_port_bindings() {
+        for (name, load) in registry.backend_loads(proto, port) {
+            ports.entry(name.clone()).or_insert((port, proto.as_str()));
+            *loads.entry(name).or_default() += load;
+        }
+    }
+    // vhost 路由按 (run_id, proxy_name) 聚合：一个代理可有多个域名 / location。
+    let mut vhosts: HashMap<(String, String), VhostConf> = HashMap::new();
+    if let Some(table) = registry.vhosts() {
+        for route in table.routes() {
+            let entry = vhosts
+                .entry((route.client.run_id(), route.proxy_name.clone()))
+                .or_default();
+            entry.kind.get_or_insert(route.kind);
+            if !entry.domains.contains(&route.domain) {
+                entry.domains.push(route.domain.clone());
+            }
+            for location in &route.locations {
+                if !entry.locations.contains(location) {
+                    entry.locations.push(location.clone());
+                }
+            }
+            if entry.host_header_rewrite.is_empty() {
+                entry.host_header_rewrite = route.rewrite_host.clone();
+            }
+            if entry.http_user.is_empty() {
+                entry.http_user = route.http_user.clone();
+            }
+            if entry.http_password.is_empty() {
+                entry.http_password = route.http_pwd.clone();
+            }
+            if entry.route_by_http_user.is_empty() {
+                entry.route_by_http_user = route.route_by_http_user.clone();
+            }
+            if entry.group.is_empty() {
+                entry.group = route.group.clone();
+            }
+            if entry.group_key.is_empty() {
+                entry.group_key = route.group_key.clone();
+            }
+            for (k, v) in &route.req_headers {
+                entry.request_headers.insert(k.clone(), v.clone());
+            }
+            for (k, v) in &route.resp_headers {
+                entry.response_headers.insert(k.clone(), v.clone());
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    for client in registry.clients() {
+        let state = registry.get(&client.run_id);
+        for name in &client.proxies {
+            let (mut proxy_type, flags, bandwidth) = match &state {
+                Some(s) => (
+                    s.proxy_type(name),
+                    s.proxy_flags(name),
+                    s.proxy_bandwidth(name),
+                ),
+                None => (String::new(), (false, false), (0, String::new())),
+            };
+            let vhost = vhosts
+                .remove(&(client.run_id.clone(), name.clone()))
+                .unwrap_or_default();
+            if proxy_type.is_empty() {
+                // 兜底：老数据/测试里可能没回填类型，从 vhost 路由或端口协议推断。
+                proxy_type = vhost
+                    .kind
+                    .map(|k| k.label().to_string())
+                    .or_else(|| ports.get(name).map(|(_, t)| (*t).to_string()))
+                    .unwrap_or_default();
+            }
+            let remote_port = if matches!(proxy_type.as_str(), "tcp" | "udp") {
+                ports.get(name).map(|(port, _)| *port)
+            } else {
+                None
+            };
+            out.push(ProxyView {
+                name: name.clone(),
+                proxy_type,
+                user: client.user.clone(),
+                client_id: client.client_id.clone(),
+                run_id: client.run_id.clone(),
+                remote_port,
+                cur_conns: loads.get(name).copied().unwrap_or(0) as i64,
+                use_encryption: flags.0,
+                use_compression: flags.1,
+                bandwidth_bytes: bandwidth.0,
+                bandwidth_mode: bandwidth.1,
+                vhost,
+            });
+        }
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.run_id.cmp(&b.run_id)));
+    out
 }
 
 #[cfg(test)]
@@ -1683,5 +2918,650 @@ mod tests {
         let bare: serde_json::Value =
             serde_json::from_str(&ApiError::not_found("x").to_json()).unwrap();
         assert!(bare["error"].get("details").is_none());
+    }
+
+    // ------------------------------------------------------------------
+    // 官方 frp v0.72.1 管理 API 兼容（Round 24，run/ROUND24-FEATURE-MATRIX.md §8）
+    // ------------------------------------------------------------------
+
+    use nfrp_common::config::PortRange;
+
+    fn v1_resp(
+        reg: &Arc<Registry>,
+        c: &Arc<ServerConfig>,
+        method: &str,
+        path: &str,
+        query: &str,
+    ) -> (u16, serde_json::Value) {
+        let r = route_official(reg, c, method, path, query)
+            .unwrap_or_else(|| panic!("{method} {path} 应由官方 v1 兼容路由接管"));
+        (r.status, body_of(&r))
+    }
+
+    async fn v2_resp(
+        reg: &Arc<Registry>,
+        c: &Arc<ServerConfig>,
+        method: &str,
+        path: &str,
+        query: &str,
+    ) -> (u16, serde_json::Value) {
+        let r = route(reg, c, method, path, query, "")
+            .await
+            .expect("v2 路径");
+        (r.status, body_of(&r))
+    }
+
+    fn add_unported_proxy(
+        reg: &Registry,
+        user: &str,
+        client_id: &str,
+        run_id: &str,
+        name: &str,
+        proxy_type: &str,
+    ) {
+        let c = make_client(user, client_id, run_id);
+        let slot = reg.insert(c.clone()).expect("登记客户端");
+        c.set_limit_guard(Some(slot));
+        let permit = c.reserve_proxy().expect("还有代理名额");
+        c.add_proxy(name.to_string(), None, permit);
+        c.set_proxy_type(name, proxy_type);
+    }
+
+    #[tokio::test]
+    async fn 官方_serverinfo_与_system_info_映射现有配置与计数() {
+        let reg = reg();
+        register_port(
+            &reg,
+            "alice",
+            "client-alice",
+            "run-alice",
+            "alice.web",
+            PortProtocol::Tcp,
+            8000,
+            "",
+        );
+        let mut c = (*cfg()).clone();
+        c.bind_port = Some(7100);
+        c.vhost_http_port = Some(7101);
+        c.vhost_https_port = Some(7102);
+        c.tcpmux_http_connect_port = Some(7103);
+        c.kcp_bind_port = Some(7104);
+        c.quic_bind_port = Some(7105);
+        c.subdomain_host = "example.test".into();
+        c.max_pool_count = 7;
+        c.max_ports_per_client = 3;
+        c.heartbeat_timeout = 55;
+        c.allow_ports = vec![
+            PortRange {
+                start: 8000,
+                end: 8100,
+            },
+            PortRange {
+                start: 8200,
+                end: 8200,
+            },
+        ];
+        c.tls_force = true;
+        let c = Arc::new(c);
+
+        let (status, v) = v1_resp(&reg, &c, "GET", "/api/serverinfo", "");
+        assert_eq!(status, 200);
+        assert_eq!(v["version"], nfrp_common::frp::FRP_WIRE_VERSION);
+        assert_eq!(v["bindPort"], 7100);
+        assert_eq!(v["vhostHTTPPort"], 7101);
+        assert_eq!(v["vhostHTTPSPort"], 7102);
+        assert_eq!(v["tcpmuxHTTPConnectPort"], 7103);
+        assert_eq!(v["kcpBindPort"], 7104);
+        assert_eq!(v["quicBindPort"], 7105);
+        assert_eq!(v["subdomainHost"], "example.test");
+        assert_eq!(v["maxPoolCount"], 7);
+        assert_eq!(v["maxPortsPerClient"], 3);
+        assert_eq!(v["heartbeatTimeout"], 55);
+        assert_eq!(v["allowPortsStr"], "8000-8100,8200");
+        assert_eq!(v["tlsForce"], true);
+        assert_eq!(v["clientCounts"], 1);
+        assert_eq!(v["proxyTypeCount"]["tcp"], 1);
+        assert!(v["totalTrafficIn"].is_number());
+        assert!(v["totalTrafficOut"].is_number());
+        assert!(v["curConns"].is_number());
+        // 没配 allowPorts / tlsForce 时不输出这两个 omitempty 字段。
+        let (status, v) = v1_resp(&reg, &cfg(), "GET", "/api/serverinfo", "");
+        assert_eq!(status, 200);
+        assert!(v.get("allowPortsStr").is_none());
+        assert!(v.get("tlsForce").is_none());
+
+        let (status, v) = v2_resp(&reg, &c, "GET", "/api/v2/system/info", "").await;
+        assert_eq!(status, 200);
+        assert_eq!(v["code"], 200);
+        assert_eq!(v["msg"], "success");
+        assert_eq!(v["data"]["version"], nfrp_common::frp::FRP_WIRE_VERSION);
+        assert_eq!(v["data"]["config"]["bindPort"], 7100);
+        assert_eq!(v["data"]["config"]["allowPortsStr"], "8000-8100,8200");
+        assert_eq!(v["data"]["config"]["tlsForce"], true);
+        assert_eq!(v["data"]["status"]["clientCounts"], 1);
+        assert_eq!(v["data"]["status"]["proxyTypeCount"]["tcp"], 1);
+        // v2 的 config 没有 omitempty：未配置时也必须存在。
+        let (_, v) = v2_resp(&reg, &cfg(), "GET", "/api/v2/system/info", "").await;
+        assert_eq!(v["data"]["config"]["allowPortsStr"], "");
+        assert_eq!(v["data"]["config"]["tlsForce"], false);
+        // 仍然有那条在线 tcp 代理 → 类型计数不能因为配置默认就被清空。
+        assert_eq!(
+            v["data"]["status"]["proxyTypeCount"],
+            serde_json::json!({"tcp": 1})
+        );
+    }
+
+    #[tokio::test]
+    async fn 官方_v1_代理与客户端接口形状() {
+        let reg = reg();
+        register_port(
+            &reg,
+            "alice",
+            "client-alice",
+            "run-alice",
+            "alice.web",
+            PortProtocol::Tcp,
+            8000,
+            "",
+        );
+        add_unported_proxy(&reg, "bob", "client-bob", "run-bob", "bob.secret", "stcp");
+
+        let (status, v) = v1_resp(&reg, &cfg(), "GET", "/api/proxy/tcp", "");
+        assert_eq!(status, 200);
+        let proxies = v["proxies"].as_array().unwrap();
+        assert_eq!(proxies.len(), 1);
+        let p = &proxies[0];
+        assert_eq!(p["name"], "alice.web");
+        assert_eq!(p["user"], "alice");
+        assert_eq!(p["clientID"], "client-alice");
+        assert_eq!(p["status"], "online");
+        assert_eq!(p["curConns"], 0);
+        assert_eq!(p["todayTrafficIn"], 0);
+        assert_eq!(p["todayTrafficOut"], 0);
+        assert_eq!(p["lastStartTime"], "");
+        assert_eq!(p["lastCloseTime"], "");
+        assert_eq!(p["conf"]["name"], "alice.web");
+        assert_eq!(p["conf"]["type"], "tcp");
+        assert_eq!(p["conf"]["remotePort"], 8000);
+        assert_eq!(p["conf"]["transport"]["bandwidthLimit"], "");
+        assert_eq!(p["conf"]["transport"]["bandwidthLimitMode"], "client");
+        assert_eq!(p["conf"]["loadBalancer"]["group"], "");
+        assert_eq!(p["conf"]["healthCheck"]["type"], "");
+        assert_eq!(p["conf"]["healthCheck"]["intervalSeconds"], 0);
+        assert_eq!(p["conf"]["localIP"], "127.0.0.1");
+        assert!(p["conf"]["plugin"].is_null());
+        // 加密/压缩默认 false 时官方 omitempty 省略。
+        assert!(p["conf"]["transport"].get("useEncryption").is_none());
+        assert!(p["conf"]["transport"].get("useCompression").is_none());
+
+        // 无端口的 stcp：type 过滤与 conf 形状。
+        let (status, v) = v1_resp(&reg, &cfg(), "GET", "/api/proxy/stcp", "");
+        assert_eq!(status, 200);
+        let p = &v["proxies"][0];
+        assert_eq!(p["name"], "bob.secret");
+        assert_eq!(p["user"], "bob");
+        assert_eq!(p["conf"]["type"], "stcp");
+        assert!(p["conf"].get("remotePort").is_none());
+        // 未知 type 是空列表，不是 404（官方 GetProxiesByType 语义）。
+        let (status, v) = v1_resp(&reg, &cfg(), "GET", "/api/proxy/udp", "");
+        assert_eq!(status, 200);
+        assert_eq!(v["proxies"], serde_json::json!([]));
+
+        let (status, v) = v1_resp(&reg, &cfg(), "GET", "/api/proxy/tcp/alice.web", "");
+        assert_eq!(status, 200);
+        assert_eq!(v["name"], "alice.web");
+        let (status, v) = v1_resp(&reg, &cfg(), "GET", "/api/proxy/stcp/alice.web", "");
+        assert_eq!(status, 404);
+        assert_eq!(v["Code"], 404);
+        assert_eq!(v["Msg"], "no proxy info found");
+        let (status, v) = v1_resp(&reg, &cfg(), "GET", "/api/proxy/tcp/nope", "");
+        assert_eq!(status, 404);
+        assert_eq!(v["Code"], 404);
+
+        let (status, v) = v1_resp(&reg, &cfg(), "GET", "/api/proxies/bob.secret", "");
+        assert_eq!(status, 200);
+        assert_eq!(v["name"], "bob.secret");
+        let (status, v) = v1_resp(&reg, &cfg(), "GET", "/api/proxies/nope", "");
+        assert_eq!(status, 404);
+        assert_eq!(v["Msg"], "no proxy info found");
+
+        let (status, v) = v1_resp(&reg, &cfg(), "GET", "/api/traffic/alice.web", "");
+        assert_eq!(status, 200);
+        assert_eq!(v["name"], "alice.web");
+        assert_eq!(v["trafficIn"], serde_json::json!([0, 0, 0, 0, 0, 0, 0]));
+        assert_eq!(v["trafficOut"], serde_json::json!([0, 0, 0, 0, 0, 0, 0]));
+        let (status, _) = v1_resp(&reg, &cfg(), "GET", "/api/traffic/nope", "");
+        assert_eq!(status, 404);
+
+        let (status, v) = v1_resp(&reg, &cfg(), "GET", "/api/clients", "");
+        assert_eq!(status, 200);
+        let clients = v.as_array().unwrap();
+        assert_eq!(clients.len(), 2);
+        let alice = clients
+            .iter()
+            .find(|c| c["key"] == "alice.client-alice")
+            .expect("alice 的 key 应为 user.clientID");
+        assert_eq!(alice["user"], "alice");
+        assert_eq!(alice["clientID"], "client-alice");
+        assert_eq!(alice["runID"], "run-alice");
+        assert_eq!(alice["online"], true);
+        assert_eq!(alice["hostname"], "");
+        assert_eq!(alice["firstConnectedAt"], 0);
+        assert_eq!(alice["lastConnectedAt"], 0);
+        assert_eq!(alice["wireProtocol"], "v1");
+        assert_eq!(alice["clientIP"], "127.0.0.1");
+        // 空 user 时 key 就是 clientID（官方 composeClientKey）。
+        assert_eq!(client_key("", "cid", "rid"), "cid");
+        assert_eq!(client_key("u", "cid", "rid"), "u.cid");
+        assert_eq!(client_key("", "", "rid"), "rid");
+
+        // v1 过滤：user / clientId / runId / status。
+        let (_, v) = v1_resp(&reg, &cfg(), "GET", "/api/clients", "?user=bob");
+        assert_eq!(v.as_array().unwrap().len(), 1);
+        assert_eq!(v[0]["key"], "bob.client-bob");
+        let (_, v) = v1_resp(
+            &reg,
+            &cfg(),
+            "GET",
+            "/api/clients",
+            "?clientId=client-alice",
+        );
+        assert_eq!(v.as_array().unwrap().len(), 1);
+        let (_, v) = v1_resp(&reg, &cfg(), "GET", "/api/clients", "?runId=run-bob");
+        assert_eq!(v.as_array().unwrap().len(), 1);
+        let (_, v) = v1_resp(&reg, &cfg(), "GET", "/api/clients", "?status=offline");
+        assert_eq!(v.as_array().unwrap().len(), 0);
+        let (_, v) = v1_resp(&reg, &cfg(), "GET", "/api/clients", "?status=online");
+        assert_eq!(v.as_array().unwrap().len(), 2);
+
+        let (status, v) = v1_resp(&reg, &cfg(), "GET", "/api/clients/alice.client-alice", "");
+        assert_eq!(status, 200);
+        assert_eq!(v["key"], "alice.client-alice");
+        // run_id 兜底查找（NFRP 调用方习惯）。
+        let (status, v) = v1_resp(&reg, &cfg(), "GET", "/api/clients/run-alice", "");
+        assert_eq!(status, 200);
+        assert_eq!(v["key"], "alice.client-alice");
+        let (status, v) = v1_resp(&reg, &cfg(), "GET", "/api/clients/nope", "");
+        assert_eq!(status, 404);
+        assert_eq!(v["Code"], 404);
+        assert_eq!(v["Msg"], "client nope not found");
+
+        // 路径参数做 percent-decode。
+        register_port(
+            &reg,
+            "alice",
+            "client-space",
+            "run-space",
+            "alice.my web",
+            PortProtocol::Tcp,
+            8001,
+            "",
+        );
+        let (status, v) = v1_resp(&reg, &cfg(), "GET", "/api/proxies/alice.my%20web", "");
+        assert_eq!(status, 200);
+        assert_eq!(v["name"], "alice.my web");
+
+        // 方法不对：405 + Code/Msg 信封。
+        let (status, v) = v1_resp(&reg, &cfg(), "POST", "/api/serverinfo", "");
+        assert_eq!(status, 405);
+        assert_eq!(v["Code"], 405);
+        let (status, v) = v1_resp(&reg, &cfg(), "GET", "/api/proxies", "");
+        assert_eq!(status, 405);
+        assert_eq!(v["Code"], 405);
+    }
+
+    #[tokio::test]
+    async fn 官方_delete_离线代理_只认_status_offline() {
+        let reg = reg();
+        register_port(
+            &reg,
+            "alice",
+            "client-alice",
+            "run-alice",
+            "alice.web",
+            PortProtocol::Tcp,
+            8100,
+            "",
+        );
+        let (status, v) = v1_resp(&reg, &cfg(), "DELETE", "/api/proxies", "?status=offline");
+        assert_eq!(status, 200);
+        assert_eq!(v["Code"], 200);
+        assert_eq!(v["Msg"], "success");
+        // 缺 status / 非 offline 都是 400（官方 DeleteProxies 语义）。
+        for q in ["", "?status=online", "?status="] {
+            let (status, v) = v1_resp(&reg, &cfg(), "DELETE", "/api/proxies", q);
+            assert_eq!(status, 400, "{q}");
+            assert_eq!(v["Code"], 400);
+            assert_eq!(v["Msg"], "status only support offline");
+        }
+        // NFRP 的 POST 写接口不受影响（route_official 返回 None）。
+        for (m, p) in [
+            ("POST", "/api/proxies/add"),
+            ("POST", "/api/proxies/remove"),
+            ("POST", "/api/clients/kick"),
+        ] {
+            assert!(
+                route_official(&reg, &cfg(), m, p, "").is_none(),
+                "{m} {p} 必须留给 NFRP 原有写接口"
+            );
+        }
+        // 官方 v1 路径不归 api_v2::route 管。
+        assert!(route(&reg, &cfg(), "GET", "/api/serverinfo", "", "")
+            .await
+            .is_none());
+        assert!(route_official(&reg, &cfg(), "GET", "/api/status", "").is_none());
+        assert!(route_official(&reg, &cfg(), "GET", "/api/v2/status", "").is_none());
+    }
+
+    #[tokio::test]
+    async fn 官方_v2_users_分页过滤与校验() {
+        let reg = reg();
+        register_port(
+            &reg,
+            "alice",
+            "client-alice",
+            "run-alice",
+            "alice.web",
+            PortProtocol::Tcp,
+            8200,
+            "",
+        );
+        add_unported_proxy(&reg, "bob", "client-bob", "run-bob", "bob.secret", "stcp");
+        let c = cfg();
+
+        let (status, v) = v2_resp(&reg, &c, "GET", "/api/v2/users", "").await;
+        assert_eq!(status, 200);
+        assert_eq!(v["code"], 200);
+        assert_eq!(v["msg"], "success");
+        assert_eq!(v["data"]["total"], 2);
+        assert_eq!(v["data"]["page"], 1);
+        assert_eq!(v["data"]["pageSize"], 50);
+        assert_eq!(
+            v["data"]["items"],
+            serde_json::json!([
+                {"user": "alice", "clientCount": 1, "proxyCount": 1},
+                {"user": "bob", "clientCount": 1, "proxyCount": 1},
+            ])
+        );
+
+        let (_, v) = v2_resp(&reg, &c, "GET", "/api/v2/users", "?q=ALI").await;
+        assert_eq!(v["data"]["total"], 1);
+        assert_eq!(v["data"]["items"][0]["user"], "alice");
+        let (_, v) = v2_resp(&reg, &c, "GET", "/api/v2/users", "?page=2&pageSize=1").await;
+        assert_eq!(v["data"]["total"], 2);
+        assert_eq!(v["data"]["page"], 2);
+        assert_eq!(v["data"]["items"].as_array().unwrap().len(), 1);
+        assert_eq!(v["data"]["items"][0]["user"], "bob");
+        let (_, v) = v2_resp(&reg, &c, "GET", "/api/v2/users", "?page=9&pageSize=1").await;
+        assert_eq!(v["data"]["items"], serde_json::json!([]));
+
+        // 官方错误文案 + 400 + data:null（不是 NFRP 的 error 信封）。
+        for (q, msg) in [
+            ("?page=0", "page must be a positive integer"),
+            ("?page=abc", "page must be a positive integer"),
+            ("?pageSize=0", "pageSize must be a positive integer"),
+            ("?pageSize=201", "pageSize must be between 1 and 200"),
+        ] {
+            let (status, v) = v2_resp(&reg, &c, "GET", "/api/v2/users", q).await;
+            assert_eq!(status, 400, "{q}");
+            assert_eq!(v["code"], 400, "{q}");
+            assert_eq!(v["msg"], msg, "{q}");
+            assert!(v["data"].is_null(), "{q}");
+            assert!(v.get("error").is_none(), "{q}");
+        }
+    }
+
+    #[tokio::test]
+    async fn 官方_v2_单条客户端代理与流量路由() {
+        let reg = reg();
+        register_port(
+            &reg,
+            "alice",
+            "client-alice",
+            "run-alice",
+            "alice.web",
+            PortProtocol::Tcp,
+            8300,
+            "",
+        );
+        add_unported_proxy(&reg, "bob", "client-bob", "run-bob", "bob.secret", "stcp");
+        let c = cfg();
+
+        let (status, v) = v2_resp(&reg, &c, "GET", "/api/v2/clients/alice.client-alice", "").await;
+        assert_eq!(status, 200);
+        assert_eq!(v["data"]["key"], "alice.client-alice");
+        assert_eq!(v["data"]["user"], "alice");
+        assert_eq!(v["data"]["status"]["phase"], "online");
+        assert_eq!(v["data"]["status"]["proxyCount"], 1);
+        assert_eq!(v["data"]["status"]["curConns"], 0);
+        let (status, v) = v2_resp(&reg, &c, "GET", "/api/v2/clients/nope", "").await;
+        assert_eq!(status, 404);
+        assert_eq!(v["code"], 404);
+        assert_eq!(v["msg"], "client nope not found");
+        assert!(v["data"].is_null());
+
+        let (status, v) = v2_resp(&reg, &c, "GET", "/api/v2/proxies/alice.web", "").await;
+        assert_eq!(status, 200);
+        assert_eq!(v["data"]["name"], "alice.web");
+        assert_eq!(v["data"]["clientID"], "client-alice");
+        assert_eq!(v["data"]["spec"]["type"], "tcp");
+        assert_eq!(v["data"]["spec"]["tcp"]["remotePort"], 8300);
+        assert_eq!(
+            v["data"]["spec"]["tcp"]["transport"]["useEncryption"],
+            false
+        );
+        assert_eq!(
+            v["data"]["spec"]["tcp"]["transport"]["bandwidthLimitMode"],
+            "client"
+        );
+        assert_eq!(v["data"]["status"]["phase"], "online");
+        let (_, v) = v2_resp(&reg, &c, "GET", "/api/v2/proxies/bob.secret", "").await;
+        assert_eq!(v["data"]["spec"]["type"], "stcp");
+        assert!(v["data"]["spec"].get("stcp").is_some());
+        assert!(v["data"]["spec"].get("tcp").is_none());
+
+        let (status, v) = v2_resp(&reg, &c, "GET", "/api/v2/proxies/alice.web/traffic", "").await;
+        assert_eq!(status, 200);
+        assert_eq!(v["data"]["name"], "alice.web");
+        assert_eq!(v["data"]["unit"], "bytes");
+        assert_eq!(v["data"]["granularity"], "day");
+        let history = v["data"]["history"].as_array().unwrap();
+        assert_eq!(history.len(), 7);
+        for point in history {
+            let date = point["date"].as_str().unwrap();
+            assert_eq!(date.len(), 10, "YYYY-MM-DD：{date}");
+            assert_eq!(&date[4..5], "-");
+            assert_eq!(&date[7..8], "-");
+            assert_eq!(point["trafficIn"], 0);
+            assert_eq!(point["trafficOut"], 0);
+        }
+        let (status, v) = v2_resp(&reg, &c, "GET", "/api/v2/proxies/nope/traffic", "").await;
+        assert_eq!(status, 404);
+        assert_eq!(v["code"], 404);
+        assert_eq!(v["msg"], "no proxy info found");
+    }
+
+    #[tokio::test]
+    async fn 官方_v2_列表可显式切到官方信封且默认仍回_nfrp_形状() {
+        let reg = reg();
+        register_port(
+            &reg,
+            "alice",
+            "client-alice",
+            "run-alice",
+            "alice.web",
+            PortProtocol::Tcp,
+            8400,
+            "",
+        );
+        add_unported_proxy(&reg, "bob", "client-bob", "run-bob", "bob.secret", "stcp");
+        let c = cfg();
+
+        // 默认：NFRP 既有形状 + 仍需 ?all=1。
+        let (status, _) = v2_resp(&reg, &c, "GET", "/api/v2/clients", "").await;
+        assert_eq!(status, 400, "NFRP 默认仍然要求 all=1");
+        let (status, v) = v2_resp(&reg, &c, "GET", "/api/v2/clients", "?all=1").await;
+        assert_eq!(status, 200);
+        assert_eq!(v["api"], "v2");
+        assert!(v["data"].is_array());
+        assert!(v["pagination"].is_object());
+        assert!(v.get("code").is_none());
+        let (status, v) = v2_resp(&reg, &c, "GET", "/api/v2/proxies", "?all=1").await;
+        assert_eq!(status, 200);
+        assert_eq!(v["api"], "v2");
+        assert!(v["data"].is_array());
+
+        // ?format=official：官方 {code,msg,data:{total,page,pageSize,items}}。
+        let (status, v) = v2_resp(&reg, &c, "GET", "/api/v2/clients", "?format=official").await;
+        assert_eq!(status, 200);
+        assert_eq!(v["code"], 200);
+        assert_eq!(v["msg"], "success");
+        assert_eq!(v["data"]["total"], 2);
+        assert_eq!(v["data"]["page"], 1);
+        assert_eq!(v["data"]["pageSize"], 50);
+        assert_eq!(v["data"]["items"].as_array().unwrap().len(), 2);
+        assert_eq!(v["data"]["items"][0]["key"], "alice.client-alice");
+        let (_, v) = v2_resp(&reg, &c, "GET", "/api/v2/clients", "?format=official&q=ALI").await;
+        assert_eq!(v["data"]["total"], 1);
+        let (_, v) = v2_resp(
+            &reg,
+            &c,
+            "GET",
+            "/api/v2/clients",
+            "?format=official&user=bob",
+        )
+        .await;
+        assert_eq!(v["data"]["total"], 1);
+        assert_eq!(v["data"]["items"][0]["key"], "bob.client-bob");
+        let (status, v) = v2_resp(
+            &reg,
+            &c,
+            "GET",
+            "/api/v2/clients",
+            "?format=official&status=nope",
+        )
+        .await;
+        assert_eq!(status, 400);
+        assert_eq!(v["msg"], "status must be one of all, online, offline");
+
+        let (status, v) = v2_resp(&reg, &c, "GET", "/api/v2/proxies", "?format=official").await;
+        assert_eq!(status, 200);
+        assert_eq!(v["data"]["total"], 2);
+        // 官方按 (spec.type, name) 排序：stcp < tcp。
+        assert_eq!(v["data"]["items"][0]["name"], "bob.secret");
+        assert_eq!(v["data"]["items"][1]["name"], "alice.web");
+        let (_, v) = v2_resp(
+            &reg,
+            &c,
+            "GET",
+            "/api/v2/proxies",
+            "?format=official&type=tcp",
+        )
+        .await;
+        assert_eq!(v["data"]["total"], 1);
+        assert_eq!(v["data"]["items"][0]["name"], "alice.web");
+        let (_, v) = v2_resp(
+            &reg,
+            &c,
+            "GET",
+            "/api/v2/proxies",
+            "?format=official&status=offline",
+        )
+        .await;
+        assert_eq!(v["data"]["items"], serde_json::json!([]));
+        let (status, v) = v2_resp(
+            &reg,
+            &c,
+            "GET",
+            "/api/v2/proxies",
+            "?format=official&type=bogus",
+        )
+        .await;
+        assert_eq!(status, 400);
+        assert_eq!(
+            v["msg"],
+            "type must be one of tcp, udp, http, https, tcpmux, stcp, xtcp, sudp"
+        );
+        // `envelope=official` 是同一开关的别名。
+        let (_, v) = v2_resp(&reg, &c, "GET", "/api/v2/proxies", "?envelope=official").await;
+        assert_eq!(v["code"], 200);
+    }
+
+    #[tokio::test]
+    async fn 官方_v2_system_prune_校验与计数() {
+        let reg = reg();
+        register_port(
+            &reg,
+            "alice",
+            "client-alice",
+            "run-alice",
+            "alice.web",
+            PortProtocol::Tcp,
+            8500,
+            "",
+        );
+        let c = cfg();
+        let (status, v) = v2_resp(&reg, &c, "POST", "/api/v2/system/prune", "").await;
+        assert_eq!(status, 400);
+        assert_eq!(v["code"], 400);
+        assert_eq!(v["msg"], "type is required");
+        assert!(v["data"].is_null());
+        let (status, v) = v2_resp(&reg, &c, "POST", "/api/v2/system/prune", "?type=nope").await;
+        assert_eq!(status, 400);
+        assert_eq!(v["msg"], "type must be one of offline_proxies");
+        for q in ["?type=offline_proxies", "?type=OFFLINE_PROXIES"] {
+            let (status, v) = v2_resp(&reg, &c, "POST", "/api/v2/system/prune", q).await;
+            assert_eq!(status, 200);
+            assert_eq!(v["code"], 200);
+            assert_eq!(
+                v["data"],
+                serde_json::json!({"type": "offline_proxies", "cleared": 0, "total": 1})
+            );
+        }
+        // GET 方法不对：仍是 405（NFRP v2 统一信封）。
+        let (status, v) = v2_resp(&reg, &c, "GET", "/api/v2/system/prune", "").await;
+        assert_eq!(status, 405);
+        assert_eq!(v["error"]["code"], code::METHOD_NOT_ALLOWED);
+    }
+
+    /// 已知路径表里要能看到官方新增的 v2 路由（未知路径的 404 提示）。
+    #[tokio::test]
+    async fn 官方_v2_路径出现在可用列表里() {
+        let r = route(&reg(), &cfg(), "GET", "/api/v2/nope", "", "")
+            .await
+            .expect("v2 路径");
+        let msg = body_of(&r)["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        for p in [
+            "/api/v2/users",
+            "/api/v2/system/info",
+            "/api/v2/system/prune",
+        ] {
+            assert!(msg.contains(p), "404 提示缺 {p}：{msg}");
+        }
+        // 但官方路由本身不走 404。
+        assert_eq!(
+            route(&reg(), &cfg(), "GET", "/api/v2/users", "", "")
+                .await
+                .unwrap()
+                .status,
+            200
+        );
+        assert_eq!(
+            route(
+                &reg(),
+                &cfg(),
+                "POST",
+                "/api/v2/system/prune",
+                "?type=offline_proxies",
+                ""
+            )
+            .await
+            .unwrap()
+            .status,
+            200
+        );
     }
 }

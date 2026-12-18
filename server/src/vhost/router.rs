@@ -947,6 +947,22 @@ impl VhostTable {
         g.exact.contains_key(host) || g.wildcard.values().any(|v| !v.is_empty())
     }
 
+    /// 当前生效的全部路由的只读快照（管理 API 展示 `conf` 用）。
+    ///
+    /// 只拿 `inner` 读锁并克隆 `Arc`，不改路由表、不获取其它锁。返回顺序
+    /// 未定义，调用方需要稳定顺序时自行排序。同一个代理的多域名会各占一条
+    /// （官方 `customDomains` 也正是逐域名注册），由调用方按
+    /// `(client, proxy_name)` 聚合。
+    pub fn routes(&self) -> Vec<Arc<VhostRoute>> {
+        let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        g.exact
+            .values()
+            .chain(g.wildcard.values())
+            .flatten()
+            .cloned()
+            .collect()
+    }
+
     /// 与一条**待注册**路由（域名 + 类型 + 路径集合）在占用层面冲突的现有
     /// 路由归属客户端。
     ///

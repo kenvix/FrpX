@@ -479,7 +479,11 @@ where
     //
     // 没有 Origin/Referer 的 curl / 脚本请求只要带上该头仍可正常使用。
     // 这一步排在 v2 路由与 v1 写表**之前**：被拒的请求一个副作用都不会产生。
-    if method == "POST" {
+    //
+    // `DELETE /api/proxies`（官方 v1 的“清离线代理”）是唯一非 POST 的写接口，
+    // 同样必须过这一关；其它 DELETE（如 v2 的 405 路径）保持原语义，
+    // 由 `api_v2::route` 自己回统一信封。
+    if method == "POST" || (method == "DELETE" && path == "/api/proxies") {
         if let Err(reason) = csrf_check(&req, scheme) {
             debug!(%peer, %path, reason, "面板拒绝了未通过 CSRF 校验的写请求");
             let (code, ctype, body) = csrf_forbidden_response(path, &reason);
@@ -494,6 +498,30 @@ where
             .await?;
             return Ok(());
         }
+    }
+
+    // ---- 官方 frp v0.72.1 的 v1 管理 API 兼容路由 ----
+    //
+    // 位置：鉴权 + CSRF 之后、非 v2 方法总闸与 `api_v2::route` 之前。
+    // * 放在鉴权/CSRF 之后 ⇒ 与 NFRP 面板同等权限与写保护；
+    // * 放在方法总闸之前 ⇒ `DELETE /api/proxies`（官方唯一非 POST 写接口）
+    //   不会先被 405 拦住（它的 CSRF 已在上面的条件里覆盖）；
+    // * 只接管 `/api/serverinfo`、`/api/proxy/*`、`/api/proxies/{name}`、
+    //   `/api/traffic/*`、`/api/clients[/{key}]`、`DELETE /api/proxies`；
+    //   `POST /api/proxies/add|remove`、`POST /api/clients/kick` 等 NFRP
+    //   既有路由在 `route_official` 里返回 None，仍走下面的老分支。
+    if let Some(resp) = api_v2::route_official(&registry, &cfg, method, path, query) {
+        send(
+            &mut stream,
+            resp.status,
+            "application/json; charset=utf-8",
+            resp.body.as_bytes(),
+            SEC_HEADERS,
+            head_only,
+        )
+        .await?;
+        debug!(%peer, %method, %path, status = resp.status, "面板官方 v1 API 请求已处理");
+        return Ok(());
     }
 
     // `/api/v2/*` 例外：让 v2 自己回它的统一错误信封。
@@ -581,7 +609,9 @@ where
         return Ok(());
     }
 
-    let snapshot = registry.observ.snapshot();
+    // 官方 `frp_server_*` 的 `proxy_counts*` 需要当前在线代理表；`metrics_snapshot`
+    // 会把它并进普通计数快照（不会改变旧 `nfrp_*` 字段）。
+    let snapshot = registry.metrics_snapshot();
     match path {
         // 官方 frps 的 `webServer.pprofEnable`：在面板监听器上挂 Go pprof。
         // Rust 侧用 pprof-rs 输出同格式的 protobuf，路径与参数保持一致。
@@ -3762,5 +3792,105 @@ mod tests {
                 "CSP 缺少 `{directive}`，实际：{csp}"
             );
         }
+    }
+
+    /// Round 24：官方 frp v0.72.1 管理 API 在**面板 HTTP 层**的鉴权 / CSRF /
+    /// Host 闸门行为，以及 NFRP 原写接口不被挤掉。
+    #[tokio::test]
+    async fn official_admin_routes_follow_dashboard_auth_and_csrf() {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        let cred = STANDARD.encode("u:p");
+        let reg = Arc::new(Registry::unlimited());
+
+        // 未鉴权 → 401（官方路由与 NFRP 面板同一道 Basic Auth）。
+        let resp = raw_dashboard(
+            reg.clone(),
+            b"GET /api/serverinfo HTTP/1.1\r\nHost: localhost\r\n\r\n".to_vec(),
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 401"), "{resp}");
+
+        // 带鉴权 → 200 官方 serverinfo JSON。
+        let raw = format!(
+            "GET /api/serverinfo HTTP/1.1\r\nHost: localhost\r\nAuthorization: Basic {cred}\r\n\r\n"
+        );
+        let resp = raw_dashboard(reg.clone(), raw.into_bytes()).await;
+        assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+        assert!(resp.contains("\"version\""), "{resp}");
+        assert!(resp.contains("\"bindPort\""), "{resp}");
+
+        // 官方 v2 `/api/v2/users`：官方 `{code,msg,data}` 信封，不走 NFRP 的 all=1 门槛。
+        let raw = format!(
+            "GET /api/v2/users HTTP/1.1\r\nHost: localhost\r\nAuthorization: Basic {cred}\r\n\r\n"
+        );
+        let resp = raw_dashboard(reg.clone(), raw.into_bytes()).await;
+        assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+        assert!(resp.contains("\"code\":200"), "{resp}");
+        assert!(resp.contains("\"msg\":\"success\""), "{resp}");
+        assert!(resp.contains("\"pageSize\":50"), "{resp}");
+
+        // DELETE /api/proxies 是官方唯一非 POST 写接口：无 CSRF → 403；带 CSRF → 200。
+        let delete_req = |extra: &str| {
+            format!(
+                "DELETE /api/proxies?status=offline HTTP/1.1\r\nHost: localhost\r\n\
+                 Authorization: Basic {cred}\r\n{extra}\r\n"
+            )
+        };
+        let resp = raw_dashboard(reg.clone(), delete_req("").into_bytes()).await;
+        assert!(
+            resp.starts_with("HTTP/1.1 403"),
+            "DELETE 无 CSRF 必须 403：{resp}"
+        );
+        let csrf = format!("{CSRF_HEADER}: {CSRF_HEADER_VALUE}\r\n");
+        let resp = raw_dashboard(reg.clone(), delete_req(&csrf).into_bytes()).await;
+        assert!(
+            resp.starts_with("HTTP/1.1 200"),
+            "DELETE 带 CSRF 应 200：{resp}"
+        );
+        assert!(resp.contains("\"Code\":200"), "{resp}");
+        assert!(resp.contains("\"Msg\":\"success\""), "{resp}");
+
+        // 跨站 Origin 即使带了 CSRF 头也拒（沿用 NFRP csrf_check 的 Origin 同源校验）。
+        let resp = raw_dashboard(
+            reg.clone(),
+            delete_req(&format!("{csrf}Origin: http://evil.example\r\n")).into_bytes(),
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 403"), "{resp}");
+
+        // 回环监听下面板的 Host 闸门（dashboard-rebind）对官方路由同样生效。
+        let raw = format!(
+            "GET /api/serverinfo HTTP/1.1\r\nHost: evil.example\r\nAuthorization: Basic {cred}\r\n\r\n"
+        );
+        let resp = raw_dashboard(reg.clone(), raw.into_bytes()).await;
+        assert!(resp.starts_with("HTTP/1.1 403"), "{resp}");
+
+        // POST /api/v2/system/prune：无 CSRF 403，有 CSRF 200 官方信封。
+        let prune = |extra: &str| {
+            format!(
+                "POST /api/v2/system/prune?type=offline_proxies HTTP/1.1\r\nHost: localhost\r\n\
+                 Authorization: Basic {cred}\r\n{extra}Content-Length: 0\r\n\r\n"
+            )
+        };
+        let resp = raw_dashboard(reg.clone(), prune("").into_bytes()).await;
+        assert!(resp.starts_with("HTTP/1.1 403"), "{resp}");
+        let resp = raw_dashboard(reg.clone(), prune(&csrf).into_bytes()).await;
+        assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+        assert!(resp.contains("\"cleared\":0"), "{resp}");
+
+        // NFRP 原有 `POST /api/proxies/add` 仍走 NFRP 写表，而不是被官方
+        // `/api/proxies/{name}` 误拦成 405/404。
+        let body = r#"{"run_id":"nope","proxy":{"name":"x","type":"tcp","local_addr":"127.0.0.1:80","remote_port":9000}}"#;
+        let raw = format!(
+            "POST /api/proxies/add HTTP/1.1\r\nHost: localhost\r\nAuthorization: Basic {cred}\r\n\
+             {csrf}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let resp = raw_dashboard(reg.clone(), raw.into_bytes()).await;
+        assert!(
+            resp.starts_with("HTTP/1.1 400"),
+            "NFRP POST /api/proxies/add 仍应走原写接口：{resp}"
+        );
+        assert!(resp.contains("\"ok\":false"), "{resp}");
     }
 }
