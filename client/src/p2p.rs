@@ -2917,6 +2917,7 @@ mod tests {
             .expect("handle_p2p_stream panic");
         backend_task.await.unwrap();
     }
+
     /// 回归（Round 21 extra）：`official_prepare` 原先固定绑 `0.0.0.0:0`，
     /// STUN 服务器是 IPv6 字面量（或域名只有 AAAA）时，`probe_with_all` 会把
     /// IPv6 地址交给 IPv4 socket，`send_to` 报 10047/EAFNOSUPPORT，官方
