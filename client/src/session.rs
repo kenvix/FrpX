@@ -4465,10 +4465,8 @@ mod tests {
                     ..Default::default()
                 };
                 let body = serde_json::to_vec(&resp).expect("序列化 LoginResp");
-                let frame = nfrp_common::frp::v1::encode_msg(
-                    nfrp_common::frp::v1::TYPE_LOGIN_RESP,
-                    &body,
-                );
+                let frame =
+                    nfrp_common::frp::v1::encode_msg(nfrp_common::frp::v1::TYPE_LOGIN_RESP, &body);
                 let _ = socket.write_all(&frame).await;
                 let _ = socket.flush().await;
             }
