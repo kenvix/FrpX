@@ -116,6 +116,8 @@ Wintun 设备测试（所在模块是 `#![cfg(target_os = "windows")]`，Linux �
    不重跑测试；版本号 + 真实测试总数 + 按平台的 ignored 数）
 7. MSRV 门：用 1.89.0 工具链 `cargo build --workspace`
 8. fuzz 冒烟：4 个 `cargo-fuzz` target 各跑 60 秒，崩溃产物作为 artifact
+9. 供应链基线：`cargo vet --locked`（`supply-chain/` 与 `Cargo.lock` 必须同步；
+   exemption 过期或新依赖没有覆盖时直接红灯）
 
 `e2e_nathole_netns.py` 需要 root 与 iproute2/iptables，**不进 CI**，手动跑。
 
@@ -132,10 +134,12 @@ cosign 签名失败即红灯，不会"警告后继续"。
 |---|---|---|
 | `cargo audit` | 与**已公开的 RUSTSEC 公告**做比对 | 0 命中（330 个依赖） |
 | `cargo deny` | 许可证、来源、重复依赖 | 通过 |
-| `cargo vet` | 人工审计记录 | **只有 184 条 exemption** |
+| `cargo vet` | 人工审计记录 | **只有 363 条 exemption；`cargo vet --locked` 通过** |
 
-**关键澄清**：`cargo vet` 的 184 条 exemption 的意思是「**暂时接受、未经人工审计**」，
+**关键澄清**：`cargo vet` 的 363 条 exemption 的意思是「**暂时接受、未经人工审计**」，
 **不等于"依赖经过人工审计"**。本仓库任何地方都不该被读成后者。
+当前 363 条 exemption 与 `Cargo.lock` 的 363 个包一一对应，CI 的
+`cargo vet --locked` 会在 store 与 lockfile 不同步时直接红灯。
 
 `cargo audit` 0 命中也不等于"没有漏洞"——它只能发现**已经公开并收录**的公告。
 

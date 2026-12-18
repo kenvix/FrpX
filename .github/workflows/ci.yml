@@ -118,6 +118,28 @@ jobs:
           token: ${{ secrets.GITHUB_TOKEN }}
 
   # ---------------------------------------------------------------
+  # 供应链基线：cargo-vet store（supply-chain/）必须与 Cargo.lock 同步。
+  # 这里只保证每个锁定包被 audit 或 exemption 覆盖，不代表经过人工审计。
+  # 锁文件变更后忘记重新生成 exemption 时，这一步会红。
+  # ---------------------------------------------------------------
+  supply-chain:
+    name: cargo vet --locked
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@89b12181fb390509a0842a86cc55eeb8eb928c1d # stable
+      # 旧 pin 的 install-action 里 cargo-vet manifest 只到 0.10.0；
+      # 这里用 v2.91.3，它带 cargo-vet@0.10.5（生成本仓库 store 的版本）。
+      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+        with:
+          tool: cargo-vet@0.10.5
+      - name: cargo vet --locked
+        run: cargo vet --locked
+        timeout-minutes: 10
+
+  # ---------------------------------------------------------------
   # 单元测试：三个 crate + 两个二进制全部跑
   # ---------------------------------------------------------------
   test:

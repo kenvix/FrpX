@@ -1,0 +1,4 @@
+# Keep the cargo-vet store byte-for-byte LF on every platform. cargo-vet 0.10.x
+# rejects CRLF-formatted store files as "not correctly formatted", and Windows
+# checkouts with core.autocrlf=true would otherwise rewrite them to CRLF.
+* text eol=lf
