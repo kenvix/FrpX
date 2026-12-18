@@ -4708,5 +4708,44 @@ async fn official_frp_server_prometheus_metrics_on_web_and_metrics_servers() {
         );
         // 官方 `traffic_in/out` 与旧 `bytes_up/down` 同口径且包含旧聚合名称。
         assert!(body.contains("nfrp_uptime_seconds "), "{which}:\n{body}");
+
+        // Round 25：两条 `/metrics` 路径都必须附带官方默认 registry 的
+        // Go / process / promhttp 自监控族（Rust 近似），HELP/TYPE 对齐
+        // client_golang v1.25.0；否则依赖这些名字的官方 dashboard 不显示。
+        for expected in [
+            "# HELP go_goroutines Number of goroutines that currently exist.\n",
+            "# TYPE go_goroutines gauge\n",
+            "# HELP go_threads Number of OS threads created.\n",
+            "# TYPE go_threads gauge\n",
+            "# HELP process_start_time_seconds Start time of the process since unix epoch in seconds.\n",
+            "# TYPE process_start_time_seconds gauge\n",
+            "# HELP promhttp_metric_handler_requests_total Total number of scrapes by HTTP status code.\n",
+            "# TYPE promhttp_metric_handler_requests_total counter\n",
+        ] {
+            assert!(
+                body.contains(expected),
+                "{which} 缺运行时 / 进程指标 {expected:?}：\n{body}"
+            );
+        }
+        assert!(
+            body.contains("go_info{version=\"rust-nfrp-"),
+            "{which} 缺 go_info 的 Rust/NFRP 版本 label：\n{body}"
+        );
+        assert!(
+            body.contains("promhttp_metric_handler_requests_total{code=\"503\"} 0\n"),
+            "{which}:\n{body}"
+        );
+        #[cfg(any(target_os = "linux", windows))]
+        for expected in [
+            "# HELP process_resident_memory_bytes Resident memory size in bytes.\n",
+            "# TYPE process_resident_memory_bytes gauge\n",
+            "# HELP process_cpu_seconds_total Total user and system CPU time spent in seconds.\n",
+            "# TYPE process_cpu_seconds_total counter\n",
+        ] {
+            assert!(
+                body.contains(expected),
+                "{which} 缺进程指标 {expected:?}：\n{body}"
+            );
+        }
     }
 }
