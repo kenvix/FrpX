@@ -852,7 +852,7 @@ async fn query(
 ) -> Result<Vec<IpAddr>> {
     // 事务 ID 用系统随机数：可预测的 ID 会让应答伪造容易得多
     let mut idb = [0u8; 2];
-    ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut idb)
+    aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut idb)
         .expect("系统随机数不可用");
     let id = u16::from_be_bytes(idb);
 

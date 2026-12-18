@@ -183,7 +183,7 @@ async fn probe_once_within(
     timeout: Duration,
 ) -> Result<(SocketAddr, Option<SocketAddr>)> {
     let mut txn = [0u8; 12];
-    ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut txn)
+    aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut txn)
         .expect("系统随机数不可用");
     sock.send_to(&build_binding_request(&txn), dst)
         .await

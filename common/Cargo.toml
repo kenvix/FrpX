@@ -46,7 +46,7 @@ yamux = { workspace = true }
 rustls = { workspace = true }
 tokio-rustls = { workspace = true }
 rcgen = { workspace = true }
-ring = { workspace = true }
+aws-lc-rs = { workspace = true }
 libc = { workspace = true }
 socket2 = { workspace = true }
 webpki-roots = { workspace = true }

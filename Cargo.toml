@@ -60,18 +60,20 @@ tokio-rustls = { version = "0.26", default-features = false, features = [
     "tls12",
 ] }
 rcgen = { version = "0.13", default-features = false, features = [
-    "ring",
+    "aws_lc_rs",
     "pem",
 ] }
 
-# OIDC：验证 IdP 签发的 RS256 JWT（ring 继续用于 JWT 验签，与 TLS provider 无关）
-ring = "0.17"
-# SSH 隧道网关（官方 [sshTunnelGateway]）。默认的 aws-lc-rs 太重，复用 ring 后端。
+# OIDC：验证 IdP 签发的 RS256 JWT，复用已经由 TLS/QUIC 引入的 aws-lc-rs。
+# 直接依赖只启用 aws-lc-sys（TLS/QUIC 会启用 prebuilt-nasm 等）；我们只用到
+# ring 兼容的 rand / signature API，不需要默认的 ring-io / ring-sig-verify 特性。
+aws-lc-rs = { version = "1.20", default-features = false, features = ["aws-lc-sys"] }
+# SSH 隧道网关（官方 [sshTunnelGateway]）。同样复用 aws-lc-rs，避免同时链接两套后端。
 # ★ 0.60.3 是修复 RUSTSEC-2026-0154 / -0153（无界 32 位分配）的最低版本。
 # 不开 rsa feature：rsa crate 带着 RUSTSEC-2023-0071（Marvin Attack，
 # 官方声明无修复版本）与 RUSTSEC-2026-0387（crypto-bigint 常量时间问题）。
 # 关掉它只影响 "RSA 客户端证书认证"，ed25519 / ECDSA 照常可用。
-russh = { version = "0.65", default-features = false, features = ["ring"] }
+russh = { version = "0.65", default-features = false, features = ["aws-lc-rs"] }
 # 64 位原子可移植垫片：在 x86_64 / aarch64 等有原生 64 位原子的目标上，
 # 这些类型就是 std::sync::atomic 的 type alias（零开销、行为完全一致）；
 # 在 MIPS32（mips / mipsel，OpenWrt 24kc）等没有原生 64 位原子的目标上，
@@ -132,8 +134,13 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "ansi", "registry", "std"] }
 
 # release 优化：默认体积优先（opt-level="z"）+ 全量 LTO，降低二进制体积与常驻内存。
-# round 11 实测（HEAD 77a59a3、Windows x86_64、rustc 1.92.0），round 12 复测（同一批
-# 二进制；3 批复测 + 4 轮交错，每格 10 样本合并中位数）：
+# round 22 实测（提交前 HEAD 7e88a13、Windows x86_64、rustc 1.100.1）：默认 profile
+# 在统一 aws-lc-rs 前为 7,268,864 / 5,874,688 B，去掉重复的 ring 后为
+# 6,909,952 / 5,587,968 B（-358,912 / -286,720 B，-4.94% / -4.88%）；仍比
+# round 11 的包级 3 值大 9.4% / 9.0%（aws-lc-rs + 新 rustc）。z / 全局 3 两档
+# 没有在新工具链上重测。
+# 以下 round 11 实测（HEAD 77a59a3、Windows x86_64、rustc 1.92.0）与 round 12 复测
+# （同一批二进制；3 批复测 + 4 轮交错，每格 10 样本合并中位数）仍用于 profile 对比：
 #   * 全局 opt-level = 3：nfrp-server 5,770,752 -> 9,232,384 B（+60.0%）、
 #     nfrp-client 4,595,200 -> 6,797,312 B（+47.9%）；128 MiB 回环 v1 加密中继
 #     tcpMux 开/关相对 z 约 +8.8% / +16.6%（不是单批的 +18–38%）。

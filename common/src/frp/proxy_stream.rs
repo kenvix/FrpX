@@ -242,7 +242,7 @@ impl<S> ProxyStream<S> {
 /// 生成 CFB 的随机 16 字节 IV。
 fn random_iv() -> [u8; IV_LEN] {
     let mut iv = [0u8; IV_LEN];
-    ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut iv)
+    aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut iv)
         .expect("系统随机数不可用");
     iv
 }

@@ -30,8 +30,9 @@
 //! # 为什么自己实现 JWT 校验
 //!
 //! 需要的只是"用 JWKS 里的 RSA/EC 公钥验一个 RS256/ES256 签名 + 读几个 claim"。
-//! `jsonwebtoken` 会带进 `ring`/`rsa`/`pem` 一整套；而 `ring` 本来就在依赖里
-//! （rustls 用它），JWKS 的 `n`/`e`/`x`/`y` 转 DER 是三十行的事。
+//! `jsonwebtoken` 会带进 `ring`/`rsa`/`pem` 一整套；而 `aws-lc-rs` 本来就在依赖里
+//! （rustls/quinn 用它，OIDC 也直接用它验签与取随机数），JWKS 的 `n`/`e`/`x`/`y`
+//! 转 DER 是三十行的事。
 //!
 //! # 支持的算法
 //!
@@ -994,15 +995,15 @@ impl OidcVerifier {
     /// "授权失败 / max_clients 失败不留下绑定" 等生命周期问题。
     /// 生产代码不应调用。
     pub fn issue_token_for_test(&self, sub: &str) -> String {
+        use aws_lc_rs::rand::SystemRandom;
+        use aws_lc_rs::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_FIXED_SIGNING};
         use base64::engine::general_purpose::URL_SAFE_NO_PAD;
         use base64::Engine as _;
-        use ring::rand::SystemRandom;
-        use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_FIXED_SIGNING};
 
         let rng = SystemRandom::new();
         let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng)
             .expect("生成测试 P-256 私钥");
-        let pair = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref(), &rng)
+        let pair = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref())
             .expect("载入测试 P-256 私钥");
         let public = pair.public_key().as_ref();
         assert_eq!(public.len(), 65, "P-256 未压缩公钥必须是 65 字节");
@@ -1132,29 +1133,29 @@ fn b64url(s: &str) -> Result<Vec<u8>> {
 
 /// 用一把 JWK 验签；返回 `Ok(true)` 表示签名有效。
 fn verify_signature(jwk: &Jwk, alg: &str, message: &[u8], sig: &[u8]) -> Result<bool> {
-    use ring::signature::UnparsedPublicKey;
+    use aws_lc_rs::signature::UnparsedPublicKey;
 
-    let key_bytes = jwk_to_ring_key(jwk)?;
+    let key_bytes = jwk_to_verification_key(jwk)?;
     let key = UnparsedPublicKey::new(pick_algorithm(jwk, alg)?, key_bytes);
     // 签名不匹配是**预期内**的结果：JWKS 里可能有多把 key，要逐把试，
     // 试错不能当错误往上抛（否则第一把没试中就把整次校验判死了）。
     Ok(key.verify(message, sig).is_ok())
 }
 
-/// 按 JWK 类型与 alg 选 ring 的验签算法。
+/// 按 JWK 类型与 alg 选 aws-lc-rs 的验签算法。
 ///
 /// **这些算法要的密钥编码各有不同**，
-/// 必须与 [`jwk_to_ring_key`] 产出的格式严格配对，否则验签**恒失败**：
+/// 必须与 [`jwk_to_verification_key`] 产出的格式严格配对，否则验签**恒失败**：
 ///
-/// | 算法 | ring 期望的密钥编码 |
+/// | 算法 | aws-lc-rs 期望的密钥编码 |
 /// |---|---|
 /// | `RSA_PKCS1_*` / `RSA_PSS_*` | **PKCS#1** `RSAPublicKey`（`SEQUENCE{n,e}`），**不是** SPKI |
 /// | `ECDSA_P256_*` / `ECDSA_P384_*` | **裸的未压缩点** `0x04‖X‖Y`，**不是** SPKI |
 fn pick_algorithm(
     jwk: &Jwk,
     alg: &str,
-) -> Result<&'static dyn ring::signature::VerificationAlgorithm> {
-    use ring::signature as s;
+) -> Result<&'static dyn aws_lc_rs::signature::VerificationAlgorithm> {
+    use aws_lc_rs::signature as s;
     let kty = jwk.kty.to_ascii_uppercase();
     let a = match (kty.as_str(), alg.to_ascii_uppercase().as_str()) {
         ("RSA", "RS256") => &s::RSA_PKCS1_2048_8192_SHA256 as &dyn s::VerificationAlgorithm,
@@ -1189,11 +1190,11 @@ fn pick_algorithm(
     Ok(a)
 }
 
-/// 把 JWK 转成 **ring 期望的**公钥编码（DER / 点）。
+/// 把 JWK 转成 **aws-lc-rs 期望的**公钥编码（DER / 点）。
 ///
 /// 本函数原名叫 `jwk_to_spki`，
-/// **注释还写着"ring 需要这个格式"，但对 RSA 恰恰相反** ——
-/// ring 的 `RSA_PKCS1_2048_8192_SHA256`（以及 `RSA_PSS_*`）要的是
+/// **原注释还写着"ring 需要这个格式"，但对 RSA 恰恰相反** ——
+/// ring/aws-lc-rs 的 `RSA_PKCS1_2048_8192_SHA256`（以及 `RSA_PSS_*`）要的是
 /// **裸的 PKCS#1 `RSAPublicKey`**，而不是外面又包了一层 `AlgorithmIdentifier`
 /// 的 `SubjectPublicKeyInfo`。EC 同理：`ECDSA_P256_SHA256_ASN1` 要的是
 /// **裸的未压缩点**，不是 SPKI。
@@ -1204,14 +1205,14 @@ fn pick_algorithm(
 ///
 /// ```text
 /// --- RSA_PKCS1_2048_8192_SHA256 ---
-/// SPKI   (仓库原先给的格式): ring 拒绝 -> Unspecified
-/// PKCS#1 (ring 期望的格式)  : 被 ring 接受（且签名有效）
+/// SPKI   (仓库原先给的格式): 拒绝 -> Unspecified
+/// PKCS#1 (aws-lc-rs 期望的格式): 被接受（且签名有效）
 /// ```
 ///
 /// 之所以一直没被发现，是因为测试只覆盖了"验不过要拒绝"这个方向，
 ///   **没有一条测试断言"合法的签名要验得过"** —— 典型的"绿得不真实"。
 ///   本函数修完后，下面 `oidc_verify_roundtrip` 补上了正向用例。
-fn jwk_to_ring_key(jwk: &Jwk) -> Result<Vec<u8>> {
+fn jwk_to_verification_key(jwk: &Jwk) -> Result<Vec<u8>> {
     match jwk.kty.to_ascii_uppercase().as_str() {
         "RSA" => {
             let n = b64url(&jwk.n).context("JWK 的 n 不是合法 base64url")?;
@@ -1223,8 +1224,8 @@ fn jwk_to_ring_key(jwk: &Jwk) -> Result<Vec<u8>> {
         "EC" => {
             let x = b64url(&jwk.x).context("JWK 的 x 不是合法 base64url")?;
             let y = b64url(&jwk.y).context("JWK 的 y 不是合法 base64url")?;
-            // 曲线白名单：只实现了 P-256 / P-384（对应 ring 的
-            // `ECDSA_P256_SHA256_ASN1` / `ECDSA_P384_SHA384_ASN1`）。
+            // 曲线白名单：只实现了 P-256 / P-384（对应 aws-lc-rs 的
+            // `ECDSA_P256_SHA256_FIXED` / `ECDSA_P384_SHA384_FIXED`）。
             match jwk.crv.as_str() {
                 "P-256" | "P-384" => {}
                 other => bail!("不支持的 EC 曲线 {other}（实现了 P-256 / P-384）"),
@@ -1351,7 +1352,7 @@ mod tests {
     use std::sync::Mutex;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    /// OID 编码必须与标准字节一致 —— 一个字节错，ring 就认不出公钥。
+    /// OID 编码必须与标准字节一致 —— 一个字节错，aws-lc-rs 就认不出公钥。
     #[test]
     fn oid_编码与标准一致() {
         assert_eq!(
@@ -1824,7 +1825,7 @@ mod tests {
     // G-2 回归：**合法的签名必须验得过**
     //
     // 这是本轮补上的**正向**用例。原先只有"验不过要拒绝"的测试，
-    // 于是 `jwk_to_spki` 把 RSA 公钥拼成 SPKI（而 ring 要 PKCS#1）
+    // 于是 `jwk_to_spki` 把 RSA 公钥拼成 SPKI（而 ring/aws-lc-rs 要 PKCS#1）
     // 导致**验签恒失败**这个 bug 一直没被发现 —— 典型的"绿得不真实"。
     //
     // 向量是用 `cryptography` 真实生成并签名的（见 `tmp/gen_oidc_vectors.py`）：
@@ -1923,7 +1924,7 @@ mod tests {
             .expect("验签不该报错（只是不匹配）");
         assert!(
             ok,
-            "RS256 的真签名验不过 —— 密钥编码格式不对（ring 要 PKCS#1，不是 SPKI）"
+            "RS256 的真签名验不过 —— 密钥编码格式不对（aws-lc-rs 要 PKCS#1，不是 SPKI）"
         );
     }
 
@@ -2037,7 +2038,7 @@ mod tests {
     /// RSA 的密钥编码**必须是 PKCS#1**（不是 SPKI）—— 锁定格式，防回退。
     #[test]
     fn rsa_密钥编码必须是_pkcs1_而不是_spki() {
-        let k = jwk_to_ring_key(&rsa_jwk()).expect("构造公钥");
+        let k = jwk_to_verification_key(&rsa_jwk()).expect("构造公钥");
         assert_eq!(k[0], 0x30, "应当是 SEQUENCE");
         // 跳过 SEQUENCE 头，第一个内部元素必须是 INTEGER(0x02)。
         // 若是 0x30，说明又套成了 SPKI 的 AlgorithmIdentifier。
@@ -2055,7 +2056,7 @@ mod tests {
     /// EC 的密钥编码**必须是裸未压缩点**（0x04 || X || Y），不是 SPKI。
     #[test]
     fn ec_密钥编码必须是裸点() {
-        let k = jwk_to_ring_key(&ec_jwk("P-256", VEC_EC_X, VEC_EC_Y)).expect("构造公钥");
+        let k = jwk_to_verification_key(&ec_jwk("P-256", VEC_EC_X, VEC_EC_Y)).expect("构造公钥");
         assert_eq!(k.len(), 65, "P-256 未压缩点是 65 字节");
         assert_eq!(k[0], 0x04, "首字节应是未压缩点标记 0x04");
     }

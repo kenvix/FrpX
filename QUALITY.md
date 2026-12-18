@@ -185,7 +185,8 @@ Ed25519，公钥指纹 `763896b5d759c6cbe1f208c3c35c9f71`，历次发布用同�
 
 **Linux arm64**：用 `aarch64-linux-gnu-gcc` 交叉编译，并加
 `RUSTFLAGS="-C target-feature=+crt-static"` 得到全静态、无 glibc 依赖的二进制。
-`ring` 需要 C 工具链，交叉时**必须**同时指明两个变量：
+`aws-lc-rs`（`aws-lc-sys`）需要 C/C++ 工具链（非 FIPS 构建不需要 CMake），交叉时
+**必须**同时指明两个变量：
 
 ```bash
 export CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc
@@ -345,8 +346,8 @@ AES-256-GCM 273.5 / 401.2 / 2004.8。
 * 全局 3 的 v1 CFB 复测约为 z 的 1.3–1.4×，`ProxyStream` 约 1.3–1.4×，raw GCM
   约 7.3–7.5×；端到端加密相对 z 为 +8.8% / +16.6%（10 样本合并）。
 
-release 二进制大小（Windows x86_64、rustc 1.92.0、当前 HEAD `77a59a3`、相同 LTO /
-`codegen-units=1` / `panic=abort` / `strip`）：
+release 二进制大小（Windows x86_64、相同 LTO / `codegen-units=1` / `panic=abort` /
+`strip`）。round-11 在 rustc 1.92.0、HEAD `77a59a3` 上测过三档 profile：
 
 | 配置 | nfrp-server | nfrp-client |
 |---|---:|---:|
@@ -354,13 +355,28 @@ release 二进制大小（Windows x86_64、rustc 1.92.0、当前 HEAD `77a59a3`�
 | 包级 3（`nfrp-common` + 加密依赖） | 6,316,544 B（+9.5%） | 5,127,168 B（+11.6%） |
 | 全局 3 | 9,232,384 B（+60.0%） | 6,797,312 B（+47.9%） |
 
-结论：全局 3 的体积代价 +48–60%，v1 加密端到端相对 z 约 **+9–17%**（10 样本
-合并；单批复测 +8.9% / +27.3%），相对包级 3 约 +12–19%；回环明文没有稳定收益。
-按「体积优先」的产品目标，保留 `opt-level="z"` 作为整体默认，只给
-`nfrp-common` 与 `aes` / `aes-gcm` / `ghash` / `polyval` / `ctr` / `aead` /
-`universal-hash` / `snap` 设 `opt-level=3`（体积 +9.5% / +11.6%；依据是
-AES-GCM 微基准，不是 v1 E2E）。如果更看重加密吞吐，可以把默认改成 `"3"` 并
-删掉包级表——按本机数据换来 v1 加密回环约 +9–17%（相对 z）与 raw GCM 约
+当前发布 profile（z+LTO + 包级 3）在提交前 HEAD `7e88a13` 的干净 `git archive`
+快照上重测（Windows x86_64、rustc 1.100.1、`cargo build --release --locked`；
+2026-12-18，同一快照分别加/不加本轮 aws-lc-rs 统一补丁）：
+
+| 配置 | nfrp-server | nfrp-client |
+|---|---:|---:|
+| 包级 3，统一前（rcgen/russh/OIDC 仍用 ring） | 7,268,864 B | 5,874,688 B |
+| 包级 3，统一后（rcgen/russh/OIDC 复用 aws-lc-rs） | 6,909,952 B | 5,587,968 B |
+| 差值 | −358,912 B（−4.94%） | −286,720 B（−4.88%） |
+
+统一后二进制里 `ring-0.17` 标记 0 次（统一前 server / client 为 36 / 20 次），
+`aws_lc_0_48` 两边均 9 次，`cargo tree --locked -i ring` 为空。统一后仍比上表
+round-11 的包级 3 值大 593,408 B（+9.4%）/ 460,800 B（+9.0%），来自 aws-lc-rs
+与当前 rustc，不是 ring 残留；z / 全局 3 两档没有在 1.100.1 上重测。
+
+结论：round-11 的 profile 对比里，全局 3 的体积代价 +48–60%，v1 加密端到端相对 z
+约 **+9–17%**（10 样本合并；单批复测 +8.9% / +27.3%），相对包级 3 约 +12–19%；
+回环明文没有稳定收益。按「体积优先」的产品目标，保留 `opt-level="z"` 作为整体
+默认，只给 `nfrp-common` 与 `aes` / `aes-gcm` / `ghash` / `polyval` / `ctr` /
+`aead` / `universal-hash` / `snap` 设 `opt-level=3`（当时测得的体积 +9.5% /
++11.6%；依据是 AES-GCM 微基准，不是 v1 E2E）。如果更看重加密吞吐，可以把默认改成
+`"3"` 并删掉包级表——按当时数据换来 v1 加密回环约 +9–17%（相对 z）与 raw GCM 约
 7.3–7.5×，代价是 +48–60% 体积。再改 profile 或热点代码后请按上述方法重测。
 
 ### I/O 模型：默认 Tokio/mio；io_uring 是可选 Linux 裸 TCP 后端

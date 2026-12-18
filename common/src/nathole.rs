@@ -42,7 +42,7 @@ pub fn encode_sid(m: &NatHoleSid, key: &[u8]) -> Result<Vec<u8>> {
     let mut payload = crate::frp::v1::encode_msg(TYPE_NAT_HOLE_SID, &json);
     let key = derive_key(key);
     let mut iv = [0u8; 16];
-    ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut iv)
+    aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut iv)
         .map_err(|_| anyhow::anyhow!("系统随机数不可用"))?;
     let mut cfb = crate::frp::v1::Cfb::new(&key, &iv);
     cfb.encrypt(&mut payload);

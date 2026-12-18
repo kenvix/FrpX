@@ -6,8 +6,8 @@
 //! 它们证明不了"这套代码能和**真的 IdP** 说上话"—— 缺少的正是最容易出问题的部分：
 //!
 //! * discovery 文档的实际字段名与 URL 拼接；
-//! * JWKS 里 EC 公钥的 `x`/`y` 编码与 ring 期望的格式是否对得上；
-//! * ES256 签名验证的**端到端**链路（header.alg → kid → JWK → ring）；
+//! * JWKS 里 EC 公钥的 `x`/`y` 编码与 aws-lc-rs 期望的格式是否对得上；
+//! * ES256 签名验证的**端到端**链路（header.alg → kid → JWK → aws-lc-rs）；
 //! * 密钥轮换后能否重新拉到新密钥；
 //! * 恶意 JWKS（畸形 / 空 / 假密钥）会不会被静默接受。
 //!
@@ -23,10 +23,10 @@
 
 use std::sync::Arc;
 
+use aws_lc_rs::rand::SystemRandom;
+use aws_lc_rs::signature::{EcdsaKeyPair, KeyPair};
 use nfrp_common::auth::oidc::{OidcVerifier, ServerOidcConfig};
 use nfrp_common::security::AuthProvider;
-use ring::rand::SystemRandom;
-use ring::signature::{EcdsaKeyPair, KeyPair};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
@@ -104,18 +104,19 @@ struct SigningKey {
 }
 
 impl SigningKey {
-    /// 生成一把新密钥。用 ring 自己的 `generate_pkcs8`，避免额外依赖。
+    /// 生成一把新密钥。用 aws-lc-rs 自己的 `generate_pkcs8`，避免额外依赖。
     fn generate(kid: &str) -> Self {
         let rng = SystemRandom::new();
-        let pkcs8 =
-            EcdsaKeyPair::generate_pkcs8(&ring::signature::ECDSA_P256_SHA256_FIXED_SIGNING, &rng)
-                .expect("生成 P-256 私钥失败")
-                .as_ref()
-                .to_vec();
-        let pair = EcdsaKeyPair::from_pkcs8(
-            &ring::signature::ECDSA_P256_SHA256_FIXED_SIGNING,
-            &pkcs8,
+        let pkcs8 = EcdsaKeyPair::generate_pkcs8(
+            &aws_lc_rs::signature::ECDSA_P256_SHA256_FIXED_SIGNING,
             &rng,
+        )
+        .expect("生成 P-256 私钥失败")
+        .as_ref()
+        .to_vec();
+        let pair = EcdsaKeyPair::from_pkcs8(
+            &aws_lc_rs::signature::ECDSA_P256_SHA256_FIXED_SIGNING,
+            &pkcs8,
         )
         .expect("载入 P-256 私钥失败");
         Self {
@@ -131,9 +132,10 @@ fn b64u(b: &[u8]) -> String {
     URL_SAFE_NO_PAD.encode(b)
 }
 
-/// 把 ECB 公钥的 `x`/`y` 从 ring 的无压缩点里拆出来。
+/// 把 EC 公钥的 `x`/`y` 从 aws-lc-rs 的无压缩点里拆出来。
 ///
-/// ring 的 `public_key().as_ref()` 对 P-256 返回 **65 字节**：`0x04 || X(32) || Y(32)`。
+/// aws-lc-rs 的 `public_key().as_ref()` 对 P-256 返回 **65 字节**：
+/// `0x04 || X(32) || Y(32)`。
 fn public_xy(key: &SigningKey) -> (Vec<u8>, Vec<u8>) {
     let p = key.pair.public_key().as_ref();
     assert_eq!(
@@ -166,7 +168,7 @@ fn jwks_doc(keys: &[&SigningKey]) -> String {
 
 /// 用给定密钥签一个 JWT（ES256）。
 ///
-/// ring 的 `ECDSA_P256_SHA256_FIXED_SIGNING` 输出 64 字节 `r||s`，
+/// aws-lc-rs 的 `ECDSA_P256_SHA256_FIXED_SIGNING` 输出 64 字节 `r||s`，
 /// 而 JWS 的 ES256 签名格式**正是** `r||s`（不是 DER）—— 这也是选 FIXED 的原因。
 fn sign_jwt(key: &SigningKey, claims: &str) -> String {
     let header = format!(
