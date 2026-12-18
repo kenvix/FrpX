@@ -2224,7 +2224,13 @@ async fn tcpmux_group_rejects_mismatched_http_credentials_and_keeps_auth_uniform
             head.starts_with("HTTP/1.1 200"),
             "正确凭据的 CONNECT 必须 200：{head}"
         );
-        tags.push(resp.chars().next().unwrap_or('?'));
+        // `resp` 是隧道里后端回的完整 HTTP 响应；标签在响应体首字符
+        // （`A:GET /x HTTP/1.1` / `B:GET /x HTTP/1.1`）。
+        let body = resp
+            .split_once("\r\n\r\n")
+            .map(|(_, body)| body)
+            .unwrap_or("");
+        tags.push(body.chars().next().unwrap_or('?'));
     }
     assert_eq!(
         tags.iter().filter(|t| **t == 'A').count(),
