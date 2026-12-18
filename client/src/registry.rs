@@ -177,22 +177,39 @@ impl ProxyTable {
         nfrp_common::util::add_user_prefix(wire_user, name)
     }
 
+    /// 按服务端确认的插件改写别名反查本地代理名。
+    ///
+    /// `NewProxyResp` 回显的是完整线上名（`alice.renamed`），而面板
+    /// `ServerCmd(remove_proxy)` 下发的是剥掉 `{user}.` 前缀的裸线上名
+    /// （`renamed`）；比较时把两边都按本端用户剥一次前缀，调用方无需知道
+    /// 传进来的是哪一种。未命中返回 `None`，由调用方继续走原有兜底。
+    ///
+    /// 不要求本地条目仍在表里：删除路径会先摘条目、再按别名补 `CloseProxy`，
+    /// 调用方自行决定是否过滤。别名本身只在收到新的 `NewProxyResp` 或重新
+    /// 插入同名条目时更新 / 清除。
+    pub fn local_name_for_wire_alias(&self, wire_user: &str, wire_name: &str) -> Option<String> {
+        let wanted = nfrp_common::util::strip_user_prefix(wire_user, wire_name);
+        self.wire_aliases
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .find_map(|(name, alias)| {
+                (nfrp_common::util::strip_user_prefix(wire_user, alias) == wanted)
+                    .then(|| name.clone())
+            })
+    }
+
     /// 把服务端下发 / 回显的线上全名解析回本地代理名与配置。
     ///
-    /// 先按服务端确认的插件改写别名精确匹配，再退回"剥 `{user}.` 前缀后查
-    /// 本地表"的旧规则。别名只有在本会话收到成功 `NewProxyResp` 后才会写入。
+    /// 先按服务端确认的插件改写别名匹配（完整线上名或剥过前缀的裸线上名
+    /// 均可），再退回"剥 `{user}.` 前缀后查本地表"的旧规则。别名只有在本
+    /// 会话收到成功 `NewProxyResp` 后才会写入。
     pub fn resolve_uploaded(
         &self,
         wire_user: &str,
         wire_name: &str,
     ) -> Option<(String, Arc<ProxyConfig>)> {
-        let alias_name = self
-            .wire_aliases
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .find_map(|(name, alias)| (alias == wire_name).then(|| name.clone()));
-        if let Some(name) = alias_name {
+        if let Some(name) = self.local_name_for_wire_alias(wire_user, wire_name) {
             if let Some(p) = self.get(&name) {
                 return Some((name, p));
             }
@@ -516,6 +533,58 @@ mod tests {
         assert_eq!(
             t.bandwidth_limiter("restored").map(|l| l.rate()),
             Some(2048)
+        );
+    }
+
+    /// Round 24：按别名反查本地名时，完整线上名与剥过 `{user}.` 的裸线上名
+    /// （面板 `remove_proxy` 下发的就是后者）都要能命中；别人的前缀不能剥。
+    /// 条目被摘掉后别名仍保留，删除路径还要靠它补 `CloseProxy`。
+    #[test]
+    fn wire_alias_reverse_lookup_accepts_stripped_wire_name() {
+        let t = ProxyTable::default();
+        t.insert_dynamic(p("target")).expect("插入动态代理");
+        assert!(
+            t.local_name_for_wire_alias("alice", "alice.target")
+                .is_none(),
+            "没有别名时不能凭空命中"
+        );
+        t.set_wire_alias("target", "alice.renamed");
+        assert_eq!(
+            t.local_name_for_wire_alias("alice", "alice.renamed")
+                .as_deref(),
+            Some("target"),
+            "完整线上名应能反查到本地名"
+        );
+        assert_eq!(
+            t.local_name_for_wire_alias("alice", "renamed").as_deref(),
+            Some("target"),
+            "面板 remove 下发的裸线上名应能反查到本地名"
+        );
+        assert!(
+            t.local_name_for_wire_alias("bob", "renamed").is_none(),
+            "别人的 user 前缀不能被剥掉后误命中"
+        );
+        assert!(t.local_name_for_wire_alias("alice", "other").is_none());
+
+        // user 为空时按原样比较。
+        let empty_user = ProxyTable::default();
+        empty_user
+            .insert_dynamic(p("target"))
+            .expect("插入动态代理");
+        empty_user.set_wire_alias("target", "renamed");
+        assert_eq!(
+            empty_user
+                .local_name_for_wire_alias("", "renamed")
+                .as_deref(),
+            Some("target")
+        );
+
+        // 条目摘掉后别名仍在：settle / Web 删除随后还要靠它发 CloseProxy。
+        t.remove_dynamic("target").expect("删除动态代理");
+        assert_eq!(
+            t.local_name_for_wire_alias("alice", "renamed").as_deref(),
+            Some("target"),
+            "删除后别名必须保留到调用方补发 CloseProxy"
         );
     }
 }

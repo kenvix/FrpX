@@ -700,7 +700,10 @@ async fn apply_health_changes(
             proxy_name: wire_name,
         }))
         .await?;
-        proxies.clear_wire_alias(name);
+        // 不要在这里清别名：上一次 `NewProxyResp` 确认的线上名要保留到下一次
+        // 回执到达（`handle_new_proxy_resp_for` 会按新回显更新 / 清除）。健康
+        // 恢复的 `NewProxy` 还没收到回执时若再次转不健康，CloseProxy 必须仍按
+        // 这个被插件改写过的名字注销，否则漏关服务端上的真实注册。
         if let Some(h) = hub {
             h.note_proxy_err(name, "健康检查未通过，已向服务端注销");
         }
@@ -712,7 +715,9 @@ async fn apply_health_changes(
         // ID / FIFO 结算到这次尝试（插件改名 / 回显名为空也能对上）。
         let id = attempts.begin(name);
         stamp_request_id(conn, &mut msg, id);
-        proxies.clear_wire_alias(name);
+        // 同样先保留旧别名：这次 `NewProxyResp` 成功（可能带回新的改写名）或
+        // 失败后才由 `handle_new_proxy_resp_for` 更新 / 清除。回执前健康再次
+        // 翻转时，CloseProxy 仍要用上一次确认过的线上名。
         info!(proxy = %name, "健康检查恢复：重新向服务端注册代理（NewProxy）");
         conn.send_msg(&FrpMessage::NewProxy(msg)).await?;
     }
@@ -1543,7 +1548,10 @@ pub(crate) async fn run_session(deps: SessionDeps) -> Result<()> {
                 // 名单覆盖），不必再注销。
                 continue;
             }
-            let wire_name = util::add_user_prefix(&cfg.wire_user(), name);
+            // 上一次会话里被插件改写过的注册要按确认过的线上别名注销，不能
+            // 重新拼 `{user}.{local}` —— 否则服务端的旧注册（`alice.renamed`）
+            // 关不掉，而 `ResumeCommit` 名单又已经不包含它。
+            let wire_name = proxies.wire_name(name, &cfg.wire_user());
             info!(
                 proxy = %name,
                 "续传会话：暂停期间健康检查已失败，向服务端注销暂停前的旧注册（CloseProxy）"
@@ -2330,7 +2338,8 @@ mod tests {
     ///
     /// 客户端必须同时做到：
     /// 1. 续传命中后，为启动时因不健康被跳过、服务端可能仍恢复着的代理补发
-    ///    `CloseProxy("alice.dead-member")`；
+    ///    `CloseProxy`；被插件改写过的代理要用上次 `NewProxyResp` 确认过的
+    ///    线上别名（这里把 dead-member 改写成 `alice.dead-renamed`）；
     /// 2. `ResumeCommit` 只列出本次实际注册成功且仍健康的成员，不再像旧代码
     ///    那样列出全部 `active_proxies`。
     ///
@@ -2352,7 +2361,7 @@ mod tests {
                 &listener,
                 "run-resume-unhealthy",
                 true,
-                &["alice.healthy-member", "alice.dead-member"],
+                &["alice.healthy-member", "alice.dead-renamed"],
             )
             .await;
             let mut commit_tx = Some(commit_tx);
@@ -2419,6 +2428,10 @@ mod tests {
 
         let store = Arc::new(store::Store::from_config(&cfg).expect("默认配置不落盘"));
         let proxies = registry::ProxyTable::from_iter(cfg.proxies.iter().cloned());
+        // 上次会话里 dead-member 被插件改写为 `alice.dead-renamed`，别名随
+        // 进程级代理表保留；续传时它已不健康，补发的 CloseProxy 必须用这个
+        // 服务端确认过的线上名，而不是重新拼 `alice.dead-member`。
+        proxies.set_wire_alias("dead-member", "alice.dead-renamed");
         let (session_tx, _session_rx) =
             tokio::sync::watch::channel::<Option<Arc<ClientSession>>>(None);
         let session = tokio::spawn(run_session(SessionDeps {
@@ -2460,8 +2473,8 @@ mod tests {
         );
         assert_eq!(
             closed,
-            vec!["alice.dead-member".to_string()],
-            "暂停期间已不健康的旧注册必须补发 CloseProxy（带 user 前缀）"
+            vec!["alice.dead-renamed".to_string()],
+            "暂停期间已不健康的旧注册必须按上次确认的插件改写名补发 CloseProxy"
         );
 
         // 2) 对账名单只能包含本次真正注册且仍健康的成员；服务端据此回收
@@ -6065,5 +6078,290 @@ mod tests {
         session.abort();
         let _ = session.await;
         let _ = tokio::time::timeout(TEST_WAIT, server).await;
+    }
+
+    /// Round 24 Finding 2：健康恢复重注册的回执到达前健康再次翻转时，
+    /// `CloseProxy` 必须仍用上一次 `NewProxyResp` 确认的插件改写名。
+    ///
+    /// 旧实现在健康 `CloseProxy` 之后与重发 `NewProxy` 之前都清掉
+    /// `wire_alias`。`healthy→unhealthy→healthy→unhealthy`（最后一步在回执前）
+    /// 时最后一条 `CloseProxy` 退回 `alice.target`，服务端上插件改写的
+    /// `alice.renamed` 注册关不掉。别名要保留到 `handle_new_proxy_resp_for`
+    /// 处理回执时才按回显更新 / 清除。
+    #[tokio::test]
+    async fn round24_close_after_health_reregister_uses_old_wire_alias() {
+        let cfg = ClientConfig {
+            user: "alice".into(),
+            ..Default::default()
+        };
+        let target = ProxyConfig {
+            name: "target".into(),
+            proxy_type: "tcp".into(),
+            local_addr: "127.0.0.1:1".into(),
+            remote_port: 7000,
+            health_check_type: "tcp".into(),
+            health_check_interval_s: 1,
+            health_check_timeout_s: 1,
+            health_check_max_failed: 1,
+            ..Default::default()
+        };
+        let proxies = registry::ProxyTable::default();
+        proxies.load_dynamic([target]);
+        proxies.set_wire_alias("target", "alice.renamed");
+        let health = health::Monitor::detached();
+        let mut last_health = health::HealthSnapshot::new();
+        last_health.insert("target".into(), true);
+        let mut attempts = ProxyAttempts::default();
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let mut conn = FrpConn::new(Box::pin(client_io), WireVersion::V1);
+        let mut peer = FrpConn::new(Box::pin(server_io), WireVersion::V1);
+
+        async fn expect_close(peer: &mut FrpConn, expected: &str) {
+            let msg = tokio::time::timeout(Duration::from_secs(5), peer.recv_msg())
+                .await
+                .unwrap_or_else(|_| panic!("等 CloseProxy({expected}) 超时"))
+                .expect("读 CloseProxy");
+            match msg {
+                Some(FrpMessage::CloseProxy(cp)) => assert_eq!(
+                    cp.proxy_name, expected,
+                    "健康关闭必须用服务端确认过的线上名"
+                ),
+                other => panic!("期望 CloseProxy({expected})，实际：{other:?}"),
+            }
+        }
+        async fn expect_new_proxy(peer: &mut FrpConn) -> String {
+            let msg = tokio::time::timeout(Duration::from_secs(5), peer.recv_msg())
+                .await
+                .expect("等 NewProxy 超时")
+                .expect("读 NewProxy");
+            match msg {
+                Some(FrpMessage::NewProxy(np)) => {
+                    assert_eq!(
+                        np.proxy_name, "alice.target",
+                        "重注册请求本身仍按本地原名加前缀"
+                    );
+                    np.request_id
+                }
+                other => panic!("期望 NewProxy，实际：{other:?}"),
+            }
+        }
+
+        // 1) healthy → unhealthy：按别名 CloseProxy，别名保留到下一次回执。
+        let mut next = last_health.clone();
+        next.insert("target".into(), false);
+        let (reg, close) = apply_health_changes(
+            &mut conn,
+            &proxies,
+            &cfg,
+            None,
+            &mut last_health,
+            next,
+            &mut attempts,
+        )
+        .await
+        .expect("健康关闭");
+        assert!(reg.is_empty());
+        assert_eq!(close, vec!["target".to_string()]);
+        expect_close(&mut peer, "alice.renamed").await;
+        assert_eq!(
+            proxies.wire_name("target", "alice"),
+            "alice.renamed",
+            "CloseProxy 后别名不能提前清掉"
+        );
+
+        // 2) unhealthy → healthy：发 NewProxy 等回执，别名仍保留。
+        let mut next = last_health.clone();
+        next.insert("target".into(), true);
+        let (reg, close) = apply_health_changes(
+            &mut conn,
+            &proxies,
+            &cfg,
+            None,
+            &mut last_health,
+            next,
+            &mut attempts,
+        )
+        .await
+        .expect("健康恢复");
+        assert_eq!(reg, vec!["target".to_string()]);
+        assert!(close.is_empty());
+        let first_id = expect_new_proxy(&mut peer).await;
+        assert!(!first_id.is_empty(), "重注册应带 request_id");
+        assert_eq!(
+            proxies.wire_name("target", "alice"),
+            "alice.renamed",
+            "NewProxyResp 到达前必须保留旧别名"
+        );
+
+        // 3) 回执到达前又转不健康（本轮 bug）：最后一条 CloseProxy 仍须用别名。
+        let mut next = last_health.clone();
+        next.insert("target".into(), false);
+        let (reg, close) = apply_health_changes(
+            &mut conn,
+            &proxies,
+            &cfg,
+            None,
+            &mut last_health,
+            next,
+            &mut attempts,
+        )
+        .await
+        .expect("回执前健康再次关闭");
+        assert!(reg.is_empty());
+        assert_eq!(close, vec!["target".to_string()]);
+        expect_close(&mut peer, "alice.renamed").await;
+        assert_eq!(
+            proxies.wire_name("target", "alice"),
+            "alice.renamed",
+            "回执到达前再次翻转必须仍用旧别名"
+        );
+
+        // 4) 再恢复并收到改名为 renamed2 的成功回执：别名随之更新。
+        let mut next = last_health.clone();
+        next.insert("target".into(), true);
+        apply_health_changes(
+            &mut conn,
+            &proxies,
+            &cfg,
+            None,
+            &mut last_health,
+            next,
+            &mut attempts,
+        )
+        .await
+        .expect("再次恢复");
+        let _ = expect_new_proxy(&mut peer).await;
+        let renamed = NewProxyResp {
+            proxy_name: "alice.renamed2".into(),
+            remote_addr: "127.0.0.1:7000".into(),
+            ..Default::default()
+        };
+        let kept = handle_new_proxy_resp_for(
+            "target",
+            Some("alice.renamed2"),
+            &renamed,
+            &cfg,
+            &proxies,
+            &health,
+            None,
+            &mut conn,
+        )
+        .await
+        .expect("处理改名成功回执");
+        assert!(kept, "成功回执且本地仍在，应视为已注册");
+        assert_eq!(
+            proxies.wire_name("target", "alice"),
+            "alice.renamed2",
+            "新回执的改名要更新旧别名"
+        );
+
+        // 5) 再翻转：CloseProxy 用新别名。
+        let mut next = last_health.clone();
+        next.insert("target".into(), false);
+        apply_health_changes(
+            &mut conn,
+            &proxies,
+            &cfg,
+            None,
+            &mut last_health,
+            next,
+            &mut attempts,
+        )
+        .await
+        .expect("按新别名关闭");
+        expect_close(&mut peer, "alice.renamed2").await;
+
+        // 6) 恢复后收到未改名的成功回执：旧别名必须清掉，回到默认线上名。
+        let mut next = last_health.clone();
+        next.insert("target".into(), true);
+        apply_health_changes(
+            &mut conn,
+            &proxies,
+            &cfg,
+            None,
+            &mut last_health,
+            next,
+            &mut attempts,
+        )
+        .await
+        .expect("恢复等未改名回执");
+        let _ = expect_new_proxy(&mut peer).await;
+        let plain = NewProxyResp {
+            proxy_name: "alice.target".into(),
+            remote_addr: "127.0.0.1:7000".into(),
+            ..Default::default()
+        };
+        let kept = handle_new_proxy_resp_for(
+            "target",
+            Some("alice.target"),
+            &plain,
+            &cfg,
+            &proxies,
+            &health,
+            None,
+            &mut conn,
+        )
+        .await
+        .expect("处理未改名成功回执");
+        assert!(kept);
+        assert_eq!(
+            proxies.wire_name("target", "alice"),
+            "alice.target",
+            "未改名的成功回执要清掉旧别名"
+        );
+        let mut next = last_health.clone();
+        next.insert("target".into(), false);
+        apply_health_changes(
+            &mut conn,
+            &proxies,
+            &cfg,
+            None,
+            &mut last_health,
+            next,
+            &mut attempts,
+        )
+        .await
+        .expect("清别名后关闭");
+        expect_close(&mut peer, "alice.target").await;
+
+        // 7) 失败回执也要清别名：下一次翻转不能再按旧改写名乱关。
+        proxies.set_wire_alias("target", "alice.renamed3");
+        let mut next = last_health.clone();
+        next.insert("target".into(), true);
+        apply_health_changes(
+            &mut conn,
+            &proxies,
+            &cfg,
+            None,
+            &mut last_health,
+            next,
+            &mut attempts,
+        )
+        .await
+        .expect("恢复等失败回执");
+        let _ = expect_new_proxy(&mut peer).await;
+        let failed = NewProxyResp {
+            proxy_name: "alice.target".into(),
+            error: "port busy".into(),
+            ..Default::default()
+        };
+        let kept = handle_new_proxy_resp_for(
+            "target",
+            Some("alice.target"),
+            &failed,
+            &cfg,
+            &proxies,
+            &health,
+            None,
+            &mut conn,
+        )
+        .await
+        .expect("处理失败回执");
+        assert!(!kept, "失败回执不算已注册");
+        assert_eq!(
+            proxies.wire_name("target", "alice"),
+            "alice.target",
+            "失败回执要清掉旧别名"
+        );
     }
 }

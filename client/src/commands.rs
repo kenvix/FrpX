@@ -120,7 +120,9 @@ fn proxy_config_eq(a: &ProxyConfig, b: &ProxyConfig) -> bool {
 }
 
 /// 一次 remove 命令可能命中的本地名：先原样，再剥本端 `user` 前缀（旧服务端
-/// 转发的可能是面板上的线上全名）。只返回当前确实存在的名字。
+/// 转发的可能是面板上的线上全名），最后按 `NewProxyResp` 确认的插件改写别名
+/// 反查（新服务端下发给插件改写过的代理时只剩剥过前缀的裸线上名）。只返回
+/// 当前确实存在的名字。
 fn remove_candidates(proxies: &registry::ProxyTable, user: &str, requested: &str) -> Vec<String> {
     let mut out = Vec::new();
     if proxies.get(requested).is_some() {
@@ -129,6 +131,13 @@ fn remove_candidates(proxies: &registry::ProxyTable, user: &str, requested: &str
     let local = util::strip_user_prefix(user, requested);
     if local != requested && proxies.get(local).is_some() {
         out.push(local.to_string());
+    }
+    // 插件改名：本地键是配置里的原名，服务端下发的却是 `alice.renamed` 剥掉
+    // 前缀后的 `renamed`；只有 `wire_aliases` 能把它解析回原配置名。
+    if let Some(aliased) = proxies.local_name_for_wire_alias(user, requested) {
+        if !out.contains(&aliased) && proxies.get(&aliased).is_some() {
+            out.push(aliased);
+        }
     }
     out
 }
@@ -319,6 +328,22 @@ fn remove_dynamic_by_name(
             if !matches!(again, Ok(None)) {
                 name = local;
                 removed = again;
+            }
+        }
+    }
+    if matches!(removed, Ok(None)) {
+        // 插件改写过的线上名：面板列表展示 / 服务端下发的是被改写的裸线上名
+        // （`alice.renamed` → `renamed`），本地的键和配置里的 `name` 仍是
+        // `target`。原样 / 剥前缀都查不到时，按 `NewProxyResp` 确认的别名反查
+        // 回本地条目再删；否则服务端已经摘掉注册，本地表与 store 却残留条目，
+        // 重连后又会把代理注册回来。
+        if let Some(aliased) = proxies.local_name_for_wire_alias(user, requested) {
+            if aliased != name && proxies.get(&aliased).is_some() {
+                let again = proxies.remove_dynamic(&aliased);
+                if !matches!(again, Ok(None)) {
+                    name = aliased;
+                    removed = again;
+                }
             }
         }
     }
@@ -2357,5 +2382,168 @@ mod tests {
         );
         let settled = attempts.finish("target").expect("删除应结算旧尝试");
         assert!(settled.stale, "删除应让删除前的在途尝试过期");
+    }
+
+    /// Round 24 Finding 1：面板删除插件改写过的动态代理。
+    ///
+    /// 服务端 admin 会把面板上的线上全名剥成裸线上名（`alice.renamed` →
+    /// `renamed`）再下发；本地键与配置名仍是 `target`。原样 / 剥前缀都查不到
+    /// 时只能按 `NewProxyResp` 确认的 `wire_aliases` 反查。修复前 remove 返回
+    /// “本地没有名为 [renamed] 的代理”，而服务端已经摘掉注册：本地表与 store
+    /// 的条目残留，重连后代理又会复活。旧服务端下发的完整线上名同样要能反查。
+    #[tokio::test]
+    async fn round24_remove_renamed_dynamic_proxy_by_wire_name() {
+        let dir = std::env::temp_dir().join(format!("nfrp-cmd-r24-alias-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("store.json");
+        let mut cfg = cfg_for("alice");
+        cfg.store.path = path.to_string_lossy().into_owned();
+        let store = store::Store::from_config(&cfg).expect("store");
+        let table = registry::ProxyTable::default();
+        let (mut me, mut peer) = cmd_pair();
+
+        apply_cmd(&table, "alice", &store, &add_cmd("target"), &mut me)
+            .await
+            .expect("动态添加 target");
+        let resp = expect_cmd_resp(&mut peer).await;
+        assert!(resp.error.is_empty(), "{}", resp.error);
+        table.set_wire_alias("target", "alice.renamed");
+        assert!(
+            store.dynamic().iter().any(|s| s.proxy.name == "target"),
+            "前提：target 已落 store"
+        );
+
+        // 新服务端：面板显示 `alice.renamed`，下发的是剥掉前缀的 `renamed`。
+        let outcome = apply_cmd(&table, "alice", &store, &remove_cmd("renamed"), &mut me)
+            .await
+            .expect("插件改名后的裸线上名必须能反查到本地 target 并删除");
+        assert_eq!(outcome, ServerCmdOutcome::Removed("target".into()));
+        let resp = expect_cmd_resp(&mut peer).await;
+        assert!(resp.error.is_empty(), "{}", resp.error);
+        assert!(table.get("target").is_none(), "本地 target 应已删除");
+        assert!(
+            store.dynamic().iter().all(|s| s.proxy.name != "target"),
+            "store 里的 target 也要删掉，否则重启 / 重连后复活"
+        );
+        assert_eq!(
+            table.wire_name("target", "alice"),
+            "alice.renamed",
+            "删除后别名要留给 settle_server_cmd 补发的 CloseProxy"
+        );
+
+        // 旧服务端：转发面板上的完整线上名 `alice.renamed2` 也必须能反查。
+        apply_cmd(&table, "alice", &store, &add_cmd("target2"), &mut me)
+            .await
+            .expect("动态添加 target2");
+        let resp = expect_cmd_resp(&mut peer).await;
+        assert!(resp.error.is_empty(), "{}", resp.error);
+        table.set_wire_alias("target2", "alice.renamed2");
+        let outcome = apply_cmd(
+            &table,
+            "alice",
+            &store,
+            &remove_cmd("alice.renamed2"),
+            &mut me,
+        )
+        .await
+        .expect("完整线上名也必须能按别名反查删除");
+        assert_eq!(outcome, ServerCmdOutcome::Removed("target2".into()));
+        let resp = expect_cmd_resp(&mut peer).await;
+        assert!(resp.error.is_empty(), "{}", resp.error);
+        assert!(table.get("target2").is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Round 24 Finding 1 的边界：别名反查不能绕过“只许删动态代理”的保护，
+    /// 也不能让别人的 user 前缀 / 不匹配的别名误删条目。
+    #[tokio::test]
+    async fn round24_remove_alias_fallback_respects_origin_and_unknown_names() {
+        let (mut me, mut peer) = cmd_pair();
+
+        // 配置来源的代理被插件改名：按线上别名删除仍必须拒绝，不能删配置代理。
+        let table = registry::ProxyTable::from_iter([dynamic_proxy("cfg", 7000)]);
+        table.set_wire_alias("cfg", "alice.cfg-renamed");
+        let err = apply_cmd(
+            &table,
+            "alice",
+            &no_store(),
+            &remove_cmd("cfg-renamed"),
+            &mut me,
+        )
+        .await
+        .expect_err("配置来源的代理不能被远程删除");
+        assert!(err.to_string().contains("配置文件"), "{err}");
+        let resp = expect_cmd_resp(&mut peer).await;
+        assert!(!resp.error.is_empty());
+        assert!(table.get("cfg").is_some(), "配置代理必须原样保留");
+
+        // 别名对不上 / 别人的前缀不剥：只报“没有”，不能误删当前条目。
+        let table = registry::ProxyTable::default();
+        table
+            .insert_dynamic(dynamic_proxy("keep", 7000))
+            .expect("动态添加 keep");
+        table.set_wire_alias("keep", "alice.keep-renamed");
+        let err = apply_cmd(
+            &table,
+            "alice",
+            &no_store(),
+            &remove_cmd("someone-else"),
+            &mut me,
+        )
+        .await
+        .expect_err("不匹配的别名不能删掉任何条目");
+        assert!(err.to_string().contains("someone-else"), "{err}");
+        let _ = expect_cmd_resp(&mut peer).await;
+        let err = apply_cmd(
+            &table,
+            "bob",
+            &no_store(),
+            &remove_cmd("keep-renamed"),
+            &mut me,
+        )
+        .await
+        .expect_err("别人的 user 前缀不能剥，别名也不能跨租户命中");
+        assert!(err.to_string().contains("keep-renamed"), "{err}");
+        let _ = expect_cmd_resp(&mut peer).await;
+        assert!(table.get("keep").is_some(), "keep 必须原样保留");
+    }
+
+    /// Round 24 Finding 1：回滚命令按（可能被插件改写的）线上名匹配候选时
+    /// 也要查别名，否则 `rollback_of` 明明对得上当前新增，条目却被当成
+    /// “已不是当前条目”而跳过，残留一个服务端已回滚的本地代理。
+    #[tokio::test]
+    async fn round24_rollback_renamed_dynamic_proxy_by_wire_name() {
+        let (mut me, mut peer) = cmd_pair();
+        let cfg = cfg_for("alice");
+        let store = no_store();
+        let table = registry::ProxyTable::default();
+        let mut panel = PanelAddState::default();
+
+        let add = add_cmd_with_id("cmd-r24-add-renamed", "target", 7000);
+        let outcome = apply_server_cmd(&table, &cfg, &store, &add, &mut panel, &mut me)
+            .await
+            .expect("动态添加 target");
+        assert_eq!(outcome, ServerCmdOutcome::Added("target".into()));
+        let _ = expect_cmd_resp(&mut peer).await;
+        table.set_wire_alias("target", "alice.renamed");
+
+        let rb = rollback_cmd(
+            "cmd-r24-rollback-renamed",
+            "renamed",
+            "cmd-r24-add-renamed",
+            false,
+        );
+        let outcome = apply_server_cmd(&table, &cfg, &store, &rb, &mut panel, &mut me)
+            .await
+            .expect("按线上别名回滚当前新增应删除 target");
+        assert_eq!(
+            outcome,
+            ServerCmdOutcome::Removed("target".into()),
+            "rollback_of 与别名反查出的 target 匹配，不能误判为 RollbackSkipped"
+        );
+        let resp = expect_cmd_resp(&mut peer).await;
+        assert!(resp.error.is_empty(), "{}", resp.error);
+        assert!(table.get("target").is_none(), "回滚后本地不应残留 target");
     }
 }
