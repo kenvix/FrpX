@@ -67,7 +67,9 @@ impl ClientNLink {
         if n.resume {
             // v2 是 resume 的编码子能力：开 resume 就自动声明。旧服务端不认识
             // 这一位、不会回显，客户端据此仍只发 legacy TAG_DETAIL。
-            bits |= CAP_RESUME | CAP_RESUME_COMMIT_V2;
+            // resume-token 同样是认证子能力：不声明它，新服务端会按旧客户端
+            // 处理（不签发令牌、也不强制出示令牌）。
+            bits |= CAP_RESUME | CAP_RESUME_COMMIT_V2 | CAP_RESUME_TOKEN;
         }
         if n.batch_work_conn > 0 {
             bits |= CAP_BATCH_WORK;
