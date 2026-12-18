@@ -489,7 +489,44 @@ impl Tun {
             anyhow::bail!("Wintun MTU {mtu} 超过单包上限 {WINTUN_MAX_IP_PACKET_SIZE}（0xFFFF）");
         }
         let api = WintunApi::load()?;
+        Self::create_inner(
+            name,
+            mtu,
+            api,
+            |thread_name, read_loop| {
+                std::thread::Builder::new()
+                    .name(thread_name)
+                    .spawn(read_loop)
+            },
+            || {
+                // 手动重置事件，用来通知读线程退出
+                let stop_event =
+                    unsafe { CreateEventW(std::ptr::null_mut(), 1, 0, std::ptr::null()) };
+                if stop_event.is_null() {
+                    Err(last_error())
+                } else {
+                    Ok(stop_event)
+                }
+            },
+        )
+    }
 
+    /// [`Self::create`] 的实现体。
+    ///
+    /// 把 Wintun 函数表、读线程创建和停止事件创建做成参数：生产路径由
+    /// `create` 传真实实现，单测可注入假函数表与必失败的 spawn，覆盖
+    /// “读线程启动失败”时的资源回收（无需 wintun.dll / 管理员权限）。
+    fn create_inner<S, E>(
+        name: &str,
+        mtu: u32,
+        api: Arc<WintunApi>,
+        spawn_reader: S,
+        create_stop_event: E,
+    ) -> anyhow::Result<Self>
+    where
+        S: FnOnce(String, Box<dyn FnOnce() + Send>) -> io::Result<std::thread::JoinHandle<()>>,
+        E: FnOnce() -> io::Result<Handle>,
+    {
         // 名字留空就给个默认名。Wintun 的名字是**适配器显示名**，
         // 与 Linux 的 `tun0` 不同，它可以带空格。
         let dev_name = if name.trim().is_empty() {
@@ -533,16 +570,19 @@ impl Tun {
             return Err(anyhow::anyhow!("取 Wintun 读事件失败：{e}"));
         }
 
-        // 手动重置事件，用来通知读线程退出
-        let stop_event = unsafe { CreateEventW(std::ptr::null_mut(), 1, 0, std::ptr::null()) };
-        if stop_event.is_null() {
-            let e = last_error();
-            unsafe {
-                (api.end_session)(session);
-                (api.close_adapter)(adapter);
+        // 手动重置事件，用来通知读线程退出（工厂负责把失败转成 io::Error，
+        // 并在成功时返回非空句柄）。
+        let stop_event = match create_stop_event() {
+            Ok(handle) => handle,
+            Err(e) => {
+                // 此时尚未交给 `Tun`，手动回收 session/adapter。
+                unsafe {
+                    (api.end_session)(session);
+                    (api.close_adapter)(adapter);
+                }
+                return Err(anyhow::anyhow!("创建停止事件失败：{e}"));
             }
-            return Err(anyhow::anyhow!("创建停止事件失败：{e}"));
-        }
+        };
 
         // 只在 Wintun 设备存活期间抬高计时器分辨率，满环重试才能拿到 ~2ms
         // 的唤醒而不是默认 ~15ms 的 tick；失败不致命（只是退避更慢）。
@@ -554,139 +594,14 @@ impl Tun {
         // 读线程：等事件 → 取包 → 推通道
         let (tx, rx) = mpsc::unbounded_channel::<Vec<u8>>();
         let rx_budget = Arc::new(RxBudget::new(RX_QUEUE_BYTES));
-        let reader = {
-            let api = api.clone();
-            let budget = rx_budget.clone();
-            let session_raw = session as usize;
-            let read_raw = read_event as usize;
-            let stop_raw = stop_event as usize;
-            let reader = std::thread::Builder::new()
-                .name(format!("wintun-read-{dev_name}"))
-                .spawn(move || {
-                    let session = session_raw as *mut c_void;
-                    let read_event = read_raw as Handle;
-                    let stop_event = stop_raw as Handle;
-                    loop {
-                        // 两个句柄一起等：数据可读 / 要求退出
-                        // stop 必须放第一位：WaitForMultipleObjectsEx 只返回
-                        // 序号最小的已触发句柄；持续流量下 read_event 一直
-                        // 处于 signaled，放第二位就永远观察不到 stop。
-                        let handles = [stop_event, read_event];
-                        let r = unsafe {
-                            WaitForMultipleObjectsEx(
-                                2,
-                                handles.as_ptr(),
-                                0, // 任一触发就返回
-                                INFINITE,
-                                0,
-                            )
-                        };
-                        match r {
-                            // WAIT_OBJECT_0 + 0 = stop_event
-                            WAIT_OBJECT_0 => break,
-                            // WAIT_OBJECT_0 + 1 = read_event：有数据可读
-                            x if x == WAIT_OBJECT_0 + 1 => {}
-                            u32::MAX => {
-                                // 等待失败（句柄失效等）：记录原因后退出，
-                                // Drop 里会收拾句柄。
-                                let e = last_error();
-                                tracing::warn!(error = ?e, "Wintun 读线程等待事件失败，退出");
-                                break;
-                            }
-                            other => {
-                                tracing::warn!(
-                                    wait_result = other,
-                                    "Wintun 读线程等待事件返回意外结果，退出"
-                                );
-                                break;
-                            }
-                        }
-                        // 把环形缓冲里现有的包全部取走
-                        let mut receive_errors: u32 = 0;
-                        loop {
-                            // 仍有流量时也要能及时退出（旧实现只在 wait 返回后看
-                            // stop_event，连续收包时 teardown 可能等很久）。
-                            if unsafe { WaitForSingleObject(stop_event, 0) } == WAIT_OBJECT_0 {
-                                break;
-                            }
-                            let mut size: Dword = 0;
-                            let pkt = unsafe { (api.receive_packet)(session, &mut size) };
-                            if pkt.is_null() {
-                                let e = unsafe { GetLastError() };
-                                match classify_receive_error(e) {
-                                    // 取完了，回去等事件
-                                    ReceiveErrorKind::Empty => break,
-                                    // 会话终止：这是读线程正常的结束条件之一
-                                    ReceiveErrorKind::SessionEnded => {
-                                        tracing::info!(error = e, "Wintun 会话已结束，读线程退出");
-                                        return;
-                                    }
-                                    // 损坏包/未知错误：先重试几次，不能因为单个
-                                    // 坏包就让整个读线程无声退出（退出后
-                                    // poll_read 只会一直返回 BrokenPipe）。
-                                    ReceiveErrorKind::Recoverable => {
-                                        receive_errors = receive_errors.saturating_add(1);
-                                        let corrupt_ring = e == ERROR_INVALID_DATA;
-                                        if receive_errors > RX_ERROR_RETRIES {
-                                            tracing::warn!(
-                                                error = e,
-                                                corrupt_ring,
-                                                attempts = receive_errors,
-                                                "WintunReceivePacket 持续失败，读线程退出"
-                                            );
-                                            return;
-                                        }
-                                        tracing::warn!(
-                                            error = e,
-                                            corrupt_ring,
-                                            attempt = receive_errors,
-                                            max_attempts = RX_ERROR_RETRIES,
-                                            "WintunReceivePacket 返回错误，稍后重试"
-                                        );
-                                        std::thread::sleep(OVERFLOW_RETRY_DELAY);
-                                        continue;
-                                    }
-                                }
-                            }
-                            receive_errors = 0;
-                            let len = size as usize;
-                            if len == 0 {
-                                unsafe { (api.release_receive_packet)(session, pkt) };
-                                continue;
-                            }
-                            if !budget.try_reserve(len) {
-                                let dropped = budget.record_drop(len);
-                                unsafe { (api.release_receive_packet)(session, pkt) };
-                                // 限频告警：第 1 个、2 的幂（≤4096）以及每 4096 个。
-                                if dropped == 1
-                                    || (dropped.is_power_of_two() && dropped <= 4096)
-                                    || dropped.is_multiple_of(4096)
-                                {
-                                    tracing::warn!(
-                                        dropped_packets = dropped,
-                                        dropped_bytes = budget.dropped_bytes(),
-                                        queued_bytes = budget.queued(),
-                                        limit_bytes = budget.limit(),
-                                        "Wintun 接收队列达到字节预算，丢弃新包（不阻塞读线程）"
-                                    );
-                                }
-                                continue;
-                            }
-                            let data = unsafe { std::slice::from_raw_parts(pkt, len).to_vec() };
-                            unsafe { (api.release_receive_packet)(session, pkt) };
-                            if tx.send(data).is_err() {
-                                // 接收端已 Drop：归还预算并退出。
-                                budget.release(len);
-                                return;
-                            }
-                        }
-                    }
-                })
-                .map_err(|e| anyhow::anyhow!("启动 Wintun 读线程失败：{e}"))?;
-            reader
-        };
 
-        Ok(Self {
+        // 先构造 `Tun` 托管已创建的裸资源，再启动读线程。这样若 spawn 失败
+        // （如线程配额耗尽），`?` 提前返回会 drop 这个局部 `Tun`，走与正常
+        // 关闭相同的 WintunEndSession → WintunCloseAdapter →
+        // CloseHandle(stop_event) 清理路径；不会把 session/adapter/事件留给
+        // 随后卸载的 wintun.dll。
+        let thread_name = format!("wintun-read-{dev_name}");
+        let mut tun = Self {
             api,
             adapter,
             session,
@@ -697,8 +612,141 @@ impl Tun {
             rx_budget,
             retry: OverflowRetry::default(),
             _timer_resolution: timer_resolution,
-            reader: Some(reader),
-        })
+            reader: None,
+        };
+
+        let reader = {
+            let api = tun.api.clone();
+            let budget = tun.rx_budget.clone();
+            let session_raw = session as usize;
+            let read_raw = read_event as usize;
+            let stop_raw = stop_event as usize;
+            let read_loop = move || {
+                let session = session_raw as *mut c_void;
+                let read_event = read_raw as Handle;
+                let stop_event = stop_raw as Handle;
+                loop {
+                    // 两个句柄一起等：数据可读 / 要求退出
+                    // stop 必须放第一位：WaitForMultipleObjectsEx 只返回
+                    // 序号最小的已触发句柄；持续流量下 read_event 一直
+                    // 处于 signaled，放第二位就永远观察不到 stop。
+                    let handles = [stop_event, read_event];
+                    let r = unsafe {
+                        WaitForMultipleObjectsEx(
+                            2,
+                            handles.as_ptr(),
+                            0, // 任一触发就返回
+                            INFINITE,
+                            0,
+                        )
+                    };
+                    match r {
+                        // WAIT_OBJECT_0 + 0 = stop_event
+                        WAIT_OBJECT_0 => break,
+                        // WAIT_OBJECT_0 + 1 = read_event：有数据可读
+                        x if x == WAIT_OBJECT_0 + 1 => {}
+                        u32::MAX => {
+                            // 等待失败（句柄失效等）：记录原因后退出，
+                            // Drop 里会收拾句柄。
+                            let e = last_error();
+                            tracing::warn!(error = ?e, "Wintun 读线程等待事件失败，退出");
+                            break;
+                        }
+                        other => {
+                            tracing::warn!(
+                                wait_result = other,
+                                "Wintun 读线程等待事件返回意外结果，退出"
+                            );
+                            break;
+                        }
+                    }
+                    // 把环形缓冲里现有的包全部取走
+                    let mut receive_errors: u32 = 0;
+                    loop {
+                        // 仍有流量时也要能及时退出（旧实现只在 wait 返回后看
+                        // stop_event，连续收包时 teardown 可能等很久）。
+                        if unsafe { WaitForSingleObject(stop_event, 0) } == WAIT_OBJECT_0 {
+                            break;
+                        }
+                        let mut size: Dword = 0;
+                        let pkt = unsafe { (api.receive_packet)(session, &mut size) };
+                        if pkt.is_null() {
+                            let e = unsafe { GetLastError() };
+                            match classify_receive_error(e) {
+                                // 取完了，回去等事件
+                                ReceiveErrorKind::Empty => break,
+                                // 会话终止：这是读线程正常的结束条件之一
+                                ReceiveErrorKind::SessionEnded => {
+                                    tracing::info!(error = e, "Wintun 会话已结束，读线程退出");
+                                    return;
+                                }
+                                // 损坏包/未知错误：先重试几次，不能因为单个
+                                // 坏包就让整个读线程无声退出（退出后
+                                // poll_read 只会一直返回 BrokenPipe）。
+                                ReceiveErrorKind::Recoverable => {
+                                    receive_errors = receive_errors.saturating_add(1);
+                                    let corrupt_ring = e == ERROR_INVALID_DATA;
+                                    if receive_errors > RX_ERROR_RETRIES {
+                                        tracing::warn!(
+                                            error = e,
+                                            corrupt_ring,
+                                            attempts = receive_errors,
+                                            "WintunReceivePacket 持续失败，读线程退出"
+                                        );
+                                        return;
+                                    }
+                                    tracing::warn!(
+                                        error = e,
+                                        corrupt_ring,
+                                        attempt = receive_errors,
+                                        max_attempts = RX_ERROR_RETRIES,
+                                        "WintunReceivePacket 返回错误，稍后重试"
+                                    );
+                                    std::thread::sleep(OVERFLOW_RETRY_DELAY);
+                                    continue;
+                                }
+                            }
+                        }
+                        receive_errors = 0;
+                        let len = size as usize;
+                        if len == 0 {
+                            unsafe { (api.release_receive_packet)(session, pkt) };
+                            continue;
+                        }
+                        if !budget.try_reserve(len) {
+                            let dropped = budget.record_drop(len);
+                            unsafe { (api.release_receive_packet)(session, pkt) };
+                            // 限频告警：第 1 个、2 的幂（≤4096）以及每 4096 个。
+                            if dropped == 1
+                                || (dropped.is_power_of_two() && dropped <= 4096)
+                                || dropped.is_multiple_of(4096)
+                            {
+                                tracing::warn!(
+                                    dropped_packets = dropped,
+                                    dropped_bytes = budget.dropped_bytes(),
+                                    queued_bytes = budget.queued(),
+                                    limit_bytes = budget.limit(),
+                                    "Wintun 接收队列达到字节预算，丢弃新包（不阻塞读线程）"
+                                );
+                            }
+                            continue;
+                        }
+                        let data = unsafe { std::slice::from_raw_parts(pkt, len).to_vec() };
+                        unsafe { (api.release_receive_packet)(session, pkt) };
+                        if tx.send(data).is_err() {
+                            // 接收端已 Drop：归还预算并退出。
+                            budget.release(len);
+                            return;
+                        }
+                    }
+                }
+            };
+            spawn_reader(thread_name, Box::new(read_loop))
+                .map_err(|e| anyhow::anyhow!("启动 Wintun 读线程失败：{e}"))?
+        };
+        tun.reader = Some(reader);
+
+        Ok(tun)
     }
 
     /// 给适配器配 IPv4 地址并启用。
@@ -907,6 +955,8 @@ impl Tun {
 
 impl Drop for Tun {
     fn drop(&mut self) {
+        // `create_inner` 在读线程启动失败时也会 drop 尚未返回的 `Tun`
+        // （此时 `reader` 为 None），所以这里的清理必须对无读线程场景成立。
         // 先叫停读线程，再结束会话 —— 顺序反了会让读线程在已释放的
         // session 上调用 WintunReceivePacket。
         unsafe {
@@ -1090,6 +1140,28 @@ pub fn open_tun(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const EVENT_SYNCHRONIZE: Dword = 0x0010_0000;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenEventW(access: Dword, inherit: Bool, name: Lpcwstr) -> Handle;
+    }
+
+    /// 具名事件对象是否仍然存在（等价于仍有存活句柄）。
+    ///
+    /// 用内核对象名而不是句柄数值判断：`CloseHandle` 后句柄槽可能立刻被
+    /// 其他并行测试复用，查数值会偶发假阳性。
+    fn named_event_exists(name: &str) -> bool {
+        let w = wide(name);
+        let handle = unsafe { OpenEventW(EVENT_SYNCHRONIZE, 0, w.as_ptr()) };
+        if handle.is_null() {
+            false
+        } else {
+            unsafe { CloseHandle(handle) };
+            true
+        }
+    }
 
     #[test]
     fn 前缀转掩码正确() {
@@ -1304,6 +1376,254 @@ mod tests {
 
         // reader 为 None（等价于读线程已结束）时 reader_exited 应为 true。
         assert!(tun.reader_exited());
+    }
+
+    /// 回归（Round 22 sanitizer #1）：读线程 `spawn` 返回 Err 时不能直接
+    /// 返回 —— 必须像正常 `Drop` 一样结束 Wintun session、关闭 adapter、关闭
+    /// stop event；否则随后 `WintunApi::drop` 会卸载 wintun.dll，留下仍存活的
+    /// session/adapter/事件句柄。用假函数表和注入的 spawn 失败覆盖此路径。
+    #[test]
+    fn 读线程启动失败时回收会话适配器和停止事件() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::Mutex;
+
+        static END_SESSION_CALLS: AtomicUsize = AtomicUsize::new(0);
+        static CLOSE_ADAPTER_CALLS: AtomicUsize = AtomicUsize::new(0);
+        static END_SESSION_ARGS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+        static CLOSE_ADAPTER_ARGS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+        const ADAPTER: *mut c_void = 0x1000 as *mut c_void;
+        const SESSION: *mut c_void = 0x2000 as *mut c_void;
+        const READ_EVENT: Handle = 0x3000 as Handle;
+
+        unsafe extern "system" fn create_adapter(
+            _: Lpcwstr,
+            _: Lpcwstr,
+            _: *const Guid,
+        ) -> *mut c_void {
+            ADAPTER
+        }
+        unsafe extern "system" fn close_adapter(adapter: *mut c_void) {
+            CLOSE_ADAPTER_CALLS.fetch_add(1, Ordering::SeqCst);
+            CLOSE_ADAPTER_ARGS.lock().unwrap().push(adapter as usize);
+        }
+        unsafe extern "system" fn start_session(_: *mut c_void, _: Dword) -> *mut c_void {
+            SESSION
+        }
+        unsafe extern "system" fn end_session(session: *mut c_void) {
+            END_SESSION_CALLS.fetch_add(1, Ordering::SeqCst);
+            END_SESSION_ARGS.lock().unwrap().push(session as usize);
+        }
+        unsafe extern "system" fn get_read_wait_event(_: *mut c_void) -> Handle {
+            READ_EVENT
+        }
+        unsafe extern "system" fn receive_packet(_: *mut c_void, _: *mut Dword) -> *mut u8 {
+            std::ptr::null_mut()
+        }
+        unsafe extern "system" fn release_receive_packet(_: *mut c_void, _: *const u8) {}
+        unsafe extern "system" fn allocate_send_packet(_: *mut c_void, _: Dword) -> *mut u8 {
+            std::ptr::null_mut()
+        }
+        unsafe extern "system" fn send_packet(_: *mut c_void, _: *const u8) {}
+
+        let api = Arc::new(WintunApi {
+            module: std::ptr::null_mut(),
+            create_adapter,
+            close_adapter,
+            start_session,
+            end_session,
+            get_read_wait_event,
+            receive_packet,
+            release_receive_packet,
+            allocate_send_packet,
+            send_packet,
+        });
+
+        // 用唯一命名的真实事件做 stop_event；事后按对象名判断它是否被关闭。
+        let stop_name = format!(
+            "Local\\NFRP-R22-WINTUN-{}-spawn-fail-stop",
+            std::process::id()
+        );
+        let res = Tun::create_inner(
+            "NFRP-TEST-SPAWN-FAIL",
+            1400,
+            api,
+            |thread_name, _read_loop| {
+                assert!(thread_name.starts_with("wintun-read-"), "{thread_name}");
+                Err(io::Error::other("注入的读线程创建失败"))
+            },
+            || {
+                let w = wide(&stop_name);
+                let event = unsafe { CreateEventW(std::ptr::null_mut(), 1, 0, w.as_ptr()) };
+                if event.is_null() {
+                    Err(last_error())
+                } else {
+                    Ok(event)
+                }
+            },
+        );
+
+        let err = match res {
+            Ok(_) => panic!("spawn 失败必须返回 Err"),
+            Err(e) => e,
+        };
+        let msg = err.to_string();
+        assert!(msg.contains("启动 Wintun 读线程失败"), "{msg}");
+        assert!(msg.contains("注入的读线程创建失败"), "{msg}");
+        assert_eq!(
+            END_SESSION_CALLS.load(Ordering::SeqCst),
+            1,
+            "spawn 失败必须调用 WintunEndSession"
+        );
+        assert_eq!(
+            CLOSE_ADAPTER_CALLS.load(Ordering::SeqCst),
+            1,
+            "spawn 失败必须调用 WintunCloseAdapter"
+        );
+        assert_eq!(
+            END_SESSION_ARGS.lock().unwrap().as_slice(),
+            &[SESSION as usize]
+        );
+        assert_eq!(
+            CLOSE_ADAPTER_ARGS.lock().unwrap().as_slice(),
+            &[ADAPTER as usize]
+        );
+        assert!(
+            !named_event_exists(&stop_name),
+            "spawn 失败必须 CloseHandle(stop_event)，不能泄漏事件句柄"
+        );
+    }
+
+    /// spawn 成功路径：构造期间不能提前清理；`Tun::drop` 先停止并 join 读
+    /// 线程，再各清理一次 session / adapter / stop event。
+    #[test]
+    fn 读线程启动成功后由_drop_回收一次() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::Mutex;
+
+        static END_SESSION_CALLS: AtomicUsize = AtomicUsize::new(0);
+        static CLOSE_ADAPTER_CALLS: AtomicUsize = AtomicUsize::new(0);
+        static END_SESSION_ARGS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+        static CLOSE_ADAPTER_ARGS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+        static READ_EVENT_HANDLE: AtomicUsize = AtomicUsize::new(0);
+
+        const ADAPTER: *mut c_void = 0x1000 as *mut c_void;
+        const SESSION: *mut c_void = 0x2000 as *mut c_void;
+
+        unsafe extern "system" fn create_adapter(
+            _: Lpcwstr,
+            _: Lpcwstr,
+            _: *const Guid,
+        ) -> *mut c_void {
+            ADAPTER
+        }
+        unsafe extern "system" fn close_adapter(adapter: *mut c_void) {
+            CLOSE_ADAPTER_CALLS.fetch_add(1, Ordering::SeqCst);
+            CLOSE_ADAPTER_ARGS.lock().unwrap().push(adapter as usize);
+        }
+        unsafe extern "system" fn start_session(_: *mut c_void, _: Dword) -> *mut c_void {
+            SESSION
+        }
+        unsafe extern "system" fn end_session(session: *mut c_void) {
+            END_SESSION_CALLS.fetch_add(1, Ordering::SeqCst);
+            END_SESSION_ARGS.lock().unwrap().push(session as usize);
+        }
+        unsafe extern "system" fn get_read_wait_event(_: *mut c_void) -> Handle {
+            READ_EVENT_HANDLE.load(Ordering::SeqCst) as Handle
+        }
+        unsafe extern "system" fn receive_packet(_: *mut c_void, _: *mut Dword) -> *mut u8 {
+            std::ptr::null_mut()
+        }
+        unsafe extern "system" fn release_receive_packet(_: *mut c_void, _: *const u8) {}
+        unsafe extern "system" fn allocate_send_packet(_: *mut c_void, _: Dword) -> *mut u8 {
+            std::ptr::null_mut()
+        }
+        unsafe extern "system" fn send_packet(_: *mut c_void, _: *const u8) {}
+
+        let pid = std::process::id();
+        let stop_name = format!("Local\\NFRP-R22-WINTUN-{pid}-spawn-ok-stop");
+        let read_name = format!("Local\\NFRP-R22-WINTUN-{pid}-spawn-ok-read");
+        let read_wide = wide(&read_name);
+        let read_event = unsafe { CreateEventW(std::ptr::null_mut(), 1, 0, read_wide.as_ptr()) };
+        assert!(!read_event.is_null(), "测试读事件创建失败");
+        READ_EVENT_HANDLE.store(read_event as usize, Ordering::SeqCst);
+
+        let api = Arc::new(WintunApi {
+            module: std::ptr::null_mut(),
+            create_adapter,
+            close_adapter,
+            start_session,
+            end_session,
+            get_read_wait_event,
+            receive_packet,
+            release_receive_packet,
+            allocate_send_packet,
+            send_packet,
+        });
+
+        let tun = Tun::create_inner(
+            "NFRP-TEST-SPAWN-OK",
+            1400,
+            api,
+            |thread_name, read_loop| {
+                std::thread::Builder::new()
+                    .name(thread_name)
+                    .spawn(read_loop)
+            },
+            || {
+                let w = wide(&stop_name);
+                let event = unsafe { CreateEventW(std::ptr::null_mut(), 1, 0, w.as_ptr()) };
+                if event.is_null() {
+                    Err(last_error())
+                } else {
+                    Ok(event)
+                }
+            },
+        )
+        .expect("读线程应能启动");
+
+        assert!(tun.reader.is_some(), "成功后必须保留读线程句柄供 Drop join");
+        assert!(!tun.reader_exited(), "读线程应在等待事件，不应提前退出");
+        assert_eq!(
+            END_SESSION_CALLS.load(Ordering::SeqCst),
+            0,
+            "未 drop 前不应结束会话"
+        );
+        assert_eq!(
+            CLOSE_ADAPTER_CALLS.load(Ordering::SeqCst),
+            0,
+            "未 drop 前不应关闭适配器"
+        );
+
+        assert!(named_event_exists(&stop_name), "Drop 前 stop_event 应存在");
+        assert!(named_event_exists(&read_name), "Drop 前 read_event 应存在");
+
+        drop(tun);
+
+        assert_eq!(
+            END_SESSION_CALLS.load(Ordering::SeqCst),
+            1,
+            "Drop 必须调用 WintunEndSession 一次"
+        );
+        assert_eq!(
+            CLOSE_ADAPTER_CALLS.load(Ordering::SeqCst),
+            1,
+            "Drop 必须调用 WintunCloseAdapter 一次"
+        );
+        assert_eq!(
+            END_SESSION_ARGS.lock().unwrap().as_slice(),
+            &[SESSION as usize]
+        );
+        assert_eq!(
+            CLOSE_ADAPTER_ARGS.lock().unwrap().as_slice(),
+            &[ADAPTER as usize]
+        );
+        assert!(!named_event_exists(&stop_name), "Drop 必须关闭 stop_event");
+        assert!(
+            named_event_exists(&read_name),
+            "read_event 属于 session，Tun 不应自行关闭"
+        );
+        unsafe { CloseHandle(read_event) };
     }
 
     /// MTU 同样不得超过 Wintun 的单包上限；校验发生在加载 wintun.dll 之前，
