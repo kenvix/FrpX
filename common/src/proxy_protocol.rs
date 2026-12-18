@@ -265,19 +265,31 @@ pub fn sniff(buf: &[u8]) -> Option<(Header, usize)> {
 }
 
 /// 解析 v1 头。返回 `Ok(None)` 表示"行还没收全"，需要继续读。
+///
+/// `V1_MAX_LEN` 是**整行**（含结尾 CRLF）的硬上限：CRLF 已经出现也不代表
+/// 行合法，只要 `end + 2 > 107` 就必须拒绝；反过来，107 字节还没读到 CRLF
+/// 时该行也不可能再排得下 CRLF（与 go-proxyproto v0.15 的 `len(buf) == 107`
+/// 分支一致），同样直接报错。
 pub fn decode_v1(buf: &[u8]) -> Result<Option<(Header, usize)>> {
     let end = match find_crlf(buf) {
         Some(i) => i,
         None => {
-            if buf.len() > V1_MAX_LEN {
-                return Err(Error::Protocol("PROXY v1 头超过 107 字节仍未结束".into()));
+            if buf.len() >= V1_MAX_LEN {
+                return Err(Error::Protocol(format!(
+                    "PROXY v1 头已满 {V1_MAX_LEN} 字节仍未结束"
+                )));
             }
             return Ok(None);
         }
     };
+    let total = end + 2;
+    if total > V1_MAX_LEN {
+        return Err(Error::Protocol(format!(
+            "PROXY v1 头 {total} 字节，超过规范上限 {V1_MAX_LEN}"
+        )));
+    }
     let line = std::str::from_utf8(&buf[..end])
         .map_err(|_| Error::Protocol("PROXY v1 头不是合法 ASCII".into()))?;
-    let total = end + 2;
 
     let mut it = line.split(' ');
     let magic = it.next().unwrap_or_default();
@@ -600,9 +612,72 @@ mod tests {
         assert!(decode_v1(b"PROXY TCP4 192.0.2.10 203.0.113.5 45678 44")
             .unwrap()
             .is_none());
-        // 超过 107 字节还没 CRLF 才是真的错
+        // 106 字节还没 CRLF：还剩 1 字节余量，可以继续等。
+        assert!(decode_v1(&vec![b'x'; V1_MAX_LEN - 1]).unwrap().is_none());
+        // 已满 107 字节仍没有 CRLF：再补也排不进 CRLF 了，直接报错。
+        assert!(decode_v1(&vec![b'x'; V1_MAX_LEN]).is_err());
+        // 超过 107 字节还没 CRLF 更是错
         let long = vec![b'x'; 120];
         assert!(decode_v1(&long).is_err());
+    }
+
+    /// v1 的 107 字节上限是整行（含 CRLF）的硬上限：107 字节接受，
+    /// 108 字节（哪怕 CRLF 已在缓冲区里）必须拒绝。UNKNOWN 与 TCP6 都要覆盖。
+    #[test]
+    fn v1_头长度上限为107字节() {
+        // UNKNOWN：`PROXY UNKNOWN ` 14 字节 + 91 字节任意内容 + CRLF = 107。
+        let mut unknown = b"PROXY UNKNOWN ".to_vec();
+        unknown.resize(V1_MAX_LEN - 2, b'x');
+        unknown.extend_from_slice(b"\r\n");
+        assert_eq!(unknown.len(), V1_MAX_LEN);
+        let (h, n) = decode_v1(&unknown).unwrap().expect("107 字节应恰好收全");
+        assert_eq!((h, n), (Header::Unknown, V1_MAX_LEN));
+        assert_eq!(sniff(&unknown), Some((Header::Unknown, V1_MAX_LEN)));
+
+        // 只多一个字节、且仍然带 CRLF，也必须拒绝。
+        let mut unknown_108 = unknown.clone();
+        unknown_108.insert(unknown_108.len() - 2, b'x');
+        assert_eq!(unknown_108.len(), V1_MAX_LEN + 1);
+        assert!(
+            decode_v1(&unknown_108).is_err(),
+            "108 字节 UNKNOWN 必须拒绝"
+        );
+        // sniff 目前把 decode 错误折叠成“继续读”，但不能再报出 108 的头长度。
+        assert_eq!(sniff(&unknown_108), Some((Header::Unknown, 0)));
+
+        // 4 KiB 的 UNKNOWN 行同样不能因为“已经找到 CRLF”就放行。
+        let mut unknown_4k = b"PROXY UNKNOWN ".to_vec();
+        unknown_4k.resize(4096 - 2, b'x');
+        unknown_4k.extend_from_slice(b"\r\n");
+        assert_eq!(unknown_4k.len(), 4096);
+        assert!(decode_v1(&unknown_4k).is_err(), "4 KiB UNKNOWN 必须拒绝");
+
+        // 上限只看头本身（end + 2）；同一缓冲区里紧跟的应用数据不参与计数。
+        let mut with_tail = unknown.clone();
+        with_tail.extend_from_slice(b"GET / HTTP/1.1\r\n");
+        let (h, n) = decode_v1(&with_tail).unwrap().unwrap();
+        assert_eq!((h, n), (Header::Unknown, V1_MAX_LEN));
+
+        // 规范里 TCP6 最长 104 字节；用带前导零的端口补到 107/108 字节，
+        // 确保被拒绝的原因只是超长，而不是端口解析失败。
+        let ip = "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff";
+        let line_107 = format!("PROXY TCP6 {ip} {ip} 65535 00065535\r\n");
+        assert_eq!(line_107.len(), V1_MAX_LEN);
+        let (h, n) = decode_v1(line_107.as_bytes())
+            .unwrap()
+            .expect("107 字节 TCP6 应恰好收全");
+        assert_eq!(n, V1_MAX_LEN);
+        let want: SocketAddr = format!("[{ip}]:65535").parse().unwrap();
+        assert_eq!(h.src(), Some(want));
+        assert_eq!(h.dst(), Some(want));
+        assert_eq!(sniff(line_107.as_bytes()), Some((h, V1_MAX_LEN)));
+
+        let line_108 = line_107.replace("00065535", "000065535");
+        assert_eq!(line_108.len(), V1_MAX_LEN + 1);
+        assert!(
+            decode_v1(line_108.as_bytes()).is_err(),
+            "108 字节 TCP6 必须拒绝"
+        );
     }
 
     #[test]
