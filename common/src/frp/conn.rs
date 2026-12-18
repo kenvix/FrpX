@@ -1785,7 +1785,23 @@ where
                     if let Some(obj) = new_content.as_object_mut() {
                         obj.remove("client_address");
                     }
-                    crate::plugin::apply_login_content(&mut login, new_content)?;
+                    if let Err(e) = crate::plugin::apply_login_content(&mut login, new_content) {
+                        // Round 21 extra x15-plugin-http：插件返回的 JSON 信封合法、
+                        // 但 `content` 字段类型不对时，不能经 `?` 直接把错误冒泡
+                        // 成握手级错误（客户端只看到断链、反复重连）。与插件拒绝 /
+                        // 调用失败同一条路径：先回带 error 的 `LoginResp` 再关闭。
+                        let reason = format!(
+                            "send {} request to plugin error: {e:#}",
+                            crate::plugin::OP_LOGIN
+                        );
+                        let _ = conn
+                            .send_msg(&FrpMessage::LoginResp(LoginResp {
+                                error: reason.clone(),
+                                ..Default::default()
+                            }))
+                            .await;
+                        bail!("HTTP 插件返回的 Login 内容无法解析：{reason}");
+                    }
                 }
                 Err(e) => {
                     let reason = e.to_string();
@@ -4160,5 +4176,108 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Round 21 extra x15-plugin-http：Login 插件返回合法 JSON 信封、但 `content`
+    /// 字段类型不对（`user` 是数字）时，不能经 `?` 直接把握手错误冒泡掉
+    /// （客户端只看到断链、反复重连）；要与插件拒绝一样先回一条带 error 的
+    /// `LoginResp` 再关闭，客户端能拿到原因。
+    #[tokio::test]
+    async fn login_插件返回畸形_content_时回错误_login_resp() {
+        use crate::security::{AuthProvider, Credential, Role};
+        use tokio::io::AsyncWriteExt;
+
+        // 一次性 HTTP 插件：回合法 JSON 信封 + 类型不对的 Login content。
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let plugin_task = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut all = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                all.extend_from_slice(&buf[..n]);
+                let Some(head_end) = all.windows(4).position(|w| w == b"\r\n\r\n") else {
+                    continue;
+                };
+                let head = String::from_utf8_lossy(&all[..head_end]).to_ascii_lowercase();
+                let want = head
+                    .lines()
+                    .find_map(|l| {
+                        l.strip_prefix("content-length:")
+                            .and_then(|v| v.trim().parse::<usize>().ok())
+                    })
+                    .unwrap_or(0);
+                if all.len() >= head_end + 4 + want {
+                    break;
+                }
+            }
+            let body = r#"{"unchange":false,"content":{"user":123}}"#;
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(head.as_bytes()).await;
+            let _ = stream.write_all(body.as_bytes()).await;
+        });
+        let mgr = crate::plugin::PluginManager::from_config(&[crate::config::HttpPluginConfig {
+            name: "malformed-login".into(),
+            addr: addr.to_string(),
+            path: "/handler".into(),
+            ops: vec![crate::plugin::OP_LOGIN.into()],
+            tls_verify: false,
+        }])
+        .unwrap();
+        let auth = AuthProvider::Token(TOKEN.to_string());
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let client_task = tokio::spawn(async move {
+            client_handshake(
+                Box::pin(client_io),
+                WireVersion::V1,
+                &Credential::Token(TOKEN.to_string()),
+                "cid",
+                "alice",
+                &empty_metas(),
+                0,
+                msg::NfrpCaps::default(),
+            )
+            .await
+        });
+        let hs = server_handshake_authz_ext(
+            Box::pin(server_io),
+            &auth,
+            "server-run",
+            |_| Ok::<Role, String>(Role::unrestricted()),
+            0,
+            Some(&mgr),
+            None,
+            None,
+        )
+        .await;
+        let err = hs
+            .err()
+            .expect("畸形 Login content 时握手必须失败，而不是继续认证");
+        assert!(
+            err.to_string().contains("插件返回的 Login 内容无法解析"),
+            "服务端错误应说明插件返回的 Login content 无法解析：{err:#}"
+        );
+        let res = tokio::time::timeout(std::time::Duration::from_secs(5), client_task)
+            .await
+            .expect("客户端握手超时")
+            .expect("客户端任务 panic");
+        let client_err = match res {
+            Ok(_) => panic!("客户端应收到错误 LoginResp 而不是成功登录"),
+            Err(e) => e,
+        };
+        assert!(
+            client_err
+                .to_string()
+                .contains("插件返回的 Login 内容无法解析"),
+            "客户端应通过错误 LoginResp 拿到原因，而不是只看到断链：{client_err:#}"
+        );
+        plugin_task.await.unwrap();
     }
 }
