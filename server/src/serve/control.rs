@@ -1997,7 +1997,7 @@ async fn restore_admin_previous(
 /// 配置**（旧监听器 / 域名 / 端口 / 指标一起回来），最后把错误交还面板。
 /// 只有没有旧配置可恢复（例如全新名字，或旧客户端没上报 `previous_proxy`）
 /// 时才保持"清掉同名旧在途注册"的旧行为。
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::result_large_err)]
 pub(crate) async fn finish_admin_add(
     cfg: &Arc<ServerConfig>,
     registry: &Arc<Registry>,

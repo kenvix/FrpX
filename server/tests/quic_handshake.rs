@@ -163,7 +163,7 @@ async fn quic_server_closes_stalled_handshake_after_five_seconds() {
     let connecting = client_ep
         .connect_with(client_cfg, addr, quic::SERVER_NAME)
         .expect("发起连接");
-    let client_task = tokio::spawn(async move { connecting.await });
+    let client_task = tokio::spawn(connecting);
 
     tokio::time::timeout(Duration::from_secs(5), async {
         while !verifier.entered() {

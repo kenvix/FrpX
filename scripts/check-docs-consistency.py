@@ -356,6 +356,27 @@ def main() -> int:
         ignored_ref_desc = f"{origin}，平台 {platform}"
 
     mismatches: list[str] = []
+    quality_rows = read(ROOT / "QUALITY.md").splitlines()
+    row_sum = None
+    in_table = False
+    row_total = 0
+    for line in quality_rows:
+        if line.startswith("| 目标 |"):
+            in_table = True
+            continue
+        if not in_table:
+            continue
+        if line.startswith("| **合计**"):
+            row_sum = row_total
+            break
+        if line.startswith("|---"):
+            continue
+        cols = [c.strip() for c in line.strip("|").split("|")]
+        if len(cols) >= 2 and cols[1].isdigit():
+            row_total += int(cols[1])
+    if row_sum is not None and row_sum != int(tests_ref):
+        mismatches.append(f"QUALITY.md 测试分布各行之和: {row_sum} ≠ 测试总数 {tests_ref}")
+
     mismatches += check_group("版本号", version_claims(), version, "Cargo.toml [workspace.package]")
     mismatches += check_group("测试总数", test_claims, tests_ref, tests_ref_desc)
     if ignored_ref is not None:

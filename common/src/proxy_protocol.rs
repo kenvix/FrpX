@@ -613,9 +613,9 @@ mod tests {
             .unwrap()
             .is_none());
         // 106 字节还没 CRLF：还剩 1 字节余量，可以继续等。
-        assert!(decode_v1(&vec![b'x'; V1_MAX_LEN - 1]).unwrap().is_none());
+        assert!(decode_v1(&[b'x'; V1_MAX_LEN - 1]).unwrap().is_none());
         // 已满 107 字节仍没有 CRLF：再补也排不进 CRLF 了，直接报错。
-        assert!(decode_v1(&vec![b'x'; V1_MAX_LEN]).is_err());
+        assert!(decode_v1(&[b'x'; V1_MAX_LEN]).is_err());
         // 超过 107 字节还没 CRLF 更是错
         let long = vec![b'x'; 120];
         assert!(decode_v1(&long).is_err());

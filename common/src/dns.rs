@@ -156,11 +156,7 @@ impl SearchConfig {
             if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
                 continue;
             }
-            let line = line
-                .split(|c| c == '#' || c == ';')
-                .next()
-                .unwrap_or(line)
-                .trim();
+            let line = line.split(['#', ';']).next().unwrap_or(line).trim();
             let mut fields = line.split_whitespace();
             let Some(keyword) = fields.next() else {
                 continue;

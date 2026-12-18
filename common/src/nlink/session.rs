@@ -91,7 +91,7 @@ impl TraceId {
             return None;
         }
         let mut out = [0u8; 16];
-        for (i, pair) in clean.chunks_exact(2).enumerate() {
+        for (i, pair) in clean.as_chunks::<2>().0.iter().enumerate() {
             out[i] = (hex_nibble(pair[0])? << 4) | hex_nibble(pair[1])?;
         }
         Some(Self(out))
@@ -230,7 +230,9 @@ fn unhex(s: &str) -> Option<Vec<u8>> {
         return None;
     }
     s.as_bytes()
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|pair| Some((hex_nibble(pair[0])? << 4) | hex_nibble(pair[1])?))
         .collect()
 }

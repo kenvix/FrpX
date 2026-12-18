@@ -850,7 +850,7 @@ mod tests {
         let connecting = client_ep
             .connect_with(cfg, addr, SERVER_NAME)
             .expect("发起卡顿客户端连接");
-        let client_task = tokio::spawn(async move { connecting.await });
+        let client_task = tokio::spawn(connecting);
 
         let incoming = srv.accept().await.expect("服务端应收到 incoming");
         let injected = Duration::from_millis(200);

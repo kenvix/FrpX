@@ -1436,7 +1436,7 @@ mod framing_tests {
     async fn 恰好_max_body_的请求体可接受() {
         let mut raw =
             format!("POST /x HTTP/1.1\r\nContent-Length: {MAX_BODY}\r\n\r\n").into_bytes();
-        raw.extend(std::iter::repeat(b'a').take(MAX_BODY));
+        raw.extend(std::iter::repeat_n(b'a', MAX_BODY));
         let r = read_raw(&raw).await.unwrap();
         assert_eq!(r.body.len(), MAX_BODY);
     }

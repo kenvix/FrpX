@@ -2013,8 +2013,10 @@ LocalPort = 23
         assert_eq!(cfg.server_addr, "0.0.0.0");
 
         // 直接构造的空地址同样由 complete() 兜底。
-        let mut manual = ClientConfig::default();
-        manual.server_addr = String::new();
+        let mut manual = ClientConfig {
+            server_addr: String::new(),
+            ..Default::default()
+        };
         manual.complete();
         assert_eq!(manual.server_addr, "127.0.0.1");
     }

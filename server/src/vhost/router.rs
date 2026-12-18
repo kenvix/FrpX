@@ -166,6 +166,7 @@ impl VhostRoute {
 /// 相同，否则 `ErrGroupParamsInvalid`）。HTTP / HTTPS 组恒为空串，允许成员
 /// 携带不同凭据（官方 `HTTPGroup` 以首成员 RouteConfig 认证整组，
 /// `HTTPSGroup` 不使用这两个字段）。
+#[allow(clippy::derived_hash_with_manual_eq)]
 #[derive(Clone, Hash)]
 struct VhostGroupKey {
     kind: VhostKind,
@@ -2169,6 +2170,7 @@ pub(crate) mod tests {
     /// tcpmux 错认证 / 跨租户都返回空。
     #[test]
     fn reclaimable_conflict_owners_respects_group_key_and_auth_scope() {
+        #[allow(clippy::too_many_arguments)]
         fn probe<'a>(
             kind: VhostKind,
             locations: &'a [String],

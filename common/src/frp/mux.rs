@@ -991,7 +991,7 @@ mod tests {
         let end = tokio::time::timeout(Duration::from_secs(2), acc.accept())
             .await
             .expect("活跃流结束后驱动应尽快退出并关闭连接");
-        assert!(matches!(end, None), "不应再交出流");
+        assert!(end.is_none(), "不应再交出流");
     }
 
     /// x31 相关：rust-yamux 的 `MAX_ACK_BACKLOG = 256` 只是让第 257 次开流

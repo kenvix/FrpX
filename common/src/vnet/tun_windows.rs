@@ -1153,10 +1153,12 @@ mod tests {
         assert_eq!(WINTUN_MAX_IP_PACKET_SIZE, 65535);
         assert_eq!(ERROR_INVALID_DATA, 13);
         assert_eq!(ERROR_HANDLE_EOF, 38);
-        assert!(
-            MAX_IP_PACKET >= WINTUN_MAX_IP_PACKET_SIZE,
-            "读缓冲必须装得下 Wintun 允许的最大包"
-        );
+        const {
+            assert!(
+                MAX_IP_PACKET >= WINTUN_MAX_IP_PACKET_SIZE,
+                "读缓冲必须装得下 Wintun 允许的最大包"
+            );
+        }
 
         // 65535 是合法上限；65536 起必须拒绝。
         validate_send_len(65535).expect("65535 是 Wintun 允许的最大包");

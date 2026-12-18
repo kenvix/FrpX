@@ -4519,6 +4519,7 @@ mod tests {
     }
 
     /// `dialServerTimeout = 2s` 的 OIDC 客户端配置。
+    #[allow(clippy::field_reassign_with_default)]
     fn oidc_session_cfg(port: u16, idp_base: &str) -> Arc<ClientConfig> {
         let mut cfg = ClientConfig::default();
         cfg.server_addr = "127.0.0.1".into();
@@ -4713,21 +4714,23 @@ mod tests {
             "Basic→Form 回退成功后应能完成登录"
         );
 
-        let reqs = seen_idp.lock().unwrap();
-        assert_eq!(reqs.len(), 2, "应发出 Basic + Form 两次请求");
-        assert!(
-            reqs[0].has_basic_auth,
-            "第一次请求必须是 client_secret_basic"
-        );
-        assert!(
-            !reqs[1].has_basic_auth,
-            "回退后的第二次请求必须不带 Basic 头"
-        );
-        assert!(
-            reqs[1].body.contains("client_secret="),
-            "回退后的请求必须用 client_secret_post 把凭证放进 form：{}",
-            reqs[1].body
-        );
+        {
+            let reqs = seen_idp.lock().unwrap();
+            assert_eq!(reqs.len(), 2, "应发出 Basic + Form 两次请求");
+            assert!(
+                reqs[0].has_basic_auth,
+                "第一次请求必须是 client_secret_basic"
+            );
+            assert!(
+                !reqs[1].has_basic_auth,
+                "回退后的第二次请求必须不带 Basic 头"
+            );
+            assert!(
+                reqs[1].body.contains("client_secret="),
+                "回退后的请求必须用 client_secret_post 把凭证放进 form：{}",
+                reqs[1].body
+            );
+        }
         session.abort();
         let _ = session.await;
     }
