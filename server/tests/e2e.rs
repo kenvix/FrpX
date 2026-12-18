@@ -2348,6 +2348,107 @@ async fn tcpmux_group_rejects_mismatched_http_credentials_and_keeps_auth_uniform
     }
 }
 
+/// Round 21 v14 follow-up：tcpmux 组的 `routeByHTTPUser` 是官方 `TCPMuxGroup`
+/// 的组参数。同客户端、同 group、同 groupKey 但 routeByHTTPUser 不同的第二个
+/// 成员必须报 `group params invalid`（官方先比较组参数、再比较 groupKey），
+/// 不能再按「同租户不同作用域」放行成第二条认证门。
+///
+/// 官方 0.72.1 实测同配置：第二条代理注册失败 `group params invalid`，bob 的
+/// CONNECT 404，只有首成员的 alice 认证门生效。
+#[tokio::test]
+async fn tcpmux_group_rejects_differing_route_by_http_user() {
+    let backend_a = tagged_http_backend("A").await;
+    let backend_b = tagged_http_backend("B").await;
+    let mut cfg = base_cfg();
+    cfg.tcpmux_http_connect_port = Some(free_port());
+    let mux_port = cfg.tcpmux_http_connect_port.unwrap();
+    let port = start_server(cfg).await;
+    let domain = "mux-routeby.example.com";
+
+    let (mut conn, run_id) = login(port, TOKEN, "muxrb").await;
+    let group_proxy = |name: &str, route_by: &str, user: &str, pwd: &str| NewProxy {
+        proxy_name: name.into(),
+        proxy_type: "tcpmux".into(),
+        custom_domains: vec![domain.into()],
+        multiplexer: "httpconnect".into(),
+        group: "muxrbgrp".into(),
+        group_key: "k".into(),
+        route_by_http_user: route_by.into(),
+        http_user: user.into(),
+        http_pwd: pwd.into(),
+        ..Default::default()
+    };
+
+    let first = register_proxy(&mut conn, group_proxy("mux-a", "alice", "alice", "s3cret")).await;
+    assert!(
+        first.error.is_empty(),
+        "tcpmux 组首成员应注册成功：{}",
+        first.error
+    );
+
+    // routeByHTTPUser 不同（即使凭据也跟着不同）：官方 TCPMuxGroup 报
+    // group params invalid，不得把第二条作为独立作用域登记。
+    let second = register_proxy(&mut conn, group_proxy("mux-b", "bob", "bob", "b3cret")).await;
+    assert!(
+        second.error.contains("group params invalid"),
+        "同组 routeByHTTPUser 不同的成员必须报 group params invalid：{}",
+        second.error
+    );
+
+    // routeByHTTPUser 与凭据都与首成员一致的成员照常加入同一组。
+    let third = register_proxy(&mut conn, group_proxy("mux-c", "alice", "alice", "s3cret")).await;
+    assert!(
+        third.error.is_empty(),
+        "routeByHTTPUser / 凭据一致的第二个成员应注册成功：{}",
+        third.error
+    );
+
+    spawn_provider_multi(
+        conn,
+        port,
+        run_id,
+        std::collections::HashMap::from([
+            ("mux-a".to_string(), backend_a),
+            ("mux-c".to_string(), backend_b),
+        ]),
+    );
+
+    // 首成员认证门下的 CONNECT 都能建隧道，并在两个成员后端间轮询。
+    let mut tags = Vec::new();
+    for _ in 0..6 {
+        let (head, resp) = tcpmux_roundtrip(mux_port, domain, Some(("alice", "s3cret"))).await;
+        assert!(
+            head.starts_with("HTTP/1.1 200"),
+            "正确 routeBy 与凭据的 CONNECT 应 200：{head}"
+        );
+        let body = resp
+            .split_once("\r\n\r\n")
+            .map(|(_, body)| body)
+            .unwrap_or("");
+        tags.push(body.chars().next().unwrap_or('?'));
+    }
+    assert_eq!(
+        tags.iter().filter(|t| **t == 'A').count(),
+        3,
+        "6 次请求应平均分给后端 A：{tags:?}"
+    );
+    assert_eq!(
+        tags.iter().filter(|t| **t == 'B').count(),
+        3,
+        "6 次请求应平均分给后端 B：{tags:?}"
+    );
+    for pair in tags.windows(2) {
+        assert_ne!(pair[0], pair[1], "连续请求应轮流落到不同后端：{tags:?}");
+    }
+
+    // 被拒的 bob 路由从未进入路由表：没有 alice 的 routeBy 路由，CONNECT 404。
+    let (head, _) = tcpmux_roundtrip(mux_port, domain, Some(("bob", "b3cret"))).await;
+    assert!(
+        head.starts_with("HTTP/1.1 404"),
+        "被拒成员的 routeBy 不应存在，CONNECT 应 404：{head}"
+    );
+}
+
 /// `tcpmuxPassthrough = true`：连 CONNECT 请求本身都转发给内网服务，
 /// 由内网服务自己回 200 —— 适合内网本身就是 HTTP 代理的场景。
 #[tokio::test]

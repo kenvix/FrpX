@@ -179,10 +179,10 @@ impl VhostRoute {
     fn group_auth_matches(&self, probe: &VhostReclaimProbe<'_>) -> bool {
         self.client.user == probe.user
             && self.group == probe.group
-            && nfrp_common::frp::msg::constant_time_eq(&self.group_key, &probe.group_key)
+            && nfrp_common::frp::msg::constant_time_eq(&self.group_key, probe.group_key)
             && (self.kind != VhostKind::TcpMux
-                || (nfrp_common::frp::msg::constant_time_eq(&self.http_user, &probe.http_user)
-                    && nfrp_common::frp::msg::constant_time_eq(&self.http_pwd, &probe.http_pwd)))
+                || (nfrp_common::frp::msg::constant_time_eq(&self.http_user, probe.http_user)
+                    && nfrp_common::frp::msg::constant_time_eq(&self.http_pwd, probe.http_pwd)))
     }
 }
 
@@ -504,12 +504,64 @@ impl VhostTable {
             // 路由，由 `lookup` 轮询分摊。tcpmux 还要求 `httpUser +
             // httpPassword` 一致（官方 `TCPMuxGroup`）；HTTP/HTTPS 不比较
             // 认证字段（官方 `HTTPGroup` 用首成员凭据认证整组）。校验通过
-            // ⇒ 允许共存（`continue`）；不是同一组身份时退回原来的冲突规则
-            // （tcpmux 认证配置不一致时下面给出 `group params invalid`）。
+            // ⇒ 允许共存（`continue`）；组参数不一致（HTTP / tcpmux 的
+            // routeByHTTPUser、tcpmux 的 httpUser/httpPassword）先报
+            // `group params invalid`，其余不是同一组身份时退回原来的冲突规则。
             if !same_proxy && duplicate {
                 if let (Some(existing_scope), Some(route_scope)) =
                     (existing.group_scope(), route.group_scope())
                 {
+                    // 官方 `HTTPGroup` / `TCPMuxGroup` 先比较组参数、再比较
+                    // `groupKey`，不一致直接 `ErrGroupParamsInvalid`：
+                    //   * HTTPGroup：domain / location / routeByHTTPUser；
+                    //   * TCPMuxGroup：domain / routeByHTTPUser / username / password；
+                    //   * HTTPSGroup：只比较 group / domain，不看 routeByHTTPUser
+                    //     与 httpUser / httpPassword。
+                    // `routeByHTTPUser` 也在 `group_scope` 里，所以 routeBy 不同的
+                    // 成员 scope 也不同；若只在 `existing_scope == route_scope`
+                    // 分支里校验，同租户（尤其同客户端）的第二条路由会落入
+                    // 「同租户 + 作用域不同 ⇒ 允许共存」，绕过组参数检查
+                    // （v14：同客户端 tcpmux 组 routeBy 不同曾被接受，官方却报
+                    // group params invalid）。因此这里先按 group 名 + 租户比较
+                    // 组参数；scope 相等时这些字段必然相等，不会误伤加入路径。
+                    if existing.group == route.group
+                        && existing.client.user == route.client.user
+                        && matches!(route.kind, VhostKind::Http | VhostKind::TcpMux)
+                    {
+                        let route_by_mismatch =
+                            existing.route_by_http_user != route.route_by_http_user;
+                        // tcpmux 的认证是组级属性：官方 `TCPMuxGroup` 要求整组
+                        // username/password 相同。Round 21 前认证字段不在组
+                        // 身份里，匿名 / 错密码的 CONNECT 会随轮询落到不同凭据
+                        // 的成员上（实测 6/12 匿名 CONNECT 拿到 200）。
+                        let auth_mismatch = route.kind == VhostKind::TcpMux
+                            && (!nfrp_common::frp::msg::constant_time_eq(
+                                &existing.http_user,
+                                &route.http_user,
+                            ) || !nfrp_common::frp::msg::constant_time_eq(
+                                &existing.http_pwd,
+                                &route.http_pwd,
+                            ));
+                        if route_by_mismatch || auth_mismatch {
+                            debug!(
+                                domain = %route.domain,
+                                group = %route.group,
+                                proxy = %route.proxy_name,
+                                route_by_http_user = %route.route_by_http_user,
+                                "vhost 负载均衡组成员组参数不一致"
+                            );
+                            let params = if route.kind == VhostKind::TcpMux {
+                                "routeByHTTPUser / httpUser / httpPassword"
+                            } else {
+                                "routeByHTTPUser"
+                            };
+                            bail!(
+                                "group params invalid: 负载均衡组成员必须使用相同的 {}（域名 {}）",
+                                params,
+                                route.domain
+                            );
+                        }
+                    }
                     if existing_scope == route_scope {
                         if existing.client.user != route.client.user {
                             // 跨租户不能靠 group 名共享路由（与 TCP 组的
@@ -563,41 +615,6 @@ impl VhostTable {
                         }
                         bail!(
                             "域名 {} 的路径已被占用（可能与 group / group_key 配置有关，详情见服务端日志）",
-                            route.domain
-                        );
-                    }
-                    // 同组名 / 同 routeByHTTPUser / 同租户，但 `http_user` 或
-                    // `http_pwd` 不同：官方 `TCPMuxGroup` 返回
-                    // `ErrGroupParamsInvalid`（`group params invalid`），拒绝
-                    // 新成员加入。（HTTP/HTTPS 组不比较认证字段，差异在上方
-                    // `existing_scope == route_scope` 的加入分支里处理。）
-                    //
-                    // Round 21 前认证字段不在组身份里，这类成员会共享同一个
-                    // 组：`handle_tcpmux` 只校验**轮询选中成员**自己的凭据，
-                    // 于是匿名 / 错密码的 CONNECT 会随游标落到空凭据或不同
-                    // 凭据的成员上（实测 6/12 匿名 CONNECT 拿到 200）。现在
-                    // 显式拒绝，保证一个组只有一套认证门。
-                    let auth_mismatch = route.kind == VhostKind::TcpMux
-                        && (!nfrp_common::frp::msg::constant_time_eq(
-                            &existing.http_user,
-                            &route.http_user,
-                        ) || !nfrp_common::frp::msg::constant_time_eq(
-                            &existing.http_pwd,
-                            &route.http_pwd,
-                        ));
-                    if auth_mismatch
-                        && existing.group == route.group
-                        && existing.route_by_http_user == route.route_by_http_user
-                        && existing.client.user == route.client.user
-                    {
-                        debug!(
-                            domain = %route.domain,
-                            group = %route.group,
-                            proxy = %route.proxy_name,
-                            "vhost 负载均衡组成员 httpUser/httpPassword 不一致"
-                        );
-                        bail!(
-                            "group params invalid: 负载均衡组成员必须使用相同的 httpUser / httpPassword（域名 {}）",
                             route.domain
                         );
                     }
@@ -906,15 +923,19 @@ impl VhostTable {
     ///   - 组身份（`kind + domain + locations + routeByHTTPUser + group`，
     ///     tcpmux 再加 `httpUser + httpPassword`）也一致 ⇒ `register` 会直接
     ///     把它作为新成员加入，不需要回收，返回空；
-    ///   - 组认证通过但组参数不同 ⇒ `register` 会报真实冲突，可以回收；
+    ///   - 组认证通过但组参数不同（同名 group 的 `routeByHTTPUser` 不同现在会
+    ///     按官方报 `group params invalid`；`locations` 不同则按路径冲突或独立
+    ///     组处理）⇒ 候选已通过组认证，属于可回收的真实冲突；
     ///   - 组名不同、未带组、密钥 / 认证配置不一致、跨租户 ⇒ 视为认证失败，
     ///     不回收，保留暂停会话并让原注册错误返回。否则同 user 无密钥的
     ///     新会话只要换个组名 / 不带组，就能把暂停中的组路由顶掉。
     ///
     /// 调用方（`Registry::suspended_conflicts_with`）拿的是**新会话**的候选
     /// 路由与暂停会话的旧路由比较：两者 `Arc<ClientState>` 必然不同，因此
-    /// `register` 中「同 owner + 不同 `routeByHTTPUser` 可共存」的例外在这里
-    /// 不适用。
+    /// `register` 中「同 owner + 不同 `routeByHTTPUser` 的非分组 / 异组 / HTTPS
+    /// 路由可共存」的例外在这里不适用（同组 HTTP / tcpmux 的 routeBy 不同现在
+    /// 直接报 `group params invalid`，但已通过组认证的候选（组密钥一致；
+    /// tcpmux 还需凭据一致）仍可回收）。
     ///
     /// 只读：不修改路由表，不获取除 `inner` 之外的任何锁。
     pub fn reclaimable_conflict_owners(
@@ -1759,6 +1780,11 @@ pub(crate) mod tests {
 
     /// 同租户 + 同 group 名但 locations 不同不算同一组：不重合时可以各自
     /// 共存（不同组身份），重合时按冲突处理。
+    ///
+    /// 同 group 名 + 同 locations 但 `routeByHTTPUser` 不同：官方
+    /// `HTTPGroup.Register` 比较 routeByHTTPUser，不一致返回
+    /// `ErrGroupParamsInvalid`，不能再当作「同租户不同作用域」放行；只有换成
+    /// 不同 group 名（独立组）时，两条不同 routeBy 的路由才能共存。
     #[test]
     fn group_scope_includes_locations_and_route_by_http_user() {
         let t = VhostTable::default();
@@ -1793,7 +1819,8 @@ pub(crate) mod tests {
             "web-b"
         );
 
-        // 同 locations 但 routeByHTTPUser 不同：同租户是两条独立作用域路由。
+        // 同 locations 但 routeByHTTPUser 不同：官方 HTTPGroup 按组参数不一致
+        // 拒绝第二成员（`group params invalid`），不能放行成两条独立路由。
         let t2 = VhostTable::default();
         let mut u1 = route_of(&me, "u1", "group.test", &["/"]);
         {
@@ -1810,7 +1837,13 @@ pub(crate) mod tests {
             inner.route_by_http_user = "bob".into();
         }
         t2.register(u1).unwrap();
-        t2.register(u2).unwrap();
+        let err = t2
+            .register(u2)
+            .expect_err("同组 routeByHTTPUser 不同的 HTTP 成员必须被拒（官方 HTTPGroup）");
+        assert!(
+            err.to_string().contains("group params invalid"),
+            "应报 group params invalid：{err}"
+        );
         assert_eq!(
             t2.lookup("group.test", "/", Some("alice"), VhostKind::Http)
                 .unwrap()
@@ -1818,12 +1851,44 @@ pub(crate) mod tests {
                 .proxy_name,
             "u1"
         );
-        assert_eq!(
+        assert!(
             t2.lookup("group.test", "/", Some("bob"), VhostKind::Http)
+                .is_none(),
+            "被拒的 routeBy 路由不得进入路由表"
+        );
+
+        // 换成不同的 group 名：属于两个独立组，不同 routeByHTTPUser 可以共存。
+        let t3 = VhostTable::default();
+        let mut g1 = route_of(&me, "g1", "group.test", &["/"]);
+        {
+            let inner = Arc::get_mut(&mut g1).unwrap();
+            inner.group = "webgrp-a".into();
+            inner.group_key = "k".into();
+            inner.route_by_http_user = "alice".into();
+        }
+        let mut g2 = route_of(&me, "g2", "group.test", &["/"]);
+        {
+            let inner = Arc::get_mut(&mut g2).unwrap();
+            inner.group = "webgrp-b".into();
+            inner.group_key = "k".into();
+            inner.route_by_http_user = "bob".into();
+        }
+        t3.register(g1).expect("独立组 g1");
+        t3.register(g2)
+            .expect("不同 group 名 + 不同 routeByHTTPUser 可共存");
+        assert_eq!(
+            t3.lookup("group.test", "/", Some("alice"), VhostKind::Http)
                 .unwrap()
                 .0
                 .proxy_name,
-            "u2"
+            "g1"
+        );
+        assert_eq!(
+            t3.lookup("group.test", "/", Some("bob"), VhostKind::Http)
+                .unwrap()
+                .0
+                .proxy_name,
+            "g2"
         );
     }
 
@@ -2015,6 +2080,129 @@ pub(crate) mod tests {
                 .expect("组内应命中");
             assert!(route.http_user.is_empty() && route.http_pwd.is_empty());
         }
+    }
+
+    /// 官方 `HTTPGroup` / `TCPMuxGroup` 的组参数包含 `routeByHTTPUser`：同租户、
+    /// 同名 group、同 `groupKey` 下，`routeByHTTPUser` 不同的第二个成员必须
+    /// 报 `group params invalid`（官方先比较组参数、再比较 groupKey），不能
+    /// 因「同租户不同作用域」被当成独立路由放行。
+    ///
+    /// v14 复现：同客户端 tcpmux 组先注册 `routeBy=alice`、再注册
+    /// `routeBy=bob` 时 NFRP 曾两条都接受（认证门随 routeBy 各自生效），官方
+    /// `TCPMuxGroup` 拒绝第二条（`group params invalid`）。
+    #[test]
+    fn group_rejects_differing_route_by_http_user_for_http_and_tcpmux() {
+        // tcpmux：同 group、同租户、routeBy 不同（无论凭据 / groupKey 如何）
+        // 都按官方 TCPMuxGroup 报 group params invalid。
+        let me = dummy_client("routeby-mux-owner");
+        let t = VhostTable::default();
+        let mk_mux = |name: &str, route_by: &str, user: &str, pwd: &str, key: &str| {
+            let mut r = grouped_tcpmux_route(&me, name, user, pwd);
+            let inner = Arc::get_mut(&mut r).expect("grouped_tcpmux_route 返回独立 Arc");
+            inner.route_by_http_user = route_by.into();
+            inner.group_key = key.into();
+            r
+        };
+        t.register(mk_mux("mux-a", "alice", "alice", "s3cret", "k"))
+            .expect("tcpmux 首成员");
+        for (name, route_by, user, pwd, key) in [
+            ("mux-b", "bob", "bob", "b3cret", "k"),
+            ("mux-c", "bob", "alice", "s3cret", "k"),
+            ("mux-d", "bob", "bob", "b3cret", "wrong-key"),
+        ] {
+            let err = t
+                .register(mk_mux(name, route_by, user, pwd, key))
+                .expect_err("routeByHTTPUser 不同的 tcpmux 组成员必须被拒");
+            assert!(
+                err.to_string().contains("group params invalid"),
+                "{name}: 应报 group params invalid（对齐官方 TCPMuxGroup）：{err}"
+            );
+        }
+        let mux_len = {
+            let g = t.inner.read().unwrap();
+            g.exact.get("group.test").map(|v| v.len()).unwrap_or(0)
+        };
+        assert_eq!(mux_len, 1, "被拒的 tcpmux 成员不得进入路由表");
+        assert_eq!(
+            t.lookup("group.test", "", Some("alice"), VhostKind::TcpMux)
+                .expect("首成员的 routeBy 路由应命中")
+                .0
+                .proxy_name,
+            "mux-a"
+        );
+        assert!(
+            t.lookup("group.test", "", Some("bob"), VhostKind::TcpMux)
+                .is_none(),
+            "官方只保留首成员，bob 的 routeBy 路由不存在"
+        );
+
+        // routeBy 一致且凭据一致的成员照常加入同一组并轮询。
+        t.register(mk_mux("mux-e", "alice", "alice", "s3cret", "k"))
+            .expect("routeBy 与凭据一致的成员应能加入");
+        let hits: Vec<String> = (0..4)
+            .map(|_| {
+                t.lookup("group.test", "", Some("alice"), VhostKind::TcpMux)
+                    .expect("组内应命中")
+                    .0
+                    .proxy_name
+                    .clone()
+            })
+            .collect();
+        assert_eq!(hits.iter().filter(|n| n.as_str() == "mux-a").count(), 2);
+        assert_eq!(hits.iter().filter(|n| n.as_str() == "mux-e").count(), 2);
+        for pair in hits.windows(2) {
+            assert_ne!(pair[0], pair[1], "同 routeBy 成员应轮询交替：{hits:?}");
+        }
+
+        // HTTP：同 group、同租户、routeBy 不同同样按官方 HTTPGroup 报
+        // group params invalid（凭据不参与比较，本轮不改这一点）。
+        let t_http = VhostTable::default();
+        let mk_http = |name: &str, route_by: &str| {
+            let mut r = grouped_route(&me, name, "group.test", "webgrp", "k");
+            Arc::get_mut(&mut r)
+                .expect("grouped_route 返回独立 Arc")
+                .route_by_http_user = route_by.into();
+            r
+        };
+        t_http.register(mk_http("web-a", "alice")).unwrap();
+        let err = t_http
+            .register(mk_http("web-b", "bob"))
+            .expect_err("同组 routeByHTTPUser 不同的 HTTP 成员必须被拒");
+        assert!(
+            err.to_string().contains("group params invalid"),
+            "HTTP 应对齐官方 HTTPGroup：{err}"
+        );
+        assert_eq!(
+            t_http
+                .lookup("group.test", "/", Some("alice"), VhostKind::Http)
+                .unwrap()
+                .0
+                .proxy_name,
+            "web-a"
+        );
+        assert!(t_http
+            .lookup("group.test", "/", Some("bob"), VhostKind::Http)
+            .is_none());
+
+        // HTTPS：官方 HTTPSGroup 只比较 group / domain，不比较 routeByHTTPUser，
+        // 因此同租户同组、不同 routeBy 的两个 HTTPS 成员都注册成功（维持现状）。
+        let t_https = VhostTable::default();
+        let mk_https = |name: &str, route_by: &str| {
+            let mut r = grouped_route(&me, name, "group.test", "securegrp", "k");
+            let inner = Arc::get_mut(&mut r).expect("grouped_route 返回独立 Arc");
+            inner.kind = VhostKind::Https;
+            inner.route_by_http_user = route_by.into();
+            r
+        };
+        t_https.register(mk_https("secure-a", "alice")).unwrap();
+        t_https
+            .register(mk_https("secure-b", "bob"))
+            .expect("官方 HTTPSGroup 不比较 routeByHTTPUser");
+        let https_len = {
+            let g = t_https.inner.read().unwrap();
+            g.exact.get("group.test").map(|v| v.len()).unwrap_or(0)
+        };
+        assert_eq!(https_len, 2, "HTTPSGroup 两个不同 routeBy 成员共存");
     }
 
     /// HTTP 组与官方 `HTTPGroup` 一致：成员 `httpUser`/`httpPassword` 可以
@@ -2564,6 +2752,23 @@ pub(crate) mod tests {
             "alice",
         );
         assert!(mux_owners(&p).is_empty(), "tcpmux 错 groupKey 不得可回收");
+        // 同组 key/凭据一致但 routeByHTTPUser 不同：`register` 现在按官方报
+        // `group params invalid`；候选已通过组认证（同组 + 正确 key + 相同
+        // tcpmux 凭据），暂停回收仍把它当作可回收的真实冲突。
+        let p = probe(
+            VhostKind::TcpMux,
+            &mux_locations,
+            "muxgrp",
+            "wrong-key",
+            "alice",
+            "s3cret",
+            "visitor",
+            "alice",
+        );
+        assert!(
+            mux_owners(&p).is_empty(),
+            "tcpmux 换 routeByHTTPUser 但 groupKey 错误仍不得可回收"
+        );
         let p = probe(
             VhostKind::TcpMux,
             &mux_locations,
@@ -2575,7 +2780,11 @@ pub(crate) mod tests {
             "alice",
         );
         let o = mux_owners(&p);
-        assert_eq!(o.len(), 1, "tcpmux 认证通过但 scope 不同的真实冲突可回收");
+        assert_eq!(
+            o.len(),
+            1,
+            "tcpmux 组认证通过（key + 凭据）但 routeBy 不同，属可回收真实冲突"
+        );
         assert!(Arc::ptr_eq(&o[0], &mux_victim));
     }
 
