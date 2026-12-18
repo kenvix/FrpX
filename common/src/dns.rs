@@ -69,6 +69,219 @@ fn normalize_hostname(name: &str) -> String {
     name.trim().trim_end_matches('.').to_lowercase()
 }
 
+/// 给搜索后缀补末尾根点（Go `ensureRooted`）。
+fn ensure_rooted(name: &str) -> String {
+    if name.ends_with('.') {
+        name.to_string()
+    } else {
+        format!("{name}.")
+    }
+}
+
+/// Go `avoidDNS`：空名字与 `.onion` 不走 DNS 查询。
+fn avoid_dns(name: &str) -> bool {
+    if name.is_empty() {
+        return true;
+    }
+    let name = name.strip_suffix('.').unwrap_or(name);
+    name.to_ascii_lowercase().ends_with(".onion")
+}
+
+/// 由主机名推导默认搜索域（Go `dnsDefaultSearch`）：`host.domain.local`
+/// ⇒ `domain.local.`。主机名没有点、以点结尾或不可得时返回 `None`。
+fn default_search_domain_from(hostname: Option<&str>) -> Option<String> {
+    let (_, domain) = hostname?.split_once('.')?;
+    if domain.is_empty() {
+        return None;
+    }
+    Some(ensure_rooted(domain))
+}
+
+#[cfg(unix)]
+fn hostname() -> Option<String> {
+    let mut buf = [0u8; 256];
+    // SAFETY: `buf` 是可写的 256 字节缓冲区；`gethostname` 最多写入 len 字节，
+    // 成功时写入 NUL 结尾的主机名。即使实现没有写终止符，下面也按缓冲区
+    // 长度截断，不会越界读取。
+    let rc = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) };
+    if rc != 0 {
+        return None;
+    }
+    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    String::from_utf8(buf[..end].to_vec()).ok()
+}
+
+/// 自定义 DNS 解析时的候选名展开配置（`/etc/resolv.conf` 的
+/// `search` / `domain` / `options ndots:`）。
+///
+/// 只处理候选名展开，语义对齐 Go 1.20 的 `net.dnsConfig.nameList`：官方
+/// frpc 配了 `dnsServer` 后会安装 `net.Resolver{PreferGo: true}`，它仍然
+/// 读取 `/etc/resolv.conf` 的搜索域和 `ndots`（自定义的 `Dial` 只替换了
+/// 向哪个服务器发查询）。行为：
+///
+/// * 带末尾根点的名字只查它本身，不追加搜索域；
+/// * 名字里的点数 `>= ndots` 时先查裸名，再逐个追加搜索域；
+/// * 点数 `< ndots` 时先逐个追加搜索域，最后才查裸名；
+/// * `.onion` 和超过 DNS 长度上限的名字不做 DNS 查询。
+///
+/// `nameserver` 仍用调用方显式配置的 `dnsServer`；`timeout` / `attempts`
+/// 等其它 resolv.conf 选项暂不处理。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SearchConfig {
+    /// 搜索后缀；每项都带末尾根点（如 `"corp.example."`），与 Go 一致。
+    search: Vec<String>,
+    /// 名字里至少有多少个点才优先按绝对名查询；默认 1。
+    ndots: usize,
+}
+
+impl Default for SearchConfig {
+    fn default() -> Self {
+        Self {
+            search: Vec::new(),
+            ndots: 1,
+        }
+    }
+}
+
+impl SearchConfig {
+    /// 解析 `/etc/resolv.conf` 内容里与候选名展开有关的配置。
+    ///
+    /// 对齐 Go `dnsReadConfig`：`search` / `domain` 后者覆盖前者；
+    /// `search .` 的根域会被忽略；`ndots:` 只取前导 ASCII 数字并钳到
+    /// 0..=15（无效值按 Go `dtoi` 的语义变成 0）。行内 `#` / `;` 注释也认。
+    fn from_resolv_conf(content: &str) -> Self {
+        let mut cfg = Self::default();
+        for raw in content.lines() {
+            let line = raw.trim();
+            if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+                continue;
+            }
+            let line = line
+                .split(|c| c == '#' || c == ';')
+                .next()
+                .unwrap_or(line)
+                .trim();
+            let mut fields = line.split_whitespace();
+            let Some(keyword) = fields.next() else {
+                continue;
+            };
+            match keyword {
+                "domain" => {
+                    if let Some(domain) = fields.next() {
+                        cfg.search.clear();
+                        let rooted = ensure_rooted(domain);
+                        if rooted != "." {
+                            cfg.search.push(rooted);
+                        }
+                    }
+                }
+                "search" => {
+                    cfg.search.clear();
+                    for domain in fields {
+                        let rooted = ensure_rooted(domain);
+                        if rooted != "." {
+                            cfg.search.push(rooted);
+                        }
+                    }
+                }
+                "options" => {
+                    for opt in fields {
+                        let Some(value) = opt.strip_prefix("ndots:") else {
+                            continue;
+                        };
+                        // Go `dtoi`：没有前导数字时取 0；再钳到 15。
+                        let n = value
+                            .bytes()
+                            .take_while(u8::is_ascii_digit)
+                            .fold(0usize, |n, b| (n * 10 + usize::from(b - b'0')).min(15));
+                        cfg.ndots = n;
+                    }
+                }
+                _ => {}
+            }
+        }
+        cfg
+    }
+
+    /// 文件没写搜索域（或文件读不到）时，用主机名里的域作为默认搜索域
+    /// （Go `dnsDefaultSearch` / glibc 的传统行为）。
+    fn with_default_search(mut self, hostname: Option<&str>) -> Self {
+        if self.search.is_empty() {
+            if let Some(domain) = default_search_domain_from(hostname) {
+                self.search.push(domain);
+            }
+        }
+        self
+    }
+
+    /// 当前系统的搜索域配置。
+    ///
+    /// Unix 读 `/etc/resolv.conf`（macOS 上 Go 同样读这个文件）；读不到或
+    /// 没有 search/domain 时按主机名推导默认搜索域。Windows 上 Go 的
+    /// `PreferGo` resolver 不读取 DNS 后缀搜索列表（`dnsconfig_windows.go`
+    /// 只收集 nameserver，`search` 为空、`ndots=1`），这里保持一致。
+    fn from_system() -> Self {
+        #[cfg(unix)]
+        {
+            Self::from_resolv_conf_file(Path::new("/etc/resolv.conf"), hostname().as_deref())
+        }
+        #[cfg(not(unix))]
+        {
+            // 与 Go 的 Windows PreferGo resolver 一致：空 resolv.conf
+            // 语义（无搜索域、ndots=1）。
+            Self::from_resolv_conf("").with_default_search(None)
+        }
+    }
+
+    /// 从指定 resolv.conf 文件构造配置；文件不可读等同于空配置。
+    #[cfg(unix)]
+    fn from_resolv_conf_file(path: &Path, hostname: Option<&str>) -> Self {
+        let cfg = match std::fs::read_to_string(path) {
+            Ok(content) => Self::from_resolv_conf(&content),
+            Err(_) => Self::default(),
+        };
+        cfg.with_default_search(hostname)
+    }
+
+    /// 按 Go `dnsConfig.nameList` 生成要依次查询的候选名（均带末尾根点）。
+    ///
+    /// 去重（Go 不显式去重，但重复尝试没有意义）；其它条件与 Go 一致：
+    /// 根点、`ndots` 顺序、追加后总长不超过 254 字节、`.onion` / 空名跳过。
+    fn candidates(&self, name: &str) -> Vec<String> {
+        if avoid_dns(name) {
+            return Vec::new();
+        }
+        let len = name.len();
+        let rooted = name.ends_with('.');
+        if len > 254 || (len == 254 && !rooted) {
+            return Vec::new();
+        }
+        if rooted {
+            return vec![name.to_string()];
+        }
+        let has_ndots = name.bytes().filter(|&b| b == b'.').count() >= self.ndots;
+        let mut out: Vec<String> = Vec::with_capacity(self.search.len() + 1);
+        let mut push = |candidate: String| {
+            if !out.contains(&candidate) {
+                out.push(candidate);
+            }
+        };
+        if has_ndots {
+            push(format!("{name}."));
+        }
+        for suffix in &self.search {
+            let candidate = format!("{name}.{suffix}");
+            if candidate.len() <= 254 {
+                push(candidate);
+            }
+        }
+        if !has_ndots {
+            push(format!("{name}."));
+        }
+        out
+    }
+}
+
 /// 带 IPv6 scope id 的 IP 地址。
 ///
 /// `IpAddr` 装不下 `%zone`（例如 `fe80::1%12` 的 scope id 12）：解析成
@@ -364,18 +577,24 @@ fn lookup_hosts_scoped(name: &str) -> Vec<ScopedIp> {
 /// `dnsServer` 之后，`localhost` 或 `/etc/hosts` 里的内网别名会被私有 DNS
 /// 的 NXDOMAIN 覆盖。未命中才走 `server` 的自定义 DNS。
 ///
+/// 自定义 DNS 的候选名按 `SearchConfig` 展开：Unix 上读取
+/// `/etc/resolv.conf` 的 `search` / `domain` / `options ndots:`，短主机名
+/// （点数少于 `ndots`，默认 1）先追加搜索域、最后才查裸名；带末尾根点的
+/// 名字只查本身。`search` 候选逐个尝试，某个候选拿到任一族的地址就返回。
+///
 /// 注意 `IpAddr` 表示不了 IPv6 scope id：需要保留 hosts 里 `%zone` 的
 /// scope 去拨号时，用 [`resolve_all_via`] / [`resolve_all_with`]。
 pub async fn resolve_via(server: &str, name: &str) -> Result<Vec<IpAddr>> {
-    resolve_via_with_hosts(server, name, None).await
+    resolve_via_with_hosts(server, name, None, &SearchConfig::from_system()).await
 }
 
 async fn resolve_via_with_hosts(
     server: &str,
     name: &str,
     hosts_path: Option<&Path>,
+    search: &SearchConfig,
 ) -> Result<Vec<IpAddr>> {
-    Ok(resolve_hosts_or_dns(server, name, hosts_path)
+    Ok(resolve_hosts_or_dns(server, name, hosts_path, search)
         .await?
         .into_iter()
         .map(|a| a.ip)
@@ -387,6 +606,7 @@ async fn resolve_hosts_or_dns(
     server: &str,
     name: &str,
     hosts_path: Option<&Path>,
+    search: &SearchConfig,
 ) -> Result<Vec<ScopedIp>> {
     let from_hosts = match hosts_path {
         Some(path) => lookup_hosts_scoped_in(path, name),
@@ -397,26 +617,38 @@ async fn resolve_hosts_or_dns(
     }
 
     let server_addr = parse_server(server)?;
-
-    // **A 与 AAAA 并发查**（各用一条 UDP socket），返回顺序仍保持 A 在前、
-    // AAAA 在后。原先串行：A 有结果后还要等 AAAA 的整整 5 秒超时（AAAA 被
-    // 丢弃的 DNS 会稳定拖慢每次拨号 5 秒），甚至把 `dialServerTimeout` 耗尽。
-    // 单个查询失败不立刻放弃：A 失败但 AAAA 可用、或反过来，都应能解析出
-    // 可用地址；只有两类都为空才报错。
-    let (a, aaaa) = tokio::join!(
-        query_fresh(server_addr, name, 1),
-        query_fresh(server_addr, name, 28)
-    );
-    let mut addrs: Vec<ScopedIp> = a
-        .unwrap_or_default()
-        .into_iter()
-        .map(ScopedIp::plain)
-        .collect();
-    addrs.extend(aaaa.unwrap_or_default().into_iter().map(ScopedIp::plain));
-    if addrs.is_empty() {
-        bail!("自定义 DNS {server} 没能解析出 {name} 的任何 A/AAAA 记录");
+    let candidates = search.candidates(name);
+    if candidates.is_empty() {
+        bail!(
+            "自定义 DNS {server} 没能解析出 {name} 的任何 A/AAAA 记录（空名、.onion 或超过 254 字节的名字不查 DNS）"
+        );
     }
-    Ok(addrs)
+
+    // 按 `search` / `ndots` 生成的候选名逐个尝试（Go `nameList` 语义）。
+    // 对每个候选名 **A 与 AAAA 并发查**（各用一条 UDP socket），返回顺序
+    // 仍保持 A 在前、AAAA 在后；某个候选拿到任一族地址就立刻返回，与 Go
+    // resolver 一样不再尝试后面的搜索域。单个查询失败不立刻放弃：A 失败
+    // 但 AAAA 可用、或反过来，都应能解析出可用地址；两类都为空才尝试
+    // 下一个候选。
+    for candidate in &candidates {
+        let (a, aaaa) = tokio::join!(
+            query_fresh(server_addr, candidate, 1),
+            query_fresh(server_addr, candidate, 28)
+        );
+        let mut addrs: Vec<ScopedIp> = a
+            .unwrap_or_default()
+            .into_iter()
+            .map(ScopedIp::plain)
+            .collect();
+        addrs.extend(aaaa.unwrap_or_default().into_iter().map(ScopedIp::plain));
+        if !addrs.is_empty() {
+            return Ok(addrs);
+        }
+    }
+    bail!(
+        "自定义 DNS {server} 没能解析出 {name} 的任何 A/AAAA 记录（已尝试候选名：{}）",
+        candidates.join("、")
+    );
 }
 
 /// 用一条**独立**的 UDP socket 发一次查询。
@@ -441,15 +673,16 @@ async fn query_fresh(server_addr: SocketAddr, name: &str, qtype: u16) -> Result<
 /// 现有的失败回退拨号循环，而不是只拿第一个地址。
 ///
 /// 主机名同样先查 OS hosts 文件（由 [`resolve_via`] 完成），未命中才查
-/// 自定义 DNS。
+/// 自定义 DNS；自定义 DNS 的搜索域展开见 [`resolve_via`]。
 pub async fn resolve_all_via(server: &str, addr: &str) -> Result<Vec<SocketAddr>> {
-    resolve_all_via_with_hosts(server, addr, None).await
+    resolve_all_via_with_hosts(server, addr, None, &SearchConfig::from_system()).await
 }
 
 async fn resolve_all_via_with_hosts(
     server: &str,
     addr: &str,
     hosts_path: Option<&Path>,
+    search: &SearchConfig,
 ) -> Result<Vec<SocketAddr>> {
     // 已经是 IP:port？（含 `[fe80::1%12]:8080` 这种带 scope 的方括号形式）
     if let Ok(sa) = addr.parse::<SocketAddr>() {
@@ -461,7 +694,7 @@ async fn resolve_all_via_with_hosts(
     if let Some(ip) = parse_scoped_ip(&host) {
         return Ok(vec![ip.to_socket_addr(port)]);
     }
-    let ips = resolve_hosts_or_dns(server, &host, hosts_path).await?;
+    let ips = resolve_hosts_or_dns(server, &host, hosts_path, search).await?;
     Ok(ips.into_iter().map(|ip| ip.to_socket_addr(port)).collect())
 }
 
@@ -715,6 +948,7 @@ fn rcode_text(c: u16) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Arc, Mutex};
 
     #[test]
     fn 拼出来的查询报文合法() {
@@ -865,6 +1099,119 @@ mod tests {
             }
         });
         (addr, seen)
+    }
+
+    /// 从 DNS 查询报文里取出问题名（点分、无末尾根点）、QTYPE 和问题段结束位置。
+    fn parse_query_question(query: &[u8]) -> Option<(String, u16, usize)> {
+        if query.len() < 12 {
+            return None;
+        }
+        let mut pos = 12;
+        let mut labels = Vec::new();
+        loop {
+            let len = usize::from(*query.get(pos)?);
+            pos += 1;
+            if len == 0 {
+                break;
+            }
+            // mock 收到的正是 build_query 生成的未压缩问题名。
+            if len & 0xC0 != 0 || pos + len > query.len() {
+                return None;
+            }
+            labels.push(String::from_utf8_lossy(&query[pos..pos + len]).into_owned());
+            pos += len;
+        }
+        let qtype = u16::from_be_bytes([*query.get(pos)?, *query.get(pos + 1)?]);
+        // pos 已越过根标签；QTYPE + QCLASS 共 4 字节。
+        if pos + 4 > query.len() {
+            return None;
+        }
+        Some((labels.join("."), qtype, pos + 4))
+    }
+
+    /// 按名字应答的最小 UDP DNS：只对 `answers` 里列出的名字返回记录（A / AAAA
+    /// 按 QTYPE 取），其它名字回 NXDOMAIN（rcode=3）。第二个返回值按到达顺序
+    /// 记录 `(查询名, QTYPE)`，用来证明搜索域候选名的尝试顺序。
+    async fn spawn_named_mock_dns(
+        answers: Vec<(String, Vec<IpAddr>)>,
+    ) -> (SocketAddr, Arc<Mutex<Vec<(String, u16)>>>) {
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = sock.local_addr().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_for_task = seen.clone();
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 4096];
+            loop {
+                let Ok((n, peer)) = sock.recv_from(&mut buf).await else {
+                    break;
+                };
+                let query = &buf[..n];
+                let Some((qname, qtype, question_end)) = parse_query_question(query) else {
+                    continue;
+                };
+                seen_for_task.lock().unwrap().push((qname.clone(), qtype));
+
+                let records: Vec<Vec<u8>> = answers
+                    .iter()
+                    .filter(|(name, _)| name.eq_ignore_ascii_case(&qname))
+                    .flat_map(|(_, ips)| ips.iter())
+                    .filter_map(|ip| match (qtype, ip) {
+                        (1, IpAddr::V4(v4)) => Some(v4.octets().to_vec()),
+                        (28, IpAddr::V6(v6)) => Some(v6.octets().to_vec()),
+                        _ => None,
+                    })
+                    .collect();
+
+                // QR+RD+RA；没有记录时回 NXDOMAIN（rcode=3）。
+                let mut resp = Vec::new();
+                resp.extend_from_slice(&query[..2]); // 原样回显事务 ID
+                let flags = if records.is_empty() {
+                    0x8183u16
+                } else {
+                    0x8180u16
+                };
+                resp.extend_from_slice(&flags.to_be_bytes());
+                resp.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT
+                resp.extend_from_slice(&(records.len() as u16).to_be_bytes());
+                resp.extend_from_slice(&0u16.to_be_bytes()); // NSCOUNT
+                resp.extend_from_slice(&0u16.to_be_bytes()); // ARCOUNT
+                resp.extend_from_slice(&query[12..question_end]);
+                for rdata in records {
+                    resp.extend_from_slice(&[0xC0, 0x0C]); // 指向问题名的压缩指针
+                    resp.extend_from_slice(&qtype.to_be_bytes());
+                    resp.extend_from_slice(&1u16.to_be_bytes()); // IN
+                    resp.extend_from_slice(&60u32.to_be_bytes()); // TTL
+                    resp.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+                    resp.extend_from_slice(&rdata);
+                }
+                let _ = sock.send_to(&resp, peer).await;
+            }
+        });
+        (addr, seen)
+    }
+
+    /// 构造 `spawn_named_mock_dns` 的单 IP 应答表。
+    fn mock_answers(entries: &[(&str, &str)]) -> Vec<(String, Vec<IpAddr>)> {
+        entries
+            .iter()
+            .map(|(name, ip)| (name.to_string(), vec![ip.parse::<IpAddr>().unwrap()]))
+            .collect()
+    }
+
+    /// 把 `(查询名, QTYPE)` 日志按名字首次出现的顺序聚合，便于不受 A/AAAA
+    /// 并发完成先后影响地断言候选名顺序。
+    fn queries_by_name(seen: &Arc<Mutex<Vec<(String, u16)>>>) -> Vec<(String, Vec<u16>)> {
+        let mut out: Vec<(String, Vec<u16>)> = Vec::new();
+        for (name, qtype) in seen.lock().unwrap().iter() {
+            match out.iter_mut().find(|(n, _)| n == name) {
+                Some((_, qtypes)) => qtypes.push(*qtype),
+                None => out.push((name.clone(), vec![*qtype])),
+            }
+        }
+        for (_, qtypes) in &mut out {
+            qtypes.sort_unstable();
+        }
+        out
     }
 
     /// 回归（Round 8）：自定义 DNS 必须返回多 A + 多 AAAA 的全部地址，并把
@@ -1055,9 +1402,14 @@ mod tests {
         let (dns_addr, seen) = spawn_mock_dns(&["198.51.100.9"], &["2001:db8::9"]).await;
         let dns = dns_addr.to_string();
 
-        let got = resolve_via_with_hosts(&dns, "hosts-alias.test", Some(hosts.path()))
-            .await
-            .unwrap();
+        let got = resolve_via_with_hosts(
+            &dns,
+            "hosts-alias.test",
+            Some(hosts.path()),
+            &SearchConfig::default(),
+        )
+        .await
+        .unwrap();
         assert_eq!(
             got,
             vec![
@@ -1071,9 +1423,14 @@ mod tests {
             "hosts 命中后不应再向 dnsServer 发查询"
         );
 
-        let all = resolve_all_via_with_hosts(&dns, "hosts-alias.test:7000", Some(hosts.path()))
-            .await
-            .unwrap();
+        let all = resolve_all_via_with_hosts(
+            &dns,
+            "hosts-alias.test:7000",
+            Some(hosts.path()),
+            &SearchConfig::default(),
+        )
+        .await
+        .unwrap();
         assert_eq!(
             all,
             vec![
@@ -1087,9 +1444,14 @@ mod tests {
             "resolve_all_via 命中 hosts 后也不应查自定义 DNS"
         );
 
-        let localhost = resolve_all_via_with_hosts(&dns, "localhost:7000", Some(hosts.path()))
-            .await
-            .unwrap();
+        let localhost = resolve_all_via_with_hosts(
+            &dns,
+            "localhost:7000",
+            Some(hosts.path()),
+            &SearchConfig::default(),
+        )
+        .await
+        .unwrap();
         assert_eq!(
             localhost,
             vec![SocketAddr::from(([127, 0, 0, 1], 7000))],
@@ -1098,9 +1460,14 @@ mod tests {
         assert!(seen.lock().unwrap().is_empty());
 
         // hosts 未命中 ⇒ 正常回退到自定义 DNS，并保留全部答案。
-        let fallback = resolve_via_with_hosts(&dns, "not-in-hosts.test", Some(hosts.path()))
-            .await
-            .unwrap();
+        let fallback = resolve_via_with_hosts(
+            &dns,
+            "not-in-hosts.test",
+            Some(hosts.path()),
+            &SearchConfig::default(),
+        )
+        .await
+        .unwrap();
         assert_eq!(
             fallback,
             vec![
@@ -1136,9 +1503,14 @@ mod tests {
             "hosts 首列的 %zone 必须解析成 scope_id"
         );
 
-        let ips = resolve_via_with_hosts(&dns, "scoped-host.test", Some(hosts.path()))
-            .await
-            .unwrap();
+        let ips = resolve_via_with_hosts(
+            &dns,
+            "scoped-host.test",
+            Some(hosts.path()),
+            &SearchConfig::default(),
+        )
+        .await
+        .unwrap();
         assert_eq!(
             ips,
             vec![
@@ -1150,9 +1522,14 @@ mod tests {
         );
         assert!(seen.lock().unwrap().is_empty(), "hosts 命中后不应查 DNS");
 
-        let all = resolve_all_via_with_hosts(&dns, "scoped-host.test:7443", Some(hosts.path()))
-            .await
-            .unwrap();
+        let all = resolve_all_via_with_hosts(
+            &dns,
+            "scoped-host.test:7443",
+            Some(hosts.path()),
+            &SearchConfig::default(),
+        )
+        .await
+        .unwrap();
         assert_eq!(
             all,
             vec![
@@ -1278,5 +1655,439 @@ mod tests {
         // 数字 zone 与"查无此网卡"的行为不变。
         assert_eq!(parse_scope_id("12"), Some(12));
         assert_eq!(parse_scope_id("round15-no-such-adapter"), None);
+    }
+
+    /// Round 21 extra（x05-dns）：自定义 DNS 必须像 Go `PreferGo` resolver 一样
+    /// 使用 `/etc/resolv.conf` 的 `search` / `domain` / `options ndots:`，否则
+    /// 配了 `dnsServer` 后短主机名（只在搜索域下存在）无法解析。
+    #[test]
+    fn resolv_conf_搜索域与_ndots_解析() {
+        let cfg = SearchConfig::from_resolv_conf(
+            "# 注释\n\
+             ; 另一种注释\n\
+             domain old.example\n\
+             search corp.example a # 行内注释\n\
+             options timeout:1 ndots:2 rotate\n",
+        );
+        assert_eq!(cfg.search, vec!["corp.example.", "a."]);
+        assert_eq!(cfg.ndots, 2, "options 之后的 ndots 应生效");
+
+        let empty = SearchConfig::from_resolv_conf("nameserver 8.8.8.8\n");
+        assert!(empty.search.is_empty());
+        assert_eq!(empty.ndots, 1, "默认 ndots=1");
+        assert_eq!(
+            SearchConfig::from_resolv_conf("search first.example\nsearch second.example\n"),
+            SearchConfig {
+                search: vec!["second.example.".to_string()],
+                ndots: 1,
+            },
+            "后出现的 search 覆盖前面的"
+        );
+        assert_eq!(
+            SearchConfig::from_resolv_conf("domain corp.example\n").search,
+            vec!["corp.example."],
+            "domain 等价于单元素 search"
+        );
+        assert!(
+            SearchConfig::from_resolv_conf("search .\n")
+                .search
+                .is_empty(),
+            "search . 的根域应被跳过"
+        );
+        assert_eq!(SearchConfig::from_resolv_conf("options ndots:0\n").ndots, 0);
+        assert_eq!(
+            SearchConfig::from_resolv_conf("options ndots:16\n").ndots,
+            15,
+            "ndots 上限钳到 15"
+        );
+        assert_eq!(
+            SearchConfig::from_resolv_conf("options ndots:-1\n").ndots,
+            0,
+            "无效 ndots 按 Go dtoi 语义为 0"
+        );
+        assert_eq!(
+            SearchConfig::from_resolv_conf("options ndots:abc\n").ndots,
+            0
+        );
+        assert_eq!(
+            SearchConfig::from_resolv_conf("options ndots:3\noptions ndots:5\n").ndots,
+            5,
+            "后面的 ndots 覆盖前面的"
+        );
+
+        // 没有 search/domain 时回退到主机名推导的默认搜索域（Go dnsDefaultSearch）。
+        let fallback = SearchConfig::from_resolv_conf("nameserver 8.8.8.8\n")
+            .with_default_search(Some("host.hostname.example"));
+        assert_eq!(fallback.search, vec!["hostname.example."]);
+        assert_eq!(
+            SearchConfig::from_resolv_conf("search file.example\n")
+                .with_default_search(Some("host.hostname.example"))
+                .search,
+            vec!["file.example."],
+            "resolv.conf 明确给出搜索域时不使用主机名默认值"
+        );
+        assert_eq!(default_search_domain_from(Some("host")), None);
+        assert_eq!(default_search_domain_from(Some("foo.")), None);
+        assert_eq!(
+            default_search_domain_from(Some("host.local")),
+            Some("local.".to_string())
+        );
+        assert_eq!(default_search_domain_from(None), None);
+    }
+
+    /// Round 21 extra：候选名顺序遵循 Go `dnsConfig.nameList`（ndots / 根点）。
+    #[test]
+    fn 搜索域候选名顺序遵循_ndots_与根点语义() {
+        let cfg = SearchConfig::from_resolv_conf("search a corp.example\n");
+        assert_eq!(
+            cfg.candidates("serveralias"),
+            vec![
+                "serveralias.a.",
+                "serveralias.corp.example.",
+                "serveralias."
+            ],
+            "点数少于 ndots(1) 的短名先追加搜索域，最后才查裸名"
+        );
+        assert_eq!(
+            cfg.candidates("host.sub"),
+            vec!["host.sub.", "host.sub.a.", "host.sub.corp.example."],
+            "点数达到 ndots 的名字先查裸名，再试搜索域"
+        );
+        assert_eq!(
+            cfg.candidates("serveralias."),
+            vec!["serveralias."],
+            "带根点的 FQDN 只查自身，不再追加搜索域"
+        );
+        assert_eq!(
+            cfg.candidates("alias.a."),
+            vec!["alias.a."],
+            "带根点的搜索域形式同样只查自身"
+        );
+
+        let ndots2 = SearchConfig::from_resolv_conf("search a\noptions ndots:2\n");
+        assert_eq!(
+            ndots2.candidates("host.sub"),
+            vec!["host.sub.a.", "host.sub."],
+            "ndots=2 时只有一个点的名字仍先追加搜索域"
+        );
+        assert_eq!(
+            ndots2.candidates("host.sub.deep"),
+            vec!["host.sub.deep.", "host.sub.deep.a."],
+            "点数达到 ndots=2 才先查裸名"
+        );
+
+        let no_search = SearchConfig::default();
+        assert_eq!(
+            no_search.candidates("serveralias"),
+            vec!["serveralias."],
+            "未配置搜索域时保持只查裸名"
+        );
+    }
+
+    /// Round 21 extra：候选名去重、254 字节上限与 `.onion` 跳过（与 Go 一致）。
+    #[test]
+    fn 搜索域候选名去重并遵守长度与_onion_规则() {
+        let dup = SearchConfig::from_resolv_conf("search a a.\n");
+        assert_eq!(
+            dup.candidates("short"),
+            vec!["short.a.", "short."],
+            "重复的搜索域只查一次"
+        );
+
+        let cfg = SearchConfig::from_resolv_conf("search a\n");
+        let max = "a".repeat(251);
+        let with_suffix = cfg.candidates(&max);
+        assert_eq!(
+            with_suffix,
+            vec![format!("{max}.a."), format!("{max}.")],
+            "追加搜索域后正好 254 字节仍可查询"
+        );
+        assert_eq!(with_suffix[0].len(), 254);
+
+        let too_long = "a".repeat(252);
+        assert_eq!(
+            cfg.candidates(&too_long),
+            vec![format!("{too_long}.")],
+            "追加搜索域后超过 254 字节的候选应跳过，只留裸名"
+        );
+        assert!(
+            SearchConfig::default()
+                .candidates(&"a".repeat(254))
+                .is_empty(),
+            "不带根点的 254 字节名字超过上限"
+        );
+        assert_eq!(
+            SearchConfig::default()
+                .candidates(&format!("{}.", "a".repeat(253)))
+                .len(),
+            1,
+            "带根点的 254 字节名字仍按根名查询"
+        );
+
+        assert!(cfg.candidates("").is_empty());
+        assert!(
+            cfg.candidates("foo.onion").is_empty(),
+            ".onion 与 Go 一样不查 DNS"
+        );
+        assert!(
+            cfg.candidates("Foo.Onion.").is_empty(),
+            ".onion 判断大小写与末尾根点不敏感"
+        );
+        assert_eq!(
+            cfg.candidates("notonion"),
+            vec!["notonion.a.", "notonion."],
+            "普通含 onion 字样的名字不受影响"
+        );
+    }
+
+    /// Round 21 extra：短主机名按 `search` 展开；搜索域候选有答案时返回它，
+    /// 不再查裸名（Go `nameList` 的 suffix-first 语义）。
+    #[tokio::test]
+    async fn 短主机名按搜索域解析且优先于裸名() {
+        let (dns_addr, seen) = spawn_named_mock_dns(mock_answers(&[
+            ("serveralias.a", "198.51.100.11"),
+            ("serveralias", "198.51.100.12"),
+        ]))
+        .await;
+        let cfg = SearchConfig::from_resolv_conf("search a\n");
+        let hosts = TempHostsFile::new("search-first", "127.0.0.9 unrelated.test\n");
+
+        let got = resolve_via_with_hosts(
+            &dns_addr.to_string(),
+            "serveralias",
+            Some(hosts.path()),
+            &cfg,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            got,
+            vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 11))],
+            "应返回搜索域候选 serveralias.a 的地址，而不是裸名答案"
+        );
+        assert_eq!(
+            queries_by_name(&seen),
+            vec![("serveralias.a".to_string(), vec![1, 28])],
+            "命中第一个搜索域候选后不再查询裸名"
+        );
+
+        let all = resolve_all_via_with_hosts(
+            &dns_addr.to_string(),
+            "serveralias:7000",
+            Some(hosts.path()),
+            &cfg,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            all,
+            vec![SocketAddr::from(([198, 51, 100, 11], 7000))],
+            "resolve_all_via 的短名入口也要走搜索域展开"
+        );
+    }
+
+    /// Round 21 extra：搜索域逐个尝试，全部未命中后回退裸名。
+    #[tokio::test]
+    async fn 搜索域候选失败后回退裸名() {
+        let (dns_addr, seen) =
+            spawn_named_mock_dns(mock_answers(&[("bareonly", "198.51.100.21")])).await;
+        let cfg = SearchConfig::from_resolv_conf("search corp.example a\n");
+        let hosts = TempHostsFile::new("search-fallback", "");
+
+        let got =
+            resolve_via_with_hosts(&dns_addr.to_string(), "bareonly", Some(hosts.path()), &cfg)
+                .await
+                .unwrap();
+        assert_eq!(got, vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 21))]);
+        assert_eq!(
+            queries_by_name(&seen),
+            vec![
+                ("bareonly.corp.example".to_string(), vec![1, 28]),
+                ("bareonly.a".to_string(), vec![1, 28]),
+                ("bareonly".to_string(), vec![1, 28]),
+            ],
+            "按 search 顺序逐个尝试（NXDOMAIN 后继续），最后回退到裸名"
+        );
+    }
+
+    /// Round 21 extra：带根点的名字不追加搜索域；未配置搜索域时行为不变。
+    #[tokio::test]
+    async fn 带根点主机名不追加搜索域且空配置只查裸名() {
+        let (dns_addr, seen) =
+            spawn_named_mock_dns(mock_answers(&[("rooted", "198.51.100.31")])).await;
+        let cfg = SearchConfig::from_resolv_conf("search a\n");
+        let hosts = TempHostsFile::new("rooted", "");
+
+        let got =
+            resolve_via_with_hosts(&dns_addr.to_string(), "rooted.", Some(hosts.path()), &cfg)
+                .await
+                .unwrap();
+        assert_eq!(got, vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 31))]);
+        assert_eq!(
+            queries_by_name(&seen),
+            vec![("rooted".to_string(), vec![1, 28])],
+            "带根点的主机名只查自身，不追加 search 后缀"
+        );
+
+        let (dns_addr2, seen2) =
+            spawn_named_mock_dns(mock_answers(&[("plain", "198.51.100.32")])).await;
+        let got = resolve_via_with_hosts(
+            &dns_addr2.to_string(),
+            "plain",
+            Some(hosts.path()),
+            &SearchConfig::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(got, vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 32))]);
+        assert_eq!(
+            queries_by_name(&seen2),
+            vec![("plain".to_string(), vec![1, 28])],
+            "没有 search 配置时只查裸名"
+        );
+    }
+
+    /// Round 21 extra：`ndots` 决定带点名字先查裸名还是先追加搜索域。
+    #[tokio::test]
+    async fn ndots_控制带点名字的查询顺序() {
+        let hosts = TempHostsFile::new("ndots", "");
+
+        // 默认 ndots=1：host.sub 已算“绝对名”，先查裸名并命中。
+        let (dns_addr, seen) = spawn_named_mock_dns(mock_answers(&[
+            ("host.sub", "198.51.100.41"),
+            ("host.sub.a", "198.51.100.42"),
+        ]))
+        .await;
+        let got = resolve_via_with_hosts(
+            &dns_addr.to_string(),
+            "host.sub",
+            Some(hosts.path()),
+            &SearchConfig::from_resolv_conf("search a\n"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(got, vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 41))]);
+        assert_eq!(
+            queries_by_name(&seen),
+            vec![("host.sub".to_string(), vec![1, 28])],
+            "ndots 默认 1 时带点名字先查裸名"
+        );
+
+        // ndots=2：host.sub 只有一个点，先追加搜索域并命中。
+        let (dns_addr2, seen2) = spawn_named_mock_dns(mock_answers(&[
+            ("host.sub", "198.51.100.41"),
+            ("host.sub.a", "198.51.100.42"),
+        ]))
+        .await;
+        let got = resolve_via_with_hosts(
+            &dns_addr2.to_string(),
+            "host.sub",
+            Some(hosts.path()),
+            &SearchConfig::from_resolv_conf("search a\noptions ndots:2\n"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(got, vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 42))]);
+        assert_eq!(
+            queries_by_name(&seen2),
+            vec![("host.sub.a".to_string(), vec![1, 28])],
+            "ndots=2 时一个点的名字先查搜索域"
+        );
+    }
+
+    /// Round 21 extra：hosts 仍是原始名字的精确匹配、优先于搜索域 DNS；
+    /// hosts 里的 FQDN 不会让短名提前命中，短名仍会按搜索域展开。
+    #[tokio::test]
+    async fn 搜索域展开发生在_hosts_精确未命中之后() {
+        let hosts = TempHostsFile::new("search-hosts-exact", "203.0.113.50 serveralias.a\n");
+        let (dns_addr, _seen) =
+            spawn_named_mock_dns(mock_answers(&[("serveralias.a", "198.51.100.51")])).await;
+        let got = resolve_via_with_hosts(
+            &dns_addr.to_string(),
+            "serveralias",
+            Some(hosts.path()),
+            &SearchConfig::from_resolv_conf("search a\n"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            got,
+            vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 51))],
+            "hosts 只有 FQDN 条目时，短名仍要按搜索域查询 DNS"
+        );
+
+        let hosts2 = TempHostsFile::new("search-hosts-hit", "203.0.113.52 serveralias\n");
+        let (dns_addr2, seen2) =
+            spawn_named_mock_dns(mock_answers(&[("serveralias.a", "198.51.100.51")])).await;
+        let got = resolve_via_with_hosts(
+            &dns_addr2.to_string(),
+            "serveralias",
+            Some(hosts2.path()),
+            &SearchConfig::from_resolv_conf("search a\n"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            got,
+            vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 52))],
+            "hosts 里精确有短名时仍优先于搜索域 DNS"
+        );
+        assert!(
+            seen2.lock().unwrap().is_empty(),
+            "hosts 精确命中后不应再查自定义 DNS"
+        );
+    }
+
+    /// Round 21 extra：读取临时 resolv.conf 文件；文件缺失时回退主机名默认搜索域。
+    #[cfg(unix)]
+    #[test]
+    fn 从_resolv_conf_文件读取搜索域并回退主机名() {
+        let resolv = TempHostsFile::new("resolv", "search file.example a\noptions ndots:3\n");
+        let cfg = SearchConfig::from_resolv_conf_file(resolv.path(), Some("host.hostname.example"));
+        assert_eq!(cfg.search, vec!["file.example.", "a."]);
+        assert_eq!(cfg.ndots, 3);
+
+        let missing = std::env::temp_dir().join(format!(
+            "nfrp-dns-resolv-missing-{}.conf",
+            std::process::id()
+        ));
+        let fallback = SearchConfig::from_resolv_conf_file(&missing, Some("host.hostname.example"));
+        assert_eq!(
+            fallback.search,
+            vec!["hostname.example."],
+            "resolv.conf 不可读时回退到主机名推导的默认搜索域"
+        );
+        assert_eq!(fallback.ndots, 1);
+    }
+
+    /// Round 21 extra：真实 `/etc/resolv.conf` 带 search 的 Unix 环境（如
+    /// WSL2 的 `search a`）下，公开入口 `resolve_via` 必须能解析只在搜索域
+    /// 下存在的短名。没有搜索域的机器 / Windows 自动跳过。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn 系统_resolv_conf_的搜索域在公开入口生效() {
+        let system = SearchConfig::from_system();
+        let Some(suffix) = system.search.first() else {
+            return;
+        };
+        let suffix = suffix.trim_end_matches('.');
+        let short = format!("nfrp-search-probe-{}", std::process::id());
+        let fqdn = format!("{short}.{suffix}");
+        let (dns_addr, seen) =
+            spawn_named_mock_dns(mock_answers(&[(fqdn.as_str(), "198.51.100.61")])).await;
+
+        let got = resolve_via(&dns_addr.to_string(), &short).await.unwrap();
+        assert_eq!(got, vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 61))]);
+        let queried = seen.lock().unwrap().clone();
+        assert!(
+            queried.iter().any(|(name, _)| name == &fqdn),
+            "应查询搜索域展开后的候选名 {fqdn}，实际：{queried:?}"
+        );
+        if system.ndots > 0 {
+            assert!(
+                queried.iter().all(|(name, _)| name == &fqdn),
+                "默认 ndots 下应先命中搜索域候选名，实际：{queried:?}"
+            );
+        }
     }
 }
