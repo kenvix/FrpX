@@ -1712,7 +1712,7 @@ fn client_config() -> Result<quinn::ClientConfig> {
             Ok(HandshakeSignatureValid::assertion())
         }
         fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-            rustls::crypto::ring::default_provider()
+            common_crypto_provider()
                 .signature_verification_algorithms
                 .supported_schemes()
         }

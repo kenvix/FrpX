@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::crypto::ring;
+use rustls::crypto::aws_lc_rs;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, SignatureScheme};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
@@ -49,8 +49,12 @@ const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 static SERVER_TLS_CONFIG: RwLock<Option<Arc<rustls::ServerConfig>>> = RwLock::new(None);
 
 /// 进程共用的 rustls 加密后端（QUIC 直连也要用同一个 provider）。
+///
+/// 用 aws-lc-rs 而不是 ring：官方 frp 的 Go `crypto/tls` 支持 P-521 ECDSA
+/// 服务端私钥、证书和 CA 签名；rustls 的 ring provider 只支持 P-256/P-384
+/// （`ring` 也缺 P-521 验签），而 aws-lc-rs 的 provider 三者都支持。
 pub fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
-    Arc::new(ring::default_provider())
+    Arc::new(aws_lc_rs::default_provider())
 }
 
 /// 生成自签名证书并构造服务端 TLS 配置。
@@ -771,17 +775,13 @@ impl ServerCertVerifier for SkipServerVerification {
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        vec![
-            SignatureScheme::ECDSA_NISTP256_SHA256,
-            SignatureScheme::ECDSA_NISTP384_SHA384,
-            SignatureScheme::ED25519,
-            SignatureScheme::RSA_PSS_SHA256,
-            SignatureScheme::RSA_PSS_SHA384,
-            SignatureScheme::RSA_PSS_SHA512,
-            SignatureScheme::RSA_PKCS1_SHA256,
-            SignatureScheme::RSA_PKCS1_SHA384,
-            SignatureScheme::RSA_PKCS1_SHA512,
-        ]
+        // 跳过校验只跳过"证书链/主机名"，握手签名仍由 rustls 用下面列出的
+        // scheme 校验。直接采用 provider 的完整列表，而不是手写子集：
+        // 这样 P-521（ECDSA_NISTP521_SHA512）等服务端证书签名算法才不会
+        // 被 ClientHello 漏掉（否则 Go 服务端会回 HandshakeFailure）。
+        crypto_provider()
+            .signature_verification_algorithms
+            .supported_schemes()
     }
 
     fn requires_raw_public_keys(&self) -> bool {
