@@ -35,18 +35,14 @@ use anyhow::{Context, Result};
 use nfrp_common::auth::oidc::TokenSource;
 use nfrp_common::config::ClientConfig;
 use nfrp_common::vnet::{
-    encode_frame_into, open_tun, read_json_line, FrameCursor, Subnet, Tun, VnetRegister,
-    VnetRegisterResp, MAX_IP_PACKET,
+    encode_frame_into, open_tun, platform_tun_name, read_json_line, FrameCursor, Subnet, Tun,
+    VnetRegister, VnetRegisterResp, MAX_IP_PACKET,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 use tracing::{debug, error, info, warn};
 
 use crate::current_credential;
-
-/// 虚拟网卡名模板。`%d` 交给内核挑号（`nfrp0`、`nfrp1`…），
-/// 免得与用户自己建的 `tun0` 撞名。
-const TUN_NAME: &str = "nfrp%d";
 
 /// 注册响应的行上限。
 const MAX_RESP_LINE: usize = 8 * 1024;
@@ -206,7 +202,7 @@ async fn session(
     if !resp.ok {
         anyhow::bail!("VirtualNet 注册被拒绝：{}", resp.error);
     }
-    let ip: std::net::Ipv4Addr = resp
+    let ip: std::net::IpAddr = resp
         .address
         .parse()
         .with_context(|| format!("服务端返回的地址无法解析：{:?}", resp.address))?;
@@ -220,9 +216,13 @@ async fn session(
         None => {
             let gw = resp.gateway.clone();
             let spec_for_open = spec.clone();
+            // Linux：内核展开 `nfrp%d` 模板挑号；Windows：Wintun 不展开 %d，
+            // 每次建卡都生成 `nfrp-<pid>-<seq>-<rand>` 的唯一适配器名，否则
+            // 同一台机器上的多个 VNet 客户端会撞进同一个适配器。
+            let tun_name = platform_tun_name();
             // Windows 的建卡/配地址会同步跑 PowerShell；别占住 Tokio worker。
             let dev = tokio::task::spawn_blocking(move || {
-                open_tun(TUN_NAME, mtu, Some(&spec_for_open), None)
+                open_tun(&tun_name, mtu, Some(&spec_for_open), None)
             })
             .await
             .context("创建虚拟网卡任务异常结束")?
@@ -282,11 +282,14 @@ async fn connect_vnet_server(cfg: &ClientConfig, server: &str) -> Result<TcpStre
     if addrs.is_empty() {
         anyhow::bail!("解析 VirtualNet 服务端地址 {server} 没有返回任何地址");
     }
-    // 与普通控制连接同一口径：`dialServerTimeout = 0` 表示不设总超时。
+    // 与普通控制连接同一口径：`dialServerTimeout = 0` 表示不设总超时；
+    // 负值与官方 Go `net.Dialer.Timeout < 0` 一致 —— deadline 立即到期。
     let deadline = if cfg.dial_server_timeout == 0 {
         None
+    } else if cfg.dial_server_timeout < 0 {
+        Some(tokio::time::Instant::now())
     } else {
-        Some(tokio::time::Instant::now() + Duration::from_secs(cfg.dial_server_timeout))
+        Some(tokio::time::Instant::now() + Duration::from_secs(cfg.dial_server_timeout as u64))
     };
     let stream = nfrp_common::httpc::connect_happy_eyeballs(&addrs, deadline)
         .await
@@ -555,7 +558,7 @@ mod tests {
     fn 永久性_tun_创建失败可被识别() {
         let wintun = anyhow::anyhow!(
             "创建虚拟网卡失败（需要 root 或 CAP_NET_ADMIN）：\
-             创建 Wintun 适配器 [nfrp%d] 被拒绝（拒绝访问）"
+             创建 Wintun 适配器 [nfrp-1234-0-9f8e7d6c5b4a] 被拒绝（拒绝访问）"
         );
         assert!(
             is_permanent_tun_setup_failure(&wintun),

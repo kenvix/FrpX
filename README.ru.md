@@ -167,7 +167,7 @@ httpsUrlPrefixes = ["https://+:443/"]  # нужна существующая SSL
 
 - Без списков префиксы выводятся из `vhostHTTPPort` / `vhostHTTPSPort` и действующего адреса
   привязки (`proxyBindAddr`, иначе `bindAddr`). `127.0.0.1` остаётся loopback, `0.0.0.0` даёт `+`.
-  HTTPS автоматически берётся только при наличии SSL-привязки для этого порта.
+  HTTPS автоматически перехватывается только если SSL-привязка HTTP.sys покрывает **все выведенные хосты-префиксы**; иначе остаётся raw SNI listener.
 - Сертификаты HTTPS импортируются в `LocalMachine\My` и привязываются через `netsh http add sslcert`.
   Для wildcard `+` без прав администратора нужен URL ACL. NFrp не пишет в хранилище сертификатов и Root store.
   ```powershell
@@ -224,10 +224,7 @@ httpsUrlPrefixes = ["https://+:443/"]  # нужна существующая SSL
 - Из панели можно добавлять и удалять прокси, отключать клиентов — без правки конфигурации и перезапуска
 - Dashboard API v2 (`/api/v2/*`): единый формат ошибок, постраничная выдача, стабильная сортировка; поведение эндпоинтов v1 не изменилось
 - Локальный веб-интерфейс / API клиента (`[webServer] port = 7400`): просмотр туннелей / соединений / трафика, а также добавление и удаление прокси
-- Профилирование CPU: при `pprofEnable = true` и панель сервера, и локальный веб-интерфейс клиента отдают
-  `GET /debug/pprof/profile?seconds=N` (по умолчанию 10 с, максимум 60 с); protobuf возвращается
-  только на 64-битных Unix, на Windows / Android / 32-бит ARM / MIPS — явный 501 (Rust `pprof`
-  требует perf-сигналы / `ucontext_t`, а `Profiler::is_blocklisted` не определён на 32-битных целях)
+- Профилирование CPU: при `pprofEnable = true` панель сервера и локальный веб-интерфейс клиента отдают Go-совместимые эндпоинты `/debug/pprof/*`. `profile` по умолчанию **30 с**, лимита 60 с нет; на 64-битных Unix x86_64/aarch64 используется нативная выборка, на остальных платформах (включая Windows) возвращается структурно валидный синтетический pprof (200). `trace` отвечает 501; `heap` / `allocs` / `goroutine` / `block` / `mutex` / `threadcreate` возвращают синтетический pprof. pprof у `webServer` анонимный, у `metricsServer` нужен Basic Auth.
 - SSH-шлюз туннелей (`sshTunnelGateway`): в сервер встроен SSH-сервер, поэтому `ssh -R` из OpenSSH
   может напрямую регистрировать прокси `tcp` / `http` / `https` / `tcpmux` / `stcp`, а плоскость
   данных использует обычные рабочие соединения; если `authorizedKeysFile` не пуст, принимаются только
@@ -306,7 +303,7 @@ quic = true
 
 ### Качество инженерии
 
-2531 автоматических тестов, включая рукопожатие на реальном стеке QUIC,
+2717 автоматических тестов, включая рукопожатие на реальном стеке QUIC,
 сквозную интеграцию и регрессии расшифровки на шифртексте, снятом с
 официальных frpc/frps; `cargo audit` не находит уязвимостей, но сообщает одно
 допустимое предупреждение unmaintained (chrono 0.4.45, исправленной версии нет;
@@ -450,7 +447,7 @@ NFrp работает на любой стороне официального fr
 |---|---|---|
 | Панель слушает не loopback и нет `dashboard_user` | Отказ запуска | Задать учётные данные / `bind_addr = "127.0.0.1"` / явно указать `allow_insecure_dashboard = true` |
 | Клиентский `[webServer]` слушает не loopback без учётных данных | Отказ запуска | Аварийный переключатель: `allowInsecureRemote = true` |
-| Эндпоинты записи локального интерфейса | Нужен заголовок `X-Nfrp-Client: 1` | Добавить его в скрипты, вызывающие запись |
+| Эндпоинты записи локального интерфейса | Для запросов из браузера нужен `X-Nfrp-Client: 1`; официальные CLI/SDK с Basic Auth без браузерных заголовков могут его не передавать | Добавить в браузерные/JS-клиенты; официальным CLI/SDK не требуется |
 | Пустой token при **явной** привязке к внешнему адресу | Отказ запуска | Задать token / привязать к loopback / явно указать `allow_insecure_no_auth = true` |
 | Опечатки в ключах `[acl]` | Теперь ошибка (раньше молча игнорировались) | Исправить написание |
 
@@ -539,13 +536,25 @@ NFrp работает на любой стороне официального fr
 - В примерах конфигурации по умолчанию **нет** прокси; раскомментируйте нужное.
   SSH больше не публикуется по умолчанию.
 
+## Round 28: соответствие официальному frp v0.72.1
+
+Round 28 закрыл оставшиеся различия в HTTP, admin API, числовой конфигурации, OIDC, VirtualNet и плагинах. Если не указано иное, поведение закреплено тестами.
+
+- **h2c (открытый HTTP/2)**: raw vhost-listener'ы (и raw HTTP-vhost mux на основном порту) принимают prior-knowledge `PRI * HTTP/2.0...` и делят порт с HTTP/1.1. Лимиты — значения Go HTTP/2 по умолчанию: 250 потоков, список заголовков 64 KiB, handshake 10 с. `Upgrade: h2c` не реализован (как и в upstream). h2 `CONNECT` и RFC 8441 WebSocket — расширения NFrp (официальный frps отвечает 500 / PROTOCOL_ERROR). HTTP/2 в HTTP.sys работает только через TLS; на Windows HTTP.sys по умолчанию занимает `vhostHTTPPort`, поэтому для h2c задайте `[httpSys] enable = false` или используйте raw-порт.
+- **HTTP.sys**: префикс `https://` сначала завершает TLS, поэтому принимает только `wss` / `http-upgrade-tls`; открытые `websocket` / `http-upgrade` соответствуют только `http://`. Полностью прочитанные fixed/chunked POST/PUT сохраняют keep-alive; некорректные заголовки/фрейминг ответа upstream отклоняются fail closed; POST без body и без `Content-Length` по-прежнему получает 411 от HTTP.sys (добавьте `Content-Length: 0`). Автоперехват HTTPS требует SSL-привязки, покрывающей все выведенные хосты-префиксы. Ctrl+C до 5 с дренирует запросы raw TCP/vhost и HTTP.sys (best-effort; официальный frp не дренирует); гонка завершения yamux пока не устранена.
+- **Vhost HTTP**: `X-Forwarded-For` дописывает peer; `X-Forwarded-Host` / `X-Forwarded-Proto` перезаписываются исходными Host/scheme; `Forwarded` удаляется; `X-Real-IP` передаётся только от клиента (автоматически не добавляется). `hostHeaderRewrite` меняет `Host` после снятия `X-Forwarded-Host`. `OPTIONS *` отвечает 200 до маршрутизации/аутентификации. 401/407 используют realm `Restricted`, текстовое тело как в Go и сохраняют keep-alive. Автоматический gzip-nego/decode соответствует Go (HEAD/Range не добавляют `Accept-Encoding`). Версия status-line ответа нормализуется под версию запроса (1.0 или 1.1); CL+TE в ответах принимается (TE главнее, CL удаляется), одинаковые CL схлопываются, 204/304 подавляют CL. CL+TE в запросах остаётся строгим.
+- **pprof и статика**: `/debug/pprof/profile` по умолчанию 30 с, лимита 60 с нет. `profile` — нативная выборка на 64-битных Unix x86_64/aarch64; на остальных платформах (включая Windows) возвращается структурно валидный синтетический pprof (200). `trace` честно отвечает 501. `heap` / `allocs` / `goroutine` / `block` / `mutex` / `threadcreate` возвращают валидный синтетический pprof. pprof у `webServer` анонимный; у `metricsServer` нужен его Basic Auth. `assetsDir` у `webServer` сервера и клиента использует официальную схему (`/` → 301 `/static/`, файлы в `/static/*`), только GET (HEAD 405), с защитой от traversal/символических ссылок; отсутствующие пути — 404.
+- **Клиентский admin API и CLI**: `GET /api/status` по умолчанию отдаёт официальную map `{proxyType: [...]}`; богатое состояние NFrp — через `?format=nfrp`. Запись из браузера требует loopback `Origin` и `X-Nfrp-Client: 1`; официальные CLI/SDK с Basic Auth без браузерных заголовков могут его не передавать. `--api-timeout` принимает Go duration для `status` / `stop` / `reload`. Ошибки использования — код 1, `--help` / `-v` — 0; `nfrp-client nathole` печатает help и выходит с 0. Локальный вебсервер ограничен 128 одновременными соединениями и 10 с на чтение всего запроса. Файл `[store]` — официальный JSON frpc (`proxies` + `visitors`, camelCase `localIP` / `localPort`), с `.bak` перед миграцией/перезаписью; поддерживаются `/api/store/proxies*` и `/api/store/visitors*`.
+- **Числовые поля**: поля Go `int64` принимают отрицательные значения при parse/verify и сохраняют семантику upstream во время работы (QUIC-поля так же); integral floats вроде `7000.0` / `1e3` принимаются, `7000.5` отклоняется. `serverPort` — `int64`: `-1`, `65536` и т. п. проходят verify и падают при dial; `0` превращается в 7000. `remotePort` остаётся `u16` с ранней проверкой (`-1` отклоняется при parse/verify). `nfrp-server verify` без `-c` печатает “the configuration file is not specified” и выходит с 0; `verify -c` игнорирует лишние config-флаги, как официальный.
+- **OIDC / VirtualNet / плагины**: на Windows читаются оба хранилища ROOT — CurrentUser и LocalMachine; `useSystemCa` использует тот же загрузчик. В OIDC `trustedCaFile` заменяет системные корни (семантика upstream). Официальный OIDC-клиент frpc сохраняет свои wire-имена прокси (без subject-префикса); клиенты NFrp — с subject-namespace. VirtualNet поддерживает IPv4 и IPv6 (`virtualNet.address = "fd00::2/64"`, `[vnet] network = "fd00::/64"`, ICMPv6/ND); имена Wintun — `nfrp-<pid>-<seq>-<rand>`; visitor `virtual_net` идёт через `vnet_port`, а не stcp. Собственная control-плоскость VirtualNet **несовместима с официальным frp** (формат кадров тот же, канал управления другой). `https2http` / `https2https` по умолчанию предлагают ALPN `h2` + `http/1.1`; `enableHTTP2 = false` оставляет только `http/1.1`; несовпадение SNI/Host даёт 421. `static_file` соответствует официальным prefix/GET-only с Range, If-Modified-Since и 404; `http_proxy` — HTTP/1.1 с CONNECT. KCP использует FEC kcp-go 10+3 и TLS при `tls.enable=true` с первым байтом `0x17`, совместим с официальными пирами. QUIC при `tls.enable=false` игнорирует CA/сертификат/`useSystemCa` и работает с insecure-skip-verify без клиентского сертификата (QUIC остаётся зашифрованным).
+
 ## Гарантии качества
 
 <!-- test-ignored: windows=16 linux=13 -->
 ```bash
 cargo fmt --all -- --check                              # форматирование
 cargo clippy --workspace --all-targets -- -D warnings   # статический анализ, 0 предупреждений
-cargo test --workspace                                  # 2531 пройдено / 0 провалено / 16 ignored (Windows) / 13 (Linux)
+cargo test --workspace                                  # 2717 пройдено / 0 провалено / 16 ignored (Windows) / 13 (Linux)
 ```
 
 Число ignored зависит от платформы: в Windows 16 (3 теста Wintun, которым нужны
@@ -622,8 +631,14 @@ docker run --rm -p 17000:17000 -p 17002:17002/udp \
   адаптером и двусторонним ping, помеченные `#[ignore]`, которые нужно запускать вручную с правами
   администратора; пути ошибок при отсутствии DLL и при отказе в доступе проверены в сессии без
   повышенных прав, но сама плоскость данных на реальном оборудовании в этом раунде не перепроверялась);
-  macOS не реализован — выдаётся явная ошибка, а не тихий отказ
-- Соответствие полям конфигурации официальной версии **v0.72.1** (полная матрица полей/поведения: [run/ROUND24-FEATURE-MATRIX.md](run/ROUND24-FEATURE-MATRIX.md)):
+  macOS не реализован — выдаётся явная ошибка, а не тихий отказ. Поддерживаются
+  IPv4 и IPv6 (`virtualNet.address = "fd00::2/64"`, `[vnet] network = "fd00::/64"`;
+  шлюз IPv6 `::1`, ответы на ICMPv6 echo и Neighbor Discovery). Имена адаптеров
+  Wintun уникальны: `nfrp-<pid>-<seq>-<rand>`. Visitor-плагин `virtual_net`
+  обрабатывается нативным VirtualNet через `vnet_port`, а не stcp. Собственная control-плоскость
+  VirtualNet **несовместима с официальным frp** (формат кадров одинаков, канал
+  управления разный), поэтому обе стороны должны быть NFrp.
+- Соответствие полям конфигурации официальной версии **v0.72.1** (снимок Round 24: [run/ROUND24-FEATURE-MATRIX.md](run/ROUND24-FEATURE-MATRIX.md); позднейшие изменения — в разделе Round 28 выше):
 
   **Добавления v0.72.1**: `metricsServer` на frps и frpc, `transport.tls.useSystemCa` (системные корни, при необходимости вместе с `trustedCaFile`), `transport.wireProtocol = "v2"`, `virtualNet` и плагин посетителя `virtual_net`, `featureGates`.
 
@@ -635,8 +650,8 @@ docker run --rm -p 17000:17000 -p 17002:17002/udp \
   AES-128-CFB + snappy-поток; проходят модульные тесты и двусторонний обмен в памяти; совместного e2e
   с официальным frpc пока нет), `proxyURL` (исходящий прокси HTTP CONNECT / SOCKS5),
   `dnsServer` (запросы A/AAAA через собственный UDP DNS), `natHoleStunServer` (обнаружение публичного
-  отображения по RFC 5389), `pprofEnable` (профиль CPU только на 64-битных Unix, явный 501 на Windows / Android / 32-бит ARM / MIPS),
-  `assetsDir` (каталог статических ресурсов панели), `natholeAnalysisDataReserveHours`
+  отображения по RFC 5389), `pprofEnable` (Go-совместимый pprof: по умолчанию 30 с, на Windows синтетический pprof, trace 501),
+  `assetsDir` (официальная схема `/static/`, только GET), `natholeAnalysisDataReserveHours`
   (срок хранения записей анализа NatHole, 0 — не хранить), `httpPlugins` (серверные обратные вызовы
   входа / прокси / рабочих соединений), `sshTunnelGateway` (SSH-шлюз туннелей для `ssh -R` из OpenSSH).
 

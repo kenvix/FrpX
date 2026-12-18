@@ -473,6 +473,14 @@ pub struct Registry {
     token_claims: Mutex<HashMap<ConnectionId, Vec<Weak<ClientState>>>>,
     /// 官方管理 API 的客户端记录（含离线保留项；ClientState 回收后仍保留）。
     official_clients: Mutex<OfficialClientTable>,
+    /// 优雅关闭协调器（仅 `serve_on_with*` 启动时安装）。
+    ///
+    /// 各数据面 accept 循环（TCP 代理 / vhost / QUIC）是在控制会话运行期
+    /// 才 spawn 的，拿不到 `serve_on_with` 的局部变量；通过 `Registry` 读它
+    /// 才能 `select!` 关闭通知 / 登记在途连接。直接调用 `register_proxy`、
+    /// `run_vhost` 等（不经过 `serve_on_with`）的测试看到的是 `None`，行为
+    /// 与引入优雅关闭之前完全一致。
+    shutdown: Mutex<Option<Arc<crate::serve::Shutdown>>>,
 }
 
 /// 一个暂停中、等待客户端续传的会话。
@@ -516,6 +524,28 @@ impl Registry {
             suspended: Mutex::new(HashMap::new()),
             token_claims: Mutex::new(HashMap::new()),
             official_clients: Mutex::new(OfficialClientTable::default()),
+            shutdown: Mutex::new(None),
+        }
+    }
+
+    /// 安装 / 清除优雅关闭协调器（`serve_on_with*` 生命周期内有效）。
+    pub(crate) fn set_shutdown(&self, shutdown: Option<Arc<crate::serve::Shutdown>>) {
+        *self.shutdown.lock().unwrap_or_else(|e| e.into_inner()) = shutdown;
+    }
+
+    /// 当前优雅关闭协调器；未经过 `serve_on_with*` 启动时为 `None`。
+    pub(crate) fn shutdown(&self) -> Option<Arc<crate::serve::Shutdown>> {
+        self.shutdown
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// 清除协调器，但只在它仍是当前安装的那一个时（避免误清后续安装的）。
+    pub(crate) fn clear_shutdown(&self, shutdown: &Arc<crate::serve::Shutdown>) {
+        let mut g = self.shutdown.lock().unwrap_or_else(|e| e.into_inner());
+        if g.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, shutdown)) {
+            *g = None;
         }
     }
 

@@ -116,6 +116,21 @@ fn hide_window(cmd: &mut Command) {
 #[cfg(not(windows))]
 fn hide_window(_cmd: &mut Command) {}
 
+/// 清掉子进程继承的代理环境变量（官方 frpc 默认把 `http_proxy` 当
+/// `transport.proxyURL`；测试要测直连 loopback 的 WS/TLS 互操作）。
+fn clear_proxy_env(cmd: &mut Command) {
+    for key in [
+        "http_proxy",
+        "HTTP_PROXY",
+        "https_proxy",
+        "HTTPS_PROXY",
+        "all_proxy",
+        "ALL_PROXY",
+    ] {
+        cmd.env_remove(key);
+    }
+}
+
 struct KillOnDrop(Child);
 
 impl Drop for KillOnDrop {
@@ -179,6 +194,7 @@ fn run_case(
         .stdout(Stdio::from(fs::File::create(&srv_out).unwrap()))
         .stderr(Stdio::from(fs::File::create(&srv_err).unwrap()));
     hide_window(&mut srv_cmd);
+    clear_proxy_env(&mut srv_cmd);
     let _srv = KillOnDrop(srv_cmd.spawn().expect("启动服务端"));
     // 给服务端一点 bind 时间；客户端同时设了 loginFailExit=false，早到会重试。
     std::thread::sleep(Duration::from_millis(300));
@@ -190,6 +206,7 @@ fn run_case(
         .stdout(Stdio::from(fs::File::create(&cli_out).unwrap()))
         .stderr(Stdio::from(fs::File::create(&cli_err).unwrap()));
     hide_window(&mut cli_cmd);
+    clear_proxy_env(&mut cli_cmd);
     let _cli = KillOnDrop(cli_cmd.spawn().expect("启动客户端"));
 
     let deadline = Instant::now() + Duration::from_secs(20);

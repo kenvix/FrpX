@@ -166,7 +166,7 @@ httpsUrlPrefixes = ["https://+:443/"]  # 既存の HTTP.sys SSL バインディ�
 
 - プレフィックス省略時は `vhostHTTPPort` / `vhostHTTPSPort` と実効バインドアドレス
   （`proxyBindAddr`、未設定なら `bindAddr`）から導出します。`127.0.0.1` はループバックのみ、
-  `0.0.0.0` は `+`。HTTPS は既に SSL バインディングがあるポートだけ自動で引き受けます。
+  `0.0.0.0` は `+`。HTTPS は HTTP.sys の SSL バインディングが**導出されるすべてのプレフィックス host**をカバーする場合のみ自動で引き受け、それ以外は raw SNI listener を残します。
 - HTTPS は `LocalMachine\My` へ証明書を入れ、`netsh http add sslcert` でバインドします。
   非管理者のワイルドカード `+` には URL ACL が必要です。NFrp は証明書ストアや Root ストアを書きません。
   ```powershell
@@ -222,10 +222,7 @@ httpsUrlPrefixes = ["https://+:443/"]  # 既存の HTTP.sys SSL バインディ�
 - ダッシュボードからプロキシの追加 / 削除、クライアントの切断が可能。設定編集や再起動は不要
 - Dashboard API v2（`/api/v2/*`）: 統一されたエラーエンベロープ、ページネーション、安定した並び順。v1 エンドポイントの挙動は不変
 - クライアントのローカル Web UI / API（`[webServer] port = 7400`）: トンネル / 接続 / トラフィックの確認と、プロキシの追加 / 削除
-- CPU プロファイル: `pprofEnable = true` にすると、サーバーのダッシュボードとクライアントのローカル Web の両方が
-  `GET /debug/pprof/profile?seconds=N` を提供（既定 10 秒、上限 60 秒）。64 ビット Unix のみ
-  protobuf を返し、Windows / Android / 32 ビット ARM / MIPS では明示的に 501（Rust の `pprof` は
-  perf シグナル / `ucontext_t` を必要とし、`Profiler::is_blocklisted` は 32 ビット対象では未定義）
+- CPU プロファイル: `pprofEnable = true` にすると、サーバーのダッシュボードとクライアントのローカル Web の両方が Go 互換の `/debug/pprof/*` を提供します。`profile` の既定は **30 秒**、60 秒上限なし。64 ビット Unix x86_64/aarch64 はネイティブサンプリング、その他（Windows を含む）は構造的に妥当な合成 pprof（200）。`trace` は 501。`heap` / `allocs` / `goroutine` / `block` / `mutex` / `threadcreate` は合成 pprof を返します。`webServer` の pprof は匿名、`metricsServer` の pprof は Basic Auth が必要です。
 - SSH トンネルゲートウェイ（`sshTunnelGateway`）: サーバーに SSH サーバーを内蔵し、OpenSSH の
   `ssh -R` で `tcp` / `http` / `https` / `tcpmux` / `stcp` プロキシを直接登録できる。データプレーンは
   通常の作業接続を再利用。`authorizedKeysFile` が空でなければそのファイル内の公開鍵のみを受け付け、
@@ -300,7 +297,7 @@ wire format は 0.6.x とバイト単位で同一になります。
 
 ### エンジニアリング品質
 
-自動テスト 2531 件を通過。実際の QUIC スタックのハンドシェイク、エンドツーエンド
+自動テスト 2717 件を通過。実際の QUIC スタックのハンドシェイク、エンドツーエンド
 統合、公式 frpc/frps から取得した暗号文に対する復号回帰を含みます。
 `cargo audit` の脆弱性検出はゼロ、許容している unmaintained 警告が 1 件
 （chrono 0.4.45、修正版なし。詳細は QUALITY.md）。CI リリース成果物には
@@ -439,7 +436,7 @@ wire magic とバージョン文字列、パッケージ内の `frps` / `frpc` �
 |---|---|---|
 | ダッシュボードを非ループバックにバインドし `dashboard_user` なし | 起動を拒否 | 資格情報を設定 / `bind_addr = "127.0.0.1"` / 明示的に `allow_insecure_dashboard = true` |
 | クライアント `[webServer]` を非ループバックにバインドし資格情報なし | 起動を拒否 | 緊急回避: `allowInsecureRemote = true` |
-| ローカル UI の書き込みエンドポイント | `X-Nfrp-Client: 1` ヘッダーが必要 | 書き込みを呼ぶスクリプトに追加 |
+| ローカル UI の書き込みエンドポイント | ブラウザ由来の書き込みは `X-Nfrp-Client: 1` が必要。ブラウザヘッダーのない Basic Auth の公式 CLI/SDK は省略可能 | ブラウザ / JS クライアントには追加、公式 CLI/SDK は不要 |
 | 空 token で**明示的に**外部バインド | 起動を拒否 | token を設定 / ループバックにバインド / 明示的に `allow_insecure_no_auth = true` |
 | `[acl]` 内のキー名の綴り誤り | エラーになる（以前は無視されていた） | 綴りを修正 |
 
@@ -524,13 +521,25 @@ wire magic とバージョン文字列、パッケージ内の `frps` / `frpc` �
 - サンプル設定には既定でプロキシが**含まれていません**。必要な箇所のコメントを
   外してください。SSH は既定で公開されなくなりました。
 
+## Round 28 公式 frp v0.72.1 との整合メモ
+
+Round 28 で HTTP、管理 API、数値設定、OIDC、VirtualNet、プラグインの残りの差分を埋めました。以下は特記なき限りテストで固定されています。
+
+- **h2c（平文 HTTP/2）**: raw vhost リスナー（および raw 主ポートの HTTP vhost mux）は prior-knowledge `PRI * HTTP/2.0...` を受け付け、HTTP/1.1 と同一ポートで共用します。上限は Go の HTTP/2 既定値（同時ストリーム 250、ヘッダーリスト 64 KiB、ハンドシェイク 10 秒）。`Upgrade: h2c` は未実装（公式と同じ）。h2 `CONNECT` と RFC 8441 WebSocket は NFrp のスーパーセットです（公式 frps は 500 / PROTOCOL_ERROR）。HTTP.sys の HTTP/2 は TLS のみで、Windows 既定では `vhostHTTPPort` を引き受けるため、h2c には `[httpSys] enable = false` か raw ポートが必要です。
+- **HTTP.sys**: `https://` プレフィックスは TLS 終端後にマッチするので `wss` / `http-upgrade-tls` のみ。平文 `websocket` / `http-upgrade` は `http://` プレフィックスのみです。読み終えた fixed / chunked の POST/PUT は keep-alive を維持し、不正な上流レスポンスヘッダー / フレーミングは fail closed。body なし・`Content-Length` なしの POST は HTTP.sys が 411 を返すため `Content-Length: 0` を付けてください。自動 HTTPS 引き受けには導出される全プレフィックス host をカバーする SSL バインディングが必要です。Ctrl+C では raw TCP/vhost と HTTP.sys の処理中リクエストを最大 5 秒ドレインします（best-effort、公式 frp はドレインしません）。yamux の終了競合は未解決です。
+- **vhost HTTP**: `X-Forwarded-For` は peer を追記、`X-Forwarded-Host` / `X-Forwarded-Proto` は元の Host / scheme で上書き、`Forwarded` は削除、`X-Real-IP` はクライアントが送った場合のみ転送（自動追加なし）。`OPTIONS *` はルーティング / 認証前に 200。401/407 は realm `Restricted`、Go と同じ本文で keep-alive 可能。gzip の自動ネゴシエーション / 復号は Go 準拠（HEAD/Range は自動付与なし）。レスポンスの HTTP バージョンはリクエストに合わせて正規化。レスポンスの CL+TE は TE 優先・CL 削除、同値の重複 CL は統合、204/304 は CL なし。リクエストの CL+TE は厳格なままです。
+- **pprof / 静的配信**: `/debug/pprof/profile` の既定は 30 秒で 60 秒上限なし。64 ビット Unix x86_64/aarch64 はネイティブサンプリング、その他（Windows 含む）は構造的に妥当な合成 pprof を 200 で返します。`trace` は 501。heap / allocs / goroutine / block / mutex / threadcreate は合成 pprof。`webServer` の pprof は匿名、`metricsServer` は Basic Auth が必要です。`assetsDir` は公式レイアウト（`/` → 301 `/static/`、`/static/*`）、GET のみ（HEAD 405）、トラバーサル / シンボリックリンク対策、404。
+- **クライアント管理 / CLI**: `GET /api/status` は既定で公式 `{proxyType: [...]}` map、NFrp の rich state は `?format=nfrp`。ブラウザ由来の書き込みは loopback `Origin` と `X-Nfrp-Client: 1` が必要ですが、ブラウザヘッダーのない Basic Auth の公式 CLI/SDK は省略可能です。`--api-timeout` は Go duration。usage error は 1、`--help` / `-v` は 0、`nathole` は help を表示して 0。ローカル Web は同時 128 接続・リクエスト全体の読み取り 10 秒タイムアウト。`[store]` は公式 frpc JSON（`proxies` + `visitors`、camelCase `localIP` / `localPort`）、移行 / 書き換え前に `.bak`、`/api/store/proxies*` と `/api/store/visitors*` に対応。
+- **数値設定**: Go `int64` フィールドは負値をパース / verify で受け入れ、実行時は公式と同じ意味を保ちます（QUIC も同様）。`7000.0` / `1e3` などの整値 float は可、`7000.5` は不可。`serverPort` は `int64`（`-1` / `65536` は verify 通過・dial 時にエラー、`0` は 7000）。`remotePort` は従来通り `u16` の早期検証（`-1` は拒否）。`nfrp-server verify` の `-c` なしは “the configuration file is not specified” を表示して 0、`verify -c` は追加の設定 flag を無視します。
+- **OIDC / VirtualNet / プラグイン**: Windows は CurrentUser ROOT と LocalMachine ROOT の両方を読み、`useSystemCa` も同じローダーを使います。OIDC の `trustedCaFile` はシステムルートを置換。公式 frpc の OIDC クライアントは自身の wire 名を維持し（subject prefix なし）、NFrp クライアントは従来通り subject namespace です。VirtualNet は IPv4 / IPv6 対応（`fd00::2/64`、`fd00::/64`、ICMPv6 / ND）、Wintun 名は `nfrp-<pid>-<seq>-<rand>`、`virtual_net` visitor は `vnet_port` 経由で stcp ではありません。NFrp の VirtualNet 制御プレーンは公式 frp と**非互換**です。`https2http` / `https2https` は既定 ALPN `h2` + `http/1.1`、`enableHTTP2=false` で `http/1.1` のみ、SNI / Host 不一致は 421。`static_file` は公式の prefix / GET-only、Range / IMS / 404。KCP は kcp-go の 10+3 FEC と既定 TLS（`tls.enable=true` + `0x17`）で公式と相互接続可能。QUIC の `tls.enable=false` は CA / 証明書 / `useSystemCa` を無視し insecure-skip-verify・クライアント証明書なし（QUIC 自体は暗号化のまま）。
+
 ## 品質保証
 
 <!-- test-ignored: windows=16 linux=13 -->
 ```bash
 cargo fmt --all -- --check                              # フォーマット
 cargo clippy --workspace --all-targets -- -D warnings   # 静的解析、警告 0
-cargo test --workspace                                  # 2531 通過 / 0 失敗 / 16 ignored（Windows）/ 13（Linux）
+cargo test --workspace                                  # 2717 通過 / 0 失敗 / 16 ignored（Windows）/ 13（Linux）
 ```
 
 ignored の件数はプラットフォームで異なります。Windows は 16 件（管理者権限と
@@ -602,8 +611,14 @@ docker run --rm -p 17000:17000 -p 17002:17002/udp \
   リポジトリには `#[ignore]` 付きの実機アダプター / 双方向 ping のデータプレーンテストがあり、
   管理者権限で手動実行する必要がある。DLL 不在とアクセス拒否のエラー経路は非管理者セッションで
   検証済みだが、今回は実機データプレーンを再実行していない）。
-  macOS は未実装で、黙って失敗せず明確なエラーを返す
-- 公式 frp **v0.72.1** の設定フィールドとの整合状況（完全なフィールド/挙動マトリクス: [run/ROUND24-FEATURE-MATRIX.md](run/ROUND24-FEATURE-MATRIX.md)）:
+  macOS は未実装で、黙って失敗せず明確なエラーを返す。IPv4 / IPv6 の両方に
+  対応（`virtualNet.address = "fd00::2/64"`、`[vnet] network = "fd00::/64"`；IPv6 は
+  ゲートウェイ `::1`、ICMPv6 echo と Neighbor Discovery に応答）。Windows の
+  アダプター名は一意な `nfrp-<pid>-<seq>-<rand>`。`virtual_net` ビジタープラグインは
+  stcp ではなく、ネイティブ VirtualNet が `vnet_port` 経由で扱います。NFrp の
+  VirtualNet 制御プレーンは公式 frp と**非互換**（フレーム形式は同じ、制御チャネルが
+  異なる）で、両端とも NFrp が必要です。
+- 公式 frp **v0.72.1** の設定フィールドとの整合状況（Round 24 時点のスナップショット: [run/ROUND24-FEATURE-MATRIX.md](run/ROUND24-FEATURE-MATRIX.md)。その後の差分は上記 Round 28 を参照）:
 
   **v0.72.1 の追加**: frps/frpc の `metricsServer`、`transport.tls.useSystemCa`（システムルート、`trustedCaFile` と併用可）、`transport.wireProtocol = "v2"`、`virtualNet` と `virtual_net` ビジタープラグイン、`featureGates`。
 
@@ -615,8 +630,8 @@ docker run --rm -p 17000:17000 -p 17002:17002/udp \
   ストリームに合わせて実装。単体テストとメモリ上の双方向は通過。公式 frpc との組み合わせ
   e2e は未実施）、`proxyURL`（HTTP CONNECT / SOCKS5 の外向きプロキシ）、
   `dnsServer`（A/AAAA 問い合わせを独自の UDP DNS で解決）、`natHoleStunServer`（RFC 5389
-  によるパブリックマッピング検出）、`pprofEnable`（64 ビット Unix の CPU プロファイルのみ、Windows / Android / 32 ビット ARM / MIPS は明示的に 501）、
-  `assetsDir`（ダッシュボードの静的リソースディレクトリ）、`natholeAnalysisDataReserveHours`
+  によるパブリックマッピング検出）、`pprofEnable`（Go 互換 pprof。既定 30 秒、Windows などでは合成 pprof、trace は 501）、
+  `assetsDir`（公式 `/static/` レイアウト、GET のみ）、`natholeAnalysisDataReserveHours`
   （NatHole 分析記録の保持期間、0 で保持しない）、`httpPlugins`（サーバー側のログイン / プロキシ /
   作業接続コールバック）、`sshTunnelGateway`（OpenSSH `ssh -R` トンネルゲートウェイ）。
 

@@ -40,9 +40,11 @@ mod tests;
 
 pub use bridge::{bridge, spawn_bridge};
 pub use startup::{
-    ensure_protocol, limits_from, preflight, serve, serve_on, serve_on_with, serve_with,
-    ServeExtras,
+    ensure_protocol, limits_from, preflight, serve, serve_on, serve_on_with,
+    serve_on_with_shutdown, serve_with, ServeExtras,
 };
+// 优雅关闭协调器：Registry 与 ssh_gateway 通过 `crate::serve::Shutdown` 引用。
+pub(crate) use startup::{Shutdown, ShutdownGuard};
 pub use work::admit_user;
 
 // vhost（https / tcpmux）访客连接与 TCP / SUDP 等用户连接共用同一道

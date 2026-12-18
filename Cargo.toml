@@ -110,8 +110,15 @@ socket2 = { version = "0.6", features = ["all"] }
 
 anyhow = "1.0"
 bytes = "1"
+# 官方 https2http / https2https 入站 HTTP/2（ALPN h2）：用 h2 直接做服务端帧处理，
+# http 只提供 HeaderMap / StatusCode / Uri 等类型（h2 本身就依赖同一套 http 类型）。
+h2 = "0.4"
+http = "1"
 # snappy 压缩（官方 frp 的 useCompression 用的就是 Snappy framed 格式）
 snap = "1.1"
+# 官方 Go http.Transport 会自动加 `Accept-Encoding: gzip` 并透明解压；
+# 这里复用已进入依赖树/审计豁免的 miniz_oxide 做流式 inflate（不新增第三方 crate）。
+miniz_oxide = "0.8"
 # CPU profiling（官方 frps/frpc 的 pprofEnable；输出 Go pprof 兼容格式）
 pprof = { version = "0.15", default-features = false, features = ["prost-codec", "frame-pointer"] }
 clap = { version = "4.5", features = ["derive"] }

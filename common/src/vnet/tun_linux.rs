@@ -112,7 +112,8 @@ impl Drop for OwnedFd {
 impl Tun {
     /// 创建设备并**把地址配上、网卡 up**。
     ///
-    /// `addr` 形如 `100.64.0.2/24`；`name` 留空时由内核挑（`tun%d`）。
+    /// `addr` 形如 `100.64.0.2/24` 或 `fd00::2/64`；`name` 留空时由内核挑（`tun%d`）。
+    /// `ip addr add` 会按地址族自动处理 IPv4 / IPv6，并建立对应网段的直连路由。
     pub fn create(name: &str, mtu: u32, addr: Option<&str>) -> anyhow::Result<Self> {
         Self::create_with_params(name, mtu, addr, None)
     }
@@ -121,6 +122,7 @@ impl Tun {
     ///
     /// 给 `peer` 是为了让"路由表里没有的地址"自动走 TUN —— 只有这样
     /// 服务端网关之外的流量才会被抓进隧道，否则用户还得自己加路由。
+    /// `peer` 同样支持 IPv4 / IPv6（`ip addr add <addr> peer <peer>`）。
     pub fn create_with_params(
         name: &str,
         mtu: u32,

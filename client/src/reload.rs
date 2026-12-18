@@ -493,8 +493,11 @@ fn plugin_definition_json(p: &ProxyConfig) -> serde_json::Value {
                 obj.insert("keyPath".into(), Value::String(p.plugin_key_path.clone()));
             }
             if matches!(p.plugin.as_str(), "https2http" | "https2https") {
-                // 官方 `Complete()`：enableHTTP2 默认 true。
-                obj.insert("enableHTTP2".into(), Value::Bool(true));
+                // 官方 `Complete()`：enableHTTP2 默认 true；显式 false 要如实反映。
+                obj.insert(
+                    "enableHTTP2".into(),
+                    Value::Bool(p.plugin_enable_http2.unwrap_or(true)),
+                );
             }
         }
     }
@@ -799,12 +802,26 @@ pub fn plan_reload(
 /// 按官方 `FilterClientConfigurers` 口径，对 reload 后的 visitor 列表做
 /// `start` / `enabled` 过滤（`ClientConfig::load` 已经过滤过；这里再兜一层，
 /// 也让测试可以直接构造 `ClientConfig` 调本模块）。
+#[cfg(test)]
 fn effective_visitors(cfg: &ClientConfig) -> Vec<VisitorConfig> {
-    cfg.visitors
-        .iter()
+    filter_visitors(cfg, cfg.visitors.clone())
+}
+
+/// reload 时的 visitor 全集：配置里的 visitors + store 里的动态访客。
+///
+/// 与 [`desired_proxies`] 同口径：同名时配置优先（`merge_initial_visitors`），
+/// 合并完再统一套用 `start` / `enabled`（官方：`start` 在所有来源合并之后
+/// 评估）。store 里的访客若不在这里并入，`/api/reload` 一次就会把它们停掉。
+fn effective_visitors_with_store(cfg: &ClientConfig, store: &store::Store) -> Vec<VisitorConfig> {
+    let merged = store::merge_initial_visitors(&cfg.visitors, store.dynamic_visitors());
+    filter_visitors(cfg, merged)
+}
+
+fn filter_visitors(cfg: &ClientConfig, visitors: Vec<VisitorConfig>) -> Vec<VisitorConfig> {
+    visitors
+        .into_iter()
         .filter(|v| v.enabled.unwrap_or(true))
         .filter(|v| cfg.start.is_empty() || cfg.start.iter().any(|s| s == &v.name))
-        .cloned()
         .collect()
 }
 
@@ -928,7 +945,7 @@ fn apply_loaded_config(
 ) -> Result<ReloadOutcome, ReloadError> {
     let current = proxies.snapshot_with_origin();
     let desired = desired_proxies(new_cfg, &current, store);
-    let new_visitors = effective_visitors(new_cfg);
+    let new_visitors = effective_visitors_with_store(new_cfg, store);
     let plan = plan_reload(&current, &desired, current_visitors, &new_visitors);
 
     let mut outcome = ReloadOutcome {
@@ -1343,6 +1360,53 @@ mod tests {
             .map(|v| v.name)
             .collect();
         assert_eq!(eff, vec!["v-keep", "v-other"]);
+    }
+
+    /// Round 28：store 文件现在也持久化官方 visitors；reload 必须和代理一样
+    /// 把 store 里的动态访客并进当前 visitor 列表（否则一次 `/api/reload`
+    /// 就会把 store 恢复的访客停掉），同名时配置优先，合并后再套 start/enabled。
+    #[test]
+    fn effective_visitors_with_store_merges_store_and_config_wins() {
+        let dir =
+            std::env::temp_dir().join(format!("nfrp-reload-store-visitors-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cfg = ClientConfig::default();
+        cfg.store.path = dir.join("store.json").display().to_string();
+        let store = store::Store::from_config(&cfg).unwrap();
+
+        let mut shared_cfg = visitor("shared");
+        shared_cfg.secret_key = "from-config".into();
+        cfg.visitors = vec![shared_cfg];
+
+        let mut shared_store = visitor("shared");
+        shared_store.bind_port = 19001;
+        shared_store.secret_key = "from-store".into();
+        let mut only_store = visitor("only-store");
+        only_store.bind_port = 19002;
+        let mut disabled = visitor("disabled-store");
+        disabled.bind_port = 19003;
+        disabled.enabled = Some(false);
+        store.put_visitor_local(&shared_store).unwrap();
+        store.put_visitor_local(&only_store).unwrap();
+        store.put_visitor_local(&disabled).unwrap();
+
+        let eff = effective_visitors_with_store(&cfg, &store);
+        let names: Vec<&str> = eff.iter().map(|v| v.name.as_str()).collect();
+        assert_eq!(names, vec!["shared", "only-store"]);
+        assert_eq!(eff[0].secret_key, "from-config", "同名时配置优先");
+        assert_eq!(eff[1].bind_port, 19002, "store 独有的访客要恢复");
+
+        cfg.start = vec!["only-store".into()];
+        let eff = effective_visitors_with_store(&cfg, &store);
+        let names: Vec<&str> = eff.iter().map(|v| v.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["only-store"],
+            "start 白名单对 store visitor 同样生效"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

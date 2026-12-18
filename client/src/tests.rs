@@ -100,6 +100,7 @@ pub(crate) fn full_tcp_config() -> ProxyConfig {
         plugin_request_headers: [("X-Plugin".to_string(), "yes".to_string())]
             .into_iter()
             .collect(),
+        plugin_enable_http2: None,
         secret_key: "sk".into(),
         allow_users: vec!["alice".into()],
     }

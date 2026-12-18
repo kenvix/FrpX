@@ -50,6 +50,14 @@ token = "shared secret"
 <div class="callout">
 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/></svg>
 <div>
+<strong>OIDC trust and wire-name compatibility</strong>
+<p>On Windows, OIDC and <code>useSystemCa</code> load both CurrentUser ROOT and LocalMachine ROOT certificates. For OIDC, <code>trustedCaFile</code> replaces the system roots (official semantics); without it the OS roots are used. Official frpc OIDC clients keep their own proxy wire names (no subject prefix); NFrp clients retain the subject namespace. Unknown signing keys trigger a bounded JWKS refresh as in Round 27.</p>
+</div>
+</div>
+
+<div class="callout">
+<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/></svg>
+<div>
 <strong>The single source of truth for the token is <code>effective_auth()</code></strong>
 <p>The modern <code>[auth] token</code> wins, falling back to the legacy top-level <code>token</code>. Only one place in the code decides this, which avoids the historical bug of two places disagreeing.</p>
 </div>
@@ -77,7 +85,7 @@ dashboard_pwd  = "use-a-strong-password"</code></pre>
 enable = true                          # false keeps the raw listeners
 httpUrlPrefixes = ["http://+:80/"]     # omitted: derived from vhostHTTPPort
 httpsUrlPrefixes = ["https://+:443/"]  # needs an existing HTTP.sys SSL binding</code></pre>
-<p>When prefixes are omitted they derive from <code>proxyBindAddr</code> (or <code>bindAddr</code>). HTTPS needs a certificate in <code>LocalMachine\\My</code> bound with <code>netsh http add sslcert</code>; a wildcard <code>+</code> prefix without admin needs a URL ACL. Failure warns and falls back to a raw listener only if that port has one. Known limits: interim responses other than 100/101 are dropped, vhost <code>CONNECT</code> is rejected, request trailers are dropped, and <code>https</code> SNI-passthrough no longer works on an HTTP.sys-handled <code>vhostHTTPSPort</code>. See the README for details.</p>
+<p>When prefixes are omitted they derive from <code>proxyBindAddr</code> (or <code>bindAddr</code>). HTTPS needs a certificate in <code>LocalMachine\\My</code> bound with <code>netsh http add sslcert</code>; a wildcard <code>+</code> prefix without admin needs a URL ACL. Auto-HTTPS requires the SSL binding to cover every derived prefix host. Failure warns and falls back to a raw listener only if that port has one. <code>https://</code> prefixes match only <code>wss</code> / <code>http-upgrade-tls</code>; plaintext <code>websocket</code> / <code>http-upgrade</code> match <code>http://</code> prefixes. Completed fixed and chunked POST/PUT bodies keep keep-alive; malformed upstream response heads fail closed; a bodyless POST without <code>Content-Length</code> still gets HTTP.sys's 411. Known limits: interim responses other than 100/101 are dropped, vhost <code>CONNECT</code> is rejected, request trailers are dropped, and <code>https</code> SNI-passthrough no longer works on an HTTP.sys-handled <code>vhostHTTPSPort</code>. See the README for details.</p>
 
 <h2>metricsServer (v0.72)</h2>
 <pre><code>[metricsServer]
@@ -86,6 +94,15 @@ port = 7501
 # user = "monitor"
 # password = "a-strong-password"</code></pre>
 <p>Separate health/metrics/pprof listener on frps and frpc; disabled when <code>port</code> is 0 or unset. <code>[metricsServer.tls]</code> supports cert/key and stays on the raw rustls listener rather than HTTP.sys.</p>
+
+<h2>Cleartext HTTP/2 (h2c)</h2>
+<p>Raw vhost listeners (and the raw main-port HTTP-vhost mux) accept prior-knowledge <code>PRI * HTTP/2.0...</code> alongside HTTP/1.1. Limits follow Go's HTTP/2 defaults: 250 concurrent streams, a 64 KiB header list, and a 10 s handshake. <code>Upgrade: h2c</code> is not implemented (same as official). h2 <code>CONNECT</code> and RFC 8441 WebSocket are NFrp supersets (official frps answers 500 / PROTOCOL_ERROR). HTTP.sys supports HTTP/2 only over TLS and takes over <code>vhostHTTPPort</code> on Windows by default; set <code>[httpSys] enable = false</code> or use a raw port for h2c.</p>
+
+<h2>HTTP vhost parity</h2>
+<p>Forwarded headers follow Go's ReverseProxy: <code>X-Forwarded-For</code> appends the peer, <code>X-Forwarded-Host</code> and <code>X-Forwarded-Proto</code> are overwritten from the original Host/scheme, <code>Forwarded</code> is removed, and <code>X-Real-IP</code> is only forwarded when the client sent it. <code>hostHeaderRewrite</code> changes <code>Host</code> after <code>X-Forwarded-Host</code> is captured. <code>OPTIONS *</code> returns 200 before routing/auth; 401/407 use realm <code>Restricted</code>, Go-identical bodies and keep-alive. Automatic gzip negotiation/decompression follows Go (HEAD/Range do not add <code>Accept-Encoding</code>); response versions normalize to the request's HTTP/1.0 or 1.1; response CL+TE is accepted (TE wins), equal duplicate CLs collapse and 204/304 suppress CL; request CL+TE stays strict.</p>
+
+<h2>Profiling, assets and shutdown</h2>
+<p>With <code>pprofEnable = true</code>, <code>/debug/pprof/profile</code> defaults to 30 s with no 60 s cap: native sampling on 64-bit Unix x86_64/aarch64, valid synthetic pprof (200) elsewhere including Windows; <code>trace</code> returns 501; heap/allocs/goroutine/block/mutex/threadcreate return valid synthetic pprof. <code>webServer</code> pprof is anonymous; <code>metricsServer</code> pprof needs its Basic Auth. <code>assetsDir</code> uses the official <code>/static/</code> layout (<code>/</code> → 301 <code>/static/</code>), is GET-only (HEAD 405), and blocks traversal. Ctrl+C drains in-flight raw TCP/vhost and HTTP.sys requests for up to 5 s (best-effort; official frp does not drain); a yamux shutdown race remains pending.</p>
 
 <h2>Access control (ACL)</h2>
 <pre><code>[acl]
@@ -127,6 +144,7 @@ quicBindPort = 7001     # QUIC
 vhostHTTPSPort = 443    # https proxy entry</code></pre>
 
 <h2>Resource limits</h2>
+<p><strong>Numeric and CLI parity (Round 28):</strong> Go <code>int64</code> fields accept negative values at parse/verify and keep upstream runtime semantics (including QUIC fields); integral floats such as <code>7000.0</code> / <code>1e3</code> are accepted while <code>7000.5</code> is rejected. <code>serverPort</code> is an <code>int64</code>: <code>-1</code> / <code>65536</code> pass verify and fail at dial time; <code>0</code> becomes 7000. <code>remotePort</code> remains an early-validated <code>u16</code>. <code>nfrp-server verify</code> without <code>-c</code> prints “the configuration file is not specified” and exits 0; usage errors exit 1 while <code>--help</code> / <code>-v</code> exit 0.</p>
 <div class="table-wrap">
 <table>
 <thead><tr><th>Field</th><th>Notes</th></tr></thead>
@@ -189,6 +207,7 @@ vhostHTTPSPort = 443    # https proxy entry</code></pre>
 
 [vnet]
 bindPort = 7003</code></pre>
+<p>VirtualNet supports IPv4 and IPv6: use <code>virtualNet.address = "fd00::2/64"</code> on the client and <code>[vnet] network = "fd00::/64"</code> on the server. IPv6 uses low-to-high allocation, gateway <code>::1</code>, ICMPv6 echo and Neighbor Discovery; Windows Wintun adapters get unique <code>nfrp-&lt;pid&gt;-&lt;seq&gt;-&lt;rand&gt;</code> names. The <code>virtual_net</code> visitor plugin is handled by native VirtualNet over <code>vnet_port</code>, not stcp. NFrp's native VirtualNet control plane is <strong>not wire-compatible with official frp</strong> (same frame format, different control channel): both ends must be NFrp.</p>
 `;
 
 /* ======================== Client configuration ======================== */
@@ -274,6 +293,8 @@ local_port = 53
 remote_port = 6053</code></pre>
 <p>Full field list for all eight types: <a href="#/proxy-types">Proxy types</a>.</p>
 
+<p><strong>Numeric parity:</strong> Go <code>int64</code> fields accept negative values at parse/verify; integral floats such as <code>7000.0</code> / <code>1e3</code> are accepted. <code>serverPort</code> is an <code>int64</code> (<code>-1</code> / out-of-range values pass verify and fail at dial time; <code>0</code> becomes 7000), while <code>remotePort</code> remains an early-validated <code>u16</code>.</p>
+
 <h2>metricsServer (v0.72)</h2>
 <pre><code>[metricsServer]
 addr = "127.0.0.1"
@@ -286,7 +307,7 @@ addr = "127.0.0.1"
 port = 7400
 user = "admin"
 password = "strong password"</code></pre>
-<p>Open <code>http://127.0.0.1:7400</code> to add and remove tunnels at runtime. Write calls require the custom header <code>X-Nfrp-Client: 1</code> (CSRF protection), and <code>Origin</code> must be a loopback origin.</p>
+<p>Open <code>http://127.0.0.1:7400</code> to add and remove tunnels at runtime. Browser-originated writes require a loopback <code>Origin</code> and <code>X-Nfrp-Client: 1</code>; non-browser Basic-auth CLI/SDK requests may omit the header. The local listener allows 128 concurrent connections with a 10 s whole-request read timeout. <code>assetsDir</code> uses the official <code>/static/</code> layout (<code>/</code> → 301 <code>/static/</code>, GET-only with HEAD 405); <code>pprofEnable</code> exposes the same anonymous Go-compatible pprof endpoints as the server <code>webServer</code>.</p>
 
 <h3>Diagnostics in the UI</h3>
 <p>A "last error" banner at the top records the raw reason for the most recent failed login or dropped control connection. Every proxy entry carries its registration result (<code>registered</code> / <code>register_error</code>), so a server refusal shows its cause directly - port already taken, duplicate name, or ACL denial. When the list is empty, the UI states which step you are at: not logged in, logged in with no proxies defined, or proxies defined but rejected.</p>
@@ -318,7 +339,7 @@ password = "strong password"</code></pre>
 <h2>Persisting dynamic tunnels</h2>
 <pre><code>[store]
 path = "/var/lib/nfrp/proxies.json"</code></pre>
-<p>Tunnels added from the local UI are stored on disk and restored on restart. <strong>The path comes from the config file and cannot be set remotely by the server</strong>. On restore, dangerous fields (plugin arguments, local resource paths) are validated and offending entries are dropped.</p>
+<p>Tunnels added from the local UI are stored on disk and restored on restart. The file is official frpc JSON (<code>proxies</code> + <code>visitors</code> with camelCase <code>localIP</code> / <code>localPort</code>), with <code>.bak</code> backups before migration or rewrite; official frpc can read it and NFrp can read official stores. <strong>The path comes from the config file and cannot be set remotely by the server</strong>. The admin API supports <code>/api/store/proxies*</code> and <code>/api/store/visitors*</code>; on restore, dangerous fields (plugin arguments, local resource paths) are validated and offending entries are dropped.</p>
 
 <h2>Command line</h2>
 <div class="table-wrap">
@@ -330,9 +351,11 @@ path = "/var/lib/nfrp/proxies.json"</code></pre>
 <tr><td><code>nfrp-client reload</code></td><td>Reload config in a running instance</td></tr>
 <tr><td><code>nfrp-client status</code></td><td>Query runtime status</td></tr>
 <tr><td><code>nfrp-client stop</code></td><td>Stop the running instance</td></tr>
+<tr><td><code>nfrp-client nathole</code></td><td>Print nathole help and exit 0</td></tr>
 </tbody>
 </table>
 </div>
+<p><code>status</code> / <code>stop</code> / <code>reload</code> accept a Go duration via <code>--api-timeout</code> (for example <code>5s</code>). Usage errors exit 1; <code>--help</code> and <code>-v</code> exit 0.</p>
 `;
 
 /* ======================== Proxy types ======================== */
@@ -396,6 +419,9 @@ host_header_rewrite = "127.0.0.1:8080"
 request_headers.set = { X-From = "nfrp" }
 response_headers.set = { X-Frame-Options = "DENY" }</code></pre>
 <p>Routes on the <code>Host</code> header. Under one domain, <code>locations</code> splits traffic by prefix.</p>
+
+<h3>Vhost HTTP parity (Round 28)</h3>
+<p><code>X-Forwarded-For</code> appends the peer; <code>X-Forwarded-Host</code> and <code>X-Forwarded-Proto</code> are overwritten from the original Host/scheme; <code>Forwarded</code> is removed; <code>X-Real-IP</code> is forwarded only if the client sent it. <code>hostHeaderRewrite</code> changes <code>Host</code> after <code>X-Forwarded-Host</code> is captured. <code>OPTIONS *</code> returns 200 before routing/auth. 401/407 keep realm <code>Restricted</code>, Go-identical text bodies and keep-alive. Automatic gzip negotiation/decompression, response version normalization, response CL+TE, equal duplicate CLs and 204/304 framing follow Go; request CL+TE stays strict.</p>
 
 <h2>https</h2>
 <pre><code>[[proxies]]
@@ -474,17 +500,25 @@ PAGES['plugins'] = `
 <table>
 <thead><tr><th>Plugin</th><th>Inbound</th><th>Outbound</th><th>Notes</th></tr></thead>
 <tbody>
-<tr><td><code>http2http</code></td><td>plain</td><td>plain</td><td>Plain HTTP forwarding, adds X-Forwarded-For</td></tr>
+<tr><td><code>http_proxy</code></td><td>plain</td><td>target URL</td><td>HTTP/1.1 forward proxy, supports CONNECT; <code>httpUser</code> / <code>httpPassword</code> require auth if either is set</td></tr>
+<tr><td><code>http2http</code></td><td>plain</td><td>plain</td><td>Plain HTTP/1.1 forwarding; strips <code>X-Forwarded-*</code></td></tr>
 <tr><td><code>http2https</code></td><td>plain</td><td>TLS</td><td>For internal services served over HTTPS</td></tr>
 <tr><td><code>https2http</code></td><td><strong>TLS</strong></td><td>plain</td><td>frpc is the TLS server; needs a certificate</td></tr>
 <tr><td><code>https2https</code></td><td><strong>TLS</strong></td><td>TLS</td><td>Encrypted on both sides</td></tr>
 <tr><td><code>tls2raw</code></td><td><strong>TLS</strong></td><td>raw bytes</td><td>Copies bytes after the handshake, no HTTP parsing</td></tr>
-<tr><td><code>static_file</code></td><td>plain</td><td>local file</td><td>Serves a directory or a single file</td></tr>
+<tr><td><code>static_file</code></td><td>plain</td><td>local file</td><td>Official path-prefix and GET-only semantics; Range, If-Modified-Since, 404</td></tr>
 <tr><td><code>unix_domain_socket</code></td><td>plain</td><td>UDS</td><td>Forwards to a Unix socket (Linux)</td></tr>
 <tr><td><code>socks5</code></td><td>plain</td><td>SOCKS5</td><td>Goes out through an upstream SOCKS5 proxy</td></tr>
+<tr><td><code>virtual_net</code></td><td>plain</td><td>VirtualNet</td><td>Routed by native VirtualNet over <code>vnet_port</code>, not stcp</td></tr>
 </tbody>
 </table>
 </div>
+
+<h2>HTTP/2 and forwarding parity</h2>
+<ul>
+<li><code>https2http</code> and <code>https2https</code> offer inbound ALPN <code>h2</code> + <code>http/1.1</code> by default; <code>enableHTTP2 = false</code> limits ALPN to <code>http/1.1</code>. If TLS SNI and <code>Host</code> differ after normalization, the bridge returns <code>421 Misdirected Request</code>.</li>
+<li><code>http_proxy</code> serves HTTP/1.1 and supports CONNECT. <code>http2http</code> removes incoming <code>X-Forwarded-*</code> (matching Go Rewrite), <code>http2https</code> passes the client's <code>X-Forwarded-*</code> through unchanged, and <code>https2*</code> append the real visitor address from the server-issued work-connection metadata.</li>
+</ul>
 
 <h2>Example</h2>
 <pre><code>[[proxies]]
@@ -509,7 +543,7 @@ Why: plugin plus an arbitrary <code>local_addr</code> turns the client into a ge
 
 <h2>Known TLS plugin behaviour</h2>
 <ul>
-<li><code>https2http</code>, <code>https2https</code> and <code>tls2raw</code> make <strong>frpc the TLS server</strong> itself, so <code>plugin_crt_path</code> and <code>plugin_key_path</code> are mandatory. Without them the client refuses to start rather than silently degrading to plaintext.</li>
+<li><code>https2http</code>, <code>https2https</code> and <code>tls2raw</code> make <strong>frpc the TLS server</strong> itself. If <code>plugin_crt_path</code> and <code>plugin_key_path</code> are both empty, or only one is set, frpc generates a self-signed certificate; both must be set to use PEM files.</li>
 <li>A <code>close_notify</code> is sent explicitly on teardown so the peer does not mistake a truncation for a clean end.</li>
 <li>Eleven malformed ClientHello variants (truncated header, bad content type, SSLv2 style, oversized SNI and others) have been tested; all are rejected cleanly without crashing the client.</li>
 </ul>
@@ -557,6 +591,9 @@ enable = true
 <p>Set <code>transport.protocol = "http-upgrade"</code> (or <code>http-upgrade-tls</code>) and optionally <code>[transport.httpUpgrade] path/upgrade</code>. Official frp v0.72.1 rejects both. <code>http-upgrade</code> still honors <code>transport.tls.enable = true</code> by default: set <code>enable = false</code> for plaintext on an <code>http://</code> prefix, or use <code>http-upgrade-tls</code> with an <code>https://</code> prefix.</p>
 </div>
 </div>
+
+<h2>KCP / QUIC TLS and vhost h2c</h2>
+<p>KCP emits kcp-go's 10 data + 3 parity Reed-Solomon FEC frames and follows <code>transport.tls.enable</code> (default <code>true</code>), including the <code>0x17</code> custom first byte, so it interoperates with official peers. QUIC with <code>tls.enable = false</code> ignores CA / certificate / <code>useSystemCa</code> options and uses insecure-skip-verify with no client certificate (QUIC remains encrypted). Separately, raw vhost listeners accept prior-knowledge cleartext HTTP/2 (h2c): 250 concurrent streams, 64 KiB header list, 10 s handshake; h2 CONNECT and RFC 8441 WebSocket are NFrp supersets. HTTP.sys only does HTTP/2 over TLS, so h2c on Windows needs <code>[httpSys] enable = false</code> or a raw port.</p>
 
 <div class="callout warn">
 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><path d="M12 9v4M12 17h.01"/></svg>
@@ -1067,7 +1104,7 @@ PAGES['changes'] = `
 <div class="stats">
 <div class="stat"><div class="stat-value">17</div><div class="stat-label">Audit rounds</div></div>
 <div class="stat"><div class="stat-value">140+</div><div class="stat-label">Fixes</div></div>
-<div class="stat"><div class="stat-value">2395</div><div class="stat-label">Tests</div></div>
+<div class="stat"><div class="stat-value">2717</div><div class="stat-label">Tests</div></div>
 <div class="stat"><div class="stat-value">0</div><div class="stat-label">Open high severity</div></div>
 </div>
 
@@ -1159,7 +1196,6 @@ PAGES['api'] = `
   "api": "v2",
   "data": { ... }
 }</code></pre>
-<p><code>/api/v2/clients</code> and <code>/api/v2/proxies</code> default to the official frps v0.72.1 <code>{"code":200,"msg":"success","data":{"total":...,"page":1,"pageSize":50,"items":[...]}}</code> envelope, so official SDKs and dashboards work unchanged. Add <code>?format=nfrp&amp;all=1</code> (or <code>?envelope=nfrp&amp;all=1</code>) to get the native NFrp <code>{"api":"v2","data":...}</code> list shape instead; native full enumeration still requires <code>all=1</code>.</p>
 <div class="table-wrap">
 <table>
 <thead><tr><th>Path</th><th>Notes</th></tr></thead>
@@ -1169,6 +1205,22 @@ PAGES['api'] = `
 <tr><td><code>/api/v2/audit</code></td><td>Audit event queries</td></tr>
 </tbody>
 </table>
+</div>
+
+<div class="callout warn">
+<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><path d="M12 9v4M12 17h.01"/></svg>
+<div>
+<strong>Official-compatible list envelopes, with the native v2 shape still available</strong>
+<p><code>/api/v2/clients</code> and <code>/api/v2/proxies</code> default to the official frps v0.72.1 <code>{"code":200,"msg":"success","data":{"total":...,"page":1,"pageSize":50,"items":[...]}}</code> envelope, so official SDKs and dashboards work without extra parameters. Other NFrp v2 endpoints keep <code>{"api":"v2","data":...}</code> and report failures as <code>{"error":{"code","message"}}</code>. To request the native NFrp list shape instead, add <code>?format=nfrp</code> (or <code>?envelope=nfrp</code>) together with <code>?all=1</code> or a filter, or use a native-only parameter such as <code>all</code>, <code>page_size</code>, or <code>client</code>. Native full enumeration still requires <code>all=1</code>.</p>
+</div>
+</div>
+
+<div class="callout">
+<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/></svg>
+<div>
+<strong>Why not match official</strong>
+<p>The wire protocol (v1 / v2 tunnels) must interoperate byte for byte with official frp, and end-to-end cases lock that down. The dashboard HTTP API is not part of the frp wire protocol, and official implementations never promised cross-implementation compatibility. Conflating the two would make the phrase "compatible with official" meaningless.</p>
+</div>
 </div>
 
 <div class="callout">
@@ -1186,11 +1238,12 @@ PAGES['api'] = `
 <thead><tr><th>Method</th><th>Path</th><th>Notes</th></tr></thead>
 <tbody>
 <tr><td>GET</td><td><code>/</code></td><td>Web page</td></tr>
-<tr><td>GET</td><td><code>/api/status</code></td><td>Connection state and proxy list</td></tr>
-<tr><td>GET</td><td><code>/api/proxies</code></td><td>Current tunnels</td></tr>
+<tr><td>GET</td><td><code>/api/status</code></td><td>Official <code>{proxyType: [...]}</code> map; NFrp rich state with <code>last_error</code> / registration state via <code>?format=nfrp</code></td></tr>
+<tr><td>GET</td><td><code>/api/proxies</code></td><td>Current tunnels; each entry carries <code>registered</code> / <code>register_error</code> (server-side registration result)</td></tr>
 <tr><td>POST</td><td><code>/api/proxies/add</code></td><td>Add, body is the proxy JSON</td></tr>
 <tr><td>POST</td><td><code>/api/proxies/remove</code></td><td>Remove, body is the proxy name</td></tr>
 <tr><td>POST</td><td><code>/api/stop</code></td><td>Stop the client</td></tr>
+<tr><td>GET/POST/PUT/DELETE</td><td><code>/api/store/proxies*</code>, <code>/api/store/visitors*</code></td><td>Official frpc store API; the file uses official JSON (<code>proxies</code> + <code>visitors</code>) with <code>.bak</code> backups</td></tr>
 </tbody>
 </table>
 </div>
@@ -1205,11 +1258,11 @@ PAGES['api'] = `
 <thead><tr><th>Check</th><th>Rule</th><th>Why</th></tr></thead>
 <tbody>
 <tr><td><code>Origin</code></td><td>If present it must be a loopback origin; <strong>all headers of that name are inspected</strong></td><td>Blocks a malicious page blind-firing the local API, and DNS rebinding</td></tr>
-<tr><td><code>X-Nfrp-Client</code></td><td>Required on writes, any value</td><td>A custom header forces a CORS preflight, which this UI never answers, so cross-site writes cannot be sent</td></tr>
+<tr><td><code>X-Nfrp-Client</code></td><td>Required for browser-shaped writes (must be <code>1</code>); non-browser Basic-auth CLI/SDK writes may omit it</td><td>A custom header forces a CORS preflight, which this UI never answers, so cross-site browser writes cannot be sent</td></tr>
 </tbody>
 </table>
 </div>
-<p>Read endpoints are not subject to these two checks, since they have no side effects.</p>
+<p>The browser checks apply only to browser-shaped requests (presence of <code>Origin</code>, <code>Referer</code> or <code>Sec-Fetch-Site</code>). Non-browser Basic-auth official frpc CLI/SDK requests may omit <code>X-Nfrp-Client</code>. Read endpoints are not subject to these checks, since they have no side effects. CLI <code>status</code>/<code>stop</code>/<code>reload</code> accept a Go duration via <code>--api-timeout</code>; <code>nfrp-client nathole</code> prints help and exits 0, while usage errors exit 1.</p>
 `;
 
 /* ======================== Library ======================== */

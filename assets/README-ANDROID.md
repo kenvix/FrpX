@@ -44,5 +44,6 @@ adb shell /data/local/tmp/frpc -c /data/local/tmp/frpc.toml
 
 内核是同一份源码 协议 加密 代理类型全部一致
 
-唯一区别是编译目标平台 pprof 性能剖析端点在这两个 Android 目标上返回 501
-与 Linux 桌面版一致 不影响任何穿透功能
+唯一区别是编译目标平台的 CPU profile 在 Android 上返回结构有效的合成 pprof
+（与 Windows 一致）；Go execution `trace` 在 Android/Windows 上仍诚实返回 501。
+不影响任何穿透功能。

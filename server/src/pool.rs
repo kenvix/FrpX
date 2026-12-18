@@ -415,6 +415,10 @@ struct ProxyEntry {
     signature: String,
     /// 最后一次被"续传后重新注册 / 复用"确认时的代次（见 `resume_epoch`）。
     seen_epoch: u64,
+    /// 注册时的原始 `NewProxy` 消息（官方管理 API 的 `conf` / `spec` 需要
+    /// 原样回显 `subdomain` / `annotations` / `metadatas` / 未补默认值的
+    /// `locations` 等字段；仅展示用，不参与数据面）。
+    api_config: Option<Arc<NewProxy>>,
 }
 
 /// 一对已经配对成功的（用户连接，工作连接）。
@@ -501,6 +505,25 @@ pub struct ClientState {
     pub client_id: String,
     /// 客户端在 Login 里声明的用户名，用于 stcp/xtcp 的 `allow_users` 白名单匹配。
     pub user: String,
+    /// 线上代理名 `{user}.` 前缀所用的身份（wire namespace）。
+    ///
+    /// **不一定等于 `user`**：OIDC 下服务端把 `user` 覆盖成验签后的 `sub`，
+    /// 但官方 frpc 只会用自己配置的顶层 `user` 拼线上名（常为空 ⇒ 没有前缀），
+    /// 并且**不认** `LoginResp.user` 这个 NFRP 扩展回显。如果服务端硬拿 `sub`
+    /// 补前缀，回包里的 `subject.echo` 会让官方 frpc 的 `StartProxy` 在本地表
+    /// 里找不到 `echo`（`proxy [subject.echo] not found`），隧道无数据。
+    ///
+    /// 取值：
+    /// * token 模式 / NFRP OIDC 客户端（Login 带 `_nfrp`）：登录后的 `user`；
+    ///   NFRP 客户端按 `LoginResp.user` 用同一个身份拼/剥全名。
+    /// * 官方 OIDC 客户端（无 `_nfrp`）：空串 —— 即**原样接受**它发来的线上名
+    ///   （官方 frpc 已按自己配置的 `user` 拼好；配置为空时就是 `echo`）。
+    ///   这样 `canonical_wire_name("", name)` 是恒等变换，回包 / StartWorkConn
+    ///   也原样回显，官方客户端才能对回本地代理表。
+    ///
+    /// 默认等于 `user`（`ClientState::new` 的老调用方 / 单测行为不变），由控制
+    /// 连接在登录时调用 [`Self::set_wire_user`] 覆盖。
+    wire_user: RwLock<String>,
     /// 最近一次登录上报的 `Login.metas` 快照。
     ///
     /// `NewWorkConn` / `NewUserConn` 插件构造 `user_info` 时用；登录时由控制
@@ -704,10 +727,12 @@ impl ClientState {
             (b, m) => b.min(m),
         };
         let idle_work_limit = Limit::new(idle_cap);
+        let wire_user = user.clone();
         Self {
             run_id: RwLock::new(run_id),
             client_id,
             user,
+            wire_user: RwLock::new(wire_user),
             login_metas: Mutex::new(HashMap::new()),
             req_tx: Mutex::new(req_tx),
             pool: Mutex::new(PoolState::default()),
@@ -759,6 +784,19 @@ impl ClientState {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+
+    /// 线上代理名 `{user}.` 前缀应使用的身份（见字段 `wire_user` 的说明）。
+    pub fn wire_user(&self) -> String {
+        self.wire_user
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// 登录时写入线上名命名空间所用的身份（续传命中时也随新登录刷新）。
+    pub fn set_wire_user(&self, user: String) {
+        *self.wire_user.write().unwrap_or_else(|e| e.into_inner()) = user;
     }
 
     /// 写入本次登录上报的 `Login.metas`。
@@ -1044,6 +1082,7 @@ impl ClientState {
                     signature: String::new(),
                     // `set_proxy_registration` 紧接着会刷成本次续传代次。
                     seen_epoch: 0,
+                    api_config: None,
                 },
             );
     }
@@ -1054,6 +1093,26 @@ impl ClientState {
         if let Some(e) = g.get_mut(name) {
             e.proxy_type = proxy_type.to_string();
         }
+    }
+
+    /// 保存原始 `NewProxy`（注册成功后调用一次）。
+    ///
+    /// 只用于官方管理 API 回显；数据面仍只读 `set_proxy_*` 回填的解析结果，
+    /// 这样面板响应不会反过来改变转发行为。
+    pub fn set_proxy_api_config(&self, name: &str, msg: &NewProxy) {
+        let mut g = self.proxies.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(e) = g.get_mut(name) {
+            e.api_config = Some(Arc::new(msg.clone()));
+        }
+    }
+
+    /// 取某条在线代理的原始 `NewProxy`（`None` = 由测试/旧路径手工登记）。
+    pub fn proxy_api_config(&self, name: &str) -> Option<Arc<NewProxy>> {
+        self.proxies
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(name)
+            .and_then(|e| e.api_config.clone())
     }
 
     /// 查代理类型；不存在时返回空串。

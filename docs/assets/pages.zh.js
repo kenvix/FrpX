@@ -48,6 +48,14 @@ token = "共享口令"
 <div class="callout">
 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/></svg>
 <div>
+<strong>OIDC 信任与线上名兼容</strong>
+<p>Windows 上 OIDC 与 <code>useSystemCa</code> 同时读取 CurrentUser ROOT 和 LocalMachine ROOT。OIDC 下 <code>trustedCaFile</code> 会替换系统根（官方语义）；未配置时使用系统根。官方 frpc 的 OIDC 客户端保留自身代理线上名（不注入 subject 前缀）；NFrp 客户端仍使用 subject 命名空间。未知签名 key 触发的 JWKS 刷新沿用 Round 27 的受控实现。</p>
+</div>
+</div>
+
+<div class="callout">
+<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/></svg>
+<div>
 <strong>token 的唯一真源是 <code>effective_auth()</code></strong>
 <p>新写法 <code>[auth] token</code> 优先，回落到旧式顶层 <code>token</code>。全代码只有这一处判定，避免历史上"两处各判一次、判反了"的问题。</p>
 </div>
@@ -75,7 +83,7 @@ dashboard_pwd  = "换成强口令"</code></pre>
 enable = true                          # false 回到 raw listener
 httpUrlPrefixes = ["http://+:80/"]     # 省略时从 vhostHTTPPort 推导
 httpsUrlPrefixes = ["https://+:443/"]  # 需要已有 HTTP.sys SSL 绑定</code></pre>
-<p>省略前缀时从 <code>proxyBindAddr</code>（未设为 <code>bindAddr</code>）推导。HTTPS 需要 <code>LocalMachine\\My</code> 中的证书并用 <code>netsh http add sslcert</code> 绑定；非管理员使用通配符 <code>+</code> 前缀需要 URL ACL。失败会打 warning，且只有该端口存在 raw listener 时才回退。已知限制：除 100/101 外的 interim 响应会被丢弃、vhost <code>CONNECT</code> 被拒、请求 trailers 不转发、HTTP.sys 接管的 <code>vhostHTTPSPort</code> 上的 <code>https</code> SNI 透传失效。详见 README。</p>
+<p>省略前缀时从 <code>proxyBindAddr</code>（未设为 <code>bindAddr</code>）推导。HTTPS 需要 <code>LocalMachine\\My</code> 中的证书并用 <code>netsh http add sslcert</code> 绑定；非管理员使用通配符 <code>+</code> 前缀需要 URL ACL。自动 HTTPS 要求 SSL 绑定覆盖所有推导前缀 host。失败会打 warning，且只有该端口存在 raw listener 时才回退。<code>https://</code> 前缀只匹配 <code>wss</code> / <code>http-upgrade-tls</code>；明文 <code>websocket</code> / <code>http-upgrade</code> 匹配 <code>http://</code> 前缀。完整读完的定长与 chunked POST/PUT 保持 keep-alive；非法上游响应头 fail closed；无 body 且无 <code>Content-Length</code> 的 POST 仍由 HTTP.sys 回 411。已知限制：除 100/101 外的 interim 响应会被丢弃、vhost <code>CONNECT</code> 被拒、请求 trailers 不转发、HTTP.sys 接管的 <code>vhostHTTPSPort</code> 上的 <code>https</code> SNI 透传失效。详见 README。</p>
 
 <h2>metricsServer（v0.72）</h2>
 <pre><code>[metricsServer]
@@ -84,6 +92,15 @@ port = 7501
 # user = "monitor"
 # password = "a-strong-password"</code></pre>
 <p>frps 与 frpc 的独立健康/指标/pprof 监听器；<code>port</code> 为 0 或未设时关闭。<code>[metricsServer.tls]</code> 支持证书/私钥，仍走 raw rustls listener，不交给 HTTP.sys。</p>
+
+<h2>明文 HTTP/2（h2c）</h2>
+<p>raw vhost listener（以及 raw 主端口的 HTTP vhost mux）在 HTTP/1.1 之外也接受 prior-knowledge <code>PRI * HTTP/2.0...</code>。限制沿用 Go HTTP/2 默认值：250 条并发流、64 KiB 头部列表、10 秒握手。<code>Upgrade: h2c</code> 未实现（与官方一致）；h2 <code>CONNECT</code> 与 RFC 8441 WebSocket 是 NFrp 超集（官方 frps 分别回 500 / PROTOCOL_ERROR）。HTTP.sys 只支持 TLS 上的 HTTP/2，且 Windows 默认接管 <code>vhostHTTPPort</code>；需要 h2c 请设 <code>[httpSys] enable = false</code> 或使用 raw 端口。</p>
+
+<h2>HTTP vhost 对齐</h2>
+<p>转发头遵循 Go ReverseProxy：<code>X-Forwarded-For</code> 追加对端地址；<code>X-Forwarded-Host</code> / <code>X-Forwarded-Proto</code> 用原始 Host/scheme 覆盖；删除 <code>Forwarded</code>；<code>X-Real-IP</code> 仅在客户端自带时转发。<code>hostHeaderRewrite</code> 在取完 <code>X-Forwarded-Host</code> 后才改 <code>Host</code>。<code>OPTIONS *</code> 在路由/鉴权之前回 200；401/407 使用 realm <code>Restricted</code>、与 Go 一致的文本 body 并保持 keep-alive。自动 gzip 协商/解压遵循 Go（HEAD/Range 不自动加 <code>Accept-Encoding</code>）；响应状态行版本归一到请求的 HTTP/1.0 或 1.1；响应 CL+TE 被接受（以 TE 为准）、相同重复 CL 合并、204/304 抑制 CL；请求侧 CL+TE 仍严格校验。</p>
+
+<h2>pprof、静态资源与关闭</h2>
+<p>开启 <code>pprofEnable = true</code> 后，<code>/debug/pprof/profile</code> 默认 30 秒、无 60 秒上限：64 位 Unix x86_64/aarch64 使用原生采样，其他平台（含 Windows）返回合法合成 pprof（200）；<code>trace</code> 回 501；heap/allocs/goroutine/block/mutex/threadcreate 返回合法合成 pprof。<code>webServer</code> 的 pprof 匿名，<code>metricsServer</code> 的 pprof 需 Basic Auth。<code>assetsDir</code> 使用官方 <code>/static/</code> 布局（<code>/</code> → 301 <code>/static/</code>），仅 GET（HEAD 405），并防目录穿越。Ctrl+C 对在途 raw TCP/vhost 与 HTTP.sys 请求最多排空 5 秒（best-effort；官方 frp 不排空）；yamux 的关闭竞态仍未解决。</p>
 
 <h2>访问控制（ACL）</h2>
 <pre><code>[acl]
@@ -125,6 +142,7 @@ quicBindPort = 7001     # QUIC
 vhostHTTPSPort = 443    # https 代理入口</code></pre>
 
 <h2>资源上限</h2>
+<p><strong>数字与 CLI 对齐（Round 28）：</strong> Go <code>int64</code> 字段在解析/verify 时接受负数，并保留官方运行期语义（QUIC 字段同理）；<code>7000.0</code> / <code>1e3</code> 等整值浮点数可接受，<code>7000.5</code> 仍拒绝。<code>serverPort</code> 为 <code>int64</code>：<code>-1</code> / <code>65536</code> 通过 verify、拨号时报错；<code>0</code> 折算成 7000。<code>remotePort</code> 仍是提前校验的 <code>u16</code>。<code>nfrp-server verify</code> 不带 <code>-c</code> 时打印 “the configuration file is not specified” 并退出 0；用法错误退出 1，<code>--help</code> / <code>-v</code> 退出 0。</p>
 <div class="table-wrap">
 <table>
 <thead><tr><th>配置项</th><th>说明</th></tr></thead>
@@ -187,6 +205,7 @@ vhostHTTPSPort = 443    # https 代理入口</code></pre>
 
 [vnet]
 bindPort = 7003</code></pre>
+<p>VirtualNet 同时支持 IPv4 与 IPv6：客户端使用 <code>virtualNet.address = "fd00::2/64"</code>，服务端使用 <code>[vnet] network = "fd00::/64"</code>。IPv6 低地址优先分配、网关 <code>::1</code>、应答 ICMPv6 echo 与 Neighbor Discovery；Windows Wintun 网卡名唯一，格式 <code>nfrp-&lt;pid&gt;-&lt;seq&gt;-&lt;rand&gt;</code>。<code>virtual_net</code> 访客插件由原生 VirtualNet 经 <code>vnet_port</code> 承载，不是 stcp；NFrp 的 VirtualNet 控制面与官方 frp <strong>不互通</strong>（帧格式相同、控制通道不同），两端必须都是 NFrp。</p>
 `;
 
 /* ======================== 客户端配置 ======================== */
@@ -272,6 +291,8 @@ local_port = 53
 remote_port = 6053</code></pre>
 <p>八种类型的完整字段见 <a href="#/proxy-types">代理类型</a>。</p>
 
+<p><strong>数字对齐：</strong> Go <code>int64</code> 字段在解析/verify 时接受负数；<code>7000.0</code> / <code>1e3</code> 等整值浮点数可接受。<code>serverPort</code> 为 <code>int64</code>（<code>-1</code> / 越界值通过 verify、拨号时报错；<code>0</code> 折算成 7000），<code>remotePort</code> 仍为提前校验的 <code>u16</code>。</p>
+
 <h2>metricsServer（v0.72）</h2>
 <pre><code>[metricsServer]
 addr = "127.0.0.1"
@@ -284,7 +305,7 @@ addr = "127.0.0.1"
 port = 7400
 user = "admin"
 password = "强口令"</code></pre>
-<p>浏览器打开 <code>http://127.0.0.1:7400</code>，可动态增删隧道。写接口需要自定义头 <code>X-Nfrp-Client: 1</code>（防 CSRF 盲打），且 <code>Origin</code> 必须是本机来源。</p>
+<p>浏览器打开 <code>http://127.0.0.1:7400</code>，可动态增删隧道。浏览器来源的写请求需要本机回环 <code>Origin</code> 和 <code>X-Nfrp-Client: 1</code>；无浏览器头的 Basic Auth 官方 CLI/SDK 可以省略该头。本地监听限制 128 并发连接，整请求读取超时 10 秒。<code>assetsDir</code> 使用官方 <code>/static/</code> 布局（<code>/</code> → 301 <code>/static/</code>，仅 GET，HEAD 405）；<code>pprofEnable</code> 提供与服务端 <code>webServer</code> 相同的匿名 Go 兼容 pprof 端点。</p>
 
 <h3>面板诊断信息</h3>
 <p>面板顶部会显示「最近错误」横幅，记录最近一次登录失败或控制连接断开的原始原因；代理列表每条都带注册结果（<code>registered</code> / <code>register_error</code>），服务端拒绝时直接给出原因，例如端口被占用、名字冲突或 ACL 拒绝。列表为空时，面板会说明当前处于哪一步：未登录成功、已登录但没有定义任何代理，或代理注册失败。</p>
@@ -316,7 +337,7 @@ password = "强口令"</code></pre>
 <h2>动态隧道持久化</h2>
 <pre><code>[store]
 path = "/var/lib/nfrp/proxies.json"</code></pre>
-<p>本地界面加的隧道会落盘，重启自动恢复。<strong>路径来自配置文件，不可被服务端远程控制</strong>。恢复时会校验危险字段（插件参数、本机资源路径等），危险条目直接丢弃。</p>
+<p>本地界面加的隧道会落盘，重启自动恢复。文件为官方 frpc JSON（<code>proxies</code> + <code>visitors</code>，camelCase <code>localIP</code> / <code>localPort</code>），迁移或重写前生成 <code>.bak</code>；官方 frpc 可读，NFrp 也可读官方 store。<strong>路径来自配置文件，不可被服务端远程控制</strong>。管理 API 支持 <code>/api/store/proxies*</code> 与 <code>/api/store/visitors*</code>；恢复时会校验危险字段（插件参数、本机资源路径等），危险条目直接丢弃。</p>
 
 <h2>命令行</h2>
 <div class="table-wrap">
@@ -328,9 +349,11 @@ path = "/var/lib/nfrp/proxies.json"</code></pre>
 <tr><td><code>nfrp-client reload</code></td><td>让运行中的实例重载配置</td></tr>
 <tr><td><code>nfrp-client status</code></td><td>查运行状态</td></tr>
 <tr><td><code>nfrp-client stop</code></td><td>停掉运行中的实例</td></tr>
+<tr><td><code>nfrp-client nathole</code></td><td>打印 nathole help 并退出 0</td></tr>
 </tbody>
 </table>
 </div>
+<p><code>status</code> / <code>stop</code> / <code>reload</code> 的 <code>--api-timeout</code> 接受 Go duration（例如 <code>5s</code>）。用法错误退出 1，<code>--help</code> 与 <code>-v</code> 退出 0。</p>
 `;
 
 /* ======================== 代理类型 ======================== */
@@ -394,6 +417,9 @@ host_header_rewrite = "127.0.0.1:8080"
 request_headers.set = { X-From = "nfrp" }
 response_headers.set = { X-Frame-Options = "DENY" }</code></pre>
 <p>按域名的 <code>Host</code> 头路由。同一个域名下可以用 <code>locations</code> 做前缀分流。</p>
+
+<h3>Vhost HTTP 对齐（Round 28）</h3>
+<p><code>X-Forwarded-For</code> 追加对端地址；<code>X-Forwarded-Host</code> / <code>X-Forwarded-Proto</code> 用原始 Host/scheme 覆盖；删除 <code>Forwarded</code>；<code>X-Real-IP</code> 仅在客户端自带时转发。<code>hostHeaderRewrite</code> 在取完 <code>X-Forwarded-Host</code> 后才修改 <code>Host</code>。<code>OPTIONS *</code> 在路由/鉴权前回 200；401/407 保持 realm <code>Restricted</code>、Go 同款文本 body 与 keep-alive。自动 gzip 协商/解压、响应版本归一、响应 CL+TE、相同重复 CL 与 204/304 framing 对齐 Go；请求 CL+TE 仍严格。</p>
 
 <h2>https</h2>
 <pre><code>[[proxies]]
@@ -472,17 +498,25 @@ PAGES_ZH['plugins'] = `
 <table>
 <thead><tr><th>插件</th><th>入站</th><th>出站</th><th>说明</th></tr></thead>
 <tbody>
-<tr><td><code>http2http</code></td><td>明文</td><td>明文</td><td>纯 HTTP 转发，补 X-Forwarded-For</td></tr>
+<tr><td><code>http_proxy</code></td><td>明文</td><td>目标 URL</td><td>HTTP/1.1 正向代理，支持 CONNECT；<code>httpUser</code> / <code>httpPassword</code> 任一非空即要求鉴权</td></tr>
+<tr><td><code>http2http</code></td><td>明文</td><td>明文</td><td>纯 HTTP/1.1 转发；删除 <code>X-Forwarded-*</code></td></tr>
 <tr><td><code>http2https</code></td><td>明文</td><td>TLS</td><td>内网服务是 HTTPS 时用</td></tr>
 <tr><td><code>https2http</code></td><td><strong>TLS</strong></td><td>明文</td><td>frpc 自己当 TLS 服务端，需要证书</td></tr>
 <tr><td><code>https2https</code></td><td><strong>TLS</strong></td><td>TLS</td><td>两端都加密</td></tr>
 <tr><td><code>tls2raw</code></td><td><strong>TLS</strong></td><td>裸字节</td><td>握手完直接对拷，不解析 HTTP</td></tr>
-<tr><td><code>static_file</code></td><td>明文</td><td>本地文件</td><td>直接返回一个目录或文件</td></tr>
+<tr><td><code>static_file</code></td><td>明文</td><td>本地文件</td><td>官方路径前缀与仅 GET 语义；Range、If-Modified-Since、404</td></tr>
 <tr><td><code>unix_domain_socket</code></td><td>明文</td><td>UDS</td><td>转发到 Unix socket（Linux）</td></tr>
 <tr><td><code>socks5</code></td><td>明文</td><td>SOCKS5</td><td>走上游 SOCKS5 代理</td></tr>
+<tr><td><code>virtual_net</code></td><td>明文</td><td>VirtualNet</td><td>由原生 VirtualNet 经 <code>vnet_port</code> 承载，不是 stcp</td></tr>
 </tbody>
 </table>
 </div>
+
+<h2>HTTP/2 与转发对齐</h2>
+<ul>
+<li><code>https2http</code> 与 <code>https2https</code> 默认提供入站 ALPN <code>h2</code> + <code>http/1.1</code>；<code>enableHTTP2 = false</code> 只提供 <code>http/1.1</code>。TLS SNI 与 <code>Host</code> 规范化后不一致时回 <code>421 Misdirected Request</code>。</li>
+<li><code>http_proxy</code> 使用 HTTP/1.1 并支持 CONNECT。<code>http2http</code> 删除入站 <code>X-Forwarded-*</code>（与 Go Rewrite 一致）；<code>http2https</code> 原样透传客户端这些头；<code>https2*</code> 用服务端下发的真实访客地址补写。</li>
+</ul>
 
 <h2>配置示例</h2>
 <pre><code>[[proxies]]
@@ -507,7 +541,7 @@ plugin_host_header_rewrite = "127.0.0.1:8080"</code></pre>
 
 <h2>TLS 插件的已知行为</h2>
 <ul>
-<li><code>https2http</code> / <code>https2https</code> / <code>tls2raw</code> 是 <strong>frpc 自己当 TLS 服务端</strong>，必须给 <code>plugin_crt_path</code> 与 <code>plugin_key_path</code>；不给就拒绝启动，不会静默降级成明文。</li>
+<li><code>https2http</code> / <code>https2https</code> / <code>tls2raw</code> 是 <strong>frpc 自己当 TLS 服务端</strong>。若 <code>plugin_crt_path</code> 与 <code>plugin_key_path</code> 都为空、或只配了一个，frpc 会自动生成自签证书；两个都配置才使用 PEM 文件。</li>
 <li>收尾会显式发 <code>close_notify</code>，避免对端把截断当成正常结束。</li>
 <li>已测过 11 种畸形 ClientHello（截断头、非法 content-type、SSLv2 风格、超长 SNI 等），全部干净拒绝，不会让客户端进程崩掉。</li>
 </ul>
@@ -555,6 +589,9 @@ enable = true
 <p>设置 <code>transport.protocol = "http-upgrade"</code>（或 <code>http-upgrade-tls</code>），可选 <code>[transport.httpUpgrade] path/upgrade</code>。官方 frp v0.72.1 会拒绝它们。<code>http-upgrade</code> 默认仍遵守 <code>transport.tls.enable = true</code>：要在 <code>http://</code> 前缀上跑明文请设 <code>enable = false</code>，或改用 <code>http-upgrade-tls</code> 配 <code>https://</code> 前缀。</p>
 </div>
 </div>
+
+<h2>KCP / QUIC TLS 与 vhost h2c</h2>
+<p>KCP 发送 kcp-go 的 10 数据 + 3 校验 Reed-Solomon FEC 帧，并跟随 <code>transport.tls.enable</code>（默认 <code>true</code>，含 <code>0x17</code> 自定义首字节），可与官方对端互通。QUIC 在 <code>tls.enable = false</code> 时忽略 CA / 证书 / <code>useSystemCa</code>，使用 insecure-skip-verify 且不带客户端证书（QUIC 本身仍加密）。另外，raw vhost 监听器支持 prior-knowledge 明文 HTTP/2（h2c）：250 并发流、64 KiB 头部列表、10 秒握手；h2 CONNECT 与 RFC 8441 WebSocket 是 NFrp 超集。HTTP.sys 的 HTTP/2 仅 TLS，因此 Windows 上使用 h2c 需设 <code>[httpSys] enable = false</code> 或使用 raw 端口。</p>
 
 <div class="callout warn">
 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><path d="M12 9v4M12 17h.01"/></svg>
@@ -1065,7 +1102,7 @@ PAGES_ZH['changes'] = `
 <div class="stats">
 <div class="stat"><div class="stat-value">17</div><div class="stat-label">轮审计</div></div>
 <div class="stat"><div class="stat-value">140+</div><div class="stat-label">修复项</div></div>
-<div class="stat"><div class="stat-value">2395</div><div class="stat-label">测试</div></div>
+<div class="stat"><div class="stat-value">2717</div><div class="stat-label">测试</div></div>
 <div class="stat"><div class="stat-value">0</div><div class="stat-label">未修复高危</div></div>
 </div>
 
@@ -1199,11 +1236,12 @@ PAGES_ZH['api'] = `
 <thead><tr><th>方法</th><th>路径</th><th>说明</th></tr></thead>
 <tbody>
 <tr><td>GET</td><td><code>/</code></td><td>网页</td></tr>
-<tr><td>GET</td><td><code>/api/status</code></td><td>连接状态与代理列表；含 <code>last_error</code>（最近一次失败原因）</td></tr>
+<tr><td>GET</td><td><code>/api/status</code></td><td>默认返回官方 <code>{proxyType: [...]}</code> map；NFrp 富状态（含 <code>last_error</code> / 注册结果）用 <code>?format=nfrp</code></td></tr>
 <tr><td>GET</td><td><code>/api/proxies</code></td><td>当前隧道；每条含 <code>registered</code> / <code>register_error</code>（服务端注册结果）</td></tr>
 <tr><td>POST</td><td><code>/api/proxies/add</code></td><td>新增（body 是代理 JSON）</td></tr>
 <tr><td>POST</td><td><code>/api/proxies/remove</code></td><td>移除（body 是代理名）</td></tr>
 <tr><td>POST</td><td><code>/api/stop</code></td><td>停掉客户端</td></tr>
+<tr><td>GET/POST/PUT/DELETE</td><td><code>/api/store/proxies*</code>、<code>/api/store/visitors*</code></td><td>官方 frpc store API；文件为官方 JSON（<code>proxies</code> + <code>visitors</code>），迁移/重写前生成 <code>.bak</code></td></tr>
 </tbody>
 </table>
 </div>
@@ -1218,11 +1256,11 @@ PAGES_ZH['api'] = `
 <thead><tr><th>检查</th><th>规则</th><th>为什么</th></tr></thead>
 <tbody>
 <tr><td><code>Origin</code></td><td>带了就必须是回环来源，<strong>检查所有同名头</strong></td><td>挡住恶意网页盲打本地接口、DNS rebinding</td></tr>
-<tr><td><code>X-Nfrp-Client</code></td><td>写操作必须带（值任意）</td><td>自定义头触发 CORS 预检，本界面不回应预检，跨站写请求发不出来</td></tr>
+<tr><td><code>X-Nfrp-Client</code></td><td>浏览器来源的写操作必须带且值为 <code>1</code>；无浏览器头的 Basic Auth 官方 CLI/SDK 可省略</td><td>自定义头触发 CORS 预检，本界面不回应预检，跨站浏览器写请求发不出来</td></tr>
 </tbody>
 </table>
 </div>
-<p>读接口（GET）不受这两条限制，它们没有副作用。</p>
+<p>浏览器检查只作用于带有 <code>Origin</code>、<code>Referer</code> 或 <code>Sec-Fetch-Site</code> 的请求；无浏览器头的 Basic Auth 官方 frpc CLI/SDK 可省略 <code>X-Nfrp-Client</code>。读接口（GET）不受这两条限制，它们没有副作用。CLI 的 <code>status</code> / <code>stop</code> / <code>reload</code> 支持 Go duration 的 <code>--api-timeout</code>；<code>nfrp-client nathole</code> 打印 help 并退出 0，用法错误退出 1。</p>
 `;
 
 /* ======================== 作为库使用 ======================== */

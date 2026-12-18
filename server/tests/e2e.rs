@@ -5263,6 +5263,15 @@ async fn http_sys_rejects_invalid_upstream_framing_and_strips_hop_headers() {
                         "/badte" => {
                             b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\nConnection: keep-alive\r\n\r\n0\r\n\r\n"
                         }
+                        "/badline" => {
+                            b"HTTP/1.1 200 OK\r\nX-Good: 1\r\nNoColonHere\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                        }
+                        "/bad103" => {
+                            b"HTTP/1.1 103 Early Hints\r\nLink: </a.css>; rel=preload\r\nNoColonHere\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                        }
+                        "/bad101" => {
+                            b"HTTP/1.1 101 Switching Protocols\r\nBad Header Line\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n"
+                        }
                         "/hop" => {
                             b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive, X-Hop\r\nX-Hop: secret\r\nKeep-Alive: timeout=5\r\nTrailer: X-Trailer\r\n\r\nok"
                         }
@@ -5294,12 +5303,65 @@ async fn http_sys_rejects_invalid_upstream_framing_and_strips_hop_headers() {
     assert!(resp.error.is_empty(), "http 注册失败：{}", resp.error);
     spawn_provider(conn, port, run_id, local);
 
-    // 上游响应 framing 非法（CL+TE / 重复 CL / 不支持的 TE）→ 失败关闭。
-    // raw vhost 在 `validate_response_framing` 失败时回自己的错误页（当前是
-    // 404；曾为 502），桥透传这个最终响应；若 vhost 把非法响应写到 visitor，
-    // 桥自己的 validate_response_framing 会回 502。两者都算拒绝，绝不能被
-    // 当成 200 把含混的边界转发。
-    for path in ["/clte", "/dupcl", "/badte"] {
+    // Round 28 起 framing 口径对齐 Go 1.26：CL+TE: chunked 与「取值相同的
+    // 重复 CL」是合法输入，须被规范化后正常转发（不能误拒）。
+    // （vhost 的 strip_hop_by_hop 会去掉被 TE 覆盖的 CL / 合并重复 CL。）
+    let mut s = TcpStream::connect(("127.0.0.1", vhost_port)).await.unwrap();
+    s.write_all(b"GET /clte HTTP/1.1\r\nHost: demo.example.com\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut raw = Vec::new();
+    tokio::time::timeout(Duration::from_secs(3), s.read_to_end(&mut raw))
+        .await
+        .expect("clte 响应超时")
+        .unwrap();
+    let text = String::from_utf8_lossy(&raw);
+    let lower = text.to_ascii_lowercase();
+    assert!(
+        text.starts_with("HTTP/1.1 200 OK"),
+        "CL+TE: chunked 应按 TE 定界并 200：{text}"
+    );
+    assert!(
+        lower.contains("transfer-encoding: chunked"),
+        "CL+TE 规范化后必须保留 chunked framing：{text}"
+    );
+    assert!(
+        !lower.contains("content-length:"),
+        "CL+TE 规范化后必须删掉被 TE 覆盖的 Content-Length：{text}"
+    );
+    assert!(
+        text.ends_with("0\r\n\r\n"),
+        "chunked 终止块必须到达：{text}"
+    );
+
+    let mut s = TcpStream::connect(("127.0.0.1", vhost_port)).await.unwrap();
+    s.write_all(b"GET /dupcl HTTP/1.1\r\nHost: demo.example.com\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut raw = Vec::new();
+    tokio::time::timeout(Duration::from_secs(3), s.read_to_end(&mut raw))
+        .await
+        .expect("dupcl 响应超时")
+        .unwrap();
+    let text = String::from_utf8_lossy(&raw);
+    let lower = text.to_ascii_lowercase();
+    assert!(
+        text.starts_with("HTTP/1.1 200 OK"),
+        "取值相同的重复 CL 应合并后 200：{text}"
+    );
+    assert_eq!(
+        lower.matches("content-length:").count(),
+        1,
+        "重复 CL 必须合并为一个：{text}"
+    );
+    assert!(text.ends_with("ok"), "响应体应为 ok：{text}");
+
+    // 真正非法的形态（非唯一 chunked 的 TE / 畸形响应头行 / 畸形 103 / 畸形
+    // 101）→ 失败关闭。raw vhost 在 `parse_upstream_head` /
+    // `validate_response_framing` 失败时回自己的错误页（当前 404）；若非法
+    // 响应真的写到 visitor，桥自己的同口径校验会回 502。两者都算拒绝，
+    // 绝不能被当成 200 把含混的边界转发。
+    for path in ["/badte", "/badline", "/bad103", "/bad101"] {
         let mut s = TcpStream::connect(("127.0.0.1", vhost_port)).await.unwrap();
         let req =
             format!("GET {path} HTTP/1.1\r\nHost: demo.example.com\r\nConnection: close\r\n\r\n");
@@ -5312,7 +5374,7 @@ async fn http_sys_rejects_invalid_upstream_framing_and_strips_hop_headers() {
         let text = String::from_utf8_lossy(&raw);
         assert!(
             text.starts_with("HTTP/1.1 404") || text.starts_with("HTTP/1.1 502"),
-            "{path}: 非法上游响应 framing 应被拒绝（404/502）：{text}"
+            "{path}: 非法上游响应头/framing 应被拒绝（404/502）：{text}"
         );
     }
 
@@ -5495,6 +5557,399 @@ async fn http_sys_early_response_closes_keepalive_connection() {
     assert!(rest.is_empty(), "413 之后不应有残留字节：{rest:?}");
 }
 
+/// Round 28（review finding 1）：正常读完的 POST/PUT 定长请求体不能再被误判为
+/// early response；否则每条 POST 响应都会被迫 `Connection: close`，第二次
+/// keep-alive 请求失败，而且响应完成后还会 cancel 掉连接。
+#[cfg(target_os = "windows")]
+#[tokio::test]
+async fn http_sys_post_keepalive_survives_complete_fixed_body() {
+    use std::sync::atomic::Ordering;
+
+    let (local, accepts) = http_sys_echo_backend().await;
+    let vhost_port = free_port();
+    let mut cfg = base_cfg();
+    cfg.vhost_http_port = Some(vhost_port);
+    cfg.http_sys = http_sys_cfg_with_prefix(&format!("http://127.0.0.1:{vhost_port}/"));
+    let port = start_server(cfg).await;
+    let (mut conn, run_id) = login(port, TOKEN, "web").await;
+    let resp = register_proxy(
+        &mut conn,
+        NewProxy {
+            proxy_name: "site".into(),
+            proxy_type: "http".into(),
+            custom_domains: vec!["demo.example.com".into()],
+            ..Default::default()
+        },
+    )
+    .await;
+    assert!(resp.error.is_empty(), "http 注册失败：{}", resp.error);
+    spawn_provider(conn, port, run_id, local);
+
+    let mut s = TcpStream::connect(("127.0.0.1", vhost_port)).await.unwrap();
+    s.write_all(
+        b"POST /p1 HTTP/1.1\r\nHost: demo.example.com\r\nContent-Length: 5\r\n\
+          Connection: keep-alive\r\n\r\nhello",
+    )
+    .await
+    .unwrap();
+    let (head, body) = read_http_response(&mut s).await;
+    assert!(head.starts_with("HTTP/1.1 200 OK"), "POST 应 200：{head}");
+    assert!(
+        !head.to_ascii_lowercase().contains("connection: close"),
+        "完整读完的 POST 请求体不能被当成 early response：{head}"
+    );
+    assert_eq!(String::from_utf8_lossy(&body), "pong:POST:/p1:hello");
+
+    // 同一条客户端连接上的第二条请求必须能正常得到响应。
+    s.write_all(
+        b"POST /p2 HTTP/1.1\r\nHost: demo.example.com\r\nContent-Length: 5\r\n\
+          Connection: close\r\n\r\nworld",
+    )
+    .await
+    .unwrap();
+    let (head2, body2) = read_http_response(&mut s).await;
+    assert!(
+        head2.starts_with("HTTP/1.1 200 OK"),
+        "keep-alive POST 的第二条请求应成功：{head2}"
+    );
+    assert_eq!(String::from_utf8_lossy(&body2), "pong:POST:/p2:world");
+    assert_eq!(
+        accepts.load(Ordering::SeqCst),
+        1,
+        "两条 keep-alive POST 应复用同一条 HTTP 上游连接"
+    );
+}
+
+/// Round 28（review finding 1）：chunked 请求体读到终止块 `0\r\n\r\n` 后也必须
+/// 算逻辑完成（handler 通常不会再 poll 一次去观察 channel 关闭）。
+#[cfg(target_os = "windows")]
+#[tokio::test]
+async fn http_sys_post_keepalive_survives_complete_chunked_body() {
+    let local = http_sys_chunked_echo_backend().await;
+    let vhost_port = free_port();
+    let mut cfg = base_cfg();
+    cfg.vhost_http_port = Some(vhost_port);
+    cfg.http_sys = http_sys_cfg_with_prefix(&format!("http://127.0.0.1:{vhost_port}/"));
+    let port = start_server(cfg).await;
+    let (mut conn, run_id) = login(port, TOKEN, "web").await;
+    let resp = register_proxy(
+        &mut conn,
+        NewProxy {
+            proxy_name: "site".into(),
+            proxy_type: "http".into(),
+            custom_domains: vec!["demo.example.com".into()],
+            ..Default::default()
+        },
+    )
+    .await;
+    assert!(resp.error.is_empty(), "http 注册失败：{}", resp.error);
+    spawn_provider(conn, port, run_id, local);
+
+    let mut s = TcpStream::connect(("127.0.0.1", vhost_port)).await.unwrap();
+    s.write_all(
+        b"POST /c1 HTTP/1.1\r\nHost: demo.example.com\r\nTransfer-Encoding: chunked\r\n\
+          Connection: keep-alive\r\n\r\n5\r\nhello\r\n0\r\n\r\n",
+    )
+    .await
+    .unwrap();
+    let (head, body) = read_http_response(&mut s).await;
+    assert!(
+        head.starts_with("HTTP/1.1 200 OK"),
+        "chunked POST 应 200：{head}"
+    );
+    assert!(
+        !head.to_ascii_lowercase().contains("connection: close"),
+        "读完终止块的 chunked POST 不能被当成 early response：{head}"
+    );
+    assert_eq!(String::from_utf8_lossy(&body), "pong:POST:/c1:hello");
+
+    // 后端只认 chunked 请求体：第二条也用 chunked POST 验证 keep-alive 复用。
+    s.write_all(
+        b"POST /c2 HTTP/1.1\r\nHost: demo.example.com\r\nTransfer-Encoding: chunked\r\n\
+          Connection: close\r\n\r\n5\r\nworld\r\n0\r\n\r\n",
+    )
+    .await
+    .unwrap();
+    let (head2, body2) = read_http_response(&mut s).await;
+    assert!(
+        head2.starts_with("HTTP/1.1 200 OK"),
+        "chunked POST 后的 keep-alive 请求应成功：{head2}"
+    );
+    assert_eq!(String::from_utf8_lossy(&body2), "pong:POST:/c2:world");
+}
+
+// ---------------------------------------------------------------------------
+// Round 28：HTTP.sys WS / HTTP Upgrade 传输的**数据面**（不只是登录）
+//
+// 工作连接登录后会被服务端放进空闲池，`handle_stream` 随即返回；但流（以及
+// 里面的 HttpSysVisitor clone）还在池里，之后才被 `StartWorkConn` + 代理数据
+// 使用。旧实现 handler 返回时立刻 `visitor.finish()`，把 state 标成 Completed，
+// 池里的写就撞上 "HTTP.sys 响应已经完成"。这里用真实 client + http 代理 +
+// 回显后端验证数据面。
+// ---------------------------------------------------------------------------
+
+#[cfg(target_os = "windows")]
+async fn ws_work_conn(
+    hs_port: u16,
+    run_id: &str,
+    local: SocketAddr,
+    path: &str,
+) -> anyhow::Result<()> {
+    let stream = TcpStream::connect(("127.0.0.1", hs_port)).await?;
+    let ws = nfrp_common::ws::connect(stream, "127.0.0.1", path, &[])
+        .await
+        .map_err(|e| anyhow::anyhow!("WS 工作连接握手失败：{e}"))?;
+    let ts = util::now_unix_secs() as i64;
+    let (mut work, leftover, _start) =
+        conn::client_work_conn(Box::pin(ws), WireVersion::V2, run_id, TOKEN, ts).await?;
+    let mut dst = TcpStream::connect(local).await?;
+    if !leftover.is_empty() {
+        dst.write_all(&leftover).await?;
+    }
+    util::relay_between(&mut work, &mut dst).await?;
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn spawn_ws_work_provider(
+    mut conn: FrpConn,
+    hs_port: u16,
+    run_id: String,
+    local: SocketAddr,
+    path: String,
+) {
+    tokio::spawn(async move {
+        while let Ok(Some(msg)) = conn.recv_msg().await {
+            if matches!(msg, FrpMessage::ReqWorkConn) {
+                let run = run_id.clone();
+                let path = path.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = ws_work_conn(hs_port, &run, local, &path).await {
+                        eprintln!("HTTP.sys WS 工作连接出错：{e:#}");
+                    }
+                });
+            }
+        }
+    });
+}
+
+#[cfg(target_os = "windows")]
+async fn http_upgrade_work_conn(
+    hs_port: u16,
+    run_id: &str,
+    local: SocketAddr,
+    upgrade_cfg: nfrp_common::http_upgrade::HttpUpgradeConfig,
+) -> anyhow::Result<()> {
+    let stream = TcpStream::connect(("127.0.0.1", hs_port)).await?;
+    let upgraded = nfrp_common::http_upgrade::connect(stream, "127.0.0.1", &upgrade_cfg, &[])
+        .await
+        .map_err(|e| anyhow::anyhow!("HTTP Upgrade 工作连接握手失败：{e}"))?;
+    let ts = util::now_unix_secs() as i64;
+    let (mut work, leftover, _start) =
+        conn::client_work_conn(Box::pin(upgraded), WireVersion::V2, run_id, TOKEN, ts).await?;
+    let mut dst = TcpStream::connect(local).await?;
+    if !leftover.is_empty() {
+        dst.write_all(&leftover).await?;
+    }
+    util::relay_between(&mut work, &mut dst).await?;
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn spawn_http_upgrade_work_provider(
+    mut conn: FrpConn,
+    hs_port: u16,
+    run_id: String,
+    local: SocketAddr,
+    upgrade_cfg: nfrp_common::http_upgrade::HttpUpgradeConfig,
+) {
+    tokio::spawn(async move {
+        while let Ok(Some(msg)) = conn.recv_msg().await {
+            if matches!(msg, FrpMessage::ReqWorkConn) {
+                let run = run_id.clone();
+                let cfg = upgrade_cfg.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = http_upgrade_work_conn(hs_port, &run, local, cfg).await {
+                        eprintln!("HTTP.sys HTTP Upgrade 工作连接出错：{e:#}");
+                    }
+                });
+            }
+        }
+    });
+}
+
+/// 通过 HTTP.sys 的 WS 传输完成控制登录 + 工作连接注册 + http 代理数据面。
+/// 覆盖默认与自定义 WS path；同一客户端连接连发两条请求以验证池化工作连接
+/// 在整个生命周期里都还能写。
+#[cfg(target_os = "windows")]
+#[tokio::test]
+async fn http_sys_ws_transport_data_path_default_and_custom_path() {
+    let (local, _accepts) = http_sys_echo_backend().await;
+    for path in [nfrp_common::ws::FRP_WS_PATH, "/r28-ws-custom"] {
+        let hs_port = free_port();
+        let main_port = free_port();
+        let listener = TcpListener::bind(("127.0.0.1", main_port)).await.unwrap();
+        let cfg = ServerConfig {
+            bind_addr: "127.0.0.1".into(),
+            bind_port: Some(main_port),
+            vhost_http_port: Some(hs_port),
+            tcp_mux: false,
+            websocket: nfrp_common::ws::WebSocketConfig {
+                path: path.into(),
+                ..Default::default()
+            },
+            http_sys: http_sys_cfg_with_prefix(&format!("http://127.0.0.1:{hs_port}/")),
+            token: TOKEN.into(),
+            ..Default::default()
+        };
+        tokio::spawn(async move {
+            if let Err(e) = serve_on(listener, Arc::new(cfg), Arc::new(Registry::unlimited())).await
+            {
+                eprintln!("HTTP.sys WS 数据面测试服务端退出：{e:#}");
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(120)).await;
+
+        let stream = TcpStream::connect(("127.0.0.1", hs_port)).await.unwrap();
+        let ws = tokio::time::timeout(
+            Duration::from_secs(5),
+            nfrp_common::ws::connect(stream, "127.0.0.1", path, &[]),
+        )
+        .await
+        .expect("WS 控制连接握手超时")
+        .expect("WS 控制连接握手失败");
+        let (mut conn, run_id, _udp, _caps) = conn::client_handshake(
+            Box::pin(ws),
+            WireVersion::V2,
+            &nfrp_common::security::Credential::Token(TOKEN.to_string()),
+            "e2e-ws-data",
+            "ws-user",
+            &empty_metas(),
+            0,
+            Default::default(),
+        )
+        .await
+        .expect("WS 控制登录失败");
+        let resp = register_proxy(
+            &mut conn,
+            NewProxy {
+                proxy_name: "site".into(),
+                proxy_type: "http".into(),
+                custom_domains: vec!["demo.example.com".into()],
+                ..Default::default()
+            },
+        )
+        .await;
+        assert!(resp.error.is_empty(), "http 注册失败：{}", resp.error);
+        spawn_ws_work_provider(conn, hs_port, run_id, local, path.to_string());
+
+        // 数据面：普通 HTTP vhost 请求要经 WS 池化工作连接到达内网 echo。
+        let mut s = TcpStream::connect(("127.0.0.1", hs_port)).await.unwrap();
+        s.write_all(
+            b"GET /ws-data1 HTTP/1.1\r\nHost: demo.example.com\r\nConnection: keep-alive\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let (head, body) = tokio::time::timeout(Duration::from_secs(5), read_http_response(&mut s))
+            .await
+            .unwrap_or_else(|_| panic!("WS 数据面（{path}）第一条请求超时"));
+        assert!(
+            head.starts_with("HTTP/1.1 200 OK"),
+            "WS 数据面（{path}）应 200：{head}"
+        );
+        assert_eq!(String::from_utf8_lossy(&body), "pong:GET:/ws-data1:");
+
+        s.write_all(
+            b"GET /ws-data2 HTTP/1.1\r\nHost: demo.example.com\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let (head2, body2) =
+            tokio::time::timeout(Duration::from_secs(5), read_http_response(&mut s))
+                .await
+                .unwrap_or_else(|_| panic!("WS 数据面（{path}）第二条请求超时"));
+        assert!(
+            head2.starts_with("HTTP/1.1 200 OK"),
+            "WS 数据面（{path}）第二条请求应 200：{head2}"
+        );
+        assert_eq!(String::from_utf8_lossy(&body2), "pong:GET:/ws-data2:");
+    }
+}
+
+/// 通过 HTTP.sys 的 http-upgrade 传输完成控制登录 + 工作连接注册 + http 代理
+/// 数据面（默认 `frp` 令牌 + 自定义 path）。
+#[cfg(target_os = "windows")]
+#[tokio::test]
+async fn http_sys_http_upgrade_transport_data_path() {
+    let (local, _accepts) = http_sys_echo_backend().await;
+    let hs_port = free_port();
+    let main_port = free_port();
+    let listener = TcpListener::bind(("127.0.0.1", main_port)).await.unwrap();
+    let server_upgrade = nfrp_common::http_upgrade::HttpUpgradeConfig {
+        path: "/r28-hu".into(),
+        upgrade: "frp".into(),
+        ..Default::default()
+    };
+    let cfg = ServerConfig {
+        bind_addr: "127.0.0.1".into(),
+        bind_port: Some(main_port),
+        vhost_http_port: Some(hs_port),
+        tcp_mux: false,
+        http_upgrade: server_upgrade.clone(),
+        http_sys: http_sys_cfg_with_prefix(&format!("http://127.0.0.1:{hs_port}/")),
+        token: TOKEN.into(),
+        ..Default::default()
+    };
+    tokio::spawn(async move {
+        if let Err(e) = serve_on(listener, Arc::new(cfg), Arc::new(Registry::unlimited())).await {
+            eprintln!("HTTP.sys HTTP Upgrade 数据面测试服务端退出：{e:#}");
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    let stream = TcpStream::connect(("127.0.0.1", hs_port)).await.unwrap();
+    let upgraded = nfrp_common::http_upgrade::connect(stream, "127.0.0.1", &server_upgrade, &[])
+        .await
+        .expect("HTTP Upgrade 控制连接握手失败");
+    let (mut conn, run_id, _udp, _caps) = conn::client_handshake(
+        Box::pin(upgraded),
+        WireVersion::V2,
+        &nfrp_common::security::Credential::Token(TOKEN.to_string()),
+        "e2e-hu-data",
+        "hu-user",
+        &empty_metas(),
+        0,
+        Default::default(),
+    )
+    .await
+    .expect("HTTP Upgrade 控制登录失败");
+    let resp = register_proxy(
+        &mut conn,
+        NewProxy {
+            proxy_name: "site".into(),
+            proxy_type: "http".into(),
+            custom_domains: vec!["demo.example.com".into()],
+            ..Default::default()
+        },
+    )
+    .await;
+    assert!(resp.error.is_empty(), "http 注册失败：{}", resp.error);
+    spawn_http_upgrade_work_provider(conn, hs_port, run_id, local, server_upgrade);
+
+    let mut s = TcpStream::connect(("127.0.0.1", hs_port)).await.unwrap();
+    s.write_all(b"GET /hu-data HTTP/1.1\r\nHost: demo.example.com\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let (head, body) = tokio::time::timeout(Duration::from_secs(5), read_http_response(&mut s))
+        .await
+        .expect("HTTP Upgrade 数据面请求超时");
+    assert!(
+        head.starts_with("HTTP/1.1 200 OK"),
+        "HTTP Upgrade 数据面应 200：{head}"
+    );
+    assert_eq!(String::from_utf8_lossy(&body), "pong:GET:/hu-data:");
+}
+
 // ---------------------------------------------------------------------------
 // Round 26：Windows HTTP.sys offload（vhost HTTP / WS / HTTP Upgrade）
 // ---------------------------------------------------------------------------
@@ -5572,6 +6027,102 @@ async fn http_sys_echo_backend() -> (SocketAddr, Arc<std::sync::atomic::AtomicUs
         }
     });
     (addr, accepts)
+}
+
+/// 只接受 chunked 请求体的 keep-alive 回显后端：逐块解出 body，回
+/// `pong:{method}:{path}:{body}`。用于验证 HTTP.sys 桥「重编码 chunked 请求
+/// 体」时，终止块被 handler 读到后不会被误判成 early response。
+#[cfg(target_os = "windows")]
+async fn http_sys_chunked_echo_backend() -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf: Vec<u8> = Vec::new();
+                let mut tmp = [0u8; 4096];
+                loop {
+                    let head_end = loop {
+                        if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break i + 4;
+                        }
+                        let n = match s.read(&mut tmp).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => n,
+                        };
+                        buf.extend_from_slice(&tmp[..n]);
+                    };
+                    let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+                    let mut it = head.lines().next().unwrap_or("").split_whitespace();
+                    let method = it.next().unwrap_or("").to_string();
+                    let path = it.next().unwrap_or("/").to_string();
+                    let mut cursor = head_end;
+                    let mut body = Vec::new();
+                    loop {
+                        let line_end = loop {
+                            if let Some(i) = buf[cursor..].windows(2).position(|w| w == b"\r\n") {
+                                break cursor + i;
+                            }
+                            let n = match s.read(&mut tmp).await {
+                                Ok(0) | Err(_) => return,
+                                Ok(n) => n,
+                            };
+                            buf.extend_from_slice(&tmp[..n]);
+                        };
+                        let line = String::from_utf8_lossy(&buf[cursor..line_end]).to_string();
+                        let size =
+                            usize::from_str_radix(line.split(';').next().unwrap_or("").trim(), 16)
+                                .unwrap_or(0);
+                        cursor = line_end + 2;
+                        if size == 0 {
+                            // 跳过 trailers（含终止 CRLF）。
+                            loop {
+                                let trailer_end = loop {
+                                    if let Some(i) =
+                                        buf[cursor..].windows(2).position(|w| w == b"\r\n")
+                                    {
+                                        break cursor + i;
+                                    }
+                                    let n = match s.read(&mut tmp).await {
+                                        Ok(0) | Err(_) => return,
+                                        Ok(n) => n,
+                                    };
+                                    buf.extend_from_slice(&tmp[..n]);
+                                };
+                                let empty = trailer_end == cursor;
+                                cursor = trailer_end + 2;
+                                if empty {
+                                    break;
+                                }
+                            }
+                            break;
+                        }
+                        while buf.len() < cursor + size + 2 {
+                            let n = match s.read(&mut tmp).await {
+                                Ok(0) | Err(_) => return,
+                                Ok(n) => n,
+                            };
+                            buf.extend_from_slice(&tmp[..n]);
+                        }
+                        body.extend_from_slice(&buf[cursor..cursor + size]);
+                        cursor += size + 2;
+                    }
+                    buf.drain(..cursor);
+                    let body_text = String::from_utf8_lossy(&body);
+                    let out = format!("pong:{method}:{path}:{body_text}");
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{}",
+                        out.len(),
+                        out
+                    );
+                    if s.write_all(resp.as_bytes()).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    addr
 }
 
 #[cfg(target_os = "windows")]

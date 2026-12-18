@@ -23,7 +23,7 @@ use std::{
 use anyhow::{anyhow, Context, Result};
 use nfrp_common::{config::ServerConfig, util};
 use tokio::net::TcpListener;
-use tracing::debug;
+use tracing::{debug, info};
 
 use crate::{
     limits::Permit,
@@ -258,6 +258,9 @@ pub(crate) async fn register_proxy_with_resume_port(
                 );
                 // 刷新代次：本次续传确实"碰过"它，宽限期对账时不能当成陈旧条目。
                 client.set_proxy_registration(&m.proxy_name, addr.clone(), signature.clone());
+                // 续传可能带着同一份配置（也可能换了 annotations 等展示字段）；
+                // 管理 API 始终回显最近一次收到的原始 `NewProxy`。
+                client.set_proxy_api_config(&m.proxy_name, m);
                 remember_auto_assigned_port(registry, client, m, &addr);
                 registry.note_proxy_started(
                     &m.proxy_name,
@@ -378,6 +381,9 @@ pub(crate) async fn register_proxy_with_resume_port(
             &client.client_id,
         );
         client.set_proxy_registration(&m.proxy_name, addr.clone(), signature);
+        // 管理 API 回显用的原始配置（`subdomain` / `annotations` / 原始
+        // `locations` 等；注册各分支已经 `add_proxy`，这里统一回填）。
+        client.set_proxy_api_config(&m.proxy_name, m);
         // 记下 `remotePort = 0` 实际分到的端口：之后被 CloseProxy（健康检查
         // 失败）/ 面板移除时条目会被删掉，但重注册仍能凭它拿回同一公网端口。
         remember_auto_assigned_port(registry, client, m, addr);
@@ -1242,8 +1248,24 @@ where
     Fut: Future<Output = std::io::Result<(tokio::net::TcpStream, std::net::SocketAddr)>>,
 {
     let mut consecutive_failures: u32 = 0;
+    // 优雅关闭：收到退出信号后停止接受新用户连接并 drop listener（端口即刻
+    // 释放；已在途的 relay 由 `bridge` 侧的任务守卫计入排空等待）。
+    // 未安装协调器（直接调用的单测）时 `wait_opt` 永远 pending，行为不变。
+    let shutdown = registry.shutdown();
     loop {
-        match accept().await {
+        if shutdown.as_ref().is_some_and(|s| s.is_shutting_down()) {
+            info!(port = remote_port, "优雅关闭：TCP 代理端口停止接受新连接");
+            break;
+        }
+        let accepted = tokio::select! {
+            biased;
+            _ = crate::serve::Shutdown::wait_opt(&shutdown) => {
+                info!(port = remote_port, "优雅关闭：TCP 代理端口停止接受新连接");
+                break;
+            }
+            accepted = accept() => accepted,
+        };
+        match accepted {
             Ok((stream, peer)) => {
                 consecutive_failures = 0;
                 // **数据面也要过 ACL**。

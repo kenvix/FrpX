@@ -83,6 +83,14 @@ dashboard_pwd = "换成强口令"
 * 配置键名镜像 frp，`frps.toml` 基本可直接用
 * Windows 的 `[httpSys]` 与 HTTP Upgrade（`http-upgrade` / `http-upgrade-tls`、`[transport.httpUpgrade]`）是 NFrp 专属扩展；官方 frp 0.72.1 不认识这些字段/协议
 
+## Round 28 官方对齐要点
+
+- **h2c**：raw vhost listener（及 raw 主端口 HTTP vhost mux）支持 prior-knowledge 明文 HTTP/2，与 HTTP/1.1 共用端口；限制为 250 并发流、64 KiB 头部、10 秒握手。HTTP.sys 的 HTTP/2 仅 TLS，Windows 默认接管 `vhostHTTPPort`；需 h2c 时设 `[httpSys] enable = false` 或使用 raw 端口。h2 `CONNECT` 与 RFC 8441 WebSocket 是 NFrp 超集，`Upgrade: h2c` 与官方一样不实现。
+- **HTTP.sys**：`https://` 前缀只匹配 `wss` / `http-upgrade-tls`，`http://` 才匹配明文 `websocket` / `http-upgrade`；完整 POST/PUT 保持 keep-alive，非法上游头/分帧 fail closed，无 body 且无 `Content-Length` 的 POST 仍回 411。自动 HTTPS 接管要求 SSL 绑定覆盖所有推导前缀 host；Ctrl+C 最多排空 5 秒（best-effort，官方 frp 不排空）。
+- **vhost HTTP**：XFF 追加对端；`X-Forwarded-Host`/`X-Forwarded-Proto` 覆盖；`Forwarded` 删除；不自动添加 `X-Real-IP`；`OPTIONS *` 在路由/鉴权前回 200；401/407 为 `Restricted` realm + Go 同款文本 body + keep-alive；自动 gzip 协商/解压、响应版本归一、响应 CL+TE/重复 CL/204/304 framing 对齐 Go；请求 CL+TE 仍严格。
+- **pprof / assets**：`/debug/pprof/profile` 默认 30 秒、无 60 秒上限；Windows 等非原生平台返回合法合成 pprof（200），`trace` 回 501；`webServer` pprof 匿名，`metricsServer` 需 Basic Auth。`assetsDir` 使用官方 `/static/` 布局（`/` 301 `/static/`），仅 GET（HEAD 405）。
+- **VirtualNet / 关闭**：支持 IPv4/IPv6（`fd00::/64`、ICMPv6/ND）；Windows Wintun 名唯一。NFrp 原生 VirtualNet 控制面与官方不互通。`nfrp-server verify` 无 `-c` 打印 `the configuration file is not specified` 并退出 0；用法错误退出 1，`--help`/`-v` 退出 0。
+
 ## 安全
 
 安全修复记录（第一 ~ 第十七轮，覆盖 v0.5.5 ~ v0.6.6）见 [SECURITY-ALL-FIXES.md](../SECURITY-ALL-FIXES.md)；

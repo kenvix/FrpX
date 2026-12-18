@@ -11,11 +11,11 @@ use serde::{Deserialize, Serialize};
 use crate::error::Result;
 
 use super::defaults::{
-    de_keepalive_seconds, default_client_id, default_control_port, default_dial_server_keepalive,
-    default_dial_server_timeout, default_heartbeat_interval, default_heartbeat_timeout,
-    default_log_level, default_log_max_days, default_nat_hole_stun_server, default_pool_count,
-    default_predict_window, default_quic_keepalive_period, default_quic_max_idle_timeout,
-    default_quic_max_incoming_streams, default_reconnect_interval,
+    default_client_id, default_dial_server_keepalive, default_dial_server_timeout,
+    default_heartbeat_interval, default_heartbeat_timeout, default_log_level, default_log_max_days,
+    default_nat_hole_stun_server, default_pool_count, default_predict_window,
+    default_quic_keepalive_period, default_quic_max_idle_timeout,
+    default_quic_max_incoming_streams, default_reconnect_interval, default_server_port,
     default_tcp_mux_keepalive_interval, default_transport_protocol, default_true,
     default_udp_packet_size, default_webserver_addr, default_xtcp_transport, is_http_upgrade,
     is_http_upgrade_tls, is_websocket, is_wss,
@@ -35,13 +35,18 @@ use super::proxy::{ProxyConfig, VisitorConfig};
 ///
 /// 与 `server.rs` 的 `de_bind_port_zero_default` 同一套做法；[`ClientConfig::complete`]
 /// 里还会再兜一层，照顾直接构造 `ClientConfig` 的调用方。
-fn de_server_port_zero_default<'de, D>(deserializer: D) -> std::result::Result<u16, D::Error>
+///
+/// 官方字段是 Go `int`（不是 `uint16`）：`-1` / `65536` / `70000` 在
+/// `frpc verify` 都通过，直到真正拨号时 Go 的 `net.Dial` 才报
+/// `address -1: invalid port`。所以这里用 `i64` 接收并把范围校验留到拨号期
+/// （见 `client/src/dial.rs`），而不是在反序列化阶段提前拒绝。
+fn de_server_port_zero_default<'de, D>(deserializer: D) -> std::result::Result<i64, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    let port = u16::deserialize(deserializer)?;
+    let port = i64::deserialize(deserializer)?;
     Ok(if port == 0 {
-        super::defaults::DEFAULT_CONTROL_PORT
+        i64::from(super::defaults::DEFAULT_CONTROL_PORT)
     } else {
         port
     })
@@ -68,11 +73,16 @@ pub struct ClientConfig {
     ///
     /// 显式 `0` 按官方 `ClientCommonConfig.Complete()` 折算成默认 7000
     /// （serde 反序列化与 [`Self::complete`] 都会归一）。
+    ///
+    /// 类型是 `i64` 而非 `u16`：官方 `serverPort` 是 Go `int`，`verify` 接受
+    /// `-1` / `65536` / `70000` 这类 int 值，范围错误到拨号时才暴露
+    /// （`dial tcp: address 65536: invalid port`）。NFRP 把范围校验放在
+    /// `client/src/dial.rs`，与官方一样属于运行期错误。
     #[serde(
-        default = "default_control_port",
+        default = "default_server_port",
         deserialize_with = "de_server_port_zero_default"
     )]
-    pub server_port: u16,
+    pub server_port: i64,
 
     /// 服务端工作端口。留空则由服务端在 `LoginResp.work_port` 中下发。
     #[serde(default)]
@@ -324,8 +334,12 @@ pub struct ClientConfig {
     /// `0` = 不限（跟随系统默认超时）—— 与项目其它超时项"0 = 关掉这项"
     /// 的约定一致。注意官方把 0 折算成默认 10（`EmptyOr`），这里不复刻该
     /// 折算：写 0 的意图就是明确关掉。
+    ///
+    /// 有符号（官方 `int64`）：负数在官方会变成 Go `net.Dialer.Timeout < 0`
+    /// —— deadline 立即到期、拨号立刻以 `i/o timeout` 失败；NFRP 同样把
+    /// 负数视为"立即超时"（`dial_deadline` 返回 `Some(Instant::now())`）。
     #[serde(default = "default_dial_server_timeout")]
-    pub dial_server_timeout: u64,
+    pub dial_server_timeout: i64,
 
     /// 连接服务端时绑定的本地 IP（对应 frp `connectServerLocalIP`）。
     ///
@@ -347,12 +361,12 @@ pub struct ClientConfig {
     /// `0` 表示**不打开**（内核默认行为）—— 项目约定"0 = 关掉这项"；
     /// 官方把 0 折算成 7200，这里不复刻。
     ///
+    /// 官方是 `int64`，注释明确**负数 = 关闭 keep-alive**；NFRP 用 `i64`
+    /// 保留原始负值，运行期只对 `> 0` 打开（负数与 0 都等于不打开）。
+    ///
     /// 只对 TCP / WebSocket 拨号生效；KCP / QUIC 是 UDP，没有 TCP keepalive。
-    #[serde(
-        default = "default_dial_server_keepalive",
-        deserialize_with = "de_keepalive_seconds"
-    )]
-    pub dial_server_keepalive: u64,
+    #[serde(default = "default_dial_server_keepalive")]
+    pub dial_server_keepalive: i64,
 
     /// yamux 会话的保活间隔（秒，对应 frp `tcpMuxKeepaliveInterval`，官方默认 30）。
     ///
@@ -360,25 +374,28 @@ pub struct ClientConfig {
     /// （两边同源：官方在 client connector 与 server service 上设置同一个值）。
     /// 客户端侧的不同点：`tcp_mux = false` 时没有 yamux 会话，这一项无意义。
     ///
-    /// `0` = 关闭看门狗。
-    #[serde(
-        default = "default_tcp_mux_keepalive_interval",
-        deserialize_with = "de_keepalive_seconds"
-    )]
-    pub tcp_mux_keepalive_interval: u64,
+    /// `0`（以及官方允许的负数）= 关闭看门狗。
+    ///
+    /// 官方字段是 `int64`；负数会原样交给 Go yamux 的
+    /// `KeepAliveInterval`（`time.After(负数)` 立即到期）。NFRP 用 `i64`
+    /// 保留负值，运行期按 `<= 0` 统一当"关闭"。
+    #[serde(default = "default_tcp_mux_keepalive_interval")]
+    pub tcp_mux_keepalive_interval: i64,
 
     /// QUIC 心跳间隔（秒，官方 `transport.quic.keepalivePeriod`，默认 10）。
     ///
     /// 仅 `transport.protocol = "quic"` 生效；0 按官方 `util.EmptyOr` 语义
-    /// 回落默认值 10。
+    /// 回落默认值 10。官方 `QUICOptions` 三个字段都是 Go `int`（`int64`
+    /// 可写负值，`verify` 接受）；NFRP 用 `i64` 保留负值，运行期按 `<= 0`
+    /// 当"未设置"回落默认。
     #[serde(default = "default_quic_keepalive_period")]
-    pub quic_keepalive_period: u64,
+    pub quic_keepalive_period: i64,
 
     /// QUIC 连接空闲超时（秒，官方 `transport.quic.maxIdleTimeout`，默认 30）。
     ///
     /// 仅 `transport.protocol = "quic"` 生效；0 回落默认值 30。
     #[serde(default = "default_quic_max_idle_timeout")]
-    pub quic_max_idle_timeout: u64,
+    pub quic_max_idle_timeout: i64,
 
     /// 一条 QUIC 连接允许对端同时打开的双向流上限（官方
     /// `transport.quic.maxIncomingStreams`，默认 100000）。
@@ -386,7 +403,7 @@ pub struct ClientConfig {
     /// **不能留成 quinn 默认的 100**：1 条控制流 + 99 条工作流就会打满，
     /// 第 100 条之后的新工作连接会一直等流配额。0 回落默认值 100000。
     #[serde(default = "default_quic_max_incoming_streams")]
-    pub quic_max_incoming_streams: u64,
+    pub quic_max_incoming_streams: i64,
 
     // ---- xtcp 真 P2P ----
     /// 服务端牵线（rendezvous）用的 UDP 端口，需与服务端 `p2p_port` 一致。
@@ -547,12 +564,16 @@ pub struct ClientConfig {
     ///
     /// 与服务端同名字段同义、同默认（65507，官方默认 1500 但要保持现状
     /// 以免截断现有用户的大报文）。详见 `ServerConfig::udp_packet_size`。
+    ///
+    /// 官方字段是 `int64`：`-1` 也能通过 `verify`。NFRP 用 `i64` 接收，
+    /// 运行期经 [`super::clamp_udp_packet_size`] 把 `<= 0` 当作未设置、
+    /// 退回 NFRP 默认的 65507，超限夹到 65507。
     #[serde(
         default = "default_udp_packet_size",
         rename = "udpPacketSize",
         alias = "udp_packet_size"
     )]
-    pub udp_packet_size: usize,
+    pub udp_packet_size: i64,
 
     // ================= 扩展配置 =================
     // 同样全部默认关闭，老的 client.toml 行为不变。
@@ -615,7 +636,7 @@ impl Default for ClientConfig {
     fn default() -> Self {
         Self {
             server_addr: "127.0.0.1".into(),
-            server_port: default_control_port(),
+            server_port: default_server_port(),
             server_work_port: None,
             token: String::new(),
             nlink: crate::nlink::ClientNLinkConfig::default(),
@@ -1032,7 +1053,7 @@ impl ClientConfig {
     /// 避免带着空格去拼 `host:port`。
     pub fn complete(&mut self) {
         if self.server_port == 0 {
-            self.server_port = super::defaults::DEFAULT_CONTROL_PORT;
+            self.server_port = i64::from(super::defaults::DEFAULT_CONTROL_PORT);
         }
         let addr = self.server_addr.trim();
         self.server_addr = if addr.is_empty() {

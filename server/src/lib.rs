@@ -40,4 +40,6 @@ pub mod vnet;
 
 pub use pool::{ClientState, CtrlCmd};
 pub use registry::{Registry, ServerLimits};
-pub use serve::{limits_from, serve, serve_on, serve_on_with, serve_with, ServeExtras};
+pub use serve::{
+    limits_from, serve, serve_on, serve_on_with, serve_on_with_shutdown, serve_with, ServeExtras,
+};

@@ -61,7 +61,26 @@ use crate::{
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let cli = Cli::parse();
+    // 官方 frpc（cobra）对未知 flag / 未知子命令 / 非法 flag 值统一退出 1，
+    // 只有 `--help` / `-h` 退出 0；clap 默认对用法错误退出 2。这里按官方口径
+    // 归一化退出码（帮助仍走 0）。
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(e) if e.kind() == clap::error::ErrorKind::InvalidSubcommand => {
+            // 官方 `frpc nathole <未知子命令>` 打印 nathole help 并以 0 退出。
+            if std::env::args_os().any(|a| a == "nathole") {
+                let _ = cli::print_nathole_help();
+                std::process::exit(0);
+            }
+            let _ = e.print();
+            std::process::exit(1);
+        }
+        Err(e) => {
+            let code = if e.exit_code() == 0 { 0 } else { 1 };
+            let _ = e.print();
+            std::process::exit(code);
+        }
+    };
 
     if cli.pkg_version {
         println!("nfrp-client {}", env!("CARGO_PKG_VERSION"));
@@ -100,7 +119,13 @@ async fn main() -> Result<()> {
                 return Ok(());
             }
             Command::Nathole(a) => {
-                return nathole_discover(a, cli.config.as_deref(), cli.strict_config).await
+                if a.command.is_none() {
+                    // 官方 `frpc nathole`（不带子命令）打印 nathole help 并退出 0。
+                    cli::print_nathole_help()?;
+                    return Ok(());
+                }
+                let config = a.config.as_deref().or(cli.config.as_deref());
+                return nathole_discover(a, config, cli.strict_config).await;
             }
             _ => debug_assert!(cmd.is_single_proxy()),
         }
@@ -163,7 +188,7 @@ async fn main() -> Result<()> {
             cfg.server_addr = a.clone();
         }
         if let Some(p) = cli.server_port {
-            cfg.server_port = p;
+            cfg.server_port = i64::from(p);
         }
         if let Some(t) = &cli.token {
             cfg.token = t.clone();
@@ -375,6 +400,19 @@ async fn main() -> Result<()> {
             );
         }
         cfg.proxies = store::merge_initial(&cfg.proxies, restored);
+        // Round 28：store 文件现在同时持久化 visitors（官方 v0.72.1 的
+        // `{proxies:[...],visitors:[...]}` 形状）；启动时按与代理相同的口径
+        // 并进配置（配置里的同名 visitor 优先），随后与代理一起再过一遍
+        // `start` / `enabled` 过滤。
+        let restored_visitors = store.dynamic_visitors();
+        if !restored_visitors.is_empty() {
+            info!(
+                count = restored_visitors.len(),
+                names = %store.visitor_names().join(", "),
+                "从 store 恢复了动态添加的访客"
+            );
+        }
+        cfg.visitors = store::merge_initial_visitors(&cfg.visitors, restored_visitors);
         // store 恢复发生在配置解析（`start` / `enabled` 过滤）**之后**，所以
         // 这里必须按同一套规则再过滤一次：否则 `start` 没点名的动态代理、
         // 或 `enabled = false` 的 store 条目会绕过过滤被注册/启动。
@@ -658,6 +696,11 @@ async fn main() -> Result<()> {
                     session.abort();
                     let _ = session.await;
                     info!("收到 stop 命令（来自本地管理界面），客户端退出");
+                    // 官方 Stop 用 `GracefulClose(100ms)`：先回 HTTP 200 再退出。
+                    // 这里同样留出 100ms，避免主循环立刻返回把正在写 `stop
+                    // success` 响应 / 收尾的连接一起中止（`nfrp-client stop`
+                    // 会因此只看到连接被关闭）。
+                    tokio::time::sleep(Duration::from_millis(100)).await;
                     return Ok(());
                 }
             }
@@ -759,6 +802,7 @@ async fn main() -> Result<()> {
                 }
                 _ = wait_stop(&mut stop_rx) => {
                     info!("收到 stop 命令（来自本地管理界面），客户端退出");
+                    tokio::time::sleep(Duration::from_millis(100)).await;
                     return Ok(());
                 }
             }
@@ -829,7 +873,9 @@ async fn nathole_discover(
     config: Option<&std::path::Path>,
     strict: bool,
 ) -> Result<()> {
-    let NatholeCommand::Discover = args.command;
+    let Some(NatholeCommand::Discover) = args.command else {
+        return Ok(());
+    };
     let config_path = config
         .map(std::path::Path::to_path_buf)
         .unwrap_or_else(|| default_config_path("client.toml"));
@@ -915,10 +961,14 @@ fn startup_retry_delay(failures: u32) -> Duration {
 /// 只是建本地 socket，服务端不存在时不会报错，只能靠这个上限把它变成一次
 /// 可重试的失败。
 pub(crate) fn login_stage_timeout(cfg: &ClientConfig) -> Duration {
+    // dialServerTimeout < 0：Go 的 `net.Dialer.Timeout` 为负 → 立即 i/o timeout。
+    if cfg.dial_server_timeout < 0 {
+        return Duration::ZERO;
+    }
     let secs = if cfg.dial_server_timeout == 0 {
         10
     } else {
-        cfg.dial_server_timeout
+        cfg.dial_server_timeout as u64
     };
     Duration::from_secs(secs)
 }
@@ -1188,6 +1238,9 @@ mod startup_tests {
             10,
             "dialServerTimeout = 0（不设拨号超时）时登录阶段仍要死线"
         );
+        // 官方 Go `net.Dialer.Timeout < 0` → 立即 i/o timeout（不再兜底 10s）。
+        cfg.dial_server_timeout = -1;
+        assert_eq!(login_stage_timeout(&cfg), Duration::ZERO);
     }
 
     /// Round 25：visitor-only reload/移除不能只 abort 外层 run 任务：

@@ -231,7 +231,9 @@ pub(super) fn parse_include_file(raw: &str) -> Result<ClientConfig> {
         return decode_client_rendered(&format!("[common]\n{raw}"));
     }
 
-    let mut value: toml::Value = decode_config_value(raw)?;
+    let decoded = decode_config_value(raw)?;
+    let integral_floats_allowed = decoded.integral_floats_allowed;
+    let mut value: toml::Value = decoded.value;
     let has_server = value.as_table().is_some_and(|t| {
         t.keys()
             .any(|k| k.eq_ignore_ascii_case("server_addr") || k.eq_ignore_ascii_case("serverAddr"))
@@ -250,7 +252,10 @@ pub(super) fn parse_include_file(raw: &str) -> Result<ClientConfig> {
     // `ClientConfig`，随后仅取 `proxies` / `visitors`；common 段不跑
     // `ValidateClientCommonConfig`。所以这里走只解码入口，不因 include 里
     // 被忽略的 common 字段（如 `transport.tls.useSystemCa` 的耦合条件）拒绝。
-    decode_client_toml_rendered(&text)
+    // JSON include 的 `7000.0` 与 JSON 主配置一样要被 Go int 字段拒绝；
+    // 这里 round-trip 成 TOML 文本后重新识别会以为是 TOML，必须把原始格式
+    // 的 `integral_floats_allowed` 带过去覆盖。
+    decode_client_toml_rendered_with(&text, Some(integral_floats_allowed))
 }
 
 fn glob_inner(p: &[char], n: &[char]) -> bool {
@@ -681,11 +686,24 @@ pub fn parse_client_toml(raw: &str) -> Result<ClientConfig> {
 /// TOML 客户端配置的只解码路径（normalize + strict 解码），不做 common 段
 /// 的语义校验；主配置与 include 共用。
 fn decode_client_toml_rendered(raw: &str) -> Result<ClientConfig> {
-    let mut value: toml::Value = decode_config_value(raw)?;
+    decode_client_toml_rendered_with(raw, None)
+}
+
+/// [`decode_client_toml_rendered`] 的实现；`integral_floats_allowed` 为
+/// `Some` 时强制覆盖由当前文本识别出的格式语义（供 include 的 TOML 文本
+/// round-trip 保留原始 JSON 格式用）。
+fn decode_client_toml_rendered_with(
+    raw: &str,
+    integral_floats_allowed: Option<bool>,
+) -> Result<ClientConfig> {
+    let decoded = decode_config_value(raw)?;
+    let integral_floats_allowed =
+        integral_floats_allowed.unwrap_or(decoded.integral_floats_allowed);
+    let mut value: toml::Value = decoded.value;
     // 必须在 normalize **之前**扫描：normalize 会按搬家表改键名
     // （`poolCount` → `pool_count` 之类），拿原始键名对照清单才准。
     let unsupported = crate::frp_config::unsupported_fields(&value);
-    crate::frp_config::normalize_client(&mut value)?;
+    crate::frp_config::normalize_client(&mut value, integral_floats_allowed)?;
     // 官方 `ClientConfig` 的零值经过 `Complete()` 会把空 / 缺失的 `serverAddr`
     // 归一成 `127.0.0.1`；空文件、只有注释、顶层 `null` 的 YAML/JSON 都等于
     // 空配置，官方 `frpc verify` 直接通过。NFRP 的 `server_addr` 没有 serde
@@ -736,7 +754,9 @@ pub fn parse_server_toml(raw: &str) -> Result<ServerConfig> {
 }
 
 fn parse_server_toml_rendered(raw: &str) -> Result<ServerConfig> {
-    let mut value: toml::Value = decode_config_value(raw)?;
+    let decoded = decode_config_value(raw)?;
+    let integral_floats_allowed = decoded.integral_floats_allowed;
+    let mut value: toml::Value = decoded.value;
     // 与客户端同理：必须在 normalize **之前**扫（normalize 会改键名）。
     let unsupported = crate::frp_config::unsupported_server_fields(&value);
     // 在 normalize **之前**记录"用户有没有显式写过 bind_addr"。
@@ -750,7 +770,7 @@ fn parse_server_toml_rendered(raw: &str) -> Result<ServerConfig> {
                 .any(|k| k.eq_ignore_ascii_case("bind_addr") || k.eq_ignore_ascii_case("bindAddr"))
         })
         .unwrap_or(false);
-    crate::frp_config::normalize_server(&mut value)?;
+    crate::frp_config::normalize_server(&mut value, integral_floats_allowed)?;
     let web_tls_present = has_tls_table(&value, "webServer");
     let metrics_tls_present = has_tls_table(&value, "metricsServer");
     let mut cfg: ServerConfig = deserialize_strict(&value, "server")?;
@@ -775,16 +795,36 @@ fn parse_server_toml_rendered(raw: &str) -> Result<ServerConfig> {
     Ok(cfg)
 }
 
-/// 把配置文本解码成 `toml::Value`：TOML 优先，失败后接受官方 v0.72.1 的
+/// 解码后的值 + 该格式的 Go-int 浮点语义。
+struct DecodedConfig {
+    value: toml::Value,
+    /// 只有 TOML / YAML 路径允许把整值 float 折成 int（官方先解成 `any` 再
+    /// `json.Marshal`，`7000.0` 变 `"7000"`）。
+    ///
+    /// JSON 路径官方直接 `encoding/json.Unmarshal` 原始字节：Go int 字段
+    /// 只认整数字面量，`{"serverPort":7000.0}`（哪怕数值是整数）报
+    /// `cannot unmarshal number 7000.0 into int` —— 这里必须为 `false`。
+    integral_floats_allowed: bool,
+}
+
+/// 把配置文本解码成 [`DecodedConfig`]：TOML 优先，失败后接受官方 v0.72.1 的
 /// JSON / YAML 配置（`pkg/config/load.go:176-217`）。
 ///
 /// 官方 `LoadConfigure` 的顺序是：先试 TOML；TOML 失败时，首个非空白字节为
 /// `{` 就按 JSON 解，否则按 YAML 解。这里保持同样的识别顺序。JSON / YAML
 /// 数据模型先转成 [`toml::Value`]，再交给已有的 normalize / strict 校验 /
 /// defaults 管线 —— 不另写一套字段映射，两个方向不会漂移。
-fn decode_config_value(raw: &str) -> Result<toml::Value> {
+///
+/// 注意 TOML/YAML 与 JSON 的 Go-int 语义不同（见
+/// [`DecodedConfig::integral_floats_allowed`]），由返回的标志交给 normalize。
+fn decode_config_value(raw: &str) -> Result<DecodedConfig> {
     let toml_err = match toml::from_str::<toml::Value>(raw) {
-        Ok(value) => return Ok(value),
+        Ok(value) => {
+            return Ok(DecodedConfig {
+                value,
+                integral_floats_allowed: true,
+            })
+        }
         Err(err) => err,
     };
 
@@ -793,12 +833,18 @@ fn decode_config_value(raw: &str) -> Result<toml::Value> {
         if value.is_null() {
             // 官方 `json.Unmarshal("null", &cfg)` 是空操作：零值配置随后由
             // `Complete()` 填默认值。
-            return json_value_to_toml(serde_json::Value::Object(serde_json::Map::new()));
+            return Ok(DecodedConfig {
+                value: json_value_to_toml(serde_json::Value::Object(serde_json::Map::new()))?,
+                integral_floats_allowed: false,
+            });
         }
-        return json_value_to_toml(value);
+        return Ok(DecodedConfig {
+            value: json_value_to_toml(value)?,
+            integral_floats_allowed: false,
+        });
     }
 
-    match yaml::from_str(raw) {
+    let value = match yaml::from_str(raw) {
         // 空文档 / 只有注释 / `null` / `~`：官方 `yaml.Unmarshal` 得到 nil，
         // 再 `json.Marshal(nil)` → `null`，严格解码到 struct 是空操作 —— 即
         // 空配置，等价于空 mapping（随后 `Complete()` 补默认值）。
@@ -812,7 +858,11 @@ fn decode_config_value(raw: &str) -> Result<toml::Value> {
         Err(yaml_err) => Err(crate::error::Error::Protocol(format!(
             "toml error: {toml_err}; yaml error: {yaml_err}"
         ))),
-    }
+    }?;
+    Ok(DecodedConfig {
+        value,
+        integral_floats_allowed: true,
+    })
 }
 
 /// 把 JSON（以及经 `yaml` 模块按 YAML 1.1 解出的 YAML）数据转成 TOML 数据模型。
@@ -2301,7 +2351,7 @@ LocalPort = 23
         );
 
         // 显式非零值必须原样保留，不能被“默认化”。
-        for port in [1u16, 7000, 7001, 65535] {
+        for port in [1i64, 7000, 7001, 65535] {
             let toml = format!("serverAddr = \"127.0.0.1\"\nserverPort = {port}\n");
             assert_eq!(
                 parse_client_toml(&toml).unwrap().server_port,
@@ -2449,6 +2499,75 @@ LocalPort = 23
             .parse()
             .expect("空地址归一后也应是合法 SocketAddr");
         assert_eq!(addr.port(), 7000);
+    }
+
+    /// JSON include 的 `7000.0` 与 JSON 主配置同语义（官方直接 encoding/json
+    /// → Go int 只认整数字面量 → 拒）；TOML/YAML include 仍接受整值 float。
+    /// `parse_include_file` 内部会 round-trip 成 TOML 文本重新识别，容易把
+    /// JSON include“洗成” TOML 而误放行 —— 这里锁定原始格式被保留。
+    #[test]
+    fn json_include_integral_floats_follow_json_semantics() {
+        let dir = std::env::temp_dir().join(format!(
+            "nfrp-r28-json-include-floats-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let main = dir.join("frpc.toml");
+        let inc_json = dir.join("inc.json");
+        std::fs::write(
+            &main,
+            format!(
+                "serverAddr = \"127.0.0.1\"\nincludes = [{}]\n",
+                quoted_path(&inc_json)
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            &inc_json,
+            r#"{"proxies":[{"name":"p","type":"tcp","localPort":22.0,"remotePort":6000}]}"#,
+        )
+        .unwrap();
+        let err = ClientConfig::load(&main)
+            .expect_err("JSON include 的 localPort 22.0 应被拒（Go int 只认整数字面量）");
+        let err = format!("{err:#}");
+        assert!(
+            err.contains("localPort") || err.contains("floating point"),
+            "应报 localPort 类型错误：{err}"
+        );
+
+        // JSON include 用整数字面量 → 接受。
+        std::fs::write(
+            &inc_json,
+            r#"{"proxies":[{"name":"p","type":"tcp","localPort":22,"remotePort":6000}]}"#,
+        )
+        .unwrap();
+        let cfg = ClientConfig::load(&main).expect("JSON include 整数字面量应接受");
+        assert_eq!(cfg.proxies[0].local_addr, "127.0.0.1:22");
+        assert_eq!(cfg.proxies[0].remote_port, 6000);
+
+        // TOML include 的整值 float → 接受（先解成 any 再 json.Marshal）。
+        let main_toml = dir.join("frpc-toml-inc.toml");
+        let inc_toml = dir.join("inc.toml");
+        std::fs::write(
+            &main_toml,
+            format!(
+                "serverAddr = \"127.0.0.1\"\nincludes = [{}]\n",
+                quoted_path(&inc_toml)
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            &inc_toml,
+            "[[proxies]]\nname = \"p\"\ntype = \"tcp\"\nlocalPort = 22.0\nremotePort = 6000.0\n",
+        )
+        .unwrap();
+        let cfg = ClientConfig::load(&main_toml).expect("TOML include 整值 float 应接受");
+        assert_eq!(cfg.proxies[0].local_addr, "127.0.0.1:22");
+        assert_eq!(cfg.proxies[0].remote_port, 6000);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// 官方 v0.72.1 `pkg/config/load.go:176-217` 支持 JSON / YAML 配置。
@@ -2814,7 +2933,7 @@ metricsServer:
     #[test]
     fn yaml_11_number_resolution_matches_official_go_yaml_v2() {
         for (literal, expected) in [
-            ("010", 8u16),
+            ("010", 8i64),
             ("0123", 83),
             ("08", 8),
             ("018", 18),
@@ -2872,10 +2991,23 @@ metricsServer:
             let raw = format!("serverAddr: 127.0.0.1\nserverPort: {literal}\n");
             assert!(parse_client(&raw).is_err(), "serverPort: {literal} 应被拒");
         }
-        // JSON 路径不走 YAML 1.1：Go encoding/json 把 1.0 / 1e3 当浮点，
-        // 官方对 int 字段是拒绝的（`cannot unmarshal number 1.0 into int`）。
-        assert!(parse_client(r#"{"serverAddr":"127.0.0.1","serverPort":1.0}"#).is_err());
-        assert!(parse_client(r#"{"serverAddr":"127.0.0.1","serverPort":1e3}"#).is_err());
+        // JSON 路径与官方 `encoding/json` 一致：Go int 字段**只认整数字面量**，
+        // `1.0` / `1e3` / `7000.5` / `-1.0` 全部报 `cannot unmarshal number ...
+        // into int`（实测官方 v0.72.1 拒绝 `{"serverPort":7000.0}`）。
+        // 只有 TOML / YAML 经 map → json.Marshal 才会把 7000.0 变成 "7000"。
+        for literal in ["1.0", "1e3", "7000.5", "-1.0"] {
+            let raw = format!(r#"{{"serverAddr":"127.0.0.1","serverPort":{literal}}}"#);
+            assert!(
+                parse_client(&raw).is_err(),
+                "JSON serverPort={literal} 应被拒（Go int 只认整数字面量）"
+            );
+        }
+        assert_eq!(
+            parse_client(r#"{"serverAddr":"127.0.0.1","serverPort":7000}"#)
+                .expect("JSON 整数字面量 7000 应接受")
+                .server_port,
+            7000
+        );
     }
 
     /// 上游 `TestYAMLMergeInStrictMode` 的完整形状：顶层 `.common: &common`

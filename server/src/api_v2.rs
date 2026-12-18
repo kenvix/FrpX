@@ -21,7 +21,7 @@
 //! 老代码去处理。
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -287,10 +287,16 @@ pub async fn route(
     query: &str,
     body: &str,
 ) -> Option<Response> {
-    let rest = path.strip_prefix(PREFIX)?;
+    // 静态路由段按 Go `r.URL.Path` 语义做一次百分号解码（`+` 保留为 `+`），
+    // 因此 `/api/%63lients` 与 `/api/clients` 等价。v2 的单条路由用
+    // `UseEncodedPath`（见 `official_v2_item_route`），必须看**原始**路径的
+    // 参数段：`%2F` 不能提前变成 `/`，否则会被当成路径分隔符。
+    let decoded_path = nfrp_common::http1::percent_decode_path(path);
+    let rest = decoded_path.strip_prefix(PREFIX)?;
+    let raw_path = path;
     let q = parse_query(query);
     Some(
-        match dispatch(registry, cfg, method, rest, &q, body).await {
+        match dispatch(registry, cfg, method, rest, raw_path, &q, body).await {
             Ok(r) => r,
             // **走 `detailedErrorsToClient` 脱敏**。
             //
@@ -314,6 +320,7 @@ async fn dispatch(
     cfg: &Arc<ServerConfig>,
     method: &str,
     rest: &str,
+    raw_path: &str,
     q: &Query,
     body: &str,
 ) -> Result<Response, ApiError> {
@@ -350,8 +357,12 @@ async fn dispatch(
             // 与 NFRP 现有路径不冲突：NFRP 没有 GET 这个形状的同名路由，
             // 所以在这里直接接管。非 GET 不接管 —— `POST /api/v2/clients/kick`、
             // `POST /api/v2/proxies/add|remove` 仍是 NFRP 的写接口。
-            if let Some(r) = official_v2_item_route(registry, m.as_str(), rest) {
-                return Ok(r);
+            // 这些路由在官方是 `UseEncodedPath` 子路由：匹配原始（编码后）
+            // 路径，参数再用 `url.PathUnescape` 解码；静态前缀也不做解码。
+            if let Some(raw_rest) = raw_path.strip_prefix(PREFIX) {
+                if let Some(r) = official_v2_item_route(registry, m.as_str(), raw_rest) {
+                    return Ok(r);
+                }
             }
             // 路径对但方法不对，要给 405 而不是 404 ——
             // 前者能让调用方立刻发现自己漏了 POST，后者会被误当成"接口写错了"
@@ -1044,6 +1055,11 @@ pub fn route_official(
     };
     let m = m.as_str();
     let q = parse_query(query);
+    // 官方 v1 路由在 gorilla/mux 的默认（非 `UseEncodedPath`）子路由上匹配
+    // `r.URL.Path`：先做一次百分号解码再匹配，`/api/%63lients` 等价于
+    // `/api/clients`。`+` 在路径里保留（不是空格），解码后的参数不再二次解码。
+    let decoded_path = nfrp_common::http1::percent_decode_path(path);
+    let path = decoded_path.as_str();
 
     if path == "/api/serverinfo" {
         return Some(if m == "GET" {
@@ -1071,15 +1087,19 @@ pub fn route_official(
         if m != "GET" {
             return None;
         }
-        let key = nfrp_common::http1::percent_decode(raw);
-        return Some(official_v1_client_detail(registry, &key));
+        // 默认（非 UseEncodedPath）路由按解码后的 URL.Path 匹配：`%2F` 会
+        // 变成路径分隔符，多出来的 `/` 使 `{key}` 无法匹配官方路由（404）。
+        if raw.is_empty() || raw.contains('/') {
+            return Some(official_v1_json(404, &format!("client {raw} not found")));
+        }
+        return Some(official_v1_client_detail(registry, raw));
     }
     if let Some(raw) = path.strip_prefix("/api/proxies/") {
         // `POST /api/proxies/add|remove` 仍是 NFRP 的写接口。
         if m != "GET" {
             return None;
         }
-        let name = nfrp_common::http1::percent_decode(raw);
+        let name = raw.to_string();
         if name.is_empty() || name.contains('/') {
             return Some(official_v1_json(404, "no proxy info found"));
         }
@@ -1093,11 +1113,11 @@ pub fn route_official(
         if type_raw.is_empty() {
             return None;
         }
-        let proxy_type = nfrp_common::http1::percent_decode(type_raw);
-        let name = name_raw.map(nfrp_common::http1::percent_decode);
+        let proxy_type = type_raw.to_string();
+        let name = name_raw.map(str::to_string);
         return Some(match (m, name) {
             ("GET", None) => official_v1_proxies_by_type(registry, &proxy_type),
-            ("GET", Some(name)) if !name.is_empty() => {
+            ("GET", Some(name)) if !name.is_empty() && !name.contains('/') => {
                 official_v1_proxy_by_type_and_name(registry, &proxy_type, &name)
             }
             ("GET", Some(_)) => official_v1_json(404, "no proxy info found"),
@@ -1108,7 +1128,7 @@ pub fn route_official(
         if m != "GET" {
             return Some(official_v1_method_not_allowed());
         }
-        let name = nfrp_common::http1::percent_decode(raw);
+        let name = raw.to_string();
         if name.is_empty() || name.contains('/') {
             return Some(official_v1_json(404, "no proxy info found"));
         }
@@ -1314,18 +1334,24 @@ fn official_v2_item_route(registry: &Registry, method: &str, rest: &str) -> Opti
         if raw.is_empty() {
             return Some(official_v2_err(404, "client  not found"));
         }
-        let key = nfrp_common::http1::percent_decode(raw);
+        let Some(key) = nfrp_common::http1::path_unescape(raw) else {
+            return Some(official_v2_err(400, "invalid client key"));
+        };
         return Some(official_v2_client_detail(registry, &key));
     }
     if let Some(raw) = rest.strip_prefix("/proxies/") {
         if let Some(raw_name) = raw.strip_suffix("/traffic") {
-            let name = nfrp_common::http1::percent_decode(raw_name);
+            let Some(name) = nfrp_common::http1::path_unescape(raw_name) else {
+                return Some(official_v2_err(400, "invalid proxy name"));
+            };
             return Some(official_v2_proxy_traffic(registry, &name));
         }
         if raw.is_empty() {
             return Some(official_v2_err(404, "no proxy info found"));
         }
-        let name = nfrp_common::http1::percent_decode(raw);
+        let Some(name) = nfrp_common::http1::path_unescape(raw) else {
+            return Some(official_v2_err(400, "invalid proxy name"));
+        };
         return Some(official_v2_proxy_detail(registry, &name));
     }
     None
@@ -1563,6 +1589,25 @@ fn v2_proxy_matches(v: &ProxyView, needle: &str) -> bool {
     {
         return true;
     }
+    if let Some(raw) = v.wire.as_deref() {
+        // 官方 `matchV2ProxyQuery` 只看 spec 里实际回显的字段：tcp/udp 的
+        // remotePort、http/https/tcpmux 的 customDomains + subdomain。旧实现
+        // 还把路由表里补过默认值的 locations 与展开后的域名算进来（例如
+        // `q=/` 会命中未配置 locations 的 HTTP 代理），与官方不一致。
+        let hit = |s: &str| s.to_ascii_lowercase().contains(needle);
+        return match v.proxy_type.as_str() {
+            "tcp" | "udp" => v
+                .remote_port
+                .or(Some(raw.remote_port))
+                .is_some_and(|port| port.to_string().contains(needle)),
+            "http" | "https" | "tcpmux" => raw
+                .custom_domains
+                .iter()
+                .chain(std::iter::once(&raw.subdomain))
+                .any(|s| hit(s)),
+            _ => false,
+        };
+    }
     if let Some(port) = v.remote_port {
         if port.to_string().contains(needle) {
             return true;
@@ -1673,6 +1718,13 @@ fn allow_ports_string(cfg: &ServerConfig) -> String {
 }
 
 fn server_config_json(cfg: &ServerConfig) -> serde_json::Value {
+    // 官方 `ServerConfig.Complete()` 把 `maxPoolCount == 0` 折成默认 5；
+    // NFRP 的 0 在数据面上仍表示不限制，但管理 API 按官方显示 5。
+    let max_pool_count = if cfg.max_pool_count == 0 {
+        5
+    } else {
+        cfg.max_pool_count as i64
+    };
     let mut v = serde_json::json!({
         "bindPort": cfg.frp_bind_port(),
         "vhostHTTPPort": cfg.vhost_http_port.unwrap_or(0),
@@ -1681,7 +1733,7 @@ fn server_config_json(cfg: &ServerConfig) -> serde_json::Value {
         "kcpBindPort": cfg.kcp_bind_port.unwrap_or(0),
         "quicBindPort": cfg.quic_bind_port.unwrap_or(0),
         "subdomainHost": cfg.subdomain_host,
-        "maxPoolCount": cfg.max_pool_count as i64,
+        "maxPoolCount": max_pool_count,
         "maxPortsPerClient": cfg.max_ports_per_client,
         "heartbeatTimeout": cfg.heartbeat_timeout,
     });
@@ -1695,19 +1747,26 @@ fn server_config_json(cfg: &ServerConfig) -> serde_json::Value {
     v
 }
 
-fn proxy_type_counts(views: &[ProxyView]) -> BTreeMap<String, i64> {
+fn proxy_type_counts(views: &[ProxyView], seen_types: &BTreeSet<String>) -> BTreeMap<String, i64> {
     let mut counts: BTreeMap<String, i64> = BTreeMap::new();
     for v in views {
         if v.online && !v.proxy_type.is_empty() {
             *counts.entry(v.proxy_type.clone()).or_default() += 1;
         }
     }
+    // 官方 `mem.ProxyTypeCounts` 的 key 不随代理下线 / prune 删除：曾经出现
+    // 过的类型即使当前在线数为 0 也保留。旧实现只数在线代理，导致类型全部
+    // 离线后 key 消失。
+    for ty in seen_types {
+        counts.entry(ty.clone()).or_insert(0);
+    }
     counts
 }
 
 fn server_status_json(registry: &Registry) -> serde_json::Value {
     let snap = registry.observ.snapshot();
-    let counts = proxy_type_counts(&proxy_views(registry));
+    let seen_types = registry.metrics().seen_proxy_types();
+    let counts = proxy_type_counts(&proxy_views(registry), &seen_types);
     let (total_traffic_in, total_traffic_out) = registry.official_today_traffic();
     serde_json::json!({
         "totalTrafficIn": total_traffic_in,
@@ -1750,24 +1809,75 @@ fn insert_if_nonempty_vec(
     }
 }
 
-fn insert_header_operations(
-    map: &mut serde_json::Map<String, serde_json::Value>,
-    key: &str,
-    headers: &BTreeMap<String, String>,
+/// 官方 `ProxyBaseConfig` 的 JSON（v1 `*OutConf` 与 v2 `spec` 共用部分）。
+///
+/// 官方服务端在 `NewProxyConfigurerFromMsg` 里对收到的 `NewProxy` 调
+/// `Complete()`：只补 `localIP = 127.0.0.1` 与 `bandwidthLimitMode = client`。
+/// 其余字段原样保留。因此这里直接回显原始 wire 字段（`annotations` /
+/// `metadatas` / 带宽字符串原文 / groupKey），不能用路由表派生值。
+///
+/// `sdup_value_quirk`：官方 `getConfFromConfigurer` 漏了 `*v1.SUDPProxyConfig`
+/// 分支，走 `return outBase`（**值**而非指针）。Go 的 `encoding/json` 对不可
+/// 寻址值不会调用指针接收者的 `MarshalJSON`，于是 `bandwidthLimit` 变成 `{}`、
+/// `plugin` 变成 `{"type":"","ClientPluginOptions":null}`。v0.72.1 实测如此，
+/// 为保持 parity 一并复刻（v2 spec 走指针，不受影响）。
+fn wire_proxy_base_v1_conf(
+    conf: &mut serde_json::Map<String, serde_json::Value>,
+    raw: &nfrp_common::frp::msg::NewProxy,
+    sudp_value_quirk: bool,
 ) {
-    if headers.is_empty() {
-        return;
+    if !raw.annotations.is_empty() {
+        conf.insert("annotations".into(), serde_json::json!(raw.annotations));
     }
-    let set: serde_json::Map<String, serde_json::Value> = headers
-        .iter()
-        .map(|(k, v)| (k.clone(), serde_json::Value::String(v.clone())))
-        .collect();
-    map.insert(key.into(), serde_json::json!({ "set": set }));
+    let mut transport = serde_json::Map::new();
+    if raw.use_encryption {
+        transport.insert("useEncryption".into(), true.into());
+    }
+    if raw.use_compression {
+        transport.insert("useCompression".into(), true.into());
+    }
+    if sudp_value_quirk {
+        transport.insert("bandwidthLimit".into(), serde_json::json!({}));
+    } else {
+        transport.insert("bandwidthLimit".into(), raw.bandwidth_limit.clone().into());
+    }
+    transport.insert(
+        "bandwidthLimitMode".into(),
+        effective_bandwidth_mode(&raw.bandwidth_limit_mode)
+            .to_string()
+            .into(),
+    );
+    conf.insert("transport".into(), serde_json::Value::Object(transport));
+    if !raw.metas.is_empty() {
+        conf.insert("metadatas".into(), serde_json::json!(raw.metas));
+    }
+    let mut load_balancer = serde_json::Map::new();
+    load_balancer.insert("group".into(), raw.group.clone().into());
+    if !raw.group_key.is_empty() {
+        load_balancer.insert("groupKey".into(), raw.group_key.clone().into());
+    }
+    conf.insert(
+        "loadBalancer".into(),
+        serde_json::Value::Object(load_balancer),
+    );
+    conf.insert(
+        "healthCheck".into(),
+        serde_json::json!({ "type": "", "intervalSeconds": 0 }),
+    );
+    conf.insert("localIP".into(), "127.0.0.1".into());
+    if sudp_value_quirk {
+        conf.insert(
+            "plugin".into(),
+            serde_json::json!({ "type": "", "ClientPluginOptions": null }),
+        );
+    } else {
+        conf.insert("plugin".into(), serde_json::Value::Null);
+    }
 }
 
-/// 官方 v1 `ProxyStatsInfo.conf`（在线代理）。字段与官方 `TCPOutConf` 等
-/// `model/*OutConf` 对齐：通用的 base + `RemotePort` / `DomainConfig` 等。
-fn proxy_conf_json(v: &ProxyView) -> serde_json::Value {
+/// 没有原始 `NewProxy` 时的兜底（单测手工 `add_proxy` / 极旧路径）。
+/// 字段取路由表 / 端口表能还原的那部分，shape 仍保持官方默认语义。
+fn view_proxy_base_v1_conf(conf: &mut serde_json::Map<String, serde_json::Value>, v: &ProxyView) {
     let vhost = &v.vhost;
     let mut transport = serde_json::Map::new();
     if v.use_encryption {
@@ -1791,9 +1901,6 @@ fn proxy_conf_json(v: &ProxyView) -> serde_json::Value {
     if !vhost.group_key.is_empty() {
         load_balancer.insert("groupKey".into(), vhost.group_key.clone().into());
     }
-    let mut conf = serde_json::Map::new();
-    conf.insert("name".into(), v.name.clone().into());
-    conf.insert("type".into(), v.proxy_type.clone().into());
     conf.insert("transport".into(), serde_json::Value::Object(transport));
     conf.insert(
         "loadBalancer".into(),
@@ -1805,56 +1912,93 @@ fn proxy_conf_json(v: &ProxyView) -> serde_json::Value {
     );
     conf.insert("localIP".into(), "127.0.0.1".into());
     conf.insert("plugin".into(), serde_json::Value::Null);
-    let mut domains = vhost.domains.clone();
-    domains.sort();
-    match v.proxy_type.as_str() {
-        "tcp" | "udp" => {
-            if let Some(port) = v.remote_port {
-                conf.insert("remotePort".into(), port.into());
+}
+
+/// 官方 v1 `ProxyStatsInfo.conf`（在线代理）。字段与官方 `model/*OutConf`
+/// 对齐：`TCPOutConf` / `UDPOutConf` / `HTTPOutConf` / `HTTPSOutConf` /
+/// `TCPMuxOutConf` / `STCPOutConf` / `XTCPOutConf`；`sudp` 走 base 值返回。
+///
+/// 关键 omitempty 规则（实测 v0.72.1）：
+/// * `locations` 没有 omitempty → 未配置时是 `null`（HTTP 专用）；
+/// * `hostHeaderRewrite` 没有 omitempty → 未配置时是 `""`（HTTP 专用）；
+/// * `multiplexer` / `routeByHTTPUser` 没有 omitempty → 空也是 `""`（tcpmux）；
+/// * `HTTPOutConf` **不含** `httpUser` / `httpPassword` / `routeByHTTPUser` /
+///   `requestHeaders` / `responseHeaders`（旧实现多发了这些字段）；
+/// * `subdomain` 与原始 `customDomains` 来自原始 `NewProxy`。
+fn proxy_conf_json(v: &ProxyView) -> serde_json::Value {
+    let mut conf = serde_json::Map::new();
+    conf.insert("name".into(), v.name.clone().into());
+    conf.insert("type".into(), v.proxy_type.clone().into());
+    let Some(raw) = v.wire.as_deref() else {
+        view_proxy_base_v1_conf(&mut conf, v);
+        let mut domains = v.vhost.domains.clone();
+        domains.sort();
+        match v.proxy_type.as_str() {
+            "tcp" | "udp" => {
+                if let Some(port) = v.remote_port {
+                    conf.insert("remotePort".into(), port.into());
+                }
             }
-        }
-        "http" => {
-            insert_if_nonempty_vec(&mut conf, "customDomains", &domains);
-            insert_if_nonempty_vec(&mut conf, "locations", &vhost.locations);
-            if !vhost.host_header_rewrite.is_empty() {
+            "http" => {
+                insert_if_nonempty_vec(&mut conf, "customDomains", &domains);
+                insert_if_nonempty_vec(&mut conf, "locations", &v.vhost.locations);
                 conf.insert(
                     "hostHeaderRewrite".into(),
-                    vhost.host_header_rewrite.clone().into(),
+                    v.vhost.host_header_rewrite.clone().into(),
                 );
             }
-            if !vhost.http_user.is_empty() {
-                conf.insert("httpUser".into(), vhost.http_user.clone().into());
-            }
-            if !vhost.http_password.is_empty() {
-                conf.insert("httpPassword".into(), vhost.http_password.clone().into());
-            }
-            if !vhost.route_by_http_user.is_empty() {
+            "https" => insert_if_nonempty_vec(&mut conf, "customDomains", &domains),
+            "tcpmux" => {
+                insert_if_nonempty_vec(&mut conf, "customDomains", &domains);
+                conf.insert("multiplexer".into(), "httpconnect".into());
                 conf.insert(
                     "routeByHTTPUser".into(),
-                    vhost.route_by_http_user.clone().into(),
+                    v.vhost.route_by_http_user.clone().into(),
                 );
             }
-            insert_header_operations(&mut conf, "requestHeaders", &vhost.request_headers);
-            insert_header_operations(&mut conf, "responseHeaders", &vhost.response_headers);
+            _ => {}
+        }
+        return serde_json::Value::Object(conf);
+    };
+    wire_proxy_base_v1_conf(&mut conf, raw, v.proxy_type == "sudp");
+    match v.proxy_type.as_str() {
+        "tcp" | "udp" => {
+            // 官方在分配成功后把 `cfg.RemotePort` 改成实际端口；NFRP 的
+            // 实际端口在端口表里（`v.remote_port`），拿不到时退回 wire 值。
+            let port = v.remote_port.unwrap_or(raw.remote_port);
+            conf.insert("remotePort".into(), port.into());
+        }
+        "http" => {
+            insert_if_nonempty_vec(&mut conf, "customDomains", &raw.custom_domains);
+            if !raw.subdomain.is_empty() {
+                conf.insert("subdomain".into(), raw.subdomain.clone().into());
+            }
+            if raw.locations.is_empty() {
+                conf.insert("locations".into(), serde_json::Value::Null);
+            } else {
+                conf.insert("locations".into(), string_array(&raw.locations));
+            }
+            conf.insert(
+                "hostHeaderRewrite".into(),
+                raw.host_header_rewrite.clone().into(),
+            );
         }
         "https" => {
-            insert_if_nonempty_vec(&mut conf, "customDomains", &domains);
+            insert_if_nonempty_vec(&mut conf, "customDomains", &raw.custom_domains);
+            if !raw.subdomain.is_empty() {
+                conf.insert("subdomain".into(), raw.subdomain.clone().into());
+            }
         }
         "tcpmux" => {
-            insert_if_nonempty_vec(&mut conf, "customDomains", &domains);
-            if !vhost.http_user.is_empty() {
-                conf.insert("httpUser".into(), vhost.http_user.clone().into());
+            insert_if_nonempty_vec(&mut conf, "customDomains", &raw.custom_domains);
+            if !raw.subdomain.is_empty() {
+                conf.insert("subdomain".into(), raw.subdomain.clone().into());
             }
-            if !vhost.http_password.is_empty() {
-                conf.insert("httpPassword".into(), vhost.http_password.clone().into());
-            }
-            if !vhost.route_by_http_user.is_empty() {
-                conf.insert(
-                    "routeByHTTPUser".into(),
-                    vhost.route_by_http_user.clone().into(),
-                );
-            }
-            conf.insert("multiplexer".into(), "httpconnect".into());
+            conf.insert("multiplexer".into(), raw.multiplexer.clone().into());
+            conf.insert(
+                "routeByHTTPUser".into(),
+                raw.route_by_http_user.clone().into(),
+            );
         }
         _ => {}
     }
@@ -1921,8 +2065,51 @@ fn v2_proxy_json(v: &ProxyView) -> serde_json::Value {
     serde_json::Value::Object(out)
 }
 
+fn v2_spec_base_from_wire(
+    raw: &nfrp_common::frp::msg::NewProxy,
+) -> serde_json::Map<String, serde_json::Value> {
+    let mut block = serde_json::Map::new();
+    if !raw.annotations.is_empty() {
+        block.insert("annotations".into(), serde_json::json!(raw.annotations));
+    }
+    if !raw.metas.is_empty() {
+        block.insert("metadatas".into(), serde_json::json!(raw.metas));
+    }
+    block.insert(
+        "transport".into(),
+        serde_json::json!({
+            "useEncryption": raw.use_encryption,
+            "useCompression": raw.use_compression,
+            "bandwidthLimit": raw.bandwidth_limit,
+            "bandwidthLimitMode": effective_bandwidth_mode(&raw.bandwidth_limit_mode),
+        }),
+    );
+    block.insert(
+        "loadBalancer".into(),
+        serde_json::json!({ "group": raw.group.as_str() }),
+    );
+    block
+}
+
+fn v2_spec_base_from_view(v: &ProxyView) -> serde_json::Map<String, serde_json::Value> {
+    let mut block = serde_json::Map::new();
+    block.insert(
+        "transport".into(),
+        serde_json::json!({
+            "useEncryption": v.use_encryption,
+            "useCompression": v.use_compression,
+            "bandwidthLimit": format_bandwidth_bytes(v.bandwidth_bytes),
+            "bandwidthLimitMode": effective_bandwidth_mode(&v.bandwidth_mode),
+        }),
+    );
+    block.insert(
+        "loadBalancer".into(),
+        serde_json::json!({ "group": v.vhost.group.as_str() }),
+    );
+    block
+}
+
 fn v2_proxy_spec(v: &ProxyView) -> serde_json::Value {
-    let vhost = &v.vhost;
     let mut spec = serde_json::Map::new();
     spec.insert("type".into(), v.proxy_type.clone().into());
     // 官方 `buildV2ProxySpec(proxyType, nil)`：离线代理没有实时配置，但已知
@@ -1939,21 +2126,70 @@ fn v2_proxy_spec(v: &ProxyView) -> serde_json::Value {
         }
         return serde_json::Value::Object(spec);
     }
-    let mut block = serde_json::Map::new();
-    block.insert(
-        "transport".into(),
-        serde_json::json!({
-            "useEncryption": v.use_encryption,
-            "useCompression": v.use_compression,
-            "bandwidthLimit": format_bandwidth_bytes(v.bandwidth_bytes),
-            "bandwidthLimitMode": effective_bandwidth_mode(&v.bandwidth_mode),
-        }),
-    );
-    block.insert(
-        "loadBalancer".into(),
-        serde_json::json!({ "group": vhost.group.as_str() }),
-    );
-    let mut domains = vhost.domains.clone();
+    if let Some(raw) = v.wire.as_deref() {
+        let mut block = v2_spec_base_from_wire(raw);
+        match v.proxy_type.as_str() {
+            "tcp" | "udp" => {
+                // 官方 `RemotePort *int`（omitempty 只省略 nil）：在线代理即使
+                // 端口自动分配也会回显实际端口。
+                if let Some(port) = v.remote_port.or(Some(raw.remote_port)) {
+                    block.insert("remotePort".into(), port.into());
+                }
+                spec.insert(v.proxy_type.clone(), serde_json::Value::Object(block));
+            }
+            "http" => {
+                insert_if_nonempty_vec(&mut block, "customDomains", &raw.custom_domains);
+                if !raw.subdomain.is_empty() {
+                    block.insert("subdomain".into(), raw.subdomain.clone().into());
+                }
+                insert_if_nonempty_vec(&mut block, "locations", &raw.locations);
+                if !raw.host_header_rewrite.is_empty() {
+                    block.insert(
+                        "hostHeaderRewrite".into(),
+                        raw.host_header_rewrite.clone().into(),
+                    );
+                }
+                spec.insert("http".into(), serde_json::Value::Object(block));
+            }
+            "https" => {
+                insert_if_nonempty_vec(&mut block, "customDomains", &raw.custom_domains);
+                if !raw.subdomain.is_empty() {
+                    block.insert("subdomain".into(), raw.subdomain.clone().into());
+                }
+                spec.insert("https".into(), serde_json::Value::Object(block));
+            }
+            "tcpmux" => {
+                insert_if_nonempty_vec(&mut block, "customDomains", &raw.custom_domains);
+                if !raw.subdomain.is_empty() {
+                    block.insert("subdomain".into(), raw.subdomain.clone().into());
+                }
+                if !raw.multiplexer.is_empty() {
+                    block.insert("multiplexer".into(), raw.multiplexer.clone().into());
+                }
+                if !raw.route_by_http_user.is_empty() {
+                    block.insert(
+                        "routeByHTTPUser".into(),
+                        raw.route_by_http_user.clone().into(),
+                    );
+                }
+                spec.insert("tcpmux".into(), serde_json::Value::Object(block));
+            }
+            "stcp" => {
+                spec.insert("stcp".into(), serde_json::Value::Object(block));
+            }
+            "sudp" => {
+                spec.insert("sudp".into(), serde_json::Value::Object(block));
+            }
+            "xtcp" => {
+                spec.insert("xtcp".into(), serde_json::Value::Object(block));
+            }
+            _ => {}
+        }
+        return serde_json::Value::Object(spec);
+    }
+    // 无原始配置的兜底（单测 / 旧路径）：从路由表 + 端口表还原。
+    let mut block = v2_spec_base_from_view(v);
+    let mut domains = v.vhost.domains.clone();
     domains.sort();
     match v.proxy_type.as_str() {
         "tcp" | "udp" => {
@@ -1964,11 +2200,11 @@ fn v2_proxy_spec(v: &ProxyView) -> serde_json::Value {
         }
         "http" => {
             insert_if_nonempty_vec(&mut block, "customDomains", &domains);
-            insert_if_nonempty_vec(&mut block, "locations", &vhost.locations);
-            if !vhost.host_header_rewrite.is_empty() {
+            insert_if_nonempty_vec(&mut block, "locations", &v.vhost.locations);
+            if !v.vhost.host_header_rewrite.is_empty() {
                 block.insert(
                     "hostHeaderRewrite".into(),
-                    vhost.host_header_rewrite.clone().into(),
+                    v.vhost.host_header_rewrite.clone().into(),
                 );
             }
             spec.insert("http".into(), serde_json::Value::Object(block));
@@ -1979,10 +2215,10 @@ fn v2_proxy_spec(v: &ProxyView) -> serde_json::Value {
         }
         "tcpmux" => {
             insert_if_nonempty_vec(&mut block, "customDomains", &domains);
-            if !vhost.route_by_http_user.is_empty() {
+            if !v.vhost.route_by_http_user.is_empty() {
                 block.insert(
                     "routeByHTTPUser".into(),
-                    vhost.route_by_http_user.clone().into(),
+                    v.vhost.route_by_http_user.clone().into(),
                 );
             }
             block.insert("multiplexer".into(), "httpconnect".into());
@@ -2002,40 +2238,13 @@ fn v2_proxy_spec(v: &ProxyView) -> serde_json::Value {
     serde_json::Value::Object(spec)
 }
 
-/// 把 Unix 天数（1970-01-01 起）转成公历 `(年, 月, 日)`。
-///
-/// 官方 `history[].date` 用服务器**本地**日期；NFRP 没引 chrono / time，
-/// 这里按 UTC 计算（东八区 00:00–08:00 之间会差一天，属已知近似）。
-fn civil_date_from_days(days: i64) -> (i64, u32, u32) {
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let year = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let month = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32;
-    (if month <= 2 { year + 1 } else { year }, month, day)
-}
-
-fn utc_date_string(unix_secs: i64) -> String {
-    let (year, month, day) = civil_date_from_days(unix_secs.div_euclid(86_400));
-    format!("{year:04}-{month:02}-{day:02}")
-}
-
 /// 官方 v1 `ProxyStatsInfo.lastStartTime/lastCloseTime` 的格式
-/// （Go `"01-02 15:04:05"`）。NFRP 没有本地时区库，这里按 UTC 近似。
+/// （Go `"01-02 15:04:05"`，服务器**本地时区**）。
 fn proxy_time_string(unix_secs: i64) -> String {
     if unix_secs <= 0 {
         return String::new();
     }
-    let (_, month, day) = civil_date_from_days(unix_secs.div_euclid(86_400));
-    let secs_of_day = unix_secs.rem_euclid(86_400);
-    let hour = secs_of_day / 3600;
-    let minute = (secs_of_day % 3600) / 60;
-    let second = secs_of_day % 60;
-    format!("{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}")
+    crate::observability::local_time_string(unix_secs)
 }
 
 fn now_unix_secs() -> i64 {
@@ -2047,7 +2256,9 @@ fn now_unix_secs() -> i64 {
 
 /// 在线但还没有官方统计的代理：按官方 7 天空数组形状给零值。
 fn empty_traffic_history() -> Vec<crate::observability::ProxyTrafficPoint> {
-    let today = now_unix_secs().div_euclid(86_400);
+    // 官方 `DateCounter` 按本地日历日分桶；日期字符串也用本地日期，
+    // 否则东八区 00:00–08:00 之间会显示成昨天。
+    let today = crate::observability::local_day_for(now_unix_secs());
     (0..crate::observability::PROXY_TRAFFIC_DAYS as i64)
         .rev()
         .map(|age| crate::observability::ProxyTrafficPoint {
@@ -2068,7 +2279,7 @@ fn v2_proxy_traffic_json(name: &str, v: &ProxyView) -> serde_json::Value {
     let mut points: Vec<serde_json::Value> = Vec::with_capacity(7);
     for point in history {
         points.push(serde_json::json!({
-            "date": utc_date_string(point.day * 86_400),
+            "date": crate::observability::local_date_string_for_day(point.day),
             "trafficIn": point.traffic_in,
             "trafficOut": point.traffic_out,
         }));
@@ -2106,12 +2317,18 @@ struct VhostConf {
     domains: Vec<String>,
     locations: Vec<String>,
     host_header_rewrite: String,
+    // 官方 v1 HTTPOutConf / v2 spec 都不回显这些字段（HTTPUser/Password、
+    // RouteByHTTPUser、请求/响应头）；仍保留登记，便于兜底/后续扩展。
+    #[allow(dead_code)]
     http_user: String,
+    #[allow(dead_code)]
     http_password: String,
     route_by_http_user: String,
     group: String,
     group_key: String,
+    #[allow(dead_code)]
     request_headers: BTreeMap<String, String>,
+    #[allow(dead_code)]
     response_headers: BTreeMap<String, String>,
 }
 
@@ -2138,6 +2355,11 @@ struct ProxyView {
     today_traffic_out: u64,
     /// 按日流量（旧 → 新，7 天，最后一项为今天）；在线但尚无统计时为空。
     traffic_history: Vec<crate::observability::ProxyTrafficPoint>,
+    /// 注册时收到的原始 `NewProxy`（官方 conf/spec 原样回显 `subdomain`、
+    /// `annotations`、`metadatas`、未补默认值的 `locations`、`groupKey`、
+    /// `bandwidthLimit` 原文等）。`None` 只出现在单测直接 `add_proxy` 的
+    /// 旧路径；此时按路由表 / 端口表尽量还原（与官方默认语义一致）。
+    wire: Option<Arc<nfrp_common::frp::msg::NewProxy>>,
 }
 
 fn find_proxy<'a>(
@@ -2257,6 +2479,7 @@ fn proxy_views(registry: &Registry) -> Vec<ProxyView> {
                     .max(0)
             };
             let stat = stats.get(name).filter(|stat| stat.proxy_type == proxy_type);
+            let wire = state.as_ref().and_then(|s| s.proxy_api_config(name));
             let (last_start_at, last_close_at, today_traffic_in, today_traffic_out, history) =
                 match stat {
                     Some(stat) => (
@@ -2288,6 +2511,7 @@ fn proxy_views(registry: &Registry) -> Vec<ProxyView> {
                 today_traffic_in,
                 today_traffic_out,
                 traffic_history: history,
+                wire,
             });
         }
     }
@@ -3316,6 +3540,9 @@ mod tests {
         assert_eq!(status, 200);
         assert!(v.get("allowPortsStr").is_none());
         assert!(v.get("tlsForce").is_none());
+        // 官方 `ServerConfig.Complete()` 把未配置的 maxPoolCount 补成 5；
+        // NFRP 数据面默认 0=不限，但管理 API 必须显示官方的有效默认值。
+        assert_eq!(v["maxPoolCount"], 5);
 
         let (status, v) = v2_resp(&reg, &c, "GET", "/api/v2/system/info", "").await;
         assert_eq!(status, 200);
@@ -3331,6 +3558,7 @@ mod tests {
         let (_, v) = v2_resp(&reg, &cfg(), "GET", "/api/v2/system/info", "").await;
         assert_eq!(v["data"]["config"]["allowPortsStr"], "");
         assert_eq!(v["data"]["config"]["tlsForce"], false);
+        assert_eq!(v["data"]["config"]["maxPoolCount"], 5);
         // 仍然有那条在线 tcp 代理 → 类型计数不能因为配置默认就被清空。
         assert_eq!(
             v["data"]["status"]["proxyTypeCount"],
@@ -3964,7 +4192,12 @@ mod tests {
         assert_eq!(status, 200);
         let history = v["data"]["history"].as_array().unwrap();
         assert_eq!(history.len(), 7);
-        assert_eq!(history[6]["date"], utc_date_string(now_unix_secs()));
+        assert_eq!(
+            history[6]["date"],
+            crate::observability::local_date_string_for_day(crate::observability::local_day_for(
+                now_unix_secs()
+            ))
+        );
         assert_eq!(history[6]["trafficIn"], 120);
         assert_eq!(history[6]["trafficOut"], 80);
         assert_eq!(history[5]["trafficIn"], 0);
@@ -4008,7 +4241,12 @@ mod tests {
         assert_eq!(alice["proxyCount"], 1);
         let (_, v) = v1_resp(&reg, &cfg(), "GET", "/api/serverinfo", "");
         assert_eq!(v["clientCounts"], 1, "alice 离线后只剩 bob 在线");
-        assert_eq!(v["proxyTypeCount"], serde_json::json!({"stcp": 1}));
+        // 官方 `ProxyTypeCounts` 的类型 key 不随离线删除：tcp 曾在线过，
+        // 现在计数为 0 但 key 保留。
+        assert_eq!(
+            v["proxyTypeCount"],
+            serde_json::json!({"stcp": 1, "tcp": 0})
+        );
         assert_eq!(
             v["totalTrafficIn"], 120,
             "totalTrafficIn 是今日汇总，含离线代理"
@@ -4141,5 +4379,869 @@ mod tests {
         );
         reg.remove("run-c1");
         assert!(reg.official_clients().iter().all(|c| c.user != "carol"));
+    }
+
+    fn add_wire_proxy(
+        reg: &Registry,
+        user: &str,
+        client_id: &str,
+        run_id: &str,
+        raw: nfrp_common::frp::msg::NewProxy,
+    ) {
+        add_unported_proxy(
+            reg,
+            user,
+            client_id,
+            run_id,
+            &raw.proxy_name,
+            &raw.proxy_type,
+        );
+        reg.get(run_id)
+            .expect("客户端已登记")
+            .set_proxy_api_config(&raw.proxy_name, &raw);
+    }
+
+    fn assert_object_keys(v: &serde_json::Value, expected: &[&str]) {
+        let mut got: Vec<&str> = v
+            .as_object()
+            .unwrap_or_else(|| panic!("不是 JSON 对象：{v}"))
+            .keys()
+            .map(String::as_str)
+            .collect();
+        got.sort_unstable();
+        let mut want = expected.to_vec();
+        want.sort_unstable();
+        assert_eq!(got, want, "对象字段集合不符：{v}");
+    }
+
+    async fn v2_proxy_spec_json(
+        reg: &Arc<Registry>,
+        c: &Arc<ServerConfig>,
+        name: &str,
+    ) -> serde_json::Value {
+        let r = v2_resp(reg, c, "GET", &format!("/api/v2/proxies/{name}"), "").await;
+        assert_eq!(r.0, 200, "{name}: {}", r.1);
+        r.1["data"]["spec"].clone()
+    }
+
+    /// Round 28：v1 `conf` 必须从**原始 NewProxy** 回显 `subdomain` /
+    /// `annotations` / `metadatas` / 原始 `locations` / groupKey / 带宽原文，
+    /// 并按官方 `*OutConf` 的 omitempty 规则输出（不 cookie-cutter 地补路由
+    /// 表派生值，也不多发 HTTPUser/routeByHTTPUser/headers 等字段）。
+    #[tokio::test]
+    async fn 官方_v1_conf_按原始配置回显并遵循官方_omitempty() {
+        use nfrp_common::frp::msg::NewProxy;
+        let reg = reg();
+        let c = cfg();
+        let annotations =
+            || HashMap::from([("annotation-key".to_string(), "annotation-value".to_string())]);
+        let metadatas =
+            || HashMap::from([("metadata-key".to_string(), "metadata-value".to_string())]);
+
+        add_wire_proxy(
+            &reg,
+            "alice",
+            "cid-tcp",
+            "run-tcp",
+            NewProxy {
+                proxy_name: "tcp-rich".into(),
+                proxy_type: "tcp".into(),
+                remote_port: 8100,
+                use_encryption: true,
+                use_compression: true,
+                bandwidth_limit: "10MB".into(),
+                bandwidth_limit_mode: "server".into(),
+                group: "public-group".into(),
+                group_key: "secret-group-key".into(),
+                annotations: annotations(),
+                metas: metadatas(),
+                ..Default::default()
+            },
+        );
+        add_wire_proxy(
+            &reg,
+            "alice",
+            "cid-udp",
+            "run-udp",
+            NewProxy {
+                proxy_name: "udp-min".into(),
+                proxy_type: "udp".into(),
+                remote_port: 8101,
+                ..Default::default()
+            },
+        );
+        add_wire_proxy(
+            &reg,
+            "alice",
+            "cid-http-min",
+            "run-http-min",
+            NewProxy {
+                proxy_name: "http-min".into(),
+                proxy_type: "http".into(),
+                custom_domains: vec!["min.example.com".into()],
+                ..Default::default()
+            },
+        );
+        add_wire_proxy(
+            &reg,
+            "alice",
+            "cid-http-rich",
+            "run-http-rich",
+            NewProxy {
+                proxy_name: "http-rich".into(),
+                proxy_type: "http".into(),
+                custom_domains: vec!["rich.example.com".into()],
+                subdomain: "rich".into(),
+                locations: vec!["/api".into(), "/v2".into()],
+                host_header_rewrite: "backend.frp.test".into(),
+                http_user: "hu".into(),
+                http_pwd: "hp".into(),
+                route_by_http_user: "route-user".into(),
+                headers: HashMap::from([("X-Req".into(), "r".into())]),
+                response_headers: HashMap::from([("X-Resp".into(), "s".into())]),
+                annotations: annotations(),
+                metas: metadatas(),
+                ..Default::default()
+            },
+        );
+        add_wire_proxy(
+            &reg,
+            "alice",
+            "cid-https",
+            "run-https",
+            NewProxy {
+                proxy_name: "https-min".into(),
+                proxy_type: "https".into(),
+                custom_domains: vec!["secure.example.com".into()],
+                subdomain: "secure".into(),
+                ..Default::default()
+            },
+        );
+        add_wire_proxy(
+            &reg,
+            "alice",
+            "cid-mux-min",
+            "run-mux-min",
+            NewProxy {
+                proxy_name: "mux-min".into(),
+                proxy_type: "tcpmux".into(),
+                custom_domains: vec!["mux.example.com".into()],
+                subdomain: "mux".into(),
+                multiplexer: "httpconnect".into(),
+                ..Default::default()
+            },
+        );
+        add_wire_proxy(
+            &reg,
+            "alice",
+            "cid-mux-rich",
+            "run-mux-rich",
+            NewProxy {
+                proxy_name: "mux-rich".into(),
+                proxy_type: "tcpmux".into(),
+                custom_domains: vec!["muxr.example.com".into()],
+                subdomain: "muxr".into(),
+                multiplexer: "httpconnect".into(),
+                route_by_http_user: "mux-user".into(),
+                http_user: "mhu".into(),
+                http_pwd: "mhp".into(),
+                ..Default::default()
+            },
+        );
+        for (ty, name) in [
+            ("stcp", "stcp-min"),
+            ("xtcp", "xtcp-min"),
+            ("sudp", "sudp-min"),
+        ] {
+            add_wire_proxy(
+                &reg,
+                "alice",
+                &format!("cid-{name}"),
+                &format!("run-{name}"),
+                NewProxy {
+                    proxy_name: name.into(),
+                    proxy_type: ty.into(),
+                    sk: "sk-secret".into(),
+                    allow_users: vec!["bob".into()],
+                    ..Default::default()
+                },
+            );
+        }
+
+        let conf = |ty: &str, name: &str| -> serde_json::Value {
+            let (status, v) = v1_resp(&reg, &c, "GET", &format!("/api/proxy/{ty}/{name}"), "");
+            assert_eq!(status, 200, "{ty}/{name}: {v}");
+            v["conf"].clone()
+        };
+        let base = [
+            "name",
+            "type",
+            "transport",
+            "loadBalancer",
+            "healthCheck",
+            "localIP",
+            "plugin",
+        ];
+
+        let tcp = conf("tcp", "tcp-rich");
+        assert_object_keys(
+            &tcp,
+            &[
+                "name",
+                "type",
+                "annotations",
+                "transport",
+                "metadatas",
+                "loadBalancer",
+                "healthCheck",
+                "localIP",
+                "plugin",
+                "remotePort",
+            ],
+        );
+        assert_eq!(tcp["remotePort"], 8100);
+        assert_eq!(tcp["annotations"]["annotation-key"], "annotation-value");
+        assert_eq!(tcp["metadatas"]["metadata-key"], "metadata-value");
+        assert_eq!(
+            tcp["transport"],
+            serde_json::json!({
+                "useEncryption": true,
+                "useCompression": true,
+                "bandwidthLimit": "10MB",
+                "bandwidthLimitMode": "server",
+            })
+        );
+        assert_eq!(
+            tcp["loadBalancer"],
+            serde_json::json!({"group": "public-group", "groupKey": "secret-group-key"})
+        );
+        assert_eq!(
+            tcp["healthCheck"],
+            serde_json::json!({"type":"","intervalSeconds":0})
+        );
+        assert_eq!(tcp["localIP"], "127.0.0.1");
+        assert!(tcp["plugin"].is_null());
+
+        let udp = conf("udp", "udp-min");
+        assert_object_keys(
+            &udp,
+            &[
+                "name",
+                "type",
+                "transport",
+                "loadBalancer",
+                "healthCheck",
+                "localIP",
+                "plugin",
+                "remotePort",
+            ],
+        );
+        assert_eq!(udp["remotePort"], 8101);
+        assert_eq!(
+            udp["transport"],
+            serde_json::json!({"bandwidthLimit":"","bandwidthLimitMode":"client"})
+        );
+
+        // http-min：locations 未配置 → JSON null；hostHeaderRewrite → ""；
+        // 不含 httpUser/httpPassword/routeByHTTPUser/requestHeaders/responseHeaders。
+        let http_min = conf("http", "http-min");
+        assert_object_keys(
+            &http_min,
+            &[
+                "name",
+                "type",
+                "transport",
+                "loadBalancer",
+                "healthCheck",
+                "localIP",
+                "plugin",
+                "customDomains",
+                "locations",
+                "hostHeaderRewrite",
+            ],
+        );
+        assert_eq!(
+            http_min["customDomains"],
+            serde_json::json!(["min.example.com"])
+        );
+        assert!(http_min["locations"].is_null(), "{http_min}");
+        assert_eq!(http_min["hostHeaderRewrite"], "");
+        assert_eq!(
+            http_min["transport"],
+            serde_json::json!({"bandwidthLimit":"","bandwidthLimitMode":"client"})
+        );
+
+        let http_rich = conf("http", "http-rich");
+        assert_object_keys(
+            &http_rich,
+            &[
+                "name",
+                "type",
+                "annotations",
+                "transport",
+                "metadatas",
+                "loadBalancer",
+                "healthCheck",
+                "localIP",
+                "plugin",
+                "customDomains",
+                "subdomain",
+                "locations",
+                "hostHeaderRewrite",
+            ],
+        );
+        assert_eq!(
+            http_rich["customDomains"],
+            serde_json::json!(["rich.example.com"])
+        );
+        assert_eq!(http_rich["subdomain"], "rich");
+        assert_eq!(http_rich["locations"], serde_json::json!(["/api", "/v2"]));
+        assert_eq!(http_rich["hostHeaderRewrite"], "backend.frp.test");
+        assert_eq!(
+            http_rich["annotations"]["annotation-key"],
+            "annotation-value"
+        );
+        assert_eq!(http_rich["metadatas"]["metadata-key"], "metadata-value");
+        for forbidden in [
+            "httpUser",
+            "httpPassword",
+            "routeByHTTPUser",
+            "requestHeaders",
+            "responseHeaders",
+            "user",
+            "clientID",
+        ] {
+            assert!(
+                http_rich.get(forbidden).is_none(),
+                "{forbidden} 不应在 HTTPOutConf 出现"
+            );
+        }
+
+        let https = conf("https", "https-min");
+        assert_object_keys(
+            &https,
+            &[
+                "name",
+                "type",
+                "transport",
+                "loadBalancer",
+                "healthCheck",
+                "localIP",
+                "plugin",
+                "customDomains",
+                "subdomain",
+            ],
+        );
+        assert_eq!(
+            https["customDomains"],
+            serde_json::json!(["secure.example.com"])
+        );
+        assert_eq!(https["subdomain"], "secure");
+
+        // tcpmux：multiplexer 与 routeByHTTPUser 都**没有** omitempty。
+        let mux_min = conf("tcpmux", "mux-min");
+        assert_object_keys(
+            &mux_min,
+            &[
+                "name",
+                "type",
+                "transport",
+                "loadBalancer",
+                "healthCheck",
+                "localIP",
+                "plugin",
+                "customDomains",
+                "subdomain",
+                "multiplexer",
+                "routeByHTTPUser",
+            ],
+        );
+        assert_eq!(mux_min["multiplexer"], "httpconnect");
+        assert_eq!(mux_min["routeByHTTPUser"], "");
+        assert_eq!(
+            mux_min["customDomains"],
+            serde_json::json!(["mux.example.com"])
+        );
+        assert_eq!(mux_min["subdomain"], "mux");
+        let mux_rich = conf("tcpmux", "mux-rich");
+        assert_object_keys(
+            &mux_rich,
+            &[
+                "name",
+                "type",
+                "transport",
+                "loadBalancer",
+                "healthCheck",
+                "localIP",
+                "plugin",
+                "customDomains",
+                "subdomain",
+                "multiplexer",
+                "routeByHTTPUser",
+            ],
+        );
+        assert_eq!(mux_rich["routeByHTTPUser"], "mux-user");
+        assert!(mux_rich.get("httpUser").is_none());
+        assert!(mux_rich.get("httpPassword").is_none());
+
+        for (ty, name) in [("stcp", "stcp-min"), ("xtcp", "xtcp-min")] {
+            let got = conf(ty, name);
+            assert_object_keys(&got, &base);
+            assert!(got.get("remotePort").is_none());
+            assert!(got.get("secretKey").is_none());
+        }
+        // 官方 getConfFromConfigurer 漏了 sudp 分支：值返回导致 Go 不调用
+        // 指针接收者 MarshalJSON → bandwidthLimit:{}、plugin:{"type":"","ClientPluginOptions":null}。
+        let sudp = conf("sudp", "sudp-min");
+        assert_object_keys(&sudp, &base);
+        assert_eq!(
+            sudp["transport"],
+            serde_json::json!({"bandwidthLimit":{},"bandwidthLimitMode":"client"})
+        );
+        assert_eq!(
+            sudp["plugin"],
+            serde_json::json!({"type":"","ClientPluginOptions":null})
+        );
+    }
+
+    /// Round 28：v2 `spec.<type>` 从原始配置回显 annotations/metadatas/
+    /// subdomain/locations 等，且绝不含敏感字段（httpUser、secretKey 等）。
+    #[tokio::test]
+    async fn 官方_v2_proxy_spec_按原始配置回显且不泄露敏感字段() {
+        use nfrp_common::frp::msg::NewProxy;
+        let reg = reg();
+        let c = cfg();
+        let annotations =
+            HashMap::from([("annotation-key".to_string(), "annotation-value".to_string())]);
+        let metadatas = HashMap::from([("metadata-key".to_string(), "metadata-value".to_string())]);
+
+        let tcp = NewProxy {
+            proxy_name: "tcp-rich".into(),
+            proxy_type: "tcp".into(),
+            remote_port: 8200,
+            use_encryption: true,
+            use_compression: true,
+            bandwidth_limit: "10MB".into(),
+            bandwidth_limit_mode: "server".into(),
+            group: "public-group".into(),
+            group_key: "secret-group-key".into(),
+            annotations: annotations.clone(),
+            metas: metadatas.clone(),
+            ..Default::default()
+        };
+        add_wire_proxy(&reg, "alice", "cid-tcp", "run-tcp", tcp);
+        add_wire_proxy(
+            &reg,
+            "alice",
+            "cid-udp",
+            "run-udp",
+            NewProxy {
+                proxy_name: "udp-min".into(),
+                proxy_type: "udp".into(),
+                remote_port: 8201,
+                ..Default::default()
+            },
+        );
+        add_wire_proxy(
+            &reg,
+            "alice",
+            "cid-http-min",
+            "run-http-min",
+            NewProxy {
+                proxy_name: "http-min".into(),
+                proxy_type: "http".into(),
+                custom_domains: vec!["min.example.com".into()],
+                locations: vec!["/only".into()],
+                host_header_rewrite: "backend.frp.test".into(),
+                http_user: "hu".into(),
+                http_pwd: "hp".into(),
+                route_by_http_user: "route-user".into(),
+                headers: HashMap::from([("X-Req".into(), "r".into())]),
+                response_headers: HashMap::from([("X-Resp".into(), "s".into())]),
+                ..Default::default()
+            },
+        );
+        add_wire_proxy(
+            &reg,
+            "alice",
+            "cid-http-rich",
+            "run-http-rich",
+            NewProxy {
+                proxy_name: "http-rich".into(),
+                proxy_type: "http".into(),
+                custom_domains: vec!["rich.example.com".into()],
+                subdomain: "rich".into(),
+                locations: vec!["/api".into(), "/v2".into()],
+                host_header_rewrite: "backend.frp.test".into(),
+                annotations: annotations.clone(),
+                metas: metadatas.clone(),
+                ..Default::default()
+            },
+        );
+        add_wire_proxy(
+            &reg,
+            "alice",
+            "cid-https",
+            "run-https",
+            NewProxy {
+                proxy_name: "https-min".into(),
+                proxy_type: "https".into(),
+                custom_domains: vec!["secure.example.com".into()],
+                subdomain: "secure".into(),
+                ..Default::default()
+            },
+        );
+        add_wire_proxy(
+            &reg,
+            "alice",
+            "cid-mux-min",
+            "run-mux-min",
+            NewProxy {
+                proxy_name: "mux-min".into(),
+                proxy_type: "tcpmux".into(),
+                custom_domains: vec!["mux.example.com".into()],
+                subdomain: "mux".into(),
+                multiplexer: "httpconnect".into(),
+                ..Default::default()
+            },
+        );
+        add_wire_proxy(
+            &reg,
+            "alice",
+            "cid-mux-rich",
+            "run-mux-rich",
+            NewProxy {
+                proxy_name: "mux-rich".into(),
+                proxy_type: "tcpmux".into(),
+                custom_domains: vec!["muxr.example.com".into()],
+                subdomain: "muxr".into(),
+                multiplexer: "httpconnect".into(),
+                route_by_http_user: "mux-user".into(),
+                ..Default::default()
+            },
+        );
+        for (ty, name) in [
+            ("stcp", "stcp-min"),
+            ("xtcp", "xtcp-min"),
+            ("sudp", "sudp-min"),
+        ] {
+            add_wire_proxy(
+                &reg,
+                "alice",
+                &format!("cid-{name}"),
+                &format!("run-{name}"),
+                NewProxy {
+                    proxy_name: name.into(),
+                    proxy_type: ty.into(),
+                    sk: "sk-secret".into(),
+                    allow_users: vec!["bob".into()],
+                    ..Default::default()
+                },
+            );
+        }
+
+        let tcp_spec = v2_proxy_spec_json(&reg, &c, "tcp-rich").await;
+        assert_object_keys(&tcp_spec, &["type", "tcp"]);
+        assert_eq!(tcp_spec["type"], "tcp");
+        assert_object_keys(
+            &tcp_spec["tcp"],
+            &[
+                "annotations",
+                "metadatas",
+                "transport",
+                "loadBalancer",
+                "remotePort",
+            ],
+        );
+        assert_eq!(tcp_spec["tcp"]["remotePort"], 8200);
+        assert_eq!(
+            tcp_spec["tcp"]["transport"],
+            serde_json::json!({
+                "useEncryption": true, "useCompression": true,
+                "bandwidthLimit": "10MB", "bandwidthLimitMode": "server",
+            })
+        );
+        assert_eq!(
+            tcp_spec["tcp"]["loadBalancer"],
+            serde_json::json!({"group": "public-group"})
+        );
+        assert!(tcp_spec["tcp"].get("groupKey").is_none());
+        assert_eq!(
+            tcp_spec["tcp"]["annotations"]["annotation-key"],
+            "annotation-value"
+        );
+        assert_eq!(
+            tcp_spec["tcp"]["metadatas"]["metadata-key"],
+            "metadata-value"
+        );
+        assert!(tcp_spec["tcp"].get("secretKey").is_none());
+
+        let udp_spec = v2_proxy_spec_json(&reg, &c, "udp-min").await;
+        assert_object_keys(
+            &udp_spec["udp"],
+            &["transport", "loadBalancer", "remotePort"],
+        );
+        assert_eq!(udp_spec["udp"]["remotePort"], 8201);
+
+        let http_min = v2_proxy_spec_json(&reg, &c, "http-min").await;
+        // 官方 omitempty：有值的 locations/hostHeaderRewrite 才输出；敏感字段不出现。
+        assert_object_keys(
+            &http_min["http"],
+            &[
+                "transport",
+                "loadBalancer",
+                "customDomains",
+                "locations",
+                "hostHeaderRewrite",
+            ],
+        );
+        assert_eq!(http_min["http"]["locations"], serde_json::json!(["/only"]));
+        assert_eq!(http_min["http"]["hostHeaderRewrite"], "backend.frp.test");
+        for forbidden in [
+            "httpUser",
+            "httpPassword",
+            "routeByHTTPUser",
+            "requestHeaders",
+            "responseHeaders",
+            "secretKey",
+            "allowUsers",
+        ] {
+            assert!(
+                http_min["http"].get(forbidden).is_none(),
+                "{forbidden} 泄露"
+            );
+        }
+
+        let http_rich = v2_proxy_spec_json(&reg, &c, "http-rich").await;
+        assert_object_keys(
+            &http_rich["http"],
+            &[
+                "annotations",
+                "metadatas",
+                "transport",
+                "loadBalancer",
+                "customDomains",
+                "subdomain",
+                "locations",
+                "hostHeaderRewrite",
+            ],
+        );
+        assert_eq!(
+            http_rich["http"]["customDomains"],
+            serde_json::json!(["rich.example.com"])
+        );
+        assert_eq!(http_rich["http"]["subdomain"], "rich");
+        assert_eq!(
+            http_rich["http"]["locations"],
+            serde_json::json!(["/api", "/v2"])
+        );
+        assert_eq!(http_rich["http"]["hostHeaderRewrite"], "backend.frp.test");
+
+        let https = v2_proxy_spec_json(&reg, &c, "https-min").await;
+        assert_object_keys(
+            &https["https"],
+            &["transport", "loadBalancer", "customDomains", "subdomain"],
+        );
+        assert_eq!(https["https"]["subdomain"], "secure");
+
+        let mux_min = v2_proxy_spec_json(&reg, &c, "mux-min").await;
+        assert_object_keys(
+            &mux_min["tcpmux"],
+            &[
+                "transport",
+                "loadBalancer",
+                "customDomains",
+                "subdomain",
+                "multiplexer",
+            ],
+        );
+        assert_eq!(mux_min["tcpmux"]["multiplexer"], "httpconnect");
+        assert!(mux_min["tcpmux"].get("routeByHTTPUser").is_none());
+        let mux_rich = v2_proxy_spec_json(&reg, &c, "mux-rich").await;
+        assert_object_keys(
+            &mux_rich["tcpmux"],
+            &[
+                "transport",
+                "loadBalancer",
+                "customDomains",
+                "subdomain",
+                "multiplexer",
+                "routeByHTTPUser",
+            ],
+        );
+        assert_eq!(mux_rich["tcpmux"]["routeByHTTPUser"], "mux-user");
+        assert!(mux_rich["tcpmux"].get("httpUser").is_none());
+        assert!(mux_rich["tcpmux"].get("httpPassword").is_none());
+
+        for (ty, name) in [
+            ("stcp", "stcp-min"),
+            ("xtcp", "xtcp-min"),
+            ("sudp", "sudp-min"),
+        ] {
+            let one = v2_proxy_spec_json(&reg, &c, name).await;
+            assert_object_keys(&one, &["type", ty]);
+            assert_object_keys(&one[ty], &["transport", "loadBalancer"]);
+            // v2 走指针，sudp 的 transport 也是正常字符串（不是 v1 那种值返回怪癖）。
+            assert_eq!(
+                one[ty]["transport"],
+                serde_json::json!({
+                    "useEncryption": false, "useCompression": false,
+                    "bandwidthLimit": "", "bandwidthLimitMode": "client",
+                })
+            );
+            for forbidden in ["secretKey", "allowUsers", "groupKey", "remotePort"] {
+                assert!(one[ty].get(forbidden).is_none(), "{name}: {forbidden} 泄露");
+            }
+        }
+    }
+
+    /// Round 28：官方 v1/v2 路由的路径解码语义 —— 静态段按 `URL.Path` 解码、
+    /// `+` 在路径中保留；v2 单条路由按 `UseEncodedPath` 匹配原始路径，参数
+    /// 用 `PathUnescape`（`%2B`→`+`、`%2F` 是参数内容而非分隔符）。
+    #[tokio::test]
+    async fn 官方路由路径解码与重复_query_首次胜出() {
+        let reg = reg();
+        let c = cfg();
+        register_port(
+            &reg,
+            "alice",
+            "cli+d",
+            "run-a",
+            "plus+proxy",
+            PortProtocol::Tcp,
+            8300,
+            "",
+        );
+        add_unported_proxy(&reg, "bob", "client-bob", "run-b", "bob.web", "http");
+
+        // 静态段 percent-decode（v1 / v2 list 都走 URL.Path 语义）。
+        for (path, want) in [("/api/%63lients", 2usize), ("/api/c%6Cients", 2)] {
+            let (status, v) = v1_resp(&reg, &c, "GET", path, "");
+            assert_eq!(status, 200, "{path}");
+            assert_eq!(v.as_array().unwrap().len(), want, "{path}");
+        }
+        let (status, v) = v2_resp(&reg, &c, "GET", "/api/v2/%63lients", "").await;
+        assert_eq!(status, 200);
+        assert_eq!(v["data"]["total"], 2);
+        let (status, v) = v2_resp(&reg, &c, "GET", "/api/%76%32/clients", "").await;
+        assert_eq!(status, 200);
+        assert_eq!(v["data"]["total"], 2);
+
+        // v1 路径参数：一次 URL.Path 解码后 `+` 保留；`%2B` → `+`。
+        for path in [
+            "/api/clients/alice.cli+d",
+            "/api/clients/alice.cli%2Bd",
+            "/api/proxies/plus+proxy",
+            "/api/proxies/plus%2Bproxy",
+            "/api/proxy/tcp/plus+proxy",
+            "/api/proxy/%74cp/plus%2Bproxy",
+            "/api/proxy/tcp%2Fplus+proxy",
+        ] {
+            let (status, v) = v1_resp(&reg, &c, "GET", path, "");
+            assert_eq!(status, 200, "{path}: {v}");
+        }
+        let (status, _) = v1_resp(&reg, &c, "GET", "/api/clients/alice.cli%20d", "");
+        assert_eq!(status, 404, "%20 解成空格，不应命中含 + 的 key");
+
+        // v2 单条参数：`%2B` 与裸 `+` 都得到 `+`；`%2F` 留在参数里。
+        for path in [
+            "/api/v2/clients/alice.cli%2Bd",
+            "/api/v2/clients/alice.cli+d",
+            "/api/v2/proxies/plus%2Bproxy",
+            "/api/v2/proxies/plus+proxy",
+            "/api/v2/proxies/plus%2Bproxy/traffic",
+        ] {
+            let (status, v) = v2_resp(&reg, &c, "GET", path, "").await;
+            assert_eq!(status, 200, "{path}: {v}");
+        }
+        for path in [
+            "/api/v2/clients/alice.cli%20d",
+            "/api/v2/clients/alice.cli%2Fd",
+            "/api/v2/proxies/plus%2Fproxy",
+            "/api/v2/proxies/plus%2Bproxy%2Ftraffic",
+            // UseEncodedPath 的静态前缀不做解码：`%63` 不是字面 `c`。
+            "/api/v2/%63lients/alice.cli+d",
+            "/api/%76%32/clients/alice.cli+d",
+        ] {
+            let (status, _) = v2_resp(&reg, &c, "GET", path, "").await;
+            assert_eq!(status, 404, "{path} 应 404");
+        }
+        let (status, v) = v2_resp(&reg, &c, "GET", "/api/v2/proxies/plus%zz", "").await;
+        assert_eq!(status, 400, "{v}");
+        assert_eq!(v["msg"], "invalid proxy name");
+
+        // 重复 query 参数：官方 URL.Query().Get 首次胜出（旧实现末次胜出）。
+        let (_, v) = v1_resp(&reg, &c, "GET", "/api/clients", "?user=bob&user=alice");
+        assert_eq!(v.as_array().unwrap().len(), 1);
+        assert_eq!(v[0]["user"], "bob");
+        let (_, v) = v2_resp(&reg, &c, "GET", "/api/v2/proxies", "?type=http&type=tcp").await;
+        assert_eq!(v["data"]["total"], 1);
+        assert_eq!(v["data"]["items"][0]["spec"]["type"], "http");
+        let (_, v) = v2_resp(
+            &reg,
+            &c,
+            "GET",
+            "/api/v2/proxies",
+            "?status=offline&status=online",
+        )
+        .await;
+        assert_eq!(v["data"]["total"], 0);
+    }
+
+    /// Round 28：代理类型全部离线 / 被 prune 之后，`proxyTypeCount` 仍保留
+    /// 0 值类型，`frp_server_proxy_counts*` 仍保留 0 值序列（官方 mem 计数
+    /// 与 client_golang GaugeVec 都不删 key）。
+    #[tokio::test]
+    async fn 离线与_prune_后类型零值与零序列保留() {
+        let reg = reg();
+        register_port(
+            &reg,
+            "alice",
+            "client-alice",
+            "run-alice",
+            "alice.web",
+            PortProtocol::Tcp,
+            8400,
+            "",
+        );
+        add_unported_proxy(&reg, "bob", "client-bob", "run-bob", "bob.secret", "stcp");
+        assert!(reg.remove("run-alice").is_some());
+
+        let (_, v) = v1_resp(&reg, &cfg(), "GET", "/api/serverinfo", "");
+        assert_eq!(
+            v["proxyTypeCount"],
+            serde_json::json!({"stcp": 1, "tcp": 0})
+        );
+        let (_, v) = v2_resp(&reg, &cfg(), "GET", "/api/v2/system/info", "").await;
+        assert_eq!(
+            v["data"]["status"]["proxyTypeCount"],
+            serde_json::json!({"stcp": 1, "tcp": 0})
+        );
+
+        let (status, _) = v2_resp(
+            &reg,
+            &cfg(),
+            "POST",
+            "/api/v2/system/prune",
+            "?type=offline_proxies",
+        )
+        .await;
+        assert_eq!(status, 200);
+        // prune 后零值类型仍保留。
+        let (_, v) = v1_resp(&reg, &cfg(), "GET", "/api/serverinfo", "");
+        assert_eq!(
+            v["proxyTypeCount"],
+            serde_json::json!({"stcp": 1, "tcp": 0})
+        );
+        // 两个 `/metrics` 都调用 `registry.metrics_snapshot()`；prune 之后
+        // tcp 的 proxy_counts{type} 与 detailed 序列必须仍以 0 输出。
+        let snap = reg.metrics_snapshot();
+        let out = crate::observability::encode_prometheus(&snap, "nfrp");
+        for sample in [
+            "frp_server_proxy_counts{type=\"tcp\"} 0\n",
+            "frp_server_proxy_counts_detailed{name=\"alice.web\",type=\"tcp\"} 0\n",
+        ] {
+            assert!(out.contains(sample), "缺 {sample:?}:\n{out}");
+        }
     }
 }

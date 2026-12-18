@@ -326,6 +326,15 @@ pub(crate) struct AdminArgs {
     /// 客户端配置文件（用于取 [webServer] 的地址，默认 ./client.toml）
     #[arg(short, long, value_name = "PATH")]
     pub(crate) config: Option<std::path::PathBuf>,
+
+    /// 本地管理 API 调用超时（Go 风格时长：30s / 1m / 500ms；默认 30s）
+    #[arg(
+        long,
+        value_name = "DURATION",
+        default_value = "30s",
+        allow_hyphen_values = true
+    )]
+    pub(crate) api_timeout: String,
 }
 
 /// `reload` 的参数（对齐官方 `frpc reload` 的 `--api-timeout`）。
@@ -336,7 +345,12 @@ pub(crate) struct ReloadArgs {
     pub(crate) config: Option<std::path::PathBuf>,
 
     /// 本地管理 API 调用超时（Go 风格时长：30s / 1m / 500ms；默认 30s）
-    #[arg(long, value_name = "DURATION", default_value = "30s")]
+    #[arg(
+        long,
+        value_name = "DURATION",
+        default_value = "30s",
+        allow_hyphen_values = true
+    )]
     pub(crate) api_timeout: String,
 }
 
@@ -395,7 +409,11 @@ pub(crate) struct CompletionArgs {
 pub(crate) struct NatholeArgs {
     /// 子命令（目前只有 `discover`）
     #[command(subcommand)]
-    pub(crate) command: NatholeCommand,
+    pub(crate) command: Option<NatholeCommand>,
+
+    /// 客户端配置文件（官方 `-c` 是 persistent flag，`nathole discover -c ...` 也认）
+    #[arg(short, long, value_name = "PATH", global = true)]
+    pub(crate) config: Option<std::path::PathBuf>,
 
     /// 覆盖 STUN 服务器地址（官方 `--nat_hole_stun_server`）
     #[arg(
@@ -415,6 +433,16 @@ pub(crate) struct NatholeArgs {
         global = true
     )]
     pub(crate) nat_hole_local_addr: Option<String>,
+}
+
+/// 打印 `nathole` 子命令自己的帮助（官方不写子命令时打印 help 并以 0 退出）。
+pub(crate) fn print_nathole_help() -> std::io::Result<()> {
+    let mut cmd = Cli::command();
+    if let Some(sub) = cmd.find_subcommand_mut("nathole") {
+        sub.print_help()?;
+        println!();
+    }
+    Ok(())
 }
 
 #[derive(Subcommand, Debug)]
@@ -1276,6 +1304,52 @@ mod tests {
         }
     }
 
+    /// 官方 `reload` / `status` / `stop` 三个子命令都有 `--api-timeout`（默认
+    /// 30s），且 `-1s` 这种负值不能被 clap 当成 flag。
+    #[test]
+    fn status_stop_reload_都有_api_timeout_且接受负值() {
+        for sub in ["status", "stop", "reload"] {
+            let cli = Cli::try_parse_from(["nfrp-client", sub]).expect("默认值可解析");
+            let got = match &cli.command {
+                Some(Command::Status(a)) => a.api_timeout.as_str(),
+                Some(Command::Stop(a)) => a.api_timeout.as_str(),
+                Some(Command::Reload(a)) => a.api_timeout.as_str(),
+                other => panic!("{sub}: {other:?}"),
+            };
+            assert_eq!(got, "30s", "{sub} 默认应为 30s");
+
+            let cli = Cli::try_parse_from(["nfrp-client", sub, "--api-timeout", "-1s"])
+                .unwrap_or_else(|e| panic!("{sub} 应接受 --api-timeout -1s: {e}"));
+            let got = match &cli.command {
+                Some(Command::Status(a)) => a.api_timeout.as_str(),
+                Some(Command::Stop(a)) => a.api_timeout.as_str(),
+                Some(Command::Reload(a)) => a.api_timeout.as_str(),
+                other => panic!("{sub}: {other:?}"),
+            };
+            assert_eq!(got, "-1s", "{sub} 负时长应原样交给 Go duration 解析器");
+        }
+    }
+
+    /// 官方 `frpc nathole` 不带子命令不是用法错误：应能解析出 None（主程序
+    /// 打印 nathole help 并退出 0）；`nathole discover -c cfg` 也要接受。
+    #[test]
+    fn nathole_无子命令与子命令后的_config() {
+        let cli = Cli::try_parse_from(["nfrp-client", "nathole"]).expect("nathole 可单独解析");
+        match cli.command {
+            Some(Command::Nathole(a)) => assert!(a.command.is_none()),
+            other => panic!("应解析为 nathole：{other:?}"),
+        }
+        let cli = Cli::try_parse_from(["nfrp-client", "nathole", "discover", "-c", "x.toml"])
+            .expect("nathole discover -c 应可解析");
+        match cli.command {
+            Some(Command::Nathole(a)) => {
+                assert!(matches!(a.command, Some(NatholeCommand::Discover)));
+                assert_eq!(a.config.as_deref(), Some(std::path::Path::new("x.toml")));
+            }
+            other => panic!("应解析为 nathole：{other:?}"),
+        }
+    }
+
     // ---- Round 25：官方 CLI 面补齐 ----
 
     /// 官方 `--strict_config`（默认 true）与 `--strict-config` 两种拼写；
@@ -1346,7 +1420,7 @@ mod tests {
                 .unwrap_or_else(|e| panic!("{argv:?}: {e}"));
             match cli.command {
                 Some(Command::Nathole(a)) => {
-                    assert!(matches!(a.command, NatholeCommand::Discover));
+                    assert!(matches!(a.command, Some(NatholeCommand::Discover)));
                     assert_eq!(
                         a.nat_hole_stun_server.as_deref(),
                         Some("stun.example.com:3478")

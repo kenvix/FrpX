@@ -206,7 +206,7 @@ where
                 &mut stream,
                 404,
                 "text/plain; charset=utf-8",
-                b"Not Found\n",
+                b"404 page not found\n",
                 &[],
             )
             .await;
@@ -219,18 +219,39 @@ where
         return respond(&mut stream, 200, METRICS_CONTENT_TYPE, body.as_bytes(), &[]).await;
     }
 
-    if cfg.pprof_enable && is_enabled_pprof_path(path) {
+    // 官方 `metricsServer` 的 pprof 路由是**精确**的 10 条（index / profile /
+    // symbol / trace + 6 个命名 profile），没有 cmdline，未知子路径只是普通
+    // 404；且全部在 authed subrouter 里（`/healthz` 除外）。路由矩阵与响应
+    // 构造和 `webServer` 共用 `pprof_http`，scope 区分两者的差异。
+    if cfg.pprof_enable
+        && crate::pprof_http::route(crate::pprof_http::PprofScope::MetricsServer, path).is_some()
+    {
+        // 路由先匹配、再鉴权（官方 mux 的 middleware 只在命中路由时运行：
+        // 未知子路径是 404，不是 401）；**必须**在生成响应（可能阻塞/等待
+        // seconds 秒）之前鉴权，未授权不能先替对方采 30 秒 CPU。
         if !authorized(&cfg, &req) {
             return unauthorized(&mut stream).await;
         }
-        return handle_pprof(&mut stream, &req).await;
+        if let Some(reply) =
+            crate::pprof_http::reply(crate::pprof_http::PprofScope::MetricsServer, &req).await
+        {
+            let body: &[u8] = if head_only { &[] } else { &reply.body };
+            return respond(
+                &mut stream,
+                reply.status,
+                reply.content_type,
+                body,
+                &reply.headers,
+            )
+            .await;
+        }
     }
 
     respond(
         &mut stream,
         404,
         "text/plain; charset=utf-8",
-        b"Not Found\n",
+        b"404 page not found\n",
         &[],
     )
     .await
@@ -287,89 +308,6 @@ where
     let _ = stream.shutdown().await;
     http1::drain_briefly(stream).await;
     Ok(())
-}
-
-fn is_enabled_pprof_path(path: &str) -> bool {
-    matches!(
-        path,
-        "/debug/pprof/"
-            | "/debug/pprof/profile"
-            | "/debug/pprof/symbol"
-            | "/debug/pprof/trace"
-            | "/debug/pprof/allocs"
-            | "/debug/pprof/block"
-            | "/debug/pprof/goroutine"
-            | "/debug/pprof/heap"
-            | "/debug/pprof/mutex"
-            | "/debug/pprof/threadcreate"
-    )
-}
-
-async fn handle_pprof<S>(stream: &mut S, req: &http1::Request) -> anyhow::Result<()>
-where
-    S: AsyncRead + AsyncWrite + Unpin,
-{
-    match req.path.as_str() {
-        "/debug/pprof/" => {
-            respond(
-                stream,
-                200,
-                "text/html; charset=utf-8",
-                b"<html><body><h1>/debug/pprof/</h1><a href=\"profile\">profile</a></body></html>\n",
-                &[],
-            )
-            .await
-        }
-        "/debug/pprof/profile" => {
-            let secs = match crate::pprof_http::parse_profile_seconds(&req.query) {
-                Ok(secs) => secs,
-                Err(e) => {
-                    let text = format!("{e}\n");
-                    return respond(stream, 400, "text/plain; charset=utf-8", text.as_bytes(), &[]).await;
-                }
-            };
-            match tokio::task::spawn_blocking(move || crate::pprof_http::capture_cpu_profile(secs)).await {
-                Ok(Ok(body)) => {
-                    respond(stream, 200, "application/octet-stream", &body, &[]).await
-                }
-                Ok(Err(e)) => {
-                    let text = format!("pprof failed: {e:#}\n");
-                    let code = if text.contains("only supported on") { 501 } else { 500 };
-                    respond(stream, code, "text/plain; charset=utf-8", text.as_bytes(), &[]).await
-                }
-                Err(e) => {
-                    let text = format!("pprof task failed: {e}\n");
-                    respond(stream, 500, "text/plain; charset=utf-8", text.as_bytes(), &[]).await
-                }
-            }
-        }
-        "/debug/pprof/symbol" => {
-            respond(stream, 200, "text/plain; charset=utf-8", b"num_symbols: 0\n", &[]).await
-        }
-        "/debug/pprof/trace" => {
-            respond(
-                stream,
-                200,
-                "text/plain; charset=utf-8",
-                b"Rust runtime tracing is not available on this build; use /debug/pprof/profile for CPU profiles.\n",
-                &[],
-            )
-            .await
-        }
-        // 其余注册名在官方由 pprof.Index 提供。Rust/pprof-rs 没有等价的
-        // 堆、goroutine、block/mutex 采样器；返回 200 + 可读说明，保证工具
-        // 能发现端点，而不是误报 404。
-        _ => {
-            respond(
-                stream,
-                200,
-                "text/plain; charset=utf-8",
-                b"Rust runtime: only CPU profile is sampled. Use /debug/pprof/profile?seconds=N.\n",
-                &[],
-            )
-            .await
-        }
-    }
 }
 
 /// 该 IP 是否属于回环地址（含 IPv4-mapped IPv6，如 `[::ffff:127.0.0.1]`）。
@@ -695,24 +633,124 @@ mod tests {
     #[tokio::test]
     async fn pprof_routes_are_exact_and_opt_in() {
         let c = cfg("", "", true);
-        assert!(call(c.clone(), &request("/debug/pprof/", None))
-            .await
-            .starts_with("HTTP/1.1 200"));
-        assert!(call(c.clone(), &request("/debug/pprof/goroutine", None))
-            .await
-            .starts_with("HTTP/1.1 200"));
-        // 官方 metricsServer **不**注册 cmdline / unknown。
-        assert!(call(c.clone(), &request("/debug/pprof/cmdline", None))
+        let r = call(c.clone(), &request("/debug/pprof/", None)).await;
+        assert!(r.starts_with("HTTP/1.1 200"), "{r}");
+        assert!(r.contains("<title>/debug/pprof/</title>"), "{r}");
+        // 官方 metricsServer **不**注册 cmdline / unknown / 无尾斜杠的
+        // `/debug/pprof` / 带尾斜杠的命名 profile（精确路由）。
+        for path in [
+            "/debug/pprof",
+            "/debug/pprof/cmdline",
+            "/debug/pprof/unknown",
+            "/debug/pprof/heap/",
+        ] {
+            let r = call(c.clone(), &request(path, None)).await;
+            assert!(r.starts_with("HTTP/1.1 404"), "{path}: {r}");
+            assert!(r.contains("404 page not found"), "{path}: {r}");
+        }
+
+        // 6 个命名 profile 返回可以喂给 go tool pprof 的数据：默认 octet-stream
+        // protobuf，`?debug=1` 是 legacy text/plain（不再是「200 + 说明文字」）。
+        for (name, prefix) in [
+            ("allocs", "heap profile:"),
+            ("block", "--- contention:"),
+            ("goroutine", "goroutine profile:"),
+            ("heap", "heap profile:"),
+            ("mutex", "--- mutex:"),
+            ("threadcreate", "threadcreate profile:"),
+        ] {
+            let r = call(c.clone(), &request(&format!("/debug/pprof/{name}"), None)).await;
+            assert!(r.starts_with("HTTP/1.1 200"), "{name}: {r}");
+            assert!(
+                r.to_ascii_lowercase()
+                    .contains("content-type: application/octet-stream"),
+                "{name}: {r}"
+            );
+            assert!(
+                r.to_ascii_lowercase().contains(&format!(
+                    "content-disposition: attachment; filename=\"{name}\""
+                )),
+                "{name}: {r}"
+            );
+            let r = call(
+                c.clone(),
+                &request(&format!("/debug/pprof/{name}?debug=1"), None),
+            )
+            .await;
+            assert!(r.starts_with("HTTP/1.1 200"), "{name}: {r}");
+            assert!(
+                r.to_ascii_lowercase().contains("content-type: text/plain"),
+                "{name}: {r}"
+            );
+            assert!(
+                r.split("\r\n\r\n").nth(1).unwrap_or("").starts_with(prefix),
+                "{name}: {r}"
+            );
+        }
+
+        // symbol：`num_symbols: 1`，POST raw body 的 `0x...` 也接受。
+        let r = call(c.clone(), &request("/debug/pprof/symbol", None)).await;
+        assert!(r.starts_with("HTTP/1.1 200"), "{r}");
+        assert!(r.ends_with("num_symbols: 1\n"), "{r}");
+        let post = "POST /debug/pprof/symbol HTTP/1.1\r\nHost: localhost\r\n\
+                    Content-Length: 13\r\n\r\n0x1000+0x2000";
+        let r = call(c.clone(), post).await;
+        assert!(r.starts_with("HTTP/1.1 200"), "{r}");
+        assert!(r.contains("num_symbols: 1"), "{r}");
+
+        // trace 仍是诚实 501（Rust 没有 Go tracer）。
+        let r = call(c.clone(), &request("/debug/pprof/trace?seconds=1", None)).await;
+        assert!(r.starts_with("HTTP/1.1 501"), "{r}");
+        assert!(r.contains("not supported"), "{r}");
+
+        // 配了凭据时：pprof 全部要 Basic Auth（与官方 metricsServer 一致）；
+        // 未知路径在路由匹配阶段就是 404，不挑战凭据。
+        let a = cfg("monitor", "secret", true);
+        for path in [
+            "/debug/pprof/",
+            "/debug/pprof/heap",
+            "/debug/pprof/symbol",
+            "/debug/pprof/trace",
+        ] {
+            let r = call(a.clone(), &request(path, None)).await;
+            assert!(r.starts_with("HTTP/1.1 401"), "{path}: {r}");
+        }
+        // 鉴权必须在生成响应（delta profile 会 sleep `seconds` 秒）之前：
+        // 未授权请求不该替对方等 2 秒。
+        let started = std::time::Instant::now();
+        let r = call(a.clone(), &request("/debug/pprof/heap?seconds=2", None)).await;
+        assert!(r.starts_with("HTTP/1.1 401"), "{r}");
+        assert!(
+            started.elapsed() < Duration::from_millis(1800),
+            "未授权请求不应先生成 2 秒 delta profile：{:?}",
+            started.elapsed()
+        );
+        let ok = basic("monitor", "secret");
+        let r = call(a.clone(), &request("/debug/pprof/heap", Some(&ok))).await;
+        assert!(r.starts_with("HTTP/1.1 200"), "{r}");
+        assert!(
+            r.to_ascii_lowercase()
+                .contains("content-type: application/octet-stream"),
+            "{r}"
+        );
+        assert!(call(a, &request("/debug/pprof/unknown", None))
             .await
             .starts_with("HTTP/1.1 404"));
-        assert!(call(c.clone(), &request("/debug/pprof/unknown", None))
-            .await
-            .starts_with("HTTP/1.1 404"));
+
         // 未开启 pprof 时 /debug/pprof/ 返回 404。
         let off = cfg("", "", false);
-        assert!(call(off, &request("/debug/pprof/", None))
-            .await
-            .starts_with("HTTP/1.1 404"));
+        for path in [
+            "/debug/pprof/",
+            "/debug/pprof/heap",
+            "/debug/pprof/profile?seconds=1",
+        ] {
+            assert!(
+                call(off.clone(), &request(path, None))
+                    .await
+                    .starts_with("HTTP/1.1 404"),
+                "{path}"
+            );
+        }
         assert!(call(c, &request("/", None))
             .await
             .starts_with("HTTP/1.1 404"));

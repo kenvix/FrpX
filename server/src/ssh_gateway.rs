@@ -64,7 +64,7 @@ use crate::{
     guard::SecurityContext,
     pool::{ClientState, CtrlCmd, WorkItem},
     registry::Registry,
-    serve::{register_proxy, spawn_bridge},
+    serve::{register_proxy, spawn_bridge, Shutdown, ShutdownGuard},
 };
 
 const SUPPORTED_TYPES: &[&str] = &["tcp", "http", "https", "tcpmux", "stcp"];
@@ -160,6 +160,26 @@ pub async fn run(
     security: Arc<SecurityContext>,
     bind_addr: &str,
 ) -> Result<tokio::task::JoinHandle<()>> {
+    run_with_shutdown(cfg, registry, security, bind_addr, None).await
+}
+
+/// 带优雅关闭协调器的 [`run`]。
+///
+/// `shutdown` 为 `Some` 时，每个 SSH 会话的 `GatewayHandler` 持有一个
+/// [`ShutdownGuard`]（会话结束 / 被取消才 drop）：服务端主循环进入排空后，
+/// 现有 SSH 会话有最多一个宽限期继续转发，宽限期到由 `StartupTasks::shutdown`
+/// abort 监听任务，russh 会向会话发送 `SSH_MSG_DISCONNECT` 并结束它们。
+///
+/// 限制（如实说明）：russh 的 `run_on_socket` 没有"只停 accept、保留会话"的
+/// 接口，所以宽限期内 SSH 监听仍会接受新连接（新会话同样受跟踪）；排空
+/// 结束后监听随启动任务 abort 关闭。
+pub(crate) async fn run_with_shutdown(
+    cfg: Arc<ServerConfig>,
+    registry: Arc<Registry>,
+    security: Arc<SecurityContext>,
+    bind_addr: &str,
+    shutdown: Option<Arc<Shutdown>>,
+) -> Result<tokio::task::JoinHandle<()>> {
     let g = cfg.ssh_tunnel_gateway.clone();
     validate_config(&cfg)?;
     let host_key = load_or_generate_host_key(&g)?;
@@ -198,6 +218,7 @@ pub async fn run(
         registry,
         security,
         authorized_keys_file,
+        shutdown,
     };
     // 绑定已经成功才返回；这样“端口被占用”会在启动阶段直接报出来，
     // 而不是在后台任务里悄悄失败、面板看起来一切正常。
@@ -214,6 +235,8 @@ struct GatewayServer {
     registry: Arc<Registry>,
     security: Arc<SecurityContext>,
     authorized_keys_file: String,
+    /// 装了协调器时，`new_client` 为每个 SSH 会话挂一个排空守卫。
+    shutdown: Option<Arc<Shutdown>>,
 }
 
 impl Server for GatewayServer {
@@ -234,6 +257,7 @@ impl Server for GatewayServer {
             setup: Arc::new(SetupState::default()),
             pending_exec: None,
             tunnel_started: false,
+            _drain_guard: self.shutdown.as_ref().map(|s| s.guard()),
         }
     }
 }
@@ -263,6 +287,9 @@ struct GatewayHandler {
     /// 先收到的 exec 命令（等 `tcpip-forward` 到达后再真正启动隧道）。
     pending_exec: Option<String>,
     tunnel_started: bool,
+    /// 优雅关闭：会话存活期间计入在途连接，drop 时归还（字段按声明顺序
+    /// 在 `Drop::drop` 之后自动 drop）。
+    _drain_guard: Option<ShutdownGuard>,
 }
 
 impl Drop for GatewayHandler {
@@ -2555,5 +2582,51 @@ mod tests {
         assert_eq!(new_proxy["content"]["metas"]["tenant"], "acme");
         assert_eq!(new_proxy["content"]["metas"]["env"], "prod");
         assert_eq!(new_proxy["content"]["annotations"]["owner"], "ops");
+    }
+
+    /// Round 28：`run_with_shutdown` 必须给每个存活的 SSH 会话挂排空守卫；
+    /// 会话结束（handler drop）后计数必须归还。这样宽限期内已存在的 SSH
+    /// 隧道还能继续转发，宽限期到则由 `StartupTasks::shutdown` 的 abort 断开。
+    #[tokio::test]
+    async fn shutdown_guard_tracks_live_ssh_sessions() {
+        let (cfg, key_path, _) = ssh_test_gateway_cfg();
+        let port = cfg.ssh_tunnel_gateway.bind_port;
+        let registry = Arc::new(Registry::unlimited());
+        let shutdown = crate::serve::Shutdown::new();
+        registry.set_shutdown(Some(shutdown.clone()));
+        let cfg = Arc::new(cfg);
+        let security = Arc::new(SecurityContext::from_config(&cfg).expect("security context"));
+        let server =
+            run_with_shutdown(cfg, registry, security, "127.0.0.1", Some(shutdown.clone()))
+                .await
+                .expect("SSH 网关应能启动");
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(shutdown.active(), 0, "还没有 SSH 会话时不应计入在途连接");
+
+        let proxy_port = unused_tcp_port();
+        let (ssh, channel) = exec_ssh_tunnel(
+            port,
+            proxy_port,
+            format!(
+                "tcp --remote_port {proxy_port} --proxy_name ssh-drain --user alice --token test-token"
+            ),
+        )
+        .await;
+        let tracked = wait_until(Duration::from_secs(3), || shutdown.active() > 0).await;
+        assert!(tracked, "存活的 SSH 会话必须被计入排空守卫");
+
+        // 客户端断开 → 会话结束 → handler drop → 守卫归还。
+        drop(channel);
+        drop(ssh);
+        let released = wait_until(Duration::from_secs(5), || shutdown.active() == 0).await;
+        assert!(
+            released,
+            "SSH 会话结束后排空计数必须归零，实际 {}",
+            shutdown.active()
+        );
+
+        server.abort();
+        let _ = server.await;
+        let _ = std::fs::remove_file(&key_path);
     }
 }

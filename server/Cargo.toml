@@ -38,8 +38,18 @@ base64.workspace = true
 nfrp-common = { workspace = true, default-features = false }
 
 anyhow = { workspace = true }
+bytes = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+# Round 28 vhost h2c（明文 HTTP/2 prior knowledge）：h2 只做 HTTP/2 帧层，
+# http 提供 HeaderMap / StatusCode / Uri；与客户端 https2http 的 h2 依赖共用
+# workspace 版本，不引入 hyper / http-body / tower。
+h2 = { workspace = true }
+http = { workspace = true }
+# 官方管理 API 的 `lastStartTime` / 流量按日分桶用服务器**本地时区**
+# （Go `time.Now().Format("01-02 15:04:05")` / `time.DateOnly`）。chrono 已在
+# workspace lockfile 里（pprof 等传递依赖），这里只启用读取本地时区所需的最小特性。
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 # SSH 网关专用；关掉 ssh_gateway 时连 russh 依赖树一起裁掉。
 russh = { workspace = true, optional = true }
 # 与 russh 0.60 内部使用的 rand_core 保持同一主版本，

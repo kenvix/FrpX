@@ -83,9 +83,10 @@ struct Cli {
         alias = "bind_port",
         alias = "port",
         value_name = "PORT",
+        allow_negative_numbers = true,
         global = true
     )]
-    bind_port: Option<u16>,
+    bind_port: Option<i64>,
 
     /// 认证 token（官方 `-t/--token`）
     #[arg(short = 't', long, value_name = "TOKEN", global = true)]
@@ -117,18 +118,20 @@ struct Cli {
         long = "kcp-bind-port",
         alias = "kcp_bind_port",
         value_name = "PORT",
+        allow_negative_numbers = true,
         global = true
     )]
-    kcp_bind_port: Option<u16>,
+    kcp_bind_port: Option<i64>,
 
     /// QUIC 监听 UDP 端口（官方 `--quic_bind_port`）
     #[arg(
         long = "quic-bind-port",
         alias = "quic_bind_port",
         value_name = "PORT",
+        allow_negative_numbers = true,
         global = true
     )]
-    quic_bind_port: Option<u16>,
+    quic_bind_port: Option<i64>,
 
     /// 代理/虚拟主机监听地址（官方 `--proxy_bind_addr`，默认 0.0.0.0）
     #[arg(
@@ -144,27 +147,30 @@ struct Cli {
         long = "vhost-http-port",
         alias = "vhost_http_port",
         value_name = "PORT",
+        allow_negative_numbers = true,
         global = true
     )]
-    vhost_http_port: Option<u16>,
+    vhost_http_port: Option<i64>,
 
     /// HTTPS 虚拟主机端口（官方 `--vhost_https_port`）
     #[arg(
         long = "vhost-https-port",
         alias = "vhost_https_port",
         value_name = "PORT",
+        allow_negative_numbers = true,
         global = true
     )]
-    vhost_https_port: Option<u16>,
+    vhost_https_port: Option<i64>,
 
     /// vhost HTTP 响应头超时秒数（官方 `--vhost_http_timeout`，默认 60）
     #[arg(
         long = "vhost-http-timeout",
         alias = "vhost_http_timeout",
         value_name = "SECS",
+        allow_negative_numbers = true,
         global = true
     )]
-    vhost_http_timeout: Option<u64>,
+    vhost_http_timeout: Option<i64>,
 
     /// 面板监听地址（官方 `--dashboard_addr`，默认 0.0.0.0）
     #[arg(
@@ -180,9 +186,10 @@ struct Cli {
         long = "dashboard-port",
         alias = "dashboard_port",
         value_name = "PORT",
+        allow_negative_numbers = true,
         global = true
     )]
-    dashboard_port: Option<u16>,
+    dashboard_port: Option<i64>,
 
     /// 面板用户名（官方 `--dashboard_user`，默认 admin）
     #[arg(
@@ -220,6 +227,7 @@ struct Cli {
         long = "log-max-days",
         alias = "log_max_days",
         value_name = "DAYS",
+        allow_negative_numbers = true,
         global = true
     )]
     log_max_days: Option<i64>,
@@ -251,6 +259,7 @@ struct Cli {
         long = "max-ports-per-client",
         alias = "max_ports_per_client",
         value_name = "N",
+        allow_negative_numbers = true,
         global = true
     )]
     max_ports_per_client: Option<i64>,
@@ -336,7 +345,16 @@ fn strip_completion_descriptions(cmd: clap::Command) -> clap::Command {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let mut cli = Cli::parse();
+    // 官方 frps 用 cobra：`--help` / `--version` 走正常路径（rc 0），
+    // 其余用法错误（未知 flag / 未知子命令 / 非法取值）一律 `os.Exit(1)`。
+    // clap 默认把用法错误记为 rc 2 —— 这里改回官方的 1；帮助 / 版本仍是 0。
+    let mut cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(err) => {
+            let _ = err.print();
+            std::process::exit(if err.exit_code() == 0 { 0 } else { 1 });
+        }
+    };
 
     // 官方 `frps` 用 `verify` 子命令做配置预检；NFRP 历史上用 `--check`。
     // 两者落到同一条只校验、不启动的路径上，避免再长出一套漂移的校验逻辑。
@@ -385,6 +403,17 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
+    // 官方 `frps verify` 不传 `-c` 时（`cmd/frps/verify.go`）：
+    // `cfgFile == ""` → 打印一句 "not specified" 返回 nil（rc 0），**不读**
+    // 默认 `./server.toml`、也不校验 CLI flags。NFRP 的 `--check` 是扩展，
+    // 仍保留"默认 ./server.toml"的旧行为（见下方 path 选择）。
+    if matches!(cli.command, Some(Command::Verify(_)))
+        && cli.config.as_ref().is_none_or(|p| p.as_os_str().is_empty())
+    {
+        println!("frps: the configuration file is not specified");
+        return Ok(());
+    }
+
     let verify_only = matches!(cli.command, Some(Command::Verify(_)));
     let explicit_config = cli.config.is_some();
     let path = cli
@@ -415,7 +444,14 @@ async fn main() -> Result<()> {
     // 所有官方 frps flags 在这里落到 ServerConfig 上；已有 NFRP 覆盖项
     // （--protocol/--port/--token/--log-level）同样保留。flags-only 模式用
     // 官方 flag 默认值补齐；读文件时只覆盖显式给出的 flag。
-    apply_server_cli_flags(&mut cfg, &cli, flags_only)?;
+    //
+    // 官方 `frps verify` 只加载 `-c` 指向的文件（`cmd/frps/verify.go`），
+    // 绑定到 flag 的 `serverCfg` 根本没被用到：`verify -c cfg -p -1` 官方
+    // 也是 rc0。这里对齐该行为；NFRP 的 `--check` 是扩展，保留“先套 flag
+    // 再校验”的既有语义。
+    if !verify_only {
+        apply_server_cli_flags(&mut cfg, &cli, flags_only)?;
+    }
 
     // `auth.tokenSource` —— 服务端的**期望 token** 也能来自外部源。
     //
@@ -725,6 +761,22 @@ async fn main() -> Result<()> {
 /// `flags_only = true`（没传 `-c` 且默认 `server.toml` 不存在）时按官方
 /// flag 默认值填 `ServerConfig::default()`；读文件时只覆盖显式给出的 flag，
 /// 避免官方默认值（如 dashboard 0.0.0.0/admin）盖掉配置文件里的值。
+///
+/// 端口 flag 用 `i64` 接收（官方 Go `int`）：负数值不再被 clap 当成未知
+/// flag，而是由 [`cli_port_to_u16`] 按官方 `ValidatePort` 的范围口径拒绝
+/// （`port number -1 must be in the range 0..65535`）。`verify` 子命令与
+/// 官方一致**不应用**这些 flag（官方 `frps verify` 只读 `-c`），所以
+/// `frps verify -c cfg -p -1` 这类官方 rc0 的调用也能通过。
+fn cli_port_to_u16(flag: &str, value: i64) -> Result<u16> {
+    if (0..=i64::from(u16::MAX)).contains(&value) {
+        Ok(value as u16)
+    } else {
+        Err(anyhow::anyhow!(
+            "{flag}: port number {value} must be in the range 0..65535"
+        ))
+    }
+}
+
 fn apply_server_cli_flags(cfg: &mut ServerConfig, cli: &Cli, flags_only: bool) -> Result<()> {
     if let Some(p) = &cli.protocol {
         cfg.protocol = p
@@ -732,7 +784,9 @@ fn apply_server_cli_flags(cfg: &mut ServerConfig, cli: &Cli, flags_only: bool) -
             .map_err(anyhow::Error::msg)?;
     }
     if let Some(port) = cli.bind_port {
-        cfg.bind_port = Some(port);
+        // 0 与官方 `Complete()` 的 `EmptyOr(bindPort, 7000)` 一致：保留
+        // `Some(0)`，`frp_bind_port()` 会折算成 7000。
+        cfg.bind_port = Some(cli_port_to_u16("bindPort", port)?);
     } else if flags_only {
         cfg.bind_port = Some(7000);
     }
@@ -750,9 +804,11 @@ fn apply_server_cli_flags(cfg: &mut ServerConfig, cli: &Cli, flags_only: bool) -
         cfg.bind_addr = "0.0.0.0".to_string();
     }
     if let Some(port) = cli.kcp_bind_port {
+        let port = cli_port_to_u16("kcpBindPort", port)?;
         cfg.kcp_bind_port = (port > 0).then_some(port);
     }
     if let Some(port) = cli.quic_bind_port {
+        let port = cli_port_to_u16("quicBindPort", port)?;
         cfg.quic_bind_port = (port > 0).then_some(port);
     }
     if let Some(addr) = &cli.proxy_bind_addr {
@@ -761,9 +817,11 @@ fn apply_server_cli_flags(cfg: &mut ServerConfig, cli: &Cli, flags_only: bool) -
         cfg.proxy_bind_addr = "0.0.0.0".to_string();
     }
     if let Some(port) = cli.vhost_http_port {
+        let port = cli_port_to_u16("vhostHTTPPort", port)?;
         cfg.vhost_http_port = (port > 0).then_some(port);
     }
     if let Some(port) = cli.vhost_https_port {
+        let port = cli_port_to_u16("vhostHTTPSPort", port)?;
         cfg.vhost_https_port = (port > 0).then_some(port);
     }
     if let Some(timeout) = cli.vhost_http_timeout {
@@ -779,6 +837,7 @@ fn apply_server_cli_flags(cfg: &mut ServerConfig, cli: &Cli, flags_only: bool) -
         cfg.web_server.addr = "0.0.0.0".to_string();
     }
     if let Some(port) = cli.dashboard_port {
+        let port = cli_port_to_u16("webServer.port", port)?;
         cfg.dashboard_port = (port > 0).then_some(port);
         cfg.web_server.port = port;
     }
@@ -1285,26 +1344,40 @@ fn check_listener_collisions(listeners: &[BoundPort], transport: ListenerTranspo
 #[cfg(target_os = "windows")]
 fn parse_http_sys_explicit_prefix(raw: &str) -> Option<(String, u16)> {
     let s = raw.trim();
-    let rest = s
+    // 省略 `:port` 的前缀同样会占住默认端口（HTTP 80 / HTTPS 443），冲突检查
+    // 不能因为没写端口就把它当成"没有端口"放过。
+    let (default_port, rest) = s
         .strip_prefix("http://")
-        .or_else(|| s.strip_prefix("https://"))?;
+        .map(|rest| (80u16, rest))
+        .or_else(|| s.strip_prefix("https://").map(|rest| (443u16, rest)))?;
     let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let authority = &rest[..authority_end];
     if authority.is_empty() {
         return None;
     }
-    let (host, port_str) = if let Some(after_bracket) = authority.strip_prefix('[') {
+    let (host, port) = if let Some(after_bracket) = authority.strip_prefix('[') {
         let close = after_bracket.find(']')?;
+        let host = &after_bracket[..close];
         let tail = &after_bracket[close + 1..];
-        (&after_bracket[..close], tail.strip_prefix(':')?)
-    } else {
-        let (host, port) = authority.rsplit_once(':')?;
+        if tail.is_empty() {
+            (host, default_port)
+        } else {
+            let port = tail
+                .strip_prefix(':')?
+                .parse::<u16>()
+                .ok()
+                .filter(|p| *p > 0)?;
+            (host, port)
+        }
+    } else if let Some((host, port_str)) = authority.rsplit_once(':') {
+        let port = port_str.parse::<u16>().ok().filter(|p| *p > 0)?;
         (host, port)
+    } else {
+        (authority, default_port)
     };
     if host.is_empty() {
         return None;
     }
-    let port = port_str.parse::<u16>().ok().filter(|p| *p > 0)?;
     Some((host.to_string(), port))
 }
 
@@ -1806,6 +1879,64 @@ mod tests {
             "同 scheme vhost 端口的 HTTP.sys 接管不应误报：{:?}",
             validate(&c).err()
         );
+    }
+
+    /// Round 28：省略 `:port` 的显式前缀要按 scheme 折算默认端口（80 / 443），
+    /// 否则 `http://127.0.0.1/` 这类前缀在冲突预检里被直接跳过。也覆盖
+    /// `IP:port` / `Hostname:port` 两种写法的默认端口。
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn http_sys_explicit_prefix_defaults_to_scheme_port() {
+        use super::parse_http_sys_explicit_prefix;
+
+        assert_eq!(
+            parse_http_sys_explicit_prefix("http://127.0.0.1/"),
+            Some(("127.0.0.1".to_string(), 80))
+        );
+        assert_eq!(
+            parse_http_sys_explicit_prefix("http://127.0.0.1"),
+            Some(("127.0.0.1".to_string(), 80))
+        );
+        assert_eq!(
+            parse_http_sys_explicit_prefix("https://[::1]/"),
+            Some(("::1".to_string(), 443))
+        );
+        assert_eq!(
+            parse_http_sys_explicit_prefix("https://localhost:8443/"),
+            Some(("localhost".to_string(), 8443))
+        );
+        assert_eq!(
+            parse_http_sys_explicit_prefix("http://127.0.0.1:7501/"),
+            Some(("127.0.0.1".to_string(), 7501))
+        );
+        // 显式非法端口仍返回 None，由运行期 warning 处理。
+        assert_eq!(parse_http_sys_explicit_prefix("http://127.0.0.1:0/"), None);
+        assert_eq!(
+            parse_http_sys_explicit_prefix("http://127.0.0.1:abc/"),
+            None
+        );
+        assert_eq!(parse_http_sys_explicit_prefix("ftp://127.0.0.1/"), None);
+
+        // 默认端口 80 的前缀必须能和 metricsServer 的 80 报冲突；否则
+        // `--check` 会给绿灯，启动时 HTTP.sys 先占 80，metrics bind 才失败。
+        let mut c = cfg();
+        c.bind_addr = "127.0.0.1".into();
+        c.metrics_server.addr = "127.0.0.1".into();
+        c.metrics_server.port = 80;
+        c.http_sys.enable = true;
+        c.http_sys.http_url_prefixes = vec!["http://127.0.0.1/".into()];
+        let e = validate(&c).expect_err("无端口 http 前缀（默认 80）必须与 metrics 80 冲突");
+        assert!(e.to_string().contains("metricsServer.port"), "{e}");
+
+        // 默认端口 443 亦然（https 前缀）。
+        let mut c = cfg();
+        c.bind_addr = "127.0.0.1".into();
+        c.metrics_server.addr = "127.0.0.1".into();
+        c.metrics_server.port = 443;
+        c.http_sys.enable = true;
+        c.http_sys.https_url_prefixes = vec!["https://127.0.0.1/".into()];
+        let e = validate(&c).expect_err("无端口 https 前缀（默认 443）必须与 metrics 443 冲突");
+        assert!(e.to_string().contains("metricsServer.port"), "{e}");
     }
 
     /// 官方 `frps verify -c <config>` 的 CLI 形状必须可用；它与 `--check`

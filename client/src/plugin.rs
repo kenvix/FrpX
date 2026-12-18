@@ -262,6 +262,9 @@ struct BridgeFingerprint {
     extra_headers: Vec<(String, String)>,
     crt_path: String,
     key_path: String,
+    /// `enableHTTP2` 决定入站 TLS 的 ALPN 列表，因此同一代理的 `true` / `false`
+    /// 必须各自缓存一份 `ServerConfig`（否则会把上一份的 ALPN 复用错）。
+    enable_http2: bool,
 }
 
 #[derive(Default)]
@@ -342,6 +345,9 @@ fn bridge_fingerprint(kind: &str, p: &ProxyConfig) -> BridgeFingerprint {
         extra_headers,
         crt_path: p.plugin_crt_path.trim().to_string(),
         key_path: p.plugin_key_path.trim().to_string(),
+        // 官方 `https2http` / `https2https` 的 `Complete()` 默认 true；
+        // 其余桥接插件不使用该值，但放进指纹里也无害。
+        enable_http2: p.plugin_enable_http2.unwrap_or(true),
     }
 }
 
@@ -635,27 +641,6 @@ impl Io {
             self.inner.read_exact(&mut out[filled..]).await?;
         }
         Ok(())
-    }
-
-    /// 读一行（不含 CRLF）；单行超过 8 KiB 视为攻击，直接报错。
-    async fn line(&mut self) -> std::io::Result<String> {
-        let mut out = Vec::with_capacity(128);
-        loop {
-            if out.len() > 8192 {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "请求行过长",
-                ));
-            }
-            let b = self.u8().await?;
-            if b == b'\n' {
-                if out.last() == Some(&b'\r') {
-                    out.pop();
-                }
-                return Ok(String::from_utf8_lossy(&out).to_string());
-            }
-            out.push(b);
-        }
     }
 }
 
@@ -979,11 +964,12 @@ mod http_proxy {
                 .into_iter()
                 .map(str::to_string)
                 .collect();
-            let te_values: Vec<String> = resp
-                .get_all("transfer-encoding")
-                .into_iter()
-                .map(str::to_string)
-                .collect();
+            // 新 common 的 `strip_hop_by_hop` 已按 Go `fixLength` 口径规范化
+            // framing（chunked 时删 CL、相同重复 CL 合并、无正文状态删 CL/TE）。
+            // 在剥头之前先记下原始语义，后面只补回被 `Connection` 点名剥掉的
+            // framing 头；不能把规范化结果又加回去（CL+TE 会重新变成双头）。
+            let response_is_chunked = is_chunked(&resp);
+            let response_no_body = has_no_body(&resp);
 
             let switched = resp.start_token(1) == Some("101");
             let upgrade_value = resp.get("upgrade").map(str::to_string);
@@ -1004,14 +990,16 @@ mod http_proxy {
             // 先剥逐跳头，再补回可能被 `Connection` 点名的 framing 头，最后
             // 才写我们自己的 `Connection`（否则刚写的会被剥掉）。
             strip_hop_by_hop(&mut resp);
-            if resp.count("content-length") == 0 {
-                for v in cl_values {
-                    resp.headers.push(("Content-Length".to_string(), v));
-                }
-            }
-            if resp.count("transfer-encoding") == 0 {
-                for v in te_values {
-                    resp.headers.push(("Transfer-Encoding".to_string(), v));
+            if !response_no_body {
+                if response_is_chunked {
+                    if resp.count("transfer-encoding") == 0 {
+                        resp.set("Transfer-Encoding", "chunked");
+                    }
+                    resp.remove("content-length");
+                } else if resp.count("content-length") == 0 {
+                    if let Some(v) = cl_values.first() {
+                        resp.set("Content-Length", v);
+                    }
                 }
             }
             if switched {
@@ -1326,7 +1314,35 @@ mod socks5 {
 
 mod static_file {
     use super::*;
+    use nfrp_common::http_relay::{
+        body_length, is_chunked, relay_request_body, validate_request_framing, wants_keep_alive,
+        HeadParts, HttpIo,
+    };
+    use std::time::{SystemTime, UNIX_EPOCH};
+    use tokio::io::AsyncWrite;
 
+    /// 一次静态文件请求的解析结果（不依赖真实网络，便于单测）。
+    #[derive(Debug, Clone)]
+    pub(super) struct Reply {
+        pub status: u16,
+        pub status_text: &'static str,
+        pub content_type: Option<&'static str>,
+        pub headers: Vec<(String, String)>,
+        pub body: Vec<u8>,
+        /// 与 Go 的 `net/http` 对齐：304 与 HEAD 的 405 响应不带 `Content-Length`。
+        pub omit_content_length: bool,
+    }
+
+    /// 请求里与静态文件语义有关的几个字段（都由 [`HeadParts`] 取出，便于纯函数测试）。
+    pub(super) struct ReqMeta<'a> {
+        pub method: &'a str,
+        pub target: &'a str,
+        pub authorization: Option<&'a str>,
+        pub range: Option<&'a str>,
+        pub if_modified_since: Option<&'a str>,
+    }
+
+    /// 处理一条 work conn 上的 static_file 请求；支持 HTTP/1.1 keep-alive。
     pub async fn serve(
         stream: BoxStream,
         leftover: Vec<u8>,
@@ -1336,128 +1352,554 @@ mod static_file {
         passwd: &str,
         proxy_name: &str,
     ) -> Result<()> {
-        let mut io = Io::new(stream, leftover);
-        let request_line = io.line().await?;
-        let mut auth: Option<String> = None;
+        let mut io = HttpIo::with_prefill(stream, leftover);
+        let r = serve_loop(&mut io, root, strip_prefix, user, passwd, proxy_name).await;
+        // 与 `Bridge::run` 同理：显式 `shutdown` 才会优雅关闭 yamux / TLS 流，
+        // 把最后一段响应体（尤其 index.html / 短响应）完整送出去；只 `flush`
+        // 后直接 drop 可能在真实 frps 链路上丢掉尾部（live probe 实测过）。
+        let _ = io.stream.shutdown().await;
+        r
+    }
+
+    async fn serve_loop(
+        io: &mut HttpIo<BoxStream>,
+        root: &Path,
+        strip_prefix: &str,
+        user: &str,
+        passwd: &str,
+        proxy_name: &str,
+    ) -> Result<()> {
         loop {
-            let l = io.line().await?;
-            if l.is_empty() {
-                break;
+            // 官方 `http.Server{ReadHeaderTimeout: 60s}`。
+            let lines = tokio::time::timeout(std::time::Duration::from_secs(60), io.read_head())
+                .await
+                .context("等待 static_file 请求头超时")??;
+            let Some(lines) = lines else {
+                // 干净 EOF（keep-alive 连接收尾 / 健康检查）或空连接。
+                return Ok(());
+            };
+            let mut req = HeadParts::parse(&lines)?;
+            let method = req.start_token(0).unwrap_or("").to_string();
+            let target = req.start_token(1).unwrap_or("/").to_string();
+            let http_10 = req
+                .start_token(2)
+                .is_some_and(|v| v.eq_ignore_ascii_case("HTTP/1.0"));
+            let version = if http_10 { "HTTP/1.0" } else { "HTTP/1.1" };
+
+            // 与桥接 / 服务端相同的请求 framing 校验；非法时失败关闭（400 + close）。
+            if let Err(why) = validate_request_framing(&req) {
+                let reply = bad_request(&why);
+                write_reply(&mut io.stream, &reply, version, false, &method).await?;
+                return Ok(());
             }
-            if let Some((k, v)) = l.split_once(':') {
-                if k.trim().eq_ignore_ascii_case("authorization") {
-                    auth = Some(v.trim().to_string());
-                }
-            }
-        }
-        if !user.is_empty() || !passwd.is_empty() {
-            let expected = format!("{user}:{passwd}");
-            let ok = nfrp_common::http1::basic_auth(auth.as_deref())
-                .is_some_and(|v| nfrp_common::http1::constant_time_eq(&v, &expected));
-            if !ok {
-                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-                io.inner
-                    .write_all(
-                        b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"Restricted\"\r\nContent-Type: text/plain\r\nContent-Length: 13\r\nConnection: close\r\n\r\nUnauthorized\n",
-                    )
+
+            // 客户端在等 100 Continue 才肯发 body：先确认，再把 Expect 摘掉。
+            if req
+                .get("expect")
+                .is_some_and(|v| v.eq_ignore_ascii_case("100-continue"))
+            {
+                io.stream
+                    .write_all(format!("{version} 100 Continue\r\n\r\n").as_bytes())
                     .await?;
+                io.stream.flush().await?;
+                req.remove("expect");
+            }
+
+            let keep = wants_keep_alive(&req);
+            let meta = ReqMeta {
+                method: &method,
+                target: &target,
+                authorization: req.get("authorization"),
+                range: req.get("range"),
+                if_modified_since: req.get("if-modified-since"),
+            };
+            let reply = resolve(root, strip_prefix, &meta, user, passwd);
+            if reply.status == 401 {
+                // 官方 `NewHTTPAuthMiddleware(...).SetAuthFailDelay(200 * time.Millisecond)`。
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            }
+            write_reply(&mut io.stream, &reply, version, keep, &method).await?;
+            debug!(
+                proxy = %proxy_name,
+                method = %method,
+                target = %target,
+                status = reply.status,
+                "static_file 响应"
+            );
+
+            if !keep || reply.status == 400 {
+                return Ok(());
+            }
+
+            // GET 带正文 / POST 等 405 的情况：不把请求体排空，同一条 keep-alive
+            // 连接上的下一条请求就会从正文中间开始解析（连接去同步）。
+            if (is_chunked(&req) || body_length(&req).unwrap_or(0) > 0)
+                && relay_request_body(io, &mut tokio::io::sink(), &req)
+                    .await
+                    .is_err()
+            {
                 return Ok(());
             }
         }
+    }
 
-        let path = request_line
-            .split_whitespace()
-            .nth(1)
-            .unwrap_or("/")
-            .to_string();
-        let (status, body, ctype) = build_response(root, strip_prefix, &path);
-        let head = format!(
-            "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-            body.len()
-        );
-        io.inner.write_all(head.as_bytes()).await?;
-        if !body.is_empty() {
-            io.inner.write_all(&body).await?;
+    /// 官方 `mux.Router` 在路由前先 `cleanPath`，不同则 301 到规范化路径（保留 query）。
+    ///
+    /// 这也是旧实现路径穿越用例的新语义：`/static/../a.txt` → 301 `/a.txt`
+    /// （随后前缀不匹配 → 404），而不是直接读文件。
+    pub(super) fn resolve(
+        root: &Path,
+        strip_prefix: &str,
+        req: &ReqMeta<'_>,
+        user: &str,
+        passwd: &str,
+    ) -> Reply {
+        // 绝对形式的目标（`GET http://host/path?q`）只取 path+query；普通源站请求
+        // 就是 origin-form。query 不参与文件路径，但重定向时要原样保留。
+        let target = origin_target(req.target);
+        let (raw_path, query) = match target.split_once('?') {
+            Some((p, q)) => (p, q),
+            None => (target, ""),
+        };
+        // Go 的 `req.URL.Path` 是 percent-decoded 的；`%2e%2e` 同样参与清理。
+        let decoded = nfrp_common::http1::percent_decode_path(raw_path);
+        let decoded = if decoded.is_empty() {
+            "/".to_string()
+        } else {
+            decoded
+        };
+        let cleaned = clean_path(&decoded);
+        if cleaned != decoded {
+            return redirect(with_query(&cleaned, query));
         }
-        debug!(proxy = %proxy_name, %path, status, "static_file 响应");
+
+        // 官方 `static_file.go`：`prefix = "/" + opts.StripPrefix + "/"`，
+        // 空则 "/"。**不**替用户补/删斜杠：`stripPrefix = "/static"` 得到
+        // `//static/`，和官方一样不会匹配 `/static/a.txt`（文档里的写法是
+        // 不带前导斜杠的 `static`）。
+        let prefix = if strip_prefix.is_empty() {
+            "/".to_string()
+        } else {
+            format!("/{strip_prefix}/")
+        };
+        let path = cleaned;
+        if !path.starts_with(&prefix) {
+            return not_found();
+        }
+        // gorilla/mux 的 `.Methods("GET")` 是精确匹配：HEAD 不会自动映射到 GET。
+        if req.method != "GET" {
+            return method_not_allowed(req.method == "HEAD");
+        }
+        // `router.Use(authMiddleware)` 只在路由匹配之后执行：路径不匹配 / 方法错
+        // 的请求不触发认证（官方实测是 404 / 405，而不是 401）。
+        if !user.is_empty() || !passwd.is_empty() {
+            let expected = format!("{user}:{passwd}");
+            let ok = nfrp_common::http1::basic_auth(req.authorization)
+                .is_some_and(|v| nfrp_common::http1::constant_time_eq(&v, &expected));
+            if !ok {
+                return unauthorized();
+            }
+        }
+
+        serve_path(root, &path, &prefix, query, req)
+    }
+
+    fn serve_path(root: &Path, path: &str, prefix: &str, query: &str, req: &ReqMeta<'_>) -> Reply {
+        let rel = &path[prefix.len()..];
+        let upath = format!("/{rel}");
+        // `http.FileServer` 对以 `/index.html` 结尾的 URL 先 301 到 "./"（保留 query）。
+        // 于是 `/static/index.html` 与 `/static/` 最终都落到同一个 index.html。
+        if upath.ends_with("/index.html") {
+            return redirect(with_query("./", query));
+        }
+
+        let rel_trim = rel.trim_end_matches('/');
+        // 保留上一轮已有的 NTFS ADS 防护：路径里出现冒号一律拒绝。
+        if rel_trim.contains(':') {
+            return forbidden();
+        }
+        let candidate = if rel_trim.is_empty() {
+            root.to_path_buf()
+        } else {
+            root.join(rel_trim)
+        };
+        // 关键：规范化之后必须仍在 root 之内（`..`、反斜杠、符号链接、Windows
+        // 设备路径都在这道检查里收口），否则 `../../etc/passwd` 就能被读走。
+        let root_canon = match root.canonicalize() {
+            Ok(r) => r,
+            Err(_) => return not_found(),
+        };
+        let candidate_canon = match candidate.canonicalize() {
+            Ok(c) => c,
+            Err(_) => return not_found(),
+        };
+        if !candidate_canon.starts_with(&root_canon) {
+            return forbidden();
+        }
+        let meta = match std::fs::metadata(&candidate_canon) {
+            Ok(m) => m,
+            Err(_) => return not_found(),
+        };
+
+        if meta.is_dir() {
+            if !upath.ends_with('/') {
+                // `http.FileServer` 的目录重定向：相对 Location `<basename>/`。
+                let base = path.rsplit('/').next().unwrap_or("");
+                return redirect(with_query(&format!("{base}/"), query));
+            }
+            let index = candidate_canon.join("index.html");
+            if let Ok(index_meta) = std::fs::metadata(&index) {
+                if index_meta.is_file() {
+                    return serve_file(&index, &index_meta, req);
+                }
+            }
+            return dir_listing(&candidate_canon, &meta);
+        }
+        if !meta.is_file() || upath.ends_with('/') {
+            return not_found();
+        }
+        serve_file(&candidate_canon, &meta, req)
+    }
+
+    fn serve_file(path: &Path, meta: &std::fs::Metadata, req: &ReqMeta<'_>) -> Reply {
+        let len = match usize::try_from(meta.len()) {
+            Ok(n) => n,
+            Err(_) => return not_found(),
+        };
+        let modified = meta.modified().ok();
+        let last_modified = modified.map(format_http_date);
+
+        // `If-Modified-Since`（官方 `http.ServeContent` 语义：只认可解析的 HTTP 日期，
+        // 且按秒比较）。
+        if let (Some(ims), Some(mtime)) = (req.if_modified_since, modified) {
+            if let Some(ims_secs) = parse_http_date(ims) {
+                if unix_secs(mtime) <= ims_secs {
+                    let mut headers = Vec::new();
+                    if let Some(lm) = &last_modified {
+                        headers.push(("Last-Modified".to_string(), lm.clone()));
+                    }
+                    return Reply {
+                        status: 304,
+                        status_text: "304 Not Modified",
+                        content_type: None,
+                        headers,
+                        body: Vec::new(),
+                        omit_content_length: true,
+                    };
+                }
+            }
+        }
+
+        let contents = match std::fs::read(path) {
+            Ok(b) => b,
+            Err(_) => return not_found(),
+        };
+        let ctype = guess_type(path);
+        let mut headers: Vec<(String, String)> = Vec::new();
+        if let Some(lm) = &last_modified {
+            headers.push(("Last-Modified".to_string(), lm.clone()));
+        }
+        headers.push(("Accept-Ranges".to_string(), "bytes".to_string()));
+
+        if let Some(range) = req.range {
+            match parse_range(range, contents.len()) {
+                Some((start, end)) => {
+                    headers.push((
+                        "Content-Range".to_string(),
+                        format!("bytes {start}-{end}/{len}"),
+                    ));
+                    return Reply {
+                        status: 206,
+                        status_text: "206 Partial Content",
+                        content_type: Some(ctype),
+                        headers,
+                        body: contents[start..=end].to_vec(),
+                        omit_content_length: false,
+                    };
+                }
+                None => return invalid_range(len, ctype),
+            }
+        }
+
+        Reply {
+            status: 200,
+            status_text: "200 OK",
+            content_type: Some(ctype),
+            headers,
+            body: contents,
+            omit_content_length: false,
+        }
+    }
+
+    fn dir_listing(dir: &Path, meta: &std::fs::Metadata) -> Reply {
+        let mut entries: Vec<(String, bool)> = Vec::new();
+        if let Ok(rd) = std::fs::read_dir(dir) {
+            for e in rd.flatten() {
+                let name = e.file_name().to_string_lossy().into_owned();
+                let is_dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
+                entries.push((name, is_dir));
+            }
+        }
+        entries.sort();
+        let mut body = String::new();
+        body.push_str(
+            "<!doctype html>\n<meta name=\"viewport\" content=\"width=device-width\">\n<pre>\n",
+        );
+        for (name, is_dir) in entries {
+            let mut href = encode_path_segment(&name);
+            let mut label = html_escape(&name);
+            if is_dir {
+                href.push('/');
+                label.push('/');
+            }
+            body.push_str(&format!("<a href=\"{href}\">{label}</a>\n"));
+        }
+        body.push_str("</pre>\n");
+        let mut headers = Vec::new();
+        if let Some(lm) = meta.modified().ok().map(format_http_date) {
+            headers.push(("Last-Modified".to_string(), lm));
+        }
+        Reply {
+            status: 200,
+            status_text: "200 OK",
+            content_type: Some("text/html; charset=utf-8"),
+            headers,
+            body: body.into_bytes(),
+            omit_content_length: false,
+        }
+    }
+
+    async fn write_reply<S: AsyncWrite + Unpin>(
+        stream: &mut S,
+        reply: &Reply,
+        version: &str,
+        keep: bool,
+        method: &str,
+    ) -> Result<()> {
+        let mut head = String::new();
+        head.push_str(version);
+        head.push(' ');
+        head.push_str(reply.status_text);
+        head.push_str("\r\n");
+        if let Some(ct) = reply.content_type {
+            head.push_str("Content-Type: ");
+            head.push_str(ct);
+            head.push_str("\r\n");
+        }
+        for (k, v) in &reply.headers {
+            head.push_str(k);
+            head.push_str(": ");
+            head.push_str(v);
+            head.push_str("\r\n");
+        }
+        if !reply.omit_content_length {
+            head.push_str("Content-Length: ");
+            head.push_str(&reply.body.len().to_string());
+            head.push_str("\r\n");
+        }
+        if keep {
+            if version == "HTTP/1.0" {
+                head.push_str("Connection: keep-alive\r\n");
+            }
+        } else if version != "HTTP/1.0" {
+            // Go 的 HTTP/1.0 默认就是短连接，不额外写 `Connection: close`。
+            head.push_str("Connection: close\r\n");
+        }
+        head.push_str("\r\n");
+        stream.write_all(head.as_bytes()).await?;
+        // HEAD 的 404 由 Go 保留 Content-Length 但抑制正文；其余 HEAD 都是 405。
+        if method != "HEAD" && !reply.body.is_empty() {
+            stream.write_all(&reply.body).await?;
+        }
+        stream.flush().await?;
         Ok(())
     }
 
-    /// 把 URL 路径映射成本地文件；**目录穿越一律拒绝**。
+    /// 把 URL 路径映射成本地文件；**目录穿越一律拒绝**。保留给既有单测的便捷入口
+    /// （等价于无认证、无 Range/IMS 的 GET 请求）。
+    #[cfg(test)]
     pub(super) fn build_response(
         root: &Path,
         strip_prefix: &str,
         url_path: &str,
     ) -> (&'static str, Vec<u8>, &'static str) {
-        // 去掉 query
-        let url_path = url_path.split('?').next().unwrap_or(url_path);
-        let rel = match url_path.strip_prefix(strip_prefix) {
-            Some(r) => r,
-            None => return ("404 Not Found", b"not found".to_vec(), "text/plain"),
+        let meta = ReqMeta {
+            method: "GET",
+            target: url_path,
+            authorization: None,
+            range: None,
+            if_modified_since: None,
         };
-        let rel = rel.trim_start_matches('/');
-        if rel.is_empty() {
-            return ("200 OK", b"nfrp static_file".to_vec(), "text/plain");
-        }
+        let reply = resolve(root, strip_prefix, &meta, "", "");
+        (
+            reply.status_text,
+            reply.body,
+            reply.content_type.unwrap_or(""),
+        )
+    }
 
-        // **拒绝 NTFS 备用数据流（ADS）**。
-        //
-        // # 现象（实测 `tmp/audit7/d_independent/repro_d74_ads.py`，9/9）
-        //
-        // | 请求 | 结果 |
-        // |---|---|
-        // | `/data.txt` | 200 ✓ |
-        // | **`/data.txt::$DATA`** | **200，读出文件内容** ← 现象 |
-        // | `/data.txt::$data` | **200**（大小写不敏感）|
-        // | `/data.txt:` | 403 |
-        // | `/../sfsecret.txt` | 403 ✓ |
-        // | **`/../sfsecret.txt::$DATA`** | **403，零泄漏** ✓ |
-        //
-        // # 精确的定性（**不是目录穿越**）
-        //
-        // `::$DATA` 读的是**同一个文件**的默认数据流，`canonicalize` 会把它
-        // 解析到那个文件本身 ⇒ `starts_with(root)` 仍然通过。
-        // 实测：root **之外**的文件用**任何** ADS 变体都是 403、零泄漏
-        // ⇒ **root 边界没有被突破**，只是多了一条可达路径。故为**低危**。
-        //
-        // # 为什么仍然值得修
-        //
-        // 它绕过了"按文件名做判断"的那一层：若使用者（或未来的代码）在
-        // `static_file` 之上加了扩展名白名单 / 精确文件名单，
-        // `x.txt::$DATA` 这类写法会让"同一个文件"以**另一个标签**出现。
-        // 这与本项目一贯口径一致：**在入口处拒绝掉不该出现的形态**，
-        // 而不是依赖下游每一处都记得它对等。
-        //
-        // # 判据
-        //
-        // Windows 上 ADS 的语法是 `<文件名>:<流名>`。允许的路径片段里
-        // **不应出现冒号**（合法文件名在 Windows 上不含 `:`，
-        // NTFS 会把它当流分隔符）。所以：`rel` 里出现 `:` 一律拒绝。
-        //
-        // 兼容性：Linux 上 `:` 是**合法**文件名（如 `a:b.txt`）。
-        //   但本插件是本地文件服务，`rel` 来自**公网访客**构造的 URL；
-        //   拒绝带冒号的路径只是让 Linux 上极少数带冒号的文件名不可通过
-        //   URL 访问 —— 相较"Windows 上静默绕过滤网"，这个代价可以接受。
-        //   若确有此需求，可改为**仅 Windows** 生效（见下面 cfg 判断）。
-        if rel.contains(':') {
-            // Windows：这是 ADS 语法（或非法文件名）⇒ 一律拒
-            // 其它平台：`:` 合法但来自 URL 的它没有正当理由 ⇒ 同样拒（从严）
-            return ("403 Forbidden", b"forbidden".to_vec(), "text/plain");
+    fn origin_target(target: &str) -> &str {
+        if let Some(rest) = target
+            .strip_prefix("http://")
+            .or_else(|| target.strip_prefix("https://"))
+        {
+            return match rest.find('/') {
+                Some(i) => &rest[i..],
+                None => "/",
+            };
         }
+        target
+    }
 
-        let candidate = root.join(rel);
-        // 关键：规范化之后必须仍在 root 之内，否则 `../../etc/passwd` 就能被读走
-        let inside = candidate
-            .canonicalize()
-            .ok()
-            .and_then(|c| root.canonicalize().ok().map(|r| c.starts_with(r)))
-            .unwrap_or(false);
-        if !inside {
-            return ("403 Forbidden", b"forbidden".to_vec(), "text/plain");
+    fn with_query(path: &str, query: &str) -> String {
+        if query.is_empty() {
+            path.to_string()
+        } else {
+            format!("{path}?{query}")
         }
-        match std::fs::read(&candidate) {
-            Ok(b) => ("200 OK", b, guess_type(&candidate)),
-            Err(_) => ("404 Not Found", b"not found".to_vec(), "text/plain"),
+    }
+
+    /// Go `path.Clean` 的等价实现（保留原路径末尾的 `/`，用于 mux `cleanPath`）。
+    fn clean_path(path: &str) -> String {
+        let owned;
+        let p: &str = if path.starts_with('/') {
+            path
+        } else {
+            owned = format!("/{path}");
+            &owned
+        };
+        let trailing = p.ends_with('/');
+        let mut segs: Vec<&str> = Vec::new();
+        for seg in p.split('/') {
+            match seg {
+                "" | "." => {}
+                ".." => {
+                    segs.pop();
+                }
+                s => segs.push(s),
+            }
+        }
+        let mut out = String::from("/");
+        out.push_str(&segs.join("/"));
+        if trailing && out != "/" {
+            out.push('/');
+        }
+        out
+    }
+
+    fn not_found() -> Reply {
+        Reply {
+            status: 404,
+            status_text: "404 Not Found",
+            content_type: Some("text/plain; charset=utf-8"),
+            headers: vec![("X-Content-Type-Options".to_string(), "nosniff".to_string())],
+            body: b"404 page not found\n".to_vec(),
+            omit_content_length: false,
+        }
+    }
+
+    fn forbidden() -> Reply {
+        Reply {
+            status: 403,
+            status_text: "403 Forbidden",
+            content_type: Some("text/plain; charset=utf-8"),
+            headers: vec![("X-Content-Type-Options".to_string(), "nosniff".to_string())],
+            body: b"forbidden\n".to_vec(),
+            omit_content_length: false,
+        }
+    }
+
+    fn unauthorized() -> Reply {
+        Reply {
+            status: 401,
+            status_text: "401 Unauthorized",
+            content_type: Some("text/plain; charset=utf-8"),
+            headers: vec![
+                (
+                    "WWW-Authenticate".to_string(),
+                    "Basic realm=\"Restricted\"".to_string(),
+                ),
+                ("X-Content-Type-Options".to_string(), "nosniff".to_string()),
+            ],
+            body: b"Unauthorized\n".to_vec(),
+            omit_content_length: false,
+        }
+    }
+
+    fn redirect(location: String) -> Reply {
+        Reply {
+            status: 301,
+            status_text: "301 Moved Permanently",
+            content_type: None,
+            headers: vec![("Location".to_string(), location)],
+            body: Vec::new(),
+            omit_content_length: false,
+        }
+    }
+
+    fn method_not_allowed(is_head: bool) -> Reply {
+        Reply {
+            status: 405,
+            status_text: "405 Method Not Allowed",
+            content_type: None,
+            headers: Vec::new(),
+            body: Vec::new(),
+            omit_content_length: is_head,
+        }
+    }
+
+    fn invalid_range(len: usize, _ctype: &'static str) -> Reply {
+        Reply {
+            status: 416,
+            status_text: "416 Requested Range Not Satisfiable",
+            content_type: Some("text/plain; charset=utf-8"),
+            headers: vec![
+                ("Content-Range".to_string(), format!("bytes */{len}")),
+                ("X-Content-Type-Options".to_string(), "nosniff".to_string()),
+            ],
+            body: b"invalid range: failed to overlap\n".to_vec(),
+            omit_content_length: false,
+        }
+    }
+
+    fn bad_request(why: &str) -> Reply {
+        Reply {
+            status: 400,
+            status_text: "400 Bad Request",
+            content_type: Some("text/plain; charset=utf-8"),
+            headers: Vec::new(),
+            body: format!("{why}\n").into_bytes(),
+            omit_content_length: false,
+        }
+    }
+
+    fn parse_range(value: &str, len: usize) -> Option<(usize, usize)> {
+        let spec = value.trim().strip_prefix("bytes=")?;
+        if spec.contains(',') || len == 0 {
+            return None;
+        }
+        let (a, b) = spec.split_once('-')?;
+        if a.is_empty() {
+            let suffix: usize = b.trim().parse().ok()?;
+            if suffix == 0 {
+                return None;
+            }
+            let start = len.saturating_sub(suffix);
+            Some((start, len - 1))
+        } else {
+            let start: usize = a.trim().parse().ok()?;
+            if start >= len {
+                return None;
+            }
+            let end = if b.trim().is_empty() {
+                len - 1
+            } else {
+                b.trim().parse::<usize>().ok()?.min(len - 1)
+            };
+            if end < start {
+                return None;
+            }
+            Some((start, end))
         }
     }
 
@@ -1470,14 +1912,134 @@ mod static_file {
         {
             Some("html") | Some("htm") => "text/html; charset=utf-8",
             Some("css") => "text/css; charset=utf-8",
-            Some("js") => "application/javascript; charset=utf-8",
-            Some("json") => "application/json; charset=utf-8",
+            // 与官方 `mime.TypeByExtension` 实测一致：JS / JSON 不带 charset。
+            Some("js") => "application/javascript",
+            Some("json") => "application/json",
             Some("png") => "image/png",
             Some("jpg") | Some("jpeg") => "image/jpeg",
             Some("svg") => "image/svg+xml",
             Some("txt") | Some("md") => "text/plain; charset=utf-8",
             _ => "application/octet-stream",
         }
+    }
+
+    fn encode_path_segment(s: &str) -> String {
+        let mut out = String::new();
+        for b in s.bytes() {
+            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+                out.push(b as char);
+            } else {
+                out.push_str(&format!("%{b:02X}"));
+            }
+        }
+        out
+    }
+
+    fn html_escape(s: &str) -> String {
+        let mut out = String::with_capacity(s.len());
+        for c in s.chars() {
+            match c {
+                '&' => out.push_str("&amp;"),
+                '<' => out.push_str("&lt;"),
+                '>' => out.push_str("&gt;"),
+                '"' => out.push_str("&#34;"),
+                '\'' => out.push_str("&#39;"),
+                _ => out.push(c),
+            }
+        }
+        out
+    }
+
+    fn unix_secs(t: SystemTime) -> u64 {
+        t.duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+    }
+
+    /// 标准 IMF-fixdate，例如 `Fri, 18 Dec 2026 19:34:56 GMT`。
+    fn format_http_date(t: SystemTime) -> String {
+        const WD: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+        const MO: [&str; 12] = [
+            "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+        ];
+        let secs = unix_secs(t);
+        let days = (secs / 86_400) as i64;
+        let rem = secs % 86_400;
+        let (year, month, day) = civil_from_days(days);
+        let wd = (days + 4).rem_euclid(7) as usize;
+        format!(
+            "{}, {:02} {} {:04} {:02}:{:02}:{:02} GMT",
+            WD[wd],
+            day,
+            MO[(month - 1) as usize],
+            year,
+            rem / 3600,
+            (rem % 3600) / 60,
+            rem % 60
+        )
+    }
+
+    fn parse_http_date(s: &str) -> Option<u64> {
+        let s = s.trim();
+        let (_, rest) = s.split_once(',')?;
+        let mut parts = rest.split_whitespace();
+        let day: u32 = parts.next()?.parse().ok()?;
+        let month: u32 = match parts.next()? {
+            "Jan" => 1,
+            "Feb" => 2,
+            "Mar" => 3,
+            "Apr" => 4,
+            "May" => 5,
+            "Jun" => 6,
+            "Jul" => 7,
+            "Aug" => 8,
+            "Sep" => 9,
+            "Oct" => 10,
+            "Nov" => 11,
+            "Dec" => 12,
+            _ => return None,
+        };
+        let year: i64 = parts.next()?.parse().ok()?;
+        let time = parts.next()?;
+        if parts.next()? != "GMT" {
+            return None;
+        }
+        let mut hm = time.split(':');
+        let h: u64 = hm.next()?.parse().ok()?;
+        let m: u64 = hm.next()?.parse().ok()?;
+        let sec: u64 = hm.next()?.parse().ok()?;
+        if h >= 24 || m >= 60 || sec >= 61 {
+            return None;
+        }
+        let days = days_from_civil(year, month, day);
+        if days < 0 {
+            return None;
+        }
+        Some(days as u64 * 86_400 + h * 3600 + m * 60 + sec)
+    }
+
+    /// Howard Hinnant 的 civil-from-days（Unix 纪元起的天数 → 年月日）。
+    fn civil_from_days(z: i64) -> (i64, u32, u32) {
+        let z = z + 719_468;
+        let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+        let doe = (z - era * 146_097) as u64;
+        let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+        let y = yoe as i64 + era * 400;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+        let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+        (if m <= 2 { y + 1 } else { y }, m, d)
+    }
+
+    fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+        let y = if month <= 2 { year - 1 } else { year };
+        let era = if y >= 0 { y } else { y - 399 } / 400;
+        let yoe = (y - era * 400) as u64;
+        let mp = if month > 2 { month - 3 } else { month + 9 } as u64;
+        let doy = (153 * mp + 2) / 5 + day as u64 - 1;
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+        era * 146_097 + doe as i64 - 719_468
     }
 }
 
@@ -1774,7 +2336,8 @@ mod tests {
         let (st, _, _) = static_file::build_response(dir.path(), "", "/sub/deep.txt");
         assert_eq!(st, "200 OK");
 
-        // 穿越尝试：../ 会被规范化后挡在 root 之外
+        // 穿越尝试：官方 mux 先把 `..` 规范化成 301（随后前缀不匹配 → 404），
+        // 真正落到文件系统之前已经不可能逃出 root。
         for evil in [
             "/../Cargo.toml",
             "/../../etc/passwd",
@@ -1783,16 +2346,24 @@ mod tests {
         ] {
             let (st, _, _) = static_file::build_response(dir.path(), "", evil);
             assert!(
-                st == "403 Forbidden" || st == "404 Not Found",
+                st == "301 Moved Permanently" || st == "403 Forbidden" || st == "404 Not Found",
                 "{evil} 必须被拒绝，实际却是 {st}"
             );
         }
 
-        // strip_prefix 生效
-        let (st, _, _) = static_file::build_response(dir.path(), "/static", "/static/ok.txt");
+        // strip_prefix 按官方 `"/" + stripPrefix + "/"` 拼：配置值不带前导斜杠，
+        // 写 `/static` 会得到 `//static/`，与官方一样不匹配 `/static/...`。
+        let (st, _, _) = static_file::build_response(dir.path(), "static", "/static/ok.txt");
         assert_eq!(st, "200 OK");
-        let (st, _, _) = static_file::build_response(dir.path(), "/static", "/ok.txt");
+        let (st, _, _) = static_file::build_response(dir.path(), "static", "/ok.txt");
         assert_eq!(st, "404 Not Found", "没带前缀不该命中");
+        let (st, _, _) = static_file::build_response(dir.path(), "/static", "/static/ok.txt");
+        assert_eq!(
+            st, "404 Not Found",
+            "官方直接拼 `/` + stripPrefix + `/`：写 `/static` 得到 `//static/`，不匹配 `/static/...`"
+        );
+        let (st, _, _) = static_file::build_response(dir.path(), "static", "/static");
+        assert_eq!(st, "404 Not Found", "前缀根（无尾斜杠）在 mux 里不匹配");
     }
 
     /// **`static_file` 必须拒绝 NTFS 备用数据流（ADS）写法。**
@@ -1855,7 +2426,7 @@ mod tests {
         for evil in ["/../Cargo.toml", "/sub/../../Cargo.toml"] {
             let (st, _, _) = static_file::build_response(dir.path(), "", evil);
             assert!(
-                st == "403 Forbidden" || st == "404 Not Found",
+                st == "301 Moved Permanently" || st == "403 Forbidden" || st == "404 Not Found",
                 "{evil:?} 的穿越防护不能因为本次修改而失效"
             );
         }
@@ -1867,6 +2438,369 @@ mod tests {
         std::fs::write(dir.path().join("a.txt"), b"x").unwrap();
         let (st, _, _) = static_file::build_response(dir.path(), "", "/a.txt?v=1");
         assert_eq!(st, "200 OK", "query 必须被剥掉");
+    }
+
+    fn static_meta<'a>(method: &'a str, target: &'a str) -> static_file::ReqMeta<'a> {
+        static_file::ReqMeta {
+            method,
+            target,
+            authorization: None,
+            range: None,
+            if_modified_since: None,
+        }
+    }
+
+    fn reply_header<'a>(reply: &'a static_file::Reply, name: &str) -> Option<&'a str> {
+        reply
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+
+    fn static_site() -> TestTempDir {
+        let dir = TestTempDir::new("static-parity");
+        std::fs::write(dir.path().join("index.html"), b"ROOT-INDEX").unwrap();
+        std::fs::write(dir.path().join("a.txt"), b"root-a").unwrap();
+        std::fs::create_dir_all(dir.path().join("sub")).unwrap();
+        std::fs::write(dir.path().join("sub/index.html"), b"SUB-INDEX").unwrap();
+        std::fs::write(dir.path().join("sub/deep.txt"), b"deep").unwrap();
+        std::fs::create_dir_all(dir.path().join("listing")).unwrap();
+        std::fs::write(dir.path().join("listing/x.txt"), b"x").unwrap();
+        dir
+    }
+
+    /// 官方 `static_file` 的 mux 语义：`"/" + stripPrefix + "/"`、GET-only、
+    /// 前缀根与子目录 `index.html`、301/404/405 的精确状态。
+    #[test]
+    fn static_file_官方前缀_index_与_method_语义() {
+        let dir = static_site();
+        let get = |target: &str| {
+            static_file::resolve(dir.path(), "static", &static_meta("GET", target), "", "")
+        };
+
+        // 前缀根、`index.html` 与子目录 index。
+        let r = get("/static/");
+        assert_eq!(
+            (r.status, r.body.as_slice()),
+            (200, &b"ROOT-INDEX"[..]),
+            "prefix 根必须服务 index.html"
+        );
+        assert_eq!(r.content_type, Some("text/html; charset=utf-8"));
+        assert_eq!(reply_header(&r, "accept-ranges"), Some("bytes"));
+        assert!(
+            reply_header(&r, "last-modified").is_some(),
+            "应带 Last-Modified"
+        );
+        let r = get("/static/a.txt");
+        assert_eq!((r.status, r.body.as_slice()), (200, &b"root-a"[..]));
+        assert_eq!(r.content_type, Some("text/plain; charset=utf-8"));
+        let r = get("/static/index.html");
+        assert_eq!(
+            (r.status, reply_header(&r, "location")),
+            (301, Some("./")),
+            "index.html 要 301 到 ./"
+        );
+        assert!(r.body.is_empty());
+        let r = get("/static/sub");
+        assert_eq!(
+            (r.status, reply_header(&r, "location")),
+            (301, Some("sub/"))
+        );
+        let r = get("/static/sub/");
+        assert_eq!((r.status, r.body.as_slice()), (200, &b"SUB-INDEX"[..]));
+        let r = get("/static/sub/index.html");
+        assert_eq!((r.status, reply_header(&r, "location")), (301, Some("./")));
+        let r = get("/static/listing/");
+        assert_eq!(r.status, 200, "无 index 的目录应回目录列表");
+        assert_eq!(r.content_type, Some("text/html; charset=utf-8"));
+        assert!(
+            String::from_utf8_lossy(&r.body).contains("x.txt"),
+            "{:?}",
+            String::from_utf8_lossy(&r.body)
+        );
+
+        // 前缀不匹配 / 缺尾斜杠 / 文件不存在：官方是 404（不是旧实现的 200 占位）。
+        for target in ["/static", "/static/nope", "/a.txt", "/"] {
+            let r = get(target);
+            assert_eq!(r.status, 404, "{target} 应为 404");
+            assert_eq!(r.body, b"404 page not found\n");
+            assert_eq!(r.content_type, Some("text/plain; charset=utf-8"));
+            assert_eq!(reply_header(&r, "x-content-type-options"), Some("nosniff"));
+        }
+
+        // mux cleanPath：301 到规范化路径，保留 query。
+        for (target, want) in [
+            ("/static/../a.txt?x=1", "/a.txt?x=1"),
+            ("/static/%2e%2e/a.txt", "/a.txt"),
+            ("/static//a.txt", "/static/a.txt"),
+            ("/static/sub?x=1", "sub/?x=1"),
+            ("/static/index.html?x=1", "./?x=1"),
+        ] {
+            let r = get(target);
+            assert_eq!(
+                (r.status, reply_header(&r, "location")),
+                (301, Some(want)),
+                "{target}"
+            );
+        }
+        // percent-decoded 文件名正常命中。
+        assert_eq!(get("/static/%41.txt").status, 200);
+
+        // 官方直接拼 `/{stripPrefix}/`：带前导斜杠的配置值得到 `//static/`。
+        let r = static_file::resolve(
+            dir.path(),
+            "/static",
+            &static_meta("GET", "/static/a.txt"),
+            "",
+            "",
+        );
+        assert_eq!(
+            r.status, 404,
+            "stripPrefix=/static 时官方得到 //static/，不匹配 /static/a.txt"
+        );
+        let r = static_file::resolve(
+            dir.path(),
+            "/static",
+            &static_meta("GET", "//static/a.txt"),
+            "",
+            "",
+        );
+        assert_eq!(
+            (r.status, reply_header(&r, "location")),
+            (301, Some("/static/a.txt"))
+        );
+
+        // 空 stripPrefix = 根 "/"。
+        assert_eq!(
+            static_file::resolve(dir.path(), "", &static_meta("GET", "/"), "", "").body,
+            b"ROOT-INDEX"
+        );
+        assert_eq!(
+            static_file::resolve(dir.path(), "", &static_meta("GET", "/a.txt"), "", "").body,
+            b"root-a"
+        );
+
+        // 方法语义：仅精确的 GET；HEAD 不会自动映射，405 且 HEAD 无 Content-Length。
+        let r = static_file::resolve(
+            dir.path(),
+            "static",
+            &static_meta("HEAD", "/static/a.txt"),
+            "",
+            "",
+        );
+        assert_eq!(r.status, 405);
+        assert!(
+            r.omit_content_length,
+            "HEAD 的 405 响应不带 Content-Length（官方实测）"
+        );
+        assert!(r.body.is_empty());
+        let r = static_file::resolve(
+            dir.path(),
+            "static",
+            &static_meta("POST", "/static/a.txt"),
+            "",
+            "",
+        );
+        assert_eq!(r.status, 405);
+        assert!(!r.omit_content_length);
+        let r = static_file::resolve(
+            dir.path(),
+            "static",
+            &static_meta("POST", "/not-static"),
+            "",
+            "",
+        );
+        assert_eq!(r.status, 404, "路径都不匹配时是 404 而非 405");
+    }
+
+    #[test]
+    fn static_file_认证只在路由匹配后生效且响应形状与官方一致() {
+        let dir = static_site();
+        let auth = |method: &str, target: &str, value: Option<&str>| {
+            let mut m = static_meta(method, target);
+            m.authorization = value;
+            static_file::resolve(dir.path(), "static", &m, "u", "p")
+        };
+
+        let r = auth("GET", "/static/a.txt", None);
+        assert_eq!(r.status, 401);
+        assert_eq!(r.body, b"Unauthorized\n");
+        assert_eq!(r.content_type, Some("text/plain; charset=utf-8"));
+        assert_eq!(
+            reply_header(&r, "www-authenticate"),
+            Some("Basic realm=\"Restricted\"")
+        );
+        assert_eq!(reply_header(&r, "x-content-type-options"), Some("nosniff"));
+
+        // 正确的 Basic 凭据（scheme 大小写不敏感，与官方 ParseBasicAuth 一致）。
+        assert_eq!(auth("GET", "/static/a.txt", Some("Basic dTpw")).status, 200);
+        assert_eq!(auth("GET", "/static/a.txt", Some("basic dTpw")).status, 200);
+        assert_eq!(auth("GET", "/static/a.txt", Some("Basic eDp5")).status, 401);
+
+        // 路由不匹配 / 方法错：不触发认证（官方 mux 的 middleware 只在匹配后跑）。
+        assert_eq!(auth("GET", "/not-static", None).status, 404);
+        assert_eq!(auth("GET", "/static", None).status, 404);
+        assert_eq!(auth("HEAD", "/static/a.txt", None).status, 405);
+        assert_eq!(auth("POST", "/static/a.txt", None).status, 405);
+    }
+
+    #[test]
+    fn static_file_range_与_if_modified_since() {
+        let dir = static_site();
+        let mut m = static_meta("GET", "/static/a.txt");
+        m.range = Some("bytes=0-2");
+        let r = static_file::resolve(dir.path(), "static", &m, "", "");
+        assert_eq!((r.status, r.body.as_slice()), (206, &b"roo"[..]));
+        assert_eq!(reply_header(&r, "content-range"), Some("bytes 0-2/6"));
+
+        let mut m = static_meta("GET", "/static/a.txt");
+        m.range = Some("bytes=-2");
+        let r = static_file::resolve(dir.path(), "static", &m, "", "");
+        assert_eq!((r.status, r.body.as_slice()), (206, &b"-a"[..]));
+        assert_eq!(reply_header(&r, "content-range"), Some("bytes 4-5/6"));
+
+        let mut m = static_meta("GET", "/static/a.txt");
+        m.range = Some("bytes=99-");
+        let r = static_file::resolve(dir.path(), "static", &m, "", "");
+        assert_eq!(r.status, 416);
+        assert_eq!(reply_header(&r, "content-range"), Some("bytes */6"));
+        assert_eq!(r.body, b"invalid range: failed to overlap\n");
+        assert_eq!(r.content_type, Some("text/plain; charset=utf-8"));
+
+        let mut m = static_meta("GET", "/static/a.txt");
+        m.if_modified_since = Some("Mon, 18 Dec 2099 19:34:56 GMT");
+        let r = static_file::resolve(dir.path(), "static", &m, "", "");
+        assert_eq!(r.status, 304);
+        assert!(r.body.is_empty());
+        assert!(r.omit_content_length, "304 不应带 Content-Length");
+        assert!(reply_header(&r, "last-modified").is_some());
+    }
+
+    /// 端到端：`static_file::serve` 的 keep-alive 与认证链路（不只是纯函数）。
+    #[tokio::test]
+    async fn static_file_keepalive_与认证端到端() {
+        use tokio::io::AsyncWriteExt;
+        let dir = static_site();
+
+        // 无认证：同一连接上两条请求（第二条 Connection: close）都应得到响应。
+        let cfg = ProxyConfig {
+            plugin: "static_file".into(),
+            plugin_local_path: dir.path().to_string_lossy().into_owned(),
+            plugin_strip_prefix: "static".into(),
+            ..Default::default()
+        };
+        let (mut peer, serve) = spawn_plugin(&cfg, Vec::new());
+        peer.write_all(
+            b"GET /static/a.txt HTTP/1.1\r\nHost: x\r\n\r\n\
+              GET /static/index.html?x=1 HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let out = read_to_end_guarded(&mut peer).await;
+        let text = String::from_utf8(out).unwrap();
+        let first_end = text
+            .find("HTTP/1.1 301 Moved Permanently")
+            .expect("第二条响应");
+        assert!(
+            text[..first_end].starts_with("HTTP/1.1 200 OK\r\n"),
+            "{text}"
+        );
+        assert!(text[..first_end].ends_with("root-a"), "{text}");
+        assert!(
+            text[first_end..].contains("\r\nLocation: ./?x=1\r\n"),
+            "{text}"
+        );
+        wait_serve(serve)
+            .await
+            .expect("static_file serve 应正常收尾");
+
+        // 认证：无凭据 401；正确凭据 200。
+        let mut cfg = cfg;
+        cfg.plugin_user = "u".into();
+        cfg.plugin_passwd = "p".into();
+        let (mut peer, serve) = spawn_plugin(&cfg, Vec::new());
+        peer.write_all(b"GET /static/a.txt HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let out = String::from_utf8(read_to_end_guarded(&mut peer).await).unwrap();
+        assert!(out.starts_with("HTTP/1.1 401 Unauthorized\r\n"), "{out}");
+        assert!(
+            out.contains("\r\nWWW-Authenticate: Basic realm=\"Restricted\"\r\n"),
+            "{out}"
+        );
+        assert!(out.ends_with("\r\n\r\nUnauthorized\n"), "{out}");
+        wait_serve(serve).await.expect("401 后 serve 应正常收尾");
+
+        let (mut peer, serve) = spawn_plugin(&cfg, Vec::new());
+        peer.write_all(
+            b"GET /static/a.txt HTTP/1.1\r\nHost: x\r\nAuthorization: Basic dTpw\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let out = String::from_utf8(read_to_end_guarded(&mut peer).await).unwrap();
+        assert!(out.starts_with("HTTP/1.1 200 OK\r\n"), "{out}");
+        assert!(out.ends_with("root-a"), "{out}");
+        wait_serve(serve)
+            .await
+            .expect("认证通过后 serve 应正常收尾");
+    }
+
+    /// `enableHTTP2` 必须从官方 `[proxies.plugin]` 表映射进 `ProxyConfig`，
+    /// 而不是像旧实现那样被 `normalize_plugin` 直接删掉。
+    #[test]
+    fn enable_http2_从官方配置映射并影响_alpn() {
+        let raw = r#"
+serverAddr = "127.0.0.1"
+serverPort = 7000
+
+[[proxies]]
+name = "h2-off"
+type = "tcp"
+localPort = 1
+remotePort = 1
+
+[proxies.plugin]
+type = "https2http"
+localAddr = "127.0.0.1:18080"
+crtPath = ""
+keyPath = ""
+enableHTTP2 = false
+"#;
+        let cfg = nfrp_common::config::parse_client_toml(raw).expect("官方 plugin 表应能解析");
+        assert_eq!(cfg.proxies.len(), 1);
+        assert_eq!(cfg.proxies[0].plugin, "https2http");
+        assert_eq!(
+            cfg.proxies[0].plugin_enable_http2,
+            Some(false),
+            "enableHTTP2=false 不能被丢弃"
+        );
+        let Plugin::Bridge(off) = Plugin::from_proxy(&cfg.proxies[0]).unwrap().unwrap() else {
+            panic!("应构造 Bridge 插件");
+        };
+        assert_eq!(
+            off.inbound_tls().unwrap().alpn_protocols,
+            vec![b"http/1.1".to_vec()],
+            "enableHTTP2=false 时 ALPN 只能是 http/1.1"
+        );
+
+        // 省略 enableHTTP2：None + 官方默认 true -> ALPN 同时提供 h2 与 http/1.1。
+        let raw_default = raw.replace("enableHTTP2 = false\n", "");
+        let cfg = nfrp_common::config::parse_client_toml(&raw_default).unwrap();
+        assert_eq!(cfg.proxies[0].plugin_enable_http2, None);
+        let Plugin::Bridge(on) = Plugin::from_proxy(&cfg.proxies[0]).unwrap().unwrap() else {
+            panic!("应构造 Bridge 插件");
+        };
+        assert_eq!(
+            on.inbound_tls().unwrap().alpn_protocols,
+            vec![b"h2".to_vec(), b"http/1.1".to_vec()],
+            "缺省 enableHTTP2 必须按官方默认 true 处理"
+        );
+
+        // 显式 true 也应被保留。
+        let raw_true = raw.replace("enableHTTP2 = false", "enableHTTP2 = true");
+        let cfg = nfrp_common::config::parse_client_toml(&raw_true).unwrap();
+        assert_eq!(cfg.proxies[0].plugin_enable_http2, Some(true));
     }
 
     /// `leftover` 必须排在工作流的最前面：否则与 `StartWorkConn` 粘在同一个
@@ -2747,6 +3681,77 @@ mod tests {
         assert_eq!(head.lines().next(), Some("POST /both HTTP/1.1"));
     }
 
+    /// Round 28 review2：http_proxy 转发上游响应时，新 common 的
+    /// `strip_hop_by_hop` 已按 Go `fixLength` 规范化 framing。这里锁住：
+    /// `CL + TE: chunked` 只向访客发 TE（不能又补回 CL）；304 等无正文响应
+    /// 不能把被剥掉的 CL/TE/Content-Type 补回来。
+    #[tokio::test]
+    async fn http_proxy_响应_cl_te_与_304_framing_规范化() {
+        use tokio::io::AsyncWriteExt;
+
+        type Case = (&'static str, &'static [u8], &'static str, bool, bool, bool);
+        let cases: [Case; 2] = [
+            (
+                "CL+TE",
+                b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nHELLO\r\n0\r\n\r\n",
+                "HTTP/1.1 200 OK\r\n",
+                true,
+                false,
+                false,
+            ),
+            (
+                "304 CL+TE",
+                b"HTTP/1.1 304 Not Modified\r\nContent-Length: 0\r\nTransfer-Encoding: chunked\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n",
+                "HTTP/1.1 304 Not Modified\r\n",
+                false,
+                false,
+                false,
+            ),
+        ];
+        for (name, response, status_prefix, want_te, want_cl, want_ct) in cases {
+            let (port, got_rx) = spawn_recording_http_target(response).await;
+            let cfg = proxy("http_proxy");
+            let req = format!(
+                "GET http://127.0.0.1:{port}/x HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+            );
+            let (mut peer, serve) = spawn_plugin(&cfg, Vec::new());
+            peer.write_all(req.as_bytes()).await.unwrap();
+            let resp = read_to_end_guarded(&mut peer).await;
+            drop(peer);
+            wait_serve(serve).await.expect("响应应正常收尾");
+            let _ = tokio::time::timeout(IO_GUARD, got_rx)
+                .await
+                .expect("上游没收到请求")
+                .expect("上游记录通道关闭");
+
+            let text = String::from_utf8_lossy(&resp).to_string();
+            let (head, _body) = text.split_once("\r\n\r\n").expect("响应头不完整");
+            let low = head.to_ascii_lowercase();
+            assert!(text.starts_with(status_prefix), "{name}: {text:?}");
+            assert_eq!(
+                low.contains("\r\ntransfer-encoding: chunked\r\n"),
+                want_te,
+                "{name}: TE 是否存在不对：{text:?}"
+            );
+            assert_eq!(
+                low.contains("\r\ncontent-length:"),
+                want_cl,
+                "{name}: CL 是否存在不对：{text:?}"
+            );
+            assert_eq!(
+                low.contains("\r\ncontent-type:"),
+                want_ct,
+                "{name}: Content-Type 是否存在不对：{text:?}"
+            );
+            if name == "CL+TE" {
+                assert!(
+                    text.ends_with("5\r\nHELLO\r\n0\r\n\r\n"),
+                    "{name}: {text:?}"
+                );
+            }
+        }
+    }
+
     /// `StartWorkConn` 粘包时首个请求可能整个在 `leftover` 里；读头之后
     /// 缓冲里残余的正文必须接回中继，不能只剩头、把正文吞掉。
     #[tokio::test]
@@ -3598,10 +4603,15 @@ mod tests {
             "空证书配置必须复用进程内缓存的自签名 TLS 配置"
         );
 
-        let shared = nfrp_common::frp::tls::server_config().expect("共享自签配置");
-        assert!(
-            std::sync::Arc::ptr_eq(&inbound_tls(&first), &shared),
-            "空证书配置必须复用进程级自签证书，而不是另生成一套"
+        // 官方 httpsserver.New 默认给入站 TLS 配 ALPN `["h2","http/1.1"]`；
+        // `server_config()` 是进程级共享的，不能原地改 ALPN，所以这里必须持有
+        // 一个 clone 后的 ServerConfig（证书 / session ticket 仍共享）——不能再
+        // 断言它与 shared 是同一个 Arc。
+        let tls = inbound_tls(&first);
+        assert_eq!(
+            tls.alpn_protocols,
+            vec![b"h2".to_vec(), b"http/1.1".to_vec()],
+            "https2* 默认 enableHTTP2=true，ALPN 必须同时提供 h2 与 http/1.1"
         );
 
         // 只配一个路径：上游同样忽略两个路径、自动生成自签（不报错）。
@@ -3622,9 +4632,10 @@ mod tests {
                 std::sync::Arc::ptr_eq(&inbound_tls(&first), &inbound_tls(&second)),
                 "只配一个证书路径时也必须复用缓存的自签 TLS 配置"
             );
-            assert!(
-                std::sync::Arc::ptr_eq(&inbound_tls(&first), &shared),
-                "只配一个证书路径时应复用共享自签证书，不是报错或另生成"
+            assert_eq!(
+                inbound_tls(&first).alpn_protocols,
+                vec![b"h2".to_vec(), b"http/1.1".to_vec()],
+                "只配一个证书路径时也应按默认 enableHTTP2=true 提供 h2 ALPN"
             );
         }
     }

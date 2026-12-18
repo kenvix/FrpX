@@ -22,7 +22,7 @@
 //! [exposition format]: https://prometheus.io/docs/instrumenting/exposition_formats/
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     sync::Arc,
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
@@ -114,7 +114,7 @@ pub struct ProxyLabel {
 /// 与官方 `pkg/metrics/mem.ReserveDays` 一致（7 天）。
 pub const PROXY_TRAFFIC_DAYS: usize = 7;
 
-/// 单代理某一天的流量（`day` 为 1970-01-01 起的 UTC 天数）。
+/// 单代理某一天的流量（`day` 为 1970-01-01 起、按服务器**本地时区**的日历日）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ProxyTrafficPoint {
     pub day: i64,
@@ -139,7 +139,7 @@ pub struct ProxyStatsSnapshot {
     pub history: Vec<ProxyTrafficPoint>,
 }
 
-/// 单个 UTC 日的计数器槽。`day` 标记该槽当前属于哪一天，`i64::MIN` = 空。
+/// 单个本地日历日的计数器槽。`day` 标记该槽当前属于哪一天，`i64::MIN` = 空。
 #[derive(Debug)]
 struct TrafficSlot {
     day: AtomicI64,
@@ -157,7 +157,7 @@ impl Default for TrafficSlot {
     }
 }
 
-/// 按日流量环（7 天，UTC）。
+/// 按日流量环（7 天，服务器本地时区；与官方 `metric.NewDateCounter` 一致）。
 ///
 /// 热路径（每条连接 / UDP 报文 / HTTP chunk）只做原子加；仅当某个日期槽
 /// 第一次被使用时才短暂拿一次 `rotate` 锁完成轮换，所以不会给数据面引入
@@ -271,14 +271,6 @@ impl OfficialProxyStat {
         }
     }
 
-    fn proxy_type(&self) -> String {
-        self.meta
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .proxy_type
-            .clone()
-    }
-
     /// 记录一次 `NewProxy`。同名换类型时按官方 `NewProxy` 语义重置统计。
     fn mark_started(&self, proxy_type: &str, user: &str, client_id: &str, now: i64) {
         let mut meta = self.meta.lock().unwrap_or_else(|e| e.into_inner());
@@ -339,7 +331,7 @@ impl OfficialProxyStat {
     }
 }
 
-/// 当前 UTC Unix 秒。
+/// 当前 Unix 秒。
 fn unix_now_secs() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -347,9 +339,49 @@ fn unix_now_secs() -> i64 {
         .unwrap_or(0)
 }
 
-/// 当前 UTC 日（1970-01-01 起的天数）。
+/// 给定时区偏移（秒）下的本地日历日序号（1970-01-01 起的天数）。
+///
+/// 单独拆出来是为了能在测试里不依赖宿主时区、稳定验证跨日边界：
+/// 官方 `metric.NewDateCounter` 的 `calendarDate(time.Now())` 按本地日历日
+/// 分桶，旧实现按 UTC 分桶，在东八区 00:00–08:00 会把流量记到前一天。
+fn local_day_for_offset(unix_secs: i64, offset_secs: i32) -> i64 {
+    (unix_secs + i64::from(offset_secs)).div_euclid(86_400)
+}
+
+/// Unix 秒对应的服务器本地日历日序号（1970-01-01 起的天数）。
+pub fn local_day_for(unix_secs: i64) -> i64 {
+    use chrono::{Local, TimeZone};
+    let offset = Local
+        .timestamp_opt(unix_secs, 0)
+        // 夏令时回拨的重复小时里 `single()` 是 None；取 earliest，不能落回 UTC。
+        .earliest()
+        .map(|dt| dt.offset().local_minus_utc())
+        .unwrap_or(0);
+    local_day_for_offset(unix_secs, offset)
+}
+
+/// 本地日历日序号 → `YYYY-MM-DD`。
+pub fn local_date_string_for_day(day: i64) -> String {
+    use chrono::{Duration, NaiveDate};
+    let base = NaiveDate::from_ymd_opt(1970, 1, 1).expect("1970-01-01 是合法日期");
+    let delta = Duration::try_days(day).unwrap_or_else(Duration::zero);
+    base.checked_add_signed(delta)
+        .map(|d| d.format("%Y-%m-%d").to_string())
+        .unwrap_or_else(|| "1970-01-01".to_string())
+}
+
+/// 官方 v1 `lastStartTime/lastCloseTime` 的格式（本地时区 `MM-DD HH:MM:SS`）。
+pub fn local_time_string(unix_secs: i64) -> String {
+    use chrono::{Local, TimeZone};
+    match Local.timestamp_opt(unix_secs, 0).earliest() {
+        Some(dt) => dt.format("%m-%d %H:%M:%S").to_string(),
+        None => String::new(),
+    }
+}
+
+/// 当前本地日（1970-01-01 起的天数）。
 fn day_for(unix_secs: i64) -> i64 {
-    unix_secs.div_euclid(86_400)
+    local_day_for(unix_secs)
 }
 
 /// 单个 `(name, type)` 组合的按代理指标状态。
@@ -533,6 +565,9 @@ impl ProxySeriesTable {
         }
     }
 
+    /// prune 不再删除序列（官方 GaugeVec 永久保留 label）；保留方法供测试 /
+    /// 将来的显式清理使用。
+    #[allow(dead_code)]
     fn remove(&mut self, name: &str, proxy_type: &str) {
         self.entries
             .remove(&(name.to_string(), proxy_type.to_string()));
@@ -622,6 +657,13 @@ pub struct Metrics {
     /// 以 name 为主键、同名换类型时重置，且离线项不会因没有活跃连接被指标
     /// 序列的 LRU 淘汰。上限见 [`MAX_OFFICIAL_PROXY_STATS`]。
     proxy_stats: Mutex<HashMap<String, Arc<OfficialProxyStat>>>,
+    /// 官方 `mem.ProxyTypeCounts` 的 key 集合：某个代理类型一旦注册过就保留。
+    ///
+    /// 官方 `NewProxy` 给 `ProxyTypeCounts[type]` 建计数并在 `CloseProxy` 里
+    /// 减到 0 —— map 项**不删**；`/api/serverinfo` 的 `proxyTypeCount` 因而
+    /// 在类型全部离线后仍输出 `{"tcp":0,...}`。这里单独记 key 集合，在线数
+    /// 每次从真实代理表现算（不依赖 NewProxy/CloseProxy 的加减平衡）。
+    seen_proxy_types: Mutex<BTreeSet<String>>,
 }
 
 /// 官方按代理统计（含离线历史）的硬上限，防止长期 churn 撑爆内存。
@@ -645,6 +687,7 @@ impl Metrics {
     ///
     /// 连接 / 会话建立时调用一次；后续热路径用句柄上的原子操作，不再查表。
     pub fn proxy_series(&self, name: &str, proxy_type: &str) -> ProxySeriesHandle {
+        self.record_proxy_type(proxy_type);
         let stat = self.proxy_stat(name, proxy_type);
         let mut handle = self
             .proxy_series
@@ -692,6 +735,24 @@ impl Metrics {
         stat
     }
 
+    fn record_proxy_type(&self, proxy_type: &str) {
+        if proxy_type.is_empty() {
+            return;
+        }
+        self.seen_proxy_types
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(proxy_type.to_string());
+    }
+
+    /// 曾经注册过的代理类型（含当前已无在线代理的类型）。
+    pub fn seen_proxy_types(&self) -> BTreeSet<String> {
+        self.seen_proxy_types
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
     /// 记录一次 `NewProxy`（供官方管理 API 的 `lastStartAt` / 今日流量）。
     ///
     /// 同名换类型时按官方 `mem.NewProxy` 语义重建该记录的流量桶。
@@ -699,6 +760,18 @@ impl Metrics {
         let now = unix_now_secs();
         let stat = self.proxy_stat(name, proxy_type);
         stat.mark_started(proxy_type, user, client_id, now);
+        self.record_proxy_type(proxy_type);
+        // 官方 `NewProxy` 会立刻在 `proxyCount` / `proxyCountDetailed` 两个
+        // GaugeVec 上 `Inc()`，从而**创建 label 序列** —— 即使这条代理在两次
+        // 抓取之间就下线了，零值序列也必须留在 `/metrics` 里。这里先建条目；
+        // 连接 / 流量序列仍要等真实事件（saw_connection / saw_traffic）。
+        if !proxy_type.is_empty() {
+            let _ = self
+                .proxy_series
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .handle(name, proxy_type);
+        }
     }
 
     /// 记录一次 `CloseProxy`（包括客户端断开 / 被踢后的兜底回收）。
@@ -738,7 +811,7 @@ impl Metrics {
         out
     }
 
-    /// 今天（UTC）所有代理的流量之和（官方 `/api/serverinfo` 的 totalTraffic*）。
+    /// 今天（本地时区）所有代理的流量之和（官方 `/api/serverinfo` 的 totalTraffic*）。
     pub fn today_traffic_totals(&self) -> (u64, u64) {
         let mut traffic_in = 0u64;
         let mut traffic_out = 0u64;
@@ -754,7 +827,7 @@ impl Metrics {
     /// `active` 是当前真实在线的代理名集合。返回 `(cleared, total)`：`cleared`
     /// 为被清除条数，`total` 为清除前统计总数（含仅在线表里有、统计表里缺项者）。
     pub fn prune_offline_proxies(&self, active: &HashSet<String>) -> (usize, usize) {
-        let (removed, total): (Vec<(String, String)>, usize) = {
+        let (removed, total): (Vec<String>, usize) = {
             let mut stats = self.proxy_stats.lock().unwrap_or_else(|e| e.into_inner());
             let total = stats.len()
                 + active
@@ -768,16 +841,14 @@ impl Metrics {
                 .collect();
             let removed = names
                 .into_iter()
-                .filter_map(|name| stats.remove(&name).map(|stat| (name, stat.proxy_type())))
+                .filter(|name| stats.remove(name).is_some())
                 .collect();
             (removed, total)
         };
-        if !removed.is_empty() {
-            let mut series = self.proxy_series.lock().unwrap_or_else(|e| e.into_inner());
-            for (name, proxy_type) in &removed {
-                series.remove(name, proxy_type);
-            }
-        }
+        // 注意：**不要**清 `proxy_series`。官方 `PruneOfflineProxies` 只删
+        // `mem.ProxyStatistics`，Prometheus GaugeVec 的 label 序列由 client_golang
+        // 永久保留（在线数归零后仍输出 0）。旧实现随 prune 把序列删掉，导致
+        // prune 之后 `frp_server_proxy_counts*` 的零值样本整族消失。
         (removed.len(), total)
     }
 
@@ -2465,7 +2536,7 @@ mod tests {
     // ------------------------------------------------------------------
 
     #[test]
-    fn daily_traffic_rolls_utc_days_and_retains_seven_days() {
+    fn daily_traffic_rolls_local_days_and_retains_seven_days() {
         let traffic = DailyTraffic::default();
         let day = 20_000i64;
         traffic.add(day - 1, 10, 20);
@@ -3365,5 +3436,98 @@ mod tests {
             "上一次成功抓取应在下一次输出中计入 200 计数：first={first_200} second={second_200}"
         );
         assert!(read_counter(&second, "promhttp_metric_handler_requests_in_flight ") >= 1);
+    }
+
+    /// Round 28：`lastStartTime` / 流量分桶用服务器本地日历日，不是 UTC。
+    /// 用固定偏移验证跨日边界（东八区 00:00–08:00 对应 UTC 前一天）。
+    #[test]
+    fn local_day_boundary_uses_offset_not_utc() {
+        let ts = chrono::DateTime::parse_from_rfc3339("2026-12-18T16:30:00Z")
+            .expect("合法时间")
+            .timestamp();
+        let east8 = local_day_for_offset(ts, 8 * 3600);
+        assert_eq!(local_date_string_for_day(east8), "2026-12-19");
+        assert_eq!(
+            local_date_string_for_day(local_day_for_offset(ts, 0)),
+            "2026-12-18"
+        );
+        // 本地 00:00:00 已属于新的一天；前一秒仍属旧的一天。
+        let midnight = chrono::DateTime::parse_from_rfc3339("2026-12-18T16:00:00Z")
+            .expect("合法时间")
+            .timestamp();
+        assert_eq!(
+            local_date_string_for_day(local_day_for_offset(midnight, 8 * 3600)),
+            "2026-12-19"
+        );
+        assert_eq!(
+            local_date_string_for_day(local_day_for_offset(midnight - 1, 8 * 3600)),
+            "2026-12-18"
+        );
+        // 负偏移（西五区）同样按本地日分桶。
+        let west5 = local_day_for_offset(ts, -5 * 3600);
+        assert_eq!(local_date_string_for_day(west5), "2026-12-18");
+
+        // v1 时间串是本地 `MM-DD HH:MM:SS`（14 字符）。
+        let s = local_time_string(ts);
+        assert_eq!(s.len(), 14);
+        assert_eq!(&s[2..3], "-");
+        assert_eq!(&s[5..6], " ");
+        assert_eq!(&s[8..9], ":");
+        // 与 chrono 的本地格式化一致（宿主时区不同也成立）。
+        use chrono::TimeZone;
+        let expected = chrono::Local
+            .timestamp_opt(ts, 0)
+            .earliest()
+            .expect("本地时间")
+            .format("%m-%d %H:%M:%S")
+            .to_string();
+        assert_eq!(s, expected);
+    }
+
+    /// Round 28：`NewProxy` 时就应创建零值 Gauge 序列（官方 GaugeVec `Inc()`
+    /// 建 label），即使两次抓取之间代理就下线；prune 只清 mem 统计，不能删
+    /// Prometheus 的 label 序列。类型 key 也随 `ProxyTypeCounts` 永久保留。
+    #[test]
+    fn proxy_started_creates_zero_series_and_prune_keeps_them() {
+        let reg = Registry::new();
+        reg.metrics().note_proxy_started("p", "tcp", "u", "c");
+        assert!(reg.metrics().seen_proxy_types().contains("tcp"));
+        let snap = reg.snapshot();
+        assert!(
+            snap.proxy_series
+                .iter()
+                .any(|s| s.name == "p" && s.proxy_type == "tcp"),
+            "note_proxy_started 应立即建零值序列：{snap:?}"
+        );
+        let out = encode_prometheus(&snap, "nfrp");
+        assert!(
+            out.contains("frp_server_proxy_counts{type=\"tcp\"} 0\n"),
+            "{out}"
+        );
+        assert!(
+            out.contains("frp_server_proxy_counts_detailed{name=\"p\",type=\"tcp\"} 0\n"),
+            "{out}"
+        );
+
+        reg.metrics().note_proxy_closed("p");
+        let active: HashSet<String> = HashSet::new();
+        assert_eq!(reg.metrics().prune_offline_proxies(&active), (1, 1));
+        assert!(reg.metrics().seen_proxy_types().contains("tcp"));
+        let snap = reg.snapshot();
+        assert!(
+            snap.proxy_series
+                .iter()
+                .any(|s| s.name == "p" && s.proxy_type == "tcp"),
+            "prune 后零值序列应保留：{snap:?}"
+        );
+        let out = encode_prometheus(&snap, "nfrp");
+        assert!(
+            out.contains("frp_server_proxy_counts{type=\"tcp\"} 0\n"),
+            "{out}"
+        );
+        assert!(
+            out.contains("frp_server_proxy_counts_detailed{name=\"p\",type=\"tcp\"} 0\n"),
+            "{out}"
+        );
     }
 }

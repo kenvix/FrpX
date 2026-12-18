@@ -21,7 +21,7 @@ use tracing::{debug, info, warn};
 use crate::registry::Registry;
 
 use super::{
-    http::handle_http,
+    h2c::handle_http_or_h2c,
     https::handle_https,
     router::{VhostKind, VhostTable},
     tcpmux::handle_tcpmux,
@@ -86,8 +86,24 @@ pub async fn run_vhost(
     registry: Arc<Registry>,
 ) {
     info!("{} 虚拟主机已启动，监听 :{port}", opts.kind.label());
+    // 优雅关闭：收到退出信号后停止 accept 并 drop listener；已在处理的 vhost
+    // 连接（含 keep-alive 的后续请求）由任务守卫计入排空等待，宽限期到由
+    // 协调器 abort。未安装协调器（直接调用 `run_vhost` 的单测）时行为不变。
+    let shutdown = registry.shutdown();
     loop {
-        match listener.accept().await {
+        if shutdown.as_ref().is_some_and(|s| s.is_shutting_down()) {
+            info!("{} 虚拟主机停止接受新连接", opts.kind.label());
+            break;
+        }
+        let accepted = tokio::select! {
+            biased;
+            _ = crate::serve::Shutdown::wait_opt(&shutdown) => {
+                info!("{} 虚拟主机停止接受新连接", opts.kind.label());
+                break;
+            }
+            accepted = listener.accept() => accepted,
+        };
+        match accepted {
             Ok((stream, peer)) => {
                 // 主端口 mux 路径在 accept 循环里已设；独立 vhost 监听也要设，
                 // 否则小响应会被 Nagle + delayed ACK 拖慢（原先在 handle_conn
@@ -96,12 +112,18 @@ pub async fn run_vhost(
                 let table = table.clone();
                 let registry = registry.clone();
                 let opts = opts.clone();
-                tokio::spawn(async move {
+                let serve = async move {
                     let kind = opts.kind;
                     if let Err(e) = serve_conn(stream, peer, table, port, opts, registry).await {
                         debug!(%peer, kind = kind.label(), "vhost 连接结束：{e:#}");
                     }
-                });
+                };
+                match shutdown.as_ref() {
+                    Some(s) => s.spawn_tracked(serve),
+                    None => {
+                        tokio::spawn(serve);
+                    }
+                }
             }
             Err(e) => {
                 warn!("vhost accept 失败：{e}");
@@ -163,7 +185,9 @@ where
 {
     match opts.kind {
         VhostKind::Https => handle_https(visitor, peer, table, port, registry).await,
-        VhostKind::Http => handle_http(visitor, peer, table, port, opts, registry).await,
+        // 官方 v0.72.1 的 HTTP vhost 同时接受 HTTP/1.1 与明文 HTTP/2（h2c prior
+        // knowledge）；嗅探 preface 后再分到 `h2c` 或原来的 `handle_http`。
+        VhostKind::Http => handle_http_or_h2c(visitor, peer, table, port, opts, registry).await,
         VhostKind::TcpMux => {
             handle_tcpmux(visitor, peer, table, opts.tcpmux_passthrough, registry).await
         }

@@ -96,6 +96,12 @@ assert_eq!(key.len(), 16); // AES-128
 * MSRV：**1.89**
 * CI 里 `cargo audit` 作为门禁，依赖 CVE 会被拦下
 
+## Round 28 要点
+
+- h2c 解析/桥接、VNet IPv6 地址池与 NDP/ICMPv6、KCP kcp-go 10+3 FEC、QUIC TLS 选项、HTTP pprof/assets 路由均以 `common` 库实现；`pprof_http` 提供与 Go 兼容的 `/debug/pprof/*` 响应。
+- `pprofEnable`：`profile` 默认 30 秒、无 60 秒上限；非 64 位 Unix x86_64/aarch64 返回合法合成 pprof（200），`trace` 返回 501；`heap`/`allocs`/`goroutine`/`block`/`mutex`/`threadcreate` 返回合法合成 pprof。
+- VirtualNet 同时支持 IPv4/IPv6（`fd00::/64`）；其 NFrp 原生控制面与官方 frp **不互通**（帧格式相同，控制通道不同）。KCP FEC 线格式对齐 kcp-go v5.6.73；QUIC 在 `tls.enable=false` 时忽略 CA/证书文件，使用 insecure-skip-verify 且不带客户端证书。
+
 ## 许可
 
 Apache-2.0

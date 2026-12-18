@@ -1914,7 +1914,7 @@ mod tests {
 
         let cc = Arc::new(nfrp_common::config::ClientConfig {
             server_addr: "127.0.0.1".into(),
-            server_port,
+            server_port: i64::from(server_port),
             tcp_mux: false,
             tls_enable: false,
             p2p_enable: true,
@@ -2244,7 +2244,7 @@ mod tests {
 
         let client_cfg = Arc::new(ClientConfig {
             server_addr: "127.0.0.1".into(),
-            server_port: port,
+            server_port: i64::from(port),
             tcp_mux: false,
             tls_enable: false,
             ..Default::default()

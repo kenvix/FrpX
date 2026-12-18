@@ -24,8 +24,9 @@
 //! 没有监听端口，没有后台任务，与上一个版本完全一致。
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap, HashSet},
     net::{IpAddr, SocketAddr},
+    path::Path,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -41,7 +42,7 @@ use nfrp_common::{
 use tokio::{
     io::{AsyncRead, AsyncWrite, AsyncWriteExt},
     net::TcpListener,
-    sync::{mpsc, oneshot},
+    sync::{mpsc, oneshot, Semaphore},
 };
 use tokio_rustls::TlsAcceptor;
 use tracing::{debug, info, warn};
@@ -67,6 +68,17 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// 健康检查路径（免鉴权）。
 pub const HEALTHZ_PATH: &str = "/api/healthz";
+
+/// 客户端管理界面能同时处理的连接数上限（与 frps 面板同口径：128）。
+///
+/// 面板是低频管理界面，正常使用并发个位数；没有上限时，别人开一堆连接就能
+/// 把任务/内存占满，而面板与隧道业务在同一个进程里。
+pub(crate) const MAX_WEB_CONNS: usize = 128;
+
+/// 读**整条请求**（请求头 + 按 CL/TE 分帧后的请求体）的总超时。
+///
+/// 没有它的话，128 个连接各发一个字节就能长期占满并发闸门（slowloris）。
+const HEAD_READ_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// 一次写操作的回执。
 pub type Reply = oneshot::Sender<Result<String, String>>;
@@ -149,6 +161,10 @@ pub struct RegState {
     pub registered: bool,
     /// 服务端回的错误（注册失败时非空）。
     pub error: String,
+    /// 最近一次成功注册时服务端回的 `remote_addr`（已按官方展示口径把
+    /// tcp/udp 的 `:port` 补成 `serverAddr:port`）。官方 `/api/status` 的
+    /// `remote_addr` 就来自这里。
+    pub remote_addr: String,
 }
 
 impl Hub {
@@ -216,6 +232,14 @@ impl Hub {
     /// 除 `NewProxyResp` 外，面板 `ServerCmd(add_proxy)` 成功（以及回滚恢复
     /// 旧配置）也走这里：服务端 admin 路径直接注册，不会再回 `NewProxyResp`。
     pub fn note_proxy_ok(&self, name: &str) {
+        self.note_proxy_ok_with_remote(name, String::new());
+    }
+
+    /// 同 [`Hub::note_proxy_ok`]，但同时记下服务端回的 `remote_addr`。
+    ///
+    /// `remote_addr` 只用于官方形状的 `/api/status`（`remote_addr` 字段）；
+    /// 注册失败 / 面板 `ServerCmd` 路径没有这个值，传空串即可。
+    pub fn note_proxy_ok_with_remote(&self, name: &str, remote_addr: impl Into<String>) {
         self.reg_states
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -224,6 +248,7 @@ impl Hub {
                 RegState {
                     registered: true,
                     error: String::new(),
+                    remote_addr: remote_addr.into(),
                 },
             );
     }
@@ -238,6 +263,7 @@ impl Hub {
                 RegState {
                     registered: false,
                     error: error.into(),
+                    remote_addr: String::new(),
                 },
             );
     }
@@ -426,6 +452,17 @@ struct PanelBinding {
 
 /// [`run`] 的 TLS 版本。`tls = Some(..)` 时只接受 HTTPS。
 pub async fn run_with_tls(listener: TcpListener, hub: Arc<Hub>, tls: Option<TlsAcceptor>) {
+    run_with_limits(listener, hub, tls, MAX_WEB_CONNS, HEAD_READ_TIMEOUT).await;
+}
+
+/// [`run_with_tls`] 的实现：并发闸门 + 整条请求读取超时可注入（测试用）。
+async fn run_with_limits(
+    listener: TcpListener,
+    hub: Arc<Hub>,
+    tls: Option<TlsAcceptor>,
+    max_conns: usize,
+    read_timeout: Duration,
+) {
     let addr = listener.local_addr().ok();
     let secure = tls.is_some();
     // 与 server 面板同口径：只看**实际 bind** 的地址；取不到时退回配置值。
@@ -460,12 +497,22 @@ pub async fn run_with_tls(listener: TcpListener, hub: Arc<Hub>, tls: Option<TlsA
         info!("管理界面已启用 Basic Auth（用户 {user}）");
     }
 
+    // 并发闸门：拿不到许可就直接关掉这条连接（不回 503 —— 洪水场景下连写
+    // 都不想写）。permit 随任务存活，任务结束自动归还。
+    let gate = Arc::new(Semaphore::new(max_conns.max(1)));
     loop {
         match listener.accept().await {
             Ok((stream, peer)) => {
+                let Ok(permit) = gate.clone().try_acquire_owned() else {
+                    debug!(%peer, limit = max_conns, "客户端管理界面并发连接已达上限，直接关闭");
+                    drop(stream);
+                    continue;
+                };
                 let hub = hub.clone();
                 let tls = tls.clone();
                 tokio::spawn(async move {
+                    // permit 随任务存活，任务结束即归还
+                    let _permit = permit;
                     let result = match tls {
                         Some(acceptor) => match tokio::time::timeout(
                             Duration::from_secs(10),
@@ -473,11 +520,24 @@ pub async fn run_with_tls(listener: TcpListener, hub: Arc<Hub>, tls: Option<TlsA
                         )
                         .await
                         {
-                            Ok(Ok(s)) => handle(s, peer, hub, true, binding).await,
+                            Ok(Ok(s)) => {
+                                handle_with_read_timeout(s, peer, hub, true, binding, read_timeout)
+                                    .await
+                            }
                             Ok(Err(e)) => Err(anyhow::anyhow!("客户端管理界面 TLS 握手失败：{e}")),
                             Err(_) => Err(anyhow::anyhow!("客户端管理界面 TLS 握手超时")),
                         },
-                        None => handle(stream, peer, hub, false, binding).await,
+                        None => {
+                            handle_with_read_timeout(
+                                stream,
+                                peer,
+                                hub,
+                                false,
+                                binding,
+                                read_timeout,
+                            )
+                            .await
+                        }
                     };
                     if let Err(e) = result {
                         debug!(%peer, "客户端管理界面连接结束：{e:#}");
@@ -520,15 +580,27 @@ pub(crate) struct Decision {
     pub ctype: &'static str,
     /// 用字节而不是 `String`：pprof 输出是 protobuf，不保证是合法 UTF-8。
     pub body: Vec<u8>,
+    /// 额外响应头（301 的 `Location` 等）。
+    pub headers: Vec<(String, String)>,
 }
 
 impl Decision {
     fn text(code: u16, ctype: &'static str, body: impl Into<String>) -> Self {
+        Self::bytes(code, ctype, body.into().into_bytes())
+    }
+
+    fn bytes(code: u16, ctype: &'static str, body: Vec<u8>) -> Self {
         Self {
             code,
             ctype,
-            body: body.into().into_bytes(),
+            body,
+            headers: Vec::new(),
         }
+    }
+
+    fn with_header(mut self, name: &str, value: impl Into<String>) -> Self {
+        self.headers.push((name.to_string(), value.into()));
+        self
     }
 
     /// 这条响应要附带的自定义头。
@@ -537,15 +609,18 @@ impl Decision {
     /// 不会弹 Basic Auth 登录框 —— 它只会把 JSON 的 unauthorized 当成普通
     /// 页面显示。放在这里统一补，鉴权闸门、pprof 以及以后新增的 401 都不会漏。
     /// `hsts` 是 TLS 监听器传下来的开关（只在 HTTPS 时加）。
-    fn response_headers(&self, hsts: bool) -> Vec<(&'static str, &'static str)> {
-        let mut out = Vec::new();
+    fn response_headers(&self, hsts: bool) -> Vec<(String, String)> {
+        let mut out = self.headers.clone();
         if self.code == 401 {
-            out.push(("WWW-Authenticate", "Basic realm=\"Restricted\""));
+            out.push((
+                "WWW-Authenticate".to_string(),
+                "Basic realm=\"Restricted\"".to_string(),
+            ));
         }
         if hsts {
             out.push((
-                "Strict-Transport-Security",
-                "max-age=31536000; includeSubDomains",
+                "Strict-Transport-Security".to_string(),
+                "max-age=31536000; includeSubDomains".to_string(),
             ));
         }
         out
@@ -558,11 +633,13 @@ impl Decision {
 /// 1. 回环监听时：Host 必须是本机名字，且所有 `Origin` 必须同源 → 否则 400/403
 ///    （在健康检查、鉴权与任何路由之前，防 DNS rebinding）
 /// 2. `/api/healthz` 免鉴权（容器探针不方便带凭据，且只回 `ok`）
-/// 3. Basic Auth 失败 → 401
-/// 4. pprof（在鉴权之后；输出是二进制）
-/// 5. 写操作：`Origin` 校验 + 缺 `X-Nfrp-Client` 头 → 403；
-///    `GET /api/reload`：它也有副作用，单独要求来源可信
-/// 6. 其余交给 [`route`]
+/// 3. pprof（官方 webServer pprof 注册在根路由上：**免鉴权**、任何方法）
+/// 4. Basic Auth 失败 → 401
+/// 5. 静态资源 / `/` 重定向 / favicon（官方同在后端鉴权之后）
+/// 6. 写操作：浏览器来源必须带 `X-Nfrp-Client: 1` 且同源；无浏览器元数据的
+///    CLI / 官方 SDK 只靠 Basic Auth，不强制自定义头；`GET /api/reload` 同样
+///    要求来源可信
+/// 7. 其余交给 [`route`]
 async fn decide(
     hub: &Arc<Hub>,
     req: &http1::Request,
@@ -604,17 +681,23 @@ async fn decide(
         return Decision::text(200, "text/plain; charset=utf-8", "ok\n");
     }
 
+    // 官方 frpc 0.72.1 的 `webServer.pprofEnable` 把 `/debug/pprof/*` 注册在
+    // 根路由上（不在 Basic Auth 的 subrouter 里）—— 实测匿名可访问、任何方法
+    // 都进 handler。因此 pprof 必须排在鉴权之前。
+    if let Some(d) = pprof_decision(hub, req).await {
+        return d;
+    }
+
     if let Some(body) = auth_failure(hub, req) {
         // 与官方一致：401 前等待 200ms，压低 Basic Auth 暴力枚举速率。
         tokio::time::sleep(Duration::from_millis(200)).await;
         return Decision::text(401, CT_JSON, body);
     }
 
-    // pprof 必须在鉴权之后；输出是二进制，不能走下面的 `route -> String`。
-    if method == "GET" || method == "HEAD" {
-        if let Some(d) = pprof_decision(hub, req).await {
-            return d;
-        }
+    // 官方 webServer 的 `/`（301 → /static/）、`/static/*`、`/favicon.ico`。
+    // 这些路由在鉴权之后、CSRF 之前（只读；`POST /` 官方也直接 301）。
+    if let Some(d) = asset_decision(hub, method, path) {
+        return d;
     }
 
     // ---- CSRF 防线（写操作与状态变更 GET）----
@@ -623,41 +706,21 @@ async fn decide(
     // 监听器 scheme + Host 同源（比旧的"只要 Origin 是本机 http"更严格）；
     // 显式对外监听的面板保持原有的本机 Origin 校验，不改远程访问行为。
     //
-    // 写操作额外要求 `X-Nfrp-Client: 1`：自定义头会触发浏览器 CORS 预检，
-    // 而本界面不回应预检，跨站写请求因此发不出来；命令行调用方带上即可。
+    // 写操作的来源策略与 frps 面板（`dashboard::csrf_check`）一致：
+    // * 带 `Origin` / `Referer` / `Sec-Fetch-Site` 任一浏览器元数据 → 必须同源，
+    //   且必须带 `X-Nfrp-Client: 1`（自定义头触发 CORS 预检；本界面不回应
+    //   预检，跨站表单/盲打因此过不去）；
+    // * 一个浏览器元数据都没有（官方 `frpc stop` / `reload` / `status` SDK、
+    //   curl、nfrp-client）→ 不强制自定义头，只靠 Basic Auth；
+    // * 显式带了这个头但取值不是 1（含重复/逗号合并列表）→ 403。
     //
     // `GET /api/reload` 有副作用（重读配置、可能重建会话），不是普通读接口：
     // 即使监听器不在回环地址，也要校验 Origin / Referer / Sec-Fetch-Site，
     // 防止外站一张图片或顶层导航就触发 reload（命令行无这些头，仍兼容）。
     if is_write_method(method) {
-        // 检查**所有** `Origin` 头，而不是只看第一个。
-        //
-        // 原先用 `req.header("origin")` —— 它只返回第一个同名头的值。
-        // 攻击者发两个 `Origin`（一个本机、一个跨站）时，若某个中间层/浏览器
-        // 取的是**后一个**，就会出现"我们放行了、对方认为是跨站"的认知差。
-        // 逐跳校验任何一条不本机就拒绝，代价为零。
-        if !binding.loopback_only {
-            for origin in req.headers_all("origin") {
-                if !origin_is_local(&origin) {
-                    debug!(%peer, origin, "拒绝跨站写请求");
-                    return Decision::text(
-                        403,
-                        CT_JSON,
-                        err_body("forbidden", "写操作不允许跨站来源（Origin 不是本机）"),
-                    );
-                }
-            }
-        }
-        if req.header(CSRF_HEADER).is_none() {
-            debug!(%peer, %method, %path, "拒绝缺少防伪头的写请求");
-            return Decision::text(
-                403,
-                CT_JSON,
-                err_body(
-                    "forbidden",
-                    &format!("写操作必须带 {CSRF_HEADER} 头（防止网页盲打本地接口）"),
-                ),
-            );
+        if let Err(reason) = write_source_check(req, binding.scheme) {
+            debug!(%peer, %method, %path, %reason, "拒绝未通过来源校验的写请求");
+            return Decision::text(403, CT_JSON, err_body("forbidden", &reason));
         }
     } else if is_state_changing_get(method, path) {
         if let Err(reason) = reload_source_check(req, binding.scheme) {
@@ -670,60 +733,40 @@ async fn decide(
     Decision::text(code, ctype, body)
 }
 
-/// `webServer.pprofEnable`：客户端管理界面上的 CPU profile。
+/// `webServer.pprofEnable`：与官方 frpc 0.72.1 相同的 pprof 路由矩阵。
 ///
-/// 返回 `None` 表示这不是 pprof 路径，继续走普通路由。
+/// 官方把 `/debug/pprof/*` 注册在**根路由**上：匿名（不走 Basic Auth）、
+/// 任意方法都可进 handler；只有 `webServer.pprofEnable = true` 时才注册。
+/// 关闭时这些路径直接 404（同样在鉴权之前），不会再落到别的路由。
+/// 具体响应（profile / cmdline / symbol / trace / 6 个命名 profile / 未知名字）
+/// 统一走 [`nfrp_common::pprof_http`]，与 frps 面板和 `metricsServer` 共享一份
+/// 路由矩阵，避免客户端/服务端两份实现漂移。
 async fn pprof_decision(hub: &Arc<Hub>, req: &http1::Request) -> Option<Decision> {
-    let path = req.path.as_str();
-    if path != "/debug/pprof" && path != "/debug/pprof/" && path != "/debug/pprof/profile" {
+    use nfrp_common::pprof_http::{self, PprofScope};
+    if !pprof_http::owns_path(PprofScope::WebServer, req.path.as_str()) {
         return None;
     }
     if !hub.cfg.web_server.pprof_enable {
         return Some(Decision::text(
             404,
             "text/plain; charset=utf-8",
-            "pprof disabled: set webServer.pprofEnable = true\n",
+            "404 page not found\n",
         ));
     }
-    if path != "/debug/pprof/profile" {
-        return Some(Decision::text(
-            200,
-            "text/plain; charset=utf-8",
-            "GET /debug/pprof/profile?seconds=N\n",
-        ));
-    }
-
-    let secs = match nfrp_common::pprof_http::parse_profile_seconds(&req.query) {
-        Ok(secs) => secs,
-        Err(e) => {
-            return Some(Decision::text(
-                400,
-                "text/plain; charset=utf-8",
-                format!("{e}\n"),
-            ))
+    match pprof_http::reply(PprofScope::WebServer, req).await {
+        Some(reply) => {
+            let mut d = Decision::bytes(reply.status, reply.content_type, reply.body);
+            for (k, v) in reply.headers {
+                d.headers.push((k.to_string(), v.to_string()));
+            }
+            Some(d)
         }
-    };
-    match tokio::task::spawn_blocking(move || nfrp_common::pprof_http::capture_cpu_profile(secs))
-        .await
-    {
-        Ok(Ok(body)) => Some(Decision {
-            code: 200,
-            ctype: "application/octet-stream",
-            body,
-        }),
-        Ok(Err(e)) => {
-            let text = format!("pprof failed: {e:#}\n");
-            let code = if text.contains("only supported on") {
-                501
-            } else {
-                500
-            };
-            Some(Decision::text(code, "text/plain; charset=utf-8", text))
-        }
-        Err(e) => Some(Decision::text(
-            500,
+        // `owns_path` 为真但 `route` 返回 None（只有 `/debug/pprof` 无尾斜杠）：
+        // 官方它不属于 pprof handler、也未注册 → 普通 404（不经过鉴权）。
+        None => Some(Decision::text(
+            404,
             "text/plain; charset=utf-8",
-            format!("pprof task failed: {e}\n"),
+            "404 page not found\n",
         )),
     }
 }
@@ -751,8 +794,9 @@ where
     http1::drain_briefly(stream).await;
 }
 
+#[cfg(test)]
 async fn handle<S>(
-    mut stream: S,
+    stream: S,
     peer: SocketAddr,
     hub: Arc<Hub>,
     hsts: bool,
@@ -761,11 +805,27 @@ async fn handle<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let req = match http1::read_request(&mut stream).await {
-        Ok(req) => req,
+    handle_with_read_timeout(stream, peer, hub, hsts, binding, HEAD_READ_TIMEOUT).await
+}
+
+/// [`handle`] 的实现：读**整条请求**（头 + 分帧 body）有总超时，防止慢速连接
+/// 长期占住并发闸门（slowloris）。超时直接断开（与 frps 面板同口径）。
+async fn handle_with_read_timeout<S>(
+    mut stream: S,
+    peer: SocketAddr,
+    hub: Arc<Hub>,
+    hsts: bool,
+    binding: PanelBinding,
+    read_timeout: Duration,
+) -> anyhow::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let req = match tokio::time::timeout(read_timeout, http1::read_request(&mut stream)).await {
+        Ok(Ok(req)) => req,
         // 分帧不合法不是“连接断了”：回一个明确的 4xx，别让浏览器只看到
         // 连接重置（旧实现会把所有错误都 `?` 掉）。
-        Err(http1::ReadError::BadRequest { status, message }) => {
+        Ok(Err(http1::ReadError::BadRequest { status, message })) => {
             let code = match status {
                 413 => "payload_too_large",
                 431 => "request_header_fields_too_large",
@@ -777,11 +837,19 @@ where
             debug!(%peer, status, %message, "客户端管理界面拒绝了分帧非法的 HTTP 请求");
             return Ok(());
         }
-        Err(http1::ReadError::Io(e)) => return Err(e.into()),
+        Ok(Err(http1::ReadError::Io(e))) => return Err(e.into()),
+        Err(_) => {
+            debug!(%peer, "客户端管理界面读请求超时（{read_timeout:?}），断开");
+            return Ok(());
+        }
     };
     let d = decide(&hub, &req, peer, binding).await;
     let extra = d.response_headers(hsts);
-    http1::send(&mut stream, d.code, d.ctype, &d.body, &extra).await?;
+    let extra_refs: Vec<(&str, &str)> = extra
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    http1::send(&mut stream, d.code, d.ctype, &d.body, &extra_refs).await?;
     finish_response(&mut stream).await;
     debug!(%peer, method = %req.method, path = %req.path, code = d.code, "客户端管理界面请求已处理");
     Ok(())
@@ -798,6 +866,7 @@ fn is_write_method(method: &str) -> bool {
     matches!(method, "POST" | "PUT" | "PATCH" | "DELETE")
 }
 
+#[cfg(test)]
 /// `Origin` 是不是本机来源。
 ///
 /// 只认 `http://127.x.x.x[:port]` / `http://localhost[:port]` / `http://[::1][:port]`。
@@ -871,6 +940,80 @@ fn reload_source_check(req: &http1::Request, scheme: &str) -> Result<(), String>
                  （防止跨站图片 / 导航触发 reload）"
             ));
         }
+    }
+    Ok(())
+}
+
+/// 写请求的 CSRF / 来源校验——口径与 frps 面板的 `dashboard::csrf_check` 一致。
+///
+/// * `Origin` / `Referer` 任意一条 → 必须与 `Host` + 监听器 scheme 同源；
+/// * `Sec-Fetch-Site` 任意令牌为 `cross-site` → 拒绝（逐逗号令牌检查，兼容
+///   HTTP.sys 把重复头合并成 `same-origin, cross-site` 的形态）；
+/// * 只要出现了任一浏览器元数据（`Origin` / `Referer` / `Sec-Fetch-Site`），
+///   就必须带自定义头 `X-Nfrp-Client: 1`：自定义头会让跨站 fetch 触发 CORS
+///   预检，而本界面不回应预检，跨站表单又设不了这个头，于是盲打被挡住；
+/// * 一个浏览器元数据都没有（官方 `frpc stop/reload` SDK、curl、nfrp-client）
+///   → 不强制自定义头，只靠 Basic Auth —— 官方 SDK 不带 `X-Nfrp-Client`；
+/// * 显式带了这个头时按逗号列表逐令牌校验，全部必须是 `1`。
+fn write_source_check(req: &http1::Request, scheme: &str) -> Result<(), String> {
+    let host = match unique_request_host(req) {
+        Ok(host) => host,
+        Err(()) => return Err("写操作被拒绝：Host 头有多个不一致的值，无法校验来源".to_string()),
+    };
+    let origins = req.headers_all("origin");
+    let referers = req.headers_all("referer");
+    let sec_fetch_sites = req.headers_all("sec-fetch-site");
+    let browser_metadata =
+        !origins.is_empty() || !referers.is_empty() || !sec_fetch_sites.is_empty();
+    if !origins.is_empty() || !referers.is_empty() {
+        let Some(host) = host.as_deref() else {
+            return Err(
+                "写操作被拒绝：请求带了 Origin/Referer 却没有 Host，无法确认同源".to_string(),
+            );
+        };
+        for origin in &origins {
+            if !origin_matches_host(origin, scheme, host) {
+                return Err(format!(
+                    "写操作被拒绝：跨站来源（Origin {origin:?} 与本面板 {scheme}://{host} 不同源）"
+                ));
+            }
+        }
+        for referer in &referers {
+            if !referer_matches_host(referer, scheme, host) {
+                return Err(format!(
+                    "写操作被拒绝：跨站来源（Referer {referer:?} 与本面板 {scheme}://{host} 不同源）"
+                ));
+            }
+        }
+    }
+    for site in &sec_fetch_sites {
+        if site
+            .split(',')
+            .any(|token| token.trim().eq_ignore_ascii_case("cross-site"))
+        {
+            return Err(format!(
+                "写操作被拒绝：Sec-Fetch-Site={site:?} 表示这是跨站请求"
+            ));
+        }
+    }
+
+    let values = req.headers_all(CSRF_HEADER);
+    let tokens: Vec<&str> = values
+        .iter()
+        .flat_map(|value| value.split(','))
+        .map(str::trim)
+        .collect();
+    if tokens.is_empty() {
+        if browser_metadata {
+            return Err(format!(
+                "浏览器来源的写操作必须带自定义请求头 {CSRF_HEADER}: 1\
+                 （防止跨站表单盲打）；无浏览器来源的 CLI/SDK 可省略"
+            ));
+        }
+        return Ok(());
+    }
+    if !tokens.iter().all(|token| *token == "1") {
+        return Err(format!("写操作的 {CSRF_HEADER} 头取值必须是 1"));
     }
     Ok(())
 }
@@ -1088,16 +1231,23 @@ async fn route(
     req: &http1::Request,
 ) -> (u16, &'static str, String) {
     match (method, path) {
-        ("GET", "/") | ("GET", "/index.html") => (200, CT_HTML, html_page()),
-        ("GET", "/api/status") => (200, CT_JSON, status_json(hub)),
+        // 官方形状（`{proxyType: [ProxyStatusResp]}`）是默认；NFRP 自己的
+        // 富状态信封用 `?format=nfrp` / `?envelope=nfrp` 显式选回。
+        ("GET", "/api/status") => {
+            if wants_nfrp_status(&req.query) {
+                (200, CT_JSON, status_json(hub))
+            } else {
+                (200, CT_JSON, official_status_json(hub))
+            }
+        }
         ("GET", "/api/proxies") => (200, CT_JSON, proxies_json(hub)),
         // ---- 官方 frpc client admin API 兼容（round 24） ----
         //
         // 成功响应与官方一致：`/api/reload`、`PUT /api/config` 都是 200 空 body。
         // 鉴权 / CSRF 走 `decide()` 的统一闸门：GET /api/reload 除 Basic Auth 外
         // 还校验 Origin / Referer / Sec-Fetch-Site（无浏览器头的 CLI 仍兼容）；
-        // PUT /api/config 是写操作，仍要求 `X-Nfrp-Client: 1`（NFRP 既有的 CSRF
-        // 防线；官方 SDK 的 UpdateConfig 不带这个头，需要调用方补上，见 README）。
+        // PUT /api/config 是写操作：浏览器来源强制 `X-Nfrp-Client: 1`，官方 SDK
+        // 这种无浏览器元数据的 Basic 请求不强制自定义头。
         ("GET", "/api/reload") => {
             let strict = crate::reload::parse_strict_config(&req.query);
             match crate::reload::reload(strict).await {
@@ -1177,20 +1327,26 @@ async fn route(
             let name = http1::percent_decode(&path["/api/store/proxies/".len()..]);
             store_delete_proxy(hub, &name).await
         }
-        // NFRP 的 store 只持久化代理；visitor 不进 store 文件 → 官方 store
-        // visitor 列表恒为空，详情 404，写操作 501（见下）。
+        // Round 28：store 文件按官方形状同时持久化 proxies / visitors；
+        // `/api/store/visitors*` 与代理同样支持 list/get/POST/PUT/DELETE。
         ("GET", "/api/store/visitors") => store_list_visitors(hub),
+        ("POST", "/api/store/visitors") => store_create_visitor(hub, &req.body).await,
         ("GET", path) if path.starts_with("/api/store/visitors/") => {
             let name = http1::percent_decode(&path["/api/store/visitors/".len()..]);
             store_get_visitor(hub, &name)
         }
+        ("PUT", path) if path.starts_with("/api/store/visitors/") => {
+            let name = http1::percent_decode(&path["/api/store/visitors/".len()..]);
+            store_update_visitor(hub, &name, &req.body).await
+        }
+        ("DELETE", path) if path.starts_with("/api/store/visitors/") => {
+            let name = http1::percent_decode(&path["/api/store/visitors/".len()..]);
+            store_delete_visitor(hub, &name).await
+        }
         (_, path) if path.starts_with("/api/store/visitors") => (
-            501,
+            405,
             CT_JSON,
-            official_error_body(
-                501,
-                "store visitors API is not supported by NFRP (only proxies are stored)",
-            ),
+            official_error_body(405, &format!("Method Not Allowed: {method} {path}")),
         ),
         ("POST", "/api/proxies/add") => match hub.add(&req.body).await {
             Ok(m) => (200, CT_JSON, ok_body(&m)),
@@ -1728,6 +1884,144 @@ fn visitor_definition_json(v: &VisitorConfig) -> serde_json::Value {
     Value::Object(out)
 }
 
+/// 官方 `VisitorDefinition` JSON → NFRP [`VisitorConfig`]（`POST/PUT
+/// /api/store/visitors` 的请求体）。
+///
+/// 形状与 [`visitor_definition_json`] 对称：`{name, type, <type>:{...}}`。
+/// 校验口径对齐官方 `validateVisitorBaseConfig` / `validateXTCPVisitorConfig`
+/// （name / serverName / bindPort 必填，bindPort 允许负数，xtcp protocol 只认
+/// kcp / quic）以及 NFRP 的 `virtual_net` destinationIP 前置校验。
+fn visitor_config_from_definition(
+    payload: &serde_json::Value,
+    name_override: Option<&str>,
+) -> Result<VisitorConfig, String> {
+    let payload_name = json_ustr(payload, "name").trim().to_string();
+    if payload_name.is_empty() {
+        return Err("visitor name is required".to_string());
+    }
+    if let Some(expected) = name_override {
+        if !expected.trim().is_empty() && payload_name != expected.trim() {
+            return Err("visitor name in URL must match name in body".to_string());
+        }
+    }
+    let name = payload_name;
+    let visitor_type = json_ustr(payload, "type");
+    if visitor_type.is_empty() {
+        return Err("visitor type is required".to_string());
+    }
+    if !nfrp_common::config::SUPPORTED_VISITOR_TYPES.contains(&visitor_type.as_str()) {
+        return Err(format!(
+            "unsupported visitor type: {visitor_type} (supported: {})",
+            nfrp_common::config::SUPPORTED_VISITOR_TYPES.join(" / ")
+        ));
+    }
+    let block = payload
+        .get(&visitor_type)
+        .filter(|b| b.is_object())
+        .ok_or_else(|| format!("{visitor_type} config is required"))?;
+
+    let mut v = VisitorConfig {
+        name,
+        visitor_type: visitor_type.clone(),
+        ..Default::default()
+    };
+    v.enabled = block.get("enabled").and_then(serde_json::Value::as_bool);
+    v.server_name = json_ustr(block, "serverName");
+    v.server_user = json_ustr(block, "serverUser");
+    v.secret_key = json_ustr(block, "secretKey");
+    if let Some(t) = block.get("transport") {
+        v.transport.use_encryption = t
+            .get("useEncryption")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        v.transport.use_compression = t
+            .get("useCompression")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+    }
+    let bind_addr = json_ustr(block, "bindAddr");
+    if !bind_addr.trim().is_empty() {
+        v.bind_addr = bind_addr;
+    }
+    if let Some(raw) = block.get("bindPort") {
+        let port = raw
+            .as_i64()
+            .ok_or_else(|| "bindPort must be an integer".to_string())?;
+        v.bind_port = i32::try_from(port).map_err(|_| "bindPort out of range".to_string())?;
+    }
+    if let Some(plugin) = block.get("plugin").filter(|p| !p.is_null()) {
+        v.plugin = json_ustr(plugin, "type");
+        v.plugin_destination_ip = json_ustr(plugin, "destinationIP");
+        if !v.plugin.is_empty() && !nfrp_common::config::visitor_plugin_type_supported(&v.plugin) {
+            return Err(format!(
+                "unknown visitor plugin type: {} (supported: {})",
+                v.plugin,
+                nfrp_common::config::SUPPORTED_VISITOR_PLUGIN_TYPES.join(" / ")
+            ));
+        }
+    }
+    if visitor_type == "xtcp" {
+        v.protocol = json_ustr(block, "protocol");
+        v.keep_tunnel_open = block
+            .get("keepTunnelOpen")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        v.max_retries_an_hour = block
+            .get("maxRetriesAnHour")
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(0);
+        v.min_retry_interval = block
+            .get("minRetryInterval")
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(0);
+        v.fallback_to = json_ustr(block, "fallbackTo");
+        v.fallback_timeout_ms = block
+            .get("fallbackTimeoutMs")
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(0);
+        if let Some(nat) = block.get("natTraversal") {
+            v.nat_traversal.disable_assisted_addrs = nat
+                .get("disableAssistedAddrs")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+        }
+    }
+
+    // 官方 `validateVisitorBaseConfig` / `validateXTCPVisitorConfig`。
+    if v.server_name.trim().is_empty() {
+        return Err(format!("visitor {}: server name is required", v.name));
+    }
+    if v.bind_port == 0 {
+        return Err(format!("visitor {}: bind port is required", v.name));
+    }
+    if v.visitor_type == "xtcp"
+        && !v.protocol.is_empty()
+        && v.protocol != "kcp"
+        && v.protocol != "quic"
+    {
+        return Err(format!(
+            "visitor {}: protocol should be kcp or quic",
+            v.name
+        ));
+    }
+    if v.is_virtual_net_plugin() {
+        let raw = v.plugin_destination_ip.trim();
+        if raw.is_empty() {
+            return Err(format!(
+                "visitor {}: virtual_net plugin requires destinationIP",
+                v.name
+            ));
+        }
+        if raw.parse::<std::net::IpAddr>().is_err() {
+            return Err(format!(
+                "visitor {}: destinationIP {raw:?} is not a valid IP address",
+                v.name
+            ));
+        }
+    }
+    Ok(v)
+}
+
 /// `GET /api/visitor/{name}/config` 的纯函数部分：按名字在传入的 visitor
 /// 快照里查，找到回 `VisitorDefinition`，否则回官方 404 `Code/Msg`。
 fn visitor_config_response(visitors: &[VisitorConfig], name: &str) -> (u16, &'static str, String) {
@@ -2133,8 +2427,23 @@ fn store_list_visitors(hub: &Hub) -> (u16, &'static str, String) {
     if !hub.store.is_enabled() {
         return store_disabled_response();
     }
-    // NFRP 的 store 文件只持久化代理；visitor 恒为空 store（写接口 501）。
-    (200, CT_JSON, r#"{"visitors":[]}"#.to_string())
+    let mut visitors: Vec<serde_json::Value> = hub
+        .store
+        .dynamic_visitors()
+        .iter()
+        .map(|s| visitor_definition_json(&s.visitor))
+        .collect();
+    visitors.sort_by(|a, b| {
+        a["name"]
+            .as_str()
+            .unwrap_or("")
+            .cmp(b["name"].as_str().unwrap_or(""))
+    });
+    (
+        200,
+        CT_JSON,
+        serde_json::json!({ "visitors": visitors }).to_string(),
+    )
 }
 
 fn store_get_visitor(hub: &Hub, name: &str) -> (u16, &'static str, String) {
@@ -2148,11 +2457,184 @@ fn store_get_visitor(hub: &Hub, name: &str) -> (u16, &'static str, String) {
             official_error_body(400, "invalid argument: visitor name is required"),
         );
     }
-    (
-        404,
-        CT_JSON,
-        official_error_body(404, &format!("not found: visitor \"{name}\"")),
-    )
+    match hub.store.get_visitor(name) {
+        Some(s) => (
+            200,
+            CT_JSON,
+            visitor_definition_json(&s.visitor).to_string(),
+        ),
+        None => (
+            404,
+            CT_JSON,
+            official_error_body(404, &format!("not found: visitor \"{name}\"")),
+        ),
+    }
+}
+
+/// store visitor 写入后尝试立即 `reload`，让新 visitor 在本进程生效（reload 的
+/// `effective_visitors_with_store` 会把 store visitors 合并进当前配置）。
+///
+/// 与官方「store API 立即生效」对齐；若 reload 通道暂不可用（例如单元测试只
+/// 构造了 Hub、或配置刚被手改坏），持久化仍然成功 —— 调用方会得到成功响应，
+/// 变更在下一次 reload / 重启时生效。
+async fn apply_store_visitor_change(what: &str) {
+    // 至多等 2 秒：若主循环暂时没在消费 reload 请求（或单测里 ADMIN 处于
+    // 未安装/半安装状态），不能把一次 store 写请求挂满 reload 的 30s 上限；
+    // 请求已投进通道，主循环之后仍会应用它。
+    match tokio::time::timeout(Duration::from_secs(2), crate::reload::reload(false)).await {
+        Ok(Ok(_)) => {}
+        Ok(Err(e)) => {
+            debug!(error = %e, "{what} 后的即时 reload 失败；store 已写入，将在下次 reload/重启生效")
+        }
+        Err(_) => debug!("{what} 后等待即时 reload 超时；store 已写入，主循环稍后会应用"),
+    }
+}
+
+/// 官方 `POST /api/store/visitors`：解析 VisitorDefinition → 校验 → 落 store
+/// （Local 来源）→ 尽量立即 reload 生效。
+async fn store_create_visitor(hub: &Arc<Hub>, body: &str) -> (u16, &'static str, String) {
+    if !hub.store.is_enabled() {
+        return store_disabled_response();
+    }
+    let payload: serde_json::Value = match serde_json::from_str(body) {
+        Ok(v) => v,
+        Err(e) => {
+            return (
+                400,
+                CT_JSON,
+                official_error_body(400, &format!("parse JSON error: {e}")),
+            )
+        }
+    };
+    let v = match visitor_config_from_definition(&payload, None) {
+        Ok(v) => v,
+        Err(e) => {
+            return (
+                400,
+                CT_JSON,
+                official_error_body(400, &format!("invalid argument: {e}")),
+            )
+        }
+    };
+    if hub.store.get_visitor(&v.name).is_some()
+        || crate::reload::current_visitors()
+            .iter()
+            .any(|current| current.name == v.name)
+    {
+        return (
+            409,
+            CT_JSON,
+            official_error_body(
+                409,
+                &format!("conflict: visitor \"{}\" already exists", v.name),
+            ),
+        );
+    }
+    if let Err(e) = hub.store.put_visitor_local(&v) {
+        return (
+            500,
+            CT_JSON,
+            official_error_body(500, &format!("apply config failed: {e}")),
+        );
+    }
+    apply_store_visitor_change("创建 store visitor").await;
+    (200, CT_JSON, visitor_definition_json(&v).to_string())
+}
+
+/// 官方 `PUT /api/store/visitors/{name}`：`payload.Validate(name, isUpdate=true)`
+/// → 必须已存在于 store → 更新并即时 reload。
+async fn store_update_visitor(
+    hub: &Arc<Hub>,
+    name: &str,
+    body: &str,
+) -> (u16, &'static str, String) {
+    if !hub.store.is_enabled() {
+        return store_disabled_response();
+    }
+    if name.trim().is_empty() {
+        return (
+            400,
+            CT_JSON,
+            official_error_body(400, "invalid argument: visitor name is required"),
+        );
+    }
+    let payload: serde_json::Value = match serde_json::from_str(body) {
+        Ok(v) => v,
+        Err(e) => {
+            return (
+                400,
+                CT_JSON,
+                official_error_body(400, &format!("parse JSON error: {e}")),
+            )
+        }
+    };
+    let v = match visitor_config_from_definition(&payload, Some(name)) {
+        Ok(v) => v,
+        Err(e) => {
+            return (
+                400,
+                CT_JSON,
+                official_error_body(400, &format!("invalid argument: {e}")),
+            )
+        }
+    };
+    if hub.store.get_visitor(name).is_none() {
+        return (
+            404,
+            CT_JSON,
+            official_error_body(404, &format!("not found: visitor \"{name}\"")),
+        );
+    }
+    if let Err(e) = hub.store.put_visitor_local(&v) {
+        return (
+            500,
+            CT_JSON,
+            official_error_body(500, &format!("apply config failed: {e}")),
+        );
+    }
+    apply_store_visitor_change("更新 store visitor").await;
+    (200, CT_JSON, visitor_definition_json(&v).to_string())
+}
+
+/// 官方 `DELETE /api/store/visitors/{name}`：只操作 store 来源；删除后即时
+/// reload（配置里同名 visitor 仍按「配置优先」保留）。
+async fn store_delete_visitor(hub: &Arc<Hub>, name: &str) -> (u16, &'static str, String) {
+    if !hub.store.is_enabled() {
+        return store_disabled_response();
+    }
+    if name.trim().is_empty() {
+        return (
+            400,
+            CT_JSON,
+            official_error_body(400, "invalid argument: visitor name is required"),
+        );
+    }
+    if hub.store.get_visitor(name).is_none() {
+        return (
+            404,
+            CT_JSON,
+            official_error_body(404, &format!("not found: visitor \"{name}\"")),
+        );
+    }
+    match hub.store.remove_visitor(name) {
+        Ok(true) => {}
+        Ok(false) => {
+            return (
+                404,
+                CT_JSON,
+                official_error_body(404, &format!("not found: visitor \"{name}\"")),
+            )
+        }
+        Err(e) => {
+            return (
+                500,
+                CT_JSON,
+                official_error_body(500, &format!("apply config failed: {e}")),
+            )
+        }
+    }
+    apply_store_visitor_change("删除 store visitor").await;
+    (200, CT_JSON, String::new())
 }
 
 // ---- 官方 ProxyDefinition JSON → NFRP ProxyConfig ----
@@ -2302,6 +2784,12 @@ fn proxy_config_from_definition(
         p.plugin_crt_path = json_ustr(plugin, "crtPath");
         p.plugin_key_path = json_ustr(plugin, "keyPath");
         p.plugin_host_header_rewrite = json_ustr(plugin, "hostHeaderRewrite");
+        // 官方 https2http/https2https 的 `enableHTTP2` 默认 true，显式 false
+        // 必须保留：否则 store API 读→写往返后变回 None，store 写盘省略该字段，
+        // 官方 frpc 重启又按默认 true 启 h2（r28-store-compat 发现）。
+        p.plugin_enable_http2 = plugin
+            .get("enableHTTP2")
+            .and_then(serde_json::Value::as_bool);
         if let Some(set) = plugin
             .get("requestHeaders")
             .and_then(|h| h.get("set"))
@@ -2426,23 +2914,167 @@ fn proxies_json(hub: &Arc<Hub>) -> String {
     serde_json::json!({ "data": items }).to_string()
 }
 
-fn proxy_json(hub: &Hub, p: &ProxyConfig) -> serde_json::Value {
-    let reg = hub
-        .reg_states
+fn reg_state_of(hub: &Hub, name: &str) -> Option<RegState> {
+    hub.reg_states
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .get(&p.name)
-        .cloned();
-    let reg_error = reg.as_ref().map(|r| r.error.clone()).unwrap_or_default();
-    // 官方 `WorkingStatus.Err` = 注册 / 运行错误 + `; reload plugin <type>: ...`；
-    // NFRP 状态里只有 `register_error` 这个逐代理错误字段，所以把 reload 证书
-    // 错误合进去（`registered` 仍只反映服务端注册结果，不受影响）。
-    let plugin_error = hub.plugin_reload_error(&p.name).unwrap_or_default();
-    let status_error = match (reg_error.is_empty(), plugin_error.is_empty()) {
+        .get(name)
+        .cloned()
+}
+
+/// 官方 `WorkingStatus.Err` = 注册 / 运行错误 + `; reload plugin <type>: ...`。
+fn combined_proxy_error(hub: &Hub, name: &str, reg: Option<&RegState>) -> String {
+    let reg_error = reg.map(|r| r.error.clone()).unwrap_or_default();
+    let plugin_error = hub.plugin_reload_error(name).unwrap_or_default();
+    match (reg_error.is_empty(), plugin_error.is_empty()) {
         (true, true) => String::new(),
         (true, false) => plugin_error,
         (false, true) => reg_error,
         (false, false) => format!("{reg_error}; {plugin_error}"),
+    }
+}
+
+/// 官方 `buildProxyStatusResp` 的 `local_addr`：`LocalPort == 0` 时为空
+/// （插件代理默认 `127.0.0.1:0`，官方结构里 `LocalPort` 是 0 → 不输出地址）。
+fn status_local_addr(p: &ProxyConfig) -> String {
+    let addr = p.local_addr.trim();
+    if addr.is_empty() {
+        return String::new();
+    }
+    let port = if let Some(rest) = addr.strip_prefix('[') {
+        rest.split_once("]:")
+            .and_then(|(_, port)| port.parse::<u16>().ok())
+    } else {
+        addr.rsplit_once(':')
+            .and_then(|(_, port)| port.parse::<u16>().ok())
+    };
+    if port.unwrap_or(0) == 0 {
+        String::new()
+    } else {
+        addr.to_string()
+    }
+}
+
+/// 官方 `/api/status` 的 `(status, err)` 字段，映射自 NFRP 的注册结果与健康状态：
+///
+/// | 条件 | 官方 Phase | err |
+/// |---|---|---|
+/// | 健康检查失败 | `check failed` | `""`（官方失败回调不写 Err） |
+/// | 已注册且健康 | `running` | reload 插件错误（若有） |
+/// | 未注册且有错（注册被拒 / 插件证书） | `start error` | 合并后的错误 |
+/// | 未注册且无错（刚启动 / 重连中） | `wait start` | `""` |
+fn official_status_fields(hub: &Hub, p: &ProxyConfig, reg: Option<&RegState>) -> (String, String) {
+    let merged_error = combined_proxy_error(hub, &p.name, reg);
+    if !hub.health.is_healthy(&p.name) {
+        return ("check failed".to_string(), String::new());
+    }
+    if reg.is_some_and(|r| r.registered) {
+        return ("running".to_string(), merged_error);
+    }
+    if !merged_error.is_empty() {
+        return ("start error".to_string(), merged_error);
+    }
+    ("wait start".to_string(), String::new())
+}
+
+/// 官方只在 `Err == ""` 或 `Phase == running` 时输出 `remote_addr`；
+/// 对 tcp/udp 还要把 wire 上的 `:port` 补上 `serverAddr`（NFRP 在注册回执
+/// 落账时已用 [`crate::session::display_remote_addr`] 补好）。
+fn official_remote_addr(status: &str, err: &str, reg: Option<&RegState>) -> String {
+    if err.is_empty() || status == "running" {
+        reg.map(|r| r.remote_addr.clone()).unwrap_or_default()
+    } else {
+        String::new()
+    }
+}
+
+/// 官方 `ProxyStatusResp`（字段名与 JSON tag 完全一致；`source` omitempty）。
+fn official_proxy_json(
+    hub: &Hub,
+    p: &ProxyConfig,
+    reg: Option<&RegState>,
+    store_names: &HashSet<String>,
+) -> serde_json::Value {
+    let (status, err) = official_status_fields(hub, p, reg);
+    let remote_addr = official_remote_addr(&status, &err, reg);
+    let proxy_type = if p.proxy_type.is_empty() {
+        "tcp".to_string()
+    } else {
+        p.proxy_type.clone()
+    };
+    let mut out = serde_json::Map::new();
+    out.insert("name".into(), p.name.clone().into());
+    out.insert("type".into(), proxy_type.into());
+    out.insert("status".into(), status.into());
+    out.insert("err".into(), err.into());
+    out.insert("local_addr".into(), status_local_addr(p).into());
+    out.insert("plugin".into(), p.plugin.clone().into());
+    out.insert("remote_addr".into(), remote_addr.into());
+    if store_names.contains(&p.name) {
+        out.insert("source".into(), "store".into());
+    }
+    serde_json::Value::Object(out)
+}
+
+/// 官方 `GET /api/status` 的形状：**顶层** `proxyType -> []ProxyStatusResp`。
+///
+/// 官方 frpc 0.72.1 的 SDK（`GetAllProxyStatus`）直接把响应 unmarshal 成
+/// `map[string][]ProxyStatusResp`，所以不能再包 `{"data": ...}`。
+/// NFRP 自己的富状态保留在 `GET /api/status?format=nfrp`（以及 `/api/proxies`）。
+fn official_status_json(hub: &Arc<Hub>) -> String {
+    let store_names: HashSet<String> = hub.store.dynamic_names().into_iter().collect();
+    let mut grouped: BTreeMap<String, Vec<serde_json::Value>> = BTreeMap::new();
+    for p in hub.proxies.list() {
+        let reg = reg_state_of(hub, &p.name);
+        let proxy_type = if p.proxy_type.is_empty() {
+            "tcp".to_string()
+        } else {
+            p.proxy_type.clone()
+        };
+        grouped
+            .entry(proxy_type)
+            .or_default()
+            .push(official_proxy_json(hub, &p, reg.as_ref(), &store_names));
+    }
+    // 官方 controller 对同类型的多条代理按 name 排序；空类型不输出。
+    for items in grouped.values_mut() {
+        items.sort_by(|a, b| {
+            a.get("name")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .cmp(
+                    b.get("name")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or(""),
+                )
+        });
+    }
+    serde_json::to_string(&grouped).unwrap_or_else(|_| "{}".to_string())
+}
+
+/// `NFRP` 自有的富状态信封是否被显式请求（`?format=nfrp` / `?envelope=nfrp`）。
+/// 与 frps v2 API 的协商参数同名；`native` / `v2` 也认。
+fn wants_nfrp_status(query: &str) -> bool {
+    let params = http1::parse_query(query);
+    let is_native = |v: &str| {
+        v.eq_ignore_ascii_case("nfrp")
+            || v.eq_ignore_ascii_case("native")
+            || v.eq_ignore_ascii_case("v2")
+    };
+    ["format", "envelope"]
+        .iter()
+        .any(|key| params.get(*key).is_some_and(|v| is_native(v)))
+}
+
+fn proxy_json(hub: &Hub, p: &ProxyConfig) -> serde_json::Value {
+    let reg = reg_state_of(hub, &p.name);
+    let status_error = combined_proxy_error(hub, &p.name, reg.as_ref());
+    let (status, err) = official_status_fields(hub, p, reg.as_ref());
+    let remote_addr = official_remote_addr(&status, &err, reg.as_ref());
+    let source = if hub.store.dynamic_names().iter().any(|name| name == &p.name) {
+        "store"
+    } else {
+        ""
     };
     serde_json::json!({
         "name": p.name,
@@ -2455,6 +3087,12 @@ fn proxy_json(hub: &Hub, p: &ProxyConfig) -> serde_json::Value {
         // 服务端回应"（注册中 / 控制连接刚断），面板据此区分三种状态。
         "registered": reg.as_ref().map(|r| r.registered).unwrap_or(false),
         "register_error": status_error,
+        // ---- 以下字段与官方 `/api/status` 的 ProxyStatusResp 对齐（NFRP 附加）----
+        "status": status,
+        "err": err,
+        "plugin": p.plugin,
+        "remote_addr": remote_addr,
+        "source": source,
     })
 }
 
@@ -2505,7 +3143,7 @@ fn html_page() -> String {
   <section>
     <h2>接口</h2>
     <div class="empty">
-      <code>GET /api/status</code> 状态 ·
+      <code>GET /api/status</code> 官方状态（<code>?format=nfrp</code> NFRP 富状态）·
       <code>GET /api/proxies</code> 代理表 ·
       <code>POST /api/proxies/add</code> 新增（body 是代理的 JSON）·
       <code>POST /api/proxies/remove</code> 移除（body 是代理名）
@@ -2522,7 +3160,7 @@ function card(k, v) {
   return '<div class="card"><div class="k">' + esc(k) + '</div><div class="v">' + esc(v) + '</div></div>';
 }
 function refresh() {
-  fetch('api/status').then(function (r) { return r.json(); }).then(function (res) {
+  fetch('/api/status?format=nfrp').then(function (r) { return r.json(); }).then(function (res) {
     var d = res.data || {};
     document.getElementById('cards').innerHTML =
       card('连接状态', d.connected ? '已连接' : '未连接') +
@@ -2568,6 +3206,272 @@ setInterval(refresh, 3000);
 </html>
 "#
     .to_string()
+}
+
+// ---------------------------------------------------------------------------
+// 静态资源（官方 `webServer.assetsDir` 布局）
+// ---------------------------------------------------------------------------
+
+fn asset_not_found() -> Decision {
+    Decision::text(404, "text/plain; charset=utf-8", "404 page not found\n")
+}
+
+/// 官方静态资源路由只注册了 `Methods("GET")`：其它方法（实测含 HEAD）是
+/// 405 空 body。
+fn asset_method_not_allowed() -> Decision {
+    Decision::text(405, "text/plain; charset=utf-8", "")
+}
+
+/// 301 跳转：带 `Location`；Go 的 `http.Redirect` 只给 GET 写 HTML body
+/// （实测官方 0.72.1：HEAD `/` 只有 Location，POST `/` 也无 body）。
+fn asset_redirect(method: &str, location: &str) -> Decision {
+    let body = if method == "GET" {
+        format!("<a href=\"{location}\">Moved Permanently</a>.\n\n")
+    } else {
+        String::new()
+    };
+    Decision::text(301, CT_HTML, body).with_header("Location", location)
+}
+
+/// FileServer 的**相对** canonical redirect（`./`、`sub/`）：实测官方只回
+/// `301 + Location`，body 恒为空（与 `/` 的 `http.Redirect` 不同）。
+fn asset_local_redirect(location: &str) -> Decision {
+    Decision::text(301, CT_HTML, "").with_header("Location", location)
+}
+
+fn asset_hex_digit(c: u8) -> Option<u8> {
+    match c {
+        b'0'..=b'9' => Some(c - b'0'),
+        b'a'..=b'f' => Some(c - b'a' + 10),
+        b'A'..=b'F' => Some(c - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// 路径段百分号解码：只解 `%XX`，**不**把 `+` 变成空格（那是 query 的规则）。
+/// 非法 `%` 序列、NUL、非 UTF-8 一律视为不安全路径（返回 None → 404）。
+fn percent_decode_path(raw: &str) -> Option<String> {
+    let b = raw.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0usize;
+    while i < b.len() {
+        if b[i] == b'%' {
+            if i + 2 >= b.len() {
+                return None;
+            }
+            let hi = asset_hex_digit(b[i + 1])?;
+            let lo = asset_hex_digit(b[i + 2])?;
+            out.push(hi * 16 + lo);
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    if out.contains(&0) {
+        return None;
+    }
+    String::from_utf8(out).ok()
+}
+
+/// 目录列表 / 301 Location 里的路径段编码（保留 RFC 3986 unreserved）。
+fn percent_encode_path_component(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(*b, b'-' | b'_' | b'.' | b'~') {
+            out.push(char::from(*b));
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn asset_html_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+fn asset_content_type(path: &Path) -> &'static str {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "html" | "htm" => "text/html; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "js" | "mjs" => "application/javascript",
+        "json" | "map" => "application/json",
+        "txt" | "md" => "text/plain; charset=utf-8",
+        "xml" => "text/xml; charset=utf-8",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "ico" => "image/x-icon",
+        "wasm" => "application/wasm",
+        "woff" => "font/woff",
+        "woff2" => "font/woff2",
+        "ttf" => "font/ttf",
+        "otf" => "font/otf",
+        "pdf" => "application/pdf",
+        _ => "application/octet-stream",
+    }
+}
+
+fn serve_asset_file(path: &Path) -> Decision {
+    match std::fs::read(path) {
+        Ok(body) => Decision::bytes(200, asset_content_type(path), body),
+        Err(_) => asset_not_found(),
+    }
+}
+
+fn asset_directory_listing(dir: &Path) -> Decision {
+    let mut entries: Vec<(String, bool)> = match std::fs::read_dir(dir) {
+        Ok(rd) => rd
+            .filter_map(|e| e.ok())
+            .map(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                let is_dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
+                (name, is_dir)
+            })
+            .collect(),
+        Err(_) => return asset_not_found(),
+    };
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut html = String::from(
+        "<!doctype html>\n<meta name=\"viewport\" content=\"width=device-width\">\n<pre>\n\
+         <a href=\"../\">../</a>\n",
+    );
+    for (name, is_dir) in entries {
+        let suffix = if is_dir { "/" } else { "" };
+        let href = format!("{}{}", percent_encode_path_component(&name), suffix);
+        let label = asset_html_escape(&format!("{name}{suffix}"));
+        html.push_str(&format!("<a href=\"{href}\">{label}</a>\n"));
+    }
+    html.push_str("</pre>\n");
+    Decision::text(200, CT_HTML, html)
+}
+
+/// 在 assetsDir 下安全解析一个相对路径并返回响应。
+///
+/// 安全点：
+/// * `%2e%2e` / `..\\` / 混合分隔符都先解码、再按 `/` 与 `\\` 拆段，任何
+///   `..` 段直接 404（不允许跳出 assetsDir）；
+/// * 解析后 `canonicalize` 并再次确认仍在 assetsDir 根内 —— 挡住符号链接
+///   指向目录外；
+/// * Windows 下拒绝含 `:` 的段（NTFS 备用数据流）；
+/// * 不存在的文件 / 目录 / 非法路径一律官方 404 文案（`404 page not found`）。
+fn serve_asset_decoded(hub: &Hub, decoded: &str) -> Decision {
+    let assets_dir = hub.cfg.web_server.assets_dir.trim();
+    let is_dir_url = decoded.is_empty() || decoded.ends_with('/');
+    let mut comps: Vec<&str> = Vec::new();
+    let normalized = decoded.replace('\\', "/");
+    for comp in normalized.split('/') {
+        match comp {
+            "" | "." => {}
+            ".." => return asset_not_found(),
+            other => {
+                if cfg!(windows) && other.contains(':') {
+                    return asset_not_found();
+                }
+                comps.push(other);
+            }
+        }
+    }
+    if assets_dir.is_empty() {
+        // 未配 assetsDir：内嵌的 NFRP 页面仍在 `/static/`；其它静态路径 404。
+        if comps.is_empty() && is_dir_url {
+            return Decision::text(200, CT_HTML, html_page());
+        }
+        return asset_not_found();
+    }
+    let root = match std::fs::canonicalize(assets_dir) {
+        Ok(root) => root,
+        Err(_) => return asset_not_found(),
+    };
+    let mut candidate = root.clone();
+    for comp in &comps {
+        candidate.push(comp);
+    }
+    let resolved = match std::fs::canonicalize(&candidate) {
+        Ok(path) => path,
+        Err(_) => return asset_not_found(),
+    };
+    if !resolved.starts_with(&root) {
+        return asset_not_found();
+    }
+    let meta = match std::fs::metadata(&resolved) {
+        Ok(meta) => meta,
+        Err(_) => return asset_not_found(),
+    };
+    if meta.is_dir() {
+        if !is_dir_url {
+            let mut location =
+                percent_encode_path_component(comps.last().copied().unwrap_or_default());
+            location.push('/');
+            return asset_local_redirect(&location);
+        }
+        let index = resolved.join("index.html");
+        if let Ok(index_canon) = std::fs::canonicalize(&index) {
+            if index_canon.starts_with(&root) && index_canon.is_file() {
+                return serve_asset_file(&index_canon);
+            }
+        }
+        return asset_directory_listing(&resolved);
+    }
+    if is_dir_url {
+        return asset_not_found();
+    }
+    serve_asset_file(&resolved)
+}
+
+/// 官方 `webServer` 的 `/`、`/static/*`、`/favicon.ico`（鉴权之后调用）。
+///
+/// 返回 `None` 表示不是这些路径，继续走 API 路由。
+fn asset_decision(hub: &Arc<Hub>, method: &str, path: &str) -> Option<Decision> {
+    if path == "/" {
+        return Some(asset_redirect(method, "/static/"));
+    }
+    if path == "/index.html" {
+        return Some(asset_not_found());
+    }
+    if path == "/static" {
+        return Some(asset_not_found());
+    }
+    if path == "/favicon.ico" {
+        if method != "GET" {
+            return Some(asset_method_not_allowed());
+        }
+        let decoded = percent_decode_path("favicon.ico")?;
+        return Some(serve_asset_decoded(hub, &decoded));
+    }
+    let raw = path.strip_prefix("/static/")?;
+    let decoded = match percent_decode_path(raw) {
+        Some(d) => d,
+        None => return Some(asset_not_found()),
+    };
+    if method != "GET" {
+        return Some(asset_method_not_allowed());
+    }
+    // 官方 FileServer 对 `.../index.html` 的 canonical redirect 是 301 `./`。
+    let rel = decoded.replace('\\', "/");
+    if rel == "index.html" || rel.ends_with("/index.html") {
+        return Some(asset_local_redirect("./"));
+    }
+    Some(serve_asset_decoded(hub, &rel))
 }
 
 #[cfg(test)]
@@ -3154,24 +4058,124 @@ mod tests {
         );
     }
 
-    /// 回归测试：写请求缺防伪头必须被拒。
+    /// 浏览器来源的写请求缺防伪头必须被拒。
     ///
-    /// 自定义头会触发 CORS 预检，而本界面不回应预检 ⇒ 网页根本发不出
-    /// 带这个头的跨站请求。
+    /// 自定义头会触发 CORS 预检，而本界面不回应预检 ⇒ 网页根本发不出带
+    /// 这个头的跨站请求；反过来说，没有浏览器元数据的 CLI / 官方 SDK 可以
+    /// 不带它（见下一个测试）。
     #[tokio::test]
-    async fn 写请求缺防伪头被拒绝() {
+    async fn 浏览器来源写请求缺防伪头被拒绝() {
         let hub = hub_with(ProxyTable::default());
-        let resp = decide_over_raw(
-            hub,
+        for raw in [
             "POST /api/proxies/add HTTP/1.1\r\nHost: localhost\r\n\
-             Content-Length: 2\r\n\r\n{}",
+             Origin: http://localhost\r\nContent-Length: 2\r\n\r\n{}",
+            "POST /api/proxies/add HTTP/1.1\r\nHost: localhost\r\n\
+             Referer: http://localhost/\r\nContent-Length: 2\r\n\r\n{}",
+            "POST /api/proxies/add HTTP/1.1\r\nHost: localhost\r\n\
+             Sec-Fetch-Site: same-origin\r\nContent-Length: 2\r\n\r\n{}",
+        ] {
+            let resp = decide_over_raw(hub.clone(), raw).await;
+            assert!(
+                resp.starts_with("HTTP/1.1 403"),
+                "浏览器来源缺防伪头必须 403：{raw} -> {resp}"
+            );
+            assert!(resp.contains("x-nfrp-client"), "错误里要点名该头：{resp}");
+        }
+    }
+
+    /// 官方 frpc 0.72.1 的 SDK（`status` / `reload` / `stop`）只带 Basic Auth，
+    /// 不带 `X-Nfrp-Client`，也没有 Origin/Referer/Sec-Fetch-Site：
+    /// 与 frps 面板同口径，这类非浏览器写请求必须放行（否则官方 `frpc stop`
+    /// 永远 403）。
+    #[tokio::test]
+    async fn 官方_sdk_风格写请求无需自定义头() {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        let mut c = ClientConfig::default();
+        c.web_server.user = "u".into();
+        c.web_server.password = "p".into();
+        let hub = hub_with_cfg(ProxyTable::default(), c);
+        let cred = STANDARD.encode("u:p");
+
+        // 无自定义头、无浏览器元数据 → 过了 CSRF，进入业务（空 body → 400）。
+        let resp = decide_over_raw(
+            hub.clone(),
+            &format!(
+                "POST /api/proxies/add HTTP/1.1\r\nHost: localhost\r\n\
+                 Authorization: Basic {cred}\r\nContent-Length: 2\r\n\r\n{{}}"
+            ),
         )
         .await;
         assert!(
-            resp.starts_with("HTTP/1.1 403"),
-            "缺防伪头必须 403，实际：{resp}"
+            resp.starts_with("HTTP/1.1 400"),
+            "非浏览器写请求不该被 CSRF 挡：{resp}"
         );
-        assert!(resp.contains("x-nfrp-client"), "错误里要点名该头：{resp}");
+
+        // 官方 `frpc stop` 的形状：POST /api/stop + Basic Auth + 无 body / 自定义头。
+        let mut stop_rx = hub.stop_receiver();
+        assert!(!*stop_rx.borrow());
+        let resp = decide_over_raw(
+            hub.clone(),
+            &format!(
+                "POST /api/stop HTTP/1.1\r\nHost: localhost\r\n\
+                 Authorization: Basic {cred}\r\nContent-Length: 0\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(
+            resp.starts_with("HTTP/1.1 200"),
+            "官方 frpc stop 必须能停客户端：{resp}"
+        );
+        assert!(*stop_rx.borrow_and_update(), "stop 信号应已触发");
+
+        // 同源浏览器带合法的自定义头照常放行；重复头 / HTTP.sys 合并的
+        // `1, 1` 也接受（逐个令牌校验）。
+        for csrf in [
+            "X-Nfrp-Client: 1\r\n",
+            "X-Nfrp-Client: 1\r\nX-Nfrp-Client: 1\r\n",
+            "X-Nfrp-Client: 1, 1\r\n",
+        ] {
+            let resp = decide_over_raw(
+                hub.clone(),
+                &format!(
+                    "POST /api/proxies/add HTTP/1.1\r\nHost: localhost\r\n\
+                     Authorization: Basic {cred}\r\nOrigin: http://localhost\r\n\
+                     {csrf}Content-Length: 2\r\n\r\n{{}}"
+                ),
+            )
+            .await;
+            assert!(
+                resp.starts_with("HTTP/1.1 400"),
+                "同源 + 合法 CSRF 应进业务：{csrf:?} -> {resp}"
+            );
+        }
+        // 取值不是 1 → 403（哪怕同源）。
+        let resp = decide_over_raw(
+            hub.clone(),
+            &format!(
+                "POST /api/proxies/add HTTP/1.1\r\nHost: localhost\r\n\
+                 Authorization: Basic {cred}\r\nOrigin: http://localhost\r\n\
+                 X-Nfrp-Client: 0\r\nContent-Length: 2\r\n\r\n{{}}"
+            ),
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 403"), "{resp}");
+        assert!(resp.contains("取值必须是 1"), "{resp}");
+    }
+
+    /// 浏览器元数据存在时，跨站 `Sec-Fetch-Site` 即使带了自定义头也拒；逐令牌
+    /// 检查（兼容逗号合并）。
+    #[tokio::test]
+    async fn 写请求拒绝_cross_site_fetch_metadata() {
+        let hub = hub_with(ProxyTable::default());
+        let resp = decide_over_raw(
+            hub,
+            "POST /api/stop HTTP/1.1\r\nHost: localhost\r\n\
+             Sec-Fetch-Site: same-origin, cross-site\r\nX-Nfrp-Client: 1\r\n\
+             Content-Length: 0\r\n\r\n",
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 403"), "{resp}");
+        assert!(resp.contains("跨站"), "{resp}");
     }
 
     /// 带了防伪头 + 无 Origin（命令行场景）应当放行到业务逻辑。
@@ -3192,7 +4196,7 @@ mod tests {
         assert!(resp.starts_with("HTTP/1.1 400"), "实际：{resp}");
     }
 
-    /// 读操作不受 CSRF 检查影响（没有副作用）。
+    /// 读操作不受 CSRF 检查影响（没有副作用）；默认 `/api/status` 是官方形状。
     #[tokio::test]
     async fn 读请求不需要防伪头() {
         let hub = hub_with(ProxyTable::from_iter([proxy("web")]));
@@ -3202,12 +4206,31 @@ mod tests {
             resp.starts_with("HTTP/1.1 200"),
             "读接口不该被挡，实际：{resp}"
         );
-        assert!(resp.contains("\"connected\""), "{resp}");
+        assert!(resp.contains("\"status\":\"wait start\""), "{resp}");
+        assert!(
+            !resp.contains("\"connected\""),
+            "默认应为官方顶层 map：{resp}"
+        );
     }
 
+    /// 官方 `frpc status` SDK 的形状：顶层 `proxyType -> []ProxyStatusResp`。
     #[tokio::test]
-    async fn 状态接口给出连接与代理() {
-        let hub = hub_with(ProxyTable::from_iter([proxy("web")]));
+    async fn 状态接口默认返回官方形状() {
+        let hub = hub_with(ProxyTable::from_iter([
+            proxy("zeta"),
+            proxy("alpha"),
+            ProxyConfig {
+                name: "site".into(),
+                proxy_type: "http".into(),
+                custom_domains: vec!["a.example.com".into()],
+                ..Default::default()
+            },
+        ]));
+        hub.note_proxy_ok_with_remote("alpha", "127.0.0.1:7000");
+        hub.note_proxy_ok_with_remote("site", "a.example.com");
+        hub.note_plugin_reload_error("site", "reload plugin https2http: bad PEM");
+        hub.note_proxy_err("zeta", "remote port 8080 not allowed");
+
         let r = route(
             &hub,
             "GET",
@@ -3217,11 +4240,98 @@ mod tests {
         .await;
         assert_eq!(r.0, 200);
         let v = body_of(&r);
+        assert!(v.get("data").is_none(), "官方形状没有 data 信封：{v}");
+
+        let tcp = v["tcp"].as_array().expect("tcp 必须是数组");
+        let names: Vec<&str> = tcp.iter().map(|p| p["name"].as_str().unwrap()).collect();
+        assert_eq!(names, vec!["alpha", "zeta"], "同类型按 name 排序");
+        assert_eq!(tcp[0]["type"], "tcp");
+        assert_eq!(tcp[0]["status"], "running");
+        assert_eq!(tcp[0]["err"], "");
+        assert_eq!(tcp[0]["local_addr"], "127.0.0.1:80");
+        assert_eq!(tcp[0]["plugin"], "");
+        assert_eq!(tcp[0]["remote_addr"], "127.0.0.1:7000");
+        assert!(tcp[0].get("source").is_none(), "配置来源不输出 source");
+
+        assert_eq!(tcp[1]["status"], "start error");
+        assert_eq!(tcp[1]["err"], "remote port 8080 not allowed");
+        assert_eq!(tcp[1]["remote_addr"], "");
+
+        let http = v["http"].as_array().expect("http 必须是数组");
+        assert_eq!(http[0]["name"], "site");
+        assert_eq!(
+            http[0]["status"], "running",
+            "插件证书错误不改 running 阶段"
+        );
+        assert_eq!(http[0]["err"], "reload plugin https2http: bad PEM");
+        assert_eq!(http[0]["remote_addr"], "a.example.com");
+
+        // 插件代理的 localPort 默认 0 → 官方 `local_addr` 为空；store 来源要
+        // 带 `source: "store"`（配置来源则省略）。
+        assert_eq!(status_local_addr(&proxy("p")), "127.0.0.1:80");
+        let mut plugin_proxy = proxy("plug");
+        plugin_proxy.local_addr = "127.0.0.1:0".into();
+        plugin_proxy.plugin = "static_file".into();
+        assert_eq!(status_local_addr(&plugin_proxy), "");
+        let store_names: HashSet<String> = ["alpha".to_string()].into_iter().collect();
+        let stored = official_proxy_json(&hub, &proxy("alpha"), None, &store_names);
+        assert_eq!(stored["source"], "store");
+        let configured = official_proxy_json(&hub, &proxy("alpha"), None, &HashSet::new());
+        assert!(configured.get("source").is_none());
+
+        // 没有代理时官方回 `{}`（不是 `{"data":...}`）。
+        let empty = hub_with(ProxyTable::default());
+        let r = route(
+            &empty,
+            "GET",
+            "/api/status",
+            &req("GET /api/status HTTP/1.1\r\n\r\n"),
+        )
+        .await;
+        assert_eq!(body_of(&r), serde_json::json!({}));
+    }
+
+    /// NFRP 富状态仍通过 `?format=nfrp`（与 frps v2 API 同名的协商参数）可用；
+    /// `/api/proxies` 这个额外路由保持 NFRP 形状不变。
+    #[tokio::test]
+    async fn 状态接口给出连接与代理() {
+        let hub = hub_with(ProxyTable::from_iter([proxy("web")]));
+        let r = route(
+            &hub,
+            "GET",
+            "/api/status",
+            &req("GET /api/status?format=nfrp HTTP/1.1\r\n\r\n"),
+        )
+        .await;
+        assert_eq!(r.0, 200);
+        let v = body_of(&r);
         assert_eq!(v["data"]["connected"], false, "没有会话就是未连接");
         assert_eq!(v["data"]["proxies"][0]["name"], "web");
         assert_eq!(v["data"]["proxies"][0]["remote_port"], 7000);
         assert_eq!(v["data"]["store"]["enabled"], false);
         assert_eq!(v["data"]["features"]["websocket"], false);
+        // `envelope=nfrp` / `native` / `v2` 也是同一开关。
+        for q in ["envelope=nfrp", "format=native", "format=v2"] {
+            let r = route(
+                &hub,
+                "GET",
+                "/api/status",
+                &req(&format!("GET /api/status?{q} HTTP/1.1\r\n\r\n")),
+            )
+            .await;
+            assert_eq!(body_of(&r)["data"]["proxies"][0]["name"], "web", "{q}");
+        }
+        // `/api/proxies` 是 NFRP 扩展路由，保持原形状。
+        let r = route(
+            &hub,
+            "GET",
+            "/api/proxies",
+            &req("GET /api/proxies HTTP/1.1\r\n\r\n"),
+        )
+        .await;
+        let v = body_of(&r);
+        assert_eq!(v["data"][0]["name"], "web");
+        assert_eq!(v["data"][0]["status"], "wait start");
     }
 
     /// 代理列表顺序必须**稳定**：面板每 3 秒刷新一次，
@@ -3250,18 +4360,132 @@ mod tests {
         assert_eq!(names, vec!["alpha", "mid", "zeta"]);
     }
 
+    /// 官方 `webServer` 布局：`/` 301 到 `/static/`，页面在 `/static/`（未配
+    /// assetsDir 时回内嵌 NFRP 页面）；页面里的 fetch 必须是站内绝对路径，
+    /// 否则在 `/static/` 下会解析成 `/static/api/status`。
     #[tokio::test]
-    async fn 根路径给_html_页面() {
+    async fn 根路径重定向到_static_并给_html_页面() {
         let hub = hub_with(ProxyTable::default());
-        let r = route(&hub, "GET", "/", &req("GET / HTTP/1.1\r\n\r\n")).await;
-        assert_eq!(r.0, 200);
+        let r = decide_over_raw(hub.clone(), "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+        assert!(r.starts_with("HTTP/1.1 301"), "{r}");
+        assert!(r.contains("Location: /static/"), "{r}");
+        assert!(r.contains("Moved Permanently"), "{r}");
+        // 官方对 POST / 也直接 301（无 body）。
+        let r = decide_over_raw(
+            hub.clone(),
+            "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n",
+        )
+        .await;
+        assert!(r.starts_with("HTTP/1.1 301"), "{r}");
+
+        let page = decide_over_raw(hub, "GET /static/ HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+        assert!(page.starts_with("HTTP/1.1 200"), "{page}");
+        assert!(page.contains("text/html"), "{page}");
+        assert!(page.to_lowercase().contains("nfrp"), "页面里要有标题");
         assert!(
-            r.1.starts_with("text/html"),
-            "content-type 要是 html：{}",
-            r.1
+            page.contains("/api/status?format=nfrp"),
+            "页面要真的去拉状态接口"
         );
-        assert!(r.2.to_lowercase().contains("nfrp"), "页面里要有标题");
-        assert!(r.2.contains("/api/status"), "页面要真的去拉状态接口");
+    }
+
+    /// 官方 `webServer.assetsDir`：`/static/*` 从 assetsDir 根提供；`/` 重定向；
+    /// `/static/` → index；穿越 / 符号链接不能泄露目录外文件；静态路由只认 GET。
+    #[tokio::test]
+    async fn assets_dir_按官方布局服务并挡住穿越() {
+        let root = std::env::temp_dir().join(format!("nfrp-web-assets-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let assets = root.join("assets");
+        std::fs::create_dir_all(assets.join("sub")).unwrap();
+        std::fs::write(assets.join("index.html"), b"ASSETS INDEX\n").unwrap();
+        std::fs::write(assets.join("app.js"), b"console.log('assets');\n").unwrap();
+        std::fs::write(assets.join("sub").join("index.html"), b"SUB INDEX\n").unwrap();
+        std::fs::write(assets.join("favicon.ico"), b"ICO!").unwrap();
+        std::fs::write(root.join("secret.txt"), b"SECRET-OUTSIDE\n").unwrap();
+
+        let mut c = ClientConfig::default();
+        c.web_server.assets_dir = assets.to_string_lossy().into_owned();
+        let hub = hub_with_cfg(ProxyTable::default(), c);
+        let get = |path: &str| {
+            let hub = hub.clone();
+            let path = path.to_string();
+            async move {
+                decide_over_raw(
+                    hub,
+                    &format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n"),
+                )
+                .await
+            }
+        };
+
+        let r = get("/").await;
+        assert!(
+            r.starts_with("HTTP/1.1 301") && r.contains("Location: /static/"),
+            "{r}"
+        );
+        let r = get("/static/").await;
+        assert!(r.starts_with("HTTP/1.1 200"), "{r}");
+        assert!(r.contains("ASSETS INDEX"), "{r}");
+        assert!(r.contains("text/html"), "{r}");
+        let r = get("/static/app.js").await;
+        assert!(r.starts_with("HTTP/1.1 200"), "{r}");
+        assert!(r.contains("application/javascript"), "{r}");
+        assert!(r.contains("console.log('assets')"), "{r}");
+        let r = get("/static/sub/").await;
+        assert!(r.contains("SUB INDEX"), "{r}");
+        let r = get("/static/sub").await;
+        assert!(
+            r.starts_with("HTTP/1.1 301") && r.contains("Location: sub/"),
+            "{r}"
+        );
+        let r = get("/static/index.html").await;
+        assert!(
+            r.starts_with("HTTP/1.1 301") && r.contains("Location: ./"),
+            "{r}"
+        );
+        let r = get("/favicon.ico").await;
+        assert!(r.starts_with("HTTP/1.1 200") && r.contains("ICO!"), "{r}");
+        let r = get("/static/favicon.ico").await;
+        assert!(r.starts_with("HTTP/1.1 200") && r.contains("ICO!"), "{r}");
+
+        // 目录穿越：`..`（含编码、反斜杠）一律 404，不能读到 assets 外的文件。
+        for p in [
+            "/static/../secret.txt",
+            "/static/%2e%2e/secret.txt",
+            "/static/..%5csecret.txt",
+            "/static/sub/../../secret.txt",
+        ] {
+            let r = get(p).await;
+            assert!(r.starts_with("HTTP/1.1 404"), "{p}: {r}");
+            assert!(!r.contains("SECRET-OUTSIDE"), "{p}: {r}");
+        }
+        // 其它官方 404 / 405 边界。
+        for p in ["/index.html", "/static", "/static/nope.txt", "/static/"] {
+            let r = get(p).await;
+            if p == "/static/" {
+                assert!(r.starts_with("HTTP/1.1 200"), "{r}");
+            } else {
+                assert!(r.starts_with("HTTP/1.1 404"), "{p}: {r}");
+            }
+        }
+        for (method, path) in [
+            ("HEAD", "/static/app.js"),
+            ("HEAD", "/static/"),
+            ("POST", "/static/app.js"),
+            ("HEAD", "/favicon.ico"),
+        ] {
+            let r = decide_over_raw(
+                hub.clone(),
+                &format!(
+                    "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n"
+                ),
+            )
+            .await;
+            assert!(
+                r.starts_with("HTTP/1.1 405"),
+                "官方静态路由只认 GET（HEAD 也是 405）：{method} {path} -> {r}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[tokio::test]
@@ -3468,7 +4692,8 @@ mod tests {
     }
 
     /// 401 必须带 `WWW-Authenticate`，否则浏览器不会弹 Basic Auth 登录框。
-    /// pprof 也在同一道鉴权闸门后面，它的 401 同样要带 challenge。
+    /// 官方 webServer 的 pprof 是匿名路由（不走 Basic Auth），所以这里用
+    /// `/static/` 验证静态资源在鉴权之后。
     #[tokio::test]
     async fn 未认证的_401_都带_www_authenticate() {
         let mut c = ClientConfig::default();
@@ -3478,7 +4703,8 @@ mod tests {
 
         for raw in [
             "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n",
-            "GET /debug/pprof/ HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            "GET /static/ HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            "GET /api/status HTTP/1.1\r\nHost: localhost\r\n\r\n",
         ] {
             let resp = decide_over_raw(hub.clone(), raw).await;
             assert!(resp.starts_with("HTTP/1.1 401"), "{resp}");
@@ -3499,12 +4725,13 @@ mod tests {
         )
         .await;
         assert!(resp.starts_with("HTTP/1.1 404"), "{resp}");
-        assert!(resp.contains("pprof disabled"), "{resp}");
+        assert!(resp.contains("404 page not found"), "{resp}");
+        assert!(!resp.contains("WWW-Authenticate"), "{resp}");
     }
 
     #[cfg(not(unix))]
     #[tokio::test]
-    async fn pprof_windows_启用时明确返回_501() {
+    async fn pprof_windows_启用时返回_200_合成_profile() {
         let mut cfg = ClientConfig::default();
         cfg.web_server.pprof_enable = true;
         let hub = hub_with_cfg(ProxyTable::default(), cfg);
@@ -3513,8 +4740,100 @@ mod tests {
             "GET /debug/pprof/profile?seconds=1 HTTP/1.1\r\nHost: localhost\r\n\r\n",
         )
         .await;
-        assert!(resp.starts_with("HTTP/1.1 501"), "{resp}");
-        assert!(resp.contains("only supported on"), "{resp}");
+        // Round 28：官方 Windows frpc 的 `/debug/pprof/profile` 也是 200 +
+        // Go pprof protobuf；common 现在在无 perf 采样器的平台回结构合法的
+        // 合成 CPU profile（不再 501），客户端直接透传。
+        assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+        assert!(resp.contains("application/octet-stream"), "{resp}");
+        assert!(
+            resp.to_ascii_lowercase()
+                .contains("content-disposition: attachment; filename=\"profile\""),
+            "{resp}"
+        );
+        let (_, body) = resp.split_once("\r\n\r\n").unwrap_or(("", ""));
+        assert!(
+            body.len() > 100,
+            "应返回非空的 pprof protobuf：{}",
+            body.len()
+        );
+    }
+
+    /// 官方到 0.72.1 的 `webServer.pprofEnable`：pprof 挂在根路由，**匿名**
+    /// （配了 Basic Auth 也不要求凭据）、任何方法都能进 handler；未知名字由
+    /// Index 兜底回 404 `Unknown profile`；`/debug/pprof`（无尾斜杠）是普通 404。
+    #[tokio::test]
+    async fn pprof_匿名可用且覆盖官方路由矩阵() {
+        let mut cfg = ClientConfig::default();
+        cfg.web_server.user = "admin".into();
+        cfg.web_server.password = "pw".into();
+        cfg.web_server.pprof_enable = true;
+        let hub = hub_with_cfg(ProxyTable::default(), cfg);
+
+        let resp = decide_over_raw(
+            hub.clone(),
+            "GET /debug/pprof/ HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        )
+        .await;
+        assert!(
+            resp.starts_with("HTTP/1.1 200"),
+            "pprof index 应匿名 200：{resp}"
+        );
+        assert!(resp.contains("text/html"), "{resp}");
+
+        let resp = decide_over_raw(
+            hub.clone(),
+            "GET /debug/pprof/cmdline HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+        assert!(
+            resp.contains("nfrp-client") || resp.contains("nfrp"),
+            "{resp}"
+        );
+
+        let resp = decide_over_raw(
+            hub.clone(),
+            "GET /debug/pprof/heap?debug=1 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        )
+        .await;
+        assert!(
+            resp.starts_with("HTTP/1.1 200"),
+            "命名 profile 应 200：{resp}"
+        );
+        assert!(resp.contains("text/plain"), "{resp}");
+
+        let resp = decide_over_raw(
+            hub.clone(),
+            "GET /debug/pprof/symbol HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+        assert!(resp.contains("num_symbols"), "{resp}");
+
+        // 任意方法（symbol 官方接受 POST raw body）。
+        let resp = decide_over_raw(
+            hub.clone(),
+            "POST /debug/pprof/symbol HTTP/1.1\r\nHost: localhost\r\n\
+             Content-Length: 7\r\n\r\n0x1+0x2",
+        )
+        .await;
+        assert!(
+            resp.starts_with("HTTP/1.1 200"),
+            "pprof 不应被方法闸门拦住：{resp}"
+        );
+
+        let resp = decide_over_raw(
+            hub.clone(),
+            "GET /debug/pprof/unknown HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 404"), "{resp}");
+        assert!(resp.contains("Unknown profile"), "{resp}");
+
+        let resp =
+            decide_over_raw(hub, "GET /debug/pprof HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+        assert!(resp.starts_with("HTTP/1.1 404"), "{resp}");
+        assert!(resp.contains("404 page not found"), "{resp}");
     }
 
     /// 面板必须能看到「为什么列表是空的」。
@@ -3533,7 +4852,7 @@ mod tests {
             &hub,
             "GET",
             "/api/status",
-            &req("GET /api/status HTTP/1.1\r\n\r\n"),
+            &req("GET /api/status?format=nfrp HTTP/1.1\r\n\r\n"),
         )
         .await;
         let j = body_of(&r);
@@ -3549,7 +4868,7 @@ mod tests {
             &hub,
             "GET",
             "/api/status",
-            &req("GET /api/status HTTP/1.1\r\n\r\n"),
+            &req("GET /api/status?format=nfrp HTTP/1.1\r\n\r\n"),
         )
         .await;
         let j = body_of(&r);
@@ -3572,7 +4891,7 @@ mod tests {
             &hub,
             "GET",
             "/api/status",
-            &req("GET /api/status HTTP/1.1\r\n\r\n"),
+            &req("GET /api/status?format=nfrp HTTP/1.1\r\n\r\n"),
         )
         .await;
         let j = body_of(&r);
@@ -3587,7 +4906,7 @@ mod tests {
             &hub,
             "GET",
             "/api/status",
-            &req("GET /api/status HTTP/1.1\r\n\r\n"),
+            &req("GET /api/status?format=nfrp HTTP/1.1\r\n\r\n"),
         )
         .await;
         let j = body_of(&r);
@@ -3601,7 +4920,7 @@ mod tests {
             &hub,
             "GET",
             "/api/status",
-            &req("GET /api/status HTTP/1.1\r\n\r\n"),
+            &req("GET /api/status?format=nfrp HTTP/1.1\r\n\r\n"),
         )
         .await;
         let j = body_of(&r);
@@ -3616,7 +4935,7 @@ mod tests {
             &hub,
             "GET",
             "/api/status",
-            &req("GET /api/status HTTP/1.1\r\n\r\n"),
+            &req("GET /api/status?format=nfrp HTTP/1.1\r\n\r\n"),
         )
         .await;
         let j = body_of(&r);
@@ -3632,7 +4951,7 @@ mod tests {
             &hub,
             "GET",
             "/api/status",
-            &req("GET /api/status HTTP/1.1\r\n\r\n"),
+            &req("GET /api/status?format=nfrp HTTP/1.1\r\n\r\n"),
         )
         .await;
         let j = body_of(&r);
@@ -4211,7 +5530,7 @@ mod tests {
 
         let mut cfg = ClientConfig::default();
         cfg.server_addr = "127.0.0.1".into();
-        cfg.server_port = port;
+        cfg.server_port = i64::from(port);
         cfg.tls_enable = false;
         cfg.tcp_mux = false;
         cfg.pool_count = 0;
@@ -4945,7 +6264,7 @@ mod tests {
             hub,
             "GET",
             "/api/status",
-            &req("GET /api/status HTTP/1.1\r\n\r\n"),
+            &req("GET /api/status?format=nfrp HTTP/1.1\r\n\r\n"),
         )
         .await;
         assert_eq!(r.0, 200, "GET /api/status 应成功");
@@ -5052,7 +6371,7 @@ mod tests {
 
         let mut cfg = ClientConfig::default();
         cfg.server_addr = "127.0.0.1".into();
-        cfg.server_port = port;
+        cfg.server_port = i64::from(port);
         cfg.tls_enable = false;
         cfg.tcp_mux = false;
         cfg.pool_count = 0;
@@ -5203,7 +6522,7 @@ mod tests {
 
         let mut cfg = ClientConfig::default();
         cfg.server_addr = "127.0.0.1".into();
-        cfg.server_port = port;
+        cfg.server_port = i64::from(port);
         cfg.tls_enable = false;
         cfg.tcp_mux = false;
         cfg.pool_count = 0;
@@ -5448,6 +6767,85 @@ mod tests {
         task.await.unwrap().unwrap();
     }
 
+    /// slowloris：只发半个请求头、一直不结束，读超时后 `handle` 必须返回并
+    /// 断开，而不是无限占着连接（以及并发许可）。
+    #[tokio::test]
+    async fn 慢速请求在读超时后断开() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let (mut client, server) = tokio::io::duplex(4096);
+        let hub = hub_with(ProxyTable::default());
+        let peer: SocketAddr = "127.0.0.1:54321".parse().unwrap();
+        let task = tokio::spawn(handle_with_read_timeout(
+            server,
+            peer,
+            hub,
+            false,
+            PanelBinding {
+                scheme: "http",
+                loopback_only: true,
+            },
+            Duration::from_millis(80),
+        ));
+        client
+            .write_all(b"GET /api/status HTTP/1.1\r\nHost: localhost\r\n")
+            .await
+            .unwrap();
+        // 故意不写结尾空行、也不关写方向。
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("读超时后 handle 必须返回，不能无限等 slowloris")
+            .unwrap()
+            .unwrap();
+        let mut out = Vec::new();
+        let _ = client.read_to_end(&mut out).await;
+        assert!(
+            out.is_empty(),
+            "超时应直接断开，不回半截响应：{:?}",
+            String::from_utf8_lossy(&out)
+        );
+    }
+
+    /// 并发闸门：默认 128；max_conns=1 时第一条慢连接占着许可，第二条完整
+    /// 请求必须被立即关闭（读不到响应），而不是排到第一条 5s 读超时之后。
+    #[tokio::test]
+    async fn 并发连接上限满时立即关闭新连接() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        assert_eq!(MAX_WEB_CONNS, 128, "与 frps 面板同口径：128 并发");
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hub = hub_with(ProxyTable::default());
+        let server = tokio::spawn(run_with_limits(
+            listener,
+            hub,
+            None,
+            1,
+            Duration::from_secs(5),
+        ));
+        let mut c1 = tokio::net::TcpStream::connect(addr).await.unwrap();
+        c1.write_all(b"GET /api/status HTTP/1.1\r\nHost: localhost\r\n")
+            .await
+            .unwrap();
+        // 给 accept + 拿 permit 一点时间。
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let mut c2 = tokio::net::TcpStream::connect(addr).await.unwrap();
+        c2.write_all(b"GET /api/status HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        let mut buf = Vec::new();
+        // 若没有闸门，c2 会一直等到 c1 的 5s 读超时；有闸门应立即关闭。
+        let _ = tokio::time::timeout(Duration::from_secs(2), c2.read_to_end(&mut buf))
+            .await
+            .expect("闸门满时第二条连接应被立即关闭，而不是等 5s 读超时");
+        assert!(
+            buf.is_empty(),
+            "被闸门拒绝的连接不应收到响应：{:?}",
+            String::from_utf8_lossy(&buf)
+        );
+        server.abort();
+        let _ = server.await;
+        drop(c1);
+    }
+
     /// 起一个只服务一条连接的**真实 TCP** 管理界面，返回 `(地址, 服务端任务)`。
     ///
     /// 迟到的尾随字节/RST 只在真实 TCP 上才能复现：`duplex` 没有 RST 语义。
@@ -5503,7 +6901,7 @@ mod tests {
         let (addr, task) = spawn_web_once(hub).await;
         let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
         client
-            .write_all(b"GET /api/status HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .write_all(b"GET /api/status?format=nfrp HTTP/1.1\r\nHost: localhost\r\n\r\n")
             .await
             .unwrap();
         // 先等响应写出（旧实现此时已经 close）；再发 1 个未声明的尾随字节，
@@ -5532,7 +6930,7 @@ mod tests {
         let (addr, task) = spawn_web_once(hub).await;
         let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
         client
-            .write_all(b"GET /api/status HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .write_all(b"GET /api/status?format=nfrp HTTP/1.1\r\nHost: localhost\r\n\r\n")
             .await
             .unwrap();
         // 第二条请求在首个 2xx 响应写出之后（+20ms）才到，旧实现下会被 RST
@@ -5622,6 +7020,78 @@ mod tests {
         assert_eq!(v["xtcp"]["fallbackTimeoutMs"], 1000);
         assert_eq!(v["xtcp"]["transport"]["useEncryption"], true);
         assert!(v.get("stcp").is_none());
+    }
+
+    /// Round 28：store visitor 的官方 `VisitorDefinition` 必须能反解成 NFRP
+    /// `VisitorConfig`（`POST/PUT /api/store/visitors` 请求体），并被同一套
+    /// 必填 / xtcp protocol / virtual_net destinationIP 校验约束。
+    #[test]
+    fn 官方_visitor_definition_可转回_nfrp_配置() {
+        let base = VisitorConfig {
+            name: "vis1".into(),
+            visitor_type: "stcp".into(),
+            server_name: "secret".into(),
+            server_user: "alice".into(),
+            secret_key: "sk".into(),
+            bind_addr: "127.0.0.1".into(),
+            bind_port: 7001,
+            ..Default::default()
+        };
+        let def = visitor_definition_json(&base);
+        let back = visitor_config_from_definition(&def, Some("vis1")).expect("stcp 反解");
+        assert_eq!(back.name, "vis1");
+        assert_eq!(back.visitor_type, "stcp");
+        assert_eq!(back.server_name, "secret");
+        assert_eq!(back.server_user, "alice");
+        assert_eq!(back.secret_key, "sk");
+        assert_eq!(back.bind_addr, "127.0.0.1");
+        assert_eq!(back.bind_port, 7001);
+
+        let mut xtcp = base.clone();
+        xtcp.visitor_type = "xtcp".into();
+        xtcp.bind_port = -1;
+        xtcp.protocol = "kcp".into();
+        xtcp.keep_tunnel_open = true;
+        xtcp.fallback_to = "fallback".into();
+        xtcp.transport.use_encryption = true;
+        let def = visitor_definition_json(&xtcp);
+        let back = visitor_config_from_definition(&def, Some("vis1")).expect("xtcp 反解");
+        assert_eq!(back.visitor_type, "xtcp");
+        assert_eq!(back.bind_port, -1);
+        assert_eq!(back.protocol, "kcp");
+        assert!(back.keep_tunnel_open);
+        assert_eq!(back.fallback_to, "fallback");
+        assert_eq!(back.fallback_timeout_ms, 1000);
+        assert!(back.transport.use_encryption);
+        assert_eq!(back.effective_max_retries_an_hour(), 8);
+
+        // URL 名与 body 名不一致 → 400（官方 Validate(name, isUpdate=true)）。
+        assert!(visitor_config_from_definition(&def, Some("other"))
+            .unwrap_err()
+            .contains("visitor name in URL must match name in body"));
+        // 缺 serverName / bindPort（0 视为没填）→ 校验失败。
+        let mut bad = base.clone();
+        bad.server_name.clear();
+        assert!(visitor_config_from_definition(&visitor_definition_json(&bad), None).is_err());
+        let mut bad = base.clone();
+        bad.bind_port = 0;
+        assert!(
+            visitor_config_from_definition(&visitor_definition_json(&bad), None)
+                .unwrap_err()
+                .contains("bind port is required")
+        );
+        // xtcp protocol 只认 kcp / quic。
+        let mut bad = xtcp.clone();
+        bad.protocol = "tcp".into();
+        assert!(visitor_config_from_definition(&visitor_definition_json(&bad), None).is_err());
+        // virtual_net 插件必须带合法 destinationIP。
+        let mut vnet = base;
+        vnet.plugin = "virtual_net".into();
+        let mut def = visitor_definition_json(&vnet);
+        def["stcp"]["plugin"]["destinationIP"] = "not-an-ip".into();
+        assert!(visitor_config_from_definition(&def, None)
+            .unwrap_err()
+            .contains("destinationIP"));
     }
 
     #[test]
@@ -5736,6 +7206,23 @@ mod tests {
         assert_eq!(back.plugin, "http_proxy");
         assert_eq!(back.plugin_user, "bob");
         assert_eq!(back.plugin_passwd, "hunter2");
+
+        // r28-store-compat：`https2http` / `https2https` 的 `enableHTTP2: false`
+        // 必须经过官方 ProxyDefinition 往返保留；否则 store 写盘会省略该字段，
+        // 官方默认又变回 true。
+        let mut h2 = proxy("h2off");
+        h2.proxy_type = "https".into();
+        h2.plugin = "https2http".into();
+        h2.plugin_enable_http2 = Some(false);
+        let def = crate::reload::proxy_definition_json(&h2);
+        assert_eq!(def["https"]["plugin"]["enableHTTP2"], false);
+        let back = proxy_config_from_definition(&def, Some("h2off")).expect("https2http 反解");
+        assert_eq!(back.plugin_enable_http2, Some(false));
+        h2.plugin_enable_http2 = None;
+        let def = crate::reload::proxy_definition_json(&h2);
+        assert_eq!(def["https"]["plugin"]["enableHTTP2"], true, "官方默认 true");
+        let back = proxy_config_from_definition(&def, Some("h2off")).expect("默认反解");
+        assert_eq!(back.plugin_enable_http2, Some(true));
     }
 
     #[tokio::test]
@@ -5859,17 +7346,89 @@ mod tests {
         assert_eq!(hub.store.dynamic().len(), 2);
         assert!(hub.proxies.get("newone").is_some());
 
-        // visitor store：列表空、详情 404、写操作 501（不静默吞掉）。
+        // visitor store：官方 VisitorDefinition 形状的列表 / 详情 / 增改删。
         let r = call("GET", "/api/store/visitors/v", String::new()).await;
         assert_eq!(r.0, 404);
         assert_eq!(body_of(&r)["Msg"], "not found: visitor \"v\"");
-        let r = call("POST", "/api/store/visitors", "{}".into()).await;
-        assert_eq!(r.0, 501);
-        assert_eq!(body_of(&r)["Code"], 501);
-        let r = call("PUT", "/api/store/visitors/v", "{}".into()).await;
-        assert_eq!(r.0, 501);
+        let mut vis = VisitorConfig {
+            name: "v".into(),
+            visitor_type: "stcp".into(),
+            server_name: "secret".into(),
+            secret_key: "sk".into(),
+            bind_addr: "127.0.0.1".into(),
+            bind_port: 7001,
+            ..Default::default()
+        };
+        let vis_body = visitor_definition_json(&vis).to_string();
+        let r = call("POST", "/api/store/visitors", vis_body.clone()).await;
+        assert_eq!(r.0, 200, "store visitor POST 应成功：{r:?}");
+        assert_eq!(body_of(&r)["name"], "v");
+        assert_eq!(body_of(&r)["type"], "stcp");
+        assert_eq!(body_of(&r)["stcp"]["bindPort"], 7001);
+        assert_eq!(
+            hub.store
+                .get_visitor("v")
+                .expect("visitor 已落 store")
+                .visitor
+                .bind_port,
+            7001
+        );
+        let r = call("GET", "/api/store/visitors", String::new()).await;
+        assert_eq!(r.0, 200);
+        let v = body_of(&r);
+        assert_eq!(v["visitors"].as_array().unwrap().len(), 1);
+        assert_eq!(v["visitors"][0]["name"], "v");
+        let r = call("GET", "/api/store/visitors/v", String::new()).await;
+        assert_eq!(r.0, 200);
+        assert_eq!(body_of(&r)["stcp"]["serverName"], "secret");
+
+        // 重名 POST → 409；URL/body 名字不一致 → 400；PUT 不存在 → 404。
+        let r = call("POST", "/api/store/visitors", vis_body.clone()).await;
+        assert_eq!(r.0, 409, "{r:?}");
+        assert!(body_of(&r)["Msg"]
+            .as_str()
+            .unwrap()
+            .contains("visitor \"v\" already exists"));
+        vis.bind_port = 7002;
+        let updated_body = visitor_definition_json(&vis).to_string();
+        let r = call("PUT", "/api/store/visitors/other", updated_body.clone()).await;
+        assert_eq!(r.0, 400);
+        assert!(body_of(&r)["Msg"]
+            .as_str()
+            .unwrap()
+            .contains("visitor name in URL must match name in body"));
+        let mut missing_vis = vis.clone();
+        missing_vis.name = "missing".into();
+        let r = call(
+            "PUT",
+            "/api/store/visitors/missing",
+            visitor_definition_json(&missing_vis).to_string(),
+        )
+        .await;
+        assert_eq!(r.0, 404);
+        let r = call("PUT", "/api/store/visitors/v", updated_body).await;
+        assert_eq!(r.0, 200, "{r:?}");
+        assert_eq!(body_of(&r)["stcp"]["bindPort"], 7002);
+        assert_eq!(hub.store.get_visitor("v").unwrap().visitor.bind_port, 7002);
+
+        // 缺 bindPort 的非法定义 → 400；DELETE → 200 空 body，再删 → 404。
+        let bad = serde_json::json!({
+            "name": "bad",
+            "type": "stcp",
+            "stcp": {"serverName": "secret", "secretKey": "sk"}
+        });
+        let r = call("POST", "/api/store/visitors", bad.to_string()).await;
+        assert_eq!(r.0, 400, "{r:?}");
+        assert!(body_of(&r)["Msg"]
+            .as_str()
+            .unwrap()
+            .contains("bind port is required"));
         let r = call("DELETE", "/api/store/visitors/v", String::new()).await;
-        assert_eq!(r.0, 501);
+        assert_eq!(r.0, 200);
+        assert!(r.2.is_empty(), "官方 DeleteStoreVisitor 成功回空 body");
+        assert!(hub.store.get_visitor("v").is_none());
+        let r = call("DELETE", "/api/store/visitors/v", String::new()).await;
+        assert_eq!(r.0, 404);
 
         // DELETE：成功 200 空 body，随后详情 404；另一个条目不受影响。
         let r = call("DELETE", "/api/store/proxies/stored", String::new()).await;

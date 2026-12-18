@@ -194,10 +194,10 @@ impl ServerLink {
         let mux = if quic.is_none() && cfg.tcp_mux {
             let stream = raw_connect(&cfg).await?;
             // yamux 保活：
-            // 0 = 关闭看门狗（None），默认 30 秒。
+            // 0 / 官方允许的负数 = 关闭看门狗（None），默认 30 秒。
             Some(MuxSession::new(
                 stream,
-                MuxKeepalive::from_secs(cfg.tcp_mux_keepalive_interval),
+                MuxKeepalive::from_secs(cfg.tcp_mux_keepalive_interval.max(0) as u64),
             ))
         } else {
             None
@@ -615,7 +615,7 @@ mod tests {
         let held = tokio::net::UdpSocket::bind("127.0.0.1:0")
             .await
             .expect("绑定 UDP 黑洞");
-        cfg.server_port = held.local_addr().expect("黑洞地址").port();
+        cfg.server_port = i64::from(held.local_addr().expect("黑洞地址").port());
         let addr = quic_server_addr(&cfg).await.expect("解析本地 QUIC 地址");
         let server_name = tls_server_name_for_connect(&cfg);
         let tls_cfg = frp::tls::client_tls_config_from_options(&frp::tls::ClientTlsOptions {

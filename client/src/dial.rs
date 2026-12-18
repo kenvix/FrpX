@@ -61,9 +61,11 @@ pub(crate) fn quic_transport_options(
     cfg: &ClientConfig,
 ) -> nfrp_common::frp::quic::QuicTransportOptions {
     nfrp_common::frp::quic::QuicTransportOptions::from_secs(
-        cfg.quic_keepalive_period,
-        cfg.quic_max_idle_timeout,
-        cfg.quic_max_incoming_streams,
+        // 官方 QUICOptions 三个字段是 Go int（verify 接受负值）；NFRP 对
+        // `<= 0` 统一当"未设置"回落默认（from_secs 的 0 语义）。
+        cfg.quic_keepalive_period.max(0) as u64,
+        cfg.quic_max_idle_timeout.max(0) as u64,
+        cfg.quic_max_incoming_streams.max(0) as u64,
     )
 }
 
@@ -97,12 +99,20 @@ fn dial_budget(total: Duration) -> Duration {
     total - HANDSHAKE_RESERVE.min(total / 2)
 }
 
-/// 由配置算出整组地址共享的拨号 deadline；`0` 表示不设超时（官方/项目约定）。
+/// 由配置算出整组地址共享的拨号 deadline。
+///
+/// * `0` = 不设超时（NFRP 既有约定；官方把 0 折算成默认 10 秒）；
+/// * 负值 = 立即到期 —— 与官方 `int64 dialServerTimeout` 经
+///   `libnet.WithTimeout(负数)` 交给 Go `net.Dialer` 的语义一致：deadline
+///   立刻过期，拨号马上报 `i/o timeout`（官方实测 `-1` 不建连、直接失败）；
+/// * 正值 = 正常预算（预留 TLS / 登录握手那部分）。
 fn dial_deadline(cfg: &ClientConfig) -> Option<Instant> {
     if cfg.dial_server_timeout == 0 {
         None
+    } else if cfg.dial_server_timeout < 0 {
+        Some(Instant::now())
     } else {
-        Some(Instant::now() + dial_budget(Duration::from_secs(cfg.dial_server_timeout)))
+        Some(Instant::now() + dial_budget(Duration::from_secs(cfg.dial_server_timeout as u64)))
     }
 }
 
@@ -159,8 +169,10 @@ async fn dial_server(cfg: &ClientConfig, addr: std::net::SocketAddr) -> Result<T
     // TCP keepalive：官方挂在拨号器
     // （`libnet.WithKeepAlive`）上，控制连接与每条新拨的工作连接都过这里，
     // 所以放在 `dial_server` 出口处一次覆盖。`0` = 不打开（项目约定）。
+    // 官方字段是 `int64`，负数 = 关闭（Go `net.Dialer.KeepAlive < 0`）；
+    // NFRP 只对 `> 0` 打开，0 与负数都保持内核默认（不显式开）。
     if cfg.dial_server_keepalive > 0 {
-        if let Err(e) = util::set_tcp_keepalive(&stream, cfg.dial_server_keepalive) {
+        if let Err(e) = util::set_tcp_keepalive(&stream, cfg.dial_server_keepalive as u64) {
             warn!(
                 "设置 TCP keepalive 失败（dialServerKeepalive = {} 秒）：{e}",
                 cfg.dial_server_keepalive
@@ -180,7 +192,7 @@ async fn dial_server(cfg: &ClientConfig, addr: std::net::SocketAddr) -> Result<T
 async fn dial_any<F, Fut>(
     addrs: Vec<std::net::SocketAddr>,
     deadline: Option<Instant>,
-    dial_server_timeout: u64,
+    dial_server_timeout: i64,
     dial: F,
 ) -> Result<TcpStream>
 where
@@ -350,7 +362,7 @@ fn redact_proxy(url: &str) -> String {
 /// 它既是 `Host` 头，也是默认 `Origin` 的 authority。官方 frps v0.72.1 的
 /// `x/net/websocket.Handler` 要求 `Origin` 非空（缺了直接 403）；这里必须和官方
 /// 一样带端口，`http://<authority>` 才是合法的 Origin。
-fn ws_host_authority(host: &str, port: u16) -> String {
+fn ws_host_authority(host: &str, port: i64) -> String {
     // 裸 / 方括号 / 带 `%zone` 的 IPv6 都先规范成无括号无 zone 的地址：
     // Host 与 `Origin` 里的 IPv6 字面量必须加方括号，而 `%zone` 只对本地
     // socket 选接口有意义（Go `url.ParseRequestURI` 也不认 `Host` 里的裸 zone）。
@@ -420,12 +432,100 @@ pub(crate) fn tls_server_name_for_connect(cfg: &ClientConfig) -> &str {
     tls::normalize_server_name(raw)
 }
 
+/// 由配置构造客户端 TLS 选项，并输出与证书校验相关的告警 / 日志。
+///
+/// 返回值第一项是 `tls_on`：KCP / TCP 由 `transport.tls.enable` 决定；
+/// `wss` / `http-upgrade-tls` 强制开启。KCP、TCP、WebSocket、HTTP Upgrade
+/// 共用同一份选项，避免某条传输忘记套 TLS（KCP 曾因此与官方默认 TLS 不兼容）。
+fn client_tls_options(cfg: &ClientConfig) -> (bool, tls::ClientTlsOptions<'_>) {
+    let name = tls_server_name_for_connect(cfg);
+    // `wss` / `http-upgrade-tls` 自带 TLS，不用再写一遍 `transport.tls.enable`；
+    // 明文 `websocket` / `http-upgrade` / `kcp` / `tcp` 跟随 `transport.tls.enable`。
+    let tls_on = cfg.tls_enable || cfg.websocket_tls() || cfg.http_upgrade_tls();
+
+    // **`verifyServerCert = true`
+    //    但 TLS 没开时必须显著告警** —— 否则这是"安全配置静默失效"。
+    //
+    // `tls::connect_client` 第一件事是 `if !enable { return Ok(Box::pin(stream)); }`
+    // —— `verify` 参数在 `enable == false` 时被完全忽略。用户配了
+    // `verifyServerCert = true` 却以为既加密又校验时，实际两个都没有。
+    // 官方 0.72.1：只要 `useSystemCa` 或 `trustedCaFile` 有配置就校验对端证书；
+    // 旧的 NFRp `verifyServerCert` 也仍然生效。默认全关 ⇒ 与官方一致不校验。
+    let verify_tls = cfg.tls_verify_server_cert
+        || cfg.tls_use_system_ca
+        || !cfg.tls_trusted_ca_file.trim().is_empty();
+    if verify_tls && !tls_on {
+        warn!(
+            "配置了证书校验（verifyServerCert / useSystemCa / trustedCaFile），但 **TLS 没有开启** —— \
+             证书校验**不会生效**，且链路是**明文**：\
+             登录凭据（privilege_key）可被链路上任何人嗅探并重放。\
+             请同时配上 TLS：`[transport.tls] enable = true`（或 `tls_enable = true`）。"
+        );
+    }
+    if verify_tls && tls_on {
+        info!(
+            server_name = %name,
+            use_system_ca = cfg.tls_use_system_ca,
+            trusted_ca = %if cfg.tls_trusted_ca_file.is_empty() {
+                if cfg.tls_use_system_ca {
+                    "（未配 trustedCaFile，只用系统根证书）".to_string()
+                } else {
+                    "（未配 trustedCaFile，只用内置根证书）".to_string()
+                }
+            } else {
+                cfg.tls_trusted_ca_file.clone()
+            },
+            "已开启服务端证书校验"
+        );
+    }
+    // 官方 wss 分支没有 CustomTLSHeadByte 钩子：TLS 必须直接以标准
+    // ClientHello(0x16) 开始；即使 transport.tls 里显式写了
+    // disableCustomTLSFirstByte=false，wss 也不发 0x17。
+    //
+    // 明文 `websocket`（非 wss）则相反：官方 `DialHookWebsocket` 优先级 10、
+    // `WithTLSConfig` 优先级 MaxUint64 → **先明文 WS 握手，再把 TLS 套在 WS
+    // 之上**；CustomTLSHeadByte 钩子也在 WS 之后、TLS 之前（0x17 写在 WS 流里）。
+    // KCP / TCP 则是 0x17（可选）→ TLS 的普通顺序。
+    let disable_custom_first_byte =
+        !cfg.tls_custom_first_byte || cfg.websocket_tls() || cfg.http_upgrade_tls();
+    (
+        tls_on,
+        tls::ClientTlsOptions {
+            enable: tls_on,
+            server_name: name,
+            disable_custom_first_byte,
+            verify: cfg.tls_verify_server_cert,
+            use_system_ca: cfg.tls_use_system_ca,
+            trusted_ca_file: &cfg.tls_trusted_ca_file,
+            client_cert_file: &cfg.tls_cert_file,
+            client_key_file: &cfg.tls_key_file,
+        },
+    )
+}
+
 pub(crate) async fn raw_connect(cfg: &ClientConfig) -> Result<BoxStream> {
-    // KCP 是另一条路：裸 UDP 上的可靠传输，TLS / WebSocket 那几层跟它没关系
+    // 官方 `serverPort` 是 Go `int`：`verify` 接受 -1 / 65536 / 70000，
+    // 直到真正拨号时由 `net.Dial` 报 `dial tcp: address -1: invalid port`。
+    // NFRP 的 `server_port` 也是 i64，这里在运行期（而非反序列化）校验范围，
+    // 报错口径与官方一致属于"拨号失败"（登录循环照常重试）。
+    if !(0..=i64::from(u16::MAX)).contains(&cfg.server_port) {
+        anyhow::bail!(
+            "serverPort = {} 不是合法端口（应在 0..=65535）：无法拨号 {}:{}（官方在拨号时报 invalid port）",
+            cfg.server_port,
+            cfg.server_addr,
+            cfg.server_port
+        );
+    }
+    // 所有传输共用的 TLS 选项（含证书校验告警）。KCP 也要套 TLS：官方 frpc
+    // 在 `transport.tls.enable = true`（默认）时对 KCP 流发 TLS ClientHello。
+    let (tls_on, tls_opts) = client_tls_options(cfg);
+    // KCP 是另一条路：裸 UDP 上的可靠传输，不经代理 / tcpMux；TLS 仍由上面的
+    // 选项决定（与官方 `HandleListener` 的 CheckAndEnableTLS 一致）。
     if is_kcp(&cfg.transport_protocol) {
         #[cfg(feature = "kcp")]
         {
-            return kcp_connect(cfg).await;
+            let stream = kcp_connect(cfg).await?;
+            return tls::connect_client(stream, &tls_opts).await;
         }
         // 没编 kcp 时必须明确报错：静默回落到 TCP 会让"我明明配了 kcp"
         // 变成一个永远查不出来的谜。
@@ -486,16 +586,19 @@ pub(crate) async fn raw_connect(cfg: &ClientConfig) -> Result<BoxStream> {
         } else {
             Some(parse_local_bind(&cfg.connect_server_local_ip)?)
         };
+        // 上面已校验过范围；这里只是把 i64 收窄给只收 u16 的代理拨号 API。
+        let proxy_target_port = cfg.server_port as u16;
         nfrp_common::net_proxy::connect_with_deadline_and_tcp_options(
             &cfg.proxy_url,
             &cfg.server_addr,
-            cfg.server_port,
+            proxy_target_port,
             None,
             &cfg.dns_server,
             dial_by,
             nfrp_common::net_proxy::TcpDialConfig {
                 local_bind,
-                keepalive_secs: cfg.dial_server_keepalive,
+                // 官方负数 = 关闭 keepalive；这里只把 >0 的秒数传下去。
+                keepalive_secs: cfg.dial_server_keepalive.max(0) as u64,
             },
         )
         .await
@@ -505,93 +608,6 @@ pub(crate) async fn raw_connect(cfg: &ClientConfig) -> Result<BoxStream> {
                 redact_proxy(&cfg.proxy_url)
             )
         })?
-    };
-
-    let name = tls_server_name_for_connect(cfg);
-    // `wss` / `http-upgrade-tls` 自带 TLS，不用再写一遍 `transport.tls.enable`；
-    // 明文 `websocket` / `http-upgrade` 仍跟随 `transport.tls.enable`（官方同口径）。
-    let tls_on = cfg.tls_enable || cfg.websocket_tls() || cfg.http_upgrade_tls();
-
-    // **`verifyServerCert = true`
-    //    但 TLS 没开时必须显著告警** —— 否则这是"安全配置静默失效"。
-    //
-    // # 原先为什么危险
-    //
-    // `tls::connect_client`（`common/src/frp/tls.rs:312`）第一件事是
-    // `if !enable { return Ok(Box::pin(stream)); }` ——
-    // **`verify` 参数在 `enable == false` 时被完全忽略**，而原先这里
-    // 只在 `tls_on` 为真时才打印"已开启证书校验"。于是：
-    //
-    // 用户配了 `verifyServerCert = true`，看到配置"校验通过"，
-    // 以为**既加密又校验**；实际**两个都没有**，链路是明文。
-    //
-    // # 实测铁证（`tmp/audit7/b_independent/repro_b2_tls.py`，4/4）
-    //
-    // 抓链路首字节：
-    // * 正确开 TLS ⇒ `17 16 03 01 …`（TLS 记录）✓
-    // * 驼峰 `tlsEnable = true` + `verifyServerCert = true` ⇒ **明文**
-    // * 只写 `verifyServerCert = true` ⇒ **明文**
-    //
-    // 明文里**直接可见凭据**：
-    // ```text
-    // {"version":"0.71.0","hostname":"NUO","os":"windows",
-    //  "privilege_key":"35a8601c28fa58a4fdb819c451100ae6", …}
-    // ```
-    // 而 `privilege_key = md5(token + timestamp)` —— 拿到它**可以直接重放登录**。
-    //
-    // 这一条还叠加了第二个坑：**同一结构体里命名风格混用**
-    //   （`config.rs`）：`tls_verify_server_cert` 的 serde 名是驼峰
-    //   `verifyServerCert`，而 `tls_enable` **没有任何 rename**（只能是
-    //   `tls_enable`）。用户照着驼峰风格写 `tlsEnable = true`，
-    //   **serde 静默丢弃**（不报错）⇒ `tls_enable` 保持 false ⇒ 触发本条。
-    let verify_tls = cfg.tls_verify_server_cert
-        || cfg.tls_use_system_ca
-        || !cfg.tls_trusted_ca_file.trim().is_empty();
-    if verify_tls && !tls_on {
-        warn!(
-            "配置了证书校验（verifyServerCert / useSystemCa / trustedCaFile），但 **TLS 没有开启** —— \
-             证书校验**不会生效**，且链路是**明文**：\
-             登录凭据（privilege_key）可被链路上任何人嗅探并重放。\
-             请同时配上 TLS：`[transport.tls] enable = true`（或 `tls_enable = true`）。"
-        );
-    }
-
-    // 官方 0.72.1：只要 `useSystemCa` 或 `trustedCaFile` 有配置就校验对端证书；
-    // 旧的 NFRp `verifyServerCert` 也仍然生效。默认全关 ⇒ 与官方一致不校验。
-    if verify_tls && tls_on {
-        info!(
-            server_name = %name,
-            use_system_ca = cfg.tls_use_system_ca,
-            trusted_ca = %if cfg.tls_trusted_ca_file.is_empty() {
-                if cfg.tls_use_system_ca {
-                    "（未配 trustedCaFile，只用系统根证书）".to_string()
-                } else {
-                    "（未配 trustedCaFile，只用内置根证书）".to_string()
-                }
-            } else {
-                cfg.tls_trusted_ca_file.clone()
-            },
-            "已开启服务端证书校验"
-        );
-    }
-    // 官方 wss 分支没有 CustomTLSHeadByte 钩子：TLS 必须直接以标准
-    // ClientHello(0x16) 开始；即使 transport.tls 里显式写了
-    // disableCustomTLSFirstByte=false，wss 也不发 0x17。
-    //
-    // 明文 `websocket`（非 wss）则相反：官方 `DialHookWebsocket` 优先级 10、
-    // `WithTLSConfig` 优先级 MaxUint64 → **先明文 WS 握手，再把 TLS 套在 WS
-    // 之上**；CustomTLSHeadByte 钩子也在 WS 之后、TLS 之前（0x17 写在 WS 流里）。
-    let disable_custom_first_byte =
-        !cfg.tls_custom_first_byte || cfg.websocket_tls() || cfg.http_upgrade_tls();
-    let tls_opts = tls::ClientTlsOptions {
-        enable: tls_on,
-        server_name: name,
-        disable_custom_first_byte,
-        verify: cfg.tls_verify_server_cert,
-        use_system_ca: cfg.tls_use_system_ca,
-        trusted_ca_file: &cfg.tls_trusted_ca_file,
-        client_cert_file: &cfg.tls_cert_file,
-        client_key_file: &cfg.tls_key_file,
     };
 
     if cfg.websocket_enabled() {
@@ -956,6 +972,81 @@ mod tests {
         check_budget(&cfg, "dialServerTimeout=0（登录阶段按 10 秒兜底）");
     }
 
+    /// 官方 `dialServerTimeout` 是 `int64`：`-1` 在 `verify` 通过，运行期
+    /// Go `net.Dialer{Timeout: -1s}` 的 deadline 立即过期 → 不建连、立刻
+    /// `i/o timeout`（实测官方 0 个连接被 accept）。NFRP 用同一个口径：
+    /// `dial_deadline` 返回已到期的 deadline，`dial_any` 不再等满默认预算。
+    #[test]
+    fn negative_dial_server_timeout_is_immediately_expired() {
+        let cfg = ClientConfig {
+            dial_server_timeout: -1,
+            ..Default::default()
+        };
+        let deadline = dial_deadline(&cfg).expect("负值应当有 deadline（立即到期）");
+        assert!(
+            deadline <= Instant::now(),
+            "负的 dialServerTimeout 必须立刻到期，实际 deadline 在未来"
+        );
+        // 0 仍保持 NFRP 的“不设超时”约定。
+        let cfg_zero = ClientConfig {
+            dial_server_timeout: 0,
+            ..Default::default()
+        };
+        assert!(dial_deadline(&cfg_zero).is_none());
+    }
+
+    #[tokio::test]
+    async fn negative_dial_server_timeout_fails_before_connecting() {
+        // 127.0.0.1:1 上没有监听；但即使有，负 timeout 也应当以超时失败。
+        let cfg = ClientConfig {
+            server_addr: "127.0.0.1".into(),
+            server_port: 1,
+            dial_server_timeout: -1,
+            tls_enable: false,
+            ..Default::default()
+        };
+        let started = Instant::now();
+        let err = tokio::time::timeout(TEST_GUARD, raw_connect(&cfg))
+            .await
+            .expect("负 timeout 不应卡住")
+            .err()
+            .expect("负 dialServerTimeout 应立即拨号失败");
+        let chain = format!("{err:#}");
+        assert!(
+            chain.contains("dialServerTimeout = -1"),
+            "错误应说明是 dialServerTimeout 立即超时：{chain}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "负 timeout 不应等完默认预算"
+        );
+    }
+
+    /// 官方 `serverPort` 是 Go `int`：`-1` / `65536` / `70000` 通过 `verify`，
+    /// 直到 `net.Dial` 才报 `invalid port`。NFRP 解析期接受 i64，运行期在
+    /// `raw_connect` 开头校验范围（与官方同属“拨号失败”，不是解析失败）。
+    #[tokio::test]
+    async fn out_of_range_server_port_fails_at_dial_time() {
+        for port in [-1i64, 65536, 70000] {
+            let cfg = ClientConfig {
+                server_addr: "127.0.0.1".into(),
+                server_port: port,
+                dial_server_timeout: 2,
+                tls_enable: false,
+                ..Default::default()
+            };
+            let err = raw_connect(&cfg)
+                .await
+                .err()
+                .expect("越界 serverPort 应在拨号期失败")
+                .to_string();
+            assert!(
+                err.contains("serverPort") && err.contains("invalid port"),
+                "serverPort={port} 的报错应说明端口无效：{err}"
+            );
+        }
+    }
+
     /// 黑洞首地址 + 可达第二地址：首地址永远不返回时，第二个必须及时被
     /// 尝试并成功（旧实现里每个地址各领一份完整 dialServerTimeout，首地址
     /// 就把登录预算吃光了）。
@@ -1135,7 +1226,7 @@ mod tests {
         let (dns_addr, seen) = spawn_custom_multi_record_dns().await;
         let cfg = ClientConfig {
             server_addr: "multi-dns.test".into(),
-            server_port: live.port(),
+            server_port: i64::from(live.port()),
             dns_server: dns_addr.to_string(),
             dial_server_timeout: 20,
             tls_enable: false,
@@ -1411,7 +1502,7 @@ mod tests {
 
         let cfg = ClientConfig {
             server_addr: "127.0.0.1".into(),
-            server_port: port,
+            server_port: i64::from(port),
             tls_enable: false,
             transport_protocol: "http-upgrade".into(),
             http_upgrade: http_upgrade::HttpUpgradeConfig {
@@ -1484,7 +1575,7 @@ mod tests {
 
             let cfg = ClientConfig {
                 server_addr: "127.0.0.1".into(),
-                server_port: addr.port(),
+                server_port: i64::from(addr.port()),
                 tls_enable,
                 transport_protocol: protocol.into(),
                 http_upgrade: http_upgrade::HttpUpgradeConfig {

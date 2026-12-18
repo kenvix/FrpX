@@ -22,6 +22,7 @@
 //! * `https`：TLS ClientHello 的 SNI 嗅探与原样透传；
 //! * `tcpmux`：共享端口上的 HTTP `CONNECT` 复用；
 //! * `http`：HTTP 报文解析、Basic Auth、请求 / 响应转发；
+//! * `h2c`：明文 HTTP/2（prior knowledge）入口；按流合成 HTTP/1.1 交给 `http`；
 //! * `conn`：工作连接包装、字节计数、连接计数守卫、`canonical_host`。
 //!
 //! 职责：只做模块声明与公开路径的再导出（`pub use`），不承载业务逻辑。
@@ -36,6 +37,7 @@
 //! `pub(super)` / `pub(crate)`，不新增 `pub` 项。
 
 mod conn;
+mod h2c;
 mod http;
 mod https;
 mod listen;
@@ -45,7 +47,7 @@ mod tcpmux;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use http::handle_http;
+pub(crate) use http::{handle_http, handle_http_prefilled, parse_upstream_head};
 pub(crate) use listen::serve_conn;
 pub use listen::{bind, run_vhost, VhostOpts};
 pub use router::{VhostKind, VhostReclaimProbe, VhostRoute, VhostTable};

@@ -35,6 +35,7 @@ use crate::{
     registry::{ClientGuard, Registry},
 };
 
+use super::conn::SessionLoginGate;
 #[cfg(test)]
 use super::register::register_proxy;
 use super::register::{
@@ -358,9 +359,10 @@ fn fit_server_cmd(mut cmd: ServerCmd, limit: usize) -> Option<ServerCmd> {
 // 控制连接
 // ---------------------------------------------------------------------------
 
-#[allow(clippy::too_many_arguments)]
+// 测试 / 直接调用方仍走这个兼容入口；生产路径（conn.rs）走 `handle_control_with_gate`。
+#[allow(clippy::too_many_arguments, dead_code)]
 pub(super) async fn handle_control(
-    mut conn: FrpConn,
+    conn: FrpConn,
     login: Login,
     run_id: String,
     udp_binary: bool,
@@ -372,12 +374,62 @@ pub(super) async fn handle_control(
     registry: Arc<Registry>,
     oidc_binding: Option<PendingSubjectBinding>,
 ) -> Result<()> {
+    handle_control_with_gate(
+        conn,
+        login,
+        run_id,
+        udp_binary,
+        caps,
+        wire_version,
+        peer,
+        role,
+        cfg,
+        registry,
+        oidc_binding,
+        None,
+    )
+    .await
+}
+
+/// [`handle_control`] + `session_gate`：在 `Registry::insert` / 续传 `reattach`
+/// 成功之后调用 [`SessionLoginGate::note_admitted`]，让登录前闸门只在真正接纳
+/// 之后 commit（Round 28；登记前失败由调用方回滚 provisional）。
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn handle_control_with_gate(
+    mut conn: FrpConn,
+    login: Login,
+    run_id: String,
+    udp_binary: bool,
+    caps: nfrp_common::frp::msg::NfrpCaps,
+    wire_version: nfrp_common::frp::WireVersion,
+    peer: SocketAddr,
+    role: nfrp_common::security::Role,
+    cfg: Arc<ServerConfig>,
+    registry: Arc<Registry>,
+    oidc_binding: Option<PendingSubjectBinding>,
+    session_gate: Option<Arc<SessionLoginGate>>,
+) -> Result<()> {
     let sec = registry.security();
     let client_id = if login.client_id.is_empty() {
         run_id.clone()
     } else {
         login.client_id.clone()
     };
+    // 线上代理名 `{user}.` 命名空间用谁：官方 OIDC 客户端只按自己配置的顶层
+    // `user` 拼全名（常见为空 ⇒ 无前缀），**不认** `LoginResp.user` 回显；NFRP
+    // OIDC 客户端则按服务端回显的 `sub` 拼全名。服务端如果一律拿 subject 补
+    // 前缀，官方 frpc 的 `StartProxy` 会在本地表里找不到 `echo`（只收到
+    // `NewProxyResp.proxy_name = "subject.echo"`），表现为代理 not found、无数据。
+    //
+    // 识别 NFRP 客户端看 `_nfrp`：真实 NFRP 客户端恒带 `work_conn_cred` 能力，
+    // 官方 frpc 从不发这个未知字段。官方 OIDC 客户端用空 `wire_user` 表示
+    // “原样接受客户端发来的线上名”（官方 frpc 已按自己的 user 拼好）。
+    let wire_user =
+        if sec.auth_method() == nfrp_common::security::AuthMethod::Oidc && login.nfrp.is_none() {
+            String::new()
+        } else {
+            login.user.clone()
+        };
     info!(
         client_id = %nfrp_common::util::LogSafe(&client_id), %run_id, os = %login.os, arch = %login.arch,
         wire = %wire_version, "客户端登录成功"
@@ -440,6 +492,7 @@ pub(super) async fn handle_control(
     // 所以补写一次。未启用 RBAC 时 role 是 unrestricted（allow_manage = true），
     // 行为与老版本完全一致。
     fresh_client.set_allow_manage(role.allow_manage);
+    fresh_client.set_wire_user(wire_user.clone());
 
     // ---- NLink v1：协商结果落地 ----
     //
@@ -600,6 +653,9 @@ pub(super) async fn handle_control(
                         // 面板踢出、审计都靠它。
                         sess.client
                             .rebind_control(&run_id, req_tx.clone(), peer.ip());
+                        // 续传也可能来自升级/换配置后的客户端：线上名前缀口径以
+                        // 本次登录为准（NFRP 客户端仍为 subject；官方为原样接受）。
+                        sess.client.set_wire_user(wire_user.clone());
                         registry.reattach(sess.client.clone());
                         // 已经挂回在线表：**立刻**装好 ClientGuard。
                         //
@@ -867,6 +923,13 @@ pub(super) async fn handle_control(
     if let Some(slot) = client_slot {
         client.set_limit_guard(Some(slot));
     }
+    // Round 28：到这里才算真正被 Registry 接纳（fresh insert 成功 / 续传
+    // reattach 完成）；登录前闸门只有此刻才从 provisional 提交为已登录。
+    // 上面的 max_clients 拒绝 / NLink 帧写失败等提前返回都不会走到这里，
+    // 调用方随后以 `finish_control(false)` 回滚 provisional。
+    if let Some(gate) = &session_gate {
+        gate.note_admitted(&run_id);
+    }
     // 登录上报的 `Login.metas` 要留给之后的 `NewWorkConn` / `NewUserConn`
     // 插件 `user_info`。续传命中时也刷新成本次 Login 的值（ClientState 是
     // 复用的旧对象，不能只在首次创建时写）。
@@ -1074,7 +1137,7 @@ pub(super) async fn handle_control(
                 match msg {
                     FrpMessage::NewProxy(mut m) => {
                         // 先归一化线上名，后续的指纹比对 / 回包都用同一个名字。
-                        m.proxy_name = util::canonical_wire_name(&client.user, &m.proxy_name);
+                        m.proxy_name = util::canonical_wire_name(&client.wire_user(), &m.proxy_name);
                         // 可选请求关联 ID：只接受短的 ASCII 标识，避免客户端用超长
                         // ID 把回执帧撑爆（超长 / 非法就当没带，客户端退回按名/FIFO）。
                         if m.request_id.len() > 64
@@ -1202,7 +1265,7 @@ pub(super) async fn handle_control(
                     FrpMessage::CloseProxy(mut m) => {
                         // 归一到线上全名，用于清理 grant / 快照；旧客户端发来的
                         // 原始名也能命中（幂等）。
-                        m.proxy_name = util::canonical_wire_name(&client.user, &m.proxy_name);
+                        m.proxy_name = util::canonical_wire_name(&client.wire_user(), &m.proxy_name);
                         admin_grants.remove(&m.proxy_name);
                         registered_wires.remove(&m.proxy_name);
                         if let Err(e) =
@@ -1342,7 +1405,7 @@ pub(super) async fn handle_control(
                                         None => match parse_previous_proxy(
                                             previous_raw.as_ref(),
                                             &wire_name,
-                                            &client.user,
+                                            &client.wire_user(),
                                             &add_id,
                                         ) {
                                             Some(wire) => {
@@ -1602,7 +1665,7 @@ pub(super) async fn handle_control(
                         // 同一名字旧 grant 一直留到重连。
                         if cmd.op == msg::CMD_REMOVE_PROXY {
                             let wire_name =
-                                util::canonical_wire_name(&client.user, &cmd.proxy_name);
+                                util::canonical_wire_name(&client.wire_user(), &cmd.proxy_name);
                             admin_grants.remove(&wire_name);
                             registered_wires.remove(&wire_name);
                         }
@@ -1632,7 +1695,7 @@ pub(super) async fn handle_control(
                                 // 因此本地名必须取自解析出的 `ProxyConfig.name`，
                                 // 不能用可能为空 / 被旧调用方填错的 `cmd.proxy_name`。
                                 Ok(p) => Some((
-                                    NewProxy::from_config(&p, &client.user),
+                                    NewProxy::from_config(&p, &client.wire_user()),
                                     p.name.clone(),
                                 )),
                                 Err(e) => {
@@ -2168,7 +2231,7 @@ async fn run_new_proxy_plugins(
             return Ok(NewProxyPluginResult::Rejected(reason));
         }
     };
-    m.proxy_name = util::canonical_wire_name(&client.user, &m.proxy_name);
+    m.proxy_name = util::canonical_wire_name(&client.wire_user(), &m.proxy_name);
     Ok(NewProxyPluginResult::Allowed(Box::new(m)))
 }
 
@@ -2599,7 +2662,15 @@ async fn handle_new_proxy(
     // 抽成 `canonical_wire_name()`，与面板管理
     //   路径（`admin.rs`）共用 —— 原先面板那条漏了 strip，
     //   于是全名会被叠成 `alice.alice.web`（端口/域名泄漏）。
-    m.proxy_name = util::canonical_wire_name(&client.user, &m.proxy_name);
+    //
+    // **前缀身份用 `client.wire_user()`，不是 `client.user`**：OIDC 下
+    //   `client.user` 是验签后的 `sub`，但官方 frpc 只按自己配置的顶层 user
+    //   拼线上名（`user=""` 时就是 `echo`），且不认 `LoginResp.user` 这个
+    //   NFRP 扩展回显。若硬拿 sub 补前缀，官方客户端收到的
+    //   `NewProxyResp.proxy_name` 是 `subject.echo`，它会在本地
+    //   `StartProxy("subject.echo")` 找不到 `echo`（Round 28 NS+OC 回归）。
+    //   官方客户端（无 `_nfrp`）的 `wire_user` 是空串 ⇒ 原样接受它发来的名字。
+    m.proxy_name = util::canonical_wire_name(&client.wire_user(), &m.proxy_name);
     // ---- 官方 `[[httpPlugins]]`：NewProxy ----
     //
     // 插件可以拒绝注册（返回 reject），也可以改写端口 /

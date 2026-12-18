@@ -24,7 +24,7 @@
 //! 老配置文件一个字节都不用改。
 
 use std::collections::HashMap;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
@@ -130,7 +130,7 @@ struct HubInner {
     /// 虚拟网络名（同名互通，异名隔离）。
     network: String,
     subnet: Subnet,
-    gateway: Ipv4Addr,
+    gateway: IpAddr,
     mtu: u32,
     /// 地址池：客户端登录时申请、断线时归还。
     pool: IpPool,
@@ -171,9 +171,9 @@ pub struct VnetStats {
 /// 加入成功后返回给客户端的参数。
 #[derive(Debug, Clone)]
 pub struct Joined {
-    pub ip: Ipv4Addr,
+    pub ip: IpAddr,
     pub subnet: Subnet,
-    pub gateway: Ipv4Addr,
+    pub gateway: IpAddr,
     pub mtu: u32,
     /// 本次登记的代次；`JoinGuard` 用它避免旧连接清掉新连接。
     generation: u64,
@@ -182,7 +182,7 @@ pub struct Joined {
 /// 从 `[vnet]` 解析出来、已经过校验的服务端 VirtualNet 参数。
 struct VnetSettings {
     subnet: Subnet,
-    gateway: Ipv4Addr,
+    gateway: IpAddr,
     /// 用户写的原始网段字符串（trim 后），只用于日志与错误文案。
     subnet_raw: String,
     /// 与网关一起在这里构造：`--check` 与真正启动走同一个池，保证网关
@@ -212,14 +212,12 @@ fn parse_config(cfg: &ServerConfig) -> Result<VnetSettings> {
         anyhow::bail!("[vnet] subnet 太小（{subnet_s}），至少要能放下网关和几个客户端");
     }
     let gateway = if cfg.vnet.gateway.trim().is_empty() {
-        // 网关默认取网段里第一个可用地址
+        // 网关默认取网段里第一个可用地址（IPv4 是 .1，IPv6 是 ::1）
         subnet
             .nth(1)
             .ok_or_else(|| anyhow::anyhow!("网段 {subnet_s} 里取不出网关地址"))?
     } else {
-        let bare = cfg.vnet.gateway.split('/').next().unwrap_or("").trim();
-        let gw: Ipv4Addr = bare
-            .parse()
+        let (gw, _prefix) = vnet::parse_ip_spec(&cfg.vnet.gateway)
             .with_context(|| format!("[vnet] gateway 非法：{}", cfg.vnet.gateway))?;
         if !subnet.contains(gw) {
             anyhow::bail!("[vnet] gateway {gw} 不在网段 {subnet_s} 里");
@@ -301,7 +299,7 @@ impl VnetHub {
     pub fn join(
         &self,
         client: &SessionKey,
-        want: Option<Ipv4Addr>,
+        want: Option<IpAddr>,
         sink: mpsc::Sender<Vec<u8>>,
     ) -> Result<Joined> {
         let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
@@ -429,8 +427,8 @@ impl VnetHub {
     /// 实弹：`tmp/f4_vnet_spoof.py`（对照组：注册层抢地址是拦住的）。
     fn route(&self, from: &SessionKey, pkt: &[u8]) -> bool {
         let from = from.as_str();
-        let Some(h) = vnet::parse_ipv4(pkt) else {
-            // IPv6 或畸形包。**静默丢弃**而不是回 ICMP unreachable：
+        let Some(h) = vnet::parse_ip(pkt) else {
+            // 版本号不是 4/6 的畸形包。**静默丢弃**而不是回 ICMP unreachable：
             // 我们不是路由器，装作会发 ICMP 只会让人以为链路有问题。
             return false;
         };
@@ -438,6 +436,14 @@ impl VnetHub {
         // `pkt.to_vec()` 与 `try_send` 一律放到放锁之后做 —— 队列满时
         // 它们可能触发调度/阻塞，不能拖住整台交换机的登记变更。
         let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
+
+        // IPv6 DAD（重复地址检测）：客户端在地址生效前会发源地址为 `::` 的
+        // Neighbor Solicitation。`::` 不属于任何已登记地址，但那是正常的
+        // 协议行为，不能算成源地址冒充（否则每台 IPv6 客户端上线都会让
+        // dropped_spoofed 假增）；也不该路由，静默丢弃即可。
+        if h.src.is_unspecified() {
+            return false;
+        }
 
         // ⓪ 源地址校验（F4）：`h.src` 必须是 `from` **自己**的地址之一。
         //
@@ -463,7 +469,11 @@ impl VnetHub {
 
         // ① 网关自己（服务端）：只应答 ICMP echo，TCP/UDP 丢弃
         if h.dst == g.gateway {
-            let reply = vnet::icmp_echo_reply(pkt);
+            // IPv4：ICMP echo；IPv6：ICMPv6 echo 或发给网关的 Neighbor
+            // Solicitation（否则客户端解析不出网关的邻居项，第一个 ping 就
+            // 会停在 Address unreachable）。
+            let reply = vnet::icmp_echo_reply(pkt)
+                .or_else(|| vnet::icmpv6_neighbor_advertisement(pkt, g.gateway));
             drop(g);
             return match reply {
                 Some(reply) => self.deliver(from, &reply),
@@ -471,8 +481,27 @@ impl VnetHub {
             };
         }
 
-        // ② 广播（255.255.255.255 或本网段广播地址）→ 泛洪给同网段的其他人
-        if h.dst == Ipv4Addr::BROADCAST || h.dst == g.subnet.broadcast() {
+        // IPv6 邻居发现：NS 的目的地址通常是 solicited-node 组播（不是网关
+        // 单播），所以要在广播/单播前按 target 识别并回 Neighbor Advertisement。
+        // target 是网关（网关解析）或任一已登记成员（代理邻居发现，给对 on-link
+        // 同伴做 ND 的客户端用）时都应答。
+        if h.dst.is_ipv6() {
+            if let Some(target) = vnet::icmpv6_neighbor_solicitation_target(pkt) {
+                let target_ip = IpAddr::V6(target);
+                let known =
+                    target_ip == g.gateway || g.routes.lookup(&g.network, target_ip).is_some();
+                if known {
+                    if let Some(reply) = vnet::icmpv6_neighbor_advertisement_for(pkt, target_ip) {
+                        drop(g);
+                        return self.deliver(from, &reply);
+                    }
+                }
+            }
+        }
+
+        // ② IPv4 广播（255.255.255.255 或本网段广播地址）→ 泛洪给同网段的其他人。
+        // IPv6 没有广播；组播/单播都按目的地址查路由。
+        if g.subnet.is_broadcast(h.dst) {
             let targets: Vec<mpsc::Sender<Vec<u8>>> = g
                 .sinks
                 .iter()
@@ -568,7 +597,7 @@ impl VnetHub {
     }
 
     /// 某个客户端分到的地址（测试与面板用）。
-    pub fn address_of(&self, client: &str) -> Option<Ipv4Addr> {
+    pub fn address_of(&self, client: &str) -> Option<IpAddr> {
         let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
         g.routes.ips_of(&g.network, client).into_iter().next()
     }
@@ -784,11 +813,11 @@ async fn serve_conn(
     }
 
     // ④ 分配地址并登记路由
-    let want: Option<Ipv4Addr> = if reg.address.trim().is_empty() {
+    let want: Option<IpAddr> = if reg.address.trim().is_empty() {
         None
     } else {
         let bare = reg.address.split('/').next().unwrap_or("").trim();
-        match bare.parse::<Ipv4Addr>() {
+        match bare.parse::<IpAddr>() {
             Ok(ip) => Some(ip),
             Err(_) => {
                 let _ = write_resp(
@@ -931,7 +960,7 @@ async fn write_resp(stream: &mut TcpStream, resp: &VnetRegisterResp) -> Result<(
 }
 
 /// 服务端自己的 IP（在虚拟网络里）—— 面板展示用。
-pub fn gateway_ip(cfg: &ServerConfig) -> Option<Ipv4Addr> {
+pub fn gateway_ip(cfg: &ServerConfig) -> Option<IpAddr> {
     let s = cfg.vnet.subnet.trim();
     if s.is_empty() {
         return None;
@@ -953,6 +982,7 @@ pub fn client_server_port(cfg: &nfrp_common::config::ClientConfig) -> Option<u16
 mod tests {
     use super::*;
     use nfrp_common::vnet::{encode_frame, take_frame};
+    use std::net::{Ipv4Addr, Ipv6Addr};
     use std::time::Duration;
 
     fn hub() -> VnetHub {
@@ -1154,7 +1184,7 @@ mod tests {
 
         // 显式申请网关地址仍然被拒，且池里网关未被占用。
         let e = h
-            .join(&sk("gw-client"), Some(gw), sink().0)
+            .join(&sk("gw-client"), Some(gw.into()), sink().0)
             .expect_err("显式申请网关必须被拒")
             .to_string();
         assert!(e.contains("网关地址"), "{e}");
@@ -1252,6 +1282,226 @@ mod tests {
         let j = h.join(&sk("a"), None, tx).unwrap();
         let pkt = fake_udp(j.ip, Ipv4Addr::new(100, 64, 0, 99), b"x");
         assert!(!h.route(&sk("a"), &pkt));
+        assert_eq!(h.stats().unwrap().dropped_unroutable, 1);
+    }
+
+    // ------------------------------------------------------------------
+    // IPv6：配置 / 地址池 / 网关 / 邻居发现 / 路由
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn ipv6_服务端配置与默认网关() {
+        let cfg = vnet_cfg("fd00:1::/64", "", "default");
+        let h = VnetHub::from_config(&cfg).expect("IPv6 网段应能构造 hub");
+        let st = h.stats().unwrap();
+        assert_eq!(st.subnet, "fd00:1::/64");
+        assert_eq!(st.gateway, "fd00:1::1", "IPv6 默认网关取网段第一个可用地址");
+        assert_eq!(
+            gateway_ip(&cfg),
+            Some("fd00:1::1".parse::<IpAddr>().unwrap())
+        );
+        assert!(validate_config(&cfg).is_ok());
+
+        // 自定义高位网关：::ffff 不能被自动分配出去。
+        let cfg = vnet_cfg("fd00:1::/64", "fd00:1::ffff", "default");
+        let h = VnetHub::from_config(&cfg).unwrap();
+        assert_eq!(h.stats().unwrap().gateway, "fd00:1::ffff");
+        let j = h.join(&sk("a"), None, sink().0).unwrap();
+        assert_eq!(j.gateway, "fd00:1::ffff".parse::<IpAddr>().unwrap());
+        assert_ne!(j.ip, j.gateway);
+        // 网关不在 ::1 时，::1 是可分配的普通地址，自动分配从它开始。
+        assert_eq!(j.ip, "fd00:1::1".parse::<IpAddr>().unwrap());
+    }
+
+    #[test]
+    fn ipv6_非法网关与过小网段被拒且预检同口径() {
+        for (subnet, gateway) in [
+            ("fd00:1::/64", "fd00:1::"),
+            ("fd00:1::/64", "fd00:2::1"),
+            ("fd00:1::/126", "fd00:1::"),
+            ("fd00:1::/126", "fd00:1::4"),
+        ] {
+            let cfg = vnet_cfg(subnet, gateway, "default");
+            let err = VnetHub::from_config(&cfg)
+                .expect_err("网络号/广播/网段外地址不能当网关")
+                .to_string();
+            assert!(err.contains("gateway"), "{err}");
+            let check = validate_config(&cfg).expect_err("--check 也应拒绝");
+            assert_eq!(
+                format!("{check:#}"),
+                format!("{:#}", VnetHub::from_config(&cfg).unwrap_err()),
+                "预检与启动必须给出同一条错误"
+            );
+        }
+        // /127 只有网络号 + 一个主机位，放不下网关和客户端。
+        let e = VnetHub::from_config(&vnet_cfg("fd00:1::/127", "", "default"))
+            .expect_err("/127 太小")
+            .to_string();
+        assert!(e.contains("subnet 太小"), "{e}");
+        // IPv4 地址不能配进 IPv6 网段。
+        let e = VnetHub::from_config(&vnet_cfg("fd00:1::/64", "100.64.0.1", "default"))
+            .expect_err("地址族不同的网关必须被拒")
+            .to_string();
+        assert!(e.contains("gateway"), "{e}");
+    }
+
+    #[test]
+    fn ipv6_显式申请_重复占用与网段边界() {
+        let h = hub_cfg("fd00:1::/64", "", "default");
+        let e = h
+            .join(&sk("gw"), Some("fd00:1::1".parse().unwrap()), sink().0)
+            .expect_err("显式申请网关必须被拒")
+            .to_string();
+        assert!(e.contains("网关地址"), "{e}");
+        let e = h
+            .join(&sk("net"), Some("fd00:1::".parse().unwrap()), sink().0)
+            .expect_err("显式申请网络号必须被拒")
+            .to_string();
+        assert!(e.contains("网络号或广播地址"), "{e}");
+        let e = h
+            .join(&sk("out"), Some("fd00:2::2".parse().unwrap()), sink().0)
+            .expect_err("网段外地址必须被拒")
+            .to_string();
+        assert!(e.contains("不在虚拟网段"), "{e}");
+        assert_eq!(h.stats().unwrap().leased, 0, "失败申请不能占租约");
+
+        let j = h
+            .join(&sk("static"), Some("fd00:1::42".parse().unwrap()), sink().0)
+            .expect("静态 IPv6 地址应可申请");
+        assert_eq!(j.ip, "fd00:1::42".parse::<IpAddr>().unwrap());
+        let e = h
+            .join(&sk("dup"), Some("fd00:1::42".parse().unwrap()), sink().0)
+            .expect_err("已被占用的地址必须被拒")
+            .to_string();
+        assert!(e.contains("已被占用"), "{e}");
+    }
+
+    #[test]
+    fn ipv6_点对点转发_源校验_网关回_ping() {
+        let h = hub_cfg("fd00:1::/64", "", "default");
+        let (txa, mut rxa) = sink();
+        let (txb, mut rxb) = sink();
+        let ja = h.join(&sk("a"), None, txa).unwrap();
+        let jb = h.join(&sk("b"), None, txb).unwrap();
+        assert_eq!(ja.ip, "fd00:1::2".parse::<IpAddr>().unwrap());
+        assert_eq!(jb.ip, "fd00:1::3".parse::<IpAddr>().unwrap());
+        assert_eq!(ja.gateway, "fd00:1::1".parse::<IpAddr>().unwrap());
+        assert_eq!(ja.subnet.to_string(), "fd00:1::/64");
+        let gw6 = as_v6(ja.gateway);
+        let a6 = as_v6(ja.ip);
+        let b6 = as_v6(jb.ip);
+
+        // a → b 单播；IPv6 目的地址按完整 128 位查表。
+        let pkt = fake_udp(ja.ip, jb.ip, b"hi-v6");
+        assert!(h.route(&sk("a"), &pkt), "IPv6 单播应能路由");
+        assert_eq!(rxb.try_recv().unwrap(), pkt);
+        assert!(rxa.try_recv().is_err(), "不该回给自己");
+
+        // b → a 单播。
+        let pkt2 = fake_udp(jb.ip, ja.ip, b"yo-v6");
+        assert!(h.route(&sk("b"), &pkt2));
+        assert_eq!(rxa.try_recv().unwrap(), pkt2);
+
+        // 源地址属于别人 → 判冒充并丢弃。
+        let spoof = fake_udp(jb.ip, ja.ip, b"spoof-v6");
+        assert!(!h.route(&sk("a"), &spoof), "IPv6 源地址冒充必须被拦");
+        assert!(rxa.try_recv().is_err());
+        assert_eq!(h.stats().unwrap().dropped_spoofed, 1);
+
+        // 源地址是网关 → 同样判冒充。
+        let spoof_gw = fake_udp(gw6, b6, b"i-am-gw-v6");
+        assert!(!h.route(&sk("a"), &spoof_gw));
+        assert_eq!(h.stats().unwrap().dropped_spoofed, 2);
+
+        // 不存在的目的地址 → 计入 dropped_unroutable。
+        let nowhere = fake_udp(ja.ip, "fd00:1::99".parse::<IpAddr>().unwrap(), b"x");
+        assert!(!h.route(&sk("a"), &nowhere));
+        assert_eq!(h.stats().unwrap().dropped_unroutable, 1);
+
+        // 发往网关的 ICMPv6 Echo Request 由服务端回应。
+        let ping = fake_icmpv6_echo(a6, gw6, b"ping-v6");
+        assert!(h.route(&sk("a"), &ping), "IPv6 网关应应答 echo request");
+        let reply = rxa.try_recv().expect("应收到 ICMPv6 Echo Reply");
+        let hdr = vnet::parse_ipv6(&reply).unwrap();
+        assert_eq!(hdr.src, ja.gateway);
+        assert_eq!(hdr.dst, ja.ip);
+        assert_eq!(reply[40], 129, "必须是 ICMPv6 Echo Reply");
+        assert_eq!(&reply[48..], &ping[48..], "载荷原样带回");
+        assert_eq!(
+            vnet::icmpv6_checksum(gw6, a6, &reply[40..]),
+            0,
+            "ICMPv6 伪头校验和必须正确"
+        );
+        // 发往网关的普通 UDP 仍被丢弃（不悄悄回 RST）。
+        let udp_to_gw = fake_udp(ja.ip, ja.gateway, b"udp");
+        assert!(!h.route(&sk("a"), &udp_to_gw));
+    }
+
+    #[test]
+    fn ipv6_网关应答邻居发现且不误答别的目标() {
+        let h = hub_cfg("fd00:1::/64", "", "default");
+        let (txa, mut rxa) = sink();
+        let ja = h.join(&sk("a"), None, txa).unwrap();
+        let gw6 = as_v6(ja.gateway);
+        let a6 = as_v6(ja.ip);
+        let solicited_node: Ipv6Addr = "ff02::1:ff00:1".parse().unwrap();
+
+        // 初始解析：NS 发到 solicited-node 组播，target = 网关。
+        let ns = fake_icmpv6_ns(a6, solicited_node, gw6);
+        assert!(h.route(&sk("a"), &ns), "发往网关的 NS 必须被处理");
+        let na = rxa.try_recv().expect("应收到 Neighbor Advertisement");
+        let hdr = vnet::parse_ipv6(&na).unwrap();
+        assert_eq!(hdr.src, IpAddr::V6(gw6));
+        assert_eq!(hdr.dst, IpAddr::V6(a6));
+        assert_eq!(hdr.protocol, 58);
+        assert_eq!(na[7], 255, "NA 的 Hop Limit 必须是 255");
+        assert_eq!(na[40], 136);
+        assert_eq!(
+            u32::from_be_bytes(na[44..48].try_into().unwrap()),
+            0x6000_0000,
+            "flags 必须是 Solicited|Override"
+        );
+        assert_eq!(&na[48..64], &gw6.octets());
+        assert_eq!(vnet::icmpv6_checksum(gw6, a6, &na[40..]), 0);
+
+        // NUD：单播 NS（dst=网关）同样要回。
+        let nud = fake_icmpv6_ns(a6, gw6, gw6);
+        assert!(h.route(&sk("a"), &nud));
+        assert!(rxa.try_recv().is_ok());
+
+        // 对已登记同伴的 NS：服务端做代理邻居发现，用同伴地址回 NA，
+        // 这样对 on-link 同伴做 ND 的客户端（如 Wintun）也能解析出邻居。
+        let (txb, _rxb) = sink();
+        let jb = h.join(&sk("b"), None, txb).unwrap();
+        let b6 = as_v6(jb.ip);
+        let ns_b = fake_icmpv6_ns(a6, "ff02::1:ff00:3".parse().unwrap(), b6);
+        assert!(
+            h.route(&sk("a"), &ns_b),
+            "已登记同伴地址的 NS 应由服务端代理应答"
+        );
+        let na_b = rxa
+            .try_recv()
+            .expect("应收到同伴地址的 Neighbor Advertisement");
+        let hdr_b = vnet::parse_ipv6(&na_b).unwrap();
+        assert_eq!(hdr_b.src, IpAddr::V6(b6), "代理 NA 的源必须是同伴地址");
+        assert_eq!(hdr_b.dst, IpAddr::V6(a6));
+        assert_eq!(&na_b[48..64], &b6.octets());
+        assert_eq!(vnet::icmpv6_checksum(b6, a6, &na_b[40..]), 0);
+
+        // IPv6 DAD 探测（src=::）不算冒充、不路由，也不污染 dropped_spoofed。
+        let dad = fake_icmpv6_ns(Ipv6Addr::UNSPECIFIED, "ff02::1:ff00:2".parse().unwrap(), a6);
+        let spoof_before = h.stats().unwrap().dropped_spoofed;
+        assert!(!h.route(&sk("a"), &dad), "DAD NS 不路由");
+        assert_eq!(
+            h.stats().unwrap().dropped_spoofed,
+            spoof_before,
+            "DAD 探测不算冒充"
+        );
+
+        // 未登记的 target：按普通组播查路失败。
+        let other = fake_icmpv6_ns(a6, solicited_node, "fd00:1::99".parse().unwrap());
+        assert!(!h.route(&sk("a"), &other));
+        assert!(rxa.try_recv().is_err());
         assert_eq!(h.stats().unwrap().dropped_unroutable, 1);
     }
 
@@ -1358,18 +1608,77 @@ mod tests {
         assert_eq!(rxb.try_recv().unwrap(), ok);
     }
 
-    /// 造一个最小的合法 IPv4/UDP 报文（只要能解析出地址就够）。
-    fn fake_udp(src: Ipv4Addr, dst: Ipv4Addr, payload: &[u8]) -> Vec<u8> {
-        let mut pkt = vec![0u8; 20];
-        pkt[0] = 0x45;
-        let total = (20 + 8 + payload.len()) as u16;
-        pkt[2..4].copy_from_slice(&total.to_be_bytes());
-        pkt[9] = 17;
-        pkt[12..16].copy_from_slice(&src.octets());
-        pkt[16..20].copy_from_slice(&dst.octets());
-        pkt.extend_from_slice(&[0u8; 8]);
+    /// 造一个最小的合法 IPv4 / IPv6 UDP 报文（只要能解析出地址就够）。
+    ///
+    /// 传输层用 UDP(17)，但不计算 UDP 校验和 —— 服务端只读 IP 头地址。
+    fn fake_udp(src: impl Into<IpAddr>, dst: impl Into<IpAddr>, payload: &[u8]) -> Vec<u8> {
+        match (src.into(), dst.into()) {
+            (IpAddr::V4(src), IpAddr::V4(dst)) => {
+                let mut pkt = vec![0u8; 20];
+                pkt[0] = 0x45;
+                let total = (20 + 8 + payload.len()) as u16;
+                pkt[2..4].copy_from_slice(&total.to_be_bytes());
+                pkt[9] = 17;
+                pkt[12..16].copy_from_slice(&src.octets());
+                pkt[16..20].copy_from_slice(&dst.octets());
+                pkt.extend_from_slice(&[0u8; 8]);
+                pkt.extend_from_slice(payload);
+                pkt
+            }
+            (IpAddr::V6(src), IpAddr::V6(dst)) => {
+                let mut pkt = vec![0x60, 0, 0, 0];
+                let payload_len = (8 + payload.len()) as u16;
+                pkt.extend_from_slice(&payload_len.to_be_bytes());
+                pkt.push(17); // Next Header: UDP
+                pkt.push(64); // Hop Limit
+                pkt.extend_from_slice(&src.octets());
+                pkt.extend_from_slice(&dst.octets());
+                pkt.extend_from_slice(&[0u8; 8]); // UDP 头（无校验和）
+                pkt.extend_from_slice(payload);
+                pkt
+            }
+            _ => panic!("fake_udp: 源/目的必须同为 IPv4 或同为 IPv6"),
+        }
+    }
+
+    fn ipv6_packet(
+        src: Ipv6Addr,
+        dst: Ipv6Addr,
+        next_header: u8,
+        hop_limit: u8,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let mut pkt = vec![0x60, 0, 0, 0];
+        pkt.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        pkt.push(next_header);
+        pkt.push(hop_limit);
+        pkt.extend_from_slice(&src.octets());
+        pkt.extend_from_slice(&dst.octets());
         pkt.extend_from_slice(payload);
         pkt
+    }
+
+    fn fake_icmpv6_echo(src: Ipv6Addr, dst: Ipv6Addr, payload: &[u8]) -> Vec<u8> {
+        let mut icmp = vec![128, 0, 0, 0, 0, 1, 0, 1];
+        icmp.extend_from_slice(payload);
+        let sum = vnet::icmpv6_checksum(src, dst, &icmp);
+        icmp[2..4].copy_from_slice(&sum.to_be_bytes());
+        ipv6_packet(src, dst, 58, 64, &icmp)
+    }
+
+    fn fake_icmpv6_ns(src: Ipv6Addr, dst: Ipv6Addr, target: Ipv6Addr) -> Vec<u8> {
+        let mut icmp = vec![135, 0, 0, 0, 0, 0, 0, 0];
+        icmp.extend_from_slice(&target.octets());
+        let sum = vnet::icmpv6_checksum(src, dst, &icmp);
+        icmp[2..4].copy_from_slice(&sum.to_be_bytes());
+        ipv6_packet(src, dst, 58, 255, &icmp)
+    }
+
+    fn as_v6(ip: IpAddr) -> Ipv6Addr {
+        match ip {
+            IpAddr::V6(v6) => v6,
+            IpAddr::V4(v4) => panic!("期望 IPv6 地址，实际是 {v4}"),
+        }
     }
 
     // ------------------------------------------------------------------
@@ -1978,11 +2287,21 @@ mod tests {
         name: &str,
         network: &str,
     ) -> VnetRegisterResp {
+        register_test_peer_addr(stream, name, network, "").await
+    }
+
+    /// 同 [`register_test_peer_net`]，但可指定希望申请的地址（含 IPv6）。
+    async fn register_test_peer_addr(
+        stream: &mut TcpStream,
+        name: &str,
+        network: &str,
+        address: &str,
+    ) -> VnetRegisterResp {
         let ts = nfrp_common::util::now_unix_secs() as i64;
         let reg = VnetRegister {
             client: name.to_string(),
             network: network.to_string(),
-            address: String::new(),
+            address: address.to_string(),
             token: nfrp_common::frp::msg::auth_key("", ts),
             timestamp: ts,
         };
@@ -2055,16 +2374,73 @@ mod tests {
         }
     }
 
+    /// 端到端（Round 28）：真实 TCP 注册一个 IPv6 成员（申请 `fd00:1::2/64`），
+    /// 校验分配/网关/网段应答，再经数据面发 ICMPv6 Echo Request 要求网关回包；
+    /// 断开后 IPv6 地址与路由必须由 `JoinGuard` 回收。
+    #[tokio::test]
+    async fn ipv6_真实_tcp_注册_分配_网关回包与回收() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let h = Arc::new(hub_cfg("fd00:1::/64", "", "default"));
+        let sec = Arc::new(SecurityContext::default());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hub_for_accept = h.clone();
+        let accept_task = tokio::spawn(async move {
+            let (stream, peer) = listener.accept().await.expect("accept");
+            serve_conn(stream, peer, hub_for_accept, sec).await
+        });
+
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        let resp = register_test_peer_addr(&mut stream, "v6-peer", "default", "fd00:1::2/64").await;
+        assert!(resp.ok, "IPv6 VNet 注册失败：{}", resp.error);
+        assert_eq!(resp.address, "fd00:1::2");
+        assert_eq!(resp.subnet, "fd00:1::/64");
+        assert_eq!(resp.gateway, "fd00:1::1");
+        assert_eq!(h.stats().unwrap().gateway, "fd00:1::1");
+        assert_eq!(h.stats().unwrap().leased, 1);
+        assert_eq!(h.stats().unwrap().peers, 1);
+
+        // 数据面：经真实 TCP 帧发一个 ICMPv6 Echo Request 给网关，必须收到
+        // 服务端回的 Echo Reply（证明注册地址解析 + IPv6 路由 + 校验和都通）。
+        let a6: Ipv6Addr = "fd00:1::2".parse().unwrap();
+        let gw6: Ipv6Addr = "fd00:1::1".parse().unwrap();
+        let ping = fake_icmpv6_echo(a6, gw6, b"e2e-v6");
+        stream
+            .write_all(&encode_frame(&ping).unwrap())
+            .await
+            .unwrap();
+        let mut head = [0u8; 4];
+        tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut head))
+            .await
+            .expect("应收到网关 Echo Reply 的帧长")
+            .unwrap();
+        let len = u32::from_le_bytes(head) as usize;
+        assert!(len > 40 && len <= 65535, "异常帧长 {len}");
+        let mut body = vec![0u8; len];
+        tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut body))
+            .await
+            .expect("应收到网关 Echo Reply 的帧体")
+            .unwrap();
+        let hdr = vnet::parse_ipv6(&body).expect("网关回包应是 IPv6");
+        assert_eq!(hdr.src, IpAddr::V6(gw6));
+        assert_eq!(hdr.dst, IpAddr::V6(a6));
+        assert_eq!(body[40], 129, "必须是 ICMPv6 Echo Reply");
+        assert_eq!(&body[48..], &ping[48..], "载荷原样带回");
+        assert_eq!(vnet::icmpv6_checksum(gw6, a6, &body[40..]), 0);
+
+        drop(stream);
+        let res = tokio::time::timeout(Duration::from_secs(5), accept_task)
+            .await
+            .expect("客户端断开后 serve_conn 应结束")
+            .expect("accept 任务不能 panic");
+        let _ = res;
+        assert_eq!(h.stats().unwrap().peers, 0, "断开后成员必须回收");
+        assert_eq!(h.stats().unwrap().leased, 0, "断开后 IPv6 租约必须回收");
+    }
+
     /// 端到端回归（Round 21 extra x29-vnet）：真实 `serve_conn` + loopback TCP，
     /// 复现 x29 报告里的全双工死锁场景。
-    ///
-    /// A 只写不读：B 先向 A 灌 400 个满 MTU 包（约 560 KiB），把 A 方向的服务端
-    /// 发送缓冲写满、让服务端写 A 的 `write_all` 停在 Pending；随后 A 再发 10 个
-    /// 包给 B，B 必须能在超时内收到。旧实现里服务端任务 A 卡在 `write_all` 上后
-    /// 不再读 A 的 socket，A 后来发的包永远到不了 B（B 读超时）。
-    ///
-    /// 用默认 TCP 缓冲 + 真实注册/路由/JoinGuard 走完整条链路，补足
-    /// `relay_frames` 内存 duplex 回归之外的接线覆盖。
     #[tokio::test]
     async fn serve_conn_真实_tcp_a_方向写阻塞时仍把_a_的包路由给_b() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};

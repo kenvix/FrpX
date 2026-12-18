@@ -650,12 +650,11 @@ pub(super) fn reject_structured_visitor(v: &VisitorConfig) -> Result<()> {
             v.name
         )));
     }
+    // 官方 v0.72.1 用 `net.ParseIP` 解析 destinationIP，IPv4 / IPv6 都接受
+    // （IPv6 生成 /128 host route）。NFrp 的 VirtualNet 现在同样支持 IPv6，
+    // 所以这里只校验是不是合法 IP，不再拒绝 IPv6。
     match raw.parse::<std::net::IpAddr>() {
-        Ok(std::net::IpAddr::V4(_)) => Ok(()),
-        Ok(std::net::IpAddr::V6(_)) => Err(crate::error::Error::Protocol(format!(
-            "访客 [{}] 的 virtual_net destinationIP {raw:?} 是 IPv6；NFrp 原生 VirtualNet 目前只支持 IPv4",
-            v.name
-        ))),
+        Ok(std::net::IpAddr::V4(_) | std::net::IpAddr::V6(_)) => Ok(()),
         Err(_) => Err(crate::error::Error::Protocol(format!(
             "访客 [{}] 的 virtual_net destinationIP {raw:?} 不是合法的 IP 地址",
             v.name

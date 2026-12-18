@@ -197,7 +197,7 @@ impl HandlerPool {
         let mut inner = lock(&state.inner);
         if inner.stopping {
             drop(inner);
-            job();
+            run_pool_job(job);
             return;
         }
         inner.jobs.push_back(job);
@@ -217,16 +217,11 @@ impl HandlerPool {
             .spawn(move || handler_worker(worker_state));
         if let Err(e) = spawned {
             warn!("无法创建 HTTP.sys handler worker 线程：{e}");
-            // 回滚 worker 名额，并在当前（接收）线程上跑掉一个 job，避免
-            // 请求永远躺在队列里。
-            let job = {
-                let mut inner = lock(&state.inner);
-                inner.total = inner.total.saturating_sub(1);
-                inner.jobs.pop_front()
-            };
-            if let Some(job) = job {
-                job();
-            }
+            // 回滚预占的 worker 名额，并把队列里**所有**排队的 job 在当前
+            // 线程上跑掉：如果只 pop 一个，剩下的会因 total（已回滚到 0）
+            // 没有 worker 接手而永远滞留，而且它们持有的 inflight permit
+            // 会让 drain_and_shutdown 白等满 grace。
+            let _ = drain_after_spawn_failure(&state);
         }
     }
 
@@ -236,6 +231,31 @@ impl HandlerPool {
         inner.stopping = true;
         self.state.cv.notify_all();
     }
+}
+
+/// 池 worker 的 job 执行入口：panic 不能带走 worker 线程。
+///
+/// 旧模型每个请求一个线程，panic 只会丢那一个线程；池里若 worker 因 panic
+/// 退出而 `total` 没减，槽位就永久泄漏（total 卡在上限后不再扩容，队列里的
+/// job 可能没人处理）。统一 `catch_unwind`，让 worker 继续服务。
+fn run_pool_job(job: HandlerJob) {
+    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)).is_err() {
+        warn!("HTTP.sys handler job panicked");
+    }
+}
+
+/// spawn 失败后的收尾：归还预占的 worker 名额 + 清空队列并就地执行。
+fn drain_after_spawn_failure(state: &Arc<PoolState>) -> usize {
+    let jobs: Vec<HandlerJob> = {
+        let mut inner = lock(&state.inner);
+        inner.total = inner.total.saturating_sub(1);
+        inner.jobs.drain(..).collect()
+    };
+    let count = jobs.len();
+    for job in jobs {
+        run_pool_job(job);
+    }
+    count
 }
 
 fn handler_worker(state: Arc<PoolState>) {
@@ -264,7 +284,7 @@ fn handler_worker(state: Arc<PoolState>) {
             }
         };
         if let Some(job) = job {
-            job();
+            run_pool_job(job);
         }
     }
 }
@@ -935,7 +955,13 @@ fn make_dispatch(
         pool.submit(Box::new(move || {
             let _inflight_permit = inflight_permit;
             let _permit = permit;
-            let _ = handle.block_on(handle_request(
+            // `Handle::block_on` 对 >16 KiB 的 future 会经 Tokio AutoBox 做一次
+            // `Box::pin`（perf 审计：handle_request future 约 28.5 KiB，HTTP.sys
+            // 每请求因此多分配 28.5 KiB）。先进入 runtime 上下文，再用 futures
+            // 的 block_on 直接轮询未装箱 future（IO/timer 驱动仍由 runtime 的
+            // block_on 线程驱动，语义与 Handle::block_on 相同）。
+            let _enter = handle.enter();
+            let _ = futures::executor::block_on(handle_request(
                 queue, req, cfg, registry, table, opts, local_port,
             ));
         }));
@@ -1229,7 +1255,7 @@ async fn handle_admin_request(
         synthetic.head.to_bytes(),
         synthetic.want_body,
         synthetic.is_head,
-        synthetic.body_mode == BodyMode::Chunked,
+        synthetic.body_mode,
     );
     let result: anyhow::Result<()> = match kind {
         AdminKind::Dashboard(auth) => {
@@ -1622,13 +1648,22 @@ async fn handle_request(
             }
         }
     }
+    // WS / HTTP Upgrade 仍在 `HttpSysVisitor::poll_read` 里消费头部；普通 vhost
+    // 请求走 `handle_http_prefilled`，把同一份头部字节直接放进 HttpIo 的预读
+    // 缓冲（省一次拷贝 + `HttpIo::new` 的 16 KiB 预留）。
+    let mut head_bytes = Some(synthetic.head.to_bytes());
+    let needs_initial = is_ws || is_http_upgrade;
     let visitor = HttpSysVisitor::new(
         queue.clone(),
         req.request_id,
-        synthetic.head.to_bytes(),
+        if needs_initial {
+            head_bytes.take().unwrap_or_default()
+        } else {
+            Vec::new()
+        },
         synthetic.want_body,
         synthetic.is_head,
-        synthetic.body_mode == BodyMode::Chunked,
+        synthetic.body_mode,
     );
 
     if is_ws {
@@ -1650,7 +1685,7 @@ async fn handle_request(
                     Ok(stream) => stream,
                     Err(e) => {
                         debug!(peer = %req.peer, "HTTP.sys WebSocket 升级后的 TLS 协商失败：{e:#}");
-                        visitor.finish();
+                        // 流已 drop：返回后 visitor 的最后一个 clone 释放，Drop 收尾。
                         return Ok(());
                     }
                 };
@@ -1660,7 +1695,10 @@ async fn handle_request(
             Ok(Err(e)) => debug!(peer = %req.peer, "HTTP.sys WebSocket 握手失败：{e}"),
             Err(_) => debug!(peer = %req.peer, "HTTP.sys WebSocket 握手超时"),
         }
-        visitor.finish();
+        // 不能在这里 finish：`handle_stream` 可能已把 WS 流（连同 visitor clone）
+        // 放进工作连接池后返回；立刻 finish 会把 state 标成 Completed，池里之后的
+        // `StartWorkConn`/代理数据写会被 "HTTP.sys 响应已经完成" 拒绝。
+        // 最后一个 visitor clone 消失时 `VisitorState::drop` 统一发 DISCONNECT。
         return Ok(());
     }
 
@@ -1683,7 +1721,7 @@ async fn handle_request(
             Ok(Err(e)) => debug!(peer = %req.peer, "HTTP.sys HTTP Upgrade 握手失败：{e}"),
             Err(_) => debug!(peer = %req.peer, "HTTP.sys HTTP Upgrade 握手超时"),
         }
-        visitor.finish();
+        // 同 WS：流可能仍在工作连接池里，由最后一个 clone 的 Drop 收尾。
         return Ok(());
     }
 
@@ -1699,8 +1737,20 @@ async fn handle_request(
         return Ok(());
     }
 
-    let result =
-        vhost::handle_http(visitor.clone(), req.peer, table, local_port, opts, registry).await;
+    let result = if let Some(prefill) = head_bytes.take() {
+        vhost::handle_http_prefilled(
+            visitor.clone(),
+            prefill,
+            req.peer,
+            table,
+            local_port,
+            opts,
+            registry,
+        )
+        .await
+    } else {
+        vhost::handle_http(visitor.clone(), req.peer, table, local_port, opts, registry).await
+    };
     let failed = result.is_err();
     if let Err(e) = result {
         debug!(peer = %req.peer, "HTTP.sys vhost HTTP 请求结束：{e:#}");
@@ -1743,17 +1793,38 @@ struct VisitorState {
     initial: Vec<u8>,
     initial_pos: usize,
     want_body: bool,
+    /// 请求本身是否带请求体（body_mode != None）。`want_body` 在 Upgrade GET
+    /// 上也为真，但那种请求没有请求体，不能据此判 early response。
+    body_expected: bool,
     body_started: bool,
     body_eof: bool,
-    body_rx: Option<mpsc::Receiver<io::Result<Vec<u8>>>>,
+    /// 逻辑请求体已经全部交给 `handle_http`（定长 body 的最后一字节 / chunked
+    /// 的终止块已经被 `poll_read` 交付）。与 `body_eof` 的区别：handler 读到
+    /// 精确长度后通常不会再 poll 一次去观察 EOF，所以只看 `body_eof` 会把
+    /// 每个正常 POST 都误判成 early response。
+    body_complete: bool,
+    body_rx: Option<mpsc::Receiver<io::Result<BodyChunk>>>,
     body_pending: Vec<u8>,
     body_pending_pos: usize,
+    body_pending_last: bool,
+    /// 合成请求声明的是定长 body 时的期望字节数（用于给最后一字节打 `last`）。
+    fixed_body_len: Option<u64>,
     /// 请求体是否需要由桥重新编码为 HTTP/1.1 chunked（HTTP.sys 已把 body
     /// 解块，`handle_http` 看到的合成请求头又声明了 chunked）。
     chunk_body: bool,
     is_head: bool,
     response: ResponseState,
     finished: bool,
+}
+
+/// 请求体 channel 的条目。
+///
+/// `last` 标记逻辑上的请求体结尾：定长 body 的最后一字节，或重新分帧的
+/// chunked 请求的终止块 `0\r\n\r\n`。它让 `poll_read` 不必等到 channel 关闭
+/// （`None`）才能确认 body 已经完整交付。
+struct BodyChunk {
+    data: Vec<u8>,
+    last: bool,
 }
 
 #[derive(Clone)]
@@ -1768,8 +1839,13 @@ impl HttpSysVisitor {
         initial: Vec<u8>,
         want_body: bool,
         is_head: bool,
-        chunk_body: bool,
+        body_mode: BodyMode,
     ) -> Self {
+        let chunk_body = body_mode == BodyMode::Chunked;
+        let fixed_body_len = match body_mode {
+            BodyMode::Fixed(n) => Some(n),
+            _ => None,
+        };
         Self {
             state: Arc::new(Mutex::new(VisitorState {
                 queue,
@@ -1777,21 +1853,21 @@ impl HttpSysVisitor {
                 initial,
                 initial_pos: 0,
                 want_body,
+                body_expected: body_mode != BodyMode::None,
                 body_started: false,
                 body_eof: false,
+                body_complete: false,
                 body_rx: None,
                 body_pending: Vec::new(),
                 body_pending_pos: 0,
+                body_pending_last: false,
+                fixed_body_len,
                 chunk_body,
                 is_head,
                 response: ResponseState::Head { buf: Vec::new() },
                 finished: false,
             })),
         }
-    }
-
-    fn finish(&self) {
-        self.finish_with_disconnect(false);
     }
 
     /// `force_disconnect`：handler 以错误结束（典型是上游 Content-Length
@@ -1802,13 +1878,27 @@ impl HttpSysVisitor {
             Ok(s) => s,
             Err(poisoned) => poisoned.into_inner(),
         };
-        if state.finished {
+        state.finalize(force_disconnect);
+    }
+}
+
+impl VisitorState {
+    /// 完成/取消一次 HTTP.sys 响应。幂等；显式 `finish*` 与 `Drop` 都走这里。
+    ///
+    /// 关键生命周期（Round 28）：WS / HTTP Upgrade 的 101 之后，流可能被工作
+    /// 连接池持有（`FrpConn` 里带着 `HttpSysVisitor` 的另一个 clone）。handler
+    /// 从 `handle_stream` 返回时**不能**立刻 finish —— 否则池里之后写
+    /// `StartWorkConn` / 代理数据会撞上 `ResponseState::Completed`
+    /// （"HTTP.sys 响应已经完成"）。所以这里不主动收尾；最后一个
+    /// `Arc<Mutex<VisitorState>>` 释放时由 `Drop` 发送 DISCONNECT。
+    fn finalize(&mut self, force_disconnect: bool) {
+        if self.finished {
             return;
         }
-        state.finished = true;
-        let queue = state.queue.clone();
-        let id = state.request_id;
-        match &state.response {
+        self.finished = true;
+        let queue = self.queue.clone();
+        let id = self.request_id;
+        match &self.response {
             ResponseState::Upgraded => {
                 let _ = queue.finish_response(id, true);
             }
@@ -1836,12 +1926,24 @@ impl HttpSysVisitor {
                 }
             }
         }
-        state.response = ResponseState::Completed;
-        let body_incomplete = state.body_started && !state.body_eof;
-        state.body_rx = None;
+        self.response = ResponseState::Completed;
+        // 只有「已经开始读、既没读到逻辑结尾、也没到 EOF」才算 body 未完成；
+        // 正常 POST 在读完精确长度时 body_complete=true（即便 handler 没再
+        // poll 到 EOF），此时不能在响应完成后 cancel 掉 keep-alive 连接。
+        let body_incomplete = self.body_started && !self.body_eof && !self.body_complete;
+        self.body_rx = None;
         if body_incomplete {
             let _ = queue.cancel_request(id);
         }
+    }
+}
+
+impl Drop for VisitorState {
+    fn drop(&mut self) {
+        // 最后一个 visitor clone（handler / 池里的升级流）消失：结束 HTTP.sys
+        // 响应（101 OPAQUE 发 DISCONNECT），避免半开连接泄漏。显式 finish 过
+        // 的 state 这里 no-op。
+        self.finalize(false);
     }
 }
 
@@ -1851,11 +1953,12 @@ impl VisitorState {
             return;
         }
         self.body_started = true;
-        let (tx, rx) = mpsc::channel::<io::Result<Vec<u8>>>(BODY_CHANNEL_CAPACITY);
+        let (tx, rx) = mpsc::channel::<io::Result<BodyChunk>>(BODY_CHANNEL_CAPACITY);
         self.body_rx = Some(rx);
         let queue = self.queue.clone();
         let request_id = self.request_id;
         let chunk_body = self.chunk_body;
+        let mut fixed_remaining = self.fixed_body_len;
         let spawned = std::thread::Builder::new()
             .name("nfrp-http-sys-body".to_string())
             .stack_size(BODY_THREAD_STACK)
@@ -1870,22 +1973,36 @@ impl VisitorState {
                         Ok(0) => {
                             debug!(request_id, chunk_body, "HTTP.sys read_body EOF");
                             if chunk_body {
-                                let _ = tx.blocking_send(Ok(b"0\r\n\r\n".to_vec()));
+                                let _ = tx.blocking_send(Ok(BodyChunk {
+                                    data: b"0\r\n\r\n".to_vec(),
+                                    last: true,
+                                }));
                             }
                             break;
                         }
                         Ok(n) => {
-                            debug!(request_id, n, chunk_body, "HTTP.sys read_body chunk");
-                            let chunk = if chunk_body {
+                            let mut last = false;
+                            let data = if chunk_body {
                                 let mut out = Vec::with_capacity(n + 16);
                                 out.extend_from_slice(format!("{n:x}\r\n").as_bytes());
                                 out.extend_from_slice(&buf[..n]);
                                 out.extend_from_slice(b"\r\n");
                                 out
                             } else {
+                                if let Some(remaining) = fixed_remaining.as_mut() {
+                                    *remaining = remaining.saturating_sub(n as u64);
+                                    last = *remaining == 0;
+                                }
                                 buf[..n].to_vec()
                             };
-                            if tx.blocking_send(Ok(chunk)).is_err() {
+                            debug!(request_id, n, chunk_body, last, "HTTP.sys read_body chunk");
+                            if tx.blocking_send(Ok(BodyChunk { data, last })).is_err() {
+                                break;
+                            }
+                            // 定长 body 的最后一字节已经发出：HTTP.sys 侧不会再有
+                            // body 字节，直接结束线程，不必多等一次 read_body(0)
+                            // 再让 handler 去观察 channel 关闭。
+                            if last {
                                 break;
                             }
                         }
@@ -1937,6 +2054,10 @@ impl AsyncRead for HttpSysVisitor {
             if state.body_pending_pos >= state.body_pending.len() {
                 state.body_pending.clear();
                 state.body_pending_pos = 0;
+                if state.body_pending_last {
+                    state.body_pending_last = false;
+                    state.body_complete = true;
+                }
             }
             return Poll::Ready(Ok(()));
         }
@@ -1948,15 +2069,21 @@ impl AsyncRead for HttpSysVisitor {
             return Poll::Ready(Ok(()));
         };
         match Pin::new(rx).poll_recv(cx) {
-            Poll::Ready(Some(Ok(data))) => {
-                if data.is_empty() {
+            Poll::Ready(Some(Ok(chunk))) => {
+                if chunk.data.is_empty() {
+                    if chunk.last {
+                        state.body_complete = true;
+                    }
                     return Poll::Ready(Ok(()));
                 }
-                let n = data.len().min(buf.remaining());
-                buf.put_slice(&data[..n]);
-                if n < data.len() {
-                    state.body_pending = data;
+                let n = chunk.data.len().min(buf.remaining());
+                buf.put_slice(&chunk.data[..n]);
+                if n < chunk.data.len() {
+                    state.body_pending = chunk.data;
                     state.body_pending_pos = n;
+                    state.body_pending_last = chunk.last;
+                } else if chunk.last {
+                    state.body_complete = true;
                 }
                 Poll::Ready(Ok(()))
             }
@@ -2001,15 +2128,23 @@ impl VisitorState {
             let head_bytes: Vec<u8> = buf.drain(..pos + 4).collect();
             let head_str = String::from_utf8_lossy(&head_bytes[..head_bytes.len() - 4]);
             let lines: Vec<String> = head_str.split("\r\n").map(str::to_string).collect();
-            let head = match HeadParts::parse(&lines) {
+            // 与 raw vhost 共用 `parse_upstream_head`：响应侧不能像请求侧那样
+            // 静默跳过缺冒号 / 非法头名的畸形行（Go net/http Transport 会把它
+            // 当协议错误）。1xx / 101 的响应头同样走这里，不能绕过校验。
+            let head = match vhost::parse_upstream_head(&lines) {
                 Ok(h) => h,
                 Err(e) => {
-                    let err = io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("HTTP.sys 桥解析上游响应头失败：{e}"),
+                    debug!("HTTP.sys 桥解析上游响应头失败：{e}");
+                    send_plain_response(
+                        &queue,
+                        id,
+                        502,
+                        "Bad Gateway",
+                        "内网服务返回的响应报头不合法\n",
+                        true,
                     );
-                    self.response = ResponseState::Failed;
-                    return Err(err);
+                    self.response = ResponseState::Completed;
+                    return Ok(());
                 }
             };
             let status = head
@@ -2023,6 +2158,21 @@ impl VisitorState {
                 );
                 self.response = ResponseState::Failed;
                 return Err(err);
+            }
+            // framing 校验对无正文响应（1xx/101/204/304）放行；必须对所有响应
+            // 头都跑（1xx/101 分支也曾直接 continue/return 绕过它）。
+            if let Err(why) = http_relay::validate_response_framing(&head) {
+                debug!("HTTP.sys 桥拒绝非法的上游响应 framing：{why}");
+                send_plain_response(
+                    &queue,
+                    id,
+                    502,
+                    "Bad Gateway",
+                    "内网服务返回的响应报头不合法（framing 走私风险）\n",
+                    true,
+                );
+                self.response = ResponseState::Completed;
+                return Ok(());
             }
             if (100..=199).contains(&status) && status != 101 {
                 // HTTP.sys 只能自动发 100；103 等 interim 被丢弃，继续等最终响应。
@@ -2060,31 +2210,15 @@ impl VisitorState {
                 return Ok(());
             }
 
-            // 与 raw vhost 同一口径：上游响应 framing 不合法（CL+TE、重复 CL、
-            // 不支持的 TE）时失败关闭 502，而不是猜一个边界继续转发。
-            if let Err(why) = http_relay::validate_response_framing(&head) {
-                debug!("HTTP.sys 桥拒绝非法的上游响应 framing：{why}");
-                send_plain_response(
-                    &queue,
-                    id,
-                    502,
-                    "Bad Gateway",
-                    "内网服务返回的响应报头不合法（framing 走私风险）\n",
-                    true,
-                );
-                self.response = ResponseState::Completed;
-                return Ok(());
-            }
-
             // 上游在请求体还没读完时就回了最终响应（典型是 413/401 提前拒绝）：
             // 与 raw vhost 的 `early_response` 同口径，这条客户端连接必须
             // `Connection: close`，不能在请求体尚未消费完时复用。
-            let early_response = self.body_started && !self.body_eof;
+            // 注意：正常 POST 的 handler 读完精确 Content-Length 后通常不再
+            // poll 一次去观察 channel 关闭，所以不能用 `!body_eof`；用逻辑
+            // 完成标记（最后一字节 / chunked 终止块已交付）加 EOF。
+            let body_complete = self.body_complete || self.body_eof;
+            let early_response = self.body_expected && !body_complete;
             let keep_alive = http_relay::wants_keep_alive(&head) && !early_response;
-            let no_body = is_head || http_relay::has_no_body(&head);
-            let chunked = http_relay::is_chunked(&head);
-            let cl = http_relay::body_length(&head);
-            let eof_body = !no_body && !chunked && cl.is_none();
 
             // 逐跳头（Connection/Keep-Alive/Proxy-*/TE/Trailer/Upgrade，以及
             // Connection 点名的字段）只对当前连接有效，不能转发给客户端。
@@ -2103,6 +2237,14 @@ impl VisitorState {
             if let Some(challenge) = proxy_authenticate {
                 head.set("Proxy-Authenticate", &challenge);
             }
+            // framing 判定必须在 strip_hop_by_hop **之后**：它会做 Go 1.26 口径的
+            // 规范化（CL+TE 时删掉被 TE 覆盖的 CL、合并相同重复 CL、204/304
+            // 去掉 CL/TE）。若在规范化前就取 `cl`，`CL: 0 + TE: chunked` 会被
+            // 误判成无正文响应而丢掉真正的 chunked body。
+            let no_body = is_head || http_relay::has_no_body(&head);
+            let chunked = http_relay::is_chunked(&head);
+            let cl = http_relay::body_length(&head);
+            let eof_body = !no_body && !chunked && cl.is_none();
             let mut headers: Vec<(&str, &str)> = head
                 .headers
                 .iter()
@@ -2555,6 +2697,34 @@ mod tests {
         );
         assert_eq!(url_prefix_host("http://+:80/").as_deref(), Some("+"));
         assert_eq!(url_prefix_host("not-a-url"), None);
+    }
+
+    #[test]
+    fn pool_spawn_failure_drains_all_queued_jobs() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let pool = HandlerPool::new(4);
+        let ran = Arc::new(AtomicUsize::new(0));
+        {
+            let mut inner = lock(&pool.state.inner);
+            // 模拟 spawn 失败：预占了一个 worker 名额，但队列里已经排了 3 个 job。
+            inner.total = 1;
+            for _ in 0..3 {
+                let ran = ran.clone();
+                inner.jobs.push_back(Box::new(move || {
+                    ran.fetch_add(1, Ordering::SeqCst);
+                }));
+            }
+        }
+        let drained = drain_after_spawn_failure(&pool.state);
+        assert_eq!(drained, 3, "spawn 失败必须把队列里的 job 全部跑掉");
+        assert_eq!(ran.load(Ordering::SeqCst), 3);
+        {
+            let inner = lock(&pool.state.inner);
+            assert!(inner.jobs.is_empty());
+            assert_eq!(inner.total, 0, "预占的 worker 名额必须归还");
+        }
+        pool.stop();
     }
 
     fn free_loopback_port() -> u16 {

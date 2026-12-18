@@ -420,6 +420,50 @@ where
         return Ok(());
     }
 
+    // ---- 官方 webServer 的 pprof（`webServer.pprofEnable`）----
+    //
+    // 官方 `pkg/util/http/server.go::registerPprofHandlers` 把 pprof 注册在**根**
+    // router 上（带 Basic Auth 的 subrouter 之外）⇒ 匿名可访问、任意方法、
+    // 也没有 CSRF 要求。NFRP 之前把它排在鉴权与 CSRF 之后，而且只有 2 条路由。
+    // 这里按官方顺序在 `loopback_host_gate` 与 `/healthz` 之后、Basic Auth
+    // 之前接管；路由矩阵与响应构造在 `common::pprof_http` 里（与 metricsServer
+    // 共用一套，scope 不同）。
+    //
+    // 关闭时官方没有这些路由：未带凭据也应是 404（不是 401），所以关闭分支
+    // 同样放在鉴权之前，只回 NFRP 的可操作提示。
+    if nfrp_common::pprof_http::owns_path(nfrp_common::pprof_http::PprofScope::WebServer, path) {
+        if !cfg.effective_pprof_enable() {
+            send(
+                &mut stream,
+                404,
+                "text/plain; charset=utf-8",
+                b"pprof disabled: set webServer.pprofEnable = true\n",
+                SEC_HEADERS,
+                head_only,
+            )
+            .await?;
+            return Ok(());
+        }
+        if let Some(reply) =
+            nfrp_common::pprof_http::reply(nfrp_common::pprof_http::PprofScope::WebServer, &req)
+                .await
+        {
+            return send_pprof(&mut stream, reply, head_only).await;
+        }
+        // `/debug/pprof`（无尾斜杠）：官方 `PathPrefix("/debug/pprof/")` 不匹配
+        // 也没有精确路由 ⇒ 404。
+        send(
+            &mut stream,
+            404,
+            "text/plain; charset=utf-8",
+            b"404 page not found\n",
+            SEC_HEADERS,
+            head_only,
+        )
+        .await?;
+        return Ok(());
+    }
+
     // Basic Auth：只在配置了**完整**凭据时才校验。
     //
     // 必须比对完整的 `user:password` —— 只比用户名等于把面板敞开，
@@ -512,6 +556,23 @@ where
             .await?;
             return Ok(());
         }
+    }
+
+    // ---- 官方 webServer 的静态资源布局 ----
+    //
+    // 官方（`server/api_router.go`）：
+    //   `/` -> 301 `/static/`
+    //   `/static/*` -> `http.FileServer(assetsDir)`（根就是 assetsDir）
+    //   `/static/` -> assetsDir/index.html（没有则目录列表）
+    //   `/favicon.ico` -> assetsDir/favicon.ico
+    //   `/static`、`/index.html`、`/app.js` -> 404
+    // 静态路由只收 GET（`Methods("GET")`；HEAD 也是 405）。
+    // 鉴权与 CSRF 已在上面完成（官方 `/`、`/static/*`、`/favicon.ico` 都在
+    // authed subrouter 里）；这里放在 v1/v2 API 与方法总闸之前，POST `/` 才能
+    // 像官方一样 301 而不是被「未匹配的 POST 一律 405」拦掉。
+    if path == "/" || path == "/favicon.ico" || path == "/static" || path.starts_with("/static/") {
+        return handle_static_surface(&mut stream, &req, cfg.effective_assets_dir(), head_only)
+            .await;
     }
 
     // ---- 官方 frp v0.72.1 的 v1 管理 API 兼容路由 ----
@@ -635,109 +696,6 @@ where
     // 会把它并进普通计数快照（不会改变旧 `nfrp_*` 字段）。
     let snapshot = registry.metrics_snapshot();
     match path {
-        // 官方 frps 的 `webServer.pprofEnable`：在面板监听器上挂 Go pprof。
-        // Rust 侧用 pprof-rs 输出同格式的 protobuf，路径与参数保持一致。
-        "/debug/pprof" | "/debug/pprof/" => {
-            if !cfg.effective_pprof_enable() {
-                send(
-                    &mut stream,
-                    404,
-                    "text/plain; charset=utf-8",
-                    b"pprof disabled: set webServer.pprofEnable = true\n",
-                    SEC_HEADERS,
-                    head_only,
-                )
-                .await?;
-            } else {
-                send(
-                    &mut stream,
-                    200,
-                    "text/plain; charset=utf-8",
-                    b"GET /debug/pprof/profile?seconds=N\n",
-                    SEC_HEADERS,
-                    head_only,
-                )
-                .await?;
-            }
-        }
-        "/debug/pprof/profile" => {
-            if !cfg.effective_pprof_enable() {
-                send(
-                    &mut stream,
-                    404,
-                    "text/plain; charset=utf-8",
-                    b"pprof disabled: set webServer.pprofEnable = true\n",
-                    SEC_HEADERS,
-                    head_only,
-                )
-                .await?;
-            } else {
-                let secs = match nfrp_common::pprof_http::parse_profile_seconds(query) {
-                    Ok(secs) => secs,
-                    Err(e) => {
-                        let text = format!("{e}\n");
-                        send(
-                            &mut stream,
-                            400,
-                            "text/plain; charset=utf-8",
-                            text.as_bytes(),
-                            SEC_HEADERS,
-                            head_only,
-                        )
-                        .await?;
-                        return Ok(());
-                    }
-                };
-                // 采集是阻塞的（pprof guard 在 drop 时收尾），必须离开 async
-                // 执行器；否则一个 60 秒的请求会把整块 worker 占死。
-                match tokio::task::spawn_blocking(move || {
-                    nfrp_common::pprof_http::capture_cpu_profile(secs)
-                })
-                .await
-                {
-                    Ok(Ok(body)) => {
-                        send(
-                            &mut stream,
-                            200,
-                            "application/octet-stream",
-                            &body,
-                            SEC_HEADERS,
-                            head_only,
-                        )
-                        .await?;
-                    }
-                    Ok(Err(e)) => {
-                        let text = format!("pprof failed: {e:#}\n");
-                        let code = if text.contains("only supported on") {
-                            501
-                        } else {
-                            500
-                        };
-                        send(
-                            &mut stream,
-                            code,
-                            "text/plain; charset=utf-8",
-                            text.as_bytes(),
-                            SEC_HEADERS,
-                            head_only,
-                        )
-                        .await?;
-                    }
-                    Err(e) => {
-                        let text = format!("pprof task failed: {e}\n");
-                        send(
-                            &mut stream,
-                            500,
-                            "text/plain; charset=utf-8",
-                            text.as_bytes(),
-                            SEC_HEADERS,
-                            head_only,
-                        )
-                        .await?;
-                    }
-                }
-            }
-        }
         "/metrics" => {
             //   官方默认**不开**这个端点，配了 `enablePrometheus = true` 才有
             //   （`server.go`："EnablePrometheus will export prometheus metrics
@@ -785,43 +743,20 @@ where
             )
             .await?;
         }
-        "/" | "/index.html" | "/dashboard" => {
-            // 配了目录就优先用里面的 index.html，否则用内嵌的那份。
-            match load_asset(cfg.effective_assets_dir(), "index.html") {
-                Some((body, ctype)) => {
-                    send(&mut stream, 200, ctype, &body, SEC_HEADERS, head_only).await?;
-                }
-                None => {
-                    let body = html_page();
-                    send(
-                        &mut stream,
-                        200,
-                        "text/html; charset=utf-8",
-                        body.as_bytes(),
-                        SEC_HEADERS,
-                        head_only,
-                    )
-                    .await?;
-                }
-            }
-        }
-        other => {
-            // 配了 assets_dir 时，其余路径也当作静态资源找一遍
-            // （面板换皮通常还带 css/js/图片）。找不到才 404。
-            if let Some((body, ctype)) = load_asset(cfg.effective_assets_dir(), other) {
-                send(&mut stream, 200, ctype, &body, SEC_HEADERS, head_only).await?;
-            } else {
-                let body = format!("404 Not Found: {other}\n");
-                send(
-                    &mut stream,
-                    404,
-                    "text/plain; charset=utf-8",
-                    body.as_bytes(),
-                    SEC_HEADERS,
-                    head_only,
-                )
-                .await?;
-            }
+        _ => {
+            // 官方 gorilla/mux 的未命中路由：404 + `404 page not found`。
+            // 静态资源只在 `/static/*` 与 `/favicon.ico` 下（见上方
+            // `handle_static_surface`）；`/index.html`、`/app.js`、`/dashboard`
+            // 等旧别名不再直接提供（官方也是 404）。
+            send(
+                &mut stream,
+                404,
+                "text/plain; charset=utf-8",
+                b"404 page not found\n",
+                SEC_HEADERS,
+                head_only,
+            )
+            .await?;
         }
     }
     debug!(%peer, %method, %path, "面板请求已处理");
@@ -1306,6 +1241,37 @@ where
     Ok(())
 }
 
+/// 写出 `common::pprof_http::PprofReply`：保留 pprof 专用头
+/// （`Content-Disposition` / `X-Go-Pprof` / `X-Content-Type-Options`），再补上
+/// 面板通用安全头（同名不重复）。HEAD 仍只发头、`Content-Length` 用真实长度。
+async fn send_pprof<S>(
+    stream: &mut S,
+    reply: nfrp_common::pprof_http::PprofReply,
+    head_only: bool,
+) -> anyhow::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let mut headers: Vec<(&str, &str)> = reply.headers.clone();
+    for (k, v) in SEC_HEADERS {
+        if !headers
+            .iter()
+            .any(|(existing, _)| existing.eq_ignore_ascii_case(k))
+        {
+            headers.push((*k, *v));
+        }
+    }
+    send(
+        stream,
+        reply.status,
+        reply.content_type,
+        &reply.body,
+        &headers,
+        head_only,
+    )
+    .await
+}
+
 // ---------------------------------------------------------------------------
 // 内容生成
 // ---------------------------------------------------------------------------
@@ -1374,25 +1340,25 @@ fn status_json(registry: &Registry, snap: &Snapshot) -> String {
     .to_string()
 }
 
-/// 面板页面：纯静态 HTML + 一点 JS 轮询 `/api/status`。
-/// 从 `assets_dir` 里取一个静态文件；返回 `(内容, MIME)`。
-///
-/// `rel` 是请求路径（可能带前导 `/`）。返回 `None` 表示"没有这个文件"，
-/// 由调用方回退到内嵌面板 / 404。
-///
-/// # 安全：三道防线
-///
-/// 1. `assets_dir` 为空 ⇒ 直接返回 `None`（默认行为，一个字节都不多读）；
-/// 2. 把 `rel` 里的 `..` / 绝对路径段挡掉 —— 光靠 `canonicalize` 不够，
-///    Windows 上 `..\\` 与 `..%5c` 都可能是穿越向量；
-/// 3. `canonicalize` 之后**再确认结果仍在 assets_dir 之内** ——
-///    这一步才真正挡住符号链接把根指到目录外。
-fn load_asset(assets_dir: &str, rel: &str) -> Option<(Vec<u8>, &'static str)> {
-    if assets_dir.trim().is_empty() {
-        return None;
-    }
+// ---------------------------------------------------------------------------
+// 官方 `webServer.assetsDir` 布局
+//
+// 官方 `server/api_router.go`：
+//   `/favicon.ico`  -> `http.FileServer(helper.AssetsFS)`（assetsDir 根）
+//   `/static/*`     -> `http.StripPrefix("/static/", http.FileServer(AssetsFS))`
+//   `/`             -> 301 `/static/`
+// 即 assetsDir 的**根**就是 `/static/` 的根（不是 `assetsDir/static/`）；
+// `/static/` 取 `assetsDir/index.html`（没有则目录列表）；`/static`、`/index.html`、
+// `/app.js` 都是 404（没有 `assetsDir/<path>` 的直通别名）。
+// ---------------------------------------------------------------------------
 
-    // 只保留正常的路径段；任何 `..` 或盘符直接拒
+/// 把请求里的相对路径拆成安全段：跳过空段与 `.`；`..`、盘符冒号一律拒。
+/// `rel == ""` 返回空 `Vec`（合法：assetsDir 根）。
+///
+/// 光靠 `canonicalize` 不够：Windows 上 `..\\` 与 `..%5c` 都可能是穿越向量，
+/// 所以先把危险段直接挡掉，再由 [`resolve_asset`] 做「真实路径仍在根内」校验
+/// （这一步才真正挡住指向目录外的符号链接）。
+fn safe_asset_parts(rel: &str) -> Option<Vec<&str>> {
     let mut parts: Vec<&str> = Vec::new();
     for seg in rel.split(['/', '\\']) {
         if seg.is_empty() || seg == "." {
@@ -1403,18 +1369,23 @@ fn load_asset(assets_dir: &str, rel: &str) -> Option<(Vec<u8>, &'static str)> {
         }
         parts.push(seg);
     }
-    if parts.is_empty() {
+    Some(parts)
+}
+
+/// 把 `assetsDir` 下的相对路径解析成**真实路径**，并确认结果仍在根目录内。
+///
+/// 返回 `None`：路径非法（含 `..` / 盘符）、不存在、或符号链接指到了根外。
+/// `rel == ""` 返回 `assetsDir` 本身（用于 `/static/` 列目录 / 找 index）。
+fn resolve_asset(assets_dir: &str, rel: &str) -> Option<std::path::PathBuf> {
+    if assets_dir.trim().is_empty() {
         return None;
     }
-
-    let root = std::path::Path::new(assets_dir);
-    let mut full = root.to_path_buf();
+    let parts = safe_asset_parts(rel)?;
+    let canon_root = std::path::Path::new(assets_dir).canonicalize().ok()?;
+    let mut full = canon_root.clone();
     for p in &parts {
         full.push(p);
     }
-
-    // ② 解析真实路径，并确认没有跑出根目录
-    let canon_root = root.canonicalize().ok()?;
     let canon_full = full.canonicalize().ok()?;
     if !canon_full.starts_with(&canon_root) {
         tracing::warn!(
@@ -1424,12 +1395,244 @@ fn load_asset(assets_dir: &str, rel: &str) -> Option<(Vec<u8>, &'static str)> {
         );
         return None;
     }
+    Some(canon_full)
+}
+
+/// 从 `assets_dir`（根）里取一个静态文件；返回 `(内容, MIME)`。
+///
+/// `rel` 是相对 assetsDir 根的路径（`/static/` 之后的部分，或 `favicon.ico`）。
+/// 返回 `None` 表示「没有这个文件」或路径非法。
+fn load_asset(assets_dir: &str, rel: &str) -> Option<(Vec<u8>, &'static str)> {
+    let canon_full = resolve_asset(assets_dir, rel)?;
     if !canon_full.is_file() {
         return None;
     }
-
     let body = std::fs::read(&canon_full).ok()?;
     Some((body, mime_of(&canon_full)))
+}
+
+fn html_escape_text(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&#34;"),
+            '\'' => out.push_str("&#39;"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Go `http.FileServer` 在目录没有 index.html 时返回的目录列表（`/static/`、
+/// `/static/sub/`）。只列一层；名字排序；目录带尾斜杠。
+fn render_dir_listing(assets_dir: &str, rel: &str) -> Option<String> {
+    let dir = resolve_asset(assets_dir, rel)?;
+    if !dir.is_dir() {
+        return None;
+    }
+    let mut items: Vec<(String, bool)> = Vec::new();
+    for entry in std::fs::read_dir(&dir).ok()? {
+        let Ok(entry) = entry else { continue };
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let is_dir = entry.path().is_dir();
+        items.push((name, is_dir));
+    }
+    items.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut html = String::from(
+        "<!doctype html>\n<meta name=\"viewport\" content=\"width=device-width\">\n<pre>\n",
+    );
+    for (name, is_dir) in items {
+        let display = if is_dir { format!("{name}/") } else { name };
+        html.push_str(&format!(
+            "<a href=\"{}\">{}</a>\n",
+            html_escape_text(&display),
+            html_escape_text(&display)
+        ));
+    }
+    html.push_str("</pre>\n");
+    Some(html)
+}
+
+async fn send_static_not_found<S>(stream: &mut S, head_only: bool) -> anyhow::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    send(
+        stream,
+        404,
+        "text/plain; charset=utf-8",
+        b"404 page not found\n",
+        SEC_HEADERS,
+        head_only,
+    )
+    .await
+}
+
+async fn serve_dir_listing<S>(
+    stream: &mut S,
+    assets_dir: &str,
+    rel: &str,
+    head_only: bool,
+) -> anyhow::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    match render_dir_listing(assets_dir, rel) {
+        Some(html) => {
+            send(
+                stream,
+                200,
+                "text/html; charset=utf-8",
+                html.as_bytes(),
+                SEC_HEADERS,
+                head_only,
+            )
+            .await
+        }
+        None => send_static_not_found(stream, head_only).await,
+    }
+}
+
+/// 在鉴权 + CSRF 之后处理官方静态资源路由（`/`、`/static/*`、`/favicon.ico`）。
+///
+/// `webServer` 把静态路由放在 authed subrouter 里，所以未带凭据先 401；
+/// 方法上 `Methods("GET")` 只收 GET —— 连 HEAD 都是 405（官方实测）。
+async fn handle_static_surface<S>(
+    stream: &mut S,
+    req: &http1::Request,
+    assets_dir: &str,
+    head_only: bool,
+) -> anyhow::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let path = req.path.as_str();
+    let method = req.method.as_str();
+
+    // 官方 `/` 是任何方法都 301 到 `/static/`（http.Redirect 只给 GET 写 body）。
+    if path == "/" {
+        let body: &[u8] = if method == "GET" {
+            b"<a href=\"/static/\">Moved Permanently</a>.\n\n"
+        } else {
+            b""
+        };
+        let mut headers: Vec<(&str, &str)> = vec![("Location", "/static/")];
+        headers.extend_from_slice(SEC_HEADERS);
+        return send(
+            stream,
+            301,
+            "text/html; charset=utf-8",
+            body,
+            &headers,
+            head_only,
+        )
+        .await;
+    }
+
+    // `/static`（无尾斜杠）不是路由：任何方法都是普通 404。
+    if path == "/static" {
+        return send_static_not_found(stream, head_only).await;
+    }
+
+    // `/static/*` 与 `/favicon.ico` 官方是 `Methods("GET")`：HEAD / POST 都 405。
+    if method != "GET" {
+        let mut headers: Vec<(&str, &str)> = vec![("Allow", "GET")];
+        headers.extend_from_slice(SEC_HEADERS);
+        return send(
+            stream,
+            405,
+            "text/plain; charset=utf-8",
+            b"",
+            &headers,
+            head_only,
+        )
+        .await;
+    }
+
+    if path == "/favicon.ico" {
+        if let Some((body, ctype)) = load_asset(assets_dir, "favicon.ico") {
+            return send(stream, 200, ctype, &body, SEC_HEADERS, head_only).await;
+        }
+        return send_static_not_found(stream, head_only).await;
+    }
+    let rest = &path["/static/".len()..];
+
+    // `/static/index.html`：Go FileServer 301 到 `./`（不直接回 200；有没有
+    // index.html 都一样 —— 官方探测确认）。
+    if rest == "index.html" {
+        let mut headers: Vec<(&str, &str)> = vec![("Location", "./")];
+        headers.extend_from_slice(SEC_HEADERS);
+        return send(
+            stream,
+            301,
+            "text/html; charset=utf-8",
+            b"",
+            &headers,
+            head_only,
+        )
+        .await;
+    }
+
+    if assets_dir.trim().is_empty() {
+        // 没配 assetsDir：`/static/` 用内嵌面板兜底（`/` 已 301 到这里，
+        // 否则官方布局下内嵌面板没有入口）；其它 `/static/x` 404。
+        if rest.is_empty() {
+            let body = html_page();
+            return send(
+                stream,
+                200,
+                "text/html; charset=utf-8",
+                body.as_bytes(),
+                SEC_HEADERS,
+                head_only,
+            )
+            .await;
+        }
+        return send_static_not_found(stream, head_only).await;
+    }
+
+    if rest.is_empty() {
+        if let Some((body, ctype)) = load_asset(assets_dir, "index.html") {
+            return send(stream, 200, ctype, &body, SEC_HEADERS, head_only).await;
+        }
+        return serve_dir_listing(stream, assets_dir, "", head_only).await;
+    }
+
+    if rest.ends_with('/') {
+        let index = format!("{rest}index.html");
+        if let Some((body, ctype)) = load_asset(assets_dir, &index) {
+            return send(stream, 200, ctype, &body, SEC_HEADERS, head_only).await;
+        }
+        return serve_dir_listing(stream, assets_dir, rest, head_only).await;
+    }
+
+    if let Some((body, ctype)) = load_asset(assets_dir, rest) {
+        return send(stream, 200, ctype, &body, SEC_HEADERS, head_only).await;
+    }
+
+    // 目录（无尾斜杠）→ 301 追加 `/`（相对 Location，同 Go FileServer）。
+    if let Some(dir) = resolve_asset(assets_dir, rest) {
+        if dir.is_dir() {
+            let last = rest.rsplit('/').next().unwrap_or(rest);
+            let location = format!("{last}/");
+            let mut headers: Vec<(&str, &str)> = vec![("Location", &location)];
+            headers.extend_from_slice(SEC_HEADERS);
+            return send(
+                stream,
+                301,
+                "text/html; charset=utf-8",
+                b"",
+                &headers,
+                head_only,
+            )
+            .await;
+        }
+    }
+
+    send_static_not_found(stream, head_only).await
 }
 
 /// 按扩展名给 MIME。认不出来的按二进制流 —— 宁可让浏览器下载，
@@ -1769,6 +1972,16 @@ mod tests {
         req.push_str("Content-Length: 0\r\n\r\n");
         let mut s = TcpStream::connect(addr).await.expect("连上面板");
         s.write_all(req.as_bytes()).await.expect("写请求");
+        let mut buf = Vec::new();
+        s.read_to_end(&mut buf).await.expect("读响应");
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    /// 把原始请求字节直接发给面板：用于 pprof 的任意方法 / Origin / body 回归。
+    async fn send_raw_request(addr: SocketAddr, raw: &str) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut s = TcpStream::connect(addr).await.expect("连上面板");
+        s.write_all(raw.as_bytes()).await.expect("写请求");
         let mut buf = Vec::new();
         s.read_to_end(&mut buf).await.expect("读响应");
         String::from_utf8_lossy(&buf).into_owned()
@@ -3564,30 +3777,149 @@ mod tests {
         let _ = std::fs::remove_file(&parent);
     }
 
-    /// 配了 assets_dir 时，`/` 返回目录里的 index.html；没配则用内嵌 HTML。
+    /// 官方 `webServer.assetsDir` 布局（真实探测 v0.72.1）：
+    /// `/` 301 `/static/`；`/static/*` 从 assetsDir **根**取；`/static/` 是
+    /// index.html（没有则目录列表）；`/favicon.ico` 也从根取；`/static`、
+    /// `/index.html`、`/app.js` 都是 404；静态路由只收 GET。
     #[tokio::test]
-    async fn assets_dir_影响面板首页() {
+    async fn assets_dir_official_static_layout() {
         let d = tmp_assets("home");
         std::fs::write(d.join("index.html"), b"<h1>custom panel</h1>").unwrap();
+        std::fs::write(d.join("app.js"), b"document.title='custom';").unwrap();
+        std::fs::write(d.join("favicon.ico"), b"FAVICON-BYTES").unwrap();
+        std::fs::create_dir_all(d.join("sub")).unwrap();
+        std::fs::write(d.join("sub/file.txt"), b"SUB-FILE").unwrap();
         let dir = d.to_string_lossy().into_owned();
 
         let (addr, _h) = spawn_dashboard_with_assets(&dir).await;
-        let resp = http_req(addr, "GET", "/", Some(("u", "p"))).await;
-        assert!(resp.contains("custom panel"), "应当返回自定义面板：{resp}");
-        // 安全头仍在
-        assert!(resp.to_ascii_lowercase().contains("x-frame-options: deny"));
 
-        // 换成空目录 ⇒ 回退到内嵌面板
-        let empty = tmp_assets("home-empty");
-        let (addr2, _h2) = spawn_dashboard_with_assets(&empty.to_string_lossy()).await;
-        let resp2 = http_req(addr2, "GET", "/", Some(("u", "p"))).await;
+        // 官方 `/`、`/static/*`、`/favicon.ico` 都在 authed subrouter 里。
+        for path in ["/", "/static/", "/static/app.js", "/favicon.ico"] {
+            let r = http_req(addr, "GET", path, None).await;
+            assert!(r.starts_with("HTTP/1.1 401"), "未鉴权 {path} 应 401：{r}");
+        }
+
+        // `/` -> 301 `/static/`（GET 带 Go 风格 body；HEAD 不返回 body；POST 也 301）。
+        let resp = http_req(addr, "GET", "/", Some(("u", "p"))).await;
+        assert!(resp.starts_with("HTTP/1.1 301"), "{resp}");
         assert!(
-            resp2.contains("<!DOCTYPE html>") || resp2.contains("<html"),
-            "空目录应当回退到内嵌面板：{}",
-            &resp2[..resp2.len().min(120)]
+            resp.to_ascii_lowercase().contains("location: /static/"),
+            "{resp}"
+        );
+        assert!(
+            resp.contains("<a href=\"/static/\">Moved Permanently</a>"),
+            "{resp}"
+        );
+        let head = http_req(addr, "HEAD", "/", Some(("u", "p"))).await;
+        assert!(head.starts_with("HTTP/1.1 301"), "{head}");
+        assert!(head.ends_with("\r\n\r\n"), "HEAD / 不能回 body：{head}");
+        let post = http_req(addr, "POST", "/", Some(("u", "p"))).await;
+        assert!(
+            post.starts_with("HTTP/1.1 301"),
+            "官方 POST / 也是 301（不是 405）：{post}"
         );
 
+        // `/static/` 返回 assetsDir/index.html（不是 assetsDir/static/index.html）。
+        let resp = http_req(addr, "GET", "/static/", Some(("u", "p"))).await;
+        assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+        assert!(resp.contains("custom panel"), "{resp}");
+        assert!(resp.to_ascii_lowercase().contains("x-frame-options: deny"));
+
+        // `/static/*` 从 assetsDir 根取；`/favicon.ico` 同样。
+        let resp = http_req(addr, "GET", "/static/app.js", Some(("u", "p"))).await;
+        assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+        assert!(resp.contains("document.title='custom'"), "{resp}");
+        assert!(
+            resp.to_ascii_lowercase().contains("text/javascript"),
+            "{resp}"
+        );
+        let resp = http_req(addr, "GET", "/favicon.ico", Some(("u", "p"))).await;
+        assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+        assert!(resp.contains("FAVICON-BYTES"), "{resp}");
+        let resp = http_req(addr, "GET", "/static/sub/file.txt", Some(("u", "p"))).await;
+        assert!(
+            resp.starts_with("HTTP/1.1 200") && resp.contains("SUB-FILE"),
+            "{resp}"
+        );
+
+        // `/static/index.html` -> 301 `./`；旧别名路径是 404（官方没有直通）。
+        let resp = http_req(addr, "GET", "/static/index.html", Some(("u", "p"))).await;
+        assert!(resp.starts_with("HTTP/1.1 301"), "{resp}");
+        assert!(resp.to_ascii_lowercase().contains("location: ./"), "{resp}");
+        for path in ["/static", "/index.html", "/app.js", "/sub/file.txt"] {
+            let resp = http_req(addr, "GET", path, Some(("u", "p"))).await;
+            assert!(resp.starts_with("HTTP/1.1 404"), "{path}: {resp}");
+            assert!(resp.contains("404 page not found"), "{path}: {resp}");
+        }
+
+        // 目录无尾斜杠 -> 301 加 `/`；有尾斜杠 -> 目录列表；缺 favicon -> 404。
+        let resp = http_req(addr, "GET", "/static/sub", Some(("u", "p"))).await;
+        assert!(resp.starts_with("HTTP/1.1 301"), "{resp}");
+        assert!(
+            resp.to_ascii_lowercase().contains("location: sub/"),
+            "{resp}"
+        );
+        let resp = http_req(addr, "GET", "/static/sub/", Some(("u", "p"))).await;
+        assert!(
+            resp.starts_with("HTTP/1.1 200") && resp.contains("file.txt"),
+            "{resp}"
+        );
+        let noico = tmp_assets("noico");
+        let (addr_noico, _h_noico) = spawn_dashboard_with_assets(&noico.to_string_lossy()).await;
+        let resp = http_req(addr_noico, "GET", "/favicon.ico", Some(("u", "p"))).await;
+        assert!(resp.starts_with("HTTP/1.1 404"), "{resp}");
+        let _ = std::fs::remove_dir_all(&noico);
+
+        // 官方 `Methods("GET")`：HEAD / POST 打到静态路由是 405（HEAD 也是）。
+        for path in ["/static/app.js", "/favicon.ico", "/static/"] {
+            for method in ["HEAD", "POST"] {
+                let resp = http_req(addr, method, path, Some(("u", "p"))).await;
+                assert!(
+                    resp.starts_with("HTTP/1.1 405"),
+                    "{method} {path} 应 405：{resp}"
+                );
+            }
+        }
+
+        // 穿越：`..` 被拒（官方 mux 会 301 clean；这里 404，同样不能读根外）。
+        let parent = d
+            .parent()
+            .unwrap()
+            .join(format!("nfrp-assets-secret-{}.txt", std::process::id()));
+        std::fs::write(&parent, b"TOP-SECRET").unwrap();
+        for evil in [
+            "/static/../nfrp-assets-secret-1.txt",
+            "/static/%2e%2e/nfrp-assets-secret-1.txt",
+            "/static/sub/../../x",
+        ] {
+            let resp = http_req(addr, "GET", evil, Some(("u", "p"))).await;
+            assert!(!resp.contains("TOP-SECRET"), "{evil}: {resp}");
+            assert!(resp.starts_with("HTTP/1.1 404"), "{evil}: {resp}");
+        }
+        let _ = std::fs::remove_file(&parent);
         let _ = std::fs::remove_dir_all(&d);
+
+        // 没配 assetsDir：`/` 仍 301；`/static/` 用内嵌面板兜底，其它 /static/x 404。
+        let (addr2, _h2) = spawn_dashboard().await;
+        let resp = http_req(addr2, "GET", "/", Some(("u", "p"))).await;
+        assert!(resp.starts_with("HTTP/1.1 301"), "{resp}");
+        let resp = http_req(addr2, "GET", "/static/", Some(("u", "p"))).await;
+        assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+        assert!(resp.contains("<!DOCTYPE html>"), "{resp}");
+        assert!(http_req(addr2, "GET", "/static/app.js", Some(("u", "p")))
+            .await
+            .starts_with("HTTP/1.1 404"));
+
+        // 配了空目录：官方回目录列表（不是回退到内嵌面板）。
+        let empty = tmp_assets("home-empty");
+        let (addr3, _h3) = spawn_dashboard_with_assets(&empty.to_string_lossy()).await;
+        let resp = http_req(addr3, "GET", "/static/", Some(("u", "p"))).await;
+        assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+        assert!(resp.contains("<pre>"), "空目录应回目录列表：{resp}");
+        assert!(
+            !resp.contains("NFrp 面板"),
+            "配了 assetsDir 不应回退到内嵌面板：{resp}"
+        );
         let _ = std::fs::remove_dir_all(&empty);
     }
 
@@ -3602,7 +3934,7 @@ mod tests {
         let d = tmp_assets("csp");
         std::fs::write(
             d.join("index.html"),
-            b"<link rel=\"stylesheet\" href=\"/app.css\"><script src=\"/app.js\"></script>",
+            b"<link rel=\"stylesheet\" href=\"/static/app.css\"><script src=\"/static/app.js\"></script>",
         )
         .unwrap();
         std::fs::write(d.join("app.js"), b"document.title='custom';").unwrap();
@@ -3611,9 +3943,9 @@ mod tests {
 
         let (addr, _h) = spawn_dashboard_with_assets(&dir).await;
         for (path, expected_mime) in [
-            ("/app.js", "text/javascript"),
-            ("/app.css", "text/css"),
-            ("/index.html", "text/html"),
+            ("/static/app.js", "text/javascript"),
+            ("/static/app.css", "text/css"),
+            ("/static/", "text/html"),
         ] {
             let resp = http_req(addr, "GET", path, Some(("u", "p"))).await;
             assert!(
@@ -3711,7 +4043,8 @@ mod tests {
         // `/metrics` 已改为默认关闭（`enablePrometheus`），
         //   spawn_dashboard() 用的是默认配置，所以这里不能再断言它 200。
         //   它的 HEAD 语义由 `head_works_on_metrics_when_enabled` 覆盖。
-        for path in ["/", "/api/status", "/api/healthz"] {
+        // 注意 `/static/` 官方只收 GET（HEAD 也 405）；支持 HEAD 的只剩 API。
+        for path in ["/api/status", "/api/healthz"] {
             let resp = http_req(addr, "HEAD", path, Some(("u", "p"))).await;
 
             // 状态行 + 头部分
@@ -3743,10 +4076,10 @@ mod tests {
     #[tokio::test]
     async fn get_still_returns_body() {
         let (addr, _h) = spawn_dashboard().await;
-        let resp = http_req(addr, "GET", "/", Some(("u", "p"))).await;
+        let resp = http_req(addr, "GET", "/static/", Some(("u", "p"))).await;
         let body = resp.split("\r\n\r\n").nth(1).unwrap_or("");
-        assert!(!body.is_empty(), "GET / 必须有 body：{resp}");
-        assert!(body.contains("<html"), "GET / 应当是 HTML 页面");
+        assert!(!body.is_empty(), "GET /static/ 必须有 body：{resp}");
+        assert!(body.contains("<html"), "GET /static/ 应当是 HTML 页面");
     }
 
     /// PT-07：只读端点**不接受 POST**，必须回 405。
@@ -3757,7 +4090,9 @@ mod tests {
     async fn post_to_readonly_endpoint_is_405() {
         let (addr, _h) = spawn_dashboard().await;
 
-        for path in ["/api/status", "/metrics", "/"] {
+        // 注意 `/` 现在是官方语义的 301 `/static/`（见 assets_dir_official_static_layout），
+        // 不再属于「只读端点 POST 回 405」。
+        for path in ["/api/status", "/metrics"] {
             let resp = http_req(addr, "POST", path, Some(("u", "p"))).await;
             assert!(
                 resp.starts_with("HTTP/1.1 405"),
@@ -3827,56 +4162,184 @@ mod tests {
         );
     }
 
-    /// `webServer.pprofEnable` 默认关闭时必须真的是 404，而不是只把字段读进来；
-    /// 打开后索引页可用，且 HEAD 不返回 body。
+    /// `webServer.pprofEnable` 默认关闭：官方没注册 pprof 路由，所以**匿名也
+    /// 是 404**（不是 401）——与之前「数据面一律先 Basic Auth」不同，NFRP
+    /// 关闭分支放在鉴权前。开启后的完整矩阵见下一条。
     #[tokio::test]
-    async fn pprof_disabled_is_404_and_index_when_enabled_is_200() {
+    async fn pprof_disabled_is_404_even_without_auth() {
         let (addr, _h) = spawn_dashboard().await;
         for path in [
             "/debug/pprof",
             "/debug/pprof/",
             "/debug/pprof/profile?seconds=1",
+            "/debug/pprof/heap",
+            "/debug/pprof/unknown",
         ] {
-            let resp = http_req(addr, "GET", path, Some(("u", "p"))).await;
+            let resp = http_req(addr, "GET", path, None).await;
             assert!(
                 resp.starts_with("HTTP/1.1 404"),
-                "默认关闭必须是 404：{resp}"
+                "默认关闭（匿名）必须 404，而不是 401：{resp}"
             );
-            assert!(
-                resp.contains("pprof disabled"),
-                "错误要说清怎么打开：{resp}"
-            );
+            assert!(resp.contains("pprof disabled"), "{resp}");
+            let resp = http_req(addr, "GET", path, Some(("u", "p"))).await;
+            assert!(resp.starts_with("HTTP/1.1 404"), "{resp}");
+            assert!(resp.contains("pprof disabled"), "{resp}");
         }
+    }
 
+    /// 官方 v0.72.1 `webServer` pprof 矩阵（真实探测）：
+    /// pprof 注册在根 router ⇒ **匿名、任意方法、不走 CSRF**；
+    /// `/debug/pprof/` 200 Go 索引、`/debug/pprof` 404、cmdline/symbol 200、
+    /// 6 个命名 profile 200（默认二进制 protobuf / `debug=1` legacy 文本）、
+    /// 未知名字 404 `Unknown profile`、trace 诚实 501。
+    #[tokio::test]
+    async fn pprof_official_route_matrix_is_anonymous_any_method() {
         let (addr, _h) = spawn_dashboard_cfg(ServerConfig {
             pprof_enable: true,
             ..Default::default()
         })
         .await;
-        for path in ["/debug/pprof", "/debug/pprof/"] {
-            let resp = http_req(addr, "GET", path, Some(("u", "p"))).await;
+
+        // `/debug/pprof`（无尾斜杠）官方 404。
+        let r = http_req(addr, "GET", "/debug/pprof", None).await;
+        assert!(r.starts_with("HTTP/1.1 404"), "{r}");
+
+        // 索引页：匿名 200 HTML（含 Go 1.26 的 symbol 条目）；HEAD 只回头。
+        let r = http_req(addr, "GET", "/debug/pprof/", None).await;
+        assert!(r.starts_with("HTTP/1.1 200"), "{r}");
+        assert!(
+            r.to_ascii_lowercase()
+                .contains("content-type: text/html; charset=utf-8"),
+            "{r}"
+        );
+        for name in [
+            "allocs",
+            "block",
+            "cmdline",
+            "goroutine",
+            "heap",
+            "mutex",
+            "profile",
+            "symbol",
+            "threadcreate",
+            "trace",
+        ] {
             assert!(
-                resp.starts_with("HTTP/1.1 200"),
-                "打开后索引页应 200：{resp}"
-            );
-            assert!(
-                resp.contains("GET /debug/pprof/profile?seconds=N"),
-                "{resp}"
+                r.contains(&format!("<a href='{name}?debug=1'>")),
+                "索引缺 {name}：{r}"
             );
         }
-        let head = http_req(addr, "HEAD", "/debug/pprof", Some(("u", "p"))).await;
+        let head = http_req(addr, "HEAD", "/debug/pprof/", None).await;
         assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        assert!(head.ends_with("\r\n\r\n"), "HEAD 不能返回索引 body：{head}");
+
+        // cmdline：NUL 分隔 argv。
+        let r = http_req(addr, "GET", "/debug/pprof/cmdline", None).await;
+        assert!(r.starts_with("HTTP/1.1 200"), "{r}");
+        let body = r.split("\r\n\r\n").nth(1).unwrap_or("");
+        let expected_cmdline = std::env::args_os()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join("\0");
         assert_eq!(
-            head.split("\r\n\r\n").nth(1).unwrap_or(""),
-            "",
-            "HEAD 不能返回索引 body：{head}"
+            body, expected_cmdline,
+            "cmdline 必须是 NUL 分隔的 os.Args 等价物：{r:?}"
         );
+
+        // symbol：`num_symbols: 1`；POST（raw `0x...` body）也接受；带同源
+        // Origin 且没有 `X-Nfrp-Csrf` 仍是 200（pprof 在 CSRF 闸门之前）。
+        let r = http_req(addr, "GET", "/debug/pprof/symbol", None).await;
+        assert!(r.starts_with("HTTP/1.1 200"), "{r}");
+        assert!(r.ends_with("num_symbols: 1\n"), "{r}");
+        for origin in [false, true] {
+            let raw = format!(
+                "POST /debug/pprof/symbol HTTP/1.1\r\nHost: localhost\r\n{}\
+                 Content-Length: 13\r\n\r\n0x1000+0x2000",
+                if origin {
+                    "Origin: http://localhost\r\n"
+                } else {
+                    ""
+                }
+            );
+            let r = send_raw_request(addr, &raw).await;
+            assert!(
+                r.starts_with("HTTP/1.1 200"),
+                "POST symbol origin={origin} 不能被 CSRF 拦：{r}"
+            );
+            assert!(r.contains("num_symbols: 1"), "{r}");
+        }
+        // 官方 pprof 没有 Methods 限制：PUT/OPTIONS 也进 handler。
+        for method in ["PUT", "OPTIONS"] {
+            let raw = format!(
+                "{method} /debug/pprof/heap HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n"
+            );
+            let r = send_raw_request(addr, &raw).await;
+            assert!(r.starts_with("HTTP/1.1 200"), "{method} heap：{r}");
+        }
+
+        // 6 个命名 profile：默认 octet-stream + attachment；debug=1 legacy 文本。
+        for (name, prefix) in [
+            ("heap", "heap profile:"),
+            ("allocs", "heap profile:"),
+            ("goroutine", "goroutine profile:"),
+            ("threadcreate", "threadcreate profile:"),
+            ("block", "--- contention:"),
+            ("mutex", "--- mutex:"),
+        ] {
+            let r = http_req(addr, "GET", &format!("/debug/pprof/{name}"), None).await;
+            assert!(r.starts_with("HTTP/1.1 200"), "{name}: {r}");
+            assert!(
+                r.to_ascii_lowercase()
+                    .contains("content-type: application/octet-stream"),
+                "{name}: {r}"
+            );
+            assert!(
+                r.to_ascii_lowercase().contains(&format!(
+                    "content-disposition: attachment; filename=\"{name}\""
+                )),
+                "{name}: {r}"
+            );
+            let r = http_req(addr, "GET", &format!("/debug/pprof/{name}?debug=1"), None).await;
+            assert!(r.starts_with("HTTP/1.1 200"), "{name}: {r}");
+            assert!(
+                r.to_ascii_lowercase().contains("content-type: text/plain"),
+                "{name}: {r}"
+            );
+            assert!(
+                r.split("\r\n\r\n").nth(1).unwrap_or("").starts_with(prefix),
+                "{name}: {r}"
+            );
+        }
+
+        // 未知名字、带尾斜杠的名字：webServer 的 prefix 兜底回 404 Unknown profile。
+        for path in [
+            "/debug/pprof/unknown",
+            "/debug/pprof/heap/",
+            "/debug/pprof/profile/",
+        ] {
+            let r = http_req(addr, "GET", path, None).await;
+            assert!(
+                r.starts_with("HTTP/1.1 404") && r.ends_with("Unknown profile\n"),
+                "{path}: {r}"
+            );
+        }
+
+        // trace：Rust 没有 Go execution trace ⇒ 诚实 501；秒数参数照常解析。
+        let r = http_req(addr, "GET", "/debug/pprof/trace?seconds=1", None).await;
+        assert!(r.starts_with("HTTP/1.1 501"), "{r}");
+        assert!(r.contains("not supported"), "{r}");
+
+        // 带 Basic 凭据也照常（匿名与 Basic 都放行，官方如此）。
+        let r = http_req(addr, "GET", "/debug/pprof/", Some(("u", "p"))).await;
+        assert!(r.starts_with("HTTP/1.1 200"), "{r}");
     }
 
-    /// Windows 没有 perf signal/`ucontext_t`，端点必须明确 501，不能 500 或挂住。
+    /// Windows 没有 perf signal/`ucontext_t`：官方在 Windows 上也返回 200 +
+    /// pprof protobuf。NFRP 这里退化为「进程级 CPU 时间」的单样本合成 CPU
+    /// profile（合法 protobuf + comment 说明），不再回 501。
     #[cfg(not(unix))]
     #[tokio::test]
-    async fn pprof_profile_on_windows_is_501() {
+    async fn pprof_profile_on_windows_is_synthetic_pprof() {
         let (addr, _h) = spawn_dashboard_cfg(ServerConfig {
             pprof_enable: true,
             ..Default::default()
@@ -3889,8 +4352,21 @@ mod tests {
             Some(("u", "p")),
         )
         .await;
-        assert!(resp.starts_with("HTTP/1.1 501"), "{resp}");
-        assert!(resp.contains("only supported on"), "{resp}");
+        assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+        assert!(
+            resp.to_ascii_lowercase()
+                .contains("content-type: application/octet-stream"),
+            "{resp}"
+        );
+        assert!(
+            resp.to_ascii_lowercase()
+                .contains("content-disposition: attachment; filename=\"profile\""),
+            "{resp}"
+        );
+        assert!(
+            resp.contains("NFRP synthetic process-level CPU profile"),
+            "合成 CPU profile 要带可读的 comment：{resp}"
+        );
     }
 
     /// Unix 上真正跑一次 1 秒 CPU profile，验证 200 + protobuf 二进制响应，

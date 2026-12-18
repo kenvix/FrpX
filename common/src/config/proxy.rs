@@ -293,6 +293,13 @@ pub struct ProxyConfig {
     /// 回源时额外设置/覆盖的请求头（官方 `requestHeaders.set`）。
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub plugin_request_headers: BTreeMap<String, String>,
+    /// `https2http` / `https2https` 的 `enableHTTP2`（官方默认 true）。
+    ///
+    /// `None` / `Some(true)`：入站 TLS 的 ALPN 同时提供 `h2` 与 `http/1.1`，
+    /// 客户端协商到 `h2` 时按 HTTP/2 处理；`Some(false)`：只提供
+    /// `http/1.1`（与官方 `httpsserver.New` 清空 `TLSNextProto` 一致）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin_enable_http2: Option<bool>,
 
     // ---- stcp / xtcp 专用 ----
     /// 共享密钥（frpc 里叫 `secretKey`）。provider 与 visitor 必须一致。

@@ -309,9 +309,15 @@ impl Drop for SlotGuard {
 }
 
 /// 包一层计数：被 drop 时告诉会话"这条流结束了"。
+///
+/// 同时把 `shutdown` 做成**幂等**：见 [`CountedStream::poll_shutdown`] 的说明。
 struct CountedStream<S> {
     inner: S,
     _slot: SlotGuard,
+    /// 是否已经完成过一次写半部关闭（`poll_shutdown` 返回 `Ready`，无论
+    /// `Ok`/`Err`）。之后不再向内层转发 shutdown —— rust-yamux 在 `SendClosed`
+    /// 上重复 close 会再发一个 FIN（见 [`CountedStream::poll_shutdown`]）。
+    shutdown_done: bool,
 }
 
 impl<S: AsyncRead + Unpin> AsyncRead for CountedStream<S> {
@@ -338,7 +344,26 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for CountedStream<S> {
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_shutdown(cx)
+        // rust-yamux 0.13 的 `Stream::poll_close` 不是幂等的：状态为 `SendClosed`
+        // （本端已发过 FIN、对端还没回 FIN）时再调用一次，仍会入队第二个
+        // `CloseStream`，于是同一条 stream 连发两条 FIN。官方 Go yamux
+        // （fatedier/yamux v0.3.1）在 `streamRemoteClose` 上再收到 FIN 会返回
+        // `ErrUnexpectedFlag` 并拆掉整条 mux 会话（frps 日志
+        // `accept new mux stream error: unexpected flag`）。
+        //
+        // 真实触发路径：`h2::server::Connection` 在对端发 GOAWAY 优雅关闭时，
+        // 已通过 `codec.shutdown()` 对底层传输 `poll_shutdown` 过一次；随后
+        // `Bridge::run` 收尾的 `stream.shutdown().await` 会再 shutdown 一次。
+        // 这里记住第一次 shutdown 已就绪的结果，后续调用直接返回成功，只让
+        // 一条 FIN 上线。
+        if self.shutdown_done {
+            return Poll::Ready(Ok(()));
+        }
+        let r = Pin::new(&mut self.inner).poll_shutdown(cx);
+        if r.is_ready() {
+            self.shutdown_done = true;
+        }
+        r
     }
 }
 
@@ -469,6 +494,7 @@ fn serve_with_timeouts(
                     let counted = CountedStream {
                         inner: s.compat(),
                         _slot: slot,
+                        shutdown_done: false,
                     };
                     // 接收端可能已停止 accept（登录前闸门拒绝）而驱动正卡在
                     // `send` 上等通道空位；关闭信号必须能同时打断这里。
@@ -561,6 +587,7 @@ impl MuxSession {
             Ok(s) => Ok(Box::pin(CountedStream {
                 inner: s.compat(),
                 _slot: slot,
+                shutdown_done: false,
             })),
             Err(e) => Err(MuxOpenError::Yamux(e)),
         }
@@ -730,6 +757,27 @@ async fn drive_client<S>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 原始 yamux 帧读取（测试用）：返回 `(type, flags, stream_id, length_field)`。
+    ///
+    /// 只有 Data（type=0）帧有负载；WindowUpdate / Ping / GoAway 的 length
+    /// 字段是语义值（窗口增量 / ping id / goaway code），不能当负载跳过。
+    async fn read_yamux_frame(raw: &mut tokio::io::DuplexStream) -> Option<(u8, u16, u32, u32)> {
+        use tokio::io::AsyncReadExt as _;
+
+        let mut h = [0u8; 12];
+        raw.read_exact(&mut h).await.ok()?;
+        let typ = h[1];
+        let flags = u16::from_be_bytes([h[2], h[3]]);
+        let sid = u32::from_be_bytes([h[4], h[5], h[6], h[7]]);
+        let field = u32::from_be_bytes([h[8], h[9], h[10], h[11]]);
+        let body = if typ == 0 { field as usize } else { 0 };
+        if body > 0 {
+            let mut skip = vec![0u8; body];
+            raw.read_exact(&mut skip).await.ok()?;
+        }
+        Some((typ, flags, sid, field))
+    }
 
     /// 空转会话（一条流都没有）应被看门狗关闭 —— C9-4 修复的回归锁。
     #[tokio::test]
@@ -1141,6 +1189,128 @@ mod tests {
             .await
             .expect("活跃流结束后驱动应尽快退出并关闭连接");
         assert!(end.is_none(), "不应再交出流");
+    }
+
+    /// Round 28 回归锁：`shutdown` 必须幂等，重复调用只能发出一个 FIN。
+    ///
+    /// # 为什么
+    ///
+    /// rust-yamux 0.13 的 `Stream::poll_close` 在已经 `SendClosed` 时仍会再次
+    /// 入队 `CloseStream`（再发一条 FIN）。`h2::server::Connection` 在对端发
+    /// GOAWAY 优雅关闭时已经通过 `codec.shutdown()` 对底层传输 `poll_shutdown`
+    /// 过一次；`Bridge::run` 收尾的 `stream.shutdown().await` 会再 shutdown 一次。
+    /// 对端是官方 Go yamux（fatedier/yamux v0.3.1）时，第二条 FIN 落在
+    /// `streamRemoteClose` 上会让 `processFlags` 返回 `ErrUnexpectedFlag`，
+    /// 整个 yamux 会话被拆（frps 日志 `accept new mux stream error: unexpected flag`）。
+    /// 这里用原始帧解析器盯着 duplex 对端，锁住「只能有一个 FIN」。
+    #[tokio::test]
+    async fn 重复shutdown只发出一个fin() {
+        use tokio::io::AsyncWriteExt as _;
+
+        let (mut raw_peer, cli) = tokio::io::duplex(64 * 1024);
+        let session = MuxSession::new(Box::pin(cli), None);
+        let mut stream = session.open_stream().await.expect("开流");
+        stream.write_all(b"x").await.expect("写首字节触发 SYN");
+
+        // 连接建立时 rust-yamux 会先发一条 RTT Ping（type=2）；跳过它直到看到
+        // 带 SYN 的 Data 帧。此时对端（尚未关闭）没有发过 FIN。
+        let mut found = None;
+        let syn_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while let Ok(Some((typ, flags, frame_sid, _))) =
+            tokio::time::timeout_at(syn_deadline, read_yamux_frame(&mut raw_peer)).await
+        {
+            if typ == 0 && flags & 0x1 == 0x1 {
+                assert_eq!(flags & 0x4, 0, "SYN 帧不应同时带 FIN");
+                found = Some(frame_sid);
+                break;
+            }
+        }
+        let sid = found.expect("2 秒内应读到带 SYN 的 Data 帧");
+
+        // 复刻真实序列：h2 优雅关闭时先 shutdown 一次，Bridge::run 收尾再 shutdown 一次。
+        stream.shutdown().await.expect("第一次 shutdown");
+        stream.shutdown().await.expect("第二次 shutdown");
+
+        let mut fins = 0usize;
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+        while let Ok(Some((typ, flags, frame_sid, _))) =
+            tokio::time::timeout_at(deadline, read_yamux_frame(&mut raw_peer)).await
+        {
+            if frame_sid == sid && typ == 0 && flags & 0x4 == 0x4 {
+                fins += 1;
+            }
+        }
+        assert_eq!(
+            fins, 1,
+            "重复 shutdown 只应发出一个 FIN；多出的 FIN 会让官方 Go yamux 报 unexpected flag"
+        );
+        drop(stream);
+    }
+
+    /// Round 28 抖动回归：多条流并发各自重复 shutdown，原始帧对端每条流仍只能
+    /// 看到 1 个 FIN。与上一条一起锁住「h2 优雅关闭 + 插件收尾双 shutdown」在
+    /// 多流并发下的表现。
+    #[tokio::test]
+    async fn 并发多流重复shutdown时每条流只发出一个fin() {
+        use tokio::io::AsyncWriteExt as _;
+
+        const N: usize = 24;
+        let (mut raw_peer, cli) = tokio::io::duplex(1024 * 1024);
+        let session = MuxSession::new(Box::pin(cli), None);
+        let mut streams = Vec::with_capacity(N);
+        for _ in 0..N {
+            let mut s = tokio::time::timeout(Duration::from_secs(5), session.open_stream())
+                .await
+                .expect("开流超时")
+                .expect("开流失败");
+            s.write_all(b"x").await.expect("写首字节触发 SYN");
+            streams.push(s);
+        }
+
+        // 先把每条流的 SYN 收齐（跳过连接级 Ping 等其它帧）。
+        let mut sids = Vec::with_capacity(N);
+        let syn_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while sids.len() < N {
+            let (typ, flags, sid, _) =
+                tokio::time::timeout_at(syn_deadline, read_yamux_frame(&mut raw_peer))
+                    .await
+                    .expect("等 SYN 超时")
+                    .expect("等 SYN 时对端关闭");
+            if typ == 0 && flags & 0x1 == 0x1 {
+                sids.push(sid);
+            }
+        }
+
+        // 每条流并发连续 shutdown 两次（复刻 h2 与 Bridge 收尾的重复关闭）。
+        let tasks: Vec<_> = streams
+            .into_iter()
+            .map(|mut s| {
+                tokio::spawn(async move {
+                    s.shutdown().await.expect("第一次 shutdown");
+                    s.shutdown().await.expect("第二次 shutdown");
+                })
+            })
+            .collect();
+        for t in tasks {
+            t.await.expect("shutdown 任务 join 失败");
+        }
+
+        let mut fins = std::collections::HashMap::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+        while let Ok(Some((typ, flags, sid, _))) =
+            tokio::time::timeout_at(deadline, read_yamux_frame(&mut raw_peer)).await
+        {
+            if typ == 0 && flags & 0x4 == 0x4 {
+                *fins.entry(sid).or_insert(0usize) += 1;
+            }
+        }
+        for sid in &sids {
+            assert_eq!(
+                fins.get(sid).copied().unwrap_or(0),
+                1,
+                "流 {sid} 的 FIN 数应恰为 1（多出的 FIN 会让官方 Go yamux 报 unexpected flag）"
+            );
+        }
     }
 
     /// x31 相关：rust-yamux 的 `MAX_ACK_BACKLOG = 256` 只是让第 257 次开流

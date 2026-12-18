@@ -70,7 +70,7 @@ pub async fn add_proxy(
     // 同名面板新增必须串行：A 失败后的回滚回执不能把随后成功的 B 关掉，
     // 两个 admin 任务并发时也避免两个 `ServerCmd` 在客户端 / 控制循环里交错。
     // 锁只护 `(run_id, 线上名)` 这一条代理，不阻塞其它名字 / 其它客户端。
-    let wire = NewProxy::from_config(&proxy, &client.user);
+    let wire = NewProxy::from_config(&proxy, &client.wire_user());
     let _add_lock = AdminAddLock::acquire((run_id.to_string(), wire.proxy_name.clone())).await;
 
     // **面板路径也必须过 RBAC 的逐条代理检查**。
@@ -210,7 +210,10 @@ pub async fn remove_proxy(registry: &Arc<Registry>, run_id: &str, name: &str) ->
     // 服务端直连那条路径（`serve.rs` 的 `NewProxy` 处理）一直是
     //   `add_user_prefix(user, strip_user_prefix(user, name))` 的幂等写法，
     //   面板这条路漏了那半截。现在抽成 `canonical_wire_name()` 让两处共用。
-    let wire_name = nfrp_common::util::canonical_wire_name(&client.user, name);
+    // 线上名前缀用 `wire_user` 而非 `user`：OIDC 下官方 frpc 按配置 user
+    // 拼名字（可能为空），服务端 `user` 却是验签后的 sub。见
+    // `ClientState::wire_user` 的说明。
+    let wire_name = nfrp_common::util::canonical_wire_name(&client.wire_user(), name);
     // 同样带上归属，避免误删其它租户的同名 visitor 记录。
     registry.visitors.remove(&client, &wire_name);
     if let Some(t) = registry.vhosts() {
@@ -258,7 +261,8 @@ pub async fn remove_proxy(registry: &Arc<Registry>, run_id: &str, name: &str) ->
     //
     // `wire_name` 既然已是 canonical 全名，剥掉前缀就是客户端契约里的名字；
     // 客户端侧另有兜底（兼容"客户端先升级、服务端还是旧版"的滚动升级窗口）。
-    let local_name = nfrp_common::util::strip_user_prefix(&client.user, &wire_name).to_string();
+    let local_name =
+        nfrp_common::util::strip_user_prefix(&client.wire_user(), &wire_name).to_string();
     match ask(
         &client,
         ServerCmd {

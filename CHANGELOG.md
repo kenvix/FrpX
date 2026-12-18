@@ -106,6 +106,26 @@
   `clap_complete`/`if-addrs` exemption（368 条，`cargo vet --locked` 通过）、
   `cargo audit` 依赖数更新；同步 README/站点 HTTP.sys/HTTP Upgrade/官方 0.72.1
   说明、安全文档链接与 fuzz/musl/NLink 计数。
+- **Round 28（HTTP.sys + 原始数据面正确性）** —— 修复普通 POST/PUT/chunked 请求
+  被误判 early-response 强制 `Connection: close`；WS/http-upgrade offload 的
+  work-conn 池生命周期（StartWorkConn 写已 Completed visitor 导致数据面不通）；
+  HTTP.sys 响应头线格式与 1xx/101 framing 校验；无显式端口 `httpSys` 前缀预检；
+  worker 池 spawn 失败丢任务；HTTP.sys 接入 AutoBox 规避与请求头 prefill
+  （分配 55KB→11KB/GET 的原型已合入）。新增 POST keep-alive、WS/HTTP Upgrade
+  数据面与 malformed response 回归。
+- **Round 28（官方 parity 扩展）** —— raw vhost 支持明文 **h2c**（prior-knowledge；
+  250 流/64KiB 头/10s 握手，HTTP.sys 仍仅 TLS HTTP/2）；HTTP/2 插件
+  `https2http`/`https2https`（ALPN、`enableHTTP2`、421、流控/ trailers/1xx）与
+  `static_file` 官方语义；vhost 转发头、`OPTIONS *`、401/407、gzip、响应版本与
+  CL+TE 语义；客户端 `/api/status` 官方形状、`--api-timeout`、stop/reload CSRF
+  兼容、官方 store JSON 双向读写与 visitors、assetsDir/pprof 对齐；服务端 admin
+  字段/时间/零序列/查询与路径编码；KCP 默认 TLS 与 `tls.enable=false` QUIC 对齐；
+  OIDC 官方 frpc 线上名、Windows CurrentUser+LocalMachine ROOT；VirtualNet IPv6
+  与 Wintun 唯一名；有符号/整型浮点配置、CLI 退出码、raw 5s 有界 drain。
+- **Round 28（质量门）** —— 测试总数 2531→2717，新增 h2c/h2 插件/关闭 drain/
+  KCP TLS/admin API 等回归；`cargo vet --locked` 371 条 exemption（新增
+  atomic-waker/fnv/h2/http）；修正 pprof cmdline 在单 argv 测试进程下的断言；
+  文档同步 h2c、HTTP.sys、pprof/assets、store、OIDC、VNet IPv6 等说明。
 
 ### Docs
 

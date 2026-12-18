@@ -1510,8 +1510,14 @@ fn includes_忽略_common_段语义校验但保留_strict_检查() {
 /// 而且是静默截断（收得到包、内容少一截），比报错难查得多。
 #[test]
 fn udp_packet_size_默认是_65507() {
-    assert_eq!(ServerConfig::default().udp_packet_size, MAX_UDP_PACKET_SIZE);
-    assert_eq!(ClientConfig::default().udp_packet_size, MAX_UDP_PACKET_SIZE);
+    assert_eq!(
+        ServerConfig::default().udp_packet_size,
+        MAX_UDP_PACKET_SIZE as i64
+    );
+    assert_eq!(
+        ClientConfig::default().udp_packet_size,
+        MAX_UDP_PACKET_SIZE as i64
+    );
     assert_eq!(MAX_UDP_PACKET_SIZE, 65507);
 }
 
@@ -1543,7 +1549,7 @@ fn udp_packet_size_会夹紧到有意义范围() {
         "超过 UDP 协议上限要夹住"
     );
     assert_eq!(
-        clamp_udp_packet_size(MAX_UDP_PACKET_SIZE),
+        clamp_udp_packet_size(MAX_UDP_PACKET_SIZE as i64),
         MAX_UDP_PACKET_SIZE
     );
 }

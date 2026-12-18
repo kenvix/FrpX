@@ -225,6 +225,13 @@ pub struct LoginResp {
     ///
     /// 注意要区分 `None`（官方 frps）与 `Some("")`（OIDC 空 `sub`）：后者
     /// 是**已经验证过的空身份**，客户端不能再用自报的 `user` 补前缀。
+    ///
+    /// Round 28 NS+OC：官方 frpc **不认**这个 NFRP 扩展字段（Go
+    /// `encoding/json` 忽略未知字段），线上名只按它自己配置的顶层 `user`
+    /// 拼（常为空 ⇒ 无前缀，如 `echo`）。所以 NFRP 服务端不能靠回显给官方
+    /// 客户端强加 `{sub}.` 前缀，必须原样接受它发来的线上名，回包也原样
+    /// 回显；否则官方客户端会 `StartProxy("subject.echo")` 找不到本地 `echo`
+    /// （详见 `server/src/pool.rs` 的 `ClientState::wire_user`）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user: Option<String>,
     /// 服务端**确认**启用的 NFrp 私有能力（见 [`NfrpCaps`]）。

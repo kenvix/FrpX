@@ -39,17 +39,30 @@
 //! 4. **收尾要发 `close_notify`**。`https2*` / `tls2raw` 是 frpc 自己当 TLS 服务端，
 //!    处理完直接 drop 只发 FIN、不发 `close_notify`；严格一点的客户端会把它判成
 //!    "连接被截断"。所以走 [`Bridge::run`]，无论成败都显式 `shutdown`。
+//!
+//! # 入站 HTTP/2（官方 v0.72.1 `enableHTTP2`）
+//!
+//! `https2http` / `https2https` 默认 ALPN 为 `["h2", "http/1.1"]`，协商到 `h2` 时
+//! 走 [`Bridge::serve_h2`]（`h2` crate 直接处理帧；上游仍是 HTTP/1.1）。显式
+//! `enableHTTP2 = false` 时 ALPN 只提供 `http/1.1`。这两个插件按官方
+//! `httpsserver.withMisdirectedRequestCheck` 对 TLS SNI 与 Host 做规范化比较，
+//! 不一致回 `421 Misdirected Request`。
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
+use bytes::Bytes;
+use h2::server::SendResponse;
+use h2::{RecvStream, SendStream};
+use http::{HeaderName, HeaderValue, Response, StatusCode};
 use nfrp_common::frp::stream::{BoxStream, PrefixedStream};
 use nfrp_common::frp::tls::{client_config, server_config, server_config_from_pem};
 use nfrp_common::http_relay::{
     body_length, connection_tokens, has_no_body, is_chunked, relay_body, relay_request_body,
-    wants_keep_alive, wants_upgrade, HeadParts, HttpIo, HOP_BY_HOP,
+    strip_hop_by_hop, validate_request_framing, validate_response_framing, wants_keep_alive,
+    wants_upgrade, HeadParts, HttpIo, HOP_BY_HOP,
 };
 use nfrp_common::util;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
@@ -77,6 +90,28 @@ const UPSTREAM_DIAL_TIMEOUT: Duration = Duration::from_secs(10);
 #[cfg(test)]
 const UPSTREAM_DIAL_TIMEOUT: Duration = Duration::from_secs(5);
 
+// ---- 入站 HTTP/2 资源上限 ----
+//
+// 与 `server/src/vhost/h2c.rs` 的 h2c 路径保持一致（Go net/http http2 默认值
+// 量级）：最多 250 条并发流、64 KiB 请求头列表、1 MiB 流级 / 8 MiB 连接级
+// 初始窗口；握手 10 秒超时。裸 `h2::server::handshake` 默认流数无上限、头部
+// 列表上限 16 MiB，公网访客可以靠大量 stream / 巨大头部把插件内存吃干。
+const H2_MAX_CONCURRENT_STREAMS: u32 = 250;
+const H2_MAX_HEADER_LIST_SIZE: u32 = 64 * 1024;
+const H2_INITIAL_WINDOW_SIZE: u32 = 1 << 20;
+const H2_INITIAL_CONNECTION_WINDOW_SIZE: u32 = 8 << 20;
+/// 请求体泵失败（例如上游提前 413 后关闭写端）时，再给响应泵的有界收尾时间：
+/// 上游已经写出的 413 必须还能转发给客户端，而不是被上传错误直接 reset。
+const H2_UPLOAD_ERROR_RESPONSE_GRACE: Duration = Duration::from_secs(2);
+/// 带请求体的 stream 在开始搬运 body 之前，先给「只读请求头就回 413/401」的
+/// 上游一个很短的提前响应窗口。否则上游可能在未读 body 时立刻 close：
+/// Windows 会发 RST，连已经写出的 413 都可能被对端丢掉（高负载并行时实测）。
+const H2_EARLY_RESPONSE_WINDOW: Duration = Duration::from_millis(10);
+#[cfg(not(test))]
+const H2_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+#[cfg(test)]
+const H2_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// 5 个桥接插件共用的实现。
 #[derive(Clone)]
 pub struct Bridge {
@@ -94,6 +129,12 @@ pub struct Bridge {
     extra_headers: BTreeMap<String, String>,
     /// 是否按官方的 `SetXForwarded` 补 `X-Forwarded-*`（只有 `https2*` 会）。
     set_x_forwarded: bool,
+    /// 官方 `https2http` / `https2https` 的 `enableHTTP2`（默认 true）。
+    ///
+    /// true：入站 TLS 的 ALPN 提供 `["h2", "http/1.1"]`，协商到 `h2` 时走
+    /// [`Bridge::serve_h2`]；false：只提供 `["http/1.1"]`（与官方清空
+    /// `TLSNextProto` 的结果一致）。
+    enable_http2: bool,
 }
 
 /// 插件通用配置：从 `ProxyConfig` 里取，构造时校验一次。
@@ -103,6 +144,33 @@ pub struct BridgeConfig {
     pub extra_headers: BTreeMap<String, String>,
     pub crt_path: String,
     pub key_path: String,
+    /// `https2http` / `https2https` 的 `enableHTTP2`（`None` 按默认 true 处理）。
+    pub enable_http2: bool,
+}
+
+/// 入站 TLS 握手后的协商结果：SNI 用于 421 Misdirected Request 检查，
+/// ALPN 用于判断是否进入 HTTP/2。
+#[derive(Clone, Default)]
+struct TlsMeta {
+    sni: Option<String>,
+    alpn_h2: bool,
+}
+
+/// 入站 HTTP/2 请求体的三种形态。
+#[derive(Clone, Copy, Debug)]
+enum H2BodyKind {
+    None,
+    Fixed(usize),
+    Chunked,
+}
+
+/// 出站（上游）响应的三种体形态；`UntilEof` 用于 HTTP/1.0 风格无框架响应。
+#[derive(Clone, Copy, Debug)]
+enum H2ResponseBody {
+    None,
+    Fixed(usize),
+    Chunked,
+    UntilEof,
 }
 
 impl Bridge {
@@ -146,6 +214,7 @@ impl Bridge {
     }
 
     fn plain(c: BridgeConfig, x_forwarded: bool, out_tls: bool) -> Self {
+        let enable_http2 = c.enable_http2;
         Self {
             in_tls: None,
             out_tls,
@@ -154,6 +223,7 @@ impl Bridge {
             host_rewrite: c.host_rewrite,
             extra_headers: c.extra_headers,
             set_x_forwarded: x_forwarded,
+            enable_http2,
         }
     }
 
@@ -178,7 +248,7 @@ impl Bridge {
             Box::pin(PrefixedStream::new(leftover, stream))
         };
         match self.in_tls.clone() {
-            None => self.run(stream, ctx).await,
+            None => self.run(stream, None, ctx).await,
             Some(cfg) => {
                 let accepted = tokio::time::timeout(
                     Duration::from_secs(60),
@@ -192,7 +262,12 @@ impl Bridge {
                         ctx.proxy_name
                     )
                 })?;
-                self.run(accepted, ctx).await
+                let (_, conn) = accepted.get_ref();
+                let tls = TlsMeta {
+                    sni: conn.server_name().map(str::to_string),
+                    alpn_h2: conn.alpn_protocol() == Some(&b"h2"[..]),
+                };
+                self.run(accepted, Some(tls), ctx).await
             }
         }
     }
@@ -205,14 +280,18 @@ impl Bridge {
     /// EOF"判成连接被截断，报 `peer closed connection without sending TLS close_notify`；
     /// 用户看到的就是"这个 https 代理时好时坏"。官方 frpc 走 Go 的 `http.Server` +
     /// `tls.Conn`，`Close()` 是带 close_notify 的，行为必须对齐。
-    async fn run<S>(self, mut stream: S, ctx: &Ctx<'_>) -> Result<()>
+    async fn run<S>(self, mut stream: S, tls: Option<TlsMeta>, ctx: &Ctx<'_>) -> Result<()>
     where
         S: AsyncRead + AsyncWrite + Unpin + 'static,
     {
+        let sni = tls.as_ref().and_then(|t| t.sni.clone());
+        let use_h2 = self.enable_http2 && tls.as_ref().is_some_and(|t| t.alpn_h2);
         let r = if self.raw {
             self.serve_raw(&mut stream, ctx).await
+        } else if use_h2 {
+            self.serve_h2(&mut stream, sni.as_deref(), ctx).await
         } else {
-            self.serve_http(&mut stream, ctx).await
+            self.serve_http(&mut stream, sni.as_deref(), ctx).await
         };
         // 失败也要关：让对端拿到明确的结束信号，而不是一条半截连接。
         let _ = stream.shutdown().await;
@@ -305,7 +384,7 @@ impl Bridge {
     }
 
     /// 读一条请求 → 改写 → 转发 → 把响应搬回来，直到任一端要求关闭。
-    async fn serve_http<S>(&self, stream: &mut S, ctx: &Ctx<'_>) -> Result<()>
+    async fn serve_http<S>(&self, stream: &mut S, sni: Option<&str>, ctx: &Ctx<'_>) -> Result<()>
     where
         S: AsyncRead + AsyncWrite + Unpin + 'static,
     {
@@ -319,6 +398,31 @@ impl Bridge {
                 return Ok(());
             };
             let mut req = HeadParts::parse(&lines)?;
+            // 官方 `httpsserver.withMisdirectedRequestCheck`：TLS SNI 与 Host
+            // 规范化后不一致 → 421 Misdirected Request（空正文）。`tls2raw` 不走
+            // 这里；明文 `http2*` 的 sni 是 None，也不检查。SNI 为空（客户端没发）
+            // 时与 Go 一样放行。
+            if let Some(sni) = sni {
+                // 官方 `r.Host`：绝对形式请求目标的 authority 优先，否则 Host 头。
+                // 只看 Host 头会被 `GET http://evil.example/hello` 绕过 421 检查。
+                let effective_host = effective_request_host(&req);
+                if !host_matches_sni(sni, effective_host) {
+                    debug!(
+                        proxy = %ctx.proxy_name,
+                        %sni,
+                        host = %effective_host,
+                        "TLS SNI 与 Host 不一致，回 421 Misdirected Request"
+                    );
+                    io.stream
+                        .write_all(
+                            b"HTTP/1.1 421 Misdirected Request\r\n\
+                              Content-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await?;
+                    io.stream.flush().await?;
+                    return Ok(());
+                }
+            }
             let client_keep = wants_keep_alive(&req);
             let client_http_1_0 = req
                 .start_token(2)
@@ -464,11 +568,12 @@ impl Bridge {
                 .iter()
                 .map(|s| s.to_string())
                 .collect();
-            let te_values: Vec<String> = resp
-                .get_all("transfer-encoding")
-                .iter()
-                .map(|s| s.to_string())
-                .collect();
+            // 新 common 的 `strip_hop_by_hop` 会按 Go `fixLength` 口径规范化
+            // framing（chunked 时删 CL、相同重复 CL 合并、无正文状态删 CL/TE）。
+            // 在剥头之前先记下原始语义，后面只补回被 `Connection` 点名剥掉的
+            // framing 头，不能把规范化结果又加回去。
+            let response_is_chunked = is_chunked(&resp);
+            let response_no_body = has_no_body(&resp);
 
             // 升级（WebSocket 之类）：101 之后这条连接就是**裸字节**，
             // 不再是 HTTP 了，后面只需双向对拷。
@@ -483,8 +588,8 @@ impl Bridge {
             // / `Transport` 也按方法丢弃 HEAD 的正文；把它当普通响应读会等不到
             // 字节（上游没发）并破坏同一条 keep-alive 连接上的下一条响应。
             let framed = method_is_head
-                || has_no_body(&resp)
-                || is_chunked(&resp)
+                || response_no_body
+                || response_is_chunked
                 || body_length(&resp).is_some()
                 || switched;
             // 访客侧的 keep-alive 只看**访客自己**还想不想复用、以及这条响应
@@ -515,14 +620,16 @@ impl Bridge {
             //
             // 顺序：**先剥、再写我们自己的 `Connection`**（否则刚写的会被剥掉）。
             nfrp_common::http_relay::strip_hop_by_hop(&mut resp);
-            if resp.count("content-length") == 0 {
-                for v in cl_values {
-                    resp.headers.push(("Content-Length".to_string(), v));
-                }
-            }
-            if resp.count("transfer-encoding") == 0 {
-                for v in te_values {
-                    resp.headers.push(("Transfer-Encoding".to_string(), v));
+            if !response_no_body {
+                if response_is_chunked {
+                    if resp.count("transfer-encoding") == 0 {
+                        resp.set("Transfer-Encoding", "chunked");
+                    }
+                    resp.remove("content-length");
+                } else if resp.count("content-length") == 0 {
+                    if let Some(v) = cl_values.first() {
+                        resp.set("Content-Length", v);
+                    }
                 }
             }
             if switched {
@@ -570,6 +677,409 @@ impl Bridge {
                 return Ok(());
             }
         }
+    }
+
+    /// 官方 `https2http` / `https2https` 在 ALPN 协商为 `h2` 时的入站路径。
+    ///
+    /// 入站用 `h2` 直接处理 HTTP/2 帧；每个 stream 在独立任务里复用手写
+    /// HTTP/1.1 上游转发逻辑（官方 `httputil.ReverseProxy` 对明文 / 带自定义
+    /// `TLSClientConfig` 的 Transport 也是向源站发 HTTP/1.1，不协商上游 h2）。
+    /// 所以 `enableHTTP2` 只影响 frpc 这一侧的入站协议。
+    async fn serve_h2<S>(&self, stream: &mut S, sni: Option<&str>, ctx: &Ctx<'_>) -> Result<()>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + 'static,
+    {
+        let mut builder = h2::server::Builder::new();
+        builder
+            .max_concurrent_streams(H2_MAX_CONCURRENT_STREAMS)
+            .max_header_list_size(H2_MAX_HEADER_LIST_SIZE)
+            .initial_window_size(H2_INITIAL_WINDOW_SIZE)
+            .initial_connection_window_size(H2_INITIAL_CONNECTION_WINDOW_SIZE);
+        let mut conn = tokio::time::timeout(H2_HANDSHAKE_TIMEOUT, builder.handshake(stream))
+            .await
+            .map_err(|_| anyhow!("HTTP/2 入站握手超时（{H2_HANDSHAKE_TIMEOUT:?}）"))?
+            .context("HTTP/2 入站握手失败（ALPN 已协商 h2）")?;
+        // h2 的 `Connection` 必须持续被 poll，所有 stream 的收发才会推进；
+        // 这里用 accept 循环轮询它，每个 request 交给独立任务（支持多路复用 /
+        // 并发 stream，gRPC 这类长连接必需）。
+        let mut tasks: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
+        // `max_concurrent_streams` 是发给对端的 SETTINGS；对不守规矩、超额发流
+        // 的客户端再用信号量兜底：最多 250 个 stream 任务同时进入上游转发，
+        // 多余的排队等待（仍由 accept 循环继续 poll 连接）。避免任务/上游连接
+        // 无界增长。
+        let stream_permits = Arc::new(tokio::sync::Semaphore::new(
+            H2_MAX_CONCURRENT_STREAMS as usize,
+        ));
+        loop {
+            tokio::select! {
+                joined = tasks.join_next(), if !tasks.is_empty() => {
+                    if let Some(Err(e)) = joined {
+                        if e.is_panic() {
+                            debug!(proxy = %ctx.proxy_name, "HTTP/2 stream 任务 panic：{e}");
+                        }
+                    }
+                }
+                accepted = conn.accept() => {
+                    match accepted {
+                        Some(Ok((req, respond))) => {
+                            let bridge = self.clone();
+                            let proxy_name = ctx.proxy_name.to_string();
+                            let src = ctx.src;
+                            let dns_server = ctx.dns_server.to_string();
+                            let sni = sni.map(str::to_string);
+                            let permits = stream_permits.clone();
+                            tasks.spawn(async move {
+                                let Ok(_permit) = permits.acquire_owned().await else {
+                                    return;
+                                };
+                                let ctx = Ctx {
+                                    proxy_name: &proxy_name,
+                                    src,
+                                    dns_server: &dns_server,
+                                    proxy_header: None,
+                                };
+                                if let Err(e) =
+                                    bridge.serve_h2_request(req, respond, sni.as_deref(), &ctx).await
+                                {
+                                    log_failure(ctx.proxy_name, &e);
+                                }
+                            });
+                        }
+                        Some(Err(e)) => {
+                            debug!(proxy = %ctx.proxy_name, "HTTP/2 连接错误：{e}");
+                            break;
+                        }
+                        None => break,
+                    }
+                }
+            }
+        }
+        // 连接已关闭（对端 GOAWAY / EOF）；`JoinSet` 被 drop 时 abort 尚未结束的
+        // stream 任务并释放各自的上游连接，避免悬挂上游把任务永久留下。
+        Ok(())
+    }
+
+    /// 处理一条 HTTP/2 stream：SNI/Host 检查 → 转成 HTTP/1.1 上游请求 →
+    /// 把上游 HTTP/1.1 响应转回 HTTP/2 的 HEADERS / DATA / trailers。
+    async fn serve_h2_request(
+        &self,
+        req: http::Request<RecvStream>,
+        mut respond: SendResponse<Bytes>,
+        sni: Option<&str>,
+        ctx: &Ctx<'_>,
+    ) -> Result<()> {
+        let (parts, mut recv) = req.into_parts();
+        let method = parts.method.as_str().to_string();
+        let target = parts
+            .uri
+            .path_and_query()
+            .map(|pq| pq.as_str().to_string())
+            .unwrap_or_else(|| "/".to_string());
+        let authority = parts
+            .uri
+            .authority()
+            .map(|a| a.as_str().to_string())
+            .filter(|a| !a.is_empty());
+        let host_header = parts
+            .headers
+            .get(http::header::HOST)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        let mut headers: Vec<(String, String)> = Vec::with_capacity(parts.headers.len() + 1);
+        for (name, value) in parts.headers.iter() {
+            if name == http::header::HOST {
+                continue;
+            }
+            headers.push((
+                name.as_str().to_string(),
+                String::from_utf8_lossy(value.as_bytes()).into_owned(),
+            ));
+        }
+        // Go 的 HTTP/2 服务端把 `:authority` 映射成 `r.Host`（没有时才看 `Host`
+        // 头）；转发给上游时它表现为一个普通 `Host` 头。
+        if let Some(a) = authority {
+            headers.push(("Host".to_string(), a));
+        } else if let Some(h) = host_header {
+            headers.push(("Host".to_string(), h));
+        }
+        let mut req = HeadParts {
+            // 上游这一跳是 HTTP/1.1。
+            start_line: format!("{method} {target} HTTP/1.1"),
+            headers,
+        };
+
+        // 与 H1 路径相同的 421 Misdirected Request 检查。
+        if let Some(sni) = sni {
+            if !host_matches_sni(sni, req.get("host").unwrap_or("")) {
+                debug!(
+                    proxy = %ctx.proxy_name,
+                    %sni,
+                    host = ?req.get("host"),
+                    "TLS SNI 与 Host 不一致，回 421 Misdirected Request"
+                );
+                return send_h2_421(&mut respond).await;
+            }
+        }
+
+        // RFC 9113：HTTP/2 不用 `Transfer-Encoding` 分帧；它只描述这一跳的
+        // chunked 编码，不能原样带到 HTTP/1.1 上游。请求体边界由 Content-Length
+        // 或「没有 CL 且 END_STREAM 未置位 → 上游 chunked」决定。
+        req.remove("transfer-encoding");
+        if let Err(why) = validate_request_framing(&req) {
+            debug!(proxy = %ctx.proxy_name, "HTTP/2 请求 framing 非法，回 400：{why}");
+            return send_h2_error(&mut respond, StatusCode::BAD_REQUEST, &format!("{why}\n")).await;
+        }
+        let body_kind = if let Some(n) = body_length(&req) {
+            if n == 0 {
+                H2BodyKind::None
+            } else {
+                H2BodyKind::Fixed(n)
+            }
+        } else if recv.is_end_stream() {
+            H2BodyKind::None
+        } else {
+            H2BodyKind::Chunked
+        };
+        if matches!(body_kind, H2BodyKind::Chunked) {
+            // 与 Go Transport 对未知长度请求体的行为一致：发给 HTTP/1.1 上游时
+            // 用 chunked（H2 的 DATA 帧本身没有 Content-Length）。
+            req.set("Transfer-Encoding", "chunked");
+        }
+
+        // HTTP/2 的 Expect: 100-continue：立刻回 100（Go 的 http2 服务端在
+        // handler 读 body 时也会发 100），再把 Expect 从上游请求里摘掉。
+        if req
+            .get("expect")
+            .is_some_and(|v| v.eq_ignore_ascii_case("100-continue"))
+        {
+            let info = Response::builder().status(StatusCode::CONTINUE).body(())?;
+            respond.send_informational(info)?;
+            req.remove("expect");
+        }
+
+        // Upgrade / Connection 在 HTTP/2 里不是标准机制：按普通请求转发。
+        let head = self.rewrite_request(&mut req, ctx, false);
+        let up = match self.dial_upstream(ctx.dns_server).await {
+            Ok(up) => up,
+            Err(e) => {
+                // 与 Go ReverseProxy 一致：上游拨号失败回 502，而不是只 reset stream。
+                let _ = send_h2_error(&mut respond, StatusCode::BAD_GATEWAY, "Bad Gateway\n").await;
+                return Err(e);
+            }
+        };
+        // 把上游拆成读 / 写两半：请求体泵与响应泵必须并发。
+        //   * 上游提前回 413 / 401（或 200 全双工 gRPC 响应）时，不能等客户端
+        //     把整个请求体送完才去读响应；
+        //   * 用 `select!` 同时推进两半：响应完成（含提前拒绝）立即丢掉请求体
+        //     泵并半关闭上游写端；请求体先送完则继续等响应。
+        let (read_half, mut write_half) = tokio::io::split(up);
+        write_half.write_all(&head).await?;
+        write_half.flush().await?;
+        let mut up_read = HttpIo::new(read_half);
+        {
+            let upload = relay_h2_request_body(&mut recv, &mut write_half, body_kind);
+            tokio::pin!(upload);
+            let response =
+                self.serve_h2_response(&mut up_read, &mut respond, method == "HEAD", ctx);
+            tokio::pin!(response);
+            let mut early_done = false;
+            if !matches!(body_kind, H2BodyKind::None) {
+                // 极短的提前响应窗口：让「读完请求头就回 413/401」的上游在
+                // 我们灌入大量 body 之前完成响应，避免上游带未读 body close
+                // 发 RST 把响应冲掉。窗口内响应未完整结束时继续下面的并发 select。
+                if let Ok(r) = tokio::time::timeout(H2_EARLY_RESPONSE_WINDOW, &mut response).await {
+                    r?;
+                    early_done = true;
+                }
+            }
+            if !early_done {
+                tokio::select! {
+                // 响应先就绪时优先采用（含上游提前 413 / 401）；防止两端同时
+                // 就绪时随机选中 upload 而把已经拿到的响应拖住。
+                biased;
+                r = &mut response => {
+                    // 响应已结束（包括上游提前 413 / 401）：立刻丢掉 upload future，
+                    // 不再等待客户端把剩余的请求体送完。
+                    r?;
+                }
+                upload_result = &mut upload => {
+                    match upload_result {
+                        Ok(()) => {
+                            // 请求体送完了：继续等完整响应（响应也可能已在并发中流出）。
+                            response.await?;
+                        }
+                        Err(upload_err) => {
+                            debug!(
+                                proxy = %ctx.proxy_name,
+                                "HTTP/2 请求体转发失败（继续尝试转发上游响应）：{upload_err:#}"
+                            );
+                            // 上传失败（常见于上游提前响应后关闭/停止读取写端）：
+                            // 不能直接 `r?` 丢掉 response future —— 上游可能已经
+                            // 写出 413 / 401。给响应一个有界转发机会；能完整转发
+                            // 则以响应为准，否则才上抛上传错误。
+                            match tokio::time::timeout(
+                                H2_UPLOAD_ERROR_RESPONSE_GRACE,
+                                &mut response,
+                            )
+                            .await
+                            {
+                                Ok(r) => {
+                                    if let Err(e) = &r {
+                                        debug!(
+                                            proxy = %ctx.proxy_name,
+                                            "上传失败后转发上游响应失败：{e:#}"
+                                        );
+                                    }
+                                    r?;
+                                }
+                                Err(_) => {
+                                    debug!(
+                                        proxy = %ctx.proxy_name,
+                                        "上传失败后等待上游响应超时（{:?}），上抛上传错误",
+                                        H2_UPLOAD_ERROR_RESPONSE_GRACE
+                                    );
+                                    return Err(upload_err);
+                                }
+                            }
+                        }
+                    }
+                }
+                }
+            }
+        }
+        // 提前响应时半关闭上游写端（FIN / TLS close_notify），告诉上游不再有
+        // 更多请求体；正常路径此时 upload 已经完成。
+        let _ = write_half.shutdown().await;
+        Ok(())
+    }
+
+    /// 读取上游 HTTP/1.1 响应并转发为 h2；由 [`Self::serve_h2_request`] 与请求体
+    /// 泵并发执行（因此上游可以在请求体尚未结束时提前响应或流式全双工响应）。
+    async fn serve_h2_response<S>(
+        &self,
+        up: &mut HttpIo<S>,
+        respond: &mut SendResponse<Bytes>,
+        method_is_head: bool,
+        ctx: &Ctx<'_>,
+    ) -> Result<()>
+    where
+        S: AsyncRead + Unpin,
+    {
+        let mut resp = loop {
+            // 等上游响应时同时盯着这个 h2 stream 是否被客户端 RST_STREAM 取消；
+            // 客户端撤离后立刻释放上游连接，不必替它等到上游返回（对齐 H1 路径
+            // 的 `wait_upstream` 取消语义，也避免悬挂上游留下任务）。
+            let resp_lines = {
+                let mut reset = std::pin::pin!(std::future::poll_fn(|cx| respond.poll_reset(cx)));
+                tokio::select! {
+                    lines = up.read_head() => match lines {
+                        Ok(v) => v,
+                        Err(e) => {
+                            debug!(proxy = %ctx.proxy_name, "等待上游响应失败：{e:#}");
+                            return Err(e);
+                        }
+                    },
+                    reset = &mut reset => {
+                        match reset {
+                            Ok(reason) => {
+                                debug!(
+                                    proxy = %ctx.proxy_name,
+                                    ?reason,
+                                    "HTTP/2 stream 被客户端重置，释放上游连接"
+                                );
+                                return Ok(());
+                            }
+                            Err(e) => return Err(e.into()),
+                        }
+                    }
+                }
+            };
+            let Some(resp_lines) = resp_lines else {
+                bail!("上游 {} 在返回任何响应之前就关闭了连接", self.local_addr);
+            };
+            let mut r = HeadParts::parse(&resp_lines)?;
+            if let Err(why) = validate_response_framing(&r) {
+                debug!(
+                    proxy = %ctx.proxy_name,
+                    "上游响应 framing 非法，拒绝转发并回 502：{why}"
+                );
+                let body = format!("上游返回的响应报头不合法（framing 走私风险）：{why}\n");
+                let _ = send_h2_error(respond, StatusCode::BAD_GATEWAY, &body).await;
+                return Ok(());
+            }
+            let code = r.start_token(1).unwrap_or("");
+            if code.starts_with('1') && code != "101" {
+                // 103 Early Hints / 102 Processing 等中间响应：作为 informational
+                // HEADERS 发给客户端，继续等同一上游的最终响应。
+                strip_hop_by_hop(&mut r);
+                r.remove("content-length");
+                r.remove("transfer-encoding");
+                let info = h2_response_from_head(&r)?;
+                respond.send_informational(info)?;
+                continue;
+            }
+            break r;
+        };
+
+        let code = resp.start_token(1).unwrap_or("").to_string();
+        // HTTP/2 不支持 101 之后的裸字节隧道；把它当无正文的最终响应转给客户端。
+        let switched = code == "101";
+        let cl_values: Vec<String> = resp
+            .get_all("content-length")
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let trailer_declaration = resp.get("trailer").map(str::to_string);
+        // `strip_hop_by_hop` 会剥掉 `Transfer-Encoding` 之前的 framing 判定必须
+        // 用原始头；先把 chunked 状态记下来，否则会被误当成 UntilEof 把
+        // chunked 线格式原样塞进 DATA 帧。
+        let response_is_chunked = is_chunked(&resp);
+        let response_no_body = has_no_body(&resp);
+        strip_hop_by_hop(&mut resp);
+        // H2 帧自己分帧，不转发 `Transfer-Encoding: chunked`。
+        resp.remove("transfer-encoding");
+        // go 口径：chunked 时 CL 已被规范化删除（不能为 H2 加回去）；无正文状态
+        // 没有 CL/TE。只有普通定长响应被 `Connection` 点名剥掉 CL 时才补回。
+        if !response_no_body && !response_is_chunked && resp.count("content-length") == 0 {
+            if let Some(v) = cl_values.first() {
+                resp.headers.push(("Content-Length".to_string(), v.clone()));
+            }
+        }
+        // 官方 H2 响应保留上游的 `Trailer` 声明（Go 的 ReverseProxy 也会把
+        // resp.Trailer 的 key 重新声明出来）；这样 gRPC 客户端才知道要读 trailers。
+        if let Some(t) = trailer_declaration {
+            if resp.get("trailer").is_none() {
+                resp.headers.push(("Trailer".to_string(), t));
+            }
+        }
+
+        let body_kind = if method_is_head || switched || response_no_body {
+            H2ResponseBody::None
+        } else if response_is_chunked {
+            H2ResponseBody::Chunked
+        } else if let Some(n) = body_length(&resp) {
+            if n == 0 {
+                H2ResponseBody::None
+            } else {
+                H2ResponseBody::Fixed(n)
+            }
+        } else {
+            H2ResponseBody::UntilEof
+        };
+        let mut response = h2_response_from_head(&resp)?;
+        if switched {
+            // HTTP/2 不能把 101 当作最终状态（RFC 9113 §15.2 / Go h2 行为）。
+            // 与 h2c 的 `build_101_response` 同样映射成 200；Upgrade / Connection
+            // 已在 `strip_hop_by_hop` 剥掉。本桥接不支持 101 之后的裸字节隧道，
+            // 因此以无正文的 200 END_STREAM 结束该 stream。
+            *response.status_mut() = StatusCode::OK;
+        }
+        let end_now = matches!(body_kind, H2ResponseBody::None);
+        let mut send = respond.send_response(response, end_now)?;
+        if !end_now {
+            relay_h2_response_body(up, &mut send, body_kind).await?;
+        }
+        Ok(())
     }
 
     /// 连上游：明文或 TLS（不校验证书，对齐官方的 `InsecureSkipVerify: true`）。
@@ -627,6 +1137,11 @@ impl Bridge {
 
     /// 把客户端发来的请求改写成"发给上游"的样子，返回序列化后的头字节。
     fn rewrite_request(&self, req: &mut HeadParts, ctx: &Ctx<'_>, upgrading: bool) -> Vec<u8> {
+        // Go 的 `r.Host`：绝对形式请求目标的 authority 优先，否则 Host 头。
+        // 必须在把请求行改写成 origin-form **之前**取，否则绝对形式信息已丢失。
+        let effective_host = effective_request_host(req).to_string();
+        let had_absolute_target =
+            absolute_target_authority(req.start_token(1).unwrap_or("")).is_some();
         // ---- 1. 请求行：绝对形式 → 原始形式 ----
         // 代理可能按 `GET http://host/path HTTP/1.1` 的绝对形式发过来，
         // 但转发给上游（一个普通源站）必须还原成 `GET /path HTTP/1.1`。
@@ -657,8 +1172,7 @@ impl Bridge {
                 }
                 None => req.remove("x-forwarded-for"),
             }
-            let inbound_host = req.get("host").unwrap_or("").to_string();
-            req.set("X-Forwarded-Host", &inbound_host);
+            req.set("X-Forwarded-Host", &effective_host);
             req.set("X-Forwarded-Proto", "https");
         } else if self.in_tls.is_some() {
             // 理论上到不了（https2* 都走上面那个分支），留个兜底免得以后加插件时漏掉。
@@ -736,6 +1250,10 @@ impl Bridge {
         // ---- 4. Host 与自定义头 ----
         if !self.host_rewrite.trim().is_empty() {
             req.set("Host", self.host_rewrite.trim());
+        } else if had_absolute_target && !effective_host.is_empty() {
+            // 官方 `r.Host` 来自绝对形式 URI 的 authority：即使客户端另带了
+            // 不一致的 Host 头，转发给上游的也应是 URI authority。
+            req.set("Host", &effective_host);
         }
         for (k, v) in &self.extra_headers {
             req.set(k, v);
@@ -743,6 +1261,248 @@ impl Bridge {
 
         let _ = ctx;
         req.to_bytes()
+    }
+}
+
+/// 把 HTTP/1.1 响应头转成 h2 的 `http::Response<()>`（正文另发 DATA 帧）。
+fn h2_response_from_head(parts: &HeadParts) -> Result<Response<()>> {
+    let code = parts
+        .start_token(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .context("HTTP 状态码非法")?;
+    let status = StatusCode::from_u16(code).context("HTTP 状态码越界")?;
+    let mut response = Response::builder().status(status).body(())?;
+    for (k, v) in &parts.headers {
+        let name =
+            HeaderName::from_bytes(k.as_bytes()).with_context(|| format!("响应头名非法：{k:?}"))?;
+        let value = HeaderValue::from_str(v).with_context(|| format!("响应头值非法：{v:?}"))?;
+        response.headers_mut().append(name, value);
+    }
+    Ok(response)
+}
+
+/// 421 Misdirected Request：与官方 `w.WriteHeader(421)` 一样空正文、`content-length: 0`。
+async fn send_h2_421(respond: &mut SendResponse<Bytes>) -> Result<()> {
+    let response = Response::builder()
+        .status(StatusCode::MISDIRECTED_REQUEST)
+        .header("content-length", "0")
+        .body(())?;
+    respond.send_response(response, true)?;
+    Ok(())
+}
+
+/// h2 流上的纯文本错误响应（400 / 502）。把完整正文发完并置 END_STREAM。
+async fn send_h2_error(
+    respond: &mut SendResponse<Bytes>,
+    status: StatusCode,
+    body: &str,
+) -> Result<()> {
+    let response = Response::builder()
+        .status(status)
+        .header("content-type", "text/plain; charset=utf-8")
+        .header("content-length", body.len().to_string())
+        .body(())?;
+    if body.is_empty() {
+        respond.send_response(response, true)?;
+        return Ok(());
+    }
+    let mut send = respond.send_response(response, false)?;
+    send_h2_chunk(&mut send, Bytes::copy_from_slice(body.as_bytes()), true).await?;
+    Ok(())
+}
+
+/// 按 h2 的流控窗口发送一个 DATA chunk；容量不足时等 `poll_capacity`。
+///
+/// 不能直接用 `send_data` 无脑流式写：按 h2 文档，未 reserve 的缓冲是无界的，
+/// 大响应 / 慢客户端会把整条响应堆在内存里。这里与上游读取形成背压。
+async fn send_h2_chunk(
+    send: &mut SendStream<Bytes>,
+    mut data: Bytes,
+    end_of_stream: bool,
+) -> Result<()> {
+    let total = data.len();
+    if total == 0 {
+        if end_of_stream {
+            send.send_data(Bytes::new(), true)?;
+        }
+        return Ok(());
+    }
+    let mut offset = 0usize;
+    while offset < total {
+        let mut cap = send.capacity();
+        if cap == 0 {
+            send.reserve_capacity(total - offset);
+            cap = match std::future::poll_fn(|cx| send.poll_capacity(cx)).await {
+                Some(Ok(n)) => n,
+                Some(Err(e)) => return Err(e.into()),
+                None => bail!("HTTP/2 发送流已被对端关闭"),
+            };
+        }
+        let take = cap.min(total - offset);
+        let chunk = data.split_to(take);
+        let last = offset + take == total;
+        send.send_data(chunk, end_of_stream && last)?;
+        offset += take;
+    }
+    Ok(())
+}
+
+/// 把 h2 请求体按 `H2BodyKind` 转发给 HTTP/1.1 上游。
+///
+/// * `Fixed(n)`：原样写 n 字节（Content-Length 已在上游请求头里）；
+/// * `Chunked`：上游请求头带 `Transfer-Encoding: chunked`，每个 DATA chunk
+///   编码成一个 HTTP/1.1 chunk；trailers 也按 chunked trailer 行转发；
+/// * `None`：不读请求体（END_STREAM 在 HEADERS 上或 CL=0）。
+///
+/// 每收到一块都 `release_capacity`，否则客户端发送窗口只有 64 KiB，
+/// 超过窗口的上传会永久卡住。
+async fn relay_h2_request_body<W: AsyncWrite + Unpin>(
+    recv: &mut RecvStream,
+    up: &mut W,
+    kind: H2BodyKind,
+) -> Result<()> {
+    match kind {
+        H2BodyKind::None => Ok(()),
+        H2BodyKind::Fixed(mut remaining) => {
+            while remaining > 0 {
+                let Some(chunk) = recv.data().await else {
+                    bail!("HTTP/2 客户端在请求体完整送达前结束了流（还差 {remaining} 字节）");
+                };
+                let chunk = chunk?;
+                let _ = recv.flow_control().release_capacity(chunk.len());
+                if chunk.is_empty() {
+                    continue;
+                }
+                let take = chunk.len().min(remaining);
+                up.write_all(&chunk[..take]).await?;
+                up.flush().await?;
+                remaining -= take;
+                // 让出一次调度：若上游已经写出 413 / 401，响应泵在下一个
+                // select 轮次就能读到并优先转发，而不是被连续就绪的 upload
+                // future 一直抢占（Windows 上上游随即 close 可能发 RST，晚读
+                // 会连 413 一起丢掉）。
+                tokio::task::yield_now().await;
+            }
+            Ok(())
+        }
+        H2BodyKind::Chunked => {
+            loop {
+                match recv.data().await {
+                    None => break,
+                    Some(Err(e)) => return Err(e.into()),
+                    Some(Ok(chunk)) => {
+                        let len = chunk.len();
+                        let _ = recv.flow_control().release_capacity(len);
+                        if len == 0 {
+                            continue;
+                        }
+                        up.write_all(format!("{len:x}\r\n").as_bytes()).await?;
+                        up.write_all(&chunk).await?;
+                        up.write_all(b"\r\n").await?;
+                        up.flush().await?;
+                        tokio::task::yield_now().await;
+                    }
+                }
+            }
+            let trailers = recv.trailers().await?;
+            up.write_all(b"0\r\n").await?;
+            if let Some(trailers) = trailers {
+                for (name, value) in trailers.iter() {
+                    let v = String::from_utf8_lossy(value.as_bytes());
+                    let v = v.replace(['\r', '\n'], "");
+                    up.write_all(format!("{name}: {v}\r\n").as_bytes()).await?;
+                }
+            }
+            up.write_all(b"\r\n").await?;
+            up.flush().await?;
+            Ok(())
+        }
+    }
+}
+
+/// 把上游 HTTP/1.1 响应体转成 h2 DATA 帧 / trailers。
+async fn relay_h2_response_body<S: AsyncRead + Unpin>(
+    up: &mut HttpIo<S>,
+    send: &mut SendStream<Bytes>,
+    kind: H2ResponseBody,
+) -> Result<()> {
+    match kind {
+        H2ResponseBody::None => Ok(()),
+        H2ResponseBody::Fixed(mut remaining) => {
+            while remaining > 0 {
+                if up.available() == 0 && up.fill().await? == 0 {
+                    bail!("上游提前结束（还差 {remaining} 字节）");
+                }
+                let take = up.available().min(remaining).min(64 * 1024);
+                let data = up.take(take);
+                remaining -= take;
+                send_h2_chunk(send, Bytes::from(data), remaining == 0).await?;
+            }
+            Ok(())
+        }
+        H2ResponseBody::UntilEof => loop {
+            if up.available() > 0 {
+                let take = up.available().min(64 * 1024);
+                let data = up.take(take);
+                send_h2_chunk(send, Bytes::from(data), false).await?;
+                continue;
+            }
+            if up.fill().await? == 0 {
+                send_h2_chunk(send, Bytes::new(), true).await?;
+                return Ok(());
+            }
+        },
+        H2ResponseBody::Chunked => {
+            // 与 `relay_chunked_stream` 相同的 chunked 解码循环，只是输出变成
+            // DATA 帧；终止块后的 trailer 行转成 h2 trailers。
+            let mut line_buf: Vec<u8> = Vec::with_capacity(64);
+            loop {
+                up.read_line_into(&mut line_buf).await?;
+                let size = {
+                    let line = String::from_utf8_lossy(&line_buf);
+                    let size_part = line.split(';').next().unwrap_or("").trim();
+                    usize::from_str_radix(size_part, 16)
+                        .map_err(|_| anyhow!("chunk 长度非法：{size_part:?}"))?
+                };
+                if size == 0 {
+                    let mut trailers = http::HeaderMap::new();
+                    loop {
+                        up.read_line_into(&mut line_buf).await?;
+                        if line_buf.is_empty() {
+                            break;
+                        }
+                        let line = String::from_utf8_lossy(&line_buf);
+                        if let Some((k, v)) = line.split_once(':') {
+                            if let (Ok(name), Ok(value)) = (
+                                HeaderName::from_bytes(k.trim().as_bytes()),
+                                HeaderValue::from_str(v.trim()),
+                            ) {
+                                trailers.append(name, value);
+                            }
+                        }
+                    }
+                    if trailers.is_empty() {
+                        send_h2_chunk(send, Bytes::new(), true).await?;
+                    } else {
+                        send.send_trailers(trailers)?;
+                    }
+                    return Ok(());
+                }
+                let mut remaining = size;
+                while remaining > 0 {
+                    if up.available() == 0 && up.fill().await? == 0 {
+                        bail!("上游 chunked 响应提前结束");
+                    }
+                    let take = up.available().min(remaining).min(64 * 1024);
+                    let data = up.take(take);
+                    remaining -= take;
+                    send_h2_chunk(send, Bytes::from(data), false).await?;
+                }
+                // 跳过 chunk 末尾的 CRLF（`read_n_into` 在数据不足时会自己 `fill`）。
+                let mut crlf: Vec<u8> = Vec::with_capacity(2);
+                up.read_n_into(2, &mut crlf).await?;
+            }
+        }
     }
 }
 
@@ -754,6 +1514,7 @@ pub fn build(kind: &str, p: &nfrp_common::config::ProxyConfig) -> Result<Bridge>
         extra_headers: p.plugin_request_headers.clone(),
         crt_path: p.plugin_crt_path.clone(),
         key_path: p.plugin_key_path.clone(),
+        enable_http2: p.plugin_enable_http2.unwrap_or(true),
     };
     match kind {
         "http2http" => Bridge::http2http(c),
@@ -776,14 +1537,34 @@ pub fn build(kind: &str, p: &nfrp_common::config::ProxyConfig) -> Result<Bridge>
 fn load_inbound_tls(kind: &str, c: &BridgeConfig) -> Result<Arc<rustls::ServerConfig>> {
     let crt = c.crt_path.trim();
     let key = c.key_path.trim();
-    if crt.is_empty() || key.is_empty() {
+    let base = if crt.is_empty() || key.is_empty() {
         // 与上游一致：任一为空就忽略两个路径，自动生成自签名证书。
         // `server_config()` 内部已经按进程缓存了 rcgen 生成的证书 /
         // rustls ServerConfig，多个代理、多次连接共用同一份。
-        return server_config()
-            .with_context(|| format!("生成插件 {kind} 入站 TLS 的自签名证书失败"));
+        server_config().with_context(|| format!("生成插件 {kind} 入站 TLS 的自签名证书失败"))?
+    } else {
+        server_config_from_pem(crt, key)?
+    };
+
+    if !matches!(kind, "https2http" | "https2https") {
+        // `tls2raw` 不做 HTTP 解析，官方也没有给它的 TLS 配置加 ALPN。
+        return Ok(base);
     }
-    server_config_from_pem(crt, key)
+    // 官方 `httpsserver.New`：`http.Server.ServeTLS` 默认把 ALPN 配成
+    // `["h2", "http/1.1"]`；只有 `enableHTTP2=false` 时（清空 TLSNextProto）
+    // 才退化成只提供 `http/1.1`。
+    //
+    // 进程级自签 `ServerConfig` 被多个插件/调用方共享，不能原地改
+    // `alpn_protocols`，所以 clone 一份（证书与 session ticket 密钥仍是
+    // 同一份 Arc，不会重新生成证书或关掉会话复用）。外层缓存按
+    // `(指纹, 证书时间戳)` 复用这个 clone 后的 `Arc`。
+    let mut cfg = (*base).clone();
+    cfg.alpn_protocols = if c.enable_http2 {
+        vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+    } else {
+        vec![b"http/1.1".to_vec()]
+    };
+    Ok(Arc::new(cfg))
 }
 
 /// 从 `host:port` 里取出主机名（IPv6 的方括号也要剥掉）。
@@ -795,16 +1576,94 @@ fn host_part(addr: &str) -> &str {
     a.rsplit_once(':').map(|(h, _)| h).unwrap_or(a)
 }
 
+/// 官方 `pkg/util/http.CanonicalHost`：转小写、有端口就剥端口（`hasPort`
+/// 用 Go 的同一套启发式：恰好一个冒号，或 `[v6]:port`）、去掉末尾的点。
+/// 解析失败时与 Go 忽略 `error` 的零值一致，返回空串。
+fn canonical_host(host: &str) -> String {
+    let mut h = host.to_ascii_lowercase();
+    let colons = h.matches(':').count();
+    let has_port = colons == 1 || (colons > 1 && h.starts_with('[') && h.contains("]:"));
+    if has_port {
+        if h.starts_with('[') {
+            let Some(end) = h.find("]:") else {
+                return String::new();
+            };
+            if h[end + 2..].contains(':') {
+                return String::new();
+            }
+            h = h[1..end].to_string();
+        } else {
+            let Some((hostname, port)) = h.split_once(':') else {
+                return String::new();
+            };
+            if port.contains(':') {
+                return String::new();
+            }
+            h = hostname.to_string();
+        }
+    }
+    if let Some(stripped) = h.strip_suffix('.') {
+        h = stripped.to_string();
+    }
+    h
+}
+
+/// TLS SNI 与 Host 是否匹配（官方 `withMisdirectedRequestCheck` 的判据）。
+/// SNI 为空 / 规范化后为空时放行；否则必须与规范化后的 Host 完全相等。
+fn host_matches_sni(sni: &str, host: &str) -> bool {
+    let tls_name = canonical_host(sni);
+    if tls_name.is_empty() {
+        return true;
+    }
+    tls_name == canonical_host(host)
+}
+
+/// 绝对形式请求目标的 authority（`http://authority/path` → `authority`）。
+/// 不是 http / https 绝对形式时返回 None。
+fn absolute_target_authority(target: &str) -> Option<&str> {
+    let (scheme, rest) = target.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return None;
+    }
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let mut authority = &rest[..end];
+    // Go 的 `r.Host` / `URL.Host` 不含 userinfo：`http://user:pw@host/` 的
+    // authority 是 `host`。RFC 3986 的 userinfo 以最后一个 `@` 分隔。
+    if let Some((_userinfo, hostport)) = authority.rsplit_once('@') {
+        authority = hostport;
+    }
+    (!authority.is_empty()).then_some(authority)
+}
+
+/// 有效请求主机，对应 Go 服务端 `r.Host`：绝对形式 URI 的 authority 优先，
+/// 否则取 `Host` 头；都没有时为空串。421 检查、`X-Forwarded-Host` 与转发给
+/// 上游的 `Host` 都以它为准。
+fn effective_request_host(req: &HeadParts) -> &str {
+    req.start_token(1)
+        .and_then(absolute_target_authority)
+        .or_else(|| req.get("host"))
+        .unwrap_or("")
+}
+
 /// 绝对形式的请求目标 → 原始形式（`http://h/p?q` → `/p?q`）。
 ///
 /// 不是绝对形式就返回 `None`（绝大多数情况）。
 fn origin_form(target: &str) -> Option<String> {
-    let rest = target
-        .strip_prefix("http://")
-        .or_else(|| target.strip_prefix("https://"))?;
-    match rest.find('/') {
-        Some(i) => Some(rest[i..].to_string()),
-        None => Some("/".to_string()),
+    let (scheme, rest) = target.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return None;
+    }
+    match rest.find(['/', '?', '#']) {
+        Some(i) if rest.as_bytes()[i] == b'/' => {
+            let path = &rest[i..];
+            Some(path.split('#').next().unwrap_or(path).to_string())
+        }
+        Some(i) if rest.as_bytes()[i] == b'?' => {
+            let query = &rest[i..];
+            let query = query.split('#').next().unwrap_or(query);
+            Some(format!("/{query}"))
+        }
+        _ => Some("/".to_string()),
     }
 }
 
@@ -828,6 +1687,7 @@ mod tests {
             extra_headers: BTreeMap::new(),
             crt_path: String::new(),
             key_path: String::new(),
+            enable_http2: true,
         };
         match kind {
             "http2http" => Bridge::http2http(c).unwrap(),
@@ -878,6 +1738,11 @@ mod tests {
     fn 绝对形式还原成原始形式() {
         assert_eq!(origin_form("http://a.b/c?d=1"), Some("/c?d=1".to_string()));
         assert_eq!(origin_form("https://a.b"), Some("/".to_string()));
+        assert_eq!(
+            origin_form("HTTP://user:pw@a.b/c?d=1#frag"),
+            Some("/c?d=1".to_string()),
+            "scheme 大小写不敏感，userinfo / fragment 要剥掉"
+        );
         assert_eq!(origin_form("/c?d=1"), None);
         assert_eq!(origin_form("*"), None);
     }
@@ -1109,6 +1974,7 @@ mod tests {
             host_rewrite: String::new(),
             extra_headers: BTreeMap::new(),
             set_x_forwarded: true,
+            enable_http2: true,
         };
         let mut req = parts(&[
             "GET / HTTP/1.1",
@@ -1686,6 +2552,7 @@ mod tests {
             extra_headers: BTreeMap::new(),
             crt_path: String::new(),
             key_path: String::new(),
+            enable_http2: true,
         }
     }
 
@@ -1901,9 +2768,11 @@ mod tests {
     /// `body_length()`（只取第一个 CL）读正文，访客却同时收到两个 CL 或
     /// CL+TE —— 两边对响应边界的理解分叉，就是响应走私 / 连接去同步。
     ///
-    /// 三类都覆盖：重复 CL（CL.CL）、CL+TE、不支持的 TE（未知 token /
-    /// chunked 不是最后一个）。访客请求特意用 `Connection: keep-alive`，
-    /// 以验证 502 不只是写了 `Connection: close`，而且确实收尾关连接。
+    /// 官方 Go `net/http` 口径下仍然非法的响应 framing：取值不同的重复 CL、
+    /// 不支持的 TE（未知 token / chunked 不是最后一个 / identity,chunked）。
+    /// `CL + TE: chunked` 与「相同重复 CL」已按 Go 口径接受，见后面的用例。
+    /// 访客请求特意用 `Connection: keep-alive`，以验证 502 不只是写了
+    /// `Connection: close`，而且确实收尾关连接。
     #[tokio::test]
     async fn 上游响应_framing_非法时回_502_且不透传冲突头() {
         for (name, reply) in [
@@ -1913,8 +2782,8 @@ mod tests {
                    Connection: close\r\n\r\nHELLO"[..],
             ),
             (
-                "Content-Length + Transfer-Encoding",
-                &b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\
+                "identity, chunked 不是唯一的 chunked",
+                &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: identity, chunked\r\n\
                    Connection: close\r\n\r\n5\r\nHELLO\r\n0\r\n\r\n"[..],
             ),
             (
@@ -1994,21 +2863,14 @@ mod tests {
         }
     }
 
-    /// 对照：合法的 `Transfer-Encoding: chunked`（含 RFC 允许的
-    /// `identity, chunked`）不能被新增的响应 framing 校验误拒。
+    /// 对照：官方唯一接受的 `Transfer-Encoding: chunked` 不能被误拒，且
+    /// 规范化后响应只带 TE（不再同时带 CL）。
     #[tokio::test]
     async fn 上游合法_chunked_响应仍照常转发() {
-        for (te, reply) in [
-            (
-                "chunked",
-                &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nHELLO\r\n0\r\n\r\n"[..],
-            ),
-            (
-                "identity, chunked",
-                &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: identity, chunked\r\n\r\n\
-                   5\r\nHELLO\r\n0\r\n\r\n"[..],
-            ),
-        ] {
+        for (te, reply) in [(
+            "chunked",
+            &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nHELLO\r\n0\r\n\r\n"[..],
+        )] {
             let (up, got) = fake_upstream(reply).await;
             let b = Bridge::http2http(cfg_to(up)).unwrap();
             let (out, r) = drive(
@@ -2027,6 +2889,10 @@ mod tests {
                 "TE={te}: Transfer-Encoding 应保留：{text:?}"
             );
             assert!(
+                !text.to_ascii_lowercase().contains("content-length:"),
+                "TE={te}: chunked 响应规范化后不应再有 CL：{text:?}"
+            );
+            assert!(
                 text.ends_with("5\r\nHELLO\r\n0\r\n\r\n"),
                 "TE={te}: chunked 体要原样搬回：{text:?}"
             );
@@ -2036,6 +2902,64 @@ mod tests {
                 .expect("假上游任务 panic");
             assert!(!req.is_empty(), "TE={te}: 上游应收到请求");
         }
+    }
+
+    /// 官方 Go `net/http` 口径：`CL + TE: chunked` 合法，TE 覆盖 CL
+    /// （`fixLength` 会删掉 CL）。转发给访客时必须只剩 `Transfer-Encoding: chunked`，
+    /// 不能把 CL 再带回去（否则 CL 长度与 chunked 解码后的长度可能不一致）。
+    #[tokio::test]
+    async fn 上游_cl_te_按_go_口径接受且只转发_chunked() {
+        let reply: &'static [u8] =
+            b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\
+              Connection: close\r\n\r\n5\r\nHELLO\r\n0\r\n\r\n";
+        let (up, got) = fake_upstream(reply).await;
+        let b = Bridge::http2http(cfg_to(up)).unwrap();
+        let (out, r) = drive(
+            b,
+            b"GET /one HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        r.expect("CL+TE 是官方合法响应，应正常转发");
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.starts_with("HTTP/1.1 200 OK\r\n"), "{text:?}");
+        let low = text.to_ascii_lowercase();
+        let head = low.split_once("\r\n\r\n").unwrap().0;
+        assert!(
+            head.contains("\r\ntransfer-encoding: chunked\r\n"),
+            "{text:?}"
+        );
+        assert!(
+            !head.contains("\r\ncontent-length:"),
+            "TE 覆盖 CL：规范化后必须删掉 CL：{text:?}"
+        );
+        assert!(text.ends_with("5\r\nHELLO\r\n0\r\n\r\n"), "{text:?}");
+        let _ = got.await.unwrap();
+    }
+
+    /// 官方 `fixLength`：两个取值相同的 `Content-Length` 可以合并（不是走私）；
+    /// 转发给访客时必须只剩一条 CL。
+    #[tokio::test]
+    async fn 上游重复相同_cl_被接受并去重() {
+        let reply: &'static [u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 5\r\n\
+              Connection: close\r\n\r\nHELLO";
+        let (up, got) = fake_upstream(reply).await;
+        let b = Bridge::http2http(cfg_to(up)).unwrap();
+        let (out, r) = drive(
+            b,
+            b"GET /one HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        r.expect("相同重复 CL 是官方合法响应，应正常转发");
+        let text = String::from_utf8(out).unwrap();
+        let head = text.split_once("\r\n\r\n").unwrap().0.to_ascii_lowercase();
+        let cl: Vec<&str> = head
+            .lines()
+            .filter_map(|l| l.strip_prefix("content-length:"))
+            .map(str::trim)
+            .collect();
+        assert_eq!(cl, vec!["5"], "重复相同的 CL 必须合并成一条：{text:?}");
+        assert!(text.ends_with("\r\n\r\nHELLO"), "{text:?}");
+        let _ = got.await.unwrap();
     }
 
     /// Round 21 extra（x14-plugin-bridge）：上游按请求回显 `Connection: close`
@@ -2430,7 +3354,7 @@ mod tests {
         let mut tls = Box::pin(tls);
         write_req(
             &mut tls,
-            b"GET / HTTP/1.1\r\nHost: vhost.example.com\r\nX-Forwarded-For: 10.0.0.1\r\nConnection: close\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: localhost\r\nX-Forwarded-For: 10.0.0.1\r\nConnection: close\r\n\r\n",
         )
         .await;
         let out = read_resp(&mut tls).await;
@@ -2443,8 +3367,8 @@ mod tests {
         );
         assert!(up_req.contains("X-Forwarded-Proto: https"), "{up_req}");
         assert!(
-            up_req.contains("X-Forwarded-Host: vhost.example.com"),
-            "{up_req}"
+            up_req.contains("X-Forwarded-Host: localhost"),
+            "X-Forwarded-Host 取客户端 Host（SNI=localhost，Host 必须同域）：{up_req}"
         );
         assert!(String::from_utf8(out)
             .unwrap()
@@ -2476,7 +3400,7 @@ mod tests {
         let mut tls = Box::pin(tls);
         write_req(
             &mut tls,
-            b"GET / HTTP/1.1\r\nHost: vhost.example.com\r\nConnection: close\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
         )
         .await;
         let out = read_resp(&mut tls).await;
@@ -2569,7 +3493,7 @@ mod tests {
         let mut tls = Box::pin(tls);
         write_req(
             &mut tls,
-            b"GET / HTTP/1.1\r\nHost: vhost.example.com\r\nConnection: close\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
         )
         .await;
         let out = read_resp(&mut tls).await;
@@ -2604,7 +3528,7 @@ mod tests {
         let mut tls = Box::pin(tls);
         write_req(
             &mut tls,
-            b"GET /x HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n",
+            b"GET /x HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
         )
         .await;
         let out = read_resp(&mut tls).await;
@@ -2731,6 +3655,1054 @@ mod tests {
             String::from_utf8_lossy(&req).starts_with("GET /one HTTP/1.1\r\n"),
             "上游应收到访客请求"
         );
+    }
+
+    // ==================================================================
+    // 入站 HTTP/2（enableHTTP2 / ALPN h2）与 SNI/Host 421 的回归测试
+    // ==================================================================
+
+    fn tls_cfg_with_alpn(alpn: &[&[u8]]) -> Arc<rustls::ClientConfig> {
+        let mut cfg = (*nfrp_common::frp::tls::client_config().unwrap()).clone();
+        cfg.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
+        Arc::new(cfg)
+    }
+
+    fn https_bridge(up: SocketAddr, enable_http2: bool) -> Bridge {
+        let mut c = cfg_to(up);
+        c.enable_http2 = enable_http2;
+        Bridge::https2http(c).expect("https2http 构造失败")
+    }
+
+    fn spawn_bridge_serve(
+        b: Bridge,
+    ) -> (tokio::io::DuplexStream, tokio::task::JoinHandle<Result<()>>) {
+        let (cli, srv) = tokio::io::duplex(256 * 1024);
+        let task = tokio::spawn(async move {
+            let ctx = real_ctx();
+            b.serve(Box::pin(srv), Vec::new(), &ctx).await
+        });
+        (cli, task)
+    }
+
+    /// 连上 TLS 服务端并完成 h2 客户端握手；返回 SendRequest、连接驱动 task、
+    /// 协商到的 ALPN 协议名（便于断言）。
+    async fn spawn_h2_client(
+        cli: tokio::io::DuplexStream,
+        sni: &str,
+        alpn: &[&[u8]],
+    ) -> (
+        h2::client::SendRequest<Bytes>,
+        tokio::task::JoinHandle<()>,
+        String,
+    ) {
+        let name = rustls::pki_types::ServerName::try_from(sni.to_string()).unwrap();
+        let tls = TlsConnector::from(tls_cfg_with_alpn(alpn))
+            .connect(name, cli)
+            .await
+            .expect("h2 客户端 TLS 握手失败");
+        let negotiated = tls
+            .get_ref()
+            .1
+            .alpn_protocol()
+            .map(|p| String::from_utf8_lossy(p).into_owned())
+            .unwrap_or_default();
+        let (send, conn) = h2::client::handshake(tls).await.expect("h2 客户端握手失败");
+        let conn_task = tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        (send, conn_task, negotiated)
+    }
+
+    struct H2Reply {
+        status: u16,
+        headers: http::HeaderMap,
+        body: Vec<u8>,
+        trailers: Option<http::HeaderMap>,
+        informational: Vec<(u16, http::HeaderMap)>,
+    }
+
+    /// 用一个 h2 连接发一条请求，读完响应体 / trailers / 1xx。
+    async fn h2_exchange(
+        send: &mut h2::client::SendRequest<Bytes>,
+        method: &str,
+        authority: &str,
+        path: &str,
+        extra: &[(&str, &str)],
+        body: Option<&[u8]>,
+    ) -> H2Reply {
+        use std::future::Future;
+        let uri = format!("https://{authority}{path}")
+            .parse::<http::Uri>()
+            .unwrap_or_else(|e| panic!("测试 URI 非法：{e}"));
+        let mut builder = http::Request::builder().method(method).uri(uri);
+        for (k, v) in extra {
+            builder = builder.header(*k, *v);
+        }
+        let request = builder.body(()).unwrap();
+        let mut send = send.clone().ready().await.expect("h2 SendRequest 未就绪");
+        let (response_fut, mut stream) = send
+            .send_request(request, body.is_none())
+            .expect("h2 send_request 失败");
+        if let Some(data) = body {
+            stream
+                .send_data(Bytes::copy_from_slice(data), true)
+                .expect("h2 发送请求体失败");
+        }
+
+        let mut informational = Vec::new();
+        let mut response_fut = std::pin::pin!(response_fut);
+        let response = tokio::time::timeout(
+            TIMEOUT,
+            std::future::poll_fn(|cx| loop {
+                match response_fut.as_mut().poll_informational(cx) {
+                    std::task::Poll::Ready(Some(Ok(r))) => {
+                        informational.push((r.status().as_u16(), r.headers().clone()));
+                        continue;
+                    }
+                    std::task::Poll::Ready(Some(Err(e))) => {
+                        return std::task::Poll::Ready(Err(e));
+                    }
+                    std::task::Poll::Ready(None) | std::task::Poll::Pending => {}
+                }
+                return response_fut.as_mut().poll(cx);
+            }),
+        )
+        .await
+        .expect("等待 h2 响应超时")
+        .expect("h2 响应错误");
+
+        let status = response.status().as_u16();
+        let headers = response.headers().clone();
+        let mut recv = response.into_body();
+        let mut body = Vec::new();
+        loop {
+            match tokio::time::timeout(TIMEOUT, recv.data())
+                .await
+                .expect("等待 h2 响应体超时")
+            {
+                Some(Ok(chunk)) => {
+                    if !chunk.is_empty() {
+                        recv.flow_control()
+                            .release_capacity(chunk.len())
+                            .expect("release h2 recv capacity");
+                        body.extend_from_slice(&chunk);
+                    }
+                }
+                Some(Err(e)) => panic!("h2 读响应体失败：{e}"),
+                None => break,
+            }
+        }
+        let trailers = tokio::time::timeout(TIMEOUT, recv.trailers())
+            .await
+            .expect("等待 h2 trailers 超时")
+            .expect("h2 trailers 错误");
+        H2Reply {
+            status,
+            headers,
+            body,
+            trailers,
+            informational,
+        }
+    }
+
+    /// 客户端主动收尾并等 serve 返回。
+    async fn close_h2_client(
+        send: h2::client::SendRequest<Bytes>,
+        conn: tokio::task::JoinHandle<()>,
+        server: tokio::task::JoinHandle<Result<()>>,
+    ) {
+        drop(send);
+        let _ = tokio::time::timeout(TIMEOUT, conn).await;
+        let r = tokio::time::timeout(TIMEOUT, server)
+            .await
+            .expect("h2 serve 收尾超时")
+            .expect("h2 serve 任务 panic");
+        r.expect("h2 serve 应正常收尾");
+    }
+
+    /// 假上游：按 chunked 读请求（H2 无 Content-Length 的请求会被转成 chunked）。
+    async fn read_chunked_request<S: AsyncRead + Unpin>(s: &mut S) -> Vec<u8> {
+        let mut got = Vec::new();
+        let mut buf = [0u8; 4096];
+        let head_end = loop {
+            if let Some(i) = find_subslice(&got, b"\r\n\r\n") {
+                break i + 4;
+            }
+            let n = tokio::time::timeout(TIMEOUT, s.read(&mut buf))
+                .await
+                .expect("上游读请求头超时")
+                .expect("上游读请求头出错");
+            assert!(n > 0, "请求头不完整：{:?}", String::from_utf8_lossy(&got));
+            got.extend_from_slice(&buf[..n]);
+        };
+        loop {
+            if find_subslice(&got[head_end..], b"\r\n0\r\n\r\n").is_some()
+                || got.ends_with(b"\r\n0\r\n\r\n")
+            {
+                break;
+            }
+            let n = tokio::time::timeout(TIMEOUT, s.read(&mut buf))
+                .await
+                .expect("上游读 chunked 请求体超时")
+                .expect("上游读 chunked 请求体出错");
+            if n == 0 {
+                break;
+            }
+            got.extend_from_slice(&buf[..n]);
+        }
+        got
+    }
+
+    async fn fake_upstream_chunked_request(
+        reply: &'static [u8],
+    ) -> (SocketAddr, tokio::task::JoinHandle<Vec<u8>>) {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let h = tokio::spawn(async move {
+            let (mut s, _) = l.accept().await.expect("假上游 accept 失败");
+            let got = read_chunked_request(&mut s).await;
+            s.write_all(reply).await.expect("上游写响应失败");
+            s.flush().await.expect("上游 flush 失败");
+            got
+        });
+        (addr, h)
+    }
+
+    #[tokio::test]
+    async fn h2_alpn_协商后可以转发_get_并带上_forwarded_头() {
+        let (up, got) = fake_upstream(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nX-Reply: yes\r\nConnection: close\r\n\r\nhello",
+        )
+        .await;
+        let b = https_bridge(up, true);
+        assert_eq!(
+            b.inbound_tls().unwrap().alpn_protocols,
+            vec![b"h2".to_vec(), b"http/1.1".to_vec()],
+            "默认 enableHTTP2=true 的 ALPN 必须与官方一致"
+        );
+        let (cli, task) = spawn_bridge_serve(b);
+        let (mut send, conn, alpn) = spawn_h2_client(cli, "localhost", &[b"h2", b"http/1.1"]).await;
+        assert_eq!(alpn, "h2", "客户端 ALPN 为 h2 时必须协商到 h2");
+
+        let r = h2_exchange(&mut send, "GET", "localhost", "/echo?x=1", &[], None).await;
+        assert_eq!(r.status, 200);
+        assert_eq!(r.body, b"hello");
+        assert_eq!(r.headers.get("x-reply").unwrap(), "yes");
+        assert!(
+            r.headers.get("transfer-encoding").is_none(),
+            "h2 响应不应带 Transfer-Encoding: {:?}",
+            r.headers
+        );
+        assert!(
+            r.headers.get("connection").is_none(),
+            "h2 响应不应带 Connection: {:?}",
+            r.headers
+        );
+
+        let up_req = String::from_utf8(got.await.unwrap()).unwrap();
+        assert!(up_req.starts_with("GET /echo?x=1 HTTP/1.1\r\n"), "{up_req}");
+        assert!(up_req.contains("Host: localhost"), "{up_req}");
+        assert!(up_req.contains("X-Forwarded-For: 203.0.113.7"), "{up_req}");
+        assert!(up_req.contains("X-Forwarded-Proto: https"), "{up_req}");
+        assert!(up_req.contains("X-Forwarded-Host: localhost"), "{up_req}");
+        assert!(up_req.contains("Connection: close"), "{up_req}");
+
+        close_h2_client(send, conn, task).await;
+    }
+
+    #[tokio::test]
+    async fn h2_post_有_content_length_与无_content_length_都完整送达上游() {
+        // 有 CL：原样写 CL + body。
+        let (up, got) = fake_upstream(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").await;
+        let (cli, task) = spawn_bridge_serve(https_bridge(up, true));
+        let (mut send, conn, _) = spawn_h2_client(cli, "localhost", &[b"h2"]).await;
+        let r = h2_exchange(
+            &mut send,
+            "POST",
+            "localhost",
+            "/with-cl",
+            &[("content-length", "5")],
+            Some(b"hello"),
+        )
+        .await;
+        assert_eq!((r.status, r.body.as_slice()), (200, &b"ok"[..]));
+        let up_req = String::from_utf8(got.await.unwrap()).unwrap();
+        assert!(up_req.starts_with("POST /with-cl HTTP/1.1\r\n"), "{up_req}");
+        assert!(
+            up_req.to_ascii_lowercase().contains("content-length: 5"),
+            "有 CL 时必须透传 CL：{up_req}"
+        );
+        assert!(up_req.ends_with("\r\n\r\nhello"), "{up_req}");
+        close_h2_client(send, conn, task).await;
+
+        // 无 CL：上游请求必须改成 chunked（与 Go Transport 对未知长度 body 一致）。
+        let (up, got) =
+            fake_upstream_chunked_request(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").await;
+        let (cli, task) = spawn_bridge_serve(https_bridge(up, true));
+        let (mut send, conn, _) = spawn_h2_client(cli, "localhost", &[b"h2"]).await;
+        let r = h2_exchange(
+            &mut send,
+            "POST",
+            "localhost",
+            "/no-cl",
+            &[],
+            Some(b"hello"),
+        )
+        .await;
+        assert_eq!((r.status, r.body.as_slice()), (200, &b"ok"[..]));
+        let up_req = String::from_utf8(got.await.unwrap()).unwrap();
+        assert!(up_req.starts_with("POST /no-cl HTTP/1.1\r\n"), "{up_req}");
+        assert!(
+            up_req
+                .to_ascii_lowercase()
+                .contains("transfer-encoding: chunked"),
+            "无 CL 的 H2 请求体必须用 chunked 发给 HTTP/1.1 上游：{up_req}"
+        );
+        assert!(
+            up_req.ends_with("\r\n\r\n5\r\nhello\r\n0\r\n\r\n"),
+            "chunked 线格式必须完整：{up_req:?}"
+        );
+        close_h2_client(send, conn, task).await;
+    }
+
+    #[tokio::test]
+    async fn h2_转发上游_chunked_响应与_trailers() {
+        let (up, got) = fake_upstream(
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTrailer: X-Up\r\nContent-Length: 11\r\n\
+              Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n\
+              5\r\nhello\r\n6\r\n world\r\n0\r\nX-Up: yes\r\n\r\n",
+        )
+        .await;
+        let (cli, task) = spawn_bridge_serve(https_bridge(up, true));
+        let (mut send, conn, _) = spawn_h2_client(cli, "localhost", &[b"h2"]).await;
+        let r = h2_exchange(&mut send, "GET", "localhost", "/chunked", &[], None).await;
+        assert_eq!(r.status, 200);
+        assert_eq!(r.body, b"hello world");
+        assert_eq!(r.headers.get("content-type").unwrap(), "text/plain");
+        assert!(
+            r.headers.get("transfer-encoding").is_none(),
+            "chunked 已在 h2 层解码，不应出现 TE：{:?}",
+            r.headers
+        );
+        assert!(
+            r.headers.get("content-length").is_none(),
+            "CL+TE 时 TE 覆盖 CL，H2 响应不能再带 CL：{:?}",
+            r.headers
+        );
+        assert_eq!(
+            r.headers.get("trailer").map(|v| v.to_str().unwrap()),
+            Some("X-Up"),
+            "上游 Trailer 声明要保留：{:?}",
+            r.headers
+        );
+        assert_eq!(
+            r.trailers
+                .as_ref()
+                .and_then(|t| t.get("x-up"))
+                .map(|v| v.to_str().unwrap()),
+            Some("yes"),
+            "trailers 必须转成 h2 trailers"
+        );
+        let _ = got.await.unwrap();
+        close_h2_client(send, conn, task).await;
+    }
+
+    #[tokio::test]
+    async fn h2_转发_1xx_中间响应与_expect_100_continue() {
+        // 103 之后继续等最终 200。
+        let (up, got) = fake_upstream(
+            b"HTTP/1.1 103 Early Hints\r\nLink: </a.css>; rel=preload\r\n\
+              Connection: X-Hop\r\nX-Hop: leak\r\n\r\n\
+              HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+        )
+        .await;
+        let (cli, task) = spawn_bridge_serve(https_bridge(up, true));
+        let (mut send, conn, _) = spawn_h2_client(cli, "localhost", &[b"h2"]).await;
+        let r = h2_exchange(&mut send, "GET", "localhost", "/interim", &[], None).await;
+        assert_eq!(r.status, 200);
+        assert_eq!(r.body, b"ok");
+        assert_eq!(
+            r.informational.iter().map(|(s, _)| *s).collect::<Vec<_>>(),
+            vec![103],
+            "103 应作为 informational HEADERS 到达客户端"
+        );
+        let info_headers = &r.informational[0].1;
+        assert_eq!(info_headers.get("link").unwrap(), "</a.css>; rel=preload");
+        assert!(
+            info_headers.get("x-hop").is_none(),
+            "逐跳头要剥离：{info_headers:?}"
+        );
+        let _ = got.await.unwrap();
+        close_h2_client(send, conn, task).await;
+
+        // Expect: 100-continue：先回 100，再收 body 并正常得到 200。
+        let (up, got) =
+            fake_upstream_chunked_request(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").await;
+        let (cli, task) = spawn_bridge_serve(https_bridge(up, true));
+        let (mut send, conn, _) = spawn_h2_client(cli, "localhost", &[b"h2"]).await;
+        let r = h2_exchange(
+            &mut send,
+            "POST",
+            "localhost",
+            "/expect",
+            &[("expect", "100-continue")],
+            Some(b"hello"),
+        )
+        .await;
+        assert_eq!(r.status, 200);
+        assert_eq!(
+            r.informational.iter().map(|(s, _)| *s).collect::<Vec<_>>(),
+            vec![100],
+            "Expect: 100-continue 必须先收到 100"
+        );
+        let up_req = String::from_utf8(got.await.unwrap()).unwrap();
+        assert!(
+            up_req.ends_with("\r\n\r\n5\r\nhello\r\n0\r\n\r\n"),
+            "{up_req:?}"
+        );
+        assert!(
+            !up_req.to_ascii_lowercase().contains("expect:"),
+            "Expect 不应转给上游（已本地确认）：{up_req}"
+        );
+        close_h2_client(send, conn, task).await;
+    }
+
+    #[tokio::test]
+    async fn h2_按_sni_与_host_规范化比较_不一致回_421() {
+        // 三条匹配请求 + 一条 421 之后继续的请求，每条都要独立拨一次上游。
+        let (up, got) =
+            fake_upstream_many(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", 4).await;
+        let (cli, task) = spawn_bridge_serve(https_bridge(up, true));
+        let (mut send, conn, _) = spawn_h2_client(cli, "localhost", &[b"h2"]).await;
+
+        // 大小写 / 末尾点 / 端口都按 CanonicalHost 规范化后相等。
+        for authority in ["localhost", "LOCALHOST.:9999", "localhost:17003"] {
+            let r = h2_exchange(&mut send, "GET", authority, "/ok", &[], None).await;
+            assert_eq!(
+                r.status, 200,
+                "SNI=localhost 与 authority={authority} 应匹配"
+            );
+            assert_eq!(r.body, b"ok");
+        }
+        // 不匹配：421、空 body、content-length: 0；同一连接上的下一条仍可继续。
+        let r = h2_exchange(&mut send, "GET", "other.test", "/bad", &[], None).await;
+        assert_eq!(r.status, 421);
+        assert!(r.body.is_empty(), "421 不应有正文");
+        assert_eq!(
+            r.headers.get("content-length").map(|v| v.to_str().unwrap()),
+            Some("0"),
+            "421 应带 content-length: 0：{:?}",
+            r.headers
+        );
+        let r = h2_exchange(&mut send, "GET", "localhost", "/again", &[], None).await;
+        assert_eq!(r.status, 200, "421 之后的同连接请求应照常处理");
+        let _ = got.await.unwrap();
+        close_h2_client(send, conn, task).await;
+
+        // SNI=example.test 时，authority=example.test 匹配、localhost 不匹配。
+        let (up, got) = fake_upstream(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").await;
+        let (cli, task) = spawn_bridge_serve(https_bridge(up, true));
+        let (mut send, conn, _) = spawn_h2_client(cli, "example.test", &[b"h2"]).await;
+        let r = h2_exchange(&mut send, "GET", "example.test:8443", "/ok", &[], None).await;
+        assert_eq!(r.status, 200);
+        let r = h2_exchange(&mut send, "GET", "localhost", "/bad", &[], None).await;
+        assert_eq!(r.status, 421);
+        let _ = got.await.unwrap();
+        close_h2_client(send, conn, task).await;
+    }
+
+    #[tokio::test]
+    async fn h1_回退与_sni_host_421() {
+        // enableHTTP2=true（默认）时 ALPN 只提供 http/1.1 的客户端仍走 H1 回退。
+        let (up, got) = fake_upstream(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").await;
+        let (cli, task) = spawn_bridge_serve(https_bridge(up, true));
+        let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+        let tls = TlsConnector::from(tls_cfg_with_alpn(&[b"http/1.1"]))
+            .connect(name, cli)
+            .await
+            .expect("ALPN=http/1.1 的 TLS 握手失败");
+        assert_eq!(tls.get_ref().1.alpn_protocol(), Some(&b"http/1.1"[..]));
+        let mut tls = Box::pin(tls);
+        write_req(
+            &mut tls,
+            b"GET /h1 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        let out = read_resp(&mut tls).await;
+        assert!(
+            out.starts_with(b"HTTP/1.1 200 OK\r\n"),
+            "{:?}",
+            String::from_utf8_lossy(&out)
+        );
+        assert!(out.ends_with(b"ok"));
+        let up_req = String::from_utf8(got.await.unwrap()).unwrap();
+        assert!(up_req.starts_with("GET /h1 HTTP/1.1\r\n"), "{up_req}");
+        assert!(task.await.unwrap().is_ok());
+
+        // H1 + SNI/Host 不一致：421、content-length: 0。
+        let (up, got) = fake_upstream(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").await;
+        let (cli, task) = spawn_bridge_serve(https_bridge(up, true));
+        let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+        let tls = TlsConnector::from(tls_cfg_with_alpn(&[b"http/1.1"]))
+            .connect(name, cli)
+            .await
+            .expect("TLS 握手失败");
+        let mut tls = Box::pin(tls);
+        write_req(
+            &mut tls,
+            b"GET / HTTP/1.1\r\nHost: other.test\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        let out = read_resp(&mut tls).await;
+        let text = String::from_utf8_lossy(&out).to_ascii_lowercase();
+        assert!(
+            text.starts_with("http/1.1 421 misdirected request\r\n"),
+            "{text}"
+        );
+        assert!(text.contains("\r\ncontent-length: 0\r\n"), "{text}");
+        assert!(text.ends_with("\r\n\r\n"), "421 不应有正文：{text:?}");
+        assert!(!text.contains("\r\n\r\nok"), "上游不该被调用：{text:?}");
+        // 421 路径不拨上游，fake_upstream 的 accept 会一直等；直接取消它。
+        got.abort();
+        assert!(task.await.unwrap().is_ok());
+    }
+
+    #[tokio::test]
+    async fn enable_http2_false_只协商_http11_而默认同时提供_h2() {
+        // false：ALPN 只有 http/1.1，客户端给 h2 也只能选中 http/1.1。
+        let (up, got) = fake_upstream(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").await;
+        let b = https_bridge(up, false);
+        assert_eq!(
+            b.inbound_tls().unwrap().alpn_protocols,
+            vec![b"http/1.1".to_vec()],
+            "enableHTTP2=false 时只能提供 http/1.1"
+        );
+        let (cli, task) = spawn_bridge_serve(b);
+        let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+        let tls = TlsConnector::from(tls_cfg_with_alpn(&[b"h2", b"http/1.1"]))
+            .connect(name, cli)
+            .await
+            .expect("TLS 握手失败");
+        assert_eq!(
+            tls.get_ref().1.alpn_protocol(),
+            Some(&b"http/1.1"[..]),
+            "enableHTTP2=false 时 ALPN 不得选 h2"
+        );
+        let mut tls = Box::pin(tls);
+        write_req(
+            &mut tls,
+            b"GET /off HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        let out = read_resp(&mut tls).await;
+        assert!(out.starts_with(b"HTTP/1.1 200 OK\r\n"));
+        assert!(out.ends_with(b"ok"));
+        let up_req = String::from_utf8(got.await.unwrap()).unwrap();
+        assert!(up_req.starts_with("GET /off HTTP/1.1\r\n"));
+        assert!(task.await.unwrap().is_ok());
+
+        // false + 客户端只提供 h2：TLS 握手必须失败（官方是 no_application_protocol alert）。
+        let (up, got) = fake_upstream(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").await;
+        let (cli, task) = spawn_bridge_serve(https_bridge(up, false));
+        let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+        let res = TlsConnector::from(tls_cfg_with_alpn(&[b"h2"]))
+            .connect(name, cli)
+            .await;
+        assert!(
+            res.is_err(),
+            "只提供 h2 的客户端在 enableHTTP2=false 时应握手失败"
+        );
+        got.abort();
+        let _ = tokio::time::timeout(TIMEOUT, task).await;
+    }
+
+    #[tokio::test]
+    async fn h2_大请求体与大响应体走流控不会卡在_64k_窗口() {
+        // 上传 200 KiB：服务端每块都 release_capacity 才能走完。
+        let body = vec![b'u'; 200 * 1024];
+        let (up, got) = fake_upstream(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").await;
+        let (cli, task) = spawn_bridge_serve(https_bridge(up, true));
+        let (mut send, conn, _) = spawn_h2_client(cli, "localhost", &[b"h2"]).await;
+        let r = h2_exchange(
+            &mut send,
+            "POST",
+            "localhost",
+            "/upload",
+            &[("content-length", "204800")],
+            Some(&body),
+        )
+        .await;
+        assert_eq!((r.status, r.body.as_slice()), (200, &b"ok"[..]));
+        let up_req = got.await.unwrap();
+        let pos = find_subslice(&up_req, b"\r\n\r\n").unwrap() + 4;
+        assert_eq!(up_req.len() - pos, body.len(), "上传体长度不对");
+        assert!(up_req[pos..].iter().all(|&b| b == b'u'));
+        close_h2_client(send, conn, task).await;
+
+        // 下载 200 KiB：服务端必须按 h2 发送窗口分块 + 等 capacity，客户端释放容量。
+        let mut reply =
+            b"HTTP/1.1 200 OK\r\nContent-Length: 204800\r\nConnection: close\r\n\r\n".to_vec();
+        reply.extend(std::iter::repeat_n(b'd', 200 * 1024));
+        let reply: &'static [u8] = Box::leak(reply.into_boxed_slice());
+        let (up, got) = fake_upstream(reply).await;
+        let (cli, task) = spawn_bridge_serve(https_bridge(up, true));
+        let (mut send, conn, _) = spawn_h2_client(cli, "localhost", &[b"h2"]).await;
+        let r = h2_exchange(&mut send, "GET", "localhost", "/download", &[], None).await;
+        assert_eq!(r.status, 200);
+        assert_eq!(
+            r.headers.get("content-length").map(|v| v.to_str().unwrap()),
+            Some("204800")
+        );
+        assert_eq!(r.body.len(), 200 * 1024);
+        assert!(r.body.iter().all(|&b| b == b'd'));
+        let _ = got.await.unwrap();
+        close_h2_client(send, conn, task).await;
+    }
+
+    #[tokio::test]
+    async fn h2_同一连接上并发多路_stream() {
+        let (up, got) = fake_upstream_many(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+            8,
+        )
+        .await;
+        let (cli, task) = spawn_bridge_serve(https_bridge(up, true));
+        let (send, conn, _) = spawn_h2_client(cli, "localhost", &[b"h2"]).await;
+        let futs =
+            (0..8).map(|i| {
+                let mut s = send.clone();
+                async move {
+                    h2_exchange(&mut s, "GET", "localhost", &format!("/c{i}"), &[], None).await
+                }
+            });
+        let replies = futures::future::join_all(futs).await;
+        for r in replies {
+            assert_eq!((r.status, r.body.as_slice()), (200, &b"ok"[..]));
+        }
+        let reqs = got.await.unwrap();
+        assert_eq!(reqs.len(), 8);
+        let mut paths: Vec<String> = reqs
+            .iter()
+            .map(|r| {
+                String::from_utf8_lossy(r)
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .to_string()
+            })
+            .collect();
+        paths.sort();
+        let mut want: Vec<String> = (0..8).map(|i| format!("GET /c{i} HTTP/1.1")).collect();
+        want.sort();
+        assert_eq!(paths, want, "8 条并发 stream 都应对应到独立上游请求");
+        close_h2_client(send, conn, task).await;
+    }
+
+    // ==================================================================
+    // Round 28 review2：HTTP/2 请求体/响应并发、H1 绝对形式 authority、
+    // HTTP/2 服务器资源上限
+    // ==================================================================
+
+    /// 只读到请求头（可能顺带读到正文开头），把多余字节一并交回，避免测试
+    /// 假上游自己丢正文。
+    async fn read_request_head_only<S: AsyncRead + Unpin>(s: &mut S) -> (Vec<u8>, Vec<u8>) {
+        let mut got = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            if let Some(i) = find_subslice(&got, b"\r\n\r\n") {
+                let split = i + 4;
+                return (got[..split].to_vec(), got[split..].to_vec());
+            }
+            let n = tokio::time::timeout(TIMEOUT, s.read(&mut buf))
+                .await
+                .expect("上游读请求头超时")
+                .expect("上游读请求头出错");
+            assert!(
+                n > 0,
+                "请求头未完整就 EOF：{:?}",
+                String::from_utf8_lossy(&got)
+            );
+            got.extend_from_slice(&buf[..n]);
+        }
+    }
+
+    #[test]
+    fn 有效请求主机优先绝对形式_authority() {
+        let absolute = parts(&[
+            "GET http://Evil.Example:8080/hello?x=1 HTTP/1.1",
+            "Host: good.example",
+        ]);
+        assert_eq!(
+            effective_request_host(&absolute),
+            "Evil.Example:8080",
+            "Go 服务端 r.Host 对绝对形式请求取 URI authority"
+        );
+        let userinfo = parts(&[
+            "GET HTTP://user:pw@Evil.Example:8080/hello HTTP/1.1",
+            "Host: good.example",
+        ]);
+        assert_eq!(
+            effective_request_host(&userinfo),
+            "Evil.Example:8080",
+            "authority 里的 userinfo 不属于 r.Host，scheme 大小写不敏感"
+        );
+        let origin = parts(&["GET /hello HTTP/1.1", "Host: good.example:8443"]);
+        assert_eq!(effective_request_host(&origin), "good.example:8443");
+        assert_eq!(effective_request_host(&parts(&["GET / HTTP/1.1"])), "");
+    }
+
+    /// 回归 review2：绝对形式 URI 的 authority 必须参与 H1 的 SNI/Host 检查，
+    /// 只看 Host 头会漏掉 `GET http://evil.example/hello` 这类请求。
+    #[tokio::test]
+    async fn h1_421_按绝对形式_uri_authority_判断() {
+        // SNI=good.example，绝对形式 authority=evil.example、Host=good.example -> 421。
+        let (up, got) = fake_upstream(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").await;
+        let (cli, task) = spawn_bridge_serve(https_bridge(up, true));
+        let name = rustls::pki_types::ServerName::try_from("good.example").unwrap();
+        let tls = TlsConnector::from(tls_cfg_with_alpn(&[b"http/1.1"]))
+            .connect(name, cli)
+            .await
+            .expect("TLS 握手失败");
+        let mut tls = Box::pin(tls);
+        write_req(
+            &mut tls,
+            b"GET HTTP://user:pw@evil.example/hello HTTP/1.1\r\nHost: good.example\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        let out = read_resp(&mut tls).await;
+        let text = String::from_utf8_lossy(&out).to_ascii_lowercase();
+        assert!(
+            text.starts_with("http/1.1 421 misdirected request\r\n"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("\r\n\r\nok"),
+            "SNI 与绝对 URI authority 不一致时不该调上游"
+        );
+        got.abort();
+        assert!(task.await.unwrap().is_ok());
+
+        // 反过来：绝对形式 authority=good.example、Host=evil.example -> 200；
+        // 上游 Host / X-Forwarded-Host 都取有效 authority（r.Host）。
+        let (up, got) = fake_upstream(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").await;
+        let (cli, task) = spawn_bridge_serve(https_bridge(up, true));
+        let name = rustls::pki_types::ServerName::try_from("good.example").unwrap();
+        let tls = TlsConnector::from(tls_cfg_with_alpn(&[b"http/1.1"]))
+            .connect(name, cli)
+            .await
+            .expect("TLS 握手失败");
+        let mut tls = Box::pin(tls);
+        write_req(
+            &mut tls,
+            b"GET http://user:pw@good.example/hello HTTP/1.1\r\nHost: evil.example\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        let out = read_resp(&mut tls).await;
+        assert!(
+            out.starts_with(b"HTTP/1.1 200 OK\r\n"),
+            "{:?}",
+            String::from_utf8_lossy(&out)
+        );
+        let up_req = String::from_utf8(got.await.unwrap()).unwrap();
+        assert!(up_req.starts_with("GET /hello HTTP/1.1\r\n"), "{up_req}");
+        assert!(
+            up_req.contains("Host: good.example"),
+            "上游 Host 应取绝对 URI authority：{up_req}"
+        );
+        assert!(
+            up_req.contains("X-Forwarded-Host: good.example"),
+            "X-Forwarded-Host 同官方 r.Host：{up_req}"
+        );
+        assert!(task.await.unwrap().is_ok());
+    }
+
+    /// 回归 review2：上游在请求体还没 END_STREAM 时就回 413，插件必须立刻把
+    /// 413 送给客户端，不能等客户端把请求体送完（也不能等上游关闭）。
+    #[tokio::test]
+    async fn h2_上游提前_413_不等请求体_end_stream() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let got_head = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let (head, leftover) = read_request_head_only(&mut s).await;
+            s.write_all(
+                b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 7\r\nConnection: close\r\n\r\nToo big",
+            )
+            .await
+            .unwrap();
+            s.flush().await.unwrap();
+            // 先用 FIN 关掉写半部，让 413 可靠送达；随后带着未读的 1MiB
+            // 请求体 close（Windows 可能发 RST）制造 upload 写失败。
+            let _ = s.shutdown().await;
+            (head, leftover)
+        });
+        let (cli, task) = spawn_bridge_serve(https_bridge(addr, true));
+        let (send, conn, _) = spawn_h2_client(cli, "localhost", &[b"h2"]).await;
+
+        let uri = "https://localhost/upload".parse::<http::Uri>().unwrap();
+        let request = http::Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header("content-length", "1048576")
+            .body(())
+            .unwrap();
+        let mut ready = send.clone().ready().await.expect("h2 SendRequest 未就绪");
+        let (response_fut, mut upload) = ready.send_request(request, false).expect("send_request");
+        // 发 1 MiB 且不 END_STREAM：客户端仍在持续上传（holding body open），
+        // 同时上游只读了请求头就回 413 并关闭，制造「上传写失败 vs 413」竞态。
+        upload
+            .send_data(Bytes::from(vec![b'x'; 1024 * 1024]), false)
+            .expect("发送 1MiB 请求体");
+
+        let response = tokio::time::timeout(Duration::from_secs(5), response_fut)
+            .await
+            .expect("上游提前 413 时必须在请求体结束前就收到响应")
+            .expect("413 响应错误");
+        assert_eq!(response.status().as_u16(), 413);
+        let mut recv = response.into_body();
+        let mut body = Vec::new();
+        while let Some(chunk) = tokio::time::timeout(Duration::from_secs(5), recv.data())
+            .await
+            .expect("413 响应体超时")
+        {
+            let chunk = chunk.expect("413 响应体块错误");
+            recv.flow_control()
+                .release_capacity(chunk.len())
+                .expect("release capacity");
+            body.extend_from_slice(&chunk);
+        }
+        assert_eq!(body, b"Too big");
+        // 响应已完整收到，但上传流仍未 END_STREAM；丢弃它收尾。
+        drop(recv);
+        drop(upload);
+        drop(ready);
+
+        let (head, _leftover) = got_head.await.unwrap();
+        let head_low = String::from_utf8_lossy(&head).to_ascii_lowercase();
+        assert!(
+            head_low.starts_with("post /upload http/1.1\r\n"),
+            "{head_low}"
+        );
+        assert!(
+            head_low.contains("content-length: 1048576"),
+            "上游应看到完整请求头（含原始 CL）：{head_low}"
+        );
+        close_h2_client(send, conn, task).await;
+    }
+
+    /// 回归 review2：全双工 / gRPC-like —— 请求体还在一半时，响应头和第一个
+    /// DATA 块必须已经能到达客户端；收到后再继续发剩余请求体。
+    #[tokio::test]
+    async fn h2_短请求体上传失败仍转发提前_413() {
+        // 客户端用 chunked（无 CL）短正文并立刻 END_STREAM；上游只读头就回
+        // 413 并 close。上传泵可能写失败（RST），但 413 必须仍能到达客户端。
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let got = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let (head, _leftover) = read_request_head_only(&mut s).await;
+            s.write_all(
+                b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 7\r\nConnection: close\r\n\r\nToo big",
+            )
+            .await
+            .unwrap();
+            s.flush().await.unwrap();
+            let _ = s.shutdown().await;
+            head
+        });
+        let (cli, task) = spawn_bridge_serve(https_bridge(addr, true));
+        let (send, conn, _) = spawn_h2_client(cli, "localhost", &[b"h2"]).await;
+        let uri = "https://localhost/short".parse::<http::Uri>().unwrap();
+        let request = http::Request::builder()
+            .method("POST")
+            .uri(uri)
+            .body(())
+            .unwrap();
+        let mut ready = send.clone().ready().await.expect("h2 SendRequest 未就绪");
+        let (response_fut, mut upload) = ready.send_request(request, false).expect("send_request");
+        upload
+            .send_data(Bytes::from_static(b"x"), true)
+            .expect("发送短请求体");
+        let response = tokio::time::timeout(Duration::from_secs(5), response_fut)
+            .await
+            .expect("短正文上传失败时仍须收到 413")
+            .expect("413 响应错误");
+        assert_eq!(response.status().as_u16(), 413);
+        let mut recv = response.into_body();
+        let mut body = Vec::new();
+        while let Some(chunk) = tokio::time::timeout(Duration::from_secs(5), recv.data())
+            .await
+            .expect("413 响应体超时")
+        {
+            let chunk = chunk.expect("413 响应体块错误");
+            recv.flow_control()
+                .release_capacity(chunk.len())
+                .expect("release capacity");
+            body.extend_from_slice(&chunk);
+        }
+        assert_eq!(body, b"Too big");
+        drop(recv);
+        drop(upload);
+        drop(ready);
+        let _ = got.await.unwrap();
+        close_h2_client(send, conn, task).await;
+    }
+
+    /// 回归 review2：全双工 / gRPC-like —— 请求体还在一半时，响应头和第一个
+    /// DATA 块必须已经能到达客户端；收到后再继续发剩余请求体。
+    #[tokio::test]
+    async fn h2_全双工响应在请求体结束前开始() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let up_task = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let (head, mut body) = read_request_head_only(&mut s).await;
+            // 只读到请求头就立刻回响应头 + 第一块，不等请求体。
+            s.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nfirst\r\n",
+            )
+            .await
+            .unwrap();
+            s.flush().await.unwrap();
+            body.truncate(10);
+            if body.len() < 10 {
+                let mut rest = vec![0u8; 10 - body.len()];
+                s.read_exact(&mut rest).await.expect("读剩余请求体失败");
+                body.extend_from_slice(&rest);
+            }
+            s.write_all(b"6\r\nsecond\r\n0\r\n\r\n").await.unwrap();
+            s.flush().await.unwrap();
+            (head, body)
+        });
+        let (cli, task) = spawn_bridge_serve(https_bridge(addr, true));
+        let (send, conn, _) = spawn_h2_client(cli, "localhost", &[b"h2"]).await;
+
+        let uri = "https://localhost/duplex".parse::<http::Uri>().unwrap();
+        let request = http::Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header("content-length", "10")
+            .body(())
+            .unwrap();
+        let mut ready = send.clone().ready().await.expect("h2 SendRequest 未就绪");
+        let (response_fut, mut upload) = ready.send_request(request, false).expect("send_request");
+        upload
+            .send_data(Bytes::from_static(b"hello"), false)
+            .expect("发送前半请求体");
+
+        // 还没有 END_STREAM：响应头必须先到，并且先收到第一块。
+        let response = tokio::time::timeout(Duration::from_secs(5), response_fut)
+            .await
+            .expect("全双工：响应头不能在请求体结束之后才到")
+            .expect("200 响应错误");
+        assert_eq!(response.status().as_u16(), 200);
+        let mut recv = response.into_body();
+        let first = tokio::time::timeout(Duration::from_secs(5), recv.data())
+            .await
+            .expect("全双工：第一个响应块超时")
+            .expect("响应块错误")
+            .expect("响应块");
+        assert_eq!(&first[..], b"first");
+        recv.flow_control()
+            .release_capacity(first.len())
+            .expect("release capacity");
+
+        // 收到第一块之后才送完剩余请求体。
+        upload
+            .send_data(Bytes::from_static(b"world"), true)
+            .expect("发送后半请求体并 END_STREAM");
+        let mut rest = Vec::new();
+        while let Some(chunk) = tokio::time::timeout(Duration::from_secs(5), recv.data())
+            .await
+            .expect("全双工：剩余响应块超时")
+        {
+            let chunk = chunk.expect("响应块错误");
+            recv.flow_control()
+                .release_capacity(chunk.len())
+                .expect("release capacity");
+            rest.extend_from_slice(&chunk);
+        }
+        assert_eq!(rest, b"second");
+        drop(recv);
+        drop(upload);
+        drop(ready);
+
+        let (head, upstream_body) = up_task.await.unwrap();
+        assert_eq!(upstream_body, b"helloworld");
+        assert!(String::from_utf8_lossy(&head)
+            .to_ascii_lowercase()
+            .starts_with("post /duplex http/1.1\r\n"));
+        close_h2_client(send, conn, task).await;
+    }
+
+    /// 回归 review2：上游 101 在 HTTP/2 里不能作为最终状态（RFC 9113）；
+    /// 对齐 h2c `build_101_response`，映射成 200 + END_STREAM。
+    #[tokio::test]
+    async fn h2_上游_101_映射为_200_end_stream() {
+        // HTTP/2 不能把 101 当最终状态；对齐 h2c 的 `build_101_response`：
+        // 映射成 200 + END_STREAM，并剥掉 Upgrade / Connection。
+        let (up, got) = fake_upstream(
+            b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nX-Up: keep\r\n\r\n",
+        )
+        .await;
+        let (cli, task) = spawn_bridge_serve(https_bridge(up, true));
+        let (mut send, conn, _) = spawn_h2_client(cli, "localhost", &[b"h2"]).await;
+        let r = h2_exchange(&mut send, "GET", "localhost", "/ws", &[], None).await;
+        assert_eq!(r.status, 200, "h2 中的 101 必须映射成 200");
+        assert!(r.body.is_empty(), "101 映射后的响应没有正文");
+        assert_eq!(
+            r.headers.get("x-up").map(|v| v.to_str().unwrap()),
+            Some("keep"),
+            "101 的非逐跳头仍应保留：{:?}",
+            r.headers
+        );
+        assert!(r.headers.get("upgrade").is_none(), "{:?}", r.headers);
+        assert!(r.headers.get("connection").is_none(), "{:?}", r.headers);
+        let _ = got.await.unwrap();
+        close_h2_client(send, conn, task).await;
+    }
+
+    /// 回归 review2：HTTP/2 服务器必须通告与 h2c 相同的 SETTINGS 上限
+    /// （MAX_CONCURRENT_STREAMS=250），并在客户端不发 preface/SETTINGS 时按
+    /// 握手超时收尾（测试构建下超时 2 秒）。
+    #[tokio::test]
+    async fn h2_服务器上限_250_流与握手超时() {
+        let (up, got) = fake_upstream(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").await;
+        let (cli, task) = spawn_bridge_serve(https_bridge(up, true));
+        let (mut send, conn, _) = spawn_h2_client(cli, "localhost", &[b"h2"]).await;
+        let r = h2_exchange(&mut send, "GET", "localhost", "/limit", &[], None).await;
+        assert_eq!((r.status, r.body.as_slice()), (200, &b"ok"[..]));
+        assert_eq!(
+            send.current_max_send_streams(),
+            250,
+            "服务端必须通告 SETTINGS_MAX_CONCURRENT_STREAMS=250（对齐 h2c / Go）"
+        );
+        let _ = got.await.unwrap();
+        close_h2_client(send, conn, task).await;
+
+        // TLS 协商 h2 之后不发送 h2 preface / SETTINGS：握手应在超时后失败。
+        let (up, got) = fake_upstream(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").await;
+        let (cli, task) = spawn_bridge_serve(https_bridge(up, true));
+        let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+        let tls = TlsConnector::from(tls_cfg_with_alpn(&[b"h2"]))
+            .connect(name, cli)
+            .await
+            .expect("TLS 握手失败");
+        let start = std::time::Instant::now();
+        let res = tokio::time::timeout(Duration::from_secs(6), task)
+            .await
+            .expect("h2 握手超时后 serve 应结束")
+            .expect("serve 任务 panic");
+        let err = res.expect_err("客户端不发 h2 preface 时握手必须超时失败");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("握手超时"), "错误文案应说明握手超时：{msg}");
+        assert!(
+            start.elapsed() >= Duration::from_secs(1),
+            "不应在超时前立刻失败：{:?}",
+            start.elapsed()
+        );
+        drop(tls);
+        got.abort();
     }
 
     // ---- 一个"永远不返回证书"的解析器，只为把 ServerConfig 造出来 ----

@@ -488,6 +488,13 @@ impl Tun {
         if mtu > WINTUN_MAX_IP_PACKET_SIZE as u32 {
             anyhow::bail!("Wintun MTU {mtu} 超过单包上限 {WINTUN_MAX_IP_PACKET_SIZE}（0xFFFF）");
         }
+        // 名字校验放在加载 wintun.dll 之前：`nfrp%d` 这种 Linux 模板在
+        // Windows 上会原样变成适配器显示名（多实例撞名），无论 DLL 在不在
+        // 都应该立刻报清楚。
+        let dev_name = if name.trim().is_empty() { "NFRP" } else { name };
+        if let Err(e) = super::validate_wintun_adapter_name(dev_name) {
+            return Err(anyhow::anyhow!("Wintun 适配器名非法：{e}"));
+        }
         let api = WintunApi::load()?;
         Self::create_inner(
             name,
@@ -534,6 +541,11 @@ impl Tun {
         } else {
             name.to_string()
         };
+        // Wintun 不展开 Linux 的 `%d` 模板：名字过长 / 带 `%`（说明调用方
+        // 把 `nfrp%d` 原样传了进来，多实例会撞同一块网卡）在这里就拒绝。
+        if let Err(e) = super::validate_wintun_adapter_name(&dev_name) {
+            return Err(anyhow::anyhow!("Wintun 适配器名非法：{e}"));
+        }
         let wname = wide(&dev_name);
         // TunnelType 决定"网络连接"里显示的驱动类型名，用它标出是本工具建的
         let wtype = wide("NFRP");
@@ -749,9 +761,11 @@ impl Tun {
         Ok(tun)
     }
 
-    /// 给适配器配 IPv4 地址并启用。
+    /// 给适配器配 IPv4 / IPv6 地址并启用。
     ///
-    /// `addr_spec` 形如 `100.64.0.2/24`。
+    /// `addr_spec` 形如 `100.64.0.2/24` 或 `fd00::2/64`。地址族由 IP 本身
+    /// 决定：`New-NetIPAddress` 显式带 `-AddressFamily IPv4|IPv6`；前缀上限
+    /// 分别是 32 / 128。
     ///
     /// # 为什么不能用 `netsh interface ipv4 set address`
     ///
@@ -769,30 +783,22 @@ impl Tun {
     /// **只配这一个地址、不动默认路由** —— 一个默默把全部流量劫走的工具
     /// 是灾难，走不走虚拟网络得让用户自己决定（与 Linux 版同一条原则）。
     pub fn set_address(&self, addr_spec: &str) -> anyhow::Result<()> {
-        let (ip, prefix) = match addr_spec.split_once('/') {
-            Some((a, b)) => (a, b),
-            None => (addr_spec, "24"),
-        };
-        let prefix_num: u32 = prefix
-            .trim()
-            .parse()
-            .map_err(|_| anyhow::anyhow!("地址 [{addr_spec}] 的前缀长度不是数字"))?;
-        if prefix_num > 32 {
-            return Err(anyhow::anyhow!(
-                "地址 [{addr_spec}] 的前缀长度不合法（应在 0~32，实际 {prefix_num}）"
-            ));
-        }
-        let mask = prefix_to_mask(prefix)
-            .ok_or_else(|| anyhow::anyhow!("地址 [{addr_spec}] 的前缀长度不合法（应在 0~32）"))?;
+        let (ip, prefix_num) = super::parse_ip_spec(addr_spec)
+            .map_err(|e| anyhow::anyhow!("地址 [{addr_spec}] 非法：{e}"))?;
+        let is_v6 = ip.is_ipv6();
+        let family = if is_v6 { "IPv6" } else { "IPv4" };
+        let ip_text = ip.to_string();
 
         // ① 用 IP Helper API（经 New-NetIPAddress）配地址
         let ps = format!(
             "$ErrorActionPreference='Stop'; \
              New-NetIPAddress -InterfaceAlias '{}' -IPAddress '{}' -PrefixLength {} \
+             -AddressFamily {} \
              -ErrorAction Stop | Out-Null",
             self.name.replace('\'', "''"),
-            ip.replace('\'', "''"),
-            prefix_num
+            ip_text.replace('\'', "''"),
+            prefix_num,
+            family
         );
         let out = std::process::Command::new("powershell")
             .args(["-NoProfile", "-NonInteractive", "-Command", &ps])
@@ -809,19 +815,35 @@ impl Tun {
             let already = detail.contains("already exists") || detail.contains("已存在");
             if !already {
                 // ② 退回 netsh 试一次（部分 Windows 版本上它对 Wintun 也能工作）
-                if let Ok(o) = std::process::Command::new("netsh")
-                    .args([
-                        "interface",
-                        "ipv4",
-                        "set",
-                        "address",
-                        &format!("name={}", self.name),
-                        "static",
-                        ip,
-                        &mask,
-                    ])
-                    .output()
-                {
+                let netsh = if is_v6 {
+                    // IPv6 语法：`netsh interface ipv6 set address <接口> <ip>/<prefix>`
+                    std::process::Command::new("netsh")
+                        .args([
+                            "interface",
+                            "ipv6",
+                            "set",
+                            "address",
+                            self.name.as_str(),
+                            &format!("{ip}/{prefix_num}"),
+                        ])
+                        .output()
+                } else {
+                    let mask = prefix_to_mask(&prefix_num.to_string())
+                        .ok_or_else(|| anyhow::anyhow!("地址 [{addr_spec}] 的前缀长度不合法"))?;
+                    std::process::Command::new("netsh")
+                        .args([
+                            "interface",
+                            "ipv4",
+                            "set",
+                            "address",
+                            &format!("name={}", self.name),
+                            "static",
+                            &ip_text,
+                            &mask,
+                        ])
+                        .output()
+                };
+                if let Ok(o) = netsh {
                     if o.status.success() {
                         tracing::debug!("New-NetIPAddress 失败但 netsh 成功，已配地址 {addr_spec}");
                         return self.apply_mtu();
@@ -1174,6 +1196,36 @@ mod tests {
         // 非法
         assert!(prefix_to_mask("33").is_none());
         assert!(prefix_to_mask("abc").is_none());
+    }
+
+    #[test]
+    fn 地址规格_按地址族区分前缀上限() {
+        // 官方 IPv6 示例：fd00::2/64 必须被接受；缺省 IPv6 前缀 /64。
+        let (ip, prefix) = crate::vnet::parse_ip_spec("fd00::2/64").unwrap();
+        assert!(ip.is_ipv6());
+        assert_eq!(prefix, 64);
+        assert_eq!(crate::vnet::parse_ip_spec("fd00::2").unwrap().1, 64);
+        assert_eq!(crate::vnet::parse_ip_spec("100.64.0.2/24").unwrap().1, 24);
+        assert_eq!(crate::vnet::parse_ip_spec("fd00::2/128").unwrap().1, 128);
+        assert_eq!(crate::vnet::parse_ip_spec("100.64.0.2/32").unwrap().1, 32);
+        // 越界：IPv6 不能按 32 位上限，IPv4 不能超过 32。
+        assert!(crate::vnet::parse_ip_spec("fd00::2/129").is_err());
+        assert!(crate::vnet::parse_ip_spec("100.64.0.2/33").is_err());
+        assert!(crate::vnet::parse_ip_spec("fd00::2/xx").is_err());
+    }
+
+    #[test]
+    fn wintun_名字校验先于_dll_加载() {
+        // 旧实现把 `nfrp%d` 字面量传给 Wintun：多个实例都叫这个名字。
+        // 现在它必须在加载 DLL / 调 CreateAdapter 之前就被拒绝。
+        let err = match Tun::create("nfrp%d", 1400) {
+            Ok(_) => panic!("Windows 上字面量 %d 模板不是合法 Wintun 名"),
+            Err(e) => e.to_string(),
+        };
+        assert!(err.contains("Wintun 适配器名"), "{err}");
+        assert!(crate::vnet::validate_wintun_adapter_name("nfrp-1234-0-abc").is_ok());
+        assert!(crate::vnet::validate_wintun_adapter_name("nfrp%d").is_err());
+        assert!(crate::vnet::validate_wintun_adapter_name(&"a".repeat(128)).is_err());
     }
 
     /// Wintun C ABI 的布局/错误码必须与官方 `wintun.h` 一致：这些值没有

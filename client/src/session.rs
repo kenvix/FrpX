@@ -805,7 +805,9 @@ fn note_new_proxy_resp(
     if health.is_healthy(local) {
         info!(proxy = %local, wire = %wire, remote = %remote, local = %local_addr, "代理注册成功");
         if let Some(h) = hub {
-            h.note_proxy_ok(local);
+            // 官方 `/api/status` 的 `remote_addr` 来自注册回执；顺带把展示口径
+            // 补全后的地址记进 Hub（`note_proxy_ok` 仍留给没有回执的面板路径）。
+            h.note_proxy_ok_with_remote(local, &remote);
         }
     } else {
         warn!(
@@ -2250,7 +2252,7 @@ mod tests {
 
         let mut cfg = ClientConfig::default();
         cfg.server_addr = "127.0.0.1".into();
-        cfg.server_port = port;
+        cfg.server_port = i64::from(port);
         cfg.tls_enable = false;
         cfg.tcp_mux = false;
         cfg.pool_count = 0;
@@ -2438,7 +2440,7 @@ mod tests {
 
         let mut cfg = ClientConfig::default();
         cfg.server_addr = "127.0.0.1".into();
-        cfg.server_port = port;
+        cfg.server_port = i64::from(port);
         cfg.tls_enable = false;
         cfg.tcp_mux = false;
         cfg.pool_count = 0;
@@ -2635,7 +2637,7 @@ mod tests {
 
         let mut cfg = ClientConfig::default();
         cfg.server_addr = "127.0.0.1".into();
-        cfg.server_port = port;
+        cfg.server_port = i64::from(port);
         cfg.tls_enable = false;
         cfg.tcp_mux = false;
         cfg.pool_count = 0;
@@ -2824,7 +2826,7 @@ mod tests {
 
         let mut cfg = ClientConfig::default();
         cfg.server_addr = "127.0.0.1".into();
-        cfg.server_port = port;
+        cfg.server_port = i64::from(port);
         cfg.tls_enable = false;
         cfg.tcp_mux = false;
         cfg.pool_count = 0;
@@ -3029,7 +3031,7 @@ mod tests {
 
         let mut cfg = ClientConfig::default();
         cfg.server_addr = "127.0.0.1".into();
-        cfg.server_port = port;
+        cfg.server_port = i64::from(port);
         cfg.tls_enable = false;
         cfg.tcp_mux = false;
         cfg.pool_count = 0;
@@ -3192,7 +3194,7 @@ mod tests {
 
         let mut cfg = ClientConfig::default();
         cfg.server_addr = "127.0.0.1".into();
-        cfg.server_port = port;
+        cfg.server_port = i64::from(port);
         cfg.tls_enable = false;
         cfg.tcp_mux = false;
         cfg.pool_count = 0;
@@ -3390,7 +3392,7 @@ mod tests {
 
         let mut cfg = ClientConfig::default();
         cfg.server_addr = "127.0.0.1".into();
-        cfg.server_port = port;
+        cfg.server_port = i64::from(port);
         cfg.tls_enable = false;
         cfg.tcp_mux = false;
         cfg.pool_count = 0;
@@ -3602,7 +3604,7 @@ mod tests {
 
         let mut cfg = ClientConfig::default();
         cfg.server_addr = "127.0.0.1".into();
-        cfg.server_port = port;
+        cfg.server_port = i64::from(port);
         cfg.tls_enable = false;
         cfg.tcp_mux = false;
         cfg.pool_count = 0;
@@ -3997,7 +3999,7 @@ mod tests {
 
         let mut cfg = ClientConfig::default();
         cfg.server_addr = "127.0.0.1".into();
-        cfg.server_port = port;
+        cfg.server_port = i64::from(port);
         cfg.tls_enable = false;
         cfg.tcp_mux = false;
         cfg.pool_count = 0;
@@ -4136,7 +4138,7 @@ mod tests {
 
         let mut cfg = ClientConfig::default();
         cfg.server_addr = "127.0.0.1".into();
-        cfg.server_port = port;
+        cfg.server_port = i64::from(port);
         cfg.tls_enable = false;
         cfg.tcp_mux = false;
         cfg.pool_count = 0;
@@ -4289,7 +4291,7 @@ mod tests {
 
         let mut cfg = ClientConfig::default();
         cfg.server_addr = "127.0.0.1".into();
-        cfg.server_port = port;
+        cfg.server_port = i64::from(port);
         cfg.tls_enable = false;
         cfg.tcp_mux = false;
         cfg.pool_count = 0;
@@ -4465,7 +4467,7 @@ mod tests {
 
         let mut cfg = ClientConfig::default();
         cfg.server_addr = "127.0.0.1".into();
-        cfg.server_port = port;
+        cfg.server_port = i64::from(port);
         cfg.tls_enable = false;
         cfg.tcp_mux = false;
         cfg.pool_count = 0;
@@ -4562,7 +4564,7 @@ mod tests {
 
         let mut cfg = ClientConfig::default();
         cfg.server_addr = "127.0.0.1".into();
-        cfg.server_port = port;
+        cfg.server_port = i64::from(port);
         cfg.tls_enable = false;
         cfg.tcp_mux = false;
         cfg.pool_count = 0;
@@ -4630,7 +4632,7 @@ mod tests {
 
         let mut cfg = ClientConfig::default();
         cfg.server_addr = "127.0.0.1".into();
-        cfg.server_port = port;
+        cfg.server_port = i64::from(port);
         cfg.tls_enable = false;
         // 走生产默认的 tcpMux 路径：yamux 单流有 256 KiB 流控窗口，对端不读
         // 时写会在窗口耗尽后真正 Pending（裸 TCP 在 Windows 上会把整份大
@@ -4922,7 +4924,7 @@ mod tests {
 
         let mut cfg = ClientConfig::default();
         cfg.server_addr = "127.0.0.1".into();
-        cfg.server_port = port;
+        cfg.server_port = i64::from(port);
         cfg.tls_enable = false;
         cfg.tcp_mux = false;
         cfg.pool_count = 0;
@@ -5265,7 +5267,7 @@ mod tests {
     fn oidc_session_cfg(port: u16, idp_base: &str) -> Arc<ClientConfig> {
         let mut cfg = ClientConfig::default();
         cfg.server_addr = "127.0.0.1".into();
-        cfg.server_port = port;
+        cfg.server_port = i64::from(port);
         cfg.tls_enable = false;
         cfg.tcp_mux = false;
         cfg.pool_count = 0;
@@ -5731,7 +5733,7 @@ mod tests {
 
         let mut cfg = ClientConfig::default();
         cfg.server_addr = "127.0.0.1".into();
-        cfg.server_port = port;
+        cfg.server_port = i64::from(port);
         cfg.tls_enable = false;
         cfg.tcp_mux = false;
         cfg.pool_count = 0;
@@ -5889,7 +5891,7 @@ mod tests {
 
         let mut cfg = ClientConfig::default();
         cfg.server_addr = "127.0.0.1".into();
-        cfg.server_port = port;
+        cfg.server_port = i64::from(port);
         cfg.tls_enable = false;
         cfg.tcp_mux = false;
         cfg.pool_count = 0;
@@ -6051,7 +6053,7 @@ mod tests {
         };
         let mut cfg = ClientConfig::default();
         cfg.server_addr = "127.0.0.1".into();
-        cfg.server_port = port;
+        cfg.server_port = i64::from(port);
         cfg.tls_enable = false;
         cfg.tcp_mux = false;
         cfg.pool_count = 0;
@@ -6440,7 +6442,7 @@ mod tests {
 
         let mut cfg = ClientConfig::default();
         cfg.server_addr = "127.0.0.1".into();
-        cfg.server_port = port;
+        cfg.server_port = i64::from(port);
         cfg.tls_enable = false;
         cfg.tcp_mux = false;
         cfg.pool_count = 0;

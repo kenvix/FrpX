@@ -6,10 +6,11 @@
 //! 不变量：`check_web_server_is_safe` 必须在绑定端口之前调用 —— 绑定后再拒绝会
 //! 留下"日志说拒绝、端口却开着"的状态；`verify` 的"通过"只能在校验全过后打印。
 
-use std::time::Duration;
+use std::{collections::BTreeMap, time::Duration};
 
 use anyhow::{bail, Context, Result};
 use nfrp_common::config::{default_config_path, ClientConfig};
+use serde::Deserialize;
 
 use crate::cli::{AdminArgs, ReloadArgs, VerifyArgs};
 
@@ -312,25 +313,91 @@ fn header_refs(h: &[(String, String)]) -> Vec<(&str, &str)> {
     h.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect()
 }
 
+/// 用 `--api-timeout` 包住一次 httpc 调用。
+///
+/// `httpc::Options` 只有**整秒** `timeout_secs`，而官方 `--api-timeout` 是 Go
+/// `time.Duration`（可以是 `500ms` / `1.5s` / `100us`）。这里用外层
+/// `tokio::time::timeout` 保住精确时长；内层 `httpc` 的秒数只做「不早于外层」
+/// 的安全上限（向上取整），因此不会出现 500ms 被提前或延后到 1 秒的问题。
+async fn api_get(
+    cfg: &ClientConfig,
+    url: &str,
+    headers: &[(String, String)],
+    timeout: Duration,
+) -> Result<nfrp_common::httpc::Response> {
+    let opts = api_http_options(cfg, timeout);
+    match tokio::time::timeout(
+        timeout,
+        nfrp_common::httpc::get(url, &header_refs(headers), &opts),
+    )
+    .await
+    {
+        Ok(resp) => resp
+            .with_context(|| format!("请求 {url} 失败（客户端没在跑？或 [webServer] 地址不对）")),
+        Err(_) => bail!("请求 {url} 超时（--api-timeout 为 {timeout:?}）"),
+    }
+}
+
+async fn api_post(
+    cfg: &ClientConfig,
+    url: &str,
+    headers: &[(String, String)],
+    timeout: Duration,
+) -> Result<nfrp_common::httpc::Response> {
+    let opts = api_http_options(cfg, timeout);
+    match tokio::time::timeout(
+        timeout,
+        nfrp_common::httpc::request("POST", url, &header_refs(headers), None, &opts),
+    )
+    .await
+    {
+        Ok(resp) => resp
+            .with_context(|| format!("请求 {url} 失败（客户端没在跑？或 [webServer] 地址不对）")),
+        Err(_) => bail!("请求 {url} 超时（--api-timeout 为 {timeout:?}）"),
+    }
+}
+
+fn api_http_options(cfg: &ClientConfig, timeout: Duration) -> nfrp_common::httpc::Options {
+    // 向上取整到秒，至少 1 秒：httpc 的内层 deadline 不能比外层的精确
+    // deadline 更早到；真正生效的是上面的 `tokio::time::timeout(timeout, ..)`。
+    let mut secs = timeout.as_secs();
+    if timeout.subsec_nanos() > 0 {
+        secs = secs.saturating_add(1);
+    }
+    nfrp_common::httpc::Options {
+        // 与官方 `SetAuth` 一样只用于本机管理界面：HTTPS 证书由配置显式提供，
+        // 沿用原来的自签证书放行口径。
+        insecure_skip_verify: cfg.web_server.tls.is_enabled(),
+        timeout_secs: secs.max(1),
+        ..Default::default()
+    }
+}
+
 /// `status` 子命令：打印运行中客户端的状态（走本地管理界面 API）。
 pub(crate) async fn cmd_status(
     a: &AdminArgs,
     strict: bool,
     root_config: Option<&std::path::Path>,
 ) -> Result<()> {
+    // 与官方 cobra 一致：flag 值先解析（非法 duration 在加载配置之前就报错）。
+    let timeout = parse_api_timeout(&a.api_timeout)?;
     let (cfg, base) = load_admin_cfg(a, root_config, strict)?;
     let url = format!("{base}/api/status");
     let headers = admin_headers(&cfg, false);
-    let opts = nfrp_common::httpc::Options {
-        insecure_skip_verify: cfg.web_server.tls.is_enabled(),
-        ..Default::default()
-    };
-    let resp = nfrp_common::httpc::get(&url, &header_refs(&headers), &opts)
-        .await
-        .with_context(|| format!("请求 {url} 失败（客户端没在跑？或 [webServer] 地址不对）"))?;
-    println!("{}", String::from_utf8_lossy(&resp.body));
+    let resp = api_get(&cfg, &url, &headers, timeout).await?;
     if resp.status != 200 {
+        println!("api status code [{}]", resp.status);
         std::process::exit(1);
+    }
+    let body = String::from_utf8_lossy(&resp.body);
+    match render_official_status(&body) {
+        Ok(table) => print!("{table}"),
+        Err(e) => {
+            // 官方 SDK / 命令在 JSON 解析失败时把 `unmarshal http response
+            // error: ...` 打到 stdout 并退出 1。
+            println!("{e:#}");
+            std::process::exit(1);
+        }
     }
     Ok(())
 }
@@ -341,71 +408,235 @@ pub(crate) async fn cmd_stop(
     strict: bool,
     root_config: Option<&std::path::Path>,
 ) -> Result<()> {
+    let timeout = parse_api_timeout(&a.api_timeout)?;
     let (cfg, base) = load_admin_cfg(a, root_config, strict)?;
     let url = format!("{base}/api/stop");
-    let headers = admin_headers(&cfg, true);
-    let opts = nfrp_common::httpc::Options {
-        insecure_skip_verify: cfg.web_server.tls.is_enabled(),
-        ..Default::default()
-    };
-    let resp = nfrp_common::httpc::request("POST", &url, &header_refs(&headers), None, &opts)
-        .await
-        .with_context(|| format!("请求 {url} 失败（客户端没在跑？或 [webServer] 地址不对）"))?;
-    println!("{}", String::from_utf8_lossy(&resp.body).trim());
+    // 官方 `frpc stop` 只带 Basic Auth，不带自定义头；服务端按与 frps 面板
+    // 相同的 CSRF 口径放行「无浏览器元数据的 Basic 写请求」。
+    let headers = admin_headers(&cfg, false);
+    let resp = api_post(&cfg, &url, &headers, timeout).await?;
     if resp.status != 200 {
+        let body = String::from_utf8_lossy(&resp.body);
+        if !body.trim().is_empty() {
+            eprintln!("{}", body.trim());
+        }
+        println!("api status code [{}]", resp.status);
         std::process::exit(1);
     }
+    println!("stop success");
     Ok(())
 }
 
-/// 解析 `--api-timeout`：官方是 Go duration（`30s` / `1m` / `500ms`），无单位
-/// 按秒处理；支持 `1m30s` 这类拼接。与官方 `frpc reload --api-timeout` 的默认
-/// 30 秒一致。
+/// 解析 `--api-timeout`：**严格对齐 Go `time.ParseDuration`**（官方 frpc 0.72.1
+/// 的 `--api-timeout` 是 `pflag.DurationVar`）。
+///
+/// 语法：`[-+]?([0-9]*(\.[0-9]*)?[a-zµμ]+)+`，单位 `ns` / `us` / `µs` / `μs` /
+/// `ms` / `s` / `m` / `h`；按分量拼接（`1h2m3s`）、每段可带小数（`.5s`、
+/// `1.5h30m`）、可带正负号。**只有 `0`（可带符号）允许不带单位**；`30` 在官方
+/// 是 `missing unit in duration`，`1e3s` / `1h-2m` / `" 5s"` 也都非法。
+///
+/// `0` 与负数在 Go 里表示 deadline 已过期（立即 `context deadline exceeded`），
+/// 这里统一返回 [`Duration::ZERO`]；调用方的外层 timeout 会立刻超时。
 fn parse_api_timeout(raw: &str) -> Result<Duration> {
-    let s = raw.trim();
-    if s.is_empty() {
-        bail!("--api-timeout 不能为空");
-    }
-    let bytes = s.as_bytes();
+    let orig = raw;
+    let bytes = raw.as_bytes();
     let mut i = 0usize;
-    let mut total_ms: u128 = 0;
+    let mut neg = false;
+    if i < bytes.len() && matches!(bytes[i], b'+' | b'-') {
+        neg = bytes[i] == b'-';
+        i += 1;
+    }
+    // Go 的特例：去掉符号后**恰好**是 "0" 才允许不带单位。
+    if &raw[i..] == "0" {
+        return Ok(Duration::ZERO);
+    }
+    if i == bytes.len() {
+        bail!("--api-timeout 格式非法：{orig:?}（Go 时长示例：30s / 1m / 500ms；0 可单独写）");
+    }
+
+    let mut total_ns: i128 = 0;
     let mut any = false;
     while i < bytes.len() {
-        let start = i;
+        let int_start = i;
         while i < bytes.len() && bytes[i].is_ascii_digit() {
             i += 1;
         }
-        if start == i {
-            bail!("--api-timeout 格式非法：{raw:?}（示例：30s / 1m / 500ms）");
-        }
-        let n: u128 = s[start..i]
-            .parse()
-            .with_context(|| format!("--api-timeout 数值过大：{raw:?}"))?;
-        let unit_ms: u128 = if s[i..].starts_with("ms") {
-            i += 2;
-            1
-        } else if bytes.get(i) == Some(&b's') {
-            i += 1;
-            1_000
-        } else if bytes.get(i) == Some(&b'm') {
-            i += 1;
-            60_000
-        } else if bytes.get(i) == Some(&b'h') {
-            i += 1;
-            3_600_000
-        } else if i == bytes.len() {
-            // 无单位：按秒（`--api-timeout 30`）
-            1_000
+        let has_int = int_start < i;
+        let int_part: u128 = if has_int {
+            raw[int_start..i]
+                .parse::<u128>()
+                .with_context(|| format!("--api-timeout 数值过大：{orig:?}"))?
         } else {
-            bail!("--api-timeout 单位非法：{raw:?}（支持 ms / s / m / h）");
+            0
         };
-        total_ms = total_ms.saturating_add(n.saturating_mul(unit_ms));
+
+        let mut frac_part: u128 = 0;
+        let mut frac_scale: u128 = 1;
+        let mut has_frac_digits = false;
+        if i < bytes.len() && bytes[i] == b'.' {
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                // 与 Go 的 leadingFraction 一样只保留有限位十进制精度；
+                // 更低位只消耗字符，不再参与计算（避免 u128 溢出）。
+                if frac_scale < 10_000_000_000_000_000_000 {
+                    frac_part = frac_part * 10 + u128::from(bytes[i] - b'0');
+                    frac_scale *= 10;
+                }
+                has_frac_digits = true;
+                i += 1;
+            }
+        }
+        if !has_int && !has_frac_digits {
+            bail!("--api-timeout 格式非法：{orig:?}（Go 时长示例：30s / 1m / 500ms）");
+        }
         any = true;
+
+        let unit_start = i;
+        while i < bytes.len() && !bytes[i].is_ascii_digit() && bytes[i] != b'.' {
+            i += 1;
+        }
+        if unit_start == i {
+            bail!("--api-timeout 格式非法：{orig:?}（缺少单位，示例：30s / 1m / 500ms）");
+        }
+        let unit = &raw[unit_start..i];
+        let unit_ns: u128 = match unit {
+            "ns" => 1,
+            "us" | "µs" | "μs" => 1_000,
+            "ms" => 1_000_000,
+            "s" => 1_000_000_000,
+            "m" => 60_000_000_000,
+            "h" => 3_600_000_000_000,
+            other => {
+                bail!("--api-timeout 单位非法：{other:?}（支持 ns / us / µs / ms / s / m / h）")
+            }
+        };
+
+        let whole = int_part
+            .checked_mul(unit_ns)
+            .ok_or_else(|| anyhow::anyhow!("--api-timeout 数值过大：{orig:?}"))?;
+        let frac = frac_part
+            .checked_mul(unit_ns)
+            .map(|v| v / frac_scale)
+            .unwrap_or(0);
+        total_ns = total_ns
+            .checked_add(whole as i128)
+            .and_then(|v| v.checked_add(frac as i128))
+            .ok_or_else(|| anyhow::anyhow!("--api-timeout 数值过大：{orig:?}"))?;
+        if total_ns > i128::from(i64::MAX) {
+            bail!("--api-timeout 数值过大：{orig:?}");
+        }
     }
-    if !any || total_ms == 0 {
-        bail!("--api-timeout 必须大于 0：{raw:?}");
+    if !any {
+        bail!("--api-timeout 格式非法：{orig:?}");
     }
-    Ok(Duration::from_millis(total_ms.min(u64::MAX as u128) as u64))
+    let signed = if neg { -total_ns } else { total_ns };
+    if signed <= 0 {
+        // 0 / 负数：Go 的 context.WithTimeout 立即使 deadline 过期。
+        return Ok(Duration::ZERO);
+    }
+    Ok(Duration::from_nanos(signed as u64))
+}
+
+/// 官方 `frpc status` 输出里的代理类型顺序（`cmd/frpc/sub/proxy.go` 的
+/// `proxyTypes`）。状态 JSON 本身是无序 map，表格按这个固定顺序打印。
+const OFFICIAL_PROXY_TYPES: &[&str] = &[
+    "tcp", "udp", "tcpmux", "http", "https", "stcp", "sudp", "xtcp",
+];
+
+/// 官方 `model.ProxyStatusResp`（只需表格用到的字段）。
+#[derive(Debug, Deserialize, Default)]
+struct OfficialProxyStatus {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    status: String,
+    #[serde(default)]
+    err: String,
+    #[serde(default)]
+    local_addr: String,
+    #[serde(default)]
+    plugin: String,
+    #[serde(default)]
+    remote_addr: String,
+}
+
+fn push_status_row(out: &mut String, cols: &[&str], widths: &[usize; 6]) {
+    for (col, width) in cols.iter().zip(widths.iter()) {
+        out.push_str(col);
+        let pad = width.saturating_sub(col.chars().count()) + 2;
+        for _ in 0..pad {
+            out.push(' ');
+        }
+    }
+    out.push('\n');
+}
+
+/// 按官方 `frpc status` 的版面（rodaine/table 默认样式：无边框、列宽=最大内容
+/// 宽度+2 空格、每行末尾保留填充空格）打印一个类型分组的表格。
+fn render_status_table(rows: &[OfficialProxyStatus]) -> String {
+    let headers = [
+        "Name",
+        "Status",
+        "LocalAddr",
+        "Plugin",
+        "RemoteAddr",
+        "Error",
+    ];
+    let mut rows: Vec<&OfficialProxyStatus> = rows.iter().collect();
+    rows.sort_by(|a, b| a.name.cmp(&b.name));
+    let mut widths = headers.map(|h| h.chars().count());
+    for row in &rows {
+        let cols = [
+            row.name.as_str(),
+            row.status.as_str(),
+            row.local_addr.as_str(),
+            row.plugin.as_str(),
+            row.remote_addr.as_str(),
+            row.err.as_str(),
+        ];
+        for (w, c) in widths.iter_mut().zip(cols.iter()) {
+            *w = (*w).max(c.chars().count());
+        }
+    }
+    let mut out = String::new();
+    push_status_row(&mut out, &headers, &widths);
+    for row in rows {
+        let cols = [
+            row.name.as_str(),
+            row.status.as_str(),
+            row.local_addr.as_str(),
+            row.plugin.as_str(),
+            row.remote_addr.as_str(),
+            row.err.as_str(),
+        ];
+        push_status_row(&mut out, &cols, &widths);
+    }
+    out
+}
+
+/// 把官方 `/api/status` 的 `{type: [ProxyStatusResp]}` 渲染成 `frpc status` 的
+/// 文本输出（`Proxy Status...\n\n` + 每个类型一节，类型顺序固定）。
+///
+/// 解析失败时返回的错误文本与官方 SDK 一致（`unmarshal http response error:
+/// <body>`），调用方把它打到 stdout 并退出 1 —— 官方 `frpc status` 面对非官方
+/// 形状（例如旧版 NFRP 的 `{"data":...}`）就是这个行为。
+fn render_official_status(body: &str) -> Result<String> {
+    let parsed: BTreeMap<String, Vec<OfficialProxyStatus>> = serde_json::from_str(body)
+        .with_context(|| format!("unmarshal http response error: {}", body.trim()))?;
+    let mut out = String::from("Proxy Status...\n\n");
+    for typ in OFFICIAL_PROXY_TYPES {
+        let Some(rows) = parsed.get(*typ) else {
+            continue;
+        };
+        if rows.is_empty() {
+            continue;
+        }
+        out.push_str(&typ.to_ascii_uppercase());
+        out.push('\n');
+        out.push_str(&render_status_table(rows));
+        out.push('\n');
+    }
+    Ok(out)
 }
 
 /// `reload` 子命令：让运行中的客户端重载配置（等价原版 `frpc reload -c cfg`）。
@@ -423,19 +654,11 @@ pub(crate) async fn cmd_reload(
     strict: bool,
 ) -> Result<()> {
     let path = a.effective_config(root_config);
-    let (cfg, base) = load_admin_cfg_path(path, strict)?;
     let timeout = parse_api_timeout(&a.api_timeout)?;
+    let (cfg, base) = load_admin_cfg_path(path, strict)?;
     let url = format!("{base}/api/reload?strictConfig={strict}");
     let headers = admin_headers(&cfg, false);
-    let opts = nfrp_common::httpc::Options {
-        insecure_skip_verify: cfg.web_server.tls.is_enabled(),
-        // httpc 以秒为单位；向上取整，至少 1 秒（与 `--api-timeout` 的语义一致）。
-        timeout_secs: timeout.as_secs().max(1),
-        ..Default::default()
-    };
-    let resp = nfrp_common::httpc::get(&url, &header_refs(&headers), &opts)
-        .await
-        .with_context(|| format!("请求 {url} 失败（客户端没在跑？或 [webServer] 地址不对）"))?;
+    let resp = api_get(&cfg, &url, &headers, timeout).await?;
     if resp.status != 200 {
         let body = String::from_utf8_lossy(&resp.body);
         eprintln!("{}", body.trim());
@@ -502,7 +725,6 @@ mod tests {
     #[test]
     fn api_timeout_parses_go_style_durations() {
         assert_eq!(parse_api_timeout("30s").unwrap(), Duration::from_secs(30));
-        assert_eq!(parse_api_timeout("30").unwrap(), Duration::from_secs(30));
         assert_eq!(parse_api_timeout("1m").unwrap(), Duration::from_secs(60));
         assert_eq!(
             parse_api_timeout("500ms").unwrap(),
@@ -510,10 +732,177 @@ mod tests {
         );
         assert_eq!(parse_api_timeout("1m30s").unwrap(), Duration::from_secs(90));
         assert_eq!(parse_api_timeout("1h").unwrap(), Duration::from_secs(3600));
-        assert!(parse_api_timeout("").is_err());
-        assert!(parse_api_timeout("0s").is_err());
-        assert!(parse_api_timeout("abc").is_err());
-        assert!(parse_api_timeout("30x").is_err());
-        assert!(parse_api_timeout("s").is_err());
+        // Go 允许的小数、拼接、符号、微秒/纳秒与 µs/μs 两种写法。
+        assert_eq!(
+            parse_api_timeout("1.5s").unwrap(),
+            Duration::from_millis(1500)
+        );
+        assert_eq!(
+            parse_api_timeout(".5s").unwrap(),
+            Duration::from_millis(500)
+        );
+        assert_eq!(parse_api_timeout("+2s").unwrap(), Duration::from_secs(2));
+        assert_eq!(
+            parse_api_timeout("1.5h30m").unwrap(),
+            Duration::from_secs(5400 + 1800)
+        );
+        assert_eq!(
+            parse_api_timeout("1h2m3s").unwrap(),
+            Duration::from_secs(3723)
+        );
+        assert_eq!(
+            parse_api_timeout("2h45m").unwrap(),
+            Duration::from_secs(9900)
+        );
+        assert_eq!(
+            parse_api_timeout("100us").unwrap(),
+            Duration::from_micros(100)
+        );
+        assert_eq!(
+            parse_api_timeout("100ns").unwrap(),
+            Duration::from_nanos(100)
+        );
+        assert_eq!(
+            parse_api_timeout("1.5µs").unwrap(),
+            Duration::from_nanos(1500)
+        );
+        assert_eq!(
+            parse_api_timeout("1.5μs").unwrap(),
+            Duration::from_nanos(1500)
+        );
+        assert_eq!(parse_api_timeout("1.s").unwrap(), Duration::from_secs(1));
+        assert_eq!(parse_api_timeout("00s").unwrap(), Duration::ZERO);
+        assert_eq!(parse_api_timeout("0.0s").unwrap(), Duration::ZERO);
+        // 0 与负数在 Go 里是「deadline 已过期」。
+        assert_eq!(parse_api_timeout("0").unwrap(), Duration::ZERO);
+        assert_eq!(parse_api_timeout("-0").unwrap(), Duration::ZERO);
+        assert_eq!(parse_api_timeout("-1s").unwrap(), Duration::ZERO);
+
+        // Go 的「无单位」特例只有精确的 `0`：`30` / `00` / `0.0` 都是
+        // missing unit（官方实测 `frpc stop --api-timeout 30` 报错 exit 1）。
+        for bad in [
+            "", "30", "00", "0.0", "abc", "30x", "s", "1e3s", "1h-2m", " 5s", "5s ", "1h30",
+            "1.2.3s", "--1s", "+", "-", "1.", ".s",
+        ] {
+            assert!(
+                parse_api_timeout(bad).is_err(),
+                "{bad:?} 在 Go time.ParseDuration 下应非法"
+            );
+        }
+        // 溢出（超过 int64 纳秒）应报错而不是回绕。
+        assert!(parse_api_timeout("9223372036854775808ns").is_err());
+        assert_eq!(
+            parse_api_timeout("9223372036854775807ns").unwrap(),
+            Duration::from_nanos(i64::MAX as u64)
+        );
+    }
+
+    /// `frpc status` 的输出必须与官方 v0.72.1 逐字节一致（含行尾填充空格与
+    /// 类型顺序）；空 map 只打印标题。
+    #[test]
+    fn status_table_matches_official_frpc_layout() {
+        let body = r#"{
+            "http":[{"name":"site","type":"http","status":"running","err":"",
+                     "local_addr":"127.0.0.1:8080","plugin":"","remote_addr":"example.com"}],
+            "tcp":[
+                {"name":"web2","type":"tcp","status":"start error","err":"port already used",
+                 "local_addr":"127.0.0.1:81","plugin":"static_file","remote_addr":"","source":"store"},
+                {"name":"web","type":"tcp","status":"running","err":"",
+                 "local_addr":"127.0.0.1:80","plugin":"","remote_addr":"1.2.3.4:7000"}
+            ]
+        }"#;
+        let want = "Proxy Status...\n\nTCP\n\
+Name  Status       LocalAddr     Plugin       RemoteAddr    Error              \n\
+web   running      127.0.0.1:80               1.2.3.4:7000                     \n\
+web2  start error  127.0.0.1:81  static_file                port already used  \n\
+\nHTTP\n\
+Name  Status   LocalAddr       Plugin  RemoteAddr   Error  \n\
+site  running  127.0.0.1:8080          example.com         \n\n";
+        assert_eq!(render_official_status(body).unwrap(), want);
+
+        assert_eq!(render_official_status("{}").unwrap(), "Proxy Status...\n\n");
+        // 官方只遍历固定的 proxyTypes；未知 key 被忽略。
+        assert_eq!(
+            render_official_status(r#"{"bogus":[{"name":"x","status":"running"}]}"#).unwrap(),
+            "Proxy Status...\n\n"
+        );
+        // 旧版 NFRP 的 `{"data":...}` 形状：官方 SDK 解析失败 → 打印
+        // `unmarshal http response error: <body>` 并以 1 退出。
+        let err = render_official_status(r#"{"data":{"proxies":[]}}"#).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("unmarshal http response error: {\"data\""),
+            "{err:#}"
+        );
+    }
+
+    async fn slow_api_server(delay: Duration) -> (String, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf).await;
+            tokio::time::sleep(delay).await;
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .await;
+            let _ = stream.shutdown().await;
+        });
+        (format!("http://{addr}/api/status"), task)
+    }
+
+    /// 亚秒 `--api-timeout` 必须精确生效（不是取整到秒）：
+    /// * 1.4s 超时、服务端 1.1s 才回 → 必须成功（旧实现把 1.4 截成 1s 会误超时）；
+    /// * 1.2s 超时、服务端 1.9s 才回 → 必须在 1.2s 左右报超时，而不是等到 1.9s。
+    #[tokio::test]
+    async fn api_timeout_preserves_subsecond_precision() {
+        let cfg = ClientConfig::default();
+
+        let (url, task) = slow_api_server(Duration::from_millis(1100)).await;
+        let resp = tokio::time::timeout(
+            Duration::from_secs(3),
+            api_get(&cfg, &url, &[], Duration::from_millis(1400)),
+        )
+        .await
+        .expect("外层不应超时")
+        .expect("1.4s 超时下 1.1s 响应必须成功（亚秒预算不能被截成 1s）");
+        assert_eq!(resp.status, 200);
+        task.await.unwrap();
+
+        let (url, _task) = slow_api_server(Duration::from_millis(1900)).await;
+        let started = std::time::Instant::now();
+        let err = api_get(&cfg, &url, &[], Duration::from_millis(1200))
+            .await
+            .expect_err("1.2s 超时下 1.9s 响应必须超时");
+        let elapsed = started.elapsed();
+        assert!(format!("{err:#}").contains("超时"), "{err:#}");
+        assert!(
+            elapsed < Duration::from_millis(1800),
+            "应在 1.2s 超时附近返回，而不是等服务端 1.9s：{elapsed:?}"
+        );
+    }
+
+    /// 内层 httpc 秒数只能向上取整（不能早于外层精确 deadline）。
+    #[test]
+    fn api_http_options_round_up_seconds() {
+        let cfg = ClientConfig::default();
+        assert_eq!(
+            api_http_options(&cfg, Duration::from_millis(500)).timeout_secs,
+            1
+        );
+        assert_eq!(
+            api_http_options(&cfg, Duration::from_millis(1400)).timeout_secs,
+            2
+        );
+        assert_eq!(
+            api_http_options(&cfg, Duration::from_secs(30)).timeout_secs,
+            30
+        );
+        assert_eq!(api_http_options(&cfg, Duration::ZERO).timeout_secs, 1);
+        let mut tls = cfg;
+        tls.web_server.tls.cert_file = "c".into();
+        tls.web_server.tls.key_file = "k".into();
+        assert!(api_http_options(&tls, Duration::from_secs(1)).insecure_skip_verify);
     }
 }

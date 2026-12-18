@@ -139,9 +139,78 @@ fn request_auth_user(parts: &HeadParts, proxy_style: bool) -> Option<String> {
     basic_auth_user_of(parts, "authorization")
 }
 
+/// Go `net/http` 判断请求协议是否 >= HTTP/1.1（`req.ProtoAtLeast(1, 1)`）。
+///
+/// 官方 frps 的响应状态行版本不是照抄上游：Go 的 server 对 HTTP/1.1 请求一律
+/// 写 `HTTP/1.1`，对 HTTP/1.0 及更早请求写 `HTTP/1.0`。上游回 `HTTP/9.9`
+/// 时官方仍是 `HTTP/1.1`（Round 28 官方探针实测）。
+fn request_version_at_least_1_1(version: &str) -> bool {
+    let Some(rest) = version.strip_prefix("HTTP/") else {
+        return false;
+    };
+    let Some((major, minor)) = rest.split_once('.') else {
+        return false;
+    };
+    match (major.parse::<u32>(), minor.parse::<u32>()) {
+        (Ok(major), Ok(minor)) => major > 1 || (major == 1 && minor >= 1),
+        _ => false,
+    }
+}
+
+/// 官方 Go server 写回访客的状态行版本（`writeStatusLine` 的 `ProtoAtLeast(1,1)`）。
+fn response_status_version(request_version: &str) -> &'static str {
+    if request_version_at_least_1_1(request_version) {
+        "HTTP/1.1"
+    } else {
+        "HTTP/1.0"
+    }
+}
+
+/// 官方 Go server 的 `Connection` 响应头口径：
+/// * HTTP/1.1：keep-alive 不写；to-close 写 `close`；
+/// * HTTP/1.0：keep-alive 写 `keep-alive`；to-close 不写（用关闭连接表达）。
+///
+/// 探针：`HTTP/1.0` 请求 + `Connection: keep-alive` → 响应带
+/// `Connection: keep-alive`；HTTP/1.0 默认短连接 → 响应不带 `Connection`；
+/// HTTP/1.1 keep-alive → 不带 `Connection`；HTTP/1.1 close → `Connection: close`。
+fn response_connection(request_version: &str, keep_alive: bool) -> Option<&'static str> {
+    if request_version_at_least_1_1(request_version) {
+        if keep_alive {
+            None
+        } else {
+            Some("close")
+        }
+    } else if keep_alive {
+        Some("keep-alive")
+    } else {
+        None
+    }
+}
+
+/// 把状态行里的版本号改写为官方 Go server 的版本（保留状态码与 reason）。
+fn rewrite_response_version(resp: &mut HeadParts, version: &str) {
+    if let Some((_, rest)) = resp.start_line.split_once(' ') {
+        resp.start_line = format!("{version} {rest}");
+    }
+}
+
+/// Go `http.Request.Write` / `http.Transport` 发往上游的请求行始终写
+/// `HTTP/1.1`，即便访客用的是 HTTP/1.0（官方 v0.72.1 探针：HTTP/1.0 客户端
+/// 发 `GET /ver10`，上游看到的是 `GET /ver10 HTTP/1.1`）。旧实现把访客请求行
+/// 的版本原样转给上游。
+fn rewrite_forward_request_version(req: &mut HeadParts) {
+    if let Some((prefix, _)) = req.start_line.rsplit_once(' ') {
+        req.start_line = format!("{prefix} HTTP/1.1");
+    }
+}
+
 /// 认证失败应答：代理模式回 407 + Proxy-Authenticate，直连模式回 401 +
 /// WWW-Authenticate。状态码与挑战头对齐官方 `checkRouteAuthByRequest` 分支。
-fn auth_required_response(proxy_style: bool) -> Vec<u8> {
+///
+/// body / Content-Type / X-Content-Type-Options 对齐 Go `http.Error`；连接复用
+/// 对齐 Go server 的 `Connection` 口径（round 27 之前固定 `Connection: close`
+/// 且写完即断，官方其实会按请求的 keep-alive 继续复用连接）。
+fn auth_required_response(proxy_style: bool, request_version: &str, keep_alive: bool) -> Vec<u8> {
     let (status, challenge, body) = if proxy_style {
         (
             "407 Proxy Authentication Required",
@@ -156,17 +225,54 @@ fn auth_required_response(proxy_style: bool) -> Vec<u8> {
         )
     };
     let mut out = format!(
-        "HTTP/1.1 {status}\r\n\
+        "{} {status}\r\n\
          Content-Type: text/plain; charset=utf-8\r\n\
          {challenge}\r\n\
          X-Content-Type-Options: nosniff\r\n\
-         Content-Length: {}\r\n\
-         Connection: close\r\n\r\n",
+         Content-Length: {}\r\n",
+        response_status_version(request_version),
         body.len()
     )
     .into_bytes();
+    if let Some(conn) = response_connection(request_version, keep_alive) {
+        out.extend_from_slice(b"Connection: ");
+        out.extend_from_slice(conn.as_bytes());
+        out.extend_from_slice(b"\r\n");
+    }
+    out.extend_from_slice(b"\r\n");
     out.extend_from_slice(body.as_bytes());
     out
+}
+
+/// 未读请求体在"不回读/丢车保帅"时能否安全排空并复用访客连接。
+///
+/// 官方 Go server 在 handler 没读 body 时最多自动丢弃 256 KiB（
+/// `maxPostHandlerReadBytes`），超过就发 `Connection: close`。这里用同样的
+/// 上限：只有单值且语法合法的 `Content-Length`（<= 256 KiB）或唯一 chunked
+/// 才允许 keep-alive；其余一律让本次响应带 close，避免把 body 当成下一条请求。
+fn unread_request_body_drainable(req: &HeadParts) -> bool {
+    let cl_count = req.count("content-length");
+    if req.get("transfer-encoding").is_some() {
+        return is_chunked(req) && cl_count == 0;
+    }
+    match cl_count {
+        0 => true,
+        1 => req
+            .content_length_strict()
+            .map(|n| n <= (256 * 1024))
+            .unwrap_or(false),
+        _ => false,
+    }
+}
+
+/// 把还没读的请求体从访客流里读掉并丢弃（用于 keep-alive 的 401/407 与
+/// `OPTIONS *`）。调用前必须已通过 [`unread_request_body_drainable`]。
+async fn drain_unread_request_body<S>(io: &mut HttpIo<ReadHalf<S>>, req: &HeadParts) -> Result<()>
+where
+    S: AsyncRead + Unpin,
+{
+    let mut sink = tokio::io::sink();
+    nfrp_common::http_relay::relay_request_body(io, &mut sink, req).await
 }
 
 fn bad_request_response() -> Vec<u8> {
@@ -188,7 +294,7 @@ fn gateway_timeout_response() -> Vec<u8> {
 /// 公共 [`HeadParts::parse`] 对**请求**侧会静默跳过没有冒号的畸形行（兼容
 /// 真实世界的坏客户端）；但 Go 的 `net/http` Transport 读**响应**时把这种行
 /// 当作协议错误，`ReverseProxy.ErrorHandler` 会回 404。响应侧由此单独校验。
-fn response_header_lines_valid(lines: &[String]) -> bool {
+pub(crate) fn response_header_lines_valid(lines: &[String]) -> bool {
     lines.iter().skip(1).all(|line| {
         let Some((name, _)) = line.split_once(':') else {
             return false;
@@ -218,7 +324,7 @@ fn response_header_lines_valid(lines: &[String]) -> bool {
     })
 }
 
-fn parse_upstream_head(lines: &[String]) -> Result<HeadParts> {
+pub(crate) fn parse_upstream_head(lines: &[String]) -> Result<HeadParts> {
     if !response_header_lines_valid(lines) {
         anyhow::bail!("上游响应头含畸形行（缺少冒号或非法头名）");
     }
@@ -529,11 +635,61 @@ pub(crate) async fn handle_http<S>(
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + 'static,
 {
+    handle_http_inner(
+        visitor,
+        Vec::new(),
+        false,
+        peer,
+        table,
+        _port,
+        opts,
+        registry,
+    )
+    .await
+}
+
+/// HTTP.sys 专用入口：请求头由内核解析后又被 `build_synthetic` 重新序列化到
+/// `prefill` 里。直接放进 `HttpIo` 的预读缓冲，省掉 `HttpSysVisitor::poll_read`
+/// 的一次拷贝和 `HttpIo::new` 的 16 KiB 预留；`single_request=true` 让本轮
+/// 响应结束后直接返回，不再 `fill()` 探测下一条请求。
+pub(crate) async fn handle_http_prefilled<S>(
+    visitor: S,
+    prefill: Vec<u8>,
+    peer: SocketAddr,
+    table: Arc<VhostTable>,
+    _port: u16,
+    opts: VhostOpts,
+    registry: Arc<Registry>,
+) -> Result<()>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + 'static,
+{
+    handle_http_inner(visitor, prefill, true, peer, table, _port, opts, registry).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_http_inner<S>(
+    visitor: S,
+    prefill: Vec<u8>,
+    single_request: bool,
+    peer: SocketAddr,
+    table: Arc<VhostTable>,
+    _port: u16,
+    opts: VhostOpts,
+    registry: Arc<Registry>,
+) -> Result<()>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + 'static,
+{
     // 访客连接从一开始就拆成读 / 写两半。请求体可以一边从读半流向工作连接，
     // 响应一边从工作连接写回访客；否则「慢上传 + 早响应」这类全双工场景
     // （SSE、413、后端不等请求体就响应）必然有一方在等另一方，直到超时。
     let (visitor_read, mut visitor_out) = tokio::io::split(visitor);
-    let mut io = HttpIo::new(visitor_read);
+    let mut io = if prefill.is_empty() {
+        HttpIo::new(visitor_read)
+    } else {
+        HttpIo::with_prefill(visitor_read, prefill)
+    };
 
     loop {
         let Some(lines) = tokio::time::timeout(std::time::Duration::from_secs(60), io.read_head())
@@ -560,6 +716,8 @@ where
         let method = req.start_token(0).unwrap_or("").to_string();
         let is_connect = method.eq_ignore_ascii_case("CONNECT");
         let request_version = req.start_token(2).unwrap_or("").to_string();
+        let response_version = response_status_version(&request_version);
+        let visitor_keep_alive = wants_keep_alive(&req);
 
         // Go net/http 在 HTTP/1.1 上要求必须出现 Host 头（absolute-form 也
         // 不能免掉），缺失时直接 400。重复 Host 头同样是 400。
@@ -619,6 +777,40 @@ where
             req.remove("expect");
         }
 
+        // ---- `OPTIONS *`：Go net/http 的 `globalOptionsHandler` ----
+        //
+        // Go server 在进入 vhost handler 之前就拦下 `OPTIONS *`：不路由、不鉴权、
+        // 不访问上游，直接 `200 OK` + `Content-Length: 0`。官方 frps v0.72.1
+        // 实测：任意 Host（包括未注册域名 / 配了 Basic Auth 的域名）都是 200 CL0；
+        // keep-alive 连接在丢弃（最多 256 KiB）请求体后仍可继续复用。旧实现把
+        // `*` 当普通路径查路由，得到 404。
+        if method == "OPTIONS" && req.start_token(1) == Some("*") {
+            let mut keep_alive = visitor_keep_alive && unread_request_body_drainable(&req);
+            // 先把未读请求体丢弃完再写响应：Go server 在 `fullDuplex=false` 时
+            // 也是先排空未读 body 再 flush 响应；HTTP.sys 桥只有看到 body 已读完
+            // 才不把这次响应当成 early-response 而强制 close（否则带 CL 的
+            // `OPTIONS *` 在 HTTP.sys 路径会断连接，与官方 keep-alive 不符）。
+            if keep_alive {
+                if let Err(e) = drain_unread_request_body(&mut io, &req).await {
+                    debug!(%peer, "OPTIONS * 后丢弃请求体失败，关闭连接：{e:#}");
+                    keep_alive = false;
+                }
+            }
+            let mut out = format!("{response_version} 200 OK\r\nContent-Length: 0\r\n");
+            if let Some(conn) = response_connection(&request_version, keep_alive) {
+                out.push_str("Connection: ");
+                out.push_str(conn);
+                out.push_str("\r\n");
+            }
+            out.push_str("\r\n");
+            visitor_out.write_all(out.as_bytes()).await?;
+            visitor_out.flush().await?;
+            if !keep_alive {
+                return Ok(());
+            }
+            continue;
+        }
+
         // `HeadParts::parse` 已校验请求行并规范化为单空格分隔的三段，且
         // `start_token` 只按 ASCII 空白切分：这里取同一个 `start_token`，路由
         // 判断与 `to_bytes` 转发出去的起始行保证逐 token 一致（旧代码用
@@ -661,7 +853,6 @@ where
                 .as_ref()
                 .is_some_and(|target| target.proxy_style);
         let auth_user = request_auth_user(&req, proxy_style);
-        let visitor_keep_alive = wants_keep_alive(&req);
 
         // 带 dot-segment 的路径直接拒绝。
         //
@@ -712,10 +903,34 @@ where
             let given = basic_auth_credentials(&req, header).unwrap_or_default();
             let ok = constant_time_eq(&given, &expect);
             if !ok {
+                // 官方 `http.Error` 的 401/407 带 Content-Length，Go server 会按
+                // 请求的 keep-alive 复用连接（实测：401/407 后同一 TCP 连接还能
+                // 继续发下一条请求）。能否安全复用取决于未读请求体能否排空。
+                // Go server 对 CONNECT 无论成功还是被拒（401/407）都不复用连接：
+                // `server.go` 里 `isCONNECT` 会把 `closeAfterReply = true`。
+                let mut auth_keep_alive =
+                    !is_connect && visitor_keep_alive && unread_request_body_drainable(&req);
+                // 同 `OPTIONS *`：先排空未读 body 再回 401/407，既对齐 Go server
+                // `fullDuplex=false` 的收尾顺序，也让 HTTP.sys 桥不算 early-response
+                // （官方 401/407 后的 keep-alive 在 HTTP.sys 路径也要成立）。
+                if auth_keep_alive {
+                    if let Err(e) = drain_unread_request_body(&mut io, &req).await {
+                        debug!(%peer, "认证失败后丢弃未读请求体失败，关闭连接：{e:#}");
+                        auth_keep_alive = false;
+                    }
+                }
                 visitor_out
-                    .write_all(&auth_required_response(proxy_style))
+                    .write_all(&auth_required_response(
+                        proxy_style,
+                        &request_version,
+                        auth_keep_alive,
+                    ))
                     .await?;
-                return Ok(());
+                visitor_out.flush().await?;
+                if !auth_keep_alive {
+                    return Ok(());
+                }
+                continue;
             }
         }
 
@@ -897,7 +1112,48 @@ where
         // 必须在 `strip_hop_by_hop` 之前判定 —— 剥完就看不到原始升级意愿了。
         let upgrading = wants_upgrade(&req);
         let upgrade_value = req.get("upgrade").map(str::to_string);
+
+        // 官方 `X-Forwarded-Host` 取的是 Go `req.Host`：origin-form 是 Host 头原值
+        // （**不能**用去端口/小写化的 `canonical_host`；官方实测带端口/大小写原样），
+        // absolute-form 是 URL authority（userinfo 已去掉）。`hostHeaderRewrite`
+        // 只改发往上游的 Host，不改 X-Forwarded-Host（官方 Rewrite 里
+        // `SetXForwarded()` 在改 `req.Host` 之前调用）。
+        let forwarded_host = parsed_target
+            .as_ref()
+            .and_then(|target| target.new_host.clone())
+            .or_else(|| req.get("host").map(str::to_string))
+            .unwrap_or_default();
+
         strip_hop_by_hop(&mut req);
+
+        // ---- 官方 `ReverseProxy.Rewrite` 的转发头语义 ----
+        //
+        // 官方 v0.72.1 `pkg/util/vhost/http.go`：
+        //   r.Out.Header["X-Forwarded-For"] = r.In.Header["X-Forwarded-For"]
+        //   r.SetXForwarded()
+        // 而 Go `Rewrite` 模式会先删掉客户端自带的 `Forwarded` / `X-Forwarded-*`。
+        // 结果（官方探针实测）：
+        // * `X-Forwarded-For`：客户端已有的多个值按 `, ` 合并后**追加** peer IP；
+        // * `X-Forwarded-Host`：总是原始 Host（覆盖客户端自带的）；
+        // * `X-Forwarded-Proto`：总是 `http`（覆盖客户端自带的 `https` 等）；
+        // * 客户端自带的 `Forwarded` 被删掉；`X-Real-IP` **不自动添加**（客户端
+        //   自己发了就原样保留），旧实现会覆盖成 peer IP。
+        // CONNECT 走官方 `connectHandler`，不经过 `Rewrite`：不注入这些头。
+        if !is_connect {
+            let prior_xff = req.get_all("x-forwarded-for");
+            let forwarded_for = if prior_xff.is_empty() {
+                peer.ip().to_string()
+            } else {
+                format!("{}, {}", prior_xff.join(", "), peer.ip())
+            };
+            req.remove("forwarded");
+            req.remove("x-forwarded-for");
+            req.remove("x-forwarded-host");
+            req.remove("x-forwarded-proto");
+            req.set("x-forwarded-for", &forwarded_for);
+            req.set("x-forwarded-host", &forwarded_host);
+            req.set("x-forwarded-proto", "http");
+        }
 
         // **同名头去重**。
         //
@@ -945,12 +1201,6 @@ where
         if !route.rewrite_host.is_empty() {
             req.set("host", &route.rewrite_host);
         }
-        let forwarded = match req.get("x-forwarded-for") {
-            Some(prev) => format!("{prev}, {}", peer.ip()),
-            None => peer.ip().to_string(),
-        };
-        req.set("x-forwarded-for", &forwarded);
-        req.set("x-real-ip", &peer.ip().to_string());
         let mut removed: Vec<String> = Vec::new();
         for (k, v) in &route.req_headers {
             if v.is_empty() {
@@ -961,6 +1211,31 @@ where
         }
         for k in removed {
             req.remove(&k);
+        }
+        rewrite_forward_request_version(&mut req);
+
+        // ---- 官方 Go `http.Transport` 自动添加 `Accept-Encoding: gzip` ----
+        //
+        // 条件与 Go 1.26 `transport.go` 一致：
+        //   !DisableCompression && req.Header.Get("Accept-Encoding") == "" &&
+        //   req.Header.Get("Range") == "" && req.Method != "HEAD"
+        // 官方探针：客户端没发 AE 时上游看到 `Accept-Encoding: gzip`；客户端发
+        // `br` 或 `gzip` 时不再改写；HEAD / 带 Range 不加。这个头是在 frp 的
+        // Rewrite（含 route 自定义请求头）之后由 Transport 加的。
+        // 只有"代理自己加的"那一次，Go 才会在响应 `Content-Encoding: gzip` 时
+        // 透明解压并删掉 CE/CL（见 forward_attempt）。
+        let mut auto_gzip = false;
+        if !is_connect && method != "HEAD" {
+            let no_accept_encoding = req
+                .get("accept-encoding")
+                .map(str::trim)
+                .unwrap_or("")
+                .is_empty();
+            let no_range = req.get("range").map(str::trim).unwrap_or("").is_empty();
+            if no_accept_encoding && no_range {
+                req.set("accept-encoding", "gzip");
+                auto_gzip = true;
+            }
         }
 
         // ---- 取工作连接并转发 ----
@@ -979,6 +1254,8 @@ where
             peer,
             visitor_keep_alive,
             is_head: method == "HEAD",
+            request_version: &request_version,
+            auto_gzip,
             http_timeout: opts.http_timeout,
             registry: &registry,
             opts: &opts,
@@ -998,6 +1275,11 @@ where
                 // 直到升级隧道结束才释放，与 CONNECT 的粒度一致。
                 return relay_upgraded_http(io, visitor_out, upstream, guard, peer, &route).await;
             }
+        }
+        // HTTP.sys：一个 visitor 只对应一条 HTTP.sys 请求；响应结束就返回，
+        // 不必再 `fill()` 等（不可能到来的）下一条请求。
+        if single_request {
+            return Ok(());
         }
     }
 }
@@ -1116,6 +1398,13 @@ struct HttpForwardMeta<'a> {
     peer: SocketAddr,
     visitor_keep_alive: bool,
     is_head: bool,
+    /// 访客请求行里的 HTTP 版本（`HTTP/1.1` / `HTTP/1.0`）。响应状态行版本与
+    /// `Connection` 头口径都按 Go server 的 `ProtoAtLeast(1,1)` 规则从这里推导，
+    /// 不再照抄上游的版本（官方探针：上游 `HTTP/9.9` 也会被改写成 `HTTP/1.1`）。
+    request_version: &'a str,
+    /// 本请求的 `Accept-Encoding: gzip` 是不是代理**自动加上**的。官方 frp 用
+    /// Go `http.Transport`，只有自动加的那次才会透明解压 gzip 响应。
+    auto_gzip: bool,
     http_timeout: Option<Duration>,
     registry: &'a Arc<Registry>,
     opts: &'a VhostOpts,
@@ -1943,10 +2232,13 @@ where
         peer,
         visitor_keep_alive,
         is_head,
+        request_version,
+        auto_gzip,
         http_timeout,
         opts,
         ..
     } = *meta;
+    let response_version = response_status_version(request_version);
     let up = &mut upstream.read;
     let up_write = &mut upstream.write;
 
@@ -2155,6 +2447,9 @@ where
             });
         }
     };
+    // 官方 Go server 不照抄上游的 HTTP 版本：请求 >= HTTP/1.1 时一律写 HTTP/1.1
+    // （上游 HTTP/9.9 / HTTP/1.0 都会被改写成 HTTP/1.1）；HTTP/1.0 请求写 HTTP/1.0。
+    rewrite_response_version(&mut resp, response_version);
 
     // ---- 1xx 中间响应：逐份转发后继续读最终响应 ----
     //
@@ -2361,6 +2656,7 @@ where
                 });
             }
         };
+        rewrite_response_version(&mut resp, response_version);
     }
 
     // **响应侧的 framing 校验**。
@@ -2444,33 +2740,50 @@ where
     let informational = (100..200).contains(&code);
     let no_body = informational || code == 204 || code == 304 || is_head;
 
-    // **响应侧必须用与请求侧同一套 RFC 口径判 `Transfer-Encoding`。**
-    //
-    // 这里（以及下面转发响应体那处）用的是
-    // `te.to_ascii_lowercase().contains("chunked")` —— 而**同一个文件**的
-    // 请求侧早就改成了 RFC 口径的
-    // [`http_relay::is_chunked`] / [`http_relay::transfer_encoding_is_unsupported`]。
-    // `contains("chunked")` 正是此前修掉的走私写法：响应侧修了、请求侧没修
-    // 是"防线没铺满"的教科书案例，也是本项目连续多轮出现的同一个模式。
-    let resp_te_chunked = is_chunked(&resp);
-    let framed = if no_body {
-        true
-    } else if resp.get("transfer-encoding").is_some() {
-        // 不支持的 TE 形态（如 `chunked, gzip`）⇒ 无法安全定界
-        // ⇒ 当作"未分帧"，让调用方走 `Connection: close` 读完即断，
-        //    而不是按自己以为的方式去读（那正是走私的成因）。
-        resp_te_chunked
+    // validate + strip_hop_by_hop 之后，响应 framing 已被 Go 口径规范化：
+    // * 合法 TE 只可能是唯一的 `chunked`；
+    // * 若 TE 存在，被它覆盖的 Content-Length 已被摘掉；相同值的重复 CL 已合并。
+    // 这里只记录"上游原始 body 是怎么定界的"，供 body 读取、复用判定与 gzip 解压。
+    let upstream_chunked = is_chunked(&resp);
+    let upstream_body_len = if upstream_chunked {
+        None
     } else {
-        resp.get("content-length").is_some()
+        body_length(&resp)
     };
+    let upstream_framed = no_body || upstream_chunked || upstream_body_len.is_some();
 
-    // 响应头先于请求体到达时，请求体可能还没读完，不能复用访客连接，
-    // 必须发 `Connection: close`（并在响应结束后关闭连接）。
-    let keep_alive = visitor_keep_alive && framed && !early_response;
-    resp.set(
-        "connection",
-        if keep_alive { "keep-alive" } else { "close" },
-    );
+    // 官方 `http.Transport` 的自动 gzip：只有代理自己加的 `Accept-Encoding: gzip`
+    // 且上游回 `Content-Encoding: gzip`（大小写不敏感）时才透明解压，并删掉
+    // Content-Encoding / Content-Length（Go 里 `resp.ContentLength = -1`）。随后
+    // Go server 对 HTTP/1.1 用 chunked、对 HTTP/1.0 用关闭连接来定界。
+    let decode_gzip = auto_gzip
+        && !no_body
+        && resp
+            .get("content-encoding")
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("gzip"));
+    let response_is_http11 = request_version_at_least_1_1(request_version);
+    let keep_alive;
+    if decode_gzip {
+        resp.remove("content-encoding");
+        resp.remove("content-length");
+        if response_is_http11 {
+            resp.set("transfer-encoding", "chunked");
+            keep_alive = visitor_keep_alive && !early_response;
+        } else {
+            // HTTP/1.0 没有 chunked：未知长度的响应只能靠关闭连接定界。
+            resp.remove("transfer-encoding");
+            keep_alive = false;
+        }
+    } else {
+        keep_alive = visitor_keep_alive && upstream_framed && !early_response;
+    }
+
+    // Go server 的 `Connection` 口径：HTTP/1.1 keep-alive 不写；HTTP/1.0
+    // keep-alive 写 keep-alive；关闭时 HTTP/1.1 写 close、HTTP/1.0 不写。
+    resp.remove("connection");
+    if let Some(conn) = response_connection(request_version, keep_alive) {
+        resp.set("Connection", conn);
+    }
     for (k, v) in &route.resp_headers {
         if !v.is_empty() {
             resp.set(k, v);
@@ -2486,13 +2799,19 @@ where
     // 不再 `up.read_chunked()` 整条读进内存再写（旧实现有 32 MiB 上限，SSE
     // 也要等全部结束才发）。`relay_body` 按框架选择 chunked / 定长 / EOF 流式
     // 搬运，chunked 走 `relay_chunked_stream`，每块写完立刻 flush。
-    //
-    // 与上面 `framed` 用**同一个**判定（`resp_te_chunked`），避免"判 keep-alive
-    // 用一个口径、读 body 用另一个口径"。
     let mut req_body_finished = req_body_done || !early_response;
     let mut req_body_ok = !req_body_failed;
     let mut resp_body = Box::pin(async {
-        if !no_body {
+        if decode_gzip {
+            nfrp_common::http_relay::relay_gzip_body(
+                up,
+                visitor_out,
+                upstream_chunked,
+                upstream_body_len,
+                response_is_http11,
+            )
+            .await?;
+        } else if !no_body {
             relay_body(up, visitor_out, &resp).await?;
         }
         visitor_out.flush().await?;
@@ -2522,7 +2841,7 @@ where
     // * 请求体也确实完整发出（early-response 时尤其要查）；
     // * 响应读缓冲没有多出未消费的字节（否则状态可能已错位）。
     let reusable = backend_keep_alive
-        && framed
+        && upstream_framed
         && !informational
         && req_body_finished
         && req_body_ok
@@ -4679,10 +4998,10 @@ mod tests {
             .unwrap();
         let resp1 = read_until(&mut visitor, b"one", "访客收到第一条响应").await;
         assert!(
-            String::from_utf8_lossy(&resp1)
+            !String::from_utf8_lossy(&resp1)
                 .to_ascii_lowercase()
-                .contains("connection: keep-alive"),
-            "第一条响应应保持 keep-alive：{:?}",
+                .contains("\r\nconnection:"),
+            "HTTP/1.1 keep-alive 响应不写 Connection（官方 Go server 口径）：{:?}",
             String::from_utf8_lossy(&resp1)
         );
 
@@ -4773,10 +5092,10 @@ mod tests {
             .unwrap();
         let resp1 = read_until(&mut visitor, b"one", "访客收到第一条响应").await;
         assert!(
-            String::from_utf8_lossy(&resp1)
+            !String::from_utf8_lossy(&resp1)
                 .to_ascii_lowercase()
-                .contains("connection: keep-alive"),
-            "第一条响应应保持 keep-alive：{:?}",
+                .contains("\r\nconnection:"),
+            "HTTP/1.1 keep-alive 响应不写 Connection（官方 Go server 口径）：{:?}",
             String::from_utf8_lossy(&resp1)
         );
 
@@ -5433,8 +5752,8 @@ mod tests {
                 "端到端响应头不能被剥（第 {i} 条）：{got_resp}"
             );
             assert!(
-                got_resp.contains("\r\nconnection: keep-alive\r\n"),
-                "访客侧 Connection 应由代理重写为 keep-alive：{got_resp}"
+                !got_resp.contains("\r\nconnection:"),
+                "HTTP/1.1 keep-alive 响应不写 Connection（官方 Go server 口径）：{got_resp}"
             );
             for banned in ["x-resp-hop", "\r\nkeep-alive:", "proxy-connection:"] {
                 assert!(
@@ -6234,10 +6553,8 @@ mod tests {
             "最终响应体必须完整到达访客：{final_text:?}"
         );
         assert!(
-            final_text
-                .to_ascii_lowercase()
-                .contains("connection: keep-alive"),
-            "最终 200 按帧可定界，keep-alive 访客连接应继续复用：{final_text:?}"
+            !final_text.to_ascii_lowercase().contains("\r\nconnection:"),
+            "最终 200 按帧可定界，HTTP/1.1 keep-alive 不写 Connection：{final_text:?}"
         );
 
         // 第二条请求必须复用**最终 200 之后**才入池的同一条上游连接。测试只
@@ -6932,5 +7249,461 @@ mod tests {
         let _ = tokio::time::timeout(Duration::from_secs(2), writer).await;
         let _ = tokio::time::timeout(Duration::from_secs(2), reader).await;
         let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+    }
+
+    // -----------------------------------------------------------------------
+    // Round 28：官方 v0.72.1 vhost HTTP 协议行为 parity
+    // -----------------------------------------------------------------------
+
+    fn r28_hex(s: &str) -> Vec<u8> {
+        let b = s.as_bytes();
+        assert_eq!(b.len() % 2, 0);
+        (0..b.len() / 2)
+            .map(|i| u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).unwrap())
+            .collect()
+    }
+
+    /// 起一次「一个访客请求 → 一个上游响应」的往返，返回（上游收到的请求头，
+    /// 访客收到的完整响应）。路由同时包含 `a.example.com`、带 hostHeaderRewrite
+    /// 的 `rw.example.com`、带 Basic Auth 的 `auth.example.com`，便于复用。
+    async fn r28_exchange_bytes(request: &[u8], upstream_reply: &[u8]) -> (String, Vec<u8>) {
+        let registry = Arc::new(Registry::unlimited());
+        let client = dummy_client("run-r28-exchange");
+        let (up_srv, mut up_cli) = duplex(256 * 1024);
+        client.submit_work(crate::pool::WorkItem::new(FrpConn::new(
+            Box::pin(up_srv),
+            nfrp_common::frp::WireVersion::V1,
+        )));
+        let mut rw = route_of(&client, "rw", "rw.example.com", &["/"]);
+        Arc::get_mut(&mut rw).unwrap().rewrite_host = "rewritten.internal".to_string();
+        let mut auth = route_of(&client, "auth", "auth.example.com", &["/"]);
+        Arc::get_mut(&mut auth).unwrap().http_user = "u".to_string();
+        Arc::get_mut(&mut auth).unwrap().http_pwd = "p".to_string();
+        let table = Arc::new(table_with(vec![
+            route_of(&client, "web", "a.example.com", &["/"]),
+            rw,
+            auth,
+        ]));
+        let (mut visitor, task) =
+            spawn_vhost_http_with_table(table, registry, Some(Duration::from_secs(5))).await;
+        visitor.write_all(request).await.unwrap();
+        let up_req = read_until(&mut up_cli, b"\r\n\r\n", "r28 上游收到请求头").await;
+        up_cli.write_all(upstream_reply).await.unwrap();
+        let mut resp = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(3), visitor.read_to_end(&mut resp)).await;
+        drop(visitor);
+        let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+        (String::from_utf8_lossy(&up_req).to_string(), resp)
+    }
+
+    /// 官方 `ReverseProxy.Rewrite` 的转发头：XFF 追加、X-Forwarded-Host/Proto
+    /// 覆盖、`Forwarded` 被删、X-Real-IP 不自动添加（客户端给了就保留）。
+    #[tokio::test]
+    async fn r28_forwarded_headers_match_official_rewrite() {
+        let ok = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+        let (up, resp) = r28_exchange_bytes(
+            b"GET /x HTTP/1.1\r\nHost: a.example.com\r\nConnection: close\r\n\
+              X-Forwarded-For: 1.1.1.1\r\nX-Forwarded-For: 2.2.2.2\r\n\
+              X-Forwarded-Host: evil.example\r\nX-Forwarded-Proto: https\r\n\
+              X-Real-IP: 9.9.9.9\r\nForwarded: for=spoof\r\nX-Custom: yes\r\n\r\n",
+            ok,
+        )
+        .await;
+        assert!(resp.starts_with(b"HTTP/1.1 200 OK\r\n"));
+        let lower = up.to_ascii_lowercase();
+        assert!(
+            lower.contains("\r\nx-forwarded-for: 1.1.1.1, 2.2.2.2, 127.0.0.1\r\n"),
+            "{up}"
+        );
+        assert!(
+            lower.contains("\r\nx-forwarded-host: a.example.com\r\n"),
+            "{up}"
+        );
+        assert!(lower.contains("\r\nx-forwarded-proto: http\r\n"), "{up}");
+        assert!(lower.contains("\r\nx-real-ip: 9.9.9.9\r\n"), "{up}");
+        assert!(lower.contains("\r\nx-custom: yes\r\n"), "{up}");
+        assert!(!lower.contains("forwarded: for=spoof"), "{up}");
+
+        // 未自带 X-Real-IP 时官方不自动添加；XFF 只有 peer IP。
+        let (up, _) = r28_exchange_bytes(
+            b"GET /x HTTP/1.1\r\nHost: a.example.com\r\nConnection: close\r\n\r\n",
+            ok,
+        )
+        .await;
+        let lower = up.to_ascii_lowercase();
+        assert!(!lower.contains("\r\nx-real-ip:"), "{up}");
+        assert!(lower.contains("\r\nx-forwarded-for: 127.0.0.1\r\n"), "{up}");
+
+        // hostHeaderRewrite 只改 Host；X-Forwarded-Host 仍是原 Host。
+        let (up, _) = r28_exchange_bytes(
+            b"GET /x HTTP/1.1\r\nHost: rw.example.com\r\nConnection: close\r\n\r\n",
+            ok,
+        )
+        .await;
+        let lower = up.to_ascii_lowercase();
+        assert!(lower.contains("\r\nhost: rewritten.internal\r\n"), "{up}");
+        assert!(
+            lower.contains("\r\nx-forwarded-host: rw.example.com\r\n"),
+            "X-Forwarded-Host 必须在 hostHeaderRewrite 之前取原 Host：{up}"
+        );
+
+        // absolute-form：Go 的 req.Host = URL authority，X-Forwarded-Host 也是它。
+        let (up, _) = r28_exchange_bytes(
+            b"GET http://a.example.com/x HTTP/1.1\r\nHost: other.example\r\nConnection: close\r\n\r\n",
+            ok,
+        )
+        .await;
+        let lower = up.to_ascii_lowercase();
+        assert!(lower.contains("\r\nhost: a.example.com\r\n"), "{up}");
+        assert!(
+            lower.contains("\r\nx-forwarded-host: a.example.com\r\n"),
+            "{up}"
+        );
+
+        // X-Forwarded-Host 是原始 Host 值（含端口），不能用 canonical_host 去掉端口。
+        let (up, _) = r28_exchange_bytes(
+            b"GET /x HTTP/1.1\r\nHost: a.example.com:8080\r\nConnection: close\r\n\r\n",
+            ok,
+        )
+        .await;
+        let lower = up.to_ascii_lowercase();
+        assert!(
+            lower.contains("\r\nx-forwarded-host: a.example.com:8080\r\n"),
+            "{up}"
+        );
+    }
+
+    /// `OPTIONS *`：Go `globalOptionsHandler` —— 不走路由/鉴权、200 CL0、可 keep-alive。
+    #[tokio::test]
+    async fn r28_options_star_200_before_route_and_auth() {
+        let registry = Arc::new(Registry::unlimited());
+        let client = dummy_client("run-r28-options-star");
+        let mut auth = route_of(&client, "auth", "auth.example.com", &["/"]);
+        Arc::get_mut(&mut auth).unwrap().http_user = "u".to_string();
+        Arc::get_mut(&mut auth).unwrap().http_pwd = "p".to_string();
+        let table = Arc::new(table_with(vec![auth]));
+        let (mut visitor, task) =
+            spawn_vhost_http_with_table(table, registry, Some(Duration::from_secs(5))).await;
+
+        // 未注册的 Host 也回 200（旧实现 404）。
+        visitor
+            .write_all(b"OPTIONS * HTTP/1.1\r\nHost: unknown.example.com\r\n\r\n")
+            .await
+            .unwrap();
+        let resp = read_until(&mut visitor, b"\r\n\r\n", "OPTIONS * 未注册域名").await;
+        let text = String::from_utf8_lossy(&resp);
+        assert!(text.starts_with("HTTP/1.1 200 OK\r\n"), "{text}");
+        assert!(text.contains("Content-Length: 0\r\n"), "{text}");
+        assert!(
+            !text.to_ascii_lowercase().contains("\r\nconnection:"),
+            "{text}"
+        );
+
+        // 配了 Basic Auth 的域名也直接 200，不挑战 401。
+        visitor
+            .write_all(b"OPTIONS * HTTP/1.1\r\nHost: auth.example.com\r\n\r\n")
+            .await
+            .unwrap();
+        let resp = read_until(&mut visitor, b"\r\n\r\n", "OPTIONS * 鉴权域名").await;
+        assert!(String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 200 OK\r\n"));
+
+        // 带请求体的 OPTIONS *：丢弃 body 后 keep-alive 继续；第二个请求 close。
+        visitor
+            .write_all(
+                b"OPTIONS * HTTP/1.1\r\nHost: a.example.com\r\nContent-Length: 5\r\n\r\nhello\
+                  OPTIONS * HTTP/1.1\r\nHost: a.example.com\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let mut rest = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(3), visitor.read_to_end(&mut rest)).await;
+        let text = String::from_utf8_lossy(&rest);
+        assert_eq!(
+            text.matches("HTTP/1.1 200 OK").count(),
+            2,
+            "带 body 的 OPTIONS * 必须排空 body 并继续处理下一条：{text:?}"
+        );
+        assert!(text.contains("Connection: close\r\n"), "{text:?}");
+        let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+    }
+
+    /// 401：body / realm / Content-Type 与官方 `http.Error` 一致，且 keep-alive 可复用。
+    #[tokio::test]
+    async fn r28_auth_401_realm_body_and_keepalive() {
+        let registry = Arc::new(Registry::unlimited());
+        let client = dummy_client("run-r28-auth-401");
+        let (up_srv, mut up_cli) = duplex(64 * 1024);
+        client.submit_work(crate::pool::WorkItem::new(FrpConn::new(
+            Box::pin(up_srv),
+            nfrp_common::frp::WireVersion::V1,
+        )));
+        let mut auth = route_of(&client, "auth", "auth.example.com", &["/"]);
+        Arc::get_mut(&mut auth).unwrap().http_user = "u".to_string();
+        Arc::get_mut(&mut auth).unwrap().http_pwd = "p".to_string();
+        let table = Arc::new(table_with(vec![auth]));
+        let (mut visitor, task) =
+            spawn_vhost_http_with_table(table, registry, Some(Duration::from_secs(5))).await;
+
+        visitor
+            .write_all(b"GET /x HTTP/1.1\r\nHost: auth.example.com\r\n\r\n")
+            .await
+            .unwrap();
+        let r1 = read_until(&mut visitor, b"Unauthorized\n", "401 response").await;
+        let t1 = String::from_utf8_lossy(&r1);
+        assert!(t1.starts_with("HTTP/1.1 401 Unauthorized\r\n"), "{t1}");
+        assert!(
+            t1.contains("Content-Type: text/plain; charset=utf-8\r\n"),
+            "{t1}"
+        );
+        assert!(
+            t1.contains("WWW-Authenticate: Basic realm=\"Restricted\"\r\n"),
+            "{t1}"
+        );
+        assert!(t1.contains("X-Content-Type-Options: nosniff\r\n"), "{t1}");
+        assert!(t1.contains("Content-Length: 13\r\n"), "{t1}");
+        assert!(t1.ends_with("\r\n\r\nUnauthorized\n"), "{t1:?}");
+        assert!(
+            !t1.to_ascii_lowercase().contains("\r\nconnection:"),
+            "HTTP/1.1 keep-alive 的 401 不写 Connection（官方）：{t1}"
+        );
+
+        // 同一条访客连接上再发一条带正确 Authorization 的请求。
+        visitor
+            .write_all(
+                b"GET /x HTTP/1.1\r\nHost: auth.example.com\r\nAuthorization: Basic dTpw\r\n\
+                  Connection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let up_req = read_until(&mut up_cli, b"\r\n\r\n", "401 后复用连接的上游请求").await;
+        assert!(
+            String::from_utf8_lossy(&up_req).contains("Authorization: Basic dTpw"),
+            "{}",
+            String::from_utf8_lossy(&up_req)
+        );
+        up_cli
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+            .await
+            .unwrap();
+        let mut rest = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(3), visitor.read_to_end(&mut rest)).await;
+        assert!(String::from_utf8_lossy(&rest).ends_with("ok"), "{rest:?}");
+        let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+    }
+
+    /// 407：absolute-form 的 realm / body / keep-alive；Proxy-Authorization 不转发。
+    #[tokio::test]
+    async fn r28_auth_407_realm_body_and_keepalive() {
+        let registry = Arc::new(Registry::unlimited());
+        let client = dummy_client("run-r28-auth-407");
+        let (up_srv, mut up_cli) = duplex(64 * 1024);
+        client.submit_work(crate::pool::WorkItem::new(FrpConn::new(
+            Box::pin(up_srv),
+            nfrp_common::frp::WireVersion::V1,
+        )));
+        let mut auth = route_of(&client, "auth", "auth.example.com", &["/"]);
+        Arc::get_mut(&mut auth).unwrap().http_user = "u".to_string();
+        Arc::get_mut(&mut auth).unwrap().http_pwd = "p".to_string();
+        let table = Arc::new(table_with(vec![auth]));
+        let (mut visitor, task) =
+            spawn_vhost_http_with_table(table, registry, Some(Duration::from_secs(5))).await;
+
+        visitor
+            .write_all(b"GET http://auth.example.com/x HTTP/1.1\r\nHost: auth.example.com\r\n\r\n")
+            .await
+            .unwrap();
+        let r1 = read_until(
+            &mut visitor,
+            b"Proxy Authentication Required\n",
+            "407 response",
+        )
+        .await;
+        let t1 = String::from_utf8_lossy(&r1);
+        assert!(
+            t1.starts_with("HTTP/1.1 407 Proxy Authentication Required\r\n"),
+            "{t1}"
+        );
+        assert!(
+            t1.contains("Proxy-Authenticate: Basic realm=\"Restricted\"\r\n"),
+            "{t1}"
+        );
+        assert!(t1.contains("Content-Length: 30\r\n"), "{t1}");
+        assert!(
+            t1.contains("Content-Type: text/plain; charset=utf-8\r\n"),
+            "{t1}"
+        );
+        assert!(
+            t1.ends_with("\r\n\r\nProxy Authentication Required\n"),
+            "{t1:?}"
+        );
+        assert!(!t1.to_ascii_lowercase().contains("\r\nconnection:"), "{t1}");
+
+        visitor
+            .write_all(
+                b"GET http://auth.example.com/x HTTP/1.1\r\nHost: auth.example.com\r\n\
+                  Proxy-Authorization: Basic dTpw\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let up_req = read_until(&mut up_cli, b"\r\n\r\n", "407 后复用连接的上游请求").await;
+        let up_text = String::from_utf8_lossy(&up_req).to_ascii_lowercase();
+        assert!(
+            up_text.contains("get http://auth.example.com/x http/1.1"),
+            "{up_text}"
+        );
+        assert!(
+            !up_text.contains("proxy-authorization:"),
+            "Proxy-Authorization 是逐跳头，不能转发给上游：{up_text}"
+        );
+        up_cli
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+            .await
+            .unwrap();
+        let mut rest = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(3), visitor.read_to_end(&mut rest)).await;
+        assert!(String::from_utf8_lossy(&rest).ends_with("ok"), "{rest:?}");
+        let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+    }
+
+    /// 响应侧 framing 与版本：CL+TE 接受并删 CL、相同重复 CL 合并、204/304 抑制、
+    /// 上游 `HTTP/9.9` / `HTTP/1.0` 按 Go server 规则重写成请求对应版本。
+    #[tokio::test]
+    async fn r28_response_framing_and_version_parity() {
+        // (1) 上游 CL+TE + HTTP/9.9：官方 200、chunked、无 CL、版本改 HTTP/1.1。
+        let (_, resp) = r28_exchange_bytes(
+            b"GET /x HTTP/1.1\r\nHost: a.example.com\r\nConnection: close\r\n\r\n",
+            b"HTTP/9.9 200 OK\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n0\r\n\r\n",
+        )
+        .await;
+        let t = String::from_utf8_lossy(&resp);
+        assert!(t.starts_with("HTTP/1.1 200 OK\r\n"), "{t:?}");
+        assert!(!t.to_ascii_lowercase().contains("content-length:"), "{t:?}");
+        assert!(
+            t.to_ascii_lowercase()
+                .contains("transfer-encoding: chunked\r\n"),
+            "{t:?}"
+        );
+        assert!(t.ends_with("\r\n\r\n5\r\nhello\r\n0\r\n\r\n"), "{t:?}");
+
+        // (2) 相同值的重复 CL：官方合并成一个并 200。
+        let (_, resp) = r28_exchange_bytes(
+            b"GET /x HTTP/1.1\r\nHost: a.example.com\r\nConnection: close\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello",
+        )
+        .await;
+        let t = String::from_utf8_lossy(&resp);
+        assert!(t.starts_with("HTTP/1.1 200 OK\r\n"), "{t:?}");
+        assert_eq!(
+            t.to_ascii_lowercase()
+                .matches("content-length: 5\r\n")
+                .count(),
+            1,
+            "{t:?}"
+        );
+        assert!(t.ends_with("\r\n\r\nhello"), "{t:?}");
+
+        // (3) 204/304 不写 CL；304 还去掉 Content-Type（Go writeHeader 口径）。
+        let (_, resp) = r28_exchange_bytes(
+            b"GET /x HTTP/1.1\r\nHost: a.example.com\r\nConnection: close\r\n\r\n",
+            b"HTTP/1.1 204 No Content\r\nContent-Length: 9\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        let t = String::from_utf8_lossy(&resp);
+        assert!(t.starts_with("HTTP/1.1 204 No Content\r\n"), "{t:?}");
+        assert!(!t.to_ascii_lowercase().contains("content-length:"), "{t:?}");
+        let (_, resp) = r28_exchange_bytes(
+            b"GET /x HTTP/1.1\r\nHost: a.example.com\r\nConnection: close\r\n\r\n",
+            b"HTTP/1.1 304 Not Modified\r\nContent-Length: 9\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        let t = String::from_utf8_lossy(&resp);
+        assert!(t.starts_with("HTTP/1.1 304 Not Modified\r\n"), "{t:?}");
+        assert!(!t.to_ascii_lowercase().contains("content-length:"), "{t:?}");
+        assert!(!t.to_ascii_lowercase().contains("content-type:"), "{t:?}");
+
+        // (4) HTTP/1.0 请求：即使上游回 HTTP/9.9 也回 HTTP/1.0，且不带 Connection（关闭）。
+        let (_, resp) = r28_exchange_bytes(
+            b"GET /x HTTP/1.0\r\nHost: a.example.com\r\n\r\n",
+            b"HTTP/9.9 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nhi",
+        )
+        .await;
+        let t = String::from_utf8_lossy(&resp);
+        assert!(t.starts_with("HTTP/1.0 200 OK\r\n"), "{t:?}");
+        assert!(!t.to_ascii_lowercase().contains("\r\nconnection:"), "{t:?}");
+        assert!(t.ends_with("\r\n\r\nhi"), "{t:?}");
+    }
+
+    const R28_GZIP_HELLO: &str = "1f8b080000000000020acb48cdc9c95748afca2ce00200397c63560b000000";
+
+    /// Go `http.Transport` 的自动 `Accept-Encoding: gzip` + 透明解压；客户端
+    /// 自己发的 `Accept-Encoding` 不解压；HEAD/Range 不加。
+    #[tokio::test]
+    async fn r28_auto_gzip_add_and_transparent_decode() {
+        let gz = r28_hex(R28_GZIP_HELLO);
+        let mut reply =
+            b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 31\r\nConnection: close\r\n\r\n"
+                .to_vec();
+        reply.extend_from_slice(&gz);
+
+        // 客户端没发 AE：代理加 gzip，上游回 gzip 后被透明解压为 chunked 明文。
+        let (up, resp) = r28_exchange_bytes(
+            b"GET /x HTTP/1.1\r\nHost: a.example.com\r\nConnection: close\r\n\r\n",
+            &reply,
+        )
+        .await;
+        assert!(
+            up.to_ascii_lowercase()
+                .contains("\r\naccept-encoding: gzip\r\n"),
+            "代理应自动加 Accept-Encoding: gzip：{up}"
+        );
+        let t = String::from_utf8_lossy(&resp);
+        assert!(t.starts_with("HTTP/1.1 200 OK\r\n"), "{t:?}");
+        let lower = t.to_ascii_lowercase();
+        assert!(!lower.contains("content-encoding:"), "{t:?}");
+        assert!(!lower.contains("content-length:"), "{t:?}");
+        assert!(lower.contains("transfer-encoding: chunked\r\n"), "{t:?}");
+        assert!(
+            t.ends_with("\r\n\r\nb\r\nhello gzip\n\r\n0\r\n\r\n"),
+            "{t:?}"
+        );
+
+        // 客户端明确发 Accept-Encoding: gzip：不解压，原样透传 CE/CL。
+        let (up, resp) = r28_exchange_bytes(
+            b"GET /x HTTP/1.1\r\nHost: a.example.com\r\nAccept-Encoding: gzip\r\nConnection: close\r\n\r\n",
+            &reply,
+        )
+        .await;
+        assert!(
+            up.to_ascii_lowercase()
+                .contains("\r\naccept-encoding: gzip\r\n"),
+            "{up}"
+        );
+        let t = String::from_utf8_lossy(&resp);
+        assert!(
+            t.to_ascii_lowercase()
+                .contains("content-encoding: gzip\r\n"),
+            "{t:?}"
+        );
+        assert!(
+            t.to_ascii_lowercase().contains("content-length: 31\r\n"),
+            "{t:?}"
+        );
+        assert!(resp.ends_with(&gz), "显式 AE 时 gzip 字节应原样透传");
+
+        // HEAD / Range 不自动加 AE。
+        for req in [
+            &b"HEAD /x HTTP/1.1\r\nHost: a.example.com\r\nConnection: close\r\n\r\n"[..],
+            &b"GET /x HTTP/1.1\r\nHost: a.example.com\r\nRange: bytes=0-3\r\nConnection: close\r\n\r\n"[..],
+        ] {
+            let (up, _) = r28_exchange_bytes(
+                req,
+                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nhi",
+            )
+            .await;
+            assert!(
+                !up.to_ascii_lowercase().contains("\r\naccept-encoding:"),
+                "HEAD/Range 不应自动加 Accept-Encoding：{up}"
+            );
+        }
     }
 }

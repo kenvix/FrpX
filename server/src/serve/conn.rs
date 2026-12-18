@@ -16,10 +16,11 @@
 //! 替会话置位 —— 官方只在控制登录时 `markLoggedIn`。
 
 use std::{
+    collections::HashSet,
     net::SocketAddr,
     sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
-        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        Arc, Mutex, OnceLock,
     },
     time::Duration,
 };
@@ -39,7 +40,7 @@ use tracing::{debug, info, warn};
 
 use crate::registry::Registry;
 
-use super::control::handle_control;
+use super::control::handle_control_with_gate;
 use super::preauth::{acquire_preauth_slot, preauth_gate, PreauthSlot, PREAUTH_MAX};
 use super::work::{handle_visitor, handle_work};
 
@@ -64,6 +65,10 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 const PRE_LOGIN_MAX_STREAMS: usize = 2;
 /// 官方 `prelogin_gate.go`：多路复用会话从建立到登录成功最多 30 秒。
 const PRE_LOGIN_TIMEOUT: Duration = Duration::from_secs(30);
+/// 未实际接纳的 QUIC 控制失败后，给刚写出的拒绝响应（如 max_clients 的
+/// `NewProxyResp`）留一点发送 / 客户端读取时间，再 `conn.close` 整条连接。
+/// 立即 close 可能让客户端只看到 `connection lost` 而读不到拒绝文案。
+const QUIC_REJECT_CLOSE_GRACE: Duration = Duration::from_millis(150);
 
 /// 一条多路复用会话（yamux / QUIC / NLink QUIC）的登录前闸门。
 ///
@@ -74,63 +79,112 @@ const PRE_LOGIN_TIMEOUT: Duration = Duration::from_secs(30);
 /// LoginResp，所以标记必须由握手里的 `on_login_accepted` 回调完成，不能等
 /// `handle_control` 返回或 `registry.insert`。
 ///
-/// 但 `max_clients` 的拒绝发生在 `handle_control` 里（`registry.insert` 返回
-/// `None`）；被拒绝的会话不是已登录会话，仍要受 2 流 / 30 秒约束（Round 6 的
-/// 回归锁）。因此回调只记录"这次登录**可能**被接纳"：
+/// Round 28：`may_admit` 只表示"写 LoginResp 时看起来可能被接纳"（还有空名额 /
+/// 同 run_id 替换 / NLink 续传），它只是 **provisional**（临时）免闸状态；真正
+/// commit 必须等 `handle_control` 完成 `registry.insert` / 续传 `reattach` 后
+/// 调用 [`Self::note_admitted`]。登记前失败（例如 `max_clients` 并发抢满、NLink
+/// 帧写失败）会在 [`Self::finish_control`]`(..., false)` 回滚 provisional，会话
+/// 重新受 2 流 / 30 秒预算约束。
 ///
-/// * 控制流握手通过后进入待定状态（[`Self::mark_login_resp`]）；
-/// * `may_admit` 在写 LoginResp 时已为真（`max_clients` 还有空名额、同 run_id
-///   替换已有会话、或 NLink 续传可能复用暂停会话的配额）⇒ 立刻视为已登录
-///   （官方语义）：之后即使 `finish_control(false)` 也不再受 2 流约束；
-/// * `may_admit` 为假（`max_clients` 已满的典型拒绝路径）⇒ 保持闸门计数，
-///   `handle_control` 返回失败后清掉待定项；若之后真的登记进在线表
-///   （`registry.get(run_id).is_some()`）也确认登录成功；
-/// * `finish_control(run_id, true)`（控制循环正常退出 / 续传暂停）同样算
-///   登录成功过。
+/// `authed` 只在以下两件事之后置位：
+/// * `note_admitted`（`handle_control` 已把本次控制会话真正登记进 `Registry`）；
+/// * `finish_control(..., true)`（控制循环正常返回 / 续传暂停）。
 ///
-/// `committed` 记录本会话是否曾走到"已登录"：控制任务退出（含被取消）时只有
-/// 它为真才关闭 yamux 会话；`max_clients` 拒绝路径保留会话，让闸门继续计数并
-/// 在超限 / 30 秒时关闭（与既有回归一致）。
+/// 控制任务退出时，只有真正 `authed` 的会话才关闭 yamux；`max_clients` 拒绝等
+/// 未接纳的失败由 [`Self::on_control_task_end`] 保留会话，让登录前闸门继续计数。
+/// QUIC 没有独立接受循环可承载后续预算，未接纳的控制失败也直接关闭整条 QUIC
+/// 连接（[`SessionClose::closes_unadmitted_control_end`]）。
 pub(super) struct SessionLoginGate {
     authed: AtomicBool,
-    /// 控制流握手已通过、但 `handle_control` 尚未结束的会话。
+    /// 控制流握手已通过、但 `handle_control` 尚未确认登记 / 返回的会话。
     pending: Mutex<Vec<PendingControl>>,
     /// 登录前已接纳的流数（只统计未登录时接的那 2 条）。
     prelogin_accepted: AtomicUsize,
-    /// 本会话是否曾到达"已登录 / 可被接纳的成功 LoginResp"状态；用于决定
-    /// 控制任务退出时是否关闭 yamux 会话。
-    committed: AtomicBool,
-    /// yamux 会话关闭句柄（QUIC 路径没有）。
-    close: Option<MuxCloseHandle>,
+    /// 状态变化通知：供 yamux accept 循环在 provisional 回滚后重新套用 30s
+    /// 截止时间（`notify_one` 会为尚未开始等待的循环保留一个许可）。
+    state_changed: tokio::sync::Notify,
+    /// 会话关闭动作（yamux / QUIC 各一种）。
+    close: Option<SessionClose>,
+    /// 控制流活动代次：QUIC 控制结束时延迟关闭整条连接；若宽限内有新控制流
+    /// 开始/接纳（NLink 允许一条 QUIC 连接承载多条控制流），旧定时关闭作废。
+    control_epoch: Arc<AtomicU64>,
+    /// 已接纳且仍存活的控制流集合 / 数量。NLink 同一条 QUIC/yamux 会话可承载
+    /// 多条控制流：只有最后一条已接纳控制流结束（且没有新流在宽限内开始）时
+    /// 才关闭整条会话，避免 A 结束把仍在运行的 B 一起掐掉。
+    admitted_runs: Mutex<HashSet<String>>,
+    active_controls: AtomicUsize,
 }
 
 struct PendingControl {
     run_id: String,
     /// 写 LoginResp 时判断本次登录可能被 `Registry` 接纳（有空名额 / 替换已有
-    /// run_id / NLink 续传）。为真则立即可视为已登录（官方 `markLoggedIn` 语义）。
+    /// run_id / NLink 续传）。为真则在 pending 期间临时免闸（官方 `markLoggedIn`
+    /// 早于 LoginResp 的语义，见 Round 27 F2）；实际登记由 `note_admitted` 确认。
     may_admit: bool,
 }
 
+/// 会话级关闭动作：yamux 通过驱动关闭，QUIC 直接关整条连接。
+enum SessionClose {
+    Mux(MuxCloseHandle),
+    Quic(quinn::Connection),
+}
+
+impl SessionClose {
+    fn close(&self) {
+        match self {
+            Self::Mux(handle) => handle.close(),
+            Self::Quic(conn) => conn.close(0u32.into(), b"control session ended"),
+        }
+    }
+
+    /// 未实际接纳（写 LoginResp 后登记失败 / 被拒）的控制任务退出时是否也
+    /// 关闭整条会话：QUIC 直接关连接；yamux 保留会话给 2 流 / 30 秒预算。
+    fn closes_unadmitted_control_end(&self) -> bool {
+        matches!(self, Self::Quic(_))
+    }
+}
+
 impl SessionLoginGate {
+    /// 不带会话关闭动作的闸门（单元测试 / 直接驱动 gate 用）。
+    #[allow(dead_code)]
     pub(super) fn new() -> Arc<Self> {
         Arc::new(Self {
             authed: AtomicBool::new(false),
             pending: Mutex::new(Vec::new()),
             prelogin_accepted: AtomicUsize::new(0),
-            committed: AtomicBool::new(false),
+            state_changed: tokio::sync::Notify::new(),
             close: None,
+            control_epoch: Arc::new(AtomicU64::new(0)),
+            admitted_runs: Mutex::new(HashSet::new()),
+            active_controls: AtomicUsize::new(0),
         })
     }
 
-    /// yamux 会话用：带上 `MuxAcceptor` 的关闭句柄。登录成功后控制任务退出、
-    /// 或登录前闸门超限 / 超时，由闸门立即关闭整条会话。
+    /// yamux 会话用：带上 `MuxAcceptor` 的关闭句柄。
     pub(super) fn new_with_close(close: MuxCloseHandle) -> Arc<Self> {
         Arc::new(Self {
             authed: AtomicBool::new(false),
             pending: Mutex::new(Vec::new()),
             prelogin_accepted: AtomicUsize::new(0),
-            committed: AtomicBool::new(false),
-            close: Some(close),
+            state_changed: tokio::sync::Notify::new(),
+            close: Some(SessionClose::Mux(close)),
+            control_epoch: Arc::new(AtomicU64::new(0)),
+            admitted_runs: Mutex::new(HashSet::new()),
+            active_controls: AtomicUsize::new(0),
+        })
+    }
+
+    /// QUIC 会话用：控制任务退出 / 失败时通过 `conn.close(...)` 关闭整条连接。
+    pub(super) fn new_with_quic_close(conn: quinn::Connection) -> Arc<Self> {
+        Arc::new(Self {
+            authed: AtomicBool::new(false),
+            pending: Mutex::new(Vec::new()),
+            prelogin_accepted: AtomicUsize::new(0),
+            state_changed: tokio::sync::Notify::new(),
+            close: Some(SessionClose::Quic(conn)),
+            control_epoch: Arc::new(AtomicU64::new(0)),
+            admitted_runs: Mutex::new(HashSet::new()),
+            active_controls: AtomicUsize::new(0),
         })
     }
 
@@ -139,9 +193,10 @@ impl SessionLoginGate {
     }
 
     /// 握手**写出成功 `LoginResp` 之前**调用：登记待定控制流以及当时是否
-    /// 可能被 `Registry` 接纳。`may_admit` 为真立刻视为已登录（官方
-    /// `markLoggedIn` 早于 LoginResp 的语义，见 Round 27 F2）。
+    /// 可能被 `Registry` 接纳。`may_admit` 为真时只在本次 pending 期间临时
+    /// 免闸；实际登记必须等 [`Self::note_admitted`]。
     pub(super) fn mark_login_resp(&self, run_id: &str, may_admit: bool) {
+        self.control_epoch.fetch_add(1, Ordering::AcqRel);
         let mut g = self.lock_pending();
         if let Some(p) = g.iter_mut().find(|p| p.run_id == run_id) {
             p.may_admit |= may_admit;
@@ -151,93 +206,220 @@ impl SessionLoginGate {
                 may_admit,
             });
         }
-        if may_admit {
-            self.committed.store(true, Ordering::Release);
-        }
+        drop(g);
+        self.state_changed.notify_one();
     }
 
-    /// 控制流握手返回（或测试直接调用）时登记待定 `run_id`；是否已登录
-    /// 仍以 `registry.get(run_id).is_some()` 或 `mark_login_resp` 为准。
+    /// 控制流握手返回（或测试直接调用）时登记待定 `run_id`；是否已登录仍以
+    /// `may_admit` / `note_admitted` / `finish_control(ok=true)` 为准。
     pub(super) fn begin_control(&self, run_id: &str) {
+        self.control_epoch.fetch_add(1, Ordering::AcqRel);
         let mut g = self.lock_pending();
         if !g.iter().any(|p| p.run_id == run_id) {
             g.push(PendingControl {
                 run_id: run_id.to_string(),
                 may_admit: false,
             });
+            drop(g);
+            self.state_changed.notify_one();
         }
     }
 
-    /// `handle_control` 结束：`Ok` 说明会话已经登记 / 接管过，直接算登录
-    /// 成功；`Err` 时移除待定项，若当时并未被视为已登录（`max_clients`
-    /// 拒绝路径），会话重新受登录前闸门约束。
+    /// `handle_control` 已把本次控制会话**真正登记进 `Registry`**（`insert`
+    /// 成功 / 续传 `reattach`）。从此即使控制循环随后异常退出，本会话也已是
+    /// 已登录会话（Round 28：只有这里或 `finish_control(ok=true)` 才 commit）。
+    pub(super) fn note_admitted(&self, run_id: &str) {
+        self.control_epoch.fetch_add(1, Ordering::AcqRel);
+        if self
+            .admitted_runs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(run_id.to_string())
+        {
+            self.active_controls.fetch_add(1, Ordering::AcqRel);
+        }
+        self.authed.store(true, Ordering::Release);
+        self.state_changed.notify_one();
+    }
+
+    /// `handle_control` 结束：`Ok` 说明会话已经登记 / 接管过，直接 commit；
+    /// `Err` 时移除待定项，未 `note_admitted` 的 provisional 状态随之回滚，
+    /// 会话重新受登录前闸门约束。
     pub(super) fn finish_control(&self, run_id: &str, ok: bool) {
         if ok {
-            self.authed.store(true, Ordering::Relaxed);
-            self.committed.store(true, Ordering::Release);
+            self.control_epoch.fetch_add(1, Ordering::AcqRel);
+            if self
+                .admitted_runs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(run_id.to_string())
+            {
+                self.active_controls.fetch_add(1, Ordering::AcqRel);
+            }
+            self.authed.store(true, Ordering::Release);
         }
         self.lock_pending().retain(|p| p.run_id != run_id);
+        self.state_changed.notify_one();
     }
 
-    /// 当前是否已经登录成功（或已发出成功 LoginResp 且判断可被接纳）。
-    pub(super) fn is_logged_in(&self, registry: &Registry) -> bool {
-        if self.authed.load(Ordering::Relaxed) || self.committed.load(Ordering::Acquire) {
+    /// 回滚待定控制项（握手 / 登记前失败）。不改变已 `authed` 的会话。
+    pub(super) fn rollback_pending(&self, run_id: Option<&str>) {
+        let mut g = self.lock_pending();
+        let before = g.len();
+        match run_id {
+            Some(id) => g.retain(|p| p.run_id != id),
+            None => g.clear(),
+        }
+        let changed = g.len() != before;
+        drop(g);
+        if changed {
+            self.state_changed.notify_one();
+        }
+    }
+
+    /// 当前是否已经登录成功（`note_admitted` / `finish_control(ok)`），或正处
+    /// 于成功 LoginResp 已写、等待实际登记的 provisional 窗口。
+    pub(super) fn is_logged_in(&self) -> bool {
+        if self.authed.load(Ordering::Acquire) {
             return true;
         }
-        let confirmed = {
-            let g = self.lock_pending();
-            let mut confirmed = false;
-            for p in g.iter() {
-                confirmed |= registry.get(&p.run_id).is_some();
-            }
-            confirmed
-        };
-        if confirmed {
-            // 真正登记进了在线表：此后即使 handle_control 退出也已是登录会话。
-            self.authed.store(true, Ordering::Relaxed);
-            self.committed.store(true, Ordering::Release);
-        }
-        confirmed
+        self.lock_pending().iter().any(|p| p.may_admit)
     }
 
-    /// 接纳一条新流：已登录则不计数；登录前则累计，超过 2 条返回 false
-    /// （调用方应关闭整条会话，与官方 `preLoginGate.allowStream` 一致）。
-    pub(super) fn allow_stream(&self, registry: &Registry) -> bool {
-        if self.is_logged_in(registry) {
+    /// 是否已经由实际登记 / 正常结束确认登录成功（不含 provisional）。
+    pub(super) fn is_authed(&self) -> bool {
+        self.authed.load(Ordering::Acquire)
+    }
+
+    /// 等待任意 gate 状态变化（供 yamux accept 循环在 provisional 回滚后
+    /// 重新判断截止时间）。
+    pub(super) async fn changed(&self) {
+        self.state_changed.notified().await;
+    }
+
+    /// 接纳一条新流：已登录（含 provisional）则不计数；登录前则累计，超过 2
+    /// 条返回 false（调用方应关闭整条会话，与官方 `preLoginGate.allowStream`
+    /// 一致）。
+    pub(super) fn allow_stream(&self) -> bool {
+        if self.is_logged_in() {
             return true;
         }
         self.prelogin_accepted.fetch_add(1, Ordering::Relaxed) < PRE_LOGIN_MAX_STREAMS
     }
 
-    /// 关闭本会话的 yamux 连接（QUIC 无句柄时为空操作）。幂等。
+    /// 关闭本会话（yamux / QUIC 均支持）。幂等。
     pub(super) fn close_session(&self) {
         if let Some(close) = &self.close {
             close.close();
         }
     }
 
-    /// 控制任务退出（正常结束、失败或被取消）时调用：只有本会话确实走到
-    /// 过"已登录"（成功 LoginResp 可被接纳 / `handle_control` 正常返回）才关闭
-    /// yamux 会话；`max_clients` 拒绝路径保留会话，让登录前闸门继续计数
-    /// （既有 2 流预算回归依赖这一点）。
-    pub(super) fn on_control_task_end(&self) {
-        if self.committed.load(Ordering::Acquire) || self.authed.load(Ordering::Acquire) {
-            self.close_session();
+    /// 未实际接纳的控制任务失败后关闭 QUIC 会话（带一点发送宽限，避免与
+    /// 刚写出的拒绝响应竞态）；yamux 直接走 `close_session`。
+    fn close_unadmitted_control_session(&self) {
+        match &self.close {
+            Some(SessionClose::Quic(conn)) => {
+                let conn = conn.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(QUIC_REJECT_CLOSE_GRACE).await;
+                    conn.close(0u32.into(), b"control session ended");
+                });
+            }
+            _ => self.close_session(),
         }
+    }
+
+    /// 控制任务退出（正常结束、失败或被取消）时调用：
+    ///
+    /// * 已实际登记（`authed`）：关闭会话（yamux 与 QUIC 都关）；
+    /// * 未实际登记：回滚该 `run_id` 的 provisional 项；yamux 保留会话让 2 流 /
+    ///   30 秒预算继续生效，QUIC 直接关闭整条连接。
+    pub(super) fn on_control_task_end(&self, run_id: Option<&str>) {
+        let was_admitted = if let Some(id) = run_id {
+            self.rollback_pending(Some(id));
+            let removed = self
+                .admitted_runs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(id);
+            if removed {
+                self.active_controls.fetch_sub(1, Ordering::AcqRel);
+            }
+            removed
+        } else {
+            // 旧调用点 / 测试可能不给 run_id：只能按会话已接纳处理，并尽量
+            // 递减一次活跃计数。
+            let mut prev = self.active_controls.load(Ordering::Acquire);
+            while prev > 0 {
+                match self.active_controls.compare_exchange_weak(
+                    prev,
+                    prev - 1,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => {
+                        self.finish_control_end(true);
+                        return;
+                    }
+                    Err(actual) => prev = actual,
+                }
+            }
+            self.authed.load(Ordering::Acquire)
+        };
+        let _ = self.finish_control_end(was_admitted);
+    }
+
+    /// 公共收尾：活跃控制流归零后关闭会话（QUIC 延迟宽限；yamux 立即）。
+    fn finish_control_end(&self, was_admitted: bool) -> bool {
+        let no_active_controls = self.active_controls.load(Ordering::Acquire) == 0;
+        if self.authed.load(Ordering::Acquire) && no_active_controls {
+            match &self.close {
+                // NLink 可在一条 QUIC 连接上跑多条控制流；一条流结束不能立刻
+                // 掐掉其他流。延迟一个短宽限，若期间有新控制流活动则取消；
+                // 普通单流 QUIC 仍会在宽限后关闭整条连接，不留悬空会话。
+                Some(SessionClose::Quic(conn)) => {
+                    let conn = conn.clone();
+                    let epoch = self.control_epoch.clone();
+                    let seen = epoch.load(Ordering::Acquire);
+                    tokio::spawn(async move {
+                        tokio::time::sleep(QUIC_IDLE_CLOSE_GRACE).await;
+                        if epoch.load(Ordering::Acquire) == seen {
+                            conn.close(0u32.into(), b"control session ended");
+                        }
+                    });
+                }
+                _ => self.close_session(),
+            }
+        } else if no_active_controls
+            && self
+                .close
+                .as_ref()
+                .is_some_and(SessionClose::closes_unadmitted_control_end)
+        {
+            self.close_unadmitted_control_session();
+        }
+        was_admitted
     }
 }
 
+/// QUIC 控制流结束后等待新控制流的宽限窗口（NLink 多路复用）。普通单流会在
+/// 这段时间后关闭整条连接；新控制流开始/接纳会推进代次并取消旧定时器。
+const QUIC_IDLE_CLOSE_GRACE: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// 控制流任务的 RAII 守卫：`on_login_accepted` 回调触发后，任务无论正常
-/// 返回、报错还是被取消（runtime shutdown / abort），都会关闭该 yamux 会话。
+/// 返回、报错还是被取消（runtime shutdown / abort），都会按 gate 的
+/// admitted / 未接纳策略收尾；`run_id` 由回调记录，用于精确回滚 provisional。
 struct SessionControlGuard {
     gate: Arc<SessionLoginGate>,
     is_control: Arc<AtomicBool>,
+    run_id: Arc<OnceLock<String>>,
 }
 
 impl Drop for SessionControlGuard {
     fn drop(&mut self) {
         if self.is_control.load(Ordering::Acquire) {
-            self.gate.on_control_task_end();
+            self.gate
+                .on_control_task_end(self.run_id.get().map(String::as_str));
         }
     }
 }
@@ -585,6 +767,59 @@ async fn handle_after_tls(
     }
 }
 
+/// yamux accept 循环等待下一条流的三种结果。
+pub(super) enum NextMuxStream {
+    Stream(Option<BoxStream>),
+    GateChanged,
+    /// 截止时间到点时仍处于 provisional（LoginResp 已写、登记未完成）。
+    ProvisionalTimeout,
+    Timeout,
+}
+
+/// 等待 yamux 的下一条流，同时维护登录前 30 秒截止（Round 28）。
+///
+/// * 已实际登录（`is_authed`）：官方语义，不再有登录截止时间；
+/// * 登录前 / provisional（`may_admit` 临时免闸）：同时监听截止时间与 gate
+///   状态变化。若截止时仍只是 provisional（LoginResp 已写、登记未完成），
+///   暂时解除截止等待状态变化（回滚时由调用方重新武装截止，见
+///   `GateChanged` 分支）；若已回滚则返回 `Timeout` 让调用方关会话。
+// 每个分支都立即 return：保留 `loop` 便于以后加状态重试；clippy 1.100 的
+// `never_loop` 会把它当 deny-level 报错（Round 28 集成时阻塞 clippy）。
+#[allow(clippy::never_loop)]
+pub(super) async fn wait_next_mux_stream(
+    acceptor: &mut frp::mux::MuxAcceptor,
+    gate: &SessionLoginGate,
+    deadline: tokio::time::Instant,
+    deadline_armed: bool,
+) -> NextMuxStream {
+    loop {
+        if gate.is_authed() {
+            return NextMuxStream::Stream(acceptor.accept().await);
+        }
+        if deadline_armed {
+            tokio::select! {
+                biased;
+                _ = gate.changed() => return NextMuxStream::GateChanged,
+                s = acceptor.accept() => return NextMuxStream::Stream(s),
+                _ = tokio::time::sleep_until(deadline) => {
+                    if gate.is_logged_in() {
+                        // 仅 provisional：LoginResp 已写但登记未完成。继续等，
+                        // 调用方会把 deadline 解除（deadline_armed=false）。
+                        return NextMuxStream::ProvisionalTimeout;
+                    }
+                    return NextMuxStream::Timeout;
+                }
+            }
+        } else {
+            tokio::select! {
+                biased;
+                _ = gate.changed() => return NextMuxStream::GateChanged,
+                s = acceptor.accept() => return NextMuxStream::Stream(s),
+            }
+        }
+    }
+}
+
 /// 在一条已就绪的流上继续分层（yamux / frp 握手）。
 ///
 /// QUIC 的每条双向流本身就是独立的 frp 连接、自带加密与多路复用，不走
@@ -617,36 +852,52 @@ pub(super) async fn handle_stream(
         }
         if first[0] == YAMUX_VERSION_BYTE {
             // yamux 会话：每个 stream 都是一条独立的 frp 连接
-            // yamux 保活：0 = 关闭。
+            // yamux 保活：0 / 官方允许的负数 = 关闭。
             let mut acceptor = frp::mux::serve(
                 Box::pin(PrefixedStream::new(vec![first[0]], stream)),
-                frp::mux::MuxKeepalive::from_secs(cfg.tcp_mux_keepalive_interval),
+                frp::mux::MuxKeepalive::from_secs(cfg.tcp_mux_keepalive_interval.max(0) as u64),
             );
             // 闸门持有会话关闭句柄：控制会话结束（正常 / 被替换 / 失败）或
             // 登录前超限 / 超时时立即关闭整条 yamux 会话（Round 27 F1/F3）。
             let session_gate = SessionLoginGate::new_with_close(acceptor.close_handle());
             let prelogin_deadline = tokio::time::Instant::now() + PRE_LOGIN_TIMEOUT;
+            // provisional 状态仍保留 30 秒截止；gate 状态变化（实际登记 / 回滚）
+            // 会唤醒等待重新计算，避免 max_clients 拒绝后停在无截止的 accept 上。
+            let mut deadline_armed = true;
             loop {
-                let s = if session_gate.is_logged_in(&registry) {
-                    acceptor.accept().await
-                } else {
-                    match tokio::time::timeout_at(prelogin_deadline, acceptor.accept()).await {
-                        Ok(s) => s,
-                        Err(_) => {
-                            if session_gate.is_logged_in(&registry) {
-                                // 截止瞬间恰好登录成功：官方在 markLoggedIn 时停表。
-                                continue;
-                            }
-                            debug!(%peer, "多路复用会话在登录截止时间内未完成登录，关闭会话");
-                            session_gate.close_session();
-                            break;
+                let s = match wait_next_mux_stream(
+                    &mut acceptor,
+                    &session_gate,
+                    prelogin_deadline,
+                    deadline_armed,
+                )
+                .await
+                {
+                    NextMuxStream::Stream(s) => s,
+                    NextMuxStream::GateChanged => {
+                        // 回滚后重新武装截止（可能已经超时，下一轮立即关闭）；
+                        // 仍是 provisional 时保留原有 deadline_armed。
+                        if !session_gate.is_logged_in() {
+                            deadline_armed = true;
                         }
+                        continue;
+                    }
+                    NextMuxStream::ProvisionalTimeout => {
+                        // 等登记结果期间不再按原截止杀会话；回滚会经
+                        // GateChanged 重新武装截止。
+                        deadline_armed = false;
+                        continue;
+                    }
+                    NextMuxStream::Timeout => {
+                        debug!(%peer, "多路复用会话在登录截止时间内未完成登录，关闭会话");
+                        session_gate.close_session();
+                        break;
                     }
                 };
                 let Some(s) = s else {
                     break;
                 };
-                if !session_gate.allow_stream(&registry) {
+                if !session_gate.allow_stream() {
                     warn!(
                         %peer,
                         limit = PRE_LOGIN_MAX_STREAMS,
@@ -657,7 +908,7 @@ pub(super) async fn handle_stream(
                 }
                 let cfg = cfg.clone();
                 let registry = registry.clone();
-                if session_gate.is_logged_in(&registry) {
+                if session_gate.is_logged_in() {
                     // 已认证会话（控制流登录置位；工作连接不置位）：
                     // 后续流**免闸门**直接放行 —— 它们每条仍要各自通过握手认证，
                     // 不占"未认证并发"的名额（攻击者拿不到 token，置不了位）。
@@ -746,17 +997,19 @@ pub(super) async fn serve_quic_connection_with(
     registry: Arc<Registry>,
     prelogin_timeout: Duration,
 ) {
-    let gate = SessionLoginGate::new();
+    // QUIC 没有独立于控制流的接受循环可继续承载登录前预算：控制任务退出 /
+    // 被拒 / 失败时通过 `conn.close(...)` 关闭整条 QUIC 连接（Round 28）。
+    let gate = SessionLoginGate::new_with_quic_close(conn.clone());
     let prelogin_deadline = tokio::time::Instant::now() + prelogin_timeout;
     let mut close_reason: Option<&'static str> = None;
     loop {
-        let accepted = if gate.is_logged_in(&registry) {
+        let accepted = if gate.is_logged_in() {
             conn.accept_bi().await
         } else {
             match tokio::time::timeout_at(prelogin_deadline, conn.accept_bi()).await {
                 Ok(r) => r,
                 Err(_) => {
-                    if gate.is_logged_in(&registry) {
+                    if gate.is_logged_in() {
                         // 截止瞬间恰好登录成功：官方在 markLoggedIn 时停表。
                         continue;
                     }
@@ -773,7 +1026,7 @@ pub(super) async fn serve_quic_connection_with(
                 break;
             }
         };
-        if !gate.allow_stream(&registry) {
+        if !gate.allow_stream() {
             warn!(
                 %peer,
                 limit = PRE_LOGIN_MAX_STREAMS,
@@ -784,7 +1037,7 @@ pub(super) async fn serve_quic_connection_with(
         }
         // 与 yamux 同口径：登录前先取 PREAUTH_MAX 名额、再 spawn；已登录
         // 会话的后续流免闸（每条仍各自握手认证）。
-        let admission = if gate.is_logged_in(&registry) {
+        let admission = if gate.is_logged_in() {
             PreauthSlot::Bypassed
         } else {
             match acquire_preauth_slot(preauth_gate()).await {
@@ -837,9 +1090,13 @@ pub(super) async fn handle_frp_stream(
     // （runtime shutdown / abort），都会关闭本 yamux 会话。work / visitor 流
     // 不触发回调，`is_control_login` 保持 false，不受影响。
     let is_control_login = Arc::new(AtomicBool::new(false));
+    // 握手回调记下本次控制的 actual run_id：控制任务取消 / 握手失败时只回滚
+    // 这一条 provisional，不误伤同一会话上别的待定控制。
+    let control_run_id: Arc<OnceLock<String>> = Arc::new(OnceLock::new());
     let _session_guard = session_gate.as_ref().map(|g| SessionControlGuard {
         gate: g.clone(),
         is_control: is_control_login.clone(),
+        run_id: control_run_id.clone(),
     });
 
     // (1) 第一层：IP 白 / 黑名单。
@@ -934,7 +1191,9 @@ pub(super) async fn handle_frp_stream(
         let gate = session_gate.clone();
         let registry = registry.clone();
         let is_control_login = is_control_login.clone();
+        let control_run_id = control_run_id.clone();
         move |effective_run_id: &str, resume_requested: bool| {
+            let _ = control_run_id.set(effective_run_id.to_string());
             is_control_login.store(true, Ordering::Release);
             if let Some(g) = &gate {
                 let may_admit = resume_requested
@@ -971,6 +1230,7 @@ pub(super) async fn handle_frp_stream(
             debug!(%peer, "握手总超时（{:?}），断开", HANDSHAKE_TIMEOUT);
             if is_control_login.load(Ordering::Acquire) {
                 if let Some(g) = &session_gate {
+                    g.rollback_pending(control_run_id.get().map(String::as_str));
                     g.close_session();
                 }
             }
@@ -999,15 +1259,16 @@ pub(super) async fn handle_frp_stream(
                         .ip(peer.ip().to_string())
                         .detail(format!("role={} wire={wire_version}", role.name)),
                 );
-                // 回调已在写成功 LoginResp 之前登记（`may_admit` 为真时立即
-                // 视为已登录，Round 27 F2）；这里补一次幂等登记，兼容 hook
-                // 未触发的路径。`max_clients` 拒绝时 `may_admit=false`，待定项
-                // 在 `finish_control(false)` 后移除，会话继续受 2 流 / 30 秒约束。
+                // 回调已在写成功 LoginResp 之前登记 provisional（Round 27 F2）；
+                // 这里补一次幂等登记，兼容 hook 未触发的路径。真正 commit 要等
+                // `handle_control` 在 `registry.insert` / 续传 `reattach` 之后调用
+                // `note_admitted`（Round 28）；登记前失败时下面的
+                // `finish_control(false)` 会回滚，没登记就不算已登录。
                 if let Some(g) = &session_gate {
                     g.begin_control(&run_id);
                 }
                 let gate_run_id = run_id.clone();
-                let result = handle_control(
+                let result = handle_control_with_gate(
                     conn,
                     *login,
                     run_id,
@@ -1019,6 +1280,7 @@ pub(super) async fn handle_frp_stream(
                     cfg,
                     registry,
                     oidc_binding,
+                    session_gate.clone(),
                 )
                 .await;
                 if let Some(g) = &session_gate {
@@ -1035,7 +1297,27 @@ pub(super) async fn handle_frp_stream(
             Ok(ServerAccept::Visitor { conn, msg }) => {
                 // 来源地址必须一路带到 `PendingUser.peer` / SUDP 上下文：
                 // provider 侧的 PROXY 头与插件 `NewUserConn.remote_addr` 都靠它。
-                handle_visitor(conn, msg, registry, cfg.clone(), peer).await
+                //
+                // 优雅关闭：visitor 从"已 accept"到"拿到工作连接完成配对"这段
+                // 等待也算在途用户连接 —— 挂到协调器下，主循环停止 accept 后
+                // 仍给它宽限期；到点未配对则由 abort_tracked 取消（visitor
+                // 连接随 future drop 关闭）。配对后的 relay 由 bridge 任务本身
+                // 的守卫继续跟踪。
+                match registry.shutdown() {
+                    Some(shutdown) => {
+                        let cfg = cfg.clone();
+                        match shutdown
+                            .run_tracked(async move {
+                                handle_visitor(conn, msg, registry, cfg, peer).await
+                            })
+                            .await
+                        {
+                            Some(result) => result,
+                            None => Ok(()),
+                        }
+                    }
+                    None => handle_visitor(conn, msg, registry, cfg.clone(), peer).await,
+                }
             }
             Err(e) => {
                 // 握手失败（含认证失败）也要留痕：这是最需要被看见的一类事件。
@@ -1078,6 +1360,7 @@ pub(super) async fn handle_frp_stream(
                 // 加密阶段失败：控制会话没有建立，关掉 yamux 会话。
                 if is_control_login.load(Ordering::Acquire) {
                     if let Some(g) = &session_gate {
+                        g.rollback_pending(control_run_id.get().map(String::as_str));
                         g.close_session();
                     }
                 }

@@ -777,6 +777,11 @@ fn build_request(head: &str, body: String) -> Request {
 ///
 /// 容忍开头多一个 `?`：调用方拿到的可能是"纯 query"，也可能是完整
 /// request-target，两种都得能解。
+///
+/// 同名参数**首次出现者胜出**（Go `url.Values.Get`：`values[0]`）。官方
+/// frps 的管理接口用 `ctx.Query(...)` / `ctx.Req.URL.Query()[key]`，重复
+/// `?status=offline&status=online` 取 `offline`；旧实现用 `BTreeMap::insert`
+/// 是末次胜出，与官方相反。
 pub fn parse_query(raw: &str) -> BTreeMap<String, String> {
     let raw = raw.strip_prefix('?').unwrap_or(raw);
     let mut out = BTreeMap::new();
@@ -785,7 +790,8 @@ pub fn parse_query(raw: &str) -> BTreeMap<String, String> {
             continue;
         }
         let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-        out.insert(percent_decode(k), percent_decode(v));
+        out.entry(percent_decode(k))
+            .or_insert_with(|| percent_decode(v));
     }
     out
 }
@@ -831,6 +837,56 @@ fn hex_val(c: u8) -> Option<u8> {
         b'A'..=b'F' => Some(c - b'A' + 10),
         _ => None,
     }
+}
+
+/// 按 URL **路径**规则做百分号解码：`%XX` → 字节，**`+` 原样保留**。
+///
+/// Go 的 `r.URL.Path` 就是这样（`url.PathUnescape`）：路径里的 `+` 不是
+/// 空格。query 才把 `+` 当空格，所以不能复用 [`percent_decode`]。
+/// 非法 `%XX` 原样保留（`net/http` 会在更早的 URL 解析阶段拒绝，这里保持
+/// 既有宽松行为，避免影响 NFRP 自己的非官方路径）。
+pub fn percent_decode_path(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let (Some(h), Some(l)) = (hex_val(b[i + 1]), hex_val(b[i + 2])) {
+                out.push(h * 16 + l);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// 严格的路径参数解码（Go `url.PathUnescape`）：`%XX` → 字节，`+` 保留。
+///
+/// 与 [`percent_decode_path`] 不同，遇到不完整的 `%` / 非十六进制 `%XX`
+/// 返回 `None`：官方 v2 单条路由的 `decodeV2PathParam` 正是据此回 400
+/// `invalid client key` / `invalid proxy name`。
+pub fn path_unescape(s: &str) -> Option<String> {
+    let b = s.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' {
+            if i + 2 >= b.len() {
+                return None;
+            }
+            let h = hex_val(b[i + 1])?;
+            let l = hex_val(b[i + 2])?;
+            out.push(h * 16 + l);
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    Some(String::from_utf8_lossy(&out).into_owned())
 }
 
 /// 解析 `Authorization: Basic xxx` 的头部值。
@@ -1048,6 +1104,43 @@ mod tests {
         assert_eq!(q.get("q").unwrap(), "a b");
         assert_eq!(q.get("flag").unwrap(), "");
         assert_eq!(q.get("empty").unwrap(), "");
+    }
+
+    /// 官方 `URL.Query().Get` 是首次出现者胜出；重复参数不能取最后一个。
+    #[test]
+    fn query_重复参数首次胜出() {
+        let q = parse_query("status=offline&status=online&user=bob&user=alice");
+        assert_eq!(q.get("status").unwrap(), "offline");
+        assert_eq!(q.get("user").unwrap(), "bob");
+        // 第一次出现是空值，也不能被后面的非空值覆盖。
+        let q = parse_query("user=&user=alice");
+        assert_eq!(q.get("user").unwrap(), "");
+    }
+
+    /// 路径解码保留 `+`，只解 `%XX`；非法转义原样保留。
+    #[test]
+    fn path_百分号解码保留加号() {
+        assert_eq!(percent_decode_path("/a+b%20c"), "/a+b c");
+        assert_eq!(percent_decode_path("/a%2Bb"), "/a+b");
+        assert_eq!(percent_decode_path("/a%2Fb"), "/a/b");
+        assert_eq!(percent_decode_path("/a%zzb%"), "/a%zzb%");
+        // query 语义下 `+` 仍是空格，两者不能混用。
+        assert_eq!(percent_decode("/a+b"), "/a b");
+    }
+
+    /// v2 单条路由参数用严格解码：合法 `%2B` → `+`、`+` 保留；坏转义报错。
+    #[test]
+    fn path_unescape_严格解码() {
+        assert_eq!(
+            path_unescape("alice.cli%2Bd").as_deref(),
+            Some("alice.cli+d")
+        );
+        assert_eq!(path_unescape("a+b").as_deref(), Some("a+b"));
+        assert_eq!(path_unescape("a%20b").as_deref(), Some("a b"));
+        assert_eq!(path_unescape("a%2Fb").as_deref(), Some("a/b"));
+        assert_eq!(path_unescape("a%zz"), None);
+        assert_eq!(path_unescape("a%2"), None);
+        assert_eq!(path_unescape("a%"), None);
     }
 
     #[test]

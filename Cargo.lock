@@ -185,6 +185,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "atomic-waker"
+version = "1.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
+
+[[package]]
 name = "autocfg"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1111,6 +1117,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "h2"
+version = "0.4.21"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b634322c4924093fe6a6e05ecbe5717cd3c6014934455f4ae8e5cf14ba3264a8"
+dependencies = [
+ "atomic-waker",
+ "bytes",
+ "fnv",
+ "futures-core",
+ "futures-sink",
+ "http",
+ "indexmap",
+ "slab",
+ "tokio",
+ "tokio-util",
+ "tracing",
+]
+
+[[package]]
 name = "hashbrown"
 version = "0.17.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1168,6 +1193,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6303bc9732ae41b04cb554b844a762b4115a61bfaa81e3e83050991eeb56863f"
 dependencies = [
  "digest 0.11.3",
+]
+
+[[package]]
+name = "http"
+version = "1.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a07dc2d082802d1782faa5b3c8ac252f3a4fc89f51e76c3f37dc2d1a5b857c05"
+dependencies = [
+ "bytes",
+ "itoa",
 ]
 
 [[package]]
@@ -1455,9 +1490,12 @@ version = "0.7.11"
 dependencies = [
  "anyhow",
  "base64",
+ "bytes",
  "clap",
  "clap_complete",
  "futures",
+ "h2",
+ "http",
  "if-addrs",
  "nfrp-common",
  "portable-atomic",
@@ -1489,6 +1527,7 @@ dependencies = [
  "io-uring",
  "libc",
  "md-5",
+ "miniz_oxide",
  "portable-atomic",
  "pprof",
  "proptest",
@@ -1497,6 +1536,7 @@ dependencies = [
  "rcgen",
  "rustls",
  "rustls-native-certs",
+ "schannel",
  "serde",
  "serde_ignored",
  "serde_json",
@@ -1523,9 +1563,13 @@ version = "0.7.11"
 dependencies = [
  "anyhow",
  "base64",
+ "bytes",
+ "chrono",
  "clap",
  "clap_complete",
  "futures",
+ "h2",
+ "http",
  "nfrp-common",
  "portable-atomic",
  "quinn",

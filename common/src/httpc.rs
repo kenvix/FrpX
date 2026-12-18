@@ -18,6 +18,7 @@
 //!   都不需要这些（个别 IdP 的 discovery 文档会 302，那种情况请直接把
 //!   `tokenEndpointURL` / `issuer` 写成最终地址）。
 
+use std::collections::HashSet;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
@@ -65,10 +66,10 @@ pub enum RootStorePolicy {
     BundledThenCustom,
     /// 官方 frp OIDC 语义：
     ///
-    /// * `trustedCaFile` 为空 → 只信任**操作系统根证书库**（`rustls-native-certs`：
-    ///   Unix 上遵循 `SSL_CERT_FILE` / `SSL_CERT_DIR`，与 Go `crypto/x509` 一致；
-    ///   Windows / macOS 读系统证书库，该 crate 的 `SSL_CERT_FILE` 覆盖在各平台
-    ///   也都生效），不额外注入 webpki 内置根；
+    /// * `trustedCaFile` 为空 → 只信任**操作系统根证书库**（Unix / macOS 走
+    ///   `rustls-native-certs` 的平台实现，Windows 只读合并 CurrentUser ROOT 与
+    ///   LocalMachine ROOT 两个系统库；各平台有 `SSL_CERT_FILE` / `SSL_CERT_DIR`
+    ///   时都优先按环境变量覆盖），不额外注入 webpki 内置根；
     /// * `trustedCaFile` 非空 → **只**信任该文件里的 CA（替换系统根，也不混入
     ///   内置根）；
     /// * `insecureSkipVerify` 仍由 [`client_tls_config`] 提前短路，此时不读取
@@ -1268,6 +1269,7 @@ where
             // 证书库（不是 webpki 内置根）。系统根为空/装载失败时不回退到内置根，
             // 与官方一致。
             let certs = native_loader().map_err(|e| anyhow!("装载操作系统根证书失败：{e}"))?;
+            let certs = dedupe_root_certs(certs);
             let (added, ignored) = roots.add_parsable_certificates(certs);
             if added == 0 {
                 bail!(
@@ -1298,15 +1300,167 @@ fn add_custom_ca_file(roots: &mut rustls::RootCertStore, path: &str) -> Result<(
     Ok(())
 }
 
-/// 装载操作系统根证书库（对应 Go 未指定 `RootCAs` 时的系统信任库）。
+/// 是否由 `SSL_CERT_FILE` / `SSL_CERT_DIR` 覆盖系统证书库。
 ///
-/// `rustls-native-certs` 在 Unix 上遵循 `SSL_CERT_FILE` / `SSL_CERT_DIR`（与 Go
-/// `crypto/x509` 相同），在 Windows / macOS 上读系统证书库（该 crate 在 Windows
-/// 也会让 `SSL_CERT_FILE` 覆盖系统库）；当前 Windows 实现读的是**当前用户** ROOT
-/// 存储，只装在 LocalMachine ROOT 的私有 CA 可能看不到（已知限制）。部分错误但
-/// 仍有可用证书时只记 warning（Go 同样是尽力装载）；完全为空/失败则返回错误文本，
-/// 由调用方并入 OIDC 报错，**不会**回退到 webpki 内置根。
-fn load_native_root_certs() -> std::result::Result<Vec<CertificateDer<'static>>, String> {
+/// 判定条件与 `rustls-native-certs 0.8.5` 的 `CertPaths::from_env` 一致：
+/// `SSL_CERT_FILE` 只要存在（包括空值）就算覆盖；`SSL_CERT_DIR` 按平台路径
+/// 分隔符拆分并忽略空条目后，至少要有一个目录才算覆盖。环境变量覆盖优先于
+/// Windows 的 CurrentUser / LocalMachine ROOT 读取；集成测试正是靠
+/// `SSL_CERT_FILE` 确定性地注入私有根 CA。
+fn native_cert_env_override() -> bool {
+    native_cert_env_override_from(
+        std::env::var_os("SSL_CERT_FILE"),
+        std::env::var_os("SSL_CERT_DIR"),
+    )
+}
+
+fn native_cert_env_override_from(
+    cert_file: Option<std::ffi::OsString>,
+    cert_dir: Option<std::ffi::OsString>,
+) -> bool {
+    cert_file.is_some()
+        || cert_dir
+            .is_some_and(|dirs| std::env::split_paths(&dirs).any(|p| !p.as_os_str().is_empty()))
+}
+
+/// 按 DER 字节去重系统根证书，保留首次出现的顺序。
+///
+/// Windows 的 CurrentUser ROOT 与 LocalMachine ROOT 通常都装有同一批公开根，
+/// 同一存储里也可能有重复项。`RootCertStore` 虽然也会忽略重复证书，但装载阶段
+/// 先去重能保证返回列表与日志计数稳定，也避免把同一张证书重复传给解析器。
+fn dedupe_root_certs(
+    certs: impl IntoIterator<Item = CertificateDer<'static>>,
+) -> Vec<CertificateDer<'static>> {
+    let mut seen = HashSet::new();
+    certs
+        .into_iter()
+        .filter(|cert| seen.insert(cert.clone()))
+        .collect()
+}
+
+/// 合并 Windows CurrentUser ROOT 与 LocalMachine ROOT 的读取结果。
+///
+/// 与 `rustls-native-certs` 一样尽力而为：一边失败而另一边仍有证书时只告警并
+/// 继续使用；两边都没有证书时才返回带两边原因的错误。
+///
+/// `#[cfg(any(windows, test))]` 让非 Windows 的单测也能验证合并 / 去重 / 部分
+/// 失败逻辑。
+#[cfg(any(windows, test))]
+fn merge_windows_root_store_results(
+    current_user: std::result::Result<Vec<CertificateDer<'static>>, String>,
+    local_machine: std::result::Result<Vec<CertificateDer<'static>>, String>,
+) -> std::result::Result<Vec<CertificateDer<'static>>, String> {
+    let mut certs = Vec::new();
+    let mut errors = Vec::new();
+    match current_user {
+        Ok(found) => certs.extend(found),
+        Err(err) => errors.push(format!("CurrentUser ROOT：{err}")),
+    }
+    match local_machine {
+        Ok(found) => certs.extend(found),
+        Err(err) => errors.push(format!("LocalMachine ROOT：{err}")),
+    }
+    let certs = dedupe_root_certs(certs);
+    if certs.is_empty() {
+        return Err(if errors.is_empty() {
+            "Windows CurrentUser ROOT 与 LocalMachine ROOT 证书库均为空".to_string()
+        } else {
+            errors.join("; ")
+        });
+    }
+    if !errors.is_empty() {
+        tracing::warn!(
+            errors = ?errors,
+            "装载 Windows 系统根证书时有部分错误，继续使用已读取的根证书"
+        );
+    }
+    Ok(certs)
+}
+
+/// 只读打开一个 Windows 系统 ROOT 证书库并取出 rustls 可用的根证书。
+///
+/// 过滤条件与 `rustls-native-certs 0.8.5` 的 Windows 实现相同：只保留支持
+/// `serverAuth` EKU（或 EKU 为“所有用途”）且当前时间有效的证书。打开时使用
+/// `CERT_STORE_READONLY_FLAG`，不写注册表、不要求管理员权限。
+#[cfg(windows)]
+fn load_windows_root_store(
+    local_machine: bool,
+) -> std::result::Result<Vec<CertificateDer<'static>>, String> {
+    use schannel::cert_context::ValidUses;
+    use schannel::cert_store::CertStoreBuilder;
+
+    const SERVER_AUTH_OID: &str = "1.3.6.1.5.5.7.3.1";
+    let store_name = if local_machine {
+        "LocalMachine ROOT"
+    } else {
+        "CurrentUser ROOT"
+    };
+
+    let mut builder = CertStoreBuilder::new();
+    builder.read_only();
+    let store = if local_machine {
+        builder.open_local_machine("ROOT")
+    } else {
+        builder.open_current_user("ROOT")
+    }
+    .map_err(|e| format!("只读打开 {store_name} 证书库失败：{e}"))?;
+
+    let mut certs = Vec::new();
+    let mut skipped = 0usize;
+    for cert in store.certs() {
+        let uses = match cert.valid_uses() {
+            Ok(uses) => uses,
+            Err(e) => {
+                skipped += 1;
+                tracing::warn!(
+                    store = store_name,
+                    error = %e,
+                    "读取系统根证书的用途（EKU）失败，跳过该证书"
+                );
+                continue;
+            }
+        };
+        let usable = match &uses {
+            ValidUses::All => true,
+            ValidUses::Oids(oids) => oids.iter().any(|oid| oid == SERVER_AUTH_OID),
+        };
+        if !usable {
+            skipped += 1;
+            continue;
+        }
+        match cert.is_time_valid() {
+            Ok(true) => certs.push(CertificateDer::from(cert.to_der().to_vec())),
+            Ok(false) => skipped += 1,
+            Err(e) => {
+                skipped += 1;
+                tracing::warn!(
+                    store = store_name,
+                    error = %e,
+                    "检查系统根证书有效期失败，跳过该证书"
+                );
+            }
+        }
+    }
+    tracing::debug!(
+        store = store_name,
+        count = certs.len(),
+        skipped,
+        "已读取 Windows 系统根证书库"
+    );
+    Ok(certs)
+}
+
+/// 读取 Windows CurrentUser ROOT 与 LocalMachine ROOT，合并并去重。
+#[cfg(windows)]
+fn load_windows_root_certs() -> std::result::Result<Vec<CertificateDer<'static>>, String> {
+    let current_user = load_windows_root_store(false);
+    let local_machine = load_windows_root_store(true);
+    merge_windows_root_store_results(current_user, local_machine)
+}
+
+/// 用 `rustls-native-certs` 装载系统根证书（含其 `SSL_CERT_FILE` /
+/// `SSL_CERT_DIR` 覆盖逻辑）。Unix / macOS 以及 Windows 的环境变量覆盖分支走这里。
+fn load_rustls_native_root_certs() -> std::result::Result<Vec<CertificateDer<'static>>, String> {
     let result = rustls_native_certs::load_native_certs();
     if !result.errors.is_empty() {
         tracing::warn!(
@@ -1327,6 +1481,39 @@ fn load_native_root_certs() -> std::result::Result<Vec<CertificateDer<'static>>,
         });
     }
     Ok(result.certs)
+}
+
+/// 装载操作系统根证书库（对应 Go 未指定 `RootCAs` 时的系统信任库）。
+///
+/// * `SSL_CERT_FILE` / `SSL_CERT_DIR` 存在时，各平台都优先按环境变量指定的
+///   PEM 文件 / 目录装载（与 `rustls-native-certs` 和 Go `crypto/x509` 一致），
+///   集成测试通过 `SSL_CERT_FILE` 注入私有根 CA；
+/// * Windows 未设环境变量时，只读合并 CurrentUser ROOT 与 LocalMachine ROOT
+///   两个系统证书库：`rustls-native-certs 0.8.5` 只读 CurrentUser，会漏掉只装在
+///   LocalMachine 的企业 / 私有根；
+/// * Linux / macOS 未设环境变量时仍走 `rustls-native-certs` 的平台实现。
+///
+/// 部分错误但仍有可用证书时只记 warning（Go 同样是尽力装载）；完全为空 / 失败
+/// 则返回错误文本，由调用方并入 OIDC / TLS 报错，**不会**回退到 webpki 内置根。
+///
+/// 同时供 `frp::tls` 的 `useSystemCa` 复用，保证 OIDC 与传输层 TLS 的系统根
+/// 语义一致（见 [`crate::frp::tls::client_config_verifying_official`]）。
+pub(crate) fn load_native_root_certs() -> std::result::Result<Vec<CertificateDer<'static>>, String>
+{
+    if native_cert_env_override() {
+        tracing::debug!(
+            "检测到 SSL_CERT_FILE / SSL_CERT_DIR，系统根证书改从环境变量指定的 PEM 文件 / 目录装载"
+        );
+        return load_rustls_native_root_certs().map(dedupe_root_certs);
+    }
+    #[cfg(windows)]
+    {
+        load_windows_root_certs().map(dedupe_root_certs)
+    }
+    #[cfg(not(windows))]
+    {
+        load_rustls_native_root_certs().map(dedupe_root_certs)
+    }
 }
 
 /// 构造支持末段全数字 DNS 名（`idp.123`）的证书校验器。
@@ -2833,5 +3020,158 @@ mod tests {
         };
         client_tls_config_with_loader(&opts, || panic!("insecureSkipVerify 时不应读系统根"))
             .expect("insecureSkipVerify 必须优先于 trustedCaFile 读取");
+    }
+
+    // ------------------------------------------------------------------
+    // Round 28：Windows 系统根证书库需合并 CurrentUser ROOT 与 LocalMachine ROOT
+    // ------------------------------------------------------------------
+    //
+    // `rustls-native-certs 0.8.5` 的 Windows 实现只读 CurrentUser ROOT；只装在
+    // LocalMachine ROOT 的企业 / 私有 CA 会被漏掉。下面覆盖环境变量覆盖条件、
+    // 双库合并去重、部分失败尽力而为，以及装载结果的解析行为。
+
+    #[test]
+    fn ssl_cert_env_override_判定与_rustls_native_certs_一致() {
+        use std::ffi::OsString;
+        use std::path::Path;
+
+        assert!(!native_cert_env_override_from(None, None));
+        // SSL_CERT_FILE 只要存在（包括空串）就是覆盖，与 rustls-native-certs 相同。
+        assert!(native_cert_env_override_from(Some(OsString::new()), None));
+        assert!(native_cert_env_override_from(
+            Some(OsString::from("ca.pem")),
+            None
+        ));
+        // SSL_CERT_DIR 只有空条目不算覆盖，有任一非空目录才算覆盖。
+        assert!(!native_cert_env_override_from(None, Some(OsString::new())));
+        let dirs = std::env::join_paths([Path::new("ca-dir")]).unwrap();
+        assert!(native_cert_env_override_from(None, Some(dirs)));
+        let empty_then_dir = std::env::join_paths([Path::new(""), Path::new("ca-dir")]).unwrap();
+        assert!(native_cert_env_override_from(None, Some(empty_then_dir)));
+    }
+
+    #[test]
+    fn 系统根证书按_der_去重并保留首次出现顺序() {
+        let a = CertificateDer::from(vec![1, 2, 3]);
+        let b = CertificateDer::from(vec![4]);
+        let c = CertificateDer::from(vec![5, 6, 7]);
+        assert_eq!(
+            dedupe_root_certs([a.clone(), b.clone(), a.clone(), c.clone(), b.clone()]),
+            vec![a, b, c]
+        );
+    }
+
+    #[test]
+    fn windows_根证书合并当前用户与本地计算机并去重() {
+        let cu_only = CertificateDer::from(vec![1, 2, 3]);
+        let shared = CertificateDer::from(vec![4, 5]);
+        let lm_only = CertificateDer::from(vec![6]);
+
+        let merged = merge_windows_root_store_results(
+            Ok(vec![cu_only.clone(), shared.clone(), shared.clone()]),
+            Ok(vec![shared.clone(), lm_only.clone()]),
+        )
+        .unwrap();
+        assert_eq!(merged, vec![cu_only.clone(), shared, lm_only.clone()]);
+
+        // 一边打不开而另一边有证书：尽力而为，继续使用能读到的根。
+        let one_sided = merge_windows_root_store_results(
+            Err("模拟 CurrentUser 打开失败".into()),
+            Ok(vec![lm_only.clone()]),
+        )
+        .unwrap();
+        assert_eq!(one_sided, vec![lm_only]);
+
+        // 两边都失败：错误必须带出两个库及各自原因。
+        let err = merge_windows_root_store_results(
+            Err("CurrentUser 打开失败".into()),
+            Err("LocalMachine 打开失败".into()),
+        )
+        .unwrap_err();
+        assert!(err.contains("CurrentUser ROOT"), "{err}");
+        assert!(err.contains("LocalMachine ROOT"), "{err}");
+        assert!(err.contains("CurrentUser 打开失败"), "{err}");
+        assert!(err.contains("LocalMachine 打开失败"), "{err}");
+
+        let empty = merge_windows_root_store_results(Ok(Vec::new()), Ok(Vec::new())).unwrap_err();
+        assert!(empty.contains("均为空"), "{empty}");
+    }
+
+    #[test]
+    fn oidc_系统根装载去重并忽略无法解析的证书() {
+        let (_cfg, ca_pem, cert) = tls_server_material_full(&["example.com"]);
+        let ca = TempPem::new("oidc-native-dedupe", &ca_pem);
+        let mut injected = read_pem_certs(&ca.path_string()).unwrap();
+        let valid = injected[0].clone();
+        injected.extend([valid.clone(), valid, CertificateDer::from(vec![0u8; 8])]);
+
+        let opts = Options {
+            root_policy: RootStorePolicy::Oidc,
+            ..Default::default()
+        };
+        let roots = tls_root_store_with_loader(&opts, || Ok(injected)).unwrap();
+        assert_eq!(
+            roots.len(),
+            1,
+            "重复的根证书只能保留一张，无法解析的证书应被忽略"
+        );
+        let verifier = server_cert_verifier(roots).unwrap();
+        verifier
+            .verify_server_cert(
+                &cert,
+                &[],
+                &tls_server_name("example.com").unwrap(),
+                &[],
+                UnixTime::now(),
+            )
+            .expect("去重 / 解析后仍必须能验证该 CA 签发的证书");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_根加载器只读合并两个_root_并包含公开根() {
+        if native_cert_env_override() {
+            eprintln!("SSL_CERT_FILE / SSL_CERT_DIR 覆盖系统根，跳过实机 Windows 证书库检查");
+            return;
+        }
+        let loaded = load_native_root_certs().expect("Windows 系统根证书库不应为空");
+        let current_user = load_windows_root_store(false).expect("CurrentUser ROOT 应可只读打开");
+        let local_machine = load_windows_root_store(true).expect("LocalMachine ROOT 应可只读打开");
+        assert!(!local_machine.is_empty(), "LocalMachine ROOT 应包含根证书");
+        if current_user.is_empty() {
+            // 全新用户配置下 CurrentUser ROOT 可能尚未同步任何根；这不影响合并逻辑。
+            eprintln!("CurrentUser ROOT 为空（新用户配置可能尚未同步），只检查 LocalMachine ROOT");
+        }
+
+        // 加载结果必须与两个 ROOT 合并去重后的集合完全一致；任一侧被漏掉都会失败。
+        let expected = dedupe_root_certs(current_user.into_iter().chain(local_machine));
+        assert_eq!(
+            loaded, expected,
+            "应合并 CurrentUser ROOT 与 LocalMachine ROOT 并按 DER 去重"
+        );
+        let unique: HashSet<_> = loaded.iter().collect();
+        assert_eq!(unique.len(), loaded.len(), "加载器结果不应有重复 DER");
+
+        // 正常 Windows 的 ROOT 存储都装有公开根。先确认加载结果都能被 rustls 解析成
+        // TrustAnchor（其 SPKI 表示与 webpki-roots 的 TrustAnchor 一致），再拿 SPKI
+        // 与 Mozilla 公开根集合比对，确认读到的是真正的系统公开根，而不是空库或仅私有根。
+        let mut parsed = rustls::RootCertStore::empty();
+        let (added, ignored) = parsed.add_parsable_certificates(loaded.clone());
+        assert_eq!(added, loaded.len(), "Windows 系统根都应能被 rustls 解析");
+        assert_eq!(ignored, 0, "Windows 系统根里不应有无法解析的证书");
+        let loaded_spkis: HashSet<Vec<u8>> = parsed
+            .roots
+            .iter()
+            .map(|anchor| anchor.subject_public_key_info.as_ref().to_vec())
+            .collect();
+        let public_matches = webpki_roots::TLS_SERVER_ROOTS
+            .iter()
+            .filter(|anchor| loaded_spkis.contains(anchor.subject_public_key_info.as_ref()))
+            .count();
+        assert!(
+            public_matches > 0,
+            "Windows ROOT 应至少包含一张 Mozilla 公开根（实际 {} 张）",
+            loaded.len()
+        );
     }
 }

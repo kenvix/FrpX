@@ -95,6 +95,13 @@ nfrp-client stop                # 停掉运行中的实例
 * 支持老式 `frpc.ini`（自动识别）
 * `transport.protocol = "http-upgrade"` / `[transport.httpUpgrade]` 与 `[httpSys]` 是 NFrp 专属扩展，官方 frp 0.72.1 会拒绝这些字段/协议
 
+## Round 28 官方对齐要点
+
+- **管理 API / CLI**：`GET /api/status` 默认返回官方 `{proxyType: [...]}` map，NFrp 富状态用 `?format=nfrp`；浏览器来源写操作要求回环 `Origin` + `X-Nfrp-Client: 1`，无浏览器头的 Basic Auth 官方 CLI/SDK 可省略。`--api-timeout` 接受 Go duration；用法错误退出 1，`--help`/`-v` 退出 0，`nathole` 打印 help 并退出 0。本地 Web 限制 128 并发连接、整请求读取 10 秒。
+- **Store**：`[store]` 文件为官方 frpc JSON（`proxies` + `visitors`，camelCase `localIP`/`localPort`），迁移/重写前生成 `.bak`；支持 `/api/store/proxies*` 与 `/api/store/visitors*`。`assetsDir` 使用官方 `/static/` 布局（`/` 301 `/static/`），仅 GET（HEAD 405）；`/debug/pprof/profile` 默认 30 秒、无 60 秒上限，Windows 返回合法合成 pprof（200），`trace` 回 501。
+- **配置 / OIDC / VNet**：Go `int64` 字段接受负数，整值 float（`7000.0`/`1e3`）接受；`serverPort` 为 `int64`（`-1`/越界值 verify 通过、dial 时报错），`remotePort` 仍提前校验。Windows OIDC 信任同时读取 CurrentUser ROOT 与 LocalMachine ROOT；官方 OIDC 客户端保留自身 wire 名（无 subject 前缀）。VirtualNet 支持 IPv4/IPv6，`virtual_net` visitor 经 `vnet_port` 由原生 VirtualNet 承载（NFrp 控制面与官方不互通）。
+- **插件 / 传输**：`https2http`/`https2https` 默认入站 ALPN `h2` + `http/1.1`（`enableHTTP2=false` 仅 `http/1.1`），SNI/Host 不一致回 421；`static_file` 对齐官方前缀/仅 GET、Range/IMS/404；`http_proxy` 为 HTTP/1.1。KCP 使用 kcp-go 10+3 FEC 与默认 TLS（`tls.enable=true` + `0x17`）；QUIC `tls.enable=false` 忽略 CA/证书并 insecure-skip-verify（仍加密）。
+
 ## 许可
 
 Apache-2.0

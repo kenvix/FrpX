@@ -715,18 +715,29 @@ fn normalize_web_and_metrics_server_tables(t: &mut toml::Table) {
     normalize_named_table_ci(t, "metricsServer", metrics_fields, TLS_FIELDS);
 }
 
-/// 官方 `localPort` 的 Go 类型是 `int`：JSON 解码只接受整数（以及经 JSON
-/// 编码后看起来是整数的 float，如 TOML 的 `1.0`），字符串 / 布尔 / 非整
-/// 浮点都要报错。NFRP 以前用 `port_text` 把任意字符串也当端口拼进
-/// `local_addr`，导致 `localPort: "22"` / `true` 在官方被拒而 NFRP 放行；
-/// 这里按官方类型语义收紧，错误里点名 `localPort` 与类型。
-fn port_text(v: &Value, path: &str) -> Result<String> {
+/// 官方 `localPort` 的 Go 类型是 `int`。能否接受 `1.0` 取决于配置格式：
+///
+/// * **TOML / YAML**：官方先解成 `any` 再 `json.Marshal` —— float64(1.0)
+///   编成 JSON `1`，Go int 字段能接收，所以 `localPort = 1.0` 合法；
+/// * **JSON**：官方直接 `encoding/json` 解原始 `1.0`，Go 对 int 字段只认
+///   整数字面量，`1.0` 会报 `cannot unmarshal number 1.0 into int`。
+///
+/// 字符串 / 布尔 / 非整浮点两种格式都报错。NFRP 以前用 `port_text` 把任意
+/// 字符串也当端口拼进 `local_addr`，导致 `localPort: "22"` / `true` 在官方
+/// 被拒而 NFRP 放行；这里按官方类型语义收紧，错误里点名 `localPort` 与类型。
+fn port_text(v: &Value, path: &str, integral_floats_allowed: bool) -> Result<String> {
     if let Some(i) = v.as_integer() {
         return Ok(i.to_string());
     }
     if let Some(f) = v.as_float() {
-        // Go encoding/json 对 float 字段的整数值输出无小数点（1.0 → "1"）；
-        // 非整数值（1.5）或非有限值进 int 字段会失败。
+        // JSON 路径：原始 `1.0` 不是 Go int；即便数值是整数也拒。
+        if !integral_floats_allowed {
+            return Err(crate::error::Error::Protocol(format!(
+                "{path}: localPort: cannot unmarshal number {f:?} into int (official localPort is int; JSON only accepts integer literals)"
+            )));
+        }
+        // TOML/YAML 经 json.Marshal 后整值 float 变成无小数点的 JSON 整数；
+        // 非整数值（1.5）或非有限值进 int 字段仍会失败。
         if f.is_finite() && f.fract() == 0.0 && f.abs() < 1e21 {
             let text = if f == 0.0 {
                 "0".to_string()
@@ -780,7 +791,7 @@ fn bracket_if_v6(host: &str) -> String {
 /// `localIP` + `localPort` 两段式 → NFrp 的 `local_addr = "ip:port"` 合并式。
 ///
 /// 只补不覆盖：`local_addr` 已经写了就原样保留（顺手清掉那两个 frp 键，免得留冗余）。
-fn merge_local_addr(p: &mut toml::Table, path: &str) -> Result<()> {
+fn merge_local_addr(p: &mut toml::Table, path: &str, integral_floats_allowed: bool) -> Result<()> {
     if p.contains_key("local_addr") {
         p.remove("local_ip");
         p.remove("local_port");
@@ -792,7 +803,7 @@ fn merge_local_addr(p: &mut toml::Table, path: &str) -> Result<()> {
     let addr = match (ip, port) {
         (Some(ip_v), Some(port_v)) => {
             let host = local_ip_text(&ip_v, path)?;
-            let pt = port_text(&port_v, path)?;
+            let pt = port_text(&port_v, path, integral_floats_allowed)?;
             if host.is_empty() {
                 format!("127.0.0.1:{pt}")
             } else {
@@ -817,7 +828,10 @@ fn merge_local_addr(p: &mut toml::Table, path: &str) -> Result<()> {
                 return Ok(());
             }
         }
-        (None, Some(port_v)) => format!("127.0.0.1:{}", port_text(&port_v, path)?),
+        (None, Some(port_v)) => format!(
+            "127.0.0.1:{}",
+            port_text(&port_v, path, integral_floats_allowed)?
+        ),
     };
 
     p.insert("local_addr".to_string(), Value::String(addr));
@@ -969,6 +983,7 @@ fn normalize_plugin(p: &mut toml::Table, kind: &str, path: &str) -> Result<()> {
         ("crtPath", "plugin_crt_path"),
         ("keyPath", "plugin_key_path"),
         ("hostHeaderRewrite", "plugin_host_header_rewrite"),
+        ("enableHTTP2", "plugin_enable_http2"),
     ];
     for (from, to) in pairs {
         if !allowed.iter().any(|a| a.eq_ignore_ascii_case(from)) {
@@ -982,14 +997,6 @@ fn normalize_plugin(p: &mut toml::Table, kind: &str, path: &str) -> Result<()> {
         };
         if !p.contains_key(*to) {
             p.insert((*to).to_string(), value);
-        }
-    }
-    if allowed
-        .iter()
-        .any(|a| a.eq_ignore_ascii_case("enableHTTP2"))
-    {
-        if let Some(actual) = find_key_ci(&sub, "enableHTTP2") {
-            sub.remove(&actual);
         }
     }
     if allowed
@@ -1054,7 +1061,11 @@ fn normalize_proxy_transport(p: &mut toml::Table, path: &str) -> Result<()> {
     Ok(())
 }
 
-fn normalize_proxy_record(p: &mut toml::Table, index: usize) -> Result<()> {
+fn normalize_proxy_record(
+    p: &mut toml::Table,
+    index: usize,
+    integral_floats_allowed: bool,
+) -> Result<()> {
     let path = format!("proxies[{index}]");
     rename_all(p, PROXY_FIELDS);
     // 官方按代理类型分别 unmarshal：`natTraversal` 只属于 xtcp、`requestHeaders`
@@ -1110,7 +1121,7 @@ fn normalize_proxy_record(p: &mut toml::Table, index: usize) -> Result<()> {
     take_header_operations(p, "responseHeaders", "client", &path)?;
     normalize_nat_traversal(p, "client", &path)?;
     rename(p, "metadatas", "metas");
-    merge_local_addr(p, &path)?;
+    merge_local_addr(p, &path, integral_floats_allowed)?;
     Ok(())
 }
 
@@ -1469,11 +1480,90 @@ const VISITOR_FIELDS: Renames = &[
     ("natTraversal", "nat_traversal"),
 ];
 
+/// 把 TOML / YAML 里"整数值的 float"折成整数（原地修改整棵值树）。
+///
+/// # 为什么需要
+///
+/// 官方 frp 的解码链路是 **TOML/YAML → map[string]any → `encoding/json` →
+/// Go struct**，而不是直接解进结构体。Go 的 `encoding/json` 允许把
+/// **整数值** 的 JSON number 解进 `int` / `int64` 字段：
+///
+/// ```text
+/// serverPort = 7000.0   -> map 里是 float64(7000) -> JSON "7000" -> int 7000  ✓
+/// serverPort = 7000.5   -> JSON "7000.5" -> cannot unmarshal number 7000.5 into int ✗
+/// ```
+///
+/// # 只对 TOML / YAML 生效（JSON 不行）
+///
+/// **JSON 格式的配置不走这条链**：官方 `LoadConfigure` 见到 JSON 缓冲就直接
+/// `encoding/json.Unmarshal` 原始字节，Go 的 int 字段只认整数字面量 ——
+/// `{"serverPort":7000.0}` / `1e3` / `-1.0` 全部报
+/// `cannot unmarshal number 7000.0 into int`，**即使数值是整数**。
+/// （实测官方 v0.72.1：TOML `serverPort = 7000.0` 与 YAML `serverPort: 7000.0`
+/// 经 `json.Marshal` 变成 `"7000"` 后通过；JSON `{"serverPort":7000.0}` 被拒。）
+/// 所以调用方只在 TOML/YAML 路径传 `integral_floats_allowed = true`；
+/// JSON 路径必须让 Float 原样留给 serde / `port_text` 拒绝。
+///
+/// NFRP 直接把 `toml::Value` 交给 serde：`7000.0` 是 `Float`，serde 不会为
+/// 整型字段做这个折算，于是 `serverPort = 7000.0` / `bindPort = 7096.0` /
+/// `vhostHTTPTimeout = 60.0` / `remotePort = 6000.0` / `kcpBindPort = 0.0` /
+/// `webServer.port = 7405.0` 这些**官方 verify 都通过**的写法被 NFRP 拒绝。
+///
+/// 官方配置 schema 里的数字字段（v1 与 legacy 的 `int` / `int64`，包括
+/// `types.PortsRange`、插件选项里的整数字段）全部是整数；没有任何 float
+/// 字段。因此这里可以统一按"整值 float → integer"归一，不必逐字段维护
+/// 白名单。`7000.5` 这种非整值保留为 `Float`，后面 serde 仍报
+/// `invalid type: floating point`（官方报 `cannot unmarshal number ... into int`，
+/// 两者都归到"类型/范围"错误桶）。
+///
+/// 注意：调用点必须在 `normalize_*` 的最前面 —— 一些 normalize 逻辑
+/// （如 `port_text`、`maxRetriesAnHour` 的整数检查）也会看值类型，先折成
+/// 整数才能和 serde 看到的一致。
+fn normalize_integral_floats(value: &mut Value) {
+    match value {
+        Value::Float(f) => {
+            // `i64::MAX as f64` 恰是 2^63（向上取整），不能用于闭区间上限；
+            // 用 `< 2^63` 保证 `as i64` 不饱和。下界 `i64::MIN as f64` 是
+            // 精确的 -2^63，可以取到。
+            const I64_UPPER_EXCLUSIVE: f64 = 9_223_372_036_854_775_808.0;
+            if f.is_finite()
+                && f.fract() == 0.0
+                && *f >= i64::MIN as f64
+                && *f < I64_UPPER_EXCLUSIVE
+            {
+                *value = Value::Integer(*f as i64);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                normalize_integral_floats(item);
+            }
+        }
+        Value::Table(table) => {
+            for (_, item) in table.iter_mut() {
+                normalize_integral_floats(item);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// 把一份客户端配置的键名从 frp 风格规范化成 NFrp 风格（原地修改）。
-pub fn normalize_client(root: &mut toml::Value) -> Result<()> {
+///
+/// `integral_floats_allowed`：TOML / YAML 解码路径为 `true`（整值 float 经
+/// 官方 `json.Marshal` 会变成整数），JSON 直解路径为 `false`（见
+/// [`normalize_integral_floats`] 的格式说明）。
+pub fn normalize_client(root: &mut toml::Value, integral_floats_allowed: bool) -> Result<()> {
     // 先折叠所有已知键的大小写：官方 Go 解码按 `strings.EqualFold` 匹配字段，
     // `[[Proxies]]` / `Name` / `UDPPacketSize` 都是合法写法。
     canonicalize_config_keys(root);
+    // TOML / YAML 走 map → json.Marshal，整值 float（`7000.0`）变成 JSON
+    // 整数，能进 Go int 字段；先折算成 Integer，后面的 normalize / serde
+    // 才能按官方语义接收。JSON 直解路径**不能**折算（官方 Go 报 cannot
+    // unmarshal number 7000.0 into int）。
+    if integral_floats_allowed {
+        normalize_integral_floats(root);
+    }
     let Some(t) = root.as_table_mut() else {
         return Ok(());
     };
@@ -1508,7 +1598,9 @@ pub fn normalize_client(root: &mut toml::Value) -> Result<()> {
     // `disablePrintColor` 只在 `[log]` 里。同样搬完即删、未知键报错。
     normalize_log_table(t, "client")?;
 
-    for_each_record(root, "proxies", normalize_proxy_record)?;
+    for_each_record(root, "proxies", |t, i| {
+        normalize_proxy_record(t, i, integral_floats_allowed)
+    })?;
     for_each_record(root, "visitors", normalize_visitor_record)?;
     Ok(())
 }
@@ -1561,8 +1653,13 @@ const SERVER_TOP: Renames = &[
 ];
 
 /// 把一份服务端配置的键名从 frp 风格规范化成 NFrp 风格（原地修改）。
-pub fn normalize_server(root: &mut toml::Value) -> Result<()> {
+///
+/// `integral_floats_allowed` 语义同 [`normalize_client`]。
+pub fn normalize_server(root: &mut toml::Value, integral_floats_allowed: bool) -> Result<()> {
     canonicalize_config_keys(root);
+    if integral_floats_allowed {
+        normalize_integral_floats(root);
+    }
     let Some(t) = root.as_table_mut() else {
         return Ok(());
     };

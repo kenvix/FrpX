@@ -13,33 +13,38 @@
 ```bash
 cargo fmt --all -- --check                 # 格式
 cargo clippy --workspace --all-targets -- -D warnings   # 静态检查，当前 0 告警
-cargo test --workspace                     # 2531 个测试通过
+cargo test --workspace                     # 2717 个测试通过
 ```
 
 三项全绿才算过。CI 上跑的是同一组命令，参数一致，不存在"本地过了 CI 不过"。
 
 ---
 
-## 二、测试分布（v0.7.11，Round 27 实测）
+## 二、测试分布（v0.7.11，Round 28 实测）
 
 `cargo test --workspace` 实测输出：
 
 | 目标 | 通过 | 忽略 |
 |---|---|---|
-| `nfrp-client` 单元测试 | 435 |  |
+| `nfrp-client` 单元测试 | 483 |  |
 | `nfrp-client` 开机自启端到端（真进程） | 2 |  |
+| `nfrp-client` 管理 API/资产/stop 契约 | 3 |  |
 | `nfrp-client` HTTP Upgrade 传输端到端 | 1 |  |
+| `nfrp-client` KCP 默认 TLS 互操作 | 3 |  |
 | `nfrp-client` 官方 frps WebSocket 互操作 | 1 |  |
 | `nfrp-client` OIDC tokenSource | 4 |  |
 | `nfrp-client` proxyURL 环境变量回落 | 1 |  |
 | `nfrp-client` reload 证书刷新端到端 | 1 |  |
+| `nfrp-client` 官方 store 兼容互操作 | 1 |  |
 | `nfrp-client` tokenSource exec 大管道排空 | 2 |  |
 | `nfrp-client` verify 官方配置校验 | 2 |  |
 | `nfrp-client` Windows 调试栈溢出端到端 | 1 |  |
 | `nfrp-client` verify tokenSource/TokenSourceExec | 4 |  |
 | `nfrp-client` WebSocket→TLS 顺序官方互操作 | 2 |  |
-| `nfrp-common` 单元测试（lib） | 1025 | 5（3 Wintun 真机 + 2 手动微基准） |
+| `nfrp-common` 单元测试（lib） | 1074 | 5（3 Wintun 真机 + 2 手动微基准） |
 | `nfrp-common` strict CLI 配置校验 | 7 |  |
+| `nfrp-common` 整数型浮点配置 | 7 |  |
+| `nfrp-common` serverPort 越界/负值配置 | 3 |  |
 | `nfrp-common` HTTP relay 分配回归 | 1 |  |
 | `nfrp-common` HTTP Upgrade 配置/握手 | 9 |  |
 | `nfrp-common` kcp-go FEC 编解码 golden | 8 |  |
@@ -55,30 +60,37 @@ cargo test --workspace                     # 2531 个测试通过
 | `nfrp-common` QUIC transport 选项 | 4 |  |
 | `nfrp-common` TLS P-521 | 5 |  |
 | `nfrp-common` scoped IPv6 TLS | 1 |  |
-| `nfrp-common` 负 keepalive 配置 | 2 |  |
+| `nfrp-common` QUIC `tls.enable=false` 选项 | 2 |  |
+| `nfrp-common` 负 keepalive 配置 | 3 |  |
 | `nfrp-common` VNet frame cursor | 1 |  |
+| `nfrp-common` VirtualNet IPv6 配置 | 4 |  |
 | `nfrp-common` Round 25 流截断区回归 | 3 |  |
-| `nfrp-server` 单元测试（lib） | 777 | 1（手动微基准） |
-| `nfrp-server` 单元测试（bin） | 46 |  |
+| `nfrp-server` 单元测试（lib） | 822 | 1（手动微基准） |
+| `nfrp-server` 单元测试（bin） | 47 |  |
+| `nfrp-server` Round 28 admin API 字段/时间/编码 | 1 |  |
+| `nfrp-server` CLI 退出码/持久参数 | 4 |  |
 | `nfrp-server` tokenSource 检查 | 3 |  |
-| `nfrp-server` 端到端集成测试（含 HTTP.sys 用例） | 63 |  |
+| `nfrp-server` 端到端集成测试（含 HTTP.sys 用例） | 67 |  |
 | `nfrp-server` webServer/metricsServer HTTP.sys offload | 7 |  |
 | `nfrp-server` HTTP.sys 优雅 drain | 2 |  |
 | `nfrp-server` HTTP Upgrade 传输端到端 | 2 |  |
 | `nfrp-server` HTTP.sys FFI 真实队列/101/URL 绑定 | 8 |  |
+| `nfrp-server` KCP TLS 顺序与明文回退 | 3 |  |
 | `nfrp-server` metricsServer Host 闸门 | 2 |  |
 | `nfrp-server` 访客长名拒绝 | 4 |  |
 | `nfrp-server` NLink 端到端 | 22 |  |
 | `nfrp-server` QUIC 握手超时 | 1 |  |
 | `nfrp-server` QUIC 并发流上限 | 2 |  |
+| `nfrp-server` pprof/assetsDir 契约矩阵 | 1 |  |
 | `nfrp-server` 热重载需重启字段回归 | 4 |  |
 | `nfrp-server` 热重载 CLI token 回归 | 5 |  |
 | `nfrp-server` 热重载 tokenSource 回归 | 4 |  |
-| `nfrp-server` vhost absolute-form parity | 7 |  |
+| `nfrp-server` 优雅关闭在途连接 drain | 5 |  |
+| `nfrp-server` vhost absolute-form parity | 8 |  |
 | `nfrp-server` WebSocket→TLS 顺序 | 2 |  |
 | 文档测试（common） | 2 | 5 |
 | 文档测试（server） | 0 | 5 |
-| **合计** | **2531** | **16**（Windows）/ **13**（Linux） |
+| **合计** | **2717** | **16**（Windows）/ **13**（Linux） |
 
 <!-- test-ignored: windows=16 linux=13 -->
 

@@ -139,6 +139,7 @@ Windows 上 frps 默认用内核 **HTTP.sys** 承载高流量 HTTP 面：
 
 - vhost HTTP / HTTPS（`vhostHTTPPort` / `vhostHTTPSPort`；由 HTTP.sys 终止 TLS，再按普通 `http` vhost 路由）
 - `websocket` / `wss` 与 `http-upgrade` / `http-upgrade-tls` 传输，**前提是客户端连到 HTTP.sys URL 前缀**（通常是 `vhostHTTPPort` / `vhostHTTPSPort`，或显式 `httpUrlPrefixes` / `httpsUrlPrefixes`），含自定义路径及 `Upgrade: frp` / `Upgrade: websocket` 两种令牌；客户端仍连裸 `bindPort` 时走原有 raw 主监听
+  在 `https://` 前缀上 HTTP.sys 先终止 TLS，因此应使用 `wss`（或 `http-upgrade-tls`）；明文 `websocket` / `http-upgrade` 只匹配 `http://` 前缀。
 - 纯 HTTP 的 `webServer`（面板/API/pprof）与 `metricsServer`；配了 `webServer.tls` / `metricsServer.tls` 的管理监听仍走 raw rustls（HTTP.sys 不会加载 `certFile` / `keyFile`）
 
 ```toml
@@ -157,7 +158,7 @@ httpsUrlPrefixes = ["https://+:443/"] # 可选；需要已有 HTTP.sys SSL 证�
   ```
   NFrp 不写 Windows 证书存储 / Root store。
 - URL ACL / 证书 / 绑定失败会打 warning，并在该端口存在 raw vhost/管理监听时回退 raw；只存在于显式 `httpUrlPrefixes` 的端口没有 raw 回退。非管理员在 Windows 上若未加 URL ACL 不能绑通配 `+`，因此常见非管理员方案是显式回环前缀。`enable = false` 可完全关闭；非 Windows 平台静默忽略此段。
-- 已知 HTTP.sys 限制：除 `100` / `101` 外的 interim response（如 `103 Early Hints`）会被丢弃；不支持 HTTP/2 WebSocket（RFC 8441，走 HTTP/1.1 Upgrade）；vhost HTTP `CONNECT` 的 authority-form 会被 HTTP.sys 在进入应用前拒绝，origin-form 虽进 handler 但无法承载隧道（桥回 501；需要 raw CONNECT 请关闭 offload）；chunked 请求的 trailers 不转发（响应 trailers 保留）；`Host` 末尾带点会被 HTTP.sys 自己回 400；HTTP.sys 前缀上的 WS/http-upgrade 精确路径会遮蔽同路径的 `http` 路由（带 query 或非 GET 仍走 vhost）。纯 HTTP 管理监听在无 body 且无 `Content-Length` 的 `POST` 上会由 HTTP.sys 回 411（请带 `Content-Length: 0`；官方 curl 示例可能省略）。`vhostHTTPSPort` 被接管后 TLS 在 HTTP.sys 终止，该端口上的 `https` SNI 透传代理不再生效，且绑定证书必须覆盖所有 vhost 域名。`vhostHTTPPort == bindPort`（主端口复用）继续走 raw。正常 Ctrl+C 关闭会对在途 HTTP.sys 请求最多 drain 5 秒再强制关闭（启动早期错误仍立即取消）。
+- 已知 HTTP.sys 限制：除 `100` / `101` 外的 interim response（如 `103 Early Hints`）会被丢弃；HTTP.sys 不支持 HTTP/2 WebSocket（RFC 8441，走 HTTP/1.1 Upgrade；raw h2c 支持）；vhost HTTP `CONNECT` 的 authority-form 会被 HTTP.sys 在进入应用前拒绝，origin-form 虽进 handler 但无法承载隧道（桥回 501；需要 raw CONNECT 请关闭 offload）；chunked 请求的 trailers 不转发（响应 trailers 保留）；`Host` 末尾带点会被 HTTP.sys 自己回 400；HTTP.sys 前缀上的 WS/http-upgrade 精确路径会遮蔽同路径的 `http` 路由（带 query 或非 GET 仍走 vhost）。纯 HTTP 管理监听在无 body 且无 `Content-Length` 的 `POST` 上会由 HTTP.sys 回 411（请带 `Content-Length: 0`；官方 curl 示例可能省略）。`vhostHTTPSPort` 被接管后 TLS 在 HTTP.sys 终止，该端口上的 `https` SNI 透传代理不再生效，且绑定证书必须覆盖所有 vhost 域名。`vhostHTTPPort == bindPort`（主端口复用）继续走 raw。正常 Ctrl+C 关闭会对在途 HTTP.sys 请求最多 drain 5 秒再强制关闭（启动早期错误仍立即取消）。
 
 ### 客户端插件
 
@@ -196,10 +197,7 @@ httpsUrlPrefixes = ["https://+:443/"] # 可选；需要已有 HTTP.sys SSL 证�
 - 面板可直接增删代理、踢掉客户端，无需改配置重启
 - Dashboard API v2（`/api/v2/*`）：统一错误信封 + 分页 + 稳定排序；v1 接口行为不变
 - 客户端本地 Web UI / API（`[webServer] port = 7400`）：查看隧道 / 连接 / 流量，并可增删代理
-- CPU profile：`pprofEnable = true` 后，服务端面板与客户端本地 Web 都提供
-  `GET /debug/pprof/profile?seconds=N`（默认 10 秒、上限 60 秒）；仅 64 位 Unix
-  返回 protobuf，Windows / Android / 32 位 ARM / MIPS 明确 501（Rust `pprof`
-  依赖 perf signal / `ucontext_t`，且 `Profiler::is_blocklisted` 在 32 位目标上未定义）
+- CPU profile：`pprofEnable = true` 后，服务端面板与客户端本地 Web 都提供 Go 兼容的 `/debug/pprof/*` 端点：`profile` 默认 **30 秒**、无 60 秒上限；64 位 Unix x86_64/aarch64 原生采样，其他平台（含 Windows）返回结构合法的合成 pprof（200）；`trace` 明确 501；`heap` / `allocs` / `goroutine` / `block` / `mutex` / `threadcreate` 返回合法合成 pprof。`webServer` 的 pprof 匿名免鉴权，`metricsServer` 的 pprof 需其 Basic Auth。
 - SSH 隧道网关（`sshTunnelGateway`）：服务端内嵌 SSH 服务器，OpenSSH 的
   `ssh -R` 可直接注册 `tcp` / `http` / `https` / `tcpmux` / `stcp` 代理，
   数据面复用普通工作连接；`authorizedKeysFile` 非空时只接受文件内公钥，
@@ -266,7 +264,7 @@ quic = true
 
 ### 工程质量
 
-2531 个自动化测试，含真实 QUIC 栈握手、端到端集成、官方抓包密文解密回归；
+2717 个自动化测试，含真实 QUIC 栈握手、端到端集成、官方抓包密文解密回归；
 `cargo audit` 0 条漏洞、1 条允许的 unmaintained 警告（chrono 0.4.45，上游无修复
 版本，详见 QUALITY.md）；CI 发布产物附 `SHA256SUMS`、CycloneDX SBOM 和逐文件的
 cosign keyless `.bundle` 签名（可选的 `release.py` Ed25519 签名为手动/遗留路径）。
@@ -388,7 +386,7 @@ NFrp 可运行在官方 frp 的任一侧，双向实测通过：
 |---|---|---|
 | 面板绑非回环地址且无 `dashboard_user` | 拒绝启动 | 配凭据 / 改 `bind_addr = "127.0.0.1"` / 显式写 `allow_insecure_dashboard = true` |
 | 客户端 `[webServer]` 绑非回环且无凭据 | 拒绝启动 | 逃生开关 `allowInsecureRemote = true` |
-| 本地界面写接口 | 需要 `X-Nfrp-Client: 1` 头 | 调写接口的脚本要加上 |
+| 本地界面写接口 | 浏览器来源的请求需要 `X-Nfrp-Client: 1`；无浏览器头的 Basic Auth 官方 CLI/SDK 可省略 | 浏览器 / JS 调用加该头；官方 CLI/SDK 可不加 |
 | 空 token 且**显式**绑对外地址 | 拒绝启动 | 配 token / 绑回环 / 显式写 `allow_insecure_no_auth = true` |
 | `[acl]` 段拼错的键名 | 现在会报错（原先静默失效） | 检查拼写 |
 
@@ -447,13 +445,27 @@ NFrp 可运行在官方 frp 的任一侧，双向实测通过：
 - **UDP 代理的回写目标受限**（v0.5.6 起）：服务端只向"最近真的给该端口发过包的访客 IP"回写 UDP 报文。这是防 frps 被当成 UDP 反射跳板 —— 正常客户端本来就只回写给刚收到包的地址，**不会感知**。
 - 示例配置里默认**不包含**任何代理，需要什么自己打开对应的注释段。示例不再默认暴露 SSH。
 
+## Round 28 官方对齐说明（frp v0.72.1）
+
+Round 28 补齐了 HTTP、管理 API、配置数字、OIDC、VirtualNet 与插件的剩余差异；以下行为均有测试覆盖，例外会注明。
+
+- **明文 HTTP/2（h2c）**：raw vhost 监听器（以及主端口上的 raw HTTP vhost mux）支持 prior-knowledge `PRI * HTTP/2.0...`，与 HTTP/1.1 共用端口。限制沿用 Go HTTP/2 默认值：250 条并发流、64 KiB 头部列表、10 秒握手。`Upgrade: h2c` 未实现（与官方一致）；h2 `CONNECT` 与 RFC 8441 WebSocket 是 NFrp 超集（官方 frps 分别回 500 / PROTOCOL_ERROR）。HTTP.sys 只支持 TLS 上的 HTTP/2，且 Windows 默认接管 `vhostHTTPPort`；需要 h2c 请设 `[httpSys] enable = false` 或使用 raw 端口。
+- **HTTP.sys**：`https://` 前缀先终止 TLS，因此只匹配 `wss` / `http-upgrade-tls`；明文 `websocket` / `http-upgrade` 只匹配 `http://` 前缀。完整读完的定长与 chunked POST/PUT 现在可以保持 keep-alive；非法上游响应头/分帧 fail closed；无 body 且无 `Content-Length` 的 POST 仍由 HTTP.sys 回 411（请发 `Content-Length: 0`）。自动 HTTPS 接管要求 SSL 绑定覆盖所有推导前缀 host。Ctrl+C 对在途 raw TCP/vhost 与 HTTP.sys 请求最多排空 5 秒（best-effort；官方 frp 不排空）；yamux 的关闭竞态仍未解决。
+- **vhost HTTP 对齐**：`X-Forwarded-For` 追加对端地址；`X-Forwarded-Host` / `X-Forwarded-Proto` 用原始 Host/scheme 覆盖；删除 `Forwarded`；`X-Real-IP` 仅在客户端自带时转发（不再自动添加）。`hostHeaderRewrite` 在取完 `X-Forwarded-Host` 后才改 `Host`。`OPTIONS *` 在路由/鉴权之前回 200。401/407 使用 realm `Restricted`、与 Go 一致的文本 body，并可复用 keep-alive。自动 gzip 协商/解压遵循 Go（HEAD/Range 不自动加 `Accept-Encoding`）；响应状态行版本归一到请求的 HTTP/1.0 或 1.1；响应 CL+TE 被接受（以 TE 为准并删 CL）、相同重复 CL 合并、204/304 抑制 CL；请求侧 CL+TE 仍严格校验。
+- **pprof 与静态资源**：`/debug/pprof/profile` 默认 30 秒、无 60 秒上限。`profile` 在 64 位 Unix x86_64/aarch64 使用原生采样，其他平台（含 Windows）返回结构合法的合成 pprof（200）；`trace` 诚实回 501。`heap` / `allocs` / `goroutine` / `block` / `mutex` / `threadcreate` 返回合法合成 pprof。`webServer` 的 pprof 匿名可访问；`metricsServer` 的 pprof 需要其 Basic Auth。服务端与客户端 `webServer` 的 `assetsDir` 采用官方布局（`/` → 301 `/static/`，静态文件位于 `/static/*`），仅接受 GET（HEAD 回 405），并防目录穿越/符号链接；不存在为 404。
+- **客户端管理 API 与 CLI**：`GET /api/status` 默认返回官方 `{proxyType: [...]}` map；NFrp 富状态通过 `?format=nfrp` 获取。浏览器来源的写操作仍要求回环 `Origin` 和 `X-Nfrp-Client: 1`；无浏览器头的 Basic Auth 官方 CLI/SDK 可省略该头。`status` / `stop` / `reload` 的 `--api-timeout` 接受 Go duration。用法错误退出码为 1，`--help` / `-v` 为 0；`nfrp-client nathole` 打印 help 并退出 0。本地 Web 并发连接 128、整请求读取超时 10 秒。`[store]` 文件改为官方 frpc JSON（`proxies` + `visitors`，camelCase `localIP` / `localPort`），迁移/重写前生成 `.bak`；支持 `/api/store/proxies*` 与 `/api/store/visitors*`。
+- **配置数字**：Go `int64` 字段在解析/verify 阶段接受负数并保留官方运行期语义（QUIC 字段同理）；`7000.0` / `1e3` 等整值浮点数可接受，`7000.5` 仍拒绝。`serverPort` 为 `int64`：`-1`、`65536` 等可通过 verify、拨号时才报错；`0` 折算成 7000。`remotePort` 仍是提前校验的 `u16`（`-1` 在解析/verify 阶段拒绝）。`nfrp-server verify` 不带 `-c` 时打印 “the configuration file is not specified” 并退出 0；`verify -c` 忽略多余配置 flag，与官方一致。
+- **OIDC**：Windows 信任库同时读取 CurrentUser ROOT 与 LocalMachine ROOT，`useSystemCa` 复用同一加载器。OIDC 下 `trustedCaFile` 替换系统根（官方语义）。官方 frpc 的 OIDC 客户端保留它自己的代理线上名（不注入 subject 前缀）；NFrp 客户端仍使用 subject 命名空间。Round 27 的 JWKS 刷新/信任行为不变。
+- **VirtualNet**：同时支持 IPv4 / IPv6（`virtualNet.address = "fd00::2/64"`、`[vnet] network = "fd00::/64"`）；IPv6 低地址优先分配、网关 `::1`、应答 ICMPv6 echo 与 Neighbor Discovery（无广播）。Windows Wintun 适配器名改为唯一的 `nfrp-<pid>-<seq>-<rand>`。`virtual_net` 访客插件由原生 VirtualNet 经 `vnet_port` 承载，不再走 stcp。NFrp 原生 VirtualNet 的**控制面与官方不互通**（帧格式相同、控制通道不同），两端必须都是 NFrp。
+- **插件与传输**：`https2http` / `https2https` 默认入站 ALPN 为 `h2` + `http/1.1`；`enableHTTP2 = false` 只提供 `http/1.1`；SNI 与 Host 不一致回 421。`static_file` 对齐官方前缀/仅 GET 语义，并支持 Range、If-Modified-Since 与 404；`http_proxy` 为 HTTP/1.1（支持 CONNECT）。KCP 现在发送 kcp-go 的 10+3 Reed-Solomon FEC，并在默认 `tls.enable=true` 下套 TLS + `0x17` 首字节，可与官方互通。QUIC 在 `tls.enable=false` 时忽略 CA/证书/`useSystemCa`，使用 insecure-skip-verify 且不带客户端证书（QUIC 本身仍加密）。
+
 ## 质量保障
 
 <!-- test-ignored: windows=16 linux=13 -->
 ```bash
 cargo fmt --all -- --check                              # 格式
 cargo clippy --workspace --all-targets -- -D warnings   # 静态检查，0 告警
-cargo test --workspace                                  # 2531 通过 / 0 失败 / 16 ignored（Windows）/ 13（Linux）
+cargo test --workspace                                  # 2717 通过 / 0 失败 / 16 ignored（Windows）/ 13（Linux）
 ```
 
 ignored 数按平台不同：Windows 16 条（3 条需要管理员权限与 `wintun.dll` 的
@@ -519,8 +531,13 @@ docker run --rm -p 17000:17000 -p 17002:17002/udp \
   **Windows 用 Wintun**（v0.6.6 起支持，需管理员权限 + 自行下载 `wintun.dll`；
   仓库含 `#[ignore]` 的真机网卡和双向 ping 数据面测试，需管理员权限手动执行；
   非管理员会话已验证缺 DLL / 拒绝访问的错误路径，但本轮没有重跑真机数据面）；
-  macOS 未实现，配置了会明确报错而不是静默失败
-- 与官方 frp **v0.72.1** 的配置字段对齐情况（完整字段/行为矩阵见 [run/ROUND24-FEATURE-MATRIX.md](run/ROUND24-FEATURE-MATRIX.md)）：
+  macOS 未实现，配置了会明确报错而不是静默失败。IPv4 / IPv6 均支持
+  （`virtualNet.address = "fd00::2/64"`、`[vnet] network = "fd00::/64"`；IPv6 网关
+  `::1`、应答 ICMPv6 echo 与 Neighbor Discovery）；Windows 适配器名改为唯一的
+  `nfrp-<pid>-<seq>-<rand>`。`virtual_net` 访客插件由原生 VirtualNet 经 `vnet_port`
+  承载，不是 stcp。NFrp 的 VirtualNet 控制面与官方 frp **不互通**（帧格式相同、
+  控制通道不同），两端必须都是 NFrp。
+- 与官方 frp **v0.72.1** 的配置字段对齐情况（Round 24 快照：[run/ROUND24-FEATURE-MATRIX.md](run/ROUND24-FEATURE-MATRIX.md)；之后的差异见上方 Round 28 说明）：
 
   **v0.72.1 新增**：`metricsServer`（frps/frpc）、`transport.tls.useSystemCa`（系统根证书，可与 `trustedCaFile` 组合）、`transport.wireProtocol = "v2"`、`virtualNet` 与 `virtual_net` 访客插件、`featureGates`。
 
@@ -532,8 +549,8 @@ docker run --rm -p 17000:17000 -p 17002:17002/udp \
   流实现，单测/内存双端通过；未做官方 frpc 组合 e2e）、
   `proxyURL`（HTTP CONNECT / SOCKS5 出站代理）、
   `dnsServer`（A/AAAA 查询走自定义 UDP DNS）、`natHoleStunServer`（RFC 5389
-  探测公网映射）、`pprofEnable`（仅 64 位 Unix CPU profile，Windows / Android / 32 位 ARM / MIPS 明确 501）、
-  `assetsDir`（面板静态资源目录）、`natholeAnalysisDataReserveHours`
+  探测公网映射）、`pprofEnable`（Go 兼容 pprof；默认 30 秒；Windows 等非原生平台返回合法合成 pprof，trace 501）、
+  `assetsDir`（官方 `/static/` 布局，仅 GET）、`natholeAnalysisDataReserveHours`
   （NatHole 分析记录保留期，0 = 不保留）、`httpPlugins`（服务端登录/代理/
   工作连接回调）、`sshTunnelGateway`（OpenSSH `ssh -R` 隧道网关）。
 

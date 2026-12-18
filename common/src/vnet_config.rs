@@ -5,8 +5,13 @@
 //! 仍要能解析 `[virtualNet]` / `[vnet]` 并在启动 / `--check` 时明确拒绝
 //! "配置了 VirtualNet 但未编译支持"，而不是把键静默丢掉。
 //! 真正的运行时（TUN / 转发 / 地址池）仍在 `crate::vnet`（feature = "vnet"）。
+//!
+//! 地址 / 网段同时支持 IPv4 与 IPv6（官方 v0.72.1 的 `virtualNet.address` 会
+//! 原样交给 `net.ParseCIDR` / `netlink.AddrAdd`，`fd00::2/64` 同样可用）：
+//! 网段是 IPv4 还是 IPv6 由地址本身决定；地址族不匹配会被显式拒绝，绝不把
+//! IPv6 地址当成 IPv4 解析出一串垃圾地址。
 
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use serde::{Deserialize, Serialize};
 
@@ -30,10 +35,12 @@ pub const DEFAULT_VNET_SERVER_PORT: u16 = 7003;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct VirtualNetConfig {
-    /// 本机在虚拟网络里的地址，形如 `100.64.0.2`（或带前缀 `100.64.0.2/24`）。
+    /// 本机在虚拟网络里的地址，形如 `100.64.0.2` / `100.64.0.2/24`，
+    /// 或 IPv6 的 `fd00::2` / `fd00::2/64`。
     /// 留空且 `autoAssign = true` 时由服务端分配。
     pub address: String,
     /// 服务端在虚拟网络里的地址（客户端把非本网段流量发给它）。
+    /// 可为 IPv4 或 IPv6；留空时服务端取网段里第一个可用地址。
     pub gateway: String,
     /// 由服务端自动分配地址。
     ///
@@ -45,7 +52,7 @@ pub struct VirtualNetConfig {
     /// 一台服务端可以同时承载多个互不相干的虚拟网络。
     #[serde(default = "default_network")]
     pub network: String,
-    /// 虚拟网段（服务端用它分配地址），形如 `100.64.0.0/24`。
+    /// 虚拟网段（服务端用它分配地址），形如 `100.64.0.0/24` 或 `fd00::/64`。
     pub subnet: String,
     /// MTU。默认 1400：隧道本身有开销，取小了比被分片强。
     #[serde(default = "default_mtu")]
@@ -87,6 +94,40 @@ impl Default for VirtualNetConfig {
     }
 }
 
+/// 解析 IPv4 / IPv6 的 `ip` 或 `ip/prefix` 形式。
+///
+/// 前缀可省略：IPv4 沿用历史默认 `/24`，IPv6 默认 `/64`（IPv6 单段网卡地址的
+/// 常规前缀）。IPv4 前缀上限 32、IPv6 上限 128，越界立即报错。
+///
+/// `virtualNet.address` 的官方写法是带前缀的 CIDR（如 `fd00::2/64`），而
+/// NFrp 历史配置允许不带前缀；两者在这里统一处理。注意只解析**主机地址**，
+/// 不会把主机位清零 —— 清零（取网络号）是 [`Subnet::parse`] 的职责。
+pub fn parse_ip_spec(s: &str) -> anyhow::Result<(IpAddr, u8)> {
+    let s = s.trim();
+    let (addr_part, prefix_part) = match s.split_once('/') {
+        Some((a, b)) => (a.trim(), Some(b.trim())),
+        None => (s, None),
+    };
+    if addr_part.is_empty() {
+        anyhow::bail!("IP 地址为空");
+    }
+    let ip: IpAddr = addr_part
+        .parse()
+        .map_err(|_| anyhow::anyhow!("IP 地址非法：{addr_part:?}（要 IPv4 或 IPv6）"))?;
+    let default_prefix = if ip.is_ipv4() { 24 } else { 64 };
+    let prefix: u8 = match prefix_part {
+        Some(p) => p
+            .parse()
+            .map_err(|_| anyhow::anyhow!("前缀长度非法：{p:?}"))?,
+        None => default_prefix,
+    };
+    let max = if ip.is_ipv4() { 32 } else { 128 };
+    if prefix > max {
+        anyhow::bail!("前缀长度 {prefix} 超过 {max}");
+    }
+    Ok((ip, prefix))
+}
+
 impl VirtualNetConfig {
     /// 是否要用虚拟网络：写了地址、或者要求自动分配。
     pub fn is_enabled(&self) -> bool {
@@ -112,28 +153,56 @@ impl VirtualNetConfig {
         }
     }
 
-    /// 校验：地址 / 网段格式、是否指明网关都检查一遍。
+    /// 校验：地址 / 网段 / 网关格式、地址族是否一致都检查一遍。
+    ///
+    /// 地址与网关允许 IPv4 / IPv6；同一份配置里的地址、网段、网关必须是同一
+    /// 地址族（否则登录时服务端必然因"不在网段内"拒绝，提前说清楚更好）。
     pub fn validate(&self) -> anyhow::Result<()> {
         if !self.is_enabled() {
             return Ok(());
         }
+        let subnet = if self.subnet.trim().is_empty() {
+            None
+        } else {
+            Some(Subnet::parse(&self.subnet)?)
+        };
+
         if !self.address.trim().is_empty() {
-            // 允许 `100.64.0.2` 与 `100.64.0.2/24` 两种写法
-            let bare = self.address.split('/').next().unwrap_or("").trim();
-            bare.parse::<Ipv4Addr>().map_err(|_| {
-                anyhow::anyhow!(
-                    "virtualNet.address 非法（要 IPv4，形如 100.64.0.2）：{}",
-                    self.address
-                )
-            })?;
+            let (addr, _prefix) = parse_ip_spec(&self.address)
+                .map_err(|e| anyhow::anyhow!("virtualNet.address 非法（要 IPv4 或 IPv6）：{e}"))?;
+            if let Some(subnet) = subnet {
+                if addr.is_ipv4() != subnet.is_v4() {
+                    anyhow::bail!(
+                        "virtualNet.address {addr} 与 subnet {subnet} 地址族不一致（一个 IPv4 一个 IPv6）"
+                    );
+                }
+            }
         } else if self.subnet.trim().is_empty() {
             // 自动分配但服务端也没配网段，等登录时会失败；这里提前说清楚
             // 比让用户对着"连上了但 ping 不通"发呆强。
             tracing::debug!("virtualNet.autoAssign 已开但本地没写 subnet，地址由服务端下发");
         }
-        if !self.subnet.trim().is_empty() {
-            Subnet::parse(&self.subnet)?;
+
+        if !self.gateway.trim().is_empty() {
+            let (gw, _prefix) = parse_ip_spec(&self.gateway)
+                .map_err(|e| anyhow::anyhow!("virtualNet.gateway 非法（要 IPv4 或 IPv6）：{e}"))?;
+            if let Some(subnet) = subnet {
+                if gw.is_ipv4() != subnet.is_v4() {
+                    anyhow::bail!(
+                        "virtualNet.gateway {gw} 与 subnet {subnet} 地址族不一致（一个 IPv4 一个 IPv6）"
+                    );
+                }
+                if !subnet.contains(gw) {
+                    anyhow::bail!("virtualNet.gateway {gw} 不在网段 {subnet} 里");
+                }
+                if !subnet.is_host(gw) {
+                    anyhow::bail!(
+                        "virtualNet.gateway {gw} 必须是 {subnet} 内的可用主机地址（不能是网络号或广播地址）"
+                    );
+                }
+            }
         }
+
         if self.mtu < 576 || self.mtu > 65535 {
             anyhow::bail!("virtualNet.mtu 应在 576..=65535，收到 {}", self.mtu);
         }
@@ -145,86 +214,141 @@ impl VirtualNetConfig {
 // 网段与地址池
 // ---------------------------------------------------------------------------
 
-/// 一个 IPv4 网段。
+/// 一个 IPv4 或 IPv6 网段。
+///
+/// 地址族由构造时的地址决定；`contains` / `nth` 不会跨地址族匹配。
+/// IPv6 没有广播地址：`is_host` 只排除网络号（子网路由器任播地址），
+/// 最后一个地址仍可分配给主机。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Subnet {
-    net: u32,
+    net: IpAddr,
     prefix: u8,
 }
 
+fn mask_v4(prefix: u8) -> u32 {
+    if prefix == 0 {
+        0
+    } else {
+        u32::MAX << (32 - u32::from(prefix))
+    }
+}
+
+fn mask_v6(prefix: u8) -> u128 {
+    if prefix == 0 {
+        0
+    } else {
+        u128::MAX << (128 - u32::from(prefix))
+    }
+}
+
 impl Subnet {
-    /// 解析 `100.64.0.0/24`；不写 `/` 时按 `/24` 处理（够用且符合直觉）。
+    /// 解析 `100.64.0.0/24` 或 `fd00::/64`；不写 `/` 时 IPv4 按 `/24`、
+    /// IPv6 按 `/64` 处理（够用且符合直觉）。主机位会按前缀清零。
     pub fn parse(s: &str) -> anyhow::Result<Self> {
-        let s = s.trim();
-        let (addr_part, prefix_part) = match s.split_once('/') {
-            Some((a, b)) => (a, Some(b)),
-            None => (s, None),
+        let (ip, prefix) =
+            parse_ip_spec(s).map_err(|e| anyhow::anyhow!("虚拟网段 {:?} 非法：{e}", s.trim()))?;
+        let net = match ip {
+            IpAddr::V4(v4) => IpAddr::V4(Ipv4Addr::from(u32::from(v4) & mask_v4(prefix))),
+            IpAddr::V6(v6) => IpAddr::V6(Ipv6Addr::from(u128::from(v6) & mask_v6(prefix))),
         };
-        let addr: Ipv4Addr = addr_part
-            .trim()
-            .parse()
-            .map_err(|_| anyhow::anyhow!("虚拟网段地址非法：{addr_part:?}"))?;
-        let prefix: u8 = match prefix_part {
-            Some(p) => p
-                .trim()
-                .parse()
-                .map_err(|_| anyhow::anyhow!("虚拟网段前缀长度非法：{p:?}"))?,
-            None => 24,
-        };
-        if prefix > 32 {
-            anyhow::bail!("虚拟网段前缀长度 {prefix} 超过 32");
-        }
-        let raw = u32::from(addr);
-        let mask = if prefix == 0 {
-            0u32
-        } else {
-            u32::MAX << (32 - u32::from(prefix))
-        };
-        Ok(Self {
-            net: raw & mask,
-            prefix,
-        })
+        Ok(Self { net, prefix })
     }
 
     pub fn prefix(&self) -> u8 {
         self.prefix
     }
 
-    /// 网段里可用的地址总数（含网络号与广播地址）。
-    pub fn size(&self) -> u64 {
-        1u64 << (32 - u32::from(self.prefix))
+    /// 是否是 IPv4 网段。
+    pub fn is_v4(&self) -> bool {
+        self.net.is_ipv4()
     }
-    pub fn contains(&self, ip: Ipv4Addr) -> bool {
-        let mask = if self.prefix == 0 {
-            0u32
-        } else {
-            u32::MAX << (32 - u32::from(self.prefix))
-        };
-        (u32::from(ip) & mask) == self.net
+
+    /// 是否是 IPv6 网段。
+    pub fn is_v6(&self) -> bool {
+        self.net.is_ipv6()
+    }
+
+    /// 网段里地址总数（含网络号；IPv4 还含广播地址）。
+    ///
+    /// IPv6 `/0` 的地址数是 2^128，超过 `u128` 能表示的最大值，这里按
+    /// `u128::MAX` 饱和；其它前缀（`/1`…`/128`）都是精确值。
+    pub fn size(&self) -> u128 {
+        match self.net {
+            IpAddr::V4(_) => 1u128 << (32 - u32::from(self.prefix)),
+            IpAddr::V6(_) => {
+                if self.prefix == 0 {
+                    u128::MAX
+                } else {
+                    1u128 << (128 - u32::from(self.prefix))
+                }
+            }
+        }
+    }
+
+    /// 网段里最大可索引的地址序号（`size - 1`，`/0` 也能正确表示）。
+    pub fn max_index(&self) -> u128 {
+        match self.net {
+            IpAddr::V4(_) => (1u128 << (32 - u32::from(self.prefix))) - 1,
+            IpAddr::V6(_) => u128::MAX >> self.prefix,
+        }
+    }
+
+    pub fn contains(&self, ip: IpAddr) -> bool {
+        match (self.net, ip) {
+            (IpAddr::V4(net), IpAddr::V4(ip)) => {
+                (u32::from(ip) & mask_v4(self.prefix)) == u32::from(net)
+            }
+            (IpAddr::V6(net), IpAddr::V6(ip)) => {
+                (u128::from(ip) & mask_v6(self.prefix)) == u128::from(net)
+            }
+            _ => false,
+        }
+    }
+
+    /// 是否是网段内**可分配给主机**的地址。
+    ///
+    /// IPv4 排除网络号与广播地址；IPv6 没有广播地址，只排除网络号
+    /// （子网路由器任播地址），网段最后一个地址仍是普通单播地址。
+    /// 网关校验与地址池都走这一条，避免两边口径不一致。
+    pub fn is_host(&self, ip: IpAddr) -> bool {
+        self.contains(ip) && ip != self.network() && (self.is_v6() || ip != self.broadcast())
+    }
+
+    /// 是否是 IPv4 广播地址（`255.255.255.255` 或本网段广播地址）。
+    ///
+    /// IPv6 没有广播语义，恒为 `false`（组播仍按普通单播查路由）。
+    pub fn is_broadcast(&self, ip: IpAddr) -> bool {
+        self.is_v4() && (ip == self.broadcast() || ip == IpAddr::V4(Ipv4Addr::BROADCAST))
     }
 
     /// 第 `i` 个地址（从网络号开始数）。
-    pub fn nth(&self, i: u64) -> Option<Ipv4Addr> {
-        if i >= self.size() {
+    pub fn nth(&self, i: u128) -> Option<IpAddr> {
+        if i > self.max_index() {
             return None;
         }
-        Some(Ipv4Addr::from((self.net as u64 + i) as u32))
+        Some(match self.net {
+            IpAddr::V4(net) => IpAddr::V4(Ipv4Addr::from(u32::from(net) + i as u32)),
+            IpAddr::V6(net) => IpAddr::V6(Ipv6Addr::from(u128::from(net) + i)),
+        })
     }
 
     /// 网络号。
-    pub fn network(&self) -> Ipv4Addr {
-        Ipv4Addr::from(self.net)
+    pub fn network(&self) -> IpAddr {
+        self.net
     }
 
     /// 广播地址。
-    pub fn broadcast(&self) -> Ipv4Addr {
-        Ipv4Addr::from(self.net.wrapping_add((self.size() - 1) as u32))
+    ///
+    /// 仅 IPv4 有广播语义；IPv6 返回网段最后一个地址（见 [`Self::is_host`]，
+    /// 它不会被当成广播地址排除）。
+    pub fn broadcast(&self) -> IpAddr {
+        self.nth(self.max_index()).expect("max_index 一定在网段内")
     }
 }
 
 impl std::fmt::Display for Subnet {
-    /// 回写成 `100.64.0.0/24`。用于日志与面板 —— 报错时能把网段原样打出来，
-    /// 比让用户自己去 `ip a` 里找要省事得多。
+    /// 回写成 `100.64.0.0/24` / `fd00::/64`。用于日志与面板 —— 报错时能把网段
+    /// 原样打出来，比让用户自己去 `ip a` 里找要省事得多。
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}/{}", self.network(), self.prefix)
     }

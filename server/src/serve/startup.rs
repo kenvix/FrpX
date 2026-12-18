@@ -14,8 +14,13 @@
 //! 运行期只读；`CONN_END_LOG` 是全局单例，唯一的写者（`observe`）在 accept 任务里。
 
 use std::{
+    collections::HashMap,
+    future::Future,
     path::PathBuf,
-    sync::{Arc, RwLock},
+    sync::{
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+        Arc, Mutex as StdMutex, RwLock,
+    },
     time::Duration,
 };
 
@@ -28,6 +33,7 @@ use nfrp_common::{
     util,
 };
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::task::JoinHandle;
 use tracing::{debug, error, info, warn};
 
 #[cfg(feature = "vnet")]
@@ -254,7 +260,11 @@ pub async fn serve_with(
 ) -> Result<()> {
     // 官方 `natholeAnalysisDataReserveHours`（默认 168）是进程级策略，
     // 在监听前安装，避免首批 xtcp 会话仍用默认值。
-    crate::nathole_official::configure_analysis_reserve(cfg.nathole_analysis_data_reserve_hours);
+    // 官方字段是 int64：负数在 analyzer 的 `now.Sub(last) > reserve` 里
+    // 等于"全部立即过期"；NFRP 按 `max(0)` 折成 0 小时（清空分析缓存）。
+    crate::nathole_official::configure_analysis_reserve(
+        cfg.nathole_analysis_data_reserve_hours.max(0) as u64,
+    );
     // 直接调用 `serve_with` 的测试 / 嵌入方可能没在 Registry 上装插件，
     // 这里兜底一次；main 已装过则等价覆盖。
     if !cfg.http_plugins.is_empty() {
@@ -313,6 +323,240 @@ impl Drop for StartupTasks {
     fn drop(&mut self) {
         for h in &self.0 {
             h.abort();
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 优雅关闭协调器
+// ---------------------------------------------------------------------------
+
+/// 收到退出信号后，等待在途用户连接 / 请求结束的宽限上限。
+///
+/// 与 Windows HTTP.sys 既有的 5s drain 对齐：两者**并行**等待（不是相加），
+/// 因此最坏情况下 Ctrl+C 仍然在 ~5s 内返回。
+pub(crate) const DRAIN_GRACE: Duration = Duration::from_secs(5);
+
+/// 观察到没有在途连接后再观察一小会儿再宣告排空完成。
+///
+/// 关闭信号与 `spawn_bridge` 之间没有全局锁：一个已配对的用户连接可能在
+/// `active` 刚读到 0 之后才登记进协调器。50ms 的静默窗口让这类临界 relay
+/// 有机会被算进本次排空，同时不给正常退出增加可感知的延迟。
+const DRAIN_SETTLE: Duration = Duration::from_millis(50);
+
+/// Windows HTTP.sys 在途请求的宽限（与 [`DRAIN_GRACE`] 并行执行）。
+#[cfg(target_os = "windows")]
+const HTTP_SYS_DRAIN_GRACE: Duration = Duration::from_secs(5);
+
+/// 一次 `serve_on_with` 生命周期的优雅关闭协调器。
+///
+/// # 背景
+///
+/// 官方 frp v0.72.1 收到 SIGINT 时**并不排空**：`cmd/frps/root.go` 用
+/// `svr.Run(context.Background())` 启动，进程随后被 Go 运行时默认信号处理器
+/// 直接终止；`Service.Close` 也只是关监听器 / 控制器。NFRP 在 Round 27 已给
+/// Windows HTTP.sys 加了 5s drain，但 raw TCP / vhost / SSH 仍会在主 accept
+/// 循环退出后被 `StartupTasks::shutdown` 的 abort 立刻打断在途连接。
+///
+/// 这里实现的是**有界 best-effort 增强**（不是逐字节 parity）：
+///
+/// 1. 收到退出信号 → `begin()`：`watch` 通知所有 accept 循环停止接受新连接；
+/// 2. 等受跟踪的在途用户连接在宽限期内自然结束；
+/// 3. 宽限期到仍有剩余 → `abort_tracked()` 显式 abort + join，保证"超时后
+///    确实中止"而不是只依赖运行时 drop。
+///
+/// 只跟踪**用户数据面**（`spawn_bridge` / `spawn_sudp_bridge` 的 relay、
+/// vhost 连接任务、SSH 会话）。控制连接、空闲工作连接池、KCP / QUIC 控制
+/// 会话不计入 `active`：否则只要有一个 frpc 在线，Ctrl+C 就必然等满整个
+/// 宽限期。这些会话在 `serve_on_with` 返回后随运行时关闭被终止。
+pub(crate) struct Shutdown {
+    /// 关闭通知（`false → true` 只发生一次）。
+    tx: tokio::sync::watch::Sender<bool>,
+    /// 尚未结束的受跟踪任务 / 用户连接数。
+    active: AtomicUsize,
+    /// `active` 归零时唤醒 `wait_drained`。
+    idle: tokio::sync::Notify,
+    next_id: AtomicU64,
+    /// 受跟踪任务的 `JoinHandle`；任务结束时由 [`ShutdownGuard`] 移除，
+    /// 宽限期到则被 `abort_tracked` 整体取走 abort + join。
+    tasks: StdMutex<HashMap<u64, JoinHandle<()>>>,
+}
+
+/// 单个受跟踪任务 / 用户连接的 RAII 计数守卫：drop 即归还 `active`。
+///
+/// `task_id` 为 `Some` 时同时负责把对应 `JoinHandle` 从协调器里摘掉，
+/// 使登记表大小始终等于"在途任务数"，不会随长生命周期累积。
+pub(crate) struct ShutdownGuard {
+    shutdown: Arc<Shutdown>,
+    task_id: Option<u64>,
+}
+
+impl Drop for ShutdownGuard {
+    fn drop(&mut self) {
+        if let Some(id) = self.task_id {
+            let mut tasks = self
+                .shutdown
+                .tasks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let removed = tasks.remove(&id);
+            drop(tasks);
+            drop(removed);
+        }
+        if self.shutdown.active.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.shutdown.idle.notify_waiters();
+        }
+    }
+}
+
+impl Shutdown {
+    pub(crate) fn new() -> Arc<Self> {
+        let (tx, _rx) = tokio::sync::watch::channel(false);
+        Arc::new(Self {
+            tx,
+            active: AtomicUsize::new(0),
+            idle: tokio::sync::Notify::new(),
+            next_id: AtomicU64::new(1),
+            tasks: StdMutex::new(HashMap::new()),
+        })
+    }
+
+    /// 进入关闭阶段：唤醒所有 `wait` / `wait_opt` 的监听循环。
+    pub(crate) fn begin(&self) {
+        // **必须用 `send_replace`**：`watch::Sender::send` 在没有接收者时返回
+        // Err 且**不更新值**。`Shutdown::new` 里的初始 receiver 已被 drop，
+        // 若此时还没人 `subscribe()`（例如启动刚完成就收到信号），`send`
+        // 会把这次关闭通知整个丢掉，后续 `wait_opt` 永远等不到。
+        self.tx.send_replace(true);
+    }
+
+    pub(crate) fn is_shutting_down(&self) -> bool {
+        *self.tx.borrow()
+    }
+
+    /// 当前受跟踪的在途任务 / 连接数（日志与测试用）。
+    pub(crate) fn active(&self) -> usize {
+        self.active.load(Ordering::SeqCst)
+    }
+
+    /// 等待关闭通知。只在 `begin()` 后 resolve（若已开始则立刻返回）。
+    pub(crate) async fn wait(&self) {
+        let mut rx = self.tx.subscribe();
+        if *rx.borrow() {
+            return;
+        }
+        // `Shutdown` 存活期间 sender 不会 drop；即便提前 drop 也按"该关了"处理。
+        let _ = rx.changed().await;
+    }
+
+    /// `wait` 的 Option 版：未安装协调器（测试直接调用 accept 循环）时永不返回。
+    pub(crate) async fn wait_opt(this: &Option<Arc<Shutdown>>) {
+        match this {
+            Some(s) => s.wait().await,
+            None => std::future::pending::<()>().await,
+        }
+    }
+
+    /// 领一个只计数、不绑定任务的守卫（SSH 会话等由别的运行时持有生命周期的场景）。
+    pub(crate) fn guard(self: &Arc<Self>) -> ShutdownGuard {
+        self.active.fetch_add(1, Ordering::SeqCst);
+        ShutdownGuard {
+            shutdown: Arc::clone(self),
+            task_id: None,
+        }
+    }
+
+    /// spawn 一个受跟踪任务。任务完成 / 被取消 / panic 都会经守卫归还 `active`。
+    pub(crate) fn spawn_tracked<F>(self: &Arc<Self>, fut: F)
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        // 先记账、再 spawn：调用方返回时 `active` 已经包含这个任务。
+        self.active.fetch_add(1, Ordering::SeqCst);
+        let guard = ShutdownGuard {
+            shutdown: Arc::clone(self),
+            task_id: Some(id),
+        };
+        // **在锁内 spawn + 登记**：任务若在登记前就跑完，它的守卫会阻塞在
+        // `tasks` 锁上，不会出现"先 remove、后 insert"的悬挂条目。
+        let mut tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
+        let handle = tokio::spawn(async move {
+            let _guard = guard;
+            fut.await;
+        });
+        tasks.insert(id, handle);
+        drop(tasks);
+        self.idle.notify_waiters();
+    }
+
+    /// 受跟踪地执行一个带返回值的 future（例如 vhost 连接处理）。
+    ///
+    /// 返回 `None` 表示宽限期到、任务被 `abort_tracked` 取消。
+    pub(crate) async fn run_tracked<F, T>(self: &Arc<Self>, fut: F) -> Option<T>
+    where
+        F: Future<Output = T> + Send + 'static,
+        T: Send + 'static,
+    {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.spawn_tracked(async move {
+            let _ = tx.send(fut.await);
+        });
+        rx.await.ok()
+    }
+
+    /// 等待在途连接归零（或宽限期到）。
+    ///
+    /// 返回值：`true` = 在宽限期内排空；`false` = 到点仍有剩余，调用方应
+    /// `abort_tracked()`。观察到归零后再保持 [`DRAIN_SETTLE`] 的静默窗口。
+    pub(crate) async fn wait_drained(&self, grace: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + grace;
+        let mut empty_since: Option<tokio::time::Instant> = None;
+        loop {
+            let now = tokio::time::Instant::now();
+            if self.active.load(Ordering::SeqCst) == 0 {
+                let since = *empty_since.get_or_insert(now);
+                let settle_at = since + DRAIN_SETTLE;
+                if now >= settle_at || now >= deadline {
+                    return true;
+                }
+                let wake = settle_at.min(deadline);
+                tokio::select! {
+                    _ = tokio::time::sleep_until(wake) => {}
+                    _ = self.idle.notified() => {}
+                }
+                continue;
+            }
+            empty_since = None;
+            if now >= deadline {
+                return false;
+            }
+            let notified = self.idle.notified();
+            tokio::pin!(notified);
+            // 先注册再复查，避免"归零通知"发生在创建 future 与首次 poll 之间被丢掉。
+            notified.as_mut().enable();
+            if self.active.load(Ordering::SeqCst) == 0 {
+                continue;
+            }
+            let _ = tokio::time::timeout_at(deadline, &mut notified).await;
+        }
+    }
+
+    /// 宽限期到：abort 并 join 所有仍被跟踪的任务。
+    ///
+    /// 只 abort 通过 [`Self::spawn_tracked`] / [`Self::run_tracked`] 启动的任务；
+    /// SSH 会话等只挂守卫、没有任务句柄的连接由 `StartupTasks::shutdown` 的
+    /// abort 触发终止（russh 会向会话发送 SSH_MSG_DISCONNECT）。
+    pub(crate) async fn abort_tracked(&self) {
+        let handles: Vec<JoinHandle<()>> = {
+            let mut tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
+            tasks.drain().map(|(_, h)| h).collect()
+        };
+        for handle in &handles {
+            handle.abort();
+        }
+        for handle in handles {
+            let _ = handle.await;
         }
     }
 }
@@ -568,15 +812,22 @@ async fn dispatch_main_conn_with_timeout(
     };
     if let Some(h) = muxed {
         let stream = PrefixedStream::new(head, stream);
-        return crate::vhost::serve_conn(
-            stream,
-            peer,
-            h.table.clone(),
-            h.port,
-            h.opts.clone(),
-            registry,
-        )
-        .await;
+        let table = h.table.clone();
+        let port = h.port;
+        let opts = h.opts.clone();
+        let shutdown = registry.shutdown();
+        let fut = async move {
+            crate::vhost::serve_conn(stream, peer, table, port, opts, registry).await
+        };
+        // 复用主端口的 vhost 连接也要纳入优雅关闭：挂到协调器下，宽限期到
+        // 可被 abort（关闭用户 socket），而不是随主 accept 循环退出被直接丢掉。
+        return match shutdown {
+            Some(s) => match s.run_tracked(fut).await {
+                Some(result) => result,
+                None => Ok(()), // 宽限期到，任务被 abort_tracked 取消
+            },
+            None => fut.await,
+        };
     }
     // 其余流量（frp 明文 / 自定义 TLS 首字节 0x17 / 升级请求）回到原入口；
     // 已读走的前缀必须原样回放。
@@ -642,7 +893,22 @@ async fn run_quic_listener_with_handshake_timeout(
     registry: Arc<Registry>,
     handshake_timeout: Duration,
 ) {
-    while let Some(incoming) = endpoint.accept().await {
+    let shutdown = registry.shutdown();
+    loop {
+        let incoming = tokio::select! {
+            biased;
+            // 优雅关闭：不再接受**新** QUIC 连接；把 `server_config` 摘掉后新
+            // Initial 包会被 quinn 丢弃 / stateless reset。endpoint 本身保持
+            // 存活（不能 break 后 drop：它持有驱动任务，drop 会立刻关掉所有
+            // 在途 QUIC 连接），由 `StartupTasks::shutdown` 在排空结束后 abort。
+            _ = Shutdown::wait_opt(&shutdown) => {
+                endpoint.set_server_config(None);
+                info!("QUIC 监听停止接受新连接（在途连接继续排空）");
+                break;
+            }
+            incoming = endpoint.accept() => incoming,
+        };
+        let Some(incoming) = incoming else { break };
         let cfg = cfg.clone();
         let registry = registry.clone();
         tokio::spawn(async move {
@@ -658,6 +924,12 @@ async fn run_quic_listener_with_handshake_timeout(
             // 每条双向流 = 一条独立的 frp 连接（控制 / 工作 / visitor 都走这里）
             serve_quic_connection(conn, peer, cfg, registry).await;
         });
+    }
+    if shutdown.as_ref().is_some_and(|s| s.is_shutting_down()) {
+        // 停止 accept 后仍把 endpoint 留在本任务里：在途 QUIC 流 / bridge relay
+        // 还要靠它收发；宽限期到后本任务被 `StartupTasks::shutdown` abort，
+        // endpoint 随之 drop，残余连接一起结束。
+        std::future::pending::<()>().await;
     }
 }
 
@@ -680,8 +952,62 @@ pub async fn serve_on_with(
     registry: Arc<Registry>,
     extras: ServeExtras,
 ) -> Result<()> {
+    serve_on_with_shutdown(
+        listener,
+        cfg,
+        registry,
+        extras,
+        util::shutdown_signal(),
+        DRAIN_GRACE,
+    )
+    .await
+}
+
+/// [`serve_on_with`] 的可注入版本：关闭信号与排空宽限期由调用方给出。
+///
+/// 生产入口传 [`util::shutdown_signal`] 与 [`DRAIN_GRACE`]；集成测试用
+/// oneshot 触发关闭、用较短 grace，不必真的给测试进程发 Ctrl+C。
+///
+/// 关闭顺序：
+/// 1. `shutdown` 完成后主 accept 循环退出，`coordinator.begin()` 通知
+///    vhost / TCP 代理 / QUIC 监听循环停止接受新连接；
+/// 2. 等受跟踪的在途用户连接（bridge relay、vhost 连接、SSH 会话）在
+///    `drain_grace` 内结束（与 HTTP.sys 既有的 5s drain **并行**）；
+/// 3. 宽限期到仍有剩余 → abort + join 受跟踪任务；
+/// 4. 返回前由 [`StartupTasks::shutdown`] abort 其余启动期监听任务。
+///
+/// 初始化中途失败（`serve_on_with_tasks` 提前 `?`）时不会等宽限期，
+/// 仍然立刻 abort 已启动的监听任务后返回 `Err`（Round 27 语义）。
+pub async fn serve_on_with_shutdown<F>(
+    listener: TcpListener,
+    cfg: Arc<ServerConfig>,
+    registry: Arc<Registry>,
+    extras: ServeExtras,
+    shutdown: F,
+    drain_grace: Duration,
+) -> Result<()>
+where
+    F: Future<Output = ()> + Send,
+{
+    let coordinator = Shutdown::new();
+    // 各数据面 accept 循环（TCP 代理 / vhost / QUIC）从 Registry 取协调器：
+    // 它们是在控制会话运行期才 spawn 的，拿不到这里的局部变量。
+    registry.set_shutdown(Some(coordinator.clone()));
     let mut tasks = StartupTasks::default();
-    let outcome = serve_on_with_tasks(listener, cfg, registry, extras, &mut tasks).await;
+    let outcome = serve_on_with_tasks(
+        listener,
+        cfg,
+        registry.clone(),
+        extras,
+        &mut tasks,
+        coordinator.clone(),
+        shutdown,
+        drain_grace,
+    )
+    .await;
+    // 先摘掉协调器，再 abort + join 监听任务：此后旧任务即便读到
+    // `registry.shutdown()` 也不会看到已经过期的协调器。
+    registry.clear_shutdown(&coordinator);
     // 初始化失败（`?` 提前返回）和正常退出都必须等监听任务真正停止后再返回：
     // `StartupTasks::drop` 的 `abort()` 只是异步取消，不能保证 socket / HTTP.sys
     // URL 已释放。放在这里统一收口，覆盖所有早退路径。
@@ -691,13 +1017,20 @@ pub async fn serve_on_with(
 
 /// `serve_on_with` 的主体；启动期任务句柄放进调用方持有的 [`StartupTasks`]，
 /// 由外层在返回前显式 abort + join（见 [`StartupTasks::shutdown`]）。
-async fn serve_on_with_tasks(
+#[allow(clippy::too_many_arguments)] // 启动/关闭上下文的参数都是独立事实，聚成结构体反而要再造一层生命周期
+async fn serve_on_with_tasks<S>(
     listener: TcpListener,
     cfg: Arc<ServerConfig>,
     registry: Arc<Registry>,
     extras: ServeExtras,
     tasks: &mut StartupTasks,
-) -> Result<()> {
+    coordinator: Arc<Shutdown>,
+    shutdown: S,
+    drain_grace: Duration,
+) -> Result<()>
+where
+    S: Future<Output = ()> + Send,
+{
     let addr = listener.local_addr().context("取不到监听地址")?;
     // 池超时清理不能依赖“下一次 submit 恰好到来”：静默的客户端会让超时
     // 空闲工作连接及其 fd 滞留到下一次流量。
@@ -792,9 +1125,9 @@ async fn serve_on_with_tasks(
             )
         })?;
         let quic_opts = frp::quic::QuicTransportOptions::from_secs(
-            cfg.quic_keepalive_period,
-            cfg.quic_max_idle_timeout,
-            cfg.quic_max_incoming_streams,
+            cfg.quic_keepalive_period.max(0) as u64,
+            cfg.quic_max_idle_timeout.max(0) as u64,
+            cfg.quic_max_incoming_streams.max(0) as u64,
         );
         let endpoint =
             frp::quic::listen_with_options(&addr, nfrp_common::nlink::ALPN, quic_opts).await?;
@@ -1012,9 +1345,17 @@ async fn serve_on_with_tasks(
     #[cfg(feature = "ssh_gateway")]
     if cfg.ssh_tunnel_gateway.enabled() {
         let bind_addr = cfg.bind_addr.clone();
-        let handle =
-            crate::ssh_gateway::run(cfg.clone(), registry.clone(), security.clone(), &bind_addr)
-                .await?;
+        // 传入关闭协调器：每个 SSH 会话由 handler 里的守卫计入在途连接，
+        // 收到退出信号后给它们在宽限期内收尾的机会（russh 的 run_on_socket
+        // 没有"停 accept 保留会话"接口，宽限期内仍会接受新 SSH 连接）。
+        let handle = crate::ssh_gateway::run_with_shutdown(
+            cfg.clone(),
+            registry.clone(),
+            security.clone(),
+            &bind_addr,
+            registry.shutdown(),
+        )
+        .await?;
         tasks.track(handle);
     }
 
@@ -1188,9 +1529,9 @@ async fn serve_on_with_tasks(
             .await
             .with_context(|| format!("解析 QUIC 地址 {}:{} 失败", cfg.bind_addr, qport))?;
         let quic_opts = frp::quic::QuicTransportOptions::from_secs(
-            cfg.quic_keepalive_period,
-            cfg.quic_max_idle_timeout,
-            cfg.quic_max_incoming_streams,
+            cfg.quic_keepalive_period.max(0) as u64,
+            cfg.quic_max_idle_timeout.max(0) as u64,
+            cfg.quic_max_incoming_streams.max(0) as u64,
         );
         let endpoint = frp::quic::listen_with_options(&qaddr, frp::quic::ALPN, quic_opts)
             .await
@@ -1259,7 +1600,27 @@ async fn serve_on_with_tasks(
                             let registry = registry2.clone();
                             tokio::spawn(async move {
                                 let stream: BoxStream = Box::pin(stream);
-                                // KCP 不自带加密，按 tcp_mux 走 yamux 探测
+                                // 官方 `HandleListener` 对 KCP 连接同样执行
+                                // `CheckAndEnableTLS`：默认 tls.enable=true 的
+                                // 官方 frpc 会在 KCP 流上发 TLS ClientHello
+                                // (0x16) 或自定义首字节 0x17；明文 KCP
+                                // （tls.enable=false）首字节不是 TLS，会被
+                                // accept_server 原样回填。
+                                let stream = match frp::tls::accept_server(
+                                    stream,
+                                    true,
+                                    cfg.effective_tls_force(),
+                                )
+                                .await
+                                {
+                                    Ok(stream) => stream,
+                                    Err(e) => {
+                                        debug!(%peer, "KCP TLS 协商失败：{e:#}");
+                                        return;
+                                    }
+                                };
+                                // KCP 本身不加密（TLS 已由上面按需套上），
+                                // 之后按 tcp_mux 走 yamux / frp 探测。
                                 if let Err(e) = handle_stream(stream, peer, cfg, registry).await {
                                     debug!(%peer, "KCP 会话结束：{e:#}");
                                 }
@@ -1351,25 +1712,56 @@ async fn serve_on_with_tasks(
     // EMFILE / WSAECONNRESET 会让 `serve_on_with` 返回 Err，`StartupTasks::drop`
     // 随即 abort 掉 vhost / QUIC / KCP / 面板 / SSH 全部监听器，整个进程退出。
     // 与其它监听循环一致：记日志、有界指数退避、继续监听。
-    let result = serve_main_accept_loop_with(
-        || listener.accept(),
-        cfg,
-        registry,
-        main_mux,
-        util::shutdown_signal(),
-    )
-    .await;
+    let result =
+        serve_main_accept_loop_with(|| listener.accept(), cfg, registry, main_mux, shutdown).await;
+    // `listener` 是本函数的局部变量（accept 循环只借用它）：主循环退出后必须
+    // 显式 drop 才会关闭主监听 socket。不 drop 的话，排空期间内核仍会把手握
+    // 放进 backlog —— 新连接能"连上"却永远没人 accept（mux 复用主端口时
+    // vhost 也一样），违背"收到信号即停止接受新连接"。
+    drop(listener);
+    // 主 accept 循环返回只可能是收到退出信号（或 accept 循环内部不可恢复的
+    // 错误）。无论哪种，都让其它 accept 循环停止接受新连接，再进入有界排空。
+    coordinator.begin();
+    info!(
+        grace = ?drain_grace,
+        active = coordinator.active(),
+        "开始优雅关闭：停止接受新连接，等待在途用户连接排空"
+    );
+
+    // 原始数据面：等在途 bridge relay / vhost 连接 / SSH 会话结束；到点仍未
+    // 结束就 abort + join 受跟踪任务（此时仍未退出的连接由运行时关闭收尾）。
+    let raw_drain = async {
+        if coordinator.wait_drained(drain_grace).await {
+            info!("在途用户连接已在宽限期内排空");
+            true
+        } else {
+            let remaining = coordinator.active();
+            warn!(
+                remaining,
+                grace = ?drain_grace,
+                "优雅关闭宽限期已到，强制中止仍在途的用户连接 / 任务"
+            );
+            coordinator.abort_tracked().await;
+            false
+        }
+    };
     // HTTP.sys：正常退出（Ctrl+C）时先停派发、等在途请求完成再关闭队列；
     // 否则 `StartupTasks::drop` 的 abort 会直接 `HttpSysQueue::shutdown()`，
     // 而 `HttpShutdownRequestQueue` 会取消已经收到的请求。
+    //
+    // 与 raw_drain **并行**（不是串行相加）：原先这里是主循环返回后单独
+    // await 5s。现在两者同时起跑，总等待 ≤ max(5s, drain_grace)；HTTP.sys
+    // 的 drain 仍然在 `StartupTasks::shutdown` 之前完成，Round 27 的顺序不变。
     #[cfg(target_os = "windows")]
-    if !http_sys_bounds.is_empty() {
-        let _ = super::http_sys::drain_and_shutdown(
-            &http_sys_bounds,
-            std::time::Duration::from_secs(5),
-        )
-        .await;
-    }
+    let http_drain = async {
+        if !http_sys_bounds.is_empty() {
+            let _ =
+                super::http_sys::drain_and_shutdown(&http_sys_bounds, HTTP_SYS_DRAIN_GRACE).await;
+        }
+    };
+    #[cfg(not(target_os = "windows"))]
+    let http_drain = async {};
+    let _ = tokio::join!(raw_drain, http_drain);
     result
 }
 
@@ -1408,7 +1800,9 @@ where
                     // 官方在 `bind_port` 主监听器上 `SetKeepAlive`，作用范围一致）。
                     // `0` = 不打开（项目约定）。
                     if cfg.tcp_keepalive > 0 {
-                        if let Err(e) = util::set_tcp_keepalive(&stream, cfg.tcp_keepalive) {
+                        if let Err(e) =
+                            util::set_tcp_keepalive(&stream, cfg.tcp_keepalive as u64)
+                        {
                             warn!(
                                 %peer,
                                 "设置 TCP keepalive 失败（tcpKeepalive = {} 秒）：{e}",
@@ -1583,6 +1977,142 @@ mod tests {
             self.polls.fetch_add(1, Ordering::SeqCst);
             Pin::new(&mut self.inner).poll_read(cx, buf)
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // Round 28：优雅关闭协调器
+    // -----------------------------------------------------------------------
+
+    /// 在途任务结束前 `wait_drained` 不返回；结束之后立刻排空成功。
+    #[tokio::test]
+    async fn shutdown_drains_inflight_tracked_task_then_returns() {
+        let shutdown = Shutdown::new();
+        let release = Arc::new(tokio::sync::Notify::new());
+        {
+            let release = release.clone();
+            shutdown.spawn_tracked(async move {
+                release.notified().await;
+            });
+        }
+        assert_eq!(shutdown.active(), 1, "spawn_tracked 必须当场计数");
+        shutdown.begin();
+        assert!(shutdown.is_shutting_down());
+
+        // 在途任务还没结束：宽限时间没到之前不能返回。
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(80),
+                shutdown.wait_drained(Duration::from_secs(2)),
+            )
+            .await
+            .is_err(),
+            "在途任务未结束前 wait_drained 不应返回"
+        );
+
+        release.notify_waiters();
+        let drained = tokio::time::timeout(
+            Duration::from_secs(2),
+            shutdown.wait_drained(Duration::from_secs(2)),
+        )
+        .await
+        .expect("任务结束后应很快排空");
+        assert!(drained, "任务正常结束后应报告排空成功");
+        assert_eq!(shutdown.active(), 0);
+    }
+
+    /// 宽限期到仍未结束：`wait_drained` 返回 false，`abort_tracked` 必须真的
+    /// abort + join 掉任务并把计数归零（不能只依赖运行时 drop）。
+    #[tokio::test]
+    async fn shutdown_aborts_stuck_tracked_task_at_deadline() {
+        let shutdown = Shutdown::new();
+        let dropped = Arc::new(AtomicUsize::new(0));
+        {
+            let dropped = dropped.clone();
+            shutdown.spawn_tracked(async move {
+                struct OnDrop(Arc<AtomicUsize>);
+                impl Drop for OnDrop {
+                    fn drop(&mut self) {
+                        self.0.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+                let _on_drop = OnDrop(dropped);
+                std::future::pending::<()>().await;
+            });
+        }
+        shutdown.begin();
+        let at = tokio::time::Instant::now();
+        let drained = shutdown.wait_drained(Duration::from_millis(120)).await;
+        assert!(!drained, "卡住的任务不应被报告为已排空");
+        assert!(
+            at.elapsed() >= Duration::from_millis(110),
+            "wait_drained 必须等满宽限期再判定失败：{:?}",
+            at.elapsed()
+        );
+        assert_eq!(shutdown.active(), 1);
+        assert_eq!(dropped.load(Ordering::SeqCst), 0);
+
+        tokio::time::timeout(Duration::from_secs(2), shutdown.abort_tracked())
+            .await
+            .expect("abort_tracked 不应挂起");
+        assert_eq!(shutdown.active(), 0, "abort 后计数必须归零");
+        assert_eq!(dropped.load(Ordering::SeqCst), 1, "任务 future 必须被 drop");
+    }
+
+    /// 关闭通知发出后才 spawn 的受跟踪任务也要被计入；`wait_drained` 的
+    /// 静默窗口不能把刚登记的任务漏掉。
+    #[tokio::test]
+    async fn shutdown_counts_tasks_spawned_after_begin() {
+        let shutdown = Shutdown::new();
+        shutdown.begin();
+        let release = Arc::new(tokio::sync::Notify::new());
+        {
+            let release = release.clone();
+            shutdown.spawn_tracked(async move {
+                release.notified().await;
+            });
+        }
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(80),
+                shutdown.wait_drained(Duration::from_secs(2)),
+            )
+            .await
+            .is_err(),
+            "begin 之后登记的在途任务也必须等"
+        );
+        release.notify_waiters();
+        assert!(
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                shutdown.wait_drained(Duration::from_secs(2)),
+            )
+            .await
+            .expect("任务结束后应排空"),
+            "任务结束后应报告排空成功"
+        );
+    }
+
+    /// 未安装协调器时 `wait_opt(None)` 必须永远 pending，否则直接调用的
+    /// accept 循环测试会被意外提前结束。
+    #[tokio::test]
+    async fn shutdown_wait_opt_without_coordinator_is_pending() {
+        let none: Option<Arc<Shutdown>> = None;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), Shutdown::wait_opt(&none))
+                .await
+                .is_err()
+        );
+        let shutdown = Shutdown::new();
+        let some = Some(shutdown.clone());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), Shutdown::wait_opt(&some))
+                .await
+                .is_err()
+        );
+        shutdown.begin();
+        tokio::time::timeout(Duration::from_secs(1), Shutdown::wait_opt(&some))
+            .await
+            .expect("begin 之后 wait_opt 必须立刻返回");
     }
 
     /// Round 10：主控制监听的 `accept` 遇到一次瞬时错误（如 EMFILE /
@@ -2040,9 +2570,10 @@ mod tests {
 
     /// Round 16 e2e（真实 TCP + 生产 `serve_main_accept_loop_with` 分流）：
     /// 完整 TRACE、首段被切开的 POST/HEAD/OPTIONS/PUT/PATCH/DELETE/CONNECT/
-    /// TRACE 以及 split h2c preface 都必须进入 HTTP vhost，而不是 frp 解析器。
+    /// TRACE 都必须进入 HTTP vhost，而不是 frp 解析器。
     ///
     /// 空路由表下，普通 HTTP 方法回 vhost 的 404；CONNECT 回 405。
+    /// h2c preface 的 mux 分流见 `mux_dispatch_routes_h2c_preface_to_h2c_vhost`。
     #[tokio::test]
     async fn mux_dispatch_routes_trace_split_methods_and_split_h2c() {
         let listener = Arc::new(TcpListener::bind("127.0.0.1:0").await.unwrap());
@@ -2135,12 +2666,6 @@ mod tests {
                 ],
                 "HTTP/1.1 405",
             ),
-            // split h2c：`PRI` 被切开后仍要等够前缀并送进 vhost（HTTP/1 解析器
-            // 回 404；vhost 本身是 HTTP/1-only，见 Round 16 说明）。
-            (
-                vec![b"PRI", b" * HTTP/2.0\r\n\r\nSM\r\n\r\n"],
-                "HTTP/1.1 404",
-            ),
         ];
         for (parts, expected) in cases.iter() {
             let resp = mux_probe(port, parts).await;
@@ -2153,6 +2678,66 @@ mod tests {
                     .collect::<Vec<_>>()
             );
         }
+        handle.abort();
+        let _ = handle.await;
+    }
+
+    /// Round 28：主端口 mux 收到 h2c preface（`PRI ...`）时必须把它分到 HTTP
+    /// vhost，由 `vhost::h2c` 完成 h2 握手并返回 h2 404（空路由表）。
+    ///
+    /// mux 的 `read_main_head_for_ws` 会先读走至少 10 字节再经
+    /// `PrefixedStream` 回放；这里用真实 h2 客户端验证"读走的前缀回放后
+    /// 仍是合法 h2 连接"。
+    #[tokio::test]
+    async fn mux_dispatch_routes_h2c_preface_to_h2c_vhost() {
+        let listener = Arc::new(TcpListener::bind("127.0.0.1:0").await.unwrap());
+        let port = listener.local_addr().unwrap().port();
+        let cfg = Arc::new(ServerConfig {
+            bind_addr: "127.0.0.1".into(),
+            bind_port: Some(port),
+            vhost_http_port: Some(port),
+            ..Default::default()
+        });
+        let listener2 = listener.clone();
+        let handle = tokio::spawn(serve_main_accept_loop_with(
+            move || {
+                let listener = listener2.clone();
+                async move { listener.accept().await }
+            },
+            cfg,
+            Arc::new(Registry::unlimited()),
+            http_mux_for(port),
+            std::future::pending::<()>(),
+        ));
+
+        let stream = TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("连接共享端口");
+        stream.set_nodelay(true).ok();
+        let (mut send_req, conn) =
+            tokio::time::timeout(Duration::from_secs(5), h2::client::handshake(stream))
+                .await
+                .expect("h2 握手超时（preface 可能被误分流到 frp 解析器）")
+                .expect("主端口 mux 应把 preface 交给 h2c vhost");
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let req = http::Request::builder()
+            .method(http::Method::GET)
+            .uri("http://mux.example.com/")
+            .body(())
+            .unwrap();
+        let (resp_fut, _send) = send_req.send_request(req, true).unwrap();
+        let resp = tokio::time::timeout(Duration::from_secs(5), resp_fut)
+            .await
+            .expect("等待 h2 响应超时")
+            .expect("h2 响应失败");
+        assert_eq!(
+            resp.status(),
+            http::StatusCode::NOT_FOUND,
+            "空路由表下 h2c 请求应回 h2 404"
+        );
+
         handle.abort();
         let _ = handle.await;
     }
@@ -2713,8 +3298,11 @@ mod tests {
         cfg.vnet.server_port = 17021;
         let err =
             preflight(&cfg).expect_err("serverPort 启用了 vnet，坏 subnet 必须被 --check 拒绝");
+        // 措辞随 IPv4 / IPv6 双栈校验（Round 28）改为「虚拟网段 "..." 非法：…」；
+        // 这里只钉住"是 vnet 网段校验报的错"，不锁死具体措辞。
+        let text = format!("{err:#}");
         assert!(
-            format!("{err:#}").contains("虚拟网段地址非法"),
+            text.contains("虚拟网段") && text.contains("非法"),
             "应报 subnet 解析错误：{err:#}"
         );
 

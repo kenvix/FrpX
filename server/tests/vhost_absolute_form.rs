@@ -109,6 +109,10 @@ async fn recording_backend() -> (SocketAddr, Captures) {
                     .map(|(_, v)| v.clone())
                     .unwrap_or_default();
                 let method = line.split_ascii_whitespace().next().unwrap_or("");
+                let wants_gzip = line.starts_with("GET /gzip ")
+                    && headers.iter().any(|(k, v)| {
+                        k.eq_ignore_ascii_case("accept-encoding") && v.eq_ignore_ascii_case("gzip")
+                    });
                 captured.lock().expect("capture").push(Captured {
                     line: line.clone(),
                     host,
@@ -118,6 +122,24 @@ async fn recording_backend() -> (SocketAddr, Captures) {
                     let _ = s
                         .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\nTUNNEL-OK")
                         .await;
+                } else if wants_gzip {
+                    // 官方 Go Transport 自动加 `Accept-Encoding: gzip` 后，上游可以回
+                    // gzip；vhost 应透明解压（Round 28 parity，见 raw 单测）。
+                    const GZIP_HELLO: &[u8] = &[
+                        0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x0a, 0xcb, 0x48,
+                        0xcd, 0xc9, 0xc9, 0x57, 0x48, 0xaf, 0xca, 0x2c, 0xe0, 0x02, 0x00, 0x39,
+                        0x7c, 0x63, 0x56, 0x0b, 0x00, 0x00, 0x00,
+                    ];
+                    let _ = s
+                        .write_all(
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                GZIP_HELLO.len()
+                            )
+                            .as_bytes(),
+                        )
+                        .await;
+                    let _ = s.write_all(GZIP_HELLO).await;
                 } else {
                     let body = format!("pong\n{line}\n");
                     let resp = format!(
@@ -411,9 +433,12 @@ async fn raw_absolute_form_routing_host_target_and_missing_host() {
     let c = last_capture(&env.captured);
     assert_eq!(c.line, "GET http://demo.example.com/path?x=1 HTTP/1.1");
     assert_eq!(c.host, "demo.example.com");
-    // Existing X-Forwarded behavior is not changed by target parsing.
+    // Official ReverseProxy.Rewrite headers: XFF, X-Forwarded-Host = authority,
+    // X-Forwarded-Proto = http; X-Real-IP is not auto-added (frp v0.72.1).
     assert_eq!(header(&c, "x-forwarded-for"), Some("127.0.0.1"));
-    assert_eq!(header(&c, "x-real-ip"), Some("127.0.0.1"));
+    assert_eq!(header(&c, "x-forwarded-host"), Some("demo.example.com"));
+    assert_eq!(header(&c, "x-forwarded-proto"), Some("http"));
+    assert_eq!(header(&c, "x-real-ip"), None);
 
     // URL authority wins over a mismatching Host header.
     let r = send_raw(
@@ -520,9 +545,12 @@ async fn raw_absolute_form_routing_host_target_and_missing_host() {
         b"GET http://demo.example.com/path HTTP/1.0\r\nConnection: close\r\n\r\n",
     )
     .await;
-    assert!(r.starts_with("HTTP/1.1 200 OK"), "{r}");
+    // Go server replies HTTP/1.0 to an HTTP/1.0 request (official v0.72.1).
+    assert!(r.starts_with("HTTP/1.0 200 OK"), "{r}");
     let c = last_capture(&env.captured);
-    assert_eq!(c.line, "GET http://demo.example.com/path HTTP/1.0");
+    // Go `Request.Write` always emits HTTP/1.1 to upstream (official v0.72.1
+    // probe: an HTTP/1.0 client request reaches the upstream as HTTP/1.1).
+    assert_eq!(c.line, "GET http://demo.example.com/path HTTP/1.1");
     assert_eq!(c.host, "demo.example.com");
 
     // Empty authority falls back to origin-form + Host header (Go URL.Host=="").
@@ -1051,4 +1079,164 @@ async fn upstream_error_status_matches_official_raw_and_httpsys() {
             }
         }
     }
+}
+
+#[cfg(target_os = "windows")]
+async fn read_one_http_response(s: &mut TcpStream) -> (String, Vec<u8>) {
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 4096];
+    let head_end = loop {
+        if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break i;
+        }
+        let n = s.read(&mut tmp).await.expect("read response head");
+        assert!(
+            n > 0,
+            "peer closed before response head: {:?}",
+            String::from_utf8_lossy(&buf)
+        );
+        buf.extend_from_slice(&tmp[..n]);
+    };
+    let head = String::from_utf8_lossy(&buf[..head_end + 4]).into_owned();
+    let mut body = buf[head_end + 4..].to_vec();
+    let lower = head.to_ascii_lowercase();
+    if lower.contains("transfer-encoding: chunked") {
+        while !body.windows(5).any(|w| w == b"0\r\n\r\n") {
+            let n = s.read(&mut tmp).await.expect("read chunked body");
+            if n == 0 {
+                break;
+            }
+            body.extend_from_slice(&tmp[..n]);
+        }
+    } else if let Some(cl) = lower.lines().find_map(|l| {
+        l.strip_prefix("content-length:")
+            .and_then(|v| v.trim().parse::<usize>().ok())
+    }) {
+        while body.len() < cl {
+            let n = s.read(&mut tmp).await.expect("read fixed body");
+            if n == 0 {
+                break;
+            }
+            body.extend_from_slice(&tmp[..n]);
+        }
+        body.truncate(cl);
+    }
+    (head, body)
+}
+
+/// Round 28 HTTP.sys parity：forwarded 头、`OPTIONS *`、自动 gzip 解压、
+/// 401/407 keep-alive 在 HTTP.sys offload 路径上同样成立（与 raw 单测对应）。
+#[cfg(target_os = "windows")]
+#[tokio::test]
+async fn httpsys_r28_forwarded_headers_options_star_gzip_and_auth_keepalive() {
+    let env = start_backed_server(http_proxy("site", "", "", ""), true).await;
+    let port = env.http_port;
+
+    // 1) X-Forwarded-* / Forwarded / X-Real-IP 与官方 Rewrite 一致。
+    let r = send_raw(
+        port,
+        b"GET /echo HTTP/1.1\r\nHost: demo.example.com\r\nConnection: close\r\n\
+          X-Forwarded-For: 1.1.1.1\r\nX-Forwarded-Host: evil.example\r\n\
+          X-Forwarded-Proto: https\r\nX-Real-IP: 9.9.9.9\r\n\
+          Forwarded: for=spoof\r\n\r\n",
+    )
+    .await;
+    assert!(r.starts_with("HTTP/1.1 200 OK"), "{r}");
+    let c = last_capture(&env.captured);
+    assert_eq!(header(&c, "x-forwarded-for"), Some("1.1.1.1, 127.0.0.1"));
+    assert_eq!(header(&c, "x-forwarded-host"), Some("demo.example.com"));
+    assert_eq!(header(&c, "x-forwarded-proto"), Some("http"));
+    assert_eq!(header(&c, "x-real-ip"), Some("9.9.9.9"));
+    assert_eq!(header(&c, "forwarded"), None);
+
+    let r = send_raw(
+        port,
+        b"GET /echo HTTP/1.1\r\nHost: demo.example.com\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(r.starts_with("HTTP/1.1 200 OK"), "{r}");
+    let c = last_capture(&env.captured);
+    assert_eq!(header(&c, "x-forwarded-host"), Some("demo.example.com"));
+    assert_eq!(header(&c, "x-forwarded-proto"), Some("http"));
+    assert_eq!(
+        header(&c, "x-real-ip"),
+        None,
+        "官方不自动添加 X-Real-IP（旧实现会加）"
+    );
+
+    // 2) OPTIONS *：未知 Host 也 200 CL0，且不访问上游。
+    let before = env.captured.lock().expect("capture").len();
+    let r = send_raw(
+        port,
+        b"OPTIONS * HTTP/1.1\r\nHost: unknown.example.com\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(r.starts_with("HTTP/1.1 200 OK"), "{r}");
+    let (_, body) = r.split_once("\r\n\r\n").expect("response head");
+    assert!(body.is_empty(), "OPTIONS * 必须 CL0：{r:?}");
+    assert_eq!(
+        env.captured.lock().expect("capture").len(),
+        before,
+        "OPTIONS * 不应访问上游"
+    );
+
+    // 3) 自动 gzip：上游看到 Accept-Encoding: gzip，访客拿到透明解压的明文。
+    let r = send_raw(
+        port,
+        b"GET /gzip HTTP/1.1\r\nHost: demo.example.com\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(r.starts_with("HTTP/1.1 200 OK"), "{r}");
+    assert!(r.contains("hello gzip\n"), "gzip 应被透明解压：{r:?}");
+    assert!(
+        !r.to_ascii_lowercase().contains("content-encoding:"),
+        "自动解压后不应再带 Content-Encoding：{r}"
+    );
+    let c = last_capture(&env.captured);
+    assert_eq!(header(&c, "accept-encoding"), Some("gzip"));
+
+    // 4) 401 keep-alive：同一条 TCP 连接在 401 后继续发带凭证的请求。
+    let auth_env = start_backed_server(http_proxy("site", "u", "p", ""), true).await;
+    let cred = auth("u", "p");
+    let mut s = TcpStream::connect(("127.0.0.1", auth_env.http_port))
+        .await
+        .expect("connect auth vhost");
+    s.write_all(b"GET /x HTTP/1.1\r\nHost: demo.example.com\r\n\r\n")
+        .await
+        .unwrap();
+    let (head, body) = read_one_http_response(&mut s).await;
+    assert!(head.starts_with("HTTP/1.1 401 Unauthorized\r\n"), "{head}");
+    let lower = head.to_ascii_lowercase();
+    assert!(
+        lower.contains("www-authenticate: basic realm=\"restricted\""),
+        "{head}"
+    );
+    assert!(
+        lower.contains("content-type: text/plain; charset=utf-8"),
+        "{head}"
+    );
+    assert_eq!(body, b"Unauthorized\n");
+    assert!(
+        !lower.contains("connection: close"),
+        "HTTP/1.1 401 keep-alive 不应带 Connection: close：{head}"
+    );
+
+    let expected = format!("Basic {cred}");
+    s.write_all(
+        format!(
+            "GET /x HTTP/1.1\r\nHost: demo.example.com\r\nAuthorization: {expected}\r\nConnection: close\r\n\r\n"
+        )
+        .as_bytes(),
+    )
+    .await
+    .unwrap();
+    let (head2, body2) = read_one_http_response(&mut s).await;
+    assert!(head2.starts_with("HTTP/1.1 200 OK\r\n"), "{head2}");
+    assert!(
+        body2.starts_with(b"pong\n"),
+        "401 后复用连接的请求应到达上游：{:?}",
+        String::from_utf8_lossy(&body2)
+    );
+    let c = last_capture(&auth_env.captured);
+    assert_eq!(header(&c, "authorization"), Some(expected.as_str()));
 }

@@ -12,13 +12,13 @@ use crate::error::Result;
 
 use super::client::{MetricsServerConfig, WebServerConfig, WebTlsConfig};
 use super::defaults::{
-    de_keepalive_seconds, default_bind_addr, default_control_port, default_heartbeat_timeout,
-    default_log_level, default_log_max_days, default_max_clock_skew,
-    default_nathole_analysis_reserve_hours, default_quic_keepalive_period,
-    default_quic_max_idle_timeout, default_quic_max_incoming_streams, default_tcp_keepalive,
-    default_tcp_mux_keepalive_interval, default_transport_protocol, default_true,
-    default_udp_packet_size, default_user_conn_timeout, default_vhost_http_timeout,
-    default_webserver_addr, default_work_conn_idle_timeout, default_work_port,
+    default_bind_addr, default_control_port, default_heartbeat_timeout, default_log_level,
+    default_log_max_days, default_max_clock_skew, default_nathole_analysis_reserve_hours,
+    default_quic_keepalive_period, default_quic_max_idle_timeout,
+    default_quic_max_incoming_streams, default_tcp_keepalive, default_tcp_mux_keepalive_interval,
+    default_transport_protocol, default_true, default_udp_packet_size, default_user_conn_timeout,
+    default_vhost_http_timeout, default_webserver_addr, default_work_conn_idle_timeout,
+    default_work_port,
 };
 use super::parse::parse_server;
 use super::ports::{de_port_ranges, port_allowed, PortRange};
@@ -285,9 +285,13 @@ pub struct ServerConfig {
     ///
     /// `0` 按官方 `Complete()` 的 `util.EmptyOr(..., 10)` 口径**折算为 10 秒**
     /// —— 而不是"不限"：不设等待上限会让对端瘫掉时用户连接永远挂着。
+    ///
+    /// 官方字段是 `int64`：`-1` 也通过 `verify`。官方 `control.go` 把它交给
+    /// `time.After(负数 * time.Second)` —— 立即到期，等于"不等工作连接"。
+    /// NFRP 用 `i64` 保留负值，`user_conn_timeout()` 对负数返回零时长。
     /// 取值入口见 [`ServerConfig::user_conn_timeout`]。
     #[serde(default = "default_user_conn_timeout")]
-    pub user_conn_timeout: u64,
+    pub user_conn_timeout: i64,
 
     /// 单个客户端**空闲工作连接池**的上限（对应 frp `maxPoolCount`）。
     ///
@@ -316,27 +320,30 @@ pub struct ServerConfig {
     /// 对官方对端完全互通：官方 yamux 的 Ping 由 crate 原生应答，反向的
     /// Ping/Pong 也照常流动，本看门狗只是补上"静默即断"的判定。
     ///
-    /// `0` 表示**关闭看门狗**—— 项目约定
+    /// `0`（以及官方允许的负数）表示**关闭看门狗**—— 项目约定
     /// "0 = 关掉这项"；官方把 0 折算成 30，这里不复刻。
     ///
+    /// 官方字段是 `int64`：负数在 `verify` 通过（Go yamux 的
+    /// `time.After(负数)` 会立刻到期）；NFRP 保留负值并在运行期按 `<= 0`
+    /// 当"关闭"。
+    ///
     /// 只在 `tcp_mux = true` 时有意义（官方注释同）。
-    #[serde(
-        default = "default_tcp_mux_keepalive_interval",
-        deserialize_with = "de_keepalive_seconds"
-    )]
-    pub tcp_mux_keepalive_interval: u64,
+    #[serde(default = "default_tcp_mux_keepalive_interval")]
+    pub tcp_mux_keepalive_interval: i64,
 
     /// QUIC 心跳间隔（秒，官方 `transport.quic.keepalivePeriod`，默认 10）。
     ///
     /// 仅 QUIC 监听使用；0 按官方 `util.EmptyOr` 语义回落默认值 10。
+    /// 官方 `QUICOptions` 三个字段都是 Go `int`（`verify` 接受负值）；
+    /// NFRP 用 `i64` 保留，运行期按 `<= 0` 当未设置回落默认。
     #[serde(default = "default_quic_keepalive_period")]
-    pub quic_keepalive_period: u64,
+    pub quic_keepalive_period: i64,
 
     /// QUIC 连接空闲超时（秒，官方 `transport.quic.maxIdleTimeout`，默认 30）。
     ///
     /// 仅 QUIC 监听使用；0 回落默认值 30。
     #[serde(default = "default_quic_max_idle_timeout")]
-    pub quic_max_idle_timeout: u64,
+    pub quic_max_idle_timeout: i64,
 
     /// 一条 QUIC 连接允许客户端同时打开的双向流上限（官方
     /// `transport.quic.maxIncomingStreams`，默认 100000）。
@@ -344,7 +351,7 @@ pub struct ServerConfig {
     /// 默认必须覆盖 quinn 自带的 100：否则一条 QUIC 连接只能承载
     /// 「1 控制流 + 99 工作流」，再多的工作连接会一直等流配额。
     #[serde(default = "default_quic_max_incoming_streams")]
-    pub quic_max_incoming_streams: u64,
+    pub quic_max_incoming_streams: i64,
 
     /// 控制口接下的 TCP 连接的 keepalive 空闲时长（秒，对应 frp
     /// `tcpKeepalive`，官方默认 7200）。
@@ -355,13 +362,14 @@ pub struct ServerConfig {
     ///
     /// `0` 表示**不打开**（内核默认行为）；官方把 0 折算成 7200，这里不复刻。
     ///
+    /// 官方是 `int64`，注释明确**负数 = 关闭 keep-alive**（golib mux 对
+    /// `keepAlive < 0` 调 `SetKeepAlive(false)`）。NFRP 用 `i64` 保留负值，
+    /// 运行期只对 `> 0` 打开。
+    ///
     /// 只作用于 TCP 主端口；vhost / dashboard 端口与 KCP / QUIC 不受影响
     /// （与官方只包装主监听器一致）。
-    #[serde(
-        default = "default_tcp_keepalive",
-        deserialize_with = "de_keepalive_seconds"
-    )]
-    pub tcp_keepalive: u64,
+    #[serde(default = "default_tcp_keepalive")]
+    pub tcp_keepalive: i64,
 
     /// frp 兼容模式端口（控制连接与工作连接复用同一个端口）。
     /// 未配置时回退到 `control_port`；显式 `0` 按官方 `Complete()` 折算成默认 7000。
@@ -444,8 +452,13 @@ pub struct ServerConfig {
     ///
     /// 0 = 不限。对应官方 `vhost.HTTPReverseProxyOptions.ResponseHeaderTimeoutS`：
     /// 内网服务连上了却迟迟不回响应头时，服务端不会一直挂着这条用户连接。
+    ///
+    /// 官方字段是 `int64`：`-1` 也能通过 `verify`。官方
+    /// `NewHTTPReverseProxy` 对 `<= 0` 的取值会回落默认 60 秒；NFRP 保留
+    /// 0 = 不限的既有约定，负值则按官方回落默认 60 秒（见
+    /// [`ServerConfig::vhost_http_timeout`]）。
     #[serde(default = "default_vhost_http_timeout")]
-    pub vhost_http_timeout: u64,
+    pub vhost_http_timeout: i64,
 
     /// 自定义 404 页面文件路径（对应 frp `custom404Page`）。空 = 用内置提示。
     ///
@@ -690,13 +703,15 @@ pub struct ServerConfig {
     ///   （某些游戏 / 私有协议单包就上千字节）—— 那是静默的数据损坏；
     /// * 想把行为对齐官方的部署，显式配 `udpPacketSize = 1500` 即可。
     ///
-    /// 取值会被夹在 `[1, 65507]`：0 或超限都没有意义。
+    /// 官方字段是 `int64`：`-1` 也能通过 `verify`。运行期经
+    /// [`super::clamp_udp_packet_size`] 把 `<= 0` 当未设置（退回 NFRP 默认
+    /// 65507），超限夹到 65507；不会像 Go 的负长度那样 panic。
     #[serde(
         default = "default_udp_packet_size",
         rename = "udpPacketSize",
         alias = "udp_packet_size"
     )]
-    pub udp_packet_size: usize,
+    pub udp_packet_size: i64,
 
     /// 面板静态资源目录（官方 frps 的 `webServer.assetsDir`）。
     ///
@@ -734,12 +749,16 @@ pub struct ServerConfig {
     /// 官方默认 168（7 天）。NFrp 目前只实现 mode 0，因此这里的记录用于
     /// 统计每一对 client/visitor 的反复配对情况，并按此值过期清理；它是
     /// 真实的资源上限，不是只解析不生效的占位字段。
+    ///
+    /// 官方字段是 `int64`：`-1` 也能通过 `verify`。官方 analyzer 用
+    /// `now.Sub(last) > reserve` 判定过期 —— 负数等于全部立即过期；
+    /// NFRP 保留负值并在安装时按 `max(0)` 处理（0 小时 = 清空分析缓存）。
     #[serde(
         default = "default_nathole_analysis_reserve_hours",
         rename = "natholeAnalysisDataReserveHours",
         alias = "nathole_analysis_data_reserve_hours"
     )]
-    pub nathole_analysis_data_reserve_hours: u64,
+    pub nathole_analysis_data_reserve_hours: i64,
 
     /// 官方 `[[httpPlugins]]`：登录 / 注册 / 心跳等事件的 HTTP 钩子。
     #[serde(default, rename = "httpPlugins", alias = "http_plugins")]
@@ -1134,9 +1153,21 @@ impl ServerConfig {
     }
 
     /// vhost HTTP 等待内网响应头的超时；0 表示不限。
+    ///
+    /// 官方 `NewHTTPReverseProxy` 把 `<= 0` 折算成默认 60 秒；NFRP 保留
+    /// `0 = 不限` 的既有约定，因此只有**负值**走官方的默认值回落。
     pub fn vhost_http_timeout(&self) -> Option<std::time::Duration> {
-        (self.vhost_http_timeout > 0)
-            .then(|| std::time::Duration::from_secs(self.vhost_http_timeout))
+        if self.vhost_http_timeout < 0 {
+            Some(std::time::Duration::from_secs(
+                super::defaults::DEFAULT_VHOST_HTTP_TIMEOUT as u64,
+            ))
+        } else if self.vhost_http_timeout == 0 {
+            None
+        } else {
+            Some(std::time::Duration::from_secs(
+                self.vhost_http_timeout as u64,
+            ))
+        }
     }
 
     /// 数据面实际生效的监听地址：代理端口 / 虚拟主机 / tcpmux 都绑它
@@ -1162,11 +1193,17 @@ impl ServerConfig {
     ///
     /// `0` 按官方 `Complete()` 的 `util.EmptyOr(..., 10)` 口径**折算为默认值 10**，
     /// 而不是"不限" —— 不设等待上限会让对端瘫掉时用户连接永远挂着。
+    ///
+    /// 负数与官方 `time.After(负数)` 一致：立即到期（`Duration::ZERO`），
+    /// 即不再等待工作连接、用户连接立即失败。
     pub fn user_conn_timeout(&self) -> std::time::Duration {
+        if self.user_conn_timeout < 0 {
+            return std::time::Duration::ZERO;
+        }
         let secs = if self.user_conn_timeout == 0 {
             10
         } else {
-            self.user_conn_timeout
+            self.user_conn_timeout as u64
         };
         std::time::Duration::from_secs(secs)
     }

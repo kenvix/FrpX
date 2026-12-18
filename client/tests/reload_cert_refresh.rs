@@ -7,8 +7,8 @@
 //! 2. 把 cert1 换成**同长度** cert2 并把文件 mtime 恢复到原值（stamp 完全不变），
 //!    跑 `nfrp-client reload -c` 后，vhost TLS 必须开始发 cert2；
 //! 3. 写入坏证书再 reload：reload 仍成功（rc 0），旧 cert2 继续生效，且
-//!    `/api/status` 对应代理 `register_error` 带 `reload plugin https2http: ...`
-//!    （`registered` 仍为 true）；恢复 cert2 并 reload 后错误清掉。
+//!    官方形状的 `/api/status` 对应代理 `err` 带 `reload plugin https2http: ...`
+//!    （`status` 仍为 `running`）；恢复 cert2 并 reload 后错误清掉。
 //!
 //! 同目录下找不到 `nfrp-server` 时打印 skip（与 `http_upgrade_e2e.rs` 一致）。
 
@@ -204,22 +204,30 @@ fn http_get_status(port: u16) -> Result<String, String> {
     Ok(body.to_string())
 }
 
-/// 在 `/api/status` 的 proxies 里按名字找一条，返回 `(registered, register_error)`。
+/// 在官方形状的 `/api/status`（顶层 `type -> []ProxyStatusResp`）里按名字找
+/// 一条，返回 `(registered, err)`：`running` 等价于「已注册」，`err` 即
+/// 官方 `WorkingStatus.Err`。这个 helper 同时钉住：NFRP 客户端的 `/api/status`
+/// 必须能被官方 frpc 的 SDK 形状直接解码（不能再包 `{"data": ...}`）。
 fn status_proxy(port: u16, name: &str) -> Result<(bool, String), String> {
     let body = http_get_status(port)?;
     let v: serde_json::Value =
         serde_json::from_str(&body).map_err(|e| format!("bad status JSON: {e}: {body}"))?;
-    let proxies = v["data"]["proxies"]
-        .as_array()
-        .ok_or_else(|| format!("status has no data.proxies: {body}"))?;
-    let p = proxies
-        .iter()
-        .find(|p| p["name"] == name)
-        .ok_or_else(|| format!("status missing proxy {name}: {body}"))?;
-    Ok((
-        p["registered"].as_bool().unwrap_or(false),
-        p["register_error"].as_str().unwrap_or_default().to_string(),
-    ))
+    for proxies in v
+        .as_object()
+        .ok_or_else(|| format!("status is not a map: {body}"))?
+        .values()
+    {
+        let Some(proxies) = proxies.as_array() else {
+            continue;
+        };
+        if let Some(p) = proxies.iter().find(|p| p["name"] == name) {
+            return Ok((
+                p["status"] == "running",
+                p["err"].as_str().unwrap_or_default().to_string(),
+            ));
+        }
+    }
+    Err(format!("status missing proxy {name}: {body}"))
 }
 
 fn wait_until<T>(timeout: Duration, mut f: impl FnMut() -> Option<T>) -> Option<T> {
@@ -414,7 +422,7 @@ fn reload_refreshes_same_stamp_cert_and_reports_invalid_pem_in_status() {
     });
     let (registered, error) = bad_status.unwrap_or_else(|| {
         panic!(
-            "坏证书 reload 后 /api/status 的 tls.register_error 必须非空。\nreload: {reload_out}\n{}",
+            "坏证书 reload 后 /api/status 的 tls.err 必须非空。\nreload: {reload_out}\n{}",
             dump_logs()
         )
     });

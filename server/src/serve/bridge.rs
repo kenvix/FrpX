@@ -170,7 +170,8 @@ pub(crate) async fn gate_new_user_conn(registry: &Registry, ctx: &NewUserConnCtx
 }
 
 pub fn spawn_bridge(user: PendingUser, work: WorkItem, registry: Arc<Registry>) {
-    tokio::spawn(async move {
+    let shutdown = registry.shutdown();
+    let relay = async move {
         // 官方 `[[httpPlugins]]`：NewUserConn。
         //
         // 走 `spawn_bridge` 的用户连接路径（tcp / ssh / visitor 的 stcp /
@@ -191,7 +192,17 @@ pub fn spawn_bridge(user: PendingUser, work: WorkItem, registry: Arc<Registry>) 
         if let Err(e) = bridge(user, work, &registry).await {
             debug!("转发结束：{e:#}");
         }
-    });
+    };
+    // 优雅关闭：把整条 relay 任务挂到协调器下。收到退出信号后，已有 relay
+    // 会被等到宽限期结束；宽限期到仍未结束的由 `abort_tracked` 显式 abort
+    // （drop 用户 / 工作流，对端看到连接关闭）。未安装协调器（直接调用的
+    // 单元测试）时与原先完全一致，仍是裸 `tokio::spawn`。
+    match shutdown {
+        Some(shutdown) => shutdown.spawn_tracked(relay),
+        None => {
+            tokio::spawn(relay);
+        }
+    }
 }
 
 /// 通知客户端这条工作连接属于哪个代理，然后开始双向转发原始字节。
@@ -353,7 +364,8 @@ pub(super) fn spawn_sudp_bridge(
     bandwidth_limiter: Option<Arc<throttle::SharedLimiter>>,
     slot: crate::pool::ConnSlot,
 ) {
-    tokio::spawn(async move {
+    let shutdown = registry.shutdown();
+    let relay = async move {
         let _slot = slot;
         // SUDP visitor 不经过 `spawn_bridge`，这里补上同一个 `NewUserConn`
         // 插件闸；拒绝语义与普通用户连接一致（计数、审计、关闭并释放配额）。
@@ -374,7 +386,13 @@ pub(super) fn spawn_sudp_bridge(
         {
             debug!("SUDP 转发结束：{e:#}");
         }
-    });
+    };
+    match shutdown {
+        Some(shutdown) => shutdown.spawn_tracked(relay),
+        None => {
+            tokio::spawn(relay);
+        }
+    }
 }
 
 async fn sudp_bridge(

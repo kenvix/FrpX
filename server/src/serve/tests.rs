@@ -17,7 +17,7 @@ use std::{
 use anyhow::Result;
 use nfrp_common::{
     config::ServerConfig,
-    frp::{conn::FrpConn, msg::FrpMessage},
+    frp::{conn::FrpConn, msg::FrpMessage, stream::BoxStream},
 };
 
 use crate::{
@@ -1024,7 +1024,7 @@ fn oidc无token时_nlink身份与续传密钥使用随机密钥() {
 
 /// 登录前闸门的核心不变量：控制流握手返回 ≠ 已被 `Registry` 接纳。
 /// `max_clients` 拒绝（`handle_control` 在 `registry.insert` 前返回 Err）时
-/// 会话必须继续受 2 流预算约束；真正登记之后才免闸。
+/// 会话必须继续受 2 流预算约束；`note_admitted` 确认真正登记之后才免闸。
 #[test]
 fn 登录闸门在max_clients拒绝后继续计数并在登记后放开() {
     use super::conn::SessionLoginGate;
@@ -1041,35 +1041,36 @@ fn 登录闸门在max_clients拒绝后继续计数并在登记后放开() {
     // 控制流握手通过：只记待定 run_id；此时尚未 registry.insert。
     gate.begin_control("rejected-run");
     assert!(
-        !gate.is_logged_in(&registry),
+        !gate.is_logged_in(),
         "未登记进在线表的 run_id 不能算登录成功"
     );
     // 旧代码此时已置 authed=true，于是下面 3 条全放行（绕过 2 流预算）。
-    assert!(gate.allow_stream(&registry), "登录前第 1 条流应放行");
-    assert!(gate.allow_stream(&registry), "登录前第 2 条流应放行");
+    assert!(gate.allow_stream(), "登录前第 1 条流应放行");
+    assert!(gate.allow_stream(), "登录前第 2 条流应放行");
     assert!(
-        !gate.allow_stream(&registry),
+        !gate.allow_stream(),
         "登录前第 3 条流必须触发上限（否则 max_clients 拒绝的会话绕过预算）"
     );
     // handle_control 在登记前失败（max_clients 拒绝路径）⇒ 清掉待定项。
     gate.finish_control("rejected-run", false);
-    assert!(!gate.is_logged_in(&registry));
+    assert!(!gate.is_logged_in());
 
     // 名额释放后，一个新会话真正被接纳 ⇒ 之后流免闸。
     drop(occupant);
     let admitted = client_named("admitted-run", &registry);
     let _guard = registry.insert(admitted).expect("名额已释放");
     gate.begin_control("admitted-run");
-    assert!(gate.is_logged_in(&registry), "登记进在线表后应确认登录成功");
+    gate.note_admitted("admitted-run");
+    assert!(gate.is_logged_in(), "登记进在线表后应确认登录成功");
     for i in 0..10 {
-        assert!(gate.allow_stream(&registry), "登录后第 {i} 条流应免闸");
+        assert!(gate.allow_stream(), "登录后第 {i} 条流应免闸");
     }
 
     // handle_control 正常返回（Ok）也视为已登录（续传 / 断开场景）。
     let gate2 = SessionLoginGate::new();
     gate2.begin_control("resumed-run");
     gate2.finish_control("resumed-run", true);
-    assert!(gate2.is_logged_in(&registry));
+    assert!(gate2.is_logged_in());
 }
 
 fn free_udp_port() -> u16 {
@@ -1364,75 +1365,114 @@ async fn login_plain_mux(
     (conn, run_id)
 }
 
-/// Round 27 F2/F1 的闸门状态机回归：
+/// Round 28 闸门状态机：
 ///
-/// * 写成功 LoginResp 之前 `mark_login_resp(..., true)` 就应免闸（即使
-///   `Registry` 还没 insert）——旧实现要等 `handle_control` / `insert` 之后；
-/// * 可接纳登录的会话在控制任务退出（正常 / 失败 / 被取消）时关闭 yamux；
-/// * `max_clients` 拒绝路径（`may_admit=false`）保持闸门计数，控制任务失败
-///   退出时**不**立即关会话（既有 2 流预算回归依赖它）。
+/// * `mark_login_resp(..., true)` 只提供 provisional 免闸；实际登记前失败
+///   （`finish_control(false)`）必须回滚，后续流重新受 2 流预算约束；
+/// * `note_admitted`（`handle_control` 真正 insert / reattach 后调用）之后即使
+///   控制异常退出也算已登录，并关闭 yamux 会话；
+/// * 未实际接纳的失败退出不关闭 yamux，保留会话给登录前预算（`max_clients`
+///   拒绝契约；旧实现因 `committed` 残留会立即关会话）。
 #[tokio::test]
-async fn 登录闸门_写登录响应前标记可接纳并关闭会话() {
+async fn 登录闸门_未实际登记前不永久提交且可回滚() {
     use super::conn::SessionLoginGate;
-
-    let registry = Arc::new(Registry::new(ServerLimits {
-        max_clients: 1,
-        ..Default::default()
-    }));
-    let gate = SessionLoginGate::new();
-    gate.mark_login_resp("fresh-run", true);
-    assert!(
-        gate.is_logged_in(&registry),
-        "可接纳的成功 LoginResp 写出之前就应视为已登录（官方 markLoggedIn 顺序）"
-    );
-    for i in 0..10 {
-        assert!(gate.allow_stream(&registry), "登录后并发第 {i} 条流应免闸");
-    }
-    // 并发竞态下 handler 随后失败（例如名额被另一登录抢走）：committed 已
-    // 置位，控制任务退出仍要关闭 yamux 会话。
-    gate.finish_control("fresh-run", false);
-    assert!(
-        gate.is_logged_in(&registry),
-        "已写出成功 LoginResp 的会话失败退出后也不应重新按登录前流计数"
-    );
 
     let (srv, _cli) = tokio::io::duplex(4096);
     let mut acc = nfrp_common::frp::mux::serve(Box::pin(srv), None);
-    let gate_close = SessionLoginGate::new_with_close(acc.close_handle());
-    gate_close.mark_login_resp("race-run", true);
-    gate_close.on_control_task_end();
-    let end = tokio::time::timeout(Duration::from_secs(1), acc.accept())
-        .await
-        .expect("控制任务退出后 accept 应立即返回");
-    assert!(
-        end.is_none(),
-        "可接纳登录的会话在控制任务退出后必须立即关闭"
-    );
+    let gate = SessionLoginGate::new_with_close(acc.close_handle());
 
-    // max_clients 已满：may_admit=false → 继续计数，控制失败退出不能关会话。
-    let (srv2, _cli2) = tokio::io::duplex(4096);
-    let mut acc2 = nfrp_common::frp::mux::serve(Box::pin(srv2), None);
-    let gate_rejected = SessionLoginGate::new_with_close(acc2.close_handle());
-    gate_rejected.mark_login_resp("rejected-run", false);
-    assert!(!gate_rejected.is_logged_in(&registry));
-    assert!(gate_rejected.allow_stream(&registry));
-    assert!(gate_rejected.allow_stream(&registry));
+    // 成功 LoginResp 已写：provisional 期间并发流免闸。
+    gate.mark_login_resp("race-run", true);
+    assert!(gate.is_logged_in(), "provisional 期间应免闸");
+    for i in 0..10 {
+        assert!(gate.allow_stream(), "provisional 期间第 {i} 条流应免闸");
+    }
+
+    // 实际登记前失败（如 may_admit 为真但 registry.insert 因并发 / 错误失败）。
+    gate.finish_control("race-run", false);
     assert!(
-        !gate_rejected.allow_stream(&registry),
-        "max_clients 拒绝路径仍受登录前 2 流预算约束"
+        !gate.is_logged_in(),
+        "未实际登记的成功 LoginResp 在控制失败后必须回滚，不能永久 committed"
     );
-    gate_rejected.finish_control("rejected-run", false);
-    gate_rejected.on_control_task_end();
-    let held = tokio::time::timeout(Duration::from_millis(200), acc2.accept()).await;
+    assert!(gate.allow_stream(), "回滚后第 1 条登录前流应放行");
+    assert!(gate.allow_stream(), "回滚后第 2 条登录前流应放行");
+    assert!(
+        !gate.allow_stream(),
+        "回滚后仍受登录前 2 流预算约束（旧实现 committed 残留会无限放行）"
+    );
+    gate.on_control_task_end(Some("race-run"));
+    let held = tokio::time::timeout(Duration::from_millis(200), acc.accept()).await;
     assert!(
         held.is_err(),
-        "max_clients 拒绝路径不应立即关闭 yamux 会话（要留给闸门继续计数）"
+        "yamux 未实际接纳的控制失败退出不应关闭会话（要保留 2 流 / 30 秒预算）"
     );
-    acc2.close_handle().close();
-    let end2 = tokio::time::timeout(Duration::from_secs(1), acc2.accept())
+
+    // 真正登记（note_admitted）后才算已登录；此后的失败退出仍关闭 yamux。
+    gate.mark_login_resp("admitted-run", true);
+    gate.note_admitted("admitted-run");
+    assert!(gate.is_logged_in());
+    gate.finish_control("admitted-run", false);
+    assert!(
+        gate.is_logged_in(),
+        "已实际登记的控制即使异常退出也应算已登录"
+    );
+    gate.on_control_task_end(Some("admitted-run"));
+    let end = tokio::time::timeout(Duration::from_secs(1), acc.accept())
         .await
-        .expect("close 后 accept 应立即返回");
-    assert!(end2.is_none());
+        .expect("实际登记的控制退出后 accept 应立即返回");
+    assert!(
+        end.is_none(),
+        "已实际登记的控制退出后必须立即关闭 yamux 会话"
+    );
+}
+
+/// Round 28：provisional 到点不能直接杀会话；回滚后必须重新武装原 30s 截止
+/// （否则 `may_admit` 失败后 yamux accept 循环会永久停在无截止的等待上）。
+#[tokio::test]
+async fn yamux_登录闸门provisional超时回滚后重新武装截止() {
+    use super::conn::{wait_next_mux_stream, NextMuxStream, SessionLoginGate};
+
+    let (srv, _cli) = tokio::io::duplex(4096);
+    let mut acc = nfrp_common::frp::mux::serve(Box::pin(srv), None);
+    let gate = SessionLoginGate::new_with_close(acc.close_handle());
+    gate.mark_login_resp("late-register", true);
+    let short_deadline = tokio::time::Instant::now() + Duration::from_millis(60);
+
+    // 到点时仍只是 provisional：返回 ProvisionalTimeout（调用方会解除截止，
+    // 暂不杀会话）。
+    let mut provisional_timeout = false;
+    for _ in 0..8 {
+        match wait_next_mux_stream(&mut acc, &gate, short_deadline, true).await {
+            NextMuxStream::GateChanged => continue,
+            NextMuxStream::ProvisionalTimeout => {
+                provisional_timeout = true;
+                break;
+            }
+            NextMuxStream::Stream(_) => panic!("会话不应交出流"),
+            NextMuxStream::Timeout => panic!("provisional 到点不应直接关闭会话"),
+        }
+    }
+    assert!(
+        provisional_timeout,
+        "provisional 到点应返回 ProvisionalTimeout"
+    );
+
+    // 实际登记前失败 → 回滚；原 deadline 已过，重新武装后应立刻 Timeout。
+    gate.finish_control("late-register", false);
+    assert!(!gate.is_logged_in(), "回滚后不得保持已登录");
+    let timed_out = tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            match wait_next_mux_stream(&mut acc, &gate, short_deadline, true).await {
+                NextMuxStream::GateChanged => continue,
+                other => return matches!(other, NextMuxStream::Timeout),
+            }
+        }
+    })
+    .await;
+    assert!(
+        timed_out.unwrap_or(false),
+        "回滚后应重新按原截止时间判断，并在已超时时返回 Timeout"
+    );
 }
 
 /// Round 27 F1：控制连接退出后，旧 yamux TCP 必须立即关闭，不能等 30s 空闲
@@ -1760,6 +1800,336 @@ async fn yamux_登录resp后并发流不再误触登录前上限() {
     server.abort();
 }
 
+/// Round 28：`may_admit=true` 来自 NLink `resume_requested`，但实际 `insert`
+/// 因 `max_clients` 失败——旧实现把 gate 永久 committed 并在控制退出时关闭
+/// yamux 会话；现在必须回滚，保留会话继续按 2 流登录前预算计数。
+#[cfg(feature = "nlink")]
+#[tokio::test]
+async fn yamux_nlink续传被拒后仍受登录前流预算约束() {
+    use nfrp_common::{
+        frp::{conn, msg::FrpMessage, wire::MAGIC_V2, WireVersion},
+        nlink::{frame::Preamble, Caps, ConnectionId, CAP_RESUME, FLAG_RESUME},
+        security::Credential,
+    };
+    use tokio::io::AsyncWriteExt;
+
+    let mut cfg = ServerConfig {
+        bind_addr: "127.0.0.1".into(),
+        token: "tok".into(),
+        tcp_mux: true,
+        ..Default::default()
+    };
+    cfg.nlink.enable = true;
+    cfg.nlink.features = vec!["resume".into()];
+    let registry = Arc::new(Registry::new(ServerLimits {
+        max_clients: 1,
+        ..Default::default()
+    }));
+    let occupant = registry
+        .insert(client_named("occupant", &registry))
+        .expect("先占满 max_clients=1");
+    let (port, server) = start_core_test_server(cfg, registry.clone()).await;
+
+    let (mux, eof) = open_eof_mux(port).await;
+    let ctrl_stream = mux.open_stream().await.expect("开控制流");
+    let mut pre = Preamble::new(Caps::new(CAP_RESUME), ConnectionId::random());
+    pre.flags |= FLAG_RESUME;
+    let (mut ctrl, _run_id, _, _) = tokio::time::timeout(
+        Duration::from_secs(5),
+        conn::client_handshake_with_run_id(
+            ctrl_stream,
+            WireVersion::V2,
+            &Credential::Token("tok".into()),
+            "r28-resume-rejected",
+            "alice",
+            &std::collections::HashMap::new(),
+            0,
+            Default::default(),
+            Some(pre),
+            None,
+        ),
+    )
+    .await
+    .expect("握手超时")
+    .expect("认证 / 授权应通过（max_clients 在 handle_control 内拒绝）");
+
+    // 读拒绝消息；NLink ResumeResp 会被 recv_msg 收入 inbox 并继续读。
+    let rejected = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match ctrl.recv_msg().await {
+                Ok(Some(FrpMessage::NewProxyResp(resp))) => return resp,
+                Ok(Some(_)) => continue,
+                other => panic!("等待 max_clients 拒绝时连接结束：{other:?}"),
+            }
+        }
+    })
+    .await
+    .expect("等待 max_clients 拒绝超时");
+    assert!(
+        rejected.error.contains("too many clients"),
+        "应收到 max_clients 拒绝：{}",
+        rejected.error
+    );
+
+    // 关键：may_admit=true 但实际登记失败后 gate 必须回滚，且 yamux 会话保留。
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !eof.load(std::sync::atomic::Ordering::SeqCst),
+        "NLink 续传被 max_clients 拒绝后，yamux 会话应保留给 2 流登录前预算（旧实现会立即关闭）"
+    );
+
+    // control 流已占 1 条登录前额度；再开 2 条停滞流 → 第 2 条触发上限并关闭。
+    let mut stalled = Vec::new();
+    for _ in 0..2 {
+        let mut s = mux.open_stream().await.expect("停滞流");
+        s.write_all(MAGIC_V2).await.expect("写魔术字");
+        stalled.push(s);
+    }
+    assert!(
+        wait_eof(&eof, Duration::from_secs(2)).await,
+        "回滚后超过登录前 2 流预算应立即关闭 yamux 会话"
+    );
+    drop((stalled, ctrl, occupant, mux, eof));
+    server.abort();
+}
+
+/// Round 28：QUIC 控制连接正常退出后整条 QUIC 连接必须关闭。旧实现 gate 没有
+/// 关闭句柄，`handle_control` 退出后 gate 永久已登录（无 30 秒截止、流无限）。
+#[tokio::test]
+async fn quic_控制退出后关闭整条会话() {
+    use nfrp_common::{
+        frp::{conn, quic, WireVersion},
+        security::Credential,
+    };
+
+    let qport = free_udp_port();
+    let cfg = ServerConfig {
+        bind_addr: "127.0.0.1".into(),
+        token: "tok".into(),
+        quic_bind_port: Some(qport),
+        ..Default::default()
+    };
+    let registry = Arc::new(Registry::unlimited());
+    let server_registry = registry.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind tcp");
+    let server = tokio::spawn(async move {
+        let _ = super::serve_on(listener, Arc::new(cfg), server_registry).await;
+    });
+    let addr = SocketAddr::from(([127, 0, 0, 1], qport));
+    let mut pair = None;
+    for _ in 0..80 {
+        if let Ok(p) = quic::connect_with_timeout(&addr, None, Duration::from_millis(300)).await {
+            pair = Some(p);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let (_endpoint, qconn) = pair.expect("QUIC 监听应在超时内就绪");
+    let (send, recv) = qconn.open_bi().await.expect("开控制流");
+    let stream: BoxStream = Box::pin(quic::QuicStream::new(send, recv));
+    let (ctrl, _run_id, _, _) = tokio::time::timeout(
+        Duration::from_secs(5),
+        conn::client_handshake(
+            stream,
+            WireVersion::V2,
+            &Credential::Token("tok".into()),
+            "r28-quic-control",
+            "alice",
+            &std::collections::HashMap::new(),
+            0,
+            Default::default(),
+        ),
+    )
+    .await
+    .expect("QUIC 登录握手超时")
+    .expect("QUIC 登录应成功");
+    assert!(wait_client_count(&registry, 1, Duration::from_secs(2)).await);
+
+    drop(ctrl);
+    assert!(wait_client_count(&registry, 0, Duration::from_secs(2)).await);
+    let closed = tokio::time::timeout(Duration::from_secs(2), qconn.closed()).await;
+    assert!(
+        closed.is_ok(),
+        "QUIC 控制退出后整条 QUIC 连接必须关闭（旧实现 gate 永久已登录、连接悬空）"
+    );
+    server.abort();
+}
+
+/// Round 28：QUIC 控制登录被 `max_clients` 拒绝后必须关闭整条 QUIC 连接
+/// （不能只丢控制流，把 gate 留在半登录 / 无截止状态）。
+#[tokio::test]
+async fn quic_登录被max_clients拒绝后关闭会话() {
+    use nfrp_common::{
+        frp::{conn, msg::FrpMessage, quic, WireVersion},
+        security::Credential,
+    };
+
+    let qport = free_udp_port();
+    let cfg = ServerConfig {
+        bind_addr: "127.0.0.1".into(),
+        token: "tok".into(),
+        quic_bind_port: Some(qport),
+        ..Default::default()
+    };
+    let registry = Arc::new(Registry::new(ServerLimits {
+        max_clients: 1,
+        ..Default::default()
+    }));
+    let occupant = registry
+        .insert(client_named("occupant", &registry))
+        .expect("先占满 max_clients=1");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind tcp");
+    let server = tokio::spawn(async move {
+        let _ = super::serve_on(listener, Arc::new(cfg), registry).await;
+    });
+    let addr = SocketAddr::from(([127, 0, 0, 1], qport));
+    let mut pair = None;
+    for _ in 0..80 {
+        if let Ok(p) = quic::connect_with_timeout(&addr, None, Duration::from_millis(300)).await {
+            pair = Some(p);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let (_endpoint, qconn) = pair.expect("QUIC 监听应在超时内就绪");
+    let (send, recv) = qconn.open_bi().await.expect("开控制流");
+    let stream: BoxStream = Box::pin(quic::QuicStream::new(send, recv));
+    let (mut ctrl, _run_id, _, _) = tokio::time::timeout(
+        Duration::from_secs(5),
+        conn::client_handshake(
+            stream,
+            WireVersion::V2,
+            &Credential::Token("tok".into()),
+            "r28-quic-rejected",
+            "alice",
+            &std::collections::HashMap::new(),
+            0,
+            Default::default(),
+        ),
+    )
+    .await
+    .expect("QUIC 登录握手超时")
+    .expect("认证 / 授权应通过（max_clients 在 handle_control 内拒绝）");
+
+    let rejected = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match ctrl.recv_msg().await {
+                Ok(Some(FrpMessage::NewProxyResp(resp))) => return resp,
+                Ok(Some(_)) => continue,
+                other => panic!("等待 max_clients 拒绝时连接结束：{other:?}"),
+            }
+        }
+    })
+    .await
+    .expect("等待 max_clients 拒绝超时");
+    assert!(
+        rejected.error.contains("too many clients"),
+        "应收到 max_clients 拒绝：{}",
+        rejected.error
+    );
+    drop(ctrl);
+
+    let closed = tokio::time::timeout(Duration::from_secs(2), qconn.closed()).await;
+    assert!(
+        closed.is_ok(),
+        "被 max_clients 拒绝的 QUIC 控制连接应关闭整条 QUIC 会话"
+    );
+    drop(occupant);
+    server.abort();
+}
+
+/// Round 28：QUIC gate 在 provisional 失败后回滚，并通过 `conn.close(...)`
+/// 关闭整条连接（不留下永久已登录 / 无截止的 QUIC 会话）。
+#[tokio::test]
+async fn 登录闸门_quic未接纳控制失败关闭连接() {
+    use super::conn::SessionLoginGate;
+    use nfrp_common::frp::quic;
+
+    let endpoint = quic::listen(&"127.0.0.1:0".parse().expect("addr"))
+        .await
+        .expect("listen");
+    let addr = endpoint.local_addr().expect("local_addr");
+    let server = tokio::spawn(async move {
+        let incoming = endpoint.accept().await.expect("accept");
+        incoming
+            .accept()
+            .expect("incoming")
+            .await
+            .expect("handshake")
+    });
+    let (_client_ep, client_conn) = quic::connect_with_timeout(&addr, None, Duration::from_secs(3))
+        .await
+        .expect("connect");
+    let server_conn = server.await.expect("server task");
+
+    let gate = SessionLoginGate::new_with_quic_close(server_conn);
+    gate.mark_login_resp("rejected-quic", true);
+    assert!(gate.is_logged_in(), "provisional 期间 QUIC gate 应临时免闸");
+    gate.finish_control("rejected-quic", false);
+    assert!(
+        !gate.is_logged_in(),
+        "未实际登记的控制失败必须回滚 QUIC gate（旧实现永久已登录）"
+    );
+    gate.on_control_task_end(Some("rejected-quic"));
+    let closed = tokio::time::timeout(Duration::from_secs(2), client_conn.closed()).await;
+    assert!(
+        closed.is_ok(),
+        "QUIC gate 未接纳控制失败时应 conn.close 整条连接"
+    );
+}
+
+/// Round 28 review：同一条 QUIC 连接上两条已接纳控制流（NLink 多路复用）时，
+/// 先结束的一条不能把仍在运行的会话一起关掉；最后一条结束后宽限到期才关闭。
+#[tokio::test]
+async fn quic_多控制流_先结束一条不能关掉仍在运行的另一条() {
+    use super::conn::SessionLoginGate;
+    use nfrp_common::frp::quic;
+
+    let endpoint = quic::listen(&"127.0.0.1:0".parse().expect("addr"))
+        .await
+        .expect("listen");
+    let addr = endpoint.local_addr().expect("local_addr");
+    let server = tokio::spawn(async move {
+        let incoming = endpoint.accept().await.expect("accept");
+        incoming
+            .accept()
+            .expect("incoming")
+            .await
+            .expect("handshake")
+    });
+    let (_client_ep, client_conn) = quic::connect_with_timeout(&addr, None, Duration::from_secs(3))
+        .await
+        .expect("connect");
+    let server_conn = server.await.expect("server task");
+    let gate = SessionLoginGate::new_with_quic_close(server_conn);
+    for id in ["ctrl-a", "ctrl-b"] {
+        gate.begin_control(id);
+        gate.mark_login_resp(id, true);
+        gate.note_admitted(id);
+    }
+    gate.finish_control("ctrl-a", true);
+    gate.on_control_task_end(Some("ctrl-a"));
+    tokio::time::sleep(Duration::from_millis(1300)).await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), client_conn.closed())
+            .await
+            .is_err(),
+        "另一条已接纳控制流仍存活时，共享 QUIC 连接不能被宽限定时器关闭"
+    );
+    gate.finish_control("ctrl-b", true);
+    gate.on_control_task_end(Some("ctrl-b"));
+    assert!(
+        tokio::time::timeout(Duration::from_secs(2), client_conn.closed())
+            .await
+            .is_ok(),
+        "最后一条控制流结束后，宽限期到点应关闭整条 QUIC 连接"
+    );
+}
+
 /// Round 21 x25/x44：OIDC 无 `sub` token 走**真实接入路径**（`handle_frp_stream`
 /// → 握手 → `sec.role_for` → `handle_control` → `ClientState`）。
 ///
@@ -1869,6 +2239,204 @@ async fn oidc_空_sub_登录后_session_user_是已验证_sub_不是自报_admin
     // 关掉控制连接，让 handle_frp_stream 退出，避免遗留任务。
     drop(client);
     let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
+}
+
+// ---------------------------------------------------------------------------
+// Round 28 NS+OC：OIDC 官方客户端线上名（`{user}.` 前缀）互操作
+// ---------------------------------------------------------------------------
+
+fn free_loopback_port() -> u16 {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").expect("取临时端口");
+    let p = l.local_addr().unwrap().port();
+    drop(l);
+    p
+}
+
+/// 起一个已过 OIDC 认证的 `handle_control` 控制会话（跳过握手以单独测线上名
+/// 归一化）。`login_user` 是 OIDC 认证后**生效**的 `Login.user`（即 subject）；
+/// `nfrp` 为 `Some` 模拟 NFRP 客户端，`None` 模拟官方 frpc（不发 `_nfrp`）。
+#[allow(clippy::type_complexity)]
+async fn spawn_oidc_control_for_wire_test(
+    run_id: &str,
+    login_user: &str,
+    nfrp: Option<nfrp_common::frp::msg::NfrpCaps>,
+) -> (
+    Arc<ClientState>,
+    FrpConn,
+    tokio::task::JoinHandle<Result<()>>,
+) {
+    use nfrp_common::{
+        auth::oidc::{OidcVerifier, ServerOidcConfig},
+        security::{AuthMethod, AuthProvider, Role},
+    };
+
+    let mut cfg = ServerConfig::default();
+    cfg.auth.method = AuthMethod::Oidc;
+    cfg.auth.oidc.issuer = "https://idp.test".into();
+    let cfg = Arc::new(cfg);
+    let registry = Arc::new(Registry::unlimited());
+    let verifier = OidcVerifier::new(ServerOidcConfig {
+        issuer: "https://idp.test".into(),
+        ..Default::default()
+    })
+    .expect("构造 OIDC verifier");
+    let sec = crate::guard::SecurityContext::from_config(&cfg).expect("安全上下文");
+    *sec.auth.write().unwrap_or_else(|e| e.into_inner()) = AuthProvider::Oidc(verifier);
+    registry.set_security(Arc::new(sec));
+
+    let (server_io, client_io) = tokio::io::duplex(128 * 1024);
+    let server = FrpConn::new(Box::pin(server_io), nfrp_common::frp::WireVersion::V1);
+    let client = FrpConn::new(Box::pin(client_io), nfrp_common::frp::WireVersion::V1);
+    let login = nfrp_common::frp::msg::Login {
+        user: login_user.into(),
+        client_id: format!("cid-{run_id}"),
+        nfrp,
+        ..Default::default()
+    };
+    let task = tokio::spawn(handle_control(
+        server,
+        login,
+        run_id.to_string(),
+        false,
+        Default::default(),
+        nfrp_common::frp::WireVersion::V1,
+        "127.0.0.1:40000".parse().unwrap(),
+        Role::unrestricted(),
+        cfg,
+        registry.clone(),
+        None,
+    ));
+
+    for _ in 0..400 {
+        if let Some(c) = registry.get(run_id) {
+            return (c, client, task);
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    panic!("OIDC 会话 `{run_id}` 未在超时内登记");
+}
+
+async fn recv_new_proxy_resp(client: &mut FrpConn) -> nfrp_common::frp::msg::NewProxyResp {
+    let msg = tokio::time::timeout(Duration::from_secs(3), client.recv_msg())
+        .await
+        .expect("等待 NewProxyResp 超时")
+        .expect("读取 NewProxyResp 失败")
+        .expect("应收到 NewProxyResp");
+    match msg {
+        FrpMessage::NewProxyResp(r) => r,
+        other => panic!("期望 NewProxyResp，收到 {}", other.name()),
+    }
+}
+
+/// **NS+OC（官方 frpc + NFRP OIDC 服务端）**：官方 frpc 在 OIDC 下仍按自己
+/// 配置的顶层 `user` 拼线上名（默认空 ⇒ `echo`），且不认 `LoginResp.user`。
+/// NFRP 服务端把 `Login.user` 覆盖成 subject 后，不能用 subject 给线上名补
+/// 前缀；否则 `NewProxyResp.proxy_name` 变成 `subject.echo`，官方 frpc
+/// 的 `StartProxy("subject.echo")` 找不到本地 `echo` ⇒ 隧道无数据。
+#[tokio::test]
+async fn oidc_官方客户端线上名不能被_sub_前缀改写() {
+    use nfrp_common::frp::msg::CloseProxy;
+
+    let (client_state, mut client, task) =
+        spawn_oidc_control_for_wire_test("run-oidc-official-wire", "alice", None).await;
+    assert_eq!(client_state.user, "alice", "OIDC 授权身份仍是验签后的 sub");
+    assert_eq!(
+        client_state.wire_user(),
+        "",
+        "官方 frpc（无 _nfrp）不认 LoginResp.user：线上名前缀必须原样接受，不拿 sub 补"
+    );
+
+    // 官方 frpc 默认 user=""：发 `echo`，服务端必须原样注册 / 回显。
+    let port = free_loopback_port();
+    client
+        .send_msg(&FrpMessage::NewProxy(tcp_proxy("echo", port)))
+        .await
+        .expect("发送 NewProxy");
+    let resp = recv_new_proxy_resp(&mut client).await;
+    assert_eq!(
+        resp.proxy_name, "echo",
+        "官方 frpc 必须收到它自己发来的名字（不能是 alice.echo），否则本地 StartProxy 找不到"
+    );
+    assert!(resp.error.is_empty(), "注册应成功：{}", resp.error);
+    assert!(
+        client_state.has_proxy("echo"),
+        "代理必须按官方客户端发来的 `echo` 注册，而不是 subject 前缀名"
+    );
+
+    // 官方 frpc 配了顶层 user=alice：发 `alice.echo`，服务端也必须原样接受
+    // （不能再叠成 alice.alice.echo / subject.alice.echo）。
+    let port2 = free_loopback_port();
+    client
+        .send_msg(&FrpMessage::NewProxy(tcp_proxy("alice.prefixed", port2)))
+        .await
+        .expect("发送带官方前缀的 NewProxy");
+    let resp = recv_new_proxy_resp(&mut client).await;
+    assert_eq!(resp.proxy_name, "alice.prefixed");
+    assert!(client_state.has_proxy("alice.prefixed"));
+
+    // 官方 frpc 的 CloseProxy 也只发配置 user 前缀后的名字（空 user ⇒ `echo`）。
+    // 旧实现会把它规范成 alice.echo，导致按 `echo` 根本摘不掉。
+    client
+        .send_msg(&FrpMessage::CloseProxy(CloseProxy {
+            proxy_name: "echo".into(),
+        }))
+        .await
+        .expect("发送 CloseProxy");
+    let mut removed = false;
+    for _ in 0..200 {
+        if !client_state.has_proxy("echo") {
+            removed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(
+        removed,
+        "官方客户端 CloseProxy(echo) 必须按原样名字摘除（不能只摘 alice.echo）"
+    );
+
+    drop(client);
+    let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+}
+
+/// **NS+NC（NFRP OIDC 客户端）**：NFRP 客户端按 `LoginResp.user` 回显的 subject
+/// 拼线上名；服务端仍必须按 subject 归一并保留旧的“原始名补前缀”行为。
+#[tokio::test]
+async fn oidc_nfrp_客户端线上名保持_sub_前缀() {
+    let caps = nfrp_common::frp::msg::NfrpCaps {
+        work_conn_cred: true,
+        ..Default::default()
+    };
+    let (client_state, mut client, task) =
+        spawn_oidc_control_for_wire_test("run-oidc-nfrp-wire", "alice", Some(caps)).await;
+    assert_eq!(
+        client_state.wire_user(),
+        "alice",
+        "NFRP OIDC 客户端按 LoginResp.user(subject) 拼全名，服务端沿用 subject 前缀"
+    );
+
+    // NFRP 客户端实际发的是 `{subject}.{name}`；不能叠成 alice.alice.echo。
+    let port = free_loopback_port();
+    client
+        .send_msg(&FrpMessage::NewProxy(tcp_proxy("alice.echo", port)))
+        .await
+        .expect("发送 NewProxy");
+    let resp = recv_new_proxy_resp(&mut client).await;
+    assert_eq!(resp.proxy_name, "alice.echo");
+    assert!(client_state.has_proxy("alice.echo"));
+
+    // 老 NFRP 客户端 / 手写报文只发原始名：仍按 subject 补全（保持旧行为）。
+    let port2 = free_loopback_port();
+    client
+        .send_msg(&FrpMessage::NewProxy(tcp_proxy("raw", port2)))
+        .await
+        .expect("发送原始名 NewProxy");
+    let resp = recv_new_proxy_resp(&mut client).await;
+    assert_eq!(resp.proxy_name, "alice.raw");
+    assert!(client_state.has_proxy("alice.raw"));
+
+    drop(client);
+    let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
 }
 
 /// Round 22：走真实 OIDC 空 `sub` 登录（`users=["*"]` 角色放行）后，用该

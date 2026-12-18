@@ -361,15 +361,87 @@ fn put_str(out: &mut toml::Table, sec: &IniSection, ini_key: &str, native: &str)
     }
 }
 
+/// 官方 legacy INI 的整数解析是 go-ini `MapTo` → mapstructure **弱类型**：
+///
+/// * `server_port = 7000` / `"7000"` → 7000；
+/// * `server_port = 7000.0` / `1e3` → go-ini 传字符串，mapstructure 先
+///   `ParseInt(s, 0, 64)`，失败再 `ParseFloat` 后截断 → 7000 / 1000；
+/// * `0x10` / `7_000` → `ParseInt` base 0（0x 十六进制、下划线）→ 16 / 7000；
+/// * `7000.5` → 截断成 7000（不是报错）。
+///
+/// NFRP 原先直接 `str::parse::<i64>()`，只认纯十进制整数，上面这些官方
+/// `frpc verify` 都过的写法会被拒。这里按 mapstructure WeakDecode 的顺序
+/// 复刻：base-0 整数 → 整值/浮点截断 → 否则 `None`（调用方报"需要整数"）。
+/// 非数字（`abc`）仍然报错、不会静默退回默认值。
+fn parse_weak_int(raw: &str) -> Option<i64> {
+    let t = raw.trim();
+    if t.is_empty() {
+        return None;
+    }
+    // 纯十进制（含符号）；Rust 的 parse 不接受下划线，留给下面的 base-0 分支。
+    if let Ok(n) = t.parse::<i64>() {
+        return Some(n);
+    }
+    // Go `strconv.ParseInt(s, 0, 64)`：可选符号 + 0x/0o/0b/前导 0 八进制，
+    // 数字之间允许下划线。
+    let (neg, body) = match t.strip_prefix('-') {
+        Some(b) => (true, b),
+        None => match t.strip_prefix('+') {
+            Some(b) => (false, b),
+            None => (false, t),
+        },
+    };
+    let clean: String = body.chars().filter(|c| *c != '_').collect();
+    let prefixed = clean
+        .strip_prefix("0x")
+        .or_else(|| clean.strip_prefix("0X"))
+        .map(|d| (16, d))
+        .or_else(|| {
+            clean
+                .strip_prefix("0o")
+                .or_else(|| clean.strip_prefix("0O"))
+                .map(|d| (8, d))
+        })
+        .or_else(|| {
+            clean
+                .strip_prefix("0b")
+                .or_else(|| clean.strip_prefix("0B"))
+                .map(|d| (2, d))
+        })
+        .or_else(|| {
+            (clean.len() > 1 && clean.starts_with('0') && clean.chars().all(|c| c.is_digit(8)))
+                .then(|| (8, &clean[1..]))
+        });
+    // `ParseInt(s, 0, 64)` 也接受十进制下划线写法（`7_000`）。
+    let decimal_underscored = prefixed.is_none()
+        && clean != body
+        && !clean.is_empty()
+        && clean.chars().all(|c| c.is_ascii_digit());
+    let parsed = match prefixed {
+        Some((radix, digits)) if !digits.is_empty() => i64::from_str_radix(digits, radix).ok(),
+        _ if decimal_underscored => clean.parse::<i64>().ok(),
+        _ => None,
+    };
+    if let Some(n) = parsed {
+        return if neg { n.checked_neg() } else { Some(n) };
+    }
+    // mapstructure 回退到 `ParseFloat` 后转 `int64`（向零截断）。
+    let f = t.parse::<f64>().ok()?;
+    if f.is_finite() && f >= i64::MIN as f64 && f < 9_223_372_036_854_775_808.0 {
+        Some(f.trunc() as i64)
+    } else {
+        None
+    }
+}
+
 /// 整数键：非空才写入，写不进去就报错（对齐 ini 的 `MapTo` 行为：
 /// 类型不对是**错误**，不是静默忽略）。
 fn put_int(out: &mut toml::Table, sec: &IniSection, ini_key: &str, native: &str) -> Result<()> {
     let Some(raw) = sec.non_empty(ini_key) else {
         return Ok(());
     };
-    let n: i64 = raw
-        .parse()
-        .map_err(|_| err(&sec.name, ini_key, &format!("需要整数，实际是 {raw:?}")))?;
+    let n: i64 = parse_weak_int(raw)
+        .ok_or_else(|| err(&sec.name, ini_key, &format!("需要整数，实际是 {raw:?}")))?;
     out.insert(native.to_string(), Value::Integer(n));
     Ok(())
 }
@@ -392,9 +464,8 @@ fn put_int_any(
     else {
         return Ok(());
     };
-    let n: i64 = raw
-        .parse()
-        .map_err(|_| err(&sec.name, ini_key, &format!("需要整数，实际是 {raw:?}")))?;
+    let n: i64 = parse_weak_int(raw)
+        .ok_or_else(|| err(&sec.name, ini_key, &format!("需要整数，实际是 {raw:?}")))?;
     out.insert(native.to_string(), Value::Integer(n));
     Ok(())
 }
@@ -657,7 +728,7 @@ fn proxy_section_to_table(sec: &IniSection) -> Result<toml::Table> {
     // 本机地址：两段合并成一段。`local_port` 缺省按 0（插件代理用不到它）。
     let host = sec.non_empty("local_ip").unwrap_or("127.0.0.1");
     let port: i64 = match sec.non_empty("local_port") {
-        Some(raw) => raw.parse().map_err(|_| {
+        Some(raw) => parse_weak_int(raw).ok_or_else(|| {
             err(
                 &sec.name,
                 "local_port",
@@ -2318,6 +2389,59 @@ remote_port = 6000,7000,8000
         assert_eq!(cfg.heartbeat_timeout, 33);
         assert_eq!(cfg.pool_count, 4);
         assert!(!cfg.tcp_mux);
+    }
+
+    /// 官方 legacy INI 的整数是 go-ini `MapTo` → mapstructure **弱类型**：
+    /// `7000.0` / `1e3` / `7000.5`（截断）/ `0x10` / `7_000` / 带引号的
+    /// `"7000.0"` 官方 `frpc verify` 全部接受。NFRP 原先只认纯十进制整数。
+    #[test]
+    fn ini_整数允许_mapstructure_弱类型写法() {
+        for (raw, expected) in [
+            ("7000.0", 7000i64),
+            ("-1.0", -1),
+            ("1e3", 1000),
+            ("7000.5", 7000),
+            ("0x10", 16),
+            ("7_000", 7000),
+            ("\"7000.0\"", 7000),
+            ("\"7000\"", 7000),
+            (" 7000 ", 7000),
+        ] {
+            let text = format!("[common]\nserver_addr = 127.0.0.1\nserver_port = {raw}\n");
+            let cfg = parse_client(&text).unwrap_or_else(|e| panic!("server_port={raw}: {e:#}"));
+            assert_eq!(cfg.server_port, expected, "server_port={raw}");
+        }
+
+        // 代理段的 local_port / remote_port 走同一套弱类型解析。
+        let cfg = parse_client(
+            "[common]\nserver_addr = 127.0.0.1\n\n[p]\ntype = tcp\nlocal_ip = 127.0.0.1\nlocal_port = 22.0\nremote_port = 6000.0\n",
+        )
+        .expect("local_port/remote_port 的整值 float 应接受");
+        assert_eq!(cfg.proxies[0].local_addr, "127.0.0.1:22");
+        assert_eq!(cfg.proxies[0].remote_port, 6000);
+
+        // 负值（官方 int/int64 字段）在 legacy INI 里同样保留。
+        let cfg = parse_client(
+            "[common]\nserver_addr = 127.0.0.1\nserver_port = -1\ndial_server_timeout = -1\ndial_server_keepalive = -1\ntcp_mux_keepalive_interval = -1\nudp_packet_size = -1\n",
+        )
+        .expect("legacy INI 的负数应接受");
+        assert_eq!(cfg.server_port, -1);
+        assert_eq!(cfg.dial_server_timeout, -1);
+        assert_eq!(cfg.dial_server_keepalive, -1);
+        assert_eq!(cfg.tcp_mux_keepalive_interval, -1);
+        assert_eq!(cfg.udp_packet_size, -1);
+
+        let cfg = parse_server(
+            "[common]\nbind_port = 7096.0\nvhost_http_timeout = -1\ntcp_keepalive = -1\ntcp_mux_keepalive_interval = -1\nuser_conn_timeout = -1\nudp_packet_size = -1\nnat_hole_analysis_data_reserve_hours = -1\n",
+        )
+        .expect("服务端 legacy INI 的整值 float 与负数应接受");
+        assert_eq!(cfg.frp_bind_port(), 7096);
+        assert_eq!(cfg.vhost_http_timeout, -1);
+        assert_eq!(cfg.tcp_keepalive, -1);
+        assert_eq!(cfg.tcp_mux_keepalive_interval, -1);
+        assert_eq!(cfg.user_conn_timeout, -1);
+        assert_eq!(cfg.udp_packet_size, -1);
+        assert_eq!(cfg.nathole_analysis_data_reserve_hours, -1);
     }
 
     /// 没有 `[common]` 段 → 不是 legacy ini，退回 TOML 解析（对齐官方嗅探顺序）

@@ -45,6 +45,10 @@ if-addrs = { workspace = true }
 
 anyhow = { workspace = true }
 base64 = { workspace = true }
+# 入站 HTTP/2（https2http / https2https 的 ALPN h2 路径）
+bytes = { workspace = true }
+h2 = { workspace = true }
+http = { workspace = true }
 # store 落盘用 JSON（与配置同一套 serde，不引入新依赖）
 serde = { workspace = true }
 clap = { workspace = true }

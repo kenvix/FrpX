@@ -165,6 +165,8 @@ HTTP surfaces:
   `vhostHTTPSPort`, or an explicit `httpUrlPrefixes` / `httpsUrlPrefixes` entry), with
   custom paths and both `Upgrade: frp` / `Upgrade: websocket` tokens. Clients pointed at
   the raw `bindPort` keep using the normal raw main listener.
+  On an `https://` prefix HTTP.sys terminates TLS first, so use `wss` (or
+  `http-upgrade-tls`); plaintext `websocket`/`http-upgrade` only match `http://` prefixes.
 - plain-HTTP `webServer` (dashboard/API/pprof) and `metricsServer`. Admin listeners with
   `webServer.tls` / `metricsServer.tls` stay on the rustls raw listener, because HTTP.sys
   does not load `certFile` / `keyFile`.
@@ -200,7 +202,7 @@ httpsUrlPrefixes = ["https://+:443/"] # optional; needs an existing HTTP.sys SSL
   common non-admin setup. `enable = false` disables the offload entirely; non-Windows
   platforms silently ignore the section.
 - Known HTTP.sys limits: interim responses other than `100` / `101` (e.g. `103 Early Hints`)
-  are dropped; HTTP/2 WebSocket (RFC 8441) is unsupported (use an HTTP/1.1 upgrade);
+  are dropped; HTTP/2 WebSocket (RFC 8441) is unsupported by HTTP.sys (use an HTTP/1.1 upgrade; raw h2c supports it);
   vhost HTTP `CONNECT` (authority-form) is rejected by HTTP.sys before dispatch and
   origin-form `CONNECT` reaches the handler but cannot carry a tunnel (the bridge answers
   501 — disable offload if you need raw CONNECT); chunked request trailers are not
@@ -208,11 +210,15 @@ httpsUrlPrefixes = ["https://+:443/"] # optional; needs an existing HTTP.sys SSL
   WS/http-upgrade path on an HTTP.sys prefix shadows an `http` route with the exact same
   path (a query or non-GET stays on the vhost route). Plain admin offload returns HTTP.sys
   411 for a bodyless `POST` without `Content-Length` (send `Content-Length: 0`; official
-  curl examples may omit it). When `vhostHTTPSPort` is taken over, TLS is terminated by
+  curl examples may omit it). Normal fixed-length and chunked `POST` / `PUT` requests
+  keep the connection alive; malformed upstream response heads or framing fail closed.
+  When `vhostHTTPSPort` is taken over, TLS is terminated by
   HTTP.sys, so `https` SNI-passthrough proxies on that port no longer work and the bound
   certificate must cover every vhost domain. `vhostHTTPPort == bindPort` (main-port mux)
-  remains raw. Normal Ctrl+C shutdown now drains in-flight HTTP.sys requests for up to
-  5 s before forcing shutdown (early startup errors still cancel immediately).
+  remains raw. Normal Ctrl+C shutdown drains in-flight raw TCP/vhost and HTTP.sys
+  requests for up to 5 s before forcing shutdown (best-effort; official frp does not
+  drain; early startup errors still cancel immediately). A yamux-specific shutdown race
+  remains pending.
 
 ### Client plugins
 
@@ -254,11 +260,9 @@ files remain. Later changes are recorded in [CHANGELOG.md](CHANGELOG.md).
 - Built-in web dashboard plus Prometheus `/metrics` (opt-in via `enablePrometheus = true`, off by default) plus an unauthenticated health endpoint; Basic Auth supported
 - Add or remove proxies and kick clients from the dashboard, with no config edit or restart
 - Dashboard API v2 (`/api/v2/*`): uniform error envelope, pagination, stable ordering; v1 endpoints behave exactly as before
-- Client local web UI / API (`[webServer] port = 7400`): inspect tunnels, connections and traffic, and add or remove proxies
-- CPU profiling: with `pprofEnable = true`, both the server dashboard and the client's local web UI expose
-  `GET /debug/pprof/profile?seconds=N` (default 10 s, max 60 s); returns protobuf on 64-bit Unix
-  only, with an explicit 501 elsewhere (Windows, Android, 32-bit ARM and MIPS). Rust's `pprof`
-  needs perf signals / `ucontext_t`, and `Profiler::is_blocklisted` is not defined on 32-bit targets
+- Client local web UI / API (`[webServer] port = 7400`): inspect tunnels, connections and traffic, and add or remove proxies. `GET /api/status` defaults to the official `{proxyType: [...]}` map; use `?format=nfrp` for the rich NFrp state. Browser-originated writes need a loopback `Origin` and `X-Nfrp-Client: 1`, while non-browser Basic-auth CLI/SDK writes may omit the header.
+- CPU profiling: with `pprofEnable = true`, both the server dashboard and the client's local web UI expose the Go-compatible `/debug/pprof/*` endpoints. `profile` defaults to **30 s** (no 60 s cap): native sampling on 64-bit Unix x86_64/aarch64, and a structurally valid synthetic pprof response (200) elsewhere including Windows. `trace` returns an explicit 501. `heap` / `allocs` / `goroutine` / `block` / `mutex` / `threadcreate` return valid synthetic pprof. `webServer` pprof is anonymous; `metricsServer` pprof requires its Basic Auth.
+- Static assets: `assetsDir` on server and client `webServer` uses the official layout (`/` → 301 `/static/`, files under `/static/*`), is GET-only (HEAD returns 405), and blocks traversal/symlink escape; missing paths return 404.
 - SSH tunnel gateway (`sshTunnelGateway`): an SSH server embedded in the server, so OpenSSH's
   `ssh -R` can register `tcp` / `http` / `https` / `tcpmux` / `stcp` proxies directly, with the
   data plane reusing ordinary work connections; when `authorizedKeysFile` is non-empty only keys from
@@ -335,7 +339,7 @@ wire format is then byte-for-byte identical to 0.6.x.
 
 ### Engineering quality
 
-2531 automated tests, including real QUIC stack handshakes, end-to-end
+2717 automated tests, including real QUIC stack handshakes, end-to-end
 integration, and decryption regressions against ciphertext captured from
 official frpc/frps; `cargo audit` reports no vulnerabilities and one allowed
 unmaintained warning (chrono 0.4.45, no fixed release; see QUALITY.md);
@@ -484,7 +488,7 @@ Since 0.5.2 there are several **behaviour changes** to check before upgrading:
 |---|---|---|
 | Dashboard bound to a non-loopback address without `dashboard_user` | Refuses to start | Set credentials / set `bind_addr = "127.0.0.1"` / explicitly set `allow_insecure_dashboard = true` |
 | Client `[webServer]` bound to non-loopback without credentials | Refuses to start | Escape hatch: `allowInsecureRemote = true` |
-| Local UI write endpoints | Require an `X-Nfrp-Client: 1` header | Add it to any script calling write endpoints |
+| Local UI write endpoints | Browser-shaped requests require `X-Nfrp-Client: 1`; non-browser Basic-auth CLI/SDK requests may omit it | Add it to browser/JS clients; official CLI/SDK calls can omit it |
 | Empty token with an **explicit** external bind | Refuses to start | Set a token / bind loopback / explicitly set `allow_insecure_no_auth = true` |
 | Misspelled keys in `[acl]` | Now an error (previously silently ignored) | Fix the spelling |
 
@@ -572,13 +576,27 @@ Other things to note:
 - The example configs contain **no** proxies by default; uncomment what you
   need. SSH is no longer exposed by default.
 
+## Round 28 parity notes (official frp v0.72.1)
+
+Round 28 closed the remaining HTTP, admin, config, OIDC, VirtualNet and plugin parity gaps. The behaviours below are covered by tests unless explicitly marked as a limitation.
+
+- **Cleartext HTTP/2 (h2c)**: raw vhost listeners (and the raw main-port HTTP-vhost mux) accept prior-knowledge `PRI * HTTP/2.0...`; HTTP/1.1 and h2c share the port. Limits follow Go's HTTP/2 defaults: 250 concurrent streams, 64 KiB header list, 10 s handshake. `Upgrade: h2c` is not implemented (same as upstream). h2 `CONNECT` and RFC 8441 WebSocket are NFrp supersets (official frps answers 500 / PROTOCOL_ERROR). HTTP.sys supports HTTP/2 only over TLS and takes over `vhostHTTPPort` by default on Windows; for h2c set `[httpSys] enable = false` or use a raw port.
+- **HTTP.sys**: an `https://` prefix terminates TLS before matching, so it accepts `wss` / `http-upgrade-tls` only; plaintext `websocket` / `http-upgrade` match `http://` prefixes. Complete fixed-length and chunked POST/PUT bodies now keep the connection alive; malformed upstream response heads/framing fail closed; a bodyless POST without `Content-Length` still gets HTTP.sys's own 411 (send `Content-Length: 0`). Auto-HTTPS takeover requires an SSL binding covering every derived prefix host. Ctrl+C drains in-flight raw TCP/vhost and HTTP.sys requests for up to 5 s (best-effort; official frp does not drain); a yamux-specific shutdown race remains pending.
+- **Vhost HTTP parity**: `X-Forwarded-For` appends the peer; `X-Forwarded-Host` / `X-Forwarded-Proto` are overwritten with the original Host/scheme; `Forwarded` is removed; `X-Real-IP` is forwarded only if the client sent it (never auto-added). `hostHeaderRewrite` changes `Host` after `X-Forwarded-Host` is captured. `OPTIONS *` returns 200 before routing/auth. 401/407 use realm `Restricted`, match Go's text bodies, and keep the connection alive. Automatic gzip negotiation/decompression follows Go (HEAD/Range do not add `Accept-Encoding`). Response status-line versions are normalized to the request's HTTP version (1.0 or 1.1); CL+TE responses are accepted (TE wins, CL removed), duplicate equal CLs collapse, and 204/304 suppress CL. Request CL+TE remains strict.
+- **Profiling and static assets**: `/debug/pprof/profile` defaults to 30 s with no 60 s cap. `profile` uses native sampling on 64-bit Unix x86_64/aarch64 and returns a valid synthetic pprof (200) elsewhere, including Windows; `trace` returns an honest 501. `heap` / `allocs` / `goroutine` / `block` / `mutex` / `threadcreate` return valid synthetic pprof. `webServer` pprof is anonymous; `metricsServer` pprof requires its Basic Auth. On both server and client `webServer`, `assetsDir` uses the official layout (`/` → 301 `/static/`, files under `/static/*`), GET-only (HEAD = 405), with traversal/symlink protection; missing paths are 404.
+- **Client admin and CLI**: `GET /api/status` defaults to the official `{proxyType: [...]}` map; NFrp rich state is available at `?format=nfrp`. Browser-shaped writes still require a loopback `Origin` and `X-Nfrp-Client: 1`; non-browser Basic-auth official CLI/SDK clients may omit it. `--api-timeout` accepts Go durations on `status` / `stop` / `reload`. Usage errors exit 1, `--help` / `-v` exit 0; `nfrp-client nathole` prints help and exits 0. The local web server allows 128 concurrent connections with a 10 s whole-request read timeout. The `[store]` file is official frpc JSON (`proxies` + `visitors`, camelCase `localIP` / `localPort`), with `.bak` backups on migration/rewrite; `/api/store/proxies*` and `/api/store/visitors*` are supported.
+- **Numeric config**: Go `int64` fields accept negatives at parse/verify and preserve upstream runtime semantics (QUIC fields follow the same rule); integral floats such as `7000.0` / `1e3` are accepted, while `7000.5` is rejected. `serverPort` is an `int64`: `-1`, `65536`, etc. pass `verify` and fail at dial time; `0` becomes 7000. `remotePort` stays an early-validated `u16` (`-1` is rejected during parsing/verify). `nfrp-server verify` without `-c` prints “the configuration file is not specified” and exits 0; `verify -c` ignores extra config flags like official.
+- **OIDC**: Windows trust loads both CurrentUser ROOT and LocalMachine ROOT stores; `useSystemCa` reuses the same loader. For OIDC, `trustedCaFile` replaces system roots (official semantics). Official frpc OIDC clients keep their own proxy wire names (no subject prefix); NFrp clients retain the subject namespace. JWKS refresh/trust behavior from Round 27 is unchanged.
+- **VirtualNet**: IPv4 and IPv6 are supported (`virtualNet.address = "fd00::2/64"`, `[vnet] network = "fd00::/64"`); IPv6 uses low-to-high allocation, gateway `::1`, ICMPv6 echo and Neighbor Discovery (no broadcast). Windows Wintun adapters get unique `nfrp-<pid>-<seq>-<rand>` names. The `virtual_net` visitor plugin is routed by native VirtualNet over `vnet_port`, not an stcp tunnel. NFrp's native VirtualNet control plane is **not wire-compatible with official frp** (same frame format, different control channel); both ends must be NFrp.
+- **Plugins and transports**: `https2http` / `https2https` offer inbound ALPN `h2` + `http/1.1` by default; `enableHTTP2 = false` limits ALPN to `http/1.1`; SNI/Host mismatch returns 421. `static_file` follows official prefix/GET-only semantics with Range, If-Modified-Since and 404; `http_proxy` is HTTP/1.1 with CONNECT. KCP emits kcp-go's 10+3 Reed-Solomon FEC and uses TLS with the default `tls.enable=true` plus the `0x17` first byte, matching official peers. QUIC with `tls.enable=false` ignores CA/cert/`useSystemCa` options and uses insecure-skip-verify with no client certificate (QUIC remains encrypted).
+
 ## Quality assurance
 
 <!-- test-ignored: windows=16 linux=13 -->
 ```bash
 cargo fmt --all -- --check                              # formatting
 cargo clippy --workspace --all-targets -- -D warnings   # static analysis, 0 warnings
-cargo test --workspace                                  # 2531 passed / 0 failed / 16 ignored (Windows) / 13 (Linux)
+cargo test --workspace                                  # 2717 passed / 0 failed / 16 ignored (Windows) / 13 (Linux)
 ```
 
 The ignored count differs by platform: Windows has 16 (3 Wintun device tests
@@ -655,9 +673,16 @@ version".
   ping data-plane tests that must be run manually with administrator rights; the error paths for a
   missing DLL and for access denied have been verified in a non-elevated session, but the real
   data plane was not re-run this round);
-  macOS is not implemented and reports a clear error instead of failing silently
-- Alignment with official frp **v0.72.1** configuration fields (full field and
-  behaviour matrix: [run/ROUND24-FEATURE-MATRIX.md](run/ROUND24-FEATURE-MATRIX.md)):
+  macOS is not implemented and reports a clear error instead of failing silently.
+  IPv4 and IPv6 are both supported (`virtualNet.address = "fd00::2/64"`,
+  `[vnet] network = "fd00::/64"`; IPv6 gateway `::1`, ICMPv6 echo and Neighbor Discovery);
+  Windows adapters get unique `nfrp-<pid>-<seq>-<rand>` names. The `virtual_net` visitor
+  plugin is handled by native VirtualNet over `vnet_port`, not stcp. NFrp's native
+  VirtualNet control plane is **not wire-compatible with official frp** (same frame
+  format, different control channel), so both ends must be NFrp.
+- Alignment with official frp **v0.72.1** configuration fields (Round 24 snapshot:
+  [run/ROUND24-FEATURE-MATRIX.md](run/ROUND24-FEATURE-MATRIX.md); later changes are in
+  the Round 28 notes above):
 
   **Notable v0.72.1 additions**: `metricsServer` on both frps and frpc,
   `transport.tls.useSystemCa` (system roots, optionally combined with
@@ -673,9 +698,9 @@ version".
   snappy stream, passing unit tests and in-memory round trips on both ends; no combined e2e against
   official frpc yet), `proxyURL` (HTTP CONNECT / SOCKS5 outbound proxy),
   `dnsServer` (A/AAAA lookups over a custom UDP DNS resolver), `natHoleStunServer` (RFC 5389
-  public mapping discovery), `pprofEnable` (64-bit Unix CPU profile only, explicit 501 on Windows,
-  Android, 32-bit ARM and MIPS),
-  `assetsDir` (dashboard static asset directory), `natholeAnalysisDataReserveHours`
+  public mapping discovery), `pprofEnable` (Go-compatible pprof; default 30 s, synthetic valid pprof on
+  Windows / Android / 32-bit / MIPS, trace 501), `assetsDir` (official `/static/` layout,
+  GET-only), `natholeAnalysisDataReserveHours`
   (NatHole analysis retention, 0 = keep nothing), `httpPlugins` (server-side login / proxy /
   work-connection callbacks), `sshTunnelGateway` (OpenSSH `ssh -R` tunnel gateway).
 

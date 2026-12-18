@@ -936,6 +936,615 @@ pub async fn relay_body<S: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     relay_until_eof(up, down).await
 }
 
+// ---------------------------------------------------------------------------
+// 自动 gzip 透明解压（对齐 Go `http.Transport` 的 gzip 自动协商）
+// ---------------------------------------------------------------------------
+//
+// 官方 frp v0.72.1 的 `httputil.ReverseProxy.Transport` 是默认 `http.Transport`
+// （`DisableCompression=false`）：请求没带 `Accept-Encoding`、没有 `Range` 且不是
+// HEAD 时，它给上游加 `Accept-Encoding: gzip`；若上游回 `Content-Encoding: gzip`
+// 且这个头是 Transport 自己加的，就把 body 透明解压并把 CE/CL 删掉（随后 Go
+// server 以 chunked 回给访客）。
+//
+// 这里只实现"自动协商"需要的 gzip 解码：一个 `GzipDecoder` 状态机处理 gzip
+// 头（含 FEXTRA / FNAME / FCOMMENT / FHCRC）、raw DEFLATE（miniz_oxide 流式
+// inflate，不整条攒内存）、trailer（CRC32 + ISIZE 校验）以及多 member gzip。
+
+/// IEEE 802.3 CRC-32 表（gzip trailer / FHCRC 用）。
+const fn gzip_crc32_table() -> [u32; 256] {
+    let mut table = [0u32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut c = i as u32;
+        let mut k = 0;
+        while k < 8 {
+            c = if c & 1 != 0 {
+                0xedb8_8320 ^ (c >> 1)
+            } else {
+                c >> 1
+            };
+            k += 1;
+        }
+        table[i] = c;
+        i += 1;
+    }
+    table
+}
+
+static GZIP_CRC32_TABLE: [u32; 256] = gzip_crc32_table();
+
+fn gzip_crc32_update(crc: u32, data: &[u8]) -> u32 {
+    let mut c = !crc;
+    for &b in data {
+        c = GZIP_CRC32_TABLE[((c ^ b as u32) & 0xff) as usize] ^ (c >> 8);
+    }
+    !c
+}
+
+/// gzip 头允许的最大字节数（固定头 + FEXTRA + FNAME + FCOMMENT + FHCRC 的总和）。
+///
+/// 防恶意上游：FNAME/FCOMMENT 可以一直没有 NUL，FEXTRA 最大 64 KiB；旧实现
+/// 每轮 `feed` 都把整个 `pending` 追加到无上限的 `header` 再从头解析（大字段
+/// 时既会无限涨内存，又是 O(n²) 重扫）。现在用增量状态机按块消费，只保留
+/// O(1) 状态与未消费的 `pending`；超过本上限立即返回错误，由调用方关连接。
+const GZIP_MAX_HEADER: usize = 64 * 1024;
+
+/// 单次 `feed`/`pump` 最多向 `out` 追加的解压输出字节数（硬预算）。
+///
+/// 防"压缩炸弹"：64 KiB 全零可以压缩到只有几十字节，一次 feed 若不设限会
+/// 在 `out` 里先膨胀出几十 MiB 才被 `emit`/flush。达到预算就停下并返回
+/// "还有输出待排空"，调用方先 emit+clear，再用 `feed(&[], out)` 从保留的
+/// inflate 状态继续（不会丢 `pending`、chunk 边界或字典状态）。
+const GZIP_MAX_OUTPUT_PER_PUMP: usize = 256 * 1024;
+
+/// 增量解析 gzip 头当前所处的阶段（RFC 1952）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GzipHeaderStep {
+    /// 10 字节固定头：magic / CM / FLG / MTIME / XFL / OS。
+    Fixed,
+    /// FEXTRA 的 2 字节 XLEN。
+    ExtraLen,
+    /// FEXTRA 剩余 `n` 字节。
+    Extra(usize),
+    /// FNAME（到 NUL 为止）。
+    Name,
+    /// FCOMMENT（到 NUL 为止）。
+    Comment,
+    /// FHCRC 的 2 字节 CRC16。
+    HeaderCrc,
+    /// 当前 member 的头解析完成。
+    Done,
+}
+
+fn gzip_header_step_after_fixed(flg: u8) -> GzipHeaderStep {
+    if flg & 0x04 != 0 {
+        GzipHeaderStep::ExtraLen
+    } else {
+        gzip_header_step_after_extra(flg)
+    }
+}
+
+fn gzip_header_step_after_extra(flg: u8) -> GzipHeaderStep {
+    if flg & 0x08 != 0 {
+        GzipHeaderStep::Name
+    } else {
+        gzip_header_step_after_name(flg)
+    }
+}
+
+fn gzip_header_step_after_name(flg: u8) -> GzipHeaderStep {
+    if flg & 0x10 != 0 {
+        GzipHeaderStep::Comment
+    } else {
+        gzip_header_step_after_comment(flg)
+    }
+}
+
+fn gzip_header_step_after_comment(flg: u8) -> GzipHeaderStep {
+    if flg & 0x02 != 0 {
+        GzipHeaderStep::HeaderCrc
+    } else {
+        GzipHeaderStep::Done
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GzipPhase {
+    Header,
+    Body,
+    Trailer,
+}
+
+/// 流式 gzip 解码器：`feed` 喂压缩字节、追加解压结果；`finish` 校验流完整。
+///
+/// 一个典型调用序列：`feed` 多次 → `finish`。任何截断、CRC/ISIZE 不匹配、
+/// 非法头 / deflate 都会返回 `Err`（对齐 Go `gzip.Reader` 的错误语义）。
+pub struct GzipDecoder {
+    phase: GzipPhase,
+    header_step: GzipHeaderStep,
+    header_flg: u8,
+    /// 当前 member 头部已消费的字节数（用于 64 KiB 上限）。
+    header_bytes: usize,
+    /// 当前 member 头部已消费字节的 CRC32 累计（FHCRC 校验用）。
+    header_crc: u32,
+    pending: Vec<u8>,
+    trailer: [u8; 8],
+    trailer_len: usize,
+    inflate: Option<miniz_oxide::inflate::stream::InflateState>,
+    /// 上一次 `pump` 是否因输出预算而提前返回、inflate 内部可能仍有输出；
+    /// 此时即使 `pending` 为空也要继续给它输出缓冲。
+    output_blocked: bool,
+    crc: u32,
+    isize: u32,
+    members: usize,
+}
+
+impl Default for GzipDecoder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl GzipDecoder {
+    pub fn new() -> Self {
+        Self {
+            phase: GzipPhase::Header,
+            header_step: GzipHeaderStep::Fixed,
+            header_flg: 0,
+            header_bytes: 0,
+            header_crc: 0,
+            pending: Vec::new(),
+            trailer: [0u8; 8],
+            trailer_len: 0,
+            inflate: None,
+            output_blocked: false,
+            crc: 0,
+            isize: 0,
+            members: 0,
+        }
+    }
+
+    /// 喂一段压缩数据，把本次能解出的明文追加到 `out`。
+    ///
+    /// 单次最多追加 `GZIP_MAX_OUTPUT_PER_PUMP` 字节；返回 `true` 表示预算
+    /// 用尽、`pending`/inflate 状态仍可继续产出：调用方应先消费并清空 `out`，
+    /// 再调用 `feed(&[], out)` 直到返回 `false`。
+    pub fn feed(&mut self, input: &[u8], out: &mut Vec<u8>) -> Result<bool> {
+        self.pending.extend_from_slice(input);
+        self.pump(out)
+    }
+
+    /// 断言流已经完整（结尾在 member 边界，且至少解过一个 member）。
+    pub fn finish(&mut self) -> Result<()> {
+        let mut sink = Vec::new();
+        while self.pump(&mut sink)? {}
+        if self.members == 0 {
+            bail!("gzip 响应体为空或不完整");
+        }
+        if self.phase != GzipPhase::Header
+            || !self.pending.is_empty()
+            || self.header_step != GzipHeaderStep::Fixed
+            || self.header_bytes != 0
+            || self.trailer_len != 0
+        {
+            bail!("gzip 响应体不完整（缺少 deflate 结束符或 8 字节 trailer）");
+        }
+        Ok(())
+    }
+
+    /// 返回 `true` 表示因单次输出预算达到上限而停下（还有输出/输入待处理）。
+    fn pump(&mut self, out: &mut Vec<u8>) -> Result<bool> {
+        loop {
+            match self.phase {
+                GzipPhase::Header => {
+                    if self.pending.is_empty() {
+                        return Ok(false);
+                    }
+                    // 增量解析：每次只看 `pending` 里尚未消费的字节，已消费的
+                    // 立刻 drain（不再整段留在 `header` 里反复从头扫描）。
+                    let mut used = 0usize;
+                    let mut done = false;
+                    loop {
+                        let avail = self.pending.len() - used;
+                        match self.header_step {
+                            GzipHeaderStep::Fixed => {
+                                if avail < 10 {
+                                    break;
+                                }
+                                let h = &self.pending[used..used + 10];
+                                if h[0] != 0x1f || h[1] != 0x8b {
+                                    bail!("gzip 头 magic 非法: {:02x} {:02x}", h[0], h[1]);
+                                }
+                                if h[2] != 8 {
+                                    bail!("gzip 压缩方法不是 deflate: {}", h[2]);
+                                }
+                                let flg = h[3];
+                                if flg & 0xe0 != 0 {
+                                    bail!("gzip 头保留标志位非零: {flg:#x}");
+                                }
+                                self.header_flg = flg;
+                                self.header_crc = gzip_crc32_update(0, h);
+                                self.header_bytes = 10;
+                                used += 10;
+                                self.header_step = gzip_header_step_after_fixed(flg);
+                            }
+                            GzipHeaderStep::ExtraLen => {
+                                if avail < 2 {
+                                    break;
+                                }
+                                let xlen = u16::from_le_bytes([
+                                    self.pending[used],
+                                    self.pending[used + 1],
+                                ]) as usize;
+                                self.header_bytes += 2;
+                                if self.header_bytes > GZIP_MAX_HEADER {
+                                    bail!("gzip 头超过 {GZIP_MAX_HEADER} 字节上限");
+                                }
+                                self.header_crc = gzip_crc32_update(
+                                    self.header_crc,
+                                    &self.pending[used..used + 2],
+                                );
+                                used += 2;
+                                self.header_step = if xlen == 0 {
+                                    gzip_header_step_after_extra(self.header_flg)
+                                } else {
+                                    GzipHeaderStep::Extra(xlen)
+                                };
+                            }
+                            GzipHeaderStep::Extra(remaining) => {
+                                if remaining == 0 {
+                                    self.header_step =
+                                        gzip_header_step_after_extra(self.header_flg);
+                                    continue;
+                                }
+                                if avail == 0 {
+                                    break;
+                                }
+                                let take = remaining.min(avail);
+                                if self.header_bytes + take > GZIP_MAX_HEADER {
+                                    bail!("gzip 头超过 {GZIP_MAX_HEADER} 字节上限");
+                                }
+                                self.header_crc = gzip_crc32_update(
+                                    self.header_crc,
+                                    &self.pending[used..used + take],
+                                );
+                                self.header_bytes += take;
+                                used += take;
+                                let left = remaining - take;
+                                self.header_step = if left == 0 {
+                                    gzip_header_step_after_extra(self.header_flg)
+                                } else {
+                                    GzipHeaderStep::Extra(left)
+                                };
+                            }
+                            GzipHeaderStep::Name | GzipHeaderStep::Comment => {
+                                let is_name = self.header_step == GzipHeaderStep::Name;
+                                if avail == 0 {
+                                    break;
+                                }
+                                match self.pending[used..].iter().position(|&b| b == 0) {
+                                    Some(pos) => {
+                                        let take = pos + 1;
+                                        if self.header_bytes + take > GZIP_MAX_HEADER {
+                                            bail!("gzip 头超过 {GZIP_MAX_HEADER} 字节上限");
+                                        }
+                                        self.header_crc = gzip_crc32_update(
+                                            self.header_crc,
+                                            &self.pending[used..used + take],
+                                        );
+                                        self.header_bytes += take;
+                                        used += take;
+                                        self.header_step = if is_name {
+                                            gzip_header_step_after_name(self.header_flg)
+                                        } else {
+                                            gzip_header_step_after_comment(self.header_flg)
+                                        };
+                                    }
+                                    None => {
+                                        // 这一段没有 NUL：整段消费掉（不留在缓冲里
+                                        // 等下次重扫），只把已扫描字节数/crc 累积起来。
+                                        if self.header_bytes + avail > GZIP_MAX_HEADER {
+                                            bail!("gzip 头超过 {GZIP_MAX_HEADER} 字节上限");
+                                        }
+                                        self.header_crc = gzip_crc32_update(
+                                            self.header_crc,
+                                            &self.pending[used..],
+                                        );
+                                        self.header_bytes += avail;
+                                        used += avail;
+                                        break;
+                                    }
+                                }
+                            }
+                            GzipHeaderStep::HeaderCrc => {
+                                if avail < 2 {
+                                    break;
+                                }
+                                let expect = u16::from_le_bytes([
+                                    self.pending[used],
+                                    self.pending[used + 1],
+                                ]);
+                                let actual = (self.header_crc & 0xffff) as u16;
+                                if expect != actual {
+                                    bail!("gzip 头 CRC16 不匹配");
+                                }
+                                self.header_bytes += 2;
+                                if self.header_bytes > GZIP_MAX_HEADER {
+                                    bail!("gzip 头超过 {GZIP_MAX_HEADER} 字节上限");
+                                }
+                                used += 2;
+                                self.header_step = GzipHeaderStep::Done;
+                            }
+                            GzipHeaderStep::Done => {
+                                done = true;
+                                break;
+                            }
+                        }
+                    }
+                    if used > 0 {
+                        self.pending.drain(..used);
+                    }
+                    if !done {
+                        return Ok(false);
+                    }
+                    self.phase = GzipPhase::Body;
+                    self.inflate = Some(miniz_oxide::inflate::stream::InflateState::new(
+                        miniz_oxide::DataFormat::Raw,
+                    ));
+                    self.crc = 0;
+                    self.isize = 0;
+                    // 为可能到来的下一个 member 重置 O(1) 头状态（下一轮
+                    // Trailer 完成后 phase 会回到 Header）。
+                    self.header_step = GzipHeaderStep::Fixed;
+                    self.header_flg = 0;
+                    self.header_bytes = 0;
+                    self.header_crc = 0;
+                }
+                GzipPhase::Body => {
+                    if self.pending.is_empty() && !self.output_blocked {
+                        return Ok(false);
+                    }
+                    let state = self.inflate.as_mut().expect("gzip inflate state");
+                    let mut consumed_total = 0usize;
+                    let mut scratch = [0u8; 32 * 1024];
+                    let mut stream_end = false;
+                    let mut produced = 0usize;
+                    let mut budget_hit = false;
+                    loop {
+                        // 只给剩余预算大小的输出缓冲：单次 pump 向 `out` 追加的
+                        // 字节数严格 ≤ GZIP_MAX_OUTPUT_PER_PUMP。达到预算就停，
+                        // 保留 inflate 状态/pending，由调用方 emit+clear 后继续。
+                        let out_cap = (GZIP_MAX_OUTPUT_PER_PUMP - produced).min(scratch.len());
+                        let res = miniz_oxide::inflate::stream::inflate(
+                            state,
+                            &self.pending[consumed_total..],
+                            &mut scratch[..out_cap],
+                            miniz_oxide::MZFlush::None,
+                        );
+                        let consumed = res.bytes_consumed;
+                        let written = res.bytes_written;
+                        if written > 0 {
+                            self.crc = gzip_crc32_update(self.crc, &scratch[..written]);
+                            self.isize = self.isize.wrapping_add(written as u32);
+                            out.extend_from_slice(&scratch[..written]);
+                            produced += written;
+                            if produced >= GZIP_MAX_OUTPUT_PER_PUMP {
+                                budget_hit = true;
+                            }
+                        }
+                        consumed_total += consumed;
+                        match res.status {
+                            Ok(miniz_oxide::MZStatus::StreamEnd) => {
+                                stream_end = true;
+                                break;
+                            }
+                            Ok(miniz_oxide::MZStatus::Ok) => {
+                                if budget_hit {
+                                    break;
+                                }
+                                if written == out_cap && out_cap == scratch.len() {
+                                    // 输出缓冲写满：即使输入已耗尽，inflater 内部
+                                    // 仍可能有待输出的数据，用剩余输入（可为空）继续。
+                                    continue;
+                                }
+                                if consumed == 0 {
+                                    break; // 需要更多输入
+                                }
+                                if consumed_total >= self.pending.len() {
+                                    break;
+                                }
+                            }
+                            // `Buf` 表示需要更多输入/输出：等下一次 feed 继续。
+                            Err(miniz_oxide::MZError::Buf) => break,
+                            Err(e) => bail!("gzip deflate 解压失败: {e:?}"),
+                            Ok(_) => break,
+                        }
+                    }
+                    self.pending.drain(..consumed_total);
+                    if stream_end {
+                        self.phase = GzipPhase::Trailer;
+                        self.trailer_len = 0;
+                        self.inflate = None;
+                        self.output_blocked = false;
+                        if budget_hit {
+                            // 预算恰好和 deflate 结束撞在一起：`pending` 里可能还有
+                            // trailer / 下一个 member，emit 后继续喂空输入处理。
+                            return Ok(true);
+                        }
+                    } else if budget_hit {
+                        // 保留 pending 与 inflate 状态；下次 feed(&[]) 继续解压。
+                        self.output_blocked = true;
+                        return Ok(true);
+                    } else {
+                        self.output_blocked = false;
+                        return Ok(false);
+                    }
+                }
+                GzipPhase::Trailer => {
+                    let need = 8 - self.trailer_len;
+                    let take = need.min(self.pending.len());
+                    if take > 0 {
+                        self.trailer[self.trailer_len..self.trailer_len + take]
+                            .copy_from_slice(&self.pending[..take]);
+                        self.trailer_len += take;
+                        self.pending.drain(..take);
+                    }
+                    if self.trailer_len < 8 {
+                        return Ok(false);
+                    }
+                    let expect_crc = u32::from_le_bytes(self.trailer[0..4].try_into().unwrap());
+                    let expect_isize = u32::from_le_bytes(self.trailer[4..8].try_into().unwrap());
+                    if expect_crc != self.crc {
+                        bail!(
+                            "gzip CRC32 不匹配：期望 {expect_crc:#010x}，实际 {:#010x}",
+                            self.crc
+                        );
+                    }
+                    if expect_isize != self.isize {
+                        bail!(
+                            "gzip ISIZE 不匹配：期望 {expect_isize}，实际 {}",
+                            self.isize
+                        );
+                    }
+                    self.trailer_len = 0;
+                    self.members += 1;
+                    // 支持多 member gzip（Go gzip.Reader 默认 Multistream=true）
+                    self.phase = GzipPhase::Header;
+                }
+            }
+        }
+    }
+}
+
+/// 把上游响应体按 gzip 解压后写给访客（对应官方 Transport 的自动解压）。
+///
+/// * `upstream_chunked` / `upstream_len` 是**解压前**上游报文的 framing（调用方
+///   在改写响应头之前记下；`None` 且非 chunked 表示读到 EOF）；
+/// * `out_chunked`：访客是 HTTP/1.1 → 解压后长度未知，用 chunked 重分块；访客
+///   是 HTTP/1.0 → 原始写出、由调用方关闭连接定界。
+///
+/// 读取路径不保留上游 chunk 边界（解压后边界本来就没意义），每次最多解 64 KiB
+/// 输入并立即 flush 输出，SSE / 大响应照常流式。解压或截断错误返回 `Err`，由
+/// 调用方直接关连接（官方 `ReverseProxy` 对 copy 错误 `panic(http.ErrAbortHandler)`
+/// 也是不写终止块就断，行为一致）。
+///
+/// 内存上界：`GzipDecoder::pending` 至多保留一次 `feed` 的输入（本函数 ≤64 KiB），
+/// gzip 头用 O(1) 状态增量解析且有 `GZIP_MAX_HEADER`（64 KiB）硬上限，trailer
+/// 固定 8 字节、inflate scratch 32 KiB；`out` 单次最多追加
+/// `GZIP_MAX_OUTPUT_PER_PUMP`（256 KiB），达到预算即 `emit`+`clear`，再用
+/// `feed(&[])` 从保留的 inflate 状态续解，极端压缩炸弹也不会一次膨胀进内存。
+pub async fn relay_gzip_body<S, W>(
+    up: &mut HttpIo<S>,
+    down: &mut W,
+    upstream_chunked: bool,
+    upstream_len: Option<usize>,
+    out_chunked: bool,
+) -> Result<()>
+where
+    S: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    async fn emit<W: AsyncWrite + Unpin>(
+        down: &mut W,
+        out: &mut Vec<u8>,
+        chunked: bool,
+    ) -> Result<()> {
+        if out.is_empty() {
+            return Ok(());
+        }
+        if chunked {
+            let size = format!("{:x}\r\n", out.len());
+            down.write_all(size.as_bytes()).await?;
+            down.write_all(out).await?;
+            down.write_all(b"\r\n").await?;
+        } else {
+            down.write_all(out).await?;
+        }
+        down.flush().await?;
+        out.clear();
+        Ok(())
+    }
+
+    /// 喂一次数据并把解压结果全部写出去；若触发输出预算，循环 `feed(&[])`
+    /// 直到 `GzipDecoder` 表示 "暂不需要输出/需要新输入"。
+    async fn feed_and_emit<W: AsyncWrite + Unpin>(
+        decoder: &mut GzipDecoder,
+        input: &[u8],
+        out: &mut Vec<u8>,
+        down: &mut W,
+        chunked: bool,
+    ) -> Result<()> {
+        let mut more = decoder.feed(input, out)?;
+        emit(down, out, chunked).await?;
+        while more {
+            more = decoder.feed(&[], out)?;
+            emit(down, out, chunked).await?;
+        }
+        Ok(())
+    }
+
+    let mut decoder = GzipDecoder::new();
+    let mut raw: Vec<u8> = Vec::with_capacity(64 * 1024);
+    let mut out: Vec<u8> = Vec::with_capacity(64 * 1024);
+
+    if upstream_chunked {
+        let mut line_buf: Vec<u8> = Vec::with_capacity(64);
+        loop {
+            up.read_line_into(&mut line_buf).await?;
+            let size = {
+                let line = String::from_utf8_lossy(&line_buf);
+                let size_part = line.split(';').next().unwrap_or("").trim();
+                usize::from_str_radix(size_part, 16)
+                    .map_err(|_| anyhow!("chunk 长度非法：{size_part:?}"))?
+            };
+            if size == 0 {
+                loop {
+                    up.read_line_into(&mut line_buf).await?;
+                    if line_buf.is_empty() {
+                        break;
+                    }
+                }
+                break;
+            }
+            let mut remaining = size;
+            while remaining > 0 {
+                let take = remaining.min(64 * 1024);
+                raw.clear();
+                up.read_n_into(take, &mut raw).await?;
+                feed_and_emit(&mut decoder, &raw, &mut out, down, out_chunked).await?;
+                remaining -= take;
+            }
+            raw.clear();
+            up.read_n_into(2, &mut raw).await?; // chunk 尾部 CRLF
+        }
+    } else if let Some(mut remaining) = upstream_len {
+        while remaining > 0 {
+            let take = remaining.min(64 * 1024);
+            raw.clear();
+            up.read_n_into(take, &mut raw).await?;
+            feed_and_emit(&mut decoder, &raw, &mut out, down, out_chunked).await?;
+            remaining -= take;
+        }
+    } else {
+        loop {
+            if up.available() == 0 && up.fill().await? == 0 {
+                break;
+            }
+            let take = up.available().min(64 * 1024);
+            up.take_into(take, &mut raw);
+            feed_and_emit(&mut decoder, &raw, &mut out, down, out_chunked).await?;
+        }
+    }
+
+    decoder.finish()?;
+    emit(down, &mut out, out_chunked).await?;
+    if out_chunked {
+        down.write_all(b"0\r\n\r\n").await?;
+    }
+    down.flush().await?;
+    Ok(())
+}
+
 /// 转发**请求**体。
 ///
 /// 与 [`relay_body`] 的唯一区别，也是必须分开的原因：请求没有
@@ -1140,28 +1749,101 @@ pub fn validate_request_framing(req: &HeadParts) -> Result<(), String> {
 /// 从而走 `Connection: close` 安全失败。本函数把它**提前**成显式拒绝，
 /// 并把"重复 CL / CL+TE"这两项也纳入 —— 两者的口径完全一致，不冲突。
 pub fn validate_response_framing(resp: &HeadParts) -> Result<(), String> {
-    // 无正文的响应（1xx/204/304）不看 framing：RFC 明确它们不带 body。
-    // HEAD 请求的响应由调用方另行处理，这里只管报头本身的自洽性。
-    if has_no_body(resp) {
+    // 口径对齐官方 frp v0.72.1 使用的 Go net/http（`transfer.go`）：
+    //
+    // 1. `parseTransferEncoding`：**只接受一个** `Transfer-Encoding` 头，且值
+    //    （去空白后）必须正好是 `chunked`。`identity, chunked` / 多个 TE 头 /
+    //    `chunked, gzip` 在 Go 侧都会让 Transport 报错 → ReverseProxy 走
+    //    `ErrorHandler` 回 404（本函数返回 Err，调用方当前同样回 404）。
+    // 2. `fixLength`：**先**校验 `Content-Length`（重复值必须完全相等；语法必须
+    //    是纯十进制且不溢出），**再**看 `chunked` 分支。所以：
+    //    * `CL + TE: chunked` 是官方接受的（TE 覆盖 CL，`fixLength` 会删掉 CL）；
+    //    * 两个取值相同的 CL 也接受并合并成一个；
+    //    * 两个取值不同的 CL、非法 CL（即使有 TE）仍然拒绝。
+    // 3. 无正文状态（1xx/204/304）前两步照样发生（Go 也是先解析再按状态码返回
+    //    0 长度）；这里不再提前放行，保证状态码不再成为坏 framing 的绕过口。
+    //
+    // 安全性：接受 `CL + TE` 的前提是调用方在转发前**删掉 CL**（见
+    // `normalize_framing_headers`，由 `strip_hop_by_hop` 末尾统一调用），
+    // 否则下游会同时看到一个被 TE 覆盖的 CL，留下走私面。
+    response_transfer_encoding_chunked(resp)?;
+    validate_response_content_lengths(resp)?;
+    Ok(())
+}
+
+/// Go `parseTransferEncoding` 的响应侧口径：只能有一个 `Transfer-Encoding: chunked`。
+///
+/// 返回 `Ok(true)` 表示按 chunked 定界，`Ok(false)` 表示没有 TE。
+fn response_transfer_encoding_chunked(resp: &HeadParts) -> Result<bool, String> {
+    let te = resp.get_all("transfer-encoding");
+    if te.is_empty() {
+        return Ok(false);
+    }
+    if te.len() != 1 {
+        return Err(format!(
+            "响应的 Transfer-Encoding 不是受支持的形态（只能有一个 chunked 头）: {te:?}"
+        ));
+    }
+    if !te[0].trim().eq_ignore_ascii_case("chunked") {
+        return Err(format!(
+            "响应的 Transfer-Encoding 不是受支持的形态（只接受唯一的 chunked）: {:?}",
+            te[0]
+        ));
+    }
+    Ok(true)
+}
+
+/// Go `fixLength` 的响应侧 Content-Length 校验：重复值必须相等，值必须是纯十进制。
+fn validate_response_content_lengths(resp: &HeadParts) -> Result<(), String> {
+    let vals = resp.get_all("content-length");
+    let Some(first) = vals.first() else {
         return Ok(());
+    };
+    let first = first.trim();
+    if vals.iter().any(|v| v.trim() != first) {
+        return Err(format!(
+            "响应带多个取值不同的 Content-Length 头（走私风险）: {vals:?}"
+        ));
     }
-    let has_te = resp.get("transfer-encoding").is_some();
-    let cl_count = resp.count("content-length");
-    if has_te && cl_count > 0 {
-        return Err("响应同时带 Transfer-Encoding 与 Content-Length（走私风险）".to_string());
+    if first.is_empty() || !first.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("响应的 Content-Length 语法非法: {first:?}"));
     }
-    if cl_count > 1 {
-        return Err("响应带重复的 Content-Length 头（走私风险）".to_string());
-    }
-    if cl_count == 1 && resp.content_length_strict().is_err() {
-        return Err("响应的 Content-Length 语法非法".to_string());
-    }
-    if transfer_encoding_is_unsupported(resp) {
-        return Err(
-            "响应的 Transfer-Encoding 不是受支持的形态（只支持唯一的 chunked）".to_string(),
-        );
+    if first.parse::<u64>().is_err() {
+        return Err(format!("响应的 Content-Length 数值溢出: {first:?}"));
     }
     Ok(())
+}
+
+/// 按 Go `net/http` 的 `fixLength` / `writeHeader` 口径规范化 framing 头。
+///
+/// **调用前提**：`validate_response_framing` 已放行（本函数只做收敛，不负责
+/// 报错）。`strip_hop_by_hop` 末尾会调用它，于是 raw vhost 与 HTTP.sys 桥
+/// （以及客户端插件桥）拿到的都是"已经被 Go 口径收敛过"的头：
+/// * `TE: chunked` 存在时删掉所有 `Content-Length`（RFC 9112 / Go `fixLength`：
+///   TE 覆盖 CL，转发前必须先移除 CL — 这是接受 CL+TE 而不引入走私的关键）；
+/// * 多个**取值相同**的 `Content-Length` 合并为一个（Go `fixLength` 会 dedup）；
+/// * 1xx/204/304 不写 CL/TE；304 还要去掉 `Content-Type`（Go `writeHeader` 的
+///   `suppressedHeaders304`；204 只压制 CL/TE）。
+fn normalize_framing_headers(head: &mut HeadParts) {
+    if is_chunked(head) {
+        head.remove("content-length");
+    } else {
+        let vals = head.get_all("content-length");
+        if vals.len() > 1 {
+            let first = vals[0].trim().to_string();
+            if vals.iter().all(|v| v.trim() == first) {
+                head.remove("content-length");
+                head.set("content-length", &first);
+            }
+        }
+    }
+    if has_no_body(head) {
+        head.remove("content-length");
+        head.remove("transfer-encoding");
+        if head.start_token(1) == Some("304") {
+            head.remove("content-type");
+        }
+    }
 }
 
 /// **剥掉逐跳头**。
@@ -1180,6 +1862,11 @@ pub fn strip_hop_by_hop(head: &mut HeadParts) {
     for k in hop {
         head.remove(&k);
     }
+    // 注意：HTTP.sys 桥（`serve/http_sys.rs` 不可改）在 `validate_response_framing`
+    // 之后只调用本函数来收敛响应头。把 framing 规范化放在这里，raw 与 HTTP.sys
+    // 两条路径转发出去的 CL/TE 才完全一致：接受 `CL + TE` 后 CL 一定已被摘掉，
+    // 值相同的重复 CL 也一定只剩一个。
+    normalize_framing_headers(head);
 }
 
 #[cfg(test)]
@@ -2160,9 +2847,15 @@ mod tests {
     #[test]
     fn 响应侧_framing_校验必须与请求侧同样严格() {
         let resp = |v: &[&str]| HeadParts::parse(&lines(v)).expect("合法响应头");
+        let normalized = |v: &[&str]| {
+            let mut h = resp(v);
+            validate_response_framing(&h).expect("应放行");
+            strip_hop_by_hop(&mut h);
+            h
+        };
 
         // ---- 必须**拒绝**的形态 ----
-        // ① 重复 Content-Length：下游取哪一个都可能与 NFrp 不同
+        // ① 取值不同的重复 Content-Length：Go `fixLength` 也拒绝（400/404）
         assert!(
             validate_response_framing(&resp(&[
                 "HTTP/1.1 200 OK",
@@ -2172,19 +2865,25 @@ mod tests {
             .is_err(),
             "响应带重复 Content-Length 必须被拒绝（走私风险）"
         );
-        // ② TE 与 CL 并存：RFC 7230 §3.3.3 说以 TE 为准并忽略 CL，
-        //    但只要有一方按 CL 读，边界就分叉
+        // ② 非法 Content-Length（哪怕有 TE 覆盖，Go 也先校验 CL）
         assert!(
             validate_response_framing(&resp(&[
                 "HTTP/1.1 200 OK",
-                "Content-Length: 5",
+                "Content-Length: abc",
                 "Transfer-Encoding: chunked"
             ]))
             .is_err(),
-            "响应同时带 TE 与 CL 必须被拒绝（走私风险）"
+            "非法 Content-Length（即使有 TE）必须被拒绝"
         );
-        // ③ 不支持的 TE 形态
-        for te in ["xchunked", "chunked, gzip", "chunked, chunked"] {
+        // ③ 不支持的 TE 形态：Go `parseTransferEncoding` 只接受唯一一个 `chunked`
+        //    （`identity, chunked` 也不行；官方 v0.72.1 探针 404）
+        for te in [
+            "xchunked",
+            "chunked, gzip",
+            "chunked, chunked",
+            "identity, chunked",
+            "gzip, chunked",
+        ] {
             assert!(
                 validate_response_framing(&resp(&[
                     "HTTP/1.1 200 OK",
@@ -2194,6 +2893,26 @@ mod tests {
                 "响应的 Transfer-Encoding: {te} 必须被拒绝"
             );
         }
+        assert!(
+            validate_response_framing(&resp(&[
+                "HTTP/1.1 200 OK",
+                "Transfer-Encoding: chunked",
+                "Transfer-Encoding: chunked"
+            ]))
+            .is_err(),
+            "两个 Transfer-Encoding 头（哪怕都是 chunked）也必须拒绝"
+        );
+        // TE 覆盖 CL，但重复的 CL 仍要相等：不同值同样 404（Go fixLength 先校验）
+        assert!(
+            validate_response_framing(&resp(&[
+                "HTTP/1.1 200 OK",
+                "Content-Length: 5",
+                "Content-Length: 6",
+                "Transfer-Encoding: chunked"
+            ]))
+            .is_err(),
+            "TE+不同的重复 CL 必须拒绝"
+        );
 
         // ---- 必须**放行**的形态（不能修得过头）----
         assert!(
@@ -2205,16 +2924,35 @@ mod tests {
                 .is_ok(),
             "唯一 chunked 是 RFC 支持形态，必须放行"
         );
+        // 官方接受 CL+TE：Go `fixLength` 在 chunked 分支删掉 CL；转发前必须也删掉。
+        let h = normalized(&[
+            "HTTP/1.1 200 OK",
+            "Content-Length: 5",
+            "Transfer-Encoding: chunked",
+        ]);
+        assert!(is_chunked(&h));
         assert!(
-            validate_response_framing(&resp(&[
-                "HTTP/1.1 200 OK",
-                "Transfer-Encoding: identity, chunked"
-            ]))
-            .is_ok(),
-            "`identity, chunked` 是 RFC 合法形态，不能被拒 —— \
-             第四轮修过'修得过头把合法的也拒了'，别再犯"
+            h.get("content-length").is_none(),
+            "TE 覆盖 CL：放行后必须删掉 Content-Length，否则下游看到两个 framing 头"
         );
-        // 无正文的响应不受 framing 约束（RFC：1xx/204/304 不带 body）
+        // 值相同的重复 CL：Go `fixLength` 会 dedup，转发时也只能剩一个。
+        let h = normalized(&["HTTP/1.1 200 OK", "Content-Length: 5", "Content-Length: 5"]);
+        assert_eq!(h.get_all("content-length"), vec!["5"]);
+        // 无正文响应：1xx/204/304 不写 CL/TE；304 还去掉 Content-Type
+        let h = normalized(&[
+            "HTTP/1.1 204 No Content",
+            "Content-Length: 0",
+            "Content-Length: 0",
+        ]);
+        assert!(h.get("content-length").is_none());
+        let h = normalized(&[
+            "HTTP/1.1 304 Not Modified",
+            "Content-Length: 9",
+            "Content-Type: text/html",
+        ]);
+        assert!(h.get("content-length").is_none());
+        assert!(h.get("content-type").is_none());
+        // 204 无正文，重复的相同 CL 仍按 Go 口径放行（随后被 suppression 删掉）
         assert!(
             validate_response_framing(&resp(&[
                 "HTTP/1.1 204 No Content",
@@ -2222,7 +2960,368 @@ mod tests {
                 "Content-Length: 0"
             ]))
             .is_ok(),
-            "204 无正文，重复 CL 不应影响（RFC 明确它不带 body）"
+            "204 无正文，重复的相同 CL 应放行"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // 自动 gzip 解压（对齐 Go http.Transport）
+    // -----------------------------------------------------------------------
+
+    fn hex(s: &str) -> Vec<u8> {
+        let b = s.as_bytes();
+        assert_eq!(b.len() % 2, 0);
+        (0..b.len() / 2)
+            .map(|i| u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).unwrap())
+            .collect()
+    }
+
+    /// 独立（逐 bit）实现的 CRC-32，避免测试与被测的查表实现互相背书。
+    fn crc32_bitwise(data: &[u8]) -> u32 {
+        let mut crc = 0xffff_ffffu32;
+        for &b in data {
+            crc ^= b as u32;
+            for _ in 0..8 {
+                crc = if crc & 1 != 0 {
+                    0xedb8_8320 ^ (crc >> 1)
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        !crc
+    }
+
+    /// 用 legal 的 stored deflate 块构造 gzip（不限大小），用于测试大响应/分块边界。
+    fn gzip_stored(plain: &[u8]) -> Vec<u8> {
+        let mut out = vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff];
+        let chunks: Vec<&[u8]> = if plain.is_empty() {
+            vec![&[]]
+        } else {
+            plain.chunks(65535).collect()
+        };
+        for (i, chunk) in chunks.iter().enumerate() {
+            out.push(if i + 1 == chunks.len() { 1 } else { 0 });
+            let len = chunk.len() as u16;
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(&(!len).to_le_bytes());
+            out.extend_from_slice(chunk);
+        }
+        out.extend_from_slice(&crc32_bitwise(plain).to_le_bytes());
+        out.extend_from_slice(&(plain.len() as u32).to_le_bytes());
+        out
+    }
+
+    fn dechunk(mut raw: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        loop {
+            let e = raw.windows(2).position(|w| w == b"\r\n").unwrap();
+            let size =
+                usize::from_str_radix(std::str::from_utf8(&raw[..e]).unwrap().trim(), 16).unwrap();
+            raw = &raw[e + 2..];
+            if size == 0 {
+                break;
+            }
+            out.extend_from_slice(&raw[..size]);
+            assert_eq!(&raw[size..size + 2], b"\r\n");
+            raw = &raw[size + 2..];
+        }
+        out
+    }
+
+    /// 逐字节喂入（头、deflate、trailer 全部跨 feed 边界）+ FEXTRA/FNAME/
+    /// FCOMMENT/FHCRC + 多 member，都必须还原出原始明文。
+    #[test]
+    fn gzip_decoder_流式逐字节与可选头多member() {
+        let simple = hex("1f8b080000000000020acb48cdc9c95748afca2ce00200397c63560b000000");
+        let mut d = GzipDecoder::new();
+        let mut out = Vec::new();
+        for b in &simple {
+            d.feed(std::slice::from_ref(b), &mut out).unwrap();
+        }
+        d.finish().unwrap();
+        assert_eq!(out, b"hello gzip\n");
+
+        let fancy = hex(
+            "1f8b081e0000000000ff020065786e616d652e747874006120636f6d6d656e740070c6cb48cdc9c95748afca2ce00200397c63560b000000",
+        );
+        let mut d = GzipDecoder::new();
+        let mut out = Vec::new();
+        for b in &fancy {
+            d.feed(std::slice::from_ref(b), &mut out).unwrap();
+        }
+        d.finish().unwrap();
+        assert_eq!(out, b"hello gzip\n");
+
+        let multi = hex(
+            "1f8b080000000000020acb48cdc9c95748afca2ce00200397c63560b0000001f8b080000000000020a2b4e4dcecf4b51c84dcd4d4a2de2020036184b0e0e000000",
+        );
+        let mut d = GzipDecoder::new();
+        let mut out = Vec::new();
+        d.feed(&multi, &mut out).unwrap();
+        d.finish().unwrap();
+        assert_eq!(out, b"hello gzip\nsecond member\n");
+    }
+
+    #[test]
+    fn gzip_decoder_拒绝截断_crc错_非法头() {
+        let simple = hex("1f8b080000000000020acb48cdc9c95748afca2ce00200397c63560b000000");
+        // 缺最后 2 字节（ISIZE 不完整）
+        let mut d = GzipDecoder::new();
+        let mut out = Vec::new();
+        d.feed(&simple[..simple.len() - 2], &mut out).unwrap();
+        assert!(d.finish().is_err(), "截断的 trailer 必须报错");
+
+        // CRC 被改：feed 完 trailer 就会报错
+        let mut bad_crc = simple.clone();
+        let crc_at = bad_crc.len() - 8;
+        bad_crc[crc_at] ^= 0xff;
+        let mut d = GzipDecoder::new();
+        let mut out = Vec::new();
+        assert!(d.feed(&bad_crc, &mut out).is_err(), "CRC32 不匹配必须报错");
+
+        // 非 gzip magic
+        let mut d = GzipDecoder::new();
+        let mut out = Vec::new();
+        assert!(d.feed(b"not gzip at all", &mut out).is_err());
+    }
+
+    /// 构造带 FNAME 的 gzip（`name_len` 个 `a` + NUL），deflate/trailer 用
+    /// `gzip_stored` 的合法数据。
+    fn gzip_with_fname_len(name_len: usize) -> Vec<u8> {
+        let base = gzip_stored(b"hello gzip\n");
+        let mut out = vec![0x1f, 0x8b, 8, 0x08, 0, 0, 0, 0, 0, 0xff];
+        out.extend(std::iter::repeat_n(b'a', name_len));
+        out.push(0);
+        out.extend_from_slice(&base[10..]);
+        out
+    }
+
+    /// Round 28 review2：gzip 头必须增量解析并受 64 KiB 上限约束。
+    ///
+    /// * 32 KiB FNAME（有 NUL）逐 137 字节喂入：成功，且已消费头字节必须
+    ///   及时 drain（`pending` 不随头增长）；
+    /// * 无 NUL 的 FNAME 超过 64 KiB：报「上限」错误，不能无限吃内存；
+    /// * FEXTRA xlen=65535（固定头 10 + 2 + 65535 > 64 KiB）：同样报错。
+    #[test]
+    fn gzip_header_增量解析_上限与可选字段() {
+        let gz = gzip_with_fname_len(32 * 1024);
+        let mut d = GzipDecoder::new();
+        let mut out = Vec::new();
+        for chunk in gz.chunks(137) {
+            d.feed(chunk, &mut out).unwrap();
+            assert!(
+                d.pending.len() <= 137,
+                "已消费的头字节应及时 drain，pending={}",
+                d.pending.len()
+            );
+            assert!(
+                d.header_bytes <= GZIP_MAX_HEADER,
+                "header_bytes={}",
+                d.header_bytes
+            );
+        }
+        d.finish().unwrap();
+        assert_eq!(out, b"hello gzip\n");
+
+        // 无 NUL 的超大 FNAME：上限前 pending 保持很小，超限立即 Err。
+        let mut d = GzipDecoder::new();
+        let mut out = Vec::new();
+        let mut first = vec![0x1f, 0x8b, 8, 0x08, 0, 0, 0, 0, 0, 0xff];
+        first.extend(std::iter::repeat_n(b'a', 2 * 1024));
+        d.feed(&first, &mut out).unwrap();
+        assert!(d.pending.len() <= 1024, "pending={}", d.pending.len());
+        let chunk = [b'a'; 8 * 1024];
+        let mut err = None;
+        for _ in 0..10 {
+            match d.feed(&chunk, &mut out) {
+                Ok(_) => assert!(
+                    d.pending.len() <= 1024,
+                    "无 NUL 的 FNAME 不能留在 pending 里重扫：pending={}",
+                    d.pending.len()
+                ),
+                Err(e) => {
+                    err = Some(e);
+                    break;
+                }
+            }
+        }
+        let err = err.expect("超过 64 KiB 的无 NUL FNAME 必须报错");
+        assert!(format!("{err:#}").contains("上限"), "{err:#}");
+
+        // FEXTRA xlen=65535：固定头 10 + XLEN 2 + 65535 = 65547 > 65536。
+        let mut d = GzipDecoder::new();
+        let mut out = Vec::new();
+        let mut hdr = vec![0x1f, 0x8b, 8, 0x04, 0, 0, 0, 0, 0, 0xff, 0xff, 0xff];
+        hdr.extend_from_slice(&[0u8; 17 * 4096]);
+        let err = d.feed(&hdr, &mut out).unwrap_err();
+        assert!(format!("{err:#}").contains("上限"), "{err:#}");
+    }
+
+    /// Round 28 review2：4 MiB 全零压缩后只有 4,098 字节；一次 feed 绝不能先把
+    /// 4 MiB 全解进 `out`，必须按 `GZIP_MAX_OUTPUT_PER_PUMP`（256 KiB）分批
+    /// 停下并保留 inflate 状态继续。只断言 `out.len()` 峰值（capacity 也检查），
+    /// 直接锁住"单次 pump 输出预算"。
+    #[test]
+    fn gzip_output_budget_高压缩大响应() {
+        let gz = include_bytes!("../tests/fixtures/gzip_zeros_4m.bin");
+        let mut d = GzipDecoder::new();
+        let mut out = Vec::new();
+        let mut more = d.feed(gz, &mut out).unwrap();
+        let mut total = 0usize;
+        let mut peak = 0usize;
+        let mut rounds = 0usize;
+        loop {
+            assert!(
+                out.len() <= GZIP_MAX_OUTPUT_PER_PUMP,
+                "单次 pump 输出 {} > 预算 {}",
+                out.len(),
+                GZIP_MAX_OUTPUT_PER_PUMP
+            );
+            assert!(
+                out.capacity() <= GZIP_MAX_OUTPUT_PER_PUMP * 2,
+                "out 容量不应随 4 MiB 总输出增长：{}",
+                out.capacity()
+            );
+            peak = peak.max(out.len());
+            total += out.len();
+            out.clear();
+            rounds += 1;
+            assert!(rounds < 1000, "输出预算没有推进");
+            if !more {
+                break;
+            }
+            more = d.feed(&[], &mut out).unwrap();
+        }
+        d.finish().unwrap();
+        assert_eq!(total, 4 * 1024 * 1024, "4 MiB 明文必须逐字节完整");
+        assert_eq!(peak, GZIP_MAX_OUTPUT_PER_PUMP, "首轮应正好打满预算");
+        assert!(rounds >= 16, "4 MiB 至少要 16 轮 256 KiB：{rounds}");
+    }
+
+    #[derive(Default)]
+    struct CountingSink {
+        total: usize,
+        max_write: usize,
+    }
+
+    impl tokio::io::AsyncWrite for CountingSink {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            let this = self.get_mut();
+            this.total += buf.len();
+            this.max_write = this.max_write.max(buf.len());
+            std::task::Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    /// 同一份 4 MiB 高压缩数据经 `relay_gzip_body`：每次写出的明文块不超过
+    /// 256 KiB 预算（而不是一次 write 4 MiB），总量完整。
+    #[tokio::test]
+    async fn relay_gzip_body_高压缩大响应按预算分批写出() {
+        let gz = include_bytes!("../tests/fixtures/gzip_zeros_4m.bin");
+        let mut up = HttpIo::with_prefill(tokio::io::empty(), gz.to_vec());
+        let mut sink = CountingSink::default();
+        relay_gzip_body(&mut up, &mut sink, false, Some(gz.len()), false)
+            .await
+            .unwrap();
+        assert_eq!(sink.total, 4 * 1024 * 1024);
+        assert_eq!(
+            sink.max_write, GZIP_MAX_OUTPUT_PER_PUMP,
+            "单次写出应为 256 KiB 预算块，而不是整段解压结果"
+        );
+    }
+
+    #[tokio::test]
+    async fn relay_gzip_body_定长与_eof_定界() {
+        let plain = b"hello gzip\n";
+        let gz = gzip_stored(plain);
+        for (chunked_in, len) in [(false, Some(gz.len())), (false, None)] {
+            let mut up = HttpIo::with_prefill(tokio::io::empty(), gz.clone());
+            let (mut rd, mut wr) = duplex(1024 * 1024);
+            relay_gzip_body(&mut up, &mut wr, chunked_in, len, false)
+                .await
+                .unwrap();
+            drop(wr);
+            let mut got = Vec::new();
+            rd.read_to_end(&mut got).await.unwrap();
+            assert_eq!(got, plain);
+        }
+    }
+
+    #[tokio::test]
+    async fn relay_gzip_body_chunked输入输出与大响应() {
+        // 100 KiB 明文 => 多个 stored deflate 块 / 多次 32 KiB inflate 输出循环，
+        // 并且 gzip 字节按 13 字节一段的 chunked 线格式喂入（跨所有边界）。
+        let plain: Vec<u8> = (0..100_000u32).map(|i| (i % 251) as u8).collect();
+        let gz = gzip_stored(&plain);
+        let mut wire = Vec::new();
+        for c in gz.chunks(13) {
+            wire.extend_from_slice(format!("{:x}\r\n", c.len()).as_bytes());
+            wire.extend_from_slice(c);
+            wire.extend_from_slice(b"\r\n");
+        }
+        wire.extend_from_slice(b"0\r\n\r\n");
+
+        let mut up = HttpIo::with_prefill(tokio::io::empty(), wire);
+        let (mut rd, mut wr) = duplex(1024 * 1024);
+        relay_gzip_body(&mut up, &mut wr, true, None, true)
+            .await
+            .unwrap();
+        drop(wr);
+        let mut got = Vec::new();
+        rd.read_to_end(&mut got).await.unwrap();
+        // out_chunked=true：输出必须是完整 chunked（含 0 终止块）
+        assert!(got.ends_with(b"0\r\n\r\n"));
+        assert_eq!(dechunk(&got), plain);
+    }
+
+    #[tokio::test]
+    async fn relay_gzip_body_crc错或上游截断返回错误() {
+        let plain = b"hello gzip\n";
+        let gz = gzip_stored(plain);
+        let mut bad = gz.clone();
+        let crc_at = bad.len() - 8;
+        bad[crc_at] ^= 0xff;
+        let mut up = HttpIo::with_prefill(tokio::io::empty(), bad);
+        let (mut rd, mut wr) = duplex(1024 * 1024);
+        let err = relay_gzip_body(&mut up, &mut wr, false, Some(gz.len()), false)
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("CRC32"), "{err:#}");
+        drop(wr);
+        let mut got = Vec::new();
+        rd.read_to_end(&mut got).await.unwrap();
+        assert!(got.is_empty(), "CRC 错误前不应写出已解明文？实际：{got:?}");
+
+        // 上游 Content-Length 比实际短 2 字节：read_n_into 直接报提前结束
+        let mut up = HttpIo::with_prefill(tokio::io::empty(), gz[..gz.len() - 2].to_vec());
+        let (mut rd, mut wr) = duplex(1024 * 1024);
+        assert!(
+            relay_gzip_body(&mut up, &mut wr, false, Some(gz.len()), false)
+                .await
+                .is_err()
+        );
+        drop(wr);
+        let mut got = Vec::new();
+        rd.read_to_end(&mut got).await.unwrap();
+        let _ = got;
     }
 }

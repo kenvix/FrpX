@@ -73,7 +73,7 @@ const I18N = {
     'why5-t': '也能当库用',
     'why5-d': 'nfrp-common 已发布到 crates.io。只想要协议解析、配置读写、加密实现时，不必跑整个穿透服务。',
     'why6-t': '五种传输层',
-    'why6-d': 'TCP、KCP、QUIC、WebSocket、HTTP Upgrade，外加 TLS 封装。弱网可以用 KCP，过 HTTP 代理可以用 WebSocket；HTTP Upgrade 为 NFrp 专属。',
+    'why6-d': 'TCP、KCP、QUIC、WebSocket、HTTP Upgrade，外加 TLS 封装。弱网可以用 KCP，过 HTTP 代理可以用 WebSocket；HTTP Upgrade 为 NFrp 专属。raw vhost 监听器还接受明文 HTTP/2（h2c）；Windows 默认的 HTTP.sys 仅支持 TLS 上的 HTTP/2，需关闭 HTTP.sys 或改用 raw 端口。',
 
     /* ---- how to read ---- */
     'h-howto': '这份文档怎么读',
@@ -216,7 +216,7 @@ const I18N = {
     'why5-t': 'Usable as a library',
     'why5-d': 'nfrp-common is published on crates.io. When you only need protocol parsing, config handling or the crypto, you do not have to run the tunnel service.',
     'why6-t': 'Five transports',
-    'why6-d': 'TCP, KCP, QUIC, WebSocket and HTTP Upgrade, plus an optional TLS layer. KCP for lossy links, WebSocket to traverse HTTP proxies; HTTP Upgrade is NFrp-only.',
+    'why6-d': 'TCP, KCP, QUIC, WebSocket and HTTP Upgrade, plus an optional TLS layer. KCP for lossy links, WebSocket to traverse HTTP proxies; HTTP Upgrade is NFrp-only. Raw vhost listeners also accept cleartext HTTP/2 (h2c); on Windows, HTTP.sys only does HTTP/2 over TLS, so disable HTTP.sys or use a raw port.',
 
     'h-howto': 'How to read these docs',
     'th-want': 'What you want to do',

@@ -256,7 +256,9 @@ pub fn client_config_verifying(
 /// 官方的 `useSystemCa` / `trustedCaFile` 语义（0.72.1 `pkg/transport/tls.go`）：
 ///
 /// * 只配 `trustedCaFile` → **只**信任该文件里的 CA，不额外注入 webpki 根；
-/// * 只开 `useSystemCa` → 只信任操作系统根证书库；
+/// * 只开 `useSystemCa` → 只信任操作系统根证书库（Windows 只读合并
+///   CurrentUser ROOT 与 LocalMachine ROOT；其他平台仍走 `rustls-native-certs`，
+///   `SSL_CERT_FILE` / `SSL_CERT_DIR` 覆盖在各平台都保留）；
 /// * 两者都配 → 系统根证书 + 文件里的 CA。
 ///
 /// 与官方 Go 的合并信任池一致：开 `useSystemCa` 时系统根证书装载是
@@ -281,7 +283,7 @@ pub fn client_config_verifying_official(
         client_cert_file,
         client_key_file,
         use_system_ca,
-        rustls_native_certs::load_native_certs,
+        crate::httpc::load_native_root_certs,
     )
 }
 
@@ -296,7 +298,7 @@ fn client_config_verifying_official_with_loader<F>(
     native_loader: F,
 ) -> Result<Arc<rustls::ClientConfig>>
 where
-    F: FnOnce() -> rustls_native_certs::CertificateResult,
+    F: FnOnce() -> std::result::Result<Vec<CertificateDer<'static>>, String>,
 {
     let mut roots = rustls::RootCertStore::empty();
     let has_trusted_ca_file = !trusted_ca_file.trim().is_empty();
@@ -347,26 +349,14 @@ fn load_native_root_certificates<F>(
     native_loader: F,
 ) -> Result<usize>
 where
-    F: FnOnce() -> rustls_native_certs::CertificateResult,
+    F: FnOnce() -> std::result::Result<Vec<CertificateDer<'static>>, String>,
 {
-    let result = native_loader();
-    if !result.errors.is_empty() {
-        tracing::warn!(errors = ?result.errors, "装载系统根证书时有部分错误");
-    }
-    let (added, ignored) = roots.add_parsable_certificates(result.certs);
+    // `httpc` 的共享 loader 已在装载阶段合并 Windows 双 ROOT、去重并记录部分
+    // 错误；这里只负责把证书解析进 `RootCertStore`，失败时保留原始错误细节。
+    let certs = native_loader().map_err(|e| anyhow!("装载系统根证书失败：{e}"))?;
+    let (added, ignored) = roots.add_parsable_certificates(certs);
     if added == 0 {
-        if result.errors.is_empty() {
-            bail!("装载系统根证书失败：操作系统根证书库为空或没有可用证书");
-        }
-        bail!(
-            "装载系统根证书失败：{}",
-            result
-                .errors
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join("; ")
-        );
+        bail!("装载系统根证书失败：操作系统根证书库为空或没有可用证书");
     }
     tracing::debug!(
         count = added,
@@ -745,6 +735,16 @@ where
 pub fn client_tls_config_from_options(
     opts: &ClientTlsOptions<'_>,
 ) -> Result<Arc<rustls::ClientConfig>> {
+    // 官方 QUIC（`client/connector.go`）：
+    //   if tls.enable { NewClientTLSConfigWithSystemCA(...) } else {
+    //       NewClientTLSConfig("", "", "", sn)  // InsecureSkipVerify、无客户端证书
+    //   }
+    // 即 tls.enable=false 时 trustedCaFile / useSystemCa / certFile / keyFile 全被忽略。
+    // TCP/WebSocket 的 `connect_client` 在 enable=false 时直接不套 TLS；QUIC 必须用
+    // TLS（QUIC 自带加密），所以这里返回“跳过证书校验、无客户端证书”的配置。
+    if !opts.enable {
+        return client_config();
+    }
     let has_identity =
         !opts.client_cert_file.trim().is_empty() || !opts.client_key_file.trim().is_empty();
     let trusted_ca = !opts.trusted_ca_file.trim().is_empty();
@@ -962,24 +962,16 @@ mod tests {
         false
     }
 
-    /// 构造一个假的“原生根证书装载结果”：`certs` 作为系统根，`error` 非空时附带
-    /// 一条原生装载错误，用来确定性地测试空库 / 报错库下的 combined-pool 行为。
+    /// 构造一个假的“原生根证书装载结果”：`certs` 作为系统根，`error` 非空时返回
+    /// 装载错误，用来确定性地测试空库 / 报错库下的 combined-pool 行为。
     fn native_result(
         certs: Vec<CertificateDer<'static>>,
         error: Option<&str>,
-    ) -> rustls_native_certs::CertificateResult {
-        let mut result = rustls_native_certs::CertificateResult::default();
-        result.certs = certs;
-        if let Some(message) = error {
-            result.errors.push(rustls_native_certs::Error {
-                context: "simulated native root store error",
-                kind: rustls_native_certs::ErrorKind::Io {
-                    inner: std::io::Error::new(std::io::ErrorKind::PermissionDenied, message),
-                    path: std::path::PathBuf::from("<simulated-native-root-store>"),
-                },
-            });
+    ) -> std::result::Result<Vec<CertificateDer<'static>>, String> {
+        match error {
+            Some(message) => Err(message.to_string()),
+            None => Ok(certs),
         }
-        result
     }
 
     /// 用给定客户端配置与 server.pem/server-key.pem 在内存里握一次手，返回是否成功。
@@ -1126,7 +1118,7 @@ mod tests {
     fn official_use_system_ca_loads_nonempty_native_store() {
         let mut roots = rustls::RootCertStore::empty();
         let loaded =
-            load_native_root_certificates(&mut roots, rustls_native_certs::load_native_certs)
+            load_native_root_certificates(&mut roots, crate::httpc::load_native_root_certs)
                 .unwrap();
         assert!(loaded > 0, "系统根证书库不应为空");
     }

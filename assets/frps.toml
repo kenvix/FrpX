@@ -317,12 +317,13 @@ heartbeat_timeout = 90
 #
 #   vnet_port = 7003
 #   [vnet]
-#   network = "100.64.0.0"        # 地址池起点
-#   subnet = "100.64.0.0/24"
+#   network = "100.64.0.0"        # 地址池起点（IPv4 或 IPv6）
+#   subnet = "100.64.0.0/24"      # IPv6 用例如 "fd00::/64"
 #   mtu = 1400                    # 隧道有额外开销，取小了比被分片强
 #
 # 客户端侧要写 [virtualNet] 并填 serverPort = 7003。
-# 虚拟网卡（TUN）目前只在 Linux 上实现；Windows 上客户端会明确报错而不是静默不生效。
+# 虚拟网卡：Linux 用 TUN，Windows 用 Wintun（Windows 适配器名自动唯一，
+# 多实例不会互相抢 `nfrp%d`）。
 
 # 日志级别：error / warn / info / debug / trace
 log_level = "info"
