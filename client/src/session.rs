@@ -795,6 +795,7 @@ fn note_new_proxy_resp(
 /// 里省略 `proxy_name`。所以这里一律用 `local` 查本地表 / 记健康状态，并把
 /// 服务端回显的最终线上名登记成别名，供 `StartWorkConn` / `NatHoleClient` /
 /// `CloseProxy` / `ResumeCommit` 使用。
+#[allow(clippy::too_many_arguments)]
 async fn handle_new_proxy_resp_for(
     local: &str,
     wire_name: Option<&str>,

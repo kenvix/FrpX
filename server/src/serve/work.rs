@@ -2170,8 +2170,10 @@ mod tests {
         run_id: &str,
         caps: nfrp_common::frp::msg::NfrpCaps,
     ) -> Arc<Registry> {
-        let mut cfg = ServerConfig::default();
-        cfg.token = token.into();
+        let mut cfg = ServerConfig {
+            token: token.into(),
+            ..Default::default()
+        };
         cfg.auth.additional_scopes = scopes.iter().map(|s| s.to_string()).collect();
         let registry = Arc::new(Registry::unlimited());
         registry.set_security(Arc::new(
