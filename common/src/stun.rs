@@ -199,7 +199,7 @@ pub async fn probe_with_all(
     match probe_with_all_resolved(sock, &resolved).await {
         Ok(out) => Ok(out),
         Err(e) if resolve_errs.is_empty() => Err(e),
-        Err(e) if resolved.is_empty() => Err(anyhow!(
+        Err(_) if resolved.is_empty() => Err(anyhow!(
             "所有 STUN 服务器都探测失败：{}",
             resolve_errs.join("；")
         )),
