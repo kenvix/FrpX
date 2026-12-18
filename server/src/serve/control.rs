@@ -7280,9 +7280,11 @@ mod tests {
         let mut sess = spawn_admin_session(&cfg, &registry, run_id).await;
         let c = wait_registered(&registry, run_id).await;
         // filler 在装插件前用普通 NewProxy 注册，不会被 +1 改写。
+        // p_rw 与 filler 的 p_taken 至少相隔 1 个端口：避免 p_taken 恰好等于
+        // p_rw±1 时，把 filler 自己算成"插件再次改写"或"请求端口"的证据。
         let p_taken = free_tcp_port();
         let mut p_rw = free_tcp_port();
-        while p_rw == p_taken || p_rw <= 1 {
+        while p_rw <= 1 || p_rw.abs_diff(p_taken) <= 1 {
             p_rw = free_tcp_port();
         }
         assert!(
@@ -7348,9 +7350,11 @@ mod tests {
             .expect("add 任务 panic");
         assert!(res.is_ok(), "插件改写后的面板 add 应成功：{res:?}");
         let ports = registry.reserved_ports();
+        // 只对 target 自己的端口断言：并行测试可能占用相邻端口，不能用
+        // "全局 reserved_ports 里没有 p_rw-1"当证据。
         assert!(
-            ports.contains(&p_rw) && ports.contains(&p_taken) && !ports.contains(&(p_rw - 1)),
-            "应绑定插件改写后的 p_rw={p_rw}，而不是请求的 p_rw-1：{ports:?}"
+            ports.contains(&p_rw) && ports.contains(&p_taken),
+            "应绑定插件改写后的 p_rw={p_rw} 并保留 filler 的 p_taken={p_taken}：{ports:?}"
         );
         assert_eq!(
             plugin_calls.load(Ordering::SeqCst),
@@ -7418,16 +7422,20 @@ mod tests {
             "应恢复快照里的 p_rw={p_rw} 且保留 filler 的 p_taken={p_taken}：{ports:?}"
         );
         assert!(
-            !ports.contains(&(p_rw + 1)),
-            "从快照恢复时不能再次套用插件改写（p_rw+1）：{ports:?}"
-        );
-        assert!(
             c.reusable_proxy(
                 "alice.target",
                 &proxy_signature(&tcp_proxy("alice.target", p_rw))
             )
             .is_some(),
             "恢复出的旧配置必须仍是 p_rw"
+        );
+        assert!(
+            c.reusable_proxy(
+                "alice.target",
+                &proxy_signature(&tcp_proxy("alice.target", p_rw + 1))
+            )
+            .is_none(),
+            "从快照恢复时不能再次套用插件改写（target 不能落在 p_rw+1）"
         );
         assert_eq!(
             plugin_calls.load(Ordering::SeqCst),
