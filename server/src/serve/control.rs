@@ -457,6 +457,24 @@ pub(super) async fn handle_control(
     // 若因为 session id 冲突而换发了新的 connection id，这里记下旧 id，
     // 待回收同身份旧暂停会话后清掉它可能残留的待用令牌。
     let mut rerolled_session_from: Option<nfrp_common::nlink::ConnectionId> = None;
+    // Round 24 F1：是否允许旧客户端回传的陈旧令牌走旧式回退，以及是否要
+    // 给它补发一张新令牌。
+    //
+    // 0.7.2–0.7.11 的客户端会无条件回传旧服务端签发的 `TAG_RESUME_TOKEN`，
+    // 但它们不认识 Round 23 才新增的 `CAP_RESUME_TOKEN` 能力位。服务端升级 /
+    // 重启后待用表为空，这些客户端带来的令牌必然校验失败；若继续只认
+    // `consume` 成功，它们会永远卡在陈旧令牌上。只在**未协商 token 能力且
+    // 该 session 没有待用令牌**时忽略陈旧令牌（仍有待用令牌时不能降级），
+    // 并凭“客户端主动出示了令牌”判断它认识令牌，随后补发一张新令牌。
+    let peer_token_cap = nlink_state
+        .as_ref()
+        .is_some_and(resume_token_required_by_peer);
+    let legacy_token_heal = nlink_state.as_ref().is_some_and(|st| {
+        st.caps.contains(nfrp_common::nlink::CAP_RESUME)
+            && !resume_token_required_by_peer(st)
+            && st.resume_token.is_some()
+    });
+    let reissue_resume_token = peer_token_cap || legacy_token_heal;
     if let Some(mut st) = nlink_state.clone() {
         info!(
             caps = %st.caps,
@@ -486,11 +504,10 @@ pub(super) async fn handle_control(
             // * 没有这一位的旧客户端 ⇒ 仅当该 session 没有待用令牌时，
             //   才允许旧式校验。存在待用令牌说明它曾被令牌保护，省略能力位
             //   不能把这次续传降级成只认 session_id + user + client_id。
-            let token_cap = resume_token_required_by_peer(&st);
             let pending_token = rt.resume_tokens.has_pending(st.session);
-            let token_required = token_cap || pending_token;
+            let token_required = peer_token_cap || pending_token;
             let token_ok = match presented {
-                Some(tok) => rt
+                Some(tok) if token_required => rt
                     .resume_tokens
                     .consume(
                         st.session,
@@ -509,11 +526,24 @@ pub(super) async fn handle_control(
                         e
                     })
                     .is_ok(),
+                Some(_) => {
+                    // Round 24 F1：旧客户端（未协商 `resume-token`）且该
+                    // session 没有待用令牌。它手里的是旧服务端签发、升级后
+                    // 已失效的陈旧令牌 —— 忽略它，按旧式会话标识校验放行。
+                    // 有待用令牌时不会走这里（`token_required` 为真），所以
+                    // 省略能力位 / 带任意旧令牌都不能把新式会话降级。
+                    warn!(
+                        session = %st.session,
+                        client_id = %nfrp_common::util::LogSafe(&client_id),
+                        "旧客户端回传的续传令牌已无待用条目（服务端升级 / 重启后失效），忽略陈旧令牌并按旧式会话标识校验"
+                    );
+                    true
+                }
                 None if token_required => {
                     warn!(
                         session = %st.session,
                         client_id = %nfrp_common::util::LogSafe(&client_id),
-                        token_cap,
+                        token_cap = peer_token_cap,
                         pending_token,
                         "续传请求缺少一次性令牌，拒绝续传（不能省略令牌降级为旧式会话标识校验）"
                     );
@@ -601,7 +631,7 @@ pub(super) async fn handle_control(
                     nfrp_common::nlink::frame::TAG_OK,
                     vec![u8::from(resumed_session.is_some())],
                 );
-            if resume_token_required_by_peer(&st) {
+            if reissue_resume_token || rerolled_session_from.is_some() {
                 // 告知客户端服务端实际绑定的 session id。未换发时与 preamble
                 // 一致（幂等）；换发后客户端必须用新 id 做下一次续传。
                 resp = resp.with(
@@ -609,7 +639,9 @@ pub(super) async fn handle_control(
                     st.session.as_bytes().to_vec(),
                 );
             }
-            // 无论本次是否续传成功，都签发**下一轮**用的一次性令牌。
+            // 协商了 `resume-token`（或旧客户端出示过旧令牌、已按
+            // `legacy_token_heal` 补发）时，无论本次是否续传成功，都签发
+            // **下一轮**用的一次性令牌。
             //
             // 续传成功 ⇒ 客户端拿新令牌，下次断线用；旧令牌已在 consume 时作废。
             // 续传失败 ⇒ 仍给一个新令牌，让客户端这次建立的会话也能在未来续传
@@ -628,10 +660,12 @@ pub(super) async fn handle_control(
                 .map(|sess| sess.client.clone())
                 .unwrap_or_else(|| fresh_client.clone());
             //
-            // 只有协商了 `resume-token` 子能力的连接才签发 / 登记待用令牌：
-            // 旧客户端不认识令牌，也不会回传，签了只会让待用表与旧式回退
-            // 纠缠不清（旧式回退现在要求“没有待用令牌”）。
-            if resume_token_required_by_peer(&st) {
+            // 协商了 `resume-token` 的连接必须签发 / 登记待用令牌；未协商
+            // 但出示过旧令牌的 0.7.2–0.7.11 旧客户端也补发一张，让它们从
+            // 旧式标识校验回到一次性令牌（它们本来就会回传并保存令牌）。
+            // 从未出示过令牌的旧客户端不签发，否则 0.7.1 这类不认令牌的
+            // 客户端会被待用表里凭空多出的条目卡在后续的“缺令牌拒绝”上。
+            if reissue_resume_token {
                 if let Some((tok, generation)) = issue_owned_resume_token(
                     &registry,
                     st.session,
@@ -695,7 +729,7 @@ pub(super) async fn handle_control(
         // 如果这里不补，客户端第一次连上就永远拿不到令牌，续传等于白做。
         //
         // 两条路径不会重复发：`st.resume` 为真时走上面那一支，为假时走这里。
-        if !st.resume && resume_token_required_by_peer(&st) {
+        if !st.resume {
             // 首连（未带 FLAG_RESUME）：同样先解决 session id 冲突，绝不
             // 为别人正在用的 id 签发令牌。
             if let Some(old_session) =
@@ -703,29 +737,33 @@ pub(super) async fn handle_control(
             {
                 rerolled_session_from = Some(old_session);
             }
-            if let Some((tok, generation)) = issue_owned_resume_token(
-                &registry,
-                st.session,
-                &login.user,
-                &client_id,
-                rt.resume_token_ttl_secs(),
-                &fresh_client,
-            ) {
-                resume_token_last_issued = Some(tok.clone());
-                resume_token_generation = Some(generation);
-                let frame =
+            if reissue_resume_token || rerolled_session_from.is_some() {
+                let mut frame =
                     nfrp_common::nlink::Frame::new(nfrp_common::nlink::FrameKind::ResumeResp)
                         // ok=0：这不是"续传成功"，只是一张预授令牌
                         .with(nfrp_common::nlink::frame::TAG_OK, vec![0u8])
                         .with(
-                            nfrp_common::nlink::frame::TAG_RESUME_TOKEN,
-                            tok.into_bytes(),
-                        )
-                        .with(
                             nfrp_common::nlink::frame::TAG_SESSION,
                             st.session.as_bytes().to_vec(),
                         );
-                tracing::debug!(run_id = %run_id, "下发一次性续传令牌（首连预授）");
+                if reissue_resume_token {
+                    if let Some((tok, generation)) = issue_owned_resume_token(
+                        &registry,
+                        st.session,
+                        &login.user,
+                        &client_id,
+                        rt.resume_token_ttl_secs(),
+                        &fresh_client,
+                    ) {
+                        resume_token_last_issued = Some(tok.clone());
+                        resume_token_generation = Some(generation);
+                        frame = frame.with(
+                            nfrp_common::nlink::frame::TAG_RESUME_TOKEN,
+                            tok.into_bytes(),
+                        );
+                    }
+                }
+                tracing::debug!(run_id = %run_id, "下发一次性续传令牌 / session id（首连预授）");
                 conn.send_nlink(&frame).await?;
             }
         }
@@ -1850,17 +1888,20 @@ fn resume_token_required_by_peer(st: &nfrp_common::frp::conn::NLinkState) -> boo
 ///
 /// Round 23 F2：签发续传令牌前必须保证这个 id 只属于本次会话。若别的在线 /
 /// 暂停会话、待用令牌或预登记归属还在用它，把新令牌绑上去就等于替别人签了
-/// 一张“等它断线就能续传”的票。只有协商了 `resume-token` 的连接才换发：
-/// 旧客户端不认 `TAG_SESSION`，换 id 会让它下一次提前把旧 id 带回来。
+/// 一张“等它断线就能续传”的票。
+///
+/// Round 24 F2：换发不再只看对端自报的 `resume-token` 能力位。旧式
+/// `CAP_RESUME` 登录同样可以复用 victim 的 session id，然后 `suspend` 顶掉
+/// victim 的暂停会话；所以只要 id 被占用就一律换发。旧客户端不认
+/// `TAG_SESSION`，下一次可能仍带旧 id 回来，但到那时冲突仍在会再次换发，
+/// 至少不会把新会话记到别人的 id 下；认识 `TAG_SESSION` 的客户端会立即改用新 id。
 fn reroll_conflicting_resume_session(
     registry: &Registry,
     conn: &mut FrpConn,
     st: &mut nfrp_common::frp::conn::NLinkState,
     fresh_client: &Arc<ClientState>,
 ) -> Option<nfrp_common::nlink::ConnectionId> {
-    if !resume_token_required_by_peer(st)
-        || !registry.resume_session_occupied(st.session, fresh_client)
-    {
+    if !registry.resume_session_occupied(st.session, fresh_client) {
         return None;
     }
     let old_session = st.session;
@@ -1922,10 +1963,14 @@ async fn refresh_resume_token_if_due(
     let Some(session) = session else {
         return Ok(());
     };
-    // 只有协商了 `resume-token` 子能力的连接才会签发 / 使用一次性令牌；
-    // 旧客户端没有令牌，别给它们凭空滚动一张永远不会回传的票。
+    // 协商了 `resume-token` 的连接必须滚动刷新令牌。Round 24 F1：旧客户端
+    // 虽然没协商这一位，但若它出示过旧令牌，登录时已补发过一张新令牌
+    // （`resume_token_generation` 非 0）；这类客户端也认识 `TAG_RESUME_TOKEN`，
+    // 必须同样滚动补发，否则会话活得比令牌 TTL 久之后又会拿着一张过期令牌
+    // 续传失败。从未拿到过令牌的旧客户端（generation 为 0）仍不签发。
     if !client.nlink_has(nfrp_common::nlink::CAP_RESUME)
-        || !client.nlink_has(nfrp_common::nlink::CAP_RESUME_TOKEN)
+        || (!client.nlink_has(nfrp_common::nlink::CAP_RESUME_TOKEN)
+            && client.resume_token_generation().is_none())
     {
         return Ok(());
     }
@@ -3083,6 +3128,19 @@ mod tests {
         );
         st.resume = resume;
         st.resume_token = resume_token.map(str::to_string);
+        st
+    }
+
+    /// 旧客户端（0.7.11 及更早）协商出的能力交集：只有 `CAP_RESUME`，
+    /// 不认识 Round 23 新增的 `CAP_RESUME_TOKEN`；但 0.7.2 起它们仍会
+    /// 回传旧服务端签发的一次性令牌。
+    fn legacy_nlink_state(
+        session: ConnectionId,
+        resume: bool,
+        resume_token: Option<&str>,
+    ) -> NLinkState {
+        let mut st = nlink_state(session, resume, resume_token);
+        st.caps = Caps(CAP_RESUME);
         st
     }
 
@@ -9673,5 +9731,440 @@ mod tests {
         );
         assert!(!fitted.error.is_empty(), "丢 ID 后仍必须保持失败语义");
         assert!(serde_json::to_vec(&fitted).unwrap().len() <= bare);
+    }
+
+    /// Round 24 F1：0.7.2–0.7.11 旧客户端不认识 `CAP_RESUME_TOKEN`，但会回传
+    /// 旧服务端签发的令牌。服务端升级后该 session 已无待用令牌，不能因为
+    /// `consume` 失败就让旧客户端永远续传不了：忽略陈旧令牌走旧式标识校验，
+    /// 并补发一张新令牌让后续续传重新回到一次性令牌路径。
+    #[tokio::test]
+    async fn round24_legacy_stale_token_resumes_suspended_session_and_heals() {
+        let cfg = test_cfg(None);
+        let registry = test_registry(&cfg);
+        let port = free_tcp_port();
+        let session = ConnectionId::random();
+
+        // 旧服务端留下的暂停会话：有代理和监听端口，但升级后没有待用令牌。
+        let mut old = spawn_session(
+            &cfg,
+            &registry,
+            "r24-legacy-stale-old",
+            "alice",
+            "cid-legacy-stale",
+            legacy_nlink_state(session, true, None),
+        )
+        .await;
+        let resp = old.proxy(tcp_proxy("alice.legacy-stale", port)).await;
+        assert!(resp.error.is_empty(), "首连注册应成功：{}", resp.error);
+        let old_client = wait_registered(&registry, "r24-legacy-stale-old").await;
+        old.close().await;
+        assert_eq!(registry.suspended_count(), 1);
+
+        let stale = "r1.9999999999.00000000000000000000000000000000.00";
+        let mut healed = spawn_session(
+            &cfg,
+            &registry,
+            "r24-legacy-stale-healed",
+            "alice",
+            "cid-legacy-stale",
+            legacy_nlink_state(session, true, Some(stale)),
+        )
+        .await;
+        let frame = read_resume_resp(&mut healed.conn).await;
+        assert!(
+            resume_resp_ok(&frame),
+            "该 session 无待用令牌时，旧客户端的陈旧令牌必须被忽略，旧式续传应成功"
+        );
+        assert_eq!(
+            frame
+                .tlvs
+                .get(nfrp_common::nlink::frame::TAG_SESSION)
+                .expect("补发令牌的 ResumeResp 应回传实际 session id"),
+            session.as_bytes(),
+            "未发生冲突时 session id 必须保持不变"
+        );
+        let token = frame
+            .tlvs
+            .get_str(nfrp_common::nlink::frame::TAG_RESUME_TOKEN)
+            .expect("旧客户端出示过令牌，服务端必须补发一张新令牌")
+            .to_string();
+        let rt = registry.nlink();
+        rt.resume_key
+            .verify(
+                &token,
+                session,
+                "alice",
+                "cid-legacy-stale",
+                std::time::SystemTime::now(),
+            )
+            .expect("补发的新令牌必须绑定原 session / 身份");
+        assert!(
+            rt.resume_tokens.has_pending(session),
+            "补发的新令牌必须登记到待用表，下一次续传才能校验"
+        );
+        let healed_client = wait_registered(&registry, "r24-legacy-stale-healed").await;
+        assert!(Arc::ptr_eq(&healed_client, &old_client), "应沿用原暂停会话");
+        assert!(healed_client.has_proxy("alice.legacy-stale"));
+        assert!(registry.reserved_ports().contains(&port));
+        healed.close().await;
+        assert_eq!(registry.suspended_count(), 1);
+
+        // 下一轮带新令牌回来：回到一次性令牌校验，且继续滚动补发。
+        let mut resumed = spawn_session(
+            &cfg,
+            &registry,
+            "r24-legacy-stale-resumed",
+            "alice",
+            "cid-legacy-stale",
+            legacy_nlink_state(session, true, Some(token.as_str())),
+        )
+        .await;
+        let frame = read_resume_resp(&mut resumed.conn).await;
+        assert!(resume_resp_ok(&frame), "补发的新令牌必须能成功续传");
+        let rotated = frame
+            .tlvs
+            .get_str(nfrp_common::nlink::frame::TAG_RESUME_TOKEN)
+            .expect("旧客户端续传成功后也必须再拿到下一轮令牌")
+            .to_string();
+        assert_ne!(rotated, token, "每次续传都必须换发新令牌");
+        let resumed_client = wait_registered(&registry, "r24-legacy-stale-resumed").await;
+        assert!(Arc::ptr_eq(&resumed_client, &old_client));
+        assert!(resumed_client.has_proxy("alice.legacy-stale"));
+        registry.remove("r24-legacy-stale-resumed");
+        resumed.close().await;
+    }
+
+    /// Round 24 F1：升级后没有暂停会话、只有陈旧令牌的旧客户端也应拿到一张
+    /// 新令牌；下一次带着它回来必须能续传，而不是永远 `ok=0`。
+    #[tokio::test]
+    async fn round24_legacy_stale_token_without_pending_gets_fresh_token_and_recovers() {
+        let cfg = test_cfg(None);
+        let registry = test_registry(&cfg);
+        let session = ConnectionId::random();
+        let stale = "r1.9999999999.00000000000000000000000000000000.00";
+
+        let mut first = spawn_session(
+            &cfg,
+            &registry,
+            "r24-legacy-recover-first",
+            "alice",
+            "cid-legacy-recover",
+            legacy_nlink_state(session, true, Some(stale)),
+        )
+        .await;
+        let frame = read_resume_resp(&mut first.conn).await;
+        assert!(
+            !resume_resp_ok(&frame),
+            "升级后没有暂停会话可复用，首次只能按新会话处理"
+        );
+        assert_eq!(
+            frame
+                .tlvs
+                .get(nfrp_common::nlink::frame::TAG_SESSION)
+                .expect("补发令牌的 ResumeResp 应回传实际 session id"),
+            session.as_bytes()
+        );
+        let token = frame
+            .tlvs
+            .get_str(nfrp_common::nlink::frame::TAG_RESUME_TOKEN)
+            .expect("旧客户端出示过陈旧令牌，必须收到可替换它的新令牌")
+            .to_string();
+        let first_client = wait_registered(&registry, "r24-legacy-recover-first").await;
+        assert_eq!(
+            first_client.nlink().map(|st| st.session),
+            Some(session),
+            "首次失败续传必须仍绑定原 session id（未被占用）"
+        );
+        first.close().await;
+        assert_eq!(registry.suspended_count(), 1);
+
+        let mut second = spawn_session(
+            &cfg,
+            &registry,
+            "r24-legacy-recover-second",
+            "alice",
+            "cid-legacy-recover",
+            legacy_nlink_state(session, true, Some(token.as_str())),
+        )
+        .await;
+        let frame = read_resume_resp(&mut second.conn).await;
+        assert!(
+            resume_resp_ok(&frame),
+            "拿到补发的新令牌后下一次续传必须成功"
+        );
+        let second_client = wait_registered(&registry, "r24-legacy-recover-second").await;
+        assert!(
+            Arc::ptr_eq(&second_client, &first_client),
+            "补发令牌续传成功必须沿用同一 ClientState"
+        );
+        registry.remove("r24-legacy-recover-second");
+        second.close().await;
+    }
+
+    /// Round 24 F2：`CAP_RESUME`-only 的续传登录复用 victim 在线 session id
+    /// 时必须同样换发随机 id；否则它的 `suspend` 会占住 victim 的 id，让
+    /// victim 随后断线时反被 reclaim，令牌续传失败。
+    #[tokio::test]
+    async fn round24_legacy_caps_reroll_occupied_session_and_preserve_victim_suspend() {
+        let cfg = test_cfg(None);
+        let registry = test_registry(&cfg);
+        let port = free_tcp_port();
+        let session = ConnectionId::random();
+
+        let mut victim = spawn_session(
+            &cfg,
+            &registry,
+            "r24-legacy-reroll-victim",
+            "alice",
+            "cid-legacy-reroll",
+            nlink_state(session, true, None),
+        )
+        .await;
+        let token = read_resume_token(&mut victim.conn).await;
+        let resp = victim.proxy(tcp_proxy("alice.legacy-reroll", port)).await;
+        assert!(resp.error.is_empty(), "victim 注册应成功：{}", resp.error);
+        let victim_client = wait_registered(&registry, "r24-legacy-reroll-victim").await;
+
+        // 攻击者只声明旧式 CAP_RESUME、不带令牌，复用 victim 的 session id。
+        let mut attacker = spawn_session(
+            &cfg,
+            &registry,
+            "r24-legacy-reroll-attacker",
+            "alice",
+            "cid-legacy-reroll",
+            legacy_nlink_state(session, true, None),
+        )
+        .await;
+        let frame = read_resume_resp(&mut attacker.conn).await;
+        assert!(
+            !resume_resp_ok(&frame),
+            "有待用令牌时旧式无令牌尝试必须失败"
+        );
+        let rerolled_session = frame
+            .tlvs
+            .get(nfrp_common::nlink::frame::TAG_SESSION)
+            .expect("旧式登录发生 session id 冲突时也必须换发并回传新 id")
+            .to_vec();
+        assert_ne!(
+            rerolled_session.as_slice(),
+            session.as_bytes(),
+            "victim 仍在线：CAP_RESUME-only 登录必须换发 session id"
+        );
+        let attacker_client = wait_registered(&registry, "r24-legacy-reroll-attacker").await;
+        assert_ne!(
+            attacker_client.nlink().unwrap().session,
+            session,
+            "攻击者的 ClientState 不能登记到 victim 的 session id 上"
+        );
+        assert_eq!(
+            attacker_client.nlink().unwrap().session.as_bytes(),
+            rerolled_session.as_slice()
+        );
+        assert!(!victim_client.is_stopped());
+        assert_eq!(victim_client.nlink().unwrap().session, session);
+
+        // 攻击者先断线：它挂在换发后的 id 上，不应占用 victim 的 id。
+        attacker.close().await;
+        assert_eq!(registry.suspended_count(), 1);
+
+        // victim 再断线：应能正常进入暂停（而不是被后到会话顶掉）。
+        victim.close().await;
+        assert!(
+            !victim_client.is_stopped(),
+            "victim 的 suspend 不得因旧式攻击者复用 session id 而被 reclaim"
+        );
+        assert_eq!(
+            registry.suspended_count(),
+            2,
+            "攻击者与 victim 应各自挂在换发后的 id / 原 id 下"
+        );
+
+        // victim 带有效令牌回来：仍应续传成功并拿回原代理。
+        let mut resumed = spawn_session(
+            &cfg,
+            &registry,
+            "r24-legacy-reroll-resumed",
+            "alice",
+            "cid-legacy-reroll",
+            nlink_state(session, true, Some(token.as_str())),
+        )
+        .await;
+        let frame = read_resume_resp(&mut resumed.conn).await;
+        assert!(resume_resp_ok(&frame), "victim 带有效令牌必须续传成功");
+        let resumed_client = wait_registered(&registry, "r24-legacy-reroll-resumed").await;
+        assert!(Arc::ptr_eq(&resumed_client, &victim_client));
+        assert!(resumed_client.has_proxy("alice.legacy-reroll"));
+        assert!(registry.reserved_ports().contains(&port));
+        registry.remove("r24-legacy-reroll-resumed");
+        resumed.close().await;
+    }
+
+    /// Round 24 F2：未带 FLAG_RESUME 的 `CAP_RESUME`-only 首连登录同样不能
+    /// 直接占用 victim 在线的 session id；不做换发时它稍后 suspend 一样会
+    /// 顶掉 victim 的暂停会话。
+    #[tokio::test]
+    async fn round24_legacy_caps_fresh_login_rerolls_occupied_session() {
+        let cfg = test_cfg(None);
+        let registry = test_registry(&cfg);
+        let session = ConnectionId::random();
+
+        let mut victim = spawn_session(
+            &cfg,
+            &registry,
+            "r24-legacy-fresh-victim",
+            "alice",
+            "cid-legacy-fresh",
+            nlink_state(session, true, None),
+        )
+        .await;
+        let token = read_resume_token(&mut victim.conn).await;
+        let victim_client = wait_registered(&registry, "r24-legacy-fresh-victim").await;
+
+        let mut attacker = spawn_session(
+            &cfg,
+            &registry,
+            "r24-legacy-fresh-attacker",
+            "alice",
+            "cid-legacy-fresh",
+            legacy_nlink_state(session, false, None),
+        )
+        .await;
+        let frame = read_resume_resp(&mut attacker.conn).await;
+        assert!(!resume_resp_ok(&frame), "首连预授的 ok 必须为 0");
+        let rerolled = frame
+            .tlvs
+            .get(nfrp_common::nlink::frame::TAG_SESSION)
+            .expect("旧式首连遇到被占用的 session id 也必须回传新 id")
+            .to_vec();
+        assert_ne!(
+            rerolled.as_slice(),
+            session.as_bytes(),
+            "victim 在线时旧式首连不得沿用其 session id"
+        );
+        let attacker_client = wait_registered(&registry, "r24-legacy-fresh-attacker").await;
+        assert_ne!(attacker_client.nlink().unwrap().session, session);
+        assert!(!victim_client.is_stopped());
+        assert_eq!(victim_client.nlink().unwrap().session, session);
+
+        attacker.close().await;
+        assert_eq!(
+            registry.suspended_count(),
+            0,
+            "未带 FLAG_RESUME 的首连会话断开后不进入暂停表"
+        );
+        victim.close().await;
+        assert!(
+            !victim_client.is_stopped(),
+            "victim 的 suspend 不得被后登录的旧式会话顶掉"
+        );
+        assert_eq!(registry.suspended_count(), 1);
+
+        let mut resumed = spawn_session(
+            &cfg,
+            &registry,
+            "r24-legacy-fresh-resumed",
+            "alice",
+            "cid-legacy-fresh",
+            nlink_state(session, true, Some(token.as_str())),
+        )
+        .await;
+        let frame = read_resume_resp(&mut resumed.conn).await;
+        assert!(resume_resp_ok(&frame), "victim 带令牌必须仍可续传");
+        let resumed_client = wait_registered(&registry, "r24-legacy-fresh-resumed").await;
+        assert!(Arc::ptr_eq(&resumed_client, &victim_client));
+        registry.remove("r24-legacy-fresh-resumed");
+        resumed.close().await;
+    }
+
+    /// Round 24 F1：旧客户端拿到补发的新令牌后也必须参与半程滚动刷新，
+    /// 否则长会话超过令牌 TTL 就又会拿着一张过期令牌续传失败。
+    /// 从未拿到令牌的旧客户端（generation 为 0）仍不应被凭空签发。
+    #[tokio::test]
+    async fn round24_legacy_token_holder_is_rolled_by_refresh() {
+        let cfg = test_cfg(None);
+        let registry = test_registry(&cfg);
+        let rt = registry.nlink();
+        let session = ConnectionId::random();
+        let (client, _tx) = plain_client(
+            &registry,
+            "alice",
+            "cid-legacy-refresh",
+            "run-legacy-refresh",
+        );
+        let legacy = legacy_nlink_state(session, true, None);
+        client.set_nlink(legacy.clone());
+        let (server_io, client_io) = tokio::io::duplex(64 * 1024);
+        let mut server = FrpConn::new(Box::pin(server_io), WireVersion::V1);
+        let mut peer = FrpConn::new(Box::pin(client_io), WireVersion::V1);
+        server.enable_nlink(legacy.clone());
+        peer.enable_nlink(legacy);
+        let mut last_issued = None;
+        let mut issued_at = tokio::time::Instant::now() - Duration::from_secs(1801);
+
+        // 没有签发过令牌的旧客户端：刷新入口必须直接跳过，不凭空造 token。
+        refresh_resume_token_if_due(
+            &mut server,
+            &client,
+            &registry,
+            Some(session),
+            "alice",
+            "cid-legacy-refresh",
+            &mut issued_at,
+            &mut last_issued,
+        )
+        .await
+        .expect("未签发过令牌的旧客户端刷新应直接跳过");
+        assert!(
+            timeout(Duration::from_millis(80), peer.recv_event())
+                .await
+                .is_err(),
+            "从未拿到令牌的旧客户端不应收到滚动刷新的 ResumeResp"
+        );
+
+        // 模拟旧客户端出示过旧令牌后服务端已补发新令牌（generation 非 0）。
+        let (first, generation) = crate::nlink::issue_resume_token(
+            &rt,
+            session,
+            "alice",
+            "cid-legacy-refresh",
+            rt.resume_token_ttl_secs(),
+        )
+        .expect("resume 能力开启时应签发令牌");
+        client.set_resume_token_generation(generation);
+        last_issued = Some(first.clone());
+        refresh_resume_token_if_due(
+            &mut server,
+            &client,
+            &registry,
+            Some(session),
+            "alice",
+            "cid-legacy-refresh",
+            &mut issued_at,
+            &mut last_issued,
+        )
+        .await
+        .expect("旧令牌持有者到期也必须滚动刷新");
+        let event = timeout(Duration::from_secs(2), peer.recv_event())
+            .await
+            .expect("等待旧客户端 ResumeResp 刷新帧超时")
+            .expect("读取刷新帧失败");
+        let frame = match event {
+            ConnEvent::NLink(f) => f,
+            _ => panic!("期望 NLink ResumeResp 刷新帧"),
+        };
+        assert_eq!(frame.kind, nfrp_common::nlink::FrameKind::ResumeResp);
+        let refreshed = frame
+            .tlvs
+            .get_str(nfrp_common::nlink::frame::TAG_RESUME_TOKEN)
+            .expect("旧令牌持有者的刷新帧必须带新令牌");
+        assert_ne!(refreshed, first, "刷新必须换一张新令牌");
+        assert!(
+            !client.nlink_has(nfrp_common::nlink::CAP_RESUME_TOKEN),
+            "该用例必须确实是未协商 resume-token 的旧客户端"
+        );
+        assert!(
+            client.resume_token_generation().unwrap_or(0) > generation,
+            "刷新后会话上记的代次必须换代"
+        );
     }
 }

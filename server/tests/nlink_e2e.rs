@@ -1398,6 +1398,196 @@ async fn nlink_续传令牌_缺少令牌不能凭会话标识续传() {
     assert!(registry.reserved_ports().contains(&remote));
 }
 
+/// Round 24 F1：0.7.11 旧客户端（未协商 `resume-token`）在服务端升级后仍会
+/// 回传旧服务端签发的令牌。该 session 没有待用令牌时必须忽略陈旧令牌、
+/// 走旧式会话标识校验完成续传，并补发新令牌让后续续传回到一次性令牌路径。
+#[tokio::test]
+async fn nlink_round24_旧客户端陈旧令牌_可回退续传并换发新令牌() {
+    let echo = echo_service().await;
+    let remote = free_port();
+    let cfg = nlink_cfg(&["resume"]);
+    let (port, registry) = start_server(cfg).await;
+
+    let session = ConnectionId::random();
+    // 升级前旧服务端留下的暂停会话：它没有待用令牌。
+    let (mut first, _first_run, _c0) =
+        login_with_preamble(port, "legacy-stale-user", Some(legacy_pre(session)))
+            .await
+            .expect("旧客户端首连");
+    let first_resp = register_proxy(&mut first, tcp_proxy("legacy-stale", remote, echo)).await;
+    assert!(first_resp.error.is_empty(), "{}", first_resp.error);
+    drop(first);
+    wait_resume_saved(&registry).await;
+
+    // 旧客户端还攥着升级前的旧令牌回来：它已无待用条目，不能永远卡死。
+    let stale = "r1.9999999999.00000000000000000000000000000000.00";
+    let (mut second, run2, _c2) = login_with_preamble(
+        port,
+        "legacy-stale-user",
+        Some(with_resume_token(legacy_pre(session), stale)),
+    )
+    .await
+    .expect("旧客户端带陈旧令牌续传");
+    let resp = read_resume_resp(&mut second).await;
+    assert!(
+        resume_resp_ok(&resp),
+        "无待用令牌时陈旧令牌必须走旧式回退并成功续传"
+    );
+    assert_eq!(
+        resp.tlvs.get(TAG_SESSION),
+        Some(session.as_bytes().as_slice()),
+        "未发生冲突时 session id 必须保持不变"
+    );
+    let token = resp
+        .tlvs
+        .get_str(TAG_RESUME_TOKEN)
+        .expect("旧客户端出示过令牌，必须补发新令牌")
+        .to_string();
+    assert!(
+        registry.reserved_ports().contains(&remote),
+        "旧式续传必须保留原监听端口"
+    );
+    assert!(
+        registry
+            .get(&run2)
+            .is_some_and(|c| c.proxy_names().iter().any(|n| n.ends_with(".legacy-stale"))),
+        "旧式续传必须拿回原代理"
+    );
+    drop(second);
+    wait_resume_saved(&registry).await;
+
+    // 下一次带补发的新令牌回来：一次性令牌校验成功，且再滚动拿到下一张。
+    let (mut third, run3, _c3) = login_with_preamble(
+        port,
+        "legacy-stale-user",
+        Some(with_resume_token(legacy_pre(session), &token)),
+    )
+    .await
+    .expect("旧客户端带新令牌续传");
+    let resp = read_resume_resp(&mut third).await;
+    assert!(resume_resp_ok(&resp), "补发的新令牌必须能成功续传");
+    assert!(
+        resp.tlvs.get_str(TAG_RESUME_TOKEN).is_some(),
+        "旧客户端续传后必须继续拿到下一轮令牌"
+    );
+    assert!(registry.reserved_ports().contains(&remote));
+    assert!(
+        registry
+            .get(&run3)
+            .is_some_and(|c| c.proxy_names().iter().any(|n| n.ends_with(".legacy-stale"))),
+        "带新令牌续传必须仍保留原代理"
+    );
+    drop(third);
+}
+
+/// Round 24 F2：只声明旧式 `CAP_RESUME` 的续传登录不能复用 victim 在线的
+/// session id；否则它的 suspend 会占住 victim 的 id，让 victim 断线时反被
+/// reclaim，随后有效令牌也续传失败。
+#[tokio::test]
+async fn nlink_round24_旧客户端不能占用在线会话_防止暂停会话被顶掉() {
+    let echo = echo_service().await;
+    let remote = free_port();
+    let cfg = nlink_cfg(&["resume"]);
+    let (port, registry) = start_server(cfg).await;
+
+    let session = ConnectionId::random();
+    let pre = pre2(session);
+    let (mut victim, victim_run, _caps) =
+        login_with_preamble(port, "victim-user", Some(pre.clone()))
+            .await
+            .expect("victim 登录");
+    let token = read_resume_token(&mut victim).await;
+    let resp = register_proxy(&mut victim, tcp_proxy("victim-guard", remote, echo)).await;
+    assert!(resp.error.is_empty(), "{}", resp.error);
+    let victim_client = registry.get(&victim_run).expect("victim 应在线");
+
+    // 旧能力攻击者：CAP_RESUME only、不带令牌，复用 victim session id 并
+    // 在断开时 suspend。
+    let (mut attacker, attacker_run, attacker_caps) =
+        login_with_preamble(port, "victim-user", Some(legacy_pre(session)))
+            .await
+            .expect("旧式攻击者登录");
+    assert!(!attacker_caps.contains(CAP_RESUME_TOKEN), "{attacker_caps}");
+    let resp = read_resume_resp(&mut attacker).await;
+    assert!(
+        !resume_resp_ok(&resp),
+        "victim 有待用令牌，旧式无令牌续传必须失败"
+    );
+    let rerolled = resp
+        .tlvs
+        .get(TAG_SESSION)
+        .expect("旧式登录遇到被占用的 session id 也必须换发并回传新 id")
+        .to_vec();
+    assert_ne!(
+        rerolled.as_slice(),
+        session.as_bytes(),
+        "victim 仍在线：CAP_RESUME-only 登录必须换发 session id"
+    );
+    // ResumeResp 在 Registry::insert 之前发送；等攻击者完成登记再断言。
+    let mut attacker_session = None;
+    for _ in 0..200 {
+        if let Some(c) = registry.get(&attacker_run) {
+            attacker_session = c.nlink().map(|st| st.session);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let attacker_session = attacker_session.expect("攻击者应在超时内完成登记");
+    assert_eq!(attacker_session.as_bytes(), rerolled.as_slice());
+    assert_ne!(attacker_session, session);
+    assert!(!victim_client.is_stopped());
+    assert_eq!(victim_client.nlink().unwrap().session, session);
+
+    drop(attacker);
+    wait_resume_saved(&registry).await;
+    assert_eq!(
+        registry.suspended_count(),
+        1,
+        "攻击者应挂在自己换发后的 session id 下"
+    );
+
+    drop(victim);
+    for _ in 0..100 {
+        if registry.suspended_count() == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        !victim_client.is_stopped(),
+        "victim 的 suspend 不得被后到的旧式会话顶掉并 reclaim"
+    );
+    assert_eq!(
+        registry.suspended_count(),
+        2,
+        "攻击者与 victim 应各自挂在自己的 session id 下"
+    );
+
+    // victim 带原令牌回来：仍能续传成功并拿回原代理。
+    let (mut resumed, resumed_run, _c) =
+        login_with_preamble(port, "victim-user", Some(with_resume_token(pre, &token)))
+            .await
+            .expect("victim 带令牌续传");
+    let resp = read_resume_resp(&mut resumed).await;
+    assert!(resume_resp_ok(&resp), "victim 带有效一次性令牌必须续传成功");
+    assert!(
+        resp.tlvs
+            .get_str(TAG_DETAIL)
+            .unwrap_or_default()
+            .lines()
+            .any(|n| n.ends_with(".victim-guard")),
+        "victim 续传必须拿回原代理"
+    );
+    assert!(
+        registry
+            .get(&resumed_run)
+            .is_some_and(|c| c.proxy_names().iter().any(|n| n.ends_with(".victim-guard"))),
+        "victim 续传后原代理必须仍在线"
+    );
+    assert!(registry.reserved_ports().contains(&remote));
+    drop(resumed);
+}
+
 /// `ResumeCommit` 分片：代理名多到超过单帧上限时，仍然能完成对账。
 ///
 /// # 这条测试盯着什么
@@ -1900,6 +2090,15 @@ async fn read_resume_resp(conn: &mut FrpConn) -> nfrp_common::nlink::Frame {
             _ => panic!("等 ResumeResp 时收到别的消息"),
         }
     }
+}
+
+fn resume_resp_ok(frame: &nfrp_common::nlink::Frame) -> bool {
+    frame
+        .tlvs
+        .get(TAG_OK)
+        .and_then(|v| v.first().copied())
+        .map(|b| b != 0)
+        .unwrap_or(false)
 }
 
 /// 读下一条 `ResumeResp` 里的一次性续传令牌。
