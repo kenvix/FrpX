@@ -23,6 +23,12 @@
 //! 一块就立刻写出并 flush，SSE 之类的低延迟响应不会被攒到结尾才发给访客。
 //! 只有需要把整条报文拿在手里的便利 API（[`HttpIo::read_n`] /
 //! [`HttpIo::read_chunked`]）仍然受 [`MAX_BODY`] 约束，用来兜住调用方的内存。
+//! 流式路径不再每块 `to_vec()` / `read_line()` 分配一次：定长 / EOF 直接
+//! 把 `HttpIo` 缓冲里的切片写给下游（[`HttpIo::write_buffered_to`]，零分配
+//! 零额外拷贝）；chunked 的 body 复用一块 scratch，chunk-size / trailer 行
+//! 复用行缓冲（[`HttpIo::read_line_into`]）。需要独立所有权的旧 API
+//! [`HttpIo::take`] / [`HttpIo::read_line`] 保留；需要自己持有副本并复用
+//! 缓冲时可用 [`HttpIo::take_into`]。
 //!
 //! * `HttpIo` 的 `stream` 是 `pub` 的：调用方需要直接往上写响应
 //!   （比如"找不到代理"时回一个 404），也需要拿它做 TLS 握手。
@@ -74,11 +80,47 @@ impl<S: AsyncRead + Unpin> HttpIo<S> {
 
     /// 取走 n 字节（调用方保证 `n <= available()`）。
     pub fn take(&mut self, n: usize) -> Vec<u8> {
+        let mut out = Vec::with_capacity(n);
+        self.take_into(n, &mut out);
+        out
+    }
+
+    /// 取走 n 字节并写入调用方复用的 `out`（先 `clear`，保留其容量）。
+    ///
+    /// 需要持有字节副本（不能像 [`Self::write_buffered_to`] 那样借用内部缓冲）
+    /// 又在多块间复用同一块 `Vec` 时用它，避免 [`Self::take`] 每块都 `to_vec()`
+    /// 分配一次。语义与 `take(n)` 完全一致：同样在写下游**之前**就消费掉这 n
+    /// 字节，所以下游写失败 / future 被取消时的行为不变。
+    pub fn take_into(&mut self, n: usize, out: &mut Vec<u8>) {
+        debug_assert!(n <= self.available(), "take_into 超出可用字节");
         let end = self.pos + n;
-        let out = self.buf[self.pos..end].to_vec();
+        out.clear();
+        out.extend_from_slice(&self.buf[self.pos..end]);
         self.pos = end;
         self.compact();
-        out
+    }
+
+    /// 把缓冲里最多 `n` 字节**直接**写给 `down`（不分配、不拷贝），消费这 n
+    /// 字节并 flush 下游（调用方保证 `n <= available()`）。
+    ///
+    /// 消费在第一次 `.await` 之前完成（与 [`Self::take`] 相同）：下游写失败 /
+    /// future 被取消时这 n 字节同样视为已消费，不会重复发送。借用的切片在
+    /// `write_all` 期间一直指向 `self.buf`；写完才 `compact()`，期间不会再
+    /// `fill()` / 移动缓冲。
+    pub async fn write_buffered_to<W: AsyncWrite + Unpin>(
+        &mut self,
+        n: usize,
+        down: &mut W,
+    ) -> Result<()> {
+        debug_assert!(n <= self.available(), "write_buffered_to 超出可用字节");
+        let start = self.pos;
+        let end = start + n;
+        self.pos = end;
+        let written = down.write_all(&self.buf[start..end]).await;
+        self.compact();
+        written?;
+        down.flush().await?;
+        Ok(())
     }
 
     fn compact(&mut self) {
@@ -282,23 +324,27 @@ impl<S: AsyncRead + Unpin> HttpIo<S> {
     /// 而下游服务对分块边界的假设五花八门。原样搬最安全。
     pub async fn read_chunked(&mut self) -> Result<Vec<u8>> {
         let mut out = Vec::new();
+        let mut line_buf: Vec<u8> = Vec::with_capacity(64);
         loop {
-            let line = self.read_line().await?;
-            let size_str = line.split(';').next().unwrap_or("").trim().to_string();
-            let size = usize::from_str_radix(&size_str, 16)
-                .map_err(|_| anyhow!("chunk 长度非法：{size_str:?}"))?;
-            out.extend_from_slice(line.as_bytes());
+            self.read_line_into(&mut line_buf).await?;
+            let size = {
+                let line = String::from_utf8_lossy(&line_buf);
+                let size_part = line.split(';').next().unwrap_or("").trim();
+                usize::from_str_radix(size_part, 16)
+                    .map_err(|_| anyhow!("chunk 长度非法：{size_part:?}"))?
+            };
+            out.extend_from_slice(&line_buf);
             out.extend_from_slice(b"\r\n");
             if size == 0 {
                 // 结尾的 trailer（可能为空行）
                 loop {
-                    let trailer = self.read_line().await?;
-                    if out.len().saturating_add(trailer.len()).saturating_add(2) > MAX_BODY {
+                    self.read_line_into(&mut line_buf).await?;
+                    if out.len().saturating_add(line_buf.len()).saturating_add(2) > MAX_BODY {
                         bail!("chunked trailer 超过 {MAX_BODY} 字节");
                     }
-                    out.extend_from_slice(trailer.as_bytes());
+                    out.extend_from_slice(&line_buf);
                     out.extend_from_slice(b"\r\n");
-                    if trailer.is_empty() {
+                    if line_buf.is_empty() {
                         break;
                     }
                 }
@@ -320,15 +366,21 @@ impl<S: AsyncRead + Unpin> HttpIo<S> {
         }
     }
 
-    /// 读一行（不含 `\r\n`）。
-    pub async fn read_line(&mut self) -> Result<String> {
+    /// 读一行（不含 `\r\n`），写入调用方复用的 `out`（先 `clear`，保留容量）。
+    ///
+    /// 与 [`Self::read_line`] 完全同口径：非法 UTF-8 按 `from_utf8_lossy`
+    /// 替换后存入 `out`，因此流式中继写出的分块行与旧实现的字节完全一致。
+    /// 复用同一个 `out` 后，chunked 中继的每条 chunk-size / trailer 行不再
+    /// 各分配一个 `String`（再加一个 `size_str.to_string()`）。
+    pub async fn read_line_into(&mut self, out: &mut Vec<u8>) -> Result<()> {
         loop {
             if let Some(idx) = find_subslice(&self.buf[self.pos..], b"\r\n") {
                 let end = self.pos + idx;
-                let line = String::from_utf8_lossy(&self.buf[self.pos..end]).to_string();
+                out.clear();
+                out.extend_from_slice(String::from_utf8_lossy(&self.buf[self.pos..end]).as_bytes());
                 self.pos = end + 2;
                 self.compact();
-                return Ok(line);
+                return Ok(());
             }
             if self.available() > MAX_HEAD {
                 bail!("HTTP 行超长");
@@ -337,6 +389,16 @@ impl<S: AsyncRead + Unpin> HttpIo<S> {
                 bail!("连接在读取行时结束");
             }
         }
+    }
+
+    /// 读一行（不含 `\r\n`）。
+    pub async fn read_line(&mut self) -> Result<String> {
+        let mut raw = Vec::new();
+        self.read_line_into(&mut raw).await?;
+        // `read_line_into` 已按 lossy 转成合法 UTF-8，正常情况下直接接管 raw 的
+        // 缓冲区（旧实现 from_utf8_lossy(..).to_string() 还要再拷贝一次）。
+        Ok(String::from_utf8(raw)
+            .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
     }
 }
 
@@ -782,6 +844,12 @@ pub fn has_no_body(parts: &HeadParts) -> bool {
 }
 
 /// 从 `up` 精确搬 n 字节到 `down`。
+///
+/// 每块（最多 64 KiB）直接借用 `HttpIo` 的缓冲写给 `down`
+/// （[`HttpIo::write_buffered_to`]），整条报文体**零分配、零额外拷贝**；旧实现
+/// 每读一块都 `HttpIo::take` → `to_vec()`，真实流上 `fill()` 一次最多 16 KiB，
+/// 一条大响应会按块数分配大量临时 `Vec`。每块仍写完就 flush：定长也可以是
+/// 一个持续推送的响应（SSE 的另一种写法），不能等整条搬完才让下游看见。
 pub async fn relay_fixed<S: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     up: &mut HttpIo<S>,
     down: &mut W,
@@ -794,26 +862,26 @@ pub async fn relay_fixed<S: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
             bail!("上游提前结束（还差 {remaining} 字节）");
         }
         let take = up.available().min(want);
-        let chunk = up.take(take);
-        down.write_all(&chunk).await?;
-        // 每块都 flush：固定长度也可以是一个持续推送的响应（SSE 的另一种写法），
-        // 不能等整条搬完才让下游看见。
-        down.flush().await?;
-        remaining -= chunk.len();
+        // 内部写完每块都会 flush：固定长度也可以是一个持续推送的响应
+        // （SSE 的另一种写法），不能等整条搬完才让下游看见。
+        up.write_buffered_to(take, down).await?;
+        remaining -= take;
     }
     Ok(())
 }
 
 /// 把 `up` 一直搬到 EOF。
+///
+/// 与 [`relay_fixed`] 一样直接借用内部缓冲写给下游（单次最多搬 64 KiB），
+/// 不再每读一段就 `take()` 分配一次。
 pub async fn relay_until_eof<S: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     up: &mut HttpIo<S>,
     down: &mut W,
 ) -> Result<()> {
     loop {
         if up.available() > 0 {
-            let chunk = up.take(up.available());
-            down.write_all(&chunk).await?;
-            down.flush().await?;
+            let take = up.available().min(64 * 1024);
+            up.write_buffered_to(take, down).await?;
             continue;
         }
         if up.fill().await? == 0 {
@@ -887,24 +955,32 @@ pub async fn relay_request_body<S: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
 /// flush 放在**每一块数据写完之后**（而不是只等终止块）：下游若用了
 /// `BufWriter` 之类的缓冲写入器，SSE 的首个事件也能立刻送达，不会卡在缓冲区里
 /// 直到整条响应结束。
+///
+/// 一次调用只分配一次 body `scratch` 与一次行缓冲 `line_buf`，之后每个
+/// chunk-size / trailer 行和每块 body 都复用它们；旧实现每个 chunk 行都要
+/// `read_line()` 分配 `String`，再加 `size_str.to_string()`。
 pub async fn relay_chunked_stream<S: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     up: &mut HttpIo<S>,
     down: &mut W,
 ) -> Result<()> {
     let mut scratch: Vec<u8> = Vec::with_capacity(16 * 1024);
+    let mut line_buf: Vec<u8> = Vec::with_capacity(64);
     loop {
-        let line = up.read_line().await?;
-        let size_str = line.split(';').next().unwrap_or("").trim().to_string();
-        let size = usize::from_str_radix(&size_str, 16)
-            .map_err(|_| anyhow!("chunk 长度非法：{size_str:?}"))?;
-        down.write_all(line.as_bytes()).await?;
+        up.read_line_into(&mut line_buf).await?;
+        let size = {
+            let line = String::from_utf8_lossy(&line_buf);
+            let size_part = line.split(';').next().unwrap_or("").trim();
+            usize::from_str_radix(size_part, 16)
+                .map_err(|_| anyhow!("chunk 长度非法：{size_part:?}"))?
+        };
+        down.write_all(&line_buf).await?;
         down.write_all(b"\r\n").await?;
         if size == 0 {
             loop {
-                let trailer = up.read_line().await?;
-                down.write_all(trailer.as_bytes()).await?;
+                up.read_line_into(&mut line_buf).await?;
+                down.write_all(&line_buf).await?;
                 down.write_all(b"\r\n").await?;
-                if trailer.is_empty() {
+                if line_buf.is_empty() {
                     down.flush().await?;
                     return Ok(());
                 }
@@ -1673,6 +1749,289 @@ mod tests {
         let mut got = Vec::new();
         out.read_to_end(&mut got).await.unwrap();
         assert_eq!(got, b"hello world".to_vec(), "不能多搬 NEXT");
+    }
+
+    #[test]
+    fn take_into_复用缓冲并精确搬运() {
+        let mut io = HttpIo::with_prefill(tokio::io::empty(), b"abcdef".to_vec());
+        let mut out: Vec<u8> = Vec::with_capacity(8);
+        let cap = out.capacity();
+        io.take_into(2, &mut out);
+        assert_eq!(out, b"ab");
+        assert_eq!(out.capacity(), cap, "取数不能重新分配 out");
+        io.take_into(3, &mut out);
+        assert_eq!(out, b"cde");
+        assert_eq!(out.capacity(), cap, "第二次取数仍复用同一块缓冲");
+        assert_eq!(io.available(), 1);
+        io.take_into(1, &mut out);
+        assert_eq!(out, b"f");
+        assert_eq!(io.available(), 0);
+        // n=0 也要把 out 清空（中继不会用空块，但语义要一致）
+        out.extend_from_slice(b"junk");
+        io.take_into(0, &mut out);
+        assert!(out.is_empty());
+        assert_eq!(out.capacity(), cap);
+    }
+
+    #[tokio::test]
+    async fn read_line_into_复用缓冲且与_read_line_同口径() {
+        let raw = b"first\r\nsecond;ext=1\r\nbad\xffline\r\n";
+        let mut io = HttpIo::with_prefill(tokio::io::empty(), raw.to_vec());
+        let mut line = Vec::with_capacity(32);
+        let cap = line.capacity();
+        io.read_line_into(&mut line).await.unwrap();
+        assert_eq!(line, b"first");
+        assert_eq!(line.capacity(), cap);
+        io.read_line_into(&mut line).await.unwrap();
+        assert_eq!(line, b"second;ext=1");
+        assert_eq!(line.capacity(), cap);
+        io.read_line_into(&mut line).await.unwrap();
+        assert_eq!(String::from_utf8_lossy(&line), "bad\u{fffd}line");
+
+        // 旧 API 必须与 read_line_into 同口径（非法 UTF-8 同样按 lossy 替换），
+        // 流式中继写出的分块行才与旧实现逐字节一致。
+        let mut legacy = HttpIo::with_prefill(tokio::io::empty(), raw.to_vec());
+        assert_eq!(legacy.read_line().await.unwrap(), "first");
+        assert_eq!(legacy.read_line().await.unwrap(), "second;ext=1");
+        assert_eq!(legacy.read_line().await.unwrap(), "bad\u{fffd}line");
+    }
+
+    /// Round 23 性能回归：定长中继必须逐块复用同一块 scratch（旧实现每块
+    /// `take()` 都 `to_vec()` 分配一次），同时保持只取 n 字节、不吞后续数据。
+    #[tokio::test]
+    async fn relay_fixed_精确搬运并保留缓冲里的后续字节() {
+        let expected: Vec<u8> = (0..200_000).map(|i| (i % 251) as u8).collect();
+        let mut input = expected.clone();
+        input.extend_from_slice(b"NEXT");
+        let mut up = HttpIo::with_prefill(tokio::io::empty(), input);
+        let (mut out, mut sink) = duplex(256 * 1024);
+        relay_fixed(&mut up, &mut sink, expected.len())
+            .await
+            .unwrap();
+        drop(sink);
+        let mut got = Vec::new();
+        out.read_to_end(&mut got).await.unwrap();
+        assert_eq!(got, expected, "跨多个 64 KiB 块的内容必须逐字节一致");
+        assert_eq!(
+            up.available(),
+            4,
+            "只能取走 n 字节，后续请求/响应留在缓冲里"
+        );
+        assert_eq!(up.take(4), b"NEXT".to_vec());
+    }
+
+    #[tokio::test]
+    async fn relay_fixed_上游提前结束报错() {
+        let mut up = HttpIo::with_prefill(tokio::io::empty(), b"0123456789".to_vec());
+        let mut sink = tokio::io::sink();
+        let e = relay_fixed(&mut up, &mut sink, 11)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("还差 1 字节"), "{e}");
+    }
+
+    /// 固定长度也必须逐块 flush：SSE 等持续推送的响应不能等整条搬完才让
+    /// 下游看见（与 chunked 的 flush 测试对称）。
+    #[tokio::test]
+    async fn relay_fixed_逐块_flush() {
+        use tokio::io::BufWriter;
+        use tokio::sync::oneshot;
+
+        let (mut src, rd) = duplex(64 * 1024);
+        let (mut out, wr) = duplex(64 * 1024);
+        let (release_tx, release_rx) = oneshot::channel::<()>();
+
+        let producer = tokio::spawn(async move {
+            src.write_all(b"abcd").await.unwrap();
+            release_rx.await.unwrap();
+            src.write_all(b"efgh").await.unwrap();
+        });
+        let relay = tokio::spawn(async move {
+            let mut up = HttpIo::new(rd);
+            let mut down = BufWriter::with_capacity(64 * 1024, wr);
+            relay_fixed(&mut up, &mut down, 8).await.unwrap();
+            down.flush().await.unwrap();
+        });
+
+        let mut got = Vec::new();
+        let mut buf = [0u8; 16];
+        while got.len() < 4 {
+            let n = tokio::time::timeout(Duration::from_secs(1), out.read(&mut buf))
+                .await
+                .expect("固定长度流也必须每块 flush，不能等整条搬完")
+                .unwrap();
+            assert!(n > 0, "下游提前 EOF");
+            got.extend_from_slice(&buf[..n]);
+        }
+        assert_eq!(got, b"abcd".to_vec());
+
+        release_tx.send(()).unwrap();
+        let mut rest = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), out.read_to_end(&mut rest))
+            .await
+            .expect("剩余定长字节必须继续转发")
+            .unwrap();
+        assert_eq!(rest, b"efgh".to_vec());
+        producer.await.unwrap();
+        relay.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn relay_chunked_stream_原样保留扩展与_trailer() {
+        let raw: &[u8] = b"5;ext=1\r\nhello\r\n6\r\n world\r\n0\r\nX-T: 1\r\n\r\n";
+        let mut up = HttpIo::with_prefill(tokio::io::empty(), raw.to_vec());
+        let (mut out, mut sink) = duplex(1024);
+        relay_chunked_stream(&mut up, &mut sink).await.unwrap();
+        drop(sink);
+        let mut got = Vec::new();
+        out.read_to_end(&mut got).await.unwrap();
+        assert_eq!(got, raw.to_vec());
+    }
+
+    #[tokio::test]
+    async fn relay_body_无长度响应按_eof_搬完() {
+        let (mut a, b) = duplex(1024);
+        a.write_all(b"chunk-one-chunk-two").await.unwrap();
+        drop(a);
+        let (mut out, mut sink) = duplex(1024);
+        let head = HeadParts::parse(&lines(&["HTTP/1.0 200 OK"])).unwrap();
+        let mut up = HttpIo::new(b);
+        relay_body(&mut up, &mut sink, &head).await.unwrap();
+        drop(sink);
+        let mut got = Vec::new();
+        out.read_to_end(&mut got).await.unwrap();
+        assert_eq!(got, b"chunk-one-chunk-two".to_vec());
+    }
+
+    /// 微基准（默认忽略）：定长中继旧形状（每块 `take()` → `to_vec()`）与
+    /// 直接借用内部缓冲的 `relay_fixed` 对比。
+    ///
+    /// 运行：
+    /// `cargo test -p nfrp-common --release --lib 微基准_定长中继 -- --ignored --nocapture`
+    #[test]
+    #[ignore = "perf microbench：需 --release --ignored --nocapture"]
+    fn 微基准_定长中继_scratch_与_take() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        const BODY: usize = 32 * 1024 * 1024;
+        const ROUNDS: usize = 8;
+
+        // 模拟真实流：每次 `fill()` 最多给 16 KiB（与 `HttpIo::fill` 的预留一致），
+        // 避免 `with_prefill` 塞进 32 MiB 后 `compact()` 在每次 take 后大段
+        // `drain`（那是另一条路径的既有行为，会淹没本微基准要看的差异）。
+        struct ChunkReader<'a> {
+            data: &'a [u8],
+            pos: usize,
+        }
+        impl AsyncRead for ChunkReader<'_> {
+            fn poll_read(
+                mut self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+                buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                let remain = &self.data[self.pos..];
+                let n = remain.len().min(16 * 1024).min(buf.remaining());
+                buf.put_slice(&remain[..n]);
+                self.pos += n;
+                std::task::Poll::Ready(Ok(()))
+            }
+        }
+
+        // 读取每个字节并累加的 sink，防止优化器把「写进缓冲又没人读」的
+        // 拷贝消掉；两臂用同一个 sink，成本一致。
+        struct SumSink(u64);
+        impl AsyncWrite for SumSink {
+            fn poll_write(
+                mut self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+                buf: &[u8],
+            ) -> std::task::Poll<std::io::Result<usize>> {
+                let mut sum = self.0;
+                for &b in buf {
+                    sum = sum.wrapping_add(b as u64);
+                }
+                self.0 = sum;
+                std::task::Poll::Ready(Ok(buf.len()))
+            }
+
+            fn poll_flush(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Ready(Ok(()))
+            }
+        }
+
+        let body = vec![0xA5u8; BODY];
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("build current-thread runtime");
+
+        // 旧形状：每 64 KiB `take()` 分配一块 Vec。
+        let mut legacy_total = Duration::ZERO;
+        let mut legacy_sum = 0u64;
+        for _ in 0..ROUNDS {
+            let mut up = HttpIo::new(ChunkReader {
+                data: &body,
+                pos: 0,
+            });
+            let mut sink = SumSink(0);
+            let t = Instant::now();
+            rt.block_on(async {
+                let mut remaining = BODY;
+                while remaining > 0 {
+                    let want = remaining.min(64 * 1024);
+                    if up.available() == 0 {
+                        assert_ne!(up.fill().await.unwrap(), 0);
+                    }
+                    let take = up.available().min(want);
+                    let chunk = up.take(take);
+                    sink.write_all(&chunk).await.unwrap();
+                    sink.flush().await.unwrap();
+                    remaining -= chunk.len();
+                }
+            });
+            legacy_total += t.elapsed();
+            legacy_sum = black_box(legacy_sum ^ sink.0);
+        }
+
+        // 新形状：`relay_fixed` 直接借用内部缓冲，整条零分配零额外拷贝。
+        let mut scratch_total = Duration::ZERO;
+        let mut scratch_sum = 0u64;
+        for _ in 0..ROUNDS {
+            let mut up = HttpIo::new(ChunkReader {
+                data: &body,
+                pos: 0,
+            });
+            let mut sink = SumSink(0);
+            let t = Instant::now();
+            rt.block_on(relay_fixed(&mut up, &mut sink, BODY)).unwrap();
+            scratch_total += t.elapsed();
+            scratch_sum = black_box(scratch_sum ^ sink.0);
+        }
+        assert_eq!(legacy_sum, scratch_sum, "两臂必须搬运同样的字节");
+
+        let bytes = (BODY * ROUNDS) as f64;
+        let chunks_per_round = BODY.div_ceil(16 * 1024);
+        eprintln!(
+            "legacy take (Vec per 16 KiB chunk): {legacy_total:?} ({:.1} MiB/s, {} allocs)",
+            bytes / legacy_total.as_secs_f64() / (1024.0 * 1024.0),
+            ROUNDS * chunks_per_round
+        );
+        eprintln!(
+            "borrowed write (zero-alloc):       {scratch_total:?} ({:.1} MiB/s, {} allocs)",
+            bytes / scratch_total.as_secs_f64() / (1024.0 * 1024.0),
+            0
+        );
     }
 
     #[tokio::test]

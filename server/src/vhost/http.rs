@@ -1139,6 +1139,10 @@ fn stale_retry_is_safe(req: &HeadParts, req_has_body: bool) -> bool {
 /// `read_head` 的 EOF / 读错并不一定意味着请求体没被消费；只有「一个字节都
 /// 没从访客读走」才可以把请求重放到新工作连接。公共版本没有暴露进度，
 /// 这里按同一套 framing 逐块转发并在消费前打标记。
+///
+/// 性能：与公共的 `relay_chunked_stream` / `relay_fixed` 一样，在一次调用内
+/// 复用 chunked 的 body scratch 与 chunk 行缓冲；定长分支直接借用 `io` 的
+/// 缓冲写给上游（`write_buffered_to`），不再每块 `io.take()` 分配一个 `Vec`。
 async fn relay_request_body_tracked<S, W>(
     io: &mut HttpIo<S>,
     down: &mut W,
@@ -1151,21 +1155,25 @@ where
 {
     if is_chunked(head) {
         let mut scratch: Vec<u8> = Vec::with_capacity(16 * 1024);
+        let mut line_buf: Vec<u8> = Vec::with_capacity(64);
         loop {
-            let line = io.read_line().await?;
-            let size_str = line.split(';').next().unwrap_or("").trim().to_string();
-            let size = usize::from_str_radix(&size_str, 16)
-                .map_err(|_| anyhow::anyhow!("chunk 长度非法：{size_str:?}"))?;
+            io.read_line_into(&mut line_buf).await?;
+            let size = {
+                let line = String::from_utf8_lossy(&line_buf);
+                let size_part = line.split(';').next().unwrap_or("").trim();
+                usize::from_str_radix(size_part, 16)
+                    .map_err(|_| anyhow::anyhow!("chunk 长度非法：{size_part:?}"))?
+            };
             consumed.store(true, Ordering::Relaxed);
-            down.write_all(line.as_bytes()).await?;
+            down.write_all(&line_buf).await?;
             down.write_all(b"\r\n").await?;
             if size == 0 {
                 loop {
-                    let trailer = io.read_line().await?;
+                    io.read_line_into(&mut line_buf).await?;
                     consumed.store(true, Ordering::Relaxed);
-                    down.write_all(trailer.as_bytes()).await?;
+                    down.write_all(&line_buf).await?;
                     down.write_all(b"\r\n").await?;
-                    if trailer.is_empty() {
+                    if line_buf.is_empty() {
                         down.flush().await?;
                         return Ok(());
                     }
@@ -1197,10 +1205,8 @@ where
             }
             let take = io.available().min(want);
             consumed.store(true, Ordering::Relaxed);
-            let chunk = io.take(take);
-            down.write_all(&chunk).await?;
-            down.flush().await?;
-            remaining -= chunk.len();
+            io.write_buffered_to(take, down).await?;
+            remaining -= take;
         }
     }
     Ok(())
@@ -2851,6 +2857,92 @@ mod tests {
         assert_eq!(got, vec!["aaaa", "bbbb"]);
         // 最后一段没有 CRLF 结尾 -> 连接已结束
         assert!(io.read_line().await.is_err());
+    }
+
+    /// Round 23 性能回归（定长请求体）：`relay_request_body_tracked` 的定长分支
+    /// 必须与 `relay_fixed` 一样复用单块 scratch（旧实现每 16 KiB 都
+    /// `io.take` 分配一个 Vec），同时保持只消费 n 字节、保留后续请求，并在
+    /// 消费前把 `consumed` 置真（stale 重试依赖它）。
+    #[tokio::test]
+    async fn relay_request_body_tracked_定长精确转发且保留后续请求() {
+        let body: Vec<u8> = (0..200_000).map(|i| (i % 251) as u8).collect();
+        let mut input = body.clone();
+        input.extend_from_slice(b"NEXTREQ");
+        let mut io = HttpIo::with_prefill(tokio::io::empty(), input);
+        let (mut out, mut down) = duplex(256 * 1024);
+        let head = HeadParts::parse(&lines(&[
+            "POST /upload HTTP/1.1",
+            "Host: a.example.com",
+            "Content-Length: 200000",
+        ]))
+        .unwrap();
+        let consumed = AtomicBool::new(false);
+        relay_request_body_tracked(&mut io, &mut down, &head, &consumed)
+            .await
+            .unwrap();
+        assert!(
+            consumed.load(Ordering::Relaxed),
+            "已从访客读走体字节必须标记"
+        );
+        down.flush().await.unwrap();
+        drop(down);
+        let mut got = Vec::new();
+        out.read_to_end(&mut got).await.unwrap();
+        assert_eq!(got, body, "跨多个 64 KiB 块必须逐字节一致");
+        assert_eq!(io.available(), 7, "只能消费 Content-Length 指定的字节");
+        assert_eq!(io.take(7), b"NEXTREQ".to_vec());
+    }
+
+    /// chunked 分支改用复用的行缓冲后，仍必须原样转发 chunk 扩展 / trailer，
+    /// 且尾部 CRLF 之后的下一条请求字节一个都不能被吞。
+    #[tokio::test]
+    async fn relay_request_body_tracked_chunked_保留分块与_trailer() {
+        let raw: &[u8] = b"5;ext=1\r\nhello\r\n6\r\n world\r\n0\r\nX-T: 1\r\n\r\nNEXT";
+        let mut io = HttpIo::with_prefill(tokio::io::empty(), raw.to_vec());
+        let (mut out, mut down) = duplex(1024);
+        let head = HeadParts::parse(&lines(&[
+            "POST /upload HTTP/1.1",
+            "Host: a.example.com",
+            "Transfer-Encoding: chunked",
+        ]))
+        .unwrap();
+        let consumed = AtomicBool::new(false);
+        relay_request_body_tracked(&mut io, &mut down, &head, &consumed)
+            .await
+            .unwrap();
+        assert!(consumed.load(Ordering::Relaxed));
+        down.flush().await.unwrap();
+        drop(down);
+        let mut got = Vec::new();
+        out.read_to_end(&mut got).await.unwrap();
+        assert_eq!(
+            got,
+            raw[..raw.len() - 4].to_vec(),
+            "chunk 扩展与 trailer 必须原样转发"
+        );
+        assert_eq!(io.available(), 4);
+        assert_eq!(io.take(4), b"NEXT".to_vec());
+    }
+
+    #[tokio::test]
+    async fn relay_request_body_tracked_非法_chunk_长度报错且不标已消费() {
+        let mut io = HttpIo::with_prefill(tokio::io::empty(), b"zz\r\n".to_vec());
+        let mut sink = tokio::io::sink();
+        let head = HeadParts::parse(&lines(&[
+            "POST /upload HTTP/1.1",
+            "Transfer-Encoding: chunked",
+        ]))
+        .unwrap();
+        let consumed = AtomicBool::new(false);
+        let e = relay_request_body_tracked(&mut io, &mut sink, &head, &consumed)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("chunk 长度非法"), "{e}");
+        assert!(
+            !consumed.load(Ordering::Relaxed),
+            "chunk-size 解析失败时还没从访客读走请求体，不能标成已消费"
+        );
     }
 
     // -----------------------------------------------------------------------
