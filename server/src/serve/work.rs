@@ -1544,6 +1544,7 @@ mod tests {
             provider.clone(),
             registry.security(),
             nfrp_common::frp::msg::MAX_UDP_PAYLOAD_SIZE,
+            registry.metrics(),
         );
 
         // 测试侧扮演 frpc：握手后的 v1 工作连接，binary + large。

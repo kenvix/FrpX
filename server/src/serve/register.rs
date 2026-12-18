@@ -869,6 +869,7 @@ async fn spawn_udp_listener(
         client.clone(),
         registry.security(),
         nfrp_common::config::clamp_udp_packet_size(cfg.udp_packet_size),
+        registry.metrics(),
     );
     match registry.attach_listener(
         PortProtocol::Udp,
@@ -1907,6 +1908,146 @@ mod tests {
                 "续传后的新数据报必须走新工作连接 / 新 localAddr"
             ),
             other => panic!("期望 UdpPacket，实际 {other:?}"),
+        }
+    }
+
+    /// Round 21 extra x09：`spawn_udp_listener` 必须把 `registry.metrics()`
+    /// 接到普通 UDP 数据面；此前 `udp_proxy::relay_loop` 从不更新
+    /// `bytes_up` / `bytes_down`，导致 /metrics、/api/status 和面板对 `udp`
+    /// 代理恒报 0（SUDP / TCP / vhost 都正常计数）。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn udp_listener_counts_payload_bytes_in_registry_metrics() {
+        use crate::pool::WorkItem;
+        use nfrp_common::frp::{
+            conn::FrpConn,
+            msg::{FrpMessage, UdpPacket},
+            WireVersion,
+        };
+
+        let registry = Arc::new(Registry::unlimited());
+        let cfg = Arc::new(ServerConfig {
+            bind_addr: "127.0.0.1".into(),
+            ..Default::default()
+        });
+        let client = test_client(&registry, "alice", Limit::unlimited());
+        let port = free_udp_port();
+        let m = proxy("udp", "alice.udp-metrics", port);
+        let metrics = registry.metrics();
+        let up_before = metrics.bytes_up.get();
+        let down_before = metrics.bytes_down.get();
+
+        let (work_srv, work_backend) = tokio::io::duplex(64 * 1024);
+        client.submit_work(WorkItem::new(FrpConn::new(
+            Box::pin(work_srv),
+            WireVersion::V1,
+        )));
+        let mut backend = FrpConn::new(Box::pin(work_backend), WireVersion::V1);
+
+        register_proxy(&cfg, &registry, &client, &m)
+            .await
+            .expect("注册普通 UDP 代理");
+        let start = timeout(Duration::from_secs(2), backend.recv_msg())
+            .await
+            .expect("等待 StartWorkConn 超时")
+            .expect("读取 StartWorkConn 失败")
+            .expect("工作连接不应提前关闭");
+        assert!(
+            matches!(start, FrpMessage::StartWorkConn(_)),
+            "期望 StartWorkConn，实际 {start:?}"
+        );
+        assert_eq!(
+            metrics.bytes_up.get() - up_before,
+            0,
+            "StartWorkConn 不应计入流量"
+        );
+        assert_eq!(
+            metrics.bytes_down.get() - down_before,
+            0,
+            "StartWorkConn 不应计入流量"
+        );
+
+        let visitor = tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("绑定访客 socket");
+        let visitor_addr = visitor.local_addr().expect("读取访客地址");
+        let server_addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+
+        // 用两包不同长度验证逐包累加（不是覆盖为最后一包），且不含 v1 帧信封。
+        let up_payloads: [&[u8]; 2] = [b"up-one", b"up-two-longer"];
+        for payload in up_payloads {
+            visitor
+                .send_to(payload, server_addr)
+                .await
+                .expect("访客发送数据报");
+            let msg = timeout(Duration::from_secs(2), backend.recv_msg())
+                .await
+                .expect("等待工作连接收到数据报超时")
+                .expect("读取工作连接数据报失败")
+                .expect("工作连接不应提前关闭");
+            match msg {
+                FrpMessage::UdpPacket(pkt) => assert_eq!(pkt.payload(), payload),
+                other => panic!("期望 UdpPacket，实际 {other:?}"),
+            }
+        }
+        let up_expected = up_payloads.iter().map(|p| p.len() as u64).sum::<u64>();
+        timeout(Duration::from_secs(2), async {
+            while metrics.bytes_up.get() - up_before < up_expected {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("registry bytes_up 应累计普通 UDP 上行 payload");
+        assert_eq!(
+            metrics.bytes_up.get() - up_before,
+            up_expected,
+            "bytes_up 必须按 payload 累计，且只计成功写入工作连接的两包"
+        );
+        assert_eq!(
+            metrics.bytes_down.get() - down_before,
+            0,
+            "上行不应计入 bytes_down"
+        );
+
+        let down_payloads: [&[u8]; 2] = [b"down-one", b"down-two-longer"];
+        let mut buf = [0u8; 64];
+        for payload in down_payloads {
+            backend
+                .send_msg(&FrpMessage::UdpPacket(UdpPacket::new(
+                    payload,
+                    &visitor_addr,
+                )))
+                .await
+                .expect("工作连接发送回包");
+            let (n, from) = timeout(Duration::from_secs(2), visitor.recv_from(&mut buf))
+                .await
+                .expect("等待访客收到回包超时")
+                .expect("访客读取回包失败");
+            assert_eq!(&buf[..n], payload);
+            assert_eq!(from, server_addr);
+        }
+        let down_expected = down_payloads.iter().map(|p| p.len() as u64).sum::<u64>();
+        timeout(Duration::from_secs(2), async {
+            while metrics.bytes_down.get() - down_before < down_expected {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("registry bytes_down 应累计普通 UDP 下行 payload");
+        assert_eq!(
+            metrics.bytes_down.get() - down_before,
+            down_expected,
+            "bytes_down 必须按 payload 累计，且只计工作连接读到的两包"
+        );
+        assert_eq!(
+            metrics.bytes_up.get() - up_before,
+            up_expected,
+            "下行回包不应改变 bytes_up"
+        );
+
+        drop(backend);
+        drop(visitor);
+        for handle in registry.release_ports_of_teardown(&client) {
+            let _ = handle.await;
         }
     }
 

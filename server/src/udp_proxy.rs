@@ -29,7 +29,7 @@ use nfrp_common::frp::{
 use tokio::{net::UdpSocket, sync::mpsc, time::interval};
 use tracing::{debug, info, warn};
 
-use crate::ClientState;
+use crate::{observability::Metrics, ClientState};
 
 /// "最近见过的访客 IP"集合上限。
 ///
@@ -127,6 +127,10 @@ pub fn spawn(
     // 单报文缓冲上限（官方 frps 的 `udpPacketSize`）。
     // 由配置传入而不是写死常量 —— 见 `ServerConfig::udp_packet_size` 的说明。
     packet_size: usize,
+    // 流量指标：`bytes_up` / `bytes_down` 只累计 `UdpPacket` 的 payload 字节，
+    // 与官方 frps 的 `AddTrafficIn/Out`（`len(udpMsg.Content)`）及 SUDP 的
+    // `ConnGuard` 口径一致；工作流限流仍按整帧计费（见 `run_session`）。
+    metrics: Arc<Metrics>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         loop {
@@ -155,6 +159,7 @@ pub fn spawn(
                 use_encryption,
                 use_compression,
                 bandwidth_limiter,
+                &metrics,
             )
             .await
             {
@@ -183,6 +188,7 @@ async fn run_session(
     use_encryption: bool,
     use_compression: bool,
     bandwidth_limiter: Option<Arc<nfrp_common::throttle::SharedLimiter>>,
+    metrics: &Metrics,
 ) -> Result<()> {
     conn.send_msg(&FrpMessage::StartWorkConn(StartWorkConn {
         proxy_name: proxy_name.to_string(),
@@ -286,6 +292,7 @@ async fn run_session(
         &seen_ips,
         proxy_name,
         &mut keepalive,
+        metrics,
     )
     .await
 }
@@ -376,6 +383,7 @@ async fn relay_loop<F>(
     seen_ips: &SeenVisitorIps,
     proxy_name: &str,
     keepalive: &mut tokio::time::Interval,
+    metrics: &Metrics,
 ) -> Result<()>
 where
     F: Future<Output = String>,
@@ -390,6 +398,10 @@ where
                 let Some(msg) = msg? else { break Ok(()) };
                 match msg {
                     FrpMessage::UdpPacket(pkt) => {
+                        // 与官方 `udp.go` 的 reader 一致：从工作连接读到
+                        // `UDPPacket` 即按 payload 长度计入下行；地址校验和
+                        // 实际写回失败都不影响「已经从工作连接收到」的字节数。
+                        metrics.bytes_down.inc_by(pkt.payload().len() as u64);
                         if let Some(dst) = pkt.remote_addr.as_ref().and_then(|a| a.to_socket()) {
                             // 只回写给"真的给我们发过包的访客 IP"。
                             //
@@ -431,9 +443,13 @@ where
             }
             // 访客 → 客户端
             Some(pkt) = to_client_rx.recv() => {
+                // 与官方 `udp.go` 的 sender 一致：写工作连接成功后才按
+                // payload 长度计入上行（不重复计 v1/v2 帧头与 remote_addr）。
+                let payload_len = pkt.payload().len() as u64;
                 if let Err(e) = conn.send_msg(&FrpMessage::UdpPacket(pkt)).await {
                     break Err(e).context("UDP 报文写往工作连接失败");
                 }
+                metrics.bytes_up.inc_by(payload_len);
             }
             _ = keepalive.tick() => {
                 let _ = conn.send_msg(&FrpMessage::Ping(Ping::default())).await;
@@ -801,6 +817,7 @@ mod tests {
         let seen = SeenVisitorIps::default();
         let mut keepalive = interval(KEEPALIVE_INTERVAL);
         keepalive.tick().await; // 吃掉立即触发的那次（与 run_session 一致）
+        let metrics = Metrics::new();
 
         let result = tokio::time::timeout(
             Duration::from_secs(2),
@@ -812,6 +829,7 @@ mod tests {
                 &seen,
                 "alice.udp-reader-exit",
                 &mut keepalive,
+                &metrics,
             ),
         )
         .await
@@ -840,6 +858,7 @@ mod tests {
         let task = tokio::spawn({
             let udp = udp.clone();
             async move {
+                let metrics = Metrics::new();
                 run_session(
                     FrpConn::new(Box::pin(work_server), WireVersion::V1),
                     udp,
@@ -849,6 +868,7 @@ mod tests {
                     false,
                     false,
                     Some(limiter),
+                    &metrics,
                 )
                 .await
             }
@@ -903,6 +923,129 @@ mod tests {
         assert!(
             elapsed >= expected.mul_f64(0.6),
             "限流应按 {frame_len}B/帧计费（2 帧 @ {rate}B/s 约 {expected:?}），实际 {elapsed:?}"
+        );
+
+        drop(client);
+        drop(visitor);
+        task.abort();
+        let _ = task.await;
+    }
+
+    /// Round 21 extra x09：普通 `udp` 代理的转发循环必须按 payload 字节累计
+    /// `bytes_up` / `bytes_down`（官方 `AddTrafficIn/Out` 与 SUDP 的口径），
+    /// 上行只累计成功写入工作连接的 payload，下行按收到的 payload 累计；
+    /// v1 JSON/base64 的信封字节和心跳都不计入。
+    #[tokio::test]
+    async fn 普通udp转发按payload字节累计上下行流量指标() {
+        use nfrp_common::frp::WireVersion;
+
+        let metrics = Arc::new(Metrics::new());
+        let (work_server, work_client) = tokio::io::duplex(64 * 1024);
+        let udp = Arc::new(UdpSocket::bind("127.0.0.1:0").await.expect("bind udp"));
+        let server_addr = udp.local_addr().unwrap();
+        let visitor = UdpSocket::bind("127.0.0.1:0").await.expect("bind visitor");
+        let visitor_addr = visitor.local_addr().unwrap();
+
+        let task = tokio::spawn({
+            let udp = udp.clone();
+            let metrics = metrics.clone();
+            async move {
+                run_session(
+                    FrpConn::new(Box::pin(work_server), WireVersion::V1),
+                    udp,
+                    "alice.udp-metrics",
+                    Arc::new(crate::guard::SecurityContext::default()),
+                    65_507,
+                    false,
+                    false,
+                    None,
+                    &metrics,
+                )
+                .await
+            }
+        });
+
+        let mut client = FrpConn::new(Box::pin(work_client), WireVersion::V1);
+        match tokio::time::timeout(Duration::from_secs(3), client.recv_msg())
+            .await
+            .expect("等待 StartWorkConn 超时")
+            .expect("读取 StartWorkConn 失败")
+            .expect("工作连接在 StartWorkConn 前关闭")
+        {
+            FrpMessage::StartWorkConn(m) => assert_eq!(m.proxy_name, "alice.udp-metrics"),
+            other => panic!("期望 StartWorkConn，得到 {}", other.name()),
+        }
+        assert_eq!(metrics.bytes_up.get(), 0, "握手帧不应计入流量");
+        assert_eq!(metrics.bytes_down.get(), 0, "握手帧不应计入流量");
+
+        // 两次长度不同的上行报文：用和验证逐包累加，而不是覆盖为最后一包。
+        let up_payloads: [&[u8]; 2] = [b"first-uplink", b"second-uplink-payload"];
+        for payload in up_payloads {
+            visitor
+                .send_to(payload, server_addr)
+                .await
+                .expect("访客发送");
+            let msg = tokio::time::timeout(Duration::from_secs(3), client.recv_msg())
+                .await
+                .expect("等待上行 UdpPacket 超时")
+                .expect("读取上行 UdpPacket 失败")
+                .expect("工作连接不应关闭");
+            match msg {
+                FrpMessage::UdpPacket(pkt) => assert_eq!(pkt.payload(), payload),
+                other => panic!("期望 UdpPacket，得到 {}", other.name()),
+            }
+        }
+        let up_expected = up_payloads.iter().map(|p| p.len() as u64).sum::<u64>();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while metrics.bytes_up.get() < up_expected {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("上行流量指标应在成功写入工作连接后累计");
+        assert_eq!(
+            metrics.bytes_up.get(),
+            up_expected,
+            "bytes_up 必须等于两包 payload 之和（不计 v1 帧信封）"
+        );
+        assert_eq!(metrics.bytes_down.get(), 0, "上行不应写入下行指标");
+
+        // 两次下行回包：与官方 reader 一致，收到 UdpPacket 即按 payload 计入。
+        let down_payloads: [&[u8]; 2] = [b"first-reply", b"second-reply-longer"];
+        let mut buf = [0u8; 64];
+        for payload in down_payloads {
+            client
+                .send_msg(&FrpMessage::UdpPacket(UdpPacket::new(
+                    payload,
+                    &visitor_addr,
+                )))
+                .await
+                .expect("工作连接发送下行回包");
+            let (n, from) =
+                tokio::time::timeout(Duration::from_secs(3), visitor.recv_from(&mut buf))
+                    .await
+                    .expect("等待访客收到回包超时")
+                    .expect("访客读回包失败");
+            assert_eq!(&buf[..n], payload);
+            assert_eq!(from, server_addr);
+        }
+        let down_expected = down_payloads.iter().map(|p| p.len() as u64).sum::<u64>();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while metrics.bytes_down.get() < down_expected {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("下行流量指标应在收到工作连接 UdpPacket 后累计");
+        assert_eq!(
+            metrics.bytes_down.get(),
+            down_expected,
+            "bytes_down 必须等于两包 payload 之和（不计 v1 帧信封）"
+        );
+        assert_eq!(
+            metrics.bytes_up.get(),
+            up_expected,
+            "下行回包不应改变上行累计值"
         );
 
         drop(client);
