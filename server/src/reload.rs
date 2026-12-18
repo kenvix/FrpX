@@ -1541,6 +1541,7 @@ mod tests {
             ("http_upgrade", |c| {
                 c.http_upgrade.upgrade = "websocket".into()
             }),
+            ("http_sys", |c| c.http_sys.enable = false),
             ("vnet", |c| c.vnet.address = "100.64.0.2".into()),
             ("vnet", |c| c.vnet.gateway = "100.64.0.1".into()),
             ("vnet", |c| c.vnet.auto_assign = true),
@@ -1605,7 +1606,7 @@ mod tests {
         let old = cfg();
         let auth: DashboardAuth = Arc::new(std::sync::RwLock::new(None));
         let mutations = restart_only_mutations();
-        assert!(mutations.len() >= 67);
+        assert!(mutations.len() >= 69);
         for (name, mutate) in mutations {
             let mut new = cfg();
             mutate(&mut new);
@@ -1647,7 +1648,7 @@ mod tests {
             "重启字段必须全部被报告、不重复、不遗漏"
         );
         assert!(pending.applied.is_empty(), "这些字段都不能热生效");
-        assert_eq!(expected.len(), 67, "重启字段总数（与穷尽解构一一对应）");
+        assert_eq!(expected.len(), 69, "重启字段总数（与穷尽解构一一对应）");
     }
 
     /// 面板凭据的两个来源（顶层 `dashboard_*` 与 `[webServer] user/password`）
