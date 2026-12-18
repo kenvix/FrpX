@@ -102,7 +102,7 @@ fn bandwidth_limit_is_valid(raw: &str) -> bool {
 /// 与官方逐条对齐：
 /// 1. `clientID` 必填；`tokenEndpointURL` 必填；
 /// 2. `tokenEndpointURL` 必须是带 host 的绝对 URL，且 scheme 只能是 http/https
-///    （与 Go `url.Parse` 一样把 scheme 折叠成小写，`HTTP://host` 也算 http）；
+///    （Go `url.Parse` 会把 scheme 折叠成小写，`HTTP://host` 也算 http）；
 /// 3. `additionalEndpointParams.scope` 不允许 —— 应改用 `auth.oidc.scope`；
 /// 4. 同时写 `audience` 与 `additionalEndpointParams.audience` 不允许。
 ///
@@ -120,11 +120,12 @@ pub fn validate_oidc_client_credentials(oidc: &ClientOidcConfig) -> Result<()> {
         errs.push("auth.oidc.tokenEndpointURL is required");
     } else {
         match parse_url_scheme_and_host(&oidc.token_endpoint_url) {
-            None => errs.push("auth.oidc.tokenEndpointURL must be an absolute http or https URL"),
-            Some((scheme, _)) if scheme != "http" && scheme != "https" => {
-                errs.push("auth.oidc.tokenEndpointURL must use http or https");
+            Some((scheme, host)) if !scheme.is_empty() && !host.is_empty() => {
+                if scheme != "http" && scheme != "https" {
+                    errs.push("auth.oidc.tokenEndpointURL must use http or https");
+                }
             }
-            Some(_) => {}
+            _ => errs.push("auth.oidc.tokenEndpointURL must be an absolute http or https URL"),
         }
     }
     if oidc.additional_endpoint_params.contains_key("scope") {
@@ -144,43 +145,333 @@ pub fn validate_oidc_client_credentials(oidc: &ClientOidcConfig) -> Result<()> {
     }
 }
 
-/// 按 Go `net/url.Parse` 在本校验用到的部分拆出 `(小写 scheme, 非空 host)`。
+/// `net/url` 里 OIDC 校验会走到的转义模式（`unescape` 的 `encoding`）。
+#[derive(Clone, Copy)]
+enum GoUrlEscape {
+    Path,
+    Host,
+    Zone,
+    UserPassword,
+    Fragment,
+}
+
+/// 按 Go 1.26 `net/url.Parse` 拆出 `(小写 scheme, 解码后的 host)`；解析失败返回
+/// `None`。官方校验（`pkg/config/v1/validation/oidc.go`）用的是
+/// `url.Parse(raw)`，随后判 `err != nil || !IsAbs() || Host == ""`，所以这里
+/// 必须复刻 Go 的**接受集合**，不能只做 RFC 3986 的粗略扫描：
 ///
-/// 只接受 `scheme://authority...`：scheme 需符合 RFC 3986；authority 去掉
-/// `userinfo@` 后 host 不能为空；若带端口，端口必须为空或全为数字（Go
-/// `url.Parse` 对 `https://host:bad` 直接报错，官方于是归到"必须是绝对 URL"
-/// 那条）。Go 的 `url.Parse` 不检查端口范围，这里也不检查。
-fn parse_url_scheme_and_host(raw: &str) -> Option<(String, &str)> {
-    let (scheme, rest) = raw.split_once(':')?;
-    let mut bytes = scheme.bytes();
-    let first = bytes.next()?;
-    if !first.is_ascii_alphabetic()
-        || !bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
-    {
+/// * `url.Parse` 的 CTL 检查只覆盖 `#` 之前的字节；fragment 只校验 `%XX`，
+///   因此 `https://host/t#a\nb` 官方接受，而 `https://host/a\nb` 拒绝；
+/// * authority 里的 host 走 `parseHost`：原始空格/反斜杠/`{}` 等按
+///   `shouldEscape(_, encodeHost)` 拒绝；`%XX` 只允许 `%25` 或非 ASCII 字节
+///   （故 `idp%C3%A9.example` 接受、`idp%41.example` 拒绝）；
+/// * 1.26 的 `parseHost` 要求 bracket 内是合法 IPv6（可带 `%25zone`），
+///   `[::1]` 接受、`[foo]`/`[127.0.0.1]`/`foo[::1]` 拒绝；
+/// * 1.26 对 http/https 的多个裸冒号默认严格（`https://h:80:90` 拒绝），
+///   其它 scheme 仍取最后一个冒号（`ftp://h:80:90` 先解析成功，再报 scheme 错）；
+/// * host 只需 `Host != ""`：`https://:443/token` 的 `Host` 是 `":443"`，
+///   官方**接受**（旧实现错误地要求端口前还有非空主机名）；
+/// * 端口只查 `:\d*`（空端口可以，不查 0..=65535）；query 完全不校验
+///   （`?x=%zz`、`?x=a b` 都接受）。
+///
+/// 返回值里 `scheme` 为空或 `host` 为空时，调用方统一报
+/// "must be an absolute http or https URL"——与官方 `IsAbs()/Host == ""`
+/// 以及 `mailto:` 这类 opaque URL 的归类一致。
+fn parse_url_scheme_and_host(raw: &str) -> Option<(String, Vec<u8>)> {
+    // `url.Parse` 先 `Cut(raw, "#")`，再对 `#` 之前的部分做 CTL 检查。
+    let (body, fragment) = match raw.split_once('#') {
+        Some((body, fragment)) => (body, Some(fragment)),
+        None => (raw, None),
+    };
+    let body = body.as_bytes();
+    if body.iter().any(|&b| b < 0x20 || b == 0x7f) {
         return None;
     }
-    let authority = rest.strip_prefix("//")?;
-    let end = authority.find(['/', '?', '#']).unwrap_or(authority.len());
-    let hostport = authority[..end]
-        .rsplit_once('@')
-        .map_or(&authority[..end], |(_, hostport)| hostport);
-    if hostport.is_empty() {
-        return None;
-    }
-    if let Some(rest) = hostport.strip_prefix('[') {
-        let (_, after) = rest.split_once(']')?;
-        if !after.is_empty() {
-            let port = after.strip_prefix(':')?;
-            if !port.is_empty() && !port.bytes().all(|b| b.is_ascii_digit()) {
-                return None;
-            }
+    // fragment 非空时才走 `setFragment`；只检查 `%XX`，原始换行/制表符放行。
+    if let Some(fragment) = fragment {
+        if !fragment.is_empty() {
+            go_url_unescape(fragment.as_bytes(), GoUrlEscape::Fragment)?;
         }
-    } else if let Some((host, port)) = hostport.rsplit_once(':') {
-        if host.is_empty() || (!port.is_empty() && !port.bytes().all(|b| b.is_ascii_digit())) {
+    }
+
+    let (scheme, rest) = go_get_scheme(body)?;
+    let scheme = String::from_utf8_lossy(scheme).to_ascii_lowercase();
+    if scheme.is_empty() {
+        // 没有 scheme：`url.Parse` 可能成功（如 `//host`），但 `IsAbs()` 为
+        // false；`https:` 之类 opaque URL 也会落到这里。统一按无 host 处理。
+        return Some((scheme, Vec::new()));
+    }
+
+    // `?query` 在 authority/path 之前切掉；`net/url` 不校验 RawQuery。
+    // 唯一特例是末尾单独一个 `?`（ForceQuery），效果同样是把它去掉。
+    let rest = if rest.ends_with(b"?") && rest.iter().filter(|&&b| b == b'?').count() == 1 {
+        &rest[..rest.len() - 1]
+    } else if let Some(i) = rest.iter().position(|&b| b == b'?') {
+        &rest[..i]
+    } else {
+        rest
+    };
+
+    let (host, path): (Vec<u8>, &[u8]) = if rest.starts_with(b"//") {
+        let after = &rest[2..];
+        // authority 到第一个 `/` 为止（`?`/`#` 已经切走）。
+        let (authority, path) = match after.iter().position(|&b| b == b'/') {
+            Some(i) => (&after[..i], &after[i..]),
+            None => (after, &b""[..]),
+        };
+        (go_url_parse_authority(&scheme, authority)?, path)
+    } else if rest.starts_with(b"/") {
+        // `https:/foo`：Go 置 OmitHost=true，Host 为空，但仍会 setPath。
+        (Vec::new(), rest)
+    } else {
+        // opaque URL（如 `https:token`）：Host 为空，且不经过 setPath。
+        return Some((scheme, Vec::new()));
+    };
+
+    go_url_unescape(path, GoUrlEscape::Path)?;
+    Some((scheme, host))
+}
+
+/// Go `getScheme`：返回 `(scheme, 冒号后的剩余部分)`；只有在 `:` 位于开头时
+/// 才返回 `None`（`url.Parse` 的 "missing protocol scheme" 错误）。
+fn go_get_scheme(raw: &[u8]) -> Option<(&[u8], &[u8])> {
+    for (i, &b) in raw.iter().enumerate() {
+        match b {
+            b'a'..=b'z' | b'A'..=b'Z' => {}
+            b'0'..=b'9' | b'+' | b'-' | b'.' => {
+                if i == 0 {
+                    return Some((&[], raw));
+                }
+            }
+            b':' => {
+                if i == 0 {
+                    return None;
+                }
+                return Some((&raw[..i], &raw[i + 1..]));
+            }
+            _ => return Some((&[], raw)),
+        }
+    }
+    Some((&[], raw))
+}
+
+/// Go `parseAuthority`：按最后一个 `@` 切 userinfo，校验其字符集与 `%XX`，
+/// 再解析 host（`Host` 保留 port，供调用方判空）。
+fn go_url_parse_authority(scheme: &str, authority: &[u8]) -> Option<Vec<u8>> {
+    let (userinfo, host_port) = match authority.iter().rposition(|&b| b == b'@') {
+        Some(i) => (Some(&authority[..i]), &authority[i + 1..]),
+        None => (None, authority),
+    };
+    let host = go_url_parse_host(scheme, host_port)?;
+    if let Some(userinfo) = userinfo {
+        if !go_url_valid_userinfo(userinfo) {
+            return None;
+        }
+        if let Some(i) = userinfo.iter().position(|&b| b == b':') {
+            go_url_unescape(&userinfo[..i], GoUrlEscape::UserPassword)?;
+            go_url_unescape(&userinfo[i + 1..], GoUrlEscape::UserPassword)?;
+        } else {
+            go_url_unescape(userinfo, GoUrlEscape::UserPassword)?;
+        }
+    }
+    Some(host)
+}
+
+/// Go `validUserinfo`：只允许 RFC 3986 的 userinfo ASCII 字符与 `%`（解码前），
+/// 非 ASCII 字符（含 `é`）也会被 Go 拒绝。
+fn go_url_valid_userinfo(userinfo: &[u8]) -> bool {
+    let Ok(userinfo) = std::str::from_utf8(userinfo) else {
+        return false;
+    };
+    userinfo.chars().all(|c| {
+        c.is_ascii_alphanumeric()
+            || matches!(
+                c,
+                '-' | '.'
+                    | '_'
+                    | ':'
+                    | '~'
+                    | '!'
+                    | '$'
+                    | '&'
+                    | '\''
+                    | '('
+                    | ')'
+                    | '*'
+                    | '+'
+                    | ','
+                    | ';'
+                    | '='
+                    | '%'
+                    | '@'
+            )
+    })
+}
+
+/// Go 1.26 `parseHost`。bracket host 交给 IPv6 校验；普通 host 检查端口并做
+/// `encodeHost` 解码。`scheme` 必须是已小写的 Go scheme（用于多冒号规则）。
+fn go_url_parse_host(scheme: &str, host: &[u8]) -> Option<Vec<u8>> {
+    if let Some(open) = host.iter().rposition(|&b| b == b'[') {
+        // 1.26：`[` 只能在开头；`foo[::1]` 直接是 "invalid IP-literal"。
+        if open != 0 {
+            return None;
+        }
+        let close = host.iter().rposition(|&b| b == b']')?;
+        let colon_port = &host[close + 1..];
+        if !go_url_valid_optional_port(colon_port) {
+            return None;
+        }
+        // Go 会先对 colonPort 做 encodeHost unescape；合法端口只含 `:`/数字，
+        // 这里照样调用一次，保持行为一致。
+        go_url_unescape(colon_port, GoUrlEscape::Host)?;
+
+        let hostname = &host[1..close];
+        let unescaped = if let Some(zone) = go_url_find(hostname, b"%25") {
+            let mut unescaped = go_url_unescape(&hostname[..zone], GoUrlEscape::Host)?;
+            unescaped.extend(go_url_unescape(&hostname[zone..], GoUrlEscape::Zone)?);
+            unescaped
+        } else {
+            go_url_unescape(hostname, GoUrlEscape::Host)?
+        };
+        // 1.26 用 `netip.ParseAddr`：必须是 IPv6（可带 zone），且不能是 IPv4。
+        if !go_netip_is_ipv6(&unescaped) {
+            return None;
+        }
+        let mut out = Vec::with_capacity(unescaped.len() + colon_port.len() + 2);
+        out.push(b'[');
+        out.extend_from_slice(&unescaped);
+        out.push(b']');
+        out.extend_from_slice(colon_port);
+        return Some(out);
+    }
+
+    if let Some(first) = host.iter().position(|&b| b == b':') {
+        let last = host.iter().rposition(|&b| b == b':').unwrap_or(first);
+        // Go 1.26：http/https 默认 `urlstrictcolons=1`，多个裸冒号取第一个当
+        // 端口分隔（后续冒号导致端口不合法）；其它 scheme 仍取最后一个。
+        let port_at = if first == last || (scheme != "http" && scheme != "https") {
+            last
+        } else {
+            first
+        };
+        if !go_url_valid_optional_port(&host[port_at..]) {
             return None;
         }
     }
-    Some((scheme.to_ascii_lowercase(), hostport))
+    go_url_unescape(host, GoUrlEscape::Host)
+}
+
+/// `netip.ParseAddr` 对 bracket host 的有效性判定：拆出可选 zone 后必须是合法
+/// IPv6（`Ipv6Addr` 会拒绝 IPv4 与被方括号包住的 IPv4 字面量）。
+fn go_netip_is_ipv6(host: &[u8]) -> bool {
+    let Ok(host) = std::str::from_utf8(host) else {
+        return false;
+    };
+    let (addr, zone) = match host.split_once('%') {
+        Some((addr, zone)) => (addr, Some(zone)),
+        None => (host, None),
+    };
+    // `ParseAddr`：显式写了 `%` 但 zone 为空会报错。
+    if zone == Some("") {
+        return false;
+    }
+    addr.parse::<std::net::Ipv6Addr>().is_ok()
+}
+
+/// Go `validOptionalPort`：空串，或 `:` 后全为 ASCII 数字。
+fn go_url_valid_optional_port(port: &[u8]) -> bool {
+    match port.split_first() {
+        None => true,
+        Some((b':', digits)) => digits.iter().all(|b| b.is_ascii_digit()),
+        Some(_) => false,
+    }
+}
+
+fn go_url_find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+fn go_unhex(c: u8) -> u8 {
+    match c {
+        b'0'..=b'9' => c - b'0',
+        b'a'..=b'f' => c - b'a' + 10,
+        _ => c - b'A' + 10,
+    }
+}
+
+/// Go `shouldEscape(c, encodeHost)`（`encodeZone` 的字符表与之相同）。
+fn go_should_escape_host(c: u8) -> bool {
+    if c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.' | b'~') {
+        return false;
+    }
+    !matches!(
+        c,
+        b'!' | b'$'
+            | b'&'
+            | b'\''
+            | b'('
+            | b')'
+            | b'*'
+            | b'+'
+            | b','
+            | b';'
+            | b'='
+            | b':'
+            | b'['
+            | b']'
+            | b'<'
+            | b'>'
+            | b'"'
+    )
+}
+
+/// Go `unescape`（只保留校验需要的模式）。`Query` 模式不在 OIDC URL 校验路径里
+/// （RawQuery 不校验），因此 `+` 一律按字面量处理。
+fn go_url_unescape(s: &[u8], mode: GoUrlEscape) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(s.len());
+    let mut i = 0;
+    while i < s.len() {
+        match s[i] {
+            b'%' => {
+                if i + 2 >= s.len()
+                    || !s[i + 1].is_ascii_hexdigit()
+                    || !s[i + 2].is_ascii_hexdigit()
+                {
+                    return None;
+                }
+                let hi = go_unhex(s[i + 1]);
+                let byte = (hi << 4) | go_unhex(s[i + 2]);
+                // host 里 `%` 只能编码非 ASCII 字节（或 %25）；zone 里限制更宽。
+                if matches!(mode, GoUrlEscape::Host) && hi < 8 && &s[i..i + 3] != b"%25" {
+                    return None;
+                }
+                if matches!(mode, GoUrlEscape::Zone)
+                    && &s[i..i + 3] != b"%25"
+                    && byte != b' '
+                    && go_should_escape_host(byte)
+                {
+                    return None;
+                }
+                out.push(byte);
+                i += 3;
+            }
+            b'+' => {
+                out.push(b'+');
+                i += 1;
+            }
+            c => {
+                if matches!(mode, GoUrlEscape::Host | GoUrlEscape::Zone)
+                    && c < 0x80
+                    && go_should_escape_host(c)
+                {
+                    return None;
+                }
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    Some(out)
 }
 
 /// 官方 `validation.ValidateClientPluginOptions`（`pkg/config/v1/validation/plugin.go`）。
@@ -1063,4 +1354,190 @@ pub fn validate_virtual_net_preflight(cfg: &ClientConfig) -> Result<()> {
          未配置 virtualNet.address 时该插件不会生效。",
         who.join("、")
     )))
+}
+
+#[cfg(test)]
+mod oidc_url_go_parity_tests {
+    use super::*;
+
+    const ABSOLUTE: &str = "auth.oidc.tokenEndpointURL must be an absolute http or https URL";
+    const SCHEME: &str = "auth.oidc.tokenEndpointURL must use http or https";
+
+    fn oidc_url_validate(url: &str) -> std::result::Result<(), String> {
+        let cfg = ClientOidcConfig {
+            client_id: "cid".to_string(),
+            token_endpoint_url: url.to_string(),
+            ..Default::default()
+        };
+        validate_oidc_client_credentials(&cfg).map_err(|e| e.to_string())
+    }
+
+    /// Round 25 config-auth：旧的手写扫描会放行这些官方 Go `url.Parse` 明确
+    /// 拒绝的 URL（`https://ho st/token`、`token%zz`、嵌入换行……）。
+    ///
+    /// 期望值来自官方 `frpc.exe verify`（v0.72.1，go1.26.11 构建）：报错文案必须
+    /// 仍是官方的两条之一，不能悄悄换成自定义文案。
+    #[test]
+    fn oidc_url_校验拒绝与_go_net_url_一致() {
+        for (url, needle) in [
+            // `#` 之前的空白 / 控制字符：`url.Parse` 直接报 invalid control character
+            ("https://ho st/token", ABSOLUTE),
+            ("https://idp.example/token\nX-Bad: 1", ABSOLUTE),
+            ("https://idp.example/token\t", ABSOLUTE),
+            ("https://idp.example\x7f/token", ABSOLUTE),
+            // authority 原始字符与 host 的 %XX 限制（只许 %25 或非 ASCII 字节）
+            ("https://idp.example\\evil/token", ABSOLUTE),
+            ("https://{idp}.example/token", ABSOLUTE),
+            ("https://idp|example/token", ABSOLUTE),
+            ("https://idp%20.example/token", ABSOLUTE),
+            ("https://idp%41.example/token", ABSOLUTE),
+            ("https://idp%2F.example/token", ABSOLUTE),
+            // 端口只允许 `:\d*`；Go 1.26 的 http(s) 对多个裸冒号默认严格
+            ("https://idp.example:bad/token", ABSOLUTE),
+            ("https://idp.example:80:90/token", ABSOLUTE),
+            ("https://idp.example::443/token", ABSOLUTE),
+            // bracket host：Go 1.26 用 netip 要求合法 IPv6（可带 zone），且
+            // `[` 必须在开头
+            ("https://[foo]/token", ABSOLUTE),
+            ("https://[127.0.0.1]/token", ABSOLUTE),
+            ("https://foo[::1]/token", ABSOLUTE),
+            ("https://[::1]:bad/token", ABSOLUTE),
+            ("https://[fe80::1%en0]/token", ABSOLUTE),
+            ("https://[fe80::1%25]/token", ABSOLUTE),
+            // path / fragment 的坏百分号转义（query 不校验）
+            ("https://idp.example/token%zz", ABSOLUTE),
+            ("https://idp.example/token%2", ABSOLUTE),
+            ("https://idp.example/token%%20", ABSOLUTE),
+            ("https://idp.example/token#a%zz", ABSOLUTE),
+            ("https://idp.example/token#a%", ABSOLUTE),
+            // userinfo 字符集与 %XX
+            ("https://user%zz@idp.example/token", ABSOLUTE),
+            ("https://us er@idp.example/token", ABSOLUTE),
+            ("https://us\u{e9}r@idp.example/token", ABSOLUTE),
+            ("https://@/token", ABSOLUTE),
+            // 无 host / 非绝对 / opaque：官方也归到第一条错
+            ("https://", ABSOLUTE),
+            ("https:///idp.example/token", ABSOLUTE),
+            ("https:/idp.example/token", ABSOLUTE),
+            ("https:token", ABSOLUTE),
+            ("mailto:user@example.com", ABSOLUTE),
+            ("//idp.example/token", ABSOLUTE),
+            (" https://idp.example/token", ABSOLUTE),
+            ("ftp://idp.example:bad/token", ABSOLUTE),
+            ("ftp://[foo]/token", ABSOLUTE),
+            // 非 http(s) 但 Go 能解析出非空 Host ⇒ 走官方的 scheme 错
+            ("ftp://idp.example/token", SCHEME),
+            ("ftp://idp.example:80:90/token", SCHEME),
+            ("h+t-t.p://idp.example/token", SCHEME),
+        ] {
+            let e = oidc_url_validate(url).expect_err(url);
+            assert!(e.contains(needle), "{url}: {e}");
+        }
+    }
+
+    /// 官方 `url.Parse` 接受、旧实现误拒（尤其 `https://:443/token`）或易被
+    /// “过度收紧”误伤的合法形式。每条都跑过官方 `frpc verify` 为 exit 0。
+    #[test]
+    fn oidc_url_校验接受与_go_net_url_一致() {
+        for url in [
+            "https://idp.example/token",
+            "HTTP://idp.example/token",
+            "HTTPS://IDP.EXAMPLE/TOKEN",
+            // 关键回归：Go 的 `URL.Host` 是 `":443"`（非空），官方接受
+            "https://:443/token",
+            "https://:/token",
+            "https://:0/token",
+            "https://user:pass@:443/token",
+            "https://user@[::1]:443/token",
+            "https://idp.example:/token",
+            "https://idp.example:443/token",
+            "https://idp.example:65536/token",
+            "https://idp.example:0443/token",
+            // query 不校验原始字符 / 坏 %XX；path 的原始空白与反斜杠也合法
+            "https://idp.example/token?x=a b",
+            "https://idp.example/token?x=%zz",
+            "https://idp.example/token?a=b+c",
+            "https://idp.example/a b",
+            "https://idp.example/a\\b",
+            "https://idp.example/a|b",
+            // CTL 检查不覆盖 fragment；fragment 只校验 %XX
+            "https://idp.example/t#a b",
+            "https://idp.example/t#a\nb",
+            "https://idp.example/t#a\rb",
+            "https://idp.example/t#a\tb",
+            "https://idp.example/t#a%20b",
+            "https://idp.example/t#a#b",
+            "https://idp.example/token?#frag",
+            "https://idp.example/token?",
+            "https://idp.example/token??",
+            "https://idp.example/token##",
+            "https://idp.example/token%00",
+            // Go 的 host 字符表放行 `"` `<` `>` `;` `]`；百分号只许 %25/非 ASCII
+            "https://idp\"p.example/token",
+            "https://idp<example/token",
+            "https://idp;x.example/token",
+            "https://host]/token",
+            "https://idp%C3%A9.example/token",
+            "https://idp%c3%a9.example/token",
+            "https://idp%25.example/token",
+            "https://idp%2540.example/token",
+            "https://%25/token",
+            "https://%80/token",
+            "https://\u{4f8b}\u{5b50}.example/token",
+            // userinfo（含 Go 的“最后一个 @ 才分隔 host”与编码斜杠）
+            "https://user:pass@idp.example/token",
+            "https://user@idp.example/token",
+            "https://idp@example/token",
+            "https://user@idp.example@other/token",
+            "https://us%2Fer@idp.example/token",
+            "https://:@idp.example/token",
+            // IPv6（Go 1.26 bracket 规则 / zone 的 %20、%41、%25 细节）
+            "https://[::1]/token",
+            "https://[::1]:443/token",
+            "https://[::1]:/token",
+            "https://[::ffff:127.0.0.1]/token",
+            "https://[2001:db8::1]/token",
+            "https://[fe80::1%25en0]/token",
+            "https://[fe80::1%25en0]:443/token",
+            "https://[fe80::1%25en%200]/token",
+            "https://[fe80::1%25a%41b]/token",
+        ] {
+            oidc_url_validate(url).unwrap_or_else(|e| panic!("{url}: {e}"));
+        }
+    }
+
+    /// 官方校验看的是 `URL.Host != ""`；`https://:443/token` 的 Host 是
+    /// `":443"` 而不是空串，这正是旧实现误拒的根因。
+    #[test]
+    fn oidc_url_空主机纯端口保留_host() {
+        let (scheme, host) = parse_url_scheme_and_host("https://:443/token").unwrap();
+        assert_eq!(scheme, "https");
+        assert_eq!(host, b":443".to_vec());
+        assert!(parse_url_scheme_and_host("https:token")
+            .unwrap()
+            .1
+            .is_empty());
+        assert!(parse_url_scheme_and_host("https://").unwrap().1.is_empty());
+    }
+
+    /// 走 `parse_client_toml` → `auth.validate()` 的 `verify` 同一路径：TOML
+    /// 把 `\n` 解码进 URL 后必须拒绝；`https://:443/token` 必须接受。
+    #[test]
+    fn oidc_url_verify_路径端到端() {
+        let run = |url_toml_literal: &str| {
+            let text = format!(
+                "serverAddr = \"127.0.0.1\"\n[auth]\nmethod = \"oidc\"\n[auth.oidc]\n\
+                 clientID = \"cid\"\ntokenEndpointURL = {url_toml_literal}\n"
+            );
+            let cfg = crate::config::parse_client_toml(&text)
+                .unwrap_or_else(|e| panic!("{url_toml_literal}: {e:#}"));
+            cfg.auth.validate().map_err(|e| format!("{e:#}"))
+        };
+        let e = run("\"https://idp.example/token\\nX-Bad: 1\"")
+            .expect_err("TOML 解码出的换行必须被 URL 校验拒绝");
+        assert!(e.contains(ABSOLUTE), "{e}");
+        run("\"https://ho st/token\"").expect_err("authority 空格必须拒绝");
+        run("\"https://idp.example/token%zz\"").expect_err("坏百分号转义必须拒绝");
+        run("\"https://:443/token\"").expect("Go 的 Host 非空，官方接受");
+    }
 }
