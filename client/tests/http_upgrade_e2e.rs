@@ -308,4 +308,14 @@ fn real_client_and_server_echo_over_http_upgrade_and_http_upgrade_tls() {
         "websocket",
         false,
     );
+    // TLS + 默认 tcpMux=true：先 TLS，再 101，再 yamux（http-upgrade-tls 的
+    // 完整生产默认形态）。
+    run_binary_case(
+        &server_bin,
+        "tls-ws-masquerade-mux",
+        "http-upgrade-tls",
+        "/custom/http-upgrade/binary-mux",
+        "websocket",
+        true,
+    );
 }

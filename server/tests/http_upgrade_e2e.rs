@@ -344,17 +344,23 @@ async fn http_upgrade_control_and_proxy_echo_through_real_server() {
             case.name
         );
 
-        if !case.ws_path.is_empty() {
-            let ws_run = tokio::time::timeout(Duration::from_secs(8), ws_login(port, case.ws_path))
-                .await
-                .unwrap_or_else(|_| panic!("{}: 同端口 WS 登录超时", case.name))
-                .unwrap_or_else(|e| panic!("{}: 同端口 WS 登录失败：{e:#}", case.name));
-            assert!(
-                !ws_run.is_empty(),
-                "{}: 同主端口上的旧 WebSocket 传输必须继续可用",
-                case.name
-            );
-        }
+        // 同主端口上的旧 WebSocket 传输必须继续可用：默认路径与自定义路径
+        // 都要能被联合嗅探器准确区分（默认 HTTP Upgrade 路径以 WS 默认路径
+        // 为前缀，是最容易互相误判的一组）。
+        let ws_path = if case.ws_path.is_empty() {
+            ws::FRP_WS_PATH
+        } else {
+            case.ws_path
+        };
+        let ws_run = tokio::time::timeout(Duration::from_secs(8), ws_login(port, ws_path))
+            .await
+            .unwrap_or_else(|_| panic!("{}: 同端口 WS 登录超时（{ws_path}）", case.name))
+            .unwrap_or_else(|e| panic!("{}: 同端口 WS 登录失败（{ws_path}）：{e:#}", case.name));
+        assert!(
+            !ws_run.is_empty(),
+            "{}: 同主端口上的旧 WebSocket 传输必须继续可用",
+            case.name
+        );
 
         if case.http_mux {
             // 普通 HTTP 继续进 vhost（空路由表 ⇒ 404），包括自定义升级路径的
