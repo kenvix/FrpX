@@ -179,39 +179,83 @@ pub struct Joined {
     generation: u64,
 }
 
+/// 从 `[vnet]` 解析出来、已经过校验的服务端 VirtualNet 参数。
+struct VnetSettings {
+    subnet: Subnet,
+    gateway: Ipv4Addr,
+    /// 用户写的原始网段字符串（trim 后），只用于日志与错误文案。
+    subnet_raw: String,
+}
+
+/// 服务端 `[vnet]` 配置的**唯一**校验入口。
+///
+/// `VnetHub::from_config`（真正启动）与 [`validate_config`]（`--check` 预检）
+/// 都走这里，所以缺 subnet、subnet 非法/太小、gateway 非法/不在网段、MTU 越界
+/// 这几类错误在两个入口必然给出完全相同的结果与文案，不会一边放行一边拒绝。
+///
+/// 调用方负责先判断 `vnet_listen_port()`：没启用 VirtualNet 时启动根本不会
+/// 读 `[vnet]`，预检也不该拿一段未启用的配置误报。
+fn parse_config(cfg: &ServerConfig) -> Result<VnetSettings> {
+    let subnet_s = cfg.vnet.subnet.trim();
+    if subnet_s.is_empty() {
+        anyhow::bail!(
+            "启用了 vnet_port 就必须配 [vnet] subnet（形如 subnet = \"100.64.0.0/24\"）——\
+             地址池没法凭空猜"
+        );
+    }
+    let subnet = Subnet::parse(subnet_s)?;
+    if subnet.size() < 4 {
+        anyhow::bail!("[vnet] subnet 太小（{subnet_s}），至少要能放下网关和几个客户端");
+    }
+    let gateway = if cfg.vnet.gateway.trim().is_empty() {
+        // 网关默认取网段里第一个可用地址
+        subnet
+            .nth(1)
+            .ok_or_else(|| anyhow::anyhow!("网段 {subnet_s} 里取不出网关地址"))?
+    } else {
+        let bare = cfg.vnet.gateway.split('/').next().unwrap_or("").trim();
+        let gw: Ipv4Addr = bare
+            .parse()
+            .with_context(|| format!("[vnet] gateway 非法：{}", cfg.vnet.gateway))?;
+        if !subnet.contains(gw) {
+            anyhow::bail!("[vnet] gateway {gw} 不在网段 {subnet_s} 里");
+        }
+        gw
+    };
+    // 与 `VirtualNetConfig::validate` 的 MTU 范围同口径。早先 `from_config`
+    // 漏了这一项，会接受 mtu=0 或超大值并原样下发给客户端。
+    if cfg.vnet.mtu < 576 || cfg.vnet.mtu > 65535 {
+        anyhow::bail!("[vnet] mtu 应在 576..=65535，收到 {}", cfg.vnet.mtu);
+    }
+    Ok(VnetSettings {
+        subnet,
+        gateway,
+        subnet_raw: subnet_s.to_string(),
+    })
+}
+
+/// `--check` 预检入口：与启动路径的 [`VnetHub::from_config`] 共用 [`parse_config`]，
+/// 保证预检放行的 `[vnet]` 配置在启动时也不会被拒绝（反之亦然）。
+///
+/// 只在 `cfg.vnet_listen_port().is_some()` 时调用；未启用 VirtualNet 时
+/// 启动完全不看 `[vnet]`。
+pub fn validate_config(cfg: &ServerConfig) -> Result<()> {
+    let _ = parse_config(cfg)?;
+    Ok(())
+}
+
 impl VnetHub {
     /// 从服务端配置构造。**配置写错就在启动时报错**，而不是等第一个客户端连上来。
     pub fn from_config(cfg: &ServerConfig) -> Result<Self> {
-        let subnet_s = cfg.vnet.subnet.trim();
-        if subnet_s.is_empty() {
-            anyhow::bail!(
-                "启用了 vnet_port 就必须配 [vnet] subnet（形如 subnet = \"100.64.0.0/24\"）——\
-                 地址池没法凭空猜"
-            );
-        }
-        let subnet = Subnet::parse(subnet_s)?;
-        if subnet.size() < 4 {
-            anyhow::bail!("[vnet] subnet 太小（{subnet_s}），至少要能放下网关和几个客户端");
-        }
-        let gateway = if cfg.vnet.gateway.trim().is_empty() {
-            // 网关默认取网段里第一个可用地址
-            subnet
-                .nth(1)
-                .ok_or_else(|| anyhow::anyhow!("网段 {subnet_s} 里取不出网关地址"))?
-        } else {
-            let bare = cfg.vnet.gateway.split('/').next().unwrap_or("").trim();
-            let gw: Ipv4Addr = bare
-                .parse()
-                .with_context(|| format!("[vnet] gateway 非法：{}", cfg.vnet.gateway))?;
-            if !subnet.contains(gw) {
-                anyhow::bail!("[vnet] gateway {gw} 不在网段 {subnet_s} 里");
-            }
-            gw
-        };
+        let VnetSettings {
+            subnet,
+            gateway,
+            subnet_raw,
+        } = parse_config(cfg)?;
 
         info!(
             network = %cfg.vnet.network,
-            subnet = %subnet_s,
+            subnet = %subnet_raw,
             %gateway,
             mtu = cfg.vnet.mtu,
             "VirtualNet 已启用"

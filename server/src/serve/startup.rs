@@ -202,6 +202,19 @@ pub fn preflight(cfg: &ServerConfig) -> Result<()> {
     if cfg.metrics_server.is_enabled() {
         let _ = https_tls_acceptor(&cfg.metrics_server.tls, "加载 metricsServer HTTPS 证书失败")?;
     }
+    // VirtualNet：`--check` 必须和启动一样校验 `[vnet]`（subnet / gateway / mtu）。
+    // 只在 `vnet_port` 或 `[vnet] serverPort` 真正启用时校验 —— 没启用时启动
+    // 根本不调用 `VnetHub::from_config`，预检也不能反过来误报。
+    #[cfg(feature = "vnet")]
+    if cfg.vnet_listen_port().is_some() {
+        crate::vnet::validate_config(cfg)?;
+    }
+    // 没编 vnet feature 时，配置里启用了 vnet 端口必须在启动/`--check` 阶段
+    // 与启动路径一样明确拒绝，不能给出一份启动必然失败的绿灯。
+    #[cfg(not(feature = "vnet"))]
+    if cfg.vnet_listen_port().is_some() {
+        anyhow::bail!("本产物未编译 VirtualNet 支持（vnet feature），请换用带 vnet 的构建");
+    }
     #[cfg(feature = "ssh_gateway")]
     crate::ssh_gateway::validate_config(cfg)?;
     // 没编 ssh_gateway 时，配置里打开了它就必须在启动/--check 阶段明确拒绝，
@@ -2050,5 +2063,129 @@ mod tests {
             check_msg, startup_msg,
             "预检与启动必须对同一份坏证书给出同一条错误"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // Round 21：`--check`（preflight）必须与启动同口径校验 VirtualNet
+    // -----------------------------------------------------------------------
+
+    fn vnet_cfg(subnet: &str, gateway: &str, mtu: u32) -> ServerConfig {
+        ServerConfig {
+            bind_addr: "127.0.0.1".into(),
+            vnet_port: Some(17020),
+            vnet: nfrp_common::vnet::VirtualNetConfig {
+                subnet: subnet.into(),
+                gateway: gateway.into(),
+                mtu,
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    /// Round 21 回归：`VnetHub::from_config`（真正启动）拒绝的 `[vnet]` 配置，
+    /// `--check`（`preflight`）必须同样拒绝，并给出完全相同的错误。原先
+    /// preflight 根本不调用 `[vnet]` 校验：缺 subnet / 网关不在网段都拿绿灯，
+    /// 启动却在 bind 控制端口之后 exit 1。
+    #[cfg(feature = "vnet")]
+    #[tokio::test]
+    async fn vnet_preflight_error_matches_startup() {
+        let cases = [
+            ("缺 [vnet] subnet", String::new(), String::new(), 1400),
+            ("subnet 非法", "not-a-subnet".into(), String::new(), 1400),
+            ("subnet 太小", "100.64.0.0/31".into(), String::new(), 1400),
+            (
+                "gateway 非法",
+                "100.64.0.0/24".into(),
+                "not-an-ip".into(),
+                1400,
+            ),
+            (
+                "gateway 不在网段",
+                "100.64.0.0/24".into(),
+                "192.168.1.1".into(),
+                1400,
+            ),
+            ("mtu 太小", "100.64.0.0/24".into(), String::new(), 575),
+            ("mtu 太大", "100.64.0.0/24".into(), String::new(), 65536),
+        ];
+        for (name, subnet, gateway, mtu) in cases {
+            let cfg = vnet_cfg(&subnet, &gateway, mtu);
+            let check_err = preflight(&cfg).expect_err(name);
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let startup_err = tokio::time::timeout(
+                Duration::from_secs(5),
+                serve_on(listener, Arc::new(cfg), Arc::new(Registry::unlimited())),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("{name}: 坏 vnet 配置时启动必须立即失败，而不是挂起"))
+            .expect_err(name);
+            assert_eq!(
+                format!("{check_err:#}"),
+                format!("{startup_err:#}"),
+                "{name}: --check 与启动必须给出同一条错误"
+            );
+        }
+    }
+
+    /// Round 21：合法 `[vnet]`（含默认网关与带前缀的网关写法）必须能通过
+    /// `--check`，并且启动路径的同一个构造函数也接受它。
+    #[cfg(feature = "vnet")]
+    #[test]
+    fn preflight_accepts_valid_vnet_config() {
+        for (subnet, gateway) in [
+            ("100.64.0.0/24", ""),
+            ("100.64.0.0/24", "100.64.0.1"),
+            (" 100.64.0.0/24 ", " 100.64.0.1/24 "),
+        ] {
+            let cfg = vnet_cfg(subnet, gateway, 1400);
+            preflight(&cfg).unwrap_or_else(|e| panic!("合法 vnet 配置应通过 --check: {e:#}"));
+            crate::vnet::VnetHub::from_config(&cfg).expect("合法 vnet 配置应能构造 hub");
+        }
+
+        // 网关也可以显式落在网段内的非 .1 地址。
+        let cfg = vnet_cfg("10.10.0.0/24", "10.10.0.254", 1300);
+        preflight(&cfg).expect("网段内的合法 gateway 应通过 --check");
+    }
+
+    /// 没有启用 vnet 端口时，启动完全不读 `[vnet]`；`--check` 也不能因为
+    /// 一段未启用的坏 `[vnet]` 误报。`[vnet] serverPort` 别名会启用 vnet，
+    /// 校验必须跟上；`vnet_port = 0` 与启动一致，等价于未启用。
+    #[cfg(feature = "vnet")]
+    #[test]
+    fn preflight_skips_vnet_validation_when_disabled() {
+        let mut cfg = vnet_cfg("not-a-subnet", "192.168.1.1", 0);
+        cfg.vnet_port = None;
+        cfg.vnet.server_port = 0;
+        preflight(&cfg).expect("未启用 vnet 时坏 [vnet] 不应拦住 --check");
+
+        cfg.vnet.server_port = 17021;
+        let err =
+            preflight(&cfg).expect_err("serverPort 启用了 vnet，坏 subnet 必须被 --check 拒绝");
+        assert!(
+            format!("{err:#}").contains("虚拟网段地址非法"),
+            "应报 subnet 解析错误：{err:#}"
+        );
+
+        cfg.vnet.server_port = 0;
+        cfg.vnet_port = Some(0);
+        preflight(&cfg).expect("vnet_port = 0 等价于未启用，不应校验 [vnet]");
+    }
+
+    /// 未编译 `vnet` feature 时，启动会在启用 vnet 端口时明确拒绝；
+    /// `--check` 必须同样拒绝，不能给出一份必然启动失败的绿灯。
+    #[cfg(not(feature = "vnet"))]
+    #[test]
+    fn preflight_rejects_vnet_port_without_vnet_feature() {
+        let cfg = vnet_cfg("100.64.0.0/24", "", 1400);
+        let err = preflight(&cfg).expect_err("未编译 vnet feature 时启用 vnet_port 必须被拒绝");
+        assert!(
+            format!("{err:#}").contains("未编译 VirtualNet 支持"),
+            "应说明产物没编 vnet feature：{err:#}"
+        );
+
+        let mut disabled = cfg;
+        disabled.vnet_port = None;
+        preflight(&disabled).expect("未启用 vnet 端口时应放行");
     }
 }
