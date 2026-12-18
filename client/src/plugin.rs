@@ -1173,7 +1173,8 @@ mod tests {
 
     #[test]
     fn static_file_blocks_path_traversal() {
-        let dir = std::env::temp_dir().join("nfrp_plugin_test");
+        // 带 pid：并行跑多份 cargo test 时不会互相删掉对方的临时目录。
+        let dir = std::env::temp_dir().join(format!("nfrp_plugin_test-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("sub")).unwrap();
         std::fs::write(dir.join("ok.txt"), b"hello").unwrap();
         std::fs::write(dir.join("sub/deep.txt"), b"deep").unwrap();
@@ -1237,7 +1238,7 @@ mod tests {
     /// 3. **`../` 的既有防护不受影响**。
     #[test]
     fn static_file_rejects_ntfs_ads() {
-        let dir = std::env::temp_dir().join("nfrp_plugin_ads_test");
+        let dir = std::env::temp_dir().join(format!("nfrp_plugin_ads_test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("data.txt"), b"INSIDE").unwrap();
 
@@ -1281,7 +1282,7 @@ mod tests {
 
     #[test]
     fn request_with_query_string_still_finds_the_file() {
-        let dir = std::env::temp_dir().join("nfrp_plugin_q");
+        let dir = std::env::temp_dir().join(format!("nfrp_plugin_q-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("a.txt"), b"x").unwrap();
         let (st, _, _) = static_file::build_response(&dir, "", "/a.txt?v=1");

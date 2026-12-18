@@ -12,6 +12,41 @@ use nfrp_common::frp::msg::NewProxy;
 /// 测试里统一用的 `user`（真实场景就是 Lolia 那份配置里的 `user = '2569'`）。
 pub(crate) const USER: &str = "alice";
 
+/// 把整个测试进程共享的 NLink 单例固定成「开启 + 续传」。
+///
+/// `crate::nlink::install` 背后是进程级 `OnceLock`：同一测试进程里第一个调用
+/// `run_session` 的用例决定了所有用例共享的 NLink 能力（`enable` / `resume` /
+/// features）。原先只能靠 libtest 按名字顺序先跑开了 `resume` 的用例；并行负载下
+/// 只要某个只开 `enable = true` 的 round18/19/21 用例先跑到 `install`，单例就
+/// 永久没有 `CAP_RESUME` —— 7 个 session 对账用例和 3 个 web 用例会一起等不到
+/// `ResumeCommit`（在旧的 10 秒上限处失败），重跑又可能恰好正常。
+///
+/// 所有真正启动 `run_session` 的用例在开会话前先调用本函数，固定以
+/// `enable = true` + `resume = true` 安装单例。需要「本次不是续传会话」语义的
+/// 用例仍由假服务端回 `ResumeResp(ok = false)` 表达（客户端的 `resumed` 为
+/// false）；它们只会在注册结束后按协议多发出一帧对账用的 `ResumeCommit`，假
+/// 服务端都忽略 NLink 帧或显式接受它，不会改变断言。
+pub(crate) fn install_test_nlink() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let mut cfg = nfrp_common::config::ClientConfig::default();
+        cfg.nlink.enable = true;
+        cfg.nlink.resume = true;
+        let _ = crate::nlink::install(&cfg);
+    });
+    let nlink = crate::nlink::current();
+    assert!(
+        nlink.enabled
+            && nlink.resume
+            && nlink
+                .features
+                .active()
+                .contains(nfrp_common::nlink::CAP_RESUME),
+        "NLink 测试单例必须已按 enable=true + resume=true 安装；\
+         不要在调用 install_test_nlink() 之前直接运行 run_session / nlink::install"
+    );
+}
+
 /// 一个所有字段都填满独特值的 tcp 代理配置。
 pub(crate) fn full_tcp_config() -> ProxyConfig {
     ProxyConfig {

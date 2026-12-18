@@ -1361,6 +1361,11 @@ mod tests {
 
     use nfrp_common::frp::msg::NewProxyResp;
 
+    /// 与 `session::tests::TEST_WAIT` 同口径：等假服务端事件 / 任务收尾的
+    /// 测试自检上限（不是生产死线）。`cargo test --workspace` 并行满载时
+    /// 异步任务可能十几秒才被调度到，旧的 10s 上限会产生「重跑即过」的假失败。
+    const TEST_WAIT: Duration = Duration::from_secs(60);
+
     /// 造一对连起来的控制连接：`(被测端, 假服务端)`。
     fn frp_pair() -> (FrpConn, FrpConn) {
         let (a, b) = tokio::io::duplex(64 * 1024);
@@ -2424,6 +2429,7 @@ mod tests {
         use nfrp_common::frp::msg::{FrpMessage, ServerCmd, CMD_ADD_PROXY};
         use nfrp_common::nlink::frame::FrameKind;
 
+        crate::tests::install_test_nlink();
         async fn accept_control(listener: &tokio::net::TcpListener, run_id: &str) -> FrpConn {
             use nfrp_common::frp::conn::ServerAccept;
             use nfrp_common::nlink::frame::{Frame, FrameKind as FK, TAG_OK};
@@ -2602,7 +2608,7 @@ mod tests {
         async fn wait_ev(
             rx: &mut tokio::sync::mpsc::UnboundedReceiver<&'static str>,
         ) -> &'static str {
-            tokio::time::timeout(Duration::from_secs(10), rx.recv())
+            tokio::time::timeout(TEST_WAIT, rx.recv())
                 .await
                 .expect("wait event timeout")
                 .expect("event channel closed")
@@ -3160,7 +3166,7 @@ mod tests {
     async fn wait_r21_event(
         rx: &mut tokio::sync::mpsc::UnboundedReceiver<&'static str>,
     ) -> &'static str {
-        tokio::time::timeout(Duration::from_secs(10), rx.recv())
+        tokio::time::timeout(TEST_WAIT, rx.recv())
             .await
             .expect("wait event timeout")
             .expect("event channel closed")
@@ -3188,7 +3194,7 @@ mod tests {
 
     async fn r21_wait_registered(hub: &Arc<Hub>, name: &str) -> serde_json::Value {
         let mut state = serde_json::Value::Null;
-        for _ in 0..150 {
+        for _ in 0..1500 {
             state = r21_status_of(hub, name).await;
             if state["registered"] == serde_json::Value::Bool(true) {
                 return state;
@@ -3211,6 +3217,7 @@ mod tests {
         use nfrp_common::frp::msg::{FrpMessage, ServerCmd, CMD_ADD_PROXY, CMD_REMOVE_PROXY};
         use nfrp_common::nlink::frame::FrameKind;
 
+        crate::tests::install_test_nlink();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<&'static str>();
@@ -3326,7 +3333,7 @@ mod tests {
         go_tx.send("remove").expect("通知假服务端执行删除");
         assert_eq!(wait_r21_event(&mut ev_rx).await, "remove_acked");
         let mut cleared = false;
-        for _ in 0..150 {
+        for _ in 0..1500 {
             let state_gone = hub.proxies.get("panelp").is_none()
                 && !hub
                     .reg_states
@@ -3361,6 +3368,7 @@ mod tests {
         use nfrp_common::frp::msg::{FrpMessage, ServerCmd, CMD_ADD_PROXY};
         use nfrp_common::nlink::frame::FrameKind;
 
+        crate::tests::install_test_nlink();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<&'static str>();

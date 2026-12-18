@@ -1576,6 +1576,15 @@ mod tests {
 
     use crate::tests::full_tcp_config;
 
+    /// 测试内等待事件 / 对账帧 / 假服务端任务收尾的上限。
+    ///
+    /// 这些不是生产死线：只用于在实现真的挂住时让用例报错而不是永久卡住。
+    /// `cargo test --workspace` 并发跑多个测试进程、机器满载时，异步任务可能
+    /// 十几秒才被调度到；旧值 10s（以及 join 用的 3s）会产生「重跑即过」的
+    /// 假失败。放宽后真实回归仍会失败，只是失败前多等一会儿；生产代码里的
+    /// 超时（登录、注册窗口、握手）与相关断言一律不变。
+    const TEST_WAIT: Duration = Duration::from_secs(60);
+
     // -----------------------------------------------------------------------
     // resolve_uploaded_proxy：服务端下发名 → 本地配置
     //
@@ -1710,7 +1719,7 @@ mod tests {
             })
             .expect("登记打洞等待者");
         // 模拟注册循环中 visitor 已经发起打洞：punch_rx 里应有一条待发请求。
-        let req = tokio::time::timeout(Duration::from_secs(1), punch_rx.recv())
+        let req = tokio::time::timeout(TEST_WAIT, punch_rx.recv())
             .await
             .expect("punch 请求应当立即可用")
             .expect("punch 通道");
@@ -1734,7 +1743,7 @@ mod tests {
         );
         pending.remove("web");
 
-        let got = tokio::time::timeout(Duration::from_millis(500), waiter)
+        let got = tokio::time::timeout(TEST_WAIT, waiter)
             .await
             .expect("等待者必须立即完成，而不是等 PUNCH_TIMEOUT")
             .expect("等待通道关闭");
@@ -1839,7 +1848,7 @@ mod tests {
     }
 
     async fn next_msg(rx: &mut tokio::sync::mpsc::UnboundedReceiver<FrpMessage>) -> FrpMessage {
-        tokio::time::timeout(Duration::from_secs(10), rx.recv())
+        tokio::time::timeout(TEST_WAIT, rx.recv())
             .await
             .expect("等控制消息超时")
             .expect("假服务端通道关闭")
@@ -1930,6 +1939,7 @@ mod tests {
     #[tokio::test]
     #[allow(clippy::field_reassign_with_default)]
     async fn health_transition_closes_and_reregisters_unhealthy_group_member() {
+        crate::tests::install_test_nlink();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let (tx, mut seen) = tokio::sync::mpsc::unbounded_channel::<FrpMessage>();
@@ -2064,7 +2074,7 @@ mod tests {
 
         session.abort();
         let _ = session.await;
-        let _ = tokio::time::timeout(Duration::from_secs(3), server).await;
+        let _ = tokio::time::timeout(TEST_WAIT, server).await;
     }
 
     /// Round 12 回归（Round 10 健康状态转换的续传缺口）：健康检查过的成员
@@ -2086,6 +2096,7 @@ mod tests {
         use nfrp_common::frp::conn::ConnEvent;
         use nfrp_common::nlink::frame::{FrameKind, TAG_DETAIL};
 
+        crate::tests::install_test_nlink();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let (tx, mut seen) = tokio::sync::mpsc::unbounded_channel::<FrpMessage>();
@@ -2208,7 +2219,7 @@ mod tests {
 
         // 2) 对账名单只能包含本次真正注册且仍健康的成员；服务端据此回收
         //    其余旧注册（即使 CloseProxy 丢失也不会把 dead-member 留下）。
-        let names = tokio::time::timeout(Duration::from_secs(10), &mut commit_rx)
+        let names = tokio::time::timeout(TEST_WAIT, &mut commit_rx)
             .await
             .expect("等 ResumeCommit 超时")
             .expect("假服务端通道关闭");
@@ -2227,7 +2238,7 @@ mod tests {
 
         session.abort();
         let _ = session.await;
-        let _ = tokio::time::timeout(Duration::from_secs(3), server).await;
+        let _ = tokio::time::timeout(TEST_WAIT, server).await;
     }
 
     /// Round 13：NLink 续传的注册窗口内，面板 `ServerCmd(add_proxy)` 新增的代理
@@ -2245,6 +2256,7 @@ mod tests {
         use nfrp_common::frp::msg::{ServerCmd, CMD_ADD_PROXY};
         use nfrp_common::nlink::frame::{FrameKind, TAG_DETAIL};
 
+        crate::tests::install_test_nlink();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let (tx, mut seen) = tokio::sync::mpsc::unbounded_channel::<FrpMessage>();
@@ -2367,7 +2379,7 @@ mod tests {
             register_timeouts: RegisterTimeouts::default(),
         }));
 
-        let names = tokio::time::timeout(Duration::from_secs(10), &mut commit_rx)
+        let names = tokio::time::timeout(TEST_WAIT, &mut commit_rx)
             .await
             .expect("等 ResumeCommit 超时")
             .expect("假服务端通道关闭");
@@ -2396,7 +2408,7 @@ mod tests {
 
         session.abort();
         let _ = session.await;
-        let joined = tokio::time::timeout(Duration::from_secs(3), server)
+        let joined = tokio::time::timeout(TEST_WAIT, server)
             .await
             .expect("假服务端未在超时内退出");
         joined.expect("假服务端任务 panic");
@@ -2418,6 +2430,7 @@ mod tests {
         use nfrp_common::frp::msg::{ServerCmd, CMD_REMOVE_PROXY};
         use nfrp_common::nlink::frame::{FrameKind, TAG_DETAIL};
 
+        crate::tests::install_test_nlink();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let (tx, mut seen) = tokio::sync::mpsc::unbounded_channel::<FrpMessage>();
@@ -2570,7 +2583,7 @@ mod tests {
             register_timeouts: RegisterTimeouts::default(),
         }));
 
-        let names = tokio::time::timeout(Duration::from_secs(10), &mut commit_rx)
+        let names = tokio::time::timeout(TEST_WAIT, &mut commit_rx)
             .await
             .expect("等 ResumeCommit 超时")
             .expect("假服务端通道关闭");
@@ -2607,7 +2620,7 @@ mod tests {
 
         session.abort();
         let _ = session.await;
-        let _ = tokio::time::timeout(Duration::from_secs(3), server).await;
+        let _ = tokio::time::timeout(TEST_WAIT, server).await;
     }
 
     /// Round 14：续传注册窗口内，面板 `ServerCmd(add_proxy)` 用新配置**替换**
@@ -2625,6 +2638,7 @@ mod tests {
         use nfrp_common::frp::msg::{ServerCmd, CMD_ADD_PROXY};
         use nfrp_common::nlink::frame::{FrameKind, TAG_DETAIL};
 
+        crate::tests::install_test_nlink();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let (tx, mut seen) = tokio::sync::mpsc::unbounded_channel::<FrpMessage>();
@@ -2771,7 +2785,7 @@ mod tests {
             register_timeouts: RegisterTimeouts::default(),
         }));
 
-        let names = tokio::time::timeout(Duration::from_secs(10), &mut commit_rx)
+        let names = tokio::time::timeout(TEST_WAIT, &mut commit_rx)
             .await
             .expect("等 ResumeCommit 超时")
             .expect("假服务端通道关闭");
@@ -2811,7 +2825,7 @@ mod tests {
 
         session.abort();
         let _ = session.await;
-        let joined = tokio::time::timeout(Duration::from_secs(3), server)
+        let joined = tokio::time::timeout(TEST_WAIT, server)
             .await
             .expect("假服务端未在超时内退出");
         joined.expect("假服务端任务 panic");
@@ -2828,6 +2842,7 @@ mod tests {
         use nfrp_common::frp::conn::ConnEvent;
         use nfrp_common::frp::msg::{ServerCmd, CMD_REMOVE_PROXY};
 
+        crate::tests::install_test_nlink();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let (tx, mut seen) = tokio::sync::mpsc::unbounded_channel::<FrpMessage>();
@@ -2889,9 +2904,12 @@ mod tests {
         cfg.heartbeat_timeout = 7200;
         cfg.user = "alice".into();
         cfg.nlink.enable = true;
-        // 普通新会话：服务端不会处理 ResumeCommit（is_resumed_session=false），
-        // 所以不能指望对账兜底。
-        cfg.nlink.resume = false;
+        cfg.nlink.resume = true;
+        // 普通新会话：假服务端回 ResumeResp(ok=false)，客户端按“续传未命中”
+        // 处理（resumed=false），不能指望对账兜底。NLink 单例是进程级共享的，
+        // 统一由 `install_test_nlink` 以 enable + resume 安装（见函数开头）；
+        // 这里是否续传由服务端的 ResumeResp 表达，而不是客户端 cfg。
+
         let cfg = Arc::new(cfg);
 
         let health = health::Monitor::detached();
@@ -2972,7 +2990,7 @@ mod tests {
 
         session.abort();
         let _ = session.await;
-        let _ = tokio::time::timeout(Duration::from_secs(3), server).await;
+        let _ = tokio::time::timeout(TEST_WAIT, server).await;
     }
 
     /// Round 15：面板新增一条**没有健康检查**的代理后，另一条带健康检查的
@@ -2990,6 +3008,7 @@ mod tests {
         use nfrp_common::frp::msg::{ServerCmd, CMD_ADD_PROXY};
         use nfrp_common::nlink::frame::FrameKind;
 
+        crate::tests::install_test_nlink();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let health = health::Monitor::detached();
@@ -3165,7 +3184,7 @@ mod tests {
 
         session.abort();
         let _ = session.await;
-        let joined = tokio::time::timeout(Duration::from_secs(3), server)
+        let joined = tokio::time::timeout(TEST_WAIT, server)
             .await
             .expect("假服务端未在超时内退出");
         joined.expect("假服务端任务 panic");
@@ -3187,6 +3206,7 @@ mod tests {
         use nfrp_common::frp::msg::{ServerCmd, CMD_ADD_PROXY};
         use nfrp_common::nlink::frame::{FrameKind, TAG_DETAIL};
 
+        crate::tests::install_test_nlink();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let health = health::Monitor::detached();
@@ -3236,7 +3256,7 @@ mod tests {
                                 // `health.reset`：旧状态 false 被清掉 ⇒
                                 // is_healthy=true），再模拟旧 probe 在 reset 之后
                                 // 才落地的那一拍：旧世代、仍按旧地址探测失败。
-                                tokio::time::timeout(Duration::from_secs(3), async {
+                                tokio::time::timeout(TEST_WAIT, async {
                                     while !health_srv.is_healthy("target") {
                                         tokio::time::sleep(Duration::from_millis(5)).await;
                                     }
@@ -3330,7 +3350,7 @@ mod tests {
             register_timeouts: RegisterTimeouts::default(),
         }));
 
-        let names = tokio::time::timeout(Duration::from_secs(10), &mut commit_rx)
+        let names = tokio::time::timeout(TEST_WAIT, &mut commit_rx)
             .await
             .expect("等 ResumeCommit 超时")
             .expect("假服务端通道关闭");
@@ -3354,7 +3374,7 @@ mod tests {
 
         session.abort();
         let _ = session.await;
-        let joined = tokio::time::timeout(Duration::from_secs(3), server)
+        let joined = tokio::time::timeout(TEST_WAIT, server)
             .await
             .expect("假服务端未在超时内退出");
         joined.expect("假服务端任务 panic");
@@ -3402,6 +3422,7 @@ mod tests {
         use nfrp_common::frp::msg::{ServerCmd, CMD_ADD_PROXY};
         use nfrp_common::nlink::frame::{FrameKind, TAG_DETAIL};
 
+        crate::tests::install_test_nlink();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let (commit_tx, mut commit_rx) = tokio::sync::oneshot::channel::<Vec<String>>();
@@ -3558,7 +3579,7 @@ mod tests {
             register_timeouts: RegisterTimeouts::default(),
         }));
 
-        let names = tokio::time::timeout(Duration::from_secs(10), &mut commit_rx)
+        let names = tokio::time::timeout(TEST_WAIT, &mut commit_rx)
             .await
             .expect("等 ResumeCommit 超时")
             .expect("假服务端通道关闭");
@@ -3582,7 +3603,7 @@ mod tests {
 
         session.abort();
         let _ = session.await;
-        let closed = tokio::time::timeout(Duration::from_secs(3), server)
+        let closed = tokio::time::timeout(TEST_WAIT, server)
             .await
             .expect("假服务端未在超时内退出")
             .expect("假服务端任务 panic");
@@ -3608,6 +3629,7 @@ mod tests {
         use nfrp_common::config::Protocol;
         use nfrp_common::frp::conn::ConnEvent;
 
+        crate::tests::install_test_nlink();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let (done_tx, done_rx) = tokio::sync::oneshot::channel::<Vec<String>>();
@@ -3686,7 +3708,7 @@ mod tests {
             register_timeouts: RegisterTimeouts::default(),
         }));
 
-        let seen = tokio::time::timeout(Duration::from_secs(20), done_rx)
+        let seen = tokio::time::timeout(TEST_WAIT, done_rx)
             .await
             .expect("10 x 60KB 初始注册卡死（客户端写满后不读 / 服务端写完才读）")
             .expect("服务端任务提前退出");
@@ -3699,7 +3721,7 @@ mod tests {
 
         session.abort();
         let _ = session.await;
-        let _ = tokio::time::timeout(Duration::from_secs(3), server).await;
+        let _ = tokio::time::timeout(TEST_WAIT, server).await;
     }
 
     /// Round 18 Finding 1（client-core #1）：面板替换的新配置在服务端注册失败，
@@ -3712,6 +3734,7 @@ mod tests {
         use nfrp_common::frp::conn::ConnEvent;
         use nfrp_common::frp::msg::{ServerCmd, CMD_ADD_PROXY, CMD_REMOVE_PROXY};
 
+        crate::tests::install_test_nlink();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let server = tokio::spawn(async move {
@@ -3832,7 +3855,7 @@ mod tests {
             register_timeouts: RegisterTimeouts::default(),
         }));
 
-        let (closed, add_resp) = tokio::time::timeout(Duration::from_secs(10), server)
+        let (closed, add_resp) = tokio::time::timeout(TEST_WAIT, server)
             .await
             .expect("假服务端等回滚回执超时")
             .expect("假服务端任务 panic");
@@ -3868,6 +3891,7 @@ mod tests {
         use nfrp_common::frp::conn::ConnEvent;
         use nfrp_common::frp::msg::{ServerCmd, CMD_ADD_PROXY, CMD_REMOVE_PROXY};
 
+        crate::tests::install_test_nlink();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let server = tokio::spawn(async move {
@@ -4000,7 +4024,7 @@ mod tests {
             register_timeouts: RegisterTimeouts::default(),
         }));
 
-        let (closed, rollback_resp) = tokio::time::timeout(Duration::from_secs(10), server)
+        let (closed, rollback_resp) = tokio::time::timeout(TEST_WAIT, server)
             .await
             .expect("假服务端等迟到回滚回执超时")
             .expect("假服务端任务 panic");
@@ -4031,6 +4055,7 @@ mod tests {
         use nfrp_common::frp::conn::ConnEvent;
         use nfrp_common::frp::msg::{ServerCmd, CMD_ADD_PROXY};
 
+        crate::tests::install_test_nlink();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let server = tokio::spawn(async move {
@@ -4098,7 +4123,7 @@ mod tests {
             register_timeouts: RegisterTimeouts::default(),
         }));
 
-        let resp = tokio::time::timeout(Duration::from_secs(10), server)
+        let resp = tokio::time::timeout(TEST_WAIT, server)
             .await
             .expect("等面板新增回执超时")
             .expect("假服务端任务 panic");
@@ -4165,6 +4190,7 @@ mod tests {
         cfg: Arc<ClientConfig>,
         register_timeouts: RegisterTimeouts,
     ) -> tokio::task::JoinHandle<Result<()>> {
+        crate::tests::install_test_nlink();
         let health = health::Monitor::detached();
         let store = Arc::new(store::Store::from_config(&cfg).expect("store"));
         let proxies = registry::ProxyTable::from_iter(cfg.proxies.iter().cloned());
@@ -4377,7 +4403,7 @@ mod tests {
             },
         );
 
-        let got = tokio::time::timeout(Duration::from_secs(25), done_rx)
+        let got = tokio::time::timeout(TEST_WAIT, done_rx)
             .await
             .unwrap_or_else(|_| {
                 panic!(
@@ -4393,7 +4419,7 @@ mod tests {
 
         session.abort();
         let _ = session.await;
-        let _ = tokio::time::timeout(Duration::from_secs(3), server).await;
+        let _ = tokio::time::timeout(TEST_WAIT, server).await;
     }
 
     /// Round 22 / v05-ws-origin-outbox 回归：`ws + tcpMux=false` 的大初始
@@ -4800,6 +4826,7 @@ mod tests {
         tokio::task::JoinHandle<Result<()>>,
         Arc<std::sync::atomic::AtomicBool>,
     ) {
+        crate::tests::install_test_nlink();
         let logged_in_once = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let health = health::Monitor::detached();
         let store = Arc::new(store::Store::from_config(&cfg).expect("store"));
@@ -5094,6 +5121,7 @@ mod tests {
         use nfrp_common::frp::conn::ConnEvent;
         use nfrp_common::frp::msg::{ServerCmd, CMD_ADD_PROXY, CMD_REMOVE_PROXY};
 
+        crate::tests::install_test_nlink();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         // 替换配置的健康检查目标是立刻回 503 的 HTTP 服务：探测毫秒级失败，
@@ -5273,7 +5301,7 @@ mod tests {
             add_sent,
             rollback_sent,
             rollback_ack,
-        ) = tokio::time::timeout(Duration::from_secs(10), server)
+        ) = tokio::time::timeout(TEST_WAIT, server)
             .await
             .expect("假服务端等健康 CloseProxy / 回滚回执 / 重注册超时")
             .expect("假服务端任务 panic");

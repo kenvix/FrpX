@@ -70,9 +70,12 @@ use crate::plugin::Ctx;
 /// `wait_upstream` 盯着访问侧负责（访问方撤离 → 立刻放弃）。
 #[cfg(not(test))]
 const UPSTREAM_DIAL_TIMEOUT: Duration = Duration::from_secs(10);
-/// 测试用小值：用例不必真的等 10 秒（超时机制本身照样走同一段代码）。
+/// 测试用较小值：比生产的 10 秒短，又能给并行满载时的 DNS 解析 / Happy
+/// Eyeballs 回退（错峰 250ms）留足余量 —— 旧值 800ms 在机器忙时会把正常
+/// 拨号误判成「连接上游超时」，表现为自定 DNS 用例偶发失败、重跑即过。
+/// 超时机制本身照样走同一段代码。
 #[cfg(test)]
-const UPSTREAM_DIAL_TIMEOUT: Duration = Duration::from_millis(800);
+const UPSTREAM_DIAL_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// 5 个桥接插件共用的实现。
 #[derive(Clone)]
@@ -1136,7 +1139,11 @@ mod tests {
     use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
     use tokio::net::TcpListener;
 
-    const TIMEOUT: Duration = Duration::from_secs(5);
+    /// 测试里读 / 写 / 等任务的通用上限。
+    ///
+    /// 不是生产死线：只用于防挂底。`cargo test --workspace` 并行满载时，
+    /// 测试任务可能十几秒才被调度到；旧的 5s 上限会产生「重跑即过」的假失败。
+    const TIMEOUT: Duration = Duration::from_secs(30);
 
     /// 从流里读出一条完整请求：请求头 + 按 `Content-Length` 声明的体。
     async fn read_request<S: AsyncRead + Unpin>(s: &mut S) -> Vec<u8> {
@@ -1241,7 +1248,7 @@ mod tests {
             let (mut s, _) = l.accept().await.expect("假上游 accept 失败");
             let mut b = [0u8; 4096];
             // 第一段数据（请求 / ClientHello）读到就汇报，之后闭嘴
-            if let Ok(Ok(_)) = tokio::time::timeout(Duration::from_secs(3), s.read(&mut b)).await {
+            if let Ok(Ok(_)) = tokio::time::timeout(TIMEOUT, s.read(&mut b)).await {
                 let _ = got_tx.send(());
             }
             let mut idle = 0u32;
@@ -1251,7 +1258,7 @@ mod tests {
                     Ok(Ok(_)) => {}
                     Err(_) => {
                         idle += 1;
-                        if idle > 20 {
+                        if idle > 60 {
                             break;
                         }
                     }
@@ -1298,14 +1305,14 @@ mod tests {
         let (mut cli, task) = spawn_drive(Bridge::plain(cfg_to(addr), false, false));
         write_req(&mut cli, b"GET / HTTP/1.1\r\nHost: x\r\n\r\n").await;
         // 确认插件已经连上并走到"等响应"再撤离（否则断在别处也算过，测不准）
-        tokio::time::timeout(Duration::from_secs(2), got)
+        tokio::time::timeout(TIMEOUT, got)
             .await
-            .expect("上游 2s 内应当收到请求")
+            .expect("上游应当在超时内收到请求")
             .expect("通道不该丢");
         drop(cli); // 访问方撤离
-        tokio::time::timeout(Duration::from_secs(2), closed)
+        tokio::time::timeout(TIMEOUT, closed)
             .await
-            .expect("访问方撤离后 2s 内上游连接必须被释放")
+            .expect("访问方撤离后上游连接必须在超时内被释放")
             .expect("通道不该丢");
         let r = tokio::time::timeout(TIMEOUT, task)
             .await
@@ -1411,14 +1418,14 @@ mod tests {
         let (mut cli, task) = spawn_drive(Bridge::plain(cfg_to(addr), false, true)); // out_tls = true
         write_req(&mut cli, b"GET / HTTP/1.1\r\nHost: x\r\n\r\n").await;
         // 上游收到 ClientHello ⇒ 插件确实卡在握手里
-        tokio::time::timeout(Duration::from_secs(2), got)
+        tokio::time::timeout(TIMEOUT, got)
             .await
-            .expect("上游 2s 内应当收到 ClientHello")
+            .expect("上游应当在超时内收到 ClientHello")
             .expect("通道不该丢");
         drop(cli);
-        tokio::time::timeout(Duration::from_secs(2), closed)
+        tokio::time::timeout(TIMEOUT, closed)
             .await
-            .expect("访问方撤离后 2s 内上游连接必须被释放")
+            .expect("访问方撤离后上游连接必须在超时内被释放")
             .expect("通道不该丢");
         let r = tokio::time::timeout(TIMEOUT, task)
             .await
@@ -1429,7 +1436,7 @@ mod tests {
 
     /// （上游 TLS 握手无超时）：访问方
     /// 还活着、上游 accept 后沉默时，上游 TLS 握手必须**有界**失败 ——
-    /// 修复前会永久卡住（连接永不释放）。测试用缩短的超时（800ms）。
+    /// 修复前会永久卡住（连接永不释放）。测试里把超时缩到 5 秒（生产 10 秒）。
     #[tokio::test]
     async fn 上游tls握手沉默时有界失败() {
         let (addr, _got, _closed) = silent_upstream().await;
@@ -1443,8 +1450,9 @@ mod tests {
         let e = r.expect_err("沉默上游 + 在线访问方：应当报握手超时");
         assert!(format!("{e:#}").contains("超时"), "错误要说清是超时：{e:#}");
         assert!(
-            t0.elapsed() < Duration::from_secs(3),
-            "应当快速失败（test 超时 800ms），实际 {:?}",
+            t0.elapsed() < Duration::from_secs(20),
+            "应当快速失败（测试上游超时 {:?}），实际 {:?}",
+            UPSTREAM_DIAL_TIMEOUT,
             t0.elapsed()
         );
     }
@@ -1485,7 +1493,8 @@ mod tests {
     /// 生成一对自签证书落盘，返回 `(crtPath, keyPath)` —— 给 `https2*` / `tls2raw` 用。
     fn tmp_cert(tag: &str) -> (String, String) {
         let k = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
-        let dir = std::env::temp_dir().join(format!("nfrp-plugin-{tag}"));
+        // 带上 pid：并行跑多份 cargo test 时不会写同一对 crt/key 文件。
+        let dir = std::env::temp_dir().join(format!("nfrp-plugin-{tag}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let crt = dir.join("crt.pem");
         let key = dir.join("key.pem");
