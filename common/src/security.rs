@@ -888,6 +888,14 @@ impl AuthProvider {
 /// 回退到客户端自报的 `login.user`。`login.user` 也一并覆盖为 `sub`
 /// （空串同样覆盖），否则后续 `allowUsers` 仍在看自报值。
 ///
+/// 空 `sub` 不是"匿名 / 没认证"：它是服务端验签后的授权身份，和
+/// `users = ["*"]` 的 RBAC 一样，`allow_users = ["*"]` 的访客白名单也必须
+/// 放行它（官方 frp 的 `slices.Contains(allowUsers, "*")` 同样与
+/// `visitorUser` 是否为空无关）。具名 `allow_users` 仍按字符串精确匹配，
+/// 空串匹配不到 `"bob"`；`allow_users` 为空时官方退化为 `[provider.User]`
+/// （provider 与 visitor 都是空身份时 `"" == ""` 放行）。判据见
+/// [`allow_users_permits`]。
+///
 /// # token：沿用官方语义的 `Login.user`
 ///
 /// 共享密钥模式没有可绑定的 subject（`verify_login` 返回空串）；官方 frp 用
@@ -902,6 +910,43 @@ pub fn resolve_login_identity<'a>(
         AuthMethod::Oidc => (verified_subject, verified_subject),
         AuthMethod::Token => (login_user, login_user),
     }
+}
+
+/// `allowUsers` 访客白名单的官方判据（stcp / xtcp / sudp / p2p / NatHole）。
+///
+/// 对齐官方 frp 0.72.1 的两步实现：
+///
+/// 1. `server/proxy/proxy.go` 的 `startVisitorListener`：`allowUsers` 为空时
+///    补成 `[]string{pxy.GetUserInfo().User}`；
+/// 2. `server/visitor/visitor.go` 的 `NewConn`：
+///    `!slices.Contains(allowUsers, visitorUser) && !slices.Contains(allowUsers, "*")`
+///    才拒绝。
+///
+/// 因此：
+///
+/// * `allow_users` 为空：只允许与 provider 同一个 `user`（两边都是 `""` 的
+///   默认配置放行）；
+/// * 含 `"*"`：允许任意**已认证会话**，包括 OIDC 缺失 / `null` `sub` 归一成
+///   的空身份（Round 21 起空 `sub` 是合法且已验签的身份）；
+/// * 具名条目：按字符串精确匹配。空身份匹配不到 `"bob"`，只有显式写了 `""`
+///   条目才会命中（官方 `slices.Contains` 也是如此）。
+///
+/// `visitor_user` 必须是调用方从**已登录会话**反查出的授权身份
+/// （[`resolve_login_identity`] 的输出），不能是未认证报文的自报字段。
+/// 在这个前提为空串不代表"没做校验"：`handle_visitor` 对空 / 未知 `run_id`
+/// 一律拒绝；所以 `"*"` 放行空身份与官方一致，也不构成匿名绕过。
+pub fn allow_users_permits(
+    allow_users: &[String],
+    provider_user: &str,
+    visitor_user: &str,
+) -> bool {
+    if allow_users.is_empty() {
+        // 官方：allowUsers = []string{provider.User} ⇒ 只允许同 user。
+        return provider_user == visitor_user;
+    }
+    // 官方：slices.Contains(allowUsers, visitorUser) || slices.Contains("*")。
+    // 不再对 visitor_user == "" 做额外拒绝：OIDC 空 sub 是已验证身份。
+    allow_users.iter().any(|u| u == "*" || u == visitor_user)
 }
 
 // ---------------------------------------------------------------------------
@@ -2435,5 +2480,43 @@ value = "https://vault:8200"
         );
         // token 模式空 user 仍为空，不能被误当成 OIDC 的空 subject 处理。
         assert_eq!(resolve_login_identity(AuthMethod::Token, "", ""), ("", ""));
+    }
+
+    /// Round 22：空 `sub` 是已验证身份。`allowUsers` 必须与官方 frp 及
+    /// RBAC 的 `"*"` 语义一致：`["*"]` 放行空访客；具名白名单（如 `"bob"`）
+    /// 仍需非空精确匹配；`allow_users` 为空时只允许与 provider 同一 user
+    /// （双方都为空是默认场景）。
+    #[test]
+    fn allow_users_对空身份与官方语义一致() {
+        // 官方 server/visitor/visitor.go:
+        //   slices.Contains(allowUsers, visitorUser) || slices.Contains(allowUsers, "*")
+        let wildcard = vec!["*".to_string()];
+        assert!(
+            allow_users_permits(&wildcard, "alice", ""),
+            "allow_users=[\"*\"] 必须放行 OIDC 空 sub 访客（官方与 RBAC 都接受空身份）"
+        );
+        assert!(allow_users_permits(&wildcard, "", ""));
+        assert!(allow_users_permits(&wildcard, "alice", "bob"));
+
+        // 具名白名单：空串匹配不到 "bob"，必须有非空且精确相等的 subject。
+        let named = vec!["bob".to_string(), "carol".to_string()];
+        assert!(
+            !allow_users_permits(&named, "bob", ""),
+            "具名 allow_users 不能凭空匹配空身份"
+        );
+        assert!(allow_users_permits(&named, "alice", "bob"));
+        assert!(!allow_users_permits(&named, "alice", "dave"));
+
+        // allow_users 为空：官方补成 [provider.User]，空 provider 与空访客放行。
+        let empty: Vec<String> = Vec::new();
+        assert!(allow_users_permits(&empty, "", ""), "双方都空是默认场景");
+        assert!(!allow_users_permits(&empty, "bob", ""));
+        assert!(allow_users_permits(&empty, "bob", "bob"));
+        assert!(!allow_users_permits(&empty, "bob", "alice"));
+
+        // 显式写了 "" 条目 = 管理员明确允许空身份（官方 slices.Contains 同样匹配）。
+        let explicit_empty = vec![String::new(), "bob".to_string()];
+        assert!(allow_users_permits(&explicit_empty, "alice", ""));
+        assert!(allow_users_permits(&explicit_empty, "alice", "bob"));
     }
 }

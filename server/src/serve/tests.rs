@@ -1324,3 +1324,237 @@ async fn oidc_空_sub_登录后_session_user_是已验证_sub_不是自报_admin
     drop(client);
     let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
 }
+
+/// Round 22：走真实 OIDC 空 `sub` 登录（`users=["*"]` 角色放行）后，用该
+/// 会话（`ClientState.user == ""`）作为 visitor 去连 `allow_users=["*"]` 的
+/// stcp 监听器：`handle_visitor` 必须放行并完成配对（官方 frps 的
+/// `slices.Contains(allowUsers, "*")` 与 RBAC 的 `"*"` 都接受空身份）；
+/// 具名 `allow_users=["bob"]` 仍拒绝它。
+///
+/// 覆盖 Round 21 修复后的跨模块一致性：登录身份（common）→
+/// `ClientState.user`（serve）→ `VisitorEntry::check_user`（visitor）。
+#[tokio::test]
+async fn oidc_空_sub_访客被星号_allow_users_放行_具名白名单仍拒绝() {
+    use crate::pool::WorkItem;
+    use crate::visitor::VisitorEntry;
+    use nfrp_common::{
+        auth::oidc::{OidcVerifier, ServerOidcConfig},
+        frp::{
+            conn,
+            msg::{auth_key, NewVisitorConn, NewVisitorConnResp},
+            WireVersion,
+        },
+        security::{AuthMethod, AuthProvider, Credential, RoleConfig},
+    };
+    use std::collections::HashMap;
+
+    let verifier = OidcVerifier::new(ServerOidcConfig {
+        issuer: "https://idp.test".into(),
+        ..Default::default()
+    })
+    .expect("构造 OIDC verifier");
+    let token = verifier.issue_token_for_test("");
+
+    let mut cfg = ServerConfig {
+        bind_addr: "127.0.0.1".into(),
+        deny_unknown: true,
+        roles: vec![RoleConfig {
+            name: "anyone".into(),
+            users: vec!["*".into()],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    cfg.auth.method = AuthMethod::Oidc;
+    cfg.auth.oidc.issuer = "https://idp.test".into();
+    let cfg = Arc::new(cfg);
+
+    let registry = Arc::new(Registry::unlimited());
+    let sec = crate::guard::SecurityContext::from_config(&cfg).expect("安全上下文");
+    *sec.auth.write().unwrap_or_else(|e| e.into_inner()) = AuthProvider::Oidc(verifier);
+    registry.set_security(Arc::new(sec));
+
+    let (server_io, client_io) = tokio::io::duplex(64 * 1024);
+    let server = tokio::spawn(super::conn::handle_frp_stream(
+        Box::pin(server_io),
+        "127.0.0.1:41001".parse().unwrap(),
+        cfg.clone(),
+        registry.clone(),
+        super::preauth::PreauthSlot::Deferred,
+        None,
+    ));
+
+    let (client, run_id, _, _) = conn::client_handshake(
+        Box::pin(client_io),
+        WireVersion::V1,
+        &Credential::Oidc {
+            access_token: token,
+            token: String::new(),
+        },
+        "cid",
+        "admin", // 自报值，未经验签
+        &HashMap::new(),
+        0,
+        Default::default(),
+    )
+    .await
+    .expect("OIDC 空 sub 会话应被 users=[\"*\"] 角色放行");
+
+    let mut found = None;
+    for _ in 0..200 {
+        if let Some(c) = registry.get(&run_id) {
+            found = Some(c);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let visitor_state = found.expect("登录成功后应登记到 registry");
+    assert_eq!(
+        visitor_state.user, "",
+        "前置：OIDC 空 sub 会话进入 ClientState.user 的身份是空串"
+    );
+
+    let peer: SocketAddr = "198.51.100.7:45678".parse().unwrap();
+
+    // ---- 1) allow_users=["*"]：空 sub visitor 必须通过并完成配对 ----
+    registry
+        .visitors
+        .register(VisitorEntry {
+            proxy_name: "alice.stcp".into(),
+            secret_key: "visitor-secret".into(),
+            allow_users: vec!["*".into()],
+            provider_user: "alice".into(),
+            client: visitor_state.clone(),
+            proxy_type: "stcp".into(),
+        })
+        .expect("注册 stcp 监听器");
+
+    // provider 侧预放一条空闲工作连接；handle_visitor 会取它配对。
+    let (work_srv, work_peer) = tokio::io::duplex(64 * 1024);
+    let mut work_conn = FrpConn::new(Box::pin(work_srv), WireVersion::V1);
+    work_conn.set_udp_codec(visitor_state.udp_codec_is_binary());
+    work_conn.set_udp_large(visitor_state.caps().udp_large);
+    assert!(
+        visitor_state
+            .submit_work(WorkItem::new(work_conn))
+            .is_none(),
+        "没有用户排队时工作连接应进入空闲池"
+    );
+    let mut provider_conn = FrpConn::new(Box::pin(work_peer), WireVersion::V1);
+
+    let (vis_srv, vis_peer) = tokio::io::duplex(64 * 1024);
+    let server_vis = FrpConn::new(Box::pin(vis_srv), WireVersion::V1);
+    let mut visitor_conn = FrpConn::new(Box::pin(vis_peer), WireVersion::V1);
+    let ts = nfrp_common::util::now_unix_secs() as i64;
+    let task = tokio::spawn(super::work::handle_visitor(
+        server_vis,
+        NewVisitorConn {
+            run_id: run_id.clone(),
+            proxy_name: "alice.stcp".into(),
+            sign_key: auth_key("visitor-secret", ts),
+            timestamp: ts,
+            ..Default::default()
+        },
+        registry.clone(),
+        Arc::new(ServerConfig::default()),
+        peer,
+    ));
+
+    let resp = tokio::time::timeout(Duration::from_secs(3), visitor_conn.recv_msg())
+        .await
+        .expect("等待 NewVisitorConnResp 超时")
+        .expect("读取 NewVisitorConnResp 失败")
+        .expect("应收到 NewVisitorConnResp");
+    match resp {
+        FrpMessage::NewVisitorConnResp(NewVisitorConnResp { error, .. }) => {
+            assert_eq!(
+                error, "",
+                "空 sub visitor 访问 allow_users=[\"*\"] 必须放行（官方语义）"
+            );
+        }
+        other => panic!("期望 NewVisitorConnResp，收到 {}", other.name()),
+    }
+
+    // 配对成功：provider 侧应收到 StartWorkConn，且数据面能通。
+    let start = tokio::time::timeout(Duration::from_secs(3), provider_conn.recv_msg())
+        .await
+        .expect("等待 StartWorkConn 超时")
+        .expect("读取 StartWorkConn 失败")
+        .expect("应收到 StartWorkConn");
+    assert!(
+        matches!(start, FrpMessage::StartWorkConn(_)),
+        "空 sub visitor 应能与 provider 工作连接配对"
+    );
+    visitor_conn
+        .send_msg(&FrpMessage::Ping(Default::default()))
+        .await
+        .expect("visitor 侧发送数据");
+    let got = tokio::time::timeout(Duration::from_secs(3), provider_conn.recv_msg())
+        .await
+        .expect("等待 provider 收到转发数据超时")
+        .expect("读取转发数据失败")
+        .expect("应收到转发数据");
+    assert!(matches!(got, FrpMessage::Ping(_)));
+    tokio::time::timeout(Duration::from_secs(3), task)
+        .await
+        .expect("handle_visitor 配对后应返回")
+        .expect("handle_visitor 任务不应 panic")
+        .expect("允许的 visitor 应配对成功");
+    drop((visitor_conn, provider_conn));
+
+    // ---- 2) 具名 allow_users=["bob"]：同一个空 sub visitor 仍被拒绝 ----
+    registry
+        .visitors
+        .register(VisitorEntry {
+            proxy_name: "alice.named".into(),
+            secret_key: "visitor-secret".into(),
+            allow_users: vec!["bob".into()],
+            provider_user: "alice".into(),
+            client: visitor_state.clone(),
+            proxy_type: "stcp".into(),
+        })
+        .expect("注册具名白名单监听器");
+    let (vis_srv, vis_peer) = tokio::io::duplex(64 * 1024);
+    let server_vis = FrpConn::new(Box::pin(vis_srv), WireVersion::V1);
+    let mut visitor_conn = FrpConn::new(Box::pin(vis_peer), WireVersion::V1);
+    let ts = nfrp_common::util::now_unix_secs() as i64;
+    let named_task = tokio::spawn(super::work::handle_visitor(
+        server_vis,
+        NewVisitorConn {
+            run_id: run_id.clone(),
+            proxy_name: "alice.named".into(),
+            sign_key: auth_key("visitor-secret", ts),
+            timestamp: ts,
+            ..Default::default()
+        },
+        registry.clone(),
+        Arc::new(ServerConfig::default()),
+        peer,
+    ));
+    let resp = tokio::time::timeout(Duration::from_secs(3), visitor_conn.recv_msg())
+        .await
+        .expect("等待具名白名单拒绝响应超时")
+        .expect("读取 NewVisitorConnResp 失败")
+        .expect("应收到 NewVisitorConnResp");
+    match resp {
+        FrpMessage::NewVisitorConnResp(NewVisitorConnResp { error, .. }) => {
+            assert!(
+                error.contains("not allowed"),
+                "空 sub visitor 不应命中具名白名单：{error:?}"
+            );
+        }
+        other => panic!("期望 NewVisitorConnResp，收到 {}", other.name()),
+    }
+    assert!(
+        tokio::time::timeout(Duration::from_secs(2), named_task)
+            .await
+            .expect("被拒 visitor 任务应结束")
+            .expect("handle_visitor 任务不应 panic")
+            .is_err(),
+        "具名白名单拒绝应返回错误"
+    );
+
+    // 关掉控制连接，让 handle_frp_stream 退出，避免遗留任务。
+    drop(client);
+    let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
+}

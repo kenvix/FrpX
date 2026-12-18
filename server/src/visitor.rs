@@ -68,43 +68,40 @@ impl VisitorEntry {
     ///
     /// 注意比对的是**访问方 frpc 顶层的 `user`**（`Login.User`），不是 `[[visitors]]` 的 `name`。
     ///
-    /// **空串显式判 false**（纵深防御）。
+    /// # 空身份（OIDC 空 `sub`）与 `"*"`
     ///
-    /// # 为什么
+    /// 官方 frps 0.72.1 的 `server/visitor/visitor.go`（`NewConn`）直接做
+    /// `slices.Contains(allowUsers, visitorUser) || slices.Contains(allowUsers, "*")`
+    /// —— **没有**"空 `visitorUser` 一律拒绝"这一层；`allowUsers` 为空时由
+    /// `server/proxy/proxy.go` 补成 `[provider.User]`。Round 21 起，缺失 / `null`
+    /// 的 OIDC `sub` 归一成空串并作为**已验证的授权身份**（go-oidc 兼容）：
     ///
-    /// 官方语义里 `"*"` 是"任意**已登录的 frpc 用户**可访问"，
-    /// **不是**"任意 TCP 连接可访问"。而 `.any(|u| u == "*" || u == visitor_user)`
-    /// 在 `visitor_user` 为空串时会让 `u == "*"` **直接命中** ⇒
-    /// 一个"没有身份"的连接被当成合法访客。
+    /// * RBAC 的 `users = ["*"]` 接受它；
+    /// * `allow_users` 为空时，provider 与 visitor 都是空 `sub` 也按 `"" == ""`
+    ///   放行；
+    /// * 若 `allow_users = ["*"]` 反而拒绝它，同一个已验证会话会在 RBAC 与
+    ///   `allowUsers` 两处得到相反结论，也与官方语义不符。
     ///
-    /// 调用点（`serve.rs` 的 `handle_visitor`）本轮已经改成
-    /// "空 `run_id` 一律拒绝 + 身份从会话反查"，所以这里**正常情况下
-    /// 不会再收到空串**。但认证路径上"字段缺失 ⇒ 跳过校验"是危险模式，
-    /// 所以在**判据本身**里再堵一层：即使将来某个调用点又传了空串，
-    /// 它也不会被当成"匹配任意"。
+    /// 因此 `"*"` 现在**放行空 `visitor_user`**；具名条目仍按字符串精确匹配，
+    /// 空 `visitor_user` 匹配不到 `"bob"`（只有显式写 `""` 条目才会命中）。
+    /// 空 `allow_users` 仍退化为 `provider_user == visitor_user`。
     ///
-    /// -5 修正（功能回归）：上面那句"即使传了空串也不匹配任意"
-    /// 原先实现成 **空串一律 false** —— 但空 `user` 不是攻击者的专利：
-    /// 双方都没配 `user`（配置里的默认值就是空）时，官方 frps 走
-    /// "空 `allow_users` ⇒ 只允许 provider 自己的 user" ⇒ `"" == ""` 放行。
-    /// 实测该组合下 stcp visitor **完全无法配对**（A9-5 调试：
-    /// 服务端打 `visitor 用户不在 allow_users 白名单内`）。
-    /// 现在只在**命中白名单**的方向上堵空串；`allow_users` 为空时恢复官方语义。
+    /// # 安全前提（为什么空串不再等于"匿名"）
+    ///
+    /// 历史上 `handle_visitor` 在 `run_id` 为空 / 查不到会话时会把 visitor
+    /// 身份退化成 `""`，于是 `"*"` 把匿名连接当成合法访客（第六轮 D-2）。
+    /// 现在 `handle_visitor` 对空 / 未知 `run_id` 一律拒绝，身份只从已登录
+    /// 会话的 `ClientState.user` 反查（`p2p` / `NatHole` 路径同样取自登记
+    /// 会话）；OIDC 的空 `sub` 是服务端验签后的结果，不是客户端自报的
+    /// `Login.user`。所以这里的空串是"已认证但无租户标识"，`"*"` 放行安全。
+    ///
+    /// 判据集中在 [`nfrp_common::security::allow_users_permits`]。
     pub fn check_user(&self, visitor_user: &str) -> bool {
-        if self.allow_users.is_empty() {
-            // 官方语义：空 `allow_users` 退化成"只允许 provider 自己的 user"。
-            // 登录已完成认证，这里比的是"身份相同"，不是"匹配任意" ——
-            // 空 provider_user 与空访客 identity 相等是合法的默认场景。
-            return self.provider_user == visitor_user;
-        }
-        // `allow_users = ["*"]` 的语义是"任意**已登录用户**"，不是"任意 TCP
-        // 连接" —— 空身份不得命中星号，也不得命具名白名单。
-        if visitor_user.is_empty() {
-            return false;
-        }
-        self.allow_users
-            .iter()
-            .any(|u| u == "*" || u == visitor_user)
+        nfrp_common::security::allow_users_permits(
+            &self.allow_users,
+            &self.provider_user,
+            visitor_user,
+        )
     }
 }
 
@@ -221,29 +218,16 @@ mod tests {
         assert!(t.get("u.sec1").is_none(), "摘掉之后查不到了");
     }
 
-    /// **空串身份不是"匹配任意"**。
+    /// **空 `sub` 是已验证身份**：`allow_users = ["*"]` 必须放行空访客
+    /// （与官方 frps `slices.Contains(allowUsers, "*")` 及 RBAC `users=["*"]`
+    /// 一致）；具名白名单不能凭空匹配空身份；空 `allow_users` 仍是同 user。
     ///
-    /// # 锁的是什么
-    ///
-    /// 官方语义里 `allow_users = ["*"]` 是"任意**已登录的 frpc 用户**可访问"，
-    /// **不是**"任意 TCP 连接可访问"。而 `.any(|u| u == "*" || u == visitor_user)`
-    /// 在 `visitor_user` 为空串时会让 `u == "*"` **直接命中**
-    /// ⇒ 一个"没有身份"的连接被当成合法访客。
-    ///
-    /// 实测（`tmp/audit6-d/_repro_d2_anon.py`）端到端确认过：匿名连接发出的
-    /// payload **真的到达了 alice 的工作连接**。
-    ///
-    /// # 为什么这条测试必须单独存在（退回验证发现的）
-    ///
-    /// D-2 有**两层**修复：
-    /// 1. `serve.rs`：空 `run_id` 一律拒绝 + 身份从会话反查
-    /// 2. `visitor.rs`（本函数）：空串显式判 false（**纵深防御**）
-    ///
-    /// 第 1 层已经让空串**走不到**这里，所以把第 2 层退掉时**原有测试仍全绿** ——
-    /// 退回验证（`tmp/verify_round6_revert.py`）就是这样发现"这一层没有测试"的。
-    /// 纵深防御层**必须有独立的测试**，否则它只是个没人验证的注释。
+    /// 安全前提：调用方 `handle_visitor` 已拒绝空 / 未知 `run_id` 且身份取自
+    /// 会话（`ClientState.user`），因此这里的空串不再代表匿名连接 —— 它是
+    /// OIDC 缺失 / `null` `sub` 归一后的空身份。第六轮 D-2 的匿名路径由
+    /// "空 `run_id` 一律拒绝"堵住，不再靠本函数拒绝空串。
     #[test]
-    fn 空身份不能匹配星号白名单() {
+    fn allow_users_对空身份与官方语义一致() {
         // 空 allow_users：退化成"只允许 provider 自己的 user"
         let mut e = entry("u.sec1", &dummy_client("me"));
         e.allow_users = Vec::new();
@@ -265,12 +249,13 @@ mod tests {
         );
         assert!(!e.check_user("alice"), "空 provider 只允许空身份");
 
-        // 被测的那条：`["*"]`（"对所有人开放"）也不能被空身份命中
+        // Round 22：`["*"]` 是对"任意已认证身份"开放，OIDC 空 sub 也在其中
+        // （官方 frp / RBAC 的 "*" 都不排除空身份）。
         e.allow_users = vec!["*".into()];
         assert!(
-            !e.check_user(""),
-            "`allow_users = [\"*\"]` 的语义是『任意**已登录用户**』，\
-             不是『任意 TCP 连接』—— 空身份必须被拒，否则匿名连接会被当成合法访客"
+            e.check_user(""),
+            "`allow_users = [\"*\"]` 必须放行 OIDC 空 sub 访客；\
+             匿名路径由 handle_visitor 拒绝空/未知 run_id 负责"
         );
         assert!(
             e.check_user("anyone"),
@@ -283,6 +268,34 @@ mod tests {
         assert!(e.check_user("bob"));
         assert!(e.check_user("carol"));
         assert!(!e.check_user("dave"));
+    }
+
+    /// Round 22：OIDC 空 `sub` 登录后 `ClientState.user == ""`；它作为
+    /// visitor 访问 `allow_users=["*"]` 的隧道必须被接受，而具名白名单
+    /// `["bob"]` 仍拒绝它。`dummy_client` 的 `user` 正是空串，等价于
+    /// `resolve_login_identity(Oidc, "", "admin").0`。
+    #[test]
+    fn 空_sub_会话可被星号_allow_users_放行_具名白名单仍拒绝() {
+        let visitor = dummy_client("oidc-empty-sub-run");
+        assert!(
+            visitor.user.is_empty(),
+            "前置：dummy_client 模拟 OIDC 空 sub 会话"
+        );
+
+        let mut e = entry("alice.stcp", &dummy_client("provider-run"));
+        e.provider_user = "alice".into();
+
+        e.allow_users = vec!["*".into()];
+        assert!(
+            e.check_user(&visitor.user),
+            "空 sub visitor 访问 allow_users=[\"*\"] 必须放行（Round 21 回归）"
+        );
+
+        e.allow_users = vec!["bob".into()];
+        assert!(
+            !e.check_user(&visitor.user),
+            "空 sub visitor 不能匹配具名白名单"
+        );
     }
 
     /// B-1 核心回归：**别的租户不能按名字摘掉我的记录**。

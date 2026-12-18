@@ -1507,7 +1507,19 @@ mod tests {
             ..entry
         };
         assert!(precheck(&entry2, "visitor").is_ok());
-        assert!(precheck(&entry2, "").is_err());
+        // Round 22：空 VisitorUser 是已认证的 OIDC 空 sub（不再是匿名），
+        // 官方 `slices.Contains(allowUsers, "*")` 与 RBAC 的 "*" 都放行它。
+        assert!(precheck(&entry2, "").is_ok());
+
+        let entry3 = VisitorEntry {
+            allow_users: vec!["visitor".into()],
+            ..entry2
+        };
+        assert!(precheck(&entry3, "visitor").is_ok());
+        assert!(
+            precheck(&entry3, "").is_err(),
+            "具名 allowlist 仍不能匹配空身份"
+        );
     }
 
     #[tokio::test]

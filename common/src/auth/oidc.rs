@@ -1053,6 +1053,11 @@ impl OidcVerifier {
 /// 登录；显式 `""` 本来就会被当成合法 subject，后续的会话绑定比较仍是普通
 /// 字符串相等比较（空 subject 只能匹配空 subject）。
 ///
+/// 空 subject 是**已认证身份**，不是"没有身份"：RBAC 的 `users=["*"]` 与
+/// `allowUsers` 的 `["*"]` 都必须按 `"*"` 放行它；具名白名单仍按字符串精确
+/// 匹配（空串匹配不到具名条目）。见 `security::resolve_login_identity` 与
+/// `security::allow_users_permits`。
+///
 /// `sub` 出现但不是字符串（数字、布尔、数组、对象）时仍然拒绝：go-oidc 的
 /// `encoding/json` 在把非字符串值解到 `string` 字段时会直接报错，不能把
 /// 这类畸形 claims 静默当成空 subject。
