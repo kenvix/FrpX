@@ -2613,36 +2613,68 @@ mod tests {
 
         async fn wait_ev(
             rx: &mut tokio::sync::mpsc::UnboundedReceiver<&'static str>,
+            expected: &'static str,
         ) -> &'static str {
             tokio::time::timeout(TEST_WAIT, rx.recv())
                 .await
-                .expect("wait event timeout")
-                .expect("event channel closed")
+                .unwrap_or_else(|_| panic!("等待事件 {expected:?} 超时（{TEST_WAIT:?}）"))
+                .unwrap_or_else(|| panic!("等待事件 {expected:?} 时事件通道关闭"))
         }
 
-        assert_eq!(wait_ev(&mut ev_rx).await, "ready");
+        assert_eq!(wait_ev(&mut ev_rx, "ready").await, "ready");
         health.record("x", "x", false, 1);
-        assert_eq!(wait_ev(&mut ev_rx).await, "closed1");
+        assert_eq!(wait_ev(&mut ev_rx, "closed1").await, "closed1");
         health.record("x", "x", true, 1);
-        assert_eq!(wait_ev(&mut ev_rx).await, "a1");
+        assert_eq!(wait_ev(&mut ev_rx, "a1").await, "a1");
 
         let z_json = r#"{"name":"z","type":"tcp","local_addr":"127.0.0.1:1","remote_port":7002}"#;
         let add_res = hub.add(z_json).await;
         assert!(add_res.is_ok(), "web add z: {add_res:?}");
-        assert_eq!(wait_ev(&mut ev_rx).await, "admin_done");
-        health.record("x", "x", false, 1);
-        assert_eq!(wait_ev(&mut ev_rx).await, "closed2");
-        health.record("x", "x", true, 1);
-        assert_eq!(wait_ev(&mut ev_rx).await, "b_error");
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(wait_ev(&mut ev_rx, "admin_done").await, "admin_done");
 
-        let st = hub
-            .reg_states
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get("x")
-            .cloned()
-            .unwrap_or_default();
+        // `admin_done` 来自服务端收到 ServerCmdResp 之后；会话侧
+        // `settle_server_cmd` 还要在此后 `health.reset(&new_x)` 清掉旧配置的
+        // 健康状态（new_x 没配健康检查 → 从快照移除 x）。高负载下测试线程
+        // 可能先于这段收尾执行：此时 `record("x", false)` 写入的 false 会被
+        // 随后的 reset 发布的快照覆盖，健康分支看不到翻转、也不会发
+        // CloseProxy，`closed2` 永远不来（60s 后超时）。
+        // 先等 reset 真正把 x 从健康快照里移除，再驱动下一轮健康翻转。
+        let mut health_watch = health.subscribe();
+        tokio::time::timeout(TEST_WAIT, async {
+            while health_watch.borrow_and_update().contains_key("x") {
+                health_watch
+                    .changed()
+                    .await
+                    .expect("健康快照通道不应提前关闭");
+            }
+        })
+        .await
+        .expect("ServerCmd 替换后旧健康状态应被 reset 清除");
+
+        health.record("x", "x", false, 1);
+        assert_eq!(wait_ev(&mut ev_rx, "closed2").await, "closed2");
+        health.record("x", "x", true, 1);
+        assert_eq!(wait_ev(&mut ev_rx, "b_error").await, "b_error");
+        // `b_error` 只说明服务端已发出失败回执；会话还要把这条
+        // NewProxyResp 读到并记录进 `reg_states`。固定睡 300ms 在高负载下
+        // 不保证够用，改成等目标错误出现（仍用 TEST_WAIT 兜底）。
+        let st = tokio::time::timeout(TEST_WAIT, async {
+            loop {
+                let st = hub
+                    .reg_states
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get("x")
+                    .cloned()
+                    .unwrap_or_default();
+                if st.error.contains("port busy epoch17") {
+                    break st;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("当前世代失败回执应被记录到 reg_states");
         session.abort();
         let _ = session.await;
         server.abort();
