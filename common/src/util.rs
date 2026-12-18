@@ -521,10 +521,21 @@ pub fn canonical_wire_name(user: &str, name: &str) -> String {
 /// 用 `--features nfrp-common/io-uring` 编译，并在运行期设置
 /// `NFRP_IO_URING=1`（或 `auto` / `require`）后，如果两端都是裸
 /// `tokio::net::TcpStream`（允许隔着已消费前缀的 `PrefixedStream` 和
-/// `BoxStream`），会改走 [`crate::io_uring_relay`] 的固定缓冲
-/// `IORING_OP_READ_FIXED`/`WRITE_FIXED` 后端；安装失败在 `auto` 下自动回退到
-/// 下面的 epoll 路径。未设置环境变量、未开 feature、或任一端被 TLS / yamux /
-/// 加密 / 压缩 / 限流包装时，行为与原来完全一致（仍是 `copy_bidirectional`）。
+/// `BoxStream`），会改走 [`crate::io_uring_relay`] 的 io_uring 后端（默认注册
+/// 4 × 128 KiB 固定缓冲并用 `IORING_OP_READ_FIXED`/`WRITE_FIXED`）。
+///
+/// 固定缓冲注册失败（典型是 `RLIMIT_MEMLOCK` / `ulimit -l` 不足导致 `ENOMEM`：
+/// 没有 `CAP_IPC_LOCK` 时每条固定缓冲中继记 512 KiB，8 MiB 约 15 条、64 KiB
+/// 一条都注册不了）**不会**让 io_uring 整体失败：会在同一条 ring 内退化为普通
+/// `READ`/`WRITE`（不注册固定缓冲，槽位数不变），仍走 io_uring。因此 `auto`
+/// 不会因 memlock 不足回退 epoll，`require` 也不会报 `ENOMEM`；只有 ring 安装
+/// 阶段失败（内核不支持、seccomp、eventfd 注册失败等）才在 `auto` 下自动回退到
+/// 下面的 epoll 路径、或在 `require` 下返回错误。要保留固定缓冲可提高进程的
+/// locked-memory 限额（`ulimit -l` / systemd `LimitMEMLOCK=`），详见
+/// [`crate::io_uring_relay`] 模块文档。
+///
+/// 未设置环境变量、未开 feature、或任一端被 TLS / yamux / 加密 / 压缩 / 限流
+/// 包装时，行为与原来完全一致（仍是 `copy_bidirectional`）。
 ///
 /// 为了做裸流类型探测，这里要求 `A`/`B: 'static`；现有调用点传的都是拥有所有权的
 /// 流（`TcpStream` / `BoxStream` / `ThrottledStream<...>`），没有借用型流。
@@ -553,7 +564,9 @@ where
                             submits = stats.submits,
                             cqes = stats.cqes,
                             waits = stats.wait_ready,
-                            "裸 TCP 中继使用 io_uring 固定缓冲后端"
+                            fixed_buffers = stats.fixed_buffers_used,
+                            buffer_registration_fallbacks = stats.buffer_registration_fallbacks,
+                            "裸 TCP 中继使用 io_uring 后端"
                         );
                         return Ok(counts);
                     }

@@ -10,8 +10,8 @@
 //!   直接操作内核 ring；
 //! * 每个方向预注册固定缓冲（`io_uring_register(2)`），用
 //!   `IORING_OP_READ_FIXED` / `IORING_OP_WRITE_FIXED` 完成读写（是 READ/WRITE
-//!   的固定缓冲版本；`fixed_buffers = false` 时退回普通 `IORING_OP_READ` /
-//!   `IORING_OP_WRITE`，便于对照）；
+//!   的固定缓冲版本；`fixed_buffers = false` 或注册失败时退回普通
+//!   `IORING_OP_READ` / `IORING_OP_WRITE`——见下面 `RLIMIT_MEMLOCK` 一节）；
 //! * 每方向可配置 1 或 2 个固定缓冲槽位（默认 2 个）：严格保持顺序的前提下，
 //!   同时只允许 1 个在途读 + 1 个在途写，第 2 个槽位让「读下一块」与「写上一块」
 //!   重叠；
@@ -28,14 +28,51 @@
 //! 2. 运行期：环境变量 `NFRP_IO_URING`：
 //!    * 未设置 / `0` / `off` / `false` / `epoll`：始终走原 epoll 路径；
 //!    * `1` / `on` / `true` / `auto`：两端是裸 `TcpStream` 时尝试 io_uring，
-//!      **安装阶段**失败（内核不支持、seccomp 拒绝、eventfd/注册失败）自动回退
-//!      到 epoll（`auto` 语义）；
-//!    * `require` / `strict` / `force`：两端是裸 `TcpStream` 时若 io_uring
-//!      不可用则返回错误，不再静默回退（用于验证/压测）；非裸流仍走 epoll。
+//!      ring 的**安装阶段**失败（内核不支持、seccomp 拒绝、eventfd 注册失败）
+//!      自动回退到 epoll（`auto` 语义）；
+//!    * `require` / `strict` / `force`：两端是裸 `TcpStream` 时若 ring 安装失败
+//!      则返回错误，不再静默回退（用于验证/压测）；非裸流仍走 epoll；
+//!    * 固定缓冲注册（`register_buffers`）失败**不算** ring 安装失败：不论
+//!      `auto` 还是 `require`，都会在同一条 ring 内退化为普通 READ/WRITE 并继续
+//!      使用 io_uring，详见下一节。
 //!
 //! 需要回退的原因很明确：io_uring 依赖内核 ≥ 5.1（本模块还用 eventfd 通知，
 //! 实际需要 `IORING_REGISTER_EVENTFD`，约 ≥ 5.2），而容器/seccomp 常把
 //! `io_uring_setup` 禁用（EPERM/ENOSYS）。WSL1 的 4.4 内核就是典型的不支持环境。
+//!
+//! # `RLIMIT_MEMLOCK` / `ulimit -l`：固定缓冲的规模上限
+//!
+//! 默认 `fixed_buffers = true` 时每条活跃中继注册 4 × 128 KiB = 512 KiB 固定
+//! 缓冲（2 个方向 × 2 个槽位）。没有 `CAP_IPC_LOCK` 的进程，Linux 把这些被
+//! pin 住的页记在 `RLIMIT_MEMLOCK` 上（较新的内核还把 ring 自身的页算进去）。
+//! 常见 soft limit 8 MiB 只够约 15 条并发中继，64 KiB 连第一条的固定缓冲都
+//! 注册不了；再往后 `register_buffers` 返回 `ENOMEM`。
+//!
+//! 因此 `register_buffers` 失败（常见 `ENOMEM`，也包括 seccomp 只拦
+//! `io_uring_register` 等情况）时，本模块**不放弃 io_uring**：在同一条 ring 上
+//! 自动退化为普通 `IORING_OP_READ` / `IORING_OP_WRITE`（不注册固定缓冲，槽位
+//! 数不变，仍保持 2 槽位的读写重叠）。这时
+//! [`IoUringStats::fixed_buffers_used`] 为 `false`、
+//! [`IoUringStats::buffer_registration_fallbacks`] 为 1，累计次数见
+//! [`io_uring_buffer_fallback_count`]。
+//!
+//! * `Auto`：这些中继仍走 io_uring，不会因为 memlock 不足静默掉回 epoll；
+//! * `Require`：同样不报 `ENOMEM`，因为仍在用 io_uring；只有 ring 本身创建 /
+//!   eventfd 注册失败才按安装失败处理；
+//! * 限额释放后，新中继仍会先尝试固定缓冲（每条中继独立判断），不需要重启；
+//! * 若连 `io_uring_setup` 都被 memlock 拒绝（旧内核或极小 hard limit），
+//!   `Auto` 仍回退 epoll、`Require` 仍报错——退化只免掉 buffer pin，ring 自身
+//!   的页仍占 memlock。WSL2 6.18 实测：8 MiB 下 20 条并发全部留在 io_uring
+//!   （15 条固定缓冲 + 5 条普通 READ/WRITE）；64 KiB 下空 ring 约能建 8 个，
+//!   再多仍会在 setup 处 ENOMEM，需把 `ulimit -l` 提到与并发规模匹配。
+//!
+//! 想保留固定缓冲（`READ_FIXED` / `WRITE_FIXED`）可提高进程的 locked-memory
+//! 限额：在 hard limit 允许的范围内 `ulimit -l unlimited`（或等价地配置
+//! systemd `LimitMEMLOCK=infinity` / 容器 `--ulimit memlock=-1`）后重启进程。
+//! 用 `ulimit -l` 或 `/proc/<pid>/limits` 查看当前值。`slots_per_direction = 1`
+//! 可把每条中继的固定缓冲减半到 256 KiB，但读写串行（见 [`IoUringConfig`]）。
+//! 首次退化会打一条 `warn` 日志并带上当前 `RLIMIT_MEMLOCK`，同一进程后续退化
+//! 降为 `debug`，避免每来一条连接就刷屏。
 //!
 //! # 为什么只在 `relay_between` 内部自动探测
 //!
@@ -75,9 +112,14 @@ pub const fn io_uring_compiled() -> bool {
 pub enum IoUringMode {
     /// 不尝试 io_uring，完全走原 epoll 路径（未设置环境变量时的默认值）。
     Off,
-    /// 能用的裸 TCP 连接尝试 io_uring；安装失败自动回退 epoll。
+    /// 能用的裸 TCP 连接尝试 io_uring；ring 安装失败自动回退 epoll。
+    ///
+    /// 固定缓冲注册失败（如 `RLIMIT_MEMLOCK` 不足）不算安装失败：会在同一
+    /// ring 内退化为普通 READ/WRITE，仍走 io_uring。
     Auto,
-    /// 能用的裸 TCP 连接必须用 io_uring；安装失败直接返回错误。
+    /// 能用的裸 TCP 连接必须用 io_uring；ring 安装失败直接返回错误。
+    ///
+    /// 固定缓冲注册失败同样在 ring 内退化为普通 READ/WRITE，不报错。
     Require,
 }
 
@@ -131,13 +173,25 @@ pub struct IoUringStats {
     pub cqes: u64,
     /// 等待 ring 就绪（eventfd / AsyncFd）的次数。
     pub wait_ready: u64,
+    /// 实际是否使用了注册固定缓冲（`READ_FIXED` / `WRITE_FIXED`）。
+    ///
+    /// 配置 `fixed_buffers = true` 但 `register_buffers` 失败、退化为普通
+    /// READ/WRITE 时为 `false`（同时 `buffer_registration_fallbacks` 为 1）。
+    pub fixed_buffers_used: bool,
+    /// `register_buffers` 失败后在同一条 ring 内退化为普通 READ/WRITE 的次数
+    /// （每条中继 0 或 1）。常见原因是 `RLIMIT_MEMLOCK`（`ulimit -l`）不足。
+    pub buffer_registration_fallbacks: u64,
 }
 
 /// 单条 io_uring 中继的缓冲/队列配置。
 ///
 /// 默认值：每方向 2 个槽位、每槽位 128 KiB（= [`crate::util::RELAY_BUF`]）、
 /// 注册固定缓冲。即每条活跃连接占用 2 × 2 × 128 KiB = 512 KiB（epoll 路径为
-/// 256 KiB）；内存敏感场景可设 `slots_per_direction = 1` 回到 256 KiB。
+/// 256 KiB）。`register_buffers` 成功时这 512 KiB 会被内核 pin 住并计入
+/// `RLIMIT_MEMLOCK`（`ulimit -l`，无 `CAP_IPC_LOCK` 时）；限额不足返回
+/// `ENOMEM` 时自动退回普通 READ/WRITE（不 pin 固定缓冲，仍走 io_uring），详见
+/// 模块文档。内存敏感场景可设 `slots_per_direction = 1` 回到 256 KiB，固定
+/// 缓冲的 memlock 占用也随之减半。
 ///
 /// **为什么每方向最多 2 个槽位**：为了严格保持 TCP 字节顺序，每个方向同时
 /// 只允许 1 个在途读 + 1 个在途写 —— 第 2 个槽位用于「读下一块」与「写上一块」
@@ -151,6 +205,8 @@ pub struct IoUringConfig {
     pub buffer_size: usize,
     /// `true`：注册固定缓冲并使用 `READ_FIXED`/`WRITE_FIXED`（默认）；
     /// `false`：使用普通 `READ`/`WRITE`（不注册缓冲），便于对照。
+    /// `true` 但 `register_buffers` 失败（常见 `ENOMEM` / memlock 不足）时，
+    /// 实际会退化为普通 `READ`/`WRITE`；见 [`IoUringStats::fixed_buffers_used`]。
     pub fixed_buffers: bool,
 }
 
@@ -167,14 +223,29 @@ impl Default for IoUringConfig {
 /// 成功的 io_uring 中继次数（进程内累计；只在 Linux + feature 下增长）。
 static ACTIVE_IO_URING_RELAYS: AtomicU64 = AtomicU64::new(0);
 
+/// 因 `register_buffers` 失败而退化为普通 READ/WRITE 的次数（进程内累计；
+/// 只在 Linux + feature 下增长）。
+static BUFFER_REGISTRATION_FALLBACKS: AtomicU64 = AtomicU64::new(0);
+
 /// 本进程已经成功建立过多少条 io_uring 中继（用于开关测试与 e2e 验证）。
 pub fn io_uring_relay_count() -> u64 {
     ACTIVE_IO_URING_RELAYS.load(Ordering::Relaxed)
 }
 
+/// 本进程发生了多少次「固定缓冲注册失败 → 同一 ring 内退化普通 READ/WRITE」。
+///
+/// 常见原因是 `RLIMIT_MEMLOCK`（`ulimit -l`）不足：默认每条固定缓冲中继注册
+/// 512 KiB，没有 `CAP_IPC_LOCK` 时内核把它计入 locked memory。该计数只用于
+/// 排障 / 测试；`require` 下的退化不算失败，中继仍成功使用 io_uring。
+pub fn io_uring_buffer_fallback_count() -> u64 {
+    BUFFER_REGISTRATION_FALLBACKS.load(Ordering::Relaxed)
+}
+
 #[cfg(all(target_os = "linux", feature = "io-uring"))]
 mod imp {
-    use super::{IoUringConfig, IoUringStats, ACTIVE_IO_URING_RELAYS};
+    use super::{
+        IoUringConfig, IoUringStats, ACTIVE_IO_URING_RELAYS, BUFFER_REGISTRATION_FALLBACKS,
+    };
     use crate::frp::stream::{BoxStream, PrefixedStream};
     use io_uring::{opcode, types, IoUring};
     use std::any::Any;
@@ -194,6 +265,12 @@ mod imp {
     const MAX_CQ_BATCH: usize = 32;
     /// `user_data` 里的写操作标记位；低 32 位放槽位下标。
     const WRITE_TAG: u64 = 1 << 32;
+
+    /// 仅测试：下一次 `register_fixed_buffers` 强制返回 `ENOMEM`，用于验证
+    /// 固定缓冲注册失败后的退化路径（不必真的耗尽 `RLIMIT_MEMLOCK`）。
+    #[cfg(test)]
+    static TEST_FORCE_REGISTER_ENOMEM: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
 
     /// io_uring 中继失败：区分「安装阶段失败」与「已开始搬运后的运行错误」。
     ///
@@ -355,6 +432,18 @@ mod imp {
             config: IoUringConfig,
             stats: &'a mut IoUringStats,
         ) -> Result<Self, UringRelayError> {
+            Self::new_with_register(a_fd, b_fd, config, stats, &mut register_fixed_buffers)
+        }
+
+        /// 同 [`Relay::new`]，但固定缓冲的注册函数可以注入：测试用它模拟
+        /// `register_buffers` 返回 `ENOMEM`，不必真的压低进程的 `RLIMIT_MEMLOCK`。
+        fn new_with_register(
+            a_fd: RawFd,
+            b_fd: RawFd,
+            mut config: IoUringConfig,
+            stats: &'a mut IoUringStats,
+            register_buffers: &mut dyn FnMut(&IoUring, &[libc::iovec]) -> io::Result<()>,
+        ) -> Result<Self, UringRelayError> {
             if config.slots_per_direction == 0 {
                 return Err(UringRelayError::Setup(io::Error::new(
                     io::ErrorKind::InvalidInput,
@@ -383,6 +472,7 @@ mod imp {
 
             let ring = IoUring::new(RING_ENTRIES).map_err(UringRelayError::Setup)?;
 
+            let mut had_registration_fallback = false;
             if config.fixed_buffers {
                 let iovecs: Vec<libc::iovec> = buffers
                     .iter()
@@ -391,13 +481,32 @@ mod imp {
                         iov_len: buf.len(),
                     })
                     .collect();
-                // SAFETY: `buffers` 移入 Relay 且字段顺序保证 ring 先于 buffers
-                // drop；内核在 ring 存活期间持有这些固定缓冲的 pin，直到 ring
-                // 关闭/注销。iovec 数组本身只在本调用期间被内核读取拷贝。
-                unsafe {
-                    ring.submitter()
-                        .register_buffers(&iovecs)
-                        .map_err(UringRelayError::Setup)?;
+                // 固定缓冲注册失败（典型是 `RLIMIT_MEMLOCK` 不足 → ENOMEM，
+                // 也可能是 seccomp 只拦 `io_uring_register`）不能当整个 ring
+                // 安装失败：同一条 ring 还支持普通 READ/WRITE，退化后仍是
+                // io_uring，auto 不必回退 epoll、require 也不应报错。
+                if let Err(err) = register_buffers(&ring, &iovecs) {
+                    had_registration_fallback = true;
+                    config.fixed_buffers = false;
+                    let fallback_no =
+                        BUFFER_REGISTRATION_FALLBACKS.fetch_add(1, Ordering::Relaxed) + 1;
+                    if fallback_no == 1 {
+                        // memlock 耗尽后每条新中继都会走到这里；只首条 warn，
+                        // 其余降为 debug，避免大量连接时刷屏。
+                        tracing::warn!(
+                            target: "nfrp::io_uring",
+                            error = %err,
+                            rlimit_memlock = ?memlock_limit(),
+                            "io_uring register_buffers 失败，已退化为普通 READ/WRITE（不注册固定缓冲）；\
+                             若为 ENOMEM，请提高 RLIMIT_MEMLOCK（ulimit -l）以保留固定缓冲"
+                        );
+                    } else {
+                        tracing::debug!(
+                            target: "nfrp::io_uring",
+                            error = %err,
+                            "io_uring register_buffers 失败，继续以普通 READ/WRITE 运行"
+                        );
+                    }
                 }
             }
 
@@ -424,6 +533,9 @@ mod imp {
                     state: SlotState::Free,
                 })
                 .collect();
+
+            stats.fixed_buffers_used = config.fixed_buffers;
+            stats.buffer_registration_fallbacks = u64::from(had_registration_fallback);
 
             // 计数器：到这一步说明 io_uring 已真正安装完成，接下来会发 op。
             ACTIVE_IO_URING_RELAYS.fetch_add(1, Ordering::Relaxed);
@@ -804,6 +916,33 @@ mod imp {
         )
     }
 
+    /// 注册固定缓冲；**失败不在这里上报**，由 [`Relay::new_with_register`]
+    /// 退化为同 ring 内的普通 READ/WRITE（memlock 不足很常见，不该让整个
+    /// io_uring 后端失败）。
+    fn register_fixed_buffers(ring: &IoUring, iovecs: &[libc::iovec]) -> io::Result<()> {
+        #[cfg(test)]
+        if TEST_FORCE_REGISTER_ENOMEM.swap(false, Ordering::SeqCst) {
+            return Err(io::Error::from_raw_os_error(libc::ENOMEM));
+        }
+        // SAFETY: `iovecs` 指向调用方即将移入 `Relay::buffers` 的堆缓冲；字段
+        // 声明顺序保证 ring 先于 buffers drop，内核在 ring 存活期间持有这些
+        // 固定缓冲的 pin，直到 ring 关闭/注销。iovec 数组本身只在本调用期间
+        // 被内核读取拷贝。
+        unsafe { ring.submitter().register_buffers(iovecs) }
+    }
+
+    /// 当前进程 `RLIMIT_MEMLOCK` 的 (soft, hard) 字节数；`getrlimit` 失败返回
+    /// `None`。只用于退化日志，帮助定位 `ENOMEM` 的 memlock 根因。
+    fn memlock_limit() -> Option<(u64, u64)> {
+        // SAFETY: `getrlimit` 只写入我们提供的、已清零的 `rlimit` 结构体。
+        let mut limit: libc::rlimit = unsafe { std::mem::zeroed() };
+        // SAFETY: `limit` 是有效的可写 `rlimit` 结构体。
+        if unsafe { libc::getrlimit(libc::RLIMIT_MEMLOCK, &mut limit) } != 0 {
+            return None;
+        }
+        Some((limit.rlim_cur as u64, limit.rlim_max as u64))
+    }
+
     /// 核心入口：对两个裸 fd 做 io_uring 双向中继。
     ///
     /// # Safety（逻辑上的调用约定，不由 `unsafe fn` 表达）
@@ -887,6 +1026,23 @@ mod imp {
                     Some(v) => std::env::set_var("NFRP_IO_URING", v),
                     None => std::env::remove_var("NFRP_IO_URING"),
                 }
+            }
+        }
+
+        /// 仅测试：arm 后下一次固定缓冲注册返回 `ENOMEM`；drop 时恢复，
+        /// 避免断言失败（panic）把注入状态留给同一测试进程里的后续测试。
+        struct RegisterEnomemGuard;
+
+        impl RegisterEnomemGuard {
+            fn arm() -> Self {
+                TEST_FORCE_REGISTER_ENOMEM.store(true, Ordering::SeqCst);
+                Self
+            }
+        }
+
+        impl Drop for RegisterEnomemGuard {
+            fn drop(&mut self) {
+                TEST_FORCE_REGISTER_ENOMEM.store(false, Ordering::SeqCst);
             }
         }
 
@@ -1012,6 +1168,212 @@ mod imp {
                     assert_eq!(counts.0, counts.1);
                 }
             }
+        }
+
+        /// 固定缓冲注册失败必须退化为同 ring 内的普通 READ/WRITE，而不是让
+        /// 整个 io_uring 中继失败。注入的注册函数分别模拟 `ENOMEM`（memlock
+        /// 不足的典型错误）与 `EPERM`（seccomp 只拦 `io_uring_register`），
+        /// 不依赖真实 `RLIMIT_MEMLOCK`，并在退化后完整跑一次往返验证数据。
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn register_buffers_failure_degrades_to_plain_read_write() {
+            if IoUring::new(8).is_err() {
+                eprintln!("skip: 当前内核/环境不支持 io_uring");
+                return;
+            }
+            let _lock = ENV_LOCK.lock().await;
+            for raw_errno in [libc::ENOMEM, libc::EPERM] {
+                let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let attempts_in = std::sync::Arc::clone(&attempts);
+                let stats_out =
+                    std::sync::Arc::new(tokio::sync::Mutex::new(IoUringStats::default()));
+                let stats_in = std::sync::Arc::clone(&stats_out);
+                let (_, counts) = roundtrip_with_relay(
+                    move |a, b| async move {
+                        let mut stats = stats_in.lock().await;
+                        let relay = Relay::new_with_register(
+                            a.as_raw_fd(),
+                            b.as_raw_fd(),
+                            IoUringConfig::default(),
+                            &mut stats,
+                            &mut |_ring, iovecs| {
+                                assert_eq!(iovecs.len(), 4, "默认 2 槽位/方向应注册 4 块缓冲");
+                                assert!(
+                                    iovecs.iter().all(|iov| iov.iov_len == 128 * 1024),
+                                    "默认固定缓冲应为 4 × 128 KiB"
+                                );
+                                attempts_in.fetch_add(1, Ordering::SeqCst);
+                                Err(io::Error::from_raw_os_error(raw_errno))
+                            },
+                        )
+                        .map_err(UringRelayError::into_io)?;
+                        assert!(
+                            !relay.config.fixed_buffers,
+                            "register_buffers 失败后必须切换为普通 READ/WRITE"
+                        );
+                        assert_eq!(
+                            relay.slot_count(),
+                            4,
+                            "退化不得缩槽位，仍应保持 2 槽位/方向的读写重叠"
+                        );
+                        relay.run().await.map_err(UringRelayError::into_io)
+                    },
+                    sample_payload(256 * 1024 + 11),
+                )
+                .await;
+                assert_eq!(counts.0, counts.1);
+                let stats = *stats_out.lock().await;
+                assert_eq!(
+                    attempts.load(Ordering::SeqCst),
+                    1,
+                    "必须实际尝试过一次固定缓冲注册"
+                );
+                assert!(!stats.fixed_buffers_used, "退化后固定缓冲不得标记为已使用");
+                assert_eq!(stats.buffer_registration_fallbacks, 1);
+                assert!(stats.read_ops > 0 && stats.write_ops > 0);
+                assert!(stats.read_bytes > 0 && stats.write_bytes > 0);
+            }
+        }
+
+        /// 固定缓冲模式（`fixed_buffers` / `fixed_buffers_used` /
+        /// `buffer_registration_fallbacks`）必须如实反映实际使用情况：
+        /// 显式关闭时绝不注册；默认开启时要么真的用上固定缓冲，要么如实报告
+        /// 退化（便于在极小 memlock 的 CI/容器里也能稳定通过）。
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn buffer_mode_stats_match_actual_mode() {
+            if IoUring::new(8).is_err() {
+                eprintln!("skip: 当前内核/环境不支持 io_uring");
+                return;
+            }
+            let _lock = ENV_LOCK.lock().await;
+            let (a, b) = tcp_pair().await;
+
+            let mut stats = IoUringStats::default();
+            let plain = Relay::new(
+                a.as_raw_fd(),
+                b.as_raw_fd(),
+                IoUringConfig {
+                    fixed_buffers: false,
+                    ..IoUringConfig::default()
+                },
+                &mut stats,
+            )
+            .expect("fixed_buffers=false 时不应注册固定缓冲");
+            assert!(!plain.config.fixed_buffers);
+            drop(plain);
+            assert!(!stats.fixed_buffers_used);
+            assert_eq!(stats.buffer_registration_fallbacks, 0);
+
+            let mut stats = IoUringStats::default();
+            let default_cfg = Relay::new(
+                a.as_raw_fd(),
+                b.as_raw_fd(),
+                IoUringConfig::default(),
+                &mut stats,
+            )
+            .expect("默认配置应能建立 ring");
+            let used_fixed = default_cfg.config.fixed_buffers;
+            drop(default_cfg);
+            assert_eq!(stats.fixed_buffers_used, used_fixed);
+            assert_eq!(
+                stats.buffer_registration_fallbacks,
+                u64::from(!used_fixed),
+                "只有真正发生注册失败时才允许留下退化计数"
+            );
+            if !used_fixed {
+                eprintln!("note: 当前进程 memlock 不足，默认固定缓冲已退化为普通 READ/WRITE");
+            }
+        }
+
+        /// x41 的 `require` 场景：修复前 `register_buffers` 返回 ENOMEM 会把
+        /// 整条中继判成 Setup 错误（`Cannot allocate memory`）。现在必须仍成功
+        /// 走 io_uring（relay 计数 +1、退化计数 +1），既不能报错也不能静默回退
+        /// epoll。通过 `NFRP_IO_URING=require` + 注入的注册失败走完整
+        /// `relay_between` 公共入口。
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn require_degrades_inside_uring_on_register_buffers_enomem() {
+            if IoUring::new(8).is_err() {
+                eprintln!("skip: 当前内核/环境不支持 io_uring");
+                return;
+            }
+            let _lock = ENV_LOCK.lock().await;
+            let _env = EnvGuard::set("require");
+            let before_relays = super::super::io_uring_relay_count();
+            let before_fallbacks = super::super::io_uring_buffer_fallback_count();
+            let _armed = RegisterEnomemGuard::arm();
+            let payload = sample_payload(256 * 1024 + 9);
+            let (got, counts) = roundtrip_with_relay(
+                |mut a, mut b| async move { crate::util::relay_between(&mut a, &mut b).await },
+                payload.clone(),
+            )
+            .await;
+            assert_eq!(got, payload);
+            assert_eq!(counts, (payload.len() as u64, payload.len() as u64));
+            assert_eq!(
+                super::super::io_uring_relay_count(),
+                before_relays + 1,
+                "require 下必须仍成功建立 io_uring 中继，而不是报 ENOMEM 或回退 epoll"
+            );
+            assert_eq!(
+                super::super::io_uring_buffer_fallback_count(),
+                before_fallbacks + 1,
+                "固定缓冲注册失败必须走同 ring 退化并计数"
+            );
+            assert!(
+                !super::TEST_FORCE_REGISTER_ENOMEM.load(Ordering::SeqCst),
+                "注入的注册失败应恰好被消费一次"
+            );
+        }
+
+        /// x41 的规模回归：默认每条中继注册 4 × 128 KiB = 512 KiB，8 MiB 的
+        /// `RLIMIT_MEMLOCK` 只够 15 条固定缓冲中继。`require` 下并发 20 条裸
+        /// TCP 中继必须全部成功：第 16 条起在同 ring 内退化为普通 READ/WRITE，
+        /// 而不是修复前那样返回 `ENOMEM`。在默认限额（如 64 MiB）下全部走
+        /// 固定缓冲；把进程 memlock 降到 8 MiB 后跑本测试可实际命中退化
+        /// （`fallbacks = 5`），同时验证不会回退 epoll（relay 计数 +20）。
+        /// 64 KiB 时内核只够约 8 个空 ring，测试自动降到 4 条并发，仍覆盖
+        /// 「注册 ENOMEM → 同 ring 退化」；超过空 ring 上限的 setup 失败属于
+        /// 文档写明的残余限制（`Auto` 回退 epoll / `Require` 报错）。
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn require_many_concurrent_relays_survive_low_memlock() {
+            if IoUring::new(8).is_err() {
+                eprintln!("skip: 当前内核/环境不支持 io_uring");
+                return;
+            }
+            let _lock = ENV_LOCK.lock().await;
+            let _env = EnvGuard::set("require");
+            let before_relays = super::super::io_uring_relay_count();
+            let before_fallbacks = super::super::io_uring_buffer_fallback_count();
+            let soft_memlock = memlock_limit().map(|(soft, _)| soft).unwrap_or(u64::MAX);
+            // 极小 memlock 下 ring 自身页也不够 20 个空 ring：缩小并发数，
+            // 只验证退化路径，不要求绕过内核 io_uring_setup 的限额。
+            let relays = if soft_memlock < 512 * 1024 { 4 } else { 20 };
+            let mut tasks = Vec::with_capacity(relays);
+            for _ in 0..relays {
+                tasks.push(tokio::spawn(async move {
+                    let _ =
+                        roundtrip_with_relay(
+                            |mut a, mut b| async move {
+                                crate::util::relay_between(&mut a, &mut b).await
+                            },
+                            sample_payload(128 * 1024 + 1),
+                        )
+                        .await;
+                }));
+            }
+            for task in tasks {
+                task.await.expect("并发中继任务 panic");
+            }
+            assert_eq!(
+                super::super::io_uring_relay_count(),
+                before_relays + relays as u64,
+                "require 下所有并发中继必须全部成功建立 io_uring 中继"
+            );
+            let fallbacks = super::super::io_uring_buffer_fallback_count() - before_fallbacks;
+            eprintln!(
+                "{relays} concurrent relays (RLIMIT_MEMLOCK soft={soft_memlock}): \
+                 buffer_registration_fallbacks={fallbacks}"
+            );
+            assert!(fallbacks <= relays as u64);
         }
 
         /// 并发双向回显：两方向同时有大流量，验证无丢字节/错序/重复。
