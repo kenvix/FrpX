@@ -4257,9 +4257,11 @@ port = 48363
         apply_server_cli_flags(&mut cfg, &old, false).unwrap();
         assert_eq!(cfg.bind_port, Some(17123));
         // 读文件模式只覆盖显式 flag，不拿官方默认值盖掉配置。
-        let mut cfg = ServerConfig::default();
-        cfg.bind_addr = "10.0.0.1".into();
-        cfg.proxy_bind_addr = "10.0.0.2".into();
+        let mut cfg = ServerConfig {
+            bind_addr: "10.0.0.1".into(),
+            proxy_bind_addr: "10.0.0.2".into(),
+            ..Default::default()
+        };
         apply_server_cli_flags(&mut cfg, &cli, false).unwrap();
         assert_eq!(cfg.bind_addr, "10.0.0.1");
         assert_eq!(cfg.proxy_bind_addr, "10.0.0.2");

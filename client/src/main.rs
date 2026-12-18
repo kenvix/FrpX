@@ -817,10 +817,7 @@ async fn nathole_discover(
         .map(std::path::Path::to_path_buf)
         .unwrap_or_else(|| default_config_path("client.toml"));
     // 官方先 `LoadClientConfig(cfgFile)`，失败时静默改用空配置 + Complete。
-    let mut cfg = match load_client_config(&config_path, strict) {
-        Ok(cfg) => cfg,
-        Err(_) => ClientConfig::default(),
-    };
+    let mut cfg = load_client_config(&config_path, strict).unwrap_or_default();
     if cfg.nat_hole_stun_server.trim().is_empty() {
         // 官方 `ClientCommonConfig.Complete()` 默认值。
         cfg.nat_hole_stun_server = "stun.easyvoip.com:3478".to_string();
