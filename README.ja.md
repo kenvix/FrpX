@@ -266,7 +266,7 @@ wire format は 0.6.x とバイト単位で同一になります。
 
 ### エンジニアリング品質
 
-自動テスト 2202 件を通過。実際の QUIC スタックのハンドシェイク、エンドツーエンド
+自動テスト 2395 件を通過。実際の QUIC スタックのハンドシェイク、エンドツーエンド
 統合、公式 frpc/frps から取得した暗号文に対する復号回帰を含みます。
 `cargo audit` の脆弱性検出はゼロ、許容している unmaintained 警告が 1 件
 （chrono 0.4.45、修正版なし。詳細は QUALITY.md）。リリース成果物には
@@ -470,7 +470,7 @@ wire magic とバージョン文字列、パッケージ内の `frps` / `frpc` �
 ```bash
 cargo fmt --all -- --check                              # フォーマット
 cargo clippy --workspace --all-targets -- -D warnings   # 静的解析、警告 0
-cargo test --workspace                                  # 2202 通過 / 0 失敗 / 16 ignored（Windows）/ 13（Linux）
+cargo test --workspace                                  # 2395 通過 / 0 失敗 / 16 ignored（Windows）/ 13（Linux）
 ```
 
 ignored の件数はプラットフォームで異なります。Windows は 16 件（管理者権限と

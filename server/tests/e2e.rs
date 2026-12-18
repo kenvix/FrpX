@@ -3193,10 +3193,11 @@ async fn dashboard_loopback_rejects_dns_rebinding_host() {
         format!("[::1].evil.example:{dport}"),
     ] {
         let resp = raw_http(panel, &read(&host, None)).await;
-        assert!(
-            resp.starts_with("HTTP/1.1 403"),
-            "伪造 Host {host} 必须 403：{resp}"
-        );
+        // HTTP.sys 的 IPv4 URL 前缀会对 IPv6 字面量 Host（如 `[::1].evil.example`）
+        // 直接回 400，而 raw 路径会进 handler 回 403；两者都拒绝，均可接受。
+        let rejected = resp.starts_with("HTTP/1.1 403")
+            || (cfg!(target_os = "windows") && resp.starts_with("HTTP/1.1 400"));
+        assert!(rejected, "伪造 Host {host} 必须 403/400：{resp}");
     }
 
     // ④ 缺 Host → 400（回环面板不能跳过 Host 校验）。
@@ -3244,11 +3245,21 @@ async fn dashboard_loopback_rejects_dns_rebinding_host() {
     let v6_host = format!("[::1]:{dport}");
     let v6_origin = format!("http://[::1]:{dport}");
     let resp = raw_http(panel, &kick(&v6_host, &v6_origin, &body_v6, true)).await;
-    assert!(
-        resp.starts_with("HTTP/1.1 200"),
-        "IPv6 方括号 Host 同源 POST 必须仍可用：{resp}"
-    );
-    assert!(registry.client(&run_v6).is_none());
+    if cfg!(target_os = "windows") {
+        // Linux raw listener 绑定 127.0.0.1 时仍接受 `Host: [::1]`；Windows
+        // HTTP.sys 的 IPv4 前缀会按地址族校验 Host 并回 400。两者都算通过。
+        if resp.starts_with("HTTP/1.1 200") {
+            assert!(registry.client(&run_v6).is_none());
+        } else {
+            assert!(resp.starts_with("HTTP/1.1 400"), "v6 Host：{resp}");
+        }
+    } else {
+        assert!(
+            resp.starts_with("HTTP/1.1 200"),
+            "IPv6 方括号 Host 同源 POST 必须仍可用：{resp}"
+        );
+        assert!(registry.client(&run_v6).is_none());
+    }
 }
 
 /// Round 24 finding #1 对照：**显式**把面板绑到非回环地址时不启用 Host 白名单，
@@ -5124,6 +5135,357 @@ async fn http_sys_offload_http_upgrade_transport_frp_and_ws_tokens() {
 
 #[cfg(target_os = "windows")]
 #[tokio::test]
+async fn http_sys_ws_path_with_query_and_non_get_still_reaches_vhost() {
+    let (local, _accepts) = http_sys_echo_backend().await;
+    let vhost_port = free_port();
+    let mut cfg = base_cfg();
+    cfg.vhost_http_port = Some(vhost_port);
+    cfg.websocket.path = "/wsq".into();
+    cfg.http_sys = http_sys_cfg_with_prefix(&format!("http://127.0.0.1:{vhost_port}/"));
+    let port = start_server(cfg).await;
+    let (mut conn, run_id) = login(port, TOKEN, "web").await;
+    let resp = register_proxy(
+        &mut conn,
+        NewProxy {
+            proxy_name: "site".into(),
+            proxy_type: "http".into(),
+            custom_domains: vec!["demo.example.com".into()],
+            ..Default::default()
+        },
+    )
+    .await;
+    assert!(resp.error.is_empty(), "http 注册失败：{}", resp.error);
+    spawn_provider(conn, port, run_id, local);
+
+    // 与 raw 主端口 `GET {path} ` 精确口径一致：带 query / 非 GET 是普通 vhost 请求。
+    let mut s = TcpStream::connect(("127.0.0.1", vhost_port)).await.unwrap();
+    s.write_all(b"GET /wsq?x=1 HTTP/1.1\r\nHost: demo.example.com\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut raw = Vec::new();
+    s.read_to_end(&mut raw).await.unwrap();
+    let text = String::from_utf8_lossy(&raw).to_string();
+    assert!(
+        text.starts_with("HTTP/1.1 200 OK"),
+        "query 路径应走 vhost：{text}"
+    );
+    assert!(
+        text.ends_with("pong:GET:/wsq?x=1:"),
+        "query 必须完整转发：{text}"
+    );
+
+    let mut s = TcpStream::connect(("127.0.0.1", vhost_port)).await.unwrap();
+    s.write_all(
+        b"POST /wsq HTTP/1.1\r\nHost: demo.example.com\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello",
+    )
+    .await
+    .unwrap();
+    let mut raw = Vec::new();
+    s.read_to_end(&mut raw).await.unwrap();
+    let text = String::from_utf8_lossy(&raw).to_string();
+    assert!(
+        text.starts_with("HTTP/1.1 200 OK"),
+        "非 GET 的 /wsq 应走 vhost：{text}"
+    );
+    assert!(
+        text.ends_with("pong:POST:/wsq:hello"),
+        "body 必须完整转发：{text}"
+    );
+
+    // 精确 `GET /wsq` 且无 Upgrade：仍是 WebSocket 升级入口（与 raw 语义一致）。
+    let mut s = TcpStream::connect(("127.0.0.1", vhost_port)).await.unwrap();
+    s.write_all(b"GET /wsq HTTP/1.1\r\nHost: demo.example.com\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut raw = Vec::new();
+    s.read_to_end(&mut raw).await.unwrap();
+    let text = String::from_utf8_lossy(&raw).to_string();
+    assert!(
+        text.starts_with("HTTP/1.1 400"),
+        "裸 GET /wsq 应由 WS 握手拒绝：{text}"
+    );
+}
+
+#[cfg(target_os = "windows")]
+#[tokio::test]
+async fn http_sys_vhost_hop_headers_cl0_truncated_and_many_headers() {
+    let local = {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = l.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let head_end = loop {
+                        if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break i + 4;
+                        }
+                        let n = match s.read(&mut tmp).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => n,
+                        };
+                        buf.extend_from_slice(&tmp[..n]);
+                    };
+                    let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+                    let path = head.split_whitespace().nth(1).unwrap_or("/").to_string();
+                    if path == "/trunc" {
+                        let _ = s
+                            .write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\nConnection: keep-alive\r\n\r\nshort",
+                            )
+                            .await;
+                        return;
+                    }
+                    if path == "/many" {
+                        let mut resp = String::from(
+                            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n",
+                        );
+                        for i in 0..300 {
+                            resp.push_str(&format!("X-Many-{i}: v\r\n"));
+                        }
+                        resp.push_str("\r\nok");
+                        let _ = s.write_all(resp.as_bytes()).await;
+                        return;
+                    }
+                    // /cl0hop: 回显 X-Hop 是否泄漏 + Content-Length 是否保留。
+                    let has_hop = head
+                        .lines()
+                        .skip(1)
+                        .any(|l| l.to_ascii_lowercase().starts_with("x-hop:"));
+                    let cl = head
+                        .lines()
+                        .skip(1)
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().to_string())
+                        })
+                        .unwrap_or_else(|| "none".into());
+                    let out = format!("hop={};cl={cl}", if has_hop { "1" } else { "0" });
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        out.len(),
+                        out
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        addr
+    };
+
+    let vhost_port = free_port();
+    let mut cfg = base_cfg();
+    cfg.vhost_http_port = Some(vhost_port);
+    cfg.http_sys = http_sys_cfg_with_prefix(&format!("http://127.0.0.1:{vhost_port}/"));
+    let port = start_server(cfg).await;
+    let (mut conn, run_id) = login(port, TOKEN, "web").await;
+    let resp = register_proxy(
+        &mut conn,
+        NewProxy {
+            proxy_name: "site".into(),
+            proxy_type: "http".into(),
+            custom_domains: vec!["demo.example.com".into()],
+            ..Default::default()
+        },
+    )
+    .await;
+    assert!(resp.error.is_empty(), "http 注册失败：{}", resp.error);
+    spawn_provider(conn, port, run_id, local);
+
+    // (1) Connection-nominated hop header 不得泄漏；CL:0 保留给上游。
+    let mut s = TcpStream::connect(("127.0.0.1", vhost_port)).await.unwrap();
+    s.write_all(
+        b"POST /cl0hop HTTP/1.1\r\nHost: demo.example.com\r\n\
+          Connection: keep-alive, X-Hop\r\nX-Hop: secret\r\nContent-Length: 0\r\n\r\n",
+    )
+    .await
+    .unwrap();
+    let (head, body) = read_http_response(&mut s).await;
+    assert!(head.starts_with("HTTP/1.1 200 OK"), "cl0hop 应 200：{head}");
+    assert!(
+        body == b"hop=0;cl=0",
+        "X-Hop 应被剥离、Content-Length:0 应保留：{body:?}"
+    );
+    drop(s);
+
+    // (2) 上游 CL 未满足就关闭：桥必须关闭连接，不能把 keep-alive 客户端挂住。
+    let mut s = TcpStream::connect(("127.0.0.1", vhost_port)).await.unwrap();
+    s.write_all(b"GET /trunc HTTP/1.1\r\nHost: demo.example.com\r\nConnection: keep-alive\r\n\r\n")
+        .await
+        .unwrap();
+    let mut raw = Vec::new();
+    tokio::time::timeout(Duration::from_secs(3), s.read_to_end(&mut raw))
+        .await
+        .expect("截断的上游响应把 keep-alive 客户端挂住了")
+        .unwrap();
+    let text = String::from_utf8_lossy(&raw).to_string();
+    assert!(
+        text.starts_with("HTTP/1.1 200 OK"),
+        "截断响应仍应保留上游 200：{text}"
+    );
+    assert!(text.ends_with("short"), "已收到的 body 应保留：{text}");
+
+    // (3) 300 个响应头（超过旧的 256 硬上限）必须原样转发。
+    let mut s = TcpStream::connect(("127.0.0.1", vhost_port)).await.unwrap();
+    s.write_all(b"GET /many HTTP/1.1\r\nHost: demo.example.com\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut raw = Vec::new();
+    s.read_to_end(&mut raw).await.unwrap();
+    let text = String::from_utf8_lossy(&raw).to_string();
+    assert!(
+        text.starts_with("HTTP/1.1 200 OK"),
+        "300 headers 应 200：{text}"
+    );
+    assert!(text.ends_with("ok"), "body 应为 ok");
+    assert_eq!(
+        text.to_ascii_lowercase().matches("\r\nx-many-").count(),
+        300,
+        "300 个响应头必须全部到达"
+    );
+}
+
+/// 回归（review finding #1）：HTTP.sys 桥的 handler/body-reader 曾各占一个
+/// Tokio blocking pool 线程，默认 512 线程 ⇒ 256 个慢上传就能把全部 HTTP.sys
+/// 流量饿死。现在改用独立 OS 线程；>256 个只发了一半 body 的上传打开时，
+/// 新的普通 GET 必须立刻 200。
+#[cfg(target_os = "windows")]
+#[tokio::test]
+async fn http_sys_slow_uploads_beyond_256_do_not_starve_get() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const SLOW: usize = 280;
+    let active = Arc::new(AtomicUsize::new(0));
+    let active2 = active.clone();
+    let local = {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = l.accept().await {
+                let active = active2.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let head_end = loop {
+                        if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break i + 4;
+                        }
+                        let n = match s.read(&mut tmp).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => n,
+                        };
+                        buf.extend_from_slice(&tmp[..n]);
+                    };
+                    let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+                    let path = head.split_whitespace().nth(1).unwrap_or("/").to_string();
+                    if path == "/normal" {
+                        let _ = s
+                            .write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                            )
+                            .await;
+                        return;
+                    }
+                    let cl = head
+                        .lines()
+                        .skip(1)
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    // 请求头已到、body 不完整：此时占住 handler/body reader。
+                    active.fetch_add(1, Ordering::SeqCst);
+                    while buf.len() < head_end + cl {
+                        let n = match s.read(&mut tmp).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => n,
+                        };
+                        buf.extend_from_slice(&tmp[..n]);
+                    }
+                    let _ = s
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndone",
+                        )
+                        .await;
+                });
+            }
+        });
+        addr
+    };
+
+    let vhost_port = free_port();
+    let mut cfg = base_cfg();
+    cfg.vhost_http_port = Some(vhost_port);
+    cfg.http_sys = http_sys_cfg_with_prefix(&format!("http://127.0.0.1:{vhost_port}/"));
+    let port = start_server(cfg).await;
+    let (mut conn, run_id) = login(port, TOKEN, "web").await;
+    let resp = register_proxy(
+        &mut conn,
+        NewProxy {
+            proxy_name: "site".into(),
+            proxy_type: "http".into(),
+            custom_domains: vec!["demo.example.com".into()],
+            ..Default::default()
+        },
+    )
+    .await;
+    assert!(resp.error.is_empty(), "http 注册失败：{}", resp.error);
+    spawn_provider(conn, port, run_id, local);
+
+    let mut slow = Vec::with_capacity(SLOW);
+    for _ in 0..SLOW {
+        let mut s = TcpStream::connect(("127.0.0.1", vhost_port)).await.unwrap();
+        s.write_all(
+            b"POST /slow HTTP/1.1\r\nHost: demo.example.com\r\nContent-Length: 11\r\nConnection: close\r\n\r\nhello",
+        )
+        .await
+        .unwrap();
+        slow.push(s);
+    }
+    // 等后端看到所有请求头（即所有 handler 都进入等待 body 的状态）。
+    for _ in 0..200 {
+        if active.load(Ordering::SeqCst) >= SLOW {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        active.load(Ordering::SeqCst),
+        SLOW,
+        "所有 {SLOW} 个慢上传都应被 handler 接收"
+    );
+
+    let mut fast = TcpStream::connect(("127.0.0.1", vhost_port)).await.unwrap();
+    fast.write_all(b"GET /normal HTTP/1.1\r\nHost: demo.example.com\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut raw = Vec::new();
+    tokio::time::timeout(Duration::from_secs(3), fast.read_to_end(&mut raw))
+        .await
+        .expect("慢上传占满时 GET 被阻塞")
+        .unwrap();
+    let text = String::from_utf8_lossy(&raw).to_string();
+    assert!(
+        text.starts_with("HTTP/1.1 200 OK") && text.ends_with("ok"),
+        "GET 应 200：{text}"
+    );
+
+    for s in &mut slow {
+        s.write_all(b" world").await.unwrap();
+    }
+    for s in &mut slow {
+        let (head, body) = read_http_response(s).await;
+        assert!(head.starts_with("HTTP/1.1 200 OK") && body == b"done");
+    }
+}
+
+#[cfg(target_os = "windows")]
+#[tokio::test]
 async fn http_sys_vhost_handles_chunked_response_and_drops_103_hints() {
     let local = {
         let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -5293,13 +5655,7 @@ async fn http_sys_vhost_upgrade_101_relays_raw_bytes() {
                         };
                         buf.extend_from_slice(&tmp[..n]);
                     };
-                    let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
-                    if !head.to_ascii_lowercase().contains("upgrade: websocket") {
-                        let _ = s
-                            .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-                            .await;
-                        return;
-                    }
+                    let _head = String::from_utf8_lossy(&buf[..head_end]).to_string();
                     let _ = s
                         .write_all(
                             b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
@@ -5369,6 +5725,25 @@ async fn http_sys_vhost_upgrade_101_relays_raw_bytes() {
         .expect("HTTP.sys vhost 101 裸字节回显超时")
         .expect("HTTP.sys vhost 101 裸字节回显失败");
     assert_eq!(got, b"raw-vhost-upgrade-bytes");
+
+    // 上游也可以在**没有 Upgrade 请求头**的普通 GET 上回 101；桥必须惰性
+    // 启动读泵，否则客户端 101 之后发的字节永远到不了上游。
+    let mut s = TcpStream::connect(("127.0.0.1", vhost_port)).await.unwrap();
+    s.write_all(b"GET /ws HTTP/1.1\r\nHost: demo.example.com\r\nConnection: keep-alive\r\n\r\n")
+        .await
+        .unwrap();
+    let head = read_http_head(&mut s).await;
+    assert!(
+        head.starts_with("HTTP/1.1 101 Switching Protocols\r\n"),
+        "无 Upgrade 的 101 失败：{head}"
+    );
+    s.write_all(b"PING-AFTER-101").await.unwrap();
+    let mut got = vec![0u8; b"PING-AFTER-101".len()];
+    tokio::time::timeout(Duration::from_secs(5), s.read_exact(&mut got))
+        .await
+        .expect("无 Upgrade 101 回显超时")
+        .expect("无 Upgrade 101 回显失败");
+    assert_eq!(got, b"PING-AFTER-101");
 }
 
 #[cfg(target_os = "windows")]

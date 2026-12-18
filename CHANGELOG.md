@@ -47,6 +47,37 @@
 
 ## [Unreleased]
 
+### Added
+
+- **Round 26（Windows HTTP.sys offload，默认开启）** —— 问题：Windows 上 frps 的
+  vhost HTTP/HTTPS 与升级传输全在用户态 Tokio 里逐字节解析/拷贝，无法利用内核
+  HTTP.sys 的连接管理、TLS 终止与 HTTP/2；结论：新增 `[httpSys]` 配置（Windows
+  默认 `enable = true`，`false` 关闭，非 Windows 静默忽略），把 vhost HTTP/HTTPS、
+  WebSocket/WSS 与 `http-upgrade`/`http-upgrade-tls` 交给 HTTP.sys；URL ACL / 证书
+  绑定失败只打 warning 并对该端口回退 raw listener。HTTPS 需预先把证书导入
+  `LocalMachine\My` 并用 `netsh http add sslcert` 绑定（不写 Root store）。已知
+  限制：`103` 等非 100/101 interim 响应会被丢弃；HTTP/2 WebSocket(RFC 8441) 不支持。
+  回归测试：`server/src/serve/http_sys.rs` 单测、`server/tests/e2e.rs::http_sys_*`、
+  `server/tests/httpsys_ffi.rs`（真实 HTTP.sys 请求队列/101 OPAQUE/SSL URL 绑定）。
+- **Round 26（webServer / metricsServer 纯 HTTP offload）** —— 同一 `[httpSys]` 开关下，
+  纯 HTTP 的 `webServer` 与 `metricsServer` 也由 HTTP.sys 接管（ACL / 并发闸门 / CSRF /
+  Host 回环闸门 / absolute-form 归一化保留；端口冲突或 TLS 配置时回退 raw rustls）；
+  回归测试：`server/tests/http_sys_admin_offload.rs`。
+- **Round 26（HTTP.sys 桥并发与边界修复）** —— 修复慢上传把 Tokio blocking pool
+  (512 线程) 耗尽导致全部 HTTP.sys 流量饿死（改独立 OS 线程 + 并发闸门）、HTTP/2 流式
+  请求体被 FILL_BUFFER 缓冲到 64 KiB/END_STREAM、上游截断 Content-Length 时 keep-alive
+  客户端挂住、Connection 点名的逐跳头泄漏、`Content-Length: 0` 丢失、WS/升级路径带
+  query 误吞普通 vhost 请求、无 Upgrade 的 101 单向隧道、响应头 256 上限；回归测试：
+  `server/tests/e2e.rs::http_sys_*`（含 280 慢上传并发、截断响应、300 响应头、query/CL0/
+  hop-by-hop 等）。
+- **Round 26（HTTP Upgrade 传输）** —— 新增 `transport.protocol = "http-upgrade"` /
+  `"http-upgrade-tls"`：HTTP `101` 之后直接发送裸二进制流，无 WebSocket 帧；`Upgrade`
+  可发 `frp` 或伪装 `websocket`，自定义路径由 `[transport.httpUpgrade] path` 配置；
+  明文/HTTPS 均可（`tls.enable` 或 `http-upgrade-tls` 强制）。回归测试：
+  `common/src/http_upgrade.rs` 单测、`common/tests/http_upgrade_config.rs`、
+  `server/tests/http_upgrade_e2e.rs`、`client/tests/http_upgrade_e2e.rs`、
+  `server/tests/e2e.rs::http_sys_offload_http_upgrade_transport_frp_and_ws_tokens`。
+
 ### Docs
 
 - **Unreleased · 2026-11-21** —— 问题：README 里 pprof 被写成「Unix 有，Windows 501」，

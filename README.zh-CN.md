@@ -128,7 +128,28 @@ nfrp-common = "0.6"
 - yamux 多路复用（`transport.tcpMux`），控制连接与工作连接复用一条 TCP
 - TLS 加密（`transport.tls`），含官方自定义首字节伪装；服务端默认自动生成自签名证书，也支持 `certFile` / `keyFile` 自定义证书，以及 `trustedCaFile` 开启客户端证书（mTLS）；客户端可配 `certFile` / `keyFile` 出示身份
 - WebSocket / WSS（`websocket = true`），同一端口按路径自动识别，可穿透只放行 HTTP 的防火墙
+- HTTP Upgrade 传输（`transport.protocol = "http-upgrade"` / `http-upgrade-tls`）：HTTP `101` 之后直接跑裸二进制流，不加 WebSocket 帧；`Upgrade` 可发 `frp` 或伪装成 `websocket`，路径与令牌通过 `[transport.httpUpgrade]` 配置
 - Proxy Protocol v1 / v2，把真实客户端 IP 透传给 Nginx / HAProxy / 后端应用
+
+### Windows HTTP.sys 内核态 offload（默认开启）
+
+Windows 上 frps 默认用内核 **HTTP.sys** 承载高流量 HTTP 面：
+
+- vhost HTTP / HTTPS（`vhostHTTPPort` / `vhostHTTPSPort`；由 HTTP.sys 终止 TLS，再按普通 `http` vhost 路由）
+- `websocket` / `wss` 与 `http-upgrade` / `http-upgrade-tls` 传输，**前提是客户端连到 HTTP.sys URL 前缀**（通常是 `vhostHTTPPort` / `vhostHTTPSPort`，或显式 `httpUrlPrefixes` / `httpsUrlPrefixes`），含自定义路径及 `Upgrade: frp` / `Upgrade: websocket` 两种令牌；客户端仍连裸 `bindPort` 时走原有 raw 主监听
+- 纯 HTTP 的 `webServer`（面板/API/pprof）与 `metricsServer`；配了 `webServer.tls` / `metricsServer.tls` 的管理监听仍走 raw rustls（HTTP.sys 不会加载 `certFile` / `keyFile`）
+
+```toml
+[httpSys]
+enable = true                         # Windows 默认；false 关闭 offload，回到 raw listener
+httpUrlPrefixes = ["http://+:80/"]    # 可选；不写则从 vhostHTTPPort 推导
+httpsUrlPrefixes = ["https://+:443/"] # 可选；需要已有 HTTP.sys SSL 证书绑定
+```
+
+- 不写前缀列表时，按 `vhostHTTPPort` / `vhostHTTPSPort` 与绑定地址推导：`127.0.0.1` 只绑回环，`0.0.0.0` 才用 `+`；HTTPS 只有检测到该端口已有 HTTP.sys SSL 绑定才自动接管，否则保留 raw HTTPS listener。
+- HTTPS 证书需导入 `LocalMachine\My` 并通过 HTTP.sys 绑定（`netsh http add sslcert ipport=...` / `hostnameport=...`）；NFRP 不写 Windows 证书存储 / Root store。
+- URL ACL / 证书 / 绑定失败会打 warning，并在该端口存在 raw vhost/管理监听时回退 raw；只存在于显式 `httpUrlPrefixes` 的端口没有 raw 回退。非管理员在 Windows 上若未加 URL ACL 不能绑通配 `+`，因此常见非管理员方案是显式回环前缀。`enable = false` 可完全关闭；非 Windows 平台静默忽略此段。
+- 已知 HTTP.sys 限制：除 `100` / `101` 外的 interim response（如 `103 Early Hints`）会被丢弃；不支持 HTTP/2 WebSocket（RFC 8441，走 HTTP/1.1 Upgrade）；vhost HTTP `CONNECT`（authority-form）会被 HTTP.sys 在进入应用前拒绝（需要 raw CONNECT 请关闭 offload）；chunked 请求的 trailers 不转发（响应 trailers 保留）；`Host` 末尾带点会被 HTTP.sys 自己回 400；HTTP.sys 前缀上的 WS/http-upgrade 精确路径会遮蔽同路径的 `http` 路由（带 query 或非 GET 仍走 vhost）。`vhostHTTPSPort` 被接管后 TLS 在 HTTP.sys 终止，该端口上的 `https` SNI 透传代理不再生效，且绑定证书必须覆盖所有 vhost 域名。`vhostHTTPPort == bindPort`（主端口复用）继续走 raw。优雅关闭时在途请求可能被提前中断。
 
 ### 客户端插件
 
@@ -238,7 +259,7 @@ quic = true
 
 ### 工程质量
 
-2202 个自动化测试，含真实 QUIC 栈握手、端到端集成、官方抓包密文解密回归；
+2395 个自动化测试，含真实 QUIC 栈握手、端到端集成、官方抓包密文解密回归；
 `cargo audit` 0 条漏洞、1 条允许的 unmaintained 警告（chrono 0.4.45，上游无修复
 版本，详见 QUALITY.md）；发布产物附 `SHA256SUMS` + Ed25519 签名。仓库内有 4 个可复现的
 `cargo-fuzz` target（`config_toml`、`http_head`、`frp_v1_frame`、`frp_v2_frame`），
@@ -277,6 +298,12 @@ p2p_port = 7002
 dashboard_port = 7500
 dashboard_user = "admin"
 dashboard_pwd = "换成一个强口令"
+
+# Windows（默认开启）：HTTP.sys 内核 offload；承载 vhost HTTP/HTTPS、升级传输、纯 HTTP 面板/指标
+# [httpSys]
+# enable = true
+# httpUrlPrefixes = ["http://+:8080/"]
+# httpsUrlPrefixes = ["https://+:8443/"]
 ```
 
 ```bash
@@ -298,6 +325,13 @@ name = "ssh"
 type = "tcp"
 local_addr = "127.0.0.1:22"
 remote_port = 6000
+
+# 可选：HTTP 101 之后直接跑裸字节流的传输
+# [transport]
+# protocol = "http-upgrade"       # 或 http-upgrade-tls
+# [transport.httpUpgrade]
+# path = "/~!frp-upgrade"
+# upgrade = "frp"                 # 或 "websocket" 伪装
 ```
 
 ```bash
@@ -402,7 +436,7 @@ NFrp 可运行在官方 frp 的任一侧，双向实测通过：
 ```bash
 cargo fmt --all -- --check                              # 格式
 cargo clippy --workspace --all-targets -- -D warnings   # 静态检查，0 告警
-cargo test --workspace                                  # 2202 通过 / 0 失败 / 16 ignored（Windows）/ 13（Linux）
+cargo test --workspace                                  # 2395 通过 / 0 失败 / 16 ignored（Windows）/ 13（Linux）
 ```
 
 ignored 数按平台不同：Windows 16 条（3 条需要管理员权限与 `wintun.dll` 的

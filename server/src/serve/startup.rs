@@ -1003,22 +1003,51 @@ pub async fn serve_on_with(
                 dash_host
             );
         }
+        #[cfg(target_os = "windows")]
+        let main_port = addr.port();
         let addr = util::resolve_addr(&format!("{dash_host}:{dport}"))
             .await
             .with_context(|| format!("解析面板地址 {dash_host}:{dport} 失败"))?;
-        let listener = TcpListener::bind(addr)
-            .await
-            .with_context(|| format!("监听 {addr} 失败（面板端口可能被占用）"))?;
         // 官方 `[webServer.tls]`：cert/key 同时配置时整个面板只接受 HTTPS。
         // 证书加载失败直接阻止启动，不能静默退回 HTTP。
+        // TLS 走 raw rustls（HTTP.sys HTTPS 需要另外的 sslcert 绑定，不使用
+        // 这里的 certFile/keyFile），所以有 TLS 时不做自动 offload。
         let tls_acceptor = https_tls_acceptor(cfg.web_tls(), "加载面板 HTTPS 证书失败")?;
-        tasks.spawn(dashboard::run_with_tls(
-            listener,
-            registry.clone(),
-            dashboard_auth.clone(),
-            cfg.clone(),
-            tls_acceptor,
-        ));
+        #[cfg(target_os = "windows")]
+        let offloaded = if cfg.http_sys.enable && tls_acceptor.is_none() {
+            let bound = super::http_sys::start_dashboard(
+                &cfg,
+                &registry,
+                dashboard_auth.clone(),
+                dash_host,
+                dport,
+                main_port,
+            );
+            let active = bound.has_queues();
+            if active {
+                tasks.spawn(async move {
+                    let _keep_bound = bound;
+                    std::future::pending::<()>().await;
+                });
+            }
+            active
+        } else {
+            false
+        };
+        #[cfg(not(target_os = "windows"))]
+        let offloaded = false;
+        if !offloaded {
+            let listener = TcpListener::bind(addr)
+                .await
+                .with_context(|| format!("监听 {addr} 失败（面板端口可能被占用）"))?;
+            tasks.spawn(dashboard::run_with_tls(
+                listener,
+                registry.clone(),
+                dashboard_auth.clone(),
+                cfg.clone(),
+                tls_acceptor,
+            ));
+        }
     }
 
     // 配置热重载：改完日志级别/面板密码不用重启
@@ -1179,27 +1208,54 @@ pub async fn serve_on_with(
     // 与 webServer 不同，它不提供面板页面或管理 API。TLS 在 bind 前加载，
     // 证书有误会直接终止启动，而不是悄悄退回明文。
     if cfg.metrics_server.is_enabled() {
+        #[cfg(target_os = "windows")]
+        let main_port = addr.port();
         let ms = cfg.metrics_server.clone();
         let ms_addr = ms.effective_addr();
         let addr = util::resolve_addr(&format!("{ms_addr}:{}", ms.port))
             .await
             .with_context(|| format!("解析 metricsServer 地址 {ms_addr}:{} 失败", ms.port))?;
         let tls_acceptor = https_tls_acceptor(&ms.tls, "加载 metricsServer HTTPS 证书失败")?;
-        let listener = TcpListener::bind(addr)
-            .await
-            .with_context(|| format!("监听 metricsServer {addr} 失败（端口可能被占用）"))?;
         let reg = registry.clone();
         let metrics: nfrp_common::metrics_http::MetricsHandler = Arc::new(move || {
             // 与 webServer `/metrics` 同源：带上当前在线代理表，输出官方
             // `frp_server_*` 别名 + 旧 `nfrp_*` 指标。
             crate::observability::encode_prometheus(&reg.metrics_snapshot(), "nfrp")
         });
-        tasks.spawn(nfrp_common::metrics_http::run_with_tls(
-            listener,
-            Arc::new(ms),
-            Some(metrics),
-            tls_acceptor,
-        ));
+        #[cfg(target_os = "windows")]
+        let offloaded = if cfg.http_sys.enable && tls_acceptor.is_none() {
+            let bound = super::http_sys::start_metrics(
+                &cfg,
+                &registry,
+                Some(metrics.clone()),
+                ms_addr,
+                ms.port,
+                main_port,
+            );
+            let active = bound.has_queues();
+            if active {
+                tasks.spawn(async move {
+                    let _keep_bound = bound;
+                    std::future::pending::<()>().await;
+                });
+            }
+            active
+        } else {
+            false
+        };
+        #[cfg(not(target_os = "windows"))]
+        let offloaded = false;
+        if !offloaded {
+            let listener = TcpListener::bind(addr)
+                .await
+                .with_context(|| format!("监听 metricsServer {addr} 失败（端口可能被占用）"))?;
+            tasks.spawn(nfrp_common::metrics_http::run_with_tls(
+                listener,
+                Arc::new(ms),
+                Some(metrics),
+                tls_acceptor,
+            ));
+        }
     }
 
     // Round 10：主控制监听器的 accept 错误**不能** `?` 出去 —— 一次瞬态

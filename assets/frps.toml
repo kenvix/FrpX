@@ -59,6 +59,19 @@ vhost_https_port = 8443
 # 泛域名后缀（对应 frp 的 subdomainHost）：客户端可只写 subdomain = "abc"
 # subdomain_host = "example.com"
 
+# ---- Windows HTTP.sys 内核态 offload（默认开启）----
+# Windows 上默认由内核 HTTP.sys 承载 vhost HTTP/HTTPS、WebSocket /
+# http-upgrade 传输，以及纯 HTTP 的 webServer / metricsServer（配了 TLS 的
+# 管理监听仍走 raw rustls），减少用户态解析与拷贝；非 Windows 平台静默忽略本段。
+# 留空前缀时从 vhost_http_port / vhost_https_port 与 bind_addr 推导：
+#   bind_addr = 127.0.0.1 -> 只绑回环；0.0.0.0 -> 通配 `+`
+# HTTPS 自动接管要求系统已用 netsh http add sslcert 绑定证书（LocalMachine\My）；
+# 任何绑定 / URL ACL 失败只打 warning 并回退 raw listener。设 enable = false 关闭。
+# [httpSys]
+# enable = true
+# httpUrlPrefixes = ["http://+:8080/"]       # 复用 80 / 自定义前缀时显式填写
+# httpsUrlPrefixes = ["https://+:8443/"]     # 需预先完成 HTTP.sys SSL 绑定
+
 # ---- tcpmux（HTTP CONNECT 复用，v0.5.1 新增）----
 # 若干条 tcpmux 代理**共用这一个端口**，靠 CONNECT 请求行里的 authority 分发，
 # 支持 routeByHTTPUser 二级路由与 httpUser 鉴权。不配就不启用 tcpmux 代理。

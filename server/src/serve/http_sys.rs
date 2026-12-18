@@ -1,9 +1,9 @@
 //! Windows HTTP.sys（内核态 HTTP/HTTPS）offload 桥。
 //!
 //! 该模块只在 Windows 编译。它把 HTTP.sys 已解析的请求转换成现有 vhost HTTP
-//! 管线（`vhost::handle_http`）和 frp 升级传输（WebSocket / HTTP Upgrade）能
-//! 消费的字节流，并在响应侧把 `handle_http` 写出的 HTTP/1.1 响应翻译回
-//! HTTP.sys 的响应 API。
+//! 管线（`vhost::handle_http`）、frp 升级传输（WebSocket / HTTP Upgrade）与
+//! 纯 HTTP 管理监听（dashboard / metricsServer）能消费的字节流，并在响应侧
+//! 把 handler 写出的 HTTP/1.1 响应翻译回 HTTP.sys 的响应 API。
 //!
 //! * TCP/TLS/HTTP/1.1 解析、keep-alive、连接管理由内核 HTTP.sys 完成；
 //! * 升级请求（101）走 HTTP.sys 的 OPAQUE 模式，之后直接裸字节双向中继；
@@ -16,16 +16,19 @@
 //! * 101 OPAQUE 响应里 HTTP.sys 固定把已知 `Upgrade` 头写成 `websocket`；若
 //!   应用令牌不是 websocket，会额外追加一个 unknown `Upgrade: <token>`。
 //! * HTTP/2 WebSocket（RFC 8441）不受支持；WS 升级只能走 HTTP/1.1。
+//! * 请求 trailers 不会转发；CONNECT（authority-form）会被 HTTP.sys 自己以
+//!   400 拒绝；vhostHTTPSPort 被接管时不再做 SNI 透传，而是由 HTTP.sys 终止 TLS。
 //!
-//! 设计上每个请求交给一个 blocking worker（`spawn_blocking` + `Handle::block_on`），
-//! 请求体由独立的 blocking 读线程排进有界 channel，响应写入在 worker 线程上
-//! 直接调用 HTTP.sys API——不占 Tokio worker 线程做阻塞系统调用。
+//! 设计上每个请求由**独立的 OS 线程**运行（`Handle::block_on`），请求体由
+//! 另一个独立读线程排进有界 channel，响应写入在 worker 线程上直接调用
+//! HTTP.sys API——不占 Tokio worker 线程，也不消耗 Tokio blocking pool 的
+//! 512 线程额度（否则 ~256 个慢上传就会把全部 HTTP.sys 流量饿死）。
 
 use std::{
     collections::{BTreeMap, HashSet},
     io,
     pin::Pin,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
     task::{Context, Poll},
     time::Duration,
 };
@@ -33,7 +36,7 @@ use std::{
 use nfrp_common::config::ServerConfig;
 use nfrp_common::http_relay::{self, HeadParts};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Semaphore};
 use tracing::{debug, info, warn};
 
 use crate::httpsys_ffi::{HttpSysDispatch, HttpSysQueue, RawHttpRequest};
@@ -46,6 +49,18 @@ const BODY_READ_CHUNK: usize = 64 * 1024;
 const BODY_CHANNEL_CAPACITY: usize = 8;
 /// 响应头最大缓存（防御异常上游 / 错误路径无限积压）。
 const MAX_RESPONSE_HEAD: usize = 1024 * 1024;
+/// 每个 HTTP.sys 请求一个 handler OS 线程；显式设栈大小，避免默认 2 MiB
+/// 在高并发慢上传下只保留虚拟地址空间不必要地膨胀。
+const HANDLER_THREAD_STACK: usize = 2 * 1024 * 1024;
+const BODY_THREAD_STACK: usize = 512 * 1024;
+/// vhost 请求的独立线程闸门（管理监听另有各自的 raw 并发上限）。
+const MAX_VHOST_INFLIGHT: usize = 2048;
+
+fn vhost_request_gate() -> Arc<Semaphore> {
+    static GATE: OnceLock<Arc<Semaphore>> = OnceLock::new();
+    GATE.get_or_init(|| Arc::new(Semaphore::new(MAX_VHOST_INFLIGHT)))
+        .clone()
+}
 
 /// HTTP.sys 成功接管并启动的 URL 组。
 ///
@@ -64,6 +79,12 @@ impl HttpSysBound {
             https_ports: Vec::new(),
             queues: Vec::new(),
         }
+    }
+
+    /// 是否有 HTTP.sys 队列已真正接管（管理监听 offload 用；`http_ports`
+    /// 只表示 vhost 端口，管理监听不复用那套端口跳过逻辑）。
+    pub(crate) fn has_queues(&self) -> bool {
+        !self.queues.is_empty()
     }
 }
 
@@ -187,6 +208,43 @@ fn ssl_bound_ports() -> HashSet<u16> {
     ports
 }
 
+/// 根据 raw vhost listener 实际绑定的地址推导默认 HTTP.sys URL 前缀。
+///
+/// HTTP.sys 的 URL 前缀 host 同时决定监听地址与 Host 路由：`127.0.0.1` /
+/// `[::1]` 是 IP 路由（接受任意 Host），而 `localhost` 只看 Host。为了让
+/// `bindAddr = "127.0.0.1"` 的部署仍能路由自定义域名且不暴露到其他网卡，
+/// IP 字面量直接作为前缀、通配地址用 `+`；`localhost` 用两个回环 IP 前缀。
+/// 其他主机名无法在不额外解析 DNS 的情况下安全映射，自动模式会跳过并让
+/// 用户显式配置 `httpUrlPrefixes`（raw listener 保持工作）。
+fn default_url_prefixes(host: &str, port: u16, https: bool) -> Result<Vec<String>, String> {
+    let scheme = if https { "https" } else { "http" };
+    let host = host.trim();
+    let authorities: Vec<String> = match host {
+        "" | "0.0.0.0" | "::" | "*" | "+" => vec!["+".to_string()],
+        "localhost" => {
+            if https {
+                // 自动 HTTPS 通常依赖 hostnameport=localhost 的 SSL 绑定。
+                vec!["localhost".to_string()]
+            } else {
+                vec!["127.0.0.1".to_string(), "[::1]".to_string()]
+            }
+        }
+        "::1" => vec!["[::1]".to_string()],
+        h if h.parse::<std::net::Ipv4Addr>().is_ok() => vec![h.to_string()],
+        h if h.parse::<std::net::Ipv6Addr>().is_ok() => vec![format!("[{h}]")],
+        other => {
+            return Err(format!(
+                "bindAddr/proxyBindAddr {other:?} 不是 IP 字面量，无法自动推导 HTTP.sys URL 前缀；\
+                 请显式配置 [httpSys] httpUrlPrefixes / httpsUrlPrefixes，或设 enable=false"
+            ))
+        }
+    };
+    Ok(authorities
+        .into_iter()
+        .map(|a| format!("{scheme}://{a}:{port}/"))
+        .collect())
+}
+
 /// 计算本次启动应交给 HTTP.sys 的 URL 组。
 ///
 /// 规则：
@@ -236,18 +294,27 @@ fn effective_groups(
 
     let explicit_http = !cfg.http_sys.http_url_prefixes.is_empty();
     let explicit_https = !cfg.http_sys.https_url_prefixes.is_empty();
+    let bind_host = cfg.effective_proxy_bind_addr();
 
     if !explicit_http && !mux_http {
         if let Some(port) = cfg.vhost_http_port.filter(|p| *p > 0) {
             if port != bind_port {
-                parsed.push((false, port, format!("http://+:{port}/")));
+                // 不能一律用 `+`：raw listener 跟随 bindAddr/proxyBindAddr，若只绑
+                // 回环地址，HTTP.sys 用通配前缀会把 vhost 暴露到所有网卡。
+                match default_url_prefixes(bind_host, port, false) {
+                    Ok(urls) => parsed.extend(urls.into_iter().map(|u| (false, port, u))),
+                    Err(e) => warn!("httpSys 自动推导 HTTP 前缀跳过：{e}"),
+                }
             }
         }
     }
     if !explicit_https && !mux_https {
         if let Some(port) = cfg.vhost_https_port.filter(|p| *p > 0) {
             if port != bind_port && bound_ssl_ports.contains(&port) {
-                parsed.push((true, port, format!("https://+:{port}/")));
+                match default_url_prefixes(bind_host, port, true) {
+                    Ok(urls) => parsed.extend(urls.into_iter().map(|u| (true, port, u))),
+                    Err(e) => warn!("httpSys 自动推导 HTTPS 前缀跳过：{e}"),
+                }
             }
         }
     }
@@ -317,32 +384,6 @@ pub(crate) fn start(
     }
     let handle = tokio::runtime::Handle::current();
     for group in groups {
-        let (outcomes, result) = HttpSysQueue::bind_report(&group.urls);
-        let queue = match result {
-            Ok(q) => q,
-            Err(e) => {
-                warn!(
-                    "HTTP.sys 绑定 {}:{} 失败，回退 raw TCP listener：{e}",
-                    if group.https { "https" } else { "http" },
-                    group.port
-                );
-                continue;
-            }
-        };
-        if outcomes.iter().any(|o| !o.is_bound()) {
-            let details = outcomes
-                .iter()
-                .filter_map(|o| o.error().map(|e| format!("{}: {e}", o.url)))
-                .collect::<Vec<_>>()
-                .join("; ");
-            warn!(
-                "HTTP.sys 绑定 {}:{} 部分 URL 失败（回退 raw TCP listener）：{details}",
-                if group.https { "https" } else { "http" },
-                group.port
-            );
-            queue.shutdown();
-            continue;
-        }
         let dispatch = make_dispatch(
             handle.clone(),
             cfg.clone(),
@@ -351,32 +392,72 @@ pub(crate) fn start(
             http_opts.clone(),
             group.port,
         );
-        match queue.start(dispatch) {
-            Ok(()) => {
-                info!(
-                    "HTTP.sys offload 已启用：{}:{}（{} 个 URL 前缀）",
-                    if group.https { "https" } else { "http" },
-                    group.port,
-                    outcomes.len()
-                );
-                if group.https {
-                    bound.https_ports.push(group.port);
-                } else {
-                    bound.http_ports.push(group.port);
-                }
-                bound.queues.push(queue);
-            }
-            Err(e) => {
+        if let Some(queue) = start_url_group(group.https, group.port, &group.urls, dispatch) {
+            if group.https && cfg.vhost_https_port == Some(group.port) {
                 warn!(
-                    "HTTP.sys 启动接收线程失败 {}:{}，回退 raw TCP listener：{e}",
-                    if group.https { "https" } else { "http" },
+                    "HTTP.sys 已接管 vhostHTTPSPort :{}：TLS 在 HTTP.sys 终止，请求按 http vhost 路由；\
+                     `https` 类型 SNI 透传代理在该端口不再生效（如需保留请设 [httpSys] enable=false 或换端口）",
                     group.port
                 );
-                queue.shutdown();
             }
+            if group.https {
+                bound.https_ports.push(group.port);
+            } else {
+                bound.http_ports.push(group.port);
+            }
+            bound.queues.push(queue);
         }
     }
     bound
+}
+
+/// 绑定一个 (scheme, port) 组并启动接收线程；失败时打印 warning 并返回
+/// `None`，调用方据此回退 raw listener。
+fn start_url_group(
+    https: bool,
+    port: u16,
+    urls: &[String],
+    dispatch: HttpSysDispatch,
+) -> Option<Arc<HttpSysQueue>> {
+    let scheme = if https { "https" } else { "http" };
+    let (outcomes, result) = HttpSysQueue::bind_report(urls);
+    let queue = match result {
+        Ok(q) => q,
+        Err(e) => {
+            warn!(
+                "HTTP.sys 绑定 {scheme}:{port} 失败；仅当配置了对应 raw vhost 端口时才回退 raw listener：{e}"
+            );
+            return None;
+        }
+    };
+    if outcomes.iter().any(|o| !o.is_bound()) {
+        let details = outcomes
+            .iter()
+            .filter_map(|o| o.error().map(|e| format!("{}: {e}", o.url)))
+            .collect::<Vec<_>>()
+            .join("; ");
+        warn!(
+            "HTTP.sys 绑定 {scheme}:{port} 部分 URL 失败；仅当配置了对应 raw vhost 端口时才回退 raw listener：{details}"
+        );
+        queue.shutdown();
+        return None;
+    }
+    match queue.start(dispatch) {
+        Ok(()) => {
+            info!(
+                "HTTP.sys offload 已启用：{scheme}:{port}（{} 个 URL 前缀）",
+                outcomes.len()
+            );
+            Some(queue)
+        }
+        Err(e) => {
+            warn!(
+                "HTTP.sys 启动接收线程失败 {scheme}:{port}；仅当配置了对应 raw vhost 端口时才回退 raw listener：{e}"
+            );
+            queue.shutdown();
+            None
+        }
+    }
 }
 
 fn make_dispatch(
@@ -393,20 +474,406 @@ fn make_dispatch(
         let registry = registry.clone();
         let table = table.clone();
         let opts = opts.clone();
-        // 回调运行在 HTTP.sys 接收线程上，不能阻塞；把每个请求交给 blocking 池。
-        handle.spawn(async move {
-            let h = tokio::runtime::Handle::current();
-            let _ = tokio::task::spawn_blocking(move || {
-                let _ = h.block_on(handle_request(
+        let gate = vhost_request_gate();
+        let Ok(permit) = gate.clone().try_acquire_owned() else {
+            send_plain_response(
+                &queue,
+                req.request_id,
+                503,
+                "Service Unavailable",
+                "HTTP.sys vhost 并发已达上限\n",
+                true,
+            );
+            return;
+        };
+        let request_id = req.request_id;
+        let fallback_queue = queue.clone();
+        // 回调运行在 HTTP.sys 接收线程上，不能阻塞；交给独立 OS 线程而不是
+        // Tokio blocking pool，慢上传数量不再受 max_blocking_threads(512) 限制。
+        let spawned = std::thread::Builder::new()
+            .name("nfrp-http-sys".to_string())
+            .stack_size(HANDLER_THREAD_STACK)
+            .spawn(move || {
+                let _permit = permit;
+                let _ = handle.block_on(handle_request(
                     queue, req, cfg, registry, table, opts, local_port,
                 ));
-            })
-            .await;
-        });
+            });
+        if let Err(e) = spawned {
+            warn!("无法为 HTTP.sys 请求创建 worker 线程：{e}");
+            send_plain_response(
+                &fallback_queue,
+                request_id,
+                503,
+                "Service Unavailable",
+                "HTTP.sys worker 线程创建失败\n",
+                true,
+            );
+        }
     })
 }
 
+// ---------------------------------------------------------------------------
+// 管理监听（webServer / metricsServer）HTTP.sys offload
+// ---------------------------------------------------------------------------
+
+/// 管理监听的服务类型。
+#[derive(Clone)]
+enum AdminKind {
+    Dashboard(crate::dashboard::DashboardAuth),
+    Metrics(Option<nfrp_common::metrics_http::MetricsHandler>),
+}
+
+/// 尝试把纯 HTTP 的 `webServer` 监听交给 HTTP.sys。
+///
+/// 只应在未配置 `[webServer.tls]` 时调用：HTTP.sys 使用自己的 sslcert
+/// 绑定，不会加载 `webServer.tls.certFile/keyFile`。失败时返回空 bound，
+/// 调用方回退 raw `TcpListener`。
+pub(crate) fn start_dashboard(
+    cfg: &Arc<ServerConfig>,
+    registry: &Arc<Registry>,
+    auth: crate::dashboard::DashboardAuth,
+    host: &str,
+    port: u16,
+    bind_port: u16,
+) -> HttpSysBound {
+    start_admin(
+        AdminKind::Dashboard(auth),
+        "webServer",
+        host,
+        port,
+        bind_port,
+        cfg,
+        registry,
+    )
+}
+
+/// 尝试把纯 HTTP 的 `metricsServer` 监听交给 HTTP.sys（仅无 TLS 时）。
+pub(crate) fn start_metrics(
+    cfg: &Arc<ServerConfig>,
+    registry: &Arc<Registry>,
+    handler: Option<nfrp_common::metrics_http::MetricsHandler>,
+    host: &str,
+    port: u16,
+    bind_port: u16,
+) -> HttpSysBound {
+    start_admin(
+        AdminKind::Metrics(handler),
+        "metricsServer",
+        host,
+        port,
+        bind_port,
+        cfg,
+        registry,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn start_admin(
+    kind: AdminKind,
+    listener: &'static str,
+    host: &str,
+    port: u16,
+    bind_port: u16,
+    cfg: &Arc<ServerConfig>,
+    registry: &Arc<Registry>,
+) -> HttpSysBound {
+    let mut bound = HttpSysBound::empty();
+    if !cfg.http_sys.enable {
+        return bound;
+    }
+    if admin_port_conflicts(cfg, port, bind_port, listener) {
+        return bound;
+    }
+    let urls = match default_url_prefixes(host, port, false) {
+        Ok(urls) => urls,
+        Err(e) => {
+            warn!("httpSys {listener} 自动推导 URL 前缀跳过（回退 raw listener）：{e}");
+            return bound;
+        }
+    };
+    let loopback_only = admin_loopback_only(host);
+    let max_conns = match &kind {
+        AdminKind::Dashboard(_) => crate::dashboard::MAX_DASHBOARD_CONNS,
+        AdminKind::Metrics(_) => nfrp_common::metrics_http::MAX_METRICS_CONNS,
+    };
+    let gate = Arc::new(Semaphore::new(max_conns));
+    let dispatch = make_admin_dispatch(
+        tokio::runtime::Handle::current(),
+        cfg.clone(),
+        registry.clone(),
+        kind,
+        loopback_only,
+        gate,
+        port,
+    );
+    if let Some(queue) = start_url_group(false, port, &urls, dispatch) {
+        info!("HTTP.sys offload 已接管 {listener} :{port}（loopback_only={loopback_only}）");
+        bound.queues.push(queue);
+    }
+    bound
+}
+
+/// 管理监听与主端口 / vhost / 另一管理监听撞端口时不做自动 HTTP.sys
+/// 接管，避免两个队列在同一端口上出现不确定的 Host 路由；回退 raw 后
+/// 由原有 bind 逻辑给出错误。
+fn admin_port_conflicts(cfg: &ServerConfig, port: u16, bind_port: u16, listener: &str) -> bool {
+    let mut conflict = if port == bind_port {
+        Some("主监听端口")
+    } else if cfg.vhost_http_port == Some(port) {
+        Some("vhostHTTPPort")
+    } else if cfg.vhost_https_port == Some(port) {
+        Some("vhostHTTPSPort")
+    } else if cfg.tcpmux_http_connect_port == Some(port) {
+        Some("tcpmuxHTTPConnectPort")
+    } else if cfg
+        .http_sys
+        .http_url_prefixes
+        .iter()
+        .chain(cfg.http_sys.https_url_prefixes.iter())
+        .filter_map(|raw| parse_url_prefix(raw).ok())
+        .any(|(_, p, _)| p == port)
+    {
+        Some("httpSys 显式 URL 前缀")
+    } else if listener == "webServer" {
+        (cfg.metrics_server.is_enabled() && cfg.metrics_server.port == port)
+            .then_some("metricsServer")
+    } else {
+        (cfg.effective_dashboard_port() == Some(port)).then_some("webServer")
+    };
+    if conflict.is_none() {
+        // 第三个管理端口（例如同时配置 dashboard_port 与 webServer.port）可能
+        // 与显式前缀同端口；上面已按解析结果覆盖，这里只剩正常情况。
+        return false;
+    }
+    let owner = conflict.take().unwrap_or("其他监听");
+    warn!("httpSys {listener} :{port} 与 {owner} 冲突，跳过 HTTP.sys 接管（回退 raw listener）");
+    true
+}
+
+/// 管理监听的回环判定。与 raw 路径 `listener.local_addr()` 的口径一致：
+/// IP 前缀绑定在回环 IP 上才算 loopback_only；`+` 通配不算。
+fn admin_loopback_only(host: &str) -> bool {
+    let h = host.trim();
+    if h.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    let bare = h
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(h);
+    match bare.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(v4)) => v4.is_loopback(),
+        Ok(std::net::IpAddr::V6(v6)) => {
+            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
+        Err(_) => false,
+    }
+}
+
+fn make_admin_dispatch(
+    handle: tokio::runtime::Handle,
+    cfg: Arc<ServerConfig>,
+    registry: Arc<Registry>,
+    kind: AdminKind,
+    loopback_only: bool,
+    gate: Arc<Semaphore>,
+    local_port: u16,
+) -> HttpSysDispatch {
+    Arc::new(move |queue, req| {
+        let handle = handle.clone();
+        let cfg = cfg.clone();
+        let registry = registry.clone();
+        let kind = kind.clone();
+        let gate = gate.clone();
+        let request_id = req.request_id;
+        let fallback_queue = queue.clone();
+        let spawned = std::thread::Builder::new()
+            .name("nfrp-http-sys-admin".to_string())
+            .stack_size(HANDLER_THREAD_STACK)
+            .spawn(move || {
+                let _ = handle.block_on(handle_admin_request(
+                    queue,
+                    req,
+                    cfg,
+                    registry,
+                    kind,
+                    loopback_only,
+                    gate,
+                    local_port,
+                ));
+            });
+        if let Err(e) = spawned {
+            warn!("无法为 HTTP.sys 管理请求创建 worker 线程：{e}");
+            send_plain_response(
+                &fallback_queue,
+                request_id,
+                503,
+                "Service Unavailable",
+                "HTTP.sys worker 线程创建失败\n",
+                true,
+            );
+        }
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_admin_request(
+    queue: Arc<HttpSysQueue>,
+    req: RawHttpRequest,
+    cfg: Arc<ServerConfig>,
+    registry: Arc<Registry>,
+    kind: AdminKind,
+    loopback_only: bool,
+    gate: Arc<Semaphore>,
+    local_port: u16,
+) -> io::Result<()> {
+    debug!(
+        peer = %req.peer,
+        method = %req.method,
+        raw_url = %req.raw_url,
+        host = %req.host,
+        is_http2 = req.is_http2,
+        has_body = req.has_body,
+        "HTTP.sys 收到管理请求"
+    );
+    // HTTP.sys 在 absolute-form 请求里会保留 `http://host/path?x`；dashboard /
+    // metricsServer 的 http1::read_request 只按普通 origin-form 切 path，
+    // 所以先归一化请求目标（vhost 路径的 target_path 只用于路由，不改写请求）。
+    let mut normalized = req.clone();
+    normalized.raw_url = origin_form_target(&req.raw_url);
+    let synthetic = match build_synthetic(&normalized) {
+        Ok(s) => s,
+        Err(e) => {
+            debug!(peer = %req.peer, "HTTP.sys 管理请求无法转换为内部 HTTP/1.1：{e}");
+            send_plain_response(
+                &queue,
+                req.request_id,
+                400,
+                "Bad Request",
+                "非法的 HTTP 请求\n",
+                true,
+            );
+            return Ok(());
+        }
+    };
+
+    // 与 raw dashboard 的 accept 顺序一致：ACL 在 gate 与 handler 之前。
+    if matches!(&kind, AdminKind::Dashboard(_))
+        && !admin_acl_allows(&registry, req.peer, local_port)
+    {
+        send_plain_response(
+            &queue,
+            req.request_id,
+            403,
+            "Forbidden",
+            "Forbidden\n",
+            true,
+        );
+        return Ok(());
+    }
+    // 与 raw accept 的并发闸门同义：拿不到许可就快速拒绝（raw 直接断开）。
+    let _permit = match gate.clone().try_acquire_owned() {
+        Ok(permit) => permit,
+        Err(_) => {
+            send_plain_response(
+                &queue,
+                req.request_id,
+                503,
+                "Service Unavailable",
+                "Service Unavailable\n",
+                true,
+            );
+            return Ok(());
+        }
+    };
+
+    let visitor = HttpSysVisitor::new(
+        queue.clone(),
+        req.request_id,
+        synthetic.head.to_bytes(),
+        synthetic.want_body,
+        synthetic.is_head,
+        synthetic.body_mode == BodyMode::Chunked,
+    );
+    let result: anyhow::Result<()> = match kind {
+        AdminKind::Dashboard(auth) => {
+            crate::dashboard::handle(
+                visitor.clone(),
+                req.peer,
+                registry,
+                auth,
+                cfg,
+                false,
+                loopback_only,
+            )
+            .await
+        }
+        AdminKind::Metrics(handler) => {
+            nfrp_common::metrics_http::handle_connection(
+                visitor.clone(),
+                Arc::new(cfg.metrics_server.clone()),
+                handler,
+                "http",
+                loopback_only,
+            )
+            .await
+        }
+    };
+    let failed = result.is_err();
+    if let Err(e) = result {
+        debug!(peer = %req.peer, "HTTP.sys 管理请求结束：{e:#}");
+    }
+    visitor.finish_with_disconnect(failed);
+    Ok(())
+}
+
+/// 把 absolute-form 请求目标（`http://host/path?x=1`）转成 origin-form
+/// （`/path?x=1`）；origin-form 原样返回。
+fn origin_form_target(raw_url: &str) -> String {
+    let rest = match raw_url
+        .strip_prefix("http://")
+        .or_else(|| raw_url.strip_prefix("https://"))
+    {
+        Some(rest) => rest,
+        None => {
+            return if raw_url.is_empty() {
+                "/".to_string()
+            } else {
+                raw_url.to_string()
+            }
+        }
+    };
+    match rest.find(['/', '?', '#']) {
+        Some(i) if rest.as_bytes()[i] == b'/' => rest[i..].to_string(),
+        Some(i) => format!("/{}", &rest[i..]),
+        None => "/".to_string(),
+    }
+}
+
+fn admin_acl_allows(registry: &Registry, peer: std::net::SocketAddr, port: u16) -> bool {
+    let sec = registry.security();
+    match sec.check_ip(peer.ip()) {
+        Ok(()) => true,
+        Err(reason) => {
+            registry.audit().record(
+                crate::audit::AuditEvent::new(crate::audit::kind::LOGIN_DENIED, false)
+                    .ip(peer.ip().to_string())
+                    .detail(format!("{reason}（管理面板数据面 HTTP.sys :{port}）")),
+            );
+            debug!(%peer, "HTTP.sys 管理面板 IP ACL 拒绝：{reason}");
+            false
+        }
+    }
+}
+
 fn target_path(raw_url: &str) -> &str {
+    target_with_query(raw_url).split('?').next().unwrap_or("/")
+}
+
+/// 去掉 absolute-form 的 scheme/authority，但保留 query/fragment；用于与
+/// WebSocket / HTTP Upgrade 的精确 `GET {path} ` 请求行口径对齐。
+fn target_with_query(raw_url: &str) -> &str {
     let rest = if let Some(r) = raw_url.strip_prefix("http://") {
         r
     } else if let Some(r) = raw_url.strip_prefix("https://") {
@@ -423,7 +890,11 @@ fn target_path(raw_url: &str) -> &str {
     } else {
         rest
     };
-    path.split('?').next().unwrap_or(path)
+    if path.is_empty() {
+        "/"
+    } else {
+        path
+    }
 }
 
 fn method_is_head(method: &str) -> bool {
@@ -440,6 +911,7 @@ enum BodyMode {
 struct SyntheticRequest {
     head: HeadParts,
     target_path: String,
+    raw_target: String,
     upgrade: bool,
     is_head: bool,
     body_mode: BodyMode,
@@ -449,10 +921,15 @@ struct SyntheticRequest {
 fn build_synthetic(req: &RawHttpRequest) -> Result<SyntheticRequest, String> {
     let upgrade_header = req.header("upgrade").map(str::trim).unwrap_or("");
     let connection = req.header("connection").unwrap_or("");
+    let connection_tokens: Vec<String> = connection
+        .split(',')
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty())
+        .collect();
     let wants_upgrade = !upgrade_header.is_empty()
-        && connection
-            .split(',')
-            .any(|t| t.trim().eq_ignore_ascii_case("upgrade"));
+        && connection_tokens
+            .iter()
+            .any(|t| t.eq_ignore_ascii_case("upgrade"));
     let te_chunked = req
         .header("transfer-encoding")
         .map(|v| {
@@ -476,7 +953,10 @@ fn build_synthetic(req: &RawHttpRequest) -> Result<SyntheticRequest, String> {
     } else {
         BodyMode::None
     };
-    let want_body = has_body || wants_upgrade;
+    let is_connect = req.method.eq_ignore_ascii_case("CONNECT");
+    // 101 响应也可能出现在没有 Upgrade 请求头的普通请求上（上游行为）；
+    // CONNECT 200 之后同样是裸隧道。两者都需要在响应后能继续读客户端字节。
+    let want_body = has_body || wants_upgrade || is_connect;
 
     let mut headers: Vec<(String, String)> = Vec::with_capacity(req.headers.len() + 3);
     let mut saw_host = false;
@@ -485,6 +965,16 @@ fn build_synthetic(req: &RawHttpRequest) -> Result<SyntheticRequest, String> {
             || name.eq_ignore_ascii_case("expect")
             || name.eq_ignore_ascii_case("content-length")
             || name.eq_ignore_ascii_case("transfer-encoding")
+        {
+            continue;
+        }
+        // HTTP.sys 已剥掉原始 Connection 头；其点名的逐跳字段必须在合成请求
+        // 里自行删除，否则 handle_http 的 strip_hop_by_hop 看不到 Connection
+        // 令牌，会把 X-Hop 之类泄漏给内网服务。
+        if connection_tokens
+            .iter()
+            .any(|t| t.eq_ignore_ascii_case(name))
+            && !name.eq_ignore_ascii_case("upgrade")
         {
             continue;
         }
@@ -509,6 +999,11 @@ fn build_synthetic(req: &RawHttpRequest) -> Result<SyntheticRequest, String> {
         BodyMode::Fixed(n) => headers.push(("Content-Length".to_string(), n.to_string())),
         BodyMode::Chunked => headers.push(("Transfer-Encoding".to_string(), "chunked".to_string())),
     }
+    if body_mode == BodyMode::None && cl_orig == Some(0) && !wants_upgrade {
+        // 保留原始 `Content-Length: 0`（raw 路径也会转发它），避免上游对
+        // POST/0 的 framing 观察发生变化。
+        headers.push(("Content-Length".to_string(), "0".to_string()));
+    }
 
     let raw_url = if req.raw_url.is_empty() {
         "/"
@@ -522,9 +1017,11 @@ fn build_synthetic(req: &RawHttpRequest) -> Result<SyntheticRequest, String> {
         lines.push(format!("{name}: {value}"));
     }
     let head = HeadParts::parse(&lines).map_err(|e| e.to_string())?;
+    let raw_target = target_with_query(raw_url).to_string();
     Ok(SyntheticRequest {
         head,
         target_path: target_path(raw_url).to_string(),
+        raw_target,
         upgrade: wants_upgrade,
         is_head: method_is_head(&req.method),
         body_mode,
@@ -619,8 +1116,12 @@ async fn handle_request(
     );
     let ws_path = cfg.websocket.effective_path();
     let http_upgrade_path = cfg.http_upgrade.effective_path();
-    let mut is_ws = path == ws_path;
-    let mut is_http_upgrade = path == http_upgrade_path;
+    // 与 raw 主端口相同的 `GET {path} ` 精确口径：带 query、非 GET 或更长
+    // 子路径的普通 HTTP 请求仍交给 vhost，而不是被升级路径吞掉。
+    let upgrade_target = synthetic.raw_target.as_str();
+    let is_get = req.method.eq_ignore_ascii_case("GET");
+    let mut is_ws = is_get && upgrade_target == ws_path;
+    let mut is_http_upgrade = is_get && upgrade_target == http_upgrade_path;
     if is_ws && is_http_upgrade {
         // 与 raw 主端口同一口径：同路径时按 Upgrade 令牌消歧。
         use nfrp_common::http_upgrade::UpgradeKind;
@@ -710,10 +1211,11 @@ async fn handle_request(
 
     let result =
         vhost::handle_http(visitor.clone(), req.peer, table, local_port, opts, registry).await;
+    let failed = result.is_err();
     if let Err(e) = result {
         debug!(peer = %req.peer, "HTTP.sys vhost HTTP 请求结束：{e:#}");
     }
-    visitor.finish();
+    visitor.finish_with_disconnect(failed);
     Ok(())
 }
 
@@ -799,6 +1301,13 @@ impl HttpSysVisitor {
     }
 
     fn finish(&self) {
+        self.finish_with_disconnect(false);
+    }
+
+    /// `force_disconnect`：handler 以错误结束（典型是上游 Content-Length
+    /// 未满足就提前关闭）时必须 DISCONNECT，否则 HTTP.sys 会为空缺的
+    /// keep-alive body 一直等下去，HTTP/1.1 客户端挂住。
+    fn finish_with_disconnect(&self, force_disconnect: bool) {
         let mut state = match self.state.lock() {
             Ok(s) => s,
             Err(poisoned) => poisoned.into_inner(),
@@ -814,7 +1323,7 @@ impl HttpSysVisitor {
                 let _ = queue.finish_response(id, true);
             }
             ResponseState::Streaming { disconnect } => {
-                let _ = queue.finish_response(id, *disconnect);
+                let _ = queue.finish_response(id, *disconnect || force_disconnect);
             }
             ResponseState::Completed => {}
             ResponseState::Failed => {
@@ -857,50 +1366,52 @@ impl VisitorState {
         let queue = self.queue.clone();
         let request_id = self.request_id;
         let chunk_body = self.chunk_body;
-        let spawned = tokio::task::spawn_blocking(move || {
-            let mut buf = vec![0u8; BODY_READ_CHUNK];
-            let mut first_chunked_read = true;
-            loop {
-                let read = if chunk_body && first_chunked_read {
-                    first_chunked_read = false;
-                    queue.read_body_fill(request_id, &mut buf)
-                } else {
-                    queue.read_body(request_id, &mut buf)
-                };
-                match read {
-                    Ok(0) => {
-                        debug!(request_id, chunk_body, "HTTP.sys read_body EOF");
-                        if chunk_body {
-                            let _ = tx.blocking_send(Ok(b"0\r\n\r\n".to_vec()));
+        let spawned = std::thread::Builder::new()
+            .name("nfrp-http-sys-body".to_string())
+            .stack_size(BODY_THREAD_STACK)
+            .spawn(move || {
+                let mut buf = vec![0u8; BODY_READ_CHUNK];
+                loop {
+                    // HTTP/2 请求体也用普通 read_body：它按到达块即时返回，
+                    // END_STREAM 后返回 0；FILL_BUFFER 会等满 64 KiB 或流结束，
+                    // 让双工/流式上传在部分 DATA 上卡住。
+                    let read = queue.read_body(request_id, &mut buf);
+                    match read {
+                        Ok(0) => {
+                            debug!(request_id, chunk_body, "HTTP.sys read_body EOF");
+                            if chunk_body {
+                                let _ = tx.blocking_send(Ok(b"0\r\n\r\n".to_vec()));
+                            }
+                            break;
                         }
-                        break;
-                    }
-                    Ok(n) => {
-                        debug!(request_id, n, chunk_body, "HTTP.sys read_body chunk");
-                        let chunk = if chunk_body {
-                            let mut out = Vec::with_capacity(n + 16);
-                            out.extend_from_slice(format!("{n:x}\r\n").as_bytes());
-                            out.extend_from_slice(&buf[..n]);
-                            out.extend_from_slice(b"\r\n");
-                            out
-                        } else {
-                            buf[..n].to_vec()
-                        };
-                        if tx.blocking_send(Ok(chunk)).is_err() {
+                        Ok(n) => {
+                            debug!(request_id, n, chunk_body, "HTTP.sys read_body chunk");
+                            let chunk = if chunk_body {
+                                let mut out = Vec::with_capacity(n + 16);
+                                out.extend_from_slice(format!("{n:x}\r\n").as_bytes());
+                                out.extend_from_slice(&buf[..n]);
+                                out.extend_from_slice(b"\r\n");
+                                out
+                            } else {
+                                buf[..n].to_vec()
+                            };
+                            if tx.blocking_send(Ok(chunk)).is_err() {
+                                break;
+                            }
+                        }
+                        Err(e) => {
+                            debug!(request_id, error = %e, "HTTP.sys read_body error");
+                            let _ = tx.blocking_send(Err(e));
                             break;
                         }
                     }
-                    Err(e) => {
-                        debug!(request_id, error = %e, "HTTP.sys read_body error");
-                        let _ = tx.blocking_send(Err(e));
-                        break;
-                    }
                 }
-            }
-        });
+            });
         // 线程句柄故意 detach：EOF/取消后线程自行结束；`finish` 会取消未读完
         // 的 request body，避免 early response 时线程挂住。
-        drop(spawned);
+        if let Err(e) = spawned {
+            debug!(request_id, error = %e, "无法创建 HTTP.sys body 读取线程");
+        }
     }
 }
 
@@ -1042,6 +1553,9 @@ impl VisitorState {
                 if !buf.is_empty() {
                     queue.send_response_body(id, &buf, false)?;
                 }
+                // 101 之后可能进入裸双向流（即便请求原本没有 Upgrade 头）；
+                // 允许随后 poll_read 惰性启动 body pump，否则客户端字节读不到。
+                self.want_body = true;
                 self.response = ResponseState::Upgraded;
                 return Ok(());
             }
@@ -1058,9 +1572,7 @@ impl VisitorState {
                 .filter(|(k, _)| !k.eq_ignore_ascii_case("connection"))
                 .map(|(k, v)| (k.as_str(), v.as_str()))
                 .collect();
-            if eof_body {
-                headers.push(("Connection", "close"));
-            } else if !keep_alive {
+            if eof_body || !keep_alive {
                 headers.push(("Connection", "close"));
             }
             let reason = head
@@ -1256,5 +1768,57 @@ mod tests {
         let req = head_for("HEAD", "/", &[]);
         assert!(req.is_head);
         assert_eq!(req.body_mode, BodyMode::None);
+    }
+
+    #[test]
+    fn origin_form_target_rewrites_only_absolute_form() {
+        assert_eq!(origin_form_target("/a/b?x=1"), "/a/b?x=1");
+        assert_eq!(origin_form_target("http://example.com/a/b?x=1"), "/a/b?x=1");
+        assert_eq!(origin_form_target("https://example.com"), "/");
+        assert_eq!(origin_form_target("http://example.com?x=1"), "/?x=1");
+        assert_eq!(origin_form_target(""), "/");
+    }
+
+    #[test]
+    fn admin_loopback_only_tracks_bound_prefix_family() {
+        assert!(admin_loopback_only("127.0.0.1"));
+        assert!(admin_loopback_only("localhost"));
+        assert!(admin_loopback_only("[::1]"));
+        assert!(!admin_loopback_only("0.0.0.0"));
+        assert!(!admin_loopback_only("192.0.2.1"));
+    }
+
+    #[test]
+    fn admin_prefixes_map_loopback_and_wildcard_consistently() {
+        assert_eq!(
+            default_url_prefixes("localhost", 7500, false).unwrap(),
+            vec!["http://127.0.0.1:7500/", "http://[::1]:7500/"]
+        );
+        assert_eq!(
+            default_url_prefixes("0.0.0.0", 7500, false).unwrap(),
+            vec!["http://+:7500/"]
+        );
+        assert!(default_url_prefixes("dash.example.com", 7500, false).is_err());
+    }
+
+    #[test]
+    fn admin_port_conflicts_detects_busy_ports() {
+        let mut cfg = ServerConfig::default();
+        assert!(!admin_port_conflicts(&cfg, 7500, 7000, "webServer"));
+
+        cfg.vhost_http_port = Some(7500);
+        assert!(admin_port_conflicts(&cfg, 7500, 7000, "webServer"));
+        cfg.vhost_http_port = None;
+
+        cfg.http_sys.http_url_prefixes = vec!["http://127.0.0.1:7600/".into()];
+        assert!(admin_port_conflicts(&cfg, 7600, 7000, "metricsServer"));
+        cfg.http_sys.http_url_prefixes.clear();
+
+        cfg.metrics_server.port = 7700;
+        assert!(admin_port_conflicts(&cfg, 7700, 7000, "webServer"));
+        cfg.web_server.port = 7700;
+        assert!(admin_port_conflicts(&cfg, 7700, 7000, "metricsServer"));
+
+        assert!(admin_port_conflicts(&cfg, 7000, 7000, "metricsServer"));
     }
 }

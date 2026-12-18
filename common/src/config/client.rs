@@ -1340,6 +1340,16 @@ log_level = "info"
 # protocol = "frp-v1"
 # protocol = "frp-v2"
 
+# ---- HTTP Upgrade 传输（101 后直接裸二进制流，无 WebSocket 帧）----
+# 与 WebSocket 一样在主端口按路径自动识别；可穿过只放行 HTTP 的防火墙/代理。
+# tls.enable 默认 true：明文请显式 tls.enable=false，或用 http-upgrade-tls 强制 TLS。
+# 默认 Upgrade: frp；upgrade = "websocket" 可伪装成 WebSocket 服务。
+# [transport]
+# protocol = "http-upgrade"       # 或 "http-upgrade-tls"
+# [transport.httpUpgrade]
+# path = "/~!frp-upgrade"         # 必须与服务端一致
+# upgrade = "frp"                 # 或 "websocket" / "ws"
+
 # ---- 启动失败时的行为（对应原版 frp 的 loginFailExit，默认 true）----
 # true：**首次**登录被服务端**明确拒绝**（令牌错 / 用户被禁用 / 协议不兼容）
 #       时退出（退出码非 0），让启动器把配置错误如实报出来。

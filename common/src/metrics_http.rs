@@ -27,7 +27,9 @@ use crate::http1;
 /// 返回 Prometheus 文本的闭包；server 用它导出业务指标，client 用它导出运行时指标。
 pub type MetricsHandler = Arc<dyn Fn() -> String + Send + Sync>;
 
-const MAX_CONNS: usize = 64;
+const MAX_CONNS: usize = MAX_METRICS_CONNS;
+/// 指标监听的并发上限；HTTP.sys offload 路径复用同一数值。
+pub const MAX_METRICS_CONNS: usize = 64;
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
 const AUTH_FAIL_DELAY: Duration = Duration::from_millis(200);
 const METRICS_CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
@@ -111,7 +113,7 @@ pub async fn run_with_tls(
     }
 }
 
-async fn handle_connection<S>(
+pub async fn handle_connection<S>(
     mut stream: S,
     cfg: Arc<MetricsServerConfig>,
     metrics: Option<MetricsHandler>,

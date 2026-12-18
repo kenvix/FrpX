@@ -132,7 +132,9 @@ async fn loopback_metrics_server_rejects_dns_rebinding_hosts() {
         "localhost:9090".to_string(),
         "127.0.0.1".to_string(),
         format!("127.0.0.1:{port}"),
-        "[::1]:9090".to_string(),
+        // HTTP.sys 的 IPv4 URL 前缀会拒绝 IPv6 字面量 Host（内核 400），
+        // 这与 raw 路径的 loopback gate 不同；IPv6 前缀上的 Host 由单独
+        // 用例覆盖（addr = "::1"）。这里不再把 [::1] 发给 IPv4 监听。
     ] {
         let r = raw_http(addr, &get(&host, "/metrics", "")).await;
         assert!(r.starts_with("HTTP/1.1 200"), "{host}: {r}");

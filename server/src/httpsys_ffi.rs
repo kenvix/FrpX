@@ -207,7 +207,10 @@ pub const MAX_REQUEST_HEADER_BYTES: usize = 1024 * 1024;
 /// Upper bound for URL prefixes passed to one `bind` call.
 pub const MAX_BIND_URLS: usize = 64;
 /// Upper bound for response headers passed to one send call.
-pub const MAX_RESPONSE_HEADERS: usize = 256;
+/// HTTP.sys response header cap. Keep this at the kernel's practical limit
+/// (1000) instead of an artificial 256; the raw vhost path can already forward
+/// responses with several hundred headers (e.g. many Set-Cookie fields).
+pub const MAX_RESPONSE_HEADERS: usize = 1000;
 /// Upper bound for the total (`name + value + 2`) response header bytes.
 pub const MAX_RESPONSE_HEADER_BYTES: usize = 256 * 1024;
 

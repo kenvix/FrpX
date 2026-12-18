@@ -112,7 +112,7 @@ const SEC_HEADERS: &[(&str, &str)] = &[
 /// （面板和业务跑在同一个进程里）。
 ///
 /// 取 128 是个很松的值：正常永远碰不到，但足以挡住洪水式连接。
-const MAX_DASHBOARD_CONNS: usize = 128;
+pub(crate) const MAX_DASHBOARD_CONNS: usize = 128;
 
 /// 读**整条请求**（请求头 + 按 CL/TE 分帧后的请求体）的总超时。
 ///
@@ -266,7 +266,7 @@ pub async fn run_with_tls(
     }
 }
 
-async fn handle<S>(
+pub(crate) async fn handle<S>(
     mut stream: S,
     peer: SocketAddr,
     registry: Arc<Registry>,

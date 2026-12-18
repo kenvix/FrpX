@@ -1402,6 +1402,24 @@ max_ports_per_client = 20
 vhost_http_timeout = 60          # 等内网服务**响应头**的秒数（0 = 不限）
 # custom_404_page = "/etc/nfrp/404.html"   # 没有代理匹配时返回这个文件
 
+# ---- HTTP Upgrade 传输（服务端自动嗅探，无需开关）----
+# 客户端 protocol = "http-upgrade" / "http-upgrade-tls" 时，101 之后直接跑裸字节流。
+# 默认路径 /~!frp-upgrade；改名必须与客户端一致。服务端同时接受 Upgrade: frp 与
+# websocket / ws。与 [transport.websocket] 配同路径时按 Upgrade 令牌消歧。
+# [transport.httpUpgrade]
+# path = "/~!frp-upgrade"
+
+# ---- Windows HTTP.sys 内核态 offload（默认开启）----
+# 承载 vhost HTTP/HTTPS、WebSocket / http-upgrade 传输，以及纯 HTTP 的
+# webServer / metricsServer（配 TLS 的管理监听保持 raw rustls）；非 Windows 静默忽略。
+# 留空前缀从 vhost_http_port / vhost_https_port 与 bind_addr 推导；HTTPS 自动接管
+# 需要预先 netsh http add sslcert 绑定证书（LocalMachine\My）。失败只 warning + 回退
+# raw listener。设 enable = false 可关闭。
+# [httpSys]
+# enable = true
+# http_url_prefixes = ["http://+:8080/"]
+# https_url_prefixes = ["https://+:8443/"]
+
 # ---- 回给客户端的错误要不要带上细节 ----
 # false 时只回 `new proxy [xxx] error` / `invalid ping`，不会把
 # "这个域名已被别的代理占用"这类**别人的隧道名**泄露出去。默认 true（与官方一致）。
@@ -1483,6 +1501,43 @@ mod tests {
         assert_eq!(cfg.vhost_https_port, Some(8443));
         assert_eq!(cfg.tcpmux_http_connect_port, Some(8081));
         assert_eq!(cfg.p2p_port, Some(7102));
+    }
+
+    #[test]
+    fn http_sys_默认启用且前缀可解析() {
+        let defaults = ServerConfig::default();
+        assert!(
+            defaults.http_sys.enable,
+            "Windows HTTP.sys offload 必须默认开启"
+        );
+        assert!(defaults.http_sys.http_url_prefixes.is_empty());
+        assert!(defaults.http_sys.https_url_prefixes.is_empty());
+
+        let cfg = crate::config::parse_server_toml(
+            r#"
+            bindPort = 48360
+            [httpSys]
+            enable = false
+            httpUrlPrefixes = ["http://127.0.0.1:8080/"]
+            https_url_prefixes = ["https://localhost:8443/"]
+            "#,
+        )
+        .expect("httpSys 配置应能解析");
+        assert!(!cfg.http_sys.enable);
+        assert_eq!(
+            cfg.http_sys.http_url_prefixes,
+            vec!["http://127.0.0.1:8080/"]
+        );
+        assert_eq!(
+            cfg.http_sys.https_url_prefixes,
+            vec!["https://localhost:8443/"]
+        );
+
+        // 未知字段仍然报错，避免用户把 httpUrlPrefixes 拼错后静默回退 raw。
+        assert!(crate::config::parse_server_toml(
+            "bindPort = 48360\n[httpSys]\nhttpUrlPrefixe = [\"http://127.0.0.1:1/\"]\n"
+        )
+        .is_err());
     }
 
     /// 官方 `Complete()`：`bindPort = 0` ⇒ 默认 7000（不是随机端口）。

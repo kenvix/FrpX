@@ -148,7 +148,55 @@ Eight, exactly matching upstream frp's list:
 - yamux multiplexing (`transport.tcpMux`); control and work connections share one TCP connection
 - TLS (`transport.tls`) with upstream's custom-first-byte disguise. The server auto-generates a self-signed certificate, or you can supply `certFile` / `keyFile`; `trustedCaFile` enables client certificates (mTLS). The client can present its own identity via `certFile` / `keyFile`
 - WebSocket / WSS (`websocket = true`), auto-detected by path on the same port — gets through firewalls that only allow HTTP
+- HTTP Upgrade transport (`transport.protocol = "http-upgrade"` / `http-upgrade-tls`): after the HTTP `101` response the connection carries a raw binary stream with no WebSocket framing; `Upgrade` is `frp` or masquerades as `websocket`, and the path/Upgrade token are configurable via `[transport.httpUpgrade]`
 - Proxy Protocol v1 / v2 to pass the real client IP to Nginx / HAProxy / backend apps
+
+### Windows HTTP.sys offload
+
+On Windows, frps uses the kernel **HTTP.sys** stack by default for the high-traffic
+HTTP surfaces:
+
+- vhost HTTP and HTTPS (`vhostHTTPPort` / `vhostHTTPSPort`; HTTP.sys terminates TLS and
+  requests are routed as ordinary `http` vhosts)
+- the `websocket` / `wss` and `http-upgrade` / `http-upgrade-tls` transports **when the
+  client connects to an HTTP.sys URL prefix** (normally `vhostHTTPPort` /
+  `vhostHTTPSPort`, or an explicit `httpUrlPrefixes` / `httpsUrlPrefixes` entry), with
+  custom paths and both `Upgrade: frp` / `Upgrade: websocket` tokens. Clients pointed at
+  the raw `bindPort` keep using the normal raw main listener.
+- plain-HTTP `webServer` (dashboard/API/pprof) and `metricsServer`. Admin listeners with
+  `webServer.tls` / `metricsServer.tls` stay on the rustls raw listener, because HTTP.sys
+  does not load `certFile` / `keyFile`.
+
+```toml
+[httpSys]
+enable = true                         # default on Windows; false keeps raw listeners
+httpUrlPrefixes = ["http://+:80/"]    # optional; derived from vhostHTTPPort when omitted
+httpsUrlPrefixes = ["https://+:443/"] # optional; needs an existing HTTP.sys SSL binding
+```
+
+- With prefix lists omitted, prefixes are derived from `vhostHTTPPort` / `vhostHTTPSPort`
+  and the bind address: a loopback bind stays loopback (`http://127.0.0.1:PORT/`), while
+  `0.0.0.0` maps to `+`. HTTPS is auto-taken only when an HTTP.sys SSL certificate binding
+  already exists for that port; otherwise the raw HTTPS listener is kept.
+- HTTPS certificates must be imported into `LocalMachine\My` and bound through HTTP.sys
+  (`netsh http add sslcert ipport=...` / `hostnameport=...`). NFRP never writes the
+  Windows certificate stores or Root store.
+- Any URL-ACL, certificate or binding failure logs a warning and falls back to the raw
+  listener **when that port has a raw vhost/admin listener**; a port that exists only as
+  an explicit `httpUrlPrefixes` entry has no such fallback. Non-admin processes cannot
+  bind wildcard `+` on Windows without a URL ACL, so explicit loopback prefixes are the
+  common non-admin setup. `enable = false` disables the offload entirely; non-Windows
+  platforms silently ignore the section.
+- Known HTTP.sys limits: interim responses other than `100` / `101` (e.g. `103 Early Hints`)
+  are dropped; HTTP/2 WebSocket (RFC 8441) is unsupported (use an HTTP/1.1 upgrade);
+  vhost HTTP `CONNECT` (authority-form) is rejected by HTTP.sys before dispatch (disable
+  offload for raw CONNECT); chunked request trailers are not forwarded (response trailers
+  are); a trailing-dot `Host` gets HTTP.sys's own 400; a WS/http-upgrade path on an
+  HTTP.sys prefix shadows an `http` route with the exact same path (a query or non-GET
+  stays on the vhost route). When `vhostHTTPSPort` is taken over, TLS is terminated by
+  HTTP.sys, so `https` SNI-passthrough proxies on that port no longer work and the bound
+  certificate must cover every vhost domain. `vhostHTTPPort == bindPort` (main-port mux)
+  remains raw. In-flight requests can be cut by graceful shutdown before completion.
 
 ### Client plugins
 
@@ -272,7 +320,7 @@ wire format is then byte-for-byte identical to 0.6.x.
 
 ### Engineering quality
 
-2202 automated tests, including real QUIC stack handshakes, end-to-end
+2395 automated tests, including real QUIC stack handshakes, end-to-end
 integration, and decryption regressions against ciphertext captured from
 official frpc/frps; `cargo audit` reports no vulnerabilities and one allowed
 unmaintained warning (chrono 0.4.45, no fixed release; see QUALITY.md);
@@ -316,6 +364,12 @@ p2p_port = 7002
 dashboard_port = 7500
 dashboard_user = "admin"
 dashboard_pwd = "replace with a strong password"
+
+# Windows only (default on): HTTP.sys offload for vhost HTTP/HTTPS, upgrades, plain web/metrics servers.
+# [httpSys]
+# enable = true
+# httpUrlPrefixes = ["http://+:8080/"]
+# httpsUrlPrefixes = ["https://+:8443/"]
 ```
 
 ```bash
@@ -337,6 +391,13 @@ name = "ssh"
 type = "tcp"
 local_addr = "127.0.0.1:22"
 remote_port = 6000
+
+# Optional HTTP transport that carries raw bytes after a 101 response.
+# [transport]
+# protocol = "http-upgrade"       # or http-upgrade-tls
+# [transport.httpUpgrade]
+# path = "/~!frp-upgrade"
+# upgrade = "frp"                 # or "websocket" to masquerade
 ```
 
 ```bash
@@ -478,7 +539,7 @@ Other things to note:
 ```bash
 cargo fmt --all -- --check                              # formatting
 cargo clippy --workspace --all-targets -- -D warnings   # static analysis, 0 warnings
-cargo test --workspace                                  # 2202 passed / 0 failed / 16 ignored (Windows) / 13 (Linux)
+cargo test --workspace                                  # 2395 passed / 0 failed / 16 ignored (Windows) / 13 (Linux)
 ```
 
 The ignored count differs by platform: Windows has 16 (3 Wintun device tests

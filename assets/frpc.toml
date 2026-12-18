@@ -369,6 +369,16 @@ log_level = "info"
 #   host = "frp.example.com"
 #   path = "/~!frp"           # 留空用官方默认路径，改了必须与服务端一致
 
+# ---- HTTP Upgrade 传输（101 后直接裸二进制流，无 WebSocket 帧）----
+# 与 WebSocket 一样在主端口按请求行嗅探，也可以穿过只放行 HTTP 的防火墙/代理。
+# 默认 Upgrade: frp；upgrade = "websocket" 可伪装成 WebSocket 服务。
+# 注意 tls.enable 默认 true：明文请显式 tls.enable=false，或用 http-upgrade-tls。
+# [transport]
+# protocol = "http-upgrade"     # 或 "http-upgrade-tls"（强制 TLS 后再 Upgrade）
+# [transport.httpUpgrade]
+# path = "/~!frp-upgrade"       # 自定义路径必须与服务端一致
+# upgrade = "frp"               # 或 "websocket" / "ws"
+
 # ---- VirtualNet 虚拟网络（[virtualNet]）----
 # 让本机拿到一个虚拟内网地址，与同网段的其他客户端**三层互通**。
 #
