@@ -765,10 +765,19 @@ fn spawn_visitors(
             let dns_server = cfg.dns_server.clone();
             // worker 的 JoinHandle 由 run_tracked 登记到 aux；reload 时 main
             // 先停外层 run 任务，再 stop_all（abort + await）附属任务。
+            let track_keepalive = v.visitor_type == "xtcp" && v.keep_tunnel_open;
             let aux = Arc::new(visitor::VisitorAuxTasks::default());
             let run_aux = Arc::clone(&aux);
             let run = tokio::spawn(async move {
-                if let Err(e) = visitor::run_tracked(rx, v, user, dns_server, run_aux).await {
+                let result = if track_keepalive {
+                    visitor::run_tracked(rx, v, user, dns_server, run_aux).await
+                } else {
+                    // 没有 keepTunnelOpen 附属任务的 visitor 不需要跨任务
+                    // 持有 aux；走自管理生命周期的 `run`。
+                    drop(run_aux);
+                    visitor::run(rx, v, user, dns_server).await
+                };
+                if let Err(e) = result {
                     error!("visitor [{name}] 退出：{e:#}");
                 }
             });
