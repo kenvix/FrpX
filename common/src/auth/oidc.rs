@@ -254,6 +254,14 @@ enum ClientAuthStyle {
 pub struct TokenSource {
     cfg: ClientOidcConfig,
     cached: tokio::sync::Mutex<Option<CachedToken>>,
+    /// 启动期预取、等待首次 `token()` 消费的 token（仅 `auth.oidc.tokenSource`）。
+    ///
+    /// `main` 为了从 JWT 里预读 `sub` 会先调用 [`Self::prefetch`]；若这里不
+    /// 记住，紧接着的首次 `SetLogin` 会再解析一次 `ValueSource` —— `exec`
+    /// 命令会因此在启动时被执行两次。官方 `OidcTokenSourceAuthProvider`
+    /// 每个 `SetLogin` 只解析一次。这里只暂存到首次 `token()`，之后每次
+    /// 调用仍重新解析（file / exec 可以轮换 token）。
+    prefetched: std::sync::Mutex<Option<String>>,
     /// 上一次成功的客户端认证方式。
     ///
     /// 对齐 oauth2 的 `AuthStyleAutoDetect`：只有**完整解析出非空 access_token**
@@ -284,9 +292,24 @@ impl TokenSource {
         Ok(Arc::new(Self {
             cfg,
             cached: tokio::sync::Mutex::new(None),
+            prefetched: std::sync::Mutex::new(None),
             auth_style: std::sync::Mutex::new(None),
             fetch_timeout,
         }))
+    }
+
+    /// 启动期预取 token（`main` 用它预读 OIDC `sub`），并暂存给首次
+    /// [`Self::token`] 调用。
+    ///
+    /// 只对 `auth.oidc.tokenSource` 暂存：Client Credentials 自己带缓存，重复
+    /// `token()` 不会重复打 IdP。暂存项一次性消费，后续调用仍按
+    /// `OidcTokenSourceAuthProvider` 的语义重新 `ValueSource::Resolve`。
+    pub async fn prefetch(&self) -> Result<String> {
+        let token = self.token().await?;
+        if self.cfg.token_source.is_some() {
+            *self.prefetched.lock().unwrap_or_else(|e| e.into_inner()) = Some(token.clone());
+        }
+        Ok(token)
     }
 
     /// 取一个可用的 access token（必要时去 IdP 换一个新的）。
@@ -295,6 +318,18 @@ impl TokenSource {
     /// 都受 `fetch_timeout`（默认 [`OIDC_TOKEN_FETCH_TIMEOUT`]）约束。失败时返回可重试的错误；调用方
     /// 的登录流程据此把“IdP 太慢”与“服务端未回 LoginResp”区分开。
     pub async fn token(&self) -> Result<String> {
+        // 启动预取的 token 只给首次使用（官方 SetLogin 只 Resolve 一次）；
+        // 用完即弃，之后的心跳 / 工作连接 / 重连仍每次重新取值。
+        if self.cfg.token_source.is_some() {
+            let prefetched = self
+                .prefetched
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            if let Some(token) = prefetched {
+                return Ok(token);
+            }
+        }
         // 官方 `OidcTokenSourceAuthProvider`：配了 `auth.oidc.tokenSource` 时，
         // 每次 SetLogin / SetPing / SetNewWorkConn 都重新 `ValueSource.Resolve`，
         // **不缓存**（file / exec 可以轮换 token）。这里同样走同步的
@@ -2988,6 +3023,46 @@ mod tests {
         assert_eq!(ts.token().await.unwrap(), "first-token");
         std::fs::write(&path, "second-token\n").unwrap();
         assert_eq!(ts.token().await.unwrap(), "second-token");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// 启动预取（`main` 用它预读 OIDC `sub`）的 token 只被首次 `token()` 复用：
+    /// 官方每个 `SetLogin` 只 `Resolve` 一次，不能因为预取而多跑一次 exec；
+    /// 但随后的心跳 / 工作连接仍必须重新读取（不受预取值影响）。
+    #[tokio::test]
+    async fn oidc_tokensource_预取只被首次登录消费() {
+        let path = std::env::temp_dir().join(format!(
+            "nfrp-oidc-token-prefetch-{}-{}.txt",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::write(&path, "prefetched-token\n").unwrap();
+        let cfg = ClientOidcConfig {
+            token_source: Some(ValueSource {
+                kind: "file".into(),
+                file: Some(crate::security::FileSource {
+                    path: path.to_string_lossy().into_owned(),
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let ts = TokenSource::new(cfg).expect("tokenSource 模式应能构造 TokenSource");
+        assert_eq!(ts.prefetch().await.unwrap(), "prefetched-token");
+        std::fs::write(&path, "rotated-token\n").unwrap();
+        assert_eq!(
+            ts.token().await.unwrap(),
+            "prefetched-token",
+            "首次登录应复用启动预取，避免 exec 源执行两次"
+        );
+        assert_eq!(
+            ts.token().await.unwrap(),
+            "rotated-token",
+            "预取只复用一次；之后每次调用仍重新 resolve"
+        );
         let _ = std::fs::remove_file(&path);
     }
 }
