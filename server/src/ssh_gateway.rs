@@ -78,6 +78,10 @@ const SSH_SETUP_TIMEOUT: Duration = Duration::from_secs(3);
 const SETUP_FORWARD: u8 = 1;
 /// 带 payload 的 `exec` 已收到。
 const SETUP_EXEC: u8 = 2;
+/// SSH 网关没有控制循环的 5 秒心跳 tick，`ClientState::stop()`（面板 kick /
+/// 清理）也不会唤醒 `run_tunnel` 的 `select!`；这里用短周期轮询 `is_stopped()`，
+/// 让被踢的 SSH 会话在几十毫秒内主动断开，而不是挂到对端断开 / 24h 超时。
+const SSH_STOP_POLL: Duration = Duration::from_millis(50);
 
 /// 连接建立阶段的握手进度。接收端在 `auth_succeeded` 里起 3 秒定时器，
 /// 到点仍未同时拿到 forward + exec 就断开。
@@ -429,6 +433,7 @@ impl GatewayHandler {
         let peer = self.peer;
         let require_token = self.authorized.is_empty();
         let handle = session.handle();
+        let channel_id = ch.id();
 
         tokio::spawn(async move {
             let err_handle = handle.clone();
@@ -443,6 +448,7 @@ impl GatewayHandler {
                 require_token,
                 peer,
                 &command,
+                channel_id,
             )
             .await;
             if let Err(e) = result {
@@ -477,6 +483,7 @@ async fn run_tunnel(
     require_token: bool,
     peer: Option<SocketAddr>,
     command: &str,
+    channel_id: ChannelId,
 ) -> Result<()> {
     if command.trim().is_empty() {
         bail!("缺少代理命令；示例：tcp --remote_port 7000");
@@ -595,12 +602,17 @@ async fn run_tunnel(
     // 与普通控制连接一致：把（可能被插件改写的）`Login.metas` 留给后续的
     // NewWorkConn / NewUserConn 插件 `user_info`，不能只带 user / run_id。
     client.set_login_metas(login.metas.clone());
-    let _slot = registry
+    let slot = registry
         .insert(client.clone())
         .ok_or_else(|| anyhow!("客户端数量已达上限，SSH 隧道被拒绝"))?;
+    // 把 `max_clients` 名额挂到 ClientState 上（与普通控制连接一致）：
+    // `Registry::cleanup_client` 会在摘表 / kick 时 `take_limit_guard()` 同步
+    // 归还，而不是等本函数的栈帧退出。旧实现只把它放在局部 `_slot` 里，kick
+    // 之后名额要一直等到 SSH 对端断开、本函数返回时才回来。
+    client.set_limit_guard(Some(slot));
     let mut cleanup = ClientCleanup {
         registry: registry.clone(),
-        run_id: run_id.clone(),
+        client: client.clone(),
         armed: true,
     };
 
@@ -647,8 +659,18 @@ async fn run_tunnel(
         "SSH 隧道代理已注册"
     );
 
+    // 面板 kick / 清理走 `Registry::cleanup_client` → `ClientState::stop()`。
+    // 它不会唤醒本任务的 `select!`（`cancel` 只在 SSH handler drop 时触发，
+    // `req_rx` 的发送端还被 ClientState 持有），所以必须自己观察 `is_stopped()`。
+    let mut stop_tick = tokio::time::interval(SSH_STOP_POLL);
+    stop_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    stop_tick.tick().await; // interval 的首次 tick 立即完成，先消费掉
     loop {
+        if client.is_stopped() {
+            break;
+        }
         tokio::select! {
+            _ = stop_tick.tick() => {}
             changed = cancel.changed() => {
                 if changed.is_err() || *cancel.borrow() {
                     break;
@@ -690,6 +712,22 @@ async fn run_tunnel(
         }
     }
 
+    // 被面板踢出 / 清理时必须主动关闭 SSH 会话与 session channel：仅靠
+    // `cleanup_client` 摘表只关了代理监听器，SSH 传输层、GatewayHandler 与
+    // 工作连接还会挂到对端断开（inactivity_timeout=24h）。先关 channel 再发
+    // DISCONNECT（OpenSSH 收到后会立刻退出，不再占用连接 / 名额）。
+    if client.is_stopped() {
+        warn!(run_id = %run_id, "SSH 隧道客户端已被面板踢出/停止，主动关闭 SSH 会话");
+        let _ = handle.close(channel_id).await;
+        let _ = handle
+            .disconnect(
+                russh::Disconnect::ByApplication,
+                "SSH tunnel client was stopped".to_string(),
+                String::new(),
+            )
+            .await;
+    }
+
     // 通知 CloseProxy 插件（失败不影响清理，官方同语义）。
     if !plugins.is_empty() {
         let info = plugin::user_info(&login, &run_id);
@@ -701,7 +739,9 @@ async fn run_tunnel(
         )?;
         plugins.notify(plugin::OP_CLOSE_PROXY, content).await;
     }
-    registry.remove(&run_id);
+    // 按对象身份摘除：被同 run_id 的新会话替换时（Login 插件可以改写
+    // run_id），旧隧道退出不能把新会话从在线表里误删。
+    registry.remove_if_owner(&run_id, &client);
     cleanup.armed = false;
     Ok(())
 }
@@ -783,14 +823,17 @@ fn ssh_work_stream(channel: Channel<Msg>) -> BoxStream {
 /// 它占的端口/域名也不会释放。
 struct ClientCleanup {
     registry: Arc<Registry>,
-    run_id: String,
+    /// 创建本清理器的客户端对象；按 `Arc` 身份摘除，避免同 run_id 的新会话
+    /// 被旧隧道的延迟清理误删（与普通控制连接的 `ClientGuard` 同口径）。
+    client: Arc<ClientState>,
     armed: bool,
 }
 
 impl Drop for ClientCleanup {
     fn drop(&mut self) {
         if self.armed {
-            self.registry.remove(&self.run_id);
+            let run_id = self.client.run_id();
+            self.registry.remove_if_owner(&run_id, &self.client);
         }
     }
 }
@@ -1848,6 +1891,89 @@ mod tests {
             !closed,
             "tcpip-forward + exec 均已到达的会话不能被 3 秒 setup deadline 关闭"
         );
+    }
+
+    /// Round 21 extra x22-ssh：面板 kick 一个 SSH 隧道客户端后，必须立刻归还
+    /// `max_clients` 名额，并主动关闭对应的 SSH 会话（不能等对端断开 / 24h 超时）。
+    ///
+    /// 旧实现把 `Registry::insert` 返回的 `LimitGuard` 放在 `run_tunnel` 的局部
+    /// `_slot` 上，且循环只 select `cancel` / `req_rx`：kick 后会话与名额都会
+    /// 一直保留到 `ssh.exe` 自己退出，`max_clients=1` 时新客户端全部被拒。
+    #[tokio::test]
+    async fn ssh_kicked_client_releases_slot_and_closes_session() {
+        let (cfg, _, _) = ssh_test_gateway_cfg();
+        let registry = Arc::new(Registry::new(crate::registry::ServerLimits {
+            max_clients: 1,
+            ..Default::default()
+        }));
+        let (port, key_path, server) = start_gateway_with(cfg, registry.clone()).await;
+        let proxy_port = unused_tcp_port();
+        let (ssh, _channel) = exec_ssh_tunnel(
+            port,
+            proxy_port,
+            format!(
+                "tcp --remote_port {proxy_port} -u alice --token test-token --proxy_name ssh-kick"
+            ),
+        )
+        .await;
+        let registered = wait_until(Duration::from_secs(5), || registry.client_count() == 1).await;
+        assert!(registered, "SSH 隧道应完成注册");
+        let run_id = registry.clients()[0].run_id.clone();
+        let client = registry.client(&run_id).expect("已注册的虚拟客户端");
+        assert_eq!(
+            registry.client_limit.available(),
+            0,
+            "max_clients=1 的名额应已被 SSH 客户端占用"
+        );
+
+        let kicked = crate::admin::kick(&registry, &run_id, "r21-x22 regression").await;
+        assert!(kicked.is_ok(), "kick 应成功：{kicked:?}");
+        assert!(client.is_stopped(), "kick 后 ClientState 必须标记为已停止");
+        assert_eq!(registry.client_count(), 0, "kick 后在线列表应为空");
+        // 关键回归：名额必须在 kick 返回时就已归还，而不是随局部 `_slot`
+        // 留在 run_tunnel 栈帧上等 SSH 对端断开。
+        assert_eq!(
+            registry.client_limit.available(),
+            1,
+            "kick 后 max_clients 名额应立即归还"
+        );
+
+        // 被踢的 SSH 会话必须由服务端主动关闭（旧实现会挂到对端断开 /
+        // inactivity_timeout：本测试的客户端句柄从未 drop，也未主动断开）。
+        let closed = wait_until(Duration::from_secs(7), || ssh.is_closed()).await;
+        assert!(
+            closed,
+            "被踢的 SSH 会话应被服务端主动关闭，而不是继续保留到对端断开"
+        );
+
+        // 原 SSH 句柄仍被客户端持有（未 drop）时，新 SSH 隧道必须能立刻拿到
+        // 归还的唯一名额并完成注册。
+        let proxy_port2 = unused_tcp_port();
+        let (ssh2, _channel2) = exec_ssh_tunnel(
+            port,
+            proxy_port2,
+            format!(
+                "tcp --remote_port {proxy_port2} -u alice --token test-token --proxy_name ssh-kick-2"
+            ),
+        )
+        .await;
+        let second_registered = wait_until(Duration::from_secs(5), || {
+            registry.client_count() == 1
+                && registry
+                    .clients()
+                    .iter()
+                    .any(|c| c.proxies.iter().any(|p| p == "alice.ssh-kick-2"))
+        })
+        .await;
+
+        server.abort();
+        let _ = std::fs::remove_file(&key_path);
+        assert!(
+            second_registered,
+            "kick 之后新 SSH 隧道应能使用归还的 max_clients 名额并完成注册"
+        );
+        assert!(!ssh2.is_closed(), "第二个 SSH 隧道应保持在线");
+        assert_eq!(registry.client_limit.available(), 0);
     }
 
     #[test]
