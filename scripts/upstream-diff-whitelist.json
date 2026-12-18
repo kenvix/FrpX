@@ -1,5 +1,5 @@
 {
-  "comment": "上游差分台的白名单。每一条都必须写明「为什么不改」，没有理由就让它红着。nfrp_extensions 是 NFRp 主动多出来的选项（官方没有），不算差异但必须登记。",
+  "comment": "上游差分台的白名单。每一条都必须写明「为什么不改」，没有理由就让它红着。nfrp_extensions 是 NFRp 主动多出来的选项（官方没有），不算差异但必须登记。client 的 --user/--client-id/--dns-server/--log-file/--log-max-days/--disable-log-color/--tls-enable/--tls-server-name 是官方 frpc 只注册在 single-proxy 子命令上的公共 flags（RegisterClientCommonConfigFlags）；NFRp 把它们也暴露为 root 全局 flag，供普通 `-c` 启动与 single-proxy 共用。",
   "nfrp_extensions": {
     "server": [
       "--check",
@@ -10,14 +10,22 @@
       "--protocol"
     ],
     "client": [
+      "--client-id",
+      "--disable-log-color",
+      "--dns-server",
       "--frp-version",
       "--gen-config",
+      "--log-file",
       "--log-level",
+      "--log-max-days",
       "--print-example",
       "--protocol",
       "--server-addr",
       "--server-port",
-      "--token"
+      "--tls-enable",
+      "--tls-server-name",
+      "--token",
+      "--user"
     ]
   },
   "entries": {

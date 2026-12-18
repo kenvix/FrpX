@@ -52,7 +52,12 @@ pub(crate) struct Cli {
     pub(crate) config: Option<std::path::PathBuf>,
 
     /// 配置目录：为目录里的每个配置文件各运行一个 frpc 服务（官方 `--config_dir`）
-    #[arg(long = "config-dir", alias = "config_dir", value_name = "DIR")]
+    #[arg(
+        long = "config-dir",
+        alias = "config_dir",
+        value_name = "DIR",
+        global = true
+    )]
     pub(crate) config_dir: Option<std::path::PathBuf>,
 
     /// 严格配置解析模式：未知字段报错（官方 `--strict_config`，默认 true）
@@ -66,7 +71,8 @@ pub(crate) struct Cli {
         default_value_t = true,
         num_args = 0..=1,
         default_missing_value = "true",
-        action = clap::ArgAction::Set
+        action = clap::ArgAction::Set,
+        global = true
     )]
     pub(crate) strict_config: bool,
 
@@ -1175,6 +1181,13 @@ mod tests {
         for argv in [
             vec!["nfrp-client", "--strict-config=false", "-c", "c.toml"],
             vec!["nfrp-client", "--strict_config=false", "-c", "c.toml"],
+            vec![
+                "nfrp-client",
+                "verify",
+                "-c",
+                "c.toml",
+                "--strict-config=false",
+            ],
             vec!["nfrp-client", "-c", "c.toml", "--strict-config", "false"],
         ] {
             let cli = Cli::try_parse_from(argv.iter().copied())

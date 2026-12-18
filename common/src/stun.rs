@@ -40,6 +40,10 @@ const ATTR_XOR_MAPPED: u16 = 0x0020;
 const ATTR_MAPPED: u16 = 0x0001;
 /// RFC 5780 OTHER-ADDRESS：另一个 STUN 监听地址，用于第二映射分类。
 const ATTR_OTHER: u16 = 0x802c;
+/// 老式 RFC 3489 CHANGED-ADDRESS：很多公共 STUN 服务器（如 stun.easyvoip.com）
+/// 只回这个属性、不回 RFC 5780 的 OTHER-ADDRESS；官方 golib 客户端把两者都当
+/// "第二个探测地址"。nathole discover 依赖它拿到第二个映射做 NAT 分类。
+const ATTR_CHANGED: u16 = 0x0005;
 /// ERROR-CODE 属性（Binding Error Response 里带错误码）。
 const ATTR_ERROR_CODE: u16 = 0x0009;
 
@@ -645,6 +649,10 @@ fn parse_binding_response_parts(
             fallback = parse_addr_attr(data, None);
         } else if atype == ATTR_OTHER {
             other = parse_addr_attr(data, None);
+        } else if atype == ATTR_CHANGED && other.is_none() {
+            // 无 OTHER-ADDRESS 时回退到 RFC 3489 CHANGED-ADDRESS；官方
+            // `nathole.Discover` 对这两类应答都能跟随第二个地址。
+            other = parse_addr_attr(data, None);
         }
     }
 
@@ -790,6 +798,41 @@ mod tests {
 
         let got = parse_binding_response(&resp, &txn).unwrap();
         assert_eq!(got.port(), 8080);
+    }
+
+    /// 老式 RFC 3489 应答通常没有 OTHER-ADDRESS，只有 CHANGED-ADDRESS。
+    /// `nathole.Discover` 必须把它当作第二个映射探测地址（公共 STUN 实测：
+    /// stun.easyvoip.com 只回 MAPPED + SOURCE + CHANGED）。
+    #[test]
+    fn 兼容老式_changed_address_作为第二个映射地址() {
+        let txn = [3u8; 12];
+        let changed: SocketAddr = "203.0.113.9:3479".parse().unwrap();
+
+        let mut mapped_attr = vec![0x00u8, 0x01];
+        mapped_attr.extend_from_slice(&5000u16.to_be_bytes());
+        mapped_attr.extend_from_slice(&[10, 1, 2, 3]);
+        let mut changed_attr = vec![0x00u8, 0x01];
+        changed_attr.extend_from_slice(&changed.port().to_be_bytes());
+        if let IpAddr::V4(v4) = changed.ip() {
+            changed_attr.extend_from_slice(&v4.octets());
+        }
+
+        let body_len = (mapped_attr.len() + 4 + changed_attr.len() + 4) as u16;
+        let mut resp = Vec::new();
+        resp.extend_from_slice(&BINDING_RESPONSE.to_be_bytes());
+        resp.extend_from_slice(&body_len.to_be_bytes());
+        resp.extend_from_slice(&MAGIC_COOKIE.to_be_bytes());
+        resp.extend_from_slice(&txn);
+        resp.extend_from_slice(&ATTR_MAPPED.to_be_bytes());
+        resp.extend_from_slice(&(mapped_attr.len() as u16).to_be_bytes());
+        resp.extend_from_slice(&mapped_attr);
+        resp.extend_from_slice(&ATTR_CHANGED.to_be_bytes());
+        resp.extend_from_slice(&(changed_attr.len() as u16).to_be_bytes());
+        resp.extend_from_slice(&changed_attr);
+
+        let (mapped, other) = parse_binding_response_parts(&resp, &txn).unwrap();
+        assert_eq!(mapped.port(), 5000);
+        assert_eq!(other, Some(changed), "CHANGED-ADDRESS 要作为跟随地址");
     }
 
     #[tokio::test]

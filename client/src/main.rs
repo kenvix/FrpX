@@ -838,11 +838,21 @@ async fn nathole_discover(
         .await
         .with_context(|| format!("绑定本地 UDP 地址 {bind} 失败"))?;
     let local_addr = socket.local_addr().context("读取本地 UDP 地址失败")?;
-    let mapped: Vec<String> =
-        match nfrp_common::stun::probe_with_all(&socket, &stun_server, &cfg.dns_server).await {
-            Ok(addrs) => addrs.iter().map(ToString::to_string).collect(),
-            Err(e) => bail!("discover error: {e:#}"),
-        };
+    // 官方 `nathole.Discover` 每个 STUN 请求的超时是 3s（主请求 + OTHER-ADDRESS
+    // 跟随各一次，最坏 6s）；`probe_with_all` 默认只有 3s 总预算，可能来不及
+    // 跟随第二个地址。这里用更宽的预算，但仍受总上限约束，不会无限挂起。
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    let mapped: Vec<String> = match nfrp_common::stun::probe_with_all_until(
+        &socket,
+        &stun_server,
+        &cfg.dns_server,
+        deadline,
+    )
+    .await
+    {
+        Ok(addrs) => addrs.iter().map(ToString::to_string).collect(),
+        Err(e) => bail!("discover error: {e:#}"),
+    };
     if mapped.len() < 2 {
         bail!(
             "discover error: can not get enough addresses, need 2, got: {}",
