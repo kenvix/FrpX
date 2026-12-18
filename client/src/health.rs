@@ -596,34 +596,49 @@ async fn probe_http(
     false
 }
 
-/// 在一条已建立的连接上发一次 HTTP 探测，只读状态行并严格要求 2xx。
+/// 在一条已建立的连接上发一次 HTTP 探测，读最终状态行并严格要求 2xx。
 ///
-/// 失败时由 [`probe_http`] 排除该远端地址并回退到剩余地址，所以这里不负责
-/// 关闭 / 重试连接。
+/// `1xx`（除 `101`）是**中间响应**：`103 Early Hints` 之后还会有真正的最终
+/// 响应。官方 `doHTTPCheck` 用 `http.DefaultClient`，Go 的 transport 会跳过
+/// 所有非 101 的 1xx 直到最终响应；这里同样逐份读头，中间响应整份丢弃，
+/// 直到遇到非 1xx（或作为终态的 101）再判 2xx。
+///
+/// 读取由 `http_relay::HttpIo::read_head` 增量完成（一次读不到完整头就继续
+/// 读），单份头受 `MAX_HEAD` 限制；整次探测（包括所有 1xx）共享
+/// [`probe_http`] 的同一个 deadline（外层 `timeout_at`），连续不断的 1xx
+/// 也会在预算耗尽后失败。失败时由 [`probe_http`] 排除该远端地址并回退到
+/// 剩余地址，所以这里不负责关闭 / 重试连接。
 async fn probe_http_stream(
     s: &mut tokio::net::TcpStream,
     path: &str,
     headers: &[nfrp_common::config::HttpHeader],
 ) -> bool {
+    use nfrp_common::http_relay::{HeadParts, HttpIo};
+
     let req = build_probe_request(path, headers);
     if s.write_all(req.as_bytes()).await.is_err() {
         return false;
     }
-    let mut buf = [0u8; 64];
-    // 只读状态行就够了，没必要把整个响应读完
-    let Ok(n) = tokio::io::AsyncReadExt::read(s, &mut buf).await else {
-        return false;
-    };
-    let head = String::from_utf8_lossy(&buf[..n]).to_string();
-    let Some(code) = head
-        .split_whitespace()
-        .nth(1)
-        .and_then(|c| c.parse::<u16>().ok())
-    else {
-        return false;
-    };
-    // 严格 2xx，与官方 doHTTPCheck 一致
-    (200..300).contains(&code)
+    let mut io = HttpIo::new(s);
+    loop {
+        // 一份响应头读到空行为止（1xx 没有正文，下一份响应头紧随其后）。
+        let Ok(Some(lines)) = io.read_head().await else {
+            // 对端提前关闭 / 读错误 / 单份头超过 `MAX_HEAD`：判失败。
+            return false;
+        };
+        let Ok(head) = HeadParts::parse(&lines) else {
+            return false;
+        };
+        let Some(code) = head.start_token(1).and_then(|c| c.parse::<u16>().ok()) else {
+            return false;
+        };
+        // 非 101 的 1xx 是中间响应，继续读最终响应头；101 是协议切换终态。
+        if (100..200).contains(&code) && code != 101 {
+            continue;
+        }
+        // 严格 2xx，与官方 doHTTPCheck 一致
+        return (200..300).contains(&code);
+    }
 }
 
 /// 拼一次 HTTP 探测请求。
@@ -1673,6 +1688,166 @@ mod tests {
             started.elapsed() < Duration::from_millis(4500),
             "DNS 解析必须计入 timeout（1s），实际耗时 {:?}",
             started.elapsed()
+        );
+    }
+
+    /// 回归（Round 24）：`103 Early Hints` 是中间响应，后面真正的最终响应
+    /// 才是判定依据。旧实现只 `read` 一次（最多 64 字节）并取第一个状态码，
+    /// 于是 103 被当成最终状态、判成非 2xx；启用了 `early_hints` 的健康
+    /// 后端正因此被误判下线。
+    #[tokio::test]
+    async fn http_probe_skips_103_early_hints_until_final_2xx() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = l.accept().await {
+                tokio::spawn(async move {
+                    use tokio::io::AsyncReadExt;
+                    let mut buf = [0u8; 1024];
+                    let _ = s.read(&mut buf).await;
+                    let _ = s
+                        .write_all(
+                            b"HTTP/1.1 103 Early Hints\r\nLink: </app.js>; rel=preload\r\n\r\n\
+                              HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",
+                        )
+                        .await;
+                });
+            }
+        });
+        assert!(
+            probe_http(&addr.to_string(), "/", &[], PROBE_GUARD, "").await,
+            "103 Early Hints 之后的最终 200 必须判健康"
+        );
+    }
+
+    /// 响应头可能被 TCP 拆成多段到达（旧实现一次 `read` 最多 64 字节，拿到
+    /// 半截状态行就判失败）；1xx 也可以有多份，必须逐份跳过直到最终响应。
+    #[tokio::test]
+    async fn http_probe_reads_fragmented_interim_then_final_head() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = l.accept().await {
+                tokio::spawn(async move {
+                    use tokio::io::AsyncReadExt;
+                    let mut buf = [0u8; 1024];
+                    let _ = s.read(&mut buf).await;
+                    let parts: [&[u8]; 4] = [
+                        b"HTTP/1.1 103 Early Hin",
+                        b"ts\r\nLink: </app.js>; rel=preload\r\n\r\nHTTP/1.1 100 Cont",
+                        b"inue\r\n\r\nHTTP/1.1 20",
+                        b"0 OK\r\nContent-Length: 0\r\n\r\n",
+                    ];
+                    for part in parts {
+                        if s.write_all(part).await.is_err() {
+                            return;
+                        }
+                        tokio::time::sleep(Duration::from_millis(30)).await;
+                    }
+                });
+            }
+        });
+        assert!(
+            probe_http(&addr.to_string(), "/", &[], PROBE_GUARD, "").await,
+            "分片到达的 103/100 之后，最终 200 必须判健康"
+        );
+    }
+
+    /// `101 Switching Protocols` 是终态（对齐 Go transport 的 101 例外）：
+    /// 不能把它当普通 1xx 跳过去等下一份响应头；且 101 不是 2xx，判不健康。
+    #[tokio::test]
+    async fn http_probe_treats_101_as_terminal_non_2xx() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = l.accept().await {
+                tokio::spawn(async move {
+                    use tokio::io::AsyncReadExt;
+                    let mut buf = [0u8; 1024];
+                    let _ = s.read(&mut buf).await;
+                    let _ = s
+                        .write_all(
+                            b"HTTP/1.1 101 Switching Protocols\r\n\
+                              Connection: Upgrade\r\nUpgrade: websocket\r\n\r\n",
+                        )
+                        .await;
+                    // 若误把 101 当 1xx 继续读，就会看到这段 200 并判健康。
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    let _ = s
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                        .await;
+                });
+            }
+        });
+        assert!(
+            !probe_http(&addr.to_string(), "/", &[], PROBE_GUARD, "").await,
+            "101 是终态且非 2xx，不能继续跳过它去接受后面的 200"
+        );
+    }
+
+    /// 判定必须看**最终**状态码：103 之后若最终是 500，不能因为前面出现过
+    /// 1xx 就判健康。
+    #[tokio::test]
+    async fn http_probe_checks_final_code_after_103() {
+        let (port, hits) = spawn_http_probe_server(
+            Ipv4Addr::LOCALHOST,
+            0,
+            Some(
+                "HTTP/1.1 103 Early Hints\r\nLink: </a>\r\n\r\n\
+                 HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n",
+            ),
+        )
+        .await;
+        assert!(
+            !probe_http(&format!("127.0.0.1:{port}"), "/", &[], PROBE_GUARD, "").await,
+            "103 之后的最终 500 必须判不健康"
+        );
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// 1xx 之后始终等不到最终响应头时，探测必须等在同一个 deadline 上并
+    /// 失败：既不能见了 103 就立刻判失败，也不能每份 1xx 重新计时 / 永久挂住。
+    #[tokio::test]
+    async fn http_probe_interim_only_times_out_within_deadline() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = l.accept().await {
+                tokio::spawn(async move {
+                    use tokio::io::AsyncReadExt;
+                    let mut buf = [0u8; 1024];
+                    let _ = s.read(&mut buf).await;
+                    let interim = b"HTTP/1.1 103 Early Hints\r\nLink: </a>\r\n\r\n";
+                    let _ = s.write_all(interim).await;
+                    // 持续补 103，但始终不给最终响应；探测应按总 deadline 超时。
+                    loop {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        if s.write_all(interim).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        let budget = Duration::from_millis(800);
+        let started = std::time::Instant::now();
+        let ok = tokio::time::timeout(
+            TEST_GUARD,
+            probe_http(&addr.to_string(), "/", &[], budget, ""),
+        )
+        .await
+        .expect("1xx 持续到来时 probe_http 也必须返回，不能永久挂住");
+        assert!(!ok, "只有 1xx、没有最终 2xx 时探测必须失败");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= budget - Duration::from_millis(150),
+            "不能见 103 就立刻判失败，必须等到最终响应或 deadline，实际 {:?}",
+            elapsed
+        );
+        assert!(
+            elapsed < Duration::from_millis(4500),
+            "必须在总 deadline 内返回，不能每份 1xx 重新计时 / 永久等待，实际 {:?}",
+            elapsed
         );
     }
 }
