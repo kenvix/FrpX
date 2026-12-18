@@ -80,6 +80,43 @@ impl WebSocketConfig {
         prefix.extend_from_slice(path.as_bytes());
         prefix
     }
+
+    /// 按已读字节判定是否命中本配置的 WebSocket 请求行。
+    ///
+    /// `GET {effective_path}` 后必须紧跟请求行空格才算命中：否则
+    /// `path = "/w"` 会把普通 HTTP 的 `GET /w/child`、`GET /w?x` 也当成
+    /// WebSocket 升级请求，送进 [`accept`] 后回 400（x06-mux）。
+    ///
+    /// 返回 [`RequestLineMatch::NeedMore`] 表示现有字节仍是
+    /// `GET {effective_path}` 的前缀（或刚好读完路径、还差分隔符）：调用方
+    /// 只在这种状态下继续等；普通 HTTP 请求一旦与长 path 不匹配即可停止读取，
+    /// 不会因为配置了很长的 WebSocket path 而空等满整个超时。
+    pub fn classify_request_line(&self, head: &[u8]) -> RequestLineMatch {
+        let prefix = self.request_prefix();
+        let n = head.len().min(prefix.len());
+        if head[..n] != prefix[..n] {
+            return RequestLineMatch::NotWebSocket;
+        }
+        if head.len() <= prefix.len() {
+            return RequestLineMatch::NeedMore;
+        }
+        if head[prefix.len()] == b' ' {
+            RequestLineMatch::WebSocket
+        } else {
+            RequestLineMatch::NotWebSocket
+        }
+    }
+}
+
+/// [`WebSocketConfig::classify_request_line`] 的三态结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequestLineMatch {
+    /// 已是完整的 `GET {effective_path} `（路径后紧跟请求行空格），是升级请求。
+    WebSocket,
+    /// 已确定不是本配置的 WebSocket 请求行（前缀不匹配，或路径后不是空格）。
+    NotWebSocket,
+    /// 现有字节仍是 `GET {effective_path}` 的前缀，需要更多字节才能判断。
+    NeedMore,
 }
 
 /// RFC 6455 规定的握手 GUID。
@@ -938,6 +975,84 @@ mod tests {
             };
             assert_eq!(cfg.request_prefix(), format!("GET {path}").into_bytes());
         }
+    }
+
+    /// x06-mux：`GET {path}` 只有在路径后紧跟请求行空格时才算 WebSocket；
+    /// 前缀匹配不能吞掉 `/w/child`、`/w?x`。同时，普通 HTTP 与长 path 不匹配
+    /// 时立即得到 `NotWebSocket`（调用方不必再等满 path 长度）。
+    #[test]
+    fn request_line_classifier_requires_path_delimiter() {
+        use RequestLineMatch::{NeedMore, NotWebSocket, WebSocket};
+
+        let default = WebSocketConfig::default();
+        assert_eq!(default.classify_request_line(b"GET /~!frp "), WebSocket);
+        assert_eq!(
+            default.classify_request_line(b"GET /~!frp HTTP/1.1"),
+            WebSocket
+        );
+        assert_eq!(
+            default.classify_request_line(b"GET /~!frpx HTTP/1.1"),
+            NotWebSocket,
+            "默认路径后紧跟非空格字符不能当 WebSocket"
+        );
+        assert_eq!(default.classify_request_line(b"GET /~!fr"), NeedMore);
+        assert_eq!(
+            default.classify_request_line(b"GET /~!fp HTTP/1.1"),
+            NotWebSocket
+        );
+
+        let short = WebSocketConfig {
+            path: "/w".into(),
+            ..Default::default()
+        };
+        assert_eq!(short.classify_request_line(b"GET /w "), WebSocket);
+        assert_eq!(short.classify_request_line(b"GET /w HTTP/1.1"), WebSocket);
+        assert_eq!(
+            short.classify_request_line(b"GET /w/child HTTP/1.1"),
+            NotWebSocket,
+            "path=/w 不能吞掉普通 HTTP /w/child"
+        );
+        assert_eq!(
+            short.classify_request_line(b"GET /w?x=1 HTTP/1.1"),
+            NotWebSocket,
+            "path=/w 不能吞掉普通 HTTP /w?x"
+        );
+        assert_eq!(
+            short.classify_request_line(b"GET /wx HTTP/1.1"),
+            NotWebSocket
+        );
+        assert_eq!(short.classify_request_line(b"GET /w"), NeedMore);
+        assert_eq!(short.classify_request_line(b"GET /"), NeedMore);
+        assert_eq!(short.classify_request_line(b"GET /x"), NotWebSocket);
+
+        let long = WebSocketConfig {
+            path: "/custom/ws/path".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            long.classify_request_line(b"GET /x HTTP/1.1\r\nHost: x\r\n\r\n"),
+            NotWebSocket,
+            "短普通 HTTP 与长 path 立即不匹配，不应继续等"
+        );
+        assert_eq!(
+            long.classify_request_line(b"GET /custom HTTP/1.1"),
+            NotWebSocket
+        );
+        assert_eq!(long.classify_request_line(b"GET /custom/wx"), NotWebSocket);
+        assert_eq!(long.classify_request_line(b"GET /custom/ws"), NeedMore);
+        assert_eq!(
+            long.classify_request_line(b"GET /custom/ws/path"),
+            NeedMore,
+            "刚好读完路径还差分隔符，需再读一个字节"
+        );
+        assert_eq!(
+            long.classify_request_line(b"GET /custom/ws/path HTTP/1.1"),
+            WebSocket
+        );
+        assert_eq!(
+            long.classify_request_line(b"GET /custom/ws/pathX HTTP/1.1"),
+            NotWebSocket
+        );
     }
 
     #[tokio::test]

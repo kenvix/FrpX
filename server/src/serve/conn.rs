@@ -220,14 +220,17 @@ where
     }
 
     if first[0] == b'G' {
-        // 可能是 `GET {effective_path}`。按配置派生前缀，继续读满前缀长度做
-        // 逐字节比对（自定义 path 可能比默认的 10 字节更长）；对不上的字节
-        // 一个不丢 —— 全部塞回去按普通连接处理。
+        // 可能是 `GET {effective_path} `。按配置派生前缀并多读 1 字节：
+        // 路径后必须是请求行空格才算 WebSocket，否则 `path="/w"` 会把普通
+        // HTTP 的 `GET /w/child` 送进 `ws::accept` 后回 400（x06-mux）。
+        // 自定义 path 可能比默认的 10 字节更长；对不上的字节一个不丢 ——
+        // 全部塞回去按普通连接处理。
         let ws_prefix = ws_request_prefix(&cfg);
-        let mut head = vec![0u8; ws_prefix.len()];
+        let probe_len = ws_prefix.len() + 1;
+        let mut head = vec![0u8; probe_len];
         head[0] = first[0];
         let mut got = 1usize;
-        while got < ws_prefix.len() {
+        while got < probe_len {
             match tokio::time::timeout(
                 PROBE_TIMEOUT,
                 tokio::io::AsyncReadExt::read(&mut stream, &mut head[got..]),
@@ -239,7 +242,9 @@ where
                 Ok(Err(e)) => return Err(e).context("读取 WebSocket 请求行失败"),
             }
         }
-        if got == ws_prefix.len() && head == ws_prefix {
+        if got == probe_len
+            && cfg.websocket.classify_request_line(&head) == ws::RequestLineMatch::WebSocket
+        {
             let raw: BoxStream = Box::pin(PrefixedStream::new(head, stream));
             let ws = ws::accept(raw)
                 .await

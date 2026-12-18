@@ -672,6 +672,107 @@ async fn websocket_control_login_supports_default_and_custom_paths() {
     }
 }
 
+/// Round 21 x06-mux 回归：自定义 WebSocket path 不能在无分隔符的前缀处误吞
+/// 普通 HTTP 路由，也不能让比 `GET {path} ` 更短的普通 HTTP 请求等到读头
+/// 超时；共享 bindPort 上的真实 HTTP vhost 后端必须收到请求并回 200。
+#[tokio::test]
+async fn custom_websocket_path_keeps_http_vhost_routes_working_on_shared_bind_port() {
+    // 内网 HTTP 回显后端（同 `http_vhost_可复用_bind_port_官方_mux_模式`）。
+    let local = {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = l.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let path = req.split_whitespace().nth(1).unwrap_or("/").to_string();
+                    let body = format!("pong:{path}");
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        addr
+    };
+
+    // 58 字节自定义 path：比最短的 `GET /x` 普通 HTTP 请求（52 字节）还长。
+    const LONG_WS_PATH: &str = "/custom/websocket/endpoint/that/is/quite/long/for/mux/test";
+    let long_child = format!("{LONG_WS_PATH}/child");
+    for (ws_path, prefix_collision) in [("/w", "/w/child".to_string()), (LONG_WS_PATH, long_child)]
+    {
+        let shared = free_port();
+        let mut cfg = base_cfg();
+        cfg.bind_port = Some(shared);
+        cfg.vhost_http_port = Some(shared);
+        cfg.websocket = nfrp_common::ws::WebSocketConfig {
+            path: ws_path.into(),
+            ..Default::default()
+        };
+        let _port = start_server_on(cfg, shared).await;
+
+        let (mut conn, run_id) = login(shared, TOKEN, "web-mux-ws").await;
+        let resp = register_proxy(
+            &mut conn,
+            NewProxy {
+                proxy_name: "site".into(),
+                proxy_type: "http".into(),
+                custom_domains: vec!["mux-ws.example.com".into()],
+                ..Default::default()
+            },
+        )
+        .await;
+        assert!(resp.error.is_empty(), "http 注册失败：{}", resp.error);
+        spawn_provider(conn, shared, run_id, local);
+
+        for target in ["/x", prefix_collision.as_str()] {
+            let started = std::time::Instant::now();
+            let mut s = TcpStream::connect(("127.0.0.1", shared))
+                .await
+                .expect("连接共享端口");
+            let req = format!(
+                "GET {target} HTTP/1.1\r\nHost: mux-ws.example.com:{shared}\r\nConnection: close\r\n\r\n"
+            );
+            s.write_all(req.as_bytes()).await.unwrap();
+            let mut raw = Vec::new();
+            tokio::time::timeout(Duration::from_secs(3), s.read_to_end(&mut raw))
+                .await
+                .unwrap_or_else(|_| {
+                    panic!(
+                        "ws_path={ws_path:?} target={target:?}: 普通 HTTP 等待 vhost 响应超时（可能被长 WS path 拖住）"
+                    )
+                })
+                .unwrap();
+            let text = String::from_utf8_lossy(&raw).to_string();
+            assert!(
+                text.starts_with("HTTP/1.1 200 OK"),
+                "ws_path={ws_path:?} target={target:?}: 普通 HTTP 应进入 vhost 并回 200（不能是 WS 的 400），实际：{text}"
+            );
+            assert!(
+                text.ends_with(&format!("pong:{target}")),
+                "ws_path={ws_path:?} target={target:?}: 路径必须原样到达后端：{text}"
+            );
+            assert!(
+                started.elapsed() < Duration::from_secs(2),
+                "ws_path={ws_path:?} target={target:?}: 不应等到读头超时：{:?}",
+                started.elapsed()
+            );
+        }
+
+        // 同一配置下自定义 path 的 WebSocket 升级 / 登录仍必须成功。
+        let run_id = tokio::time::timeout(Duration::from_secs(5), ws_login(shared, TOKEN, ws_path))
+            .await
+            .expect("WS 登录超时")
+            .unwrap_or_else(|e| panic!("ws_path={ws_path:?}: WS 登录失败：{e:#}"));
+        assert!(!run_id.is_empty());
+    }
+}
+
 /// Stage 4 降级（PSF 不可得）：把“工作连接/visitor 消息误发到控制连接”的
 /// 乱序状态喂给真实服务端，要求**不崩、不断线**，且后续合法注册仍能成功。
 ///
