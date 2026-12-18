@@ -204,6 +204,20 @@ pub struct ProxyConfig {
     #[serde(default)]
     pub transport: ProxyTransportConfig,
 
+    /// 官方 xtcp 代理的 `[proxies.natTraversal]`。
+    ///
+    /// 当前只承载 `disableAssistedAddrs`：开启后官方 NatHole 的 Prepare 不再
+    /// 把本机网卡 IPv4（同监听 UDP 端口）作为 assisted address 放进
+    /// `NatHoleClient`。NFRP 私有的 RTNL 打洞没有 assisted-address 概念，
+    /// 该开关在那里没有额外效果。
+    #[serde(
+        default,
+        rename = "natTraversal",
+        alias = "nat_traversal",
+        skip_serializing_if = "NatTraversalConfig::is_default"
+    )]
+    pub nat_traversal: NatTraversalConfig,
+
     // ---- 健康检查 ----
     /// 健康检查类型：`tcp` / `http`；留空表示不检查。
     ///
@@ -342,6 +356,31 @@ impl ProxyConfig {
     }
 }
 
+/// 官方 `NatTraversalConfig`（`[proxies.natTraversal]` / `[visitors.natTraversal]`）。
+///
+/// frp v0.72.1 的 xtcp proxy 与 xtcp visitor 共用这一张表，目前只有一个
+/// `disableAssistedAddrs` 开关。`NatTraversal` 本身在官方是可选指针（nil 与
+/// 全 false 等价），这里用默认全 false 的结构体承载。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct NatTraversalConfig {
+    /// 官方 `nathole.PrepareOptions.DisableAssistedAddrs`：开启后
+    /// `Prepare` 返回的 `AssistedAddrs` 为空（默认 false：发送本机网卡地址）。
+    #[serde(
+        default,
+        rename = "disableAssistedAddrs",
+        alias = "disable_assisted_addrs"
+    )]
+    pub disable_assisted_addrs: bool,
+}
+
+impl NatTraversalConfig {
+    /// 与全 false 的默认值相等（序列化时省略整张表）。
+    pub fn is_default(&self) -> bool {
+        !self.disable_assisted_addrs
+    }
+}
+
 /// 一个 visitor（访客）的配置，对应 frpc 的 `[[visitors]]` 段。///
 /// visitor 是 stcp / xtcp 的**接入方**：它在本地监听一个端口，
 /// 把连上来的流量通过服务端送到远端的 provider，最后到达 provider 的内网服务。
@@ -441,11 +480,59 @@ pub struct VisitorConfig {
     /// 官方 xtcp visitor 的 `protocol`：打洞协议，只认 `kcp` / `quic`（留空 =
     /// 官方 `Complete()` 默认的 `quic`）。
     ///
-    /// NFRP 的原生 P2P 打洞不读取这个值（它按自己的 UDP 栈打洞），但官方
-    /// `validateXTCPVisitorConfig` 会校验它；`verify` 必须与官方一样拒绝
+    /// NFRP 的 xtcp visitor 用它覆盖顶层的 `xtcp_transport`（NFRP 私有扩展，
+    /// 同时配置 provider/visitor 两侧）；留空时沿用 `xtcp_transport`（其默认
+    /// 值也是 `quic`，与官方 `Complete()` 一致）。官方
+    /// `validateXTCPVisitorConfig` 会校验取值，`verify` 必须与官方一样拒绝
     /// 非法值。STCP / SUDP visitor 没有该字段，strict 解码会报 unknown field。
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub protocol: String,
+
+    /// 官方 xtcp visitor 的 `keepTunnelOpen`：即使没有本地连接进来，也在后台
+    /// 主动建立并周期性探测 P2P 隧道。
+    ///
+    /// 探测间隔见 [`Self::effective_min_retry_interval`]；失败重试还受
+    /// [`Self::effective_max_retries_an_hour`] 的令牌桶限制。官方默认 false。
+    #[serde(
+        default,
+        rename = "keepTunnelOpen",
+        alias = "keep_tunnel_open",
+        skip_serializing_if = "crate::config::proxy::is_false"
+    )]
+    pub keep_tunnel_open: bool,
+
+    /// 官方 xtcp visitor 的 `maxRetriesAnHour`：`keepTunnelOpen` 失败重试的
+    /// 每小时上限（令牌桶容量/回填速率）。`0` / 缺省按官方 `Complete()` 取 8。
+    #[serde(
+        default,
+        rename = "maxRetriesAnHour",
+        alias = "max_retries_an_hour",
+        skip_serializing_if = "crate::config::proxy::is_zero_i64"
+    )]
+    pub max_retries_an_hour: i64,
+
+    /// 官方 xtcp visitor 的 `minRetryInterval`：`keepTunnelOpen` 健康探测 /
+    /// 重试的间隔秒数。`0` / 缺省按官方 `Complete()` 取 90 秒。
+    #[serde(
+        default,
+        rename = "minRetryInterval",
+        alias = "min_retry_interval",
+        skip_serializing_if = "crate::config::proxy::is_zero_i64"
+    )]
+    pub min_retry_interval: i64,
+
+    /// 官方 xtcp visitor 的 `[visitors.natTraversal]`。
+    ///
+    /// `disableAssistedAddrs = true` 时官方 NatHole 的 Prepare 不再发送本机
+    /// 网卡 IPv4（assisted addresses）；默认 false 发送（由 `p2p::official_prepare`
+    /// 按此开关决定）。
+    #[serde(
+        default,
+        rename = "natTraversal",
+        alias = "nat_traversal",
+        skip_serializing_if = "NatTraversalConfig::is_default"
+    )]
+    pub nat_traversal: NatTraversalConfig,
 
     /// 是否启用这个 visitor（对应 frp `enabled`；`None` / `true` = 启用）。
     ///
@@ -492,6 +579,10 @@ impl Default for VisitorConfig {
             fallback_to: String::new(),
             fallback_timeout_ms: 0,
             protocol: String::new(),
+            keep_tunnel_open: false,
+            max_retries_an_hour: 0,
+            min_retry_interval: 0,
+            nat_traversal: NatTraversalConfig::default(),
             // 与 serde 保持一致：`None` / `true` = 启用
             enabled: None,
             plugin: String::new(),
@@ -520,6 +611,48 @@ impl VisitorConfig {
         };
         Some(std::time::Duration::from_millis(ms as u64))
     }
+
+    /// `keepTunnelOpen` 失败重试的每小时上限（官方 `Complete()` 把 0 补成 8）。
+    ///
+    /// 负数在官方 Go 里会原样进 `rate.NewLimiter`，行为未定义；这里按 1 处理，
+    /// 避免构造出负速率/零突发的令牌桶。
+    pub fn effective_max_retries_an_hour(&self) -> u32 {
+        let value = if self.max_retries_an_hour == 0 {
+            8
+        } else {
+            self.max_retries_an_hour
+        };
+        value.clamp(1, i64::from(u32::MAX)) as u32
+    }
+
+    /// `keepTunnelOpen` 探测/重试间隔（官方 `Complete()` 把 0 补成 90 秒）。
+    pub fn effective_min_retry_interval(&self) -> std::time::Duration {
+        let secs = if self.min_retry_interval == 0 {
+            90
+        } else {
+            self.min_retry_interval
+        };
+        std::time::Duration::from_secs(secs.clamp(1, 365 * 24 * 3600) as u64)
+    }
+
+    /// xtcp visitor 有效打洞协议：显式 `protocol` 优先，留空时沿用 NFRP 的
+    /// `xtcp_transport`（默认 `quic`）。只认 `kcp`，其余值按上游默认 `quic`。
+    pub fn effective_protocol<'a>(&'a self, fallback: &'a str) -> &'a str {
+        let configured = self.protocol.trim();
+        if configured.is_empty() {
+            fallback.trim()
+        } else {
+            configured
+        }
+    }
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+fn is_zero_i64(value: &i64) -> bool {
+    *value == 0
 }
 
 #[cfg(test)]
@@ -598,5 +731,80 @@ mod visitor_fallback_tests {
         .unwrap();
         assert_eq!(cfg.fallback_to, "stcp-visitor");
         assert_eq!(cfg.fallback_timeout_ms, 300);
+    }
+
+    #[test]
+    fn visitor_xtcp_tuning_fields_parse_and_default_like_upstream_complete() {
+        let mut cfg: VisitorConfig = toml::from_str(
+            r#"
+            name = "xtcp-visitor"
+            type = "xtcp"
+            serverName = "xtcp-proxy"
+            secretKey = "sk"
+            bindPort = 9002
+            protocol = "kcp"
+            keepTunnelOpen = true
+            maxRetriesAnHour = 4
+            minRetryInterval = 15
+            [natTraversal]
+            disableAssistedAddrs = true
+            "#,
+        )
+        .expect("xtcp visitor 调优字段应能直接反序列化");
+        assert_eq!(cfg.protocol, "kcp");
+        assert!(cfg.keep_tunnel_open);
+        assert_eq!(cfg.max_retries_an_hour, 4);
+        assert_eq!(cfg.min_retry_interval, 15);
+        assert!(cfg.nat_traversal.disable_assisted_addrs);
+        assert_eq!(cfg.effective_protocol("quic"), "kcp");
+
+        // 留空 protocol 时沿用 NFRP 顶层 xtcp_transport（默认 quic）。
+        cfg.protocol.clear();
+        assert_eq!(cfg.effective_protocol("kcp"), "kcp");
+        assert_eq!(cfg.effective_protocol("quic"), "quic");
+        // 显式 quic 覆盖 xtcp_transport=kcp。
+        cfg.protocol = "quic".into();
+        assert_eq!(cfg.effective_protocol("kcp"), "quic");
+
+        let default: VisitorConfig = toml::from_str(
+            r#"
+            name = "xtcp-visitor"
+            type = "xtcp"
+            serverName = "xtcp-proxy"
+            secretKey = "sk"
+            bindPort = 9002
+            "#,
+        )
+        .unwrap();
+        assert!(!default.keep_tunnel_open);
+        assert!(!default.nat_traversal.disable_assisted_addrs);
+        assert_eq!(default.effective_max_retries_an_hour(), 8);
+        assert_eq!(
+            default.effective_min_retry_interval(),
+            std::time::Duration::from_secs(90)
+        );
+    }
+
+    #[test]
+    fn visitor_xtcp_tuning_snake_case_aliases_work() {
+        let cfg: VisitorConfig = toml::from_str(
+            r#"
+            name = "xtcp-visitor"
+            type = "xtcp"
+            serverName = "xtcp-proxy"
+            secretKey = "sk"
+            bindPort = 9002
+            keep_tunnel_open = true
+            max_retries_an_hour = 2
+            min_retry_interval = 30
+            [nat_traversal]
+            disable_assisted_addrs = true
+            "#,
+        )
+        .expect("snake_case 别名应能解析");
+        assert!(cfg.keep_tunnel_open);
+        assert_eq!(cfg.max_retries_an_hour, 2);
+        assert_eq!(cfg.min_retry_interval, 30);
+        assert!(cfg.nat_traversal.disable_assisted_addrs);
     }
 }

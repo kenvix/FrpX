@@ -35,6 +35,7 @@ use nfrp_common::{
         msg::{FrpMessage, Ping, UdpPacket},
         stream::BoxStream,
     },
+    p2p::Transport,
     socket, util,
 };
 use tokio::{
@@ -280,6 +281,11 @@ struct TunnelManager {
     /// 每次状态变化 `send_replace(generation)`，唤醒等待中的连接。
     changed: watch::Sender<u64>,
     next_generation: AtomicU64,
+    /// 已启动的打洞次数（`keepTunnelOpen` 用于判断一次 acquire 是否真的触发了
+    /// 新的 makeNatHole，从而套用官方 10s 最小间隔）。
+    attempts: AtomicU64,
+    /// 最近一次 makeNatHole 开始时刻。
+    last_attempt_started: Mutex<Option<tokio::time::Instant>>,
 }
 
 impl TunnelManager {
@@ -290,6 +296,8 @@ impl TunnelManager {
             state: Mutex::new(TunnelState::Idle),
             changed,
             next_generation: AtomicU64::new(0),
+            attempts: AtomicU64::new(0),
+            last_attempt_started: Mutex::new(None),
         }
     }
 
@@ -305,6 +313,17 @@ impl TunnelManager {
 
     fn next_generation(&self) -> u64 {
         self.next_generation.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    fn attempt_count(&self) -> u64 {
+        self.attempts.load(Ordering::SeqCst)
+    }
+
+    fn last_attempt_started(&self) -> Option<tokio::time::Instant> {
+        *self
+            .last_attempt_started
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
     }
 
     /// 等一条可用隧道并在其上开一条流。
@@ -436,6 +455,11 @@ impl TunnelManager {
 
     /// 在独立后台任务里跑一次完整打洞；**不随等待者超时取消**。
     fn spawn_attempt(self: &Arc<Self>, generation: u64) {
+        self.attempts.fetch_add(1, Ordering::SeqCst);
+        *self
+            .last_attempt_started
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(tokio::time::Instant::now());
         let punch = Arc::clone(&self.punch);
         let this = Arc::clone(self);
         tokio::spawn(async move {
@@ -512,7 +536,13 @@ fn set_test_punch(f: Option<PunchFn>) {
     *TEST_PUNCH.lock().unwrap_or_else(|e| e.into_inner()) = f;
 }
 
-fn production_punch(route: &Arc<p2p::P2PRoute>, target: &str, secret_key: &str) -> PunchFn {
+fn production_punch(
+    route: &Arc<p2p::P2PRoute>,
+    target: &str,
+    secret_key: &str,
+    protocol: Transport,
+    disable_assisted_addrs: bool,
+) -> PunchFn {
     let route = Arc::clone(route);
     let target = target.to_string();
     let secret_key = secret_key.to_string();
@@ -521,7 +551,14 @@ fn production_punch(route: &Arc<p2p::P2PRoute>, target: &str, secret_key: &str) 
         let target = target.clone();
         let secret_key = secret_key.clone();
         Box::pin(async move {
-            let session = p2p::try_punch_session_as_visitor(&route, &target, &secret_key).await?;
+            let session = p2p::try_punch_session_as_visitor(
+                &route,
+                &target,
+                &secret_key,
+                Some(protocol),
+                disable_assisted_addrs,
+            )
+            .await?;
             Ok(Arc::new(session) as Arc<dyn TunnelSession>)
         })
     })
@@ -534,14 +571,33 @@ fn tunnel_manager_for(
     user: &str,
     target: &str,
 ) -> Arc<TunnelManager> {
+    // 官方 `protocol` 显式配置时覆盖 NFRP 顶层 `xtcp_transport`；留空仍按
+    // `xtcp_transport`（两者默认都是 quic）。`disableAssistedAddrs` 透传给
+    // 官方 NatHole Prepare（私有 RTNL 路径无 assisted addresses）。
+    let protocol = p2p::visitor_effective_transport(cfg, route.transport);
+    let disable_assisted_addrs = cfg.nat_traversal.disable_assisted_addrs;
     #[cfg(test)]
     let punch = TEST_PUNCH
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clone()
-        .unwrap_or_else(|| production_punch(route, target, &cfg.secret_key));
+        .unwrap_or_else(|| {
+            production_punch(
+                route,
+                target,
+                &cfg.secret_key,
+                protocol,
+                disable_assisted_addrs,
+            )
+        });
     #[cfg(not(test))]
-    let punch = production_punch(route, target, &cfg.secret_key);
+    let punch = production_punch(
+        route,
+        target,
+        &cfg.secret_key,
+        protocol,
+        disable_assisted_addrs,
+    );
 
     tunnel_manager_for_with_punch(route, cfg, user, target, punch)
 }
@@ -587,6 +643,228 @@ pub(crate) fn clear_tunnel_managers(generation: u64) {
         .retain(|k, _| k.4 != generation);
 }
 
+// ---------------------------------------------------------------------------
+// keepTunnelOpen：后台保活 + 重试令牌桶（对齐官方 XTCPVisitor）
+// ---------------------------------------------------------------------------
+
+/// 官方 `processTunnelStartEvents`：两次 makeNatHole 开始时刻的最小间隔。
+const KEEP_TUNNEL_MIN_ATTEMPT_GAP: Duration = Duration::from_secs(10);
+
+type KeepAlivePunchFactory = Arc<dyn Fn(&Arc<p2p::P2PRoute>, &str) -> PunchFn + Send + Sync>;
+
+/// 官方 `rate.NewLimiter(rate.Every(time.Hour/MaxRetriesAnHour), MaxRetriesAnHour)`
+/// 的等价令牌桶：初始满桶，按 `burst / hour` 的速率回填，每次重试取一个令牌。
+struct RetryLimiter {
+    tokens: f64,
+    burst: f64,
+    rate_per_sec: f64,
+    last: tokio::time::Instant,
+}
+
+impl RetryLimiter {
+    fn new(interval: Duration, burst: u32) -> Self {
+        let burst = f64::from(burst.max(1));
+        let rate_per_sec = 1.0 / interval.as_secs_f64();
+        Self {
+            tokens: burst,
+            burst,
+            rate_per_sec,
+            last: tokio::time::Instant::now(),
+        }
+    }
+
+    fn hourly(max_per_hour: u32) -> Self {
+        let max = max_per_hour.max(1);
+        Self::new(Duration::from_secs_f64(3600.0 / f64::from(max)), max)
+    }
+
+    /// 消费一个重试令牌；余额不足时返回需要等待的时长（并记下这次预扣）。
+    fn take_or_delay(&mut self) -> Duration {
+        let now = tokio::time::Instant::now();
+        let elapsed = now.saturating_duration_since(self.last).as_secs_f64();
+        self.tokens = (self.tokens + elapsed * self.rate_per_sec).min(self.burst);
+        self.last = now;
+        if self.tokens >= 1.0 {
+            self.tokens -= 1.0;
+            return Duration::ZERO;
+        }
+        let deficit = 1.0 - self.tokens;
+        let wait = Duration::from_secs_f64(deficit / self.rate_per_sec);
+        self.tokens = 0.0;
+        // 等待结束后令牌恰好补满并被本次消费；把 last 推进到等待终点，
+        // 避免下一次调用把等待期间的回填重复记账。
+        self.last = now + wait;
+        wait
+    }
+}
+
+/// 官方 `keepTunnelOpenWorker` 的入口（`run` 在 `keepTunnelOpen = true` 时 spawn）。
+fn spawn_keep_tunnel_open(
+    session_rx: watch::Receiver<Option<Arc<ClientSession>>>,
+    cfg: VisitorConfig,
+    identity: WireIdentity,
+) {
+    let factory_cfg = cfg.clone();
+    let make_punch: KeepAlivePunchFactory = Arc::new(move |route, target| {
+        #[cfg(test)]
+        if let Some(punch) = TEST_PUNCH.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+            return punch;
+        }
+        let protocol = p2p::visitor_effective_transport(&factory_cfg, route.transport);
+        production_punch(
+            route,
+            target,
+            &factory_cfg.secret_key,
+            protocol,
+            factory_cfg.nat_traversal.disable_assisted_addrs,
+        )
+    });
+    tokio::spawn(keep_tunnel_open_worker(
+        session_rx,
+        cfg,
+        identity,
+        make_punch,
+        KEEP_TUNNEL_MIN_ATTEMPT_GAP,
+    ));
+}
+
+fn current_route_generation(
+    session_rx: &watch::Receiver<Option<Arc<ClientSession>>>,
+) -> Option<u64> {
+    session_rx
+        .borrow()
+        .as_ref()
+        .and_then(|session| session.p2p.as_ref())
+        .map(|route| route.generation)
+}
+
+/// `keepTunnelOpen` 后台任务：主动打洞 + 每个 `minRetryInterval` 探测一次；
+/// 失败后按 `maxRetriesAnHour` 令牌桶等待，且相邻真实打洞至少隔 10 秒。
+///
+/// 与官方不同的是：会话重连后 NFRP 的 `P2PRoute` 会换代，这里会丢弃旧 manager
+/// 并在新 route 上重新主动打洞（官方 visitor 随 frpc 重启）。
+async fn keep_tunnel_open_worker(
+    mut session_rx: watch::Receiver<Option<Arc<ClientSession>>>,
+    cfg: VisitorConfig,
+    identity: WireIdentity,
+    make_punch: KeepAlivePunchFactory,
+    min_attempt_gap: Duration,
+) {
+    let min_interval = cfg.effective_min_retry_interval();
+    let max_retries = cfg.effective_max_retries_an_hour();
+    let mut limiter = RetryLimiter::hourly(max_retries);
+    let mut generation: Option<u64> = None;
+    let mut manager: Option<Arc<TunnelManager>> = None;
+
+    loop {
+        // 等一个带 P2P route 的当前控制会话；没有 route（未启用 p2p）时按
+        // minRetryInterval 轮询，会话重连后自动恢复。
+        let route = loop {
+            let current = session_rx.borrow().clone();
+            if let Some(route) = current.as_ref().and_then(|session| session.p2p.clone()) {
+                break route;
+            }
+            tokio::select! {
+                changed = session_rx.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                }
+                _ = tokio::time::sleep(min_interval) => {}
+            }
+        };
+
+        if generation != Some(route.generation) || manager.is_none() {
+            generation = Some(route.generation);
+            let wire_user = identity.current_user();
+            let target = visitor_target(&cfg, &wire_user);
+            let punch = make_punch(&route, &target);
+            let mgr = tunnel_manager_for_with_punch(&route, &cfg, &wire_user, &target, punch);
+            manager = Some(Arc::clone(&mgr));
+            limiter = RetryLimiter::hourly(max_retries);
+
+            // 官方启动时先 `startTunnelCh <- struct{}{}`：主动打洞，不等本地
+            // 连接。初始尝试不消耗重试令牌（官方只在 ticker 里 getTunnelConn
+            // 失败时才 retryLimiter.Wait）。
+            match mgr.acquire(None).await {
+                Ok(stream) => drop(stream),
+                Err(e) => warn!(visitor = %cfg.name, "keepTunnelOpen 初始打洞失败：{e:#}"),
+            }
+            if current_route_generation(&session_rx) != generation {
+                manager = None;
+                continue;
+            }
+        }
+
+        let Some(mgr) = manager.clone() else {
+            continue;
+        };
+
+        // 等 minRetryInterval；期间控制会话换代则回外层重建 manager。
+        let tick = tokio::time::sleep(min_interval);
+        tokio::pin!(tick);
+        let mut superseded = false;
+        loop {
+            tokio::select! {
+                _ = &mut tick => break,
+                changed = session_rx.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                    if current_route_generation(&session_rx) != generation {
+                        superseded = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if superseded {
+            manager = None;
+            continue;
+        }
+
+        // 对应官方 ticker 里的 `getTunnelConn`：Ready 会话开一条流（随后关闭）；
+        // 没有会话或会话失效时触发新打洞。失败计入重试令牌桶。
+        let attempts_before = mgr.attempt_count();
+        let result = mgr.acquire(None).await;
+        let attempted = mgr.attempt_count() != attempts_before;
+        match result {
+            Ok(stream) => drop(stream),
+            Err(e) => {
+                warn!(visitor = %cfg.name, "keepTunnelOpen 探测失败：{e:#}");
+                let mut delay = limiter.take_or_delay();
+                if attempted {
+                    if let Some(started) = mgr.last_attempt_started() {
+                        // 官方 processTunnelStartEvents 保证相邻 makeNatHole 至少
+                        // 间隔 10s；重试很快失败时这里补足剩余时间。
+                        let remaining = (started + min_attempt_gap)
+                            .saturating_duration_since(tokio::time::Instant::now());
+                        delay = delay.max(remaining);
+                    }
+                }
+                if !delay.is_zero() {
+                    let wait = tokio::time::sleep(delay);
+                    tokio::pin!(wait);
+                    loop {
+                        tokio::select! {
+                            _ = &mut wait => break,
+                            changed = session_rx.changed() => {
+                                if changed.is_err() {
+                                    return;
+                                }
+                                if current_route_generation(&session_rx) != generation {
+                                    manager = None;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// 启动一个 visitor：在配置的地址上监听，直到监听失败或进程退出。
 ///
 /// 本地监听是**进程级**的（跨重连只绑一次）；具体用哪条控制会话，
@@ -621,6 +899,13 @@ pub async fn run<U: Into<WireIdentity>>(
             "virtual_net 访客插件由原生 VirtualNet 承载（TUN ↔ vnet_port），跳过 stcp 本地监听"
         );
         return Ok(());
+    }
+
+    // 官方 xtcp visitor 的 `keepTunnelOpen`：进程级后台任务，不依赖是否监听
+    // 本地端口（bindPort = -1 的 fallback 目标同样会主动保活）。它跟随
+    // `session_rx` 的控制会话换代；未配置时完全沿用按需打洞的旧行为。
+    if cfg.visitor_type == "xtcp" && cfg.keep_tunnel_open {
+        spawn_keep_tunnel_open(session_rx.clone(), cfg.clone(), identity.clone());
     }
 
     // 先登记再决定是否监听：`bindPort = -1` 的 visitor 本身就是给别人做
@@ -1945,5 +2230,115 @@ mod tests {
         };
         assert_eq!(visitor_target(&dynamic, "alice"), "alice.echo");
         assert_eq!(visitor_target(&dynamic, "plugin-user"), "plugin-user.echo");
+    }
+
+    /// `maxRetriesAnHour` 的令牌桶语义：初始满桶（burst = max），之后每个
+    /// 重试消耗一个令牌，桶空后等待 `3600/max` 秒回填一个。
+    #[test]
+    fn retry_limiter_matches_upstream_token_bucket() {
+        let mut limiter = RetryLimiter::hourly(8);
+        for i in 0..8 {
+            assert_eq!(
+                limiter.take_or_delay(),
+                Duration::ZERO,
+                "前 8 次重试应直接通过（第 {i} 次）"
+            );
+        }
+        let wait = limiter.take_or_delay();
+        assert!(
+            wait >= Duration::from_secs(449) && wait <= Duration::from_secs(451),
+            "8 次/小时应约 450 秒回填一个令牌，实际 {wait:?}"
+        );
+
+        let mut slow = RetryLimiter::hourly(1);
+        assert_eq!(slow.take_or_delay(), Duration::ZERO);
+        let wait = slow.take_or_delay();
+        assert!(
+            wait >= Duration::from_secs(3599) && wait <= Duration::from_secs(3600),
+            "1 次/小时应约 1 小时回填，实际 {wait:?}"
+        );
+        assert_eq!(
+            RetryLimiter::hourly(0).burst,
+            1.0,
+            "0 不应构造出零突发令牌桶"
+        );
+    }
+
+    /// `keepTunnelOpen = true`：没有任何本地连接时也会主动打洞一次；在
+    /// `minRetryInterval` 内不重复打洞。与官方 `keepTunnelOpenWorker` 的初始
+    /// `startTunnelCh <- struct{}{}` 对齐。
+    #[tokio::test]
+    async fn keep_tunnel_open_proactively_punches_without_local_connections() {
+        let cc = Arc::new(ClientConfig {
+            server_addr: "127.0.0.1".into(),
+            server_port: 1,
+            tcp_mux: false,
+            tls_enable: false,
+            p2p_enable: true,
+            p2p_port: Some(12345),
+            ..Default::default()
+        });
+        let (route, _punch_rx) = p2p::setup(&cc).await.expect("p2p setup 应给出 route");
+        let generation = route.generation;
+        let link = crate::link::ServerLink::open(cc.clone(), None)
+            .await
+            .expect("构造假控制链路");
+        let session = Arc::new(ClientSession {
+            link: Arc::new(link),
+            run_id: Arc::new(unique("keepalive-run")),
+            p2p: Some(route),
+        });
+        let (session_tx, session_rx) = watch::channel(Some(session));
+
+        let cfg = VisitorConfig {
+            name: unique("xtcp-keepalive"),
+            visitor_type: "xtcp".into(),
+            server_name: "target".into(),
+            secret_key: "keepalive-sk".into(),
+            keep_tunnel_open: true,
+            max_retries_an_hour: 2,
+            min_retry_interval: 60,
+            ..Default::default()
+        };
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (peer_tx, _peer_rx) = tokio::sync::mpsc::unbounded_channel::<tokio::io::DuplexStream>();
+        let punch: PunchFn = {
+            let calls = calls.clone();
+            Arc::new(move || {
+                let calls = calls.clone();
+                let peer_tx = peer_tx.clone();
+                Box::pin(async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(Arc::new(FakeTunnel { peer_tx }) as Arc<dyn TunnelSession>)
+                })
+            })
+        };
+        let factory: KeepAlivePunchFactory = Arc::new(move |_, _| punch.clone());
+        let task = tokio::spawn(keep_tunnel_open_worker(
+            session_rx,
+            cfg.clone(),
+            WireIdentity::Fixed(Arc::new("alice".into())),
+            factory,
+            Duration::from_millis(20),
+        ));
+
+        for _ in 0..100 {
+            if calls.load(Ordering::SeqCst) > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "keepTunnelOpen 必须在没有本地连接时主动打洞"
+        );
+        // 初始成功后在 minRetryInterval(60s) 内不应重复打洞。
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        task.abort();
+        clear_tunnel_managers(generation);
+        drop(session_tx);
     }
 }

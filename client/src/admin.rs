@@ -6,10 +6,12 @@
 //! 不变量：`check_web_server_is_safe` 必须在绑定端口之前调用 —— 绑定后再拒绝会
 //! 留下"日志说拒绝、端口却开着"的状态；`verify` 的"通过"只能在校验全过后打印。
 
+use std::time::Duration;
+
 use anyhow::{bail, Context, Result};
 use nfrp_common::config::{default_config_path, ClientConfig};
 
-use crate::cli::{AdminArgs, VerifyArgs};
+use crate::cli::{AdminArgs, ReloadArgs, VerifyArgs};
 
 /// `verify` 子命令：解析配置并报告结果，**不建立任何连接**。
 ///
@@ -206,6 +208,38 @@ pub(crate) fn check_web_server_is_safe(cfg: &ClientConfig) -> Result<()> {
     Ok(())
 }
 
+/// 启动 / verify / reload 共用的客户端配置预检。
+///
+/// 与 `main` 启动路径和 [`cmd_verify`] 同口径：tokenSource 形状与安全门、
+/// auth、`[webServer]` 安全（仅在其启用时，与启动路径一致）、VirtualNet 预检。
+///
+/// `virtual_net_runtime_enabled` 只在 reload 用到：VNet 运行时是启动期固化的，
+/// 新配置要求 VNet 而启动时没启用时，官方 reload 也明确报错要求重启
+/// （`client/service.go` 的 `vnetController == nil && requirements.VirtualNet`）。
+pub(crate) fn preflight_client_config(
+    cfg: &ClientConfig,
+    allow_unsafe: &[String],
+    virtual_net_runtime_enabled: bool,
+) -> Result<()> {
+    cfg.auth.validate_token_source(allow_unsafe)?;
+    cfg.auth.validate()?;
+    if cfg.web_server.is_enabled() {
+        check_web_server_is_safe(cfg)?;
+    }
+    nfrp_common::config::validate_virtual_net_preflight(cfg).map_err(anyhow::Error::from)?;
+    #[cfg(not(feature = "vnet"))]
+    if cfg.virtual_net.is_enabled() {
+        bail!("本产物未编译 VirtualNet 支持（vnet feature），请换用带 vnet 的构建");
+    }
+    if cfg.virtual_net.is_enabled() && !virtual_net_runtime_enabled {
+        bail!(
+            "新配置启用了 VirtualNet，但启动时没有启用 VNet 运行时；\
+             请重启客户端，或把 [virtualNet] / featureGates 改回启动时的配置"
+        );
+    }
+    Ok(())
+}
+
 /// 从配置的 `[webServer]` 取本地管理界面地址。
 ///
 /// `status` / `stop` 靠它定位运行中的进程 —— 官方 frpc 也是这个路子
@@ -232,11 +266,8 @@ fn admin_base(cfg: &ClientConfig) -> Result<String> {
 }
 
 /// 读配置、算出管理界面地址。
-fn load_admin_cfg(a: &AdminArgs) -> Result<(ClientConfig, String)> {
-    let path = a
-        .config
-        .clone()
-        .unwrap_or_else(|| default_config_path("client.toml"));
+fn load_admin_cfg_path(path: Option<std::path::PathBuf>) -> Result<(ClientConfig, String)> {
+    let path = path.unwrap_or_else(|| default_config_path("client.toml"));
     if !path.exists() {
         bail!("配置文件不存在：{}", path.display());
     }
@@ -244,6 +275,10 @@ fn load_admin_cfg(a: &AdminArgs) -> Result<(ClientConfig, String)> {
         ClientConfig::load(&path).with_context(|| format!("读取配置 {} 失败", path.display()))?;
     let base = admin_base(&cfg)?;
     Ok((cfg, base))
+}
+
+fn load_admin_cfg(a: &AdminArgs) -> Result<(ClientConfig, String)> {
+    load_admin_cfg_path(a.config.clone())
 }
 
 fn admin_headers(cfg: &ClientConfig, csrf: bool) -> Vec<(String, String)> {
@@ -304,6 +339,95 @@ pub(crate) async fn cmd_stop(a: &AdminArgs) -> Result<()> {
     Ok(())
 }
 
+/// 解析 `--api-timeout`：官方是 Go duration（`30s` / `1m` / `500ms`），无单位
+/// 按秒处理；支持 `1m30s` 这类拼接。与官方 `frpc reload --api-timeout` 的默认
+/// 30 秒一致。
+fn parse_api_timeout(raw: &str) -> Result<Duration> {
+    let s = raw.trim();
+    if s.is_empty() {
+        bail!("--api-timeout 不能为空");
+    }
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    let mut total_ms: u128 = 0;
+    let mut any = false;
+    while i < bytes.len() {
+        let start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if start == i {
+            bail!("--api-timeout 格式非法：{raw:?}（示例：30s / 1m / 500ms）");
+        }
+        let n: u128 = s[start..i]
+            .parse()
+            .with_context(|| format!("--api-timeout 数值过大：{raw:?}"))?;
+        let unit_ms: u128 = if s[i..].starts_with("ms") {
+            i += 2;
+            1
+        } else if bytes.get(i) == Some(&b's') {
+            i += 1;
+            1_000
+        } else if bytes.get(i) == Some(&b'm') {
+            i += 1;
+            60_000
+        } else if bytes.get(i) == Some(&b'h') {
+            i += 1;
+            3_600_000
+        } else if i == bytes.len() {
+            // 无单位：按秒（`--api-timeout 30`）
+            1_000
+        } else {
+            bail!("--api-timeout 单位非法：{raw:?}（支持 ms / s / m / h）");
+        };
+        total_ms = total_ms.saturating_add(n.saturating_mul(unit_ms));
+        any = true;
+    }
+    if !any || total_ms == 0 {
+        bail!("--api-timeout 必须大于 0：{raw:?}");
+    }
+    Ok(Duration::from_millis(total_ms.min(u64::MAX as u128) as u64))
+}
+
+/// `reload` 子命令：让运行中的客户端重载配置（等价原版 `frpc reload -c cfg`）。
+///
+/// 官方 `frpc reload` 也是读配置里的 `[webServer]` 地址 / 凭据，再打本地
+/// `GET /api/reload`（`strictConfig` 由 `--strict-config` 决定，默认 true）；
+/// 成功打印 `reload success`，失败打印服务端错误并非 0 退出。
+///
+/// `root_config` 是写在子命令**之前**的 `-c`（`nfrp-client -c cfg reload`）：
+/// 官方 `-c` 是 persistent flag，两种位置都认；本 crate 的顶层 `-c` 与子命令
+/// `-c` 是两个独立字段，这里显式兜底。
+pub(crate) async fn cmd_reload(
+    a: &ReloadArgs,
+    root_config: Option<&std::path::Path>,
+) -> Result<()> {
+    let path = a
+        .config
+        .clone()
+        .or_else(|| root_config.map(std::path::Path::to_path_buf));
+    let (cfg, base) = load_admin_cfg_path(path)?;
+    let timeout = parse_api_timeout(&a.api_timeout)?;
+    let url = format!("{base}/api/reload?strictConfig=true");
+    let headers = admin_headers(&cfg, false);
+    let opts = nfrp_common::httpc::Options {
+        insecure_skip_verify: cfg.web_server.tls.is_enabled(),
+        // httpc 以秒为单位；向上取整，至少 1 秒（与 `--api-timeout` 的语义一致）。
+        timeout_secs: timeout.as_secs().max(1),
+        ..Default::default()
+    };
+    let resp = nfrp_common::httpc::get(&url, &header_refs(&headers), &opts)
+        .await
+        .with_context(|| format!("请求 {url} 失败（客户端没在跑？或 [webServer] 地址不对）"))?;
+    if resp.status != 200 {
+        let body = String::from_utf8_lossy(&resp.body);
+        eprintln!("{}", body.trim());
+        std::process::exit(1);
+    }
+    println!("reload success");
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -342,5 +466,23 @@ mod tests {
         // 默认 addr 就是 127.0.0.1
         assert_eq!(cfg.web_server.addr, "127.0.0.1");
         assert!(check_web_server_is_safe(&cfg).is_ok());
+    }
+
+    #[test]
+    fn api_timeout_parses_go_style_durations() {
+        assert_eq!(parse_api_timeout("30s").unwrap(), Duration::from_secs(30));
+        assert_eq!(parse_api_timeout("30").unwrap(), Duration::from_secs(30));
+        assert_eq!(parse_api_timeout("1m").unwrap(), Duration::from_secs(60));
+        assert_eq!(
+            parse_api_timeout("500ms").unwrap(),
+            Duration::from_millis(500)
+        );
+        assert_eq!(parse_api_timeout("1m30s").unwrap(), Duration::from_secs(90));
+        assert_eq!(parse_api_timeout("1h").unwrap(), Duration::from_secs(3600));
+        assert!(parse_api_timeout("").is_err());
+        assert!(parse_api_timeout("0s").is_err());
+        assert!(parse_api_timeout("abc").is_err());
+        assert!(parse_api_timeout("30x").is_err());
+        assert!(parse_api_timeout("s").is_err());
     }
 }

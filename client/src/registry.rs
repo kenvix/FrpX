@@ -321,6 +321,33 @@ impl ProxyTable {
         g.remove(name).map(|e| e.cfg)
     }
 
+    /// 本机侧以 [`ProxyOrigin::Config`] 来源写入 / 覆盖（配置热重载用）。
+    ///
+    /// 与 [`Self::insert`] 不同：即使同名旧条目是 `Dynamic`（例如 store 恢复
+    /// 的动态代理被新配置里的同名代理接管）或原本不存在，写入后来源都必须是
+    /// `Config` —— 否则远程面板仍能通过 `remove_proxy` 把配置文件里的代理删掉。
+    /// 旧条目的限流器 / 别名随覆盖一起作废（新配置换新限流器；别名待新
+    /// `NewProxyResp` 确认后再写）。
+    pub fn insert_config(&self, p: ProxyConfig) -> Option<ProxyConfig> {
+        self.clear_wire_alias(&p.name);
+        let mut g = match self.inner.write() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+        g.insert(p.name.clone(), ProxyEntry::new(p, ProxyOrigin::Config))
+            .map(|e| e.cfg)
+    }
+
+    /// 一次读锁下取出「配置 + 来源」快照（热重载 diff 用，避免 list 与
+    /// origin_of 两次加锁之间被增删改写）。
+    pub fn snapshot_with_origin(&self) -> Vec<(ProxyConfig, ProxyOrigin)> {
+        let g = self.read();
+        let mut out: Vec<(ProxyConfig, ProxyOrigin)> =
+            g.values().map(|e| (e.cfg.clone(), e.origin)).collect();
+        out.sort_by(|a, b| a.0.name.cmp(&b.0.name));
+        out
+    }
+
     pub fn len(&self) -> usize {
         self.read().len()
     }

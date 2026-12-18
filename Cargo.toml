@@ -92,6 +92,9 @@ rustls-native-certs = "0.8"
 
 # VirtualNet 的 TUN 设备需要 ioctl / fcntl / open
 libc = "0.2"
+# 官方 NatHole Prepare 的 assisted addresses：枚举本机网卡 IPv4
+# （对应 Go `net.InterfaceAddrs()`；官方 `ListLocalIPsForNatHole(10)`）。
+if-addrs = "0.15"
 
 # Linux io_uring 原始 TCP 中继（nfrp-common 的可选 feature `io-uring`，默认关闭）。
 # 0.7.17 是 tokio-rs/io-uring 的低层 ring 绑定：只引入 bitflags/cfg-if/libc，

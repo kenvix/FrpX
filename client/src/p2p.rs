@@ -61,7 +61,7 @@ use anyhow::{anyhow, bail, Context as _, Result};
 #[cfg(feature = "kcp")]
 use nfrp_common::frp::kcp::{self, KcpStream};
 use nfrp_common::{
-    config::{ClientConfig, ProxyConfig},
+    config::{ClientConfig, ProxyConfig, VisitorConfig},
     frp::{
         msg::{
             constant_time_eq, FrpMessage, NatHoleClient, NatHoleReport, NatHoleResp, NatHoleVisitor,
@@ -98,6 +98,8 @@ const PUNCH_TIMEOUT: Duration = Duration::from_secs(8);
 /// 要 9s+，visitor 早已超时。6s = 两个地址族各 3s（单候选仍是一次原
 /// `TIMEOUT`），给 StartWorkConn / NatHoleClient / NatHoleResp 的往返留 2s。
 const NATHOLE_STUN_BUDGET: Duration = Duration::from_secs(6);
+/// 官方 `nathole.ListLocalIPsForNatHole(10)` 的条数上限。
+const NATHOLE_MAX_ASSISTED_ADDRS: usize = 10;
 /// 打洞包的发送间隔：比 QUIC 的重传间隔密一些，保证洞一直是热的。
 const PUNCH_INTERVAL: Duration = Duration::from_millis(50);
 /// 牵线阶段 HELLO 的重发间隔（UDP 会丢包，且要等慢一拍的对端）。
@@ -487,6 +489,64 @@ fn parse_transport(s: &str) -> Transport {
     }
 }
 
+fn transport_name(transport: Transport) -> &'static str {
+    match transport {
+        Transport::Quic => "quic",
+        Transport::Kcp => "kcp",
+    }
+}
+
+/// xtcp visitor 的有效打洞协议。
+///
+/// 官方 v0.72.1 的 `XTCPVisitorConfig.Protocol` 由 visitor 自己决定
+/// `NatHoleVisitor.protocol`，provider 按响应里的 protocol 选择 QUIC/KCP；
+/// 因此它覆盖 NFRP 私有扩展 `xtcp_transport`（后者继续用于 provider 的默认
+/// 选择，并在 visitor 的 `protocol` 留空时作为兼容回退）。
+pub(crate) fn visitor_effective_transport(cfg: &VisitorConfig, fallback: Transport) -> Transport {
+    parse_transport(cfg.effective_protocol(transport_name(fallback)))
+}
+
+/// 官方 `ListLocalIPsForNatHole(10)` 的纯过滤逻辑：
+/// 只保留非 loopback / link-local / multicast 的 IPv4，去重并限制 10 条。
+fn assisted_addrs_from_ips(
+    ips: impl IntoIterator<Item = std::net::IpAddr>,
+    local_port: u16,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for ip in ips {
+        let std::net::IpAddr::V4(v4) = ip else {
+            continue;
+        };
+        if v4.is_loopback() || v4.is_link_local() || v4.is_multicast() {
+            continue;
+        }
+        let addr = format!("{v4}:{local_port}");
+        if out.contains(&addr) {
+            continue;
+        }
+        out.push(addr);
+        if out.len() >= NATHOLE_MAX_ASSISTED_ADDRS {
+            break;
+        }
+    }
+    out
+}
+
+/// 官方 `Prepare` 的 `AssistedAddrs`：本机网卡 IPv4 + 当前 UDP 监听端口。
+///
+/// 对应 Go `nathole.Prepare` 里 `ListLocalIPsForNatHole(10)` +
+/// `net.JoinHostPort(ip, strconv.Itoa(laddr.Port))`。枚举失败只降级为空列表
+/// （与官方 `ListAllLocalIPs` 失败被忽略后仍继续同理）。
+fn local_assisted_addrs(local_port: u16) -> Vec<String> {
+    match if_addrs::get_if_addrs() {
+        Ok(ifaces) => assisted_addrs_from_ips(ifaces.into_iter().map(|i| i.ip()), local_port),
+        Err(e) => {
+            debug!("枚举本机网卡地址失败，assisted addresses 为空：{e}");
+            Vec::new()
+        }
+    }
+}
+
 /// P2P 数据流加密 / 压缩（官方 xtcp 的口径：**密钥用 `secretKey` 派生**）。
 ///
 /// 上游对照：
@@ -843,11 +903,30 @@ pub async fn try_punch_session_as_visitor(
     route: &P2PRoute,
     target: &str,
     secret_key: &str,
+    protocol: Option<Transport>,
+    disable_assisted_addrs: bool,
 ) -> Result<P2PSession> {
-    if !route.stun_servers.trim().is_empty() {
-        return official_visitor_session(route, target, secret_key).await;
+    let transport = protocol.unwrap_or(route.transport);
+    // 私有 RTNL 路径的默认配置保持原入口（单流一次性会话）；官方 NatHole
+    // 路径必须走 `official_visitor_session` 才有多流复用。
+    if route.stun_servers.trim().is_empty()
+        && transport == route.transport
+        && !disable_assisted_addrs
+    {
+        let stream = try_punch_as_visitor(route, "", target, secret_key).await?;
+        return Ok(P2PSession::Single(tokio::sync::Mutex::new(Some(stream))));
     }
-    let stream = try_punch_as_visitor(route, "", target, secret_key).await?;
+    if !route.stun_servers.trim().is_empty() {
+        return official_visitor_session(
+            route,
+            target,
+            secret_key,
+            transport,
+            disable_assisted_addrs,
+        )
+        .await;
+    }
+    let stream = private_visitor_stream(route, target, secret_key, transport).await?;
     Ok(P2PSession::Single(tokio::sync::Mutex::new(Some(stream))))
 }
 
@@ -861,10 +940,10 @@ pub async fn try_punch_as_visitor(
     secret_key: &str,
 ) -> Result<P2PStream> {
     if !route.stun_servers.trim().is_empty() {
-        return official_visitor(route, target, secret_key).await;
+        return official_visitor(route, target, secret_key, route.transport, false).await;
     }
     let _ = run_id;
-    private_visitor_stream(route, target, secret_key).await
+    private_visitor_stream(route, target, secret_key, route.transport).await
 }
 
 /// 私有 RTNL 路径（无 STUN）：走控制连接牵线，然后 QUIC/KCP 直连。
@@ -872,6 +951,7 @@ async fn private_visitor_stream(
     route: &P2PRoute,
     target: &str,
     secret_key: &str,
+    transport: Transport,
 ) -> Result<P2PStream> {
     let txn = nfrp_common::util::new_run_id();
     let ts = nfrp_common::util::now_unix_secs() as i64;
@@ -881,7 +961,7 @@ async fn private_visitor_stream(
         // 服务端用与 stcp 相同的规则校验：hex(md5(secret_key + timestamp))
         sign_key: nfrp_common::frp::msg::auth_key(secret_key, ts),
         timestamp: ts,
-        protocol: match route.transport {
+        protocol: match transport {
             Transport::Quic => "quic".to_string(),
             Transport::Kcp => "kcp".to_string(),
         },
@@ -908,7 +988,7 @@ async fn private_visitor_stream(
         &route.server_udp,
         &resp.sid,
         secret_key,
-        route.transport,
+        transport,
         route.predict_window,
     )
     .await;
@@ -920,8 +1000,22 @@ async fn private_visitor_stream(
 }
 
 /// 官方 NatHole 路径：与 frps 的 `pkg/nathole` 互通。
-async fn official_prepare(servers: &str, dns_server: &str) -> Result<(UdpSocket, Vec<String>)> {
-    official_prepare_with_budget(servers, dns_server, NATHOLE_STUN_BUDGET).await
+///
+/// 返回 `(UDP socket, mapped addrs, assisted addrs)`。`assisted addrs` 对应
+/// 官方 `nathole.Prepare` 的 `AssistedAddrs`：`disable_assisted_addrs = true`
+/// 时为空（`[natTraversal] disableAssistedAddrs`）。
+async fn official_prepare(
+    servers: &str,
+    dns_server: &str,
+    disable_assisted_addrs: bool,
+) -> Result<(UdpSocket, Vec<String>, Vec<String>)> {
+    official_prepare_with_budget(
+        servers,
+        dns_server,
+        NATHOLE_STUN_BUDGET,
+        disable_assisted_addrs,
+    )
+    .await
 }
 
 /// [`official_prepare`] 的预算注入版本（单测用短预算验证 deadline 生效）。
@@ -933,7 +1027,8 @@ async fn official_prepare_with_budget(
     servers: &str,
     dns_server: &str,
     budget: Duration,
-) -> Result<(UdpSocket, Vec<String>)> {
+    disable_assisted_addrs: bool,
+) -> Result<(UdpSocket, Vec<String>, Vec<String>)> {
     // 优先保持上游的 udp4 语义；只有 IPv4 路径不可用时才回退 IPv6 socket
     //（例如 STUN 域名只有 AAAA，或 A 记录不可达而 AAAA 可达）。双栈域名
     // IPv6 在前时，IPv4 socket 的 `probe_with_all` 会按地址族选 A 答案。
@@ -965,7 +1060,16 @@ async fn official_prepare_with_budget(
                     let addr = mapped[0].clone();
                     mapped.push(addr);
                 }
-                return Ok((sock, mapped));
+                // 官方 `Prepare` 只在未禁用时把本机网卡 IPv4 + 同一 UDP 端口
+                // 填进 AssistedAddrs。IPv6 回退路径的 socket 不保证能收到
+                // 发往 IPv4 assisted 地址的包，因此只对 IPv4 socket 发送。
+                let assisted =
+                    if disable_assisted_addrs || !sock.local_addr().is_ok_and(|a| a.is_ipv4()) {
+                        Vec::new()
+                    } else {
+                        local_assisted_addrs(sock.local_addr().map(|a| a.port()).unwrap_or(0))
+                    };
+                return Ok((sock, mapped, assisted));
             }
             Err(e) => last_err = Some(e),
         }
@@ -1195,8 +1299,15 @@ async fn official_visitor_session(
     route: &P2PRoute,
     target: &str,
     secret_key: &str,
+    protocol: Transport,
+    disable_assisted_addrs: bool,
 ) -> Result<P2PSession> {
-    let (sock, mapped) = official_prepare(&route.stun_servers, &route.dns_server).await?;
+    let (sock, mapped, assisted) = official_prepare(
+        &route.stun_servers,
+        &route.dns_server,
+        disable_assisted_addrs,
+    )
+    .await?;
     let txn = nfrp_common::util::new_run_id();
     let ts = nfrp_common::util::now_unix_secs() as i64;
     let req = NatHoleVisitor {
@@ -1204,11 +1315,9 @@ async fn official_visitor_session(
         proxy_name: target.to_string(),
         sign_key: nfrp_common::frp::msg::auth_key(secret_key, ts),
         timestamp: ts,
-        protocol: match route.transport {
-            Transport::Quic => "quic".to_string(),
-            Transport::Kcp => "kcp".to_string(),
-        },
+        protocol: transport_name(protocol).to_string(),
         mapped_addrs: mapped,
+        assisted_addrs: assisted,
         ..Default::default()
     };
     let rx = route.bus.request(req)?;
@@ -1275,8 +1384,16 @@ async fn official_visitor_session(
 
 /// 官方 NatHole visitor 的单流入口（旧 API / 测试用）：建会话后开一条流，
 /// 并把会话句柄挂在 `P2PStream::Mux` 的 `_keep` 上保持存活。
-async fn official_visitor(route: &P2PRoute, target: &str, secret_key: &str) -> Result<P2PStream> {
-    let session = official_visitor_session(route, target, secret_key).await?;
+async fn official_visitor(
+    route: &P2PRoute,
+    target: &str,
+    secret_key: &str,
+    protocol: Transport,
+    disable_assisted_addrs: bool,
+) -> Result<P2PStream> {
+    let session =
+        official_visitor_session(route, target, secret_key, protocol, disable_assisted_addrs)
+            .await?;
     let stream = session.open_stream().await?;
     Ok(P2PStream::Mux {
         stream,
@@ -1301,7 +1418,12 @@ pub async fn official_provider(
     // 入站 accept、future 被取消）都会由守卫补发一次 success=false；只有
     // QUIC 握手完成 / KCP 收到对端首包后才发 success=true。
     let outcome = ProviderOutcome::new(&route.bus, sid);
-    let (sock, mapped) = official_prepare(&route.stun_servers, &route.dns_server).await?;
+    let (sock, mapped, assisted) = official_prepare(
+        &route.stun_servers,
+        &route.dns_server,
+        proxy.nat_traversal.disable_assisted_addrs,
+    )
+    .await?;
     let txn = nfrp_common::util::new_run_id();
     // 服务端 `StartWorkConn` 里的线上名可能是插件改写后的；配对时服务端按
     // 注册的线上名校验 `NatHoleClient.proxy_name`，优先原样回传它。
@@ -1315,6 +1437,7 @@ pub async fn official_provider(
         proxy_name: wire_proxy_name,
         sid: sid.to_string(),
         mapped_addrs: mapped,
+        assisted_addrs: assisted,
         ..Default::default()
     };
     let rx = route.bus.request_client(req)?;
@@ -3413,7 +3536,7 @@ mod tests {
             stun.send_to(&resp, peer).await.unwrap();
         });
 
-        let (sock, addrs) = official_prepare(&format!("[::1]:{port}"), "")
+        let (sock, addrs, assisted) = official_prepare(&format!("[::1]:{port}"), "", false)
             .await
             .expect("IPv6 STUN 字面量应回退到 IPv6 socket 并完成 Prepare");
         assert!(
@@ -3424,6 +3547,10 @@ mod tests {
             addrs,
             vec![mapped.to_string(), mapped.to_string()],
             "单 STUN 映射地址按官方 Prepare 语义重复一次"
+        );
+        assert!(
+            assisted.is_empty(),
+            "IPv6 socket 回退路径不发送 IPv4 assisted addresses"
         );
         task.await.unwrap();
     }
@@ -3712,10 +3839,14 @@ mod tests {
         .await;
         let server = format!("dual-dead.test:{port}");
         let t0 = Instant::now();
-        let (sock, addrs) =
-            official_prepare_with_budget(&server, &dns.to_string(), Duration::from_millis(1200))
-                .await
-                .expect("IPv4 候选全部静默时应在共享预算内回退 IPv6 并成功");
+        let (sock, addrs, _assisted) = official_prepare_with_budget(
+            &server,
+            &dns.to_string(),
+            Duration::from_millis(1200),
+            false,
+        )
+        .await
+        .expect("IPv4 候选全部静默时应在共享预算内回退 IPv6 并成功");
         let elapsed = t0.elapsed();
 
         assert!(
@@ -3753,8 +3884,8 @@ mod tests {
         let dns = spawn_mock_dns_nathole(&["127.0.0.1"], &[], "slow.test").await;
         let servers = format!("fast.test:{port},slow.test:{port}");
         let t0 = Instant::now();
-        let (sock, addrs) =
-            official_prepare_with_budget(&servers, &dns.to_string(), Duration::from_secs(3))
+        let (sock, addrs, _assisted) =
+            official_prepare_with_budget(&servers, &dns.to_string(), Duration::from_secs(3), false)
                 .await
                 .expect("首台 STUN 健康时必须成功，不能被后续黑洞 DNS 的 5s 拖住");
         let elapsed = t0.elapsed();
@@ -3777,6 +3908,7 @@ mod tests {
             "slow.test:3478",
             &dns.to_string(),
             Duration::from_millis(700),
+            false,
         )
         .await
         .expect_err("DNS 全黑洞时官方 NatHole 的 STUN 探测应失败");
@@ -3796,5 +3928,87 @@ mod tests {
         let visitor_wait = Duration::from_secs(8);
         assert!(NATHOLE_STUN_BUDGET < visitor_wait);
         assert!(NATHOLE_STUN_BUDGET / 2 >= Duration::from_secs(3));
+    }
+
+    /// 官方 `protocol` 显式配置时覆盖 NFRP `xtcp_transport`；留空时保持旧的
+    /// `xtcp_transport` 行为（默认 quic）。
+    #[test]
+    fn visitor_protocol_overrides_xtcp_transport_fallback_only_when_set() {
+        let mut cfg = VisitorConfig::default();
+        assert_eq!(
+            visitor_effective_transport(&cfg, Transport::Kcp),
+            Transport::Kcp,
+            "protocol 留空时沿用 xtcp_transport"
+        );
+        cfg.protocol = "kcp".into();
+        assert_eq!(
+            visitor_effective_transport(&cfg, Transport::Quic),
+            Transport::Kcp
+        );
+        cfg.protocol = "quic".into();
+        assert_eq!(
+            visitor_effective_transport(&cfg, Transport::Kcp),
+            Transport::Quic,
+            "显式 quic 必须覆盖 xtcp_transport=kcp"
+        );
+    }
+
+    /// 官方 `ListLocalIPsForNatHole(10)`：只保留非 loopback / link-local /
+    /// multicast 的 IPv4，去重且最多 10 条。
+    #[test]
+    fn assisted_addrs_filter_like_official_list_local_ips() {
+        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+        let ips = vec![
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V4(Ipv4Addr::new(169, 254, 1, 2)),
+            IpAddr::V4(Ipv4Addr::new(224, 0, 0, 1)),
+            IpAddr::V6(Ipv6Addr::LOCALHOST),
+            IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10)),
+            IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10)),
+            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+        ];
+        assert_eq!(
+            assisted_addrs_from_ips(ips, 4000),
+            vec!["192.168.1.10:4000".to_string(), "10.0.0.1:4000".to_string()]
+        );
+        let many: Vec<IpAddr> = (1..=20u8)
+            .map(|i| IpAddr::V4(Ipv4Addr::new(10, 0, 0, i)))
+            .collect();
+        let got = assisted_addrs_from_ips(many, 4000);
+        assert_eq!(got.len(), NATHOLE_MAX_ASSISTED_ADDRS);
+        assert_eq!(got[0], "10.0.0.1:4000");
+        assert_eq!(got[9], "10.0.0.10:4000");
+    }
+
+    /// `natTraversal.disableAssistedAddrs`：官方 NatHole 的 Prepare 在 false 时
+    /// 发送本机网卡 IPv4 + 监听端口，true 时完全不发送 assisted addresses。
+    #[tokio::test]
+    async fn official_prepare_assisted_addrs_respect_disable_flag() {
+        let mapped: SocketAddr = "203.0.113.7:54321".parse().unwrap();
+
+        let (port, responder) = spawn_mock_stun_v4(mapped).await;
+        let (sock, _mapped, assisted) = official_prepare(&format!("127.0.0.1:{port}"), "", false)
+            .await
+            .expect("默认（未禁用）应完成 Prepare");
+        let local_port = sock.local_addr().unwrap().port();
+        assert_eq!(
+            assisted,
+            local_assisted_addrs(local_port),
+            "未禁用时必须与官方一样发送本机网卡 IPv4:监听端口"
+        );
+        assert!(assisted
+            .iter()
+            .all(|a| a.ends_with(&format!(":{local_port}"))));
+        responder.abort();
+
+        let (port, responder) = spawn_mock_stun_v4(mapped).await;
+        let (_sock, _mapped, assisted) = official_prepare(&format!("127.0.0.1:{port}"), "", true)
+            .await
+            .expect("禁用 assisted addresses 时仍应完成 Prepare");
+        assert!(
+            assisted.is_empty(),
+            "disableAssistedAddrs=true 必须不发送 assisted"
+        );
+        responder.abort();
     }
 }

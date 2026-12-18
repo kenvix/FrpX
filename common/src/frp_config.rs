@@ -779,22 +779,39 @@ fn take_header_operations(
     Ok(Some(set))
 }
 
-/// 官方 `natTraversal.disableAssistedAddrs`（NFRP 暂未实现）：
-/// 校验形状后接受并忽略。
+/// 官方 `natTraversal.disableAssistedAddrs`：校验形状后归一成
+/// `nat_traversal.disableAssistedAddrs`，交给 [`VisitorConfig`] / [`ProxyConfig`]
+/// 保存并在官方 NatHole Prepare 中决定是否发送本机网卡 assisted addresses。
 fn normalize_nat_traversal(t: &mut toml::Table, kind: &str, path: &str) -> Result<()> {
     let full = format!("{path}.natTraversal");
-    let Some(nt) = take_table_ci(t, "natTraversal", kind, &full)? else {
+    // 两个 rename 表都把它搬成 snake_case；没走 rename_all 的原生写法也是
+    // `nat_traversal`，所以这里只按归一后的键取表。
+    let Some(mut nt) = take_table_ci(t, "nat_traversal", kind, &full)? else {
         return Ok(());
     };
-    reject_leftover(&nt, &["disableAssistedAddrs"], kind, &full)?;
-    if let Some(actual) = find_key_ci(&nt, "disableAssistedAddrs") {
-        if !nt.get(&actual).is_some_and(Value::is_bool) {
+    let mut normalized = toml::Table::new();
+    let actual = find_key_ci(&nt, "disableAssistedAddrs")
+        .or_else(|| find_key_ci(&nt, "disable_assisted_addrs"));
+    if let Some(actual) = actual {
+        let Some(value) = nt.remove(&actual) else {
+            unreachable!("find_key_ci 刚找到的键")
+        };
+        if !value.is_bool() {
             return Err(invalid_field_type(
                 kind,
                 &format!("{full}.disableAssistedAddrs"),
             ));
         }
+        normalized.insert("disableAssistedAddrs".to_string(), value);
     }
+    reject_leftover(
+        &nt,
+        &["disableAssistedAddrs", "disable_assisted_addrs"],
+        kind,
+        &full,
+    )?;
+    // 保留整张表（空表也不丢）：serde 的 `NatTraversalConfig` 是全默认结构体。
+    t.insert("nat_traversal".to_string(), Value::Table(normalized));
     Ok(())
 }
 
@@ -954,7 +971,7 @@ fn normalize_proxy_record(p: &mut toml::Table, index: usize) -> Result<()> {
         ty.as_str(),
         "tcp" | "udp" | "http" | "https" | "tcpmux" | "stcp" | "xtcp" | "sudp"
     ) {
-        if ty != "xtcp" && find_key_ci(p, "natTraversal").is_some() {
+        if ty != "xtcp" && find_key_ci(p, "nat_traversal").is_some() {
             return Err(unknown_typed_field("proxies", index, &ty, "natTraversal"));
         }
         if ty != "http" {
@@ -1013,9 +1030,9 @@ fn normalize_visitor_record(v: &mut toml::Table, index: usize) -> Result<()> {
     if is_known_visitor && !is_xtcp {
         for (key, official) in [
             ("protocol", "protocol"),
-            ("keepTunnelOpen", "keepTunnelOpen"),
-            ("maxRetriesAnHour", "maxRetriesAnHour"),
-            ("minRetryInterval", "minRetryInterval"),
+            ("keep_tunnel_open", "keepTunnelOpen"),
+            ("max_retries_an_hour", "maxRetriesAnHour"),
+            ("min_retry_interval", "minRetryInterval"),
             ("fallback_to", "fallbackTo"),
             ("fallback_timeout_ms", "fallbackTimeoutMs"),
         ] {
@@ -1023,7 +1040,7 @@ fn normalize_visitor_record(v: &mut toml::Table, index: usize) -> Result<()> {
                 return Err(unknown_typed_field("visitors", index, &ty, official));
             }
         }
-        if find_key_ci(v, "natTraversal").is_some() {
+        if find_key_ci(v, "nat_traversal").is_some() {
             return Err(unknown_typed_field("visitors", index, &ty, "natTraversal"));
         }
     }
@@ -1080,20 +1097,20 @@ fn normalize_visitor_record(v: &mut toml::Table, index: usize) -> Result<()> {
         }
     }
     normalize_nat_traversal(v, "client", &path)?;
-    // 官方 xtcp visitor 的这几个字段 NFRP 暂未实现；保留「已知字段不被 strict
-    // 误杀」的兼容性，但校验类型，避免拼错的值被静默放过。
-    // `protocol` 例外：留给 VisitorConfig 保存，过滤后再按官方
-    // `validateXTCPVisitorConfig` 校验取值（`kcp` / `quic`）。
-    for (name, expected) in [
-        ("protocol", "string"),
-        ("keepTunnelOpen", "bool"),
-        ("maxRetriesAnHour", "integer"),
-        ("minRetryInterval", "integer"),
+    // 官方 xtcp visitor 的调优字段：归一后留给 VisitorConfig 保存，由运行时
+    // 真正读取（protocol 的选择、keepTunnelOpen/重试限速、disableAssistedAddrs）。
+    // 这里先校验类型，避免拼错的值被静默放过；`protocol` 的取值域校验在前置
+    // 过滤之后按官方 `validateXTCPVisitorConfig` 执行（`kcp` / `quic`）。
+    for (name, official, expected) in [
+        ("protocol", "protocol", "string"),
+        ("keep_tunnel_open", "keepTunnelOpen", "bool"),
+        ("max_retries_an_hour", "maxRetriesAnHour", "integer"),
+        ("min_retry_interval", "minRetryInterval", "integer"),
     ] {
         let Some(actual) = find_key_ci(v, name) else {
             continue;
         };
-        let Some(value) = v.remove(&actual) else {
+        let Some(value) = v.get(&actual) else {
             continue;
         };
         let ok = match expected {
@@ -1102,11 +1119,7 @@ fn normalize_visitor_record(v: &mut toml::Table, index: usize) -> Result<()> {
             _ => value.is_integer(),
         };
         if !ok {
-            return Err(invalid_field_type("client", &format!("{path}.{name}")));
-        }
-        // xtcp 的 protocol 放回表里交给 VisitorConfig 保存，过滤后再校验取值。
-        if name == "protocol" && is_xtcp {
-            v.insert("protocol".to_string(), value);
+            return Err(invalid_field_type("client", &format!("{path}.{official}")));
         }
     }
     Ok(())
@@ -1335,6 +1348,7 @@ const PROXY_FIELDS: Renames = &[
     // 平台偶尔会写成 `multiplexer`/`Multiplexer` 两种；走搬家表就能统一折叠。
     ("multiplexer", "multiplexer"),
     ("routeByHTTPUser", "route_by_http_user"),
+    ("natTraversal", "nat_traversal"),
 ];
 
 /// `[[visitors]]` 一条记录里的键名映射。
@@ -1345,6 +1359,11 @@ const VISITOR_FIELDS: Renames = &[
     // 官方 xtcp visitor 的 fallback 字段（round 7 client-ssh 已实现运行时）。
     ("fallbackTo", "fallback_to"),
     ("fallbackTimeoutMs", "fallback_timeout_ms"),
+    // 官方 xtcp visitor 的调优字段（round 24 已实现运行时）。
+    ("keepTunnelOpen", "keep_tunnel_open"),
+    ("maxRetriesAnHour", "max_retries_an_hour"),
+    ("minRetryInterval", "min_retry_interval"),
+    ("natTraversal", "nat_traversal"),
 ];
 
 /// 把一份客户端配置的键名从 frp 风格规范化成 NFrp 风格（原地修改）。

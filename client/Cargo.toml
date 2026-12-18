@@ -40,6 +40,8 @@ rustls = { workspace = true }
 # 插件 https2http / https2https / tls2raw 要在 frpc 这一侧终止 TLS，
 # 需要把证书装进异步流（服务端 crate 已有它，客户端是本轮才用上）
 tokio-rustls = { workspace = true }
+# 官方 NatHole Prepare 的 assisted addresses（本机网卡 IPv4 枚举）
+if-addrs = { workspace = true }
 
 anyhow = { workspace = true }
 base64 = { workspace = true }

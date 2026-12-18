@@ -12,6 +12,7 @@ mod p2p;
 mod plugin;
 mod plugin_bridge;
 mod registry;
+mod reload;
 mod runtime_metrics;
 mod store;
 mod udp_proxy;
@@ -37,7 +38,7 @@ use std::{sync::Arc, time::Duration};
 use anyhow::{anyhow, bail, Context, Result};
 use clap::Parser;
 use nfrp_common::{
-    config::{default_config_path, ClientConfig, Protocol},
+    config::{default_config_path, ClientConfig, Protocol, VisitorConfig},
     frp::conn,
     util,
 };
@@ -50,7 +51,7 @@ pub(crate) use session::ClientSession;
 pub(crate) use work_conn::spawn_work_conn;
 
 use crate::{
-    admin::{check_web_server_is_safe, cmd_status, cmd_stop, cmd_verify},
+    admin::{check_web_server_is_safe, cmd_reload, cmd_status, cmd_stop, cmd_verify},
     cli::{Cli, Command},
     session::{run_session, SessionDeps},
 };
@@ -75,6 +76,7 @@ async fn main() -> Result<()> {
         return match cmd {
             Command::Verify(a) => cmd_verify(a, &cli.allow_unsafe),
             Command::Status(a) => cmd_status(a).await,
+            Command::Reload(a) => cmd_reload(a, cli.config.as_deref()).await,
             Command::Stop(a) => cmd_stop(a).await,
         };
     }
@@ -295,6 +297,18 @@ async fn main() -> Result<()> {
     }
 
     let cfg = Arc::new(cfg);
+
+    // 热重载 / `/api/config` 的进程级管理状态：启动时的配置路径（reload 必须读
+    // 同一份文件）、`--allow-unsafe` 放行列表、以及发给 main select 循环的请求
+    // 通道。必须在本地管理界面启动之前安装。
+    let (reload_handle, mut reload_rx) = reload::channel();
+    reload::install(
+        path.clone(),
+        cli.allow_unsafe.clone(),
+        cfg.visitors.clone(),
+        reload_handle,
+    );
+
     // 健康检查是进程级的：跨重连持续探测，状态不随会话重建而丢失
     let health = health::Monitor::start(&cfg);
 
@@ -310,21 +324,10 @@ async fn main() -> Result<()> {
     // visitor 是**进程级**的：本地监听只绑一次，跨重连复用。
     // 通过 watch 通道拿到"当前有效的控制会话"，避免重连后拿到已死的连接。
     let (session_tx, session_rx) = tokio::sync::watch::channel::<Option<Arc<ClientSession>>>(None);
-    for v in &cfg.visitors {
-        let name = v.name.clone();
-        let rx = session_rx.clone();
-        let v = v.clone();
-        // visitor 在登录**之前**就启动：不能把此时的 `wire_user()` 拍成快照。
-        // OIDC 的 sub 要等 `LoginResp.user` 回显、登录插件也会改写 user；把共享
-        // 的 `ClientConfig` 传进去，每条连接 / fallback 查表时再取当前身份。
-        let user = cfg.clone();
-        let dns_server = cfg.dns_server.clone();
-        tokio::spawn(async move {
-            if let Err(e) = visitor::run(rx, v, user, dns_server).await {
-                error!("visitor [{name}] 退出：{e:#}");
-            }
-        });
-    }
+    // 当前生效的 visitor 配置：启动时是配置里的列表；reload 成功后由
+    // `reload::handle_request` 就地替换，main 据此重启 visitor 任务。
+    let mut current_visitors = cfg.visitors.clone();
+    let mut visitor_tasks = spawn_visitors(&cfg, &current_visitors, &session_rx);
 
     // VirtualNet：给本机加一块虚拟网卡，与同网段的其他客户端三层互通。
     //
@@ -503,7 +506,7 @@ async fn main() -> Result<()> {
     // 可能仍半开的旧控制会话（与官方 frpc 的 control_session.go 一致）。
     let previous_run_id = Arc::new(std::sync::Mutex::new(None));
 
-    loop {
+    'reconnect: loop {
         let deps = SessionDeps {
             cfg: cfg.clone(),
             session_tx: session_tx.clone(),
@@ -527,99 +530,152 @@ async fn main() -> Result<()> {
         // 收尾，保持原来 select 的取消语义。
         let mut session = tokio::spawn(async move { run_session(deps).await });
         let mut retry_delay = Duration::from_secs(cfg.reconnect_interval);
-        tokio::select! {
-            joined = &mut session => {
-                let r = match joined {
-                    Ok(r) => r,
-                    // 任务 panic 仍按原语义在 main 上继续展开/中止进程，
-                    // 不能悄悄变成「会话出错 → 无限重连」把 panic 藏起来。
-                    Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
-                    Err(e) => Err(anyhow!("会话任务异常结束：{e}")),
-                };
-                match r {
-                    Ok(()) => {
-                        info!("与控制服务端的会话结束");
-                        if let Some(h) = &hub {
-                            h.note_session_error("控制连接已断开（正在重连）");
+        // 等会话结束 / reload / 退出。reload 由 main 处理：
+        // * 没有变化或仅 visitor 变化：继续等同一个会话（visitor 任务已在
+        //   分支里按新配置重启，不动控制连接）；
+        // * 代理集合变化：abort 当前会话、清空 session_tx，然后立即重连。
+        let joined = loop {
+            tokio::select! {
+                joined = &mut session => break joined,
+                Some(req) = reload_rx.recv() => {
+                    let disposition = apply_reload_request(
+                        req,
+                        &cfg,
+                        &proxies,
+                        &health,
+                        &store,
+                        hub.as_ref(),
+                        &mut current_visitors,
+                        &mut visitor_tasks,
+                        &session_rx,
+                    )
+                    .await;
+                    if disposition.restart_session {
+                        // 会话可能恰好在同一轮 select 里已经结束（`joined` 分支
+                        // 被 poll 到 Ready 但选了 reload 分支）：此时 JoinHandle
+                        // 已 poll 过完成态，再 await 可能 panic，直接丢弃即可。
+                        if !session.is_finished() {
+                            session.abort();
+                            let _ = session.await;
                         }
-                    }
-                    Err(e) => {
-                        // 把失败原因也写进本地面板。
-                        //
-                        // 开机自启用 `frpc.vbs` 隐藏窗口拉起，没有控制台；
-                        // 0.7.5 起进程又按退避策略持续重试、不再退出 ——
-                        // 结果就是"进程活着、代理列表空白、却没有任何线索"。
-                        // 面板（`[webServer]` 启用时）是唯一还能看到原因的地方。
-                        if let Some(h) = &hub {
-                            h.note_session_error(format!("{e:#}"));
-                        }
-                        if logged_in_once.load(std::sync::atomic::Ordering::SeqCst) {
-                            // 已经成功登录过：这次只是普通断线。
-                            error!("会话出错：{e:#}");
-                        } else if is_login_rejected(&e) {
-                            // 服务端明确拒绝（令牌错 / 用户被禁用 / 协议不兼容…）。
-                            if cfg.login_fail_exit {
-                                return Err(e).with_context(|| {
-                                    format!(
-                                        "登录 {}:{} 被服务端拒绝；已启用 loginFailExit（默认行为），\
-                                         不再重试。loginFailExit 只对“服务端明确拒绝”生效 —— \
-                                         连不上（网络/代理/KCP 未就绪）会自动退避重试。",
-                                        cfg.server_addr, cfg.server_port
-                                    )
-                                });
-                            }
-                            warn!("服务端拒绝登录（loginFailExit = false，将继续重试）：{e:#}");
-                        } else {
-                            // 连不上：开机自启场景最常见的失败点。
-                            first_login_failures = first_login_failures.saturating_add(1);
-                            retry_delay = startup_retry_delay(first_login_failures);
-                            if first_login_failures >= 5 {
-                                error!(
-                                    attempt = first_login_failures,
-                                    delay = retry_delay.as_secs(),
-                                    "首次登录连续失败（{e:#}）；{} 秒后继续重试。\
-                                     若 serverAddr / 端口 / proxyURL 写错，请检查配置",
-                                    retry_delay.as_secs()
-                                );
-                            } else {
-                                warn!(
-                                    attempt = first_login_failures,
-                                    delay = retry_delay.as_secs(),
-                                    "首次登录失败（网络 / 代理 / KCP(UDP) 可能尚未就绪），\
-                                     {} 秒后重试：{e:#}",
-                                    retry_delay.as_secs()
-                                );
-                            }
-                        }
+                        let _ = session_tx.send(None);
+                        info!("配置热重载需要重建控制会话，立即重新连接");
+                        continue 'reconnect;
                     }
                 }
+                _ = &mut shutdown => {
+                    session.abort();
+                    let _ = session.await;
+                    info!("客户端已停止");
+                    return Ok(());
+                }
+                _ = wait_stop(&mut stop_rx) => {
+                    session.abort();
+                    let _ = session.await;
+                    info!("收到 stop 命令（来自本地管理界面），客户端退出");
+                    return Ok(());
+                }
             }
-            _ = &mut shutdown => {
-                session.abort();
-                let _ = session.await;
-                info!("客户端已停止");
-                return Ok(());
+        };
+        let r = match joined {
+            Ok(r) => r,
+            // 任务 panic 仍按原语义在 main 上继续展开/中止进程，
+            // 不能悄悄变成「会话出错 → 无限重连」把 panic 藏起来。
+            Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+            Err(e) => Err(anyhow!("会话任务异常结束：{e}")),
+        };
+        match r {
+            Ok(()) => {
+                info!("与控制服务端的会话结束");
+                if let Some(h) = &hub {
+                    h.note_session_error("控制连接已断开（正在重连）");
+                }
             }
-            _ = wait_stop(&mut stop_rx) => {
-                session.abort();
-                let _ = session.await;
-                info!("收到 stop 命令（来自本地管理界面），客户端退出");
-                return Ok(());
+            Err(e) => {
+                // 把失败原因也写进本地面板。
+                //
+                // 开机自启用 `frpc.vbs` 隐藏窗口拉起，没有控制台；
+                // 0.7.5 起进程又按退避策略持续重试、不再退出 ——
+                // 结果就是"进程活着、代理列表空白、却没有任何线索"。
+                // 面板（`[webServer]` 启用时）是唯一还能看到原因的地方。
+                if let Some(h) = &hub {
+                    h.note_session_error(format!("{e:#}"));
+                }
+                if logged_in_once.load(std::sync::atomic::Ordering::SeqCst) {
+                    // 已经成功登录过：这次只是普通断线。
+                    error!("会话出错：{e:#}");
+                } else if is_login_rejected(&e) {
+                    // 服务端明确拒绝（令牌错 / 用户被禁用 / 协议不兼容…）。
+                    if cfg.login_fail_exit {
+                        return Err(e).with_context(|| {
+                            format!(
+                                "登录 {}:{} 被服务端拒绝；已启用 loginFailExit（默认行为），\
+                                 不再重试。loginFailExit 只对“服务端明确拒绝”生效 —— \
+                                 连不上（网络/代理/KCP 未就绪）会自动退避重试。",
+                                cfg.server_addr, cfg.server_port
+                            )
+                        });
+                    }
+                    warn!("服务端拒绝登录（loginFailExit = false，将继续重试）：{e:#}");
+                } else {
+                    // 连不上：开机自启场景最常见的失败点。
+                    first_login_failures = first_login_failures.saturating_add(1);
+                    retry_delay = startup_retry_delay(first_login_failures);
+                    if first_login_failures >= 5 {
+                        error!(
+                            attempt = first_login_failures,
+                            delay = retry_delay.as_secs(),
+                            "首次登录连续失败（{e:#}）；{} 秒后继续重试。\
+                             若 serverAddr / 端口 / proxyURL 写错，请检查配置",
+                            retry_delay.as_secs()
+                        );
+                    } else {
+                        warn!(
+                            attempt = first_login_failures,
+                            delay = retry_delay.as_secs(),
+                            "首次登录失败（网络 / 代理 / KCP(UDP) 可能尚未就绪），\
+                             {} 秒后重试：{e:#}",
+                            retry_delay.as_secs()
+                        );
+                    }
+                }
             }
         }
         // 会话已失效，visitor 在拿到新会话之前不要再用旧连接
         let _ = session_tx.send(None);
 
         info!("{} 秒后重连…", retry_delay.as_secs());
-        tokio::select! {
-            _ = tokio::time::sleep(retry_delay) => {}
-            _ = &mut shutdown => {
-                info!("客户端已停止");
-                return Ok(());
-            }
-            _ = wait_stop(&mut stop_rx) => {
-                info!("收到 stop 命令（来自本地管理界面），客户端退出");
-                return Ok(());
+        // 退避期间仍响应 reload：代理集合变化时立即重连（不白等退避）；
+        // 仅 visitor 变化 / 无变化则继续等完这次退避。
+        loop {
+            tokio::select! {
+                _ = tokio::time::sleep(retry_delay) => break,
+                Some(req) = reload_rx.recv() => {
+                    let disposition = apply_reload_request(
+                        req,
+                        &cfg,
+                        &proxies,
+                        &health,
+                        &store,
+                        hub.as_ref(),
+                        &mut current_visitors,
+                        &mut visitor_tasks,
+                        &session_rx,
+                    )
+                    .await;
+                    if disposition.restart_session {
+                        info!("配置热重载需要重建控制会话，跳过重连退避立即连接");
+                        continue 'reconnect;
+                    }
+                }
+                _ = &mut shutdown => {
+                    info!("客户端已停止");
+                    return Ok(());
+                }
+                _ = wait_stop(&mut stop_rx) => {
+                    info!("收到 stop 命令（来自本地管理界面），客户端退出");
+                    return Ok(());
+                }
             }
         }
     }
@@ -677,6 +733,80 @@ fn is_login_rejected(e: &anyhow::Error) -> bool {
 fn reapply_startup_filters(cfg: &mut ClientConfig) {
     cfg.apply_start_filter();
     cfg.apply_enabled_filter();
+}
+
+/// 启动一批 visitor 任务（启动路径与 reload 重启 visitor 共用）。
+///
+/// visitor 在登录**之前**就启动：不能把此时的 `wire_user()` 拍成快照。
+/// OIDC 的 sub 要等 `LoginResp.user` 回显、登录插件也会改写 user；把共享的
+/// `ClientConfig` 传进去，每条连接 / fallback 查表时再取当前身份。
+fn spawn_visitors(
+    cfg: &Arc<ClientConfig>,
+    visitors: &[VisitorConfig],
+    session_rx: &tokio::sync::watch::Receiver<Option<Arc<ClientSession>>>,
+) -> Vec<tokio::task::JoinHandle<()>> {
+    visitors
+        .iter()
+        .map(|v| {
+            let name = v.name.clone();
+            let rx = session_rx.clone();
+            let v = v.clone();
+            let user = cfg.clone();
+            let dns_server = cfg.dns_server.clone();
+            tokio::spawn(async move {
+                if let Err(e) = visitor::run(rx, v, user, dns_server).await {
+                    error!("visitor [{name}] 退出：{e:#}");
+                }
+            })
+        })
+        .collect()
+}
+
+/// 停掉全部 visitor 任务并等它们收尾（reload 换 visitor 配置时用）。
+///
+/// `abort` 后必须 `await`：旧任务的本地监听 socket 要等任务真正被 drop 后才
+/// 释放，立刻按新配置重新 bind 同一端口时否则可能撞 "address in use"。
+async fn stop_visitor_tasks(tasks: &mut Vec<tokio::task::JoinHandle<()>>) {
+    for task in tasks.drain(..) {
+        task.abort();
+        let _ = task.await;
+    }
+}
+
+/// 处理一条 admin reload 请求，并在需要时重启 visitor 任务；返回是否需要
+/// 重建控制会话（由调用方 abort 旧会话并立即重连）。
+///
+/// 会话控制权在 main：这里只做 `handle_request`（读盘/校验/diff/更新共享
+/// 代理表与健康状态）以及 visitor 任务重启，不直接碰控制连接。
+#[allow(clippy::too_many_arguments)]
+async fn apply_reload_request(
+    req: reload::ReloadRequest,
+    cfg: &Arc<ClientConfig>,
+    proxies: &registry::ProxyTable,
+    health: &Arc<health::Monitor>,
+    store: &Arc<store::Store>,
+    hub: Option<&Arc<web::Hub>>,
+    current_visitors: &mut Vec<VisitorConfig>,
+    visitor_tasks: &mut Vec<tokio::task::JoinHandle<()>>,
+    session_rx: &tokio::sync::watch::Receiver<Option<Arc<ClientSession>>>,
+) -> reload::ReloadDisposition {
+    let disposition = reload::handle_request(
+        req,
+        reload::ReloadApplyCtx {
+            cfg,
+            proxies,
+            health,
+            store,
+            current_visitors,
+            hub,
+        },
+    )
+    .await;
+    if disposition.restart_visitors {
+        stop_visitor_tasks(visitor_tasks).await;
+        *visitor_tasks = spawn_visitors(cfg, current_visitors, session_rx);
+    }
+    disposition
 }
 
 /// 等 `stop` 信号；没启用 `[webServer]` 时（None）永远挂起。

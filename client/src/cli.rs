@@ -1,6 +1,6 @@
 //! 客户端命令行接口（clap 定义）。
 //!
-//! 职责：声明 `nfrp-client` 的顶层参数与 `verify` / `status` / `stop` 子命令，
+//! 职责：声明 `nfrp-client` 的顶层参数与 `verify` / `reload` / `status` / `stop` 子命令，
 //! 只做解析，不含任何业务逻辑。
 //! 并发/所有权契约：纯数据，`main` 解析后按值持有；没有任务、通道、原子计数。
 //! 不变量：字段名与 clap 注解（尤其 `-v/--frp-version` 只输出裸版本号）是面板 /
@@ -98,6 +98,12 @@ pub(crate) enum Command {
     /// 查看运行中的客户端状态（走本地管理界面的 API，需配置里开了 [webServer]）
     Status(AdminArgs),
 
+    /// 让运行中的客户端重载配置（等价原版 `frpc reload -c <配置>`）
+    ///
+    /// 和官方一样：读取配置里的 `[webServer]` 地址 / 凭据，向本地管理界面发
+    /// `GET /api/reload`；只影响 proxies / visitors / `start`，全局参数保持启动值。
+    Reload(ReloadArgs),
+
     /// 停止运行中的客户端（等价原版 `frpc stop`）
     Stop(AdminArgs),
 }
@@ -116,6 +122,18 @@ pub(crate) struct AdminArgs {
     /// 客户端配置文件（用于取 [webServer] 的地址，默认 ./client.toml）
     #[arg(short, long, value_name = "PATH")]
     pub(crate) config: Option<std::path::PathBuf>,
+}
+
+/// `reload` 的参数（对齐官方 `frpc reload` 的 `--api-timeout`）。
+#[derive(clap::Args, Debug)]
+pub(crate) struct ReloadArgs {
+    /// 客户端配置文件（用于取 [webServer] 的地址，默认 ./client.toml）
+    #[arg(short, long, value_name = "PATH")]
+    pub(crate) config: Option<std::path::PathBuf>,
+
+    /// 本地管理 API 调用超时（Go 风格时长：30s / 1m / 500ms；默认 30s）
+    #[arg(long, value_name = "DURATION", default_value = "30s")]
+    pub(crate) api_timeout: String,
 }
 
 #[cfg(test)]
@@ -204,5 +222,60 @@ mod tests {
         .expect("启动路径的 --allow-unsafe 应可解析");
         assert_eq!(cli.allow_unsafe, vec!["TokenSourceExec".to_string()]);
         assert!(cli.command.is_none());
+    }
+
+    /// 官方 `frpc reload -c cfg --api-timeout 5s` 的命令面。
+    #[test]
+    fn reload_子命令解析配置与_api_timeout() {
+        let cli = Cli::try_parse_from([
+            "nfrp-client",
+            "reload",
+            "-c",
+            "client.toml",
+            "--api-timeout",
+            "5s",
+        ])
+        .expect("reload 子命令应可解析");
+        match cli.command {
+            Some(Command::Reload(a)) => {
+                assert_eq!(
+                    a.config.as_deref(),
+                    Some(std::path::Path::new("client.toml"))
+                );
+                assert_eq!(a.api_timeout, "5s");
+            }
+            other => panic!("应解析为 reload 子命令：{other:?}"),
+        }
+    }
+
+    /// 官方 `-c` 是 persistent flag：写在子命令前后都认（reload 会把顶层
+    /// `-c` 作为兜底传给 `cmd_reload`）。
+    #[test]
+    fn reload_接受写在子命令前后的_config() {
+        for argv in [
+            vec!["nfrp-client", "reload", "-c", "client.toml"],
+            vec!["nfrp-client", "-c", "client.toml", "reload"],
+        ] {
+            let cli = Cli::try_parse_from(argv.iter().copied())
+                .unwrap_or_else(|e| panic!("{argv:?}: {e}"));
+            assert!(
+                matches!(cli.command, Some(Command::Reload(_))),
+                "{argv:?} 应解析为 reload"
+            );
+            let cfg = match &cli.command {
+                Some(Command::Reload(a)) => a.config.clone().or_else(|| cli.config.clone()),
+                _ => None,
+            };
+            assert_eq!(cfg.as_deref(), Some(std::path::Path::new("client.toml")));
+        }
+    }
+
+    #[test]
+    fn reload_api_timeout_默认三十秒() {
+        let cli = Cli::try_parse_from(["nfrp-client", "reload"]).expect("reload 应可解析");
+        match cli.command {
+            Some(Command::Reload(a)) => assert_eq!(a.api_timeout, "30s"),
+            other => panic!("应解析为 reload 子命令：{other:?}"),
+        }
     }
 }

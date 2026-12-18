@@ -42,7 +42,8 @@ pub use self::parse::{
 pub use self::ports::{format_port_ranges, parse_port_ranges, port_allowed, PortRange};
 pub use self::protocol::Protocol;
 pub use self::proxy::{
-    HttpHeader, ProxyConfig, ProxyTransportConfig, VisitorConfig, VisitorTransportConfig,
+    HttpHeader, NatTraversalConfig, ProxyConfig, ProxyTransportConfig, VisitorConfig,
+    VisitorTransportConfig,
 };
 pub use self::server::{
     dashboard_auth_enabled, has_dashboard_creds, HttpPluginConfig, ServerConfig,

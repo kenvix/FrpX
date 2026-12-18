@@ -52,6 +52,7 @@ pub(crate) fn full_tcp_config() -> ProxyConfig {
     ProxyConfig {
         proxy_protocol_version: "v2".into(),
         transport: Default::default(),
+        nat_traversal: Default::default(),
         use_encryption: false,
         use_compression: false,
         name: "web-a".into(),

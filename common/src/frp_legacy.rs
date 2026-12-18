@@ -837,6 +837,7 @@ fn visitor_section_to_table(sec: &IniSection) -> Result<toml::Table> {
             &format!("不是合法的访客类型（stcp/xtcp/sudp）：{ty:?}"),
         ));
     }
+    let is_xtcp = ty == "xtcp";
     t.insert("type".to_string(), Value::String(ty));
 
     put_str(&mut t, sec, "server_name", "server_name");
@@ -853,6 +854,13 @@ fn visitor_section_to_table(sec: &IniSection) -> Result<toml::Table> {
     // （`Convert_VisitorConf_To_v1` 会原样搬进 v1 visitor 的 fallback 字段）。
     put_str(&mut t, sec, "fallback_to", "fallback_to");
     put_int(&mut t, sec, "fallback_timeout_ms", "fallback_timeout_ms")?;
+    // 官方 `legacy.XTCPVisitorConf` 的其余调优字段（v0.72.1 运行时已接通）。
+    if is_xtcp {
+        put_str(&mut t, sec, "protocol", "protocol");
+        put_bool(&mut t, sec, "keep_tunnel_open", "keep_tunnel_open")?;
+        put_int(&mut t, sec, "max_retries_an_hour", "max_retries_an_hour")?;
+        put_int(&mut t, sec, "min_retry_interval", "min_retry_interval")?;
+    }
 
     // 官方 `Convert_VisitorConf_To_v1_Base`：visitor 的加密/压缩进
     // `[visitors.transport]`（`VisitorTransportConfig`）。漏掉这两个键时
@@ -2093,6 +2101,44 @@ bind_port = 9001
         )
         .unwrap();
         assert_eq!(cfg.visitors[0].bind_addr, "127.0.0.1");
+    }
+
+    /// 官方 legacy `XTCPVisitorConf` 的调优字段在 INI 里也要映射到 v1 字段。
+    #[test]
+    fn ini_的_xtcp_visitor_调优字段() {
+        let cfg = parse_client(
+            r#"
+[common]
+server_addr = x
+
+[p2p]
+type = xtcp
+sk = s3cret
+local_port = 22
+
+[p2p_visitor]
+role = visitor
+type = xtcp
+server_name = p2p
+sk = s3cret
+bind_port = 9001
+protocol = kcp
+keep_tunnel_open = true
+max_retries_an_hour = 4
+min_retry_interval = 30
+"#,
+        )
+        .unwrap();
+        let v = &cfg.visitors[0];
+        assert_eq!(v.protocol, "kcp");
+        assert!(v.keep_tunnel_open);
+        assert_eq!(v.max_retries_an_hour, 4);
+        assert_eq!(v.min_retry_interval, 30);
+        assert_eq!(v.effective_max_retries_an_hour(), 4);
+        assert_eq!(
+            v.effective_min_retry_interval(),
+            std::time::Duration::from_secs(30)
+        );
     }
 
     /// `[range:名字]` 模板：按位配对展开成 `名字_0` / `名字_1`…

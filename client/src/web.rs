@@ -746,6 +746,62 @@ async fn route(
         ("GET", "/") | ("GET", "/index.html") => (200, CT_HTML, html_page()),
         ("GET", "/api/status") => (200, CT_JSON, status_json(hub)),
         ("GET", "/api/proxies") => (200, CT_JSON, proxies_json(hub)),
+        // ---- 官方 frpc client admin API 兼容（round 24） ----
+        //
+        // 成功响应与官方一致：`/api/reload`、`PUT /api/config` 都是 200 空 body。
+        // 鉴权 / CSRF 走 `decide()` 的统一闸门：GET 只需要 Basic Auth（若配置了），
+        // PUT /api/config 是写操作，仍要求 `X-Nfrp-Client: 1`（NFRP 既有的 CSRF
+        // 防线；官方 SDK 的 UpdateConfig 不带这个头，需要调用方补上，见 README）。
+        ("GET", "/api/reload") => {
+            let strict = crate::reload::parse_strict_config(&req.query);
+            match crate::reload::reload(strict).await {
+                Ok(_) => (200, CT_JSON, String::new()),
+                Err(e) => {
+                    let code = e.http_status();
+                    (code, CT_JSON, official_error_body(code, e.message()))
+                }
+            }
+        }
+        ("GET", "/api/config") => match crate::reload::read_config_text() {
+            Ok(text) => (200, "text/plain; charset=utf-8", text),
+            Err(e) => {
+                let code = e.http_status();
+                (code, CT_JSON, official_error_body(code, e.message()))
+            }
+        },
+        ("PUT", "/api/config") => match crate::reload::write_config_text(&req.body) {
+            Ok(()) => (200, CT_JSON, String::new()),
+            Err(e) => {
+                let code = e.http_status();
+                (code, CT_JSON, official_error_body(code, e.message()))
+            }
+        },
+        // `GET /api/proxy/{name}/config`：运行中 / store 里的代理都能查（与官方
+        // `GetProxyConfig` 一致：先查运行中的代理，再回退 store）。
+        ("GET", path) if path.starts_with("/api/proxy/") && path.ends_with("/config") => {
+            let raw = &path["/api/proxy/".len()..path.len() - "/config".len()];
+            let name = http1::percent_decode(raw);
+            if name.trim().is_empty() {
+                (
+                    400,
+                    CT_JSON,
+                    official_error_body(400, "proxy name is required"),
+                )
+            } else {
+                match hub.proxies.get(&name) {
+                    Some(p) => (
+                        200,
+                        CT_JSON,
+                        crate::reload::proxy_definition_json(&p).to_string(),
+                    ),
+                    None => (
+                        404,
+                        CT_JSON,
+                        official_error_body(404, &format!("proxy \"{name}\" not found")),
+                    ),
+                }
+            }
+        }
         ("POST", "/api/proxies/add") => match hub.add(&req.body).await {
             Ok(m) => (200, CT_JSON, ok_body(&m)),
             Err(e) => (400, CT_JSON, err_body("add_failed", &e)),
@@ -768,11 +824,15 @@ async fn route(
                 "/api/proxies/add",
                 "/api/proxies/remove",
                 "/api/stop",
+                "/api/reload",
+                "/api/config",
                 "/debug/pprof",
                 "/debug/pprof/",
                 "/debug/pprof/profile",
             ];
-            if KNOWN.contains(&path) {
+            let known_dynamic_proxy_config =
+                path.starts_with("/api/proxy/") && path.ends_with("/config");
+            if KNOWN.contains(&path) || known_dynamic_proxy_config {
                 (
                     405,
                     CT_JSON,
@@ -1150,6 +1210,13 @@ fn ok_body(message: &str) -> String {
 
 fn err_body(code: &str, message: &str) -> String {
     serde_json::json!({ "error": { "code": code, "message": message } }).to_string()
+}
+
+/// 官方 client admin API 的 `GeneralResponse` 形状：`{"Code":<status>,"Msg":"..."}`。
+/// 仅用于 round 24 新增的官方兼容路由（`/api/reload`、`/api/config`、
+/// `/api/proxy/{name}/config`）；NFRP 原生路由仍用 [`err_body`] 的小写 envelope。
+fn official_error_body(code: u16, message: &str) -> String {
+    serde_json::json!({ "Code": code, "Msg": message }).to_string()
 }
 
 fn status_json(hub: &Arc<Hub>) -> String {

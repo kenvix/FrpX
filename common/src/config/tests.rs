@@ -2419,6 +2419,86 @@ fn visitor_按类型严格字段与_xtcp_protocol() {
     assert!(cfg.visitors.is_empty());
 }
 
+/// Round 24：xtcp visitor 调优字段不再「接受后丢弃」——解析后必须保留在
+/// `VisitorConfig` 里，默认值与官方 `XTCPVisitorConfig.Complete()` 对齐
+/// （protocol=quic、maxRetriesAnHour=8、minRetryInterval=90）。
+#[test]
+fn xtcp_visitor_tuning_fields_are_retained_with_official_defaults() {
+    let cfg = parse_client_toml(
+        r#"
+serverAddr = "127.0.0.1"
+[[visitors]]
+name = "v"
+type = "xtcp"
+serverName = "p"
+secretKey = "k"
+bindPort = 9001
+protocol = "kcp"
+keepTunnelOpen = true
+maxRetriesAnHour = 3
+minRetryInterval = 120
+[visitors.natTraversal]
+disableAssistedAddrs = true
+"#,
+    )
+    .expect("xtcp visitor 调优字段必须能解析");
+    let v = &cfg.visitors[0];
+    assert_eq!(v.protocol, "kcp");
+    assert!(v.keep_tunnel_open, "keepTunnelOpen 必须保留");
+    assert_eq!(v.max_retries_an_hour, 3, "maxRetriesAnHour 必须保留");
+    assert_eq!(v.min_retry_interval, 120, "minRetryInterval 必须保留");
+    assert!(
+        v.nat_traversal.disable_assisted_addrs,
+        "disableAssistedAddrs 必须保留"
+    );
+    assert_eq!(v.effective_max_retries_an_hour(), 3);
+    assert_eq!(
+        v.effective_min_retry_interval(),
+        std::time::Duration::from_secs(120)
+    );
+
+    let defaults = parse_client_toml(
+        r#"
+serverAddr = "127.0.0.1"
+[[visitors]]
+name = "v"
+type = "xtcp"
+serverName = "p"
+secretKey = "k"
+bindPort = 9001
+"#,
+    )
+    .expect("缺省调优字段的 xtcp visitor 必须能解析");
+    let v = &defaults.visitors[0];
+    assert!(!v.keep_tunnel_open);
+    assert_eq!(v.max_retries_an_hour, 0);
+    assert_eq!(v.min_retry_interval, 0);
+    assert!(!v.nat_traversal.disable_assisted_addrs);
+    assert_eq!(v.effective_max_retries_an_hour(), 8, "官方 Complete 默认 8");
+    assert_eq!(
+        v.effective_min_retry_interval(),
+        std::time::Duration::from_secs(90),
+        "官方 Complete 默认 90 秒"
+    );
+
+    // xtcp proxy 的 natTraversal 也要落到 ProxyConfig，供 provider 的
+    // 官方 NatHole Prepare 读取。
+    let proxy = parse_client_toml(
+        r#"
+serverAddr = "127.0.0.1"
+[[proxies]]
+name = "p"
+type = "xtcp"
+localPort = 22
+secretKey = "k"
+[proxies.natTraversal]
+disableAssistedAddrs = true
+"#,
+    )
+    .expect("xtcp proxy 的 natTraversal 必须能解析");
+    assert!(proxy.proxies[0].nat_traversal.disable_assisted_addrs);
+}
+
 /// 官方 strict 解码：`requestHeaders` / `responseHeaders` 只有 http 有；
 /// `natTraversal` 只有 xtcp 有（normalize 会提前搬走这些字段，故在 frp_config 拦）。
 #[test]
