@@ -15,7 +15,7 @@
 //!   一次瞬时握手失败把 NLink 永久关掉（旧实现用永久 `AtomicBool`）；
 //! * 回退不会静默：日志里有明确的一行，面板也能看到能力位为空。
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use portable_atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 

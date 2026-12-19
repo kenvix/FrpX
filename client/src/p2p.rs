@@ -45,14 +45,12 @@
 //! 白打。所以 QUIC 模式下用 `try_clone()` 拿到指向同一 socket 的第二个句柄：
 //! 一个交给 quinn，一个留着发打洞包。
 
+use portable_atomic::AtomicU64;
 use std::{
     collections::{HashMap, HashSet},
     net::SocketAddr,
     pin::Pin,
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc, OnceLock,
-    },
+    sync::{atomic::Ordering, Arc, OnceLock},
     task::{Context, Poll},
     time::Duration,
 };

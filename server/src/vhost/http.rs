@@ -13,6 +13,7 @@
 //! `validate_response_framing`），口径不一致即拒绝；转发出去的头每个名字
 //! 最多出现一次；`ConnGuard` 覆盖每一条返回路径。
 
+use portable_atomic::AtomicU64;
 use std::{
     collections::HashMap,
     future::Future,
@@ -20,7 +21,7 @@ use std::{
     net::SocketAddr,
     pin::pin,
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, Ordering},
         Arc, Mutex, OnceLock, Weak,
     },
     task::{Context as TaskContext, Poll},

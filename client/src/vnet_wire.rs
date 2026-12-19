@@ -28,13 +28,11 @@
 //! * 写入 TUN 的帧限制在 0xFFFF 字节（Wintun 上限）；本端 TUN MTU 使用
 //!   `virtualNet.mtu`，默认 1400，足够小于官方 1420 的 TUN MTU。
 
+use portable_atomic::AtomicU64;
 use std::{
     collections::HashMap,
     net::IpAddr,
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc, Mutex, OnceLock,
-    },
+    sync::{atomic::Ordering, Arc, Mutex, OnceLock},
     time::Duration,
 };
 

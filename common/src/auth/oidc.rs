@@ -39,7 +39,7 @@
 //! RS256/384/512、PS256/384/512、ES256/ES384。`none` **明确拒绝**
 //! （经典的 alg 混淆攻击就是拿 `none` 伪造 token）。
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use portable_atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, RwLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 

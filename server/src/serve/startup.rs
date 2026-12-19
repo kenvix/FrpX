@@ -13,12 +13,13 @@
 //! 不变量：配置在启动期解析一次（监听地址、端口、证书、安全上下文），
 //! 运行期只读；`CONN_END_LOG` 是全局单例，唯一的写者（`observe`）在 accept 任务里。
 
+use portable_atomic::AtomicU64;
 use std::{
     collections::HashMap,
     future::Future,
     path::PathBuf,
     sync::{
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicUsize, Ordering},
         Arc, Mutex as StdMutex, RwLock,
     },
     time::Duration,

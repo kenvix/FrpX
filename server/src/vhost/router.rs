@@ -19,12 +19,10 @@
 //! 写者只有 `register` / `register_many` / `remove_proxy` / `unregister_client`，`lookup` /
 //! `contains_domain` 只读；`routes` 只追加/替换，不原地改字段。
 
+use portable_atomic::AtomicU64;
 use std::{
     collections::HashMap,
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc, RwLock,
-    },
+    sync::{atomic::Ordering, Arc, RwLock},
 };
 
 use anyhow::{bail, Result};

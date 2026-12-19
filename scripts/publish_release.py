@@ -20,8 +20,20 @@ def publish(tag, files, *, metadata=False):
         raise ValueError(f"Missing or empty release files: {files}")
     repo = os.environ["GITHUB_REPOSITORY"]
     commit = gh("api", f"repos/{repo}/commits/{tag}", "--jq", ".sha")
-    if commit.returncode or commit.stdout.strip() != os.environ["GITHUB_SHA"]:
-        raise RuntimeError(f"{tag} must point to the workflow commit. {commit.stderr}")
+    source = os.environ["GITHUB_SHA"]
+    supplemental = os.environ.get("MIPS_ONLY") == "true"
+    if commit.returncode:
+        raise RuntimeError(commit.stderr)
+    if supplemental:
+        if not metadata and not all(re.fullmatch(
+            r"nfrp-linux-mips(?:le)?[.]tar[.]gz|nfrp_[0-9.]+_mips(?:el)?_24kc[.]ipk", f.name
+        ) for f in files):
+            raise ValueError("Only MIPS packages may be appended")
+        compare = gh("api", f"repos/{repo}/compare/{tag}...{source}", "--jq", ".status")
+        if compare.returncode or compare.stdout.strip() not in {"ahead", "identical"}:
+            raise RuntimeError(f"The MIPS source must descend from {tag}")
+    elif commit.stdout.strip() != source:
+        raise RuntimeError(f"{tag} must point to the workflow commit")
 
     def view():
         result = gh("release", "view", tag, "--repo", repo, "--json", "isDraft,assets")
@@ -36,7 +48,7 @@ def publish(tag, files, *, metadata=False):
 
     existing = view()
     if existing is None:
-        if metadata:
+        if metadata or supplemental:
             raise RuntimeError("No platform release to update")
         # GitHub enforces a single published release per tag. Concurrent
         # publishers use the winning release as soon as it becomes visible.
@@ -58,6 +70,16 @@ def publish(tag, files, *, metadata=False):
         result = gh("release", "upload", tag, "--repo", repo, *pending)
         if result.returncode:
             raise RuntimeError(result.stderr)
+    if supplemental and not metadata:
+        link = f"https://github.com/{repo}/tree/{source}"
+        notes = gh("release", "view", tag, "--repo", repo, "--json", "body", "--jq", ".body")
+        if notes.returncode:
+            raise RuntimeError(notes.stderr)
+        if link not in notes.stdout:
+            body = notes.stdout.rstrip() + f"\n\n[MIPS 和 MIPSLE 构建源码]({link})"
+            result = gh("release", "edit", tag, "--repo", repo, "--notes", body)
+            if result.returncode:
+                raise RuntimeError(result.stderr)
     print(f"https://github.com/{repo}/releases/tag/{tag} ({len(pending)} uploaded)")
 
 

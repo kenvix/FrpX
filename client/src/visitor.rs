@@ -19,10 +19,10 @@
 //! xtcp 会先尝试真 P2P（见 [`crate::p2p`]）：打洞成功则数据直连，
 //! 失败自动回退到与 stcp 相同的中继路径。
 
+use portable_atomic::{AtomicU64, Ordering};
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 

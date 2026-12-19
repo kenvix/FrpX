@@ -2731,7 +2731,7 @@ pub(crate) mod static_file {
     }
 
     fn multipart_boundary() -> String {
-        use std::sync::atomic::{AtomicU64, Ordering};
+        use portable_atomic::{AtomicU64, Ordering};
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -3021,7 +3021,7 @@ mod tests {
 
     impl TestTempDir {
         fn new(label: &str) -> Self {
-            use std::sync::atomic::{AtomicU64, Ordering};
+            use portable_atomic::{AtomicU64, Ordering};
             use std::time::{SystemTime, UNIX_EPOCH};
             static SEQ: AtomicU64 = AtomicU64::new(0);
             let unique = SystemTime::now()

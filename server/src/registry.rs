@@ -4203,7 +4203,7 @@ mod tests {
                 kind: VhostKind::Http,
                 group: String::new(),
                 group_key: String::new(),
-                pool_epoch: std::sync::atomic::AtomicU64::new(0),
+                pool_epoch: portable_atomic::AtomicU64::new(0),
             }))
             .expect("注册域名");
         assert!(table
@@ -4292,7 +4292,7 @@ mod tests {
                 kind: VhostKind::Http,
                 group: String::new(),
                 group_key: String::new(),
-                pool_epoch: std::sync::atomic::AtomicU64::new(0),
+                pool_epoch: portable_atomic::AtomicU64::new(0),
             }))
             .expect("注册新域名");
 
@@ -4331,7 +4331,7 @@ mod tests {
                 kind: VhostKind::Http,
                 group: String::new(),
                 group_key: String::new(),
-                pool_epoch: std::sync::atomic::AtomicU64::new(0),
+                pool_epoch: portable_atomic::AtomicU64::new(0),
             }))
             .expect("注册旧域名");
         assert_eq!(
@@ -4668,7 +4668,7 @@ mod tests {
                 kind: VhostKind::Http,
                 group: String::new(),
                 group_key: String::new(),
-                pool_epoch: std::sync::atomic::AtomicU64::new(0),
+                pool_epoch: portable_atomic::AtomicU64::new(0),
             }))
             .expect("注册旧 vhost 路由");
         r.metrics().proxies_active.inc();
@@ -4918,7 +4918,7 @@ mod tests {
                 kind: VhostKind::Http,
                 group: group.into(),
                 group_key: group_key.into(),
-                pool_epoch: std::sync::atomic::AtomicU64::new(0),
+                pool_epoch: portable_atomic::AtomicU64::new(0),
             })
         };
 
@@ -5107,7 +5107,7 @@ mod tests {
                 kind: VhostKind::Http,
                 group: group.into(),
                 group_key: group_key.into(),
-                pool_epoch: std::sync::atomic::AtomicU64::new(0),
+                pool_epoch: portable_atomic::AtomicU64::new(0),
             })
         };
 
@@ -5318,7 +5318,7 @@ mod tests {
                 kind: VhostKind::Http,
                 group: "portgrp".into(),
                 group_key: "secret-key".into(),
-                pool_epoch: std::sync::atomic::AtomicU64::new(0),
+                pool_epoch: portable_atomic::AtomicU64::new(0),
             }))
             .expect("注册暂停会话的受保护分组路由");
         r.metrics().proxies_active.add(2);

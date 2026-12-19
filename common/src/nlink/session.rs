@@ -1,11 +1,9 @@
 //! 会话标识、trace id、零信任身份令牌、断线续传状态。
 
+use portable_atomic::AtomicU64;
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::{
-    atomic::{AtomicU64, Ordering},
-    Mutex,
-};
+use std::sync::{atomic::Ordering, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Result};

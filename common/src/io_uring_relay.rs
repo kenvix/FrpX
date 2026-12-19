@@ -166,7 +166,7 @@
 //! * 只对**两端都是裸 TCP**且前缀已消费的连接生效；默认的 TLS+yamux 模式仍是
 //!   epoll。`NFRP_IO_URING` 未设置时行为与改动前完全一致。
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use portable_atomic::{AtomicU64, Ordering};
 
 /// 编译期开关是否打开了 Linux io_uring 后端。
 ///

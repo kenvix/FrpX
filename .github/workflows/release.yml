@@ -8,6 +8,10 @@ on:
       tag:
         description: "要发布的标签（例如 v1.1.0）"
         required: true
+      mips_only:
+        description: "仅为已有版本补充 MIPS 和 MIPSLE 安装包"
+        type: boolean
+        default: false
       dry_run:
         description: "仅构建、打包和签名"
         type: boolean
@@ -22,9 +26,11 @@ env:
   CARGO_TERM_COLOR: always
   RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
   PYTHONUTF8: "1"
+  MIPS_ONLY: ${{ inputs.mips_only || 'false' }}
 
 jobs:
   build:
+    if: ${{ !inputs.mips_only }}
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
     strategy:
@@ -195,6 +201,7 @@ jobs:
   # Android 交付物：aarch64（真机）+ x86_64（模拟器）两套，打包成
   # nfrp-android.zip。ubuntu-latest 自带 Android SDK / NDK，不必自己装。
   build-android:
+    if: ${{ !inputs.mips_only }}
     name: android
     runs-on: ubuntu-latest
     steps:
@@ -250,6 +257,9 @@ jobs:
     name: checksums + signature
     runs-on: ubuntu-latest
     needs: [build, build-mips, build-android]
+    if: >-
+      ${{ !cancelled() && needs.build-mips.result == 'success' &&
+          (inputs.mips_only || (needs.build.result == 'success' && needs.build-android.result == 'success')) }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
@@ -351,7 +361,7 @@ jobs:
     name: push ghcr.io image
     runs-on: ubuntu-latest
     needs: build
-    if: ${{ !inputs.dry_run }}
+    if: ${{ !inputs.dry_run && !inputs.mips_only }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4

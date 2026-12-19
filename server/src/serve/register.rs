@@ -1171,7 +1171,7 @@ async fn register_vhost(
                 // (kind, domain, locations, routeByHTTPUser, group) 归组轮询。
                 group: m.group.clone(),
                 group_key: m.group_key.clone(),
-                pool_epoch: std::sync::atomic::AtomicU64::new(0),
+                pool_epoch: portable_atomic::AtomicU64::new(0),
             })
         })
         .collect();

@@ -23,9 +23,9 @@
 //! 没配 `vnet_port` 就压根不会调用 [`run`]，一行业务代码都不多执行。
 //! 老配置文件一个字节都不用改。
 
+use portable_atomic::{AtomicU64, Ordering};
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 use anyhow::{Context, Result};

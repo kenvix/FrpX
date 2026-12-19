@@ -15,11 +15,12 @@
 //! 会话保持登录前闸门约束（yamux / QUIC 共用同一状态机）。工作连接**不**
 //! 替会话置位 —— 官方只在控制登录时 `markLoggedIn`。
 
+use portable_atomic::AtomicU64;
 use std::{
     collections::HashSet,
     net::SocketAddr,
     sync::{
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, Mutex, OnceLock,
     },
     time::Duration,

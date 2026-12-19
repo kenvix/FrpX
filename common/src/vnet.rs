@@ -987,7 +987,7 @@ pub fn wintun_adapter_name(pid: u32, sequence: u64, random: &str) -> String {
 /// 隧道（或直接失败），多个客户端就抢同一块网卡。这里改成 `nfrp-<pid>-
 /// <序号>-<随机>`：同进程多实例、不同进程、PID 复用都各不相同。
 pub fn new_wintun_adapter_name() -> String {
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use portable_atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
     wintun_adapter_name(std::process::id(), sequence, &crate::util::new_run_id())

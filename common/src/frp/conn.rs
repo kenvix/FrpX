@@ -18,12 +18,8 @@
 
 use super::stream::BoxStream;
 use anyhow::{anyhow, bail, Result};
-use std::{
-    future::Future,
-    sync::atomic::{AtomicU64, Ordering},
-    task::Poll,
-    time::Duration,
-};
+use portable_atomic::AtomicU64;
+use std::{future::Future, sync::atomic::Ordering, task::Poll, time::Duration};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::util::now_unix_secs;

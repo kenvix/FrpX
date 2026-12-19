@@ -9,12 +9,10 @@
 //! 健康状态是**进程级**的（跨重连保留）；本模块只维护状态并发布变化快照，
 //! 真正的控制消息由 `session` 在控制连接上发送（见 [`Monitor::subscribe`]）。
 
+use portable_atomic::AtomicU64;
 use std::{
     collections::HashMap,
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc,
-    },
+    sync::{atomic::Ordering, Arc},
     time::Duration,
 };
 
