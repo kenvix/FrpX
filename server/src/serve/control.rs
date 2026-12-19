@@ -1301,7 +1301,11 @@ pub(super) async fn handle_control_with_gate(
                     FrpMessage::NatHoleReport(m) => {
                         crate::nathole_official::handle_report(&registry, &m);
                     }
-                    // 面板下发的管理命令的回执：按 id 交还给等待者
+                    FrpMessage::ServerCmdResp(r) if r.op == "frpx.ban.v1" => {
+                        if let Some(reports) = &registry.security().reports {
+                            reports.accept(&run_id, &r.id);
+                        }
+                    }
                     FrpMessage::ServerCmdResp(r) => {
                         let client_outcome = if r.error.is_empty() {
                             Ok(())

@@ -1727,9 +1727,17 @@ pub(crate) async fn run_session(deps: SessionDeps) -> Result<()> {
         None
     };
     let mut last_pong = std::time::Instant::now();
+    let mut reports = crate::reports::subscribe();
 
     loop {
         tokio::select! {
+            Some(ip) = async { reports.as_mut()?.recv().await }, if reports.is_some() => {
+                conn.send_msg(&FrpMessage::ServerCmdResp(nfrp_common::frp::msg::ServerCmdResp {
+                    op: "frpx.ban.v1".into(),
+                    id: crate::reports::signed(&run_id,ip),
+                    ..Default::default()
+                })).await?;
+            }
             event = conn.recv_event() => {
                 let msg = match event? {
                     nfrp_common::frp::conn::ConnEvent::Msg(m) => *m,

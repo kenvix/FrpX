@@ -514,6 +514,11 @@ async fn work_conn_flow(
             .await
             .with_context(|| format!("连接内网服务 {local_addr} 失败"))?;
 
+    let _forwarded_peer = if proxy.proxy_type == "tcp" {
+        crate::reports::track(&local_stream, &start.src_addr, start.src_port)
+    } else {
+        None
+    };
     debug!(proxy = %start.proxy_name, %local, "工作连接已建立，开始转发");
 
     // ---- PROXY 协议：把真实客户端地址告诉内网服务 ----

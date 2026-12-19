@@ -111,7 +111,7 @@ docker build -t frpx .
 docker run -p 7000:7000 -p 18080:18080 --mount "type=bind,source=$PWD/frps.toml,target=/etc/nfrp/frps.toml,readonly" frpx
 ```
 
-如需与 Nginx 共用 IP 封禁名单，请参阅[共享封禁表配置](server/README.md#与-nginx-honeypot-共享封禁名单)。
+本地程序可通过 frpc [查询真实来源并上报封禁](docs/ban-reports.md)。如需与 Nginx 共用 IP 封禁名单，请参阅[共享封禁表配置](server/README.md#与-nginx-honeypot-共享封禁名单)。
 
 ## 许可证
 

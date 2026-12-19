@@ -18,6 +18,7 @@ pub mod guard;
 mod honeypot;
 #[cfg(unix)]
 mod nginx;
+mod reports;
 // Windows HTTP.sys 请求队列低层 FFI；由 serve::http_sys 桥接入 vhost、升级传输
 // 与纯 HTTP 管理监听（Round 26 起）。
 #[cfg(target_os = "windows")]

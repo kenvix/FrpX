@@ -64,6 +64,8 @@ frps 在目录内创建域名索引 `routes`、HTTP 套接字 `http.sock` 和控
 
 ## 与 Nginx HoneyPot 共享封禁名单
 
+如需从 frpc 接收封禁报告，请参阅[第三方封禁上报](../docs/ban-reports.md)。
+
 在服务端 TOML 文件的首个表头之前添加以下配置。
 
 ```toml

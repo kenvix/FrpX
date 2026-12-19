@@ -45,6 +45,7 @@ pub struct SecurityContext {
     pub auth: AuthSlot,
     /// 认证配置（决定心跳/工作连接要不要复核）。
     pub auth_cfg: ServerAuthConfig,
+    pub(crate) reports: Option<crate::reports::Reports>,
     honeypot: Option<crate::honeypot::Table>,
     acl: CompiledAcl,
     rbac: CompiledRbac,
@@ -99,6 +100,7 @@ impl Default for SecurityContext {
         Self {
             auth: Arc::new(RwLock::new(AuthProvider::default())),
             auth_cfg: ServerAuthConfig::default(),
+            reports: None,
             honeypot: None,
             acl: CompiledAcl::default(),
             rbac: CompiledRbac::default_unrestricted(),
@@ -173,6 +175,7 @@ impl SecurityContext {
         Ok(Self {
             auth: Arc::new(RwLock::new(auth)),
             auth_cfg,
+            reports: crate::reports::Reports::load(cfg.honeypot_enabled)?,
             honeypot: cfg
                 .honeypot_enabled
                 .then(|| crate::honeypot::Table::open(&cfg.honeypot_table))
@@ -274,6 +277,16 @@ impl SecurityContext {
     /// ① IP 白 / 黑名单。
     pub fn check_ip(&self, ip: IpAddr) -> Result<(), String> {
         self.acl.check(ip)?;
+        if self.reports.as_ref().is_some_and(|r| r.blocked(ip)) {
+            if self
+                .honeypot
+                .as_ref()
+                .is_some_and(|table| table.allowed(ip))
+            {
+                return Ok(());
+            }
+            return Err("IP blocked by FrpX".into());
+        }
         if self
             .honeypot
             .as_ref()

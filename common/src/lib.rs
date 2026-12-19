@@ -113,6 +113,7 @@ pub mod net_proxy;
 pub mod nlink;
 pub mod p2p;
 pub mod plugin;
+pub mod report_auth;
 // profiling 端点：模块本身永远编译（未启用/不支持的平台返回 501），
 // 只有真正采集时才需要 `pprof` 依赖。
 pub mod pprof_http;

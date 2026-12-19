@@ -66,6 +66,14 @@ impl Table {
     }
 
     pub(crate) fn blocked(&self, ip: IpAddr) -> bool {
+        self.matches(ip, false)
+    }
+
+    pub(crate) fn allowed(&self, ip: IpAddr) -> bool {
+        self.matches(ip, true)
+    }
+
+    fn matches(&self, ip: IpAddr, allow: bool) -> bool {
         let bytes = match ip {
             IpAddr::V4(v) => v.to_ipv6_mapped(),
             IpAddr::V6(v) => v,
@@ -92,7 +100,7 @@ impl Table {
                     let flags = self.word(row + 24);
                     let until = self.word(row + 20);
                     blocked = flags != 0
-                        && flags & 4 == 0
+                        && (flags & 4 != 0) == allow
                         && (until == 0
                             || SystemTime::now()
                                 .duration_since(UNIX_EPOCH)

@@ -58,7 +58,9 @@ def publish(tag, files, *, metadata=False):
                     "各平台的软件包构建完成后会依次发布到此处。" if tag == "v1.1.0"
                     else "新版 frps 控制台提供密码登录、实时流量图、客户端地图和代理管理。"
                     "管理 API 改用会话 Cookie，原有 HTTP Basic 调用需要更新。"
-                    if tag == "v1.2.0" else "各平台的软件包构建完成后会依次发布到此处。")
+                    if tag == "v1.2.0" else "frpc 支持通过 Unix 套接字或 Windows 命名管道查询来源地址和上报封禁。"
+                    "frps 可独立封禁，也可与 Nginx HoneyPot 共用封禁表。"
+                    if tag == "v1.3.0" else "各平台的软件包构建完成后会依次发布到此处。")
         for delay in (0, 1, 2, 4, 8):
             time.sleep(delay)
             existing = view()

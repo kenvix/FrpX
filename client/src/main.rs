@@ -33,6 +33,7 @@ mod cli;
 mod commands;
 mod dial;
 mod link;
+mod reports;
 #[cfg(windows)]
 mod service_cli;
 mod session;
@@ -453,6 +454,7 @@ async fn run_normal(cli: Cli) -> Result<()> {
         reapply_startup_filters(&mut cfg);
     }
 
+    reports::start()?;
     let cfg = Arc::new(cfg);
 
     // 热重载 / `/api/config` 的进程级管理状态：启动时的配置路径（reload 必须读
