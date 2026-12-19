@@ -280,7 +280,7 @@ unsafe fn parser_error(parser_ptr: *mut sys::yaml_parser_t) -> String {
         "unknown error".to_string()
     } else {
         // SAFETY: problem 是 libyaml 拥有的 NUL 结尾字符串。
-        unsafe { CStr::from_ptr(parser.problem) }
+        unsafe { CStr::from_ptr(parser.problem.cast::<c_char>()) }
             .to_string_lossy()
             .into_owned()
     };
