@@ -49,6 +49,8 @@ base64 = { workspace = true }
 bytes = { workspace = true }
 h2 = { workspace = true }
 http = { workspace = true }
+# static_file 官方 `MakeHTTPGzipHandler` 的 gzip 编码（复用已存在的 miniz_oxide）
+miniz_oxide = { workspace = true }
 # store 落盘用 JSON（与配置同一套 serde，不引入新依赖）
 serde = { workspace = true }
 clap = { workspace = true }

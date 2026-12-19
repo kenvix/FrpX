@@ -1079,6 +1079,44 @@ impl HttpSysQueue {
         self.send_entity_body(handle, request_id, flags, &mut chunks)
     }
 
+    /// Send the **final** response entity-body chunk in one call.
+    ///
+    /// Like [`Self::send_response_body`] but the entity-body call is made with
+    /// flags `0` (or `HTTP_SEND_RESPONSE_FLAG_DISCONNECT`) instead of
+    /// `MORE_DATA`, so HTTP.sys completes the response in this call. This
+    /// removes the separate empty [`Self::finish_response`] kernel call for
+    /// fixed-length keep-alive responses. `data` must be non-empty; for an
+    /// empty final write use [`Self::finish_response`] directly.
+    pub fn send_response_body_final(
+        &self,
+        request_id: u64,
+        data: &[u8],
+        disconnect: bool,
+    ) -> io::Result<()> {
+        if data.is_empty() {
+            return self.finish_response(request_id, disconnect);
+        }
+        let handle = self.queue_handle()?;
+        let len = u32::try_from(data.len())
+            .map_err(|_| invalid_input("response body chunk exceeds u32::MAX bytes"))?;
+        let chunk = HTTP_DATA_CHUNK {
+            DataChunkType: HttpDataChunkFromMemory,
+            Anonymous: HTTP_DATA_CHUNK_0 {
+                FromMemory: HTTP_DATA_CHUNK_0_0 {
+                    pBuffer: data.as_ptr() as *mut c_void,
+                    BufferLength: len,
+                },
+            },
+        };
+        let flags = if disconnect {
+            HTTP_SEND_RESPONSE_FLAG_DISCONNECT
+        } else {
+            0
+        };
+        let mut chunks = [chunk];
+        self.send_entity_body(handle, request_id, flags, &mut chunks)
+    }
+
     /// Finish a response previously started with `more_body = true`.
     ///
     /// Sends an empty `HttpSendResponseEntityBody` call with

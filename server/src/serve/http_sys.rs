@@ -496,6 +496,24 @@ fn ssl_cert_info() -> SslCertInfo {
     parse_ssl_cert_output(&String::from_utf8_lossy(&output.stdout))
 }
 
+/// 是否值得运行 `netsh http show sslcert`。
+///
+/// 只在可能有 HTTPS 前缀时探测：显式 https 列表（含错写进 http 列表里的
+/// https URL），或 `vhostHTTPSPort` 可能被自动接管（非 mux、非主监听端口）。
+/// 纯 HTTP 部署不再为一次 ~300ms 的 netsh 子进程买单。
+fn needs_ssl_cert_probe(
+    cfg: &ServerConfig,
+    bind_port: u16,
+    mux_https: bool,
+    parsed_has_https: bool,
+) -> bool {
+    parsed_has_https
+        || (!mux_https
+            && cfg
+                .vhost_https_port
+                .is_some_and(|port| port > 0 && port != bind_port))
+}
+
 /// 从 URL 前缀里取 host（IPv6 去方括号，去端口；`+` 原样返回）。
 fn url_prefix_host(raw: &str) -> Option<String> {
     let rest = raw
@@ -610,8 +628,6 @@ fn effective_groups(
 ) -> Vec<UrlGroup> {
     let mut parsed: Vec<(bool, u16, String)> = Vec::new();
     let mut explicit_https_ports: Vec<u16> = Vec::new();
-    let ssl = ssl_cert_info();
-    let bound_ssl_ports = &ssl.ports;
 
     let mut collect = |list: &[String], expected_https: bool, parsed: &mut Vec<_>| {
         for raw in list {
@@ -644,6 +660,22 @@ fn effective_groups(
     let explicit_http = !cfg.http_sys.http_url_prefixes.is_empty();
     let explicit_https = !cfg.http_sys.https_url_prefixes.is_empty();
     let bind_host = cfg.effective_proxy_bind_addr();
+
+    // 纯 HTTP offload 不需要证书绑定信息：`netsh http show sslcert` 每次要启动
+    // 一个子进程（本机实测 ~295ms，占了 HTTP.sys 启动耗时的大头）。只有真的
+    // 可能出现 HTTPS 前缀（显式 https 列表 / 可自动接管的 vhostHTTPSPort /
+    // 错写到 http 列表里的 https URL）才去探测。
+    let ssl = if needs_ssl_cert_probe(
+        cfg,
+        bind_port,
+        mux_https,
+        parsed.iter().any(|(https, _, _)| *https),
+    ) {
+        ssl_cert_info()
+    } else {
+        SslCertInfo::default()
+    };
+    let bound_ssl_ports = &ssl.ports;
 
     if !explicit_http && !mux_http {
         if let Some(port) = cfg.vhost_http_port.filter(|p| *p > 0) {
@@ -1405,12 +1437,14 @@ fn build_synthetic(req: &RawHttpRequest) -> Result<SyntheticRequest, String> {
             .iter()
             .any(|t| t.eq_ignore_ascii_case("upgrade"));
     let te_chunked = req
-        .header("transfer-encoding")
-        .map(|v| {
-            v.split(',')
+        .headers
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("transfer-encoding"))
+        .any(|(_, value)| {
+            value
+                .split(',')
                 .any(|t| t.trim().eq_ignore_ascii_case("chunked"))
-        })
-        .unwrap_or(false);
+        });
     let cl_orig = req
         .header("content-length")
         .and_then(|v| v.trim().parse::<u64>().ok());
@@ -1433,12 +1467,20 @@ fn build_synthetic(req: &RawHttpRequest) -> Result<SyntheticRequest, String> {
     let want_body = has_body || wants_upgrade || is_connect;
 
     let mut headers: Vec<(String, String)> = Vec::with_capacity(req.headers.len() + 3);
+    let mut te_values: Vec<String> = Vec::new();
     let mut saw_host = false;
     for (name, value) in &req.headers {
+        // 保留原始 Transfer-Encoding 值（所有同名头），让 handle_http 的
+        // Go 口径 framing 校验看到与 raw 路径相同的输入：`identity, chunked`
+        // / `chunked, gzip` / 两个 TE 头都应按官方返回 501，而不是被桥统一
+        // 改写成合法 `chunked` 后放行。缺 TE 的 HTTP/2 请求才用合成的 chunked。
+        if name.eq_ignore_ascii_case("transfer-encoding") {
+            te_values.push(value.clone());
+            continue;
+        }
         if name.eq_ignore_ascii_case("connection")
             || name.eq_ignore_ascii_case("expect")
             || name.eq_ignore_ascii_case("content-length")
-            || name.eq_ignore_ascii_case("transfer-encoding")
         {
             continue;
         }
@@ -1471,7 +1513,15 @@ fn build_synthetic(req: &RawHttpRequest) -> Result<SyntheticRequest, String> {
     match body_mode {
         BodyMode::None => {}
         BodyMode::Fixed(n) => headers.push(("Content-Length".to_string(), n.to_string())),
-        BodyMode::Chunked => headers.push(("Transfer-Encoding".to_string(), "chunked".to_string())),
+        BodyMode::Chunked => {
+            if te_values.is_empty() {
+                headers.push(("Transfer-Encoding".to_string(), "chunked".to_string()));
+            } else {
+                for te in te_values {
+                    headers.push(("Transfer-Encoding".to_string(), te));
+                }
+            }
+        }
     }
     if body_mode == BodyMode::None && cl_orig == Some(0) && !wants_upgrade {
         // 保留原始 `Content-Length: 0`（raw 路径也会转发它），避免上游对
@@ -1649,15 +1699,14 @@ async fn handle_request(
         }
     }
     // WS / HTTP Upgrade 仍在 `HttpSysVisitor::poll_read` 里消费头部；普通 vhost
-    // 请求走 `handle_http_prefilled`，把同一份头部字节直接放进 HttpIo 的预读
-    // 缓冲（省一次拷贝 + `HttpIo::new` 的 16 KiB 预留）。
-    let mut head_bytes = Some(synthetic.head.to_bytes());
+    // 请求走 `handle_http_preparsed`，直接把已构造好的 HeadParts 交给
+    // handle_http（不再序列化成字节、也不再 read_head 里重新 parse）。
     let needs_initial = is_ws || is_http_upgrade;
     let visitor = HttpSysVisitor::new(
         queue.clone(),
         req.request_id,
         if needs_initial {
-            head_bytes.take().unwrap_or_default()
+            synthetic.head.to_bytes()
         } else {
             Vec::new()
         },
@@ -1737,10 +1786,12 @@ async fn handle_request(
         return Ok(());
     }
 
-    let result = if let Some(prefill) = head_bytes.take() {
-        vhost::handle_http_prefilled(
+    let result = if needs_initial {
+        vhost::handle_http(visitor.clone(), req.peer, table, local_port, opts, registry).await
+    } else {
+        vhost::handle_http_preparsed(
             visitor.clone(),
-            prefill,
+            synthetic.head,
             req.peer,
             table,
             local_port,
@@ -1748,8 +1799,6 @@ async fn handle_request(
             registry,
         )
         .await
-    } else {
-        vhost::handle_http(visitor.clone(), req.peer, table, local_port, opts, registry).await
     };
     let failed = result.is_err();
     if let Err(e) = result {
@@ -1768,7 +1817,13 @@ enum ResponseState {
     /// 响应头尚未完整到达；`buf` 保存已收到的原始字节。
     Head { buf: Vec<u8> },
     /// 已把最终响应头发给 HTTP.sys，正在流式转发 body。
-    Streaming { disconnect: bool },
+    /// `remaining`：定长 `Content-Length` 响应还剩多少字节；最后一字节到达时
+    /// 用 `send_response_body_final` 在同一次 FFI 调用里完成响应，省掉单独的
+    /// `finish_response` 内核调用。
+    Streaming {
+        disconnect: bool,
+        remaining: Option<u64>,
+    },
     /// 101 OPAQUE 已发出，后续写入是裸字节。
     Upgraded,
     /// 响应已完整结束。
@@ -1902,7 +1957,7 @@ impl VisitorState {
             ResponseState::Upgraded => {
                 let _ = queue.finish_response(id, true);
             }
-            ResponseState::Streaming { disconnect } => {
+            ResponseState::Streaming { disconnect, .. } => {
                 let _ = queue.finish_response(id, *disconnect || force_disconnect);
             }
             ResponseState::Completed => {}
@@ -2315,10 +2370,27 @@ impl VisitorState {
                 self.response = ResponseState::Completed;
                 return Ok(());
             }
+            // 定长响应：跟踪剩余字节，最后一字节用 flags=0/DISCONNECT 的
+            // entity-body 调用直接结束响应（少一次空 finish_response FFI）。
+            let mut remaining = cl.map(|n| n as u64);
             if !buf.is_empty() {
+                let last = remaining
+                    .as_mut()
+                    .is_some_and(|rem| buf.len() as u64 >= *rem);
+                if last {
+                    queue.send_response_body_final(id, &buf, disconnect)?;
+                    self.response = ResponseState::Completed;
+                    return Ok(());
+                }
+                if let Some(rem) = remaining.as_mut() {
+                    *rem = rem.saturating_sub(buf.len() as u64);
+                }
                 queue.send_response_body(id, &buf, false)?;
             }
-            self.response = ResponseState::Streaming { disconnect };
+            self.response = ResponseState::Streaming {
+                disconnect,
+                remaining,
+            };
             return Ok(());
         }
     }
@@ -2348,13 +2420,32 @@ impl AsyncWrite for HttpSysVisitor {
                 }
                 Poll::Ready(Ok(data.len()))
             }
-            ResponseState::Streaming { .. } => {
-                if let Err(e) = state
-                    .queue
-                    .send_response_body(state.request_id, data, false)
-                {
+            ResponseState::Streaming {
+                disconnect,
+                remaining,
+            } => {
+                let disconnect = *disconnect;
+                let last = remaining
+                    .as_mut()
+                    .is_some_and(|rem| data.len() as u64 >= *rem);
+                let result = if last {
+                    state
+                        .queue
+                        .send_response_body_final(state.request_id, data, disconnect)
+                } else {
+                    if let Some(rem) = remaining.as_mut() {
+                        *rem = rem.saturating_sub(data.len() as u64);
+                    }
+                    state
+                        .queue
+                        .send_response_body(state.request_id, data, false)
+                };
+                if let Err(e) = result {
                     let err = state.fail(e);
                     return Poll::Ready(Err(err));
+                }
+                if last {
+                    state.response = ResponseState::Completed;
                 }
                 Poll::Ready(Ok(data.len()))
             }
@@ -2457,6 +2548,15 @@ mod tests {
         assert_eq!(req.head.get("expect"), None);
         assert_eq!(req.head.get("connection"), Some("keep-alive"));
         assert_eq!(req.head.get("x-test"), Some("a"));
+
+        // Round 29：原始 TE 值必须原样保留，让 handle_http 的 Go 口径校验
+        // 对 `identity, chunked` 等非唯一 chunked 形态返回 501（与 raw 一致）。
+        let weird = head_for("POST", "/x", &[("Transfer-Encoding", "identity, chunked")]);
+        assert_eq!(weird.body_mode, BodyMode::Chunked);
+        assert_eq!(
+            weird.head.get("transfer-encoding"),
+            Some("identity, chunked")
+        );
     }
 
     #[test]
@@ -2697,6 +2797,25 @@ mod tests {
         );
         assert_eq!(url_prefix_host("http://+:80/").as_deref(), Some("+"));
         assert_eq!(url_prefix_host("not-a-url"), None);
+    }
+
+    #[test]
+    fn ssl_probe_only_needed_when_https_is_possible() {
+        let mut cfg = ServerConfig::default();
+        // 纯 HTTP：不跑 netsh（本机每次 ~295ms）。
+        assert!(!needs_ssl_cert_probe(&cfg, 7000, false, false));
+        assert!(!needs_ssl_cert_probe(&cfg, 7000, true, false));
+        // 显式 https 前缀（解析后含 https）→ 必须探测。
+        assert!(needs_ssl_cert_probe(&cfg, 7000, false, true));
+        assert!(needs_ssl_cert_probe(&cfg, 7000, true, true));
+        // 自动 HTTPS 只在 vhostHTTPSPort 不是主端口且未被 mux 时才会走。
+        cfg.vhost_https_port = Some(443);
+        assert!(needs_ssl_cert_probe(&cfg, 7000, false, false));
+        assert!(!needs_ssl_cert_probe(&cfg, 7000, true, false));
+        cfg.vhost_https_port = Some(7000);
+        assert!(!needs_ssl_cert_probe(&cfg, 7000, false, false));
+        cfg.vhost_https_port = None;
+        assert!(!needs_ssl_cert_probe(&cfg, 7000, false, false));
     }
 
     #[test]

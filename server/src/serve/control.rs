@@ -508,7 +508,10 @@ pub(super) async fn handle_control_with_gate(
     if let Some(st) = &nlink_state {
         fresh_client.set_nlink(st.clone());
         if st.caps.contains(nfrp_common::nlink::CAP_BATCH_WORK) {
-            fresh_client.set_nlink_batch(rt.cfg.batch_work_conn);
+            fresh_client.set_nlink_batch(nfrp_common::nlink::effective_batch_work_conn(
+                rt.cfg.batch_work_conn,
+                st.batch_work_conn,
+            ));
         }
     }
 
@@ -941,7 +944,10 @@ pub(super) async fn handle_control_with_gate(
         client.set_nlink(st.clone());
         // 批量工作连接：只有客户端也协商了才生效。
         if st.caps.contains(nfrp_common::nlink::CAP_BATCH_WORK) {
-            client.set_nlink_batch(rt.cfg.batch_work_conn);
+            client.set_nlink_batch(nfrp_common::nlink::effective_batch_work_conn(
+                rt.cfg.batch_work_conn,
+                st.batch_work_conn,
+            ));
         }
     }
     if let Some(generation) = resume_token_generation {

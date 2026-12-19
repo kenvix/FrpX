@@ -207,6 +207,12 @@ pub struct NLinkState {
     /// 服务端专用：握手时从 preamble TLV 取出，交给续传校验。
     /// 客户端侧恒为 `None`（它持有的是**服务端下发**的令牌，不是自己带的）。
     pub resume_token: Option<String>,
+    /// 客户端在 preamble 里请求的批量工作连接条数（`None` = 旧客户端未填写）。
+    ///
+    /// 仅供服务端计算最终批量上限；客户端侧没有意义。最终生效值由
+    /// `nfrp_common::nlink::effective_batch_work_conn(server_cap, requested)`
+    /// 计算。
+    pub batch_work_conn: Option<usize>,
     /// 抢占式取走的扩展帧（`recv_msg` 顺手收进来的）。
     pub inbox: Vec<nlink::Frame>,
 }
@@ -219,6 +225,7 @@ impl NLinkState {
             trace,
             resume: false,
             resume_token: None,
+            batch_work_conn: None,
             inbox: Vec::new(),
         }
     }
@@ -1650,6 +1657,8 @@ struct NegotiatedNLink {
     session: nlink::ConnectionId,
     trace: nlink::TraceId,
     resume: bool,
+    /// 客户端 preamble TLV 请求的批量条数；旧客户端为 `None`。
+    batch_work_conn: Option<usize>,
     /// 客户端出示的一次性续传令牌（preamble TLV 带上来）。
     ///
     /// `None` 有两种可能：普通首连（本来就没有令牌），或 0.7.1 及更早的
@@ -1683,6 +1692,16 @@ fn negotiate_nlink(pre: Option<nlink::Preamble>, enabled: Option<u64>) -> Option
         .and_then(|v| <[u8; 16]>::try_from(v).ok())
         .map(nlink::TraceId::from_bytes)
         .unwrap_or_else(nlink::TraceId::random);
+    // 客户端请求的批量条数只在协商了 CAP_BATCH_WORK 时读取；旧客户端
+    // 不带这个 TLV → None → 服务端沿用自身配置（兼容既有行为）。
+    let batch_work_conn = if caps.contains(nlink::CAP_BATCH_WORK) {
+        pre.tlvs
+            .get(nlink::frame::TAG_BATCH_WORK_CONN)
+            .and_then(|v| v.get(..4))
+            .map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize)
+    } else {
+        None
+    };
     Some(NegotiatedNLink {
         ack: nlink::LoginAck {
             version: nlink::PROTOCOL_VERSION,
@@ -1694,6 +1713,7 @@ fn negotiate_nlink(pre: Option<nlink::Preamble>, enabled: Option<u64>) -> Option
         session: pre.session,
         trace,
         resume: pre.wants_resume(),
+        batch_work_conn,
         resume_token: pre
             .tlvs
             .get_str(nlink::frame::TAG_RESUME_TOKEN)
@@ -2413,6 +2433,7 @@ where
     if let Some(n) = negotiated {
         let mut st = NLinkState::new(n.caps, n.session, n.trace);
         st.resume = n.resume;
+        st.batch_work_conn = n.batch_work_conn;
         // 客户端出示的一次性续传令牌，服务端在续传判定时要校验并消费它
         st.resume_token = n.resume_token;
         conn.enable_nlink(st);

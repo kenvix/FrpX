@@ -215,6 +215,7 @@ async fn handle_nlink_frame(
     run_id: &Arc<String>,
     proxies: &registry::ProxyTable,
     health: &Arc<health::Monitor>,
+    p2p_route: &Option<Arc<p2p::P2PRoute>>,
 ) -> bool {
     use nfrp_common::nlink::frame::{
         FrameKind, TAG_CODE, TAG_COUNT, TAG_DETAIL, TAG_IDENTITY, TAG_OK, TAG_RESUME_TOKEN,
@@ -273,7 +274,7 @@ async fn handle_nlink_frame(
                     proxies.clone(),
                     health.clone(),
                     nlink::current(),
-                    None,
+                    p2p_route.clone(),
                 );
             }
         }
@@ -354,6 +355,16 @@ async fn handle_p2p_control(
 /// `with_preamble` 为 `false` 时走**标准模式**（连官方 frps 就是这条路径）。
 /// 拆成独立函数是为了让"带 preamble 失败 → 回退重试"这段逻辑清晰可见，
 /// 而不是在 `run_session` 里堆两层嵌套。
+/// 错误是否表示“服务端已经明确回包并拒绝登录”。
+///
+/// 只有 [`conn::LoginRejected`] 才算；dial 失败、DNS 未就绪、连接中途 EOF、
+/// 等待 LoginResp 超时等都属于瞬时错误。明确登录拒绝时重试标准模式也不会
+/// 改变结果，因此不做 NLink 自动回退。
+fn is_login_rejected_error(e: &anyhow::Error) -> bool {
+    e.chain()
+        .any(|cause| cause.downcast_ref::<conn::LoginRejected>().is_some())
+}
+
 async fn handshake_once(
     cfg: &ClientConfig,
     link: &ServerLink,
@@ -361,6 +372,7 @@ async fn handshake_once(
     nlink: &nlink::ClientNLink,
     with_preamble: bool,
     previous_run_id: Option<&str>,
+    preamble_sent: &std::sync::atomic::AtomicBool,
 ) -> Result<(FrpConn, String, bool, msg::NfrpCaps, Option<String>)> {
     let stream = link.connect().await?;
     // 私有能力只是**声明支持**，真正开不开看服务端回显 ——
@@ -387,6 +399,9 @@ async fn handshake_once(
     } else {
         None
     };
+    if pre.is_some() {
+        preamble_sent.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
     // 第五项是服务端回显的实际生效登录身份（OIDC 是 sub；官方 frps 不回显
     // 时为 None）。线上全名必须按它来，见 `ClientConfig::wire_user`。
     conn::client_handshake_with_run_id_user(
@@ -1136,6 +1151,9 @@ pub(crate) async fn run_session(deps: SessionDeps) -> Result<()> {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
+    // 本次握手是否真的写出了 preamble：`link.connect()` 阶段的失败（DNS /
+    // TCP / yamux 建链）根本还没发 preamble，不能据此把 NLink 标记为不兼容。
+    let preamble_sent = std::sync::atomic::AtomicBool::new(false);
     let handshake = async {
         match handshake_once(
             &cfg,
@@ -1144,6 +1162,7 @@ pub(crate) async fn run_session(deps: SessionDeps) -> Result<()> {
             &nlink,
             true,
             previous_login_run_id.as_deref(),
+            &preamble_sent,
         )
         .await
         {
@@ -1151,18 +1170,44 @@ pub(crate) async fn run_session(deps: SessionDeps) -> Result<()> {
             // 自动回退：对端不认 preamble 时（官方 frps 会把 `NFRPLNK1` 当成
             //   v1 消息头直接报错），立刻用标准模式重连一次。用户只会在日志里
             //   看到一行 warn，隧道照常工作。
+            //
+            // 只有“preamble 已真的发出、且不是服务端明确 LoginRejected”
+            // 才尝试标准模式回退：
+            // * `link.connect()` 阶段失败（DNS/TCP/yamux 建链）根本没发
+            //   preamble，直接返回错误让外层重连，NLink 保持可用；
+            // * `LoginRejected` 是服务端明确拒绝登录（token 错/插件拒绝/
+            //   满员等），重试标准模式只会重复一次注定失败的登录，也不该
+            //   把一次瞬时鉴权失败当成“对端不支持 NLink”。
+            // 只有标准模式重试成功后才 mark_fallback（限时 30s）：这说明
+            // 标准握手本身没问题、失败很可能确实来自对端不认 preamble；
+            // 若标准模式也失败（网络抖动 / 服务端暂时不可用 / 鉴权问题），
+            // 不标记回退，下一次重连仍会尝试 preamble。
             Err(e) if nlink.want_preamble() => {
-                warn!("NLink 握手未成功（对端可能不支持扩展层），自动回退标准模式：{e:#}");
-                nlink.mark_fallback();
-                handshake_once(
-                    &cfg,
-                    &link,
-                    &cred,
-                    &nlink,
-                    false,
-                    previous_login_run_id.as_deref(),
-                )
-                .await
+                let preamble_was_sent = preamble_sent.load(std::sync::atomic::Ordering::Relaxed);
+                if !preamble_was_sent || is_login_rejected_error(&e) {
+                    Err(e)
+                } else {
+                    warn!(
+                        "NLink 握手未成功（对端可能不支持扩展层或暂时不可用），\
+                         本次尝试回退标准模式：{e:#}"
+                    );
+                    let standard = handshake_once(
+                        &cfg,
+                        &link,
+                        &cred,
+                        &nlink,
+                        false,
+                        previous_login_run_id.as_deref(),
+                        &preamble_sent,
+                    )
+                    .await;
+                    if standard.is_ok() {
+                        // 标准模式成功 ⇒ 大概率是对端不认 preamble。只做限时
+                        // 回退，避免一次瞬时握手失败把 NLink 永久关掉。
+                        nlink.mark_fallback();
+                    }
+                    standard
+                }
             }
             Err(e) => Err(e),
         }
@@ -1180,11 +1225,20 @@ pub(crate) async fn run_session(deps: SessionDeps) -> Result<()> {
     // 客户端自报的 `Login.user`。后续注册 / 解析 `{user}.{name}` 全名必须用
     // 服务端实际生效的身份，否则 OIDC 空 cfg.user 时客户端把回显的
     // `{sub}.{name}` 当成"已删除代理"。
-    // 服务端未回显（官方 frps / 旧版 NFRP）时不要清掉启动时从 OIDC token
-    // 预读的 sub：客户端按 sub 发全名，官方 frps 原样回显，仍然自洽；
-    // 若没有预读值则继续回退配置里的 `user`。
+    //
+    // 三种服务端回执：
+    // * **当前 NFRP**：回显 `user`（OIDC 是 sub），按回显更新；
+    // * **旧版 NFRP**：没回显 `user`，但回显了 `_nfrp` 能力（如 work_conn_cred）
+    //   —— 它仍按 `{sub}.` 命名空间处理，保留启动时预读的 sub；
+    // * **官方 frps**：既没有 `user` 也没有 `_nfrp`。官方 frpc 只按自己配置的
+    //   顶层 user 拼/剥线上名（常为空 ⇒ `echo`），且不认 `LoginResp.user`。
+    //   这里必须清掉预读的 sub、回退配置 `user`，否则连官方 frps 时 NFRP 会
+    //   注册 `{sub}.echo`，与官方 frpc / visitor 的 `echo` 对不上（OS-NC 的
+    //   stcp / xtcp 访客等混用场景会找不到隧道）。
     if let Some(user) = effective_user {
         cfg.set_effective_user(Some(user));
+    } else if !caps.any() {
+        cfg.set_effective_user(None);
     }
     link.udp_binary
         .store(udp_binary, std::sync::atomic::Ordering::Relaxed);
@@ -1212,8 +1266,10 @@ pub(crate) async fn run_session(deps: SessionDeps) -> Result<()> {
         }
         None => {
             if nlink.want_preamble() {
-                // preamble 发出去了但服务端没回显：按标准模式跑，本次进程不再尝试。
-                warn!("服务端未回显 NLink 能力，按标准模式运行");
+                // preamble 发出去了但服务端没回显：本次按标准模式跑；回退是
+                // 限时的，到期后的新连接会重新尝试 preamble（服务端升级 /
+                // 改配置开启 NLink 后无需重启客户端）。
+                warn!("服务端未回显 NLink 能力，本次按标准模式运行（稍后会重新尝试 NLink）");
                 nlink.mark_fallback();
             }
         }
@@ -1452,7 +1508,9 @@ pub(crate) async fn run_session(deps: SessionDeps) -> Result<()> {
             nfrp_common::frp::conn::ConnEvent::NLink(f) => {
                 // 注册窗口期内就可能收到身份令牌 / 续传回执，必须立刻处理：
                 // 令牌丢了会导致之后每一条工作连接都被服务端拒绝。
-                resumed |= handle_nlink_frame(&f, &nlink, &link, &run_id, &proxies, &health).await;
+                resumed |=
+                    handle_nlink_frame(&f, &nlink, &link, &run_id, &proxies, &health, &p2p_route)
+                        .await;
                 reply_deadline = Some(tokio::time::Instant::now() + reply_timeout);
                 continue;
             }
@@ -1503,7 +1561,11 @@ pub(crate) async fn run_session(deps: SessionDeps) -> Result<()> {
                     proxies.clone(),
                     health.clone(),
                     nlink.clone(),
-                    None,
+                    // 官方 frps 在登录后（注册窗口内）就会先要一条 work conn 放进
+                    // 自己的池子，随后 xtcp 的 NatHole 信令可能选中的正是它。
+                    // 这里必须带上 p2p 上下文，否则这条工作连接收到 `NatHoleSid`
+                    // 时会走普通中继分支、把 SID 帧当业务数据转发给内网服务。
+                    p2p_route.clone(),
                 );
             }
             Some(FrpMessage::ServerCmd(cmd)) => {
@@ -1681,8 +1743,10 @@ pub(crate) async fn run_session(deps: SessionDeps) -> Result<()> {
                         break;
                     }
                     nfrp_common::frp::conn::ConnEvent::NLink(f) => {
-                        let _ =
-                            handle_nlink_frame(&f, &nlink, &link, &run_id, &proxies, &health).await;
+                        let _ = handle_nlink_frame(
+                            &f, &nlink, &link, &run_id, &proxies, &health, &p2p_route,
+                        )
+                        .await;
                         continue;
                     }
                 };
@@ -2047,6 +2111,172 @@ mod tests {
             )
             .await
         );
+    }
+
+    /// Round 29：注册窗口内（`NewProxyResp` 尚未到达）收到的 `ReqWorkConn`
+    /// 所创建的工作连接必须带上当前会话的 `p2p_route`。
+    ///
+    /// 官方 frps 登录后马上就向客户端要一条工作连接放进自己的池子（早于
+    /// `NewProxyResp`）。如果这条连接随后被 xtcp 的 `NatHoleSid` 选中，而它
+    /// 在生成时 `p2p_route == None`，客户端会把它当成普通中继：把 SID 帧写进
+    /// 内网服务，也永远不会回 `NatHoleClient`。官方 frps + NFRP provider 的
+    /// `ONN` 混合互操作实测 3/3 卡死（10 秒超时，随后回退中继失败）。
+    #[tokio::test]
+    #[allow(clippy::field_reassign_with_default)]
+    async fn req_work_conn_during_registration_keeps_p2p_route_for_nathole() {
+        use nfrp_common::frp::conn::{ConnEvent, FrpConn};
+        use nfrp_common::frp::msg::{NatHoleSid, StartWorkConn};
+        use tokio::net::{TcpListener, UdpSocket};
+
+        const SID: &str = "r29-registration-nathole-sid";
+
+        /// 最小 STUN Binding Response：XOR-MAPPED-ADDRESS = `mapped`。
+        fn xor_mapped_response(txn: &[u8; 12], mapped: std::net::SocketAddr) -> Vec<u8> {
+            const MAGIC_COOKIE: u32 = 0x2112_A442;
+            let c = MAGIC_COOKIE.to_be_bytes();
+            let mut attr = vec![0x00u8, if mapped.is_ipv4() { 0x01 } else { 0x02 }];
+            let enc_port = mapped.port() ^ ((MAGIC_COOKIE >> 16) as u16);
+            attr.extend_from_slice(&enc_port.to_be_bytes());
+            match mapped.ip() {
+                std::net::IpAddr::V4(ip) => {
+                    let mut oct = ip.octets();
+                    for i in 0..4 {
+                        oct[i] ^= c[i];
+                    }
+                    attr.extend_from_slice(&oct);
+                }
+                std::net::IpAddr::V6(ip) => {
+                    let mut oct = ip.octets();
+                    for i in 0..4 {
+                        oct[i] ^= c[i];
+                    }
+                    for i in 0..12 {
+                        oct[4 + i] ^= txn[i];
+                    }
+                    attr.extend_from_slice(&oct);
+                }
+            }
+            let mut resp = Vec::new();
+            resp.extend_from_slice(&0x0101u16.to_be_bytes());
+            resp.extend_from_slice(&((attr.len() + 4) as u16).to_be_bytes());
+            resp.extend_from_slice(&MAGIC_COOKIE.to_be_bytes());
+            resp.extend_from_slice(txn);
+            resp.extend_from_slice(&0x0020u16.to_be_bytes());
+            resp.extend_from_slice(&(attr.len() as u16).to_be_bytes());
+            resp.extend_from_slice(&attr);
+            resp
+        }
+
+        // 官方 NatHole Prepare 会先做 STUN；没有它 official_provider 会在
+        // 发 NatHoleClient 之前就退出去打日志，测不到工作连接路由。
+        let stun = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let stun_port = stun.local_addr().unwrap().port();
+        let stun_task = tokio::spawn(async move {
+            let mut buf = [0u8; 1500];
+            while let Ok((n, peer)) = stun.recv_from(&mut buf).await {
+                if n >= 20 {
+                    let mut txn = [0u8; 12];
+                    txn.copy_from_slice(&buf[8..20]);
+                    let _ = stun.send_to(&xor_mapped_response(&txn, peer), peer).await;
+                }
+            }
+        });
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (got_tx, got_rx) = tokio::sync::oneshot::channel::<String>();
+        let server = tokio::spawn(async move {
+            let mut ctrl =
+                accept_control_with_nlink(&listener, "run-r29-nathole-registration", false, &[])
+                    .await;
+            // 只等 NewProxy 发出；故意先不回 NewProxyResp，让客户端停在注册窗口内。
+            loop {
+                match ctrl.recv_event().await.expect("读控制连接") {
+                    ConnEvent::Msg(m) if matches!(&*m, FrpMessage::NewProxy(_)) => break,
+                    ConnEvent::Msg(_) | ConnEvent::NLink(_) => {}
+                    ConnEvent::Closed => panic!("控制连接提前关闭"),
+                }
+            }
+            // 官方 frps 的 pool_count 行为：注册窗口内就发 ReqWorkConn。
+            ctrl.send_msg(&FrpMessage::ReqWorkConn)
+                .await
+                .expect("发送 ReqWorkConn");
+            let (raw, _) = listener.accept().await.expect("应收到客户端工作连接");
+            let mut work = FrpConn::new(Box::pin(raw), WireVersion::V1);
+            let first = work
+                .recv_msg()
+                .await
+                .expect("读 NewWorkConn")
+                .expect("工作连接提前关闭");
+            assert!(
+                matches!(first, FrpMessage::NewWorkConn(_)),
+                "首帧应为 NewWorkConn"
+            );
+            work.send_msg(&FrpMessage::StartWorkConn(StartWorkConn {
+                proxy_name: "xtcp-echo".into(),
+                ..Default::default()
+            }))
+            .await
+            .expect("发送 StartWorkConn");
+            work.send_msg(&FrpMessage::NatHoleSid(NatHoleSid {
+                sid: SID.into(),
+                ..Default::default()
+            }))
+            .await
+            .expect("发送 NatHoleSid");
+            work.shutdown().await.expect("优雅关闭工作连接");
+            // 客户端必须把 SID 交给 official_provider 并发回 NatHoleClient（走
+            // 控制连接）；若是 None route 会去连内网服务、这里永远等不到。
+            let got = tokio::time::timeout(Duration::from_secs(15), async {
+                loop {
+                    match ctrl.recv_event().await.expect("读控制连接") {
+                        ConnEvent::Msg(m) => {
+                            if let FrpMessage::NatHoleClient(m) = *m {
+                                return m.sid;
+                            }
+                        }
+                        ConnEvent::NLink(_) => {}
+                        ConnEvent::Closed => panic!("控制连接提前关闭"),
+                    }
+                }
+            })
+            .await
+            .expect("注册窗口内 ReqWorkConn 的工作连接必须识别 NatHoleSid 并回 NatHoleClient");
+            let _ = got_tx.send(got);
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        });
+
+        let mut cfg = ClientConfig::default();
+        cfg.server_addr = "127.0.0.1".into();
+        cfg.server_port = i64::from(port);
+        cfg.tls_enable = false;
+        cfg.tcp_mux = false;
+        cfg.pool_count = 0;
+        cfg.heartbeat_interval = 3600;
+        cfg.heartbeat_timeout = 7200;
+        cfg.nlink.enable = true;
+        cfg.nlink.resume = true;
+        cfg.p2p_enable = true;
+        cfg.nat_hole_stun_server = format!("127.0.0.1:{stun_port}");
+        cfg.proxies.push(ProxyConfig {
+            name: "xtcp-echo".into(),
+            proxy_type: "xtcp".into(),
+            secret_key: "sk".into(),
+            local_addr: "127.0.0.1:1".into(),
+            ..Default::default()
+        });
+
+        let session = spawn_session_with_timeouts(Arc::new(cfg), RegisterTimeouts::default());
+        let sid = tokio::time::timeout(TEST_WAIT, got_rx)
+            .await
+            .expect("等待 NatHoleClient 超时")
+            .expect("假服务端任务丢失");
+        assert_eq!(sid, SID, "provider 必须回传收到的那条 NatHoleSid");
+        session.abort();
+        let _ = session.await;
+        server.abort();
+        let _ = server.await;
+        stun_task.abort();
     }
 
     // -----------------------------------------------------------------------
@@ -5147,8 +5377,9 @@ mod tests {
         })
     }
 
-    /// 假服务端回一条成功的 LoginResp（含 NLink ack）。
-    async fn send_oidc_login_resp<S>(socket: &mut S)
+    /// 假服务端回一条成功的 LoginResp（含 NLink ack）；`nfrp` 模拟 NFRP 服务端
+    /// 回显的 `_nfrp` 能力（官方 frps 为 `None`）。
+    async fn send_oidc_login_resp<S>(socket: &mut S, nfrp: Option<nfrp_common::frp::msg::NfrpCaps>)
     where
         S: tokio::io::AsyncWrite + Unpin,
     {
@@ -5159,6 +5390,7 @@ mod tests {
         let resp = nfrp_common::frp::msg::LoginResp {
             version: nfrp_common::frp::FRP_WIRE_VERSION.to_string(),
             run_id: "run-oidc-slow-idp".to_string(),
+            nfrp,
             #[cfg(feature = "nlink")]
             nlink: Some(nfrp_common::nlink::LoginAck {
                 version: nfrp_common::nlink::PROTOCOL_VERSION,
@@ -5179,6 +5411,14 @@ mod tests {
     async fn spawn_oidc_login_server(
         reply_login: bool,
     ) -> (u16, tokio::sync::oneshot::Receiver<SeenOidcLogin>) {
+        spawn_oidc_login_server_with_nfrp(reply_login, None).await
+    }
+
+    /// 同 [`spawn_oidc_login_server`]，但可指定 LoginResp 里回显的 `_nfrp` 能力。
+    async fn spawn_oidc_login_server_with_nfrp(
+        reply_login: bool,
+        nfrp: Option<nfrp_common::frp::msg::NfrpCaps>,
+    ) -> (u16, tokio::sync::oneshot::Receiver<SeenOidcLogin>) {
         use tokio::io::AsyncReadExt;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -5192,7 +5432,7 @@ mod tests {
             };
             let _ = tx.send(seen);
             if reply_login {
-                send_oidc_login_resp(&mut socket).await;
+                send_oidc_login_resp(&mut socket, nfrp).await;
             }
             // 保持连接直到客户端关闭（成功用例由测试 abort；超时用例由客户端 drop）。
             let mut tmp = [0u8; 1024];
@@ -5248,7 +5488,7 @@ mod tests {
             };
             let _ = tx.send(seen);
             if reply_login {
-                send_oidc_login_resp(&mut ctrl).await;
+                send_oidc_login_resp(&mut ctrl, None).await;
             }
             // 保持控制流直到客户端关闭，避免客户端在 LoginResp 之后立刻看到 EOF。
             let mut tmp = [0u8; 1024];
@@ -5476,6 +5716,81 @@ mod tests {
                 reqs[1].body
             );
         }
+        session.abort();
+        let _ = session.await;
+    }
+
+    /// Round 29（OS-NC 混用 wire-name）：官方 frps 既没有 `LoginResp.user` 也没有
+    /// `_nfrp` 回显；官方 frpc 只按配置的顶层 `user` 拼/剥线上名。客户端启动时
+    /// 从 OIDC token 预读的 sub 只适用于 NFRP 服务端的 `{sub}.` 命名空间 ——
+    /// 连官方 frps 时必须回退配置 user，否则 provider 注册 `{sub}.echo`、官方
+    /// visitor 访问 `echo` 会找不到隧道（stcp/xtcp 互操作失败）。
+    #[tokio::test]
+    #[allow(clippy::field_reassign_with_default)]
+    async fn oidc_official_frps_falls_back_to_config_user_for_wire_names() {
+        let (idp_base, _seen_idp) = spawn_slow_idp(vec![SlowIdpStep {
+            status: 200,
+            delay: Duration::ZERO,
+        }])
+        .await;
+        let (port, login_rx) = spawn_oidc_login_server(true).await;
+        let cfg = oidc_session_cfg(port, &idp_base);
+        // 模拟 main.rs 启动时从 OIDC token 预读的 sub。
+        cfg.set_effective_user(Some("pre-read-sub".into()));
+        let token_source = TokenSource::new(cfg.auth.oidc.clone()).expect("TokenSource");
+        let (session, logged_in_once) = spawn_oidc_session(cfg.clone(), token_source);
+
+        let _login = tokio::time::timeout(Duration::from_secs(5), login_rx)
+            .await
+            .expect("假官方 frps 应收到 Login")
+            .expect("假服务端记录通道");
+        assert!(
+            wait_logged_in(&logged_in_once, Duration::from_secs(3)).await,
+            "官方 frps 风格 LoginResp 应能完成登录"
+        );
+        assert_eq!(
+            cfg.wire_user(),
+            "alice",
+            "官方 frps 不回显 user / _nfrp：线上名前缀必须回退配置 user（官方 frpc 语义），\
+             不能沿用预读 sub"
+        );
+        session.abort();
+        let _ = session.await;
+    }
+
+    /// 旧版 NFRP 服务端：没有 `LoginResp.user` 但回显了 `_nfrp` 能力 —— 它仍按
+    /// `{sub}.` 命名空间处理，客户端必须保留预读的 sub（不能回退配置 user）。
+    #[tokio::test]
+    #[allow(clippy::field_reassign_with_default)]
+    async fn oidc_old_nfrp_server_without_user_echo_keeps_preread_sub() {
+        let (idp_base, _seen_idp) = spawn_slow_idp(vec![SlowIdpStep {
+            status: 200,
+            delay: Duration::ZERO,
+        }])
+        .await;
+        let caps = nfrp_common::frp::msg::NfrpCaps {
+            work_conn_cred: true,
+            ..Default::default()
+        };
+        let (port, login_rx) = spawn_oidc_login_server_with_nfrp(true, Some(caps)).await;
+        let cfg = oidc_session_cfg(port, &idp_base);
+        cfg.set_effective_user(Some("pre-read-sub".into()));
+        let token_source = TokenSource::new(cfg.auth.oidc.clone()).expect("TokenSource");
+        let (session, logged_in_once) = spawn_oidc_session(cfg.clone(), token_source);
+
+        let _login = tokio::time::timeout(Duration::from_secs(5), login_rx)
+            .await
+            .expect("假旧版 NFRP 服务端应收到 Login")
+            .expect("假服务端记录通道");
+        assert!(
+            wait_logged_in(&logged_in_once, Duration::from_secs(3)).await,
+            "旧版 NFRP 风格 LoginResp 应能完成登录"
+        );
+        assert_eq!(
+            cfg.wire_user(),
+            "pre-read-sub",
+            "回显了 _nfrp 的旧版 NFRP 服务端仍按 sub 命名空间：必须保留预读 sub"
+        );
         session.abort();
         let _ = session.await;
     }
@@ -6525,5 +6840,21 @@ mod tests {
             display_remote_addr("127.0.0.1", "udp", "127.0.0.1:44593/udp"),
             "127.0.0.1:44593/udp"
         );
+    }
+
+    /// NLink 自动回退的判据：服务端明确 `LoginRejected`（token/插件/满员）
+    /// 时不再重复标准登录，也不把瞬时错误标记成“对端不支持”。
+    #[test]
+    fn nlink_回退判据_明确登录拒绝与瞬时错误分开() {
+        let rejected = anyhow::Error::new(conn::LoginRejected {
+            message: "token mismatch".into(),
+        });
+        assert!(is_login_rejected_error(&rejected));
+        assert!(is_login_rejected_error(&rejected.context("登录失败")));
+
+        let transient = anyhow!("服务端在 LoginResp 之前断开连接");
+        assert!(!is_login_rejected_error(&transient));
+        let timeout = anyhow!("等待登录应答超时（10 秒）：服务端未回 LoginResp");
+        assert!(!is_login_rejected_error(&timeout));
     }
 }

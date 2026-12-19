@@ -62,7 +62,7 @@ cargo install nfrp-server nfrp-client
 ```toml
 # 或者：只把协议 / 配置 / 加密当库用
 [dependencies]
-nfrp-common = "0.6"
+nfrp-common = "0.7"
 ```
 
 | crate | 用途 | 链接 |
@@ -197,7 +197,7 @@ httpsUrlPrefixes = ["https://+:443/"] # 可选；需要已有 HTTP.sys SSL 证�
 - 面板可直接增删代理、踢掉客户端，无需改配置重启
 - Dashboard API v2（`/api/v2/*`）：统一错误信封 + 分页 + 稳定排序；v1 接口行为不变
 - 客户端本地 Web UI / API（`[webServer] port = 7400`）：查看隧道 / 连接 / 流量，并可增删代理
-- CPU profile：`pprofEnable = true` 后，服务端面板与客户端本地 Web 都提供 Go 兼容的 `/debug/pprof/*` 端点：`profile` 默认 **30 秒**、无 60 秒上限；64 位 Unix x86_64/aarch64 原生采样，其他平台（含 Windows）返回结构合法的合成 pprof（200）；`trace` 明确 501；`heap` / `allocs` / `goroutine` / `block` / `mutex` / `threadcreate` 返回合法合成 pprof。`webServer` 的 pprof 匿名免鉴权，`metricsServer` 的 pprof 需其 Basic Auth。
+- CPU profile：`pprofEnable = true` 后，服务端面板与客户端本地 Web 都提供 Go 兼容的 `/debug/pprof/*` 端点：`profile` 默认 **30 秒**；正数等待最多 300 秒，Go 风格 `int64` duration 溢出立即返回。64 位 Unix x86_64/aarch64 原生采样，其他平台（含 Windows）返回结构合法的合成 pprof（200）；`trace` 返回结构合法的合成 Go 1.26 execution trace v2（200，`go tool trace` 可打开）；`heap` / `allocs` / `goroutine` / `block` / `mutex` / `threadcreate` 返回合法合成 pprof。长等待 pprof 请求共用独立的 16 槽闸门，满时回 503。`webServer` 的 pprof 匿名免鉴权，`metricsServer` 的 pprof 需其 Basic Auth。
 - SSH 隧道网关（`sshTunnelGateway`）：服务端内嵌 SSH 服务器，OpenSSH 的
   `ssh -R` 可直接注册 `tcp` / `http` / `https` / `tcpmux` / `stcp` 代理，
   数据面复用普通工作连接；`authorizedKeysFile` 非空时只接受文件内公钥，
@@ -239,7 +239,9 @@ NLink 就是在标准 frp 线协议之上叠的一层扩展，两条铁律贯穿
 enable = true
 quic_listen = "0.0.0.0:7000"   # 留空 = 不开 QUIC
 resume_ttl = 30
+```
 
+```toml
 # frpc.toml
 [nlink]
 enable = true
@@ -264,7 +266,7 @@ quic = true
 
 ### 工程质量
 
-2717 个自动化测试，含真实 QUIC 栈握手、端到端集成、官方抓包密文解密回归；
+2809 个自动化测试，含真实 QUIC 栈握手、端到端集成、官方抓包密文解密回归；
 `cargo audit` 0 条漏洞、1 条允许的 unmaintained 警告（chrono 0.4.45，上游无修复
 版本，详见 QUALITY.md）；CI 发布产物附 `SHA256SUMS`、CycloneDX SBOM 和逐文件的
 cosign keyless `.bundle` 签名（可选的 `release.py` Ed25519 签名为手动/遗留路径）。
@@ -451,13 +453,29 @@ Round 28 补齐了 HTTP、管理 API、配置数字、OIDC、VirtualNet 与插�
 
 - **明文 HTTP/2（h2c）**：raw vhost 监听器（以及主端口上的 raw HTTP vhost mux）支持 prior-knowledge `PRI * HTTP/2.0...`，与 HTTP/1.1 共用端口。限制沿用 Go HTTP/2 默认值：250 条并发流、64 KiB 头部列表、10 秒握手。`Upgrade: h2c` 未实现（与官方一致）；h2 `CONNECT` 与 RFC 8441 WebSocket 是 NFrp 超集（官方 frps 分别回 500 / PROTOCOL_ERROR）。HTTP.sys 只支持 TLS 上的 HTTP/2，且 Windows 默认接管 `vhostHTTPPort`；需要 h2c 请设 `[httpSys] enable = false` 或使用 raw 端口。
 - **HTTP.sys**：`https://` 前缀先终止 TLS，因此只匹配 `wss` / `http-upgrade-tls`；明文 `websocket` / `http-upgrade` 只匹配 `http://` 前缀。完整读完的定长与 chunked POST/PUT 现在可以保持 keep-alive；非法上游响应头/分帧 fail closed；无 body 且无 `Content-Length` 的 POST 仍由 HTTP.sys 回 411（请发 `Content-Length: 0`）。自动 HTTPS 接管要求 SSL 绑定覆盖所有推导前缀 host。Ctrl+C 对在途 raw TCP/vhost 与 HTTP.sys 请求最多排空 5 秒（best-effort；官方 frp 不排空）；yamux 的关闭竞态仍未解决。
-- **vhost HTTP 对齐**：`X-Forwarded-For` 追加对端地址；`X-Forwarded-Host` / `X-Forwarded-Proto` 用原始 Host/scheme 覆盖；删除 `Forwarded`；`X-Real-IP` 仅在客户端自带时转发（不再自动添加）。`hostHeaderRewrite` 在取完 `X-Forwarded-Host` 后才改 `Host`。`OPTIONS *` 在路由/鉴权之前回 200。401/407 使用 realm `Restricted`、与 Go 一致的文本 body，并可复用 keep-alive。自动 gzip 协商/解压遵循 Go（HEAD/Range 不自动加 `Accept-Encoding`）；响应状态行版本归一到请求的 HTTP/1.0 或 1.1；响应 CL+TE 被接受（以 TE 为准并删 CL）、相同重复 CL 合并、204/304 抑制 CL；请求侧 CL+TE 仍严格校验。
-- **pprof 与静态资源**：`/debug/pprof/profile` 默认 30 秒、无 60 秒上限。`profile` 在 64 位 Unix x86_64/aarch64 使用原生采样，其他平台（含 Windows）返回结构合法的合成 pprof（200）；`trace` 诚实回 501。`heap` / `allocs` / `goroutine` / `block` / `mutex` / `threadcreate` 返回合法合成 pprof。`webServer` 的 pprof 匿名可访问；`metricsServer` 的 pprof 需要其 Basic Auth。服务端与客户端 `webServer` 的 `assetsDir` 采用官方布局（`/` → 301 `/static/`，静态文件位于 `/static/*`），仅接受 GET（HEAD 回 405），并防目录穿越/符号链接；不存在为 404。
+- **vhost HTTP 对齐**：`X-Forwarded-For` 追加对端地址；`X-Forwarded-Host` / `X-Forwarded-Proto` 用原始 Host/scheme 覆盖；删除 `Forwarded`；`X-Real-IP` 仅在客户端自带时转发（不再自动添加）。`hostHeaderRewrite` 在取完 `X-Forwarded-Host` 后才改 `Host`。`OPTIONS *` 在路由/鉴权之前回 200。401/407 使用 realm `Restricted`、与 Go 一致的文本 body，并可复用 keep-alive。自动 gzip 协商/解压遵循 Go（HEAD/Range 不自动加 `Accept-Encoding`）；响应状态行版本归一到请求的 HTTP/1.0 或 1.1；响应 CL+TE 被接受（以 TE 为准并删 CL）、相同重复 CL 合并、204/304 抑制 CL。Round 29 起请求 CL+TE 与相同重复 CL 会被接受并归一（以 TE 为准 / 重复 CL 合并），非 chunked TE 回 501（详见下方）。
+- **pprof 与静态资源**：`/debug/pprof/profile` 默认 30 秒；正数等待上限 300 秒，Go `int64` duration 溢出立即返回；长等待另有 16 槽独立闸门，满时回 503。`profile` 在 64 位 Unix x86_64/aarch64 使用原生采样，其他平台（含 Windows）返回结构合法的合成 pprof（200）；`trace` 返回结构合法的合成 Go 1.26 execution trace v2（200，`go tool trace` 可打开）。`heap` / `allocs` / `goroutine` / `block` / `mutex` / `threadcreate` 返回合法合成 pprof。`webServer` 的 pprof 匿名可访问；`metricsServer` 的 pprof 需要其 Basic Auth。服务端与客户端 `webServer` 的 `assetsDir` 采用官方布局（`/` → 301 `/static/`，静态文件位于 `/static/*`），仅接受 GET（HEAD 回 405），并防目录穿越/符号链接；不存在为 404。
 - **客户端管理 API 与 CLI**：`GET /api/status` 默认返回官方 `{proxyType: [...]}` map；NFrp 富状态通过 `?format=nfrp` 获取。浏览器来源的写操作仍要求回环 `Origin` 和 `X-Nfrp-Client: 1`；无浏览器头的 Basic Auth 官方 CLI/SDK 可省略该头。`status` / `stop` / `reload` 的 `--api-timeout` 接受 Go duration。用法错误退出码为 1，`--help` / `-v` 为 0；`nfrp-client nathole` 打印 help 并退出 0。本地 Web 并发连接 128、整请求读取超时 10 秒。`[store]` 文件改为官方 frpc JSON（`proxies` + `visitors`，camelCase `localIP` / `localPort`），迁移/重写前生成 `.bak`；支持 `/api/store/proxies*` 与 `/api/store/visitors*`。
 - **配置数字**：Go `int64` 字段在解析/verify 阶段接受负数并保留官方运行期语义（QUIC 字段同理）；`7000.0` / `1e3` 等整值浮点数可接受，`7000.5` 仍拒绝。`serverPort` 为 `int64`：`-1`、`65536` 等可通过 verify、拨号时才报错；`0` 折算成 7000。`remotePort` 仍是提前校验的 `u16`（`-1` 在解析/verify 阶段拒绝）。`nfrp-server verify` 不带 `-c` 时打印 “the configuration file is not specified” 并退出 0；`verify -c` 忽略多余配置 flag，与官方一致。
-- **OIDC**：Windows 信任库同时读取 CurrentUser ROOT 与 LocalMachine ROOT，`useSystemCa` 复用同一加载器。OIDC 下 `trustedCaFile` 替换系统根（官方语义）。官方 frpc 的 OIDC 客户端保留它自己的代理线上名（不注入 subject 前缀）；NFrp 客户端仍使用 subject 命名空间。Round 27 的 JWKS 刷新/信任行为不变。
-- **VirtualNet**：同时支持 IPv4 / IPv6（`virtualNet.address = "fd00::2/64"`、`[vnet] network = "fd00::/64"`）；IPv6 低地址优先分配、网关 `::1`、应答 ICMPv6 echo 与 Neighbor Discovery（无广播）。Windows Wintun 适配器名改为唯一的 `nfrp-<pid>-<seq>-<rand>`。`virtual_net` 访客插件由原生 VirtualNet 经 `vnet_port` 承载，不再走 stcp。NFrp 原生 VirtualNet 的**控制面与官方不互通**（帧格式相同、控制通道不同），两端必须都是 NFrp。
+- **OIDC**：Windows 信任库同时读取 CurrentUser ROOT 与 LocalMachine ROOT，`useSystemCa` 复用同一加载器。OIDC 下 `trustedCaFile` 替换系统根（官方语义）。官方 frpc 的 OIDC 客户端保留它自己的代理线上名（不注入 subject 前缀）；NFrp 客户端仍使用 subject 命名空间。Round 29 增加同步 JWKS 刷新、discovery 校验与官方 frps 线上名回退（详见下方）。
+- **VirtualNet**：同时支持 IPv4 / IPv6（`virtualNet.address = "fd00::2/64"`、`[vnet] subnet = "fd00::/64"`；`network` 是虚拟网络名）；IPv6 低地址优先分配、网关 `::1`、应答 ICMPv6 echo 与 Neighbor Discovery（无广播）。Windows Wintun 适配器名改为唯一的 `nfrp-<pid>-<seq>-<rand>`。`virtual_net` 访客插件由原生 VirtualNet 经 `vnet_port` 承载，不再走 stcp。NFrp 原生 VirtualNet 的**控制面与官方不互通**（帧格式相同、控制通道不同），两端必须都是 NFrp。
 - **插件与传输**：`https2http` / `https2https` 默认入站 ALPN 为 `h2` + `http/1.1`；`enableHTTP2 = false` 只提供 `http/1.1`；SNI 与 Host 不一致回 421。`static_file` 对齐官方前缀/仅 GET 语义，并支持 Range、If-Modified-Since 与 404；`http_proxy` 为 HTTP/1.1（支持 CONNECT）。KCP 现在发送 kcp-go 的 10+3 Reed-Solomon FEC，并在默认 `tls.enable=true` 下套 TLS + `0x17` 首字节，可与官方互通。QUIC 在 `tls.enable=false` 时忽略 CA/证书/`useSystemCa`，使用 insecure-skip-verify 且不带客户端证书（QUIC 本身仍加密）。
+
+## Round 29 官方对齐说明（frp v0.72.1）
+
+Round 29 补齐了 pprof、HTTP 解析、管理面、插件、配置、OIDC、NLink 与混用互操作的剩余差异。
+
+- **pprof trace 与等待上限**：`/debug/pprof/trace` 现在返回结构合法的合成 Go 1.26 execution trace v2（200，`go tool trace` 可打开），不再回 501。profile / trace / delta 的正数等待最多 300 秒；Go `int64` duration 溢出（如 `seconds=i64::MAX`）立即返回。独立的 16 槽长等待闸门在占满时回 503 `pprof busy...`，避免匿名 sleep 占满 128 路面板闸门。`heap` / `allocs` / `goroutine` / `block` / `mutex` / `threadcreate` 仍返回合法合成/metadata pprof。
+- **h2c**：1xx 之后的 `RST_STREAM` 现在会取消 handler；缺少 `:authority` 时回退到 `Host` 头；早期 413 响应带有有界宽限期；Content-Length 不匹配会重置残余流，避免泄漏。
+- **HTTP.sys**：启动时仅在可能存在 HTTPS 时才运行 `netsh http show sslcert`（纯 HTTP 约节省 300 ms）；WebSocket/HTTP Upgrade offload 保留原始 `Transfer-Encoding` 值，因此非 chunked TE 仍按 Go 口径回 501。Round 28 的 early response、POST keep-alive 与非法上游校验继续保留。
+- **Vhost HTTP**：请求 CL+TE 与相同重复 CL 被接受并归一（以 TE 为准、重复 CL 合并）；非唯一/非 chunked TE 回 501；畸形 chunked body 回 404。响应带 Go 风格的 `Date`；Content-Type 嗅探、HTTP/1.0 响应版本/分帧/keep-alive、gzip 边界与 `Expect: 100-continue`（立即回 100 并转发上游）与 Go 对齐。Round 28 的转发/鉴权/gzip 规则保留。
+- **管理 HTTP**：API 的 HEAD 回 405；未知 `/api/v2/*` 回纯文本 404；Basic Auth 使用 realm `Restricted`；官方 `/healthz` 回 200 空 body（NFrp 扩展 `/api/healthz` 仍回 `ok`）；默认 favicon 回 200；percent-encoded DELETE 路径仍通过 CSRF 校验。
+- **客户端插件**：`static_file` 对齐官方 `MakeHTTPGzipHandler` 的怪癖（大小写敏感的 `gzip` 子串；200/301/304/412/206/错误响应行为）、multi-range、`If-Range`、条件校验头（`If-Match` / `If-None-Match` / 日期校验；FileServer 不生成 ETag）、`Date` 与 index 符号链接 confinement。`http_proxy` 对齐认证（任意 scheme 只要 base64 凭据正确；user/password 任一非空即要求认证）、CONNECT 状态/关闭、gzip 协商/解压、Content-Length/缓冲与重复 Host 400。桥接 SNI/Host 421 对任意合法 scheme 的绝对 URI authority 生效（不仅是 `http`），重复 `Host` 按 Go 回 400。SOCKS5 连接失败回 REP 5/4，成功回真实 BND 地址/端口。
+- **配置**：legacy INI 的 `includes` 即使没有 `[common]` 也按 INI 解析（支持 glob，后者覆盖前者）；TOML 的 include 仍按严格 TOML。省略 `localIP` 默认 `127.0.0.1`，省略/空 `localPort` 保持 0。`proxyProtocolVersion` 只接受精确的 `""` / `"v1"` / `"v2"`（不折大小写、不 trim），应放在 `[proxies.transport]`（旧代理顶层写法仍接受）。`allowPorts` 按 Go 零值语义（`single > 0` 优先；反区间/缺 end/空对象不放行任何端口）。`-c ""` 等同未指定配置：`verify` 打印 not-specified 并退出 0，服务端走 flags-only，客户端在空路径报错。库依赖示例改为 `nfrp-common = "0.7"`。
+- **OIDC**：未知 `kid` 或 JWKS 过期会在本次验签内做单飞、限速（10 秒）、上限 10 秒的同步刷新并重试一次；刷新失败可回退旧 keys。discovery 的 `issuer` 必须精确匹配，`id_token_signing_alg_values_supported` 限制可接受算法；缺失/null/空 `sub` 是合法且绑定到会话的 subject。NFrp OIDC 客户端连官方 frps（没有 `LoginResp.user` / `_nfrp` 回显）时，代理线上名回退到配置的 `user`（官方 frpc 语义）；连 NFrp frps 仍使用 OIDC subject 命名空间。
+- **NLink**：`[nlink] features = []` 不再隐式启用 `trace`；没有任何启用能力时不发 preamble。`batch_work_conn` 仅在双方协商后写入 preamble，并受服务端上限约束（0 关闭；客户端 0 用服务端默认）。配置 `knock_secret` 后，内置客户端 knocker 周期性向所有显式配置的 TCP `remotePort` 发送 33 字节敲门序列；自动分配端口暂不支持，且访客必须与服务端看到的 frpc 源 IP 相同。混用 xtcp/stcp/sudp 修复：容忍官方 frpc 的 `IP:port` QUIC SNI；NatHole 信令流优雅关闭；注册窗口内创建的工作连接保留 p2p route；Windows KCP 打洞时的瞬态 recv 错误被容忍；tcpmux 的 `custom404Page`/404 与 CONNECT 解析对齐官方。
+- **VirtualNet**：见[官方线协议 VirtualNet](#官方线协议-virtualnetround-29可选)。默认仍是原生 `vnet_port`；`virtualNet.mode = "official"` 仅在 NFrp 客户端设置，可与官方 frp 做 IPv4/IPv6 互通。
+- **I/O 与构建**：Linux `io_uring` 仍是可选且默认关闭，默认 `tls_enable=true` + `tcp_mux=true` 时不可达。Round 29 WSL2 复测没有吞吐收益（epoll 21.0 vs fixed 17.9 vs splice 21.3 MiB/s）；CI 会编译并测试该可选路径。`scripts/bench_relay.py --no-tls` 才能走到裸 TCP / io_uring。Windows IOCP 仍是 Tokio/mio readiness，不是项目自有 IOCP。
 
 ## 质量保障
 
@@ -465,7 +483,7 @@ Round 28 补齐了 HTTP、管理 API、配置数字、OIDC、VirtualNet 与插�
 ```bash
 cargo fmt --all -- --check                              # 格式
 cargo clippy --workspace --all-targets -- -D warnings   # 静态检查，0 告警
-cargo test --workspace                                  # 2717 通过 / 0 失败 / 16 ignored（Windows）/ 13（Linux）
+cargo test --workspace                                  # 2809 通过 / 0 失败 / 16 ignored（Windows）/ 13（Linux）
 ```
 
 ignored 数按平台不同：Windows 16 条（3 条需要管理员权限与 `wintun.dll` 的
@@ -493,13 +511,15 @@ CI 在每次 push / PR 上跑同样的三道门，外加三系统全量测试、
   （或 `require`；不设置/`off` 保持 epoll）才启用，只对两端都是裸 `TcpStream` 的连接
   生效；TLS / yamux / 加密 / 压缩 / 限流仍走 epoll。`auto` 仅在 ring 安装失败时回退
   epoll；默认走固定缓冲 READ/WRITE，另可设 `NFRP_IO_URING_SPLICE=1`（默认关）启用
-  `IORING_OP_SPLICE` pipe 零拷贝，不支持时在 ring 内自动回退；WSL2 回环的吞吐收益
-  未定论（见 [QUALITY.md](QUALITY.md)）。Linux TUN 仍是 `AsyncFd` 每包一次 read/write
+  `IORING_OP_SPLICE` pipe 零拷贝，不支持时在 ring 内自动回退。默认 `tls_enable=true` +
+  `tcp_mux=true` 会包住工作流，io_uring 在默认配置下不可达，需在两端同时关闭二者。Round 29
+  在 WSL2 复测仍无吞吐收益（epoll 21.0 / fixed 17.9 / splice 21.3 MiB/s）；release 不编译该
+  feature，CI 会编译并测试可选路径（见 [QUALITY.md](QUALITY.md)）。Linux TUN 仍是 `AsyncFd` 每包一次 read/write
   （没有 io_uring）；Windows Wintun 是专用阻塞线程（`WaitForMultipleObjectsEx`）+
   字节预算 RX 队列，不是 IOCP。
 - **复现**：`python3 scripts/bench_mem.py --nfrp-bin-dir target/release`（Linux VmRSS，
   可加 `--official-frps ...`）；`python3 scripts/bench_relay.py --nfrp-bin-dir target/release`
-  （回环 TCP goodput，可加 `--official-bin-dir ...`、`--encrypt`、`--no-tcp-mux`、`--rss`）。
+  （回环 TCP goodput，可加 `--official-bin-dir ...`、`--encrypt`、`--no-tls`、`--no-tcp-mux`、`--rss`）。
   两者都不是 CI 门禁；引用数字时请连同主机、负载与选项一起写。
 
 ## 发布与部署
@@ -525,6 +545,32 @@ docker run --rm -p 17000:17000 -p 17002:17002/udp \
 
 `Dockerfile` **有意不加 `HEALTHCHECK`**：唯一合适的探针 `- /api/healthz` 挂在面板端口上，而示例配置里 `dashboard_port` 默认是注释掉的，写死探针会让容器一直显示 `unhealthy`。理由已写在文件里。
 
+## 官方线协议 VirtualNet（Round 29，可选）
+
+NFrp 的默认 VirtualNet 仍是原生 `vnet_port` 控制面（两端都是 NFrp）。要与官方 frp v0.72.1
+互通，在 NFrp 客户端加一行 `virtualNet.mode = "official"`，其余保持官方标准的
+`virtual_net` proxy / visitor 配置：
+
+```toml
+# NFrp 客户端（frpc.toml），与常规官方形状配置放在一起
+featureGates = { VirtualNet = true }
+virtualNet.address = "100.86.0.2/24"
+virtualNet.mode = "official"
+```
+
+此时 NFrp 客户端使用官方 STCP `virtual_net` 插件的线协议。frps 无需改动：官方 frps，
+或没有配置 `vnet_port` 的 NFrp frps，都只转发普通 STCP 连接。IPv4 与 IPv6 均已在
+WSL2 下对官方 frpc/frps v0.72.1 实测（ping + HTTP；NFrp provider + 官方 visitor、
+官方 provider + NFrp visitor、NFrp 双端，两种 frps，以及 TLS/yamux 默认开启与
+TLS/mux 关闭两种传输配置）。
+
+`mode` 是 NFrp 扩展：官方 frpc v0.72.1 不认它（会报 `json: unknown field "mode"`），
+所以只加在 NFrp 端，官方对端保持上游标准配置。`official` 模式必须显式填写
+`virtualNet.address`，不使用 `autoAssign` / `serverPort` / `gateway` / `subnet` / `network`；
+TUN 仍由 NFrp 客户端自己创建（Linux `tun`；Windows Wintun），而官方 v0.72.1 客户端的
+TUN 仅支持 Linux/macOS。该模式在启动时固化，native ↔ official 切换需重启客户端。
+`mode` 默认是 `native`，现有配置行为不变。
+
 ## 当前限制
 
 - **VirtualNet 的 TUN 设备**：Linux 用 `/dev/net/tun`（需 root 或 `CAP_NET_ADMIN`）；
@@ -532,11 +578,13 @@ docker run --rm -p 17000:17000 -p 17002:17002/udp \
   仓库含 `#[ignore]` 的真机网卡和双向 ping 数据面测试，需管理员权限手动执行；
   非管理员会话已验证缺 DLL / 拒绝访问的错误路径，但本轮没有重跑真机数据面）；
   macOS 未实现，配置了会明确报错而不是静默失败。IPv4 / IPv6 均支持
-  （`virtualNet.address = "fd00::2/64"`、`[vnet] network = "fd00::/64"`；IPv6 网关
+  （`virtualNet.address = "fd00::2/64"`、`[vnet] subnet = "fd00::/64"`；`network` 是虚拟网络名；IPv6 网关
   `::1`、应答 ICMPv6 echo 与 Neighbor Discovery）；Windows 适配器名改为唯一的
-  `nfrp-<pid>-<seq>-<rand>`。`virtual_net` 访客插件由原生 VirtualNet 经 `vnet_port`
-  承载，不是 stcp。NFrp 的 VirtualNet 控制面与官方 frp **不互通**（帧格式相同、
-  控制通道不同），两端必须都是 NFrp。
+  `nfrp-<pid>-<seq>-<rand>`。默认情况下 `virtual_net` 访客插件由原生 VirtualNet 经
+  `vnet_port` 承载，不是 stcp。NFrp 的 VirtualNet 控制面与官方 frp **不互通**（帧格式
+  相同、控制通道不同），默认两端必须都是 NFrp；可选
+  `virtualNet.mode = "official"` 互通路径见上方
+  [官方线协议 VirtualNet](#官方线协议-virtualnetround-29可选)。
 - 与官方 frp **v0.72.1** 的配置字段对齐情况（Round 24 快照：[run/ROUND24-FEATURE-MATRIX.md](run/ROUND24-FEATURE-MATRIX.md)；之后的差异见上方 Round 28 说明）：
 
   **v0.72.1 新增**：`metricsServer`（frps/frpc）、`transport.tls.useSystemCa`（系统根证书，可与 `trustedCaFile` 组合）、`transport.wireProtocol = "v2"`、`virtualNet` 与 `virtual_net` 访客插件、`featureGates`。
@@ -549,7 +597,7 @@ docker run --rm -p 17000:17000 -p 17002:17002/udp \
   流实现，单测/内存双端通过；未做官方 frpc 组合 e2e）、
   `proxyURL`（HTTP CONNECT / SOCKS5 出站代理）、
   `dnsServer`（A/AAAA 查询走自定义 UDP DNS）、`natHoleStunServer`（RFC 5389
-  探测公网映射）、`pprofEnable`（Go 兼容 pprof；默认 30 秒；Windows 等非原生平台返回合法合成 pprof，trace 501）、
+ 探测公网映射）、`pprofEnable`（Go 兼容 pprof 与合成 Go 1.26 trace v2；300 秒等待上限、16 槽 503 闸门；Windows 等非原生平台返回合法合成 pprof）、
   `assetsDir`（官方 `/static/` 布局，仅 GET）、`natholeAnalysisDataReserveHours`
   （NatHole 分析记录保留期，0 = 不保留）、`httpPlugins`（服务端登录/代理/
   工作连接回调）、`sshTunnelGateway`（OpenSSH `ssh -R` 隧道网关）。

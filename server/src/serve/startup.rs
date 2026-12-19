@@ -1301,7 +1301,10 @@ where
             let opts = if kind == vhost::VhostKind::Http {
                 http_opts.clone()
             } else {
+                // tcpmux 的 404 同样走官方 `vhost.NotFoundResponse()` 的
+                // `custom404Page`；https 纯透传用不到，一并带上不改变行为。
                 vhost::VhostOpts::new(kind, cfg.tcpmux_passthrough)
+                    .with_not_found_page(not_found_page.clone())
             };
             let muxed = match kind {
                 vhost::VhostKind::Http => mux_http,

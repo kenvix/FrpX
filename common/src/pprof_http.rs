@@ -34,8 +34,10 @@
 //! * `cmdline`：`os.Args` 的等价物（NUL 分隔）—— 完整实现。
 //! * `symbol`：按 Go 的格式回 `num_symbols: 1` 并接受 GET raw query / POST
 //!   raw body 里 `+` 分隔的地址（Rust 侧没有运行期 Go 符号表，不伪造映射）。
-//! * `trace`：Go 1.26 的 trace 二进制格式是 Go runtime 专属的，Rust 无法伪造
-//!   `go tool trace` 能读的数据 ⇒ **501** 明文说明（不返回 200 的假二进制）。
+//! * `trace`：返回**结构合法的 Go 1.26 execution trace v2**（`go tool trace`
+//!   可解析并打开）：一个合成 goroutine `nfrp_rust_runtime` 在请求时段内
+//!   Running，挂在一个明确标了 synthetic 的 user task/region 下，并以进程
+//!   工作集作为 Heap 指标；不是 Go runtime 的真实调度 trace。
 //! * `heap` / `allocs` / `goroutine` / `block` / `mutex` / `threadcreate`：
 //!   Rust 没有 Go runtime 那套采样器，但 pprof 协议本身是通用的。这里返回
 //!   **结构合法的 pprof protobuf**（`debug=0`/缺省）或 Go legacy 文本
@@ -49,9 +51,13 @@
 //! 端点仍受 `pprof_enable` 控制（默认关闭）；关闭时回调方必须返回 404，
 //! 且 `webServer` 的 pprof 要在 Basic Auth 之前处理（官方匿名）。
 
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::{
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 use crate::http1;
+use tokio::sync::{watch, Semaphore};
 
 #[cfg(all(
     feature = "pprof",
@@ -59,7 +65,7 @@ use crate::http1;
     not(target_os = "android"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
-use std::{sync::Mutex, time::Duration as StdDuration};
+use std::sync::Mutex;
 
 #[cfg(all(
     feature = "pprof",
@@ -89,6 +95,91 @@ const MAX_SECS: u64 = 60;
 const PROFILE_DEFAULT_SECS: i64 = 30;
 /// Go `net/http/pprof.Trace` 缺省采样时长（秒，可为小数）。
 const TRACE_DEFAULT_SECS: f64 = 1.0;
+/// 合成 profile / trace 里唯一栈帧的地址（`nfrp_rust_runtime`）。
+/// `/debug/pprof/symbol` 能把这个地址解析回同一个名字（其它地址不回映射行，
+/// 与 Go 在 `runtime.FuncForPC` 返回 nil 时一致）。
+const SYNTH_FRAME_PC: u64 = 0x1000;
+
+/// 真实 sleep 的安全上限（Go 的 `time.Duration` 可表示 ~292 年；一个匿名
+/// pprof 请求不该把连接挂那么久）。Go 的溢出语义先算（见
+/// [`go_duration_for_seconds`]），正数再夹到这个上限。默认 30s profile、
+/// 典型 1–60s 请求不受影响。
+const MAX_PROFILE_WAIT: Duration = Duration::from_secs(300);
+
+/// 同时处于 pprof「长等待」（profile / trace / 命名 profile delta）的请求上限。
+///
+/// 面板的共享连接闸门是 128；如果 128 个匿名 pprof 请求都在 sleep，普通
+/// 面板请求会被挡在闸门外。这里给长等待单独限流（满了立即 503，不 sleep），
+/// 即使客户端不守规矩也只占 16 个共享连接；其余请求快速返回。
+const MAX_CONCURRENT_PPROF_WAITS: usize = 16;
+static PPROF_WAIT_GATE: Semaphore = Semaphore::const_new(MAX_CONCURRENT_PPROF_WAITS);
+
+/// 客户端断开 / 请求作废的取消信号。
+///
+/// 连接层（raw TCP / TLS）在监听连接 EOF 时调用 [`PprofCancel::cancel`]；
+/// pprof 的等待（以及后台 CPU 采集线程的 sleep）会立即结束，连接并发许可
+/// 随之释放。HTTP.sys 路径拿不到可轮询的 EOF：它仍受 [`MAX_PROFILE_WAIT`]
+/// 与 [`MAX_CONCURRENT_PPROF_WAITS`] 约束（见 dashboard / metrics 注释）。
+#[derive(Clone, Default)]
+pub struct PprofCancel {
+    tx: Arc<watch::Sender<bool>>,
+}
+
+impl PprofCancel {
+    pub fn new() -> Self {
+        let (tx, _rx) = watch::channel(false);
+        Self { tx: Arc::new(tx) }
+    }
+
+    /// 触发取消（幂等；可在任意线程调用）。
+    pub fn cancel(&self) {
+        self.tx.send_replace(true);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        *self.tx.borrow()
+    }
+
+    /// 等待取消；已经取消则立即返回。
+    pub async fn cancelled(&self) {
+        let mut rx = self.tx.subscribe();
+        if *rx.borrow() {
+            return;
+        }
+        // sender 在 Arc 里活着；`changed` 只会因 true 或 sender 关闭返回。
+        let _ = rx.changed().await;
+    }
+}
+
+/// Go `time.Duration(sec) * time.Second` 的 int64 溢出语义：
+/// `(sec as i64).wrapping_mul(1_000_000_000)`；结果 <= 0（包括 `sec =
+/// i64::MAX` → -1s）时 Go 的 `time.After` 立即触发 ⇒ 返回零等待。
+/// 正数夹到 [`MAX_PROFILE_WAIT`]（安全上限）。
+fn go_duration_for_seconds(sec: i64) -> Duration {
+    let nanos = sec.wrapping_mul(1_000_000_000);
+    if nanos <= 0 {
+        Duration::ZERO
+    } else {
+        Duration::from_nanos(nanos as u64).min(MAX_PROFILE_WAIT)
+    }
+}
+
+/// Go `time.Duration(sec * float64(time.Second))`（`trace` 的 float seconds）。
+/// 越界 / NaN 的 float→int64 转换按 amd64 的行为得到 i64::MIN（负数 ⇒ 立即）；
+/// 正数同样夹到 [`MAX_PROFILE_WAIT`]。
+fn go_duration_for_seconds_f64(sec: f64) -> Duration {
+    let nanos = sec * 1_000_000_000.0;
+    let as_i64 = if !nanos.is_finite() || nanos >= 9_223_372_036_854_775_807.0 {
+        i64::MIN
+    } else {
+        nanos as i64
+    };
+    if as_i64 <= 0 {
+        Duration::ZERO
+    } else {
+        Duration::from_nanos(as_i64 as u64).min(MAX_PROFILE_WAIT)
+    }
+}
 
 /// pprof 路由集合所属的监听器。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -234,6 +325,16 @@ impl PprofReply {
 /// 这里**不检查** `pprof_enable` 与 Basic Auth：两个监听器的鉴权顺序不同
 /// （`webServer` 匿名、`metricsServer` 需要鉴权），由调用方决定。
 pub async fn reply(scope: PprofScope, req: &http1::Request) -> Option<PprofReply> {
+    reply_cancellable(scope, req, None).await
+}
+
+/// 带取消信号的 [`reply`]：等待型处理器（profile / trace / named delta）在
+/// `cancel` 被触发后立即返回 499，不再占着连接。
+pub async fn reply_cancellable(
+    scope: PprofScope,
+    req: &http1::Request,
+    cancel: Option<PprofCancel>,
+) -> Option<PprofReply> {
     let route = route(scope, req.path.as_str())?;
     Some(match route {
         PprofRoute::Index => PprofReply {
@@ -243,12 +344,82 @@ pub async fn reply(scope: PprofScope, req: &http1::Request) -> Option<PprofReply
             headers: vec![("X-Content-Type-Options", "nosniff")],
         },
         PprofRoute::Cmdline => PprofReply::text(200, cmdline_body()),
-        PprofRoute::Profile => profile_reply(req).await,
+        PprofRoute::Profile => profile_reply(req, cancel.as_ref()).await,
         PprofRoute::Symbol => symbol_reply(req),
-        PprofRoute::Trace => trace_reply(req),
-        PprofRoute::Named(name) => named_profile_reply(name, req).await,
+        PprofRoute::Trace => trace_reply(req, cancel.as_ref()).await,
+        PprofRoute::Named(name) => named_profile_reply(name, req, cancel.as_ref()).await,
         PprofRoute::UnknownProfile => PprofReply::text(404, "Unknown profile\n"),
     })
+}
+
+/// 一边等待 pprof 响应，一边监视 raw TCP / TLS 连接是否已被客户端关闭。
+///
+/// **只用于 raw 流**（`dashboard::run_with_tls` / `metrics_http::run*`）：
+/// HTTP.sys 的 `HttpSysVisitor::poll_read` 在请求体读完后会立刻返回 0，无法
+/// 用来区分「客户端断开」和「正常无更多数据」，所以 HTTP.sys 路径仍用
+/// [`reply`]（由 [`MAX_PROFILE_WAIT`] 与 [`MAX_CONCURRENT_PPROF_WAITS`] 兜底）。
+///
+/// 客户端关闭连接后（与 Go 的 request context 取消同口径），取消信号会中止
+/// sleep / CPU 采集等待并回 499；调用方随后写响应失败也无妨，连接任务的
+/// permit 会立即释放。
+pub async fn reply_watching_disconnect<S>(
+    scope: PprofScope,
+    req: &http1::Request,
+    stream: &mut S,
+) -> Option<PprofReply>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    use tokio::io::AsyncReadExt;
+
+    let cancel = PprofCancel::new();
+    let mut fut = Box::pin(reply_cancellable(scope, req, Some(cancel.clone())));
+    let mut probe = [0u8; 1];
+    loop {
+        tokio::select! {
+            reply = &mut fut => return reply,
+            read = stream.read(&mut probe) => match read {
+                Ok(0) | Err(_) => {
+                    cancel.cancel();
+                    return Some(cancelled_reply());
+                }
+                // 期望之外的多余字节（例如未声明的尾随数据）：忽略它继续等响应。
+                Ok(_) => {}
+            },
+        }
+    }
+}
+
+fn cancelled_reply() -> PprofReply {
+    PprofReply::text(499, "client disconnected\n")
+}
+
+fn busy_reply() -> PprofReply {
+    PprofReply::text(
+        503,
+        "pprof busy: too many concurrent profile/trace requests; retry later\n",
+    )
+}
+
+/// 等待 `duration`；`None` 时就是普通 sleep；有取消信号时立即返回 `false`。
+/// `duration == 0`（Go duration 溢出 ⇒ 立即）时甚至不创建 timer。
+async fn sleep_or_cancel(duration: Duration, cancel: Option<&PprofCancel>) -> bool {
+    if cancel.is_some_and(PprofCancel::is_cancelled) {
+        return false;
+    }
+    if duration.is_zero() {
+        return true;
+    }
+    match cancel {
+        Some(cancel) => tokio::select! {
+            _ = tokio::time::sleep(duration) => true,
+            _ = cancel.cancelled() => false,
+        },
+        None => {
+            tokio::time::sleep(duration).await;
+            true
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -381,8 +552,9 @@ fn cmdline_body() -> String {
 /// GET 的 raw query 或 POST 的 raw body 里，用 `+` 分隔（**不是** `addr=`）。
 ///
 /// 两个方法都走同一套解析：`0x123+0x456`。Rust 没有 Go runtime 的
-/// `runtime.FuncForPC`，也没有运行期符号表，所以不输出伪造的映射行
-/// （与 Go 对无法解析的地址直接跳过完全同形：只有第一行）。
+/// `runtime.FuncForPC`，也没有运行期符号表；唯一能解析的是合成 profile /
+/// trace 使用的栈帧地址 `0x1000` → `nfrp_rust_runtime`。其它非零地址不输出
+/// 映射行（与 Go 对 `FuncForPC == nil` 的地址直接跳过完全同形）。
 fn symbol_reply(req: &http1::Request) -> PprofReply {
     let source = if req.method == "POST" {
         req.body.as_str()
@@ -397,8 +569,9 @@ fn symbol_reply(req: &http1::Request) -> PprofReply {
         if pc == 0 {
             continue;
         }
-        // 无运行期符号表：不回映射行（Go 在 FuncForPC 返回 nil 时也不回）。
-        let _ = pc;
+        if pc == SYNTH_FRAME_PC {
+            body.push_str(&format!("{pc:#x} nfrp_rust_runtime\n"));
+        }
     }
     body.shrink_to_fit();
     PprofReply::text(200, body)
@@ -428,11 +601,32 @@ fn parse_go_uint(s: &str) -> Option<u64> {
 // CPU profile / trace
 // ---------------------------------------------------------------------------
 
-async fn profile_reply(req: &http1::Request) -> PprofReply {
+async fn profile_reply(req: &http1::Request, cancel: Option<&PprofCancel>) -> PprofReply {
     let secs = form_seconds_i64(req)
         .filter(|v| *v > 0)
         .unwrap_or(PROFILE_DEFAULT_SECS);
-    match tokio::task::spawn_blocking(move || capture_cpu_profile(secs as u64)).await {
+    // Go 的 `time.Duration(sec)*time.Second` 溢出语义：`i64::MAX` 秒会绕成
+    // -1s ⇒ 立即返回；正数再夹到安全上限。长等待另有独立闸门，避免占满
+    // 面板的 128 连接并发额度。
+    let wait = go_duration_for_seconds(secs);
+    let _wait_permit = if wait.is_zero() {
+        None
+    } else {
+        match PPROF_WAIT_GATE.try_acquire() {
+            Ok(permit) => Some(permit),
+            Err(_) => return busy_reply(),
+        }
+    };
+    let cancel_for_task = cancel.cloned();
+    let mut task = tokio::task::spawn_blocking(move || capture_for_duration(wait, cancel_for_task));
+    let joined = match cancel {
+        Some(cancel) => tokio::select! {
+            joined = &mut task => joined,
+            _ = cancel.cancelled() => return cancelled_reply(),
+        },
+        None => task.await,
+    };
+    match joined {
         Ok(Ok(body)) => PprofReply::octet(body, Some("profile")),
         Ok(Err(e)) => {
             let text = format!("Could not enable CPU profiling: {e:#}\n");
@@ -447,19 +641,249 @@ async fn profile_reply(req: &http1::Request) -> PprofReply {
     }
 }
 
-/// Go execution trace 是 Go runtime 专属格式（`go 1.26 trace`）。Rust 侧没有
-/// 等价物；如实 501，而不是返回 200 的假二进制让 `go tool trace` 报错。
-fn trace_reply(req: &http1::Request) -> PprofReply {
+/// `/debug/pprof/trace`：等待 `seconds`（默认 1s，官方 `time.Duration` 语义），
+/// 然后返回一份**结构合法、`go tool trace` 能打开的 Go 1.26 trace v2**。
+///
+/// Rust 进程没有 Go runtime 的调度器事件。这里不返回 501，也不伪造随机字节，
+/// 而是把 NFRP 进程如实建模为一个合成 goroutine（`nfrp_rust_runtime`）：
+/// 在请求时段内它一直 Running，挂在一个 user task + region 下（名字里写明
+/// synthetic），并在几个时间点记录进程工作集（`/memory/classes/heap/objects:bytes`）。
+/// `go tool trace` 的 Goroutines / User Tasks / User Regions / Heap 视图都能
+/// 展示这些事件；但它们不是 Go runtime 的真实调度 / 阻塞 / GC 事件。
+///
+/// 线格式见 Go 1.26 `internal/trace/tracev2`：`go 1.26 trace\0\0\0` 头 +
+/// `EventBatch`（gen/M/时间戳/长度）+ 事件；generation 以 `EvEndOfGeneration`
+/// 结束，必须带 `EvFrequency` 与 `EvClockSnapshot`。时间戳单位是 ns（freq=1e9）。
+async fn trace_reply(req: &http1::Request, cancel: Option<&PprofCancel>) -> PprofReply {
     let secs = form_value(req, "seconds")
         .and_then(|v| v.parse::<f64>().ok())
         .filter(|v| *v > 0.0 && v.is_finite())
         .unwrap_or(TRACE_DEFAULT_SECS);
-    let _ = secs;
-    PprofReply::text(
-        501,
-        "Could not enable tracing: Go execution trace is not supported on this build \
-         (NFRP has no Go runtime tracer); use /debug/pprof/profile for CPU profiles\n",
-    )
+    // 官方 `time.Duration(sec * float64(time.Second))`：越界/NaN 的 float→
+    // int64 在 amd64 上得到 i64::MIN（负数 ⇒ 立即）；正数夹到安全上限。
+    let wait = go_duration_for_seconds_f64(secs);
+    let _wait_permit = if wait.is_zero() {
+        None
+    } else {
+        match PPROF_WAIT_GATE.try_acquire() {
+            Ok(permit) => Some(permit),
+            Err(_) => return busy_reply(),
+        }
+    };
+    let wall_start = SystemTime::now();
+    let rss_start = process_memory_bytes();
+    if !sleep_or_cancel(wait, cancel).await {
+        return cancelled_reply();
+    }
+    let rss_end = process_memory_bytes();
+    // 溢出（立即返回）时也给 trace 一个 1ms 的最小范围，避免 0 长度。
+    let trace = synthesize_execution_trace(
+        wait.max(Duration::from_millis(1)),
+        wall_start,
+        rss_start,
+        rss_end,
+    );
+    PprofReply::octet(trace, Some("trace"))
+}
+
+// ---------------------------------------------------------------------------
+// Go 1.26 execution trace v2（`internal/trace/tracev2`）合成器
+// ---------------------------------------------------------------------------
+//
+// 线格式（Go 1.26 `internal/trace/version` + `raw/writer.go`）：
+//   `go 1.26 trace\0\0\0` 头
+//   EventBatch = 0x01, gen(uvarint), M ID(uvarint), 批次基准时间戳(uvarint),
+//                data 长度(uvarint), data
+//   data 里是「事件类型字节 + 参数 uvarint…」；timed 事件的第一个参数是相对
+//   上一个同 M 事件时间戳的 **dt**（不是绝对时间）。
+//   generation 以独立的 0x34（`EvEndOfGeneration`）字节结束。
+// 一个 generation 必须带 `EvFrequency` + `EvClockSnapshot`（Go 1.25+），
+// 否则 `internal/trace.readGeneration` 直接报错。
+//
+// 事件号/参数顺序来自 `internal/trace/tracev2/events.go` 的 `specs` 表。
+// 这里只发合成 trace 需要的最小集合（proc/goroutine/task/region/heap metric）。
+
+const GO_TRACE_HEADER: &[u8] = b"go 1.26 trace\0\0\0";
+
+const TR_EV_EVENT_BATCH: u8 = 1;
+const TR_EV_STACKS: u8 = 2;
+const TR_EV_STACK: u8 = 3;
+const TR_EV_STRINGS: u8 = 4;
+const TR_EV_STRING: u8 = 5;
+const TR_EV_FREQUENCY: u8 = 8;
+const TR_EV_PROC_START: u8 = 10;
+const TR_EV_PROC_STOP: u8 = 11;
+const TR_EV_PROC_STATUS: u8 = 13;
+const TR_EV_GO_CREATE: u8 = 14;
+const TR_EV_GO_START: u8 = 16;
+const TR_EV_GO_DESTROY: u8 = 17;
+const TR_EV_HEAP_ALLOC: u8 = 37;
+const TR_EV_USER_TASK_BEGIN: u8 = 40;
+const TR_EV_USER_TASK_END: u8 = 41;
+const TR_EV_USER_REGION_BEGIN: u8 = 42;
+const TR_EV_USER_REGION_END: u8 = 43;
+const TR_EV_SYNC: u8 = 50;
+const TR_EV_CLOCK_SNAPSHOT: u8 = 51;
+const TR_EV_END_OF_GENERATION: u8 = 52;
+
+/// 结构批次（sync/strings/stacks）用的 M ID（`NoThread = ^uint64(0)`）。
+const TR_NO_THREAD: u64 = u64::MAX;
+/// 合成 trace 的时间戳频率：每秒 1e9 个 tick ⇒ 时间戳就是纳秒。
+const TR_FREQUENCY: u64 = 1_000_000_000;
+/// trace 起始时间戳（1ms，避免 0 被当成 "未设置"）。
+const TR_BASE_TS: u64 = 1_000_000;
+/// 合成 goroutine / P / M 的 ID。
+const TR_G: u64 = 1;
+const TR_P: u64 = 1;
+const TR_M: u64 = 1;
+
+fn trace_event(out: &mut Vec<u8>, typ: u8, args: &[u64]) {
+    out.push(typ);
+    for arg in args {
+        put_varint(out, *arg);
+    }
+}
+
+/// 写一个 timed 事件：第一个参数是相对 `last` 的 dt；随后把 `last` 前进到 `at`。
+fn trace_timed_event(out: &mut Vec<u8>, typ: u8, at: u64, last: &mut u64, args: &[u64]) {
+    out.push(typ);
+    put_varint(out, at.saturating_sub(*last));
+    for arg in args {
+        put_varint(out, *arg);
+    }
+    *last = at;
+}
+
+fn trace_batch(out: &mut Vec<u8>, generation: u64, m: u64, ts: u64, data: &[u8]) {
+    out.push(TR_EV_EVENT_BATCH);
+    put_varint(out, generation);
+    put_varint(out, m);
+    put_varint(out, ts);
+    put_varint(out, data.len() as u64);
+    out.extend_from_slice(data);
+}
+
+/// 构造一份 Go 1.26 trace v2（`go tool trace` 可解析、可打开）。
+///
+/// 模型：一个 synthetic goroutine（G1/M1/P1，`nfrp_rust_runtime`）在
+/// `duration` 内一直 Running，并挂在一个 user task + region（名字含 synthetic）
+/// 下；在时段内 5 个时间点写入进程工作集作为 Heap 指标（首尾是实测值，中间
+/// 线性插值）。这不是 Go runtime 的真实调度 trace —— 没有 Go 的 GC/阻塞/系统
+/// 调用事件；但它是**合法**的 trace，且明确标了 synthetic。
+fn synthesize_execution_trace(
+    duration: Duration,
+    wall_start: SystemTime,
+    rss_start: u64,
+    rss_end: u64,
+) -> Vec<u8> {
+    let mut out = GO_TRACE_HEADER.to_vec();
+    let wall = wall_start.duration_since(UNIX_EPOCH).unwrap_or_default();
+
+    // --- generation 1：同步批次（freq + clock snapshot）---
+    let mut sync_data = Vec::new();
+    trace_event(&mut sync_data, TR_EV_SYNC, &[]);
+    trace_event(&mut sync_data, TR_EV_FREQUENCY, &[TR_FREQUENCY]);
+    trace_event(
+        &mut sync_data,
+        TR_EV_CLOCK_SNAPSHOT,
+        &[
+            0,
+            TR_BASE_TS,
+            wall.as_secs(),
+            u64::from(wall.subsec_nanos()),
+        ],
+    );
+    trace_batch(&mut out, 1, TR_NO_THREAD, TR_BASE_TS, &sync_data);
+
+    // --- 字符串表（ID 0 保留为空串；这里只发 1..=4）---
+    const TASK_NAME: &[u8] =
+        b"NFRP synthetic execution trace: no Go runtime; one synthetic goroutine models the NFRP process";
+    const REGION_NAME: &[u8] = b"trace capture (synthetic, Go 1.26 wire format)";
+    let mut strings_data = vec![TR_EV_STRINGS];
+    for (id, s) in [
+        (1u64, &b"nfrp_rust_runtime"[..]),
+        (2u64, &b"<nfrp-rust-runtime>"[..]),
+        (3u64, TASK_NAME),
+        (4u64, REGION_NAME),
+    ] {
+        strings_data.push(TR_EV_STRING);
+        put_varint(&mut strings_data, id);
+        put_varint(&mut strings_data, s.len() as u64);
+        strings_data.extend_from_slice(s);
+    }
+    trace_batch(&mut out, 1, TR_NO_THREAD, TR_BASE_TS, &strings_data);
+
+    // --- 栈表：栈 1 = 一帧 nfrp_rust_runtime（PC=0x1000，与合成 pprof 一致）---
+    let mut stacks_data = vec![TR_EV_STACKS, TR_EV_STACK];
+    for v in [1u64, 1, SYNTH_FRAME_PC, 1, 2, 1] {
+        put_varint(&mut stacks_data, v);
+    }
+    trace_batch(&mut out, 1, TR_NO_THREAD, TR_BASE_TS, &stacks_data);
+
+    // --- 事件批次（M=1）：初始化 P/G、task/region、heap 指标、收尾 ---
+    let mut ev = Vec::new();
+    let mut last = TR_BASE_TS;
+    let mut at = last + 1;
+
+    trace_timed_event(&mut ev, TR_EV_PROC_STATUS, at, &mut last, &[TR_P, 2]); // ProcIdle
+    at = last + 1;
+    trace_timed_event(&mut ev, TR_EV_PROC_START, at, &mut last, &[TR_P, 1]);
+    at = last + 1;
+    trace_timed_event(&mut ev, TR_EV_GO_CREATE, at, &mut last, &[TR_G, 1, 1]);
+    at = last + 1;
+    trace_timed_event(&mut ev, TR_EV_GO_START, at, &mut last, &[TR_G, 1]);
+    at = last + 1;
+    trace_timed_event(
+        &mut ev,
+        TR_EV_USER_TASK_BEGIN,
+        at,
+        &mut last,
+        &[1, 0, 3, 1], // task=1, parent=NoTask, name=string 3, stack=1
+    );
+    at = last + 1;
+    trace_timed_event(
+        &mut ev,
+        TR_EV_USER_REGION_BEGIN,
+        at,
+        &mut last,
+        &[1, 4, 1], // task=1, name=string 4, stack=1
+    );
+
+    // 请求时段：region 覆盖 duration；heap 指标取 5 个点（首尾实测，中间线性）。
+    let duration_ns = u64::try_from(duration.as_nanos())
+        .unwrap_or(u64::MAX)
+        .max(1);
+    let region_start = last;
+    let region_end = region_start.saturating_add(duration_ns);
+    let delta = rss_end.saturating_sub(rss_start);
+    for (num, value) in [
+        (0u64, rss_start),
+        (1, rss_start.saturating_add(delta / 4)),
+        (2, rss_start.saturating_add(delta / 2)),
+        (3, rss_start.saturating_add(delta.saturating_mul(3) / 4)),
+        (4, rss_end),
+    ] {
+        // 时间点按 duration 的 0/4, 1/4 … 4/4；值按同比例插值。
+        let ts = region_start.saturating_add(duration_ns.saturating_mul(num) / 4);
+        trace_timed_event(&mut ev, TR_EV_HEAP_ALLOC, ts, &mut last, &[value]);
+    }
+    trace_timed_event(
+        &mut ev,
+        TR_EV_USER_REGION_END,
+        region_end,
+        &mut last,
+        &[1, 4, 1],
+    );
+    at = last + 1;
+    trace_timed_event(&mut ev, TR_EV_USER_TASK_END, at, &mut last, &[1, 1]);
+    at = last + 1;
+    trace_timed_event(&mut ev, TR_EV_GO_DESTROY, at, &mut last, &[]);
+    at = last + 1;
+    trace_timed_event(&mut ev, TR_EV_PROC_STOP, at, &mut last, &[]);
+
+    trace_batch(&mut out, 1, TR_M, TR_BASE_TS, &ev);
+    out.push(TR_EV_END_OF_GENERATION);
+    out
 }
 
 /// 一次 pprof `Profile` 采集（阻塞）。
@@ -481,7 +905,21 @@ fn trace_reply(req: &http1::Request) -> PprofReply {
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 pub fn capture_cpu_profile(seconds: u64) -> Result<Vec<u8>> {
-    let seconds = seconds.max(1);
+    capture_for_duration(
+        go_duration_for_seconds(seconds.min(i64::MAX as u64) as i64),
+        None,
+    )
+}
+
+/// 与 [`capture_cpu_profile`] 相同，但等待时间已按 Go duration 语义算好，
+/// 且每 50ms 检查一次取消信号（客户端断开时尽快结束，释放 PROFILE_LOCK）。
+#[cfg(all(
+    feature = "pprof",
+    unix,
+    not(target_os = "android"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn capture_for_duration(duration: Duration, cancel: Option<PprofCancel>) -> Result<Vec<u8>> {
     let _one_at_a_time = PROFILE_LOCK
         .try_lock()
         .map_err(|_| anyhow::anyhow!("another CPU profile is already running"))?;
@@ -492,7 +930,7 @@ pub fn capture_cpu_profile(seconds: u64) -> Result<Vec<u8>> {
         .build()
         .context("启动 CPU profiler 失败（内核不支持 perf 事件？）")?;
 
-    std::thread::sleep(StdDuration::from_secs(seconds));
+    let _ = blocking_sleep_or_cancel(duration, cancel.as_ref());
 
     let report = guard
         .report()
@@ -521,16 +959,44 @@ pub fn capture_cpu_profile(seconds: u64) -> Result<Vec<u8>> {
     any(target_arch = "x86_64", target_arch = "aarch64")
 )))]
 pub fn capture_cpu_profile(seconds: u64) -> Result<Vec<u8>> {
-    let seconds = seconds.max(1);
+    capture_for_duration(
+        go_duration_for_seconds(seconds.min(i64::MAX as u64) as i64),
+        None,
+    )
+}
+
+/// 与 [`capture_cpu_profile`] 相同，但等待时间已按 Go duration 语义算好，
+/// 且每 50ms 检查一次取消信号（客户端断开时尽快结束）。
+#[cfg(not(all(
+    feature = "pprof",
+    unix,
+    not(target_os = "android"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+)))]
+fn capture_for_duration(duration: Duration, cancel: Option<PprofCancel>) -> Result<Vec<u8>> {
     let start = process_cpu_nanos();
-    std::thread::sleep(Duration::from_secs(seconds));
+    let _ = blocking_sleep_or_cancel(duration, cancel.as_ref());
     let end = process_cpu_nanos();
     // 空闲进程的 CPU 时间差可能为 0（getrusage 是微秒级）；给个下限
-    // （每秒至少 1ms）避免 profile 里出现 1ns 这种不像 CPU 采样的数字。
-    let cpu_nanos = end
-        .saturating_sub(start)
-        .max(seconds.saturating_mul(1_000_000));
-    Ok(synthesize_cpu_profile(cpu_nanos, seconds))
+    // （至少 1ms）避免 profile 里出现 1ns 这种不像 CPU 采样的数字。
+    let floor = duration.as_secs().saturating_mul(1_000_000).max(1_000_000);
+    let cpu_nanos = end.saturating_sub(start).max(floor);
+    Ok(synthesize_cpu_profile(cpu_nanos, duration.as_secs()))
+}
+
+/// 阻塞线程里的取消感知 sleep（50ms 粒度）；返回是否等满。
+fn blocking_sleep_or_cancel(duration: Duration, cancel: Option<&PprofCancel>) -> bool {
+    let deadline = std::time::Instant::now() + duration;
+    loop {
+        if cancel.is_some_and(PprofCancel::is_cancelled) {
+            return false;
+        }
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return true;
+        }
+        std::thread::sleep((deadline - now).min(Duration::from_millis(50)));
+    }
 }
 
 /// 同一时刻只允许一个 CPU 采集。
@@ -559,7 +1025,11 @@ const SAMPLE_HZ: i32 = 99;
 // 命名 runtime profile 的合成实现（heap/allocs/goroutine/block/mutex/threadcreate）
 // ---------------------------------------------------------------------------
 
-async fn named_profile_reply(name: &'static str, req: &http1::Request) -> PprofReply {
+async fn named_profile_reply(
+    name: &'static str,
+    req: &http1::Request,
+    cancel: Option<&PprofCancel>,
+) -> PprofReply {
     // `seconds` 参数：delta profile（Go 1.26 的 serveDeltaProfile 语义）。
     if let Some(raw) = form_value(req, "seconds").filter(|s| !s.is_empty()) {
         let Some(secs) = raw.parse::<i64>().ok().filter(|v| *v > 0) else {
@@ -571,10 +1041,23 @@ async fn named_profile_reply(name: &'static str, req: &http1::Request) -> PprofR
         if form_debug(req) != 0 {
             return PprofReply::text(400, "seconds and debug params are incompatible\n");
         }
-        // 与官方一致：等待 N 秒再返回（合成 profile 本身是瞬时快照）。
-        tokio::time::sleep(Duration::from_secs(secs as u64)).await;
+        // 与官方一致：`time.Duration(sec)*time.Second`（有符号溢出语义）；
+        // `i64::MAX` 秒绕成负数 ⇒ 立即；正数夹到安全上限，长等待另过独立
+        // 闸门，客户端断开时立即取消（不占着共享连接额度）。
+        let wait = go_duration_for_seconds(secs);
+        let _wait_permit = if wait.is_zero() {
+            None
+        } else {
+            match PPROF_WAIT_GATE.try_acquire() {
+                Ok(permit) => Some(permit),
+                Err(_) => return busy_reply(),
+            }
+        };
+        if !sleep_or_cancel(wait, cancel).await {
+            return cancelled_reply();
+        }
         return PprofReply::octet(
-            synthesize_profile(name, Some(secs as u64)),
+            synthesize_profile(name, Some(wait.as_secs())),
             Some(match name {
                 "allocs" => "allocs-delta",
                 "goroutine" => "goroutine-delta",
@@ -721,6 +1204,76 @@ fn process_cpu_nanos() -> u64 {
     0
 }
 
+/// 当前进程的 OS 线程数：作为 Rust 侧没有 Go scheduler 时的“goroutine 数”
+/// 与“已创建线程数”的近似（取不到时退回 1）。样本里会带 comment 说明。
+#[cfg(target_os = "linux")]
+fn process_thread_count() -> u64 {
+    if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("Threads:") {
+                if let Ok(n) = rest.trim().parse::<u64>() {
+                    return n.max(1);
+                }
+            }
+        }
+    }
+    1
+}
+
+#[cfg(windows)]
+fn process_thread_count() -> u64 {
+    windows_thread_count()
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
+fn process_thread_count() -> u64 {
+    1
+}
+
+#[cfg(windows)]
+fn windows_thread_count() -> u64 {
+    #[repr(C)]
+    struct ThreadEntry32 {
+        dw_size: u32,
+        cnt_usage: u32,
+        th32_thread_id: u32,
+        th32_owner_process_id: u32,
+        tp_base_pri: i32,
+        tp_delta_pri: i32,
+        dw_flags: u32,
+    }
+    const TH32CS_SNAPTHREAD: u32 = 0x0000_0004;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateToolhelp32Snapshot(flags: u32, process_id: u32) -> *mut core::ffi::c_void;
+        fn Thread32First(snapshot: *mut core::ffi::c_void, entry: *mut ThreadEntry32) -> i32;
+        fn Thread32Next(snapshot: *mut core::ffi::c_void, entry: *mut ThreadEntry32) -> i32;
+        fn GetCurrentProcessId() -> u32;
+        fn CloseHandle(handle: *mut core::ffi::c_void) -> i32;
+    }
+
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        // INVALID_HANDLE_VALUE 是 (HANDLE)-1。
+        if snapshot.is_null() || snapshot == usize::MAX as *mut core::ffi::c_void {
+            return 1;
+        }
+        let mut entry: ThreadEntry32 = std::mem::zeroed();
+        entry.dw_size = std::mem::size_of::<ThreadEntry32>() as u32;
+        let pid = GetCurrentProcessId();
+        let mut count = 0u64;
+        let mut more = Thread32First(snapshot, &mut entry) != 0;
+        while more {
+            if entry.th32_owner_process_id == pid {
+                count += 1;
+            }
+            more = Thread32Next(snapshot, &mut entry) != 0;
+        }
+        CloseHandle(snapshot);
+        count.max(1)
+    }
+}
+
 #[cfg(windows)]
 fn windows_process_cpu_nanos() -> u64 {
     #[repr(C)]
@@ -851,7 +1404,7 @@ fn encode_synthetic_profile(spec: SynthSpec) -> Vec<u8> {
     put_u64_field(&mut line, 2, 1);
     let mut location = Vec::new();
     put_u64_field(&mut location, 1, 1);
-    put_u64_field(&mut location, 3, 0x1000);
+    put_u64_field(&mut location, 3, SYNTH_FRAME_PC);
     put_bytes_field(&mut location, 4, &line);
     put_bytes_field(&mut out, 4, &location);
     // Function：id=1, name, system_name, filename, start_line=1。
@@ -903,6 +1456,7 @@ fn synthesize_profile(name: &str, delta_seconds: Option<u64>) -> Vec<u8> {
     } else {
         0
     };
+    let threads = process_thread_count();
 
     // (sample_type, value)；与 Go runtime 的 sample_type 顺序保持一致。
     let (types, values, period_type, period, default_type): SynthProfileParts = match name {
@@ -932,14 +1486,14 @@ fn synthesize_profile(name: &str, delta_seconds: Option<u64>) -> Vec<u8> {
         ),
         "goroutine" => (
             &[("goroutine", "count")],
-            vec![1],
+            vec![threads as i64],
             ("goroutine", "count"),
             1,
             "goroutine",
         ),
         "threadcreate" => (
             &[("threadcreate", "count")],
-            vec![1],
+            vec![threads as i64],
             ("threadcreate", "count"),
             1,
             "threadcreate",
@@ -961,13 +1515,42 @@ fn synthesize_profile(name: &str, delta_seconds: Option<u64>) -> Vec<u8> {
         ),
     };
 
+    // Go 的 `go tool pprof -top` 会把 comment 打印在头部；明确说明这些数据是
+    // 合成的、以及近似值的来源（避免把 OS 线程数 / 工作集误当作 Go runtime 数据）。
+    let comment = match name {
+        "heap" => Some(
+            "NFRP synthetic heap profile: no Rust heap sampler; inuse/alloc size approximates \
+             the process working set",
+        ),
+        "allocs" => Some(
+            "NFRP synthetic alloc profile: no Rust heap sampler; alloc/inuse size approximates \
+             the process working set",
+        ),
+        "goroutine" => Some(
+            "NFRP synthetic goroutine profile: no Go scheduler; one sample models the process, \
+             value = current OS thread count",
+        ),
+        "threadcreate" => Some(
+            "NFRP synthetic threadcreate profile: value = current OS thread count \
+             (no thread-creation sampling)",
+        ),
+        "block" => Some(
+            "NFRP synthetic block profile: Rust runtime has no block contention sampler; \
+             empty sample",
+        ),
+        _ => Some(
+            "NFRP synthetic mutex profile: Rust runtime has no mutex contention sampler; \
+             empty sample",
+        ),
+    };
+
     encode_synthetic_profile(SynthSpec {
         types,
         values,
         period_type,
         period,
         default_type,
-        comment: None,
+        comment,
         duration_seconds: delta_seconds,
     })
 }
@@ -980,6 +1563,7 @@ fn synthesize_profile_text(name: &str, debug: i64) -> String {
     } else {
         0
     };
+    let threads = process_thread_count();
     match name {
         "heap" | "allocs" => format!(
             "heap profile: 1: {mem} [1: {mem}] @ heap/1048576\n\
@@ -990,14 +1574,16 @@ fn synthesize_profile_text(name: &str, debug: i64) -> String {
              nfrp_rust_runtime()\n\
              \t<nfrp-rust-runtime>:1 +0x0\n"
             .to_string(),
-        "goroutine" => "goroutine profile: total 1\n\
-             1 @ 0x1000\n\
+        "goroutine" => format!(
+            "goroutine profile: total {threads}\n\
+             {threads} @ 0x1000\n\
              #\t0x1000\tnfrp_rust_runtime\t<nfrp-rust-runtime>:1\n"
-            .to_string(),
-        "threadcreate" => "threadcreate profile: total 1\n\
-             1 @ 0x1000\n\
+        ),
+        "threadcreate" => format!(
+            "threadcreate profile: total {threads}\n\
+             {threads} @ 0x1000\n\
              #\t0x1000\tnfrp_rust_runtime\t<nfrp-rust-runtime>:1\n"
-            .to_string(),
+        ),
         "mutex" => "--- mutex:\ncycles/second=1000000000\nsampling period=0\n".to_string(),
         // block（以及任何未知的兜底）：
         _ => "--- contention:\ncycles/second=1000000000\n".to_string(),
@@ -1306,7 +1892,12 @@ mod tests {
         );
         let rep = reply(PprofScope::WebServer, &r).await.unwrap();
         assert_eq!(rep.status, 200);
-        assert!(rep.body.starts_with(b"num_symbols: 1\n"));
+        assert_eq!(rep.body, b"num_symbols: 1\n0x1000 nfrp_rust_runtime\n");
+
+        // GET raw query（不带 `addr=`）同样按 `+` 切：0x1000 能解析，未知地址跳过。
+        let r = req("GET /debug/pprof/symbol?0x1000+0xdead+0 HTTP/1.1\r\nHost: x\r\n\r\n");
+        let rep = reply(PprofScope::WebServer, &r).await.unwrap();
+        assert_eq!(rep.body, b"num_symbols: 1\n0x1000 nfrp_rust_runtime\n");
 
         let r = req("POST /debug/pprof/symbol HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n");
         let rep = reply(PprofScope::MetricsServer, &r).await.unwrap();
@@ -1348,12 +1939,202 @@ mod tests {
         .await
         .is_none());
 
-        let r = req("GET /debug/pprof/trace?seconds=1 HTTP/1.1\r\nHost: x\r\n\r\n");
+        let r = req("GET /debug/pprof/trace?seconds=0.05 HTTP/1.1\r\nHost: x\r\n\r\n");
         let rep = reply(PprofScope::WebServer, &r).await.unwrap();
-        assert_eq!(rep.status, 501);
-        assert_eq!(rep.content_type, "text/plain; charset=utf-8");
-        assert!(String::from_utf8_lossy(&rep.body).contains("not supported"));
-        assert!(rep.headers.iter().any(|(k, _)| *k == "X-Go-Pprof"));
+        assert_eq!(rep.status, 200);
+        assert_eq!(rep.content_type, "application/octet-stream");
+        assert!(rep
+            .headers
+            .iter()
+            .any(|(k, v)| *k == "Content-Disposition" && *v == "attachment; filename=\"trace\""));
+        assert!(!rep.headers.iter().any(|(k, _)| *k == "X-Go-Pprof"));
+        assert!(rep.body.starts_with(b"go 1.26 trace\0\0\0"));
+        assert!(rep.body.ends_with(&[TR_EV_END_OF_GENERATION]));
+    }
+
+    /// 合成的 execution trace 必须是合法的 Go 1.26 trace v2 线格式：
+    /// 头、EventBatch 分帧、sync/strings/stacks/事件批次、EndOfGeneration，
+    /// 以及 region 时长 = 请求的 `seconds`（这里 250ms）。
+    #[test]
+    fn execution_trace_is_valid_go_1_26_wire_format() {
+        fn rd(data: &mut &[u8]) -> u64 {
+            let mut out = 0u64;
+            let mut shift = 0u32;
+            loop {
+                let b = data[0];
+                *data = &data[1..];
+                out |= u64::from(b & 0x7f) << shift;
+                if b & 0x80 == 0 {
+                    return out;
+                }
+                shift += 7;
+            }
+        }
+
+        const HDR: &[u8] = b"go 1.26 trace\0\0\0";
+        let duration_ns = 250_000_000u64;
+        let body = synthesize_execution_trace(
+            Duration::from_millis(250),
+            SystemTime::now(),
+            12_000_000,
+            12_400_000,
+        );
+        assert!(body.starts_with(HDR), "trace 必须带 go 1.26 头");
+        let mut rest = &body[HDR.len()..];
+
+        let mut saw_sync = false;
+        let mut saw_strings = false;
+        let mut saw_stacks = false;
+        let mut saw_eog = false;
+        let mut strings = Vec::<u8>::new();
+        let mut timed: Vec<(u8, u64, Vec<u64>)> = Vec::new();
+
+        while !rest.is_empty() {
+            if rest[0] == TR_EV_END_OF_GENERATION {
+                assert_eq!(rest.len(), 1, "EndOfGeneration 必须单独结尾");
+                saw_eog = true;
+                rest = &rest[1..];
+                break;
+            }
+            assert_eq!(rest[0], TR_EV_EVENT_BATCH, "批次必须以 EventBatch 开头");
+            rest = &rest[1..];
+            let generation = rd(&mut rest);
+            let m = rd(&mut rest);
+            let batch_ts = rd(&mut rest);
+            let len = rd(&mut rest) as usize;
+            assert_eq!(generation, 1);
+            assert!(len <= 64 << 10, "batch 超过 Go 的 MaxBatchSize");
+            let data = &rest[..len];
+            rest = &rest[len..];
+
+            match data[0] {
+                TR_EV_SYNC => {
+                    saw_sync = true;
+                    assert_eq!(m, TR_NO_THREAD);
+                    let mut p = &data[1..];
+                    assert_eq!(p[0], TR_EV_FREQUENCY);
+                    p = &p[1..];
+                    assert_eq!(rd(&mut p), TR_FREQUENCY, "frequency 必须 1e9");
+                    assert_eq!(p[0], TR_EV_CLOCK_SNAPSHOT);
+                    p = &p[1..];
+                    let _dt = rd(&mut p);
+                    assert_eq!(rd(&mut p), TR_BASE_TS, "mono 基准");
+                    let _sec = rd(&mut p);
+                    let _nsec = rd(&mut p);
+                    assert!(p.is_empty());
+                }
+                TR_EV_STRINGS => {
+                    saw_strings = true;
+                    let mut p = &data[1..];
+                    while !p.is_empty() {
+                        assert_eq!(p[0], TR_EV_STRING);
+                        p = &p[1..];
+                        let _id = rd(&mut p);
+                        let n = rd(&mut p) as usize;
+                        strings.extend_from_slice(&p[..n]);
+                        strings.push(0);
+                        p = &p[n..];
+                    }
+                }
+                TR_EV_STACKS => {
+                    saw_stacks = true;
+                    assert_eq!(m, TR_NO_THREAD);
+                    let mut p = &data[1..];
+                    assert_eq!(p[0], TR_EV_STACK);
+                    p = &p[1..];
+                    assert_eq!(rd(&mut p), 1, "stack id");
+                    assert_eq!(rd(&mut p), 1, "frame count");
+                    assert_eq!(rd(&mut p), 0x1000, "pc");
+                    assert_eq!(rd(&mut p), 1, "func string id");
+                    assert_eq!(rd(&mut p), 2, "file string id");
+                    assert_eq!(rd(&mut p), 1, "line");
+                    assert!(p.is_empty());
+                }
+                _ => {
+                    // 普通事件批次（M=1）：按 events.go 的 spec 读取 dt + args。
+                    assert_eq!(m, TR_M);
+                    let mut p = data;
+                    let mut ts = batch_ts;
+                    while !p.is_empty() {
+                        let typ = p[0];
+                        p = &p[1..];
+                        let nargs = match typ {
+                            TR_EV_PROC_STATUS | TR_EV_PROC_START | TR_EV_GO_START => 2,
+                            TR_EV_GO_CREATE | TR_EV_USER_REGION_BEGIN | TR_EV_USER_REGION_END => 3,
+                            TR_EV_USER_TASK_BEGIN => 4,
+                            TR_EV_HEAP_ALLOC => 1,
+                            TR_EV_USER_TASK_END => 2,
+                            TR_EV_GO_DESTROY | TR_EV_PROC_STOP => 0,
+                            other => panic!("unexpected trace event {other}"),
+                        };
+                        let dt = rd(&mut p);
+                        ts = ts.saturating_add(dt);
+                        let mut args = Vec::with_capacity(nargs);
+                        for _ in 0..nargs {
+                            args.push(rd(&mut p));
+                        }
+                        timed.push((typ, ts, args));
+                    }
+                }
+            }
+        }
+
+        assert!(saw_eog && rest.is_empty(), "必须以 EndOfGeneration 收尾");
+        assert!(saw_sync && saw_strings && saw_stacks);
+        let text = String::from_utf8_lossy(&strings);
+        for needle in [
+            "nfrp_rust_runtime",
+            "<nfrp-rust-runtime>",
+            "NFRP synthetic execution trace",
+            "trace capture (synthetic",
+        ] {
+            assert!(text.contains(needle), "strings 缺 {needle}");
+        }
+
+        // 事件序列：P 初始化 → GoCreate/GoStart → task/region → 5×heap →
+        // region/task 结束 → GoDestroy/ProcStop。
+        let types: Vec<u8> = timed.iter().map(|(t, _, _)| *t).collect();
+        assert_eq!(
+            types,
+            vec![
+                TR_EV_PROC_STATUS,
+                TR_EV_PROC_START,
+                TR_EV_GO_CREATE,
+                TR_EV_GO_START,
+                TR_EV_USER_TASK_BEGIN,
+                TR_EV_USER_REGION_BEGIN,
+                TR_EV_HEAP_ALLOC,
+                TR_EV_HEAP_ALLOC,
+                TR_EV_HEAP_ALLOC,
+                TR_EV_HEAP_ALLOC,
+                TR_EV_HEAP_ALLOC,
+                TR_EV_USER_REGION_END,
+                TR_EV_USER_TASK_END,
+                TR_EV_GO_DESTROY,
+                TR_EV_PROC_STOP,
+            ]
+        );
+        let region_begin = timed
+            .iter()
+            .find(|(t, _, _)| *t == TR_EV_USER_REGION_BEGIN)
+            .unwrap();
+        let region_end = timed
+            .iter()
+            .find(|(t, _, _)| *t == TR_EV_USER_REGION_END)
+            .unwrap();
+        assert_eq!(
+            region_end.1 - region_begin.1,
+            duration_ns,
+            "region 时长必须等于请求的 seconds"
+        );
+        let heap: Vec<u64> = timed
+            .iter()
+            .filter(|(t, _, _)| *t == TR_EV_HEAP_ALLOC)
+            .map(|(_, _, a)| a[0])
+            .collect();
+        assert_eq!(heap.first(), Some(&12_000_000));
+        assert_eq!(heap.last(), Some(&12_400_000));
+        assert!(heap.windows(2).all(|w| w[0] <= w[1]), "heap 应单调");
     }
 
     #[tokio::test]
@@ -1417,9 +2198,9 @@ mod tests {
             let text = String::from_utf8(rep.body).unwrap();
             match name {
                 "heap" | "allocs" => assert!(text.starts_with("heap profile: 1:"), "{text}"),
-                "goroutine" => assert!(text.starts_with("goroutine profile: total 1"), "{text}"),
+                "goroutine" => assert!(text.starts_with("goroutine profile: total "), "{text}"),
                 "threadcreate" => {
-                    assert!(text.starts_with("threadcreate profile: total 1"), "{text}")
+                    assert!(text.starts_with("threadcreate profile: total "), "{text}")
                 }
                 "block" => assert!(text.starts_with("--- contention:"), "{text}"),
                 "mutex" => assert!(text.starts_with("--- mutex:"), "{text}"),
@@ -1580,5 +2361,174 @@ mod tests {
             body.contains("NFRP synthetic process-level CPU profile"),
             "缺失合成 profile 的说明 comment"
         );
+    }
+
+    /// Go `time.Duration` 的有符号溢出语义 + 真实 sleep 上限。
+    #[test]
+    fn go_duration_wraps_like_go_and_caps_real_sleep() {
+        assert_eq!(go_duration_for_seconds(0), Duration::ZERO);
+        assert_eq!(go_duration_for_seconds(-1), Duration::ZERO);
+        // (2^63-1) * 1e9 mod 2^64 = -1e9 ns ⇒ Go 的 time.After 立即触发。
+        assert_eq!(go_duration_for_seconds(i64::MAX), Duration::ZERO);
+        assert_eq!(go_duration_for_seconds(1), Duration::from_secs(1));
+        assert_eq!(go_duration_for_seconds(300), Duration::from_secs(300));
+        assert_eq!(go_duration_for_seconds(1_000_000_000), MAX_PROFILE_WAIT);
+
+        assert_eq!(go_duration_for_seconds_f64(0.5), Duration::from_millis(500));
+        assert_eq!(go_duration_for_seconds_f64(0.0), Duration::ZERO);
+        // 越界 / NaN / Inf：float→int64（amd64）得负数 ⇒ 立即。
+        assert_eq!(go_duration_for_seconds_f64(f64::NAN), Duration::ZERO);
+        assert_eq!(go_duration_for_seconds_f64(f64::INFINITY), Duration::ZERO);
+        assert_eq!(go_duration_for_seconds_f64(1e300), Duration::ZERO);
+        assert_eq!(
+            go_duration_for_seconds_f64(9_223_372_036_854_775_807.0),
+            Duration::ZERO
+        );
+        assert_eq!(
+            go_duration_for_seconds_f64(1_000_000_000.0),
+            MAX_PROFILE_WAIT
+        );
+    }
+
+    /// r29 F1：`seconds=i64::MAX` 在 Go 里会溢出成负 duration ⇒ 立即返回；
+    /// 不能把匿名 pprof 连接睡死（named delta / profile / trace 都要快）。
+    #[tokio::test]
+    async fn max_int64_seconds_returns_immediately() {
+        let started = std::time::Instant::now();
+        let r =
+            req("GET /debug/pprof/heap?seconds=9223372036854775807 HTTP/1.1\r\nHost: x\r\n\r\n");
+        let rep = reply(PprofScope::WebServer, &r).await.unwrap();
+        assert_eq!(rep.status, 200);
+        assert!(rep.headers.iter().any(
+            |(k, v)| *k == "Content-Disposition" && *v == "attachment; filename=\"heap-delta\""
+        ));
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "i64::MAX 的 delta profile 必须立即返回：{:?}",
+            started.elapsed()
+        );
+
+        let r =
+            req("GET /debug/pprof/profile?seconds=9223372036854775807 HTTP/1.1\r\nHost: x\r\n\r\n");
+        let rep = reply(PprofScope::WebServer, &r).await.unwrap();
+        assert_eq!(rep.status, 200);
+        assert_eq!(rep.content_type, "application/octet-stream");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "i64::MAX 的 CPU profile 必须立即返回：{:?}",
+            started.elapsed()
+        );
+
+        let r =
+            req("GET /debug/pprof/trace?seconds=9223372036854775807 HTTP/1.1\r\nHost: x\r\n\r\n");
+        let rep = reply(PprofScope::WebServer, &r).await.unwrap();
+        assert_eq!(rep.status, 200);
+        assert!(rep.body.starts_with(b"go 1.26 trace"), "trace 仍须合法");
+    }
+
+    /// r29 F1：客户端断开触发取消后，delta / trace / profile 的等待立即结束
+    /// （回 499，不再把 128 连接闸门占满），且 CPU 采集锁很快释放。
+    #[tokio::test]
+    async fn cancellation_aborts_waits_promptly() {
+        // named delta：30s 的等待在 ~30ms 被取消。
+        let cancel = PprofCancel::new();
+        let c = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            c.cancel();
+        });
+        let started = std::time::Instant::now();
+        let r = req("GET /debug/pprof/heap?seconds=30 HTTP/1.1\r\nHost: x\r\n\r\n");
+        let rep = reply_cancellable(PprofScope::WebServer, &r, Some(cancel))
+            .await
+            .unwrap();
+        assert_eq!(rep.status, 499);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "delta 取消没生效：{:?}",
+            started.elapsed()
+        );
+
+        // trace：同上。
+        let cancel = PprofCancel::new();
+        let c = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            c.cancel();
+        });
+        let started = std::time::Instant::now();
+        let r = req("GET /debug/pprof/trace?seconds=30 HTTP/1.1\r\nHost: x\r\n\r\n");
+        let rep = reply_cancellable(PprofScope::WebServer, &r, Some(cancel))
+            .await
+            .unwrap();
+        assert_eq!(rep.status, 499);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "trace 取消没生效：{:?}",
+            started.elapsed()
+        );
+
+        // profile：取消后返回 499；后台采集线程应在 50ms 粒度内醒来并释放
+        // PROFILE_LOCK（随后零等待 profile 必须 200，不能一直 500）。
+        let cancel = PprofCancel::new();
+        let c = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            c.cancel();
+        });
+        let started = std::time::Instant::now();
+        let r = req("GET /debug/pprof/profile?seconds=30 HTTP/1.1\r\nHost: x\r\n\r\n");
+        let rep = reply_cancellable(PprofScope::WebServer, &r, Some(cancel))
+            .await
+            .unwrap();
+        assert_eq!(rep.status, 499);
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "profile 取消没生效：{:?}",
+            started.elapsed()
+        );
+        let mut released = false;
+        for _ in 0..40 {
+            let r = req(
+                "GET /debug/pprof/profile?seconds=9223372036854775807 HTTP/1.1\r\nHost: x\r\n\r\n",
+            );
+            if reply(PprofScope::WebServer, &r).await.unwrap().status == 200 {
+                released = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(released, "取消后 CPU 采集锁没有释放");
+
+        // 已取消的信号立即生效（不进入任何 sleep）。
+        let cancel = PprofCancel::new();
+        cancel.cancel();
+        let started = std::time::Instant::now();
+        let r = req("GET /debug/pprof/heap?seconds=30 HTTP/1.1\r\nHost: x\r\n\r\n");
+        let rep = reply_cancellable(PprofScope::WebServer, &r, Some(cancel))
+            .await
+            .unwrap();
+        assert_eq!(rep.status, 499);
+        assert!(started.elapsed() < Duration::from_millis(500));
+    }
+
+    /// 长等待独立闸门：占满 16 个槽后，新长请求立即 503（不 sleep / 不占共享
+    /// 连接闸门）；释放后恢复。
+    #[tokio::test]
+    async fn long_waits_have_their_own_gate() {
+        let mut permits = Vec::new();
+        while let Ok(permit) = PPROF_WAIT_GATE.try_acquire() {
+            permits.push(permit);
+        }
+        assert!(!permits.is_empty());
+        let r = req("GET /debug/pprof/trace?seconds=0.05 HTTP/1.1\r\nHost: x\r\n\r\n");
+        let started = std::time::Instant::now();
+        let rep = reply(PprofScope::WebServer, &r).await.unwrap();
+        assert_eq!(rep.status, 503);
+        assert!(rep.body.starts_with(b"pprof busy"));
+        assert!(started.elapsed() < Duration::from_millis(500));
+        drop(permits);
+        let rep = reply(PprofScope::WebServer, &r).await.unwrap();
+        assert_eq!(rep.status, 200);
     }
 }

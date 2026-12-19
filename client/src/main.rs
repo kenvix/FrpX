@@ -20,6 +20,8 @@ mod visitor;
 // VirtualNet 客户端侧随 feature 裁剪
 #[cfg(feature = "vnet")]
 mod vnet;
+#[cfg(feature = "vnet")]
+mod vnet_wire;
 mod web;
 
 mod admin;
@@ -444,6 +446,24 @@ async fn main() -> Result<()> {
         cfg.visitors.len()
     );
 
+    // VirtualNet 的官方 frp STCP 线协议（`[virtualNet] mode = "official"`）。
+    // 必须早于 visitor 任务启动：visitor 的 `virtual_net` 插件要用这个运行时。
+    // 官方 frps 没有 VNet 专用端口；provider 的工作连接和 visitor 的 STCP
+    // 连接都走普通 frp 控制/工作连接，所以这里只打开本机 TUN，不主动连服务端。
+    #[cfg(feature = "vnet")]
+    let _official_vnet = if cfg.virtual_net.is_official_mode() {
+        let runtime = vnet_wire::start(cfg.clone()).await?;
+        info!(
+            tun = runtime.tun_name(),
+            address = %cfg.virtual_net.address,
+            "VirtualNet 使用官方 STCP virtual_net 线协议（NFRP 原生 vnet_port 未启用）"
+        );
+        vnet_wire::install(runtime.clone());
+        Some(runtime)
+    } else {
+        None
+    };
+
     // visitor 是**进程级**的：本地监听只绑一次，跨重连复用。
     // 通过 watch 通道拿到"当前有效的控制会话"，避免重连后拿到已死的连接。
     let (session_tx, session_rx) = tokio::sync::watch::channel::<Option<Arc<ClientSession>>>(None);
@@ -457,7 +477,7 @@ async fn main() -> Result<()> {
     // 与普通代理不同，它**不是**由控制会话驱动的：控制连接断了虚拟网络照样
     // 应该重连（两条连接本来就独立），所以单独起一个常驻任务。
     #[cfg(feature = "vnet")]
-    if cfg.virtual_net.is_enabled() {
+    if cfg.virtual_net.is_enabled() && !cfg.virtual_net.is_official_mode() {
         // 上面 `validate_virtual_net_preflight` 已做过地址/网段/MTU 校验。
         // 官方 v0.72.1 的 `[virtualNet]` 没有 `serverPort`：未显式配置时用
         // 默认端口（见 `VirtualNetConfig::effective_server_port`），不再报错。

@@ -47,7 +47,7 @@ mod tcpmux;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use http::{handle_http, handle_http_prefilled, parse_upstream_head};
+pub(crate) use http::{handle_http, handle_http_preparsed, parse_upstream_head};
 pub(crate) use listen::serve_conn;
 pub use listen::{bind, run_vhost, VhostOpts};
 pub use router::{VhostKind, VhostReclaimProbe, VhostRoute, VhostTable};

@@ -26,7 +26,7 @@
 
 ```toml
 [dependencies]
-nfrp-common = "0.6"
+nfrp-common = "0.7"
 ```
 
 ## 模块导览
@@ -99,8 +99,14 @@ assert_eq!(key.len(), 16); // AES-128
 ## Round 28 要点
 
 - h2c 解析/桥接、VNet IPv6 地址池与 NDP/ICMPv6、KCP kcp-go 10+3 FEC、QUIC TLS 选项、HTTP pprof/assets 路由均以 `common` 库实现；`pprof_http` 提供与 Go 兼容的 `/debug/pprof/*` 响应。
-- `pprofEnable`：`profile` 默认 30 秒、无 60 秒上限；非 64 位 Unix x86_64/aarch64 返回合法合成 pprof（200），`trace` 返回 501；`heap`/`allocs`/`goroutine`/`block`/`mutex`/`threadcreate` 返回合法合成 pprof。
+- `pprofEnable`：`profile` 默认 30 秒，正数等待最多 300 秒，Go `int64` duration 溢出立即返回；长等待共用 16 槽闸门，满时回 503；非 64 位 Unix x86_64/aarch64 返回合法合成 pprof（200），`trace` 返回合法合成 Go 1.26 trace v2（200）；`heap`/`allocs`/`goroutine`/`block`/`mutex`/`threadcreate` 返回合法合成 pprof。
 - VirtualNet 同时支持 IPv4/IPv6（`fd00::/64`）；其 NFrp 原生控制面与官方 frp **不互通**（帧格式相同，控制通道不同）。KCP FEC 线格式对齐 kcp-go v5.6.73；QUIC 在 `tls.enable=false` 时忽略 CA/证书文件，使用 insecure-skip-verify 且不带客户端证书。
+
+## Round 29 要点
+
+- `pprof_http`：`trace` 返回合法合成 Go 1.26 trace v2（200）；profile/trace/delta 等待上限 300 秒，`int64` 溢出立即返回；16 槽长等待闸门满时 503；heap/allocs/goroutine/block/mutex/threadcreate 为合成/metadata pprof。
+- 配置解析：legacy INI include、`localIP`/`localPort` 缺省、`proxyProtocolVersion` 精确校验、`allowPorts` Go 零值语义、`-c ""`；OIDC 同步 JWKS 刷新、discovery issuer/alg 校验与空 `sub` 处理；NLink `batch_work_conn` 协商、`features=[]` 不发 preamble、knock 发送器；VNet `mode = "official"` 客户端使用的官方 STCP wire 实现。
+- `kcp` 瞬态 UDP recv 错误容忍（Windows 混用 xtcp）；`quic` 服务端接受官方 frpc 的 `IP:port` SNI；KCP FEC/TLS 与 Round 28 相同。
 
 ## 许可
 

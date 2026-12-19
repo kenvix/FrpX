@@ -1946,7 +1946,17 @@ async fn kcp_accept(
                     Some(buf[..n].to_vec()),
                 ));
             }
-            Ok(Err(e)) => return Err(e).context("读取 P2P 数据报失败"),
+            Ok(Err(e)) => {
+                // Windows 上 UDP socket 在之前 send_to 触发了 ICMP port
+                // unreachable 后，下一次 recv_from 会返回 WSAECONNRESET
+                // (10054) / WSAECONNREFUSED (10061)。NAT 打洞阶段这很常见
+                // （候选地址里总有对端还没 bind / 已关闭的端口，官方 frpc
+                // 的 KCP visitor 也会先关掉 listenConn 再重新 DialUDP），
+                // 不能当成致命错误退出 —— 否则官方 frpc visitor ↔ NFRP
+                // provider 的 KCP 打洞（NNO/ONO）会在 Windows 上稳定失败。
+                debug!(error = %e, "KCP 等待入站数据报时 recv_from 出错，忽略并继续");
+                continue;
+            }
             Err(_) => continue,
         }
     }
@@ -4010,5 +4020,49 @@ mod tests {
             "disableAssistedAddrs=true 必须不发送 assisted"
         );
         responder.abort();
+    }
+
+    /// Round 29：Windows 上向已关闭候选端口 `send_to` 会触发 ICMP port
+    /// unreachable，下一次 `recv_from` 返回 WSAECONNRESET(10054)。KCP 打洞
+    /// 在等首包期间必须忽略这种瞬时错误，不能直接失败。
+    ///
+    /// 官方 frpc 的 KCP visitor 先关掉 listenConn 再重新 DialUDP；NNO/ONO
+    /// （官方 visitor ↔ NFRP provider）KCP 打洞在修复前稳定报
+    /// 「读取 P2P 数据报失败: 远程主机强迫关闭了一个现有的连接」。
+    #[cfg(feature = "kcp")]
+    #[tokio::test]
+    async fn kcp_accept_tolerates_udp_icmp_recv_error() {
+        let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let sock_addr = sock.local_addr().unwrap();
+
+        // 一个刚释放的端口：往里 send_to 会收到 ICMP port unreachable。
+        let closed = {
+            let s = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            s.local_addr().unwrap()
+        };
+
+        let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = peer.local_addr().unwrap();
+        tokio::spawn(async move {
+            // 先让 kcp_accept 发一轮 PUNCH_MAGIC 到 closed 端口并吃到 ICMP。
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            let _ = peer.send_to(b"kcp-first-packet", sock_addr).await;
+        });
+
+        let stream = tokio::time::timeout(
+            Duration::from_secs(5),
+            kcp_accept(
+                sock,
+                &[closed],
+                &[peer_addr],
+                "sid",
+                Duration::from_secs(3),
+                1,
+            ),
+        )
+        .await
+        .expect("kcp_accept 不应挂死")
+        .expect("ICMP 触发的 recv_from 错误应被忽略，随后应收到对端首包");
+        drop(stream);
     }
 }

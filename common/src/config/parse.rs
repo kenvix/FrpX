@@ -211,24 +211,32 @@ fn deserialize_strict<T: DeserializeOwned>(value: &toml::Value, kind: &str) -> R
 /// 真正的 `enabled`/`start` 过滤与 `tcpmux`/`annotations` 校验都在合并之后
 /// 对整个集合做一次（[`finalize_client_config`]）。这样 include 文件里写的
 /// `enabled = false` 或无效代理才会和主配置走完全相同的路径。
-pub(super) fn parse_include_file(raw: &str) -> Result<ClientConfig> {
+pub(super) fn parse_include_file(raw: &str, legacy_ini: bool) -> Result<ClientConfig> {
     // 与上游 `LoadAdditionalClientConfigs` → `LoadConfigureFromFile` 一致：
-    // include 文件同样先做 Go 模板渲染，再嗅探 INI / TOML。
+    // include 文件同样先做 Go 模板渲染。
     let rendered = render_config_template(raw)?;
     let raw = rendered.as_str();
-    // legacy INI 的 includes 由它自己的 `[common]` 段承载，这里只处理
-    // TOML / JSON / YAML（与主配置共用 `decode_config_value` 的格式识别）。
-    if crate::frp_legacy::is_legacy_ini(raw) {
+    //
+    // include 文件的格式**由主配置决定**（不是重新嗅探）：
+    //
+    // * legacy INI 主配置：官方 `legacy.ParseClientConfig` 用
+    //   `getIncludeContents` 把 include 文件原文拼进主 INI 缓冲区，再交给
+    //   `LoadAllProxyConfsFromIni` —— include 里只有代理/访客段，**不要求
+    //   `[common]`**（有也会被当作 common 跳过）。NFRP 解析时补一个
+    //   `[common]` 头再走 legacy 解码。
+    // * TOML/JSON/YAML 主配置：官方 `LoadAdditionalClientConfigs` 对每个
+    //   include 调 `LoadConfigureFromFile`（TOML/JSON/YAML 解码），**不会**
+    //   识别 legacy INI —— 即使 include 里写了 `[common]`，也会被当成未知
+    //   字段拒绝（strict）。所以这条路径不能走 legacy 解析。
+    if legacy_ini {
         // 官方 legacy includes 文件通常只有代理段（如 [ssh]），没有
-        // [common]。补一个空的 [common] 头部让它走 legacy 解析，而不是把
-        // INI 当 TOML 解析。
-        let has_common = raw
-            .lines()
-            .any(|l| l.trim().eq_ignore_ascii_case("[common]"));
-        if has_common {
-            return decode_client_rendered(raw);
-        }
-        return decode_client_rendered(&format!("[common]\n{raw}"));
+        // [common]。补一个含占位 `server_addr` 的 [common] 头部让它走 legacy
+        // 解析（`ClientConfig.server_addr` 没有 serde default，而 include 的
+        // common 段最终并不使用）。include 自带 [common] 时 parse_ini 合并同名
+        // 段，同样能过。
+        return decode_client_rendered(&format!(
+            "[common]\nserver_addr = \"include-placeholder\"\n{raw}"
+        ));
     }
 
     let decoded = decode_config_value(raw)?;
@@ -470,6 +478,7 @@ fn decode_client_rendered(raw: &str) -> Result<ClientConfig> {
         let unsupported = crate::frp_config::unsupported_fields_ini(raw);
         let mut cfg: ClientConfig = value.try_into()?;
         cfg.unsupported_fields = unsupported;
+        cfg.legacy_format = true;
         cfg
     } else {
         parse_client_toml_rendered(raw)?

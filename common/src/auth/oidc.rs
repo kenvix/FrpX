@@ -40,7 +40,7 @@
 //! （经典的 alg 混淆攻击就是拿 `none` 伪造 token）。
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock, Weak};
+use std::sync::{Arc, Condvar, RwLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -568,32 +568,52 @@ struct Jwks {
     fetched_at: SystemTime,
 }
 
-/// 后台刷新 JWKS 的最小间隔（成功或失败都算一次尝试）。
+/// 验签触发的 JWKS 刷新最小间隔（成功或失败都算一次尝试）。
 ///
-/// 未知 `kid` / JWKS 过期都只触发**至多一次**后台刷新；限速既防止 IdP 轮换
-/// 密钥时大量并发登录把它打爆，也防止伪造 token 刷登录错误来放大请求。
-/// 对齐 go-oidc `RemoteKeySet` 的“未知 kid 时重新拉取”策略，但改成不阻塞
-/// 当前这次同步验签的后台任务（首次失败、重试即成功）。
-const JWKS_BACKGROUND_REFRESH_MIN_INTERVAL: Duration = Duration::from_secs(10);
+/// 未知 `kid` / JWKS 过期时会在**本次验签内**同步刷新并重试（对齐 go-oidc
+/// `RemoteKeySet.verify`：缓存里找不到 kid 就重新拉取）；限速防止大量并发登录
+/// 或伪造 token 把 IdP 打爆，也避免失败后每个登录都重复等待网络。
+const JWKS_REFRESH_MIN_INTERVAL: Duration = Duration::from_secs(10);
 
-/// 后台刷新状态（短临界区，不跨 await；真正的网络请求由 `refresh_lock` 串行）。
+/// 一次同步刷新（含等待并发刷新）的墙钟上限。
+///
+/// 必须小于服务端握手总超时（30 秒）与官方 prelogin 闸门（30 秒）：IdP 挂掉时
+/// 登录失败要在此之前收尾。刷新本身是 `refresh()` 的 `timeout`，此时不返回
+/// “已刷新”，由调用方按失败语义处理（未知 kid 直接拒绝；仅 stale 时回退旧 keys）。
+const JWKS_SYNC_REFRESH_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// 同步刷新状态（短临界区，不跨网络；真正的网络请求由 `refresh_lock` 串行）。
 #[derive(Debug, Default)]
 struct RefreshState {
-    /// 是否已有后台刷新任务在跑；避免并发触发多个任务。
+    /// 是否已有一次同步刷新被认领（leader 正在或即将拉取）。
     in_flight: bool,
-    /// 上一次触发后台刷新的时间（用于限速）。
+    /// 上一次刷新尝试的**开始**时间（成功/失败都记；限速用）。
     last_attempt: Option<Instant>,
+    /// 成功刷新的代次：每次成功 +1。等待并发刷新的调用者据此判断“等待期间
+    /// 是否已有一次成功刷新”，从而无需自己再打一次 IdP。
+    generation: u64,
+    /// 最近一次同步刷新尝试的结果（失败文本）；供并发等待者复用同一结果。
+    last_result: Option<Result<(), String>>,
 }
 
-/// 后台刷新任务结束（成功 / 失败 / panic / abort）时复位 `in_flight`。
-struct BackgroundRefreshGuard {
-    verifier: Arc<OidcVerifier>,
+/// 一次同步刷新的结果。
+enum SyncRefreshOutcome {
+    /// 本次调用（或等待中的并发调用）成功更新了 JWKS，应重读 keys 重试验签。
+    Refreshed,
+    /// 距上次尝试不足 [`JWKS_REFRESH_MIN_INTERVAL`]，本次没有访问 IdP。
+    RateLimited,
+    /// 刷新失败 / 等待超时；携带错误给调用方并入最终报错。
+    Failed(anyhow::Error),
 }
 
-impl Drop for BackgroundRefreshGuard {
-    fn drop(&mut self) {
-        self.verifier.finish_background_refresh();
-    }
+/// 用某个 JWKS 快照验签的结果（决定是否值得刷新后重试）。
+enum VerifyTokenOutcome {
+    Valid(serde_json::Value),
+    /// 密钥层面未通过（未知 kid / 候选 key 未验过 / alg 不匹配）：同步刷新
+    /// JWKS 后重试可能成功。
+    Retryable(anyhow::Error),
+    /// 签名已经通过，但 claims（iss/aud/exp/nbf）不合法；刷新无济于事。
+    Rejected(anyhow::Error),
 }
 
 /// OIDC 服务端校验器。
@@ -613,6 +633,12 @@ pub struct OidcVerifier {
     /// JWKS 地址；先从 issuer 拉 discovery 文档得到，拉不到就按 OIDC 惯例
     /// 拼 `<issuer>/.well-known/jwks.json`。
     jwks_uri: RwLock<Option<String>>,
+    /// IdP discovery 声明的 `id_token_signing_alg_values_supported`（已与
+    /// [`SUPPORTED_ALGS`] 求交，空 / 缺失按 go-oidc 默认 `RS256`）。
+    ///
+    /// `None` = 尚未通过 discovery 获取（静态测试 JWKS / discovery 不可用走惯例
+    /// 路径），此时沿用固定白名单 [`SUPPORTED_ALGS`]。
+    allowed_signing_algs: RwLock<Option<Vec<String>>>,
     jwks: RwLock<Option<Arc<Jwks>>>,
     /// 登录成功过的 **subject → run_id** 绑定表。
     ///
@@ -633,11 +659,18 @@ pub struct OidcVerifier {
     subjects: RwLock<std::collections::HashMap<String, SubjectBinding>>,
     /// 绑定代次发号器。
     next_binding_generation: AtomicU64,
-    /// 串行化所有 `refresh()`（启动时显式刷新 vs 后台自动刷新）。
+    /// 串行化所有 `refresh()`（启动时显式刷新 vs 验签内同步刷新）。
     refresh_lock: tokio::sync::Mutex<()>,
-    /// 后台刷新去重 / 限速状态。
+    /// 验签触发的同步刷新去重 / 限速状态。
     refresh_state: std::sync::Mutex<RefreshState>,
-    /// 自引用弱引用：`verify_token(&self)` 要把 `Arc<Self>` move 进后台刷新任务。
+    /// 等待并发同步刷新（`in_flight`）的调用者；leader 完成 / 失败后 `notify_all`。
+    refresh_cv: Condvar,
+    /// 验签触发同步刷新的超时（毫秒）；默认 [`JWKS_SYNC_REFRESH_TIMEOUT`]。
+    ///
+    /// 单独存一份是为了单测能把它调短（`set_sync_refresh_timeout_for_test`），
+    /// 否则验证“IdP 挂起时不会无限阻塞”要真等 10 秒。
+    sync_refresh_timeout_ms: AtomicU64,
+    /// 自引用弱引用：`verify_token(&self)` 要把 `Arc<Self>` move 进同步刷新任务。
     ///
     /// `Arc::new_cyclic` 填充；`Weak` 不形成引用环。升级失败说明 verifier 已经
     /// 被丢弃，此时不需要（也不应该）再刷新。
@@ -708,11 +741,14 @@ impl OidcVerifier {
             cfg,
             control_token,
             jwks_uri: RwLock::new(None),
+            allowed_signing_algs: RwLock::new(None),
             jwks: RwLock::new(None),
             subjects: RwLock::new(Default::default()),
             next_binding_generation: AtomicU64::new(0),
             refresh_lock: tokio::sync::Mutex::new(()),
             refresh_state: std::sync::Mutex::new(RefreshState::default()),
+            refresh_cv: Condvar::new(),
+            sync_refresh_timeout_ms: AtomicU64::new(JWKS_SYNC_REFRESH_TIMEOUT.as_millis() as u64),
             this: weak.clone(),
         }))
     }
@@ -741,7 +777,7 @@ impl OidcVerifier {
     /// 但要在日志里说清楚"现在没人能登录成功"，否则现象是"所有客户端都登不上，
     /// 而服务端日志一片安静"。
     pub async fn refresh(&self) -> Result<()> {
-        // 启动显式刷新与后台自动刷新共用同一把闸：两个 refresh 同时打 IdP
+        // 启动显式刷新与验签内同步刷新共用同一把闸：两个 refresh 同时打 IdP
         // 既浪费请求，也可能让“旧响应”最后写入覆盖“新响应”。
         let _gate = self.refresh_lock.lock().await;
         self.refresh_inner().await
@@ -778,68 +814,241 @@ impl OidcVerifier {
         Ok(())
     }
 
-    /// 未知 `kid` / JWKS 过期 / 验签失败时触发一次限速的后台刷新。
-    ///
-    /// 为什么是后台任务：`verify_token` 是同步函数（异步登录路径里直接调用），
-    /// 不能 await `refresh()`。后台刷新完成后更新的是**同一个 `Arc<OidcVerifier>`**
-    /// 里的 `jwks`（不替换 verifier，`subjects` 绑定表原样保留）；当前这次
-    /// 登录会用旧 keys 失败，调用方重试即可。
-    ///
-    /// 用 `in_flight` + `last_attempt` 限速：密钥轮换时大量并发登录只打 IdP
-    /// 一次；IdP 挂掉时也不会每次失败登录都去穿透。与 go-oidc `RemoteKeySet`
-    /// 的“未知 kid 就重新拉取”语义对齐（只是不阻塞本次验签）。
-    fn trigger_background_refresh(&self, reason: &str) {
-        let now = Instant::now();
-        {
-            let mut st = self.refresh_state.lock().unwrap_or_else(|e| e.into_inner());
-            if st.in_flight {
-                return;
-            }
-            if let Some(last) = st.last_attempt {
-                if now.duration_since(last) < JWKS_BACKGROUND_REFRESH_MIN_INTERVAL {
-                    tracing::debug!(reason, "JWKS 后台刷新仍在限速窗口内，跳过");
-                    return;
-                }
-            }
-            st.in_flight = true;
-            st.last_attempt = Some(now);
-        }
-        let Some(this) = self.this.upgrade() else {
-            // verifier 已经被丢弃（比如 reload 换了 SecurityContext）。
-            self.finish_background_refresh();
-            return;
-        };
-        let Ok(handle) = tokio::runtime::Handle::try_current() else {
-            // 同步调用 / 纯单测里没有 tokio runtime：本次不刷新，但必须把
-            // in_flight 复位，否则之后所有触发都会被当成“已有刷新在跑”。
-            self.finish_background_refresh();
-            tracing::debug!(reason, "当前没有 tokio 运行时，跳过 JWKS 后台刷新");
-            return;
-        };
-        let reason = reason.to_string();
-        handle.spawn(async move {
-            let _reset = BackgroundRefreshGuard {
-                verifier: this.clone(),
-            };
-            match this.refresh().await {
-                Ok(()) => tracing::info!(%reason, "OIDC JWKS 后台刷新成功"),
-                Err(e) => tracing::warn!(error = %e, %reason, "OIDC JWKS 后台刷新失败"),
-            }
-        });
+    fn sync_refresh_timeout(&self) -> Duration {
+        Duration::from_millis(self.sync_refresh_timeout_ms.load(Ordering::Relaxed))
     }
 
-    fn finish_background_refresh(&self) {
-        let mut st = self.refresh_state.lock().unwrap_or_else(|e| e.into_inner());
+    /// 在同步 `verify_token` 内执行一次有界的 `refresh()`。
+    ///
+    /// 调用约定：多线程 Tokio runtime（生产 `#[tokio::main]`）下，
+    /// [`Self::refresh_sync_singleflight`] 已把整个等待/刷新流程包在
+    /// `block_in_place` 里，并通过 `mt_handle` 传入当前 runtime 的 `Handle`：
+    /// 这里直接 `Handle::block_on` 复用该 runtime（Tokio 会补 worker，不会
+    /// 因为等待刷新饿死其它任务）。
+    ///
+    /// 单线程 Tokio runtime（`#[tokio::test]` 默认）或完全没有 runtime 时不能
+    /// `block_in_place`，也不能在被占住的当前线程上驱动 Tokio IO，因此起一个
+    /// 独立运行时线程执行同一个 `refresh()`，调用方有界等待结果。
+    ///
+    /// 两种情况都由 [`Self::refresh_bounded`] 的 `tokio::time::timeout` 截断，
+    /// 不会因为 IdP 挂起而无限阻塞登录。
+    fn run_refresh_blocking(&self, mt_handle: Option<tokio::runtime::Handle>) -> Result<()> {
+        let this = self
+            .this
+            .upgrade()
+            .ok_or_else(|| anyhow!("OIDC verifier 已被释放，无法刷新 JWKS"))?;
+        let timeout = self.sync_refresh_timeout();
+
+        if let Some(handle) = mt_handle {
+            return handle.block_on(Self::refresh_bounded(this, timeout));
+        }
+
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Result<()>>(1);
+        std::thread::Builder::new()
+            .name("nfrp-oidc-jwks-refresh".into())
+            .spawn(move || {
+                let result = match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(rt) => rt.block_on(Self::refresh_bounded(this, timeout)),
+                    Err(e) => Err(anyhow!("创建 JWKS 同步刷新 runtime 失败：{e}")),
+                };
+                let _ = tx.send(result);
+            })
+            .map_err(|e| anyhow!("启动 JWKS 同步刷新线程失败：{e}"))?;
+
+        match rx.recv_timeout(timeout + Duration::from_secs(2)) {
+            Ok(result) => result,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                Err(anyhow!("等待 JWKS 同步刷新结果超时"))
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                Err(anyhow!("JWKS 同步刷新线程异常退出"))
+            }
+        }
+    }
+
+    async fn refresh_bounded(this: Arc<Self>, timeout: Duration) -> Result<()> {
+        match tokio::time::timeout(timeout, this.refresh()).await {
+            Ok(result) => result,
+            Err(_) => Err(anyhow!(
+                "OIDC JWKS 同步刷新超时（{} 毫秒）",
+                timeout.as_millis()
+            )),
+        }
+    }
+
+    /// 单飞、限速、有界的同步 JWKS 刷新。
+    ///
+    /// 多线程 Tokio runtime 下整个流程（含 `Condvar` 等待）都包在
+    /// `block_in_place` 里：否则多个并发 `verify_token` 会直接占住 worker
+    /// 线程等 `Condvar` 而不通知 Tokio，可能把 mock / 真实 IdP 的响应任务
+    /// 饿死（实测 8 个并发 + 300ms IdP 延迟会在 10s 后超时）。
+    ///
+    /// * 并发调用只允许一个 leader 访问 IdP；其余调用者在 `refresh_cv` 上等待
+    ///   同一个结果（成功则返回 [`SyncRefreshOutcome::Refreshed`]，失败则复用
+    ///   同一错误文本，不各自重试）。
+    /// * 距上次尝试不足 [`JWKS_REFRESH_MIN_INTERVAL`] 时直接
+    ///   [`SyncRefreshOutcome::RateLimited`]，不访问 IdP；等待中的调用者不受
+    ///   限速影响（它们等的是已经发生的那一次）。
+    /// * leader 的 `run_refresh_blocking` 有 [`JWKS_SYNC_REFRESH_TIMEOUT`] 上限；
+    ///   等待者最多等 `timeout + 2s`，避免 leader panic / 卡住时永久挂起。
+    fn refresh_sync_singleflight(&self, reason: &str) -> SyncRefreshOutcome {
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
+                return tokio::task::block_in_place(|| {
+                    self.refresh_sync_singleflight_blocking(reason, Some(handle))
+                });
+            }
+        }
+        self.refresh_sync_singleflight_blocking(reason, None)
+    }
+
+    fn refresh_sync_singleflight_blocking(
+        &self,
+        reason: &str,
+        mt_handle: Option<tokio::runtime::Handle>,
+    ) -> SyncRefreshOutcome {
+        let lock_state = || self.refresh_state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = lock_state();
+        let generation_before = st.generation;
+        let timeout = self.sync_refresh_timeout();
+
+        if st.in_flight {
+            let wait_deadline = Instant::now() + timeout + Duration::from_secs(2);
+            loop {
+                let now = Instant::now();
+                if now >= wait_deadline {
+                    return SyncRefreshOutcome::Failed(anyhow!(
+                        "等待并发 JWKS 刷新超时（{} 毫秒）",
+                        timeout.as_millis()
+                    ));
+                }
+                let remaining = wait_deadline.saturating_duration_since(now);
+                let (guard, _) = self
+                    .refresh_cv
+                    .wait_timeout(st, remaining)
+                    .unwrap_or_else(|e| e.into_inner());
+                st = guard;
+                if !st.in_flight {
+                    break;
+                }
+            }
+            if st.generation > generation_before {
+                tracing::debug!(reason, "等待中的并发 JWKS 刷新成功，重试验签");
+                return SyncRefreshOutcome::Refreshed;
+            }
+            let msg = st
+                .last_result
+                .as_ref()
+                .and_then(|r| r.as_ref().err())
+                .cloned()
+                .unwrap_or_else(|| "并发 JWKS 刷新失败".to_string());
+            return SyncRefreshOutcome::Failed(anyhow!("{msg}"));
+        }
+
+        let now = Instant::now();
+        if let Some(last) = st.last_attempt {
+            let age = now.saturating_duration_since(last);
+            if age < JWKS_REFRESH_MIN_INTERVAL {
+                tracing::debug!(
+                    reason,
+                    age_ms = age.as_millis() as u64,
+                    min_interval_ms = JWKS_REFRESH_MIN_INTERVAL.as_millis() as u64,
+                    "JWKS 同步刷新仍在限速窗口内，跳过"
+                );
+                return SyncRefreshOutcome::RateLimited;
+            }
+        }
+        st.in_flight = true;
+        st.last_attempt = Some(now);
+        drop(st);
+
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.run_refresh_blocking(mt_handle)
+        }))
+        .unwrap_or_else(|_| Err(anyhow!("JWKS 同步刷新任务 panic")));
+        let err_text = result.as_ref().err().map(|e| format!("{e:#}"));
+
+        let mut st = lock_state();
+        if result.is_ok() {
+            st.generation = st.generation.wrapping_add(1);
+        }
+        st.last_result = Some(match &err_text {
+            Some(e) => Err(e.clone()),
+            None => Ok(()),
+        });
         st.in_flight = false;
+        self.refresh_cv.notify_all();
+        drop(st);
+
+        match result {
+            Ok(()) => {
+                tracing::info!(reason, "OIDC JWKS 同步刷新成功");
+                SyncRefreshOutcome::Refreshed
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, reason, "OIDC JWKS 同步刷新失败");
+                SyncRefreshOutcome::Failed(e)
+            }
+        }
     }
 
     /// 从 issuer 拉 `.well-known/openid-configuration` 拿 `jwks_uri`。
     async fn discover(&self) -> Result<String> {
-        let issuer = self.cfg.issuer.trim_end_matches('/');
+        // 与 go-oidc `NewProvider` 一致：只去掉**一个**尾部斜杠拼 well-known URL
+        // （`strings.TrimSuffix(issuer, "/")`）。
+        let issuer = self
+            .cfg
+            .issuer
+            .strip_suffix('/')
+            .unwrap_or(&self.cfg.issuer);
         let url = format!("{issuer}/.well-known/openid-configuration");
         match httpc::get(&url, &[], &self.options()).await {
             Ok(r) if (200..300).contains(&r.status) => {
                 let v = r.json()?;
+                // go-oidc `NewProvider` 要求 discovery 文档的 `issuer` 与配置值
+                // **精确相等**（尾部斜杠都算差异），缺失 / 非字符串 / 不符一律拒绝，
+                // 否则不同 issuer 的 token 可能被错误接受。
+                match v.get("issuer").and_then(|x| x.as_str()) {
+                    Some(iss) if iss == self.cfg.issuer => {}
+                    Some(iss) => bail!(
+                        "discovery 文档的 issuer={iss:?} 与配置的 issuer={:?} 不符（需精确匹配）",
+                        self.cfg.issuer
+                    ),
+                    None => bail!("discovery 文档 {url} 里没有字符串 issuer"),
+                }
+                // go-oidc `NewProvider`：`id_token_signing_alg_values_supported`
+                // 与自身支持算法求交；缺失 / 空 ⇒ 默认只允许 `RS256`。
+                // 之前 NFRP 完全不看 discovery 的算法声明，IdP 只声明 RS256 时
+                // 仍接受 ES256 等 token，与官方行为不一致。
+                let mut allowed_algs: Vec<String> =
+                    match v.get("id_token_signing_alg_values_supported") {
+                        Some(serde_json::Value::Array(items)) => {
+                            let mut algs = Vec::new();
+                            for item in items {
+                                let Some(a) = item.as_str() else {
+                                    bail!(
+                                        "discovery 文档的 id_token_signing_alg_values_supported \
+                                         数组元素不是字符串"
+                                    );
+                                };
+                                if SUPPORTED_ALGS.contains(&a) {
+                                    algs.push(a.to_string());
+                                }
+                            }
+                            algs
+                        }
+                        // Go 的 `[]string` 对 JSON null 解码为 nil（无错误）⇒ 走默认 RS256。
+                        None | Some(serde_json::Value::Null) => Vec::new(),
+                        Some(_) => bail!(
+                            "discovery 文档的 id_token_signing_alg_values_supported 不是字符串数组"
+                        ),
+                    };
+                if allowed_algs.is_empty() {
+                    allowed_algs.push("RS256".to_string());
+                }
                 if let Some(u) = v.get("jwks_uri").and_then(|x| x.as_str()) {
                     // `jwks_uri`
                     //   是从**远端文档**里读来的，原先**原样信任、无 scheme 校验**。
@@ -867,6 +1076,10 @@ impl OidcVerifier {
                              生产环境请务必改用 https"
                         );
                     }
+                    *self
+                        .allowed_signing_algs
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner()) = Some(allowed_algs);
                     return Ok(u.to_string());
                 }
                 bail!("discovery 文档 {url} 里没有 jwks_uri");
@@ -891,7 +1104,64 @@ impl OidcVerifier {
             .unwrap_or(false)
     }
 
+    /// 用给定 JWKS 快照验签（不做网络请求）。
+    fn verify_token_with_keys(
+        &self,
+        parsed: &ParsedJwt,
+        alg: &str,
+        keys: &Jwks,
+    ) -> VerifyTokenOutcome {
+        // 按 kid 选 key；没给 kid 就试所有候选
+        let candidates: Vec<&Jwk> = keys
+            .set
+            .keys
+            .iter()
+            .filter(|k| {
+                match parsed.header.kid.as_deref() {
+                    // 对齐 go-oidc：`kid` 缺失或为空串都视为"未指定"，尝试全部
+                    // 候选 key（官方判断是 `keyID == "" || key.KeyID == keyID`）。
+                    Some(kid) if !kid.is_empty() => k.kid == kid,
+                    _ => true,
+                }
+            })
+            .collect();
+        if candidates.is_empty() {
+            return VerifyTokenOutcome::Retryable(anyhow!(
+                "JWKS 里没有 kid={:?} 对应的密钥（IdP 可能刚轮换过密钥）",
+                parsed.header.kid
+            ));
+        }
+
+        let signed = format!("{}.{}", parsed.header_b64, parsed.payload_b64);
+        let mut last_err: Option<anyhow::Error> = None;
+        for k in &candidates {
+            // JWK 声明的 alg 与 token 的 alg 不一致时跳过（同一 kid 多算法的情况）
+            if !k.alg.is_empty() && !k.alg.eq_ignore_ascii_case(alg) {
+                continue;
+            }
+            match verify_signature(k, alg, signed.as_bytes(), &parsed.signature) {
+                Ok(true) => {
+                    return match self.check_claims(&parsed.payload) {
+                        Ok(()) => VerifyTokenOutcome::Valid(parsed.payload.clone()),
+                        Err(e) => VerifyTokenOutcome::Rejected(e),
+                    };
+                }
+                Ok(false) => last_err = Some(anyhow!("签名不匹配")),
+                Err(e) => last_err = Some(e),
+            }
+        }
+        // 候选 key 全都没验过（kid 相同但密钥材料换了 / alg 不匹配）：刷新后
+        // 可能命中新 key，交给调用方决定是否同步刷新重试。
+        VerifyTokenOutcome::Retryable(last_err.unwrap_or_else(|| anyhow!("没有可用于校验的密钥")))
+    }
+
     /// 验一个 token，返回它的 payload。
+    ///
+    /// 对齐 go-oidc `RemoteKeySet.verify`：先用缓存 JWKS 验；验不过（未知
+    /// `kid` / 签名不匹配 / JWKS 尚未加载）时在**本次调用内**做单飞、限速、
+    /// 有界的同步刷新，然后用新 keys 重试一次。JWKS 过期（>15 分钟）也会先
+    /// 同步刷新再验（刷新失败则回退旧 keys，保证 IdP 短暂故障时不误伤仍有效
+    /// 的旧 token）。整个刷新不会替换 `Arc<OidcVerifier>`，subject 绑定保留。
     pub fn verify_token(&self, token: &str) -> Result<serde_json::Value> {
         let parsed = parse_jwt(token)?;
 
@@ -904,64 +1174,101 @@ impl OidcVerifier {
         if !SUPPORTED_ALGS.contains(&alg.as_str()) {
             bail!("不支持的 JWT 签名算法 {alg}（支持 {SUPPORTED_ALGS:?}）");
         }
-
-        let keys = match self.jwks.read() {
-            Ok(g) => g.clone(),
-            Err(e) => e.into_inner().clone(),
-        };
-        let keys = keys.ok_or_else(|| {
-            anyhow!("JWKS 尚未加载成功，无法校验 token（检查服务端到 IdP 的网络）")
-        })?;
-        if self.stale(&keys) {
-            tracing::debug!("JWKS 已超过 15 分钟，触发后台刷新");
-            self.trigger_background_refresh("stale");
-        }
-
-        // 按 kid 选 key；没给 kid 就试所有候选
-        let candidates: Vec<&Jwk> = keys
-            .set
-            .keys
-            .iter()
-            .filter(|k| {
-                if let Some(kid) = &parsed.header.kid {
-                    k.kid == *kid
-                } else {
-                    true
-                }
-            })
-            .collect();
-        if candidates.is_empty() {
-            // 官方 go-oidc `RemoteKeySet`：缓存里没有这个 kid 时重新拉取一次
-            // JWKS（规范推荐的密钥轮换策略）。这里限速后丢到后台；本次验签
-            // 仍失败，调用方重试时已能看到新 keys。
-            self.trigger_background_refresh("unknown-kid");
-            bail!(
-                "JWKS 里没有 kid={:?} 对应的密钥（IdP 可能刚轮换过密钥，已触发后台刷新，请重试）",
-                parsed.header.kid
-            );
-        }
-
-        let signed = format!("{}.{}", parsed.header_b64, parsed.payload_b64);
-        let sig = parsed.signature.clone();
-        let mut last_err: Option<anyhow::Error> = None;
-        for k in &candidates {
-            // JWK 声明的 alg 与 token 的 alg 不一致时跳过（同一 kid 多算法的情况）
-            if !k.alg.is_empty() && !k.alg.eq_ignore_ascii_case(&alg) {
-                continue;
-            }
-            match verify_signature(k, &alg, signed.as_bytes(), &sig) {
-                Ok(true) => {
-                    self.check_claims(&parsed.payload)?;
-                    return Ok(parsed.payload);
-                }
-                Ok(false) => last_err = Some(anyhow!("签名不匹配")),
-                Err(e) => last_err = Some(e),
+        // discovery 声明的算法集合（go-oidc 会按它限制 `SupportedSigningAlgs`）。
+        if let Some(allowed) = self
+            .allowed_signing_algs
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            if !allowed.iter().any(|a| a == &alg) {
+                bail!(
+                    "token 的 alg={alg} 不在 IdP discovery 的 \
+                     id_token_signing_alg_values_supported={allowed:?} 中"
+                );
             }
         }
-        // 候选 key 全都没验过（kid 相同但密钥材料换了 / alg 不匹配）：同样
-        // 触发一次限速后台刷新，避免“轮换后复用同一 kid”导致必须重启服务端。
-        self.trigger_background_refresh("signature-not-verified");
-        Err(last_err.unwrap_or_else(|| anyhow!("没有可用于校验的密钥")))
+
+        let mut refreshed = false;
+        let mut refresh_attempted = false;
+        let mut last_refresh_error: Option<anyhow::Error> = None;
+
+        loop {
+            let keys = match self.jwks.read() {
+                Ok(g) => g.clone(),
+                Err(e) => e.into_inner().clone(),
+            };
+
+            if !refreshed {
+                let needs_refresh = match &keys {
+                    None => true,
+                    Some(keys) => self.stale(keys),
+                };
+                if needs_refresh {
+                    let reason = if keys.is_none() { "no-keys" } else { "stale" };
+                    refresh_attempted = true;
+                    match self.refresh_sync_singleflight(reason) {
+                        SyncRefreshOutcome::Refreshed => {
+                            // 用刷新后的新 keys 重新走一遍。
+                            refreshed = true;
+                            continue;
+                        }
+                        SyncRefreshOutcome::RateLimited => {}
+                        SyncRefreshOutcome::Failed(e) => {
+                            if keys.is_some() {
+                                tracing::warn!(
+                                    error = %e,
+                                    "JWKS 同步刷新失败，继续用缓存的旧 keys 校验"
+                                );
+                            }
+                            last_refresh_error = Some(e);
+                        }
+                    }
+                }
+            }
+
+            let Some(keys) = keys else {
+                return Err(match last_refresh_error {
+                    Some(e) => e.context("JWKS 尚未加载，同步刷新 JWKS 失败"),
+                    None => anyhow!("JWKS 尚未加载成功，无法校验 token（检查服务端到 IdP 的网络）"),
+                });
+            };
+
+            match self.verify_token_with_keys(&parsed, &alg, &keys) {
+                VerifyTokenOutcome::Valid(payload) => return Ok(payload),
+                VerifyTokenOutcome::Rejected(e) => return Err(e),
+                VerifyTokenOutcome::Retryable(e) => {
+                    if refreshed {
+                        // 已经用刷新后的 keys 验过一次，不再重复打 IdP。
+                        return Err(e);
+                    }
+                    if refresh_attempted {
+                        // 本轮已尝试过刷新（stale / 无 keys 路径）但没成功；
+                        // 不要把同一次限速窗口内的刷新再打一遍。
+                        let mut err = e;
+                        if let Some(refresh_err) = last_refresh_error {
+                            err = err.context(format!("同步刷新 JWKS 失败：{refresh_err:#}"));
+                        } else {
+                            err = err.context("JWKS 刷新在限速窗口内，未重试");
+                        }
+                        return Err(err);
+                    }
+                    refresh_attempted = true;
+                    match self.refresh_sync_singleflight("key-mismatch") {
+                        SyncRefreshOutcome::Refreshed => {
+                            refreshed = true;
+                            continue;
+                        }
+                        SyncRefreshOutcome::RateLimited => {
+                            return Err(e.context("JWKS 刷新在限速窗口内，未重试"));
+                        }
+                        SyncRefreshOutcome::Failed(refresh_err) => {
+                            return Err(e.context(format!("同步刷新 JWKS 失败：{refresh_err:#}")));
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// 校验 `iss` / `aud` / `exp` / `nbf`。
@@ -990,17 +1297,72 @@ impl OidcVerifier {
     /// 就能永久有效）。两者必须同时修，这也是把它们放在同一个提交里的原因。
     ///
     /// 修法：**区分"缺失"与"类型不对"** —— OIDC 规定 `exp` 是必填，
-    /// 所以缺失即拒；出现但类型不是数值也拒。`nbf` 可选，
-    /// 但一旦出现就必须是数值（否则拒绝，而不是静默跳过）。
+    /// 所以缺失即拒；出现但不是可解析的时间（null / 数组 / 对象 / 非数字字符串）
+    /// 也拒。`nbf` 可选，但一旦出现就必须可解析。
+    ///
+    /// 之后又对齐了 go-oidc `jsonTime` / `audience` 的细节：
+    /// * 数字字符串（`"1700000000"`）与浮点（截断）按数值解析 —— 所以上表的
+    ///   `exp: "1"` 仍被拒，但原因是"已过期"而不是类型不符；
+    /// * `nbf: null` 在 Go 里解成 nil 指针 ⇒ 等价于缺失，不再拒绝；
+    /// * `aud` 数组里只要有非字符串元素，官方整个 token 解码失败（不再忽略）。
     fn check_claims(&self, payload: &serde_json::Value) -> Result<()> {
+        // go-oidc 的 `IDToken` 是强类型 JSON 解码：以下字段出现但类型不对时
+        // 整个 token 解码失败 —— 即使 `SkipIssuerCheck` / `SkipExpiryCheck`
+        // 打开也仍会失败。NFRP 原先只在各自检查分支里取值，类型不对的
+        // `iss` / `aud` / `sub` / `iat` 在跳过对应检查时会被放过。
+        if let Some(iss) = payload.get("iss") {
+            // Go 的 string 对 JSON null 解成 ""（不报错）；非字符串才失败。
+            if !iss.is_string() && !iss.is_null() {
+                bail!(
+                    "token 的 iss 不是字符串（实际是 {}）—— 拒绝",
+                    json_type_name(iss)
+                );
+            }
+        }
+        if let Some(aud) = payload.get("aud") {
+            let aud_type_ok = match aud {
+                serde_json::Value::String(_) | serde_json::Value::Null => true,
+                serde_json::Value::Array(items) => items.iter().all(|x| x.is_string()),
+                _ => false,
+            };
+            if !aud_type_ok {
+                bail!(
+                    "token 的 aud 类型不合法（实际是 {}）—— 拒绝",
+                    json_type_name(aud)
+                );
+            }
+        }
+        if let Some(sub) = payload.get("sub") {
+            if !sub.is_string() && !sub.is_null() {
+                bail!(
+                    "token 的 sub 不是字符串（实际是 {}）—— 拒绝",
+                    json_type_name(sub)
+                );
+            }
+        }
+        if let Some(iat) = payload.get("iat") {
+            // go-oidc 不校验 iat 的**取值**，但 `IssuedAt jsonTime` 的解码会拒绝
+            // 非数值 / 非数字字符串 / null（数字字符串与浮点按 jsonTime 规则接受）。
+            if oidc_time_secs(iat).is_none() {
+                bail!(
+                    "token 的 iat 不是数值（实际是 {}）—— 拒绝",
+                    json_type_name(iat)
+                );
+            }
+        }
         if !self.cfg.skip_issuer_check {
             let iss = payload
                 .get("iss")
                 .and_then(|x| x.as_str())
                 .ok_or_else(|| anyhow!("token 里没有 iss"))?;
-            if iss.trim_end_matches('/') != self.cfg.issuer.trim_end_matches('/') {
+            // 对齐 go-oidc `IDTokenVerifier.Verify`：issuer **精确**匹配（尾部斜杠
+            // 也算差异；discovery 文档里的 issuer 同样要精确等于配置值）。
+            // 唯一的特例是 Google 的 `accounts.google.com` / `https://accounts.google.com`。
+            let google_issuer_alias =
+                self.cfg.issuer == "https://accounts.google.com" && iss == "accounts.google.com";
+            if iss != self.cfg.issuer && !google_issuer_alias {
                 bail!(
-                    "token 的 iss={iss} 与配置的 issuer={} 不符",
+                    "token 的 iss={iss:?} 与配置的 issuer={:?} 不符（需精确匹配）",
                     self.cfg.issuer
                 );
             }
@@ -1008,9 +1370,13 @@ impl OidcVerifier {
         if !self.cfg.audience.is_empty() {
             let aud_ok = match payload.get("aud") {
                 Some(serde_json::Value::String(s)) => s == &self.cfg.audience,
-                Some(serde_json::Value::Array(a)) => a
-                    .iter()
-                    .any(|x| x.as_str() == Some(self.cfg.audience.as_str())),
+                // go-oidc 的 `audience` 是 `[]string`：数组里只要有一个非字符串，
+                // 整个 token 的 JSON 解码就失败（不会忽略坏元素后继续匹配）。
+                Some(serde_json::Value::Array(a)) => {
+                    a.iter().all(|x| x.is_string())
+                        && a.iter()
+                            .any(|x| x.as_str() == Some(self.cfg.audience.as_str()))
+                }
                 _ => false,
             };
             if !aud_ok {
@@ -1022,9 +1388,10 @@ impl OidcVerifier {
 
             // ---- exp：**必须存在且必须是数值** ----
             let exp = match payload.get("exp") {
-                // 存在但不是数值（字符串 / null / 数组 / 对象）⇒ 拒绝。
+                // 存在但不是 go-oidc 能解析的数值（null / 数组 / 对象 / 非数字
+                // 字符串）⇒ 拒绝。
                 // 这里绝不能"当作没有" —— 那正是原来的漏洞。
-                Some(v) => v.as_i64().ok_or_else(|| {
+                Some(v) => oidc_time_secs(v).ok_or_else(|| {
                     anyhow!(
                         "token 的 exp 不是数值（实际是 {}）—— 无法判断有效期，拒绝",
                         json_type_name(v)
@@ -1038,15 +1405,21 @@ impl OidcVerifier {
 
             // ---- nbf：可选，但出现就必须是数值 ----
             if let Some(v) = payload.get("nbf") {
-                let nbf = v.as_i64().ok_or_else(|| {
-                    anyhow!(
-                        "token 的 nbf 不是数值（实际是 {}）—— 拒绝",
-                        json_type_name(v)
-                    )
-                })?;
-                // 允许 60 秒时钟漂移
-                if nbf > now + 60 {
-                    bail!("token 还没生效（nbf={nbf}，现在 {now}）");
+                // go-oidc 的 `NotBefore *jsonTime`：`nbf: null` 解成 nil 指针，
+                // 等价于没带 nbf；只有能解析成时间才检查。
+                if !v.is_null() {
+                    let nbf = oidc_time_secs(v).ok_or_else(|| {
+                        anyhow!(
+                            "token 的 nbf 不是数值（实际是 {}）—— 拒绝",
+                            json_type_name(v)
+                        )
+                    })?;
+                    // 对齐 go-oidc `IDTokenVerifier.Verify`：nbf 允许 **5 分钟** 时钟
+                    // 漂移（`leeway := 5 * time.Minute`；原先 NFRP 只给 60 秒）。
+                    const NBF_LEEWAY_SECS: i64 = 5 * 60;
+                    if nbf > now + NBF_LEEWAY_SECS {
+                        bail!("token 还没生效（nbf={nbf}，现在 {now}）");
+                    }
                 }
             }
         }
@@ -1144,7 +1517,7 @@ impl OidcVerifier {
     }
 
     /// **仅测试用**：把当前 JWKS 的 `fetched_at` 回拨到 16 分钟前，用来触发
-    /// “JWKS 过期 → 后台刷新”路径，不必真等 15 分钟。
+    /// “JWKS 过期 → 同步刷新”路径，不必真等 15 分钟。
     pub fn mark_jwks_stale_for_test(&self) {
         let stale_at = SystemTime::now()
             .checked_sub(Duration::from_secs(16 * 60))
@@ -1156,6 +1529,24 @@ impl OidcVerifier {
                 fetched_at: stale_at,
             }));
         }
+    }
+
+    /// **仅测试用**：把验签触发的同步刷新超时调短（默认 10 秒），用于验证
+    /// IdP 挂起时 `verify_token` 仍有界返回。
+    #[doc(hidden)]
+    pub fn set_sync_refresh_timeout_for_test(&self, timeout: Duration) {
+        self.sync_refresh_timeout_ms
+            .store(timeout.as_millis() as u64, Ordering::Relaxed);
+    }
+
+    /// **仅测试用**：清空限速状态（模拟限速窗口已过 / 新一次尝试）。
+    ///
+    /// 只清 `last_attempt` / `last_result`；正在进行的刷新 (`in_flight`) 不动。
+    #[doc(hidden)]
+    pub fn clear_refresh_rate_limit_for_test(&self) {
+        let mut st = self.refresh_state.lock().unwrap_or_else(|e| e.into_inner());
+        st.last_attempt = None;
+        st.last_result = None;
     }
 
     /// 校验"登录之后"的 token：必须验签通过，且 subject 与**本会话**
@@ -1571,6 +1962,27 @@ fn json_type_name(v: &serde_json::Value) -> &'static str {
     }
 }
 
+/// 解析 OIDC 时间 claim（`exp` / `nbf`），对齐 go-oidc 的 `jsonTime.UnmarshalJSON`：
+///
+/// * JSON 数字：整数直接取；浮点按 `int64(f)` 截断（`1e9`、`123.5` 都算合法）；
+/// * JSON 字符串：Go 的 `json.Number` 对**内容为合法数字字面量**的字符串也能
+///   解码（`"1700000000"` 被当作数字），这里同样支持；`"not-a-number"` 仍拒绝；
+/// * 其他类型（null/bool/array/object）→ `None`（`nbf: null` 由调用方当缺失）。
+fn oidc_time_secs(v: &serde_json::Value) -> Option<i64> {
+    fn number_to_i64(n: &serde_json::Number) -> Option<i64> {
+        n.as_i64()
+            .or_else(|| n.as_f64().filter(|f| f.is_finite()).map(|f| f as i64))
+    }
+    match v {
+        serde_json::Value::Number(n) => number_to_i64(n),
+        serde_json::Value::String(s) => serde_json::from_str::<serde_json::Number>(s.trim())
+            .ok()
+            .as_ref()
+            .and_then(number_to_i64),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1660,12 +2072,29 @@ mod tests {
                 "iss": "https://idp", "aud": "frps", "exp": now + 100
             }))
             .is_ok());
-        // 尾部斜杠要容忍
+        // 对齐 go-oidc：issuer 精确匹配，尾部斜杠不同也算不符。
         assert!(v
             .check_claims(&serde_json::json!({
                 "iss": "https://idp/", "aud": "frps", "exp": now + 100
             }))
+            .is_err());
+        // 唯一特例：Google 的 `accounts.google.com` 等价于
+        // `https://accounts.google.com`（go-oidc 的 issuerGoogleAccounts 兼容）。
+        let google = OidcVerifier::new(ServerOidcConfig {
+            issuer: "https://accounts.google.com".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(google
+            .check_claims(&serde_json::json!({
+                "iss": "accounts.google.com", "exp": now + 100
+            }))
             .is_ok());
+        assert!(google
+            .check_claims(&serde_json::json!({
+                "iss": "https://accounts.google.com/", "exp": now + 100
+            }))
+            .is_err());
         // aud 是数组时只要包含即可
         assert!(v
             .check_claims(&serde_json::json!({
@@ -1689,6 +2118,17 @@ mod tests {
         assert!(v
             .check_claims(&serde_json::json!({
                 "iss": "https://idp", "aud": "frps", "exp": now + 100, "nbf": now + 3600
+            }))
+            .is_err());
+        // go-oidc 对 nbf 给 5 分钟（300 秒）时钟漂移。
+        assert!(v
+            .check_claims(&serde_json::json!({
+                "iss": "https://idp", "aud": "frps", "exp": now + 1000, "nbf": now + 120
+            }))
+            .is_ok());
+        assert!(v
+            .check_claims(&serde_json::json!({
+                "iss": "https://idp", "aud": "frps", "exp": now + 1000, "nbf": now + 600
             }))
             .is_err());
     }
@@ -1759,7 +2199,6 @@ mod tests {
         let now = now_unix() as i64;
         for bad in [
             serde_json::json!("9999999999"), // 字符串形式，其实是个未来时间
-            serde_json::json!(null),
             serde_json::json!([now]),
         ] {
             let payload = serde_json::json!({
@@ -1770,6 +2209,65 @@ mod tests {
                 "nbf={bad} 必须被拒（类型不对时不能跳过检查）"
             );
         }
+        // go-oidc 的 `NotBefore *jsonTime`：`nbf: null` 等价于没带 nbf（不拒绝）。
+        assert!(v
+            .check_claims(&serde_json::json!({
+                "iss": "https://idp", "aud": "frps", "exp": now + 100, "nbf": null
+            }))
+            .is_ok());
+    }
+
+    /// 对齐 go-oidc 的强类型 JSON 解码：`iss` / `aud` / `sub` / `iat` 类型不对时
+    /// 整个 token 失败 —— 即使 skipIssuerCheck / skipExpiryCheck / 空 audience 打开。
+    #[test]
+    fn 其他_claims_类型不对也必须被拒() {
+        let v = verifier_for_claims();
+        let now = now_unix() as i64;
+        assert!(v
+            .check_claims(&serde_json::json!({
+                "iss": "https://idp", "aud": "frps", "exp": now + 100, "iat": "not-a-number"
+            }))
+            .is_err());
+        assert!(v
+            .check_claims(&serde_json::json!({
+                "iss": "https://idp", "aud": "frps", "exp": now + 100, "iat": null
+            }))
+            .is_err());
+        assert!(v
+            .check_claims(&serde_json::json!({
+                "iss": "https://idp", "aud": "frps", "exp": now + 100, "sub": 123
+            }))
+            .is_err());
+        assert!(v
+            .check_claims(&serde_json::json!({
+                "iss": "https://idp", "aud": [123, "frps"], "exp": now + 100
+            }))
+            .is_err());
+        // iat 的取值不校验；数字字符串（go jsonTime）可以。
+        assert!(v
+            .check_claims(&serde_json::json!({
+                "iss": "https://idp", "aud": "frps", "exp": now + 100,
+                "iat": (now - 10).to_string()
+            }))
+            .is_ok());
+
+        // 空 audience（跳过 aud 检查）与 skipIssuerCheck 也不能放过类型错误。
+        let loose = OidcVerifier::new(ServerOidcConfig {
+            issuer: "https://idp".into(),
+            skip_issuer_check: true,
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(loose
+            .check_claims(&serde_json::json!({
+                "iss": 123, "exp": now + 100
+            }))
+            .is_err());
+        assert!(loose
+            .check_claims(&serde_json::json!({
+                "iss": "https://idp", "exp": now + 100, "aud": 123
+            }))
+            .is_err());
     }
 
     /// 负数 `exp`（远古时间）也应当被拒 —— 它是合法数值，走的是"已过期"分支。
@@ -1798,10 +2296,34 @@ mod tests {
                 "iss": "https://idp", "aud": "frps", "exp": now + 3600, "nbf": now - 10
             }))
             .is_ok());
-        // nbf 允许 60 秒漂移
+        // nbf 允许 5 分钟漂移（go-oidc）。
         assert!(v
             .check_claims(&serde_json::json!({
                 "iss": "https://idp", "aud": "frps", "exp": now + 3600, "nbf": now + 60
+            }))
+            .is_ok());
+        assert!(v
+            .check_claims(&serde_json::json!({
+                "iss": "https://idp", "aud": "frps", "exp": now + 3600, "nbf": now + 120
+            }))
+            .is_ok());
+        // go-oidc `jsonTime` 也接受「内容为数字的字符串」与浮点（截断）。
+        assert!(v
+            .check_claims(&serde_json::json!({
+                "iss": "https://idp", "aud": "frps",
+                "exp": (now + 3600).to_string()
+            }))
+            .is_ok());
+        assert!(v
+            .check_claims(&serde_json::json!({
+                "iss": "https://idp", "aud": "frps",
+                "exp": now as f64 + 3600.5
+            }))
+            .is_ok());
+        assert!(v
+            .check_claims(&serde_json::json!({
+                "iss": "https://idp", "aud": "frps", "exp": now + 3600,
+                "nbf": (now + 120).to_string()
             }))
             .is_ok());
         // exp 恰好等于 now：按"< now 才算过期"的口径应当通过

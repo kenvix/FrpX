@@ -107,6 +107,21 @@ fn verify_without_config_prints_not_specified_and_exits_zero() {
         text(&out)
     );
 
+    // 官方 cobra：`-c ""` 等同未指定（`cfgFile == ""`）。`frps verify -c ""`
+    // 同样打印 not specified 并 rc0（clap 默认会因空值报 "a value is required"）。
+    let out = run_in(&dir.0, &["verify", "-c", ""]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "官方 frps verify -c \"\" rc 0：{}",
+        text(&out)
+    );
+    assert!(
+        text(&out).contains("the configuration file is not specified"),
+        "-c \"\" 应打印官方同款提示：{}",
+        text(&out)
+    );
+
     // NFRP 扩展的 --check 保持旧的 flags-only 回落：默认 ./server.toml
     // 不存在时用默认 flag 值校验，仍 rc 0。`verify` 与它不同（官方不传 -c
     // 不读默认文件，只打印提示）。

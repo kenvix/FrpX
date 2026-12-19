@@ -646,6 +646,16 @@ async fn decide(
     peer: SocketAddr,
     binding: PanelBinding,
 ) -> Decision {
+    decide_cancellable(hub, req, peer, binding, None).await
+}
+
+async fn decide_cancellable(
+    hub: &Arc<Hub>,
+    req: &http1::Request,
+    peer: SocketAddr,
+    binding: PanelBinding,
+    pprof_cancel: Option<nfrp_common::pprof_http::PprofCancel>,
+) -> Decision {
     let path = req.path.as_str();
     let method = req.method.as_str();
 
@@ -684,7 +694,7 @@ async fn decide(
     // 官方 frpc 0.72.1 的 `webServer.pprofEnable` 把 `/debug/pprof/*` 注册在
     // 根路由上（不在 Basic Auth 的 subrouter 里）—— 实测匿名可访问、任何方法
     // 都进 handler。因此 pprof 必须排在鉴权之前。
-    if let Some(d) = pprof_decision(hub, req).await {
+    if let Some(d) = pprof_decision(hub, req, pprof_cancel).await {
         return d;
     }
 
@@ -741,7 +751,11 @@ async fn decide(
 /// 具体响应（profile / cmdline / symbol / trace / 6 个命名 profile / 未知名字）
 /// 统一走 [`nfrp_common::pprof_http`]，与 frps 面板和 `metricsServer` 共享一份
 /// 路由矩阵，避免客户端/服务端两份实现漂移。
-async fn pprof_decision(hub: &Arc<Hub>, req: &http1::Request) -> Option<Decision> {
+async fn pprof_decision(
+    hub: &Arc<Hub>,
+    req: &http1::Request,
+    cancel: Option<nfrp_common::pprof_http::PprofCancel>,
+) -> Option<Decision> {
     use nfrp_common::pprof_http::{self, PprofScope};
     if !pprof_http::owns_path(PprofScope::WebServer, req.path.as_str()) {
         return None;
@@ -753,7 +767,7 @@ async fn pprof_decision(hub: &Arc<Hub>, req: &http1::Request) -> Option<Decision
             "404 page not found\n",
         ));
     }
-    match pprof_http::reply(PprofScope::WebServer, req).await {
+    match pprof_http::reply_cancellable(PprofScope::WebServer, req, cancel).await {
         Some(reply) => {
             let mut d = Decision::bytes(reply.status, reply.content_type, reply.body);
             for (k, v) in reply.headers {
@@ -843,7 +857,41 @@ where
             return Ok(());
         }
     };
-    let d = decide(&hub, &req, peer, binding).await;
+    // pprof 的长等待（profile/trace/delta）要感知客户端断开：raw TCP/TLS 上
+    // 同时监听 EOF，断开就取消等待并回 499，避免 128 个连接被匿名 pprof 睡死。
+    let d = if nfrp_common::pprof_http::owns_path(
+        nfrp_common::pprof_http::PprofScope::WebServer,
+        req.path.as_str(),
+    ) {
+        use tokio::io::AsyncReadExt;
+        let cancel = nfrp_common::pprof_http::PprofCancel::new();
+        let mut fut = Box::pin(decide_cancellable(
+            &hub,
+            &req,
+            peer,
+            binding,
+            Some(cancel.clone()),
+        ));
+        let mut probe = [0u8; 1];
+        loop {
+            tokio::select! {
+                d = &mut fut => break d,
+                read = stream.read(&mut probe) => match read {
+                    Ok(0) | Err(_) => {
+                        cancel.cancel();
+                        break Decision::text(
+                            499,
+                            "text/plain; charset=utf-8",
+                            "client disconnected\n",
+                        );
+                    }
+                    Ok(_) => {}
+                },
+            }
+        }
+    } else {
+        decide(&hub, &req, peer, binding).await
+    };
     let extra = d.response_headers(hsts);
     let extra_refs: Vec<(&str, &str)> = extra
         .iter()

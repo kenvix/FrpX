@@ -62,9 +62,14 @@ pub(crate) fn cmd_verify(
     strict: bool,
     root_config: Option<&std::path::Path>,
 ) -> Result<()> {
-    let path = a
-        .effective_config(root_config)
-        .unwrap_or_else(|| default_config_path("client.toml"));
+    let effective = a.effective_config(root_config);
+    // 官方 frpc verify（`cfgFile == ""`，即 `-c ""`）：打印 not specified 并
+    // rc0，不读默认 ./frpc.ini（实测 v0.72.1）。
+    if effective.as_ref().is_some_and(|p| p.as_os_str().is_empty()) {
+        println!("frpc: the configuration file is not specified");
+        return Ok(());
+    }
+    let path = effective.unwrap_or_else(|| default_config_path("client.toml"));
     if !path.exists() {
         bail!("配置文件不存在：{}", path.display());
     }

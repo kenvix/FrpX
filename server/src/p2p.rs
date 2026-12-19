@@ -798,8 +798,13 @@ pub async fn handle_nat_hole_visitor(
         crate::nathole_official::send_error(client, txn, err);
     }
 
-    // 1) provider 必须已经注册了这个 xtcp 代理
-    let Some(entry) = registry.visitors.get(&proxy_name) else {
+    // 1) provider 必须已经注册了这个 xtcp 代理（兼容官方 / NFRP OIDC 混用的
+    //    线上名：官方 visitor 常发无前缀 `name`，NFRP visitor 发 `{sub}.{name}`，
+    //    而 provider 注册名取决于 provider 的客户端类型；见 `get_for_visitor`）。
+    let Some(entry) = registry
+        .visitors
+        .get_for_visitor(&visitor_client.user, &proxy_name)
+    else {
         refuse(
             registry,
             visitor_client,
@@ -808,6 +813,22 @@ pub async fn handle_nat_hole_visitor(
         );
         return Ok(());
     };
+
+    // 官方 frps 的 NatHoleController 只为 xtcp 代理注册（`XTCPProxy.Run` 里
+    // `ListenClient`）；stcp / sudp 只进 `VisitorManager`，对它们发
+    // `NatHoleVisitor` 时官方 precheck 会直接回 "xtcp server for [..] doesn't
+    // exist"。NFRP 的 `visitors` 表包含全部类型，不挡的话会回预检成功，随后
+    // provider 的 stcp 工作连接不识别 `NatHoleSid`（只有 xtcp 分支会 peek），
+    // 把 SID 当业务字节转发给内网服务，visitor 白等 10 秒才超时回退。
+    if entry.proxy_type != "xtcp" {
+        refuse(
+            registry,
+            visitor_client,
+            &m.transaction_id,
+            format!("xtcp server for [{proxy_name}] doesn't exist"),
+        );
+        return Ok(());
+    }
 
     // 2) 官方 frpc 的预检：只问“provider 在不在、我能不能访问”，
     //    消息里没有 sign_key/timestamp，不能按普通打洞请求处理。
@@ -2485,6 +2506,50 @@ mod tests {
         assert_eq!(hub.len(), 0, "被拒请求不能留下 hub 会话");
         assert_eq!(hub.pending_outcomes(), 0, "被拒请求不能遗留 outcome");
         assert_eq!(registry.metrics().p2p_failed.get(), 1);
+    }
+
+    /// Round 29：官方 frps 的 NatHoleController 只为 xtcp 代理注册；对
+    /// stcp / sudp 代理发 `NatHoleVisitor`，官方 precheck 会直接回
+    /// "xtcp server for [..] doesn't exist"。NFRP 的 visitors 表是混合的，
+    /// 修复前会回预检成功、随后 provider 的 stcp 工作连接把 NatHoleSid 帧
+    /// 当业务字节转给内网服务，visitor 白等 10 秒超时才回退。
+    #[tokio::test]
+    async fn nathole_precheck_rejects_non_xtcp_visitor_entries() {
+        for kind in ["stcp", "sudp"] {
+            let registry = Arc::new(Registry::unlimited());
+            let provider = client("bob");
+            registry
+                .visitors
+                .register(VisitorEntry {
+                    proxy_name: "p2p".into(),
+                    secret_key: "real-key".into(),
+                    allow_users: vec!["bob".into()],
+                    provider_user: "bob".into(),
+                    client: provider,
+                    proxy_type: kind.into(),
+                })
+                .unwrap();
+            let hub = P2PHub::new();
+            registry.attach_p2p(hub.clone());
+            let (visitor, mut vrx) =
+                client_with_wire("bob", nfrp_common::frp::WireVersion::V1, false);
+            let mut m = nat_hole_visitor("p2p", "real-key");
+            m.pre_check = true;
+            handle_nat_hole_visitor(&registry, &visitor, &m, test_peer())
+                .await
+                .expect("处理过程不应返回 IO 错误");
+            match expect_msg(&mut vrx, "stcp/sudp 的 NatHole 预检必须回错误").await {
+                FrpMessage::NatHoleResp(r) => {
+                    assert!(
+                        r.error.contains("xtcp server for [p2p] doesn't exist"),
+                        "{kind}: 预检必须复刻官方拒绝文案，实际 error={:?}",
+                        r.error
+                    );
+                }
+                other => panic!("{kind}: 应回 NatHoleResp，实际 {}", other.name()),
+            }
+            assert_eq!(hub.len(), 0, "{kind}: 被拒请求不能创建打洞会话");
+        }
     }
 
     /// 从控制通道里取一条下行消息；不是 Send 就炸。

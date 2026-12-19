@@ -49,7 +49,7 @@ token = "共享口令"
 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/></svg>
 <div>
 <strong>OIDC 信任与线上名兼容</strong>
-<p>Windows 上 OIDC 与 <code>useSystemCa</code> 同时读取 CurrentUser ROOT 和 LocalMachine ROOT。OIDC 下 <code>trustedCaFile</code> 会替换系统根（官方语义）；未配置时使用系统根。官方 frpc 的 OIDC 客户端保留自身代理线上名（不注入 subject 前缀）；NFrp 客户端仍使用 subject 命名空间。未知签名 key 触发的 JWKS 刷新沿用 Round 27 的受控实现。</p>
+<p>Windows 上 OIDC 与 <code>useSystemCa</code> 同时读取 CurrentUser ROOT 和 LocalMachine ROOT。OIDC 下 <code>trustedCaFile</code> 会替换系统根（官方语义）；未配置时使用系统根。未知 <code>kid</code> 或 JWKS 过期会触发单飞、限速（10 秒）、上限 10 秒的同步刷新并重试一次；刷新失败可回退旧 keys。discovery 的 <code>issuer</code> 必须精确匹配，<code>id_token_signing_alg_values_supported</code> 限制可接受算法；缺失/null/空 <code>sub</code> 是合法且绑定到会话的 subject。NFrp OIDC 客户端连官方 frps（没有 <code>LoginResp.user</code> / <code>_nfrp</code> 回显）时，代理线上名回退到配置的 <code>user</code>；连 NFrp frps 仍使用 OIDC subject 命名空间。</p>
 </div>
 </div>
 
@@ -62,20 +62,21 @@ token = "共享口令"
 </div>
 
 <h2>管理面板</h2>
-<pre><code>dashboard_addr = "127.0.0.1"   # 只让本机访问
-dashboard_port = 7500
-dashboard_user = "admin"
-dashboard_pwd  = "换成强口令"</code></pre>
+<pre><code>[webServer]
+addr = "127.0.0.1"   # 只让本机访问
+port = 7500
+user = "admin"
+password = "换成强口令"</code></pre>
 
 <div class="callout warn">
 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><path d="M12 9v4M12 17h.01"/></svg>
 <div>
 <strong>面板绑非回环地址时必须有账号密码</strong>
-<p><code>dashboard_user</code> 与 <code>dashboard_pwd</code> <strong>都非空</strong>才算"有凭据"。任何一个为空，绑对外地址会被拒绝启动。</p>
+<p><code>webServer.user</code> 与 <code>webServer.password</code> <strong>都非空</strong>才算"有凭据"。任何一个为空，绑对外地址会被拒绝启动。</p>
 </div>
 </div>
 
-<p>面板提供：<code>/</code> 网页、<code>/api/status</code> 状态、<code>/metrics</code> Prometheus 指标、<code>/api/healthz</code> 免鉴权探针、<code>/api/v2/*</code> 管理 API。</p>
+<p>面板提供：<code>/</code> 网页、<code>/api/status</code> 状态、<code>/metrics</code> Prometheus 指标、<code>/api/healthz</code> 免鉴权探针、<code>/api/v2/*</code> 管理 API。Round 29 管理面对齐：<code>/healthz</code> 返回 200 空 body（NFrp 扩展 <code>/api/healthz</code> 仍返回 <code>ok</code>）；默认 favicon 回 200；API 的 HEAD 回 405；未知 <code>/api/v2/*</code> 回纯文本 404；Basic Auth 使用 realm <code>Restricted</code>；percent-encoded 的 DELETE 路径仍通过 CSRF 校验。</p>
 
 <h2>HTTP.sys offload（Windows，NFrp 专属）</h2>
 <p>Windows 上 <code>[httpSys]</code> 默认开启，把 vhost HTTP/HTTPS、HTTP.sys URL 前缀上的 WebSocket/HTTP Upgrade，以及纯 HTTP 的 <code>webServer</code>/<code>metricsServer</code> 交给内核 HTTP.sys。官方 frp v0.72.1 会把这段当作未知字段拒绝。</p>
@@ -84,6 +85,7 @@ enable = true                          # false 回到 raw listener
 httpUrlPrefixes = ["http://+:80/"]     # 省略时从 vhostHTTPPort 推导
 httpsUrlPrefixes = ["https://+:443/"]  # 需要已有 HTTP.sys SSL 绑定</code></pre>
 <p>省略前缀时从 <code>proxyBindAddr</code>（未设为 <code>bindAddr</code>）推导。HTTPS 需要 <code>LocalMachine\\My</code> 中的证书并用 <code>netsh http add sslcert</code> 绑定；非管理员使用通配符 <code>+</code> 前缀需要 URL ACL。自动 HTTPS 要求 SSL 绑定覆盖所有推导前缀 host。失败会打 warning，且只有该端口存在 raw listener 时才回退。<code>https://</code> 前缀只匹配 <code>wss</code> / <code>http-upgrade-tls</code>；明文 <code>websocket</code> / <code>http-upgrade</code> 匹配 <code>http://</code> 前缀。完整读完的定长与 chunked POST/PUT 保持 keep-alive；非法上游响应头 fail closed；无 body 且无 <code>Content-Length</code> 的 POST 仍由 HTTP.sys 回 411。已知限制：除 100/101 外的 interim 响应会被丢弃、vhost <code>CONNECT</code> 被拒、请求 trailers 不转发、HTTP.sys 接管的 <code>vhostHTTPSPort</code> 上的 <code>https</code> SNI 透传失效。详见 README。</p>
+<p>Round 29：仅当确实可能存在 HTTPS 时才运行 <code>netsh http show sslcert</code>（纯 HTTP 约节省 300 ms）；WebSocket/HTTP Upgrade offload 保留原始 <code>Transfer-Encoding</code> 值，因此非 chunked TE 仍与 raw 路径一样按 Go 口径回 501。</p>
 
 <h2>metricsServer（v0.72）</h2>
 <pre><code>[metricsServer]
@@ -95,12 +97,13 @@ port = 7501
 
 <h2>明文 HTTP/2（h2c）</h2>
 <p>raw vhost listener（以及 raw 主端口的 HTTP vhost mux）在 HTTP/1.1 之外也接受 prior-knowledge <code>PRI * HTTP/2.0...</code>。限制沿用 Go HTTP/2 默认值：250 条并发流、64 KiB 头部列表、10 秒握手。<code>Upgrade: h2c</code> 未实现（与官方一致）；h2 <code>CONNECT</code> 与 RFC 8441 WebSocket 是 NFrp 超集（官方 frps 分别回 500 / PROTOCOL_ERROR）。HTTP.sys 只支持 TLS 上的 HTTP/2，且 Windows 默认接管 <code>vhostHTTPPort</code>；需要 h2c 请设 <code>[httpSys] enable = false</code> 或使用 raw 端口。</p>
+<p>Round 29 h2c 修复：1xx 之后的 <code>RST_STREAM</code> 会取消 handler；缺少 <code>:authority</code> 时回退到 <code>Host</code>；早期 413 响应有有界宽限期；Content-Length 不匹配会重置残余流。</p>
 
 <h2>HTTP vhost 对齐</h2>
-<p>转发头遵循 Go ReverseProxy：<code>X-Forwarded-For</code> 追加对端地址；<code>X-Forwarded-Host</code> / <code>X-Forwarded-Proto</code> 用原始 Host/scheme 覆盖；删除 <code>Forwarded</code>；<code>X-Real-IP</code> 仅在客户端自带时转发。<code>hostHeaderRewrite</code> 在取完 <code>X-Forwarded-Host</code> 后才改 <code>Host</code>。<code>OPTIONS *</code> 在路由/鉴权之前回 200；401/407 使用 realm <code>Restricted</code>、与 Go 一致的文本 body 并保持 keep-alive。自动 gzip 协商/解压遵循 Go（HEAD/Range 不自动加 <code>Accept-Encoding</code>）；响应状态行版本归一到请求的 HTTP/1.0 或 1.1；响应 CL+TE 被接受（以 TE 为准）、相同重复 CL 合并、204/304 抑制 CL；请求侧 CL+TE 仍严格校验。</p>
+<p>转发头遵循 Go ReverseProxy：<code>X-Forwarded-For</code> 追加对端地址；<code>X-Forwarded-Host</code> / <code>X-Forwarded-Proto</code> 用原始 Host/scheme 覆盖；删除 <code>Forwarded</code>；<code>X-Real-IP</code> 仅在客户端自带时转发。<code>hostHeaderRewrite</code> 在取完 <code>X-Forwarded-Host</code> 后才改 <code>Host</code>。<code>OPTIONS *</code> 在路由/鉴权之前回 200；401/407 使用 realm <code>Restricted</code>、与 Go 一致的文本 body 并保持 keep-alive。自动 gzip 协商/解压遵循 Go（HEAD/Range 不自动加 <code>Accept-Encoding</code>）；响应状态行版本归一到请求的 HTTP/1.0 或 1.1。请求 CL+TE 与相同重复 CL 会被接受并归一（以 TE 为准并删 CL / 重复 CL 合并）；非 chunked 的 TE 回 501；畸形 chunked body 回 404。Date、Content-Type 嗅探、HTTP/1.0 keep-alive/framing 与转发 <code>Expect</code> 遵循 Go；响应 CL+TE 接受、相同重复 CL 合并、204/304 抑制 CL。</p>
 
 <h2>pprof、静态资源与关闭</h2>
-<p>开启 <code>pprofEnable = true</code> 后，<code>/debug/pprof/profile</code> 默认 30 秒、无 60 秒上限：64 位 Unix x86_64/aarch64 使用原生采样，其他平台（含 Windows）返回合法合成 pprof（200）；<code>trace</code> 回 501；heap/allocs/goroutine/block/mutex/threadcreate 返回合法合成 pprof。<code>webServer</code> 的 pprof 匿名，<code>metricsServer</code> 的 pprof 需 Basic Auth。<code>assetsDir</code> 使用官方 <code>/static/</code> 布局（<code>/</code> → 301 <code>/static/</code>），仅 GET（HEAD 405），并防目录穿越。Ctrl+C 对在途 raw TCP/vhost 与 HTTP.sys 请求最多排空 5 秒（best-effort；官方 frp 不排空）；yamux 的关闭竞态仍未解决。</p>
+<p>开启 <code>pprofEnable = true</code> 后，<code>/debug/pprof/profile</code> 默认 30 秒；正数等待上限 300 秒，Go <code>int64</code> duration 溢出立即返回；长等待共用独立的 16 槽闸门，满时回 503。<code>profile</code> 在 64 位 Unix x86_64/aarch64 原生采样，其他平台（含 Windows）返回合法合成 pprof（200）。<code>trace</code> 返回结构合法的合成 Go 1.26 execution trace v2（200，<code>go tool trace</code> 可打开）；heap/allocs/goroutine/block/mutex/threadcreate 返回合法合成 pprof。<code>webServer</code> 的 pprof 匿名，<code>metricsServer</code> 的 pprof 需 Basic Auth。<code>assetsDir</code> 使用官方 <code>/static/</code> 布局（<code>/</code> → 301 <code>/static/</code>），仅 GET（HEAD 405），并防目录穿越。Ctrl+C 对在途 raw TCP/vhost 与 HTTP.sys 请求最多排空 5 秒（best-effort；官方 frp 不排空）；yamux 的关闭竞态仍未解决。</p>
 
 <h2>访问控制（ACL）</h2>
 <pre><code>[acl]
@@ -130,19 +133,20 @@ maxFileMB = 64</code></pre>
 <p>默认<strong>关闭</strong>。开启后记录登录、代理注册、管理操作（增 / 删 / 踢）、配置重载、VNet 事件。详见 <a href="#/audit-log">审计日志</a>。</p>
 
 <h2>传输层</h2>
-<pre><code>[transport]
+<pre><code># 额外监听端口是顶层服务端字段，不在 [transport] 里。
+kcpBindPort = 7000      # KCP（UDP）
+quicBindPort = 7001     # QUIC
+vhostHTTPSPort = 443    # https 代理入口
+
+[transport]
 # TLS 封装
 tls.force = true
 tls.certFile = "/etc/nfrp/server.crt"
-tls.keyFile  = "/etc/nfrp/server.key"
-
-# 额外监听端口
-kcpBindPort = 7000      # KCP（UDP）
-quicBindPort = 7001     # QUIC
-vhostHTTPSPort = 443    # https 代理入口</code></pre>
+tls.keyFile  = "/etc/nfrp/server.key"</code></pre>
 
 <h2>资源上限</h2>
 <p><strong>数字与 CLI 对齐（Round 28）：</strong> Go <code>int64</code> 字段在解析/verify 时接受负数，并保留官方运行期语义（QUIC 字段同理）；<code>7000.0</code> / <code>1e3</code> 等整值浮点数可接受，<code>7000.5</code> 仍拒绝。<code>serverPort</code> 为 <code>int64</code>：<code>-1</code> / <code>65536</code> 通过 verify、拨号时报错；<code>0</code> 折算成 7000。<code>remotePort</code> 仍是提前校验的 <code>u16</code>。<code>nfrp-server verify</code> 不带 <code>-c</code> 时打印 “the configuration file is not specified” 并退出 0；用法错误退出 1，<code>--help</code> / <code>-v</code> 退出 0。</p>
+<p><strong>Round 29 配置对齐：</strong> legacy INI 的 <code>includes</code> 即使没有 <code>[common]</code> 也按 INI 解析（glob、后者覆盖前者）；TOML include 仍是严格 TOML。省略 <code>localIP</code> 默认 <code>127.0.0.1</code>，省略/空 <code>localPort</code> 保持 0。<code>proxyProtocolVersion</code> 只接受精确的 <code>""</code> / <code>"v1"</code> / <code>"v2"</code>，应放在 <code>[proxies.transport]</code>（旧代理顶层写法仍接受）。<code>allowPorts</code> 按 Go 零值语义：<code>single &gt; 0</code> 优先，反区间 / 缺 end / 空对象不放行任何端口。<code>-c ""</code> 等同未指定配置：<code>verify</code> 打印 not-specified 并退出 0，服务端走 flags-only，客户端在空路径报错。</p>
 <div class="table-wrap">
 <table>
 <thead><tr><th>配置项</th><th>说明</th></tr></thead>
@@ -203,9 +207,11 @@ vhostHTTPSPort = 443    # https 代理入口</code></pre>
 <h2>VirtualNet 与 xtcp</h2>
 <pre><code>p2p_port = 7002          # xtcp 牵线用 UDP 端口；不配则 xtcp 退化为中继
 
+vnet_port = 7003
 [vnet]
-bindPort = 7003</code></pre>
-<p>VirtualNet 同时支持 IPv4 与 IPv6：客户端使用 <code>virtualNet.address = "fd00::2/64"</code>，服务端使用 <code>[vnet] network = "fd00::/64"</code>。IPv6 低地址优先分配、网关 <code>::1</code>、应答 ICMPv6 echo 与 Neighbor Discovery；Windows Wintun 网卡名唯一，格式 <code>nfrp-&lt;pid&gt;-&lt;seq&gt;-&lt;rand&gt;</code>。<code>virtual_net</code> 访客插件由原生 VirtualNet 经 <code>vnet_port</code> 承载，不是 stcp；NFrp 的 VirtualNet 控制面与官方 frp <strong>不互通</strong>（帧格式相同、控制通道不同），两端必须都是 NFrp。</p>
+subnet = "100.64.0.0/24"   # 地址池；启用 vnet_port 时必填
+network = "default"        # 虚拟网络名；同名客户端互通</code></pre>
+<p>VirtualNet 同时支持 IPv4 与 IPv6：客户端使用 <code>virtualNet.address = "fd00::2/64"</code>，服务端使用 <code>[vnet] subnet = "fd00::/64"</code>（<code>network</code> 是虚拟网络名，不是 CIDR）。IPv6 低地址优先分配、网关 <code>::1</code>、应答 ICMPv6 echo 与 Neighbor Discovery；Windows Wintun 网卡名唯一，格式 <code>nfrp-&lt;pid&gt;-&lt;seq&gt;-&lt;rand&gt;</code>。默认情况下 <code>virtual_net</code> 访客插件由原生 VirtualNet 经 <code>vnet_port</code> 承载，不是 stcp；NFrp 的 VirtualNet 控制面与官方 frp <strong>不互通</strong>（帧格式相同、控制通道不同），两端必须都是 NFrp。Round 29 增加可选官方线协议模式：只在 NFrp 客户端设 <code>virtualNet.mode = "official"</code>，其余保持官方标准 <code>virtual_net</code> proxy/visitor 配置；必须显式填写 <code>virtualNet.address</code>，不使用 <code>autoAssign</code> / <code>serverPort</code> / <code>gateway</code> / <code>subnet</code> / <code>network</code>，启动时固化；官方 frpc 不认它（<code>unknown field "mode"</code>）。</p>
 `;
 
 /* ======================== 客户端配置 ======================== */
@@ -291,7 +297,7 @@ local_port = 53
 remote_port = 6053</code></pre>
 <p>八种类型的完整字段见 <a href="#/proxy-types">代理类型</a>。</p>
 
-<p><strong>数字对齐：</strong> Go <code>int64</code> 字段在解析/verify 时接受负数；<code>7000.0</code> / <code>1e3</code> 等整值浮点数可接受。<code>serverPort</code> 为 <code>int64</code>（<code>-1</code> / 越界值通过 verify、拨号时报错；<code>0</code> 折算成 7000），<code>remotePort</code> 仍为提前校验的 <code>u16</code>。</p>
+<p><strong>数字对齐：</strong> Go <code>int64</code> 字段在解析/verify 时接受负数；<code>7000.0</code> / <code>1e3</code> 等整值浮点数可接受。<code>serverPort</code> 为 <code>int64</code>（<code>-1</code> / 越界值通过 verify、拨号时报错；<code>0</code> 折算成 7000），<code>remotePort</code> 仍为提前校验的 <code>u16</code>。省略 <code>localIP</code> 默认 <code>127.0.0.1</code>；省略或空 <code>localPort</code> 保持 0。legacy INI 的 <code>includes</code> 即使没有 <code>[common]</code> 也按 INI 解析；TOML include 仍为严格 TOML。</p>
 
 <h2>metricsServer（v0.72）</h2>
 <pre><code>[metricsServer]
@@ -353,7 +359,7 @@ path = "/var/lib/nfrp/proxies.json"</code></pre>
 </tbody>
 </table>
 </div>
-<p><code>status</code> / <code>stop</code> / <code>reload</code> 的 <code>--api-timeout</code> 接受 Go duration（例如 <code>5s</code>）。用法错误退出 1，<code>--help</code> 与 <code>-v</code> 退出 0。</p>
+<p><code>status</code> / <code>stop</code> / <code>reload</code> 的 <code>--api-timeout</code> 接受 Go duration（例如 <code>5s</code>）。用法错误退出 1，<code>--help</code> 与 <code>-v</code> 退出 0。<code>-c ""</code> 等同未指定配置：<code>verify -c ""</code> 打印 not-specified 并退出 0，而 <code>-c ""</code> 启动会在空路径报错。</p>
 `;
 
 /* ======================== 代理类型 ======================== */
@@ -418,8 +424,8 @@ request_headers.set = { X-From = "nfrp" }
 response_headers.set = { X-Frame-Options = "DENY" }</code></pre>
 <p>按域名的 <code>Host</code> 头路由。同一个域名下可以用 <code>locations</code> 做前缀分流。</p>
 
-<h3>Vhost HTTP 对齐（Round 28）</h3>
-<p><code>X-Forwarded-For</code> 追加对端地址；<code>X-Forwarded-Host</code> / <code>X-Forwarded-Proto</code> 用原始 Host/scheme 覆盖；删除 <code>Forwarded</code>；<code>X-Real-IP</code> 仅在客户端自带时转发。<code>hostHeaderRewrite</code> 在取完 <code>X-Forwarded-Host</code> 后才修改 <code>Host</code>。<code>OPTIONS *</code> 在路由/鉴权前回 200；401/407 保持 realm <code>Restricted</code>、Go 同款文本 body 与 keep-alive。自动 gzip 协商/解压、响应版本归一、响应 CL+TE、相同重复 CL 与 204/304 framing 对齐 Go；请求 CL+TE 仍严格。</p>
+<h3>Vhost HTTP 对齐（Round 28–29）</h3>
+<p><code>X-Forwarded-For</code> 追加对端地址；<code>X-Forwarded-Host</code> / <code>X-Forwarded-Proto</code> 用原始 Host/scheme 覆盖；删除 <code>Forwarded</code>；<code>X-Real-IP</code> 仅在客户端自带时转发。<code>hostHeaderRewrite</code> 在取完 <code>X-Forwarded-Host</code> 后才修改 <code>Host</code>。<code>OPTIONS *</code> 在路由/鉴权前回 200；401/407 保持 realm <code>Restricted</code>、Go 同款文本 body 与 keep-alive。自动 gzip 协商/解压、响应版本归一、响应 CL+TE、相同重复 CL 与 204/304 framing 对齐 Go。Round 29 起请求 CL+TE 与相同重复 CL 被接受并归一；非 chunked TE 回 501，畸形 chunk 回 404，Date / Content-Type 嗅探 / HTTP/1.0 framing / 转发 <code>Expect</code> 均对齐 Go。</p>
 
 <h2>https</h2>
 <pre><code>[[proxies]]
@@ -438,6 +444,7 @@ custom_domains = ["mux.example.com"]
 route_by_http_user = "alice"
 local_port = 8080</code></pre>
 <p>用 HTTP CONNECT 把多条代理复用到同一个服务端端口上。<code>route_by_http_user</code> 做二级路由（先看域名、再看 <code>Proxy-Authorization</code> 里的用户名）。</p>
+<p>Round 29：tcpmux 使用官方 404 body 并尊重 <code>custom404Page</code>；CONNECT 解析、Host 回退、userinfo、framing 与 407/200 行为对齐官方。</p>
 
 <h2>stcp</h2>
 <p>私密隧道，服务端<strong>不开任何公网端口</strong>。需要两个客户端配合：provider（在内网提供服务）和 visitor（在外部发起访问）。</p>
@@ -486,6 +493,8 @@ bind_port = 4450</code></pre>
 <p>不配就退化成一律走中继（功能正常，只是不经直连）。牵线用的 UDP 端口也要在防火墙上放行。</p>
 </div>
 </div>
+
+<p>Round 29 混用互操作修复：QUIC 服务端容忍官方 frpc 的 <code>IP:port</code> SNI；NatHole 信令流优雅关闭，官方 yamux 客户端可完整读取；注册窗口内创建的工作连接保留 p2p route；Windows KCP 打洞期间的瞬态 recv 错误被忽略；非 xtcp 的 NatHoleVisitor 请求按官方规则拒绝。</p>
 `;
 
 /* ======================== 插件 ======================== */
@@ -516,6 +525,13 @@ PAGES_ZH['plugins'] = `
 <ul>
 <li><code>https2http</code> 与 <code>https2https</code> 默认提供入站 ALPN <code>h2</code> + <code>http/1.1</code>；<code>enableHTTP2 = false</code> 只提供 <code>http/1.1</code>。TLS SNI 与 <code>Host</code> 规范化后不一致时回 <code>421 Misdirected Request</code>。</li>
 <li><code>http_proxy</code> 使用 HTTP/1.1 并支持 CONNECT。<code>http2http</code> 删除入站 <code>X-Forwarded-*</code>（与 Go Rewrite 一致）；<code>http2https</code> 原样透传客户端这些头；<code>https2*</code> 用服务端下发的真实访客地址补写。</li>
+</ul>
+
+<h2>Round 29 插件对齐</h2>
+<ul>
+<li><code>static_file</code> 对齐官方 <code>MakeHTTPGzipHandler</code> 的怪癖（大小写敏感的 <code>gzip</code> 子串；200/301/304/412/206/错误响应各不相同）、multi-range、<code>If-Range</code>、条件校验头（<code>If-Match</code>、<code>If-None-Match</code>、日期校验；FileServer 不生成 ETag）、<code>Date</code> 与 index 符号链接 confinement；mux 级 404 等不经过该 handler 的响应不带 <code>Content-Encoding: gzip</code>，也与官方一致。</li>
+<li><code>http_proxy</code> 对齐认证（任意 scheme 只要 base64 凭据正确；user/password 任一非空即要求认证）、CONNECT 状态/关闭、自动 gzip 协商与透明解压、Content-Length/缓冲行为及重复 Host 400。</li>
+<li>HTTPS 桥接的 SNI/Host <code>421</code> 对任意合法 scheme（<code>ws://</code>、<code>ftp://</code> 等）的绝对 URI authority 生效，而不仅是 <code>http://</code>；重复 <code>Host</code> 按 Go 回 400。SOCKS5 连接失败回 REP 5/4，成功回真实 BND 地址/端口。</li>
 </ul>
 
 <h2>配置示例</h2>
@@ -604,9 +620,16 @@ enable = true
 
 <h2>PROXY Protocol</h2>
 <p>需要保留真实访客 IP 时，可以在 vhost 入口前挂一层四层负载均衡，并开启 PROXY protocol：</p>
-<pre><code>[transport]
-proxyProtocolVersion = "v2"   # v1 | v2</code></pre>
+<pre><code>[[proxies]]
+name = "website"
+type = "http"
+localPort = 8080
+customDomains = ["app.example.com"]
+
+[proxies.transport]
+proxyProtocolVersion = "v2"   # 精确值："v1" 或 "v2"；空串禁用</code></pre>
 <p>v1 是文本头，v2 是二进制头，两者都已实现并测过。</p>
+<p>老式/Toml 的代理顶层 <code>proxyProtocolVersion</code> 也仍可识别，但官方配置写法是 <code>[proxies.transport]</code>，<strong>不应</strong>放进客户端顶层 <code>[transport]</code>。取值大小写和空白都必须精确：<code>"V2"</code> 或 <code>" v1 "</code> 过不了 verify。</p>
 `;
 
 /* ======================== 线协议总览 ======================== */
@@ -1102,7 +1125,7 @@ PAGES_ZH['changes'] = `
 <div class="stats">
 <div class="stat"><div class="stat-value">17</div><div class="stat-label">轮审计</div></div>
 <div class="stat"><div class="stat-value">140+</div><div class="stat-label">修复项</div></div>
-<div class="stat"><div class="stat-value">2717</div><div class="stat-label">测试</div></div>
+<div class="stat"><div class="stat-value">2809</div><div class="stat-label">测试</div></div>
 <div class="stat"><div class="stat-value">0</div><div class="stat-label">未修复高危</div></div>
 </div>
 
@@ -1170,7 +1193,7 @@ PAGES_ZH['api'] = `
 <p class="lead">服务端面板与客户端本地界面各有一套 HTTP 接口。</p>
 
 <h2>服务端面板</h2>
-<p>默认端口 <code>dashboard_port</code>，Basic Auth 鉴权。</p>
+<p>默认端口 <code>webServer.port</code>，Basic Auth 鉴权。</p>
 <div class="table-wrap">
 <table>
 <thead><tr><th>方法</th><th>路径</th><th>鉴权</th><th>说明</th></tr></thead>
@@ -1179,6 +1202,7 @@ PAGES_ZH['api'] = `
 <tr><td>GET</td><td><code>/api/status</code></td><td>是</td><td>完整状态（客户端、代理、访客、端口）</td></tr>
 <tr><td>GET</td><td><code>/metrics</code></td><td>是</td><td>Prometheus 指标</td></tr>
 <tr><td>GET</td><td><code>/api/healthz</code></td><td><strong>否</strong></td><td>探针，只回 <code>ok</code></td></tr>
+<tr><td>GET</td><td><code>/healthz</code></td><td><strong>否</strong></td><td>官方探针，HTTP 200 空 body</td></tr>
 <tr><td>POST</td><td><code>/api/proxies/add</code></td><td>是</td><td>给某客户端新增代理</td></tr>
 <tr><td>POST</td><td><code>/api/proxies/remove</code></td><td>是</td><td>移除代理</td></tr>
 <tr><td>POST</td><td><code>/api/clients/kick</code></td><td>是</td><td>踢出客户端</td></tr>
@@ -1260,7 +1284,7 @@ PAGES_ZH['api'] = `
 </tbody>
 </table>
 </div>
-<p>浏览器检查只作用于带有 <code>Origin</code>、<code>Referer</code> 或 <code>Sec-Fetch-Site</code> 的请求；无浏览器头的 Basic Auth 官方 frpc CLI/SDK 可省略 <code>X-Nfrp-Client</code>。读接口（GET）不受这两条限制，它们没有副作用。CLI 的 <code>status</code> / <code>stop</code> / <code>reload</code> 支持 Go duration 的 <code>--api-timeout</code>；<code>nfrp-client nathole</code> 打印 help 并退出 0，用法错误退出 1。</p>
+<p>浏览器检查只作用于带有 <code>Origin</code>、<code>Referer</code> 或 <code>Sec-Fetch-Site</code> 的请求；无浏览器头的 Basic Auth 官方 frpc CLI/SDK 可省略 <code>X-Nfrp-Client</code>。读接口（GET）不受这两条限制，它们没有副作用。CLI 的 <code>status</code> / <code>stop</code> / <code>reload</code> 支持 Go duration 的 <code>--api-timeout</code>；<code>nfrp-client nathole</code> 打印 help 并退出 0，用法错误退出 1。percent-encoded DELETE 路径仍通过 CSRF 校验；API 的 HEAD 回 405，未知 <code>/api/v2/*</code> 回纯文本 404。</p>
 `;
 
 /* ======================== 作为库使用 ======================== */
@@ -1282,7 +1306,7 @@ PAGES_ZH['library'] = `
 
 <h2>安装</h2>
 <pre><code>[dependencies]
-nfrp-common = "0.6"</code></pre>
+nfrp-common = "0.7"</code></pre>
 
 <h2>模块导览</h2>
 <div class="table-wrap">
@@ -1409,7 +1433,7 @@ PAGES_ZH['compat'] = `
 <div>
 <strong>几处诚实的差异</strong>
 <ul>
-<li><strong>未实现端口敲门</strong>：官方有 knock 特性，NFrp 没有。</li>
+<li><strong>端口敲门是 NLink 特性</strong>：NFrp 服务端与客户端均已实现（配置 <code>knock_secret</code> 后，客户端只对显式 TCP <code>remotePort</code> 周期发送 33 字节序列）；官方 frp 不认识它。</li>
 <li><strong>xtcp 混合版本</strong>：两端版本不一致时自动回退成 stcp 中继（功能正常，只是不经直连）。</li>
 <li><strong><code>TYPE_SERVER_CMD</code>（100 / 101）是私有扩展</strong>：连着官方 frpc 时该能力不开启，面板会直接报错而不是卡到超时。</li>
 </ul>
@@ -1425,7 +1449,7 @@ PAGES_ZH['nlink'] = `
   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/></svg>
   <div>
     <strong>状态：自 v0.7.4 起提供，默认关闭</strong>
-    <p>全部能力已实现，并由 <code>server/tests/nlink_e2e.rs</code> 的 22 条端到端用例逐项覆盖。 服务端与客户端都必须显式配置 <code>[nlink] enable = true</code> 才会启用；未启用时行为与 0.6.x 一致。</p>
+    <p>全部能力已实现，并由 <code>server/tests/nlink_e2e.rs</code> 的 24 条端到端用例逐项覆盖。 服务端与客户端都必须显式配置 <code>[nlink] enable = true</code> 才会启用；未启用时行为与 0.6.x 一致。</p>
   </div>
 </div>
 <h2>适用范围</h2>
@@ -1626,14 +1650,17 @@ TLV*            每项：u16 tag + u32 len + len 字节载荷</code></pre>
 <pre class="code-block"><code class="language-toml"># frps
 [nlink]
 enable = true
-# features = ["quic", "resume", "trace"]   # 留空 = 仅协商、不启用具体能力
+# features = ["quic", "resume", "trace"]   # 留空 = 没有任何启用能力（不发 preamble）
 quic_listen = "0.0.0.0:7000"               # 留空 = 不监听 QUIC
 resume_ttl = 30                            # 续传保留时长（秒）</code></pre>
 <pre class="code-block"><code class="language-toml"># frpc
 [nlink]
 enable = true
 resume = true      # 断线后用同一 connection id 续传
-quic = true        # 经 QUIC 连接服务端（需服务端配置 quic_listen）</code></pre>
+quic = true        # 经 QUIC 连接服务端（需服务端配置 quic_listen）
+# batch_work_conn = 4   # 请求的批量条数；受服务端值上限约束（0 = 用服务端默认）
+# knock_secret = "shared knock secret"   # 周期性向显式 TCP remotePort 敲门</code></pre>
+<p><code>features = []</code> 不再隐式启用 <code>trace</code>：没有任何启用能力时客户端不发 preamble。<code>batch_work_conn</code> 仅在双方协商了 batch-work 能力时写入 preamble；最终批量 = <code>min(客户端请求, 服务端 batch_work_conn)</code>，服务端为 0 时关闭批量。配置 <code>knock_secret</code> 后，内置客户端 knocker 会周期性向所有显式配置的 TCP <code>remotePort</code> 发送 33 字节敲门序列；自动分配端口暂不支持，且访客必须与服务端看到的 frpc 源 IP 相同。</p>
 <p>官方 frpc / frps 不识别 preamble，会把首字节当作 v1 消息头而报错。客户端捕获该失败后自动回退标准模式并仅重试一次，同时记录一条 warn 日志，隧道继续工作。</p>
 <h2>P2P 打洞：NatHole 的六种组合</h2>
 <p>服务端按官方 <code>pkg/nathole/{classify,analysis}.go</code> 实现完整的行为选择，mode 0~4 全部在列，并非只支持 EasyNAT 的 mode 0。</p>
@@ -1757,7 +1784,7 @@ quic = true        # 经 QUIC 连接服务端（需服务端配置 quic_listen�
 <h3>4. 双栈共存</h3>
 <p>在同一端口上，NLink preamble、v2 魔术字与 v1 的 <code>{</code> 首字节互不重叠；WebSocket / HTTP Upgrade 的 <code>GET</code> 请求行会先由主端口嗅探。扩展握手失败时自动回退，用户无感知。</p>
 <h3>5. 可测试性</h3>
-<p>兼容性矩阵的每一行都有对应的端到端用例。NLink 相关用例共 22 条，覆盖续传、身份、敲门、限流、QUIC、门控与旧客户端回退。矩阵本身也有测试校验：用例名对不上即判 CI 失败。</p>
+<p>兼容性矩阵的每一行都有对应的端到端用例。NLink 相关用例共 24 条，覆盖续传、身份、敲门、限流、QUIC、门控与旧客户端回退。矩阵本身也有测试校验：用例名对不上即判 CI 失败。</p>
 <h2>明确不做</h2>
 <div class="table-wrap">
 <table>
@@ -1837,7 +1864,7 @@ PAGES_ZH['performance'] = `
 <ul>
 <li><strong>Linux socket（默认）</strong>：Tokio → mio epoll；没有 tokio_unstable，也没启用 Tokio 自带的 io-uring feature。</li>
 <li><strong>Windows socket</strong>：Tokio → mio 的 IOCP-backed readiness，不是项目自有 IOCP，也没有 overlapped <code>WSARecv</code>/<code>WSASend</code>。</li>
-<li><strong>可选 Linux io_uring 裸 TCP 后端（默认关）</strong>：<code>common/src/io_uring_relay.rs</code>（round-12，<code>71f4061</code>）用 <code>io-uring 0.7.17</code> 的低层 ring、预注册固定缓冲、<code>IORING_OP_READ_FIXED</code>/<code>WRITE_FIXED</code> 与 eventfd。只对两端都是裸 <code>TcpStream</code> 的连接生效（允许已消费前缀的 <code>PrefixedStream</code>/<code>BoxStream</code>）。用 <code>--features nfrp-common/io-uring</code> 编译并设置 <code>NFRP_IO_URING=auto</code>（或 <code>require</code>）才启用；不设置 / <code>off</code> 保持 epoll。TLS / yamux / 加密 / 压缩 / 限流仍走 epoll。<code>auto</code> 仅在 ring 安装失败时回退 epoll；没有 splice 后端（固定缓冲 READ/WRITE，不是零拷贝）。WSL2 6.18 上验证了端到端，WSL1 4.4 上验证了回退；WSL2 回环中位数 epoll 131.6、uring-fixed 122.0、uring-rw 129.1 MiB/s —— 这台 VM 上没有决定性的吞吐提升（系统调用明显更少）。</li>
+<li><strong>可选 Linux io_uring 裸 TCP 后端（默认关）</strong>：<code>common/src/io_uring_relay.rs</code>（round-12，<code>71f4061</code>）用 <code>io-uring 0.7.17</code> 的低层 ring、预注册固定缓冲、<code>IORING_OP_READ_FIXED</code>/<code>WRITE_FIXED</code> 与 eventfd。只对两端都是裸 <code>TcpStream</code> 的连接生效（允许已消费前缀的 <code>PrefixedStream</code>/<code>BoxStream</code>）。用 <code>--features nfrp-common/io-uring</code> 编译并设置 <code>NFRP_IO_URING=auto</code>（或 <code>require</code>）才启用；不设置 / <code>off</code> 保持 epoll。TLS / yamux / 加密 / 压缩 / 限流仍走 epoll。<code>auto</code> 仅在 ring 安装失败时回退 epoll；设置 <code>NFRP_IO_URING_SPLICE=1</code> 可启用可选 splice 路径（否则固定缓冲 READ/WRITE）。WSL2 6.18 上验证了端到端，WSL1 4.4 上验证了回退。Round 29（3e15eae）复测：默认 <code>tls_enable=true</code> + <code>tcp_mux=true</code> 会包住工作流，默认配置下 io_uring 不可达；两端需同时关闭二者。WSL2 中位数 epoll 21.0 vs uring-fixed 17.9 vs uring-splice 21.3 MiB/s（没有收益）；release 仍不编译 feature，CI 现在编译并测试该可选路径。</li>
 <li><strong>Linux TUN</strong>：<code>AsyncFd</code> + 每包一次 read/write（没有 io_uring、没有批量）；<strong>Windows Wintun</strong>：阻塞 <code>WaitForMultipleObjectsEx</code> 线程 + 有界 <code>mpsc</code> 通道，不是 IOCP。</li>
 <li><strong>relay</strong>：默认 <code>copy_bidirectional_with_sizes</code>，每条活跃连接 2 × 128 KiB 堆缓冲；io_uring 固定缓冲后端只在上面那个可选的裸 TCP 场景使用。</li>
 </ul>
@@ -1847,7 +1874,7 @@ PAGES_ZH['performance'] = `
 <pre><code>python3 scripts/bench_mem.py --nfrp-bin-dir target/release --tunnels 0,100 --repeat 3
 python3 scripts/bench_relay.py --nfrp-bin-dir target/release
 python3 scripts/bench_relay.py --nfrp-bin-dir target/release --official-bin-dir /path/to/frp_0.72.1
-python3 scripts/bench_relay.py --nfrp-bin-dir target/release --encrypt --no-tcp-mux --mib 128 --repeat 3
+python3 scripts/bench_relay.py --nfrp-bin-dir target/release --encrypt --no-tls --no-tcp-mux --mib 128 --repeat 3
 # 可选 Linux io_uring 裸 TCP 后端（默认关）
 cargo build --release -p nfrp-server -p nfrp-client --features nfrp-common/io-uring
 NFRP_IO_URING=auto ./target/release/nfrp-server -c frps.toml

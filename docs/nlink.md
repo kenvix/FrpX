@@ -16,7 +16,7 @@
 NLink 是 NFrp 在标准 frp 线协议之上定义的扩展层，用于承载标准协议没有位置表达的能力。它与 v1、v2 处于同一连接之上：不改变标准帧的字段、顺序与语义，也不要求对端实现它。
 
 :::callout 状态：自 v0.7.4 起提供，默认关闭
-全部能力已实现，并由 `server/tests/nlink_e2e.rs` 的 22 条端到端用例逐项覆盖。
+全部能力已实现，并由 `server/tests/nlink_e2e.rs` 的 24 条端到端用例逐项覆盖。
 服务端与客户端都必须显式配置 `[nlink] enable = true` 才会启用；未启用时行为与 0.6.x 一致。
 :::
 
@@ -170,7 +170,7 @@ XTCP 的混合版本直连策略，以及与官方 frp 双向兼容的边界用�
 # frps
 [nlink]
 enable = true
-# features = ["quic", "resume", "trace"]   # 留空 = 仅协商、不启用具体能力
+# features = ["quic", "resume", "trace"]   # 留空 = 没有任何启用能力（不发 preamble）
 quic_listen = "0.0.0.0:7000"               # 留空 = 不监听 QUIC
 resume_ttl = 30                            # 续传保留时长（秒）
 ```
@@ -181,7 +181,11 @@ resume_ttl = 30                            # 续传保留时长（秒）
 enable = true
 resume = true      # 断线后用同一 connection id 续传
 quic = true        # 经 QUIC 连接服务端（需服务端配置 quic_listen）
+# batch_work_conn = 4   # 请求的批量条数；受服务端值上限约束（0 = 用服务端默认）
+# knock_secret = "shared knock secret"   # 周期性向显式 TCP remotePort 敲门
 ```
+
+`features = []` 不再隐式启用 `trace`：没有任何启用能力时客户端不发 preamble。`batch_work_conn` 仅在双方协商了 batch-work 能力时写入 preamble；最终批量 = `min(客户端请求, 服务端 batch_work_conn)`，服务端为 0 时关闭批量。配置 `knock_secret` 后，内置客户端 knocker 会周期性向所有显式配置的 TCP `remotePort` 发送 33 字节敲门序列；自动分配端口暂不支持，且访客必须与服务端看到的 frpc 源 IP 相同。
 
 官方 frpc / frps 不识别 preamble，会把首字节当作 v1 消息头而报错。客户端捕获该失败后自动回退标准模式并仅重试一次，同时记录一条 warn 日志，隧道继续工作。
 
@@ -247,7 +251,7 @@ quic = true        # 经 QUIC 连接服务端（需服务端配置 quic_listen�
 
 ### 5. 可测试性
 
-兼容性矩阵的每一行都有对应的端到端用例。NLink 相关用例共 22 条，覆盖续传、身份、敲门、限流、QUIC、门控与旧客户端回退。矩阵本身也有测试校验：用例名对不上即判 CI 失败。
+兼容性矩阵的每一行都有对应的端到端用例。NLink 相关用例共 24 条，覆盖续传、身份、敲门、限流、QUIC、门控与旧客户端回退。矩阵本身也有测试校验：用例名对不上即判 CI 失败。
 
 ## 明确不做
 

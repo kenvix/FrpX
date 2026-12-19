@@ -120,3 +120,105 @@ virtualNet.address = "100.86.1.1/24"
     assert!(subnet.contains("100.64.0.2".parse().unwrap()));
     assert!(!subnet.contains("fd00::2".parse().unwrap()));
 }
+
+// ---------------------------------------------------------------------------
+// Round 29：official STCP VirtualNet 线协议模式（`virtualNet.mode`）
+// ---------------------------------------------------------------------------
+
+#[test]
+fn official_mode_with_plugin_and_address_passes_preflight() {
+    let cfg = parse_client_toml(
+        r#"
+serverAddr = "127.0.0.1"
+featureGates = { VirtualNet = true }
+virtualNet.address = "fd29:1::1/64"
+virtualNet.mode = "official"
+
+[[proxies]]
+name = "vnet-server"
+type = "stcp"
+secretKey = "sk"
+[proxies.plugin]
+type = "virtual_net"
+"#,
+    )
+    .expect("official mode 配置应能解析");
+    assert!(cfg.virtual_net.is_official_mode());
+    assert!(cfg.virtual_net.is_enabled());
+    assert!(validate_virtual_net_preflight(&cfg).is_ok());
+    assert!(
+        parse_client_toml_with_strict(
+            r#"
+serverAddr = "127.0.0.1"
+featureGates = { VirtualNet = true }
+virtualNet.address = "fd29:1::1/64"
+virtualNet.mode = "official"
+"#,
+            true,
+        )
+        .is_ok(),
+        "strict 模式也要接受 NFRP 的 virtualNet.mode 扩展"
+    );
+}
+
+#[test]
+fn official_mode_without_address_or_with_autoassign_is_rejected() {
+    let missing = parse_client_toml(
+        r#"
+serverAddr = "127.0.0.1"
+featureGates = { VirtualNet = true }
+virtualNet.mode = "official"
+"#,
+    )
+    .expect("解析本身成功，预检报缺地址");
+    let err = validate_virtual_net_preflight(&missing)
+        .expect_err("official 模式没有 address 必须拒绝")
+        .to_string();
+    assert!(err.contains("official") && err.contains("address"), "{err}");
+
+    let auto = parse_client_toml(
+        r#"
+serverAddr = "127.0.0.1"
+featureGates = { VirtualNet = true }
+virtualNet.mode = "official"
+virtualNet.autoAssign = true
+"#,
+    )
+    .expect("解析本身成功，预检报 autoAssign 不支持");
+    let err = validate_virtual_net_preflight(&auto)
+        .expect_err("official + autoAssign 必须拒绝")
+        .to_string();
+    assert!(err.contains("autoAssign"), "{err}");
+
+    let native_field = parse_client_toml(
+        r#"
+serverAddr = "127.0.0.1"
+featureGates = { VirtualNet = true }
+virtualNet.address = "100.86.1.1/24"
+virtualNet.mode = "official"
+virtualNet.serverPort = 7003
+"#,
+    )
+    .expect("解析本身成功，预检报 native 字段");
+    let err = validate_virtual_net_preflight(&native_field)
+        .expect_err("official + serverPort 必须拒绝")
+        .to_string();
+    assert!(err.contains("serverPort"), "{err}");
+}
+
+#[test]
+fn unknown_virtualnet_mode_is_rejected() {
+    let cfg = parse_client_toml(
+        r#"
+serverAddr = "127.0.0.1"
+featureGates = { VirtualNet = true }
+virtualNet.address = "100.86.1.1/24"
+virtualNet.mode = "v2"
+"#,
+    )
+    .expect("解析本身成功，模式校验在预检");
+    let err = validate_virtual_net_preflight(&cfg)
+        .expect_err("未知 mode 不能静默退回 native")
+        .to_string();
+    assert!(err.contains("virtualNet.mode"), "{err}");
+}

@@ -142,6 +142,36 @@ impl VisitorTable {
             .cloned()
     }
 
+    /// 按**访客实际使用的线上名**查记录，兼容官方 frpc / NFRP OIDC 混用的命名。
+    ///
+    /// 官方 frpc 的 visitor 只按自己配置的顶层 `user` 拼 `{user}.{name}`（OIDC
+    /// 下常为空 ⇒ `name`）；NFRP OIDC 客户端按服务端回显的 sub 拼 `{sub}.{name}`。
+    /// 同一 NFRP 服务端上两种客户端可能混用，而 provider 的注册名由它自己的
+    /// 客户端类型决定。先精确查；再尝试剥掉访客自己的前缀（NFRP visitor →
+    /// 官方 provider 的 `name`）与补上访客自己的前缀（官方 visitor → 同 sub 的
+    /// NFRP provider 的 `{sub}.{name}`）。不跨 user 猜测；`allow_users` 校验仍
+    /// 由调用方按找到的条目执行。
+    pub fn get_for_visitor(&self, visitor_user: &str, name: &str) -> Option<Arc<VisitorEntry>> {
+        if let Some(e) = self.get(name) {
+            return Some(e);
+        }
+        let stripped = nfrp_common::util::strip_user_prefix(visitor_user, name);
+        if stripped != name {
+            if let Some(e) = self.get(stripped) {
+                return Some(e);
+            }
+        }
+        if !visitor_user.is_empty() {
+            let prefixed = nfrp_common::util::add_user_prefix(visitor_user, name);
+            if prefixed != name {
+                if let Some(e) = self.get(&prefixed) {
+                    return Some(e);
+                }
+            }
+        }
+        None
+    }
+
     /// 客户端主动 `CloseProxy` 时摘掉一条记录，之后同名代理可以重新注册。
     ///
     /// **必须同时比客户端身份，不能只比名字**。
@@ -343,5 +373,28 @@ mod tests {
         t.unregister_client(&a);
         assert!(t.get("a.s").is_none(), "自己的应当被清掉");
         assert!(t.get("b.s").is_some(), "别人的不该被清掉");
+    }
+
+    /// Round 29：同一 NFRP OIDC 服务端上，官方 frpc 与 NFRP 客户端混用时
+    /// visitor 的线上名有两种（`name` / `{sub}.name`）；按访客身份兼容查找。
+    #[test]
+    fn get_for_visitor_兼容官方与_nfrp_oidc_线上名() {
+        let c = dummy_client("run-wire-compat");
+        // provider 是官方 OIDC 客户端：注册无前缀 `echo`。
+        let official_provider = VisitorTable::default();
+        official_provider.register(entry("echo", &c)).unwrap();
+        assert!(official_provider.get_for_visitor("sub", "echo").is_some());
+        assert!(official_provider
+            .get_for_visitor("sub", "sub.echo")
+            .is_some());
+        assert!(official_provider.get_for_visitor("", "echo").is_some());
+
+        // provider 是 NFRP OIDC 客户端：注册 `{sub}.echo`。
+        let nfrp_provider = VisitorTable::default();
+        nfrp_provider.register(entry("sub.echo", &c)).unwrap();
+        assert!(nfrp_provider.get_for_visitor("sub", "sub.echo").is_some());
+        assert!(nfrp_provider.get_for_visitor("sub", "echo").is_some());
+        // 访客与 provider 的 sub 不同：不能凭空猜中。
+        assert!(nfrp_provider.get_for_visitor("other", "echo").is_none());
     }
 }

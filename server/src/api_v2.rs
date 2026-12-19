@@ -371,16 +371,12 @@ async fn dispatch(
                     "{PREFIX}{rest} 不支持 {m}"
                 )))
             } else {
-                Err(ApiError::not_found(format!(
-                    "API v2 里没有 {PREFIX}{rest}（可用：{}）",
-                    GET_PATHS
-                        .iter()
-                        .chain(POST_PATHS.iter())
-                        .filter(|p| !p.is_empty())
-                        .map(|p| format!("{PREFIX}{p}"))
-                        .collect::<Vec<_>>()
-                        .join(" ")
-                )))
+                // 官方 gorilla/mux 对未注册的 `/api/v2/*` 回 404 纯文本
+                // `404 page not found\n`（不是 NFRP 的 JSON 信封）。r29 对齐。
+                Ok(Response {
+                    status: 404,
+                    body: "404 page not found\n".to_string(),
+                })
             }
         }
     };
@@ -997,7 +993,12 @@ fn official_v1_ok(v: serde_json::Value) -> Response {
 }
 
 fn official_v1_method_not_allowed() -> Response {
-    official_v1_json(405, "Method Not Allowed")
+    // 官方 gorilla/mux 的 Methods(...) 不匹配：405 + 空 body（`Content-Length: 0`）。
+    // 早先这里回 `{"Code":405,"Msg":"Method Not Allowed"}`，与官方帧不一致。
+    Response {
+        status: 405,
+        body: String::new(),
+    }
 }
 
 fn official_v2_ok(data: serde_json::Value) -> Response {
@@ -1047,12 +1048,11 @@ pub fn route_official(
     path: &str,
     query: &str,
 ) -> Option<Response> {
-    // HEAD 按 GET 处理：响应体由面板的 send(..., head_only) 统一剥掉。
-    let m = if method.eq_ignore_ascii_case("HEAD") {
-        "GET".to_string()
-    } else {
-        method.to_ascii_uppercase()
-    };
+    // 官方路由全是 `Methods("GET")` / `Methods("DELETE")`：gorilla/mux 不把
+    // HEAD 当 GET —— 实测 `HEAD /api/serverinfo` 是 405 空 body。NFRP 之前
+    // 把 HEAD 改写成 GET 回了 200；这里按官方来（NFRP 自己的 `/api/status`
+    // 等只读路由仍保留 HEAD 200 的既有语义，不受影响）。
+    let m = method.to_ascii_uppercase();
     let m = m.as_str();
     let q = parse_query(query);
     // 官方 v1 路由在 gorilla/mux 的默认（非 `UseEncodedPath`）子路由上匹配
@@ -2653,18 +2653,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 未知路径是_404_且带错误码() {
+    async fn 未知路径是_官方纯文本_404() {
         let r = route(&reg(), &cfg(), "GET", "/api/v2/nope", "", "")
             .await
             .expect("v2 路径");
         assert_eq!(r.status, 404);
-        let v = body_of(&r);
-        assert_eq!(v["error"]["code"], code::NOT_FOUND);
-        assert!(
-            v["error"]["message"].as_str().unwrap().contains("clients"),
-            "错误里要列可用路径：{}",
-            v["error"]["message"]
-        );
+        // 官方 gorilla/mux 的未命中路由：纯文本 404，不是 JSON 信封。
+        assert_eq!(r.body, "404 page not found\n");
     }
 
     /// 路径对、方法错 → 405（不是 404）。
@@ -3721,13 +3716,22 @@ mod tests {
         assert_eq!(status, 200);
         assert_eq!(v["name"], "alice.my web");
 
-        // 方法不对：405 + Code/Msg 信封。
-        let (status, v) = v1_resp(&reg, &cfg(), "POST", "/api/serverinfo", "");
-        assert_eq!(status, 405);
-        assert_eq!(v["Code"], 405);
-        let (status, v) = v1_resp(&reg, &cfg(), "GET", "/api/proxies", "");
-        assert_eq!(status, 405);
-        assert_eq!(v["Code"], 405);
+        // 方法不对：官方 gorilla/mux 的 405 是**空 body**（不是 JSON 信封）。
+        for (method, path) in [
+            ("POST", "/api/serverinfo"),
+            ("GET", "/api/proxies"),
+            // gorilla/mux 的 Methods("GET") 不认 HEAD：官方 HEAD 也是 405。
+            ("HEAD", "/api/serverinfo"),
+        ] {
+            let r = route_official(&reg, &cfg(), method, path, "")
+                .unwrap_or_else(|| panic!("{method} {path} 应由官方 v1 兼容路由接管"));
+            assert_eq!(r.status, 405, "{method} {path}");
+            assert!(
+                r.body.is_empty(),
+                "{method} {path} 405 必须空 body：{:?}",
+                r.body
+            );
+        }
     }
 
     #[tokio::test]
@@ -4065,23 +4069,14 @@ mod tests {
         assert_eq!(v["error"]["code"], code::METHOD_NOT_ALLOWED);
     }
 
-    /// 已知路径表里要能看到官方新增的 v2 路由（未知路径的 404 提示）。
+    /// 未知 `/api/v2/*` 是官方纯文本 404；官方路由本身仍正常 200。
     #[tokio::test]
-    async fn 官方_v2_路径出现在可用列表里() {
+    async fn 官方_v2_路径正常且未知路径是纯文本_404() {
         let r = route(&reg(), &cfg(), "GET", "/api/v2/nope", "", "")
             .await
             .expect("v2 路径");
-        let msg = body_of(&r)["error"]["message"]
-            .as_str()
-            .unwrap_or_default()
-            .to_string();
-        for p in [
-            "/api/v2/users",
-            "/api/v2/system/info",
-            "/api/v2/system/prune",
-        ] {
-            assert!(msg.contains(p), "404 提示缺 {p}：{msg}");
-        }
+        assert_eq!(r.status, 404);
+        assert_eq!(r.body, "404 page not found\n");
         // 但官方路由本身不走 404。
         assert_eq!(
             route(&reg(), &cfg(), "GET", "/api/v2/users", "", "")
@@ -5154,17 +5149,25 @@ mod tests {
             let (status, v) = v2_resp(&reg, &c, "GET", path, "").await;
             assert_eq!(status, 200, "{path}: {v}");
         }
+        // 官方单条路由（UseEncodedPath）命中但参数查不到：JSON 404 信封。
         for path in [
             "/api/v2/clients/alice.cli%20d",
             "/api/v2/clients/alice.cli%2Fd",
             "/api/v2/proxies/plus%2Fproxy",
             "/api/v2/proxies/plus%2Bproxy%2Ftraffic",
-            // UseEncodedPath 的静态前缀不做解码：`%63` 不是字面 `c`。
-            "/api/v2/%63lients/alice.cli+d",
-            "/api/%76%32/clients/alice.cli+d",
         ] {
             let (status, _) = v2_resp(&reg, &c, "GET", path, "").await;
             assert_eq!(status, 404, "{path} 应 404");
+        }
+        // UseEncodedPath 的静态前缀不做解码：`%63` 不是字面 `c`。未命中任何
+        // v2 路由 ⇒ 官方纯文本 404（不再是 JSON 信封）。
+        for path in [
+            "/api/v2/%63lients/alice.cli+d",
+            "/api/%76%32/clients/alice.cli+d",
+        ] {
+            let r = route(&reg, &c, "GET", path, "", "").await.expect("v2 路径");
+            assert_eq!(r.status, 404, "{path} 应 404");
+            assert_eq!(r.body, "404 page not found\n", "{path}");
         }
         let (status, v) = v2_resp(&reg, &c, "GET", "/api/v2/proxies/plus%zz", "").await;
         assert_eq!(status, 400, "{v}");

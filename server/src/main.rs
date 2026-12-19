@@ -36,7 +36,7 @@ struct Cli {
     frp_version: bool,
 
     /// 配置文件路径（默认 ./server.toml）
-    #[arg(short, long, value_name = "PATH")]
+    #[arg(short, long, value_name = "PATH", value_parser = parse_config_path_allow_empty)]
     config: Option<std::path::PathBuf>,
 
     /// 严格配置解析模式：未知字段报错（官方 `--strict_config`，默认 true）
@@ -322,8 +322,15 @@ struct CompletionArgs {
 #[derive(Args, Debug, Clone)]
 struct VerifyArgs {
     /// 要校验的配置文件（默认 ./server.toml）
-    #[arg(short, long, value_name = "PATH")]
+    #[arg(short, long, value_name = "PATH", value_parser = parse_config_path_allow_empty)]
     config: Option<std::path::PathBuf>,
+}
+
+/// `-c ""`：官方 cobra 把空串当"未指定配置"（`cfgFile == ""`）——`frps -c ""`
+/// 走 flags-only 模式、`frps verify -c ""` 打印 not specified 并 rc0。clap 的
+/// `PathBuf` 值解析器默认拒绝空串，这里允许（语义在 `main` 里按官方处理）。
+fn parse_config_path_allow_empty(s: &str) -> std::result::Result<std::path::PathBuf, String> {
+    Ok(std::path::PathBuf::from(s))
 }
 
 /// `completion --no-descriptions`：清空所有命令/参数描述，供描述型
@@ -415,12 +422,21 @@ async fn main() -> Result<()> {
     }
 
     let verify_only = matches!(cli.command, Some(Command::Verify(_)));
-    let explicit_config = cli.config.is_some();
+    // 官方 cobra：`-c ""` 等于 `cfgFile == ""`。`frps -c ""` 走 flags-only
+    // 模式（不读默认 `server.toml`）；`verify` 已在上面提前打印 not specified。
+    let config_arg_empty = cli
+        .config
+        .as_ref()
+        .is_some_and(|p| p.as_os_str().is_empty());
+    let explicit_config = cli.config.is_some() && !config_arg_empty;
     let path = cli
         .config
         .clone()
+        .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| default_config_path("server.toml"));
-    let (path, mut cfg) = if path.exists() {
+    let (path, mut cfg) = if config_arg_empty {
+        (None, ServerConfig::default())
+    } else if path.exists() {
         // 官方 `--strict-config`（默认 true）；false 时未知字段按官方语义忽略。
         let cfg = nfrp_common::config::load_server_config(&path, cli.strict_config)
             .with_context(|| format!("读取配置 {} 失败", path.display()))?;

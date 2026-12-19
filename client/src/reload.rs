@@ -636,6 +636,15 @@ pub fn proxy_definition_json(p: &ProxyConfig) -> serde_json::Value {
                     Value::String(p.host_header_rewrite.clone()),
                 );
             }
+            if !p.request_headers.is_empty() {
+                base.insert("requestHeaders".into(), json!({ "set": p.request_headers }));
+            }
+            if !p.response_headers.is_empty() {
+                base.insert(
+                    "responseHeaders".into(),
+                    json!({ "set": p.response_headers }),
+                );
+            }
             if !p.route_by_http_user.is_empty() {
                 base.insert(
                     "routeByHTTPUser".into(),
@@ -1103,6 +1112,22 @@ pub async fn handle_request(req: ReloadRequest, ctx: ReloadApplyCtx<'_>) -> Relo
             return ReloadDisposition::default();
         }
     };
+
+    // 官方/native 两条 VirtualNet 线协议在启动时就定了：TUN 与运行时只建一次，
+    // reload 不会重建它们。只改 `mode`（native ↔ official）而要求热切换会让
+    // visitor 选了另一条通道、TUN 却还归旧运行时，明确要求重启。
+    if new_cfg.virtual_net.is_enabled()
+        && new_cfg.virtual_net.is_official_mode() != ctx.cfg.virtual_net.is_official_mode()
+    {
+        let err = ReloadError::invalid_argument(
+            "VirtualNet mode（native / official）是启动期固化的，热重载不能切换；\
+             请重启客户端，或把 [virtualNet] mode 改回启动时的值"
+                .to_string(),
+        );
+        warn!("热重载被拒：{err}");
+        let _ = reply.send(Err(err));
+        return ReloadDisposition::default();
+    }
 
     match apply_loaded_config(
         &new_cfg,

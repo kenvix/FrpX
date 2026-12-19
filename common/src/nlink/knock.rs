@@ -113,6 +113,33 @@ pub fn verify_knock(rule: &KnockRule, seq: &[u8], ip: IpAddr, now: SystemTime) -
     Ok(())
 }
 
+/// 向内网穿透公网端口发送一次敲门序列（33 字节），返回是否写入成功。
+///
+/// 序列里的来源 IP 取 `TcpStream::local_addr()`，必须与服务端看到的
+/// `peer.ip()` 一致；同机 / 同 NAT 出口（客户端与访客共享公网 IP）时成立。
+/// 若 frpc 与访客在不同 NAT 后，客户端代敲只会放行客户端自己的来源 IP。
+/// 调用方负责周期性调用（服务端放行窗口默认仅 30 秒）。
+pub async fn send_knock_once(
+    target: std::net::SocketAddr,
+    secret: &str,
+    timeout: Duration,
+) -> Result<()> {
+    use tokio::io::AsyncWriteExt;
+
+    let knock = async {
+        let mut stream = tokio::net::TcpStream::connect(target).await?;
+        let source_ip = stream.local_addr()?.ip();
+        let seq = build_knock(secret, source_ip, target.port(), SystemTime::now());
+        stream.write_all(&seq).await?;
+        let _ = stream.shutdown().await;
+        Ok::<(), anyhow::Error>(())
+    };
+    match tokio::time::timeout(timeout, knock).await {
+        Ok(result) => result,
+        Err(_) => bail!("端口敲门连接/写入超时（{timeout:?}）"),
+    }
+}
+
 /// 放行表：来源 IP -> 到期时刻。
 ///
 /// 只在内存里，进程重启即失效（敲门本来就是"临时"的，持久化反而危险）。

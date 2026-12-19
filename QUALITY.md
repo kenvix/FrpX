@@ -13,24 +13,25 @@
 ```bash
 cargo fmt --all -- --check                 # 格式
 cargo clippy --workspace --all-targets -- -D warnings   # 静态检查，当前 0 告警
-cargo test --workspace                     # 2717 个测试通过
+cargo test --workspace                     # 2809 个测试通过
 ```
 
 三项全绿才算过。CI 上跑的是同一组命令，参数一致，不存在"本地过了 CI 不过"。
 
 ---
 
-## 二、测试分布（v0.7.11，Round 28 实测）
+## 二、测试分布（v0.7.11，Round 29 实测）
 
 `cargo test --workspace` 实测输出：
 
 | 目标 | 通过 | 忽略 |
 |---|---|---|
-| `nfrp-client` 单元测试 | 483 |  |
+| `nfrp-client` 单元测试 | 510 |  |
 | `nfrp-client` 开机自启端到端（真进程） | 2 |  |
 | `nfrp-client` 管理 API/资产/stop 契约 | 3 |  |
 | `nfrp-client` HTTP Upgrade 传输端到端 | 1 |  |
 | `nfrp-client` KCP 默认 TLS 互操作 | 3 |  |
+| `nfrp-client` NatHoleSid SNI 容忍 | 1 |  |
 | `nfrp-client` 官方 frps WebSocket 互操作 | 1 |  |
 | `nfrp-client` OIDC tokenSource | 4 |  |
 | `nfrp-client` proxyURL 环境变量回落 | 1 |  |
@@ -41,17 +42,18 @@ cargo test --workspace                     # 2717 个测试通过
 | `nfrp-client` Windows 调试栈溢出端到端 | 1 |  |
 | `nfrp-client` verify tokenSource/TokenSourceExec | 4 |  |
 | `nfrp-client` WebSocket→TLS 顺序官方互操作 | 2 |  |
-| `nfrp-common` 单元测试（lib） | 1074 | 5（3 Wintun 真机 + 2 手动微基准） |
+| `nfrp-common` 单元测试（lib） | 1084 | 5（3 Wintun 真机 + 2 手动微基准） |
 | `nfrp-common` strict CLI 配置校验 | 7 |  |
 | `nfrp-common` 整数型浮点配置 | 7 |  |
 | `nfrp-common` serverPort 越界/负值配置 | 3 |  |
+| `nfrp-common` 配置面 Round 29 回归 | 4 |  |
 | `nfrp-common` HTTP relay 分配回归 | 1 |  |
 | `nfrp-common` HTTP Upgrade 配置/握手 | 9 |  |
 | `nfrp-common` kcp-go FEC 编解码 golden | 8 |  |
 | `nfrp-common` 默认 relay 分配回归 | 1 |  |
 | `nfrp-common` OIDC 空 sub 身份 | 5 |  |
-| `nfrp-common` 集成测试（OIDC） | 13 |  |
-| `nfrp-common` OIDC JWKS 轮换/自动刷新 | 4 |  |
+| `nfrp-common` 集成测试（OIDC） | 14 |  |
+| `nfrp-common` OIDC JWKS 轮换/同步刷新 | 13 |  |
 | `nfrp-common` OIDC 空 sub 身份回显 | 6 |  |
 | `nfrp-common` OIDC 信任库 parity | 5 |  |
 | `nfrp-common` 线协议 golden（字节字面量） | 5 |  |
@@ -63,34 +65,36 @@ cargo test --workspace                     # 2717 个测试通过
 | `nfrp-common` QUIC `tls.enable=false` 选项 | 2 |  |
 | `nfrp-common` 负 keepalive 配置 | 3 |  |
 | `nfrp-common` VNet frame cursor | 1 |  |
-| `nfrp-common` VirtualNet IPv6 配置 | 4 |  |
 | `nfrp-common` Round 25 流截断区回归 | 3 |  |
-| `nfrp-server` 单元测试（lib） | 822 | 1（手动微基准） |
+| `nfrp-common` raw relay TLS tail flush | 2 |  |
+| `nfrp-common` VirtualNet IPv6 配置 | 7 |  |
+| `nfrp-server` 单元测试（lib） | 848 | 1（手动微基准） |
 | `nfrp-server` 单元测试（bin） | 47 |  |
 | `nfrp-server` Round 28 admin API 字段/时间/编码 | 1 |  |
 | `nfrp-server` CLI 退出码/持久参数 | 4 |  |
 | `nfrp-server` tokenSource 检查 | 3 |  |
-| `nfrp-server` 端到端集成测试（含 HTTP.sys 用例） | 67 |  |
+| `nfrp-server` 端到端集成测试（含 HTTP.sys 用例） | 68 |  |
 | `nfrp-server` webServer/metricsServer HTTP.sys offload | 7 |  |
 | `nfrp-server` HTTP.sys 优雅 drain | 2 |  |
 | `nfrp-server` HTTP Upgrade 传输端到端 | 2 |  |
-| `nfrp-server` HTTP.sys FFI 真实队列/101/URL 绑定 | 8 |  |
+| `nfrp-server` HTTP.sys FFI 真实队列/101/URL 绑定 | 9 |  |
 | `nfrp-server` KCP TLS 顺序与明文回退 | 3 |  |
 | `nfrp-server` metricsServer Host 闸门 | 2 |  |
 | `nfrp-server` 访客长名拒绝 | 4 |  |
-| `nfrp-server` NLink 端到端 | 22 |  |
+| `nfrp-server` NLink 端到端 | 24 |  |
 | `nfrp-server` QUIC 握手超时 | 1 |  |
 | `nfrp-server` QUIC 并发流上限 | 2 |  |
 | `nfrp-server` pprof/assetsDir 契约矩阵 | 1 |  |
+| `nfrp-server` raw relay TLS tail flush 端到端 | 4 |  |
 | `nfrp-server` 热重载需重启字段回归 | 4 |  |
 | `nfrp-server` 热重载 CLI token 回归 | 5 |  |
 | `nfrp-server` 热重载 tokenSource 回归 | 4 |  |
 | `nfrp-server` 优雅关闭在途连接 drain | 5 |  |
-| `nfrp-server` vhost absolute-form parity | 8 |  |
+| `nfrp-server` vhost absolute-form parity | 9 |  |
 | `nfrp-server` WebSocket→TLS 顺序 | 2 |  |
 | 文档测试（common） | 2 | 5 |
 | 文档测试（server） | 0 | 5 |
-| **合计** | **2717** | **16**（Windows）/ **13**（Linux） |
+| **合计** | **2809** | **16**（Windows）/ **13**（Linux） |
 
 <!-- test-ignored: windows=16 linux=13 -->
 
@@ -464,7 +468,20 @@ round-11 的包级 3 值大 593,408 B（+9.4%）/ 460,800 B（+9.0%），来自 
   WSL2（内核 6.18）上做过真实 server+client e2e、strace 与 SHA-256 校验，
   WSL1（4.4）验证 `ENOSYS` → `auto` 回退；WSL2 回环中位数 epoll 131.6 vs
   uring-fixed 122.0 vs uring-rw 129.1 vs splice 约 116 MiB/s，**吞吐提升未定论**
-  （噪声大、非裸机，splice 在 6.18 常经 io-wq），但系统调用/操作数明显更少。
+  （噪声大、非裸机，splice 在 6.18 常经 io-wq）。微基准里 io_uring 的 read/write
+  操作数明显更少，但端到端 strace 显示控制面和其他路径仍走 epoll，总 syscall
+  数不一定下降。
+
+  **Round 29 复测（HEAD `3e15eae`，WSL2 6.18，release，Idle）**：客户端默认
+  `tls_enable=true` + `tcp_mux=true`，工作连接会套 TLS / yamux，**默认配置下
+  io_uring 快路径不生效**；必须两端同时 `tls_enable=false` + `tcp_mux=false`，
+  并编译 feature、设置 `NFRP_IO_URING=auto|require`，才会进入裸 `TcpStream` 分支。
+  无 TLS / 无 mux 端到端中位数（3 次）：epoll 21.0 vs uring-fixed 17.9 vs
+  uring-splice 21.3 MiB/s；`io_uring_relay_bench`（256 MiB × 5）：epoll 85.7 vs
+  fixed 87.3 vs rw 60.5 vs splice 84.1 MiB/s。**吞吐没有可复现收益**，splice 的
+  CPU 约 1.7×；WSL1 4.4 上 `auto` 实测 `ENOSYS`→epoll 回退成功（65.8 MiB/s），
+  `require` 按预期失败。因此 release 仍不默认编译/开启 io_uring；CI 新增 feature
+  编译与 `io_uring_relay` 单测，防止可选路径腐烂。
 * **Windows Wintun**：不是 IOCP —— 专用阻塞线程 `WaitForMultipleObjectsEx` +
   字节预算 RX 队列（round-12 起为 4 MiB，旧版 256 槽）；满环时使用可复用
   `timeBeginPeriod(1)` 高精度 timer 重试。Wintun 只暴露 waitable event，没有 completion handle。

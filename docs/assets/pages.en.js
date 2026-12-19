@@ -51,7 +51,7 @@ token = "shared secret"
 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/></svg>
 <div>
 <strong>OIDC trust and wire-name compatibility</strong>
-<p>On Windows, OIDC and <code>useSystemCa</code> load both CurrentUser ROOT and LocalMachine ROOT certificates. For OIDC, <code>trustedCaFile</code> replaces the system roots (official semantics); without it the OS roots are used. Official frpc OIDC clients keep their own proxy wire names (no subject prefix); NFrp clients retain the subject namespace. Unknown signing keys trigger a bounded JWKS refresh as in Round 27.</p>
+<p>On Windows, OIDC and <code>useSystemCa</code> load both CurrentUser ROOT and LocalMachine ROOT certificates. For OIDC, <code>trustedCaFile</code> replaces the system roots (official semantics); without it the OS roots are used. Unknown <code>kid</code> or stale JWKS triggers a singleflight, rate-limited (10 s), 10 s-bounded synchronous refresh with one retry; older cached keys may be used if the refresh fails. Discovery <code>issuer</code> must match exactly and <code>id_token_signing_alg_values_supported</code> restricts accepted algorithms; missing/null/empty <code>sub</code> is a valid bound subject. When an NFrp OIDC client connects to an official frps (no <code>LoginResp.user</code> / <code>_nfrp</code>), proxy wire names fall back to the configured <code>user</code>; against NFrp frps the subject namespace remains.</p>
 </div>
 </div>
 
@@ -64,20 +64,21 @@ token = "shared secret"
 </div>
 
 <h2>Admin dashboard</h2>
-<pre><code>dashboard_addr = "127.0.0.1"   # loopback only
-dashboard_port = 7500
-dashboard_user = "admin"
-dashboard_pwd  = "use-a-strong-password"</code></pre>
+<pre><code>[webServer]
+addr = "127.0.0.1"   # loopback only
+port = 7500
+user = "admin"
+password = "use-a-strong-password"</code></pre>
 
 <div class="callout warn">
 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><path d="M12 9v4M12 17h.01"/></svg>
 <div>
 <strong>A non-loopback dashboard requires credentials</strong>
-<p>Both <code>dashboard_user</code> and <code>dashboard_pwd</code> must be non-empty to count as having credentials. If either is empty and the bind address is public, the server refuses to start.</p>
+<p>Both <code>webServer.user</code> and <code>webServer.password</code> must be non-empty to count as having credentials. If either is empty and the bind address is public, the server refuses to start.</p>
 </div>
 </div>
 
-<p>The dashboard exposes <code>/</code> for the web UI, <code>/api/status</code>, <code>/metrics</code> for Prometheus, <code>/api/healthz</code> as an unauthenticated probe, and <code>/api/v2/*</code> for management.</p>
+<p>The dashboard exposes <code>/</code> for the web UI, <code>/api/status</code>, <code>/metrics</code> for Prometheus, <code>/api/healthz</code> as an unauthenticated probe, and <code>/api/v2/*</code> for management. Round 29 admin parity: <code>/healthz</code> returns 200 with an empty body (the NFrp extension <code>/api/healthz</code> still returns <code>ok</code>); the default favicon is 200; HEAD on API routes is 405; unknown <code>/api/v2/*</code> paths return plain-text 404; Basic Auth uses realm <code>Restricted</code>; percent-encoded DELETE paths still pass through the CSRF check.</p>
 
 <h2>HTTP.sys offload (Windows, NFrp-only)</h2>
 <p>On Windows, <code>[httpSys]</code> is enabled by default and hands vhost HTTP/HTTPS, WebSocket/HTTP Upgrade on HTTP.sys URL prefixes, and plain-HTTP <code>webServer</code>/<code>metricsServer</code> to the kernel HTTP.sys. Official frp v0.72.1 rejects this section as an unknown field.</p>
@@ -86,6 +87,7 @@ enable = true                          # false keeps the raw listeners
 httpUrlPrefixes = ["http://+:80/"]     # omitted: derived from vhostHTTPPort
 httpsUrlPrefixes = ["https://+:443/"]  # needs an existing HTTP.sys SSL binding</code></pre>
 <p>When prefixes are omitted they derive from <code>proxyBindAddr</code> (or <code>bindAddr</code>). HTTPS needs a certificate in <code>LocalMachine\\My</code> bound with <code>netsh http add sslcert</code>; a wildcard <code>+</code> prefix without admin needs a URL ACL. Auto-HTTPS requires the SSL binding to cover every derived prefix host. Failure warns and falls back to a raw listener only if that port has one. <code>https://</code> prefixes match only <code>wss</code> / <code>http-upgrade-tls</code>; plaintext <code>websocket</code> / <code>http-upgrade</code> match <code>http://</code> prefixes. Completed fixed and chunked POST/PUT bodies keep keep-alive; malformed upstream response heads fail closed; a bodyless POST without <code>Content-Length</code> still gets HTTP.sys's 411. Known limits: interim responses other than 100/101 are dropped, vhost <code>CONNECT</code> is rejected, request trailers are dropped, and <code>https</code> SNI-passthrough no longer works on an HTTP.sys-handled <code>vhostHTTPSPort</code>. See the README for details.</p>
+<p>Round 29: startup only probes <code>netsh http show sslcert</code> when HTTPS is actually possible (about 300 ms saved for pure HTTP), and WebSocket/HTTP Upgrade offload preserves raw <code>Transfer-Encoding</code> values so non-chunked TE keeps the same Go 501 result as the raw path.</p>
 
 <h2>metricsServer (v0.72)</h2>
 <pre><code>[metricsServer]
@@ -97,12 +99,13 @@ port = 7501
 
 <h2>Cleartext HTTP/2 (h2c)</h2>
 <p>Raw vhost listeners (and the raw main-port HTTP-vhost mux) accept prior-knowledge <code>PRI * HTTP/2.0...</code> alongside HTTP/1.1. Limits follow Go's HTTP/2 defaults: 250 concurrent streams, a 64 KiB header list, and a 10 s handshake. <code>Upgrade: h2c</code> is not implemented (same as official). h2 <code>CONNECT</code> and RFC 8441 WebSocket are NFrp supersets (official frps answers 500 / PROTOCOL_ERROR). HTTP.sys supports HTTP/2 only over TLS and takes over <code>vhostHTTPPort</code> on Windows by default; set <code>[httpSys] enable = false</code> or use a raw port for h2c.</p>
+<p>Round 29 h2c fixes: <code>RST_STREAM</code> after a 1xx response cancels the handler, a missing <code>:authority</code> falls back to <code>Host</code>, early 413 responses get a bounded grace period, and a Content-Length mismatch resets the residual stream.</p>
 
 <h2>HTTP vhost parity</h2>
-<p>Forwarded headers follow Go's ReverseProxy: <code>X-Forwarded-For</code> appends the peer, <code>X-Forwarded-Host</code> and <code>X-Forwarded-Proto</code> are overwritten from the original Host/scheme, <code>Forwarded</code> is removed, and <code>X-Real-IP</code> is only forwarded when the client sent it. <code>hostHeaderRewrite</code> changes <code>Host</code> after <code>X-Forwarded-Host</code> is captured. <code>OPTIONS *</code> returns 200 before routing/auth; 401/407 use realm <code>Restricted</code>, Go-identical bodies and keep-alive. Automatic gzip negotiation/decompression follows Go (HEAD/Range do not add <code>Accept-Encoding</code>); response versions normalize to the request's HTTP/1.0 or 1.1; response CL+TE is accepted (TE wins), equal duplicate CLs collapse and 204/304 suppress CL; request CL+TE stays strict.</p>
+<p>Forwarded headers follow Go's ReverseProxy: <code>X-Forwarded-For</code> appends the peer, <code>X-Forwarded-Host</code> and <code>X-Forwarded-Proto</code> are overwritten from the original Host/scheme, <code>Forwarded</code> is removed, and <code>X-Real-IP</code> is only forwarded when the client sent it. <code>hostHeaderRewrite</code> changes <code>Host</code> after <code>X-Forwarded-Host</code> is captured. <code>OPTIONS *</code> returns 200 before routing/auth; 401/407 use realm <code>Restricted</code>, Go-identical bodies and keep-alive. Automatic gzip negotiation/decompression follows Go (HEAD/Range do not add <code>Accept-Encoding</code>); response versions normalize to the request's HTTP/1.0 or 1.1. Request CL+TE and duplicate equal CL are accepted and normalized (TE wins, CL removed / duplicate CL collapsed); non-chunked TE returns 501; malformed chunked bodies return 404. Date, Content-Type sniffing, HTTP/1.0 keep-alive/framing and forwarded <code>Expect</code> follow Go; response CL+TE is accepted, equal duplicate CLs collapse and 204/304 suppress CL.</p>
 
 <h2>Profiling, assets and shutdown</h2>
-<p>With <code>pprofEnable = true</code>, <code>/debug/pprof/profile</code> defaults to 30 s with no 60 s cap: native sampling on 64-bit Unix x86_64/aarch64, valid synthetic pprof (200) elsewhere including Windows; <code>trace</code> returns 501; heap/allocs/goroutine/block/mutex/threadcreate return valid synthetic pprof. <code>webServer</code> pprof is anonymous; <code>metricsServer</code> pprof needs its Basic Auth. <code>assetsDir</code> uses the official <code>/static/</code> layout (<code>/</code> → 301 <code>/static/</code>), is GET-only (HEAD 405), and blocks traversal. Ctrl+C drains in-flight raw TCP/vhost and HTTP.sys requests for up to 5 s (best-effort; official frp does not drain); a yamux shutdown race remains pending.</p>
+<p>With <code>pprofEnable = true</code>, <code>/debug/pprof/profile</code> defaults to 30 s. Positive waits are capped at 300 s while Go <code>int64</code> duration overflow returns immediately; long waits share a separate 16-slot gate and get 503 when full. <code>profile</code> samples natively on 64-bit Unix x86_64/aarch64 and returns valid synthetic pprof (200) elsewhere including Windows. <code>trace</code> returns a valid synthetic Go 1.26 execution trace v2 (200; opens in <code>go tool trace</code>); heap/allocs/goroutine/block/mutex/threadcreate return valid synthetic pprof. <code>webServer</code> pprof is anonymous; <code>metricsServer</code> pprof needs its Basic Auth. <code>assetsDir</code> uses the official <code>/static/</code> layout (<code>/</code> → 301 <code>/static/</code>), is GET-only (HEAD 405), and blocks traversal. Ctrl+C drains in-flight raw TCP/vhost and HTTP.sys requests for up to 5 s (best-effort; official frp does not drain); a yamux shutdown race remains pending.</p>
 
 <h2>Access control (ACL)</h2>
 <pre><code>[acl]
@@ -132,19 +135,20 @@ maxFileMB = 64</code></pre>
 <p>Off by default. When enabled it records logins, proxy registration, admin actions (add, remove, kick), config reloads and VNet events. See <a href="#/audit-log">Audit log</a>.</p>
 
 <h2>Transports</h2>
-<pre><code>[transport]
+<pre><code># Additional listeners are top-level server fields, not inside [transport].
+kcpBindPort = 7000      # KCP over UDP
+quicBindPort = 7001     # QUIC
+vhostHTTPSPort = 443    # https proxy entry
+
+[transport]
 # TLS wrapper
 tls.force = true
 tls.certFile = "/etc/nfrp/server.crt"
-tls.keyFile  = "/etc/nfrp/server.key"
-
-# Additional listeners
-kcpBindPort = 7000      # KCP over UDP
-quicBindPort = 7001     # QUIC
-vhostHTTPSPort = 443    # https proxy entry</code></pre>
+tls.keyFile  = "/etc/nfrp/server.key"</code></pre>
 
 <h2>Resource limits</h2>
 <p><strong>Numeric and CLI parity (Round 28):</strong> Go <code>int64</code> fields accept negative values at parse/verify and keep upstream runtime semantics (including QUIC fields); integral floats such as <code>7000.0</code> / <code>1e3</code> are accepted while <code>7000.5</code> is rejected. <code>serverPort</code> is an <code>int64</code>: <code>-1</code> / <code>65536</code> pass verify and fail at dial time; <code>0</code> becomes 7000. <code>remotePort</code> remains an early-validated <code>u16</code>. <code>nfrp-server verify</code> without <code>-c</code> prints “the configuration file is not specified” and exits 0; usage errors exit 1 while <code>--help</code> / <code>-v</code> exit 0.</p>
+<p><strong>Round 29 config parity:</strong> legacy INI <code>includes</code> parse as INI even without <code>[common]</code> (glob, last one wins); TOML includes remain strict TOML. Omitted <code>localIP</code> defaults to <code>127.0.0.1</code> and omitted/empty <code>localPort</code> stays 0. <code>proxyProtocolVersion</code> accepts exactly <code>""</code> / <code>"v1"</code> / <code>"v2"</code> and belongs in <code>[proxies.transport]</code> (legacy proxy-top-level form still accepted). <code>allowPorts</code> follows Go zero-value semantics: <code>single &gt; 0</code> wins, reversed ranges / missing end / empty objects allow nothing. <code>-c ""</code> means no config file: <code>verify</code> prints not-specified and exits 0, the server runs flags-only, and the client fails on the empty path.</p>
 <div class="table-wrap">
 <table>
 <thead><tr><th>Field</th><th>Notes</th></tr></thead>
@@ -205,9 +209,11 @@ vhostHTTPSPort = 443    # https proxy entry</code></pre>
 <h2>VirtualNet and xtcp</h2>
 <pre><code>p2p_port = 7002          # UDP port for xtcp rendezvous; omit to force relay
 
+vnet_port = 7003
 [vnet]
-bindPort = 7003</code></pre>
-<p>VirtualNet supports IPv4 and IPv6: use <code>virtualNet.address = "fd00::2/64"</code> on the client and <code>[vnet] network = "fd00::/64"</code> on the server. IPv6 uses low-to-high allocation, gateway <code>::1</code>, ICMPv6 echo and Neighbor Discovery; Windows Wintun adapters get unique <code>nfrp-&lt;pid&gt;-&lt;seq&gt;-&lt;rand&gt;</code> names. The <code>virtual_net</code> visitor plugin is handled by native VirtualNet over <code>vnet_port</code>, not stcp. NFrp's native VirtualNet control plane is <strong>not wire-compatible with official frp</strong> (same frame format, different control channel): both ends must be NFrp.</p>
+subnet = "100.64.0.0/24"   # address pool; required when vnet_port is enabled
+network = "default"        # virtual-network name; same name = same network</code></pre>
+<p>VirtualNet supports IPv4 and IPv6: use <code>virtualNet.address = "fd00::2/64"</code> on the client and <code>[vnet] subnet = "fd00::/64"</code> on the server (<code>network</code> is the virtual-network name, not a CIDR). IPv6 uses low-to-high allocation, gateway <code>::1</code>, ICMPv6 echo and Neighbor Discovery; Windows Wintun adapters get unique <code>nfrp-&lt;pid&gt;-&lt;seq&gt;-&lt;rand&gt;</code> names. By default the <code>virtual_net</code> visitor plugin is handled by native VirtualNet over <code>vnet_port</code>, not stcp, and NFrp's native control plane is <strong>not wire-compatible with official frp</strong> (same frame format, different control channel): both ends must be NFrp. Round 29 adds opt-in official-wire mode: set <code>virtualNet.mode = "official"</code> only on the NFrp client, with the standard upstream <code>virtual_net</code> proxy/visitor config. It requires an explicit <code>virtualNet.address</code>, ignores <code>autoAssign</code> / <code>serverPort</code> / <code>gateway</code> / <code>subnet</code> / <code>network</code>, is fixed at startup, and is not understood by official frpc (<code>unknown field "mode"</code>).</p>
 `;
 
 /* ======================== Client configuration ======================== */
@@ -293,7 +299,7 @@ local_port = 53
 remote_port = 6053</code></pre>
 <p>Full field list for all eight types: <a href="#/proxy-types">Proxy types</a>.</p>
 
-<p><strong>Numeric parity:</strong> Go <code>int64</code> fields accept negative values at parse/verify; integral floats such as <code>7000.0</code> / <code>1e3</code> are accepted. <code>serverPort</code> is an <code>int64</code> (<code>-1</code> / out-of-range values pass verify and fail at dial time; <code>0</code> becomes 7000), while <code>remotePort</code> remains an early-validated <code>u16</code>.</p>
+<p><strong>Numeric parity:</strong> Go <code>int64</code> fields accept negative values at parse/verify; integral floats such as <code>7000.0</code> / <code>1e3</code> are accepted. <code>serverPort</code> is an <code>int64</code> (<code>-1</code> / out-of-range values pass verify and fail at dial time; <code>0</code> becomes 7000), while <code>remotePort</code> remains an early-validated <code>u16</code>. Omitted <code>localIP</code> defaults to <code>127.0.0.1</code>; omitted or empty <code>localPort</code> stays 0. Legacy INI <code>includes</code> parse as INI even without <code>[common]</code>; TOML includes remain strict TOML.</p>
 
 <h2>metricsServer (v0.72)</h2>
 <pre><code>[metricsServer]
@@ -355,7 +361,7 @@ path = "/var/lib/nfrp/proxies.json"</code></pre>
 </tbody>
 </table>
 </div>
-<p><code>status</code> / <code>stop</code> / <code>reload</code> accept a Go duration via <code>--api-timeout</code> (for example <code>5s</code>). Usage errors exit 1; <code>--help</code> and <code>-v</code> exit 0.</p>
+<p><code>status</code> / <code>stop</code> / <code>reload</code> accept a Go duration via <code>--api-timeout</code> (for example <code>5s</code>). Usage errors exit 1; <code>--help</code> and <code>-v</code> exit 0. <code>-c ""</code> equals no config file: <code>verify -c ""</code> prints not-specified and exits 0, while starting with <code>-c ""</code> fails on the empty path.</p>
 `;
 
 /* ======================== Proxy types ======================== */
@@ -420,8 +426,8 @@ request_headers.set = { X-From = "nfrp" }
 response_headers.set = { X-Frame-Options = "DENY" }</code></pre>
 <p>Routes on the <code>Host</code> header. Under one domain, <code>locations</code> splits traffic by prefix.</p>
 
-<h3>Vhost HTTP parity (Round 28)</h3>
-<p><code>X-Forwarded-For</code> appends the peer; <code>X-Forwarded-Host</code> and <code>X-Forwarded-Proto</code> are overwritten from the original Host/scheme; <code>Forwarded</code> is removed; <code>X-Real-IP</code> is forwarded only if the client sent it. <code>hostHeaderRewrite</code> changes <code>Host</code> after <code>X-Forwarded-Host</code> is captured. <code>OPTIONS *</code> returns 200 before routing/auth. 401/407 keep realm <code>Restricted</code>, Go-identical text bodies and keep-alive. Automatic gzip negotiation/decompression, response version normalization, response CL+TE, equal duplicate CLs and 204/304 framing follow Go; request CL+TE stays strict.</p>
+<h3>Vhost HTTP parity (Rounds 28–29)</h3>
+<p><code>X-Forwarded-For</code> appends the peer; <code>X-Forwarded-Host</code> and <code>X-Forwarded-Proto</code> are overwritten from the original Host/scheme; <code>Forwarded</code> is removed; <code>X-Real-IP</code> is forwarded only if the client sent it. <code>hostHeaderRewrite</code> changes <code>Host</code> after <code>X-Forwarded-Host</code> is captured. <code>OPTIONS *</code> returns 200 before routing/auth. 401/407 keep realm <code>Restricted</code>, Go-identical text bodies and keep-alive. Automatic gzip negotiation/decompression, response version normalization, response CL+TE, equal duplicate CLs and 204/304 framing follow Go. Round 29 accepts and normalizes request CL+TE and duplicate equal CL; non-chunked TE returns 501, malformed chunks return 404, and Date / Content-Type sniffing / HTTP/1.0 framing / forwarded <code>Expect</code> follow Go.</p>
 
 <h2>https</h2>
 <pre><code>[[proxies]]
@@ -440,6 +446,7 @@ custom_domains = ["mux.example.com"]
 route_by_http_user = "alice"
 local_port = 8080</code></pre>
 <p>Multiplexes several proxies onto a single server port using HTTP CONNECT. <code>route_by_http_user</code> adds a second routing level based on the username in <code>Proxy-Authorization</code>.</p>
+<p>Round 29: tcpmux uses the official not-found body and honours <code>custom404Page</code>; CONNECT parsing, Host fallback, userinfo, framing and 407/200 behaviour are aligned with official.</p>
 
 <h2>stcp</h2>
 <p>A private tunnel: the server <strong>opens no public port</strong>. Two clients cooperate, a provider inside the network and a visitor outside.</p>
@@ -488,6 +495,8 @@ bind_port = 4450</code></pre>
 <p>Without it, xtcp silently degrades to pure relay. The feature works, it just never goes direct. Open that UDP port in your firewall as well.</p>
 </div>
 </div>
+
+<p>Round 29 mixed-interop fixes: the QUIC server tolerates official frpc's <code>IP:port</code> SNI; NatHole signalling streams are gracefully shut down so official yamux clients read them; work connections created during registration retain the p2p route; transient Windows KCP receive errors during punching are ignored; non-xtcp NatHoleVisitor requests are rejected like official.</p>
 `;
 
 /* ======================== Plugins ======================== */
@@ -518,6 +527,13 @@ PAGES_EN['plugins'] = `
 <ul>
 <li><code>https2http</code> and <code>https2https</code> offer inbound ALPN <code>h2</code> + <code>http/1.1</code> by default; <code>enableHTTP2 = false</code> limits ALPN to <code>http/1.1</code>. If TLS SNI and <code>Host</code> differ after normalization, the bridge returns <code>421 Misdirected Request</code>.</li>
 <li><code>http_proxy</code> serves HTTP/1.1 and supports CONNECT. <code>http2http</code> removes incoming <code>X-Forwarded-*</code> (matching Go Rewrite), <code>http2https</code> passes the client's <code>X-Forwarded-*</code> through unchanged, and <code>https2*</code> append the real visitor address from the server-issued work-connection metadata.</li>
+</ul>
+
+<h2>Round 29 plugin parity</h2>
+<ul>
+<li><code>static_file</code> matches official <code>MakeHTTPGzipHandler</code> quirks (a case-sensitive substring <code>gzip</code>; distinct 200/301/304/412/206/error responses), multi-range, <code>If-Range</code>, conditional validators (<code>If-Match</code>, <code>If-None-Match</code>, date validators; FileServer does not generate ETags), <code>Date</code>, and index symlink confinement. <code>static_file</code> does not send <code>Content-Encoding: gzip</code> for responses outside that handler's path (for example mux-level 404s), matching official.</li>
+<li><code>http_proxy</code> aligns auth (any scheme carrying valid base64 credentials; either non-empty user or password requires auth), CONNECT status/close, automatic gzip negotiation and transparent decoding, Content-Length/buffering behaviour and duplicate-Host 400.</li>
+<li>The HTTPS bridge's SNI/Host <code>421</code> uses the absolute-URI authority for any valid scheme (<code>ws://</code>, <code>ftp://</code>, ...), not only <code>http://</code>; duplicate <code>Host</code> gets Go's 400. SOCKS5 returns REP 5/4 on connect failure and the real BND address/port on success.</li>
 </ul>
 
 <h2>Example</h2>
@@ -606,9 +622,16 @@ enable = true
 
 <h2>PROXY protocol</h2>
 <p>When you need the real visitor IP behind a layer-4 load balancer, enable PROXY protocol on the vhost entry:</p>
-<pre><code>[transport]
-proxyProtocolVersion = "v2"   # v1 | v2</code></pre>
+<pre><code>[[proxies]]
+name = "website"
+type = "http"
+localPort = 8080
+customDomains = ["app.example.com"]
+
+[proxies.transport]
+proxyProtocolVersion = "v2"   # exact value: "v1" or "v2"; empty disables</code></pre>
 <p>v1 is the text header, v2 the binary one. Both are implemented and tested.</p>
+<p>The legacy top-level <code>proxyProtocolVersion</code> on a proxy is also accepted, but official configs use <code>[proxies.transport]</code>; it does <strong>not</strong> belong in the client's top-level <code>[transport]</code>. Values are case- and whitespace-exact: <code>"V2"</code> or <code>" v1 "</code> fail verify.</p>
 `;
 
 /* ======================== Wire protocol ======================== */
@@ -1104,7 +1127,7 @@ PAGES_EN['changes'] = `
 <div class="stats">
 <div class="stat"><div class="stat-value">17</div><div class="stat-label">Audit rounds</div></div>
 <div class="stat"><div class="stat-value">140+</div><div class="stat-label">Fixes</div></div>
-<div class="stat"><div class="stat-value">2717</div><div class="stat-label">Tests</div></div>
+<div class="stat"><div class="stat-value">2809</div><div class="stat-label">Tests</div></div>
 <div class="stat"><div class="stat-value">0</div><div class="stat-label">Open high severity</div></div>
 </div>
 
@@ -1172,7 +1195,7 @@ PAGES_EN['api'] = `
 <p class="lead">The server dashboard and the client local UI each expose their own HTTP surface.</p>
 
 <h2>Server dashboard</h2>
-<p>Listens on <code>dashboard_port</code>, uses HTTP Basic auth.</p>
+<p>Listens on <code>webServer.port</code>, uses HTTP Basic auth.</p>
 <div class="table-wrap">
 <table>
 <thead><tr><th>Method</th><th>Path</th><th>Auth</th><th>Notes</th></tr></thead>
@@ -1181,6 +1204,7 @@ PAGES_EN['api'] = `
 <tr><td>GET</td><td><code>/api/status</code></td><td>yes</td><td>Full state: clients, proxies, visitors, ports</td></tr>
 <tr><td>GET</td><td><code>/metrics</code></td><td>yes</td><td>Prometheus metrics</td></tr>
 <tr><td>GET</td><td><code>/api/healthz</code></td><td><strong>no</strong></td><td>Probe, returns <code>ok</code></td></tr>
+<tr><td>GET</td><td><code>/healthz</code></td><td><strong>no</strong></td><td>Official probe, HTTP 200 with empty body</td></tr>
 <tr><td>POST</td><td><code>/api/proxies/add</code></td><td>yes</td><td>Add a proxy to a client</td></tr>
 <tr><td>POST</td><td><code>/api/proxies/remove</code></td><td>yes</td><td>Remove a proxy</td></tr>
 <tr><td>POST</td><td><code>/api/clients/kick</code></td><td>yes</td><td>Kick a client</td></tr>
@@ -1262,7 +1286,7 @@ PAGES_EN['api'] = `
 </tbody>
 </table>
 </div>
-<p>The browser checks apply only to browser-shaped requests (presence of <code>Origin</code>, <code>Referer</code> or <code>Sec-Fetch-Site</code>). Non-browser Basic-auth official frpc CLI/SDK requests may omit <code>X-Nfrp-Client</code>. Read endpoints are not subject to these checks, since they have no side effects. CLI <code>status</code>/<code>stop</code>/<code>reload</code> accept a Go duration via <code>--api-timeout</code>; <code>nfrp-client nathole</code> prints help and exits 0, while usage errors exit 1.</p>
+<p>The browser checks apply only to browser-shaped requests (presence of <code>Origin</code>, <code>Referer</code> or <code>Sec-Fetch-Site</code>). Non-browser Basic-auth official frpc CLI/SDK requests may omit <code>X-Nfrp-Client</code>. Read endpoints are not subject to these checks, since they have no side effects. CLI <code>status</code>/<code>stop</code>/<code>reload</code> accept a Go duration via <code>--api-timeout</code>; <code>nfrp-client nathole</code> prints help and exits 0, while usage errors exit 1. Percent-encoded DELETE paths still pass the CSRF check; HEAD on API routes returns 405 and an unknown <code>/api/v2/*</code> path returns plain-text 404.</p>
 `;
 
 /* ======================== Library ======================== */
@@ -1284,7 +1308,7 @@ PAGES_EN['library'] = `
 
 <h2>Installation</h2>
 <pre><code>[dependencies]
-nfrp-common = "0.6"</code></pre>
+nfrp-common = "0.7"</code></pre>
 
 <h2>Module guide</h2>
 <div class="table-wrap">
@@ -1411,7 +1435,7 @@ PAGES_EN['compat'] = `
 <div>
 <strong>Honest differences</strong>
 <ul>
-<li><strong>Port knocking is not implemented.</strong> The official frp has a knock feature; NFrp does not.</li>
+<li><strong>Port knocking is an NLink feature.</strong> NFrp servers and clients implement it (the client sends the 33-byte sequence periodically when <code>knock_secret</code> is set, for explicit TCP <code>remotePort</code> only); official frp does not understand it.</li>
 <li><strong>Mixed xtcp versions</strong> fall back to stcp relay automatically. It works, it just never goes direct.</li>
 <li><strong><code>TYPE_SERVER_CMD</code> (100 and 101) is a private extension.</strong> With an official frpc the capability stays off, and the dashboard reports an error rather than hanging until timeout.</li>
 </ul>
@@ -1427,7 +1451,7 @@ PAGES_EN['nlink'] = `
   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/></svg>
   <div>
     <strong>Status: available since v0.7.4, disabled by default</strong>
-    <p>Every capability is implemented and covered by the 22 end-to-end cases in <code>server/tests/nlink_e2e.rs</code>. Both the server and the client must set <code>[nlink] enable = true</code> explicitly. When disabled, behaviour is identical to 0.6.x.</p>
+    <p>Every capability is implemented and covered by the 24 end-to-end cases in <code>server/tests/nlink_e2e.rs</code>. Both the server and the client must set <code>[nlink] enable = true</code> explicitly. When disabled, behaviour is identical to 0.6.x.</p>
   </div>
 </div>
 <h2>Scope</h2>
@@ -1628,14 +1652,17 @@ TLV*            each: u16 tag + u32 len + len bytes</code></pre>
 <pre class="code-block"><code class="language-toml"># frps
 [nlink]
 enable = true
-# features = ["quic", "resume", "trace"]   # empty = negotiate only, enable nothing
+# features = ["quic", "resume", "trace"]   # empty = no capability enabled (no preamble sent)
 quic_listen = "0.0.0.0:7000"               # empty = no QUIC listener
 resume_ttl = 30                            # resume retention in seconds</code></pre>
 <pre class="code-block"><code class="language-toml"># frpc
 [nlink]
 enable = true
 resume = true      # resume with the same connection id after a drop
-quic = true        # connect to the server over QUIC (requires quic_listen)</code></pre>
+quic = true        # connect to the server over QUIC (requires quic_listen)
+# batch_work_conn = 4   # requested batch size; capped by the server's value (0 = server default)
+# knock_secret = "shared knock secret"   # periodically knock explicit TCP remotePorts</code></pre>
+<p><code>features = []</code> no longer implicitly enables <code>trace</code>: with no active capability the client sends no preamble. <code>batch_work_conn</code> is sent in the preamble only when both sides negotiate batch-work support; the effective batch is <code>min(client request, server batch_work_conn)</code>, and a server value of 0 disables batching. When <code>knock_secret</code> is set, the built-in client knocker periodically sends the 33-byte sequence to every explicitly configured TCP <code>remotePort</code>; auto-assigned ports are not supported, and the visitor must share the source IP seen by the server.</p>
 <p>Official frpc / frps do not recognise the preamble and will treat the first byte as a v1 message header, then fail. The client catches that failure, falls back to standard mode, retries exactly once, logs one warning, and the tunnel keeps working.</p>
 <h2>P2P hole punching: six NatHole combinations</h2>
 <p>The server implements the complete behaviour selection of the official <code>pkg/nathole/{classify,analysis}.go</code>, with modes 0–4 all present rather than only EasyNAT mode 0.</p>
@@ -1759,7 +1786,7 @@ quic = true        # connect to the server over QUIC (requires quic_listen)</cod
 <h3>4. Dual-stack coexistence</h3>
 <p>On the same port, the NLink preamble, the v2 magic and the v1 <code>{</code> first byte never overlap; WebSocket / HTTP Upgrade <code>GET</code> request lines are sniffed first. If the extension handshake fails, the client falls back transparently.</p>
 <h3>5. Testability</h3>
-<p>Every row of the compatibility matrix has a matching end-to-end case. There are 22 NLink cases covering resume, identity, knocking, rate limiting, QUIC, gating, and old-client fallback. The matrix itself is checked by a test: a case-name mismatch fails CI.</p>
+<p>Every row of the compatibility matrix has a matching end-to-end case. There are 24 NLink cases covering resume, identity, knocking, rate limiting, QUIC, gating, and old-client fallback. The matrix itself is checked by a test: a case-name mismatch fails CI.</p>
 <h2>Explicitly out of scope</h2>
 <div class="table-wrap">
 <table>
@@ -1839,7 +1866,7 @@ PAGES_EN['performance'] = `
 <ul>
 <li><strong>Linux sockets (default)</strong>: Tokio → mio epoll; no tokio_unstable and no Tokio io-uring feature.</li>
 <li><strong>Windows sockets</strong>: Tokio → mio IOCP-backed readiness, not a project-owned IOCP and no overlapped <code>WSARecv</code>/<code>WSASend</code>.</li>
-<li><strong>Optional Linux io_uring raw-TCP backend (default off)</strong>: <code>common/src/io_uring_relay.rs</code> (round 12, <code>71f4061</code>) uses <code>io-uring 0.7.17</code> with registered fixed buffers, <code>IORING_OP_READ_FIXED</code>/<code>WRITE_FIXED</code> and eventfd. It only engages when both ends are bare <code>TcpStream</code>s (consumed <code>PrefixedStream</code>/<code>BoxStream</code> wrappers allowed). Enable with <code>--features nfrp-common/io-uring</code> and <code>NFRP_IO_URING=auto</code> (or <code>require</code>); unset/<code>off</code> keeps epoll. TLS/yamux/encryption/compression/throttling still use epoll. <code>auto</code> falls back to epoll only on ring setup failure; there is no splice backend (fixed-buffer READ/WRITE, not zero-copy). Verified end-to-end on WSL2 6.18 and fallback on WSL1 4.4; WSL2 loopback medians were epoll 131.6, uring-fixed 122.0, uring-rw 129.1 MiB/s — no decisive throughput win on this VM (syscalls clearly fewer).</li>
+<li><strong>Optional Linux io_uring raw-TCP backend (default off)</strong>: <code>common/src/io_uring_relay.rs</code> (round 12, <code>71f4061</code>) uses <code>io-uring 0.7.17</code> with registered fixed buffers, <code>IORING_OP_READ_FIXED</code>/<code>WRITE_FIXED</code> and eventfd. It only engages when both ends are bare <code>TcpStream</code>s (consumed <code>PrefixedStream</code>/<code>BoxStream</code> wrappers allowed). Enable with <code>--features nfrp-common/io-uring</code> and <code>NFRP_IO_URING=auto</code> (or <code>require</code>); unset/<code>off</code> keeps epoll. TLS/yamux/encryption/compression/throttling still use epoll. <code>auto</code> falls back to epoll only on ring setup failure; <code>NFRP_IO_URING_SPLICE=1</code> enables the optional splice path (fixed-buffer READ/WRITE otherwise). Verified end-to-end on WSL2 6.18 and fallback on WSL1 4.4. Round 29 (3e15eae) retest: default <code>tls_enable=true</code> + <code>tcp_mux=true</code> means work streams are wrapped and io_uring is unreachable in the default config; set both false on both ends to reach it. WSL2 medians: epoll 21.0 vs uring-fixed 17.9 vs uring-splice 21.3 MiB/s (no gain); release still builds without the feature, CI now compiles/tests the optional path.</li>
 <li><strong>Linux TUN</strong>: <code>AsyncFd</code> with one read/write per packet (no io_uring, no batching); <strong>Windows Wintun</strong>: a blocking <code>WaitForMultipleObjectsEx</code> thread plus a bounded <code>mpsc</code> channel, not IOCP.</li>
 <li><strong>Relay</strong>: default <code>copy_bidirectional_with_sizes</code> with 2 × 128 KiB heap buffers per active relay; the io_uring fixed-buffer backend is used only in the opt-in raw-TCP case above.</li>
 </ul>
@@ -1849,7 +1876,7 @@ PAGES_EN['performance'] = `
 <pre><code>python3 scripts/bench_mem.py --nfrp-bin-dir target/release --tunnels 0,100 --repeat 3
 python3 scripts/bench_relay.py --nfrp-bin-dir target/release
 python3 scripts/bench_relay.py --nfrp-bin-dir target/release --official-bin-dir /path/to/frp_0.72.1
-python3 scripts/bench_relay.py --nfrp-bin-dir target/release --encrypt --no-tcp-mux --mib 128 --repeat 3
+python3 scripts/bench_relay.py --nfrp-bin-dir target/release --encrypt --no-tls --no-tcp-mux --mib 128 --repeat 3
 # optional Linux io_uring raw-TCP backend (off by default)
 cargo build --release -p nfrp-server -p nfrp-client --features nfrp-common/io-uring
 NFRP_IO_URING=auto ./target/release/nfrp-server -c frps.toml

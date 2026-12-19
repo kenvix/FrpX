@@ -114,13 +114,29 @@ pub async fn run_with_tls_and_acl(
                         .await
                         {
                             Ok(Ok(stream)) => {
-                                handle_connection(stream, cfg, metrics, scheme, loopback_only).await
+                                handle_connection_inner(
+                                    stream,
+                                    cfg,
+                                    metrics,
+                                    scheme,
+                                    loopback_only,
+                                    true,
+                                )
+                                .await
                             }
                             Ok(Err(e)) => Err(anyhow::anyhow!("指标服务 TLS 握手失败：{e}")),
                             Err(_) => Err(anyhow::anyhow!("指标服务 TLS 握手超时")),
                         },
                         None => {
-                            handle_connection(stream, cfg, metrics, scheme, loopback_only).await
+                            handle_connection_inner(
+                                stream,
+                                cfg,
+                                metrics,
+                                scheme,
+                                loopback_only,
+                                true,
+                            )
+                            .await
                         }
                     };
                     if let Err(e) = result {
@@ -137,11 +153,28 @@ pub async fn run_with_tls_and_acl(
 }
 
 pub async fn handle_connection<S>(
+    stream: S,
+    cfg: Arc<MetricsServerConfig>,
+    metrics: Option<MetricsHandler>,
+    scheme: &str,
+    loopback_only: bool,
+) -> anyhow::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    handle_connection_inner(stream, cfg, metrics, scheme, loopback_only, false).await
+}
+
+/// raw TCP / TLS 连接用：监听客户端断开并取消 pprof 的长等待。
+/// HTTP.sys 的 visitor poll_read 在请求体结束后立即返回 0，不能这样监听，
+/// 所以 `http_sys.rs` 仍调用 [`handle_connection`]（false）。
+async fn handle_connection_inner<S>(
     mut stream: S,
     cfg: Arc<MetricsServerConfig>,
     metrics: Option<MetricsHandler>,
     scheme: &str,
     loopback_only: bool,
+    watch_disconnect: bool,
 ) -> anyhow::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -232,9 +265,17 @@ where
         if !authorized(&cfg, &req) {
             return unauthorized(&mut stream).await;
         }
-        if let Some(reply) =
+        let reply = if watch_disconnect {
+            crate::pprof_http::reply_watching_disconnect(
+                crate::pprof_http::PprofScope::MetricsServer,
+                &req,
+                &mut stream,
+            )
+            .await
+        } else {
             crate::pprof_http::reply(crate::pprof_http::PprofScope::MetricsServer, &req).await
-        {
+        };
+        if let Some(reply) = reply {
             let body: &[u8] = if head_only { &[] } else { &reply.body };
             return respond(
                 &mut stream,
@@ -698,10 +739,24 @@ mod tests {
         assert!(r.starts_with("HTTP/1.1 200"), "{r}");
         assert!(r.contains("num_symbols: 1"), "{r}");
 
-        // trace 仍是诚实 501（Rust 没有 Go tracer）。
-        let r = call(c.clone(), &request("/debug/pprof/trace?seconds=1", None)).await;
-        assert!(r.starts_with("HTTP/1.1 501"), "{r}");
-        assert!(r.contains("not supported"), "{r}");
+        // trace：合法的 Go 1.26 合成 trace（go tool trace 可解析）。
+        let r = call(c.clone(), &request("/debug/pprof/trace?seconds=0.05", None)).await;
+        assert!(r.starts_with("HTTP/1.1 200"), "{r}");
+        assert!(
+            r.to_ascii_lowercase()
+                .contains("content-type: application/octet-stream"),
+            "{r}"
+        );
+        assert!(
+            r.to_ascii_lowercase()
+                .contains("content-disposition: attachment; filename=\"trace\""),
+            "{r}"
+        );
+        assert!(r
+            .split("\r\n\r\n")
+            .nth(1)
+            .unwrap_or("")
+            .starts_with("go 1.26 trace"));
 
         // 配了凭据时：pprof 全部要 Basic Auth（与官方 metricsServer 一致）；
         // 未知路径在路由匹配阶段就是 404，不挑战凭据。

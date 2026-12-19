@@ -630,6 +630,15 @@ pub struct ClientConfig {
     /// 填值见 [`crate::frp_config::unsupported_fields`]。
     #[serde(skip)]
     pub unsupported_fields: Vec<String>,
+
+    /// 这份配置是否来自 legacy INI（`is_legacy_ini`）。
+    ///
+    /// 仅用于 `includes` 的格式判定（官方 `LoadAdditionalClientConfigs` 对
+    /// TOML 主配置用 `LoadConfigureFromFile`；legacy 主配置的 include 则由
+    /// go-ini 直接拼进同一份 INI 代理段，不要求 `[common]`）。解析期副产物，
+    /// 不进配置文件、不参与序列化。
+    #[serde(skip)]
+    pub legacy_format: bool,
 }
 
 impl Default for ClientConfig {
@@ -702,6 +711,7 @@ impl Default for ClientConfig {
             http_upgrade: Default::default(),
             virtual_net: Default::default(),
             unsupported_fields: Vec::new(),
+            legacy_format: false,
         }
     }
 }
@@ -1299,6 +1309,9 @@ impl ClientConfig {
         // 官方对原始 include 项做 `filepath.Abs(filepath.Dir(path))`，相对
         // 路径因此落在进程 cwd，而不是主配置文件所在目录。
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        // include 文件按主配置的格式解释（legacy 主配置的 include 是 INI 代理段，
+        // TOML 主配置的 include 只能走 TOML/JSON/YAML 解码）。
+        let legacy_ini = self.legacy_format;
 
         // 收集所有待追加的代理 / 访客
         let mut extra_proxies: Vec<ProxyConfig> = Vec::new();
@@ -1359,14 +1372,36 @@ impl ClientConfig {
                         fpath.display()
                     ))
                 })?;
-                let sub = parse_include_file(&raw).map_err(|e| {
+                let sub = parse_include_file(&raw, legacy_ini).map_err(|e| {
                     crate::error::Error::Protocol(format!(
                         "解析 includes 文件 {} 失败：{e}",
                         fpath.display()
                     ))
                 })?;
-                extra_proxies.extend(sub.proxies);
-                extra_visitors.extend(sub.visitors);
+                if legacy_ini {
+                    // 官方 legacy `LoadAllProxyConfsFromIni` 用
+                    // `proxyConfs[prefix+name] = newConf` 的 map 语义：include
+                    // 里与主配置/前面的 include 同名的段 **后者覆盖前者**，
+                    // 不报 duplicated（TOML 路径才在 `LoadClientConfigResult`
+                    // 里做重名检查）。这里照做：同名替换，不追加。
+                    for p in sub.proxies {
+                        if let Some(slot) = self.proxies.iter_mut().find(|x| x.name == p.name) {
+                            *slot = p;
+                        } else {
+                            extra_proxies.push(p);
+                        }
+                    }
+                    for v in sub.visitors {
+                        if let Some(slot) = self.visitors.iter_mut().find(|x| x.name == v.name) {
+                            *slot = v;
+                        } else {
+                            extra_visitors.push(v);
+                        }
+                    }
+                } else {
+                    extra_proxies.extend(sub.proxies);
+                    extra_visitors.extend(sub.visitors);
+                }
             }
         }
 

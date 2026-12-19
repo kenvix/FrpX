@@ -42,9 +42,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-use nfrp_common::frp::msg::{
-    FrpMessage, NatHoleClient, NatHoleDetectBehavior, NatHoleReport, NatHoleResp, NatHoleSid,
-    NatHoleVisitor, PortsRange, StartWorkConn,
+use nfrp_common::frp::{
+    conn::{FrpConn, CONN_WRITE_TIMEOUT},
+    msg::{
+        FrpMessage, NatHoleClient, NatHoleDetectBehavior, NatHoleReport, NatHoleResp, NatHoleSid,
+        NatHoleVisitor, PortsRange, StartWorkConn,
+    },
 };
 use tracing::{debug, info, warn};
 
@@ -1125,29 +1128,9 @@ pub fn start_session(
             return;
         };
         let mut work_conn = work.conn;
-        // 官方 `GetWorkConnFromPool` 在拿到工作连接后**立即**写一条
-        // `StartWorkConn`，frpc 的 `handleReqWorkConn` 靠它决定把这条连接
-        // 交给哪个代理。直接写 `NatHoleSid` 会让 frpc 用错误的类型读
-        // StartWorkConn，随后按空代理名分发失败，工作连接被丢弃。
-        let err = match work_conn
-            .send_msg(&FrpMessage::StartWorkConn(StartWorkConn {
-                proxy_name: proxy_for_work,
-                ..Default::default()
-            }))
+        let err = write_nat_hole_sid(&mut work_conn, &proxy_for_work, &sid_for_work)
             .await
-        {
-            Err(e) => Some(format!("failed to send StartWorkConn: {e:#}")),
-            Ok(()) => match work_conn
-                .send_msg(&FrpMessage::NatHoleSid(NatHoleSid {
-                    sid: sid_for_work.clone(),
-                    ..Default::default()
-                }))
-                .await
-            {
-                Err(e) => Some(format!("failed to send NatHoleSid: {e:#}")),
-                Ok(()) => None,
-            },
-        };
+            .err();
         if let Some(err) = err {
             let removed = lock_sessions().remove(&sid_for_work);
             if removed.is_some() {
@@ -1187,6 +1170,51 @@ pub fn start_session(
         "已创建官方 NatHole 会话，等待 provider 回 NatHoleClient"
     );
     Ok(())
+}
+
+/// 在 provider 的 NatHole 信令工作连接上写 `StartWorkConn` + `NatHoleSid`，
+/// 然后**优雅关闭**（flush + shutdown/FIN）。
+///
+/// 官方 `GetWorkConnFromPool` 在拿到工作连接后**立即**写一条 `StartWorkConn`，
+/// frpc 的 `handleReqWorkConn` 靠它决定把这条连接交给哪个代理。直接写
+/// `NatHoleSid` 会让 frpc 用错误的类型读 StartWorkConn，随后按空代理名分发
+/// 失败，工作连接被丢弃。
+///
+/// 关闭必须用 `shutdown` 而不是直接 drop：官方 frpc 默认开 tcpMux，工作连接
+/// 是一条 yamux 流；未 shutdown 的流直接被 drop 会以 RST 收场，对端
+/// `readNatHoleSid` 只能看到 "connection reset"，读不到刚写入的
+/// `StartWorkConn` / `NatHoleSid`，打洞因此随机失败（混合互操作实测）。官方
+/// frps 的 `workConn.Close()` 是优雅关闭，这里与之对齐。
+///
+/// 返回 `Err` 只表示两条消息没有成功写出；关闭失败仅记日志 —— 消息已写出后
+/// 不能因为关闭错误把一次有效会话当成失败。
+async fn write_nat_hole_sid(
+    work_conn: &mut FrpConn,
+    proxy_name: &str,
+    sid: &str,
+) -> Result<(), String> {
+    let wrote = async {
+        work_conn
+            .send_msg(&FrpMessage::StartWorkConn(StartWorkConn {
+                proxy_name: proxy_name.to_string(),
+                ..Default::default()
+            }))
+            .await
+            .map_err(|e| format!("failed to send StartWorkConn: {e:#}"))?;
+        work_conn
+            .send_msg(&FrpMessage::NatHoleSid(NatHoleSid {
+                sid: sid.to_string(),
+                ..Default::default()
+            }))
+            .await
+            .map_err(|e| format!("failed to send NatHoleSid: {e:#}"))?;
+        Ok::<(), String>(())
+    }
+    .await;
+    if let Err(e) = work_conn.shutdown_with_timeout(CONN_WRITE_TIMEOUT).await {
+        debug!(sid, error = %e, "关闭 NatHole 信令工作连接失败");
+    }
+    wrote
 }
 
 /// 处理 provider 回来的 `NatHoleClient`：配对成功后分别给双方回
@@ -2960,5 +2988,163 @@ mod tests {
             .send_msg(&FrpMessage::NatHoleResp(presp))
             .await
             .expect("v1 provider 响应应可发送");
+    }
+
+    /// Round 29：NatHole 信令工作连接写完后必须**优雅关闭**（flush + shutdown），
+    /// 不能直接 drop。
+    ///
+    /// 官方 frpc 默认 tcpMux，工作连接是一条 yamux 流；未 shutdown 的流直接
+    /// drop 会以 RST 收场，对端 `readNatHoleSid` 只能看到 `connection reset`，
+    /// 读不到刚发出的 `StartWorkConn` / `NatHoleSid`。官方 frps 的
+    /// `workConn.Close()` 是优雅关闭（NOO 混合互操作实测：修复前 5/5 失败）。
+    /// 这里用会记录 `poll_shutdown` 的流，确定性地锁住「必须 shutdown」。
+    #[tokio::test]
+    async fn nat_hole_sid_work_conn_is_shutdown_gracefully() {
+        use std::pin::Pin;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        use std::task::{Context, Poll};
+        use tokio::io::{AsyncRead, AsyncWrite, DuplexStream, ReadBuf};
+
+        struct TrackingShutdown {
+            inner: DuplexStream,
+            shutdown_called: Arc<AtomicBool>,
+        }
+
+        impl AsyncRead for TrackingShutdown {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Pin::new(&mut self.inner).poll_read(cx, buf)
+            }
+        }
+
+        impl AsyncWrite for TrackingShutdown {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<std::io::Result<usize>> {
+                Pin::new(&mut self.inner).poll_write(cx, buf)
+            }
+
+            fn poll_flush(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Pin::new(&mut self.inner).poll_flush(cx)
+            }
+
+            fn poll_shutdown(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                self.shutdown_called.store(true, Ordering::SeqCst);
+                Pin::new(&mut self.inner).poll_shutdown(cx)
+            }
+        }
+
+        let (server_side, client_side) = tokio::io::duplex(4096);
+        let shutdown_called = Arc::new(AtomicBool::new(false));
+        let mut conn = FrpConn::new(
+            Box::pin(TrackingShutdown {
+                inner: server_side,
+                shutdown_called: shutdown_called.clone(),
+            }),
+            WireVersion::V1,
+        );
+        write_nat_hole_sid(&mut conn, "xtcp-echo", "sid-r29")
+            .await
+            .expect("写 StartWorkConn + NatHoleSid 应成功");
+        assert!(
+            shutdown_called.load(Ordering::SeqCst),
+            "写完 NatHoleSid 后必须 shutdown（不能直接 drop 让 yamux 发 RST）"
+        );
+
+        let mut peer = FrpConn::new(Box::pin(client_side), WireVersion::V1);
+        let first = peer
+            .recv_msg()
+            .await
+            .expect("读 StartWorkConn")
+            .expect("连接提前关闭");
+        assert!(
+            matches!(&first, FrpMessage::StartWorkConn(s) if s.proxy_name == "xtcp-echo"),
+            "首帧应为 StartWorkConn(xtcp-echo)，实际 {}",
+            first.name()
+        );
+        let second = peer
+            .recv_msg()
+            .await
+            .expect("读 NatHoleSid")
+            .expect("连接提前关闭");
+        assert!(
+            matches!(&second, FrpMessage::NatHoleSid(s) if s.sid == "sid-r29"),
+            "第二帧应为 NatHoleSid，实际 {}",
+            second.name()
+        );
+        assert!(
+            peer.recv_msg()
+                .await
+                .expect("优雅关闭后应为干净 EOF")
+                .is_none(),
+            "优雅关闭后对端应读到 EOF（不是 connection reset）"
+        );
+    }
+
+    /// Round 29：同样的关闭语义在真实 tcpMux（yamux）流上也要成立 ——
+    /// 对端能按顺序读到 `StartWorkConn` / `NatHoleSid`，随后是干净 EOF。
+    #[tokio::test]
+    async fn nat_hole_sid_over_yamux_is_readable_then_clean_eof() {
+        use nfrp_common::frp::mux::{serve, MuxSession};
+        use tokio::io::AsyncWriteExt as _;
+
+        // 用真实 TCP 回环建 yamux 会话（与生产 tcpMux 一致；tokio duplex 与
+        // yamux 驱动在这个用例里观测不到对端开流）。
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accept_task = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept");
+            let mut acceptor = serve(Box::pin(stream), None);
+            // MuxAcceptor 的 Drop 会关闭整条 yamux 会话；必须把它和流一起
+            // 交回调用方保活（生产里 accept 循环也是这么做的）。
+            let accepted = acceptor.accept().await.expect("接受 yamux 流");
+            (acceptor, accepted)
+        });
+        let tcp = tokio::net::TcpStream::connect(addr).await.expect("connect");
+        let mux = MuxSession::new(Box::pin(tcp), None);
+        let mut client_stream = mux.open_stream().await.expect("打开 yamux 流");
+        // yamux 的 SYN 要等这条 stream 被首次 poll / 写入时才发出；生产里
+        // 服务端拿到工作连接后会立刻写 StartWorkConn，所以这里写一个字节触发。
+        client_stream.write_all(b"x").await.expect("触发 yamux SYN");
+        let (_keep_acceptor, server_stream) = accept_task.await.expect("accept 任务");
+
+        let mut server_conn = FrpConn::new(server_stream, WireVersion::V1);
+        write_nat_hole_sid(&mut server_conn, "xtcp-echo", "sid-yamux")
+            .await
+            .expect("写 StartWorkConn + NatHoleSid 应成功");
+        drop(server_conn);
+
+        let mut peer = FrpConn::new(client_stream, WireVersion::V1);
+        let first = peer
+            .recv_msg()
+            .await
+            .expect("yamux 上读 StartWorkConn")
+            .expect("连接提前关闭");
+        assert!(matches!(first, FrpMessage::StartWorkConn(_)));
+        let second = peer
+            .recv_msg()
+            .await
+            .expect("yamux 上读 NatHoleSid")
+            .expect("连接提前关闭");
+        assert!(matches!(second, FrpMessage::NatHoleSid(s) if s.sid == "sid-yamux"));
+        assert!(
+            peer.recv_msg()
+                .await
+                .expect("yamux 流应干净 EOF 而非 reset")
+                .is_none(),
+            "NatHole 信令工作连接必须优雅关闭"
+        );
     }
 }

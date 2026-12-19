@@ -274,14 +274,45 @@ fn 字符串写法的_allow_ports_能读进来() {
     assert!(!cfg.port_allowed(3001));
 }
 
+/// Round 29：官方 `allowPorts` 在 TOML 里就是 `[]types.PortsRange`（int 字段、
+/// 无自定义 Unmarshal、`ValidateServerConfig` 不校验区间）—— verify 接受
+/// `start > end` / 空对象 / `single` 与 start/end 并存等形状。运行期语义见
+/// `ports.Manager.newManagerWithClock`：`single > 0` 优先，否则 `for i:=Start;
+/// i<=End`（反过来 = 空集）。
 #[test]
-fn 区间反了的_allow_ports_要在解析阶段报错() {
-    let err = parse_server_toml("allowPorts = [{ start = 3000, end = 2000 }]\n")
-        .unwrap_err()
-        .to_string();
-    assert!(err.contains("区间反了"), "{err}");
-    // 表里既没有 start 也没有 single
-    assert!(parse_server_toml("allowPorts = [{ foo = 1 }]\n").is_err());
+fn allow_ports_表形状对齐官方运行时语义() {
+    // 反区间：接受，且一个端口都不放行（官方 for 条件一开始就为假）。
+    let cfg = parse_server_toml("allowPorts = [{ start = 3000, end = 2000 }]\n").unwrap();
+    assert_eq!(format_port_ranges(&cfg.allow_ports), "3000-2000");
+    assert!(!cfg.port_allowed(2500));
+    assert!(!cfg.port_allowed(3000));
+    assert!(!cfg.port_allowed(2000));
+    assert!(!cfg.port_allowed(4000));
+
+    // `single > 0` 优先于 start/end（官方 `if pair.Single > 0` 分支）。
+    let cfg =
+        parse_server_toml("allowPorts = [{ start = 1000, end = 2000, single = 8443 }]\n").unwrap();
+    assert!(cfg.port_allowed(8443));
+    assert!(!cfg.port_allowed(1500));
+
+    // 空对象 / 只有未知键：Go 零值 PortsRange（Start=End=Single=0）→ 只"放行" 0。
+    for raw in ["allowPorts = [{}]\n", "allowPorts = [{ foo = 1 }]\n"] {
+        let cfg = parse_server_toml(raw).unwrap_or_else(|e| panic!("{raw}: {e:#}"));
+        assert_eq!(cfg.allow_ports.len(), 1, "{raw}");
+        assert!(!cfg.port_allowed(6000), "{raw}");
+    }
+
+    // 只写 start、缺 end：End=0 → 空区间（旧实现当单端口，与官方不一致）。
+    let cfg = parse_server_toml("allowPorts = [{ start = 8443 }]\n").unwrap();
+    assert!(!cfg.port_allowed(8443));
+    // 只写 end：Start=0 → 0..end。
+    let cfg = parse_server_toml("allowPorts = [{ end = 2000 }]\n").unwrap();
+    assert!(cfg.port_allowed(2000));
+    assert!(!cfg.port_allowed(2001));
+    // 只写 single。
+    let cfg = parse_server_toml("allowPorts = [{ single = 8443 }]\n").unwrap();
+    assert!(cfg.port_allowed(8443));
+    assert!(!cfg.port_allowed(8444));
 }
 
 #[test]
@@ -2287,10 +2318,9 @@ fn 客户端代理语义非法值按官方报错() {
         assert!(err.contains(needle), "{port}: {err}");
     }
 
-    // 合法官方写法不能被误伤：NFRp 既有的带宽扩展单位、大小写宽容的 v2 依旧接受。
+    // 合法官方写法不能被误伤：NFRp 既有的带宽扩展单位依旧接受。
     for extra in [
         "transport.proxyProtocolVersion = \"v2\"\n",
-        "transport.proxyProtocolVersion = \"V2\"\n",
         "transport.bandwidthLimitMode = \"server\"\n",
         "transport.bandwidthLimit = \"1MB\"\n",
         "transport.bandwidthLimit = \"1.5KB\"\n",
@@ -2300,6 +2330,21 @@ fn 客户端代理语义非法值按官方报错() {
         "healthCheck.type = \"tcp\"\n",
     ] {
         parse_client_toml(&base(extra)).unwrap_or_else(|e| panic!("{extra} 应接受：{e:#}"));
+    }
+    // 官方 `validateProxyBaseConfigForClient` 对 `proxyProtocolVersion` 是
+    // 大小写精确的 `slices.Contains([]string{"", "v1", "v2"})`：`"V2"` /
+    // `" v1 "` 在官方 verify 直接被拒（实测 v0.72.1，Round 29）。
+    for bad in [
+        "transport.proxyProtocolVersion = \"V2\"\n",
+        "transport.proxyProtocolVersion = \" v1 \"\n",
+    ] {
+        let err = parse_client_toml(&base(bad))
+            .expect_err(&format!("{bad} 官方 verify 拒绝，NFRP 也必须拒"))
+            .to_string();
+        assert!(
+            err.contains("not support proxy protocol version"),
+            "{bad}: {err}"
+        );
     }
 }
 

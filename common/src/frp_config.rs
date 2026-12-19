@@ -810,24 +810,22 @@ fn merge_local_addr(p: &mut toml::Table, path: &str, integral_floats_allowed: bo
                 format!("{}:{}", bracket_if_v6(&host), pt)
             }
         }
-        // 只给 localIP：原样留着当地址，让下游解析给出明确的错误
+        // 只给 localIP：官方 `ProxyBackend.Complete()` 把 LocalIP 缺省补成
+        // 127.0.0.1、LocalPort 保持 0，所以等价地址是 `<ip>:0`（不是裸 IP）。
+        // 空 localIP 也按官方 `EmptyOr` 归一到 127.0.0.1:0。
         (Some(ip_v), None) => {
             let host = local_ip_text(&ip_v, path)?;
             if host.is_empty() {
-                return Ok(());
-            }
-            host
-        }
-        // frp 的 localIP/localPort 都带默认值，可以全省略 —— 那种写法只在插件
-        // 代理上成立（插件本身就是本地服务）。按 frp 的默认值补齐，免得用户从
-        // frp 搬过来的插件配置直接死在 "missing field local_addr" 上。
-        (None, None) => {
-            if p.contains_key("plugin") {
                 "127.0.0.1:0".to_string()
             } else {
-                return Ok(());
+                format!("{}:0", bracket_if_v6(&host))
             }
         }
+        // frp 的 localIP/localPort 都带默认值（LocalIP=127.0.0.1、LocalPort=0），
+        // 可以全省略 —— 官方对非插件代理同样接受（`ValidatePort(0)` 合法）。
+        // 以前 NFRP 只在插件代理上补 `127.0.0.1:0`，导致 `[[proxies]]` 省略
+        // localIP/localPort 的合法官方配置报 "missing field local_addr"。
+        (None, None) => "127.0.0.1:0".to_string(),
         (None, Some(port_v)) => format!(
             "127.0.0.1:{}",
             port_text(&port_v, path, integral_floats_allowed)?
@@ -1117,8 +1115,18 @@ fn normalize_proxy_record(
         ],
     )?;
     normalize_plugin(p, "client", &path)?;
-    take_header_operations(p, "requestHeaders", "client", &path)?;
-    take_header_operations(p, "responseHeaders", "client", &path)?;
+    // 官方普通 `http` 代理的 HeaderOperations：此前只校验后丢弃，导致
+    // `requestHeaders.set` / `responseHeaders.set` 配了完全不生效。
+    if let Some(set) = take_header_operations(p, "requestHeaders", "client", &path)? {
+        if !p.contains_key("request_headers") {
+            p.insert("request_headers".to_string(), Value::Table(set));
+        }
+    }
+    if let Some(set) = take_header_operations(p, "responseHeaders", "client", &path)? {
+        if !p.contains_key("response_headers") {
+            p.insert("response_headers".to_string(), Value::Table(set));
+        }
+    }
     normalize_nat_traversal(p, "client", &path)?;
     rename(p, "metadatas", "metas");
     merge_local_addr(p, &path, integral_floats_allowed)?;
@@ -2261,6 +2269,47 @@ value = "nfrp"
         assert_eq!(p.health_check_http_headers[0].value, "Bearer secret-token");
         assert_eq!(p.health_check_http_headers[1].name, "X-Health-Source");
         assert_eq!(p.health_check_http_headers[1].value, "nfrp");
+    }
+
+    /// Round 29：普通 `http` 代理的 `requestHeaders.set` / `responseHeaders.set`
+    /// 不能再在 normalize 后丢弃；要进 ProxyConfig（并由 NewProxy 发到服务端）。
+    #[test]
+    fn 官方_http_代理的_requestheaders_与_responseheaders_set_被保留() {
+        let text = r#"
+serverAddr = "127.0.0.1"
+serverPort = 17000
+
+[[proxies]]
+name = "web"
+type = "http"
+customDomains = ["example.com"]
+localPort = 8080
+[proxies.requestHeaders.set]
+X-From-Config = "request-value"
+[proxies.responseHeaders.set]
+X-From-Config = "response-value"
+"#;
+        let cfg = parse_client_toml(text).expect("官方 HeaderOperations 写法应能解析");
+        let p = &cfg.proxies[0];
+        assert_eq!(
+            p.request_headers.get("X-From-Config").map(String::as_str),
+            Some("request-value")
+        );
+        assert_eq!(
+            p.response_headers.get("X-From-Config").map(String::as_str),
+            Some("response-value")
+        );
+        let wire = crate::frp::msg::NewProxy::from_config(p, "");
+        assert_eq!(
+            wire.headers.get("X-From-Config").map(String::as_str),
+            Some("request-value")
+        );
+        assert_eq!(
+            wire.response_headers
+                .get("X-From-Config")
+                .map(String::as_str),
+            Some("response-value")
+        );
     }
 
     /// 不配 `httpHeaders` 时应当是空表，而不是报错。

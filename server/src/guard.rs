@@ -62,7 +62,7 @@ pub struct SecurityContext {
     /// 会话 subject / generation 会随旧 verifier 被替换而丢失。
     ///
     /// 一旦装好，后续 JWKS 刷新由 `OidcVerifier` 在**同一个 Arc 内就地更新**
-    /// （未知 kid / 过期自动后台刷新），不再替换 `auth` 槽。
+    /// （未知 kid / 过期时在本次验签内同步刷新并重试），不再替换 `auth` 槽。
     oidc_refresh_lock: tokio::sync::Mutex<()>,
 }
 
@@ -187,8 +187,8 @@ impl SecurityContext {
     /// IdP 恢复后自动可用。
     ///
     /// 已经就绪之后，IdP 轮换签名密钥无需重启：`OidcVerifier` 在未知 `kid` /
-    /// JWKS 过期时会限速地后台刷新**同一个** verifier（就地更新 JWKS，保留
-    /// subject 绑定），不会换掉这里的 `auth` 槽位。
+    /// JWKS 过期时会单飞、限速、有界地同步刷新**同一个** verifier（就地更新
+    /// JWKS，保留 subject 绑定），不会换掉这里的 `auth` 槽位。
     ///
     ///
     /// 旧实现是：
@@ -221,7 +221,8 @@ impl SecurityContext {
         // * token 方式（以及与 OIDC 无关的状态）仍是空操作。
         //
         // 装好之后 JWKS 轮换刷新都在同一个 `Arc<OidcVerifier>` 内就地更新
-        // （见 `OidcVerifier::trigger_background_refresh`），不再替换槽位。
+        // （见 `OidcVerifier::verify_token` / `refresh_sync_singleflight`），
+        // 不再替换槽位。
         let _gate = match self.oidc_refresh_lock.try_lock() {
             Ok(gate) => gate,
             Err(_) => {

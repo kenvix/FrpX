@@ -1329,6 +1329,12 @@ fn reject_bad_tcpmux(p: &ProxyConfig) -> Result<()> {
 /// 覆盖。`virtualNet.validate()` 仍在启动前执行（地址 / 网段 / MTU）。
 pub fn validate_virtual_net_preflight(cfg: &ClientConfig) -> Result<()> {
     const VIRTUAL_NET_PLUGIN: &str = "virtualnet";
+    // 模式本身也要校验：`mode = "official"` 是 NFRP 扩展，拼错不能静默退回 native。
+    // 随后 `validate()` 还会检查地址 / 网段 / MTU；未启用 VirtualNet 时它只做
+    // 模式校验，保持原行为（一段未启用的坏 `[virtualNet]` 不拦启动）。
+    cfg.virtual_net
+        .validate()
+        .map_err(|e| crate::error::Error::Protocol(format!("virtualNet 配置有误：{e:#}")))?;
     let plugin_proxies: Vec<&str> = cfg
         .proxies
         .iter()
@@ -1344,9 +1350,6 @@ pub fn validate_virtual_net_preflight(cfg: &ClientConfig) -> Result<()> {
     let has_virtual_net_plugin = !plugin_proxies.is_empty() || !plugin_visitors.is_empty();
 
     if cfg.virtual_net.is_enabled() {
-        cfg.virtual_net
-            .validate()
-            .map_err(|e| crate::error::Error::Protocol(format!("virtualNet 配置有误：{e:#}")))?;
         return Ok(());
     }
     if !has_virtual_net_plugin {

@@ -112,36 +112,43 @@ impl<'de> Deserialize<'de> for PortSpec {
             where
                 A: serde::de::MapAccess<'de>,
             {
-                use serde::de::Error as _;
                 let (mut start, mut end, mut single) = (None, None, None);
                 while let Some(key) = map.next_key::<String>()? {
                     match key.as_str() {
                         "start" => start = Some(map.next_value::<u16>()?),
                         "end" => end = Some(map.next_value::<u16>()?),
                         "single" => single = Some(map.next_value::<u16>()?),
-                        // 官方走 Go 的 encoding/json，未知键是**忽略**的，这里照做
-                        // （但必须把值消费掉，否则 map 走不下去）。
+                        // 官方走 Go 的 encoding/json，未知键是**忽略**的，这里照做。
+                        // 用 `toml::Value` 而非 `IgnoredAny` 消费值：`serde_ignored`
+                        // 会把 `IgnoredAny` 记成「被忽略的未知字段」，strict 模式下
+                        // 导致 `{foo=1}` 被当成 unknown field（官方接受这种形状）。
                         _ => {
-                            let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                            let _ = map.next_value::<toml::Value>()?;
                         }
                     }
                 }
-                match (single, start, end) {
-                    (Some(s), None, None) => Ok(PortSpec(vec![PortRange::single(s)])),
-                    // `{ start = 1000 }`（官方没这么写，但语义无歧义）
-                    (None, Some(a), None) => Ok(PortSpec(vec![PortRange::single(a)])),
-                    (None, Some(a), Some(b)) => {
-                        if b < a {
-                            Err(A::Error::custom(format!(
-                                "allowPorts 区间反了：start={a} end={b}"
-                            )))
-                        } else {
-                            Ok(PortSpec(vec![PortRange::new(a, b)]))
-                        }
-                    }
-                    _ => Err(A::Error::custom(
-                        "allowPorts 每一项要么是 { start = …, end = … }，要么是 { single = … }",
-                    )),
+                // 对齐官方 `types.PortsRange` 的运行时语义（`server/ports/ports.go`
+                // `newManagerWithClock`）：
+                //
+                // ```go
+                // if pair.Single > 0 { freePorts[pair.Single] = struct{}{} }
+                // else { for i := pair.Start; i <= pair.End; i++ { freePorts[i] = ... } }
+                // ```
+                //
+                // 也就是说：
+                // * 缺失字段按 Go 零值 0 处理（`{}` = Start=End=Single=0）；
+                // * `single > 0` 优先于 start/end（`{start=1,end=2,single=8443}` 只放行 8443）；
+                // * **不校验 start <= end**：官方 verify 接受 `start > end`，运行时该
+                //   项一个端口都不放行（for 条件一开始就为假）；NFRP 用 start<=port<=end
+                //   的 `contains` 同样得到空集。以前这里直接报"区间反了"。
+                // * 只写 `start` 缺 `end` → End=0 → 官方一个端口都不放行（以前 NFRP
+                //   把它当单端口；现在按官方语义保留 `start..0` 空区间）。
+                let (single, start, end) =
+                    (single.unwrap_or(0), start.unwrap_or(0), end.unwrap_or(0));
+                if single > 0 {
+                    Ok(PortSpec(vec![PortRange::single(single)]))
+                } else {
+                    Ok(PortSpec(vec![PortRange { start, end }]))
                 }
             }
         }

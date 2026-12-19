@@ -44,6 +44,7 @@ adb shell /data/local/tmp/frpc -c /data/local/tmp/frpc.toml
 
 内核是同一份源码 协议 加密 代理类型全部一致
 
-唯一区别是编译目标平台的 CPU profile 在 Android 上返回结构有效的合成 pprof
-（与 Windows 一致）；Go execution `trace` 在 Android/Windows 上仍诚实返回 501。
+唯一区别是编译目标平台的 CPU profile 与 Go execution `trace` 在 Android 上
+返回结构有效的合成 pprof / Go 1.26 trace（与 Windows 一致；`go tool trace`
+可正常打开，内容明确标注为 synthetic，不代表真实 Go 调度事件）。
 不影响任何穿透功能。

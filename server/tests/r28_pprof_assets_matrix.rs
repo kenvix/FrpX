@@ -319,9 +319,24 @@ async fn web_assets_and_both_pprof_scopes_match_official_matrix() {
     assert!(!r.body.is_empty());
     let _ = std::fs::write(dump.join("web-profile.pb"), &r.body);
 
-    let r = send(web, &get("/debug/pprof/trace?seconds=1", false)).await;
-    assert_eq!(r.status, 501, "trace 诚实 501：{}", r.head);
-    assert!(body_text(&r).contains("not supported"));
+    // trace：结构合法的 Go 1.26 trace v2（go tool trace 可解析；合成 goroutine +
+    // 明确标 synthetic 的 task/region）。写盘供 go tool trace 复核。
+    let r = send(web, &get("/debug/pprof/trace?seconds=0.1", false)).await;
+    assert_eq!(r.status, 200, "webServer trace：{}", r.head);
+    assert!(
+        r.head.contains("content-type: application/octet-stream"),
+        "{}",
+        r.head
+    );
+    assert!(
+        r.head
+            .contains("content-disposition: attachment; filename=\"trace\""),
+        "{}",
+        r.head
+    );
+    assert!(r.body.starts_with(b"go 1.26 trace\0\0\0"));
+    assert_eq!(r.body.last(), Some(&52), "trace 应以 EndOfGeneration 收尾");
+    let _ = std::fs::write(dump.join("web-trace.out"), &r.body);
 
     // PUT/OPTIONS 也进 pprof handler（官方无 Methods 限制）。
     for method in ["PUT", "OPTIONS"] {
@@ -360,8 +375,10 @@ async fn web_assets_and_both_pprof_scopes_match_official_matrix() {
     let r = send(met, &get("/debug/pprof/goroutine?debug=1", true)).await;
     assert_eq!(r.status, 200);
     assert!(body_text(&r).starts_with("goroutine profile:"));
-    let r = send(met, &get("/debug/pprof/trace?seconds=1", true)).await;
-    assert_eq!(r.status, 501);
+    let r = send(met, &get("/debug/pprof/trace?seconds=0.1", true)).await;
+    assert_eq!(r.status, 200, "metricsServer trace：{}", r.head);
+    assert!(r.body.starts_with(b"go 1.26 trace\0\0\0"));
+    let _ = std::fs::write(dump.join("metrics-trace.out"), &r.body);
 
     // metricsServer 精确路由：cmdline / `/debug/pprof` / unknown / 尾斜杠都是 404。
     for path in [

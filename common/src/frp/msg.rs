@@ -711,6 +711,12 @@ impl NewProxy {
                 m.http_pwd = p.http_pwd.clone();
                 m.route_by_http_user = p.route_by_http_user.clone();
                 m.host_header_rewrite = p.host_header_rewrite.clone();
+                // 普通 `http` 代理的 HeaderOperations（官方 HTTPProxyConfig
+                // .RequestHeaders/.ResponseHeaders.Set）：服务端 vhost 拿到
+                // NewProxy 后按官方顺序应用；此前配置解析层丢弃、这里也没发。
+                // ProxyConfig 用 BTreeMap 保序；线上 NewProxy 字段仍是 HashMap。
+                m.headers = p.request_headers.clone().into_iter().collect();
+                m.response_headers = p.response_headers.clone().into_iter().collect();
                 m.group = p.group.clone();
                 m.group_key = p.group_key.clone();
             }

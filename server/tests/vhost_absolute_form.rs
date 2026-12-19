@@ -539,7 +539,8 @@ async fn raw_absolute_form_routing_host_target_and_missing_host() {
     // HTTP/1.0 has no Host requirement; origin-form without Host is a 404 (no
     // route), while absolute-form without Host routes by target authority.
     let r = send_raw(port, b"GET /path HTTP/1.0\r\nConnection: close\r\n\r\n").await;
-    assert!(r.starts_with("HTTP/1.1 404 Not Found"), "{r}");
+    // Go replies HTTP/1.0 for an HTTP/1.0 request (Round 29).
+    assert!(r.starts_with("HTTP/1.0 404 Not Found"), "{r}");
     let r = send_raw(
         port,
         b"GET http://demo.example.com/path HTTP/1.0\r\nConnection: close\r\n\r\n",
@@ -1239,4 +1240,92 @@ async fn httpsys_r28_forwarded_headers_options_star_gzip_and_auth_keepalive() {
     );
     let c = last_capture(&auth_env.captured);
     assert_eq!(header(&c, "authorization"), Some(expected.as_str()));
+}
+
+/// Round 29 请求 framing parity：CL+TE 归一化、相等重复 CL 合并、非法 CL 400、
+/// 非 chunked TE 501 — raw 与 HTTP.sys 两条路径都要验证。
+#[cfg(target_os = "windows")]
+#[tokio::test]
+async fn r29_request_framing_cl_te_duplicate_cl_and_te_status_parity() {
+    for &http_sys in &[false, true] {
+        let env = start_backed_server(http_proxy("site", "", "", ""), http_sys).await;
+        let port = env.http_port;
+
+        // CL+TE：按 TE chunked 转发，CL 必须被删掉。
+        let r = send_raw(
+            port,
+            b"POST /echo HTTP/1.1\r\nHost: demo.example.com\r\nContent-Length: 5\r\n\
+              Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n0\r\n\r\n",
+        )
+        .await;
+        assert!(r.starts_with("HTTP/1.1 200 OK"), "http_sys={http_sys}: {r}");
+        let c = last_capture(&env.captured);
+        assert_eq!(c.line, "POST /echo HTTP/1.1", "http_sys={http_sys}");
+        assert_eq!(
+            header(&c, "transfer-encoding").map(str::to_ascii_lowercase),
+            Some("chunked".to_string()),
+            "http_sys={http_sys}: {c:?}"
+        );
+        assert_eq!(
+            header(&c, "content-length"),
+            None,
+            "CL+TE 必须删 CL（http_sys={http_sys}）：{c:?}"
+        );
+
+        // 相等重复 CL：合并成一个 5。
+        let r = send_raw(
+            port,
+            b"POST /echo HTTP/1.1\r\nHost: demo.example.com\r\nContent-Length: 5\r\n\
+              Content-Length: 5\r\nConnection: close\r\n\r\nhello",
+        )
+        .await;
+        assert!(r.starts_with("HTTP/1.1 200 OK"), "http_sys={http_sys}: {r}");
+        let c = last_capture(&env.captured);
+        assert_eq!(
+            header(&c, "content-length"),
+            Some("5"),
+            "重复相等 CL 应合并（http_sys={http_sys}）：{c:?}"
+        );
+        assert_eq!(
+            header(&c, "transfer-encoding"),
+            None,
+            "http_sys={http_sys}: {c:?}"
+        );
+
+        // 非法 CL：400，且不能转发给上游（HTTP.sys 由内核回 400 HTML；raw 回静态 400）。
+        let before = env.captured.lock().expect("capture").len();
+        let r = send_raw(
+            port,
+            b"POST /echo HTTP/1.1\r\nHost: demo.example.com\r\nContent-Length: abc\r\n\
+              Connection: close\r\n\r\n",
+        )
+        .await;
+        assert!(r.starts_with("HTTP/1.1 400"), "http_sys={http_sys}: {r}");
+        assert_eq!(
+            env.captured.lock().expect("capture").len(),
+            before,
+            "非法 CL 不得到达上游（http_sys={http_sys}）"
+        );
+
+        // 非 chunked TE：raw 501 与官方一致；HTTP.sys 由内核回 501。
+        let r = send_raw(
+            port,
+            b"POST /echo HTTP/1.1\r\nHost: demo.example.com\r\nTransfer-Encoding: gzip\r\n\
+              Connection: close\r\n\r\n",
+        )
+        .await;
+        assert!(r.starts_with("HTTP/1.1 501"), "http_sys={http_sys}: {r}");
+
+        // `identity, chunked`：官方 501；HTTP.sys 现已保留原始 TE 值，两条路径都 501。
+        let r = send_raw(
+            port,
+            b"POST /echo HTTP/1.1\r\nHost: demo.example.com\r\nTransfer-Encoding: identity, chunked\r\n\
+              Connection: close\r\n\r\n5\r\nhello\r\n0\r\n\r\n",
+        )
+        .await;
+        assert!(
+            r.starts_with("HTTP/1.1 501"),
+            "TE identity, chunked 应 501（http_sys={http_sys}）：{r}"
+        );
+    }
 }

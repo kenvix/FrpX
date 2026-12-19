@@ -98,9 +98,15 @@ nfrp-client stop                # 停掉运行中的实例
 ## Round 28 官方对齐要点
 
 - **管理 API / CLI**：`GET /api/status` 默认返回官方 `{proxyType: [...]}` map，NFrp 富状态用 `?format=nfrp`；浏览器来源写操作要求回环 `Origin` + `X-Nfrp-Client: 1`，无浏览器头的 Basic Auth 官方 CLI/SDK 可省略。`--api-timeout` 接受 Go duration；用法错误退出 1，`--help`/`-v` 退出 0，`nathole` 打印 help 并退出 0。本地 Web 限制 128 并发连接、整请求读取 10 秒。
-- **Store**：`[store]` 文件为官方 frpc JSON（`proxies` + `visitors`，camelCase `localIP`/`localPort`），迁移/重写前生成 `.bak`；支持 `/api/store/proxies*` 与 `/api/store/visitors*`。`assetsDir` 使用官方 `/static/` 布局（`/` 301 `/static/`），仅 GET（HEAD 405）；`/debug/pprof/profile` 默认 30 秒、无 60 秒上限，Windows 返回合法合成 pprof（200），`trace` 回 501。
+- **Store**：`[store]` 文件为官方 frpc JSON（`proxies` + `visitors`，camelCase `localIP`/`localPort`），迁移/重写前生成 `.bak`；支持 `/api/store/proxies*` 与 `/api/store/visitors*`。`assetsDir` 使用官方 `/static/` 布局（`/` 301 `/static/`），仅 GET（HEAD 405）；`/debug/pprof/profile` 默认 30 秒，300 秒等待上限、溢出立即返回、16 槽 503 闸门，Windows 返回合法合成 pprof（200），`trace` 返回合法合成 Go 1.26 trace v2（200）。
 - **配置 / OIDC / VNet**：Go `int64` 字段接受负数，整值 float（`7000.0`/`1e3`）接受；`serverPort` 为 `int64`（`-1`/越界值 verify 通过、dial 时报错），`remotePort` 仍提前校验。Windows OIDC 信任同时读取 CurrentUser ROOT 与 LocalMachine ROOT；官方 OIDC 客户端保留自身 wire 名（无 subject 前缀）。VirtualNet 支持 IPv4/IPv6，`virtual_net` visitor 经 `vnet_port` 由原生 VirtualNet 承载（NFrp 控制面与官方不互通）。
 - **插件 / 传输**：`https2http`/`https2https` 默认入站 ALPN `h2` + `http/1.1`（`enableHTTP2=false` 仅 `http/1.1`），SNI/Host 不一致回 421；`static_file` 对齐官方前缀/仅 GET、Range/IMS/404；`http_proxy` 为 HTTP/1.1。KCP 使用 kcp-go 10+3 FEC 与默认 TLS（`tls.enable=true` + `0x17`）；QUIC `tls.enable=false` 忽略 CA/证书并 insecure-skip-verify（仍加密）。
+
+## Round 29 官方对齐要点
+
+- **插件**：`static_file` 对齐 `MakeHTTPGzipHandler` 怪癖、multi-range、`If-Range`、条件校验与 index symlink confinement；`http_proxy` 对齐认证、CONNECT、gzip、CL/缓冲与重复 Host 400；桥接 SNI/Host 421 支持任意 scheme 的绝对 URI authority，SOCKS5 失败回 REP 5/4、成功回真实 BND。
+- **配置 / OIDC**：legacy INI include 不再要求 `[common]`，`localIP` 缺省 127.0.0.1，`localPort` 缺省/空为 0；`proxyProtocolVersion` 精确匹配并位于 `[proxies.transport]`；`-c ""` 等同未指定配置。OIDC 客户端增加同步 JWKS 刷新、issuer/alg 校验，并在官方 frps 上回退到配置 `user` 作为 wire 名。
+- **NLink / VNet**：`features=[]` 不发 preamble；`batch_work_conn` 双方协商并以服务端为上限；`knock_secret` 启用内置 knocker（仅显式 TCP `remotePort`，需与访客同源 IP）。`virtualNet.mode = "official"` 仅在 NFrp 客户端启用，使用官方 STCP `virtual_net` wire，支持 IPv4/IPv6 互通；启动期固化。
 
 ## 许可
 

@@ -69,6 +69,110 @@ async fn wait_session(
     }
 }
 
+/// 官方 STCP VirtualNet visitor 的等待：与普通 visitor 的 15 秒不同，该插件
+/// 是常驻的，控制会话暂时没起来时要一直等，而不是把任务退出。
+async fn wait_session_forever(
+    session_rx: &mut watch::Receiver<Option<Arc<ClientSession>>>,
+) -> Result<Arc<ClientSession>> {
+    loop {
+        if let Some(s) = (*session_rx.borrow()).clone() {
+            return Ok(s);
+        }
+        if session_rx.changed().await.is_err() {
+            bail!("等待控制会话就绪时客户端已停止");
+        }
+    }
+}
+
+/// `[virtualNet] mode = "official"` 的 `virtual_net` visitor 插件。
+///
+/// 官方插件没有本地监听端口：它用一条**常驻**的 STCP visitor 连接把
+/// `destinationIP` 的主机路由挂到 TUN，并由 `vnet_wire` 的运行时收发
+/// `[len][IP]` 帧。断线退避对齐官方 v0.72.1：正常关闭 10s；连续错误
+/// 60s → 120s → 240s → 300s。
+#[cfg(feature = "vnet")]
+async fn run_official_virtual_net_visitor(
+    mut session_rx: watch::Receiver<Option<Arc<ClientSession>>>,
+    cfg: &VisitorConfig,
+    identity: &WireIdentity,
+) -> Result<()> {
+    let runtime = crate::vnet_wire::current().ok_or_else(|| {
+        anyhow::anyhow!(
+            "virtual_net visitor [{}] 需要 official 模式运行时，但启动时没有启用；\
+             请设置 [virtualNet] mode = \"official\" 并配置 virtualNet.address",
+            cfg.name
+        )
+    })?;
+    let dest: std::net::IpAddr = cfg.plugin_destination_ip.trim().parse().with_context(|| {
+        format!(
+            "visitor [{}] 的 virtual_net destinationIP 不是合法 IP：{:?}",
+            cfg.name, cfg.plugin_destination_ip
+        )
+    })?;
+    let mut consecutive_errors: u32 = 0;
+    loop {
+        let session = wait_session_forever(&mut session_rx).await?;
+        let target = visitor_target(cfg, &identity.current_user());
+        let use_encryption = cfg.transport.use_encryption || session.link.cfg.use_encryption;
+        let use_compression = cfg.transport.use_compression || session.link.cfg.use_compression;
+        let result = async {
+            let stream = session.link.connect().await?;
+            let (stream, leftover) = conn::client_visitor_conn_with_transport(
+                stream,
+                session.link.wire,
+                &session.run_id,
+                &target,
+                &cfg.secret_key,
+                use_encryption,
+                use_compression,
+                session.link.v1_max_msg_len(),
+            )
+            .await
+            .with_context(|| {
+                format!(
+                    "virtual_net visitor [{}] 接入 {target} 失败（密钥不对、user 不在 allow_users、或 provider 未注册？）",
+                    cfg.name
+                )
+            })?;
+            let stream: BoxStream = if leftover.is_empty() {
+                stream
+            } else {
+                Box::pin(nfrp_common::frp::stream::PrefixedStream::new(
+                    leftover, stream,
+                ))
+            };
+            runtime.run_visitor(&cfg.name, dest, stream).await
+        }
+        .await;
+        match result {
+            Ok(crate::vnet_wire::ConnEnd::Shutdown) => return Ok(()),
+            Ok(crate::vnet_wire::ConnEnd::Eof) => {
+                consecutive_errors = 0;
+                let delay = crate::vnet_wire::visitor_retry_delay(0);
+                debug!(
+                    visitor = %cfg.name,
+                    destination_ip = %dest,
+                    delay = ?delay,
+                    "VirtualNet(official) visitor 连接正常结束，按官方间隔重连"
+                );
+                tokio::time::sleep(delay).await;
+            }
+            Err(e) => {
+                consecutive_errors = consecutive_errors.saturating_add(1);
+                let delay = crate::vnet_wire::visitor_retry_delay(consecutive_errors);
+                warn!(
+                    visitor = %cfg.name,
+                    destination_ip = %dest,
+                    errors = consecutive_errors,
+                    delay = ?delay,
+                    "VirtualNet(official) visitor 连接中断：{e:#}"
+                );
+                tokio::time::sleep(delay).await;
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 本地 visitor 注册表（对应上游 `InternalListener` + `TransferConn`）
 // ---------------------------------------------------------------------------
@@ -1010,11 +1114,16 @@ async fn run_inner<U: Into<WireIdentity>>(
     // NFrp 的原生 VirtualNet 已经由 `client/src/vnet.rs` 在进程级跑 TUN ↔
     // `vnet_port`，所以这里**不再**当普通 stcp visitor 静默跳过，而是明确分派。
     if cfg.is_virtual_net_plugin() {
+        #[cfg(feature = "vnet")]
+        if crate::vnet_wire::current().is_some() {
+            return run_official_virtual_net_visitor(session_rx, &cfg, &identity).await;
+        }
         info!(
             visitor = %cfg.name,
             destination_ip = %cfg.plugin_destination_ip,
             server_name = %target,
-            "virtual_net 访客插件由原生 VirtualNet 承载（TUN ↔ vnet_port），跳过 stcp 本地监听"
+            "virtual_net 访客插件由原生 VirtualNet 承载（TUN ↔ vnet_port），跳过 stcp 本地监听；\
+             官方线协议请设置 [virtualNet] mode = \"official\""
         );
         return Ok(());
     }

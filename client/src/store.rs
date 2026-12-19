@@ -467,6 +467,8 @@ const OFFICIAL_PROXY_KEYS: &[&str] = &[
     "httpUser",
     "httpPassword",
     "hostHeaderRewrite",
+    "requestHeaders",
+    "responseHeaders",
     "routeByHTTPUser",
     "multiplexer",
     "secretKey",
@@ -916,6 +918,8 @@ fn decode_official_proxy(raw: &Value) -> Result<(ProxyConfig, StoreExtras)> {
     p.http_user = take_string(obj, "httpUser")?;
     p.http_pwd = take_string(obj, "httpPassword")?;
     p.host_header_rewrite = take_string(obj, "hostHeaderRewrite")?;
+    p.request_headers = take_header_ops(obj, "requestHeaders")?;
+    p.response_headers = take_header_ops(obj, "responseHeaders")?;
     p.route_by_http_user = take_string(obj, "routeByHTTPUser")?;
     p.multiplexer = take_string(obj, "multiplexer")?;
     p.secret_key = take_string(obj, "secretKey")?;
@@ -1194,6 +1198,18 @@ fn proxy_to_official_value(entry: &StoredProxy) -> Value {
     insert_nonempty(&mut m, "httpUser", &p.http_user);
     insert_nonempty(&mut m, "httpPassword", &p.http_pwd);
     insert_nonempty(&mut m, "hostHeaderRewrite", &p.host_header_rewrite);
+    if !p.request_headers.is_empty() {
+        m.insert(
+            "requestHeaders".to_string(),
+            header_ops_value(&p.request_headers),
+        );
+    }
+    if !p.response_headers.is_empty() {
+        m.insert(
+            "responseHeaders".to_string(),
+            header_ops_value(&p.response_headers),
+        );
+    }
     insert_nonempty(&mut m, "routeByHTTPUser", &p.route_by_http_user);
     insert_nonempty(&mut m, "multiplexer", &p.multiplexer);
     insert_nonempty(&mut m, "secretKey", &p.secret_key);

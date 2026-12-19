@@ -665,7 +665,13 @@ pub(super) async fn handle_visitor(
     // 同一个文件里同类问题的两种处理方式，这次统一成对的那种。
     // 用户排查自己配置所需的信息（"代理名/密钥配错了"）仍然进服务端日志
     // 与审计，只是不再回给未认证的对端。
-    let Some(entry) = registry.visitors.get(&proxy_name) else {
+    // 访客身份（已登录会话的用户；OIDC 下是验签后的 sub）。既用于混用线上名
+    // 的兼容查找，也用于后面的 allow_users 校验。
+    let visitor_user = session.user.clone();
+    let Some(entry) = registry
+        .visitors
+        .get_for_visitor(&visitor_user, &proxy_name)
+    else {
         warn!(%proxy_name, "visitor 请求的代理名不存在（细节仅服务端可见）");
         return reject_with(
             &mut conn,
@@ -713,7 +719,6 @@ pub(super) async fn handle_visitor(
     //   `check_user` 里 `.any(|u| u == "*" || u == visitor_user)` 会让
     //   空串**命中 `"*"`** ⇒ 匿名连接被当成合法访客。
     //   现在第 1 步已经保证会话存在，`user` 必然是真实身份。
-    let visitor_user = session.user.clone();
     if !entry.check_user(&visitor_user) {
         warn!(proxy = %proxy_name, user = %visitor_user, "visitor 用户不在 allow_users 白名单内");
         // 脱敏：**绝不能**把 allow_users 里的真实用户名回显出去 ——
@@ -826,19 +831,22 @@ pub(super) async fn handle_visitor(
     // UDP 编码用该 visitor 连接所属控制会话协商出的值（`ServerAccept::Visitor` 里带过来）
     if entry.proxy_type == "sudp" {
         info!(proxy = %proxy_name, kind = "sudp", "SUDP visitor 接入成功，开始 UDP 帧中继");
-        let (enc, comp) = entry.client.proxy_flags(&proxy_name);
+        // provider 侧查表 / 下发 StartWorkConn 必须用 provider 实际注册的
+        // `entry.proxy_name`，不能用 visitor 请求的别名（混用 OIDC 线上名时
+        // 可能是 `name` vs `{sub}.name`）；否则 provider 按名找不到本地代理。
+        let (enc, comp) = entry.client.proxy_flags(&entry.proxy_name);
         // 与普通 visitor（stcp / xtcp）走 `spawn_bridge` 时相同的 `NewUserConn`
         // 插件内容。来源地址用 visitor 连接的对端（与官方 frps 把 visitor
         // 连接当 userConn 的 `RemoteAddr()` 一致），不再写死 0.0.0.0:0。
         let gate = NewUserConnCtx {
-            proxy: proxy_name.clone(),
+            proxy: entry.proxy_name.clone(),
             proxy_type: entry.proxy_type.clone(),
             client_user: entry.client.user.clone(),
             client_run_id: entry.client.run_id(),
             client_metas: entry.client.login_metas(),
             peer,
         };
-        let bandwidth_limiter = entry.client.proxy_bandwidth_limiter(&proxy_name);
+        let bandwidth_limiter = entry.client.proxy_bandwidth_limiter(&entry.proxy_name);
         spawn_sudp_bridge(
             conn,
             work,
@@ -853,11 +861,11 @@ pub(super) async fn handle_visitor(
     }
 
     let (stream, leftover) = conn.into_stream();
-    let (use_encryption, use_compression) = entry.client.proxy_flags(&proxy_name);
+    let (use_encryption, use_compression) = entry.client.proxy_flags(&entry.proxy_name);
     let data_key = use_encryption
         .then(|| nfrp_common::frp::v1::derive_key(registry.security().auth_cfg.token.as_bytes()));
     let user = PendingUser {
-        proxy: proxy_name.clone(),
+        proxy: entry.proxy_name.clone(),
         proxy_type: entry.proxy_type.clone(),
         client_user: entry.client.user.clone(),
         client_run_id: entry.client.run_id(),
@@ -865,7 +873,7 @@ pub(super) async fn handle_visitor(
         use_encryption,
         use_compression,
         data_key,
-        bandwidth_limiter: entry.client.proxy_bandwidth_limiter(&proxy_name),
+        bandwidth_limiter: entry.client.proxy_bandwidth_limiter(&entry.proxy_name),
         // visitor 没有公网端口概念
         remote_port: 0,
         stream: Box::pin(PrefixedStream::new(leftover, stream)),

@@ -36,8 +36,8 @@ use nfrp_common::frp::{
 // HTTP 报文的读写原语住在 common 里 —— 客户端的 http2http / https2http 那组插件
 // 需要**一模一样**的能力（读头、按框架读体、原样转发），复制一份就得修两遍 bug。
 use nfrp_common::http_relay::{
-    body_length, is_chunked, relay_body, strip_hop_by_hop, wants_keep_alive, wants_upgrade,
-    HeadParts, HttpIo,
+    body_length, is_chunked, relay_body, relay_fixed, relay_until_eof, strip_hop_by_hop,
+    wants_keep_alive, wants_upgrade, HeadParts, HttpIo,
 };
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf, ReadHalf, WriteHalf};
 use tracing::{debug, warn};
@@ -229,8 +229,10 @@ fn auth_required_response(proxy_style: bool, request_version: &str, keep_alive: 
          Content-Type: text/plain; charset=utf-8\r\n\
          {challenge}\r\n\
          X-Content-Type-Options: nosniff\r\n\
+         Date: {}\r\n\
          Content-Length: {}\r\n",
         response_status_version(request_version),
+        http_date_now(),
         body.len()
     )
     .into_bytes();
@@ -283,10 +285,112 @@ fn bad_request_response() -> Vec<u8> {
     )
 }
 
+/// Go server 在进入 handler 之前写出的 400（`server.go` 的 `errorHeaders`）：
+/// 固定 HTTP/1.1、无 Date、无 Content-Length、body 无换行。
+const GO_BAD_REQUEST_RESPONSE: &[u8] = b"HTTP/1.1 400 Bad Request\r\n\
+    Content-Type: text/plain; charset=utf-8\r\n\
+    Connection: close\r\n\r\n\
+    400 Bad Request";
+
+/// Go server 对非 `Transfer-Encoding: chunked` 的请求头写 501（`server.go` 原文）。
+const GO_UNSUPPORTED_TE_RESPONSE: &[u8] = b"HTTP/1.1 501 Not Implemented\r\n\
+    Content-Type: text/plain; charset=utf-8\r\n\
+    Connection: close\r\n\r\n\
+    Unsupported transfer encoding";
+
+const GO_MISSING_HOST_RESPONSE: &[u8] =
+    b"HTTP/1.1 400 Bad Request: missing required Host header\r\n\
+    Content-Type: text/plain; charset=utf-8\r\n\
+    Connection: close\r\n\r\n\
+    400 Bad Request: missing required Host header";
+
+/// 按 Go `net/http` 的 `parseTransferEncoding` + `fixLength` 口径校验并规范化
+/// **请求** framing（官方 v0.72.1 实测）：
+///
+/// * HTTP/1.1 的 TE 必须是**唯一一个** `chunked` 头（大小写不敏感）；否则 501
+///   `Unsupported transfer encoding`。`identity, chunked` / `chunked, gzip` /
+///   两个 TE 头 / `identity` 都会 501。
+/// * `Content-Length` 重复值必须完全相等（相等则合并成一个）；语法必须是纯十进制
+///   且不溢出，否则 400 `400 Bad Request`。
+/// * `chunked` 优先于 CL：校验完 CL 后**删掉所有 CL**（TE 覆盖 CL；转发前必须
+///   移除，否则下游看到两个 framing 头 = 走私面）。
+/// * HTTP/1.0 请求忽略（并删除）TE 头（Go `parseTransferEncoding` 在
+///   `!ProtoAtLeast(1,1)` 时直接返回）；body 只按 CL 读。
+/// * `POST` / `PUT` / `PATCH` 且没有 CL/TE 时，Go Transport 会向 upsteam 补
+///   `Content-Length: 0`；这里一并补上（官方 HTTP/1.0 TE 忽略后上游看到 CL0）。
+///
+/// 只在已通过初步请求行/目标解析后调用。返回 `Err(响应字节)` 时调用方直接写回
+/// 并关连接（Go 在 handler 之前就 400/501，不会走路由/鉴权）。
+fn normalize_request_framing(
+    req: &mut HeadParts,
+    method: &str,
+) -> std::result::Result<(), &'static [u8]> {
+    let proto11 = req.start_token(2).is_some_and(request_version_at_least_1_1);
+    let te_vals: Vec<String> = req
+        .get_all("transfer-encoding")
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    let cl_vals: Vec<String> = req
+        .get_all("content-length")
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+
+    let chunked = if !proto11 {
+        // HTTP/1.0：Go 不解析 TE，直接删掉头（后面的字节按 CL / 无 body 处理）。
+        req.remove("transfer-encoding");
+        false
+    } else if te_vals.is_empty() {
+        false
+    } else {
+        if te_vals.len() != 1 || !te_vals[0].trim().eq_ignore_ascii_case("chunked") {
+            return Err(GO_UNSUPPORTED_TE_RESPONSE);
+        }
+        // 统一成 Go Transport 写出的规范值。
+        req.remove("transfer-encoding");
+        req.set("transfer-encoding", "chunked");
+        true
+    };
+
+    if !cl_vals.is_empty() {
+        let first = cl_vals[0].trim();
+        if cl_vals.iter().any(|v| v.trim() != first) {
+            return Err(GO_BAD_REQUEST_RESPONSE);
+        }
+        let valid = !first.is_empty()
+            && first.bytes().all(|b| b.is_ascii_digit())
+            && first
+                .parse::<u64>()
+                .map(|n| n <= i64::MAX as u64)
+                .unwrap_or(false);
+        if !valid {
+            return Err(GO_BAD_REQUEST_RESPONSE);
+        }
+        if cl_vals.len() > 1 {
+            req.remove("content-length");
+            req.set("content-length", first);
+        }
+    }
+
+    if chunked {
+        // TE 覆盖 CL：校验已经做完，转发前必须删掉被覆盖的 CL。
+        req.remove("content-length");
+    } else if req.get("content-length").is_none() && matches!(method, "POST" | "PUT" | "PATCH") {
+        // Go `shouldSendContentLength`：这些方法即使没有 body 也会写 CL0。
+        req.set("content-length", "0");
+    }
+    Ok(())
+}
+
 /// 上游响应头超时：与 Go `httputil.ReverseProxy` 的 `ErrorHandler` 一致，
 /// 回 504 且不带正文（`WriteHeader(504)` 后由 net/http 补 `Content-Length: 0`）。
 fn gateway_timeout_response() -> Vec<u8> {
-    b"HTTP/1.1 504 Gateway Timeout\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+    format!(
+        "HTTP/1.1 504 Gateway Timeout\r\nContent-Length: 0\r\nDate: {}\r\nConnection: close\r\n\r\n",
+        http_date_now()
+    )
+    .into_bytes()
 }
 
 /// 上游响应头是否每行都是合法的 `name: value`。
@@ -594,13 +698,200 @@ fn custom_response(status: &str, content_type: &str, body: &[u8]) -> Vec<u8> {
     let mut out = format!(
         "HTTP/1.1 {status}\r\n\
          Content-Type: {content_type}\r\n\
+         Date: {}\r\n\
          Content-Length: {}\r\n\
          Connection: close\r\n\r\n",
+        http_date_now(),
         body.len()
     )
     .into_bytes();
     out.extend_from_slice(body);
     out
+}
+
+/// 当前 UTC 时间的 RFC 1123 HTTP-date（Go `net/http` 的 `TimeFormat`），例如
+/// `Fri, 18 Dec 2026 22:12:09 GMT`。Go server 给所有正常响应加 `Date`（上游已有
+/// 则保留），但 handler 之前的 400/501（`GO_*` 常量）、1xx interim 与 101 升级
+/// 不经过 `writeHeader` 的 Date 逻辑。
+fn http_date_now() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    format_http_date(secs)
+}
+
+fn format_http_date(secs: u64) -> String {
+    const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    // 1970-01-01 是星期四（Sun=0 → 4）。
+    let weekday = (days + 4).rem_euclid(7) as usize;
+    let (year, month, day) = civil_from_days(days);
+    format!(
+        "{}, {:02} {} {:04} {:02}:{:02}:{:02} GMT",
+        WEEKDAYS[weekday],
+        day,
+        MONTHS[(month - 1) as usize],
+        year,
+        rem / 3600,
+        (rem % 3600) / 60,
+        rem % 60
+    )
+}
+
+/// Howard Hinnant 的 civil-from-days：UTC 天数（1970-01-01 起）→ (year, month, day)。
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+/// 近似 Go `http.DetectContentType` 的前 512 字节嗅探（只覆盖最常见形态：
+/// HTML / XML / PDF / PostScript / UTF BOM / 文本 / 二进制）。用于上游响应
+/// **没有 Content-Type、没有 Content-Encoding、也不是显式 chunked** 时，
+/// 复刻 Go server 在 `writeHeader` 里的自动 `Content-Type` 推断。
+fn sniff_content_type(data: &[u8]) -> &'static str {
+    if data.is_empty() {
+        return "text/plain; charset=utf-8";
+    }
+    let first_non_ws = data
+        .iter()
+        .position(|b| !matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c))
+        .unwrap_or(data.len());
+    let rest = &data[first_non_ws..];
+    let starts_ci = |sig: &[u8]| {
+        rest.len() >= sig.len()
+            && rest[..sig.len()]
+                .iter()
+                .zip(sig)
+                .all(|(a, b)| a.eq_ignore_ascii_case(b))
+    };
+    for sig in [
+        &b"<!doctype html"[..],
+        &b"<html"[..],
+        &b"<head"[..],
+        &b"<script"[..],
+        &b"<iframe"[..],
+        &b"<h1"[..],
+        &b"<div"[..],
+        &b"<font"[..],
+        &b"<table"[..],
+        &b"<a"[..],
+        &b"<style"[..],
+        &b"<title"[..],
+        &b"<b"[..],
+        &b"<body"[..],
+        &b"<br"[..],
+        &b"<p"[..],
+        &b"<!--"[..],
+    ] {
+        if starts_ci(sig) {
+            return "text/html; charset=utf-8";
+        }
+    }
+    if starts_ci(b"<?xml") {
+        return "text/xml; charset=utf-8";
+    }
+    if data.starts_with(b"%PDF-") {
+        return "application/pdf";
+    }
+    if data.starts_with(b"%!PS-Adobe-") {
+        return "application/postscript";
+    }
+    if data.starts_with(&[0xef, 0xbb, 0xbf]) {
+        return "text/plain; charset=utf-8";
+    }
+    if data.starts_with(&[0xff, 0xfe]) {
+        return "text/plain; charset=utf-16le";
+    }
+    if data.starts_with(&[0xfe, 0xff]) {
+        return "text/plain; charset=utf-16be";
+    }
+    let binary = data
+        .iter()
+        .any(|&b| (b < 0x20 && !matches!(b, b'\t' | b'\n' | 0x0c | b'\r' | 0x1b)) || b == 0x7f);
+    if binary || std::str::from_utf8(data).is_err() {
+        "application/octet-stream"
+    } else {
+        "text/plain; charset=utf-8"
+    }
+}
+
+/// 把上游 `Transfer-Encoding: chunked` 的响应体解块后原样写给 HTTP/1.0 访客
+/// （官方 Go Transport 会解块；Go server 对 HTTP/1.0 不能写 TE，只能关闭定界）。
+async fn relay_chunked_decoded<S, W>(up: &mut HttpIo<S>, down: &mut W) -> Result<()>
+where
+    S: AsyncRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    let mut line_buf: Vec<u8> = Vec::with_capacity(64);
+    let mut data: Vec<u8> = Vec::with_capacity(64 * 1024);
+    loop {
+        up.read_line_into(&mut line_buf).await?;
+        let size = {
+            let line = String::from_utf8_lossy(&line_buf);
+            let size_part = line.split(';').next().unwrap_or("").trim();
+            usize::from_str_radix(size_part, 16)
+                .map_err(|_| anyhow::anyhow!("chunk 长度非法：{size_part:?}"))?
+        };
+        if size == 0 {
+            loop {
+                up.read_line_into(&mut line_buf).await?;
+                if line_buf.is_empty() {
+                    break;
+                }
+            }
+            down.flush().await?;
+            return Ok(());
+        }
+        let mut remaining = size;
+        while remaining > 0 {
+            let take = remaining.min(64 * 1024);
+            data.clear();
+            up.read_n_into(take, &mut data).await?;
+            down.write_all(&data).await?;
+            down.flush().await?;
+            remaining -= take;
+        }
+        data.clear();
+        up.read_n_into(2, &mut data).await?; // chunk 尾部 CRLF
+    }
+}
+
+/// 上游以 EOF 定界（无 CL/TE）、访客是 HTTP/1.1：Go server 会自动用 chunked
+/// 重分帧。每读一块就写一个 chunk 并 flush，结束补 `0\r\n\r\n`。
+async fn relay_until_eof_chunked<S, W>(up: &mut HttpIo<S>, down: &mut W) -> Result<()>
+where
+    S: AsyncRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    let mut data: Vec<u8> = Vec::with_capacity(64 * 1024);
+    loop {
+        if up.available() == 0 && up.fill().await? == 0 {
+            break;
+        }
+        let take = up.available().min(64 * 1024);
+        up.take_into(take, &mut data);
+        let size = format!("{:x}\r\n", data.len());
+        down.write_all(size.as_bytes()).await?;
+        down.write_all(&data).await?;
+        down.write_all(b"\r\n").await?;
+        down.flush().await?;
+    }
+    down.write_all(b"0\r\n\r\n").await?;
+    down.flush().await?;
+    Ok(())
 }
 
 /// 没有代理能匹配时给用户看的东西。
@@ -612,11 +903,22 @@ fn custom_response(status: &str, content_type: &str, body: &[u8]) -> Vec<u8> {
 /// 默认值**有意**不照抄官方那段 "The server is powered by frp" HTML：
 ///   排障时"找不到对应的 frp 代理"比一张品牌页有用得多，而官方对
 ///   "默认页长什么样"并没有任何协议层面的约束。
+#[cfg(test)]
 fn not_found_response(opts: &VhostOpts) -> Vec<u8> {
-    match &opts.not_found_page {
+    not_found_response_for(opts, "HTTP/1.1")
+}
+
+/// 与 [`not_found_response`] 相同，但按访客请求版本写状态行（Go server 对
+/// HTTP/1.0 请求回 `HTTP/1.0 404 Not Found`）。
+fn not_found_response_for(opts: &VhostOpts, request_version: &str) -> Vec<u8> {
+    let mut resp = match &opts.not_found_page {
         Some(page) => custom_response("404 Not Found", "text/html", page),
         None => simple_response("404 Not Found", "找不到对应的 frp 代理\n"),
+    };
+    if !request_version_at_least_1_1(request_version) && resp.starts_with(b"HTTP/1.1 ") {
+        resp[..8].copy_from_slice(b"HTTP/1.0");
     }
+    resp
 }
 // ---------------------------------------------------------------------------
 // HTTP：解析请求 → 路由 → 转发 → 按帧回复
@@ -638,6 +940,7 @@ where
     handle_http_inner(
         visitor,
         Vec::new(),
+        None,
         false,
         peer,
         table,
@@ -648,13 +951,14 @@ where
     .await
 }
 
-/// HTTP.sys 专用入口：请求头由内核解析后又被 `build_synthetic` 重新序列化到
-/// `prefill` 里。直接放进 `HttpIo` 的预读缓冲，省掉 `HttpSysVisitor::poll_read`
-/// 的一次拷贝和 `HttpIo::new` 的 16 KiB 预留；`single_request=true` 让本轮
-/// 响应结束后直接返回，不再 `fill()` 探测下一条请求。
-pub(crate) async fn handle_http_prefilled<S>(
+/// HTTP.sys 专用入口：`build_synthetic` 已经构造好 `HeadParts`，这里直接把它
+/// 当作第一条请求，不再序列化成字节、也不再经 `HttpIo::read_head()` 重新
+/// `HeadParts::parse`。请求体仍从 `visitor`（HTTP.sys body pump）按需读取；
+/// `single_request=true` 让本轮响应结束后直接返回，不再 `fill()` 探测下一条
+/// 请求（一个 HttpSysVisitor 只对应一条 HTTP.sys 请求）。
+pub(crate) async fn handle_http_preparsed<S>(
     visitor: S,
-    prefill: Vec<u8>,
+    head: HeadParts,
     peer: SocketAddr,
     table: Arc<VhostTable>,
     _port: u16,
@@ -664,13 +968,25 @@ pub(crate) async fn handle_http_prefilled<S>(
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + 'static,
 {
-    handle_http_inner(visitor, prefill, true, peer, table, _port, opts, registry).await
+    handle_http_inner(
+        visitor,
+        Vec::new(),
+        Some(head),
+        true,
+        peer,
+        table,
+        _port,
+        opts,
+        registry,
+    )
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn handle_http_inner<S>(
     visitor: S,
     prefill: Vec<u8>,
+    first_head: Option<HeadParts>,
     single_request: bool,
     peer: SocketAddr,
     table: Arc<VhostTable>,
@@ -691,26 +1007,33 @@ where
         HttpIo::with_prefill(visitor_read, prefill)
     };
 
+    let mut first_head = first_head;
     loop {
-        let Some(lines) = tokio::time::timeout(std::time::Duration::from_secs(60), io.read_head())
-            .await
-            .context("等待 HTTP 请求头超时")??
-        else {
-            return Ok(());
-        };
-        let mut req = match HeadParts::parse(&lines) {
-            Ok(req) => req,
-            Err(e) => {
-                // 起始行非法（裸 CR/LF/控制字符、不是单空格分隔的三段……）。
-                // 这类报头在 `HeadParts::parse` 里就被拒绝；这里显式回 400，
-                // 而不是只把连接关掉 —— 与官方 frp 经 Go net/http 的口感一致。
-                // 关键：绝不能让路由用 `split_whitespace` 看到的路径与
-                // `to_bytes` 转发出去的目标不是同一个。
-                debug!(%peer, "HTTP 请求行非法，回 400：{e:#}");
-                visitor_out
-                    .write_all(&simple_response("400 Bad Request", "非法的 HTTP 请求行\n"))
-                    .await?;
-                return Ok(());
+        let mut req = match first_head.take() {
+            Some(head) => head,
+            None => {
+                let Some(lines) =
+                    tokio::time::timeout(std::time::Duration::from_secs(60), io.read_head())
+                        .await
+                        .context("等待 HTTP 请求头超时")??
+                else {
+                    return Ok(());
+                };
+                match HeadParts::parse(&lines) {
+                    Ok(req) => req,
+                    Err(e) => {
+                        // 起始行非法（裸 CR/LF/控制字符、不是单空格分隔的三段……）。
+                        // 这类报头在 `HeadParts::parse` 里就被拒绝；这里显式回 400，
+                        // 而不是只把连接关掉 —— 与官方 frp 经 Go net/http 的口感一致。
+                        // 关键：绝不能让路由用 `split_whitespace` 看到的路径与
+                        // `to_bytes` 转发出去的目标不是同一个。
+                        debug!(%peer, "HTTP 请求行非法，回 400：{e:#}");
+                        visitor_out
+                            .write_all(&simple_response("400 Bad Request", "非法的 HTTP 请求行\n"))
+                            .await?;
+                        return Ok(());
+                    }
+                }
             }
         };
         let method = req.start_token(0).unwrap_or("").to_string();
@@ -729,12 +1052,7 @@ where
         }
         if host_headers == 0 && request_version.eq_ignore_ascii_case("HTTP/1.1") {
             debug!(%peer, "HTTP/1.1 请求缺少 Host 头，回 400");
-            visitor_out
-                .write_all(&simple_response(
-                    "400 Bad Request: missing required Host header",
-                    "400 Bad Request: missing required Host header",
-                ))
-                .await?;
+            visitor_out.write_all(GO_MISSING_HOST_RESPONSE).await?;
             return Ok(());
         }
 
@@ -748,11 +1066,20 @@ where
                 Ok(target) => Some(target),
                 Err(reason) => {
                     debug!(%peer, reason, "HTTP 请求目标非法，回 400");
-                    visitor_out.write_all(&bad_request_response()).await?;
+                    visitor_out.write_all(GO_BAD_REQUEST_RESPONSE).await?;
                     return Ok(());
                 }
             }
         };
+
+        // Go server 在进入 vhost handler 之前就完成请求 framing 校验/规范化：
+        // TE 非唯一 chunked → 501；CL 重复不等/非法 → 400；CL+TE → 删 CL 按
+        // chunked；重复相等 CL → 合并；HTTP/1.0 忽略 TE。必须早于 Expect / OPTIONS*
+        // / 路由 / 鉴权，否则错误响应/上游看到的内容都会与官方不同。
+        if let Err(response) = normalize_request_framing(&mut req, &method) {
+            visitor_out.write_all(response).await?;
+            return Ok(());
+        }
 
         // ---- `Expect: 100-continue` ----
         //
@@ -764,7 +1091,8 @@ where
         //
         // 处理方式与客户端 `plugin_bridge.rs` 一致：**自己回一个 100**，
         // 不把中间态转发给上游（那要处理"响应先于请求体"的重排序，不值得）。
-        // 回完把这个头删掉，免得上游又多等一次。
+        // 回完保留 `Expect` 头继续转发给上游（官方 Go ReverseProxy 实测上游
+        // 能收到 `Expect: 100-continue`；旧 NFRP 删掉它，上游请求头与官方不同）。
         if req
             .get("expect")
             .is_some_and(|v| v.eq_ignore_ascii_case("100-continue"))
@@ -774,7 +1102,6 @@ where
                 .await
                 .context("回 100-continue 失败")?;
             visitor_out.flush().await?;
-            req.remove("expect");
         }
 
         // ---- `OPTIONS *`：Go net/http 的 `globalOptionsHandler` ----
@@ -796,7 +1123,10 @@ where
                     keep_alive = false;
                 }
             }
-            let mut out = format!("{response_version} 200 OK\r\nContent-Length: 0\r\n");
+            let mut out = format!(
+                "{response_version} 200 OK\r\nContent-Length: 0\r\nDate: {}\r\n",
+                http_date_now()
+            );
             if let Some(conn) = response_connection(&request_version, keep_alive) {
                 out.push_str("Connection: ");
                 out.push_str(conn);
@@ -880,7 +1210,9 @@ where
                     ))
                     .await?;
             } else {
-                visitor_out.write_all(&not_found_response(&opts)).await?;
+                visitor_out
+                    .write_all(&not_found_response_for(&opts, &request_version))
+                    .await?;
             }
             return Ok(());
         };
@@ -999,96 +1331,10 @@ where
             req.remove("trailer");
         }
 
-        // ---- 读请求体（原样保留编码）----
-        //
-        // `Transfer-Encoding` 与 `Content-Length` **同时出现时必须拒绝**
-        // （RFC 7230 §3.3.3：这种情况要么按 TE 处理并移除 CL，要么直接 400）。
-        //
-        // 原先的写法是"有 TE 就按 chunked 读，否则看 CL"—— 读的方向没错，
-        // 但**两个头都原样转发**给了上游。于是：NFrp 按 chunked 解读完请求，
-        // 上游若按 `Content-Length` 去解读同一串字节，双方对"第一个请求到哪
-        // 结束"的认知就不一样了 —— 这就是经典的 CL.TE 请求走私，攻击者能借此
-        // 让本请求的尾巴被上游当成**下一个请求**（可以是别人的请求）来处理。
-        //
-        // 直接 400 最省事也最安全：合法客户端不会同时发这两个头。
-        let has_te = req.get("transfer-encoding").is_some();
-        // `get()` 只返回**第一个**同名头，而 `to_bytes()` 会把
-        //   `headers` 里的**所有**同名头都转发出去 —— "读一个、写两个"正是
-        //   CL.CL 请求走私的成因。所以这里用 `count()` 判"有没有/有几个"，
-        //   而不是 `get().is_some()`。
-        let cl_count = req.count("content-length");
-        let has_cl = cl_count > 0;
-        if has_te && has_cl {
-            debug!(%peer, "同时带 Transfer-Encoding 与 Content-Length，按走私风险直接拒绝");
-            visitor_out
-                .write_all(&simple_response(
-                    "400 Bad Request",
-                    "Transfer-Encoding 与 Content-Length 不能同时出现\n",
-                ))
-                .await?;
-            return Ok(());
-        }
-        // **重复的 Content-Length 一律拒绝**。
-        //
-        // 哪怕两个值完全相同也拒绝 —— 不同实现对此合并策略不一致
-        // （取第一个 / 取最后一个 / 报错），而"只读第一个、转发全部"的组合同样
-        // 构成 CL.CL 走私面。RFC 7230 §3.3.2 允许值相同时合并，但拒绝更安全，
-        // 且合法客户端不会重复发这个头。
-        if cl_count > 1 {
-            debug!(%peer, cl_count, "重复的 Content-Length，按走私风险直接拒绝");
-            visitor_out
-                .write_all(&simple_response(
-                    "400 Bad Request",
-                    "重复的 Content-Length 头\n",
-                ))
-                .await?;
-            return Ok(());
-        }
-
-        // **只接受"唯一的 chunked"**。
-        //
-        // H2 修的是 CL 侧，**TE 侧没修** —— 这是同一个教训的又一次复现。
-        // 原先判定用 `contains("chunked")`（"只要出现就按 chunked 解帧"），
-        // 而 RFC 7230 §3.3.3 规定传输编码看**最后一个** token，且转发时
-        // `Transfer-Encoding` 是**原样**搬给上游的 ⇒ 两边口径不一致 = 走私：
-        //
-        //   `chunked, identity` / `xchunked` / `chunked, gzip`
-        //   ⇒ NFrp 按 chunked 读完，上游（按 RFC）认为不是 chunked
-        //   ⇒ 剩余字节被上游当成**下一个请求**。
-        //
-        // 修法与 CL 侧同款：**双方口径必须完全一致**，做不到就 400。
-        // 未知编码我们本来就处理不了（没有解码器），拒绝而不是猜。
-        if nfrp_common::http_relay::transfer_encoding_is_unsupported(&req) {
-            debug!(%peer, te = ?req.get("transfer-encoding"),
-                   "不支持的 Transfer-Encoding 形态，按走私风险直接拒绝");
-            visitor_out
-                .write_all(&simple_response(
-                    "400 Bad Request",
-                    "Transfer-Encoding 只支持唯一的 chunked\n",
-                ))
-                .await?;
-            return Ok(());
-        }
-
-        // 严格解析。原先是 `cl.trim().parse().unwrap_or(0)`
-        //   —— **垃圾值静默变 0**（`Content-Length: abc` 被当成"没有请求体"，
-        //   而同一个头又原样转发给上游）。现在非法值一律 400。
-        //
-        // 请求体本身不再在这里整块读进内存：帧校验通过后，请求头先发给上游，
-        // 再由 `forward_http_request` 一边从访客读体、一边转发给工作连接，
-        // 并与上游响应的读取并发进行。
-        if has_cl {
-            if let Err(e) = req.content_length_strict() {
-                debug!(%peer, "Content-Length 非法：{e:#}");
-                visitor_out
-                    .write_all(&simple_response(
-                        "400 Bad Request",
-                        "非法的 Content-Length\n",
-                    ))
-                    .await?;
-                return Ok(());
-            }
-        }
+        // 请求 framing 已经在进入路由/鉴权/Expect/OPTIONS 之前由
+        // `normalize_request_framing` 按 Go 口径校验并规范化（TE/CL 的唯一剩余
+        // 形态：要么唯一 chunked（CL 已删），要么唯一 Content-Length（重复相等
+        // 已合并），要么都没有）。这里不再重复校验，直接进入头改写与转发。
 
         // ---- 改写请求头 ----
         //
@@ -1201,16 +1447,10 @@ where
         if !route.rewrite_host.is_empty() {
             req.set("host", &route.rewrite_host);
         }
-        let mut removed: Vec<String> = Vec::new();
+        // 官方 `HeaderOperations.Set` 就是 `req.Header.Set(k, v)`：空字符串也
+        // 会写成一个空值头，不是 remove（Round 29 头改写 parity）。
         for (k, v) in &route.req_headers {
-            if v.is_empty() {
-                removed.push(k.clone());
-            } else {
-                req.set(k, v);
-            }
-        }
-        for k in removed {
-            req.remove(&k);
+            req.set(k, v);
         }
         rewrite_forward_request_version(&mut req);
 
@@ -1233,7 +1473,16 @@ where
                 .is_empty();
             let no_range = req.get("range").map(str::trim).unwrap_or("").is_empty();
             if no_accept_encoding && no_range {
-                req.set("accept-encoding", "gzip");
+                if req.get("accept-encoding").is_some() {
+                    // Go 的 `Transport` 用 `req.extraHeaders().Set(...)` 另加一个
+                    // header：客户端原本发了空的 `Accept-Encoding:` 时，上游会同时
+                    // 看到原来的空值和新加的 gzip（官方 gz-ae-empty 实测）。
+                    // `dedup_headers()` 已经跑过，这里追加不会被当作重复头丢掉。
+                    req.headers
+                        .push(("Accept-Encoding".to_string(), "gzip".to_string()));
+                } else {
+                    req.set("accept-encoding", "gzip");
+                }
                 auto_gzip = true;
             }
         }
@@ -1306,6 +1555,7 @@ async fn forward_connect<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + 'static,
 {
+    let connect_version = req.start_token(2).unwrap_or("HTTP/1.1");
     let work = match wait_work_conn(&route.client).await {
         WorkConnWait::Ready(w) => *w,
         WorkConnWait::PendingFull => {
@@ -1319,7 +1569,9 @@ where
             return Ok(());
         }
         WorkConnWait::Unavailable => {
-            visitor_out.write_all(&not_found_response(opts)).await?;
+            visitor_out
+                .write_all(&not_found_response_for(opts, connect_version))
+                .await?;
             return Ok(());
         }
     };
@@ -1335,7 +1587,9 @@ where
         .await
     {
         debug!(%peer, proxy = %route.proxy_name, "向工作连接发送 StartWorkConn 失败，回 404：{e:#}");
-        visitor_out.write_all(&not_found_response(opts)).await?;
+        visitor_out
+            .write_all(&not_found_response_for(opts, connect_version))
+            .await?;
         return Ok(());
     }
 
@@ -2059,6 +2313,7 @@ async fn acquire_fresh_upstream<S>(
     registry: &Arc<Registry>,
     visitor_out: &mut WriteHalf<S>,
     opts: &VhostOpts,
+    request_version: &str,
 ) -> Result<Option<Upstream>>
 where
     S: AsyncWrite + Unpin,
@@ -2076,7 +2331,9 @@ where
             return Ok(None);
         }
         WorkConnWait::Unavailable => {
-            visitor_out.write_all(&not_found_response(opts)).await?;
+            visitor_out
+                .write_all(&not_found_response_for(opts, request_version))
+                .await?;
             return Ok(None);
         }
     };
@@ -2149,7 +2406,16 @@ where
                     continue;
                 }
             }
-            match acquire_fresh_upstream(route, peer, registry, visitor_out, meta.opts).await? {
+            match acquire_fresh_upstream(
+                route,
+                peer,
+                registry,
+                visitor_out,
+                meta.opts,
+                meta.request_version,
+            )
+            .await?
+            {
                 Some(up) => break up,
                 None => return Ok(ForwardOutcome::KeepAlive(false)),
             }
@@ -2201,7 +2467,7 @@ where
                 }
                 // 防御：新连接不应返回 Stale；真出现时按上游失败处理（404）。
                 visitor_out
-                    .write_all(&not_found_response(meta.opts))
+                    .write_all(&not_found_response_for(meta.opts, meta.request_version))
                     .await?;
                 return Ok(ForwardOutcome::KeepAlive(false));
             }
@@ -2258,7 +2524,9 @@ where
             return Ok(ForwardAttempt::Stale);
         }
         debug!(%peer, "向新上游写请求头失败，按上游失败回 404：{e}");
-        visitor_out.write_all(&not_found_response(opts)).await?;
+        visitor_out
+            .write_all(&not_found_response_for(opts, request_version))
+            .await?;
         return Ok(ForwardAttempt::Done {
             keep_alive: false,
             reusable: false,
@@ -2336,7 +2604,7 @@ where
                     }
                     Err(e) => {
                         debug!(%peer, "读新上游响应头失败（请求体尚未消费），回 404：{e:#}");
-                        visitor_out.write_all(&not_found_response(opts)).await?;
+                        visitor_out.write_all(&not_found_response_for(opts, request_version)).await?;
                         return Ok(ForwardAttempt::Done {
                             keep_alive: false,
                             reusable: false,
@@ -2371,10 +2639,38 @@ where
             Poll::Ready(Err(read_err)) => {
                 debug!(%peer, "请求体转发失败后读响应头也失败：{read_err:#}");
             }
-            Poll::Pending => {}
+            Poll::Pending => {
+                // 写请求体失败常常是「后端提前回 413 后立刻关连接」：写错误与
+                // 响应头到达存在时间竞态（Round 29 官方对齐实测 NFRP 约 1/30
+                // 只先看到写错误 → 误走 404，而官方稳定 413）。给响应头一个
+                // 很短的宽限再读一次完整头；真没有响应时最多多等 200ms 才回 404。
+                match tokio::time::timeout(Duration::from_millis(200), up.read_head()).await {
+                    Ok(Ok(Some(lines))) => {
+                        debug!(%peer, "请求体写失败后短暂等待收到提前响应，继续转发");
+                        early_response = true;
+                        head_ready = true;
+                        resp_lines = Some(lines);
+                    }
+                    Ok(Ok(None)) => {}
+                    Ok(Err(read_err)) => {
+                        debug!(%peer, "请求体写失败后读响应头也失败：{read_err:#}");
+                    }
+                    Err(_) => {}
+                }
+            }
         }
         if !head_ready {
-            return Err(e);
+            // 官方 ReverseProxy：请求体读取/写入错误会让 Transport 报错，
+            // ErrorHandler 回 404（例如 malformed chunked body → 404）；旧 NFRP
+            // 直接把访客连接关掉（0 字节），与官方不同。这里按官方回 not-found。
+            debug!(%peer, "请求体帧/转发错误且无提前响应，按官方 ErrorHandler 回 404：{e:#}");
+            visitor_out
+                .write_all(&not_found_response_for(opts, request_version))
+                .await?;
+            return Ok(ForwardAttempt::Done {
+                keep_alive: false,
+                reusable: false,
+            });
         }
     }
 
@@ -2417,7 +2713,9 @@ where
             }
             Err(e) => {
                 debug!(%peer, "读新上游响应头失败，回 404：{e:#}");
-                visitor_out.write_all(&not_found_response(opts)).await?;
+                visitor_out
+                    .write_all(&not_found_response_for(opts, request_version))
+                    .await?;
                 return Ok(ForwardAttempt::Done {
                     keep_alive: false,
                     reusable: false,
@@ -2430,7 +2728,9 @@ where
         }
     }
     let Some(resp_lines) = resp_lines else {
-        visitor_out.write_all(&not_found_response(opts)).await?;
+        visitor_out
+            .write_all(&not_found_response_for(opts, request_version))
+            .await?;
         return Ok(ForwardAttempt::Done {
             keep_alive: false,
             reusable: false,
@@ -2440,7 +2740,9 @@ where
         Ok(resp) => resp,
         Err(e) => {
             debug!(%peer, "上游响应头非法，回 404：{e:#}");
-            visitor_out.write_all(&not_found_response(opts)).await?;
+            visitor_out
+                .write_all(&not_found_response_for(opts, request_version))
+                .await?;
             return Ok(ForwardAttempt::Done {
                 keep_alive: false,
                 reusable: false,
@@ -2494,7 +2796,9 @@ where
         // 逐跳头、去掉 1xx 上不该出现的 framing 头。
         if let Err(why) = nfrp_common::http_relay::validate_response_framing(&resp) {
             warn!(%peer, proxy = %route.proxy_name, "1xx 响应 framing 不合法，拒绝转发：{why}");
-            visitor_out.write_all(&not_found_response(opts)).await?;
+            visitor_out
+                .write_all(&not_found_response_for(opts, request_version))
+                .await?;
             return Ok(ForwardAttempt::Done {
                 keep_alive: false,
                 reusable: false,
@@ -2639,7 +2943,9 @@ where
             };
         };
         let Some(next_lines) = next_lines else {
-            visitor_out.write_all(&not_found_response(opts)).await?;
+            visitor_out
+                .write_all(&not_found_response_for(opts, request_version))
+                .await?;
             return Ok(ForwardAttempt::Done {
                 keep_alive: false,
                 reusable: false,
@@ -2649,7 +2955,9 @@ where
             Ok(r) => r,
             Err(e) => {
                 warn!(%peer, proxy = %route.proxy_name, "1xx 后的响应头非法，回 404：{e:#}");
-                visitor_out.write_all(&not_found_response(opts)).await?;
+                visitor_out
+                    .write_all(&not_found_response_for(opts, request_version))
+                    .await?;
                 return Ok(ForwardAttempt::Done {
                     keep_alive: false,
                     reusable: false,
@@ -2676,7 +2984,9 @@ where
     // 头会被剥掉，而 framing 判定要看到原始报头。
     if let Err(why) = nfrp_common::http_relay::validate_response_framing(&resp) {
         warn!(%peer, proxy = %route.proxy_name, "响应 framing 不合法，拒绝转发：{why}");
-        visitor_out.write_all(&not_found_response(opts)).await?;
+        visitor_out
+            .write_all(&not_found_response_for(opts, request_version))
+            .await?;
         return Ok(ForwardAttempt::Done {
             keep_alive: false,
             reusable: false,
@@ -2727,9 +3037,7 @@ where
         resp.remove("content-length");
         resp.remove("transfer-encoding");
         for (k, v) in &route.resp_headers {
-            if !v.is_empty() {
-                resp.set(k, v);
-            }
+            resp.set(k, v);
         }
         visitor_out.write_all(&resp.to_bytes()).await?;
         visitor_out.flush().await?;
@@ -2758,11 +3066,18 @@ where
     // Go server 对 HTTP/1.1 用 chunked、对 HTTP/1.0 用关闭连接来定界。
     let decode_gzip = auto_gzip
         && !no_body
+        // Go `transport.go` 的 `hasBody := method != "HEAD" && resp.ContentLength != 0`：
+        // `Content-Length: 0` 走 `!hasBody` 分支，提前返回、**不包 gzipReader**，
+        // 所以 CE/CL 原样保留（官方 `gz-empty` 实测）；
+        // 204/304 的 ContentLength 被 fixLength 归 0，同理不解码。
+        && upstream_body_len != Some(0)
         && resp
             .get("content-encoding")
             .is_some_and(|v| v.trim().eq_ignore_ascii_case("gzip"));
     let response_is_http11 = request_version_at_least_1_1(request_version);
-    let keep_alive;
+    let mut dechunk_http10 = false;
+    let mut chunk_eof_http11 = false;
+    let mut keep_alive;
     if decode_gzip {
         resp.remove("content-encoding");
         resp.remove("content-length");
@@ -2776,6 +3091,21 @@ where
         }
     } else {
         keep_alive = visitor_keep_alive && upstream_framed && !early_response;
+        if !response_is_http11 && upstream_chunked {
+            // Go Transport 把上游 chunked 解块后交给 Go server；HTTP/1.0 访客
+            // 不能写 TE: chunked，只能去掉 TE/CL、用关闭连接定界（官方 h10-chunked）。
+            resp.remove("transfer-encoding");
+            resp.remove("content-length");
+            dechunk_http10 = true;
+            keep_alive = false;
+        }
+        if response_is_http11 && !no_body && !upstream_chunked && upstream_body_len.is_none() {
+            // Go server 对 HTTP/1.1 未知长度响应自动 chunked（HTTP/1.0 才靠关闭定界）；
+            // 官方 meta-noct-stream 实测。
+            resp.set("transfer-encoding", "chunked");
+            chunk_eof_http11 = true;
+            keep_alive = visitor_keep_alive && !early_response;
+        }
     }
 
     // Go server 的 `Connection` 口径：HTTP/1.1 keep-alive 不写；HTTP/1.0
@@ -2785,8 +3115,59 @@ where
         resp.set("Connection", conn);
     }
     for (k, v) in &route.resp_headers {
-        if !v.is_empty() {
-            resp.set(k, v);
+        resp.set(k, v);
+    }
+    // Go server 的 `Date`：上游 / route 自定义头已经带了就保留，否则补当前时间。
+    // 1xx 与 101 分支已提前返回（Go 的 interim 不写 Date）；正常最终响应包括
+    // 204/304、401/404 都有 Date。
+    if resp.get("date").is_none() {
+        resp.set("Date", &http_date_now());
+    }
+
+    // 近似 Go server 的 Content-Type 嗅探：仅当响应没有 CT/CE、不是显式
+    // `Transfer-Encoding: chunked`、不是 auto-gzip 解码（Go 的 gzip 流式路径
+    // 因 flush 计时器竞争通常不 sniff）、且本次请求没有请求体（避免在读
+    // 首字节前与慢上传互相等待）时，预读最多 512 字节。
+    // 其余情况保持原样透传（官方对 chunked / auto-gzip 的 CT 行为本就依赖时序）。
+    let mut sniff_prefix: Vec<u8> = Vec::new();
+    let mut sniffed_remaining: Option<usize> = None;
+    let mut sniffed_eof = false;
+    if !no_body
+        && !decode_gzip
+        && !upstream_chunked
+        // 请求体已转发完（或本来没有）才可以安全预读响应首字节；若请求体还在
+        // 并发转发，预读会阻塞它（POST 的响应头通常在 body 读完后才到，此时
+        // req_body_done 已为 true，官方也会对这类固定长度响应 sniff CT）。
+        && (!req_has_body || req_body_done)
+        && !early_response
+        && resp.get("content-type").is_none()
+        && resp
+            .get("content-encoding")
+            .map(|v| v.trim().is_empty())
+            .unwrap_or(true)
+    {
+        if let Some(n) = upstream_body_len {
+            if n > 0 {
+                let want = n.min(512);
+                sniff_prefix.reserve(want);
+                if up.read_n_into(want, &mut sniff_prefix).await.is_ok() {
+                    resp.set("Content-Type", sniff_content_type(&sniff_prefix));
+                    sniffed_remaining = Some(n - want);
+                } else {
+                    // 读不满：内部缓冲没被消费，交给后面的 relay_body 继续报截断。
+                    sniff_prefix.clear();
+                }
+            }
+        } else {
+            if up.available() == 0 {
+                let _ = up.fill().await;
+            }
+            let take = up.available().min(512);
+            if take > 0 {
+                up.take_into(take, &mut sniff_prefix);
+                resp.set("Content-Type", sniff_content_type(&sniff_prefix));
+            }
+            sniffed_eof = true;
         }
     }
     visitor_out.write_all(&resp.to_bytes()).await?;
@@ -2811,8 +3192,31 @@ where
                 response_is_http11,
             )
             .await?;
+        } else if dechunk_http10 {
+            relay_chunked_decoded(up, visitor_out).await?;
+        } else if chunk_eof_http11 {
+            if !sniff_prefix.is_empty() {
+                let size = format!("{:x}\r\n", sniff_prefix.len());
+                visitor_out.write_all(size.as_bytes()).await?;
+                visitor_out.write_all(&sniff_prefix).await?;
+                visitor_out.write_all(b"\r\n").await?;
+            }
+            relay_until_eof_chunked(up, visitor_out).await?;
         } else if !no_body {
-            relay_body(up, visitor_out, &resp).await?;
+            if !sniff_prefix.is_empty() {
+                visitor_out.write_all(&sniff_prefix).await?;
+                if let Some(remaining) = sniffed_remaining {
+                    if remaining > 0 {
+                        relay_fixed(up, visitor_out, remaining).await?;
+                    }
+                } else if sniffed_eof {
+                    relay_until_eof(up, visitor_out).await?;
+                } else {
+                    relay_body(up, visitor_out, &resp).await?;
+                }
+            } else {
+                relay_body(up, visitor_out, &resp).await?;
+            }
         }
         visitor_out.flush().await?;
         Ok::<(), anyhow::Error>(())
@@ -3598,16 +4002,15 @@ mod tests {
         }
     }
 
-    /// 回归测试：`Transfer-Encoding` 与 `Content-Length` 同时出现必须 400。
-    ///
-    /// 放行的后果是 CL.TE 请求走私：NFrp 按 chunked 解读请求，上游按
-    /// `Content-Length` 解读同一串字节，双方对"请求到哪结束"的认知不一致，
-    /// 攻击者能让本请求的尾巴被上游当成**下一个请求**处理。
+    /// Round 29 回归：`Transfer-Encoding` 与 `Content-Length` 同时出现时，
+    /// 官方 Go 口径是 **TE 覆盖 CL、转发前删掉 CL**（不再是旧 NFRP 的 400）。
+    /// 仍然必须防止 CL.TE 走私：上游只能收到 `Transfer-Encoding: chunked`，
+    /// 不能同时看到 CL。
     #[tokio::test]
-    async fn 同时带_cl_与_te_直接拒绝而不是转发() {
+    async fn 同时带_cl_与_te_按_te_归一化并转发() {
         let registry = Arc::new(Registry::unlimited());
         let client = dummy_client("run-smuggle");
-        let (up_srv, _up_cli) = duplex(64 * 1024);
+        let (up_srv, mut up_cli) = duplex(64 * 1024);
         client.submit_work(crate::pool::WorkItem::new(FrpConn::new(
             Box::pin(up_srv),
             nfrp_common::frp::WireVersion::V1,
@@ -3649,21 +4052,35 @@ mod tests {
         visitor
             .write_all(
                 b"POST / HTTP/1.1\r\nHost: a.example.com\r\n\
-              Content-Length: 6\r\nTransfer-Encoding: chunked\r\n\r\n\
-              0\r\n\r\nGET /admin HTTP/1.1\r\nHost: a.example.com\r\n\r\n",
+              Content-Length: 6\r\nTransfer-Encoding: chunked\r\n\
+              Connection: close\r\n\r\n0\r\n\r\n",
             )
             .await
             .unwrap();
 
-        let mut buf = vec![0u8; 4096];
-        let n = tokio::time::timeout(Duration::from_secs(5), visitor.read(&mut buf))
-            .await
-            .expect("必须立刻回一个应答，不能挂住")
-            .unwrap();
-        let text = String::from_utf8_lossy(&buf[..n]).to_string();
+        let up_req = read_until(&mut up_cli, b"\r\n\r\n", "上游收到 CL+TE 归一化请求").await;
+        let up_text = String::from_utf8_lossy(&up_req).to_ascii_lowercase();
         assert!(
-            text.starts_with("HTTP/1.1 400 Bad Request"),
-            "CL+TE 必须 400，实际：{text}"
+            up_text.contains("\r\ntransfer-encoding: chunked\r\n"),
+            "必须按 TE chunked 转发：{up_text}"
+        );
+        assert!(
+            !up_text.contains("\r\ncontent-length:"),
+            "TE 覆盖 CL：上游不能同时看到 Content-Length：{up_text}"
+        );
+        up_cli
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+            .await
+            .unwrap();
+        let mut buf = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(5), visitor.read_to_end(&mut buf))
+            .await
+            .expect("CL+TE 归一化后应正常收到响应")
+            .unwrap();
+        let text = String::from_utf8_lossy(&buf).to_string();
+        assert!(
+            text.starts_with("HTTP/1.1 200 OK") && text.ends_with("ok"),
+            "CL+TE 应按 chunked 正常 200，实际：{text}"
         );
         let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
     }
@@ -3734,15 +4151,15 @@ mod tests {
             "必须先回 100 Continue，实际：{text}"
         );
 
-        // 上游收到的头里不该再有 expect（否则它还得多等一次）
+        // 官方 Go ReverseProxy 会把 Expect 头继续转发给上游（Round 29 探针）。
         let mut up_buf = vec![0u8; 4096];
         if let Ok(Ok(n)) =
             tokio::time::timeout(Duration::from_secs(2), up_cli.read(&mut up_buf)).await
         {
             let up_text = String::from_utf8_lossy(&up_buf[..n]).to_ascii_lowercase();
             assert!(
-                !up_text.contains("expect:"),
-                "转发给上游前必须摘掉 expect：{up_text}"
+                up_text.contains("expect: 100-continue"),
+                "上游必须能收到 Expect: 100-continue：{up_text}"
             );
         }
         let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
@@ -6420,8 +6837,77 @@ mod tests {
         assert!(joined.expect("转发任务不应 panic").is_ok());
     }
 
-    /// Round 21 extra 回归（语义保持）：请求体被访客提前截断、后端又没有响应时，
-    /// 仍返回原有的客户端错误并关连接，不能因为 poll 到空响应就编造 502。
+    /// Round 29 F4 回归：后端在请求体上传途中回 413 后立刻关闭，重复 30 次
+    /// 都必须把 413 转发给访客，不能偶尔落到「无提前响应」分支回 404。
+    /// 竞态窗口：请求体写失败比 413 响应头可读早一步（官方 Go 稳定 413）。
+    #[tokio::test]
+    async fn 后端提前回_413_并关闭_重复30次不得偶发404() {
+        const ROUNDS: usize = 30;
+        const TOTAL: usize = 1024 * 1024;
+        for round in 0..ROUNDS {
+            let registry = Arc::new(Registry::unlimited());
+            let client = dummy_client(&format!("run-stream-early-413-repeat-{round}"));
+            let (up_srv, mut up_cli) = duplex(64 * 1024);
+            client.submit_work(crate::pool::WorkItem::new(FrpConn::new(
+                Box::pin(up_srv),
+                nfrp_common::frp::WireVersion::V1,
+            )));
+            let (mut visitor, task) =
+                spawn_vhost_http_stream(client, registry, Some(Duration::from_secs(5))).await;
+
+            visitor
+                .write_all(
+                    format!(
+                        "POST /early HTTP/1.1\r\nHost: a.example.com\r\nContent-Length: {TOTAL}\r\n\r\n"
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            let uploader = tokio::spawn(async move {
+                let chunk = vec![b'x'; 64 * 1024];
+                let mut sent = 0usize;
+                while sent < TOTAL {
+                    let n = chunk.len().min(TOTAL - sent);
+                    if visitor.write_all(&chunk[..n]).await.is_err() {
+                        break;
+                    }
+                    sent += n;
+                }
+                visitor
+            });
+
+            read_until(&mut up_cli, b"\r\n\r\n", "上游收到请求头").await;
+            up_cli
+                .write_all(
+                    b"HTTP/1.1 413 Payload Too Large\r\nContent-Type: text/plain\r\n\
+                      Content-Length: 3\r\nConnection: close\r\n\r\nno!",
+                )
+                .await
+                .unwrap();
+            drop(up_cli);
+
+            let mut visitor = tokio::time::timeout(Duration::from_secs(3), uploader)
+                .await
+                .unwrap_or_else(|_| panic!("round {round}: 上传任务超时"))
+                .expect("上传任务不应 panic");
+            let got = read_until(&mut visitor, b"no!", &format!("round {round}: 提前 413")).await;
+            let text = String::from_utf8_lossy(&got);
+            assert!(
+                text.starts_with("HTTP/1.1 413 Payload Too Large"),
+                "round {round}: 提前 413 被吞，实际：{text:?}"
+            );
+            drop(visitor);
+            let joined = tokio::time::timeout(Duration::from_secs(2), task)
+                .await
+                .unwrap_or_else(|_| panic!("round {round}: 转发任务超时"))
+                .expect("转发任务不应 panic");
+            assert!(joined.is_ok(), "round {round}: 转发任务返回错误");
+        }
+    }
+
+    /// Round 21 extra 回归（Round 29 对齐官方）：请求体被访客提前截断、后端
+    /// 又没有响应时，Go ReverseProxy 的 ErrorHandler 回 404（而不是静默关连接）。
     #[tokio::test]
     async fn 请求体提前截断且后端无响应时仍返回客户端错误() {
         let registry = Arc::new(Registry::unlimited());
@@ -6447,26 +6933,22 @@ mod tests {
         let joined = tokio::time::timeout(Duration::from_secs(2), task)
             .await
             .expect("请求体截断后转发任务应及时结束");
-        let err = joined
-            .expect("转发任务不应 panic")
-            .expect_err("没有响应可回时应保留请求体错误，而不是回 502");
-        let text = format!("{err:#}");
+        let joined = joined.expect("转发任务不应 panic");
         assert!(
-            text.contains("提前结束"),
-            "错误应说明请求体提前结束：{text}"
+            joined.is_ok(),
+            "应按官方 ErrorHandler 回 404 后正常结束，而不是 Err 静默关闭：{joined:?}"
         );
 
-        let mut buf = [0u8; 64];
-        let n = tokio::time::timeout(Duration::from_secs(1), visitor.read(&mut buf))
+        let mut buf = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(1), visitor.read_to_end(&mut buf))
             .await
-            .expect("读取访客端不应超时")
-            .unwrap();
-        assert_eq!(
-            n,
-            0,
-            "客户端错误语义下不应编造响应：{:?}",
-            String::from_utf8_lossy(&buf[..n])
+            .expect("读取访客端不应超时");
+        let text = String::from_utf8_lossy(&buf);
+        assert!(
+            text.starts_with("HTTP/1.1 404 Not Found"),
+            "请求体截断且无上游响应应回 404：{text}"
         );
+        assert!(text.contains("找不到对应的 frp 代理"), "{text}");
     }
 
     // -----------------------------------------------------------------------
@@ -7705,5 +8187,405 @@ mod tests {
                 "HEAD/Range 不应自动加 Accept-Encoding：{up}"
             );
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // Round 29：请求 framing 归一化 / Date / CT sniff / HTTP/1.0 / gzip 边界
+    // -----------------------------------------------------------------------
+
+    /// 不经过工作连接、只验证本地 400/501/404 的响应。
+    async fn r29_local_response(request: &[u8]) -> Vec<u8> {
+        let registry = Arc::new(Registry::unlimited());
+        let table = Arc::new(table_with(Vec::new()));
+        let (mut visitor, task) =
+            spawn_vhost_http_with_table(table, registry, Some(Duration::from_secs(5))).await;
+        visitor.write_all(request).await.unwrap();
+        let mut resp = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(3), visitor.read_to_end(&mut resp)).await;
+        drop(visitor);
+        let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+        resp
+    }
+
+    #[test]
+    fn http_date_formatter_matches_rfc1123() {
+        assert_eq!(format_http_date(0), "Thu, 01 Jan 1970 00:00:00 GMT");
+        assert_eq!(
+            format_http_date(978_307_200),
+            "Mon, 01 Jan 2001 00:00:00 GMT"
+        );
+        assert_eq!(
+            format_http_date(1_798_000_000),
+            "Wed, 23 Dec 2026 04:26:40 GMT"
+        );
+    }
+
+    /// Go 1.26 请求 framing 口径：CL+TE 接受并删 CL；相等重复 CL 合并；
+    /// 不等 / 非法 CL 400；HTTP/1.0 忽略 TE；POST 无 body 补 CL0。
+    #[tokio::test]
+    async fn r29_request_framing_cl_te_and_duplicate_cl_normalized() {
+        let ok = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+
+        let (up, resp) = r28_exchange_bytes(
+            b"POST /echo HTTP/1.1\r\nHost: a.example.com\r\nContent-Length: 5\r\n\
+              Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n0\r\n\r\n",
+            ok,
+        )
+        .await;
+        let low = up.to_ascii_lowercase();
+        assert!(
+            low.contains("\r\ntransfer-encoding: chunked\r\n"),
+            "CL+TE 上游应收到 TE chunked：{up}"
+        );
+        assert!(
+            !low.contains("\r\ncontent-length:"),
+            "CL+TE 转发前必须删 CL：{up}"
+        );
+        assert!(resp.starts_with(b"HTTP/1.1 200 OK") && resp.ends_with(b"ok"));
+
+        // 取值相同的重复 CL：合并且只转发一个。
+        let (up, resp) = r28_exchange_bytes(
+            b"POST /echo HTTP/1.1\r\nHost: a.example.com\r\nContent-Length: 5\r\n\
+              Content-Length: 5\r\nConnection: close\r\n\r\nhello",
+            ok,
+        )
+        .await;
+        let low = up.to_ascii_lowercase();
+        assert_eq!(
+            low.matches("\r\ncontent-length:").count(),
+            1,
+            "重复相等 CL 必须合并：{up}"
+        );
+        assert!(low.contains("\r\ncontent-length: 5\r\n"), "{up}");
+        assert!(resp.starts_with(b"HTTP/1.1 200 OK") && resp.ends_with(b"ok"));
+
+        // 不等 CL / 非法 CL / 逗号 CL → Go pre-handler 400（无 Date/CL）。
+        for req in [
+            &b"POST /echo HTTP/1.1\r\nHost: a.example.com\r\nContent-Length: 5\r\nContent-Length: 6\r\nConnection: close\r\n\r\nhello!"[..],
+            &b"POST /echo HTTP/1.1\r\nHost: a.example.com\r\nContent-Length: abc\r\nConnection: close\r\n\r\n"[..],
+            &b"POST /echo HTTP/1.1\r\nHost: a.example.com\r\nContent-Length: 5, 5\r\nConnection: close\r\n\r\nhello"[..],
+            &b"POST /echo HTTP/1.1\r\nHost: a.example.com\r\nContent-Length: -1\r\nConnection: close\r\n\r\n"[..],
+        ] {
+            let r = r29_local_response(req).await;
+            assert_eq!(
+                r,
+                GO_BAD_REQUEST_RESPONSE.to_vec(),
+                "应逐字节回 Go pre-handler 400：{:?}",
+                String::from_utf8_lossy(&r)
+            );
+        }
+
+        // HTTP/1.0 忽略并删除 TE：chunked 头被丢弃，body 按无 body 处理；
+        // POST 无 CL → 上游看到 Content-Length: 0（没错，以 Go Transport 为准）。
+        let (up, resp) = r28_exchange_bytes(
+            b"POST /echo HTTP/1.0\r\nHost: a.example.com\r\nTransfer-Encoding: chunked\r\n\
+              Connection: close\r\n\r\n5\r\nhello\r\n0\r\n\r\n",
+            ok,
+        )
+        .await;
+        let low = up.to_ascii_lowercase();
+        assert!(!low.contains("transfer-encoding:"), "{up}");
+        assert!(low.contains("\r\ncontent-length: 0\r\n"), "{up}");
+        assert!(
+            resp.starts_with(b"HTTP/1.0 200 OK\r\n"),
+            "{:?}",
+            String::from_utf8_lossy(&resp)
+        );
+
+        // HTTP/1.0 + CL+TE：TE 被忽略，CL 保留（5），不按 chunked 解。
+        let (up, resp) = r28_exchange_bytes(
+            b"POST /echo HTTP/1.0\r\nHost: a.example.com\r\nContent-Length: 5\r\n\
+              Transfer-Encoding: chunked\r\nConnection: close\r\n\r\nhello",
+            ok,
+        )
+        .await;
+        let low = up.to_ascii_lowercase();
+        assert!(!low.contains("transfer-encoding:"), "{up}");
+        assert!(low.contains("\r\ncontent-length: 5\r\n"), "{up}");
+        assert!(resp.starts_with(b"HTTP/1.0 200 OK\r\n"));
+
+        // POST 没带 CL/TE：Go Transport 补 Content-Length: 0。
+        let (up, _) = r28_exchange_bytes(
+            b"POST /echo HTTP/1.1\r\nHost: a.example.com\r\nConnection: close\r\n\r\n",
+            ok,
+        )
+        .await;
+        assert!(
+            up.to_ascii_lowercase()
+                .contains("\r\ncontent-length: 0\r\n"),
+            "POST 无 body 应补 CL0：{up}"
+        );
+    }
+
+    /// 请求 TE 非唯一 `chunked` → Go 501；OPTIONS */Expect 的 framing 校验也必须
+    /// 早于 handler，返回 pre-handler 400。
+    #[tokio::test]
+    async fn r29_request_te_strict_501_and_early_framing_validation() {
+        for te in [
+            "identity, chunked",
+            "chunked, gzip",
+            "identity",
+            "gzip",
+            "chunked, chunked",
+        ] {
+            let req = format!(
+                "POST /echo HTTP/1.1\r\nHost: a.example.com\r\nTransfer-Encoding: {te}\r\nConnection: close\r\n\r\n5\r\nhello\r\n0\r\n\r\n"
+            );
+            let r = r29_local_response(req.as_bytes()).await;
+            assert_eq!(
+                r,
+                GO_UNSUPPORTED_TE_RESPONSE.to_vec(),
+                "TE {te:?} 应逐字节回 Go 501：{:?}",
+                String::from_utf8_lossy(&r)
+            );
+        }
+        let r = r29_local_response(
+            b"POST /echo HTTP/1.1\r\nHost: a.example.com\r\nTransfer-Encoding: chunked\r\n\
+              Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n0\r\n\r\n",
+        )
+        .await;
+        assert_eq!(r, GO_UNSUPPORTED_TE_RESPONSE.to_vec());
+
+        // OPTIONS * 也先做 framing 校验（不再 200 CL0 掩盖坏 CL）。
+        let r = r29_local_response(
+            b"OPTIONS * HTTP/1.1\r\nHost: a.example.com\r\nContent-Length: abc\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(r, GO_BAD_REQUEST_RESPONSE.to_vec());
+
+        // Expect + 坏 CL：先 400，不能先发 100 Continue。
+        let r = r29_local_response(
+            b"POST /echo HTTP/1.1\r\nHost: a.example.com\r\nContent-Length: abc\r\n\
+              Expect: 100-continue\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(
+            !r.starts_with(b"HTTP/1.1 100"),
+            "{:?}",
+            String::from_utf8_lossy(&r)
+        );
+        assert_eq!(r, GO_BAD_REQUEST_RESPONSE.to_vec());
+    }
+
+    /// Date：上游已有保留；缺失则补 RFC1123；204/304 也有；pre-handler 错误没有。
+    /// CT sniff：固定长度无 CT 响应按 Go DetectContentType 推断；chunked 不嗅。
+    #[tokio::test]
+    async fn r29_date_and_content_type_sniffing() {
+        let rep = |body: &[u8]| -> Vec<u8> {
+            let mut r = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )
+            .into_bytes();
+            r.extend_from_slice(body);
+            r
+        };
+        let resp_text = |r: Vec<u8>| String::from_utf8_lossy(&r).to_string();
+
+        let (_, r) = r28_exchange_bytes(
+            b"GET /x HTTP/1.1\r\nHost: a.example.com\r\nConnection: close\r\n\r\n",
+            &rep(b"hi"),
+        )
+        .await;
+        let t = resp_text(r);
+        assert!(t.contains("\r\nDate: "), "缺少 Date：{t}");
+        assert!(t.contains(" GMT\r\n"), "Date 不是 RFC1123：{t}");
+        assert!(
+            t.contains("\r\nContent-Type: text/plain; charset=utf-8\r\n"),
+            "{t}"
+        );
+
+        let (_, r) = r28_exchange_bytes(
+            b"GET /x HTTP/1.1\r\nHost: a.example.com\r\nConnection: close\r\n\r\n",
+            &rep(b"<!DOCTYPE html><html><body>hi</body></html>"),
+        )
+        .await;
+        assert!(resp_text(r).contains("\r\nContent-Type: text/html; charset=utf-8\r\n"));
+
+        let (_, r) = r28_exchange_bytes(
+            b"GET /x HTTP/1.1\r\nHost: a.example.com\r\nConnection: close\r\n\r\n",
+            &rep(b"\x00\x01\x02binary"),
+        )
+        .await;
+        assert!(resp_text(r).contains("\r\nContent-Type: application/octet-stream\r\n"));
+
+        // CL0：有 Date，不 sniff CT。
+        let (_, r) = r28_exchange_bytes(
+            b"GET /x HTTP/1.1\r\nHost: a.example.com\r\nConnection: close\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        let t = resp_text(r);
+        assert!(t.contains("\r\nDate: "), "{t}");
+        assert!(!t.to_ascii_lowercase().contains("\r\ncontent-type:"), "{t}");
+
+        // 上游自带 Date：保留且不重复。
+        let (_, r) = r28_exchange_bytes(
+            b"GET /x HTTP/1.1\r\nHost: a.example.com\r\nConnection: close\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nDate: Mon, 01 Jan 2001 00:00:00 GMT\r\nConnection: close\r\n\r\nhi",
+        )
+        .await;
+        let t = resp_text(r).to_ascii_lowercase();
+        assert_eq!(t.matches("\r\ndate:").count(), 1, "{t}");
+        assert!(t.contains("mon, 01 jan 2001 00:00:00 gmt"), "{t}");
+
+        // 显式 chunked（无 CT）不 sniff；仍补 Date。
+        let (_, r) = r28_exchange_bytes(
+            b"GET /x HTTP/1.1\r\nHost: a.example.com\r\nConnection: close\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n0\r\n\r\n",
+        )
+        .await;
+        let t = resp_text(r);
+        assert!(!t.to_ascii_lowercase().contains("\r\ncontent-type:"), "{t}");
+        assert!(t.contains("\r\nDate: "), "{t}");
+
+        // 204/304：有 Date，无 CT/CL；304 还去掉上游 CT。
+        let (_, r) = r28_exchange_bytes(
+            b"GET /x HTTP/1.1\r\nHost: a.example.com\r\nConnection: close\r\n\r\n",
+            b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        let t = resp_text(r);
+        assert!(
+            t.starts_with("HTTP/1.1 204 No Content\r\n") && t.contains("\r\nDate: "),
+            "{t}"
+        );
+        assert!(!t.to_ascii_lowercase().contains("content-type:"), "{t}");
+        let (_, r) = r28_exchange_bytes(
+            b"GET /x HTTP/1.1\r\nHost: a.example.com\r\nConnection: close\r\n\r\n",
+            b"HTTP/1.1 304 Not Modified\r\nContent-Type: text/html\r\nContent-Length: 9\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        let t = resp_text(r);
+        assert!(
+            t.starts_with("HTTP/1.1 304 Not Modified\r\n") && t.contains("\r\nDate: "),
+            "{t}"
+        );
+        assert!(!t.to_ascii_lowercase().contains("content-type:"), "{t}");
+
+        // 生成 404：HTTP/1.1 与 HTTP/1.0 都带 Date，且状态行版本跟请求。
+        let r = r29_local_response(
+            b"GET /x HTTP/1.1\r\nHost: unknown.example.com\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        let t = resp_text(r);
+        assert!(
+            t.starts_with("HTTP/1.1 404 Not Found\r\n") && t.contains("\r\nDate: "),
+            "{t}"
+        );
+        let r = r29_local_response(b"GET /x HTTP/1.0\r\nHost: unknown.example.com\r\n\r\n").await;
+        let t = resp_text(r);
+        assert!(
+            t.starts_with("HTTP/1.0 404 Not Found\r\n") && t.contains("\r\nDate: "),
+            "{t}"
+        );
+    }
+
+    /// HTTP/1.0 访客收到上游 `Transfer-Encoding: chunked`：Go Transport 解块，
+    /// Go server 去掉 TE、用关闭连接定界（官方 h10-chunked 实测）。
+    #[tokio::test]
+    async fn r29_http10_dechunks_upstream_chunked_response() {
+        let (_, resp) = r28_exchange_bytes(
+            b"GET /chunked HTTP/1.0\r\nHost: a.example.com\r\nConnection: close\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n0\r\n\r\n",
+        )
+        .await;
+        let t = String::from_utf8_lossy(&resp).to_string();
+        assert!(t.starts_with("HTTP/1.0 200 OK\r\n"), "{t:?}");
+        assert!(t.contains("\r\nDate: "), "{t:?}");
+        assert!(
+            !t.to_ascii_lowercase().contains("transfer-encoding:"),
+            "{t:?}"
+        );
+        assert!(!t.to_ascii_lowercase().contains("content-length:"), "{t:?}");
+        assert!(!t.to_ascii_lowercase().contains("\r\nconnection:"), "{t:?}");
+        assert!(t.ends_with("\r\n\r\nhello"), "{t:?}");
+    }
+
+    /// F1：请求体 chunked 帧非法（`zz\r\n...`）→ 官方 ReverseProxy 的
+    /// ErrorHandler 回 404；旧 NFRP 直接关连接（0 字节）。
+    #[tokio::test]
+    async fn r29_malformed_chunked_request_body_returns_404() {
+        let registry = Arc::new(Registry::unlimited());
+        let client = dummy_client("run-r29-bad-chunk");
+        let (up_srv, mut up_cli) = duplex(64 * 1024);
+        client.submit_work(crate::pool::WorkItem::new(FrpConn::new(
+            Box::pin(up_srv),
+            nfrp_common::frp::WireVersion::V1,
+        )));
+        let (mut visitor, task) =
+            spawn_vhost_http_stream(client, registry, Some(Duration::from_secs(5))).await;
+        visitor
+            .write_all(
+                b"POST /echo HTTP/1.1\r\nHost: a.example.com\r\nTransfer-Encoding: chunked\r\n\
+                  Connection: close\r\n\r\nzz\r\nhello\r\n0\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let up_req = read_until(&mut up_cli, b"\r\n\r\n", "上游收到 chunked 请求头").await;
+        assert!(
+            String::from_utf8_lossy(&up_req)
+                .to_ascii_lowercase()
+                .contains("\r\ntransfer-encoding: chunked\r\n"),
+            "上游应收到 chunked 请求头"
+        );
+        // 后端暂不响应：请求体 chunk 行解析失败应让 proxy 按 ErrorHandler 回 404。
+        let mut resp = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(3), visitor.read_to_end(&mut resp))
+            .await
+            .expect("malformed chunk 后应立刻回 404，不能挂住");
+        let t = String::from_utf8_lossy(&resp).to_string();
+        assert!(
+            t.starts_with("HTTP/1.1 404 Not Found\r\n"),
+            "应回 404：{t:?}"
+        );
+        assert!(t.contains("找不到对应的 frp 代理"), "{t:?}");
+        let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+    }
+
+    /// gzip 边界（Round 29 audit）：CL0 的 CE:gzip 不解码（Go hasBody=false），
+    /// 204/304 的 CE:gzip 保留；空 Accept-Encoding 头会保留原空值并另加 gzip。
+    #[tokio::test]
+    async fn r29_gzip_edge_cases_match_go() {
+        // CL0 + CE gzip：不 wrap gzipReader，CE/CL 原样。
+        let (_, r) = r28_exchange_bytes(
+            b"GET /x HTTP/1.1\r\nHost: a.example.com\r\nConnection: close\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        let t = String::from_utf8_lossy(&r).to_ascii_lowercase();
+        assert!(t.contains("content-encoding: gzip\r\n"), "{t}");
+        assert!(t.contains("content-length: 0\r\n"), "{t}");
+        assert!(!t.contains("transfer-encoding:"), "{t}");
+
+        // 204/304 + CE gzip：no_body，CE 保留、CL/TE 被抑制。
+        let (_, r) = r28_exchange_bytes(
+            b"GET /x HTTP/1.1\r\nHost: a.example.com\r\nConnection: close\r\n\r\n",
+            b"HTTP/1.1 204 No Content\r\nContent-Encoding: gzip\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(String::from_utf8_lossy(&r)
+            .to_ascii_lowercase()
+            .contains("content-encoding: gzip\r\n"));
+
+        // 空 Accept-Encoding: 时官方上游看到原来的空头 + 新加的 gzip。
+        let gz = r28_hex(R28_GZIP_HELLO);
+        let mut reply = b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 31\r\n\
+            Connection: close\r\n\r\n"
+            .to_vec();
+        reply.extend_from_slice(&gz);
+        let (up, _) = r28_exchange_bytes(
+            b"GET /gzip HTTP/1.1\r\nHost: a.example.com\r\nAccept-Encoding:\r\nConnection: close\r\n\r\n",
+            &reply,
+        )
+        .await;
+        let low = up.to_ascii_lowercase();
+        assert_eq!(
+            low.matches("\r\naccept-encoding:").count(),
+            2,
+            "空 AE 应保留并另加 gzip：{up}"
+        );
+        assert!(low.contains("\r\naccept-encoding: \r\n"), "{up}");
+        assert!(low.contains("\r\naccept-encoding: gzip\r\n"), "{up}");
     }
 }

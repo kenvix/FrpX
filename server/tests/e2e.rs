@@ -5678,6 +5678,53 @@ async fn http_sys_post_keepalive_survives_complete_chunked_body() {
     assert_eq!(String::from_utf8_lossy(&body2), "pong:POST:/c2:world");
 }
 
+/// Round 29（r28-remote-protocol parity）：HTTP.sys 桥不能再把任意请求的
+/// Transfer-Encoding 统一改写成 `chunked` —— 非唯一 `chunked` 的 TE 形态
+/// （`identity, chunked` / `chunked, gzip` / 两个 TE 头）必须和 raw 路径一样
+/// 由 handle_http 的 Go 口径校验回 501。
+#[cfg(target_os = "windows")]
+#[tokio::test]
+async fn http_sys_unsupported_transfer_encoding_matches_official_501() {
+    let local = http_sys_chunked_echo_backend().await;
+    let vhost_port = free_port();
+    let mut cfg = base_cfg();
+    cfg.vhost_http_port = Some(vhost_port);
+    cfg.http_sys = http_sys_cfg_with_prefix(&format!("http://127.0.0.1:{vhost_port}/"));
+    let port = start_server(cfg).await;
+    let (mut conn, run_id) = login(port, TOKEN, "web").await;
+    let resp = register_proxy(
+        &mut conn,
+        NewProxy {
+            proxy_name: "site".into(),
+            proxy_type: "http".into(),
+            custom_domains: vec!["demo.example.com".into()],
+            ..Default::default()
+        },
+    )
+    .await;
+    assert!(resp.error.is_empty(), "http 注册失败：{}", resp.error);
+    spawn_provider(conn, port, run_id, local);
+
+    for te in ["identity, chunked", "chunked, gzip"] {
+        let mut s = TcpStream::connect(("127.0.0.1", vhost_port)).await.unwrap();
+        let req = format!(
+            "POST /te HTTP/1.1\r\nHost: demo.example.com\r\nTransfer-Encoding: {te}\r\n\
+             Connection: close\r\n\r\n5\r\nhello\r\n0\r\n\r\n"
+        );
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut raw = Vec::new();
+        tokio::time::timeout(Duration::from_secs(3), s.read_to_end(&mut raw))
+            .await
+            .unwrap_or_else(|_| panic!("TE {te:?} 响应超时"))
+            .unwrap();
+        let text = String::from_utf8_lossy(&raw);
+        assert!(
+            text.starts_with("HTTP/1.1 501"),
+            "Transfer-Encoding: {te} 应与 raw/官方一致返回 501：{text}"
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Round 28：HTTP.sys WS / HTTP Upgrade 传输的**数据面**（不只是登录）
 //

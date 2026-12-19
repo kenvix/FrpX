@@ -581,6 +581,14 @@ pub fn canonical_wire_name(user: &str, name: &str) -> String {
 enum RelayPhase {
     Reading,
     Writing,
+    /// 一块数据已全部交给 writer，但还没 `poll_flush` 完。
+    ///
+    /// `poll_write` 返回 `Ok(n)` **不等于**字节已经交给 socket：
+    /// `tokio-rustls::TlsStream`（BufWriter 语义）可以收下整块 128 KiB，
+    /// 却把末尾 12–64 KiB 密文留在 rustls 的内部发送缓冲里，等下一位
+    /// write/flush 才写出去；`ProxyStream` 的压缩器也会把未满块的残余
+    /// 留在内部。必须先 flush 成功，才能回去等下一块 / 等对端 EOF。
+    Flushing,
     ShuttingDown,
     Finished,
 }
@@ -684,11 +692,22 @@ where
                         dir.written += n;
                         if dir.written == dir.filled {
                             dir.copied += dir.filled as u64;
-                            dir.phase = RelayPhase::Reading;
+                            // 不能直接回 `Reading`：见 `RelayPhase::Flushing`。
+                            dir.phase = RelayPhase::Flushing;
                         }
                     }
                 }
             }
+            RelayPhase::Flushing => match Pin::new(&mut *writer).poll_flush(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => {
+                    tracing::debug!(target: "nfrp::relay", direction = name, copied = dir.copied, "relay flush failed: {e}");
+                    dir.buf = None;
+                    dir.phase = RelayPhase::Finished;
+                    return Poll::Ready(Err(e));
+                }
+                Poll::Ready(Ok(())) => dir.phase = RelayPhase::Reading,
+            },
             RelayPhase::ShuttingDown => match Pin::new(&mut *writer).poll_shutdown(cx) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Err(e)) => {
@@ -731,6 +750,17 @@ const RELAY_ERROR_DRAIN_GRACE: std::time::Duration = std::time::Duration::from_m
 /// 另一个，而是给它 [`RELAY_ERROR_DRAIN_GRACE`] 把已就绪 / 在途的响应送完；
 /// 两边都正常 EOF 时仍保持半关闭（各自 `shutdown` 写端）并等另一方向自然
 /// 结束。
+///
+/// # 为什么每写完一块就 `poll_flush`
+///
+/// 有些 `AsyncWrite` 是缓冲写：`tokio-rustls::TlsStream::poll_write` 可以把
+/// 128 KiB 全部收下并返回 `Ok(128 KiB)`，同时把末尾 12–64 KiB 密文留在
+/// rustls 的内部发送缓冲里；`ProxyStream` 的压缩器也会把未满块的尾部留下。
+/// 旧状态机写完一块就回 `Reading`，而对端 HTTP keep-alive 不会再 EOF，
+/// `relay_between` 末尾那次 flush 就永远等不到 —— 尾部卡在本端，1 MiB 响应
+/// 在约 1020 KiB 处停住（Round 29：Windows `tcpMux=false` 实测 7/10 超时，
+/// `tcpMux=true` 15/15 正常，因为 yamux 自己的写泵会持续 flush）。
+/// 因此 `Writing` 写满后先进入 `Flushing`，`poll_flush` 成功才算这一块送完。
 ///
 /// # 为什么不再 `tokio::io::split`
 ///
@@ -908,12 +938,12 @@ where
 
     let r = relay_bidirectional_epoll(a, b).await;
 
-    // 收尾必须 flush 两端。
+    // 收尾再 flush 两端（兜底）。
     //
-    // 数据面可能被 ProxyStream 包了一层（压缩/加密），而那一层是
-    // **有缓冲的**：尾部几十字节会留在它的内部缓存里。copy_bidirectional
-    // 在 EOF 后只会 shutdown，不保证 flush 调用方——实测表现就是
-    // “大多数时候对、偶尔少一截”（约 20% 失败）。
+    // 稳态下 `poll_relay_direction` 每写完一块就已经 flush 过（见
+    // [`RelayPhase::Flushing`]），这里保留一次收尾作为防御：数据面可能被
+    // ProxyStream 包了一层（压缩/加密），而那一层是**有缓冲的**；不是所有
+    // `AsyncWrite::poll_shutdown` 实现都保证替调用方 flush。
     //
     // 这里抛弃错误：链路已经断开时 flush 失败是正常的，
     // 不能因为“尾部刷不出去”就把整次转发判成失败。
@@ -1543,5 +1573,169 @@ mod tests {
             elapsed >= Duration::from_millis(200) && elapsed < Duration::from_secs(2),
             "宽限期应先等约 250 ms 再返回（实际 {elapsed:?}）"
         );
+    }
+
+    /// Round 29 回归：`relay_between` 每写完一块都必须 `poll_flush`，不能把
+    /// “已报告写完、实际还留在发送缓冲里”的尾部拖到双向都 EOF 之后。
+    ///
+    /// `tokio-rustls` 的 `TlsStream` 与 `ProxyStream` 都是 BufWriter 语义：
+    /// `poll_write` 可以收下全部字节并返回 `Ok(n)`，但最后一段（Windows 实测
+    /// 12–64 KiB）仍留在内部缓冲里，要等下一次 write/flush 才真正交给 socket。
+    /// 旧状态机写完一块就直接回 `Reading`；对端是 HTTP keep-alive（还会发
+    /// 下一条请求、不 EOF）时，`relay_between` 末尾那次 flush 永远等不到，
+    /// 尾部便一直卡在本端 —— 1 MiB 响应在约 1020 KiB 处停住。
+    ///
+    /// 这里的 [`TailBuffered`] 精确模拟该语义：`poll_write` 总是立刻返回
+    /// `Ok(buf.len())`，但把最后 `keep_tail` 字节留在内部，只有 `poll_flush`
+    /// 才真的写给内层。双向各写 1 MiB 且两端都保持连接（不 shutdown），
+    /// 修复前双方 `read_exact` 都会等到超时。
+    struct TailBuffered<S> {
+        inner: S,
+        keep_tail: usize,
+        pending: Vec<u8>,
+        pos: usize,
+    }
+
+    impl<S: AsyncWrite + Unpin> TailBuffered<S> {
+        fn new(inner: S, keep_tail: usize) -> Self {
+            Self {
+                inner,
+                keep_tail,
+                pending: Vec::new(),
+                pos: 0,
+            }
+        }
+
+        /// 把 `pending` 里除末尾 `keep_tail` 字节外的部分尽量写给内层。
+        fn drain(&mut self, cx: &mut Context<'_>, keep_tail: usize) -> Poll<std::io::Result<()>> {
+            loop {
+                let end = self.pending.len().saturating_sub(keep_tail);
+                if self.pos >= end {
+                    if self.pos == self.pending.len() {
+                        self.pending.clear();
+                        self.pos = 0;
+                    }
+                    return Poll::Ready(Ok(()));
+                }
+                match Pin::new(&mut self.inner).poll_write(cx, &self.pending[self.pos..end]) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                    Poll::Ready(Ok(0)) => {
+                        return Poll::Ready(Err(std::io::Error::from(
+                            std::io::ErrorKind::WriteZero,
+                        )));
+                    }
+                    Poll::Ready(Ok(n)) => self.pos += n,
+                }
+            }
+        }
+    }
+
+    impl<S: AsyncRead + Unpin> AsyncRead for TailBuffered<S> {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.get_mut().inner).poll_read(cx, buf)
+        }
+    }
+
+    impl<S: AsyncWrite + Unpin> AsyncWrite for TailBuffered<S> {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            let this = self.get_mut();
+            this.pending.extend_from_slice(buf);
+            // 与 tokio-rustls 相同：先把能送出去的送了，剩下的留在内部，
+            // 仍对调用方报告“这一整块都收下了”。
+            match this.drain(cx, this.keep_tail) {
+                Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+                Poll::Pending | Poll::Ready(Ok(())) => Poll::Ready(Ok(buf.len())),
+            }
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            let this = self.get_mut();
+            match this.drain(cx, 0) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Ok(())) => {}
+            }
+            Pin::new(&mut this.inner).poll_flush(cx)
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            let this = self.get_mut();
+            match this.drain(cx, 0) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Ok(())) => {}
+            }
+            Pin::new(&mut this.inner).poll_shutdown(cx)
+        }
+    }
+
+    #[tokio::test]
+    async fn relay_between_每块写完即flush_不能等双向_eof_才送尾部() {
+        use std::time::Duration;
+        use tokio::io::{duplex, AsyncReadExt, AsyncWriteExt};
+
+        const TOTAL: usize = 1024 * 1024;
+        const TAIL: usize = 48 * 1024;
+
+        // 两端同时各写 1 MiB：a→b 写向 relay_b 的缓冲，b→a 写向 relay_a 的缓冲。
+        // 两个方向都要覆盖（客户端下行写 TLS、服务端上行写 TLS）。
+        let payload_a: Vec<u8> = (0..TOTAL).map(|i| (i % 251) as u8).collect();
+        let payload_b: Vec<u8> = (0..TOTAL).map(|i| ((i * 7 + 3) % 251) as u8).collect();
+
+        let (client, relay_a_io) = duplex(128 * 1024);
+        let (relay_b_io, backend) = duplex(128 * 1024);
+        let mut relay_a = TailBuffered::new(relay_a_io, TAIL);
+        let mut relay_b = TailBuffered::new(relay_b_io, TAIL);
+        let relay = tokio::spawn(async move { relay_between(&mut relay_a, &mut relay_b).await });
+
+        let client_expect = payload_b.clone();
+        let backend_expect = payload_a.clone();
+        let exchange = async move {
+            let (mut client_read, mut client_write) = tokio::io::split(client);
+            let (mut backend_read, mut backend_write) = tokio::io::split(backend);
+            let client_writer = tokio::spawn(async move {
+                client_write.write_all(&payload_a).await.unwrap();
+                // 不 shutdown：模拟 keep-alive 访客/后端，连接还活着。
+                client_write
+            });
+            let backend_writer = tokio::spawn(async move {
+                backend_write.write_all(&payload_b).await.unwrap();
+                backend_write
+            });
+            // 注意 `read_exact` 的长度取切片 len：`Vec::with_capacity` 的 len 是 0。
+            let mut got_by_client = vec![0u8; TOTAL];
+            let mut got_by_backend = vec![0u8; TOTAL];
+            let (client_got, backend_got) = tokio::join!(
+                client_read.read_exact(&mut got_by_client),
+                backend_read.read_exact(&mut got_by_backend),
+            );
+            client_got.unwrap();
+            backend_got.unwrap();
+            let _hold_client = client_writer.await.unwrap();
+            let _hold_backend = backend_writer.await.unwrap();
+            (got_by_client, got_by_backend)
+        };
+        let (got_by_client, got_by_backend) =
+            tokio::time::timeout(Duration::from_secs(10), exchange)
+                .await
+                .expect(
+                    "双向各 1 MiB 在 keep-alive（不 EOF）下超时：尾部还留在内部发送缓冲，\
+                     写完一块后没有 flush",
+                );
+        assert_eq!(got_by_client, client_expect, "b→a 方向尾部丢失或被改写");
+        assert_eq!(got_by_backend, backend_expect, "a→b 方向尾部丢失或被改写");
+
+        // 两端都不 EOF 是本次场景的核心；收尾时显式取消中继任务，别让它泄漏。
+        relay.abort();
+        let _ = relay.await;
     }
 }

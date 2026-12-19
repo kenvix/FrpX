@@ -302,7 +302,10 @@ pub struct ClientNLinkConfig {
     /// 留空 = 只声明、不启用任何一项（"仅协商不启用"）。
     #[serde(default)]
     pub features: Vec<String>,
-    /// 批量申请工作连接的条数（0 = 关闭）。开启后服务端一次要 N 条。
+    /// 批量申请工作连接的条数（0 = 用服务端默认 / 不主动指定）。
+    ///
+    /// 值 > 0 时随 preamble 的 `TAG_BATCH_WORK_CONN` 发给服务端；最终生效值
+    /// 为 `min(本值, 服务端 batch_work_conn)`，服务端配置为 0 时关闭批量。
     #[serde(default)]
     pub batch_work_conn: usize,
     /// 断线后用同一个 connection id 续传（需要服务端也开启）。
@@ -323,7 +326,12 @@ pub struct ClientNLinkConfig {
     /// 网络切换时自动迁移 QUIC 连接（只对 `quic = true` 生效）。
     #[serde(default)]
     pub quic_migrate: bool,
-    /// 端口敲门的共享密钥（客户端作为敲门方时用）。
+    /// 端口敲门的共享密钥。非空且 `enable = true` 时，客户端会周期性向
+    /// 所有显式配置了 `remotePort` 的 TCP 代理端口发送 33 字节敲门序列
+    /// （`build_knock`）；自动分配端口的 TCP 代理暂不支持。
+    ///
+    /// 敲门序列绑定发送方来源 IP；只有当访客与 frpc 共享服务端看到的源
+    /// 地址（同机 / 同 NAT 出口）时，代敲才会同时放行访客。
     #[serde(default)]
     pub knock_secret: String,
 }
@@ -442,6 +450,26 @@ pub fn parse_features(names: &[String]) -> (Caps, Vec<String>) {
     (Caps(bits & ALL_CAPS), unknown)
 }
 
+/// 计算一次连接实际生效的批量工作连接条数。
+///
+/// * `server_cap == 0`：服务端关闭批量（即使客户端请求了也返回 0）；
+/// * `requested == None`：旧客户端 / 新客户端未填写 → 使用服务端配置
+///   （保持 0.7.11 及更早版本的既有行为）；
+/// * `requested == Some(0)`：客户端 0 = 服务端默认，同样回退到 `server_cap`；
+/// * 其余：`min(客户端请求, 服务端上限)`，服务端配置始终是硬上限。
+///
+/// 客户端请求值来自 preamble 的 [`frame::TAG_BATCH_WORK_CONN`]，服务端
+/// 上限来自 `[nlink] batch_work_conn`。
+pub fn effective_batch_work_conn(server_cap: usize, requested: Option<usize>) -> usize {
+    if server_cap == 0 {
+        return 0;
+    }
+    match requested {
+        None | Some(0) => server_cap,
+        Some(n) => n.min(server_cap),
+    }
+}
+
 /// preamble 的固定标志位（preamble 里的 `flags` 字节，`u8`）。
 pub const FLAG_ENABLED: u8 = 1 << 0;
 pub const FLAG_RESUME: u8 = 1 << 1;
@@ -539,5 +567,22 @@ mod tests {
         } else {
             assert!(!compiled_caps().any());
         }
+    }
+
+    #[test]
+    fn 批量工作连接条数协商_服务端始终是硬上限() {
+        // 旧客户端 / 未填写：沿用服务端配置，行为与之前一致。
+        assert_eq!(effective_batch_work_conn(16, None), 16);
+        // 客户端 0 = 服务端默认。
+        assert_eq!(effective_batch_work_conn(16, Some(0)), 16);
+        // 客户端请求低于服务端上限 → 客户端值生效。
+        assert_eq!(effective_batch_work_conn(16, Some(2)), 2);
+        // 客户端请求高于服务端上限 → 服务端配置封顶。
+        assert_eq!(effective_batch_work_conn(2, Some(8)), 2);
+        // 服务端配置 0 = 关闭批量（即便客户端请求了）。
+        assert_eq!(effective_batch_work_conn(0, Some(8)), 0);
+        assert_eq!(effective_batch_work_conn(0, None), 0);
+        // 客户端请求 1 也合法（相当于退回逐条）。
+        assert_eq!(effective_batch_work_conn(16, Some(1)), 1);
     }
 }

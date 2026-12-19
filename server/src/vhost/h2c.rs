@@ -343,6 +343,16 @@ async fn serve_stream(
         .uri
         .authority()
         .map(|a| a.as_str().to_string())
+        // 官方 Go h2 server：`:authority` 缺失但带 `Host:` 头时仍按 Host 路由
+        // （Round 29 官方探针：无 :authority + Host: demo.example.com → 200）。
+        // `:authority` 存在时以它为准，与 Go 的 req.Host 一致。
+        .or_else(|| {
+            parts
+                .headers
+                .get("host")
+                .and_then(|v| v.to_str().ok())
+                .map(|h| h.trim().to_string())
+        })
         .unwrap_or_default();
     let path = parts
         .uri
@@ -686,8 +696,10 @@ fn reset_error(result: Result<h2::Reason, h2::Error>) -> anyhow::Error {
 ///
 /// 客户端重置单条流（连接还在）时，handler 可能正无限等上游响应头（
 /// `vhostHTTPTimeout=None` 时永远等）；若只靠连接结束的 JoinSet abort，这条流
-/// 仍会挂到上游超时。`SendResponse::poll_reset` 只能在 `send_response` 之前用；
-/// 1xx 已发后不再监听（此时再等最终响应头，通常马上到）。
+/// 仍会挂到上游超时。`SendResponse::poll_reset` 在 `send_response` 之前一直可用
+/// —— 包括已发送 1xx 之后：h2 的 `send_informational_headers` 不改变 stream 状态，
+/// 仍处于 AwaitingHeaders，必须继续监听 RST（否则「103 后卡住 + 客户端 RST」会
+/// 让 handler 继续等上游最终响应头）。发完最终响应头后改用 `SendStream::poll_reset`。
 async fn read_response_head_or_reset(
     io: &mut HttpIo<ReadHalf<DuplexStream>>,
     respond: &mut SendResponse<Bytes>,
@@ -743,13 +755,10 @@ async fn pump_response(
     respond: &mut SendResponse<Bytes>,
     is_head: bool,
 ) -> Result<()> {
-    let mut watch_reset = true;
     loop {
-        let head = if watch_reset {
-            read_response_head_or_reset(&mut io, respond).await
-        } else {
-            io.read_head().await
-        };
+        // 每次等响应头（含 1xx 之后的下一份）都同时监听 RST_STREAM；1xx 不改变
+        // SendResponse 的 AwaitingHeaders 状态，poll_reset 仍然合法。
+        let head = read_response_head_or_reset(&mut io, respond).await;
         let Some(lines) = head.context("读取 handler 响应头失败")? else {
             bail!("handler 未返回响应即关闭连接");
         };
@@ -764,7 +773,6 @@ async fn pump_response(
             respond
                 .send_informational(resp)
                 .with_context(|| format!("发送 h2 {code} 信息响应失败"))?;
-            watch_reset = false;
             continue;
         }
         if code == 101 {
@@ -1047,13 +1055,8 @@ async fn serve_tunnel_stream(
 
     // 读响应头；1xx 继续，直到最终响应。
     let mut io = HttpIo::new(read_half);
-    let mut watch_reset = true;
     let (code, head_parts) = loop {
-        let head = if watch_reset {
-            read_response_head_or_reset(&mut io, &mut respond).await
-        } else {
-            io.read_head().await
-        };
+        let head = read_response_head_or_reset(&mut io, &mut respond).await;
         let Some(lines) = head.context("读取 tunnel 响应头失败")? else {
             bail!("handler 未返回 tunnel 响应即关闭");
         };
@@ -1065,7 +1068,6 @@ async fn serve_tunnel_stream(
         if (100..200).contains(&code) && code != 101 {
             let resp = build_h2_response(&hp, code, true, false)?;
             respond.send_informational(resp)?;
-            watch_reset = false;
             continue;
         }
         break (code, hp);
@@ -1946,5 +1948,135 @@ mod tests {
         let _ = tokio::time::timeout(Duration::from_secs(2), task)
             .await
             .expect("h2c 连接任务未退出");
+    }
+
+    /// 回归（r29 F5）：后端先发 103 Early Hints 后卡住，客户端此时对单条流发
+    /// RST_STREAM；响应泵必须继续用 `SendResponse::poll_reset` 监听（1xx 不改变
+    /// h2 stream 状态），取消等上游最终响应头的 handler，不能等到整条连接关闭
+    /// 或 `vhostHTTPTimeout=None` 永久挂住。
+    #[tokio::test]
+    async fn h2c_rst_after_103_still_cancels_handler_waiting_upstream() {
+        let registry = Arc::new(Registry::unlimited());
+        let client = dummy_client("run-h2c-103-rst");
+        let (up_srv, mut up_cli) = duplex(64 * 1024);
+        client.submit_work(WorkItem::new(FrpConn::new(
+            Box::pin(up_srv),
+            WireVersion::V1,
+        )));
+        let table = Arc::new(table_with(vec![route_of(
+            &client,
+            "web",
+            "a.example.com",
+            &["/"],
+        )]));
+        let (visitor, task) = spawn_h2c_server(table, registry, None).await;
+        let (mut send_req, conn) = h2::client::handshake(visitor).await.expect("h2 握手");
+        let conn_task = tokio::spawn(async move {
+            let _ = conn.await;
+        });
+
+        let upstream = tokio::spawn(async move {
+            let _ = read_until(&mut up_cli, b"\r\n\r\n", "上游收到请求头").await;
+            // 先发 103，然后故意不给最终响应头。
+            up_cli
+                .write_all(b"HTTP/1.1 103 Early Hints\r\nLink: </style.css>; rel=preload\r\n\r\n")
+                .await
+                .unwrap();
+            let mut buf = [0u8; 64];
+            tokio::time::timeout(Duration::from_secs(2), up_cli.read(&mut buf)).await
+        });
+
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("http://a.example.com/wait")
+            .body(())
+            .unwrap();
+        let (resp_fut, mut send) = send_req.send_request(req, true).unwrap();
+        let mut resp_fut = Box::pin(resp_fut);
+
+        // 等客户端确实收到 103（1xx 之后才发 RST，正是 F5 的窗口）。
+        let info = tokio::time::timeout(
+            Duration::from_secs(5),
+            std::future::poll_fn(|cx| resp_fut.as_mut().get_mut().poll_informational(cx)),
+        )
+        .await
+        .expect("等待 103 信息响应超时")
+        .expect("103 响应未到达")
+        .expect("103 信息响应失败");
+        assert_eq!(info.status().as_u16(), 103, "应收到 103 Early Hints");
+
+        // 连接保持打开，只重置这一条流。
+        send.send_reset(h2::Reason::CANCEL);
+        drop(resp_fut);
+
+        let eof = tokio::time::timeout(Duration::from_millis(800), upstream)
+            .await
+            .expect("103 后 RST_STREAM，800ms 内上游仍未被关闭（handler 未被取消）")
+            .expect("上游任务 panic");
+        assert_upstream_closed(eof, "103 后 RST_STREAM");
+
+        conn_task.abort();
+        let _ = conn_task.await;
+        drop(send);
+        drop(send_req);
+        let _ = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("h2c 连接任务未退出");
+    }
+
+    /// 回归（r29 F7）：请求没有 `:authority`、只带 `Host: demo.example.com` 时，
+    /// 按官方 Go h2 server 的行为用 Host 兜底路由（官方 200；旧实现回 404）。
+    #[tokio::test]
+    async fn h2c_host_header_fallback_when_authority_absent() {
+        let registry = Arc::new(Registry::unlimited());
+        let client = dummy_client("run-h2c-host-fallback");
+        let (up_srv, mut up_cli) = duplex(64 * 1024);
+        client.submit_work(WorkItem::new(FrpConn::new(
+            Box::pin(up_srv),
+            WireVersion::V1,
+        )));
+        let table = Arc::new(table_with(vec![route_of(
+            &client,
+            "web",
+            "demo.example.com",
+            &["/"],
+        )]));
+        let (visitor, task) = spawn_h2c_server(table, registry, Some(Duration::from_secs(5))).await;
+        let (mut send_req, conn) = h2::client::handshake(visitor).await.expect("h2 握手");
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+
+        let upstream = tokio::spawn(async move {
+            let got = read_until(&mut up_cli, b"\r\n\r\n", "上游收到 Host 兜底请求").await;
+            let text = String::from_utf8_lossy(&got).to_ascii_lowercase();
+            assert!(text.contains("host: demo.example.com"), "{text}");
+            up_cli
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                .await
+                .unwrap();
+        });
+
+        // 相对 URI：h2 client 不会生成 :authority，只发 Host 头。
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/")
+            .header("host", "demo.example.com")
+            .body(())
+            .unwrap();
+        let (resp_fut, _send) = send_req.send_request(req, true).unwrap();
+        let resp = tokio::time::timeout(Duration::from_secs(5), resp_fut)
+            .await
+            .expect("等待 h2 响应超时")
+            .expect("h2 响应失败");
+        assert_eq!(
+            resp.status(),
+            StatusCode::OK,
+            "无 :authority 时应按 Host 头路由（官方 200）"
+        );
+        let (body, _) = read_h2_body(resp.into_body()).await;
+        assert_eq!(body, b"ok");
+        upstream.await.expect("上游任务 panic");
+        let _ = tokio::time::timeout(Duration::from_secs(3), task).await;
     }
 }

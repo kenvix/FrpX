@@ -206,3 +206,16 @@ opt-level = 3
 
 [profile.release.package.snap]
 opt-level = 3
+
+# ---------------------------------------------------------------------------
+# Vendored patch: rustls 0.23.49 (see third_party/rustls/NFRP-PATCH.md)
+# ---------------------------------------------------------------------------
+# Official frpc (v0.72.1) sends the xtcp QUIC SNI as `raddr.String()` =
+# "IP:port" (e.g. "172.20.53.2:58660"). RFC 6066 forbids that form, so
+# upstream rustls rejects the ClientHello with
+# `ServerNameMustContainOneHostName`; Go's crypto/tls (official frps/provider)
+# accepts it. The local copy ignores an invalid SNI exactly like an IP-literal
+# SNI (no certificate verification depends on it). Everything else is
+# byte-for-byte upstream 0.23.49.
+[patch.crates-io]
+rustls = { path = "third_party/rustls" }

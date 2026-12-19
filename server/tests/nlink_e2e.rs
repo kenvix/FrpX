@@ -32,10 +32,10 @@ use nfrp_common::{
     },
     nlink::{
         frame::{
-            FrameKind, Preamble, TAG_COUNT, TAG_DETAIL, TAG_IDENTITY, TAG_OK, TAG_RESUME_TOKEN,
-            TAG_SESSION, TAG_TRACE_ID,
+            FrameKind, Preamble, TAG_BATCH_WORK_CONN, TAG_COUNT, TAG_DETAIL, TAG_IDENTITY, TAG_OK,
+            TAG_RESUME_TOKEN, TAG_SESSION, TAG_TRACE_ID,
         },
-        knock::{build_knock, KnockRule},
+        knock::{build_knock, send_knock_once, KnockRule},
         parse_features,
         policy::{
             classify, decide_direct, matrix_gaps, probe_plan, ttl_ladder, DirectContext,
@@ -233,12 +233,26 @@ fn stcp_proxy(name: &str) -> NewProxy {
 /// 同时理解老的 `ReqWorkConn` 与 NLink 的 `BatchReq` —— 后者是
 /// `nlink_批量工作连接_一条帧换_n_条连接` 要验的东西。
 fn spawn_provider(
+    conn: FrpConn,
+    port: u16,
+    run_id: String,
+    local: SocketAddr,
+    identity: Option<String>,
+    batches: Arc<AtomicUsize>,
+) {
+    spawn_provider_inner(conn, port, run_id, local, identity, batches, None);
+}
+
+/// 同 [`spawn_provider`]，但当 `batch_counts` 为 `Some` 时把每个 `BatchReq`
+/// 携带的条数记下来（用于验证客户端请求值与服务端上限的协商结果）。
+fn spawn_provider_inner(
     mut conn: FrpConn,
     port: u16,
     run_id: String,
     local: SocketAddr,
     identity: Option<String>,
     batches: Arc<AtomicUsize>,
+    batch_counts: Option<Arc<Mutex<Vec<usize>>>>,
 ) {
     tokio::spawn(async move {
         loop {
@@ -263,6 +277,9 @@ fn spawn_provider(
                 ConnEvent::NLink(f) if f.kind == FrameKind::BatchReq => {
                     let n = f.tlvs.get_u32(TAG_COUNT).unwrap_or(1).clamp(1, 64) as usize;
                     batches.fetch_add(1, Ordering::Relaxed);
+                    if let Some(counts) = &batch_counts {
+                        counts.lock().unwrap_or_else(|e| e.into_inner()).push(n);
+                    }
                     for _ in 0..n {
                         let run = run_id.clone();
                         let id = identity.clone();
@@ -744,6 +761,77 @@ async fn nlink_批量工作连接_一条帧换_n_条连接() {
         batches.load(Ordering::Relaxed) > 0,
         "至少应当出现一次 BatchReq（批量能力没生效）"
     );
+}
+
+/// 新客户端在 preamble 里请求批量条数时，服务端取
+/// `min(客户端请求, 服务端 batch_work_conn)`；旧客户端不带该 TLV 的兼容
+/// 路径由上面 `nlink_批量工作连接_一条帧换_n_条连接` 覆盖。
+#[tokio::test]
+async fn nlink_批量工作连接_按客户端请求与服务端上限取小() {
+    for (server_cap, requested) in [(16usize, 2u32), (2usize, 8u32)] {
+        let echo = echo_service().await;
+        let remote = free_port();
+        let mut cfg = nlink_cfg(&["batch-work-conn"]);
+        cfg.nlink.batch_work_conn = server_cap;
+        let (port, _registry) = start_server(cfg).await;
+
+        let mut pre = preamble(&["batch-work-conn"]);
+        pre.tlvs
+            .push(TAG_BATCH_WORK_CONN, requested.to_be_bytes().to_vec());
+        let (mut conn, run_id, caps) = login_with_preamble(port, "batch-negotiated", Some(pre))
+            .await
+            .expect("登录");
+        assert!(caps.contains(CAP_BATCH_WORK));
+        let resp = register_proxy(&mut conn, tcp_proxy("batch-negotiated", remote, echo)).await;
+        assert!(resp.error.is_empty(), "{}", resp.error);
+
+        let batches = Arc::new(AtomicUsize::new(0));
+        let counts = Arc::new(Mutex::new(Vec::<usize>::new()));
+        spawn_provider_inner(
+            conn,
+            port,
+            run_id,
+            echo,
+            None,
+            batches.clone(),
+            Some(counts.clone()),
+        );
+
+        let mut handles = Vec::new();
+        for i in 0..24u8 {
+            handles.push(tokio::spawn(async move {
+                let addr: SocketAddr = format!("127.0.0.1:{remote}").parse().unwrap();
+                let payload = format!("neg-{i}");
+                assert_eq!(
+                    roundtrip(addr, payload.as_bytes()).await,
+                    payload.as_bytes()
+                );
+            }));
+        }
+        for h in handles {
+            tokio::time::timeout(Duration::from_secs(20), h)
+                .await
+                .expect("超时")
+                .expect("任务失败");
+        }
+        let counts = counts.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        assert!(
+            !counts.is_empty(),
+            "server_cap={server_cap}, requested={requested}: 未观察到 BatchReq"
+        );
+        assert!(
+            counts
+                .iter()
+                .all(|&n| n <= requested as usize && n <= server_cap),
+            "server_cap={server_cap}, requested={requested}: BatchReq 条数超过协商值：{counts:?}"
+        );
+        assert!(
+            counts
+                .iter()
+                .any(|&n| n == (requested as usize).min(server_cap)),
+            "server_cap={server_cap}, requested={requested}: 未出现 min(请求,上限) 条 BatchReq：{counts:?}"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2178,6 +2266,56 @@ async fn nlink_端口敲门_不敲门连不上敲门后能连() {
     // 放行窗口内：正常业务连接能通。
     let got = roundtrip(target, b"after-knock").await;
     assert_eq!(got, b"after-knock", "敲门放行后应当能正常转发");
+}
+
+/// 客户端内置敲门器（`client/src/nlink.rs`）使用的 `send_knock_once` 必须
+/// 能真正通过服务端的同一套 KnockRule + `try_knock` 数据面闸门。
+#[tokio::test]
+async fn nlink_send_knock_once_能放行服务端端口() {
+    let echo = echo_service().await;
+    let remote = free_port();
+    let secret = "knock-secret-send-helper";
+
+    let mut cfg = nlink_cfg(&["port-knock"]);
+    cfg.nlink.knock = vec![KnockRule {
+        port: remote,
+        secret: secret.into(),
+        window: 10,
+    }];
+    let (port, _registry) = start_server(cfg).await;
+
+    let (mut conn, run_id, _caps) =
+        login_with_preamble(port, "knock-helper-user", Some(preamble(&["port-knock"])))
+            .await
+            .expect("登录");
+    let resp = register_proxy(&mut conn, tcp_proxy("knock-helper", remote, echo)).await;
+    assert!(resp.error.is_empty(), "{}", resp.error);
+    spawn_provider(
+        conn,
+        port,
+        run_id,
+        echo,
+        None,
+        Arc::new(AtomicUsize::new(0)),
+    );
+
+    let target: SocketAddr = format!("127.0.0.1:{remote}").parse().unwrap();
+    // 未敲门时连接会被闸门当成敲门探测并静默关闭。
+    let mut s = TcpStream::connect(target).await.expect("连接端口");
+    let _ = s.write_all(b"hello").await;
+    let mut buf = [0u8; 16];
+    let n = tokio::time::timeout(Duration::from_secs(3), s.read(&mut buf))
+        .await
+        .expect("读取超时")
+        .unwrap_or(0);
+    assert_eq!(n, 0, "未敲门的连接不应拿到业务回显");
+
+    send_knock_once(target, secret, Duration::from_secs(2))
+        .await
+        .expect("send_knock_once 应成功写入敲门序列");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let got = roundtrip(target, b"after-helper-knock").await;
+    assert_eq!(got, b"after-helper-knock");
 }
 
 // ---------------------------------------------------------------------------

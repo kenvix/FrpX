@@ -188,9 +188,7 @@ where
         // 官方 v0.72.1 的 HTTP vhost 同时接受 HTTP/1.1 与明文 HTTP/2（h2c prior
         // knowledge）；嗅探 preface 后再分到 `h2c` 或原来的 `handle_http`。
         VhostKind::Http => handle_http_or_h2c(visitor, peer, table, port, opts, registry).await,
-        VhostKind::TcpMux => {
-            handle_tcpmux(visitor, peer, table, opts.tcpmux_passthrough, registry).await
-        }
+        VhostKind::TcpMux => handle_tcpmux(visitor, peer, table, opts, registry).await,
     }
 }
 #[cfg(test)]

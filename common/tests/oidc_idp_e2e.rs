@@ -468,6 +468,37 @@ async fn discovery_缺_jwks_uri_要报错() {
     );
 }
 
+/// 对齐 go-oidc `NewProvider`：discovery 文档的 `issuer` 必须存在且与配置值
+/// **精确匹配**（尾部斜杠也算差异）；不符 / 缺失都不能继续用该文档的 jwks_uri。
+#[tokio::test]
+async fn discovery_issuer_必须精确匹配配置值() {
+    let (base, _h) = spawn_json_server(vec![(
+        "/.well-known/openid-configuration".to_string(),
+        r#"{"issuer":"https://other.example","jwks_uri":"https://other.example/jwks"}"#.to_string(),
+    )])
+    .await;
+    let v = OidcVerifier::new(cfg_for(&base, "")).expect("构造验证器");
+    let err = v
+        .refresh()
+        .await
+        .expect_err("discovery issuer 与配置不符时必须拒绝");
+    let msg = format!("{err:#}");
+    assert!(msg.contains("issuer"), "{msg}");
+    assert!(msg.contains("other.example"), "{msg}");
+
+    let (base, _h) = spawn_json_server(vec![(
+        "/.well-known/openid-configuration".to_string(),
+        r#"{"jwks_uri":"https://other.example/jwks"}"#.to_string(),
+    )])
+    .await;
+    let v = OidcVerifier::new(cfg_for(&base, "")).expect("构造验证器");
+    let err = v
+        .refresh()
+        .await
+        .expect_err("discovery 文档缺 issuer 时必须拒绝");
+    assert!(format!("{err:#}").contains("issuer"), "{err:#}");
+}
+
 /// ★ 安全：`jwks_uri` 是明文 http 时，**默认配置必须拒绝**（M9 修复的回归门）。
 ///
 /// 这条不能漏：JWKS 是公钥，走明文被中间人替换就等于认证被完全绕过。
@@ -714,9 +745,14 @@ async fn 非字符串_sub_不能登录也不能作为后续凭证() {
         ("object", "\"sub\":{\"name\":\"alice\"},"),
     ] {
         let tok = sign_access_token(&key, &issuer, "nfrp-test", sub_field, now + 3600);
+        // Round 29 对齐 go-oidc：`IDToken.Subject` 是 string，非字符串会让
+        // `Verify` 在 JSON 解码阶段直接失败（不再先验签成功、到取 subject 才拒）。
+        let err = v
+            .verify_token(&tok)
+            .expect_err("go-oidc 语义下非字符串 sub 应在 Verify 内被拒");
         assert!(
-            v.verify_token(&tok).is_ok(),
-            "{label}: 其他 claims/签名仍应通过"
+            err.to_string().contains("sub") && err.to_string().contains("不是字符串"),
+            "{label}: 错误应指出 sub 不是字符串：{err}"
         );
         let run_id = format!("run-{label}");
         let err = login_error(&auth, &tok, now as i64, &run_id);

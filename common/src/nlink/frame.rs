@@ -72,6 +72,13 @@ pub const TAG_RESUME_TOKEN: u16 = TAG_BASE + 21;
 /// 时，服务端会换一个随机 id 并在这里告知，客户端据此更新下一次 preamble
 /// 使用的 connection id。旧客户端不认这个 tag，直接忽略。
 pub const TAG_SESSION: u16 = TAG_BASE + 23;
+/// preamble 里客户端请求的批量工作连接条数（u32 大端）。
+///
+/// 仅当双方协商 [`CAP_BATCH_WORK`](crate::nlink::CAP_BATCH_WORK) 时读取；
+/// 旧客户端（0.7.11 及更早）不带此 TLV，服务端按自己的
+/// `batch_work_conn` 配置处理。最终条数 = min(客户端请求, 服务端配置上限)，
+/// 服务端配置 0 表示关闭批量；客户端值 0 / 缺省等价于“用服务端默认”。
+pub const TAG_BATCH_WORK_CONN: u16 = TAG_BASE + 24;
 /// `ResumeCommit` 的无歧义名单载荷（v2）：TLV 值是长度前缀的名字列表。
 ///
 /// 只有双方协商了 [`CAP_RESUME_COMMIT_V2`](crate::nlink::CAP_RESUME_COMMIT_V2)，
@@ -1177,6 +1184,32 @@ mod tests {
         assert!(got.wants_resume());
         assert_eq!(got.tlvs.get(TAG_TRACE_ID).unwrap().len(), 16);
         assert_eq!(raw.len(), PREAMBLE_FIXED + 22);
+    }
+
+    #[test]
+    fn preamble_批量请求_tlv_往返() {
+        let sid = crate::nlink::ConnectionId::random();
+        let mut p = Preamble::new(crate::nlink::Caps(crate::nlink::CAP_BATCH_WORK), sid);
+        p.tlvs.push(
+            crate::nlink::frame::TAG_BATCH_WORK_CONN,
+            6u32.to_be_bytes().to_vec(),
+        );
+        let raw = p.encode();
+        let got = Preamble::decode_after_magic(&raw[8..]).unwrap();
+        assert_eq!(
+            got.tlvs.get_u32(crate::nlink::frame::TAG_BATCH_WORK_CONN),
+            Some(6)
+        );
+        // 旧客户端不带该 TLV 时仍然能正常解析（None 由服务端回退到默认值）。
+        let old = Preamble::new(crate::nlink::Caps::EMPTY, sid);
+        let old_raw = old.encode();
+        let old_got = Preamble::decode_after_magic(&old_raw[8..]).unwrap();
+        assert_eq!(
+            old_got
+                .tlvs
+                .get_u32(crate::nlink::frame::TAG_BATCH_WORK_CONN),
+            None
+        );
     }
 
     #[test]

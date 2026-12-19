@@ -111,6 +111,12 @@ const SEC_HEADERS: &[(&str, &str)] = &[
     ),
 ];
 
+/// 默认（未配置 `assetsDir`）时的内嵌 favicon：16×16 ICO（1 个 PNG 图块，
+/// 132 字节）。官方内嵌 dist 的 favicon 在默认配置下 `/favicon.ico` 回
+/// 200 `image/x-icon`；NFRP 没有前端 dist，用这个合法的小图标占位，避免
+/// 默认面板 favicon 404。
+const FALLBACK_FAVICON_ICO_B64: &str = "AAABAAEAEBAAAAAAIABuAAAAFgAAAIlQTkcNChoKAAAADUlIRFIAAAAQAAAAEAgGAAAAH/P/YQAAADVJREFUeJxjVNHU/89AAWCiRDNVDGBBF7h97QIKP3I5qvyZZgPquoBp1ACGUQMYGBiHfmYCAE7DCBc1GWttAAAAAElFTkSuQmCC";
+
 /// 面板能同时处理的连接数上限。
 ///
 /// 面板是个"低频管理界面"，不是业务数据面 —— 正常使用下并发个位数就够。
@@ -240,7 +246,7 @@ pub async fn run_with_tls(
                             .await
                             {
                                 Ok(Ok(tls_stream)) => {
-                                    handle(
+                                    handle_with_disconnect(
                                         tls_stream,
                                         peer,
                                         registry,
@@ -256,7 +262,16 @@ pub async fn run_with_tls(
                             }
                         }
                         None => {
-                            handle(stream, peer, registry, auth, cfg, is_tls, loopback_only).await
+                            handle_with_disconnect(
+                                stream,
+                                peer,
+                                registry,
+                                auth,
+                                cfg,
+                                is_tls,
+                                loopback_only,
+                            )
+                            .await
                         }
                     };
                     if let Err(e) = result {
@@ -273,6 +288,41 @@ pub async fn run_with_tls(
 }
 
 pub(crate) async fn handle<S>(
+    stream: S,
+    peer: SocketAddr,
+    registry: Arc<Registry>,
+    auth: DashboardAuth,
+    cfg: Arc<ServerConfig>,
+    tls: bool,
+    loopback_only: bool,
+) -> anyhow::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    handle_inner(stream, peer, registry, auth, cfg, tls, loopback_only, false).await
+}
+
+/// 与 [`handle`] 相同，但在 raw TCP / TLS 连接上监听客户端断开并取消
+/// pprof 的长等待（`pprof_http::reply_watching_disconnect`）。HTTP.sys 的
+/// visitor 在请求体读完后 poll_read 立即返回 0，不能这样监听，继续用
+/// [`handle`]（pprof 内部仍有 300s 上限 + 16 并发长等待闸门）。
+pub(crate) async fn handle_with_disconnect<S>(
+    stream: S,
+    peer: SocketAddr,
+    registry: Arc<Registry>,
+    auth: DashboardAuth,
+    cfg: Arc<ServerConfig>,
+    tls: bool,
+    loopback_only: bool,
+) -> anyhow::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    handle_inner(stream, peer, registry, auth, cfg, tls, loopback_only, true).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_inner<S>(
     mut stream: S,
     peer: SocketAddr,
     registry: Arc<Registry>,
@@ -280,6 +330,7 @@ pub(crate) async fn handle<S>(
     cfg: Arc<ServerConfig>,
     tls: bool,
     loopback_only: bool,
+    watch_disconnect: bool,
 ) -> anyhow::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -394,7 +445,23 @@ where
     // 都不方便带 Basic Auth，而放行它泄露的信息量为零（只回一个 "ok"）。
     // 早先它排在鉴权后面，于是探针永远拿到 401 —— 容器会被反复重启。
     // 注意：`/metrics` 不在此列，它含业务信息，Prometheus 可以配 basic_auth 抓。
-    if path == HEALTHZ_PATH || path == "/healthz" {
+    // 官方 webServer 的 `/healthz`：handler 只 `WriteHeader(200)`，任何方法都
+    // 回 200 空 body（官方真实探测；POST 也是 200）。NFRP 的 `/api/healthz`
+    // 是扩展别名，保留 `ok\n` 给既有探针/测试。
+    if path == "/healthz" {
+        send(
+            &mut stream,
+            200,
+            "text/plain; charset=utf-8",
+            b"",
+            SEC_HEADERS,
+            head_only,
+        )
+        .await?;
+        debug!(%peer, "健康检查");
+        return Ok(());
+    }
+    if path == HEALTHZ_PATH {
         if method != "GET" && method != "HEAD" {
             send(
                 &mut stream,
@@ -444,10 +511,18 @@ where
             .await?;
             return Ok(());
         }
-        if let Some(reply) =
+        let reply = if watch_disconnect {
+            nfrp_common::pprof_http::reply_watching_disconnect(
+                nfrp_common::pprof_http::PprofScope::WebServer,
+                &req,
+                &mut stream,
+            )
+            .await
+        } else {
             nfrp_common::pprof_http::reply(nfrp_common::pprof_http::PprofScope::WebServer, &req)
                 .await
-        {
+        };
+        if let Some(reply) = reply {
             return send_pprof(&mut stream, reply, head_only).await;
         }
         // `/debug/pprof`（无尾斜杠）：官方 `PathPrefix("/debug/pprof/")` 不匹配
@@ -515,6 +590,14 @@ where
         }
     }
 
+    // 路由层（`api_v2::route_official` / `route`）按 Go `URL.Path` 语义对路径
+    // 做一次 percent-decode。CSRF 判定必须用**同一个解码后的路径**，否则
+    // `DELETE /api/%70roxies`（解码后是 `/api/proxies`，官方路由照常处理）
+    // 会绕过下面「DELETE /api/proxies 必须过 CSRF」的闸门（r29 F6）。
+    // 只对判定/错误信封用 decoded；传给 api_v2 的仍是原始 path（它自己解一次，
+    // 避免 `%2570` 这类双重解码改变官方 URL.Path 语义）。
+    let decoded_path = nfrp_common::http1::percent_decode_path(path);
+
     // ---- CSRF 防线：所有 POST（v1 与 v2）在**任何 dispatch 之前**统一校验 ----
     //
     // Round 23 finding #1：Basic Auth 不是 CSRF 防线。浏览器会把缓存的 Basic
@@ -541,10 +624,10 @@ where
     // `DELETE /api/proxies`（官方 v1 的“清离线代理”）是唯一非 POST 的写接口，
     // 同样必须过这一关；其它 DELETE（如 v2 的 405 路径）保持原语义，
     // 由 `api_v2::route` 自己回统一信封。
-    if method == "POST" || (method == "DELETE" && path == "/api/proxies") {
+    if method == "POST" || (method == "DELETE" && decoded_path == "/api/proxies") {
         if let Err(reason) = csrf_check(&req, scheme) {
             debug!(%peer, %path, reason, "面板拒绝了未通过 CSRF 校验的写请求");
-            let (code, ctype, body) = csrf_forbidden_response(path, &reason);
+            let (code, ctype, body) = csrf_forbidden_response(&decoded_path, &reason);
             send(
                 &mut stream,
                 code,
@@ -586,10 +669,17 @@ where
     //   `POST /api/proxies/add|remove`、`POST /api/clients/kick` 等 NFRP
     //   既有路由在 `route_official` 里返回 None，仍走下面的老分支。
     if let Some(resp) = api_v2::route_official(&registry, &cfg, method, path, query) {
+        // 官方 405（MethodNotAllowedHandler）是空 body 且没有 Content-Type；
+        // 其它 v1 响应仍是 JSON。
+        let ctype = if resp.body.is_empty() {
+            ""
+        } else {
+            "application/json; charset=utf-8"
+        };
         send(
             &mut stream,
             resp.status,
-            "application/json; charset=utf-8",
+            ctype,
             resp.body.as_bytes(),
             SEC_HEADERS,
             head_only,
@@ -604,7 +694,7 @@ where
     // 否则 `DELETE /api/v2/clients` 会先撞上这道总闸、拿到一段纯文本 405，
     // 而调用方（都按信封解析）看到的是"响应体解析不了"—— 版本化 API 的
     // 错误格式必须是**全路径一致**的，不能一半信封一半纯文本。
-    if !matches!(method, "GET" | "HEAD" | "POST") && !path.starts_with(api_v2::PREFIX) {
+    if !matches!(method, "GET" | "HEAD" | "POST") && !decoded_path.starts_with(api_v2::PREFIX) {
         send(
             &mut stream,
             405,
@@ -625,10 +715,17 @@ where
     //   路径表参与；而 `route` 对非 `/api/v2/` 的路径返回 `None`，
     //   v1 那些老路径一个字节都不会被碰到。
     if let Some(resp) = api_v2::route(&registry, &cfg, method, path, query, body).await {
+        // 官方未知 `/api/v2/*` 是纯文本 404（`404 page not found\n`）；
+        // NFRP 自己的 v2 路由仍回 JSON 信封。
+        let ctype = if resp.body.starts_with('{') || resp.body.starts_with('[') {
+            "application/json; charset=utf-8"
+        } else {
+            "text/plain; charset=utf-8"
+        };
         send(
             &mut stream,
             resp.status,
-            "application/json; charset=utf-8",
+            ctype,
             resp.body.as_bytes(),
             SEC_HEADERS,
             head_only,
@@ -1164,7 +1261,8 @@ static SEC_HEADERS_WITH_ALLOW: [(&str, &str); SEC_HEADERS.len() + 1] = concat_he
 /// 401 用：`WWW-Authenticate` + 安全头。
 const fn concat_headers_auth() -> [(&'static str, &'static str); SEC_HEADERS.len() + 1] {
     let mut out = [("", ""); SEC_HEADERS.len() + 1];
-    out[0] = ("WWW-Authenticate", "Basic realm=\"nfrp\"");
+    // 官方 `pkg/util/net/http.go` 的 NewHTTPAuthMiddleware：realm="Restricted"。
+    out[0] = ("WWW-Authenticate", "Basic realm=\"Restricted\"");
     let mut i = 0;
     while i < SEC_HEADERS.len() {
         out[i + 1] = SEC_HEADERS[i];
@@ -1217,13 +1315,16 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let reason = http1::reason(code);
-    let mut out = format!(
-        "HTTP/1.1 {code} {reason}\r\n\
-         Content-Type: {content_type}\r\n\
-         Content-Length: {}\r\n\
-         Connection: close\r\n",
+    // `content_type == ""` ⇒ 不发 Content-Type（官方 405 空 body 没有
+    // Content-Type；保持与 Go net/http 的 405 帧一致）。
+    let mut out = format!("HTTP/1.1 {code} {reason}\r\n");
+    if !content_type.is_empty() {
+        out.push_str(&format!("Content-Type: {content_type}\r\n"));
+    }
+    out.push_str(&format!(
+        "Content-Length: {}\r\nConnection: close\r\n",
         body.len()
-    );
+    ));
     for (k, v) in extra {
         out.push_str(&format!("{k}: {v}\r\n"));
     }
@@ -1555,6 +1656,15 @@ where
     if path == "/favicon.ico" {
         if let Some((body, ctype)) = load_asset(assets_dir, "favicon.ico") {
             return send(stream, 200, ctype, &body, SEC_HEADERS, head_only).await;
+        }
+        // 没配 assetsDir 时官方用的是内嵌前端 dist（自带 favicon）；NFRP
+        // 用内嵌小图标回 200，而不是 404。配了 assetsDir 则严格按目录内容
+        // （缺 favicon 就 404，同官方 http.Dir）。
+        if assets_dir.trim().is_empty() {
+            use base64::{engine::general_purpose::STANDARD, Engine as _};
+            if let Ok(body) = STANDARD.decode(FALLBACK_FAVICON_ICO_B64) {
+                return send(stream, 200, "image/x-icon", &body, SEC_HEADERS, head_only).await;
+            }
         }
         return send_static_not_found(stream, head_only).await;
     }
@@ -1933,7 +2043,8 @@ mod tests {
             );
         }
 
-        // 对照：真正的 `/healthz` 仍然免鉴权回 200 `ok`。
+        // 对照：真正的 `/healthz` 仍然免鉴权回 200；官方 handler 只写状态码，
+        // 所以 body 为空（NFRP 的 `/api/healthz` 扩展仍回 `ok\n`）。
         let resp = raw_dashboard(
             Arc::new(Registry::unlimited()),
             b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n".to_vec(),
@@ -1943,7 +2054,10 @@ mod tests {
             resp.starts_with("HTTP/1.1 200"),
             "真正的 /healthz 必须保持免鉴权可用：{resp}"
         );
-        assert!(resp.ends_with("ok\n"), "真正的 /healthz 必须回 ok：{resp}");
+        assert!(
+            resp.ends_with("\r\n\r\n"),
+            "官方 /healthz 应是 200 空 body：{resp}"
+        );
     }
 
     async fn http_get(addr: SocketAddr, path: &str, auth: Option<(&str, &str)>) -> String {
@@ -3518,7 +3632,16 @@ mod tests {
                 let auth = auth.clone();
                 let cfg = cfg.clone();
                 tokio::spawn(async move {
-                    let _ = handle(stream, peer, registry, auth, cfg, false, loopback_only).await;
+                    let _ = handle_with_disconnect(
+                        stream,
+                        peer,
+                        registry,
+                        auth,
+                        cfg,
+                        false,
+                        loopback_only,
+                    )
+                    .await;
                 });
             }
         });
@@ -3909,6 +4032,15 @@ mod tests {
         assert!(http_req(addr2, "GET", "/static/app.js", Some(("u", "p")))
             .await
             .starts_with("HTTP/1.1 404"));
+        // 未配 assetsDir：官方内嵌 dist 有 favicon（200 image/x-icon）；NFRP
+        // 用内嵌小图标对齐，而不是 404。
+        let resp = http_req(addr2, "GET", "/favicon.ico", Some(("u", "p"))).await;
+        assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+        assert!(
+            resp.to_ascii_lowercase()
+                .contains("content-type: image/x-icon"),
+            "{resp}"
+        );
 
         // 配了空目录：官方回目录列表（不是回退到内嵌面板）。
         let empty = tmp_assets("home-empty");
@@ -4113,6 +4245,78 @@ mod tests {
         );
     }
 
+    /// r29 F8/low：官方管理 API 的 HEAD / 405 帧，以及 `/healthz` 空 body。
+    #[tokio::test]
+    async fn official_api_head_405_and_healthz_match_official_framing() {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        let cred = STANDARD.encode("u:p");
+        let reg = Arc::new(Registry::unlimited());
+
+        // 官方 gorilla/mux `Methods("GET")`：HEAD 不是 GET ⇒ 405；POST/PUT 也是
+        // 405。官方 405 是空 body、无 Content-Type（不是 NFRP 之前 JSON 信封）。
+        for (method, path) in [
+            ("HEAD", "/api/serverinfo"),
+            ("POST", "/api/serverinfo"),
+            ("PUT", "/api/serverinfo"),
+            ("GET", "/api/proxies"),
+        ] {
+            let raw = format!(
+                "{method} {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Basic {cred}\r\n\
+                 Content-Length: 0\r\n\r\n"
+            );
+            let resp = raw_dashboard(reg.clone(), raw.into_bytes()).await;
+            assert!(resp.starts_with("HTTP/1.1 405"), "{method} {path}: {resp}");
+            let (head, body) = resp.split_once("\r\n\r\n").expect("头尾分隔");
+            assert!(body.is_empty(), "{method} {path} 405 body 必须为空：{resp}");
+            assert!(
+                !head.to_ascii_lowercase().contains("content-type:"),
+                "官方 405 没有 Content-Type：{head}"
+            );
+        }
+
+        // 官方未知 `/api/v2/*`：404 纯文本（不是 NFRP JSON 信封）。
+        let raw = format!(
+            "GET /api/v2/nope HTTP/1.1\r\nHost: localhost\r\nAuthorization: Basic {cred}\r\n\r\n"
+        );
+        let resp = raw_dashboard(reg.clone(), raw.into_bytes()).await;
+        assert!(resp.starts_with("HTTP/1.1 404"), "{resp}");
+        assert!(
+            resp.ends_with("404 page not found\n"),
+            "未知 v2 路径应回官方纯文本 404：{resp}"
+        );
+        assert!(
+            resp.to_ascii_lowercase()
+                .contains("content-type: text/plain"),
+            "{resp}"
+        );
+
+        // 官方 `/healthz`：任何方法都是 200 空 body。
+        for method in ["GET", "HEAD", "POST"] {
+            let raw = format!(
+                "{method} /healthz HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n"
+            );
+            let resp = raw_dashboard(reg.clone(), raw.into_bytes()).await;
+            assert!(
+                resp.starts_with("HTTP/1.1 200"),
+                "{method} /healthz: {resp}"
+            );
+            assert!(
+                resp.ends_with("\r\n\r\n"),
+                "{method} /healthz 应是空 body：{resp}"
+            );
+        }
+        // NFRP 的 `/api/healthz` 扩展保持 `ok\n`（既有探针/测试约定）。
+        let resp = raw_dashboard(
+            reg.clone(),
+            b"GET /api/healthz HTTP/1.1\r\nHost: localhost\r\n\r\n".to_vec(),
+        )
+        .await;
+        assert!(
+            resp.starts_with("HTTP/1.1 200") && resp.ends_with("ok\n"),
+            "{resp}"
+        );
+    }
+
     /// PT-05：所有响应都要带安全头。
     #[tokio::test]
     async fn security_headers_on_every_response() {
@@ -4152,7 +4356,7 @@ mod tests {
         assert!(resp.starts_with("HTTP/1.1 401"), "{resp}");
         assert!(
             resp.to_ascii_lowercase()
-                .contains("www-authenticate: basic realm=\"nfrp\""),
+                .contains("www-authenticate: basic realm=\"restricted\""),
             "401 必须带 WWW-Authenticate：{resp}"
         );
         // 同时也要有安全头
@@ -4191,7 +4395,7 @@ mod tests {
     /// pprof 注册在根 router ⇒ **匿名、任意方法、不走 CSRF**；
     /// `/debug/pprof/` 200 Go 索引、`/debug/pprof` 404、cmdline/symbol 200、
     /// 6 个命名 profile 200（默认二进制 protobuf / `debug=1` legacy 文本）、
-    /// 未知名字 404 `Unknown profile`、trace 诚实 501。
+    /// 未知名字 404 `Unknown profile`、trace 返回合法的 Go 1.26 合成 trace。
     #[tokio::test]
     async fn pprof_official_route_matrix_is_anonymous_any_method() {
         let (addr, _h) = spawn_dashboard_cfg(ServerConfig {
@@ -4324,14 +4528,64 @@ mod tests {
             );
         }
 
-        // trace：Rust 没有 Go execution trace ⇒ 诚实 501；秒数参数照常解析。
-        let r = http_req(addr, "GET", "/debug/pprof/trace?seconds=1", None).await;
-        assert!(r.starts_with("HTTP/1.1 501"), "{r}");
-        assert!(r.contains("not supported"), "{r}");
+        // trace：Rust 没有 Go runtime，但返回结构合法、go tool trace 能打开的
+        // Go 1.26 trace v2（一个合成 goroutine + 明确标 synthetic 的 task/region）。
+        let r = http_req(addr, "GET", "/debug/pprof/trace?seconds=0.05", None).await;
+        assert!(r.starts_with("HTTP/1.1 200"), "{r}");
+        assert!(
+            r.to_ascii_lowercase()
+                .contains("content-type: application/octet-stream"),
+            "{r}"
+        );
+        assert!(
+            r.to_ascii_lowercase()
+                .contains("content-disposition: attachment; filename=\"trace\""),
+            "{r}"
+        );
+        let body = r.split("\r\n\r\n").nth(1).unwrap_or("");
+        assert!(body.starts_with("go 1.26 trace"), "{r:?}");
 
         // 带 Basic 凭据也照常（匿名与 Basic 都放行，官方如此）。
         let r = http_req(addr, "GET", "/debug/pprof/", Some(("u", "p"))).await;
         assert!(r.starts_with("HTTP/1.1 200"), "{r}");
+    }
+
+    /// r29 F1：客户端断开后 pprof 的 30s 等待必须立即取消，释放 128 连接闸门。
+    ///
+    /// 旧行为：128 个匿名 `heap?seconds=30` 请求各睡 30 秒（不感知断开），
+    /// 共享连接闸门被占满；断开后再发 `/api/healthz` 会连不上/收不到响应。
+    /// 现在 raw TCP 的 `reply_watching_disconnect` 在读到 EOF 时取消等待并回
+    /// 499，任务立刻结束、permit 归还。
+    #[tokio::test]
+    async fn disconnected_pprof_requests_release_the_connection_gate() {
+        let (addr, h) = spawn_dashboard_cfg(ServerConfig {
+            pprof_enable: true,
+            ..Default::default()
+        })
+        .await;
+        let mut clients = Vec::new();
+        for _ in 0..MAX_DASHBOARD_CONNS {
+            let mut s = TcpStream::connect(addr).await.expect("连面板");
+            s.write_all(
+                b"GET /debug/pprof/heap?seconds=30 HTTP/1.1\r\nHost: localhost\r\n\
+                  Connection: close\r\n\r\n",
+            )
+            .await
+            .expect("写请求");
+            clients.push(s);
+        }
+        // 让 128 个请求都进入 pprof 的 30s 等待（此时闸门应已占满）。
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        // 客户端全部断开：没有取消感知时，闸门要等 30 秒才释放。
+        drop(clients);
+        let resp = tokio::time::timeout(
+            std::time::Duration::from_secs(4),
+            http_req(addr, "GET", "/api/healthz", None),
+        )
+        .await
+        .expect("断开后连接闸门没有及时释放");
+        assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+        h.abort();
     }
 
     /// Windows 没有 perf signal/`ucontext_t`：官方在 Windows 上也返回 200 +
@@ -4522,6 +4776,40 @@ mod tests {
         )
         .await;
         assert!(resp.starts_with("HTTP/1.1 403"), "{resp}");
+
+        // r29 F6：`DELETE /api/%70roxies` 会被 api_v2 按 Go URL.Path 解码为
+        // `/api/proxies` 并执行；CSRF 判定必须用同一份解码路径，否则带同源
+        // Origin 但缺 CSRF 头的编码请求会绕过闸门（旧实现 raw path !=
+        // "/api/proxies"）。
+        let encoded_delete = |extra: &str| {
+            format!(
+                "DELETE /api/%70roxies?status=offline HTTP/1.1\r\nHost: localhost\r\n\
+                 Authorization: Basic {cred}\r\n{extra}\r\n"
+            )
+        };
+        let resp = raw_dashboard(reg.clone(), encoded_delete("").into_bytes()).await;
+        assert!(
+            resp.starts_with("HTTP/1.1 200"),
+            "无浏览器元数据的编码 DELETE 应放行：{resp}"
+        );
+        let resp = raw_dashboard(
+            reg.clone(),
+            encoded_delete("Origin: http://localhost\r\n").into_bytes(),
+        )
+        .await;
+        assert!(
+            resp.starts_with("HTTP/1.1 403"),
+            "编码 DELETE + 同源 Origin 但无 CSRF 必须 403：{resp}"
+        );
+        let resp = raw_dashboard(
+            reg.clone(),
+            encoded_delete(&format!("{csrf}Origin: http://localhost\r\n")).into_bytes(),
+        )
+        .await;
+        assert!(
+            resp.starts_with("HTTP/1.1 200"),
+            "编码 DELETE + CSRF 应 200：{resp}"
+        );
 
         // 回环监听下面板的 Host 闸门（dashboard-rebind）对官方路由同样生效。
         let raw = format!(

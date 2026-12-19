@@ -39,6 +39,9 @@
 //!      自动回退到 epoll（`auto` 语义）；
 //!    * `require` / `strict` / `force`：两端是裸 `TcpStream` 时若 ring 安装失败
 //!      则返回错误，不再静默回退（用于验证/压测）；非裸流仍走 epoll；
+//!    * 可达性：客户端默认 `tls_enable=true` 且 `tcp_mux=true`，工作连接会被
+//!      TLS / yamux 包装，`raw_tcp_pair` 返回 `None`；要让本后端生效，两端还需
+//!      同时设 `tls_enable=false` + `tcp_mux=false`（且不启用加密/压缩/限流）。
 //!    * `IORING_OP_SPLICE` 探测/初始化失败、固定缓冲注册（`register_buffers`）
 //!      失败都**不算** ring 安装失败：不论 `auto` 还是 `require`，都会在同一条
 //!      ring 内退回 READ/WRITE（SPLICE → 固定缓冲/普通 READ/WRITE；固定缓冲 →

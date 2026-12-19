@@ -179,6 +179,16 @@ jobs:
           cargo test --workspace 2>&1 | tee test-output.txt
         timeout-minutes: 20
 
+      # 可选 Linux io_uring 后端默认不编进 release，但必须保持能编译、测试能通过，
+      # 否则它会悄悄腐烂。feature 会改变 nfrp-common 的 cfg 分支，server/client 也要
+      # 一起 check；测试覆盖安装失败回退、SPLICE 降级、memlock 不足降级与模式解析。
+      - name: optional Linux io_uring backend
+        if: runner.os == 'Linux'
+        run: |
+          cargo check -p nfrp-server -p nfrp-client --features nfrp-common/io-uring
+          cargo test -p nfrp-common --features io-uring --lib io_uring_relay -- --test-threads=1
+        timeout-minutes: 10
+
       # 文档数字一致性：Cargo.toml / 四份 README / docs 站 / QUALITY.md 的
       # 版本号与测试总数必须一致。测试总数直接解析上面那份报告，不重跑。
       # ignored 数按平台取参考值（Linux 13 / Windows 16）；每个 OS 校验本平台锚点。

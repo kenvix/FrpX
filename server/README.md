@@ -54,10 +54,11 @@ nfrp-server -c frps.toml
 带管理面板：
 
 ```toml
-dashboard_addr = "127.0.0.1"
-dashboard_port = 7500
-dashboard_user = "admin"
-dashboard_pwd = "换成强口令"
+[webServer]
+addr = "127.0.0.1"
+port = 7500
+user = "admin"
+password = "换成强口令"
 ```
 
 ★ 面板绑在非回环地址时**必须**配账号密码，否则服务端拒绝启动。
@@ -88,8 +89,14 @@ dashboard_pwd = "换成强口令"
 - **h2c**：raw vhost listener（及 raw 主端口 HTTP vhost mux）支持 prior-knowledge 明文 HTTP/2，与 HTTP/1.1 共用端口；限制为 250 并发流、64 KiB 头部、10 秒握手。HTTP.sys 的 HTTP/2 仅 TLS，Windows 默认接管 `vhostHTTPPort`；需 h2c 时设 `[httpSys] enable = false` 或使用 raw 端口。h2 `CONNECT` 与 RFC 8441 WebSocket 是 NFrp 超集，`Upgrade: h2c` 与官方一样不实现。
 - **HTTP.sys**：`https://` 前缀只匹配 `wss` / `http-upgrade-tls`，`http://` 才匹配明文 `websocket` / `http-upgrade`；完整 POST/PUT 保持 keep-alive，非法上游头/分帧 fail closed，无 body 且无 `Content-Length` 的 POST 仍回 411。自动 HTTPS 接管要求 SSL 绑定覆盖所有推导前缀 host；Ctrl+C 最多排空 5 秒（best-effort，官方 frp 不排空）。
 - **vhost HTTP**：XFF 追加对端；`X-Forwarded-Host`/`X-Forwarded-Proto` 覆盖；`Forwarded` 删除；不自动添加 `X-Real-IP`；`OPTIONS *` 在路由/鉴权前回 200；401/407 为 `Restricted` realm + Go 同款文本 body + keep-alive；自动 gzip 协商/解压、响应版本归一、响应 CL+TE/重复 CL/204/304 framing 对齐 Go；请求 CL+TE 仍严格。
-- **pprof / assets**：`/debug/pprof/profile` 默认 30 秒、无 60 秒上限；Windows 等非原生平台返回合法合成 pprof（200），`trace` 回 501；`webServer` pprof 匿名，`metricsServer` 需 Basic Auth。`assetsDir` 使用官方 `/static/` 布局（`/` 301 `/static/`），仅 GET（HEAD 405）。
+- **pprof / assets**：`profile` 默认 30 秒；正数等待最多 300 秒、Go `int64` duration 溢出立即返回；长等待共用 16 槽闸门，满时回 503。Windows 等非原生平台返回合法合成 pprof（200）；`trace` 返回合法合成 Go 1.26 execution trace v2（200，`go tool trace` 可打开）。`webServer` pprof 匿名，`metricsServer` 需 Basic Auth。`assetsDir` 使用官方 `/static/` 布局（`/` 301 `/static/`），仅 GET（HEAD 405）。
 - **VirtualNet / 关闭**：支持 IPv4/IPv6（`fd00::/64`、ICMPv6/ND）；Windows Wintun 名唯一。NFrp 原生 VirtualNet 控制面与官方不互通。`nfrp-server verify` 无 `-c` 打印 `the configuration file is not specified` 并退出 0；用法错误退出 1，`--help`/`-v` 退出 0。
+
+## Round 29 官方对齐要点
+
+- **h2c / HTTP.sys**：1xx 之后的 `RST_STREAM` 取消 handler；缺 `:authority` 回退 `Host`；早期 413 有有界宽限期；CL 不匹配重置残余流。HTTP.sys 仅在可能存在 HTTPS 时运行 `netsh http show sslcert`（纯 HTTP 约省 300 ms），WebSocket/HTTP Upgrade 保留原始 `Transfer-Encoding` 以保持 Go 的 501 口径。
+- **vhost / 管理面**：请求 CL+TE 与相同重复 CL 接受并归一，非 chunked TE 回 501，畸形 chunk 回 404；Date、Content-Type 嗅探、HTTP/1.0 framing/keep-alive、gzip 边界与 `Expect: 100-continue` 对齐 Go。`/healthz` 为 200 空 body；API HEAD 405；未知 `/api/v2/*` 纯文本 404；Basic Auth realm `Restricted`；默认 favicon 200；percent-encoded DELETE 仍过 CSRF。
+- **配置 / 互操作**：legacy INI include 无 `[common]` 也可、TOML include 保持 strict、`proxyProtocolVersion` 精确值、`allowPorts` 零值语义、`-c ""`；OIDC 同步 JWKS 刷新与 discovery/claims 校验；官方 frpc 的 `IP:port` QUIC SNI、NatHole 信令优雅关闭、注册窗口 p2p route、Windows KCP 瞬态错误与 tcpmux 404/CONNECT 修复。`trace` 已返回合法合成 Go 1.26 trace v2。
 
 ## 安全
 

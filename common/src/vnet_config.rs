@@ -70,6 +70,17 @@ pub struct VirtualNetConfig {
         alias = "bind_port"
     )]
     pub server_port: u16,
+    /// VirtualNet 线协议模式（NFrp 扩展）。
+    ///
+    /// * 空 / `"native"`（默认）：NFrp 原生 `vnet_port` 控制面，保持旧行为；
+    /// * `"official"`：官方 frp v0.72.1 的 STCP `virtual_net` 插件线协议；
+    ///   此时需要显式 `address`，不使用 `autoAssign` / `serverPort`。
+    ///
+    /// **官方 frpc v0.72.1 不认这个字段**（实测会打印 `json: unknown field "mode"`
+    /// 并停止加载）；这一行只加在 NFRP 客户端上，官方 frpc 对端保持标准配置
+    /// （`virtualNet.address` / `featureGates.VirtualNet` / 两个 `virtual_net` 插件）即可。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub mode: String,
 }
 
 pub(crate) fn default_network() -> String {
@@ -90,6 +101,7 @@ impl Default for VirtualNetConfig {
             subnet: String::new(),
             mtu: default_mtu(),
             server_port: 0,
+            mode: String::new(),
         }
     }
 }
@@ -129,6 +141,21 @@ pub fn parse_ip_spec(s: &str) -> anyhow::Result<(IpAddr, u8)> {
 }
 
 impl VirtualNetConfig {
+    /// 是否显式选择了官方 frp 的 STCP VirtualNet 线协议。
+    pub fn is_official_mode(&self) -> bool {
+        self.mode.trim().eq_ignore_ascii_case("official")
+    }
+
+    /// 当前模式名（校验用；空值等价于 `native`）。
+    pub fn normalized_mode(&self) -> &str {
+        let m = self.mode.trim();
+        if m.is_empty() {
+            "native"
+        } else {
+            m
+        }
+    }
+
     /// 是否要用虚拟网络：写了地址、或者要求自动分配。
     pub fn is_enabled(&self) -> bool {
         !self.address.trim().is_empty() || self.auto_assign
@@ -158,6 +185,44 @@ impl VirtualNetConfig {
     /// 地址与网关允许 IPv4 / IPv6；同一份配置里的地址、网段、网关必须是同一
     /// 地址族（否则登录时服务端必然因"不在网段内"拒绝，提前说清楚更好）。
     pub fn validate(&self) -> anyhow::Result<()> {
+        let mode = self.normalized_mode();
+        if !mode.eq_ignore_ascii_case("native") && !mode.eq_ignore_ascii_case("official") {
+            anyhow::bail!(
+                "virtualNet.mode = {:?} 不支持（可选 native / official；留空 = native）",
+                self.mode
+            );
+        }
+        if self.is_official_mode() {
+            if self.address.trim().is_empty() {
+                anyhow::bail!(
+                    "virtualNet.mode = \"official\" 必须显式配置 virtualNet.address\
+                     （官方协议没有地址分配；autoAssign 仅 native 模式支持）"
+                );
+            }
+            if self.auto_assign {
+                anyhow::bail!(
+                    "virtualNet.autoAssign 仅 native 模式支持；official 模式请显式填写 virtualNet.address"
+                );
+            }
+            // 这些是 native 控制面的字段；official 模式不会使用它们。拒绝而不是
+            // 静默忽略，避免"按 native 配了 serverPort / subnet，却以为 official
+            // 也在用同一个端口/网段"的误判。
+            let native_only = [
+                (self.server_port != 0, "serverPort"),
+                (!self.gateway.trim().is_empty(), "gateway"),
+                (!self.subnet.trim().is_empty(), "subnet"),
+                (
+                    !self.network.trim().is_empty() && self.network.trim() != default_network(),
+                    "network",
+                ),
+            ];
+            if let Some((_, field)) = native_only.into_iter().find(|(used, _)| *used) {
+                anyhow::bail!(
+                    "virtualNet.{field} 是 native 模式字段，official 模式不使用；\
+                     请删除该字段或把 virtualNet.mode 改回 native"
+                );
+            }
+        }
         if !self.is_enabled() {
             return Ok(());
         }

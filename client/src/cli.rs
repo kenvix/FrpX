@@ -14,6 +14,14 @@ use clap::{Args, CommandFactory, Parser, Subcommand};
 use nfrp_common::config::Protocol;
 use serde_json::{json, Map, Value};
 
+/// `-c ""`：官方 cobra 把空串当"未指定配置"（`cfgFile == ""`）——`frpc verify
+/// -c ""` 打印 not specified 并 rc0；`frpc -c ""` 会在 `os.ReadFile("")` 上失败
+/// （rc1）。clap 的 `PathBuf` 值解析器默认拒绝空串，这里允许，由调用方按官方
+/// 语义处理。
+fn parse_config_path_allow_empty(s: &str) -> std::result::Result<std::path::PathBuf, String> {
+    Ok(std::path::PathBuf::from(s))
+}
+
 #[derive(Parser, Debug)]
 #[command(
     name = "nfrp-client",
@@ -48,7 +56,7 @@ pub(crate) struct Cli {
     pub(crate) frp_version: bool,
 
     /// 配置文件路径（默认 ./client.toml）
-    #[arg(short, long, value_name = "PATH")]
+    #[arg(short, long, value_name = "PATH", value_parser = parse_config_path_allow_empty)]
     pub(crate) config: Option<std::path::PathBuf>,
 
     /// 配置目录：为目录里的每个配置文件各运行一个 frpc 服务（官方 `--config_dir`）
@@ -316,7 +324,7 @@ impl Command {
 #[derive(Args, Debug)]
 pub(crate) struct VerifyArgs {
     /// 要校验的配置文件（默认 ./client.toml）
-    #[arg(short, long, value_name = "PATH")]
+    #[arg(short, long, value_name = "PATH", value_parser = parse_config_path_allow_empty)]
     pub(crate) config: Option<std::path::PathBuf>,
 }
 
@@ -324,7 +332,7 @@ pub(crate) struct VerifyArgs {
 #[derive(Args, Debug)]
 pub(crate) struct AdminArgs {
     /// 客户端配置文件（用于取 [webServer] 的地址，默认 ./client.toml）
-    #[arg(short, long, value_name = "PATH")]
+    #[arg(short, long, value_name = "PATH", value_parser = parse_config_path_allow_empty)]
     pub(crate) config: Option<std::path::PathBuf>,
 
     /// 本地管理 API 调用超时（Go 风格时长：30s / 1m / 500ms；默认 30s）
@@ -341,7 +349,7 @@ pub(crate) struct AdminArgs {
 #[derive(Args, Debug)]
 pub(crate) struct ReloadArgs {
     /// 客户端配置文件（用于取 [webServer] 的地址，默认 ./client.toml）
-    #[arg(short, long, value_name = "PATH")]
+    #[arg(short, long, value_name = "PATH", value_parser = parse_config_path_allow_empty)]
     pub(crate) config: Option<std::path::PathBuf>,
 
     /// 本地管理 API 调用超时（Go 风格时长：30s / 1m / 500ms；默认 30s）

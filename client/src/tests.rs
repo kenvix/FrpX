@@ -65,6 +65,12 @@ pub(crate) fn full_tcp_config() -> ProxyConfig {
         http_user: "hu".into(),
         http_pwd: "hp".into(),
         host_header_rewrite: "backend.internal".into(),
+        request_headers: [("X-Full-Request".to_string(), "1".to_string())]
+            .into_iter()
+            .collect(),
+        response_headers: [("X-Full-Response".to_string(), "2".to_string())]
+            .into_iter()
+            .collect(),
         route_by_http_user: "hu-route".into(),
         multiplexer: "httpconnect".into(),
         bandwidth_limit: "1MB".into(),

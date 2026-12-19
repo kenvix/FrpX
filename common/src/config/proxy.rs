@@ -93,6 +93,12 @@ pub struct ProxyConfig {
     /// 改写发给内网服务的 Host 头。
     #[serde(default)]
     pub host_header_rewrite: String,
+    /// 普通 `http` 代理转发前要设置/覆盖的请求头（官方 `requestHeaders.set`）。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub request_headers: BTreeMap<String, String>,
+    /// 普通 `http` 代理返回给访客前要设置/覆盖的响应头（官方 `responseHeaders.set`）。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub response_headers: BTreeMap<String, String>,
     /// 按 HTTP Basic Auth 的**用户名**路由（官方 `routeByHTTPUser`）。
     ///
     /// 作用：让多条代理共用一个域名 + 路径，只按访问者用的用户名区分。
@@ -329,8 +335,9 @@ impl ProxyConfig {
     /// 代理顶层 —— 两种都认，`transport` 优先。
     ///
     /// 只认 `"v1"` / `"v2"`；**其它任何值都当"不启用"**（含空串）。
-    /// 官方是"非 v1 即 v2"的写法，那意味着写错一个字母（`"V2"` 大写、
-    /// `"2"`）都会悄悄往用户的后端灌一段二进制垃圾 —— 那比不生效难查得多。
+    /// 官方 `validateProxyBaseConfigForClient` 用大小写**精确**的
+    /// `slices.Contains([]string{"", "v1", "v2"}, c.Transport.ProxyProtocolVersion)`
+    /// 校验：`"V2"`、`" v1 "`、`"2"` 在 `verify` 阶段就被拒（实测 v0.72.1）。
     pub fn proxy_protocol_version(&self) -> Option<&'static str> {
         let raw = if self.transport.proxy_protocol_version.trim().is_empty() {
             self.proxy_protocol_version.trim()
@@ -347,12 +354,14 @@ impl ProxyConfig {
 
     /// 是否配置了 PROXY 协议但写的是个不认识的值（启动时用来警告）。
     pub fn has_invalid_proxy_protocol_version(&self) -> Option<&str> {
-        let raw = if self.transport.proxy_protocol_version.trim().is_empty() {
-            self.proxy_protocol_version.trim()
+        // 与官方 `slices.Contains([]string{"", "v1", "v2"}, raw)` 一致：
+        // 大小写敏感、不 trim（带空格的 `" v1 "` 官方也拒绝）。
+        let raw = if self.transport.proxy_protocol_version.is_empty() {
+            self.proxy_protocol_version.as_str()
         } else {
-            self.transport.proxy_protocol_version.trim()
+            self.transport.proxy_protocol_version.as_str()
         };
-        if raw.is_empty() || raw.eq_ignore_ascii_case("v1") || raw.eq_ignore_ascii_case("v2") {
+        if raw.is_empty() || raw == "v1" || raw == "v2" {
             None
         } else {
             Some(raw)

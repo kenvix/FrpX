@@ -60,9 +60,9 @@ use http::{HeaderName, HeaderValue, Response, StatusCode};
 use nfrp_common::frp::stream::{BoxStream, PrefixedStream};
 use nfrp_common::frp::tls::{client_config, server_config, server_config_from_pem};
 use nfrp_common::http_relay::{
-    body_length, connection_tokens, has_no_body, is_chunked, relay_body, relay_request_body,
-    strip_hop_by_hop, validate_request_framing, validate_response_framing, wants_keep_alive,
-    wants_upgrade, HeadParts, HttpIo, HOP_BY_HOP,
+    body_length, connection_tokens, has_no_body, is_chunked, relay_body, relay_gzip_body,
+    relay_request_body, strip_hop_by_hop, validate_request_framing, validate_response_framing,
+    wants_keep_alive, wants_upgrade, GzipDecoder, HeadParts, HttpIo, HOP_BY_HOP,
 };
 use nfrp_common::util;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
@@ -89,6 +89,10 @@ const UPSTREAM_DIAL_TIMEOUT: Duration = Duration::from_secs(10);
 /// 超时机制本身照样走同一段代码。
 #[cfg(test)]
 const UPSTREAM_DIAL_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Go `http.Server` 对重复 Host 头的 400 响应（official v0.72.1 实测原样）。
+const TOO_MANY_HOSTS_RESPONSE: &[u8] =
+    b"HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\n\r\n400 Bad Request";
 
 // ---- 入站 HTTP/2 资源上限 ----
 //
@@ -398,6 +402,15 @@ impl Bridge {
                 return Ok(());
             };
             let mut req = HeadParts::parse(&lines)?;
+            // Go `http.Server`：一个请求里出现多个 `Host` 头（origin-form /
+            // absolute-form 都一样）→ 400 "too many Host headers"；此前 421
+            // 检查只看第一个 Host，第二个 Host 仍会被原样转发给上游。
+            if req.count("host") > 1 {
+                debug!(proxy = %ctx.proxy_name, "请求带重复 Host 头，回 400");
+                io.stream.write_all(TOO_MANY_HOSTS_RESPONSE).await?;
+                io.stream.flush().await?;
+                return Ok(());
+            }
             // 官方 `httpsserver.withMisdirectedRequestCheck`：TLS SNI 与 Host
             // 规范化后不一致 → 421 Misdirected Request（空正文）。`tls2raw` 不走
             // 这里；明文 `http2*` 的 sni 是 None，也不检查。SNI 为空（客户端没发）
@@ -431,6 +444,23 @@ impl Bridge {
                 .start_token(0)
                 .is_some_and(|v| v.eq_ignore_ascii_case("HEAD"));
             let upgrading = wants_upgrade(&req);
+            // 官方 `httputil.ReverseProxy` 的默认 Transport 自动协商 gzip：
+            // 客户端未发 Accept-Encoding、没有 Range、且不是 HEAD 时，Transport
+            // 给上游加 `Accept-Encoding: gzip`，并只在“自己加的那次”透明解压。
+            // 插件级 requestHeaders 在 Transport 之前应用，若它设置了 AE 就不加。
+            let auto_gzip = !method_is_head
+                && req
+                    .get("accept-encoding")
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .is_empty()
+                && req.get("range").map(str::trim).unwrap_or("").is_empty()
+                && !self.extra_headers.keys().any(|k| {
+                    k.eq_ignore_ascii_case("accept-encoding") || k.eq_ignore_ascii_case("range")
+                });
+            if auto_gzip {
+                req.set("Accept-Encoding", "gzip");
+            }
 
             // **请求侧 framing 校验**。
             //
@@ -574,10 +604,16 @@ impl Bridge {
             // framing 头，不能把规范化结果又加回去。
             let response_is_chunked = is_chunked(&resp);
             let response_no_body = has_no_body(&resp);
+            let response_len = body_length(&resp);
 
             // 升级（WebSocket 之类）：101 之后这条连接就是**裸字节**，
             // 不再是 HTTP 了，后面只需双向对拷。
             let switched = upgrading && resp.start_token(1) == Some("101");
+            let gzip_ce = auto_gzip
+                && resp
+                    .get("content-encoding")
+                    .is_some_and(|v| v.trim().eq_ignore_ascii_case("gzip"));
+            let gzip_decode = gzip_ce && !method_is_head && !response_no_body && !switched;
             let upgrade_value = resp.get("upgrade").map(str::to_string);
 
             // 响应既没有 Content-Length、也不是 chunked、也不是 1xx/204/304 时，
@@ -591,7 +627,8 @@ impl Bridge {
                 || response_no_body
                 || response_is_chunked
                 || body_length(&resp).is_some()
-                || switched;
+                || switched
+                || gzip_decode;
             // 访客侧的 keep-alive 只看**访客自己**还想不想复用、以及这条响应
             // 的边界能不能界定，**不看上游响应里的 `Connection`**。
             //
@@ -602,7 +639,10 @@ impl Bridge {
             // `keep = client_keep && wants_keep_alive(&resp) && framed` 把回显的
             // close 当成访客的意愿，于是每条响应都回 `Connection: close` 并退出
             // 循环，同一访客连接上的第二条请求直接 EOF（官方 frpc 不会）。
-            let keep = client_keep && framed;
+            // 自动解压后没有 CL：HTTP/1.1 用 chunked（可保持 keep-alive）；
+            // HTTP/1.0 不能 chunked，只能关闭连接定界。
+            let gzip_out_chunked = gzip_decode && !client_http_1_0;
+            let keep = client_keep && framed && (!gzip_decode || gzip_out_chunked);
             let server_http_1_0 = resp
                 .start_token(0)
                 .is_some_and(|v| v.eq_ignore_ascii_case("HTTP/1.0"));
@@ -620,13 +660,24 @@ impl Bridge {
             //
             // 顺序：**先剥、再写我们自己的 `Connection`**（否则刚写的会被剥掉）。
             nfrp_common::http_relay::strip_hop_by_hop(&mut resp);
+            if gzip_ce {
+                // Go Transport 自己加了 AE 并拿到 CE:gzip 时删掉 CE/CL。
+                resp.remove("content-encoding");
+                resp.remove("content-length");
+            }
             if !response_no_body {
-                if response_is_chunked {
+                if gzip_decode {
+                    resp.remove("content-length");
+                    resp.remove("transfer-encoding");
+                    if gzip_out_chunked {
+                        resp.set("Transfer-Encoding", "chunked");
+                    }
+                } else if response_is_chunked {
                     if resp.count("transfer-encoding") == 0 {
                         resp.set("Transfer-Encoding", "chunked");
                     }
                     resp.remove("content-length");
-                } else if resp.count("content-length") == 0 {
+                } else if resp.count("content-length") == 0 && !gzip_ce {
                     if let Some(v) = cl_values.first() {
                         resp.set("Content-Length", v);
                     }
@@ -669,7 +720,18 @@ impl Bridge {
             }
 
             if !method_is_head {
-                relay_body(&mut up, &mut io.stream, &resp).await?;
+                if gzip_decode {
+                    relay_gzip_body(
+                        &mut up,
+                        &mut io.stream,
+                        response_is_chunked,
+                        response_len,
+                        gzip_out_chunked,
+                    )
+                    .await?;
+                } else {
+                    relay_body(&mut up, &mut io.stream, &resp).await?;
+                }
                 io.stream.flush().await?;
             }
 
@@ -858,6 +920,19 @@ impl Bridge {
         }
 
         // Upgrade / Connection 在 HTTP/2 里不是标准机制：按普通请求转发。
+        let auto_gzip = !method.eq_ignore_ascii_case("HEAD")
+            && req
+                .get("accept-encoding")
+                .map(str::trim)
+                .unwrap_or("")
+                .is_empty()
+            && req.get("range").map(str::trim).unwrap_or("").is_empty()
+            && !self.extra_headers.keys().any(|k| {
+                k.eq_ignore_ascii_case("accept-encoding") || k.eq_ignore_ascii_case("range")
+            });
+        if auto_gzip {
+            req.set("Accept-Encoding", "gzip");
+        }
         let head = self.rewrite_request(&mut req, ctx, false);
         let up = match self.dial_upstream(ctx.dns_server).await {
             Ok(up) => up,
@@ -879,8 +954,13 @@ impl Bridge {
         {
             let upload = relay_h2_request_body(&mut recv, &mut write_half, body_kind);
             tokio::pin!(upload);
-            let response =
-                self.serve_h2_response(&mut up_read, &mut respond, method == "HEAD", ctx);
+            let response = self.serve_h2_response(
+                &mut up_read,
+                &mut respond,
+                method == "HEAD",
+                auto_gzip,
+                ctx,
+            );
             tokio::pin!(response);
             let mut early_done = false;
             if !matches!(body_kind, H2BodyKind::None) {
@@ -960,6 +1040,7 @@ impl Bridge {
         up: &mut HttpIo<S>,
         respond: &mut SendResponse<Bytes>,
         method_is_head: bool,
+        auto_gzip: bool,
         ctx: &Ctx<'_>,
     ) -> Result<()>
     where
@@ -1035,25 +1116,13 @@ impl Bridge {
         // chunked 线格式原样塞进 DATA 帧。
         let response_is_chunked = is_chunked(&resp);
         let response_no_body = has_no_body(&resp);
-        strip_hop_by_hop(&mut resp);
-        // H2 帧自己分帧，不转发 `Transfer-Encoding: chunked`。
-        resp.remove("transfer-encoding");
-        // go 口径：chunked 时 CL 已被规范化删除（不能为 H2 加回去）；无正文状态
-        // 没有 CL/TE。只有普通定长响应被 `Connection` 点名剥掉 CL 时才补回。
-        if !response_no_body && !response_is_chunked && resp.count("content-length") == 0 {
-            if let Some(v) = cl_values.first() {
-                resp.headers.push(("Content-Length".to_string(), v.clone()));
-            }
-        }
-        // 官方 H2 响应保留上游的 `Trailer` 声明（Go 的 ReverseProxy 也会把
-        // resp.Trailer 的 key 重新声明出来）；这样 gRPC 客户端才知道要读 trailers。
-        if let Some(t) = trailer_declaration {
-            if resp.get("trailer").is_none() {
-                resp.headers.push(("Trailer".to_string(), t));
-            }
-        }
-
-        let body_kind = if method_is_head || switched || response_no_body {
+        let gzip_ce = auto_gzip
+            && resp
+                .get("content-encoding")
+                .is_some_and(|v| v.trim().eq_ignore_ascii_case("gzip"));
+        let gzip_decode = gzip_ce && !method_is_head && !switched && !response_no_body;
+        // 自动解压前的原始 framing 决定如何从上游读压缩字节，必须在删 CL 前算好。
+        let upstream_body_kind = if method_is_head || switched || response_no_body {
             H2ResponseBody::None
         } else if response_is_chunked {
             H2ResponseBody::Chunked
@@ -1066,6 +1135,34 @@ impl Bridge {
         } else {
             H2ResponseBody::UntilEof
         };
+        strip_hop_by_hop(&mut resp);
+        // H2 帧自己分帧，不转发 `Transfer-Encoding: chunked`。
+        resp.remove("transfer-encoding");
+        if gzip_ce {
+            // 与 Go Transport 一致：自己加的 AE 换来的 gzip 响应删 CE/CL。
+            resp.remove("content-encoding");
+            resp.remove("content-length");
+        }
+        // go 口径：chunked 时 CL 已被规范化删除（不能为 H2 加回去）；无正文状态
+        // 没有 CL/TE。只有普通定长响应被 `Connection` 点名剥掉 CL 时才补回。
+        if !response_no_body
+            && !response_is_chunked
+            && !gzip_ce
+            && resp.count("content-length") == 0
+        {
+            if let Some(v) = cl_values.first() {
+                resp.headers.push(("Content-Length".to_string(), v.clone()));
+            }
+        }
+        // 官方 H2 响应保留上游的 `Trailer` 声明（Go 的 ReverseProxy 也会把
+        // resp.Trailer 的 key 重新声明出来）；这样 gRPC 客户端才知道要读 trailers。
+        if let Some(t) = trailer_declaration {
+            if resp.get("trailer").is_none() {
+                resp.headers.push(("Trailer".to_string(), t));
+            }
+        }
+
+        let body_kind = upstream_body_kind;
         let mut response = h2_response_from_head(&resp)?;
         if switched {
             // HTTP/2 不能把 101 当作最终状态（RFC 9113 §15.2 / Go h2 行为）。
@@ -1077,7 +1174,11 @@ impl Bridge {
         let end_now = matches!(body_kind, H2ResponseBody::None);
         let mut send = respond.send_response(response, end_now)?;
         if !end_now {
-            relay_h2_response_body(up, &mut send, body_kind).await?;
+            if gzip_decode {
+                relay_h2_gzip_response_body(up, &mut send, body_kind).await?;
+            } else {
+                relay_h2_response_body(up, &mut send, body_kind).await?;
+            }
         }
         Ok(())
     }
@@ -1506,6 +1607,97 @@ async fn relay_h2_response_body<S: AsyncRead + Unpin>(
     }
 }
 
+/// 自动 gzip 透明解压后的 H2 响应体：从上游按原始 framing 读压缩字节，
+/// 经 [`GzipDecoder`] 解压后以 DATA 帧发出。Go `Transport` 在它为请求加
+/// `Accept-Encoding: gzip` 且上游回 `Content-Encoding: gzip` 时就是这样做，
+/// 随后把 CE / CL 从响应头里删掉。
+async fn relay_h2_gzip_response_body<S: AsyncRead + Unpin>(
+    up: &mut HttpIo<S>,
+    send: &mut SendStream<Bytes>,
+    kind: H2ResponseBody,
+) -> Result<()> {
+    async fn feed(
+        decoder: &mut GzipDecoder,
+        data: &[u8],
+        send: &mut SendStream<Bytes>,
+    ) -> Result<()> {
+        let mut out = Vec::new();
+        let mut more = decoder.feed(data, &mut out)?;
+        if !out.is_empty() {
+            send_h2_chunk(send, Bytes::from(std::mem::take(&mut out)), false).await?;
+        }
+        while more {
+            more = decoder.feed(&[], &mut out)?;
+            if !out.is_empty() {
+                send_h2_chunk(send, Bytes::from(std::mem::take(&mut out)), false).await?;
+            }
+        }
+        Ok(())
+    }
+
+    let mut decoder = GzipDecoder::new();
+    match kind {
+        H2ResponseBody::None => {}
+        H2ResponseBody::Fixed(mut remaining) => {
+            while remaining > 0 {
+                if up.available() == 0 && up.fill().await? == 0 {
+                    bail!("上游提前结束（还差 {remaining} 字节）");
+                }
+                let take = up.available().min(remaining).min(64 * 1024);
+                let data = up.take(take);
+                remaining -= take;
+                feed(&mut decoder, &data, send).await?;
+            }
+        }
+        H2ResponseBody::UntilEof => loop {
+            if up.available() == 0 && up.fill().await? == 0 {
+                break;
+            }
+            let take = up.available().min(64 * 1024);
+            let data = up.take(take);
+            feed(&mut decoder, &data, send).await?;
+        },
+        H2ResponseBody::Chunked => {
+            let mut line_buf: Vec<u8> = Vec::with_capacity(64);
+            loop {
+                up.read_line_into(&mut line_buf).await?;
+                let size = {
+                    let line = String::from_utf8_lossy(&line_buf);
+                    let size_part = line.split(';').next().unwrap_or("").trim();
+                    usize::from_str_radix(size_part, 16)
+                        .map_err(|_| anyhow!("chunk 长度非法：{size_part:?}"))?
+                };
+                if size == 0 {
+                    // 上游 trailers 在 gzip 解码响应里不重建（Go Transport 的
+                    // 解压 reader 仍保留 Trailer，但插件只保证正文正确）。
+                    loop {
+                        up.read_line_into(&mut line_buf).await?;
+                        if line_buf.is_empty() {
+                            break;
+                        }
+                    }
+                    break;
+                }
+                let mut remaining = size;
+                while remaining > 0 {
+                    if up.available() == 0 && up.fill().await? == 0 {
+                        bail!("上游 chunked 响应提前结束");
+                    }
+                    let take = up.available().min(remaining).min(64 * 1024);
+                    let data = up.take(take);
+                    remaining -= take;
+                    feed(&mut decoder, &data, send).await?;
+                }
+                let mut crlf: Vec<u8> = Vec::with_capacity(2);
+                up.read_n_into(2, &mut crlf).await?;
+            }
+        }
+    }
+    decoder.finish()?;
+    send_h2_chunk(send, Bytes::new(), true).await?;
+    Ok(())
+}
+
 /// 从 `ProxyConfig` 里构造桥接插件（`plugin::Plugin::from_proxy` 用）。
 pub fn build(kind: &str, p: &nfrp_common::config::ProxyConfig) -> Result<Bridge> {
     let c = BridgeConfig {
@@ -1619,12 +1811,11 @@ fn host_matches_sni(sni: &str, host: &str) -> bool {
 }
 
 /// 绝对形式请求目标的 authority（`http://authority/path` → `authority`）。
-/// 不是 http / https 绝对形式时返回 None。
+/// Go 服务端 `r.Host` 对**任何合法 scheme** 的绝对 URI 都取 URI authority
+/// （官方 `ftp://evil.example/x`、`ws://...` 同样参与 421 比较）；只有相对
+/// 目标（没有 `scheme://`）才回落到 Host 头。
 fn absolute_target_authority(target: &str) -> Option<&str> {
-    let (scheme, rest) = target.split_once("://")?;
-    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
-        return None;
-    }
+    let (_scheme, rest) = split_absolute_target(target)?;
     let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let mut authority = &rest[..end];
     // Go 的 `r.Host` / `URL.Host` 不含 userinfo：`http://user:pw@host/` 的
@@ -1633,6 +1824,19 @@ fn absolute_target_authority(target: &str) -> Option<&str> {
         authority = hostport;
     }
     (!authority.is_empty()).then_some(authority)
+}
+
+/// RFC 3986 scheme + `://` 前缀：`ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )`。
+fn split_absolute_target(target: &str) -> Option<(&str, &str)> {
+    let (scheme, rest) = target.split_once("://")?;
+    let mut chars = scheme.chars();
+    if !chars.next()?.is_ascii_alphabetic() {
+        return None;
+    }
+    if !chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')) {
+        return None;
+    }
+    Some((scheme, rest))
 }
 
 /// 有效请求主机，对应 Go 服务端 `r.Host`：绝对形式 URI 的 authority 优先，
@@ -1649,10 +1853,7 @@ fn effective_request_host(req: &HeadParts) -> &str {
 ///
 /// 不是绝对形式就返回 `None`（绝大多数情况）。
 fn origin_form(target: &str) -> Option<String> {
-    let (scheme, rest) = target.split_once("://")?;
-    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
-        return None;
-    }
+    let (_scheme, rest) = split_absolute_target(target)?;
     match rest.find(['/', '?', '#']) {
         Some(i) if rest.as_bytes()[i] == b'/' => {
             let path = &rest[i..];
@@ -4703,6 +4904,217 @@ mod tests {
         );
         drop(tls);
         got.abort();
+    }
+
+    #[test]
+    fn 非_http_scheme_绝对形式_authority_与_origin_form() {
+        for (target, authority, path) in [
+            (
+                "ftp://user:pw@Evil.Example:2121/a?q=1#frag",
+                "Evil.Example:2121",
+                Some("/a?q=1"),
+            ),
+            ("ws://evil.example/chat", "evil.example", Some("/chat")),
+            ("wss://good.example:443/", "good.example:443", Some("/")),
+            ("ws://evil.example", "evil.example", Some("/")),
+        ] {
+            let req = parts(&[&format!("GET {target} HTTP/1.1"), "Host: good.example"]);
+            assert_eq!(effective_request_host(&req), authority, "{target}");
+            assert_eq!(origin_form(target).as_deref(), path, "{target}");
+        }
+        assert_eq!(origin_form("/relative?x=1"), None);
+        assert_eq!(origin_form("not a uri"), None);
+    }
+
+    /// Round 29 security review F2/F3：
+    /// 任意合法 scheme 的绝对形式 authority 参与 SNI 421 比较与转发；
+    /// 重复 Host 在 SNI 检查前按 Go `http.Server` 回 400。
+    #[tokio::test]
+    async fn h1_421_ws_ftp_绝对形式与重复_host_回_400() {
+        use rustls::pki_types::ServerName;
+
+        // 1) ws://evil + Host good（SNI good）-> 421，不能借非 http scheme 绕过。
+        let (up, got) = fake_upstream(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").await;
+        let (cli, task) = spawn_bridge_serve(https_bridge(up, true));
+        let name = ServerName::try_from("good.example").unwrap();
+        let tls = TlsConnector::from(tls_cfg_with_alpn(&[b"http/1.1"]))
+            .connect(name, cli)
+            .await
+            .expect("TLS 握手失败");
+        let mut tls = Box::pin(tls);
+        write_req(
+            &mut tls,
+            b"GET ws://evil.example/chat HTTP/1.1\r\nHost: good.example\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        let out = read_resp(&mut tls).await;
+        assert!(
+            String::from_utf8_lossy(&out).starts_with("HTTP/1.1 421 Misdirected Request\r\n"),
+            "ws 绝对形式 authority 必须参与 421：{}",
+            String::from_utf8_lossy(&out)
+        );
+        drop(tls);
+        got.abort();
+        let _ = task.await;
+
+        // 2) 重复 Host（origin-form 与 absolute-form 都）-> 官方精确 400。
+        for raw in [
+            &b"GET /x HTTP/1.1\r\nHost: good.example\r\nHost: evil.example\r\nConnection: close\r\n\r\n"[..],
+            &b"GET ftp://good.example/x HTTP/1.1\r\nHost: good.example\r\nHost: evil.example\r\nConnection: close\r\n\r\n"[..],
+        ] {
+            let (up, got) = fake_upstream(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").await;
+            let (cli, task) = spawn_bridge_serve(https_bridge(up, true));
+            let name = ServerName::try_from("good.example").unwrap();
+            let tls = TlsConnector::from(tls_cfg_with_alpn(&[b"http/1.1"]))
+                .connect(name, cli)
+                .await
+                .expect("TLS 握手失败");
+            let mut tls = Box::pin(tls);
+            write_req(&mut tls, raw).await;
+            let out = read_resp(&mut tls).await;
+            assert_eq!(out, TOO_MANY_HOSTS_RESPONSE, "重复 Host 必须回官方 400");
+            drop(tls);
+            got.abort();
+            let _ = task.await;
+        }
+
+        // 3) 匹配 SNI 的 ftp://good.example -> 200，上游收到 origin-form 与
+        //    URI authority 作为 Host（不是 Host 头里的 ignored）。
+        let (up, got) = fake_upstream(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").await;
+        let (cli, task) = spawn_bridge_serve(https_bridge(up, true));
+        let name = ServerName::try_from("good.example").unwrap();
+        let tls = TlsConnector::from(tls_cfg_with_alpn(&[b"http/1.1"]))
+            .connect(name, cli)
+            .await
+            .expect("TLS 握手失败");
+        let mut tls = Box::pin(tls);
+        write_req(
+            &mut tls,
+            b"GET ftp://good.example/a?q=1 HTTP/1.1\r\nHost: ignored\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        let out = read_resp(&mut tls).await;
+        assert!(
+            String::from_utf8_lossy(&out).starts_with("HTTP/1.1 200 OK\r\n"),
+            "{}",
+            String::from_utf8_lossy(&out)
+        );
+        drop(tls);
+        let raw = got.await.expect("上游记录任务");
+        let text = String::from_utf8_lossy(&raw).to_string();
+        let lower = text.to_ascii_lowercase();
+        assert!(
+            text.starts_with("GET /a?q=1 HTTP/1.1\r\n"),
+            "非 http scheme 也要还原 origin-form：{text:?}"
+        );
+        assert!(
+            lower.contains("host: good.example\r\n"),
+            "URI authority 应成为上游 Host：{text:?}"
+        );
+        let _ = task.await;
+    }
+
+    /// Round 29：桥接插件（此处 http2http）与官方 ReverseProxy/DefaultTransport
+    /// 一样自动协商 gzip：无 AE 时加 `Accept-Encoding: gzip` 并透明解压/删 CE+CL；
+    /// 客户端显式发 AE:gzip 时原样透传压缩响应（不二次解压）。
+    #[tokio::test]
+    async fn h1_桥接自动gzip_与显式_ae_透传() {
+        use crate::plugin::static_file::gzip_compress;
+
+        let gz = gzip_compress(b"bridge-gzip-ok");
+        let mut reply = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            gz.len()
+        )
+        .into_bytes();
+        reply.extend_from_slice(&gz);
+        let reply: &'static [u8] = Box::leak(reply.into_boxed_slice());
+
+        // 1) 客户端无 AE -> 代理加 AE、解压、删 CE/CL。
+        let (up, got) = fake_upstream(reply).await;
+        let (out, r) = drive(
+            Bridge::http2http(cfg_to(up)).expect("Bridge::http2http"),
+            b"GET /gzip HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        r.expect("auto gzip 桥接应收尾成功");
+        let text = String::from_utf8_lossy(&out).to_string();
+        assert!(text.starts_with("HTTP/1.1 200 OK\r\n"), "{text}");
+        assert!(
+            !text.to_ascii_lowercase().contains("content-encoding:"),
+            "自动解压后应删 CE：{text}"
+        );
+        assert!(
+            !text.to_ascii_lowercase().contains("content-length:"),
+            "自动解压后不应保留压缩 CL：{text}"
+        );
+        assert!(text.contains("bridge-gzip-ok"), "应解压出明文：{text}");
+        let raw = got.await.expect("上游记录任务");
+        let head = String::from_utf8_lossy(&raw).to_string();
+        assert!(
+            head.to_ascii_lowercase().contains("accept-encoding: gzip"),
+            "上游应看到自动加的 AE：{head}"
+        );
+
+        // 2) 客户端显式 AE:gzip -> 不再加、不解压，CE/CL 原样保留。
+        let (up, got) = fake_upstream(reply).await;
+        let (out, r) = drive(
+            Bridge::http2http(cfg_to(up)).expect("Bridge::http2http"),
+            b"GET /gzip HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: gzip\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        r.expect("显式 AE gzip 桥接应收尾成功");
+        let text = String::from_utf8_lossy(&out).to_string();
+        assert!(
+            text.to_ascii_lowercase().contains("content-encoding: gzip"),
+            "{text}"
+        );
+        assert!(
+            text.to_ascii_lowercase()
+                .contains(&format!("content-length: {}", gz.len())),
+            "{text}"
+        );
+        assert!(out.ends_with(&gz), "压缩 body 应原样透传");
+        let _ = got.await;
+    }
+
+    /// Round 29：H2 入站（https2http）同样透明解压自动协商的 gzip。
+    #[tokio::test]
+    async fn h2_自动gzip_透明解压() {
+        use crate::plugin::static_file::gzip_compress;
+
+        let gz = gzip_compress(b"h2-gzip-ok");
+        let mut reply = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            gz.len()
+        )
+        .into_bytes();
+        reply.extend_from_slice(&gz);
+        let reply: &'static [u8] = Box::leak(reply.into_boxed_slice());
+        let (up, got) = fake_upstream(reply).await;
+        let (cli, task) = spawn_bridge_serve(https_bridge(up, true));
+        let (send, conn, _) = spawn_h2_client(cli, "localhost", &[b"h2"]).await;
+        let mut send = send;
+        let r = h2_exchange(&mut send, "GET", "localhost", "/gzip", &[], None).await;
+        assert_eq!(r.status, 200);
+        assert!(
+            r.headers.get("content-encoding").is_none(),
+            "自动解压后应删 CE：{:?}",
+            r.headers
+        );
+        assert!(
+            r.headers.get("content-length").is_none(),
+            "自动解压后应删 CL：{:?}",
+            r.headers
+        );
+        assert_eq!(r.body, b"h2-gzip-ok");
+        let raw = got.await.expect("上游记录任务");
+        let head = String::from_utf8_lossy(&raw).to_string();
+        assert!(
+            head.to_ascii_lowercase().contains("accept-encoding: gzip"),
+            "上游应看到自动加的 AE：{head}"
+        );
+        close_h2_client(send, conn, task).await;
     }
 
     // ---- 一个"永远不返回证书"的解析器，只为把 ServerConfig 造出来 ----

@@ -12,9 +12,11 @@ the proxy.  The timer covers bytes on the wire only: process startup, login, the
 port-readiness probes and the RSS baseline are all excluded.
 
 Defaults match the normal TCP-proxy path: frp wire protocol v1, tcpMux enabled,
-no TLS, no data-plane encryption/compression.  ``--encrypt`` turns on the
-data-plane AES-128-CFB layer (``useEncryption``), ``--compress`` turns on Snappy,
-and ``--no-tcp-mux`` disables yamux.  Those are the knobs the round-11
+transport TLS enabled (the client defaults to ``tls_enable=true``), no data-plane
+encryption/compression.  ``--no-tls`` disables transport TLS (needed to reach the
+Linux io_uring fast path, which only accepts bare TcpStreams); ``--encrypt`` turns
+on the data-plane AES-128-CFB layer (``useEncryption``), ``--compress`` turns on
+Snappy, and ``--no-tcp-mux`` disables yamux.  Those are the knobs the round-11
 opt-level profile measurements care about.
 
 Both Windows and Linux are supported (stdlib Python only).  ``--rss`` additionally
@@ -204,6 +206,7 @@ def write_client_config(
     remote_port: int,
     official: bool,
     tcp_mux: bool,
+    tls: bool,
     encrypt: bool,
     compress: bool,
 ) -> None:
@@ -216,6 +219,8 @@ def write_client_config(
             'log.level = "warn"',
             "loginFailExit = true",
         ]
+        if not tls:
+            lines.append("transport.tls.enable = false")
         if not tcp_mux:
             lines += ["", "[transport]", "tcpMux = false"]
         lines += [
@@ -241,6 +246,8 @@ def write_client_config(
             "login_fail_exit = true",
             'log_level = "warn"',
         ]
+        if not tls:
+            lines.append("tls_enable = false")
         if not tcp_mux:
             lines.append("tcp_mux = false")
         lines += [
@@ -456,6 +463,7 @@ def run_trial(
         remote_port,
         impl.official,
         tcp_mux=not args.no_tcp_mux,
+        tls=not args.no_tls,
         encrypt=args.encrypt,
         compress=args.compress,
     )
@@ -536,6 +544,7 @@ def run_trial(
             "encrypt": args.encrypt,
             "compress": args.compress,
             "tcp_mux": not args.no_tcp_mux,
+            "tls": not args.no_tls,
         }
         if sampler is not None:
             rss = sampler.summary()
@@ -584,6 +593,8 @@ def main() -> int:
                     help="enable Snappy data-plane compression")
     ap.add_argument("--no-tcp-mux", action="store_true",
                     help="disable yamux (tcpMux=false on both ends)")
+    ap.add_argument("--no-tls", action="store_true",
+                    help="disable transport TLS (tls_enable=false; required for bare-TcpStream io_uring)")
     ap.add_argument("--rss", action="store_true",
                     help="Linux only: sample the server's VmRSS during transfer")
     ap.add_argument("--timeout", type=float, default=120.0,

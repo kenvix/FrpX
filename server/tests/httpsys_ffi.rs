@@ -83,6 +83,7 @@ fn make_dispatch(capture: Arc<Mutex<Capture>>) -> HttpSysDispatch {
         let result = match path.as_str() {
             "/collect" => handle_collect(&queue, &request),
             "/ping" => handle_ping(&queue, &request),
+            "/final" => handle_final_body(&queue, &request),
             "/chunked-resp" => handle_chunked_response(&queue, &request),
             "/eof-resp" => handle_eof_response(&queue, &request),
             "/eof-empty" => handle_eof_empty_response(&queue, &request),
@@ -125,6 +126,20 @@ fn handle_ping(queue: &HttpSysQueue, request: &RawHttpRequest) -> io::Result<()>
     )?;
     queue.send_response_body(request.request_id, b"pong", false)?;
     queue.finish_response(request.request_id, false)
+}
+
+/// `send_response_body_final` must complete the response in the entity-body
+/// call itself (flags=0) so the next keep-alive request is served without a
+/// separate empty `finish_response`.
+fn handle_final_body(queue: &HttpSysQueue, request: &RawHttpRequest) -> io::Result<()> {
+    queue.send_response_head(
+        request.request_id,
+        200,
+        "OK",
+        &[("Content-Type", "text/plain"), ("Content-Length", "5")],
+        true,
+    )?;
+    queue.send_response_body_final(request.request_id, b"final", false)
 }
 
 fn handle_collect(queue: &HttpSysQueue, request: &RawHttpRequest) -> io::Result<()> {
@@ -828,6 +843,48 @@ async fn response_framing_content_length_chunked_and_close_delimited() {
             "empty final DISCONNECT must close the connection"
         );
 
+        assert_no_dispatch_errors(&capture);
+        queue.shutdown();
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test]
+async fn final_response_body_call_completes_keepalive_response() {
+    let _guard = test_guard();
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let (queue, capture, port) =
+            start_server(|port| vec![format!("http://127.0.0.1:{port}/")], 2);
+        let host = format!("127.0.0.1:{port}");
+        let mut stream = open(port).await;
+        // Two requests on one keep-alive connection. Each response ends with
+        // `send_response_body_final(.., false)` = flags 0 in the entity-body
+        // call itself; no separate empty finish_response FFI call is issued.
+        for (i, conn) in ["keep-alive", "close"].iter().enumerate() {
+            send_raw(
+                &mut stream,
+                format!("GET /final HTTP/1.1\r\nHost: {host}\r\nConnection: {conn}\r\n\r\n")
+                    .as_bytes(),
+            )
+            .await;
+            let response = read_client_response(&mut stream, false).await.unwrap();
+            assert_eq!(response.head.status, 200, "request {i}");
+            assert_eq!(response.body, b"final", "request {i}");
+            if i == 0 {
+                assert!(
+                    !response
+                        .head
+                        .tokens("connection")
+                        .iter()
+                        .any(|token| token == "close"),
+                    "final flags=0 must keep the connection alive: {:?}",
+                    response.head.headers
+                );
+            }
+        }
+        let mut trailing = [0u8; 1];
+        assert_eq!(stream.read(&mut trailing).await.unwrap(), 0);
         assert_no_dispatch_errors(&capture);
         queue.shutdown();
     })

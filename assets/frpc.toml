@@ -401,11 +401,14 @@ log_level = "info"
 #   autoAssign = true
 #   gateway = ""
 #   mtu = 1400
+#   # 与官方 frpc 互通时使用官方线协议（NFRP 扩展，默认 native）：
+#   # mode = "official"       # 需显式 address；官方对端保持标准 virtual_net 配置
 
 # ---- PROXY Protocol（写在各条 [[proxies]] 里）----
 # 让内网服务能拿到**真实客户端 IP**，而不是"连上来的那个客户端"的地址。
-# 在 [[proxies]] 段里加一行即可：
+# 首选写在 [proxies.transport] 里（也兼容直接写在 [[proxies]] 顶层）：
 #
+#   [proxies.transport]
 #   proxyProtocolVersion = "v1"     # 文本格式，兼容面最广
 #   proxyProtocolVersion = "v2"     # 二进制格式（HAProxy / Nginx 1.13+）
 #

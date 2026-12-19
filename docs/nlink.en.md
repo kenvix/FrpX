@@ -16,7 +16,7 @@
 NLink is an extension layer that NFrp defines on top of the standard frp wire protocol. It carries capabilities that the standard protocol has no place to express. It shares the same connection as v1 and v2: it does not change the fields, ordering, or semantics of standard frames, and it does not require the peer to implement it.
 
 :::callout Status: available since v0.7.4, disabled by default
-Every capability is implemented and covered by the 22 end-to-end cases in `server/tests/nlink_e2e.rs`. Both the server and the client must set `[nlink] enable = true` explicitly. When disabled, behaviour is identical to 0.6.x.
+Every capability is implemented and covered by the 24 end-to-end cases in `server/tests/nlink_e2e.rs`. Both the server and the client must set `[nlink] enable = true` explicitly. When disabled, behaviour is identical to 0.6.x.
 :::
 
 ## Scope
@@ -169,7 +169,7 @@ Mitigations:
 # frps
 [nlink]
 enable = true
-# features = ["quic", "resume", "trace"]   # empty = negotiate only, enable nothing
+# features = ["quic", "resume", "trace"]   # empty = no capability enabled (no preamble sent)
 quic_listen = "0.0.0.0:7000"               # empty = no QUIC listener
 resume_ttl = 30                            # resume retention in seconds
 ```
@@ -180,7 +180,11 @@ resume_ttl = 30                            # resume retention in seconds
 enable = true
 resume = true      # resume with the same connection id after a drop
 quic = true        # connect to the server over QUIC (requires quic_listen)
+# batch_work_conn = 4   # requested batch size; capped by the server's value (0 = server default)
+# knock_secret = "shared knock secret"   # periodically knock explicit TCP remotePorts
 ```
+
+`features = []` no longer implicitly enables `trace`: with no active capability the client sends no preamble. `batch_work_conn` is sent in the preamble only when both sides negotiate batch-work support; the effective batch is `min(client request, server batch_work_conn)`, and a server value of 0 disables batching. When `knock_secret` is set, the built-in client knocker periodically sends the 33-byte sequence to every explicitly configured TCP `remotePort`; auto-assigned ports are not supported, and the visitor must share the source IP seen by the server.
 
 Official frpc / frps do not recognise the preamble and will treat the first byte as a v1 message header, then fail. The client catches that failure, falls back to standard mode, retries exactly once, logs one warning, and the tunnel keeps working.
 
@@ -246,7 +250,7 @@ On the same port, the NLink preamble, the v2 magic and the v1 `{` first byte nev
 
 ### 5. Testability
 
-Every row of the compatibility matrix has a matching end-to-end case. There are 22 NLink cases covering resume, identity, knocking, rate limiting, QUIC, gating, and old-client fallback. The matrix itself is checked by a test: a case-name mismatch fails CI.
+Every row of the compatibility matrix has a matching end-to-end case. There are 24 NLink cases covering resume, identity, knocking, rate limiting, QUIC, gating, and old-client fallback. The matrix itself is checked by a test: a case-name mismatch fails CI.
 
 ## Explicitly out of scope
 

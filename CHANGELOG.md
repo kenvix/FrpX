@@ -50,6 +50,46 @@
 
 ### Added
 
+- **Round 29（xtcp 官方 NatHole 混合互操作 4 个阻断修复 + 1 个预检对齐）** —— 问题：用本地 STUN
+  mock 跑官方 frp v0.72.1 × NFRP 的 8 组 xtcp 互操作矩阵，发现三条只在混合拓扑
+  暴露的阻断：(1) NFRP frps 的官方 NatHole 控制器把 `StartWorkConn`+`NatHoleSid`
+  写到工作连接后直接 drop，官方 frpc（默认 tcpMux/yamux）的 `readNatHoleSid`
+  只看到 `connection reset`（NFRP frps + 官方 provider/visitor 修复前 4 次里
+  首轮打洞全失败：2 次等重试 ~8s 后才成功、2 次 12s 超时）；
+  (2) 客户端注册窗口 / BatchReq 里生成的 work conn 传 `p2p_route=None`，官方 frps
+  登录后预取的那条 work conn 被 NatHole 选中时被当普通中继转发 SID（官方 frps +
+  NFRP provider/visitor 修复前 3/3 失败）；(3) 官方 frpc xtcp visitor 把 UDP 对端
+  `raddr.String()`（`"IP:port"`）当 QUIC SNI，rustls 0.23 以
+  `ServerNameMustContainOneHostName` 拒绝（官方 Go TLS 接受），官方 visitor↔NFRP
+  provider 的 NNO/ONO QUIC 握手全部失败；(4) 同两组 KCP 在 Windows 上也会
+  因向已关闭候选端口 `send_to` 触发 ICMP，随后 `recv_from` 返回
+  WSAECONNRESET(10054) 被 `kcp_accept` 当致命错误（官方 KCP visitor 会先关
+  listenConn 再 DialUDP）。结论：`server/src/nathole_official.rs` 写完 SID 后
+  `shutdown_with_timeout`（flush + FIN）；`client/src/session.rs` 的注册窗口
+  `ReqWorkConn` / `BatchReq` 透传 `p2p_route`；`third_party/rustls`（0.23.46
+  单 hunk，`[patch.crates-io]`）把 Invalid SNI 按无 SNI 处理；`client/src/p2p.rs`
+  的 `kcp_accept` 忽略 UDP 瞬时 `recv_from` 错误继续等首包。修复后 QUIC 与 KCP
+  各 8 组 OOO/NOO/ONN/NNN/NNO/OON/ONO/NON 全部直连成功（数据面 0ms 往返）；
+  另：NFRP 的 visitors 表混合了 stcp/sudp/xtcp，官方 NatHoleController 只为
+  xtcp 注册；对 stcp/sudp 名字的 precheck 原先会回成功再空等 10s，现与官方
+  一样直接回 `xtcp server for [..] doesn't exist`。
+  回归测试：`nat_hole_sid_work_conn_is_shutdown_gracefully`、
+  `nat_hole_sid_over_yamux_is_readable_then_clean_eof`、
+  `req_work_conn_during_registration_keeps_p2p_route_for_nathole`、
+  `kcp_accept_tolerates_udp_icmp_recv_error`、
+  `nathole_precheck_rejects_non_xtcp_visitor_entries`、`client/tests/nathole_sni.rs`；
+  `cargo vet --locked` 通过。
+
+- **Round 29（官方 STCP VirtualNet 线协议互通）** —— 问题：NFrp 的 VirtualNet 是
+  独立 `vnet_port` 控制面，官方 v0.72.1 是 STCP `virtual_net` 插件 + 本机 TUN
+  controller（此前 README 明确写「不互通」）。结论：客户端新增 `virtualNet.mode =
+  "official"`（默认仍为 native），复刻官方 `pkg/vnet/controller.go` 的源 IP 学习 /
+  visitor `/32`、`/128` 主机路由 / 10s、60–300s 退避；帧仍为 `[u32 LE len][IP packet]`。
+  frps 无需改动：官方 frps 与未配 `vnet_port` 的 NFRP frps 都只转发普通 STCP。
+  WSL2 实测官方 frpc v0.72.1 与 NFRP 双向、NFRP↔NFRP、TLS/yamux 默认与关闭、IPv4
+  与 IPv6 的 ping + HTTP 全部通过；集成测试 `client/src/vnet_wire.rs`（路由替换/旧
+  连接清理/退避）与 `common/tests/vnet_ipv6_config.rs`（mode 校验与 strict 解析）。
+
 - **Round 26（Windows HTTP.sys offload，默认开启）** —— 问题：Windows 上 frps 的
   vhost HTTP/HTTPS 与升级传输全在用户态 Tokio 里逐字节解析/拷贝，无法利用内核
   HTTP.sys 的连接管理、TLS 终止与 HTTP/2；结论：新增 `[httpSys]` 配置（Windows
@@ -126,6 +166,35 @@
   KCP TLS/admin API 等回归；`cargo vet --locked` 371 条 exemption（新增
   atomic-waker/fnv/h2/http）；修正 pprof cmdline 在单 argv 测试进程下的断言；
   文档同步 h2c、HTTP.sys、pprof/assets、store、OIDC、VNet IPv6 等说明。
+- **Round 29（TLS 尾部丢失 + pprof 真实可用的合成 trace）** —— 修复 `tcpMux=false`
+  原始 TLS work-conn 在 `relay_between` 只写不 flush 导致 1MiB 响应末尾 12–64KiB
+  永久滞留（HTTP.sys/raw 超时）的严重 bug：`RelayPhase::Flushing` 每块写后强制
+  `poll_flush`；pprof `trace` 不再 501，返回 `go tool trace` 可解析的 Go 1.26
+  trace v2（明确标注 synthetic，含真实过程内存/线程数）；pprof 防止
+  `seconds=i64::MAX` 与匿名长等待占满 128 连接（300s 上限/溢出即返/取消感知/
+  独立 16 槽 503）；修复百分号编码 DELETE 的 CSRF 绕过、HEAD API 405 等。
+- **Round 29（官方 parity 进一步收紧）** —— raw vhost 请求 CL+TE/重复相同 CL 归一化、
+  非 chunked TE 501、malformed chunk 404、Date、Content-Type 嗅探、HTTP/1.0
+  响应行为、gzip/Expect 边界；h2c RST-after-1xx 取消、无 `:authority` 时 Host
+  回退、提前 413 宽限；static_file 官方 gzip 语义、multi-range、If-Range/校验器、
+  Date、index 符号链接逃逸限制；http_proxy auth/CONNECT/1xx/gzip/CL/缓冲、
+  `requestHeaders`/`responseHeaders` 落到普通 HTTP 代理、SOCKS5 错误回复与真实
+  BND；任意 scheme 绝对 URI 的 421/Host 与重复 Host 400；admin 未知 v2 纯文本 404、
+  `Restricted` realm、healthz/favicon；legacy INI includes/格式、localIP/localPort
+  默认、proxyProtocolVersion 精确集合、allowPorts 语义、`-c ""`。
+- **Round 29（OIDC / NLink / VirtualNet / xtcp / tcpmux / I/O）** —— OIDC 未知
+  `kid` 首次验签同步单飞刷新（10s 超时/限速/旧 keys 回退）、issuer/alg/nbf/jsonTime/
+  aud/空 kid 等 go-oidc 语义；NLink 批量条数 TLV 协商、内置 knock 发送、
+  `features=[]` 不再隐式 trace、临时回退；VirtualNet 新增 opt-in
+  `virtualNet.mode="official"`（client-only，STCP 线协议，与官方 frpc 双向互通）；
+  xtcp/stcp/sudp 官方混用修复（NatHoleSid shutdown、注册窗口 p2p_route、非法
+  QUIC SNI 容忍的最小 vendored rustls patch、KCP 瞬时错误、非 xtcp NatHoleVisitor
+  报错）；tcpmux Basic 空密码/authority/obs-fold/CL-TE/407/custom404Page 修复；
+  io_uring CI 特性门与 `--no-tls` 基准，实测无吞吐增益，维持 opt-in/off；
+  Windows IOCP 仍为 Tokio/mio readiness（不宣称自有 IOCP）。
+- **Round 29（质量门）** —— 测试总数 2717→2809；`cargo vet --locked` 370 条
+  exemption（vendored rustls 作为 path crate，无新增策略）；docs 全量清除
+  trace-501/旧 admin/plugin 说明并修正配置示例与 nlink 片段。
 
 ### Docs
 
