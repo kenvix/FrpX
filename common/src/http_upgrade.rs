@@ -1,7 +1,7 @@
 //! HTTP/1.1 Upgrade 传输（frp 私有裸流协议）。
 //!
 //! 这是 `websocket` / `wss` 的「去掉 WebSocket 帧」版本：客户端先通过
-//! `HTTP/1.1 GET` + `Connection: Upgrade` 完成升级，服务端回 `101`，之后
+//! `HTTP/1.1 GET` + Connection: Upgrade 完成升级，服务端回 `101`，之后
 //! 连接上跑的就是**原始字节流**（yamux / frp 握手照旧）。
 //!
 //! 两种伪装方式：
@@ -296,7 +296,7 @@ where
     if !connection_has_upgrade(&head_text) {
         respond_error(&mut stream, 400, "Bad Request", write_timeout).await?;
         return Err(HttpUpgradeError::Handshake(
-            "缺少 `Connection: Upgrade`".into(),
+            "缺少 Connection: Upgrade".into(),
         ));
     }
     let Some(kind) = upgrade_kind_from_head(&head_text) else {
@@ -306,7 +306,7 @@ where
             .trim()
             .to_string();
         return Err(HttpUpgradeError::Handshake(if saw.is_empty() {
-            "缺少 `Upgrade` 头".into()
+            "缺少 Upgrade 头".into()
         } else {
             format!("不支持的 Upgrade 令牌 {saw:?}（只接受 frp / websocket / ws）")
         }));

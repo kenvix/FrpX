@@ -812,7 +812,7 @@ fn split_host_port(addr: &str) -> Result<(String, u16)> {
             let p = tail.strip_prefix(':').unwrap_or("0");
             return Ok((h.to_string(), p.parse().context("端口不是数字")?));
         }
-        bail!("IPv6 地址缺少 `]`：{addr}");
+        bail!("IPv6 地址缺少 ]：{addr}");
     }
     match addr.rsplit_once(':') {
         Some((h, p)) => Ok((h.to_string(), p.parse().context("端口不是数字")?)),

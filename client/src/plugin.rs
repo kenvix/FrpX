@@ -234,7 +234,7 @@ impl Plugin {
                      请启用 featureGates.VirtualNet + virtualNet.address（服务端 vnet_port / [vnet] subnet），\
                      并让访客端也用 virtual_net 插件（它由原生 VirtualNet 路由，不再向此代理建 stcp 连接）。\
                      若要使用官方 frp 的 STCP VirtualNet 线协议，请在两端客户端设置 \
-                     `[virtualNet] mode = \"official\"`。\
+                     [virtualNet] mode = \"official\"。\
                      若要继续使用普通 stcp 访客，请去掉本代理的 virtual_net 插件并改为普通后端。",
                     ctx.proxy_name
                 ))

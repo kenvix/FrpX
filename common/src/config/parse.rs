@@ -187,7 +187,7 @@ fn deserialize_strict<T: DeserializeOwned>(value: &toml::Value, kind: &str) -> R
     if strict_config_enabled() {
         if let Some(path) = ignored.first() {
             return Err(crate::error::Error::Protocol(format!(
-                "invalid {kind} config: unknown field `{path}`"
+                "invalid {kind} config: unknown field {path}"
             )));
         }
     }

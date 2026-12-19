@@ -920,9 +920,9 @@ mod tun_linux;
 #[cfg(target_os = "linux")]
 pub use tun_linux::{open_tun, Tun};
 
-/// Linux 内核 TUN 命名模板：`%d` 由内核展开成最小可用序号（`nfrp0`、`nfrp1`…）。
+/// Linux 内核 TUN 命名模板：%d 由内核展开成最小可用序号（`nfrp0`、`nfrp1`…）。
 ///
-/// **Windows 的 Wintun 不展开 `%d`**：名字只是适配器显示名，原样写 `nfrp%d`
+/// **Windows 的 Wintun 不展开 %d**：名字只是适配器显示名，原样写 `nfrp%d`
 /// 会让同一台机器上的多个 VNet 客户端撞进同一个适配器。Windows 侧请用
 /// [`platform_tun_name`]（每次都生成唯一名字），不要直接把这个模板传给它。
 pub const TUN_NAME_TEMPLATE: &str = "nfrp%d";
@@ -934,7 +934,7 @@ pub const WINTUN_ADAPTER_NAME_MAX_CHARS: usize = 127;
 ///
 /// * 非空，UTF-16 长度不超过 [`WINTUN_ADAPTER_NAME_MAX_CHARS`]；
 /// * 不含控制字符；
-/// * 不含 `%`：Windows 不会展开 Linux 的 `%d` 模板，原样带 `%` 的名字说明
+/// * 不含 %：Windows 不会展开 Linux 的 %d 模板，原样带 % 的名字说明
 ///   调用方把 Linux 的 `nfrp%d` 直接传过来了（多实例会撞名），这里直接拒绝。
 ///
 /// 允许空格等普通显示字符（Wintun 的名字是"网络连接"里的显示名，和 Linux
@@ -953,7 +953,7 @@ pub fn validate_wintun_adapter_name(name: &str) -> anyhow::Result<()> {
         anyhow::bail!("Wintun 适配器名不能包含控制字符");
     }
     if name.contains('%') {
-        anyhow::bail!("Wintun 适配器名不能含 `%`（Windows 不展开 Linux 的 `%d` 模板）：{name:?}");
+        anyhow::bail!("Wintun 适配器名不能含 %（Windows 不展开 Linux 的 %d 模板）：{name:?}");
     }
     Ok(())
 }

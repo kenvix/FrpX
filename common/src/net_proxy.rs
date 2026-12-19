@@ -372,7 +372,7 @@ fn split_host_port(hostport: &str, scheme: &str) -> Result<(String, u16)> {
                 _ => {
                     let p = tail
                         .strip_prefix(':')
-                        .ok_or_else(|| anyhow!("代理地址 `]` 之后只能是 `:port`：{hostport}"))?;
+                        .ok_or_else(|| anyhow!("代理地址 ] 之后只能是 :port：{hostport}"))?;
                     if p.is_empty() {
                         default_port(scheme)
                     } else {
@@ -386,7 +386,7 @@ fn split_host_port(hostport: &str, scheme: &str) -> Result<(String, u16)> {
             }
             return Ok((host, p));
         }
-        bail!("代理地址的 IPv6 字面量没有闭合的 `]`：{hostport}");
+        bail!("代理地址的 IPv6 字面量没有闭合的 ]：{hostport}");
     }
     match hostport.rsplit_once(':') {
         Some((h, p)) if !p.is_empty() => {

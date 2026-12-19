@@ -198,6 +198,14 @@
 
 ### Fixed
 
+- **Round 31（终端消息不再夹 Markdown 记号 + HTTP.sys offload 成功通知）** ——
+  运行期告警/错误原本把 README 风格的 `**粗体**`、反引号代码原样打到终端；
+  现直接改消息字面量去掉记号（仍由 WARN/ERROR 级别着色），不再引入渲染器。
+  新增启动期 `HTTP.sys offload 已成功启用：N 个 URL 组由内核接管（...）` 汇总
+  通知（在此前逐组 `已启用/已接管` 日志之外），并保持 Windows 默认启用。
+  同时收紧 Round 30 的 `Connection` 保留逻辑：只有 `Connection` 真点名
+  host/content-length 时才克隆对应值，避免普通请求每请求两个多余 String 分配。
+
 - **Round 30（R30-07：VirtualNet 热重载回成功却沿用旧 TUN）** —— 问题：`client/src/reload.rs`
   只拒绝 native ↔ official 的 `mode` 切换；official 模式改 `virtualNet.address` / `mtu`
   后 reload 回成功，但启动时创建的 TUN / 路由 / 线协议运行时不变（停用再启用也复用旧

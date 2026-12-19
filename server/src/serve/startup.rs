@@ -1099,7 +1099,7 @@ where
                 );
             }
         } else {
-            info!("NLink v1 开关打开但 `features` 为空：只协商、不启用任何扩展能力");
+            info!("NLink v1 开关打开但 features 为空：只协商、不启用任何扩展能力");
         }
     }
     registry.set_nlink(nlink_rt.clone());
@@ -1406,7 +1406,7 @@ where
             && !cfg.allow_insecure_dashboard
         {
             anyhow::bail!(
-                "拒绝启动面板：bind_addr = {:?} 是对外地址，但没有配置**完整的**凭据\
+                "拒绝启动面板：bind_addr = {:?} 是对外地址，但没有配置完整的凭据\
                  （dashboard_user 与 dashboard_pwd 都非空才行）。\
                  要么配齐用户名密码，要么把 bind_addr 改成 127.0.0.1，\
                  要么显式写 allow_insecure_dashboard = true。",
@@ -1715,6 +1715,59 @@ where
         }
     }
 
+    // HTTP.sys offload 成功通知：上面的每组日志偏技术细节；这里在所有监听
+    // 都就绪后给一条醒目的成功汇总，避免用户只看到 warning/fallback 而怀疑
+    // 内核 offload 到底有没有生效（`**...**` 由终端 Markdown 渲染器加粗高亮；
+    // 重定向/日志文件里则自动去记号）。
+    #[cfg(target_os = "windows")]
+    {
+        let groups: usize = http_sys_bounds.iter().map(|b| b.queue_count()).sum();
+        if groups > 0 {
+            let mut http_ports: Vec<u16> = http_sys_bounds
+                .iter()
+                .flat_map(|b| b.http_ports.iter().copied())
+                .collect();
+            let mut https_ports: Vec<u16> = http_sys_bounds
+                .iter()
+                .flat_map(|b| b.https_ports.iter().copied())
+                .collect();
+            http_ports.sort_unstable();
+            http_ports.dedup();
+            https_ports.sort_unstable();
+            https_ports.dedup();
+            let admin_groups = groups.saturating_sub(http_ports.len() + https_ports.len());
+            let mut targets = Vec::new();
+            if !http_ports.is_empty() {
+                targets.push(format!(
+                    "HTTP vhost :{}",
+                    http_ports
+                        .iter()
+                        .map(u16::to_string)
+                        .collect::<Vec<_>>()
+                        .join(",")
+                ));
+            }
+            if !https_ports.is_empty() {
+                targets.push(format!(
+                    "HTTPS vhost :{}",
+                    https_ports
+                        .iter()
+                        .map(u16::to_string)
+                        .collect::<Vec<_>>()
+                        .join(",")
+                ));
+            }
+            if admin_groups > 0 {
+                targets.push(format!("管理监听 {admin_groups} 组"));
+            }
+            info!(
+                "HTTP.sys offload 已成功启用：{groups} 个 URL 组由内核接管（{}）；\
+                 HTTP 解析与连接管理不再走 raw listener",
+                targets.join("、")
+            );
+        }
+    }
+
     // Round 10：主控制监听器的 accept 错误**不能** `?` 出去 —— 一次瞬态
     // EMFILE / WSAECONNRESET 会让 `serve_on_with` 返回 Err，`StartupTasks::drop`
     // 随即 abort 掉 vhost / QUIC / KCP / 面板 / SSH 全部监听器，整个进程退出。
@@ -1903,7 +1956,7 @@ fn log_limits(registry: &Registry, cfg: &ServerConfig) {
             warn!("未配置任何资源上限：单个客户端即可耗尽服务端连接/代理配额");
         } else {
             warn!(
-                "未配置任何资源上限，且监听在对外地址 {}：**任何**能连上本端口的人\
+                "未配置任何资源上限，且监听在对外地址 {}：任何能连上本端口的人\
                  （未配 token 时就是字面意义上的任何人）都可以不断建连接 / 占代理名额，\
                  把服务端拖垮。对外提供服务时建议至少配 max_clients 与 max_total_conns。",
                 cfg.bind_addr

@@ -296,7 +296,7 @@ async fn main() -> Result<()> {
     // 实际跑的是明文，日志里一个字都没有。这里必须明说，不能留"配了就等于生效"的错觉。
     if !cfg.unsupported_fields.is_empty() {
         warn!(
-            "配置里有 {} 项字段是官方 frp 支持、但 nfrp **未实现**的，已按默认值忽略：{} \
+            "配置里有 {} 项字段是官方 frp 支持、但 nfrp 未实现的，已按默认值忽略：{} \
              —— 它们不会生效（尤其是 useEncryption / useCompression：写了也仍是明文、不压缩）",
             cfg.unsupported_fields.len(),
             cfg.unsupported_fields.join(", ")
@@ -320,7 +320,7 @@ async fn main() -> Result<()> {
                 proxy = %p.name,
                 value = %bad,
                 "proxyProtocolVersion 只认 \"v1\" / \"v2\"（大小写不敏感），\
-                 其它值一律**不启用** PROXY 协议，已按不启用处理"
+                 其它值一律不启用 PROXY 协议，已按不启用处理"
             );
         }
     }

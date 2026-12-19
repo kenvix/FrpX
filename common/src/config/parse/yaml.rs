@@ -354,7 +354,7 @@ impl TreeBuilder {
             .anchors
             .get(anchor)
             .cloned()
-            .ok_or_else(|| format!("yaml: unknown anchor `{anchor}` referenced"))?;
+            .ok_or_else(|| format!("yaml: unknown anchor {anchor} referenced"))?;
         self.attach(node)
     }
 
@@ -652,7 +652,7 @@ fn resolve_tagged(tag: &str, raw: &str) -> Result<Resolved, String> {
         });
     }
     Err(format!(
-        "cannot decode !!{} `{raw}` as a !!{}",
+        "cannot decode !!{} {raw} as a !!{}",
         resolved.tag, tag
     ))
 }

@@ -1150,13 +1150,13 @@ fn parse_host_port(authority: &str) -> Result<(String, Option<u16>)> {
     if let Some(rest) = authority.strip_prefix('[') {
         let (host, tail) = rest
             .split_once(']')
-            .ok_or_else(|| anyhow!("URL 的 IPv6 字面量缺少 `]`：{authority}"))?;
+            .ok_or_else(|| anyhow!("URL 的 IPv6 字面量缺少 ]：{authority}"))?;
         let port = match tail {
             "" => None,
             _ => {
                 let p = tail
                     .strip_prefix(':')
-                    .ok_or_else(|| anyhow!("URL 主机 `]` 之后只能是 `:port`：{authority}"))?;
+                    .ok_or_else(|| anyhow!("URL 主机 ] 之后只能是 :port：{authority}"))?;
                 if p.is_empty() {
                     None
                 } else {

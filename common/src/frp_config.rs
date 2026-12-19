@@ -297,20 +297,18 @@ fn hoist(t: &mut toml::Table, path: &[&str], pairs: Renames) {
 //   等官方支持但 NFrp 没实现的字段仍被接受（与官方配置兼容，不误杀）。
 
 fn invalid_field_type(kind: &str, path: &str) -> Error {
-    Error::Protocol(format!("invalid {kind} config: `{path}` has invalid type"))
+    Error::Protocol(format!("invalid {kind} config: {path} has invalid type"))
 }
 
 fn unknown_field(kind: &str, path: &str, key: &str) -> Error {
-    Error::Protocol(format!(
-        "invalid {kind} config: unknown field `{path}.{key}`"
-    ))
+    Error::Protocol(format!("invalid {kind} config: unknown field {path}.{key}"))
 }
 
 /// 按类型判定的 strict unknown field（与 [`validate_proxy_fields_by_type`]
 /// 的报错口径一致，供 normalize 阶段已提前搬走的字段使用）。
 fn unknown_typed_field(kind: &str, index: usize, ty: &str, official: &str) -> Error {
     Error::Protocol(format!(
-        "invalid client config: {kind}[{index}] (type {ty}): unknown field `{official}`"
+        "invalid client config: {kind}[{index}] (type {ty}): unknown field {official}"
     ))
 }
 
@@ -330,7 +328,7 @@ fn take_table_ci(
     match t.remove(&actual) {
         Some(Value::Table(sub)) => Ok(Some(sub)),
         Some(_) => Err(Error::Protocol(format!(
-            "invalid {kind} config: `{display}` must be a table"
+            "invalid {kind} config: {display} must be a table"
         ))),
         None => Ok(None),
     }
@@ -873,13 +871,13 @@ fn take_header_operations(
     };
     let Some(Value::Table(set)) = ops.remove(&actual) else {
         return Err(Error::Protocol(format!(
-            "invalid {kind} config: `{full}.set` must be a table"
+            "invalid {kind} config: {full}.set must be a table"
         )));
     };
     for (header, value) in &set {
         if !matches!(value, Value::String(_)) {
             return Err(Error::Protocol(format!(
-                "invalid {kind} config: `{full}.set.{header}` must be a string"
+                "invalid {kind} config: {full}.set.{header} must be a string"
             )));
         }
     }
@@ -1791,7 +1789,7 @@ pub fn validate_proxy_fields_by_type(root: &toml::Value) -> Result<()> {
         for (key, official) in forbidden {
             if t.contains_key(*key) {
                 return Err(Error::Protocol(format!(
-                    "invalid client config: proxies[{index}] (type {ty}): unknown field `{official}`"
+                    "invalid client config: proxies[{index}] (type {ty}): unknown field {official}"
                 )));
             }
         }

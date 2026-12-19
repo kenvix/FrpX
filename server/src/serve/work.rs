@@ -331,7 +331,7 @@ async fn handle_work_inner(
         //   （避免下游解析器被新类型打乱）。
         let detail = if msg.privilege_key.is_empty() {
             format!(
-                "工作连接以**无凭证 + 同源 IP** 放行（客户端未声明 workConnCred 能力，\
+                "工作连接以无凭证 + 同源 IP 放行（客户端未声明 workConnCred 能力，\
                  判据仅源 IP={}）；若要收紧请升级客户端到 ≥0.5.5",
                 peer.ip()
             )

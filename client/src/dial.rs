@@ -343,8 +343,8 @@ fn parse_local_bind(raw: &str) -> Result<std::net::SocketAddr> {
         return Ok(std::net::SocketAddr::new(ip, 0));
     }
     Err(anyhow!(
-        "connectServerLocalIP {s:?} 不是合法地址（应为 `IP` 或 `IP:端口`；\
-         IPv6 带端口要写方括号，如 `[::1]:0`）"
+        "connectServerLocalIP {s:?} 不是合法地址（应为 IP 或 IP:端口；\
+             IPv6 带端口要写方括号，如 [::1]:0）"
     ))
 }
 
@@ -466,10 +466,10 @@ fn client_tls_options(cfg: &ClientConfig) -> (bool, tls::ClientTlsOptions<'_>) {
         || !cfg.tls_trusted_ca_file.trim().is_empty();
     if verify_tls && !tls_on {
         warn!(
-            "配置了证书校验（verifyServerCert / useSystemCa / trustedCaFile），但 **TLS 没有开启** —— \
-             证书校验**不会生效**，且链路是**明文**：\
+            "配置了证书校验（verifyServerCert / useSystemCa / trustedCaFile），但 TLS 没有开启 —— \
+             证书校验不会生效，且链路是明文：\
              登录凭据（privilege_key）可被链路上任何人嗅探并重放。\
-             请同时配上 TLS：`[transport.tls] enable = true`（或 `tls_enable = true`）。"
+             请同时配上 TLS：[transport.tls] enable = true（或 tls_enable = true）。"
         );
     }
     if verify_tls && tls_on {

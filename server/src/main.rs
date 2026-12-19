@@ -590,7 +590,7 @@ async fn main() -> Result<()> {
     // 注意放在 init_tracing 之后，否则日志根本没被订阅。
     if !cfg.unsupported_fields.is_empty() {
         tracing::warn!(
-            "配置里有 {} 项字段是官方 frps 支持、但 nfrp **未实现**的，已按默认值忽略：{}",
+            "配置里有 {} 项字段是官方 frps 支持、但 nfrp 未实现的，已按默认值忽略：{}",
             cfg.unsupported_fields.len(),
             cfg.unsupported_fields.join(", ")
         );
@@ -609,7 +609,7 @@ async fn main() -> Result<()> {
     //   这个核心承诺（官方 frpc 默认 `tls.enable = false` 时走明文）。
     if !cfg.effective_tls_force() {
         tracing::warn!(
-            "未强制 TLS（transport.tls.force = false）—— 控制通道可能以**明文**建立，\
+            "未强制 TLS（transport.tls.force = false）—— 控制通道可能以明文建立，\
              token 与登录凭据在链路上可被嗅探。\
              跨公网部署请设 transport.tls.force = true（官方 frpc 默认走明文，\
              置 true 前请确认客户端也开了 tls.enable）"
@@ -636,7 +636,7 @@ async fn main() -> Result<()> {
         // 只是 warn 不是拒绝：默认配置就是全放行，
         //   拒绝启动会让出厂配置起不来（与空 token 那条同一个考量）。
         tracing::warn!(
-            "未配置 allowPorts —— 客户端可以申请**任意**远端端口（除系统保留端口）。\
+            "未配置 allowPorts —— 客户端可以申请任意远端端口（除系统保留端口）。\
              若要限制，请配置 allowPorts = [\"20000-30000\"] 之类的范围"
         );
     }
@@ -653,7 +653,7 @@ async fn main() -> Result<()> {
     if !cfg.roles.is_empty() && !cfg.deny_unknown && cfg.default_role.is_empty() {
         tracing::warn!(
             "配置了 {} 个 [[roles]] 角色，但既没写 denyUnknown 也没写 defaultRole —— \
-             **没匹配到任何角色**的用户会拿到不受限的全权角色（可以注册任意类型代理、\
+             没匹配到任何角色的用户会拿到不受限的全权角色（可以注册任意类型代理、\
              占任意端口）。如果本意是「只有名单里的人能用」，请加 denyUnknown = true；\
              如果想给其他人一个受限角色，请加 defaultRole = \"<角色名>\"。",
             cfg.roles.len()
@@ -672,11 +672,11 @@ async fn main() -> Result<()> {
     // 判据与完整说明见 [`rbac_identity_is_unverifiable`]。
     if rbac_identity_is_unverifiable(&cfg) {
         tracing::warn!(
-            "配置了 {} 个 [[roles]] 角色，但认证方式是**共享 token** —— \
-             `user` 是客户端**自报**字段、服务端无法验证，所以**任何持有 token 的人 \
-             都可以把自己报成别人的 `user`，从而拿到那个人的全部角色**\
+            "配置了 {} 个 [[roles]] 角色，但认证方式是共享 token —— \
+             user 是客户端自报字段、服务端无法验证，所以任何持有 token 的人 \
+             都可以把自己报成别人的 user，从而拿到那个人的全部角色\
              （端口范围 / 代理类型 / 代理数 / allowManage / allow_users 白名单）。\
-             也就是说：这里的角色划分**不是**租户隔离，只是一层防误操作。\
+             也就是说：这里的角色划分不是租户隔离，只是一层防误操作。\
              需要真正的隔离请改用 [auth] method = \"oidc\"（身份来自验签过的 sub），\
              或给每个租户发独立 token 并分实例部署。",
             cfg.roles.len()
@@ -995,8 +995,8 @@ fn check_token_strength(cfg: &ServerConfig) {
             "token 强度偏低（长度 {len}，字符类 {classes} 种）：\
              v1 登录凭证是 md5(token+timestamp) 且服务端不校验时间戳新鲜性，\
              攻击者抓到一条登录报文后枚举一个候选只要 1 次 MD5。\
-             建议换成 **至少 16 位、含大小写/数字/符号** 的随机串\
-             （例如 `openssl rand -base64 24`），或用 [auth] method = \"oidc\"。"
+             建议换成至少 16 位、含大小写/数字/符号的随机串\
+             （例如 openssl rand -base64 24），或用 [auth] method = \"oidc\"。"
         );
     }
 }
@@ -1680,7 +1680,7 @@ fn validate(cfg: &ServerConfig) -> Result<()> {
         } else {
             anyhow::ensure!(
                 cfg.allow_insecure_dashboard,
-                "面板端口 {} 配在了非回环地址 {}，但没有配置**完整的**凭据 —— \
+                "面板端口 {} 配在了非回环地址 {}，但没有配置完整的凭据 —— \
                  这会让匿名者可以读面板、踢掉任意客户端、并（对 nfrp 客户端）直接开公网端口。\n\
                  请二选一：① 配置 dashboard_user + dashboard_pwd（两者都不能为空）；\
                 ② 把 bind_addr 设成 127.0.0.1 只让本机访问；\
@@ -1736,7 +1736,7 @@ fn validate(cfg: &ServerConfig) -> Result<()> {
             anyhow::ensure!(
                 cfg.allow_insecure_no_auth,
                 "未配置 token，却把 bind_addr 显式设成了对外地址 {}:{} —— \
-                 这等于对外开放一个**无认证**的 frps：任何人都能连上来注册代理、\
+                 这等于对外开放一个无认证的 frps：任何人都能连上来注册代理、\
                  申请公网端口，把你的服务器当成公共内网穿透节点。\n\
                  请三选一：① 配置 token（推荐）；\
                  ② 把 bind_addr 设成 127.0.0.1 只让本机访问；\
@@ -1754,7 +1754,7 @@ fn validate(cfg: &ServerConfig) -> Result<()> {
             // 出厂默认（用户没写过 bind_addr）：不拒绝启动，但把话说到位
             tracing::warn!(
                 "未配置 token 且正在监听对外地址 {}:{}（默认值）—— \
-                 **任何人**都能连上来注册代理、申请公网端口。\
+                 任何人都能连上来注册代理、申请公网端口。\
                  若这台机器有公网入口，请务必配置 token（或用 [acl] 限制来源 IP）；\
                  纯内网使用可忽略本告警。",
                 cfg.bind_addr,

@@ -166,7 +166,7 @@ fn verify_rejects_official_invalid_configs() {
                 "{BASE}[[visitors]]\nname = \"v\"\ntype = \"stcp\"\nserverName = \"p\"\n\
                  secretKey = \"k\"\nbindPort = 9001\nprotocol = \"quic\"\n"
             ),
-            "unknown field `protocol`",
+            "unknown field protocol",
         ),
         (
             "visitor-stcp-fallback",
@@ -174,7 +174,7 @@ fn verify_rejects_official_invalid_configs() {
                 "{BASE}[[visitors]]\nname = \"v\"\ntype = \"stcp\"\nserverName = \"p\"\n\
                  secretKey = \"k\"\nbindPort = 9001\nfallbackTo = \"other\"\n"
             ),
-            "unknown field `fallbackTo`",
+            "unknown field fallbackTo",
         ),
         (
             "visitor-stcp-nattraversal",
@@ -183,7 +183,7 @@ fn verify_rejects_official_invalid_configs() {
                  secretKey = \"k\"\nbindPort = 9001\n[visitors.natTraversal]\n\
                  disableAssistedAddrs = true\n"
             ),
-            "unknown field `natTraversal`",
+            "unknown field natTraversal",
         ),
     ];
     let dir = TempDir::new("invalid");

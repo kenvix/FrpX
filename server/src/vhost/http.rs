@@ -1379,9 +1379,20 @@ where
         // CL/TE 消失则请求体被当成 0 长度，chunked 尾巴还会污染下一条
         // keep-alive 请求。这里在剥头前保存规范化后的值，剥完按原值补回；
         // 后续 absolute/rewrite_host/req_headers 仍会照常覆盖 Host。
-        let preserved_host = req.get("host").map(str::to_string);
+        // 只有 `Connection` 真点名这些字段时 `strip_hop_by_hop` 才会删掉它们；
+        // 普通请求不做无条件 String 克隆（兼容逻辑不应给热路径加分配）。
+        let connection_value = req.get("connection");
+        let connection_mentions = |token: &str| {
+            connection_value
+                .is_some_and(|v| v.split(',').any(|t| t.trim().eq_ignore_ascii_case(token)))
+        };
+        let preserved_host = connection_mentions("host")
+            .then(|| req.get("host").map(str::to_string))
+            .flatten();
         let preserved_chunked = is_chunked(&req);
-        let preserved_content_length = req.get("content-length").map(str::to_string);
+        let preserved_content_length = connection_mentions("content-length")
+            .then(|| req.get("content-length").map(str::to_string))
+            .flatten();
 
         strip_hop_by_hop(&mut req);
         if req.get("host").is_none() {

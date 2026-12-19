@@ -18,7 +18,7 @@
 //!
 //! `TUNSETIFF` 只是把设备建出来，**既不配地址也不 up**。这两件事必须靠
 //! `ip addr add` / `ip link set up`（或 netlink）完成，需要 root。
-//! 这里用 `ip` 命令而不是 netlink：netlink 要写几百行，而 `iproute2`
+//! 这里用 ip 命令而不是 netlink：netlink 要写几百行，而 `iproute2`
 //! 在目标环境里几乎必然存在；失败时把命令原文回给用户，他自己敲一遍就能复现。
 
 use std::io;
@@ -201,7 +201,7 @@ impl Tun {
         Ok(tun)
     }
 
-    /// 用 `ip` 命令配地址、设 MTU、把网卡拉起来。
+    /// 用 ip 命令配地址、设 MTU、把网卡拉起来。
     fn configure(&self, addr: &str, peer: Option<&str>, mtu: u32) -> anyhow::Result<()> {
         let addr_spec = match peer {
             // `ip addr add 100.64.0.2/24 peer 100.64.0.1 dev tun0`
@@ -234,7 +234,7 @@ impl Tun {
                 }
                 Err(e) => {
                     return Err(anyhow::anyhow!(
-                        "执行 `ip` 命令失败：{e}。\
+                        "执行 ip 命令失败：{e}。\
                          需要 iproute2（Debian/Ubuntu: apt install iproute2）。"
                     ))
                 }
@@ -265,7 +265,7 @@ impl Tun {
                     let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
                     return Err(anyhow::anyhow!("ip {} 失败：{err}", args.join(" ")));
                 }
-                Err(e) => return Err(anyhow::anyhow!("执行 `ip` 命令失败：{e}")),
+                Err(e) => return Err(anyhow::anyhow!("执行 ip 命令失败：{e}")),
             }
         }
         Ok(())
@@ -311,7 +311,7 @@ impl Tun {
                 ))
             }
             Err(e) => Err(anyhow::anyhow!(
-                "执行 `ip addr del` 失败：{e}。需要 iproute2（Debian/Ubuntu: apt install iproute2）。"
+                "执行 ip addr del 失败：{e}。需要 iproute2（Debian/Ubuntu: apt install iproute2）。"
             )),
         }
     }

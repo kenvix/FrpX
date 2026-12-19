@@ -651,7 +651,7 @@ pub(super) fn reject_structured_visitor(v: &VisitorConfig) -> Result<()> {
     let raw = v.plugin_destination_ip.trim();
     if raw.is_empty() {
         return Err(crate::error::Error::Protocol(format!(
-            "访客 [{}] 的 virtual_net 插件必须配置 destinationIP（官方 `[visitors.plugin] destinationIP`）",
+            "访客 [{}] 的 virtual_net 插件必须配置 destinationIP（官方 [visitors.plugin] destinationIP）",
             v.name
         )));
     }
@@ -769,7 +769,7 @@ fn reject_unimplemented_plugin(p: &ProxyConfig) -> Result<()> {
     // 分两种情况说清楚，别让用户拿"支持的清单"去猜自己是拼错了还是官方有而这里没有。
     if missing.iter().any(|t| plugin_key(t) == plugin_key(kind)) {
         return Err(crate::error::Error::Protocol(format!(
-            "代理 [{}] 的插件 {:?} 是官方 frp 有、但 NFrp **尚未实现**的插件 —— \
+            "代理 [{}] 的插件 {:?} 是官方 frp 有、但 NFrp 尚未实现的插件 —— \
              现在放行只会让每条连接在运行期逐个失败，所以在这里直接拒绝。\n\
              官方有而 NFrp 没有的插件：{}",
             p.name,
@@ -859,7 +859,7 @@ pub fn validate_remote_proxy(p: &ProxyConfig, is_remote: bool) -> Result<()> {
             let host = local_addr_host(&p.local_addr);
             if !is_loopback_host(host) {
                 return Err(crate::error::Error::Protocol(format!(
-                    "代理 [{}] 来自远程下发，`local_addr` 只能指向本机回环地址，\
+                    "代理 [{}] 来自远程下发，local_addr 只能指向本机回环地址，\
                      收到 {:?}（主机部分 {:?}）—— 远程下发不该决定客户端往哪里连。\
                      若确实需要连别的地址，请写在本机配置文件里。",
                     p.name, p.local_addr, host
@@ -937,7 +937,7 @@ pub fn validate_remote_proxy(p: &ProxyConfig, is_remote: bool) -> Result<()> {
         if !caps.is_empty() {
             return Err(crate::error::Error::Protocol(format!(
                 "代理 [{}] 来自远程下发，不允许携带插件相关字段（{}）—— \
-                 插件决定客户端**变成什么**（本地文件服务 / 正向代理 / 私钥终结），\
+                 插件决定客户端变成什么（本地文件服务 / 正向代理 / 私钥终结），\
                  只能由本机配置文件指定。远程下发要连内网服务，请用普通 tcp/http 代理。",
                 p.name,
                 caps.join(" / ")
@@ -978,11 +978,11 @@ pub fn validate_remote_proxy(p: &ProxyConfig, is_remote: bool) -> Result<()> {
         // 一起拒掉。这里显式排除插件情形。
         if p.plugin.trim().is_empty() && p.local_addr.trim().is_empty() {
             return Err(crate::error::Error::Protocol(format!(
-                "代理 [{}] 来自远程下发，但 `local_addr` 是空的 —— \
+                "代理 [{}] 来自远程下发，但 local_addr 是空的 —— \
                  这条代理连不上任何地方，客户端会把它注册上去（面板显示「已生效」）\
-                 然后每条连接都失败。请填上内网服务地址（如 `127.0.0.1:8080`）。\
-                 ★ 注意字段名是**合并式**的 `local_addr`（`ip:port`）：\
-                 官方的 `localIP` + `localPort` 两段式在**远程下发**里不被接受，\
+                 然后每条连接都失败。请填上内网服务地址（如 127.0.0.1:8080）。\
+                 ★ 注意字段名是合并式的 local_addr（ip:port）：\
+                 官方的 localIP + localPort 两段式在远程下发里不被接受，\
                  写了也会被静默丢弃。",
                 p.name
             )));
@@ -1132,7 +1132,7 @@ pub(super) fn is_loopback_host(host: &str) -> bool {
 /// 1. 键先**整体转小写**再校验（官方 `validation.IsQualifiedName(strings.ToLower(k))`），
 ///    所以键里写大写字母不会报错；
 /// 2. 键是 Kubernetes 风格的 qualified name：`[前缀/]名字` —— 前缀（可选）是
-///    ≤253 字符的 DNS 子域，名字 ≤63 字符、以字母数字开头结尾、中间可含 `- _ .`；
+///    ≤253 字符的 DNS 子域，名字 ≤63 字符、以字母数字开头结尾、中间可含 - _ .；
 ///    多于一个 `/` 不合法；
 /// 3. 全部键值对的**总字节数**（键 + 值）不超过 256 KiB（官方
 ///    `TotalAnnotationSizeLimitB = 256 * (1 << 10)`）。
@@ -1175,21 +1175,21 @@ fn annotation_key_error(key: &str) -> Option<String> {
         [name] => *name,
         [prefix, name] => {
             if prefix.is_empty() {
-                return Some("`/` 前面不能为空".to_string());
+                return Some("/ 前面不能为空".to_string());
             }
             if !is_dns1123_subdomain(prefix) {
                 return Some(format!(
-                    "前缀 {prefix:?} 不是合法的 DNS 子域（小写字母数字与 `-`、`.`，\
+                    "前缀 {prefix:?} 不是合法的 DNS 子域（小写字母数字与 -、.，\
                      每段以字母数字开头结尾且 ≤63 字符，总长 ≤253）"
                 ));
             }
             *name
         }
-        _ => return Some("最多只能有一个 `/`（格式 `前缀/名字`）".to_string()),
+        _ => return Some("最多只能有一个 /（格式 前缀/名字）".to_string()),
     };
     if !is_qualified_name_part(name) {
         return Some(format!(
-            "名字 {name:?} 不合法（字母数字开头结尾，中间可含 `- _ .`，长度 ≤63）"
+            "名字 {name:?} 不合法（字母数字开头结尾，中间可含 - _ .，长度 ≤63）"
         ));
     }
     None

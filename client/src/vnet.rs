@@ -110,7 +110,7 @@ fn is_permanent_tun_setup_failure(err: &anyhow::Error) -> bool {
         "tunsetiff",
         "配置 tun 网卡失败",
         "把 tun 设备注册",
-        "执行 `ip` 命令失败",
+        "执行 ip 命令失败",
     ];
     MARKERS.iter().any(|marker| text.contains(marker))
 }
@@ -573,7 +573,7 @@ mod tests {
         assert!(is_permanent_tun_setup_failure(&linux_open));
 
         let ip_missing =
-            anyhow::anyhow!("创建虚拟网卡失败：执行 `ip` 命令失败：No such file or directory");
+            anyhow::anyhow!("创建虚拟网卡失败：执行 ip 命令失败：No such file or directory");
         assert!(is_permanent_tun_setup_failure(&ip_missing));
 
         // 连接 / 注册 / 转发错误不是设备创建失败，必须保持可重试。

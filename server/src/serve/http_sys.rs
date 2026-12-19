@@ -102,6 +102,11 @@ impl HttpSysBound {
     pub(crate) fn has_queues(&self) -> bool {
         !self.queues.is_empty()
     }
+
+    /// 本组成功绑定并启动的 URL 队列数（用于启动成功汇总）。
+    pub(crate) fn queue_count(&self) -> usize {
+        self.queues.len()
+    }
 }
 
 impl Drop for HttpSysBound {
@@ -322,7 +327,7 @@ fn parse_url_prefix(raw: &str) -> Result<(bool, u16, String), String> {
     let port = if let Some(after_bracket) = authority.strip_prefix('[') {
         let close = after_bracket
             .find(']')
-            .ok_or_else(|| "IPv6 URL 前缀缺少 `]`".to_string())?;
+            .ok_or_else(|| "IPv6 URL 前缀缺少 ]".to_string())?;
         let tail = &after_bracket[close + 1..];
         if tail.is_empty() {
             if https {
@@ -796,7 +801,7 @@ pub(crate) fn start(
             if group.https && cfg.vhost_https_port == Some(group.port) {
                 warn!(
                     "HTTP.sys 已接管 vhostHTTPSPort :{}：TLS 在 HTTP.sys 终止，请求按 http vhost 路由；\
-                     `https` 类型 SNI 透传代理在该端口不再生效（如需保留请设 [httpSys] enable=false 或换端口）",
+                     https 类型 SNI 透传代理在该端口不再生效（如需保留请设 [httpSys] enable=false 或换端口）",
                     group.port
                 );
             }

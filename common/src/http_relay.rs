@@ -588,7 +588,7 @@ impl HeadParts {
         self.headers.retain(|(k, _)| !k.eq_ignore_ascii_case(name));
     }
 
-    /// 起始行按 **ASCII 空白** 切出来的第 n 段（请求行是 `方法 目标 版本`）。
+    /// 起始行按 **ASCII 空白** 切出来的第 n 段（请求行是 方法 目标 版本）。
     ///
     /// [`Self::parse`] 已把请求行规范化为**单个 ASCII 空格**分隔的三段，且
     /// 请求目标里不允许 ASCII 控制字符，所以这里只按 ASCII 空白切分：Unicode
@@ -722,7 +722,7 @@ pub fn canonical_start_line(raw: &str) -> Result<String> {
         .next()
         .ok_or_else(|| anyhow!("HTTP 请求行缺少 HTTP 版本: {raw:?}"))?;
     if parts.next().is_some() {
-        bail!("HTTP 请求行必须恰好由单个空格分成 `方法 目标 版本` 三段: {raw:?}");
+        bail!("HTTP 请求行必须恰好由单个空格分成 方法 目标 版本 三段: {raw:?}");
     }
     if first.is_empty() || !first.bytes().all(is_tchar) {
         bail!("HTTP 方法非法: {first:?}");

@@ -206,7 +206,7 @@ pub(crate) fn check_web_server_is_safe(cfg: &ClientConfig) -> Result<()> {
         && !cfg.web_server.allow_insecure_remote
     {
         bail!(
-            "管理界面配置为监听 {}:{} 却没有配置**完整的** user/password（两者都不能为空）—— \
+            "管理界面配置为监听 {}:{} 却没有配置完整的 user/password（两者都不能为空）—— \
              任何能访问这个端口的人都能增删你的隧道、并可直接停止客户端。\n\
              请二选一：① 配置 [webServer] user + password；\
              ② 把 addr 改回 127.0.0.1；\

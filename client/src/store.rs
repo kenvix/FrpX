@@ -76,7 +76,7 @@ const STORE_VERSION: u32 = 1;
 ///
 /// 同一个 store 文件里混着两种来源，信任级别不同：
 /// * [`StoreOrigin::Remote`] —— 服务端 `ServerCmd{add_proxy}` 下发的，内容不可信，
-///   必须过 `validate_remote_proxy(_, true)`（禁插件 / 本机资源字段 / 非回环 local_addr）；
+///   必须过 validate_remote_proxy(_, true)（禁插件 / 本机资源字段 / 非回环 local_addr）；
 /// * [`StoreOrigin::Local`] —— 本机 Web API 添加的，本就通过了
 ///   `validate_remote_proxy(_, false)`（本机用户有权指定插件与任意内网地址）。
 ///
@@ -200,7 +200,7 @@ impl From<ProxyConfig> for StoredProxy {
 
 /// 校验一条从 store 恢复的条目，并返回校正后的来源。
 ///
-/// * `Remote` → 严格口径（与 `ServerCmd` 同一道闸门，禁插件 / 本机资源字段 /
+/// * Remote → 严格口径（与 ServerCmd 同一道闸门，禁插件 / 本机资源字段 /
 ///   非回环 `local_addr`）；
 /// * `Local` → 本机口径（本机用户有权指定插件与任意内网地址）；
 /// * `Unmarked`（升级前的老文件 / 官方 frpc 写的文件）→ **先严格**；不通过再
@@ -342,7 +342,7 @@ struct LegacyStoredVisitor {
 
 /// 旧 NFRP 代理条目可能出现的全部键（含 serde alias）。
 ///
-/// 不在这张表里的键会进 `extras.fields`：旧文件里若混着官方字段 / 未来字段，
+/// 不在这张表里的键会进 extras.fields：旧文件里若混着官方字段 / 未来字段，
 /// 改成官方形状写回时仍会原样保留。
 const LEGACY_PROXY_KEYS: &[&str] = &[
     "name",
@@ -549,7 +549,7 @@ fn take_string(obj: &Map<String, Value>, key: &str) -> Result<String> {
     match field(obj, key) {
         None => Ok(String::new()),
         Some(Value::String(s)) => Ok(s.clone()),
-        Some(v) => bail!("字段 `{key}` 应为字符串，实际是 {}", json_kind(v)),
+        Some(v) => bail!("字段 {key} 应为字符串，实际是 {}", json_kind(v)),
     }
 }
 
@@ -557,7 +557,7 @@ fn take_opt_string(obj: &Map<String, Value>, key: &str) -> Result<Option<String>
     match field(obj, key) {
         None => Ok(None),
         Some(Value::String(s)) => Ok(Some(s.clone())),
-        Some(v) => bail!("字段 `{key}` 应为字符串，实际是 {}", json_kind(v)),
+        Some(v) => bail!("字段 {key} 应为字符串，实际是 {}", json_kind(v)),
     }
 }
 
@@ -565,7 +565,7 @@ fn take_bool(obj: &Map<String, Value>, key: &str) -> Result<bool> {
     match field(obj, key) {
         None => Ok(false),
         Some(Value::Bool(b)) => Ok(*b),
-        Some(v) => bail!("字段 `{key}` 应为 bool，实际是 {}", json_kind(v)),
+        Some(v) => bail!("字段 {key} 应为 bool，实际是 {}", json_kind(v)),
     }
 }
 
@@ -573,7 +573,7 @@ fn take_opt_bool(obj: &Map<String, Value>, key: &str) -> Result<Option<bool>> {
     match field(obj, key) {
         None => Ok(None),
         Some(Value::Bool(b)) => Ok(Some(*b)),
-        Some(v) => bail!("字段 `{key}` 应为 bool，实际是 {}", json_kind(v)),
+        Some(v) => bail!("字段 {key} 应为 bool，实际是 {}", json_kind(v)),
     }
 }
 
@@ -582,8 +582,8 @@ fn take_i64(obj: &Map<String, Value>, key: &str) -> Result<i64> {
         None => Ok(0),
         Some(Value::Number(n)) => n
             .as_i64()
-            .ok_or_else(|| anyhow!("字段 `{key}` 不是 64 位整数")),
-        Some(v) => bail!("字段 `{key}` 应为整数，实际是 {}", json_kind(v)),
+            .ok_or_else(|| anyhow!("字段 {key} 不是 64 位整数")),
+        Some(v) => bail!("字段 {key} 应为整数，实际是 {}", json_kind(v)),
     }
 }
 
@@ -593,8 +593,8 @@ fn take_opt_i64(obj: &Map<String, Value>, key: &str) -> Result<Option<i64>> {
         Some(Value::Number(n)) => n
             .as_i64()
             .map(Some)
-            .ok_or_else(|| anyhow!("字段 `{key}` 不是 64 位整数")),
-        Some(v) => bail!("字段 `{key}` 应为整数，实际是 {}", json_kind(v)),
+            .ok_or_else(|| anyhow!("字段 {key} 不是 64 位整数")),
+        Some(v) => bail!("字段 {key} 应为整数，实际是 {}", json_kind(v)),
     }
 }
 
@@ -604,8 +604,8 @@ fn take_opt_u64(obj: &Map<String, Value>, key: &str) -> Result<Option<u64>> {
         Some(Value::Number(n)) => n
             .as_u64()
             .map(Some)
-            .ok_or_else(|| anyhow!("字段 `{key}` 应为非负整数")),
-        Some(v) => bail!("字段 `{key}` 应为整数，实际是 {}", json_kind(v)),
+            .ok_or_else(|| anyhow!("字段 {key} 应为非负整数")),
+        Some(v) => bail!("字段 {key} 应为整数，实际是 {}", json_kind(v)),
     }
 }
 
@@ -619,12 +619,12 @@ fn take_string_vec(obj: &Map<String, Value>, key: &str) -> Result<Vec<String>> {
                 // Go: JSON null 解到 []string 的元素得到零值 ""。
                 Value::Null => Ok(String::new()),
                 other => bail!(
-                    "字段 `{key}` 的数组元素应为字符串，实际是 {}",
+                    "字段 {key} 的数组元素应为字符串，实际是 {}",
                     json_kind(other)
                 ),
             })
             .collect(),
-        Some(v) => bail!("字段 `{key}` 应为字符串数组，实际是 {}", json_kind(v)),
+        Some(v) => bail!("字段 {key} 应为字符串数组，实际是 {}", json_kind(v)),
     }
 }
 
@@ -636,10 +636,10 @@ fn take_string_map(obj: &Map<String, Value>, key: &str) -> Result<HashMap<String
             .map(|(k, v)| match v {
                 Value::String(s) => Ok((k.clone(), s.clone())),
                 Value::Null => Ok((k.clone(), String::new())),
-                other => bail!("字段 `{key}.{k}` 应为字符串，实际是 {}", json_kind(other)),
+                other => bail!("字段 {key}.{k} 应为字符串，实际是 {}", json_kind(other)),
             })
             .collect(),
-        Some(v) => bail!("字段 `{key}` 应为对象，实际是 {}", json_kind(v)),
+        Some(v) => bail!("字段 {key} 应为对象，实际是 {}", json_kind(v)),
     }
 }
 
@@ -650,7 +650,7 @@ fn take_object<'a>(
     match field(obj, key) {
         None => Ok(None),
         Some(Value::Object(m)) => Ok(Some(m)),
-        Some(v) => bail!("字段 `{key}` 应为对象，实际是 {}", json_kind(v)),
+        Some(v) => bail!("字段 {key} 应为对象，实际是 {}", json_kind(v)),
     }
 }
 
@@ -661,10 +661,7 @@ fn take_http_headers(obj: &Map<String, Value>, key: &str) -> Result<Vec<HttpHead
             .iter()
             .map(|item| {
                 let Some(h) = item.as_object() else {
-                    bail!(
-                        "字段 `{key}` 的数组元素应为对象，实际是 {}",
-                        json_kind(item)
-                    );
+                    bail!("字段 {key} 的数组元素应为对象，实际是 {}", json_kind(item));
                 };
                 Ok(HttpHeader {
                     name: take_string(h, "name")?,
@@ -672,7 +669,7 @@ fn take_http_headers(obj: &Map<String, Value>, key: &str) -> Result<Vec<HttpHead
                 })
             })
             .collect(),
-        Some(v) => bail!("字段 `{key}` 应为数组，实际是 {}", json_kind(v)),
+        Some(v) => bail!("字段 {key} 应为数组，实际是 {}", json_kind(v)),
     }
 }
 
@@ -685,16 +682,13 @@ fn take_header_ops(obj: &Map<String, Value>, key: &str) -> Result<BTreeMap<Strin
         return Ok(BTreeMap::new());
     };
     let Some(set) = set.as_object() else {
-        bail!("字段 `{key}.set` 应为对象，实际是 {}", json_kind(set));
+        bail!("字段 {key}.set 应为对象，实际是 {}", json_kind(set));
     };
     set.iter()
         .map(|(k, v)| match v {
             Value::String(s) => Ok((k.clone(), s.clone())),
             Value::Null => Ok((k.clone(), String::new())),
-            other => bail!(
-                "字段 `{key}.set.{k}` 应为字符串，实际是 {}",
-                json_kind(other)
-            ),
+            other => bail!("字段 {key}.set.{k} 应为字符串，实际是 {}", json_kind(other)),
         })
         .collect()
 }
@@ -738,7 +732,7 @@ fn origin_from_obj(obj: &Map<String, Value>) -> Result<StoreOrigin> {
             "unmarked" | "" => Ok(StoreOrigin::Unmarked),
             other => bail!("未知的 origin 值 {other:?}"),
         },
-        Some(v) => bail!("字段 `origin` 应为字符串，实际是 {}", json_kind(v)),
+        Some(v) => bail!("字段 origin 应为字符串，实际是 {}", json_kind(v)),
     }
 }
 
