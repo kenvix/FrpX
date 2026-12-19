@@ -1,4 +1,4 @@
-# NFrp on OpenWrt
+# FrpX on OpenWrt
 
 走"预编译静态 musl 二进制 + procd 启动脚本"路线 不做 ipk / apk 包
 

@@ -94,7 +94,7 @@ impl ServerLink {
         token_source: Option<Arc<nfrp_common::auth::oidc::TokenSource>>,
     ) -> Result<Self> {
         let wire = cfg.protocol.wire_version().ok_or_else(|| {
-            anyhow!("当前版本尚未实现 NFrp 自研协议，请把 protocol 设为 frp-v1 或 frp-v2")
+            anyhow!("当前版本尚未实现 FrpX 自研协议，请把 protocol 设为 frp-v1 或 frp-v2")
         })?;
         // QUIC 自带加密与多路复用，所以 tls / tcp_mux 这两层都跳过。
         //

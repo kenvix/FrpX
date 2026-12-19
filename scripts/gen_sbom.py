@@ -12,7 +12,7 @@
 `Cargo.lock` 里的校验和，产出 CycloneDX 1.5 JSON：
 
 * `components[]`：每个依赖的 name / version / purl / licenses / sha256；
-* `metadata.component`：NFrp 自身（版本取自 workspace `Cargo.toml`）；
+* `metadata.component`：FrpX 自身（版本取自 workspace `Cargo.toml`）；
 * `serialNumber`：由内容哈希派生的 UUIDv5 —— **同样的依赖树得到同样的
   serialNumber**，便于比对两次构建的 SBOM 有没有漂移。
 
@@ -105,7 +105,7 @@ def build_sbom(version: str) -> dict:
         "specVersion": "1.5",
         "version": 1,
         "metadata": {
-            "tools": [{"vendor": "NFrp", "name": "scripts/gen_sbom.py", "version": "1"}],
+            "tools": [{"vendor": "FrpX", "name": "scripts/gen_sbom.py", "version": "1"}],
             "component": {
                 "type": "application",
                 "name": "nfrp",

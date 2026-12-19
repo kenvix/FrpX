@@ -33,7 +33,7 @@ pub const TYPE_NAT_HOLE_REPORT: u16 = 18;
 /// UDP 报文的**二进制**编码（v2 握手协商后默认用它）：
 /// `pkg/msg/udp_binary.go` 的 `V2TypeUDPPacketBinary`。
 pub const TYPE_UDP_PACKET_BINARY: u16 = 19;
-/// NFrp 私有的服务端管理命令（面板增删代理）。
+/// FrpX 私有的服务端管理命令（面板增删代理）。
 ///
 /// 从 100 起步是故意的：官方 frp 目前只用到 19，留足空间避免将来撞号。
 /// 而且它只会出现在**双方都声明了能力**的会话里（见 [`NfrpCaps`]），
@@ -100,7 +100,7 @@ pub struct Login {
     pub metas: HashMap<String, String>,
     #[serde(default)]
     pub pool_count: i32,
-    /// 本端**支持**的 NFrp 私有能力（能力清单见 [`NfrpCaps`]）。
+    /// 本端**支持**的 FrpX 私有能力（能力清单见 [`NfrpCaps`]）。
     ///
     /// 注意这只是"我支持"，**不等于已启用**：必须由服务端在 `LoginResp` 里
     /// 回显才算协商成功。理由见 [`NfrpCaps`] 的文档。
@@ -137,7 +137,7 @@ impl std::fmt::Debug for Login {
     }
 }
 
-/// NFrp 的**私有能力协商**。
+/// FrpX 的**私有能力协商**。
 ///
 /// # 为什么可以往官方消息里塞字段
 ///
@@ -147,7 +147,7 @@ impl std::fmt::Debug for Login {
 ///
 /// * 对方是官方 frps → 它看不见这个字段，也就**永远不会回显**能力；
 ///   客户端拿不到回显就不开启，行为与今天完全一致；
-/// * 对方是 NFrp 服务端 → 双方协商，开启增强能力。
+/// * 对方是 FrpX 服务端 → 双方协商，开启增强能力。
 ///
 /// 反过来说：**绝不能只看客户端自己声明了就启用**。否则连官方 frps 时
 /// 客户端会按"已协商"行事（比如发二进制 UDP），而服务端回的是 JSON，
@@ -168,7 +168,7 @@ pub struct NfrpCaps {
     /// 官方 v1 的 `defaultMaxMsgLength` 是 10,240：纯二进制 UDP 最大只能发
     /// 10,229 B（IPv4 remote-only），JSON 更是只有 7,638 B 左右。这个私有
     /// 能力位**只对 v1 生效**（v2 走自己的 64 KiB 帧上限，不经过 `take_msg`），
-    /// 并且必须由服务端在 `LoginResp` 里回显；官方 / 老版 NFrp 对端不回显
+    /// 并且必须由服务端在 `LoginResp` 里回显；官方 / 老版 FrpX 对端不回显
     /// 时上限保持 10,240，发送方会按该上限安全截断并告警（见 `conn::send_msg`）。
     #[serde(default, skip_serializing_if = "is_false")]
     pub udp_large: bool,
@@ -189,14 +189,14 @@ pub struct NfrpCaps {
     ///
     /// 所以用这个能力位来**区分该期待什么**：
     ///
-    /// * 客户端声明了它（NFrp ≥ 0.5.5）⇒ 它的工作连接**必须**带正确凭证，
+    /// * 客户端声明了它（FrpX ≥ 0.5.5）⇒ 它的工作连接**必须**带正确凭证，
     ///   空凭证也拒。攻击者伪造"我是官方客户端"没有用 ——
     ///   这个位是**受害者自己**登录时声明的，攻击者改不了；
-    /// * 没声明（官方 frpc、或老版 NFrp）⇒ 退回"要求源 IP 与控制连接一致"，
+    /// * 没声明（官方 frpc、或老版 FrpX）⇒ 退回"要求源 IP 与控制连接一致"，
     ///   官方 frpc 天然满足，**零兼容代价**。
     ///
     /// 这比"一律要求凭证"精确（不伤互通），也比"只看源 IP"强（有真凭证兜底），
-    /// 而且对老版 NFrp 客户端向后兼容（它们不声明 ⇒ 走源 IP 回退）。
+    /// 而且对老版 FrpX 客户端向后兼容（它们不声明 ⇒ 走源 IP 回退）。
     #[serde(default, skip_serializing_if = "is_false")]
     pub work_conn_cred: bool,
 }
@@ -234,7 +234,7 @@ pub struct LoginResp {
     /// （详见 `server/src/pool.rs` 的 `ClientState::wire_user`）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user: Option<String>,
-    /// 服务端**确认**启用的 NFrp 私有能力（见 [`NfrpCaps`]）。
+    /// 服务端**确认**启用的 FrpX 私有能力（见 [`NfrpCaps`]）。
     ///
     /// 只有这里出现了的能力才算协商成功。官方 frps 不会回这个字段。
     #[serde(rename = "_nfrp", default, skip_serializing_if = "Option::is_none")]
@@ -538,9 +538,9 @@ pub struct NatHoleDetectBehavior {
     pub send_delay_ms: i64,
     /// 官方 frp 的 JSON 字段名是 `read_timeout`（单位毫秒）。
     ///
-    /// 早期 NFrp 自己写成了 `read_timeout_ms`，官方 frpc 收到后只会看到
+    /// 早期 FrpX 自己写成了 `read_timeout_ms`，官方 frpc 收到后只会看到
     /// 未知字段并落到默认值 0 —— 打洞一端会立刻超时。这里以官方字段为准，
-    /// 同时保留旧字段名作为反序列化别名，避免已有 NFrp 测试/客户端配置失效。
+    /// 同时保留旧字段名作为反序列化别名，避免已有 FrpX 测试/客户端配置失效。
     #[serde(
         default,
         rename = "read_timeout",
@@ -605,7 +605,7 @@ pub struct NatHoleReport {
 }
 
 // ---------------------------------------------------------------------------
-// NFrp 私有的服务端管理命令（面板：增删代理 / 踢人）
+// FrpX 私有的服务端管理命令（面板：增删代理 / 踢人）
 // ---------------------------------------------------------------------------
 //
 // 官方 frp 的消息类型表里没有"服务端让客户端加一条代理"这种东西 ——
@@ -1466,38 +1466,46 @@ impl FrpMessage {
     ///
     /// 所以两套协议共用这一个函数，谁也别自己拼 JSON。
     pub fn encode_body(&self) -> Result<Vec<u8>, crate::error::Error> {
-        Ok(match self {
-            Self::Login(m) => serde_json::to_vec(m)?,
-            Self::LoginResp(m) => serde_json::to_vec(m)?,
-            Self::NewProxy(m) => serde_json::to_vec(m)?,
-            Self::NewProxyResp(m) => serde_json::to_vec(m)?,
-            Self::CloseProxy(m) => serde_json::to_vec(m)?,
-            Self::NewWorkConn(m) => serde_json::to_vec(m)?,
-            // Go 侧 `json.Marshal(&msg.ReqWorkConn{})` 产出 `{}` 而不是空串，
-            // 官方 frpc 对空 body 会报 "unexpected end of JSON input"，必须保持一致。
-            Self::ReqWorkConn => br"{}".to_vec(),
-            Self::StartWorkConn(m) => serde_json::to_vec(m)?,
-            Self::NewVisitorConn(m) => serde_json::to_vec(m)?,
-            Self::NewVisitorConnResp(m) => serde_json::to_vec(m)?,
-            Self::Ping(m) => serde_json::to_vec(m)?,
-            Self::Pong(m) => serde_json::to_vec(m)?,
-            Self::UdpPacket(m) => serde_json::to_vec(m)?,
-            Self::NatHoleVisitor(m) => serde_json::to_vec(m)?,
-            Self::NatHoleClient(m) => serde_json::to_vec(m)?,
-            Self::NatHoleResp(m) => serde_json::to_vec(m)?,
-            Self::NatHoleSid(m) => serde_json::to_vec(m)?,
-            Self::NatHoleReport(m) => serde_json::to_vec(m)?,
-            Self::ServerCmd(m) => serde_json::to_vec(m)?,
-            Self::ServerCmdResp(m) => serde_json::to_vec(m)?,
-        })
+        self.encode_body_with_headroom(0)
     }
 
-    /// 编码为 **v2** 的消息帧载荷：`2 字节 type_id + JSON`。
+    pub(crate) fn encode_body_with_headroom(
+        &self,
+        headroom: usize,
+    ) -> Result<Vec<u8>, crate::error::Error> {
+        let mut out = Vec::with_capacity(headroom + 128);
+        out.resize(headroom, 0);
+        match self {
+            Self::Login(m) => serde_json::to_writer(&mut out, m)?,
+            Self::LoginResp(m) => serde_json::to_writer(&mut out, m)?,
+            Self::NewProxy(m) => serde_json::to_writer(&mut out, m)?,
+            Self::NewProxyResp(m) => serde_json::to_writer(&mut out, m)?,
+            Self::CloseProxy(m) => serde_json::to_writer(&mut out, m)?,
+            Self::NewWorkConn(m) => serde_json::to_writer(&mut out, m)?,
+            // Go 侧 `json.Marshal(&msg.ReqWorkConn{})` 产出 `{}` 而不是空串，
+            // 官方 frpc 对空 body 会报 "unexpected end of JSON input"，必须保持一致。
+            Self::ReqWorkConn => out.extend_from_slice(b"{}"),
+            Self::StartWorkConn(m) => serde_json::to_writer(&mut out, m)?,
+            Self::NewVisitorConn(m) => serde_json::to_writer(&mut out, m)?,
+            Self::NewVisitorConnResp(m) => serde_json::to_writer(&mut out, m)?,
+            Self::Ping(m) => serde_json::to_writer(&mut out, m)?,
+            Self::Pong(m) => serde_json::to_writer(&mut out, m)?,
+            Self::UdpPacket(m) => serde_json::to_writer(&mut out, m)?,
+            Self::NatHoleVisitor(m) => serde_json::to_writer(&mut out, m)?,
+            Self::NatHoleClient(m) => serde_json::to_writer(&mut out, m)?,
+            Self::NatHoleResp(m) => serde_json::to_writer(&mut out, m)?,
+            Self::NatHoleSid(m) => serde_json::to_writer(&mut out, m)?,
+            Self::NatHoleReport(m) => serde_json::to_writer(&mut out, m)?,
+            Self::ServerCmd(m) => serde_json::to_writer(&mut out, m)?,
+            Self::ServerCmdResp(m) => serde_json::to_writer(&mut out, m)?,
+        }
+        Ok(out)
+    }
+
+    /// 编码为 v2 消息载荷，前两个字节是消息类型。
     pub fn encode(&self) -> Result<Vec<u8>, crate::error::Error> {
-        let body = self.encode_body()?;
-        let mut out = Vec::with_capacity(2 + body.len());
-        out.extend_from_slice(&self.type_id().to_be_bytes());
-        out.extend_from_slice(&body);
+        let mut out = self.encode_body_with_headroom(2)?;
+        out[..2].copy_from_slice(&self.type_id().to_be_bytes());
         Ok(out)
     }
 
@@ -1783,7 +1791,7 @@ mod tests {
 
         let back: NfrpCaps = serde_json::from_str(r#"{"udp_large":true}"#).unwrap();
         assert!(back.udp_large);
-        // 老版 NFrp 的 Login/LoginResp 没有这个键 ⇒ 默认 false。
+        // 老版 FrpX 的 Login/LoginResp 没有这个键 ⇒ 默认 false。
         let old: NfrpCaps = serde_json::from_str(r#"{"udp_binary":true}"#).unwrap();
         assert!(old.udp_binary && !old.udp_large);
         // 前向兼容：未知键忽略（和 Go encoding/json 一样）。

@@ -13,7 +13,7 @@
 //! ```
 
 use std::{
-    collections::HashSet,
+    collections::{HashSet, VecDeque},
     future::Future,
     io,
     net::{IpAddr, SocketAddr},
@@ -31,19 +31,18 @@ use tracing::{debug, info, warn};
 
 use crate::{observability::Metrics, ClientState};
 
-/// "最近见过的访客 IP"集合上限。
-///
-/// 取 4096：一个 UDP 代理同时活跃的访客极少超过这个量级；
-/// 超过就清空重建，避免内存无上限增长。
+/// 每个 UDP 会话最多保存的访客地址数。
 const MAX_SEEN_VISITOR_IPS: usize = 4096;
 
-/// "最近见过的访客 IP"集合。
-///
-/// 抽成独立类型是为了**可测** —— 判定逻辑放在 `run_session` 那种
-/// `tokio::select!` 循环里根本没法单测。
+#[derive(Default)]
+struct VisitorWindow {
+    addresses: HashSet<IpAddr>,
+    order: VecDeque<IpAddr>,
+}
+
 #[derive(Default)]
 struct SeenVisitorIps {
-    inner: std::sync::Mutex<HashSet<IpAddr>>,
+    inner: std::sync::Mutex<VisitorWindow>,
 }
 
 impl SeenVisitorIps {
@@ -54,12 +53,15 @@ impl SeenVisitorIps {
     fn record(&self, ip: IpAddr) {
         let ip = canonicalize_udp_ip(ip);
         if let Ok(mut g) = self.inner.lock() {
-            if g.len() >= MAX_SEEN_VISITOR_IPS {
-                // 满了就清空重建：UDP 访客地址本就易变，清空最多让极少数
-                // 在途回包被丢，不会让内存无上限增长。
-                g.clear();
+            if !g.addresses.insert(ip) {
+                return;
             }
-            g.insert(ip);
+            if g.order.len() == MAX_SEEN_VISITOR_IPS {
+                if let Some(oldest) = g.order.pop_front() {
+                    g.addresses.remove(&oldest);
+                }
+            }
+            g.order.push_back(ip);
         }
     }
 
@@ -77,14 +79,14 @@ impl SeenVisitorIps {
         // 不归一就会把正常回包当成"从未见过"丢弃。
         let ip = canonicalize_udp_ip(ip);
         match self.inner.lock() {
-            Ok(g) => g.contains(&ip),
+            Ok(g) => g.addresses.contains(&ip),
             Err(_) => true,
         }
     }
 
     #[cfg(test)]
     fn len(&self) -> usize {
-        self.inner.lock().map(|g| g.len()).unwrap_or(0)
+        self.inner.lock().map(|g| g.addresses.len()).unwrap_or(0)
     }
 }
 
@@ -616,11 +618,9 @@ mod tests {
         );
     }
 
-    /// 超过上限时**清空重建**，内存不无上限增长（且不 panic）。
     #[test]
-    fn 超过上限要清空而不是无限增长() {
+    fn full_window_evicts_only_the_oldest_visitors() {
         let seen = SeenVisitorIps::default();
-        // 塞满 + 再多一条，触发清空路径
         for i in 0..(MAX_SEEN_VISITOR_IPS + 10) {
             let a = (i % 250) as u8;
             let b = ((i / 250) % 250) as u8;
@@ -631,8 +631,14 @@ mod tests {
             "集合不得超过上限，实际 {}",
             seen.len()
         );
-        // 清空之后刚记下的那个必须仍在（不能整个丢掉）
+        assert_eq!(seen.len(), MAX_SEEN_VISITOR_IPS);
+        assert!(!seen.allows(ip("10.9.0.1")));
+        assert!(seen.allows(ip("10.10.0.1")));
+        seen.record(ip("10.11.0.1"));
+        assert!(seen.allows(ip("10.10.0.1")));
         seen.record(ip("192.0.2.5"));
+        assert!(!seen.allows(ip("10.10.0.1")));
+        assert!(seen.allows(ip("10.11.0.1")));
         assert!(seen.allows(ip("192.0.2.5")));
     }
 

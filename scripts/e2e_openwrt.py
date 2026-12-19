@@ -14,7 +14,7 @@
        stdout/stderr 交给 logd、配置路径正确；reload_service 调 restart
     3) 一条 tcp 代理端到端（宿主机 echo <-> 容器 frpc <-> 容器 frps <-> 宿主机访客）
     4) 空闲 RSS（从容器 /proc/<pid>/status 读 VmRSS）
-    5) --official-interop-only：官方 frpc 连 NFrp frps 的互通；
+    5) --official-interop-only：官方 frpc 连 FrpX frps 的互通；
        拉不到官方二进制时明确写明跳过，绝不伪造通过
 
 用法：
@@ -379,7 +379,7 @@ def official_interop(work: Path) -> None:
         proc.kill()
     dexec("kill", srv.stdout.strip(), check=False)
     echo_sock.close()
-    report("官方 frpc -> NFrp frps", ok, detail)
+    report("官方 frpc -> FrpX frps", ok, detail)
 
 
 def main() -> int:

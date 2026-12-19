@@ -3,17 +3,12 @@ resolver = "2"
 members = ["common", "server", "client"]
 
 [workspace.package]
-version = "0.7.11"
+version = "1.1.0"
 edition = "2021"
 rust-version = "1.89"
 authors = ["nfrp contributors"]
 license = "Apache-2.0"
-readme = "README.md"
-repository = "https://github.com/Nu0vo1212/Rust-Frp"
-homepage = "https://github.com/Nu0vo1212/Rust-Frp"
-
-
-
+repository = "https://github.com/kenvix/Rust-Frp"
 
 [workspace.dependencies]
 # 内部 crate
@@ -22,7 +17,7 @@ homepage = "https://github.com/Nu0vo1212/Rust-Frp"
 #   default-features 覆盖。server/client 在各自的 default feature 列表里
 #   逐项转发 nlink/vnet/kcp/pprof，默认构建的行为保持不变；这样
 #   `--no-default-features` 才会真正关掉 nfrp-common 的可选能力。
-nfrp-common = { path = "common", version = "0.7.11", default-features = false }
+nfrp-common = { path = "common", version = "1.1.0", default-features = false }
 
 # 外部依赖（统一在此处锁定版本，保证各 crate 一致）
 # frp v2 控制通道加密，对应官方 go 实现的 HKDF-SHA256 + AES-256-GCM
@@ -126,10 +121,7 @@ clap_complete = "4.5"
 futures = "0.3"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-serde_norway = "0.9"
-# 配置 YAML 的 YAML 1.1 标量解析直接用它的 libyaml 事件流（serde_norway 的
-# 公共 API 不暴露 plain/quoted 样式，无法对齐官方 go-yaml v2 的解析规则）。
-# 它本来就是 serde_norway 的传递依赖，这里只是提为直接依赖。
+# YAML 配置通过 libyaml 事件流区分普通标量和引号标量。
 unsafe-libyaml-norway = "0.2.15"
 serde_ignored = "0.1"
 thiserror = "2.0"

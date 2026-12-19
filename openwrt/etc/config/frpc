@@ -1,4 +1,4 @@
-# NFrp 客户端 UCI 配置（/etc/config/frpc）
+# FrpX 客户端 UCI 配置（/etc/config/frpc）
 #
 # 这个文件只控制「服务怎么起」，隧道本身的配置仍写在 /etc/frp/frpc.toml。
 #

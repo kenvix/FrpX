@@ -1,6 +1,6 @@
-# NFrp Android 版
+# FrpX Android 版
 
-NFrp 的 frps / frpc 交叉编译到 Android 的产物 可以直接跑在 Termux 云手机
+FrpX 的 frps / frpc 交叉编译到 Android 的产物 可以直接跑在 Termux 云手机
 MuMu 这类模拟器 也可以塞进自己的 App 里当内置穿透
 
 版本 **0.7.11** `-v` 输出的兼容标识仍是裸 `0.72.1` 与桌面版完全一致

@@ -36,11 +36,17 @@ pub const CRYPTO_TRANSCRIPT_LABEL: &str = "frp wire v2 crypto transcript";
 /// 构造一个帧的完整字节序列。
 pub fn encode_frame(frame_type: u16, payload: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(8 + payload.len());
-    out.extend_from_slice(&frame_type.to_be_bytes());
-    out.extend_from_slice(&0u16.to_be_bytes()); // flags 必须为 0
-    out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    out.resize(8, 0);
     out.extend_from_slice(payload);
+    finish_frame(&mut out, frame_type);
     out
+}
+
+pub(crate) fn finish_frame(frame: &mut [u8], frame_type: u16) {
+    let len = (frame.len() - 8) as u32;
+    frame[..2].copy_from_slice(&frame_type.to_be_bytes());
+    frame[2..4].fill(0);
+    frame[4..8].copy_from_slice(&len.to_be_bytes());
 }
 
 // ---------------------------------------------------------------------------

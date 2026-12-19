@@ -1797,7 +1797,7 @@ mod tests {
     /// **旧会话的 `JoinGuard` 晚于新会话触发时，只能回收自己的路由/租约。**
     ///
     /// 官方修复的形态是"replacement route 已注册，stale cleanup 按名字把它删了"。
-    /// NFrp 的 owner 是 `"{client}-{run_id}"`，旧连接不可能删掉新连接的 key；
+    /// FrpX 的 owner 是 `"{client}-{run_id}"`，旧连接不可能删掉新连接的 key；
     /// 这条用例在 Hub 层锁住这个不变量，并确认旧租约不会把新租约一起释放。
     #[test]
     fn 旧会话清理不得回收新会话的路由() {

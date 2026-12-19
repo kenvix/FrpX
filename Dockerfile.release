@@ -1,0 +1,12 @@
+FROM --platform=$BUILDPLATFORM alpine:3.23 AS package
+ARG TARGETARCH
+COPY packages/nfrp-linux-${TARGETARCH}.tar.gz /tmp/frpx.tar.gz
+RUN tar -xzf /tmp/frpx.tar.gz -C /usr/local/bin frps frpc
+
+FROM alpine:3.23
+COPY --from=package /usr/local/bin/frps /usr/local/bin/frpc /usr/local/bin/
+COPY assets/frps.toml /etc/nfrp/frps.toml
+EXPOSE 17000 17002/udp 17500
+USER nobody
+ENTRYPOINT ["/usr/local/bin/frps"]
+CMD ["-c", "/etc/nfrp/frps.toml"]

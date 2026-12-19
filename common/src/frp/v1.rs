@@ -89,7 +89,7 @@ pub const TYPE_NAT_HOLE_CLIENT: u8 = b'n';
 pub const TYPE_NAT_HOLE_RESP: u8 = b'm';
 pub const TYPE_NAT_HOLE_SID: u8 = b'5';
 pub const TYPE_NAT_HOLE_REPORT: u8 = b'6';
-/// NFrp 私有的服务端管理命令（对应 v2 的 type_id 100）。
+/// FrpX 私有的服务端管理命令（对应 v2 的 type_id 100）。
 ///
 /// 官方 frp 到 v0.71.0 为止只用小写字母和数字当类型字节，所以这里挑了
 /// **大写** `Z` / `Y`：与官方当前及可预见的取值都不冲突。
@@ -120,7 +120,7 @@ pub const DEFAULT_MAX_MSG_LENGTH: i64 = 10240;
 ///
 /// **只有 v1 需要它**（v2 的帧负载上限是 `wire::MAX_FRAME_PAYLOAD` 64 KiB），
 /// 且只有服务端在 `LoginResp._nfrp` 里回显 `udp_large` 的会话才启用；
-/// 官方 v1 对端 / 旧版 NFrp 对端仍是 10,240。
+/// 官方 v1 对端 / 旧版 FrpX 对端仍是 10,240。
 pub const LARGE_UDP_MAX_MSG_LENGTH: i64 = crate::frp::msg::MAX_UDP_BINARY_BODY_SIZE as i64;
 
 /// v2 的 u16 消息号 → v1 的类型字节。
@@ -230,6 +230,15 @@ pub fn take_msg(buf: &mut Vec<u8>) -> Result<Option<(u8, Vec<u8>)>> {
 /// `take_msg` 完全一致：未知类型 / 负长度 / 超过 `max_len` 报错，数据不足
 /// 返回 `Ok(None)`；长度恰好等于 `max_len` 放行（官方判据是 `>` 而不是 `>=`）。
 pub fn take_msg_with_limit(buf: &mut Vec<u8>, max_len: i64) -> Result<Option<(u8, Vec<u8>)>> {
+    let Some((byte, body)) = peek_msg_with_limit(buf, max_len)? else {
+        return Ok(None);
+    };
+    let body = body.to_vec();
+    buf.drain(..9 + body.len());
+    Ok(Some((byte, body)))
+}
+
+pub(crate) fn peek_msg_with_limit(buf: &[u8], max_len: i64) -> Result<Option<(u8, &[u8])>> {
     if buf.is_empty() {
         return Ok(None);
     }
@@ -256,9 +265,7 @@ pub fn take_msg_with_limit(buf: &mut Vec<u8>, max_len: i64) -> Result<Option<(u8
     if buf.len() < 9 + len {
         return Ok(None);
     }
-    let body = buf[9..9 + len].to_vec();
-    buf.drain(..9 + len);
-    Ok(Some((type_byte, body)))
+    Ok(Some((type_byte, &buf[9..9 + len])))
 }
 
 // ---------------------------------------------------------------------------

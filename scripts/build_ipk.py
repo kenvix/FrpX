@@ -121,11 +121,11 @@ def control_files(version: str, arch: str, installed_kb: int) -> bytes:
         "Priority: optional\n"
         f"Architecture: {arch}\n"
         f"Installed-Size: {installed_kb}\n"
-        "Maintainer: NFRp contributors <noreply@github.com>\n"
+        "Maintainer: FrpX contributors <noreply@github.com>\n"
         "License: Apache-2.0\n"
-        "Source: https://github.com/Nu0vo1212/Rust-Frp\n"
+        "Source: https://github.com/kenvix/Rust-Frp\n"
         "SourceName: nfrp\n"
-        "Description: NFrp - frp-compatible tunnel server and client in Rust\n"
+        "Description: FrpX - frp-compatible tunnel server and client in Rust\n"
         " Wire-compatible with upstream frp; small footprint, single binary.\n"
     )
     conffiles = (
@@ -139,7 +139,7 @@ def control_files(version: str, arch: str, installed_kb: int) -> bytes:
     postinst = (
         "#!/bin/sh\n"
         '[ -n "${IPKG_INSTROOT}" ] && exit 0\n'
-        'echo "NFrp 已安装：编辑 /etc/config/frps 或 /etc/frp/frps.toml 后执行"\n'
+        'echo "FrpX 已安装：编辑 /etc/config/frps 或 /etc/frp/frps.toml 后执行"\n'
         'echo "  /etc/init.d/frps enable && /etc/init.d/frps start"\n'
         "exit 0\n"
     )

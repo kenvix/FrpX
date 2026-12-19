@@ -1242,7 +1242,7 @@ pub(crate) async fn run_session(deps: SessionDeps) -> Result<()> {
     }
     link.udp_binary
         .store(udp_binary, std::sync::atomic::Ordering::Relaxed);
-    // v1 大报文上限同样只认服务端回显（官方 frps / 旧版 NFrp 不回显 ⇒ false）。
+    // v1 大报文上限同样只认服务端回显（官方 frps / 旧版 FrpX 不回显 ⇒ false）。
     link.udp_large
         .store(caps.udp_large, std::sync::atomic::Ordering::Relaxed);
     if udp_binary {

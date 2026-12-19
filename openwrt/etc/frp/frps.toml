@@ -1,4 +1,4 @@
-# NFrp 服务端最小示例（OpenWrt）
+# FrpX 服务端最小示例（OpenWrt）
 # 安装到 /etc/frp/frps.toml 后先改 token
 #
 # ★ 防火墙不会自动放行 请用 fw4/nftables 手动放行 bind_port（默认 7000）

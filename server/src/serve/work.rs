@@ -215,8 +215,8 @@ async fn handle_work_inner(
     //
     // | 凭证 | 处理 |
     // |---|---|
-    // | **非空** | 必须验证通过（NFrp 客户端恒带；OIDC 下带的是原始 JWT） |
-    // | **为空**且会话声明 `workConnCred` | 拒绝（NFrp ≥ 0.5.5 恒声明） |
+    // | **非空** | 必须验证通过（FrpX 客户端恒带；OIDC 下带的是原始 JWT） |
+    // | **为空**且会话声明 `workConnCred` | 拒绝（FrpX ≥ 0.5.5 恒声明） |
     // | **为空**且未声明（官方 frpc） | 要求工作连接与控制连接**同源 IP** |
     //
     // 为什么默认不能一刀切要求凭证：官方 `SetNewWorkConn` 在未配
@@ -240,7 +240,7 @@ async fn handle_work_inner(
         && sec.auth().secret().is_empty();
 
     if nwc_required || (!msg.privilege_key.is_empty() && !legacy_token_no_secret) {
-        // 开启 scope（必须证明，空凭证也验）或带了凭证（NFrp 客户端恒带）⇒
+        // 开启 scope（必须证明，空凭证也验）或带了凭证（FrpX 客户端恒带）⇒
         // 必须验证通过。
         if let Err(e) =
             sec.verify_followup(&msg.privilege_key, msg.timestamp, "新工作连接", &msg.run_id)
@@ -254,7 +254,7 @@ async fn handle_work_inner(
             anyhow::bail!("工作连接凭证复核失败：{e:#}");
         }
     } else if msg.privilege_key.is_empty() && client.caps().work_conn_cred {
-        // 这条会话**自己声明过**"我的工作连接带凭证"（NFrp ≥ 0.5.5 恒声明，
+        // 这条会话**自己声明过**"我的工作连接带凭证"（FrpX ≥ 0.5.5 恒声明，
         // 见 `client/src/main.rs`）。那它就必须带，且必须正确 —— **空凭证也拒**。
         //
         // 这是最有说服力的判据：`work_conn_cred` 是**受害者自己**在登录时
@@ -292,7 +292,7 @@ async fn handle_work_inner(
         let hint = "（常见原因：多网卡 / NAT 池有多个出口 IP / 中间有代理，\
                     或控制连接与工作连接走了不同传输（TCP vs QUIC/KCP）\
                     导致出口 IP 不同；\
-                    升级到 NFrp ≥0.5.5 客户端可改用凭证校验，不再依赖源 IP）";
+                    升级到 FrpX ≥0.5.5 客户端可改用凭证校验，不再依赖源 IP）";
         registry.audit().record(
             crate::audit::AuditEvent::new(crate::audit::kind::LOGIN_DENIED, false)
                 .client(msg.run_id.clone())
@@ -2507,7 +2507,7 @@ mod tests {
             ..Default::default()
         };
 
-        // 1) 声明 workConnCred（NFrp 客户端）却空凭证 ⇒ 拒（即使同源 IP）。
+        // 1) 声明 workConnCred（FrpX 客户端）却空凭证 ⇒ 拒（即使同源 IP）。
         verifier.bind_subject_for_test("run-oidc-caps", "victim");
         let registry = oidc_test_registry(&[], "run-oidc-caps", caps_cred, &verifier);
         let err = handle_work_for_auth(&registry, "run-oidc-caps", "", 0, "127.0.0.1:40000")

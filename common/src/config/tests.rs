@@ -1205,7 +1205,7 @@ fn tls_开关的驼峰写法必须生效() {
     // 注意：官方 0.71 的 `[transport.tls]` 段包含 `enable` /
     //   `certFile` / `keyFile` / `trustedCaFile` / `serverName` /
     //   `disableCustomTLSFirstByte`（见官方 frpc_full_example.toml）。
-    //   NFrp 的 `verifyServerCert` 仍是顶层键，所以这里分开断言。
+    //   FrpX 的 `verifyServerCert` 仍是顶层键，所以这里分开断言。
     let c3 = parse("[transport.tls]\nenable = true\n");
     assert!(c3.tls_enable, "官方 `[transport.tls] enable` 写法必须有效");
 
@@ -1535,7 +1535,7 @@ fn includes_忽略_common_段语义校验但保留_strict_检查() {
 // `udpPacketSize`（两端）
 // ==================================================================
 
-/// 默认是 65507（NFrp 一直用的值），**不是**官方的 1500。
+/// 默认是 65507（FrpX 一直用的值），**不是**官方的 1500。
 ///
 /// 这条锁住"默认不被改成 1500" —— 改了会截断现有用户的大 UDP 报文，
 /// 而且是静默截断（收得到包、内容少一截），比报错难查得多。
@@ -1552,7 +1552,7 @@ fn udp_packet_size_默认是_65507() {
     assert_eq!(MAX_UDP_PACKET_SIZE, 65507);
 }
 
-/// 两端都能读（官方 camelCase 与 NFrp snake_case 都认）。
+/// 两端都能读（官方 camelCase 与 FrpX snake_case 都认）。
 #[test]
 fn udp_packet_size_两端都能读() {
     let sv = parse_server_toml("bind_port = 7000\nudpPacketSize = 1500\n").unwrap();
@@ -2019,7 +2019,7 @@ fn max_clock_skew_secs_的文档写法与原生写法都生效() {
     assert!(err.contains("maxClockSkew"), "{err}");
 }
 
-/// TOML 两套写法同时出现：沿用 `frp_config` 的「NFrp 原生键优先」规则，
+/// TOML 两套写法同时出现：沿用 `frp_config` 的「FrpX 原生键优先」规则，
 /// snake_case 生效、camelCase 被 normalizer 丢弃，不能撞出 serde 的
 /// `duplicate field`；与文件里的先后顺序无关。
 #[test]

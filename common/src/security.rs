@@ -1311,7 +1311,7 @@ impl Cidr {
 /// ```
 ///
 /// 整条解析链上没有任何环节能兜住：`unsupported_server_fields` 扫描只比对
-/// "官方存在、NFrp 未实现"的**正确名字**清单（`denny` 不在里面），
+/// "官方存在、FrpX 未实现"的**正确名字**清单（`denny` 不在里面），
 /// 随后 serde 又不拒绝未知字段 ⇒ `denny` 被**静默丢弃**、`deny` 保持空。
 ///
 /// 净效果分两种情形：
@@ -1326,7 +1326,7 @@ impl Cidr {
 /// 同文件的 `RoleConfig` 早就这么做了 —— 机制存在，只是没铺到最需要它的地方。
 ///
 /// 为什么这里可以直接加、而顶层的 `ServerConfig` 不能：`[acl]` 是
-///   NFrp **自己**的配置段（官方 frp 没有同名的 `[acl]` 表），加严不会
+///   FrpX **自己**的配置段（官方 frp 没有同名的 `[acl]` 表），加严不会
 ///   影响"官方配置拿来直接用"的场景。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

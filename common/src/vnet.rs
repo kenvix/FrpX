@@ -29,7 +29,7 @@
 //! 官方 frp 从 v0.62.0 起有同名的 Alpha 特性。**帧格式一致，但控制面不同**：
 //! 官方把注册消息混在 frp 控制通道里，这里走的是一条独立的 `vnet_port`
 //! 长连接（见 [`crate::vnet::VnetRegister`]），因此**两端不能混搭**
-//! （NFrp 客户端只能连 NFrp 服务端）。这点在 README 的"当前限制"里
+//! （FrpX 客户端只能连 FrpX 服务端）。这点在 README 的"当前限制"里
 //! 也写明了。
 //!
 //! # 平台支持
@@ -386,7 +386,7 @@ pub fn icmpv6_neighbor_solicitation_target(pkt: &[u8]) -> Option<Ipv6Addr> {
 ///
 /// IPv6 客户端把网关视为 on-link 邻居：发包前先发 Neighbor Solicitation
 /// （目的通常是 solicited-node 组播 `ff02::1:ff00:1`），拿到 Advertisement
-/// 才能把包发出去。IPv4 有 ARP，而 TUN 是三层设备没有 ARP，NFrp 的 IPv4
+/// 才能把包发出去。IPv4 有 ARP，而 TUN 是三层设备没有 ARP，FrpX 的 IPv4
 /// 路径靠点对点/NOARP 直接发；IPv6 仍会做邻居发现。服务端作为网关若不应答，
 /// `ping fd00::1` 会停在 `Destination unreachable: Address unreachable`。
 ///
@@ -1844,7 +1844,7 @@ mod tests {
     ///
     /// 官方 frpc 的 route 以 visitor 名字为键，重连时新 visitor 可能先注册，
     /// 旧插件随后按名字注销，把新路由一起删掉 —— 表现为 TUN 还在、流量全黑洞。
-    /// NFrp 的服务端路由以**服务端生成的唯一会话键**为 owner，天然不会被
+    /// FrpX 的服务端路由以**服务端生成的唯一会话键**为 owner，天然不会被
     /// 同名旧会话误删；这条测试把这个不变量锁在 `Switch` 层。
     #[test]
     fn 旧会话清理不得删掉新会话的路由() {

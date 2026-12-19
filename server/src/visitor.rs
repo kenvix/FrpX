@@ -122,6 +122,10 @@ pub struct VisitorTable {
 }
 
 impl VisitorTable {
+    pub(crate) fn count(&self) -> usize {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
     /// 注册一条 stcp / xtcp 代理；同名重复注册会失败（与 frp 的 "repeated" 行为一致）。
     pub fn register(&self, entry: VisitorEntry) -> Result<(), String> {
         let name = entry.proxy_name.clone();

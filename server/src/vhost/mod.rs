@@ -47,6 +47,9 @@ mod tcpmux;
 #[cfg(test)]
 mod tests;
 
+#[cfg(unix)]
+pub(crate) use http::handle_nginx;
+#[cfg(windows)]
 pub(crate) use http::{handle_http, handle_http_preparsed, parse_upstream_head};
 pub(crate) use listen::serve_conn;
 pub use listen::{bind, run_vhost, VhostOpts};

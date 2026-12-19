@@ -30,8 +30,12 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: dtolnay/rust-toolchain@89b12181fb390509a0842a86cc55eeb8eb928c1d # stable
         with:
+          toolchain: stable
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+
+      - name: Test incremental release publishing
+        run: python3 scripts/test_publish_release.py
 
       - name: cargo fmt --check
         run: cargo fmt --all -- --check
@@ -146,6 +150,8 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: dtolnay/rust-toolchain@89b12181fb390509a0842a86cc55eeb8eb928c1d # stable
+        with:
+          toolchain: stable
       # 旧 pin 的 install-action 里 cargo-vet manifest 只到 0.10.0；
       # 这里用 v2.91.3，它带 cargo-vet@0.10.5（生成本仓库 store 的版本）。
       - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
@@ -168,6 +174,8 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: dtolnay/rust-toolchain@89b12181fb390509a0842a86cc55eeb8eb928c1d # stable
+        with:
+          toolchain: stable
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
 
       # 用 --workspace（含文档测试），与 README/QUALITY 里对外公布的数字同源。
@@ -219,6 +227,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: dtolnay/rust-toolchain@89b12181fb390509a0842a86cc55eeb8eb928c1d # stable
         with:
+          toolchain: stable
           targets: ${{ matrix.target }}
       # ★ 缓存必须按 target 隔离，否则不同矩阵任务会抢同一个 key。
       # Swatinem/rust-cache 的默认 key 是 `v0-rust-${job}-${os}-...`，
@@ -226,7 +235,7 @@ jobs:
       # ⇒ x86_64 任务存下来的 `target/release/build/*`（宿主 build script 二进制）
       # 会被 aarch64 任务还原进它那个更老的基础镜像里跑，报
       # `weak version GLIBC_2.28/2.29/2.30 not found` + `gettid` relocation error。
-      # 报错在 libc 的 build script 上、跟本项目代码无关，且只有 aarch64 红 —— 
+      # 报错在 libc 的 build script 上、跟本项目代码无关，且只有 aarch64 红 ——
       # 因为 x86_64 的镜像新、aarch64 的镜像老。加 key 后两者互不复用。
       #
       # 再把产物目录也分开（`target-cross`）：cross 会把 target 目录挂进容器，
@@ -268,6 +277,8 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: dtolnay/rust-toolchain@89b12181fb390509a0842a86cc55eeb8eb928c1d # stable
+        with:
+          toolchain: stable
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
 
       - name: build binaries
@@ -474,7 +485,7 @@ jobs:
   #     interpreter 是 /lib/ld-musl-mipsel-sf.so.1，而断言只认
   #     statically linked|static-pie ⇒ 判死。OpenWrt 官方软件包本身就是
   #     动态链接 musl，动态才是这里的常规形态。
-  #     详见 run/OPENWRT-REPORT.md 第七节与桌面《NFrp MIPS 支持诉求》。
+  #     详见 run/OPENWRT-REPORT.md 第七节与桌面《FrpX MIPS 支持诉求》。
   # ---------------------------------------------------------------
   cross-build-mips:
     name: openwrt-mips ${{ matrix.target }} (best effort)
@@ -612,6 +623,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: dtolnay/rust-toolchain@89b12181fb390509a0842a86cc55eeb8eb928c1d # stable
         with:
+          toolchain: stable
           targets: x86_64-unknown-linux-musl
       - uses: taiki-e/install-action@e407f7bafb71fd004bc5c2da3032e5470cbb6ef0 # v2
         with:
@@ -656,7 +668,7 @@ jobs:
             --rootfs-image nfrp-openwrt:test
         timeout-minutes: 15
 
-      - name: official frpc <-> NFrp frps interop
+      - name: official frpc <-> FrpX frps interop
         # 官方二进制从 GitHub Release 下载；拉不到就明确跳过，不伪造通过。
         run: |
           python3 scripts/e2e_openwrt.py \

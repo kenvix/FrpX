@@ -2,7 +2,7 @@
 //!
 //! 官方 frp 这 5 个插件的实现（`pkg/plugin/client/http_common.go` 等）走的是
 //! Go 标准库那套：把工作连接塞进一个假 listener，挂一个 `http.Server`，
-//! 再用 `httputil.ReverseProxy` 转发。NFrp 没有现成的 HTTP 服务端框架，
+//! 再用 `httputil.ReverseProxy` 转发。FrpX 没有现成的 HTTP 服务端框架，
 //! 这里按同样的语义手写：**读一条请求 → 改写头 → 转发到上游 → 把响应搬回来**。
 //!
 //! # 五个插件的差别只有三个开关
@@ -541,9 +541,9 @@ impl Bridge {
                 //
                 // 服务端 `vhost/http.rs` 早就用 `validate_response_framing` 拒绝
                 // 重复 CL / CL+TE / 不支持的 TE；客户端桥接此前只校验了请求侧，
-                // 解析完响应头就把上游的 framing 原样透传。而 NFrp 自己按
+                // 解析完响应头就把上游的 framing 原样透传。而 FrpX 自己按
                 // `body_length()`（只取第一个 CL）或 `is_chunked` 读正文 ——
-                // 访客与 NFrp 对响应边界的理解可能不同 ⇒ 响应走私 / 连接去同步。
+                // 访客与 FrpX 对响应边界的理解可能不同 ⇒ 响应走私 / 连接去同步。
                 //
                 // 必须**在写这份响应头之前**校验（也在剥逐跳头之前，否则
                 // `Connection` 点名的头已经被剥掉，判据看到的不是原始报头）。
@@ -1317,7 +1317,7 @@ impl Bridge {
             // > The **Forwarded, X-Forwarded, X-Forwarded-Host, and X-Forwarded-Proto**
             // > headers are removed from the outbound request before Rewrite is called.
             //
-            // ⇒ **官方删的是 4 个，不是 3 个**，NFrp 漏的**只有 `Forwarded`**。
+            // ⇒ **官方删的是 4 个，不是 3 个**，FrpX 漏的**只有 `Forwarded`**。
             //
             // # 实测（`tmp/audit7/e_independent/repro_e3_forwarded.py`，6/6）
             //
@@ -2106,7 +2106,7 @@ mod tests {
     /// > The **Forwarded, X-Forwarded, X-Forwarded-Host, and X-Forwarded-Proto**
     /// > headers are removed from the outbound request before Rewrite is called.
     ///
-    /// ⇒ 官方删 **4 个**；NFrp 原先只删 3 个，**漏了 `Forwarded`**
+    /// ⇒ 官方删 **4 个**；FrpX 原先只删 3 个，**漏了 `Forwarded`**
     ///   （实测 `tmp/audit7/e_independent/repro_e3_forwarded.py`，6/6：
     ///   上游收到了 `forwarded`）。
     ///
@@ -2976,7 +2976,7 @@ mod tests {
     /// Round 23 client-plugins-web finding2：上游响应 framing 非法时，必须在
     /// 转发响应头之前回 502 并关连接，不能把冲突的 CL / TE 原样透传给访客。
     ///
-    /// 回归前这里直接 `HeadParts::parse` 后就 `to_bytes()` 转发：NFrp 按
+    /// 回归前这里直接 `HeadParts::parse` 后就 `to_bytes()` 转发：FrpX 按
     /// `body_length()`（只取第一个 CL）读正文，访客却同时收到两个 CL 或
     /// CL+TE —— 两边对响应边界的理解分叉，就是响应走私 / 连接去同步。
     ///
@@ -3057,7 +3057,7 @@ mod tests {
             );
             assert!(
                 !body.contains("HELLO"),
-                "{name}: 上游正文不该被按 NFrp 单方面的 framing 读出来转发：{body:?}"
+                "{name}: 上游正文不该被按 FrpX 单方面的 framing 读出来转发：{body:?}"
             );
             assert!(
                 body.contains("framing"),

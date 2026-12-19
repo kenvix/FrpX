@@ -521,7 +521,7 @@ fn reject_bad_plugin_options(p: &ProxyConfig) -> Result<()> {
 fn reject_unsupported_proxy_type(p: &ProxyConfig) -> Result<()> {
     if !SUPPORTED_PROXY_TYPES.contains(&p.proxy_type.as_str()) {
         return Err(crate::error::Error::Protocol(format!(
-            "代理 [{}] 的类型 {:?} 不受支持（NFrp 实现了 {}）",
+            "代理 [{}] 的类型 {:?} 不受支持（FrpX 实现了 {}）",
             p.name,
             p.proxy_type,
             SUPPORTED_PROXY_TYPES.join(" / ")
@@ -608,7 +608,7 @@ pub(super) fn reject_structured_proxy(p: &ProxyConfig) -> Result<()> {
 ///
 /// 官方 `frpc` 的 `validateVisitorBaseConfig` 只查 name / serverName / bindPort；
 /// `virtual_net` 的插件选项是在**运行期** `NewVirtualNetPlugin` 里才检查
-/// （`destinationIP` 必填且必须是合法 IP）。NFrp 把这一步前移到解析期：
+/// （`destinationIP` 必填且必须是合法 IP）。FrpX 把这一步前移到解析期：
 /// 否则 `verify` 会像本轮报告里那样对着一个注定起不来的 visitor 回绿灯。
 pub(super) fn reject_structured_visitor(v: &VisitorConfig) -> Result<()> {
     // 官方 `validateVisitorBaseConfig`：`name` / `serverName` / `bindPort`
@@ -656,7 +656,7 @@ pub(super) fn reject_structured_visitor(v: &VisitorConfig) -> Result<()> {
         )));
     }
     // 官方 v0.72.1 用 `net.ParseIP` 解析 destinationIP，IPv4 / IPv6 都接受
-    // （IPv6 生成 /128 host route）。NFrp 的 VirtualNet 现在同样支持 IPv6，
+    // （IPv6 生成 /128 host route）。FrpX 的 VirtualNet 现在同样支持 IPv6，
     // 所以这里只校验是不是合法 IP，不再拒绝 IPv6。
     match raw.parse::<std::net::IpAddr>() {
         Ok(std::net::IpAddr::V4(_) | std::net::IpAddr::V6(_)) => Ok(()),
@@ -718,7 +718,7 @@ pub(super) fn reject_unimplemented_types(cfg: &ClientConfig) -> Result<()> {
     for v in &cfg.visitors {
         if !SUPPORTED_VISITOR_TYPES.contains(&v.visitor_type.as_str()) {
             return Err(crate::error::Error::Protocol(format!(
-                "访客 [{}] 的类型 {:?} 不受支持（NFrp 实现了 {}）",
+                "访客 [{}] 的类型 {:?} 不受支持（FrpX 实现了 {}）",
                 v.name,
                 v.visitor_type,
                 SUPPORTED_VISITOR_TYPES.join(" / ")
@@ -739,7 +739,7 @@ fn reject_unimplemented_visitor_plugin(v: &VisitorConfig) -> Result<()> {
         return Ok(());
     }
     Err(crate::error::Error::Protocol(format!(
-        "访客 [{}] 的插件 {:?} 不受支持（NFrp 实现了访客插件 {}）",
+        "访客 [{}] 的插件 {:?} 不受支持（FrpX 实现了访客插件 {}）",
         v.name,
         kind,
         SUPPORTED_VISITOR_PLUGIN_TYPES.join(" / ")
@@ -769,16 +769,16 @@ fn reject_unimplemented_plugin(p: &ProxyConfig) -> Result<()> {
     // 分两种情况说清楚，别让用户拿"支持的清单"去猜自己是拼错了还是官方有而这里没有。
     if missing.iter().any(|t| plugin_key(t) == plugin_key(kind)) {
         return Err(crate::error::Error::Protocol(format!(
-            "代理 [{}] 的插件 {:?} 是官方 frp 有、但 NFrp 尚未实现的插件 —— \
+            "代理 [{}] 的插件 {:?} 是官方 frp 有、但 FrpX 尚未实现的插件 —— \
              现在放行只会让每条连接在运行期逐个失败，所以在这里直接拒绝。\n\
-             官方有而 NFrp 没有的插件：{}",
+             官方有而 FrpX 没有的插件：{}",
             p.name,
             kind,
             missing.join(" / ")
         )));
     }
     Err(crate::error::Error::Protocol(format!(
-        "代理 [{}] 的插件 {:?} 不认识（NFrp 实现了 {}）",
+        "代理 [{}] 的插件 {:?} 不认识（FrpX 实现了 {}）",
         p.name,
         kind,
         SUPPORTED_PLUGIN_TYPES.join(" / ")
@@ -1232,7 +1232,7 @@ fn is_qualified_name_part(s: &str) -> bool {
 /// `validateDomainConfigForClient`（`pkg/config/v1/validation/proxy.go:73-78`）。
 ///
 /// 这三种代理都没有独立的公网端口，入口完全靠 `customDomains` / `subdomain`
-/// 路由。两者都为空时，官方 `frpc verify` 直接失败；NFrp 原先 `verify` 回绿灯，
+/// 路由。两者都为空时，官方 `frpc verify` 直接失败；FrpX 原先 `verify` 回绿灯，
 /// 直到服务端注册才报错。HTTP/HTTPS 的对应检查此前完全缺失。
 fn reject_bad_domain_config(p: &ProxyConfig) -> Result<()> {
     if !matches!(p.proxy_type.as_str(), "http" | "https" | "tcpmux") {
@@ -1329,7 +1329,7 @@ fn reject_bad_tcpmux(p: &ProxyConfig) -> Result<()> {
 /// # 为什么需要它
 ///
 /// 官方 v0.72.1 的 VirtualNet 用 `[proxies.plugin] type = "virtual_net"` +
-/// `[visitors.plugin] type = "virtual_net"` + `virtualNet.address` 表达；NFrp 的
+/// `[visitors.plugin] type = "virtual_net"` + `virtualNet.address` 表达；FrpX 的
 /// VirtualNet 是**原生** `[virtualNet]` + 服务端 `vnet_port` 通道。两者的配置
 /// 形状可以对齐，但前提是客户端要真正启用原生 VirtualNet（有 address 或
 /// autoAssign，并开了 `featureGates.VirtualNet`）。
@@ -1390,7 +1390,7 @@ pub fn validate_virtual_net_preflight(cfg: &ClientConfig) -> Result<()> {
         "VirtualNet-dependent configuration requires a VirtualNet runtime enabled at startup; \
          配置里的 {} 使用了 virtual_net 插件，但没有启用 Native VirtualNet 运行时。\
          请设 featureGates.VirtualNet = true 并配置 virtualNet.address（如 100.86.1.1/24）；\
-         NFrp 用原生 [virtualNet] + 服务端 vnet_port 承载该插件（服务端还需 [vnet] subnet）。\
+         FrpX 用原生 [virtualNet] + 服务端 vnet_port 承载该插件（服务端还需 [vnet] subnet）。\
          未配置 virtualNet.address 时该插件不会生效。",
         who.join("、")
     )))

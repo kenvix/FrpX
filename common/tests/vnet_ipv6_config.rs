@@ -3,7 +3,7 @@
 //!
 //! 官方 frp v0.72.1 的 `verify` 只要求 `featureGates.VirtualNet = true` 且
 //! `virtualNet.address` 非空；地址在运行期交给 `net.ParseCIDR` / `ipv6.ParseHeader`，
-//! 所以 `fd00::2/64` 是合法配置。NFrp 以前校验只接受 IPv4、`destinationIP`
+//! 所以 `fd00::2/64` 是合法配置。FrpX 以前校验只接受 IPv4、`destinationIP`
 //! 显式拒绝 IPv6；这里锁住修复后的行为，同时确认 IPv4 仍不受影响。
 
 use nfrp_common::config::{

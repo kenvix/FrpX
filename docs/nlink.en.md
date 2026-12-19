@@ -1,4 +1,4 @@
-# NLink v1: the NFrp extension protocol
+# NLink v1: the FrpX extension protocol
 
 > This file is the **single source for the English NLink page**.
 > `docs/assets/pages.en.js` and `memory/NLINK-V1-EVALUATION.md` are generated
@@ -13,7 +13,7 @@
 > python scripts/sync_nlink_doc.py --check
 > ```
 
-NLink is an extension layer that NFrp defines on top of the standard frp wire protocol. It carries capabilities that the standard protocol has no place to express. It shares the same connection as v1 and v2: it does not change the fields, ordering, or semantics of standard frames, and it does not require the peer to implement it.
+NLink is an extension layer that FrpX defines on top of the standard frp wire protocol. It carries capabilities that the standard protocol has no place to express. It shares the same connection as v1 and v2: it does not change the fields, ordering, or semantics of standard frames, and it does not require the peer to implement it.
 
 :::callout Status: available since v0.7.4, disabled by default
 Every capability is implemented and covered by the 24 end-to-end cases in `server/tests/nlink_e2e.rs`. Both the server and the client must set `[nlink] enable = true` explicitly. When disabled, behaviour is identical to 0.6.x.
@@ -211,7 +211,7 @@ These are protocol-level capabilities. Whether punching succeeds ultimately depe
 
 ## Compatibility with official frp
 
-| Feature | NFrp × NFrp | NFrp × official frp | official × official |
+| Feature | FrpX × FrpX | FrpX × official frp | official × official |
 |---|---|---|---|
 | QUIC transport / migration | supported | falls back to TCP | unsupported |
 | Session resume | supported | reconnect from scratch | unsupported |
@@ -224,7 +224,7 @@ These are protocol-level capabilities. Whether punching succeeds ultimately depe
 
 Every interaction with official frp lands on "not enabled" and does not affect connectivity. The only special case is the preamble: an official frps treats it as a v1 message header and fails, after which the client falls back to standard mode and retries once.
 
-When mixed with an older NFrp server (0.7.10 / 0.7.11), the `resume-commit-v2` bit is never echoed. The new client still sends legacy `TAG_DETAIL` for ordinary lists; for lists containing `\n` / `\r`, leading or trailing whitespace, empty names or oversized names it skips that reconciliation, preserving the old proxies instead of letting the old server misread an empty list and close all of them.
+When mixed with an older FrpX server (0.7.10 / 0.7.11), the `resume-commit-v2` bit is never echoed. The new client still sends legacy `TAG_DETAIL` for ordinary lists; for lists containing `\n` / `\r`, leading or trailing whitespace, empty names or oversized names it skips that reconciliation, preserving the old proxies instead of letting the old server misread an empty list and close all of them.
 
 ## Design constraints
 

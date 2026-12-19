@@ -3,8 +3,8 @@
 """反向互通 e2e：**官方 frps 0.72.1** + **nfrp-client**（真二进制、真后端）。
 
 与 `e2e_openwrt.py --official-interop-only` 的区别：
-    那一项验的是「官方 frpc → NFrp frps」；本脚本验反方向
-    「官方 frps → NFrp frpc」，README 互通表里的第二行就在这里落地。
+    那一项验的是「官方 frpc → FrpX frps」；本脚本验反方向
+    「官方 frps → FrpX frpc」，README 互通表里的第二行就在这里落地。
 
 做什么：
     1) 下载官方 frp 0.72.1 的 frps（按平台选 windows_amd64.zip /

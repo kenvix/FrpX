@@ -22,7 +22,7 @@ mod service_cli;
 #[command(
     name = "nfrp-server",
     disable_version_flag = true,
-    about = "NFrp 服务端（兼容原版 frp）"
+    about = "FrpX 服务端（兼容原版 frp）"
 )]
 struct Cli {
     /// 打印 NFRp 包版本（等价官方 `frps -V` 的格式）
@@ -32,11 +32,11 @@ struct Cli {
     /// 打印**上游 frp 兼容版本号**（等价于原版 frps 的 `frps -v`）
     ///
     /// 只输出裸版本号（如 `0.71.0`），方便脚本解析。
-    /// 想看 NFrp 自己的版本请用 `--version`。
+    /// 想看 FrpX 自己的版本请用 `--version`。
     #[arg(short = 'v', long = "version")]
     version: bool,
 
-    /// 打印上游 frp 兼容版本号（NFrp 扩展的别名）
+    /// 打印上游 frp 兼容版本号（FrpX 扩展的别名）
     #[arg(long = "frp-version")]
     frp_version: bool,
 
@@ -306,7 +306,7 @@ struct Cli {
 
 #[derive(Subcommand, Debug, Clone)]
 enum Command {
-    /// 校验配置文件（等价官方 `frps verify -c <配置>` 与 NFrp `--check`）
+    /// 校验配置文件（等价官方 `frps verify -c <配置>` 与 FrpX `--check`）
     Verify(VerifyArgs),
 
     /// 生成 shell 自动补全脚本（官方 `frps completion bash|zsh|fish|powershell`）
@@ -613,7 +613,7 @@ async fn run_normal(mut cli: Cli) -> Result<()> {
     }
 
     // 官方 frp 支持、但 nfrp **未实现**的字段：官方 frps 默认 strict 解析，
-    // 未知字段直接报错；NFrp 的 serde 不拒绝未知字段，于是它们被**静默吞掉**。
+    // 未知字段直接报错；FrpX 的 serde 不拒绝未知字段，于是它们被**静默吞掉**。
     // 其中既有"限流/鉴权"语义的（静默忽略会让管理员以为已经限制住了，
     // 实际全部放开），也有纯功能项 —— 必须在日志里明说。
     // 注意放在 init_tracing 之后，否则日志根本没被订阅。

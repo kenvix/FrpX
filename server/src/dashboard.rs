@@ -20,7 +20,7 @@ use tracing::{debug, warn};
 
 use crate::{
     admin, api_v2,
-    observability::{encode_json, encode_prometheus, Snapshot},
+    observability::{encode_prometheus, Snapshot},
     registry::Registry,
 };
 use nfrp_common::{config::ServerConfig, http1};
@@ -287,6 +287,7 @@ pub async fn run_with_tls(
     }
 }
 
+#[cfg(any(windows, test))]
 pub(crate) async fn handle<S>(
     stream: S,
     peer: SocketAddr,
@@ -804,24 +805,10 @@ where
         return Ok(());
     }
 
-    // 官方 `frp_server_*` 的 `proxy_counts*` 需要当前在线代理表；`metrics_snapshot`
-    // 会把它并进普通计数快照（不会改变旧 `nfrp_*` 字段）。
-    let snapshot = registry.metrics_snapshot();
     match path {
         "/metrics" => {
-            //   官方默认**不开**这个端点，配了 `enablePrometheus = true` 才有
-            //   （`server.go`："EnablePrometheus will export prometheus metrics
-            //   on {dashboard_addr}:{dashboard_port}"）。
-            //
-            //   我们之前是无条件开放的 —— 两处不妥：
-            //   ① 与官方默认不一致，照官方文档部署的人会以为它关着；
-            //   ② 指标含业务信息（在线客户端数、代理数、流量字节），
-            //      在"只想开个面板"的部署里**默认多暴露一份数据面**。
-            //
-            //   所以默认改成关闭、与官方一致；要开就显式配。
-            //   `/api/healthz` 不受影响 —— 健康探针本来就该永远可用。
             if cfg.enable_prometheus {
-                let body = encode_prometheus(&snapshot, METRIC_PREFIX);
+                let body = encode_prometheus(&registry.metrics_snapshot(), METRIC_PREFIX);
                 send(
                     &mut stream,
                     200,
@@ -844,7 +831,7 @@ where
             }
         }
         "/api/status" | "/api/status.json" => {
-            let body = status_json(&registry, &snapshot);
+            let body = status_json(&registry, &registry.observ.counters());
             send(
                 &mut stream,
                 200,
@@ -1405,67 +1392,56 @@ where
 // ---------------------------------------------------------------------------
 
 fn status_json(registry: &Registry, snap: &Snapshot) -> String {
-    // （P0）：不能用 `format!` + `{:?}` 拼 JSON。
-    //
-    // Rust 的 `Debug` 对控制字符输出 **`\u{1}`**（Rust 语法），
-    // 而 JSON 只接受 **`\u0001`**（4 位十六进制）。
-    //
-    // 实测（本机复现，commit c7214ab）：只要一个已注册客户端把
-    // `client_id` 里塞一个 `\u{1}`，`/api/status` 就变成非法 JSON
-    // （Python / PowerShell 两个独立解析器都报错），面板 `JSON.parse` 直接白屏。
-    // 等于“让管理员看不见我”。
-    //
-    // 这里交给 serde_json，转义规则不再由我们自己担。
-    let clients: Vec<serde_json::Value> = registry
-        .clients()
-        .iter()
-        .map(|c| {
-            serde_json::json!({
-                // run_id 必须带上：面板的"新增代理 / 踢出"是拿它当主键的。
-                // client_id 会重复（同一个 client_id 重连多次），不能当主键用。
-                "run_id": c.run_id,
-                "client_id": c.client_id,
-                "user": c.user,
-                "proxies": c.proxies,
-                "backlog": c.backlog,
-                "idle_work_conns": c.idle_work_conns,
-                "managed": c.managed,
+    #[derive(serde::Serialize)]
+    struct Status<'a> {
+        status: &'a Snapshot,
+        clients: Vec<crate::registry::ClientInfo>,
+        visitors: Vec<Visitor>,
+        ports: Vec<u16>,
+        p2p_enabled: bool,
+        limits: Limits,
+    }
+
+    #[derive(serde::Serialize)]
+    struct Visitor {
+        proxy_name: String,
+        #[serde(rename = "type")]
+        proxy_type: String,
+        provider_user: String,
+        allow_users: Vec<String>,
+    }
+
+    #[derive(serde::Serialize)]
+    struct Limits {
+        max_clients: usize,
+        max_total_conns: usize,
+        max_conns_per_client: usize,
+    }
+
+    let limits = registry.limits();
+    let response = Status {
+        status: snap,
+        clients: registry.clients(),
+        visitors: registry
+            .visitors
+            .list()
+            .into_iter()
+            .map(|v| Visitor {
+                proxy_name: v.proxy_name,
+                proxy_type: v.proxy_type,
+                provider_user: v.provider_user,
+                allow_users: v.allow_users,
             })
-        })
-        .collect();
-
-    let visitors: Vec<serde_json::Value> = registry
-        .visitors
-        .list()
-        .iter()
-        .map(|v| {
-            serde_json::json!({
-                "proxy_name": v.proxy_name,
-                "type": v.proxy_type,
-                "provider_user": v.provider_user,
-                "allow_users": v.allow_users,
-            })
-        })
-        .collect();
-
-    let ports: Vec<u16> = registry.reserved_ports();
-
-    serde_json::json!({
-        // `status` 段原本就走 `encode_json`（数字字段，本来就安全）；
-        // 这里把它作为**已序列化的 JSON 片段**嵌入，保持输出结构完全不变。
-        "status": serde_json::from_str::<serde_json::Value>(&encode_json(snap))
-            .unwrap_or(serde_json::Value::Null),
-        "clients": clients,
-        "visitors": visitors,
-        "ports": ports,
-        "p2p_enabled": registry.p2p().is_some(),
-        "limits": {
-            "max_clients": registry.limits().max_clients,
-            "max_total_conns": registry.limits().max_total_conns,
-            "max_conns_per_client": registry.limits().max_conns_per_client,
-        }
-    })
-    .to_string()
+            .collect(),
+        ports: registry.reserved_ports(),
+        p2p_enabled: registry.p2p().is_some(),
+        limits: Limits {
+            max_clients: limits.max_clients,
+            max_total_conns: limits.max_total_conns,
+            max_conns_per_client: limits.max_conns_per_client,
+        },
+    };
+    serde_json::to_string(&response).expect("dashboard status serializes to JSON")
 }
 
 // ---------------------------------------------------------------------------
@@ -1599,29 +1575,37 @@ where
     .await
 }
 
-async fn serve_dir_listing<S>(
-    stream: &mut S,
-    assets_dir: &str,
-    rel: &str,
-    head_only: bool,
-) -> anyhow::Result<()>
-where
-    S: AsyncRead + AsyncWrite + Unpin,
-{
-    match render_dir_listing(assets_dir, rel) {
-        Some(html) => {
-            send(
-                stream,
-                200,
-                "text/html; charset=utf-8",
-                html.as_bytes(),
-                SEC_HEADERS,
-                head_only,
-            )
-            .await
+enum StaticAsset {
+    File(Vec<u8>, &'static str),
+    Directory,
+    Missing,
+}
+
+fn read_static_asset(root: &str, rel: &str) -> StaticAsset {
+    if rel.is_empty() || rel.ends_with('/') {
+        if let Some((body, mime)) = load_asset(root, &format!("{rel}index.html")) {
+            return StaticAsset::File(body, mime);
         }
-        None => send_static_not_found(stream, head_only).await,
+        return match render_dir_listing(root, rel) {
+            Some(html) => StaticAsset::File(html.into_bytes(), "text/html; charset=utf-8"),
+            None => StaticAsset::Missing,
+        };
     }
+    let Some(path) = resolve_asset(root, rel) else {
+        return StaticAsset::Missing;
+    };
+    let Ok(meta) = path.metadata() else {
+        return StaticAsset::Missing;
+    };
+    if meta.is_dir() {
+        return StaticAsset::Directory;
+    }
+    if meta.is_file() {
+        if let Ok(body) = std::fs::read(&path) {
+            return StaticAsset::File(body, mime_of(&path));
+        }
+    }
+    StaticAsset::Missing
 }
 
 /// 在鉴权 + CSRF 之后处理官方静态资源路由（`/`、`/static/*`、`/favicon.ico`）。
@@ -1680,22 +1664,19 @@ where
         .await;
     }
 
-    if path == "/favicon.ico" {
-        if let Some((body, ctype)) = load_asset(assets_dir, "favicon.ico") {
-            return send(stream, 200, ctype, &body, SEC_HEADERS, head_only).await;
-        }
-        // 没配 assetsDir 时官方用的是内嵌前端 dist（自带 favicon）；NFRP
-        // 用内嵌小图标回 200，而不是 404。配了 assetsDir 则严格按目录内容
-        // （缺 favicon 就 404，同官方 http.Dir）。
-        if assets_dir.trim().is_empty() {
-            use base64::{engine::general_purpose::STANDARD, Engine as _};
-            if let Ok(body) = STANDARD.decode(FALLBACK_FAVICON_ICO_B64) {
-                return send(stream, 200, "image/x-icon", &body, SEC_HEADERS, head_only).await;
-            }
+    let favicon = path == "/favicon.ico";
+    if favicon && assets_dir.trim().is_empty() {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        if let Ok(body) = STANDARD.decode(FALLBACK_FAVICON_ICO_B64) {
+            return send(stream, 200, "image/x-icon", &body, SEC_HEADERS, head_only).await;
         }
         return send_static_not_found(stream, head_only).await;
     }
-    let rest = &path["/static/".len()..];
+    let rest = if favicon {
+        "favicon.ico"
+    } else {
+        &path["/static/".len()..]
+    };
 
     // `/static/index.html`：Go FileServer 301 到 `./`（不直接回 200；有没有
     // index.html 都一样 —— 官方探测确认）。
@@ -1731,33 +1712,19 @@ where
         return send_static_not_found(stream, head_only).await;
     }
 
-    if rest.is_empty() {
-        if let Some((body, ctype)) = load_asset(assets_dir, "index.html") {
-            return send(stream, 200, ctype, &body, SEC_HEADERS, head_only).await;
+    let root = assets_dir.to_owned();
+    let rel = rest.to_owned();
+    let asset = tokio::task::spawn_blocking(move || read_static_asset(&root, &rel)).await?;
+    match asset {
+        StaticAsset::File(body, mime) => {
+            send(stream, 200, mime, &body, SEC_HEADERS, head_only).await
         }
-        return serve_dir_listing(stream, assets_dir, "", head_only).await;
-    }
-
-    if rest.ends_with('/') {
-        let index = format!("{rest}index.html");
-        if let Some((body, ctype)) = load_asset(assets_dir, &index) {
-            return send(stream, 200, ctype, &body, SEC_HEADERS, head_only).await;
-        }
-        return serve_dir_listing(stream, assets_dir, rest, head_only).await;
-    }
-
-    if let Some((body, ctype)) = load_asset(assets_dir, rest) {
-        return send(stream, 200, ctype, &body, SEC_HEADERS, head_only).await;
-    }
-
-    // 目录（无尾斜杠）→ 301 追加 `/`（相对 Location，同 Go FileServer）。
-    if let Some(dir) = resolve_asset(assets_dir, rest) {
-        if dir.is_dir() {
+        StaticAsset::Directory if !favicon => {
             let last = rest.rsplit('/').next().unwrap_or(rest);
             let location = format!("{last}/");
             let mut headers: Vec<(&str, &str)> = vec![("Location", &location)];
             headers.extend_from_slice(SEC_HEADERS);
-            return send(
+            send(
                 stream,
                 301,
                 "text/html; charset=utf-8",
@@ -1765,11 +1732,10 @@ where
                 &headers,
                 head_only,
             )
-            .await;
+            .await
         }
+        _ => send_static_not_found(stream, head_only).await,
     }
-
-    send_static_not_found(stream, head_only).await
 }
 
 /// 按扩展名给 MIME。认不出来的按二进制流 —— 宁可让浏览器下载，
@@ -1804,7 +1770,7 @@ fn html_page() -> String {
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>NFrp 面板</title>
+<title>FrpX 面板</title>
 <style>
   :root { color-scheme: light; }
   body { margin:0; font:14px/1.6 system-ui,-apple-system,"Segoe UI",sans-serif;
@@ -1839,7 +1805,7 @@ fn html_page() -> String {
 </style>
 </head>
 <body>
-<header>NFrp 面板</header>
+<header>FrpX 面板</header>
 <main>
   <div class="cards" id="cards"></div>
   <section>
@@ -3599,7 +3565,7 @@ mod tests {
         );
     }
 
-    /// 配置里能真正读进来（官方 camelCase 与 NFrp snake_case 都认）。
+    /// 配置里能真正读进来（官方 camelCase 与 FrpX snake_case 都认）。
     #[test]
     fn enable_prometheus_能读进来() {
         let a =
@@ -4088,7 +4054,7 @@ mod tests {
         assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
         assert!(resp.contains("<pre>"), "空目录应回目录列表：{resp}");
         assert!(
-            !resp.contains("NFrp 面板"),
+            !resp.contains("FrpX 面板"),
             "配了 assetsDir 不应回退到内嵌面板：{resp}"
         );
         let _ = std::fs::remove_dir_all(&empty);
@@ -4430,6 +4396,9 @@ mod tests {
         }
     }
 
+    // The saturation test shares the process-wide pprof semaphore with these requests.
+    static PPROF_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     /// 官方 v0.72.1 `webServer` pprof 矩阵（真实探测）：
     /// pprof 注册在根 router ⇒ **匿名、任意方法、不走 CSRF**；
     /// `/debug/pprof/` 200 Go 索引、`/debug/pprof` 404、cmdline/symbol 200、
@@ -4437,6 +4406,7 @@ mod tests {
     /// 未知名字 404 `Unknown profile`、trace 返回合法的 Go 1.26 合成 trace。
     #[tokio::test]
     async fn pprof_official_route_matrix_is_anonymous_any_method() {
+        let _guard = PPROF_TEST_LOCK.lock().await;
         let (addr, _h) = spawn_dashboard_cfg(ServerConfig {
             pprof_enable: true,
             ..Default::default()
@@ -4597,6 +4567,7 @@ mod tests {
     /// 499，任务立刻结束、permit 归还。
     #[tokio::test]
     async fn disconnected_pprof_requests_release_the_connection_gate() {
+        let _guard = PPROF_TEST_LOCK.lock().await;
         let (addr, h) = spawn_dashboard_cfg(ServerConfig {
             pprof_enable: true,
             ..Default::default()
@@ -4633,6 +4604,7 @@ mod tests {
     #[cfg(not(unix))]
     #[tokio::test]
     async fn pprof_profile_on_windows_is_synthetic_pprof() {
+        let _guard = PPROF_TEST_LOCK.lock().await;
         let (addr, _h) = spawn_dashboard_cfg(ServerConfig {
             pprof_enable: true,
             ..Default::default()
@@ -4667,6 +4639,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn pprof_profile_on_unix_returns_protobuf() {
+        let _guard = PPROF_TEST_LOCK.lock().await;
         let (addr, _h) = spawn_dashboard_cfg(ServerConfig {
             pprof_enable: true,
             ..Default::default()

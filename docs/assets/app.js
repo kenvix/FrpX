@@ -1,5 +1,5 @@
 /* ===========================================================================
-   NFrp Docs · Application logic
+   FrpX Docs · Application logic
    ---------------------------------------------------------------------------
    Zero dependencies.
 
@@ -160,7 +160,7 @@
     const old = activePage;
     activePage = target;
 
-    document.title = t('t-' + route.title) + ' | NFrp Docs';
+    document.title = t('t-' + route.title) + ' | FrpX Docs';
 
     if (old === target) {
       buildPager(route);

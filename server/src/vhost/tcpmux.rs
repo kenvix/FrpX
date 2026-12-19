@@ -594,7 +594,7 @@ where
     };
     let (user, pwd) = proxy_authorization(&parts);
 
-    let Some((route, _)) = table.lookup(&host, "", user.as_deref(), VhostKind::TcpMux) else {
+    let Some((route, _)) = table.lookup_match(&host, "", user.as_deref(), VhostKind::TcpMux) else {
         warn!(
             %peer, %host, user = user.as_deref().unwrap_or(""),
             "没有匹配的 tcpmux 代理"

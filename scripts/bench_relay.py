@@ -260,7 +260,7 @@ def write_client_config(
             f"remote_port = {remote_port}",
         ]
         if encrypt or compress:
-            # NFrp's normalizer expects the official camelCase keys inside
+            # FrpX's normalizer expects the official camelCase keys inside
             # [proxies.transport]; it hoists them to the flat proxy fields.
             lines += ["", "[proxies.transport]"]
             if encrypt:

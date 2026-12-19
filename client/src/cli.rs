@@ -30,7 +30,7 @@ pub(crate) fn parse_config_path_allow_empty(
 #[command(
     name = "nfrp-client",
     disable_version_flag = true,
-    about = "NFrp 客户端（兼容原版 frp）"
+    about = "FrpX 客户端（兼容原版 frp）"
 )]
 pub(crate) struct Cli {
     /// 打印 NFRp 包版本（等价官方 `frpc -V` 的格式）
@@ -52,11 +52,11 @@ pub(crate) struct Cli {
     /// 报给平台，平台据此决定下发 **legacy INI** 还是 **TOML** 配置。
     /// 这一项解析不出来时对方会当我们是远古版本，于是丢来一份 INI。
     ///
-    /// 想看 NFrp 自己的版本请用 `--version`。
+    /// 想看 FrpX 自己的版本请用 `--version`。
     #[arg(short = 'v', long = "version")]
     pub(crate) version: bool,
 
-    /// 打印上游 frp 兼容版本号（NFrp 扩展的别名）
+    /// 打印上游 frp 兼容版本号（FrpX 扩展的别名）
     #[arg(long = "frp-version")]
     pub(crate) frp_version: bool,
 
@@ -782,7 +782,7 @@ fn base_config_map(cli: &Cli) -> Result<Map<String, Value>> {
     let mut transport = Map::new();
     if let Some(protocol) = &cli.protocol {
         let normalized = protocol.trim().to_ascii_lowercase();
-        // 官方 single-proxy 的 `-p/--protocol` 是传输协议；NFrp 的根级
+        // 官方 single-proxy 的 `-p/--protocol` 是传输协议；FrpX 的根级
         // `--protocol` 历史上是线协议。single-proxy 下两种都接受：传输协议
         // 名（tcp/kcp/quic/websocket/wss/http-upgrade/http-upgrade-tls）走官方
         // 语义，其余走线协议。
@@ -1760,7 +1760,7 @@ mod tests {
         }
     }
 
-    /// 官方把 `-p` 作为传输协议：`-p tcp` 不能再被 NFrp 当成未知线协议。
+    /// 官方把 `-p` 作为传输协议：`-p tcp` 不能再被 FrpX 当成未知线协议。
     /// 同时保留 NFRP 的线协议值（frp-v2）在 single-proxy 下可用。
     #[test]
     fn single_proxy_protocol_区分传输协议与线协议() {

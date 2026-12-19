@@ -152,6 +152,8 @@ pub struct FrpConn {
     raw: Vec<u8>,
     /// 解密后的明文（仅加密阶段使用）。
     plain: Vec<u8>,
+    /// 当前接收缓冲区中已经解码的字节数。
+    consumed: usize,
     crypto: ControlCrypto,
     /// UDP 报文用二进制编码（**v2** 握手协商结果），默认 JSON。
     udp_binary: bool,
@@ -252,6 +254,7 @@ impl FrpConn {
             version,
             raw: Vec::new(),
             plain: Vec::new(),
+            consumed: 0,
             crypto: ControlCrypto::None,
             udp_binary: false,
             v1_udp_binary: false,
@@ -291,6 +294,7 @@ impl FrpConn {
 
     /// 在读满 `n` 字节之前持续从套接字补数据。
     async fn fill_exact(&mut self, n: usize) -> Result<()> {
+        self.compact_input();
         while self.raw.len() < n {
             if !self.fill().await? {
                 return Err(unexpected_eof(format!(
@@ -475,6 +479,7 @@ impl FrpConn {
         if self.version != WireVersion::V1 {
             bail!("v1 控制通道加密只能用在 v1 连接上");
         }
+        self.compact_input();
         self.crypto = ControlCrypto::V1(Box::new(v1::CryptoStream::new(token)));
         // 与 v2 `upgrade` 相同：LoginResp 之后粘在同一 TCP 段的密文必须立刻解出来。
         self.decrypt_raw_into_plain()
@@ -485,6 +490,7 @@ impl FrpConn {
         if self.version != WireVersion::V2 {
             bail!("AEAD 升级只能用在 v2 连接上");
         }
+        self.compact_input();
         self.crypto = ControlCrypto::V2(Box::new(V2Crypto {
             writer: AeadWriter::new(&write_key)?,
             reader: AeadReader::new(&read_key)?,
@@ -568,6 +574,7 @@ impl FrpConn {
         }
         loop {
             {
+                self.compact_input();
                 let buf = self.read_buf();
                 if let Some(frame) = take_frame(buf)? {
                     return Ok(Some(frame));
@@ -586,7 +593,7 @@ impl FrpConn {
     /// `Cow::Borrowed`，保留 v1 `udp_large` / v2 的 headroom 零拷贝快路径。
     ///
     /// 为什么是"截断 + 告警"而不是直接发或直接报错：
-    /// * 对端是官方 v1 / 旧版 NFrp 时消息上限固定 10,240，发 65,507 B 的帧会让
+    /// * 对端是官方 v1 / 旧版 FrpX 时消息上限固定 10,240，发 65,507 B 的帧会让
     ///   对端 `take_msg` 报超限并断开整条 UDP 工作连接（每包重连）；
     /// * 本端在 `send_msg` 里已知道当前连接（含 codec / 是否协商 `udp_large`）
     ///   的实际上限，截断到能收下的最大载荷是唯一不打断连接的安全回退。
@@ -647,81 +654,74 @@ impl FrpConn {
         };
         let m = fitted.as_ref().unwrap_or(m);
 
-        // 注册窗口：只编码入队，立刻返回；由调用方把 `poll_flush_outbox` 与
-        // `recv_event` 交替推进，避免"两边都在写、谁都不读"的死锁。
-        // UDP 报文有各自的按链路上限截断逻辑，仍走下面的普通路径。
-        if self.buffered_send && !matches!(m, FrpMessage::UdpPacket(_)) {
-            let enc = self.encode_outbound_message(m)?;
-            self.outbox.extend_from_slice(&enc);
+        if let FrpMessage::UdpPacket(pkt) = m {
+            if let Some(frame) = self.encode_udp_frame(pkt)? {
+                self.write_bytes(&frame).await?;
+            }
             return Ok(());
         }
-        match self.version {
-            WireVersion::V2 => {
-                if let FrpMessage::UdpPacket(pkt) = m {
-                    // v2 帧 payload = 2 字节消息号 + body。
-                    let fitted = self.fit_udp_payload(
-                        pkt,
-                        wire::MAX_FRAME_PAYLOAD - 2,
-                        self.udp_binary,
-                        WireVersion::V2,
-                    )?;
-                    let Some(pkt) = fitted else { return Ok(()) };
-                    if self.udp_binary {
-                        // 预留 2 字节消息号，body 直接在最终 payload 缓冲中编码：
-                        // 旧实现先编码 body 再分配 payload 拷贝一遍。
-                        let mut payload = msg::encode_udp_binary_with_headroom(&pkt, 2)?;
-                        payload[..2].copy_from_slice(&msg::TYPE_UDP_PACKET_BINARY.to_be_bytes());
-                        debug_assert!(payload.len() <= wire::MAX_FRAME_PAYLOAD);
-                        return self.write_frame(FRAME_MESSAGE, &payload).await;
-                    }
-                    // JSON codec（对端没选 binary）：与 `FrpMessage::encode` 同形，
-                    // 但少一次整包 clone。
-                    let body = serde_json::to_vec(&*pkt)?;
-                    let mut payload = Vec::with_capacity(2 + body.len());
-                    payload.extend_from_slice(&msg::TYPE_UDP_PACKET.to_be_bytes());
-                    payload.extend_from_slice(&body);
-                    debug_assert!(payload.len() <= wire::MAX_FRAME_PAYLOAD);
-                    return self.write_frame(FRAME_MESSAGE, &payload).await;
-                }
-                let payload = m.encode()?;
-                self.write_frame(FRAME_MESSAGE, &payload).await
+        let frame = self.encode_message_frame(m)?;
+        if self.buffered_send {
+            let enc = self.seal_outbound(frame)?;
+            if self.outbox.capacity() == 0 {
+                self.outbox = enc;
+            } else {
+                self.outbox.extend_from_slice(&enc);
             }
+            return Ok(());
+        }
+        self.write_bytes(&frame).await
+    }
+
+    fn encode_udp_frame(&self, pkt: &msg::UdpPacket) -> Result<Option<Vec<u8>>> {
+        let (limit, binary, header) = match self.version {
+            WireVersion::V1 => (self.v1_max_msg_len as usize, self.v1_udp_binary, 9),
+            WireVersion::V2 => (wire::MAX_FRAME_PAYLOAD - 2, self.udp_binary, 10),
+        };
+        // 为协议头预留空间，直接在最终发送缓冲区中编码。
+        let mut frame = if binary {
+            let Some(pkt) = self.fit_udp_payload(pkt, limit, true, self.version)? else {
+                return Ok(None);
+            };
+            msg::encode_udp_binary_with_headroom(&pkt, header)?
+        } else {
+            let encoded_len = pkt
+                .payload()
+                .len()
+                .min(msg::MAX_UDP_PAYLOAD_SIZE)
+                .div_ceil(3)
+                * 4;
+            let mut frame = Vec::with_capacity(header + 256 + encoded_len.min(limit));
+            frame.resize(header, 0);
+            if encoded_len <= limit && pkt.payload().len() <= msg::MAX_UDP_PAYLOAD_SIZE {
+                serde_json::to_writer(&mut frame, pkt)?;
+            }
+            if frame.len() == header || frame.len() - header > limit {
+                let Some(pkt) = self.fit_udp_payload(pkt, limit, false, self.version)? else {
+                    return Ok(None);
+                };
+                frame.truncate(header);
+                serde_json::to_writer(&mut frame, &*pkt)?;
+            }
+            frame
+        };
+        match self.version {
             WireVersion::V1 => {
-                if let FrpMessage::UdpPacket(pkt) = m {
-                    let fitted = self.fit_udp_payload(
-                        pkt,
-                        self.v1_max_msg_len as usize,
-                        self.v1_udp_binary,
-                        WireVersion::V1,
-                    )?;
-                    let Some(pkt) = fitted else { return Ok(()) };
-                    if self.v1_udp_binary {
-                        // 类型字节仍然是官方的 'u'，只是**消息体**换成二进制。
-                        // 两端都只在协商成功后才这么做，官方 frps 永远走下面的 JSON 分支。
-                        // 预留 9 字节 v1 帧头，body 直接编码在最终帧缓冲里，
-                        // 再原地补头：省掉旧路径的 body realloc 与 encode_msg 拷贝。
-                        let mut frame = msg::encode_udp_binary_with_headroom(&pkt, 9)?;
-                        // `fit_udp_payload` 按上限截断过，但真正写线前仍按实际
-                        // 编码后的消息体验一次：编码开销与握手协商不一致时
-                        // 宁可本地报错，也不能写出接收端必拒的 v1 帧。
-                        self.check_v1_message_body(frame.len() - 9)?;
-                        v1::finish_msg(&mut frame, v1::TYPE_UDP_PACKET);
-                        return self.write_bytes(&frame).await;
-                    }
-                    // 官方 v1 的 JSON 路径：上限仍是 10,240，载荷已被截断到
-                    // 能放下的最大值（IPv4 7,638 / IPv6 7,635 / 最长 IPv6 7,614）。
-                    let body = serde_json::to_vec(&*pkt)?;
-                    self.check_v1_message_body(body.len())?;
-                    let frame = v1::encode_msg(v1::TYPE_UDP_PACKET, &body);
-                    return self.write_bytes(&frame).await;
-                }
-                // 非缓冲路径此前漏掉了消息体长度检查：v2 由 `write_frame`
-                // 兜底，v1 却会把超限消息直接写到线上，直到对端
-                // `take_msg_with_limit` 失败并断开整条控制连接。
-                let frame = self.encode_v1_message(m)?;
-                self.write_bytes(&frame).await
+                self.check_v1_message_body(frame.len() - 9)?;
+                v1::finish_msg(&mut frame, v1::TYPE_UDP_PACKET);
+            }
+            WireVersion::V2 => {
+                check_v2_frame_payload(frame.len() - 8)?;
+                let id = if binary {
+                    msg::TYPE_UDP_PACKET_BINARY
+                } else {
+                    msg::TYPE_UDP_PACKET
+                };
+                frame[8..10].copy_from_slice(&id.to_be_bytes());
+                wire::finish_frame(&mut frame, FRAME_MESSAGE);
             }
         }
+        Ok(Some(frame))
     }
 
     /// [`Self::send_msg`] + 总写时限。
@@ -757,16 +757,27 @@ impl FrpConn {
     /// 继续等下一条 —— 这是前向兼容的落点。
     pub async fn recv_event(&mut self) -> Result<ConnEvent> {
         loop {
+            let input = if self.is_encrypted() {
+                &self.plain
+            } else {
+                &self.raw
+            };
+            let bytes = &input[self.consumed..];
             match self.version {
                 WireVersion::V2 => {
-                    let Some((ft, payload)) = self.read_frame().await? else {
-                        return Ok(ConnEvent::Closed);
+                    let Some((ft, payload)) = peek_frame(bytes)? else {
+                        if !self.fill().await? {
+                            self.ensure_clean_eof()?;
+                            return Ok(ConnEvent::Closed);
+                        }
+                        continue;
                     };
+                    self.consumed += 8 + payload.len();
                     if ft == nlink::V2_FRAME_TYPE {
                         if self.nlink.is_none() {
                             bail!("未协商 NLink 却收到扩展帧");
                         }
-                        match nlink::Frame::decode(&payload)? {
+                        match nlink::Frame::decode(payload)? {
                             nlink::frame::Decoded::Known(f) => return Ok(ConnEvent::NLink(f)),
                             nlink::frame::Decoded::Unknown { version, kind } => {
                                 tracing::debug!(version, kind, "跳过不认识的 NLink 扩展帧");
@@ -808,11 +819,7 @@ impl FrpConn {
                     )?)));
                 }
                 WireVersion::V1 => {
-                    let max_len = self.v1_max_msg_len;
-                    let taken = {
-                        let buf = self.read_buf();
-                        v1::take_msg_with_limit(buf, max_len)?
-                    };
+                    let taken = v1::peek_msg_with_limit(bytes, self.v1_max_msg_len)?;
                     let Some((byte, body)) = taken else {
                         if !self.fill().await? {
                             self.ensure_clean_eof()?;
@@ -820,11 +827,12 @@ impl FrpConn {
                         }
                         continue;
                     };
+                    self.consumed += 9 + body.len();
                     if byte == nlink::V1_TYPE_BYTE {
                         if self.nlink.is_none() {
                             bail!("未协商 NLink 却收到扩展帧");
                         }
-                        match nlink::Frame::decode(&body)? {
+                        match nlink::Frame::decode(body)? {
                             nlink::frame::Decoded::Known(f) => return Ok(ConnEvent::NLink(f)),
                             nlink::frame::Decoded::Unknown { version, kind } => {
                                 tracing::debug!(version, kind, "跳过不认识的 NLink 扩展帧");
@@ -835,12 +843,10 @@ impl FrpConn {
                     let type_id = v1::type_id(byte).expect("take_msg 已校验过类型字节");
                     if self.v1_udp_binary && byte == v1::TYPE_UDP_PACKET {
                         return Ok(ConnEvent::Msg(Box::new(FrpMessage::UdpPacket(
-                            msg::decode_udp_binary(&body)?,
+                            msg::decode_udp_binary(body)?,
                         ))));
                     }
-                    return Ok(ConnEvent::Msg(Box::new(FrpMessage::decode(
-                        type_id, &body,
-                    )?)));
+                    return Ok(ConnEvent::Msg(Box::new(FrpMessage::decode(type_id, body)?)));
                 }
             }
         }
@@ -864,9 +870,14 @@ impl FrpConn {
         }
     }
 
-    /// 当前应该从哪个缓冲区取明文帧 / 消息。
-    ///
-    /// 加密阶段读解密后的 `plain`，明文阶段直接读 `raw`。
+    /// 补充数据、切换协议阶段或移交连接时，集中移除已消费的帧。
+    fn compact_input(&mut self) {
+        if self.consumed != 0 {
+            let n = std::mem::take(&mut self.consumed);
+            self.read_buf().drain(..n);
+        }
+    }
+
     fn read_buf(&mut self) -> &mut Vec<u8> {
         if self.is_encrypted() {
             &mut self.plain
@@ -914,40 +925,28 @@ impl FrpConn {
     }
 
     /// 按当前加密状态封装一段明文，返回应写到线上的字节。
-    fn seal_outbound(&mut self, plain: &[u8]) -> Result<Vec<u8>> {
+    fn seal_outbound(&mut self, plain: Vec<u8>) -> Result<Vec<u8>> {
         Ok(match &mut self.crypto {
-            ControlCrypto::None => plain.to_vec(),
-            ControlCrypto::V1(c) => c.encrypt(plain),
-            ControlCrypto::V2(v) => v.writer.seal(plain)?,
+            ControlCrypto::None => plain,
+            ControlCrypto::V1(c) => c.encrypt(&plain),
+            ControlCrypto::V2(v) => v.writer.seal(&plain)?,
         })
     }
 
-    /// 把一条**非 UDP** 消息编码成完整线上字节（含加密），用于注册窗口的
-    /// 发送缓冲。与 [`FrpConn::send_msg`] 的 v1/v2 编码保持一致。
-    ///
-    /// **必须在入队前做与 [`FrpConn::write_frame`] / v1 接收端同样的上限检查**：
-    /// 否则注册窗口里的超大消息（例如接近 64 KiB 的初始 `NewProxy`）会被
-    /// 原样写出，对端解析时直接断开整条控制连接 —— 本端却以为已经发出，
-    /// 只能等注册超时后重连，报错点也被推迟到服务端。
-    ///
-    /// 未超限时 `send_msg` 才会把这里的字节追加进 `outbox`；返回 `Err` 时
-    /// `outbox` 保持原样，不会留下半条帧。
-    fn encode_outbound_message(&mut self, m: &FrpMessage) -> Result<Vec<u8>> {
-        let plain = match self.version {
+    /// 普通消息在入队或写入前按协商的协议版本检查长度。
+    fn encode_message_frame(&self, m: &FrpMessage) -> Result<Vec<u8>> {
+        match self.version {
             WireVersion::V2 => {
-                let payload = m.encode()?;
-                check_v2_frame_payload(payload.len())?;
-                wire::encode_frame(FRAME_MESSAGE, &payload)
+                let mut frame = m.encode_body_with_headroom(10)?;
+                check_v2_frame_payload(frame.len() - 8)?;
+                frame[8..10].copy_from_slice(&m.type_id().to_be_bytes());
+                wire::finish_frame(&mut frame, FRAME_MESSAGE);
+                Ok(frame)
             }
-            WireVersion::V1 => self.encode_v1_message(m)?,
-        };
-        self.seal_outbound(&plain)
+            WireVersion::V1 => self.encode_v1_message(m),
+        }
     }
 
-    /// 按当前 v1 会话协商的消息体上限检查一条消息体。
-    ///
-    /// 这是 v1 发送端的唯一长度判据：缓冲编码（注册窗口）与非缓冲
-    /// `send_msg` / `send_nlink` 都必须经过，避免两条发送路径再次漂移。
     fn check_v1_message_body(&self, len: usize) -> Result<()> {
         let max_len = self.v1_max_msg_len.max(0) as usize;
         if len > max_len {
@@ -966,9 +965,10 @@ impl FrpConn {
                 m.name()
             )
         })?;
-        let body = m.encode_body()?;
-        self.check_v1_message_body(body.len())?;
-        Ok(v1::encode_msg(byte, &body))
+        let mut frame = m.encode_body_with_headroom(9)?;
+        self.check_v1_message_body(frame.len() - 9)?;
+        v1::finish_msg(&mut frame, byte);
+        Ok(frame)
     }
 
     /// 进入注册窗口的"只入队"发送模式：`send_msg` 立即返回，字节进 outbox。
@@ -1068,15 +1068,20 @@ impl FrpConn {
 
     /// 从套接字补数据；返回 false 表示 EOF。
     async fn fill(&mut self) -> Result<bool> {
-        let mut chunk = [0u8; 16 * 1024];
-        let n = self.stream.read(&mut chunk).await?;
+        self.compact_input();
+        let room = MAX_BUFFER.saturating_sub(self.raw.len()).min(16 * 1024);
+        if room == 0 {
+            bail!("接收缓冲区超限");
+        }
+        // Read into the connection buffer so a suspended read retains no scratch array.
+        self.raw.reserve(room);
+        let n = (&mut self.stream)
+            .take(room as u64)
+            .read_buf(&mut self.raw)
+            .await?;
         if n == 0 {
             return Ok(false);
         }
-        if self.raw.len() + n > MAX_BUFFER {
-            bail!("接收缓冲区超限");
-        }
-        self.raw.extend_from_slice(&chunk[..n]);
         self.decrypt_raw_into_plain()?;
         Ok(true)
     }
@@ -1088,6 +1093,7 @@ impl FrpConn {
     pub fn into_stream(mut self) -> (BoxStream, Vec<u8>) {
         // 加密阶段返回解密后的明文；明文阶段默认 v2 语义（工作连接不加密，
         // 只有 v2 控制连接会走到这里之外的分支）。
+        self.compact_input();
         let leftover = if self.is_encrypted() {
             std::mem::take(&mut self.plain)
         } else {
@@ -1106,10 +1112,16 @@ impl FrpConn {
     /// `encrypted` 表示这段字节是密文还是明文：加密阶段 `into_stream` 交出的是
     /// 解密后的明文，得塞进 `plain`；明文阶段直接塞进 `raw`。
     pub fn push_leftover(&mut self, leftover: Vec<u8>, encrypted: bool) {
-        if encrypted {
-            self.plain.extend_from_slice(&leftover);
+        self.compact_input();
+        let buf = if encrypted {
+            &mut self.plain
         } else {
-            self.raw.extend_from_slice(&leftover);
+            &mut self.raw
+        };
+        if buf.is_empty() {
+            *buf = leftover;
+        } else {
+            buf.extend_from_slice(&leftover);
         }
     }
 }
@@ -1132,7 +1144,7 @@ fn should_warn_udp_clamp(n: u64) -> bool {
 fn udp_clamp_warning(original: usize, clamped: usize, limit: usize) -> String {
     format!(
         "UDP 载荷 {original} 字节超过当前对端可收的单条消息上限（消息体上限 {limit} 字节），\
-         已截断为 {clamped} 字节后继续发送；官方 v1 对端 / 未协商 udp_large 的旧版 NFrp \
+         已截断为 {clamped} 字节后继续发送；官方 v1 对端 / 未协商 udp_large 的旧版 FrpX \
          对端上限是 10,240 字节，要完整发送 65,507 字节请两端升级到支持 \
          _nfrp.udp_large 的版本，或使用 wireProtocol = \"v2\""
     )
@@ -1389,6 +1401,15 @@ fn fit_start_work_conn(mut msg: StartWorkConn, limit: usize) -> StartWorkConn {
 
 /// 从缓冲区里切出一个 v2 帧（`8 字节头 + payload`）。
 fn take_frame(buf: &mut Vec<u8>) -> Result<Option<(u16, Vec<u8>)>> {
+    let Some((frame_type, payload)) = peek_frame(buf)? else {
+        return Ok(None);
+    };
+    let payload = payload.to_vec();
+    buf.drain(..8 + payload.len());
+    Ok(Some((frame_type, payload)))
+}
+
+fn peek_frame(buf: &[u8]) -> Result<Option<(u16, &[u8])>> {
     if buf.len() < 8 {
         return Ok(None);
     }
@@ -1404,9 +1425,7 @@ fn take_frame(buf: &mut Vec<u8>) -> Result<Option<(u16, Vec<u8>)>> {
     if buf.len() < 8 + len {
         return Ok(None);
     }
-    let payload = buf[8..8 + len].to_vec();
-    buf.drain(..8 + len);
-    Ok(Some((frame_type, payload)))
+    Ok(Some((frame_type, &buf[8..8 + len])))
 }
 
 /// 构造登录消息（两套协议共用）。
@@ -1577,7 +1596,7 @@ pub async fn client_handshake_with_run_id_user(
         // 它不会回这个字段，于是这里拿到 default()，行为与以前完全一致。
         let accepted = login_resp.nfrp.clone().unwrap_or_default();
         conn.set_v1_udp_binary(accepted.udp_binary);
-        // v1 大报文上限同样只认服务端回显（官方 / 旧版 NFrp 不回显 ⇒ 保持 10,240）。
+        // v1 大报文上限同样只认服务端回显（官方 / 旧版 FrpX 不回显 ⇒ 保持 10,240）。
         conn.set_udp_large(accepted.udp_large);
         apply_nlink_ack(&mut conn, &login_resp);
         return Ok((
@@ -1678,7 +1697,7 @@ struct NegotiatedNLink {
 /// 计算协商结果：编译期实现 ∩ 对端声明 ∩ 运行期允许。
 ///
 /// 返回 `None` 的情况（都等价于"这次连接没有 NLink"）：
-/// * 对端没发 preamble（官方 frpc / 老版 NFrp）；
+/// * 对端没发 preamble（官方 frpc / 老版 FrpX）；
 /// * 运行期没开（`nlink_enabled == None`）；
 /// * 对端 preamble 显式标了"不启用"；
 /// * 交集为空。
@@ -1777,7 +1796,7 @@ pub enum ServerAccept {
         role: crate::security::Role,
         /// 本次会话协商出的 UDP 报文编码（true = 二进制）
         udp_binary: bool,
-        /// 服务端**确认**启用的 NFrp 私有能力。
+        /// 服务端**确认**启用的 FrpX 私有能力。
         ///
         /// 官方 frpc 不会在 Login 里声明能力，所以这里永远是 `default()`
         /// （全关）—— 于是它发这些私有消息的路径根本不会打开。
@@ -2363,7 +2382,7 @@ where
     // 回显"工作连接必须带凭证"。
     //
     // 这是**服务端对这条会话的期待**，由客户端自己在 Login 里声明
-    // （NFrp ≥ 0.5.5 恒声明）。回显之后服务端就知道：这条会话的
+    // （FrpX ≥ 0.5.5 恒声明）。回显之后服务端就知道：这条会话的
     // 工作连接**必须**带正确凭证，空凭证一律拒绝。
     //
     // 官方 frpc 不声明这个位 ⇒ 不会回显 ⇒ 服务端对它的工作连接
@@ -2378,7 +2397,7 @@ where
         conn.set_v1_udp_binary(true);
     }
     // v1 大报文上限：与 udp_binary 一样只对 v1 协商，且必须由客户端声明、
-    // 服务端回显才生效（旧版 NFrp 客户端不会声明 ⇒ 仍按 10,240 收）。
+    // 服务端回显才生效（旧版 FrpX 客户端不会声明 ⇒ 仍按 10,240 收）。
     // v2 有自己的 64 KiB 帧上限，不参与这个能力位。
     if version == WireVersion::V1 && declared.udp_large {
         caps.udp_large = true;
@@ -2395,7 +2414,7 @@ where
     on_login_accepted(&effective_run_id, resume_requested);
 
     // LoginResp 必须明文发送（客户端此时还没升级加密）。
-    // 多挂一个 `_nfrp` 字段：官方 frpc 会忽略未知字段，而 NFrp 客户端
+    // 多挂一个 `_nfrp` 字段：官方 frpc 会忽略未知字段，而 FrpX 客户端
     // 只认**回显**过来的能力 —— 这是"连官方 frps 时行为不变"的关键。
     conn.send_msg_with_timeout(
         &FrpMessage::LoginResp(LoginResp {
@@ -2660,6 +2679,29 @@ mod tests {
 
     const TOKEN: &str = "tok";
     const RUN_ID: &str = "run-1";
+
+    #[tokio::test]
+    async fn coalesced_messages_keep_one_buffer_and_preserve_handoff_bytes() {
+        for version in [WireVersion::V1, WireVersion::V2] {
+            let (stream, _peer) = tokio::io::duplex(64);
+            let mut conn = FrpConn::new(Box::pin(stream), version);
+            let frame = conn.encode_message_frame(&FrpMessage::ReqWorkConn).unwrap();
+            let mut bytes = frame.repeat(128);
+            bytes.extend_from_slice(b"first bytes");
+            let ptr = bytes.as_ptr();
+            conn.push_leftover(bytes, false);
+            for _ in 0..128 {
+                assert!(matches!(
+                    conn.recv_msg().await.unwrap(),
+                    Some(FrpMessage::ReqWorkConn)
+                ));
+                assert_eq!(conn.raw.as_ptr(), ptr);
+                assert_eq!(conn.raw.len(), 128 * frame.len() + 11);
+            }
+            let (_, tail) = conn.into_stream();
+            assert_eq!(tail, b"first bytes");
+        }
+    }
 
     #[test]
     fn v2_帧解析_拒绝非法_flags_和超长负载() {
@@ -3611,7 +3653,7 @@ mod tests {
         }
     }
 
-    /// Round 12：v1 二进制 UDP 未协商 `udp_large`（旧版 NFrp 对端）时，
+    /// Round 12：v1 二进制 UDP 未协商 `udp_large`（旧版 FrpX 对端）时，
     /// 发送端按 10,240 消息上限截断载荷（IPv4 10,229 / IPv6 10,217），
     /// 接收端正常解出截断后的包 —— 不再因为超限而断开工作连接。
     ///

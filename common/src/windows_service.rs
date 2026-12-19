@@ -253,16 +253,16 @@ impl ServiceKind {
     /// 服务管理器里显示的默认显示名。
     pub const fn default_display_name(self) -> &'static str {
         match self {
-            Self::Server => "NFrp Server",
-            Self::Client => "NFrp Client",
+            Self::Server => "FrpX Server",
+            Self::Client => "FrpX Client",
         }
     }
 
     /// 默认服务描述。
     pub const fn default_description(self) -> &'static str {
         match self {
-            Self::Server => "NFrp server (frp-compatible reverse proxy server)",
-            Self::Client => "NFrp client (frp-compatible reverse proxy client)",
+            Self::Server => "FrpX server (frp-compatible reverse proxy server)",
+            Self::Client => "FrpX client (frp-compatible reverse proxy client)",
         }
     }
 
@@ -2621,8 +2621,8 @@ mod tests {
     fn kind_defaults_and_parse() {
         assert_eq!(ServiceKind::Server.default_name(), "nfrp-server");
         assert_eq!(ServiceKind::Client.default_name(), "nfrp-client");
-        assert_eq!(ServiceKind::Server.default_display_name(), "NFrp Server");
-        assert_eq!(ServiceKind::Client.default_display_name(), "NFrp Client");
+        assert_eq!(ServiceKind::Server.default_display_name(), "FrpX Server");
+        assert_eq!(ServiceKind::Client.default_display_name(), "FrpX Client");
         assert!(!ServiceKind::Server.default_description().is_empty());
         assert!(ServiceKind::Server.default_description().contains("server"));
         assert!(ServiceKind::Client.default_description().contains("client"));
@@ -2710,7 +2710,7 @@ mod tests {
 
     #[test]
     fn display_name_and_description_validation() {
-        validate_display_name("NFrp Server").unwrap();
+        validate_display_name("FrpX Server").unwrap();
         assert!(validate_display_name("").is_err());
         assert!(validate_display_name("a\nb").is_err());
         assert!(validate_display_name(&"a".repeat(MAX_DISPLAY_NAME_LEN + 1)).is_err());
@@ -2723,13 +2723,13 @@ mod tests {
     #[test]
     fn command_line_is_quoted_and_handles_spaces() {
         let line = build_service_command_line(
-            Path::new(r"C:\Program Files\NFrp Server\nfrp server.exe"),
+            Path::new(r"C:\Program Files\FrpX Server\nfrp server.exe"),
             "my nfrp server",
-            Path::new(r"C:\Program Data\NFrp\my config.toml"),
+            Path::new(r"C:\Program Data\FrpX\my config.toml"),
         );
         assert_eq!(
             line,
-            r#""C:\Program Files\NFrp Server\nfrp server.exe" service run --name "my nfrp server" --config "C:\Program Data\NFrp\my config.toml""#
+            r#""C:\Program Files\FrpX Server\nfrp server.exe" service run --name "my nfrp server" --config "C:\Program Data\FrpX\my config.toml""#
         );
         // 固定 CLI 契约：第一个参数是 service，随后 run，再 --name/--config。
         assert!(line.contains("service run --name"));
@@ -2785,7 +2785,7 @@ mod tests {
         let spec = InstallSpec::new(ServiceKind::Server, &config).unwrap();
         assert_eq!(spec.kind(), ServiceKind::Server);
         assert_eq!(spec.name(), "nfrp-server");
-        assert_eq!(spec.display_name(), "NFrp Server");
+        assert_eq!(spec.display_name(), "FrpX Server");
         assert_eq!(spec.start_mode(), ServiceStartMode::Auto);
         assert_eq!(spec.config_path(), std::fs::canonicalize(&config).unwrap());
         assert!(spec.executable().is_file());

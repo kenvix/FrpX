@@ -1,5 +1,5 @@
 /* ===========================================================================
-   NFrp Docs · Content pages
+   FrpX Docs · Content pages
    ---------------------------------------------------------------------------
    Injected as HTML by app.js instead of being inlined in index.html,
    so index.html stays readable.
@@ -51,7 +51,7 @@ token = "shared secret"
 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/></svg>
 <div>
 <strong>OIDC trust and wire-name compatibility</strong>
-<p>On Windows, OIDC and <code>useSystemCa</code> load both CurrentUser ROOT and LocalMachine ROOT certificates. For OIDC, <code>trustedCaFile</code> replaces the system roots (official semantics); without it the OS roots are used. Unknown <code>kid</code> or stale JWKS triggers a singleflight, rate-limited (10 s), 10 s-bounded synchronous refresh with one retry; older cached keys may be used if the refresh fails. Discovery <code>issuer</code> must match exactly and <code>id_token_signing_alg_values_supported</code> restricts accepted algorithms; missing/null/empty <code>sub</code> is a valid bound subject. When an NFrp OIDC client connects to an official frps (no <code>LoginResp.user</code> / <code>_nfrp</code>), proxy wire names fall back to the configured <code>user</code>; against NFrp frps the subject namespace remains.</p>
+<p>On Windows, OIDC and <code>useSystemCa</code> load both CurrentUser ROOT and LocalMachine ROOT certificates. For OIDC, <code>trustedCaFile</code> replaces the system roots (official semantics); without it the OS roots are used. Unknown <code>kid</code> or stale JWKS triggers a singleflight, rate-limited (10 s), 10 s-bounded synchronous refresh with one retry; older cached keys may be used if the refresh fails. Discovery <code>issuer</code> must match exactly and <code>id_token_signing_alg_values_supported</code> restricts accepted algorithms; missing/null/empty <code>sub</code> is a valid bound subject. When an FrpX OIDC client connects to an official frps (no <code>LoginResp.user</code> / <code>_nfrp</code>), proxy wire names fall back to the configured <code>user</code>; against FrpX frps the subject namespace remains.</p>
 </div>
 </div>
 
@@ -78,9 +78,9 @@ password = "use-a-strong-password"</code></pre>
 </div>
 </div>
 
-<p>The dashboard exposes <code>/</code> for the web UI, <code>/api/status</code>, <code>/metrics</code> for Prometheus, <code>/api/healthz</code> as an unauthenticated probe, and <code>/api/v2/*</code> for management. Round 29 admin parity: <code>/healthz</code> returns 200 with an empty body (the NFrp extension <code>/api/healthz</code> still returns <code>ok</code>); the default favicon is 200; HEAD on API routes is 405; unknown <code>/api/v2/*</code> paths return plain-text 404; Basic Auth uses realm <code>Restricted</code>; percent-encoded DELETE paths still pass through the CSRF check.</p>
+<p>The dashboard exposes <code>/</code> for the web UI, <code>/api/status</code>, <code>/metrics</code> for Prometheus, <code>/api/healthz</code> as an unauthenticated probe, and <code>/api/v2/*</code> for management. Round 29 admin parity: <code>/healthz</code> returns 200 with an empty body (the FrpX extension <code>/api/healthz</code> still returns <code>ok</code>); the default favicon is 200; HEAD on API routes is 405; unknown <code>/api/v2/*</code> paths return plain-text 404; Basic Auth uses realm <code>Restricted</code>; percent-encoded DELETE paths still pass through the CSRF check.</p>
 
-<h2>HTTP.sys offload (Windows, NFrp-only)</h2>
+<h2>HTTP.sys offload (Windows, FrpX-only)</h2>
 <p>On Windows, <code>[httpSys]</code> is enabled by default and hands vhost HTTP/HTTPS, WebSocket/HTTP Upgrade on HTTP.sys URL prefixes, and plain-HTTP <code>webServer</code>/<code>metricsServer</code> to the kernel HTTP.sys. Official frp v0.72.1 rejects this section as an unknown field.</p>
 <pre><code>[httpSys]
 enable = true                          # false keeps the raw listeners
@@ -98,7 +98,7 @@ port = 7501
 <p>Separate health/metrics/pprof listener on frps and frpc; disabled when <code>port</code> is 0 or unset. <code>[metricsServer.tls]</code> supports cert/key and stays on the raw rustls listener rather than HTTP.sys.</p>
 
 <h2>Cleartext HTTP/2 (h2c)</h2>
-<p>Raw vhost listeners (and the raw main-port HTTP-vhost mux) accept prior-knowledge <code>PRI * HTTP/2.0...</code> alongside HTTP/1.1. Limits follow Go's HTTP/2 defaults: 250 concurrent streams, a 64 KiB header list, and a 10 s handshake. <code>Upgrade: h2c</code> is not implemented (same as official). h2 <code>CONNECT</code> and RFC 8441 WebSocket are NFrp supersets (official frps answers 500 / PROTOCOL_ERROR). HTTP.sys supports HTTP/2 only over TLS and takes over <code>vhostHTTPPort</code> on Windows by default; set <code>[httpSys] enable = false</code> or use a raw port for h2c.</p>
+<p>Raw vhost listeners (and the raw main-port HTTP-vhost mux) accept prior-knowledge <code>PRI * HTTP/2.0...</code> alongside HTTP/1.1. Limits follow Go's HTTP/2 defaults: 250 concurrent streams, a 64 KiB header list, and a 10 s handshake. <code>Upgrade: h2c</code> is not implemented (same as official). h2 <code>CONNECT</code> and RFC 8441 WebSocket are FrpX supersets (official frps answers 500 / PROTOCOL_ERROR). HTTP.sys supports HTTP/2 only over TLS and takes over <code>vhostHTTPPort</code> on Windows by default; set <code>[httpSys] enable = false</code> or use a raw port for h2c.</p>
 <p>Round 29 h2c fixes: <code>RST_STREAM</code> after a 1xx response cancels the handler, a missing <code>:authority</code> falls back to <code>Host</code>, early 413 responses get a bounded grace period, and a Content-Length mismatch resets the residual stream.</p>
 
 <h2>HTTP vhost parity</h2>
@@ -213,7 +213,7 @@ vnet_port = 7003
 [vnet]
 subnet = "100.64.0.0/24"   # address pool; required when vnet_port is enabled
 network = "default"        # virtual-network name; same name = same network</code></pre>
-<p>VirtualNet supports IPv4 and IPv6: use <code>virtualNet.address = "fd00::2/64"</code> on the client and <code>[vnet] subnet = "fd00::/64"</code> on the server (<code>network</code> is the virtual-network name, not a CIDR). IPv6 uses low-to-high allocation, gateway <code>::1</code>, ICMPv6 echo and Neighbor Discovery; Windows Wintun adapters get unique <code>nfrp-&lt;pid&gt;-&lt;seq&gt;-&lt;rand&gt;</code> names. By default the <code>virtual_net</code> visitor plugin is handled by native VirtualNet over <code>vnet_port</code>, not stcp, and NFrp's native control plane is <strong>not wire-compatible with official frp</strong> (same frame format, different control channel): both ends must be NFrp. Round 29 adds opt-in official-wire mode: set <code>virtualNet.mode = "official"</code> only on the NFrp client, with the standard upstream <code>virtual_net</code> proxy/visitor config. It requires an explicit <code>virtualNet.address</code>, ignores <code>autoAssign</code> / <code>serverPort</code> / <code>gateway</code> / <code>subnet</code> / <code>network</code>, is fixed at startup, and is not understood by official frpc (<code>unknown field "mode"</code>).</p>
+<p>VirtualNet supports IPv4 and IPv6: use <code>virtualNet.address = "fd00::2/64"</code> on the client and <code>[vnet] subnet = "fd00::/64"</code> on the server (<code>network</code> is the virtual-network name, not a CIDR). IPv6 uses low-to-high allocation, gateway <code>::1</code>, ICMPv6 echo and Neighbor Discovery; Windows Wintun adapters get unique <code>nfrp-&lt;pid&gt;-&lt;seq&gt;-&lt;rand&gt;</code> names. By default the <code>virtual_net</code> visitor plugin is handled by native VirtualNet over <code>vnet_port</code>, not stcp, and FrpX's native control plane is <strong>not wire-compatible with official frp</strong> (same frame format, different control channel): both ends must be FrpX. Round 29 adds opt-in official-wire mode: set <code>virtualNet.mode = "official"</code> only on the FrpX client, with the standard upstream <code>virtual_net</code> proxy/visitor config. It requires an explicit <code>virtualNet.address</code>, ignores <code>autoAssign</code> / <code>serverPort</code> / <code>gateway</code> / <code>subnet</code> / <code>network</code>, is fixed at startup, and is not understood by official frpc (<code>unknown field "mode"</code>).</p>
 `;
 
 /* ======================== Client configuration ======================== */
@@ -260,7 +260,7 @@ enable = true
 # trustedCaFile = "/etc/nfrp/ca.crt"
 # useSystemCa = true       # v0.72: verify against OS roots (trustedCaFile is appended)
 
-[transport.httpUpgrade]    # NFrp-only HTTP Upgrade transport
+[transport.httpUpgrade]    # FrpX-only HTTP Upgrade transport
 path = "/~!frp-upgrade"    # must match the server
 upgrade = "frp"            # or "websocket"</code></pre>
 
@@ -277,7 +277,7 @@ upgrade = "frp"            # or "websocket"</code></pre>
 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/></svg>
 <div>
 <strong>HTTP Upgrade and system-CA verification</strong>
-<p><code>http-upgrade</code> / <code>http-upgrade-tls</code> and <code>[transport.httpUpgrade]</code> are NFrp-only; official frp v0.72.1 rejects them, so both ends must be NFrp. <code>http-upgrade</code> still follows the default <code>tls.enable = true</code>; for plaintext on an <code>http://</code> prefix set <code>[transport.tls] enable = false</code>. For verification, <code>useSystemCa = true</code> uses OS roots; when combined with <code>trustedCaFile</code>, the file is appended to those roots.</p>
+<p><code>http-upgrade</code> / <code>http-upgrade-tls</code> and <code>[transport.httpUpgrade]</code> are FrpX-only; official frp v0.72.1 rejects them, so both ends must be FrpX. <code>http-upgrade</code> still follows the default <code>tls.enable = true</code>; for plaintext on an <code>http://</code> prefix set <code>[transport.tls] enable = false</code>. For verification, <code>useSystemCa = true</code> uses OS roots; when combined with <code>trustedCaFile</code>, the file is appended to those roots.</p>
 </div>
 </div>
 
@@ -345,7 +345,7 @@ password = "strong password"</code></pre>
 <h2>Persisting dynamic tunnels</h2>
 <pre><code>[store]
 path = "/var/lib/nfrp/proxies.json"</code></pre>
-<p>Tunnels added from the local UI are stored on disk and restored on restart. The file is official frpc JSON (<code>proxies</code> + <code>visitors</code> with camelCase <code>localIP</code> / <code>localPort</code>), with <code>.bak</code> backups before migration or rewrite; official frpc can read it and NFrp can read official stores. <strong>The path comes from the config file and cannot be set remotely by the server</strong>. The admin API supports <code>/api/store/proxies*</code> and <code>/api/store/visitors*</code>; on restore, dangerous fields (plugin arguments, local resource paths) are validated and offending entries are dropped.</p>
+<p>Tunnels added from the local UI are stored on disk and restored on restart. The file is official frpc JSON (<code>proxies</code> + <code>visitors</code> with camelCase <code>localIP</code> / <code>localPort</code>), with <code>.bak</code> backups before migration or rewrite; official frpc can read it and FrpX can read official stores. <strong>The path comes from the config file and cannot be set remotely by the server</strong>. The admin API supports <code>/api/store/proxies*</code> and <code>/api/store/visitors*</code>; on restore, dangerous fields (plugin arguments, local resource paths) are validated and offending entries are dropped.</p>
 
 <h2>Command line</h2>
 <div class="table-wrap">
@@ -579,7 +579,7 @@ PAGES_EN['transports'] = `
 <tr><td><code>kcp</code></td><td>UDP</td><td>Lossy links, high packet loss</td><td>Bandwidth heavy, amplification risk (see below)</td></tr>
 <tr><td><code>quic</code></td><td>UDP plus TLS 1.3</td><td>Mobile networks, frequent switching</td><td>Needs UDP open</td></tr>
 <tr><td><code>websocket</code></td><td>TCP plus HTTP/1.1 upgrade</td><td>Through HTTP proxies or CDNs</td><td>One more layer</td></tr>
-<tr><td><code>http-upgrade</code></td><td>TCP plus HTTP/1.1 Upgrade (101)</td><td>Through HTTP proxies/CDNs that do not carry WebSocket; raw bytes after 101</td><td>NFrp-only; follows the TLS default</td></tr>
+<tr><td><code>http-upgrade</code></td><td>TCP plus HTTP/1.1 Upgrade (101)</td><td>Through HTTP proxies/CDNs that do not carry WebSocket; raw bytes after 101</td><td>FrpX-only; follows the TLS default</td></tr>
 </tbody>
 </table>
 </div>
@@ -603,13 +603,13 @@ enable = true
 <div class="callout">
 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/></svg>
 <div>
-<strong>HTTP Upgrade is an NFrp-only transport</strong>
+<strong>HTTP Upgrade is an FrpX-only transport</strong>
 <p>Set <code>transport.protocol = "http-upgrade"</code> (or <code>http-upgrade-tls</code>) and optionally <code>[transport.httpUpgrade] path/upgrade</code>. Official frp v0.72.1 rejects both. <code>http-upgrade</code> still honors <code>transport.tls.enable = true</code> by default: set <code>enable = false</code> for plaintext on an <code>http://</code> prefix, or use <code>http-upgrade-tls</code> with an <code>https://</code> prefix.</p>
 </div>
 </div>
 
 <h2>KCP / QUIC TLS and vhost h2c</h2>
-<p>KCP emits kcp-go's 10 data + 3 parity Reed-Solomon FEC frames and follows <code>transport.tls.enable</code> (default <code>true</code>), including the <code>0x17</code> custom first byte, so it interoperates with official peers. QUIC with <code>tls.enable = false</code> ignores CA / certificate / <code>useSystemCa</code> options and uses insecure-skip-verify with no client certificate (QUIC remains encrypted). Separately, raw vhost listeners accept prior-knowledge cleartext HTTP/2 (h2c): 250 concurrent streams, 64 KiB header list, 10 s handshake; h2 CONNECT and RFC 8441 WebSocket are NFrp supersets. HTTP.sys only does HTTP/2 over TLS, so h2c on Windows needs <code>[httpSys] enable = false</code> or a raw port.</p>
+<p>KCP emits kcp-go's 10 data + 3 parity Reed-Solomon FEC frames and follows <code>transport.tls.enable</code> (default <code>true</code>), including the <code>0x17</code> custom first byte, so it interoperates with official peers. QUIC with <code>tls.enable = false</code> ignores CA / certificate / <code>useSystemCa</code> options and uses insecure-skip-verify with no client certificate (QUIC remains encrypted). Separately, raw vhost listeners accept prior-knowledge cleartext HTTP/2 (h2c): 250 concurrent streams, 64 KiB header list, 10 s handshake; h2 CONNECT and RFC 8441 WebSocket are FrpX supersets. HTTP.sys only does HTTP/2 over TLS, so h2c on Windows needs <code>[httpSys] enable = false</code> or a raw port.</p>
 
 <div class="callout warn">
 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><path d="M12 9v4M12 17h.01"/></svg>
@@ -637,7 +637,7 @@ proxyProtocolVersion = "v2"   # exact value: "v1" or "v2"; empty disables</code>
 /* ======================== Wire protocol ======================== */
 PAGES_EN['protocol'] = `
 <h1>Wire protocol</h1>
-<p class="lead">NFrp speaks the same language as the official frp. This section covers exactly what goes on the wire and how versions are detected.</p>
+<p class="lead">FrpX speaks the same language as the official frp. This section covers exactly what goes on the wire and how versions are detected.</p>
 
 <h2>Two kinds of connection</h2>
 <div class="cards">
@@ -722,7 +722,7 @@ PAGES_EN['protocol'] = `
 /* ======================== v1 ======================== */
 PAGES_EN['protocol-v1'] = `
 <h1>v1 protocol and crypto</h1>
-<p class="lead">v1 is the official frp default. NFrp implements it completely, including the crypto that must match byte for byte.</p>
+<p class="lead">v1 is the official frp default. FrpX implements it completely, including the crypto that must match byte for byte.</p>
 
 <h2>Login credential: MD5(token + timestamp)</h2>
 <p>The client never sends the raw token. It sends:</p>
@@ -775,7 +775,7 @@ PAGES_EN['protocol-v1'] = `
 <p>CFB provides confidentiality only, <strong>not integrity</strong>. Anti-replay therefore relies on the timestamp window at the layer above, see <a href="#/wire-protocol">Wire protocol</a>.</p>
 
 <h2>When to prefer v2</h2>
-<p>If both ends are NFrp, or both support v2, <strong>use v2</strong>. v1 exists for interoperability with the official frp, not because it is secure.</p>
+<p>If both ends are FrpX, or both support v2, <strong>use v2</strong>. v1 exists for interoperability with the official frp, not because it is secure.</p>
 `;
 
 /* ======================== v2 ======================== */
@@ -907,7 +907,7 @@ PAGES_EN['messages'] = `
 <div class="callout">
 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/></svg>
 <div>
-<strong>100 and 101 are NFrp-private</strong>
+<strong>100 and 101 are FrpX-private</strong>
 <p>The official frp has no such types. When connected to an official frpc the capability stays off, and the dashboard returns a plain error instead of hanging until timeout.</p>
 </div>
 </div>
@@ -1127,7 +1127,7 @@ PAGES_EN['changes'] = `
 <div class="stats">
 <div class="stat"><div class="stat-value">17</div><div class="stat-label">Audit rounds</div></div>
 <div class="stat"><div class="stat-value">140+</div><div class="stat-label">Fixes</div></div>
-<div class="stat"><div class="stat-value">2970</div><div class="stat-label">Tests</div></div>
+<div class="stat"><div class="stat-value">2807</div><div class="stat-label">Tests</div></div>
 <div class="stat"><div class="stat-value">0</div><div class="stat-label">Open high severity</div></div>
 </div>
 
@@ -1185,8 +1185,8 @@ The fix caps the session table at 1024 entries. What kept this from being high s
 <p>This caught a class of problem more insidious than an ineffective fix: <strong>a test that measures the wrong thing</strong>. For example a test dropping the handle of the very object it needed to observe, or a revert that failed to compile due to a brace mismatch and was misread as a pass.</p>
 
 <h2>Full records</h2>
-<p>The per-round reports are consolidated in <a href="https://github.com/Nu0vo1212/Rust-Frp/blob/main/SECURITY-ALL-FIXES.md"><code>SECURITY-ALL-FIXES.md</code></a> in the repository root. No separate <code>SECURITY-FIXES-ROUND*.md</code> files remain; later changes are recorded in <code>CHANGELOG.md</code>.</p>
-<p><a href="https://github.com/Nu0vo1212/Rust-Frp" target="_blank" rel="noopener">View on GitHub</a></p>
+<p>The per-round reports are consolidated in <a href="https://github.com/kenvix/Rust-Frp/blob/main/SECURITY-ALL-FIXES.md"><code>SECURITY-ALL-FIXES.md</code></a> in the repository root. No separate <code>SECURITY-FIXES-ROUND*.md</code> files remain; later changes are recorded in <code>CHANGELOG.md</code>.</p>
+<p><a href="https://github.com/kenvix/Rust-Frp" target="_blank" rel="noopener">View on GitHub</a></p>
 `;
 
 /* ======================== HTTP API ======================== */
@@ -1235,7 +1235,7 @@ PAGES_EN['api'] = `
 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><path d="M12 9v4M12 17h.01"/></svg>
 <div>
 <strong>Official-compatible list envelopes, with the native v2 shape still available</strong>
-<p><code>/api/v2/clients</code> and <code>/api/v2/proxies</code> default to the official frps v0.72.1 <code>{"code":200,"msg":"success","data":{"total":...,"page":1,"pageSize":50,"items":[...]}}</code> envelope, so official SDKs and dashboards work without extra parameters. Other NFrp v2 endpoints keep <code>{"api":"v2","data":...}</code> and report failures as <code>{"error":{"code","message"}}</code>. To request the native NFrp list shape instead, add <code>?format=nfrp</code> (or <code>?envelope=nfrp</code>) together with <code>?all=1</code> or a filter, or use a native-only parameter such as <code>all</code>, <code>page_size</code>, or <code>client</code>. Native full enumeration still requires <code>all=1</code>.</p>
+<p><code>/api/v2/clients</code> and <code>/api/v2/proxies</code> default to the official frps v0.72.1 <code>{"code":200,"msg":"success","data":{"total":...,"page":1,"pageSize":50,"items":[...]}}</code> envelope, so official SDKs and dashboards work without extra parameters. Other FrpX v2 endpoints keep <code>{"api":"v2","data":...}</code> and report failures as <code>{"error":{"code","message"}}</code>. To request the native FrpX list shape instead, add <code>?format=nfrp</code> (or <code>?envelope=nfrp</code>) together with <code>?all=1</code> or a filter, or use a native-only parameter such as <code>all</code>, <code>page_size</code>, or <code>client</code>. Native full enumeration still requires <code>all=1</code>.</p>
 </div>
 </div>
 
@@ -1262,7 +1262,7 @@ PAGES_EN['api'] = `
 <thead><tr><th>Method</th><th>Path</th><th>Notes</th></tr></thead>
 <tbody>
 <tr><td>GET</td><td><code>/</code></td><td>Web page</td></tr>
-<tr><td>GET</td><td><code>/api/status</code></td><td>Official <code>{proxyType: [...]}</code> map; NFrp rich state with <code>last_error</code> / registration state via <code>?format=nfrp</code></td></tr>
+<tr><td>GET</td><td><code>/api/status</code></td><td>Official <code>{proxyType: [...]}</code> map; FrpX rich state with <code>last_error</code> / registration state via <code>?format=nfrp</code></td></tr>
 <tr><td>GET</td><td><code>/api/proxies</code></td><td>Current tunnels; each entry carries <code>registered</code> / <code>register_error</code> (server-side registration result)</td></tr>
 <tr><td>POST</td><td><code>/api/proxies/add</code></td><td>Add, body is the proxy JSON</td></tr>
 <tr><td>POST</td><td><code>/api/proxies/remove</code></td><td>Remove, body is the proxy name</td></tr>
@@ -1385,19 +1385,19 @@ PAGES_EN['compat'] = `
 <table>
 <thead><tr><th>Combination</th><th>Status</th><th>Notes</th></tr></thead>
 <tbody>
-<tr><td>Official frpc to NFrp frps</td><td>works</td><td>v1 by default, no config change needed</td></tr>
-<tr><td>NFrp frpc to official frps</td><td>works</td><td>Key names mirror frp</td></tr>
-<tr><td>NFrp on both ends</td><td>works</td><td>Optionally v2 with strong encryption</td></tr>
+<tr><td>Official frpc to FrpX frps</td><td>works</td><td>v1 by default, no config change needed</td></tr>
+<tr><td>FrpX frpc to official frps</td><td>works</td><td>Key names mirror frp</td></tr>
+<tr><td>FrpX on both ends</td><td>works</td><td>Optionally v2 with strong encryption</td></tr>
 </tbody>
 </table>
 </div>
 <p>Baseline: official frp <strong>0.72.1</strong>.</p>
 
 <h2>Key name mapping</h2>
-<p>NFrp's <code>ServerConfig</code> and <code>ClientConfig</code> use snake_case while the official configs use camelCase. A compatibility layer bridges the two:</p>
+<p>FrpX's <code>ServerConfig</code> and <code>ClientConfig</code> use snake_case while the official configs use camelCase. A compatibility layer bridges the two:</p>
 <div class="table-wrap">
 <table>
-<thead><tr><th>Official frp</th><th>NFrp native</th></tr></thead>
+<thead><tr><th>Official frp</th><th>FrpX native</th></tr></thead>
 <tbody>
 <tr><td><code>bindPort</code></td><td><code>bind_port</code></td></tr>
 <tr><td><code>serverAddr</code></td><td><code>server_addr</code></td></tr>
@@ -1435,7 +1435,7 @@ PAGES_EN['compat'] = `
 <div>
 <strong>Honest differences</strong>
 <ul>
-<li><strong>Port knocking is an NLink feature.</strong> NFrp servers and clients implement it (the client sends the 33-byte sequence periodically when <code>knock_secret</code> is set, for explicit TCP <code>remotePort</code> only); official frp does not understand it.</li>
+<li><strong>Port knocking is an NLink feature.</strong> FrpX servers and clients implement it (the client sends the 33-byte sequence periodically when <code>knock_secret</code> is set, for explicit TCP <code>remotePort</code> only); official frp does not understand it.</li>
 <li><strong>Mixed xtcp versions</strong> fall back to stcp relay automatically. It works, it just never goes direct.</li>
 <li><strong><code>TYPE_SERVER_CMD</code> (100 and 101) is a private extension.</strong> With an official frpc the capability stays off, and the dashboard reports an error rather than hanging until timeout.</li>
 </ul>
@@ -1445,8 +1445,8 @@ PAGES_EN['compat'] = `
 
 <!-- BEGIN nlink (generated from docs/nlink.en.md, do not edit) -->
 PAGES_EN['nlink'] = `
-<h1>NLink v1: the NFrp extension protocol</h1>
-<p class="lead">NLink is an extension layer that NFrp defines on top of the standard frp wire protocol. It carries capabilities that the standard protocol has no place to express. It shares the same connection as v1 and v2: it does not change the fields, ordering, or semantics of standard frames, and it does not require the peer to implement it.</p>
+<h1>NLink v1: the FrpX extension protocol</h1>
+<p class="lead">NLink is an extension layer that FrpX defines on top of the standard frp wire protocol. It carries capabilities that the standard protocol has no place to express. It shares the same connection as v1 and v2: it does not change the fields, ordering, or semantics of standard frames, and it does not require the peer to implement it.</p>
 <div class="callout">
   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/></svg>
   <div>
@@ -1716,8 +1716,8 @@ quic = true        # connect to the server over QUIC (requires quic_listen)
 <table>
 <thead><tr>
 <th>Feature</th>
-<th>NFrp × NFrp</th>
-<th>NFrp × official frp</th>
+<th>FrpX × FrpX</th>
+<th>FrpX × official frp</th>
 <th>official × official</th>
 </tr></thead>
 <tbody>
@@ -1773,7 +1773,7 @@ quic = true        # connect to the server over QUIC (requires quic_listen)
 </table>
 </div>
 <p>Every interaction with official frp lands on "not enabled" and does not affect connectivity. The only special case is the preamble: an official frps treats it as a v1 message header and fails, after which the client falls back to standard mode and retries once.</p>
-<p>When mixed with an older NFrp server (0.7.10 / 0.7.11), the <code>resume-commit-v2</code> bit is never echoed. The new client still sends legacy <code>TAG_DETAIL</code> for ordinary lists; for lists containing <code>\\n</code> / <code>\\r</code>, leading or trailing whitespace, empty names or oversized names it skips that reconciliation, preserving the old proxies instead of letting the old server misread an empty list and close all of them.</p>
+<p>When mixed with an older FrpX server (0.7.10 / 0.7.11), the <code>resume-commit-v2</code> bit is never echoed. The new client still sends legacy <code>TAG_DETAIL</code> for ordinary lists; for lists containing <code>\\n</code> / <code>\\r</code>, leading or trailing whitespace, empty names or oversized names it skips that reconciliation, preserving the old proxies instead of letting the old server misread an empty list and close all of them.</p>
 <h2>Design constraints</h2>
 <p>The five rules below are hard requirements. A change that violates one is not merged; they are what makes this extension safe to enable.</p>
 <h3>1. Negotiation at handshake time</h3>
@@ -1886,7 +1886,7 @@ cargo run --release -p nfrp-common --example io_uring_relay_bench --features io-
 /* ======================== Windows service (SCM) ======================== */
 PAGES_EN['windows-service'] = `
 <h1>Windows service (SCM)</h1>
-<p class="lead"><code>nfrp-server</code> and <code>nfrp-client</code> can register themselves with the Windows Service Control Manager (SCM). An NFrp extension (official frp v0.72.1 has no built-in service installer), built in and Windows-only: Linux and macOS builds contain no SCM code and do not recognize <code>service</code>.</p>
+<p class="lead"><code>nfrp-server</code> and <code>nfrp-client</code> can register themselves with the Windows Service Control Manager (SCM). An FrpX extension (official frp v0.72.1 has no built-in service installer), built in and Windows-only: Linux and macOS builds contain no SCM code and do not recognize <code>service</code>.</p>
 
 <div class="callout warn">
 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><path d="M12 9v4M12 17h.01"/></svg>
@@ -1938,7 +1938,7 @@ nfrp-server service uninstall</code></pre>
 </table>
 </div>
 
-<p><code>install</code> also accepts <code>--display-name TEXT</code>, <code>--description TEXT</code> and <code>--start-type auto|demand|disabled</code> (default <code>auto</code>; aliases <code>automatic</code>, <code>manual</code>, <code>disable</code>). Default display names are <code>NFrp Server</code> / <code>NFrp Client</code>. <code>auto</code> starts at boot; <code>demand</code> needs an explicit <code>start</code>; <code>disabled</code> prevents starting until the type is changed. To disable an installed service later, use <code>Set-Service &lt;name&gt; -StartupType Disabled</code> or <code>sc.exe config &lt;name&gt; start= disabled</code> (note the space after <code>start=</code>). A service name is 1–256 characters and cannot contain <code>/</code>, <code>\\</code>, <code>&quot;</code>, control characters, or leading/trailing whitespace.</p>
+<p><code>install</code> also accepts <code>--display-name TEXT</code>, <code>--description TEXT</code> and <code>--start-type auto|demand|disabled</code> (default <code>auto</code>; aliases <code>automatic</code>, <code>manual</code>, <code>disable</code>). Default display names are <code>FrpX Server</code> / <code>FrpX Client</code>. <code>auto</code> starts at boot; <code>demand</code> needs an explicit <code>start</code>; <code>disabled</code> prevents starting until the type is changed. To disable an installed service later, use <code>Set-Service &lt;name&gt; -StartupType Disabled</code> or <code>sc.exe config &lt;name&gt; start= disabled</code> (note the space after <code>start=</code>). A service name is 1–256 characters and cannot contain <code>/</code>, <code>\\</code>, <code>&quot;</code>, control characters, or leading/trailing whitespace.</p>
 
 <h2>What the SCM runs</h2>
 <pre><code>"C:\\path\\to\\nfrp-server.exe" service run --name "nfrp-server" --config "C:\\ProgramData\\nfrp\\frps.toml"</code></pre>
@@ -1966,7 +1966,7 @@ nfrp-server service uninstall</code></pre>
 <h2>Service account and permissions</h2>
 <p>The service runs as <code>NT AUTHORITY\\NETWORK SERVICE</code> (SCM account <code>NT AUTHORITY\\NetworkService</code>, SID <code>S-1-5-20</code>). It has its own profile (<code>C:\\Windows\\ServiceProfiles\\NetworkService</code>), not yours, and does not share your user certificate store.</p>
 
-<p><strong>Keep the executable and its directory administrator-controlled.</strong> <code>install</code> grants NETWORK SERVICE read/execute on the executable but does not check who can write it. A local non-admin user who can replace it gets code execution as NETWORK SERVICE. Put the binary in an administrator-controlled directory (for example <code>C:\\Program Files\\NFrp</code>, or a <code>C:\\ProgramData\\nfrp</code> directory with restricted write access), and keep the config, certificates/keys, <code>tokenSource</code> inputs, includes and plugin data non-writable by other local users — <code>tokenSource</code> commands and plugins run as NETWORK SERVICE.</p>
+<p><strong>Keep the executable and its directory administrator-controlled.</strong> <code>install</code> grants NETWORK SERVICE read/execute on the executable but does not check who can write it. A local non-admin user who can replace it gets code execution as NETWORK SERVICE. Put the binary in an administrator-controlled directory (for example <code>C:\\Program Files\\FrpX</code>, or a <code>C:\\ProgramData\\nfrp</code> directory with restricted write access), and keep the config, certificates/keys, <code>tokenSource</code> inputs, includes and plugin data non-writable by other local users — <code>tokenSource</code> commands and plugins run as NETWORK SERVICE.</p>
 
 <p>After the administrator check (a non-elevated install fails before touching any ACL), <code>install</code> only reads the DACLs (inherited ACEs included) of the config file, the executable and every ancestor directory of both, including the executable's symlink target. If it finds a deny ACE that overlaps the access NETWORK SERVICE needs — the account itself, or Everyone, Authenticated Users, Users or SERVICE — or an unreadable ACL or an unsupported ACE type, it cancels with the path, SID and access mask, plus instructions for fixing the ACL by hand: remove or adjust the listed DENY ACE — an inherited DENY must be changed at its source ancestor, while an explicit ACE can be removed with <code>icacls &lt;path&gt; /remove:d "&lt;SID&gt;"</code>. Nothing is modified in that case. Otherwise it adds only safe allow ACEs for NETWORK SERVICE: read (<code>R</code>) on the config file and read/execute (<code>RX</code>) on the executable, only when NETWORK SERVICE itself does not already have a covering allow ACE, then re-reads the DACL to verify. It does <strong>not</strong> change ancestor directory ACLs or inheritance, does not remove deny ACEs, and grants no write access.</p>
 

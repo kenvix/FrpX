@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 ///   樱花这类第三方 frps 分支基本只认它。
 /// * `frp-v2`    —— v0.70 引入的新协议，魔术字 + Hello 协商 + AEAD 帧流。
 ///   需要服务端也显式启用（官方 frps 会按魔术字自动识别，nfrp-server 同理）。
-/// * `nfrp` —— NFrp 自研的简化协议，尚未实现（配置成它会被直接拒绝）。
+/// * `nfrp` 为保留的协议名称，当前版本不支持。
 ///
 /// 想写哪种都行：`"v1"` / `"v2"` / `"frp-v1"` / `"frp-v2"` 都认，
 /// 也可以直接照抄 frp 配置里的 `[transport] wireProtocol = "v2"`。

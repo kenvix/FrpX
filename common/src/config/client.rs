@@ -443,7 +443,7 @@ pub struct ClientConfig {
     #[serde(default = "default_predict_window")]
     pub xtcp_predict_window: u16,
 
-    /// 是否在 `Login` 里声明 NFrp 私有能力（默认开）。
+    /// 是否在 `Login` 里声明 FrpX 私有能力（默认开）。
     ///
     /// 开了之后，服务端才能在面板上增删本端的代理、以及让 v1 下的 UDP 报文
     /// 走二进制编码。能力**必须经服务端回显**才生效，所以连官方 frps /
@@ -474,7 +474,7 @@ pub struct ClientConfig {
     ///
     /// 官方 v0.72.1 只认识 `VirtualNet` 这一个门控；未知名字会报错
     /// （`unrecognized feature gate: ...`），而不是静默忽略。
-    /// 同时接受 NFrp 风格的 snake_case `feature_gates`。
+    /// 同时接受 FrpX 风格的 snake_case `feature_gates`。
     #[serde(default, rename = "featureGates", alias = "feature_gates")]
     pub feature_gates: std::collections::HashMap<String, bool>,
 
@@ -623,10 +623,10 @@ pub struct ClientConfig {
     #[serde(default, rename = "virtualNet")]
     pub virtual_net: crate::vnet::VirtualNetConfig,
 
-    /// 解析时发现的、**官方 frp 支持但 NFrp 未实现**的字段名。
+    /// 解析时发现的、**官方 frp 支持但 FrpX 未实现**的字段名。
     ///
     /// 纯诊断用（`#[serde(skip)]`，不参与序列化/反序列化）：官方 frp 默认
-    /// `--strict-config=true`，未知字段**直接报错**；NFrp 的 serde 不拒绝未知
+    /// `--strict-config=true`，未知字段**直接报错**；FrpX 的 serde 不拒绝未知
     /// 字段，于是用户照官方文档写的 `useEncryption = true` 会**无声失效** ——
     /// 以为加密了，实际是明文。把名字记下来，让启动日志能明确告知。
     ///
@@ -729,7 +729,7 @@ impl Default for ClientConfig {
 pub struct StoreConfig {
     /// 落盘路径。留空 = 不持久化（与老版本一致）。
     ///
-    /// 目录会自动创建。文件内容是 JSON，与 NFrp 自己的格式兼容；
+    /// 目录会自动创建。文件内容是 JSON，与 FrpX 自己的格式兼容；
     /// **官方 frp 的 store 是另一套结构**（Go 的 `configmgmt` 序列化），
     /// 两者不通用 —— 换实现时需要重新加一遍代理，这一点在 README 里写明了。
     pub path: String,
@@ -738,7 +738,7 @@ pub struct StoreConfig {
 /// Web 管理界面 TLS 配置（`[webServer.tls]`）。
 ///
 /// 官方 frp 在服务端面板（frps `webServer`）和客户端本地面板（frpc
-/// `webServer`）都接受同一组字段。NFrp 旧版只识别但明确报“未实现”；现在
+/// `webServer`）都接受同一组字段。FrpX 旧版只识别但明确报“未实现”；现在
 /// 真正加载证书并启动 HTTPS listener。
 ///
 /// `trustedCaFile` / `serverName` 也一并接受，保证官方 TOML 能直接解析；
@@ -920,7 +920,7 @@ pub struct WebServerConfig {
     ///
     /// 官方支持、nfrp **未实现**：声明它只是为了"官方配置能解析通过"——
     /// 本结构开了 `deny_unknown_fields`，不声明的话官方配置会**直接解析失败**。
-    /// 值不会被使用（NFrp 用内置页面），启动时会明确告警。
+    /// 值不会被使用（FrpX 用内置页面），启动时会明确告警。
     #[serde(default, alias = "assetsDir", alias = "AssetsDir", alias = "ASSETSDIR")]
     pub assets_dir: String,
 
@@ -1463,7 +1463,7 @@ log_level = "info"
 
 # ---- 线协议（对应原版 frp 的 `transport.wireProtocol`，默认就是 v1）----
 # v1：原版 frp 至今的默认协议，无魔术字、消息体是裸 JSON、登录后套 AES-128-CFB。
-#     樱花 / 各类第三方 frps 分支基本只认它 —— 这也是 NFrp 的默认值。
+#     樱花 / 各类第三方 frps 分支基本只认它 —— 这也是 FrpX 的默认值。
 # v2：v0.70 引入的新协议，魔术字 + Hello 协商 + AES-256-GCM AEAD 帧流，
 #     需要服务端也支持（nfrp-server 会自动识别，无需配置）。
 # 写错的表现是"连上就断"，日志里不会告诉你原因，所以拿不准就别写。

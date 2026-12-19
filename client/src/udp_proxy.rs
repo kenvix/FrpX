@@ -25,19 +25,28 @@ use nfrp_common::frp::{
 use tokio::{net::UdpSocket, sync::mpsc, time::interval};
 use tracing::{debug, info};
 
-/// 单条 UDP 报文上限（与 frp `MaxUDPPayloadSize` 一致）。
-/// 会话空闲回收时间：与 frp 客户端的 30s 读超时一致。
+/// 访客会话的空闲超时时间。
 const SESSION_IDLE: Duration = Duration::from_secs(30);
 /// 工作连接心跳间隔（官方 frps 对 UDP 工作连接有 60s 读超时）。
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
-/// 单条 UDP 工作连接同时保留的访客会话上限。每个会话占一个 socket、两个
-/// 任务和一块 `udpPacketSize` 缓冲；不设上限时伪造源地址可把 fd/内存打满。
+/// 每个会话使用一个套接字、一个收发任务和一块接收缓冲区。
 const MAX_SESSIONS: usize = 256;
 
-/// 一个访客对应的本地会话：往这里塞数据就会发到内网 UDP 服务。
 type SessionTx = mpsc::Sender<Vec<u8>>;
+type SessionKey = (std::net::IpAddr, u16, String);
+type Sessions = Arc<Mutex<HashMap<SessionKey, SessionTx>>>;
 
-/// 跑一条 UDP 工作连接，直到断开。
+fn session_key(remote: &UdpAddr) -> Option<SessionKey> {
+    let ip = nfrp_common::frp::msg::canonicalize_udp_ip(remote.ip.parse().ok()?);
+    let zone = if ip.is_ipv6() {
+        remote.zone.clone()
+    } else {
+        String::new()
+    };
+    Some((ip, remote.port, zone))
+}
+
+/// 处理一条 UDP 工作连接。
 pub async fn run(
     conn: FrpConn,
     local_addr: String,
@@ -55,7 +64,7 @@ pub async fn run(
         .with_context(|| format!("解析内网 UDP 地址 {local_addr} 失败"))?;
     info!(proxy = %proxy_name, %local, "UDP 工作连接已建立");
 
-    let sessions: Arc<Mutex<HashMap<String, SessionTx>>> = Arc::new(Mutex::new(HashMap::new()));
+    let sessions: Sessions = Arc::new(Mutex::new(HashMap::new()));
     // 内网服务的响应 → 工作连接
     let (to_server_tx, mut to_server_rx) = mpsc::channel::<UdpPacket>(1024);
 
@@ -69,42 +78,37 @@ pub async fn run(
                 let Some(msg) = msg? else { break Ok(()) };
                 match msg {
                     FrpMessage::UdpPacket(pkt) => {
-                        let Some(remote) = pkt.remote_addr.clone() else {
+                        let Some(remote) = pkt.remote_addr else {
                             debug!("UDP 报文缺少访客地址，丢弃");
                             continue;
                         };
-                        // 注意：锁必须在本语句内释放，不能在 match 的临时变量里跨越 await
-                        let existing = {
-                            sessions.lock().unwrap_or_else(|e| e.into_inner()).get(&remote.key()).cloned()
-                        };
-                        let tx = match existing {
-                            Some(tx) => tx,
-                            None => {
-                                if sessions.lock().unwrap_or_else(|e| e.into_inner()).len() >= MAX_SESSIONS {
-                                    debug!(%remote, limit = MAX_SESSIONS, "UDP 会话数已达上限，丢弃新来源");
-                                    continue;
-                                }
-                                match new_session(
-                                    &local,
-                                    &remote,
-                                    &sessions,
-                                    &to_server_tx,
-                                    packet_size,
-                                    proxy_protocol_version,
-                                    SESSION_IDLE,
-                                )
-                                .await
-                                {
-                                    Ok(tx) => tx,
-                                    Err(e) => {
-                                        debug!(%remote, "创建 UDP 会话失败：{e:#}");
-                                        continue;
-                                    }
-                                }
+                        let Some(key) = session_key(&remote) else { continue };
+                        let data = pkt.content.unwrap_or_default();
+                        {
+                            let active = sessions.lock().unwrap_or_else(|e| e.into_inner());
+                            if let Some(tx) = active.get(&key) {
+                                // 工作连接还要处理反向流量，单个会话不能阻塞整个转发循环。
+                                let _ = tx.try_send(data);
+                                continue;
                             }
-                        };
-                        if tx.send(pkt.payload().to_vec()).await.is_err() {
-                            sessions.lock().unwrap_or_else(|e| e.into_inner()).remove(&remote.key());
+                            if active.len() >= MAX_SESSIONS {
+                                debug!(%remote, limit = MAX_SESSIONS, "UDP 会话数已达上限，丢弃新来源");
+                                continue;
+                            }
+                        }
+                        match new_session(
+                            &local,
+                            &remote,
+                            &sessions,
+                            &to_server_tx,
+                            packet_size,
+                            proxy_protocol_version,
+                            SESSION_IDLE,
+                        )
+                        .await
+                        {
+                            Ok(tx) => { let _ = tx.try_send(data); }
+                            Err(e) => debug!(%remote, "创建 UDP 会话失败：{e:#}"),
                         }
                     }
                     FrpMessage::Ping(_) => {}
@@ -130,7 +134,7 @@ pub async fn run(
 async fn new_session(
     local: &SocketAddr,
     remote: &UdpAddr,
-    sessions: &Arc<Mutex<HashMap<String, SessionTx>>>,
+    sessions: &Sessions,
     to_server: &mpsc::Sender<UdpPacket>,
     // 单报文缓冲上限（官方 frpc 的 `udpPacketSize`）
     packet_size: usize,
@@ -142,11 +146,10 @@ async fn new_session(
     } else {
         "[::]:0".parse().unwrap()
     };
-    let sock = Arc::new(
-        UdpSocket::bind(bind)
-            .await
-            .with_context(|| format!("绑定本地 UDP {bind} 失败"))?,
-    );
+    let visitor = remote.to_socket().context("UDP 访客地址无效")?;
+    let sock = UdpSocket::bind(bind)
+        .await
+        .with_context(|| format!("绑定本地 UDP {bind} 失败"))?;
     sock.connect(local)
         .await
         .with_context(|| format!("连接内网 UDP {local} 失败"))?;
@@ -157,14 +160,14 @@ async fn new_session(
     // PROXY 头（源 = 访客，目的 = 内网服务），同一个会话后续数据报不再带。
     // 注意 go-proxyproto 的 `HeaderProxyFromAddrs` 用 `*net.UDPAddr` 判断传输层，
     // 所以 v2 头必须是 DGRAM 位（0x12 / 0x22），不是 TCP 的 STREAM。
-    let proxy_header = match (proxy_protocol_version, remote.to_socket()) {
-        (Some(version), Some(src)) if !version.is_empty() => {
-            match build_proxy_protocol_header(&src, local, version) {
+    let proxy_header = match proxy_protocol_version {
+        Some(version) if !version.is_empty() => {
+            match build_proxy_protocol_header(&visitor, local, version) {
                 Ok(header) => Some(header),
                 Err(e) => {
                     // 官方 `BuildProxyProtocolHeader` 出错时直接跳过拼头，
                     // 仍按原载荷发送（不因为 PROXY 头构造失败而断会话）。
-                    debug!(%src, dst = %local, version, "构造 UDP PROXY 协议头失败，跳过：{e:#}");
+                    debug!(src = %visitor, dst = %local, version, "构造 UDP PROXY 协议头失败，跳过：{e:#}");
                     None
                 }
             }
@@ -177,11 +180,13 @@ async fn new_session(
     // 空闲期限重置；旧实现只在 `recv` 上套 `timeout(30s)`，单向协议
     // （只发不收，如 syslog）即使持续有请求也会在第 30 秒被回收，源端口随
     // 之改变。合并后发送/接收都会重置同一个 deadline。
-    let remote_key = remote.key();
+    let key = session_key(remote).context("UDP 访客地址无效")?;
+    sessions
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key.clone(), tx.clone());
     {
-        let key = remote_key.clone();
-        let remote2 = remote.clone();
-        let sessions = sessions.clone();
+        let sessions = Arc::downgrade(sessions);
         let to_server = to_server.clone();
         tokio::spawn(async move {
             let mut buf = vec![0u8; packet_size];
@@ -189,6 +194,7 @@ async fn new_session(
             let mut first_write = true;
             loop {
                 tokio::select! {
+                    _ = to_server.closed() => break,
                     data = rx.recv() => {
                         let Some(data) = data else { break; };
                         let send_result = if first_write {
@@ -214,11 +220,8 @@ async fn new_session(
                     }
                     recv = sock.recv(&mut buf) => match recv {
                         Ok(n) => {
-                            let Some(dst) = remote2.to_socket() else {
-                                break;
-                            };
                             if to_server
-                                .send(UdpPacket::new(&buf[..n], &dst))
+                                .send(UdpPacket::new(&buf[..n], &visitor))
                                 .await
                                 .is_err()
                             {
@@ -232,22 +235,20 @@ async fn new_session(
                         }
                     },
                     _ = tokio::time::sleep_until(idle_deadline) => {
-                        debug!(key = %key, "UDP 会话空闲超时，回收");
+                        debug!(%visitor, "UDP 会话空闲超时，回收");
                         break;
                     }
                 }
             }
-            sessions
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&key);
+            if let Some(sessions) = sessions.upgrade() {
+                sessions
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&key);
+            }
         });
     }
 
-    sessions
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(remote_key, tx.clone());
     Ok(tx)
 }
 
@@ -289,12 +290,7 @@ mod tests {
     async fn new_test_session(
         local: &UdpSocket,
         idle: Duration,
-    ) -> (
-        SessionTx,
-        mpsc::Receiver<UdpPacket>,
-        Arc<Mutex<HashMap<String, SessionTx>>>,
-        UdpAddr,
-    ) {
+    ) -> (SessionTx, mpsc::Receiver<UdpPacket>, Sessions, UdpAddr) {
         let local_addr = local.local_addr().unwrap();
         let sessions = Arc::new(Mutex::new(HashMap::new()));
         let (to_server_tx, to_server_rx) = mpsc::channel::<UdpPacket>(8);
@@ -311,6 +307,30 @@ mod tests {
         .await
         .expect("建立会话");
         (tx, to_server_rx, sessions, remote)
+    }
+
+    #[test]
+    fn session_keys_preserve_ipv6_zones_and_normalize_mapped_ipv4() {
+        let mut remote = v4_remote();
+        let v4 = session_key(&remote);
+        remote.ip = "::ffff:203.0.113.9".into();
+        assert_eq!(session_key(&remote), v4);
+        remote.ip = "fe80::1".into();
+        remote.zone = "eth0".into();
+        let first = session_key(&remote);
+        remote.zone = "eth1".into();
+        assert_ne!(session_key(&remote), first);
+    }
+
+    #[tokio::test]
+    async fn session_exits_when_work_connection_closes() {
+        let local = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (tx, replies, sessions, _) = new_test_session(&local, Duration::from_secs(30)).await;
+        drop(replies);
+        timeout(Duration::from_secs(2), tx.closed())
+            .await
+            .expect("UDP 会话仍在等待空闲超时");
+        assert!(sessions.lock().unwrap().is_empty());
     }
 
     /// Round 30：官方 UDP Forwarder 把 PROXY 头拼在**每个新会话的首个数据报**
@@ -416,7 +436,7 @@ mod tests {
             sessions
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .contains_key(&remote.key()),
+                .contains_key(&session_key(&remote).unwrap()),
             "发送应刷新空闲期限，会话不能被过早回收"
         );
         // 再等超过 idle：没有任何流量后必须被回收。
@@ -425,7 +445,7 @@ mod tests {
                 if !sessions
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .contains_key(&remote.key())
+                    .contains_key(&session_key(&remote).unwrap())
                 {
                     break;
                 }

@@ -30,7 +30,7 @@ mod yaml;
 //
 // 官方 `frpc/frps --strict-config=false` 会把未知字段静默忽略（`DisallowUnknownFields`
 // / `toml.StrictMissingError` 只在 strict=true 时启用；includes 文件也走同一
-// 开关）。NFrp 的配置校验传统上始终按 strict 解析，所以默认行为不变；这里
+// 开关）。FrpX 的配置校验传统上始终按 strict 解析，所以默认行为不变；这里
 // 用线程局部开关把"本次解析是否 strict"传进 `deserialize_strict` 与
 // `frp_config` 的 unknown-field 分支，无需给每个解析函数加参数。
 //
@@ -173,7 +173,7 @@ pub(super) fn glob_match(pattern: &str, name: &str) -> bool {
 
 /// 官方默认 `strict` 解码：任何被 serde 忽略的字段都必须拒绝。
 ///
-/// normalize 阶段已经把官方已知、但 NFrp 暂未实现 / 需要搬到平铺字段的项
+/// normalize 阶段已经把官方已知、但 FrpX 暂未实现 / 需要搬到平铺字段的项
 /// 显式校验并摘掉（见 `frp_config` 的 `normalize_*`）；走到这里还剩下的未知
 /// 字段，都是真正的拼写错误或未支持字段。
 fn deserialize_strict<T: DeserializeOwned>(value: &toml::Value, kind: &str) -> Result<T> {
@@ -557,9 +557,9 @@ fn parse_server_rendered(raw: &str) -> Result<ServerConfig> {
     parse_server_toml_rendered(raw)
 }
 
-/// NFrp 真正实现的代理 / 访客类型。
+/// FrpX 真正实现的代理 / 访客类型。
 ///
-/// 原版 frp 还认 `tcpmux`，NFrp 没实现。**宁可在这里报错，
+/// 原版 frp 还认 `tcpmux`，FrpX 没实现。**宁可在这里报错，
 /// 也不能静默当成 tcp 放过去** —— 静默降级会"看起来连上了"，实际按错的语义
 /// 转发用户流量，比启动阶段报一句清楚的话危险得多。
 ///
@@ -576,11 +576,11 @@ pub const SUPPORTED_VISITOR_TYPES: &[&str] = &["stcp", "xtcp", "sudp"];
 
 /// 官方 v0.72.1 的访客插件类型全集（目前只有 `virtual_net`）。
 ///
-/// NFrp 把它映射到原生 `[virtualNet]` + `vnet_port` 通道（见
+/// FrpX 把它映射到原生 `[virtualNet]` + `vnet_port` 通道（见
 /// `validate::validate_virtual_net_preflight` 与 `client/src/visitor.rs`）。
 pub const SUPPORTED_VISITOR_PLUGIN_TYPES: &[&str] = &["virtual_net"];
 
-/// 这个访客插件类型 NFrp 实现了吗。
+/// 这个访客插件类型 FrpX 实现了吗。
 pub fn visitor_plugin_type_supported(raw: &str) -> bool {
     let k = plugin_key(raw);
     SUPPORTED_VISITOR_PLUGIN_TYPES
@@ -621,7 +621,7 @@ pub fn is_visitor_type(ty: &str) -> bool {
 /// 以后补实现时只改 [`SUPPORTED_PLUGIN_TYPES`]，报错文案和自检结果跟着走，
 /// 不会出现"代码支持了但提示还写着不支持"的漂移。
 ///
-/// 注：v0.72.1 官方新增了 `virtual_net` 插件（`proxy_plugin.go`）。NFrp 的
+/// 注：v0.72.1 官方新增了 `virtual_net` 插件（`proxy_plugin.go`）。FrpX 的
 /// VirtualNet 走独立的 `[virtualNet]` / `vnet_port` 通道：这个插件在客户端侧
 /// 被识别并映射到原生 VirtualNet（`client/src/plugin.rs` 的
 /// `Plugin::VirtualNet`），因此计入已实现清单。
@@ -638,7 +638,7 @@ pub const OFFICIAL_PLUGIN_TYPES: &[&str] = &[
     "virtual_net",
 ];
 
-/// NFrp 真正实现的客户端插件类型。
+/// FrpX 真正实现的客户端插件类型。
 pub const SUPPORTED_PLUGIN_TYPES: &[&str] = &[
     "http_proxy",
     "socks5",
@@ -654,20 +654,20 @@ pub const SUPPORTED_PLUGIN_TYPES: &[&str] = &[
 
 /// 插件类型名的归一化键：小写 + 去下划线。
 ///
-/// 官方的类型名只认下划线写法，但 NFrp 历来也认 `staticfile` 这类紧凑写法
+/// 官方的类型名只认下划线写法，但 FrpX 历来也认 `staticfile` 这类紧凑写法
 /// （见 `client/src/plugin.rs`）。把归一化放在公共层，**列表与匹配用同一个键**，
 /// 省得两处各写一套等价判断、慢慢长歪。
 pub(super) fn plugin_key(raw: &str) -> String {
     raw.trim().to_ascii_lowercase().replace('_', "")
 }
 
-/// 这个插件类型 NFrp 实现了吗。
+/// 这个插件类型 FrpX 实现了吗。
 pub fn plugin_type_supported(raw: &str) -> bool {
     let k = plugin_key(raw);
     SUPPORTED_PLUGIN_TYPES.iter().any(|t| plugin_key(t) == k)
 }
 
-/// 「官方有、NFrp 没有」的插件类型（用于把报错话说全）。
+/// 「官方有、FrpX 没有」的插件类型（用于把报错话说全）。
 pub fn unimplemented_plugin_types() -> Vec<&'static str> {
     OFFICIAL_PLUGIN_TYPES
         .iter()
@@ -680,7 +680,7 @@ pub fn unimplemented_plugin_types() -> Vec<&'static str> {
 ///
 /// 解析前先过一遍 [`crate::frp_config::normalize_client`]，所以**原版 frpc 的
 /// 配置可以直接拿来用**（`serverAddr` / `localIP` / `localPort` / `auth.token` /
-/// 顶层 `[metadatas]` ...）。NFrp 自己的写法同时有效，两种写法混用时原生字段优先。
+/// 顶层 `[metadatas]` ...）。FrpX 自己的写法同时有效，两种写法混用时原生字段优先。
 ///
 /// 需要"连 legacy INI 一起认"时用 [`parse_client`]（`ClientConfig::load` 走的那个）。
 pub fn parse_client_toml(raw: &str) -> Result<ClientConfig> {
@@ -1230,7 +1230,7 @@ HttpsUrlPrefixes = ["https://127.0.0.1:8443/"]
     }
 
     /// 官方 `APIMetadata.version` 字段在官方 config struct 里存在（`json:"version"`），
-    /// 官方 `verify` 接受；NFrp 没有对应语义，但必须接受而不是 strict 拒绝。
+    /// 官方 `verify` 接受；FrpX 没有对应语义，但必须接受而不是 strict 拒绝。
     #[test]
     fn 官方_version_元数据字段被接受() {
         let cfg = parse_client_toml("Version = \"0.72.1\"\nServerAddr = \"127.0.0.1\"\n")
@@ -1243,7 +1243,7 @@ HttpsUrlPrefixes = ["https://127.0.0.1:8443/"]
 
     // ---- 严格未知字段：Round 7 finding 1 ----
 
-    /// 官方 frpc verify 会拒绝的几类拼写错误，NFrp 也必须拒绝，并且错误里点名
+    /// 官方 frpc verify 会拒绝的几类拼写错误，FrpX 也必须拒绝，并且错误里点名
     /// 真实字段（否则用户看不出该改哪一行）。
     #[test]
     fn 客户端严格模式拒绝代理访客传输与日志拼写错误() {
@@ -1437,7 +1437,7 @@ authorizedKeyFile = "/tmp/keys"
     }
 
     /// 官方 full example 是「已知字段全集」的回归样本：strict 不能误杀任何
-    /// 官方支持（哪怕 NFrp 暂未实现，如 `transport.quic` / visitor xtcp 选项 /
+    /// 官方支持（哪怕 FrpX 暂未实现，如 `transport.quic` / visitor xtcp 选项 /
     /// `natTraversal` / `requestHeaders`）的字段。
     #[test]
     fn 官方完整示例全部可解析() {

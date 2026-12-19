@@ -236,9 +236,10 @@ impl<S: AsyncRead + Unpin> HttpIo<S> {
     /// 修法：在**返回分支**里按实际头部长度判定（`end - self.pos`），
     /// 这样无论数据是一次到齐还是分多次到，上限都严格成立。
     pub async fn read_head_raw(&mut self) -> Result<Option<(Vec<u8>, Vec<String>)>> {
+        let mut scan = self.pos;
         loop {
-            if let Some(idx) = find_subslice(&self.buf[self.pos..], b"\r\n\r\n") {
-                let end = self.pos + idx + 4;
+            if let Some(idx) = find_subslice(&self.buf[scan..], b"\r\n\r\n") {
+                let end = scan + idx + 4;
                 // 真正的上限判定：**这一段头的长度**（不是缓冲区大小）。
                 let head_len = end - self.pos;
                 if head_len > MAX_HEAD {
@@ -247,7 +248,7 @@ impl<S: AsyncRead + Unpin> HttpIo<S> {
                 let raw = self.buf[self.pos..end].to_vec();
                 self.pos = end;
                 self.compact();
-                let text = String::from_utf8_lossy(&raw).to_string();
+                let text = String::from_utf8_lossy(&raw);
                 let lines: Vec<String> = text
                     .split("\r\n")
                     .filter(|l| !l.is_empty())
@@ -261,6 +262,8 @@ impl<S: AsyncRead + Unpin> HttpIo<S> {
             if self.available() >= MAX_HEAD {
                 bail!("HTTP 头部超过 {MAX_HEAD} 字节（未见到结束符）");
             }
+            // A four-byte delimiter may straddle two reads.
+            scan = self.pos.max(self.buf.len().saturating_sub(3));
             if self.fill().await? == 0 {
                 return Ok(None);
             }
@@ -779,7 +782,7 @@ pub fn body_length(parts: &HeadParts) -> Option<usize> {
 /// **只要串里出现 `chunked` 就按 chunked 解帧**。而转发时
 /// `Transfer-Encoding` 又**原样**搬给后端，两边口径不一致 ⇒ 请求走私：
 ///
-/// | 报头 | NFrp（旧） | RFC 正确的后端 | 结果 |
+/// | 报头 | FrpX（旧） | RFC 正确的后端 | 结果 |
 /// |---|---|---|---|
 /// | `chunked` | chunked | chunked | 一致 |
 /// | `identity, chunked` | chunked | chunked | 一致 |
@@ -830,10 +833,10 @@ pub fn transfer_encoding_tokens(parts: &HeadParts) -> Option<Vec<String>> {
     }
 }
 
-/// `Transfer-Encoding` 里有 NFrp **不支持**的形态吗（有则必须 400）。
+/// `Transfer-Encoding` 里有 FrpX **不支持**的形态吗（有则必须 400）。
 ///
 /// 为什么要拒绝而不是"尽力处理"：只要两边对同一个报头的理解有分歧，
-/// 就是走私。NFrp 支持的形态只有一种：**末尾是 `chunked`，且前面只出现
+/// 就是走私。FrpX 支持的形态只有一种：**末尾是 `chunked`，且前面只出现
 /// `identity`**（后者等价于"无额外编码"）。其余（未知编码、`chunked`
 /// 之后还有编码、重复 `chunked`）一律拒绝 —— 而不是猜，**猜错就是漏洞**。
 pub fn transfer_encoding_is_unsupported(parts: &HeadParts) -> bool {
@@ -1724,7 +1727,7 @@ pub fn validate_request_framing(req: &HeadParts) -> Result<(), String> {
 ///
 /// 请求侧早就有 [`validate_request_framing`]（三项：TE+CL 并存 / 重复 CL /
 /// 不支持的 TE），而**响应侧一项都没有** —— 内网服务（或一个被攻陷的后端）
-/// 回什么 framing，NFrp 就原样转发给公网访客。
+/// 回什么 framing，FrpX 就原样转发给公网访客。
 ///
 /// 这正是同一条链路上的第二个洞：
 /// D7-1 修的是"响应侧**判定口径**与请求侧不一致"，
@@ -1736,9 +1739,9 @@ pub fn validate_request_framing(req: &HeadParts) -> Result<(), String> {
 /// # 为什么"透传"是危险的
 ///
 /// 响应侧的 framing 分歧同样会**去同步**下游连接：
-/// * 重复 CL ⇒ 下游取哪一个？与 NFrp 取的那个不同就是走私；
+/// * 重复 CL ⇒ 下游取哪一个？与 FrpX 取的那个不同就是走私；
 /// * CL + TE ⇒ RFC 7230 §3.3.3 规定应以 TE 为准并**忽略 CL**，
-///   而 NFrp 若按 CL 读、下游按 TE 读，两者对"响应边界"的判断就分叉；
+///   而 FrpX 若按 CL 读、下游按 TE 读，两者对"响应边界"的判断就分叉；
 /// * 不支持的 TE ⇒ 谁也不知道边界在哪。
 ///
 /// ⇒ 与请求侧采取**同一策略：失败关闭**（回 502，而不是猜）。

@@ -197,6 +197,17 @@ impl std::fmt::Debug for HttpSysConfig {
 /// 一律脱敏，避免任何调试打印把密钥写进日志。
 #[derive(Clone, Serialize, Deserialize)]
 pub struct ServerConfig {
+    /// FrpX 与 Nginx 共用的本地目录。留空时关闭。
+    #[serde(default, alias = "nginxBridge")]
+    pub nginx_bridge: String,
+
+    /// 读取 Nginx HoneyPot 共享封禁表。
+    #[serde(default, alias = "honeypotEnabled")]
+    pub honeypot_enabled: bool,
+    /// HoneyPot v6 共享内存文件路径。
+    #[serde(default = "default_honeypot_table", alias = "honeypotTable")]
+    pub honeypot_table: String,
+
     /// 监听地址，`0.0.0.0` 表示所有网卡。
     ///
     /// Round 17：空串 / 全空白在解析收尾时由 [`Self::complete`] 按官方
@@ -416,7 +427,7 @@ pub struct ServerConfig {
     /// 校验客户端证书的 CA（PEM，对应官方 `transport.tls.trustedCaFile`）。
     ///
     /// 非空时启用 **mTLS**：客户端必须出示由该 CA 签发的证书。
-    /// 官方 frpc 默认不带客户端证书，因此这条路径主要给"NFrp 客户端 + NFrp 服务端"
+    /// 官方 frpc 默认不带客户端证书，因此这条路径主要给"FrpX 客户端 + FrpX 服务端"
     /// 或自建证书的双端使用。
     #[serde(default, rename = "trustedCaFile")]
     pub tls_trusted_ca_file: String,
@@ -523,7 +534,7 @@ pub struct ServerConfig {
     #[serde(default)]
     pub max_proxies_per_client: usize,
 
-    /// group 负载均衡策略（**NFrp 扩展**，官方 frp 没有这个配置项）。
+    /// group 负载均衡策略（**FrpX 扩展**，官方 frp 没有这个配置项）。
     ///
     /// 同 `group` 的多个代理共享一个公网端口，用户连接在它们之间分摊。
     ///
@@ -545,7 +556,7 @@ pub struct ServerConfig {
     #[serde(default)]
     pub lb_policy: String,
 
-    /// KCP 会话表条数上限（**NFrp 扩展**，默认 1024）。
+    /// KCP 会话表条数上限（**FrpX 扩展**，默认 1024）。
     ///
     /// KCP 是"每个 UDP 源端口一个会话"的模型，每个会话约占 15.3 KB。
     /// 上限直接决定内存上界：`值 × 15.3 KB`。
@@ -671,7 +682,7 @@ pub struct ServerConfig {
 
     /// 官方 frps 的 `[webServer]` 段落。
     ///
-    /// NFrp 历史上使用 `dashboard_port` / `dashboard_user` / `dashboard_pwd`。
+    /// FrpX 历史上使用 `dashboard_port` / `dashboard_user` / `dashboard_pwd`。
     /// 现在同时接受官方写法：`[webServer] port` 作为 dashboard 端口的备用值，
     /// `user` / `password` 作为 dashboard 凭据的备用值，`[webServer.tls]`
     /// 用于面板 HTTPS。两者都写时显式的 `dashboard_*` 优先。
@@ -705,7 +716,7 @@ pub struct ServerConfig {
 
     /// UDP 转发的单报文缓冲上限（官方 frps 的 `udpPacketSize`）。
     ///
-    /// 官方默认 **1500**，而 NFrp 一直用 **65507**（UDP 协议上限）。
+    /// 官方默认 **1500**，而 FrpX 一直用 **65507**（UDP 协议上限）。
     ///
     /// 为什么默认**故意与官方不同**：
     /// * 它决定"单个 UDP 报文最多能带多少字节"，超过就被截断；
@@ -756,7 +767,7 @@ pub struct ServerConfig {
 
     /// 官方 `natholeAnalysisDataReserveHours`：NAT 打洞分析记录的保留小时数。
     ///
-    /// 官方默认 168（7 天）。NFrp 目前只实现 mode 0，因此这里的记录用于
+    /// 官方默认 168（7 天）。FrpX 目前只实现 mode 0，因此这里的记录用于
     /// 统计每一对 client/visitor 的反复配对情况，并按此值过期清理；它是
     /// 真实的资源上限，不是只解析不生效的占位字段。
     ///
@@ -838,7 +849,7 @@ pub struct ServerConfig {
     /// # 配置键两种写法都认
     ///
     /// 文档与 `check_freshness` 的报错文案写的是 `maxClockSkewSecs`，这里通过
-    /// `alias` 接受；NFrp 原生的 `max_clock_skew_secs` 继续有效。TOML 里两种
+    /// `alias` 接受；FrpX 原生的 `max_clock_skew_secs` 继续有效。TOML 里两种
     /// 写法同时出现时由 `frp_config::normalize_server` 按「原生键优先」把
     /// camelCase 折叠到 snake_case（不撞 serde 的 duplicate field）。直接经
     /// serde（例如 JSON）解码时，两个键同时出现则会报 duplicate field。
@@ -923,7 +934,7 @@ pub struct ServerConfig {
     #[serde(default)]
     pub vnet_port: Option<u16>,
 
-    /// 解析时发现的、**官方 frps 支持但 NFrp 未实现**的字段名。
+    /// 解析时发现的、**官方 frps 支持但 FrpX 未实现**的字段名。
     ///
     /// 纯诊断用（`#[serde(skip)]`）：官方 frps 配置里的 `allowPorts` 这类项
     /// 会被静默忽略，启动日志据此明说。填值见
@@ -1326,9 +1337,16 @@ impl ServerConfig {
     }
 }
 
+fn default_honeypot_table() -> String {
+    "/run/honeypot/table".into()
+}
+
 impl Default for ServerConfig {
     fn default() -> Self {
         Self {
+            nginx_bridge: String::new(),
+            honeypot_enabled: false,
+            honeypot_table: default_honeypot_table(),
             bind_addr: default_bind_addr(),
             nlink: crate::nlink::ServerNLinkConfig::default(),
             // 默认（没从文件读过）⇒ 视为"用户没显式写过"

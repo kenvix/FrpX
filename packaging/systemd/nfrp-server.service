@@ -1,5 +1,5 @@
 [Unit]
-Description=NFrp server (frp-compatible tunnel server)
+Description=FrpX server (frp-compatible tunnel server)
 Documentation=https://nu0vo1212.github.io/Rust-Frp/
 # 控制端口要在网络就绪后再绑：早绑会在接口还没地址时失败并进入 restart 循环。
 After=network-online.target

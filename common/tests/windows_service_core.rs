@@ -212,15 +212,15 @@ fn service_kind_defaults_display_and_account_contract() {
 
     assert_eq!(ServiceKind::Server.default_name(), "nfrp-server");
     assert_eq!(ServiceKind::Client.default_name(), "nfrp-client");
-    assert_eq!(ServiceKind::Server.default_display_name(), "NFrp Server");
-    assert_eq!(ServiceKind::Client.default_display_name(), "NFrp Client");
+    assert_eq!(ServiceKind::Server.default_display_name(), "FrpX Server");
+    assert_eq!(ServiceKind::Client.default_display_name(), "FrpX Client");
 
     let server_desc = ServiceKind::Server.default_description();
     let client_desc = ServiceKind::Client.default_description();
     assert!(!server_desc.is_empty(), "服务端默认描述不能为空");
     assert!(!client_desc.is_empty(), "客户端默认描述不能为空");
     assert!(
-        server_desc.contains("NFrp") && client_desc.contains("NFrp"),
+        server_desc.contains("FrpX") && client_desc.contains("FrpX"),
         "默认描述应提到产品名 NFRp：server={server_desc:?} client={client_desc:?}"
     );
     assert_ne!(server_desc, client_desc, "server/client 默认描述应区分");
@@ -308,7 +308,7 @@ fn validate_service_name_accepts_valid_names_and_rejects_bad_ones() {
         "nfrp-server".to_string(),
         "nfrp-client".to_string(),
         "my nfrp service".to_string(),
-        "NFrp.Service_1@prod".to_string(),
+        "FrpX.Service_1@prod".to_string(),
         "a".to_string(),
         "a".repeat(256),
         // 128 个 emoji = 256 个 UTF-16 码元（不是 128 个 char）。
@@ -385,11 +385,11 @@ fn build_service_command_line_always_quotes_and_preserves_special_chars() {
     // 不经过 shell 解析，所以只做双引号包裹、不做其他转义。
     assert_eq!(
         build_service_command_line(
-            Path::new(r"C:\Program Files (x86)\NFrp & Co\nfrp-server.exe"),
-            "NFrp Server (prod) & Co",
-            Path::new(r"C:\ProgramData\NFrp Test\server config (prod).toml"),
+            Path::new(r"C:\Program Files (x86)\FrpX & Co\nfrp-server.exe"),
+            "FrpX Server (prod) & Co",
+            Path::new(r"C:\ProgramData\FrpX Test\server config (prod).toml"),
         ),
-        r#""C:\Program Files (x86)\NFrp & Co\nfrp-server.exe" service run --name "NFrp Server (prod) & Co" --config "C:\ProgramData\NFrp Test\server config (prod).toml""#
+        r#""C:\Program Files (x86)\FrpX & Co\nfrp-server.exe" service run --name "FrpX Server (prod) & Co" --config "C:\ProgramData\FrpX Test\server config (prod).toml""#
     );
 
     // 没有空格的路径 / 名字也必须加双引号（规范化输出，不是有条件 quoting）。
@@ -438,7 +438,7 @@ fn install_spec_new_uses_defaults_current_exe_and_canonical_config() {
 
     assert_eq!(spec.kind(), ServiceKind::Server);
     assert_eq!(spec.name(), "nfrp-server");
-    assert_eq!(spec.display_name(), "NFrp Server");
+    assert_eq!(spec.display_name(), "FrpX Server");
     assert_eq!(
         spec.description(),
         ServiceKind::Server.default_description()
@@ -463,7 +463,7 @@ fn install_spec_new_uses_defaults_current_exe_and_canonical_config() {
     let client = InstallSpec::new(ServiceKind::Client, &cfg).expect("client spec");
     assert_eq!(client.kind(), ServiceKind::Client);
     assert_eq!(client.name(), "nfrp-client");
-    assert_eq!(client.display_name(), "NFrp Client");
+    assert_eq!(client.display_name(), "FrpX Client");
     assert_eq!(
         client.description(),
         ServiceKind::Client.default_description()
@@ -537,8 +537,8 @@ fn install_spec_builders_setters_and_validate_contract() {
 #[test]
 fn display_name_and_description_validation_contract() {
     // 显示名：非空、<=256 个 UTF-16 单元、无 NUL / 控制字符。
-    assert!(validate_display_name("NFrp Server").is_ok());
-    assert!(validate_display_name("NFrp 服务端").is_ok());
+    assert!(validate_display_name("FrpX Server").is_ok());
+    assert!(validate_display_name("FrpX 服务端").is_ok());
     assert!(validate_display_name(&"a".repeat(256)).is_ok());
     assert!(validate_display_name("").is_err(), "显示名不能为空");
     assert!(

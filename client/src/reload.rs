@@ -986,7 +986,7 @@ fn virtual_net_restart_fields(
 /// 判断本次 reload 是否改了启动期固化的 VirtualNet 字段；返回给 API 的重试/重启提示。
 ///
 /// 官方 `reloadConfigFromSourcesLocked` 只检查“启动时有 VNet runtime”，并不比较
-/// `address` / `mtu`，所以改了这些字段也会回成功、但实际仍是旧 TUN。NFrp 在这里明确
+/// `address` / `mtu`，所以改了这些字段也会回成功、但实际仍是旧 TUN。FrpX 在这里明确
 /// 拒绝并让用户重启，避免“配置显示成功、运行值没变”。`mode` 切换（native ↔ official）
 /// 同样包含在内，不再单独维护第二套判据。
 fn virtual_net_reload_restart_message(

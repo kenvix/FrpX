@@ -555,7 +555,7 @@ pub struct VisitorConfig {
 
     /// 访客插件类型（官方 `[visitors.plugin] type`）。
     ///
-    /// 官方 v0.72.1 目前只有一种访客插件：`virtual_net`。NFrp 的 VirtualNet
+    /// 官方 v0.72.1 目前只有一种访客插件：`virtual_net`。FrpX 的 VirtualNet
     /// 由原生 `[virtualNet]` + 服务端 `vnet_port` 承载，因此这里保存插件语义、
     /// 由 `visitor::run` 分派（不再把它当成普通 stcp visitor 静默跳过）。
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -563,7 +563,7 @@ pub struct VisitorConfig {
 
     /// `virtual_net` 访客插件的目标地址（官方 `[visitors.plugin] destinationIP`）。
     ///
-    /// 官方用它做 `/32` 主机路由。NFrp 原生 VirtualNet 按网段路由，这里仍严格
+    /// 官方用它做 `/32` 主机路由。FrpX 原生 VirtualNet 按网段路由，这里仍严格
     /// 校验该字段（官方插件构造时也要求非空且为合法 IP），并在启动日志中说明。
     #[serde(
         default,

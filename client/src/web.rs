@@ -716,7 +716,7 @@ async fn decide_cancellable(
 
     // 官方 webServer 的 `/`（301 → /static/）、`/static/*`、`/favicon.ico`。
     // 这些路由在鉴权之后、CSRF 之前（只读；`POST /` 官方也直接 301）。
-    if let Some(d) = asset_decision(hub, method, path) {
+    if let Some(d) = asset_decision(hub, method, path).await {
         return d;
     }
 
@@ -3183,7 +3183,7 @@ fn html_page() -> String {
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>NFrp 客户端</title>
+<title>FrpX 客户端</title>
 <style>
   :root { color-scheme: light; }
   body { margin:0; font:14px/1.6 system-ui,-apple-system,"Segoe UI",sans-serif;
@@ -3213,7 +3213,7 @@ fn html_page() -> String {
 </style>
 </head>
 <body>
-<header>NFrp 客户端管理</header>
+<header>FrpX 客户端管理</header>
 <main>
   <div class="cards" id="cards"></div>
   <div id="notice"></div>
@@ -3455,12 +3455,21 @@ fn asset_directory_listing(dir: &Path) -> Decision {
 ///   指向目录外；
 /// * Windows 下拒绝含 `:` 的段（NTFS 备用数据流）；
 /// * 不存在的文件 / 目录 / 非法路径一律官方 404 文案（`404 page not found`）。
+async fn serve_asset(hub: &Arc<Hub>, decoded: String) -> Decision {
+    if hub.cfg.web_server.assets_dir.trim().is_empty() {
+        return serve_asset_decoded(hub, &decoded);
+    }
+    let hub = Arc::clone(hub);
+    tokio::task::spawn_blocking(move || serve_asset_decoded(&hub, &decoded))
+        .await
+        .unwrap_or_else(|_| asset_not_found())
+}
+
 fn serve_asset_decoded(hub: &Hub, decoded: &str) -> Decision {
     let assets_dir = hub.cfg.web_server.assets_dir.trim();
     let is_dir_url = decoded.is_empty() || decoded.ends_with('/');
     let mut comps: Vec<&str> = Vec::new();
-    let normalized = decoded.replace('\\', "/");
-    for comp in normalized.split('/') {
+    for comp in decoded.split('/') {
         match comp {
             "" | "." => {}
             ".." => return asset_not_found(),
@@ -3522,7 +3531,7 @@ fn serve_asset_decoded(hub: &Hub, decoded: &str) -> Decision {
 /// 官方 `webServer` 的 `/`、`/static/*`、`/favicon.ico`（鉴权之后调用）。
 ///
 /// 返回 `None` 表示不是这些路径，继续走 API 路由。
-fn asset_decision(hub: &Arc<Hub>, method: &str, path: &str) -> Option<Decision> {
+async fn asset_decision(hub: &Arc<Hub>, method: &str, path: &str) -> Option<Decision> {
     if path == "/" {
         return Some(asset_redirect(method, "/static/"));
     }
@@ -3536,8 +3545,7 @@ fn asset_decision(hub: &Arc<Hub>, method: &str, path: &str) -> Option<Decision> 
         if method != "GET" {
             return Some(asset_method_not_allowed());
         }
-        let decoded = percent_decode_path("favicon.ico")?;
-        return Some(serve_asset_decoded(hub, &decoded));
+        return Some(serve_asset(hub, "favicon.ico".to_owned()).await);
     }
     let raw = path.strip_prefix("/static/")?;
     let decoded = match percent_decode_path(raw) {
@@ -3552,7 +3560,7 @@ fn asset_decision(hub: &Arc<Hub>, method: &str, path: &str) -> Option<Decision> 
     if rel == "index.html" || rel.ends_with("/index.html") {
         return Some(asset_local_redirect("./"));
     }
-    Some(serve_asset_decoded(hub, &rel))
+    Some(serve_asset(hub, rel).await)
 }
 
 #[cfg(test)]

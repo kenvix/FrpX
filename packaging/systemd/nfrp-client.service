@@ -1,5 +1,5 @@
 [Unit]
-Description=NFrp client (frp-compatible tunnel client)
+Description=FrpX client (frp-compatible tunnel client)
 Documentation=https://nu0vo1212.github.io/Rust-Frp/
 After=network-online.target
 Wants=network-online.target

@@ -282,6 +282,9 @@ fn restart_required_fields(old: &ServerConfig, new: &ServerConfig) -> Vec<&'stat
         max_clock_skew_secs,
         hot_reload,
         auth,
+        nginx_bridge,
+        honeypot_enabled,
+        honeypot_table,
         acl,
         roles,
         default_role,
@@ -488,6 +491,9 @@ fn restart_required_fields(old: &ServerConfig, new: &ServerConfig) -> Vec<&'stat
     if auth_section_differs(auth, &new.auth, tokens_pinned || same_effective_token) {
         fields.push("auth");
     }
+    differs!("nginx_bridge", nginx_bridge, &new.nginx_bridge);
+    differs!("honeypot_enabled", honeypot_enabled, &new.honeypot_enabled);
+    differs!("honeypot_table", honeypot_table, &new.honeypot_table);
     differs_serialized!("acl", acl, &new.acl);
     differs_serialized!("roles", roles, &new.roles);
     differs_serialized!("audit", audit, &new.audit);

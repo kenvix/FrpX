@@ -173,19 +173,20 @@ impl SharedLimiter {
 ///
 /// 读写**共用同一个** `SharedLimiter`，所以上下行合计不超过配置速率；
 /// 这正对应官方对工作连接外层包 `limit.NewReader` + `limit.NewWriter` 的做法。
-/// 读路径先读到内部缓冲、预约额度，额度不足时把数据暂存并等待下一次
-/// poll；写路径先预约再写，底层只接受部分字节时按实际写入量结算。
+/// 读取时优先使用调用方的缓冲区，首次等待额度时才分配暂存空间。
+/// 写入前预约额度，底层只接受部分字节时按实际写入量结算。
 pub struct ThrottledStream<S> {
     inner: S,
     limiter: Arc<SharedLimiter>,
-    /// 已读出、已扣令牌，但还没交给调用方的数据就留在 `read_scratch`
-    /// 的前 `pending_len` 字节里（不再另分配 `pending_read` 拷贝）。
+    read_cap: usize,
+    /// 暂存数据位于 `read_scratch[pending_pos..pending_len]`。
     pending_pos: usize,
     pending_len: usize,
     read_sleep: Option<Pin<Box<tokio::time::Sleep>>>,
     read_scratch: Vec<u8>,
     /// 已扣令牌、等待写进 inner 的字节数。
     reserved_write: usize,
+    write_cap: usize,
     write_sleep: Option<Pin<Box<tokio::time::Sleep>>>,
 }
 
@@ -206,10 +207,30 @@ impl<S> ThrottledStream<S> {
             pending_pos: 0,
             pending_len: 0,
             read_sleep: None,
-            read_scratch: vec![0u8; cap],
+            read_cap: cap,
+            read_scratch: Vec::new(),
             reserved_write: 0,
+            write_cap: if rate == 0 {
+                RELAY_BUF
+            } else {
+                rate.min(RELAY_BUF as u64) as usize
+            },
             write_sleep: None,
         }
+    }
+
+    fn refund_write(&mut self) {
+        if self.reserved_write != 0 {
+            self.limiter
+                .refund(std::mem::take(&mut self.reserved_write) as u64);
+        }
+        self.write_sleep = None;
+    }
+}
+
+impl<S> Drop for ThrottledStream<S> {
+    fn drop(&mut self) {
+        self.refund_write();
     }
 }
 
@@ -241,9 +262,15 @@ impl<S: AsyncRead + Unpin> AsyncRead for ThrottledStream<S> {
                 return Poll::Ready(Ok(()));
             }
 
-            let cap = this.read_scratch.len().min(buf.remaining());
+            let cap = this.read_cap.min(buf.remaining());
+            let direct = this.read_scratch.is_empty();
             let read = {
-                let mut rb = ReadBuf::new(&mut this.read_scratch[..cap]);
+                let dst = if direct {
+                    buf.initialize_unfilled_to(cap)
+                } else {
+                    &mut this.read_scratch[..cap]
+                };
+                let mut rb = ReadBuf::new(dst);
                 match Pin::new(&mut this.inner).poll_read(cx, &mut rb) {
                     Poll::Pending => Poll::Pending,
                     Poll::Ready(Ok(())) => Poll::Ready(Ok(rb.filled().len())),
@@ -257,14 +284,20 @@ impl<S: AsyncRead + Unpin> AsyncRead for ThrottledStream<S> {
                 Poll::Ready(Ok(n)) => {
                     let wait = this.limiter.reserve(n as u64);
                     if wait > Duration::from_micros(200) {
-                        // 数据继续留在 read_scratch 里，等睡醒后再交付；
-                        // 不再复制到一份单独的 pending_read。
+                        if direct {
+                            this.read_scratch.resize(this.read_cap, 0);
+                            this.read_scratch[..n].copy_from_slice(buf.initialize_unfilled_to(n));
+                        }
                         this.pending_len = n;
                         this.pending_pos = 0;
                         this.read_sleep = Some(Box::pin(tokio::time::sleep(wait)));
                         continue;
                     }
-                    buf.put_slice(&this.read_scratch[..n]);
+                    if direct {
+                        buf.advance(n);
+                    } else {
+                        buf.put_slice(&this.read_scratch[..n]);
+                    }
                     return Poll::Ready(Ok(()));
                 }
             }
@@ -284,14 +317,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for ThrottledStream<S> {
         }
         loop {
             if this.reserved_write == 0 {
-                let rate = this.limiter.rate();
-                let cap = if rate == 0 {
-                    crate::util::RELAY_BUF
-                } else {
-                    rate.min(crate::util::RELAY_BUF as u64) as usize
-                }
-                .max(1);
-                let n = buf.len().min(cap);
+                let n = buf.len().min(this.write_cap);
                 let wait = this.limiter.reserve(n as u64);
                 this.reserved_write = n;
                 if wait > Duration::from_micros(200) {
@@ -316,19 +342,12 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for ThrottledStream<S> {
             match Pin::new(&mut this.inner).poll_write(cx, &buf[..n]) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Err(e)) => {
-                    let reserved = this.reserved_write;
-                    this.reserved_write = 0;
-                    this.limiter.refund(reserved as u64);
+                    this.refund_write();
                     return Poll::Ready(Err(e));
-                }
-                Poll::Ready(Ok(0)) => {
-                    let reserved = this.reserved_write;
-                    this.reserved_write = 0;
-                    this.limiter.refund(reserved as u64);
-                    return Poll::Ready(Ok(0));
                 }
                 Poll::Ready(Ok(k)) => {
                     this.reserved_write -= k;
+                    this.refund_write();
                     return Poll::Ready(Ok(k));
                 }
             }
@@ -342,12 +361,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for ThrottledStream<S> {
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         let this = self.get_mut();
-        if this.reserved_write > 0 {
-            let reserved = this.reserved_write;
-            this.reserved_write = 0;
-            this.limiter.refund(reserved as u64);
-        }
-        this.write_sleep = None;
+        this.refund_write();
         Pin::new(&mut this.inner).poll_shutdown(cx)
     }
 }
@@ -798,6 +812,38 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+    #[tokio::test]
+    async fn available_credit_reads_into_the_callers_buffer() {
+        let limiter = Arc::new(SharedLimiter::new(128));
+        limiter.refund(128);
+        let mut stream = ThrottledStream::new(&b"ready"[..], limiter);
+        let mut buf = [0; 5];
+        stream.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"ready");
+        assert_eq!(stream.read_scratch.capacity(), 0);
+    }
+
+    #[tokio::test]
+    async fn cancelled_and_partial_writes_only_charge_delivered_bytes() {
+        let limiter = Arc::new(SharedLimiter::new(100));
+        let mut stream = ThrottledStream::new(tokio::io::sink(), limiter.clone());
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        assert!(Pin::new(&mut stream)
+            .poll_write(&mut cx, &[0; 100])
+            .is_pending());
+        drop(stream);
+        assert_eq!(limiter.inner.lock().unwrap().tokens, 0.0);
+
+        limiter.refund(100);
+        let (writer, _reader) = tokio::io::duplex(3);
+        let mut stream = ThrottledStream::new(writer, limiter.clone());
+        assert_eq!(stream.write(&[0; 100]).await.unwrap(), 3);
+        assert_eq!(limiter.inner.lock().unwrap().tokens, 97.0);
+        stream.shutdown().await.unwrap();
+        drop(stream);
+        assert_eq!(limiter.inner.lock().unwrap().tokens, 97.0);
+    }
+
     #[test]
     fn bandwidth_strings() {
         // 官方 types.go: KB = 1024, MB = 1024*1024（不是 1000 进制）。
@@ -1035,8 +1081,7 @@ bandwidthLimit = "1e3KB"
         );
     }
 
-    /// 读缓冲按「低速率=rate、高速率=16KiB」封顶，不再为每条流常驻 128KiB；
-    /// 未消费数据复用同一块 read_scratch，不再另分配 pending_read。
+    /// 读取上限按速率设置，首次等待前无需额外缓冲区。
     #[test]
     fn 限流读缓冲按速率缩小且上限16k() {
         for (rate, want) in [
@@ -1048,8 +1093,9 @@ bandwidthLimit = "1e3KB"
             (100 * 1024 * 1024, 16 * 1024),
         ] {
             let ts = ThrottledStream::new(tokio::io::empty(), Arc::new(SharedLimiter::new(rate)));
-            assert_eq!(ts.read_scratch.len(), want, "rate={rate}");
-            assert!(ts.read_scratch.len() <= THROTTLE_READ_MAX);
+            assert_eq!(ts.read_cap, want, "rate={rate}");
+            assert!(ts.read_cap <= THROTTLE_READ_MAX);
+            assert_eq!(ts.read_scratch.capacity(), 0);
             assert_eq!(ts.pending_len, 0);
         }
     }

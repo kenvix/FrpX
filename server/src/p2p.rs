@@ -852,7 +852,7 @@ pub async fn handle_nat_hole_visitor(
         };
     }
 
-    // 3) 签名/用户校验。NFrp 自有协议和官方协议共用同一套
+    // 3) 签名/用户校验。FrpX 自有协议和官方协议共用同一套
     //    `auth_key(secret_key, timestamp)`，因此这里不分支。
     if m.sign_key.is_empty() {
         refuse(
@@ -866,7 +866,7 @@ pub async fn handle_nat_hole_visitor(
         );
         return Ok(());
     }
-    // 带了签名就必须对（NFrp↔NFrp 的保证一点没放松）
+    // 带了签名就必须对（FrpX↔FrpX 的保证一点没放松）
     //
     // 把时钟窗口传进去 ——
     //   新鲜性校验在 `check_sign` 内部，不是可选项。
@@ -899,7 +899,7 @@ pub async fn handle_nat_hole_visitor(
 
     // 4) 官方 frpc 的正式请求：带 NAT 探测得到的 mapped_addrs。
     //    它走官方控制消息交换，不依赖 `p2p_port`，也不再走下面的
-    //    NFrp 自有 UDP HELLO 牵线。
+    //    FrpX 自有 UDP HELLO 牵线。
     if !m.mapped_addrs.is_empty() {
         return match crate::nathole_official::start_session(
             registry,
@@ -916,7 +916,7 @@ pub async fn handle_nat_hole_visitor(
         };
     }
 
-    // 5) NFrp 自有协议：没有 mapped_addrs，靠 `p2p_port` 上的 UDP HELLO。
+    // 5) FrpX 自有协议：没有 mapped_addrs，靠 `p2p_port` 上的 UDP HELLO。
     let Some(hub) = registry.p2p() else {
         refuse(
             registry,
@@ -1527,7 +1527,7 @@ mod tests {
     ///
     /// 现在服务端实现了官方 `NatHole` 控制器，预检通过后回空错误，
     /// 官方客户端会继续做 STUN 探测并发正式请求；预检本身不建立
-    /// NFrp 自有的 UDP HELLO 会话。
+    /// FrpX 自有的 UDP HELLO 会话。
     #[tokio::test]
     async fn 官方_frpc_预检成功但不建立自有会话() {
         let registry = Arc::new(Registry::unlimited());
@@ -1557,7 +1557,7 @@ mod tests {
         handle_nat_hole_visitor(&registry, &visitor, &m, test_peer())
             .await
             .expect("处理过程不应返回 IO 错误");
-        assert_eq!(hub.len(), 0, "官方预检不该建立 NFrp 自有的 UDP HELLO 会话");
+        assert_eq!(hub.len(), 0, "官方预检不该建立 FrpX 自有的 UDP HELLO 会话");
     }
 
     #[tokio::test]

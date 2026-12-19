@@ -31,7 +31,6 @@ use nfrp_common::config::{ProxyConfig, ServerConfig};
 use crate::{
     admin,
     audit::AuditFilter,
-    observability::encode_json,
     registry::{PortProtocol, Registry},
     vhost::VhostKind,
 };
@@ -425,22 +424,17 @@ fn version_response() -> Response {
 }
 
 fn status_response(registry: &Registry) -> Response {
-    let snap = registry.metrics_snapshot();
-    let clients = registry.clients();
-    let proxy_count: usize = clients.iter().map(|c| c.proxies.len()).sum();
+    let snap = registry.observ.counters();
+    let (client_count, proxy_count) = registry.client_proxy_counts();
     let limits = registry.limits();
-    // 指标是手写导出的（`encode_json`），这里转成 Value 嵌进 data 里，
-    // 免得同一份指标写两遍序列化逻辑。
-    let metrics = serde_json::from_str::<serde_json::Value>(&encode_json(&snap))
-        .unwrap_or(serde_json::Value::Null);
     data_response(serde_json::json!({
-        "metrics": metrics,
+        "metrics": snap,
         "counts": {
-            "clients": clients.len(),
+            "clients": client_count,
             "clients_online": snap.clients_active,
             "proxies": proxy_count,
-            "visitors": registry.visitors.list().len(),
-            "reserved_ports": registry.reserved_port_bindings().len(),
+            "visitors": registry.visitors.count(),
+            "reserved_ports": registry.port_binding_count(),
         },
         "limits": {
             "max_clients": limits.max_clients,
@@ -660,14 +654,6 @@ fn visitors_response(registry: &Registry, q: &Query) -> Result<Response, ApiErro
     ))
 }
 
-/// 一个端口后端所属的客户端身份，用于把 `backends` 与 `/clients`、`/proxies` 对齐。
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct BackendOwner {
-    client_id: String,
-    run_id: String,
-    user: String,
-}
-
 /// `/ports` 的单条后端记录。
 ///
 /// `client_id` / `run_id` / `user` 允许为 `None`：无法唯一确认归属时宁可为
@@ -681,80 +667,18 @@ struct PortBackend {
     load: usize,
 }
 
-/// 在线客户端的 `proxy_name -> 归属` 索引（同一 wire 名可能被多个客户端注册）。
-fn proxy_owners(registry: &Registry) -> BTreeMap<String, Vec<BackendOwner>> {
-    let mut owners: BTreeMap<String, Vec<BackendOwner>> = BTreeMap::new();
-    for c in registry.clients() {
-        for name in &c.proxies {
-            owners.entry(name.clone()).or_default().push(BackendOwner {
-                client_id: c.client_id.clone(),
-                run_id: c.run_id.clone(),
-                user: c.user.clone(),
-            });
-        }
-    }
-    owners
-}
-
-/// 解析一个端口组里各后端的真实客户端身份。
-///
-/// `backend_loads` 只回 `(proxy_name, load)`，真实 `client_id` 在端口组成员的
-/// `ClientState` 上。正常情况下用 `clients()` 的 `proxy_name` 索引做唯一 join；
-/// 单成员端口以及“同一 wire 名被多个客户端注册”的歧义项，再通过 `pick` 取回
-/// 端口组里真正的成员来补全。`pick` 只读选中并推进组内轮询游标，不增加在途计数。
-fn resolve_port_backends(
-    registry: &Registry,
-    proto: PortProtocol,
-    port: u16,
-    owners: &BTreeMap<String, Vec<BackendOwner>>,
-) -> Vec<PortBackend> {
-    let loads = registry.backend_loads(proto, port);
-    let single = loads.len() == 1;
-    let mut out: Vec<PortBackend> = loads
+fn resolve_port_backends(registry: &Registry, proto: PortProtocol, port: u16) -> Vec<PortBackend> {
+    registry
+        .port_members(proto, port)
         .into_iter()
-        .map(|(proxy_name, load)| {
-            let owner = match owners.get(&proxy_name).map(Vec::as_slice) {
-                Some([only]) => Some(only.clone()),
-                _ => None,
-            };
-            PortBackend {
-                proxy_name,
-                client_id: owner.as_ref().map(|o| o.client_id.clone()),
-                run_id: owner.as_ref().map(|o| o.run_id.clone()),
-                user: owner.as_ref().map(|o| o.user.clone()),
-                load,
-            }
+        .map(|backend| PortBackend {
+            load: backend.inflight(),
+            proxy_name: backend.proxy_name,
+            client_id: Some(backend.client.client_id.clone()),
+            run_id: Some(backend.client.run_id()),
+            user: Some(backend.client.user.clone()),
         })
-        .collect();
-
-    // 单成员端口用 `pick` 精确覆盖（即使该客户端不在 `clients()` 里，例如
-    // NLink 暂停续传窗口）；多成员里未能唯一 join 的项也用它补全。
-    let mut attempts = if single { 1 } else { out.len() };
-    while attempts > 0 && (single || out.iter().any(|b| b.client_id.is_none())) {
-        attempts -= 1;
-        let Some(picked) = registry.pick(proto, port) else {
-            break;
-        };
-        let picked_load = picked.inflight();
-        let pending_same_name = out
-            .iter()
-            .filter(|b| b.client_id.is_none() && b.proxy_name == picked.proxy_name)
-            .count();
-        let slot = if single || pending_same_name == 1 {
-            out.iter_mut()
-                .find(|b| (single || b.client_id.is_none()) && b.proxy_name == picked.proxy_name)
-        } else {
-            out.iter_mut().find(|b| {
-                b.client_id.is_none() && b.proxy_name == picked.proxy_name && b.load == picked_load
-            })
-        };
-        if let Some(slot) = slot {
-            slot.client_id = Some(picked.client.client_id.clone());
-            slot.run_id = Some(picked.client.run_id());
-            slot.user = Some(picked.client.user.clone());
-        }
-    }
-    out
+        .collect()
 }
 
 fn ports_response(registry: &Registry, q: &Query) -> Result<Response, ApiError> {
@@ -767,7 +691,6 @@ fn ports_response(registry: &Registry, q: &Query) -> Result<Response, ApiError> 
         .get("q")
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_default();
-    let owners = proxy_owners(registry);
 
     let ports: Vec<serde_json::Value> = registry
         .reserved_port_bindings()
@@ -784,27 +707,26 @@ fn ports_response(registry: &Registry, q: &Query) -> Result<Response, ApiError> 
             //
             // 过滤条件与 /proxies 相同（user / client / q）；被过滤的端口只回
             // 命中的 backend，全部不命中时整个端口不出现。
-            let backends: Vec<serde_json::Value> =
-                resolve_port_backends(registry, proto, p, &owners)
-                    .into_iter()
-                    .filter(|b| {
-                        (user.is_empty() || b.user.as_deref() == Some(user))
-                            && (client.is_empty()
-                                || b.run_id.as_deref() == Some(client)
-                                || b.client_id.as_deref() == Some(client))
-                            && (needle.is_empty()
-                                || b.proxy_name.to_ascii_lowercase().contains(&needle))
+            let backends: Vec<serde_json::Value> = resolve_port_backends(registry, proto, p)
+                .into_iter()
+                .filter(|b| {
+                    (user.is_empty() || b.user.as_deref() == Some(user))
+                        && (client.is_empty()
+                            || b.run_id.as_deref() == Some(client)
+                            || b.client_id.as_deref() == Some(client))
+                        && (needle.is_empty()
+                            || b.proxy_name.to_ascii_lowercase().contains(&needle))
+                })
+                .map(|b| {
+                    serde_json::json!({
+                        "proxy_name": b.proxy_name,
+                        "client_id": b.client_id,
+                        "run_id": b.run_id,
+                        "user": b.user,
+                        "load": b.load,
                     })
-                    .map(|b| {
-                        serde_json::json!({
-                            "proxy_name": b.proxy_name,
-                            "client_id": b.client_id,
-                            "run_id": b.run_id,
-                            "user": b.user,
-                            "load": b.load,
-                        })
-                    })
-                    .collect();
+                })
+                .collect();
             (!backends.is_empty()).then(|| {
                 serde_json::json!({
                     "port": p,
@@ -1764,7 +1686,7 @@ fn proxy_type_counts(views: &[ProxyView], seen_types: &BTreeSet<String>) -> BTre
 }
 
 fn server_status_json(registry: &Registry) -> serde_json::Value {
-    let snap = registry.observ.snapshot();
+    let snap = registry.observ.counters();
     let seen_types = registry.metrics().seen_proxy_types();
     let counts = proxy_type_counts(&proxy_views(registry), &seen_types);
     let (total_traffic_in, total_traffic_out) = registry.official_today_traffic();

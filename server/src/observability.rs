@@ -902,7 +902,7 @@ pub struct ProxySeriesSnapshot {
 }
 
 /// 某一时刻的指标快照（全部转成普通数值，便于序列化 / 断言）。
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize)]
 pub struct Snapshot {
     pub uptime_secs: u64,
     pub clients_total: u64,
@@ -928,8 +928,10 @@ pub struct Snapshot {
     /// 普通 `observability::Registry::snapshot()` 不持有服务器注册表，因此
     /// 这里保持为空；`encode_prometheus` 会把它与 `proxy_series` 合并，
     /// 派生官方的 `proxy_counts` / `proxy_counts_detailed`。
+    #[serde(skip)]
     pub active_proxies: Vec<ProxyLabel>,
     /// 按 `(name, type)` 的官方指标序列（有界）。
+    #[serde(skip)]
     pub proxy_series: Vec<ProxySeriesSnapshot>,
 }
 
@@ -962,6 +964,17 @@ impl Registry {
     }
 
     pub fn snapshot(&self) -> Snapshot {
+        let mut snapshot = self.counters();
+        snapshot.proxy_series = self
+            .metrics
+            .proxy_series
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .snapshot();
+        snapshot
+    }
+
+    pub(crate) fn counters(&self) -> Snapshot {
         let m = &self.metrics;
         Snapshot {
             uptime_secs: self.started.elapsed().as_secs(),
@@ -984,11 +997,7 @@ impl Registry {
             p2p_success: m.p2p_success.get(),
             p2p_failed: m.p2p_failed.get(),
             active_proxies: Vec::new(),
-            proxy_series: m
-                .proxy_series
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .snapshot(),
+            proxy_series: Vec::new(),
         }
     }
 
@@ -2332,33 +2341,7 @@ pub fn encode_prometheus(snap: &Snapshot, namespace: &str) -> String {
 
 /// 把快照输出为 JSON 对象（dashboard 的 `/api/status` 与 `/metrics?format=json` 用）。
 pub fn encode_json(snap: &Snapshot) -> String {
-    macro_rules! kv {
-        ($k:expr, $v:expr) => {
-            format!("\"{}\":{}", $k, $v)
-        };
-    }
-    format!(
-        "{{{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}}}",
-        kv!("uptime_secs", snap.uptime_secs),
-        kv!("clients_total", snap.clients_total),
-        kv!("clients_active", snap.clients_active),
-        kv!("clients_rejected", snap.clients_rejected),
-        kv!("proxies_total", snap.proxies_total),
-        kv!("proxies_active", snap.proxies_active),
-        kv!("proxy_failures", snap.proxy_failures),
-        kv!("conns_total", snap.conns_total),
-        kv!("conns_active", snap.conns_active),
-        kv!("conns_rejected", snap.conns_rejected),
-        kv!("bytes_up", snap.bytes_up),
-        kv!("bytes_down", snap.bytes_down),
-        kv!("http_requests", snap.http_requests),
-        kv!("https_conns", snap.https_conns),
-        kv!("tcpmux_conns", snap.tcpmux_conns),
-        kv!("visitor_conns", snap.visitor_conns),
-        kv!("visitor_rejected", snap.visitor_rejected),
-        kv!("p2p_success", snap.p2p_success),
-        kv!("p2p_failed", snap.p2p_failed),
-    )
+    serde_json::to_string(snap).expect("numeric metrics serialize to JSON")
 }
 
 #[cfg(test)]

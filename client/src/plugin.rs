@@ -12,7 +12,7 @@
 //! * 静态资源类：`static_file`、`unix_domain_socket`（Unix / Windows AF_UNIX）
 //! * HTTP 桥接类：`http2http`、`http2https`、`https2http`、`https2https`、`tls2raw`
 //!   （见 [`crate::plugin_bridge`]）
-//! * 官方 0.72 的 `virtual_net` 插件由 **NFrp 原生 VirtualNet** 承载
+//! * 官方 0.72 的 `virtual_net` 插件由 **FrpX 原生 VirtualNet** 承载
 //!   （`[virtualNet]` + 独立 `vnet_port` 连接）。它不是一个工作连接插件：
 //!   数据面走 `client/src/vnet.rs` 的 TUN ↔ vnet_port 通道，因此
 //!   [`Plugin::VirtualNet`] 只负责在误收到 stcp 工作连接时给出明确说明。
@@ -125,7 +125,7 @@ impl Plugin {
             "http2http" | "http2https" | "https2http" | "https2https" | "tls2raw" => {
                 cached_bridge_plugin(kind.as_str(), p)
             }
-            // 官方 0.72.1 的 `plugin = "virtual_net"`：NFrp 把它的数据面映射到
+            // 官方 0.72.1 的 `plugin = "virtual_net"`：FrpX 把它的数据面映射到
             // 原生 VirtualNet（`[virtualNet]` + 独立 `vnet_port`），visitor 的
             // `virtual_net` 插件也不会再建 stcp 工作连接。这里返回一个已识别
             // 的插件类型，避免启动预检误报“该代理将无法工作”；真正收到工作连接
@@ -230,7 +230,7 @@ impl Plugin {
                 // 收到 stcp 工作连接说明配置/对端不匹配，给出明确提示。
                 Err(anyhow!(
                     "代理 [{}] 配了 virtual_net 插件，但收到了一条 stcp 工作连接。\
-                     NFrp 的 virtual_net 插件数据面走原生 VirtualNet：\
+                     FrpX 的 virtual_net 插件数据面走原生 VirtualNet：\
                      请启用 featureGates.VirtualNet + virtualNet.address（服务端 vnet_port / [vnet] subnet），\
                      并让访客端也用 virtual_net 插件（它由原生 VirtualNet 路由，不再向此代理建 stcp 连接）。\
                      若要使用官方 frp 的 STCP VirtualNet 线协议，请在两端客户端设置 \

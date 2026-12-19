@@ -67,6 +67,7 @@ pub fn udp_send_target(udp: &UdpSocket, dst: SocketAddr) -> SocketAddr {
 mod tests {
     use super::*;
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    #[cfg(windows)]
     use std::time::Duration;
 
     /// V6 socket 的回写目标要把 V4 映射成 `::ffff:a.b.c.d`；V6 目标与 V4

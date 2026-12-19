@@ -38,7 +38,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 API = "https://api.github.com"
-DEFAULT_REPO = "Nu0vo1212/Rust-Frp"
+DEFAULT_REPO = "kenvix/Rust-Frp"
 TOKEN_CANDIDATES = [
     ROOT.parent / "tmp" / "gh-token.txt",
     ROOT / "tmp" / "gh-token.txt",

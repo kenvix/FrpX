@@ -1,6 +1,6 @@
 <div align="center">
-  <img src="assets/icons/nfrp-icon-256.png" alt="NFrp Logo" width="120">
-  <h1>NFrp</h1>
+  <img src="assets/icons/nfrp-icon-256.png" alt="FrpX Logo" width="120">
+  <h1>FrpX</h1>
   <p><b>A Rust reimplementation of frp, wire-compatible with upstream</b></p>
 </div>
 
@@ -11,7 +11,7 @@
 <!-- /lang-switch -->
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-0.7.11-blue" alt="Version">
+  <img src="https://img.shields.io/badge/version-1.1.0-blue" alt="Version">
   <img src="https://img.shields.io/badge/protocol-frp%20v1%20%2F%20v2-orange" alt="Protocol">
   <img src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux-lightgrey" alt="Platform">
   <img src="https://img.shields.io/badge/license-Apache--2.0-green" alt="License">
@@ -26,13 +26,10 @@
 
 ---
 
-NFrp is a Rust reimplementation of [fatedier/frp](https://github.com/fatedier/frp).
-It is **fully compatible with the upstream wire protocol, both v1 and v2**, and
-interoperates directly with official `frps` / `frpc` (verified against v0.72.1).
-Configurations pushed by third-party frp providers work as-is.
-
-The default is **v1**, matching upstream's default — so official clients and
-servers **need no configuration changes** to connect.
+FrpX is a reverse proxy written in Rust. It supports the v1 and v2 protocols
+of [fatedier/frp](https://github.com/fatedier/frp) and uses v1 by default.
+When pairing FrpX with upstream frpc or frps, choose features supported by
+both endpoints.
 
 Memory footprint is small, but load-dependent: on one WSL2 benchmark host
 (32 logical CPUs), a bare server with no client connected used about 3.5 MB resident
@@ -121,7 +118,7 @@ Module map for `nfrp-common`:
 ### Option 2: download binaries
 
 Grab the package for your platform from
-[Releases](https://github.com/Nu0vo1212/Rust-Frp/releases)
+[Releases](https://github.com/kenvix/Rust-Frp/releases)
 (Windows / Linux amd64 / Linux arm64 / Android, plus a source tarball).
 
 ## Features
@@ -149,12 +146,12 @@ Eight, exactly matching upstream frp's list:
 - yamux multiplexing (`transport.tcpMux`); control and work connections share one TCP connection
 - TLS (`transport.tls`) with upstream's custom-first-byte disguise. The server auto-generates a self-signed certificate, or you can supply `certFile` / `keyFile`; `trustedCaFile` enables client certificates (mTLS). The client can present its own identity via `certFile` / `keyFile`
 - WebSocket / WSS (`websocket = true`), auto-detected by path on the same port — gets through firewalls that only allow HTTP
-- HTTP Upgrade transport (`transport.protocol = "http-upgrade"` / `http-upgrade-tls`): after the HTTP `101` response the connection carries a raw binary stream with no WebSocket framing; `Upgrade` is `frp` or masquerades as `websocket`, and the path/Upgrade token are configurable via `[transport.httpUpgrade]`. **NFrp-only:** official frp v0.72.1 rejects `transport.protocol = "http-upgrade"` and `[transport.httpUpgrade]`; both ends must be NFrp. `http-upgrade` still honors `transport.tls.enable` (default `true`) — set `enable = false` for plaintext, or use `http-upgrade-tls` for forced TLS.
+- HTTP Upgrade transport (`transport.protocol = "http-upgrade"` / `http-upgrade-tls`): after the HTTP `101` response the connection carries a raw binary stream with no WebSocket framing; `Upgrade` is `frp` or masquerades as `websocket`, and the path/Upgrade token are configurable via `[transport.httpUpgrade]`. **FrpX-only:** official frp v0.72.1 rejects `transport.protocol = "http-upgrade"` and `[transport.httpUpgrade]`; both ends must be FrpX. `http-upgrade` still honors `transport.tls.enable` (default `true`) — set `enable = false` for plaintext, or use `http-upgrade-tls` for forced TLS.
 - Proxy Protocol v1 / v2 to pass the real client IP to Nginx / HAProxy / backend apps
 
 ### Windows HTTP.sys offload
 
-**NFrp-only extension:** official frp v0.72.1 rejects `[httpSys]` as an unknown field.
+**FrpX-only extension:** official frp v0.72.1 rejects `[httpSys]` as an unknown field.
 On Windows, frps uses the kernel **HTTP.sys** stack by default for the high-traffic
 HTTP surfaces:
 
@@ -194,7 +191,7 @@ httpsUrlPrefixes = ["https://+:443/"] # optional; needs an existing HTTP.sys SSL
   netsh http add sslcert hostnameport=example.com:443 certhash=<SHA1-thumbprint> appid={00000000-0000-0000-0000-000000000000}
   netsh http show sslcert
   ```
-  NFrp never writes Windows certificate stores or the Root store.
+  FrpX never writes Windows certificate stores or the Root store.
 - Any URL-ACL, certificate or binding failure logs a warning and falls back to the raw
   listener **when that port has a raw vhost/admin listener**; a port that exists only as
   an explicit `httpUrlPrefixes` entry has no such fallback. Non-admin processes cannot
@@ -261,7 +258,7 @@ files remain. Later changes are recorded in [CHANGELOG.md](CHANGELOG.md).
 - Built-in web dashboard plus Prometheus `/metrics` (opt-in via `enablePrometheus = true`, off by default) plus an unauthenticated health endpoint; Basic Auth supported
 - Add or remove proxies and kick clients from the dashboard, with no config edit or restart
 - Dashboard API v2 (`/api/v2/*`): uniform error envelope, pagination, stable ordering; v1 endpoints behave exactly as before
-- Client local web UI / API (`[webServer] port = 7400`): inspect tunnels, connections and traffic, and add or remove proxies. `GET /api/status` defaults to the official `{proxyType: [...]}` map; use `?format=nfrp` for the rich NFrp state. Browser-originated writes need a loopback `Origin` and `X-Nfrp-Client: 1`, while non-browser Basic-auth CLI/SDK writes may omit the header.
+- Client local web UI / API (`[webServer] port = 7400`): inspect tunnels, connections and traffic, and add or remove proxies. `GET /api/status` defaults to the official `{proxyType: [...]}` map; use `?format=nfrp` for the rich FrpX state. Browser-originated writes need a loopback `Origin` and `X-Nfrp-Client: 1`, while non-browser Basic-auth CLI/SDK writes may omit the header.
 - CPU profiling: with `pprofEnable = true`, both the server dashboard and the client's local web UI expose the Go-compatible `/debug/pprof/*` endpoints. `profile` defaults to **30 s**; positive waits are capped at 300 s, while Go-style `int64` Go 1.26 duration overflow ends immediately (raw listeners close with zero bytes; HTTP.sys returns 200 empty). Native sampling runs on 64-bit Unix x86_64/aarch64, and a structurally valid synthetic pprof (200) is returned elsewhere including Windows. `trace` returns a valid synthetic Go 1.26 execution trace v2 (200; opens in `go tool trace`). `heap` / `allocs` / `goroutine` / `block` / `mutex` / `threadcreate` return valid synthetic pprof. Long-waiting pprof requests share a separate 16-slot gate and get 503 when full. `webServer` pprof is anonymous; `metricsServer` pprof requires its Basic Auth.
 - Static assets: `assetsDir` on server and client `webServer` uses the official layout (`/` → 301 `/static/`, files under `/static/*`), is GET-only (HEAD returns 405), and blocks traversal/symlink escape; missing paths return 404.
 - SSH tunnel gateway (`sshTunnelGateway`): an SSH server embedded in the server, so OpenSSH's
@@ -329,8 +326,8 @@ a single warning in the log. Tunnels keep working.
 
 | Combination | Behaviour |
 |---|---|
-| NFrp × NFrp | Enabled as negotiated |
-| NFrp × official frp | Falls back to standard mode; features degrade but **connectivity is unaffected** |
+| FrpX × FrpX | Enabled as negotiated |
+| FrpX × official frp | Falls back to standard mode; features degrade but **connectivity is unaffected** |
 | official × official | Completely unaffected |
 
 Compiling with `--no-default-features` drops the extension fields entirely; the
@@ -342,7 +339,7 @@ wire format is then byte-for-byte identical to 0.6.x.
 
 ### Engineering quality
 
-2970 automated tests, including real QUIC stack handshakes, end-to-end
+On Linux, 2807 automated tests passed, including real QUIC stack handshakes, end-to-end
 integration, and decryption regressions against ciphertext captured from
 official frpc/frps; `cargo audit` reports no vulnerabilities and one allowed
 unmaintained warning (chrono 0.4.45, no fixed release; see QUALITY.md);
@@ -389,7 +386,7 @@ dashboard_port = 7500
 dashboard_user = "admin"
 dashboard_pwd = "replace with a strong password"
 
-# Windows only (NFrp-only, default on): HTTP.sys offload for vhost HTTP/HTTPS, upgrades, plain web/metrics servers.
+# Windows only (FrpX-only, default on): HTTP.sys offload for vhost HTTP/HTTPS, upgrades, plain web/metrics servers.
 # [httpSys]
 # enable = true
 # httpUrlPrefixes = ["http://+:8080/"]
@@ -416,9 +413,9 @@ type = "tcp"
 local_addr = "127.0.0.1:22"
 remote_port = 6000
 
-# Optional NFrp-only HTTP transport that carries raw bytes after a 101 response.
+# Optional FrpX-only HTTP transport that carries raw bytes after a 101 response.
 # Plaintext requires [transport.tls] enable = false (the default is true);
-# http-upgrade-tls forces TLS. The server must also be NFrp.
+# http-upgrade-tls forces TLS. The server must also be FrpX.
 # [transport]
 # protocol = "http-upgrade"       # or http-upgrade-tls
 # [transport.httpUpgrade]
@@ -434,7 +431,7 @@ After that, `your.server.com:6000` maps to port 22 on the internal host.
 
 ### Interoperability with official frp
 
-NFrp runs on either side of an official frp deployment; both directions are
+FrpX runs on either side of an official frp deployment; both directions are
 verified in practice:
 
 | Server | Client | Status |
@@ -453,7 +450,7 @@ breaks interoperability with official frp and third-party platforms.
 ## Windows service (SCM)
 
 On Windows, both binaries can register themselves with the Service Control
-Manager (SCM). This is an NFrp extension (official frp v0.72.1 has no built-in
+Manager (SCM). This is an FrpX extension (official frp v0.72.1 has no built-in
 service installer) and **Windows-only, built-in functionality**: the `service`
 subcommand exists only in Windows builds; Linux/macOS builds neither compile
 SCM code nor recognize the subcommand. Linux has no built-in installer either —
@@ -487,7 +484,7 @@ name:
 
 `install` options: `--display-name TEXT`, `--description TEXT`, and
 `--start-type auto|demand|disabled` (default `auto`; aliases `automatic`,
-`manual`, `disable`). The defaults are display name `NFrp Server` / `NFrp Client` and a short matching description. `-c` / `--config` must point to an
+`manual`, `disable`). The defaults are display name `FrpX Server` / `FrpX Client` and a short matching description. `-c` / `--config` must point to an
 existing file; the installer records its absolute path. `service run` keeps
 defaults for manual debugging: `--name` defaults to `nfrp-server` /
 `nfrp-client`, and the config falls back to the top-level `-c`, then
@@ -504,7 +501,7 @@ nfrp-client service install --name nfrp-client -c C:\ProgramData\nfrp\frpc.toml
 # Custom display text, description and start type:
 nfrp-client service install `
   --name nfrp-client-lab `
-  --display-name "NFrp client (lab)" `
+  --display-name "FrpX client (lab)" `
   --description "Tunnel from the lab network" `
   --start-type demand `
   -c C:\ProgramData\nfrp\frpc-lab.toml
@@ -631,7 +628,7 @@ not yours, and does not share your user certificate store.
 grants NETWORK SERVICE read/execute on the executable but does not check who
 can write it. A local non-admin user who can replace the executable gets code
 execution as NETWORK SERVICE. Put the binary in an administrator-controlled
-directory (for example `C:\Program Files\NFrp`, or a `C:\ProgramData\nfrp`
+directory (for example `C:\Program Files\FrpX`, or a `C:\ProgramData\nfrp`
 directory whose write access is restricted), and keep the config, certificates
 and keys, `tokenSource` inputs, includes and plugin data from being writable by
 other local users — `tokenSource` commands and plugins run as NETWORK SERVICE.
@@ -745,6 +742,23 @@ and store directories writable only by the service account and administrators.
 
 ## Configuration
 
+### Shared Nginx HoneyPot bans
+
+Add these top-level keys before the first TOML section in the server configuration.
+
+```toml
+honeypotEnabled = true
+honeypotTable = "/run/honeypot/table"
+```
+
+This feature is disabled by default. Start honeypotd first and give the server
+read access to the v6 table (Linux x86-64 layout). FrpX checks the peer IP
+against the local ACL and the read-only mapping. Bans, removals and expiry
+take effect on the next check. Existing TCP sessions stay open. Restart FrpX
+after changing either setting. Stop FrpX before replacing or resizing the file.
+
+### Configuration files
+
 Configuration keys align with upstream frp, so **an unmodified
 `frps.toml` / `frpc.toml` works** (camelCase, the two-part `localIP` +
 `localPort` form, `[metadatas]`, and so on are all accepted).
@@ -758,7 +772,7 @@ Several defaults **deliberately diverge** from upstream, and they matter:
   the log timestamps themselves are UTC.
 - `udpPacketSize` defaults to **65507** (the UDP protocol ceiling), not upstream's
   1500; set `udpPacketSize = 1500` for upstream behaviour.
-- Windows `[httpSys]` is an NFrp-only default-on layer (official frp has no
+- Windows `[httpSys]` is an FrpX-only default-on layer (official frp has no
   HTTP.sys offload); set `enable = false` for raw listeners.
 
 Long-form commented examples are in [`assets/frps.toml`](assets/frps.toml) and
@@ -775,10 +789,10 @@ starter template.
   vhost domain. Non-admin wildcard prefixes need a URL ACL; HTTPS needs a
   `LocalMachine\My` certificate bound with `netsh http add sslcert`. Set
   `[httpSys] enable = false` to retain the old raw listeners.
-- **NFrp-only HTTP extensions.** `[httpSys]`, `[transport.httpUpgrade]`, and
+- **FrpX-only HTTP extensions.** `[httpSys]`, `[transport.httpUpgrade]`, and
   `transport.protocol = "http-upgrade"` / `"http-upgrade-tls"` are rejected by
   official frp v0.72.1 as unknown fields or protocol values. `http-upgrade` needs
-  NFrp on both ends; `httpSys` is an NFrp-server option.
+  FrpX on both ends; `httpSys` is an FrpX-server option.
 
 Since 0.5.2 there are several **behaviour changes** to check before upgrading:
 
@@ -796,7 +810,7 @@ Since 0.5.2 there are several **behaviour changes** to check before upgrading:
 |---|---|---|
 | Remotely pushed proxies **may no longer carry plugins** (`plugin` / `pluginUser` / `pluginPasswd` / `pluginHostHeaderRewrite` / `pluginStripPrefix`) | Proxies pushed from the dashboard with a plugin are rejected | Plugins may only be set in the **local config file** (a plugin decides what the client *becomes*, which the server must not choose remotely). To reach internal services, use a plain tcp/http proxy |
 | Remote pushes **cannot delete or override proxies defined in the config file** | Dashboard add/remove for those proxies returns an explicit error | Edit the local config; the dashboard only manages the dynamic proxies it created (and those restored from the store) |
-| Work connections require credentials | **No impact on official frpc** (it sends none by default, so the server falls back to "same source IP") | Nothing. NFrp ≥ 0.5.5 clients declare and send them automatically |
+| Work connections require credentials | **No impact on official frpc** (it sends none by default, so the server falls back to "same source IP") | Nothing. FrpX ≥ 0.5.5 clients declare and send them automatically |
 
 **Three more since 0.5.6** (intentional behaviour changes; see round 5):
 
@@ -878,14 +892,14 @@ Other things to note:
 
 Round 28 closed the remaining HTTP, admin, config, OIDC, VirtualNet and plugin parity gaps. The behaviours below are covered by tests unless explicitly marked as a limitation.
 
-- **Cleartext HTTP/2 (h2c)**: raw vhost listeners (and the raw main-port HTTP-vhost mux) accept prior-knowledge `PRI * HTTP/2.0...`; HTTP/1.1 and h2c share the port. Limits follow Go's HTTP/2 defaults: 250 concurrent streams, 64 KiB header list, 10 s handshake. `Upgrade: h2c` is not implemented (same as upstream). h2 `CONNECT` and RFC 8441 WebSocket are NFrp supersets (official frps answers 500 / PROTOCOL_ERROR). HTTP.sys supports HTTP/2 only over TLS and takes over `vhostHTTPPort` by default on Windows; for h2c set `[httpSys] enable = false` or use a raw port.
+- **Cleartext HTTP/2 (h2c)**: raw vhost listeners (and the raw main-port HTTP-vhost mux) accept prior-knowledge `PRI * HTTP/2.0...`; HTTP/1.1 and h2c share the port. Limits follow Go's HTTP/2 defaults: 250 concurrent streams, 64 KiB header list, 10 s handshake. `Upgrade: h2c` is not implemented (same as upstream). h2 `CONNECT` and RFC 8441 WebSocket are FrpX supersets (official frps answers 500 / PROTOCOL_ERROR). HTTP.sys supports HTTP/2 only over TLS and takes over `vhostHTTPPort` by default on Windows; for h2c set `[httpSys] enable = false` or use a raw port.
 - **HTTP.sys**: an `https://` prefix terminates TLS before matching, so it accepts `wss` / `http-upgrade-tls` only; plaintext `websocket` / `http-upgrade` match `http://` prefixes. Complete fixed-length and chunked POST/PUT bodies now keep the connection alive; malformed upstream response heads/framing fail closed; a bodyless POST without `Content-Length` still gets HTTP.sys's own 411 (send `Content-Length: 0`). Auto-HTTPS takeover requires an SSL binding covering every derived prefix host. Ctrl+C drains in-flight raw TCP/vhost and HTTP.sys requests for up to 5 s (best-effort; official frp does not drain); a yamux-specific shutdown race remains pending.
 - **Vhost HTTP parity**: `X-Forwarded-For` appends the peer; `X-Forwarded-Host` / `X-Forwarded-Proto` are overwritten with the original Host/scheme; `Forwarded` is removed; `X-Real-IP` is forwarded only if the client sent it (never auto-added). `hostHeaderRewrite` changes `Host` after `X-Forwarded-Host` is captured. `OPTIONS *` returns 200 before routing/auth. 401/407 use realm `Restricted`, match Go's text bodies, and keep the connection alive. Automatic gzip negotiation/decompression follows Go (HEAD/Range do not add `Accept-Encoding`). Response status-line versions are normalized to the request's HTTP version (1.0 or 1.1); CL+TE responses are accepted (TE wins, CL removed), duplicate equal CLs collapse, and 204/304 suppress CL. Round 29 also accepts and normalizes request CL+TE / duplicate equal CL while non-chunked TE returns 501.
 - **Profiling and static assets**: `/debug/pprof/profile` defaults to 30 s. Positive waits are capped at 300 s and Go `int64` Go 1.26 duration overflow ends immediately (raw listeners close with zero bytes; HTTP.sys returns 200 empty); a separate 16-slot long-wait gate returns 503 when full. `profile` uses native sampling on 64-bit Unix x86_64/aarch64 and returns a valid synthetic pprof (200) elsewhere, including Windows. `trace` returns a valid synthetic Go 1.26 execution trace v2 (200; opens in `go tool trace`). `heap` / `allocs` / `goroutine` / `block` / `mutex` / `threadcreate` return valid synthetic pprof. `webServer` pprof is anonymous; `metricsServer` pprof requires its Basic Auth. On both server and client `webServer`, `assetsDir` uses the official layout (`/` → 301 `/static/`, files under `/static/*`), GET-only (HEAD = 405), with traversal/symlink protection; missing paths are 404.
-- **Client admin and CLI**: `GET /api/status` defaults to the official `{proxyType: [...]}` map; NFrp rich state is available at `?format=nfrp`. Browser-shaped writes still require a loopback `Origin` and `X-Nfrp-Client: 1`; non-browser Basic-auth official CLI/SDK clients may omit it. `--api-timeout` accepts Go durations on `status` / `stop` / `reload`. Usage errors exit 1, `--help` / `-v` exit 0; `nfrp-client nathole` prints help and exits 0. The local web server allows 128 concurrent connections with a 10 s whole-request read timeout. The `[store]` file is official frpc JSON (`proxies` + `visitors`, camelCase `localIP` / `localPort`), with `.bak` backups on migration/rewrite; `/api/store/proxies*` and `/api/store/visitors*` are supported.
+- **Client admin and CLI**: `GET /api/status` defaults to the official `{proxyType: [...]}` map; FrpX rich state is available at `?format=nfrp`. Browser-shaped writes still require a loopback `Origin` and `X-Nfrp-Client: 1`; non-browser Basic-auth official CLI/SDK clients may omit it. `--api-timeout` accepts Go durations on `status` / `stop` / `reload`. Usage errors exit 1, `--help` / `-v` exit 0; `nfrp-client nathole` prints help and exits 0. The local web server allows 128 concurrent connections with a 10 s whole-request read timeout. The `[store]` file is official frpc JSON (`proxies` + `visitors`, camelCase `localIP` / `localPort`), with `.bak` backups on migration/rewrite; `/api/store/proxies*` and `/api/store/visitors*` are supported.
 - **Numeric config**: Go `int64` fields accept negatives at parse/verify and preserve upstream runtime semantics (QUIC fields follow the same rule); integral floats such as `7000.0` / `1e3` are accepted, while `7000.5` is rejected. `serverPort` is an `int64`: `-1`, `65536`, etc. pass `verify` and fail at dial time; `0` becomes 7000. `remotePort` stays an early-validated `u16` (`-1` is rejected during parsing/verify). `nfrp-server verify` without `-c` prints “the configuration file is not specified” and exits 0; `verify -c` ignores extra config flags like official.
-- **OIDC**: Windows trust loads both CurrentUser ROOT and LocalMachine ROOT stores; `useSystemCa` reuses the same loader. For OIDC, `trustedCaFile` replaces system roots (official semantics). Official frpc OIDC clients keep their own proxy wire names (no subject prefix); NFrp clients retain the subject namespace. Round 29 adds synchronous JWKS refresh, discovery claim checks and official-frps wire-name fallback (see below).
-- **VirtualNet**: IPv4 and IPv6 are supported (`virtualNet.address = "fd00::2/64"`, `[vnet] subnet = "fd00::/64"`; `network` is the virtual-network name); IPv6 uses low-to-high allocation, gateway `::1`, ICMPv6 echo and Neighbor Discovery (no broadcast). Windows Wintun adapters get unique `nfrp-<pid>-<seq>-<rand>` names. The `virtual_net` visitor plugin is routed by native VirtualNet over `vnet_port`, not an stcp tunnel. NFrp's native VirtualNet control plane is **not wire-compatible with official frp** (same frame format, different control channel); both ends must be NFrp.
+- **OIDC**: Windows trust loads both CurrentUser ROOT and LocalMachine ROOT stores; `useSystemCa` reuses the same loader. For OIDC, `trustedCaFile` replaces system roots (official semantics). Official frpc OIDC clients keep their own proxy wire names (no subject prefix); FrpX clients retain the subject namespace. Round 29 adds synchronous JWKS refresh, discovery claim checks and official-frps wire-name fallback (see below).
+- **VirtualNet**: IPv4 and IPv6 are supported (`virtualNet.address = "fd00::2/64"`, `[vnet] subnet = "fd00::/64"`; `network` is the virtual-network name); IPv6 uses low-to-high allocation, gateway `::1`, ICMPv6 echo and Neighbor Discovery (no broadcast). Windows Wintun adapters get unique `nfrp-<pid>-<seq>-<rand>` names. The `virtual_net` visitor plugin is routed by native VirtualNet over `vnet_port`, not an stcp tunnel. FrpX's native VirtualNet control plane is **not wire-compatible with official frp** (same frame format, different control channel); both ends must be FrpX.
 - **Plugins and transports**: `https2http` / `https2https` offer inbound ALPN `h2` + `http/1.1` by default; `enableHTTP2 = false` limits ALPN to `http/1.1`; SNI/Host mismatch returns 421. `static_file` follows official prefix/GET-only semantics with Range, If-Modified-Since and 404; `http_proxy` is HTTP/1.1 with CONNECT. KCP emits kcp-go's 10+3 Reed-Solomon FEC and uses TLS with the default `tls.enable=true` plus the `0x17` first byte, matching official peers. QUIC with `tls.enable=false` ignores CA/cert/`useSystemCa` options and uses insecure-skip-verify with no client certificate (QUIC remains encrypted).
 
 ## Round 29 parity notes (official frp v0.72.1)
@@ -896,12 +910,12 @@ Round 29 closes the remaining profiler, HTTP parser, admin, plugin, config, OIDC
 - **h2c**: `RST_STREAM` after a 1xx response now cancels the handler; a missing `:authority` falls back to the `Host` header; early 413 responses get a bounded grace period before reset; a Content-Length mismatch resets the residual stream instead of leaking it.
 - **HTTP.sys**: startup only runs `netsh http show sslcert` when HTTPS is possible (about 300 ms saved for pure HTTP); WebSocket/HTTP Upgrade offload preserves raw `Transfer-Encoding` values so non-chunked TE still gets the same Go 501. Early-response handling, POST keep-alive and malformed-upstream validation from Round 28 remain.
 - **Vhost HTTP**: request CL+TE and duplicate equal CL are accepted and normalized (TE wins; equal duplicate CLs collapse); non-unique/non-chunked TE returns 501; malformed chunked bodies return 404. Responses now carry a Go-style `Date`; Content-Type sniffing, HTTP/1.0 response version/framing/keep-alive, gzip edge cases and `Expect: 100-continue` (answered with 100 and forwarded upstream) match Go. Round 28 forwarding/auth/gzip rules remain.
-- **Admin HTTP**: HEAD on API routes is 405; unknown `/api/v2/*` paths return a plain-text 404; Basic Auth uses realm `Restricted`; official `/healthz` is 200 with an empty body (the NFrp `/api/healthz` extension still returns `ok`); the default favicon returns 200; percent-encoded DELETE paths still pass the CSRF check.
+- **Admin HTTP**: HEAD on API routes is 405; unknown `/api/v2/*` paths return a plain-text 404; Basic Auth uses realm `Restricted`; official `/healthz` is 200 with an empty body (the FrpX `/api/healthz` extension still returns `ok`); the default favicon returns 200; percent-encoded DELETE paths still pass the CSRF check.
 - **Client plugins**: `static_file` now matches official `MakeHTTPGzipHandler` quirks (case-sensitive substring `gzip`; 200/301/304/412/206/error behaviour), multi-range, `If-Range`, conditional validators (`If-Match` / `If-None-Match` / date validators; FileServer does not generate ETags), `Date`, and index symlink confinement. `http_proxy` aligns auth (any scheme with valid base64; either username or password non-empty requires auth), CONNECT status/close, gzip negotiation/decompression, Content-Length/buffering and duplicate-Host 400. Bridge SNI/Host 421 uses the absolute-URI authority for any valid scheme (not only `http`) and duplicate `Host` gets Go's 400. SOCKS5 returns REP 5/4 on connect failure and the real BND address/port on success.
 - **Config**: legacy INI `includes` are parsed as INI even without `[common]`, with glob and last-one-wins semantics; TOML includes remain strict TOML. Omitted `localIP` defaults to `127.0.0.1` and omitted/empty `localPort` stays 0. `proxyProtocolVersion` accepts exactly `""` / `"v1"` / `"v2"` (no case folding or trimming) and belongs in `[proxies.transport]` (the legacy proxy-top-level form is still accepted). `allowPorts` follows Go zero-value semantics (`single > 0` wins; reversed ranges / missing end / empty objects allow nothing). `-c ""` equals no config file: `verify` prints not-specified and exits 0, the server runs flags-only, and the client fails on the empty path. Library dependency examples now use `nfrp-common = "0.7"`.
-- **OIDC**: an unknown `kid` or stale JWKS triggers a synchronous singleflight, rate-limited (10 s), 10 s-bounded refresh and one retry; a failed refresh may fall back to older cached keys. Discovery `issuer` must match exactly and `id_token_signing_alg_values_supported` restricts accepted algorithms; missing/null/empty `sub` is a valid bound subject. When an NFrp OIDC client connects to an official frps (no `LoginResp.user` / `_nfrp` echo), proxy wire names fall back to the configured `user` (official frpc semantics); against NFrp frps the OIDC subject namespace remains.
+- **OIDC**: an unknown `kid` or stale JWKS triggers a synchronous singleflight, rate-limited (10 s), 10 s-bounded refresh and one retry; a failed refresh may fall back to older cached keys. Discovery `issuer` must match exactly and `id_token_signing_alg_values_supported` restricts accepted algorithms; missing/null/empty `sub` is a valid bound subject. When an FrpX OIDC client connects to an official frps (no `LoginResp.user` / `_nfrp` echo), proxy wire names fall back to the configured `user` (official frpc semantics); against FrpX frps the OIDC subject namespace remains.
 - **NLink**: `[nlink] features = []` no longer implicitly enables `trace`; with no active capability no preamble is sent. `batch_work_conn` is sent only when both sides negotiate it and is bounded by the server cap (0 disables; client 0 uses the server default). When `knock_secret` is set, the built-in client knocker periodically sends the 33-byte sequence to every explicitly configured TCP `remotePort`; auto-assigned ports are unsupported and the visitor must share the source IP seen by the server. Mixed xtcp/stcp/sudp interop fixes: official frpc's `IP:port` QUIC SNI is tolerated; NatHole signalling streams are gracefully shut down; work connections created during registration retain the p2p route; Windows KCP transient receive errors during punching are tolerated; tcpmux `custom404Page`/404 and CONNECT parsing match official.
-- **VirtualNet**: see [Official-wire VirtualNet](#official-wire-virtualnet-round-29-opt-in). The default remains native `vnet_port`; `virtualNet.mode = "official"` is NFrp-client-only and interoperates with official frp for IPv4 and IPv6.
+- **VirtualNet**: see [Official-wire VirtualNet](#official-wire-virtualnet-round-29-opt-in). The default remains native `vnet_port`; `virtualNet.mode = "official"` is FrpX-client-only and interoperates with official frp for IPv4 and IPv6.
 - **I/O and builds**: Linux `io_uring` remains optional and off by default, and is unreachable with the default `tls_enable=true` + `tcp_mux=true`. Round 29 WSL2 retests showed no gain (21.0 epoll vs 17.9 fixed vs 21.3 splice MiB/s); CI compiles and tests the optional path. `scripts/bench_relay.py --no-tls` reaches bare TCP / io_uring. Windows IOCP remains Tokio/mio readiness, not a project-owned IOCP.
 
 ## Quality assurance
@@ -910,7 +924,7 @@ Round 29 closes the remaining profiler, HTTP parser, admin, plugin, config, OIDC
 ```bash
 cargo fmt --all -- --check                              # formatting
 cargo clippy --workspace --all-targets -- -D warnings   # static analysis, 0 warnings
-cargo test --workspace                                  # 2970 passed / 0 failed / 16 ignored (Windows) / 13 (Linux)
+cargo test --workspace                                  # 2807 passed / 0 failed / 13 ignored (Linux)
 ```
 
 The ignored count differs by platform: Windows has 16 (3 Wintun device tests
@@ -987,29 +1001,29 @@ version".
 
 ## Official-wire VirtualNet (Round 29, opt-in)
 
-NFrp's default VirtualNet remains the native `vnet_port` protocol (both ends NFrp).
+FrpX's default VirtualNet remains the native `vnet_port` protocol (both ends FrpX).
 For official frp v0.72.1 interoperability, set `virtualNet.mode = "official"` on the
-NFrp client(s) and keep the standard upstream `virtual_net` proxy / visitor configuration:
+FrpX client(s) and keep the standard upstream `virtual_net` proxy / visitor configuration:
 
 ```toml
-# NFrp client (frpc.toml) — add this line alongside the usual official-style config
+# FrpX client (frpc.toml) — add this line alongside the usual official-style config
 featureGates = { VirtualNet = true }
 virtualNet.address = "100.86.0.2/24"
 virtualNet.mode = "official"
 ```
 
-In this mode the NFrp client speaks the official STCP `virtual_net` plugin wire
-protocol. The frps is unchanged: either an official frps or an NFrp frps without
+In this mode the FrpX client speaks the official STCP `virtual_net` plugin wire
+protocol. The frps is unchanged: either an official frps or an FrpX frps without
 `vnet_port` relays ordinary STCP connections. Both IPv4 and IPv6 were verified
-against official frpc/frps v0.72.1 (ping + HTTP; NFrp provider with official
-visitor, official provider with NFrp visitor, NFrp↔NFrp, through both server
+against official frpc/frps v0.72.1 (ping + HTTP; FrpX provider with official
+visitor, official provider with FrpX visitor, FrpX↔FrpX, through both server
 implementations, with TLS/yamux defaults and with TLS/mux disabled).
 
-`mode` is an NFrp extension; official frpc v0.72.1 reports
-`json: unknown field "mode"`, so put it only on the NFrp endpoint(s) — official
+`mode` is an FrpX extension; official frpc v0.72.1 reports
+`json: unknown field "mode"`, so put it only on the FrpX endpoint(s) — official
 peers keep the standard upstream config. `official` mode requires an explicit
 `virtualNet.address` and does not use `autoAssign` / `serverPort` / `gateway` /
-`subnet` / `network`; it uses the NFrp client's own TUN (Linux `tun`; Windows
+`subnet` / `network`; it uses the FrpX client's own TUN (Linux `tun`; Windows
 Wintun), while the official v0.72.1 client's TUN is Linux/macOS-only.
 
 All `[virtualNet]` runtime fields (`mode`, `address`, `mtu`, and the native-only
@@ -1034,9 +1048,9 @@ runtime was enabled at startup and can silently keep the old `address` / `mtu`.
   IPv4 and IPv6 are both supported (`virtualNet.address = "fd00::2/64"`,
   `[vnet] subnet = "fd00::/64"`; `network` is the virtual-network name; IPv6 gateway `::1`, ICMPv6 echo and Neighbor Discovery);
   Windows adapters get unique `nfrp-<pid>-<seq>-<rand>` names. By default the `virtual_net`
-  visitor plugin is handled by native VirtualNet over `vnet_port`, not stcp. NFrp's native
+  visitor plugin is handled by native VirtualNet over `vnet_port`, not stcp. FrpX's native
   VirtualNet control plane is **not wire-compatible with official frp** (same frame
-  format, different control channel), so by default both ends must be NFrp; see
+  format, different control channel), so by default both ends must be FrpX; see
   [Official-wire VirtualNet](#official-wire-virtualnet-round-29-opt-in) for the opt-in
   `virtualNet.mode = "official"` interoperability path.
 - Alignment with official frp **v0.72.1** configuration fields (Round 24 snapshot:
@@ -1098,7 +1112,7 @@ runtime was enabled at startup and can silently keep the old `address` / `mtu`.
   > so history is not rewritten; this line is the current state.
 
   > The `udpPacketSize` default **deliberately differs** from upstream: upstream defaults to 1500 while
-  > NFrp has always used 65507 (the UDP protocol ceiling). Switching to 1500 would **silently truncate**
+  > FrpX has always used 65507 (the UDP protocol ceiling). Switching to 1500 would **silently truncate**
   > large UDP datagrams for existing users (the packet arrives, with content missing) — far harder to
   > diagnose than an error. Deployments that want upstream behaviour can set `udpPacketSize = 1500`
   > explicitly.

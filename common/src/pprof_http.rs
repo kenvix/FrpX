@@ -532,7 +532,7 @@ pub async fn reply(scope: PprofScope, req: &http1::Request) -> Option<PprofReply
 }
 
 /// 带取消信号的 [`reply`]：等待型处理器（profile / trace / named delta）在
-/// `cancel` 被触发后立即返回 499，不再占着连接。
+/// 取消时结束采样并返回已采集的数据。
 pub async fn reply_cancellable(
     scope: PprofScope,
     req: &http1::Request,
@@ -563,9 +563,7 @@ pub async fn reply_cancellable(
 /// 用来区分「客户端断开」和「正常无更多数据」，所以 HTTP.sys 路径仍用
 /// [`reply`]（由 [`MAX_PROFILE_WAIT`] 与 [`MAX_CONCURRENT_PPROF_WAITS`] 兜底）。
 ///
-/// 客户端关闭连接后（与 Go 的 request context 取消同口径），取消信号会中止
-/// sleep / CPU 采集等待并回 499；调用方随后写响应失败也无妨，连接任务的
-/// permit 会立即释放。
+/// 对端关闭连接后通知采样任务结束，最多等待一秒以接收结果。
 pub async fn reply_watching_disconnect<S>(
     scope: PprofScope,
     req: &http1::Request,
@@ -835,26 +833,11 @@ async fn profile_reply(req: &http1::Request, cancel: Option<&PprofCancel>) -> Pp
             Err(_) => return busy_reply(),
         }
     };
+    // The worker observes cancellation during sampling. Keep its permit until
+    // the partial report is encoded. The transport bounds disconnect cleanup.
     let cancel_for_task = cancel.cloned();
-    let mut task = tokio::task::spawn_blocking(move || capture_for_duration(wait, cancel_for_task));
-    let joined = match cancel {
-        Some(cancel) => {
-            tokio::select! {
-                joined = &mut task => joined,
-                _ = cancel.cancelled() => {
-                    // 官方在 request context 取消后仍会写回一个更短的 200
-                    // profile（不是 499）。等阻塞采集线程按 50ms 粒度收尾
-                    // （最多 500ms），同时避免 PROFILE_LOCK 仍被占着时释放
-                    // 等待闸门导致下一个 profile 撞 500。
-                    match tokio::time::timeout(Duration::from_millis(500), &mut task).await {
-                        Ok(joined) => joined,
-                        Err(_) => return cancelled_reply(),
-                    }
-                }
-            }
-        }
-        None => task.await,
-    };
+    let joined =
+        tokio::task::spawn_blocking(move || capture_for_duration(wait, cancel_for_task)).await;
     match joined {
         Ok(Ok(body)) => PprofReply::octet(body, Some("profile")),
         Ok(Err(e)) => {
@@ -1437,7 +1420,14 @@ fn windows_working_set_bytes() -> u64 {
 
 /// 进程累计 CPU 时间（user + system，纳秒）。用于没有 perf 采样器的平台合成
 /// CPU profile 的 `cpu/nanoseconds` 样本值；取不到时返回 0。
-#[cfg(unix)]
+#[cfg(all(
+    unix,
+    not(all(
+        feature = "pprof",
+        not(target_os = "android"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))
+))]
 fn process_cpu_nanos() -> u64 {
     // getrusage 精度是微秒级，但足够（CPU profile 的 period 是 10ms）。
     let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
@@ -1589,6 +1579,12 @@ struct SynthSpec {
 /// 没有 perf 采样器的平台（Windows / Android / 32 位等）的 CPU profile：
 /// 一个样本聚合请求时段内的进程 CPU 时间，栈帧是 `nfrp_rust_runtime`。
 /// `comment` 明确写明这是合成/进程级数据，`go tool pprof -top` 会显示它。
+#[cfg(not(all(
+    feature = "pprof",
+    unix,
+    not(target_os = "android"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+)))]
 fn synthesize_cpu_profile(cpu_nanos: u64, seconds: u64) -> Vec<u8> {
     encode_synthetic_profile(SynthSpec {
         types: &[("samples", "count"), ("cpu", "nanoseconds")],

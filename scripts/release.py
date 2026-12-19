@@ -316,7 +316,7 @@ def cmd_keygen(args: argparse.Namespace) -> int:
     seed = os.urandom(32)
     pub = public_key(seed)
     key_file.write_text(
-        "# NFrp 发布签名私钥（Ed25519 seed）—— 不要提交到仓库，不要外传。\n"
+        "# FrpX 发布签名私钥（Ed25519 seed）—— 不要提交到仓库，不要外传。\n"
         + seed.hex()
         + "\n",
         encoding="utf-8",
@@ -327,7 +327,7 @@ def cmd_keygen(args: argparse.Namespace) -> int:
     except OSError:
         pass
     pub_file.write_text(
-        f"# NFrp 发布公钥（Ed25519）—— 随 Release 一起分发，供下载者验签。\n"
+        f"# FrpX 发布公钥（Ed25519）—— 随 Release 一起分发，供下载者验签。\n"
         f"# 指纹（SHA-256/16 字节）: {hashlib.sha256(pub).hexdigest()[:32]}\n"
         + pub.hex()
         + "\n",
@@ -771,7 +771,7 @@ def cmd_checksum(args: argparse.Namespace) -> int:
         )
         # 公钥一并落到产物目录，便于随 Release 分发给下载者
         (out / PUB_NAME).write_text(
-            "# NFrp 发布公钥（Ed25519）\n"
+            "# FrpX 发布公钥（Ed25519）\n"
             f"# 指纹（SHA-256/16 字节）: {hashlib.sha256(pub).hexdigest()[:32]}\n"
             + pub.hex()
             + "\n",
@@ -940,7 +940,7 @@ def verify_signature(sums: Path, sig_file: Path) -> bool:
 
 def main() -> int:
     ap = argparse.ArgumentParser(
-        description="NFrp 发布产物打包与校验",
+        description="FrpX 发布产物打包与校验",
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     sub = ap.add_subparsers(dest="cmd", required=True)

@@ -47,7 +47,11 @@ pub struct PrefixedStream<S> {
 impl<S> PrefixedStream<S> {
     pub fn new(prefix: Vec<u8>, inner: S) -> Self {
         Self {
-            prefix,
+            prefix: if prefix.is_empty() {
+                Vec::new()
+            } else {
+                prefix
+            },
             pos: 0,
             inner,
         }
@@ -89,6 +93,10 @@ impl<S: AsyncRead + Unpin> AsyncRead for PrefixedStream<S> {
             let n = rest.len().min(buf.remaining());
             buf.put_slice(&rest[..n]);
             this.pos += n;
+            if this.pos == this.prefix.len() {
+                this.prefix = Vec::new();
+                this.pos = 0;
+            }
             return Poll::Ready(Ok(()));
         }
         Pin::new(&mut this.inner).poll_read(cx, buf)

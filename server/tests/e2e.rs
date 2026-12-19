@@ -306,7 +306,7 @@ async fn login_with(port: u16, token: &str, user: &str, wire: WireVersion) -> (F
 /// ★ 为什么需要单独一个：`login_with` 传 `Default::default()`（无能力位），
 /// 行为**等价于官方 frpc** —— 服务端走的是"源 IP 一致"那条兼容回退。
 /// 而 A-1 修复的**强制凭证**分支只在客户端声明了能力位时才生效
-/// （NFrp ≥0.5.5 的客户端恒声明，见 `client/src/main.rs`）。
+/// （FrpX ≥0.5.5 的客户端恒声明，见 `client/src/main.rs`）。
 ///
 /// 两条分支都必须被测到：
 /// * 本函数（声明了）⇒ 空凭证**必须被拒**；
@@ -343,7 +343,7 @@ async fn login_declaring_work_conn_cred(port: u16, token: &str, user: &str) -> (
 /// - 客户端 `NewProxy.proxy_name` 发的是**线上全名** `"{user}.{name}"`
 ///   （官方 frpc 的 `wireName` 就是这么算的：`naming.AddUserPrefix(user, name)`）；
 /// - 注册表里的键与 `NewProxyResp.proxy_name` 同样是这个全名；
-/// - NFrp 服务端还额外做了层幂等（收到原始名也会补成全名），
+/// - FrpX 服务端还额外做了层幂等（收到原始名也会补成全名），
 ///   所以本文件里传原始名进来也能跑通；
 /// - 所以 visitor 的 `serverName` 必须自己拼上前缀（`serverUser` 或本机 `user`）。
 async fn register_proxy(conn: &mut FrpConn, proxy: NewProxy) -> NewProxyResp {
@@ -4045,7 +4045,7 @@ async fn v1_udp_large_11kb_proxy_name_sudp_visitor_handshake_relays_frames() {
 // run_id 就能往受害者的空闲连接池里灌自己的连接 ⇒ 完整 MITM）
 // 在 `e2e.rs` 里**一次都没被测过**。而它有两条分支：
 //
-//   * 客户端**声明**了 `workConnCred` 能力（NFrp ≥0.5.5）⇒ 必须带凭证，空也拒；
+//   * 客户端**声明**了 `workConnCred` 能力（FrpX ≥0.5.5）⇒ 必须带凭证，空也拒；
 //   * 客户端**没声明**（官方 frpc）⇒ 退回"源 IP 与控制连接一致"，以保互通。
 //
 // 第二条是**兼容回退**、也是整条防线上最弱的一环 —— 它必须被显式锁住，
@@ -4294,7 +4294,7 @@ async fn work_conn_without_credential_is_rejected() {
     cfg.token = TOKEN.to_string();
     let (port, _registry) = start_server_with_registry(cfg).await;
 
-    // ★ 关键：这个客户端**声明了** workConnCred 能力（等价于 NFrp ≥0.5.5），
+    // ★ 关键：这个客户端**声明了** workConnCred 能力（等价于 FrpX ≥0.5.5），
     //   所以空凭证必须被拒。若用 `login()`（不声明），服务端会退回源 IP 校验，
     //   而本测试里攻击者与受害者都是 127.0.0.1 ⇒ 那条回退会放行。
     let (mut ctrl, run_id) = login_declaring_work_conn_cred(port, TOKEN, "victim").await;

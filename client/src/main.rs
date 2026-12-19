@@ -318,7 +318,7 @@ async fn run_normal(cli: Cli) -> Result<()> {
     }
 
     // 官方 frp 支持、但 nfrp **未实现**的字段：官方 frpc 默认 strict 解析，
-    // 未知字段**直接报错**；NFrp 的 serde 不拒绝未知字段，于是它们被**静默
+    // 未知字段**直接报错**；FrpX 的 serde 不拒绝未知字段，于是它们被**静默
     // 吞掉**。最危险的是 useEncryption / useCompression —— 用户以为加密了，
     // 实际跑的是明文，日志里一个字都没有。这里必须明说，不能留"配了就等于生效"的错觉。
     if !cfg.unsupported_fields.is_empty() {
@@ -333,7 +333,7 @@ async fn run_normal(cli: Cli) -> Result<()> {
     // 线协议：默认 v1，与官方 frpc 的 `transport.wireProtocol` 默认值一致。
     // 樱花这类第三方 frps 分支只认 v1，配成 v2 会连不上（报错通常是"连上就断"）。
     let wire = cfg.protocol.wire_version().ok_or_else(|| {
-        anyhow!("当前版本尚未实现 NFrp 自研协议，请把 protocol 设为 frp-v1（默认）或 frp-v2")
+        anyhow!("当前版本尚未实现 FrpX 自研协议，请把 protocol 设为 frp-v1（默认）或 frp-v2")
     })?;
     if cfg.proxies.is_empty() && cfg.visitors.is_empty() {
         warn!("配置里既没有 [[proxies]] 也没有 [[visitors]]，客户端不会做任何转发");

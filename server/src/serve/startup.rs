@@ -211,6 +211,13 @@ pub async fn serve(cfg: Arc<ServerConfig>, registry: Arc<Registry>) -> Result<()
 /// 这是有意的 —— 审计路径不可写属于"启动时才炸"的那一类，预检就该发现它。
 /// 不想要这个副作用就别开审计，或让 `--check` 指向一个可写的临时路径。
 pub fn preflight(cfg: &ServerConfig) -> Result<()> {
+    if !cfg.nginx_bridge.is_empty() {
+        let dir = std::path::Path::new(&cfg.nginx_bridge);
+        anyhow::ensure!(
+            cfg!(unix) && dir.is_absolute() && dir.is_dir(),
+            "nginxBridge requires an existing absolute directory on Unix"
+        );
+    }
     // 与 `serve_with` 启动路径**同一份**校验，只是不绑端口、不拉 JWKS。
     crate::guard::SecurityContext::from_config(cfg)?;
     // 证书/私钥/CA 能否装载，必须在 --check 阶段就暴露，
@@ -1256,7 +1263,12 @@ where
     // 之前先排空在途请求（startup.rs 末尾主循环返回后调用 drain_and_shutdown）。
     #[cfg(target_os = "windows")]
     let mut http_sys_bounds: Vec<std::sync::Arc<super::http_sys::HttpSysBound>> = Vec::new();
-    if vhost_ports.iter().any(|(port, _)| port.is_some()) || http_sys_wanted {
+    #[cfg(not(unix))]
+    anyhow::ensure!(cfg.nginx_bridge.is_empty(), "nginxBridge requires Unix");
+    if vhost_ports.iter().any(|(port, _)| port.is_some())
+        || http_sys_wanted
+        || !cfg.nginx_bridge.is_empty()
+    {
         let table = Arc::new(VhostTable::default());
         registry.attach_vhosts(table.clone());
 
@@ -1269,6 +1281,17 @@ where
         let http_opts = vhost::VhostOpts::new(vhost::VhostKind::Http, cfg.tcpmux_passthrough)
             .with_timeout(cfg.vhost_http_timeout())
             .with_not_found_page(not_found_page.clone());
+
+        #[cfg(unix)]
+        if !cfg.nginx_bridge.is_empty() {
+            let listener = crate::nginx::bind(&cfg.nginx_bridge, &table)?;
+            tasks.spawn(crate::nginx::run(
+                listener,
+                table.clone(),
+                registry.clone(),
+                http_opts.clone(),
+            ));
+        }
 
         // Windows：优先尝试 HTTP.sys offload；绑定失败 warning 后继续走 raw listener。
         // HTTP.sys 成功接管的端口必须跳过下面的 raw bind，否则会抢同一端口。
@@ -2082,7 +2105,7 @@ fn load_not_found_page(path: &str) -> Option<Arc<Vec<u8>>> {
 pub fn ensure_protocol(cfg: &ServerConfig) -> Result<()> {
     if cfg.protocol.wire_version().is_none() {
         anyhow::bail!(
-            "当前版本服务端尚未实现 NFrp 自研协议，\
+            "当前版本服务端尚未实现 FrpX 自研协议，\
              请把 protocol 设为 frp-v1（默认）或 frp-v2"
         );
     }

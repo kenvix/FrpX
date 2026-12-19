@@ -64,6 +64,7 @@ struct Captured {
     line: String,
     host: String,
     headers: Vec<(String, String)>,
+    #[cfg(windows)]
     body: Vec<u8>,
 }
 
@@ -120,6 +121,7 @@ async fn recording_backend() -> (SocketAddr, Captures) {
                         Ok(n) => buf.extend_from_slice(&tmp[..n]),
                     }
                 }
+                #[cfg(windows)]
                 let body = if content_length > 0 {
                     buf[head_end..(head_end + content_length).min(buf.len())].to_vec()
                 } else {
@@ -139,6 +141,7 @@ async fn recording_backend() -> (SocketAddr, Captures) {
                     line: line.clone(),
                     host,
                     headers,
+                    #[cfg(windows)]
                     body,
                 });
                 if method.eq_ignore_ascii_case("CONNECT") {
@@ -387,6 +390,7 @@ async fn send_raw(port: u16, request: &[u8]) -> String {
 
 /// 读**一条**带 Content-Length 的响应（按 CL 定界，不等 EOF）。HTTP.sys 在
 /// `Connection: content-length, close` 下可能保持连接不关，不能依赖 read_to_end。
+#[cfg(windows)]
 async fn send_raw_one(port: u16, request: &[u8]) -> String {
     let fut = async {
         let mut stream = TcpStream::connect(("127.0.0.1", port))

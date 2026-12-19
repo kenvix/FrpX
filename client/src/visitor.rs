@@ -1111,7 +1111,7 @@ async fn run_inner<U: Into<WireIdentity>>(
     // 官方 v0.72.1 的 `[visitors.plugin] type = "virtual_net"`：
     // 它不像普通 stcp visitor 那样在本地监听端口、再为每个连接向 `serverName`
     // 建工作连接；而是把发往 `destinationIP` 的三层流量交给 VirtualNet 控制器。
-    // NFrp 的原生 VirtualNet 已经由 `client/src/vnet.rs` 在进程级跑 TUN ↔
+    // FrpX 的原生 VirtualNet 已经由 `client/src/vnet.rs` 在进程级跑 TUN ↔
     // `vnet_port`，所以这里**不再**当普通 stcp visitor 静默跳过，而是明确分派。
     if cfg.is_virtual_net_plugin() {
         #[cfg(feature = "vnet")]

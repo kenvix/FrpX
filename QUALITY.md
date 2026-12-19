@@ -1,120 +1,30 @@
-# 质量保障与安全门
+# FrpX 质量与测试
 
-> 这份文件收纳 README 里放不下的质量细节。README 只留一句话概述 + 指向这里。
->
-> 对应版本：**v0.7.11** · 最后核对：2026-12-19
+## 一、构建与测试
 
----
+在工作区根目录运行以下命令。
 
-## 一、本地三道门
-
-提交前依次跑：
-
-```bash
-cargo fmt --all -- --check                 # 格式
-cargo clippy --workspace --all-targets -- -D warnings   # 静态检查，当前 0 告警
-cargo test --workspace                     # 2970 个测试通过
+```text
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
 ```
 
-三项全绿才算过。CI 上跑的是同一组命令，参数一致，不存在"本地过了 CI 不过"。
+## 二、Linux 测试分布
 
----
-
-## 二、测试分布（v0.7.11，Round 32 实测）
-
-`cargo test --workspace` 实测输出：
+FrpX v1.1.0 使用默认功能集。其他操作系统还会运行各自的平台专用测试。
 
 | 目标 | 通过 | 忽略 |
 |---|---|---|
-| `nfrp-client` 单元测试 | 536 |  |
-| `nfrp-client` 开机自启端到端（真进程） | 2 |  |
-| `nfrp-client` 管理 API/资产/stop 契约 | 3 |  |
-| `nfrp-client` HTTP Upgrade 传输端到端 | 1 |  |
-| `nfrp-client` KCP 默认 TLS 互操作 | 3 |  |
-| `nfrp-client` NatHoleSid SNI 容忍 | 1 |  |
-| `nfrp-client` 官方 frps WebSocket 互操作 | 1 |  |
-| `nfrp-client` OIDC tokenSource | 4 |  |
-| `nfrp-client` proxyURL 环境变量回落 | 1 |  |
-| `nfrp-client` reload 证书刷新端到端 | 1 |  |
-| `nfrp-client` 官方 store 兼容互操作 | 1 |  |
-| `nfrp-client` tokenSource exec 大管道排空 | 2 |  |
-| `nfrp-client` verify 官方配置校验 | 2 |  |
-| `nfrp-client` Windows 调试栈溢出端到端 | 1 |  |
-| `nfrp-client` verify tokenSource/TokenSourceExec | 4 |  |
-| `nfrp-client` WebSocket→TLS 顺序官方互操作 | 2 |  |
-| `nfrp-client` Windows 服务 CLI | 18 |  |
-| `nfrp-client` 网络启动失败重试（真进程） | 9 |  |
-| `nfrp-common` 单元测试（lib） | 1110 | 5（3 Wintun 真机 + 2 手动微基准） |
-| `nfrp-common` strict CLI 配置校验 | 7 |  |
-| `nfrp-common` 整数型浮点配置 | 7 |  |
-| `nfrp-common` serverPort 越界/负值配置 | 3 |  |
-| `nfrp-common` 配置面 Round 29 回归 | 4 |  |
-| `nfrp-common` 配置面 Round 30 回归 | 8 |  |
-| `nfrp-common` HTTP relay 分配回归 | 1 |  |
-| `nfrp-common` HTTP Upgrade 配置/握手 | 9 |  |
-| `nfrp-common` kcp-go FEC 编解码 golden | 8 |  |
-| `nfrp-common` 默认 relay 分配回归 | 1 |  |
-| `nfrp-common` OIDC 空 sub 身份 | 5 |  |
-| `nfrp-common` 集成测试（OIDC） | 14 |  |
-| `nfrp-common` OIDC JWKS 轮换/同步刷新 | 14 |  |
-| `nfrp-common` OIDC 空 sub 身份回显 | 6 |  |
-| `nfrp-common` OIDC 信任库 parity | 5 |  |
-| `nfrp-common` 线协议 golden（字节字面量） | 5 |  |
-| `nfrp-common` 属性测试（proptest） | 6 |  |
-| `nfrp-common` QUIC P-521 | 1 |  |
-| `nfrp-common` QUIC transport 选项 | 4 |  |
-| `nfrp-common` TLS P-521 | 5 |  |
-| `nfrp-common` scoped IPv6 TLS | 1 |  |
-| `nfrp-common` QUIC `tls.enable=false` 选项 | 2 |  |
-| `nfrp-common` 负 keepalive 配置 | 3 |  |
-| `nfrp-common` VNet frame cursor | 1 |  |
-| `nfrp-common` Round 25 流截断区回归 | 3 |  |
-| `nfrp-common` raw relay TLS tail flush | 2 |  |
-| `nfrp-common` VirtualNet IPv6 配置 | 7 |  |
-| `nfrp-common` Windows 服务/ACL 核心 | 26 |  |
-| `nfrp-server` 单元测试（lib） | 867 | 1（手动微基准） |
-| `nfrp-server` 单元测试（bin） | 55 |  |
-| `nfrp-server` Round 28 admin API 字段/时间/编码 | 1 |  |
-| `nfrp-server` CLI 退出码/持久参数 | 4 |  |
-| `nfrp-server` tokenSource 检查 | 3 |  |
-| `nfrp-server` 端到端集成测试（含 HTTP.sys 用例） | 68 |  |
-| `nfrp-server` webServer/metricsServer HTTP.sys offload | 7 |  |
-| `nfrp-server` HTTP.sys 优雅 drain | 2 |  |
-| `nfrp-server` HTTP Upgrade 传输端到端 | 2 |  |
-| `nfrp-server` HTTP.sys FFI 真实队列/101/URL 绑定 | 9 |  |
-| `nfrp-server` KCP TLS 顺序与明文回退 | 3 |  |
-| `nfrp-server` metricsServer Host 闸门 | 2 |  |
-| `nfrp-server` 访客长名拒绝 | 4 |  |
-| `nfrp-server` NLink 端到端 | 24 |  |
-| `nfrp-server` QUIC 握手超时 | 1 |  |
-| `nfrp-server` QUIC 并发流上限 | 2 |  |
-| `nfrp-server` pprof/assetsDir 契约矩阵 | 1 |  |
-| `nfrp-server` raw relay TLS tail flush 端到端 | 4 |  |
-| `nfrp-server` 热重载需重启字段回归 | 4 |  |
-| `nfrp-server` 热重载 CLI token 回归 | 5 |  |
-| `nfrp-server` 热重载 tokenSource 回归 | 4 |  |
-| `nfrp-server` 优雅关闭在途连接 drain | 5 |  |
-| `nfrp-server` vhost absolute-form parity | 10 |  |
-| `nfrp-server` WebSocket→TLS 顺序 | 2 |  |
-| `nfrp-server` Windows 服务 CLI | 18 |  |
-| `nfrp-server` Windows 服务暂停门闩 | 1 |  |
-| 文档测试（common） | 2 | 5 |
-| 文档测试（server） | 0 | 5 |
-| **合计** | **2970** | **16**（Windows）/ **13**（Linux） |
+| 客户端单元测试 | 532 | 0 |
+| 公共库单元测试 | 1085 | 2 |
+| 服务端库单元测试 | 846 | 1 |
+| 服务端命令行单元测试 | 49 | 0 |
+| 集成测试 | 293 | 0 |
+| 文档示例 | 2 | 10 |
+| **合计** | **2807** | **13** |
 
 <!-- test-ignored: windows=16 linux=13 -->
-
-**关于 ignored 数**：Windows 的 16 条 = 3 条**需要管理员权限与 `wintun.dll`** 的
-Wintun 设备测试（所在模块是 `#![cfg(target_os = "windows")]`，Linux 根本不编译）
-+ 3 条手动微基准（`server` 的 `bench_vhost_lookup`，`--release --ignored --nocapture`；
-  `common` 的 `微基准_批量拆帧_游标与_take_frame` 与 `微基准_定长中继_scratch_与_take`）
-+ 10 条文档示例里明确标注 `ignore` 的代码块；Linux 只有后两类共 13 条（不是失败/
-被跳过的问题测试）。Wintun 真机测试在有权限的环境里可以用 `cargo test -- --ignored`
-单独跑。
-
-**数字对不上时以 `cargo test` 输出为准** —— 这张表是人手抄的，会漂移。
-
----
 
 ## 三、测试覆盖了什么
 

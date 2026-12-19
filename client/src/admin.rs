@@ -18,7 +18,7 @@ use crate::cli::{AdminArgs, ReloadArgs, VerifyArgs};
 ///
 /// 等价原版 `frpc verify -c <配置>`：官方默认 strict 解析、有问题就非 0 退出，
 /// 启动器据此判断"这份配置能不能用"。这里把 `unsupported_fields` 一并报出来 ——
-/// 官方 frpc 对未知字段会**直接报错**，NFrp 只是忽略，得让用户知道差在哪。
+/// 官方 frpc 对未知字段会**直接报错**，FrpX 只是忽略，得让用户知道差在哪。
 ///
 /// **必须跑完整启动校验，不能只解析配置**。
 ///
@@ -159,7 +159,7 @@ pub(crate) fn cmd_verify(
             }
             if !cfg.unsupported_fields.is_empty() {
                 println!(
-                    "  警告：{} 项是官方 frp 支持、但 NFrp 未实现的字段（已忽略）：{}",
+                    "  警告：{} 项是官方 frp 支持、但 FrpX 未实现的字段（已忽略）：{}",
                     cfg.unsupported_fields.len(),
                     cfg.unsupported_fields.join(", ")
                 );

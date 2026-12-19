@@ -1,5 +1,5 @@
 #!/bin/sh
-# NFrp OpenWrt 安装器（POSIX sh 只用 busybox 自带命令）
+# FrpX OpenWrt 安装器（POSIX sh 只用 busybox 自带命令）
 #
 # 用法：
 #   sh install-openwrt.sh /path/to/dist/release

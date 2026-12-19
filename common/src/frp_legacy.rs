@@ -12,7 +12,7 @@
 //!   报告 0.52+ 才给 TOML；
 //! * 存量用户的机器上到处都是 `frpc.ini`。
 //!
-//! NFrp 之前只认 TOML，于是 Sakura 那条路会直接死在解析阶段，报错还
+//! FrpX 之前只认 TOML，于是 Sakura 那条路会直接死在解析阶段，报错还
 //! 完全看不出原因：
 //!
 //! ```text
@@ -41,16 +41,16 @@
 //! | `util.ParseRangeNumbers` | [`parse_range_numbers`] |
 //! | `legacy/conversion.go: Convert_*_To_v1` | 全部键名映射（见下） |
 //!
-//! 中间产物是一棵 **NFrp 原生键名**的 [`toml::Value`] 值树，再交给
+//! 中间产物是一棵 **FrpX 原生键名**的 [`toml::Value`] 值树，再交给
 //! `config::ClientConfig` 反序列化 —— 这样 INI 与 TOML 两条路最终汇进同一个结构体，
 //! 不会出现"两条路行为不一致"的漂移。
 //!
-//! # 几处**必须显式写默认值**的地方（照抄 frp 的默认值，别跟着 NFrp 走）
+//! # 几处**必须显式写默认值**的地方（照抄 frp 的默认值，别跟着 FrpX 走）
 //!
 //! frp 的 legacy 路径是「先用 [`GetDefaultClientConf`] 填默认值，再把 INI 覆盖上去」，
-//! 而 NFrp 自己的默认值有几处和它**不一致甚至相反**：
+//! 而 FrpX 自己的默认值有几处和它**不一致甚至相反**：
 //!
-//! | 配置项 | frp legacy 默认 | NFrp 自身默认 | 处理 |
+//! | 配置项 | frp legacy 默认 | FrpX 自身默认 | 处理 |
 //! |---|---|---|---|
 //! | `tls_enable` | **true**（v0.50 起） | false | 缺省时显式补 true |
 //! | `disable_custom_tls_first_byte` | **true** | `tls_custom_first_byte = true`（语义相反） | 缺省时显式补 `!true` |
@@ -481,7 +481,7 @@ fn put_bool(out: &mut toml::Table, sec: &IniSection, ini_key: &str, native: &str
     Ok(())
 }
 
-/// 取布尔键，缺省时用 `default` —— 给"frp 默认值与 NFrp 不同"的几项用。
+/// 取布尔键，缺省时用 `default` —— 给"frp 默认值与 FrpX 不同"的几项用。
 fn bool_or(sec: &IniSection, ini_key: &str, default: bool) -> Result<bool> {
     match sec.non_empty(ini_key) {
         Some(raw) => {
@@ -532,17 +532,17 @@ fn join_host_port(host: &str, port: i64) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// [common] → NFrp 原生顶层配置
+// [common] → FrpX 原生顶层配置
 // ---------------------------------------------------------------------------
 
-/// 把 `[common]` 段搬成 NFrp 原生的客户端顶层键。
+/// 把 `[common]` 段搬成 FrpX 原生的客户端顶层键。
 ///
 /// 对应 `legacy.ClientCommonConf` + `Convert_ClientCommonConf_To_v1`，**只搬
-/// NFrp 真正有对应字段的部分**；剩下的（`admin_*` 面板、`quic_*` 之类）按
+/// FrpX 真正有对应字段的部分**；剩下的（`admin_*` 面板、`quic_*` 之类）按
 /// frp 的 `strict=false` 语义忽略。`start` 现已映射到 `ClientConfig.start`
 /// （`parse_client_rendered` 会按它过滤代理 / 访客），`includes` 也已支持。
 ///
-/// 专门说明两个**不能照搬 NFrp 默认值**的项，理由见模块文档。
+/// 专门说明两个**不能照搬 FrpX 默认值**的项，理由见模块文档。
 fn common_section_to_table(sec: &IniSection, out: &mut toml::Table) -> Result<()> {
     put_str(out, sec, "server_addr", "server_addr");
     put_int(out, sec, "server_port", "server_port")?;
@@ -649,15 +649,15 @@ fn common_section_to_table(sec: &IniSection, out: &mut toml::Table) -> Result<()
     put_str(out, sec, "tls_server_name", "tls_server_name");
 
     // 传输协议：INI 里叫 `protocol`（tcp / kcp / quic / websocket / wss），
-    // NFrp 叫 `transport_protocol`（只实现了 tcp / quic）。
+    // FrpX 叫 `transport_protocol`（只实现了 tcp / quic）。
     put_str(out, sec, "protocol", "transport_protocol");
 
-    // frp legacy 的 `tls_enable` 默认 **true**（v0.50 起），NFrp 自身默认 false。
+    // frp legacy 的 `tls_enable` 默认 **true**（v0.50 起），FrpX 自身默认 false。
     //   缺省时必须显式补 true，否则樱花那种不写 tls_enable 的配置会变成明文握手。
     let tls_enable = bool_or(sec, "tls_enable", true)?;
     out.insert("tls_enable".to_string(), Value::Boolean(tls_enable));
 
-    // `disable_custom_tls_first_byte` 默认 true，而 NFrp 的
+    // `disable_custom_tls_first_byte` 默认 true，而 FrpX 的
     //   `tls_custom_first_byte` **语义相反**，所以取反后写。
     let disable_first_byte = bool_or(sec, "disable_custom_tls_first_byte", true)?;
     out.insert(
@@ -683,7 +683,7 @@ fn common_section_to_table(sec: &IniSection, out: &mut toml::Table) -> Result<()
 }
 
 // ---------------------------------------------------------------------------
-// 代理段 → NFrp 原生 [[proxies]]
+// 代理段 → FrpX 原生 [[proxies]]
 // ---------------------------------------------------------------------------
 
 /// 官方 `legacy.proxyConfTypeMap` 里承认的代理类型。
@@ -691,17 +691,17 @@ const LEGACY_PROXY_TYPES: &[&str] = &[
     "tcp", "udp", "tcpmux", "http", "https", "stcp", "xtcp", "sudp",
 ];
 
-/// 把一条代理段搬成 NFrp 原生的 `[[proxies]]` 记录。
+/// 把一条代理段搬成 FrpX 原生的 `[[proxies]]` 记录。
 ///
 /// 对应 `legacy.NewProxyConfFromIni` + `BaseProxyConf.decorate` +
 /// `Convert_ProxyConf_To_v1`。要点：
 ///
 /// * 段名就是代理名（`decorate` 里的 `cfg.ProxyName = name`）；
-/// * `type` 缺省是 **tcp**（不是 NFrp 的"必填"）；
+/// * `type` 缺省是 **tcp**（不是 FrpX 的"必填"）；
 /// * `local_ip` + `local_port` 两段 → `local_addr = "ip:port"`；
 ///   `local_ip` 缺省补 `127.0.0.1`（对齐 v1 的 `Complete()`）；
 /// * `meta_xxx` → 代理级 `metas`（进 `NewProxy.metas`，**不是**登录 metas）；
-/// * `plugin_xxx` → NFrp 的 `plugin_*` 平铺字段。
+/// * `plugin_xxx` → FrpX 的 `plugin_*` 平铺字段。
 fn proxy_section_to_table(sec: &IniSection) -> Result<toml::Table> {
     let mut t = toml::Table::new();
 
@@ -763,7 +763,7 @@ fn proxy_section_to_table(sec: &IniSection) -> Result<toml::Table> {
     // 数据面加密 / 压缩 / PROXY protocol（官方 `Convert_ProxyConf_To_v1_Base`
     // 的 `out.Transport.UseEncryption / UseCompression / ProxyProtocolVersion`）。
     //
-    // NFrp 的 `ProxyConfig` 把 `use_encryption` / `use_compression` 存在代理顶层
+    // FrpX 的 `ProxyConfig` 把 `use_encryption` / `use_compression` 存在代理顶层
     // （官方 TOML 的 `[proxies.transport]` 由 `frp_config` 归一化搬到这里），
     // 所以 INI 转换产物必须写顶层：若照抄官方嵌套 `transport`，这两个键会被
     // serde 当成未知字段静默丢掉。`proxyProtocolVersion` 则按官方放进 transport。
@@ -816,7 +816,7 @@ fn proxy_section_to_table(sec: &IniSection) -> Result<toml::Table> {
     }
 
     // 插件：`plugin = socks5` + `plugin_xxx` 参数。
-    // NFrp 的插件字段是平铺的，所以要把 frp 那套按插件不同的参数名
+    // FrpX 的插件字段是平铺的，所以要把 frp 那套按插件不同的参数名
     // （socks5 用 plugin_user / http_proxy 用 plugin_http_user）归一到同一组字段。
     put_str(&mut t, sec, "plugin", "plugin");
     if let Some(v) = sec.non_empty("plugin_local_path") {
@@ -885,7 +885,7 @@ fn proxy_section_to_table(sec: &IniSection) -> Result<toml::Table> {
 }
 
 // ---------------------------------------------------------------------------
-// 访客段 → NFrp 原生 [[visitors]]
+// 访客段 → FrpX 原生 [[visitors]]
 // ---------------------------------------------------------------------------
 
 /// 官方 `legacy.visitorConfTypeMap` 里承认的访客类型。
@@ -1062,7 +1062,7 @@ fn expand_range_sections(ini: &Ini) -> Result<Vec<IniSection>> {
 // 入口：INI 文本 → 原生值树
 // ---------------------------------------------------------------------------
 
-/// 一份 legacy INI 客户端配置 → NFrp 原生键名的 [`toml::Value`]。
+/// 一份 legacy INI 客户端配置 → FrpX 原生键名的 [`toml::Value`]。
 ///
 /// 对应 `legacy.ParseClientConfig` → `Convert_*_To_v1` 的整条链路。
 pub fn legacy_client_to_value(text: &str) -> Result<Value> {
@@ -1126,10 +1126,10 @@ pub fn legacy_client_to_value(text: &str) -> Result<Value> {
     Ok(Value::Table(root))
 }
 
-/// 一份 legacy INI 服务端配置 → NFrp 原生键名的 [`toml::Value`]。
+/// 一份 legacy INI 服务端配置 → FrpX 原生键名的 [`toml::Value`]。
 ///
 /// 对应 `legacy.ServerCommonConf` + `Convert_ServerCommonConf_To_v1`。
-/// 同样只搬 NFrp 有对应字段的部分；`[plugin.<name>]` 段按官方
+/// 同样只搬 FrpX 有对应字段的部分；`[plugin.<name>]` 段按官方
 /// `UnmarshalServerConfFromIni` 转成 `httpPlugins`。
 pub fn legacy_server_to_value(text: &str) -> Result<Value> {
     let ini = parse_ini(text)
@@ -1214,7 +1214,7 @@ pub fn legacy_server_to_value(text: &str) -> Result<Value> {
         "tcp_mux_keepalive_interval",
     )?;
     put_int(out, common, "tcp_keepalive", "tcp_keepalive")?;
-    // frp 的 `tls_only`（强制客户端走 TLS）对应 NFrp 的 `tls_force`
+    // frp 的 `tls_only`（强制客户端走 TLS）对应 FrpX 的 `tls_force`
     put_bool(out, common, "tls_only", "tls_force")?;
 
     // ---- 虚拟主机 ----
@@ -1257,7 +1257,7 @@ pub fn legacy_server_to_value(text: &str) -> Result<Value> {
     }
     put_int(out, common, "max_ports_per_client", "max_ports_per_client")?;
     // 登录时间戳允许偏差：文档与 `check_freshness` 的报错文案写 camelCase
-    // `maxClockSkewSecs`，NFrp 原生是 `max_clock_skew_secs`。legacy INI 的
+    // `maxClockSkewSecs`，FrpX 原生是 `max_clock_skew_secs`。legacy INI 的
     // 键名会折成小写，所以 camelCase 按 `maxclockskewsecs` 查。此前这里没有
     // 映射：两种写法都被静默丢弃，运维照着报错改 INI 也不生效。
     put_int_any(
@@ -1280,7 +1280,7 @@ pub fn legacy_server_to_value(text: &str) -> Result<Value> {
     // `disable_log_color` → `log.disablePrintColor`（`conversion.go:135`）。
     put_bool(out, common, "disable_log_color", "disable_print_color")?;
 
-    // 内置面板：frp 叫 dashboard_*，NFrp 也叫 dashboard_*
+    // 内置面板：frp 叫 dashboard_*，FrpX 也叫 dashboard_*
     put_int(out, common, "dashboard_port", "dashboard_port")?;
     put_str(out, common, "dashboard_user", "dashboard_user");
     put_str(out, common, "dashboard_pwd", "dashboard_pwd");
@@ -1357,7 +1357,7 @@ pub fn legacy_server_to_value(text: &str) -> Result<Value> {
     }
 
     // 传输协议：INI 里没有 `protocol`，但老配置有 `kcp_bind_port` / `quic_bind_port`
-    // 这类"用端口开协议"的写法。NFrp 只实现了 tcp/quic，这里只在
+    // 这类"用端口开协议"的写法。FrpX 只实现了 tcp/quic，这里只在
     // 明确开了 quic 端口时映射，其余保持默认。
     Ok(Value::Table(root))
 }
@@ -1759,13 +1759,13 @@ custom_domains = "a.example.com, b.example.com"
     }
 
     /// 关键默认值：INI 不写 `tls_enable` 时，官方 frpc 是**开 TLS** 的
-    /// （v0.50 起默认 true），而 NFrp 自身默认 false。
+    /// （v0.50 起默认 true），而 FrpX 自身默认 false。
     /// 不显式补这一项，樱花这种配置就会明文握手、被服务端拒掉。
     #[test]
     fn ini_缺省_tls_enable_时按官方默认开_tls() {
         let cfg = parse_client(SAKURA_INI).unwrap();
         assert!(cfg.tls_enable, "legacy ini 缺省 tls_enable = true");
-        // NFrp 的 `tls_custom_first_byte` 与 frp 的 `disable_custom_tls_first_byte` 相反；
+        // FrpX 的 `tls_custom_first_byte` 与 frp 的 `disable_custom_tls_first_byte` 相反；
         // frp 默认 disable=true → 我们应为 false
         assert!(
             !cfg.tls_custom_first_byte,
@@ -1822,7 +1822,7 @@ meta_role = proxy-role
         assert!(!cfg.proxies[0].metas.contains_key("token"));
     }
 
-    /// 插件：`plugin_*` 前缀参数要归一到 NFrp 的平铺字段；
+    /// 插件：`plugin_*` 前缀参数要归一到 FrpX 的平铺字段；
     /// socks5 用 `plugin_user`、http_proxy/static_file 用 `plugin_http_user`。
     #[test]
     fn ini_的插件参数要归一化() {
@@ -2479,7 +2479,7 @@ remote_port = 6000,7000,8000
         assert!(cfg.proxies.is_empty(), "DEFAULT 段不该产出代理");
     }
 
-    /// NFrp 原生 TOML 完全不受影响（两条入口各走各的）
+    /// FrpX 原生 TOML 完全不受影响（两条入口各走各的）
     #[test]
     fn 原生_toml_仍走_toml_路径() {
         let cfg = parse_client_toml(

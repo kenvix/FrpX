@@ -1,5 +1,5 @@
 /* ===========================================================================
-   NFrp Docs · i18n strings
+   FrpX Docs · i18n strings
    ---------------------------------------------------------------------------
    Covers the static shell in index.html (marked with data-i18n) plus the
    page titles used by the pager. Page bodies live in pages.zh.js / pages.en.js.
@@ -10,7 +10,7 @@
 const I18N = {
   zh: {
     /* ---- document ---- */
-    '_title': 'NFrp Docs · Rust 实现的内网穿透工具',
+    '_title': 'FrpX Docs · Rust 实现的内网穿透工具',
     '_htmlLang': 'zh-CN',
 
     /* ---- sidebar groups ---- */
@@ -46,13 +46,13 @@ const I18N = {
     't-nlink': 'NLink v1 协议',
 
     /* ---- home hero ---- */
-    'hero-badge': 'v0.7.11 · 与 frp 0.72.1 实测互通',
+    'hero-badge': 'v1.1.0 · 与 frp 0.72.1 实测互通',
     'hero-title-1': '把内网服务',
     'hero-title-2': '安全地',
     'hero-title-3': '带到公网',
-    'hero-lead': 'NFrp 是 fatedier/frp 的 Rust 重实现，完整兼容官方线协议 v1 与 v2。官方 frpc 与 frps 无需修改任何配置即可连接，而空载服务端常驻内存只有几兆字节。',
+    'hero-lead': 'FrpX 是用 Rust 编写的反向代理工具，支持 frp v1 和 v2 协议。客户端从内网主动连接服务端，将外部请求转发到本地应用。',
     'btn-quickstart': '快速开始',
-    'btn-protocol': '线协议',
+    'btn-protocol': '通信协议',
     'btn-download': '下载',
 
     /* ---- stats ---- */
@@ -62,19 +62,19 @@ const I18N = {
     'stat-proxies': '代理类型',
 
     /* ---- why ---- */
-    'h-why': '为什么用它',
-    'why1-t': '零配置互通',
-    'why1-d': '与官方 frps / frpc 0.72.1 实测互通。默认走 v1，与服务端默认值一致，官方客户端不用改一个字段就能连上。',
-    'why2-t': '内存占用约为官方 frps 的 1/2~1/5',
-    'why2-d': 'Round-11 WSL2 实测（32 逻辑 CPU）：空载 3.5 MB（3,528 KiB）；接入客户端与 100 条隧道 7.4~11.5 MiB。同机官方 frps 0.72.1 为 17.6 MB / 21.2~24.3 MiB。数值随主机与负载变化。',
-    'why3-t': '按安全产品的标准做',
-    'why3-d': '十七轮安全审计（截至 v0.6.6），每项历史修复都带回归测试与退回验证。ACL 覆盖全部数据面入口。',
-    'why4-t': '八种代理类型齐全',
-    'why4-d': 'tcp / udp / http / https / tcpmux / stcp / sudp / xtcp，与官方清单完全一致，含 UDP 打洞直连。',
-    'why5-t': '也能当库用',
-    'why5-d': 'nfrp-common 已发布到 crates.io。只想要协议解析、配置读写、加密实现时，不必跑整个穿透服务。',
-    'why6-t': '五种传输层',
-    'why6-d': 'TCP、KCP、QUIC、WebSocket、HTTP Upgrade，外加 TLS 封装。弱网可以用 KCP，过 HTTP 代理可以用 WebSocket；HTTP Upgrade 为 NFrp 专属。raw vhost 监听器还接受明文 HTTP/2（h2c）；Windows 默认的 HTTP.sys 仅支持 TLS 上的 HTTP/2，需关闭 HTTP.sys 或改用 raw 端口。',
+    'h-why': '主要功能',
+    'why1-t': '与官方 frp 互通',
+    'why1-d': '默认使用 frp v1 协议。与官方客户端或服务端混用时，请核对端口、认证方式和传输配置。',
+    'why2-t': '内存占用',
+    'why2-d': '在配有 32 个逻辑处理器的 WSL2 环境中，服务端空闲时占用约 3.5 MiB 内存。接入一个客户端并建立 100 条隧道后，内存占用约为 7.4 至 11.5 MiB。',
+    'why3-t': 'IP 访问控制',
+    'why3-d': '服务端可按 IP 地址或网段限制访问，也可只读查询 Nginx HoneyPot 的共享封禁表。',
+    'why4-t': '八种代理类型',
+    'why4-d': '支持 TCP、UDP、HTTP、HTTPS、TCPMUX、STCP、SUDP 和 XTCP。',
+    'why5-t': 'Rust 公共库',
+    'why5-d': 'Rust 应用可以直接使用 nfrp-common 解析协议消息、读取配置和处理加密数据。',
+    'why6-t': '传输方式',
+    'why6-d': '可选择 TCP、KCP、QUIC、WebSocket 或 HTTP Upgrade。使用 HTTP Upgrade 时，两端均需运行 FrpX。',
 
     /* ---- how to read ---- */
     'h-howto': '这份文档怎么读',
@@ -112,19 +112,19 @@ const I18N = {
     'inst-h3': '方式三：从源码构建',
     'inst-h4': '验证安装',
     'inst-v-t': '-v 为什么输出 0.72.1',
-    'inst-v-d': '这是刻意的。很多管理面板会读 -v 判断对端版本，输出成 0.72.1 才会被当成正常的 frp 对待。要看 NFrp 自己的版本用 -V。',
+    'inst-v-d': '使用 -v 查看兼容的 frp 版本，使用 -V 查看 FrpX 版本。',
 
     /* ---- quick start ---- */
     'qs-title': '快速开始',
     'qs-lead': '两分钟跑通一条隧道：把内网的 SSH 服务暴露到公网。',
     'qs-h1': '第一步：在公网服务器上启动 frps',
-    'qs-warn-t': '一定要配 auth.token',
-    'qs-warn-d': '不配 token 又绑在对外地址上，服务端会拒绝启动，因为那等于对外开放一个无认证的穿透节点。这是刻意的。',
+    'qs-warn-t': '设置认证令牌',
+    'qs-warn-d': '在两端填写相同的随机令牌，并限制配置文件的读取权限。',
     'qs-h2': '第二步：在内网机器上启动 frpc',
-    'qs-h3': '第三步：连',
-    'qs-p3': '流量路径是：你的终端，服务器 6000 端口，加密隧道，内网机器的 22 端口。',
+    'qs-h3': '第三步：验证连接',
+    'qs-p3': '服务器接收发往端口 6000 的连接，再通过隧道转发到内网主机的端口 22。',
     'qs-h4': '如果用的是官方 frpc',
-    'qs-p4': '什么都不用改。NFrp 的 frps 默认走 v1，与官方默认值一致，官方 frpc 直接连就行：',
+    'qs-p4': '使用官方 frpc 时，请在客户端配置相同的服务端地址、端口和认证令牌。',
     'qs-h5': '下一步',
     'qs-next1': '要按域名访问 HTTP 服务，看',
     'qs-next2': '要做点对点直连（不经服务端），看',
@@ -161,7 +161,7 @@ const I18N = {
   },
 
   en: {
-    '_title': 'NFrp Docs · A Rust NAT traversal tool',
+    '_title': 'FrpX Docs · A Rust NAT traversal tool',
     '_htmlLang': 'en',
 
     'grp-start': 'Getting started',
@@ -194,11 +194,11 @@ const I18N = {
     'nav-nlink': 'NLink v1 Protocol',
     't-nlink': 'NLink v1 Protocol',
 
-    'hero-badge': 'v0.7.11 · verified against frp 0.72.1',
+    'hero-badge': 'v1.1.0 · verified against frp 0.72.1',
     'hero-title-1': 'Bring internal services ',
     'hero-title-2': 'to the public',
     'hero-title-3': ' safely',
-    'hero-lead': 'NFrp is a Rust reimplementation of fatedier/frp, fully compatible with the official wire protocol v1 and v2. The official frpc and frps connect to it without a single configuration change, while a bare server idles at a few megabytes of memory.',
+    'hero-lead': 'FrpX is a Rust reimplementation of fatedier/frp, fully compatible with the official wire protocol v1 and v2. The official frpc and frps connect to it without a single configuration change, while a bare server idles at a few megabytes of memory.',
     'btn-quickstart': 'Quick start',
     'btn-protocol': 'Wire protocol',
     'btn-download': 'Download',
@@ -220,7 +220,7 @@ const I18N = {
     'why5-t': 'Usable as a library',
     'why5-d': 'nfrp-common is published on crates.io. When you only need protocol parsing, config handling or the crypto, you do not have to run the tunnel service.',
     'why6-t': 'Five transports',
-    'why6-d': 'TCP, KCP, QUIC, WebSocket and HTTP Upgrade, plus an optional TLS layer. KCP for lossy links, WebSocket to traverse HTTP proxies; HTTP Upgrade is NFrp-only. Raw vhost listeners also accept cleartext HTTP/2 (h2c); on Windows, HTTP.sys only does HTTP/2 over TLS, so disable HTTP.sys or use a raw port.',
+    'why6-d': 'TCP, KCP, QUIC, WebSocket and HTTP Upgrade, plus an optional TLS layer. KCP for lossy links, WebSocket to traverse HTTP proxies; HTTP Upgrade is FrpX-only. Raw vhost listeners also accept cleartext HTTP/2 (h2c); on Windows, HTTP.sys only does HTTP/2 over TLS, so disable HTTP.sys or use a raw port.',
 
     'h-howto': 'How to read these docs',
     'th-want': 'What you want to do',
@@ -256,7 +256,7 @@ const I18N = {
     'inst-h3': 'Option 3: build from source',
     'inst-h4': 'Verify the install',
     'inst-v-t': 'Why -v prints 0.72.1',
-    'inst-v-d': 'This is deliberate. Many admin panels read -v to decide what they are talking to, and only treat the peer as a normal frp when it prints 0.72.1. Use -V for the NFrp version.',
+    'inst-v-d': 'This is deliberate. Many admin panels read -v to decide what they are talking to, and only treat the peer as a normal frp when it prints 0.72.1. Use -V for the FrpX version.',
 
     'qs-title': 'Quick start',
     'qs-lead': 'Expose an internal SSH service to the public in about two minutes.',
@@ -267,7 +267,7 @@ const I18N = {
     'qs-h3': 'Step 3: connect',
     'qs-p3': 'The traffic path is: your terminal, then port 6000 on the server, then the encrypted tunnel, then port 22 on the internal machine.',
     'qs-h4': 'If you are using the official frpc',
-    'qs-p4': 'Nothing to change. The NFrp server defaults to v1, which matches the official default, so an official frpc connects as-is:',
+    'qs-p4': 'Nothing to change. The FrpX server defaults to v1, which matches the official default, so an official frpc connects as-is:',
     'qs-h5': 'Next steps',
     'qs-next1': 'Serve HTTP by domain name: see',
     'qs-next2': 'Go peer-to-peer without the server: see',

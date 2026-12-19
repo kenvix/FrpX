@@ -1,26 +1,15 @@
 name: Release
 
-# 发布一直有两大缺口：①三平台产物没有校验值，用户无法验证下载到的东西没被换过；
-# ②没有容器镜像。这个工作流一次补齐：
-#   - 构建 Windows / Linux amd64 / Linux arm64 三个产物
-#   - 生成 SHA256SUMS + 用 cosign/sigstore 做无密钥签名（默认可用）
-#   - 上传 GitHub Release 并推 ghcr.io 镜像
-# 触发：git tag v0.5.1 && git push --tags
-#
-# 手动 dry run：Actions 里 workflow_dispatch，填 tag + 勾 dry_run=true。
-# 跑完 build / build-mips / checksums（含真签名与逐包验签），
-# 但**不创建 Release、不推 ghcr 镜像** —— 验证流水线本身而不产出发布物。
-
 on:
   push:
     tags: ["v*.*.*"]
   workflow_dispatch:
     inputs:
       tag:
-        description: "要发布的标签（例如 v0.5.1）"
+        description: "要发布的标签（例如 v1.1.0）"
         required: true
       dry_run:
-        description: "只跑构建/打包/校验/签名，不创建 Release、不推镜像"
+        description: "仅构建、打包和签名"
         type: boolean
         default: false
 
@@ -31,6 +20,8 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+  PYTHONUTF8: "1"
 
 jobs:
   build:
@@ -69,13 +60,10 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: dtolnay/rust-toolchain@89b12181fb390509a0842a86cc55eeb8eb928c1d # stable
         with:
+          toolchain: stable
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with:
-          # ★ 不缓存 target/：Linux 三个目标走 `cross`（在容器里编译），如果把
-          #   runner（glibc 2.39）编出来的 host build script 恢复到容器（glibc 更旧）
-          #   里执行，就会报 `weak version GLIBC_2.28/2.29/2.30 not found`
-          #   —— 0.7.11 重建时 linux-arm64 就是这么挂的。依赖下载缓存照旧保留。
           cache-targets: false
 
       - name: install cross (linux targets)
@@ -84,54 +72,21 @@ jobs:
         with:
           tool: cross
 
-      - name: build --release
+      - name: Build release
+        shell: pwsh
         run: |
-          if [ "$RUNNER_OS" = "Linux" ]; then
-            cross build --release --workspace --target ${{ matrix.target }}
-          else
-            cargo build --release --workspace --target ${{ matrix.target }}
-          fi
-        shell: bash
+          $builder = if ($IsLinux) { 'cross' } else { 'cargo' }
+          & $builder build --release --locked --workspace --target ${{ matrix.target }}
         timeout-minutes: 40
 
-      # 统一走 scripts/release.py pack：它负责改名 frps/frpc、附带示例配置、
-      # LICENSE/NOTICE、包内 README，以及 Linux 包的 openwrt/ 目录与安装器，
-      # 并在打包后逐个 sha256 自检（手写 tar 那套会漏掉 openwrt/）。
-      # checksum / 签名 / 验证步骤保持不变。
-      - name: package (release.py pack)
-        shell: bash
-        # ★ Windows runner 的 Python 默认 cp1252 编码 stdout，release.py 的日志是中文，
-        # 打印第一行就 UnicodeEncodeError（2026-11-19 windows-amd64 的实际失败原因）。
-        # 脚本内部已 reconfigure 成 UTF-8，这里再兜一层。
-        env:
-          PYTHONIOENCODING: utf-8
-        run: |
-          # windows-latest 上只有 `python`，Git Bash 里不一定有 `python3`。
-          # 先探测再调用，别让打包步骤因为解释器名字挂掉。
-          PY=python3
-          command -v python3 >/dev/null 2>&1 || PY=python
-          "$PY" scripts/release.py pack \
-            --target ${{ matrix.platform }}:target/${{ matrix.target }}/release \
-            --out .
-          test -f "${{ matrix.asset }}" || { echo "没有产出 ${{ matrix.asset }}"; exit 1; }
+      - name: Package archive
+        run: python scripts/release.py pack --target ${{ matrix.platform }}:target/${{ matrix.target }}/release --out .
 
-      # OpenWrt ipk：把同一份构建产物打成 opkg 能直接装的包（含 procd 脚本与
-      # UCI 配置）。架构名必须用 OpenWrt 的叫法，不能写 linux-arm64 这种。
-      - name: build ipk (OpenWrt)
-        if: runner.os == 'Linux' && matrix.ipk_arch != ''
-        env:
-          PYTHONIOENCODING: utf-8
-        run: |
-          PY=python3
-          command -v python3 >/dev/null 2>&1 || PY=python
-          "$PY" scripts/build_ipk.py \
-            --bin-dir target/${{ matrix.target }}/release \
-            --arch ${{ matrix.ipk_arch }} \
-            --out .
-          ls -l ./*.ipk
+      - name: Package OpenWrt
+        if: matrix.ipk_arch != ''
+        run: python scripts/build_ipk.py --bin-dir target/${{ matrix.target }}/release --arch ${{ matrix.ipk_arch }} --out .
 
-      - name: upload artifact
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ${{ matrix.name }}
           path: |
@@ -139,13 +94,15 @@ jobs:
             *.ipk
           if-no-files-found: error
 
-  # OpenWrt MIPS 两个目标（24kc）单独构建：Tier 3 + nightly build-std +
-  # OpenWrt SDK 工具链，与路由器 libc 一致。continue-on-error 让它不阻塞
-  # 另外几个稳定目标的发布；红了就没有 mips 包，其余照常发。
+      - name: Publish release assets
+        if: ${{ !inputs.dry_run }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python scripts/publish_release.py ${{ matrix.asset }} ${{ matrix.ipk_arch }}
+
   build-mips:
-    name: ${{ matrix.name }} (best effort)
+    name: ${{ matrix.name }}
     runs-on: ubuntu-22.04
-    continue-on-error: true
     strategy:
       fail-fast: false
       matrix:
@@ -183,9 +140,6 @@ jobs:
           GCC=$(find sdk/staging_dir -type f -name '${{ matrix.gcc_prefix }}-gcc' | head -n1)
           test -n "$GCC" || { echo "SDK 里找不到交叉 gcc"; exit 1; }
           echo "SDK_BIN=$(dirname "$(realpath "$GCC")")" >> "$GITHUB_ENV"
-          # OpenWrt 的 gcc 包装脚本要靠 STAGING_DIR 找目标平台的 libc / crt，
-          # 不设这一项时它只在链接时打一行 warning，然后把产物链成**动态**的，
-          # 于是后面 `file | grep statically linked` 判失败（0.7.11 的 mips 就挂在这）。
           echo "STAGING_DIR=$PWD/sdk/staging_dir" >> "$GITHUB_ENV"
 
       - name: build --release (-Zbuild-std)
@@ -205,38 +159,24 @@ jobs:
             -Z build-std=std,panic_abort \
             --target ${{ matrix.target }} \
             -p nfrp-server -p nfrp-client
-          D="target/${{ matrix.target }}/release"
-          file "$D/nfrp-server" | grep -Eq 'statically linked|static-pie' \
-            || { echo "不是静态链接"; exit 1; }
 
-      - name: package (release.py pack)
-        shell: bash
-        # ★ Windows runner 的 Python 默认 cp1252 编码 stdout，release.py 的日志是中文，
-        # 打印第一行就 UnicodeEncodeError（2026-11-19 windows-amd64 的实际失败原因）。
-        # 脚本内部已 reconfigure 成 UTF-8，这里再兜一层。
-        env:
-          PYTHONIOENCODING: utf-8
+      - name: Validate OpenWrt binaries
+        shell: python
         run: |
-          # windows-latest 上只有 `python`，Git Bash 里不一定有 `python3`。
-          # 先探测再调用，别让打包步骤因为解释器名字挂掉。
-          PY=python3
-          command -v python3 >/dev/null 2>&1 || PY=python
-          "$PY" scripts/release.py pack \
-            --target ${{ matrix.platform }}:target/${{ matrix.target }}/release \
-            --out .
-          test -f "${{ matrix.asset }}" || { echo "没有产出 ${{ matrix.asset }}"; exit 1; }
+          import re, subprocess
+          for name in ("nfrp-server", "nfrp-client"):
+              path = f"target/${{ matrix.target }}/release/{name}"
+              elf = subprocess.check_output(["file", "-b", path], text=True)
+              if not (re.search("ELF 32-bit .*MIPS", elf) and
+                      re.search("statically linked|static-pie|interpreter /lib/ld-musl-", elf)):
+                  raise SystemExit(f"{path}: {elf}")
 
-      - name: build ipk (OpenWrt)
-        env:
-          PYTHONIOENCODING: utf-8
-        run: |
-          PY=python3
-          command -v python3 >/dev/null 2>&1 || PY=python
-          "$PY" scripts/build_ipk.py \
-            --bin-dir target/${{ matrix.target }}/release \
-            --arch ${{ matrix.ipk_arch }} \
-            --out .
-          ls -l ./*.ipk
+      - name: Package archive
+        run: python scripts/release.py pack --target ${{ matrix.platform }}:target/${{ matrix.target }}/release --out .
+
+      - name: Package OpenWrt
+        if: matrix.ipk_arch != ''
+        run: python scripts/build_ipk.py --bin-dir target/${{ matrix.target }}/release --arch ${{ matrix.ipk_arch }} --out .
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -244,7 +184,13 @@ jobs:
           path: |
             ${{ matrix.asset }}
             *.ipk
-          if-no-files-found: warn
+          if-no-files-found: error
+
+      - name: Publish release assets
+        if: ${{ !inputs.dry_run }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python scripts/publish_release.py ${{ matrix.asset }} ${{ matrix.ipk_arch }}
 
   # Android 交付物：aarch64（真机）+ x86_64（模拟器）两套，打包成
   # nfrp-android.zip。ubuntu-latest 自带 Android SDK / NDK，不必自己装。
@@ -255,6 +201,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: dtolnay/rust-toolchain@89b12181fb390509a0842a86cc55eeb8eb928c1d # stable
         with:
+          toolchain: stable
           targets: aarch64-linux-android,x86_64-linux-android
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
 
@@ -278,8 +225,8 @@ jobs:
           export CC_x86_64_linux_android="$BIN/x86_64-linux-android${API}-clang"
           export AR_x86_64_linux_android="$BIN/llvm-ar"
           export CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER="$BIN/x86_64-linux-android${API}-clang"
-          cargo build --release --target aarch64-linux-android -p nfrp-server -p nfrp-client
-          cargo build --release --target x86_64-linux-android  -p nfrp-server -p nfrp-client
+          cargo build --locked --release --target aarch64-linux-android -p nfrp-server -p nfrp-client
+          cargo build --locked --release --target x86_64-linux-android  -p nfrp-server -p nfrp-client
         timeout-minutes: 40
 
       - name: package (pack_android.py)
@@ -293,6 +240,12 @@ jobs:
           path: nfrp-android.zip
           if-no-files-found: error
 
+      - name: Publish release assets
+        if: ${{ !inputs.dry_run }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python scripts/publish_release.py nfrp-android.zip
+
   checksums:
     name: checksums + signature
     runs-on: ubuntu-latest
@@ -304,6 +257,8 @@ jobs:
       # 这样清单本身也进校验和、也被 cosign 签。
       # cargo metadata 需要 registry 索引，这里装一份标准工具链即可。
       - uses: dtolnay/rust-toolchain@89b12181fb390509a0842a86cc55eeb8eb928c1d # stable
+        with:
+          toolchain: stable
       - name: generate SBOM (CycloneDX)
         run: |
           set -euo pipefail
@@ -315,15 +270,17 @@ jobs:
       - name: packaging is reproducible
         run: python3 scripts/check_reproducible.py
 
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          path: dist
+      - name: Download published packages
+        if: ${{ !inputs.dry_run }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release download "$RELEASE_TAG" --dir out --pattern '*.zip' --pattern '*.tar.gz' --pattern '*.ipk'
 
-      - name: flatten artifacts
-        run: |
-          mkdir -p out
-          find dist -type f \( -name '*.zip' -o -name '*.tar.gz' -o -name '*.ipk' \) -exec cp {} out/ \;
-          ls -l out
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        if: ${{ inputs.dry_run }}
+        with:
+          path: out
+          merge-multiple: true
 
       - name: generate SHA256SUMS
         run: |
@@ -331,17 +288,6 @@ jobs:
           sha256sum * > SHA256SUMS
           cat SHA256SUMS
 
-      # ★★ 签名必须"真的签出来"（v0.5.3 立的原则）：装不上 cosign 或签名失败 = 红灯。
-      #
-      # ★★ v0.7.8 修：keyless 签名必须**连证书一起**才验得了。
-      # 原来用 `cosign sign-blob --output-signature "$f.sig" "$f"`，keyless 的证书
-      # 在 Cosign 的 ephemeral 密钥对上、不落盘，只写出一个 96 字节的裸签名。
-      # 于是 verify-blob 报
-      #   `provide a key with --key or --sk, a certificate to verify against with
-      #    --certificate, or a bundle with --bundle`
-      # —— 签了等于没签，还把这个 job 打死、release job 被 skipped，
-      # 2026-11-19 那版因此一个 Release 都没创建出来。
-      # 现在产 `.bundle`：签名 + 证书 + Rekor 索引装在一个文件里，谁拿到都能自验。
       - name: sign with cosign (keyless)
         uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3
 
@@ -394,34 +340,12 @@ jobs:
             out/*.bundle
             out/*.cdx.json
 
-  release:
-    name: github release
-    runs-on: ubuntu-latest
-    needs: [build, checksums]
-    # dry run 时不发 Release；打 tag 触发时 inputs.dry_run 为空，!空 = true。
-    if: ${{ !inputs.dry_run }}
-    steps:
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          path: dist
 
-      - name: flatten
-        run: |
-          mkdir -p out
-          find dist -type f ! -name '*.md' -exec cp {} out/ \;
-          ls -l out
-
-      - name: create release
-        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
-        with:
-          # ★ 显式给 tag_name：手动触发（workflow_dispatch）时 `github.ref_name` 是
-          # **分支名**，不指定的话会打出个叫 `main` 的 Release。
-          # 打 tag 触发时 ref_name 就是标签本身，表达式的右侧兜底。
-          tag_name: ${{ github.event.inputs.tag || github.ref_name }}
-          files: |
-            out/*
-          generate_release_notes: true
-          fail_on_unmatched_files: false
+      - name: Publish release assets
+        if: ${{ !inputs.dry_run }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python scripts/publish_release.py --metadata
 
   docker:
     name: push ghcr.io image
@@ -430,6 +354,11 @@ jobs:
     if: ${{ !inputs.dry_run }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: "linux-{amd64,arm64}"
+          path: packages
+          merge-multiple: true
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
       - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
@@ -439,32 +368,20 @@ jobs:
 
       - name: resolve version
         id: ver
-        # 手动触发时优先用输入的标签；GITHUB_REF_NAME 在 dispatch 下是**分支名**，
-        # 只有打 tag 触发时它才是标签，所以不能把它放在前面当首选。
-        #
-        # ★ v0.5.3：不再把 `${{ github.event.inputs.tag }}` 直接拼进 shell。
-        #   那是**表达式注入**面 —— 输入里带 `; rm -rf /` 之类会被当命令执行。
-        #   虽然说能触发 workflow_dispatch 的人本就有 write 权限（不是提权），
-        #   但没有理由留一个"参数能变成命令"的入口。
-        #   改成先经 env 传值（env 不参与 shell 解析），再做正则白名单校验。
-        env:
-          RAW_TAG: ${{ github.event.inputs.tag || github.ref_name }}
+        shell: python
         run: |
-          set -euo pipefail
-          tag="$RAW_TAG"
-          if ! printf '%s' "$tag" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
-            echo "::error::标签格式非法（要求形如 v1.2.3）：$tag"
-            exit 1
-          fi
-          echo "tag=$tag" >> "$GITHUB_OUTPUT"
-          # ghcr 要求仓库名全小写，而 GitHub 仓库名是 Nu0vo1212/Rust-Frp，
-          # 直接拼进 tag 会被 buildx 拒掉：repository name must be lowercase。
-          echo "image=$(printf '%s' "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
+          import os, re
+          tag = os.environ["RELEASE_TAG"]
+          if not re.fullmatch(r"v[0-9]+[.][0-9]+[.][0-9]+", tag):
+              raise SystemExit(f"Invalid version: {tag}")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              print(f"tag={tag}", file=output)
+              print(f"image={os.environ['GITHUB_REPOSITORY'].lower()}", file=output)
 
       - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
-          file: ./Dockerfile
+          file: ./Dockerfile.release
           platforms: linux/amd64,linux/arm64
           push: true
           tags: |

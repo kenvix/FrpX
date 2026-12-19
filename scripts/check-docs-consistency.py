@@ -305,11 +305,11 @@ def main() -> int:
                     help="不跑 cargo test，只用 QUALITY.md 现有值做语法校验")
     ap.add_argument("--test-output", type=Path, metavar="FILE",
                     help="读取 test job 产出的报告，而不是重跑 cargo test")
-    ap.add_argument("--platform", choices=["windows", "linux"],
+    ap.add_argument("--platform", choices=["windows", "linux", "macos"],
                     help="校验 ignored 时使用的平台（默认按当前系统推断）")
     args = ap.parse_args()
 
-    platform = args.platform or ("windows" if sys.platform.startswith("win") else "linux")
+    platform = args.platform or {"win32": "windows", "darwin": "macos"}.get(sys.platform, "linux")
 
     try:
         version = workspace_version()
@@ -318,7 +318,7 @@ def main() -> int:
         return 2
 
     test_claims, ignored_by_platform = parse_test_claims()
-    ignored_claims = ignored_by_platform[platform]
+    ignored_claims = ignored_by_platform.get(platform, [])
 
     actual_passed = actual_ignored = None
     if args.skip_tests:
@@ -350,8 +350,12 @@ def main() -> int:
         except Exception as e:  # noqa: BLE001
             print(f"\n❌ {e}", file=sys.stderr)
             return 2
-        tests_ref = str(actual_passed)
-        tests_ref_desc = origin
+        if platform == "linux":
+            tests_ref = str(actual_passed)
+            tests_ref_desc = origin
+        else:
+            tests_ref = next(c.value for c in test_claims if c.source.startswith("QUALITY.md"))
+            tests_ref_desc = "QUALITY.md（Linux 测试总数）"
         ignored_ref = str(actual_ignored)
         ignored_ref_desc = f"{origin}，平台 {platform}"
 

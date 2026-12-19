@@ -203,7 +203,7 @@ pub fn install(runtime: Arc<OfficialVnet>) {
 }
 
 /// 把 `virtualNet.address` 规范化成 `ip/prefix`（与官方 `net.ParseCIDR` 一样
-/// 必须带前缀；NFrp 的 `virtualNet.address` 允许省略前缀，默认 /24、/64）。
+/// 必须带前缀；FrpX 的 `virtualNet.address` 允许省略前缀，默认 /24、/64）。
 fn normalized_tun_address(raw: &str) -> Result<String> {
     let (ip, prefix) = nfrp_common::vnet::parse_ip_spec(raw)?;
     Ok(format!("{ip}/{prefix}"))

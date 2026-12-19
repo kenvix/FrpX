@@ -2,8 +2,8 @@
 //!
 //! # 为什么需要
 //!
-//! NFrp 的目标之一是**能直接顶替原版 frpc / frps**：机器上原来跑的是
-//! `frpc -c frpc.toml`，换成 NFrp 之后最好连配置都不用改。但两边的字段名
+//! FrpX 的目标之一是**能直接顶替原版 frpc / frps**：机器上原来跑的是
+//! `frpc -c frpc.toml`，换成 FrpX 之后最好连配置都不用改。但两边的字段名
 //! 并不一样：
 //!
 //! | 语义 | 原版 frp | nfrp |
@@ -17,7 +17,7 @@
 //! | 负载均衡 | `[proxies.loadBalancer] group` | `group` |
 //! | 健康检查 | `[proxies.healthCheck] type/path/...` | `health_check_type/...` |
 //!
-//! 照抄一份 frp 配置过来，NFrp 会在**解析阶段**直接退出，而且报错看不出
+//! 照抄一份 frp 配置过来，FrpX 会在**解析阶段**直接退出，而且报错看不出
 //! 「其实是字段名不一样」：
 //!
 //! ```text
@@ -30,37 +30,37 @@
 //!
 //! 真实现场：NetTool 的「LoliaFRP 本地开启」会把 Lolia 平台（`api.lolia.link`）
 //! 下发的 `config` 原样写盘、再拉起 frpc。平台给的就是标准 frp 写法，所以换成
-//! NFrp 的 frpc 必然报上面这个错（原版 frpc 则一切正常）。
+//! FrpX 的 frpc 必然报上面这个错（原版 frpc 则一切正常）。
 //!
 //! # 做法
 //!
 //! 解析拆成两步：先把文本读成 [`toml::Value`] 这棵「值树」，把 frp 风格的键
-//! **搬到** NFrp 的键名上，再转成结构体。
+//! **搬到** FrpX 的键名上，再转成结构体。
 //!
-//! 唯一的原则是 **只补不覆盖**：目标键已经存在（说明写的是 NFrp 原生写法）
-//! 就保留原值。于是两种写法可以在同一份文件里混用，NFrp 自己的配置语义
+//! 唯一的原则是 **只补不覆盖**：目标键已经存在（说明写的是 FrpX 原生写法）
+//! 就保留原值。于是两种写法可以在同一份文件里混用，FrpX 自己的配置语义
 //! 完全不受影响。
 
 use toml::Value;
 
 use crate::error::{Error, Result};
 
-/// 键名搬家表：`(frp 的键, NFrp 的键)`。
+/// 键名搬家表：`(frp 的键, FrpX 的键)`。
 type Renames = &'static [(&'static str, &'static str)];
 
 /// 配置 schema 里出现过的全部字段 / 表名（规范拼写）。
 ///
 /// 官方 frp 走 TOML → JSON → Go `encoding/json`，字段匹配用 `strings.EqualFold`
 /// （纯 ASCII 大小写折叠）；所以 `[[Proxies]]`、`Name`、`UDPPacketSize` 这些
-/// 与文档大小写不同的写法官方都照单全收。NFrp 的 serde 只认精确拼写，strict
+/// 与文档大小写不同的写法官方都照单全收。FrpX 的 serde 只认精确拼写，strict
 /// 解码下线之后这些合法写法反而会报 `unknown field`。
 ///
-/// 这里把官方 v0.72.1 schema 与 NFrp 自己扩展字段的**规范拼写**都收进来；
+/// 这里把官方 v0.72.1 schema 与 FrpX 自己扩展字段的**规范拼写**都收进来；
 /// normalize 之前先把已知键折回规范大小写。折叠只按整词大小写匹配，**不折叠
 /// 下划线/驼峰**（与 Go 一致：`subDomainHost` 不等于 `subdomainHost` 之外的
 /// 写法）；不在表里的键原样保留，仍由 strict 解码报未知字段。
 ///
-/// 命名冲突按「先出现的为准」：`assetsDir`（官方/NFrp 线上名）在前，
+/// 命名冲突按「先出现的为准」：`assetsDir`（官方/FrpX 线上名）在前，
 /// 后面 `AssetsDir` / `ASSETSDIR` 等 serde 别名只是额外的可
 /// 识别写法。
 const KNOWN_CONFIG_KEYS: &str = "\
@@ -169,7 +169,7 @@ fn canonicalize_config_keys(value: &mut Value) {
 }
 
 /// 官方 `APIMetadata.version`：官方的 `ClientConfig` / `ServerConfig` 都内嵌了
-/// 它（`json:"version"`），但 NFrp 的配置结构没有这个纯元数据字段。校验类型后
+/// 它（`json:"version"`），但 FrpX 的配置结构没有这个纯元数据字段。校验类型后
 /// 接受并忽略，保证官方配置里写了 `version` 不会被 strict 误杀。
 fn take_version(t: &mut toml::Table, kind: &str) -> Result<()> {
     let Some(actual) = find_key_ci(t, "version") else {
@@ -195,15 +195,15 @@ fn take_version(t: &mut toml::Table, kind: &str) -> Result<()> {
 /// frps 对 `subDomainHost` / `subdomainHost` / `SubDomainHost` 一视同仁 ——
 /// `frps_full_example.toml` 里写的正是 `subDomainHost`（大写 D）。
 ///
-/// NFrp 早期只做精确匹配，于是**官方文档里的那种拼写被当成未知键静默丢掉**：
+/// FrpX 早期只做精确匹配，于是**官方文档里的那种拼写被当成未知键静默丢掉**：
 /// 真机对拍表现为客户端报「代理注册失败：客户端用了 subdomain，但服务端未配置
 /// subdomain_host」（见 tmp/interop_subdomain.py）。这里对齐 Go 的行为。
 ///
 /// 只折叠大小写，**不折叠下划线**：官方同样不把 `subdomain_host` 当成
-/// `subDomainHost`（Go 的 EqualFold 不忽略 `_`）。snake_case 是 NFrp 自己额外
+/// `subDomainHost`（Go 的 EqualFold 不忽略 `_`）。snake_case 是 FrpX 自己额外
 /// 容忍的写法，由 serde 的原生字段直接接住。
 fn find_key_ci(t: &toml::Table, name: &str) -> Option<String> {
-    // 精确匹配优先，保证"NFrp 原生写法优先"的语义稳定、不引入歧义
+    // 精确匹配优先，保证"FrpX 原生写法优先"的语义稳定、不引入歧义
     if t.contains_key(name) {
         return Some(name.to_string());
     }
@@ -214,7 +214,7 @@ fn find_key_ci(t: &toml::Table, name: &str) -> Option<String> {
 
 /// 把 `from` 的值搬到 `to`。
 ///
-/// 目标已存在时**保留目标值**（NFrp 原生写法优先），并丢弃来源键 ——
+/// 目标已存在时**保留目标值**（FrpX 原生写法优先），并丢弃来源键 ——
 /// 否则两套写法同时出现会让 serde 撞上 "duplicate field"。
 fn rename(t: &mut toml::Table, from: &str, to: &str) {
     // 即使 `from == to` 也要继续：官方 Go 的 JSON/TOML 解析对键名大小写
@@ -261,7 +261,7 @@ fn sub_table_at<'a>(t: &'a toml::Table, path: &[&str]) -> Option<&'a toml::Table
 /// 沿 `path` 找到一张子表，把其中 `pairs` 列出的键搬到 `t` 上（不覆盖已有键）。
 ///
 /// 用于 `[proxies.transport]` / `[proxies.healthCheck]` 这类"frp 分子表、
-/// NFrp 平铺字段"的差异。任一路径段不存在或不是表则什么都不做。
+/// FrpX 平铺字段"的差异。任一路径段不存在或不是表则什么都不做。
 fn hoist(t: &mut toml::Table, path: &[&str], pairs: Renames) {
     // 先把值 clone 出来，块结束后对 t 的可变借用才不会被读取时的借用挡住
     let picked: Vec<(&'static str, Value)> = match sub_table_at(t, path) {
@@ -286,7 +286,7 @@ fn hoist(t: &mut toml::Table, path: &[&str], pairs: Renames) {
 // ---------------------------------------------------------------------------
 //
 // 为什么需要这一整组函数：官方 frp 解码配置时默认 strict（未知字段直接报错），
-// 而 NFrp 的各类结构体原先大多没开 `deny_unknown_fields`；更麻烦的是官方配置
+// 而 FrpX 的各类结构体原先大多没开 `deny_unknown_fields`；更麻烦的是官方配置
 // 里有一批字段是「已知但暂未实现」或「已经搬到平铺字段、原表仍留在树里」的。
 // 直接给结构体加 `deny_unknown_fields` 会把官方完整示例里的合法字段全部误杀。
 //
@@ -294,7 +294,7 @@ fn hoist(t: &mut toml::Table, path: &[&str], pairs: Renames) {
 // 留在树里的未知键交给 `deny_unknown_fields` 或显式报错。这样：
 // * `localPorrt` / `useEncyption` / `loclAddr` 这类拼写错误会带着路径报错；
 // * `proxies[*].natTraversal.disableAssistedAddrs`、visitor 的 `keepTunnelOpen`
-//   等官方支持但 NFrp 没实现的字段仍被接受（与官方配置兼容，不误杀）。
+//   等官方支持但 FrpX 没实现的字段仍被接受（与官方配置兼容，不误杀）。
 
 fn invalid_field_type(kind: &str, path: &str) -> Error {
     Error::Protocol(format!("invalid {kind} config: {path} has invalid type"))
@@ -421,7 +421,7 @@ fn hoist_quic_table(
 }
 
 /// `transport.tls.disableCustomTLSFirstByte`：官方说「禁用自定义首字节」，
-/// NFrp 的 `tls_custom_first_byte` 语义相反，需要取反。
+/// FrpX 的 `tls_custom_first_byte` 语义相反，需要取反。
 fn hoist_disable_custom_first_byte(
     t: &mut toml::Table,
     tls: &mut toml::Table,
@@ -786,7 +786,7 @@ fn bracket_if_v6(host: &str) -> String {
     }
 }
 
-/// `localIP` + `localPort` 两段式 → NFrp 的 `local_addr = "ip:port"` 合并式。
+/// `localIP` + `localPort` 两段式 → FrpX 的 `local_addr = "ip:port"` 合并式。
 ///
 /// 只补不覆盖：`local_addr` 已经写了就原样保留（顺手清掉那两个 frp 键，免得留冗余）。
 fn merge_local_addr(p: &mut toml::Table, path: &str, integral_floats_allowed: bool) -> Result<()> {
@@ -923,7 +923,7 @@ fn normalize_nat_traversal(t: &mut toml::Table, kind: &str, path: &str) -> Resul
 /// 官方插件配置里**出现过的全部字段名**（各插件类型的并集）。
 ///
 /// 官方的 `TypedClientPluginOptions` 会按 `type` 解到不同 struct（strict 模式下
-/// 用错类型的字段也会报 unknown field）；NFrp 历来把插件参数平铺成同一组
+/// 用错类型的字段也会报 unknown field）；FrpX 历来把插件参数平铺成同一组
 /// `plugin_*` 字段，既有兼容测试（`config::tests::官方九个插件都能过解析阶段`）
 /// 也会给每个插件塞同一组 `localAddr/localPath/crtPath/keyPath`。这里用并集
 /// 保留该兼容性：**拼错的字段**（如 `loclAddr`）仍会被拒，真正未知的键也不会漏。
@@ -944,7 +944,7 @@ const PLUGIN_OPTION_FIELDS: &[&str] = &[
     "enableHTTP2",
 ];
 
-/// `[proxies.plugin]` 子表：按插件类型严格校验字段并搬到 NFrp 的 `plugin_*`
+/// `[proxies.plugin]` 子表：按插件类型严格校验字段并搬到 FrpX 的 `plugin_*`
 /// 平铺字段。
 fn normalize_plugin(p: &mut toml::Table, kind: &str, path: &str) -> Result<()> {
     let plugin_path = format!("{path}.plugin");
@@ -1276,20 +1276,20 @@ fn for_each_record(
 /// # 为什么要有这个清单
 ///
 /// 官方 frpc 的解析默认 `--strict-config=true`（见 `frpc --help`）：**未知字段直接
-/// 报错**。NFrp 的 serde 不拒绝未知字段，于是用户照官方文档写
+/// 报错**。FrpX 的 serde 不拒绝未知字段，于是用户照官方文档写
 /// `useEncryption = true` 会被**静默吞掉** —— 他以为流量加密了，实际走的是明文，
 /// 日志里一个字都不说。这比"解析报错"危险得多（报错至少会让人来查），
 /// 所以这里把它们挑出来，交给启动日志明说"这一项没生效"。
 ///
 /// # 维护规则（重要）
 ///
-/// **只放"官方 0.71 确认支持、且 NFrp 确实没实现"的字段**，实现后删掉。
+/// **只放"官方 0.71 确认支持、且 FrpX 确实没实现"的字段**，实现后删掉。
 /// 判定方法：拿官方 `frpc verify -c <配置>` 逐个测（默认 strict，未知字段会报错）。
 ///
 /// 不要凭印象往里加 —— 实测证明官方 0.71 **没有** `loginFailExitDelay` /
 /// `loginRetryInterval` / `multiplexMaxStreams` / `multiplexMaxConns` /
 /// `tunnelProxy` / `udpMultiplexer` 这些字段（verify 直接回 `unknown field`）。
-/// 把它们列进来，会让用户以为"官方有而 NFrp 缺"，实际是两边都没有。
+/// 把它们列进来，会让用户以为"官方有而 FrpX 缺"，实际是两边都没有。
 const UNSUPPORTED_CLIENT_FIELDS: &[&str] = &[
     // 官方 0.71 的客户端顶层 / 代理 / visitor 字段已全部落地。
     // useEncryption、useCompression、proxyURL、tokenSource、udpPacketSize、
@@ -1317,7 +1317,7 @@ pub fn unsupported_fields(root: &Value) -> Vec<String> {
 /// （从外部源取 token）、`sshTunnelGateway` / `httpPlugins`（都能开新入口）
 /// 都属于"配了不生效"会让人误判的那类，尤其值得留意。
 ///
-/// 维护规则同客户端清单：只放"官方 0.71 确认支持、且 NFrp 确实没实现"的，
+/// 维护规则同客户端清单：只放"官方 0.71 确认支持、且 FrpX 确实没实现"的，
 /// 实现后删掉。清单按官方 `frps_full_example.toml`（v0.71.0）逐项比对得出。
 const UNSUPPORTED_SERVER_FIELDS: &[&str] = &[
     // 官方 0.71 的 frps 顶层字段已全部落地。
@@ -1376,7 +1376,7 @@ fn collect_named(v: &Value, list: &[&str], out: &mut Vec<String>) {
 /// 三种写法都要认：TOML 的 camelCase（`allowPorts`）、官方 legacy INI 的
 /// snake_case（`allow_ports` / `use_encryption`），以及**任意大小写变体** ——
 /// 官方 frp 走 Go 的 `encoding/json`，字段匹配是按大小写折叠的（`strings.EqualFold`），
-/// 所以 `AllowPorts` 在官方那边照样算数，NFrp 的"未实现字段"提示也得跟上。
+/// 所以 `AllowPorts` 在官方那边照样算数，FrpX 的"未实现字段"提示也得跟上。
 fn field_matches(f: &str, k: &str) -> bool {
     f == k
         || camel_to_snake(f) == k
@@ -1554,7 +1554,7 @@ fn normalize_integral_floats(value: &mut Value) {
     }
 }
 
-/// 把一份客户端配置的键名从 frp 风格规范化成 NFrp 风格（原地修改）。
+/// 把一份客户端配置的键名从 frp 风格规范化成 FrpX 风格（原地修改）。
 ///
 /// `integral_floats_allowed`：TOML / YAML 解码路径为 `true`（整值 float 经
 /// 官方 `json.Marshal` 会变成整数），JSON 直解路径为 `false`（见
@@ -1577,12 +1577,12 @@ pub fn normalize_client(root: &mut toml::Value, integral_floats_allowed: bool) -
     take_version(t, "client")?;
     rename_all(t, CLIENT_TOP);
     normalize_web_and_metrics_server_tables(t);
-    // `[transport]`：frp 把多路复用 / 心跳 / 传输协议都塞在这里，NFrp 是平铺字段。
+    // `[transport]`：frp 把多路复用 / 心跳 / 传输协议都塞在这里，FrpX 是平铺字段。
     // 已知键搬走后 `transport` / `transport.tls` 整个从树里删除；未知键当场报错。
     normalize_client_transport(t)?;
 
     // 认证令牌：frp 新写法 `auth.token`，老写法 `[common] token`。
-    // NFrp 只有顶层 `token` 一个。
+    // FrpX 只有顶层 `token` 一个。
     hoist(t, &["auth"], &[("token", "token")]);
 
     // `[metadatas]` 要**整表透传**（→ `metas` → `Login.metas`）：LoliaFRP 这类
@@ -1622,7 +1622,7 @@ const SERVER_TOP: Renames = &[
     ("logLevel", "log_level"),
     ("vhostHTTPPort", "vhost_http_port"),
     ("vhostHTTPSPort", "vhost_https_port"),
-    // tcpmux：官方 frps.toml 里是 camelCase，NFrp 里是 snake_case。
+    // tcpmux：官方 frps.toml 里是 camelCase，FrpX 里是 snake_case。
     // 少这一行就会**静默忽略** —— 用户配了 tcpmuxHTTPConnectPort 却启动不了
     //   CONNECT 复用器，然后 tcpmux 代理一条都注册不上，报错还指向代理而不是配置。
     ("tcpmuxHTTPConnectPort", "tcpmux_http_connect_port"),
@@ -1658,7 +1658,7 @@ const SERVER_TOP: Renames = &[
     ("http_upgrade", "http_upgrade"),
 ];
 
-/// 把一份服务端配置的键名从 frp 风格规范化成 NFrp 风格（原地修改）。
+/// 把一份服务端配置的键名从 frp 风格规范化成 FrpX 风格（原地修改）。
 ///
 /// `integral_floats_allowed` 语义同 [`normalize_client`]。
 pub fn normalize_server(root: &mut toml::Value, integral_floats_allowed: bool) -> Result<()> {
@@ -1674,7 +1674,7 @@ pub fn normalize_server(root: &mut toml::Value, integral_floats_allowed: bool) -
     rename_all(t, SERVER_TOP);
     normalize_web_and_metrics_server_tables(t);
 
-    // frp 的 `bindPort` 表示"控制连接与工作连接共用同一个端口"，NFrp 用
+    // frp 的 `bindPort` 表示"控制连接与工作连接共用同一个端口"，FrpX 用
     // `bind_port` 表示同一件事；另外还认一下更老的 `controlPort`。
     if !t.contains_key("bind_port") {
         if let Some(v) = t.remove("controlPort") {
@@ -1809,9 +1809,9 @@ mod tests {
     };
     use crate::config::{parse_client_toml, parse_server_toml};
 
-    // ---- UNSUPPORTED_CLIENT_FIELDS：官方有、NFrp 没实现的字段 ----
+    // ---- UNSUPPORTED_CLIENT_FIELDS：官方有、FrpX 没实现的字段 ----
 
-    /// 清单里的字段**必须**是 NFrp 真没实现的：一旦某个名字被加进搬家表
+    /// 清单里的字段**必须**是 FrpX 真没实现的：一旦某个名字被加进搬家表
     /// （说明开始支持了），这里就红，提醒把它从清单里删掉 —— 否则会给出
     /// 错误的"未实现"提示，比不提示更误导。
     #[test]
@@ -1908,7 +1908,7 @@ secretKey = "sk"
         assert_eq!(cfg.heartbeat_interval, 30);
     }
 
-    // ---- UNSUPPORTED_SERVER_FIELDS：官方 frps 有、NFrp 没实现的服务端字段 ----
+    // ---- UNSUPPORTED_SERVER_FIELDS：官方 frps 有、FrpX 没实现的服务端字段 ----
 
     /// 与客户端同理：清单里的名字一旦进了搬家表（说明开始支持了）这里就红。
     #[test]
@@ -2105,7 +2105,7 @@ bandwidthLimitMode = 'server'
         let off = parse_client_toml("server_addr = \"x\"\nloginFailExit = false").unwrap();
         assert!(!off.login_fail_exit);
 
-        // NFrp 原生写法，以及"原生优先"规则
+        // FrpX 原生写法，以及"原生优先"规则
         let native = parse_client_toml("server_addr = \"x\"\nlogin_fail_exit = false").unwrap();
         assert!(!native.login_fail_exit);
         let both =
@@ -2204,7 +2204,7 @@ intervalSeconds = 7
         assert_eq!(cfg.tls_trusted_ca_file, "ca.pem");
         assert_eq!(cfg.tls_cert_file, "client.pem");
         assert_eq!(cfg.tls_key_file, "client-key.pem");
-        // frp 说的是"禁用自定义首字节"，NFrp 说的是"启用" —— 语义相反
+        // frp 说的是"禁用自定义首字节"，FrpX 说的是"启用" —— 语义相反
         assert!(!cfg.tls_custom_first_byte);
 
         let p = &cfg.proxies[0];
@@ -2498,7 +2498,7 @@ password = "pw"
 "#;
         let cfg = parse_server_toml(text).unwrap();
         assert_eq!(cfg.bind_addr, "0.0.0.0");
-        // frp 的 bindPort 是"控制+工作同端口"，对应 NFrp 的 bind_port
+        // frp 的 bindPort 是"控制+工作同端口"，对应 FrpX 的 bind_port
         assert_eq!(cfg.bind_port, Some(7000));
         assert_eq!(cfg.token, "st");
         assert_eq!(cfg.vhost_http_port, Some(8080));
@@ -2516,7 +2516,7 @@ password = "pw"
     ///
     /// 官方 frp 读配置是 `toml → json → json.Unmarshal`，Go 的 `encoding/json`
     /// 匹配字段名走 `strings.EqualFold`（**大小写不敏感**），所以这几种写法官方都认。
-    /// NFrp 早期只做精确匹配 → 官方写法被当成未知键静默丢掉，真机对拍表现为客户端报
+    /// FrpX 早期只做精确匹配 → 官方写法被当成未知键静默丢掉，真机对拍表现为客户端报
     /// 「代理注册失败：客户端用了 subdomain，但服务端未配置 subdomain_host」
     /// （复现脚本：`tmp/interop_subdomain.py`）。
     #[test]
@@ -2537,7 +2537,7 @@ password = "pw"
         }
     }
 
-    /// 两套写法同时出现时，**NFrp 原生键优先**（只补不覆盖），
+    /// 两套写法同时出现时，**FrpX 原生键优先**（只补不覆盖），
     /// 且不能撞出 serde 的 "duplicate field"。
     #[test]
     fn 原生键优先于_frp_键的大小写变体() {
@@ -2600,7 +2600,7 @@ enable = true
             cfg.unsupported_fields
         );
 
-        // NFrp 的 snake_case 写法也要认
+        // FrpX 的 snake_case 写法也要认
         let cfg2 = parse_server_toml("bind_port = 7000\nquic_bind_port = 7102\n").unwrap();
         assert_eq!(cfg2.quic_bind_port, Some(7102));
 

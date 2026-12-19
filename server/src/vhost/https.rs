@@ -62,7 +62,7 @@ where
         return Ok(());
     };
 
-    let Some((route, _)) = table.lookup(&sni, "/", None, VhostKind::Https) else {
+    let Some((route, _)) = table.lookup_match(&sni, "/", None, VhostKind::Https) else {
         warn!(%peer, sni = %nfrp_common::util::LogSafe(&sni), "没有匹配的 https 代理");
         return Ok(());
     };

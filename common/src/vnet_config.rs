@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 /// 客户端没有写 `[virtualNet] serverPort` 时的默认 VirtualNet 端口。
 ///
 /// 官方 frp 的 `virtualNet` 配置（v0.72.1）只有 `address`，没有端口字段 ——
-/// 官方把 VirtualNet 挂在 stcp 工作连接上，不需要独立端口。NFrp 的 VirtualNet
+/// 官方把 VirtualNet 挂在 stcp 工作连接上，不需要独立端口。FrpX 的 VirtualNet
 /// 走服务端 `vnet_port` 的独立连接，因此必须知道端口。为了能直接吃下官方那种
 /// **address-only** 配置，这里约定一个默认端口（与文档里的 `[vnet] bindPort`
 /// 示例一致）。用户仍可用 `serverPort` 显式覆盖。
@@ -70,9 +70,9 @@ pub struct VirtualNetConfig {
         alias = "bind_port"
     )]
     pub server_port: u16,
-    /// VirtualNet 线协议模式（NFrp 扩展）。
+    /// VirtualNet 线协议模式（FrpX 扩展）。
     ///
-    /// * 空 / `"native"`（默认）：NFrp 原生 `vnet_port` 控制面，保持旧行为；
+    /// * 空 / `"native"`（默认）：FrpX 原生 `vnet_port` 控制面，保持旧行为；
     /// * `"official"`：官方 frp v0.72.1 的 STCP `virtual_net` 插件线协议；
     ///   此时需要显式 `address`，不使用 `autoAssign` / `serverPort`。
     ///
@@ -112,7 +112,7 @@ impl Default for VirtualNetConfig {
 /// 常规前缀）。IPv4 前缀上限 32、IPv6 上限 128，越界立即报错。
 ///
 /// `virtualNet.address` 的官方写法是带前缀的 CIDR（如 `fd00::2/64`），而
-/// NFrp 历史配置允许不带前缀；两者在这里统一处理。注意只解析**主机地址**，
+/// FrpX 历史配置允许不带前缀；两者在这里统一处理。注意只解析**主机地址**，
 /// 不会把主机位清零 —— 清零（取网络号）是 [`Subnet::parse`] 的职责。
 pub fn parse_ip_spec(s: &str) -> anyhow::Result<(IpAddr, u8)> {
     let s = s.trim();
@@ -164,7 +164,7 @@ impl VirtualNetConfig {
     /// 客户端实际使用的服务端 VirtualNet 端口。
     ///
     /// 官方 frp（v0.72.1）的 `virtualNet` 只有 `address` / `autoAssign` 这类字段，
-    /// 没有 `serverPort`。NFrp 的 VirtualNet 走独立 `vnet_port`，所以在没有显式
+    /// 没有 `serverPort`。FrpX 的 VirtualNet 走独立 `vnet_port`，所以在没有显式
     /// 配置端口时回退到 [`DEFAULT_VNET_SERVER_PORT`]。服务端请把 `vnet_port`
     /// （或 `[vnet] serverPort`）配成同一个值；若用了别的端口，客户端写
     /// `serverPort` 即可。

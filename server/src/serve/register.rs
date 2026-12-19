@@ -1070,6 +1070,7 @@ async fn register_vhost(
 ) -> Result<String> {
     let name = kind.label();
     let vhost_port = match kind {
+        VhostKind::Http if !cfg.nginx_bridge.is_empty() => Some(443),
         VhostKind::Http => cfg.vhost_http_port,
         VhostKind::Https => cfg.vhost_https_port,
         VhostKind::TcpMux => cfg.tcpmux_http_connect_port,

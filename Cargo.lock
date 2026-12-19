@@ -1486,7 +1486,7 @@ checksum = "1d87ecb2933e8aeadb3e3a02b828fed80a7528047e68b4f424523a0981a3a084"
 
 [[package]]
 name = "nfrp-client"
-version = "0.7.11"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "base64",
@@ -1514,7 +1514,7 @@ dependencies = [
 
 [[package]]
 name = "nfrp-common"
-version = "0.7.11"
+version = "1.1.0"
 dependencies = [
  "aes 0.8.4",
  "aes-gcm 0.10.3",
@@ -1541,7 +1541,6 @@ dependencies = [
  "serde",
  "serde_ignored",
  "serde_json",
- "serde_norway",
  "sha1 0.10.7",
  "sha2 0.10.9",
  "snap",
@@ -1561,7 +1560,7 @@ dependencies = [
 
 [[package]]
 name = "nfrp-server"
-version = "0.7.11"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "base64",
@@ -1572,6 +1571,7 @@ dependencies = [
  "futures",
  "h2",
  "http",
+ "memmap2",
  "nfrp-common",
  "portable-atomic",
  "quinn",
@@ -2552,12 +2552,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ryu"
-version = "1.0.23"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
-
-[[package]]
 name = "salsa20"
 version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2685,19 +2679,6 @@ dependencies = [
  "serde",
  "serde_core",
  "zmij",
-]
-
-[[package]]
-name = "serde_norway"
-version = "0.9.42"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e408f29489b5fd500fab51ff1484fc859bb655f32c671f307dcd733b72e8168c"
-dependencies = [
- "indexmap",
- "itoa",
- "ryu",
- "serde",
- "unsafe-libyaml-norway",
 ]
 
 [[package]]

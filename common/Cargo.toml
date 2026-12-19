@@ -1,13 +1,12 @@
 [package]
 name = "nfrp-common"
-description = "NFrp 公共库：协议、配置、错误、工具与传输层抽象"
+description = "FrpX 公共库：协议、配置、错误、工具与传输层抽象"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 readme = "README.md"   # 用本 crate 的 README（根 README 含相对路径，crates.io 上会破图）
 keywords = ["frp", "proxy", "tunnel", "protocol", "nat"]
 categories = ["network-programming"]
@@ -69,7 +68,6 @@ miniz_oxide = { workspace = true }
 futures = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-serde_norway = { workspace = true }
 unsafe-libyaml-norway = { workspace = true }
 serde_ignored = { workspace = true }
 thiserror = { workspace = true }

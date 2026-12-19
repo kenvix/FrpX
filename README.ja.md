@@ -1,6 +1,6 @@
 <div align="center">
-  <img src="assets/icons/nfrp-icon-256.png" alt="NFrp Logo" width="120">
-  <h1>NFrp</h1>
+  <img src="assets/icons/nfrp-icon-256.png" alt="FrpX Logo" width="120">
+  <h1>FrpX</h1>
   <p><b>frp の Rust 再実装。公式の wire protocol と互換</b></p>
 </div>
 
@@ -11,7 +11,7 @@
 <!-- /lang-switch -->
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-0.7.11-blue" alt="Version">
+  <img src="https://img.shields.io/badge/version-1.1.0-blue" alt="Version">
   <img src="https://img.shields.io/badge/protocol-frp%20v1%20%2F%20v2-orange" alt="Protocol">
   <img src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux-lightgrey" alt="Platform">
   <img src="https://img.shields.io/badge/license-Apache--2.0-green" alt="License">
@@ -26,7 +26,7 @@
 
 ---
 
-NFrp は [fatedier/frp](https://github.com/fatedier/frp) の Rust 再実装です。
+FrpX は [fatedier/frp](https://github.com/fatedier/frp) の Rust 再実装です。
 **公式の wire protocol v1 と v2 の両方に完全対応**しており、公式の `frps` /
 `frpc`（v0.72.1 で実測）とそのまま相互接続できます。サードパーティの frp
 サービスが配布する設定もそのまま使えます。
@@ -116,7 +116,7 @@ nfrp-common = "0.7"
 
 ### 方法 2: バイナリをダウンロード
 
-[Releases](https://github.com/Nu0vo1212/Rust-Frp/releases) からお使いの
+[Releases](https://github.com/kenvix/Rust-Frp/releases) からお使いの
 プラットフォームのパッケージを取得してください
 （Windows / Linux amd64 / Linux arm64 / Android、およびソース tarball）。
 内部のバイナリ名は `frps` / `frpc` で、公式と同じです。
@@ -146,12 +146,12 @@ nfrp-common = "0.7"
 - yamux 多重化（`transport.tcpMux`）。制御接続と作業接続が 1 本の TCP を共有
 - TLS（`transport.tls`）。公式のカスタム先頭バイト偽装を含む。サーバーは自己署名証明書を自動生成し、`certFile` / `keyFile` で差し替え可能。`trustedCaFile` でクライアント証明書（mTLS）を有効化。クライアントは `certFile` / `keyFile` で自身の身元を提示できる
 - WebSocket / WSS（`websocket = true`）。同一ポート上でパスにより自動判別し、HTTP のみ許可するファイアウォールを通過できる
-- HTTP Upgrade トランスポート（`transport.protocol = "http-upgrade"` / `http-upgrade-tls`）: HTTP `101` の後は WebSocket フレームなしで裸のバイナリを送ります。`Upgrade` は `frp` または `websocket` に偽装でき、パスとトークンは `[transport.httpUpgrade]` で設定します。**NFrp 専用:** 公式 frp v0.72.1 は `http-upgrade` プロトコルと `[transport.httpUpgrade]` を拒否するため、両端が NFrp である必要があります。`http-upgrade` は `transport.tls.enable`（既定 `true`）に従うので、平文には `enable = false`、強制 TLS には `http-upgrade-tls` を使ってください。
+- HTTP Upgrade トランスポート（`transport.protocol = "http-upgrade"` / `http-upgrade-tls`）: HTTP `101` の後は WebSocket フレームなしで裸のバイナリを送ります。`Upgrade` は `frp` または `websocket` に偽装でき、パスとトークンは `[transport.httpUpgrade]` で設定します。**FrpX 専用:** 公式 frp v0.72.1 は `http-upgrade` プロトコルと `[transport.httpUpgrade]` を拒否するため、両端が FrpX である必要があります。`http-upgrade` は `transport.tls.enable`（既定 `true`）に従うので、平文には `enable = false`、強制 TLS には `http-upgrade-tls` を使ってください。
 - Proxy Protocol v1 / v2。実際のクライアント IP を Nginx / HAProxy / バックエンドへ伝達
 
-### Windows HTTP.sys offload（NFrp 専用、既定で有効）
+### Windows HTTP.sys offload（FrpX 専用、既定で有効）
 
-**NFrp 専用拡張:** 公式 frp v0.72.1 は `[httpSys]` を未知のフィールドとして拒否します。
+**FrpX 専用拡張:** 公式 frp v0.72.1 は `[httpSys]` を未知のフィールドとして拒否します。
 Windows の frps は既定でカーネルの **HTTP.sys** を、vhost HTTP / HTTPS（TLS 終端）、
 HTTP.sys の URL プレフィックスへ接続した場合の `websocket` / `wss` と
 `http-upgrade` / `http-upgrade-tls`、および平文の `webServer` / `metricsServer` に使います。
@@ -168,7 +168,7 @@ httpsUrlPrefixes = ["https://+:443/"]  # 既存の HTTP.sys SSL バインディ�
   （`proxyBindAddr`、未設定なら `bindAddr`）から導出します。`127.0.0.1` はループバックのみ、
   `0.0.0.0` は `+`。HTTPS は HTTP.sys の SSL バインディングが**導出されるすべてのプレフィックス host**をカバーする場合のみ自動で引き受け、それ以外は raw SNI listener を残します。
 - HTTPS は `LocalMachine\My` へ証明書を入れ、`netsh http add sslcert` でバインドします。
-  非管理者のワイルドカード `+` には URL ACL が必要です。NFrp は証明書ストアや Root ストアを書きません。
+  非管理者のワイルドカード `+` には URL ACL が必要です。FrpX は証明書ストアや Root ストアを書きません。
   ```powershell
   netsh http add urlacl url=http://+:80/ user=DOMAIN\User
   netsh http add sslcert hostnameport=example.com:443 certhash=<SHA1-thumbprint> appid={00000000-0000-0000-0000-000000000000}
@@ -287,8 +287,8 @@ quic = true
 
 | 組み合わせ | 挙動 |
 |---|---|
-| NFrp × NFrp | ネゴシエーション結果に従って有効化 |
-| NFrp × 公式 frp | 標準モードにフォールバック。機能は縮退するが**接続性に影響なし** |
+| FrpX × FrpX | ネゴシエーション結果に従って有効化 |
+| FrpX × 公式 frp | 標準モードにフォールバック。機能は縮退するが**接続性に影響なし** |
 | 公式 × 公式 | まったく影響なし |
 
 `--no-default-features` でコンパイルすると拡張フィールドが丸ごと消え、
@@ -300,7 +300,7 @@ wire format は 0.6.x とバイト単位で同一になります。
 
 ### エンジニアリング品質
 
-自動テスト 2970 件を通過。実際の QUIC スタックのハンドシェイク、エンドツーエンド
+Linux で自動テスト 2807 件を通過。実際の QUIC スタックのハンドシェイク、エンドツーエンド
 統合、公式 frpc/frps から取得した暗号文に対する復号回帰を含みます。
 `cargo audit` の脆弱性検出はゼロ、許容している unmaintained 警告が 1 件
 （chrono 0.4.45、修正版なし。詳細は QUALITY.md）。CI リリース成果物には
@@ -345,7 +345,7 @@ dashboard_port = 7500
 dashboard_user = "admin"
 dashboard_pwd = "強力なパスワードに置き換えてください"
 
-# Windows のみ（NFrp 専用、既定で有効）: HTTP.sys offload
+# Windows のみ（FrpX 専用、既定で有効）: HTTP.sys offload
 # [httpSys]
 # enable = true
 # httpUrlPrefixes = ["http://+:8080/"]
@@ -372,9 +372,9 @@ type = "tcp"
 local_addr = "127.0.0.1:22"
 remote_port = 6000
 
-# 任意: NFrp 専用の HTTP Upgrade トランスポート。
+# 任意: FrpX 専用の HTTP Upgrade トランスポート。
 # 平文には [transport.tls] enable = false が必要（既定は true）。
-# http-upgrade-tls は TLS を強制。サーバーも NFrp である必要があります。
+# http-upgrade-tls は TLS を強制。サーバーも FrpX である必要があります。
 # [transport]
 # protocol = "http-upgrade"       # または http-upgrade-tls
 # [transport.httpUpgrade]
@@ -390,7 +390,7 @@ remote_port = 6000
 
 ### 公式 frp との相互接続
 
-NFrp は公式 frp のどちら側でも動作し、双方向とも実測で確認しています。
+FrpX は公式 frp のどちら側でも動作し、双方向とも実測で確認しています。
 
 | サーバー | クライアント | 状態 |
 |---|---|---|
@@ -408,7 +408,7 @@ wire magic とバージョン文字列、パッケージ内の `frps` / `frpc` �
 ## Windows サービス（SCM）
 
 Windows では、両方のバイナリが Service Control Manager（SCM）に自分自身を
-登録し、Windows サービスとして管理できます。これは NFrp の拡張で（公式 frp
+登録し、Windows サービスとして管理できます。これは FrpX の拡張で（公式 frp
 v0.72.1 に組み込みのサービスインストーラーはありません）、**Windows ビルド限定の
 組み込み機能**です。`service` サブコマンドは Windows 版にだけ存在し、
 Linux / macOS ビルドは SCM コードをコンパイルせず、サブコマンドも認識しません。
@@ -441,7 +441,7 @@ Linux にも組み込みのインストーラーはありません。リポジ�
 
 `install` のオプションは `--display-name TEXT`、`--description TEXT`、
 `--start-type auto|demand|disabled`（既定 `auto`、別名 `automatic` / `manual` /
-`disable`）です。表示名と説明を省略すると `NFrp Server` / `NFrp Client` と
+`disable`）です。表示名と説明を省略すると `FrpX Server` / `FrpX Client` と
 対応する短い説明が既定になります。`-c` / `--config` は存在するファイルを指す
 必要があり、インストール時に絶対パスが記録されます。`service run` は手動
 デバッグ用に既定値を持ちます：`--name` は `nfrp-server` / `nfrp-client`、
@@ -459,7 +459,7 @@ nfrp-client service install --name nfrp-client -c C:\ProgramData\nfrp\frpc.toml
 # 表示名・説明・スタートアップの種類を指定:
 nfrp-client service install `
   --name nfrp-client-lab `
-  --display-name "NFrp client (lab)" `
+  --display-name "FrpX client (lab)" `
   --description "Tunnel from the lab network" `
   --start-type demand `
   -c C:\ProgramData\nfrp\frpc-lab.toml
@@ -590,7 +590,7 @@ SCM はサービスを名前だけで識別します：`uninstall --name X` は 
 は NETWORK SERVICE に実行ファイルの読み取り / 実行を付与しますが、誰が書き込める
 かは確認しません。実行ファイルを置き換えられるローカルの非管理者ユーザーは、
 NETWORK SERVICE としてコードを実行できます。バイナリは管理者が管理する
-ディレクトリ（例: `C:\Program Files\NFrp`、または書き込み権限を絞った
+ディレクトリ（例: `C:\Program Files\FrpX`、または書き込み権限を絞った
 `C:\ProgramData\nfrp`）に置き、設定・証明書 / 鍵・`tokenSource` 入力・include・
 プラグインデータを他のローカルユーザーが書き込めないようにしてください。
 `tokenSource` コマンドとプラグインは NETWORK SERVICE として動作します。
@@ -718,7 +718,7 @@ ACE が失われることがあります。`service uninstall` してから `ser
   ログのタイムスタンプ自体が UTC だからです。
 - `udpPacketSize` の既定は **65507**（UDP の上限）で、公式の 1500 ではありません。
   公式と同じ挙動には `udpPacketSize = 1500` を指定してください。
-- Windows の `[httpSys]` は NFrp 専用・既定で有効な offload 層です（公式 frp に HTTP.sys offload はありません）。
+- Windows の `[httpSys]` は FrpX 専用・既定で有効な offload 層です（公式 frp に HTTP.sys offload はありません）。
   raw listener が必要なら `enable = false` にします。
 
 長めのコメント付きサンプルは
@@ -731,7 +731,7 @@ ACE が失われることがあります。`service uninstall` してから `ser
 **0.7.11（Round 26）以降:**
 
 - **Windows: HTTP.sys offload が既定で有効。** `vhostHTTPSPort` に HTTP.sys の SSL バインディングがあると TLS は HTTP.sys が終端し、そのポートの `https` SNI パススルーと vhost `CONNECT` は使えなくなり、証明書は全 vhost ドメインをカバーする必要があります。非管理者のワイルドカードプレフィックスには URL ACL、HTTPS には `LocalMachine\My` と `netsh http add sslcert` が必要です。`[httpSys] enable = false` で従来の raw listener を維持できます。
-- **NFrp 専用 HTTP 拡張。** `[httpSys]`、`[transport.httpUpgrade]`、`transport.protocol = "http-upgrade"` / `"http-upgrade-tls"` は公式 frp v0.72.1 では未知のフィールド / 不正なプロトコルとして拒否されます。`http-upgrade` は両端が NFrp である必要があり、`httpSys` は NFrp サーバーのオプションです。
+- **FrpX 専用 HTTP 拡張。** `[httpSys]`、`[transport.httpUpgrade]`、`transport.protocol = "http-upgrade"` / `"http-upgrade-tls"` は公式 frp v0.72.1 では未知のフィールド / 不正なプロトコルとして拒否されます。`http-upgrade` は両端が FrpX である必要があり、`httpSys` は FrpX サーバーのオプションです。
 
 0.5.2 以降、**挙動の変更**がいくつかあります。アップグレード前に確認してください。
 
@@ -749,7 +749,7 @@ ACE が失われることがあります。`service uninstall` してから `ser
 |---|---|---|
 | リモートから投入するプロキシに**プラグインを持たせられなくなった**（`plugin` / `pluginUser` / `pluginPasswd` / `pluginHostHeaderRewrite` / `pluginStripPrefix`） | ダッシュボードから投入されたプラグイン付きプロキシは拒否 | プラグインは**ローカル設定ファイル**にのみ書けます（プラグインはクライアントが「何になるか」を決めるもので、サーバーがリモートで指定すべきではないため）。内部サービスへは通常の tcp/http プロキシを使ってください |
 | リモートからの操作で**設定ファイルのプロキシを削除 / 上書きできない** | それらへの追加削除は明示的なエラーを返す | ローカル設定を編集してください。ダッシュボードは自身が作った動的プロキシ（とストアから復元したもの）だけを管理します |
-| 作業接続に資格情報が必要 | **公式 frpc への影響なし**（既定では送らないため、サーバーは「送信元 IP 一致」に戻る） | 対応不要。NFrp 0.5.5 以降のクライアントは自動で宣言して送ります |
+| 作業接続に資格情報が必要 | **公式 frpc への影響なし**（既定では送らないため、サーバーは「送信元 IP 一致」に戻る） | 対応不要。FrpX 0.5.5 以降のクライアントは自動で宣言して送ります |
 
 **0.5.6 以降に 3 点追加**（意図的な挙動変更。第 5 回を参照）:
 
@@ -828,13 +828,13 @@ ACE が失われることがあります。`service uninstall` してから `ser
 
 Round 28 で HTTP、管理 API、数値設定、OIDC、VirtualNet、プラグインの残りの差分を埋めました。以下は特記なき限りテストで固定されています。
 
-- **h2c（平文 HTTP/2）**: raw vhost リスナー（および raw 主ポートの HTTP vhost mux）は prior-knowledge `PRI * HTTP/2.0...` を受け付け、HTTP/1.1 と同一ポートで共用します。上限は Go の HTTP/2 既定値（同時ストリーム 250、ヘッダーリスト 64 KiB、ハンドシェイク 10 秒）。`Upgrade: h2c` は未実装（公式と同じ）。h2 `CONNECT` と RFC 8441 WebSocket は NFrp のスーパーセットです（公式 frps は 500 / PROTOCOL_ERROR）。HTTP.sys の HTTP/2 は TLS のみで、Windows 既定では `vhostHTTPPort` を引き受けるため、h2c には `[httpSys] enable = false` か raw ポートが必要です。
+- **h2c（平文 HTTP/2）**: raw vhost リスナー（および raw 主ポートの HTTP vhost mux）は prior-knowledge `PRI * HTTP/2.0...` を受け付け、HTTP/1.1 と同一ポートで共用します。上限は Go の HTTP/2 既定値（同時ストリーム 250、ヘッダーリスト 64 KiB、ハンドシェイク 10 秒）。`Upgrade: h2c` は未実装（公式と同じ）。h2 `CONNECT` と RFC 8441 WebSocket は FrpX のスーパーセットです（公式 frps は 500 / PROTOCOL_ERROR）。HTTP.sys の HTTP/2 は TLS のみで、Windows 既定では `vhostHTTPPort` を引き受けるため、h2c には `[httpSys] enable = false` か raw ポートが必要です。
 - **HTTP.sys**: `https://` プレフィックスは TLS 終端後にマッチするので `wss` / `http-upgrade-tls` のみ。平文 `websocket` / `http-upgrade` は `http://` プレフィックスのみです。読み終えた fixed / chunked の POST/PUT は keep-alive を維持し、不正な上流レスポンスヘッダー / フレーミングは fail closed。body なし・`Content-Length` なしの POST は HTTP.sys が 411 を返すため `Content-Length: 0` を付けてください。自動 HTTPS 引き受けには導出される全プレフィックス host をカバーする SSL バインディングが必要です。Ctrl+C では raw TCP/vhost と HTTP.sys の処理中リクエストを最大 5 秒ドレインします（best-effort、公式 frp はドレインしません）。yamux の終了競合は未解決です。
 - **vhost HTTP**: `X-Forwarded-For` は peer を追記、`X-Forwarded-Host` / `X-Forwarded-Proto` は元の Host / scheme で上書き、`Forwarded` は削除、`X-Real-IP` はクライアントが送った場合のみ転送（自動追加なし）。`OPTIONS *` はルーティング / 認証前に 200。401/407 は realm `Restricted`、Go と同じ本文で keep-alive 可能。gzip の自動ネゴシエーション / 復号は Go 準拠（HEAD/Range は自動付与なし）。レスポンスの HTTP バージョンはリクエストに合わせて正規化。レスポンスの CL+TE は TE 優先・CL 削除、同値の重複 CL は統合、204/304 は CL なし。Round 29 ではリクエスト側 CL+TE と同値の重複 CL も正規化され、非 chunked TE は 501 です（下記参照）。
 - **pprof / 静的配信**: `/debug/pprof/profile` の既定は 30 秒、正の待機は最大 300 秒、Go `int64` duration オーバーフローは即時完了。長待機は独立した 16 スロットのゲートで、満杯時は 503。64 ビット Unix x86_64/aarch64 はネイティブサンプリング、その他（Windows 含む）は構造的に妥当な合成 pprof を 200 で返します。`trace` は構造的に妥当な合成 Go 1.26 execution trace v2（200、`go tool trace` で開けます）。heap / allocs / goroutine / block / mutex / threadcreate は合成 pprof。`webServer` の pprof は匿名、`metricsServer` は Basic Auth が必要です。`assetsDir` は公式レイアウト（`/` → 301 `/static/`、`/static/*`）、GET のみ（HEAD 405）、トラバーサル / シンボリックリンク対策、404。
-- **クライアント管理 / CLI**: `GET /api/status` は既定で公式 `{proxyType: [...]}` map、NFrp の rich state は `?format=nfrp`。ブラウザ由来の書き込みは loopback `Origin` と `X-Nfrp-Client: 1` が必要ですが、ブラウザヘッダーのない Basic Auth の公式 CLI/SDK は省略可能です。`--api-timeout` は Go duration。usage error は 1、`--help` / `-v` は 0、`nathole` は help を表示して 0。ローカル Web は同時 128 接続・リクエスト全体の読み取り 10 秒タイムアウト。`[store]` は公式 frpc JSON（`proxies` + `visitors`、camelCase `localIP` / `localPort`）、移行 / 書き換え前に `.bak`、`/api/store/proxies*` と `/api/store/visitors*` に対応。
+- **クライアント管理 / CLI**: `GET /api/status` は既定で公式 `{proxyType: [...]}` map、FrpX の rich state は `?format=nfrp`。ブラウザ由来の書き込みは loopback `Origin` と `X-Nfrp-Client: 1` が必要ですが、ブラウザヘッダーのない Basic Auth の公式 CLI/SDK は省略可能です。`--api-timeout` は Go duration。usage error は 1、`--help` / `-v` は 0、`nathole` は help を表示して 0。ローカル Web は同時 128 接続・リクエスト全体の読み取り 10 秒タイムアウト。`[store]` は公式 frpc JSON（`proxies` + `visitors`、camelCase `localIP` / `localPort`）、移行 / 書き換え前に `.bak`、`/api/store/proxies*` と `/api/store/visitors*` に対応。
 - **数値設定**: Go `int64` フィールドは負値をパース / verify で受け入れ、実行時は公式と同じ意味を保ちます（QUIC も同様）。`7000.0` / `1e3` などの整値 float は可、`7000.5` は不可。`serverPort` は `int64`（`-1` / `65536` は verify 通過・dial 時にエラー、`0` は 7000）。`remotePort` は従来通り `u16` の早期検証（`-1` は拒否）。`nfrp-server verify` の `-c` なしは “the configuration file is not specified” を表示して 0、`verify -c` は追加の設定 flag を無視します。
-- **OIDC / VirtualNet / プラグイン**: Windows は CurrentUser ROOT と LocalMachine ROOT の両方を読み、`useSystemCa` も同じローダーを使います。OIDC の `trustedCaFile` はシステムルートを置換。公式 frpc の OIDC クライアントは自身の wire 名を維持し（subject prefix なし）、NFrp クライアントは従来通り subject namespace です。VirtualNet は IPv4 / IPv6 対応（`fd00::2/64`、`fd00::/64`、ICMPv6 / ND）、Wintun 名は `nfrp-<pid>-<seq>-<rand>`、`virtual_net` visitor は `vnet_port` 経由で stcp ではありません。NFrp の VirtualNet 制御プレーンは公式 frp と**非互換**です。`https2http` / `https2https` は既定 ALPN `h2` + `http/1.1`、`enableHTTP2=false` で `http/1.1` のみ、SNI / Host 不一致は 421。`static_file` は公式の prefix / GET-only、Range / IMS / 404。KCP は kcp-go の 10+3 FEC と既定 TLS（`tls.enable=true` + `0x17`）で公式と相互接続可能。QUIC の `tls.enable=false` は CA / 証明書 / `useSystemCa` を無視し insecure-skip-verify・クライアント証明書なし（QUIC 自体は暗号化のまま）。
+- **OIDC / VirtualNet / プラグイン**: Windows は CurrentUser ROOT と LocalMachine ROOT の両方を読み、`useSystemCa` も同じローダーを使います。OIDC の `trustedCaFile` はシステムルートを置換。公式 frpc の OIDC クライアントは自身の wire 名を維持し（subject prefix なし）、FrpX クライアントは従来通り subject namespace です。VirtualNet は IPv4 / IPv6 対応（`fd00::2/64`、`fd00::/64`、ICMPv6 / ND）、Wintun 名は `nfrp-<pid>-<seq>-<rand>`、`virtual_net` visitor は `vnet_port` 経由で stcp ではありません。FrpX の VirtualNet 制御プレーンは公式 frp と**非互換**です。`https2http` / `https2https` は既定 ALPN `h2` + `http/1.1`、`enableHTTP2=false` で `http/1.1` のみ、SNI / Host 不一致は 421。`static_file` は公式の prefix / GET-only、Range / IMS / 404。KCP は kcp-go の 10+3 FEC と既定 TLS（`tls.enable=true` + `0x17`）で公式と相互接続可能。QUIC の `tls.enable=false` は CA / 証明書 / `useSystemCa` を無視し insecure-skip-verify・クライアント証明書なし（QUIC 自体は暗号化のまま）。
 
 ## Round 29 公式 frp v0.72.1 との整合メモ
 
@@ -842,11 +842,11 @@ Round 29 は pprof、HTTP 解析、管理 API、プラグイン、設定、OIDC�
 
 - **pprof**: `/debug/pprof/trace` は構造的に妥当な合成 Go 1.26 execution trace v2（200、`go tool trace` で開けます）を返し、501 ではなくなりました。profile / trace / delta の正の待機は最大 300 秒、Go `int64` duration オーバーフローは即時完了、長待機は独立した 16 スロットのゲート（満杯時 503）です。heap / allocs / goroutine / block / mutex / threadcreate は合成/metadata pprof のままです。
 - **h2c / HTTP.sys / vhost**: 1xx 後の `RST_STREAM` で handler を取消、`:authority` 欠落時は `Host` にフォールバック、早期 413 は有界の猶予、CL 不一致は残余ストリームを RST。HTTP.sys は HTTPS の可能性がある場合のみ `netsh http show sslcert` を実行し、WS/upgrade の生 TE を保持。リクエスト CL+TE / 同値の重複 CL は正規化され、非 chunked TE は 501、不正 chunk は 404。`Date`、Content-Type sniff、HTTP/1.0 の版/フレーミング/keep-alive、gzip 境界、`Expect: 100-continue` の応答と転送が Go 準拠です。
-- **管理 HTTP**: API の HEAD は 405、未知 `/api/v2/*` は plain-text 404、Basic Auth の realm は `Restricted`、公式 `/healthz` は 200 空 body（NFrp 拡張 `/api/healthz` は `ok`）、既定 favicon は 200、percent-encoded DELETE も CSRF を通過します。
+- **管理 HTTP**: API の HEAD は 405、未知 `/api/v2/*` は plain-text 404、Basic Auth の realm は `Restricted`、公式 `/healthz` は 200 空 body（FrpX 拡張 `/api/healthz` は `ok`）、既定 favicon は 200、percent-encoded DELETE も CSRF を通過します。
 - **プラグイン**: `static_file` は `MakeHTTPGzipHandler` の怪癖（大文字小文字を区別する `gzip` 部分一致、200/301/304/412/206/エラー）、multi-range、`If-Range`、条件バリデータ、`Date`、index symlink confinement に対応。`http_proxy` は auth（任意 scheme の base64 と user/password いずれか必須）、CONNECT、gzip、CL/バッファリング、重複 Host 400 を公式準拠に。ブリッジの SNI/Host 421 は任意の合法 scheme の absolute URI authority を使い、重複 Host は 400。SOCKS5 は失敗時 REP 5/4、成功時は実 BND を返します。
 - **設定 / OIDC**: legacy INI include は `[common]` なしでも INI（glob、後勝ち）、TOML include は strict TOML。`localIP` 省略時 127.0.0.1、`localPort` 省略/空は 0。`proxyProtocolVersion` は `""`/`"v1"`/`"v2"` の完全一致で `[proxies.transport]` に置きます。`allowPorts` は Go の zero 値意味論、`-c ""` は未指定扱い。OIDC は discovery の issuer 完全一致・署名 alg 制限、未知 kid / 古い JWKS での単一飛行・10 秒間隔・10 秒上限の同期更新、空 sub の正当な subject 扱い、公式 frps 接続時の wire 名を設定 `user` にフォールバックします。
 - **NLink / 混在相互運用**: `features = []` は trace を暗黙有効化せず、有効能力なしなら preamble なし。`batch_work_conn` は双方交渉時のみ送信しサーバー上限で clamp。`knock_secret` で組み込み knocker が明示 TCP `remotePort` に 33 バイトを周期送信（自動割当ポートは未対応、visitor と同一 source IP が必要）。公式 frpc の `IP:port` QUIC SNI を許容、NatHole 信令の graceful shutdown、登録中 work conn の p2p route 保持、Windows KCP の一時 recv error 許容、tcpmux の 404/custom404 と CONNECT 解析を修正しました。
-- **VirtualNet / I/O**: 既定は native `vnet_port`、`virtualNet.mode = "official"` は NFrp クライアント専用の公式 STCP wire モード（IPv4/IPv6 相互運用済み）。Linux io_uring は既定 off のまま、既定の TLS/yamux では到達せず、Round 29 の WSL2 再測定も利得なし（21.0 / 17.9 / 21.3 MiB/s）。CI は optional 経路をビルド・テストし、`bench_relay.py --no-tls` で裸 TCP に到達します。Windows IOCP は Tokio/mio のままです。
+- **VirtualNet / I/O**: 既定は native `vnet_port`、`virtualNet.mode = "official"` は FrpX クライアント専用の公式 STCP wire モード（IPv4/IPv6 相互運用済み）。Linux io_uring は既定 off のまま、既定の TLS/yamux では到達せず、Round 29 の WSL2 再測定も利得なし（21.0 / 17.9 / 21.3 MiB/s）。CI は optional 経路をビルド・テストし、`bench_relay.py --no-tls` で裸 TCP に到達します。Windows IOCP は Tokio/mio のままです。
 
 ## 品質保証
 
@@ -854,7 +854,7 @@ Round 29 は pprof、HTTP 解析、管理 API、プラグイン、設定、OIDC�
 ```bash
 cargo fmt --all -- --check                              # フォーマット
 cargo clippy --workspace --all-targets -- -D warnings   # 静的解析、警告 0
-cargo test --workspace                                  # 2970 通過 / 0 失敗 / 16 ignored（Windows）/ 13（Linux）
+cargo test --workspace                                  # 2807 通過 / 0 失敗 / 13 ignored（Linux）
 ```
 
 ignored の件数はプラットフォームで異なります。Windows は 16 件（管理者権限と
@@ -933,10 +933,10 @@ docker run --rm -p 17000:17000 -p 17002:17002/udp \
   対応（`virtualNet.address = "fd00::2/64"`、`[vnet] subnet = "fd00::/64"`；`network` は仮想ネットワーク名、IPv6 は
   ゲートウェイ `::1`、ICMPv6 echo と Neighbor Discovery に応答）。Windows の
   アダプター名は一意な `nfrp-<pid>-<seq>-<rand>`。`virtual_net` ビジタープラグインは
-  stcp ではなく、ネイティブ VirtualNet が `vnet_port` 経由で扱います。NFrp の
+  stcp ではなく、ネイティブ VirtualNet が `vnet_port` 経由で扱います。FrpX の
   VirtualNet 制御プレーンは公式 frp と**非互換**（フレーム形式は同じ、制御チャネルが
-  異なる）で、デフォルトでは両端とも NFrp が必要です。Round 29 のオプトイン
-  `virtualNet.mode = "official"`（NFrp クライアント側のみ）を使うと、公式 STCP
+  異なる）で、デフォルトでは両端とも FrpX が必要です。Round 29 のオプトイン
+  `virtualNet.mode = "official"`（FrpX クライアント側のみ）を使うと、公式 STCP
   `virtual_net` 線プロトコルで公式 frp v0.72.1 と相互接続できます（詳細は
   [README.md](README.md#official-wire-virtualnet-round-29-opt-in)）。
   `[virtualNet]` の実行時設定（`mode` / `address` / `mtu` と native 側の
@@ -993,7 +993,7 @@ docker run --rm -p 17000:17000 -p 17002:17002/udp \
   > 回帰テスト（`server/src/dashboard.rs::web_server_tls_真实_https_和_hsts`）もある。
   > 元の記述は履歴を書き換えないために残しており、現在の状態はこの行による。
 
-  > `udpPacketSize` の既定値は**意図的に公式と異なる**: 公式の既定は 1500 だが、NFrp は
+  > `udpPacketSize` の既定値は**意図的に公式と異なる**: 公式の既定は 1500 だが、FrpX は
   > 一貫して 65507（UDP の上限）を使ってきた。1500 に変えると既存利用者の大きな UDP データグラムが
   > **黙って切り捨てられる**（パケットは届くが内容が欠ける）—— エラーより遥かに原因究明が難しい。
   > 公式の挙動に合わせたい配備では `udpPacketSize = 1500` を明示的に設定すればよい。

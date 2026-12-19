@@ -5,7 +5,7 @@
 
 use thiserror::Error;
 
-/// NFrp 的库级错误。
+/// FrpX 的库级错误。
 #[derive(Debug, Error)]
 pub enum Error {
     /// 底层 IO 错误。

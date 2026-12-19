@@ -566,7 +566,7 @@ pub struct ClientState {
     ///
     /// 容量：见 [`REGISTERED_WIRES_SNAPSHOT_MAX_BYTES`]。
     registered_wires_snapshot: Mutex<HashMap<String, RegisteredWire>>,
-    /// 本会话**协商成功**的 NFrp 私有能力（见 [`NfrpCaps`]）。
+    /// 本会话**协商成功**的 FrpX 私有能力（见 [`NfrpCaps`]）。
     ///
     /// 只有这里为真，服务端才可以往这个客户端发管理命令。
     /// 官方 frpc 不会声明能力，所以永远是全关。

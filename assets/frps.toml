@@ -1,10 +1,17 @@
 # ============================================================
-# frps 配置（NFrp 实现，兼容原版 frp 的 v1 / v2 线协议）
+# frps 配置（FrpX 实现，兼容原版 frp 的 v1 / v2 线协议）
 # 用法： frps -c frps.toml
 # 说明：这是长版手工示例；`frps --gen-config` 输出的是更短的内嵌 starter 模板。
 # ============================================================
 
 # ---- 基础 ----
+# 通过共享目录向 Nginx 发布 HTTP 网站，由 Nginx 终止 TLS。
+# nginxBridge = "/run/frpx"
+
+# 与 Nginx HoneyPot 共享封禁名单。启用前请确认服务端能读取共享表。
+# honeypotEnabled = true
+# honeypotTable = "/run/honeypot/table"
+
 bind_addr = "0.0.0.0"
 # 控制连接与工作连接复用同一个端口（与原版 frp 一致）
 bind_port = 7000
@@ -77,7 +84,7 @@ vhost_https_port = 8443
 # 支持 routeByHTTPUser 二级路由与 httpUser 鉴权。不配就不启用 tcpmux 代理。
 # 客户端侧对应 multiplexer = "httpconnect"。
 # tcpmux_http_connect_port = 7004
-# 把 CONNECT 原样转给内网（由内网自己回 200），而不是由 NFrp 先应答：
+# 把 CONNECT 原样转给内网（由内网自己回 200），而不是由 FrpX 先应答：
 # tcpmux_passthrough = false
 
 # ---- 虚拟主机行为（v0.5.1 新增）----
@@ -184,7 +191,7 @@ hot_reload = false
 # 不是一回事：http / https / tcpmux / stcp 这些不占公网端口的只算代理数。
 # max_ports_per_client = 20
 
-# ---- group 负载均衡策略（v0.6.3 新增，NFrp 扩展项）----
+# ---- group 负载均衡策略（v0.6.3 新增，FrpX 扩展项）----
 # 同 group 的多个代理共享一个公网端口，用户连接在它们之间分摊。
 #
 #   roundrobin（默认）  严格 1/N 轮询。**与官方 frp 的行为一致**
@@ -200,7 +207,7 @@ hot_reload = false
 # 客户端 / 服务端的互通。
 # lb_policy = "leastconn"
 
-# ---- KCP 会话表上限（v0.6.3 新增，NFrp 扩展项）----
+# ---- KCP 会话表上限（v0.6.3 新增，FrpX 扩展项）----
 # KCP 是"每个 UDP 源端口一个会话"的模型，每会话约占 15.3 KB。
 # 这个值直接决定内存上界：值 × 15.3 KB。
 #

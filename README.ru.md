@@ -1,6 +1,6 @@
 <div align="center">
-  <img src="assets/icons/nfrp-icon-256.png" alt="NFrp Logo" width="120">
-  <h1>NFrp</h1>
+  <img src="assets/icons/nfrp-icon-256.png" alt="FrpX Logo" width="120">
+  <h1>FrpX</h1>
   <p><b>Реализация frp на Rust, совместимая с официальным протоколом</b></p>
 </div>
 
@@ -11,7 +11,7 @@
 <!-- /lang-switch -->
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-0.7.11-blue" alt="Version">
+  <img src="https://img.shields.io/badge/version-1.1.0-blue" alt="Version">
   <img src="https://img.shields.io/badge/protocol-frp%20v1%20%2F%20v2-orange" alt="Protocol">
   <img src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux-lightgrey" alt="Platform">
   <img src="https://img.shields.io/badge/license-Apache--2.0-green" alt="License">
@@ -26,7 +26,7 @@
 
 ---
 
-NFrp — это реализация [fatedier/frp](https://github.com/fatedier/frp) на Rust.
+FrpX — это реализация [fatedier/frp](https://github.com/fatedier/frp) на Rust.
 Она **полностью совместима с официальным протоколом передачи данных, и v1, и v2**,
 и напрямую работает с официальными `frps` / `frpc` (проверено на v0.72.1).
 Конфигурации, которые выдают сторонние frp-платформы, подходят без изменений.
@@ -118,7 +118,7 @@ nfrp-common = "0.7"
 ### Вариант 2: скачать бинарные файлы
 
 Возьмите пакет для своей платформы из
-[Releases](https://github.com/Nu0vo1212/Rust-Frp/releases)
+[Releases](https://github.com/kenvix/Rust-Frp/releases)
 (Windows / Linux amd64 / Linux arm64 / Android, а также архив исходников).
 Внутри бинарные файлы называются `frps` / `frpc`, как у официального frp.
 
@@ -147,12 +147,12 @@ nfrp-common = "0.7"
 - Мультиплексирование yamux (`transport.tcpMux`): управляющее и рабочие соединения используют один TCP
 - TLS (`transport.tls`), включая официальную маскировку первого байта. Сервер сам создаёт самоподписанный сертификат; можно указать `certFile` / `keyFile`; `trustedCaFile` включает клиентские сертификаты (mTLS). Клиент может предъявить свою идентичность через `certFile` / `keyFile`
 - WebSocket / WSS (`websocket = true`) с автоопределением по пути на том же порту — проходит через межсетевые экраны, разрешающие только HTTP
-- Транспорт HTTP Upgrade (`transport.protocol = "http-upgrade"` / `http-upgrade-tls`): после ответа `101` передаётся необработанный двоичный поток без кадров WebSocket; `Upgrade` равен `frp` или маскируется под `websocket`, путь и токен задаются в `[transport.httpUpgrade]`. **Только для NFrp:** официальный frp v0.72.1 отклоняет `http-upgrade` и `[transport.httpUpgrade]`, поэтому обе стороны должны быть NFrp. `http-upgrade` наследует `transport.tls.enable` (по умолчанию `true`): для открытого текста задайте `enable = false`, для принудительного TLS используйте `http-upgrade-tls`.
+- Транспорт HTTP Upgrade (`transport.protocol = "http-upgrade"` / `http-upgrade-tls`): после ответа `101` передаётся необработанный двоичный поток без кадров WebSocket; `Upgrade` равен `frp` или маскируется под `websocket`, путь и токен задаются в `[transport.httpUpgrade]`. **Только для FrpX:** официальный frp v0.72.1 отклоняет `http-upgrade` и `[transport.httpUpgrade]`, поэтому обе стороны должны быть FrpX. `http-upgrade` наследует `transport.tls.enable` (по умолчанию `true`): для открытого текста задайте `enable = false`, для принудительного TLS используйте `http-upgrade-tls`.
 - Proxy Protocol v1 / v2 для передачи реального IP клиента в Nginx / HAProxy / приложение
 
-### Windows HTTP.sys offload (только NFrp, по умолчанию включён)
+### Windows HTTP.sys offload (только FrpX, по умолчанию включён)
 
-**Расширение только для NFrp:** официальный frp v0.72.1 отклоняет `[httpSys]` как неизвестное поле.
+**Расширение только для FrpX:** официальный frp v0.72.1 отклоняет `[httpSys]` как неизвестное поле.
 На Windows frps по умолчанию использует ядро **HTTP.sys** для vhost HTTP/HTTPS (с завершением TLS),
 для `websocket` / `wss` и `http-upgrade` / `http-upgrade-tls` при подключении к URL-префиксу HTTP.sys,
 а также для открытых `webServer` / `metricsServer`. `webServer.tls` / `metricsServer.tls`
@@ -169,7 +169,7 @@ httpsUrlPrefixes = ["https://+:443/"]  # нужна существующая SSL
   привязки (`proxyBindAddr`, иначе `bindAddr`). `127.0.0.1` остаётся loopback, `0.0.0.0` даёт `+`.
   HTTPS автоматически перехватывается только если SSL-привязка HTTP.sys покрывает **все выведенные хосты-префиксы**; иначе остаётся raw SNI listener.
 - Сертификаты HTTPS импортируются в `LocalMachine\My` и привязываются через `netsh http add sslcert`.
-  Для wildcard `+` без прав администратора нужен URL ACL. NFrp не пишет в хранилище сертификатов и Root store.
+  Для wildcard `+` без прав администратора нужен URL ACL. FrpX не пишет в хранилище сертификатов и Root store.
   ```powershell
   netsh http add urlacl url=http://+:80/ user=DOMAIN\User
   netsh http add sslcert hostnameport=example.com:443 certhash=<SHA1-thumbprint> appid={00000000-0000-0000-0000-000000000000}
@@ -293,8 +293,8 @@ quic = true
 
 | Комбинация | Поведение |
 |---|---|
-| NFrp × NFrp | Включается по результату согласования |
-| NFrp × официальный frp | Возврат к стандартному режиму; функции урезаются, но **связность не страдает** |
+| FrpX × FrpX | Включается по результату согласования |
+| FrpX × официальный frp | Возврат к стандартному режиму; функции урезаются, но **связность не страдает** |
 | официальный × официальный | Не затрагивается вовсе |
 
 Сборка с `--no-default-features` полностью убирает поля расширения; формат
@@ -306,7 +306,7 @@ quic = true
 
 ### Качество инженерии
 
-2970 автоматических тестов, включая рукопожатие на реальном стеке QUIC,
+В Linux пройдено 2807 автоматических тестов, включая рукопожатие на реальном стеке QUIC,
 сквозную интеграцию и регрессии расшифровки на шифртексте, снятом с
 официальных frpc/frps; `cargo audit` не находит уязвимостей, но сообщает одно
 допустимое предупреждение unmaintained (chrono 0.4.45, исправленной версии нет;
@@ -352,7 +352,7 @@ dashboard_port = 7500
 dashboard_user = "admin"
 dashboard_pwd = "замените на надёжный пароль"
 
-# Только Windows (только NFrp, по умолчанию включено): HTTP.sys offload
+# Только Windows (только FrpX, по умолчанию включено): HTTP.sys offload
 # [httpSys]
 # enable = true
 # httpUrlPrefixes = ["http://+:8080/"]
@@ -379,9 +379,9 @@ type = "tcp"
 local_addr = "127.0.0.1:22"
 remote_port = 6000
 
-# Необязательно: транспорт HTTP Upgrade только для NFrp.
+# Необязательно: транспорт HTTP Upgrade только для FrpX.
 # Для открытого текста задайте [transport.tls] enable = false (по умолчанию true);
-# http-upgrade-tls принудительно включает TLS. Сервер тоже должен быть NFrp.
+# http-upgrade-tls принудительно включает TLS. Сервер тоже должен быть FrpX.
 # [transport]
 # protocol = "http-upgrade"       # или http-upgrade-tls
 # [transport.httpUpgrade]
@@ -397,7 +397,7 @@ remote_port = 6000
 
 ### Совместимость с официальным frp
 
-NFrp работает на любой стороне официального frp; оба направления проверены
+FrpX работает на любой стороне официального frp; оба направления проверены
 на практике:
 
 | Сервер | Клиент | Статус |
@@ -418,7 +418,7 @@ NFrp работает на любой стороне официального fr
 
 В Windows оба бинарных файла могут регистрироваться в диспетчере служб
 Service Control Manager (SCM) и работать как службы Windows. Это расширение
-NFrp (у официального frp v0.72.1 нет встроенного установщика служб) и
+FrpX (у официального frp v0.72.1 нет встроенного установщика служб) и
 **встроенная функциональность только для Windows**: подкоманда `service` есть
 только в Windows-сборках; сборки для Linux/macOS не компилируют код SCM и не
 распознают эту подкоманду. В Linux встроенного установщика тоже нет —
@@ -452,8 +452,8 @@ UAC). Команды сами не запрашивают повышение п�
 
 Параметры `install`: `--display-name TEXT`, `--description TEXT` и
 `--start-type auto|demand|disabled` (по умолчанию `auto`; синонимы `automatic`,
-`manual`, `disable`). По умолчанию отображаемое имя — `NFrp Server` /
-`NFrp Client`, описание — соответствующая короткая строка. `-c` / `--config`
+`manual`, `disable`). По умолчанию отображаемое имя — `FrpX Server` /
+`FrpX Client`, описание — соответствующая короткая строка. `-c` / `--config`
 должен указывать на существующий файл; установщик записывает его абсолютный путь.
 У `service run` для ручной отладки остаются значения по умолчанию: `--name` —
 `nfrp-server` / `nfrp-client`, конфиг выбирается как `-c` у подкоманды → верхне-
@@ -470,7 +470,7 @@ nfrp-client service install --name nfrp-client -c C:\ProgramData\nfrp\frpc.toml
 # Свои отображаемое имя, описание и тип запуска:
 nfrp-client service install `
   --name nfrp-client-lab `
-  --display-name "NFrp client (lab)" `
+  --display-name "FrpX client (lab)" `
   --description "Tunnel from the lab network" `
   --start-type demand `
   -c C:\ProgramData\nfrp\frpc-lab.toml
@@ -604,7 +604,7 @@ visitor-соединения ждут следующую сессию.
 проверяет, кто может его записывать. Локальный непривилегированный пользователь,
 который может заменить файл, получает выполнение кода от имени NETWORK SERVICE.
 Размещайте бинарник в каталоге под контролем администратора (например,
-`C:\Program Files\NFrp` или `C:\ProgramData\nfrp` с ограниченной записью) и
+`C:\Program Files\FrpX` или `C:\ProgramData\nfrp` с ограниченной записью) и
 не разрешайте другим локальным пользователям запись в конфиг, сертификаты/ключи,
 входные данные `tokenSource`, include-файлы и данные плагинов — команды
 `tokenSource` и плагины работают от имени NETWORK SERVICE.
@@ -737,7 +737,7 @@ icacls "C:\ProgramData\nfrp\store" /grant "*S-1-5-20:(OI)(CI)(M)"
   времени), потому что сами отметки времени в журналах уже в UTC.
 - `udpPacketSize` по умолчанию **65507** (предел UDP), а не 1500 как в официальной версии;
   для поведения официальной версии задайте `udpPacketSize = 1500`.
-- `[httpSys]` на Windows — слой offload только для NFrp, включённый по умолчанию (в официальном frp
+- `[httpSys]` на Windows — слой offload только для FrpX, включённый по умолчанию (в официальном frp
   HTTP.sys offload нет); для raw-listener задайте `enable = false`.
 
 Подробные примеры с комментариями — в
@@ -750,7 +750,7 @@ icacls "C:\ProgramData\nfrp\store" /grant "*S-1-5-20:(OI)(CI)(M)"
 **С 0.7.11 (Round 26):**
 
 - **Windows: HTTP.sys offload включён по умолчанию.** Если у `vhostHTTPSPort` есть SSL-привязка HTTP.sys, TLS завершает HTTP.sys: `https` SNI-passthrough на этом порту и vhost `CONNECT` перестают работать, а сертификат должен покрывать все vhost-домены. Для wildcard-префиксов без администратора нужен URL ACL; для HTTPS — сертификат в `LocalMachine\My` и `netsh http add sslcert`. Задайте `[httpSys] enable = false`, чтобы сохранить прежние raw-listener.
-- **HTTP-расширения только для NFrp.** `[httpSys]`, `[transport.httpUpgrade]` и `transport.protocol = "http-upgrade"` / `"http-upgrade-tls"` официальный frp v0.72.1 отклоняет как неизвестные поля/протокол. `http-upgrade` требует NFrp с обеих сторон; `httpSys` — опция сервера NFrp.
+- **HTTP-расширения только для FrpX.** `[httpSys]`, `[transport.httpUpgrade]` и `transport.protocol = "http-upgrade"` / `"http-upgrade-tls"` официальный frp v0.72.1 отклоняет как неизвестные поля/протокол. `http-upgrade` требует FrpX с обеих сторон; `httpSys` — опция сервера FrpX.
 
 Начиная с 0.5.2 есть несколько **изменений поведения**, которые стоит
 проверить до обновления:
@@ -769,7 +769,7 @@ icacls "C:\ProgramData\nfrp\store" /grant "*S-1-5-20:(OI)(CI)(M)"
 |---|---|---|
 | Прокси, приходящие удалённо, **больше не могут нести плагины** (`plugin` / `pluginUser` / `pluginPasswd` / `pluginHostHeaderRewrite` / `pluginStripPrefix`) | Прокси с плагином из панели отклоняются | Плагины задаются только в **локальном файле конфигурации** (плагин определяет, «чем становится» клиент, и сервер не должен задавать это удалённо). Для доступа к внутренним сервисам используйте обычный tcp/http прокси |
 | Удалённые операции **не могут удалять или переопределять прокси из файла конфигурации** | Добавление и удаление таких прокси из панели возвращает явную ошибку | Правьте локальную конфигурацию; панель управляет только созданными ею динамическими прокси (и восстановленными из хранилища) |
-| Рабочим соединениям нужны учётные данные | **На официальный frpc не влияет** (он их не отправляет, сервер возвращается к проверке «тот же исходный IP») | Ничего. Клиенты NFrp ≥ 0.5.5 объявляют и отправляют их автоматически |
+| Рабочим соединениям нужны учётные данные | **На официальный frpc не влияет** (он их не отправляет, сервер возвращается к проверке «тот же исходный IP») | Ничего. Клиенты FrpX ≥ 0.5.5 объявляют и отправляют их автоматически |
 
 **Три дополнения с 0.5.6** (намеренные изменения поведения; см. раунд 5):
 
@@ -852,13 +852,13 @@ icacls "C:\ProgramData\nfrp\store" /grant "*S-1-5-20:(OI)(CI)(M)"
 
 Round 28 закрыл оставшиеся различия в HTTP, admin API, числовой конфигурации, OIDC, VirtualNet и плагинах. Если не указано иное, поведение закреплено тестами.
 
-- **h2c (открытый HTTP/2)**: raw vhost-listener'ы (и raw HTTP-vhost mux на основном порту) принимают prior-knowledge `PRI * HTTP/2.0...` и делят порт с HTTP/1.1. Лимиты — значения Go HTTP/2 по умолчанию: 250 потоков, список заголовков 64 KiB, handshake 10 с. `Upgrade: h2c` не реализован (как и в upstream). h2 `CONNECT` и RFC 8441 WebSocket — расширения NFrp (официальный frps отвечает 500 / PROTOCOL_ERROR). HTTP/2 в HTTP.sys работает только через TLS; на Windows HTTP.sys по умолчанию занимает `vhostHTTPPort`, поэтому для h2c задайте `[httpSys] enable = false` или используйте raw-порт.
+- **h2c (открытый HTTP/2)**: raw vhost-listener'ы (и raw HTTP-vhost mux на основном порту) принимают prior-knowledge `PRI * HTTP/2.0...` и делят порт с HTTP/1.1. Лимиты — значения Go HTTP/2 по умолчанию: 250 потоков, список заголовков 64 KiB, handshake 10 с. `Upgrade: h2c` не реализован (как и в upstream). h2 `CONNECT` и RFC 8441 WebSocket — расширения FrpX (официальный frps отвечает 500 / PROTOCOL_ERROR). HTTP/2 в HTTP.sys работает только через TLS; на Windows HTTP.sys по умолчанию занимает `vhostHTTPPort`, поэтому для h2c задайте `[httpSys] enable = false` или используйте raw-порт.
 - **HTTP.sys**: префикс `https://` сначала завершает TLS, поэтому принимает только `wss` / `http-upgrade-tls`; открытые `websocket` / `http-upgrade` соответствуют только `http://`. Полностью прочитанные fixed/chunked POST/PUT сохраняют keep-alive; некорректные заголовки/фрейминг ответа upstream отклоняются fail closed; POST без body и без `Content-Length` по-прежнему получает 411 от HTTP.sys (добавьте `Content-Length: 0`). Автоперехват HTTPS требует SSL-привязки, покрывающей все выведенные хосты-префиксы. Ctrl+C до 5 с дренирует запросы raw TCP/vhost и HTTP.sys (best-effort; официальный frp не дренирует); гонка завершения yamux пока не устранена.
 - **Vhost HTTP**: `X-Forwarded-For` дописывает peer; `X-Forwarded-Host` / `X-Forwarded-Proto` перезаписываются исходными Host/scheme; `Forwarded` удаляется; `X-Real-IP` передаётся только от клиента (автоматически не добавляется). `hostHeaderRewrite` меняет `Host` после снятия `X-Forwarded-Host`. `OPTIONS *` отвечает 200 до маршрутизации/аутентификации. 401/407 используют realm `Restricted`, текстовое тело как в Go и сохраняют keep-alive. Автоматический gzip-nego/decode соответствует Go (HEAD/Range не добавляют `Accept-Encoding`). Версия status-line ответа нормализуется под версию запроса (1.0 или 1.1); CL+TE в ответах принимается (TE главнее, CL удаляется), одинаковые CL схлопываются, 204/304 подавляют CL. В Round 29 CL+TE и одинаковые дубли CL в запросах нормализуются, не-chunked TE даёт 501 (см. ниже).
 - **pprof и статика**: `/debug/pprof/profile` по умолчанию 30 с; положительное ожидание ограничено 300 с, переполнение Go `int64` duration завершается сразу; долгие запросы используют отдельный шлюз на 16 слотов и получают 503 при заполнении. `profile` — нативная выборка на 64-битных Unix x86_64/aarch64; на остальных платформах (включая Windows) возвращается структурно валидный синтетический pprof (200). `trace` возвращает валидный синтетический Go 1.26 execution trace v2 (200, открывается в `go tool trace`). `heap` / `allocs` / `goroutine` / `block` / `mutex` / `threadcreate` возвращают валидный синтетический pprof. pprof у `webServer` анонимный; у `metricsServer` нужен его Basic Auth. `assetsDir` у `webServer` сервера и клиента использует официальную схему (`/` → 301 `/static/`, файлы в `/static/*`), только GET (HEAD 405), с защитой от traversal/символических ссылок; отсутствующие пути — 404.
-- **Клиентский admin API и CLI**: `GET /api/status` по умолчанию отдаёт официальную map `{proxyType: [...]}`; богатое состояние NFrp — через `?format=nfrp`. Запись из браузера требует loopback `Origin` и `X-Nfrp-Client: 1`; официальные CLI/SDK с Basic Auth без браузерных заголовков могут его не передавать. `--api-timeout` принимает Go duration для `status` / `stop` / `reload`. Ошибки использования — код 1, `--help` / `-v` — 0; `nfrp-client nathole` печатает help и выходит с 0. Локальный вебсервер ограничен 128 одновременными соединениями и 10 с на чтение всего запроса. Файл `[store]` — официальный JSON frpc (`proxies` + `visitors`, camelCase `localIP` / `localPort`), с `.bak` перед миграцией/перезаписью; поддерживаются `/api/store/proxies*` и `/api/store/visitors*`.
+- **Клиентский admin API и CLI**: `GET /api/status` по умолчанию отдаёт официальную map `{proxyType: [...]}`; богатое состояние FrpX — через `?format=nfrp`. Запись из браузера требует loopback `Origin` и `X-Nfrp-Client: 1`; официальные CLI/SDK с Basic Auth без браузерных заголовков могут его не передавать. `--api-timeout` принимает Go duration для `status` / `stop` / `reload`. Ошибки использования — код 1, `--help` / `-v` — 0; `nfrp-client nathole` печатает help и выходит с 0. Локальный вебсервер ограничен 128 одновременными соединениями и 10 с на чтение всего запроса. Файл `[store]` — официальный JSON frpc (`proxies` + `visitors`, camelCase `localIP` / `localPort`), с `.bak` перед миграцией/перезаписью; поддерживаются `/api/store/proxies*` и `/api/store/visitors*`.
 - **Числовые поля**: поля Go `int64` принимают отрицательные значения при parse/verify и сохраняют семантику upstream во время работы (QUIC-поля так же); integral floats вроде `7000.0` / `1e3` принимаются, `7000.5` отклоняется. `serverPort` — `int64`: `-1`, `65536` и т. п. проходят verify и падают при dial; `0` превращается в 7000. `remotePort` остаётся `u16` с ранней проверкой (`-1` отклоняется при parse/verify). `nfrp-server verify` без `-c` печатает “the configuration file is not specified” и выходит с 0; `verify -c` игнорирует лишние config-флаги, как официальный.
-- **OIDC / VirtualNet / плагины**: на Windows читаются оба хранилища ROOT — CurrentUser и LocalMachine; `useSystemCa` использует тот же загрузчик. В OIDC `trustedCaFile` заменяет системные корни (семантика upstream). Официальный OIDC-клиент frpc сохраняет свои wire-имена прокси (без subject-префикса); клиенты NFrp — с subject-namespace. VirtualNet поддерживает IPv4 и IPv6 (`virtualNet.address = "fd00::2/64"`, `[vnet] subnet = "fd00::/64"`, ICMPv6/ND); имена Wintun — `nfrp-<pid>-<seq>-<rand>`; visitor `virtual_net` идёт через `vnet_port`, а не stcp. Собственная control-плоскость VirtualNet **несовместима с официальным frp** (формат кадров тот же, канал управления другой). `https2http` / `https2https` по умолчанию предлагают ALPN `h2` + `http/1.1`; `enableHTTP2 = false` оставляет только `http/1.1`; несовпадение SNI/Host даёт 421. `static_file` соответствует официальным prefix/GET-only с Range, If-Modified-Since и 404; `http_proxy` — HTTP/1.1 с CONNECT. KCP использует FEC kcp-go 10+3 и TLS при `tls.enable=true` с первым байтом `0x17`, совместим с официальными пирами. QUIC при `tls.enable=false` игнорирует CA/сертификат/`useSystemCa` и работает с insecure-skip-verify без клиентского сертификата (QUIC остаётся зашифрованным).
+- **OIDC / VirtualNet / плагины**: на Windows читаются оба хранилища ROOT — CurrentUser и LocalMachine; `useSystemCa` использует тот же загрузчик. В OIDC `trustedCaFile` заменяет системные корни (семантика upstream). Официальный OIDC-клиент frpc сохраняет свои wire-имена прокси (без subject-префикса); клиенты FrpX — с subject-namespace. VirtualNet поддерживает IPv4 и IPv6 (`virtualNet.address = "fd00::2/64"`, `[vnet] subnet = "fd00::/64"`, ICMPv6/ND); имена Wintun — `nfrp-<pid>-<seq>-<rand>`; visitor `virtual_net` идёт через `vnet_port`, а не stcp. Собственная control-плоскость VirtualNet **несовместима с официальным frp** (формат кадров тот же, канал управления другой). `https2http` / `https2https` по умолчанию предлагают ALPN `h2` + `http/1.1`; `enableHTTP2 = false` оставляет только `http/1.1`; несовпадение SNI/Host даёт 421. `static_file` соответствует официальным prefix/GET-only с Range, If-Modified-Since и 404; `http_proxy` — HTTP/1.1 с CONNECT. KCP использует FEC kcp-go 10+3 и TLS при `tls.enable=true` с первым байтом `0x17`, совместим с официальными пирами. QUIC при `tls.enable=false` игнорирует CA/сертификат/`useSystemCa` и работает с insecure-skip-verify без клиентского сертификата (QUIC остаётся зашифрованным).
 
 ## Round 29: соответствие официальному frp v0.72.1
 
@@ -866,11 +866,11 @@ Round 29 закрыл оставшиеся различия в pprof, разбо
 
 - **pprof**: `/debug/pprof/trace` теперь возвращает структурно валидный синтетический Go 1.26 execution trace v2 (200; открывается в `go tool trace`), а не 501. Положительные ожидания profile / trace / delta ограничены 300 с; переполнение Go `int64` duration завершается сразу; отдельный шлюз на 16 слотов возвращает 503 при заполнении. heap / allocs / goroutine / block / mutex / threadcreate остаются синтетическим/metadata pprof.
 - **h2c / HTTP.sys / vhost**: `RST_STREAM` после 1xx отменяет handler; при отсутствии `:authority` используется `Host`; ранний 413 получает ограниченную паузу; несовпадение CL сбрасывает остаточный поток. HTTP.sys запускает `netsh http show sslcert` только при возможном HTTPS; WS/upgrade сохраняет исходный TE. CL+TE и одинаковые дубли CL в запросах нормализуются, не-chunked TE даёт 501, повреждённый chunk — 404. `Date`, sniff Content-Type, HTTP/1.0-версия/фрейминг/keep-alive, граничные случаи gzip и `Expect: 100-continue` соответствуют Go.
-- **Admin HTTP**: HEAD API — 405; неизвестный `/api/v2/*` — plain-text 404; Basic Auth realm `Restricted`; официальный `/healthz` — 200 с пустым body (расширение NFrp `/api/healthz` по-прежнему `ok`); favicon по умолчанию — 200; percent-encoded DELETE также проходит CSRF.
+- **Admin HTTP**: HEAD API — 405; неизвестный `/api/v2/*` — plain-text 404; Basic Auth realm `Restricted`; официальный `/healthz` — 200 с пустым body (расширение FrpX `/api/healthz` по-прежнему `ok`); favicon по умолчанию — 200; percent-encoded DELETE также проходит CSRF.
 - **Плагины**: `static_file` повторяет особенности `MakeHTTPGzipHandler` (чувствительный к регистру `gzip`, 200/301/304/412/206/ошибки), multi-range, `If-Range`, условные валидаторы, `Date`, ограничение symlink для index. `http_proxy` соответствует auth (любая схема с корректным base64; при непустом user или password требуется auth), CONNECT, gzip, CL/буферизации и 400 на дубли Host. SNI/Host 421 у моста учитывает absolute-URI authority любого допустимого scheme; дубли Host дают 400. SOCKS5 возвращает REP 5/4 при ошибке и реальный BND при успехе.
 - **Конфигурация / OIDC**: legacy INI include разбираются как INI без `[common]` (glob, последний побеждает); TOML include остаётся strict TOML. Опущенный `localIP` = 127.0.0.1, `localPort` пустой/опущенный = 0. `proxyProtocolVersion` принимает точно `""`/`"v1"`/`"v2"` и находится в `[proxies.transport]`. `allowPorts` следует zero-value семантике Go; `-c ""` = конфиг не указан. OIDC: точное совпадение discovery issuer, ограничение alg, синхронное singleflight-обновление JWKS с интервалом и лимитом 10 с, пустой sub — допустимый subject, а при подключении к официальному frps wire-имена откатываются к настроенному `user`.
 - **NLink / смешанный interop**: `features = []` не включает trace неявно; без активных capability preamble не отправляется. `batch_work_conn` передаётся только при взаимной поддержке и ограничен сервером. При `knock_secret` встроенный knocker периодически шлёт 33-байтовую последовательность на явные TCP `remotePort` (автопорты не поддерживаются; visitor должен видеть тот же source IP). Исправлены: допуск официального `IP:port` QUIC SNI, graceful shutdown NatHole-сигналинга, сохранение p2p route у work-соединений во время регистрации, временные ошибки recv KCP на Windows, tcpmux 404/custom404 и разбор CONNECT.
-- **VirtualNet / I/O**: по умолчанию остаётся native `vnet_port`; `virtualNet.mode = "official"` — только на клиенте NFrp, совместимость с официальным STCP wire для IPv4/IPv6. Linux io_uring по-прежнему опционален и выключен; при TLS/yamux по умолчанию недостижим, повторные замеры Round 29 на WSL2 не показали выигрыша (21.0 / 17.9 / 21.3 MiB/s). CI собирает и тестирует опциональный путь; `bench_relay.py --no-tls` достигает голого TCP. Windows IOCP остаётся Tokio/mio.
+- **VirtualNet / I/O**: по умолчанию остаётся native `vnet_port`; `virtualNet.mode = "official"` — только на клиенте FrpX, совместимость с официальным STCP wire для IPv4/IPv6. Linux io_uring по-прежнему опционален и выключен; при TLS/yamux по умолчанию недостижим, повторные замеры Round 29 на WSL2 не показали выигрыша (21.0 / 17.9 / 21.3 MiB/s). CI собирает и тестирует опциональный путь; `bench_relay.py --no-tls` достигает голого TCP. Windows IOCP остаётся Tokio/mio.
 
 ## Гарантии качества
 
@@ -878,7 +878,7 @@ Round 29 закрыл оставшиеся различия в pprof, разбо
 ```bash
 cargo fmt --all -- --check                              # форматирование
 cargo clippy --workspace --all-targets -- -D warnings   # статический анализ, 0 предупреждений
-cargo test --workspace                                  # 2970 пройдено / 0 провалено / 16 ignored (Windows) / 13 (Linux)
+cargo test --workspace                                  # 2807 пройдено / 0 провалено / 13 ignored (Linux)
 ```
 
 Число ignored зависит от платформы: в Windows 16 (3 теста Wintun, которым нужны
@@ -966,8 +966,8 @@ docker run --rm -p 17000:17000 -p 17002:17002/udp \
   Wintun уникальны: `nfrp-<pid>-<seq>-<rand>`. Visitor-плагин `virtual_net`
   обрабатывается нативным VirtualNet через `vnet_port`, а не stcp. Собственная control-плоскость
   VirtualNet **несовместима с официальным frp** (формат кадров одинаков, канал
-  управления разный), поэтому по умолчанию обе стороны должны быть NFrp. В Round 29
-  добавлен опциональный `virtualNet.mode = "official"` (только на NFrp-клиенте):
+  управления разный), поэтому по умолчанию обе стороны должны быть FrpX. В Round 29
+  добавлен опциональный `virtualNet.mode = "official"` (только на FrpX-клиенте):
   он включает официальный STCP `virtual_net` wire-протокол и совместимость с
   официальным frp v0.72.1 (подробнее — в
   [README.md](README.md#official-wire-virtualnet-round-29-opt-in)).
@@ -1026,7 +1026,7 @@ docker run --rm -p 17000:17000 -p 17002:17002/udp \
   > HTTPS + HSTS (`server/src/dashboard.rs::web_server_tls_真实_https_和_hsts`). Исходная строка
   > сохранена, чтобы не переписывать историю; текущее состояние определяется этой строкой.
 
-  > Значение по умолчанию `udpPacketSize` **намеренно отличается** от официального: там 1500, а NFrp
+  > Значение по умолчанию `udpPacketSize` **намеренно отличается** от официального: там 1500, а FrpX
   > всегда использовал 65507 (предел протокола UDP). Переход на 1500 **молча обрезал** бы большие
   > UDP-датаграммы у существующих пользователей (пакет приходит, но содержимое усечено) — это гораздо
   > труднее диагностировать, чем ошибку. Если нужно официальное поведение, задайте

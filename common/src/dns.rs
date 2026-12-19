@@ -622,20 +622,22 @@ fn lookup_hosts_scoped(name: &str) -> Vec<ScopedIp> {
 /// 注意 `IpAddr` 表示不了 IPv6 scope id：需要保留 hosts 里 `%zone` 的
 /// scope 去拨号时，用 [`resolve_all_via`] / [`resolve_all_with`]。
 pub async fn resolve_via(server: &str, name: &str) -> Result<Vec<IpAddr>> {
-    resolve_via_with_hosts(server, name, None, &SearchConfig::from_system()).await
+    resolve_via_with_hosts(server, name, None, None).await
 }
 
-async fn resolve_via_with_hosts(
+async fn resolve_via_with_hosts<'a>(
     server: &str,
     name: &str,
     hosts_path: Option<&Path>,
-    search: &SearchConfig,
+    search: impl Into<Option<&'a SearchConfig>>,
 ) -> Result<Vec<IpAddr>> {
-    Ok(resolve_hosts_or_dns(server, name, hosts_path, search)
-        .await?
-        .into_iter()
-        .map(|a| a.ip)
-        .collect())
+    Ok(
+        resolve_hosts_or_dns(server, name, hosts_path, search.into())
+            .await?
+            .into_iter()
+            .map(|a| a.ip)
+            .collect(),
+    )
 }
 
 /// hosts 优先、未命中再走自定义 DNS 的公共解析路径；保留 IPv6 scope id。
@@ -643,18 +645,32 @@ async fn resolve_hosts_or_dns(
     server: &str,
     name: &str,
     hosts_path: Option<&Path>,
-    search: &SearchConfig,
+    search: Option<&SearchConfig>,
 ) -> Result<Vec<ScopedIp>> {
-    let from_hosts = match hosts_path {
-        Some(path) => lookup_hosts_scoped_in(path, name),
-        None => lookup_hosts_scoped(name),
-    };
+    let path = hosts_path.map(Path::to_owned);
+    let host = name.to_owned();
+    let search = search.cloned();
+    let (from_hosts, candidates) = tokio::task::spawn_blocking(move || {
+        let addresses = match path {
+            Some(path) => lookup_hosts_scoped_in(&path, &host),
+            None => lookup_hosts_scoped(&host),
+        };
+        let candidates = if addresses.is_empty() {
+            search
+                .unwrap_or_else(SearchConfig::from_system)
+                .candidates(&host)
+        } else {
+            Vec::new()
+        };
+        (addresses, candidates)
+    })
+    .await
+    .context("读取系统名称解析配置失败")?;
     if !from_hosts.is_empty() {
         return Ok(from_hosts);
     }
 
     let server_addr = parse_server(server)?;
-    let candidates = search.candidates(name);
     if candidates.is_empty() {
         bail!(
             "自定义 DNS {server} 没能解析出 {name} 的任何 A/AAAA 记录（没有可查询的候选名：名字或候选超过 254 字节，或候选都以 .onion 结尾）"
@@ -732,14 +748,14 @@ async fn query_fresh(server_addr: SocketAddr, name: &str, qtype: u16) -> Result<
 /// 主机名同样先查 OS hosts 文件（由 [`resolve_via`] 完成），未命中才查
 /// 自定义 DNS；自定义 DNS 的搜索域展开见 [`resolve_via`]。
 pub async fn resolve_all_via(server: &str, addr: &str) -> Result<Vec<SocketAddr>> {
-    resolve_all_via_with_hosts(server, addr, None, &SearchConfig::from_system()).await
+    resolve_all_via_with_hosts(server, addr, None, None).await
 }
 
-async fn resolve_all_via_with_hosts(
+async fn resolve_all_via_with_hosts<'a>(
     server: &str,
     addr: &str,
     hosts_path: Option<&Path>,
-    search: &SearchConfig,
+    search: impl Into<Option<&'a SearchConfig>>,
 ) -> Result<Vec<SocketAddr>> {
     // 已经是 IP:port？（含 `[fe80::1%12]:8080` 这种带 scope 的方括号形式）
     if let Ok(sa) = addr.parse::<SocketAddr>() {
@@ -751,7 +767,7 @@ async fn resolve_all_via_with_hosts(
     if let Some(ip) = parse_scoped_ip(&host) {
         return Ok(vec![ip.to_socket_addr(port)]);
     }
-    let ips = resolve_hosts_or_dns(server, &host, hosts_path, search).await?;
+    let ips = resolve_hosts_or_dns(server, &host, hosts_path, search.into()).await?;
     Ok(ips.into_iter().map(|ip| ip.to_socket_addr(port)).collect())
 }
 

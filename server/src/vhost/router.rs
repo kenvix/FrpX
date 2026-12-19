@@ -20,7 +20,7 @@
 //! `contains_domain` 只读；`routes` 只追加/替换，不原地改字段。
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc, RwLock,
@@ -237,21 +237,34 @@ struct VhostInner {
 
 impl VhostInner {
     /// 丢掉已经没有任何路由引用的组轮询游标。
-    fn prune_group_rr(&mut self) {
-        let live: HashSet<VhostGroupKey> = self
-            .exact
-            .values()
-            .chain(self.wildcard.values())
-            .flatten()
-            .filter_map(|r| r.group_scope())
-            .collect();
-        self.group_rr.retain(|k, _| live.contains(k));
+    fn prune_group_rr(&mut self, removed: &[Arc<VhostRoute>]) {
+        if self.group_rr.is_empty() {
+            return;
+        }
+        for route in removed {
+            let Some(scope) = route.group_scope() else {
+                continue;
+            };
+            let bucket = match route.domain.strip_prefix("*.") {
+                Some(suffix) => self.wildcard.get(suffix),
+                None => self.exact.get(&route.domain),
+            };
+            let live = bucket.is_some_and(|routes| {
+                routes
+                    .iter()
+                    .any(|r| r.group_scope().as_ref() == Some(&scope))
+            });
+            if !live {
+                self.group_rr.remove(&scope);
+            }
+        }
     }
 }
 
 /// 全局虚拟主机路由表。
 #[derive(Default)]
 pub struct VhostTable {
+    pub(crate) nginx: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
     /// 见模块头部的锁顺序契约：`lookup` 只拿**读锁**，不再把每个请求串行化。
     inner: RwLock<VhostInner>,
 }
@@ -363,9 +376,9 @@ fn match_list<'a>(
 ///   优先未暂停 / 未停止的成员（NLink 续传窗口内该成员暂时不能配对
 ///   工作连接，跳过它可让同组其他成员继续服务）；全都不可用时退回
 ///   全体，让数据面按原行为回 502 而不是 404。
-fn choose_candidate(g: &VhostInner, matched: Matched<'_>) -> (Arc<VhostRoute>, String) {
+fn choose_candidate(g: &VhostInner, matched: Matched<'_>) -> (Arc<VhostRoute>, usize) {
     match matched {
-        Matched::One { route, loc } => (Arc::clone(route), loc.to_string()),
+        Matched::One { route, loc } => (Arc::clone(route), loc.len()),
         Matched::Many { candidates, loc } => {
             // 常见的组内全员存活路径不再分配 `live` 副本。
             let all_live = candidates
@@ -391,12 +404,31 @@ fn choose_candidate(g: &VhostInner, matched: Matched<'_>) -> (Arc<VhostRoute>, S
                 .and_then(|scope| g.group_rr.get(&scope))
                 .map(|counter| counter.fetch_add(1, Ordering::Relaxed) as usize % pool.len())
                 .unwrap_or(0);
-            (Arc::clone(pool[idx]), loc.to_string())
+            (Arc::clone(pool[idx]), loc.len())
         }
     }
 }
 
 impl VhostTable {
+    /// One representative per domain, regardless of path and backend count.
+    #[cfg(unix)]
+    pub(crate) fn http_domains(&self, out: &mut Vec<Arc<VhostRoute>>) {
+        out.clear();
+        let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        out.extend(
+            g.exact
+                .values()
+                .chain(g.wildcard.values())
+                .filter_map(|bucket| bucket.iter().find(|r| r.kind == VhostKind::Http).cloned()),
+        );
+    }
+
+    fn publish_routes(&self) {
+        if let Some(notify) = self.nginx.get() {
+            notify();
+        }
+    }
+
     /// 一次注册多条路由：整体成功，否则回滚本次尝试的全部改动。
     ///
     /// 多域名 `NewProxy`（`customDomains` + `subdomain`）必须作为一笔事务生效。
@@ -410,13 +442,9 @@ impl VhostTable {
     /// 使失败等价于从未尝试。成功后才在锁外清掉被替换旧路由的 HTTP 上游池。
     pub fn register_many(&self, routes: Vec<Arc<VhostRoute>>) -> Result<()> {
         let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        // 组游标总量很小，整体快照最稳妥：回滚时连同本轮 `prune_group_rr`
-        // 可能删掉的旧游标一起恢复。持写锁期间没有读者能改动它。
-        let group_rr_before: Vec<(VhostGroupKey, u64)> = g
-            .group_rr
-            .iter()
-            .map(|(scope, cursor)| (scope.clone(), cursor.load(Ordering::Relaxed)))
-            .collect();
+        let mut publish = false;
+        // 所有域名注册成功后再更新轮询游标。
+        let mut groups = Vec::new();
         // 每步只快照本次碰到的桶（精确 / 通配 + 域名键），回滚按逆序恢复。
         let mut undo: Vec<(bool, String, Vec<Arc<VhostRoute>>)> = Vec::with_capacity(routes.len());
         let mut replaced_all: Vec<Arc<VhostRoute>> = Vec::new();
@@ -430,7 +458,10 @@ impl VhostTable {
             } else {
                 g.exact.get(&key).cloned().unwrap_or_default()
             };
-            match Self::register_locked(&mut g, route) {
+            if !publish && route.kind == VhostKind::Http && self.nginx.get().is_some() {
+                publish = !before.iter().any(|r| r.kind == VhostKind::Http);
+            }
+            match Self::register_locked(&mut g, route, &mut groups) {
                 Ok(replaced) => {
                     undo.push((wildcard, key, before));
                     replaced_all.extend(replaced);
@@ -463,16 +494,19 @@ impl VhostTable {
                             map.insert(key, before);
                         }
                     }
-                    g.group_rr = group_rr_before
-                        .into_iter()
-                        .map(|(scope, cursor)| (scope, AtomicU64::new(cursor)))
-                        .collect();
                     drop(g);
                     return Err(err);
                 }
             }
         }
+        for scope in groups {
+            g.group_rr.entry(scope).or_insert_with(|| AtomicU64::new(0));
+        }
+        g.prune_group_rr(&replaced_all);
         drop(g);
+        if publish {
+            self.publish_routes();
+        }
         for old in replaced_all {
             super::http::purge_route_upstreams(&old);
         }
@@ -516,6 +550,7 @@ impl VhostTable {
     fn register_locked(
         g: &mut VhostInner,
         mut route: Arc<VhostRoute>,
+        groups: &mut Vec<VhostGroupKey>,
     ) -> Result<Vec<Arc<VhostRoute>>> {
         let list = if let Some(suffix) = route.domain.strip_prefix("*.") {
             g.wildcard.entry(suffix.to_string()).or_default()
@@ -758,13 +793,10 @@ impl VhostTable {
         list.retain(|r| {
             !(r.kind == route.kind && same_owner(r, &route) && r.proxy_name == route.proxy_name)
         });
-        let group_scope = route.group_scope();
-        list.push(route);
-        // 给本组登记（或确保存在）轮询游标，并清掉已无成员的组游标。
-        if let Some(scope) = group_scope {
-            g.group_rr.entry(scope).or_insert_with(|| AtomicU64::new(0));
+        if let Some(scope) = route.group_scope() {
+            groups.push(scope);
         }
-        g.prune_group_rr();
+        list.push(route);
         Ok(replaced)
     }
 
@@ -807,11 +839,14 @@ impl VhostTable {
             }
             g.exact.retain(|_, v| !v.is_empty());
             g.wildcard.retain(|_, v| !v.is_empty());
-            g.prune_group_rr();
+            g.prune_group_rr(&removed_routes);
             (removed, removed_routes)
         };
         // 锁外清池：CloseProxy 之后旧注册的空闲 work-conn 仍连着旧 localAddr，
         // 不能让同名重注册（或管理员 remove+add）复用。
+        if self.nginx.get().is_some() && removed_routes.iter().any(|r| r.kind == VhostKind::Http) {
+            self.publish_routes();
+        }
         for route in &removed_routes {
             route.bump_pool_epoch();
         }
@@ -871,10 +906,13 @@ impl VhostTable {
             }
             g.exact.retain(|_, v| !v.is_empty());
             g.wildcard.retain(|_, v| !v.is_empty());
-            g.prune_group_rr();
+            g.prune_group_rr(&removed_routes);
             removed_routes
         };
         // 客户端断开：它名下所有代理的空闲 HTTP 上游流一并清掉（锁外）。
+        if self.nginx.get().is_some() && removed_routes.iter().any(|r| r.kind == VhostKind::Http) {
+            self.publish_routes();
+        }
         for route in &removed_routes {
             route.bump_pool_epoch();
         }
@@ -893,6 +931,18 @@ impl VhostTable {
         auth_user: Option<&str>,
         kind: VhostKind,
     ) -> Option<(Arc<VhostRoute>, String)> {
+        self.lookup_match(host, path, auth_user, kind)
+            .map(|(route, len)| (route, path[..len].to_owned()))
+    }
+
+    /// 返回路由和匹配前缀的字节长度，转发请求时无需复制路径。
+    pub(super) fn lookup_match(
+        &self,
+        host: &str,
+        path: &str,
+        auth_user: Option<&str>,
+        kind: VhostKind,
+    ) -> Option<(Arc<VhostRoute>, usize)> {
         // 小写化只在 Host 真的含 ASCII 大写时才分配；典型的小写 Host 直接借用。
         let bare = host.trim().trim_end_matches('.');
         let lowered: std::borrow::Cow<'_, str> = if bare.bytes().any(|b| b.is_ascii_uppercase()) {
@@ -904,14 +954,14 @@ impl VhostTable {
         let g = self.inner.read().unwrap_or_else(|e| e.into_inner());
 
         // 同一张表里也要两轮：先精确用户名、再兜底（见 `match_list` 的说明）
-        let in_table = |list: Option<&Vec<Arc<VhostRoute>>>| -> Option<(Arc<VhostRoute>, String)> {
+        let in_table = |list: Option<&Vec<Arc<VhostRoute>>>| -> Option<(Arc<VhostRoute>, usize)> {
             let list = list?;
-            for exact_user in [true, false] {
-                if let Some(matched) = match_list(list, path, auth_user, kind, exact_user) {
+            if auth_user.is_some_and(|user| !user.is_empty()) {
+                if let Some(matched) = match_list(list, path, auth_user, kind, true) {
                     return Some(choose_candidate(&g, matched));
                 }
             }
-            None
+            match_list(list, path, auth_user, kind, false).map(|m| choose_candidate(&g, m))
         };
 
         if let Some(hit) = in_table(g.exact.get(host)) {
@@ -1142,10 +1192,13 @@ impl VhostTable {
             }
             g.exact.retain(|_, list| !list.is_empty());
             g.wildcard.retain(|_, list| !list.is_empty());
-            g.prune_group_rr();
+            g.prune_group_rr(&removed_routes);
             removed_routes
         };
         let removed = removed_routes.len();
+        if self.nginx.get().is_some() && removed_routes.iter().any(|r| r.kind == VhostKind::Http) {
+            self.publish_routes();
+        }
         for route in &removed_routes {
             route.bump_pool_epoch();
         }
@@ -1324,6 +1377,31 @@ pub(crate) mod tests {
     // -----------------------------------------------------------------------
     // 路由表
     // -----------------------------------------------------------------------
+
+    #[test]
+    fn nginx_only_needs_a_publication_for_the_first_path_on_a_domain() {
+        let table = VhostTable::default();
+        let count = Arc::new(AtomicU64::new(0));
+        let updates = count.clone();
+        assert!(table
+            .nginx
+            .set(Box::new(move || {
+                updates.fetch_add(1, Ordering::Relaxed);
+            }))
+            .is_ok());
+        let client = dummy_client("web");
+        for (name, location) in [("images", "/img"), ("api", "/api")] {
+            table
+                .register(route_of(&client, name, "site.example", &[location]))
+                .unwrap();
+        }
+        assert_eq!(count.load(Ordering::Relaxed), 1);
+        let (route, prefix) = table
+            .lookup_match("site.example", "/api/posts", None, VhostKind::Http)
+            .unwrap();
+        assert_eq!(route.proxy_name, "api");
+        assert_eq!(prefix, 4);
+    }
 
     #[test]
     fn exact_domain_lookup() {
@@ -2686,15 +2764,19 @@ pub(crate) mod tests {
         };
 
         bench("single-candidate", "bench.example.com", &|h| {
-            single.lookup(h, "/api/x", None, VhostKind::Http).is_some()
+            single
+                .lookup_match(h, "/api/x", None, VhostKind::Http)
+                .is_some()
         });
         bench("wildcard", "a.b.example.com", &|h| {
             wildcard
-                .lookup(h, "/api/x", None, VhostKind::Http)
+                .lookup_match(h, "/api/x", None, VhostKind::Http)
                 .is_some()
         });
         bench("group-rr (2 members)", "bench.example.com", &|h| {
-            group.lookup(h, "/api/x", None, VhostKind::Http).is_some()
+            group
+                .lookup_match(h, "/api/x", None, VhostKind::Http)
+                .is_some()
         });
     }
 

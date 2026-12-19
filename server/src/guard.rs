@@ -45,6 +45,7 @@ pub struct SecurityContext {
     pub auth: AuthSlot,
     /// 认证配置（决定心跳/工作连接要不要复核）。
     pub auth_cfg: ServerAuthConfig,
+    honeypot: Option<crate::honeypot::Table>,
     acl: CompiledAcl,
     rbac: CompiledRbac,
     /// 审计日志（未启用时是个空操作实例）。
@@ -98,6 +99,7 @@ impl Default for SecurityContext {
         Self {
             auth: Arc::new(RwLock::new(AuthProvider::default())),
             auth_cfg: ServerAuthConfig::default(),
+            honeypot: None,
             acl: CompiledAcl::default(),
             rbac: CompiledRbac::default_unrestricted(),
             audit: Arc::new(AuditLog::disabled()),
@@ -171,6 +173,10 @@ impl SecurityContext {
         Ok(Self {
             auth: Arc::new(RwLock::new(auth)),
             auth_cfg,
+            honeypot: cfg
+                .honeypot_enabled
+                .then(|| crate::honeypot::Table::open(&cfg.honeypot_table))
+                .transpose()?,
             acl,
             rbac,
             audit,
@@ -267,7 +273,15 @@ impl SecurityContext {
 
     /// ① IP 白 / 黑名单。
     pub fn check_ip(&self, ip: IpAddr) -> Result<(), String> {
-        self.acl.check(ip)
+        self.acl.check(ip)?;
+        if self
+            .honeypot
+            .as_ref()
+            .is_some_and(|table| table.blocked(ip))
+        {
+            return Err("IP blocked by Nginx HoneyPot".into());
+        }
+        Ok(())
     }
 
     /// ② 认证。返回身份（OIDC 的 `sub`，token 方式为空）。

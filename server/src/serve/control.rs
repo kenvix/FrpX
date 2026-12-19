@@ -443,7 +443,7 @@ pub(super) async fn handle_control_with_gate(
     // 就让空闲工作连接**永不回收**：
     //
     // * 每个客户端还能预建多条代理的空闲工作连接（官方 `maxPoolCount`
-    // 默认 5；NFrp 同样按官方把 0 / 缺省折成 5（effective_max_pool_count））；
+    // 默认 5；FrpX 同样按官方把 0 / 缺省折成 5（effective_max_pool_count））；
     // * 客户端重连后旧连接不会被及时清掉 ⇒ `idle_work_conns` 持续累积
     //   ⇒ fd / 内存缓慢增长，且它**不是**由攻击流量触发的，
     //   运维很难把它和配置项联系起来。
@@ -2660,7 +2660,7 @@ async fn handle_new_proxy(
     //   `"proxy_name":"2569.c0462d9ce7e44bce97e626c4ae880905"`。
     //
     //   这里额外做一次「先 strip 再 add」是为了**幂等**：
-    //   收原始名（老版 NFrp 客户端、手写报文）也会被补成
+    //   收原始名（老版 FrpX 客户端、手写报文）也会被补成
     //   全名，收带前缀的名字也不会叠成 `2569.2569.xxx`。
     //
     //   之所以要兜这一层：早期判断反了 —— 以为客户端该发原始名，

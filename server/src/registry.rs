@@ -331,7 +331,7 @@ impl AutoPortReservations {
 }
 
 /// 一个在线客户端的只读快照（面板展示用，不持有任何句柄）。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct ClientInfo {
     pub run_id: String,
     pub client_id: String,
@@ -1711,6 +1711,18 @@ impl Registry {
         self.clients.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 
+    pub(crate) fn client_proxy_counts(&self) -> (usize, usize) {
+        let clients = self.clients.lock().unwrap_or_else(|e| e.into_inner());
+        (
+            clients.len(),
+            clients.values().map(|c| c.proxy_count()).sum(),
+        )
+    }
+
+    pub(crate) fn port_binding_count(&self) -> usize {
+        self.ports.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
     /// 定期清理所有客户端池里的超时空闲连接 / 排队用户。
     pub fn reap_client_pools(&self) {
         let clients: Vec<Arc<ClientState>> = self
@@ -2180,6 +2192,16 @@ impl Registry {
         let policy = self.lb_policy();
         let g = self.ports.lock().unwrap_or_else(|e| e.into_inner());
         g.get(&(proto, port))?.pick(policy)
+    }
+
+    /// 读取端口成员，保持负载均衡器的轮询顺序。
+    pub(crate) fn port_members(&self, proto: PortProtocol, port: u16) -> Vec<Backend> {
+        self.ports
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&(proto, port))
+            .map(|group| group.members.clone())
+            .unwrap_or_default()
     }
 
     /// 当前负载均衡策略。

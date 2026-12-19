@@ -1,4 +1,4 @@
-# NFrp 客户端最小示例（OpenWrt）
+# FrpX 客户端最小示例（OpenWrt）
 # 安装到 /etc/frp/frpc.toml 后按需要填写 server_addr / token 并追加 [[proxies]]
 # 本文件故意不含任何 [[proxies]] 因此启动后不会暴露任何内网服务
 #

@@ -65,10 +65,10 @@ use super::{
 ///
 /// `locations` 是**前缀匹配**，而很多后端（nginx / IIS / Apache）
 /// 会把路径做 dot-segment 归一化。于是
-/// `/public/../admin` 在 NFrp 这边命中 `/public`、到后端变成 `/admin`，
+/// `/public/../admin` 在 FrpX 这边命中 `/public`、到后端变成 `/admin`，
 /// “只暴露 /public”的设想直接被绕过。
 ///
-/// 官方 frp 也是前缀匹配（`strings.HasPrefix`），所以这不是 NFrp 引入的问题；
+/// 官方 frp 也是前缀匹配（`strings.HasPrefix`），所以这不是 FrpX 引入的问题；
 /// 但我们选择比上游更严：直接拒绝，而不是猜客户端意图。
 ///
 /// 只解码一层且只处理 `%2e`（`.` 的唯一合法编码）：
@@ -898,7 +898,7 @@ where
 ///
 /// * 配了 `custom404Page` → 把该文件的**原文**当 404 响应体（官方
 ///   `vhost.NotFoundPagePath` 的语义），`Content-Type: text/html`；
-/// * 没配 → 保持 NFrp 原有的纯文本提示。
+/// * 没配 → 保持 FrpX 原有的纯文本提示。
 ///
 /// 默认值**有意**不照抄官方那段 "The server is powered by frp" HTML：
 ///   排障时"找不到对应的 frp 代理"比一张品牌页有用得多，而官方对
@@ -937,18 +937,7 @@ pub(crate) async fn handle_http<S>(
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + 'static,
 {
-    handle_http_inner(
-        visitor,
-        Vec::new(),
-        None,
-        false,
-        peer,
-        table,
-        _port,
-        opts,
-        registry,
-    )
-    .await
+    handle_http_inner(visitor, None, None, peer, table, _port, opts, registry).await
 }
 
 /// HTTP.sys 专用入口：`build_synthetic` 已经构造好 `HeadParts`，这里直接把它
@@ -956,6 +945,7 @@ where
 /// `HeadParts::parse`。请求体仍从 `visitor`（HTTP.sys body pump）按需读取；
 /// `single_request=true` 让本轮响应结束后直接返回，不再 `fill()` 探测下一条
 /// 请求（一个 HttpSysVisitor 只对应一条 HTTP.sys 请求）。
+#[cfg(windows)]
 pub(crate) async fn handle_http_preparsed<S>(
     visitor: S,
     head: HeadParts,
@@ -970,9 +960,8 @@ where
 {
     handle_http_inner(
         visitor,
-        Vec::new(),
+        None,
         Some(head),
-        true,
         peer,
         table,
         _port,
@@ -982,12 +971,31 @@ where
     .await
 }
 
+#[cfg(unix)]
+pub(crate) async fn handle_nginx(
+    visitor: tokio::net::UnixStream,
+    table: Arc<VhostTable>,
+    opts: VhostOpts,
+    registry: Arc<Registry>,
+) -> Result<()> {
+    handle_http_inner(
+        visitor,
+        Some(registry.security()),
+        None,
+        ([127, 0, 0, 1], 0).into(),
+        table,
+        443,
+        opts,
+        registry,
+    )
+    .await
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_http_inner<S>(
     visitor: S,
-    prefill: Vec<u8>,
+    nginx: Option<Arc<crate::guard::SecurityContext>>,
     first_head: Option<HeadParts>,
-    single_request: bool,
     peer: SocketAddr,
     table: Arc<VhostTable>,
     _port: u16,
@@ -1001,12 +1009,8 @@ where
     // 响应一边从工作连接写回访客；否则「慢上传 + 早响应」这类全双工场景
     // （SSE、413、后端不等请求体就响应）必然有一方在等另一方，直到超时。
     let (visitor_read, mut visitor_out) = tokio::io::split(visitor);
-    let mut io = if prefill.is_empty() {
-        HttpIo::new(visitor_read)
-    } else {
-        HttpIo::with_prefill(visitor_read, prefill)
-    };
-
+    let mut io = HttpIo::new(visitor_read);
+    let single_request = first_head.is_some();
     let mut first_head = first_head;
     loop {
         let mut req = match first_head.take() {
@@ -1035,6 +1039,43 @@ where
                     }
                 }
             }
+        };
+        // The Unix socket is accessible only to the trusted Nginx worker group.
+        // A pooled upstream connection can serve different users on each request.
+        let (peer, scheme) = if let Some(security) = nginx.as_ref() {
+            let Some(ip) = req
+                .get("x-frpx-ip")
+                .and_then(|s| s.parse::<std::net::IpAddr>().ok())
+            else {
+                visitor_out.write_all(&bad_request_response()).await?;
+                return Ok(());
+            };
+            let scheme = match req.get("x-frpx-scheme") {
+                Some("https") => "https",
+                Some("http") => "http",
+                _ => {
+                    visitor_out.write_all(&bad_request_response()).await?;
+                    return Ok(());
+                }
+            };
+            if security.check_ip(ip).is_err() {
+                visitor_out
+                    .write_all(
+                        b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await?;
+                return Ok(());
+            }
+            req.headers.retain(|(name, _)| {
+                !name.eq_ignore_ascii_case("x-frpx-ip")
+                    && !name.eq_ignore_ascii_case("x-frpx-scheme")
+                    && !name.eq_ignore_ascii_case("x-forwarded-for")
+                    && !name.eq_ignore_ascii_case("x-real-ip")
+            });
+            req.headers.push(("x-real-ip".into(), ip.to_string()));
+            (SocketAddr::new(ip, 0), scheme)
+        } else {
+            (peer, "http")
         };
         let method = req.start_token(0).unwrap_or("").to_string();
         let is_connect = method.eq_ignore_ascii_case("CONNECT");
@@ -1198,8 +1239,8 @@ where
         }
 
         // ---- 路由 ----
-        let Some((route, _loc)) =
-            table.lookup(&host_header, &path, auth_user.as_deref(), VhostKind::Http)
+        let Some((route, _)) =
+            table.lookup_match(&host_header, &path, auth_user.as_deref(), VhostKind::Http)
         else {
             debug!(%peer, host = %nfrp_common::util::LogSafe(&host_header), path = %path, "没有匹配的 http 代理");
             if is_connect {
@@ -1436,7 +1477,7 @@ where
             req.remove("x-forwarded-proto");
             req.set("x-forwarded-for", &forwarded_for);
             req.set("x-forwarded-host", &forwarded_host);
-            req.set("x-forwarded-proto", "http");
+            req.set("x-forwarded-proto", scheme);
         }
 
         // **同名头去重**。
@@ -1706,7 +1747,7 @@ struct HttpForwardMeta<'a> {
 // 有界的后端 HTTP keep-alive 连接池
 // ---------------------------------------------------------------------------
 /// 官方 frps 的 `httputil.ReverseProxy` 用 `http.Transport` 复用后端连接
-/// （`MaxIdleConnsPerHost: 5`、`IdleConnTimeout: 60s`）。NFrp 原先每个请求
+/// （`MaxIdleConnsPerHost: 5`、`IdleConnTimeout: 60s`）。FrpX 原先每个请求
 /// 都重新 `StartWorkConn` 再让客户端本地建连；这里补上**同一语义**的、有界的
 /// 空闲 work-conn 池。
 ///
@@ -4785,7 +4826,7 @@ mod tests {
         assert!(
             !safe_framed,
             "`chunked, identity` 不能被判为可安全分帧 —— \
-         否则 NFrp 按 chunked 转发、RFC 下游按'读到关闭'解析，\
+         否则 FrpX 按 chunked 转发、RFC 下游按'读到关闭'解析，\
          两者的口径分歧就是跨访客响应走私（D7-1）"
         );
     }

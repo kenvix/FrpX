@@ -1,5 +1,5 @@
 /* ===========================================================================
-   NFrp 文档 · 中文内容页
+   FrpX 文档 · 中文内容页
    ---------------------------------------------------------------------------
    与 pages.en.js 一一对应（同样的 16 个键）。
    app.js 按当前语言把 PAGES_I18N[lang] 注入 #dynamicPages。
@@ -49,7 +49,7 @@ token = "共享口令"
 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/></svg>
 <div>
 <strong>OIDC 信任与线上名兼容</strong>
-<p>Windows 上 OIDC 与 <code>useSystemCa</code> 同时读取 CurrentUser ROOT 和 LocalMachine ROOT。OIDC 下 <code>trustedCaFile</code> 会替换系统根（官方语义）；未配置时使用系统根。未知 <code>kid</code> 或 JWKS 过期会触发单飞、限速（10 秒）、上限 10 秒的同步刷新并重试一次；刷新失败可回退旧 keys。discovery 的 <code>issuer</code> 必须精确匹配，<code>id_token_signing_alg_values_supported</code> 限制可接受算法；缺失/null/空 <code>sub</code> 是合法且绑定到会话的 subject。NFrp OIDC 客户端连官方 frps（没有 <code>LoginResp.user</code> / <code>_nfrp</code> 回显）时，代理线上名回退到配置的 <code>user</code>；连 NFrp frps 仍使用 OIDC subject 命名空间。</p>
+<p>Windows 上 OIDC 与 <code>useSystemCa</code> 同时读取 CurrentUser ROOT 和 LocalMachine ROOT。OIDC 下 <code>trustedCaFile</code> 会替换系统根（官方语义）；未配置时使用系统根。未知 <code>kid</code> 或 JWKS 过期会触发单飞、限速（10 秒）、上限 10 秒的同步刷新并重试一次；刷新失败可回退旧 keys。discovery 的 <code>issuer</code> 必须精确匹配，<code>id_token_signing_alg_values_supported</code> 限制可接受算法；缺失/null/空 <code>sub</code> 是合法且绑定到会话的 subject。FrpX OIDC 客户端连官方 frps（没有 <code>LoginResp.user</code> / <code>_nfrp</code> 回显）时，代理线上名回退到配置的 <code>user</code>；连 FrpX frps 仍使用 OIDC subject 命名空间。</p>
 </div>
 </div>
 
@@ -76,16 +76,22 @@ password = "换成强口令"</code></pre>
 </div>
 </div>
 
-<p>面板提供：<code>/</code> 网页、<code>/api/status</code> 状态、<code>/metrics</code> Prometheus 指标、<code>/api/healthz</code> 免鉴权探针、<code>/api/v2/*</code> 管理 API。Round 29 管理面对齐：<code>/healthz</code> 返回 200 空 body（NFrp 扩展 <code>/api/healthz</code> 仍返回 <code>ok</code>）；默认 favicon 回 200；API 的 HEAD 回 405；未知 <code>/api/v2/*</code> 回纯文本 404；Basic Auth 使用 realm <code>Restricted</code>；percent-encoded 的 DELETE 路径仍通过 CSRF 校验。</p>
+<p>打开 <code>/</code> 访问管理面板。<code>/api/status</code> 返回运行状态，<code>/api/v2/</code> 下提供管理接口。启用 <code>enablePrometheus</code> 后，可从 <code>/metrics</code> 读取指标。健康检查接口 <code>/healthz</code> 返回空响应，<code>/api/healthz</code> 返回 <code>ok</code>。</p>
 
-<h2>HTTP.sys offload（Windows，NFrp 专属）</h2>
+<h2>共享 Nginx HoneyPot 封禁名单</h2>
+<p>在服务端 TOML 文件的首个表头之前添加以下配置。此功能默认关闭。</p>
+<pre><code>honeypotEnabled = true
+honeypotTable = "/run/honeypot/table"</code></pre>
+<p>启动服务端之前，请确认服务账户能读取 HoneyPot v6 共享表。每次检查对端 IP 时，服务端先检查本地 ACL，再查询共享表。封禁、解封和过期会在下次检查时生效。修改路径或开关后需要重启服务端。运行期间不得截断共享表。</p>
+
+<h2>HTTP.sys offload（Windows，FrpX 专属）</h2>
 <p>Windows 上 <code>[httpSys]</code> 默认开启，把 vhost HTTP/HTTPS、HTTP.sys URL 前缀上的 WebSocket/HTTP Upgrade，以及纯 HTTP 的 <code>webServer</code>/<code>metricsServer</code> 交给内核 HTTP.sys。官方 frp v0.72.1 会把这段当作未知字段拒绝。</p>
 <pre><code>[httpSys]
 enable = true                          # false 回到 raw listener
 httpUrlPrefixes = ["http://+:80/"]     # 省略时从 vhostHTTPPort 推导
 httpsUrlPrefixes = ["https://+:443/"]  # 需要已有 HTTP.sys SSL 绑定</code></pre>
 <p>省略前缀时从 <code>proxyBindAddr</code>（未设为 <code>bindAddr</code>）推导。HTTPS 需要 <code>LocalMachine\\My</code> 中的证书并用 <code>netsh http add sslcert</code> 绑定；非管理员使用通配符 <code>+</code> 前缀需要 URL ACL。自动 HTTPS 要求 SSL 绑定覆盖所有推导前缀 host。失败会打 warning，且只有该端口存在 raw listener 时才回退。<code>https://</code> 前缀只匹配 <code>wss</code> / <code>http-upgrade-tls</code>；明文 <code>websocket</code> / <code>http-upgrade</code> 匹配 <code>http://</code> 前缀。完整读完的定长与 chunked POST/PUT 保持 keep-alive；非法上游响应头 fail closed；无 body 且无 <code>Content-Length</code> 的 POST 仍由 HTTP.sys 回 411。已知限制：除 100/101 外的 interim 响应会被丢弃、vhost <code>CONNECT</code> 被拒、请求 trailers 不转发、HTTP.sys 接管的 <code>vhostHTTPSPort</code> 上的 <code>https</code> SNI 透传失效。详见 README。</p>
-<p>Round 29：仅当确实可能存在 HTTPS 时才运行 <code>netsh http show sslcert</code>（纯 HTTP 约节省 300 ms）；WebSocket/HTTP Upgrade offload 保留原始 <code>Transfer-Encoding</code> 值，因此非 chunked TE 仍与 raw 路径一样按 Go 口径回 501。</p>
+<p>仅当确实可能存在 HTTPS 时才运行 <code>netsh http show sslcert</code>（纯 HTTP 约节省 300 ms）；WebSocket/HTTP Upgrade offload 保留原始 <code>Transfer-Encoding</code> 值，因此非 chunked TE 仍与 raw 路径一样按 Go 口径回 501。</p>
 
 <h2>metricsServer（v0.72）</h2>
 <pre><code>[metricsServer]
@@ -96,10 +102,10 @@ port = 7501
 <p>frps 与 frpc 的独立健康/指标/pprof 监听器；<code>port</code> 为 0 或未设时关闭。<code>[metricsServer.tls]</code> 支持证书/私钥，仍走 raw rustls listener，不交给 HTTP.sys。</p>
 
 <h2>明文 HTTP/2（h2c）</h2>
-<p>raw vhost listener（以及 raw 主端口的 HTTP vhost mux）在 HTTP/1.1 之外也接受 prior-knowledge <code>PRI * HTTP/2.0...</code>。限制沿用 Go HTTP/2 默认值：250 条并发流、64 KiB 头部列表、10 秒握手。<code>Upgrade: h2c</code> 未实现（与官方一致）；h2 <code>CONNECT</code> 与 RFC 8441 WebSocket 是 NFrp 超集（官方 frps 分别回 500 / PROTOCOL_ERROR）。HTTP.sys 只支持 TLS 上的 HTTP/2，且 Windows 默认接管 <code>vhostHTTPPort</code>；需要 h2c 请设 <code>[httpSys] enable = false</code> 或使用 raw 端口。</p>
-<p>Round 29 h2c 修复：1xx 之后的 <code>RST_STREAM</code> 会取消 handler；缺少 <code>:authority</code> 时回退到 <code>Host</code>；早期 413 响应有有界宽限期；Content-Length 不匹配会重置残余流。</p>
+<p>raw vhost listener（以及 raw 主端口的 HTTP vhost mux）在 HTTP/1.1 之外也接受 prior-knowledge <code>PRI * HTTP/2.0...</code>。限制沿用 Go HTTP/2 默认值：250 条并发流、64 KiB 头部列表、10 秒握手。<code>Upgrade: h2c</code> 未实现（与官方一致）；h2 <code>CONNECT</code> 与 RFC 8441 WebSocket 是 FrpX 超集（官方 frps 分别回 500 / PROTOCOL_ERROR）。HTTP.sys 只支持 TLS 上的 HTTP/2，且 Windows 默认接管 <code>vhostHTTPPort</code>；需要 h2c 请设 <code>[httpSys] enable = false</code> 或使用 raw 端口。</p>
+<p>使用 h2c 时，1xx 之后的 <code>RST_STREAM</code> 会取消 handler；缺少 <code>:authority</code> 时回退到 <code>Host</code>；早期 413 响应有有界宽限期；Content-Length 不匹配会重置残余流。</p>
 
-<h2>HTTP vhost 对齐</h2>
+<h2>HTTP 虚拟主机</h2>
 <p>转发头遵循 Go ReverseProxy：<code>X-Forwarded-For</code> 追加对端地址；<code>X-Forwarded-Host</code> / <code>X-Forwarded-Proto</code> 用原始 Host/scheme 覆盖；删除 <code>Forwarded</code>；<code>X-Real-IP</code> 仅在客户端自带时转发。<code>hostHeaderRewrite</code> 在取完 <code>X-Forwarded-Host</code> 后才改 <code>Host</code>。<code>OPTIONS *</code> 在路由/鉴权之前回 200；401/407 使用 realm <code>Restricted</code>、与 Go 一致的文本 body 并保持 keep-alive。自动 gzip 协商/解压遵循 Go（HEAD/Range 不自动加 <code>Accept-Encoding</code>）；响应状态行版本归一到请求的 HTTP/1.0 或 1.1。请求 CL+TE 与相同重复 CL 会被接受并归一（以 TE 为准并删 CL / 重复 CL 合并）；非 chunked 的 TE 回 501；畸形 chunked body 回 404。Date、Content-Type 嗅探、HTTP/1.0 keep-alive/framing 与转发 <code>Expect</code> 遵循 Go；响应 CL+TE 接受、相同重复 CL 合并、204/304 抑制 CL。</p>
 
 <h2>pprof、静态资源与关闭</h2>
@@ -145,8 +151,8 @@ tls.certFile = "/etc/nfrp/server.crt"
 tls.keyFile  = "/etc/nfrp/server.key"</code></pre>
 
 <h2>资源上限</h2>
-<p><strong>数字与 CLI 对齐（Round 28）：</strong> Go <code>int64</code> 字段在解析/verify 时接受负数，并保留官方运行期语义（QUIC 字段同理）；<code>7000.0</code> / <code>1e3</code> 等整值浮点数可接受，<code>7000.5</code> 仍拒绝。<code>serverPort</code> 为 <code>int64</code>：<code>-1</code> / <code>65536</code> 通过 verify、拨号时报错；<code>0</code> 折算成 7000。<code>remotePort</code> 仍是提前校验的 <code>u16</code>。<code>nfrp-server verify</code> 不带 <code>-c</code> 时打印 “the configuration file is not specified” 并退出 0；用法错误退出 1，<code>--help</code> / <code>-v</code> 退出 0。</p>
-<p><strong>Round 29 配置对齐：</strong> legacy INI 的 <code>includes</code> 即使没有 <code>[common]</code> 也按 INI 解析（glob、后者覆盖前者）；TOML include 仍是严格 TOML。省略 <code>localIP</code> 默认 <code>127.0.0.1</code>，省略/空 <code>localPort</code> 保持 0。<code>proxyProtocolVersion</code> 只接受精确的 <code>""</code> / <code>"v1"</code> / <code>"v2"</code>，应放在 <code>[proxies.transport]</code>（旧代理顶层写法仍接受）。<code>allowPorts</code> 按 Go 零值语义：<code>single &gt; 0</code> 优先，反区间 / 缺 end / 空对象不放行任何端口。<code>-c ""</code> 等同未指定配置：<code>verify</code> 打印 not-specified 并退出 0，服务端走 flags-only，客户端在空路径报错。</p>
+<p><strong>数值与命令行参数</strong> Go <code>int64</code> 字段在解析/verify 时接受负数，并保留官方运行期语义（QUIC 字段同理）；<code>7000.0</code> / <code>1e3</code> 等整值浮点数可接受，<code>7000.5</code> 仍拒绝。<code>serverPort</code> 为 <code>int64</code>：<code>-1</code> / <code>65536</code> 通过 verify、拨号时报错；<code>0</code> 折算成 7000。<code>remotePort</code> 仍是提前校验的 <code>u16</code>。<code>nfrp-server verify</code> 不带 <code>-c</code> 时打印 “the configuration file is not specified” 并退出 0；用法错误退出 1，<code>--help</code> / <code>-v</code> 退出 0。</p>
+<p><strong>配置兼容性</strong> legacy INI 的 <code>includes</code> 即使没有 <code>[common]</code> 也按 INI 解析（glob、后者覆盖前者）；TOML include 仍是严格 TOML。省略 <code>localIP</code> 默认 <code>127.0.0.1</code>，省略/空 <code>localPort</code> 保持 0。<code>proxyProtocolVersion</code> 只接受精确的 <code>""</code> / <code>"v1"</code> / <code>"v2"</code>，应放在 <code>[proxies.transport]</code>（旧代理顶层写法仍接受）。<code>allowPorts</code> 按 Go 零值语义：<code>single &gt; 0</code> 优先，反区间 / 缺 end / 空对象不放行任何端口。<code>-c ""</code> 等同未指定配置：<code>verify</code> 打印 not-specified 并退出 0，服务端走 flags-only，客户端在空路径报错。</p>
 <div class="table-wrap">
 <table>
 <thead><tr><th>配置项</th><th>说明</th></tr></thead>
@@ -211,7 +217,7 @@ vnet_port = 7003
 [vnet]
 subnet = "100.64.0.0/24"   # 地址池；启用 vnet_port 时必填
 network = "default"        # 虚拟网络名；同名客户端互通</code></pre>
-<p>VirtualNet 同时支持 IPv4 与 IPv6：客户端使用 <code>virtualNet.address = "fd00::2/64"</code>，服务端使用 <code>[vnet] subnet = "fd00::/64"</code>（<code>network</code> 是虚拟网络名，不是 CIDR）。IPv6 低地址优先分配、网关 <code>::1</code>、应答 ICMPv6 echo 与 Neighbor Discovery；Windows Wintun 网卡名唯一，格式 <code>nfrp-&lt;pid&gt;-&lt;seq&gt;-&lt;rand&gt;</code>。默认情况下 <code>virtual_net</code> 访客插件由原生 VirtualNet 经 <code>vnet_port</code> 承载，不是 stcp；NFrp 的 VirtualNet 控制面与官方 frp <strong>不互通</strong>（帧格式相同、控制通道不同），两端必须都是 NFrp。Round 29 增加可选官方线协议模式：只在 NFrp 客户端设 <code>virtualNet.mode = "official"</code>，其余保持官方标准 <code>virtual_net</code> proxy/visitor 配置；必须显式填写 <code>virtualNet.address</code>，不使用 <code>autoAssign</code> / <code>serverPort</code> / <code>gateway</code> / <code>subnet</code> / <code>network</code>，启动时固化；官方 frpc 不认它（<code>unknown field "mode"</code>）。</p>
+<p>VirtualNet 同时支持 IPv4 与 IPv6：客户端使用 <code>virtualNet.address = "fd00::2/64"</code>，服务端使用 <code>[vnet] subnet = "fd00::/64"</code>（<code>network</code> 是虚拟网络名，不是 CIDR）。IPv6 低地址优先分配、网关 <code>::1</code>、应答 ICMPv6 echo 与 Neighbor Discovery；Windows Wintun 网卡名唯一，格式 <code>nfrp-&lt;pid&gt;-&lt;seq&gt;-&lt;rand&gt;</code>。默认情况下 <code>virtual_net</code> 访客插件由原生 VirtualNet 经 <code>vnet_port</code> 承载，不是 stcp；FrpX 的 VirtualNet 控制面与官方 frp <strong>不互通</strong>（帧格式相同、控制通道不同），两端必须都是 FrpX。Round 29 增加可选官方线协议模式：只在 FrpX 客户端设 <code>virtualNet.mode = "official"</code>，其余保持官方标准 <code>virtual_net</code> proxy/visitor 配置；必须显式填写 <code>virtualNet.address</code>，不使用 <code>autoAssign</code> / <code>serverPort</code> / <code>gateway</code> / <code>subnet</code> / <code>network</code>，启动时固化；官方 frpc 不认它（<code>unknown field "mode"</code>）。</p>
 `;
 
 /* ======================== 客户端配置 ======================== */
@@ -258,7 +264,7 @@ enable = true
 # trustedCaFile = "/etc/nfrp/ca.crt"
 # useSystemCa = true       # v0.72：用系统根证书校验（trustedCaFile 会追加）
 
-[transport.httpUpgrade]    # NFrp 专属 HTTP Upgrade 传输
+[transport.httpUpgrade]    # FrpX 专属 HTTP Upgrade 传输
 path = "/~!frp-upgrade"    # 必须与服务端一致
 upgrade = "frp"            # 或 "websocket"</code></pre>
 
@@ -275,7 +281,7 @@ upgrade = "frp"            # 或 "websocket"</code></pre>
 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/></svg>
 <div>
 <strong>HTTP Upgrade 与系统 CA 校验</strong>
-<p><code>http-upgrade</code> / <code>http-upgrade-tls</code> 与 <code>[transport.httpUpgrade]</code> 是 NFrp 专属，官方 frp v0.72.1 会拒绝，两端都必须是 NFrp。默认 <code>tls.enable = true</code> 对 <code>http-upgrade</code> 仍生效；要在 <code>http://</code> 前缀上跑明文，请设 <code>[transport.tls] enable = false</code>。校验方面，<code>useSystemCa = true</code> 使用系统根证书；与 <code>trustedCaFile</code> 同时设置时，后者追加到系统根。</p>
+<p><code>http-upgrade</code> / <code>http-upgrade-tls</code> 与 <code>[transport.httpUpgrade]</code> 是 FrpX 专属，官方 frp v0.72.1 会拒绝，两端都必须是 FrpX。默认 <code>tls.enable = true</code> 对 <code>http-upgrade</code> 仍生效；要在 <code>http://</code> 前缀上跑明文，请设 <code>[transport.tls] enable = false</code>。校验方面，<code>useSystemCa = true</code> 使用系统根证书；与 <code>trustedCaFile</code> 同时设置时，后者追加到系统根。</p>
 </div>
 </div>
 
@@ -297,7 +303,7 @@ local_port = 53
 remote_port = 6053</code></pre>
 <p>八种类型的完整字段见 <a href="#/proxy-types">代理类型</a>。</p>
 
-<p><strong>数字对齐：</strong> Go <code>int64</code> 字段在解析/verify 时接受负数；<code>7000.0</code> / <code>1e3</code> 等整值浮点数可接受。<code>serverPort</code> 为 <code>int64</code>（<code>-1</code> / 越界值通过 verify、拨号时报错；<code>0</code> 折算成 7000），<code>remotePort</code> 仍为提前校验的 <code>u16</code>。省略 <code>localIP</code> 默认 <code>127.0.0.1</code>；省略或空 <code>localPort</code> 保持 0。legacy INI 的 <code>includes</code> 即使没有 <code>[common]</code> 也按 INI 解析；TOML include 仍为严格 TOML。</p>
+<p><strong>数值范围</strong> Go <code>int64</code> 字段在解析/verify 时接受负数；<code>7000.0</code> / <code>1e3</code> 等整值浮点数可接受。<code>serverPort</code> 为 <code>int64</code>（<code>-1</code> / 越界值通过 verify、拨号时报错；<code>0</code> 折算成 7000），<code>remotePort</code> 仍为提前校验的 <code>u16</code>。省略 <code>localIP</code> 默认 <code>127.0.0.1</code>；省略或空 <code>localPort</code> 保持 0。legacy INI 的 <code>includes</code> 即使没有 <code>[common]</code> 也按 INI 解析；TOML include 仍为严格 TOML。</p>
 
 <h2>metricsServer（v0.72）</h2>
 <pre><code>[metricsServer]
@@ -343,7 +349,7 @@ password = "强口令"</code></pre>
 <h2>动态隧道持久化</h2>
 <pre><code>[store]
 path = "/var/lib/nfrp/proxies.json"</code></pre>
-<p>本地界面加的隧道会落盘，重启自动恢复。文件为官方 frpc JSON（<code>proxies</code> + <code>visitors</code>，camelCase <code>localIP</code> / <code>localPort</code>），迁移或重写前生成 <code>.bak</code>；官方 frpc 可读，NFrp 也可读官方 store。<strong>路径来自配置文件，不可被服务端远程控制</strong>。管理 API 支持 <code>/api/store/proxies*</code> 与 <code>/api/store/visitors*</code>；恢复时会校验危险字段（插件参数、本机资源路径等），危险条目直接丢弃。</p>
+<p>本地界面加的隧道会落盘，重启自动恢复。文件为官方 frpc JSON（<code>proxies</code> + <code>visitors</code>，camelCase <code>localIP</code> / <code>localPort</code>），迁移或重写前生成 <code>.bak</code>；官方 frpc 可读，FrpX 也可读官方 store。<strong>路径来自配置文件，不可被服务端远程控制</strong>。管理 API 支持 <code>/api/store/proxies*</code> 与 <code>/api/store/visitors*</code>；恢复时会校验危险字段（插件参数、本机资源路径等），危险条目直接丢弃。</p>
 
 <h2>命令行</h2>
 <div class="table-wrap">
@@ -424,7 +430,7 @@ request_headers.set = { X-From = "nfrp" }
 response_headers.set = { X-Frame-Options = "DENY" }</code></pre>
 <p>按域名的 <code>Host</code> 头路由。同一个域名下可以用 <code>locations</code> 做前缀分流。</p>
 
-<h3>Vhost HTTP 对齐（Round 28–29）</h3>
+<h3>HTTP 虚拟主机</h3>
 <p><code>X-Forwarded-For</code> 追加对端地址；<code>X-Forwarded-Host</code> / <code>X-Forwarded-Proto</code> 用原始 Host/scheme 覆盖；删除 <code>Forwarded</code>；<code>X-Real-IP</code> 仅在客户端自带时转发。<code>hostHeaderRewrite</code> 在取完 <code>X-Forwarded-Host</code> 后才修改 <code>Host</code>。<code>OPTIONS *</code> 在路由/鉴权前回 200；401/407 保持 realm <code>Restricted</code>、Go 同款文本 body 与 keep-alive。自动 gzip 协商/解压、响应版本归一、响应 CL+TE、相同重复 CL 与 204/304 framing 对齐 Go。Round 29 起请求 CL+TE 与相同重复 CL 被接受并归一；非 chunked TE 回 501，畸形 chunk 回 404，Date / Content-Type 嗅探 / HTTP/1.0 framing / 转发 <code>Expect</code> 均对齐 Go。</p>
 
 <h2>https</h2>
@@ -444,7 +450,7 @@ custom_domains = ["mux.example.com"]
 route_by_http_user = "alice"
 local_port = 8080</code></pre>
 <p>用 HTTP CONNECT 把多条代理复用到同一个服务端端口上。<code>route_by_http_user</code> 做二级路由（先看域名、再看 <code>Proxy-Authorization</code> 里的用户名）。</p>
-<p>Round 29：tcpmux 使用官方 404 body 并尊重 <code>custom404Page</code>；CONNECT 解析、Host 回退、userinfo、framing 与 407/200 行为对齐官方。</p>
+<p>tcpmux 使用官方 404 body 并尊重 <code>custom404Page</code>；CONNECT 解析、Host 回退、userinfo、framing 与 407/200 行为对齐官方。</p>
 
 <h2>stcp</h2>
 <p>私密隧道，服务端<strong>不开任何公网端口</strong>。需要两个客户端配合：provider（在内网提供服务）和 visitor（在外部发起访问）。</p>
@@ -494,7 +500,7 @@ bind_port = 4450</code></pre>
 </div>
 </div>
 
-<p>Round 29 混用互操作修复：QUIC 服务端容忍官方 frpc 的 <code>IP:port</code> SNI；NatHole 信令流优雅关闭，官方 yamux 客户端可完整读取；注册窗口内创建的工作连接保留 p2p route；Windows KCP 打洞期间的瞬态 recv 错误被忽略；非 xtcp 的 NatHoleVisitor 请求按官方规则拒绝。</p>
+<p>QUIC 服务端容忍官方 frpc 的 <code>IP:port</code> SNI；NatHole 信令流优雅关闭，官方 yamux 客户端可完整读取；注册窗口内创建的工作连接保留 p2p route；Windows KCP 打洞期间的瞬态 recv 错误被忽略；非 xtcp 的 NatHoleVisitor 请求按官方规则拒绝。</p>
 `;
 
 /* ======================== 插件 ======================== */
@@ -521,13 +527,13 @@ PAGES_ZH['plugins'] = `
 </table>
 </div>
 
-<h2>HTTP/2 与转发对齐</h2>
+<h2>HTTP/2 转发</h2>
 <ul>
 <li><code>https2http</code> 与 <code>https2https</code> 默认提供入站 ALPN <code>h2</code> + <code>http/1.1</code>；<code>enableHTTP2 = false</code> 只提供 <code>http/1.1</code>。TLS SNI 与 <code>Host</code> 规范化后不一致时回 <code>421 Misdirected Request</code>。</li>
 <li><code>http_proxy</code> 使用 HTTP/1.1 并支持 CONNECT。<code>http2http</code> 删除入站 <code>X-Forwarded-*</code>（与 Go Rewrite 一致）；<code>http2https</code> 原样透传客户端这些头；<code>https2*</code> 用服务端下发的真实访客地址补写。</li>
 </ul>
 
-<h2>Round 29 插件对齐</h2>
+<h2>插件行为</h2>
 <ul>
 <li><code>static_file</code> 对齐官方 <code>MakeHTTPGzipHandler</code> 的怪癖（大小写敏感的 <code>gzip</code> 子串；200/301/304/412/206/错误响应各不相同）、multi-range、<code>If-Range</code>、条件校验头（<code>If-Match</code>、<code>If-None-Match</code>、日期校验；FileServer 不生成 ETag）、<code>Date</code> 与 index 符号链接 confinement；mux 级 404 等不经过该 handler 的响应不带 <code>Content-Encoding: gzip</code>，也与官方一致。</li>
 <li><code>http_proxy</code> 对齐认证（任意 scheme 只要 base64 凭据正确；user/password 任一非空即要求认证）、CONNECT 状态/关闭、自动 gzip 协商与透明解压、Content-Length/缓冲行为及重复 Host 400。</li>
@@ -577,7 +583,7 @@ PAGES_ZH['transports'] = `
 <tr><td><code>kcp</code></td><td>UDP</td><td>弱网、高丢包</td><td>费流量，有放大风险（见下）</td></tr>
 <tr><td><code>quic</code></td><td>UDP + TLS1.3</td><td>移动网络、频繁切换</td><td>需要 UDP 放行</td></tr>
 <tr><td><code>websocket</code></td><td>TCP + HTTP/1.1 升级</td><td>过 HTTP 代理 / CDN</td><td>多一层封装</td></tr>
-<tr><td><code>http-upgrade</code></td><td>TCP + HTTP/1.1 Upgrade（101）</td><td>过不承载 WebSocket 的 HTTP 代理/CDN；101 后是裸字节</td><td>NFrp 专属；遵守 TLS 默认值</td></tr>
+<tr><td><code>http-upgrade</code></td><td>TCP + HTTP/1.1 Upgrade（101）</td><td>过不承载 WebSocket 的 HTTP 代理/CDN；101 后是裸字节</td><td>FrpX 专属；遵守 TLS 默认值</td></tr>
 </tbody>
 </table>
 </div>
@@ -601,13 +607,13 @@ enable = true
 <div class="callout">
 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/></svg>
 <div>
-<strong>HTTP Upgrade 是 NFrp 专属传输</strong>
+<strong>HTTP Upgrade 是 FrpX 专属传输</strong>
 <p>设置 <code>transport.protocol = "http-upgrade"</code>（或 <code>http-upgrade-tls</code>），可选 <code>[transport.httpUpgrade] path/upgrade</code>。官方 frp v0.72.1 会拒绝它们。<code>http-upgrade</code> 默认仍遵守 <code>transport.tls.enable = true</code>：要在 <code>http://</code> 前缀上跑明文请设 <code>enable = false</code>，或改用 <code>http-upgrade-tls</code> 配 <code>https://</code> 前缀。</p>
 </div>
 </div>
 
 <h2>KCP / QUIC TLS 与 vhost h2c</h2>
-<p>KCP 发送 kcp-go 的 10 数据 + 3 校验 Reed-Solomon FEC 帧，并跟随 <code>transport.tls.enable</code>（默认 <code>true</code>，含 <code>0x17</code> 自定义首字节），可与官方对端互通。QUIC 在 <code>tls.enable = false</code> 时忽略 CA / 证书 / <code>useSystemCa</code>，使用 insecure-skip-verify 且不带客户端证书（QUIC 本身仍加密）。另外，raw vhost 监听器支持 prior-knowledge 明文 HTTP/2（h2c）：250 并发流、64 KiB 头部列表、10 秒握手；h2 CONNECT 与 RFC 8441 WebSocket 是 NFrp 超集。HTTP.sys 的 HTTP/2 仅 TLS，因此 Windows 上使用 h2c 需设 <code>[httpSys] enable = false</code> 或使用 raw 端口。</p>
+<p>KCP 发送 kcp-go 的 10 数据 + 3 校验 Reed-Solomon FEC 帧，并跟随 <code>transport.tls.enable</code>（默认 <code>true</code>，含 <code>0x17</code> 自定义首字节），可与官方对端互通。QUIC 在 <code>tls.enable = false</code> 时忽略 CA / 证书 / <code>useSystemCa</code>，使用 insecure-skip-verify 且不带客户端证书（QUIC 本身仍加密）。另外，raw vhost 监听器支持 prior-knowledge 明文 HTTP/2（h2c）：250 并发流、64 KiB 头部列表、10 秒握手；h2 CONNECT 与 RFC 8441 WebSocket 是 FrpX 超集。HTTP.sys 的 HTTP/2 仅 TLS，因此 Windows 上使用 h2c 需设 <code>[httpSys] enable = false</code> 或使用 raw 端口。</p>
 
 <div class="callout warn">
 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><path d="M12 9v4M12 17h.01"/></svg>
@@ -635,7 +641,7 @@ proxyProtocolVersion = "v2"   # 精确值："v1" 或 "v2"；空串禁用</code><
 /* ======================== 线协议总览 ======================== */
 PAGES_ZH['protocol'] = `
 <h1>线协议总览</h1>
-<p class="lead">NFrp 与官方 frp 说同一种语言。这一节讲清它在线上到底发什么、怎么识别版本。</p>
+<p class="lead">FrpX 与官方 frp 说同一种语言。这一节讲清它在线上到底发什么、怎么识别版本。</p>
 
 <h2>两条通道</h2>
 <div class="cards">
@@ -720,7 +726,7 @@ PAGES_ZH['protocol'] = `
 /* ======================== v1 ======================== */
 PAGES_ZH['protocol-v1'] = `
 <h1>v1 协议与加密</h1>
-<p class="lead">v1 是官方 frp 的默认协议。NFrp 完整实现它，包括那套必须逐字节对齐的加密。</p>
+<p class="lead">FrpX 默认使用 frp v1 协议。</p>
 
 <h2>登录凭证：MD5(token + timestamp)</h2>
 <p>客户端不发送明文 token，而是发送：</p>
@@ -766,14 +772,14 @@ PAGES_ZH['protocol-v1'] = `
 <li>前 16 字节完全正常（第一个密钥流块来自 IV）</li>
 <li>从第 17 字节起整段乱掉</li>
 </ul>
-<p>症状极像"网络问题"，实际是密码学实现错了。NFrp 的实现有跨块边界的分段向量测试盯着这一点。</p>
+<p>症状极像"网络问题"，实际是密码学实现错了。FrpX 的实现有跨块边界的分段向量测试盯着这一点。</p>
 
 <h2>IV 的安全性</h2>
 <p>IV 用 <code>OsRng</code> 生成，每次连接独立，<strong>不存在密钥流复用</strong>。</p>
 <p>但 CFB 只提供机密性，<strong>不提供完整性</strong>。所以上层还需要时间戳窗口防重放（见 <a href="#/wire-protocol">线协议总览</a>）。</p>
 
 <h2>什么时候该用 v2</h2>
-<p>如果两端都是 NFrp（或者都支持 v2），<strong>用 v2</strong>。v1 的存在意义是与官方 frp 互通，不是因为它安全。</p>
+<p>如果两端都是 FrpX（或者都支持 v2），<strong>用 v2</strong>。v1 的存在意义是与官方 frp 互通，不是因为它安全。</p>
 `;
 
 /* ======================== v2 ======================== */
@@ -905,7 +911,7 @@ PAGES_ZH['messages'] = `
 <div class="callout">
 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/></svg>
 <div>
-<strong>100 / 101 是 NFrp 私有能力</strong>
+<strong>100 / 101 是 FrpX 私有能力</strong>
 <p>官方 frp 没有这两个类型。连着官方 frpc 时这个能力不开启，面板会直接回一句人话错误，而不是干等到超时。</p>
 </div>
 </div>
@@ -1125,7 +1131,7 @@ PAGES_ZH['changes'] = `
 <div class="stats">
 <div class="stat"><div class="stat-value">17</div><div class="stat-label">轮审计</div></div>
 <div class="stat"><div class="stat-value">140+</div><div class="stat-label">修复项</div></div>
-<div class="stat"><div class="stat-value">2970</div><div class="stat-label">测试</div></div>
+<div class="stat"><div class="stat-value">2807</div><div class="stat-label">测试</div></div>
 <div class="stat"><div class="stat-value">0</div><div class="stat-label">未修复高危</div></div>
 </div>
 
@@ -1183,8 +1189,8 @@ PAGES_ZH['changes'] = `
 <p>这抓出了一类比"修复无效"更隐蔽的问题：<strong>测试测错了对象</strong>。比如测试丢掉了关键对象的句柄导致永远观察不到目标状态，或退掉修复后因为花括号失配编译失败而被误判成"通过"。</p>
 
 <h2>完整记录</h2>
-<p>各轮原始报告已整合进仓库根目录的 <a href="https://github.com/Nu0vo1212/Rust-Frp/blob/main/SECURITY-ALL-FIXES.md"><code>SECURITY-ALL-FIXES.md</code></a>；仓库中不再保留独立的 <code>SECURITY-FIXES-ROUND*.md</code> 文件，之后的变更记在 <code>CHANGELOG.md</code>。</p>
-<p><a href="https://github.com/Nu0vo1212/Rust-Frp" target="_blank" rel="noopener">在 GitHub 上查看</a></p>
+<p>各轮原始报告已整合进仓库根目录的 <a href="https://github.com/kenvix/Rust-Frp/blob/main/SECURITY-ALL-FIXES.md"><code>SECURITY-ALL-FIXES.md</code></a>；仓库中不再保留独立的 <code>SECURITY-FIXES-ROUND*.md</code> 文件，之后的变更记在 <code>CHANGELOG.md</code>。</p>
+<p><a href="https://github.com/kenvix/Rust-Frp" target="_blank" rel="noopener">在 GitHub 上查看</a></p>
 `;
 
 /* ======================== HTTP API ======================== */
@@ -1201,8 +1207,8 @@ PAGES_ZH['api'] = `
 <tr><td>GET</td><td><code>/</code></td><td>是</td><td>网页面板</td></tr>
 <tr><td>GET</td><td><code>/api/status</code></td><td>是</td><td>完整状态（客户端、代理、访客、端口）</td></tr>
 <tr><td>GET</td><td><code>/metrics</code></td><td>是</td><td>Prometheus 指标</td></tr>
-<tr><td>GET</td><td><code>/api/healthz</code></td><td><strong>否</strong></td><td>探针，只回 <code>ok</code></td></tr>
-<tr><td>GET</td><td><code>/healthz</code></td><td><strong>否</strong></td><td>官方探针，HTTP 200 空 body</td></tr>
+<tr><td>GET</td><td><code>/api/healthz</code></td><td><strong>否</strong></td><td>健康检查接口，只回 <code>ok</code></td></tr>
+<tr><td>GET</td><td><code>/healthz</code></td><td><strong>否</strong></td><td>官方健康检查接口，HTTP 200 空 body</td></tr>
 <tr><td>POST</td><td><code>/api/proxies/add</code></td><td>是</td><td>给某客户端新增代理</td></tr>
 <tr><td>POST</td><td><code>/api/proxies/remove</code></td><td>是</td><td>移除代理</td></tr>
 <tr><td>POST</td><td><code>/api/clients/kick</code></td><td>是</td><td>踢出客户端</td></tr>
@@ -1232,8 +1238,8 @@ PAGES_ZH['api'] = `
 <div class="callout warn">
 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><path d="M12 9v4M12 17h.01"/></svg>
 <div>
-<strong>列表默认官方信封，同时保留 NFrp 原生 v2 形状</strong>
-<p><code>/api/v2/clients</code> 与 <code>/api/v2/proxies</code> 默认返回官方 frp v0.72.1 的 <code>{"code":200,"msg":"success","data":{"total":...,"page":1,"pageSize":50,"items":[...]}}</code> 信封，官方 SDK / dashboard 无需额外参数即可使用。其余 NFrp v2 接口仍使用 <code>{"api":"v2","data":...}</code>，失败时返回 <code>{"error":{"code","message"}}</code>。要取 NFrp 原生列表形状，请加 <code>?format=nfrp</code>（或 <code>?envelope=nfrp</code>）并同时带 <code>?all=1</code> 或过滤条件，或使用原生参数 <code>all</code> / <code>page_size</code> / <code>client</code>；原生全量枚举仍要求 <code>all=1</code>。</p>
+<strong>列表默认官方信封，同时保留 FrpX 原生 v2 形状</strong>
+<p><code>/api/v2/clients</code> 与 <code>/api/v2/proxies</code> 默认返回官方 frp v0.72.1 的 <code>{"code":200,"msg":"success","data":{"total":...,"page":1,"pageSize":50,"items":[...]}}</code> 信封，官方 SDK / dashboard 无需额外参数即可使用。其余 FrpX v2 接口仍使用 <code>{"api":"v2","data":...}</code>，失败时返回 <code>{"error":{"code","message"}}</code>。要取 FrpX 原生列表形状，请加 <code>?format=nfrp</code>（或 <code>?envelope=nfrp</code>）并同时带 <code>?all=1</code> 或过滤条件，或使用原生参数 <code>all</code> / <code>page_size</code> / <code>client</code>；原生全量枚举仍要求 <code>all=1</code>。</p>
 </div>
 </div>
 
@@ -1260,7 +1266,7 @@ PAGES_ZH['api'] = `
 <thead><tr><th>方法</th><th>路径</th><th>说明</th></tr></thead>
 <tbody>
 <tr><td>GET</td><td><code>/</code></td><td>网页</td></tr>
-<tr><td>GET</td><td><code>/api/status</code></td><td>默认返回官方 <code>{proxyType: [...]}</code> map；NFrp 富状态（含 <code>last_error</code> / 注册结果）用 <code>?format=nfrp</code></td></tr>
+<tr><td>GET</td><td><code>/api/status</code></td><td>默认返回官方 <code>{proxyType: [...]}</code> map；FrpX 富状态（含 <code>last_error</code> / 注册结果）用 <code>?format=nfrp</code></td></tr>
 <tr><td>GET</td><td><code>/api/proxies</code></td><td>当前隧道；每条含 <code>registered</code> / <code>register_error</code>（服务端注册结果）</td></tr>
 <tr><td>POST</td><td><code>/api/proxies/add</code></td><td>新增（body 是代理 JSON）</td></tr>
 <tr><td>POST</td><td><code>/api/proxies/remove</code></td><td>移除（body 是代理名）</td></tr>
@@ -1383,19 +1389,19 @@ PAGES_ZH['compat'] = `
 <table>
 <thead><tr><th>组合</th><th>状态</th><th>说明</th></tr></thead>
 <tbody>
-<tr><td>官方 frpc 连 NFrp frps</td><td>可用</td><td>默认走 v1，无需改配置</td></tr>
-<tr><td>NFrp frpc 连官方 frps</td><td>可用</td><td>配置键名镜像 frp</td></tr>
-<tr><td>NFrp 两端</td><td>可用</td><td>可选 v2 强加密</td></tr>
+<tr><td>官方 frpc 连 FrpX frps</td><td>可用</td><td>默认走 v1，无需改配置</td></tr>
+<tr><td>FrpX frpc 连官方 frps</td><td>可用</td><td>配置键名镜像 frp</td></tr>
+<tr><td>FrpX 两端</td><td>可用</td><td>可选 v2 强加密</td></tr>
 </tbody>
 </table>
 </div>
 <p>测试基准：官方 frp <strong>0.72.1</strong>。</p>
 
 <h2>键名映射</h2>
-<p>NFrp 的 <code>ServerConfig</code> / <code>ClientConfig</code> 用 snake_case，官方用 camelCase。兼容层负责桥接：</p>
+<p>FrpX 的 <code>ServerConfig</code> / <code>ClientConfig</code> 用 snake_case，官方用 camelCase。兼容层负责桥接：</p>
 <div class="table-wrap">
 <table>
-<thead><tr><th>官方 frp</th><th>NFrp 原生</th></tr></thead>
+<thead><tr><th>官方 frp</th><th>FrpX 原生</th></tr></thead>
 <tbody>
 <tr><td><code>bindPort</code></td><td><code>bind_port</code></td></tr>
 <tr><td><code>serverAddr</code></td><td><code>server_addr</code></td></tr>
@@ -1433,7 +1439,7 @@ PAGES_ZH['compat'] = `
 <div>
 <strong>几处诚实的差异</strong>
 <ul>
-<li><strong>端口敲门是 NLink 特性</strong>：NFrp 服务端与客户端均已实现（配置 <code>knock_secret</code> 后，客户端只对显式 TCP <code>remotePort</code> 周期发送 33 字节序列）；官方 frp 不认识它。</li>
+<li><strong>端口敲门是 NLink 特性</strong>：FrpX 服务端与客户端均已实现（配置 <code>knock_secret</code> 后，客户端只对显式 TCP <code>remotePort</code> 周期发送 33 字节序列）；官方 frp 不认识它。</li>
 <li><strong>xtcp 混合版本</strong>：两端版本不一致时自动回退成 stcp 中继（功能正常，只是不经直连）。</li>
 <li><strong><code>TYPE_SERVER_CMD</code>（100 / 101）是私有扩展</strong>：连着官方 frpc 时该能力不开启，面板会直接报错而不是卡到超时。</li>
 </ul>
@@ -1443,8 +1449,8 @@ PAGES_ZH['compat'] = `
 
 <!-- BEGIN nlink (generated from docs/nlink.md, do not edit) -->
 PAGES_ZH['nlink'] = `
-<h1>NLink v1：NFrp 扩展协议</h1>
-<p class="lead">NLink 是 NFrp 在标准 frp 线协议之上定义的扩展层，用于承载标准协议没有位置表达的能力。它与 v1、v2 处于同一连接之上：不改变标准帧的字段、顺序与语义，也不要求对端实现它。</p>
+<h1>NLink v1：FrpX 扩展协议</h1>
+<p class="lead">NLink 是 FrpX 在标准 frp 线协议之上定义的扩展层，用于承载标准协议没有位置表达的能力。它与 v1、v2 处于同一连接之上：不改变标准帧的字段、顺序与语义，也不要求对端实现它。</p>
 <div class="callout">
   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/></svg>
   <div>
@@ -1714,8 +1720,8 @@ quic = true        # 经 QUIC 连接服务端（需服务端配置 quic_listen�
 <table>
 <thead><tr>
 <th>功能</th>
-<th>NFrp × NFrp</th>
-<th>NFrp × 官方 frp</th>
+<th>FrpX × FrpX</th>
+<th>FrpX × 官方 frp</th>
 <th>官方 × 官方</th>
 </tr></thead>
 <tbody>
@@ -1771,7 +1777,7 @@ quic = true        # 经 QUIC 连接服务端（需服务端配置 quic_listen�
 </table>
 </div>
 <p>与官方 frp 的全部交互均落在「不启用」，不影响连通性。唯一需要特殊处理的是 preamble：官方 frps 会将其视为 v1 消息头并报错，客户端捕获后回退标准模式并重试一次。</p>
-<p>与旧版 NFrp 服务端（0.7.10 / 0.7.11）混跑时：<code>resume-commit-v2</code> 不会被回显，新客户端对普通名单仍发 legacy <code>TAG_DETAIL</code>，对含 <code>\\n</code> / <code>\\r</code>、首尾空白、空名或超长名字的名单则跳过本次对账以保全旧代理，不会让旧服务端读成空名单而误关全部代理。</p>
+<p>与旧版 FrpX 服务端（0.7.10 / 0.7.11）混跑时：<code>resume-commit-v2</code> 不会被回显，新客户端对普通名单仍发 legacy <code>TAG_DETAIL</code>，对含 <code>\\n</code> / <code>\\r</code>、首尾空白、空名或超长名字的名单则跳过本次对账以保全旧代理，不会让旧服务端读成空名单而误关全部代理。</p>
 <h2>设计约束</h2>
 <p>以下五条为 NLink 的硬约束，不满足即不合入。它们是该扩展能够被安全启用的前提。</p>
 <h3>1. 握手期能力协商</h3>
@@ -1884,7 +1890,7 @@ cargo run --release -p nfrp-common --example io_uring_relay_bench --features io-
 /* ======================== Windows 服务（SCM） ======================== */
 PAGES_ZH['windows-service'] = `
 <h1>Windows 服务（SCM）</h1>
-<p class="lead"><code>nfrp-server</code> 与 <code>nfrp-client</code> 可以把自己注册到 Windows 服务控制管理器（SCM）。这是 NFrp 的扩展（官方 frp v0.72.1 没有内置服务安装器），是内置的、仅 Windows 可用的能力：Linux / macOS 构建不含 SCM 代码，也不识别 <code>service</code>。</p>
+<p class="lead"><code>nfrp-server</code> 与 <code>nfrp-client</code> 可以把自己注册到 Windows 服务控制管理器（SCM）。这是 FrpX 的扩展（官方 frp v0.72.1 没有内置服务安装器），是内置的、仅 Windows 可用的能力：Linux / macOS 构建不含 SCM 代码，也不识别 <code>service</code>。</p>
 
 <div class="callout warn">
 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><path d="M12 9v4M12 17h.01"/></svg>
@@ -1936,7 +1942,7 @@ nfrp-server service uninstall</code></pre>
 </table>
 </div>
 
-<p><code>install</code> 还接受 <code>--display-name TEXT</code>、<code>--description TEXT</code> 与 <code>--start-type auto|demand|disabled</code>（默认 <code>auto</code>；别名 <code>automatic</code>、<code>manual</code>、<code>disable</code>）。默认显示名是 <code>NFrp Server</code> / <code>NFrp Client</code>。自动启动在开机时启动；<code>demand</code> 需要开机后显式 <code>start</code>；<code>disabled</code> 在改回其它类型之前禁止启动。要禁用一个已安装的服务，可运行 <code>Set-Service &lt;name&gt; -StartupType Disabled</code> 或 <code>sc.exe config &lt;name&gt; start= disabled</code>（<code>start=</code> 后要有空格）。服务名长度为 1–256 个字符，不能包含 <code>/</code>、<code>\\</code>、<code>&quot;</code>、控制字符，首尾不能有空白。</p>
+<p><code>install</code> 还接受 <code>--display-name TEXT</code>、<code>--description TEXT</code> 与 <code>--start-type auto|demand|disabled</code>（默认 <code>auto</code>；别名 <code>automatic</code>、<code>manual</code>、<code>disable</code>）。默认显示名是 <code>FrpX Server</code> / <code>FrpX Client</code>。自动启动在开机时启动；<code>demand</code> 需要开机后显式 <code>start</code>；<code>disabled</code> 在改回其它类型之前禁止启动。要禁用一个已安装的服务，可运行 <code>Set-Service &lt;name&gt; -StartupType Disabled</code> 或 <code>sc.exe config &lt;name&gt; start= disabled</code>（<code>start=</code> 后要有空格）。服务名长度为 1–256 个字符，不能包含 <code>/</code>、<code>\\</code>、<code>&quot;</code>、控制字符，首尾不能有空白。</p>
 
 <h2>SCM 实际执行的命令</h2>
 <pre><code>"C:\\path\\to\\nfrp-server.exe" service run --name "nfrp-server" --config "C:\\ProgramData\\nfrp\\frps.toml"</code></pre>
@@ -1964,7 +1970,7 @@ nfrp-server service uninstall</code></pre>
 <h2>服务账户与权限</h2>
 <p>服务以 <code>NT AUTHORITY\\NETWORK SERVICE</code>（SCM 账户名 <code>NT AUTHORITY\\NetworkService</code>，SID <code>S-1-5-20</code>）身份运行，使用自己的用户配置（<code>C:\\Windows\\ServiceProfiles\\NetworkService</code>），不是你的用户配置，也不共享你的用户证书存储。</p>
 
-<p><strong>可执行文件及其目录应由管理员控制。</strong> <code>install</code> 只授予 NETWORK SERVICE 对可执行文件的读 / 执行，并不检查谁可以写它；能替换该文件的本地非管理员用户就能以 NETWORK SERVICE 身份执行代码。请把二进制放在管理员控制的目录（例如 <code>C:\\Program Files\\NFrp</code>，或写入权限受限的 <code>C:\\ProgramData\\nfrp</code>），并确保配置、证书 / 密钥、<code>tokenSource</code> 输入、include 与插件数据不能被其它本地用户写入——<code>tokenSource</code> 命令与插件会以 NETWORK SERVICE 身份运行。</p>
+<p><strong>可执行文件及其目录应由管理员控制。</strong> <code>install</code> 只授予 NETWORK SERVICE 对可执行文件的读 / 执行，并不检查谁可以写它；能替换该文件的本地非管理员用户就能以 NETWORK SERVICE 身份执行代码。请把二进制放在管理员控制的目录（例如 <code>C:\\Program Files\\FrpX</code>，或写入权限受限的 <code>C:\\ProgramData\\nfrp</code>），并确保配置、证书 / 密钥、<code>tokenSource</code> 输入、include 与插件数据不能被其它本地用户写入——<code>tokenSource</code> 命令与插件会以 NETWORK SERVICE 身份运行。</p>
 
 <p>在管理员预检（以创建服务权限打开 SCM；非管理员在这一步失败，不会改动任何 ACL）通过后，<code>install</code> 会以只读方式检查配置文件、可执行文件及二者所有祖先目录（含可执行文件的符号链接目标）的 DACL（含继承 ACE）。如果发现与 NETWORK SERVICE 所需访问重叠的 deny ACE——受托方为 NETWORK SERVICE 本身或 Everyone、Authenticated Users、Users、SERVICE——或者 ACL 无法读取、ACE 类型不受支持，安装会取消，并给出路径、SID、访问掩码和手工处理建议：移除或调整列出的 DENY ACE（继承的 DENY 需在来源祖先上处理，仅对子对象执行 <code>/remove:d</code> 往往无效；显式 ACE 可用 <code>icacls &lt;路径&gt; /remove:d "&lt;SID&gt;"</code> 移除）；这种情况下不修改任何内容。否则它只为 NETWORK SERVICE 添加安全的 allow ACE：配置文件读（<code>R</code>）、可执行文件读 / 执行（<code>RX</code>）；仅当 NETWORK SERVICE 自身尚无覆盖所需权限的 allow ACE 时才追加，写入后会重新读取 DACL 复核。它<strong>不会</strong>修改祖先目录 ACL 或继承关系，不会移除 deny ACE，也不授予任何写权限。</p>
 

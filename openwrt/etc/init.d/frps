@@ -1,5 +1,5 @@
 #!/bin/sh /etc/rc.common
-# NFrp 服务端（frps）procd 启动脚本
+# FrpX 服务端（frps）procd 启动脚本
 # 安装到 /etc/init.d/frps 后执行 chmod +x && /etc/init.d/frps enable
 #
 # 设计要点

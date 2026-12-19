@@ -195,7 +195,7 @@ pub fn validate_server_tls_files(
 /// # 为什么默认不改
 ///
 /// 官方 frp 的 `transport.tls.enable = true` **默认不校验对端证书**
-/// （`InsecureSkipVerify = true`）。改了默认会让"官方 frpc ↔ NFrp frps"
+/// （`InsecureSkipVerify = true`）。改了默认会让"官方 frpc ↔ FrpX frps"
 /// 这条零配置互通链路直接断掉 —— 而 README 明确承诺了它。
 /// 这是**设计取舍**，不是遗漏（报告也这么定位）。
 ///

@@ -479,10 +479,11 @@ pub struct WsStream<S> {
     inner: S,
     /// 本端是不是客户端（决定发出去的帧要不要加掩码）。
     is_client: bool,
-    /// 还没被 `poll_read` 取走的载荷。
-    rx: Vec<u8>,
-    /// 已经读进来但还没解析成帧的原始字节。
+    /// 当前帧和随后到达的帧共用接收缓冲区。
     raw: Vec<u8>,
+    /// 下一帧的起点。当前帧尚未交付的部分位于 raw[cursor - remaining..cursor]。
+    cursor: usize,
+    remaining: usize,
     /// 已经组好还没写完的帧字节。
     tx: Vec<u8>,
     /// `tx` 里已经写出去的字节数。
@@ -495,6 +496,7 @@ pub struct WsStream<S> {
     /// `poll_read_makes_progress_while_write_side_is_backpressured`）。
     /// `tx` 排到软上限以下后清除，从 `raw` 里尚未解析的字节继续。
     pong_backpressure: bool,
+    close_queued: bool,
     /// 已收到对端的 Close。
     closed: bool,
 }
@@ -503,7 +505,7 @@ impl<S> std::fmt::Debug for WsStream<S> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("WsStream")
             .field("is_client", &self.is_client)
-            .field("rx", &self.rx.len())
+            .field("rx", &self.remaining)
             .field("raw", &self.raw.len())
             .field("tx", &(self.tx.len() - self.tx_off))
             .field("closed", &self.closed)
@@ -516,11 +518,13 @@ impl<S> WsStream<S> {
         Self {
             inner,
             is_client,
-            rx: Vec::new(),
+            cursor: 0,
+            remaining: 0,
             raw: leftover,
             tx: Vec::new(),
             tx_off: 0,
             pong_backpressure: false,
+            close_queued: false,
             closed: false,
         }
     }
@@ -531,7 +535,18 @@ impl<S> WsStream<S> {
         self.inner
     }
 
-    /// `tx` 里已接受但还没写进底层流的字节数（含 WebSocket 帧头）。
+    fn deliver(&mut self, buf: &mut ReadBuf<'_>) {
+        let start = self.cursor - self.remaining;
+        let n = self.remaining.min(buf.remaining());
+        buf.put_slice(&self.raw[start..start + n]);
+        self.remaining -= n;
+        if self.remaining == 0 && self.cursor == self.raw.len() {
+            self.raw.clear();
+            self.cursor = 0;
+        }
+    }
+
+    /// 已接收但尚未写入底层流的字节数，包含 WebSocket 帧头。
     pub fn pending_write_bytes(&self) -> usize {
         self.tx.len() - self.tx_off
     }
@@ -561,6 +576,7 @@ pub(crate) fn pending_write_bytes_of(stream: &mut crate::frp::stream::BoxStream)
 /// 已解析出的帧头（不含载荷）。
 struct FrameHeader {
     opcode: u8,
+    #[cfg(test)]
     fin: bool,
     payload_len: usize,
     /// 载荷起点（帧头 + 掩码键）。
@@ -579,6 +595,7 @@ fn parse_frame_header(buf: &[u8], our_role_is_client: bool) -> WsResult<Option<F
     }
     let b0 = buf[0];
     let b1 = buf[1];
+    #[cfg(test)]
     let fin = b0 & 0x80 != 0;
     if b0 & 0x70 != 0 {
         return Err(WsError::Protocol("RSV 位被置位但没有协商扩展".into()));
@@ -652,6 +669,7 @@ fn parse_frame_header(buf: &[u8], our_role_is_client: bool) -> WsResult<Option<F
     let payload_offset = header_len + if masked { 4 } else { 0 };
     Ok(Some(FrameHeader {
         opcode,
+        #[cfg(test)]
         fin,
         payload_len,
         payload_offset,
@@ -659,90 +677,70 @@ fn parse_frame_header(buf: &[u8], our_role_is_client: bool) -> WsResult<Option<F
     }))
 }
 
-/// 从 `raw` 里尽力解析出一个帧；返回 `Ok(None)` 表示数据还不够。
-///
-/// `our_role_is_client`：**本端**是不是客户端。
-/// RFC 6455 §5.1 对掩码位的规定是**方向性**的、且都是 MUST：
-///
-/// * 客户端 → 服务端的帧**必须**带掩码（不掩码 ⇒ 报错关闭连接）；
-/// * 服务端 → 客户端的帧**必须不**带掩码（带了 ⇒ 同样报错）。
-///
-/// 原先只读掩码位用于"要不要异或"，
-/// **从不校验它**，于是未掩码的客户端帧被照常处理（实弹 `tmp/audit4g/g8_ws_mask.py`：
-/// 发一个 `masked=False` 的 Login 帧，服务端照回 `LoginResp`）。
-///
-/// 严重度为什么只算"低"：NFrp 自实现的 WS 不面向浏览器（没有"中间层缓存投毒"
-/// 那个经典面），所以不掩码本身不直接可利用。但它是**协议强制项**，
-/// 而且"服务端接受未掩码帧"会让它偏离 RFC —— 任何按 RFC 实现的中间设备
-/// 都可能与它产生理解差异。修它成本极低，没有理由留着。
+/// 完整帧在原缓冲区内解除掩码。底层流结束时交付已经收到的数据帧载荷。
+fn decode_frame(buf: &mut [u8], client: bool, eof: bool) -> WsResult<Option<FrameHeader>> {
+    let Some(mut h) = parse_frame_header(buf, client)? else {
+        if eof && !buf.is_empty() {
+            return Err(WsError::Protocol(format!(
+                "WebSocket 帧头在 EOF 处被截断（仅收到 {} 字节）",
+                buf.len()
+            )));
+        }
+        return Ok(None);
+    };
+    let available = buf.len() - h.payload_offset;
+    if available < h.payload_len {
+        if !eof {
+            return Ok(None);
+        }
+        if !matches!(h.opcode, OP_BINARY | OP_TEXT | OP_CONT) {
+            return Err(WsError::Protocol(format!(
+                "WebSocket 控制帧（opcode {:#x}）在 EOF 处被截断",
+                h.opcode
+            )));
+        }
+        if available == 0 {
+            return Err(WsError::Protocol(format!(
+                "WebSocket 帧载荷在 EOF 处被截断（声明 {} 字节，收到 0 字节）",
+                h.payload_len
+            )));
+        }
+        h.payload_len = available;
+    }
+    if let Some(key) = h.mask {
+        for (i, b) in buf[h.payload_offset..][..h.payload_len]
+            .iter_mut()
+            .enumerate()
+        {
+            *b ^= key[i % 4];
+        }
+    }
+    Ok(Some(h))
+}
+
+#[cfg(test)]
 fn take_frame(
     buf: &mut Vec<u8>,
     our_role_is_client: bool,
 ) -> WsResult<Option<(u8, bool, Vec<u8>)>> {
-    let Some(h) = parse_frame_header(buf, our_role_is_client)? else {
+    let Some(h) = decode_frame(buf, our_role_is_client, false)? else {
         return Ok(None);
     };
-    if buf.len() < h.payload_offset + h.payload_len {
-        return Ok(None);
-    }
-    let mut payload = buf[h.payload_offset..h.payload_offset + h.payload_len].to_vec();
-    if let Some(m) = h.mask {
-        for (i, b) in payload.iter_mut().enumerate() {
-            *b ^= m[i % 4];
-        }
-    }
-    buf.drain(..h.payload_offset + h.payload_len);
+    let end = h.payload_offset + h.payload_len;
+    let payload = buf[h.payload_offset..end].to_vec();
+    buf.drain(..end);
     Ok(Some((h.opcode, h.fin, payload)))
 }
 
-/// 底层流在帧中途 EOF 时，从 `raw` 里取出**已经收到的**数据帧载荷（已解掩码）。
-///
-/// 旧行为是只要 `take_frame` 还没凑齐一整帧，就直接把 `raw` 丢掉并报 EOF
-/// ⇒ 对端已发出的那部分载荷凭空消失。现在：
-///
-/// * `Ok(None)`：`raw` 为空，是干净的 EOF；
-/// * `Ok(Some(payload))`：至少收到了一部分数据帧载荷，先交付它，下一次
-///   `poll_read` 再报 EOF；
-/// * `Err(..)`：帧头 / 控制帧被截断，或一个数据帧的载荷**一字节都没收到**，
-///   按 `InvalidData` 上报（不能静默当正常 EOF）。
-fn truncated_frame_payload(buf: &[u8], our_role_is_client: bool) -> WsResult<Option<Vec<u8>>> {
-    if buf.is_empty() {
-        return Ok(None);
-    }
-    let Some(h) = parse_frame_header(buf, our_role_is_client)? else {
-        return Err(WsError::Protocol(format!(
-            "WebSocket 帧头在 EOF 处被截断（仅收到 {} 字节）",
-            buf.len()
-        )));
-    };
-    if !matches!(h.opcode, OP_BINARY | OP_TEXT | OP_CONT) {
-        return Err(WsError::Protocol(format!(
-            "WebSocket 控制帧（opcode {:#x}）在 EOF 处被截断",
-            h.opcode
-        )));
-    }
-    let available = buf
-        .len()
-        .saturating_sub(h.payload_offset)
-        .min(h.payload_len);
-    if available == 0 {
-        return Err(WsError::Protocol(format!(
-            "WebSocket 帧载荷在 EOF 处被截断（声明 {} 字节，收到 0 字节）",
-            h.payload_len
-        )));
-    }
-    let mut payload = buf[h.payload_offset..h.payload_offset + available].to_vec();
-    if let Some(m) = h.mask {
-        for (i, b) in payload.iter_mut().enumerate() {
-            *b ^= m[i % 4];
-        }
-    }
-    Ok(Some(payload))
+#[cfg(test)]
+fn build_frame(opcode: u8, payload: &[u8], mask: bool) -> Vec<u8> {
+    let mut out = Vec::new();
+    append_frame(&mut out, opcode, payload, mask);
+    out
 }
 
-/// 组一个帧（含掩码处理）。
-fn build_frame(opcode: u8, payload: &[u8], mask: bool) -> Vec<u8> {
-    let mut out = Vec::with_capacity(payload.len() + 14);
+fn append_frame(out: &mut Vec<u8>, opcode: u8, payload: &[u8], mask: bool) {
+    out.reserve(payload.len() + 14);
     out.push(0x80 | opcode); // FIN = 1，不分片
     let mask_bit = if mask { 0x80 } else { 0 };
     let n = payload.len();
@@ -760,15 +758,10 @@ fn build_frame(opcode: u8, payload: &[u8], mask: bool) -> Vec<u8> {
         let mut key = [0u8; 4];
         rand::thread_rng().fill_bytes(&mut key);
         out.extend_from_slice(&key);
-        let start = out.len();
-        out.extend_from_slice(payload);
-        for i in 0..n {
-            out[start + i] ^= key[i % 4];
-        }
+        out.extend(payload.iter().enumerate().map(|(i, b)| b ^ key[i % 4]));
     } else {
         out.extend_from_slice(payload);
     }
-    out
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for WsStream<S> {
@@ -778,6 +771,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for WsStream<S> {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = self.as_mut().get_mut();
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
         // 先把之前排队的控制帧（Ping 触发的 Pong / Close）尽量写出去。
         //
         // 之前只有 `OP_PING` 分支与 `poll_write` / `poll_flush` 会调 `poll_drain`：
@@ -795,10 +791,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for WsStream<S> {
             }
         }
         // 1) 先交付已经解出来的载荷
-        if !this.rx.is_empty() {
-            let n = this.rx.len().min(buf.remaining());
-            buf.put_slice(&this.rx[..n]);
-            this.rx.drain(..n);
+        if this.remaining != 0 {
+            this.deliver(buf);
             return Poll::Ready(Ok(()));
         }
         if this.closed {
@@ -820,28 +814,28 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for WsStream<S> {
 
         // 2) 从 raw 里继续解析；不够就再读
         loop {
-            match take_frame(&mut this.raw, this.is_client) {
-                Err(e) => {
-                    return Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        e.to_string(),
-                    )))
-                }
-                Ok(Some((opcode, _fin, payload))) => match opcode {
+            let frame = decode_frame(&mut this.raw[this.cursor..], this.is_client, this.closed)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            if let Some(h) = frame {
+                let start = this.cursor + h.payload_offset;
+                this.cursor = start + h.payload_len;
+                match h.opcode {
                     OP_BINARY | OP_TEXT | OP_CONT => {
-                        if payload.is_empty() {
+                        if h.payload_len == 0 {
                             continue;
                         }
-                        let n = payload.len().min(buf.remaining());
-                        buf.put_slice(&payload[..n]);
-                        if n < payload.len() {
-                            this.rx = payload[n..].to_vec();
-                        }
+                        this.remaining = h.payload_len;
+                        this.deliver(buf);
                         return Poll::Ready(Ok(()));
                     }
                     OP_PING => {
-                        let pong = build_frame(OP_PONG, &payload, this.is_client);
-                        this.tx.extend_from_slice(&pong);
+                        this.compact_tx();
+                        append_frame(
+                            &mut this.tx,
+                            OP_PONG,
+                            &this.raw[start..this.cursor],
+                            this.is_client,
+                        );
                         // 必须**就地**把 Pong 推到底层，不能只排队等上层来写：
                         // 上层此刻很可能正阻塞在 `poll_read` 上等数据，而读侧
                         // 又在等我们返回 —— 两边都不写就是死锁（RFC 6455 要求
@@ -883,8 +877,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for WsStream<S> {
                             format!("未知的 WebSocket opcode 0x{other:x}"),
                         )))
                     }
-                },
-                Ok(None) => {}
+                }
+            }
+            if this.closed {
+                return this.poll_finish_tx(cx);
             }
 
             // raw 里没有完整帧：在等底层读之前，必须把排队的控制帧再试一遍。
@@ -905,49 +901,26 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for WsStream<S> {
             // 到此若下面返回 Pending：读就绪 waker 已登记；若写侧仍 Pending，
             // 写就绪 waker 也已在 poll_drain 里登记。
 
-            // raw 里没有完整帧：读一批进来
-            let mut chunk = [0u8; 16 * 1024];
-            let mut rb = ReadBuf::new(&mut chunk);
-            match Pin::new(&mut this.inner).poll_read(cx, &mut rb) {
+            // 只有尚未读完的帧需要移至开头。完整帧直接按偏移量交付。
+            if this.cursor != 0 {
+                this.raw.drain(..this.cursor);
+                this.cursor = 0;
+            }
+            const CHUNK: usize = 16 * 1024;
+            let room = (MAX_FRAME * 2).saturating_sub(this.raw.len()).min(CHUNK);
+            if room == 0 {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "WebSocket 读缓冲区超限",
+                )));
+            }
+            this.raw.reserve(room);
+            let mut dst = bytes::BufMut::limit(&mut this.raw, room);
+            match tokio_util::io::poll_read_buf(Pin::new(&mut this.inner), cx, &mut dst) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Ready(Ok(())) => {
-                    let filled = rb.filled().len();
-                    if filled == 0 {
-                        // 底层 EOF：当作流结束（对端没发 Close 也算）。
-                        //
-                        // 但 EOF 之前 `raw` 里可能还躺着半帧：旧实现直接
-                        // `closed = true` 返回 EOF，**已收到的载荷被整段丢掉**。
-                        // 这里先把截断帧里已经拿到的数据载荷交出去，下一次
-                        // poll 再报 EOF（帧头 / 控制帧截断则报 InvalidData）。
-                        this.closed = true;
-                        let truncated = truncated_frame_payload(&this.raw, this.is_client);
-                        return match truncated {
-                            // 干净 EOF 也要先把排队的 Pong 冲出去再报，见上。
-                            Ok(None) => this.poll_finish_tx(cx),
-                            Ok(Some(payload)) => {
-                                this.raw.clear();
-                                let n = payload.len().min(buf.remaining());
-                                buf.put_slice(&payload[..n]);
-                                if n < payload.len() {
-                                    this.rx = payload[n..].to_vec();
-                                }
-                                Poll::Ready(Ok(()))
-                            }
-                            Err(e) => Poll::Ready(Err(io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                e.to_string(),
-                            ))),
-                        };
-                    }
-                    if this.raw.len() + filled > MAX_FRAME * 2 {
-                        return Poll::Ready(Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "WebSocket 读缓冲区超限",
-                        )));
-                    }
-                    this.raw.extend_from_slice(&chunk[..filled]);
-                }
+                Poll::Ready(Ok(0)) => this.closed = true,
+                Poll::Ready(Ok(_)) => {}
             }
         }
     }
@@ -980,8 +953,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for WsStream<S> {
         let n = buf.len().min(WRITE_CHUNK).min(room.max(WRITE_MIN));
         debug_assert!(n > 0);
         this.compact_tx();
-        let frame = build_frame(OP_BINARY, &buf[..n], this.is_client);
-        this.tx.extend_from_slice(&frame);
+        append_frame(&mut this.tx, OP_BINARY, &buf[..n], this.is_client);
         // 这些字节已经复制进内部队列，可以报告为已消费；如果底层这次只写出
         // 一部分，剩下的是 tx[tx_off..]，由后续 poll_write / poll_flush 继续排。
         let _ = this.poll_drain(cx)?;
@@ -998,10 +970,10 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for WsStream<S> {
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.as_mut().get_mut();
-        if this.tx.is_empty() {
-            let close = build_frame(OP_CLOSE, &[], this.is_client);
-            this.tx = close;
-            this.tx_off = 0;
+        if !this.close_queued {
+            this.compact_tx();
+            append_frame(&mut this.tx, OP_CLOSE, &[], this.is_client);
+            this.close_queued = true;
         }
         match this.poll_drain(cx)? {
             Poll::Pending => Poll::Pending,
@@ -1044,7 +1016,6 @@ impl<S: AsyncWrite + Unpin> WsStream<S> {
                 }
                 Poll::Ready(Ok(n)) => {
                     self.tx_off += n;
-                    self.compact_tx();
                 }
             }
         }
@@ -1073,6 +1044,36 @@ impl<S: AsyncWrite + Unpin> WsStream<S> {
 mod tests {
     use super::*;
     use tokio::io::AsyncReadExt;
+
+    #[tokio::test]
+    async fn shutdown_sends_one_close_after_buffered_payload() {
+        let (io, mut peer) = tokio::io::duplex(2);
+        let mut ws = WsStream::new(io, false, Vec::new());
+        ws.write_all(b"body").await.unwrap();
+        assert_ne!(ws.pending_write_bytes(), 0);
+        let mut bytes = Vec::new();
+        let (closed, received) = tokio::join!(ws.shutdown(), peer.read_to_end(&mut bytes));
+        closed.unwrap();
+        received.unwrap();
+        ws.shutdown().await.unwrap();
+        assert_eq!(take_frame(&mut bytes, true).unwrap().unwrap().2, b"body");
+        assert_eq!(take_frame(&mut bytes, true).unwrap().unwrap().0, OP_CLOSE);
+        assert!(bytes.is_empty());
+    }
+
+    #[tokio::test]
+    async fn large_binary_frame_in_small_reads() {
+        let data: Vec<u8> = (0..=255).cycle().take(65536).collect();
+        let (io, _peer) = tokio::io::duplex(64);
+        let mut ws = WsStream::new(io, true, build_frame(OP_BINARY, &data, false));
+        let mut received = vec![0; data.len()];
+        for chunk in received.chunks_mut(7) {
+            ws.read_exact(chunk).await.unwrap();
+        }
+        assert_eq!(received, data);
+        assert_eq!(ws.remaining, 0);
+        assert!(ws.raw.is_empty());
+    }
 
     /// RFC 6455 的官方向量：key 固定时 Accept 必须等于这个值。
     ///
