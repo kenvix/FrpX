@@ -218,6 +218,7 @@ pub async fn bridge(user: PendingUser, work: WorkItem, registry: &Arc<Registry>)
         use_compression: user_comp,
         data_key: user_key,
         bandwidth_limiter,
+        local_addr,
         ..
     } = user;
     let mut work_conn = work.conn;
@@ -229,14 +230,22 @@ pub async fn bridge(user: PendingUser, work: WorkItem, registry: &Arc<Registry>)
 
     // 配对成功后的第一条工作连接消息同样是对端的登录前握手回复：对端不读
     // 时不能永久占住 bridge 任务 / ConnGuard / 用户连接。
+    // 官方 `StartWorkConn` 的 `dst_addr/dst_port` = `userConn.LocalAddr()`：
+    // 客户端只在 PROXY 协议开启时把它当目的地址解析（`DstAddr==""` 时回落
+    // `127.0.0.1`）。有本机地址就照实下发；拿不到（如 visitor / 测试）保持
+    // 旧行为（空 dst_addr + remote_port）。
+    let (dst_addr, dst_port) = match local_addr {
+        Some(a) => (a.ip().to_string(), a.port()),
+        None => (String::new(), remote_port),
+    };
     work_conn
         .send_msg_with_timeout(
             &FrpMessage::StartWorkConn(StartWorkConn {
                 proxy_name: proxy.clone(),
                 src_addr: peer.ip().to_string(),
-                dst_addr: String::new(),
+                dst_addr,
                 src_port: peer.port(),
-                dst_port: remote_port,
+                dst_port,
                 ..Default::default()
             }),
             CONN_WRITE_TIMEOUT,
@@ -492,8 +501,14 @@ async fn relay_sudp_frames(a: FrpConn, b: FrpConn) -> Result<(u64, u64)> {
 
     // a -> b 方向：协程 A 读 a，协程 B 写 b（上行，访客请求）
     let (to_b_tx, to_b_rx) = mpsc::channel::<UdpPacket>(1024);
-    // b -> a 方向：协程 B 读 b，协程 A 写 a（下行，服务回包）
-    let (to_a_tx, to_a_rx) = mpsc::channel::<UdpPacket>(1024);
+    // b -> a 方向：协程 B 读 b，协程 A 写 a（下行，服务回包 + provider 心跳）。
+    //
+    // 官方 frps `bridgeSUDPProxyToVisitor` 会把 provider 工作连接上的 `Ping`
+    // **原样转发给 visitor**（`bridgeSUDPVisitorToProxy` 则丢弃 visitor 的
+    // Ping）。官方 visitor 对工作连接设了 60 秒读超时，靠 provider frpc 每
+    // 30 秒的 Ping 保活 —— 旧实现把两边 Ping 都吞掉，官方 visitor 接 NFRP
+    // frps 时空闲 60 秒就会超时断链重连。这里通道元素改成完整 `FrpMessage`。
+    let (to_a_tx, to_a_rx) = mpsc::channel::<FrpMessage>(1024);
 
     let up = std::sync::Arc::new(AtomicU64::new(0));
     let down = std::sync::Arc::new(AtomicU64::new(0));
@@ -509,7 +524,8 @@ async fn relay_sudp_frames(a: FrpConn, b: FrpConn) -> Result<(u64, u64)> {
                 tokio::select! {
                     msg = a.recv_msg() => {
                         let Ok(Some(m)) = msg else { break };
-                        // 只搬 UdpPacket，Ping 等控制帧各端自己消化
+                        // visitor -> provider 方向只搬 UdpPacket；visitor 的
+                        // Ping 与官方 bridge 一样丢弃（provider 自己会发心跳）。
                         if let FrpMessage::UdpPacket(pkt) = m {
                             if tx.send(pkt).await.is_err() {
                                 break;
@@ -517,9 +533,13 @@ async fn relay_sudp_frames(a: FrpConn, b: FrpConn) -> Result<(u64, u64)> {
                         }
                     }
                     pkt = rx.recv() => match pkt {
-                        Some(pkt) => {
-                            let n = pkt.payload().len() as u64;
-                            if a.send_msg(&FrpMessage::UdpPacket(pkt)).await.is_err() {
+                        Some(msg) => {
+                            let n = match &msg {
+                                FrpMessage::UdpPacket(pkt) => pkt.payload().len() as u64,
+                                // provider Ping：原样给 visitor（官方也保留时间戳）
+                                _ => 0,
+                            };
+                            if a.send_msg(&msg).await.is_err() {
                                 break;
                             }
                             down.fetch_add(n, Ordering::Relaxed);
@@ -543,9 +563,21 @@ async fn relay_sudp_frames(a: FrpConn, b: FrpConn) -> Result<(u64, u64)> {
                 tokio::select! {
                     msg = b.recv_msg() => {
                         let Ok(Some(m)) = msg else { break };
-                        if let FrpMessage::UdpPacket(pkt) = m {
-                            if tx.send(pkt).await.is_err() {
-                                break;
+                        match m {
+                            FrpMessage::UdpPacket(pkt) => {
+                                if tx.send(FrpMessage::UdpPacket(pkt)).await.is_err() {
+                                    break;
+                                }
+                            }
+                            FrpMessage::Ping(ping) => {
+                                // 官方 bridgeSUDPProxyToVisitor：provider Ping
+                                // 必须转给 visitor 以刷新其 60 秒读超时。
+                                if tx.send(FrpMessage::Ping(ping)).await.is_err() {
+                                    break;
+                                }
+                            }
+                            other => {
+                                debug!(msg = other.name(), "SUDP provider 侧忽略未知消息");
                             }
                         }
                     }
@@ -785,6 +817,7 @@ mod tests {
                 bandwidth_limiter: None,
                 data_key: None,
                 remote_port: 7000,
+                local_addr: None,
                 stream: Box::pin(user_server),
                 peer,
                 at: Instant::now(),
@@ -855,5 +888,163 @@ mod tests {
                 .expect("bridge 任务 panic");
             result.expect("bridge 应正常结束");
         }
+    }
+
+    /// Round 30：SUDP bridge 两个方向的官方语义（对齐 v0.72.1 的
+    /// `bridgeSUDPProxyToVisitor` / `bridgeSUDPVisitorToProxy`）：
+    /// * provider -> visitor 的 `Ping` 必须原样转发（时间戳保留），供官方
+    ///   visitor 的 60 秒读超时保活；
+    /// * visitor -> provider 的 `Ping` 丢弃；
+    /// * 两边线协议 / UDP 编码不同时仍能逐帧转码（v2 binary visitor ↔ v1 JSON provider）。
+    #[tokio::test]
+    async fn sudp_bridge_转码混合编码并转发_provider_ping() {
+        let (visitor_server_io, visitor_client_io) = tokio::io::duplex(256 * 1024);
+        let (provider_server_io, provider_client_io) = tokio::io::duplex(256 * 1024);
+        let mut visitor_server = FrpConn::new(Box::pin(visitor_server_io), WireVersion::V2);
+        visitor_server.set_udp_codec(true);
+        let mut visitor_client = FrpConn::new(Box::pin(visitor_client_io), WireVersion::V2);
+        visitor_client.set_udp_codec(true);
+        let work = WorkItem::new(FrpConn::new(Box::pin(provider_server_io), WireVersion::V1));
+        let mut provider_client = FrpConn::new(Box::pin(provider_client_io), WireVersion::V1);
+        let registry = Arc::new(Registry::unlimited());
+        let ctx = NewUserConnCtx {
+            proxy: "provider.mixed".into(),
+            proxy_type: "sudp".into(),
+            client_user: "provider".into(),
+            client_run_id: "run-mixed".into(),
+            client_metas: Default::default(),
+            peer: "127.0.0.1:40000".parse().unwrap(),
+        };
+        let task = tokio::spawn({
+            let registry = registry.clone();
+            async move { sudp_bridge(visitor_server, work, &registry, &ctx, false, false, None).await }
+        });
+
+        match tokio::time::timeout(Duration::from_secs(3), provider_client.recv_msg())
+            .await
+            .expect("等待 StartWorkConn 超时")
+            .expect("读取 StartWorkConn 失败")
+            .expect("provider 在 StartWorkConn 前关闭")
+        {
+            FrpMessage::StartWorkConn(m) => assert_eq!(m.proxy_name, "provider.mixed"),
+            other => panic!("期望 StartWorkConn，得到 {}", other.name()),
+        }
+
+        // provider -> visitor 的 Ping 必须到达；官方 visitor 依赖它重置 60s deadline。
+        provider_client
+            .send_msg(&FrpMessage::Ping(nfrp_common::frp::msg::Ping {
+                timestamp: 987_654_321,
+                ..Default::default()
+            }))
+            .await
+            .expect("provider 发 Ping");
+        match tokio::time::timeout(Duration::from_secs(3), visitor_client.recv_msg())
+            .await
+            .expect("等待 visitor 收到 provider Ping 超时")
+            .expect("读取 provider Ping 失败")
+            .expect("visitor 连接被关闭")
+        {
+            FrpMessage::Ping(p) => assert_eq!(p.timestamp, 987_654_321),
+            other => panic!("期望转发 Ping，得到 {}", other.name()),
+        }
+
+        // visitor -> provider 的 Ping 丢弃；下一条应是真正的 UdpPacket（v2 binary
+        // 解码后按 provider 的 v1 JSON 重新编码）。
+        visitor_client
+            .send_msg(&FrpMessage::Ping(Default::default()))
+            .await
+            .expect("visitor 发 Ping");
+        let up = UdpPacket::new(b"mixed-up", &"198.51.100.5:5555".parse().unwrap());
+        visitor_client
+            .send_msg(&FrpMessage::UdpPacket(up.clone()))
+            .await
+            .expect("visitor 发 UdpPacket");
+        match tokio::time::timeout(Duration::from_secs(3), provider_client.recv_msg())
+            .await
+            .expect("等待 provider 收到上行 UdpPacket 超时")
+            .expect("读取上行 UdpPacket 失败")
+            .expect("provider 连接被关闭")
+        {
+            FrpMessage::UdpPacket(got) => assert_eq!(got, up),
+            other => panic!(
+                "visitor Ping 应被丢弃；期望 UdpPacket，得到 {}",
+                other.name()
+            ),
+        }
+
+        // provider v1 JSON -> visitor v2 binary 的下行也要通。
+        let down = UdpPacket::new(b"mixed-down", &"198.51.100.5:5555".parse().unwrap());
+        provider_client
+            .send_msg(&FrpMessage::UdpPacket(down.clone()))
+            .await
+            .expect("provider 发 UdpPacket");
+        match tokio::time::timeout(Duration::from_secs(3), visitor_client.recv_msg())
+            .await
+            .expect("等待 visitor 收到下行 UdpPacket 超时")
+            .expect("读取下行 UdpPacket 失败")
+            .expect("visitor 连接被关闭")
+        {
+            FrpMessage::UdpPacket(got) => assert_eq!(got, down),
+            other => panic!("期望 UdpPacket，得到 {}", other.name()),
+        }
+
+        drop(visitor_client);
+        drop(provider_client);
+        task.abort();
+        let _ = task.await;
+    }
+
+    /// Round 30：`StartWorkConn.dst_addr/dst_port` 必须是用户连接的本机地址
+    /// （官方 `GetWorkConnFromPool(userConn.RemoteAddr(), userConn.LocalAddr())`）。
+    /// 丢了它，客户端 PROXY 协议头里的目的地址就回落成 `127.0.0.1`，与官方不同。
+    #[tokio::test]
+    async fn bridge_start_work_conn_dst_addr_来自本地地址() {
+        let (_user_client, user_server) = tokio::io::duplex(64 * 1024);
+        let (work_peer_io, work_server_io) = tokio::io::duplex(64 * 1024);
+        let mut work_peer = FrpConn::new(Box::pin(work_peer_io), WireVersion::V2);
+        let work_server = FrpConn::new(Box::pin(work_server_io), WireVersion::V2);
+        let registry = Arc::new(Registry::unlimited());
+        let peer: SocketAddr = "203.0.113.9:40001".parse().unwrap();
+        let local_addr: SocketAddr = "192.0.2.44:7000".parse().unwrap();
+        let user = PendingUser {
+            proxy: "tcp-pp".into(),
+            proxy_type: "tcp".into(),
+            client_user: "alice".into(),
+            client_run_id: "round30-dst-run".into(),
+            client_metas: Default::default(),
+            use_encryption: false,
+            use_compression: false,
+            bandwidth_limiter: None,
+            data_key: None,
+            remote_port: 7000,
+            local_addr: Some(local_addr),
+            stream: Box::pin(user_server),
+            peer,
+            at: Instant::now(),
+            slot: None,
+            queue_permit: None,
+            load: None,
+        };
+        let task = tokio::spawn({
+            let registry = registry.clone();
+            async move { bridge(user, WorkItem::new(work_server), &registry).await }
+        });
+        let got = tokio::time::timeout(Duration::from_secs(3), work_peer.recv_msg())
+            .await
+            .expect("等待 StartWorkConn 超时")
+            .expect("读取 StartWorkConn 失败")
+            .expect("工作连接在 StartWorkConn 前关闭");
+        match got {
+            FrpMessage::StartWorkConn(s) => {
+                assert_eq!(s.src_addr, "203.0.113.9");
+                assert_eq!(s.src_port, 40001);
+                assert_eq!(s.dst_addr, "192.0.2.44", "dst_addr 必须是 LocalAddr 的 IP");
+                assert_eq!(s.dst_port, 7000, "dst_port 必须是 LocalAddr 的端口");
+            }
+            other => panic!("期望 StartWorkConn，得到 {}", other.name()),
+        }
+        drop(work_peer);
+        task.abort();
+        let _ = task.await;
     }
 }

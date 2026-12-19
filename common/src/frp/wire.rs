@@ -279,6 +279,25 @@ pub fn validate_server_hello(client_hello: &ClientHello, server_hello: &ServerHe
             server_hello.selected.message.codec
         );
     }
+    // 与官方 `ValidateServerHelloForClient` 一致：服务端选中的 UDP 报文编码
+    // 只能是空（JSON）或客户端声明过的 `binary-v1`。旧实现只做
+    // `== UDP_PACKET_CODEC_BINARY` 判断，会把未知编码（如 "snappy"）或
+    // 客户端没声明过的编码当成 JSON 继续跑，而官方会直接断开协商。
+    let udp_codec = &server_hello.selected.message.udp_packet_codec;
+    if !udp_codec.is_empty() {
+        if udp_codec != UDP_PACKET_CODEC_BINARY {
+            bail!("unsupported selected UDP packet codec: {udp_codec}");
+        }
+        if !client_hello
+            .capabilities
+            .message
+            .udp_packet_codecs
+            .iter()
+            .any(|c| c == udp_codec)
+        {
+            bail!("selected UDP packet codec was not advertised by client: {udp_codec}");
+        }
+    }
     let algo = &server_hello.selected.crypto.algorithm;
     if algo != AEAD_AES_256_GCM && algo != AEAD_XCHACHA20_POLY1305 {
         bail!("unknown selected crypto algorithm: {algo}");
@@ -351,5 +370,41 @@ mod tests {
             "空串是合法 base64（0 字节）"
         );
         assert!(decode_client_random("!!!").is_none(), "非法字符");
+    }
+
+    /// Round 30：UDP 报文编码的 ServerHello 校验与官方
+    /// `ValidateServerHelloForClient` 对齐。旧实现把未知/未声明的编码当 JSON。
+    #[test]
+    fn server_hello_校验_udp_编码选择() {
+        let hello = new_client_hello("tcp", false, false);
+        let mut sh = new_server_hello(&hello).unwrap();
+        assert_eq!(
+            sh.selected.message.udp_packet_codec,
+            UDP_PACKET_CODEC_BINARY
+        );
+        assert!(validate_server_hello(&hello, &sh).is_ok());
+
+        // 未知编码：官方报 unsupported selected UDP packet codec。
+        sh.selected.message.udp_packet_codec = "snappy".into();
+        let err = validate_server_hello(&hello, &sh).expect_err("未知 codec 必须拒绝");
+        assert!(
+            err.to_string()
+                .contains("unsupported selected UDP packet codec"),
+            "{err}"
+        );
+
+        // 合法编码但客户端没声明：官方报 was not advertised。
+        sh.selected.message.udp_packet_codec = UDP_PACKET_CODEC_BINARY.into();
+        let mut legacy = hello.clone();
+        legacy.capabilities.message.udp_packet_codecs.clear();
+        let err = validate_server_hello(&legacy, &sh).expect_err("未声明 codec 必须拒绝");
+        assert!(
+            err.to_string().contains("was not advertised by client"),
+            "{err}"
+        );
+
+        // 空编码（JSON）不要求客户端声明。
+        sh.selected.message.udp_packet_codec.clear();
+        assert!(validate_server_hello(&legacy, &sh).is_ok());
     }
 }

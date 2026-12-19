@@ -790,8 +790,17 @@ impl FrpConn {
                     }
                     let type_id = u16::from_be_bytes([payload[0], payload[1]]);
                     if type_id == msg::TYPE_UDP_PACKET_BINARY {
-                        let pkt = msg::decode_udp_binary(&payload[2..])?;
+                        if !self.udp_binary {
+                            bail!("收到二进制 UDP 报文（type 19），但本连接协商的 UDP 编码是 JSON");
+                        }
+                        let pkt = msg::decode_udp_binary_v2(&payload[2..])?;
                         return Ok(ConnEvent::Msg(Box::new(FrpMessage::UdpPacket(pkt))));
+                    }
+                    if type_id == msg::TYPE_UDP_PACKET && self.udp_binary {
+                        // 官方 `V2BinaryUDPPacketReadWriter` 对 JSON 帧报
+                        // "received JSON UDP packet after binary codec negotiation"；
+                        // 旧实现两种编码都收，双方协商不一致时不会及时发现。
+                        bail!("received JSON UDP packet after binary codec negotiation");
                     }
                     return Ok(ConnEvent::Msg(Box::new(FrpMessage::decode(
                         type_id,
@@ -2460,7 +2469,10 @@ fn validate_run_id(run_id: &str) -> Result<(), String> {
             run_id.len()
         ));
     }
-    if run_id.chars().any(char::is_control) {
+    // 与官方 `validation.ValidateRunID` 的 `!unicode.IsPrint(r)` 同口径
+    // （`char::is_control` 只覆盖 Cc，会放过 U+2028 / U+00A0 / U+200B 等
+    // Go 拒绝的非打印字符；见 `util::is_go_printable`）。
+    if run_id.chars().any(|c| !crate::util::is_go_printable(c)) {
         return Err("run id contains non-printable character".to_string());
     }
     Ok(())
@@ -5324,5 +5336,49 @@ mod tests {
                 "{wire:?}: 客户端 LoginResp 必须带官方错误文案：{client_err}"
             );
         }
+    }
+}
+
+/// Round 30：run_id 的"可打印"判定必须对齐官方 `validation.ValidateRunID`
+/// 的 Go `unicode.IsPrint` 语义（旧实现只看 `char::is_control`）。
+#[cfg(test)]
+mod run_id_printability_tests {
+    use super::validate_run_id;
+
+    #[test]
+    fn run_id_可打印判定对齐官方_unicode_is_print() {
+        // 合法：ASCII 可打印 + 中文 / emoji 等 Unicode 可打印字符。
+        for ok in [
+            "run-1",
+            "run-测试",
+            "run-🎉",
+            "run-中文-ß",
+            "run-!~",
+            "run-a b",
+        ] {
+            assert!(validate_run_id(ok).is_ok(), "{ok:?} 应通过");
+        }
+        // 官方 Go `unicode.IsPrint` 会拒的字符（旧实现放行）。
+        for (bad, label) in [
+            ("run\u{2028}x", "U+2028 行分隔符"),
+            ("run\u{2029}x", "U+2029 段分隔符"),
+            ("run\u{00a0}x", "NBSP"),
+            ("run\u{200b}x", "ZWSP"),
+            ("run\u{200d}x", "ZWJ"),
+            ("run\u{feff}x", "BOM"),
+            ("run\u{00ad}x", "soft hyphen"),
+            ("run\u{3000}x", "ideographic space"),
+            ("run\nx", "LF"),
+            ("run\tx", "TAB"),
+        ] {
+            let e = validate_run_id(bad).expect_err(label);
+            assert!(e.contains("non-printable"), "{label}: {e}");
+        }
+        // 空 / 长度（按字节，与官方 `len(value) > 64` 一致）沿用原判据。
+        assert!(validate_run_id("").is_err());
+        assert!(validate_run_id(&"a".repeat(64)).is_ok());
+        assert!(validate_run_id(&"a".repeat(65)).is_err());
+        assert!(validate_run_id(&"中".repeat(21)).is_ok(), "63 字节应通过");
+        assert!(validate_run_id(&"中".repeat(22)).is_err(), "66 字节应拒绝");
     }
 }

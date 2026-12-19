@@ -253,8 +253,6 @@ pub fn parse_query(raw: &str) -> Query {
 
 /// 只接受 GET 的路径。
 const GET_PATHS: &[&str] = &[
-    "",
-    "/",
     "/version",
     "/status",
     "/clients",
@@ -326,7 +324,9 @@ async fn dispatch(
 ) -> Result<Response, ApiError> {
     let m = method.to_ascii_uppercase();
     let out = match (m.as_str(), rest) {
-        ("GET", "" | "/") | ("GET", "/version") => Ok(version_response()),
+        // 官方 `/api/v2` 与 `/api/v2/` 未注册路由 ⇒ 404 纯文本（r30）；
+        // `/api/v2/version` 仍是 NFRP 扩展，返回版本信封。
+        ("GET", "/version") => Ok(version_response()),
         ("GET", "/status") => Ok(status_response(registry)),
         // `/clients` / `/proxies` 与官方 v0.72.1 的 v2 列表同路径：默认回
         // 官方 `{code,msg,data:{total,page,pageSize,items}}`，让不改参数的
@@ -367,9 +367,12 @@ async fn dispatch(
             // 路径对但方法不对，要给 405 而不是 404 ——
             // 前者能让调用方立刻发现自己漏了 POST，后者会被误当成"接口写错了"
             if GET_PATHS.contains(&rest) || POST_PATHS.contains(&rest) {
-                Err(ApiError::method_not_allowed(format!(
-                    "{PREFIX}{rest} 不支持 {m}"
-                )))
+                // 官方 gorilla/mux 的 `Methods` 不匹配：405 + 空 body，无
+                // Content-Type（不是 NFRP 的 JSON 信封）。r30 对齐。
+                Ok(Response {
+                    status: 405,
+                    body: String::new(),
+                })
             } else {
                 // 官方 gorilla/mux 对未注册的 `/api/v2/*` 回 404 纯文本
                 // `404 page not found\n`（不是 NFRP 的 JSON 信封）。r29 对齐。
@@ -1719,12 +1722,9 @@ fn allow_ports_string(cfg: &ServerConfig) -> String {
 
 fn server_config_json(cfg: &ServerConfig) -> serde_json::Value {
     // 官方 `ServerConfig.Complete()` 把 `maxPoolCount == 0` 折成默认 5；
-    // NFRP 的 0 在数据面上仍表示不限制，但管理 API 按官方显示 5。
-    let max_pool_count = if cfg.max_pool_count == 0 {
-        5
-    } else {
-        cfg.max_pool_count as i64
-    };
+    // 运行期与 API 共用 `effective_max_pool_count()`，避免"API 显示 5、数据面
+    // 按 0（不限）跑"的口径分裂。
+    let max_pool_count = cfg.effective_max_pool_count() as i64;
     let mut v = serde_json::json!({
         "bindPort": cfg.frp_bind_port(),
         "vhostHTTPPort": cfg.vhost_http_port.unwrap_or(0),
@@ -2660,16 +2660,24 @@ mod tests {
         assert_eq!(r.status, 404);
         // 官方 gorilla/mux 的未命中路由：纯文本 404，不是 JSON 信封。
         assert_eq!(r.body, "404 page not found\n");
+        // 官方 `/api/v2` 与 `/api/v2/` 也未注册（NFRP 以前把它们当 version 别名）。
+        for p in ["/api/v2", "/api/v2/"] {
+            let r = route(&reg(), &cfg(), "GET", p, "", "")
+                .await
+                .expect("v2 路径");
+            assert_eq!(r.status, 404, "{p}");
+            assert_eq!(r.body, "404 page not found\n", "{p}");
+        }
     }
 
-    /// 路径对、方法错 → 405（不是 404）。
+    /// 路径对、方法错 → 官方 405 空 body（不是 404，也不是 NFRP JSON 信封）。
     #[tokio::test]
     async fn 方法不对是_405() {
         let r = route(&reg(), &cfg(), "DELETE", "/api/v2/clients", "", "")
             .await
             .expect("v2 路径");
         assert_eq!(r.status, 405);
-        assert_eq!(body_of(&r)["error"]["code"], code::METHOD_NOT_ALLOWED);
+        assert!(r.body.is_empty(), "官方 v2 405 空 body：{:?}", r.body);
     }
 
     #[tokio::test]
@@ -4063,10 +4071,12 @@ mod tests {
                 serde_json::json!({"type": "offline_proxies", "cleared": 0, "total": 1})
             );
         }
-        // GET 方法不对：仍是 405（NFRP v2 统一信封）。
-        let (status, v) = v2_resp(&reg, &c, "GET", "/api/v2/system/prune", "").await;
-        assert_eq!(status, 405);
-        assert_eq!(v["error"]["code"], code::METHOD_NOT_ALLOWED);
+        // GET 方法不对：官方 405 空 body（不是 JSON 信封）。
+        let r = route(&reg, &c, "GET", "/api/v2/system/prune", "", "")
+            .await
+            .expect("v2 路径");
+        assert_eq!(r.status, 405);
+        assert!(r.body.is_empty(), "官方 v2 405 空 body：{:?}", r.body);
     }
 
     /// 未知 `/api/v2/*` 是官方纯文本 404；官方路由本身仍正常 200。

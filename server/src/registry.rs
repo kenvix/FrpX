@@ -1225,6 +1225,44 @@ impl Registry {
             self.note_proxy_closed(name);
         }
         c.stop();
+        // 官方 `closeProxy`：控制连接断开 / 会话被替换 / 被踢时，对每个仍挂着
+        // 的代理都触发一次通知型 `CloseProxy`（`go func(){ CloseProxy }` 语义，
+        // 不阻塞清理）。显式 `CloseProxy` 消息路径已先 `stop_proxy` 摘掉代理，
+        // 这里 `proxy_names` 不含它，不会重复通知。
+        if !proxy_names.is_empty() {
+            let plugins = self.plugins();
+            if !plugins.is_empty() {
+                let login = nfrp_common::frp::msg::Login {
+                    user: c.user.clone(),
+                    metas: c.login_metas(),
+                    ..Default::default()
+                };
+                let user = nfrp_common::plugin::user_info(&login, &c.run_id());
+                let contents: Vec<_> = proxy_names
+                    .iter()
+                    .filter_map(|name| {
+                        nfrp_common::plugin::content_with_user(
+                            &nfrp_common::frp::msg::CloseProxy {
+                                proxy_name: name.clone(),
+                            },
+                            user.clone(),
+                        )
+                        .ok()
+                    })
+                    .collect();
+                if !contents.is_empty() {
+                    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                        handle.spawn(async move {
+                            for content in contents {
+                                plugins
+                                    .notify(nfrp_common::plugin::OP_CLOSE_PROXY, content)
+                                    .await;
+                            }
+                        });
+                    }
+                }
+            }
+        }
         if outstanding > 0 {
             self.metrics().proxies_active.add(-outstanding);
         }

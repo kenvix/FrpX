@@ -13,20 +13,20 @@
 ```bash
 cargo fmt --all -- --check                 # 格式
 cargo clippy --workspace --all-targets -- -D warnings   # 静态检查，当前 0 告警
-cargo test --workspace                     # 2809 个测试通过
+cargo test --workspace                     # 2865 个测试通过
 ```
 
 三项全绿才算过。CI 上跑的是同一组命令，参数一致，不存在"本地过了 CI 不过"。
 
 ---
 
-## 二、测试分布（v0.7.11，Round 29 实测）
+## 二、测试分布（v0.7.11，Round 30 实测）
 
 `cargo test --workspace` 实测输出：
 
 | 目标 | 通过 | 忽略 |
 |---|---|---|
-| `nfrp-client` 单元测试 | 510 |  |
+| `nfrp-client` 单元测试 | 527 |  |
 | `nfrp-client` 开机自启端到端（真进程） | 2 |  |
 | `nfrp-client` 管理 API/资产/stop 契约 | 3 |  |
 | `nfrp-client` HTTP Upgrade 传输端到端 | 1 |  |
@@ -42,18 +42,19 @@ cargo test --workspace                     # 2809 个测试通过
 | `nfrp-client` Windows 调试栈溢出端到端 | 1 |  |
 | `nfrp-client` verify tokenSource/TokenSourceExec | 4 |  |
 | `nfrp-client` WebSocket→TLS 顺序官方互操作 | 2 |  |
-| `nfrp-common` 单元测试（lib） | 1084 | 5（3 Wintun 真机 + 2 手动微基准） |
+| `nfrp-common` 单元测试（lib） | 1095 | 5（3 Wintun 真机 + 2 手动微基准） |
 | `nfrp-common` strict CLI 配置校验 | 7 |  |
 | `nfrp-common` 整数型浮点配置 | 7 |  |
 | `nfrp-common` serverPort 越界/负值配置 | 3 |  |
 | `nfrp-common` 配置面 Round 29 回归 | 4 |  |
+| `nfrp-common` 配置面 Round 30 回归 | 8 |  |
 | `nfrp-common` HTTP relay 分配回归 | 1 |  |
 | `nfrp-common` HTTP Upgrade 配置/握手 | 9 |  |
 | `nfrp-common` kcp-go FEC 编解码 golden | 8 |  |
 | `nfrp-common` 默认 relay 分配回归 | 1 |  |
 | `nfrp-common` OIDC 空 sub 身份 | 5 |  |
 | `nfrp-common` 集成测试（OIDC） | 14 |  |
-| `nfrp-common` OIDC JWKS 轮换/同步刷新 | 13 |  |
+| `nfrp-common` OIDC JWKS 轮换/同步刷新 | 14 |  |
 | `nfrp-common` OIDC 空 sub 身份回显 | 6 |  |
 | `nfrp-common` OIDC 信任库 parity | 5 |  |
 | `nfrp-common` 线协议 golden（字节字面量） | 5 |  |
@@ -68,8 +69,8 @@ cargo test --workspace                     # 2809 个测试通过
 | `nfrp-common` Round 25 流截断区回归 | 3 |  |
 | `nfrp-common` raw relay TLS tail flush | 2 |  |
 | `nfrp-common` VirtualNet IPv6 配置 | 7 |  |
-| `nfrp-server` 单元测试（lib） | 848 | 1（手动微基准） |
-| `nfrp-server` 单元测试（bin） | 47 |  |
+| `nfrp-server` 单元测试（lib） | 865 | 1（手动微基准） |
+| `nfrp-server` 单元测试（bin） | 48 |  |
 | `nfrp-server` Round 28 admin API 字段/时间/编码 | 1 |  |
 | `nfrp-server` CLI 退出码/持久参数 | 4 |  |
 | `nfrp-server` tokenSource 检查 | 3 |  |
@@ -90,11 +91,11 @@ cargo test --workspace                     # 2809 个测试通过
 | `nfrp-server` 热重载 CLI token 回归 | 5 |  |
 | `nfrp-server` 热重载 tokenSource 回归 | 4 |  |
 | `nfrp-server` 优雅关闭在途连接 drain | 5 |  |
-| `nfrp-server` vhost absolute-form parity | 9 |  |
+| `nfrp-server` vhost absolute-form parity | 10 |  |
 | `nfrp-server` WebSocket→TLS 顺序 | 2 |  |
 | 文档测试（common） | 2 | 5 |
 | 文档测试（server） | 0 | 5 |
-| **合计** | **2809** | **16**（Windows）/ **13**（Linux） |
+| **合计** | **2865** | **16**（Windows）/ **13**（Linux） |
 
 <!-- test-ignored: windows=16 linux=13 -->
 
@@ -180,14 +181,16 @@ cosign 签名失败即红灯，不会"警告后继续"。
 
 | 工具 | 实际管什么 | 当前状态 |
 |---|---|---|
-| `cargo audit` | 与**已公开的 RUSTSEC 公告**做比对 | **0 条 vulnerability、1 条 allowed warning**（`chrono 0.4.45` unmaintained，RUSTSEC-2026-0543，上游无修复版本；368 个依赖；cargo-audit 0.23.0 / RustSec DB 2026-12-17） |
+| `cargo audit` | 与**已公开的 RUSTSEC 公告**做比对 | **0 条 vulnerability、1 条 allowed warning**（`chrono 0.4.45` unmaintained，RUSTSEC-2026-0543，上游无修复版本；371 个 lockfile 包 / 367 个外部依赖；cargo-audit 0.23.0 / RustSec DB 2026-12-17） |
 | `cargo deny` | 许可证、来源、重复依赖 | 通过 |
-| `cargo vet` | 人工审计记录 | **只有 368 条 exemption；`cargo vet --locked` 通过** |
+| `cargo vet` | 人工审计记录 | **370 条 exemption（config 371 条条目）；`cargo vet --locked` 通过** |
 
-**关键澄清**：`cargo vet` 的 368 条 exemption 的意思是「**暂时接受、未经人工审计**」，
+**关键澄清**：`cargo vet` 的 370 条 exemption 的意思是「**暂时接受、未经人工审计**」，
 **不等于"依赖经过人工审计"**。本仓库任何地方都不该被读成后者。
-当前 368 条 exemption 与 `Cargo.lock` 的 368 个包一一对应，CI 的
-`cargo vet --locked` 会在 store 与 lockfile 不同步时直接红灯。
+`Cargo.lock` 共 371 个包（367 外部 + 3 个 NFRP crate + 1 个 vendored `rustls`）；
+`supply-chain/config.toml` 有 371 条 exemption 条目，其中 `rustls` 是本地 path crate，
+不计入 cargo-vet 的 370 条 exemption。CI 的 `cargo vet --locked` 会在 store 与
+lockfile 不同步时直接红灯。
 
 **`cargo audit` 的 exit 0 只表示"没有 vulnerability"**：`unmaintained` / `unsound`
 的 warning 默认只打印、不改变退出码（`rustix 1.1.5` 的 unsound

@@ -198,9 +198,20 @@ async fn web_assets_and_both_pprof_scopes_match_official_matrix() {
         .unwrap()
         .join(format!("nfrp-r28-secret-{}.txt", std::process::id()));
     std::fs::write(&parent, b"TOP-SECRET-R28").unwrap();
-    for evil in ["/static/../nfrp-r28-secret-1.txt", "/static/%2e%2e/x"] {
+    // r30：官方 gorilla/mux 先 clean-path 301（不会读到根外文件）。
+    for (evil, location) in [
+        ("/static/../nfrp-r28-secret-1.txt", "/nfrp-r28-secret-1.txt"),
+        ("/static/%2e%2e/x", "/x"),
+    ] {
         let r = send(web, &get(evil, true)).await;
-        assert_eq!(r.status, 404, "{evil}: {}", r.head);
+        assert_eq!(r.status, 301, "{evil}: {}", r.head);
+        assert!(
+            r.head
+                .to_ascii_lowercase()
+                .contains(&format!("location: {location}")),
+            "{evil}: {}",
+            r.head
+        );
         assert!(!body_text(&r).contains("TOP-SECRET-R28"));
     }
     let _ = std::fs::remove_file(&parent);

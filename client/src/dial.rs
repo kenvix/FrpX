@@ -203,6 +203,16 @@ where
     if addrs.is_empty() {
         bail!("解析服务端地址没有返回任何可用地址");
     }
+    // 已过期的 deadline（例如负的 `dialServerTimeout`）必须先于任何建连判定：
+    // 否则 Linux 上 127.0.0.1 的即时 ECONNREFUSED 会在 `biased` select 里抢先
+    // 返回，把「立即超时」变成连接失败。Go `net.Dialer` 对过期 deadline 也是
+    // 不建连、直接 `i/o timeout`。
+    if deadline.is_some_and(|at| at <= Instant::now()) {
+        bail!(
+            "等待建连超时（dialServerTimeout = {dial_server_timeout} 秒；\
+             已先为 TLS / 登录握手预留一部分预算）"
+        );
+    }
     let dial = Arc::new(dial);
     let start = Instant::now();
     let mut tasks: JoinSet<(std::net::SocketAddr, Result<TcpStream>)> = JoinSet::new();

@@ -1244,6 +1244,21 @@ impl Cidr {
             }
             None => max,
         };
+        // 规则侧也要做一次 v4-mapped 归一化。
+        //
+        // `contains` 会把双栈 listener 上的 `::ffff:a.b.c.d` peer 先归一成
+        // IPv4，再按 IPv4 规则匹配；但规则若写成 `::ffff:10.0.0.0/104`
+        // 这种 IPv4-mapped CIDR（N >= 96），它自己仍是 IPv6 规则，于是永远
+        // 匹配不到任何 peer（`allow` 变成全拒、`deny` 一条都不挡）。
+        // 这里把 mapped 网段同时归一成 IPv4 规则（前缀长度减去 96 位）；
+        // `::/0`（N < 96）不属于 mapped 网段，保持"只覆盖 IPv6 族"的语义。
+        let (net, bits) = match (net, bits) {
+            (IpAddr::V6(v), n) if n >= 96 => match v.to_ipv4_mapped() {
+                Some(v4) => (IpAddr::V4(v4), n - 96),
+                None => (IpAddr::V6(v), n),
+            },
+            (net, n) => (net, n),
+        };
         Ok(Self { net, bits })
     }
 
@@ -1898,6 +1913,42 @@ mod tests {
         assert!(cidr("2001:db8::/32", "2001:db8::1"));
         assert!(!cidr("2001:db8::/32", "2001:db9::1"));
         assert!(cidr("::1", "::1"));
+    }
+
+    /// 回归：IPv4-mapped IPv6 网段（`::ffff:a.b.c.d/N`，N >= 96）必须能匹配
+    /// IPv4 peer。双栈 listener 上 IPv4 peer 会先被 `contains` 归一成 IPv4，
+    /// 规则侧原先不归一 => 只写 mapped 形式的 CIDR 永远匹配不到：
+    /// `allow` 变成全部拒绝，`deny` 则一条都挡不住（静默失效）。
+    #[test]
+    fn cidr_ipv4_mapped_网段规则必须能匹配_ipv4_peer() {
+        // 同一个网段，用 IPv4 与 IPv4-mapped 两种 peer 形态都应命中。
+        assert!(cidr("::ffff:10.0.0.0/104", "10.1.2.3"));
+        assert!(cidr("::ffff:10.0.0.0/104", "::ffff:10.1.2.3"));
+        assert!(!cidr("::ffff:10.0.0.0/104", "11.1.2.3"));
+        assert!(cidr("::ffff:127.0.0.1/128", "127.0.0.1"));
+        assert!(cidr("::ffff:0:0/96", "203.0.113.9"));
+        // 非 mapped 的 IPv6 规则不得因此吃掉 IPv4 空间。
+        assert!(!cidr("::/0", "1.2.3.4"));
+        assert!(cidr("::/0", "2001:db8::1"));
+        // 端到端（allow / deny）都要生效：修复前 allow 全拒、deny 全放。
+        let allow = AclConfig {
+            allow: vec!["::ffff:127.0.0.0/104".into()],
+            deny: vec![],
+        }
+        .compile()
+        .unwrap();
+        assert!(allow.permits("127.0.0.1".parse().unwrap()));
+        assert!(allow.permits("127.0.1.1".parse().unwrap()));
+        assert!(!allow.permits("128.0.0.1".parse().unwrap()));
+        let deny = AclConfig {
+            allow: vec![],
+            deny: vec!["::ffff:127.0.0.0/104".into()],
+        }
+        .compile()
+        .unwrap();
+        assert!(!deny.permits("127.0.0.1".parse().unwrap()));
+        assert!(!deny.permits("127.0.1.1".parse().unwrap()));
+        assert!(deny.permits("128.0.0.1".parse().unwrap()));
     }
 
     /// `/0` 只覆盖**本族**地址 —— 否则 `::/0` 会把整个 IPv4 空间也吃进去，

@@ -677,3 +677,31 @@ async fn unknown_kid_sync_refresh_works_from_spawn_blocking() {
     );
     assert_eq!(idp.jwks_fetches(), 2);
 }
+
+/// Round 30 review P2：冷启动时 `allowed_signing_algs` 初始为 `None`。
+/// 首次 `verify_token` 的同步刷新刚加载 discovery（RS256-only）后必须重新
+/// 检查 allowlist；ES256 token 第一次就必须被拒，不能因为刷新前读过旧
+/// `None` 而放行。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cold_start_sync_refresh_enforces_discovery_signing_algs() {
+    let idp = TestIdp::start().await;
+    let key_a = SigningKey::generate("kid-a");
+    idp.set_keys(vec![key_a.jwk_json()]);
+    idp.set_discovery_algs_json(r#","id_token_signing_alg_values_supported":["RS256"]"#);
+    let verifier = make_verifier(&idp); // 不先 refresh：没有 JWKS、allowlist 为 None
+    let token_a = key_a.sign_token(&idp.issuer(), "alice"); // ES256
+    let err = verifier
+        .verify_token(&token_a)
+        .expect_err("冷启动同步刷新加载 RS256-only discovery 后，ES256 首次验签也必须被拒");
+    let msg = format!("{err:#}");
+    assert!(msg.contains("ES256"), "错误应指出 token 的 alg：{msg}");
+    assert!(
+        msg.contains("RS256"),
+        "错误应包含 discovery 声明的算法：{msg}"
+    );
+    assert_eq!(
+        idp.jwks_fetches(),
+        1,
+        "首次 verify 应已同步拉取一次 JWKS（RS256-only 的 discovery 已生效）"
+    );
+}

@@ -1037,8 +1037,11 @@ async fn serve_sudp_work_conn(
     // 服务端回完 StartWorkConn 就紧接着把 visitor 的第一帧发过来了，所以
     // leftover 通常**不为空** —— 必须塞回读缓冲，否则第一个业务报文被吞。
     work.push_leftover(leftover, false);
-    // 编码必须跟服务端给 provider 这条连接设的一致（本例协商结果是 JSON）
-    work.set_udp_codec(false);
+    // 编码必须跟服务端给 provider 这条连接设的一致：NFRP 的 v2 握手双方都会
+    // 选中 `binary-v1`（`new_client_hello` 声明了它，ServerHello 也回显它），
+    // v1 没有 codec 协商、保持 JSON。旧用例写死 false（注释误以为协商结果是
+    // JSON）；严格 codec 校验后必须按实际协商值设置。
+    work.set_udp_codec(wire == WireVersion::V2);
     while let Ok(Some(msg)) = work.recv_msg().await {
         let FrpMessage::UdpPacket(pkt) = msg else {
             continue;
@@ -1117,7 +1120,9 @@ async fn sudp_visitor_relays_udp_frames_with_remote_addr() {
     assert!(leftover.is_empty());
 
     let mut v = FrpConn::new(tunnel, WireVersion::V2);
-    v.set_udp_codec(false);
+    // visitor 连接的 codec 继承其控制会话：本用例 `login` 是 v2，协商结果
+    // 为 `binary-v1`（见 `serve_sudp_work_conn` 的同一说明）。
+    v.set_udp_codec(true);
 
     let peer: SocketAddr = "10.9.9.9:4321".parse().unwrap();
     v.send_msg(&FrpMessage::UdpPacket(UdpPacket::new(b"hello-udp", &peer)))

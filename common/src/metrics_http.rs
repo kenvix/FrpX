@@ -229,6 +229,12 @@ where
         .await;
     }
 
+    // gorilla/mux clean-path 301：`//` / `.` / `..`（解码后）→ 空 body、无
+    // Content-Type、保留 query，且发生在 healthz / 鉴权之前（官方实测）。
+    if let Some(location) = crate::pprof_http::clean_path_redirect(path, req.query.as_str()) {
+        return respond_redirect(&mut stream, &location).await;
+    }
+
     if path == "/healthz" {
         return respond(&mut stream, 200, "text/plain; charset=utf-8", b"", &[]).await;
     }
@@ -240,7 +246,7 @@ where
                 404,
                 "text/plain; charset=utf-8",
                 b"404 page not found\n",
-                &[],
+                &[("X-Content-Type-Options", "nosniff")],
             )
             .await;
         };
@@ -276,6 +282,16 @@ where
             crate::pprof_http::reply(crate::pprof_http::PprofScope::MetricsServer, &req).await
         };
         if let Some(reply) = reply {
+            // Go write-deadline 溢出：raw 流直接关连接（空响应）；HTTP.sys
+            // 用 200 空 body 近似“立即结束、无 profile 数据”。
+            if reply.is_silent() {
+                if watch_disconnect {
+                    let _ = stream.shutdown().await;
+                    http1::drain_briefly(&mut stream).await;
+                    return Ok(());
+                }
+                return respond(&mut stream, 200, "text/plain; charset=utf-8", b"", &[]).await;
+            }
             let body: &[u8] = if head_only { &[] } else { &reply.body };
             return respond(
                 &mut stream,
@@ -293,7 +309,7 @@ where
         404,
         "text/plain; charset=utf-8",
         b"404 page not found\n",
-        &[],
+        &[("X-Content-Type-Options", "nosniff")],
     )
     .await
 }
@@ -321,7 +337,10 @@ where
         401,
         "text/plain; charset=utf-8",
         b"Unauthorized\n",
-        &[("WWW-Authenticate", "Basic realm=\"Restricted\"")],
+        &[
+            ("WWW-Authenticate", "Basic realm=\"Restricted\""),
+            ("X-Content-Type-Options", "nosniff"),
+        ],
     )
     .await
 }
@@ -347,6 +366,22 @@ where
     // 关闭时 drain 的下一次 read 直接 EOF，也会马上返回。本服务仍是
     // `Connection: close` 的一请求一连接。
     let _ = stream.shutdown().await;
+    http1::drain_briefly(stream).await;
+    Ok(())
+}
+
+/// gorilla/mux clean-path 301：官方没有 Content-Type / body。
+async fn respond_redirect<S>(stream: &mut S, location: &str) -> anyhow::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let out = format!(
+        "HTTP/1.1 301 {}\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        http1::reason(301)
+    );
+    tokio::io::AsyncWriteExt::write_all(stream, out.as_bytes()).await?;
+    tokio::io::AsyncWriteExt::flush(stream).await?;
+    let _ = tokio::io::AsyncWriteExt::shutdown(stream).await;
     http1::drain_briefly(stream).await;
     Ok(())
 }

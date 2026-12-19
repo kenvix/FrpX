@@ -875,9 +875,18 @@ async fn pump_fixed_body(
 ) -> Result<()> {
     let mut remaining = n;
     while remaining > 0 {
-        let take = remaining.min(64 * 1024);
+        // 定长响应也要按「当前可读字节」立即转发：旧实现一次等满 64 KiB 或整段
+        // CL 才 send_data，后端用 Content-Length 做慢速/长连接流式响应时会一直
+        // 攒到 64 KiB 才给客户端第一个 DATA（甚至 CL<64K 时整段等完才发）。
+        if io.available() == 0 {
+            if fill_or_reset(io, send).await.context("读定长响应体失败")? == 0 {
+                bail!("定长响应体在剩余 {remaining} 字节前 EOF");
+            }
+            continue;
+        }
+        let take = io.available().min(remaining).min(64 * 1024);
         let mut buf = Vec::with_capacity(take);
-        read_n_or_reset(io, send, take, &mut buf)
+        io.read_n_into(take, &mut buf)
             .await
             .context("读取定长响应体失败")?;
         h2_send_data(send, Bytes::from(buf), false).await?;
@@ -2078,5 +2087,222 @@ mod tests {
         assert_eq!(body, b"ok");
         upstream.await.expect("上游任务 panic");
         let _ = tokio::time::timeout(Duration::from_secs(3), task).await;
+    }
+
+    /// Round 30：1xx 之后正常到最终响应头不能被 RST 监听改动破坏（F5 回归）。
+    #[tokio::test]
+    async fn h2c_103_then_200_final_still_forwards_normally() {
+        let registry = Arc::new(Registry::unlimited());
+        let client = dummy_client("run-h2c-103-final");
+        let (up_srv, mut up_cli) = duplex(64 * 1024);
+        client.submit_work(WorkItem::new(FrpConn::new(
+            Box::pin(up_srv),
+            WireVersion::V1,
+        )));
+        let table = Arc::new(table_with(vec![route_of(
+            &client,
+            "web",
+            "a.example.com",
+            &["/"],
+        )]));
+        let (visitor, task) = spawn_h2c_server(table, registry, Some(Duration::from_secs(5))).await;
+        let (mut send_req, conn) = h2::client::handshake(visitor).await.expect("h2 握手");
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+
+        let upstream = tokio::spawn(async move {
+            let _ = read_until(&mut up_cli, b"\r\n\r\n", "上游收到 103→200 请求").await;
+            up_cli
+                .write_all(b"HTTP/1.1 103 Early Hints\r\nLink: </app.css>; rel=preload\r\n\r\n")
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            up_cli
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                .await
+                .unwrap();
+        });
+
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("http://a.example.com/")
+            .body(())
+            .unwrap();
+        let (resp_fut, _send) = send_req.send_request(req, true).unwrap();
+        let mut resp_fut = Box::pin(resp_fut);
+        let info = tokio::time::timeout(
+            Duration::from_secs(5),
+            std::future::poll_fn(|cx| resp_fut.as_mut().get_mut().poll_informational(cx)),
+        )
+        .await
+        .expect("等待 103 超时")
+        .expect("103 未到达")
+        .expect("103 失败");
+        assert_eq!(info.status().as_u16(), 103);
+        let resp = tokio::time::timeout(Duration::from_secs(5), resp_fut)
+            .await
+            .expect("等待最终 200 超时")
+            .expect("最终响应失败");
+        assert_eq!(resp.status(), StatusCode::OK);
+        let (body, _) = read_h2_body(resp.into_body()).await;
+        assert_eq!(body, b"ok");
+        upstream.await.expect("上游任务 panic");
+        let _ = tokio::time::timeout(Duration::from_secs(3), task).await;
+    }
+
+    /// Round 30：最终响应头已发、响应体还在等上游时客户端 RST，handler/上游
+    /// 也必须被取消（F5 的 final 半场；SendStream::poll_reset 路径）。
+    #[tokio::test]
+    async fn h2c_rst_during_final_response_body_cancels_upstream() {
+        let registry = Arc::new(Registry::unlimited());
+        let client = dummy_client("run-h2c-rst-final-body");
+        let (up_srv, mut up_cli) = duplex(64 * 1024);
+        client.submit_work(WorkItem::new(FrpConn::new(
+            Box::pin(up_srv),
+            WireVersion::V1,
+        )));
+        let table = Arc::new(table_with(vec![route_of(
+            &client,
+            "web",
+            "a.example.com",
+            &["/"],
+        )]));
+        let (visitor, task) = spawn_h2c_server(table, registry, None).await;
+        let (mut send_req, conn) = h2::client::handshake(visitor).await.expect("h2 握手");
+        let conn_task = tokio::spawn(async move {
+            let _ = conn.await;
+        });
+
+        let upstream = tokio::spawn(async move {
+            let _ = read_until(&mut up_cli, b"\r\n\r\n", "上游收到流式响应请求").await;
+            // 必须带 Content-Type：否则 handle_http 会按 Go 语义先 sniff 最多
+            // 512 字节来决定 Content-Type（CL=100 时会等满 100 字节才写响应头），
+            // 与本测试要验证的 h2c RST/定长流式转发无关。
+            up_cli
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 100\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            up_cli.write_all(b"a").await.unwrap();
+            let mut buf = [0u8; 64];
+            tokio::time::timeout(Duration::from_secs(2), up_cli.read(&mut buf)).await
+        });
+
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("http://a.example.com/stream")
+            .body(())
+            .unwrap();
+        let (resp_fut, mut send) = send_req.send_request(req, true).unwrap();
+        let resp = tokio::time::timeout(Duration::from_secs(5), resp_fut)
+            .await
+            .expect("等待响应头超时")
+            .expect("响应头失败");
+        assert_eq!(resp.status(), StatusCode::OK);
+        let mut body = resp.into_body();
+        let first = tokio::time::timeout(Duration::from_secs(5), body.data())
+            .await
+            .expect("等待首个 DATA 超时")
+            .expect("DATA 流提前结束")
+            .expect("DATA 错误");
+        assert_eq!(&first[..], b"a");
+        let _ = body.flow_control().release_capacity(first.len());
+
+        // 最终响应头/首批 body 已到，上游还缺 99 字节 → 客户端 RST。
+        send.send_reset(h2::Reason::CANCEL);
+        drop(body);
+        let eof = tokio::time::timeout(Duration::from_millis(800), upstream)
+            .await
+            .expect("最终响应体期间 RST，800ms 内上游仍未被关闭")
+            .expect("上游任务 panic");
+        assert_upstream_closed(eof, "最终响应体期间 RST");
+
+        conn_task.abort();
+        let _ = conn_task.await;
+        drop(send);
+        drop(send_req);
+        let _ = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("h2c 连接任务未退出");
+    }
+
+    /// Round 30：客户端发 GOAWAY（last_stream_id=0, NO_ERROR）后，已建立的在途
+    /// 流仍应完成响应（不能把 GOAWAY 当成连接关闭而立刻 abort 所有流）。
+    #[tokio::test]
+    async fn h2c_client_goaway_still_completes_inflight_stream() {
+        let registry = Arc::new(Registry::unlimited());
+        let client = dummy_client("run-h2c-goaway-inflight");
+        let (up_srv, mut up_cli) = duplex(64 * 1024);
+        client.submit_work(WorkItem::new(FrpConn::new(
+            Box::pin(up_srv),
+            WireVersion::V1,
+        )));
+        let table = Arc::new(table_with(vec![route_of(
+            &client,
+            "web",
+            "a.example.com",
+            &["/"],
+        )]));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, peer) = listener.accept().await.unwrap();
+            let opts = VhostOpts::new(VhostKind::Http, false);
+            handle_http_or_h2c(stream, peer, table, 0, opts, registry).await
+        });
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        // tokio::net::TcpStream 没有 try_clone（1.54），经 std 克隆同一 socket
+        // 用于从测试侧注入原始 GOAWAY 帧。
+        let std_tcp = tcp.into_std().unwrap();
+        let std_inject = std_tcp.try_clone().unwrap();
+        let tcp = tokio::net::TcpStream::from_std(std_tcp).unwrap();
+        let mut inject = tokio::net::TcpStream::from_std(std_inject).unwrap();
+        let (mut send_req, conn) = h2::client::handshake(tcp).await.expect("h2 握手");
+        let conn_task = tokio::spawn(async move {
+            let _ = conn.await;
+        });
+
+        let (head_tx, head_rx) = tokio::sync::oneshot::channel::<()>();
+        let upstream = tokio::spawn(async move {
+            let _ = read_until(&mut up_cli, b"\r\n\r\n", "上游收到 GOAWAY 测试请求").await;
+            let _ = head_tx.send(());
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            up_cli
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                .await
+                .unwrap();
+        });
+
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("http://a.example.com/")
+            .body(())
+            .unwrap();
+        let (resp_fut, _send) = send_req.send_request(req, true).unwrap();
+        tokio::time::timeout(Duration::from_secs(3), head_rx)
+            .await
+            .expect("上游未收到请求头")
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        // GOAWAY: length=8, type=0x7, flags=0, stream=0; last_stream_id=0, NO_ERROR.
+        let goaway: [u8; 17] = [0, 0, 8, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        inject.write_all(&goaway).await.unwrap();
+        inject.flush().await.unwrap();
+
+        let resp = tokio::time::timeout(Duration::from_secs(5), resp_fut)
+            .await
+            .expect("GOAWAY 后在途流等待响应超时")
+            .expect("GOAWAY 后在途流应仍收到响应（不能当成连接关闭 abort）");
+        assert_eq!(resp.status(), StatusCode::OK);
+        let (body, _) = read_h2_body(resp.into_body()).await;
+        assert_eq!(body, b"ok");
+        upstream.await.expect("上游任务 panic");
+        conn_task.abort();
+        let _ = conn_task.await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), server)
+            .await
+            .expect("h2c server 任务未退出");
     }
 }

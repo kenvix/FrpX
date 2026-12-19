@@ -92,6 +92,12 @@ impl SeenVisitorIps {
 /// 心跳间隔必须小于它。
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
 
+/// 官方 frps `server/proxy/udp.go` 在每次从 UDP 工作连接读取前设置 60 秒
+/// 读超时（客户端每 30 秒发 Ping 保活）。读不到任何消息（含 Ping）就认为
+/// 工作连接已死，结束会话并重新取连接；否则半开连接（对端掉电 / 链路静默
+/// 断开）会让代理永久卡在旧连接上，既收不到新报文也不再重连。
+const UDP_WORK_READ_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// 启动一个 UDP 代理：绑定 UDP 端口并持续维护"专用工作连接"。
 ///
 /// 新增 `sec` 参数。
@@ -293,6 +299,7 @@ async fn run_session(
         proxy_name,
         &mut keepalive,
         metrics,
+        UDP_WORK_READ_TIMEOUT,
     )
     .await
 }
@@ -384,6 +391,7 @@ async fn relay_loop<F>(
     proxy_name: &str,
     keepalive: &mut tokio::time::Interval,
     metrics: &Metrics,
+    read_timeout: Duration,
 ) -> Result<()>
 where
     F: Future<Output = String>,
@@ -393,12 +401,15 @@ where
     // 官方 `frp_server_traffic_in/out{name,type="udp"}` 的按代理序列：
     // 会话开始时取一次，热路径只做原子加（不再查表 / 加锁）。
     let series = metrics.proxy_series(proxy_name, "udp");
+    let mut read_deadline = tokio::time::Instant::now() + read_timeout;
 
     loop {
         tokio::select! {
             // 客户端 → 访客
             msg = conn.recv_msg() => {
                 let Some(msg) = msg? else { break Ok(()) };
+                // 官方 reader 每收到一条消息（含 Ping）就把 60 秒读超时清零重计。
+                read_deadline = tokio::time::Instant::now() + read_timeout;
                 match msg {
                     FrpMessage::UdpPacket(pkt) => {
                         // 与官方 `udp.go` 的 reader 一致：从工作连接读到
@@ -464,6 +475,14 @@ where
             // 工作连接；旧实现会在这里永远挂住。
             reason = reader_done.as_mut() => {
                 break Err(anyhow::anyhow!(reason));
+            }
+            // 读超时：与官方 `SetReadDeadline(now+60s)` 对齐。服务端自己发
+            // Ping / 写流量不重置它（官方也只清在“收到消息”之后）。
+            _ = tokio::time::sleep_until(read_deadline) => {
+                break Err(anyhow::anyhow!(
+                    "UDP 工作连接 {} 秒内未收到客户端消息（含心跳），重连",
+                    read_timeout.as_secs()
+                ));
             }
         }
     }
@@ -836,11 +855,53 @@ mod tests {
                 "alice.udp-reader-exit",
                 &mut keepalive,
                 &metrics,
+                UDP_WORK_READ_TIMEOUT,
             ),
         )
         .await
         .expect("接收任务退出必须唤醒主 select，不能挂到超时");
         assert!(result.is_err(), "接收任务退出应结束会话、触发重连");
+    }
+
+    /// Round 30：与官方 frps `udp.go` 的 60 秒读超时对齐。客户端完全静默
+    /// （半开连接 / 掉电）时，服务端必须结束会话、触发重连，而不是永久挂在
+    /// 旧工作连接上。这里用 80ms 的缩短期限验证同一段逻辑。
+    #[tokio::test]
+    async fn idle_udp_work_conn_read_timeout_ends_session() {
+        let (server_io, _client_io) = tokio::io::duplex(64 * 1024);
+        let mut conn = FrpConn::new(Box::pin(server_io), nfrp_common::frp::WireVersion::V1);
+        let (_tx, mut rx) = mpsc::channel::<UdpPacket>(4);
+        let reader = std::future::pending::<String>();
+        tokio::pin!(reader);
+
+        let udp = UdpSocket::bind("127.0.0.1:0").await.expect("bind UDP");
+        let seen = SeenVisitorIps::default();
+        let mut keepalive = interval(KEEPALIVE_INTERVAL);
+        keepalive.tick().await;
+        let metrics = Metrics::new();
+        let started = std::time::Instant::now();
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            relay_loop(
+                &mut conn,
+                &udp,
+                &mut rx,
+                reader,
+                &seen,
+                "alice.udp-read-timeout",
+                &mut keepalive,
+                &metrics,
+                Duration::from_millis(80),
+            ),
+        )
+        .await
+        .expect("读超时必须按时结束 relay_loop");
+        assert!(result.is_err(), "读超时应返回错误以触发重连");
+        assert!(
+            started.elapsed() >= Duration::from_millis(70),
+            "不能在到期前误触发：{:?}",
+            started.elapsed()
+        );
     }
 
     /// Round 12：server 模式限流必须按工作连接上的**整帧字节**计费，而不是只按

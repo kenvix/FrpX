@@ -104,10 +104,15 @@ impl std::fmt::Debug for HttpPluginConfig {
 /// 官方 frps 的 `[sshTunnelGateway]`。
 ///
 /// `bind_port > 0` 才启用；其余字段与官方同名。
+///
+/// 官方字段是 Go `int`（不是 `uint16`）：`verify` 接受 `-1`（`> 0` 不成立，
+/// 等于不启用）、`65536` / `70000`（`> 0` 成立，启动时 `net.Listen` 报
+/// `invalid port`）。NFRP 用 `i64` 保留这些值：解析/`--check` 与官方一样放行，
+/// 范围错误留到真正监听时（ssh_gateway 的 bind 路径）再报。
 #[derive(Clone, Serialize, Deserialize, Default)]
 pub struct SshTunnelGatewayConfig {
     #[serde(default, rename = "bindPort", alias = "bind_port")]
-    pub bind_port: u16,
+    pub bind_port: i64,
     #[serde(default, rename = "privateKeyFile", alias = "private_key_file")]
     pub private_key_file: String,
     #[serde(
@@ -300,9 +305,11 @@ pub struct ServerConfig {
     /// nfrp 把它落到空闲池闸门上（C-2 修的 `idle_work_limit`），与
     /// `max_pending_per_client` 同口径**取更小者**。
     ///
-    /// `0`（默认）= 不限制 —— 保持向后兼容（与项目其它 `Limit` 一致）。
-    /// 与官方的默认值 5 **不同**：官方不写就是 5（+10 余量），nfrp 不写
-    ///   就是不限制；只有显式写入才生效。官方配置原样搬过来时照常起作用。
+    /// 官方 `ServerTransportConfig.Complete()` 把 `0` / 缺省折成默认 **5**
+    /// （`util.EmptyOr(c.MaxPoolCount, 5)`，负数是校验错误）。
+    /// 这里保持字段原值（serde 缺省 0；API v2 也按官方显示 5），运行期统一用
+    /// [`Self::effective_max_pool_count`] 取有效值（0 → 5），与官方默认一致。
+    /// `ClientState::new` 收到 0 仍表示该侧不设限（内部单测语义）。
     #[serde(default)]
     pub max_pool_count: usize,
 
@@ -484,7 +491,10 @@ pub struct ServerConfig {
     #[serde(default)]
     pub log_to: String,
 
-    /// 日志保留天数（对应 frp `log.maxDays`，默认 3；`<= 0` = 不清理）。
+    /// 日志保留天数（对应 frp `log.maxDays`，默认 3）。
+    ///
+    /// 官方 `LogConfig.Complete()`：`MaxDays = EmptyOr(MaxDays, 3)` —— 显式写
+    /// `0` 也会折成默认 3（[`Self::complete`] 对齐）。负值原样保留，表示不清理。
     #[serde(default = "default_log_max_days")]
     pub max_days: i64,
 
@@ -1009,6 +1019,11 @@ impl ServerConfig {
         if self.log_level.is_empty() {
             self.log_level = default_log_level();
         }
+        // 官方 `LogConfig.Complete()`：`MaxDays = EmptyOr(MaxDays, 3)` ——
+        // 显式写 0 也折成默认 3（负值原样保留 = 不清理）。
+        if self.max_days == 0 {
+            self.max_days = default_log_max_days();
+        }
         // 官方 `ServerTransportConfig.Complete()`（`pkg/config/v1/server.go:189-193`）：
         // `tcpMux = true` 时 0 / 缺省回落 `-1`（应用层心跳缺省关闭），
         // `tcpMux = false` 时回落 90；显式正数 / 负数原样保留。
@@ -1031,6 +1046,20 @@ impl ServerConfig {
             Some(0) => super::defaults::DEFAULT_CONTROL_PORT,
             Some(port) => port,
             None => self.control_port,
+        }
+    }
+
+    /// 单个客户端空闲工作连接池的有效上限（官方 `ServerTransportConfig.Complete`
+    /// 的 `MaxPoolCount = EmptyOr(MaxPoolCount, 5)`）。
+    ///
+    /// 字段本身保留 0（serde 缺省 / API 原始值）；运行期（普通控制连接与 SSH
+    /// 网关的 `ClientState::new`）必须用本方法，否则默认值会退化成"不限制"，
+    /// 与官方默认 5 和 API 显示的 5 不一致。
+    pub fn effective_max_pool_count(&self) -> usize {
+        if self.max_pool_count == 0 {
+            5
+        } else {
+            self.max_pool_count
         }
     }
 
@@ -1497,7 +1526,7 @@ vhost_http_timeout = 60          # 等内网服务**响应头**的秒数（0 = �
 # log_level 也可以写在下面这个 [log] 段里（与官方 frps.toml 一致）：
 # [log]
 # to = "/var/log/nfrps.log"   # 默认 console；配了文件就写文件，按天轮转
-# maxDays = 3                 # 备份日志保留天数（<=0 = 不清理）
+# maxDays = 3                 # 备份日志保留天数（0/未写 = 默认 3，官方同款；负数 = 不清理）
 # level = "info"
 "##
         .to_string()

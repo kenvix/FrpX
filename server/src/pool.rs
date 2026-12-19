@@ -316,6 +316,14 @@ pub struct PendingUser {
     /// 这里直接存**派生结果**而不是 token 本身：bridge 那一层不该接触明文 token。
     pub data_key: Option<[u8; 16]>,
     pub remote_port: u16,
+    /// 用户连接被 accept 时的本机地址（官方 `userConn.LocalAddr()`）。
+    ///
+    /// 官方 `GetWorkConnFromPool(src, dst)` 在 TCP / HTTPS / tcpmux / visitor
+    /// 路径把 `userConn.LocalAddr()` 作为 `StartWorkConn.dst_addr/dst_port`
+    /// 下发给客户端，客户端据此生成 PROXY 协议头的目的地址；HTTP vhost 的
+    /// `GetRealConn(remoteAddr)` 只传 src，dst 为空。`None` 保留旧行为
+    /// （客户端回落 `127.0.0.1`）。
+    pub local_addr: Option<SocketAddr>,
     pub stream: BoxStream,
     pub peer: SocketAddr,
     pub at: Instant,
@@ -1751,6 +1759,7 @@ mod tests {
             bandwidth_limiter: None,
             data_key: None,
             remote_port: 0,
+            local_addr: None,
             stream: Box::pin(tokio::io::empty()),
             peer: SocketAddr::from(([127, 0, 0, 1], 1234)),
             at: now,

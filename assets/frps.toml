@@ -333,5 +333,5 @@ log_level = "info"
 # 不配 to 时写标准输出；配了就写文件，按天轮转、按 maxDays 清理老备份。
 # [log]
 # to = "/var/log/nfrps.log"
-# maxDays = 3                 # 备份日志保留天数（<=0 = 不清理）
+# maxDays = 3                 # 备份日志保留天数（0/未写 = 默认 3，官方同款；负数 = 不清理）
 # level = "info"

@@ -17,6 +17,8 @@
 //! 以是官方 frps，也可以是没有配置 `vnet_port` 的 NFRP server（实测两种都可
 //! 互通）。native `vnet_port` 路径保持原样，只有在配置
 //! `[virtualNet] mode = "official"` 时才会启用本模块。
+//! `virtualNet.address` / `mtu` 在 [`start`] 时一次性交给 `open_tun`；运行时没有
+//! 重建 TUN / 路由的逻辑，因此 `reload.rs` 会拒绝这些字段的变化并要求重启客户端。
 //!
 //! 与官方的一致/差异（有意保留的安全边界）：
 //! * 帧上限同为 1 MiB、空帧拒绝；只把 IPv4/IPv6 报头合法的帧交给 TUN。

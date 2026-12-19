@@ -421,6 +421,15 @@ jobs:
         with:
           tool: cargo-fuzz
 
+      # cargo-fuzz 0.13.2 没有 --locked（`cargo fuzz build --locked` 会报
+      # unexpected argument），它的 build/run 直接调 cargo，锁文件漂移会被
+      # 静默更新。这里显式校验 fuzz 自己的 Cargo.lock；先 fetch 一次，
+      # 保证冷缓存下 --offline metadata 也能通过。
+      - name: fuzz lockfile is in sync
+        run: |
+          cargo fetch --locked --manifest-path fuzz/Cargo.toml
+          cargo metadata --manifest-path fuzz/Cargo.toml --locked --offline > /dev/null
+
       - name: build fuzz targets
         working-directory: fuzz
         run: cargo fuzz build

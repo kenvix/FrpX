@@ -113,7 +113,7 @@ dependencies = [
  "addr2line",
  "cfg-if",
  "libc",
- "miniz_oxide",
+ "miniz_oxide 0.9.1",
  "object",
  "rustc-demangle",
  "windows-link",
@@ -693,6 +693,15 @@ dependencies = [
 
 [[package]]
 name = "miniz_oxide"
+version = "0.8.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1fa76a2c86f704bdb222d66965fb3d63269ce38518b83cb0575fca855ebb6316"
+dependencies = [
+ "adler2",
+]
+
+[[package]]
+name = "miniz_oxide"
 version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b63fbc4a50860e98e7b2aa7804ded1db5cbc3aff9193adaff57a6931bf7c4b4c"
@@ -732,6 +741,7 @@ dependencies = [
  "hmac",
  "libc",
  "md-5",
+ "miniz_oxide 0.8.9",
  "portable-atomic",
  "pprof",
  "quinn",
@@ -739,6 +749,7 @@ dependencies = [
  "rcgen",
  "rustls",
  "rustls-native-certs",
+ "schannel",
  "serde",
  "serde_ignored",
  "serde_json",

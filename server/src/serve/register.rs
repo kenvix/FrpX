@@ -1354,6 +1354,10 @@ where
                     debug!(%peer, port = remote_port, "端口没有可用后端，关闭连接");
                     continue;
                 };
+                // 官方 `GetWorkConnFromPool(userConn.RemoteAddr(), userConn.LocalAddr())`：
+                // 把本机 accept 地址带进 StartWorkConn，客户端 PROXY 头的目的
+                // 地址才是真实监听地址，而不是回落的 127.0.0.1。
+                let local_addr = stream.local_addr().ok();
                 let client = backend.client;
                 let user = PendingUser {
                     // 必须用**被选中那个后端自己的**代理名：服务端就是靠它
@@ -1380,6 +1384,7 @@ where
                     },
                     bandwidth_limiter: client.proxy_bandwidth_limiter(&backend.proxy_name),
                     remote_port,
+                    local_addr,
                     stream: Box::pin(stream),
                     peer,
                     at: Instant::now(),

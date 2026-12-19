@@ -44,6 +44,7 @@ pub(super) async fn handle_https<S>(
     table: Arc<VhostTable>,
     _port: u16,
     registry: Arc<Registry>,
+    local_addr: Option<SocketAddr>,
 ) -> Result<()>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
@@ -118,13 +119,20 @@ where
         WorkConnWait::Unavailable => return Err(anyhow!("等待工作连接超时")),
     };
     let mut work_conn: FrpConn = work.conn;
-    // 注意：不能下发 dst_addr。官方 frpc 会把它当 TCP 地址去解析，
-    // 域名解析失败就直接关掉工作连接（PROXY protocol 才需要它）。
+    // 官方 `handleUserTCPConnection` → `GetWorkConnFromPool(userConn.RemoteAddr(),
+    // userConn.LocalAddr())`：visitor 连接的本地地址要作为 `dst_addr/dst_port`
+    // 下发（PROXY protocol 头的目的地址）。必须是真实 IP 字面量，不能下发域名。
+    let (dst_addr, dst_port) = match local_addr {
+        Some(a) => (a.ip().to_string(), a.port()),
+        None => (String::new(), 0),
+    };
     work_conn
         .send_msg(&FrpMessage::StartWorkConn(StartWorkConn {
             proxy_name: route.proxy_name.clone(),
             src_addr: peer.ip().to_string(),
+            dst_addr,
             src_port: peer.port(),
+            dst_port,
             ..Default::default()
         }))
         .await
@@ -300,7 +308,8 @@ mod tests {
         let addr = listener.local_addr().expect("local addr");
         let task = tokio::spawn(async move {
             let (stream, peer) = listener.accept().await.expect("accept");
-            handle_https(stream, peer, table, 0, registry).await
+            let local_addr = stream.local_addr().ok();
+            handle_https(stream, peer, table, 0, registry, local_addr).await
         });
         let visitor = tokio::net::TcpStream::connect(addr)
             .await

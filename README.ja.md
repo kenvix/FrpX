@@ -299,7 +299,7 @@ wire format は 0.6.x とバイト単位で同一になります。
 
 ### エンジニアリング品質
 
-自動テスト 2809 件を通過。実際の QUIC スタックのハンドシェイク、エンドツーエンド
+自動テスト 2865 件を通過。実際の QUIC スタックのハンドシェイク、エンドツーエンド
 統合、公式 frpc/frps から取得した暗号文に対する復号回帰を含みます。
 `cargo audit` の脆弱性検出はゼロ、許容している unmaintained 警告が 1 件
 （chrono 0.4.45、修正版なし。詳細は QUALITY.md）。CI リリース成果物には
@@ -553,7 +553,7 @@ Round 29 は pprof、HTTP 解析、管理 API、プラグイン、設定、OIDC�
 ```bash
 cargo fmt --all -- --check                              # フォーマット
 cargo clippy --workspace --all-targets -- -D warnings   # 静的解析、警告 0
-cargo test --workspace                                  # 2809 通過 / 0 失敗 / 16 ignored（Windows）/ 13（Linux）
+cargo test --workspace                                  # 2865 通過 / 0 失敗 / 16 ignored（Windows）/ 13（Linux）
 ```
 
 ignored の件数はプラットフォームで異なります。Windows は 16 件（管理者権限と
@@ -638,6 +638,10 @@ docker run --rm -p 17000:17000 -p 17002:17002/udp \
   `virtualNet.mode = "official"`（NFrp クライアント側のみ）を使うと、公式 STCP
   `virtual_net` 線プロトコルで公式 frp v0.72.1 と相互接続できます（詳細は
   [README.md](README.md#official-wire-virtualnet-round-29-opt-in)）。
+  `[virtualNet]` の実行時設定（`mode` / `address` / `mtu` と native 側の
+  `autoAssign` / `network` / `gateway` / `subnet` / `serverPort`）は起動時に固定され、
+  これらを変える reload（または起動時の有効状態からの停用）は TUN / ルートを再作成できない
+  ため 400 と再起動要求で拒否されます。proxies / visitors の変更は従来どおり反映されます。
 - 公式 frp **v0.72.1** の設定フィールドとの整合状況（Round 24 時点のスナップショット: [run/ROUND24-FEATURE-MATRIX.md](run/ROUND24-FEATURE-MATRIX.md)。その後の差分は上記 Round 28 を参照）:
 
   **v0.72.1 の追加**: frps/frpc の `metricsServer`、`transport.tls.useSystemCa`（システムルート、`trustedCaFile` と併用可）、`transport.wireProtocol = "v2"`、`virtualNet` と `virtual_net` ビジタープラグイン、`featureGates`。

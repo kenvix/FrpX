@@ -583,6 +583,7 @@ pub(super) async fn handle_visitor(
     registry: Arc<Registry>,
     cfg: Arc<ServerConfig>,
     peer: SocketAddr,
+    local_addr: Option<SocketAddr>,
 ) -> Result<()> {
     let proxy_name = msg.proxy_name.clone();
 
@@ -640,6 +641,33 @@ pub(super) async fn handle_visitor(
         )
         .await;
     };
+
+    // 与官方 v0.72.1 `Service.RegisterVisitorConn` 一致：visitor 数据连接
+    // 必须和控制会话使用同一种线协议（`visitor connection wire protocol
+    // mismatch: got X want Y`）。旧实现只校验了 work conn；visitor 连接
+    // 线协议不一致时，后面按控制会话协商出来的 UDP 编码去解析另一套帧格式
+    // 会得到很难定位的握手/超时错误。
+    let visitor_wire = conn.version();
+    let control_wire = session.wire_version();
+    if visitor_wire != control_wire {
+        warn!(
+            %proxy_name,
+            got = %visitor_wire,
+            want = %control_wire,
+            "visitor 连接线协议与控制会话不一致"
+        );
+        let detail = format!(
+            "visitor connection wire protocol mismatch: got {visitor_wire} want {control_wire}"
+        );
+        return reject_with(
+            &mut conn,
+            &proxy_name,
+            detail.clone(),
+            &registry,
+            Some(cfg.error_to_client("visitor connection failed", &detail)),
+        )
+        .await;
+    }
 
     // 2) 代理必须已注册
     //
@@ -876,6 +904,9 @@ pub(super) async fn handle_visitor(
         bandwidth_limiter: entry.client.proxy_bandwidth_limiter(&entry.proxy_name),
         // visitor 没有公网端口概念
         remote_port: 0,
+        // 官方 `userConn.LocalAddr()`（visitor 的本地连接地址）；PROXY 头的
+        // 目的地址与官方保持同一来源。
+        local_addr,
         stream: Box::pin(PrefixedStream::new(leftover, stream)),
         // visitor 连接的对端地址：provider 侧的 StartWorkConn.src / 插件
         // remote_addr 都要靠它，0.0.0.0:0 会使 PROXY 头与客户端 IP 全部丢失。
@@ -1093,6 +1124,7 @@ mod tests {
                 registry,
                 Arc::new(ServerConfig::default()),
                 peer,
+                None,
             )
             .await
         });
@@ -1231,6 +1263,88 @@ mod tests {
         drop(run.provider_conn);
 
         run.task.await.unwrap().expect("handle_visitor 应成功返回");
+    }
+
+    /// Round 30：visitor 数据连接的线协议必须与其控制会话一致（官方
+    /// `RegisterVisitorConn` 的 `visitor connection wire protocol mismatch`）。
+    /// 控制会话 v1、visitor 连接 v2 要在握手阶段被拒，而不是等到按错编码
+    /// 解析数据帧时才出现难定位的断链。
+    #[tokio::test]
+    async fn visitor_wire_protocol_mismatch_is_rejected() {
+        let registry = Arc::new(Registry::unlimited());
+        let provider = test_client("provider-run", "bob", &registry);
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        std::mem::forget(rx);
+        let (conn_limit, backlog, proxy_limit) = registry.limits().per_client();
+        let visitor = Arc::new(ClientState::new(
+            "visitor-wire-run".into(),
+            "visitor-wire-run".into(),
+            "bob".into(),
+            tx,
+            Duration::from_secs(60),
+            Duration::from_secs(10),
+            Default::default(),
+            false,
+            WireVersion::V1,
+            conn_limit,
+            backlog,
+            0,
+            proxy_limit,
+            "127.0.0.1".parse().unwrap(),
+        ));
+        assert!(registry.insert(visitor).is_some());
+        registry
+            .visitors
+            .register(VisitorEntry {
+                proxy_name: "bob.sudp".into(),
+                secret_key: "visitor-secret".into(),
+                allow_users: vec![],
+                provider_user: "bob".into(),
+                client: provider,
+                proxy_type: "sudp".into(),
+            })
+            .expect("注册 visitor 条目");
+
+        // visitor 数据连接是 v2，而 run_id 指向的控制会话是 v1。
+        let (server_io, client_io) = tokio::io::duplex(256 * 1024);
+        let server_conn = FrpConn::new(Box::pin(server_io), WireVersion::V2);
+        let mut client_conn = FrpConn::new(Box::pin(client_io), WireVersion::V2);
+        let ts = nfrp_common::util::now_unix_secs() as i64;
+        let msg = NewVisitorConn {
+            run_id: "visitor-wire-run".into(),
+            proxy_name: "bob.sudp".into(),
+            sign_key: auth_key("visitor-secret", ts),
+            timestamp: ts,
+            ..Default::default()
+        };
+        let task = tokio::spawn(handle_visitor(
+            server_conn,
+            msg,
+            registry,
+            Arc::new(ServerConfig::default()),
+            "198.51.100.7:45678".parse().unwrap(),
+            None,
+        ));
+        let resp = tokio::time::timeout(Duration::from_secs(3), client_conn.recv_msg())
+            .await
+            .expect("等待 NewVisitorConnResp 超时")
+            .expect("读取 NewVisitorConnResp 失败")
+            .expect("应收到 NewVisitorConnResp");
+        match resp {
+            FrpMessage::NewVisitorConnResp(r) => {
+                assert!(
+                    r.error.contains("wire protocol mismatch"),
+                    "应以协议不匹配拒绝，实际：{:?}",
+                    r.error
+                );
+            }
+            other => panic!("期望 NewVisitorConnResp，得到 {}", other.name()),
+        }
+        let err = tokio::time::timeout(Duration::from_secs(3), task)
+            .await
+            .expect("handle_visitor 应及时结束")
+            .expect("handle_visitor 不应 panic");
+        assert!(err.is_err(), "线协议不匹配必须拒绝");
     }
 
     /// Round 7：`NewWorkConn` 的 `user_info` 必须带上登录时的 `metas`。
@@ -1802,6 +1916,7 @@ mod tests {
                 registry,
                 Arc::new(ServerConfig::default()),
                 peer,
+                None,
             )
             .await
         });

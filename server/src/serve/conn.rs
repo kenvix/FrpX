@@ -677,6 +677,7 @@ pub(super) async fn handle_conn<S>(
     peer: SocketAddr,
     cfg: Arc<ServerConfig>,
     registry: Arc<Registry>,
+    local_addr: Option<SocketAddr>,
 ) -> Result<()>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
@@ -713,13 +714,13 @@ where
             //   回填，所以这一步对它们是透明的。
             Sniffed::Upgrade(stream) => {
                 let stream = tls_after_upgrade(stream, cfg.effective_tls_force()).await?;
-                return handle_stream(stream, peer, cfg, registry).await;
+                return handle_stream(stream, peer, cfg, registry, local_addr).await;
             }
             Sniffed::NotUpgrade(stream) => {
                 let stream = frp::tls::accept_server(stream, true, cfg.effective_tls_force())
                     .await
                     .context("TLS 协商失败")?;
-                return handle_after_tls(stream, peer, cfg, registry).await;
+                return handle_after_tls(stream, peer, cfg, registry, local_addr).await;
             }
             Sniffed::Closed => return Ok(()),
         }
@@ -730,7 +731,7 @@ where
     let stream = frp::tls::accept_server(stream, true, cfg.effective_tls_force())
         .await
         .context("TLS 协商失败")?;
-    handle_after_tls(stream, peer, cfg, registry).await
+    handle_after_tls(stream, peer, cfg, registry, local_addr).await
 }
 
 /// 在已经完成 WebSocket / HTTP Upgrade 握手的流上按需再做一次 TLS。
@@ -759,10 +760,13 @@ async fn handle_after_tls(
     peer: SocketAddr,
     cfg: Arc<ServerConfig>,
     registry: Arc<Registry>,
+    local_addr: Option<SocketAddr>,
 ) -> Result<()> {
     match sniff_upgrade(stream, cfg.clone(), peer, Vec::new()).await? {
-        Sniffed::Upgrade(stream) => handle_stream(stream, peer, cfg, registry).await,
-        Sniffed::NotUpgrade(stream) => handle_stream(Box::pin(stream), peer, cfg, registry).await,
+        Sniffed::Upgrade(stream) => handle_stream(stream, peer, cfg, registry, local_addr).await,
+        Sniffed::NotUpgrade(stream) => {
+            handle_stream(Box::pin(stream), peer, cfg, registry, local_addr).await
+        }
         Sniffed::Closed => Ok(()),
     }
 }
@@ -830,6 +834,7 @@ pub(super) async fn handle_stream(
     peer: SocketAddr,
     cfg: Arc<ServerConfig>,
     registry: Arc<Registry>,
+    local_addr: Option<SocketAddr>,
 ) -> Result<()> {
     // 第二层：yamux（可选）。自动探测，兼容 tcpMux=true / false 的客户端。
     if cfg.tcp_mux {
@@ -921,6 +926,7 @@ pub(super) async fn handle_stream(
                             registry,
                             PreauthSlot::Bypassed,
                             Some(gate),
+                            local_addr,
                         )
                         .await
                         {
@@ -949,6 +955,7 @@ pub(super) async fn handle_stream(
                         registry,
                         PreauthSlot::Preacquired(permit),
                         Some(gate),
+                        local_addr,
                     )
                     .await
                     {
@@ -962,10 +969,28 @@ pub(super) async fn handle_stream(
             return Ok(());
         }
         let stream: BoxStream = Box::pin(PrefixedStream::new(vec![first[0]], stream));
-        return handle_frp_stream(stream, peer, cfg, registry, PreauthSlot::Deferred, None).await;
+        return handle_frp_stream(
+            stream,
+            peer,
+            cfg,
+            registry,
+            PreauthSlot::Deferred,
+            None,
+            local_addr,
+        )
+        .await;
     }
 
-    handle_frp_stream(stream, peer, cfg, registry, PreauthSlot::Deferred, None).await
+    handle_frp_stream(
+        stream,
+        peer,
+        cfg,
+        registry,
+        PreauthSlot::Deferred,
+        None,
+        local_addr,
+    )
+    .await
 }
 
 /// 接管一条已建立的 QUIC 连接：每条双向流是一条独立的 frp 连接。
@@ -1054,7 +1079,7 @@ pub(super) async fn serve_quic_connection_with(
         let stream: BoxStream = Box::pin(frp::quic::QuicStream::new(send, recv));
         tokio::spawn(async move {
             if let Err(e) =
-                handle_frp_stream(stream, peer, cfg, registry, admission, Some(gate)).await
+                handle_frp_stream(stream, peer, cfg, registry, admission, Some(gate), None).await
             {
                 debug!(%peer, "QUIC 流结束：{e:#}");
             }
@@ -1082,6 +1107,7 @@ pub(super) async fn handle_frp_stream(
     registry: Arc<Registry>,
     admission: PreauthSlot,
     session_gate: Option<Arc<SessionLoginGate>>,
+    local_addr: Option<SocketAddr>,
 ) -> Result<()> {
     let run_id = util::new_run_id();
     let sec = registry.security();
@@ -1308,7 +1334,7 @@ pub(super) async fn handle_frp_stream(
                         let cfg = cfg.clone();
                         match shutdown
                             .run_tracked(async move {
-                                handle_visitor(conn, msg, registry, cfg, peer).await
+                                handle_visitor(conn, msg, registry, cfg, peer, local_addr).await
                             })
                             .await
                         {
@@ -1316,7 +1342,9 @@ pub(super) async fn handle_frp_stream(
                             None => Ok(()),
                         }
                     }
-                    None => handle_visitor(conn, msg, registry, cfg.clone(), peer).await,
+                    None => {
+                        handle_visitor(conn, msg, registry, cfg.clone(), peer, local_addr).await
+                    }
                 }
             }
             Err(e) => {

@@ -891,6 +891,18 @@ mod http_proxy {
                 let _ = io.stream.shutdown().await;
                 return Ok(());
             }
+            // Go `http.Server` 在进入 handler 前自己处理 `OPTIONS *`（因此
+            // 不触发 http_proxy 的 Auth）：官方实测 200 + CL0。
+            if method.eq_ignore_ascii_case("OPTIONS") && target == "*" {
+                let body = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nDate: {}\r\n\r\n",
+                    static_file::format_http_date(std::time::SystemTime::now())
+                );
+                io.stream.write_all(body.as_bytes()).await?;
+                io.stream.flush().await?;
+                let _ = io.stream.shutdown().await;
+                return Ok(());
+            }
 
             // 每个请求都要认证：Go 的 ServeHTTP 每条请求都会调 Auth，凭据不能
             // 在 keep-alive 连接上“一次认证、永久有效”。官方对 CONNECT 与普通
@@ -979,16 +991,34 @@ mod http_proxy {
                 req.set("User-Agent", "Go-http-client/1.1");
             }
 
-            // 绝对 URI 模式：GET http://host:port/path?query HTTP/1.1
-            let Some((authority, origin)) = split_absolute_http_target(&target) else {
-                bail!(
-                    "http_proxy 需要绝对 URI 或 CONNECT，收到：{}",
-                    req.start_line
-                );
+            // 官方 `http_proxy` 用 `http.DefaultTransport.RoundTrip(req)`：
+            // 任意 scheme 都会先解析（不支持的 scheme 回 500 而不是断连）；
+            // http/https 会拨对应端口，https 还要校验上游证书。
+            let parsed_target = parse_proxy_target(&target);
+            if parsed_target.scheme != "http" && parsed_target.scheme != "https" {
+                let body = format!("unsupported protocol scheme \"{}\"\n", parsed_target.scheme);
+                write_plain_error(&mut io.stream, "500 Internal Server Error", &body).await?;
+                let _ = io.stream.shutdown().await;
+                return Ok(());
+            }
+            let is_https = parsed_target.scheme == "https";
+            let Some((host, port)) =
+                parse_authority(&parsed_target.authority, if is_https { 443 } else { 80 })
+            else {
+                let body = if parsed_target.authority.is_empty() {
+                    "http: no Host in request URL\n".to_string()
+                } else {
+                    format!(
+                        "http: invalid Host in request URL: {}\n",
+                        parsed_target.authority
+                    )
+                };
+                write_plain_error(&mut io.stream, "500 Internal Server Error", &body).await?;
+                let _ = io.stream.shutdown().await;
+                return Ok(());
             };
-            let Some((host, port)) = parse_authority(&authority, 80) else {
-                bail!("http_proxy 目标主机格式不对：{target}");
-            };
+            let authority = parsed_target.authority;
+            let origin = parsed_target.origin;
 
             // RFC 7230 §3.3.3 / 官方 Go net/http：请求同时带 `Transfer-Encoding`
             // 与 `Content-Length` 时以 TE 为准（官方实测上游只收到
@@ -1025,8 +1055,17 @@ mod http_proxy {
             }
 
             let head = forward_request_head(&mut req, &authority, &origin)?;
-            let mut up = match connect_upstream(&host, port, dns_server).await {
-                Ok(s) => HttpIo::new(s),
+            let connected: Result<HttpIo<BoxStream>> = if is_https {
+                connect_tls_upstream(&host, port, dns_server)
+                    .await
+                    .map(HttpIo::new)
+            } else {
+                connect_upstream(&host, port, dns_server)
+                    .await
+                    .map(|s| HttpIo::new(Box::pin(s) as BoxStream))
+            };
+            let mut up = match connected {
+                Ok(u) => u,
                 Err(e) => {
                     // 官方 `HTTPHandler`：DefaultTransport.RoundTrip 失败时
                     // `http.Error(rw, err.Error(), 500)`，不能静默关连接。
@@ -1088,6 +1127,10 @@ mod http_proxy {
             let switched = resp.start_token(1) == Some("101");
             let gzip_ce = auto_gzip
                 && !switched
+                && !response_no_body
+                // Go Transport：`hasBody := method != HEAD && ContentLength != 0`；
+                // 合法 CL0 / 204 / 304 不解压也不删 CE/CL（空 gzip body 会解压失败）。
+                && response_len != Some(0)
                 && resp
                     .get("content-encoding")
                     .is_some_and(|v| v.trim().eq_ignore_ascii_case("gzip"));
@@ -1102,14 +1145,22 @@ mod http_proxy {
                 && !method_is_head
                 && !response_no_body
                 && (gzip_decode || response_is_chunked || response_len.is_none());
-            let buffered = if needs_buffer {
-                Some(
-                    buffer_unframed_body(&mut up, response_is_chunked, response_len, gzip_decode)
-                        .await?,
+            let mut buffered: Option<Vec<u8>> = None;
+            let mut streaming: Option<(Vec<u8>, ProxyBodyReader)> = None;
+            if needs_buffer {
+                let (initial, eof, reader) = read_initial_proxy_body(
+                    &mut up,
+                    response_is_chunked,
+                    response_len,
+                    gzip_decode,
                 )
-            } else {
-                None
-            };
+                .await?;
+                if eof {
+                    buffered = Some(initial);
+                } else {
+                    streaming = Some((initial, reader));
+                }
+            }
 
             // 访客侧的 keep-alive 只看访客自己的意愿和响应边界是否可界定；
             // 上游那一跳的连接是每条请求新拨、用完即弃的，它的
@@ -1120,9 +1171,11 @@ mod http_proxy {
                 || switched
                 || gzip_decode
                 || method_is_head
-                || buffered.is_some();
+                || buffered.is_some()
+                || streaming.is_some();
             let gzip_out_chunked = gzip_decode && !client_http_1_0;
-            let keep = client_keep && framed;
+            let body_chunked_out = streaming.is_some() && !client_http_1_0;
+            let keep = client_keep && framed && (streaming.is_none() || body_chunked_out);
             let server_http_1_0 = resp
                 .start_token(0)
                 .is_some_and(|v| v.eq_ignore_ascii_case("HTTP/1.0"));
@@ -1140,6 +1193,15 @@ mod http_proxy {
                 resp.remove("transfer-encoding");
                 resp.remove("content-length");
                 resp.set("Content-Length", &body.len().to_string());
+            } else if let Some((initial, _)) = &streaming {
+                // 超过 ~2KiB 仍在到达：Go `http.Server` 此时刷出响应头并改用
+                // chunked 流式发送（HTTP/1.0 不能 chunked -> close 定界）。
+                resp.remove("content-length");
+                resp.remove("transfer-encoding");
+                if body_chunked_out {
+                    resp.set("Transfer-Encoding", "chunked");
+                }
+                let _ = initial;
             } else if !response_no_body {
                 if gzip_decode {
                     resp.remove("content-length");
@@ -1190,6 +1252,43 @@ mod http_proxy {
             if let Some(body) = &buffered {
                 io.stream.write_all(body).await?;
                 io.stream.flush().await?;
+            } else if let Some((initial, mut reader)) = streaming.take() {
+                // 已超过初始缓冲：按 Go `http.Server` 的 chunked 流式节奏转发。
+                // 每个 DATA 块后 flush，SSE 的首块不必等上游 EOF。
+                if body_chunked_out {
+                    if !initial.is_empty() {
+                        let size = format!("{:x}\r\n", initial.len());
+                        io.stream.write_all(size.as_bytes()).await?;
+                        io.stream.write_all(&initial).await?;
+                        io.stream.write_all(b"\r\n").await?;
+                        io.stream.flush().await?;
+                    }
+                    while let Some(chunk) = reader.next_output(&mut up).await? {
+                        if chunk.is_empty() {
+                            continue;
+                        }
+                        let size = format!("{:x}\r\n", chunk.len());
+                        io.stream.write_all(size.as_bytes()).await?;
+                        io.stream.write_all(&chunk).await?;
+                        io.stream.write_all(b"\r\n").await?;
+                        io.stream.flush().await?;
+                    }
+                    io.stream.write_all(b"0\r\n\r\n").await?;
+                    io.stream.flush().await?;
+                } else {
+                    if !initial.is_empty() {
+                        io.stream.write_all(&initial).await?;
+                    }
+                    io.stream.flush().await?;
+                    while let Some(chunk) = reader.next_output(&mut up).await? {
+                        if chunk.is_empty() {
+                            continue;
+                        }
+                        io.stream.write_all(&chunk).await?;
+                        io.stream.flush().await?;
+                    }
+                    io.stream.flush().await?;
+                }
             } else if !method_is_head {
                 if gzip_decode {
                     nfrp_common::http_relay::relay_gzip_body(
@@ -1298,6 +1397,7 @@ mod http_proxy {
     /// * authority 不带 userinfo；`Host` 要保留显式写出的端口（含 IPv6 方括号）；
     /// * origin-form 不含 fragment，空路径补 `/`，空路径 + 查询串补 `/?q`
     ///   （对齐 Go `URL.RequestURI`）。
+    #[cfg(test)]
     pub(super) fn split_absolute_http_target(target: &str) -> Option<(String, String)> {
         let scheme = target.get(..7)?;
         if !scheme.eq_ignore_ascii_case("http://") {
@@ -1325,104 +1425,185 @@ mod http_proxy {
         Some((authority.to_string(), origin))
     }
 
-    async fn read_chunked_to_vec<S: tokio::io::AsyncRead + Unpin>(
-        up: &mut HttpIo<S>,
-        out: &mut Vec<u8>,
-    ) -> Result<()> {
-        let mut line_buf: Vec<u8> = Vec::with_capacity(64);
-        loop {
-            up.read_line_into(&mut line_buf).await?;
-            let size = {
-                let line = String::from_utf8_lossy(&line_buf);
-                let part = line.split(';').next().unwrap_or("").trim();
-                usize::from_str_radix(part, 16).map_err(|_| anyhow!("chunk 长度非法：{part:?}"))?
+    /// Go `http.Server` 的初始正文缓冲（`bufferBeforeChunkingSize = 2048`）：
+    /// 小于该阈值无 CL 的响应会缓冲后回 CL，达到阈值后转 chunked 流式发送。
+    const PROXY_INITIAL_BODY_BUFFER: usize = 2048;
+
+    #[derive(Clone, Copy)]
+    enum ProxyReadState {
+        Fixed(usize),
+        Chunked { left: usize, between: bool },
+        Eof,
+        Done,
+    }
+
+    /// http_proxy 的上游响应体增量读取器（解 chunked / 固定长度 / EOF，并可选
+    /// 流式 gzip 解压）。`next_output` 只返回**已解压、已去分块**的明文块，
+    /// 不把整条响应缓存进内存；调用方先读满 2KiB 决定 CL 还是 chunked。
+    struct ProxyBodyReader {
+        state: ProxyReadState,
+        gzip: Option<GzipDecoder>,
+        gzip_out: Vec<u8>,
+        gzip_finished: bool,
+        line_buf: Vec<u8>,
+    }
+
+    impl ProxyBodyReader {
+        fn new(chunked: bool, len: Option<usize>, gzip_decode: bool) -> Self {
+            let state = if chunked {
+                ProxyReadState::Chunked {
+                    left: 0,
+                    between: false,
+                }
+            } else if let Some(n) = len {
+                if n == 0 {
+                    ProxyReadState::Done
+                } else {
+                    ProxyReadState::Fixed(n)
+                }
+            } else {
+                ProxyReadState::Eof
             };
-            if size == 0 {
-                loop {
-                    up.read_line_into(&mut line_buf).await?;
-                    if line_buf.is_empty() {
-                        return Ok(());
+            Self {
+                state,
+                gzip: gzip_decode.then(GzipDecoder::new),
+                gzip_out: Vec::new(),
+                gzip_finished: false,
+                line_buf: Vec::with_capacity(64),
+            }
+        }
+
+        async fn next_raw<S: tokio::io::AsyncRead + Unpin>(
+            &mut self,
+            up: &mut HttpIo<S>,
+        ) -> Result<Option<Vec<u8>>> {
+            loop {
+                match self.state {
+                    ProxyReadState::Done => return Ok(None),
+                    ProxyReadState::Fixed(remaining) => {
+                        if remaining == 0 {
+                            self.state = ProxyReadState::Done;
+                            return Ok(None);
+                        }
+                        if up.available() == 0 && up.fill().await? == 0 {
+                            bail!("上游响应体提前结束（还差 {remaining} 字节）");
+                        }
+                        let take = up.available().min(remaining).min(64 * 1024);
+                        let data = up.take(take);
+                        self.state = if remaining == take {
+                            ProxyReadState::Done
+                        } else {
+                            ProxyReadState::Fixed(remaining - take)
+                        };
+                        return Ok(Some(data));
+                    }
+                    ProxyReadState::Eof => {
+                        if up.available() == 0 && up.fill().await? == 0 {
+                            self.state = ProxyReadState::Done;
+                            return Ok(None);
+                        }
+                        let take = up.available().min(64 * 1024);
+                        return Ok(Some(up.take(take)));
+                    }
+                    ProxyReadState::Chunked { left, between } => {
+                        if left == 0 {
+                            if between {
+                                let mut crlf: Vec<u8> = Vec::with_capacity(2);
+                                up.read_n_into(2, &mut crlf).await?;
+                            }
+                            up.read_line_into(&mut self.line_buf).await?;
+                            let size = {
+                                let line = String::from_utf8_lossy(&self.line_buf);
+                                let part = line.split(';').next().unwrap_or("").trim();
+                                usize::from_str_radix(part, 16)
+                                    .map_err(|_| anyhow!("chunk 长度非法：{part:?}"))?
+                            };
+                            if size == 0 {
+                                loop {
+                                    up.read_line_into(&mut self.line_buf).await?;
+                                    if self.line_buf.is_empty() {
+                                        break;
+                                    }
+                                }
+                                self.state = ProxyReadState::Done;
+                                return Ok(None);
+                            }
+                            self.state = ProxyReadState::Chunked {
+                                left: size,
+                                between: false,
+                            };
+                            continue;
+                        }
+                        if up.available() == 0 && up.fill().await? == 0 {
+                            bail!("上游 chunked 响应提前结束");
+                        }
+                        let take = up.available().min(left).min(64 * 1024);
+                        let data = up.take(take);
+                        self.state = ProxyReadState::Chunked {
+                            left: left - take,
+                            between: left == take,
+                        };
+                        return Ok(Some(data));
                     }
                 }
             }
-            let mut remaining = size;
-            while remaining > 0 {
-                if up.available() == 0 && up.fill().await? == 0 {
-                    bail!("上游 chunked 响应提前结束");
+        }
+
+        async fn next_output<S: tokio::io::AsyncRead + Unpin>(
+            &mut self,
+            up: &mut HttpIo<S>,
+        ) -> Result<Option<Vec<u8>>> {
+            if self.gzip.is_none() {
+                return self.next_raw(up).await;
+            }
+            loop {
+                if !self.gzip_out.is_empty() {
+                    return Ok(Some(std::mem::take(&mut self.gzip_out)));
                 }
-                let take = up.available().min(remaining).min(64 * 1024);
-                out.extend_from_slice(&up.take(take));
-                remaining -= take;
+                if self.gzip_finished {
+                    return Ok(None);
+                }
+                let Some(raw) = self.next_raw(up).await? else {
+                    self.gzip.as_mut().expect("gzip decoder").finish()?;
+                    self.gzip_finished = true;
+                    continue;
+                };
+                let mut out = Vec::new();
+                let mut more = self
+                    .gzip
+                    .as_mut()
+                    .expect("gzip decoder")
+                    .feed(&raw, &mut out)?;
+                while more {
+                    more = self
+                        .gzip
+                        .as_mut()
+                        .expect("gzip decoder")
+                        .feed(&[], &mut out)?;
+                }
+                self.gzip_out = out;
             }
-            let mut crlf: Vec<u8> = Vec::with_capacity(2);
-            up.read_n_into(2, &mut crlf).await?;
         }
     }
 
-    async fn read_exact_to_vec<S: tokio::io::AsyncRead + Unpin>(
-        up: &mut HttpIo<S>,
-        mut remaining: usize,
-        out: &mut Vec<u8>,
-    ) -> Result<()> {
-        while remaining > 0 {
-            if up.available() == 0 && up.fill().await? == 0 {
-                bail!("上游响应体提前结束（还差 {remaining} 字节）");
-            }
-            let take = up.available().min(remaining).min(64 * 1024);
-            out.extend_from_slice(&up.take(take));
-            remaining -= take;
-        }
-        Ok(())
-    }
-
-    async fn read_eof_to_vec<S: tokio::io::AsyncRead + Unpin>(
-        up: &mut HttpIo<S>,
-        out: &mut Vec<u8>,
-    ) -> Result<()> {
-        loop {
-            if up.available() == 0 && up.fill().await? == 0 {
-                return Ok(());
-            }
-            let take = up.available().min(64 * 1024);
-            out.extend_from_slice(&up.take(take));
-        }
-    }
-
-    fn gunzip_to(out: &mut Vec<u8>, compressed: &[u8]) -> Result<()> {
-        let mut dec = GzipDecoder::new();
-        let mut more = dec.feed(compressed, out)?;
-        while more {
-            more = dec.feed(&[], out)?;
-        }
-        dec.finish()?;
-        Ok(())
-    }
-
-    /// 官方 http_proxy 的 `io.Copy` 写入 Go `http.Server`：无 CL 的 chunked /
-    /// 自动 gzip 响应在 <2KB 内会被 Go 缓冲成带 `Content-Length` 的响应（官方
-    /// 实测 `/chunked` 回 CL=19、`/gzip` 回 CL=18），超过缓冲才 chunked。
-    /// 为对齐常见小响应，这里读完整个无 CL 响应并回 CL；代价是大型下载 / SSE
-    /// 会整体缓冲、首字节晚于官方（已知余量，正文与头语义正确）。
-    async fn buffer_unframed_body<S: tokio::io::AsyncRead + Unpin>(
+    /// 读无 CL / 需解压响应的**初始**明文：最多缓冲到 ~2KiB；EOF 先到则返回
+    /// `eof=true`（调用方回完整 CL），否则返回仍在进行中的 reader 供流式转发。
+    async fn read_initial_proxy_body<S: tokio::io::AsyncRead + Unpin>(
         up: &mut HttpIo<S>,
         chunked: bool,
         len: Option<usize>,
         gzip_decode: bool,
-    ) -> Result<Vec<u8>> {
-        let mut raw = Vec::new();
-        if chunked {
-            read_chunked_to_vec(up, &mut raw).await?;
-        } else if let Some(n) = len {
-            read_exact_to_vec(up, n, &mut raw).await?;
-        } else {
-            read_eof_to_vec(up, &mut raw).await?;
-        }
-        if gzip_decode {
-            let mut decoded = Vec::new();
-            gunzip_to(&mut decoded, &raw)?;
-            Ok(decoded)
-        } else {
-            Ok(raw)
+    ) -> Result<(Vec<u8>, bool, ProxyBodyReader)> {
+        let mut reader = ProxyBodyReader::new(chunked, len, gzip_decode);
+        let mut buf = Vec::with_capacity(PROXY_INITIAL_BODY_BUFFER);
+        loop {
+            if buf.len() >= PROXY_INITIAL_BODY_BUFFER {
+                return Ok((buf, false, reader));
+            }
+            match reader.next_output(up).await? {
+                Some(chunk) => buf.extend_from_slice(&chunk),
+                None => return Ok((buf, true, reader)),
+            }
         }
     }
 
@@ -1449,6 +1630,77 @@ mod http_proxy {
             .await
             .with_context(|| format!("连接代理目标 {host}:{port} 失败"))?;
         Ok(stream)
+    }
+
+    /// 官方 `http_proxy` 用 `http.DefaultTransport`：`https://` 绝对 URI 会向
+    /// 上游做**证书校验**的 TLS（不是桥接插件的 InsecureSkipVerify 语义）。
+    async fn connect_tls_upstream(host: &str, port: u16, dns_server: &str) -> Result<BoxStream> {
+        let tcp = connect_upstream(host, port, dns_server).await?;
+        let cfg = nfrp_common::frp::tls::client_config_verifying("", host, "", "")
+            .context("构建 HTTPS 正向代理 TLS 配置失败")?;
+        let name = nfrp_common::httpc::tls_server_name(host)
+            .map_err(|e| anyhow!("HTTPS 上游主机名 {host} 不能用作 TLS 名称：{e}"))?;
+        let tls = tokio_rustls::TlsConnector::from(cfg)
+            .connect(name, tcp)
+            .await
+            .with_context(|| format!("与 HTTPS 上游 {host}:{port} 做 TLS 握手失败"))?;
+        Ok(Box::pin(tls))
+    }
+
+    /// Go `http.Request.URL` 对任意 scheme 绝对目标的拆分；与旧
+    /// [`split_absolute_http_target`] 的区别是支持 `https` / 任意 scheme，
+    /// 以便和官方 `http.DefaultTransport` 一样对不支持的 scheme 回 500
+    /// `unsupported protocol scheme "<scheme>"`（而不是静默断连）。
+    pub(super) struct ProxyTarget {
+        pub(super) scheme: String,
+        pub(super) authority: String,
+        pub(super) origin: String,
+    }
+
+    fn split_scheme(target: &str) -> Option<(&str, &str)> {
+        let colon = target.find(':')?;
+        let scheme = &target[..colon];
+        let mut chars = scheme.chars();
+        if !chars.next()?.is_ascii_alphabetic() {
+            return None;
+        }
+        if !chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')) {
+            return None;
+        }
+        Some((scheme, &target[colon + 1..]))
+    }
+
+    pub(super) fn parse_proxy_target(target: &str) -> ProxyTarget {
+        let (scheme, rest) = match split_scheme(target) {
+            Some((s, r)) => (s.to_ascii_lowercase(), r),
+            None => (String::new(), target),
+        };
+        let (authority, after) = if let Some(after_slashes) = rest.strip_prefix("//") {
+            let end = after_slashes
+                .find(['/', '?', '#'])
+                .unwrap_or(after_slashes.len());
+            let raw_authority = &after_slashes[..end];
+            let authority = raw_authority
+                .rsplit_once('@')
+                .map(|(_, h)| h)
+                .unwrap_or(raw_authority);
+            (authority.to_string(), &after_slashes[end..])
+        } else {
+            (String::new(), rest)
+        };
+        let after = after.split('#').next().unwrap_or("");
+        let origin = if after.is_empty() {
+            "/".to_string()
+        } else if after.starts_with('?') {
+            format!("/{after}")
+        } else {
+            after.to_string()
+        };
+        ProxyTarget {
+            scheme,
+            authority,
+            origin,
+        }
     }
 }
 
@@ -1594,14 +1846,15 @@ mod socks5 {
         Ok(())
     }
 
-    fn socks5_connect_error_reply(err: &anyhow::Error) -> u8 {
+    pub(super) fn socks5_connect_error_reply(err: &anyhow::Error) -> u8 {
         use std::io::ErrorKind;
         for cause in err.chain() {
             if let Some(io) = cause.downcast_ref::<std::io::Error>() {
                 return match io.kind() {
                     ErrorKind::ConnectionRefused => 0x05,
                     ErrorKind::TimedOut => 0x06,
-                    ErrorKind::NetworkUnreachable | ErrorKind::HostUnreachable => 0x04,
+                    ErrorKind::NetworkUnreachable => 0x03,
+                    ErrorKind::HostUnreachable => 0x04,
                     _ => 0x04,
                 };
             }
@@ -1610,6 +1863,8 @@ mod socks5 {
         let text = format!("{err:#}");
         if text.contains("10061") || text.contains("refused") || text.contains("拒绝") {
             0x05
+        } else if text.contains("10051") || text.contains("NetworkUnreachable") {
+            0x03
         } else {
             0x04
         }
@@ -1800,10 +2055,14 @@ pub(crate) mod static_file {
     ) -> Reply {
         // 绝对形式的目标（`GET http://host/path?q`）只取 path+query；普通源站请求
         // 就是 origin-form。query 不参与文件路径，但重定向时要原样保留。
-        let target = origin_target(req.target);
+        // Go 的 `http.Server` 对**任意合法 scheme** 的绝对形式都取 URL.Path
+        // （`ftp://`、`ws://`、大写 `HTTP://`、带 userinfo/query-only 都一样）；
+        // 复用 bridge 的 RFC 3986 解析，origin-form 保持原样。
+        let target =
+            crate::plugin_bridge::origin_form(req.target).unwrap_or_else(|| req.target.to_string());
         let (raw_path, query) = match target.split_once('?') {
             Some((p, q)) => (p, q),
-            None => (target, ""),
+            None => (target.as_str(), ""),
         };
         // Go 的 `req.URL.Path` 是 percent-decoded 的；`%2e%2e` 同样参与清理。
         let decoded = nfrp_common::http1::percent_decode_path(raw_path);
@@ -1910,6 +2169,29 @@ pub(crate) mod static_file {
                     }
                 }
             }
+            // 官方 `serveFile` 目录无 index 分支只做 `checkIfModifiedSince`：
+            // If-Match / If-None-Match / If-Unmodified-Since 对目录列表不生效，
+            // 命中 IMS 时 304 不带 Last-Modified / CT / CL（official 实测）。
+            if let (Some(ims), Some(mtime)) = (
+                req.if_modified_since
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty()),
+                meta.modified().ok(),
+            ) {
+                if let Some(t) = parse_http_date(ims) {
+                    if unix_secs(mtime) <= t {
+                        return Reply {
+                            status: 304,
+                            status_text: "304 Not Modified",
+                            content_type: None,
+                            headers: Vec::new(),
+                            body: Vec::new(),
+                            omit_content_length: true,
+                            content_length_override: None,
+                        };
+                    }
+                }
+            }
             return dir_listing(&candidate_canon, &meta);
         }
         if !meta.is_file() || upath.ends_with('/') {
@@ -1943,7 +2225,10 @@ pub(crate) mod static_file {
             .filter(|v| !v.is_empty());
         let mut precondition: Option<(u16, &'static str)> = None;
         if let Some(v) = if_match {
-            if v != "*" {
+            // Go `checkIfMatch` 逐个扫描 `*` / ETag token：`*` 可出现在列表
+            // 任意位置（`"abc", *`、`*abc` 都算通过）；没有 ETag 可匹配时其它
+            // token 一律失败。
+            if !header_has_star_token(v) {
                 precondition = Some((412, "412 Precondition Failed"));
             }
         } else if let (Some(v), Some(mtime)) = (if_unmodified_since, modified) {
@@ -1955,7 +2240,7 @@ pub(crate) mod static_file {
         }
         if precondition.is_none() {
             if let Some(v) = if_none_match {
-                if v == "*" {
+                if header_has_star_token(v) {
                     precondition = Some((304, "304 Not Modified"));
                 }
             } else if let (Some(v), Some(mtime)) = (if_modified_since, modified) {
@@ -2011,8 +2296,19 @@ pub(crate) mod static_file {
             };
             if if_range_ok {
                 match parse_ranges(range, contents.len()) {
+                    // `bytes=,` 等空段列表：Go parseRange 返回 nil，按普通 200。
+                    Ok(ranges) if ranges.is_empty() => {}
+                    // 多段重叠使总长度超过文件：Go `sumRangesSize > size` 时
+                    // 忽略 Range，整体回 200。
+                    Ok(ranges)
+                        if ranges.iter().map(|(_, length)| *length).sum::<usize>()
+                            > contents.len() =>
+                    {
+                        // fall through 到普通 200
+                    }
                     Ok(ranges) if ranges.len() == 1 => {
-                        let (start, end) = ranges[0];
+                        let (start, length) = ranges[0];
+                        let end = start as isize + length as isize - 1;
                         headers.push((
                             "Content-Range".to_string(),
                             format!("bytes {start}-{end}/{len}"),
@@ -2022,7 +2318,7 @@ pub(crate) mod static_file {
                             status_text: "206 Partial Content",
                             content_type: Some(ctype),
                             headers,
-                            body: contents[start..=end].to_vec(),
+                            body: contents[start..start + length].to_vec(),
                             omit_content_length: false,
                             content_length_override: None,
                         };
@@ -2045,6 +2341,9 @@ pub(crate) mod static_file {
                         };
                     }
                     Err(RangeError::Invalid) => return invalid_range_plain(),
+                    // 空文件 + 无重叠 range：官方 `serveContent` 特判为忽略
+                    // Range，回 200 全量（而不是 416）。
+                    Err(RangeError::NoOverlap) if contents.is_empty() => {}
                     Err(RangeError::NoOverlap) => return invalid_range_overlap(len),
                 }
             }
@@ -2186,19 +2485,6 @@ pub(crate) mod static_file {
             reply.body,
             reply.content_type.unwrap_or(""),
         )
-    }
-
-    fn origin_target(target: &str) -> &str {
-        if let Some(rest) = target
-            .strip_prefix("http://")
-            .or_else(|| target.strip_prefix("https://"))
-        {
-            return match rest.find('/') {
-                Some(i) => &rest[i..],
-                None => "/",
-            };
-        }
-        target
     }
 
     fn with_query(path: &str, query: &str) -> String {
@@ -2350,52 +2636,95 @@ pub(crate) mod static_file {
         NoOverlap,
     }
 
-    fn parse_ranges(value: &str, len: usize) -> Result<Vec<(usize, usize)>, RangeError> {
+    /// Go `serveContent` 的 `checkIfMatch`/`checkIfNoneMatch` 只看 `*` token
+    /// （FileServer 不设 ETag，其它值都不会匹配）。返回列表里任一位置出现
+    /// 合法的 `*`（或 `*...`，Go 只看首字符）即 true；非法 ETag 之前的 `*`
+    /// 不算（与 Go 的 `scanETag` 失败即 break 一致）。
+    fn header_has_star_token(v: &str) -> bool {
+        fn etag_len(s: &str) -> Option<usize> {
+            let s = s.trim();
+            let start = if s.starts_with("W/") { 2 } else { 0 };
+            let b = s.as_bytes();
+            if b.len() < start + 1 || b[start] != b'"' {
+                return None;
+            }
+            for (i, &c) in b.iter().enumerate().skip(start + 1) {
+                if c == 0x21 || (0x23..=0x7e).contains(&c) || c >= 0x80 {
+                    continue;
+                }
+                if c == b'"' {
+                    return Some(i + 1);
+                }
+                return None;
+            }
+            None
+        }
+        let mut s = v;
+        loop {
+            s = s.trim_start();
+            if s.is_empty() {
+                return false;
+            }
+            if let Some(rest) = s.strip_prefix(',') {
+                s = rest;
+                continue;
+            }
+            if s.starts_with('*') {
+                return true;
+            }
+            if let Some(n) = etag_len(s) {
+                s = &s[n..];
+            } else {
+                return false;
+            }
+        }
+    }
+
+    /// 返回 `(start, length)`，与 Go `httpRange` 对齐。`start + length <= size`；
+    /// 允许零长度 range（`bytes=-0` 官方确实是 206 + `Content-Range: bytes N-(N-1)/N`）。
+    fn parse_ranges(value: &str, size: usize) -> Result<Vec<(usize, usize)>, RangeError> {
         let spec = value
             .trim()
             .strip_prefix("bytes=")
             .ok_or(RangeError::Invalid)?;
-        let mut out = Vec::new();
-        let mut saw_spec = false;
+        let mut out: Vec<(usize, usize)> = Vec::new();
+        let mut no_overlap = false;
         for part in spec.split(',') {
             let part = part.trim();
+            // Go `parseRange` 跳过空段（`bytes=0-1,` / `bytes=,` 都合法）。
             if part.is_empty() {
-                return Err(RangeError::Invalid);
+                continue;
             }
-            saw_spec = true;
             let Some((a, b)) = part.split_once('-') else {
                 return Err(RangeError::Invalid);
             };
-            if b.contains('-') {
-                return Err(RangeError::Invalid);
-            }
             let (a, b) = (a.trim(), b.trim());
             if a.is_empty() {
-                let suffix: usize = b.parse().map_err(|_| RangeError::Invalid)?;
-                if suffix == 0 || len == 0 {
-                    continue;
+                if b.is_empty() || b.starts_with('-') {
+                    return Err(RangeError::Invalid);
                 }
-                out.push((len.saturating_sub(suffix), len - 1));
+                let suffix: usize = b.parse().map_err(|_| RangeError::Invalid)?;
+                let take = suffix.min(size);
+                out.push((size - take, take));
             } else {
                 let start: usize = a.parse().map_err(|_| RangeError::Invalid)?;
-                if b.is_empty() {
-                    if start >= len {
-                        continue;
-                    }
-                    out.push((start, len - 1));
+                if start >= size {
+                    no_overlap = true;
+                    continue;
+                }
+                let length = if b.is_empty() {
+                    size - start
                 } else {
                     let end: usize = b.parse().map_err(|_| RangeError::Invalid)?;
                     if end < start {
                         return Err(RangeError::Invalid);
                     }
-                    if start >= len {
-                        continue;
-                    }
-                    out.push((start, end.min(len - 1)));
-                }
+                    end.min(size - 1) - start + 1
+                };
+                out.push((start, length));
             }
         }
-        if !saw_spec || out.is_empty() {
+        if out.is_empty() && no_overlap {
             return Err(RangeError::NoOverlap);
         }
         Ok(out)
@@ -2423,7 +2752,8 @@ pub(crate) mod static_file {
         boundary: &str,
     ) -> Vec<u8> {
         let mut out = Vec::new();
-        for &(start, end) in ranges {
+        for &(start, length) in ranges {
+            let end = start as isize + length as isize - 1;
             out.extend_from_slice(
                 format!(
                     "--{boundary}\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Type: {ctype}\r\n\r\n",
@@ -2431,7 +2761,7 @@ pub(crate) mod static_file {
                 )
                 .as_bytes(),
             );
-            out.extend_from_slice(&data[start..=end]);
+            out.extend_from_slice(&data[start..start + length]);
             out.extend_from_slice(b"\r\n");
         }
         out.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
@@ -2590,7 +2920,7 @@ pub(crate) mod static_file {
     }
 
     /// 标准 IMF-fixdate，例如 `Fri, 18 Dec 2026 19:34:56 GMT`。
-    fn format_http_date(t: SystemTime) -> String {
+    pub(crate) fn format_http_date(t: SystemTime) -> String {
         const WD: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
         const MO: [&str; 12] = [
             "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
@@ -3182,8 +3512,9 @@ mod tests {
                 "{target}"
             );
         }
-        // percent-decoded 文件名正常命中。
-        assert_eq!(get("/static/%41.txt").status, 200);
+        // percent-decoded 文件名正常命中。用 `%61`（小写 a）：在大小写敏感的
+        // Linux 上 `%41` 是 `A.txt`，而测试站点只有 `a.txt`。
+        assert_eq!(get("/static/%61.txt").status, 200);
 
         // 官方直接拼 `/{stripPrefix}/`：带前导斜杠的配置值得到 `//static/`。
         let r = static_file::resolve(
@@ -3538,7 +3869,7 @@ mod tests {
             assert_eq!(r.body, b"invalid range\n", "{bad}");
         }
         // 全部越界 -> overlap（带 Content-Range bytes */6）。
-        for bad in ["bytes=99-", "bytes=6-10,20-30", "bytes=-0"] {
+        for bad in ["bytes=99-", "bytes=6-10,20-30"] {
             let r = static_get(dir.path(), "/static/a.txt", |m| m.range = Some(bad));
             assert_eq!(r.status, 416, "{bad}");
             assert_eq!(
@@ -3547,6 +3878,78 @@ mod tests {
                 "{bad}"
             );
             assert_eq!(r.body, b"invalid range: failed to overlap\n", "{bad}");
+        }
+
+        // Go 的边界语义（official v0.72.1 逐项实测）：
+        // `-0` 是合法零长度 206；空段被跳过；空 range 列表 / 多段总长超文件
+        // 都退化为整体 200；空文件 + 越界 range 也回 200。
+        let r = static_get(dir.path(), "/static/a.txt", |m| m.range = Some("bytes=-0"));
+        assert_eq!(r.status, 206);
+        assert_eq!(reply_header(&r, "content-range"), Some("bytes 6-5/6"));
+        assert!(r.body.is_empty());
+
+        for (ok, want) in [
+            ("bytes=0-1,", 206),
+            ("bytes=,", 200),
+            ("bytes=0-1,,4-5", 206),
+        ] {
+            let r = static_get(dir.path(), "/static/a.txt", |m| m.range = Some(ok));
+            assert_eq!(r.status, want, "{ok}");
+            if want == 200 {
+                assert_eq!(r.body, b"root-a", "{ok}");
+            }
+        }
+        let r = static_get(dir.path(), "/static/a.txt", |m| {
+            m.range = Some("bytes=0-5,0-5")
+        });
+        assert_eq!(r.status, 200, "sumRangesSize > size -> 忽略 Range");
+        assert_eq!(r.body, b"root-a");
+        assert_eq!(reply_header(&r, "content-range"), None);
+
+        std::fs::write(dir.path().join("empty.txt"), b"").unwrap();
+        for rng in ["bytes=0-1", "bytes=99-"] {
+            let r = static_get(dir.path(), "/static/empty.txt", |m| m.range = Some(rng));
+            assert_eq!(r.status, 200, "空文件 Ignore range：{rng}");
+            assert!(r.body.is_empty());
+            assert_eq!(reply_header(&r, "content-range"), None);
+        }
+
+        // If-Match / If-None-Match 的 `*` 是列表 token，可出现在任意位置。
+        for im in ["*, \"abc\"", "\"abc\", *", "*abc"] {
+            let r = static_get(dir.path(), "/static/a.txt", |m| m.if_match = Some(im));
+            assert_eq!(r.status, 200, "If-Match {im}");
+        }
+        for inm in ["*, \"abc\"", "\"abc\", *", "*abc"] {
+            let r = static_get(dir.path(), "/static/a.txt", |m| m.if_none_match = Some(inm));
+            assert_eq!(r.status, 304, "If-None-Match {inm}");
+        }
+
+        // 目录无 index 时官方只做 If-Modified-Since（其它前置条件忽略）；
+        // 命中 304 没有 Last-Modified / Content-Type / Content-Length。
+        let dir_r = static_get(dir.path(), "/static/listing/", |m| {
+            m.if_modified_since = Some("Fri, 18 Dec 2099 19:34:56 GMT")
+        });
+        assert_eq!(dir_r.status, 304);
+        assert_eq!(reply_header(&dir_r, "last-modified"), None);
+        assert!(dir_r.content_type.is_none());
+        assert!(dir_r.body.is_empty());
+        let dir_r = static_get(dir.path(), "/static/listing/", |m| {
+            m.if_none_match = Some("*")
+        });
+        assert_eq!(dir_r.status, 200, "目录列表忽略 If-None-Match");
+        let dir_r = static_get(dir.path(), "/static/listing/", |m| {
+            m.if_match = Some("\"nope\"")
+        });
+        assert_eq!(dir_r.status, 200, "目录列表忽略 If-Match");
+
+        // 静态文件服务也接受任意合法 scheme 的绝对形式（Go URL.Path）。
+        for abs in [
+            "ftp://evil.example/static/a.txt",
+            "HTTP://evil.example/static/a.txt",
+        ] {
+            let r = static_get(dir.path(), abs, |_| {});
+            assert_eq!(r.status, 200, "absolute form {abs}");
+            assert_eq!(r.body, b"root-a");
         }
 
         // 多段 + gzip：CE=gzip，CL=未压缩 multipart 长度（344），body 为压缩流。
@@ -6236,5 +6639,395 @@ enableHTTP2 = false
             "官方 CONNECT 拨号失败回 400 + CL0"
         );
         wait_serve(serve).await.expect("CONNECT 400 应收尾成功");
+    }
+    /// Round 30：Go `http_proxy` 接受任意 scheme 的绝对 URI，交由
+    /// `DefaultTransport` 判定；不支持的 scheme 是 500 文本而不是断连。
+    #[test]
+    fn proxy_target_任意_scheme_解析() {
+        let t = super::http_proxy::parse_proxy_target("https://user:pw@Example.COM:8443/a?x=1#f");
+        assert_eq!(t.scheme, "https");
+        assert_eq!(t.authority, "Example.COM:8443");
+        assert_eq!(t.origin, "/a?x=1");
+
+        let t = super::http_proxy::parse_proxy_target("HTTP://example.com");
+        assert_eq!(
+            (t.scheme.as_str(), t.authority.as_str(), t.origin.as_str()),
+            ("http", "example.com", "/")
+        );
+        let t = super::http_proxy::parse_proxy_target("http://example.com?x=1");
+        assert_eq!((t.scheme.as_str(), t.origin.as_str()), ("http", "/?x=1"));
+        let t = super::http_proxy::parse_proxy_target("ftp://evil.example/x");
+        assert_eq!(
+            (t.scheme.as_str(), t.authority.as_str(), t.origin.as_str()),
+            ("ftp", "evil.example", "/x")
+        );
+        let t = super::http_proxy::parse_proxy_target("mailto:foo@example.com");
+        assert_eq!((t.scheme.as_str(), t.authority.as_str()), ("mailto", ""));
+        let t = super::http_proxy::parse_proxy_target("//example.com/x");
+        assert_eq!(
+            (t.scheme.as_str(), t.authority.as_str(), t.origin.as_str()),
+            ("", "example.com", "/x")
+        );
+        let t = super::http_proxy::parse_proxy_target("/echo");
+        assert_eq!(
+            (t.scheme.as_str(), t.authority.as_str(), t.origin.as_str()),
+            ("", "", "/echo")
+        );
+        let t = super::http_proxy::parse_proxy_target("http:///echo");
+        assert_eq!(
+            (t.scheme.as_str(), t.authority.as_str(), t.origin.as_str()),
+            ("http", "", "/echo")
+        );
+    }
+
+    #[tokio::test]
+    async fn http_proxy_任意scheme_options星号_与无host错误() {
+        use tokio::io::AsyncWriteExt;
+
+        let cfg = proxy("http_proxy");
+        for (target, body) in [
+            (
+                "ftp://127.0.0.1:18004/echo",
+                "unsupported protocol scheme \"ftp\"\n",
+            ),
+            (
+                "ws://127.0.0.1:18004/echo",
+                "unsupported protocol scheme \"ws\"\n",
+            ),
+            (
+                "wss://127.0.0.1:18004/echo",
+                "unsupported protocol scheme \"wss\"\n",
+            ),
+            (
+                "mailto:foo@example.com",
+                "unsupported protocol scheme \"mailto\"\n",
+            ),
+            ("/echo", "unsupported protocol scheme \"\"\n"),
+            ("http:///echo", "http: no Host in request URL\n"),
+        ] {
+            let (mut peer, serve) = spawn_plugin(&cfg, Vec::new());
+            peer.write_all(
+                format!("GET {target} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").as_bytes(),
+            )
+            .await
+            .unwrap();
+            let resp = read_to_end_guarded(&mut peer).await;
+            let text = String::from_utf8_lossy(&resp).to_string();
+            let (head, got_body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+            assert!(
+                head.starts_with("HTTP/1.1 500 Internal Server Error"),
+                "{target}: {text}"
+            );
+            assert_eq!(got_body, body, "{target}: {text}");
+            drop(peer);
+            wait_serve(serve).await.expect("500 错误应正常收尾");
+        }
+
+        // Go http.Server 在 Auth 之前自己处理 OPTIONS *：即使配了认证也 200。
+        let mut auth = proxy("http_proxy");
+        auth.plugin_user = "u".into();
+        auth.plugin_passwd = "p".into();
+        let (mut peer, serve) = spawn_plugin(&auth, Vec::new());
+        peer.write_all(b"OPTIONS * HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let resp = read_to_end_guarded(&mut peer).await;
+        let text = String::from_utf8_lossy(&resp).to_string();
+        assert!(
+            text.starts_with("HTTP/1.1 200 OK\r\n") && text.contains("Content-Length: 0"),
+            "OPTIONS * 应被 server 直接 200：{text}"
+        );
+        drop(peer);
+        wait_serve(serve).await.expect("OPTIONS * 应收尾成功");
+
+        // 大写 HTTP / 无 path / query-only 都按 Go URL 语义转发。
+        for (target_fmt, want_url) in [
+            ("HTTP://127.0.0.1:{port}/echo", "/echo"),
+            ("http://127.0.0.1:{port}", "/"),
+            ("http://127.0.0.1:{port}?x=1", "/?x=1"),
+        ] {
+            let reply = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK";
+            let (port, got) = spawn_recording_http_target(reply).await;
+            let (mut peer, serve) = spawn_plugin(&cfg, Vec::new());
+            peer.write_all(
+                format!(
+                    "GET {} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+                    target_fmt.replace("{port}", &port.to_string())
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+            let resp = read_to_end_guarded(&mut peer).await;
+            assert!(
+                String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 200 OK\r\n"),
+                "{target_fmt}: {}",
+                String::from_utf8_lossy(&resp)
+            );
+            drop(peer);
+            wait_serve(serve).await.expect("转发应收尾成功");
+            let raw = tokio::time::timeout(IO_GUARD, got)
+                .await
+                .expect("等待上游记录超时")
+                .expect("上游记录通道关闭");
+            let (head, _) = split_http_message(&raw);
+            assert_eq!(
+                head.lines().next(),
+                Some(format!("GET {want_url} HTTP/1.1").as_str()),
+                "{target_fmt}: {head}"
+            );
+            assert_eq!(
+                header_values(&head, "host"),
+                vec![format!("127.0.0.1:{port}")],
+                "{target_fmt}: {head}"
+            );
+        }
+    }
+    /// Round 30 F2：自动 gzip 只对真实有正文的响应解压。合法 CL0 / 204 / 304
+    /// 必须保留 CE（以及 200 的 CL0），不能拿空 body 去喂 gzip 解码器。
+    #[tokio::test]
+    async fn http_proxy_gzip_cl0_与_no_body_保留_content_encoding() {
+        use tokio::io::AsyncWriteExt;
+
+        let cases: [(&str, &[u8], bool); 3] = [
+            (
+                "200 CL0",
+                b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                true,
+            ),
+            (
+                "204",
+                b"HTTP/1.1 204 No Content\r\nContent-Encoding: gzip\r\nConnection: close\r\n\r\n",
+                false,
+            ),
+            (
+                "304",
+                b"HTTP/1.1 304 Not Modified\r\nContent-Encoding: gzip\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                false,
+            ),
+        ];
+        for (name, response, keep_cl0) in cases {
+            let (port, got) = spawn_recording_http_target(response).await;
+            let (mut peer, serve) = spawn_plugin(&proxy("http_proxy"), Vec::new());
+            peer.write_all(
+                format!(
+                    "GET http://127.0.0.1:{port}/x HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+            let resp = read_to_end_guarded(&mut peer).await;
+            let text = String::from_utf8_lossy(&resp).to_string();
+            let low = text.to_ascii_lowercase();
+            assert!(
+                low.contains("content-encoding: gzip"),
+                "{name}: CE 应保留：{text}"
+            );
+            if keep_cl0 {
+                assert!(low.contains("content-length: 0"), "{name}: {text}");
+            }
+            assert!(text.ends_with("\r\n\r\n"), "{name}: 不应有正文：{text}");
+            drop(peer);
+            wait_serve(serve).await.expect("F2 代理应收尾成功");
+            let raw = tokio::time::timeout(IO_GUARD, got)
+                .await
+                .expect("等待上游记录超时")
+                .expect("上游记录通道关闭");
+            let (head, _) = split_http_message(&raw);
+            assert!(
+                head.to_ascii_lowercase().contains("accept-encoding: gzip"),
+                "{name}: 上游应看到 AE gzip：{head}"
+            );
+        }
+    }
+
+    /// Round 30 F3：无 CL 的 chunked 响应不是读完整个 body 才回客户端。
+    /// 首个 chunk 达到 ~2KiB 后立即以 chunked 流向访客；上游在 EOF 前等待时，
+    /// 客户端应已能读到首块（旧实现对 300ms 后才结束的上游必然超过 1.5s 超时）。
+    #[tokio::test]
+    async fn http_proxy_初始2k后_chunked流式转发不等待eof() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let upstream = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let mut req = Vec::new();
+            loop {
+                let n = s.read(&mut buf).await.unwrap();
+                assert!(n > 0, "客户端未发完整请求头");
+                req.extend_from_slice(&buf[..n]);
+                if req.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            s.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            let first = vec![b'a'; 3000];
+            let line = format!("{:x}\r\n", first.len());
+            s.write_all(line.as_bytes()).await.unwrap();
+            s.write_all(&first).await.unwrap();
+            s.write_all(b"\r\n").await.unwrap();
+            s.flush().await.unwrap();
+            // 上游在发送首块后等待客户端确认已收到；收到信号前不 EOF。
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(3), release_rx).await;
+            s.write_all(b"4\r\ntail\r\n0\r\n\r\n").await.unwrap();
+            s.flush().await.unwrap();
+        });
+        let (mut peer, serve) = spawn_plugin(&proxy("http_proxy"), Vec::new());
+        peer.write_all(
+            format!("GET http://{addr}/sse HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+                .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let mut got = Vec::new();
+        let needle = vec![b'a'; 2048];
+        let mut buf = [0u8; 1024];
+        while !got.windows(2048).any(|w| w == needle.as_slice()) {
+            let n =
+                tokio::time::timeout(std::time::Duration::from_millis(1500), peer.read(&mut buf))
+                    .await
+                    .expect("首个 2KiB 块应在上游 EOF 前到达（仍是整体缓冲？）")
+                    .unwrap();
+            assert!(n > 0, "EOF 前未收到首块，got={}", got.len());
+            got.extend_from_slice(&buf[..n]);
+        }
+        let head_text = String::from_utf8_lossy(&got).to_ascii_lowercase();
+        assert!(
+            head_text.contains("transfer-encoding: chunked")
+                && !head_text.contains("content-length:"),
+            "超过初始缓冲后应改 chunked 流式（不是整包 CL）：{head_text}"
+        );
+        // 通知上游结束；剩余 tail 继续流式读出。
+        release_tx.send(()).unwrap();
+        let mut rest = Vec::new();
+        let mut b = [0u8; 1024];
+        loop {
+            let n = tokio::time::timeout(IO_GUARD, peer.read(&mut b))
+                .await
+                .expect("读 tail 超时")
+                .unwrap();
+            if n == 0 {
+                break;
+            }
+            rest.extend_from_slice(&b[..n]);
+        }
+        let all_text = String::from_utf8_lossy(&rest).to_string();
+        assert!(
+            all_text.contains("tail") || all_text.contains("0\r\n\r\n"),
+            "{all_text}"
+        );
+        wait_serve(serve).await.expect("流式代理应收尾成功");
+        upstream.await.expect("上游任务");
+    }
+
+    /// Round 30 F3：已知 CL 的自动 gzip 响应也必须流式解压，不能等完整压缩
+    /// 流到齐。用两个 gzip member 模拟上游分段发送；首 member 解出 >2KiB 后
+    /// 客户端应在上游 EOF 前收到解密数据（chunked），随后再收第二段。
+    #[tokio::test]
+    async fn http_proxy_已知cl_gzip_流式解压不等待eof() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let part1 = static_file::gzip_compress(&vec![b'a'; 8192]);
+        let part2 = static_file::gzip_compress(&vec![b'b'; 8192]);
+        let total = part1.len() + part2.len();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let upstream = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let mut req = Vec::new();
+            loop {
+                let n = s.read(&mut buf).await.unwrap();
+                assert!(n > 0);
+                req.extend_from_slice(&buf[..n]);
+                if req.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Encoding: gzip\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n"
+            );
+            s.write_all(head.as_bytes()).await.unwrap();
+            s.write_all(&part1).await.unwrap();
+            s.flush().await.unwrap();
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(3), release_rx).await;
+            s.write_all(&part2).await.unwrap();
+            s.flush().await.unwrap();
+        });
+        let (mut peer, serve) = spawn_plugin(&proxy("http_proxy"), Vec::new());
+        peer.write_all(
+            format!("GET http://{addr}/gz HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+                .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let mut got = Vec::new();
+        let needle = vec![b'a'; 2048];
+        let mut buf = [0u8; 1024];
+        while !got.windows(2048).any(|w| w == needle.as_slice()) {
+            let n =
+                tokio::time::timeout(std::time::Duration::from_millis(1500), peer.read(&mut buf))
+                    .await
+                    .expect("首段 gzip 解压数据应在上游 EOF 前到达（仍整体缓冲？）")
+                    .unwrap();
+            assert!(n > 0, "EOF 前未收到解密数据，got={}", got.len());
+            got.extend_from_slice(&buf[..n]);
+        }
+        let low = String::from_utf8_lossy(&got).to_ascii_lowercase();
+        assert!(
+            low.contains("transfer-encoding: chunked")
+                && !low.contains("content-encoding:")
+                && !low.contains("content-length:"),
+            "解压后 >2KiB 应 chunked 流式且删 CE/CL：{}",
+            String::from_utf8_lossy(&got)
+        );
+        release_tx.send(()).unwrap();
+        let mut rest = Vec::new();
+        let mut b = [0u8; 1024];
+        loop {
+            let n = tokio::time::timeout(IO_GUARD, peer.read(&mut b))
+                .await
+                .expect("读第二段超时")
+                .unwrap();
+            if n == 0 {
+                break;
+            }
+            rest.extend_from_slice(&b[..n]);
+        }
+        let tail = String::from_utf8_lossy(&rest);
+        assert!(tail.contains("bbbb"), "第二段 gzip member 应解出 b：{tail}");
+        assert!(tail.contains("0\r\n\r\n"), "chunked 终止块：{tail}");
+        wait_serve(serve).await.expect("gzip 流式代理应收尾成功");
+        upstream.await.expect("上游任务");
+    }
+
+    #[test]
+    fn socks5_connect错误映射_network_unreachable为0x03() {
+        let n = anyhow::Error::new(std::io::Error::new(
+            std::io::ErrorKind::NetworkUnreachable,
+            "net",
+        ));
+        assert_eq!(super::socks5::socks5_connect_error_reply(&n), 0x03);
+        let h = anyhow::Error::new(std::io::Error::new(
+            std::io::ErrorKind::HostUnreachable,
+            "host",
+        ));
+        assert_eq!(super::socks5::socks5_connect_error_reply(&h), 0x04);
+        let r = anyhow::Error::new(std::io::Error::new(
+            std::io::ErrorKind::ConnectionRefused,
+            "refused",
+        ));
+        assert_eq!(super::socks5::socks5_connect_error_reply(&r), 0x05);
+        let t = anyhow::Error::new(std::io::Error::new(std::io::ErrorKind::TimedOut, "timeout"));
+        assert_eq!(super::socks5::socks5_connect_error_reply(&t), 0x06);
     }
 }

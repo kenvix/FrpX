@@ -811,13 +811,14 @@ async fn dispatch_main_conn_with_timeout(
         None
     };
     if let Some(h) = muxed {
+        let local_addr = stream.local_addr().ok();
         let stream = PrefixedStream::new(head, stream);
         let table = h.table.clone();
         let port = h.port;
         let opts = h.opts.clone();
         let shutdown = registry.shutdown();
         let fut = async move {
-            crate::vhost::serve_conn(stream, peer, table, port, opts, registry).await
+            crate::vhost::serve_conn(stream, peer, table, port, opts, registry, local_addr).await
         };
         // 复用主端口的 vhost 连接也要纳入优雅关闭：挂到协调器下，宽限期到
         // 可被 abort（关闭用户 socket），而不是随主 accept 循环退出被直接丢掉。
@@ -831,8 +832,9 @@ async fn dispatch_main_conn_with_timeout(
     }
     // 其余流量（frp 明文 / 自定义 TLS 首字节 0x17 / 升级请求）回到原入口；
     // 已读走的前缀必须原样回放。
+    let local_addr = stream.local_addr().ok();
     let stream = PrefixedStream::new(head, stream);
-    handle_conn(stream, peer, cfg, registry).await
+    handle_conn(stream, peer, cfg, registry, local_addr).await
 }
 
 /// 配置里**实际启用**的 vhost 端口：`None` / 显式 `0` 都视为不启用
@@ -1624,7 +1626,9 @@ where
                                 };
                                 // KCP 本身不加密（TLS 已由上面按需套上），
                                 // 之后按 tcp_mux 走 yamux / frp 探测。
-                                if let Err(e) = handle_stream(stream, peer, cfg, registry).await {
+                                if let Err(e) =
+                                    handle_stream(stream, peer, cfg, registry, None).await
+                                {
                                     debug!(%peer, "KCP 会话结束：{e:#}");
                                 }
                             });
@@ -1816,11 +1820,12 @@ where
                     let cfg = cfg.clone();
                     let registry = registry.clone();
                     let mux = mux.clone();
+                    let local_addr = stream.local_addr().ok();
                     tokio::spawn(async move {
                         let result = if mux.is_enabled() {
                             dispatch_main_conn(stream, peer, cfg, registry, mux).await
                         } else {
-                            handle_conn(stream, peer, cfg, registry).await
+                            handle_conn(stream, peer, cfg, registry, local_addr).await
                         };
                         if let Err(e) = result {
                         // **限流这条 WARN**。

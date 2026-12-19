@@ -1244,6 +1244,22 @@ pub fn decode_udp_binary(body: &[u8]) -> Result<UdpPacket, crate::error::Error> 
     Ok(pkt)
 }
 
+/// 解码 v2 帧里的二进制 UDP 报文，并按官方 `DecodeUDPPacketBinary` 的口径
+/// 校验 `2 + body_len <= MAX_FRAME_PAYLOAD`（2 是帧载荷开头的类型号）。
+///
+/// v1 私有 `udp_binary` 扩展没有 v2 帧上限，仍使用 [`decode_udp_binary`]。
+pub fn decode_udp_binary_v2(body: &[u8]) -> Result<UdpPacket, crate::error::Error> {
+    use crate::error::Error;
+    let frame_len = 2 + body.len();
+    let max = crate::frp::wire::MAX_FRAME_PAYLOAD;
+    if frame_len > max {
+        return Err(Error::Protocol(format!(
+            "v2 帧负载 {frame_len} 字节超过上限 {max}"
+        )));
+    }
+    decode_udp_binary(body)
+}
+
 fn put_udp_addr(out: &mut Vec<u8>, addr: &UdpAddr) -> Result<(), crate::error::Error> {
     use crate::error::Error;
     let ip: std::net::IpAddr = addr
@@ -1326,7 +1342,17 @@ fn take_udp_addr(body: &[u8], i: &mut usize) -> Result<UdpAddr, crate::error::Er
     if body.len() - *i < zone_len {
         return Err(Error::Protocol("zone 被截断".into()));
     }
-    let zone = String::from_utf8_lossy(&body[*i..*i + zone_len]).to_string();
+    // 与官方 `readBinaryUDPAddr` 的校验对齐：
+    // * IPv4 不允许带 zone（`IPv4 zone is forbidden`）；
+    // * zone 必须是合法 UTF-8，不能像旧实现那样 `from_utf8_lossy` 静默替换。
+    //   否则 NFRP 会接受官方解码器必拒的报文，并在回程重编码时表现分叉。
+    if family == 4 && zone_len != 0 {
+        return Err(Error::Protocol("IPv4 不允许带 zone".into()));
+    }
+    let zone_bytes = &body[*i..*i + zone_len];
+    let zone = std::str::from_utf8(zone_bytes)
+        .map_err(|_| Error::Protocol("zone 不是合法 UTF-8".to_string()))?
+        .to_string();
     *i += zone_len;
     let ip = if family == 4 {
         std::net::IpAddr::V4(std::net::Ipv4Addr::new(
@@ -2319,6 +2345,47 @@ mod tests {
             encode_udp_binary(&decoded).unwrap()[..9],
             [0x02, 4, 203, 0, 113, 7, 0, 53, 0]
         );
+    }
+
+    /// 官方 `DecodeUDPPacketBinary` 的畸形输入用例：
+    /// family 4 带 zone、zone 非 UTF-8、v2 帧超过 65,536 字节都必须拒绝。
+    /// 旧实现 `from_utf8_lossy` + 不查 IPv4 zone，会接受前两种官方必拒的报文。
+    #[test]
+    fn udp_binary_decode_拒绝官方判非法的地址与超限帧() {
+        let bad_ipv4_zone = [2u8, 4, 203, 0, 113, 9, 0, 53, 1, b'z', 0, 0];
+        let err = decode_udp_binary(&bad_ipv4_zone).expect_err("IPv4 + zone 必须拒绝");
+        assert!(err.to_string().contains("IPv4"), "{err}");
+
+        let mut bad_utf8 = vec![2u8, 6];
+        bad_utf8.extend_from_slice(&[0u8; 16]);
+        bad_utf8.extend_from_slice(&[0, 53, 1, 0xff, 0, 0]);
+        let err = decode_udp_binary(&bad_utf8).expect_err("非法 UTF-8 zone 必须拒绝");
+        assert!(err.to_string().contains("UTF-8"), "{err}");
+
+        // v2 帧 = 2 字节类型号 + body。最坏形态（两个 255 字节 zone 的 IPv6
+        // 地址 + 65,507 B 载荷）body 正好 66,060 B，v1 `udp_large` 可承载，
+        // 但 2 + 66,060 > 65,536，v2 必须拒绝（与官方 Encode/Decode 一致）。
+        let worst = UdpPacket {
+            content: Some(vec![0u8; MAX_UDP_PAYLOAD_SIZE]),
+            local_addr: Some(UdpAddr {
+                ip: "2001:db8::1".into(),
+                port: 1,
+                zone: "l".repeat(255),
+            }),
+            remote_addr: Some(UdpAddr {
+                ip: "2001:db8::2".into(),
+                port: 65535,
+                zone: "r".repeat(255),
+            }),
+        };
+        let body = encode_udp_binary(&worst).unwrap();
+        assert_eq!(body.len(), 66_060);
+        assert!(
+            decode_udp_binary(&body).is_ok(),
+            "v1 扩展应能解 66,060 B body"
+        );
+        let err = decode_udp_binary_v2(&body).expect_err("v2 帧超过 65,536 必须拒绝");
+        assert!(err.to_string().contains("超过上限"), "{err}");
     }
 
     /// `key()` 与 `to_socket()` 对 mapped 地址的归一：mapped 与纯 V4 是同一个

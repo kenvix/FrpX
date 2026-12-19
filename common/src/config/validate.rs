@@ -518,7 +518,7 @@ fn reject_bad_plugin_options(p: &ProxyConfig) -> Result<()> {
 /// `unknown proxy type` / `unknown plugin type`）。因此它在 [`parse_client`] 里
 /// 必须跑在 `enabled = false` **过滤之前** —— 官方同样如此：解码先于
 /// `FilterClientConfigurers`，`enabled = false` 不能把未知类型变成合法。
-fn reject_decoded_proxy(p: &ProxyConfig) -> Result<()> {
+fn reject_unsupported_proxy_type(p: &ProxyConfig) -> Result<()> {
     if !SUPPORTED_PROXY_TYPES.contains(&p.proxy_type.as_str()) {
         return Err(crate::error::Error::Protocol(format!(
             "代理 [{}] 的类型 {:?} 不受支持（NFrp 实现了 {}）",
@@ -527,6 +527,11 @@ fn reject_decoded_proxy(p: &ProxyConfig) -> Result<()> {
             SUPPORTED_PROXY_TYPES.join(" / ")
         )));
     }
+    Ok(())
+}
+
+fn reject_decoded_proxy(p: &ProxyConfig) -> Result<()> {
+    reject_unsupported_proxy_type(p)?;
     reject_unimplemented_plugin(p)
 }
 
@@ -698,7 +703,17 @@ pub(super) fn reject_duplicate_names(cfg: &ClientConfig) -> Result<()> {
 /// 解析路径的**解码类**检查（未知代理 / 访客 / 插件类型）。
 pub(super) fn reject_unimplemented_types(cfg: &ClientConfig) -> Result<()> {
     for p in &cfg.proxies {
-        reject_decoded_proxy(p)?;
+        if cfg.legacy_format {
+            // 官方 legacy 转换（`Convert_ProxyConf_To_v1_Base`）只把 `plugin`
+            // 原样写进 `Plugin.Type`，解码阶段**不查插件表**：未知名称的配置
+            // 能过 `verify`，到运行期 `plugin.Create` 才报
+            // `plugin [x] is not registered`（实测 v0.72.1）。
+            // TOML/JSON/YAML 路径官方 `DecodeClientPluginOptions` 在解码期就报
+            // `unknown plugin type`，所以那条路径继续 reject。
+            reject_unsupported_proxy_type(p)?;
+        } else {
+            reject_decoded_proxy(p)?;
+        }
     }
     for v in &cfg.visitors {
         if !SUPPORTED_VISITOR_TYPES.contains(&v.visitor_type.as_str()) {
@@ -1335,6 +1350,14 @@ pub fn validate_virtual_net_preflight(cfg: &ClientConfig) -> Result<()> {
     cfg.virtual_net
         .validate()
         .map_err(|e| crate::error::Error::Protocol(format!("virtualNet 配置有误：{e:#}")))?;
+    // 官方 legacy（INI）转换只把 `plugin = virtual_net` 原样放进 `Plugin.Type`，
+    // 官方 `verify` 并不要求同时配置 virtualNet 运行时（实测 v0.72.1 rc0）。
+    // NFRP 的 native 运行时预检只在现代 TOML/JSON/YAML 路径强制；legacy 配置
+    // 放行（与官方 verify 同口径），运行期没有 native runtime 时走 `work_conn`
+    // 的明确报错路径，而不是静默成功。
+    if cfg.legacy_format {
+        return Ok(());
+    }
     let plugin_proxies: Vec<&str> = cfg
         .proxies
         .iter()

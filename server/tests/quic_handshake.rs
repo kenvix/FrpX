@@ -67,11 +67,16 @@ impl ServerCertVerifier for StallVerifier {
         _now: UnixTime,
     ) -> Result<ServerCertVerified, rustls::Error> {
         self.entered.store(true, Ordering::SeqCst);
-        let (lock, cv) = &*self.release;
-        let mut released = lock.lock().unwrap();
-        while !*released {
-            released = cv.wait(released).unwrap();
-        }
+        // 这是同步阻塞回调：不 `block_in_place` 时在多线程 runtime 的 worker 上
+        // 空等 Condvar 会占住 worker；Linux 上其余 worker 可能已退化到 condvar
+        // 休眠而没人再驱动 timer/wheel，导致本用例 5ms 的轮询 sleep 永不唤醒。
+        tokio::task::block_in_place(|| {
+            let (lock, cv) = &*self.release;
+            let mut released = lock.lock().unwrap();
+            while !*released {
+                released = cv.wait(released).unwrap();
+            }
+        });
         Ok(ServerCertVerified::assertion())
     }
 

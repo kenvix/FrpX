@@ -610,6 +610,11 @@ impl Bridge {
             // 不再是 HTTP 了，后面只需双向对拷。
             let switched = upgrading && resp.start_token(1) == Some("101");
             let gzip_ce = auto_gzip
+                && !switched
+                && !response_no_body
+                // 与 Go Transport `hasBody := method != HEAD && ContentLength != 0`
+                // 对齐：CL0 / 204 / 304 不解压、保留 CE/CL（空 gzip 流会解码失败）。
+                && response_len != Some(0)
                 && resp
                     .get("content-encoding")
                     .is_some_and(|v| v.trim().eq_ignore_ascii_case("gzip"));
@@ -1116,7 +1121,13 @@ impl Bridge {
         // chunked 线格式原样塞进 DATA 帧。
         let response_is_chunked = is_chunked(&resp);
         let response_no_body = has_no_body(&resp);
+        let response_len = body_length(&resp);
         let gzip_ce = auto_gzip
+            && !switched
+            && !response_no_body
+            // Go Transport 的 `hasBody := method != HEAD && ContentLength != 0`：
+            // CL0 / 204 / 304 保留 CE/CL，不尝试解码空 gzip。
+            && response_len != Some(0)
             && resp
                 .get("content-encoding")
                 .is_some_and(|v| v.trim().eq_ignore_ascii_case("gzip"));
@@ -1126,7 +1137,7 @@ impl Bridge {
             H2ResponseBody::None
         } else if response_is_chunked {
             H2ResponseBody::Chunked
-        } else if let Some(n) = body_length(&resp) {
+        } else if let Some(n) = response_len {
             if n == 0 {
                 H2ResponseBody::None
             } else {
@@ -1852,7 +1863,7 @@ fn effective_request_host(req: &HeadParts) -> &str {
 /// 绝对形式的请求目标 → 原始形式（`http://h/p?q` → `/p?q`）。
 ///
 /// 不是绝对形式就返回 `None`（绝大多数情况）。
-fn origin_form(target: &str) -> Option<String> {
+pub(crate) fn origin_form(target: &str) -> Option<String> {
     let (_scheme, rest) = split_absolute_target(target)?;
     match rest.find(['/', '?', '#']) {
         Some(i) if rest.as_bytes()[i] == b'/' => {
@@ -5117,6 +5128,99 @@ mod tests {
         close_h2_client(send, conn, task).await;
     }
 
+    /// Round 30 F2：桥接自动 gzip 只在有正文时解码。CL0 / 204 / 304 必须
+    /// 保留 CE（200 还保留 CL0），不能让空 gzip 流把响应变成 0 字节/错误。
+    #[tokio::test]
+    async fn h1_自动gzip_cl0_与_no_body_保留_ce() {
+        let cases: [(&str, &'static [u8], bool); 3] = [
+            (
+                "200 cl0",
+                b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                true,
+            ),
+            (
+                "204",
+                b"HTTP/1.1 204 No Content\r\nContent-Encoding: gzip\r\nConnection: close\r\n\r\n",
+                false,
+            ),
+            (
+                "304",
+                b"HTTP/1.1 304 Not Modified\r\nContent-Encoding: gzip\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                false,
+            ),
+        ];
+        for (name, response, keep_cl0) in cases {
+            let (up, got) = fake_upstream(response).await;
+            let (out, r) = drive(
+                Bridge::http2http(cfg_to(up)).expect("Bridge::http2http"),
+                b"GET /x HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            )
+            .await;
+            r.expect("F2 桥接应收尾成功");
+            let text = String::from_utf8_lossy(&out).to_string();
+            let low = text.to_ascii_lowercase();
+            assert!(low.contains("content-encoding: gzip"), "{name}: {text}");
+            if keep_cl0 {
+                assert!(low.contains("content-length: 0"), "{name}: {text}");
+            }
+            assert!(text.ends_with("\r\n\r\n"), "{name}: 不应有正文：{text}");
+            let raw = got.await.expect("上游记录任务");
+            let head = String::from_utf8_lossy(&raw);
+            assert!(
+                head.to_ascii_lowercase().contains("accept-encoding: gzip"),
+                "{name}: {head}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn h2_自动gzip_cl0_与_no_body_保留_ce() {
+        for (name, response, want_status, keep_cl0) in [
+            (
+                "200 cl0",
+                b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".as_slice(),
+                200u16,
+                true,
+            ),
+            (
+                "304",
+                b"HTTP/1.1 304 Not Modified\r\nContent-Encoding: gzip\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".as_slice(),
+                304u16,
+                false,
+            ),
+        ] {
+            let reply: &'static [u8] = Box::leak(response.to_vec().into_boxed_slice());
+            let (up, got) = fake_upstream(reply).await;
+            let (cli, task) = spawn_bridge_serve(https_bridge(up, true));
+            let (send, conn, _) = spawn_h2_client(cli, "localhost", &[b"h2"]).await;
+            let mut send = send;
+            let r = h2_exchange(&mut send, "GET", "localhost", "/x", &[], None).await;
+            assert_eq!(r.status, want_status, "{name}");
+            assert_eq!(
+                r.headers.get("content-encoding").and_then(|v| v.to_str().ok()),
+                Some("gzip"),
+                "{name}: CE 应保留：{:?}",
+                r.headers
+            );
+            if keep_cl0 {
+                assert_eq!(
+                    r.headers.get("content-length").and_then(|v| v.to_str().ok()),
+                    Some("0"),
+                    "{name}: CL0 应保留：{:?}",
+                    r.headers
+                );
+            }
+            assert!(r.body.is_empty(), "{name}: 不应有正文");
+            let raw = got.await.expect("上游记录任务");
+            let head = String::from_utf8_lossy(&raw);
+            assert!(
+                head.to_ascii_lowercase()
+                    .contains("accept-encoding: gzip"),
+                "{name}: {head}"
+            );
+            close_h2_client(send, conn, task).await;
+        }
+    }
     // ---- 一个"永远不返回证书"的解析器，只为把 ServerConfig 造出来 ----
     #[derive(Debug)]
     struct NoCerts;

@@ -107,6 +107,9 @@ pub struct Options {
 pub struct Response {
     pub status: u16,
     pub body: Vec<u8>,
+    /// 响应头（名称统一转小写）。HTTP 插件用 `Location` 跟随重定向；
+    /// 其余调用方可以忽略。
+    pub headers: Vec<(String, String)>,
 }
 
 impl Response {
@@ -942,8 +945,24 @@ fn parse_response(raw: &[u8]) -> Result<Response> {
         } else {
             body_raw.to_vec()
         };
-        return Ok(Response { status, body });
+        let headers = response_headers(&head);
+        return Ok(Response {
+            status,
+            body,
+            headers,
+        });
     }
+}
+
+/// 把响应头块解析成小写键值对（重复头保留顺序，调用方按需取第一个）。
+fn response_headers(head: &str) -> Vec<(String, String)> {
+    head.lines()
+        .skip(1)
+        .filter_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            Some((k.trim().to_ascii_lowercase(), v.trim().to_string()))
+        })
+        .collect()
 }
 
 fn header(head: &str, name: &str) -> Option<String> {

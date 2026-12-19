@@ -297,7 +297,10 @@ pub struct ClientConfig {
     #[serde(default)]
     pub log_to: String,
 
-    /// 日志保留天数（对应 frp `log.maxDays`，默认 3；`<= 0` = 不清理）。
+    /// 日志保留天数（对应 frp `log.maxDays`，默认 3）。
+    ///
+    /// 官方 `LogConfig.Complete()`：`MaxDays = EmptyOr(MaxDays, 3)` —— 显式写
+    /// `0` 也会折成默认 3（[`Self::complete`] 对齐）。负值原样保留，表示不清理。
     #[serde(default = "default_log_max_days")]
     pub max_days: i64,
 
@@ -1052,10 +1055,10 @@ impl ClientConfig {
     /// 用户**显式**写 `serverAddr = "0.0.0.0"` 时保持原样（不擅自改写），该值
     /// 在 Linux 上可连本机，在 Windows 上仍受 `connect(0.0.0.0)` 限制。
     ///
-    /// 只归一这两个字段：NFRP 对 `dialServerTimeout` / `dialServerKeepalive` /
+    /// NFRP 对 `dialServerTimeout` / `dialServerKeepalive` /
     /// `tcpMuxKeepaliveInterval` 等的 “0 = 关闭” 语义是刻意的（见各字段文档），
-    /// 不能照搬官方 `Complete()` 的全部 0→默认折算（UDP 包长、`maxDays` 也
-    /// 同样保留了 NFRP 自己的默认值）。
+    /// 不能照搬官方 `Complete()` 的全部 0→默认折算（例如 UDP 包长仍保留 NFRP
+    /// 自己的默认值 65507）。`log.maxDays = 0` 则与官方一致折成默认 3。
     ///
     /// 由 [`finalize_client_config`] 在【解析收尾】调用：`parse_client` /
     /// `parse_client_toml` / `ClientConfig::load` / `merge_includes` 全覆盖，
@@ -1075,6 +1078,11 @@ impl ClientConfig {
         // 显式空串分别回落 info / tcp（与“没写”同义）。
         if self.log_level.is_empty() {
             self.log_level = default_log_level();
+        }
+        // 官方 `LogConfig.Complete()`：`MaxDays = EmptyOr(MaxDays, 3)` ——
+        // 显式写 0 也折成默认 3（负值原样保留 = 不清理）。
+        if self.max_days == 0 {
+            self.max_days = default_log_max_days();
         }
         if self.transport_protocol.is_empty() {
             self.transport_protocol = default_transport_protocol();
@@ -1383,9 +1391,16 @@ impl ClientConfig {
                     // `proxyConfs[prefix+name] = newConf` 的 map 语义：include
                     // 里与主配置/前面的 include 同名的段 **后者覆盖前者**，
                     // 不报 duplicated（TOML 路径才在 `LoadClientConfigResult`
-                    // 里做重名检查）。这里照做：同名替换，不追加。
+                    // 里做重名检查）。同名项既可能在 `self.proxies`（主配置），
+                    // 也可能已在前一个 include 收集的 `extra_proxies` 里 ——
+                    // 两边都要查并替换，否则两个 include 同名会被追加成两条，
+                    // 最后被重名检查误拒（Round 30 review P2）。
                     for p in sub.proxies {
                         if let Some(slot) = self.proxies.iter_mut().find(|x| x.name == p.name) {
+                            *slot = p;
+                        } else if let Some(slot) =
+                            extra_proxies.iter_mut().find(|x| x.name == p.name)
+                        {
                             *slot = p;
                         } else {
                             extra_proxies.push(p);
@@ -1393,6 +1408,10 @@ impl ClientConfig {
                     }
                     for v in sub.visitors {
                         if let Some(slot) = self.visitors.iter_mut().find(|x| x.name == v.name) {
+                            *slot = v;
+                        } else if let Some(slot) =
+                            extra_visitors.iter_mut().find(|x| x.name == v.name)
+                        {
                             *slot = v;
                         } else {
                             extra_visitors.push(v);
@@ -1440,7 +1459,7 @@ log_level = "info"
 #   NetTool 这类按行读 stdout 的启动器面板上会看不到日志。
 # [log]
 # to = "frpc.log"
-# maxDays = 3
+# maxDays = 3                 # 0/未写 = 默认 3（官方同款）；负数 = 不清理
 
 # ---- 线协议（对应原版 frp 的 `transport.wireProtocol`，默认就是 v1）----
 # v1：原版 frp 至今的默认协议，无魔术字、消息体是裸 JSON、登录后套 AES-128-CFB。

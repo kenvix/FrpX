@@ -103,7 +103,7 @@ port = 7501
 <p>转发头遵循 Go ReverseProxy：<code>X-Forwarded-For</code> 追加对端地址；<code>X-Forwarded-Host</code> / <code>X-Forwarded-Proto</code> 用原始 Host/scheme 覆盖；删除 <code>Forwarded</code>；<code>X-Real-IP</code> 仅在客户端自带时转发。<code>hostHeaderRewrite</code> 在取完 <code>X-Forwarded-Host</code> 后才改 <code>Host</code>。<code>OPTIONS *</code> 在路由/鉴权之前回 200；401/407 使用 realm <code>Restricted</code>、与 Go 一致的文本 body 并保持 keep-alive。自动 gzip 协商/解压遵循 Go（HEAD/Range 不自动加 <code>Accept-Encoding</code>）；响应状态行版本归一到请求的 HTTP/1.0 或 1.1。请求 CL+TE 与相同重复 CL 会被接受并归一（以 TE 为准并删 CL / 重复 CL 合并）；非 chunked 的 TE 回 501；畸形 chunked body 回 404。Date、Content-Type 嗅探、HTTP/1.0 keep-alive/framing 与转发 <code>Expect</code> 遵循 Go；响应 CL+TE 接受、相同重复 CL 合并、204/304 抑制 CL。</p>
 
 <h2>pprof、静态资源与关闭</h2>
-<p>开启 <code>pprofEnable = true</code> 后，<code>/debug/pprof/profile</code> 默认 30 秒；正数等待上限 300 秒，Go <code>int64</code> duration 溢出立即返回；长等待共用独立的 16 槽闸门，满时回 503。<code>profile</code> 在 64 位 Unix x86_64/aarch64 原生采样，其他平台（含 Windows）返回合法合成 pprof（200）。<code>trace</code> 返回结构合法的合成 Go 1.26 execution trace v2（200，<code>go tool trace</code> 可打开）；heap/allocs/goroutine/block/mutex/threadcreate 返回合法合成 pprof。<code>webServer</code> 的 pprof 匿名，<code>metricsServer</code> 的 pprof 需 Basic Auth。<code>assetsDir</code> 使用官方 <code>/static/</code> 布局（<code>/</code> → 301 <code>/static/</code>），仅 GET（HEAD 405），并防目录穿越。Ctrl+C 对在途 raw TCP/vhost 与 HTTP.sys 请求最多排空 5 秒（best-effort；官方 frp 不排空）；yamux 的关闭竞态仍未解决。</p>
+<p>开启 <code>pprofEnable = true</code> 后，<code>/debug/pprof/profile</code> 默认 30 秒；正数等待上限 300 秒，Go <code>int64</code> duration 溢出立即结束（raw 零字节断开；HTTP.sys 返回 200 空 body）；长等待共用独立的 16 槽闸门，满时回 503。<code>profile</code> 在 64 位 Unix x86_64/aarch64 原生采样，其他平台（含 Windows）返回合法合成 pprof（200）。<code>trace</code> 返回结构合法的合成 Go 1.26 execution trace v2（200，<code>go tool trace</code> 可打开）；heap/allocs/goroutine/block/mutex/threadcreate 返回合法合成 pprof。<code>webServer</code> 的 pprof 匿名，<code>metricsServer</code> 的 pprof 需 Basic Auth。<code>assetsDir</code> 使用官方 <code>/static/</code> 布局（<code>/</code> → 301 <code>/static/</code>），仅 GET（HEAD 405），并防目录穿越。Ctrl+C 对在途 raw TCP/vhost 与 HTTP.sys 请求最多排空 5 秒（best-effort；官方 frp 不排空）；yamux 的关闭竞态仍未解决。</p>
 
 <h2>访问控制（ACL）</h2>
 <pre><code>[acl]
@@ -1125,7 +1125,7 @@ PAGES_ZH['changes'] = `
 <div class="stats">
 <div class="stat"><div class="stat-value">17</div><div class="stat-label">轮审计</div></div>
 <div class="stat"><div class="stat-value">140+</div><div class="stat-label">修复项</div></div>
-<div class="stat"><div class="stat-value">2809</div><div class="stat-label">测试</div></div>
+<div class="stat"><div class="stat-value">2865</div><div class="stat-label">测试</div></div>
 <div class="stat"><div class="stat-value">0</div><div class="stat-label">未修复高危</div></div>
 </div>
 

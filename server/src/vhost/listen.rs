@@ -109,12 +109,17 @@ pub async fn run_vhost(
                 // 否则小响应会被 Nagle + delayed ACK 拖慢（原先在 handle_conn
                 // 里对具体的 TcpStream 设置，Round 17 泛型化后挪到这里）。
                 stream.set_nodelay(true).ok();
+                // 本机 accept 地址：作为 StartWorkConn.dst_addr 下发给客户端
+                // （官方 `GetWorkConnFromPool(remoteAddr, localAddr)`）。
+                let local_addr = stream.local_addr().ok();
                 let table = table.clone();
                 let registry = registry.clone();
                 let opts = opts.clone();
                 let serve = async move {
                     let kind = opts.kind;
-                    if let Err(e) = serve_conn(stream, peer, table, port, opts, registry).await {
+                    if let Err(e) =
+                        serve_conn(stream, peer, table, port, opts, registry, local_addr).await
+                    {
                         debug!(%peer, kind = kind.label(), "vhost 连接结束：{e:#}");
                     }
                 };
@@ -145,6 +150,7 @@ pub(crate) async fn serve_conn<S>(
     port: u16,
     opts: VhostOpts,
     registry: Arc<Registry>,
+    local_addr: Option<SocketAddr>,
 ) -> Result<()>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
@@ -169,7 +175,7 @@ where
         debug!(%peer, kind = kind.label(), "数据面 IP 访问控制拒绝：{reason}");
         return Ok(());
     }
-    handle_conn(visitor, peer, table, port, opts, registry).await
+    handle_conn(visitor, peer, table, port, opts, registry, local_addr).await
 }
 
 async fn handle_conn<S>(
@@ -179,16 +185,17 @@ async fn handle_conn<S>(
     port: u16,
     opts: VhostOpts,
     registry: Arc<Registry>,
+    local_addr: Option<SocketAddr>,
 ) -> Result<()>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
     match opts.kind {
-        VhostKind::Https => handle_https(visitor, peer, table, port, registry).await,
+        VhostKind::Https => handle_https(visitor, peer, table, port, registry, local_addr).await,
         // 官方 v0.72.1 的 HTTP vhost 同时接受 HTTP/1.1 与明文 HTTP/2（h2c prior
         // knowledge）；嗅探 preface 后再分到 `h2c` 或原来的 `handle_http`。
         VhostKind::Http => handle_http_or_h2c(visitor, peer, table, port, opts, registry).await,
-        VhostKind::TcpMux => handle_tcpmux(visitor, peer, table, opts, registry).await,
+        VhostKind::TcpMux => handle_tcpmux(visitor, peer, table, opts, registry, local_addr).await,
     }
 }
 #[cfg(test)]

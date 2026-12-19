@@ -439,6 +439,18 @@ where
         return Ok(());
     }
 
+    // gorilla/mux 的 clean-path 301（在鉴权、pprof、healthz 之前）：解码后的
+    // URL.Path 含 `//` / `.` / `..` 时官方 301 到 clean path（空 body、无
+    // Content-Type、保留 query）。例：`/api//serverinfo`、
+    // `/api/v2/clients/..%2F..%2Fusers?x=1`、`/debug/pprof//`。
+    if let Some(location) = nfrp_common::pprof_http::clean_path_redirect(path, query) {
+        let mut headers: Vec<(&str, &str)> = vec![("Location", location.as_str())];
+        headers.extend_from_slice(SEC_HEADERS);
+        send(&mut stream, 301, "", b"", &headers, head_only).await?;
+        debug!(%peer, method = %method, path = %path, location = %location, "clean-path 301");
+        return Ok(());
+    }
+
     // 健康探针必须在鉴权**之前**处理。
     //
     // k8s 的 liveness/readiness、docker 的 HEALTHCHECK、各类 LB 的健康检查
@@ -523,7 +535,7 @@ where
                 .await
         };
         if let Some(reply) = reply {
-            return send_pprof(&mut stream, reply, head_only).await;
+            return send_pprof(&mut stream, reply, head_only, watch_disconnect).await;
         }
         // `/debug/pprof`（无尾斜杠）：官方 `PathPrefix("/debug/pprof/")` 不匹配
         // 也没有精确路由 ⇒ 404。
@@ -717,7 +729,10 @@ where
     if let Some(resp) = api_v2::route(&registry, &cfg, method, path, query, body).await {
         // 官方未知 `/api/v2/*` 是纯文本 404（`404 page not found\n`）；
         // NFRP 自己的 v2 路由仍回 JSON 信封。
-        let ctype = if resp.body.starts_with('{') || resp.body.starts_with('[') {
+        let ctype = if resp.body.is_empty() {
+            // 官方 v2 方法不对 = 405 空 body，无 Content-Type。
+            ""
+        } else if resp.body.starts_with('{') || resp.body.starts_with('[') {
             "application/json; charset=utf-8"
         } else {
             "text/plain; charset=utf-8"
@@ -1349,10 +1364,22 @@ async fn send_pprof<S>(
     stream: &mut S,
     reply: nfrp_common::pprof_http::PprofReply,
     head_only: bool,
+    watch_disconnect: bool,
 ) -> anyhow::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    // Go 1.26 的 write-deadline 溢出（NaN/Inf/1e10/i64::MAX 等）：官方
+    // 一个字都写不出去、直接关连接。raw 流照做；HTTP.sys 不能零字节响应，
+    // 用 200 空 body 近似“立即结束、没有 profile 数据”。
+    if reply.is_silent() {
+        if watch_disconnect {
+            let _ = stream.shutdown().await;
+            http1::drain_briefly(stream).await;
+            return Ok(());
+        }
+        return send(stream, 200, "", b"", SEC_HEADERS, head_only).await;
+    }
     let mut headers: Vec<(&str, &str)> = reply.headers.clone();
     for (k, v) in SEC_HEADERS {
         if !headers
@@ -2259,10 +2286,8 @@ mod tests {
         assert!(resp.starts_with("HTTP/1.1 200"), "v1 必须照常工作：{resp}");
         assert!(resp.contains("\"clients\""), "{resp}");
 
-        // ⑤ 非 GET/HEAD/POST 的方法打到 `/api/v2/*`，也必须走 v2 的统一错误信封。
-        //
-        // 回归：早先面板的总闸（只允许前三个方法）排在 v2 之前，`DELETE /api/v2/x`
-        // 会拿到一段纯文本 405 —— 按信封解析的调用方只会看到"响应体坏了"。
+        // ⑤ 非 GET/HEAD/POST 的方法打到 `/api/v2/*`：r30 起对齐官方
+        // gorilla/mux —— 405 空 body、无 Content-Type（此前是 JSON 信封）。
         {
             use base64::{engine::general_purpose::STANDARD, Engine as _};
             let cred = STANDARD.encode("u:p");
@@ -2276,9 +2301,11 @@ mod tests {
             s.read_to_end(&mut buf).await.expect("读响应");
             let resp = String::from_utf8_lossy(&buf).into_owned();
             assert!(resp.starts_with("HTTP/1.1 405"), "{resp}");
+            let (head, body) = resp.split_once("\r\n\r\n").expect("头尾分隔");
+            assert!(body.is_empty(), "v2 405 应空 body：{resp}");
             assert!(
-                resp.contains("method_not_allowed"),
-                "v2 路径的 405 必须是统一信封：{resp}"
+                !head.to_ascii_lowercase().contains("content-type:"),
+                "官方 v2 405 没有 Content-Type：{head}"
             );
         }
 
@@ -4004,20 +4031,32 @@ mod tests {
             }
         }
 
-        // 穿越：`..` 被拒（官方 mux 会 301 clean；这里 404，同样不能读根外）。
+        // 穿越：官方 gorilla/mux 先 clean-path 301（空 body、Location 用解码
+        // 后的 clean path），不会把根外文件当静态资源读出来。
         let parent = d
             .parent()
             .unwrap()
             .join(format!("nfrp-assets-secret-{}.txt", std::process::id()));
         std::fs::write(&parent, b"TOP-SECRET").unwrap();
-        for evil in [
-            "/static/../nfrp-assets-secret-1.txt",
-            "/static/%2e%2e/nfrp-assets-secret-1.txt",
-            "/static/sub/../../x",
+        for (evil, location) in [
+            (
+                "/static/../nfrp-assets-secret-1.txt",
+                "/nfrp-assets-secret-1.txt",
+            ),
+            (
+                "/static/%2e%2e/nfrp-assets-secret-1.txt",
+                "/nfrp-assets-secret-1.txt",
+            ),
+            ("/static/sub/../../x", "/x"),
         ] {
             let resp = http_req(addr, "GET", evil, Some(("u", "p"))).await;
             assert!(!resp.contains("TOP-SECRET"), "{evil}: {resp}");
-            assert!(resp.starts_with("HTTP/1.1 404"), "{evil}: {resp}");
+            assert!(resp.starts_with("HTTP/1.1 301"), "{evil}: {resp}");
+            assert!(
+                resp.to_ascii_lowercase()
+                    .contains(&format!("location: {location}")),
+                "{evil}: {resp}"
+            );
         }
         let _ = std::fs::remove_file(&parent);
         let _ = std::fs::remove_dir_all(&d);

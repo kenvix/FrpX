@@ -56,6 +56,16 @@ use crate::{pool::ClientState, registry::Registry, visitor::VisitorEntry};
 /// 等 provider 回 `NatHoleClient` 的时间，对齐官方 `NatHoleTimeout`（10 秒）。
 const WAIT_CLIENT: Duration = Duration::from_secs(10);
 
+/// 官方 `Controller.analysis` 的 sender 侧响应延迟（1 秒）。
+///
+/// `controller.go` 在分别发 `NatHoleResp` 前判断该侧 `DetectBehavior.Role`：
+/// 若为 `sender`，先 `time.Sleep(1 * time.Second)` 再发。receiver 立即收到
+/// 响应并开始监听随机端口 / 发低 TTL 探测包；sender 本身还要再睡
+/// `SendDelayMs`（mode4 为 3 秒）。少了这 1 秒，mode4 下 receiver 的 256 个
+/// 随机端口 + 端口范围探测还没铺开，sender 的随机端口包就已打过来
+/// （真实网络 NS-OC bothOfficial / nfrpQueen 可稳定复现）。
+const SENDER_RESPONSE_DELAY: Duration = Duration::from_secs(1);
+
 /// 最多同时保留多少条未配对会话。每条只存几个地址字符串，但仍要防
 /// 已认证客户端无限建会话；超过就把新的挡回去，让它回退中继。
 const MAX_SESSIONS: usize = 2048;
@@ -1380,8 +1390,20 @@ pub fn handle_client(
     // visitor / provider 的协商上限可能不同（如 v2 visitor + v1 provider）：
     // 响应里带着各自的 transaction_id 与对方的候选地址，必须按收件人各自
     // 的当前控制帧上限收缩，不能在任一侧写出会让 `CtrlCmd::Send` 失败的帧。
-    forward_nat_hole_resp(&s.visitor_client, visitor_resp);
-    forward_nat_hole_resp(provider_client, provider_resp);
+    //
+    // 官方分别判断收件人的 role：visitor 用 `v_behavior`，provider 用
+    // `c_behavior`；sender 侧延后 1 秒，receiver 立即发（并各自异步，不阻塞
+    // 控制循环）。
+    forward_nat_hole_resp_after_sender_delay(
+        &s.visitor_client,
+        visitor_resp,
+        v_behavior.role == SENDER,
+    );
+    forward_nat_hole_resp_after_sender_delay(
+        provider_client,
+        provider_resp,
+        c_behavior.role == SENDER,
+    );
     true
 }
 
@@ -1717,6 +1739,34 @@ pub(crate) fn fit_nat_hole_client(mut msg: NatHoleClient, limit: usize) -> Optio
 pub(crate) fn forward_nat_hole_resp(client: &ClientState, resp: NatHoleResp) {
     let limit = control_message_body_limit(client);
     client.forward_to_client(FrpMessage::NatHoleResp(fit_nat_hole_resp(resp, limit)));
+}
+
+/// 官方 sender 侧响应需延后 [`SENDER_RESPONSE_DELAY`] 再发；receiver 立即发。
+///
+/// `sender` 由调用方按各自收到的 `DetectBehavior.Role` 传入（visitor 用
+/// `v_behavior`、provider 用 `c_behavior`，不能对调）。异步发送不阻塞控制
+/// 循环；没有 Tokio runtime 的同步调用方用独立线程，避免阻塞。
+fn forward_nat_hole_resp_after_sender_delay(
+    client: &Arc<ClientState>,
+    resp: NatHoleResp,
+    sender: bool,
+) {
+    if !sender {
+        forward_nat_hole_resp(client, resp);
+        return;
+    }
+    let client = client.clone();
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn(async move {
+            tokio::time::sleep(SENDER_RESPONSE_DELAY).await;
+            forward_nat_hole_resp(&client, resp);
+        });
+    } else {
+        std::thread::spawn(move || {
+            std::thread::sleep(SENDER_RESPONSE_DELAY);
+            forward_nat_hole_resp(&client, resp);
+        });
+    }
 }
 
 /// 给某个客户端回一条 `NatHoleResp{error}`，并保证不超出它的控制帧上限。
@@ -2279,6 +2329,24 @@ mod tests {
         }
     }
 
+    /// sender 侧的 `NatHoleResp` 按官方行为延后 1 秒，用异步超时等待（测试
+    /// 里的 runtime 没暂停时钟，真实等待 ~1s）。
+    async fn take_nat_hole_resp_after_sender_delay(
+        rx: &mut mpsc::UnboundedReceiver<CtrlCmd>,
+    ) -> NatHoleResp {
+        let cmd = tokio::time::timeout(Duration::from_millis(2500), rx.recv())
+            .await
+            .expect("sender 的 NatHoleResp 应在 1 秒延迟后到达")
+            .expect("expected queued message");
+        match cmd {
+            CtrlCmd::Send(msg) => match *msg {
+                FrpMessage::NatHoleResp(resp) => resp,
+                other => panic!("unexpected message: {}", other.name()),
+            },
+            _ => panic!("unexpected command"),
+        }
+    }
+
     #[test]
     fn precheck_uses_provider_user_and_allowlist() {
         let (provider, _prx) = client("provider", "5.6.7.8");
@@ -2405,7 +2473,7 @@ mod tests {
         assert_eq!(vresp.detect_behavior.mode, 0);
         assert_eq!(vresp.detect_behavior.ttl, 7);
 
-        let presp = take_nat_hole_resp(&mut prx);
+        let presp = take_nat_hole_resp_after_sender_delay(&mut prx).await;
         assert_eq!(presp.transaction_id, "c-txn");
         assert_eq!(presp.candidate_addrs, vec!["1.2.3.4:1000"]);
         assert_eq!(presp.assisted_addrs, vec!["192.168.1.10:1001"]);
@@ -2497,6 +2565,139 @@ mod tests {
             (0, 1),
             "同一 sid 净计数仍恰好一次：改判后的重复/矛盾回报不得再改动"
         );
+    }
+
+    /// 官方 `controller.go:247-262`：receiver 立即收到 NatHoleResp，sender 侧
+    /// 延后 1 秒。mode0 provider=sender、visitor=receiver。
+    #[tokio::test]
+    async fn sender_nat_hole_resp_is_delayed_one_second() {
+        let _guard = test_lock().lock().await;
+        clear_sessions();
+        clear_hole_records();
+        configure_analysis_reserve(168);
+        let registry = Arc::new(Registry::unlimited());
+        let (visitor, mut vrx) = client("visitor", "1.2.3.4");
+        let (provider, mut prx) = client("provider", "5.6.7.8");
+        let sid = "sid-delay-provider-sender";
+        let visitor_mapped = vec!["1.2.3.4:1000".to_string(), "1.2.3.4:1000".to_string()];
+        lock_sessions().insert(
+            sid.into(),
+            Session {
+                sid: sid.into(),
+                proxy_name: "xtcp-test".into(),
+                visitor_client: visitor.clone(),
+                provider_client: provider.clone(),
+                visitor_txn: "v-txn".into(),
+                visitor_protocol: "quic".into(),
+                visitor_mapped: visitor_mapped.clone(),
+                visitor_assisted: Vec::new(),
+                visitor_peer: "203.0.113.5:40002".parse().unwrap(),
+                created: Instant::now(),
+            },
+        );
+        let cm = NatHoleClient {
+            transaction_id: "c-txn".into(),
+            proxy_name: "xtcp-test".into(),
+            sid: sid.into(),
+            mapped_addrs: vec!["5.6.7.8:2000".into(), "5.6.7.8:2000".into()],
+            ..Default::default()
+        };
+        let started = Instant::now();
+        assert!(handle_client(&registry, &provider, &cm));
+        let vresp = take_nat_hole_resp(&mut vrx);
+        assert_eq!(vresp.detect_behavior.role, "receiver");
+        assert!(
+            started.elapsed() < Duration::from_millis(900),
+            "receiver 的 NatHoleResp 必须立即下发"
+        );
+        assert!(
+            prx.try_recv().is_err(),
+            "sender 的 NatHoleResp 不应立即下发（官方 1 秒延迟）"
+        );
+        let presp = take_nat_hole_resp_after_sender_delay(&mut prx).await;
+        let elapsed = started.elapsed();
+        assert_eq!(presp.detect_behavior.role, "sender");
+        assert!(
+            elapsed >= Duration::from_millis(900),
+            "sender 的 NatHoleResp 必须延后约 1 秒（实际 {elapsed:?}）"
+        );
+        assert!(
+            elapsed < Duration::from_millis(2200),
+            "sender 的 NatHoleResp 延迟不得过长（实际 {elapsed:?}）"
+        );
+        clear_sessions();
+        clear_hole_records();
+    }
+
+    /// 反向角色：mode3 index3 = provider receiver / visitor sender。
+    /// 验证延迟绑在**收件人**的 role 上（visitor），而不是总绑在 provider 上。
+    #[tokio::test]
+    async fn visitor_sender_nat_hole_resp_is_delayed_one_second() {
+        let _guard = test_lock().lock().await;
+        clear_sessions();
+        clear_hole_records();
+        configure_analysis_reserve(168);
+        let registry = Arc::new(Registry::unlimited());
+        let (visitor, mut vrx) = client("visitor", "1.2.3.4");
+        let (provider, mut prx) = client("provider", "5.6.7.8");
+        let visitor_mapped = vec!["1.2.3.4:1000".to_string(), "1.2.3.4:1001".to_string()];
+        let provider_mapped = vec!["5.6.7.8:2000".to_string(), "5.6.7.8:2001".to_string()];
+        let c_feature = classify_nat_feature(&provider_mapped, &[]).unwrap();
+        let v_feature = classify_nat_feature(&visitor_mapped, &[]).unwrap();
+        let key = fingerprint_key(&c_feature, &v_feature, &provider_mapped, &visitor_mapped);
+        let (mode, index, _, _) = get_recommand_behaviors(&key, &c_feature, &v_feature);
+        assert_eq!((mode, index), (3, 0), "常规 HardNAT 初始推荐 mode3 index0");
+        // 给 index3（provider receiver / visitor sender）加分，让下一次推荐命中它。
+        report_success(&key, 3, 3);
+        let (mode, index, cb, vb) = get_recommand_behaviors(&key, &c_feature, &v_feature);
+        assert_eq!((mode, index), (3, 3));
+        assert_eq!(cb.role, RECEIVER);
+        assert_eq!(vb.role, SENDER);
+
+        let sid = "sid-delay-visitor-sender";
+        lock_sessions().insert(
+            sid.into(),
+            Session {
+                sid: sid.into(),
+                proxy_name: "xtcp-test".into(),
+                visitor_client: visitor.clone(),
+                provider_client: provider.clone(),
+                visitor_txn: "v-txn".into(),
+                visitor_protocol: "quic".into(),
+                visitor_mapped: visitor_mapped.clone(),
+                visitor_assisted: Vec::new(),
+                visitor_peer: "203.0.113.5:40002".parse().unwrap(),
+                created: Instant::now(),
+            },
+        );
+        let cm = NatHoleClient {
+            transaction_id: "c-txn".into(),
+            proxy_name: "xtcp-test".into(),
+            sid: sid.into(),
+            mapped_addrs: provider_mapped.clone(),
+            ..Default::default()
+        };
+        let started = Instant::now();
+        assert!(handle_client(&registry, &provider, &cm));
+        let presp = take_nat_hole_resp(&mut prx);
+        assert_eq!(presp.detect_behavior.role, "receiver");
+        assert!(
+            started.elapsed() < Duration::from_millis(900),
+            "provider（receiver）的 NatHoleResp 必须立即下发"
+        );
+        assert!(
+            vrx.try_recv().is_err(),
+            "visitor（sender）的 NatHoleResp 不应立即下发（官方 1 秒延迟）"
+        );
+        let vresp = take_nat_hole_resp_after_sender_delay(&mut vrx).await;
+        let elapsed = started.elapsed();
+        assert_eq!(vresp.detect_behavior.role, "sender");
+        assert!(
+            elapsed >= Duration::from_millis(900),
+            "visitor sender 的 NatHoleResp 必须延后约 1 秒（实际 {elapsed:?}）"
+        );
+        clear_sessions();
+        clear_hole_records();
     }
 
     #[tokio::test]
@@ -2955,7 +3156,7 @@ mod tests {
             .await
             .expect("v2 visitor 响应应可发送");
 
-        let presp = take_nat_hole_resp(&mut prx);
+        let presp = take_nat_hole_resp_after_sender_delay(&mut prx).await;
         assert_eq!(
             presp.transaction_id, client_txn,
             "provider 事务号必须保留，不能先丢"

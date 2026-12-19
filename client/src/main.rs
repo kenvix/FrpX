@@ -202,7 +202,12 @@ async fn main() -> Result<()> {
             cfg.log_to = v.clone();
         }
         if let Some(v) = cli.log_max_days {
-            cfg.max_days = v;
+            // 官方 `LogConfig.Complete()` 的 `EmptyOr(0, 3)`。
+            cfg.max_days = if v == 0 {
+                nfrp_common::config::DEFAULT_LOG_MAX_DAYS
+            } else {
+                v
+            };
         }
         if let Some(v) = cli.disable_log_color {
             cfg.disable_print_color = v;

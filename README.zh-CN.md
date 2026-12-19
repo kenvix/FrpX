@@ -197,7 +197,7 @@ httpsUrlPrefixes = ["https://+:443/"] # 可选；需要已有 HTTP.sys SSL 证�
 - 面板可直接增删代理、踢掉客户端，无需改配置重启
 - Dashboard API v2（`/api/v2/*`）：统一错误信封 + 分页 + 稳定排序；v1 接口行为不变
 - 客户端本地 Web UI / API（`[webServer] port = 7400`）：查看隧道 / 连接 / 流量，并可增删代理
-- CPU profile：`pprofEnable = true` 后，服务端面板与客户端本地 Web 都提供 Go 兼容的 `/debug/pprof/*` 端点：`profile` 默认 **30 秒**；正数等待最多 300 秒，Go 风格 `int64` duration 溢出立即返回。64 位 Unix x86_64/aarch64 原生采样，其他平台（含 Windows）返回结构合法的合成 pprof（200）；`trace` 返回结构合法的合成 Go 1.26 execution trace v2（200，`go tool trace` 可打开）；`heap` / `allocs` / `goroutine` / `block` / `mutex` / `threadcreate` 返回合法合成 pprof。长等待 pprof 请求共用独立的 16 槽闸门，满时回 503。`webServer` 的 pprof 匿名免鉴权，`metricsServer` 的 pprof 需其 Basic Auth。
+- CPU profile：`pprofEnable = true` 后，服务端面板与客户端本地 Web 都提供 Go 兼容的 `/debug/pprof/*` 端点：`profile` 默认 **30 秒**；正数等待最多 300 秒，Go 1.26 风格 `int64` duration 溢出立即结束（raw 监听零字节断开；HTTP.sys 返回 200 空 body）。64 位 Unix x86_64/aarch64 原生采样，其他平台（含 Windows）返回结构合法的合成 pprof（200）；`trace` 返回结构合法的合成 Go 1.26 execution trace v2（200，`go tool trace` 可打开）；`heap` / `allocs` / `goroutine` / `block` / `mutex` / `threadcreate` 返回合法合成 pprof。长等待 pprof 请求共用独立的 16 槽闸门，满时回 503。`webServer` 的 pprof 匿名免鉴权，`metricsServer` 的 pprof 需其 Basic Auth。
 - SSH 隧道网关（`sshTunnelGateway`）：服务端内嵌 SSH 服务器，OpenSSH 的
   `ssh -R` 可直接注册 `tcp` / `http` / `https` / `tcpmux` / `stcp` 代理，
   数据面复用普通工作连接；`authorizedKeysFile` 非空时只接受文件内公钥，
@@ -266,7 +266,7 @@ quic = true
 
 ### 工程质量
 
-2809 个自动化测试，含真实 QUIC 栈握手、端到端集成、官方抓包密文解密回归；
+2865 个自动化测试，含真实 QUIC 栈握手、端到端集成、官方抓包密文解密回归；
 `cargo audit` 0 条漏洞、1 条允许的 unmaintained 警告（chrono 0.4.45，上游无修复
 版本，详见 QUALITY.md）；CI 发布产物附 `SHA256SUMS`、CycloneDX SBOM 和逐文件的
 cosign keyless `.bundle` 签名（可选的 `release.py` Ed25519 签名为手动/遗留路径）。
@@ -454,7 +454,7 @@ Round 28 补齐了 HTTP、管理 API、配置数字、OIDC、VirtualNet 与插�
 - **明文 HTTP/2（h2c）**：raw vhost 监听器（以及主端口上的 raw HTTP vhost mux）支持 prior-knowledge `PRI * HTTP/2.0...`，与 HTTP/1.1 共用端口。限制沿用 Go HTTP/2 默认值：250 条并发流、64 KiB 头部列表、10 秒握手。`Upgrade: h2c` 未实现（与官方一致）；h2 `CONNECT` 与 RFC 8441 WebSocket 是 NFrp 超集（官方 frps 分别回 500 / PROTOCOL_ERROR）。HTTP.sys 只支持 TLS 上的 HTTP/2，且 Windows 默认接管 `vhostHTTPPort`；需要 h2c 请设 `[httpSys] enable = false` 或使用 raw 端口。
 - **HTTP.sys**：`https://` 前缀先终止 TLS，因此只匹配 `wss` / `http-upgrade-tls`；明文 `websocket` / `http-upgrade` 只匹配 `http://` 前缀。完整读完的定长与 chunked POST/PUT 现在可以保持 keep-alive；非法上游响应头/分帧 fail closed；无 body 且无 `Content-Length` 的 POST 仍由 HTTP.sys 回 411（请发 `Content-Length: 0`）。自动 HTTPS 接管要求 SSL 绑定覆盖所有推导前缀 host。Ctrl+C 对在途 raw TCP/vhost 与 HTTP.sys 请求最多排空 5 秒（best-effort；官方 frp 不排空）；yamux 的关闭竞态仍未解决。
 - **vhost HTTP 对齐**：`X-Forwarded-For` 追加对端地址；`X-Forwarded-Host` / `X-Forwarded-Proto` 用原始 Host/scheme 覆盖；删除 `Forwarded`；`X-Real-IP` 仅在客户端自带时转发（不再自动添加）。`hostHeaderRewrite` 在取完 `X-Forwarded-Host` 后才改 `Host`。`OPTIONS *` 在路由/鉴权之前回 200。401/407 使用 realm `Restricted`、与 Go 一致的文本 body，并可复用 keep-alive。自动 gzip 协商/解压遵循 Go（HEAD/Range 不自动加 `Accept-Encoding`）；响应状态行版本归一到请求的 HTTP/1.0 或 1.1；响应 CL+TE 被接受（以 TE 为准并删 CL）、相同重复 CL 合并、204/304 抑制 CL。Round 29 起请求 CL+TE 与相同重复 CL 会被接受并归一（以 TE 为准 / 重复 CL 合并），非 chunked TE 回 501（详见下方）。
-- **pprof 与静态资源**：`/debug/pprof/profile` 默认 30 秒；正数等待上限 300 秒，Go `int64` duration 溢出立即返回；长等待另有 16 槽独立闸门，满时回 503。`profile` 在 64 位 Unix x86_64/aarch64 使用原生采样，其他平台（含 Windows）返回结构合法的合成 pprof（200）；`trace` 返回结构合法的合成 Go 1.26 execution trace v2（200，`go tool trace` 可打开）。`heap` / `allocs` / `goroutine` / `block` / `mutex` / `threadcreate` 返回合法合成 pprof。`webServer` 的 pprof 匿名可访问；`metricsServer` 的 pprof 需要其 Basic Auth。服务端与客户端 `webServer` 的 `assetsDir` 采用官方布局（`/` → 301 `/static/`，静态文件位于 `/static/*`），仅接受 GET（HEAD 回 405），并防目录穿越/符号链接；不存在为 404。
+- **pprof 与静态资源**：`/debug/pprof/profile` 默认 30 秒；正数等待上限 300 秒，Go `int64` duration 溢出立即结束（raw 零字节断开；HTTP.sys 返回 200 空 body）；长等待另有 16 槽独立闸门，满时回 503。`profile` 在 64 位 Unix x86_64/aarch64 使用原生采样，其他平台（含 Windows）返回结构合法的合成 pprof（200）；`trace` 返回结构合法的合成 Go 1.26 execution trace v2（200，`go tool trace` 可打开）。`heap` / `allocs` / `goroutine` / `block` / `mutex` / `threadcreate` 返回合法合成 pprof。`webServer` 的 pprof 匿名可访问；`metricsServer` 的 pprof 需要其 Basic Auth。服务端与客户端 `webServer` 的 `assetsDir` 采用官方布局（`/` → 301 `/static/`，静态文件位于 `/static/*`），仅接受 GET（HEAD 回 405），并防目录穿越/符号链接；不存在为 404。
 - **客户端管理 API 与 CLI**：`GET /api/status` 默认返回官方 `{proxyType: [...]}` map；NFrp 富状态通过 `?format=nfrp` 获取。浏览器来源的写操作仍要求回环 `Origin` 和 `X-Nfrp-Client: 1`；无浏览器头的 Basic Auth 官方 CLI/SDK 可省略该头。`status` / `stop` / `reload` 的 `--api-timeout` 接受 Go duration。用法错误退出码为 1，`--help` / `-v` 为 0；`nfrp-client nathole` 打印 help 并退出 0。本地 Web 并发连接 128、整请求读取超时 10 秒。`[store]` 文件改为官方 frpc JSON（`proxies` + `visitors`，camelCase `localIP` / `localPort`），迁移/重写前生成 `.bak`；支持 `/api/store/proxies*` 与 `/api/store/visitors*`。
 - **配置数字**：Go `int64` 字段在解析/verify 阶段接受负数并保留官方运行期语义（QUIC 字段同理）；`7000.0` / `1e3` 等整值浮点数可接受，`7000.5` 仍拒绝。`serverPort` 为 `int64`：`-1`、`65536` 等可通过 verify、拨号时才报错；`0` 折算成 7000。`remotePort` 仍是提前校验的 `u16`（`-1` 在解析/verify 阶段拒绝）。`nfrp-server verify` 不带 `-c` 时打印 “the configuration file is not specified” 并退出 0；`verify -c` 忽略多余配置 flag，与官方一致。
 - **OIDC**：Windows 信任库同时读取 CurrentUser ROOT 与 LocalMachine ROOT，`useSystemCa` 复用同一加载器。OIDC 下 `trustedCaFile` 替换系统根（官方语义）。官方 frpc 的 OIDC 客户端保留它自己的代理线上名（不注入 subject 前缀）；NFrp 客户端仍使用 subject 命名空间。Round 29 增加同步 JWKS 刷新、discovery 校验与官方 frps 线上名回退（详见下方）。
@@ -465,7 +465,7 @@ Round 28 补齐了 HTTP、管理 API、配置数字、OIDC、VirtualNet 与插�
 
 Round 29 补齐了 pprof、HTTP 解析、管理面、插件、配置、OIDC、NLink 与混用互操作的剩余差异。
 
-- **pprof trace 与等待上限**：`/debug/pprof/trace` 现在返回结构合法的合成 Go 1.26 execution trace v2（200，`go tool trace` 可打开），不再回 501。profile / trace / delta 的正数等待最多 300 秒；Go `int64` duration 溢出（如 `seconds=i64::MAX`）立即返回。独立的 16 槽长等待闸门在占满时回 503 `pprof busy...`，避免匿名 sleep 占满 128 路面板闸门。`heap` / `allocs` / `goroutine` / `block` / `mutex` / `threadcreate` 仍返回合法合成/metadata pprof。
+- **pprof trace 与等待上限**：`/debug/pprof/trace` 现在返回结构合法的合成 Go 1.26 execution trace v2（200，`go tool trace` 可打开），不再回 501。profile / trace / delta 的正数等待最多 300 秒；Go `int64` duration 溢出（如 `seconds=i64::MAX`）按 Go 1.26 语义立即结束（raw 零字节断开；HTTP.sys 返回 200 空 body）。独立的 16 槽长等待闸门在占满时回 503 `pprof busy...`，避免匿名 sleep 占满 128 路面板闸门。`heap` / `allocs` / `goroutine` / `block` / `mutex` / `threadcreate` 仍返回合法合成/metadata pprof。
 - **h2c**：1xx 之后的 `RST_STREAM` 现在会取消 handler；缺少 `:authority` 时回退到 `Host` 头；早期 413 响应带有有界宽限期；Content-Length 不匹配会重置残余流，避免泄漏。
 - **HTTP.sys**：启动时仅在可能存在 HTTPS 时才运行 `netsh http show sslcert`（纯 HTTP 约节省 300 ms）；WebSocket/HTTP Upgrade offload 保留原始 `Transfer-Encoding` 值，因此非 chunked TE 仍按 Go 口径回 501。Round 28 的 early response、POST keep-alive 与非法上游校验继续保留。
 - **Vhost HTTP**：请求 CL+TE 与相同重复 CL 被接受并归一（以 TE 为准、重复 CL 合并）；非唯一/非 chunked TE 回 501；畸形 chunked body 回 404。响应带 Go 风格的 `Date`；Content-Type 嗅探、HTTP/1.0 响应版本/分帧/keep-alive、gzip 边界与 `Expect: 100-continue`（立即回 100 并转发上游）与 Go 对齐。Round 28 的转发/鉴权/gzip 规则保留。
@@ -483,7 +483,7 @@ Round 29 补齐了 pprof、HTTP 解析、管理面、插件、配置、OIDC、NL
 ```bash
 cargo fmt --all -- --check                              # 格式
 cargo clippy --workspace --all-targets -- -D warnings   # 静态检查，0 告警
-cargo test --workspace                                  # 2809 通过 / 0 失败 / 16 ignored（Windows）/ 13（Linux）
+cargo test --workspace                                  # 2865 通过 / 0 失败 / 16 ignored（Windows）/ 13（Linux）
 ```
 
 ignored 数按平台不同：Windows 16 条（3 条需要管理员权限与 `wintun.dll` 的
@@ -568,7 +568,14 @@ TLS/mux 关闭两种传输配置）。
 所以只加在 NFrp 端，官方对端保持上游标准配置。`official` 模式必须显式填写
 `virtualNet.address`，不使用 `autoAssign` / `serverPort` / `gateway` / `subnet` / `network`；
 TUN 仍由 NFrp 客户端自己创建（Linux `tun`；Windows Wintun），而官方 v0.72.1 客户端的
-TUN 仅支持 Linux/macOS。该模式在启动时固化，native ↔ official 切换需重启客户端。
+TUN 仅支持 Linux/macOS。
+
+`[virtualNet]` 的所有运行参数（`mode`、`address`、`mtu`，以及 native 侧的
+`autoAssign` / `network` / `gateway` / `subnet` / `serverPort`）都在启动时固化。
+热重载若修改其中任一字段，或在启动时已启用的情况下停用 VirtualNet，会以“需要重启”
+的 400 拒绝，而不是回成功却继续使用旧 TUN / 路由；proxies / visitors 的修改仍正常
+热重载。native ↔ official 切换同样需要重启。官方 frp v0.72.1 的 reload 只检查启动时
+是否启过 VNet，可能静默保留旧 `address` / `mtu`；NFrp 明确拒绝并提示。
 `mode` 默认是 `native`，现有配置行为不变。
 
 ## 当前限制

@@ -2,7 +2,7 @@
 //!
 //! # 协议
 //!
-//! 对每个 `op`，向 `addr + path?version=0.1.0&op=...` 发一条 JSON POST：
+//! 对每个 `op`，向 `addr + path?op=...&version=0.1.0` 发一条 JSON POST：
 //!
 //! ```json
 //! {"version":"0.1.0","op":"Login","content":{...}}
@@ -85,10 +85,14 @@ impl PluginManager {
         let mut endpoints = Vec::with_capacity(configs.len());
         for cfg in configs {
             let addr = cfg.addr.trim();
-            if addr.is_empty() {
-                bail!("httpPlugins 的 addr 不能为空");
-            }
-            let base = if addr.contains("://") {
+            // 官方 `NewHTTPPluginOptions`：`url = fmt.Sprintf("%s%s", addr, path)`，
+            // 空 `addr` 在 verify 阶段照常放行（`ValidateServerConfig` 只校验
+            // ops 枚举）。空 addr 时这里保留相对 / 空 URL，运行期 HTTP 请求
+            // 才会失败（NFRP 的 `handle_mutable` 对失败 fail-closed，与官方
+            // “warning 后继续”不同，但同样是明确的运行期错误而非假绿灯）。
+            let base = if addr.is_empty() {
+                String::new()
+            } else if addr.contains("://") {
                 addr.trim_end_matches('/').to_string()
             } else {
                 format!("http://{}", addr.trim_end_matches('/'))
@@ -107,11 +111,19 @@ impl PluginManager {
                 } else {
                     cfg.name.clone()
                 },
-                url: format!("{base}{path}"),
+                url: if base.is_empty() {
+                    path.clone()
+                } else {
+                    format!("{base}{path}")
+                },
                 ops: cfg.ops.clone(),
                 opts: httpc::Options {
                     // 官方 `TLSVerify` 默认 false ⇒ InsecureSkipVerify = true。
                     insecure_skip_verify: !cfg.tls_verify,
+                    // 官方 `http.Client` 的 TLS 校验走 Go 默认 root store（系统根
+                    // 证书库）；不是 webpki 内置公开根。`tlsVerify = true` 时
+                    // 用系统根才能信任企业内网 CA 签发的插件证书。
+                    root_policy: httpc::RootStorePolicy::Oidc,
                     timeout_secs: 10,
                     ..Default::default()
                 },
@@ -180,7 +192,8 @@ impl PluginManager {
 
     async fn call(&self, ep: &Endpoint, op: &str, content: Value) -> Result<PluginResponse> {
         let sep = if ep.url.contains('?') { '&' } else { '?' };
-        let url = format!("{}{sep}version={API_VERSION}&op={op}", ep.url);
+        // 官方用 `url.Values.Encode()`，键按字典序排列 ⇒ `op` 在 `version` 之前。
+        let mut url = format!("{}{sep}op={op}&version={API_VERSION}", ep.url);
         let reqid = format!("{:016x}", rand::random::<u64>());
         let headers = [("X-Frp-Reqid", reqid.as_str())];
         let body = PluginRequest {
@@ -188,29 +201,119 @@ impl PluginManager {
             op,
             content,
         };
-        let resp = httpc::post_json(&url, &serde_json::to_value(&body)?, &headers, &ep.opts)
-            .await
-            .with_context(|| format!("POST {url}"))?;
-        if !(200..300).contains(&resp.status) {
-            bail!(
-                "插件返回 HTTP {}：{}",
-                resp.status,
-                String::from_utf8_lossy(&resp.body[..resp.body.len().min(300)])
-            );
+        let json = serde_json::to_value(&body)?;
+        let mut post = true;
+        let mut redirects = 0usize;
+        loop {
+            let resp = if post {
+                httpc::post_json(&url, &json, &headers, &ep.opts).await
+            } else {
+                httpc::get(&url, &headers, &ep.opts).await
+            }
+            .with_context(|| format!("{} {url}", if post { "POST" } else { "GET" }))?;
+
+            // 官方用的是 Go `http.Client`，默认跟随重定向（最多 10 跳）。
+            // 301/302/303 把 POST 改成 GET 并丢掉请求体；307/308 保留原请求。
+            if is_redirect_status(resp.status) {
+                if let Some(location) = resp
+                    .headers
+                    .iter()
+                    .find(|(k, _)| k == "location")
+                    .map(|(_, v)| v.as_str())
+                {
+                    if redirects >= MAX_REDIRECTS {
+                        bail!("HTTP 插件重定向超过 {MAX_REDIRECTS} 次：{url}");
+                    }
+                    let next = resolve_redirect(&url, location)
+                        .ok_or_else(|| anyhow!("HTTP 插件重定向 Location 无法解析：{location}"))?;
+                    if matches!(resp.status, 301..=303) {
+                        post = false;
+                    }
+                    url = next;
+                    redirects += 1;
+                    continue;
+                }
+            }
+
+            // 官方只把 HTTP 200 当成功（`resp.StatusCode != http.StatusOK`）；
+            // 201 / 204 等其他 2xx 同样算错误。
+            if resp.status != 200 {
+                bail!(
+                    "插件返回 HTTP {}：{}",
+                    resp.status,
+                    String::from_utf8_lossy(&resp.body[..resp.body.len().min(300)])
+                );
+            }
+            let parsed: PluginResponse = serde_json::from_slice(&resp.body).with_context(|| {
+                format!(
+                    "插件响应不是合法 JSON：{}",
+                    String::from_utf8_lossy(&resp.body[..resp.body.len().min(300)])
+                )
+            })?;
+            debug!(plugin = %ep.name, %op, reject = parsed.reject, unchange = parsed.unchange, "HTTP 插件已响应");
+            return Ok(parsed);
         }
-        let parsed: PluginResponse = serde_json::from_slice(&resp.body).with_context(|| {
-            format!(
-                "插件响应不是合法 JSON：{}",
-                String::from_utf8_lossy(&resp.body[..resp.body.len().min(300)])
-            )
-        })?;
-        debug!(plugin = %ep.name, %op, reject = parsed.reject, unchange = parsed.unchange, "HTTP 插件已响应");
-        Ok(parsed)
     }
+}
+
+/// 官方 Go `http.Client` 默认最多跟随 10 次重定向。
+const MAX_REDIRECTS: usize = 10;
+
+fn is_redirect_status(status: u16) -> bool {
+    matches!(status, 301..=303 | 307..=308)
+}
+
+/// 把 `Location` 解析成绝对 URL（对应 Go `net/http` 的 `resolveURL` 对
+/// http/https 的重定向拼接）。只支持绝对地址、`//host/...`、根相对和
+/// 当前目录相对这几种常见形式；解析不了就返回 None，由调用方报错。
+fn resolve_redirect(current: &str, location: &str) -> Option<String> {
+    let loc = location.trim();
+    if loc.is_empty() {
+        return None;
+    }
+    if loc.contains("://") {
+        return Some(loc.to_string());
+    }
+    let scheme_end = current.find("://")?;
+    let scheme = &current[..scheme_end];
+    let after = &current[scheme_end + 3..];
+    let auth_end = after
+        .find('/')
+        .map(|i| scheme_end + 3 + i)
+        .unwrap_or(current.len());
+    let origin = &current[..auth_end];
+    let cur_path = &current[auth_end..];
+    if let Some(rest) = loc.strip_prefix("//") {
+        return Some(format!("{scheme}://{rest}"));
+    }
+    if loc.starts_with('/') {
+        return Some(format!("{origin}{loc}"));
+    }
+    if loc.starts_with('?') {
+        let path = cur_path.split('?').next().unwrap_or("");
+        return Some(format!("{origin}{path}{loc}"));
+    }
+    let cur_noq = cur_path.split('?').next().unwrap_or("");
+    let dir = match cur_noq.rfind('/') {
+        Some(i) => &cur_noq[..=i],
+        None => "/",
+    };
+    Some(format!("{origin}{dir}{loc}"))
 }
 
 /// 给 `Login` 附加官方要求的 `client_address` 字段。
 pub fn login_content(login: &crate::frp::msg::Login, client_address: &str) -> Result<Value> {
+    login_content_with_spec(login, client_address, serde_json::json!({}))
+}
+
+/// 同 [`login_content`]，但允许调用方指定官方 `LoginContent.ClientSpec`
+/// （SSH 隧道网关的虚拟客户端是 `{"type":"ssh-tunnel",...}`；普通控制连接
+/// 为空对象 `{}`）。
+pub fn login_content_with_spec(
+    login: &crate::frp::msg::Login,
+    client_address: &str,
+    client_spec: Value,
+) -> Result<Value> {
     let mut v = serde_json::to_value(login)?;
     let obj = v
         .as_object_mut()
@@ -219,6 +322,9 @@ pub fn login_content(login: &crate::frp::msg::Login, client_address: &str) -> Re
         "client_address".into(),
         Value::String(client_address.to_string()),
     );
+    // 官方 `Login` 结构体的 `client_spec` 是非指针 struct，Go 的 `omitempty`
+    // 不会省略它 ⇒ 序列化结果里总有 `client_spec` 键（零值时为 `{}`）。
+    obj.insert("client_spec".into(), client_spec);
     Ok(v)
 }
 
@@ -357,7 +463,7 @@ mod tests {
             .unwrap();
         let raw = server.await.unwrap();
         assert!(
-            raw.starts_with("POST /handler?version=0.1.0&op=Login HTTP/1.1"),
+            raw.starts_with("POST /handler?op=Login&version=0.1.0 HTTP/1.1"),
             "{raw}"
         );
         assert!(raw.to_ascii_lowercase().contains("x-frp-reqid:"), "{raw}");
@@ -407,8 +513,27 @@ mod tests {
         assert!(mgr.endpoints[0].opts.insecure_skip_verify);
     }
 
+    /// 官方 `http.Client` 在 `tlsVerify = true` 时用 Go 默认 root store（系统根）；
+    /// 不能继续用 webpki 内置公开根，否则系统信任的企业 CA 签发的插件证书会被拒。
     #[test]
-    fn 空地址直接报配置错误() {
+    fn tlsverify_时用系统根证书策略() {
+        let cfg = HttpPluginConfig {
+            name: "p".into(),
+            addr: "https://127.0.0.1:9443".into(),
+            path: "/handler".into(),
+            ops: vec![OP_LOGIN.into()],
+            tls_verify: true,
+        };
+        let mgr = PluginManager::from_config(&[cfg]).unwrap();
+        assert!(!mgr.endpoints[0].opts.insecure_skip_verify);
+        assert_eq!(
+            mgr.endpoints[0].opts.root_policy,
+            httpc::RootStorePolicy::Oidc
+        );
+    }
+
+    #[test]
+    fn 空地址按官方语义接受_运行期才报请求错误() {
         let cfg = HttpPluginConfig {
             name: "p".into(),
             addr: "".into(),
@@ -416,7 +541,17 @@ mod tests {
             ops: vec![OP_LOGIN.into()],
             tls_verify: false,
         };
-        assert!(PluginManager::from_config(&[cfg]).is_err());
+        // 官方 `NewHTTPPluginOptions`：`url = fmt.Sprintf("%s%s", addr, path)`，
+        // `verify` 放行空 addr；请求要到运行期才因相对 URL 失败。
+        let mgr = PluginManager::from_config(&[cfg])
+            .expect("官方 verify 接受 addr 为空 / 缺省的 httpPlugins 项");
+        assert_eq!(mgr.endpoints[0].url, "/handler");
+        // 缺省 addr 也一样（serde default = ""）。
+        let omitted: HttpPluginConfig =
+            toml::from_str("name = \"p\"\npath = \"/handler\"\nops = [\"Login\"]\n")
+                .expect("httpPlugins 项可省略 addr");
+        assert_eq!(omitted.addr, "");
+        assert!(PluginManager::from_config(&[omitted]).is_ok());
     }
 
     #[test]
@@ -427,8 +562,82 @@ mod tests {
         };
         let v = login_content(&login, "1.2.3.4:5").unwrap();
         assert_eq!(v["client_address"], "1.2.3.4:5");
+        assert_eq!(v["client_spec"], serde_json::json!({}));
         let mut got = crate::frp::msg::Login::default();
         apply_login_content(&mut got, v).unwrap();
         assert_eq!(got.user, "u");
+    }
+
+    /// 官方只接受 HTTP 200（`resp.StatusCode != http.StatusOK` 即报错）；
+    /// 201 等其他 2xx 不能被当成功。
+    #[tokio::test]
+    async fn 只有_http_200_算成功_201_要拒绝() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 8192];
+            let _ = stream.read(&mut buf).await.unwrap();
+            let body = OK.as_bytes();
+            let resp = format!(
+                "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            stream.write_all(resp.as_bytes()).await.unwrap();
+            stream.write_all(body).await.unwrap();
+        });
+        let mgr = PluginManager {
+            endpoints: vec![test_endpoint(&format!("http://{addr}/h"), &[OP_LOGIN])],
+        };
+        let e = mgr
+            .handle_mutable(OP_LOGIN, serde_json::json!({"user":"a"}))
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("201"), "{e}");
+        handle.abort();
+    }
+
+    /// 官方 Go `http.Client` 默认跟随 302；POST 会按 Go 语义改成 GET 并丢 body。
+    #[tokio::test]
+    async fn 跟随_302_重定向并改成_get() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let mut seen = Vec::new();
+            for i in 0..2 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 8192];
+                let n = stream.read(&mut buf).await.unwrap();
+                seen.push(String::from_utf8_lossy(&buf[..n]).to_string());
+                if i == 0 {
+                    let resp = format!(
+                        "HTTP/1.1 302 Found\r\nLocation: http://{addr}/ok\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    stream.write_all(resp.as_bytes()).await.unwrap();
+                } else {
+                    let body = OK.as_bytes();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    stream.write_all(resp.as_bytes()).await.unwrap();
+                    stream.write_all(body).await.unwrap();
+                }
+            }
+            seen
+        });
+        let mgr = PluginManager {
+            endpoints: vec![test_endpoint(&format!("http://{addr}/h"), &[OP_LOGIN])],
+        };
+        mgr.handle_mutable(OP_LOGIN, serde_json::json!({"user":"a"}))
+            .await
+            .unwrap();
+        let seen = handle.await.unwrap();
+        assert!(
+            seen[0].starts_with("POST /h?op=Login&version=0.1.0 HTTP/1.1"),
+            "{:?}",
+            seen[0]
+        );
+        assert!(seen[1].starts_with("GET /ok HTTP/1.1"), "{:?}", seen[1]);
     }
 }

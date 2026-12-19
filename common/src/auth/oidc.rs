@@ -1174,26 +1174,28 @@ impl OidcVerifier {
         if !SUPPORTED_ALGS.contains(&alg.as_str()) {
             bail!("不支持的 JWT 签名算法 {alg}（支持 {SUPPORTED_ALGS:?}）");
         }
-        // discovery 声明的算法集合（go-oidc 会按它限制 `SupportedSigningAlgs`）。
-        if let Some(allowed) = self
-            .allowed_signing_algs
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-        {
-            if !allowed.iter().any(|a| a == &alg) {
-                bail!(
-                    "token 的 alg={alg} 不在 IdP discovery 的 \
-                     id_token_signing_alg_values_supported={allowed:?} 中"
-                );
-            }
-        }
-
         let mut refreshed = false;
         let mut refresh_attempted = false;
         let mut last_refresh_error: Option<anyhow::Error> = None;
 
         loop {
+            // discovery 声明的算法集合（go-oidc 会按它限制 `SupportedSigningAlgs`）。
+            // 必须在**每次循环迭代**检查：冷启动时外层第一次看到 `None`，
+            // 若 JWKS/allowlist 由本轮同步刷新刚加载（`continue` 回来），
+            // 直接复用外层旧检查会让 ES256 等被 discovery 禁止的 token 首次通过。
+            if let Some(allowed) = self
+                .allowed_signing_algs
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+            {
+                if !allowed.iter().any(|a| a == &alg) {
+                    bail!(
+                        "token 的 alg={alg} 不在 IdP discovery 的 \
+                         id_token_signing_alg_values_supported={allowed:?} 中"
+                    );
+                }
+            }
             let keys = match self.jwks.read() {
                 Ok(g) => g.clone(),
                 Err(e) => e.into_inner().clone(),
@@ -3512,6 +3514,7 @@ mod tests {
             let resp = httpc::Response {
                 status: 200,
                 body: body.into_bytes(),
+                headers: Vec::new(),
             };
             let token = TokenSource::parse_token_response(&resp)
                 .unwrap_or_else(|e| panic!("expires_in={huge} 应能成功解析：{e:#}"));
@@ -3530,6 +3533,7 @@ mod tests {
             let resp = httpc::Response {
                 status: 200,
                 body: body.into_bytes(),
+                headers: Vec::new(),
             };
             assert!(
                 TokenSource::parse_token_response(&resp).is_ok(),

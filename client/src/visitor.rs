@@ -32,7 +32,7 @@ use nfrp_common::{
     frp::{
         conn,
         conn::FrpConn,
-        msg::{FrpMessage, Ping, UdpPacket},
+        msg::{FrpMessage, UdpPacket},
         stream::BoxStream,
     },
     p2p::Transport,
@@ -1285,10 +1285,17 @@ async fn run_sudp(
         };
         debug!(visitor = %cfg.name, server_name = %target, "SUDP 通道已建立");
 
-        let mut keepalive = tokio::time::interval(Duration::from_secs(30));
-        keepalive.tick().await; // 丢掉立即触发的那次
-
         // 内层：正常转发，任一侧断开就退出去重连
+        //
+        // 官方 SUDP visitor **不向服务端发 Ping**（`client/visitor/sudp.go`
+        // 没有 heartbeat），只在工作连接上设 60 秒读超时；provider 侧 frpc 每
+        // 30 秒发的 Ping 经 frps 转发过来，刷新这个超时。旧实现每 30 秒给
+        // visitor 连接发 Ping：接 NFRP frps 时被 relay 丢弃还行，但接官方
+        // frps 时（同编码走 raw relay）Ping 会被原样送给官方 provider frpc，
+        // 其 `ReadMsgInto(&udpMsg)` 对 v2 binary 的 Ping 直接报错并拆掉
+        // SUDP 通道（v1 JSON 则误当成空 UDPPacket）。因此这里与官方一致：
+        // 不发 Ping，只等并忽略 provider Ping。
+        let mut read_deadline = tokio::time::Instant::now() + Duration::from_secs(60);
         loop {
             tokio::select! {
                 // 本地 UDP -> 工作连接
@@ -1309,6 +1316,7 @@ async fn run_sudp(
                 }
                 // 工作连接 -> 本地 socket（响应写回访客）
                 msg = udp_conn.recv_msg() => {
+                    read_deadline = tokio::time::Instant::now() + Duration::from_secs(60);
                     match msg {
                         Ok(Some(FrpMessage::UdpPacket(pkt))) => {
                             let Some(dst) = pkt.remote_addr.as_ref().and_then(|a| a.to_socket()) else {
@@ -1327,8 +1335,12 @@ async fn run_sudp(
                         _ => break,
                     }
                 }
-                _ = keepalive.tick() => {
-                    let _ = udp_conn.send_msg(&FrpMessage::Ping(Ping::default())).await;
+                _ = tokio::time::sleep_until(read_deadline) => {
+                    warn!(
+                        visitor = %cfg.name,
+                        "SUDP 工作连接 60 秒内未收到 provider 心跳（Ping），重建通道"
+                    );
+                    break;
                 }
             }
         }

@@ -305,7 +305,7 @@ quic = true
 
 ### Качество инженерии
 
-2809 автоматических тестов, включая рукопожатие на реальном стеке QUIC,
+2865 автоматических тестов, включая рукопожатие на реальном стеке QUIC,
 сквозную интеграцию и регрессии расшифровки на шифртексте, снятом с
 официальных frpc/frps; `cargo audit` не находит уязвимостей, но сообщает одно
 допустимое предупреждение unmaintained (chrono 0.4.45, исправленной версии нет;
@@ -568,7 +568,7 @@ Round 29 закрыл оставшиеся различия в pprof, разбо
 ```bash
 cargo fmt --all -- --check                              # форматирование
 cargo clippy --workspace --all-targets -- -D warnings   # статический анализ, 0 предупреждений
-cargo test --workspace                                  # 2809 пройдено / 0 провалено / 16 ignored (Windows) / 13 (Linux)
+cargo test --workspace                                  # 2865 пройдено / 0 провалено / 16 ignored (Windows) / 13 (Linux)
 ```
 
 Число ignored зависит от платформы: в Windows 16 (3 теста Wintun, которым нужны
@@ -661,6 +661,11 @@ docker run --rm -p 17000:17000 -p 17002:17002/udp \
   он включает официальный STCP `virtual_net` wire-протокол и совместимость с
   официальным frp v0.72.1 (подробнее — в
   [README.md](README.md#official-wire-virtualnet-round-29-opt-in)).
+  Все runtime-поля `[virtualNet]` (`mode` / `address` / `mtu` и native-поля
+  `autoAssign` / `network` / `gateway` / `subnet` / `serverPort`) фиксируются при
+  запуске: reload с их изменением (или отключением ранее включённого VirtualNet)
+  отклоняется с 400 и требованием перезапуска, поскольку TUN и маршруты не
+  пересоздаются; изменения proxies / visitors по-прежнему применяются.
 - Соответствие полям конфигурации официальной версии **v0.72.1** (снимок Round 24: [run/ROUND24-FEATURE-MATRIX.md](run/ROUND24-FEATURE-MATRIX.md); позднейшие изменения — в разделе Round 28 выше):
 
   **Добавления v0.72.1**: `metricsServer` на frps и frpc, `transport.tls.useSystemCa` (системные корни, при необходимости вместе с `trustedCaFile`), `transport.wireProtocol = "v2"`, `virtualNet` и плагин посетителя `virtual_net`, `featureGates`.

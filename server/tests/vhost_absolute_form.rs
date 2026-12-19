@@ -64,6 +64,7 @@ struct Captured {
     line: String,
     host: String,
     headers: Vec<(String, String)>,
+    body: Vec<u8>,
 }
 
 type Captures = Arc<Mutex<Vec<Captured>>>;
@@ -103,6 +104,27 @@ async fn recording_backend() -> (SocketAddr, Captures) {
                     .filter_map(|l| l.split_once(':'))
                     .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
                     .collect();
+                let head_end = buf
+                    .windows(4)
+                    .position(|w| w == b"\r\n\r\n")
+                    .map(|i| i + 4)
+                    .unwrap_or(buf.len());
+                let content_length = headers
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+                    .and_then(|(_, v)| v.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                while content_length > 0 && buf.len() < head_end + content_length {
+                    match s.read(&mut tmp).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                    }
+                }
+                let body = if content_length > 0 {
+                    buf[head_end..(head_end + content_length).min(buf.len())].to_vec()
+                } else {
+                    Vec::new()
+                };
                 let host = headers
                     .iter()
                     .find(|(k, _)| k.eq_ignore_ascii_case("host"))
@@ -117,6 +139,7 @@ async fn recording_backend() -> (SocketAddr, Captures) {
                     line: line.clone(),
                     host,
                     headers,
+                    body,
                 });
                 if method.eq_ignore_ascii_case("CONNECT") {
                     let _ = s
@@ -349,11 +372,57 @@ async fn send_raw(port: u16, request: &[u8]) -> String {
         .expect("connect vhost");
     stream.write_all(request).await.expect("write request");
     let mut out = Vec::new();
-    timeout(Duration::from_secs(5), stream.read_to_end(&mut out))
+    if timeout(Duration::from_secs(5), stream.read_to_end(&mut out))
+        .await
+        .is_err()
+    {
+        panic!(
+            "vhost response timeout, got {} bytes: {:?}",
+            out.len(),
+            String::from_utf8_lossy(&out)
+        );
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// 读**一条**带 Content-Length 的响应（按 CL 定界，不等 EOF）。HTTP.sys 在
+/// `Connection: content-length, close` 下可能保持连接不关，不能依赖 read_to_end。
+async fn send_raw_one(port: u16, request: &[u8]) -> String {
+    let fut = async {
+        let mut stream = TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("connect vhost");
+        stream.write_all(request).await.expect("write request");
+        let mut out = Vec::new();
+        let mut tmp = [0u8; 8192];
+        let head_end = loop {
+            let n = stream.read(&mut tmp).await.expect("read vhost response");
+            if n == 0 {
+                return String::from_utf8_lossy(&out).into_owned();
+            }
+            out.extend_from_slice(&tmp[..n]);
+            if let Some(i) = out.windows(4).position(|w| w == b"\r\n\r\n") {
+                break i + 4;
+            }
+        };
+        let head = String::from_utf8_lossy(&out[..head_end]).to_ascii_lowercase();
+        let cl = head
+            .lines()
+            .find_map(|l| l.strip_prefix("content-length:"))
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(0);
+        while out.len() < head_end + cl {
+            let n = stream.read(&mut tmp).await.expect("read vhost body");
+            if n == 0 {
+                break;
+            }
+            out.extend_from_slice(&tmp[..n]);
+        }
+        String::from_utf8_lossy(&out).into_owned()
+    };
+    timeout(Duration::from_secs(5), fut)
         .await
         .expect("vhost response timeout")
-        .expect("read vhost response");
-    String::from_utf8_lossy(&out).into_owned()
 }
 
 fn http_proxy(name: &str, user: &str, password: &str, route_by: &str) -> NewProxy {
@@ -1327,5 +1396,71 @@ async fn r29_request_framing_cl_te_duplicate_cl_and_te_status_parity() {
             r.starts_with("HTTP/1.1 501"),
             "TE identity, chunked 应 501（http_sys={http_sys}）：{r}"
         );
+    }
+}
+
+/// Round 30：`Connection` 点名 `content-length` / `transfer-encoding` / `host`
+/// 时，Go 仍保留已解析的 framing 与 req.Host；raw 与 HTTP.sys 两条路径都要
+/// 把 CL/body、chunked framing、Host 原样交给上游。
+#[cfg(target_os = "windows")]
+#[tokio::test]
+async fn r30_connection_nominated_framing_and_host_parity() {
+    for &http_sys in &[false, true] {
+        let env = start_backed_server(http_proxy("site", "", "", ""), http_sys).await;
+        let port = env.http_port;
+
+        // Connection: content-length, close + POST CL5 body
+        let r = send_raw_one(
+            port,
+            b"POST /echo HTTP/1.1\r\nHost: demo.example.com\r\n\
+              Connection: content-length, close\r\nContent-Length: 5\r\n\r\nhello",
+        )
+        .await;
+        assert!(r.starts_with("HTTP/1.1 200 OK"), "http_sys={http_sys}: {r}");
+        let c = last_capture(&env.captured);
+        assert_eq!(c.line, "POST /echo HTTP/1.1", "http_sys={http_sys}");
+        assert_eq!(
+            header(&c, "content-length"),
+            Some("5"),
+            "Connection: content-length 后上游仍应收到 CL5（http_sys={http_sys}）：{c:?}"
+        );
+        assert_eq!(header(&c, "host"), Some("demo.example.com"), "{c:?}");
+        assert_eq!(
+            c.body, b"hello",
+            "Connection: content-length 后 body 必须到达上游（http_sys={http_sys}）"
+        );
+
+        // Connection: host, close + GET
+        let r = send_raw_one(
+            port,
+            b"GET /echo HTTP/1.1\r\nHost: demo.example.com\r\nConnection: host, close\r\n\r\n",
+        )
+        .await;
+        assert!(r.starts_with("HTTP/1.1 200 OK"), "http_sys={http_sys}: {r}");
+        let c = last_capture(&env.captured);
+        assert_eq!(c.line, "GET /echo HTTP/1.1", "http_sys={http_sys}");
+        assert_eq!(
+            header(&c, "host"),
+            Some("demo.example.com"),
+            "Connection: host 后上游仍应收到 Host（http_sys={http_sys}）：{c:?}"
+        );
+
+        // Connection: transfer-encoding, close + chunked
+        let r = send_raw_one(
+            port,
+            b"POST /echo HTTP/1.1\r\nHost: demo.example.com\r\n\
+              Connection: transfer-encoding, close\r\nTransfer-Encoding: chunked\r\n\r\n\
+              5\r\nhello\r\n0\r\n\r\n",
+        )
+        .await;
+        assert!(r.starts_with("HTTP/1.1 200 OK"), "http_sys={http_sys}: {r}");
+        let c = last_capture(&env.captured);
+        assert_eq!(c.line, "POST /echo HTTP/1.1", "http_sys={http_sys}");
+        assert_eq!(
+            header(&c, "transfer-encoding").map(str::to_ascii_lowercase),
+            Some("chunked".to_string()),
+            "Connection: transfer-encoding 后上游仍应收到 TE chunked（http_sys={http_sys}）：{c:?}"
+        );
+        assert_eq!(header(&c, "content-length"), None, "{c:?}");
     }
 }

@@ -45,6 +45,7 @@ pub(crate) fn test_pending(proxy: &str, slot: Option<ConnSlot>) -> PendingUser {
         bandwidth_limiter: None,
         data_key: None,
         remote_port: 0,
+        local_addr: None,
         stream: Box::pin(tokio::io::empty()),
         peer: SocketAddr::from(([127, 0, 0, 1], 8080)),
         at: Instant::now(),
@@ -2199,6 +2200,7 @@ async fn oidc_空_sub_登录后_session_user_是已验证_sub_不是自报_admin
         registry.clone(),
         super::preauth::PreauthSlot::Deferred,
         None,
+        None,
     ));
 
     let (client, run_id, _, _) = conn::client_handshake(
@@ -2496,6 +2498,7 @@ async fn oidc_空_sub_访客被星号_allow_users_放行_具名白名单仍拒�
         registry.clone(),
         super::preauth::PreauthSlot::Deferred,
         None,
+        None,
     ));
 
     let (client, run_id, _, _) = conn::client_handshake(
@@ -2572,6 +2575,7 @@ async fn oidc_空_sub_访客被星号_allow_users_放行_具名白名单仍拒�
         registry.clone(),
         Arc::new(ServerConfig::default()),
         peer,
+        None,
     ));
 
     let resp = tokio::time::timeout(Duration::from_secs(3), visitor_conn.recv_msg())
@@ -2644,6 +2648,7 @@ async fn oidc_空_sub_访客被星号_allow_users_放行_具名白名单仍拒�
         registry.clone(),
         Arc::new(ServerConfig::default()),
         peer,
+        None,
     ));
     let resp = tokio::time::timeout(Duration::from_secs(3), visitor_conn.recv_msg())
         .await

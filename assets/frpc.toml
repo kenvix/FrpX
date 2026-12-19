@@ -91,7 +91,7 @@ log_level = "info"
 #   NetTool 这类按行读 stdout 的启动器面板上会看不到日志。
 # [log]
 # to = "frpc.log"
-# maxDays = 3
+# maxDays = 3                 # 0/未写 = 默认 3（官方同款）；负数 = 不清理
 
 # 首次登录被服务端**明确拒绝**（令牌错 / 用户被禁用 / 协议不兼容）时是否退出。
 # 默认 true，与官方 frp 的 loginFailExit 一致；但语义已按开机自启场景收紧：

@@ -1738,8 +1738,14 @@ async fn handle_request(
                         return Ok(());
                     }
                 };
-                let _ = super::conn::handle_stream(stream, req.peer, cfg.clone(), registry.clone())
-                    .await;
+                let _ = super::conn::handle_stream(
+                    stream,
+                    req.peer,
+                    cfg.clone(),
+                    registry.clone(),
+                    None,
+                )
+                .await;
             }
             Ok(Err(e)) => debug!(peer = %req.peer, "HTTP.sys WebSocket 握手失败：{e}"),
             Err(_) => debug!(peer = %req.peer, "HTTP.sys WebSocket 握手超时"),
@@ -1764,6 +1770,7 @@ async fn handle_request(
                     req.peer,
                     cfg.clone(),
                     registry.clone(),
+                    None,
                 )
                 .await;
             }

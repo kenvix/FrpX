@@ -466,10 +466,7 @@ async fn run_with_limits(
     let addr = listener.local_addr().ok();
     let secure = tls.is_some();
     // 与 server 面板同口径：只看**实际 bind** 的地址；取不到时退回配置值。
-    let loopback_only = match addr {
-        Some(a) => a.ip().is_loopback(),
-        None => nfrp_common::util::is_loopback_addr(hub.cfg.web_server.effective_addr()),
-    };
+    let loopback_only = listener_loopback_only(addr, hub.cfg.web_server.effective_addr());
     let binding = PanelBinding {
         scheme: if secure { "https" } else { "http" },
         loopback_only,
@@ -582,6 +579,8 @@ pub(crate) struct Decision {
     pub body: Vec<u8>,
     /// 额外响应头（301 的 `Location` 等）。
     pub headers: Vec<(String, String)>,
+    /// pprof write-deadline 溢出：不写任何字节直接关连接（Go 官方空响应）。
+    pub silent: bool,
 }
 
 impl Decision {
@@ -595,6 +594,17 @@ impl Decision {
             ctype,
             body,
             headers: Vec::new(),
+            silent: false,
+        }
+    }
+
+    fn silent() -> Self {
+        Self {
+            code: 0,
+            ctype: "",
+            body: Vec::new(),
+            headers: Vec::new(),
+            silent: true,
         }
     }
 
@@ -769,6 +779,9 @@ async fn pprof_decision(
     }
     match pprof_http::reply_cancellable(PprofScope::WebServer, req, cancel).await {
         Some(reply) => {
+            if reply.is_silent() {
+                return Some(Decision::silent());
+            }
             let mut d = Decision::bytes(reply.status, reply.content_type, reply.body);
             for (k, v) in reply.headers {
                 d.headers.push((k.to_string(), v.to_string()));
@@ -892,6 +905,11 @@ where
     } else {
         decide(&hub, &req, peer, binding).await
     };
+    if d.silent {
+        // Go write-deadline 溢出：零字节、直接关闭（与官方空响应一致）。
+        finish_response(&mut stream).await;
+        return Ok(());
+    }
     let extra = d.response_headers(hsts);
     let extra_refs: Vec<(&str, &str)> = extra
         .iter()
@@ -1093,7 +1111,22 @@ fn host_is_loopback(host_header: &str) -> bool {
     };
     let host = host.strip_suffix('.').unwrap_or(host.as_str());
     host.eq_ignore_ascii_case("localhost")
-        || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+        || host
+            .parse::<IpAddr>()
+            .is_ok_and(nfrp_common::util::is_loopback_ip)
+}
+
+/// 监听器实际绑定的地址是否回环（含 IPv4-mapped IPv6，如 `::ffff:127.0.0.1`）。
+///
+/// 取不到 `local_addr()` 时退回配置值；配置值同样走 mapped-aware 判定。
+/// 不能直接用 `IpAddr::is_loopback()`：它只认 `::1`，会把双栈 listener 的
+/// mapped 回环地址判成非回环 —— `loopback_only` 变 false 后回环 Host 闸门
+/// （DNS rebinding 防线）会被整个跳过。
+fn listener_loopback_only(local: Option<SocketAddr>, configured_addr: &str) -> bool {
+    match local {
+        Some(a) => nfrp_common::util::is_loopback_ip(a.ip()),
+        None => nfrp_common::util::is_loopback_addr(configured_addr),
+    }
 }
 
 /// 回环监听面板的 Host / Origin 闸门（Round 25 finding，防 DNS rebinding）。
@@ -3722,10 +3755,28 @@ mod tests {
         assert!(is_loopback_addr("127.0.0.1"));
         assert!(is_loopback_addr("127.0.0.2"), "整个 127/8 都是回环");
         assert!(is_loopback_addr("::1"));
+        // IPv4-mapped 回环（双栈 listener 的实际形态）也要认。
+        assert!(is_loopback_addr("::ffff:127.0.0.1"));
+        assert!(is_loopback_addr("[::ffff:127.0.0.1]"));
         assert!(!is_loopback_addr("0.0.0.0"));
         assert!(!is_loopback_addr("192.168.1.5"));
+        assert!(!is_loopback_addr("::ffff:192.168.1.5"));
         assert!(!is_loopback_addr("localhost"), "名字解析结果不可控");
         assert!(!is_loopback_addr(""));
+    }
+
+    /// 监听器实际绑定的地址判回环时，`::ffff:127.0.0.1` 必须等同 `127.0.0.1`：
+    /// 否则 `loopback_only=false` 会跳过回环 Host 闸门（DNS rebinding 防线）。
+    #[test]
+    fn 监听器回环判定认_ipv4_mapped() {
+        let mapped: SocketAddr = "[::ffff:127.0.0.1]:7400".parse().unwrap();
+        let loopback_v6: SocketAddr = "[::1]:7400".parse().unwrap();
+        let wildcard: SocketAddr = "0.0.0.0:7400".parse().unwrap();
+        assert!(listener_loopback_only(Some(mapped), ""));
+        assert!(listener_loopback_only(Some(loopback_v6), ""));
+        assert!(!listener_loopback_only(Some(wildcard), ""));
+        assert!(listener_loopback_only(None, "::ffff:127.0.0.1"));
+        assert!(!listener_loopback_only(None, "0.0.0.0"));
     }
 
     /// Origin 校验：只认本机明文来源。
@@ -3778,6 +3829,8 @@ mod tests {
             "127.0.0.2:7400",
             "[::1]",
             "[::1]:7400",
+            "[::ffff:127.0.0.1]",
+            "[::ffff:127.0.0.1]:7400",
         ] {
             let r = req(&format!("GET /api/status HTTP/1.1\r\nHost: {host}\r\n\r\n"));
             assert!(
@@ -3812,6 +3865,11 @@ mod tests {
         let v6 = req("GET /api/config HTTP/1.1\r\nHost: [::1]:7400\r\n\
              Origin: http://[::1]:7400\r\n\r\n");
         assert!(loopback_host_gate(&v6, "http", true).is_ok());
+        let v6_mapped = req(
+            "GET /api/config HTTP/1.1\r\nHost: [::ffff:127.0.0.1]:7400\r\n\
+             Origin: http://[::ffff:127.0.0.1]:7400\r\n\r\n",
+        );
+        assert!(loopback_host_gate(&v6_mapped, "http", true).is_ok());
         let tls = req("GET /api/config HTTP/1.1\r\nHost: localhost:7400\r\n\
              Origin: https://localhost:7400\r\n\r\n");
         assert!(loopback_host_gate(&tls, "https", true).is_ok());

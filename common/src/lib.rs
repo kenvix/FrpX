@@ -142,6 +142,8 @@ pub mod ws;
 pub use error::{Error, Result};
 pub use protocol::ControlMessage;
 pub use transport::{PlainTransport, Transport, TunnelIo, TunnelStream};
+// VirtualNetConfig 配置类型在裁剪构建也始终可用；reload/管理面用根路径引用。
+pub use vnet_config::{Subnet, VirtualNetConfig, DEFAULT_VNET_SERVER_PORT};
 
 /// 当前实现的协议版本号（用于日志与后续协商）。
 pub const PROTOCOL_VERSION: u32 = protocol::PROTOCOL_VERSION;

@@ -880,7 +880,13 @@ fn apply_server_cli_flags(cfg: &mut ServerConfig, cli: &Cli, flags_only: bool) -
         cfg.log_to = to.clone();
     }
     if let Some(days) = cli.log_max_days {
-        cfg.max_days = days;
+        // 官方 `LogConfig.Complete()` 的 `EmptyOr(0, 3)`：CLI 显式传 0 也折成
+        // 默认 3（flags-only 路径是 Complete 之后覆盖，这里补同一折算）。
+        cfg.max_days = if days == 0 {
+            nfrp_common::config::DEFAULT_LOG_MAX_DAYS
+        } else {
+            days
+        };
     }
     if let Some(disabled) = cli.disable_log_color {
         cfg.disable_print_color = disabled;
@@ -1003,7 +1009,9 @@ fn check_token_strength(cfg: &ServerConfig) {
 struct BoundPort {
     name: &'static str,
     host: String,
-    port: u16,
+    /// 用 `i64`：`sshTunnelGateway.bindPort` 是官方 `int`，越界值也要进入
+    /// 碰撞列表（与合法端口不会同号；真正的 bind 失败由网关启动时报）。
+    port: i64,
 }
 
 /// 监听口的传输层。
@@ -1446,7 +1454,7 @@ fn check_http_sys_explicit_prefix_collisions(
                 continue;
             }
             for existing in tcp_ports {
-                if existing.port != port {
+                if existing.port != i64::from(port) {
                     continue;
                 }
                 let conflict = wildcard(&host)
@@ -1532,13 +1540,13 @@ fn validate(cfg: &ServerConfig) -> Result<()> {
     let mut tcp_ports: Vec<BoundPort> = vec![BoundPort {
         name: "bind_port",
         host: cfg.bind_addr.clone(),
-        port: frp_port,
+        port: i64::from(frp_port),
     }];
     if let Some(p) = cfg.effective_dashboard_port().filter(|p| *p != 0) {
         tcp_ports.push(BoundPort {
             name: "dashboard_port",
             host: cfg.effective_dashboard_addr().to_string(),
-            port: p,
+            port: i64::from(p),
         });
     }
     for (name, port, muxed) in [
@@ -1557,7 +1565,7 @@ fn validate(cfg: &ServerConfig) -> Result<()> {
                 tcp_ports.push(BoundPort {
                     name,
                     host: proxy_host.to_string(),
-                    port: p,
+                    port: i64::from(p),
                 });
             }
         }
@@ -1573,7 +1581,7 @@ fn validate(cfg: &ServerConfig) -> Result<()> {
         tcp_ports.push(BoundPort {
             name: "metricsServer.port",
             host: cfg.metrics_server.effective_addr().to_string(),
-            port: cfg.metrics_server.port,
+            port: i64::from(cfg.metrics_server.port),
         });
     }
     // `[vnet] serverPort` / 文档里的 `bindPort` 与顶层 `vnet_port` 等价，
@@ -1582,7 +1590,7 @@ fn validate(cfg: &ServerConfig) -> Result<()> {
         tcp_ports.push(BoundPort {
             name: "vnet_port",
             host: cfg.bind_addr.clone(),
-            port: p,
+            port: i64::from(p),
         });
     }
 
@@ -1596,7 +1604,7 @@ fn validate(cfg: &ServerConfig) -> Result<()> {
             udp_ports.push(BoundPort {
                 name: "nlink.quic_listen",
                 host: addr.ip().to_string(),
-                port: addr.port(),
+                port: i64::from(addr.port()),
             });
         }
     }
@@ -1609,7 +1617,7 @@ fn validate(cfg: &ServerConfig) -> Result<()> {
             udp_ports.push(BoundPort {
                 name,
                 host: cfg.bind_addr.clone(),
-                port: p,
+                port: i64::from(p),
             });
         }
     }
@@ -2239,7 +2247,7 @@ mod tests {
             "tcpmux_http_connect_port",
         );
         expect_conflict(
-            |c| c.ssh_tunnel_gateway.bind_port = c.frp_bind_port(),
+            |c| c.ssh_tunnel_gateway.bind_port = i64::from(c.frp_bind_port()),
             "bind_port",
             "sshTunnelGateway.bindPort",
         );
@@ -4526,6 +4534,21 @@ port = 48363
     }
 
     // ---- Round 25：官方 frps flags / strict-config / completion ----
+
+    /// Round 30：官方 `LogConfig.Complete()` 的 `MaxDays = EmptyOr(MaxDays, 3)`
+    /// 对 CLI 覆盖同样生效（flags-only 路径先 `Complete()` 再覆盖，显式 0 会被
+    /// 折成 3）；NFRP 在 `apply_server_cli_flags` 里补同一折算。
+    #[test]
+    fn cli_log_max_days_zero_folds_to_default_three() {
+        let cli = Cli::try_parse_from(["nfrp-server", "--log-max-days", "0"])
+            .expect("--log-max-days 0 应可解析");
+        let mut cfg = ServerConfig::default();
+        apply_server_cli_flags(&mut cfg, &cli, true).expect("flags 应可应用");
+        assert_eq!(
+            cfg.max_days, 3,
+            "官方 CLI --log_max_days 0 -> Complete EmptyOr(0, 3)"
+        );
+    }
 
     #[test]
     fn official_frps_flags_解析并落到_server_config() {

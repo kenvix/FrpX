@@ -1370,7 +1370,34 @@ where
             .or_else(|| req.get("host").map(str::to_string))
             .unwrap_or_default();
 
+        // Round 30：Go 的 `req.Host` / `req.ContentLength` / `req.TransferEncoding`
+        // 是 Request 结构体上的**独立字段**，不是 `Header` map 的成员；因此
+        // `Connection: host` / `Connection: content-length` / `Connection:
+        // transfer-encoding` 只会让 `removeHopByHopHeaders` 删掉同名字段，不会
+        // 抹掉 Go 已解析出的 Host 或 framing。反观 `strip_hop_by_hop` 按头名
+        // 删除，会让这些“连接点名的端到端元数据”一起消失：Host 消失上游拒绝，
+        // CL/TE 消失则请求体被当成 0 长度，chunked 尾巴还会污染下一条
+        // keep-alive 请求。这里在剥头前保存规范化后的值，剥完按原值补回；
+        // 后续 absolute/rewrite_host/req_headers 仍会照常覆盖 Host。
+        let preserved_host = req.get("host").map(str::to_string);
+        let preserved_chunked = is_chunked(&req);
+        let preserved_content_length = req.get("content-length").map(str::to_string);
+
         strip_hop_by_hop(&mut req);
+        if req.get("host").is_none() {
+            if let Some(host) = preserved_host {
+                req.set("Host", &host);
+            }
+        }
+        if preserved_chunked {
+            if !is_chunked(&req) {
+                req.set("Transfer-Encoding", "chunked");
+            }
+        } else if req.get("content-length").is_none() {
+            if let Some(cl) = preserved_content_length {
+                req.set("Content-Length", &cl);
+            }
+        }
 
         // ---- 官方 `ReverseProxy.Rewrite` 的转发头语义 ----
         //
@@ -3182,61 +3209,63 @@ where
     // 搬运，chunked 走 `relay_chunked_stream`，每块写完立刻 flush。
     let mut req_body_finished = req_body_done || !early_response;
     let mut req_body_ok = !req_body_failed;
-    let mut resp_body = Box::pin(async {
-        if decode_gzip {
-            nfrp_common::http_relay::relay_gzip_body(
-                up,
-                visitor_out,
-                upstream_chunked,
-                upstream_body_len,
-                response_is_http11,
-            )
-            .await?;
-        } else if dechunk_http10 {
-            relay_chunked_decoded(up, visitor_out).await?;
-        } else if chunk_eof_http11 {
-            if !sniff_prefix.is_empty() {
-                let size = format!("{:x}\r\n", sniff_prefix.len());
-                visitor_out.write_all(size.as_bytes()).await?;
-                visitor_out.write_all(&sniff_prefix).await?;
-                visitor_out.write_all(b"\r\n").await?;
-            }
-            relay_until_eof_chunked(up, visitor_out).await?;
-        } else if !no_body {
-            if !sniff_prefix.is_empty() {
-                visitor_out.write_all(&sniff_prefix).await?;
-                if let Some(remaining) = sniffed_remaining {
-                    if remaining > 0 {
-                        relay_fixed(up, visitor_out, remaining).await?;
+    let body_result: anyhow::Result<()> = {
+        let resp_body = async {
+            if decode_gzip {
+                nfrp_common::http_relay::relay_gzip_body(
+                    up,
+                    visitor_out,
+                    upstream_chunked,
+                    upstream_body_len,
+                    response_is_http11,
+                )
+                .await?;
+            } else if dechunk_http10 {
+                relay_chunked_decoded(up, visitor_out).await?;
+            } else if chunk_eof_http11 {
+                if !sniff_prefix.is_empty() {
+                    let size = format!("{:x}\r\n", sniff_prefix.len());
+                    visitor_out.write_all(size.as_bytes()).await?;
+                    visitor_out.write_all(&sniff_prefix).await?;
+                    visitor_out.write_all(b"\r\n").await?;
+                }
+                relay_until_eof_chunked(up, visitor_out).await?;
+            } else if !no_body {
+                if !sniff_prefix.is_empty() {
+                    visitor_out.write_all(&sniff_prefix).await?;
+                    if let Some(remaining) = sniffed_remaining {
+                        if remaining > 0 {
+                            relay_fixed(up, visitor_out, remaining).await?;
+                        }
+                    } else if sniffed_eof {
+                        relay_until_eof(up, visitor_out).await?;
+                    } else {
+                        relay_body(up, visitor_out, &resp).await?;
                     }
-                } else if sniffed_eof {
-                    relay_until_eof(up, visitor_out).await?;
                 } else {
                     relay_body(up, visitor_out, &resp).await?;
                 }
-            } else {
-                relay_body(up, visitor_out, &resp).await?;
             }
-        }
-        visitor_out.flush().await?;
-        Ok::<(), anyhow::Error>(())
-    });
-    let body_result = loop {
-        tokio::select! {
-            biased;
-            r = &mut req_body, if !req_body_finished => {
-                req_body_finished = true;
-                if let Err(e) = r {
-                    // 响应已经提前到达（410/413/SSE 等），请求体可能因访客
-                    // 提前停下 / 后端不再读而中断；不能因此丢掉已到的响应。
-                    debug!(%peer, "响应提前到达后请求体转发中断：{e:#}");
-                    req_body_ok = false;
+            visitor_out.flush().await?;
+            Ok::<(), anyhow::Error>(())
+        };
+        tokio::pin!(resp_body);
+        loop {
+            tokio::select! {
+                biased;
+                r = &mut req_body, if !req_body_finished => {
+                    req_body_finished = true;
+                    if let Err(e) = r {
+                        // 响应已经提前到达（410/413/SSE 等），请求体可能因访客
+                        // 提前停下 / 后端不再读而中断；不能因此丢掉已到的响应。
+                        debug!(%peer, "响应提前到达后请求体转发中断：{e:#}");
+                        req_body_ok = false;
+                    }
                 }
+                r = &mut resp_body => break r,
             }
-            r = &mut resp_body => break r,
         }
     };
-    drop(resp_body);
     body_result?;
 
     // 复用判定：
@@ -8587,5 +8616,233 @@ mod tests {
         );
         assert!(low.contains("\r\naccept-encoding: \r\n"), "{up}");
         assert!(low.contains("\r\naccept-encoding: gzip\r\n"), "{up}");
+    }
+
+    // -----------------------------------------------------------------------
+    // Round 30：Connection 点名 host / content-length / transfer-encoding
+    // -----------------------------------------------------------------------
+
+    async fn r30_setup() -> (
+        DuplexStream,
+        DuplexStream,
+        tokio::task::JoinHandle<anyhow::Result<()>>,
+    ) {
+        let registry = Arc::new(Registry::unlimited());
+        let client = dummy_client("run-r30-conn-token");
+        let (up_srv, up_cli) = duplex(256 * 1024);
+        client.submit_work(crate::pool::WorkItem::new(FrpConn::new(
+            Box::pin(up_srv),
+            nfrp_common::frp::WireVersion::V1,
+        )));
+        let (visitor, task) =
+            spawn_vhost_http_stream(client, registry, Some(Duration::from_secs(5))).await;
+        (visitor, up_cli, task)
+    }
+
+    /// 上游 duplex 前面有 `StartWorkConn` 的二进制帧 + JSON，测试断言前截掉。
+    fn r30_req_part(raw: &str) -> &str {
+        raw.split_once('}').map(|(_, r)| r).unwrap_or(raw)
+    }
+
+    /// `Connection: content-length, close`：Go 按 `req.ContentLength` 继续
+    /// 发 CL 和请求体；旧实现 strip 把 CL 当逐跳头删掉后 body 被丢弃。
+    #[tokio::test]
+    async fn r30_connection_content_length_preserves_cl_body() {
+        let (mut visitor, mut up_cli, task) = r30_setup().await;
+        visitor
+            .write_all(
+                b"POST /one HTTP/1.1\r\nHost: a.example.com\r\n\
+                  Connection: content-length, close\r\nContent-Length: 5\r\n\r\nhello",
+            )
+            .await
+            .unwrap();
+        let up = read_until(
+            &mut up_cli,
+            b"hello",
+            "上游收到 Connection 点名 CL 的请求体",
+        )
+        .await;
+        let raw = String::from_utf8_lossy(&up).to_string();
+        let text = r30_req_part(&raw);
+        let lower = text.to_ascii_lowercase();
+        assert!(text.starts_with("POST /one HTTP/1.1\r\n"), "{text:?}");
+        assert!(lower.contains("\r\ncontent-length: 5\r\n"), "{text:?}");
+        assert!(lower.contains("\r\nhost: a.example.com\r\n"), "{text:?}");
+        assert!(!lower.contains("\r\ntransfer-encoding:"), "{text:?}");
+        let (_, body) = text.split_once("\r\n\r\n").expect("上游请求头");
+        assert_eq!(body, "hello", "CL+body 必须原样到达上游");
+
+        up_cli
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+            .await
+            .unwrap();
+        let mut resp = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(3), visitor.read_to_end(&mut resp))
+            .await
+            .expect("访客应收到响应");
+        let t = String::from_utf8_lossy(&resp);
+        assert!(t.starts_with("HTTP/1.1 200 OK\r\n"), "{t}");
+        assert!(t.ends_with("ok"), "{t}");
+        let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+    }
+
+    /// `Connection: transfer-encoding` + chunked：剥头后必须补回唯一
+    /// `Transfer-Encoding: chunked`，并按 chunked 转发完整 body。
+    #[tokio::test]
+    async fn r30_connection_transfer_encoding_preserves_chunked_body() {
+        let (mut visitor, mut up_cli, task) = r30_setup().await;
+        visitor
+            .write_all(
+                b"POST /chunk HTTP/1.1\r\nHost: a.example.com\r\n\
+                  Connection: transfer-encoding, close\r\nTransfer-Encoding: chunked\r\n\r\n\
+                  5\r\nhello\r\n0\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let up = read_until(
+            &mut up_cli,
+            b"0\r\n\r\n",
+            "上游收到 Connection 点名 TE 的 chunked body",
+        )
+        .await;
+        let raw = String::from_utf8_lossy(&up).to_string();
+        let text = r30_req_part(&raw);
+        let lower = text.to_ascii_lowercase();
+        assert!(text.starts_with("POST /chunk HTTP/1.1\r\n"), "{text:?}");
+        assert!(
+            lower.contains("\r\ntransfer-encoding: chunked\r\n"),
+            "剥头后必须补回 TE chunked：{text:?}"
+        );
+        assert!(!lower.contains("\r\ncontent-length:"), "{text:?}");
+        let (_, body) = text.split_once("\r\n\r\n").expect("上游请求头");
+        assert_eq!(body, "5\r\nhello\r\n0\r\n\r\n", "chunked body 必须完整到达");
+
+        up_cli
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+            .await
+            .unwrap();
+        let mut resp = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(3), visitor.read_to_end(&mut resp))
+            .await
+            .expect("访客应收到响应");
+        assert!(resp.starts_with(b"HTTP/1.1 200 OK\r\n"));
+        let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+    }
+
+    /// `Connection: host`：Go 的 req.Host 独立于 Header，Host 仍应发给上游，
+    /// 路由照常命中，X-Forwarded-Host 也取原 Host。
+    #[tokio::test]
+    async fn r30_connection_host_preserves_upstream_host() {
+        let (mut visitor, mut up_cli, task) = r30_setup().await;
+        visitor
+            .write_all(
+                b"GET /host HTTP/1.1\r\nHost: a.example.com\r\nConnection: host, close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let up = read_until(
+            &mut up_cli,
+            b"\r\n\r\n",
+            "上游收到 Connection 点名 Host 的请求",
+        )
+        .await;
+        let raw = String::from_utf8_lossy(&up).to_string();
+        let text = r30_req_part(&raw);
+        let lower = text.to_ascii_lowercase();
+        assert!(text.starts_with("GET /host HTTP/1.1\r\n"), "{text:?}");
+        assert!(
+            lower.contains("\r\nhost: a.example.com\r\n"),
+            "Connection: host 不能抹掉上游 Host：{text:?}"
+        );
+        assert!(
+            lower.contains("\r\nx-forwarded-host: a.example.com\r\n"),
+            "{text:?}"
+        );
+        assert!(!lower.contains("\r\nconnection:"), "{text:?}");
+
+        up_cli
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+            .await
+            .unwrap();
+        let mut resp = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(3), visitor.read_to_end(&mut resp))
+            .await
+            .expect("访客应收到响应");
+        assert!(resp.starts_with(b"HTTP/1.1 200 OK\r\n"));
+        let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+    }
+
+    /// keep-alive：第一条带 `Connection: content-length` 的 POST 之后，同一条
+    /// 访客连接上的第二条请求必须仍能正常解析/路由（不能把上一条的 body 残留
+    /// 当请求或丢 Host）。第二条用 `Connection: host, close` 再验证 Host。
+    #[tokio::test]
+    async fn r30_connection_tokens_keepalive_second_request_ok() {
+        let (mut visitor, mut up_cli, task) = r30_setup().await;
+        visitor
+            .write_all(
+                b"POST /one HTTP/1.1\r\nHost: a.example.com\r\n\
+                  Connection: content-length\r\nContent-Length: 5\r\n\r\nhello",
+            )
+            .await
+            .unwrap();
+        let up1 = read_until(&mut up_cli, b"hello", "第一条上游请求").await;
+        let raw1 = String::from_utf8_lossy(&up1).to_string();
+        let t1 = r30_req_part(&raw1);
+        assert!(t1.starts_with("POST /one HTTP/1.1\r\n"), "{t1:?}");
+        assert!(
+            t1.to_ascii_lowercase()
+                .contains("\r\ncontent-length: 5\r\n"),
+            "{t1:?}"
+        );
+
+        up_cli
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: keep-alive\r\n\r\nBODY1",
+            )
+            .await
+            .unwrap();
+        let r1 = read_until(&mut visitor, b"\r\n\r\nBODY1", "第一条响应").await;
+        assert!(
+            String::from_utf8_lossy(&r1).starts_with("HTTP/1.1 200 OK\r\n"),
+            "{:?}",
+            String::from_utf8_lossy(&r1)
+        );
+
+        // 同一条访客连接上的第二条请求：先 content-length 再 host/close。
+        visitor
+            .write_all(
+                b"GET /two HTTP/1.1\r\nHost: a.example.com\r\nConnection: host, close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let up2 = read_until(&mut up_cli, b"\r\n\r\n", "第二条上游请求").await;
+        let raw2 = String::from_utf8_lossy(&up2).to_string();
+        let t2 = r30_req_part(&raw2);
+        assert!(
+            t2.starts_with("GET /two HTTP/1.1\r\n"),
+            "第二条请求解析错位：{t2:?}"
+        );
+        assert!(
+            t2.to_ascii_lowercase()
+                .contains("\r\nhost: a.example.com\r\n"),
+            "{t2:?}"
+        );
+        assert!(
+            !t2.contains("hello"),
+            "上一条 body 不得残留到第二条请求：{t2:?}"
+        );
+
+        up_cli
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nBODY2")
+            .await
+            .unwrap();
+        let mut r2 = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(3), visitor.read_to_end(&mut r2))
+            .await
+            .expect("第二条响应应及时结束");
+        let t2r = String::from_utf8_lossy(&r2);
+        assert!(t2r.starts_with("HTTP/1.1 200 OK\r\n"), "{t2r}");
+        assert!(t2r.ends_with("BODY2"), "{t2r}");
+        let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
     }
 }

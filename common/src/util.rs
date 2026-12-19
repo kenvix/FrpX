@@ -990,12 +990,86 @@ pub fn is_loopback_addr(addr: &str) -> bool {
         .and_then(|s| s.strip_suffix(']'))
         .unwrap_or(a);
     match bare.parse::<std::net::IpAddr>() {
-        Ok(std::net::IpAddr::V4(v4)) => v4.is_loopback(),
-        Ok(std::net::IpAddr::V6(v6)) => v6.is_loopback(),
+        Ok(ip) => is_loopback_ip(ip),
         // 解析不出来（域名等）⇒ 从严当作非回环
         Err(_) => false,
     }
 }
+
+/// 这个 IP 是不是回环地址（含 IPv4-mapped IPv6，如 `::ffff:127.0.0.1`）。
+///
+/// 与 server 面板的 `ip_is_loopback` 同口径：双栈 listener 上报的 peer /
+/// `Host` 经常是 v4-mapped 形式，只认 `::1` 会把 `::ffff:127.0.0.1` 误判成
+/// 非回环 —— 回环 Host 闸门会被整个关掉（DNS rebinding 防线失效）。
+pub fn is_loopback_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => v4.is_loopback(),
+        std::net::IpAddr::V6(v6) => {
+            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
+    }
+}
+
+/// 近似 Go `unicode.IsPrint`：允许类别 L / M / N / P / S 与 ASCII 空格。
+///
+/// 官方 `validation.ValidateRunID` 用 `!unicode.IsPrint(r)` 判 "non-printable"；
+/// Rust 的 `char::is_control()` 只覆盖 Cc，因此 U+2028 / U+2029（行/段分隔符）、
+/// U+00A0（NBSP）、U+200B（ZWSP）这些 Go 会拒绝的字符原先都能混进 run_id。
+/// 这里按 Go 的口径收紧：
+/// * 只允许 ASCII 空格（其余 White_Space 如 NBSP / Zs / Zl / Zp 都拒绝）；
+/// * 拒绝 Cc 控制符；
+/// * 拒绝 Cf 格式字符（ZWSP / ZWJ / 方向控制 / BOM 等，见 [`GO_CF_RANGES`]）
+///   与 Co 私用区（Go 的 IsPrint 同样不含它们）；
+/// * 其余（字母 / 标记 / 数字 / 标点 / 符号）放行，保留中文等合法 Unicode。
+///
+/// 已知近似：未分配码位（Cn）在 Rust 标准库里拿不到类别，这里会放行，而
+/// Go 的 IsPrint 会拒绝；影响仅是"官方拒绝、NFRP 接受"的边界。
+pub fn is_go_printable(c: char) -> bool {
+    if c == ' ' {
+        return true;
+    }
+    if c.is_ascii() {
+        // Go 的 IsPrint 对 ASCII 恰好是 0x20..=0x7E。
+        return c.is_ascii_graphic();
+    }
+    if c.is_control() || c.is_whitespace() {
+        return false;
+    }
+    if c.is_alphabetic() || c.is_numeric() {
+        return true;
+    }
+    let cp = c as u32;
+    if GO_CF_RANGES.iter().any(|&(a, b)| cp >= a && cp <= b) {
+        return false;
+    }
+    // Unicode Co（私用区）：E000..=F8FF、F0000..=FFFFD、100000..=10FFFD。
+    !matches!(cp, 0xE000..=0xF8FF | 0xF0000..=0xFFFFD | 0x100000..=0x10FFFD)
+}
+
+/// Unicode 15.0 的 Cf（格式字符）范围；Go `unicode.IsPrint` 不含 Cf。
+const GO_CF_RANGES: &[(u32, u32)] = &[
+    (0x00AD, 0x00AD),
+    (0x0600, 0x0605),
+    (0x061C, 0x061C),
+    (0x06DD, 0x06DD),
+    (0x070F, 0x070F),
+    (0x0890, 0x0891),
+    (0x08E2, 0x08E2),
+    (0x180E, 0x180E),
+    (0x200B, 0x200F),
+    (0x202A, 0x202E),
+    (0x2060, 0x2064),
+    (0x2066, 0x206F),
+    (0xFEFF, 0xFEFF),
+    (0xFFF9, 0xFFFB),
+    (0x110BD, 0x110BD),
+    (0x110CD, 0x110CD),
+    (0x13430, 0x1343F),
+    (0x1BCA0, 0x1BCA3),
+    (0x1D173, 0x1D17A),
+    (0xE0001, 0xE0001),
+    (0xE0020, 0xE007F),
+];
 
 /// 把内容里的**控制字符**转成可见转义，专门用于日志字段。
 ///
@@ -1232,16 +1306,68 @@ mod tests {
         assert!(is_loopback_addr("::1"));
         assert!(is_loopback_addr("[::1]"));
         assert!(is_loopback_addr("  127.0.0.1  "), "两侧空白要忽略");
+        // 双栈 listener 上的回环地址常是 v4-mapped 形式：必须与 server
+        // `ip_is_loopback` 同口径地认成回环（否则面板回环 Host 闸门被关掉）。
+        assert!(is_loopback_addr("::ffff:127.0.0.1"));
+        assert!(is_loopback_addr("[::ffff:127.0.0.1]"));
+        assert!(is_loopback_addr("::ffff:127.1.2.3"), "整个 127/8 都是回环");
+        assert!(is_loopback_ip("::ffff:127.0.0.1".parse().unwrap()));
 
         // 对外（或无法确认）一律 false
         assert!(!is_loopback_addr("0.0.0.0"));
         assert!(!is_loopback_addr("::"));
         assert!(!is_loopback_addr(""), "空串在所有平台都表示监听全部网卡");
         assert!(!is_loopback_addr("192.168.1.10"));
+        assert!(!is_loopback_addr("::ffff:192.168.1.10"));
+        assert!(!is_loopback_addr("::ffff:0.0.0.0"));
+        assert!(!is_loopback_ip("2001:db8::1".parse().unwrap()));
         assert!(
             !is_loopback_addr("localhost"),
             "名字解析结果不可控，不能当回环"
         );
+    }
+
+    /// `run_id` 的可打印判定必须对齐 Go `unicode.IsPrint`：只拒"官方会拒的"，
+    /// 同时保留中文 / emoji / 标点 / 组合记号这些合法 Unicode。
+    #[test]
+    fn go_is_printable_匹配_go_unicode_is_print_的关键边界() {
+        // 官方接受：ASCII 可打印、中文、日文、emoji(So)、标点、组合记号。
+        for c in [
+            'a', 'Z', '0', ' ', '!', '~', '中', '文', 'あ', 'ß', '🎉', '，', '—', 'é', '\u{0301}',
+        ] {
+            assert!(is_go_printable(c), "应可打印：U+{:04X}", c as u32);
+        }
+        // 官方 `unicode.IsPrint` 拒绝：控制符 / 非 ASCII 空白 / 格式字符 / 私用区。
+        for c in [
+            '\0',
+            '\t',
+            '\n',
+            '\r',
+            '\u{001b}',
+            '\u{007f}', // Cc
+            '\u{0085}',
+            '\u{00a0}',
+            '\u{2000}',
+            '\u{2028}',
+            '\u{2029}',
+            '\u{3000}', // 非 ASCII 空白
+            '\u{00ad}',
+            '\u{200b}',
+            '\u{200c}',
+            '\u{200d}',
+            '\u{202e}',
+            '\u{2060}',
+            '\u{feff}',
+            '\u{180e}',
+            '\u{e000}',
+            '\u{f8ff}',
+            '\u{f0000}', // Cf / Co
+        ] {
+            assert!(!is_go_printable(c), "应拒绝：U+{:04X}", c as u32);
+        }
+        // ASCII 空格是 White_Space 里唯一被 Go IsPrint 接受的。
+        assert!(is_go_printable(' '));
+        assert!(!is_go_printable('\u{a0}'));
     }
 
     // -------------------------------------------------------------------

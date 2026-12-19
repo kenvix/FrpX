@@ -106,7 +106,7 @@ pub fn validate_config(cfg: &ServerConfig) -> Result<()> {
     if !g.enabled() {
         return Ok(());
     }
-    if g.bind_port == cfg.frp_bind_port() {
+    if g.bind_port == i64::from(cfg.frp_bind_port()) {
         bail!(
             "sshTunnelGateway.bindPort 不能与 bindPort 相同（都是 {}）",
             g.bind_port
@@ -182,6 +182,17 @@ pub(crate) async fn run_with_shutdown(
 ) -> Result<tokio::task::JoinHandle<()>> {
     let g = cfg.ssh_tunnel_gateway.clone();
     validate_config(&cfg)?;
+    // 官方 `net.Listen("tcp", net.JoinHostPort(bindAddr, strconv.Itoa(bindPort)))`：
+    // `bindPort` 是 Go `int`，`verify` 接受任意 int（`-1` = 不启用；`65536` /
+    // `70000` >0 会走到监听，再报 `invalid port`）。范围检查放在**真正的
+    // 启动路径**（不是 `validate_config`，后者也被 `--check` 调用 —— 官方
+    // verify 对越界值仍 rc0）。
+    if g.bind_port > 0 && !(1..=65535).contains(&g.bind_port) {
+        bail!(
+            "sshTunnelGateway.bindPort = {} 超出合法端口范围 1..65535（官方在监听时才会报 invalid port）",
+            g.bind_port
+        );
+    }
     let host_key = load_or_generate_host_key(&g)?;
     // `validate_config` already loaded the file once, so a broken initial
     // authorizedKeysFile still fails startup. After startup the file is
@@ -500,7 +511,6 @@ impl GatewayHandler {
         let peer = self.peer;
         let require_token = !self.key_auth_enabled();
         let handle = session.handle();
-        let channel_id = ch.id();
 
         tokio::spawn(async move {
             let err_handle = handle.clone();
@@ -515,7 +525,7 @@ impl GatewayHandler {
                 require_token,
                 peer,
                 &command,
-                channel_id,
+                &ch,
             )
             .await;
             if let Err(e) = result {
@@ -550,10 +560,17 @@ async fn run_tunnel(
     require_token: bool,
     peer: Option<SocketAddr>,
     command: &str,
-    channel_id: ChannelId,
+    channel: &Channel<Msg>,
 ) -> Result<()> {
     if command.trim().is_empty() {
         bail!("缺少代理命令；示例：tcp --remote_port 7000");
+    }
+    // 官方的 `-h/--help` 是正常结束：把 cobra usage 写到 session channel 后
+    // 返回 nil（不建隧道、不发送 DISCONNECT 错误）。`TunnelCmd::parse` 仍
+    // 保留 help 返回（供命令行解析单测），但真实连接在这里提前处理。
+    if let Some(help) = help_text_if_requested(command) {
+        let _ = channel.data(help.as_bytes()).await;
+        return Ok(());
     }
     let cmd = TunnelCmd::parse(command)?;
     let generated_run_id = util::new_run_id();
@@ -591,7 +608,14 @@ async fn run_tunnel(
     };
     let plugins = registry.plugins();
     if !plugins.is_empty() {
-        let content = plugin::login_content(&login, &client_address)?;
+        // 官方的 SSH 虚拟客户端登录带 `client_spec = {type: "ssh-tunnel",
+        // always_auth_pass: !NoClientAuth}`；插件靠它区分 SSH 隧道登录。
+        // `require_token` 为 true ⇔ 没启用公钥认证（NoClientAuth）⇒ false。
+        let mut spec = serde_json::json!({"type": "ssh-tunnel"});
+        if !require_token {
+            spec["always_auth_pass"] = serde_json::Value::Bool(true);
+        }
+        let content = plugin::login_content_with_spec(&login, &client_address, spec)?;
         match plugins.handle_mutable(plugin::OP_LOGIN, content).await {
             Ok(mut new_content) => {
                 // 与 `server_handshake_authz_ext` 同口径：`client_address` 不是
@@ -616,9 +640,12 @@ async fn run_tunnel(
     validate_tunnel_run_id(&run_id)?;
 
     // 没有 SSH 公钥认证时，官方要求虚拟客户端再走一次 frps token 认证。
-    if require_token || !login.privilege_key.trim().is_empty() {
-        // 公钥认证通过时官方不再验 token；只有 authorized_keys 为空才强制。
-        // 但用户显式给了 --token 也校验一次，避免“token 写错却静默通过”。
+    // 一旦 SSH 公钥认证通过，官方 virtual client 的 `AlwaysAuthPass = true`
+    // 会跳过 token 校验（即使用户在 SSH 命令行里还带了 `--token`）；这里
+    // 必须与之一致，不能因为 `--token` 写错而拒绝一个已通过 authorized_keys
+    // 认证的会话。Login 插件仍会看到原始 `privilege_key` 供审计/改写。
+    if require_token {
+        // 只有 authorized_keys 为空（NoClientAuth 模式）才强制校验 token。
         //
         // 0.7.7：这里必须用 `verify_raw_token`。`--token` 是**原始 token**，
         //   而 `verify_login` 期望的是 `auth_key(token, ts)` 派生值 ——
@@ -656,7 +683,7 @@ async fn run_tunnel(
         WireVersion::V1,
         conn_limit,
         backlog_limit,
-        cfg.max_pool_count,
+        cfg.effective_max_pool_count(),
         proxy_limit,
         peer_ip,
     ));
@@ -721,6 +748,15 @@ async fn run_tunnel(
         remote_addr = %remote_addr,
         "SSH 隧道代理已注册"
     );
+    // 官方 `createSuccessInfo`：代理进入 Running 后向 firstChannel 写一段
+    // 成功横幅（OpenSSH 会打印给用户，随后 Ctrl+C 退出）。`m.proxy_name`
+    // 是带 `{user}.` 前缀的线上名，官方面板里显示的是本地名，所以这里用
+    // 未加前缀的 `name`。
+    let banner = format!(
+        "\nfrp (via SSH) (Ctrl+C to quit)\n\nUser: {user}\nProxyName: {name}\nType: {}\nRemoteAddress: {remote_addr}\n",
+        m.proxy_type
+    );
+    let _ = channel.data(banner.as_bytes()).await;
 
     // 面板 kick / 清理走 `Registry::cleanup_client` → `ClientState::stop()`。
     // 它不会唤醒本任务的 `select!`（`cancel` 只在 SSH handler drop 时触发，
@@ -781,7 +817,7 @@ async fn run_tunnel(
     // DISCONNECT（OpenSSH 收到后会立刻退出，不再占用连接 / 名额）。
     if client.is_stopped() {
         warn!(run_id = %run_id, "SSH 隧道客户端已被面板踢出/停止，主动关闭 SSH 会话");
-        let _ = handle.close(channel_id).await;
+        let _ = handle.close(channel.id()).await;
         let _ = handle
             .disconnect(
                 russh::Disconnect::ByApplication,
@@ -824,7 +860,12 @@ fn validate_tunnel_run_id(run_id: &str) -> Result<()> {
             run_id.len()
         );
     }
-    if run_id.chars().any(char::is_control) {
+    // 与官方 `validation.ValidateRunID`（Go `unicode.IsPrint`）同口径；
+    // `char::is_control` 只覆盖 Cc，会放过 U+2028 / NBSP / ZWSP 等。
+    if run_id
+        .chars()
+        .any(|c| !nfrp_common::util::is_go_printable(c))
+    {
         bail!("run id contains non-printable character");
     }
     Ok(())
@@ -1003,17 +1044,10 @@ impl TunnelCmd {
             bail!("缺少代理类型");
         }
         // 官方 cobra 遇到 `-h` / `--help` 打印完整用法后返回（不建隧道）。
-        // 这里以 error 形式返回给 run_tunnel 的唯一 channel 写出，省得为
-        // 帮助路径另加一套通道/返回值；调用方看到的仍是完整的用法文本。
-        if tokens
-            .iter()
-            .any(|t| matches!(t.as_str(), "-h" | "--help" | "-help" | "--help=true"))
-        {
-            let proxy = tokens
-                .iter()
-                .find(|t| !t.starts_with('-'))
-                .map(String::as_str);
-            bail!("{}", ssh_help_text(proxy));
+        // 真实连接路径由 `run_tunnel` 在调用 parse 前拦截并正常写 channel；
+        // 保留这里的 error 返回供解析单测 / 直接调用者使用。
+        if let Some(help) = help_text_for_tokens(&tokens) {
+            bail!("{help}");
         }
         let proxy_type = tokens[0].trim().to_ascii_lowercase();
         if !SUPPORTED_TYPES.contains(&proxy_type.as_str()) {
@@ -1174,6 +1208,25 @@ fn split_csv(v: &str) -> Vec<String> {
 
 /// 官方 SSH 网关（cobra）的用法文本。无法做到逐字一致，但覆盖全部支持的
 /// 代理类型与参数，`ssh ... <type> --help` 时用户能直接查到。
+fn help_text_for_tokens(tokens: &[String]) -> Option<String> {
+    if !tokens
+        .iter()
+        .any(|t| matches!(t.as_str(), "-h" | "--help" | "-help" | "--help=true"))
+    {
+        return None;
+    }
+    let proxy = tokens
+        .iter()
+        .find(|t| !t.starts_with('-'))
+        .map(String::as_str);
+    Some(ssh_help_text(proxy))
+}
+
+fn help_text_if_requested(raw: &str) -> Option<String> {
+    let tokens = tokenize(raw).ok()?;
+    help_text_for_tokens(&tokens)
+}
+
 fn ssh_help_text(proxy_type: Option<&str>) -> String {
     let supported = SUPPORTED_TYPES.join(", ");
     let type_line = proxy_type
@@ -1360,7 +1413,7 @@ mod tests {
         let mut cfg = ServerConfig::default();
         cfg.bind_addr = "127.0.0.1".into();
         cfg.token = "test-token".into();
-        cfg.ssh_tunnel_gateway.bind_port = port;
+        cfg.ssh_tunnel_gateway.bind_port = i64::from(port);
         cfg.ssh_tunnel_gateway.auto_gen_private_key_path = key_path.to_string_lossy().into_owned();
         (cfg, key_path, port)
     }
@@ -1369,7 +1422,8 @@ mod tests {
         cfg: ServerConfig,
         registry: Arc<Registry>,
     ) -> (u16, PathBuf, tokio::task::JoinHandle<()>) {
-        let port = cfg.ssh_tunnel_gateway.bind_port;
+        let port = u16::try_from(cfg.ssh_tunnel_gateway.bind_port)
+            .expect("测试用的 sshTunnelGateway.bindPort 应在 u16 范围内");
         let key_path = PathBuf::from(&cfg.ssh_tunnel_gateway.auto_gen_private_key_path);
         let cfg = Arc::new(cfg);
         let security = Arc::new(SecurityContext::from_config(&cfg).expect("security context"));
@@ -2469,6 +2523,121 @@ mod tests {
         );
     }
 
+    /// 官方 `AlwaysAuthPass = !NoClientAuth`：SSH 公钥认证通过后不再校验
+    /// frps token。即使命令行还带着一个写错的 `--token`，也应正常建隧道。
+    #[tokio::test]
+    async fn ssh_key_auth_ignores_supplied_wrong_token() {
+        let key = Arc::new(PrivateKey::random(&mut rand010::rng(), Algorithm::Ed25519).unwrap());
+        let path = std::env::temp_dir().join(format!(
+            "nfrp-authorized-key-token-{}-{}.txt",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::write(
+            &path,
+            format!("{} alice\n", key.public_key().to_openssh().unwrap()),
+        )
+        .unwrap();
+        let (mut cfg, host_key_path, _) = ssh_test_gateway_cfg();
+        cfg.ssh_tunnel_gateway.authorized_keys_file = path.to_string_lossy().into_owned();
+        let registry = Arc::new(Registry::unlimited());
+        let (port, _, server) = start_gateway_with(cfg, registry.clone()).await;
+        let proxy_port = unused_tcp_port();
+        let (_ssh, _channel) = exec_ssh_tunnel_with_publickey(
+            port,
+            proxy_port,
+            format!(
+                "tcp --remote_port {proxy_port} --proxy_name key-token \
+                 --token definitely-wrong-token"
+            ),
+            key,
+        )
+        .await;
+        let registered = wait_until(Duration::from_secs(5), || {
+            registry
+                .clients()
+                .iter()
+                .any(|c| c.user == "alice" && c.proxies.iter().any(|p| p == "alice.key-token"))
+        })
+        .await;
+        let clients = registry.clients();
+        server.abort();
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&host_key_path);
+        assert!(
+            registered,
+            "authorized_keys 已通过时不应再因 --token 不匹配而拒绝（官方 AlwaysAuthPass）：{clients:?}"
+        );
+    }
+
+    /// 官方在代理 Running 后把 `createSuccessInfo` 写到 session channel；
+    /// 用户应看到 `frp (via SSH) (Ctrl+C to quit)` 横幅与代理信息。
+    #[tokio::test]
+    async fn ssh_success_banner_matches_official_shape() {
+        let (cfg, key_path, _) = ssh_test_gateway_cfg();
+        let registry = Arc::new(Registry::unlimited());
+        let (port, _, server) = start_gateway_with(cfg, registry.clone()).await;
+        let proxy_port = unused_tcp_port();
+        let (ssh, channel) = exec_ssh_tunnel(
+            port,
+            proxy_port,
+            format!(
+                "tcp --remote_port {proxy_port} --proxy_name banner-test \
+                 --user alice --token test-token"
+            ),
+        )
+        .await;
+        let registered = wait_until(Duration::from_secs(5), || {
+            registry
+                .clients()
+                .iter()
+                .any(|c| c.user == "alice" && c.proxies.iter().any(|p| p == "alice.banner-test"))
+        })
+        .await;
+        // 等 banner 写入（注册完成后同一任务立即写），再让客户端正常断开。
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let _ = ssh
+            .disconnect(russh::Disconnect::ByApplication, "", "")
+            .await;
+        let output = read_channel_output(channel).await;
+        server.abort();
+        let _ = std::fs::remove_file(&key_path);
+        assert!(registered, "banner 用例的代理应注册成功");
+        for needle in [
+            "frp (via SSH) (Ctrl+C to quit)",
+            "User: alice",
+            "ProxyName: banner-test",
+            "Type: tcp",
+            &format!("RemoteAddress: :{proxy_port}"),
+        ] {
+            assert!(
+                output.contains(needle),
+                "成功横幅缺少 {needle:?}，实际输出：{output:?}"
+            );
+        }
+    }
+
+    /// `--help` 应像官方 cobra 一样输出用法后正常结束，不注册任何代理，
+    /// 也不应再走“ssh tunnel setup failed”的错误断开路径。
+    #[tokio::test]
+    async fn ssh_help_writes_usage_and_ends_cleanly() {
+        let (cfg, key_path, _) = ssh_test_gateway_cfg();
+        let registry = Arc::new(Registry::unlimited());
+        let (port, _, server) = start_gateway_with(cfg, registry.clone()).await;
+        let proxy_port = unused_tcp_port();
+        let (_ssh, channel) = exec_ssh_tunnel(port, proxy_port, "http --help".into()).await;
+        let output = read_channel_output(channel).await;
+        let client_count = registry.client_count();
+        server.abort();
+        let _ = std::fs::remove_file(&key_path);
+        assert!(
+            output.trim_start().starts_with("Usage:"),
+            "help 输出应以 Usage 开头（不能带错误前缀）：{output:?}"
+        );
+        assert!(output.contains("--metadatas") && output.contains("--client-id"));
+        assert_eq!(client_count, 0, "help 不应创建虚拟客户端/代理");
+    }
+
     #[test]
     fn 官方_metadatas_annotations_client_id_参数解析() {
         let c = TunnelCmd::parse(
@@ -2590,7 +2759,8 @@ mod tests {
     #[tokio::test]
     async fn shutdown_guard_tracks_live_ssh_sessions() {
         let (cfg, key_path, _) = ssh_test_gateway_cfg();
-        let port = cfg.ssh_tunnel_gateway.bind_port;
+        let port = u16::try_from(cfg.ssh_tunnel_gateway.bind_port)
+            .expect("测试用的 sshTunnelGateway.bindPort 应在 u16 范围内");
         let registry = Arc::new(Registry::unlimited());
         let shutdown = crate::serve::Shutdown::new();
         registry.set_shutdown(Some(shutdown.clone()));
@@ -2628,5 +2798,32 @@ mod tests {
         server.abort();
         let _ = server.await;
         let _ = std::fs::remove_file(&key_path);
+    }
+}
+
+/// Round 30：SSH 网关的 run_id 校验也要对齐官方 Go `unicode.IsPrint`
+/// （旧实现只看 `char::is_control`，会放过 U+2028 / NBSP / ZWSP 等）。
+#[cfg(test)]
+mod run_id_printability_tests {
+    use super::validate_tunnel_run_id;
+
+    #[test]
+    fn ssh_网关_run_id_可打印判定对齐官方_unicode_is_print() {
+        for ok in ["ssh-run", "ssh-测试", "ssh-🎉"] {
+            assert!(validate_tunnel_run_id(ok).is_ok(), "{ok:?} 应通过");
+        }
+        for (bad, label) in [
+            ("run\u{2028}x", "U+2028"),
+            ("run\u{2029}x", "U+2029"),
+            ("run\u{00a0}x", "NBSP"),
+            ("run\u{200b}x", "ZWSP"),
+            ("run\u{feff}x", "BOM"),
+            ("run\nx", "LF"),
+        ] {
+            let e = validate_tunnel_run_id(bad).expect_err(label);
+            assert!(e.to_string().contains("non-printable"), "{label}: {e}");
+        }
+        assert!(validate_tunnel_run_id("").is_err());
+        assert!(validate_tunnel_run_id(&"a".repeat(65)).is_err());
     }
 }

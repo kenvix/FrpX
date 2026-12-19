@@ -114,6 +114,12 @@ const MAX_PROFILE_WAIT: Duration = Duration::from_secs(300);
 const MAX_CONCURRENT_PPROF_WAITS: usize = 16;
 static PPROF_WAIT_GATE: Semaphore = Semaphore::const_new(MAX_CONCURRENT_PPROF_WAITS);
 
+/// Go runtime 的 `trace.Start` 是进程级单例：已有一个 trace 在采时，第二个
+/// `/debug/pprof/trace` 立刻 500 `Could not enable tracing: execution tracer
+/// already enabled`（官方实测）。这里用 tokio Mutex 模拟；drop 即释放，
+/// 客户端取消/断开也会释放。
+static TRACE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// 客户端断开 / 请求作废的取消信号。
 ///
 /// 连接层（raw TCP / TLS）在监听连接 EOF 时调用 [`PprofCancel::cancel`]；
@@ -179,6 +185,182 @@ fn go_duration_for_seconds_f64(sec: f64) -> Duration {
     } else {
         Duration::from_nanos(as_i64 as u64).min(MAX_PROFILE_WAIT)
     }
+}
+
+/// Go 1.26 `configureWriteDeadline`：`timeout := WriteTimeout + time.Duration(sec*1e9)`。
+/// float→int64 越界（或 NaN/±Inf）在 amd64 上得到 `i64::MIN` ⇒ deadline 落到过去
+/// ⇒ handler 写出的任何字节都失败，客户端看到的是**空连接关闭**（不是 HTTP 响应）。
+/// 官方实测：trace 的 `NaN`/`Inf`/`1e10`、profile / 命名 delta 的 `i64::MAX` /
+/// `1e10` 都是 0.00s 空响应；`1e309` 因 `ParseFloat` 返回 ErrRange（且 +Inf）
+/// 被 `Trace` 回退到 1s（正常 200）。
+fn go_write_deadline_overflow(sec: f64) -> bool {
+    let nanos = sec * 1_000_000_000.0;
+    !nanos.is_finite() || nanos >= 9_223_372_036_854_775_808.0
+}
+
+/// 去掉 Go 浮点字面量里的下划线：只能夹在数字之间（`1_0` / `1_000.5` 合法，
+/// `1__0` / `_1` / `1_` 非法）。
+fn strip_go_underscores(s: &str, is_digit: impl Fn(char) -> bool) -> Option<String> {
+    let chars: Vec<char> = s.chars().collect();
+    let mut out = String::with_capacity(s.len());
+    for (i, c) in chars.iter().enumerate() {
+        if *c == '_' {
+            let prev = i.checked_sub(1).and_then(|j| chars.get(j)).copied();
+            let next = chars.get(i + 1).copied();
+            if !prev.is_some_and(&is_digit) || !next.is_some_and(&is_digit) {
+                return None;
+            }
+        } else {
+            out.push(*c);
+        }
+    }
+    Some(out)
+}
+
+/// Go `strconv.ParseFloat` 的十六进制浮点分支（`0x1.8p1`、`0x.8p1` 等；
+/// Go 要求必须有 `p`/`P` 指数）。
+fn parse_go_hex_float(rest: &str) -> Option<f64> {
+    let (mant, exp_part) = rest
+        .find(['p', 'P'])
+        .map(|i| (&rest[..i], Some(&rest[i + 1..])))
+        .unwrap_or((rest, None));
+    let exp_part = exp_part?;
+    let exp_clean = strip_go_underscores(exp_part, |c| c.is_ascii_digit())?;
+    let exp: i32 = exp_clean.parse().ok()?;
+    let (ip, fp) = mant.split_once('.').unwrap_or((mant, ""));
+    let ip = strip_go_underscores(ip, |c| c.is_ascii_hexdigit())?;
+    let fp = strip_go_underscores(fp, |c| c.is_ascii_hexdigit())?;
+    if ip.is_empty() && fp.is_empty() {
+        return None;
+    }
+    let mut value = 0f64;
+    for c in ip.chars().chain(fp.chars()) {
+        value = value * 16.0 + f64::from(c.to_digit(16)?);
+    }
+    if !value.is_finite() {
+        return None;
+    }
+    let value = value * 2f64.powi(exp - 4 * fp.len() as i32);
+    // 有限字面量溢出到 Inf：Go 返回 ErrRange（Trace 会回退 1s）。
+    if value.is_infinite() {
+        None
+    } else {
+        Some(value)
+    }
+}
+
+/// Go `strconv.ParseFloat` 的小等价物（`trace` 的 `seconds` 用）：
+/// 支持十进制 / 十六进制浮点、数字间下划线、`NaN`（不带符号）、
+/// `±Inf` / `±Infinity`（大小写不敏感）。有限字面量溢出到 `±Inf` 时返回
+/// `None`（Go `ErrRange` → `Trace` 回退 1s）。
+fn parse_go_float(raw: &str) -> Option<f64> {
+    let lower = raw.to_ascii_lowercase();
+    match lower.as_str() {
+        "nan" => return Some(f64::NAN),
+        "inf" | "+inf" | "infinity" | "+infinity" => return Some(f64::INFINITY),
+        "-inf" | "-infinity" => return Some(f64::NEG_INFINITY),
+        _ => {}
+    }
+    let (neg, body) = if let Some(r) = raw.strip_prefix('-') {
+        (true, r)
+    } else if let Some(r) = raw.strip_prefix('+') {
+        (false, r)
+    } else {
+        (false, raw)
+    };
+    if let Some(hex) = body.strip_prefix("0x").or_else(|| body.strip_prefix("0X")) {
+        let value = parse_go_hex_float(hex)?;
+        return Some(if neg { -value } else { value });
+    }
+    let clean = strip_go_underscores(body, |c| c.is_ascii_digit())?;
+    let text = if neg { format!("-{clean}") } else { clean };
+    let value = text.parse::<f64>().ok()?;
+    if value.is_infinite() || value.is_nan() {
+        return None;
+    }
+    Some(value)
+}
+
+/// Go `path.Clean`（gorilla/mux `cleanPath` 的语义：折叠 `//`、去掉 `.`、
+/// 解析 `..`；保留末尾 `/`，根永远 `/`）。
+fn go_clean_path(path: &str) -> String {
+    let trailing = path.ends_with('/') && path != "/";
+    let mut segments: Vec<&str> = Vec::new();
+    for seg in path.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                segments.pop();
+            }
+            s => segments.push(s),
+        }
+    }
+    let mut cleaned = String::from("/");
+    cleaned.push_str(&segments.join("/"));
+    if trailing && cleaned != "/" {
+        cleaned.push('/');
+    }
+    cleaned
+}
+
+/// 按 Go `url.URL.String()` 的 path 转义近似（RFC 3986 path 允许的字符原样，
+/// 其余 `%XX` 大写）。用于 301 `Location`。
+fn encode_location_path(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for b in path.bytes() {
+        let allowed = b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'-' | b'.'
+                    | b'_'
+                    | b'~'
+                    | b'!'
+                    | b'$'
+                    | b'&'
+                    | b'\''
+                    | b'('
+                    | b')'
+                    | b'*'
+                    | b'+'
+                    | b','
+                    | b';'
+                    | b'='
+                    | b':'
+                    | b'@'
+                    | b'/'
+            );
+        if allowed {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// gorilla/mux 的 clean-path 301：解码后的 `URL.Path` 若含 `//` / `.` / `..`
+/// 就返回应当 301 的 `Location`（保留原始 query），否则 `None`。
+///
+/// 官方实测（mux 默认 `SkipClean=false`，在鉴权之前）：
+/// `/api//serverinfo` → `/api/serverinfo`；`/api/v2//clients` →
+/// `/api/v2/clients`；`/api/v2/clients/..%2F..%2Fusers?x=1` → `/api/users?x=1`；
+/// `/debug/pprof//` → `/debug/pprof/`；`/static//app.js` → `/static/app.js`。
+/// 301 响应为空 body、无 Content-Type（不是 `http.Redirect` 的 HTML body）。
+pub fn clean_path_redirect(path: &str, query: &str) -> Option<String> {
+    let decoded = http1::percent_decode_path(path);
+    if !decoded.starts_with('/') {
+        return None;
+    }
+    let cleaned = go_clean_path(&decoded);
+    if cleaned == decoded {
+        return None;
+    }
+    let mut location = encode_location_path(&cleaned);
+    if !query.is_empty() {
+        location.push('?');
+        location.push_str(query);
+    }
+    Some(location)
 }
 
 /// pprof 路由集合所属的监听器。
@@ -270,6 +452,10 @@ pub struct PprofReply {
     pub content_type: &'static str,
     pub body: Vec<u8>,
     pub headers: Vec<(&'static str, &'static str)>,
+    /// Go 1.26 的 `configureWriteDeadline` 溢出：write deadline 落到过去，
+    /// 响应一个字都写不出去，客户端看到的是**空连接关闭**（不是 HTTP 响应）。
+    /// 由调用方决定如何实现（raw 流直接关闭；HTTP.sys 用 200 空 body 近似）。
+    pub silent: bool,
 }
 
 impl PprofReply {
@@ -283,6 +469,7 @@ impl PprofReply {
             content_type: "text/plain; charset=utf-8",
             body: body.into().into_bytes(),
             headers,
+            silent: false,
         }
     }
 
@@ -315,7 +502,23 @@ impl PprofReply {
             content_type: "application/octet-stream",
             body,
             headers,
+            silent: false,
         }
+    }
+
+    /// 无 HTTP 响应（close connection without bytes）。见 [`Self::silent`]。
+    fn silent_reply() -> Self {
+        Self {
+            status: 0,
+            content_type: "",
+            body: Vec::new(),
+            headers: Vec::new(),
+            silent: true,
+        }
+    }
+
+    pub fn is_silent(&self) -> bool {
+        self.silent
     }
 }
 
@@ -342,6 +545,7 @@ pub async fn reply_cancellable(
             content_type: "text/html; charset=utf-8",
             body: pprof_index_html().into_bytes(),
             headers: vec![("X-Content-Type-Options", "nosniff")],
+            silent: false,
         },
         PprofRoute::Cmdline => PprofReply::text(200, cmdline_body()),
         PprofRoute::Profile => profile_reply(req, cancel.as_ref()).await,
@@ -377,11 +581,20 @@ where
     let mut probe = [0u8; 1];
     loop {
         tokio::select! {
+            // 先轮询 handler：立即完成的 index/symbol/heap 等在客户端半关写
+            // （EOF 同时 ready）时仍应回 200，而不是误判为取消。
+            biased;
             reply = &mut fut => return reply,
             read = stream.read(&mut probe) => match read {
                 Ok(0) | Err(_) => {
                     cancel.cancel();
-                    return Some(cancelled_reply());
+                    // 与 Go request context 取消同口径：handler 仍会写回最终
+                    // 响应（trace/profile = 更短的 200；命名 delta = 500
+                    // `context canceled\n`）。等它收尾（最多 1s），超时才 499。
+                    return match tokio::time::timeout(Duration::from_secs(1), &mut fut).await {
+                        Ok(reply) => reply,
+                        Err(_) => Some(cancelled_reply()),
+                    };
                 }
                 // 期望之外的多余字节（例如未声明的尾随数据）：忽略它继续等响应。
                 Ok(_) => {}
@@ -605,6 +818,11 @@ async fn profile_reply(req: &http1::Request, cancel: Option<&PprofCancel>) -> Pp
     let secs = form_seconds_i64(req)
         .filter(|v| *v > 0)
         .unwrap_or(PROFILE_DEFAULT_SECS);
+    // Go `configureWriteDeadline` 溢出（例如 seconds=i64::MAX 或 1e10）：
+    // deadline 落到过去，官方返回空连接关闭（不是 200/500）。
+    if go_write_deadline_overflow(secs as f64) {
+        return PprofReply::silent_reply();
+    }
     // Go 的 `time.Duration(sec)*time.Second` 溢出语义：`i64::MAX` 秒会绕成
     // -1s ⇒ 立即返回；正数再夹到安全上限。长等待另有独立闸门，避免占满
     // 面板的 128 连接并发额度。
@@ -620,10 +838,21 @@ async fn profile_reply(req: &http1::Request, cancel: Option<&PprofCancel>) -> Pp
     let cancel_for_task = cancel.cloned();
     let mut task = tokio::task::spawn_blocking(move || capture_for_duration(wait, cancel_for_task));
     let joined = match cancel {
-        Some(cancel) => tokio::select! {
-            joined = &mut task => joined,
-            _ = cancel.cancelled() => return cancelled_reply(),
-        },
+        Some(cancel) => {
+            tokio::select! {
+                joined = &mut task => joined,
+                _ = cancel.cancelled() => {
+                    // 官方在 request context 取消后仍会写回一个更短的 200
+                    // profile（不是 499）。等阻塞采集线程按 50ms 粒度收尾
+                    // （最多 500ms），同时避免 PROFILE_LOCK 仍被占着时释放
+                    // 等待闸门导致下一个 profile 撞 500。
+                    match tokio::time::timeout(Duration::from_millis(500), &mut task).await {
+                        Ok(joined) => joined,
+                        Err(_) => return cancelled_reply(),
+                    }
+                }
+            }
+        }
         None => task.await,
     };
     match joined {
@@ -655,12 +884,29 @@ async fn profile_reply(req: &http1::Request, cancel: Option<&PprofCancel>) -> Pp
 /// `EventBatch`（gen/M/时间戳/长度）+ 事件；generation 以 `EvEndOfGeneration`
 /// 结束，必须带 `EvFrequency` 与 `EvClockSnapshot`。时间戳单位是 ns（freq=1e9）。
 async fn trace_reply(req: &http1::Request, cancel: Option<&PprofCancel>) -> PprofReply {
+    // Go `strconv.ParseFloat` + `if sec <= 0 || err != nil { sec = 1 }`：
+    // NaN 不满足 `<= 0`；`1e309` 是 ErrRange（回退 1s）；`1_0` / `0x1p2`
+    // 是合法 Go 浮点字面量。
     let secs = form_value(req, "seconds")
-        .and_then(|v| v.parse::<f64>().ok())
-        .filter(|v| *v > 0.0 && v.is_finite())
+        .and_then(|v| parse_go_float(&v))
         .unwrap_or(TRACE_DEFAULT_SECS);
-    // 官方 `time.Duration(sec * float64(time.Second))`：越界/NaN 的 float→
-    // int64 在 amd64 上得到 i64::MIN（负数 ⇒ 立即）；正数夹到安全上限。
+    let secs = if secs <= 0.0 {
+        TRACE_DEFAULT_SECS
+    } else {
+        secs
+    };
+    // 官方 `configureWriteDeadline`: float→int64 溢出 ⇒ deadline 落在过去，
+    // 写出的字节全部失败 ⇒ 客户端看到空连接关闭（NaN/Inf/1e10 等）。
+    if go_write_deadline_overflow(secs) {
+        return PprofReply::silent_reply();
+    }
+    // Go `trace.Start` 是进程级单例：第二个并发 trace 立刻 500。
+    let Ok(_trace_guard) = TRACE_LOCK.try_lock() else {
+        return PprofReply::text(
+            500,
+            "Could not enable tracing: execution tracer already enabled\n",
+        );
+    };
     let wait = go_duration_for_seconds_f64(secs);
     let _wait_permit = if wait.is_zero() {
         None
@@ -672,13 +918,16 @@ async fn trace_reply(req: &http1::Request, cancel: Option<&PprofCancel>) -> Ppro
     };
     let wall_start = SystemTime::now();
     let rss_start = process_memory_bytes();
-    if !sleep_or_cancel(wait, cancel).await {
-        return cancelled_reply();
-    }
+    let started = std::time::Instant::now();
+    let completed = sleep_or_cancel(wait, cancel).await;
+    let elapsed = started.elapsed();
     let rss_end = process_memory_bytes();
-    // 溢出（立即返回）时也给 trace 一个 1ms 的最小范围，避免 0 长度。
+    // 客户端提前关闭（EOF）时像 Go 的 request context 取消一样立即收尾：
+    // 官方此时仍写回一个**更短的 200 trace**（不是 499/错误）。1ms 下限避免
+    // 0 长度；正常路径用请求的 wait（上限 300s）。
+    let trace_duration = if completed { wait } else { elapsed };
     let trace = synthesize_execution_trace(
-        wait.max(Duration::from_millis(1)),
+        trace_duration.max(Duration::from_millis(1)),
         wall_start,
         rss_start,
         rss_end,
@@ -1038,6 +1287,11 @@ async fn named_profile_reply(
                 "invalid value for \"seconds\" - must be a positive integer\n",
             );
         };
+        // 官方 `configureWriteDeadline` 在 debug 兼容性检查**之前**；溢出时
+        // 连 400 错误都写不出去 → 空连接关闭。
+        if go_write_deadline_overflow(secs as f64) {
+            return PprofReply::silent_reply();
+        }
         if form_debug(req) != 0 {
             return PprofReply::text(400, "seconds and debug params are incompatible\n");
         }
@@ -1054,7 +1308,9 @@ async fn named_profile_reply(
             }
         };
         if !sleep_or_cancel(wait, cancel).await {
-            return cancelled_reply();
+            // 官方 `serveDeltaProfile` 在 `r.Context().Done()` 分支
+            // `serveError(500, "context canceled")`（body 17 字节）。
+            return PprofReply::text(500, "context canceled\n");
         }
         return PprofReply::octet(
             synthesize_profile(name, Some(wait.as_secs())),
@@ -1703,6 +1959,10 @@ fn pprof_index_html() -> String {
 mod tests {
     use super::*;
 
+    /// TRACE_LOCK 是进程级单例（官方 trace.Start 语义）；并行测试里多个
+    /// trace 用例会互相撞 500，这里把它们串行化。
+    static TEST_TRACE_SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     #[test]
     fn 解析_seconds_参数() {
         assert_eq!(parse_seconds(""), DEFAULT_SECS);
@@ -1907,6 +2167,7 @@ mod tests {
 
     #[tokio::test]
     async fn unknown_profile_and_trace_and_cmdline_shapes() {
+        let _trace_serial = TEST_TRACE_SERIAL.lock().await;
         let r = req("GET /debug/pprof/unknown HTTP/1.1\r\nHost: x\r\n\r\n");
         let rep = reply(PprofScope::WebServer, &r).await.unwrap();
         assert_eq!(rep.status, 404);
@@ -2343,6 +2604,7 @@ mod tests {
     )))]
     #[tokio::test]
     async fn profile_on_unsupported_platforms_is_synthetic_but_valid_pprof() {
+        let _serial = TEST_TRACE_SERIAL.lock().await;
         let r = req("GET /debug/pprof/profile?seconds=1 HTTP/1.1\r\nHost: x\r\n\r\n");
         let rep = reply(PprofScope::WebServer, &r).await.unwrap();
         assert_eq!(rep.status, 200);
@@ -2390,18 +2652,17 @@ mod tests {
         );
     }
 
-    /// r29 F1：`seconds=i64::MAX` 在 Go 里会溢出成负 duration ⇒ 立即返回；
-    /// 不能把匿名 pprof 连接睡死（named delta / profile / trace 都要快）。
+    /// r30：`seconds=i64::MAX`（以及 `1e10`）会让 Go 1.26 的
+    /// `configureWriteDeadline` 溢出成过去时间 ⇒ 官方 0.00s 空连接关闭
+    /// （实测 profile/delta i64::MAX、trace 1e10 都没有 HTTP 响应）。
+    /// NFRP 返回 silent 标记（raw 由调用方零字节关闭），绝不再睡 30 年。
     #[tokio::test]
     async fn max_int64_seconds_returns_immediately() {
         let started = std::time::Instant::now();
         let r =
             req("GET /debug/pprof/heap?seconds=9223372036854775807 HTTP/1.1\r\nHost: x\r\n\r\n");
         let rep = reply(PprofScope::WebServer, &r).await.unwrap();
-        assert_eq!(rep.status, 200);
-        assert!(rep.headers.iter().any(
-            |(k, v)| *k == "Content-Disposition" && *v == "attachment; filename=\"heap-delta\""
-        ));
+        assert!(rep.is_silent(), "i64::MAX 的 delta profile 应为空响应");
         assert!(
             started.elapsed() < Duration::from_secs(2),
             "i64::MAX 的 delta profile 必须立即返回：{:?}",
@@ -2411,8 +2672,7 @@ mod tests {
         let r =
             req("GET /debug/pprof/profile?seconds=9223372036854775807 HTTP/1.1\r\nHost: x\r\n\r\n");
         let rep = reply(PprofScope::WebServer, &r).await.unwrap();
-        assert_eq!(rep.status, 200);
-        assert_eq!(rep.content_type, "application/octet-stream");
+        assert!(rep.is_silent(), "i64::MAX 的 CPU profile 应为空响应");
         assert!(
             started.elapsed() < Duration::from_secs(5),
             "i64::MAX 的 CPU profile 必须立即返回：{:?}",
@@ -2422,14 +2682,98 @@ mod tests {
         let r =
             req("GET /debug/pprof/trace?seconds=9223372036854775807 HTTP/1.1\r\nHost: x\r\n\r\n");
         let rep = reply(PprofScope::WebServer, &r).await.unwrap();
-        assert_eq!(rep.status, 200);
-        assert!(rep.body.starts_with(b"go 1.26 trace"), "trace 仍须合法");
+        assert!(rep.is_silent(), "i64::MAX 的 trace 应为空响应");
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 
-    /// r29 F1：客户端断开触发取消后，delta / trace / profile 的等待立即结束
-    /// （回 499，不再把 128 连接闸门占满），且 CPU 采集锁很快释放。
+    /// r30：Go `strconv.ParseFloat` 的边界（NaN/Inf/下划线/十六进制）与
+    /// write-deadline 溢出判定。
+    #[test]
+    fn trace_seconds_go_float_semantics_and_deadline_overflow() {
+        assert!(parse_go_float("NaN").unwrap().is_nan());
+        assert!(parse_go_float("nan").unwrap().is_nan());
+        assert_eq!(parse_go_float("Inf"), Some(f64::INFINITY));
+        assert_eq!(parse_go_float("+Infinity"), Some(f64::INFINITY));
+        assert_eq!(parse_go_float("-INF"), Some(f64::NEG_INFINITY));
+        assert!(parse_go_float("+NaN").is_none(), "Go 的 +NaN 非法");
+        assert!(
+            parse_go_float("1e309").is_none(),
+            "溢出是 ErrRange（回退 1s）"
+        );
+        assert_eq!(parse_go_float("1_0"), Some(10.0));
+        assert_eq!(parse_go_float("1_000.5"), Some(1000.5));
+        assert!(parse_go_float("1__0").is_none());
+        assert!(parse_go_float("_1").is_none());
+        assert_eq!(parse_go_float("0x1p2"), Some(4.0));
+        assert_eq!(parse_go_float("0x1.8p1"), Some(3.0));
+        assert_eq!(parse_go_float("0x.8p1"), Some(1.0));
+        assert!((parse_go_float("0x1p-10").unwrap() - 0.0009765625).abs() < 1e-15);
+        assert!(parse_go_float("0x1").is_none(), "十六进制浮点必须有 p 指数");
+        assert!(go_write_deadline_overflow(f64::NAN));
+        assert!(go_write_deadline_overflow(f64::INFINITY));
+        assert!(go_write_deadline_overflow(1e10));
+        assert!(!go_write_deadline_overflow(1e-9));
+        assert!(!go_write_deadline_overflow(9_223_372_036.0));
+        assert!(go_write_deadline_overflow(9_223_372_037.0));
+    }
+
+    /// r30：trace 的 NaN / ±Inf / 1e10 与官方一样是空响应（write deadline
+    /// 溢出），而不是回退到默认 1s。
+    #[tokio::test]
+    async fn trace_nan_inf_and_huge_are_silent() {
+        let _trace_serial = TEST_TRACE_SERIAL.lock().await;
+        for secs in [
+            "NaN",
+            "nan",
+            "Inf",
+            "%2BInf",
+            "infinity",
+            "1e10",
+            "10000000000",
+        ] {
+            let r = req(&format!(
+                "GET /debug/pprof/trace?seconds={secs} HTTP/1.1\r\nHost: x\r\n\r\n"
+            ));
+            let started = std::time::Instant::now();
+            let rep = reply(PprofScope::WebServer, &r).await.unwrap();
+            assert!(rep.is_silent(), "{secs} 应是空响应");
+            assert!(started.elapsed() < Duration::from_millis(500), "{secs}");
+        }
+    }
+
+    /// r30：客户端半关写（EOF）时，立即处理器仍回 200（biased select）；
+    /// 命名 delta 等待被取消后回官方同款 500 `context canceled\n`（不是 499）。
+    #[tokio::test]
+    async fn half_close_immediate_wins_and_delta_returns_context_canceled() {
+        let _serial = TEST_TRACE_SERIAL.lock().await;
+        let (mut client, mut server) = tokio::io::duplex(64);
+        tokio::io::AsyncWriteExt::shutdown(&mut client)
+            .await
+            .unwrap();
+        let r = req("GET /debug/pprof/ HTTP/1.1\r\nHost: x\r\n\r\n");
+        let rep = reply_watching_disconnect(PprofScope::WebServer, &r, &mut server)
+            .await
+            .unwrap();
+        assert_eq!(rep.status, 200, "半关写的 index 仍应 200，不能误判取消");
+
+        let (mut client, mut server) = tokio::io::duplex(64);
+        tokio::io::AsyncWriteExt::shutdown(&mut client)
+            .await
+            .unwrap();
+        let r = req("GET /debug/pprof/heap?seconds=30 HTTP/1.1\r\nHost: x\r\n\r\n");
+        let rep = reply_watching_disconnect(PprofScope::WebServer, &r, &mut server)
+            .await
+            .unwrap();
+        assert_eq!(rep.status, 500);
+        assert_eq!(rep.body, b"context canceled\n");
+    }
+
+    /// r30：取消语义对齐 Go request context 取消（官方半关写实测）：
+    /// trace/profile 立即回**更短的 200**；命名 delta 回 500
+    /// `context canceled\n`；等待立刻结束，CPU 采集锁很快释放。
     #[tokio::test]
     async fn cancellation_aborts_waits_promptly() {
+        let _trace_serial = TEST_TRACE_SERIAL.lock().await;
         // named delta：30s 的等待在 ~30ms 被取消。
         let cancel = PprofCancel::new();
         let c = cancel.clone();
@@ -2442,7 +2786,8 @@ mod tests {
         let rep = reply_cancellable(PprofScope::WebServer, &r, Some(cancel))
             .await
             .unwrap();
-        assert_eq!(rep.status, 499);
+        assert_eq!(rep.status, 500);
+        assert_eq!(rep.body, b"context canceled\n");
         assert!(
             started.elapsed() < Duration::from_secs(2),
             "delta 取消没生效：{:?}",
@@ -2461,15 +2806,17 @@ mod tests {
         let rep = reply_cancellable(PprofScope::WebServer, &r, Some(cancel))
             .await
             .unwrap();
-        assert_eq!(rep.status, 499);
+        assert_eq!(rep.status, 200);
+        assert_eq!(rep.content_type, "application/octet-stream");
+        assert!(rep.body.starts_with(b"go 1.26 trace"));
         assert!(
             started.elapsed() < Duration::from_secs(2),
             "trace 取消没生效：{:?}",
             started.elapsed()
         );
 
-        // profile：取消后返回 499；后台采集线程应在 50ms 粒度内醒来并释放
-        // PROFILE_LOCK（随后零等待 profile 必须 200，不能一直 500）。
+        // profile：取消后等阻塞采集线程按 50ms 粒度收尾，仍回更短的 200；
+        // PROFILE_LOCK 必须已经释放（随后 seconds=1 的 profile 必须 200，不能 500）。
         let cancel = PprofCancel::new();
         let c = cancel.clone();
         tokio::spawn(async move {
@@ -2481,7 +2828,9 @@ mod tests {
         let rep = reply_cancellable(PprofScope::WebServer, &r, Some(cancel))
             .await
             .unwrap();
-        assert_eq!(rep.status, 499);
+        assert_eq!(rep.status, 200);
+        assert_eq!(rep.content_type, "application/octet-stream");
+        assert!(!rep.body.is_empty(), "取消后仍应返回已采集到的 profile");
         assert!(
             started.elapsed() < Duration::from_secs(3),
             "profile 取消没生效：{:?}",
@@ -2489,9 +2838,7 @@ mod tests {
         );
         let mut released = false;
         for _ in 0..40 {
-            let r = req(
-                "GET /debug/pprof/profile?seconds=9223372036854775807 HTTP/1.1\r\nHost: x\r\n\r\n",
-            );
+            let r = req("GET /debug/pprof/profile?seconds=1 HTTP/1.1\r\nHost: x\r\n\r\n");
             if reply(PprofScope::WebServer, &r).await.unwrap().status == 200 {
                 released = true;
                 break;
@@ -2508,7 +2855,8 @@ mod tests {
         let rep = reply_cancellable(PprofScope::WebServer, &r, Some(cancel))
             .await
             .unwrap();
-        assert_eq!(rep.status, 499);
+        assert_eq!(rep.status, 500);
+        assert_eq!(rep.body, b"context canceled\n");
         assert!(started.elapsed() < Duration::from_millis(500));
     }
 
@@ -2516,12 +2864,14 @@ mod tests {
     /// 连接闸门）；释放后恢复。
     #[tokio::test]
     async fn long_waits_have_their_own_gate() {
+        let _serial = TEST_TRACE_SERIAL.lock().await;
         let mut permits = Vec::new();
         while let Ok(permit) = PPROF_WAIT_GATE.try_acquire() {
             permits.push(permit);
         }
         assert!(!permits.is_empty());
-        let r = req("GET /debug/pprof/trace?seconds=0.05 HTTP/1.1\r\nHost: x\r\n\r\n");
+        // 用命名 delta（不占全局 TRACE_LOCK；等待被本测试持有的闸门 503）。
+        let r = req("GET /debug/pprof/heap?seconds=1 HTTP/1.1\r\nHost: x\r\n\r\n");
         let started = std::time::Instant::now();
         let rep = reply(PprofScope::WebServer, &r).await.unwrap();
         assert_eq!(rep.status, 503);

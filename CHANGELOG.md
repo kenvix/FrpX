@@ -196,6 +196,46 @@
   exemption（vendored rustls 作为 path crate，无新增策略）；docs 全量清除
   trace-501/旧 admin/plugin 说明并修正配置示例与 nlink 片段。
 
+### Fixed
+
+- **Round 30（R30-07：VirtualNet 热重载回成功却沿用旧 TUN）** —— 问题：`client/src/reload.rs`
+  只拒绝 native ↔ official 的 `mode` 切换；official 模式改 `virtualNet.address` / `mtu`
+  后 reload 回成功，但启动时创建的 TUN / 路由 / 线协议运行时不变（停用再启用也复用旧
+  运行时）。结论：把 `[virtualNet]` 任一运行时字段（`mode` / `address` / `mtu` /
+  `autoAssign` / `network` / `gateway` / `subnet` / `serverPort`）变化，或启动时已启用
+  却要停用，统一判为“需要重启”并以 400 拒绝、列出变化字段；proxies / visitors 仍正常
+  热重载。回归测试：`client/src/reload.rs::reload_rejects_official_virtual_net_address_mtu_changes_until_restart`、
+  `virtual_net_restart_fields_compare_all_runtime_fields`、
+  `virtual_net_restart_message_covers_change_and_disable`。
+- **Round 30（NatHole mode-4 0/3 → 22/22 + 官方 `httpPlugins`/PROXY 协议）** ——
+  修复官方 frpc 作为 mode-4 receiver 时因 NFRP server 缺少 sender 侧 1s
+  `NatHoleResp` 延迟而丢结果（真实网络 NS+官方 visitor 0/3 → 22/22 mode-4 通过）；
+  补齐 15ms/IP 随机端口后台节流、257×5×2ms 接收节奏、Windows `timeBeginPeriod(1)`、
+  `recv_from` 瞬时错误容忍。httpPlugins 改为仅 200、跟随 301/302/303/307/308、
+  query 顺序/`client_spec`/CloseProxy 断线通知/系统根证书；PROXY protocol 服务端
+  `dst_addr` 填 `LocalAddr`（TCP/HTTPS/tcpmux/visitor）；UDP 实现 PROXY v2 DGRAM
+  (0x12/0x22) 首包、读写双向重置 30s 会话超时、SUDP provider Ping 转发、严格
+  v2 codec/编码校验。
+- **Round 30（vhost/plugin/admin/pprof + 安全）** —— `Connection: content-length /
+  transfer-encoding / host` 不再误删请求 framing/Host（Go `req.ContentLength`/
+  `Host` 独立字段语义）；h2c 固定长度响应首字节即发（不再等 64KiB）、103→200
+  回归与 GOAWAY 在途完成验证；客户端 static_file Go `parseRange` 全语义
+  （sum>size→200、空项、suffix 0、If-Match/If-None-Match `*` token、目录 IMS）、
+  auto-gzip CL0/204/304 不再误解码、http_proxy 2KiB 阈值后流式 chunked/解压、
+  任意 scheme/HTTPS 绝对 URI 与 `OPTIONS *`；admin v2 method 405 空 body、
+  clean-path 301、pprof Go 1.26 溢出/并发/半关闭语义、metrics nosniff；
+  CIDR `::ffff:` 映射网段、run_id `unicode.IsPrint`、mapped IPv6 loopback 修复。
+- **Round 30（配置/OIDC/SSH/VNet/性能/跨平台）** —— `maxPoolCount` 0→5 运行时、
+  `maxDays` 0→3、`sshTunnelGateway.bindPort` i64、legacy includes 同名 last-wins、
+  legacy 未知 plugin/`virtual_net` verify 对齐；OIDC 冷启动同步刷新后重新检查
+  discovery alg allowlist；SSH key-auth 忽略错误 `--token`（AlwaysAuthPass）、
+  `--help` 干净退出、成功 banner；官方 VNet 模式 reload 校验全部运行时字段。
+  HTTP.sys 小 GET c1 与 raw 持平（~1.04×；c8/c32 仍需安静主机复测）；`resp_body`
+  栈固定消除 ~43.8KB/request 分配；1MiB tcpMux=false 尾部丢失修复后上传错误归零。
+  WSL2 全量测试 2723 通过/3 失败（其中 2 为环境/并行 flake，1 在修后通过），
+  io_uring 30/30、`--no-default-features` 与 release build 通过；fuzz/Cargo.lock
+  刷新并新增 CI lockfile 同步门。
+
 ### Docs
 
 - **Unreleased · 2026-11-21** —— 问题：README 里 pprof 被写成「Unix 有，Windows 501」，

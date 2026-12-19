@@ -444,6 +444,10 @@ async fn work_conn_flow(
             proxy_name.to_string(),
             nfrp_common::config::clamp_udp_packet_size(link.cfg.udp_packet_size),
             &link.cfg.dns_server,
+            // 官方 client/proxy/udp.go 与 sudp.go 都把代理的
+            // `transport.proxyProtocolVersion` 交给 UDP Forwarder；普通 udp
+            // 与 sudp provider 共用同一条本地 UDP 转发路径。
+            proxy.proxy_protocol_version(),
         )
         .await;
     }

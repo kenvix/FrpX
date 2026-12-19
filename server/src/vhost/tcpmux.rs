@@ -552,6 +552,7 @@ pub(super) async fn handle_tcpmux<S>(
     table: Arc<VhostTable>,
     opts: VhostOpts,
     registry: Arc<Registry>,
+    local_addr: Option<SocketAddr>,
 ) -> Result<()>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
@@ -689,13 +690,20 @@ where
         WorkConnWait::Unavailable => return Err(anyhow!("等待工作连接超时")),
     };
     let mut work_conn: FrpConn = work.conn;
-    // 与 http / https 一样不下发 `dst_addr`：官方 frpc 会把它当 TCP 地址解析，
-    // 域名解析失败就直接关掉工作连接。
+    // 官方 `handleUserTCPConnection` → `GetWorkConnFromPool(userConn.RemoteAddr(),
+    // userConn.LocalAddr())`：与 HTTPS 一样，把 visitor 连接的本地地址作为
+    // `dst_addr/dst_port` 下发（PROXY protocol 头的目的地址）。
+    let (dst_addr, dst_port) = match local_addr {
+        Some(a) => (a.ip().to_string(), a.port()),
+        None => (String::new(), 0),
+    };
     work_conn
         .send_msg(&FrpMessage::StartWorkConn(StartWorkConn {
             proxy_name: route.proxy_name.clone(),
             src_addr: peer.ip().to_string(),
+            dst_addr,
             src_port: peer.port(),
+            dst_port,
             ..Default::default()
         }))
         .await
@@ -861,7 +869,8 @@ mod tests {
         let addr = listener.local_addr().expect("local addr");
         let task = tokio::spawn(async move {
             let (stream, peer) = listener.accept().await.expect("accept");
-            handle_tcpmux(stream, peer, table, opts, registry).await
+            let local_addr = stream.local_addr().ok();
+            handle_tcpmux(stream, peer, table, opts, registry, local_addr).await
         });
         let visitor = tokio::net::TcpStream::connect(addr)
             .await
@@ -1231,12 +1240,14 @@ mod tests {
         let reg = registry.clone();
         let task = tokio::spawn(async move {
             let (stream, peer) = listener.accept().await.expect("accept");
+            let local_addr = stream.local_addr().ok();
             handle_tcpmux(
                 stream,
                 peer,
                 table,
                 VhostOpts::new(VhostKind::TcpMux, false),
                 reg,
+                local_addr,
             )
             .await
         });

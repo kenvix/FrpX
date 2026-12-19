@@ -15,6 +15,9 @@
 //! * 只影响 proxies / visitors / `start`：`serverAddr`、`token`、`transport`、
 //!   `webServer` 监听参数等启动期固化的全局字段不会被重载修改，和官方
 //!   "global client parameters won't be modified except 'start'" 一致；
+//!   `[virtualNet]` 的运行时字段（`mode` / `address` / `mtu` / native 字段）
+//!   同样只在启动时创建 / 生效：修改它们或在启动时已启用后要停用，会被明确
+//!   拒绝并提示重启（不同于官方“只检查是否启用过、静默沿用旧 TUN”的做法）；
 //! * 未变化的代理保留原条目（限流器 / 健康检查状态 / 注册状态都不动）；
 //!   新增、修改、删除的代理更新进程级 [`ProxyTable`] 后重建一次控制会话完成
 //!   注册 / 回收；只有 visitor 变化时不动控制会话，只重启 visitor 任务。
@@ -52,6 +55,7 @@ use std::{
 };
 
 use nfrp_common::config::{ClientConfig, ProxyConfig, VisitorConfig};
+use nfrp_common::VirtualNetConfig;
 use serde::Serialize;
 use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, info, warn};
@@ -940,6 +944,78 @@ fn load_and_validate(
     Ok(new_cfg)
 }
 
+/// 启动时固化、reload 不会重建的 VirtualNet 运行参数（按配置字段名列出）。
+///
+/// `address` / `mtu` 决定 TUN；`mode` 决定线协议；其余是 native 注册 / 路由参数。
+/// 空 `mode` 与 `native` 语义相同，比较时归一化；其余字段按有效值去首尾空白后比较。
+fn virtual_net_restart_fields(
+    startup: &VirtualNetConfig,
+    next: &VirtualNetConfig,
+) -> Vec<&'static str> {
+    let mut changed = Vec::new();
+    if !startup
+        .normalized_mode()
+        .eq_ignore_ascii_case(next.normalized_mode())
+    {
+        changed.push("mode");
+    }
+    if startup.address.trim() != next.address.trim() {
+        changed.push("address");
+    }
+    if startup.auto_assign != next.auto_assign {
+        changed.push("autoAssign");
+    }
+    if startup.network.trim() != next.network.trim() {
+        changed.push("network");
+    }
+    if startup.gateway.trim() != next.gateway.trim() {
+        changed.push("gateway");
+    }
+    if startup.subnet.trim() != next.subnet.trim() {
+        changed.push("subnet");
+    }
+    if startup.mtu != next.mtu {
+        changed.push("mtu");
+    }
+    if startup.server_port != next.server_port {
+        changed.push("serverPort");
+    }
+    changed
+}
+
+/// 判断本次 reload 是否改了启动期固化的 VirtualNet 字段；返回给 API 的重试/重启提示。
+///
+/// 官方 `reloadConfigFromSourcesLocked` 只检查“启动时有 VNet runtime”，并不比较
+/// `address` / `mtu`，所以改了这些字段也会回成功、但实际仍是旧 TUN。NFrp 在这里明确
+/// 拒绝并让用户重启，避免“配置显示成功、运行值没变”。`mode` 切换（native ↔ official）
+/// 同样包含在内，不再单独维护第二套判据。
+fn virtual_net_reload_restart_message(
+    startup: &VirtualNetConfig,
+    next: &VirtualNetConfig,
+) -> Option<String> {
+    // 启动时没起 VNet 运行时：若新配置启用它，`preflight_client_config` 的
+    // `virtual_net_runtime_enabled` 检查会先报“需要重启”；这里不重复报。
+    if !startup.is_enabled() {
+        return None;
+    }
+    if !next.is_enabled() {
+        return Some(
+            "VirtualNet 在启动时已启用，热重载不能停用（TUN / 路由 / 线协议运行时只创建一次）；\
+             请重启客户端使停用生效"
+                .to_string(),
+        );
+    }
+    let changed = virtual_net_restart_fields(startup, next);
+    if changed.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "VirtualNet 配置字段 [{}] 在启动时固化，热重载不会重建 TUN / 路由 / 线协议运行时；\
+         请重启客户端使新值生效，或将这些字段改回启动时的值",
+        changed.join("、")
+    ))
+}
+
 /// 应用一份已通过校验的新配置到运行态（纯内存操作，不碰网络；测试可直接调）。
 ///
 /// 返回 `(outcome, restart_session, restart_visitors)` 中的 outcome 里带两个
@@ -1113,17 +1189,13 @@ pub async fn handle_request(req: ReloadRequest, ctx: ReloadApplyCtx<'_>) -> Relo
         }
     };
 
-    // 官方/native 两条 VirtualNet 线协议在启动时就定了：TUN 与运行时只建一次，
-    // reload 不会重建它们。只改 `mode`（native ↔ official）而要求热切换会让
-    // visitor 选了另一条通道、TUN 却还归旧运行时，明确要求重启。
-    if new_cfg.virtual_net.is_enabled()
-        && new_cfg.virtual_net.is_official_mode() != ctx.cfg.virtual_net.is_official_mode()
+    // VirtualNet 的 TUN、路由与线协议运行时只在启动时创建一次。reload 既不重建
+    // 也不更新它们，所以不是把新文件原样写回就能生效：address / mtu / mode 等任何
+    // 字段变化（或停用）都明确拒绝并提示重启，避免回成功但仍旧使用旧 TUN。
+    if let Some(message) =
+        virtual_net_reload_restart_message(&ctx.cfg.virtual_net, &new_cfg.virtual_net)
     {
-        let err = ReloadError::invalid_argument(
-            "VirtualNet mode（native / official）是启动期固化的，热重载不能切换；\
-             请重启客户端，或把 [virtualNet] mode 改回启动时的值"
-                .to_string(),
-        );
+        let err = ReloadError::invalid_argument(message);
         warn!("热重载被拒：{err}");
         let _ = reply.send(Err(err));
         return ReloadDisposition::default();
@@ -1172,6 +1244,17 @@ pub async fn handle_request(req: ReloadRequest, ctx: ReloadApplyCtx<'_>) -> Relo
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    /// 两个 reload 测试都会改写进程级 `ADMIN`，串行执行，避免并行测试互相清掉状态。
+    static ADMIN_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    struct ResetAdmin;
+
+    impl Drop for ResetAdmin {
+        fn drop(&mut self) {
+            *ADMIN.write().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+    }
 
     fn proxy(name: &str) -> ProxyConfig {
         ProxyConfig {
@@ -1678,6 +1761,8 @@ mod tests {
     /// 全局 AdminState 的读/写 + reload 通道回环（不碰网络）。
     #[tokio::test]
     async fn admin_state_roundtrip_and_reload_channel() {
+        let _admin_guard = ADMIN_TEST_LOCK.lock().await;
+        let _reset_admin = ResetAdmin;
         let dir = std::env::temp_dir().join(format!(
             "nfrp-reload-test-{}-{}",
             std::process::id(),
@@ -1724,7 +1809,190 @@ mod tests {
         task.await.unwrap();
 
         let _ = std::fs::remove_dir_all(&dir);
-        // 清掉全局状态，避免影响同进程其它测试。
-        *ADMIN.write().unwrap() = None;
+    }
+
+    #[test]
+    fn virtual_net_restart_fields_compare_all_runtime_fields() {
+        let base = VirtualNetConfig {
+            address: "100.86.1.1/24".into(),
+            ..Default::default()
+        };
+        assert!(virtual_net_restart_fields(&base, &base).is_empty());
+
+        let mut mode = base.clone();
+        mode.mode = "official".into();
+        assert_eq!(virtual_net_restart_fields(&base, &mode), vec!["mode"]);
+
+        // `mode` 留空与原生的 `"native"` 等价，不算变化；大小写也不应误报。
+        let mut native_explicit = base.clone();
+        native_explicit.mode = "native".into();
+        assert!(virtual_net_restart_fields(&base, &native_explicit).is_empty());
+        let mut official_upper = mode.clone();
+        official_upper.mode = "OFFICIAL".into();
+        assert!(virtual_net_restart_fields(&mode, &official_upper).is_empty());
+
+        for (field, mutate) in [
+            (
+                "address",
+                (|c: &mut VirtualNetConfig| c.address = "100.86.2.1/24".into())
+                    as fn(&mut VirtualNetConfig),
+            ),
+            ("autoAssign", |c: &mut VirtualNetConfig| {
+                c.auto_assign = true
+            }),
+            ("network", |c: &mut VirtualNetConfig| {
+                c.network = "other".into()
+            }),
+            ("gateway", |c: &mut VirtualNetConfig| {
+                c.gateway = "100.86.1.254".into()
+            }),
+            ("subnet", |c: &mut VirtualNetConfig| {
+                c.subnet = "100.86.1.0/24".into()
+            }),
+            ("mtu", |c: &mut VirtualNetConfig| c.mtu = 1300),
+            ("serverPort", |c: &mut VirtualNetConfig| {
+                c.server_port = 7003
+            }),
+        ] {
+            let mut next = base.clone();
+            mutate(&mut next);
+            assert_eq!(
+                virtual_net_restart_fields(&base, &next),
+                vec![field],
+                "{field} 变化必须检出"
+            );
+        }
+
+        // 同时改 address / mtu 时两个字段都要报出来。
+        let mut both = base.clone();
+        both.address = "100.86.2.1/24".into();
+        both.mtu = 1300;
+        assert_eq!(
+            virtual_net_restart_fields(&base, &both),
+            vec!["address", "mtu"]
+        );
+    }
+
+    #[test]
+    fn virtual_net_restart_message_covers_change_and_disable() {
+        let startup = VirtualNetConfig {
+            address: "100.86.1.1/24".into(),
+            mode: "official".into(),
+            ..Default::default()
+        };
+        assert!(virtual_net_reload_restart_message(&startup, &startup).is_none());
+
+        let mut changed = startup.clone();
+        changed.address = "100.86.1.2/24".into();
+        changed.mtu = 1300;
+        let message = virtual_net_reload_restart_message(&startup, &changed)
+            .expect("address/mtu 变化必须被判为需要重启");
+        assert!(message.contains("address、mtu"), "{message}");
+        assert!(message.contains("重启"), "{message}");
+        assert!(message.contains("TUN"), "{message}");
+
+        let disabled = VirtualNetConfig::default();
+        let message = virtual_net_reload_restart_message(&startup, &disabled)
+            .expect("启动时启用后不能热停用");
+        assert!(message.contains("不能停用"), "{message}");
+        assert!(message.contains("重启"), "{message}");
+
+        // 启动时没启用：preflight 的 runtime-enabled 检查负责拒绝新启用；
+        // 这里不重复报，避免改变原有错误路径。
+        assert!(virtual_net_reload_restart_message(&disabled, &startup).is_none());
+    }
+
+    /// 回归 R30-07：official 模式的 address / mtu 变化不能回成功却沿用旧 TUN。
+    #[tokio::test]
+    async fn reload_rejects_official_virtual_net_address_mtu_changes_until_restart() {
+        let _admin_guard = ADMIN_TEST_LOCK.lock().await;
+        let _reset_admin = ResetAdmin;
+        let dir = std::env::temp_dir().join(format!(
+            "nfrp-reload-vnet-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("client.toml");
+        let config = |address: &str, mtu: u32| {
+            format!(
+                "serverAddr = \"127.0.0.1\"\n\
+                 auth.token = \"test-token\"\n\
+                 featureGates = {{ VirtualNet = true }}\n\
+                 virtualNet.address = \"{address}\"\n\
+                 virtualNet.mode = \"official\"\n\
+                 virtualNet.mtu = {mtu}\n"
+            )
+        };
+        std::fs::write(&path, config("100.86.1.1/24", 1400)).unwrap();
+        let startup = Arc::new(
+            nfrp_common::config::load_client_config(&path, true).expect("启动配置应可加载"),
+        );
+
+        let (handle, _rx) = channel();
+        install(path.clone(), Vec::new(), Vec::new(), handle);
+        let table = ProxyTable::from_iter(std::iter::empty::<ProxyConfig>());
+        let store = Arc::new(store::Store::from_config(&startup).unwrap());
+        let health = health::Monitor::detached();
+        let mut current_visitors = Vec::new();
+
+        // 同一 mode，只改 address + mtu：旧实现会回成功并保留旧 TUN。
+        std::fs::write(&path, config("100.86.1.2/24", 1300)).unwrap();
+        let (reply, reply_rx) = oneshot::channel();
+        let disposition = handle_request(
+            ReloadRequest {
+                strict: true,
+                reply,
+            },
+            ReloadApplyCtx {
+                cfg: &startup,
+                proxies: &table,
+                health: &health,
+                store: &store,
+                current_visitors: &mut current_visitors,
+                hub: None,
+            },
+        )
+        .await;
+        assert_eq!(disposition, ReloadDisposition::default());
+        let err = reply_rx
+            .await
+            .expect("handle_request 应回复")
+            .expect_err("address/mtu 变化必须拒绝，不能回成功沿用旧 TUN");
+        assert_eq!(err.kind(), ReloadErrorKind::InvalidArgument);
+        assert!(err.message().contains("address、mtu"), "{err}");
+        assert!(err.message().contains("重启"), "{err}");
+        assert!(current_visitors.is_empty());
+
+        // 把字段改回启动值后，同一份配置的 reload 必须恢复正常（不误伤普通
+        // 无变化 reload / 仅 proxies/visitors 变化的热重载路径）。
+        std::fs::write(&path, config("100.86.1.1/24", 1400)).unwrap();
+        let (reply_ok, reply_ok_rx) = oneshot::channel();
+        let disposition = handle_request(
+            ReloadRequest {
+                strict: true,
+                reply: reply_ok,
+            },
+            ReloadApplyCtx {
+                cfg: &startup,
+                proxies: &table,
+                health: &health,
+                store: &store,
+                current_visitors: &mut current_visitors,
+                hub: None,
+            },
+        )
+        .await;
+        assert_eq!(disposition, ReloadDisposition::default());
+        let outcome = reply_ok_rx
+            .await
+            .expect("handle_request 应回复")
+            .expect("字段与启动值一致时 reload 必须成功");
+        assert!(!outcome.restart_session && !outcome.restart_visitors);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -106,7 +106,7 @@ nfrp-client stop                # 停掉运行中的实例
 
 - **插件**：`static_file` 对齐 `MakeHTTPGzipHandler` 怪癖、multi-range、`If-Range`、条件校验与 index symlink confinement；`http_proxy` 对齐认证、CONNECT、gzip、CL/缓冲与重复 Host 400；桥接 SNI/Host 421 支持任意 scheme 的绝对 URI authority，SOCKS5 失败回 REP 5/4、成功回真实 BND。
 - **配置 / OIDC**：legacy INI include 不再要求 `[common]`，`localIP` 缺省 127.0.0.1，`localPort` 缺省/空为 0；`proxyProtocolVersion` 精确匹配并位于 `[proxies.transport]`；`-c ""` 等同未指定配置。OIDC 客户端增加同步 JWKS 刷新、issuer/alg 校验，并在官方 frps 上回退到配置 `user` 作为 wire 名。
-- **NLink / VNet**：`features=[]` 不发 preamble；`batch_work_conn` 双方协商并以服务端为上限；`knock_secret` 启用内置 knocker（仅显式 TCP `remotePort`，需与访客同源 IP）。`virtualNet.mode = "official"` 仅在 NFrp 客户端启用，使用官方 STCP `virtual_net` wire，支持 IPv4/IPv6 互通；启动期固化。
+- **NLink / VNet**：`features=[]` 不发 preamble；`batch_work_conn` 双方协商并以服务端为上限；`knock_secret` 启用内置 knocker（仅显式 TCP `remotePort`，需与访客同源 IP）。`virtualNet.mode = "official"` 仅在 NFrp 客户端启用，使用官方 STCP `virtual_net` wire，支持 IPv4/IPv6 互通；整个 `[virtualNet]` 运行参数（mode/address/mtu 等）启动期固化，reload 修改会 400 提示重启。
 
 ## 许可
 

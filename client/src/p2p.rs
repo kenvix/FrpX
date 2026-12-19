@@ -46,7 +46,7 @@
 //! 一个交给 quinn，一个留着发打洞包。
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     net::SocketAddr,
     pin::Pin,
     sync::{
@@ -100,6 +100,28 @@ const PUNCH_TIMEOUT: Duration = Duration::from_secs(8);
 const NATHOLE_STUN_BUDGET: Duration = Duration::from_secs(6);
 /// 官方 `nathole.ListLocalIPsForNatHole(10)` 的条数上限。
 const NATHOLE_MAX_ASSISTED_ADDRS: usize = 10;
+
+#[cfg(windows)]
+#[link(name = "winmm")]
+extern "system" {
+    fn timeBeginPeriod(period: u32) -> u32;
+}
+
+/// Windows 默认计时器粒度 ~15.6ms，会把 Tokio 的 `sleep(2ms)` 拉长到 ~15.6ms：
+/// 官方 receiver 的 257×5 个端口范围探测约 2.6s，不抬分辨率时 NFRP 会变成
+/// ~20s，mode4 的时序窗口直接错过。`timeBeginPeriod(1)` 后约 2.1ms（与
+/// `common/src/vnet/tun_windows.rs` 的同类修复一致）；进程级设置，只需一次。
+fn ensure_high_resolution_timer() {
+    #[cfg(windows)]
+    {
+        static ONCE: OnceLock<()> = OnceLock::new();
+        ONCE.get_or_init(|| {
+            // TIMERR_NOERROR == 0；失败时退回系统计时器粒度，不致命。
+            let _ = unsafe { timeBeginPeriod(1) };
+        });
+    }
+}
+
 /// 打洞包的发送间隔：比 QUIC 的重传间隔密一些，保证洞一直是热的。
 const PUNCH_INTERVAL: Duration = Duration::from_millis(50);
 /// 牵线阶段 HELLO 的重发间隔（UDP 会丢包，且要等慢一拍的对端）。
@@ -1127,6 +1149,77 @@ async fn send_nathole_sid(
         .with_context(|| format!("向 NatHole 候选地址 {addr} 发送 Sid 失败"))
 }
 
+/// 官方 `sendSidMessageToRandomPorts` 的等价后台任务：每个随机端口向所有
+/// 唯一候选 IP 发送，每个 IP 之间 `sleep(15ms)`（与官方 `nathole.go:406-442`
+/// 的 `time.Sleep(time.Millisecond * 15)` 一致）。官方在 goroutine 里并发发送；
+/// 这里由 `official_make_hole` spawn，`cancel` 在函数返回/被取消时结束任务。
+#[allow(clippy::too_many_arguments)]
+async fn send_random_ports_throttled(
+    socks: Vec<UdpSocket>,
+    candidate_addrs: Vec<String>,
+    sid: String,
+    txn: String,
+    key: Vec<u8>,
+    dns_server: String,
+    count: usize,
+    mut cancel: tokio::sync::oneshot::Receiver<()>,
+) {
+    let mut ips: Vec<String> = Vec::new();
+    for addr in &candidate_addrs {
+        if let Some((ip, _)) = addr.rsplit_once(':') {
+            if !ips.iter().any(|existing| existing == ip) {
+                ips.push(ip.to_string());
+            }
+        }
+    }
+    let mut seed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos() as u64
+        ^ (sid
+            .bytes()
+            .fold(0u64, |a, b| a.wrapping_mul(131).wrapping_add(b as u64)));
+    let mut used = HashSet::<u16>::new();
+    for _ in 0..count {
+        if cancel.try_recv().is_ok() {
+            return;
+        }
+        // 官方 `getUnusedPort`：随机端口最多重试 10 次避开重复。
+        let mut port = 0u16;
+        for _ in 0..10 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            let candidate = 1024u16 + (seed % (65535u64 - 1024)) as u16;
+            if used.insert(candidate) {
+                port = candidate;
+                break;
+            }
+        }
+        if port == 0 {
+            continue;
+        }
+        for ip in &ips {
+            for s in &socks {
+                let _ = send_nathole_sid(
+                    s,
+                    &format!("{ip}:{port}"),
+                    &sid,
+                    &txn,
+                    &key,
+                    false,
+                    &dns_server,
+                )
+                .await;
+            }
+            tokio::select! {
+                _ = &mut cancel => return,
+                _ = tokio::time::sleep(Duration::from_millis(15)) => {}
+            }
+        }
+    }
+}
+
 /// 官方 `nathole.MakeHole` 的等价实现（核心模式；TTL/随机端口由服务端
 /// `detect_behavior` 驱动）。
 async fn official_make_hole(
@@ -1135,6 +1228,7 @@ async fn official_make_hole(
     key: &[u8],
     dns_server: &str,
 ) -> Result<(UdpSocket, SocketAddr)> {
+    ensure_high_resolution_timer();
     let b = &resp.detect_behavior;
     let role_sender = b.role == "sender";
     // 额外监听 socket 必须与主 socket 同地址族：IPv6 STUN 路径下仍绑
@@ -1156,10 +1250,40 @@ async fn official_make_hole(
             }
         }
     }
+    // 官方 `sendSidMessageToRandomPorts` 在独立 goroutine 里以 **15ms/IP**
+    // 节流发送（mode4 sender = 1000 端口 ≈ 15 秒），与等待探测包并发。
+    // 旧实现同步连发 1000 个包：没有节流（真实 NAT/Windows 下易丢），并且
+    // 全部发完前不能开始接收对端的回复（mode4 下会撞上对端响应/超时）。
+    // 复制同一 UDP 句柄给后台任务（共享本地端口与 NAT 映射），主 socket 保持
+    // 立即可读。
+    let mut random_socks = Vec::new();
+    if b.send_random_ports > 0 {
+        let mut originals = Vec::with_capacity(socks.len());
+        for s in socks {
+            let std_sock = s.into_std().context("复制官方 NatHole UDP socket 失败")?;
+            match std_sock.try_clone() {
+                Ok(dup) => {
+                    originals.push(
+                        UdpSocket::from_std(std_sock).context("恢复 NatHole UDP socket 失败")?,
+                    );
+                    random_socks.push(
+                        UdpSocket::from_std(dup).context("包装 NatHole 随机发送 socket 失败")?,
+                    );
+                }
+                Err(e) => {
+                    debug!("复制 NatHole UDP socket 失败，本次跳过随机端口发送：{e}");
+                    originals.push(
+                        UdpSocket::from_std(std_sock).context("恢复 NatHole UDP socket 失败")?,
+                    );
+                }
+            }
+        }
+        socks = originals;
+    }
     let txn = nfrp_common::util::new_run_id();
     let orig_ttls: Vec<Option<u32>> = socks.iter().map(|s| s.ttl().ok()).collect();
     if b.ttl > 0 {
-        for s in &socks {
+        for s in socks.iter().chain(random_socks.iter()) {
             let _ = s.set_ttl(b.ttl as u32);
         }
     }
@@ -1181,57 +1305,53 @@ async fn official_make_hole(
         }
     }
     if !b.candidate_ports.is_empty() {
+        // 对齐官方 `nathole.MakeHole` + `sendSidMessageToRangePorts`：
+        // * `parseIPs` / `slices.Compact` 后同一 IP 只发一次（旧实现按
+        //   candidateAddrs 原样循环，同一 IP 的两个地址发了双份）；
+        // * 外层是每个监听 socket，内层才是 IP / 端口范围；
+        // * 每个端口 `sleep(2ms)` **每个 socket 各睡一次** —— receiver 的
+        //   257 个 socket × 5 个候选端口 ≈ 2.57 秒（旧实现把 sleep 放在
+        //   socket 循环外，只花 ~20ms，且发包数翻倍）。这是官方 receiver
+        //   的建洞时序，mode4 下与 sender 3 秒延迟配合。
+        let mut candidate_ips: Vec<String> = Vec::new();
         for a in &resp.candidate_addrs {
-            let Some((ip, _)) = a.rsplit_once(':') else {
-                continue;
-            };
-            for r in &b.candidate_ports {
-                if r.from <= 0 || r.to < r.from {
-                    continue;
+            if let Some((ip, _)) = a.rsplit_once(':') {
+                if !candidate_ips.iter().any(|existing| existing == ip) {
+                    candidate_ips.push(ip.to_string());
                 }
-                for p in (r.from as u16)..=(r.to.min(65535) as u16) {
-                    let addr = format!("{ip}:{p}");
-                    for s in &socks {
+            }
+        }
+        for s in &socks {
+            for ip in &candidate_ips {
+                for r in &b.candidate_ports {
+                    if r.from <= 0 || r.to < r.from {
+                        continue;
+                    }
+                    for p in (r.from as u16)..=(r.to.min(65535) as u16) {
+                        let addr = format!("{ip}:{p}");
                         let _ = send_nathole_sid(s, &addr, &resp.sid, &txn, key, false, dns_server)
                             .await;
-                    }
-                    tokio::time::sleep(Duration::from_millis(2)).await;
-                }
-            }
-        }
-    }
-    if b.send_random_ports > 0 {
-        let mut seed = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos() as u64
-            ^ (resp
-                .sid
-                .bytes()
-                .fold(0u64, |a, b| a.wrapping_mul(131).wrapping_add(b as u64)));
-        for _ in 0..b.send_random_ports.min(2000) {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            let port = 1024u16 + (seed % (65535u64 - 1024)) as u16;
-            for a in &resp.candidate_addrs {
-                if let Some((ip, _)) = a.rsplit_once(':') {
-                    for s in &socks {
-                        let _ = send_nathole_sid(
-                            s,
-                            &format!("{ip}:{port}"),
-                            &resp.sid,
-                            &txn,
-                            key,
-                            false,
-                            dns_server,
-                        )
-                        .await;
+                        tokio::time::sleep(Duration::from_millis(2)).await;
                     }
                 }
             }
         }
     }
+    let (random_cancel_tx, random_cancel_rx) = tokio::sync::oneshot::channel::<()>();
+    let random_handle = if b.send_random_ports > 0 && !random_socks.is_empty() {
+        Some(tokio::spawn(send_random_ports_throttled(
+            random_socks,
+            resp.candidate_addrs.clone(),
+            resp.sid.clone(),
+            txn.clone(),
+            key.to_vec(),
+            dns_server.to_string(),
+            b.send_random_ports.min(2000) as usize,
+            random_cancel_rx,
+        )))
+    } else {
+        None
+    };
     for (s, ttl) in socks.iter().zip(orig_ttls) {
         if let Some(ttl) = ttl {
             let _ = s.set_ttl(ttl);
@@ -1253,8 +1373,18 @@ async fn official_make_hole(
         set.spawn(async move {
             let mut buf = vec![0u8; 2048];
             loop {
-                let Ok((n, from)) = s.recv_from(&mut buf).await else {
-                    return;
+                let (n, from) = match s.recv_from(&mut buf).await {
+                    Ok(v) => v,
+                    Err(e) => {
+                        // Windows 下向已关闭的 UDP 端口发包会收到 ICMP port
+                        // unreachable，下一次 recv_from 返回 WSAECONNRESET
+                        // (10054)；这不是 socket 永久损坏。官方 Go 的
+                        // waitDetectMessage 会继续等，这里也必须继续等到
+                        // 总 deadline（与 KCP 路径的同类修复一致）。
+                        debug!("官方 NatHole recv_from 暂时失败，继续等待：{e}");
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                        continue;
+                    }
                 };
                 let Ok(m) = nfrp_common::nathole::decode_sid(&buf[..n], &key) else {
                     continue;
@@ -1282,6 +1412,11 @@ async fn official_make_hole(
     let remain = deadline.saturating_duration_since(Instant::now());
     let got = tokio::time::timeout(remain, rx.recv()).await;
     set.abort_all();
+    let _ = random_cancel_tx.send(());
+    if let Some(handle) = random_handle {
+        handle.abort();
+        let _ = handle.await;
+    }
     match got {
         Ok(Some(pair)) => Ok(pair),
         Ok(None) => bail!("官方 NatHole 所有监听 socket 均已退出"),
@@ -2478,60 +2613,78 @@ mod tests {
 
     /// 迷你牵线服务：把两个 peer 的地址互换（逻辑与服务端 `P2PHub` 一致）。
     ///
-    /// 与服务端的差别只有"没有超时回收"，行为上必须一一对应：
-    /// **按角色分别攒地址**，凑齐两个角色后把对方的全部采样地址下发出去，
-    /// 端口预测才有输入。
+    /// 与服务端的差别只有"没有超时回收"；行为上必须一一对应：
+    /// **按角色分别攒地址**，凑齐两个角色后先等采样窗口，攒齐 main + 采样
+    /// socket 的 HELLO，再把对端的完整地址列表下发到本角色的**全部**观测地址。
     ///
-    /// **按角色分别攒地址**，凑齐两个角色后把对方的全部采样地址下发出去，
-    /// 端口预测才有输入。
-    ///
-    /// 注：这个替身**只服务一轮**就 `return`。
-    /// 本轮曾试着改成常驻循环，A/B 对照（各 5 次全组）
-    /// 显示**无实质改善**（0/5 → 1/5，属噪声），已回滚。
-    /// 真正的偶发失败原因（云端 Linux 上 p2p 全组 0/5）**尚未定位**，
-    /// 见 `tmp/TRIAGE-2026-10-18.md`。
+    /// 旧实现凑齐即回包并 `return`：若先到的是采样 socket，对端只拿到采样
+    /// 端口（打不通），回包也只发往只发不读的采样 socket，于是
+    /// `full_p2p_over_rendezvous` 在 Linux 上随机超时（云端 Linux 的 p2p 全组
+    /// 偶发失败即来源于此）。真实服务端在 `PAIR_SETTLE` 采样窗口后向双方全部
+    /// 观测地址回包，并保留会话应答重试。
     async fn mini_rendezvous(sock: UdpSocket) {
         let mut buf = [0u8; 512];
         // role -> (观测到的地址列表, 该角色声明的传输)
         let mut seen: HashMap<Role, (Vec<SocketAddr>, Transport)> = HashMap::new();
+        let mut paired_at: Option<tokio::time::Instant> = None;
+        let mut last_sid = String::new();
         loop {
-            let Ok((n, peer)) = sock.recv_from(&mut buf).await else {
-                break;
+            // 与真实 P2PHub 一样：首次凑齐两个角色后先等一个采样窗口，把 main +
+            // 采样 socket 的 HELLO 都攒齐，再向双方的全部观测地址下发完整列表。
+            let settle_at = paired_at;
+            let settle = async move {
+                match settle_at {
+                    Some(at) => tokio::time::sleep_until(at + Duration::from_millis(300)).await,
+                    None => std::future::pending::<()>().await,
+                }
             };
-            let Some(Packet::Hello {
-                role,
-                sid,
-                transport,
-            }) = p2p::decode(&buf[..n])
-            else {
-                continue;
-            };
-            let (addrs, t) = seen.entry(role).or_insert((Vec::new(), transport));
-            if !addrs.contains(&peer) {
-                addrs.push(peer);
-            }
-            *t = transport;
-
-            let Some((other_addrs, _)) = seen.get(&role.peer()) else {
-                continue;
-            };
-            // 传输由 visitor 说了算（与服务端 P2PHub::register 一致）
-            let chosen = seen
-                .get(&Role::Visitor)
-                .map(|(_, t)| *t)
-                .unwrap_or(transport);
-            let mine = seen[&role].0.clone();
-            let other = other_addrs.clone();
-            // 给当前发送方回"对方的地址"，给对方回"当前发送方的全部采样地址"
-            if let Some(pkt) = p2p::encode_peers(role.peer(), &sid, chosen, &other) {
-                let _ = sock.send_to(&pkt, peer).await;
-            }
-            if let Some(pkt) = p2p::encode_peers(role, &sid, chosen, &mine) {
-                for a in &other {
-                    let _ = sock.send_to(&pkt, a).await;
+            tokio::pin!(settle);
+            tokio::select! {
+                got = sock.recv_from(&mut buf) => {
+                    let Ok((n, peer)) = got else {
+                        break;
+                    };
+                    let Some(Packet::Hello {
+                        role,
+                        sid,
+                        transport,
+                    }) = p2p::decode(&buf[..n])
+                    else {
+                        continue;
+                    };
+                    last_sid = sid;
+                    let (addrs, t) = seen.entry(role).or_insert((Vec::new(), transport));
+                    if !addrs.contains(&peer) {
+                        addrs.push(peer);
+                    }
+                    *t = transport;
+                    if paired_at.is_none() && seen.contains_key(&role.peer()) {
+                        paired_at = Some(tokio::time::Instant::now());
+                    }
+                }
+                _ = &mut settle, if paired_at.is_some() => {
+                    // 传输由 visitor 说了算（与服务端 P2PHub::register 一致）
+                    let chosen = seen
+                        .get(&Role::Visitor)
+                        .map(|(_, t)| *t)
+                        .unwrap_or(Transport::Quic);
+                    for role in [Role::Visitor, Role::Provider] {
+                        let mine = seen.get(&role).map(|(v, _)| v.clone()).unwrap_or_default();
+                        let other = seen
+                            .get(&role.peer())
+                            .map(|(v, _)| v.clone())
+                            .unwrap_or_default();
+                        // 告诉该角色对端的完整地址列表，并送达它的全部观测地址
+                        // （main 排在第一个，采样 socket 只发不读，多发无害）。
+                        if let Some(pkt) = p2p::encode_peers(role.peer(), &last_sid, chosen, &other) {
+                            for a in &mine {
+                                let _ = sock.send_to(&pkt, a).await;
+                            }
+                        }
+                    }
+                    paired_at = None;
                 }
             }
-            return;
         }
     }
 
@@ -4064,5 +4217,105 @@ mod tests {
         .expect("kcp_accept 不应挂死")
         .expect("ICMP 触发的 recv_from 错误应被忽略，随后应收到对端首包");
         drop(stream);
+    }
+
+    /// 官方 `sendSidMessageToRandomPorts` 的 15ms/IP 节流；后台任务必须能
+    /// 取消，不能按钮/连接结束后仍持续打 15 秒随机端口。
+    #[tokio::test]
+    async fn official_random_port_punch_is_throttled_and_cancellable() {
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (_tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let started = std::time::Instant::now();
+        send_random_ports_throttled(
+            vec![sock],
+            vec!["127.0.0.1:9".into()],
+            "sid-r30-throttle".into(),
+            "txn-r30-throttle".into(),
+            b"r30-throttle-key".to_vec(),
+            "127.0.0.1:53".into(),
+            3,
+            rx,
+        )
+        .await;
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(35),
+            "3 个随机端口 × 15ms 应至少 ~45ms，实际 {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "随机端口节流不能卡住过久（实际 {elapsed:?}）"
+        );
+
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let task = tokio::spawn(send_random_ports_throttled(
+            vec![sock],
+            vec!["127.0.0.1:9".into()],
+            "sid-r30-cancel".into(),
+            "txn-r30-cancel".into(),
+            b"r30-cancel-key".to_vec(),
+            "127.0.0.1:53".into(),
+            100,
+            rx,
+        ));
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let _ = tx.send(());
+        tokio::time::timeout(Duration::from_millis(500), task)
+            .await
+            .expect("取消后随机端口任务应很快退出")
+            .expect("随机端口任务不应 panic");
+    }
+
+    /// 官方 `official_make_hole` 的接收循环必须容忍 Windows 的 ICMP 端口
+    /// 不可达（recv_from → WSAECONNRESET）：发到关闭端口后仍能收到对端响应，
+    /// 不能像旧实现那样让唯一接收任务直接退出、提前回报 `success=false`。
+    #[tokio::test]
+    async fn official_make_hole_tolerates_udp_recv_icmp_error() {
+        use nfrp_common::frp::msg::{NatHoleDetectBehavior, NatHoleSid};
+
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let sock_addr = sock.local_addr().unwrap();
+        let closed = {
+            let s = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            s.local_addr().unwrap()
+        };
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = peer.local_addr().unwrap();
+        let key = b"r30-official-icmp-key";
+        let sid = "sid-r30-icmp";
+        let packet = nfrp_common::nathole::encode_sid(
+            &NatHoleSid {
+                sid: sid.into(),
+                response: true,
+                ..Default::default()
+            },
+            key,
+        )
+        .unwrap();
+        tokio::spawn(async move {
+            // 先让 official_make_hole 往 closed 端口发探测包并吃到 ICMP；
+            // 随后对端发回合法响应（response=true 才会被 sender 接受）。
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            let _ = peer.send_to(&packet, sock_addr).await;
+        });
+        let resp = NatHoleResp {
+            sid: sid.into(),
+            detect_behavior: NatHoleDetectBehavior {
+                role: "sender".into(),
+                read_timeout_ms: 3000,
+                ..Default::default()
+            },
+            candidate_addrs: vec![closed.to_string()],
+            ..Default::default()
+        };
+        let (_sock, raddr) = tokio::time::timeout(
+            Duration::from_secs(5),
+            official_make_hole(sock, &resp, key, "127.0.0.1:53"),
+        )
+        .await
+        .expect("official_make_hole 不应挂死")
+        .expect("ICMP 触发的 recv_from 错误应被忽略，随后应收到对端响应");
+        assert_eq!(raddr, peer_addr);
     }
 }
