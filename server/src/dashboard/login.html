@@ -1,0 +1,24 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>登录 · FrpX</title>
+<style>
+*{box-sizing:border-box}body{margin:0;color:#152a40;font:15px/1.6 system-ui,"Microsoft Yahei",sans-serif;background:#f3f7fb;display:grid;place-items:center;min-height:100dvh;padding:22px}
+main{display:grid;grid-template-columns:1fr 1fr;width:min(890px,100%);border-radius:24px;background:white;box-shadow:0 20px 70px #15365912;overflow:hidden;border:1px solid #dae5ef}
+aside{background:radial-gradient(ellipse at 100% 100%,#087e75,transparent 80%),#0b2941;color:white;padding:46px;display:flex;flex-direction:column;position:relative;overflow:hidden}
+strong{display:flex;gap:12px;align-items:center;font-size:28px;letter-spacing:-1px}svg{display:block}aside>svg{margin:18px -50px;width:calc(100% + 100px)}small{color:#b7e2df;font-size:14px;letter-spacing:2px}
+form{align-self:center;padding:54px 46px}h1{font-size:28px;margin:0 0 34px;letter-spacing:-1px}label{font-weight:600;font-size:14px}div{display:flex;border:1px solid #bfcedc;border-radius:10px;margin-top:9px}div:focus-within{outline:3px solid #0a9e8a22;border-color:#078374}input,button{background:none;border:0;color:inherit;font:inherit;padding:13px;outline-offset:3px}input{width:100%;min-width:0;outline:none}button{cursor:pointer}button[type=submit]{width:100%;border-radius:10px;background:#007b6b;color:white;font-weight:600}button:hover{filter:brightness(1.12)}button:disabled{opacity:.6}p{height:22px;color:#d64b51;font-size:13px;margin:8px 0}
+@media(max-width:660px){main{grid-template-columns:1fr;max-width:410px}aside{padding:24px 30px}aside>svg,small{display:none}form{padding:32px}}
+@media(prefers-color-scheme:dark){body{background:#0c1723;color:#e8f0fb}main{background:#152535;border-color:#274155}div{border-color:#52667a}}
+</style>
+<main><aside><strong><svg width="34" height="34" viewBox="0 0 32 32" fill="none" stroke="#56ecd4" stroke-width="4"><path d="M2 7H11L23 25H30M2 25H11L23 7H30"/></svg>FrpX</strong>
+<svg viewBox="0 0 420 255" fill="none"><defs><pattern id="d" width="16" height="16" patternUnits="userSpaceOnUse"><circle cx="8" cy="8" r="1" fill="#8ffde3" opacity=".22"/></pattern></defs><rect width="420" height="255" fill="url(#d)"/><g stroke="#55dac7" stroke-width="1.6"><path d="M0 44H90Q110 44 110 64V107Q110 127 130 127H290Q310 127 310 107V64Q310 44 330 44H420M0 210H90Q110 210 110 190V147Q110 127 130 127M290 127Q310 127 310 147V190Q310 210 330 210H420M0 127H420"/><circle cx="210" cy="127" r="60" opacity=".32"/><circle cx="210" cy="127" r="40" fill="#0b4a53"/></g><path d="M188 114H202L218 140H232M188 140H202L218 114H232" stroke="#68efd6" stroke-width="6"/><g fill="#afefdd"><circle cx="70" cy="44" r="4"/><circle cx="110" cy="157" r="4"/><circle cx="345" cy="210" r="4"/><circle cx="310" cy="84" r="4"/></g></svg>
+<small>反向代理管理控制台</small></aside>
+<form><h1>登录 FrpX</h1><label for="password">管理密码</label><div><input id="password" type="password" autocomplete="current-password" placeholder="请输入密码" required autofocus><button type="button" aria-label="显示密码" id="show"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M2 12Q12 -3 22 12Q12 27 2 12Z"/><circle cx="12" cy="12" r="3"/></svg></button></div><p role="alert"></p><button type="submit">登录</button></form></main>
+<script>
+const input=document.querySelector('input'),toggle=document.querySelector('#show'),submit=document.querySelector('[type=submit]'),notice=document.querySelector('p')
+toggle.onclick=()=>{input.type=input.type==='password'?'text':'password';toggle.setAttribute('aria-label',input.type==='text'?'隐藏密码':'显示密码')}
+document.querySelector('form').onsubmit=async e=>{
+ e.preventDefault();submit.disabled=true;notice.textContent=''
+ try{const r=await fetch('/api/session/login',{method:'POST',headers:{'Content-Type':'application/json','X-Nfrp-Csrf':'1'},body:JSON.stringify({password:input.value})})
+ if(r.ok){location.replace('/static/'+location.hash);return}
+ notice.textContent=r.status===401?'密码错误，请重新输入':'登录失败，请检查服务配置';input.select()
+ }catch{notice.textContent='无法连接服务器'}finally{submit.disabled=false}}
+</script></html>

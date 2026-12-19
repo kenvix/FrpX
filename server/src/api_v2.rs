@@ -525,7 +525,7 @@ fn clients_response(registry: &Registry, q: &Query) -> Result<Response, ApiError
 /// * 但**默认配置（无 roles）**下 `role_for` 对任何用户返回 `unrestricted`
 ///   ⇒ **面板凭据即等于全平台管理权**。
 ///
-/// 另需明确：`api_v2` 挂在面板之下，**需要面板 Basic 凭据** ——
+/// 另需明确：`api_v2` 挂在面板之下，**需要有效的面板会话** ——
 /// 它不是一个未认证接口。所以这不是"匿名可达"，而是
 /// "面板凭据的权限边界比使用者以为的更宽"。
 ///
@@ -1380,7 +1380,10 @@ fn official_v2_clients_list(registry: &Registry, q: &Query) -> Response {
             .then_with(|| key(a, "key").cmp(&key(b, "key")))
     });
     let total = items.len();
-    let page_items = paginate_official(items, page, page_size);
+    let mut page_items = paginate_official(items, page, page_size);
+    if q.get("geo").is_some_and(|v| v == "1") {
+        crate::dashboard::geo::annotate(&mut page_items);
+    }
     official_v2_ok(serde_json::json!({
         "total": total,
         "page": page,

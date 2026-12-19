@@ -22,6 +22,8 @@ use tokio::{
     net::{TcpListener, TcpStream},
 };
 
+mod support;
+
 fn free_port() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0")
         .expect("bind ephemeral")
@@ -89,6 +91,13 @@ fn get(path: &str, auth: bool) -> Vec<u8> {
     raw.into_bytes()
 }
 
+fn session_get(path: &str, cookie: &str) -> Vec<u8> {
+    format!(
+        "GET {path} HTTP/1.1\r\nHost: localhost\r\nCookie: {cookie}\r\nConnection: close\r\n\r\n"
+    )
+    .into_bytes()
+}
+
 fn body_text(resp: &Resp) -> String {
     String::from_utf8_lossy(&resp.body).into_owned()
 }
@@ -145,8 +154,13 @@ async fn web_assets_and_both_pprof_scopes_match_official_matrix() {
     connect_with_retry(met).await;
 
     // ---------------- webServer: assetsDir 官方布局 ----------------
-    assert_eq!(send(web, &get("/", false)).await.status, 401);
-    let r = send(web, &get("/", true)).await;
+    let cookie = support::dashboard_login(web, "admin", "pw").await;
+    for path in ["/", "/static/"] {
+        let r = send(web, &get(path, false)).await;
+        assert_eq!(r.status, 200, "{path}：{}", r.head);
+        assert!(body_text(&r).contains("type=\"password\""), "{path}");
+    }
+    let r = send(web, &session_get("/", &cookie)).await;
     assert_eq!(r.status, 301, "{}", r.head);
     assert!(
         r.head.contains("location: /static/"),
@@ -155,39 +169,38 @@ async fn web_assets_and_both_pprof_scopes_match_official_matrix() {
     );
     assert!(body_text(&r).contains("<a href=\"/static/\">Moved Permanently</a>"));
 
-    let r = send(web, &get("/static/", true)).await;
+    let r = send(web, &session_get("/static/", &cookie)).await;
     assert_eq!(r.status, 200);
     assert!(body_text(&r).contains("R28 CUSTOM PANEL"));
-    let r = send(web, &get("/static/app.js", true)).await;
+    let r = send(web, &session_get("/static/app.js", &cookie)).await;
     assert_eq!(r.status, 200);
     assert!(body_text(&r).contains("r28-asset"));
-    let r = send(web, &get("/favicon.ico", true)).await;
+    let r = send(web, &session_get("/favicon.ico", &cookie)).await;
     assert_eq!(r.status, 200);
     assert!(body_text(&r).contains("R28-FAVICON"));
-    let r = send(web, &get("/static/sub/file.txt", true)).await;
+    let r = send(web, &session_get("/static/sub/file.txt", &cookie)).await;
     assert_eq!(r.status, 200);
     assert!(body_text(&r).contains("R28-SUB-FILE"));
 
-    let r = send(web, &get("/static/index.html", true)).await;
+    let r = send(web, &session_get("/static/index.html", &cookie)).await;
     assert_eq!(r.status, 301, "/static/index.html 应 301 ./：{}", r.head);
     assert!(r.head.contains("location: ./"), "{}", r.head);
-    let r = send(web, &get("/static/sub", true)).await;
+    let r = send(web, &session_get("/static/sub", &cookie)).await;
     assert_eq!(r.status, 301, "/static/sub 应 301 加斜杠：{}", r.head);
     assert!(r.head.contains("location: sub/"), "{}", r.head);
-    let r = send(web, &get("/static/sub/", true)).await;
+    let r = send(web, &session_get("/static/sub/", &cookie)).await;
     assert_eq!(r.status, 200);
     assert!(body_text(&r).contains("file.txt"));
 
     for path in ["/static", "/index.html", "/app.js", "/sub/file.txt"] {
-        let r = send(web, &get(path, true)).await;
+        let r = send(web, &session_get(path, &cookie)).await;
         assert_eq!(r.status, 404, "{path} 官方是 404：{}", r.head);
         assert!(body_text(&r).contains("404 page not found"), "{path}");
     }
     // static 路由 GET-only（HEAD 也是 405）。
     for path in ["/static/app.js", "/favicon.ico", "/static/"] {
         let raw = format!(
-            "HEAD {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: {}\r\nConnection: close\r\n\r\n",
-            basic()
+            "HEAD {path} HTTP/1.1\r\nHost: localhost\r\nCookie: {cookie}\r\nConnection: close\r\n\r\n"
         );
         let r = send(web, raw.as_bytes()).await;
         assert_eq!(r.status, 405, "HEAD {path}：{}", r.head);
@@ -203,7 +216,7 @@ async fn web_assets_and_both_pprof_scopes_match_official_matrix() {
         ("/static/../nfrp-r28-secret-1.txt", "/nfrp-r28-secret-1.txt"),
         ("/static/%2e%2e/x", "/x"),
     ] {
-        let r = send(web, &get(evil, true)).await;
+        let r = send(web, &session_get(evil, &cookie)).await;
         assert_eq!(r.status, 301, "{evil}: {}", r.head);
         assert!(
             r.head

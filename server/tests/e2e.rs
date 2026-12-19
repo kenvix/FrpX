@@ -32,6 +32,8 @@ use tokio::{
     net::{TcpListener, TcpStream},
 };
 
+mod support;
+
 const TOKEN: &str = "e2e-token";
 
 /// 握手用的空 `metas`。
@@ -436,11 +438,8 @@ async fn roundtrip(addr: SocketAddr, payload: &[u8]) -> Vec<u8> {
     buf[..n].to_vec()
 }
 
-/// 向面板端口发一个裸 HTTP 请求，只取状态码。
-///
-/// 不用 HTTP 客户端库：这里要验的恰恰是**裸请求**的行为（尤其是
-/// 不带 `Authorization` 时会不会被拦），自己拼一个才最贴近探针的真实处境。
-async fn http_status(addr: SocketAddr, path: &str, basic: Option<&str>) -> u16 {
+/// 使用裸 HTTP 请求检查有无会话 Cookie 时的响应状态。
+async fn http_status(addr: SocketAddr, path: &str, cookie: Option<&str>) -> u16 {
     // 面板是随服务端一起异步起的，给它一点时间；连不上就重试，
     // 免得 CI 上抖动一下就把测试弄红
     let mut ready = None;
@@ -455,8 +454,8 @@ async fn http_status(addr: SocketAddr, path: &str, basic: Option<&str>) -> u16 {
     }
     let mut s = ready.expect("面板端口一直连不上");
 
-    let auth = match basic {
-        Some(cred) => format!("Authorization: Basic {cred}\r\n"),
+    let auth = match cookie {
+        Some(cookie) => format!("Cookie: {cookie}\r\n"),
         None => String::new(),
     };
     // 面板监听在回环地址时只接受 localhost / 回环 IP 的 Host（Round 24），
@@ -2771,14 +2770,9 @@ async fn 跨租户不能用同组名寄生到别人的公网端口() {
     );
 }
 
-/// 健康探针必须**免鉴权**：k8s 的 liveness/readiness、docker 的
-/// HEALTHCHECK、各类 LB 都带不了 Basic Auth，而它泄露的信息量为零。
-///
-/// 同时确认这**不是**把面板敞开 —— 其余端点仍然必须鉴权。
+/// 健康探针无需会话，状态接口和指标仍需鉴权。
 #[tokio::test]
 async fn dashboard_healthz_is_public_but_other_paths_need_auth() {
-    use base64::{engine::general_purpose::STANDARD, Engine as _};
-
     let dport = free_port();
     let cfg = ServerConfig {
         dashboard_port: Some(dport),
@@ -2802,21 +2796,48 @@ async fn dashboard_healthz_is_public_but_other_paths_need_auth() {
     assert_eq!(
         http_status(panel, "/metrics", None).await,
         401,
-        "指标含业务信息，必须鉴权（Prometheus 可以在采集配置里带 basic_auth）"
+        "指标含业务信息，必须鉴权"
     );
+    for path in ["/", "/static/"] {
+        let req = format!("GET {path} HTTP/1.1\r\nHost: {panel}\r\nConnection: close\r\n\r\n");
+        let response = support::dashboard_request(panel, &req).await;
+        assert!(response.starts_with("HTTP/1.1 200"), "{path}");
+        assert!(response.contains("type=\"password\""), "{path}");
+    }
+    let req = format!("GET /api/status HTTP/1.1\r\nHost: {panel}\r\nConnection: close\r\n\r\n");
+    let resp = support::dashboard_request(panel, &req).await;
+    let head = resp.split_once("\r\n\r\n").expect("响应头").0;
+    assert!(head.starts_with("HTTP/1.1 401"));
+    assert!(!head.to_ascii_lowercase().contains("www-authenticate:"));
 
-    let cred = STANDARD.encode(b"admin:s3cret");
-    assert_eq!(
-        http_status(panel, "/api/status", Some(&cred)).await,
-        200,
-        "带上正确凭据应当能访问"
-    );
-    let wrong = STANDARD.encode(b"admin:guess");
-    assert_eq!(
-        http_status(panel, "/api/status", Some(&wrong)).await,
-        401,
-        "密码不对必须拒绝"
-    );
+    let bad_body = r#"{"username":"admin","password":"guess"}"#;
+    let good_body = r#"{"password":"s3cret"}"#;
+    let login_request = |csrf: &str, body: &str| {
+        format!(
+            "POST /api/session/login HTTP/1.1\r\nHost: {panel}\r\n{csrf}\
+         Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    };
+    let resp =
+        support::dashboard_request(panel, &login_request("X-Nfrp-Csrf: 1\r\n", bad_body)).await;
+    assert!(resp.starts_with("HTTP/1.1 401"), "{resp}");
+    let resp = support::dashboard_request(panel, &login_request("", good_body)).await;
+    assert!(resp.starts_with("HTTP/1.1 403"), "{resp}");
+
+    let cookie = support::dashboard_login(panel, "admin", "s3cret").await;
+    assert_eq!(http_status(panel, "/api/status", Some(&cookie)).await, 200);
+    let logout = |csrf: &str| {
+        format!(
+            "POST /api/session/logout HTTP/1.1\r\nHost: {panel}\r\nCookie: {cookie}\r\n{csrf}\
+         Content-Length: 0\r\nConnection: close\r\n\r\n"
+        )
+    };
+    let resp = support::dashboard_request(panel, &logout("")).await;
+    assert!(resp.starts_with("HTTP/1.1 403"), "{resp}");
+    let resp = support::dashboard_request(panel, &logout("X-Nfrp-Csrf: 1\r\n")).await;
+    assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+    assert_eq!(http_status(panel, "/api/status", Some(&cookie)).await, 401);
 }
 
 /// Round 22 finding #2：服务端面板 POST 必须严格按 CL/TE 分帧。
@@ -2826,8 +2847,6 @@ async fn dashboard_healthz_is_public_but_other_paths_need_auth() {
 /// CL（或 Go 口径下 `Transfer-Encoding: chunked` 的合法分块体）才真正执行。
 #[tokio::test]
 async fn dashboard_post_enforces_strict_cl_te_framing() {
-    use base64::{engine::general_purpose::STANDARD, Engine as _};
-
     let dport = free_port();
     let cfg = ServerConfig {
         dashboard_port: Some(dport),
@@ -2838,7 +2857,7 @@ async fn dashboard_post_enforces_strict_cl_te_framing() {
     let (port, registry) = start_server_with_registry(cfg).await;
     let panel = SocketAddr::from(([127, 0, 0, 1], dport));
     let (_conn, run_id) = login(port, TOKEN, "alice").await;
-    let cred = STANDARD.encode("admin:s3cret");
+    let cookie = support::dashboard_login(panel, "admin", "s3cret").await;
 
     async fn raw_http(addr: SocketAddr, raw: &[u8]) -> String {
         let mut stream = None;
@@ -2864,9 +2883,9 @@ async fn dashboard_post_enforces_strict_cl_te_framing() {
         String::from_utf8_lossy(&resp).into_owned()
     }
 
-    let post = |cred: &str, headers: &str, body: &str| -> Vec<u8> {
+    let post = |cookie: &str, headers: &str, body: &str| -> Vec<u8> {
         format!(
-            "POST /api/clients/kick HTTP/1.1\r\nHost: 127.0.0.1:{dport}\r\nAuthorization: Basic {cred}\r\nX-Nfrp-Csrf: 1\r\n{headers}\r\n{body}"
+            "POST /api/clients/kick HTTP/1.1\r\nHost: 127.0.0.1:{dport}\r\nCookie: {cookie}\r\nX-Nfrp-Csrf: 1\r\n{headers}\r\n{body}"
         )
         .into_bytes()
     };
@@ -2874,7 +2893,7 @@ async fn dashboard_post_enforces_strict_cl_te_framing() {
     let body = format!("{{\"run_id\":\"{run_id}\",\"reason\":\"framing-live\"}}");
 
     // ① CL=0 + 同包 JSON：body 必须为空 → 400，且不能踢掉客户端。
-    let resp = raw_http(panel, &post(&cred, "Content-Length: 0\r\n", &body)).await;
+    let resp = raw_http(panel, &post(&cookie, "Content-Length: 0\r\n", &body)).await;
     assert!(
         resp.starts_with("HTTP/1.1 400"),
         "CL=0+JSON 必须 400：{resp}"
@@ -2890,7 +2909,7 @@ async fn dashboard_post_enforces_strict_cl_te_framing() {
 
     // ② 重复且不一致的 CL：必须 400，不能取第一个。
     let headers = format!("Content-Length: 0\r\nContent-Length: {}\r\n", body.len());
-    let resp = raw_http(panel, &post(&cred, &headers, &body)).await;
+    let resp = raw_http(panel, &post(&cookie, &headers, &body)).await;
     assert!(
         resp.starts_with("HTTP/1.1 400"),
         "重复 CL 不一致必须 400：{resp}"
@@ -2898,7 +2917,7 @@ async fn dashboard_post_enforces_strict_cl_te_framing() {
     assert!(registry.client(&run_id).is_some(), "重复 CL 不一致不得执行");
 
     // ③ 非法 CL（旧实现 `unwrap_or(0)`）：必须 400。
-    let resp = raw_http(panel, &post(&cred, "Content-Length: nope\r\n", &body)).await;
+    let resp = raw_http(panel, &post(&cookie, "Content-Length: nope\r\n", &body)).await;
     assert!(resp.starts_with("HTTP/1.1 400"), "非法 CL 必须 400：{resp}");
     assert!(
         registry.client(&run_id).is_some(),
@@ -2909,7 +2928,7 @@ async fn dashboard_post_enforces_strict_cl_te_framing() {
     let resp = raw_http(
         panel,
         &post(
-            &cred,
+            &cookie,
             "Content-Length: 0\r\nTransfer-Encoding: chunked\r\n",
             &body,
         ),
@@ -2926,7 +2945,7 @@ async fn dashboard_post_enforces_strict_cl_te_framing() {
 
     // ⑤ 精确 CL 的合法 POST 仍要能踢人（不能一律拒绝 POST）。
     let headers = format!("Content-Length: {}\r\n", body.len());
-    let resp = raw_http(panel, &post(&cred, &headers, &body)).await;
+    let resp = raw_http(panel, &post(&cookie, &headers, &body)).await;
     assert!(
         resp.starts_with("HTTP/1.1 200"),
         "合法 CL POST 必须照常工作：{resp}"
@@ -2943,7 +2962,7 @@ async fn dashboard_post_enforces_strict_cl_te_framing() {
     let body2 = format!("{{\"run_id\":\"{run_id2}\",\"reason\":\"chunked-live\"}}");
     let chunked = format!("{:X}\r\n{body2}\r\n0\r\n\r\n", body2.len());
     let raw = post(
-        &cred,
+        &cookie,
         "Content-Length: 1\r\nTransfer-Encoding: chunked\r\n",
         &chunked,
     );
@@ -2959,13 +2978,11 @@ async fn dashboard_post_enforces_strict_cl_te_framing() {
     );
 }
 
-/// Round 23 finding #1：在真实面板监听器（完整 Basic Auth）上，跨站
+/// Round 23 finding #1：在真实面板监听器（有效会话 Cookie）上，跨站
 /// `enctype=text/plain` 表单 POST 不得再踢掉客户端；面板同源 fetch 带的
 /// `Origin` + `X-Nfrp-Csrf: 1` 仍必须照常工作。v1 与 v2 都验证。
 #[tokio::test]
 async fn dashboard_post_rejects_cross_site_form_and_requires_csrf_header() {
-    use base64::{engine::general_purpose::STANDARD, Engine as _};
-
     let dport = free_port();
     let cfg = ServerConfig {
         dashboard_port: Some(dport),
@@ -2975,7 +2992,7 @@ async fn dashboard_post_rejects_cross_site_form_and_requires_csrf_header() {
     };
     let (port, registry) = start_server_with_registry(cfg).await;
     let panel = SocketAddr::from(([127, 0, 0, 1], dport));
-    let cred = STANDARD.encode("admin:s3cret");
+    let cookie = support::dashboard_login(panel, "admin", "s3cret").await;
     let same_origin = format!("http://127.0.0.1:{dport}");
     // 攻击者页面来自另一来源（即使也在 localhost，端口不同就是跨源）。
     let attacker_origin = "http://localhost:65000";
@@ -3001,14 +3018,14 @@ async fn dashboard_post_rejects_cross_site_form_and_requires_csrf_header() {
         String::from_utf8_lossy(&resp).into_owned()
     }
 
-    // 跨站表单：浏览器会带 Origin/Referer 并重放缓存的 Basic 凭据；
+    // 跨站表单：浏览器会带 Origin/Referer 并发送会话 Cookie；
     // HTML 表单加不了自定义头。text/plain 字段拼成合法 JSON（含攻击者常用的
     // `x` 字段，服务端会忽略未知键）。
     let form_post = |path: &str, run_id: &str| -> Vec<u8> {
         let body = format!("{{\"run_id\":\"{run_id}\",\"reason\":\"csrf-form\",\"x\":\"=\"}}\r\n");
         format!(
             "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{dport}\r\n\
-             Authorization: Basic {cred}\r\nContent-Type: text/plain\r\n\
+             Cookie: {cookie}\r\nContent-Type: text/plain\r\n\
              Origin: {attacker_origin}\r\nReferer: {attacker_origin}/attack.html\r\n\
              Sec-Fetch-Site: cross-site\r\nContent-Length: {}\r\n\r\n{body}",
             body.len()
@@ -3021,7 +3038,7 @@ async fn dashboard_post_rejects_cross_site_form_and_requires_csrf_header() {
         let csrf_line = if csrf { "X-Nfrp-Csrf: 1\r\n" } else { "" };
         format!(
             "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{dport}\r\n\
-             Authorization: Basic {cred}\r\nOrigin: {same_origin}\r\n\
+             Cookie: {cookie}\r\nOrigin: {same_origin}\r\n\
              Content-Type: application/json\r\n{csrf_line}Content-Length: {}\r\n\r\n{body}",
             body.len()
         )
@@ -3097,14 +3114,10 @@ async fn dashboard_post_rejects_cross_site_form_and_requires_csrf_header() {
     );
 }
 
-/// Round 27：官方 frps SDK / curl 形状的 Basic-auth 写请求（不带浏览器元数据
-/// `Origin` / `Referer` / `Sec-Fetch-Site`，也不带 NFRP 私有的
-/// `X-Nfrp-Csrf`）必须可用；浏览器元数据一旦出现仍强制 CSRF 头；重复 / 逗号
-/// 合并的 `Sec-Fetch-Site`、`X-Nfrp-Csrf` 头逐令牌校验。
+/// 非浏览器会话请求可省略 CSRF 头。浏览器请求必须携带该头，
+/// 重复或逗号合并的请求头需要逐项校验。
 #[tokio::test]
-async fn dashboard_official_sdk_style_writes_and_merged_csrf_headers() {
-    use base64::{engine::general_purpose::STANDARD, Engine as _};
-
+async fn dashboard_session_writes_and_merged_csrf_headers() {
     let dport = free_port();
     let cfg = ServerConfig {
         dashboard_port: Some(dport),
@@ -3114,7 +3127,7 @@ async fn dashboard_official_sdk_style_writes_and_merged_csrf_headers() {
     };
     let (port, registry) = start_server_with_registry(cfg).await;
     let panel = SocketAddr::from(([127, 0, 0, 1], dport));
-    let cred = STANDARD.encode("admin:s3cret");
+    let cookie = support::dashboard_login(panel, "admin", "s3cret").await;
     let origin = format!("http://127.0.0.1:{dport}");
 
     async fn raw_http(addr: SocketAddr, raw: &[u8]) -> String {
@@ -3139,19 +3152,19 @@ async fn dashboard_official_sdk_style_writes_and_merged_csrf_headers() {
     }
 
     // ① 官方 v1 写接口 `DELETE /api/proxies?status=offline`：无浏览器元数据、
-    //    无 `X-Nfrp-Csrf`，仅 Basic Auth → 200。
+    //    无 `X-Nfrp-Csrf`，带会话 Cookie → 200。
     let resp = raw_http(
         panel,
         format!(
             "DELETE /api/proxies?status=offline HTTP/1.1\r\nHost: 127.0.0.1:{dport}\r\n\
-             Authorization: Basic {cred}\r\nConnection: close\r\n\r\n"
+             Cookie: {cookie}\r\nConnection: close\r\n\r\n"
         )
         .as_bytes(),
     )
     .await;
     assert!(
         resp.starts_with("HTTP/1.1 200") && resp.contains("\"Code\":200"),
-        "官方 SDK 形状的 DELETE /api/proxies 必须可用：{resp}"
+        "会话 DELETE /api/proxies 必须可用：{resp}"
     );
 
     // ② 官方 v2 `POST /api/v2/system/prune`：无浏览器元数据、无 CSRF 头 → 200。
@@ -3160,7 +3173,7 @@ async fn dashboard_official_sdk_style_writes_and_merged_csrf_headers() {
         panel,
         format!(
             "POST /api/v2/system/prune?type=offline_proxies HTTP/1.1\r\n\
-             Host: 127.0.0.1:{dport}\r\nAuthorization: Basic {cred}\r\n\
+             Host: 127.0.0.1:{dport}\r\nCookie: {cookie}\r\n\
              Content-Length: 0\r\nConnection: close\r\n\r\n"
         )
         .as_bytes(),
@@ -3168,17 +3181,17 @@ async fn dashboard_official_sdk_style_writes_and_merged_csrf_headers() {
     .await;
     assert!(
         resp.starts_with("HTTP/1.1 200") && resp.contains("\"code\":200"),
-        "官方 SDK 形状的 POST /api/v2/system/prune 必须可用：{resp}"
+        "会话 POST /api/v2/system/prune 必须可用：{resp}"
     );
 
-    // ③ 有 body 的非浏览器 Basic 写请求同样不需要 CSRF 头。
+    // ③ 有 body 的非浏览器会话请求同样不需要 CSRF 头。
     let (_c1, run_sdk) = login(port, TOKEN, "sdk-write").await;
     let body = format!("{{\"run_id\":\"{run_sdk}\",\"reason\":\"sdk\"}}");
     let resp = raw_http(
         panel,
         format!(
             "POST /api/v2/clients/kick HTTP/1.1\r\nHost: 127.0.0.1:{dport}\r\n\
-             Authorization: Basic {cred}\r\nContent-Type: application/json\r\n\
+             Cookie: {cookie}\r\nContent-Type: application/json\r\n\
              Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
         )
@@ -3201,7 +3214,7 @@ async fn dashboard_official_sdk_style_writes_and_merged_csrf_headers() {
         panel,
         format!(
             "POST /api/clients/kick HTTP/1.1\r\nHost: 127.0.0.1:{dport}\r\n\
-             Authorization: Basic {cred}\r\nSec-Fetch-Site: same-origin\r\n\
+             Cookie: {cookie}\r\nSec-Fetch-Site: same-origin\r\n\
              Content-Type: application/json\r\nContent-Length: {}\r\n\
              Connection: close\r\n\r\n{body}",
             body.len()
@@ -3223,7 +3236,7 @@ async fn dashboard_official_sdk_style_writes_and_merged_csrf_headers() {
         panel,
         format!(
             "POST /api/clients/kick HTTP/1.1\r\nHost: 127.0.0.1:{dport}\r\n\
-             Authorization: Basic {cred}\r\nOrigin: {origin}\r\n\
+             Cookie: {cookie}\r\nOrigin: {origin}\r\n\
              Sec-Fetch-Site: same-origin, cross-site\r\nX-Nfrp-Csrf: 1\r\n\
              Content-Type: application/json\r\nContent-Length: {}\r\n\
              Connection: close\r\n\r\n{body}",
@@ -3253,7 +3266,7 @@ async fn dashboard_official_sdk_style_writes_and_merged_csrf_headers() {
             panel,
             format!(
                 "POST /api/clients/kick HTTP/1.1\r\nHost: 127.0.0.1:{dport}\r\n\
-                 Authorization: Basic {cred}\r\nOrigin: {origin}\r\n{csrf_headers}\
+                 Cookie: {cookie}\r\nOrigin: {origin}\r\n{csrf_headers}\
                  Content-Type: application/json\r\nContent-Length: {}\r\n\
                  Connection: close\r\n\r\n{body}",
                 body.len()
@@ -3268,7 +3281,7 @@ async fn dashboard_official_sdk_style_writes_and_merged_csrf_headers() {
         assert!(registry.client(&run_id).is_none());
     }
 
-    // ⑦ 官方 SDK 的 bodyless POST 如果没有 Content-Length：
+    // ⑦ 无请求体且没有 Content-Length 的 POST：
     //    * raw listener（Linux / httpSys 关闭）接受；
     //    * Windows HTTP.sys offload 目前由内核直接回 411（审计 Round 27 已知
     //      限制，应用层拦不到）；至少不能变成 401/403/404/405。
@@ -3276,7 +3289,7 @@ async fn dashboard_official_sdk_style_writes_and_merged_csrf_headers() {
         panel,
         format!(
             "POST /api/v2/system/prune?type=offline_proxies HTTP/1.1\r\n\
-             Host: 127.0.0.1:{dport}\r\nAuthorization: Basic {cred}\r\n\
+             Host: 127.0.0.1:{dport}\r\nCookie: {cookie}\r\n\
              Connection: close\r\n\r\n"
         )
         .as_bytes(),
@@ -3469,7 +3482,6 @@ async fn dashboard_loopback_rejects_dns_rebinding_host() {
 /// 反向代理 / 自定义域名（Host 与 Origin 同源）保持原有可用性。
 #[tokio::test]
 async fn dashboard_explicit_non_loopback_bind_keeps_custom_host_working() {
-    use base64::{engine::general_purpose::STANDARD, Engine as _};
     use nfrp_common::config::WebServerConfig;
 
     let dport = free_port();
@@ -3487,7 +3499,7 @@ async fn dashboard_explicit_non_loopback_bind_keeps_custom_host_working() {
     };
     let (port, registry) = start_server_with_registry(cfg).await;
     let panel = SocketAddr::from(([127, 0, 0, 1], dport));
-    let cred = STANDARD.encode("admin:s3cret");
+    let cookie = support::dashboard_login(panel, "admin", "s3cret").await;
 
     async fn raw_http(addr: SocketAddr, raw: &[u8]) -> String {
         let mut stream = None;
@@ -3514,7 +3526,7 @@ async fn dashboard_explicit_non_loopback_bind_keeps_custom_host_working() {
     let host = format!("dash.example.com:{dport}");
     let origin = format!("http://dash.example.com:{dport}");
     let req = format!(
-        "GET /api/status HTTP/1.1\r\nHost: {host}\r\nAuthorization: Basic {cred}\r\n\
+        "GET /api/status HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie}\r\n\
          Connection: close\r\n\r\n"
     );
     let resp = raw_http(panel, req.as_bytes()).await;
@@ -3527,7 +3539,7 @@ async fn dashboard_explicit_non_loopback_bind_keeps_custom_host_working() {
     let (_conn, run_id) = login(port, TOKEN, "nonloopback").await;
     let body = format!("{{\"run_id\":\"{run_id}\",\"reason\":\"nonloopback\"}}");
     let req = format!(
-        "POST /api/clients/kick HTTP/1.1\r\nHost: {host}\r\nAuthorization: Basic {cred}\r\n\
+        "POST /api/clients/kick HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie}\r\n\
          Origin: {origin}\r\nX-Nfrp-Csrf: 1\r\nContent-Type: application/json\r\n\
          Content-Length: {}\r\n\r\n{body}",
         body.len()
@@ -4779,9 +4791,8 @@ async fn official_frp_server_prometheus_metrics_on_web_and_metrics_servers() {
         let mut s = TcpStream::connect(addr)
             .await
             .map_err(|e| format!("connect {addr}: {e}"))?;
-        let req = format!(
-            "GET {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Basic {cred}\r\nConnection: close\r\n\r\n"
-        );
+        let req =
+            format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\n{cred}\r\nConnection: close\r\n\r\n");
         s.write_all(req.as_bytes())
             .await
             .map_err(|e| format!("write: {e}"))?;
@@ -4829,8 +4840,12 @@ async fn official_frp_server_prometheus_metrics_on_web_and_metrics_servers() {
 
     let web = SocketAddr::from(([127, 0, 0, 1], dport));
     let metrics = SocketAddr::from(([127, 0, 0, 1], msport));
-    let web_cred = STANDARD.encode("admin:s3cret");
-    let ms_cred = STANDARD.encode("monitor:secret");
+    let cookie = support::dashboard_login(web, "admin", "s3cret").await;
+    let web_cred = format!("Cookie: {cookie}\r\n");
+    let ms_cred = format!(
+        "Authorization: Basic {}\r\n",
+        STANDARD.encode("monitor:secret")
+    );
 
     // 先等在线代理出现在官方系列里（metricsServer 的监听也可能刚绑定）。
     let body = {

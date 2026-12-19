@@ -28,6 +28,8 @@ use tokio::{
     net::{TcpListener, TcpStream},
 };
 
+mod support;
+
 const TOKEN: &str = "admin-api-r28-token";
 
 fn free_port() -> u16 {
@@ -93,7 +95,7 @@ async fn register_proxy(conn: &mut FrpConn, proxy: NewProxy) -> NewProxyResp {
 async fn http_request(addr: SocketAddr, method: &str, path: &str, auth: &str) -> (u16, String) {
     let mut stream = TcpStream::connect(addr).await.expect("连接管理端口");
     let req = format!(
-        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Basic {auth}\r\n\
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\n{auth}\
          Connection: close\r\nContent-Length: 0\r\n\r\n"
     );
     stream.write_all(req.as_bytes()).await.expect("写请求");
@@ -157,8 +159,12 @@ async fn admin_api_round28_fields_encoding_and_zero_series_on_both_metrics_endpo
 
     let web = SocketAddr::from(([127, 0, 0, 1], dport));
     let metrics = SocketAddr::from(([127, 0, 0, 1], msport));
-    let admin_auth = STANDARD.encode("admin:s3cret");
-    let metrics_auth = STANDARD.encode("monitor:secret");
+    let cookie = support::dashboard_login(web, "admin", "s3cret").await;
+    let admin_auth = format!("Cookie: {cookie}\r\n");
+    let metrics_auth = format!(
+        "Authorization: Basic {}\r\n",
+        STANDARD.encode("monitor:secret")
+    );
 
     let (mut conn, run_id) = login(port, TOKEN, "alice").await;
     let remote_port = free_port();

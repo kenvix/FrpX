@@ -36,7 +36,17 @@ user = "admin"
 password = "REPLACE_WITH_ADMIN_PASSWORD"
 ```
 
-请单独设置管理密码。使用 `/api/status` 查看客户端和代理状态。如需 Prometheus 指标，请在首个 TOML 表头之前设置 `enablePrometheus = true`，然后访问 `/metrics`。
+打开控制台，输入 `webServer.password` 设置的密码。会话有效期为八小时。退出登录、重启服务端或重新加载修改后的管理凭据，相关会话就会失效。远程访问请使用 HTTPS 或 SSH 端口转发。
+
+控制台每十秒刷新一次。运行概览显示连接数、上下行速率、代理类型和流量排行。客户端页面可查看来源地址、协议和代理列表，也可断开客户端。对允许远程管理的客户端，管理员可以添加或移除代理。点击表头排序，使用表格底部的页码跳转。导出 CSV 时只包含筛选后的记录。
+
+要显示客户端地区，在启动 frps 前将环境变量 `FRPX_GEOIP_DB` 设为 GeoIP2 或 GeoLite2 City 数据库的本地路径。容器内请将数据库以只读方式挂载到该路径。frps 通过内存映射读取数据库。更新时请将新文件重命名到原路径，然后重新创建容器，切勿原地改写或截断已映射的文件。地图在本地绘制，可用滚轮缩放、拖动平移。没有定位数据的地址仍显示在列表里。
+
+### 管理 API
+
+向 `/api/session/login` 发送 POST 请求，请求体为包含 password 字段的 JSON 对象。登录和退出请求都需要 `X-Nfrp-Csrf: 1`。登录成功后保留响应中的会话 Cookie，并在后续请求中发送。退出时向 `/api/session/logout` 发送 POST 请求。浏览器发起的写请求也需要上述请求头。
+
+服务端管理接口不再接受 HTTP Basic 认证。采集受保护的 `/metrics` 时也需要有效会话。健康检查可继续使用 `/api/healthz`。
 
 ## 向 Nginx 发布网站
 

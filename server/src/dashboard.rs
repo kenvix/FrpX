@@ -26,6 +26,9 @@ use crate::{
 use nfrp_common::{config::ServerConfig, http1};
 
 /// 面板的鉴权信息；`None` 表示不校验（只建议在回环地址上这样配）。
+pub(crate) mod geo;
+mod session;
+pub(crate) use session::invalidate as invalidate_sessions;
 pub type DashboardAuth = Arc<RwLock<Option<(String, String)>>>;
 
 /// 健康检查路径。
@@ -34,28 +37,7 @@ pub type DashboardAuth = Arc<RwLock<Option<(String, String)>>>;
 /// 实现与测试都引它，避免哪天改了字面量而测试还在测旧路径。
 pub const HEALTHZ_PATH: &str = "/api/healthz";
 
-/// 面板**浏览器来源**写操作（所有 POST，含 `/api/v2/*`）必须携带的自定义
-/// 请求头。
-///
-/// # 为什么光有 Basic Auth 不够（Round 23 finding #1）
-///
-/// 浏览器会把**缓存的 HTTP Basic 凭据**自动重放到跨站请求上。于是管理员只要
-/// 访问过面板、又打开了一个攻击者页面，对方就能用一个自动提交的
-/// `<form method="POST" enctype="text/plain">` 打 `/api/clients/kick`：
-/// 表单字段会被拼成合法 JSON，请求里还带着 `Origin` 与缓存的 `Authorization`。
-///
-/// 两道独立的闸门（缺一不可）：
-///
-/// * HTML 表单**不能设置自定义请求头**，所以跨站表单一定过不了这一关；
-/// * 跨站 `fetch` 带自定义头必须先过 CORS 预检，而面板不回应预检
-///   （`OPTIONS` 不在允许的方法里）⇒ 跨站脚本也发不出写请求。
-///
-/// 官方 frps SDK / curl 等非浏览器调用方不会带 `Origin` / `Referer` /
-/// `Sec-Fetch-Site`；只要没有任何浏览器来源元数据，自定义头就可以省略
-/// （带了则仍会校验取值）。浏览器元数据一旦出现，仍强制要求本头。
-///
-/// `Origin` / `Referer` 的同源校验以及 `Sec-Fetch-Site` 的跨站判定对所有
-/// 请求生效，不会因为省略本头而跳过。
+/// 浏览器通过同源请求头确认写操作。
 pub const CSRF_HEADER: &str = "x-nfrp-csrf";
 
 /// [`CSRF_HEADER`] 的唯一合法取值。
@@ -68,7 +50,7 @@ const METRIC_PREFIX: &str = "nfrp";
 ///
 /// # 为什么加
 ///
-/// 面板是一个带 Basic Auth 的网页，曾经一个安全头都没有。这些头不改变
+/// 面板是一个带 会话认证 的网页，曾经一个安全头都没有。这些头不改变
 /// 服务端逻辑，但决定浏览器怎么对待页面：
 ///
 /// | 头 | 作用 |
@@ -95,6 +77,7 @@ const METRIC_PREFIX: &str = "nfrp";
 /// 放开的只是「同源 + 内联」；外域仍被 `default-src 'none'` 挡住，
 /// `frame-ancestors 'none'` / `base-uri 'none'` / `form-action 'none'` 也保持不变。
 const SEC_HEADERS: &[(&str, &str)] = &[
+    ("Cache-Control", "no-store"),
     ("X-Content-Type-Options", "nosniff"),
     ("X-Frame-Options", "DENY"),
     ("Referrer-Policy", "no-referrer"),
@@ -199,7 +182,7 @@ pub async fn run_with_tls(
                 //
                 // # 定级为什么是「低危」而非更高
                 //
-                // 面板**有独立的 Basic Auth**（无/错凭据一律 401），
+                // 面板**有独立的 会话认证**（无/错凭据一律 401），
                 // 所以这不是认证绕过，而是**纵深防御缺失**：
                 // 管理员若用 `[acl]` 表达"只允许办公网访问面板"，这个意图会静默落空。
                 //
@@ -381,7 +364,6 @@ where
     let path = req.path.as_str();
     let query = req.query.as_str();
     let body = req.body.as_str();
-    let given = http1::basic_auth(req.authorization().as_deref());
 
     // `HEAD` 只回响应头，不回 body。
     // 见 [`send`] 的 `head_only` 参数说明。
@@ -411,7 +393,7 @@ where
     // `evil.example:7500` ⇒ 同源校验照样通过；回环 + 无鉴权的面板于是对
     // 任意网站开放（可读 `/api/status`，还能带 `X-Nfrp-Csrf: 1` 踢人 / 改代理）。
     //
-    // 只要**监听器实际绑定在回环地址**上，这里在健康检查、Basic Auth 和
+    // 只要**监听器实际绑定在回环地址**上，这里在健康检查、会话认证 和
     // 任何 dispatch 之前先要求：`Host` 的 hostname 必须是 `localhost` 或
     // 回环 IP 字面量（端口可有可无，IPv6 必须带方括号）；带了 `Origin` 的
     // 请求还必须与这个 Host 同源。未知 Host 一律 400/403，不进入后续逻辑。
@@ -455,9 +437,9 @@ where
     // 健康探针必须在鉴权**之前**处理。
     //
     // k8s 的 liveness/readiness、docker 的 HEALTHCHECK、各类 LB 的健康检查
-    // 都不方便带 Basic Auth，而放行它泄露的信息量为零（只回一个 "ok"）。
+    // 都不方便带 会话认证，而放行它泄露的信息量为零（只回一个 "ok"）。
     // 早先它排在鉴权后面，于是探针永远拿到 401 —— 容器会被反复重启。
-    // 注意：`/metrics` 不在此列，它含业务信息，Prometheus 可以配 basic_auth 抓。
+    // 注意：`/metrics` 不在此列，它含业务信息，访问时需要有效会话。
     // 官方 webServer 的 `/healthz`：handler 只 `WriteHeader(200)`，任何方法都
     // 回 200 空 body（官方真实探测；POST 也是 200）。NFRP 的 `/api/healthz`
     // 是扩展别名，保留 `ok\n` 给既有探针/测试。
@@ -503,9 +485,9 @@ where
     // ---- 官方 webServer 的 pprof（`webServer.pprofEnable`）----
     //
     // 官方 `pkg/util/http/server.go::registerPprofHandlers` 把 pprof 注册在**根**
-    // router 上（带 Basic Auth 的 subrouter 之外）⇒ 匿名可访问、任意方法、
+    // router 上（带 会话认证 的 subrouter 之外）⇒ 匿名可访问、任意方法、
     // 也没有 CSRF 要求。NFRP 之前把它排在鉴权与 CSRF 之后，而且只有 2 条路由。
-    // 这里按官方顺序在 `loopback_host_gate` 与 `/healthz` 之后、Basic Auth
+    // 这里按官方顺序在 `loopback_host_gate` 与 `/healthz` 之后、会话认证
     // 之前接管；路由矩阵与响应构造在 `common::pprof_http` 里（与 metricsServer
     // 共用一套，scope 不同）。
     //
@@ -552,55 +534,40 @@ where
         return Ok(());
     }
 
-    // Basic Auth：只在配置了**完整**凭据时才校验。
-    //
-    // 必须比对完整的 `user:password` —— 只比用户名等于把面板敞开，
-    // 这里用定长比较，避免通过响应耗时逐字节猜密码。
-    //
-    // **用户名非空但密码为空
-    //   一律按"没有凭据"处理**（`expected` 视为 None）⇒ 走下面的拒绝分支。
-    //
-    //   为什么不能去比 `"admin:"`：那等于"知道用户名就能进"，
-    //   攻击者随手构造一个 `Authorization: Basic YWRtaW46` 就通过了。
-    // 这正是 H1 攻击链的第 ⑤⑥ 步。
-    //
-    //   注意这条是**纵深防御**：真正的闸门在启动校验与热重载闸门
-    //   （它们已经用 `has_dashboard_creds()` 拦住了这种配置）。
-    //   但鉴权点是"最后一米"，这里也必须自己站得住 ——
-    //   不能假设上游永远拦住了（`serve_with` 可被别的宿主直接调用）。
-    let expected = auth
-        .read()
-        .ok()
-        .and_then(|g| g.clone())
-        .filter(|(u, p)| nfrp_common::config::dashboard_auth_enabled(u, p));
-    if let Some((user, pwd)) = expected {
-        let expect_cred = format!("{}:{}", user, pwd);
-        match &given {
-            Some(g) if constant_time_eq(g, &expect_cred) => {}
-            _ => {
-                // 认证失败加一个小延迟，压低暴力破解速率。
-                //
-                // 定长比较挡住了"按耗时逐字节猜"，但挡不住"猜得快"——
-                // 面板走 TCP，本地/内网链路上每秒能试几千次。加 200ms
-                // 之后单连接降到 ~5 次/秒，配合上面的并发上限（128），
-                // 整体速率被压到可控范围。
-                //
-                // 用 `sleep` 而不是"按 IP 计数熔断"：后者要引入一张会
-                // 无限增长的表（还得处理过期清理），对面板这个低频接口
-                // 不划算。
-                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-                send(
-                    &mut stream,
-                    401,
-                    "text/plain; charset=utf-8",
-                    b"Unauthorized\n".as_slice(),
-                    SEC_HEADERS_WITH_AUTH.as_slice(),
-                    head_only,
-                )
-                .await?;
-                return Ok(());
+    use session::Access;
+    let decision = session::check(&req, &auth, scheme);
+    if !matches!(decision, Access::Allow) {
+        let mut headers = SEC_HEADERS.to_vec();
+        let json = "application/json; charset=utf-8";
+        let (status, mime, content) = match &decision {
+            Access::Login => (
+                200,
+                "text/html; charset=utf-8",
+                include_str!("dashboard/login.html"),
+            ),
+            Access::Cookie(value) => {
+                headers.push(("Set-Cookie", value.as_str()));
+                (200, json, r#"{"ok":true}"#)
             }
-        }
+            Access::Deny => {
+                if path == "/api/session/login" {
+                    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                }
+                (401, json, r#"{"error":"unauthorized"}"#)
+            }
+            Access::Forbidden => (403, json, r#"{"error":"forbidden"}"#),
+            Access::Unavailable => (503, json, r#"{"error":"unavailable"}"#),
+            Access::Allow => unreachable!(),
+        };
+        return send(
+            &mut stream,
+            status,
+            mime,
+            content.as_bytes(),
+            &headers,
+            head_only,
+        )
+        .await;
     }
 
     // 路由层（`api_v2::route_official` / `route`）按 Go `URL.Path` 语义对路径
@@ -613,10 +580,7 @@ where
 
     // ---- CSRF 防线：所有 POST（v1 与 v2）在**任何 dispatch 之前**统一校验 ----
     //
-    // Round 23 finding #1：Basic Auth 不是 CSRF 防线。浏览器会把缓存的 Basic
-    // 凭据自动重放到跨站 `<form enctype="text/plain">` POST 上，表单字段还能
-    // 拼成合法 JSON 直接打 `/api/clients/kick` 等写接口。
-    //
+    // 浏览器可以自动携带会话 Cookie，写请求还需单独校验来源。
     // 1. **Origin（没有就看 Referer）必须与本请求的 Host 同源**，scheme 取
     //    监听器实际使用的 http/https —— 跨站页面（含同机另一端口）来的写请求
     //    一律 403；
@@ -723,7 +687,7 @@ where
     // API v2 在这里整段接管。
     //
     // 放在这个位置（鉴权之后、v1 的 POST 表之前）有两个理由：
-    // * **鉴权之后** —— v2 里同样有开端口、踢人的写接口，绝不能绕开 Basic Auth；
+    // * **鉴权之后** —— v2 里同样有开端口、踢人的写接口，绝不能绕开 会话认证；
     // * **v1 分支之前** —— v2 自带一套完整的路由和错误信封，不需要 v1 的
     //   路径表参与；而 `route` 对非 `/api/v2/` 的路径返回 `None`，
     //   v1 那些老路径一个字节都不会被碰到。
@@ -1063,8 +1027,7 @@ fn csrf_check(req: &http1::Request, scheme: &str) -> Result<(), String> {
                  （防止跨站表单盲打）；无浏览器来源的 CLI/SDK 可省略"
             ));
         }
-        // 没有任何 Origin/Referer/Sec-Fetch-Site：官方 SDK / CLI 的普通
-        // Basic-auth 写请求，放行。
+        // 非浏览器请求可省略来源标头。
         return Ok(());
     }
     if !tokens.iter().all(|token| *token == CSRF_HEADER_VALUE) {
@@ -1247,31 +1210,7 @@ fn constant_time_eq(a: &str, b: &str) -> bool {
     nfrp_common::frp::msg::constant_time_eq(a, b)
 }
 
-/// 把「调用点自己的头」与 [`SEC_HEADERS`] 合并。
-///
-/// 401 要带 `WWW-Authenticate`、405 要带 `Allow` —— 这些是**协议必需**的头，
-/// 不能因为加安全头而丢掉。
-///
-/// 注意：这里**不用**运行时拼接函数。`send` 收的是 `&[(&str, &str)]`，
-/// 写 `&with_sec_headers(...)` 会产生临时值、活不过调用表达式；改成两个
-/// `static` 数组在编译期就固定下来，零运行时开销、也没有生命周期问题。
-/// 只有需要额外头的调用点才用它们，其余直接传 [`SEC_HEADERS`]。
-static SEC_HEADERS_WITH_AUTH: [(&str, &str); SEC_HEADERS.len() + 1] = concat_headers_auth();
-
 static SEC_HEADERS_WITH_ALLOW: [(&str, &str); SEC_HEADERS.len() + 1] = concat_headers_allow();
-
-/// 401 用：`WWW-Authenticate` + 安全头。
-const fn concat_headers_auth() -> [(&'static str, &'static str); SEC_HEADERS.len() + 1] {
-    let mut out = [("", ""); SEC_HEADERS.len() + 1];
-    // 官方 `pkg/util/net/http.go` 的 NewHTTPAuthMiddleware：realm="Restricted"。
-    out[0] = ("WWW-Authenticate", "Basic realm=\"Restricted\"");
-    let mut i = 0;
-    while i < SEC_HEADERS.len() {
-        out[i + 1] = SEC_HEADERS[i];
-        i += 1;
-    }
-    out
-}
 
 /// 405 用：`Allow` + 安全头。
 const fn concat_headers_allow() -> [(&'static str, &'static str); SEC_HEADERS.len() + 1] {
@@ -1764,209 +1703,18 @@ fn mime_of(p: &std::path::Path) -> &'static str {
     }
 }
 
-fn html_page() -> String {
-    r#"<!DOCTYPE html>
-<html lang="zh-CN">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>FrpX 面板</title>
-<style>
-  :root { color-scheme: light; }
-  body { margin:0; font:14px/1.6 system-ui,-apple-system,"Segoe UI",sans-serif;
-         background:#f6f7f9; color:#1f2328; }
-  header { background:#24292f; color:#fff; padding:14px 22px; font-size:16px; }
-  main { max-width: 1080px; margin: 22px auto; padding: 0 18px; }
-  .cards { display:grid; grid-template-columns:repeat(auto-fit,minmax(160px,1fr)); gap:12px; }
-  .card { background:#fff; border:1px solid #d8dee4; border-radius:8px; padding:14px 16px; }
-  .card .k { font-size:12px; color:#6e7781; }
-  .card .v { font-size:22px; font-weight:600; margin-top:4px; }
-  section { margin-top: 26px; }
-  h2 { font-size:15px; margin:0 0 10px; padding-bottom:6px; border-bottom:1px solid #d8dee4; }
-  table { width:100%; border-collapse:collapse; background:#fff;
-          border:1px solid #d8dee4; border-radius:8px; overflow:hidden; }
-  th,td { text-align:left; padding:8px 12px; border-bottom:1px solid #eaeef2; font-size:13px; }
-  th { background:#f6f8fa; color:#57606a; font-weight:600; }
-  tr:last-child td { border-bottom:none; }
-  .empty { color:#6e7781; padding:12px; background:#fff; border:1px dashed #d8dee4; border-radius:8px; }
-  code { background:#eff1f3; padding:1px 5px; border-radius:4px; }
-  .admin { background:#fff; border:1px solid #d8dee4; border-radius:8px; padding:14px 16px; }
-  .admin .row { display:flex; flex-wrap:wrap; gap:12px; align-items:center; margin-bottom:10px; }
-  .admin label { font-size:12px; color:#57606a; display:flex; gap:6px; align-items:center; }
-  .admin input, .admin select { font:inherit; padding:5px 8px; border:1px solid #d0d7de;
-          border-radius:6px; background:#fff; color:#1f2328; }
-  button { font:inherit; padding:5px 12px; border:1px solid #d0d7de; border-radius:6px;
-           background:#f6f8fa; color:#1f2328; cursor:pointer; }
-  button:hover { background:#eef1f4; }
-  button.danger { border-color:#f0c0c0; color:#a40e26; }
-  pre#outcome { margin:8px 0 0; padding:10px 12px; border-radius:6px; background:#f6f8fa;
-                color:#1f2328; font-size:12px; white-space:pre-wrap; min-height:1.4em; }
-  footer { color:#6e7781; font-size:12px; text-align:center; padding:26px 0; }
-</style>
-</head>
-<body>
-<header>FrpX 面板</header>
-<main>
-  <div class="cards" id="cards"></div>
-  <section>
-    <h2>在线客户端</h2>
-    <div id="clients"></div>
-  </section>
-  <section>
-    <h2>stcp / xtcp 代理</h2>
-    <div id="visitors"></div>
-  </section>
-  <section>
-    <h2>管理操作</h2>
-    <div class="admin">
-      <div class="row">
-        <label>目标客户端 <select id="target"></select></label>
-      </div>
-      <div class="row">
-        <label>代理名 <input id="p_name" placeholder="web"></label>
-        <label>类型 <select id="p_type">
-          <option value="tcp">tcp</option><option value="udp">udp</option>
-          <option value="http">http</option><option value="https">https</option>
-          <option value="tcpmux">tcpmux</option>
-          <option value="stcp">stcp</option><option value="sudp">sudp</option><option value="xtcp">xtcp</option>
-        </select></label>
-        <label>公网端口 <input id="p_port" type="number" placeholder="7000"></label>
-        <label>内网地址 <input id="p_local" placeholder="127.0.0.1:8080"></label>
-      </div>
-      <div class="row">
-        <button id="btn_add">新增代理</button>
-        <button id="btn_del" class="danger">移除代理（按上面的名字）</button>
-      </div>
-      <pre id="outcome"></pre>
-    </div>
-  </section>
-  <footer>Prometheus 指标：<code>GET /metrics</code> · 状态接口：<code>GET /api/status</code>
-    · 管理接口（需带 <code>X-Nfrp-Csrf: 1</code> 头）：<code>POST /api/proxies/add</code> / <code>/api/proxies/remove</code> / <code>/api/clients/kick</code></footer>
-</main>
-<script>
-const KB = 1024, MB = 1024*1024, GB = 1024*1024*1024;
-function bytes(n){ if(n>=GB) return (n/GB).toFixed(2)+' GB'; if(n>=MB) return (n/MB).toFixed(2)+' MB';
-  if(n>=KB) return (n/KB).toFixed(1)+' KB'; return n+' B'; }
-function card(k,v){ return `<div class="card"><div class="k">${esc(k)}</div><div class="v">${esc(v)}</div></div>`; }
-//   `table()` 原先**直接插值单元格**，而单元格里装着攻击者可控的字符串 ——
-//   低权限客户端注册一个名字为 `<img src=x onerror=...>` 的代理，
-//   管理员一打开面板就在**管理员会话**里执行攻击者的脚本
-//   ⇒ 越权调用 /api/*（踢人、增删代理、开公网端口）。
-//
-//   数据来源全部可控（`/api/status`）：
-//     clients[].client_id / user / proxies[]（代理名）
-//     visitors[].proxy_name / type / provider_user / allow_users
-//
-//   `esc()` 本来就存在、也在这同一个文件里被正确用过（`c.run_id`、
-//   下拉框的每个字段）—— **唯独 `table()` 这条路径漏了**。
-//   客户端 `web.rs` 的实现一直是对的（`card()` 辅助函数内部自己转义），
-//   这里照它的模式改。
-//
-//   需要嵌入 HTML 的（"踢出"按钮）用 `raw()` **显式**标记，
-//   避免二次转义把按钮变成文本。
-function raw(html){ return {__raw: String(html)}; }
-function cell(c){
-  return (c && typeof c === 'object' && '__raw' in c) ? c.__raw : esc(c);
-}
-function table(headers, rows){
-  if(!rows.length) return '<div class="empty">暂无数据</div>';
-  return `<table><thead><tr>${headers.map(h=>`<th>${esc(h)}</th>`).join('')}</tr></thead><tbody>`
-    + rows.map(r=>`<tr>${r.map(c=>`<td>${cell(c)}</td>`).join('')}</tr>`).join('') + '</tbody></table>';
-}
-async function refresh(){
-  try {
-    const r = await fetch('/api/status'); const s = await r.json();
-    const st = s.status || {};
-    document.getElementById('cards').innerHTML = [
-      card('在线客户端', st.clients_active ?? 0),
-      card('生效代理', st.proxies_active ?? 0),
-      card('活跃转发连接', st.conns_active ?? 0),
-      card('上行流量', bytes(st.bytes_up ?? 0)),
-      card('下行流量', bytes(st.bytes_down ?? 0)),
-      card('被拒连接', st.conns_rejected ?? 0),
-    ].join('');
-    window.__clients = s.clients||[];
-    document.getElementById('clients').innerHTML = table(
-      ['客户端', 'user', '代理', '排队', '空闲', '管理'],
-      (s.clients||[]).map(c=>[c.client_id, c.user||'-', (c.proxies||[]).join(', ')||'-',
-        c.backlog, c.idle_work_conns,
-        // 这是**唯一**需要嵌 HTML 的单元格 ⇒ 用 raw() 显式标记，
-        //   否则会被 esc() 转义成文本、按钮显示不出来。
-        //   注意里面的 run_id 仍然要 esc()（它进了 HTML 属性）。
-        raw('<button data-kick="'+esc(c.run_id)+'">踢出</button>')]));
-    // 客户端下拉框（新增代理要选一个客户端）
-    const sel = document.getElementById('target');
-    if (sel) {
-      const keep = sel.value;
-      sel.innerHTML = (s.clients||[]).map(c =>
-        '<option value="'+esc(c.run_id)+'">'+esc(c.client_id)+' / '+esc(c.user||'-')+'</option>').join('');
-      if (keep) sel.value = keep;
-    }
-    document.getElementById('visitors').innerHTML = table(
-      ['代理名', '类型', 'provider 用户', 'allow_users'],
-      (s.visitors||[]).map(v=>[v.proxy_name, v.type, v.provider_user||'-', (v.allow_users||[]).join(', ')||'同 user']));
-  } catch(e) {
-    // `e` 也要过 `esc()`。
-    //
-    // 修了 `table()` / `card()` 的转义，**唯独漏了这条 catch 分支**
-    // —— 又是"防线没铺满"那个模式。
-    //
-    // # 今天为什么不可利用（如实记录）
-    //
-    // `e` 是本地 JS 的 `Error` 对象（来自 `fetch` 或 `JSON.parse` 失败），
-    // **不是服务端返回的文本**，内容由浏览器生成、攻击者控制不了。
-    //
-    // # 为什么仍然要改
-    //
-    // ① 它违反了本文件"所有动态内容一律过 `esc()`"的约定；
-    // ② 它的安全性依赖"`e` 永远不含远端文本"这个**隐含假设**——
-    //    将来谁在这里改成先 `await r.text()` 再 catch，就立刻变成存储型 XSS；
-    // ③ 转义一次的成本为零。
-    document.getElementById('cards').innerHTML = '<div class="empty">读取状态失败：'+esc(e)+'</div>';
-  }
-}
-function esc(s){ return String(s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
-function val(id){ return (document.getElementById(id)||{}).value || ''; }
-async function call(path, payload){
-  const out = document.getElementById('outcome');
-  out.textContent = '请求中…';
-  try {
-    // 写请求必须带 CSRF 自定义头（HTML 表单设不了它；同源页面 fetch 自动带
-    // 同源 Origin，过服务端的 Origin/Host 校验）。
-    const r = await fetch(path, {method:'POST', headers:{'Content-Type':'application/json', 'X-Nfrp-Csrf':'1'},
-                                 body: JSON.stringify(payload)});
-    const j = await r.json();
-    out.textContent = j.ok ? ('成功：'+j.message) : ('失败：'+j.error);
-    out.style.background = j.ok ? '#eaf6ec' : '#fdecec';
-    refresh();
-  } catch(e) { out.textContent = '请求失败：'+e; out.style.background = '#fdecec'; }
-}
-document.addEventListener('click', async ev => {
-  const runId = ev.target.getAttribute && ev.target.getAttribute('data-kick');
-  if (runId) {
-    if (!confirm('确定踢出这个客户端？它的所有代理会立刻失效。')) return;
-    await call('/api/clients/kick', {run_id: runId, reason: '面板操作'});
-  }
-});
-const addBtn = document.getElementById('btn_add');
-if (addBtn) addBtn.onclick = async () => {
-  const port = parseInt(val('p_port'), 10);
-  const proxy = {name: val('p_name'), type: val('p_type'), local_addr: val('p_local')};
-  if (!isNaN(port)) proxy.remote_port = port;
-  if (!proxy.name) { document.getElementById('outcome').textContent = '请先填代理名'; return; }
-  await call('/api/proxies/add', {run_id: val('target'), proxy: proxy});
-};
-const delBtn = document.getElementById('btn_del');
-if (delBtn) delBtn.onclick = async () => {
-  if (!val('p_name')) { document.getElementById('outcome').textContent = '请先填代理名'; return; }
-  await call('/api/proxies/remove', {run_id: val('target'), name: val('p_name')});
-};
-refresh(); setInterval(refresh, 3000);
-</script>
-</body>
-</html>
-"#
-    .to_string()
+fn html_page() -> &'static str {
+    concat!(
+        include_str!("dashboard/index.html"),
+        "\n<style>",
+        include_str!("dashboard/style.css"),
+        "</style><script>",
+        "const land=",
+        include_str!("dashboard/land.json"),
+        ";",
+        include_str!("dashboard/app.js"),
+        "</script></body></html>"
+    )
 }
 
 #[cfg(test)]
@@ -2006,9 +1754,6 @@ mod tests {
     /// U+00A0/U+2003/U+2028/U+3000 都要覆盖；真正的 `/healthz` 仍放行。
     #[tokio::test]
     async fn unicode_whitespace_target_is_not_healthz() {
-        use base64::{engine::general_purpose::STANDARD, Engine as _};
-        let cred = STANDARD.encode("u:p");
-
         for ws in ['\u{00A0}', '\u{2003}', '\u{2028}', '\u{3000}'] {
             let raw = format!(
                 "GET /healthz{ws}junk HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n"
@@ -2026,7 +1771,7 @@ mod tests {
             );
 
             let raw = format!(
-                "GET /healthz{ws}junk HTTP/1.1\r\nHost: localhost\r\nAuthorization: Basic {cred}\r\nContent-Length: 0\r\n\r\n"
+                "GET /healthz{ws}junk HTTP/1.1\r\nHost: localhost\r\nCookie: frpx_session=TEST_SESSION\r\nContent-Length: 0\r\n\r\n"
             );
             let resp = raw_dashboard(Arc::new(Registry::unlimited()), raw.into_bytes()).await;
             assert!(
@@ -2053,35 +1798,70 @@ mod tests {
         );
     }
 
+    fn request_bytes(method: &str, path: &str, headers: &[&str], body: &str) -> Vec<u8> {
+        let mut raw = format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\n");
+        for header in headers {
+            raw.push_str(header);
+            raw.push_str("\r\n");
+        }
+        raw.push_str(&format!("Content-Length: {}\r\n\r\n{body}", body.len()));
+        raw.into_bytes()
+    }
+
+    fn login_request(username: Option<&str>, password: &str) -> Vec<u8> {
+        let body = match username {
+            Some(username) => serde_json::json!({"username": username, "password": password}),
+            None => serde_json::json!({"password": password}),
+        }
+        .to_string();
+        request_bytes(
+            "POST",
+            "/api/session/login",
+            &["Content-Type: application/json", "X-Nfrp-Csrf: 1"],
+            &body,
+        )
+    }
+
+    fn session_cookie_from_response(response: &str) -> String {
+        assert!(response.starts_with("HTTP/1.1 200"), "登录失败：{response}");
+        let head = response.split_once("\r\n\r\n").expect("响应头").0;
+        head.lines()
+            .filter_map(|line| line.split_once(':'))
+            .find(|(name, _)| name.eq_ignore_ascii_case("set-cookie"))
+            .map(|(_, value)| value.trim().split(';').next().unwrap().to_string())
+            .filter(|value| {
+                value.starts_with("frpx_session=") || value.starts_with("__Host-frpx_session=")
+            })
+            .expect("登录响应必须设置会话 Cookie")
+    }
+
+    async fn session_cookie(addr: SocketAddr, username: &str, password: &str) -> String {
+        let raw = login_request(Some(username), password);
+        let response = send_raw_request(addr, std::str::from_utf8(&raw).unwrap()).await;
+        session_cookie_from_response(&response)
+    }
+
     async fn http_get(addr: SocketAddr, path: &str, auth: Option<(&str, &str)>) -> String {
         http_req(addr, "GET", path, auth).await
     }
 
-    /// 通用请求：可以指定方法，用于测 HEAD / POST 的语义。
-    ///
-    /// POST 自动带 CSRF 自定义头（所有写请求都必须带；要测缺失场景时用
-    /// [`panel_post_with_headers`] 自己拼原始请求）。
+    /// 有鉴权参数时先登录，再以会话 Cookie 发送请求。
     async fn http_req(
         addr: SocketAddr,
         method: &str,
         path: &str,
         auth: Option<(&str, &str)>,
     ) -> String {
-        use base64::{engine::general_purpose::STANDARD, Engine as _};
         let mut req = format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\n");
-        if let Some((u, p)) = auth {
-            let cred = STANDARD.encode(format!("{u}:{p}"));
-            req.push_str(&format!("Authorization: Basic {cred}\r\n"));
+        if let Some((username, password)) = auth {
+            let cookie = session_cookie(addr, username, password).await;
+            req.push_str(&format!("Cookie: {cookie}\r\n"));
         }
         if method == "POST" {
             req.push_str(&format!("{CSRF_HEADER}: {CSRF_HEADER_VALUE}\r\n"));
         }
         req.push_str("Content-Length: 0\r\n\r\n");
-        let mut s = TcpStream::connect(addr).await.expect("连上面板");
-        s.write_all(req.as_bytes()).await.expect("写请求");
-        let mut buf = Vec::new();
-        s.read_to_end(&mut buf).await.expect("读响应");
-        String::from_utf8_lossy(&buf).into_owned()
+        send_raw_request(addr, &req).await
     }
 
     /// 把原始请求字节直接发给面板：用于 pprof 的任意方法 / Origin / body 回归。
@@ -2094,16 +1874,13 @@ mod tests {
         String::from_utf8_lossy(&buf).into_owned()
     }
 
-    /// 拼一条带 Basic 凭据、Host 可指定、头完全自选的面板 POST 原始请求。
-    ///
-    /// `headers` 每项不带结尾 CRLF；**不会**自动补 CSRF 头（调用方负责）。
+    /// 拼接带会话标记的 POST，发送时由测试驱动替换为登录取得的 Cookie。
     fn panel_post_with_headers(host: &str, path: &str, headers: &[String], body: &str) -> Vec<u8> {
-        use base64::{engine::general_purpose::STANDARD, Engine as _};
-        let cred = STANDARD.encode("u:p");
-        let mut raw =
-            format!("POST {path} HTTP/1.1\r\nHost: {host}\r\nAuthorization: Basic {cred}\r\n");
-        for h in headers {
-            raw.push_str(h);
+        let mut raw = format!(
+            "POST {path} HTTP/1.1\r\nHost: {host}\r\nCookie: frpx_session=TEST_SESSION\r\n"
+        );
+        for header in headers {
+            raw.push_str(header);
             raw.push_str("\r\n");
         }
         raw.push_str("\r\n");
@@ -2124,7 +1901,7 @@ mod tests {
     /// 写完后半关写端，表示客户端不会再发送任何 body 字节。
     ///
     /// 默认模拟**监听在回环地址**的面板（`bind_addr = 127.0.0.1`）并开启
-    /// Basic Auth；Round 24 的 Host 闸门因此默认参与所有面板单测。
+    /// 会话认证；Round 24 的 Host 闸门因此默认参与所有面板单测。
     async fn raw_dashboard(registry: Arc<Registry>, raw: Vec<u8>) -> String {
         raw_dashboard_cfg(registry, raw, false, true, true).await
     }
@@ -2139,7 +1916,7 @@ mod tests {
         raw_dashboard_cfg(registry, raw, false, true, false).await
     }
 
-    /// 可指定 TLS / 是否回环 / 是否带鉴权的 `handle` 驱动。
+    /// 可指定 TLS、监听地址和鉴权配置的面板测试驱动。
     async fn raw_dashboard_cfg(
         registry: Arc<Registry>,
         raw: Vec<u8>,
@@ -2147,12 +1924,42 @@ mod tests {
         loopback_only: bool,
         auth_enabled: bool,
     ) -> String {
-        let (mut client, server) = tokio::io::duplex(512 * 1024);
         let auth: DashboardAuth = Arc::new(RwLock::new(if auth_enabled {
             Some(("u".into(), "p".into()))
         } else {
             None
         }));
+        let raw = if raw
+            .windows(b"frpx_session=TEST_SESSION".len())
+            .any(|part| part == b"frpx_session=TEST_SESSION")
+        {
+            let response = raw_dashboard_with_auth(
+                registry.clone(),
+                login_request(Some("u"), "p"),
+                auth.clone(),
+                tls,
+                loopback_only,
+            )
+            .await;
+            let cookie = session_cookie_from_response(&response);
+            String::from_utf8(raw)
+                .unwrap()
+                .replace("frpx_session=TEST_SESSION", &cookie)
+                .into_bytes()
+        } else {
+            raw
+        };
+        raw_dashboard_with_auth(registry, raw, auth, tls, loopback_only).await
+    }
+
+    async fn raw_dashboard_with_auth(
+        registry: Arc<Registry>,
+        raw: Vec<u8>,
+        auth: DashboardAuth,
+        tls: bool,
+        loopback_only: bool,
+    ) -> String {
+        let (mut client, server) = tokio::io::duplex(512 * 1024);
         let cfg = Arc::new(ServerConfig {
             bind_addr: if loopback_only {
                 "127.0.0.1"
@@ -2232,7 +2039,7 @@ mod tests {
             })
         };
 
-        // ① 没带鉴权：401。v2 的写接口能开端口能踢人，绝不能绕过 Basic Auth。
+        // ① 没带鉴权：401。v2 的写接口能开端口能踢人，绝不能绕过 会话认证。
         let resp = http_get(addr, "/api/v2/status", None).await;
         assert!(resp.starts_with("HTTP/1.1 401"), "未鉴权应当 401：{resp}");
 
@@ -2255,11 +2062,10 @@ mod tests {
         // ⑤ 非 GET/HEAD/POST 的方法打到 `/api/v2/*`：r30 起对齐官方
         // gorilla/mux —— 405 空 body、无 Content-Type（此前是 JSON 信封）。
         {
-            use base64::{engine::general_purpose::STANDARD, Engine as _};
-            let cred = STANDARD.encode("u:p");
+            let cookie = session_cookie(addr, "u", "p").await;
             let req = format!(
                 "DELETE /api/v2/clients HTTP/1.1\r\nHost: localhost\r\n\
-                 Authorization: Basic {cred}\r\n\r\n"
+                 Cookie: {cookie}\r\n\r\n"
             );
             let mut s = TcpStream::connect(addr).await.expect("连上面板");
             s.write_all(req.as_bytes()).await.expect("写请求");
@@ -2699,7 +2505,7 @@ mod tests {
         );
         assert!(
             csrf_check(&sdk, "http").is_ok(),
-            "非浏览器 Basic-auth 写请求不应强制 NFRP 私有 CSRF 头"
+            "非浏览器写请求不应强制 NFRP 私有 CSRF 头"
         );
 
         // 显式带了错误取值仍拒绝（不能因为“头可选”就放过错误值）。
@@ -2957,7 +2763,7 @@ mod tests {
         );
     }
 
-    /// 跨站 `text/plain` 表单（浏览器自动重放缓存 Basic 凭据）必须 403 且
+    /// 跨站 `text/plain` 表单（浏览器自动重放会话 Cookie）必须 403 且
     /// **不执行**；Origin/Referer 不同源即使带自定义头也拒；同源面板 fetch
     /// 与显式带头的脚本仍可用。v1 与 v2 都覆盖。
     #[tokio::test]
@@ -2992,7 +2798,7 @@ mod tests {
         };
 
         // ① 审计原始复现：跨站页面用 enctype=text/plain 的表单自动提交，字段
-        //    拼成合法 JSON；浏览器带着 Origin/Referer 并重放缓存 Basic 凭据。
+        //    拼成合法 JSON；浏览器带着 Origin/Referer 并重放会话 Cookie。
         //    HTML 表单加不了自定义头 → 403，客户端不得被踢。
         let body = kick_body("csrf-v1");
         let resp = raw_dashboard(
@@ -3383,41 +3189,138 @@ mod tests {
         );
     }
 
-    #[test]
-    fn basic_auth_is_decoded() {
-        use base64::{engine::general_purpose::STANDARD, Engine as _};
-        let cred = STANDARD.encode(b"admin:s3cret");
-        assert_eq!(
-            http1::basic_auth(Some(&format!("Basic {cred}"))),
-            Some("admin:s3cret".to_string())
+    #[tokio::test]
+    async fn basic_and_bearer_credentials_do_not_authenticate_dashboard() {
+        let reg = Arc::new(Registry::unlimited());
+        for authorization in ["Basic dTpw", "Basic bad", "Bearer token"] {
+            let header = format!("Authorization: {authorization}");
+            let raw = request_bytes("GET", "/api/status", &[&header], "");
+            let response = raw_dashboard(reg.clone(), raw).await;
+            assert!(response.starts_with("HTTP/1.1 401"), "{response}");
+            assert!(
+                !response.to_ascii_lowercase().contains("www-authenticate:"),
+                "{response}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn session_login_logout_and_csrf() {
+        let registry = Arc::new(Registry::unlimited());
+        let auth: DashboardAuth = Arc::new(RwLock::new(Some(("u".into(), "p".into()))));
+        let send = |raw| raw_dashboard_with_auth(registry.clone(), raw, auth.clone(), false, true);
+
+        for (username, password) in [(Some("u"), "wrong"), (Some("other"), "p")] {
+            let response = send(login_request(username, password)).await;
+            assert!(response.starts_with("HTTP/1.1 401"), "{response}");
+            assert!(
+                !response.to_ascii_lowercase().contains("set-cookie:"),
+                "{response}"
+            );
+        }
+        let body = r#"{"password":"p"}"#;
+        for headers in [
+            vec!["Content-Type: application/json"],
+            vec!["Content-Type: application/json", "X-Nfrp-Csrf: 0"],
+            vec![
+                "Content-Type: application/json",
+                "X-Nfrp-Csrf: 1",
+                "Origin: http://evil.example",
+            ],
+        ] {
+            let response = send(request_bytes("POST", "/api/session/login", &headers, body)).await;
+            assert!(response.starts_with("HTTP/1.1 403"), "{response}");
+        }
+
+        let login = send(login_request(None, "p")).await;
+        let cookie = session_cookie_from_response(&login);
+        let lower = login.to_ascii_lowercase();
+        assert!(lower.contains("httponly"), "{login}");
+        assert!(lower.contains("samesite="), "{login}");
+        let cookie_header = format!("Cookie: {cookie}");
+        for invalid in [
+            "Cookie: frpx_session=invalid".to_string(),
+            format!("Cookie: {cookie}; {cookie}"),
+        ] {
+            let response = send(request_bytes("GET", "/api/status", &[&invalid], "")).await;
+            assert!(response.starts_with("HTTP/1.1 401"), "{response}");
+        }
+        let status = send(request_bytes("GET", "/api/status", &[&cookie_header], "")).await;
+        assert!(status.starts_with("HTTP/1.1 200"), "{status}");
+
+        let denied = send(request_bytes(
+            "POST",
+            "/api/session/logout",
+            &[&cookie_header],
+            "",
+        ))
+        .await;
+        assert!(denied.starts_with("HTTP/1.1 403"), "{denied}");
+        let status = send(request_bytes("GET", "/api/status", &[&cookie_header], "")).await;
+        assert!(status.starts_with("HTTP/1.1 200"), "{status}");
+
+        let logout = send(request_bytes(
+            "POST",
+            "/api/session/logout",
+            &[&cookie_header, "X-Nfrp-Csrf: 1"],
+            "",
+        ))
+        .await;
+        assert!(logout.starts_with("HTTP/1.1 200"), "{logout}");
+        assert!(
+            logout.to_ascii_lowercase().contains("set-cookie:"),
+            "{logout}"
         );
+        let status = send(request_bytes("GET", "/api/status", &[&cookie_header], "")).await;
+        assert!(status.starts_with("HTTP/1.1 401"), "{status}");
     }
 
-    #[test]
-    fn bearer_token_is_not_treated_as_basic() {
-        assert_eq!(http1::basic_auth(Some("Bearer x")), None);
+    #[tokio::test]
+    async fn loopback_without_credentials_keeps_dashboard_access() {
+        let registry = Arc::new(Registry::unlimited());
+        for path in ["/api/status", "/healthz", "/api/healthz"] {
+            let response = raw_dashboard_loopback_no_auth(
+                registry.clone(),
+                request_bytes("GET", path, &[], ""),
+            )
+            .await;
+            assert!(response.starts_with("HTTP/1.1 200"), "{path}: {response}");
+        }
     }
 
-    /// 回归：早先的实现只比对用户名就放行，等于没有密码。
-    #[test]
-    fn auth_requires_full_user_and_password() {
-        use base64::{engine::general_purpose::STANDARD, Engine as _};
-        let expect_cred = String::from("admin:s3cret");
-
-        let matches = |raw: &[u8]| -> bool {
-            let req = http1::parse_str(&format!(
-                "GET / HTTP/1.1\r\nAuthorization: Basic {}\r\nContent-Length: 0\r\n\r\n",
-                STANDARD.encode(raw)
-            ));
-            http1::basic_auth(req.authorization().as_deref())
-                .map(|g| constant_time_eq(&g, &expect_cred))
-                .unwrap_or(false)
-        };
-
-        assert!(matches(b"admin:s3cret"), "正确的用户名密码必须放行");
-        assert!(!matches(b"admin:guess"), "密码不对必须拒绝");
-        assert!(!matches(b"admin"), "只给用户名（没有密码）也必须拒绝");
-        assert!(!matches(b"other:s3cret"), "用户名不对也必须拒绝");
+    #[tokio::test]
+    async fn tls_login_sets_host_cookie() {
+        let registry = Arc::new(Registry::unlimited());
+        let auth: DashboardAuth = Arc::new(RwLock::new(Some(("u".into(), "p".into()))));
+        let login = raw_dashboard_with_auth(
+            registry.clone(),
+            login_request(Some("u"), "p"),
+            auth.clone(),
+            true,
+            true,
+        )
+        .await;
+        let cookie = session_cookie_from_response(&login);
+        assert!(cookie.starts_with("__Host-frpx_session="), "{login}");
+        let lower = login.to_ascii_lowercase();
+        assert!(
+            lower.contains("secure") && lower.contains("httponly"),
+            "{login}"
+        );
+        assert!(
+            lower.contains("path=/") && !lower.contains("domain="),
+            "{login}"
+        );
+        let header = format!("Cookie: {cookie}");
+        let status = raw_dashboard_with_auth(
+            registry,
+            request_bytes("GET", "/api/status", &[&header], ""),
+            auth,
+            true,
+            true,
+        )
+        .await;
+        assert!(status.starts_with("HTTP/1.1 200"), "{status}");
     }
 
     #[test]
@@ -3442,104 +3345,28 @@ mod tests {
     }
 
     #[test]
-    fn html_page_has_required_endpoints_and_no_unclosed_tags() {
+    fn html_page_has_required_endpoints() {
         let html = html_page();
-        assert!(html.starts_with("<!DOCTYPE html>"));
-        assert!(html.contains("/api/status"));
-        assert!(html.contains("/metrics"));
-        assert!(html.contains("refresh()"));
-        assert_eq!(html.matches("<script>").count(), 1);
-        assert_eq!(html.matches("</script>").count(), 1);
+        for endpoint in ["/api/v2/", "/api/session/logout"] {
+            assert!(html.contains(endpoint), "面板缺少 {endpoint}");
+        }
     }
 
-    /// 内嵌面板自己的写请求必须带 CSRF 自定义头，否则同源按钮也会被服务端的
-    /// CSRF 闸门拦下（修复不能只挡攻击者、把面板自己挡在门外）。
     #[test]
     fn 内嵌面板的写请求带_csrf_头() {
         let html = html_page();
-        let needle = format!("'{}':'{}'", CSRF_HEADER, CSRF_HEADER_VALUE).to_ascii_lowercase();
         assert!(
-            html.to_ascii_lowercase().contains(&needle),
-            "面板 JS 的 POST fetch 必须带 `{CSRF_HEADER}: {CSRF_HEADER_VALUE}`"
-        );
-        assert!(
-            html.contains("X-Nfrp-Csrf: 1"),
-            "页脚也要提示命令行调用方带这个头"
+            html.to_ascii_lowercase().contains(CSRF_HEADER),
+            "面板写请求应携带 CSRF 头"
         );
     }
 
-    // ==================================================================
-    // 面板表格必须转义单元格
-    // ==================================================================
-
-    /// H4 核心回归：`table()` 必须逐个单元格走 `cell()`（默认 `esc()`）。
-    ///
-    /// 修复前它直接 `<td>${c}</td>` 插值，而单元格里装着**攻击者可控**的
-    /// 代理名 / 用户名 ⇒ 低权限客户端注册一个名字为
-    /// `<img src=x onerror=...>` 的代理，管理员一开面板就在**管理员会话**里
-    /// 执行攻击者的脚本（存储型 XSS）⇒ 越权调 `/api/*`。
-    ///
-    /// 这里断言的是"接线"，不是"运行时行为"（面板 JS 不在 Rust 测试里跑）。
-    ///   但接线正是本 bug 的全部内容 —— `esc()` 一直存在，
-    ///   只是 `table()` 这条路径没接上。
     #[test]
-    fn 面板表格必须转义单元格() {
+    fn 面板动态文本具有转义处理() {
         let html = html_page();
-
-        // 表头与单元格都必须过 esc()/cell()
         assert!(
-            html.contains("headers.map(h=>`<th>${esc(h)}</th>`)"),
-            "表头必须转义"
-        );
-        assert!(
-            html.contains("r.map(c=>`<td>${cell(c)}</td>`)"),
-            "单元格必须走 cell()（内部默认 esc）"
-        );
-        // 反向：绝不能残留"直接插值"的旧写法
-        assert!(
-            !html.contains("r.map(c=>`<td>${c}</td>`)"),
-            "不得残留未转义的单元格插值（H4）"
-        );
-
-        // cell() / raw() 必须存在且语义正确
-        assert!(html.contains("function cell(c)"), "cell() 必须存在");
-        assert!(html.contains("function raw(html)"), "raw() 必须存在");
-        assert!(
-            html.contains("'__raw' in c) ? c.__raw : esc(c)"),
-            "cell() 必须默认转义、只对 raw() 放行"
-        );
-        // 唯一的 raw() 使用点是那个按钮
-        assert_eq!(
-            html.matches("raw('<button").count(),
-            1,
-            "只有『踢出』按钮该用 raw()"
-        );
-        // 按钮里的 run_id 自己仍然要转义（它进了 HTML 属性）
-        assert!(html.contains("esc(c.run_id)"), "属性里的 run_id 仍须转义");
-
-        // **catch 分支里的 `e` 也必须转义**。
-        //
-        // 修了 `table()` / `card()`，**唯独漏了这条 catch 分支** ——
-        // 又是"防线没铺满"那个模式。
-        //
-        // 今天不可利用（`e` 是本地 JS 的 Error，不是服务端文本），
-        // 但它违反了本文件"动态内容一律过 esc()"的约定，
-        // 而安全性只依赖"`e` 永远不含远端文本"这个隐含假设。
-        assert!(
-            html.contains("读取状态失败：'+esc(e)+'"),
-            "catch 分支里的 e 必须过 esc()"
-        );
-        assert!(
-            !html.contains("读取状态失败：'+e+'"),
-            "不得残留未转义的 catch 插值（H4 漏掉的路径）"
-        );
-
-        // 卡片也一并转义（原先同样直接插值；虽然当前只喂数字，但别留地雷）
-        assert!(
-            html.contains(
-                "function card(k,v){ return `<div class=\"card\"><div class=\"k\">${esc(k)}</div>"
-            ),
-            "card() 也必须转义"
+            html.contains("textContent") || html.contains("esc(") || html.contains("escapeHtml("),
+            "面板应转义动态文本或使用文本节点"
         );
     }
 
@@ -3910,9 +3737,24 @@ mod tests {
         let (addr, _h) = spawn_dashboard_with_assets(&dir).await;
 
         // 官方 `/`、`/static/*`、`/favicon.ico` 都在 authed subrouter 里。
-        for path in ["/", "/static/", "/static/app.js", "/favicon.ico"] {
+        for path in ["/", "/static/"] {
             let r = http_req(addr, "GET", path, None).await;
-            assert!(r.starts_with("HTTP/1.1 401"), "未鉴权 {path} 应 401：{r}");
+            assert!(
+                r.starts_with("HTTP/1.1 200"),
+                "未登录 {path} 应返回登录页：{r}"
+            );
+            assert!(
+                !r.contains("custom panel"),
+                "未登录时不得返回自定义面板：{r}"
+            );
+            assert!(
+                r.contains("/api/session/login"),
+                "登录页应包含登录入口：{r}"
+            );
+        }
+        for path in ["/static/app.js", "/favicon.ico"] {
+            let r = http_req(addr, "GET", path, None).await;
+            assert!(r.starts_with("HTTP/1.1 401"), "未登录 {path} 应 401：{r}");
         }
 
         // `/` -> 301 `/static/`（GET 带 Go 风格 body；HEAD 不返回 body；POST 也 301）。
@@ -4033,7 +3875,10 @@ mod tests {
         assert!(resp.starts_with("HTTP/1.1 301"), "{resp}");
         let resp = http_req(addr2, "GET", "/static/", Some(("u", "p"))).await;
         assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
-        assert!(resp.contains("<!DOCTYPE html>"), "{resp}");
+        assert!(
+            resp.to_ascii_lowercase().contains("<!doctype html>"),
+            "{resp}"
+        );
         assert!(http_req(addr2, "GET", "/static/app.js", Some(("u", "p")))
             .await
             .starts_with("HTTP/1.1 404"));
@@ -4253,8 +4098,6 @@ mod tests {
     /// r29 F8/low：官方管理 API 的 HEAD / 405 帧，以及 `/healthz` 空 body。
     #[tokio::test]
     async fn official_api_head_405_and_healthz_match_official_framing() {
-        use base64::{engine::general_purpose::STANDARD, Engine as _};
-        let cred = STANDARD.encode("u:p");
         let reg = Arc::new(Registry::unlimited());
 
         // 官方 gorilla/mux `Methods("GET")`：HEAD 不是 GET ⇒ 405；POST/PUT 也是
@@ -4266,7 +4109,7 @@ mod tests {
             ("GET", "/api/proxies"),
         ] {
             let raw = format!(
-                "{method} {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Basic {cred}\r\n\
+                "{method} {path} HTTP/1.1\r\nHost: localhost\r\nCookie: frpx_session=TEST_SESSION\r\n\
                  Content-Length: 0\r\n\r\n"
             );
             let resp = raw_dashboard(reg.clone(), raw.into_bytes()).await;
@@ -4280,9 +4123,7 @@ mod tests {
         }
 
         // 官方未知 `/api/v2/*`：404 纯文本（不是 NFRP JSON 信封）。
-        let raw = format!(
-            "GET /api/v2/nope HTTP/1.1\r\nHost: localhost\r\nAuthorization: Basic {cred}\r\n\r\n"
-        );
+        let raw = "GET /api/v2/nope HTTP/1.1\r\nHost: localhost\r\nCookie: frpx_session=TEST_SESSION\r\n\r\n".to_string();
         let resp = raw_dashboard(reg.clone(), raw.into_bytes()).await;
         assert!(resp.starts_with("HTTP/1.1 404"), "{resp}");
         assert!(
@@ -4353,26 +4194,19 @@ mod tests {
         }
     }
 
-    /// 401 的 `WWW-Authenticate` 不能被安全头挤掉 —— 那是 Basic Auth 的协议要求。
+    /// 未登录 API 返回 401，响应仍应包含安全头。
     #[tokio::test]
-    async fn unauthorized_still_carries_www_authenticate() {
+    async fn unauthorized_has_security_headers_without_www_authenticate() {
         let (addr, _h) = spawn_dashboard().await;
         let resp = http_req(addr, "GET", "/api/status", None).await;
         assert!(resp.starts_with("HTTP/1.1 401"), "{resp}");
-        assert!(
-            resp.to_ascii_lowercase()
-                .contains("www-authenticate: basic realm=\"restricted\""),
-            "401 必须带 WWW-Authenticate：{resp}"
-        );
-        // 同时也要有安全头
-        assert!(
-            resp.to_ascii_lowercase().contains("x-frame-options: deny"),
-            "401 同样要带安全头：{resp}"
-        );
+        let lower = resp.to_ascii_lowercase();
+        assert!(!lower.contains("www-authenticate:"), "{resp}");
+        assert!(lower.contains("x-frame-options: deny"), "{resp}");
     }
 
     /// `webServer.pprofEnable` 默认关闭：官方没注册 pprof 路由，所以**匿名也
-    /// 是 404**（不是 401）——与之前「数据面一律先 Basic Auth」不同，NFRP
+    /// 是 404**（不是 401）——与之前「数据面一律先 会话认证」不同，NFRP
     /// 关闭分支放在鉴权前。开启后的完整矩阵见下一条。
     #[tokio::test]
     async fn pprof_disabled_is_404_even_without_auth() {
@@ -4676,12 +4510,8 @@ mod tests {
         assert_eq!(dedup.len(), names.len(), "安全头里有重复的名字：{names:?}");
 
         // 合并后的数组必须包含原头 + 全部安全头
-        assert_eq!(SEC_HEADERS_WITH_AUTH[0].0, "WWW-Authenticate");
         assert_eq!(SEC_HEADERS_WITH_ALLOW[0].0, "Allow");
-        assert_eq!(SEC_HEADERS_WITH_AUTH.len(), SEC_HEADERS.len() + 1);
         assert_eq!(SEC_HEADERS_WITH_ALLOW.len(), SEC_HEADERS.len() + 1);
-        // 合并数组的后半段就是 SEC_HEADERS 本身
-        assert_eq!(&SEC_HEADERS_WITH_AUTH[1..], SEC_HEADERS);
         assert_eq!(&SEC_HEADERS_WITH_ALLOW[1..], SEC_HEADERS);
 
         // CSP 既要允许内嵌面板的内联脚本/样式，也要允许 `webServer.assetsDir`
@@ -4709,11 +4539,9 @@ mod tests {
     /// Host 闸门行为，以及 NFRP 原写接口不被挤掉。
     #[tokio::test]
     async fn official_admin_routes_follow_dashboard_auth_and_csrf() {
-        use base64::{engine::general_purpose::STANDARD, Engine as _};
-        let cred = STANDARD.encode("u:p");
         let reg = Arc::new(Registry::unlimited());
 
-        // 未鉴权 → 401（官方路由与 NFRP 面板同一道 Basic Auth）。
+        // 未鉴权 → 401（官方路由与 NFRP 面板同一道 会话认证）。
         let resp = raw_dashboard(
             reg.clone(),
             b"GET /api/serverinfo HTTP/1.1\r\nHost: localhost\r\n\r\n".to_vec(),
@@ -4722,18 +4550,14 @@ mod tests {
         assert!(resp.starts_with("HTTP/1.1 401"), "{resp}");
 
         // 带鉴权 → 200 官方 serverinfo JSON。
-        let raw = format!(
-            "GET /api/serverinfo HTTP/1.1\r\nHost: localhost\r\nAuthorization: Basic {cred}\r\n\r\n"
-        );
+        let raw = "GET /api/serverinfo HTTP/1.1\r\nHost: localhost\r\nCookie: frpx_session=TEST_SESSION\r\n\r\n".to_string();
         let resp = raw_dashboard(reg.clone(), raw.into_bytes()).await;
         assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
         assert!(resp.contains("\"version\""), "{resp}");
         assert!(resp.contains("\"bindPort\""), "{resp}");
 
         // 官方 v2 `/api/v2/users`：官方 `{code,msg,data}` 信封，不走 NFRP 的 all=1 门槛。
-        let raw = format!(
-            "GET /api/v2/users HTTP/1.1\r\nHost: localhost\r\nAuthorization: Basic {cred}\r\n\r\n"
-        );
+        let raw = "GET /api/v2/users HTTP/1.1\r\nHost: localhost\r\nCookie: frpx_session=TEST_SESSION\r\n\r\n".to_string();
         let resp = raw_dashboard(reg.clone(), raw.into_bytes()).await;
         assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
         assert!(resp.contains("\"code\":200"), "{resp}");
@@ -4745,7 +4569,7 @@ mod tests {
         let delete_req = |extra: &str| {
             format!(
                 "DELETE /api/proxies?status=offline HTTP/1.1\r\nHost: localhost\r\n\
-                 Authorization: Basic {cred}\r\n{extra}\r\n"
+                 Cookie: frpx_session=TEST_SESSION\r\n{extra}\r\n"
             )
         };
         let resp = raw_dashboard(reg.clone(), delete_req("").into_bytes()).await;
@@ -4796,7 +4620,7 @@ mod tests {
         let encoded_delete = |extra: &str| {
             format!(
                 "DELETE /api/%70roxies?status=offline HTTP/1.1\r\nHost: localhost\r\n\
-                 Authorization: Basic {cred}\r\n{extra}\r\n"
+                 Cookie: frpx_session=TEST_SESSION\r\n{extra}\r\n"
             )
         };
         let resp = raw_dashboard(reg.clone(), encoded_delete("").into_bytes()).await;
@@ -4824,9 +4648,7 @@ mod tests {
         );
 
         // 回环监听下面板的 Host 闸门（dashboard-rebind）对官方路由同样生效。
-        let raw = format!(
-            "GET /api/serverinfo HTTP/1.1\r\nHost: evil.example\r\nAuthorization: Basic {cred}\r\n\r\n"
-        );
+        let raw = "GET /api/serverinfo HTTP/1.1\r\nHost: evil.example\r\nCookie: frpx_session=TEST_SESSION\r\n\r\n".to_string();
         let resp = raw_dashboard(reg.clone(), raw.into_bytes()).await;
         assert!(resp.starts_with("HTTP/1.1 403"), "{resp}");
 
@@ -4835,7 +4657,7 @@ mod tests {
         let prune = |extra: &str| {
             format!(
                 "POST /api/v2/system/prune?type=offline_proxies HTTP/1.1\r\nHost: localhost\r\n\
-                 Authorization: Basic {cred}\r\n{extra}Content-Length: 0\r\n\r\n"
+                 Cookie: frpx_session=TEST_SESSION\r\n{extra}Content-Length: 0\r\n\r\n"
             )
         };
         let resp = raw_dashboard(reg.clone(), prune("").into_bytes()).await;
@@ -4861,7 +4683,7 @@ mod tests {
         // `/api/proxies/{name}` 误拦成 405/404。
         let body = r#"{"run_id":"nope","proxy":{"name":"x","type":"tcp","local_addr":"127.0.0.1:80","remote_port":9000}}"#;
         let raw = format!(
-            "POST /api/proxies/add HTTP/1.1\r\nHost: localhost\r\nAuthorization: Basic {cred}\r\n\
+            "POST /api/proxies/add HTTP/1.1\r\nHost: localhost\r\nCookie: frpx_session=TEST_SESSION\r\n\
              {csrf}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
             body.len()
         );

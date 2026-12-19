@@ -1,0 +1,9 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>FrpX 控制台</title></head>
+<body><header><div class="wrap top"><a href="#overview" class="brand"><svg width="33" height="33" viewBox="0 0 32 32" fill="none" stroke="var(--accent)" stroke-width="4"><path d="M2 7H11L23 25H30M2 25H11L23 7H30"/></svg>FrpX</a><nav></nav><div class="tools"><div id="themes"></div><button id="signout">退出</button></div></div></header>
+<main class="wrap"><section class="row"><div><h1></h1><div id="stamp" role="status">正在连接服务端…</div></div><div class="tools"><button id="auto">暂停刷新</button><button id="refresh" aria-label="立即刷新"></button></div></section>
+<div id="error" role="alert" hidden></div><section id="stats"></section><section id="graphs"></section>
+<section class="panel" id="list"><div class="row toolbar"><h2></h2><div class="tools"><input type="search" id="search" aria-label="搜索" placeholder="搜索"><select id="filter" aria-label="筛选"></select><button id="export">导出 CSV</button></div></div>
+<div class="scroll"><table><thead></thead><tbody></tbody></table></div>
+<footer><span id="count"></span><div class="tools"><select id="size" aria-label="每页显示"></select><button id="prev" aria-label="上一页">‹</button><label><input type="number" id="page" min="1" aria-label="跳至页码"> / <span id="pages"></span></label><button id="next" aria-label="下一页">›</button></div></footer></section>
+<div id="version"></div></main>
+<dialog><div class="row"><h2 id="title"></h2><button id="close" aria-label="关闭">×</button></div><div id="details"></div><p id="result" role="status"></p></dialog>

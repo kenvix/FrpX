@@ -11,7 +11,7 @@
 <!-- /lang-switch -->
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-1.1.0-blue" alt="Version">
+  <img src="https://img.shields.io/badge/version-1.2.0-blue" alt="Version">
   <img src="https://img.shields.io/badge/protocol-frp%20v1%20%2F%20v2-orange" alt="Protocol">
   <img src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux-lightgrey" alt="Platform">
   <img src="https://img.shields.io/badge/license-Apache--2.0-green" alt="License">
@@ -221,7 +221,7 @@ httpsUrlPrefixes = ["https://+:443/"]  # нужна существующая SSL
 
 ### Наблюдаемость и управление
 
-- Встроенная веб-панель + Prometheus `/metrics` (включается через `enablePrometheus = true`, по умолчанию выключено) + эндпоинт проверки работоспособности без аутентификации; поддерживается Basic Auth
+- Встроенная веб-панель + Prometheus `/metrics` (включается через `enablePrometheus = true`, по умолчанию выключено) + эндпоинт проверки работоспособности без аутентификации; вход по паролю с сеансом на восемь часов
 - Из панели можно добавлять и удалять прокси, отключать клиентов — без правки конфигурации и перезапуска
 - Dashboard API v2 (`/api/v2/*`): единый формат ошибок, постраничная выдача, стабильная сортировка; поведение эндпоинтов v1 не изменилось
 - Локальный веб-интерфейс / API клиента (`[webServer] port = 7400`): просмотр туннелей / соединений / трафика, а также добавление и удаление прокси
@@ -306,7 +306,7 @@ quic = true
 
 ### Качество инженерии
 
-В Linux пройдено 2807 автоматических тестов, включая рукопожатие на реальном стеке QUIC,
+В Linux пройдено 2808 автоматических тестов, включая рукопожатие на реальном стеке QUIC,
 сквозную интеграцию и регрессии расшифровки на шифртексте, снятом с
 официальных frpc/frps; `cargo audit` не находит уязвимостей, но сообщает одно
 допустимое предупреждение unmaintained (chrono 0.4.45, исправленной версии нет;
@@ -878,7 +878,7 @@ Round 29 закрыл оставшиеся различия в pprof, разбо
 ```bash
 cargo fmt --all -- --check                              # форматирование
 cargo clippy --workspace --all-targets -- -D warnings   # статический анализ, 0 предупреждений
-cargo test --workspace                                  # 2807 пройдено / 0 провалено / 13 ignored (Linux)
+cargo test --workspace                                  # 2808 пройдено / 0 провалено / 13 ignored (Linux)
 ```
 
 Число ignored зависит от платформы: в Windows 16 (3 теста Wintun, которым нужны

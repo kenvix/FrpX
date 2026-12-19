@@ -31,6 +31,7 @@ kcp = ["nfrp-common/kcp"]
 pprof = ["nfrp-common/pprof"]
 
 [dependencies]
+maxminddb = "0.24"
 memmap2 = "0.9.12"
 portable-atomic = { workspace = true }
 quinn = { workspace = true }

@@ -3,7 +3,7 @@ resolver = "2"
 members = ["common", "server", "client"]
 
 [workspace.package]
-version = "1.1.0"
+version = "1.2.0"
 edition = "2021"
 rust-version = "1.89"
 authors = ["nfrp contributors"]
@@ -17,7 +17,7 @@ repository = "https://github.com/kenvix/Rust-Frp"
 #   default-features 覆盖。server/client 在各自的 default feature 列表里
 #   逐项转发 nlink/vnet/kcp/pprof，默认构建的行为保持不变；这样
 #   `--no-default-features` 才会真正关掉 nfrp-common 的可选能力。
-nfrp-common = { path = "common", version = "1.1.0", default-features = false }
+nfrp-common = { path = "common", version = "1.2.0", default-features = false }
 
 # 外部依赖（统一在此处锁定版本，保证各 crate 一致）
 # frp v2 控制通道加密，对应官方 go 实现的 HKDF-SHA256 + AES-256-GCM

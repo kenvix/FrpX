@@ -146,6 +146,7 @@ pub fn apply_dynamic(
                     } else {
                         Some(new_dashboard_creds.clone())
                     };
+                    crate::dashboard::invalidate_sessions(auth);
                     out.applied.push("dashboard_creds");
                     if clears_creds {
                         // 走到这里说明面板只监听回环（或压根没开），关闭鉴权是安全的，

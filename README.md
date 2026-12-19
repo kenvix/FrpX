@@ -11,7 +11,7 @@
 <!-- /lang-switch -->
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-1.1.0-blue" alt="Version">
+  <img src="https://img.shields.io/badge/version-1.2.0-blue" alt="Version">
   <img src="https://img.shields.io/badge/protocol-frp%20v1%20%2F%20v2-orange" alt="Protocol">
   <img src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux-lightgrey" alt="Platform">
   <img src="https://img.shields.io/badge/license-Apache--2.0-green" alt="License">
@@ -255,7 +255,7 @@ files remain. Later changes are recorded in [CHANGELOG.md](CHANGELOG.md).
 
 ### Observability and management
 
-- Built-in web dashboard plus Prometheus `/metrics` (opt-in via `enablePrometheus = true`, off by default) plus an unauthenticated health endpoint; Basic Auth supported
+- Built-in web dashboard plus Prometheus `/metrics` (opt-in via `enablePrometheus = true`, off by default) plus an unauthenticated health endpoint; password login with an eight-hour session cookie
 - Add or remove proxies and kick clients from the dashboard, with no config edit or restart
 - Dashboard API v2 (`/api/v2/*`): uniform error envelope, pagination, stable ordering; v1 endpoints behave exactly as before
 - Client local web UI / API (`[webServer] port = 7400`): inspect tunnels, connections and traffic, and add or remove proxies. `GET /api/status` defaults to the official `{proxyType: [...]}` map; use `?format=nfrp` for the rich FrpX state. Browser-originated writes need a loopback `Origin` and `X-Nfrp-Client: 1`, while non-browser Basic-auth CLI/SDK writes may omit the header.
@@ -339,7 +339,7 @@ wire format is then byte-for-byte identical to 0.6.x.
 
 ### Engineering quality
 
-On Linux, 2807 automated tests passed, including real QUIC stack handshakes, end-to-end
+On Linux, 2808 automated tests passed, including real QUIC stack handshakes, end-to-end
 integration, and decryption regressions against ciphertext captured from
 official frpc/frps; `cargo audit` reports no vulnerabilities and one allowed
 unmaintained warning (chrono 0.4.45, no fixed release; see QUALITY.md);
@@ -841,7 +841,7 @@ Since 0.5.2 there are several **behaviour changes** to check before upgrading:
 
 | Change | Impact | What to do |
 |---|---|---|
-| **`[acl]` coverage completed** (E9-0 / E9-1 / E9-2): **UDP proxy ports**, **xtcp rendezvous UDP**, and the **dashboard** now also go through the IP allow/deny lists | Before the fix, UDP proxy ports **completely ignored** `[acl]` (UDP packets could reach internal services without any credentials); rendezvous and the dashboard leaked similarly (the dashboard has separate Basic Auth, so it was a defence-in-depth gap) | Deployments in allowlist (`allow`) mode should confirm what is permitted; to block only UDP sources you can still use a firewall. Sources suddenly being blocked after the upgrade is the config working as intended (it was silently ineffective before) |
+| **`[acl]` coverage completed** (E9-0 / E9-1 / E9-2): **UDP proxy ports**, **xtcp rendezvous UDP**, and the **dashboard** now also go through the IP allow/deny lists | Before the fix, UDP proxy ports **completely ignored** `[acl]` (UDP packets could reach internal services without any credentials); rendezvous and the dashboard leaked similarly (the dashboard has separate session authentication, so it was a defence-in-depth gap) | Deployments in allowlist (`allow`) mode should confirm what is permitted; to block only UDP sources you can still use a firewall. Sources suddenly being blocked after the upgrade is the config working as intended (it was silently ineffective before) |
 | **Time bounds on unauthenticated connections plus a global gate** (C9-3 / C9-4): 30 s TLS handshake timeout, a yamux idle-session watchdog (30 s), a global concurrency gate for unauthenticated handshakes (2048, 5 s queue), and connections that go silent after a single `0x00` / `0x16` / `0x17` byte no longer linger forever | Before the fix, sending one byte and then going silent could pin a connection indefinitely (500 `0x00` connections were measured holding 500 fds and 6.4 MB); unauthenticated stream opening could be amplified **≈800×** (12 bytes for 9.5 KB) | Normal traffic notices nothing. Under **extreme saturation** (more than 2048 concurrent unauthenticated handshakes) new connections queue for 5 s and are then rejected — existing sessions and legitimate work streams are unaffected, including legitimate clients logging back in |
 | **Audit log rotation `maxFileMB`** (A9-3; default 64, `0` disables) | Before the fix the audit file could be grown arbitrarily by public traffic (~1000 entries/s, from 37 MB/h, unbounded, also evicting real events from the ring buffer) | Rotation keeps a single `<path>.1` backup, so total usage is roughly 2× the threshold; archive `.1` yourself if you need longer history. To restore the old unbounded behaviour set `maxFileMB = 0` |
 | **stcp / xtcp visitor default config works again** (A9-5; regression fix for 0.5.7 / 0.5.8) | When neither side sets `user` (upstream's default semantics, `"" == ""`), 0.5.7 / 0.5.8 could "log in, pair up, but never pass data" | Deployments with `allow_users` are unchanged; if you hard-set a `user` on both sides to work around this, you can drop it from this version on |
@@ -910,7 +910,7 @@ Round 29 closes the remaining profiler, HTTP parser, admin, plugin, config, OIDC
 - **h2c**: `RST_STREAM` after a 1xx response now cancels the handler; a missing `:authority` falls back to the `Host` header; early 413 responses get a bounded grace period before reset; a Content-Length mismatch resets the residual stream instead of leaking it.
 - **HTTP.sys**: startup only runs `netsh http show sslcert` when HTTPS is possible (about 300 ms saved for pure HTTP); WebSocket/HTTP Upgrade offload preserves raw `Transfer-Encoding` values so non-chunked TE still gets the same Go 501. Early-response handling, POST keep-alive and malformed-upstream validation from Round 28 remain.
 - **Vhost HTTP**: request CL+TE and duplicate equal CL are accepted and normalized (TE wins; equal duplicate CLs collapse); non-unique/non-chunked TE returns 501; malformed chunked bodies return 404. Responses now carry a Go-style `Date`; Content-Type sniffing, HTTP/1.0 response version/framing/keep-alive, gzip edge cases and `Expect: 100-continue` (answered with 100 and forwarded upstream) match Go. Round 28 forwarding/auth/gzip rules remain.
-- **Admin HTTP**: HEAD on API routes is 405; unknown `/api/v2/*` paths return a plain-text 404; Basic Auth uses realm `Restricted`; official `/healthz` is 200 with an empty body (the FrpX `/api/healthz` extension still returns `ok`); the default favicon returns 200; percent-encoded DELETE paths still pass the CSRF check.
+- **Admin HTTP**: HEAD on API routes is 405; unknown `/api/v2/*` paths return a plain-text 404; frps accepts a session cookie after password login; official `/healthz` is 200 with an empty body (the FrpX `/api/healthz` extension still returns `ok`); the default favicon returns 200; percent-encoded DELETE paths still pass the CSRF check.
 - **Client plugins**: `static_file` now matches official `MakeHTTPGzipHandler` quirks (case-sensitive substring `gzip`; 200/301/304/412/206/error behaviour), multi-range, `If-Range`, conditional validators (`If-Match` / `If-None-Match` / date validators; FileServer does not generate ETags), `Date`, and index symlink confinement. `http_proxy` aligns auth (any scheme with valid base64; either username or password non-empty requires auth), CONNECT status/close, gzip negotiation/decompression, Content-Length/buffering and duplicate-Host 400. Bridge SNI/Host 421 uses the absolute-URI authority for any valid scheme (not only `http`) and duplicate `Host` gets Go's 400. SOCKS5 returns REP 5/4 on connect failure and the real BND address/port on success.
 - **Config**: legacy INI `includes` are parsed as INI even without `[common]`, with glob and last-one-wins semantics; TOML includes remain strict TOML. Omitted `localIP` defaults to `127.0.0.1` and omitted/empty `localPort` stays 0. `proxyProtocolVersion` accepts exactly `""` / `"v1"` / `"v2"` (no case folding or trimming) and belongs in `[proxies.transport]` (the legacy proxy-top-level form is still accepted). `allowPorts` follows Go zero-value semantics (`single > 0` wins; reversed ranges / missing end / empty objects allow nothing). `-c ""` equals no config file: `verify` prints not-specified and exits 0, the server runs flags-only, and the client fails on the empty path. Library dependency examples now use `nfrp-common = "0.7"`.
 - **OIDC**: an unknown `kid` or stale JWKS triggers a synchronous singleflight, rate-limited (10 s), 10 s-bounded refresh and one retry; a failed refresh may fall back to older cached keys. Discovery `issuer` must match exactly and `id_token_signing_alg_values_supported` restricts accepted algorithms; missing/null/empty `sub` is a valid bound subject. When an FrpX OIDC client connects to an official frps (no `LoginResp.user` / `_nfrp` echo), proxy wire names fall back to the configured `user` (official frpc semantics); against FrpX frps the OIDC subject namespace remains.
@@ -924,7 +924,7 @@ Round 29 closes the remaining profiler, HTTP parser, admin, plugin, config, OIDC
 ```bash
 cargo fmt --all -- --check                              # formatting
 cargo clippy --workspace --all-targets -- -D warnings   # static analysis, 0 warnings
-cargo test --workspace                                  # 2807 passed / 0 failed / 13 ignored (Linux)
+cargo test --workspace                                  # 2808 passed / 0 failed / 13 ignored (Linux)
 ```
 
 The ignored count differs by platform: Windows has 16 (3 Wintun device tests

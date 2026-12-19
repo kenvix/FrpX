@@ -118,25 +118,9 @@ vhost_http_timeout = 60
 #   "只想开个面板"的部署不该默认多暴露一份数据面。
 #   `/api/healthz` **不受**这个开关影响 —— 健康探针永远可用。
 #
-# 配了 dashboard_user 之后，除 healthz 外的端点需要 HTTP Basic Auth。
-# ★ 没配 dashboard_user 时面板**不鉴权** —— 此时若 bind_addr 不是回环地址，
-#   服务端会**拒绝启动**（匿名者能读面板、踢掉任意客户端、并对 nfrp 客户端
-#   直接开公网端口）。三条出路：配用户名密码 / 把 bind_addr 改成 127.0.0.1 /
-#   显式写 allow_insecure_dashboard = true 表明知情。
-#
-# 面板还能**写**（同样需要 Basic Auth，未鉴权返回 401）：
-#   POST /api/proxies/add     给某个客户端动态加一条代理（JSON: run_id + proxy）
-#   POST /api/proxies/remove  移除某条代理（JSON: run_id + name），端口随即收回
-#   POST /api/clients/kick    断开某个客户端（JSON: run_id）
-# ★ 所有 POST 写请求（v1 / v2 一样）还必须带自定义请求头 `X-Nfrp-Csrf: 1`：
-#   浏览器不会给跨站 HTML 表单带自定义头，跨站 fetch 带它又要先过 CORS 预检
-#   （面板不回应预检）⇒ 缓存的 Basic 凭据不会被跨站页面借去盲打写接口。
-#   浏览器同源面板的 fetch 会自动带同源 Origin（须与请求 Host 及实际监听的
-#   http/https scheme 一致，否则 403）；curl / 脚本可以不带 Origin，但必须加头：
-#     curl -u admin:口令 -H 'X-Nfrp-Csrf: 1' -H 'Content-Type: application/json' \
-#          -d '{"run_id":"<当前 run_id>","reason":"ops"}' \
-#          http://127.0.0.1:7500/api/clients/kick
-# 动态管理依赖对端也是 nfrp frpc（能力协商，官方 frpc 连上来会被标为不可管理）。
+# 在浏览器中输入管理密码登录。管理 API 使用会话 Cookie。
+# 登录和退出请求需要 X-Nfrp-Csrf: 1。远程访问请使用 HTTPS 或 SSH 转发。
+# 设置 FRPX_GEOIP_DB 环境变量后，客户端页面会显示地区和地图。
 # dashboard_port = 7500
 # dashboard_user = "admin"
 # dashboard_pwd = "change_me"

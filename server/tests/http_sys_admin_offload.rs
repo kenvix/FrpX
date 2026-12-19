@@ -5,6 +5,8 @@
 
 #![cfg(target_os = "windows")]
 
+mod support;
+
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
@@ -160,7 +162,8 @@ async fn dashboard_plain_http_runs_on_http_sys_with_absolute_form_and_csrf() {
             eprintln!("proto dashboard 服务端退出：{e:#}");
         }
     });
-    let cred = basic("admin", "pw");
+    let cookie =
+        support::dashboard_login(SocketAddr::from(([127, 0, 0, 1], dport)), "admin", "pw").await;
     let host = format!("127.0.0.1:{dport}");
     let origin = format!("http://{host}");
 
@@ -191,7 +194,7 @@ async fn dashboard_plain_http_runs_on_http_sys_with_absolute_form_and_csrf() {
     let auth = raw_http(
         dport,
         &format!(
-            "GET /api/status HTTP/1.1\r\nHost: {host}\r\nAuthorization: Basic {cred}\r\nConnection: close\r\n\r\n"
+            "GET /api/status HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie}\r\nConnection: close\r\n\r\n"
         ),
     )
     .await;
@@ -201,7 +204,7 @@ async fn dashboard_plain_http_runs_on_http_sys_with_absolute_form_and_csrf() {
     let abs = raw_http(
         dport,
         &format!(
-            "GET http://{host}/api/status HTTP/1.1\r\nHost: {host}\r\nAuthorization: Basic {cred}\r\nConnection: close\r\n\r\n"
+            "GET http://{host}/api/status HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie}\r\nConnection: close\r\n\r\n"
         ),
     )
     .await;
@@ -213,7 +216,7 @@ async fn dashboard_plain_http_runs_on_http_sys_with_absolute_form_and_csrf() {
     let metrics = raw_http(
         dport,
         &format!(
-            "GET /metrics HTTP/1.1\r\nHost: {host}\r\nAuthorization: Basic {cred}\r\nConnection: close\r\n\r\n"
+            "GET /metrics HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie}\r\nConnection: close\r\n\r\n"
         ),
     )
     .await;
@@ -230,7 +233,7 @@ async fn dashboard_plain_http_runs_on_http_sys_with_absolute_form_and_csrf() {
     let csrf_missing = raw_http(
         dport,
         &format!(
-            "POST /api/clients/kick HTTP/1.1\r\nHost: {host}\r\nOrigin: {origin}\r\nAuthorization: Basic {cred}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            "POST /api/clients/kick HTTP/1.1\r\nHost: {host}\r\nOrigin: {origin}\r\nCookie: {cookie}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
         ),
     )
     .await;
@@ -239,7 +242,7 @@ async fn dashboard_plain_http_runs_on_http_sys_with_absolute_form_and_csrf() {
     let csrf_ok = raw_http(
         dport,
         &format!(
-            "POST /api/clients/kick HTTP/1.1\r\nHost: {host}\r\nOrigin: {origin}\r\nX-Nfrp-Csrf: 1\r\nAuthorization: Basic {cred}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+            "POST /api/clients/kick HTTP/1.1\r\nHost: {host}\r\nOrigin: {origin}\r\nX-Nfrp-Csrf: 1\r\nCookie: {cookie}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
         ),
     )
     .await;
