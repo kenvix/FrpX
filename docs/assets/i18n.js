@@ -24,6 +24,7 @@ const I18N = {
     'nav-home': '概览',
     'nav-install': '安装',
     'nav-quickstart': '快速开始',
+    'nav-windows-service': 'Windows 服务',
     'nav-config-server': '服务端',
     'nav-config-client': '客户端',
     'nav-proxies': '代理类型',
@@ -129,6 +130,7 @@ const I18N = {
     'qs-next2': '要做点对点直连（不经服务端），看',
     'qs-next3': '要限制来源 IP，看',
     'qs-next4': '要开管理面板，看',
+    'qs-next5': '要在 Windows 上注册为服务，看',
 
     /* ---- pager ---- */
     'pager-prev': '上一页',
@@ -138,6 +140,7 @@ const I18N = {
     't-home': '概览',
     't-install': '安装',
     't-quickstart': '快速开始',
+    't-windows-service': 'Windows 服务（SCM）',
     't-config-server': '服务端配置',
     't-config-client': '客户端配置',
     't-proxies': '代理类型',
@@ -170,6 +173,7 @@ const I18N = {
     'nav-home': 'Overview',
     'nav-install': 'Installation',
     'nav-quickstart': 'Quick start',
+    'nav-windows-service': 'Windows service',
     'nav-config-server': 'Server',
     'nav-config-client': 'Client',
     'nav-proxies': 'Proxy types',
@@ -269,6 +273,7 @@ const I18N = {
     'qs-next2': 'Go peer-to-peer without the server: see',
     'qs-next3': 'Restrict source addresses: see',
     'qs-next4': 'Enable the admin dashboard: see',
+    'qs-next5': 'Run it as a Windows service: see',
 
     'pager-prev': 'Previous',
     'pager-next': 'Next',
@@ -276,6 +281,7 @@ const I18N = {
     't-home': 'Overview',
     't-install': 'Installation',
     't-quickstart': 'Quick start',
+    't-windows-service': 'Windows service (SCM)',
     't-config-server': 'Server configuration',
     't-config-client': 'Client configuration',
     't-proxies': 'Proxy types',

@@ -1137,12 +1137,16 @@ pub fn new_run_id() -> String {
 }
 
 /// 统一的优雅退出信号：等待 Ctrl+C（Unix 额外监听 SIGTERM；Windows 额外监听
-/// Ctrl+Break）。
+/// Ctrl+Break 与 SCM STOP/SHUTDOWN）。
 ///
 /// 官方 Go 运行时在 Windows 会把 Ctrl+C 与 Ctrl+Break 都映射为 `os.Interrupt`；
 /// Tokio 的 `ctrl_c()` 只注册 `CTRL_C_EVENT`，因此这里单独注册 `CTRL_BREAK_EVENT`，
 /// 避免服务端在 Windows 终端 / CI 里收到 Ctrl+Break 时走默认处理器、跳过退出清理。
 /// （close/logoff/shutdown 的 console 事件有独立的终止语义，暂不并入本信号。）
+///
+/// Windows 下还会等待 [`crate::windows_service::shutdown_requested`]：服务被
+/// SCM 停止/关机时 `run_service` 会置位该全局标志，因此 `serve_on_with` 与
+/// client 的既有退出路径无需额外接线就会开始优雅排空。
 pub async fn shutdown_signal() {
     let ctrl_c = async {
         let _ = tokio::signal::ctrl_c().await;
@@ -1177,10 +1181,16 @@ pub async fn shutdown_signal() {
     #[cfg(not(windows))]
     let ctrl_break = std::future::pending::<()>();
 
+    #[cfg(windows)]
+    let service_shutdown = crate::windows_service::shutdown_requested();
+    #[cfg(not(windows))]
+    let service_shutdown = std::future::pending::<()>();
+
     tokio::select! {
         _ = ctrl_c => {}
         _ = terminate => {}
         _ = ctrl_break => {}
+        _ = service_shutdown => {}
     }
 
     tracing::info!("收到退出信号，开始优雅关闭");

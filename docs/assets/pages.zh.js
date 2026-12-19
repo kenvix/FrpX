@@ -1125,7 +1125,7 @@ PAGES_ZH['changes'] = `
 <div class="stats">
 <div class="stat"><div class="stat-value">17</div><div class="stat-label">轮审计</div></div>
 <div class="stat"><div class="stat-value">140+</div><div class="stat-label">修复项</div></div>
-<div class="stat"><div class="stat-value">2865</div><div class="stat-label">测试</div></div>
+<div class="stat"><div class="stat-value">2970</div><div class="stat-label">测试</div></div>
 <div class="stat"><div class="stat-value">0</div><div class="stat-label">未修复高危</div></div>
 </div>
 
@@ -1879,4 +1879,140 @@ python3 scripts/bench_relay.py --nfrp-bin-dir target/release --encrypt --no-tls 
 cargo build --release -p nfrp-server -p nfrp-client --features nfrp-common/io-uring
 NFRP_IO_URING=auto ./target/release/nfrp-server -c frps.toml
 cargo run --release -p nfrp-common --example io_uring_relay_bench --features io-uring -- --mib=256 --runs=5 --slots=2 --buf=131072</code></pre>
+`;
+
+/* ======================== Windows 服务（SCM） ======================== */
+PAGES_ZH['windows-service'] = `
+<h1>Windows 服务（SCM）</h1>
+<p class="lead"><code>nfrp-server</code> 与 <code>nfrp-client</code> 可以把自己注册到 Windows 服务控制管理器（SCM）。这是 NFrp 的扩展（官方 frp v0.72.1 没有内置服务安装器），是内置的、仅 Windows 可用的能力：Linux / macOS 构建不含 SCM 代码，也不识别 <code>service</code>。</p>
+
+<div class="callout warn">
+<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><path d="M12 9v4M12 17h.01"/></svg>
+<div>
+<strong>安装和控制服务需要管理员权限，运行服务本身不需要。</strong>
+<p>请在提升权限的 PowerShell（接受 UAC 提示）中执行 <code>install</code>、<code>uninstall</code>、<code>start</code>、<code>stop</code>、<code>pause</code>、<code>continue</code>。命令不会自行提权。安装后的服务以 <code>NT AUTHORITY\\NETWORK SERVICE</code> 身份运行：没有管理员令牌，不能自行提权，也不是你的交互用户。除非确实需要，不要改成 LocalSystem。</p>
+</div>
+</div>
+
+<h2>安装、查看与控制</h2>
+<pre><code># 管理员 PowerShell（“以管理员身份运行”）。
+nfrp-server service install --name nfrp-server -c C:\\ProgramData\\nfrp\\frps.toml
+nfrp-client service install --name nfrp-client -c C:\\ProgramData\\nfrp\\frpc.toml
+
+nfrp-server service status
+Get-Service nfrp-server
+sc.exe query nfrp-server          # STATE : 4 RUNNING / 7 PAUSED
+sc.exe qc nfrp-server             # 二进制路径、启动类型、运行账户
+
+nfrp-server service start
+nfrp-server service pause
+nfrp-server service continue
+nfrp-server service stop
+
+nfrp-server service uninstall</code></pre>
+
+<p><code>service install</code> 必须同时给出 <code>--name</code> 与 <code>-c/--config</code>；<code>install</code> 没有默认服务名，也不回落默认配置。其它动作接受 <code>--name</code>，默认 <code>nfrp-server</code> / <code>nfrp-client</code>。目前 <code>status</code> 是只读查询；其余 SCM 控制动作默认需要管理员权限。</p>
+
+<div class="callout">
+<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/></svg>
+<div>
+<strong>PowerShell 里的 <code>sc</code> 不是 SCM 工具</strong>
+<p>PowerShell 中直接写 <code>sc</code> 是 <code>Set-Content</code> 的别名。请写 <code>sc.exe</code>（或在 <code>cmd.exe</code> 里用 <code>sc</code>）。<code>Get-Service</code> 与 <code>sc.exe query</code> 不需要提权。</p>
+</div>
+</div>
+
+<h2>动作与选项</h2>
+<div class="table-wrap">
+<table>
+<thead><tr><th>动作</th><th>说明</th></tr></thead>
+<tbody>
+<tr><td><code>service install --name NAME -c PATH</code></td><td>创建服务。<code>--name</code> 与 <code>-c/--config</code> 必填，<code>-c</code> 必须指向已存在的文件。需要管理员。</td></tr>
+<tr><td><code>service uninstall [--name NAME]</code></td><td>删除服务注册。需要管理员。</td></tr>
+<tr><td><code>service start</code> / <code>service stop</code></td><td>通过 SCM 启动 / 停止。停止时服务端最多排空 5 秒（best effort），客户端直接中止控制会话；普通停止时 SCM 包装层最多等 10 秒，系统关机（<code>SERVICE_CONTROL_SHUTDOWN</code>）时只等 4 秒（<code>WaitToKillServiceTimeout</code> 常见 5 秒），然后 abort 应用 future。需要管理员。</td></tr>
+<tr><td><code>service pause</code> / <code>service continue</code></td><td>通过 SCM 暂停 / 继续。并非全局冻结流量，见下文。需要管理员。</td></tr>
+<tr><td><code>service status</code></td><td>打印 SCM 状态、PID，以及非零时的退出码。只读。</td></tr>
+<tr><td><code>service run [--name NAME] [-c PATH]</code></td><td>由 SCM 拉起的服务主体。手动调试时默认 <code>nfrp-server</code> / <code>nfrp-client</code> 与 <code>server.toml</code> / <code>client.toml</code>。</td></tr>
+</tbody>
+</table>
+</div>
+
+<p><code>install</code> 还接受 <code>--display-name TEXT</code>、<code>--description TEXT</code> 与 <code>--start-type auto|demand|disabled</code>（默认 <code>auto</code>；别名 <code>automatic</code>、<code>manual</code>、<code>disable</code>）。默认显示名是 <code>NFrp Server</code> / <code>NFrp Client</code>。自动启动在开机时启动；<code>demand</code> 需要开机后显式 <code>start</code>；<code>disabled</code> 在改回其它类型之前禁止启动。要禁用一个已安装的服务，可运行 <code>Set-Service &lt;name&gt; -StartupType Disabled</code> 或 <code>sc.exe config &lt;name&gt; start= disabled</code>（<code>start=</code> 后要有空格）。服务名长度为 1–256 个字符，不能包含 <code>/</code>、<code>\\</code>、<code>&quot;</code>、控制字符，首尾不能有空白。</p>
+
+<h2>SCM 实际执行的命令</h2>
+<pre><code>"C:\\path\\to\\nfrp-server.exe" service run --name "nfrp-server" --config "C:\\ProgramData\\nfrp\\frps.toml"</code></pre>
+<p>安装器会记录带引号的可执行文件路径与带引号的配置绝对路径；配置路径会被规范化（Windows 上通常带 <code>\\\\?\\</code> 前缀），<code>sc.exe qc</code> 里也会这样显示。<code>service run</code> 会把工作目录切到配置文件所在目录，然后执行与控制台二进制相同的循环，因此相对的证书、日志、store 与 include 路径都相对该目录，而不是 <code>C:\\Windows\\System32</code>。</p>
+<p><code>service start</code> 在 SCM 报告 <code>RUNNING</code> 且短暂的（300 ms）稳定复核没有发现服务退出时才会成功返回。服务在解析配置、绑定监听器之前就会上报 <code>RUNNING</code>，因此配置 / 绑定错误仍可能紧跟着表现为 <code>STOPPED</code> 和非零退出码——若服务没有保持运行，请查看 <code>service status</code>。</p>
+<p>服务接受 SCM 的 <code>STOP</code>、<code>SHUTDOWN</code>、<code>PAUSE</code> / <code>CONTINUE</code> 与 <code>INTERROGATE</code>（<code>sc.exe interrogate nfrp-server</code>）；<code>PARAMCHANGE</code> 会被确认但不会重载配置。</p>
+
+<h2>暂停与继续：到底停什么</h2>
+<p>暂停是按服务自定义的，<strong>不是</strong>全局冻结。服务端与客户端的行为不同：</p>
+<div class="table-wrap">
+<table>
+<thead><tr><th></th><th><code>nfrp-server service pause</code></th><th><code>nfrp-client service pause</code></th></tr></thead>
+<tbody>
+<tr><td><strong>已有隧道</strong></td><td>继续转发；已建立的控制 / 工作连接、QUIC / KCP 会话与 relay 任务不会打断。</td><td>控制会话会被中止，但已建立的工作连接 relay 与已打开的 visitor 连接会继续运行到它们关闭。暂停会话的 P2P tunnel-manager 缓存会被清除；在途 P2P 任务不会被中止。</td></tr>
+<tr><td><strong>新的主协议连接</strong></td><td>等待：TCP 主端口 accept 循环以及 QUIC、KCP 监听器都被暂停，新登录以及 <code>tcpMux = false</code> 时新拨的 TCP 工作连接要等 <code>continue</code> 后才分发。刚完成 TCP 握手或刚到达监听器的连接会先保留，恢复后再分发。</td><td>新的 visitor 连接会等待下一次控制会话；在 <code>continue</code> 前不会新建控制会话或工作连接。</td></tr>
+<tr><td><strong>其它监听器</strong></td><td>独立的 vhost HTTP/HTTPS、面板 / metrics、SSH 网关以及 P2P / VNet 监听器继续接受连接。</td><td>visitor 监听保持绑定；新的本地连接等待 <code>continue</code>。</td></tr>
+<tr><td><strong><code>continue</code></strong></td><td>重新打开主端口 accept 闸门。</td><td>清除暂停并立即重连，跳过剩余的重连退避。</td></tr>
+<tr><td><strong>暂停期间</strong></td><td><code>stop</code> / 关机仍然生效。</td><td><code>stop</code> / 关机仍然生效；已有 relay 继续运行；暂停期间不重连，也不消耗退避。</td></tr>
+</tbody>
+</table>
+</div>
+<p>所以被暂停的服务端仍会服务独立的 vhost 等主协议入口之外的监听器——要完全安静请用 <code>service stop</code>。默认 <code>tcpMux = true</code> 时，新的工作流会复用已有控制连接上的 yamux 流，不会被主端口闸门延迟。对客户端而言，暂停不是对已打开 relay 的流量冻结：它们可以继续运行到连接关闭，而新的 visitor 连接会等待下一次会话。<code>service pause</code> 在 SCM 报告 <code>PAUSED</code> 后返回；<code>sc.exe query</code> 显示 <code>STATE : 7 PAUSED</code>，<code>service status</code> 以小写状态名显示（例如 <code>服务「nfrp-server」状态：paused</code>）。</p>
+<p><strong>客户端启动重试。</strong> 若客户端服务在网络就绪前启动，连接失败（网络 / 代理 / KCP 未就绪）不会退出，首次登录会按 1、2、4、8、10、10… 秒退避重试（上限 10 秒）。服务端明确拒绝登录时，<code>loginFailExit = true</code>（默认）仍会退出，<code>loginFailExit = false</code> 则继续重试。无变化的 reload 不再重置剩余退避时间。</p>
+
+<h2>服务账户与权限</h2>
+<p>服务以 <code>NT AUTHORITY\\NETWORK SERVICE</code>（SCM 账户名 <code>NT AUTHORITY\\NetworkService</code>，SID <code>S-1-5-20</code>）身份运行，使用自己的用户配置（<code>C:\\Windows\\ServiceProfiles\\NetworkService</code>），不是你的用户配置，也不共享你的用户证书存储。</p>
+
+<p><strong>可执行文件及其目录应由管理员控制。</strong> <code>install</code> 只授予 NETWORK SERVICE 对可执行文件的读 / 执行，并不检查谁可以写它；能替换该文件的本地非管理员用户就能以 NETWORK SERVICE 身份执行代码。请把二进制放在管理员控制的目录（例如 <code>C:\\Program Files\\NFrp</code>，或写入权限受限的 <code>C:\\ProgramData\\nfrp</code>），并确保配置、证书 / 密钥、<code>tokenSource</code> 输入、include 与插件数据不能被其它本地用户写入——<code>tokenSource</code> 命令与插件会以 NETWORK SERVICE 身份运行。</p>
+
+<p>在管理员预检（以创建服务权限打开 SCM；非管理员在这一步失败，不会改动任何 ACL）通过后，<code>install</code> 会以只读方式检查配置文件、可执行文件及二者所有祖先目录（含可执行文件的符号链接目标）的 DACL（含继承 ACE）。如果发现与 NETWORK SERVICE 所需访问重叠的 deny ACE——受托方为 NETWORK SERVICE 本身或 Everyone、Authenticated Users、Users、SERVICE——或者 ACL 无法读取、ACE 类型不受支持，安装会取消，并给出路径、SID、访问掩码和手工处理建议：移除或调整列出的 DENY ACE（继承的 DENY 需在来源祖先上处理，仅对子对象执行 <code>/remove:d</code> 往往无效；显式 ACE 可用 <code>icacls &lt;路径&gt; /remove:d "&lt;SID&gt;"</code> 移除）；这种情况下不修改任何内容。否则它只为 NETWORK SERVICE 添加安全的 allow ACE：配置文件读（<code>R</code>）、可执行文件读 / 执行（<code>RX</code>）；仅当 NETWORK SERVICE 自身尚无覆盖所需权限的 allow ACE 时才追加，写入后会重新读取 DACL 复核。它<strong>不会</strong>修改祖先目录 ACL 或继承关系，不会移除 deny ACE，也不授予任何写权限。</p>
+
+<p>祖先目录的穿越依赖 NETWORK SERVICE 默认启用的“绕过遍历检查”特权（只允许穿越，不允许列目录）；如果本地策略移除了该特权，安装器无法修复。不支持的 ACE 类型（例如条件 / 回调 ACE）会保守地取消安装；完整性标签不评估，EFS 加密不检查——这些情况仍可能在运行时访问失败。若添加 ACE 之后安装失败（例如 <code>CreateService</code> 失败），已添加的 allow ACE 会保留；它们是安全且幂等的。</p>
+
+<p>配置引用的其它文件不会自动处理：TLS 证书、密钥与 CA 文件、<code>tokenSource</code> 输入、include、自定义错误页、插件数据必须本来就能被 NETWORK SERVICE 读取，或由你授予读权限。日志与持久化路径同样需要显式写权限；<code>(M)</code> 只授予服务真正写入的位置：</p>
+
+<ul>
+<li><code>[log] to</code>（文件路径，例如 <code>C:/ProgramData/nfrp/logs/frps.log</code>）及其目录。不配时输出写 stdout——服务没有控制台，日志会丢失；服务也不会自动写 Windows 事件日志。</li>
+<li>服务端的 <code>[audit] path</code>（如果开启）。</li>
+<li>客户端的 <code>[store] path</code>（及其目录，如果使用动态代理 / visitor 落盘）。</li>
+<li>其它配置的输出路径（例如插件的状态目录）。</li>
+</ul>
+
+<pre><code># 配置与证书：只给读 + 执行；之后放入的文件会继承。
+icacls "C:\\ProgramData\\nfrp" /grant "*S-1-5-20:(OI)(CI)(RX)"
+
+# 配置文件本身由安装器授读；其它只读输入（TLS 证书/密钥/CA、tokenSource、
+# include、自定义错误页）需要你自己授权：
+icacls "C:\\ProgramData\\nfrp\\certs" /grant "*S-1-5-20:(OI)(CI)(RX)"
+
+# 日志（以及审计）：只对需要的目录授予写权限。
+New-Item -ItemType Directory -Force C:\\ProgramData\\nfrp\\logs | Out-Null
+icacls "C:\\ProgramData\\nfrp\\logs" /grant "*S-1-5-20:(OI)(CI)(M)"
+
+# 仅当客户端使用 [store]。
+New-Item -ItemType Directory -Force C:\\ProgramData\\nfrp\\store | Out-Null
+icacls "C:\\ProgramData\\nfrp\\store" /grant "*S-1-5-20:(OI)(CI)(M)"</code></pre>
+
+<p><code>*S-1-5-20</code> 是 Network Service 账户的知名 SID，因此这些 <code>icacls</code> 示例也适用于非英文 Windows。<code>(OI)(CI)</code> 让 ACE 继承到文件和子目录；<code>(RX)</code> 是读 / 执行，<code>(M)</code> 是修改。建议放在 <code>C:\\ProgramData</code> 下的显式目录，而不是默认的 <code>ProgramData</code> ACL（它不会让 NETWORK SERVICE 可写），也不是 <code>C:\\Users\\&lt;你&gt;</code> 里。放在用户配置下可借助“绕过遍历检查”工作，但该配置或其任一祖先上阻断所需访问的 deny ACE 会让安装取消。用“删除再新建”替换配置文件会丢掉显式 ACE；请先 <code>service uninstall</code> 再 <code>service install</code>（install 会在改动 ACL 前拒绝已存在的服务），或保留目录上的可继承读 ACE / 手动授读。组 / 继承的 deny ACE 与所需访问重叠时会让安装取消，不会自动移除；EFS 加密不检查——服务报拒绝访问时用 <code>icacls &lt;路径&gt;</code> 检查。</p>
+
+<h3>网络与 HTTP.sys</h3>
+<ul>
+<li><strong>Windows 防火墙</strong>无法向服务弹出“允许访问”的提示。请自行创建服务端对外端口（以及任何远程管理端口）的入站规则；只主动外连的客户端通常不需要。</li>
+<li><strong>Windows 上默认开启 <code>[httpSys]</code>。</strong> 通配 <code>+</code> 前缀需要非管理员 Network Service 账户的 URL ACL；否则 HTTP.sys 记录警告，并在该端口有 raw listener 时回退到 raw 监听。请在启动服务前以管理员授予（非英文 Windows 使用本地化账户名）：<code>netsh http add urlacl url=http://+:80/ user="NT AUTHORITY\\NETWORK SERVICE"</code>。HTTPS 前缀还需要在 <code>LocalMachine\\My</code> 中做机器级证书绑定。</li>
+<li><strong>Windows VirtualNet</strong> 会创建 Wintun 网卡，需要管理员权限，而默认 NETWORK SERVICE 账户没有；依赖它时请单独提权配置，或更改服务账户。</li>
+</ul>
+
+<h2>卸载、重装与升级</h2>
+<ul>
+<li>同名服务已存在时 <code>install</code> 会失败。请先 <code>service stop</code> 再 <code>service uninstall</code>，或换一个 <code>--name</code>。</li>
+<li>升级时停止服务并替换可执行文件；如果可执行文件或配置移动过，请卸载后重装，以更新记录的路径。</li>
+<li><code>uninstall</code> 只删除注册——不删配置、日志、证书或可执行文件，也不删除安装时加到配置 / 可执行文件上的 allow ACE。它会先请求停止运行中的服务并最多轮询 30 秒等待 STOPPED、删除注册并最多等 5 秒确认其消失；若还有其它句柄打开，它会在等待后返回成功，服务可能仍处于标记为删除状态，直到其它句柄关闭。</li>
+<li>如果还有别的句柄打开（服务管理器、<code>sc.exe</code> 窗口），Windows 可能把已删除的服务保持在<strong>标记为删除</strong>状态；同名重装会报 <code>ERROR_SERVICE_MARKED_FOR_DELETE</code>（1072）。关掉这些窗口后重试；仍然不行就重启。</li>
+<li>SCM 只按名字识别服务：<code>uninstall --name X</code> 会停止并删除注册在 <code>X</code> 下的任何服务，不会校验它由哪个二进制安装。请使用唯一的名字；不确定时先 <code>sc.exe qc X</code>。</li>
+<li>编辑配置文件不是 SCM 事件：请使用二进制自身的热重载（例如 <code>nfrp-client reload</code> 或面板，若已启用），或 <code>service stop</code> 后再 <code>service start</code>。SCM 的 <code>PARAMCHANGE</code> 只会被确认，不会重载配置；更改注册的配置路径需要卸载后重装。</li>
+</ul>
+
+<h2>不是 Linux 式的服务管理器</h2>
+<p>Linux / macOS 没有内置安装器，也不识别 <code>service</code>；Linux 可手动使用仓库里的示例 systemd 单元 <code>packaging/systemd/</code>。Windows 上 SCM 集成内建于二进制，不需要包装器、<code>nssm</code> 或第三方服务管理器。</p>
 `;

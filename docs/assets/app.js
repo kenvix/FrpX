@@ -24,6 +24,7 @@
     { slug: 'overview',               page: 'home',          title: 'home' },
     { slug: 'installation',           page: 'install',       title: 'install' },
     { slug: 'quick-start',            page: 'quickstart',    title: 'quickstart' },
+    { slug: 'windows-service',        page: 'windows-service', title: 'windows-service' },
     { slug: 'server-configuration',   page: 'config-server', title: 'config-server' },
     { slug: 'client-configuration',   page: 'config-client', title: 'config-client' },
     { slug: 'proxy-types',            page: 'proxies',       title: 'proxies' },

@@ -2991,19 +2991,26 @@ mod tests {
         Arc<Mutex<Vec<Vec<u8>>>>,
         Arc<AtomicUsize>,
     ) {
-        // Windows 的保留端口段（Hyper-V/WinNAT excluded port ranges）会让 UDP
-        // 先选到的临时端口在 TCP 上 bind 失败（WSAEACCES 10013）。先让 OS 选
-        // 一个能绑 TCP 的端口，再在同一端口上绑 UDP；若该端口碰巧已被别的
-        // UDP socket 占用则重试。
-        let mut attempts = 0;
+        // Windows 的保留端口段（Hyper-V/WinNAT excluded port ranges）会让
+        // OS 分配的临时端口在另一协议上 bind 失败（WSAEACCES 10013）；而且
+        // TCP/UDP 的排除段并不重合，先选哪个都可能连续撞上。这里改为在
+        // 非临时端口区（20000..47999）按伪随机步长扫描，直到同一端口上 TCP
+        // 与 UDP 都 bind 成功为止；并行测试占用的端口会自动跳过。
+        let mut attempts = 0u32;
+        let seed = (std::process::id() as usize) & 0x7fff_ffff;
         let (tcp, udp, addr) = loop {
             attempts += 1;
-            let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let addr = tcp.local_addr().unwrap();
-            match UdpSocket::bind(addr).await {
-                Ok(udp) => break (tcp, udp, addr),
-                Err(_) if attempts < 16 => {}
-                Err(e) => panic!("无法在同一端口 {addr} 上同时绑定 TCP/UDP mock DNS：{e}"),
+            let port = 20_000u16 + ((seed + attempts as usize * 7919) % 28_000) as u16;
+            let candidate = SocketAddr::from(([127, 0, 0, 1], port));
+            let tcp = match TcpListener::bind(candidate).await {
+                Ok(tcp) => tcp,
+                Err(_) if attempts < 512 => continue,
+                Err(e) => panic!("找不到可同时绑定 TCP/UDP 的端口（尝试 {attempts} 次）：{e}"),
+            };
+            match UdpSocket::bind(candidate).await {
+                Ok(udp) => break (tcp, udp, candidate),
+                Err(_) if attempts < 512 => {}
+                Err(e) => panic!("无法在同一端口 {candidate} 上同时绑定 TCP/UDP mock DNS：{e}"),
             }
         };
         let udp_seen = Arc::new(Mutex::new(Vec::new()));

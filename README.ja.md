@@ -214,6 +214,7 @@ httpsUrlPrefixes = ["https://+:443/"]  # 既存の HTTP.sys SSL バインディ�
 - ポート許可リスト: `allowPorts` + `maxPortsPerClient`
 - ログの保存とローテーション: `log.to` + `log.maxDays` で日次分割と削除
 - クライアントストアの永続化: 動的に追加したプロキシを保存し、再起動後に復元
+- Windows サービス（SCM）: 組み込みの `service install/uninstall/start/stop/pause/continue/status`、NETWORK SERVICE として実行（[詳細](#windows-service-scm)）
 - 設定のホットリロード: `log_level` やダッシュボードのパスワードを再起動なしで変更
 
 ### 可観測性と管理
@@ -299,7 +300,7 @@ wire format は 0.6.x とバイト単位で同一になります。
 
 ### エンジニアリング品質
 
-自動テスト 2865 件を通過。実際の QUIC スタックのハンドシェイク、エンドツーエンド
+自動テスト 2970 件を通過。実際の QUIC スタックのハンドシェイク、エンドツーエンド
 統合、公式 frpc/frps から取得した暗号文に対する復号回帰を含みます。
 `cargo audit` の脆弱性検出はゼロ、許容している unmaintained 警告が 1 件
 （chrono 0.4.45、修正版なし。詳細は QUALITY.md）。CI リリース成果物には
@@ -401,6 +402,306 @@ NFrp は公式 frp のどちら側でも動作し、双方向とも実測で確�
 wire magic とバージョン文字列、パッケージ内の `frps` / `frpc` という命名も
 すべて維持しています。この 3 つを変えると、公式 frp およびサードパーティ
 サービスとの相互接続が即座に壊れます。
+
+<a id="windows-service-scm"></a>
+
+## Windows サービス（SCM）
+
+Windows では、両方のバイナリが Service Control Manager（SCM）に自分自身を
+登録し、Windows サービスとして管理できます。これは NFrp の拡張で（公式 frp
+v0.72.1 に組み込みのサービスインストーラーはありません）、**Windows ビルド限定の
+組み込み機能**です。`service` サブコマンドは Windows 版にだけ存在し、
+Linux / macOS ビルドは SCM コードをコンパイルせず、サブコマンドも認識しません。
+Linux にも組み込みのインストーラーはありません。リポジトリのサンプル systemd
+ユニット [`packaging/systemd/`](packaging/systemd/) を手動で使うか、
+ディストリビューションのサービス管理を使ってください。
+
+`install` / `uninstall` と SCM 制御操作は **管理者権限の PowerShell**
+（スタートメニュー →「ターミナル(管理者)」、UAC を承認）で実行します。これらの
+コマンドは自ら昇格しません。管理者権限がない場合、インストールはアクセス拒否で
+失敗します。`status` は読み取り専用（`sc.exe query` / `Get-Service` と同様）で、
+昇格は不要です。インストールされたサービスは
+**`NT AUTHORITY\NETWORK SERVICE`** として動作します。LocalSystem でも対話
+ユーザーでもない低権限アカウントで、管理者トークンを持たず、自ら昇格できません。
+必要性と影響範囲を理解した場合を除き、LocalSystem に変更しないでください。
+
+`nfrp-server service ...` と `nfrp-client service ...` は同じ操作を持ちます。
+`install` ではサービス名と設定ファイルの明示が必須です。それ以外の操作は
+`--name`（既定 `nfrp-server` / `nfrp-client`）を受け付け、すべての操作で同じ
+名前を使ってください。
+
+| 操作 | 内容 |
+|---|---|
+| `service install --name NAME -c PATH` | サービスを登録（管理者権限が必要）。`--name` と `-c/--config` は必須で、`install` に既定のサービス名や既定の設定ファイルはありません。 |
+| `service uninstall [--name NAME]` | 登録を削除（管理者権限が必要）。 |
+| `service start [--name NAME]` / `service stop [--name NAME]` | SCM 経由でサービスを開始 / 停止。 |
+| `service pause [--name NAME]` / `service continue [--name NAME]` | 実行中のサービスを SCM 経由で一時停止 / 再開（後述）。 |
+| `service status [--name NAME]` | SCM の状態・PID・（0 でない場合）終了コードを表示。読み取り専用。 |
+| `service run [--name NAME] [-c PATH]` | SCM が起動するサービス本体。通常は手動実行しません。 |
+
+`install` のオプションは `--display-name TEXT`、`--description TEXT`、
+`--start-type auto|demand|disabled`（既定 `auto`、別名 `automatic` / `manual` /
+`disable`）です。表示名と説明を省略すると `NFrp Server` / `NFrp Client` と
+対応する短い説明が既定になります。`-c` / `--config` は存在するファイルを指す
+必要があり、インストール時に絶対パスが記録されます。`service run` は手動
+デバッグ用に既定値を持ちます：`--name` は `nfrp-server` / `nfrp-client`、
+設定はサブコマンドの `-c` → トップレベルの `-c` → カレントディレクトリの
+`server.toml` / `client.toml` の順にフォールバックします。
+
+### インストール・確認・削除
+
+```powershell
+# 管理者 PowerShell（管理者として実行）。設定はサービスアカウントが読める場所
+# （例: C:\ProgramData\nfrp）に置いてください（権限は後述）。
+nfrp-server service install --name nfrp-server -c C:\ProgramData\nfrp\frps.toml
+nfrp-client service install --name nfrp-client -c C:\ProgramData\nfrp\frpc.toml
+
+# 表示名・説明・スタートアップの種類を指定:
+nfrp-client service install `
+  --name nfrp-client-lab `
+  --display-name "NFrp client (lab)" `
+  --description "Tunnel from the lab network" `
+  --start-type demand `
+  -c C:\ProgramData\nfrp\frpc-lab.toml
+
+nfrp-server service status
+Get-Service nfrp-server
+sc.exe query nfrp-server
+sc.exe qc nfrp-server          # バイナリパス・スタートアップの種類・実行アカウント
+
+nfrp-server service start
+nfrp-server service pause
+nfrp-server service continue
+nfrp-server service stop
+
+nfrp-server service uninstall
+```
+
+PowerShell の `sc` は `Set-Content` のエイリアスです。`sc.exe` と書くか、
+`cmd.exe` から `sc` を使ってください。`Get-Service nfrp-server` は状態
+（`Running` / `Stopped` / `Paused`）を表示し、`sc.exe query nfrp-server` は
+`STATE : 4 RUNNING`（一時停止中は `STATE : 7 PAUSED`）を出力します。
+`--start-type auto`（既定）はブート時に開始、`demand` はブート後に明示的な
+`start` が必要、`disabled` は種類を戻すまで開始できません。インストール済みの
+サービスを無効にするには `Set-Service <name> -StartupType Disabled` または
+`sc.exe config <name> start= disabled`（`start=` の後に空白が必要）を実行します。
+`service start` / `service stop` は SCM 経由で、`Start-Service` / `Stop-Service`
+や `sc.exe start` / `sc.exe stop` と同じです。
+`service start` は SCM が `RUNNING` を報告し、短い（300 ms）安定確認でサービスが
+終了していないことを確認した時点で成功を返します。サービスは
+設定を解析しリスナーをバインドする前に `RUNNING` を報告するため、設定やバインドの
+エラーは直後に `STOPPED` と非ゼロの終了コードとして現れることがあります。サービス
+が起動し続けない場合は `service status` を確認してください。
+
+サービスは SCM の `STOP`、`SHUTDOWN`、`PAUSE` / `CONTINUE`、`INTERROGATE`
+（`sc.exe interrogate nfrp-server`）を受け付けます。`PARAMCHANGE` は確認のみで
+設定を再読み込みしません。
+
+SCM が起動するコマンドラインは次のとおりです。
+
+```text
+"C:\path\to\nfrp-server.exe" service run --name "nfrp-server" --config "C:\ProgramData\nfrp\frps.toml"
+```
+
+記録される設定パスは正規化された絶対パスで（Windows では通常 `\\?\` 接頭辞
+付き）、`sc.exe qc` にもその形で表示されます。
+
+`service run` は作業ディレクトリを設定ファイルのディレクトリへ移し、その後は
+コンソール版と同じループを実行します。設定内の相対的な証明書・ログ・store・
+include パスは `C:\Windows\System32` ではなく設定ファイルのディレクトリ基準に
+なります。インストーラーは実行ファイルのパスと各引数を引用符で囲みます。
+
+`service stop` は Ctrl+C と同じ停止経路を通ります。サーバーは処理中の raw TCP /
+vhost / HTTP.sys の作業を最大 5 秒間ドレインし（ベストエフォート）、クライアント
+は制御セッションを即座に中断してドレインしません。通常の停止では SCM ラッパーは
+最大 10 秒アプリの終了を待ちますが、OS のシャットダウン
+（`SERVICE_CONTROL_SHUTDOWN`）では `WaitToKillServiceTimeout` が通常 5 秒の
+ため、より短い 4 秒の猶予を使います。終わらなければアプリ future を abort し、
+サービス固有終了コード 3 で `STOPPED` を報告します。サービス管理コンソールや
+`Stop-Service` による停止も同じ経路です。
+
+同じ名前のサービスが既に存在すると `install` は失敗します。先に `service stop`
+して `service uninstall` するか、別の `--name` を使ってください。アップグレードは
+サービスを停止し、実行ファイルを置き換え、再開します。実行ファイルや設定を
+移動した場合は、記録されたパスを更新するためアンインストールして再インストール
+してください。`uninstall` は登録だけを削除し、設定・ログ・証明書・実行ファイルは
+削除しません。またインストール時に設定 / 実行ファイルへ追加した allow ACE も
+残ります。サービス管理コンソールや `sc.exe` のウィンドウなど、別のハンドルが
+開いたままだと、Windows は削除したサービスを**削除待ち**の状態に保つことが
+あります。その間の同名再インストールは
+`ERROR_SERVICE_MARKED_FOR_DELETE`（1072）で失敗します。該当ウィンドウを閉じて
+再試行し、改善しなければ再起動してください。`uninstall` は実行中のサービスに
+停止を要求し、最大 30 秒 `STOPPED` をポーリングしてから登録を削除し、最大 5 秒
+サービスが消えるのを待ちます。別のハンドルが開いている場合は待機後に成功として
+戻ります（サービスはハンドルが閉じるまで削除待ちのままです）。`sc.exe delete` を使う場合や、
+サービスが異常な状態のままアンインストールする場合も、プロセス終了まで削除待ちが
+続くことがあります。
+SCM はサービスを名前だけで識別します：`uninstall --name X` は `X` に登録された
+サービスを停止・削除し、どのバイナリがインストールしたかは確認しません。一意の
+名前を使い、不明な場合は先に `sc.exe qc X` を確認してください。
+設定ファイルの編集は SCM のイベントではありません。有効ならバイナリ自身の
+ホットリロード（例: `nfrp-client reload` やダッシュボード）を使うか、
+`service stop` → `service start` で再起動してください。SCM の `PARAMCHANGE` は
+確認するだけで設定を再読み込みしません。登録された設定パスの変更には
+アンインストールと再インストールが必要です。
+
+### 一時停止と再開
+
+`service pause` は SCM に実行中のサービスの一時停止を要求し、`service continue`
+は再開を要求します。一時停止は**すべてのトラフィックを止めるわけではなく**、
+2 つのバイナリで意味が異なります。
+
+| | `nfrp-server service pause` | `nfrp-client service pause` |
+|---|---|---|
+| 既存のトンネル | 転送を継続：確立済みの制御接続・作業接続、QUIC / KCP セッションとリレータスクは中断されません。 | 制御セッションは中断されますが、確立済みの作業接続リレーと開いている visitor 接続は閉じるまで動作を続けます。一時停止したセッションの P2P トンネルマネージャー キャッシュはクリアされますが、進行中の P2P タスクは中止されません。 |
+| 新しいメインプロトコル接続 | 待機：TCP メインポートの accept ループ、QUIC、KCP のリスナーがゲートされるため、新しいログインや `tcpMux = false` で新規にダイヤルされる TCP 作業接続は `continue` までディスパッチされません。一時停止直前に TCP ハンドシェイクを終えた、またはリスナーに到達した接続は保持され、`continue` 後にディスパッチされます。 | 新しい visitor 接続は次の制御セッションを待ちます。`continue` まで新しい制御セッションや作業接続は作られません。 |
+| その他のリスナー | 独立した vhost HTTP/HTTPS ポート、ダッシュボード / metrics、SSH ゲートウェイ、P2P / VNet リスナーは受け付けを続けます。 | visitor リスナーはバインドされたままで、新しいローカル接続は `continue` を待ちます。 |
+| `continue` | メインポートの accept ゲートを再び開きます。 | 一時停止を解除し、残りの再接続バックオフを飛ばして即座に再接続します。 |
+| 一時停止中 | `stop` / シャットダウンは引き続き有効です。 | `stop` / シャットダウンは引き続き有効です。既存のリレーは継続し、一時停止中は再接続もバックオフ消費も行いません。 |
+
+`service pause` は SCM が一時停止状態を報告すると戻ります。このとき
+`sc.exe query <name>` は `PAUSED`、`service status` は小文字の状態名
+（`running` / `paused` / `stopped` など。例:
+`服务「nfrp-server」状态：paused`）を表示します。この方法で一時停止した
+サーバーは、独立した vhost などメインプロトコル入口以外のリスナーをまだ
+提供しています。完全に静かにしたい場合は `service stop` を使ってください。
+既定の `tcpMux = true` では新しい作業ストリームは既存の制御接続上の yamux
+ストリームとして多重化されるため、メインポートのゲートによる遅延はありません。
+クライアントでは、一時停止はすでに開いているリレーの通信停止ではありません。
+それらは接続が閉じるまで動き続けられ、新しい visitor 接続は次のセッションを
+待ちます。
+
+**クライアントの起動リトライ。** ネットワークの準備前にクライアントサービスが
+起動した場合、接続失敗（ネットワーク / プロキシ / KCP 未準備）では終了せず、
+最初のログインを 1、2、4、8、10、10… 秒のバックオフ（上限 10 秒）で再試行します。
+サーバーがログインを明確に拒否した場合は、`loginFailExit = true`（既定）なら
+終了し、`loginFailExit = false` なら再試行を続けます。無変更の reload は残りの
+バックオフをリセットしなくなりました。
+
+### サービスアカウントと権限
+
+サービスは **`NT AUTHORITY\NETWORK SERVICE`**（SCM アカウント名は
+`NT AUTHORITY\NetworkService`、SID は `S-1-5-20`）として動作し、管理者権限を
+持ちません。独自のプロファイル
+（`C:\Windows\ServiceProfiles\NetworkService`）を使い、あなたのユーザー
+プロファイルやユーザー証明書ストアは共有しません。
+
+**実行ファイルとそのディレクトリは管理者の管理下に置いてください。** `install`
+は NETWORK SERVICE に実行ファイルの読み取り / 実行を付与しますが、誰が書き込める
+かは確認しません。実行ファイルを置き換えられるローカルの非管理者ユーザーは、
+NETWORK SERVICE としてコードを実行できます。バイナリは管理者が管理する
+ディレクトリ（例: `C:\Program Files\NFrp`、または書き込み権限を絞った
+`C:\ProgramData\nfrp`）に置き、設定・証明書 / 鍵・`tokenSource` 入力・include・
+プラグインデータを他のローカルユーザーが書き込めないようにしてください。
+`tokenSource` コマンドとプラグインは NETWORK SERVICE として動作します。
+
+管理者チェック（サービスの作成権限で SCM を開く。非管理者はここで失敗し、
+ACL には触れません）の後、`install` は設定ファイル・実行ファイル・両方の
+すべての祖先ディレクトリ（実行ファイルのシンボリックリンク先を含む）を
+読み取り専用で事前スキャンし、継承 ACE を含む DACL を読み取ります。
+NETWORK SERVICE に必要なアクセスと重なる deny ACE（NETWORK SERVICE 自身、
+Everyone、Authenticated Users、Users、SERVICE が対象）、ACL を読めない場合、
+サポートされない ACE
+タイプがある場合は、パス・SID・アクセス マスクと手動修正の案内（列挙された DENY ACE の削除・調整。継承 DENY は元の祖先で変更する必要があり、子オブジェクトへの `/remove:d` は効かないことが多い。明示 ACE は `icacls <パス> /remove:d "<SID>"` で削除可能）を出して中止し、この場合は何も変更しません。問題がなければ NETWORK SERVICE に対する**安全な allow ACE だけ**（設定ファイルの読み取り
+`R`、実行ファイルの読み取り・実行 `RX`。NETWORK SERVICE 自身に必要な権限を
+満たす allow ACE がない場合だけ）を追加し、
+書き込み後に DACL を再読み取りして確認します。祖先ディレクトリの ACL や継承は
+変更せず、deny ACE の削除も行わず、書き込み権限も付与しません。
+
+祖先ディレクトリの走査は、NETWORK SERVICE に既定で有効な「トラバース検査の
+バイパス」特権（走査のみで、一覧表示は不可）に依存します。ローカルポリシーで
+この特権が外されている場合、インストーラーは修正できません。サポートされない
+ACE タイプ（条件付き / コールバック ACE など）は保守的にインストールを中止します。
+整合性ラベルは評価せず、EFS 暗号化も確認しません。そのため実行時にアクセスが
+失敗することがあります。ACE 追加後にインストール
+が失敗した場合（`CreateService` の失敗など）、追加した allow ACE は残ります。
+安全で冪等です。
+
+設定から参照されるその他のファイルは自動では変更されません。TLS の証明書 /
+秘密鍵 / CA、`tokenSource`、include ファイル、カスタムエラーページ、プラグイン
+データなどは NETWORK SERVICE が読める場所に置くか、自分で読み取り権限を付けて
+ください。例：
+
+```powershell
+# 設定から参照するファイル（TLS 証明書 / 鍵 / CA、tokenSource、include、
+# カスタムエラーページ、プラグイン）：読み取り + 実行のみ。
+icacls "C:\ProgramData\nfrp\certs" /grant "*S-1-5-20:(OI)(CI)(RX)"
+```
+
+`*S-1-5-20` は Network Service アカウントの既知の SID です（英語の表示名は
+`NT AUTHORITY\NETWORK SERVICE`）。`icacls` に SID を使えばローカライズされた
+Windows でも動作します。
+
+プロセスは**書き込む場所**への書き込み権限も必要です。`(M)` は必要なディレクトリ
+にだけ与えてください：
+
+- `[log] to`（ファイルパス。例: `C:\ProgramData\nfrp\logs\frps.log`）とその
+  ディレクトリ。`[log] to` を設定しないと出力は stdout に流れますが、サービスに
+  コンソールはないため失われます。サービスは Windows イベントログへ自動的に
+  書き込みません。
+- サーバーの `[audit] path`（監査ログを有効にしている場合）。
+- クライアントの `[store] path`（およびそのディレクトリ。動的プロキシ /
+  visitor を保存する場合）。
+- その他、設定した出力パス（プラグインの状態ディレクトリなど）。
+
+`C:\ProgramData\nfrp` の下に最小権限で置くのが分かりやすい例です。
+
+```powershell
+# 設定 / 証明書：読み取り + 実行のみ。後から置くファイルへ継承。
+icacls "C:\ProgramData\nfrp" /grant "*S-1-5-20:(OI)(CI)(RX)"
+
+# ログ（および監査）：書き込み可能なディレクトリ。
+New-Item -ItemType Directory -Force C:\ProgramData\nfrp\logs | Out-Null
+icacls "C:\ProgramData\nfrp\logs" /grant "*S-1-5-20:(OI)(CI)(M)"
+
+# クライアントが [store] を使う場合のみ。
+New-Item -ItemType Directory -Force C:\ProgramData\nfrp\store | Out-Null
+icacls "C:\ProgramData\nfrp\store" /grant "*S-1-5-20:(OI)(CI)(M)"
+```
+
+`(OI)(CI)` は ACE をファイルとサブディレクトリへ継承させ、`(RX)` は読み取り /
+実行、`(M)` は変更です。`C:\Users\<あなた>` の下ではなく `C:\ProgramData` 配下の
+明示的なディレクトリを推奨します。トラバース検査のバイパス特権により、ユーザー
+プロファイルの祖先ディレクトリに ACL を追加しなくても走査はできますが、設定
+ファイル自体に読み取り権限がなければ読めません。またプロフィールや祖先に必要な
+アクセスを妨げる deny ACE があると install は中止します。Windows の `ProgramData` の既定 ACL は
+ファイルを NETWORK SERVICE から**書き込み可能にはしません**。書き込むディレクトリ
+には明示的に `(M)` を付けてください。設定ファイルを削除して作り直すと、明示的な
+ACE が失われることがあります。`service uninstall` してから `service install`
+するか（install は既存サービスを ACL 変更前に拒否します）、ディレクトリの継承読み
+取り ACE を残す / 手動で読み取りを付与してください。グループや継承由来の deny ACE は削除されません
+（阻害する DENY があれば install は中止します）。EFS 暗号化は確認しません。
+サービスがアクセス拒否を報告する場合は `icacls <パス>`
+で確認してください。
+
+サービスには対話デスクトップがないため、Windows の次の 2 点に注意してください。
+
+- **Windows ファイアウォール**はサービスに対して「アクセスを許可」のプロンプトを
+  表示できません。サーバーが公開するポート（およびリモートのダッシュボード /
+  metrics ポート）の受信規則を自分で作成してください。外向き接続だけの
+  クライアントは通常不要です。
+- Windows では `[httpSys]` が既定で有効です。ワイルドカード `+` プレフィックスは
+  非管理者の Network Service アカウントに URL ACL が必要です。ない場合
+  HTTP.sys は警告をログに出し、そのポートに raw リスナーがあれば raw リスナー
+  へフォールバックします。サービス開始前に管理者で次を実行してください
+  （英語以外の Windows ではローカライズされたアカウント名を使います）：
+
+  ```powershell
+  netsh http add urlacl url=http://+:80/ user="NT AUTHORITY\NETWORK SERVICE"
+  ```
+
+  HTTPS プレフィックスにはさらに `LocalMachine\My` のマシン全体の証明書バインド
+  （`netsh http add sslcert ...`）が必要です。Windows の VirtualNet は Wintun
+  アダプターを作成しますが、これには既定の NETWORK SERVICE アカウントにない
+  管理者権限が必要です。利用する場合は別途昇格して設定するか、サービスアカウント
+  を変更してください。
+
+マシン状態を変えるのはインストール / アンインストールと SCM 制御だけで、実行中の
+サービスは NETWORK SERVICE のまま昇格できません。設定・証明書・`tokenSource` の
+入力は管理者と NETWORK SERVICE だけが読めるようにし、他のローカルユーザーが
+書き込めないようにしてください。実行ファイルとそのディレクトリも管理者だけが
+書き込めるようにします。ログと store のディレクトリはサービスアカウントと
+管理者だけが書き込めるようにしてください。
 
 ## 設定
 
@@ -553,7 +854,7 @@ Round 29 は pprof、HTTP 解析、管理 API、プラグイン、設定、OIDC�
 ```bash
 cargo fmt --all -- --check                              # フォーマット
 cargo clippy --workspace --all-targets -- -D warnings   # 静的解析、警告 0
-cargo test --workspace                                  # 2865 通過 / 0 失敗 / 16 ignored（Windows）/ 13（Linux）
+cargo test --workspace                                  # 2970 通過 / 0 失敗 / 16 ignored（Windows）/ 13（Linux）
 ```
 
 ignored の件数はプラットフォームで異なります。Windows は 16 件（管理者権限と

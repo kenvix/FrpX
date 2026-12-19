@@ -897,6 +897,14 @@ async fn run_quic_listener_with_handshake_timeout(
 ) {
     let shutdown = registry.shutdown();
     loop {
+        // Windows 服务暂停：QUIC 也是主协议入口之一，暂停期间不再接受
+        // 新的 QUIC 连接（已建立的多路复用流继续跑）；退出优先。
+        #[cfg(windows)]
+        if wait_while_paused_or_registry_shutdown(&shutdown).await {
+            endpoint.set_server_config(None);
+            info!("QUIC 监听停止接受新连接（在途连接继续排空）");
+            break;
+        }
         let incoming = tokio::select! {
             biased;
             // 优雅关闭：不再接受**新** QUIC 连接；把 `server_config` 摘掉后新
@@ -911,6 +919,14 @@ async fn run_quic_listener_with_handshake_timeout(
             incoming = endpoint.accept() => incoming,
         };
         let Some(incoming) = incoming else { break };
+        // `endpoint.accept()` 挂起期间到达 PAUSE 时，同主端口：先等
+        // continue（或退出）再启动握手，而不是让新连接立即生效。
+        #[cfg(windows)]
+        if wait_while_paused_or_registry_shutdown(&shutdown).await {
+            endpoint.set_server_config(None);
+            info!("QUIC 监听停止接受新连接（在途连接继续排空）");
+            break;
+        }
         let cfg = cfg.clone();
         let registry = registry.clone();
         tokio::spawn(async move {
@@ -1599,8 +1615,16 @@ where
             let registry2 = registry.clone();
             tasks.spawn(async move {
                 loop {
+                    // Windows 服务暂停：KCP 是主协议的独立 UDP 入口，同样
+                    // 在暂停期间挂起新会话的 accept（已有会话继续）。
+                    #[cfg(windows)]
+                    nfrp_common::windows_service::wait_while_paused().await;
                     match listener.accept().await {
                         Ok((stream, peer)) => {
+                            // accept 挂起期间到达 PAUSE：等 continue（或退出）
+                            // 再启动这节新会话的 TLS / yamux 流程。
+                            #[cfg(windows)]
+                            nfrp_common::windows_service::wait_while_paused().await;
                             let cfg = cfg2.clone();
                             let registry = registry2.clone();
                             tokio::spawn(async move {
@@ -1825,6 +1849,40 @@ where
     result
 }
 
+/// Windows 服务暂停门：`service pause` 期间挂起主端口的新连接，直到
+/// `service continue` 或服务停止/退出。
+///
+/// 返回 `true` 表示关闭 future 已完成（调用方应退出 accept 循环）；返回
+/// `false` 表示暂停已解除（`continue`），可以继续 accept。`biased;` 让关闭
+/// 优先于 `continue`，避免 STOP 与 CONTINUE 同时到达时还接新连接。
+///
+/// 主协议入口（TCP 主端口、QUIC、KCP）的新连接都要经过这道门；已建立的
+/// 隧道是已 spawn 的任务，暂停不会打断它们。单独监听的 vhost HTTP/HTTPS
+/// 端口、面板 / metrics / SSH 网关 / P2P / VNet 等监听器不在此门内，暂停
+/// 期间仍按原样接受新连接（与 `service pause` 的文档说明一致）。
+#[cfg(windows)]
+async fn wait_while_paused_or_shutdown<S>(shutdown: &mut std::pin::Pin<&mut S>) -> bool
+where
+    S: std::future::Future<Output = ()>,
+{
+    tokio::select! {
+        biased;
+        _ = shutdown.as_mut() => true,
+        _ = nfrp_common::windows_service::wait_while_paused() => false,
+    }
+}
+
+/// [`wait_while_paused_or_shutdown`] 的 `registry.shutdown()` 版本（QUIC
+/// 监听循环用 `Option<Arc<Shutdown>>` 而不是一个待 pin 的 future）。
+#[cfg(windows)]
+async fn wait_while_paused_or_registry_shutdown(shutdown: &Option<Arc<Shutdown>>) -> bool {
+    tokio::select! {
+        biased;
+        _ = Shutdown::wait_opt(shutdown) => true,
+        _ = nfrp_common::windows_service::wait_while_paused() => false,
+    }
+}
+
 /// 主控制端口的 accept 循环本体（`accept` 参数化以便测试注入瞬时错误）。
 ///
 /// 与 `register::proxy_accept_loop_with` 同口径：连续失败从 5ms 指数退避到
@@ -1847,9 +1905,25 @@ where
     let mut consecutive_failures: u32 = 0;
     tokio::pin!(shutdown);
     loop {
+        // Windows 服务被暂停：在开始下一次 accept 之前挂起；`continue`
+        // 立即唤醒，STOP / 退出信号也会让等待返回并退出循环。
+        #[cfg(windows)]
+        if wait_while_paused_or_shutdown(&mut shutdown).await {
+            info!("服务端已停止");
+            break;
+        }
         tokio::select! {
             accepted = accept() => match accepted {
                 Ok((stream, peer)) => {
+                    // `accept()` 挂起期间可能刚好收到 PAUSE：此时连接已经
+                    // 完成了 TCP 握手，但还没开始分发。先等 continue（或
+                    // 退出），再把它交给原流程 —— 即暂停期间到达的新主端口
+                    // 连接会“等待”而不是立即建立 frp 会话。
+                    #[cfg(windows)]
+                    if wait_while_paused_or_shutdown(&mut shutdown).await {
+                        info!("服务端已停止");
+                        break;
+                    }
                     consecutive_failures = 0;
                     // 小包（控制消息 / yamux / 工作连接握手）不能被 Nagle +
                     // delayed ACK 拖几十毫秒。
@@ -3481,5 +3555,45 @@ mod tests {
             .expect("HTTP.sys URL / raw listener must be released before Err return");
         drop(rebound);
         drop(blocker);
+    }
+
+    /// Round 32：Windows 服务暂停门在未暂停时立即放行（普通启动 / 非
+    /// service 路径零行为变化）；关闭 future 完成时立即退出等待。
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn service_pause_gate_passes_when_not_paused_and_exits_on_shutdown() {
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        // `oneshot::Receiver` 的 Output 是 `Result<(), RecvError>`；实际
+        // `serve_on_with_shutdown` 的 shutdown future 输出 `()`，这里对齐成
+        // 同样的形状再调用暂停门。
+        let mut shutdown = std::pin::pin!(async move {
+            let _ = rx.await;
+        });
+        assert!(
+            !wait_while_paused_or_shutdown(&mut shutdown).await,
+            "未暂停时暂停门应立即放行"
+        );
+        tx.send(()).unwrap();
+        assert!(
+            wait_while_paused_or_shutdown(&mut shutdown).await,
+            "关闭 future 完成后暂停门应让 accept 循环退出"
+        );
+    }
+
+    /// Round 32：QUIC 用的 `registry.shutdown()` 版本同样在未暂停时放行，
+    /// 并在 registry 进入关闭态后返回 true。
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn service_pause_gate_registry_shutdown_behavior() {
+        assert!(
+            !wait_while_paused_or_registry_shutdown(&None).await,
+            "未暂停且无 registry 关闭时不应退出"
+        );
+        let shutdown = Shutdown::new();
+        shutdown.begin();
+        assert!(
+            wait_while_paused_or_registry_shutdown(&Some(shutdown)).await,
+            "registry 进入关闭态后应退出等待"
+        );
     }
 }

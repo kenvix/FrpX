@@ -13,6 +13,11 @@ use nfrp_common::{
 };
 use nfrp_server::{limits_from, Registry};
 
+// Windows 服务控制管理器（SCM）CLI：仅 Windows 编译；非 Windows 上连
+// `service` 子命令都不存在（见下方 `Command::Service` 的 cfg）。
+#[cfg(windows)]
+mod service_cli;
+
 #[derive(Parser, Debug, Clone)]
 #[command(
     name = "nfrp-server",
@@ -306,6 +311,13 @@ enum Command {
 
     /// 生成 shell 自动补全脚本（官方 `frps completion bash|zsh|fish|powershell`）
     Completion(CompletionArgs),
+
+    /// 管理 Windows 服务：安装 / 卸载 / 启动 / 停止 / 暂停 / 继续 / 查询 / 服务态运行
+    ///
+    /// 仅 Windows 构建提供。安装 / 启停 / 卸载需要管理员权限（本命令不会主动
+    /// 弹 UAC，请从管理员终端运行）；服务默认以 NETWORK SERVICE 身份运行。
+    #[cfg(windows)]
+    Service(service_cli::ServiceArgs),
 }
 
 #[derive(Args, Debug, Clone)]
@@ -355,7 +367,7 @@ async fn main() -> Result<()> {
     // 官方 frps 用 cobra：`--help` / `--version` 走正常路径（rc 0），
     // 其余用法错误（未知 flag / 未知子命令 / 非法取值）一律 `os.Exit(1)`。
     // clap 默认把用法错误记为 rc 2 —— 这里改回官方的 1；帮助 / 版本仍是 0。
-    let mut cli = match Cli::try_parse() {
+    let cli = match Cli::try_parse() {
         Ok(cli) => cli,
         Err(err) => {
             let _ = err.print();
@@ -363,6 +375,34 @@ async fn main() -> Result<()> {
         }
     };
 
+    if cli.pkg_version {
+        println!("nfrp-server {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
+
+    // 与原版 frps 一致：`-v` 只打印版本号就退出（脚本/面板会解析它）。
+    // 版本 flag 优先于子命令（保留 `-v verify` / `-v completion` 的既有行为）。
+    if cli.version || cli.frp_version {
+        println!("{}", nfrp_common::frp::FRP_WIRE_VERSION);
+        return Ok(());
+    }
+
+    // Windows 服务管理在读取 / 校验配置**之前**分派：`install` 只记录配置
+    // 路径；`start`/`stop`/`pause` 等不依赖本地配置；`service run` 的配置
+    // 解析与工作目录切换在 `service_cli` 内完成，随后回调 `run_normal`。
+    #[cfg(windows)]
+    if let Some(Command::Service(cmd)) = cli.command.clone() {
+        return service_cli::dispatch(cli, cmd).await;
+    }
+
+    run_normal(cli).await
+}
+
+/// 前台服务端主流程：`verify` / `completion` / 版本信息 / 配置加载 / `serve`。
+///
+/// 与 `service run` 共用同一份实现 —— 服务模式下只是多了一层 SCM 生命周期
+/// 管理，配置解析、校验、监听与优雅关闭的行为保持一致。
+async fn run_normal(mut cli: Cli) -> Result<()> {
     // 官方 `frps` 用 `verify` 子命令做配置预检；NFRP 历史上用 `--check`。
     // 两者落到同一条只校验、不启动的路径上，避免再长出一套漂移的校验逻辑。
     if let Some(Command::Verify(args)) = &cli.command {
@@ -370,17 +410,6 @@ async fn main() -> Result<()> {
         if let Some(path) = &args.config {
             cli.config = Some(path.clone());
         }
-    }
-
-    if cli.pkg_version {
-        println!("nfrp-server {}", env!("CARGO_PKG_VERSION"));
-        return Ok(());
-    }
-
-    // 与原版 frps 一致：`-v` 只打印版本号就退出（脚本/面板会解析它）
-    if cli.version || cli.frp_version {
-        println!("{}", nfrp_common::frp::FRP_WIRE_VERSION);
-        return Ok(());
     }
 
     if let Some(Command::Completion(a)) = &cli.command {
@@ -4742,5 +4771,251 @@ port = 48363
                 assert!(!without.contains("校验配置文件"), "{shell:?}");
             }
         }
+    }
+
+    // ---- Round 32：Windows 服务（SCM）CLI ----
+
+    #[cfg(windows)]
+    fn service_help(argv: &[&str]) -> String {
+        let err = Cli::command()
+            .try_get_matches_from(argv)
+            .expect_err("--help 应返回 DisplayHelp 错误");
+        assert_eq!(err.kind(), clap::error::ErrorKind::DisplayHelp, "{argv:?}");
+        err.to_string()
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn service_help_列出全部动作与参数() {
+        let top = service_help(&["nfrp-server", "--help"]);
+        assert!(
+            top.contains("service"),
+            "顶层 help 应列出 service 子命令：{top}"
+        );
+        let svc = service_help(&["nfrp-server", "service", "--help"]);
+        for action in [
+            "install",
+            "uninstall",
+            "start",
+            "stop",
+            "pause",
+            "continue",
+            "status",
+            "run",
+        ] {
+            assert!(
+                svc.contains(action),
+                "service --help 应列出 {action}：{svc}"
+            );
+        }
+        let install = service_help(&["nfrp-server", "service", "install", "--help"]);
+        for flag in [
+            "--name",
+            "--display-name",
+            "--description",
+            "--start-type",
+            "--config",
+            "-c",
+        ] {
+            assert!(
+                install.contains(flag),
+                "install --help 应包含 {flag}：{install}"
+            );
+        }
+        // install 的 --name / --config 是必填：usage 里不带可选方括号。
+        assert!(
+            install.contains("--name <NAME>") && install.contains("--config <PATH>"),
+            "install --help 应展示必填的 --name <NAME> 与 --config <PATH>：{install}"
+        );
+        for v in ["auto", "demand", "disabled"] {
+            assert!(
+                install.contains(v),
+                "install --help 应列出 --start-type 取值 {v}：{install}"
+            );
+        }
+        for action in [
+            "uninstall",
+            "start",
+            "stop",
+            "pause",
+            "continue",
+            "status",
+            "run",
+        ] {
+            let h = service_help(&["nfrp-server", "service", action, "--help"]);
+            assert!(
+                h.contains("nfrp-server"),
+                "{action} --help 应显示默认服务名：{h}"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn service_解析全部动作_默认名_必填参数与启动类型() {
+        use service_cli::{ServiceArgs, ServiceCommand, ServiceStartType};
+
+        fn parse(argv: &[&str]) -> Cli {
+            let mut full = vec!["nfrp-server", "service"];
+            full.extend_from_slice(argv);
+            Cli::try_parse_from(full).unwrap_or_else(|e| panic!("{argv:?}: {e}"))
+        }
+
+        for (action, want_default) in [
+            ("uninstall", "nfrp-server"),
+            ("start", "nfrp-server"),
+            ("stop", "nfrp-server"),
+            ("pause", "nfrp-server"),
+            ("continue", "nfrp-server"),
+            ("status", "nfrp-server"),
+        ] {
+            for (extra, want_name) in [
+                (vec![], want_default),
+                (vec!["--name", "custom-svc"], "custom-svc"),
+            ] {
+                let mut argv = vec![action];
+                argv.extend(extra);
+                let cli = parse(&argv);
+                let name = match cli.command {
+                    Some(Command::Service(ServiceArgs { command })) => match command {
+                        ServiceCommand::Uninstall(a)
+                        | ServiceCommand::Start(a)
+                        | ServiceCommand::Stop(a)
+                        | ServiceCommand::Pause(a)
+                        | ServiceCommand::Continue(a)
+                        | ServiceCommand::Status(a) => a.name,
+                        other => panic!("{action} 解析成 {other:?}"),
+                    },
+                    other => panic!("{action} 应解析为 service：{other:?}"),
+                };
+                assert_eq!(name, want_name, "{action} {argv:?}");
+            }
+        }
+
+        // `service run` 保留默认服务名 / 配置回落，安装时由 SCM 传显式参数。
+        let cli = parse(&["run", "--name", "svc", "-c", "server.toml"]);
+        match cli.command {
+            Some(Command::Service(ServiceArgs {
+                command: ServiceCommand::Run(a),
+            })) => {
+                assert_eq!(a.name, "svc");
+                assert_eq!(
+                    a.config.as_deref(),
+                    Some(std::path::Path::new("server.toml"))
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        let cli = parse(&["run"]);
+        match cli.command {
+            Some(Command::Service(ServiceArgs {
+                command: ServiceCommand::Run(a),
+            })) => {
+                assert_eq!(a.name, "nfrp-server");
+                assert!(a.config.is_none());
+            }
+            other => panic!("{other:?}"),
+        }
+
+        // install 必须显式 `--name` 与 `-c/--config`：缺任一都是用法错误。
+        for bad in [
+            vec!["install"],
+            vec!["install", "--name", "svc"],
+            vec!["install", "-c", "server.toml"],
+        ] {
+            let mut full = vec!["nfrp-server", "service"];
+            full.extend_from_slice(&bad);
+            assert!(
+                Cli::try_parse_from(&full).is_err(),
+                "install 缺必填参数应报用法错误：{bad:?}"
+            );
+        }
+        // 顶层 -c 不能充当 install 的必填 --config。
+        let err = Cli::try_parse_from([
+            "nfrp-server",
+            "-c",
+            "root.toml",
+            "service",
+            "install",
+            "--name",
+            "svc",
+        ])
+        .expect_err("install 未显式给 -c/--config 应报用法错误");
+        assert!(err.to_string().contains("--config"), "{err}");
+
+        let cli = parse(&[
+            "install",
+            "--name",
+            "custom",
+            "-c",
+            "conf/server.toml",
+            "--display-name",
+            "Custom",
+            "--description",
+            "desc",
+            "--start-type",
+            "disabled",
+        ]);
+        match cli.command {
+            Some(Command::Service(ServiceArgs {
+                command: ServiceCommand::Install(a),
+            })) => {
+                assert_eq!(a.name, "custom");
+                assert_eq!(a.config, std::path::PathBuf::from("conf/server.toml"));
+                assert_eq!(a.display_name.as_deref(), Some("Custom"));
+                assert_eq!(a.description.as_deref(), Some("desc"));
+                assert_eq!(a.start_type, ServiceStartType::Disabled);
+            }
+            other => panic!("{other:?}"),
+        }
+        for (raw, want) in [
+            ("auto", ServiceStartType::Auto),
+            ("demand", ServiceStartType::Demand),
+            ("disabled", ServiceStartType::Disabled),
+        ] {
+            let cli = parse(&[
+                "install",
+                "--name",
+                "x",
+                "-c",
+                "server.toml",
+                "--start-type",
+                raw,
+            ]);
+            match cli.command {
+                Some(Command::Service(ServiceArgs {
+                    command: ServiceCommand::Install(a),
+                })) => assert_eq!(a.start_type, want, "--start-type {raw}"),
+                other => panic!("{other:?}"),
+            }
+        }
+        assert!(
+            Cli::try_parse_from([
+                "nfrp-server",
+                "service",
+                "install",
+                "--name",
+                "x",
+                "-c",
+                "server.toml",
+                "--start-type",
+                "bogus",
+            ])
+            .is_err(),
+            "--start-type 只接受 auto/demand/disabled"
+        );
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn service_子命令在非_windows_不编译() {
+        let help = Cli::command().render_long_help().to_string();
+        assert!(
+            !help.contains("service"),
+            "非 Windows 的 help 不应出现 service 子命令：{help}"
+        );
+        let err = Cli::try_parse_from(["nfrp-server", "service", "status"])
+            .expect_err("非 Windows 上 service 应是未知子命令");
+        assert_eq!(err.kind(), clap::error::ErrorKind::InvalidSubcommand);
     }
 }

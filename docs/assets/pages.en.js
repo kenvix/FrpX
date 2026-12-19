@@ -1127,7 +1127,7 @@ PAGES_EN['changes'] = `
 <div class="stats">
 <div class="stat"><div class="stat-value">17</div><div class="stat-label">Audit rounds</div></div>
 <div class="stat"><div class="stat-value">140+</div><div class="stat-label">Fixes</div></div>
-<div class="stat"><div class="stat-value">2865</div><div class="stat-label">Tests</div></div>
+<div class="stat"><div class="stat-value">2970</div><div class="stat-label">Tests</div></div>
 <div class="stat"><div class="stat-value">0</div><div class="stat-label">Open high severity</div></div>
 </div>
 
@@ -1881,4 +1881,140 @@ python3 scripts/bench_relay.py --nfrp-bin-dir target/release --encrypt --no-tls 
 cargo build --release -p nfrp-server -p nfrp-client --features nfrp-common/io-uring
 NFRP_IO_URING=auto ./target/release/nfrp-server -c frps.toml
 cargo run --release -p nfrp-common --example io_uring_relay_bench --features io-uring -- --mib=256 --runs=5 --slots=2 --buf=131072</code></pre>
+`;
+
+/* ======================== Windows service (SCM) ======================== */
+PAGES_EN['windows-service'] = `
+<h1>Windows service (SCM)</h1>
+<p class="lead"><code>nfrp-server</code> and <code>nfrp-client</code> can register themselves with the Windows Service Control Manager (SCM). An NFrp extension (official frp v0.72.1 has no built-in service installer), built in and Windows-only: Linux and macOS builds contain no SCM code and do not recognize <code>service</code>.</p>
+
+<div class="callout warn">
+<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><path d="M12 9v4M12 17h.01"/></svg>
+<div>
+<strong>Administrator rights are needed to install and control the service — but not to run it.</strong>
+<p>Run <code>install</code>, <code>uninstall</code>, <code>start</code>, <code>stop</code>, <code>pause</code> and <code>continue</code> from an elevated PowerShell (accept the UAC prompt). The commands do not self-elevate. The installed service runs as <code>NT AUTHORITY\\NETWORK SERVICE</code>: no administrator token, no self-elevation, and not your interactive user. Do not switch it to LocalSystem unless you really need to.</p>
+</div>
+</div>
+
+<h2>Install, inspect and control</h2>
+<pre><code># Elevated PowerShell ("Run as administrator").
+nfrp-server service install --name nfrp-server -c C:\\ProgramData\\nfrp\\frps.toml
+nfrp-client service install --name nfrp-client -c C:\\ProgramData\\nfrp\\frpc.toml
+
+nfrp-server service status
+Get-Service nfrp-server
+sc.exe query nfrp-server          # STATE : 4 RUNNING / 7 PAUSED
+sc.exe qc nfrp-server             # binary path, start type, service account
+
+nfrp-server service start
+nfrp-server service pause
+nfrp-server service continue
+nfrp-server service stop
+
+nfrp-server service uninstall</code></pre>
+
+<p><code>service install</code> requires both <code>--name</code> and <code>-c/--config</code>; there is no default name or config fallback for <code>install</code>. Every other action takes <code>--name</code>, defaulting to <code>nfrp-server</code> / <code>nfrp-client</code>. <code>status</code> is read-only; the other SCM actions need an elevated shell by default.</p>
+
+<div class="callout">
+<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/></svg>
+<div>
+<strong>PowerShell's <code>sc</code> is not the SCM tool</strong>
+<p>In PowerShell, plain <code>sc</code> is an alias for <code>Set-Content</code>. Use <code>sc.exe</code> (or run <code>sc</code> from <code>cmd.exe</code>). <code>Get-Service</code> and <code>sc.exe query</code> work without elevation.</p>
+</div>
+</div>
+
+<h2>Actions and options</h2>
+<div class="table-wrap">
+<table>
+<thead><tr><th>Action</th><th>Notes</th></tr></thead>
+<tbody>
+<tr><td><code>service install --name NAME -c PATH</code></td><td>Create the service. <code>--name</code> and <code>-c/--config</code> are required; <code>-c</code> must point to an existing file. Admin required.</td></tr>
+<tr><td><code>service uninstall [--name NAME]</code></td><td>Remove the registration. Admin required.</td></tr>
+<tr><td><code>service start</code> / <code>service stop</code></td><td>Start / stop through the SCM. On stop, the server drains in-flight work for up to 5 s (best effort) while the client aborts its control session; the SCM wrapper waits up to 10 s for a normal stop, but only 4 s for an OS shutdown (<code>SERVICE_CONTROL_SHUTDOWN</code>, since <code>WaitToKillServiceTimeout</code> is commonly 5 s), before aborting the app future. Admin required.</td></tr>
+<tr><td><code>service pause</code> / <code>service continue</code></td><td>Pause / resume through the SCM. See below — not a full traffic freeze. Admin required.</td></tr>
+<tr><td><code>service status</code></td><td>Print SCM state, PID and, when nonzero, the exit code. Read-only.</td></tr>
+<tr><td><code>service run [--name NAME] [-c PATH]</code></td><td>Internal service body launched by the SCM. For manual debugging it defaults to <code>nfrp-server</code>/<code>nfrp-client</code> and <code>server.toml</code>/<code>client.toml</code>.</td></tr>
+</tbody>
+</table>
+</div>
+
+<p><code>install</code> also accepts <code>--display-name TEXT</code>, <code>--description TEXT</code> and <code>--start-type auto|demand|disabled</code> (default <code>auto</code>; aliases <code>automatic</code>, <code>manual</code>, <code>disable</code>). Default display names are <code>NFrp Server</code> / <code>NFrp Client</code>. <code>auto</code> starts at boot; <code>demand</code> needs an explicit <code>start</code>; <code>disabled</code> prevents starting until the type is changed. To disable an installed service later, use <code>Set-Service &lt;name&gt; -StartupType Disabled</code> or <code>sc.exe config &lt;name&gt; start= disabled</code> (note the space after <code>start=</code>). A service name is 1–256 characters and cannot contain <code>/</code>, <code>\\</code>, <code>&quot;</code>, control characters, or leading/trailing whitespace.</p>
+
+<h2>What the SCM runs</h2>
+<pre><code>"C:\\path\\to\\nfrp-server.exe" service run --name "nfrp-server" --config "C:\\ProgramData\\nfrp\\frps.toml"</code></pre>
+<p>The installer records the quoted executable path and quoted absolute config path; the config path is canonicalized (on Windows usually prefixed with <code>\\\\?\\</code>), so <code>sc.exe qc</code> shows it that way. <code>service run</code> changes the working directory to the config file's directory and runs the same loop as the console binary, so relative certificate, log, store and include paths resolve there — not in <code>C:\\Windows\\System32</code>.</p>
+<p><code>service start</code> succeeds once the SCM reports <code>RUNNING</code> and a short (300 ms) settle re-check does not see the service exit. The service reports <code>RUNNING</code> before it has parsed the config and bound its listeners, so a config or bind error can still show up just afterwards as <code>STOPPED</code> with a nonzero exit code — check <code>service status</code> if the service does not stay up.</p>
+<p>The service accepts SCM controls <code>STOP</code>, <code>SHUTDOWN</code>, <code>PAUSE</code>/<code>CONTINUE</code> and <code>INTERROGATE</code> (<code>sc.exe interrogate nfrp-server</code>); <code>PARAMCHANGE</code> is acknowledged without reloading the config.</p>
+
+<h2>Pause and continue: what actually stops</h2>
+<p>Pause is defined per service and is <strong>not</strong> a global freeze. The server and the client behave differently:</p>
+<div class="table-wrap">
+<table>
+<thead><tr><th></th><th><code>nfrp-server service pause</code></th><th><code>nfrp-client service pause</code></th></tr></thead>
+<tbody>
+<tr><td><strong>Existing tunnels</strong></td><td>Keep forwarding; established control/work connections, QUIC/KCP sessions and relay tasks are not interrupted.</td><td>The control session is aborted, but detached work-connection relays and already-open visitor connections keep running until they close. The paused session's P2P tunnel-manager cache is cleared; in-flight P2P tasks are not aborted.</td></tr>
+<tr><td><strong>New main-protocol connections</strong></td><td>Wait: the TCP main-port accept loop and the QUIC and KCP listeners are gated, so new logins and (with <code>tcpMux = false</code>) new TCP work connections are dispatched only after <code>continue</code>. A connection that just completed its TCP handshake or reached the listener is held and dispatched after resume.</td><td>New visitor connections wait for the next control session. No new control session or work connections are opened until <code>continue</code>.</td></tr>
+<tr><td><strong>Other listeners</strong></td><td>Standalone vhost HTTP/HTTPS, dashboard/metrics, SSH gateway and P2P/VNet listeners keep accepting.</td><td>Visitor listeners stay bound; new local connections wait for <code>continue</code>.</td></tr>
+<tr><td><strong>Continue</strong></td><td>Re-opens the main-port accept gate.</td><td>Clears pause and reconnects immediately, skipping remaining reconnect backoff.</td></tr>
+<tr><td><strong>During pause</strong></td><td><code>stop</code> / shutdown still works.</td><td><code>stop</code> / shutdown still works; existing relays continue; no reconnect attempts or backoff are consumed.</td></tr>
+</tbody>
+</table>
+</div>
+<p>So a paused server is still serving standalone vhosts and other listeners outside the main protocol entries — use <code>service stop</code> when you need it fully quiet. With the default <code>tcpMux = true</code>, new work streams are multiplexed over the existing control connection and are therefore not delayed by the main-port gate. On the client, pause is not a traffic stop for relays that are already open: they can keep running until their connections close, while new visitor connections wait for the next session. <code>service pause</code> returns after the SCM reports <code>PAUSED</code>; <code>sc.exe query</code> shows <code>STATE : 7 PAUSED</code>, and <code>service status</code> prints the lowercase state token (for example <code>服务「nfrp-server」状态：paused</code>).</p>
+<p><strong>Client startup retries.</strong> A client service that starts before the network is ready does not exit on connect failures: network, proxy or KCP-not-ready failures on the first login retry with 1, 2, 4, 8, 10, 10, … seconds of backoff (capped at 10 s). An explicit server login rejection still exits when <code>loginFailExit = true</code> (the default); with <code>loginFailExit = false</code> it keeps retrying. A no-op reload no longer resets the remaining backoff.</p>
+
+<h2>Service account and permissions</h2>
+<p>The service runs as <code>NT AUTHORITY\\NETWORK SERVICE</code> (SCM account <code>NT AUTHORITY\\NetworkService</code>, SID <code>S-1-5-20</code>). It has its own profile (<code>C:\\Windows\\ServiceProfiles\\NetworkService</code>), not yours, and does not share your user certificate store.</p>
+
+<p><strong>Keep the executable and its directory administrator-controlled.</strong> <code>install</code> grants NETWORK SERVICE read/execute on the executable but does not check who can write it. A local non-admin user who can replace it gets code execution as NETWORK SERVICE. Put the binary in an administrator-controlled directory (for example <code>C:\\Program Files\\NFrp</code>, or a <code>C:\\ProgramData\\nfrp</code> directory with restricted write access), and keep the config, certificates/keys, <code>tokenSource</code> inputs, includes and plugin data non-writable by other local users — <code>tokenSource</code> commands and plugins run as NETWORK SERVICE.</p>
+
+<p>After the administrator check (a non-elevated install fails before touching any ACL), <code>install</code> only reads the DACLs (inherited ACEs included) of the config file, the executable and every ancestor directory of both, including the executable's symlink target. If it finds a deny ACE that overlaps the access NETWORK SERVICE needs — the account itself, or Everyone, Authenticated Users, Users or SERVICE — or an unreadable ACL or an unsupported ACE type, it cancels with the path, SID and access mask, plus instructions for fixing the ACL by hand: remove or adjust the listed DENY ACE — an inherited DENY must be changed at its source ancestor, while an explicit ACE can be removed with <code>icacls &lt;path&gt; /remove:d "&lt;SID&gt;"</code>. Nothing is modified in that case. Otherwise it adds only safe allow ACEs for NETWORK SERVICE: read (<code>R</code>) on the config file and read/execute (<code>RX</code>) on the executable, only when NETWORK SERVICE itself does not already have a covering allow ACE, then re-reads the DACL to verify. It does <strong>not</strong> change ancestor directory ACLs or inheritance, does not remove deny ACEs, and grants no write access.</p>
+
+<p>Traversal of ancestor directories relies on NETWORK SERVICE's default <em>Bypass traverse checking</em> privilege (it allows traversal, not listing); if local policy removed that privilege, install cannot fix it. An unsupported ACE type (for example a conditional/callback ACE) cancels the install conservatively. Integrity labels are not evaluated and EFS encryption is not checked, so access can still fail at runtime in those cases. If the install fails after the allow ACEs were added (for example <code>CreateService</code> fails), the new allow ACEs remain; they are safe and idempotent.</p>
+
+<p>Other files referenced by the config are not touched. TLS certificates, keys and CA files, <code>tokenSource</code> inputs, includes, custom error pages and plugin data must already be readable by NETWORK SERVICE or get read access from you. Likewise, logging and persistence paths need explicit write access. Grant <code>(M)</code> only where the service writes:</p>
+
+<ul>
+<li><code>[log] to</code> (a file path such as <code>C:/ProgramData/nfrp/logs/frps.log</code>) and its directory. Without it, output goes to stdout — a service has no console, so those lines are lost. The service does not automatically write to the Windows event log.</li>
+<li><code>[audit] path</code> on the server, if enabled.</li>
+<li><code>[store] path</code> on the client (and its directory), if dynamic proxies/visitors are persisted.</li>
+<li>Any other configured output path (for example a plugin's state directory).</li>
+</ul>
+
+<pre><code># Config and certs: read + execute only, inherited by later files.
+icacls "C:\\ProgramData\\nfrp" /grant "*S-1-5-20:(OI)(CI)(RX)"
+
+# The config file itself is read-granted by the installer; other read-only
+# inputs (TLS cert/key/CA, tokenSource, includes, custom pages) are your job:
+icacls "C:\\ProgramData\\nfrp\\certs" /grant "*S-1-5-20:(OI)(CI)(RX)"
+
+# Logs (and audit): writable directory only where needed.
+New-Item -ItemType Directory -Force C:\\ProgramData\\nfrp\\logs | Out-Null
+icacls "C:\\ProgramData\\nfrp\\logs" /grant "*S-1-5-20:(OI)(CI)(M)"
+
+# Only if the client uses [store].
+New-Item -ItemType Directory -Force C:\\ProgramData\\nfrp\\store | Out-Null
+icacls "C:\\ProgramData\\nfrp\\store" /grant "*S-1-5-20:(OI)(CI)(M)"</code></pre>
+
+<p><code>*S-1-5-20</code> is the well-known SID of the Network Service account, so these <code>icacls</code> examples work on localized Windows too. <code>(OI)(CI)</code> makes the ACE inherit to files and subdirectories; <code>(RX)</code> is read/execute and <code>(M)</code> modify. Prefer an explicit directory under <code>C:\\ProgramData</code> over the default <code>ProgramData</code> ACL (which does not make files writable by NETWORK SERVICE) or a path in <code>C:\\Users\\&lt;you&gt;</code>. A config placed under a user profile works via bypass-traverse, but a deny ACE that blocks the needed access on the profile or any ancestor makes install cancel. Replacing a config file by deleting and recreating it can drop its explicit ACE; run <code>service uninstall</code> and then <code>service install</code> (install rejects an existing service before touching ACLs), or grant read / keep the directory's inheritable read ACE. A group or inherited deny ACE that overlaps the needed access makes install cancel; it is not removed automatically. EFS encryption is not checked — inspect with <code>icacls &lt;path&gt;</code> if the service reports access denied.</p>
+
+<h3>Network and HTTP.sys</h3>
+<ul>
+<li><strong>Windows Firewall</strong> cannot show an "allow access" prompt to a service. Create inbound rules for the server's public ports (and any remote admin port) yourself; a client that only dials out normally needs none.</li>
+<li><strong><code>[httpSys]</code> is on by default on Windows.</strong> Wildcard <code>+</code> prefixes need a URL ACL for the non-admin Network Service account; otherwise HTTP.sys logs a warning and falls back to the raw listener where one exists. Grant it as administrator before starting the service: <code>netsh http add urlacl url=http://+:80/ user="NT AUTHORITY\\NETWORK SERVICE"</code> (on non-English Windows use the localized account name). HTTPS prefixes also need the machine-wide certificate binding in <code>LocalMachine\\My</code>.</li>
+<li><strong>Windows VirtualNet</strong> creates a Wintun adapter, which requires administrator rights that the default NETWORK SERVICE account does not have. Set it up separately with elevation, or change the service account, if you rely on it.</li>
+</ul>
+
+<h2>Uninstall, reinstall and upgrades</h2>
+<ul>
+<li><code>install</code> fails if a service with that name exists. Remove it first (<code>service stop</code>, then <code>service uninstall</code>) or pick another <code>--name</code>.</li>
+<li>To upgrade, stop the service and replace the executable. If the executable or config moved, reinstall so the recorded paths are updated.</li>
+<li><code>uninstall</code> removes only the registration — not config, logs, certificates or the executable — and leaves the allow ACEs added at install time on the config and executable in place. It requests stop from a running service and polls for up to 30 s for STOPPED, deletes the registration, and waits up to 5 s for it to disappear; if another handle is still open, it returns success after that wait and the service can remain marked for deletion until the handles close.</li>
+<li>If another handle is open (Services console, <code>sc.exe</code> window), Windows can keep a deleted service <strong>marked for deletion</strong>. A same-name reinstall then fails with <code>ERROR_SERVICE_MARKED_FOR_DELETE</code> (1072). Close those windows and retry; reboot if it persists.</li>
+<li>SCM identifies a service only by name: <code>uninstall --name X</code> stops and deletes whatever is registered under <code>X</code>; it does not verify which binary installed it. Use a unique name, and check <code>sc.exe qc X</code> first if unsure.</li>
+<li>Editing the config file is not an SCM event: use the binary's own hot reload where enabled (for example <code>nfrp-client reload</code> or the dashboard), or <code>service stop</code> followed by <code>service start</code>. SCM's <code>PARAMCHANGE</code> control is acknowledged only; changing the registered config path requires uninstall + install.</li>
+</ul>
+
+<h2>Not a Linux-style service manager</h2>
+<p>There is no built-in installer on Linux or macOS, and <code>service</code> is not recognized there. On Linux, the repository ships example systemd units in <code>packaging/systemd/</code> that you install manually. On Windows, the SCM integration is built into the binaries — no wrapper, <code>nssm</code>, or third-party service manager is needed.</p>
 `;

@@ -124,6 +124,10 @@ pub mod stun;
 pub mod throttle;
 pub mod transport;
 pub mod util;
+// Windows 服务控制管理器（SCM）支持：安装/控制/以服务身份运行。
+// 只在 Windows 编译；Linux / macOS 既不编译该模块也不引入 windows-sys。
+#[cfg(windows)]
+pub mod windows_service;
 // VirtualNet 的配置类型（VirtualNetConfig / Subnet）始终编译：ClientConfig /
 // ServerConfig 永远带有 `virtualNet` / `[vnet]` 字段，裁剪构建也要能解析它们
 // 并在启动 / `--check` 时明确拒绝，而不是把配置静默丢掉。

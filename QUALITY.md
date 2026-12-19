@@ -13,20 +13,20 @@
 ```bash
 cargo fmt --all -- --check                 # 格式
 cargo clippy --workspace --all-targets -- -D warnings   # 静态检查，当前 0 告警
-cargo test --workspace                     # 2865 个测试通过
+cargo test --workspace                     # 2970 个测试通过
 ```
 
 三项全绿才算过。CI 上跑的是同一组命令，参数一致，不存在"本地过了 CI 不过"。
 
 ---
 
-## 二、测试分布（v0.7.11，Round 30 实测）
+## 二、测试分布（v0.7.11，Round 32 实测）
 
 `cargo test --workspace` 实测输出：
 
 | 目标 | 通过 | 忽略 |
 |---|---|---|
-| `nfrp-client` 单元测试 | 527 |  |
+| `nfrp-client` 单元测试 | 536 |  |
 | `nfrp-client` 开机自启端到端（真进程） | 2 |  |
 | `nfrp-client` 管理 API/资产/stop 契约 | 3 |  |
 | `nfrp-client` HTTP Upgrade 传输端到端 | 1 |  |
@@ -42,7 +42,9 @@ cargo test --workspace                     # 2865 个测试通过
 | `nfrp-client` Windows 调试栈溢出端到端 | 1 |  |
 | `nfrp-client` verify tokenSource/TokenSourceExec | 4 |  |
 | `nfrp-client` WebSocket→TLS 顺序官方互操作 | 2 |  |
-| `nfrp-common` 单元测试（lib） | 1095 | 5（3 Wintun 真机 + 2 手动微基准） |
+| `nfrp-client` Windows 服务 CLI | 18 |  |
+| `nfrp-client` 网络启动失败重试（真进程） | 9 |  |
+| `nfrp-common` 单元测试（lib） | 1110 | 5（3 Wintun 真机 + 2 手动微基准） |
 | `nfrp-common` strict CLI 配置校验 | 7 |  |
 | `nfrp-common` 整数型浮点配置 | 7 |  |
 | `nfrp-common` serverPort 越界/负值配置 | 3 |  |
@@ -69,8 +71,9 @@ cargo test --workspace                     # 2865 个测试通过
 | `nfrp-common` Round 25 流截断区回归 | 3 |  |
 | `nfrp-common` raw relay TLS tail flush | 2 |  |
 | `nfrp-common` VirtualNet IPv6 配置 | 7 |  |
-| `nfrp-server` 单元测试（lib） | 865 | 1（手动微基准） |
-| `nfrp-server` 单元测试（bin） | 48 |  |
+| `nfrp-common` Windows 服务/ACL 核心 | 26 |  |
+| `nfrp-server` 单元测试（lib） | 867 | 1（手动微基准） |
+| `nfrp-server` 单元测试（bin） | 55 |  |
 | `nfrp-server` Round 28 admin API 字段/时间/编码 | 1 |  |
 | `nfrp-server` CLI 退出码/持久参数 | 4 |  |
 | `nfrp-server` tokenSource 检查 | 3 |  |
@@ -93,9 +96,11 @@ cargo test --workspace                     # 2865 个测试通过
 | `nfrp-server` 优雅关闭在途连接 drain | 5 |  |
 | `nfrp-server` vhost absolute-form parity | 10 |  |
 | `nfrp-server` WebSocket→TLS 顺序 | 2 |  |
+| `nfrp-server` Windows 服务 CLI | 18 |  |
+| `nfrp-server` Windows 服务暂停门闩 | 1 |  |
 | 文档测试（common） | 2 | 5 |
 | 文档测试（server） | 0 | 5 |
-| **合计** | **2865** | **16**（Windows）/ **13**（Linux） |
+| **合计** | **2970** | **16**（Windows）/ **13**（Linux） |
 
 <!-- test-ignored: windows=16 linux=13 -->
 

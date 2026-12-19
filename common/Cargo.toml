@@ -103,6 +103,23 @@ io-uring = { workspace = true, optional = true }
 # 复用其已引入的 schannel 0.1.31，只读合并两个 ROOT 存储。版本与 Cargo.lock 对齐，
 # 不新增任何 crate；Unix / macOS 不走这条依赖。
 schannel = "=0.1.31"
+# Windows 服务（SCM）FFI（`windows_service` 模块）。版本与工作区已有 windows-sys
+# 0.61.2 对齐（server 的 HTTP.sys 已使用同一版本），不新增 crate。
+# * System_Services：OpenSCManagerW / CreateServiceW / ControlService /
+#   QueryServiceStatusEx / StartServiceCtrlDispatcherW / RegisterServiceCtrlHandlerExW
+# * Security + Security_Authorization + Storage_FileSystem：安装前只读检查
+#   config/exe/祖先目录 DACL（GetNamedSecurityInfoW / GetAce / ConvertSidToStringSidW）
+#   与所需权限位；不修改父目录、不改继承、不删 DENY。
+# * System_SystemServices：ACE 类型常量；System_Threading：CREATE_NO_WINDOW。
+windows-sys = { version = "=0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Services",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+] }
 
 [[example]]
 name = "io_uring_relay_bench"

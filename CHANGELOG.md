@@ -198,6 +198,28 @@
 
 ### Fixed
 
+- **Round 32（Windows 服务管理 / SCM + NETWORK SERVICE + 客户端网络重试）** ——
+  新增仅 Windows 编译的原生 SCM 接入（`nfrp-server` / `nfrp-client` 的
+  `service install|uninstall|start|stop|pause|continue|status|run`；非 Windows
+  不构建该模块/子命令）。`install` 必须显式给出 `--name` 与 `-c/--config`，
+  以 `NT AUTHORITY\NetworkService`（低权限、密码 NULL）运行；服务控制处理器
+  接受 STOP / SHUTDOWN / PAUSE / CONTINUE / INTERROGATE / PARAMCHANGE，
+  STOP/SHUTDOWN 接入既有优雅关闭路径（OS 关机宽限 4 秒、普通 stop 10 秒）。
+  安装前只读扫描配置/可执行文件及祖先 DACL：仅追加 `*S-1-5-20` 的 config `(R)`
+  与 exe `(RX)`；若存在阻断性/继承/组 DENY 或 ACL 不确定，**明确取消 install 且
+  不改任何 ACL**（不删 DENY、不改继承/父目录；预检 SCM 管理员权限在改 ACL 前）。
+  暂停语义：server 仅门闩主端口/QUIC/KCP accept（已有隧道继续）；client 断开
+  控制会话并等待 continue（已建立的游离 relay/visitor 连接继续到关闭）。
+  客户端网络原因首次登录失败保持进程并按 1/2/4/8/10s（上限 10s）重试；修复
+  no-op reload 重置退避计时的 bug（改用绝对 `retry_at`/`sleep_until`）；
+  `loginFailExit=true` 的显式服务端拒绝仍退出。新增/扩展测试 105 条
+  （common 服务/ACL 26、server/client 服务 CLI 各 18、server 暂停 1、client
+  网络重试 9，以及 common/client/server 单测增量），总计 2970；同时修复 DNS
+  mock 测试在 Windows 排除端口段下轮询临时端口偶发 10013 的 flake。
+  **环境限制**：本轮会话非管理员且未弹 UAC，真实 SCM install/start/stop/
+  pause/uninstall 的成功路径仅经静态审查+harness/非管理员失败路径验证，未实机
+  跑过提升后的完整生命周期。
+
 - **Round 31（终端消息不再夹 Markdown 记号 + HTTP.sys offload 成功通知）** ——
   运行期告警/错误原本把 README 风格的 `**粗体**`、反引号代码原样打到终端；
   现直接改消息字面量去掉记号（仍由 WARN/ERROR 级别着色），不再引入渲染器。

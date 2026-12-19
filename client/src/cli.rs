@@ -2,6 +2,8 @@
 //!
 //! 职责：声明 `nfrp-client` 的顶层参数、`verify` / `reload` / `status` / `stop`
 //! 子命令，以及官方 frpc 的 single-proxy 快捷命令、`nathole` 与 `completion`。
+//! Windows 构建另有 `service` 子命令（SCM 安装 / 启停 / 暂停 / 状态 / 服务态
+//! 运行；参数类型在 `service_cli` 模块，仅 Windows 编译）。
 //! 只做解析、参数到配置 JSON 的纯转换与补全脚本生成，不含任何网络/业务逻辑。
 //! 并发/所有权契约：纯数据，`main` 解析后按值持有；没有任务、通道、原子计数。
 //! 不变量：字段名与 clap 注解（尤其 `-v/--frp-version` 只输出裸版本号）是面板 /
@@ -18,7 +20,9 @@ use serde_json::{json, Map, Value};
 /// -c ""` 打印 not specified 并 rc0；`frpc -c ""` 会在 `os.ReadFile("")` 上失败
 /// （rc1）。clap 的 `PathBuf` 值解析器默认拒绝空串，这里允许，由调用方按官方
 /// 语义处理。
-fn parse_config_path_allow_empty(s: &str) -> std::result::Result<std::path::PathBuf, String> {
+pub(crate) fn parse_config_path_allow_empty(
+    s: &str,
+) -> std::result::Result<std::path::PathBuf, String> {
     Ok(std::path::PathBuf::from(s))
 }
 
@@ -34,6 +38,7 @@ pub(crate) struct Cli {
     pub(crate) pkg_version: bool,
 
     /// 子命令：`verify` / `status` / `reload` / `stop` / single-proxy / `nathole` / `completion`
+    /// （Windows 构建另有 `service`：SCM 服务管理）
     ///
     /// **不写子命令时行为与以前完全一致**（读配置、跑隧道）—— 只是多了一层
     /// 可选的分支，老脚本、启动器拉的 `nfrp-client -c xxx.toml` 不受影响。
@@ -262,6 +267,14 @@ pub(crate) enum Command {
 
     /// 用单个 XTCP 代理直接启动（官方 `frpc xtcp`；带 `visitor` 子命令）
     Xtcp(SecretProxyArgs),
+
+    /// Windows 服务（安装 / 卸载 / 启停 / 暂停 / 状态 / 服务主体运行）
+    ///
+    /// 仅 Windows 构建提供 `service` 子命令；其它平台的命令行面保持不变，
+    /// 不编译任何 SCM 代码。`service run` 由服务控制管理器（SCM）调用，
+    /// 一般不需要手动执行。
+    #[cfg(windows)]
+    Service(crate::service_cli::ServiceArgs),
 }
 
 impl Command {
@@ -1865,5 +1878,100 @@ mod tests {
             assert!(!config_dir_files(&nested).is_empty());
         }
         assert!(config_dir_files(&dir.join("definitely-missing")).is_empty());
+    }
+
+    // ---- Round 32：Windows 服务（SCM）命令行面 ----
+
+    /// Windows 构建：顶层帮助能看到 `service`；`service --help` 列出全部
+    /// 动作；`service install --help` 把 `--name` / `--config` 标为必填。
+    #[cfg(windows)]
+    #[test]
+    fn service_帮助列出全部动作与必填参数() {
+        let mut cmd = Cli::command();
+        let top = cmd.render_help().to_string();
+        assert!(top.contains("service"), "顶层帮助应包含 service：\n{top}");
+
+        let service = cmd.find_subcommand_mut("service").expect("service 子命令");
+        let help = service.render_help().to_string();
+        for action in [
+            "install",
+            "uninstall",
+            "start",
+            "stop",
+            "pause",
+            "continue",
+            "status",
+            "run",
+        ] {
+            assert!(
+                help.contains(action),
+                "service 帮助应列出 {action}：\n{help}"
+            );
+        }
+
+        let install = service
+            .find_subcommand_mut("install")
+            .expect("service install");
+        let help = install.render_help().to_string();
+        assert!(help.contains("--name <NAME>"), "{help}");
+        assert!(help.contains("--config <PATH>"), "{help}");
+        assert!(help.contains("--start-type <TYPE>"), "{help}");
+        assert!(help.contains("--display-name <TEXT>"), "{help}");
+        assert!(help.contains("--description <TEXT>"), "{help}");
+        assert!(
+            !help.contains("[default: nfrp-client]"),
+            "install 的 --name 必填、不能有默认值：\n{help}"
+        );
+        assert!(
+            help.contains("[default: auto]"),
+            "install 的 --start-type 默认 auto：\n{help}"
+        );
+
+        // 其它动作与 run 的 --name 可选且默认 nfrp-client（run 另有可选的 --config）。
+        for action in [
+            "uninstall",
+            "start",
+            "stop",
+            "pause",
+            "continue",
+            "status",
+            "run",
+        ] {
+            let sub = service
+                .find_subcommand_mut(action)
+                .unwrap_or_else(|| panic!("service {action}"));
+            let help = sub.render_help().to_string();
+            assert!(help.contains("--name <NAME>"), "{action}: {help}");
+            assert!(
+                help.contains("[default: nfrp-client]"),
+                "{action} 的 --name 应默认 nfrp-client：\n{help}"
+            );
+        }
+    }
+
+    /// Windows 构建：`service <action>` 解析成 `Command::Service`，不会被
+    /// 误当成 single-proxy；`service install` 缺必填参数是用法错误。
+    #[cfg(windows)]
+    #[test]
+    fn service_子命令解析且不是_single_proxy() {
+        let cli = Cli::try_parse_from(["nfrp-client", "service", "status"]).unwrap();
+        assert!(matches!(&cli.command, Some(Command::Service(_))));
+        assert!(!cli.command.as_ref().is_some_and(Command::is_single_proxy));
+
+        let cli = Cli::try_parse_from(["nfrp-client", "service", "install"]).unwrap_err();
+        assert!(
+            cli.to_string().contains("--name") || cli.to_string().contains("--config"),
+            "install 缺必填参数应报用法错误：{cli}"
+        );
+    }
+
+    /// 非 Windows 构建：`service` 子命令根本不存在（cfg 门控），命令行面与
+    /// Round 32 之前完全一致。
+    #[cfg(not(windows))]
+    #[test]
+    fn service_子命令在非_windows_不可用() {
+        let err = Cli::try_parse_from(["nfrp-client", "service", "status"])
+            .expect_err("非 Windows 不应有 service 子命令");
+        assert_eq!(err.kind(), clap::error::ErrorKind::InvalidSubcommand);
     }
 }

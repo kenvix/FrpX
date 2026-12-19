@@ -1127,7 +1127,7 @@ PAGES['changes'] = `
 <div class="stats">
 <div class="stat"><div class="stat-value">17</div><div class="stat-label">Audit rounds</div></div>
 <div class="stat"><div class="stat-value">140+</div><div class="stat-label">Fixes</div></div>
-<div class="stat"><div class="stat-value">2865</div><div class="stat-label">Tests</div></div>
+<div class="stat"><div class="stat-value">2970</div><div class="stat-label">Tests</div></div>
 <div class="stat"><div class="stat-value">0</div><div class="stat-label">Open high severity</div></div>
 </div>
 

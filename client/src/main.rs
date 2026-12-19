@@ -5,6 +5,10 @@
 //! 其中 http / https 在客户端侧与 tcp 无差别（服务端已经把 HTTP 语义处理完了，
 //! 客户端只负责把裸字节转给内网服务）；stcp / xtcp 还额外支持 `[[visitors]]`
 //! （作为接入方）。
+//!
+//! Windows 构建另有 `service` 子命令（`service_cli` 模块）：经 SCM 安装 /
+//! 启停 / 暂停服务；`service run` 由 SCM 拉起，切换配置目录后走同一条
+//! `run_normal` 启动路径。
 
 mod health;
 mod nlink;
@@ -29,6 +33,8 @@ mod cli;
 mod commands;
 mod dial;
 mod link;
+#[cfg(windows)]
+mod service_cli;
 mod session;
 mod work_conn;
 
@@ -95,6 +101,27 @@ async fn main() -> Result<()> {
         println!("{}", nfrp_common::frp::FRP_WIRE_VERSION);
         return Ok(());
     }
+
+    // Windows 服务子命令（`nfrp-client service ...`，仅 Windows 构建存在）：
+    // * install / uninstall / start / stop / pause / continue / status 是一次性
+    //   管理动作，直接调用 SCM，不加载客户端配置、不启动任何网络任务；
+    // * `service run` 由 SCM 按安装时写入的 ImagePath 拉起：解析并切换工作
+    //   目录后，经核心 `run_service` 回到下面的 [`run_normal`]。
+    #[cfg(windows)]
+    if matches!(&cli.command, Some(Command::Service(_))) {
+        return service_cli::run(cli).await;
+    }
+
+    run_normal(cli).await
+}
+
+/// 普通客户端启动路径（无子命令 / verify / reload / status / stop /
+/// completion / nathole / single-proxy）。
+///
+/// 这里就是 Round 32 之前 `main` 的完整函数体；`service run` 在把工作目录
+/// 切到配置文件所在目录、把 `cli.config` 设成绝对路径并清掉 `service`
+/// 子命令后，也走同一条路径（与 `nfrp-client -c <abs cfg>` 完全一致）。
+async fn run_normal(cli: Cli) -> Result<()> {
     // 子命令：管理类 / 补全 / nathole 处理完直接退出；single-proxy 命令继续走
     // 下面的"构造配置并启动"路径。
     if let Some(cmd) = &cli.command {
@@ -655,6 +682,15 @@ async fn main() -> Result<()> {
     let previous_run_id = Arc::new(std::sync::Mutex::new(None));
 
     'reconnect: loop {
+        // Windows 服务在上一轮会话/退避期间被暂停：不先建控制会话，直接等
+        // continue（或退出信号），恢复后立即连接。
+        if service_paused() {
+            info!("Windows 服务处于暂停状态，等待 continue…");
+            if wait_while_paused_or_exit(&mut shutdown, &mut stop_rx).await {
+                return Ok(());
+            }
+            info!("Windows 服务已继续，立即连接");
+        }
         let deps = SessionDeps {
             cfg: cfg.clone(),
             session_tx: session_tx.clone(),
@@ -685,6 +721,25 @@ async fn main() -> Result<()> {
         let joined = loop {
             tokio::select! {
                 joined = &mut session => break joined,
+                // Windows 服务被 `service pause` 暂停：断开当前控制会话，停在
+                // 暂停等待里（不重连、不消耗退避），continue 后立即重连。
+                // 普通启动 / 非 Windows 下这个 future 永远挂起，不改变行为。
+                // 注意：abort 只取消 run_session future；它 spawn 出去的
+                // work_conn 中继与已建立的 visitor 连接是独立任务，会继续
+                // 转发到对端关闭（详见 service_cli 模块的暂停语义说明）。
+                _ = wait_until_service_paused() => {
+                    if !session.is_finished() {
+                        session.abort();
+                        let _ = session.await;
+                    }
+                    let _ = session_tx.send(None);
+                    info!("Windows 服务已暂停：已断开控制会话，等待 continue…");
+                    if wait_while_paused_or_exit(&mut shutdown, &mut stop_rx).await {
+                        return Ok(());
+                    }
+                    info!("Windows 服务已继续，立即重新连接");
+                    continue 'reconnect;
+                }
                 Some(req) = reload_rx.recv() => {
                     let disposition = apply_reload_request(
                         req,
@@ -800,9 +855,21 @@ async fn main() -> Result<()> {
         info!("{} 秒后重连…", retry_delay.as_secs());
         // 退避期间仍响应 reload：代理集合变化时立即重连（不白等退避）；
         // 仅 visitor 变化 / 无变化则继续等完这次退避。
+        // 用绝对时刻而不是每轮重建 sleep：无变化的 reload 不能把整段退避
+        // 重新计时（否则连续 reload 可以把重连无限往后推）。
+        let retry_at = tokio::time::Instant::now() + retry_delay;
         loop {
             tokio::select! {
-                _ = tokio::time::sleep(retry_delay) => break,
+                _ = tokio::time::sleep_until(retry_at) => break,
+                // 退避期间被暂停：暂停等待，continue 后跳过剩余退避立即重连。
+                _ = wait_until_service_paused() => {
+                    info!("Windows 服务已暂停：暂停重连，等待 continue…");
+                    if wait_while_paused_or_exit(&mut shutdown, &mut stop_rx).await {
+                        return Ok(());
+                    }
+                    info!("Windows 服务已继续，跳过重连退避立即连接");
+                    continue 'reconnect;
+                }
                 Some(req) = reload_rx.recv() => {
                     let disposition = apply_reload_request(
                         req,
@@ -1146,6 +1213,64 @@ async fn wait_stop(rx: &mut Option<tokio::sync::watch::Receiver<bool>>) {
             let _ = r.changed().await;
         }
         None => std::future::pending::<()>().await,
+    }
+}
+
+/// 当前 Windows 服务是否处于暂停态（非 Windows / 普通启动恒为 false）。
+fn service_paused() -> bool {
+    #[cfg(windows)]
+    {
+        service_cli::is_service_paused()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// 等待 Windows 服务进入暂停态；普通启动 / 非 Windows 永不完成。
+async fn wait_until_service_paused() {
+    #[cfg(windows)]
+    {
+        service_cli::wait_until_paused().await;
+    }
+    #[cfg(not(windows))]
+    {
+        std::future::pending::<()>().await;
+    }
+}
+
+/// 等待 Windows 服务从暂停恢复；未暂停 / 非 Windows 立即返回。
+async fn wait_for_service_resume() {
+    #[cfg(windows)]
+    {
+        service_cli::wait_until_resumed().await;
+    }
+}
+
+/// 停在服务暂停等待里：`continue` 返回 false（调用方应立即重连），
+/// 退出信号（Ctrl+C / Ctrl+Break / 管理面 `stop`）返回 true。
+///
+/// SCM 的 STOP / SHUTDOWN 由核心 `run_service` 负责（取消运行 future 并
+/// 报告 SERVICE_STOPPED），所以即使主循环正停在这里也不会卡住进程退出。
+async fn wait_while_paused_or_exit(
+    shutdown: &mut (impl std::future::Future<Output = ()> + Unpin),
+    stop_rx: &mut Option<tokio::sync::watch::Receiver<bool>>,
+) -> bool {
+    tokio::select! {
+        // 退出信号优先：STOP 与 CONTINUE 同时到达时不先重连。
+        biased;
+        _ = &mut *shutdown => {
+            info!("客户端已停止");
+            true
+        }
+        _ = wait_stop(stop_rx) => {
+            info!("收到 stop 命令（来自本地管理界面），客户端退出");
+            // 与主循环里的 stop 分支一致：给 HTTP 200 响应留 100ms 收尾。
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            true
+        }
+        _ = wait_for_service_resume() => false,
     }
 }
 
