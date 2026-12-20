@@ -1617,6 +1617,7 @@ fn hex_val(b: u8) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::{IpAddr, Ipv4Addr};
 
     #[test]
     fn url_解析各种形态() {
@@ -1862,11 +1863,12 @@ mod tests {
     // ------------------------------------------------------------------
 
     /// 最小 UDP DNS 应答器：A 查询返回 `a_records`，AAAA 返回空。
-    async fn spawn_mock_dns_a(a_records: &'static [&'static str]) -> SocketAddr {
+    async fn spawn_mock_dns_a(a_records: &[Ipv4Addr]) -> SocketAddr {
         use tokio::net::UdpSocket;
 
         let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let addr = sock.local_addr().unwrap();
+        let a_records = a_records.to_vec();
         tokio::spawn(async move {
             let mut buf = vec![0u8; 4096];
             loop {
@@ -1887,10 +1889,7 @@ mod tests {
                 let qtype = u16::from_be_bytes([query[pos + 1], query[pos + 2]]);
                 let question = &query[12..pos + 5];
                 let records: Vec<Vec<u8>> = if qtype == 1 {
-                    a_records
-                        .iter()
-                        .map(|s| s.parse::<std::net::Ipv4Addr>().unwrap().octets().to_vec())
-                        .collect()
+                    a_records.iter().map(|ip| ip.octets().to_vec()).collect()
                 } else {
                     Vec::new()
                 };
@@ -1916,12 +1915,31 @@ mod tests {
         addr
     }
 
-    /// 在 `127.0.0.2:port` 上造一个**真黑洞** TCP 监听：`listen(0)` 的
-    /// accept 队列被一条不 accept 的填充连接占满，之后的新 SYN 在 Windows /
-    /// Linux 上都会挂到超时（而不是立刻 RST）。
-    async fn blackhole_listener(port: u16) -> (tokio::net::TcpListener, TcpStream) {
+    /// 选一个本机可绑定的黑洞 IPv4 地址。Linux/Windows 用回环别名
+    /// 127.0.0.2；macOS 默认 lo0 只有 127.0.0.1，退回出站网卡的本机地址。
+    async fn blackhole_ipv4() -> Option<Ipv4Addr> {
+        let alias = Ipv4Addr::new(127, 0, 0, 2);
+        if tokio::net::TcpListener::bind((alias, 0)).await.is_ok() {
+            return Some(alias);
+        }
+        let probe = tokio::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
+            .await
+            .ok()?;
+        probe
+            .connect((Ipv4Addr::new(192, 0, 2, 1), 80))
+            .await
+            .ok()?;
+        match probe.local_addr().ok()?.ip() {
+            IpAddr::V4(ip) if !ip.is_loopback() && !ip.is_unspecified() => Some(ip),
+            _ => None,
+        }
+    }
+
+    /// 在 `ip:port` 上造一个**真黑洞** TCP 监听：`listen(0)` 的 accept 队列
+    /// 被一条不 accept 的填充连接占满，之后的新 SYN 会挂到超时而非立刻 RST。
+    async fn blackhole_listener(ip: Ipv4Addr, port: u16) -> (tokio::net::TcpListener, TcpStream) {
         let sock = tokio::net::TcpSocket::new_v4().unwrap();
-        sock.bind(SocketAddr::from(([127, 0, 0, 2], port))).unwrap();
+        sock.bind(SocketAddr::new(IpAddr::V4(ip), port)).unwrap();
         let listener = sock.listen(0).unwrap();
         let filler = TcpStream::connect(listener.local_addr().unwrap())
             .await
@@ -1936,10 +1954,14 @@ mod tests {
     /// 现在 250ms 错峰后必须连上第二个地址并拿到 HTTP 响应。
     #[tokio::test]
     async fn blackhole_first_address_falls_back_to_live_second() {
+        let Some(blocked_ip) = blackhole_ipv4().await else {
+            eprintln!("skip: 本机没有可用于黑洞监听的非回环 IPv4 地址");
+            return;
+        };
         let live_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = live_listener.local_addr().unwrap().port();
-        let (bh_listener, _filler) = blackhole_listener(port).await;
-        let dns = spawn_mock_dns_a(&["127.0.0.2", "127.0.0.1"]).await;
+        let (bh_listener, _filler) = blackhole_listener(blocked_ip, port).await;
+        let dns = spawn_mock_dns_a(&[blocked_ip, Ipv4Addr::LOCALHOST]).await;
 
         let server = tokio::spawn(async move {
             let (mut s, _) = live_listener.accept().await.unwrap();
@@ -2299,7 +2321,7 @@ mod tests {
             buf
         });
 
-        let dns = spawn_mock_dns_a(&["127.0.0.1"]).await;
+        let dns = spawn_mock_dns_a(&[Ipv4Addr::LOCALHOST]).await;
         let opts = Options {
             dns_server: dns.to_string(),
             timeout_secs: 5,
