@@ -73,19 +73,21 @@ class PublisherTests(TestCase):
         self.assertEqual(self.creates, 0)
 
     @patch.dict("os.environ", MIPS_ONLY="true", GITHUB_SHA="fix")
-    @patch.object(Path, "stat", return_value=Path("Cargo.toml").stat())
-    def test_mips_supplement(self, _stat):
-        files = [Path("frpx-linux-mipsle.tar.gz"), Path("frpx_1.1.0_mipsel_24kc.ipk")]
-        with self.assertRaises(RuntimeError):
+    def test_mips_supplement(self):
+        with tempfile.TemporaryDirectory() as td:
+            files = [Path(td) / name for name in ("frpx-linux-mipsle.tar.gz", "frpx_1.1.0_mipsel_24kc.ipk")]
+            for f in files:
+                f.write_bytes(b"release")
+            with self.assertRaises(RuntimeError):
+                release.publish(self.tag, files)
+            self.assets = []
+            with self.assertRaises(ValueError):
+                release.publish(self.tag, [Path(td) / "frpx-android.zip"])
             release.publish(self.tag, files)
-        self.assets = []
-        with self.assertRaises(ValueError):
-            release.publish(self.tag, [Path("frpx-android.zip")])
-        release.publish(self.tag, files)
-        release.publish(self.tag, files)
-        self.assertEqual(self.creates, 0)
-        self.assertEqual(self.uploads, list(map(str, files)))
-        self.assertEqual(self.body.count("https://github.com/example/FrpX/tree/fix"), 1)
+            release.publish(self.tag, files)
+            self.assertEqual(self.creates, 0)
+            self.assertEqual(self.uploads, list(map(str, files)))
+            self.assertEqual(self.body.count("https://github.com/example/FrpX/tree/fix"), 1)
 
     def test_missing_file(self):
         with self.assertRaises(ValueError):
@@ -117,20 +119,22 @@ class PublisherTests(TestCase):
         self.assertFalse(self.clobbered)
 
     @patch.dict("os.environ", MIPS_ONLY="true", GITHUB_SHA="fix")
-    @patch.object(Path, "stat", return_value=Path("Cargo.toml").stat())
-    def test_mips_supplement_accepts_profile_variants(self, _stat):
+    def test_mips_supplement_accepts_profile_variants(self):
         self.assets = []
-        for arch in ("mipsel_24kc", "mips_24kc"):
-            for variant in ("performance", "min-size", "min-size-oz"):
-                platform = "linux-mipsle" if arch.startswith("mipsel") else "linux-mips"
-                files = [
-                    Path(f"frpx-{variant}-{platform}.tar.gz"),
-                    Path(f"frpx-{variant}_1.4.0_{arch}.ipk"),
-                ]
-                release.publish("v1.4.0", files)
-        self.assertEqual(self.creates, 0)
-        with self.assertRaises(ValueError):
-            release.publish("v1.4.0", [Path("frpx-min-size-oz-linux-arm64.tar.gz")])
+        with tempfile.TemporaryDirectory() as td:
+            def make(*names):
+                files = [Path(td) / name for name in names]
+                for f in files:
+                    f.write_bytes(b"release")
+                return files
+            for arch in ("mipsel_24kc", "mips_24kc"):
+                for variant in ("performance", "min-size", "min-size-oz"):
+                    platform = "linux-mipsle" if arch.startswith("mipsel") else "linux-mips"
+                    files = make(f"frpx-{variant}-{platform}.tar.gz", f"frpx-{variant}_1.4.0_{arch}.ipk")
+                    release.publish("v1.4.0", files)
+            self.assertEqual(self.creates, 0)
+            with self.assertRaises(ValueError):
+                release.publish("v1.4.0", make("frpx-min-size-oz-linux-arm64.tar.gz"))
 
     @patch.dict("os.environ", GITHUB_SHA="other")
     def test_wrong_source(self):
