@@ -41,7 +41,8 @@
       "gate-vnet-address-zero": "virtualNet.serverPort 是 FrpX 私有扩展（官方 v0.72.1 VirtualNetConfig 只有 address），官方 verify 报 unknown field；FrpX 认识并接受，serverPort=0 按默认 7003 处理（testdata / config tests 锁定）。属于有意差异。",
       "gate-vnet-autoassign": "virtualNet.autoAssign 是 FrpX 私有扩展（官方只有 address），官方 verify 报 unknown field；FrpX 认识并接受。属于有意差异。",
       "gate-vnet-autoassign-no-gate": "同 gate-vnet-autoassign：官方把 autoAssign 当 unknown field 拒绝（unknown-field），FrpX 认识该扩展、因未开 featureGates.VirtualNet 报门控错误（other）；两边都拒绝，仅原因/分类不同。属于有意差异。",
-      "srv-web-wildcard-no-creds": "FrpX 安全加固：webServer 绑 0.0.0.0 且未配完整 dashboard 凭据（或 allow_insecure_dashboard）时拒绝启动；官方 frps verify 只查语法并接受。该探针已与 metrics/web 同端口检查拆开；同端口的 srv-metrics-web-wildcard-loopback 在补上完整凭据后两边都应接受（Windows 上 0.0.0.0 与 127.0.0.1 同端口允许共存）。属于有意差异。"
+      "srv-web-wildcard-no-creds": "FrpX 安全加固：webServer 绑 0.0.0.0 且未配完整 dashboard 凭据（或 allow_insecure_dashboard）时拒绝启动；官方 frps verify 只查语法并接受。该探针已与 metrics/web 同端口检查拆开；同端口的 srv-metrics-web-wildcard-loopback 在补上完整凭据后，Windows/WSL1/macOS/BSD 上两边都接受；原生 Linux/WSL2 的 FrpX 预检差异见其独立条目。属于有意差异。",
+      "srv-metrics-web-wildcard-loopback": "FrpX 的 --check 做真实可绑定预检：webServer 通配 0.0.0.0:7500 与 metricsServer 具体 127.0.0.1:7500 同端口，在原生 Linux/WSL2 上两个活 TCP 监听即使带 SO_REUSEADDR 仍会 EADDRINUSE，因此 FrpX 提前拒绝；官方 frps verify 只做语法校验而接受。Windows/WSL1/macOS/BSD 的 TCP 允许通配与具体地址同端口共存，FrpX 在这些平台同样接受。属于按操作系统 socket 语义有意区分的预检差异，不是遗漏或误解析。"
     }
   }
 }
