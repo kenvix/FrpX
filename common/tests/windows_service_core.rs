@@ -972,6 +972,15 @@ fn acl_helper_only_adds_network_service_read_and_execute() {
 
     let after_cfg = acl_entries(&cfg);
     let after_exe = acl_entries(&exe);
+    // 某些 runner 的临时目录 DACL 在首次 icacls /grant 时会把继承 ACE 物化
+    // 为 `(I)` 行；只比较显式 ACE，继承项另由下面的保留断言覆盖。
+    let explicit = |entries: &[String]| -> Vec<String> {
+        entries
+            .iter()
+            .filter(|entry| !entry.contains("(I)"))
+            .cloned()
+            .collect()
+    };
 
     // 只新增一条 NetworkService ACE：config (R)、exe (RX)。
     let cfg_ns = network_service_entries(&after_cfg);
@@ -987,13 +996,13 @@ fn acl_helper_only_adds_network_service_read_and_execute() {
         "exe 应只新增 NETWORK SERVICE:(RX)：{after_exe:#?}"
     );
     assert_eq!(
-        after_cfg.len(),
-        before_cfg.len() + 1,
+        explicit(&after_cfg).len(),
+        explicit(&before_cfg).len() + 1,
         "config 应恰好新增一个 ACE：{before_cfg:#?} -> {after_cfg:#?}"
     );
     assert_eq!(
-        after_exe.len(),
-        before_exe.len() + 1,
+        explicit(&after_exe).len(),
+        explicit(&before_exe).len() + 1,
         "exe 应恰好新增一个 ACE：{before_exe:#?} -> {after_exe:#?}"
     );
 
@@ -1286,6 +1295,13 @@ fn acl_helper_ignores_deny_that_does_not_overlap_required_access() {
     ensure_service_file_access(&spec).expect("不重叠的 DENY（只挡 DC）不应取消只读/只执行授权");
     let after_cfg = acl_entries(&cfg);
     let after_exe = acl_entries(&exe);
+    let explicit = |entries: &[String]| -> Vec<String> {
+        entries
+            .iter()
+            .filter(|entry| !entry.contains("(I)"))
+            .cloned()
+            .collect()
+    };
     let after_cfg_ns = network_service_entries(&after_cfg);
     let after_exe_ns = network_service_entries(&after_exe);
 
@@ -1317,11 +1333,11 @@ fn acl_helper_ignores_deny_that_does_not_overlap_required_access() {
         assert!(after_exe.contains(entry), "原 exe ACE 丢失：{entry}");
     }
     assert_eq!(
-        after_cfg.len(),
-        before_cfg.len() + 1,
+        explicit(&after_cfg).len(),
+        explicit(&before_cfg).len() + 1,
         "只应新增一个 config ACE，不能移除 DENY"
     );
-    assert_eq!(after_exe.len(), before_exe.len() + 1);
+    assert_eq!(explicit(&after_exe).len(), explicit(&before_exe).len() + 1);
 }
 
 #[test]
@@ -1389,6 +1405,8 @@ fn plan_service_file_access_lists_config_exe_and_ancestors_without_duplicates() 
     );
     let cfg_parent = plan.config_file.parent().unwrap().to_path_buf();
     let exe_parent = plan.executable.parent().unwrap().to_path_buf();
+    let canonical_config = std::fs::canonicalize(&plan.config_file).unwrap();
+    let canonical_exe = std::fs::canonicalize(&plan.executable).unwrap();
     assert!(
         plan.ancestor_dirs.contains(&cfg_parent),
         "祖先列表应包含 config 父目录：{:#?}",
@@ -1413,8 +1431,13 @@ fn plan_service_file_access_lists_config_exe_and_ancestors_without_duplicates() 
     sorted.dedup();
     assert_eq!(sorted.len(), plan.ancestor_dirs.len(), "祖先目录应去重");
     for ancestor in &plan.ancestor_dirs {
+        // Ancestor 可能来自 ImagePath 里的 8.3 短路径，而 plan.config_file /
+        // plan.executable 是长路径；按 canonicalize 后的路径判断祖先关系。
+        let canonical_ancestor =
+            std::fs::canonicalize(ancestor).unwrap_or_else(|_| ancestor.to_path_buf());
         assert!(
-            plan.config_file.starts_with(ancestor) || plan.executable.starts_with(ancestor),
+            canonical_config.starts_with(&canonical_ancestor)
+                || canonical_exe.starts_with(&canonical_ancestor),
             "{} 不是 config/exe 的祖先",
             ancestor.display()
         );
