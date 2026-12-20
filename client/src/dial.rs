@@ -1351,6 +1351,13 @@ mod tests {
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let proxy = listener.local_addr().unwrap();
+        // Linux/Windows 整个 127/8 可用；macOS 默认只配置 127.0.0.1，回环别名
+        // 可能绑定失败，此时退回本机回环地址仍能验证 proxyURL 不解析目标主机名。
+        let local_ip = if tokio::net::TcpListener::bind("127.0.0.2:0").await.is_ok() {
+            "127.0.0.2"
+        } else {
+            "127.0.0.1"
+        };
         let proxy_task = tokio::spawn(async move {
             let (mut s, _) = listener.accept().await.unwrap();
             let mut buf = Vec::new();
@@ -1644,7 +1651,7 @@ mod tests {
             server_addr: "proxy-only-target.invalid".into(),
             server_port: 7000,
             proxy_url: format!("http://127.0.0.1:{}", proxy.port()),
-            connect_server_local_ip: "127.0.0.2".into(),
+            connect_server_local_ip: local_ip.into(),
             dial_server_timeout: 20,
             tls_enable: false,
             ..Default::default()
@@ -1655,7 +1662,7 @@ mod tests {
             .expect("走代理时应成功（目标域名仅代理侧可解析）");
         assert_eq!(
             *seen_peer.lock().unwrap(),
-            Some(std::net::IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 2))),
+            Some(local_ip.parse::<std::net::IpAddr>().unwrap()),
             "connectServerLocalIP 必须绑定到连代理的 TCP 上（官方 WithLocalAddr 语义）"
         );
         let _proxy_stream = proxy_task.await.unwrap();

@@ -1676,12 +1676,29 @@ mod tests {
         (port, hits)
     }
 
-    /// 两个 DNS 地址（127.0.0.1 → 127.0.0.2）指向同一端口：首地址按
+    /// 选一个本机可绑定的第二 IPv4 地址。Linux/Windows 优先用回环别名
+    /// 127.0.0.2；macOS 默认只给 lo0 配 127.0.0.1，改用出站网卡的本机地址。
+    fn second_probe_ipv4() -> Option<Ipv4Addr> {
+        let alias = Ipv4Addr::new(127, 0, 0, 2);
+        if std::net::TcpListener::bind((alias, 0)).is_ok() {
+            return Some(alias);
+        }
+        let probe = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+        probe.connect((Ipv4Addr::new(192, 0, 2, 1), 80)).ok()?;
+        match probe.local_addr().ok()?.ip() {
+            std::net::IpAddr::V4(ip) if !ip.is_loopback() && !ip.is_unspecified() => Some(ip),
+            _ => None,
+        }
+    }
+
+    /// 两个 DNS 地址（127.0.0.1 → 本机第二地址）指向同一端口：首地址按
     /// `first_reply` 应答，第二地址固定回 200。返回 `(探测结果, 首地址命中数,
-    /// 第二地址命中数)`。
-    async fn probe_two_addresses(first_reply: Option<&'static str>) -> (bool, usize, usize) {
+    /// 第二地址命中数)`；平台没有第二个可绑定 IPv4 时返回 `None`。
+    async fn probe_two_addresses(
+        first_reply: Option<&'static str>,
+    ) -> Option<(bool, usize, usize)> {
+        let second_ip = second_probe_ipv4()?;
         let (port, first_hits) = spawn_http_probe_server(Ipv4Addr::LOCALHOST, 0, first_reply).await;
-        let second_ip = Ipv4Addr::new(127, 0, 0, 2);
         let (same_port, second_hits) = spawn_http_probe_server(
             second_ip,
             port,
@@ -1700,7 +1717,7 @@ mod tests {
         .await;
         let first = first_hits.load(std::sync::atomic::Ordering::SeqCst);
         let second = second_hits.load(std::sync::atomic::Ordering::SeqCst);
-        (ok, first, second)
+        Some((ok, first, second))
     }
 
     /// 回归（Round 12）：首地址 TCP 连上但返回非 2xx（500）时，必须把该地址
@@ -1709,14 +1726,18 @@ mod tests {
     /// 「连不上」时回退，连上之后拿到 500 就直接返回 false 了。
     #[tokio::test]
     async fn http_probe_falls_back_to_remaining_address_after_non_2xx() {
-        let (ok, first, second) =
-            probe_two_addresses(Some("HTTP/1.1 500 Internal Server Error\r\n\r\n")).await;
+        let Some((ok, first, second)) =
+            probe_two_addresses(Some("HTTP/1.1 500 Internal Server Error\r\n\r\n")).await
+        else {
+            eprintln!("skip: 本机没有第二个可绑定的 IPv4 地址");
+            return;
+        };
         assert!(
             ok,
             "首地址返回 500 后必须继续尝试剩余地址并接受第二地址的 200"
         );
         assert_eq!(first, 1, "必须先实际尝试 127.0.0.1");
-        assert_eq!(second, 1, "必须回退到 127.0.0.2");
+        assert_eq!(second, 1, "必须回退到第二地址");
     }
 
     /// 回归（Round 12）：首地址返回畸形状态行，或连上后不发任何字节就断开
@@ -1729,7 +1750,10 @@ mod tests {
             ("回响应前复位", None),
         ];
         for (label, reply) in cases {
-            let (ok, first, second) = probe_two_addresses(reply).await;
+            let Some((ok, first, second)) = probe_two_addresses(reply).await else {
+                eprintln!("skip: 本机没有第二个可绑定的 IPv4 地址");
+                return;
+            };
             assert!(ok, "{label} 后必须继续尝试剩余地址并接受第二地址的 200");
             assert_eq!(first, 1, "{label}: 必须先尝试首地址");
             assert_eq!(second, 1, "{label}: 必须回退到第二个地址");

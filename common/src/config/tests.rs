@@ -198,6 +198,46 @@ fn 脱敏不影响_serde_序列化() {
     );
 }
 
+/// 默认 Web/Metrics TLS 未配置时，序列化不能输出一张空的 `[...tls]` 表：
+/// 回读时空表会被识别为“用户显式写了 TLS 表”，缺少 certFile/keyFile 就报错。
+/// 这条锁住 fuzz `config_toml` 的“序列化 → 再解析”基线，也覆盖显式 TLS 仍保留。
+#[test]
+fn 默认_web_tls_序列化省略空表且可回读() {
+    let server = toml::to_string(&ServerConfig::default()).unwrap();
+    assert!(!server.contains("[webServer.tls]"), "{server}");
+    assert!(!server.contains("[metricsServer.tls]"), "{server}");
+    let server_back = parse_server_toml(&server).expect("默认服务端配置必须可回读");
+    assert!(!server_back.web_server.tls.present);
+    assert!(!server_back.metrics_server.tls.present);
+
+    let client = toml::to_string(&ClientConfig::default()).unwrap();
+    assert!(!client.contains("[webServer.tls]"), "{client}");
+    assert!(!client.contains("[metricsServer.tls]"), "{client}");
+    let client_back = parse_client_toml(&client).expect("默认客户端配置必须可回读");
+    assert!(!client_back.web_server.tls.present);
+    assert!(!client_back.metrics_server.tls.present);
+
+    for (raw, expected) in [
+        (
+            "[webServer.tls]\ncertFile = \"cert.pem\"\nkeyFile = \"key.pem\"\n",
+            true,
+        ),
+        ("[webServer.tls]\n", false),
+    ] {
+        let parsed = parse_server_toml(raw);
+        if expected {
+            let cfg = parsed.expect("成对证书应通过");
+            let encoded = toml::to_string(&cfg).unwrap();
+            let back = parse_server_toml(&encoded).expect("显式 TLS 配置序列化后仍可回读");
+            assert!(back.web_server.tls.present);
+            assert_eq!(back.web_server.tls.cert_file, "cert.pem");
+            assert_eq!(back.web_server.tls.key_file, "key.pem");
+        } else {
+            assert!(parsed.is_err(), "显式空 TLS 表仍应被校验拒绝");
+        }
+    }
+}
+
 // -----------------------------------------------------------------------
 // allowPorts（PortRange / parse_port_ranges / port_allowed）
 // -----------------------------------------------------------------------

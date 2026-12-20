@@ -175,12 +175,18 @@ class VariantAssetTests(TestCase):
                 release.validate_variant_assets(tag, version, files)
 
     def test_main_assets_mode_validates_before_publish(self):
-        with patch.dict(os.environ, RELEASE_TAG="v1.4.0"), patch.object(release, "publish") as publish:
-            release.main(["--assets", "frpx-performance-linux-arm64.tar.gz", "frpx-performance_1.4.0_aarch64_cortex-a53.ipk"])
+        with patch.dict(os.environ, RELEASE_TAG="v1.4.1"), patch.object(release, "publish") as publish:
+            release.main(["--assets", "frpx-performance-linux-arm64.tar.gz", "frpx-performance_1.4.1_aarch64_cortex-a53.ipk"])
         self.assertEqual(
             [f.name for f in publish.call_args.args[1]],
-            ["frpx-performance-linux-arm64.tar.gz", "frpx-performance_1.4.0_aarch64_cortex-a53.ipk"],
+            ["frpx-performance-linux-arm64.tar.gz", "frpx-performance_1.4.1_aarch64_cortex-a53.ipk"],
         )
+
+    def test_v141_notes_cover_ci_windows_icon_and_docker_hub(self):
+        notes = release.RELEASE_NOTES["v1.4.1"]
+        for needle in ("maxminddb", "RUSTSEC-2025-0132", "kenvix/frpx-server", "kenvix/frpx-client", ":latest", "Orbital Relay"):
+            self.assertIn(needle, notes)
+        self.assertNotIn("ghcr.io", notes)
 
 
 if __name__ == "__main__":

@@ -37,6 +37,17 @@ RELEASE_NOTES = {
         "FrpX 1.3.0 与本版之间的私有扩展标识不同，混用时相关增强能力可能回退，官方 frp 线协议兼容路径保留。\n\n"
         "本次发布移除旧品牌与历史个人署名/版权行，许可证仍为 Apache-2.0。"
     ),
+    "v1.4.1": (
+        "本次维护版本修复持续集成并改进 Windows 与容器交付。\n\n"
+        "### 修复\n"
+        "- 将 GeoIP 读取库升级到 `maxminddb 0.27.3`（修复 RUSTSEC-2025-0132），同步更新锁文件与供应链豁免。\n"
+        "- 修复 Web/Metrics TLS 默认配置序列化后产生空表、再次解析被误判为显式启用的问题，并加入往返回归测试。\n"
+        "- 修复 Windows 网卡名/8.3 短路径与 macOS 回环别名相关的单元测试假设，集成测试构建超时调整为 30 分钟。\n\n"
+        "### Windows 与容器\n"
+        "- Windows 构建的 `frpx-server.exe` 与 `frpx-client.exe` 现内嵌 Orbital Relay 多分辨率图标（16–256 px）与应用版本元数据。\n"
+        "- 容器镜像不再发布到 GHCR，改用 Docker Hub：`kenvix/frpx-server`（仅 frps）与 `kenvix/frpx-client`（仅 frpc），均为 linux/amd64 + linux/arm64。"
+        "每次发布提供不可变 `:vX.Y.Z` 标签；`:latest` 仅指向最新稳定语义化版本，旧版本重跑不会回退 `latest`。"
+    ),
 }
 DEFAULT_RELEASE_NOTES = "各平台的软件包构建完成后会依次发布到此处。"
 

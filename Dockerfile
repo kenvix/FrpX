@@ -1,4 +1,7 @@
-# 多阶段构建：在 alpine 里静态编译（musl），最终镜像只有几 MB。
+# 本地开发 / docker compose 用的「服务端 + 客户端」一体化源码构建镜像。
+# 官方发布镜像由 Dockerfile.release 分别构建：
+#   docker.io/kenvix/frpx-server 与 docker.io/kenvix/frpx-client
+# 本文件继续在 alpine 里静态编译（musl），产物可用于本地联调。
 #
 #   docker build -t frpx:latest .
 #   docker run --rm -p 17000:17000 -p 17002:17002/udp -v $PWD/frps.toml:/etc/frps.toml frpx:latest frps -c /etc/frps.toml

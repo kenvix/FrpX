@@ -406,15 +406,15 @@ version = "1.0.7"
 criteria = "safe-to-deploy"
 
 [[exemptions.frpx-client]]
-version = "1.4.0"
+version = "1.4.1"
 criteria = "safe-to-deploy"
 
 [[exemptions.frpx-common]]
-version = "1.4.0"
+version = "1.4.1"
 criteria = "safe-to-deploy"
 
 [[exemptions.frpx-server]]
-version = "1.4.0"
+version = "1.4.1"
 criteria = "safe-to-deploy"
 
 [[exemptions.futures]]
@@ -562,7 +562,7 @@ version = "0.7.17"
 criteria = "safe-to-deploy"
 
 [[exemptions.ipnetwork]]
-version = "0.20.0"
+version = "0.21.1"
 criteria = "safe-to-deploy"
 
 [[exemptions.is_terminal_polyfill]]
@@ -622,7 +622,7 @@ version = "0.2.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.maxminddb]]
-version = "0.24.0"
+version = "0.27.3"
 criteria = "safe-to-deploy"
 
 [[exemptions.md-5]]
@@ -1468,6 +1468,10 @@ criteria = "safe-to-deploy"
 [[exemptions.winnow]]
 version = "1.0.5"
 criteria = "safe-to-run"
+
+[[exemptions.winresource]]
+version = "0.1.34"
+criteria = "safe-to-deploy"
 
 [[exemptions.wit-bindgen]]
 version = "0.57.1"

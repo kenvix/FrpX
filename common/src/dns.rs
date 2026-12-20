@@ -1929,7 +1929,12 @@ mod tests {
     fn windows_网卡名_zone_解析成接口索引() {
         let adapters = windows_iface::all();
         assert!(!adapters.is_empty(), "Windows 上应至少枚举到一块网卡");
-        let (name, index) = &adapters[0];
+        // hosts 行按空白分列，zone 名不能含空白；Windows 上第一块网卡可能是
+        // 带空格的虚拟交换机名，挑第一块简单名字的网卡验证 hosts 路径。
+        let (name, index) = adapters
+            .iter()
+            .find(|(n, _)| !n.chars().any(char::is_whitespace))
+            .expect("Windows 上应至少有一块名字不含空格的网卡");
         assert_eq!(
             parse_scope_id(name),
             Some(*index),

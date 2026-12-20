@@ -11,7 +11,7 @@
 <!-- /lang-switch -->
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-1.4.0-blue" alt="Version">
+  <img src="https://img.shields.io/badge/version-1.4.1-blue" alt="Version">
   <img src="https://img.shields.io/badge/protocol-frp%20v1%20%2F%20v2-orange" alt="Protocol">
   <img src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux-lightgrey" alt="Platform">
   <img src="https://img.shields.io/badge/license-Apache--2.0-green" alt="License">
@@ -63,7 +63,7 @@ Round 26 以降は未再測定です。単一バイナリで、実行時依存�
 
 ### 方法 1: crates.io（Rust ユーザーに推奨）
 
-3 つの `frpx-*` クレートはワークスペースバージョン `1.4.0` を使用しており、
+3 つの `frpx-*` クレートはワークスペースバージョン `1.4.1` を使用しており、
 **crates.io にはまだ公開されていません**。リリースが crates.io に公開された
 後に利用可能になります。それまでは
 [Releases](https://github.com/kenvix/FrpX/releases) からバイナリを取得してください
@@ -90,7 +90,7 @@ frpx-common = "1.4"
 | **frpx-client** | クライアント実行ファイル（公式 `frpc` 相当） | [crates.io](https://crates.io/crates/frpx-client) |
 
 > **バージョンと提供状況**: `frpx-*` は新しいクレート名で、crates.io には
-> まだ公開されていません。ワークスペースバージョンは `1.4.0` です。
+> まだ公開されていません。ワークスペースバージョンは `1.4.1` です。
 > 1.4.0 より前のリリースは `nfrp-*` というクレート名を使用しており、こちらは
 > crates.io に残っています（最新は `0.7.11`）。再現可能な成果物が必要なら
 > [方法 2: バイナリをダウンロード](#方法-2-バイナリをダウンロード) を使ってください。
@@ -928,14 +928,23 @@ CI マトリクス、依存関係セキュリティが実際にどこまでカ�
 
 ### Docker
 
+公式のマルチアーキテクチャイメージ（`linux/amd64`、`linux/arm64`）は Docker Hub で公開しています。
+
+| イメージ | 内容 | エントリポイント |
+|---|---|---|
+| [`kenvix/frpx-server`](https://hub.docker.com/r/kenvix/frpx-server) | `frps` と `/etc/frpx/frps.toml` のサンプル設定 | `frps` |
+| [`kenvix/frpx-client`](https://hub.docker.com/r/kenvix/frpx-client) | `frpc` と `/etc/frpx/frpc.toml` のサンプル設定 | `frpc` |
+
+各リリースは不変の `:vX.Y.Z` タグを公開し、`:latest` は常に最新の安定版セマンティックバージョンを指します。古いリリースを再実行しても `latest` は後退しません。非 root の `nobody` で動作し、CA 証明書を含みます。クライアントのサンプル設定は SSH プロキシを有効にしているため、`frpc.toml` を編集してから実行してください。
+
 ```bash
-docker build -t frpx .
 docker run --rm -p 17000:17000 -p 17002:17002/udp \
-  -v $PWD/frps.toml:/etc/frpx/frps.toml frpx
+  -v "$PWD/frps.toml:/etc/frpx/frps.toml:ro" kenvix/frpx-server:latest
+docker run --rm \
+  -v "$PWD/frpc.toml:/etc/frpx/frpc.toml:ro" kenvix/frpx-client:latest
 ```
 
-イメージは非 root ユーザーで動作し、マルチステージの musl ビルドを使います。
-最終イメージには 2 つのバイナリとサンプル設定だけが含まれます。
+リポジトリ内の `docker compose` はソースからビルドする開発者向け構成です。本番では上記の公開イメージを利用できます。
 
 ### 自分でパッケージする
 

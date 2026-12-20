@@ -8,6 +8,23 @@
 > 每条列出问题、结论与回归测试名；找不到可命名的测试时写「未标注」，不拿
 > e2e 名称去冒充单元测试。
 
+## [1.4.1] - 2026-12-20
+
+### Fixed
+
+- **GeoIP 依赖安全更新**：`maxminddb` 从 `0.24` 升至 `0.27.3`（`ipnetwork 0.21.1`），修复 `RUSTSEC-2025-0132`；`open_city` 仍由项目显式使用 `memmap2`，查询改用 0.27 的延迟解码句柄并按 `geoip2::Names` 取 `zh-CN` / `en` 名称。同步更新 `Cargo.lock` 与 `supply-chain/config.toml` 的豁免版本。
+- **配置序列化往返**：默认未配置的 `[webServer.tls]` / `[metricsServer.tls]` 不再被序列化为空表，避免回读时被识别为“显式启用 TLS”而缺证书报错；显式空表仍被校验拒绝。修复 fuzz `config_toml` 基线，并新增默认配置往返单测。
+- **CI 跨平台稳定性**：Windows DNS 单测选择不含空白的网卡名，服务 ACL 规划测试按 canonicalize 后路径比较；macOS 的回环别名单测在 `127.0.0.2` 不可用时使用本机另一可用 IPv4 或回退；发布测试改用真实临时文件；`e2e smoke` 的 release 集成测试编译/运行预算由 10 调到 30 分钟。
+
+### Added
+
+- **Windows 可执行文件图标**：由 Orbital Relay 母版生成含 16/20/24/32/40/48/64/128/256 px 的 `assets/icons/frpx.ico`；`client/build.rs` 与 `server/build.rs` 在 Windows 目标通过 `winresource` 只为 `frpx-client.exe` / `frpx-server.exe` 嵌入图标、`ProductName`、`FileDescription`、`OriginalFilename` 等资源。非 Windows 目标不调用资源编译器。
+
+### Changed
+
+- **容器发布改用 Docker Hub**：不再向 GHCR 推送。官方镜像拆分为 `kenvix/frpx-server`（仅 `frps` + 服务端示例配置）与 `kenvix/frpx-client`（仅 `frpc` + 客户端示例配置），均支持 `linux/amd64` 与 `linux/arm64`、非 root 运行并包含 CA 证书。工作流使用 `DOCKER_USERNAME` / `DOCKER_PASSWORD` 登录 Docker Hub，发布不可变 `:vX.Y.Z` 标签；`:latest` 通过 `scripts/docker_release_tags.py` 比较所有已发布稳定语义版本，仅当前版本是最新稳定版时附加，旧版本重跑不会回退 `latest`。四语 README 与镜像说明同步更新。
+- **版本**：`1.4.0` → `1.4.1`。
+
 ## [1.4.0] - 2026-12-20
 
 ### Added

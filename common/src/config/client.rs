@@ -779,6 +779,16 @@ impl WebTlsConfig {
         !self.cert_file.trim().is_empty() || !self.key_file.trim().is_empty()
     }
 
+    /// serde 输出时是否应完全省略 `tls` 表。`present` 不参与序列化，默认
+    /// 配置若仍输出一张空 `tls` 表，回读时它会被当成“显式写了空表”而校验失败。
+    fn is_absent(&self) -> bool {
+        !self.present
+            && !self.is_enabled()
+            && !self.use_system_ca
+            && self.trusted_ca_file.is_empty()
+            && self.server_name.is_empty()
+    }
+
     /// 官方 `TLSConfig != nil` 的等价物：写了空 `[...tls]` 表也算已配置，
     /// 必须校验 certificate/key 成对存在。
     pub fn is_configured(&self) -> bool {
@@ -840,8 +850,8 @@ pub struct MetricsServerConfig {
         alias = "PPROFENABLE"
     )]
     pub pprof_enable: bool,
-    /// `[metricsServer.tls]`。
-    #[serde(default)]
+    /// `[metricsServer.tls]`。未配置时序列化省略整张表，避免空表回读被当作显式启用。
+    #[serde(default, skip_serializing_if = "WebTlsConfig::is_absent")]
     pub tls: WebTlsConfig,
 }
 
@@ -942,7 +952,7 @@ pub struct WebServerConfig {
     ///
     /// 配置 `certFile` + `keyFile` 后，面板直接以 TLS 监听；HTTP 不再被
     /// 接受。客户端本地 Web 和 frps dashboard 共用这一份配置。
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "WebTlsConfig::is_absent")]
     pub tls: WebTlsConfig,
 }
 

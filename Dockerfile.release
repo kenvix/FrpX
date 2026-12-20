@@ -1,12 +1,28 @@
+# 官方 Docker Hub 镜像：分别构建 kenvix/frpx-server 与 kenvix/frpx-client。
+# 发布工作流用 `--target server` / `--target client` 构建 linux/amd64 + linux/arm64。
+# 输入是 release.yml 默认构建产出的 musl 发行包（packages/frpx-linux-${TARGETARCH}.tar.gz）。
 FROM --platform=$BUILDPLATFORM alpine:3.23 AS package
 ARG TARGETARCH
 COPY packages/frpx-linux-${TARGETARCH}.tar.gz /tmp/frpx.tar.gz
-RUN tar -xzf /tmp/frpx.tar.gz -C /usr/local/bin frps frpc
+RUN mkdir -p /out/server /out/client \
+    && tar -xzf /tmp/frpx.tar.gz -C /out/server frps \
+    && tar -xzf /tmp/frpx.tar.gz -C /out/client frpc
 
-FROM alpine:3.23
-COPY --from=package /usr/local/bin/frps /usr/local/bin/frpc /usr/local/bin/
+# kenvix/frpx-server: frps + 服务端示例配置。非 root，最小运行时仅含 CA 证书与 frps。
+FROM alpine:3.23 AS server
+RUN apk add --no-cache ca-certificates
+COPY --from=package /out/server/frps /usr/local/bin/frps
 COPY assets/frps.toml /etc/frpx/frps.toml
 EXPOSE 17000 17002/udp 17500
 USER nobody
 ENTRYPOINT ["/usr/local/bin/frps"]
 CMD ["-c", "/etc/frpx/frps.toml"]
+
+# kenvix/frpx-client: frpc + 客户端示例配置。挂载自己的 frpc.toml 覆盖默认示例。
+FROM alpine:3.23 AS client
+RUN apk add --no-cache ca-certificates
+COPY --from=package /out/client/frpc /usr/local/bin/frpc
+COPY assets/frpc.toml /etc/frpx/frpc.toml
+USER nobody
+ENTRYPOINT ["/usr/local/bin/frpc"]
+CMD ["-c", "/etc/frpx/frpc.toml"]

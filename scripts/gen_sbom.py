@@ -17,7 +17,7 @@
   serialNumber**，便于比对两次构建的 SBOM 有没有漂移。
 
 用法：
-    python scripts/gen_sbom.py --out dist/frpx-1.4.0.cdx.json
+    python scripts/gen_sbom.py --out dist/frpx-1.4.1.cdx.json
     python scripts/gen_sbom.py --check          # 只校验能生成、不写文件
 
 退出码：0 成功 / 1 生成失败（缺 cargo、锁文件与 metadata 不一致等）。

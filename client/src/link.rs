@@ -526,7 +526,28 @@ mod tests {
             "bind=None 的初始 local_addr 应是通配地址（0.0.0.0/::），实际 {before}"
         );
         let outbound_a = outbound_ip(server_addr).await.expect("探测出站 IP");
-        let outbound_b: IpAddr = "127.0.0.2".parse().expect("回环别名");
+        // Linux/Windows 可用 127.0.0.2 回环别名模拟出口切换；macOS 默认 lo0
+        // 只有 127.0.0.1，此时改用本机出站网卡地址作为第二个可绑定出口。
+        let mut alternate = None;
+        for candidate in ["127.0.0.2", "127.0.0.3"] {
+            let ip: IpAddr = candidate.parse().expect("回环别名");
+            if ip != outbound_a && std::net::UdpSocket::bind((ip, 0)).is_ok() {
+                alternate = Some(ip);
+                break;
+            }
+        }
+        if alternate.is_none() {
+            let external_probe: std::net::SocketAddr = "192.0.2.1:80".parse().unwrap();
+            if let Some(ip) = outbound_ip(external_probe).await {
+                if ip != outbound_a
+                    && !ip.is_unspecified()
+                    && std::net::UdpSocket::bind((ip, 0)).is_ok()
+                {
+                    alternate = Some(ip);
+                }
+            }
+        }
+        let outbound_b = alternate.expect("需要第二个本机可绑定的 IPv4 才能验证 QUIC 出口迁移");
         assert_ne!(outbound_a, outbound_b);
 
         // 模拟任务启动时的基线探测：第一次 tick 出口没变，通配 local_addr 不能让

@@ -31,7 +31,7 @@ kcp = ["frpx-common/kcp"]
 pprof = ["frpx-common/pprof"]
 
 [dependencies]
-maxminddb = "0.24"
+maxminddb = "0.27.3"
 memmap2 = "0.9.12"
 portable-atomic = { workspace = true }
 quinn = { workspace = true }
@@ -82,6 +82,10 @@ windows-sys = { version = "=0.61.2", features = [
     "Win32_Networking_WinSock",
     "Win32_Security",
 ] }
+
+# Windows 可执行文件图标/版本资源（build.rs 仅在 Windows 目标调用 rc.exe）。
+[build-dependencies]
+winresource = { version = "=0.1.34", default-features = false }
 
 [lib]
 name = "frpx_server"

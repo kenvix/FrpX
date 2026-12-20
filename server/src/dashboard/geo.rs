@@ -37,26 +37,33 @@ pub(crate) fn annotate(items: &mut [Value]) {
         else {
             continue;
         };
-        let Ok(city) = db.lookup::<geoip2::City>(ip.to_canonical()) else {
+        let Ok(lookup) = db.lookup(ip.to_canonical()) else {
             continue;
         };
+        // 0.27 起 `lookup` 只返回延迟解码句柄；解码失败与查无记录都跳过。
+        let Ok(Some(city)) = lookup.decode::<geoip2::City>() else {
+            continue;
+        };
+        let zh_or_en = |names: &geoip2::Names<'_>| {
+            names
+                .simplified_chinese
+                .or(names.english)
+                .map(str::to_owned)
+        };
         let region = [
-            city.country.and_then(|a| a.names),
+            zh_or_en(&city.country.names),
             city.subdivisions
-                .and_then(|v| v.into_iter().next())
-                .and_then(|a| a.names),
-            city.city.and_then(|a| a.names),
+                .first()
+                .and_then(|subdivision| zh_or_en(&subdivision.names)),
+            zh_or_en(&city.city.names),
         ]
         .into_iter()
         .flatten()
-        .filter_map(|names| names.get("zh-CN").or_else(|| names.get("en")).copied())
         .collect::<Vec<_>>()
         .join(" · ");
         item["region"] = json!(region);
-        if let Some(loc) = city.location {
-            if let (Some(lat), Some(lon)) = (loc.latitude, loc.longitude) {
-                item["coordinates"] = json!([lon, lat]);
-            }
+        if let (Some(lat), Some(lon)) = (city.location.latitude, city.location.longitude) {
+            item["coordinates"] = json!([lon, lat]);
         }
     }
 }

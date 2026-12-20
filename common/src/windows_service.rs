@@ -3039,8 +3039,18 @@ mod tests {
         let plan = plan_service_file_access(&spec).unwrap();
         assert!(plan.config_file.ends_with("my config.toml"));
         assert!(plan.executable.ends_with("fake exe.exe"));
-        assert!(plan.ancestor_dirs.contains(&sub), "配置的父目录必须被检查");
-        assert!(plan.ancestor_dirs.contains(&dir), "exe 的父目录必须被检查");
+        // temp_dir 在 8.3 短路径的 runner 上可能与 InstallSpec::new 规范化后的
+        // 真实路径写法不同；按规范化后的目录比较祖先集合。
+        let canonical_sub = strip_verbatim_prefix(&std::fs::canonicalize(&sub).unwrap());
+        let canonical_dir = strip_verbatim_prefix(&std::fs::canonicalize(&dir).unwrap());
+        assert!(
+            plan.ancestor_dirs.contains(&canonical_sub),
+            "配置的父目录必须被检查"
+        );
+        assert!(
+            plan.ancestor_dirs.contains(&canonical_dir),
+            "exe 的父目录必须被检查"
+        );
         assert!(
             plan.ancestor_dirs
                 .iter()

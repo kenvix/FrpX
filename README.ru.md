@@ -11,7 +11,7 @@
 <!-- /lang-switch -->
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-1.4.0-blue" alt="Version">
+  <img src="https://img.shields.io/badge/version-1.4.1-blue" alt="Version">
   <img src="https://img.shields.io/badge/protocol-frp%20v1%20%2F%20v2-orange" alt="Protocol">
   <img src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux-lightgrey" alt="Platform">
   <img src="https://img.shields.io/badge/license-Apache--2.0-green" alt="License">
@@ -63,7 +63,7 @@ WSL2 (32 логических CPU) сервер без клиента заним
 
 ### Вариант 1: crates.io (рекомендуется для пользователей Rust)
 
-Три крейта `frpx-*` используют версию рабочего пространства `1.4.0` и **пока не
+Три крейта `frpx-*` используют версию рабочего пространства `1.4.1` и **пока не
 опубликованы на crates.io**; они станут доступны после публикации релиза там.
 До этого скачайте бинарные файлы из
 [Releases](https://github.com/kenvix/FrpX/releases) (вариант 2). После публикации
@@ -90,7 +90,7 @@ frpx-common = "1.4"
 | **frpx-client** | Исполняемый файл клиента (аналог официального `frpc`) | [crates.io](https://crates.io/crates/frpx-client) |
 
 > **Версия и доступность**: `frpx-*` — новые имена крейтов, они ещё не
-> опубликованы на crates.io и используют версию рабочего пространства `1.4.0`.
+> опубликованы на crates.io и используют версию рабочего пространства `1.4.1`.
 > В релизах до 1.4.0 применялись имена `nfrp-*`; эти крейты остаются на
 > crates.io (последняя версия — `0.7.11`). Для воспроизводимых артефактов
 > используйте [вариант 2: скачать бинарные файлы](#вариант-2-скачать-бинарные-файлы).
@@ -954,15 +954,23 @@ CI, что именно покрывает проверка зависимост
 
 ### Docker
 
+Официальные мультиархитектурные образы (`linux/amd64`, `linux/arm64`) публикуются в Docker Hub:
+
+| Образ | Содержимое | Точка входа |
+|---|---|---|
+| [`kenvix/frpx-server`](https://hub.docker.com/r/kenvix/frpx-server) | `frps` и пример конфигурации `/etc/frpx/frps.toml` | `frps` |
+| [`kenvix/frpx-client`](https://hub.docker.com/r/kenvix/frpx-client) | `frpc` и пример конфигурации `/etc/frpx/frpc.toml` | `frpc` |
+
+Каждый релиз получает неизменяемый тег `:vX.Y.Z`; `:latest` всегда указывает на новую стабильную семантическую версию. Повторный запуск старого релиза не откатывает `latest` назад. Образы работают от `nobody` и содержат корневые сертификаты CA. В примере клиентской конфигурации включён SSH-прокси, поэтому отредактируйте `frpc.toml` перед запуском.
+
 ```bash
-docker build -t frpx .
 docker run --rm -p 17000:17000 -p 17002:17002/udp \
-  -v $PWD/frps.toml:/etc/frpx/frps.toml frpx
+  -v "$PWD/frps.toml:/etc/frpx/frps.toml:ro" kenvix/frpx-server:latest
+docker run --rm \
+  -v "$PWD/frpc.toml:/etc/frpx/frpc.toml:ro" kenvix/frpx-client:latest
 ```
 
-Образ работает от непривилегированного пользователя, использует многоэтапную
-сборку musl, а итоговый образ содержит только два бинарных файла и примеры
-конфигурации.
+`docker compose` в репозитории остаётся локальной сборкой из исходников; для эксплуатации можно использовать опубликованные выше образы.
 
 ### Сборка пакетов самостоятельно
 

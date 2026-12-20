@@ -107,11 +107,16 @@ frpx-server service status
 
 ## Docker
 
-在仓库根目录构建镜像。以下 PowerShell 命令使用上文的端口和配置。
+官方多架构镜像（`linux/amd64`、`linux/arm64`）发布在 Docker Hub：
+
+- [`kenvix/frpx-server`](https://hub.docker.com/r/kenvix/frpx-server)：`frps` 与服务端示例配置，入口 `frps`。
+- [`kenvix/frpx-client`](https://hub.docker.com/r/kenvix/frpx-client)：`frpc` 与客户端示例配置，入口 `frpc`；示例默认启用了 SSH 代理，请先修改配置再运行。
+
+每次发版都会发布不可变的 `:vX.Y.Z` 标签；`:latest` 始终指向最新的稳定语义化版本，重跑旧版本发布不会把 `latest` 回退。生产环境建议固定版本标签。镜像以非 root 用户 `nobody` 运行并包含 CA 证书。以下 PowerShell 示例使用上文的端口与挂载配置：
 
 ```powershell
-docker build -t frpx .
-docker run -p 7000:7000 -p 18080:18080 --mount "type=bind,source=$PWD/frps.toml,target=/etc/frpx/frps.toml,readonly" frpx
+docker run --rm -p 7000:7000 -p 18080:18080 --mount "type=bind,source=$PWD/frps.toml,target=/etc/frpx/frps.toml,readonly" kenvix/frpx-server:latest
+docker run --rm --mount "type=bind,source=$PWD/frpc.toml,target=/etc/frpx/frpc.toml,readonly" kenvix/frpx-client:latest
 ```
 
 本地程序可通过 frpc [查询真实来源并上报封禁](docs/ban-reports.md)。如需与 Nginx 共用 IP 封禁名单，请参阅[共享封禁表配置](server/README.md#与-nginx-honeypot-共享封禁名单)。
