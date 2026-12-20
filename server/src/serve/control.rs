@@ -8078,7 +8078,9 @@ mod tests {
     /// 回给面板明确错误），而不是写超限帧。
     #[test]
     fn round20_fit_server_cmd_drops_duplicate_add_name_but_keeps_proxy() {
-        let long = "a".repeat(32_600);
+        // 默认字段现在会被省略（不再写出空的 hostHeaderRewrite/remotePort/
+        // useEncryption 等），名字比旧值略长以保证 raw 仍超过 v2 单帧上限。
+        let long = "a".repeat(32_660);
         let proxy = frpx_common::config::ProxyConfig {
             name: long.clone(),
             proxy_type: "tcp".into(),
