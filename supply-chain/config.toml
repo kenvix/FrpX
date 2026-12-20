@@ -405,6 +405,18 @@ criteria = "safe-to-deploy"
 version = "1.0.7"
 criteria = "safe-to-deploy"
 
+[[exemptions.frpx-client]]
+version = "1.4.0"
+criteria = "safe-to-deploy"
+
+[[exemptions.frpx-common]]
+version = "1.4.0"
+criteria = "safe-to-deploy"
+
+[[exemptions.frpx-server]]
+version = "1.4.0"
+criteria = "safe-to-deploy"
+
 [[exemptions.futures]]
 version = "0.3.34"
 criteria = "safe-to-deploy"
@@ -639,18 +651,6 @@ criteria = "safe-to-deploy"
 
 [[exemptions.multimap]]
 version = "0.10.1"
-criteria = "safe-to-deploy"
-
-[[exemptions.frpx-client]]
-version = "1.4.0"
-criteria = "safe-to-deploy"
-
-[[exemptions.frpx-common]]
-version = "1.4.0"
-criteria = "safe-to-deploy"
-
-[[exemptions.frpx-server]]
-version = "1.4.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.nix]]
